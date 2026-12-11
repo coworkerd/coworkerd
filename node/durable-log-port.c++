@@ -76,6 +76,14 @@ LogSide::LogSide(Start start, Shared& shared, kj::AsyncIoContext& io)
   log.setFacetDeletedHook([this](const Object& object, uint32_t facet) {
     tell(object, [facet](ObjectNews& news) { news.deletedFacets.insert(facet); });
   });
+  commands.add(countTurns());
+}
+
+kj::Promise<void> LogSide::countTurns() {
+  for (;;) {
+    shared.turns.fetch_add(1, std::memory_order_relaxed);
+    co_await timer.afterDelay(TURN_INTERVAL_MS * kj::MILLISECONDS);
+  }
 }
 
 DurableLog::Hooks LogSide::asking(const Start& start) {
@@ -268,7 +276,7 @@ DurableLogPort::DurableLogPort(DurableLog::Settings settings, const ObjectStoreC
       hooks(std::move(hooksParam)), heartbeatSettled(shared.toLog, [](LogSide& side) { side.log.leaseSettled(); }),
       table(shared.toLog, [](LogSide& side, MemberTable&& members) { side.log.setMembers(std::move(members)); }),
       catalog(shared.toLog, [](LogSide& side, DurableLog::Catalog&& applied) { side.log.setCatalog(std::move(applied)); }),
-      end(*this, shared.toControl, timer, *this),
+      end(*this, shared.toControl, timer, *this), watching(watchTurns().eagerlyEvaluate(nullptr)),
       thread([&shared = shared, start = Start{std::move(settings), store, members, std::move(lease),
           bool(hooks.openStream), bool(hooks.connectTail), bool(hooks.closeObjects)}]() mutable {
         runLog(shared, std::move(start));
@@ -279,6 +287,25 @@ DurableLogPort::~DurableLogPort() noexcept(false) {
   shared.toLog->close();
   thread.join();
   shared.lines.write();
+}
+
+kj::Promise<void> DurableLogPort::watchTurns() {
+  double last = monotonicTimeMs();
+  for (uint64_t seen = 0;;) {
+    co_await timer.afterDelay(TURN_INTERVAL_MS * kj::MILLISECONDS);
+    const auto now = monotonicTimeMs();
+    const auto turns = shared.turns.load(std::memory_order_relaxed);
+    const bool wasStanding = silent >= standsStillAfterMs();
+    silent = turns != seen ? 0 : silent + std::min(now - last, 2.0 * TURN_INTERVAL_MS);
+    seen = turns;
+    last = now;
+    if (silent >= standsStillAfterMs()) {
+      if (!wasStanding) standing.fulfiller->fulfill();
+    } else if (wasStanding) {
+      standing = kj::newPromiseAndFulfiller<void>();
+      standsStill = standing.promise.fork();
+    }
+  }
 }
 
 kj::Promise<DurableLogPort::OpenedSink> DurableLogPort::openSink(std::string node, uint64_t ownerEpoch, uint64_t firstSeq) {
@@ -403,9 +430,22 @@ DurableLog::ObjectReady askedTooLate() {
 }
 }  // namespace
 
+template <typename Answer, typename Func, typename... Args>
+kj::Promise<Answer> DurableLogPort::askAboutObject(Func func, Args... args) {
+  // A promise keeps no copy of a function that has a name.
+  const auto refused = []() {
+    Answer refusal;
+    static_cast<DurableLog::ObjectReady&>(refusal) = {false, 503, "STORAGE_UNAVAILABLE",
+        "the durable log of this node stands still"};
+    return refusal;
+  };
+  if (silent >= standsStillAfterMs()) return refused();
+  return end.ask<Answer>(shared.toLog, func, std::move(args)...).exclusiveJoin(standsStill.addBranch().then(kj::cp(refused)));
+}
+
 kj::Promise<DurableLog::ObjectReady> DurableLogPort::openObject(DurableLog::ObjectIdentity object, uint64_t nodeEpoch,
     bool background, bool waitForRebuild) {
-  return end.ask<DurableLog::ObjectReady>(shared.toLog, [](LogSide& side, DurableLog::ObjectIdentity object,
+  return askAboutObject<DurableLog::ObjectReady>([](LogSide& side, DurableLog::ObjectIdentity object,
       uint64_t nodeEpoch, bool background, bool waitForRebuild) -> kj::Promise<DurableLog::ObjectReady> {
     if (!side.log.registeredAt(nodeEpoch)) return askedTooLate();
     return side.log.openObject(std::move(object), false, background, waitForRebuild);
@@ -420,7 +460,7 @@ kj::Promise<void> DurableLogPort::waitForAlarmRebuild(DurableLog::ObjectIdentity
 
 kj::Promise<DurableLogPort::ObjectReservation> DurableLogPort::reserveObject(DurableLog::ObjectIdentity object,
     uint64_t nodeEpoch, std::string processId, uint64_t generation, std::string definition) {
-  return end.ask<ObjectReservation>(shared.toLog, [](LogSide& side, DurableLog::ObjectIdentity object, uint64_t nodeEpoch,
+  return askAboutObject<ObjectReservation>([](LogSide& side, DurableLog::ObjectIdentity object, uint64_t nodeEpoch,
       std::string processId, uint64_t generation, std::string definition) -> ObjectReservation {
     if (!side.log.registeredAt(nodeEpoch)) return {askedTooLate(), {}};
     auto reserved = side.log.reserveObject(object, processId, generation, definition);
@@ -497,8 +537,18 @@ kj::Promise<void> DurableLogPort::drainChannel(const std::string& processId) {
   }, processId);
 }
 
+template <typename Func, typename... Args>
+kj::Promise<std::string> DurableLogPort::askForState(Func func, Args... args) {
+  const auto noAnswer = [this]() {
+    return "{\"error\":\"the durable log has not answered\",\"silentMs\":" + std::to_string(uint64_t(silent)) + "}";
+  };
+  if (silent >= STATE_LIMIT_MS) return noAnswer();
+  return end.ask<std::string>(shared.toLog, func, std::move(args)...)
+      .exclusiveJoin(timer.afterDelay(STATE_LIMIT_MS * kj::MILLISECONDS).then(kj::cp(noAnswer)));
+}
+
 kj::Promise<std::string> DurableLogPort::stateJson(std::string alarms) {
-  return end.ask<std::string>(shared.toLog, [](LogSide& side, std::string alarms) {
+  return askForState([](LogSide& side, std::string alarms) {
     eventLoopTrace::Span trace(eventLoopTrace::STATE_JSON);
     auto section = side.log.json(alarms);
     trace.finish(section.size());
@@ -507,7 +557,7 @@ kj::Promise<std::string> DurableLogPort::stateJson(std::string alarms) {
 }
 
 kj::Promise<std::string> DurableLogPort::memoryJson(size_t reportedAlarms, size_t scheduledAlarms) {
-  return end.ask<std::string>(shared.toLog, [](LogSide& side, size_t reportedAlarms, size_t scheduledAlarms) {
+  return askForState([](LogSide& side, size_t reportedAlarms, size_t scheduledAlarms) {
     return side.log.memoryJson(reportedAlarms, scheduledAlarms);
   }, reportedAlarms, scheduledAlarms);
 }

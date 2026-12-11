@@ -6,6 +6,8 @@
 #include "loop-lines.h"
 #include "loop-mailbox.h"
 
+#include <algorithm>
+#include <atomic>
 #include <map>
 #include <optional>
 #include <set>
@@ -189,7 +191,19 @@ public:
   // A heartbeat of the current epoch settled: confirmations that waited for it are judged again.
   void leaseSettled() { heartbeatSettled.raise(); }
 
+  // For how long the log's loop has not turned while this one did, in steps of TURN_INTERVAL_MS, once that is a silence:
+  // below SILENCE_FLOOR_MS it is 0. What stopped both, like a node that was paused, is no silence of the log.
+  double silentMs() const { return silent >= SILENCE_FLOOR_MS ? silent : 0; }
+  static constexpr uint32_t TURN_INTERVAL_MS = 100;
+  // The least that counts as a silence. Both loops look every TURN_INTERVAL_MS by timers of their own, which drift
+  // against each other, so a log that turns as usual now and then looks silent for one or two intervals. The log stands
+  // still after max(confirmTimeoutMs, this), and the membership withholds a heartbeat after max(heartbeatIntervalMs,
+  // this), because it reads silentMs().
+  static constexpr uint32_t SILENCE_FLOOR_MS = 1000;
+
   // ---- The node's state (DurableLog::json, DurableLog::memoryJson) ----
+  // Where the log has no answer within STATE_LIMIT_MS, the section says so and for how long the log has been silent.
+  static constexpr uint32_t STATE_LIMIT_MS = 1000;
   kj::Promise<std::string> stateJson(std::string alarms);
   kj::Promise<std::string> memoryJson(size_t reportedAlarms, size_t scheduledAlarms);
 
@@ -205,6 +219,7 @@ private:
     std::map<ObjectKey, ObjectNews> news;
     LoopLines lines;
     LoopSignal<DurableLogPort> linesAdded{toControl, [](DurableLogPort& port) { port.shared.lines.write(); }};
+    std::atomic<uint64_t> turns = 0;  // counted up by the log's loop, at least every TURN_INTERVAL_MS
   };
   // What the thread is started with.
   struct Start {
@@ -235,6 +250,13 @@ private:
   };
   kj::Promise<OpenedSink> openSink(std::string node, uint64_t ownerEpoch, uint64_t firstSeq);
   kj::Promise<OpenedTail> openTail(DurableTailTarget target, DurableTailRound round);
+  kj::Promise<void> watchTurns();
+  // Asks about an object. While the log stands still nobody waits longer than a write waits for its confirmation, and
+  // nothing more is asked: the request is refused and has not run.
+  template <typename Answer, typename Func, typename... Args>
+  kj::Promise<Answer> askAboutObject(Func func, Args... args);
+  template <typename Func, typename... Args>
+  kj::Promise<std::string> askForState(Func func, Args... args);
 
   const std::string nodeId;
   const DurableLogConfig config;
@@ -252,7 +274,12 @@ private:
   LoopSignal<LogSide> heartbeatSettled;
   LoopValue<LogSide, MemberTable> table;
   LoopValue<LogSide, DurableLog::Catalog> catalog;
+  double silent = 0;
+  double standsStillAfterMs() const { return std::max<double>(config.confirmTimeoutMs, SILENCE_FLOOR_MS); }
+  kj::PromiseFulfillerPair<void> standing = kj::newPromiseAndFulfiller<void>();
+  kj::ForkedPromise<void> standsStill = standing.promise.fork();  // done once the log has been silent for too long
   LoopEnd<DurableLogPort> end;
+  kj::Promise<void> watching;
   std::thread thread;
 };
 
@@ -263,6 +290,7 @@ struct DurableLogPort::LogSide final: private kj::TaskSet::ErrorHandler {
   // Ends when the mailbox was closed. Fails when the log cannot go on.
   kj::Promise<void> run();
 
+  kj::Promise<void> countTurns();
   kj::Promise<void> start(uint64_t nodeEpoch);
   kj::Promise<void> stop(double sealUntilMs);
   kj::Promise<void> processEnded(const std::string& processId);

@@ -339,6 +339,8 @@ add_test(NAME durable-process-end COMMAND coworkerd-durable-channel-test process
 add_test(NAME durable-peer-boundary COMMAND coworkerd-durable-channel-test peer-boundary)
 add_test(NAME durable-log-ends-in-flight COMMAND coworkerd-durable-channel-test log-ends-in-flight)
 add_test(NAME durable-log-cannot-go-on COMMAND coworkerd-durable-channel-test log-cannot-go-on)
+add_test(NAME durable-log-short-silences COMMAND coworkerd-durable-channel-test log-short-silences)
+add_test(NAME durable-log-stands-still COMMAND coworkerd-durable-channel-test log-stands-still)
 add_test(NAME durable-index COMMAND coworkerd-durable-channel-test index)
 add_test(NAME durable-tail-equivalence COMMAND coworkerd-durable-channel-test tail)
 add_test(NAME durable-tail-negative-controls COMMAND coworkerd-durable-channel-test tail-negative)
@@ -492,7 +494,7 @@ add_executable(coworkerd-membership-test EXCLUDE_FROM_ALL node/membership-test.c
 target_include_directories(coworkerd-membership-test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/node")
 target_link_libraries(coworkerd-membership-test PRIVATE common)
 foreach(case control-plane-member-order control-plane-startup-retry lease-ended-event lease-closed-before-removal
-    lease-judged-by-two-threads)
+    lease-judged-by-two-threads heartbeat-withheld)
   add_test(NAME node-membership-${case} COMMAND coworkerd-membership-test ${case})
   set_tests_properties(node-membership-${case} PROPERTIES TIMEOUT 30)
 endforeach()

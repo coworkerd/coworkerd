@@ -2607,7 +2607,8 @@ struct DurableLogChannelTest {
   };
   // A port whose log has two streams to a peer and the tail of another, with appends and pages there that are answered
   // at once, later and never. `held` counts what exists for that on either side.
-  static kj::Own<DurableLogPort> busyPort(const std::filesystem::path& directory, kj::Timer& timer, std::atomic<uint32_t>& held) {
+  static kj::Own<DurableLogPort> busyPort(const std::filesystem::path& directory, kj::Timer& timer, std::atomic<uint32_t>& held,
+      DurableLogConfig config = {}) {
     struct Sink final: DurableLog::PeerSink {
       Sink(kj::Timer& timer, std::atomic<uint32_t>& held): timer(timer), control(held) {}
       kj::Promise<Accepted> append(std::string records, bool, uint32_t) override {
@@ -2642,7 +2643,7 @@ struct DurableLogChannelTest {
     store.backend = "directory"; store.directory = directory / "store"; store.endpoint = "unused";
     MembershipView membership;
     membership.heldEpochs.insert("1");
-    auto port = kj::heap<DurableLogPort>(DurableLog::Settings{"node", "instance", directory, {}}, store, timer,
+    auto port = kj::heap<DurableLogPort>(DurableLog::Settings{"node", "instance", directory, config}, store, timer,
         membership, std::shared_ptr<NodeLease>(), std::move(hooks));
     port->shared.toLog->send([](LogSide& side, uintptr_t address) {
       side.commands.add([](LogSide& side, std::atomic<uint32_t>& held) -> kj::Promise<void> {
@@ -2774,6 +2775,116 @@ struct DurableLogChannelTest {
       unusable.shared.toLog->send([](LogSide&, std::shared_ptr<const int>) {}, sent);
       if (sent.use_count() == 1) break;
       KJ_REQUIRE(monotonicTimeMs() < until, "the mailbox of a log that ended keeps what is sent", sent.use_count());
+    }
+  }
+
+  // A log that turns as usual does not stand still, nor does one whose turn takes a few of the control loop's intervals,
+  // even with the shortest confirmation timeout: nothing is refused, and the membership hears of no silence.
+  static void logShortSilences() {
+    auto temp = (std::filesystem::temp_directory_path() / "coworkerd-log-short-XXXXXX").string();
+    KJ_REQUIRE(::mkdtemp(temp.data()) != nullptr);
+    KJ_DEFER({ std::error_code ignored; std::filesystem::remove_all(temp, ignored); });
+    auto io = kj::setupAsyncIo();
+    auto& timer = io.provider->getTimer();
+    const DurableLog::ObjectIdentity object{std::string(64, '1'), std::string(64, '2'), "tenant", 1, 1, 0};
+    std::atomic<uint32_t> held = 0;
+    std::atomic<bool> go = false;
+    DurableLogConfig config;
+    config.confirmTimeoutMs = 100;
+    auto port = busyPort(temp, timer, held, config);
+    KJ_DEFER(go = true);
+    port->start(1).wait(io.waitScope);
+    const auto refused = [](const DurableLog::ObjectReady& answer) {
+      return answer.status == 503 && answer.reason == "the durable log of this node stands still";
+    };
+    // As usual: the two loops' timers drift against each other.
+    for (const auto until = monotonicTimeMs() + 2000; monotonicTimeMs() < until;) {
+      KJ_REQUIRE(!refused(port->reserveObject(object, 1, "d0-1", 1, "").wait(io.waitScope)));
+      KJ_REQUIRE(port->silentMs() == 0, port->silent);
+      timer.afterDelay(5 * kj::MILLISECONDS).wait(io.waitScope);
+    }
+    // One turn of the log takes half a second, and requests come before it and during it.
+    go = false;
+    port->shared.toLog->send([](LogSide&, uintptr_t go) {
+      while (!*reinterpret_cast<std::atomic<bool>*>(go)) ::usleep(1000);
+    }, reinterpret_cast<uintptr_t>(&go));
+    const auto began = monotonicTimeMs();
+    auto before = port->reserveObject(object, 1, "d0-1", 1, "");
+    kj::Maybe<decltype(before)> during;
+    double longest = 0;
+    while (monotonicTimeMs() - began < 500) {
+      timer.afterDelay(5 * kj::MILLISECONDS).wait(io.waitScope);
+      longest = std::max(longest, port->silent);
+      if (during == kj::none && port->silent >= 200) during.emplace(port->reserveObject(object, 1, "d0-1", 1, ""));
+      KJ_REQUIRE(port->silentMs() == 0, "the membership hears of a silence", port->silent);
+    }
+    go = true;
+    KJ_REQUIRE(longest >= 300 && during != kj::none, "the turn was not seen as one", longest);
+    KJ_REQUIRE(!refused(before.wait(io.waitScope)), "a request that waited for the turn is refused");
+    KJ_REQUIRE(!refused(KJ_ASSERT_NONNULL(during).wait(io.waitScope)), "a request during the turn is refused");
+  }
+
+  // The log's loop stands still. The node goes on, says so where somebody looks, and refuses requests to objects after
+  // the time that a write would wait. Then the log turns again.
+  static void logStandsStill() {
+    auto temp = (std::filesystem::temp_directory_path() / "coworkerd-log-stands-XXXXXX").string();
+    KJ_REQUIRE(::mkdtemp(temp.data()) != nullptr);
+    KJ_DEFER({ std::error_code ignored; std::filesystem::remove_all(temp, ignored); });
+    auto io = kj::setupAsyncIo();
+    auto& timer = io.provider->getTimer();
+    const std::string ns(64, '1');
+    const DurableLog::ObjectIdentity object{ns, std::string(64, '2'), "tenant", 1, 1, 0};
+    std::atomic<uint32_t> held = 0;
+    std::atomic<bool> go = false;
+    DurableLogConfig config;
+    config.confirmTimeoutMs = 2000;
+    auto port = busyPort(temp, timer, held, config);
+    KJ_DEFER(go = true);
+    port->start(1).wait(io.waitScope);
+    const auto pause = [&]() {
+      go = false;
+      port->shared.toLog->send([](LogSide&, uintptr_t go) {
+        while (!*reinterpret_cast<std::atomic<bool>*>(go)) ::usleep(1000);
+      }, reinterpret_cast<uintptr_t>(&go));
+    };
+    const std::string noAnswer = "{\"error\":\"the durable log has not answered\",\"silentMs\":";
+    const auto refused = [](const DurableLog::ObjectReady& answer) {
+      return !answer.ready && answer.status == 503 && answer.code == "STORAGE_UNAVAILABLE" &&
+          answer.reason == "the durable log of this node stands still";
+    };
+    for (int round = 0; round < 2; ++round) {
+      KJ_REQUIRE(!port->stateJson("null").wait(io.waitScope).starts_with(noAnswer));
+      KJ_REQUIRE(!port->memoryJson(0, 0).wait(io.waitScope).starts_with(noAnswer));
+      KJ_REQUIRE(!refused(port->reserveObject(object, 1, "d0-1", 1, "").wait(io.waitScope)));
+      pause();
+      const auto began = monotonicTimeMs();
+      auto opening = port->openObject(object, 1);
+      auto reserving = port->reserveObject(object, 1, "d0-1", 1, "");
+      KJ_REQUIRE(port->stateJson("null").wait(io.waitScope).starts_with(noAnswer));
+      const auto answered = monotonicTimeMs();
+      KJ_REQUIRE(answered - began >= 990 && answered - began < 1800 && port->silent >= 500, "the state waited",
+          answered - began, port->silent);
+      KJ_REQUIRE(!opening.poll(io.waitScope) && !reserving.poll(io.waitScope), "nobody waits for the log");
+      KJ_REQUIRE(refused(opening.wait(io.waitScope)) && refused(reserving.wait(io.waitScope)));
+      KJ_REQUIRE(port->silentMs() >= 2000 && monotonicTimeMs() - began >= 1800);
+      // Nobody begins to wait now.
+      auto state = port->stateJson("null"), memory = port->memoryJson(0, 0);
+      KJ_REQUIRE(state.poll(io.waitScope) && state.wait(io.waitScope).starts_with(noAnswer));
+      KJ_REQUIRE(memory.poll(io.waitScope) && memory.wait(io.waitScope).starts_with(noAnswer));
+      auto late = port->openObject(object, 1);
+      KJ_REQUIRE(late.poll(io.waitScope) && refused(late.wait(io.waitScope)));
+      go = true;
+      while (port->silentMs() != 0) timer.afterDelay(10 * kj::MILLISECONDS).wait(io.waitScope);
+    }
+
+    // What stops the whole node is no silence of the log.
+    settle(*port, io.waitScope);
+    pause();
+    ::usleep(3'000'000);
+    go = true;
+    for (int i = 0; i < 50; ++i) {
+      timer.afterDelay(10 * kj::MILLISECONDS).wait(io.waitScope);
+      KJ_REQUIRE(port->silentMs() < 1500, "the log is blamed for what stopped the node", port->silentMs());
     }
   }
 
@@ -7737,6 +7848,8 @@ int main(int argc, char* argv[]) {
   else if (mode == "peer-boundary") coworkerd::DurableLogChannelTest::peerBoundary();
   else if (mode == "log-ends-in-flight") coworkerd::DurableLogChannelTest::logEndsInFlight();
   else if (mode == "log-cannot-go-on") coworkerd::DurableLogChannelTest::logCannotGoOn();
+  else if (mode == "log-short-silences") coworkerd::DurableLogChannelTest::logShortSilences();
+  else if (mode == "log-stands-still") coworkerd::DurableLogChannelTest::logStandsStill();
   else if (mode == "process-end") coworkerd::DurableLogChannelTest::processEnd();
   else if (mode == "threaded-channel-eof") coworkerd::DurableLogChannelTest::threadedChannelEof();
   else if (mode == "parked-websocket") coworkerd::DurableLogChannelTest::parkedWebSocket();

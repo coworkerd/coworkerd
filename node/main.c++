@@ -13392,7 +13392,8 @@ int run(Launch launch) {
     logPort.setNodeEpoch(nodeEpoch());
     if (summaryPublisher) summaryPublisher->notify();
   });
-  KJ_DEFER(membership->onMembers({}); membership->onEpochChange({}));
+  membership->dependsOnLoop("durable log", [&logPort]() { return logPort.silentMs(); });
+  KJ_DEFER(membership->onMembers({}); membership->onEpochChange({}); membership->dependsOnLoop({}, {}));
   // This machine's Durable Object files are judged and this node's own log read before anything is served.
   logPort.start(nodeEpoch()).wait(waitScope);
 

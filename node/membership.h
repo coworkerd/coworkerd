@@ -298,6 +298,9 @@ public:
   // objectStore: called synchronously, from the membership's own tasks, when the current epoch stops being held
   // (`lost`: it expired, or another process took the id) and whenever one of its heartbeats settles (a WAIT is decided).
   virtual void onLease(std::function<void(uint64_t epoch, bool lost)> callback) {}
+  // objectStore: while the event loop called `name` has not turned for longer than a heartbeat interval, no heartbeat
+  // goes out and no epoch is registered. This node cannot confirm what it owns then, and another one may take it over.
+  virtual void dependsOnLoop(std::string name, std::function<double()> silentMs) {}
 protected:
   void publishExecutionIncarnation(std::string epoch) { incarnation->publish(std::move(epoch)); }
 private:
