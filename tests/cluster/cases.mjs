@@ -231,6 +231,17 @@ async function webSocketAdmission(cluster, { handshakesOnly = false } = {}) {
   }, { timeout });
   let streamingDecline;
   try {
+    if (handshakesOnly) {
+      // Readiness HTTP calls can use different receiving owners from upgrades.
+      // Start the exact live-upgrade accounting after their idle sessions return.
+      await eventually('readiness calls return their native session charges', async () => {
+        const current = await cluster.state(node);
+        assert.equal(current.webSockets.inUse, 0);
+        assert.equal(current.processes.invocationDescriptors.native, 0);
+        assert.equal(current.processes.nativeExecutionMemory.sessionBytes, 0);
+        assert.equal(current.processes.nativeExecutionMemory.attemptBytes, 0);
+      }, { timeout: 5000, interval: 25 });
+    }
     const limitedState = await cluster.state(node);
     assert.equal(limitedState.webSockets.limitPerNode, 2);
     const otherState = await cluster.state(otherNode);
@@ -286,13 +297,13 @@ async function webSocketAdmission(cluster, { handshakesOnly = false } = {}) {
     const a = await open(node, first);
     if (handshakesOnly) {
       const firstUpgrade = await descriptorState(1);
-      assert.ok(firstUpgrade.native >= 1);
+      assert.equal(firstUpgrade.native, 1);
       console.log('First upgrade', firstUpgrade);
       streamingDecline = await decline(first);
       streamingDecline.on('error', () => {});
       assert.equal(streamingDecline.statusCode, 403);
       const withDecline = await descriptorState(1);
-      assert.ok(withDecline.native <= firstUpgrade.native, 'the same Worker reuses its live execution session');
+      assert.equal(withDecline.native, firstUpgrade.native, 'the same Worker reuses its live execution session');
       assert.ok(withDecline.ingress >= 3, 'the declined upgrade still owns its streaming HTTP descriptor');
       console.log('Declined upgrade still streaming', withDecline);
     }
