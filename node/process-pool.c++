@@ -2682,39 +2682,33 @@ public:
   }
 
   kj::Promise<void> writeDurableParentControl(ProcessGeneration& p, kj::UnixEventPort::FdObserver& observer) {
-    auto& registry = *p.durableBudgets;
+    auto control = p.durableBudgets->control;
+    kj::UnixEventPort::FdObserver wake(eventPort, control->wakeDescriptor(),
+        kj::UnixEventPort::FdObserver::OBSERVE_READ);
     auto drain = v1::rpc::NATIVE_EXECUTION_DRAIN_CONTROL;
-    size_t offset = 0;
-    bool writingDrain = false;
     for (;;) {
-      if (offset == 0) writingDrain = registry.drainPending;
-      if (!writingDrain && registry.sqlOutgoing.empty()) {
-        auto ready = kj::newPromiseAndFulfiller<void>();
-        registry.controlWake = kj::mv(ready.fulfiller);
-        KJ_DEFER(registry.controlWake = kj::none);
-        co_await ready.promise;
+      control->clearWake();
+      const bool writingDrain = control->takeDrain();
+      auto frame = writingDrain ? nullptr : control->takeSql();
+      if (!writingDrain && !frame) {
+        co_await wake.whenBecomesReadable();
         continue;
       }
-      auto bytes = writingDrain ? kj::arrayPtr(&drain, 1).asBytes() : registry.sqlOutgoing.front()->words.asBytes();
-      const auto written = send(p.parentWrite, bytes.begin() + offset, bytes.size() - offset,
-          MSG_DONTWAIT | MSG_NOSIGNAL);
-      if (written < 0 && errno == EINTR) continue;
-      if (written < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-        co_await observer.whenBecomesWritable();
-        continue;
-      }
-      if (written <= 0) co_return;
-      offset += written;
-      if (offset == bytes.size()) {
-        if (writingDrain) {
-          registry.drainPending = false;
-        } else {
-          fprintf(stderr, "[native-shared-sql-test] sent generation=%llu ticket=%llu\n",
-              (unsigned long long)p.generation, (unsigned long long)registry.sqlOutgoing.front()->ticket);
-          registry.sqlOutgoing.pop_front();
+      auto bytes = writingDrain ? kj::arrayPtr(&drain, 1).asBytes() : frame->words.asBytes();
+      size_t offset = 0;
+      while (offset < bytes.size()) {
+        const auto written = send(p.parentWrite, bytes.begin() + offset, bytes.size() - offset,
+            MSG_DONTWAIT | MSG_NOSIGNAL);
+        if (written < 0 && errno == EINTR) continue;
+        if (written < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+          co_await observer.whenBecomesWritable();
+          continue;
         }
-        offset = 0;
+        if (written <= 0) co_return;
+        offset += written;
       }
+      if (!writingDrain) fprintf(stderr, "[native-shared-sql-test] sent generation=%llu ticket=%llu\n",
+          (unsigned long long)p.generation, (unsigned long long)frame->ticket);
     }
   }
   kj::Promise<void> readDurableBudgets(ProcessGeneration& p, kj::UnixEventPort::FdObserver& observer) {
@@ -3186,7 +3180,7 @@ public:
   }
   bool readyForDispatch(const ProcessGeneration& p) const {
     return p.pid > 0 && p.state == "ready" && p.runtime &&
-        (!p.durableBudgets || p.durableBudgets->connected);
+        (!p.durableBudgets || p.durableBudgets->control->isConnected());
   }
   // ---- Rotation ----
   void track(uint64_t id, const std::string& status, uint64_t rotationId = 0) {

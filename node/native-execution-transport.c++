@@ -317,8 +317,8 @@ kj::Promise<NativeRpcSession::Use> NativeExecutionTransport::registerSharedSessi
       if (auto transport = owner.lock()) transport->forgetSharedExecution(id, expected);
     });
   }
-  tasks.add(socket->onDisconnect().then([this, id, expected] {
-    if (durableBudgets) durableBudgets->cancelSessionSql(id);
+  tasks.add(socket->onDisconnect().then([this, id, expected, identity = sharedExecutions.at(id).endpoint] {
+    if (durableBudgets) durableBudgets->control->cancelSessionSql(identity);
     forgetSharedExecution(id, expected);
   }));
   tasks.add(socket->observeDrain([durable = threadedDurable, id, generation] {
@@ -602,9 +602,8 @@ kj::Promise<v1::rpc::EventDispatcher::Client> NativeExecutionTransport::openThre
       capnp::Capability::Client budgetToken = nullptr;
       KJ_IF_SOME(token, budgetLifetime) {
         if (threadedDurable) {
-          KJ_REQUIRE(durableBudgets != nullptr && durableBudgets->connected, "durable budget channel disconnected");
-          KJ_REQUIRE(durableBudgets->nextTicket != 0, "durable budget ticket overflow");
-          budgetTicket = durableBudgets->nextTicket++;
+          KJ_REQUIRE(durableBudgets != nullptr && durableBudgets->control->isConnected(), "durable budget channel disconnected");
+          budgetTicket = durableBudgets->control->allocateTicket();
           KJ_ASSERT(durableBudgets->tokens.emplace(budgetTicket, capnp::Capability::Client(token)).second);
         } else {
           budgetToken = kj::heap<ThreadedBudgetLifetime>(connection, capnp::Capability::Client(token));
@@ -654,14 +653,14 @@ kj::Promise<v1::rpc::EventDispatcher::Client> NativeExecutionTransport::openThre
         sequence = attempt.sequence;
         if (threadedSql) {
           KJ_REQUIRE(budgetTicket != 0, "shared SQL must have a durable budget ticket");
-          if (!durableBudgets->reserveSql(budgetTicket, attempt, sharedMemory))
+          if (!durableBudgets->control->reserveSql(budgetTicket, attempt, sharedMemory))
             refuseCapacity("native SQL cancellation memory");
           auto identified = std::make_shared<NativeExecutionAttempt>(
               NativeExecutionAttempt{endpoint, kj::str(attempt.invocationId), sequence});
           operation->lifetime->closeSqlInput = [runtime = weak_from_this(), ticket = budgetTicket, identified,
               session = connection.weak()] {
             auto owner = runtime.lock();
-            if (!owner || !owner->durableBudgets->cancelSql(ticket)) return;
+            if (!owner || !owner->durableBudgets->control->cancelSql(ticket)) return;
             if (auto pending = session.lock()) {
               auto cancel = NativeExecutionAttempt{
                 identified->endpoint, kj::str(identified->invocationId), identified->sequence};
@@ -691,7 +690,7 @@ kj::Promise<v1::rpc::EventDispatcher::Client> NativeExecutionTransport::openThre
           if (opened.is<NativeExecutionPrepared>()) {
             KJ_REQUIRE(opened.get<NativeExecutionPrepared>().budgetAccepted,
                 "durable execution did not accept its SQL budget ticket");
-            registry->acknowledgeSql(ticket);
+            registry->control->acknowledgeSql(ticket);
           } else {
             registry->finish(ticket);
           }
