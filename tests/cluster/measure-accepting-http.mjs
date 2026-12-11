@@ -1,25 +1,36 @@
 // Local ARM64 Docker diagnostic, not the hosted four-vCPU acceptance result.
 import assert from 'node:assert/strict';
-import { appendFile, mkdtemp, readFile, writeFile } from 'node:fs/promises';
+import { appendFile, mkdtemp, readFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { recordNodePerf } from './main-thread-profile/accepting-perf.mjs';
 const [repo, kernel, binaries, output, loopArg, roundArg, workerArg = "8"] = process.argv.slice(2);
-const loops = Number(loopArg), round = Number(roundArg), workers = Number(workerArg);
+const loops = loopArg === 'unset' ? null : Number(loopArg), round = Number(roundArg), workers = Number(workerArg);
+const clientsToRun = (process.env.COWORKERD_CPU_CLIENTS ?? '32').split(',').map(Number);
+const warmMs = Number(process.env.COWORKERD_CPU_WARM_MS ?? 8000);
+const measureMs = Number(process.env.COWORKERD_CPU_MEASURE_MS ?? 10000);
+const perfImage = process.env.COWORKERD_CPU_PERF_IMAGE;
+const buildRecord = process.env.COWORKERD_CPU_BUILD_RECORD
+  ? JSON.parse(await readFile(process.env.COWORKERD_CPU_BUILD_RECORD, 'utf8')) : null;
+const binarySha256 = createHash('sha256').update(await readFile(join(binaries, 'coworkerd'))).digest('hex');
+if (buildRecord) assert.equal(buildRecord.binaries.coworkerd, binarySha256, 'build record matches the measured node');
+assert.ok(clientsToRun.length > 0 && clientsToRun.every(value => Number.isInteger(value) && value > 0));
+assert.ok(Number.isInteger(warmMs) && warmMs > 0 && Number.isInteger(measureMs) && measureMs > 0);
 assert.ok([1, 8].includes(workers));
 const targets = Array.from({length: workers}, (_, i) => "plain" + i);
-assert.ok([0, 1, 2, 4].includes(loops) && [1, 2].includes(round));
+assert.ok([null, 0, 1, 2, 4].includes(loops) && Number.isInteger(round) && round > 0);
 const { Cluster, eventually } = await import(pathToFileURL(join(repo, 'tests/cluster/cluster.mjs')));
 process.env.COWORKERD_CLUSTER_BIN_DIR = binaries;
 const abort = new AbortController();
 for (const name of ['SIGINT', 'SIGTERM']) process.once(name, () => abort.abort(new Error(name)));
-const directory = await mkdtemp(join(tmpdir(), 'cow-c-95-cpu-'));
+const directory = await mkdtemp(join(tmpdir(), 'accepting-http-cpu-'));
 const cluster = new Cluster(directory, kernel, abort.signal, {
   singleNode: true, productRoot: repo, nodeComposeResources: { cpus: 4 },
   configureNode: () => ({ ingressPlacement: true, quarantineProcesses: 0,
     processPool: { count: workers === 1 ? 1 : 4 }, durableObjects: { processes: 0 } }),
-  nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: String(loops) }),
+  nodeEnvironment: () => loops === null ? {} : { COWORKERD_FORWARDING_LOOPS_FOR_TEST: String(loops) },
 });
 const record = row => appendFile(output, JSON.stringify({ loops, round, workers, ...row }) + '\n');
 const clientImage = 'node:22-trixie@sha256:f92a4668ece057eff6b83ed531b5f6277892b5c8fa8c1df4ea4ef470bf92b91e';
@@ -42,18 +53,26 @@ try {
   assert.match(container, /^[0-9a-f]{12,64}$/);
   const source = join(repo, 'tests/cluster/database-throughput-client.mjs');
   await record({ type: 'identity', pids, generations: children.map(p => ({pid: p.pid, generation: p.generation})),
-    binarySha256: createHash('sha256').update(await readFile(join(binaries, 'coworkerd'))).digest('hex'),
+    fixtureCommit: await cluster.command('git', ['-C', repo, 'rev-parse', 'HEAD']),
+    fixtureStatus: await cluster.command('git', ['-C', repo, 'status', '--porcelain']),
+    binarySha256, buildRecord,
+    kernelSha256: createHash('sha256').update(await readFile(join(kernel, 'coworkerd-threaded'))).digest('hex'),
     clientSha256: createHash('sha256').update(await readFile(source)).digest('hex'),
+    warmMs, measureMs, perfImage: perfImage ?? null,
+    platform: await cluster.compose(['exec', '-T', node, 'uname', '-smr']),
     nodeCpuMax: await cluster.compose(['exec', '-T', node, 'cat', '/sys/fs/cgroup/cpu.max']),
     threads: await cluster.compose(['exec', '-T', node, '/bin/sh', '-c',
       'for t in /proc/"$1"/task/*; do printf "%s " "${t##*/}"; cat "$t/comm"; done', 'sh', String(pids.node)]) });
-  for (const clients of [32]) {
+  for (const clients of clientsToRun) {
     const args = { operation: 'worker-only', clients, targets, ids: targets.map(() => 0),
-      warmMs: 8000, measureMs: 10000, pids, clockWindow: true, threadDetails: true };
+      warmMs, measureMs, pids, clockWindow: true, threadDetails: true };
     const quotaBefore = await cluster.compose(['exec', '-T', node, 'cat', '/sys/fs/cgroup/cpu.stat']);
-    const result = JSON.parse(await cluster.command('docker', ['run', '--rm', '--network', cluster.project + '_frontend',
+    const drive = async () => JSON.parse(await cluster.command('docker', ['run', '--rm', '--network', cluster.project + '_frontend',
       '--pid', 'container:' + container, '--mount', 'type=bind,src=' + source + ',dst=/client.mjs,readonly',
-      clientImage, 'node', '/client.mjs', 'http://' + node + ':8930/' + tenant.name, JSON.stringify(args)], { timeout: 60000 }));
+      clientImage, 'node', '/client.mjs', 'http://' + node + ':8930/' + tenant.name, JSON.stringify(args)],
+    { timeout: warmMs + measureMs + 30000 }));
+    const result = perfImage ? await recordNodePerf({ cluster, container, pid: pids.node, image: perfImage,
+      directory: output + '.clients-' + clients + '.perf', seconds: Math.ceil((warmMs + measureMs) / 1000) + 10, drive }) : await drive();
     const quotaAfter = await cluster.compose(['exec', '-T', node, 'cat', '/sys/fs/cgroup/cpu.stat']);
     await record({ type: 'window', ...result, quotaBefore, quotaAfter });
     assert.equal(result.warmup.failures, 0); assert.equal(result.measurement.failures, 0);
@@ -62,4 +81,7 @@ try {
     for (const child of children) assert.ok(after.processes.entries.some(p =>
       p.pid === child.pid && p.generation === child.generation && p.state === 'ready')); 
   }
+} catch (error) {
+  await cluster.diagnostics('cpu-profile', error);
+  throw error;
 } finally { await cluster.close(); }
