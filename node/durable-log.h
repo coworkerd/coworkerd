@@ -395,9 +395,13 @@ public:
     // The shipping startup leaves this empty until recovery and durable
     // retirement are available. File operations then go through the worker.
     std::shared_ptr<PeerJournalWorker> peerJournal;
+    // Opt in only with the protected journal activation prerequisites.
+    bool evictSyncedPeerPayloads = false;
     // Component fixture for testing append receipts independently of the worker.
     std::function<kj::Promise<PeerJournalFile::Position>(PeerJournalSource, std::shared_ptr<const std::string>)>
         appendPeerJournal;
+    // Fault injection after a real append and before the holder validates the receipt.
+    std::function<void(uint64_t&, PeerJournalFile::Position&)> peerJournalReceiptForTest;
   };
   DurableLog(Settings settings, const ObjectStoreConfig& store, kj::Network& network, kj::Timer& timer,
       kj::LowLevelAsyncIoProvider& lowLevel, const MembershipView& membership, Hooks hooks);
@@ -762,6 +766,7 @@ private:
     bool failed = false;
     std::weak_ptr<PeerRecoveryStaging> staging;
   };
+  using PeerEvictionKey = std::pair<uint64_t, uint64_t>;  // File generation, local insertion order.
   // What this node buffers for one owner it is a peer of.
   struct PeerBuffer {
     std::string nodeId, instance;
@@ -771,12 +776,13 @@ private:
     std::optional<kj::ForkedPromise<void>> appendTail;
     // An uncompleted retry is compared at admission so pipelined calls can
     // release their payloads before the ordered completion runs.
-    struct HeldRetry { uint64_t sequence; size_t nextOffset; };
+    struct HeldRetry { uint64_t sequence; size_t nextOffset; kj::TimePoint expiresAt; };
     struct HeldMatch { uint64_t sequence; bool diskOnly; uint32_t declaredRecordBytes = 0; };
     std::optional<HeldRetry> heldRetry;
     std::shared_ptr<FragmentedJournalRetry> fragmentedJournalRetry;
     bool needsAppendStart = false;
-    std::optional<HeldMatch> matchHeldAppend(std::string_view chunk, bool partial, uint32_t recordOffset);
+    std::optional<HeldMatch> matchHeldAppend(
+        std::string_view chunk, bool partial, uint32_t recordOffset, kj::TimePoint retryExpiry);
     uint64_t acceptedSeq = 0, droppedTo = 0, bytes = 0, records = 0, refusedRecords = 0;
     double openedAtMs = 0, lastAppendMs = 0;
     std::string fragment;                  // the pieces of a record whose last call has not come yet
@@ -790,13 +796,13 @@ private:
       std::vector<uint32_t> retryChunkChecksums;
       uint32_t encodedLength;
       uint64_t indexCharge;
+      std::optional<PeerEvictionKey> eviction;
     };
     std::map<uint64_t, HeldPosition> positions;
     // Appended records awaiting a successful credit check. Keep their bytes
     // for exact retry matching and leave them out of the live recovery tail.
     std::set<uint64_t> uncredited;
     std::map<std::string, std::set<uint64_t>, std::less<>> byObject;
-    uint64_t forgetPosition(uint64_t sequence);
     std::set<uint64_t> isolated;          // a late append cannot undo DROP on a replacement stream
     // Records refused as fenced that no drop or trim has covered. The sequence answered stays below the lowest of
     // them, so no later record makes the refused one count as held at an owner that reads the answers cumulatively
@@ -822,6 +828,9 @@ private:
       std::vector<uint32_t> retryChunkChecksums = {}, uint64_t indexCharge = 0);
   uint64_t peerJournalIndexLimit() const;
   static uint64_t peerJournalRecordCharge(const LogRecord& record, size_t retryChecksumCapacity);
+  void forgetPeerPosition(PeerBuffer& buffer, uint64_t sequence);
+  bool evictSyncedPeerPayloadBatch();
+  kj::Promise<void> evictSyncedPeerPayloadLoop();
   PeerBuffer* currentPersistentIncoming(uint64_t streamId);
   bool persistentControlOwner(const PeerBuffer& buffer) const;
   kj::Promise<void> controlPersistentIncoming(uint64_t streamId, size_t positions,
@@ -910,6 +919,7 @@ private:
   friend struct DurableLogChannelTest;
   friend struct DurableTailTest;
   friend void runPeerJournalCreditTests();
+  friend void runPeerJournalReceiverEpochTests();
   kj::Promise<void> readChannel(Channel& channel);
   bool consumeChannelInbox(Channel& channel, bool sliced);
   void onMessage(Channel& channel, std::string_view message);
@@ -1506,6 +1516,11 @@ private:
   std::map<uint64_t, InFlight> inFlight;         // nodeSeq -> what waits for its peers
   uint64_t nextStreamId = 0, incomingBytes = 0, pendingPeerAppendBytes = 0;
   uint64_t peerJournalIndexBytes = 0;  // Protected record reservations and retained index entries.
+  uint64_t peerEvictionSerial = 0, evictedPeerPayloadBytes = 0;
+  std::optional<PeerEvictionKey> peerEvictionCursor;
+  // A protected buffer keeps its address on reconnect. TRIM and DROP remove
+  // the candidate before erasing its indexed position.
+  std::map<PeerEvictionKey, std::pair<PeerBuffer*, uint64_t>> peerEvictions;
   std::weak_ptr<PeerRecoveryStaging> peerRecoveryStaging;
   std::weak_ptr<PeerTailReplyReservation> peerTailReply;
   static constexpr size_t MAX_PENDING_PEER_APPEND_CALLS = 4096;

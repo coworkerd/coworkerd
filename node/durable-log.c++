@@ -4151,6 +4151,7 @@ kj::Promise<void> DurableLog::run() {
   tasks.add(peerLoop());
   tasks.add(sealLoop());
   tasks.add(housekeeping());
+  if (hooks.peerJournal && hooks.evictSyncedPeerPayloads) tasks.add(evictSyncedPeerPayloadLoop());
   tasks.add(healLoop());
   tasks.add(alarmLoop());
   tasks.add(usageLoop());
@@ -9738,7 +9739,8 @@ uint64_t DurableLog::peerJournalRecordCharge(const LogRecord& record, size_t ret
   // when several records share it, with room for tree and allocator overhead.
   constexpr uint64_t fixed = sizeof(std::pair<const uint64_t, std::string>) +
       sizeof(std::pair<const uint64_t, PeerBuffer::HeldPosition>) + 2 * sizeof(uint64_t) +
-      sizeof(std::pair<const std::string, std::set<uint64_t>>) + 5 * 64;
+      sizeof(std::pair<const std::string, std::set<uint64_t>>) +
+      sizeof(std::pair<const PeerEvictionKey, std::pair<PeerBuffer*, uint64_t>>) + 6 * 64;
   return fixed + 2 * (record.objectName.capacity() + 1) + record.storageId.capacity() + 1 +
       record.facetName.capacity() + 1 + retryChecksumCapacity * sizeof(uint32_t);
 }
@@ -9803,8 +9805,13 @@ bool DurableLog::holdIncoming(PeerBuffer& buffer, LogRecord&& record, const std:
     std::string().swap(record.frameBytes);
     std::string().swap(record.header);
     buffer.byObject[record.objectName].insert(sequence);
-    buffer.positions.emplace(sequence, PeerBuffer::HeldPosition{std::move(record), receiptEpoch, part, journalLocation,
-        std::move(retryChunkChecksums), uint32_t(encoded.size()), indexCharge});
+    auto& position = buffer.positions.emplace(sequence, PeerBuffer::HeldPosition{
+        std::move(record), receiptEpoch, part, journalLocation, std::move(retryChunkChecksums),
+        uint32_t(encoded.size()), indexCharge, std::nullopt}).first->second;
+    if (hooks.evictSyncedPeerPayloads && journalLocation) {
+      position.eviction = PeerEvictionKey{journalLocation->generation, ++peerEvictionSerial};
+      peerEvictions.emplace(*position.eviction, std::pair{&buffer, sequence});
+    }
     if (receiptEpoch) buffer.uncredited.insert(sequence);
   }
   if (!receiptEpoch) buffer.acceptedSeq = std::max(buffer.acceptedSeq, sequence);
@@ -9905,7 +9912,8 @@ kj::Promise<DurableLog::AppendResult> DurableLog::appendPersistentIncoming(
   buffer.needsAppendStart = false;
   if (recordOffset == 0) buffer.fragmentedJournalRetry.reset();
   const bool continuingRetry = recordOffset != 0 && buffer.heldRetry.has_value();
-  const auto heldMatch = buffer.matchHeldAppend(bytes, partial, recordOffset);
+  const auto heldMatch = buffer.matchHeldAppend(bytes, partial, recordOffset,
+      timer.now() + settings.peerTimeoutMs * kj::MILLISECONDS);
   const auto duplicate = heldMatch && !heldMatch->diskOnly ? std::optional(heldMatch->sequence) : std::nullopt;
   std::optional<JournalRetry> journalRetry;
   auto fragmented = buffer.fragmentedJournalRetry;
@@ -10257,12 +10265,15 @@ kj::Promise<DurableLog::AppendResult> DurableLog::appendPersistentRecord(
     const auto limit = peerJournalIndexLimit();
     if (charge > limit - std::min(peerJournalIndexBytes, limit)) {
       ++bufferRefusals;
+      ++buffer->refusedRecords;
       co_return AppendResult{0, "full: peer journal record index budget"};
     }
     peerJournalIndexBytes += charge;
     indexCharge = charge;
     auto appended = co_await worker->append(std::move(*validated), admittedAt);
     if (!appended.position) co_return AppendResult{0, std::move(appended.refusal)};
+    if (hooks.peerJournalReceiptForTest)
+      hooks.peerJournalReceiptForTest(appended.dataGeneration, *appended.position);
     KJ_REQUIRE(appended.dataGeneration != 0, "the peer journal returned a receipt without a file generation");
     receipt = *appended.position;
     journalLocation = PeerJournalDataLocation{appended.dataGeneration, receipt};
@@ -10308,7 +10319,7 @@ static std::optional<FramedRecordPrefix> framedRecordPrefix(std::string_view fra
 }
 
 std::optional<DurableLog::PeerBuffer::HeldMatch> DurableLog::PeerBuffer::matchHeldAppend(
-    std::string_view chunk, bool partial, uint32_t recordOffset) {
+    std::string_view chunk, bool partial, uint32_t recordOffset, kj::TimePoint retryExpiry) {
   const auto retry = std::exchange(heldRetry, std::nullopt);
   std::optional<FramedRecordPrefix> prefix;
   uint64_t sequence;
@@ -10333,7 +10344,7 @@ std::optional<DurableLog::PeerBuffer::HeldMatch> DurableLog::PeerBuffer::matchHe
   const auto remaining = encoded.size() - matched;
   if (chunk.empty() || chunk.size() > remaining || partial != (chunk.size() < remaining) ||
       encoded.substr(matched, chunk.size()) != chunk) return std::nullopt;
-  if (partial) heldRetry = HeldRetry{sequence, 4 + matched + chunk.size()};
+  if (partial) heldRetry = HeldRetry{sequence, 4 + matched + chunk.size(), retryExpiry};
   return HeldMatch{sequence, false};
 }
 
@@ -10343,17 +10354,67 @@ bool DurableLog::PeerBuffer::holdsFramed(std::string_view framed) const {
       (held.contains(prefix->sequence) || prefix->sequence <= droppedTo || isolated.contains(prefix->sequence));
 }
 
-uint64_t DurableLog::PeerBuffer::forgetPosition(uint64_t sequence) {
-  uncredited.erase(sequence);
-  auto position = positions.find(sequence);
-  if (position == positions.end()) return 0;
-  auto indexed = byObject.find(position->second.record.objectName);
-  KJ_DASSERT(indexed != byObject.end() && indexed->second.contains(sequence));
+void DurableLog::forgetPeerPosition(PeerBuffer& buffer, uint64_t sequence) {
+  buffer.uncredited.erase(sequence);
+  auto position = buffer.positions.find(sequence);
+  if (position == buffer.positions.end()) return;
+  auto indexed = buffer.byObject.find(position->second.record.objectName);
+  KJ_DASSERT(indexed != buffer.byObject.end() && indexed->second.contains(sequence));
   indexed->second.erase(sequence);
-  if (indexed->second.empty()) byObject.erase(indexed);
-  const auto indexCharge = position->second.indexCharge;
-  positions.erase(position);
-  return indexCharge;
+  if (indexed->second.empty()) buffer.byObject.erase(indexed);
+  if (position->second.eviction) peerEvictions.erase(*position->second.eviction);
+  peerJournalIndexBytes -= position->second.indexCharge;
+  buffer.positions.erase(position);
+}
+
+bool DurableLog::evictSyncedPeerPayloadBatch() {
+  constexpr size_t MAX_PAYLOADS = 64;
+  constexpr uint64_t MAX_BATCH_BYTES = 8u << 20;
+  if (peerEvictions.empty()) {
+    peerEvictionCursor.reset();
+    return false;
+  }
+  const auto coverage = hooks.peerJournal->snapshot().syncedDataGeneration;
+  const auto now = timer.now();
+  uint64_t released = 0;
+  auto candidate = peerEvictionCursor ? peerEvictions.upper_bound(*peerEvictionCursor) : peerEvictions.begin();
+  for (size_t n = 0; n < MAX_PAYLOADS && candidate != peerEvictions.end() && candidate->first.first <= coverage; ++n) {
+    auto entry = candidate++;
+    auto [buffer, sequence] = entry->second;
+    const bool pinned = buffer->heldRetry && buffer->heldRetry->sequence == sequence;
+    if (pinned && buffer->heldRetry->expiresAt > now) {
+      peerEvictionCursor = entry->first;
+      continue;
+    }
+    auto& payload = buffer->held.at(sequence);
+    // One oversized record can still make progress on its own.
+    if (released && payload.size() > MAX_BATCH_BYTES - released) return true;
+    peerEvictionCursor = entry->first;
+    if (pinned) {
+      // An abandoned prefix cannot pin a synced payload indefinitely. The
+      // next continuation must start over and verify from the disk receipt.
+      buffer->heldRetry.reset();
+      buffer->needsAppendStart = true;
+    }
+    released += payload.size();
+    buffer->bytes -= payload.size();
+    incomingBytes -= payload.size();
+    evictedPeerPayloadBytes += payload.size();
+    std::string().swap(payload);
+    buffer->positions.at(sequence).eviction.reset();
+    peerEvictions.erase(entry);
+    if (released >= MAX_BATCH_BYTES) break;
+  }
+  if (candidate != peerEvictions.end() && candidate->first.first <= coverage) return true;
+  peerEvictionCursor.reset();
+  return false;
+}
+
+kj::Promise<void> DurableLog::evictSyncedPeerPayloadLoop() {
+  for (;;) {
+    const bool more = evictSyncedPeerPayloadBatch();
+    co_await timer.afterDelay((more ? 1 : 50) * kj::MILLISECONDS);
+  }
 }
 
 void DurableLog::trimIncoming(uint64_t streamId, uint64_t upTo) {
@@ -10364,7 +10425,7 @@ void DurableLog::trimIncoming(uint64_t streamId, uint64_t upTo) {
     if (entry->first > upTo) break;
     incomingBytes -= std::min<uint64_t>(incomingBytes, entry->second.size());
     buffer.bytes -= std::min<uint64_t>(buffer.bytes, entry->second.size());
-    peerJournalIndexBytes -= buffer.forgetPosition(entry->first);
+    forgetPeerPosition(buffer, entry->first);
     entry = buffer.held.erase(entry);
   }
   buffer.droppedTo = std::max(buffer.droppedTo, upTo);
@@ -10379,7 +10440,7 @@ void DurableLog::dropIncoming(uint64_t streamId, const std::vector<uint64_t>& se
   for (auto sequence : sequences) {
     if (!buffer.receiverEpoch || sequence > buffer.droppedTo) buffer.isolated.insert(sequence);
     buffer.fencedSeqs.erase(sequence);
-    peerJournalIndexBytes -= buffer.forgetPosition(sequence);
+    forgetPeerPosition(buffer, sequence);
     auto entry = buffer.held.find(sequence);
     if (entry == buffer.held.end()) continue;
     incomingBytes -= std::min<uint64_t>(incomingBytes, entry->second.size());
@@ -11178,7 +11239,7 @@ std::string DurableLog::json() const {
         << journal.syncedDataGeneration << "\",\"oldestUnsyncedMs\":"
         << journal.oldestUnsynced.count() << ",\"refusal\":" << quote(journal.refusal)
         << ",\"recordIndexBytes\":\"" << peerJournalIndexBytes << "\",\"recordIndexLimitBytes\":\""
-        << peerJournalIndexLimit() << "\""
+        << peerJournalIndexLimit() << "\",\"evictedPayloadBytes\":\"" << evictedPeerPayloadBytes << "\""
         << ",\"restartRequired\":" << (journal.restartRequired ? "true" : "false")
         << ",\"failedSyncFile\":" << (journal.failedSyncFile.empty() ? "null" : quote(journal.failedSyncFile)) << "}";
   }
