@@ -84,6 +84,8 @@ public:
   PreExecutionRefusal preExecutionRefusal = PreExecutionRefusal::NONE;
   bool upgradedToWebSocket = false;
   std::function<void(PreExecutionRefusal, kj::StringPtr)> onNativeRefused;
+  // The open ended before any of it was submitted to the process: a refusal here in the node, or a failure on the way.
+  std::function<void()> onNeverSent;
   std::shared_ptr<NativeInvocationOutcomes> nativeOutcomes;
   bool ordinaryCpuHeadroom = true;
 private:

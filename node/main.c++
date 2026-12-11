@@ -3384,6 +3384,9 @@ private:
               ? "owner-unavailable" : "capacity-rejected",
           std::string(message.cStr()));
     };
+    if (slot && durable) process->onNeverSent = [slotRef = std::weak_ptr<AdmissionSlot>(slot)] {
+      if (auto pending = slotRef.lock()) pending->objectHold.neverSent();
+    };
     const bool threadedSql = durable && durable->sqlDeadline && durable->platformClass && process->threadedDurableRole();
     if (!durable) process->ordinaryCpuHeadroom = !nodeCpu.full(monotonicTimeMs());
     if (slot) slot->threadedSql = threadedSql;
@@ -3395,6 +3398,7 @@ private:
     coworkerd::ExecutionGrant grant(invocationId, sequence, static_cast<uint64_t>(generation),
         process->processId, process->generation, version->definitionHash,
         std::string(descriptor.cStr(), descriptor.size()), threadedSql);
+    if (slot) slot->objectHold.sent();
     auto opened = runtime.open(process, std::move(grant),
         slot ? slot->nativeProps : NativeProps(), kj::mv(token),
         slot ? slot->requestLease : nullptr, threadedDurable ? slot : nullptr);
@@ -9062,7 +9066,6 @@ private:
         }
       }
       auto opened = server.openDurable(version, target, request.allocation, slot, durableLog, retired.get());
-      slot->objectHold.sent();
       // A durable HTTP response can return admission before this activity ends.
       slot->beginObjectActivity(target.key(), target.hops);
       slot->outcome = [this, line, target, process = slot->process, started](uint status, const std::string& code) {

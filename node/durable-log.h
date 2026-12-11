@@ -493,7 +493,7 @@ public:
   kj::Promise<void> waitForAlarmRebuild(const ObjectIdentity&);
   kj::Promise<void> waitForAlarmRebuild(const std::string& ns, const std::string& object);
   // One request's place in the registration of its object. While it exists the object stays with the generation it
-  // was reserved for. It belongs to the event loop of this log: sent() and the end of the hold are calls into the log.
+  // was reserved for. It belongs to the event loop of this log.
   class ObjectHold {
   public:
     ObjectHold() = default;
@@ -501,23 +501,30 @@ public:
     ObjectHold& operator=(ObjectHold&& other) noexcept;
     ~ObjectHold() { finish(); }
     KJ_DISALLOW_COPY(ObjectHold);
-    // The request was sent, or it is not certain that it was not: the process may open the object's files for it.
+    // The request goes to whoever sends it, so from here on it may reach the process. Called in the same turn as the
+    // reservation, before the request is handed over: nobody else ever sees an object with a hold that was not sent.
     void sent();
-    // Ends the hold. One that was never sent takes its registration back, so that the object is bound to nothing that
-    // a process has not received. Nothing happens the second time, or for an empty hold.
+    // Proof that the request did not leave and never will. Ends the hold, and the object is as if it had never been
+    // there, whatever other requests registered.
+    void neverSent();
+    // Ends the hold. After sent() the process may still open the object's files for the request; before it this is the
+    // same as neverSent(). Nothing happens after the hold's end, or for an empty hold.
     void finish();
 
   private:
     friend class DurableLog;
-    ObjectHold(DurableLog& log, std::string objectName, std::string channel);
+    ObjectHold(DurableLog& log, std::string objectName, std::string channel, std::optional<uint64_t> expectedOpen)
+        : log(&log), objectName(std::move(objectName)), channel(std::move(channel)), expectedOpen(expectedOpen) {}
     DurableLog* log = nullptr;
     std::string objectName, channel;
+    // Object::opens at a reservation that counts in Object::dispatchPending.
+    std::optional<uint64_t> expectedOpen;
     bool unsent = true;
   };
   // A refusal (`ready` is false) comes with an empty hold, and so does the answer of a log that is off.
   struct ObjectReservation: ObjectReady { ObjectHold hold; };
-  // After selecting a durable generation, before the request is sent: the check and the registration are one step, so
-  // that another request cannot prepare these files for another generation in between.
+  // After selecting a durable generation, before the request is handed over: the check and the registration are one
+  // step, so that another request cannot prepare these files for another generation in between.
   ObjectReservation reserveObject(const ObjectIdentity& identity, const std::string& processId,
       uint64_t generation, std::string_view definition = {});
   uint64_t sqlWalFrameLimitBytes(const RootStorageRef& storage) const;
@@ -659,16 +666,16 @@ private:
     uint64_t openEpoch = 0, openGeneration = 0, positionNodeEpoch = 0;
     // Memory only: the last process generation given these files, including before FROM_OPEN arrives.
     std::string dispatchedChannel;
-    // The last generation a request was sent to. It differs from dispatchedChannel while only holds that were not sent
-    // name that generation.
-    std::string sentChannel;
+    // Whether a request may have reached it. Until then nothing but the holds that name it keeps the object there.
+    bool dispatchSent = false;
     std::string threadedDefinition;
     kj::Maybe<kj::TimePoint> definitionDrainDeadline;
-    struct Holders { uint64_t requests = 0, connections = 0, unsentRequests = 0; };
+    struct Holders { uint64_t requests = 0, connections = 0; };
     std::map<std::string, Holders> holders;
-    // Whether the generation may still open the files: for a hold that was not sent yet, or for a request that was sent.
-    enum class DispatchPending { NO, HELD, SENT };
-    DispatchPending dispatchPending = DispatchPending::NO;
+    // The requests that found the files closed, since the generation opened them last: it may still open them for each.
+    uint64_t dispatchPending = 0;
+    // Memory only: how many times a generation opened one of the files.
+    uint64_t opens = 0;
     bool cacheOpen = false, recoveryPublished = false;
     uint64_t rebuilds = 0, repairs = 0;
     double lastRebuildMs = 0;
@@ -1206,8 +1213,8 @@ private:
   bool hasLiveHolders(const Object& object) const;
   ObjectReady prepareObjectDispatch(Object* object, const ObjectIdentity& identity, const std::string& target,
       std::string_view definition);
-  void objectHoldSent(const std::string& objectName, const std::string& channel);
-  void objectHoldFinished(const std::string& objectName, const std::string& channel, bool unsent);
+  void objectNeverSent(const std::string& objectName, const std::string& channel, std::optional<uint64_t> expectedOpen);
+  void objectRequestFinished(const std::string& objectName, const std::string& channel);
   static void finishObjectHolder(Object& object, const std::string& channel, bool connection);
   bool hasLiveDispatch(const Object& object) const;
   void channelEnded(Channel& channel, const std::string& reason);
