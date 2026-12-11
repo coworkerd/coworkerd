@@ -13864,7 +13864,6 @@ int run(Launch launch) {
   fs::create_directories(runDirectory);
   fs::permissions(runDirectory, fs::perms::owner_all, fs::perm_options::replace);
   const auto bindingSocket = (runDirectory / "binding.sock").string(), sourceSocket = (runDirectory / "source.sock").string();
-  const auto forwardingCount = environmentUnsigned("COWORKERD_FORWARDING_LOOPS_FOR_TEST", 0, 4);
   std::vector<std::string> bindingLoopSockets, bindingLoopAddresses;
   for (unsigned i = 0; i < forwardingCount; ++i) {
     bindingLoopSockets.push_back((runDirectory / ("binding-" + std::to_string(i + 1) + ".sock")).string());
