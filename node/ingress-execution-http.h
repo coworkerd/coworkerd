@@ -74,18 +74,19 @@ public:
         ++rpcCalls;
       } else if (event == Event::RELEASED) rpcReleased = true;
       else {
-        KJ_REQUIRE(code.size() <= 128, "RPC failure code exceeds metadata limit");
-        auto found = rpcFailures.find(code);
-        if (found == rpcFailures.end()) {
+        auto found = code.size() <= 128 ? rpcFailures.find(code) : rpcFailures.end();
+        if (found == rpcFailures.end() && code.size() <= 128) {
           // Retain this charge through the acknowledgement, including the map,
           // encoded request and CONTROL's transient copy of the code.
           auto credit = std::make_unique<NativeExecutionByteCredit>(memory->budget,
               NativeExecutionBytes::BINDING, 512 + code.size());
-          KJ_REQUIRE(credit->isAcquired(), "node RPC failure observation memory");
-          found = rpcFailures.emplace(code, FailureCount{0, std::move(credit)}).first;
+          if (credit->isAcquired())
+            found = rpcFailures.emplace(code, FailureCount{0, std::move(credit)}).first;
         }
-        KJ_REQUIRE(found->second.count != UINT64_MAX, "RPC failure count overflow");
-        ++found->second.count;
+        // Observation cannot replace the call's original error. This scalar
+        // and its one fixed wire entry fit the policy's existing reservation.
+        auto& count = found == rpcFailures.end() ? rpcPlainFailures : found->second.count;
+        if (count != UINT64_MAX) ++count;
       }
       if (!rpcReporting && !rpcReportFailed) {
         rpcReporting = true;
@@ -158,16 +159,20 @@ private:
       const auto count = rpcCalls;
       const bool released = rpcReleased;
       auto failures = std::exchange(rpcFailures, {});
+      const auto plainFailures = std::exchange(rpcPlainFailures, 0);
       auto request = control.rpcEventRequest();
       request.setEvent(released ? Event::RELEASED : Event::CALL);
       request.setCalls(count);
-      auto encoded = request.initFailures(failures.size());
+      auto encoded = request.initFailures(failures.size() + (plainFailures != 0));
       size_t index = 0;
       for (const auto& [code, failure]: failures) {
         encoded[index].setCode(code.c_str()); encoded[index].setCount(failure.count); ++index;
       }
+      if (plainFailures != 0) {
+        encoded[index].setCode("EXECUTION_FAILED"); encoded[index].setCount(plainFailures);
+      }
       co_await request.send();
-      if (released || (count == rpcCalls && !rpcReleased && rpcFailures.empty())) co_return;
+      if (released || (count == rpcCalls && !rpcReleased && rpcFailures.empty() && rpcPlainFailures == 0)) co_return;
     }
   }
   class Service final: public kj::HttpService {
@@ -258,6 +263,7 @@ private:
   kj::ForkedPromise<void> exit;
   uint64_t completedAt = 0;
   uint64_t rpcCalls = 0;
+  uint64_t rpcPlainFailures = 0;
   struct FailureCount {
     uint64_t count;
     std::unique_ptr<NativeExecutionByteCredit> credit;

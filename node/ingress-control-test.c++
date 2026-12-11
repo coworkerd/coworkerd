@@ -1,5 +1,6 @@
 #include "ingress-execution-control.h"
 #include "binding-upgrade.h"
+#include "binding-rpc.h"
 #include "ingress-execution-http.h"
 #include <capnp/rpc-twoparty.h>
 #include <kj/async-io.h>
@@ -364,6 +365,40 @@ void rpcCallReports(bool releaseWhileHeld) {
   oneReportTask();
   KJ_REQUIRE(memory->snapshot()[static_cast<size_t>(NativeExecutionBytes::BINDING)] > 0,
       "queued failure codes must be charged before their RPC allocation");
+  // Exercise the actual observed method-call path while CONTROL's ACK is held.
+  // Neither exhausted accounting memory nor an oversized code may replace the
+  // target's error, and both observations must survive the bounded flush.
+  class FailedTarget final: public v1::rpc::JsRpcTarget::Server {
+  public:
+    explicit FailedTarget(std::string code): code(std::move(code)) {}
+    kj::Promise<void> call(CallContext) override {
+      return tagRpcError(KJ_EXCEPTION(FAILED, "jsg.Error: original target failure"), code.c_str());
+    }
+  private:
+    std::string code;
+  };
+  for (bool fullBudget: {true, false}) {
+    uint64_t used = 0;
+    for (auto bytes: memory->snapshot()) used += bytes;
+    NativeExecutionByteCredit fill(memory, NativeExecutionBytes::BINDING,
+        fullBudget ? memory->limit - used : 0);
+    KJ_REQUIRE(fill.isAcquired());
+    const auto code = fullBudget ? std::string("ORIGINAL_TARGET_FAILURE") : std::string(129, 'X');
+    auto done = kj::newPromiseAndFulfiller<void>();
+    v1::rpc::JsRpcTarget::Client native(kj::heap<FailedTarget>(code));
+    auto target = capnp::membrane(capnp::Capability::Client(kj::mv(native)),
+        kj::refcounted<binding_rpc::LeaseMembrane>(kj::NEVER_DONE, [] {}, nullptr, kj::READY_NOW,
+            kj::mv(done.fulfiller), [] {}, [owner](const std::string& code) {
+          owner->rpcEvent(Rpc::RpcEvent::FAILED, code);
+        })).castAs<v1::rpc::JsRpcTarget>();
+    auto error = kj::runCatchingExceptions([&] {
+      auto request = target.callRequest(); request.setMethodName("fail");
+      request.getOperation().setGetProperty(); request.send().wait(io.waitScope);
+    });
+    KJ_REQUIRE(error != kj::none && rpcFailureCode(KJ_ASSERT_NONNULL(error)) == code,
+        "failure observation must preserve the method call's original code");
+    oneReportTask();
+  }
   if (releaseWhileHeld) owner->rpcEvent(Rpc::RpcEvent::RELEASED);
   timer.afterDelay(10 * kj::MILLISECONDS).wait(io.waitScope);
   KJ_REQUIRE(state.updates == 1 && state.outstanding == 1 && state.releases == 0,
@@ -378,8 +413,9 @@ void rpcCallReports(bool releaseWhileHeld) {
   pumpUntil([&] { return state.releases == 1; });
   timer.timeoutAfter(3 * kj::SECONDS, background.onEmpty()).wait(io.waitScope);
   KJ_REQUIRE(state.calls == 10001 && state.updates == (releaseWhileHeld ? 2 : 3) && state.peak == 1 && errors.count == 0);
-  KJ_REQUIRE(state.failures.size() == 2 && state.failures["LEASE_EXPIRED"] == 5000 &&
-      state.failures["DO_CODE_UPDATED"] == 5000, "failure counts must survive coalescing and final release");
+  KJ_REQUIRE(state.failures.size() == 3 && state.failures["LEASE_EXPIRED"] == 5000 &&
+      state.failures["DO_CODE_UPDATED"] == 5000 && state.failures["EXECUTION_FAILED"] == 2,
+      "failure counts, including uncharged fallback, must survive coalescing and final release");
   owner.reset();
   KJ_REQUIRE(memory->snapshot() == NativeExecutionByteBudget::Totals{});
 }
