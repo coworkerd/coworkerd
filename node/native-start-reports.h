@@ -26,6 +26,16 @@ struct NativeStartReport {
   std::array<char, REFUSAL_TEXT_BYTES> refusalText{};
   uint16_t refusalSize = 0;
   kj::StringPtr refusalMessage() const { return kj::StringPtr(refusalText.data(), refusalSize); }
+  // Consult only on the terminal snapshot, once no producer can submit later.
+  // Submission wins over a refusal; registration/receipt uncertainty is never
+  // converted into permission to undo the object's open expectation.
+  bool provesNeverSent() const {
+    if (submitted) return false;
+    if (!hasOutcomes) return true;  // The reserved grant was abandoned unused.
+    for (size_t i = 0; i < outcomes.openCount; ++i)
+      if (outcomes.opens[i].outcome != NativeOpenAttempt::Outcome::NOT_SENT) return false;
+    return true;
+  }
 };
 
 // Reports native submission/acceptance/receipts, HTTP admission lifecycle and

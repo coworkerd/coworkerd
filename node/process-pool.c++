@@ -1364,6 +1364,7 @@ class ControlNativeStarts {
     ExecutionHttpEvents httpEvents;
     ExecutionHttpCallbacks httpCallbacks;
     bool httpBound = false;
+    std::function<void(bool)> terminal;
   };
 public:
   explicit ControlNativeStarts(std::shared_ptr<NativeExecutionByteBudget> memory): reports(std::move(memory)) {}
@@ -1389,6 +1390,12 @@ public:
     found->second.httpBound = true;
     found->second.httpCallbacks = std::move(callbacks);
   }
+  void bindTerminal(ExecutionReturnId id, std::function<void(bool)> callback) {
+    auto found = pending.find(id.ticket);
+    KJ_REQUIRE(found != pending.end() && found->second.id == id && !found->second.terminal,
+        "terminal settlement must bind once to its exact reserved execution");
+    found->second.terminal = std::move(callback);
+  }
   void drain() {
     while (auto update = reports.take()) {
       auto found = pending.find(update->id.ticket);
@@ -1402,6 +1409,7 @@ public:
       auto requestLease = found->second.requestLease;
       auto call = found->second.call.lock();
       auto outcomes = found->second.outcomes.lock();
+      auto terminal = update->terminal ? std::move(found->second.terminal) : std::function<void(bool)>();
       found->second.submitted = update->report.submitted;
       found->second.admitted = update->report.admitted;
       found->second.refused = update->report.refusal != PreExecutionRefusal::NONE;
@@ -1442,6 +1450,7 @@ public:
       // Apply submission/refusal before releasing admission, including when a
       // slow CONTROL consumes all facts together. These callbacks never leave
       // CONTROL; the transport holds only the precharged value publisher.
+      if (terminal) terminal(update->report.provesNeverSent());
       update->report.httpEvents.apply(priorHttpEvents, httpCallbacks);
       if (outcomes && outcomes->httpStatus == 0 && update->report.httpEvents.status != 0) {
         outcomes->httpStatus = update->report.httpEvents.status;
@@ -4129,6 +4138,9 @@ void ProcessPool::drainExecutionReports() { impl->nativeStarts->drain(); }
 size_t ProcessPool::pendingExecutionReports() const { return impl->nativeStarts->size(); }
 void ProcessPool::bindExecutionHttp(ExecutionReturnId id, ExecutionHttpCallbacks callbacks) {
   impl->nativeStarts->bindHttp(id, std::move(callbacks));
+}
+void ProcessPool::bindExecutionTerminal(ExecutionReturnId id, std::function<void(bool)> callback) {
+  impl->nativeStarts->bindTerminal(id, std::move(callback));
 }
 void ProcessPool::claimTrackedExecution(const std::shared_ptr<ProcessCall>& call,
     const ExecutionGrant& grant, std::shared_ptr<RequestLease> requestLease) {

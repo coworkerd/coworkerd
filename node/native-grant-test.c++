@@ -534,7 +534,11 @@ void runGrant(uint64_t owner, bool retire, bool releaseFirst = false, bool http 
     KJ_REQUIRE(ticket != 0); parent->finish(ticket); parent->finish(ticket);
   }
   bool terminal = false;
-  while (auto next = reports.take()) { KJ_REQUIRE(next->id == id); terminal |= next->terminal; }
+  while (auto next = reports.take()) {
+    KJ_REQUIRE(next->id == id); terminal |= next->terminal;
+    if (next->terminal) KJ_REQUIRE(next->report.provesNeverSent() == retire,
+        "only an unused grant can undo the object's dispatch expectation");
+  }
   KJ_REQUIRE(terminal && reports.size() == 0);
   auto returned = budgets.take();
   KJ_REQUIRE(returned.has_value() && returned->invocation == "grant-test" && !budgets.take());
@@ -600,7 +604,9 @@ void durableSqlGrant(unsigned mode) {
   KJ_REQUIRE(!budgets.take(), "owner teardown cannot refund an uncertain parent ticket");
   parent->disconnect();
   auto returned = budgets.take(); KJ_REQUIRE(returned.has_value() && !budgets.take());
-  while (reports.take()) {}
+  while (auto report = reports.take()) {
+    KJ_REQUIRE(!report->report.provesNeverSent(), "a lost SQL reply is not non-submission proof");
+  }
   KJ_REQUIRE(reports.size() == 0 && memory->snapshot() == NativeExecutionByteBudget::Totals{} &&
       sockets->snapshot().owned(InvocationSocket::NATIVE) == 0);
 }
