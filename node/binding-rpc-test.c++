@@ -26,7 +26,7 @@ public:
     } else {
       KJ_REQUIRE(params.getMethodName() == "read");
       auto bytes = params.getOperation().getCallWithArgs().getAs<capnp::Data>();
-      KJ_REQUIRE(bytes.asChars() == "opaque-payload");
+      KJ_REQUIRE(bytes.asChars() == kj::StringPtr("opaque-payload").asArray());
       context.getResults().getResult().setAs<capnp::Data>(bytes);
     }
     return kj::READY_NOW;
@@ -77,7 +77,7 @@ void retainedCapability(bool revoke) {
     auto request = retained.callRequest(); request.setMethodName("read");
     request.getOperation().getCallWithArgs().setAs<capnp::Data>(kj::StringPtr("opaque-payload").asBytes());
     auto response = request.send().wait(io.waitScope);
-    KJ_REQUIRE(response.getResult().getAs<capnp::Data>().asChars() == "opaque-payload" && calls == 2);
+    KJ_REQUIRE(response.getResult().getAs<capnp::Data>().asChars() == kj::StringPtr("opaque-payload").asArray() && calls == 2);
   }
   if (revoke) {
     revoked.fulfiller->reject(coworkerd::tagRpcError(KJ_EXCEPTION(FAILED, "fixture lease ended"), "LEASE_EXPIRED"));
