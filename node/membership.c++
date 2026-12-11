@@ -191,10 +191,11 @@ public:
           cadence = heartbeats();
         }
         co_await removeOldObjects();
-        co_await listMembers();
+        co_await listMembers(true);
         state.leaseStatus = "active";
         co_return;
       } catch (const kj::Exception& error) {
+        state.controlPlanes.noteListingFailure();
         if (fatal) throw;
         if (timer.now() >= startupDeadline) {
           KJ_FAIL_REQUIRE("object store membership startup failed before serving", state.storeEndpoint.c_str(),
@@ -713,8 +714,9 @@ private:
     co_return record;
   }
 
-  // One listing of members/: the member table, this id's newer epochs, this epoch's own heartbeat, the clock.
-  kj::Promise<void> listMembers() {
+  // One listing of members/: the member table, this id's newer epochs, this epoch's own heartbeat, the clock,
+  // and (after publishing the new member table) control-plane address registrations.
+  kj::Promise<void> listMembers(bool starting = false) {
     auto [listing, sample] = co_await timedList(MEMBERS_PREFIX);
     // The recovery anchor: once this node could not list the store for longer than the TTL, the staleness that
     // built up while it was blind is not counted -- an outage of the whole cluster stopped the others' heartbeats too.
@@ -819,6 +821,28 @@ private:
     state.members.swap(next);
     for (const auto& [id, member] : next) state.rememberForRecovery(member);
     for (const auto& [id, member] : state.members) state.rememberForRecovery(member);
+    // Control-plane address registrations ride the same members/ listing, read after the new member table is in place
+    // so slow registration GETs never delay placement or takeover updates. During startup, a failed registration GET
+    // (other than 404 or a malformed body) fails the start attempt so start() retries within its timeout.
+    const uint64_t cpReadFailures = co_await state.controlPlanes.apply(listing, monotonicTimeMs(),
+        [this](const std::string& key) -> kj::Promise<ControlPlaneFetchResult> {
+          ControlPlaneFetchResult result;
+          try {
+            auto response = co_await bounded(store.get(key));
+            result.ok = response.status == 200;
+            result.notFound = response.status == 404;
+            if (result.ok) result.bytes = std::move(response.bytes);
+            else if (!result.notFound) result.error = "HTTP " + std::to_string(response.status);
+          } catch (const kj::Exception& error) {
+            result.error = error.getDescription().cStr();
+            failed("control plane read", error);
+          }
+          co_return result;
+        });
+    if (starting && cpReadFailures > 0) {
+      state.controlPlanes.noteListingFailure();
+      KJ_FAIL_REQUIRE("failed to read control plane registration during startup", cpReadFailures);
+    }
   }
 
   // The heartbeats of an epoch go out on a fixed cadence: one every interval from its first, whether the one before has
@@ -883,10 +907,11 @@ private:
       try {
         co_await listMembers();
       } catch (const kj::Exception& error) {
-        // Static stability: the last member table stays in use.
+        // Static stability: the last member table and control-plane addresses stay in use.
         ++state.listFailures;
         listFailedSinceOk = true;
         state.watchConnected = false;
+        state.controlPlanes.noteListingFailure();
         failed("listing", error);
       }
     }

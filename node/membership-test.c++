@@ -1,0 +1,346 @@
+// Unit tests for ObjectStoreMembership's control-plane registration ordering and startup retry rules.
+#include "membership.h"
+#include "object-state.h"
+#include "support.h"
+
+#include <kj/async-io.h>
+#include <kj/compat/http.h>
+#include <kj/debug.h>
+
+#include <algorithm>
+#include <chrono>
+#include <ctime>
+#include <functional>
+#include <iostream>
+#include <map>
+#include <optional>
+#include <set>
+#include <sstream>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace coworkerd {
+namespace {
+
+std::string httpDateNow() {
+  const auto now = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
+  std::tm utc{};
+  gmtime_r(&now, &utc);
+  char buf[64] = {};
+  std::strftime(buf, sizeof(buf), "%a, %d %b %Y %H:%M:%S GMT", &utc);
+  return buf;
+}
+
+std::string isoTimeNow() {
+  const auto now = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
+  std::tm utc{};
+  gmtime_r(&now, &utc);
+  char buf[64] = {};
+  std::strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%SZ", &utc);
+  return buf;
+}
+
+std::string urlDecode(std::string_view text) {
+  std::string out;
+  out.reserve(text.size());
+  for (size_t i = 0; i < text.size(); ++i) {
+    if (text[i] == '%' && i + 2 < text.size()) {
+      auto hex = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+      };
+      const int hi = hex(text[i + 1]), lo = hex(text[i + 2]);
+      if (hi >= 0 && lo >= 0) {
+        out.push_back(static_cast<char>((hi << 4) | lo));
+        i += 2;
+        continue;
+      }
+    }
+    out.push_back(text[i]);
+  }
+  return out;
+}
+
+std::string xmlEscape(std::string_view text) {
+  std::string out;
+  for (char c : text) {
+    if (c == '&') out += "&amp;";
+    else if (c == '<') out += "&lt;";
+    else if (c == '>') out += "&gt;";
+    else out.push_back(c);
+  }
+  return out;
+}
+
+struct StoredObject {
+  std::string bytes;
+  std::string etag;
+  std::string lastModified;
+};
+
+class MockS3 final: public kj::HttpService, private kj::TaskSet::ErrorHandler {
+public:
+  MockS3(kj::AsyncIoContext& io, const kj::HttpHeaderTable& headerTable)
+      : headerTable(headerTable), server(io.provider->getTimer(), headerTable, *this), tasks(*this) {
+    auto addr = io.provider->getNetwork().parseAddress("127.0.0.1", 0).wait(io.waitScope);
+    listener = addr->listen();
+    port = listener->getPort();
+    tasks.add(server.listenHttp(*listener));
+  }
+
+  ObjectStoreConfig storeConfig() const {
+    ObjectStoreConfig c;
+    c.backend = "s3";
+    c.endpoint = "http://127.0.0.1:" + std::to_string(port);
+    c.bucket = "coworkerd";
+    c.accessKey = "test-key";
+    c.secretKey = "test-secret";
+    c.max503Retries = 0;
+    return c;
+  }
+
+  void put(const std::string& key, std::string bytes, std::string etag = {}) {
+    if (etag.empty()) etag = "\"" + sha256Hex(bytes).substr(0, 32) + "\"";
+    objects[key] = {std::move(bytes), std::move(etag), isoTimeNow()};
+  }
+
+  void addGhostListedKey(const std::string& key, std::string etag = "\"ghost\"") {
+    ghostKeys[key] = {std::move(etag), isoTimeNow()};
+  }
+
+  // Optional hook invoked on GET for a specific key; returning non-zero overrides the HTTP status, or hold() blocks.
+  std::function<kj::Promise<std::optional<uint>>(const std::string& key)> onGet;
+  std::map<std::string, StoredObject> objects;
+  std::map<std::string, std::pair<std::string, std::string>> ghostKeys;  // key -> (etag, lastModified)
+
+  kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
+      kj::AsyncInputStream& requestBody, Response& response) override {
+    const std::string body = (co_await requestBody.readAllText(1 << 20)).cStr();
+    std::string target(url.cStr(), url.size());
+    std::string query;
+    if (const auto q = target.find('?'); q != std::string::npos) {
+      query = target.substr(q + 1);
+      target.resize(q);
+    }
+    const std::string_view bucketPrefix = "/coworkerd/";
+    std::string key;
+    if (std::string_view(target).starts_with(bucketPrefix)) key = urlDecode(std::string_view(target).substr(bucketPrefix.size()));
+
+    auto send = [&](uint status, const char* text, std::string payload, std::string etag = {},
+        const char* contentType = "application/octet-stream") -> kj::Promise<void> {
+      kj::HttpHeaders replyHeaders(headerTable);
+      replyHeaders.set(kj::HttpHeaderId::DATE, kj::str(httpDateNow().c_str()));
+      replyHeaders.setPtr(kj::HttpHeaderId::CONTENT_TYPE, contentType);
+      if (!etag.empty()) replyHeaders.addPtr("ETag", kj::str(etag.c_str()));
+      auto owned = kj::heap<std::string>(std::move(payload));
+      auto stream = response.send(status, text, replyHeaders, owned->size());
+      auto write = stream->write(kj::arrayPtr(owned->data(), owned->size()).asBytes());
+      return write.attach(kj::mv(stream), kj::mv(owned));
+    };
+
+    if (method == kj::HttpMethod::GET && query.find("list-type=2") != std::string::npos) {
+      std::string prefix;
+      std::istringstream params(query);
+      for (std::string item; std::getline(params, item, '&');) {
+        if (item.starts_with("prefix=")) prefix = urlDecode(item.substr(7));
+      }
+      std::ostringstream xml;
+      xml << "<ListBucketResult><IsTruncated>false</IsTruncated>";
+      std::map<std::string, std::tuple<size_t, std::string, std::string>> listed;
+      for (const auto& [k, obj] : objects) {
+        if (k.starts_with(prefix)) listed[k] = {obj.bytes.size(), obj.etag, obj.lastModified};
+      }
+      for (const auto& [k, meta] : ghostKeys) {
+        if (k.starts_with(prefix) && !listed.contains(k)) listed[k] = {10, meta.first, meta.second};
+      }
+      for (const auto& [k, info] : listed) {
+        xml << "<Contents><Key>" << xmlEscape(k) << "</Key><Size>" << std::get<0>(info)
+            << "</Size><ETag>" << xmlEscape(std::get<1>(info)) << "</ETag><LastModified>"
+            << std::get<2>(info) << "</LastModified></Contents>";
+      }
+      xml << "</ListBucketResult>";
+      co_return co_await send(200, "OK", xml.str(), {}, "application/xml");
+    }
+
+    if (method == kj::HttpMethod::PUT) {
+      bool ifNoneMatch = false;
+      headers.forEach([&](kj::StringPtr name, kj::StringPtr value) {
+        if (strcasecmp(name.cStr(), "if-none-match") == 0 && value == "*") ifNoneMatch = true;
+      });
+      if (ifNoneMatch && objects.contains(key)) co_return co_await send(412, "Precondition Failed", "");
+      put(key, body);
+      co_return co_await send(200, "OK", "", objects.at(key).etag);
+    }
+
+    if (method == kj::HttpMethod::DELETE) {
+      objects.erase(key);
+      co_return co_await send(204, "No Content", "");
+    }
+
+    if (method == kj::HttpMethod::GET) {
+      if (onGet) {
+        auto overrideStatus = co_await onGet(key);
+        if (overrideStatus.has_value()) {
+          co_return co_await send(*overrideStatus, *overrideStatus == 404 ? "Not Found" : "Service Unavailable", "");
+        }
+      }
+      auto found = objects.find(key);
+      if (found == objects.end()) co_return co_await send(404, "Not Found", "");
+      co_return co_await send(200, "OK", found->second.bytes, found->second.etag);
+    }
+
+    co_return co_await send(405, "Method Not Allowed", "");
+  }
+
+private:
+  void taskFailed(kj::Exception&&) override {}
+
+  const kj::HttpHeaderTable& headerTable;
+  kj::HttpServer server;
+  kj::Own<kj::ConnectionReceiver> listener;
+  kj::TaskSet tasks;
+  uint port = 0;
+};
+
+MembershipConfig testMembershipConfig(const std::string& advertised) {
+  MembershipConfig c;
+  c.backend = "objectStore";
+  c.advertisedAddress = advertised;
+  c.ttlSeconds = 6;
+  c.heartbeatIntervalMs = 500;
+  c.livenessGraceMs = 2000;
+  c.listIntervalMs = 50;
+  c.startupTimeoutMs = 10000;
+  c.retryMs = 50;
+  c.createSettleMs = 0;
+  return c;
+}
+
+void pumpUntil(kj::AsyncIoContext& io, const std::function<bool()>& condition, uint32_t timeoutMs, const char* what) {
+  auto& timer = io.provider->getTimer();
+  const auto deadline = timer.now() + timeoutMs * kj::MILLISECONDS;
+  while (!condition()) {
+    KJ_REQUIRE(timer.now() < deadline, "timed out waiting for condition", what);
+    timer.afterDelay(10 * kj::MILLISECONDS).wait(io.waitScope);
+  }
+}
+
+// A held control-plane GET must not delay publishing the new member table.
+void testMemberTablePublishedBeforeControlPlaneGets() {
+  auto io = kj::setupAsyncIo();
+  auto headerTable = kj::HttpHeaderTable::Builder().build();
+  MockS3 store(io, *headerTable);
+
+  auto membership = newMembership(testMembershipConfig("127.0.0.1:19101"), "node-1", "127.0.0.1:19101", {},
+      io.provider->getNetwork(), io.provider->getTimer(), *headerTable, store.storeConfig());
+  membership->start().wait(io.waitScope);
+
+  const auto slowKey = controlPlaneRegistrationKey("slow0001");
+  bool holding = false;
+  kj::Own<kj::PromiseFulfiller<void>> releaseGate;
+  store.onGet = [&](const std::string& key) -> kj::Promise<std::optional<uint>> {
+    if (key == slowKey && !holding) {
+      holding = true;
+      auto paf = kj::newPromiseAndFulfiller<void>();
+      releaseGate = kj::mv(paf.fulfiller);
+      co_await kj::mv(paf.promise);
+    }
+    co_return std::nullopt;
+  };
+
+  auto loop = membership->run();
+
+  // Add both a new cluster member (node-2) and a control-plane registration whose GET will block.
+  MemberRecord peer;
+  peer.nodeId = "node-2";
+  peer.epoch = 1;
+  peer.address = "127.0.0.1:19102";
+  peer.state = "active";
+  peer.instance = "peer-instance-2";
+  peer.startedAtUnixMs = 1000;
+  peer.writtenAtUnixMs = 1000;
+  store.put(memberHeartbeatKey("node-2", 1), memberRecordJson(peer));
+  store.put(slowKey, controlPlaneRecordJson({"apiserver:1", {"10.8.0.5"}}));
+
+  // Wait until the control-plane GET is in flight and held by the mock store.
+  pumpUntil(io, [&] { return holding; }, 5000, "control-plane GET held");
+
+  // While the control-plane GET is still held, node-2 must already be published in membership->view().members.
+  KJ_REQUIRE(membership->view().members.contains("node-2"),
+      "held control-plane GET delayed publishing the new member table");
+  KJ_REQUIRE(membership->view().controlPlanes.entries().empty(),
+      "control-plane registration should still be waiting on the held GET");
+
+  // Releasing the GET lets the control-plane address populate.
+  releaseGate->fulfill();
+  pumpUntil(io, [&] {
+    const auto eps = membership->view().controlPlanes.endpoints();
+    return std::find(eps.begin(), eps.end(), "10.8.0.5") != eps.end();
+  }, 5000, "control-plane address published after release");
+
+  membership->stop().wait(io.waitScope);
+}
+
+// During start(), a failed GET for a listed registration retries until it succeeds, while a 404 or malformed body
+// does not hold up startup.
+void testStartupRetriesFailedControlPlaneGet() {
+  auto io = kj::setupAsyncIo();
+  auto headerTable = kj::HttpHeaderTable::Builder().build();
+  MockS3 store(io, *headerTable);
+
+  const auto liveKey = controlPlaneRegistrationKey("live0001");
+  const auto badKey = controlPlaneRegistrationKey("bad00002");
+  const auto goneKey = controlPlaneRegistrationKey("gone0003");
+  store.put(liveKey, controlPlaneRecordJson({"apiserver:2", {"10.9.0.1"}}));
+  store.put(badKey, "{malformed");
+  store.addGhostListedKey(goneKey);
+
+  uint32_t liveGets = 0, goneGets = 0;
+  store.onGet = [&](const std::string& key) -> kj::Promise<std::optional<uint>> {
+    if (key == liveKey) {
+      ++liveGets;
+      if (liveGets == 1) co_return std::optional<uint>(503);
+    } else if (key == goneKey) {
+      ++goneGets;
+      co_return std::optional<uint>(404);
+    }
+    co_return std::nullopt;
+  };
+
+  auto membership = newMembership(testMembershipConfig("127.0.0.1:19201"), "node-1", "127.0.0.1:19201", {},
+      io.provider->getNetwork(), io.provider->getTimer(), *headerTable, store.storeConfig());
+  membership->start().wait(io.waitScope);
+
+  KJ_REQUIRE(liveGets == 2, "start() must retry when the first control-plane GET fails", liveGets);
+  KJ_REQUIRE(goneGets >= 1, "404 registration must be attempted without holding up start", goneGets);
+  KJ_REQUIRE(membership->view().lists >= 2, membership->view().lists);
+  KJ_REQUIRE(membership->view().controlPlanes.refusedCount() >= 1,
+      "malformed registration must be refused without holding up start");
+  const auto eps = membership->view().controlPlanes.endpoints();
+  KJ_REQUIRE(std::find(eps.begin(), eps.end(), "10.9.0.1") != eps.end(),
+      "start() must finish with the live control-plane address already present");
+
+  membership->stop().wait(io.waitScope);
+}
+
+}  // namespace
+}  // namespace coworkerd
+
+int main(int argc, char** argv) {
+  using namespace coworkerd;
+  try {
+    KJ_REQUIRE(argc == 2, "select a membership test case");
+    const std::string_view label = argv[1];
+    if (label == "control-plane-member-order") testMemberTablePublishedBeforeControlPlaneGets();
+    else if (label == "control-plane-startup-retry") testStartupRetriesFailedControlPlaneGet();
+    else KJ_FAIL_REQUIRE("unknown membership test case", argv[1]);
+  } catch (const kj::Exception& error) {
+    std::cerr << error.getDescription().cStr() << '\n';
+    return 1;
+  }
+  std::cout << "membership " << argv[1] << " passed\n";
+  return 0;
+}

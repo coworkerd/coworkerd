@@ -627,7 +627,7 @@ The configuration file is a JSON object (unknown fields are refused). The table 
 | `usage.flushIntervalMs` / `usage.retentionHours` / `usage.sampleIntervalMs` | `60000` / `744` / `1000` | Per-tenant usage: how often the hours whose counts changed are written to the object store (the interval is a scheduling delay, not a hard bound on lost usage; a startup read failure defers that hour's writes until its existing counts can be read), how long the hourly objects are kept (by their node, and by the control plane for every node; `0`: never deleted), the sampling interval of isolate time |
 | `egress.mode` | `on` | Outgoing requests of tenant code (section 11): `on` goes through this node's egress service; `off` refuses every outgoing request at the policy point (`EGRESS_DENIED: egress-off`). The environment variable `COWORKERD_EGRESS_MODE` overrides it |
 | `egress.defaultPolicy` / `egress.publicPorts` | `public` / `[80, 443]` | Direct egress without a private-network grant: `public` permits public addresses on these ports; `deny` permits none. The environment variable `COWORKERD_EGRESS_DEFAULT_POLICY` overrides the policy. An attached outbound Worker's physical fetch uses its own tenant's grant |
-| `egress.clusterAddresses` | none | Cluster addresses the node cannot see itself (load balancers, the nodes' other networks): `HOST[:PORT]`, an address or a CIDR; like object storage, the members and the control planes that announce themselves, tenants may not reach them |
+| `egress.clusterAddresses` | none | Cluster addresses the node cannot see itself (load balancers, the nodes' other networks): `HOST[:PORT]`, an address or a CIDR; like object storage, the members and the control planes registered in object storage, tenants may not reach them |
 | `egress.timeoutMs` / `concurrency` / `requestsPerSecond` | `30000` / `0` / `0` | The timeout of each outgoing request, and the per-tenant limits on outgoing concurrency and request starts per second on each node. Each limit is off at `0` |
 | `egress.dnsCacheMs` / `caFile` / `systemTrustStore` | `10000` / none / `true` | How long a resolution result may be reused at most (`0`: resolve every time); extra PEM certificates trusted for HTTPS destinations; whether the system's root certificates are trusted |
 | `peerAuth.keyFile` / `peerAuth.windowMs` | none / `30000` | The cluster key file (section 12): when set, peer connections are signed and only signed ones accepted; the time window. The environment variable `COWORKERD_PEER_KEY_FILE` overrides it |
@@ -926,7 +926,7 @@ It writes the same desired state as the control plane (the same write protocol: 
 | Port | Used by | Under compose |
 | --- | --- | --- |
 | 8930 | Ingress: user requests and the management endpoints | Published locally as `18080` (`18081`, `18082`) |
-| 8934 | Peer: sessions between nodes, which carry every call between them (the CONNECT that opens each is signed with the cluster key); from the control plane and the tool, trial loads during deployment, the reads of each node's state and logs, and the control plane's announcements (with the management token) | Only on the internal network (`node-N-peer`) |
+| 8934 | Peer: sessions between nodes, which carry every call between them (the CONNECT that opens each is signed with the cluster key); from the control plane and the tool, trial loads during deployment and the reads of each node's state and logs (with the management token) | Only on the internal network (`node-N-peer`) |
 | 8940 | Control plane: `cowctl`'s API `/v1` (with credentials) | Published locally as `18090` |
 | 8333 | Object storage, S3 | Only on the internal network |
 
@@ -948,7 +948,6 @@ these ports either (section 11).
 | `state.host` | First-touch diagnostics: whether enabled/available, completed and skipped rounds, total MiB, counts of chunks at least 20/100 ms, the maximum chunk's wall and system CPU, last stall time, last result/error and balloon features | Needed |
 | `state.memory.daemon` | Daemon RSS/PSS/anonymous/swap and `anonHugeBytes` (Linux smaps; macOS RSS), glibc allocator in-use/free/mmap bytes, and retained container entries/payload bytes (including the log drainer's tenant buffers); unavailable measurements are `null` | Needed |
 | `GET /__coworkerd/logs?worker=<tenant>/<worker>` | A Worker's recent log lines on this node, what `/v1`'s logs gather (on both the ingress and the peer port) | Needed |
-| `POST /__coworkerd/control-plane` | A control plane announces its addresses (on the peer port) | Needed |
 | `GET /__coworkerd/deployment`, `/placement?workers=`, `/process-placement?workers=` | The deployment view, placement | Needed |
 | `POST /__coworkerd/drain`, `GET /__coworkerd/drain` | Start exiting (like SIGTERM), see the drain's progress | Needed |
 | `POST /__coworkerd/rotate?all=1`, `GET /__coworkerd/rotation` | Process rotation | Needed |
@@ -960,7 +959,7 @@ A node needs a token (`management.token` or `COWORKERD_MANAGEMENT_TOKEN`) and re
 A development node whose configuration says `management.allowWithoutToken: true` starts without one, and its endpoints are then open -- on the ingress too, so whoever reaches it can read the state and any Worker's log lines, drain, rotate and trial-load --, which its startup log says. The deployment tool, `tool drain` and `tool rotate` read the environment variable `COWORKERD_MANAGEMENT_TOKEN`
 (or `--token`, but others can see command line arguments; prefer the environment variable).
 
-Changing the token: edit `.env` (or the environment file), then start the nodes and the control plane again one by one with the new value -- each daemon reads the token from its environment only when it starts; the internal tool uses the new token. While a node's token differs from the control plane's, the control plane's trial loads, state and log reads and announcements to that node are refused with 401 -- a trial load then moves on to another node, and a deployment fails, with `503 TRIAL_UNAVAILABLE` naming `HTTP 401: the node requires the management token`, only when no node takes it; a refused announcement also lets the control plane's announced addresses drop out of the destinations that node keeps tenant code from, ten minutes after the last one it accepted (at once on a node started after the change), so then only what `egress.clusterAddresses` names stays refused there --, so do not leave them apart for long. Changing the admin credential likewise: edit it and restart the control plane; tenant credentials are replaced through `cowctl credential` (issue a new one, revoke the old one), without restarts.
+Changing the token: edit `.env` (or the environment file), then start the nodes and the control plane again one by one with the new value -- each daemon reads the token from its environment only when it starts; the internal tool uses the new token. While a node's token differs from the control plane's, the control plane's trial loads, state and log reads to that node are refused with 401 -- a trial load then moves on to another node, and a deployment fails, with `503 TRIAL_UNAVAILABLE` naming `HTTP 401: the node requires the management token`, only when no node takes it --, so do not leave them apart for long. Changing the admin credential likewise: edit it and restart the control plane; tenant credentials are replaced through `cowctl credential` (issue a new one, revoke the old one), without restarts.
 
 ## 9. Upgrades and draining
 
@@ -1076,7 +1075,7 @@ counts the bytes, and hands the answer back. When refused or unable to connect, 
 The egress service strips connection headers and `x-coworkerd-egress*`, sets `Host` to the destination, and regenerates WebSocket handshake headers (preserving the subprotocol); it adds no tenant-identifying header; redirects are followed by `fetch` and each hop is checked again; HTTP, HTTPS and WebSocket are supported.
 
 **Refusals no rule can open**: loopback, link-local, the clouds' metadata addresses (169.254.169.254 and others), `0.0.0.0`, reserved and multicast addresses, and **the cluster's own addresses** --
-all of this node's interface addresses, the advertised address of every node in the membership table, the object storage endpoint, the addresses every control plane announces to the nodes, and those listed in `egress.clusterAddresses` (load balancers and others the node cannot see itself),
+all of this node's interface addresses, the advertised address of every node in the membership table, the object storage endpoint, the addresses every control plane registers in object storage, and those listed in `egress.clusterAddresses` (load balancers and others the node cannot see itself),
 on any port. When nodes have several networks (for example a public address and an internal one), write all the networks the cluster's nodes are on into `egress.clusterAddresses` (CIDR), because the membership table has only each node's advertised address.
 
 **The default policy** (`egress.defaultPolicy`) applies to physical network requests. `public` allows
@@ -1140,7 +1139,7 @@ To turn egress off: set `egress.mode` to `off` (or `COWORKERD_EGRESS_MODE=off`),
 ## 12. The cluster key and the other credentials
 
 **The cluster key** (peer calls between nodes): each node signs the peer connections it opens (HMAC-SHA256 over a timestamp, a nonce, the target node, the method, the path and the body's hash);
-the peer listener opens a peer session -- the Cap'n Proto CONNECT that carries every call between nodes -- only with a valid signature, a time within a 30-second window and an unused nonce, answers the rest with 401 and logs a line `[peer-auth] {...,"event":"refused",...,"reason":...}`; its HTTP paths (trial loads, state, logs, the control plane's announcements) take the management token instead;
+the peer listener opens a peer session -- the Cap'n Proto CONNECT that carries every call between nodes -- only with a valid signature, a time within a 30-second window and an unused nonce, answers the rest with 401 and logs a line `[peer-auth] {...,"event":"refused",...,"reason":...}`; its HTTP paths (trial loads, state, logs) take the management token instead;
 the state endpoint's `peerAuth` has the key ids, the accepted count per key and the refused count per reason. The key file (readable by its owner only -- for example owned by coworkerd with mode 0600 --, otherwise the node refuses to start):
 
 ```json

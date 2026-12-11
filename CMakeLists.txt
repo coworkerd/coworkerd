@@ -435,9 +435,16 @@ endforeach()
 add_executable(coworkerd-object-store-test EXCLUDE_FROM_ALL common/object-store-test.c++)
 target_link_libraries(coworkerd-object-store-test PRIVATE common)
 foreach(case reuse broken retry-rules backoff backoff-safety backoff-deadline slow-upload legacy-budgets
-    delete-replacement timeout create-failure limits heartbeat extra-answer)
+    delete-replacement timeout create-failure limits heartbeat extra-answer control-plane-addresses)
   add_test(NAME object-store-${case} COMMAND coworkerd-object-store-test ${case})
   set_tests_properties(object-store-${case} PROPERTIES TIMEOUT 60)
+endforeach()
+add_executable(coworkerd-membership-test EXCLUDE_FROM_ALL node/membership-test.c++ node/membership.c++)
+target_include_directories(coworkerd-membership-test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/node")
+target_link_libraries(coworkerd-membership-test PRIVATE common)
+foreach(case control-plane-member-order control-plane-startup-retry)
+  add_test(NAME node-membership-${case} COMMAND coworkerd-membership-test ${case})
+  set_tests_properties(node-membership-${case} PROPERTIES TIMEOUT 30)
 endforeach()
 add_executable(coworkerd-config-test EXCLUDE_FROM_ALL common/config-test.c++)
 target_link_libraries(coworkerd-config-test PRIVATE common)
@@ -470,7 +477,7 @@ endif()
 add_custom_target(check
   COMMAND "${CMAKE_CTEST_COMMAND}" --output-on-failure --no-tests=error -C $<CONFIG> ${COWORKERD_TEST_REPORT_ARGS}
   DEPENDS coworkerd-egress-outbound-test coworkerd-activation-deletion-test coworkerd-deployment-limits-test coworkerd-durable-channel-test coworkerd-node-contract-test coworkerd-process-culprit-test coworkerd-log-cleaning-test coworkerd-config-test
-    coworkerd-object-store-test coworkerd-v8-sandbox-test coworkerd-platform-definition-test coworkerd-platform-test coworkerd-tenancy-test
+    coworkerd-object-store-test coworkerd-membership-test coworkerd-v8-sandbox-test coworkerd-platform-definition-test coworkerd-platform-test coworkerd-tenancy-test
     coworkerd coworkerd-apiserver coworkerd-forwarding-loop-test coworkerd-native-rpc-session-test
   USES_TERMINAL)
 
@@ -494,6 +501,9 @@ endforeach()
 add_test(NAME apiserver-deployment-outcome COMMAND "${COWORKERD_TEST_NODE}"
   "${CMAKE_CURRENT_SOURCE_DIR}/apiserver/deployment-outcome.test.mjs" "$<TARGET_FILE:coworkerd-apiserver>")
 set_tests_properties(apiserver-deployment-outcome PROPERTIES TIMEOUT 65)
+add_test(NAME apiserver-control-plane-registration COMMAND "${COWORKERD_TEST_NODE}"
+  "${CMAKE_CURRENT_SOURCE_DIR}/apiserver/control-plane-registration.test.mjs" "$<TARGET_FILE:coworkerd-apiserver>")
+set_tests_properties(apiserver-control-plane-registration PROPERTIES TIMEOUT 45)
 add_test(NAME apiserver-tenant-outbound COMMAND "${COWORKERD_TEST_NODE}"
   "${CMAKE_CURRENT_SOURCE_DIR}/apiserver/tenant-outbound.test.mjs" "$<TARGET_FILE:coworkerd-apiserver>")
 set_tests_properties(apiserver-tenant-outbound PROPERTIES TIMEOUT 40)
@@ -516,6 +526,10 @@ if(NOT COWORKERD_TEST_WORKERD_PATH STREQUAL "")
       "${CMAKE_CURRENT_SOURCE_DIR}/node/node-child-memory.test.mjs" "$<TARGET_FILE:coworkerd>"
       "${COWORKERD_TEST_THREADED_PATH}")
     set_tests_properties(node-child-memory PROPERTIES TIMEOUT 15)
+    add_test(NAME node-control-plane-addresses COMMAND "${COWORKERD_TEST_NODE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/apiserver/control-plane-registration.test.mjs" "$<TARGET_FILE:coworkerd-apiserver>"
+      "$<TARGET_FILE:coworkerd>" "${COWORKERD_TEST_THREADED_PATH}")
+    set_tests_properties(node-control-plane-addresses PROPERTIES TIMEOUT 45)
     add_test(NAME node-threaded-durable-storage-lifecycle COMMAND "${COWORKERD_TEST_NODE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/node/threaded-durable-storage-lifecycle.test.mjs" "$<TARGET_FILE:coworkerd>"
       "${COWORKERD_TEST_THREADED_PATH}")
