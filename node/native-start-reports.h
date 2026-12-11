@@ -4,6 +4,7 @@
 #include "native-execution-state.h"
 #include "invocation-contract.h"
 #include "request-lease-events.h"
+#include "execution-http-events.h"
 #include <algorithm>
 #include <array>
 
@@ -14,6 +15,7 @@ struct NativeStartReport {
   bool admitted = false;
   bool hasOutcomes = false;
   RequestLeaseEvents leaseEvents;
+  ExecutionHttpEvents httpEvents;
   NativeOpenSnapshot outcomes;
   PreExecutionRefusal refusal = PreExecutionRefusal::NONE;
   // Only locally generated refusal reasons enter this channel, never arbitrary
@@ -26,8 +28,8 @@ struct NativeStartReport {
   kj::StringPtr refusalMessage() const { return kj::StringPtr(refusalText.data(), refusalSize); }
 };
 
-// Reports native submission/acceptance/receipts and HTTP response-end/scope-release events,
-// not HTTP admission, backend completion or budget release. A sender is moved
+// Reports native submission/acceptance/receipts, HTTP admission lifecycle and
+// response-end/scope-release events, not backend completion or budget release. A sender is moved
 // to its transport owner before use. Its
 // activated Source can be shared by callbacks on THAT owner, never concurrently
 // mutated by multiple event loops. Only the reserved queue crosses owners.
@@ -83,6 +85,18 @@ public:
       if (!report.leaseEvents.requestRelease(observedAtNanos)) return false;
       return queue->publish(id, ++revision, report);
     }
+    bool httpResponseStarted() {
+      if (!report.httpEvents.start()) return false;
+      return queue->publish(id, ++revision, report);
+    }
+    bool httpRequestFinished() {
+      if (!report.httpEvents.finish()) return false;
+      return queue->publish(id, ++revision, report);
+    }
+    bool httpOutcome(uint status, kj::StringPtr code) {
+      if (!report.httpEvents.report(status, code)) return false;
+      return queue->publish(id, ++revision, report);
+    }
     ExecutionReturnId identity() const { return id; }
   private:
     friend class NativeStartReports;
@@ -110,7 +124,8 @@ public:
   // Includes the source/control block, owner-local diagnostic copy and receipt
   // publisher storage. Charged BEFORE handoff, including an abandoned grant or
   // a stalled consumer; the transport cannot need new capacity for a report.
-  static constexpr uint64_t SOURCE_BYTES = sizeof(Source) + sizeof(NativeInvocationOutcomes) + 384;
+  static constexpr uint64_t SOURCE_BYTES = sizeof(Source) + sizeof(NativeInvocationOutcomes) +
+      sizeof(ExecutionHttpCallbacks) + 576;
   static constexpr uint64_t RECORD_BYTES = Queue::RECORD_BYTES + SOURCE_BYTES;
   explicit NativeStartReports(std::shared_ptr<NativeExecutionByteBudget> memory)
       : queue(std::make_shared<Queue>(std::move(memory))) {}

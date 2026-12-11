@@ -2,6 +2,7 @@
 
 #include "coworkerd.capnp.h"
 #include "invocation-contract.h"
+#include "execution-http-events.h"
 #include <kj/async.h>
 #include <functional>
 
@@ -16,6 +17,7 @@ struct OpenEvent {
   // origin. Its return channel carries values, never a RequestLease pointer.
   std::function<void(int64_t)> responseCompleted;
   std::function<void(int64_t)> requestReleased;
+  ExecutionHttpCallbacks httpEvents;
 };
 
 }  // namespace coworkerd

@@ -416,6 +416,96 @@ void nativeSessionIdleBudget() {
   KJ_REQUIRE(budget->used() == 0, "teardown retained an idle permit");
 }
 
+void executionHttpReports() {
+  static_assert(std::is_trivially_copyable_v<ExecutionHttpEvents>);
+  constexpr size_t count = 32;
+  auto memory = std::make_shared<NativeExecutionByteBudget>(count * NativeStartReports::RECORD_BYTES);
+  NativeStartReports reports(memory);
+  AdmissionCredits credits;
+  std::vector<AdmissionCredits::Reservation> admissions;
+  std::vector<NativeStartReports::Sender> senders;
+  std::vector<ExecutionReturnId> ids;
+  for (size_t i = 0; i < count; ++i) {
+    auto sender = reports.reserve(i + 1, 80 + i, 9); KJ_REQUIRE(sender.has_value());
+    ids.push_back(sender->identity()); senders.push_back(std::move(*sender));
+    admissions.push_back(credits.reserve(true));
+  }
+  const auto full = memory->snapshot();
+  KJ_REQUIRE(!reports.reserve(99, 1, 9).has_value());
+  std::latch published(4), release(1);
+  std::vector<std::thread> owners;
+  for (size_t owner = 0; owner < 4; ++owner) owners.emplace_back([&, owner] {
+    std::vector<std::shared_ptr<NativeStartReports::Source>> keep;
+    for (size_t i = owner; i < count; i += 4) {
+      auto source = std::move(senders[i]).activate();
+      if (i % 4 == 0) {
+        source->httpResponseStarted(); source->httpRequestFinished(); source->httpOutcome(200, "");
+      } else if (i % 4 == 1) {
+        source->httpRequestFinished(); source->httpResponseStarted(); source->httpOutcome(503, "RESULT_UNCERTAIN");
+      } else if (i % 4 == 2) {
+        source->httpRequestFinished(); // Client cancelled before response.
+      } // Fourth case: preparation/Open dropped without HTTP ever starting.
+      if (i % 4 < 3) KJ_REQUIRE(!source->httpRequestFinished());
+      if (i % 4 < 2) {
+        KJ_REQUIRE(!source->httpResponseStarted());
+        KJ_REQUIRE(!source->httpOutcome(500, "LATER_FAILURE")); // First outcome wins.
+      }
+      keep.push_back(std::move(source));
+    }
+    published.count_down(); release.wait();
+  });
+  auto join = kj::defer([&] { release.count_down(); for (auto& owner: owners) owner.join(); });
+  published.wait();
+  KJ_REQUIRE(credits.total() == count && memory->snapshot() == full);
+  std::array<ExecutionHttpEvents, count> consumed;
+  std::array<unsigned, count> finishes{}, outcomes{};
+  std::array<std::optional<bool>, count> decisions;
+  const auto control = std::this_thread::get_id();
+  auto consume = [&] {
+    while (auto update = reports.take()) {
+      const auto i = update->id.invocationSequence - 1;
+      KJ_REQUIRE(update->id == ids[i]);
+      ExecutionHttpCallbacks callbacks{
+        [&, i] {
+          KJ_REQUIRE(std::this_thread::get_id() == control);
+          if (!decisions[i]) decisions[i] = true;
+        },
+        [&, i] {
+          KJ_REQUIRE(std::this_thread::get_id() == control);
+          if (!decisions[i]) decisions[i] = false;
+          ++finishes[i]; admissions[i].release();
+        },
+        [&, i](uint status, kj::StringPtr code) {
+          KJ_REQUIRE(std::this_thread::get_id() == control);
+          ++outcomes[i];
+          KJ_REQUIRE(status == (i % 4 == 0 ? 200 : 503));
+          KJ_REQUIRE(code == (i % 4 == 0 ? "" : "RESULT_UNCERTAIN"));
+        }
+      };
+      update->report.httpEvents.apply(consumed[i], callbacks);
+      consumed[i] = update->report.httpEvents;
+      // A CONTROL owner dropping its final retained slot also returns admission
+      // when preparation/Open was abandoned before any HTTP request existed.
+      if (update->terminal && !consumed[i].requestFinished) callbacks.requestFinished();
+    }
+  };
+  consume();
+  KJ_REQUIRE(credits.total() == count / 4 && credits.activeTotal() == count / 4);
+  KJ_REQUIRE(memory->snapshot() == full, "HTTP finish must not return source/report capacity");
+  release.count_down(); for (auto& owner: owners) owner.join(); join.cancel();
+  consume();
+  KJ_REQUIRE(credits.total() == 0 && credits.activeTotal() == 0 && reports.size() == 0);
+  for (size_t i = 0; i < count; ++i) {
+    KJ_REQUIRE(finishes[i] == 1 && decisions[i].value() == (i % 4 == 0));
+    KJ_REQUIRE(outcomes[i] == (i % 4 < 2 ? 1 : 0));
+  }
+  KJ_REQUIRE(memory->snapshot()[static_cast<size_t>(NativeExecutionBytes::ATTEMPT)] == 0);
+  ExecutionHttpEvents invalid;
+  auto oversized = std::string(ExecutionHttpEvents::CODE_BYTES, 'x');
+  KJ_REQUIRE(kj::runCatchingExceptions([&] { invalid.report(503, oversized.c_str()); }) != kj::none);
+  KJ_REQUIRE(invalid.status == 0 && invalid.codeSize == 0);
+}
+
 void requestReleaseReports() {
   kj::EventLoop loop;
   kj::WaitScope waitScope(loop);
@@ -3486,6 +3576,7 @@ int main(int argc, char* argv[]) {
   else if (name == "response-end-reports") responseEndReports();
   else if (name == "native-session-idle-budget") nativeSessionIdleBudget();
   else if (name == "request-release-reports") requestReleaseReports();
+  else if (name == "execution-http-reports") executionHttpReports();
   else if (name == "execution-progress-snapshots") executionProgressSnapshots();
   else if (name == "execution-completion-reservations") executionCompletionReservations();
   else if (name == "execution-budget-return-lifecycle") executionBudgetReturnLifecycle();

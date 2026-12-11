@@ -85,6 +85,11 @@ OpenEvent NativeExecutionTransport::openGranted(ExecutionGrant grant,
   auto result = open(std::move(grant.descriptor), std::move(localProps),
       newExecutionBudgetToken(std::move(*grant.budgetReturn)), std::move(submitted), std::move(refused),
       false, localLease, std::move(operation), {});
+  result.httpEvents.responseStarted = [source, flush] { source->httpResponseStarted(); flush(); };
+  result.httpEvents.requestFinished = [source, flush] { source->httpRequestFinished(); flush(); };
+  result.httpEvents.outcome = [source, flush](uint status, kj::StringPtr code) {
+    source->httpOutcome(status, code); flush();
+  };
   if (localLease) {
     result.responseCompleted = [source, flush, localLease](int64_t at) {
       source->responseEnded(at);

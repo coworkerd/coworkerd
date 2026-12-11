@@ -608,7 +608,8 @@ std::string refusalBody(const InvocationRejection& refusal, double deadline, boo
 
 rpc::EventDispatcher::Client trackAdmission(rpc::EventDispatcher::Client dispatcher,
     std::shared_ptr<AdmissionSlot> slot, capnp::HttpOverCapnpFactory& factory, const kj::HttpHeaderTable& headers,
-    capnp::CapabilityServerSet<rpc::EventDispatcher>& localDispatchers);
+    capnp::CapabilityServerSet<rpc::EventDispatcher>& localDispatchers,
+    coworkerd::ExecutionHttpCallbacks httpEvents = {});
 
 // The outcome of the load check before a dispatch (ServerCore::loadCheck).
 struct LoadCheck {
@@ -3150,6 +3151,17 @@ private:
     auto slot = std::move(prepared.slot);
     auto timing = std::move(prepared.timing);
     const auto started = prepared.started;
+    // This handoff increment covers ordinary ingress roots. Nested RPC and
+    // Durable Object adapters keep their existing admission ownership.
+    const bool reportHttp = prepared.grant.nativeStart.has_value() && slot && slot->root && !slot->durable;
+    if (reportHttp) {
+      KJ_ASSERT(!slot->durable && !slot->threadedSql);
+      runtime.bindExecutionHttp(prepared.grant.nativeStart->identity(), {
+        [slot] { slot->decide(true); },
+        [slot] { slot->finish(); },
+        {} // Ordinary HTTP diagnostics return to the receiver's weak outcomes record.
+      });
+    }
     auto opened = runtime.openTracked(process, std::move(prepared.grant),
         slot ? slot->nativeProps : NativeProps(), kj::mv(prepared.durableBudget),
         slot ? slot->requestLease : nullptr, prepared.threadedDurable ? slot : nullptr);
@@ -3160,8 +3172,9 @@ private:
     opened.ready = kj::mv(opened.ready).then([started, process, timing] {
       pathMark(timing, "open-runtime-response"); phaseTiming("open-runtime-response", started, process);
     });
+    auto httpEvents = std::exchange(opened.httpEvents, {});
     if (slot) opened.dispatcher = trackAdmission(std::move(opened.dispatcher), std::move(slot), factory, headers,
-        localDispatchers);
+        localDispatchers, reportHttp ? std::move(httpEvents) : coworkerd::ExecutionHttpCallbacks{});
     return opened;
   }
 
@@ -5509,14 +5522,16 @@ kj::Promise<void> PeerSocketHandoffTransport::releaseHttp(ReleaseHttpContext con
 
 class TrackingHttpResponse final: public kj::HttpService::Response {
 public:
-  explicit TrackingHttpResponse(Response& inner, SharedPathTiming timing = {}, std::shared_ptr<AdmissionSlot> slot = {})
-      : inner(inner), timing(std::move(timing)), slot(std::move(slot)) {}
+  explicit TrackingHttpResponse(Response& inner, SharedPathTiming timing = {}, std::shared_ptr<AdmissionSlot> slot = {},
+      std::function<void()> responseStarted = {})
+      : inner(inner), timing(std::move(timing)), slot(std::move(slot)), responseStarted(std::move(responseStarted)) {}
 
   kj::Own<kj::AsyncOutputStream> send(
       uint status, kj::StringPtr statusText, const kj::HttpHeaders& headers,
       kj::Maybe<uint64_t> expectedBodySize = kj::none) override {
     pathMark(timing, "workerd-headers");
-    if (slot) slot->decide(true);
+    if (responseStarted) responseStarted();
+    else if (slot) slot->decide(true);
     auto body = inner.send(status, statusText, headers, expectedBodySize);
     started = true;
     sentStatus = status;
@@ -5524,7 +5539,8 @@ public:
   }
 
   kj::Own<kj::WebSocket> acceptWebSocket(const kj::HttpHeaders& headers) override {
-    if (slot) slot->decide(true);
+    if (responseStarted) responseStarted();
+    else if (slot) slot->decide(true);
     auto socket = inner.acceptWebSocket(headers);
     started = true;
     sentStatus = 101;
@@ -5538,6 +5554,7 @@ private:
   Response& inner;
   SharedPathTiming timing;
   std::shared_ptr<AdmissionSlot> slot;
+  std::function<void()> responseStarted;
   bool started = false;
   uint sentStatus = 0;
 };
@@ -6015,11 +6032,18 @@ private:
 class AdmissionHttpService final: public kj::HttpService {
 public:
   AdmissionHttpService(kj::Own<kj::HttpService> inner, std::shared_ptr<AdmissionSlot> slot,
-      const kj::HttpHeaderTable& headers, std::optional<double> localIngressAt)
-      : inner(std::move(inner)), slot(std::move(slot)), headers(headers), localIngressAt(localIngressAt) {}
+      const kj::HttpHeaderTable& headers, std::optional<double> localIngressAt,
+      coworkerd::ExecutionHttpCallbacks httpEvents)
+      : inner(std::move(inner)), slot(std::move(slot)), headers(headers), localIngressAt(localIngressAt),
+        httpEvents(std::move(httpEvents)) {}
   kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& requestHeaders,
       kj::AsyncInputStream& body, Response& response) override {
-    auto finish = kj::defer([this, slot = slot] {
+    const bool upgrade = method == kj::HttpMethod::GET && requestHeaders.isWebSocket();
+    auto finish = kj::defer([this, slot = slot, upgrade] {
+      if (!upgrade && httpEvents.requestFinished) {
+        httpEvents.requestFinished();
+        return;
+      }
       if (slot->durable && slot->server != nullptr) {
         if (const auto* test = std::getenv("COWORKERD_DO_TEST_LIFECYCLE_DIR")) {
           const auto gate = fs::path(test) / "hold-durable-http-release";
@@ -6038,7 +6062,6 @@ public:
       }
       slot->finish();
     });
-    const bool upgrade = method == kj::HttpMethod::GET && requestHeaders.isWebSocket();
     if (slot->peerIngressUpgrade.value_or(false) && !upgrade) {
       auto refused = slot->server->refusal("WEBSOCKET_UPGRADE_MISMATCH",
           "the forwarded HTTP request did not match its WebSocket upgrade intent", 400, true);
@@ -6059,7 +6082,7 @@ public:
     // An ingress root's upgrade, or one to a Durable Object, may become a WebSocket connection relayed here.
     if (upgrade && (slot->root || slot->durable) && slot->server != nullptr)
       co_return co_await webSocketRequest(method, url, requestHeaders, body, response);
-    auto tracked = kj::heap<TrackingHttpResponse>(response, slot->timing, slot);
+    auto tracked = kj::heap<TrackingHttpResponse>(response, slot->timing, slot, httpEvents.responseStarted);
     auto started = monotonicTimeMs();
     std::string failure;
     std::string platformCode;
@@ -6085,18 +6108,22 @@ public:
       if (slot->timing && slot->timing->kind == "binding") slot->timing->emit();
       // Only a call with an outcome to report (a Durable Object's [do] line) needs its limit code: limitCode() reads the
       // process's event pipe three times.
-      slot->report(tracked->status(), slot->outcome ? limitCode() : std::string());
+      report(tracked->status(), slot->outcome ? limitCode() : std::string());
       co_return;
     } catch (const kj::Exception& error) {
       answered = true;
       if (slot->process) slot->process->snapshotAfterFailure();
-      if (tracked->hasStarted()) { slot->report(tracked->status(), limitCode()); throw; }
+      if (tracked->hasStarted()) { report(tracked->status(), limitCode()); throw; }
       failure = error.getDescription().cStr();
       if (slot->process) platformCode = rpcFailureCode(error);
     }
     co_await refuse(*tracked, failure, platformCode);
   }
 private:
+  void report(uint status, const std::string& code) {
+    if (httpEvents.outcome) httpEvents.outcome(status, code.c_str());
+    else slot->report(status, code);
+  }
   kj::Promise<void> refuseBeforeDispatch(Response& response, const InvocationRejection& refused,
       const char* source) {
     slot->decide(false);
@@ -6163,7 +6190,7 @@ private:
         platformCode == "DO_CODE_UPDATED" || sqlReset ||
         (slot->threadedSql && platformCode == "SQL_LIMIT_EXCEEDED")) code = platformCode;
     const bool unsupported = code == "NOT_SUPPORTED";
-    slot->report(unsupported ? 501 : 503, code.empty() ? "RESULT_UNCERTAIN" : code);
+    report(unsupported ? 501 : 503, code.empty() ? "RESULT_UNCERTAIN" : code);
     const auto reason = code == "DO_CODE_UPDATED" ? "Durable Object reset because its code was updated" :
         code == "SQL_LIMIT_EXCEEDED" ? coworkerd::SQL_DEADLINE_REASON :
         sqlReset ? coworkerd::SQL_RESET_REASON : failure;
@@ -6183,12 +6210,15 @@ private:
   std::shared_ptr<AdmissionSlot> slot;
   const kj::HttpHeaderTable& headers;
   std::optional<double> localIngressAt;
+  coworkerd::ExecutionHttpCallbacks httpEvents;
 };
 class AdmissionDispatcher final: public rpc::EventDispatcher::Server {
 public:
   AdmissionDispatcher(rpc::EventDispatcher::Client inner, std::shared_ptr<AdmissionSlot> slot,
-      capnp::HttpOverCapnpFactory& factory, const kj::HttpHeaderTable& headers)
-      : inner(std::move(inner)), slot(std::move(slot)), factory(factory), headers(headers) {}
+      capnp::HttpOverCapnpFactory& factory, const kj::HttpHeaderTable& headers,
+      coworkerd::ExecutionHttpCallbacks httpEvents)
+      : inner(std::move(inner)), slot(std::move(slot)), factory(factory), headers(headers),
+        httpEvents(std::move(httpEvents)) {}
   kj::Promise<void> getHttpService(GetHttpServiceContext context) override {
     context.initResults().setHttp(factory.kjToCapnp(openHttpService()));
     // Resolution failures travel through the pipelined service and are classified there.
@@ -6225,7 +6255,7 @@ private:
       });
     }
     auto service = kj::heap<AdmissionHttpService>(
-        factory.capnpToKj(call.getHttp(), {}, kj::mv(onResponseComplete)), slot, headers, localIngressAt);
+        factory.capnpToKj(call.getHttp(), {}, kj::mv(onResponseComplete)), slot, headers, localIngressAt, httpEvents);
     phaseTiming("in-flight-wrapper", started, slot->process);
     return service;
   }
@@ -6233,11 +6263,13 @@ private:
   std::shared_ptr<AdmissionSlot> slot;
   capnp::HttpOverCapnpFactory& factory;
   const kj::HttpHeaderTable& headers;
+  coworkerd::ExecutionHttpCallbacks httpEvents;
 };
 rpc::EventDispatcher::Client trackAdmission(rpc::EventDispatcher::Client dispatcher,
     std::shared_ptr<AdmissionSlot> slot, capnp::HttpOverCapnpFactory& factory, const kj::HttpHeaderTable& headers,
-    capnp::CapabilityServerSet<rpc::EventDispatcher>& localDispatchers) {
-  return localDispatchers.add(kj::heap<AdmissionDispatcher>(std::move(dispatcher), std::move(slot), factory, headers));
+    capnp::CapabilityServerSet<rpc::EventDispatcher>& localDispatchers, coworkerd::ExecutionHttpCallbacks httpEvents) {
+  return localDispatchers.add(kj::heap<AdmissionDispatcher>(std::move(dispatcher), std::move(slot), factory, headers,
+      std::move(httpEvents)));
 }
 
 kj::Own<kj::HttpService> ServerCore::openLocalRootHttp(rpc::EventDispatcher::Client& dispatcher,

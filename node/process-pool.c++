@@ -1355,6 +1355,9 @@ class ControlNativeStarts {
     bool submitted = false, admitted = false, refused = false;
     RequestLeaseEvents leaseEvents;
     std::shared_ptr<RequestLease> requestLease;
+    ExecutionHttpEvents httpEvents;
+    ExecutionHttpCallbacks httpCallbacks;
+    bool httpBound = false;
   };
 public:
   explicit ControlNativeStarts(std::shared_ptr<NativeExecutionByteBudget> memory): reports(std::move(memory)) {}
@@ -1373,6 +1376,13 @@ public:
         "request lease must bind to its reserved operation before native open");
     found->second.requestLease = std::move(lease);
   }
+  void bindHttp(ExecutionReturnId id, ExecutionHttpCallbacks callbacks) {
+    auto found = pending.find(id.ticket);
+    KJ_REQUIRE(found != pending.end() && found->second.id == id && !found->second.httpBound,
+        "HTTP admission must bind once to its exact reserved execution");
+    found->second.httpBound = true;
+    found->second.httpCallbacks = std::move(callbacks);
+  }
   void drain() {
     while (auto update = reports.take()) {
       auto found = pending.find(update->id.ticket);
@@ -1381,6 +1391,8 @@ public:
       const bool submitted = found->second.submitted, admitted = found->second.admitted;
       const bool refused = found->second.refused;
       const auto priorLeaseEvents = found->second.leaseEvents;
+      const auto priorHttpEvents = found->second.httpEvents;
+      auto httpCallbacks = found->second.httpCallbacks;
       auto requestLease = found->second.requestLease;
       auto call = found->second.call.lock();
       auto outcomes = found->second.outcomes.lock();
@@ -1388,6 +1400,11 @@ public:
       found->second.admitted = update->report.admitted;
       found->second.refused = update->report.refusal != PreExecutionRefusal::NONE;
       found->second.leaseEvents = update->report.leaseEvents;
+      found->second.httpEvents = update->report.httpEvents;
+      // After HTTP release there can still be a child-held budget or a late
+      // receipt. Neither needs to pin the CONTROL admission slot/ProcessCall.
+      // Retain only the weak diagnostics above for subsequent HTTP outcomes.
+      if (update->report.httpEvents.requestFinished) found->second.httpCallbacks = {};
       if (update->terminal) pending.erase(found);
       // Execution diagnostics can outlive ProcessCall (for example, a receipt
       // arriving after its caller timed out). Never overwrite response-owned
@@ -1397,13 +1414,22 @@ public:
       // The tree lease can outlive its ProcessCall. Preserve the producer's
       // deadline even if CONTROL did not consume until after call destruction.
       if (requestLease) update->report.leaseEvents.apply(*requestLease, priorLeaseEvents);
-      if (!call) continue;
-      KJ_ASSERT(call->invocationSequence == update->id.invocationSequence &&
-          call->generation == update->id.processGeneration);
-      if (update->report.submitted && !submitted) call->noteNativeSubmitted();
-      if (update->report.admitted && !admitted) call->noteNativeAdmitted();
-      if (update->report.refusal != PreExecutionRefusal::NONE && !refused)
-        call->noteNativeRefused(update->report.refusal, update->report.refusalMessage());
+      if (call) {
+        KJ_ASSERT(call->invocationSequence == update->id.invocationSequence &&
+            call->generation == update->id.processGeneration);
+        if (update->report.submitted && !submitted) call->noteNativeSubmitted();
+        if (update->report.admitted && !admitted) call->noteNativeAdmitted();
+        if (update->report.refusal != PreExecutionRefusal::NONE && !refused)
+          call->noteNativeRefused(update->report.refusal, update->report.refusalMessage());
+      }
+      // Apply submission/refusal before releasing admission, including when a
+      // slow CONTROL consumes all facts together. These callbacks never leave
+      // CONTROL; the transport holds only the precharged value publisher.
+      update->report.httpEvents.apply(priorHttpEvents, httpCallbacks);
+      if (outcomes && outcomes->httpStatus == 0 && update->report.httpEvents.status != 0) {
+        outcomes->httpStatus = update->report.httpEvents.status;
+        outcomes->resultUncertain = update->report.httpEvents.platformCode() == "RESULT_UNCERTAIN";
+      }
     }
   }
 private:
@@ -4068,6 +4094,9 @@ std::optional<NativeStartReports::Sender> ProcessPool::reserveNativeStart(
   call->clientState = ExecutionClientState::reserve(impl->sharedMemory, sender->identity());
   if (!call->clientState) return {};
   return sender;
+}
+void ProcessPool::bindExecutionHttp(ExecutionReturnId id, ExecutionHttpCallbacks callbacks) {
+  impl->nativeStarts->bindHttp(id, std::move(callbacks));
 }
 OpenEvent ProcessPool::openTracked(std::shared_ptr<ProcessCall> call, ExecutionGrant grant,
     std::shared_ptr<capnp::MallocMessageBuilder> nativeProps, kj::Maybe<capnp::Capability::Client> budgetLifetime,

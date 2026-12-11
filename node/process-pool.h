@@ -176,6 +176,7 @@ public:
   void trackExecution(const std::shared_ptr<ProcessCall>& call, const ExecutionGrant& grant);
   std::optional<NativeStartReports::Sender> reserveNativeStart(
       const std::shared_ptr<ProcessCall>& call, uint64_t leaseGeneration);
+  void bindExecutionHttp(ExecutionReturnId id, ExecutionHttpCallbacks callbacks);
   OpenEvent openTracked(std::shared_ptr<ProcessCall> call, ExecutionGrant grant,
       std::shared_ptr<capnp::MallocMessageBuilder> nativeProps = {},
       kj::Maybe<capnp::Capability::Client> budgetLifetime = kj::none,

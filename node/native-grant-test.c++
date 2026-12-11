@@ -124,6 +124,10 @@ void runGrant(uint64_t owner, bool retire, bool releaseFirst = false) {
             timer.timeoutAfter(3 * kj::SECONDS, opened.dispatcher.getHttpServiceRequest().send())
                 .wait(io.waitScope);
             KJ_REQUIRE(child.opens == 1 && child.calls == 1);
+            if (releaseFirst) opened.httpEvents.requestFinished();
+            opened.httpEvents.responseStarted();
+            opened.httpEvents.requestFinished();
+            opened.httpEvents.outcome(204, "");
             const auto at = timer.now();
             const auto nanos = (at - kj::origin<kj::TimePoint>()) / kj::NANOSECONDS;
             if (releaseFirst) opened.requestReleased(nanos);
@@ -176,6 +180,8 @@ void runGrant(uint64_t owner, bool retire, bool releaseFirst = false) {
         report->report.outcomes.opens[0].outcome == NativeOpenAttempt::Outcome::PREPARED);
     KJ_REQUIRE(report->report.leaseEvents.responseEnded && report->report.leaseEvents.requestReleased &&
         report->report.leaseEvents.releaseBeforeResponse == releaseFirst);
+    KJ_REQUIRE(report->report.httpEvents.responseStarted && report->report.httpEvents.requestFinished &&
+        report->report.httpEvents.finishBeforeResponse == releaseFirst && report->report.httpEvents.status == 204);
     KJ_REQUIRE(!budgets.take(), "HTTP response completion cannot return the retained child budget");
   }
   release.set_value(); worker.get();
