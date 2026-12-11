@@ -3806,7 +3806,10 @@ struct DurableLogChannelTest {
     DurableLogPort port(DurableLog::Settings{"node", "instance", temp, {}}, config, io.provider->getNetwork(),
         io.provider->getTimer(), *io.lowLevelProvider, membership, std::shared_ptr<NodeLease>(), DurableLog::Hooks{});
     uint32_t rootChanges = 0;
-    port.listen({.rootChanged = [&] { ++rootChanges; }});
+    auto epochTwoWritten = kj::newPromiseAndFulfiller<void>();
+    port.listen({.epochWritten = [&](uint64_t epoch) {
+      if (epoch == 2) epochTwoWritten.fulfiller->fulfill();
+    }, .rootChanged = [&] { ++rootChanges; }});
     store.objects[DO_ROOT_FORMAT_KEY] = DO_ROOT_FORMAT_BYTES;
     port.guardRoot({.status = 200, .bytes = DO_ROOT_FORMAT_BYTES});
     auto& log = port.log();
@@ -3883,7 +3886,17 @@ struct DurableLogChannelTest {
       start(ns).wait(io.waitScope);
       refused(ns, "destination namespace is already in the catalog");
     }
+    // Hold the write-drain boundary: rejecting the old seed only proves the
+    // new epoch was registered, not that its log descriptor has been opened.
+    KJ_REQUIRE(!log.logWriting && log.pendingLogAppends.empty() && !log.logFlushRequested);
+    log.logWriting = true;
+    KJ_DEFER({ log.logWriting = false; log.driveLogWrites(); });
     during(late, [&] { port.setNodeEpoch(2); });
+    KJ_REQUIRE(log.registeredEpoch == 2 && log.nodeEpoch == 1 && log.epochChanging);
+    log.logWriting = false;
+    log.driveLogWrites();
+    io.provider->getTimer().timeoutAfter(10 * kj::SECONDS, kj::mv(epochTwoWritten.promise)).wait(io.waitScope);
+    KJ_REQUIRE(log.nodeEpoch == 2 && log.registeredEpoch == 2 && !log.epochChanging);
     owner.nodeEpoch = 2;
     for (char name : {'7', '8'}) {
       // Another format of the store: nothing of this node's is published there, and the node is told once.
