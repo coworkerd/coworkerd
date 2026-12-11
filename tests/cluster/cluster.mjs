@@ -273,7 +273,6 @@ export class Cluster {
         storage: { endpoint: 'http://storage:8333', credentialsFile: `${secrets}/server.json` },
         egress: { clusterAddresses: ['apiserver:8940'], ...(this.budgetLifetime ? {
           timeoutMs: this.budgetLifetime.originTimeoutMs,
-          tenants: [{ tenant: this.budgetLifetime.tenant, allowInternal: ['budget-origin:8080'] }],
         } : {}) },
         // Pin stateless ingress to the receiving node and its sole ordinary process.
         ingressPlacement: false, processPool: { count: 1 },
@@ -371,6 +370,8 @@ export class Cluster {
     this.built = true;
     console.log(`Starting Compose project ${this.project}`);
     this.started = true;
+    // The time limit of the start covers the containers, not the download of their images.
+    await this.compose(['pull', '--quiet', '--policy', 'missing'], { timeout: 600000 });
     this.startedAt = Date.now();
     await this.compose(['up', '-d', '--wait', '--wait-timeout', '120'], { timeout: 180000 });
     await Promise.all([...this.nodes, 'apiserver'].map(service => this.refreshUrl(service)));
@@ -409,7 +410,19 @@ export class Cluster {
     const path = `/v1/tenants/${name}`;
     const { credential: token } = await this.api(`${path}/credentials`, { method: 'POST', body: {} });
     assert.ok(token, 'tenant credential was issued');
-    return { name, path, token };
+    const tenant = { name, path, token };
+    if (name === this.budgetLifetime?.tenant) await this.grantPrivateNetwork(tenant);
+    return tenant;
+  }
+
+  async grantPrivateNetwork(tenant) {
+    await this.api(tenant.path, { method: 'PATCH', body: { egress: { privateNetwork: true } } });
+    const revision = BigInt((await this.api('/v1/status')).storage.tenantsRevision);
+    await eventually('every node observed the fixture private-network grant', async () => {
+      for (const node of this.nodes) {
+        assert.ok(BigInt((await this.state(node)).storage.appliedTenantsRevision) >= revision);
+      }
+    });
   }
 
   async deploy(tenant, name, source, { version = 'v1', wrangler = {}, activate = true, files = {} } = {}) {

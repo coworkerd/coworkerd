@@ -3213,12 +3213,12 @@ async function invocationBudgetLifetime(cluster, withD1) {
     async function spend(env) {
       const first = await (await fetch(origin)).text();
       const second = env.DB ? await env.DB.prepare('SELECT 41 AS value').first('value') : await (await fetch(origin)).text();
-      let extraFetch, extraQuery;
-      try { await fetch(origin); } catch (error) { extraFetch = error.message; }
+      let extraFetch, extraFetchResult, extraQuery;
+      try { extraFetchResult = await (await fetch(origin)).text(); } catch (error) { extraFetch = error.message; }
       if (env.DB) {
         try { await env.DB.prepare('SELECT 42').run(); } catch (error) { extraQuery = error.message; }
       }
-      return { first, second, extraFetch, extraQuery };
+      return { first, second, extraFetch, extraFetchResult, extraQuery };
     }
     export class BudgetLifetime extends DurableObject {
       async fetch(request) {
@@ -3253,7 +3253,13 @@ async function invocationBudgetLifetime(cluster, withD1) {
         }
         await scheduler.wait(50);
         this.resumeBackground();
-        return Response.json(await this.background);
+        const background = await this.background;
+        const current = [];
+        for (let i = 0; i < 3; i++) {
+          try { current.push(await (await fetch(origin)).text()); }
+          catch (error) { current.push(error.message); }
+        }
+        return Response.json({background, current});
       }
       async alarm() {
         const done = Promise.withResolvers();
@@ -3290,11 +3296,17 @@ async function invocationBudgetLifetime(cluster, withD1) {
 
   const call = async action => json(await workerCall(cluster, node, tenant, `budget-lifetime?action=${action}`, { timeout: 20_000 }),
     200, `invocation budget lifetime ${action}`);
-  const verify = (value, checksD1 = withD1) => {
+  const verify = (value, checksD1 = withD1, detached = false) => {
     assert.equal(value.unexpected, undefined);
     assert.equal(value.first, 'origin');
     assert.equal(value.second, checksD1 ? 41 : 'origin');
-    assert.match(value.extraFetch, /^SUBREQUEST_BUDGET_EXHAUSTED:/);
+    if (detached) {
+      assert.equal(value.extraFetch, undefined, JSON.stringify(value));
+      assert.equal(value.extraFetchResult, 'origin', 'the detached callback does not debit an unrelated event');
+    } else {
+      assert.match(value.extraFetch, /^SUBREQUEST_BUDGET_EXHAUSTED:/);
+      assert.equal(value.extraFetchResult, undefined);
+    }
     if (checksD1) assert.match(value.extraQuery, /^D1_ERROR: D1_QUERY_BUDGET_EXHAUSTED:/);
   };
   assert.equal(await call('schedule'), 'scheduled');
@@ -3330,9 +3342,20 @@ async function invocationBudgetLifetime(cluster, withD1) {
   await eventually('the drained timer releases its budget on the owning node', async () => {
     assert.ok((await cluster.state(timer.nodeId)).leases.every(lease => lease.invocationId !== timer.invocationId));
   });
-  // The original event spends both subrequests. Its resumed callback uses the newer request's balance.
+  // The old event has spent both subrequests. Arrival of resume finishes its
+  // drain; its detached global fetches must not borrow the new event's budget.
   verify(await call('start'));
-  verify(await call('resume'));
+  const resumed = await call('resume');
+  console.log(`Resumed budget callback ${JSON.stringify(resumed)}`);
+  verify(resumed.background, withD1, true);
+  // D1 keeps its existing binding accounting: its successful query consumes
+  // one of the new handler's subrequests. Detached global fetches consume none.
+  const remaining = withD1 ? 1 : 2;
+  assert.deepEqual(resumed.current.slice(0, remaining), Array(remaining).fill('origin'));
+  assert.equal(resumed.current.length, 3);
+  for (const refused of resumed.current.slice(remaining)) {
+    assert.match(refused, /^SUBREQUEST_BUDGET_EXHAUSTED:/);
+  }
 }
 
 async function ordinaryProcess(cluster, node) {

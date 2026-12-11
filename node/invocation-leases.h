@@ -2,6 +2,7 @@
 
 #include "deployment.h"
 #include "invocation-contract.h"
+#include "outbound-policy.h"
 #include "request-lease.h"
 
 #include <algorithm>
@@ -30,8 +31,8 @@ struct InvocationLeaseState {
   double expiresAtMonotonicMs;
   SharedVersionPins pins;
   std::string ingressServerId;
-  // A held WebSocket presents the deadline given to the runtime even after
-  // renewal. Its handlers can expire between messages while the record stays.
+  // A held WebSocket keeps presenting the original descriptor deadline. Its
+  // connection lease, rather than the last message's timestamp, governs life.
   double presentedExpiresAtMonotonicMs = 0;
   bool held = false;
   bool budgetHeld = false;
@@ -44,6 +45,13 @@ struct InvocationLeaseState {
   std::shared_ptr<RequestLease> requestLease;
   InvocationLeaseGeneration generation{};
   bool webSocketUpgrade = false;
+  bool socketDraining = false;
+  std::shared_ptr<const OutboundPolicyInvocation> outboundPolicy;
+  std::optional<InvocationExecutionSource> executionSource;
+
+  bool matchesExecution(const InvocationExecutionSource& source) const {
+    return executionSource && *executionSource == source;
+  }
 
   bool presents(double value) const {
     return presentsLease(value, expiresAtMonotonicMs, presentedExpiresAtMonotonicMs);
@@ -107,20 +115,25 @@ public:
     state.budgetHeld = false;
     const bool expired = !state.live(now);
     if (state.held || (!state.requestLease && !expired)) return false;
+    if (state.socketDraining) state.requestLease->close();
     leases.erase(lease);
     return expired;
   }
 
-  void holdSocket(const std::string& id, InvocationLeaseGeneration generation, double deadline) {
+  void holdSocket(const std::string& id, InvocationLeaseGeneration generation, double deadline,
+      std::shared_ptr<RequestLease> socketLease) {
     auto lease = current(id, generation);
     if (lease == leases.end()) return;
     auto& state = lease->second;
+    if (state.held || state.socketDraining) return;
+    KJ_REQUIRE(socketLease != nullptr && !socketLease->isClosed(), "holding a closed socket lease");
     state.held = true;
-    if (state.requestLease) {
-      state.requestLease.reset();
+    if (state.presentedExpiresAtMonotonicMs == 0)
       state.presentedExpiresAtMonotonicMs = state.expiresAtMonotonicMs;
-      state.expiresAtMonotonicMs = deadline;
-    }
+    // The HTTP upgrade begins its own drain at 101. New socket callbacks and
+    // their descendants instead share the connection's own lifetime and drain.
+    state.requestLease = std::move(socketLease);
+    state.expiresAtMonotonicMs = deadline;
   }
 
   enum class SocketMessage { STALE, ACCEPTED, RENEWED };
@@ -133,10 +146,11 @@ public:
     auto lease = current(id, generation);
     if (lease == leases.end()) return SocketMessage::STALE;
     auto& state = lease->second;
+    if (state.socketDraining || (state.requestLease && state.requestLease->isClosed())) return SocketMessage::STALE;
     state.budget.refill();
     auto result = SocketMessage::ACCEPTED;
     if (deadline > state.expiresAtMonotonicMs) {
-      queueExpiry(lease, deadline);
+      if (!state.requestLease) queueExpiry(lease, deadline);
       if (state.presentedExpiresAtMonotonicMs == 0) state.presentedExpiresAtMonotonicMs = state.expiresAtMonotonicMs;
       state.expiresAtMonotonicMs = deadline;
       result = SocketMessage::RENEWED;
@@ -145,11 +159,25 @@ public:
     return result;
   }
 
-  void releaseSocket(const std::string& id, InvocationLeaseGeneration generation) {
+  void releaseSocket(const std::string& id, InvocationLeaseGeneration generation, double now,
+      bool abandoned = false) {
     auto lease = current(id, generation);
-    if (lease == leases.end()) return;
-    queueExpiry(lease, lease->second.expiresAtMonotonicMs);
-    lease->second.held = false;
+    if (lease == leases.end() || !lease->second.held) return;
+    auto& state = lease->second;
+    state.held = false;
+    state.socketDraining = true;
+    if (abandoned) state.requestLease->abandon();
+    else state.requestLease->beginDrain();
+    if (!state.budgetHeld) {
+      state.requestLease->close();
+      leases.erase(lease);
+    } else {
+      // Registered work keeps its existing budget until the native event ends,
+      // bounded by this one drain. The record must also retire at the limit if
+      // a native budget token has not been returned yet.
+      state.expiresAtMonotonicMs = now + state.requestLease->remainingMs();
+      queueExpiry(lease, state.expiresAtMonotonicMs);
+    }
   }
 
   size_t expire(double now) {
@@ -159,8 +187,10 @@ public:
       auto lease = current(expiry.id, expiry.generation);
       const auto deadline = expiry.deadline;
       expiries.pop();
-      if (lease != leases.end() && !lease->second.held && !lease->second.budgetHeld &&
+      if (lease != leases.end() && !lease->second.held &&
+          (!lease->second.budgetHeld || lease->second.socketDraining) &&
           lease->second.expiresAtMonotonicMs == deadline) {
+        if (lease->second.socketDraining) lease->second.requestLease->close();
         leases.erase(lease);
         ++removed;
       }

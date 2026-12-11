@@ -183,6 +183,10 @@ ServerConfig ServerConfig::load(const fs::path& path) {
   KJ_REQUIRE(!given({"ingress", "webSocketsPerTenant"}),
       "ingress.webSocketsPerTenant was removed. Delete it to use the default node limit, "
       "or set ingress.webSocketsPerNode to a shared limit.");
+  KJ_REQUIRE(!given({"egress", "tenants"}),
+      "egress.tenants was removed, including empty lists. Migrate tenant rules to outbound Workers and "
+      "administrator-set egress.privateNetwork grants, then remove this key. "
+      "Per-tenant rate overrides have no direct replacement; use the node egress limits.");
   capnp::MallocMessageBuilder message;
   auto root = message.initRoot<rpc::ServerConfig>();
   capnp::JsonCodec json;
@@ -471,7 +475,7 @@ ServerConfig ServerConfig::load(const fs::path& path) {
   result.usage = {usage.getFlushIntervalMs(), usage.getRetentionHours(), usage.getSampleIntervalMs()};
   KJ_REQUIRE(result.usage.flushIntervalMs >= 100 && result.usage.sampleIntervalMs >= 100,
       "usage.flushIntervalMs and usage.sampleIntervalMs must be at least 100");
-  // Outbound requests. The rules' syntax is checked by the node's egress service when it starts.
+  // Node-wide outbound defaults; tenant policy is stored in tenant records.
   auto egress = root.getEgress();
   auto& e = result.egress;
   e.mode = egress.getMode().cStr();
@@ -488,17 +492,6 @@ ServerConfig ServerConfig::load(const fs::path& path) {
   e.caFile = egress.getCaFile().cStr();
   e.systemTrustStore = egress.getSystemTrustStore();
   for (auto address : egress.getClusterAddresses()) e.clusterAddresses.push_back(address.cStr());
-  for (auto tenant : egress.getTenants()) {
-    const std::string name = tenant.getTenant().cStr();
-    KJ_REQUIRE(tenantName(name), "egress.tenants: not a tenant's name ([a-z0-9][a-z0-9-]{0,62})", name.c_str());
-    EgressTenantPolicy policy;
-    for (auto rule : tenant.getAllow()) policy.allow.push_back(rule.cStr());
-    for (auto rule : tenant.getDeny()) policy.deny.push_back(rule.cStr());
-    for (auto rule : tenant.getAllowInternal()) policy.allowInternal.push_back(rule.cStr());
-    policy.concurrency = tenant.getConcurrency();
-    policy.requestsPerSecond = tenant.getRequestsPerSecond();
-    KJ_REQUIRE(e.tenants.emplace(name, std::move(policy)).second, "egress.tenants: duplicate tenant", name.c_str());
-  }
   KJ_REQUIRE(e.mode == "on" || e.mode == "off", "egress.mode must be on or off", e.mode.c_str());
   KJ_REQUIRE(e.defaultPolicy == "public" || e.defaultPolicy == "deny", "egress.defaultPolicy must be public or deny",
       e.defaultPolicy.c_str());
