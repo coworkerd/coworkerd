@@ -46,7 +46,7 @@ public:
   }
   kj::Own<kj::HttpService> handoffUpgrade(kj::Own<kj::HttpService> native) override {
     state.check();
-    auto owner = std::make_shared<BindingUpgradeControl>(state.clientState, [this] { ++state.upgradeFinishes; });
+    auto owner = std::make_shared<BindingUpgradeControl>(state.clientState, [&state = state] { ++state.upgradeFinishes; });
     auto service = kj::heap<BindingUpgradeHttpService>(kj::mv(native), owner);
     owner->activate();
     state.upgrade = std::move(owner); ++state.upgrades;
