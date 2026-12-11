@@ -91,13 +91,14 @@ OpenEvent NativeExecutionTransport::openGranted(ExecutionGrant grant,
     source->httpOutcome(status, code); flush();
   };
   if (localLease) {
-    result.responseCompleted = [source, flush, localLease](int64_t at) {
-      source->responseEnded(at);
+    const bool reportLease = grant.reportRequestLease;
+    result.responseCompleted = [source, flush, localLease, reportLease](int64_t at) {
+      if (reportLease) source->responseEnded(at);
       localLease->beginDrainAt(kj::origin<kj::TimePoint>() + at * kj::NANOSECONDS);
       flush();
     };
-    result.requestReleased = [source, flush, localLease](int64_t at) {
-      source->requestReleased(at);
+    result.requestReleased = [source, flush, localLease, reportLease](int64_t at) {
+      if (reportLease) source->requestReleased(at);
       localLease->abandonAt(kj::origin<kj::TimePoint>() + at * kj::NANOSECONDS);
       flush();
     };
