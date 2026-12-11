@@ -46,7 +46,8 @@ function stat(path) {
   const line = readFileSync(path, 'utf8');
   // The command name is parenthesized and can contain spaces or parentheses.
   const fields = line.slice(line.lastIndexOf(')') + 2).split(/\s+/);
-  return { ticks: Number(fields[11]) + Number(fields[12]), start: fields[19] };
+  return { ticks: Number(fields[11]) + Number(fields[12]),
+    userTicks: Number(fields[11]), systemTicks: Number(fields[12]), start: fields[19] };
 }
 
 function cpuSample() {
@@ -60,7 +61,15 @@ function cpuSample() {
     for (const tid of readdirSync(path + '/task')) {
       try {
         const sample = stat(path + '/task/' + tid + '/stat');
-        if (threadDetails) sample.name = optionalFile(path + '/task/' + tid + '/comm').trim();
+        if (threadDetails) {
+          const status = readFileSync(path + '/task/' + tid + '/status', 'utf8');
+          sample.name = readFileSync(path + '/task/' + tid + '/comm', 'utf8').trim();
+          sample.contextSwitches = Object.fromEntries(['voluntary', 'nonvoluntary'].map(kind => {
+            const value = status.match(new RegExp('^' + kind + '_ctxt_switches:\\s+(\\d+)$', 'm'));
+            assert.ok(value, 'missing ' + kind + ' context switch counter');
+            return [kind, Number(value[1])];
+          }));
+        }
         threads[tid] = sample;
       } catch (error) {
         // A helper thread can exit while the process is being sampled.
@@ -86,12 +95,19 @@ function cpuDelta(before, after, elapsedMs) {
     const threads = Object.entries(finish.threads)
       .filter(([tid, sample]) => start.threads[tid]?.start === sample.start)
       .map(([tid, sample]) => ({ tid: Number(tid), ...usage(sample.ticks - start.threads[tid].ticks),
-        ...(threadDetails && { name: sample.name, start: sample.start }) }));
+        ...(threadDetails && { name: sample.name, start: sample.start,
+          userTicks: sample.userTicks - start.threads[tid].userTicks,
+          systemTicks: sample.systemTicks - start.threads[tid].systemTicks,
+          contextSwitches: Object.fromEntries(Object.entries(sample.contextSwitches)
+            .map(([kind, count]) => [kind, count - start.threads[tid].contextSwitches[kind]])),
+        }) }));
     const main = threads.find(thread => thread.tid === finish.pid);
     assert.ok(main, role + ' main thread was sampled at both endpoints');
     const busiest = threads.reduce((max, thread) => thread.ticks > max.ticks ? thread : max, main);
     processes[role] = { pid: finish.pid, start: finish.start, ...usage(finish.ticks - start.ticks), main, busiest,
       ...(threadDetails && {
+        userTicks: finish.userTicks - start.userTicks,
+        systemTicks: finish.systemTicks - start.systemTicks,
         threads,
         unmatchedBefore: Object.entries(start.threads).filter(([tid, sample]) => finish.threads[tid]?.start !== sample.start)
           .map(([tid, sample]) => ({ tid: Number(tid), ...sample })),

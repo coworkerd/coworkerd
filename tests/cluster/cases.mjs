@@ -519,7 +519,9 @@ async function sqlAtomicity(cluster) {
   return created;
 }
 
-async function createDatabaseHomes(cluster, tenant, counts, { limit = 36, candidates = cluster.nodes } = {}) {
+// The namespace's random id decides the owner, so `limit` has to leave chance no say: with 36 databases on three nodes,
+// one run in 450 found fewer than five for one of them. A tenant's quota has to allow the limit.
+async function createDatabaseHomes(cluster, tenant, counts, { limit = 64, candidates = cluster.nodes } = {}) {
   const databases = new Map([...counts.keys()].map(node => [node, []]));
   let revision = 0;
   for (let i = 0; i < limit && [...counts].some(([node, count]) => databases.get(node).length < count); i++) {
@@ -958,7 +960,7 @@ const sqlWalPeerBufferBytes = sqlWalRecordBytes + 4096; // Peer RPC headroom.
 
 async function threadedSqlTransactionLimit(cluster) {
   const [owner, ingress] = cluster.nodes;
-  const tenant = await cluster.tenant('sql-record-limit', { durableObjectNamespaces: 48 });
+  const tenant = await cluster.tenant('sql-record-limit', { durableObjectNamespaces: 64 });
   const { databases } = await createDatabaseHomes(cluster, tenant, new Map([[owner, 1]]));
   const [db] = databases.get(owner);
   const query = (body, status = 200) => cluster.api(`${db.path}/query`,
@@ -1042,7 +1044,7 @@ const sqlProcessSpillBytes = 5 * 1024 * 1024;
 async function threadedSqlSpillLimit(cluster) {
   const [owner, ingress] = cluster.nodes;
   await waitForDurableMembership(cluster);
-  const tenant = await cluster.tenant('sql-spill-limit', { durableObjectNamespaces: 48 });
+  const tenant = await cluster.tenant('sql-spill-limit', { durableObjectNamespaces: 64 });
   const { databases } = await createDatabaseHomes(cluster, tenant, new Map([[owner, 2]]));
   const [db, other] = databases.get(owner);
   const query = (database, body, status = 200) => cluster.api(`${database.path}/query`,
@@ -1170,7 +1172,7 @@ async function threadedSqlSpillLimit(cluster) {
 async function threadedDatabaseAdmission(cluster) {
   await waitForDurableMembership(cluster);
   const [owner] = cluster.nodes;
-  const tenant = await cluster.tenant('sql-admission', { durableObjectNamespaces: 48 });
+  const tenant = await cluster.tenant('sql-admission', { durableObjectNamespaces: 64 });
   const { databases } = await createDatabaseHomes(cluster, tenant, new Map([[owner, 5]]));
   const [first, blocked, oldestIdle, newcomer, overflow] = databases.get(owner);
   const sql = (db, body) => request(cluster.urls.apiserver, `${db.path}/query`,
@@ -2008,7 +2010,7 @@ async function threadedSqlDefaultMailbox(cluster) {
 
 async function threadedSqlMemoryLimit(cluster) {
   const [owner, ingress] = cluster.nodes;
-  const tenant = await cluster.tenant('sql-memory-limit', { durableObjectNamespaces: 48 });
+  const tenant = await cluster.tenant('sql-memory-limit', { durableObjectNamespaces: 64 });
   const { databases } = await createDatabaseHomes(cluster, tenant, new Map([[owner, 1]]));
   const [db] = databases.get(owner);
   const query = (body, status = 200) => cluster.api(`${db.path}/query`,
@@ -2644,7 +2646,7 @@ async function threadedSqlProcessMemory(cluster) {
 
 async function threadedDatabaseAccounting(cluster) {
   const [threaded, secondOwner] = cluster.nodes;
-  const tenant = await cluster.tenant('sql-accounting', { durableObjectNamespaces: 48 });
+  const tenant = await cluster.tenant('sql-accounting', { durableObjectNamespaces: 64 });
   const databaseWorker = `${tenant.name}/__databases`;
   const platformWorker = `${tenant.name}/:platform`;
   const { databases } = await createDatabaseHomes(cluster, tenant, new Map([[secondOwner, 1], [threaded, 1]]));
@@ -2722,7 +2724,7 @@ function sqlHttpWire(cluster, tenant, db, value) {
 
 async function threadedSqlDeadline(cluster) {
   const [owner, ingress] = cluster.nodes;
-  const tenant = await cluster.tenant('sql-deadline', { durableObjectNamespaces: 48 });
+  const tenant = await cluster.tenant('sql-deadline', { durableObjectNamespaces: 64 });
   const { databases: homes } = await createDatabaseHomes(cluster, tenant, new Map([[owner, 4]]));
   const databases = homes.get(owner);
   const sql = (db, body, timeout = 40000) => request(cluster.urls.apiserver, `${db.path}/query`,
@@ -3995,7 +3997,7 @@ const refusalTestMailboxBytes = 8 * 1024;
 async function durableAdmissionRefusal(cluster) {
   await waitForDurableMembership(cluster);
   const [objectOwner, databaseOwner] = cluster.nodes;
-  const tenant = await cluster.tenant('durable-refusal', { durableObjectNamespaces: 48 });
+  const tenant = await cluster.tenant('durable-refusal', { durableObjectNamespaces: 64 });
   const { databases } = await createDatabaseHomes(cluster, tenant, new Map([[databaseOwner, 1]]));
   const [db] = databases.get(databaseOwner);
   await cluster.deploy(tenant, 'counter', `
@@ -4337,7 +4339,7 @@ async function durableAdmissionRefusal(cluster) {
 async function durableCopyReservationRefusal(cluster) {
   const [owner, ingress] = cluster.nodes;
   await waitForDurableMembership(cluster);
-  const tenant = await cluster.tenant('copy-reservation-refusal', { durableObjectNamespaces: 48 });
+  const tenant = await cluster.tenant('copy-reservation-refusal', { durableObjectNamespaces: 64 });
   const { databases } = await createDatabaseHomes(cluster, tenant, new Map([[owner, 1]]));
   const [db] = databases.get(owner);
   const { storage: { tenantsRevision } } = await cluster.api('/v1/status');

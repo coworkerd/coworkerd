@@ -380,12 +380,15 @@ public:
     bool active() const { return status == "active"; }
   };
   std::optional<NamespaceOwner> namespaceOwner(const std::string& namespaceId) const;
+  // Every namespace of this revision by its ID. The map outlives the revision for whoever holds it.
+  using NamespaceOwners = std::unordered_map<std::string, NamespaceOwner>;
+  std::shared_ptr<const NamespaceOwners> namespaceOwners() const;
   uint64_t namespaceEpoch() const { return namespaceEpochValue; }
 
 private:
   uint64_t revisionValue = 0;
   uint64_t namespaceEpochValue = 0;
-  mutable std::optional<std::unordered_map<std::string, NamespaceOwner>> namespaceOwnerIndex;
+  mutable std::shared_ptr<const NamespaceOwners> namespaceOwnerIndex;
   uint64_t generationValue = 0;
   std::string generationError;
   std::map<std::string, Definition> definitionMap;   // label workerId@versionId

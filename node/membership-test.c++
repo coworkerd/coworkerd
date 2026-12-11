@@ -8,6 +8,7 @@
 #include <kj/debug.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <ctime>
 #include <functional>
@@ -18,6 +19,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace coworkerd {
@@ -113,6 +115,8 @@ public:
 
   // Optional hook invoked on GET for a specific key; returning non-zero overrides the HTTP status, or hold() blocks.
   std::function<kj::Promise<std::optional<uint>>(const std::string& key)> onGet;
+  // Invoked before a DELETE takes effect.
+  std::function<void(const std::string& key)> onDelete;
   std::map<std::string, StoredObject> objects;
   std::map<std::string, std::pair<std::string, std::string>> ghostKeys;  // key -> (etag, lastModified)
 
@@ -176,6 +180,7 @@ public:
     }
 
     if (method == kj::HttpMethod::DELETE) {
+      if (onDelete) onDelete(key);
       objects.erase(key);
       co_return co_await send(204, "No Content", "");
     }
@@ -326,6 +331,95 @@ void testStartupRetriesFailedControlPlaneGet() {
   membership->stop().wait(io.waitScope);
 }
 
+// What the durable log reports, "the lease of epoch n ended", gives up the shards of n and of no other epoch.
+void testLeaseEndedEvent() {
+  auto io = kj::setupAsyncIo();
+  auto headerTable = kj::HttpHeaderTable::Builder().build();
+  MockS3 store(io, *headerTable);
+  auto config = testMembershipConfig("127.0.0.1:19301");
+  auto membership = newMembership(config, "node-1", "127.0.0.1:19301", {}, io.provider->getNetwork(),
+      io.provider->getTimer(), *headerTable, store.storeConfig());
+  std::vector<uint64_t> lost;
+  membership->onLease([&](uint64_t epoch, bool gone) { if (gone) lost.push_back(epoch); });
+  membership->start().wait(io.waitScope);
+  auto lease = membership->lease();
+  KJ_REQUIRE(membership->view().epoch == "1" && lease->judge(1).verdict == LeaseTracker::Verdict::HELD);
+
+  membership->leaseEnded(1);
+  KJ_REQUIRE(lost.empty() && !membership->view().selfExpired, "a lease that is not closed has not ended");
+  lease->close(1, "the test closed it");
+  membership->leaseEnded(1);
+  KJ_REQUIRE(lost == std::vector<uint64_t>({1}) && membership->view().selfExpired &&
+      membership->view().leaseFenceReason == "the test closed it");
+  membership->leaseEnded(1);
+  KJ_REQUIRE(lost.size() == 1, "an epoch is given up once");
+
+  auto loop = membership->run().eagerlyEvaluate([](kj::Exception&&) {});
+  pumpUntil(io, [&] { return membership->view().epoch == "2" && !membership->view().selfExpired; }, 10000,
+      "a new epoch registered");
+  KJ_REQUIRE(lease->judge(2).verdict == LeaseTracker::Verdict::HELD);
+  // The log followed late: it still found epoch 1 ended.
+  KJ_REQUIRE(lease->judge(1).verdict == LeaseTracker::Verdict::EXPIRED);
+  membership->leaseEnded(1);
+  KJ_REQUIRE(lost.size() == 1 && !membership->view().selfExpired && lease->judge(2).verdict == LeaseTracker::Verdict::HELD,
+      "the report about an earlier epoch must not touch the current one");
+  membership->stop().wait(io.waitScope);
+}
+
+// A node that leaves removes its heartbeat, and another node may take its shards from then on. So the lease is closed
+// before the removal is sent: nobody can confirm under the epoch afterwards.
+void testLeaseClosedBeforeRemoval() {
+  auto io = kj::setupAsyncIo();
+  auto headerTable = kj::HttpHeaderTable::Builder().build();
+  MockS3 store(io, *headerTable);
+  auto membership = newMembership(testMembershipConfig("127.0.0.1:19401"), "node-1", "127.0.0.1:19401", {},
+      io.provider->getNetwork(), io.provider->getTimer(), *headerTable, store.storeConfig());
+  membership->start().wait(io.waitScope);
+  auto lease = membership->lease();
+  std::vector<LeaseTracker::Verdict> atRemoval;
+  store.onDelete = [&](const std::string& key) {
+    if (key == memberHeartbeatKey("node-1", 1)) atRemoval.push_back(lease->judge(1).verdict);
+  };
+  KJ_REQUIRE(lease->judge(1).verdict == LeaseTracker::Verdict::HELD);
+  membership->stop().wait(io.waitScope);
+  KJ_REQUIRE(!atRemoval.empty(), "the heartbeat was not removed");
+  for (auto verdict : atRemoval) KJ_REQUIRE(verdict == LeaseTracker::Verdict::EXPIRED, "a confirmation was still possible");
+}
+
+// Two threads judge at the same time. Whoever reads the clock first must also be judged first: otherwise the second
+// reading looks like a clock that went back, and a healthy epoch is closed for good.
+void testLeaseJudgedByTwoThreads() {
+  static std::atomic<uint32_t> readings = 0, judged = 0;
+  static std::atomic<bool> paused = false;
+  NodeLease lease(60000, 1000, []() -> double {
+    const double now = 1000 + readings.fetch_add(1);
+    // The first judgment stops right after its reading, long enough for the other one to overtake it if it can.
+    if (now == 1002) {
+      paused = true;
+      for (int i = 0; i < 300 && judged == 0; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return now;
+  });
+  lease.begin(1);
+  KJ_REQUIRE(lease.settled(lease.sent(1, false, 0, 0), true) && readings == 2);
+  auto judge = [&]() { lease.judge(1); ++judged; };
+  std::thread first(judge);
+  while (!paused) std::this_thread::yield();
+  std::thread second(judge);
+  first.join();
+  second.join();
+  const auto last = lease.judge(1);
+  KJ_REQUIRE(last.verdict == LeaseTracker::Verdict::HELD && !lease.summary(1).closed, last.reason);
+  // And many at once, with the real clock.
+  NodeLease shared(60000, 1000);
+  shared.begin(1);
+  KJ_REQUIRE(shared.settled(shared.sent(1, false, 0, 0), true));
+  std::vector<std::thread> threads;
+  for (int i = 0; i < 4; ++i) threads.emplace_back([&]() { for (int n = 0; n < 20000; ++n) shared.judge(1); });
+  for (auto& thread : threads) thread.join();
+  KJ_REQUIRE(shared.judge(1).verdict == LeaseTracker::Verdict::HELD, shared.summary(1).reason);
+}
+
 }  // namespace
 }  // namespace coworkerd
 
@@ -336,6 +430,9 @@ int main(int argc, char** argv) {
     const std::string_view label = argv[1];
     if (label == "control-plane-member-order") testMemberTablePublishedBeforeControlPlaneGets();
     else if (label == "control-plane-startup-retry") testStartupRetriesFailedControlPlaneGet();
+    else if (label == "lease-ended-event") testLeaseEndedEvent();
+    else if (label == "lease-closed-before-removal") testLeaseClosedBeforeRemoval();
+    else if (label == "lease-judged-by-two-threads") testLeaseJudgedByTwoThreads();
     else KJ_FAIL_REQUIRE("unknown membership test case", argv[1]);
   } catch (const kj::Exception& error) {
     std::cerr << error.getDescription().cStr() << '\n';

@@ -143,11 +143,13 @@ add_library(coworkerd-node OBJECT
   node/membership.c++
   node/durable-shards.c++
   node/durable-log.c++
+  node/durable-log-port.c++
   node/durable-tail-rpc.c++
   node/peer-journal.c++
   node/peer-journal-worker.c++
   node/alarm-publication.c++
   node/alarm-discovery.c++
+  node/alarm-schedule.c++
   node/recovery-history.c++
   node/database-seed.c++
   node/root-objects.c++
@@ -231,12 +233,15 @@ add_executable(coworkerd-durable-channel-test EXCLUDE_FROM_ALL
   ${DURABLE_TAIL_TEST_HEADERS}
   node/memory-watermark.c++
   node/durable-log.c++
+  node/durable-log-port.c++
   node/durable-tail-rpc.c++
   node/peer-journal.c++
   node/peer-journal-worker.c++
   node/alarm-publication.c++
   node/alarm-discovery.c++
+  node/alarm-schedule.c++
   node/recovery-history.c++
+  node/database-seed.c++
   node/root-objects.c++
   node/durable-shards.c++
   node/membership.c++
@@ -315,6 +320,7 @@ target_include_directories(coworkerd-node-contract-test PRIVATE "${CMAKE_CURRENT
 target_link_libraries(coworkerd-node-contract-test PRIVATE common)
 add_test(NAME durable-channel COMMAND coworkerd-durable-channel-test)
 add_test(NAME durable-threaded-channel COMMAND coworkerd-durable-channel-test threaded-channel)
+add_test(NAME durable-object-holds COMMAND coworkerd-durable-channel-test object-holds)
 add_test(NAME durable-threaded-channel-eof COMMAND coworkerd-durable-channel-test threaded-channel-eof)
 add_test(NAME durable-parked-websocket COMMAND coworkerd-durable-channel-test parked-websocket)
 add_test(NAME durable-websocket-handoff-progress COMMAND coworkerd-durable-channel-test websocket-handoff-progress)
@@ -322,6 +328,15 @@ add_test(NAME durable-websocket-handoff-position COMMAND coworkerd-durable-chann
 add_test(NAME durable-websocket-frame-budget COMMAND coworkerd-durable-channel-test websocket-frame-budget)
 add_test(NAME durable-websocket-upload-budget COMMAND coworkerd-durable-channel-test websocket-upload-budget)
 add_test(NAME durable-threaded-alarms COMMAND coworkerd-durable-channel-test threaded-alarms)
+add_test(NAME durable-alarm-hooks COMMAND coworkerd-durable-channel-test alarm-hooks)
+add_test(NAME durable-shard-leaves COMMAND coworkerd-durable-channel-test shard-leaves)
+add_test(NAME durable-epoch-command COMMAND coworkerd-durable-channel-test epoch-command)
+add_test(NAME durable-bounded-stop COMMAND coworkerd-durable-channel-test bounded-stop)
+add_test(NAME durable-object-news COMMAND coworkerd-durable-channel-test object-news)
+add_test(NAME durable-object-boundary COMMAND coworkerd-durable-channel-test object-boundary)
+add_test(NAME durable-seed-boundary COMMAND coworkerd-durable-channel-test seed-boundary)
+add_test(NAME durable-process-end COMMAND coworkerd-durable-channel-test process-end)
+add_test(NAME durable-peer-boundary COMMAND coworkerd-durable-channel-test peer-boundary)
 add_test(NAME durable-index COMMAND coworkerd-durable-channel-test index)
 add_test(NAME durable-tail-equivalence COMMAND coworkerd-durable-channel-test tail)
 add_test(NAME durable-tail-negative-controls COMMAND coworkerd-durable-channel-test tail-negative)
@@ -380,7 +395,8 @@ add_test(NAME durable-restored-tail-negative-controls COMMAND coworkerd-durable-
 # Freed memory is overwritten, so that a load touching its destroyed cache fails this test instead of passing by luck.
 set_tests_properties(durable-segment-cache PROPERTIES ENVIRONMENT "MALLOC_PERTURB_=165")
 add_test(NAME durable-lease-tracker COMMAND coworkerd-durable-channel-test lease-tracker)
-foreach(case held expired stale-timer slow-flush rotate completion-error wait wait-expired old-epoch not-held)
+foreach(case held expired stale-timer slow-flush closed-elsewhere stopped rotate completion-error wait wait-expired old-epoch
+    not-held)
   add_test(NAME durable-lease-${case} COMMAND coworkerd-durable-channel-test lease-confirm ${case})
 endforeach()
 foreach(case raise unverified old-ask coalesce outage)
@@ -391,7 +407,7 @@ foreach(case fenced full full-resend resend-held)
 endforeach()
 foreach(case fenced full cut-short limit corrupt fenced-reconnect full-reconnect cut-short-reconnect limit-reconnect
     corrupt-reconnect chunk pair-full pair-fenced fenced-drop fenced-unshown full-keeps fenced-drop-resend fenced-known
-    reacquired unreachable)
+    reacquired unreachable late-receipt)
   add_test(NAME durable-refused-owner-${case} COMMAND coworkerd-durable-channel-test refused-owner ${case})
 endforeach()
 foreach(case execution-grant-handoff execution-http-reports native-session-idle-budget request-release-reports response-end-reports native-refusal-reports execution-incarnation-publication execution-client-state native-open-reports native-start-reports execution-progress-snapshots execution-destination-retirement execution-budget-return-lifecycle execution-completion-reservations request-counters admission-finish-order execution-grant-ownership native-config cpu-affinity-and-process-heat deadlines event-loop shutdown-signals once-per-turn memory-events durable-not-sent tenant-line-truncation trial-verdicts leases tree-lease budget identity placement cpu-saturation package module-types cache
@@ -440,6 +456,12 @@ foreach(case nonce-replay key-retirement peer-replacement loss-and-avoidance pur
   add_test(NAME node-peer-sessions-${case} COMMAND coworkerd-peer-sessions-test ${case})
   set_tests_properties(node-peer-sessions-${case} PROPERTIES TIMEOUT 30)
 endforeach()
+add_executable(coworkerd-loop-mailbox-test EXCLUDE_FROM_ALL node/loop-mailbox-test.c++)
+target_link_libraries(coworkerd-loop-mailbox-test PRIVATE common)
+foreach(case order turns closed signal value question question-closed object)
+  add_test(NAME node-loop-mailbox-${case} COMMAND coworkerd-loop-mailbox-test ${case})
+  set_tests_properties(node-loop-mailbox-${case} PROPERTIES TIMEOUT 10)
+endforeach()
 add_executable(coworkerd-egress-outbound-test EXCLUDE_FROM_ALL
   node/egress-outbound-test.c++ node/egress.c++)
 target_link_libraries(coworkerd-egress-outbound-test PRIVATE common kj-tls-local)
@@ -450,6 +472,7 @@ foreach(case response unavailable thrown off stalled reservation background-rese
   set_tests_properties(node-outbound-egress-${case} PROPERTIES TIMEOUT 10)
 endforeach()
 add_test(NAME node-outbound-attachment-lifetime COMMAND coworkerd-node-contract-test outbound-attachment-lifetime)
+add_test(NAME node-published-catalog COMMAND coworkerd-node-contract-test published-catalog)
 add_test(NAME node-outbound-invocation-identity COMMAND coworkerd-node-contract-test outbound-invocation-identity)
 add_test(NAME node-admission-credit-lifetime COMMAND coworkerd-node-contract-test admission-credit-lifetime)
 add_test(NAME node-peer-half-close COMMAND coworkerd-node-contract-test peer-half-close)
@@ -473,7 +496,8 @@ endforeach()
 add_executable(coworkerd-membership-test EXCLUDE_FROM_ALL node/membership-test.c++ node/membership.c++)
 target_include_directories(coworkerd-membership-test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/node")
 target_link_libraries(coworkerd-membership-test PRIVATE common)
-foreach(case control-plane-member-order control-plane-startup-retry)
+foreach(case control-plane-member-order control-plane-startup-retry lease-ended-event lease-closed-before-removal
+    lease-judged-by-two-threads)
   add_test(NAME node-membership-${case} COMMAND coworkerd-membership-test ${case})
   set_tests_properties(node-membership-${case} PROPERTIES TIMEOUT 30)
 endforeach()
@@ -509,7 +533,7 @@ add_custom_target(check
   COMMAND "${CMAKE_CTEST_COMMAND}" --output-on-failure --no-tests=error -C $<CONFIG> ${COWORKERD_TEST_REPORT_ARGS}
   DEPENDS coworkerd-egress-outbound-test coworkerd-activation-deletion-test coworkerd-deployment-limits-test coworkerd-durable-channel-test coworkerd-node-contract-test coworkerd-process-culprit-test coworkerd-log-cleaning-test coworkerd-config-test
     coworkerd-http-relay-test coworkerd-object-store-test coworkerd-membership-test coworkerd-v8-sandbox-test coworkerd-platform-definition-test coworkerd-platform-test coworkerd-tenancy-test
-    coworkerd coworkerd-apiserver coworkerd-forwarding-loop-test coworkerd-ingress-control-test coworkerd-peer-sessions-test coworkerd-native-rpc-session-test coworkerd-native-grant-test
+    coworkerd coworkerd-apiserver coworkerd-forwarding-loop-test coworkerd-loop-mailbox-test coworkerd-ingress-control-test coworkerd-peer-sessions-test coworkerd-native-rpc-session-test coworkerd-native-grant-test
   USES_TERMINAL)
 
 # The CLI tests use the Wrangler and Miniflare versions pinned in cli/package-lock.json.
@@ -688,6 +712,8 @@ foreach(case export import migrations project-config wrangler-environment deploy
   add_test(NAME cli-${case} COMMAND "${COWORKERD_TEST_NODE}" --test "${CMAKE_CURRENT_SOURCE_DIR}/cli/test/${case}.test.mjs")
 endforeach()
 add_test(NAME node-error-contract COMMAND "${COWORKERD_TEST_NODE}" --test "${CMAKE_CURRENT_SOURCE_DIR}/node/error-contract.test.mjs")
+add_test(NAME accepting-http-cpu-profile COMMAND "${COWORKERD_TEST_NODE}" --test
+  "${CMAKE_CURRENT_SOURCE_DIR}/tests/cluster/main-thread-profile/accepting-perf.test.mjs")
 add_test(NAME node-compact-invocation-json COMMAND coworkerd-node-contract-test compact-invocation-json)
 
 add_executable(coworkerd-bench-http-forwarder EXCLUDE_FROM_ALL

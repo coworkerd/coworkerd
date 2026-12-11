@@ -5,6 +5,7 @@
 
 #include <functional>
 #include <iostream>
+#include <utility>
 
 namespace coworkerd {
 
@@ -47,7 +48,16 @@ public:
     requireStorage(startup.status == 200, incompatibleDurableRoot());
   }
 
+  // What a second guard starts from: one that checks the same marker on another event loop.
+  ObjectResponse accepted() const { return {.status = 200, .bytes = bytes, .etag = tag}; }
+
   void ensureCurrent() const { if (fenced) failStorage(incompatibleDurableRoot()); }
+
+  // The marker has changed for good, whichever guard of these bytes found it.
+  void fence() {
+    if (std::exchange(fenced, true)) return;
+    if (onFence) onFence(incompatibleDurableRoot());
+  }
 
   kj::Promise<void> check(bool periodic = false) {
     ensureCurrent();
@@ -67,8 +77,7 @@ public:
       ensureCurrent();
       requireStorage(confirmation.status == 200 && confirmation.bytes == answer.bytes,
           "the second read did not confirm a change of Durable Object format");
-      fenced = true;
-      if (onFence) onFence(incompatibleDurableRoot());
+      fence();
       failStorage(incompatibleDurableRoot());
     }
     tag = std::move(answer.etag);

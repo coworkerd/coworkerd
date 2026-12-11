@@ -166,7 +166,7 @@ void AlarmPublication::setNodeEpoch(uint64_t epoch) {
   if (epoch == nodeEpoch) return;nodeEpoch = epoch;shards.clear();writes.clear();writeSweep.clear();sweepCursor = writeSweep.end();
   for (auto& [key, waiting]: markerWaiters) for (auto& [id, waiter]: waiting) if (waiter.fulfiller->isWaiting()) waiter.fulfiller->fulfill(PublicationState::PENDING);markerWaiters.clear();markerWaiterCount = 0;
   deadlines.clear();readyHints.clear();readyReads.clear();readyMarkers.clear();readyScans.clear();ownMarkers.clear();observedOwn.clear();
-  markerPuts.clear();markerRemoves.clear();cleanupReady.clear();nonemptyShards = 0;initialMarkerScan = true;nextMarkerScan = 0;
+  markerPuts.clear();markerRemoves.clear();cleanupReady.clear();nonemptyShards = 0;nextMarkerScan = 0;
   ownMarkerChecks.clear();ownMarkerCheckDue.clear();ownMarkerWindow = 0;ownMarkerChecksThisMinute = 0;
 }
 void AlarmPublication::take(std::string ns, uint32_t shard, uint64_t epoch, std::string tenant) {
@@ -392,7 +392,7 @@ void AlarmPublication::pump(unsigned limit) {
     if (!have && activeHints < 7 && readBudget->publisherAvailable() && !readyReads.empty() && hintGate.available(now)) { work = choose(readyReads, hintGate);have = true; }
     if (!have && !activeScans && readBudget->publisherAvailable() && !markerDenied && markerGate.available(now)) {
       if (!readyScans.empty()) { work = choose(readyScans, markerGate);have = true; }
-      else if (!globalScanRunning && (initialMarkerScan || now >= nextMarkerScan)) {
+      else if (!globalScanRunning && now >= nextMarkerScan) {
         gateProbe = markerGate.enter(now, nodeId);globalScanRunning = true;++active;++activeScans;
         tasks.add(guardRead(kj::evalLater([this, gateProbe]() { return scanMarkers(gateProbe); })));continue;
       }
@@ -765,7 +765,7 @@ kj::Promise<void> AlarmPublication::scanMarkers(bool probe) {
       if (++slice == 32) { slice = 0;co_await kj::evalLater([]() {});currentEpoch(); }
     }
     for (const auto& marker: deletedDuringScan) { const auto prefix = marker.substr(0, marker.rfind('/') + 1);if (auto it = observed.find(prefix);it != observed.end()) it->second.erase(marker); }
-    observedOwn = std::move(observed);completedMarkerScan = scan;initialMarkerScan = false;nextMarkerScan = monotonicTimeMs() + 60000;
+    observedOwn = std::move(observed);completedMarkerScan = scan;nextMarkerScan = monotonicTimeMs() + 60000;
     markerGate.result(true, probe, monotonicTimeMs(), nodeId);finished = true;
   } catch (const kj::Exception& error) {
     Scope measured(*this);if (canceled(error)) { ++ownerChanges;co_return; }

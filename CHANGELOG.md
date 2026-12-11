@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Finished ordinary HTTP operations release their execution-report records even while
+  background work retains the request lease. Process-exit handling consumes pending
+  execution reports after confirming the exit.
+
 - Opt-in forwarding loops now own eligible ordinary HTTP execution connections and
   upload/response streams. Admission and placement decisions remain on CONTROL;
   WebSocket upgrades and other compatibility paths keep their existing owner.

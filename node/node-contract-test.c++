@@ -86,18 +86,13 @@ namespace {
 // the same finish routine as AdmissionSlot and real admission/lease lifetimes.
 void admissionFinishOrder() {
   struct Process {
-    std::string processId = "process";
-    uint64_t generation = 19;
     bool dispatched = false, finished = false;
     std::function<void()> observe;
     void finish() { if (!finished) { observe(); finished = true; } }
   };
-  struct Durable {
+  struct Hold {
     std::function<void()> observe;
-    void objectRequestFinished(const std::string& object, const std::string& process, uint64_t generation) {
-      KJ_REQUIRE(object == "object" && process == "process" && generation == 19);
-      observe();
-    }
+    void finish() { if (auto held = std::exchange(observe, {})) held(); }
   };
   struct Server {
     std::function<void()> observe;
@@ -113,16 +108,15 @@ void admissionFinishOrder() {
     bool closeLeaseOnFinish = true, decided = false;
     struct Activity { std::string key; uint16_t hops; };
     std::optional<Activity> objectActivity;
-    std::string durableObject = "object";
-    Durable* durableLog = nullptr;
+    Hold objectHold;
     Server* server = nullptr;
     std::function<void(bool)> decision;
     void decide(bool executed) { if (!std::exchange(decided, true)) decision(executed); }
   };
   auto io = kj::setupAsyncIo();
-  // Ordinary pending/sent, durable pending/sent, and no-process teardown;
-  // root/nested reservations; early durable admission return; shared leases.
-  for (bool root : {false, true}) for (int path : {0, 1, 2, 3, 4})
+  // Ordinary pending/sent, durable pending/sent, no-process teardown, and an object reserved for a request that was
+  // never sent; root/nested reservations; early durable admission return; shared leases.
+  for (bool root : {false, true}) for (int path : {0, 1, 2, 3, 4, 5})
       for (bool closeLease : {false, true}) {
     AdmissionCredits credits;
     auto other = credits.reserve(!root);  // Never release another operation.
@@ -148,13 +142,14 @@ void admissionFinishOrder() {
       KJ_REQUIRE(!durable || slot.objectActivity.has_value());
       order.push_back("process");
     };
-    Durable log{[&] {
+    const auto held = [&] {
       KJ_REQUIRE(slot.process->finished && slot.requestLease->isClosed() == closeLease);
       KJ_REQUIRE(!slot.objectActivity.has_value(), "detach object activity before its callback");
       KJ_REQUIRE(credits.activeTotal() == 2 && credits.total() == admissionBefore,
           "durable notification must precede credit return");
       order.push_back("durable");
-    }};
+    };
+    if (durable || path == 5) slot.objectHold.observe = held;
     Server server{[&] {
       KJ_REQUIRE(slot.process->finished && order.back() == "durable");
       KJ_REQUIRE(credits.activeTotal() == 1 && credits.total() == 1,
@@ -163,12 +158,12 @@ void admissionFinishOrder() {
     }};
     if (durable) {
       slot.objectActivity.emplace(Slot::Activity{"object-key", 3});
-      slot.durableLog = &log;
       slot.server = &server;
     }
     finishAdmissionSlot(slot);
     const std::vector<std::string> expected = durable
         ? std::vector<std::string>{"decision", "process", "durable", "object"}
+        : path == 5 ? std::vector<std::string>{"decision", "process", "durable"}
         : path == 4 ? std::vector<std::string>{"decision"}
                     : std::vector<std::string>{"decision", "process"};
     KJ_REQUIRE(order == expected && credits.activeTotal() == 1 && credits.total() == 1);
@@ -2240,8 +2235,15 @@ void ingressRoutingPublication() {
     // Release the reader even if reload throws. It acquired the old view
     // before this write and retains it until after the next view is acquired.
     auto unblock = kj::defer([&] { published.count_down(); });
+    uint32_t applied = 0;
+    deployment->onApplied([&]() {
+      ++applied;
+      KJ_REQUIRE(deployment->state().worker(child)->version->versionId == "v2");
+    });
     writeManifest("v2");
     deployment->reload();
+    KJ_REQUIRE(applied == 1);
+    deployment->onApplied({});
   }
   reader.join();
   KJ_REQUIRE(oldSelection.kind == Kind::SELECTED && oldSelection.pins->at(child).versionId == "v1",
@@ -3476,6 +3478,17 @@ void runtimeRootFormat() {
   service.marker = DO_ROOT_FORMAT_BYTES;
   const auto reads = service.reads;
   KJ_REQUIRE(refused(guard.check()) && fences == 1 && service.reads == reads);
+  guard.fence();
+  KJ_REQUIRE(fences == 1, "the change is reported once");
+
+  // A second guard of the same marker compares with the same bytes. It need not find the change itself.
+  DurableRootGuard second(store, timer, guard.accepted());
+  uint secondFences = 0;
+  second.onFence = [&](std::string) { ++secondFences; };
+  second.check().wait(io.waitScope);
+  second.fence();
+  const auto settled = service.reads;
+  KJ_REQUIRE(secondFences == 1 && fences == 1 && refused(second.check()) && service.reads == settled);
 }
 
 void rejectedManifest() {
@@ -3744,6 +3757,38 @@ void outboundInvocationIdentity() {
   KJ_REQUIRE(!leases.find("policy")->outboundPolicy, "a new publication never recovers an old role");
 }
 
+// What the durable log is handed of the desired state: maps that stay as they are while the node goes on.
+void publishedCatalog() {
+  TenantView view;
+  TenantRecord small, plain;
+  small.name = "small";
+  small.quotas.durableObjectBytes = 4096;
+  plain.name = "plain";
+  KJ_REQUIRE(view.storageQuotas()->empty());
+  view.update({{"small", small}, {"plain", plain}, {"bare", std::nullopt}}, 1, true);
+  const auto quotas = view.storageQuotas();
+  KJ_REQUIRE(*quotas == TenantView::StorageQuotas({{"small", 4096}, {"plain", TenantQuotas{}.durableObjectBytes}}));
+  small.status = "deleting";
+  view.update({{"small", small}, {"plain", plain}}, 2, true);
+  KJ_REQUIRE(view.storageQuotas() == quotas, "nothing of it changed");
+  view.update({{"plain", plain}}, 3, true);
+  KJ_REQUIRE(!view.storageQuotas()->contains("small") && quotas->at("small") == 4096);
+
+  DeploymentState state;
+  const std::string id(64, 'a');
+  const auto namespaces = [&](const char* status) {
+    state.apply({{deploymentNamespacesKey("customer/app"), namespacesStateJson({{"Room", {id, status, 8}}})}}, false,
+        state.revision() + 1);
+  };
+  KJ_REQUIRE(state.namespaceOwners()->empty() && !state.namespaceOwner(id));
+  namespaces("active");
+  const auto owners = state.namespaceOwners();
+  KJ_REQUIRE(owners == state.namespaceOwners() && owners->at(id).active() && owners->at(id).tenant == "customer" &&
+      owners->at(id).shards == 8 && state.namespaceOwner(id)->className == "Room");
+  namespaces("deleting");
+  KJ_REQUIRE(!state.namespaceOwner(id)->active() && !state.namespaceOwners()->at(id).active() && owners->at(id).active());
+}
+
 void outboundAttachmentLifetime() {
   TenantView view;
   TenantRecord record;
@@ -3801,6 +3846,7 @@ int main(int argc, char* argv[]) {
   KJ_REQUIRE(argc == 2);
   const std::string_view name(argv[1]);
   if (name == "outbound-attachment-lifetime") outboundAttachmentLifetime();
+  else if (name == "published-catalog") publishedCatalog();
   else if (name == "outbound-invocation-identity") outboundInvocationIdentity();
   else if (name == "request-counters") requestCounters();
   else if (name == "native-config") nativeConfig();
