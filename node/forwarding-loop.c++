@@ -314,6 +314,7 @@ public:
     KJ_REQUIRE(selected->grantReturn->isWaiting(), "ingress placement caller cancelled");
     auto receiver = ExecutionGrantHandoff::reserve(memory);
     auto callerLease = execution.policy->callerLease();
+    const auto callerState = execution.policy->callerLeaseSnapshot();
     auto control = newIngressExecutionControl(kj::mv(execution.policy), factory, memory);
     KJ_REQUIRE(receiver.has_value() && control.has_value(), "node ingress attempt memory");
     auto sender = receiver->sender();
@@ -324,6 +325,8 @@ public:
     auto request = transport.openAttemptRequest();
     request.setTicket(ticket); request.setControl(kj::mv(*control));
     request.setCallerLease(kj::mv(callerLease));
+    request.setCallerClosing(callerState.closing); request.setCallerAbandoned(callerState.abandoned);
+    request.setCallerDeadlineNanos(callerState.deadlineNanos);
     co_await request.send();
   }
 private:
@@ -362,7 +365,7 @@ public:
     opened.httpEvents = {};
   }
   kj::Promise<void> open(uint64_t ticket, v1::rpc::IngressExecutionControl::Client control,
-      v1::rpc::CallerLease::Client callerLease = nullptr, bool followsCaller = false) {
+      v1::rpc::CallerLease::Client callerLease = nullptr, bool followsCaller = false, CallerLeaseSnapshot initial = {}) {
     KJ_REQUIRE(!withdrawn && !opening && !accepted, "ingress attempt cancelled, overlapping or already accepted");
     opening = true;
     KJ_DEFER(opening = false);
@@ -371,7 +374,7 @@ public:
     if (!reserved) reserved = IngressExecutionHttp::tryReserve(memory);
     KJ_REQUIRE(reserved != nullptr, "node ingress attempt client memory");
     policy = std::make_shared<IngressExecutionHttp>(kj::mv(control), factory, timer, background, std::move(reserved));
-    lease = followsCaller ? watchCallerLease(timer, kj::mv(callerLease)) : std::make_shared<RequestLease>(timer);
+    lease = followsCaller ? watchCallerLease(timer, kj::mv(callerLease), initial) : std::make_shared<RequestLease>(timer);
     if (selected->binding && !followsCaller) {
       std::weak_ptr<RequestLease> weak = lease;
       lease->watchCaller(policy->whenExited().then([weak] { if (auto value = weak.lock()) value->close(); },
@@ -470,7 +473,8 @@ public:
   kj::Promise<void> openAttempt(OpenAttemptContext context) override {
     KJ_REQUIRE(context.getParams().hasControl(), "ingress attempt requires its CONTROL policy");
     auto params = context.getParams();
-    return attempt->open(params.getTicket(), params.getControl(), params.getCallerLease(), params.hasCallerLease())
+    return attempt->open(params.getTicket(), params.getControl(), params.getCallerLease(), params.hasCallerLease(),
+        {params.getCallerClosing(), params.getCallerAbandoned(), params.getCallerDeadlineNanos()})
         .attach(kj::mv(context));
   }
   kj::Promise<void> fallbackProps(FallbackPropsContext context) override {

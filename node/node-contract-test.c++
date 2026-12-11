@@ -1910,13 +1910,20 @@ void callerLeaseTransitions() {
     KJ_REQUIRE(child->wasAbandoned() == abandoned && child->remainingMs() <= 20 &&
         unsent.poll(io.waitScope) == abandoned, "caller cancellation withdraws a preexisting unsent call");
     clock.advanceTo(clock.now() + 10 * kj::MILLISECONDS);
-    auto duringDrain = watchCallerLease(clock, kj::heap<CallerLeaseServer>(parent));
+    const auto snapshot = snapshotCallerLease(clock, *parent);
+    auto duringDrain = watchCallerLease(clock, kj::heap<CallerLeaseServer>(parent), snapshot);
+    auto backgroundOpen = duringDrain->whenPendingCallInterrupted();
     io.waitScope.poll();
+    KJ_REQUIRE(!backgroundOpen.poll(io.waitScope),
+        "a new background open must not mistake initial abandonment for a later cancellation");
     KJ_REQUIRE(duringDrain->remainingMs() <= 10 && !duringDrain->isClosed(),
         "a later child gets only the remaining parent drain");
     clock.advanceTo(clock.now() + 11 * kj::MILLISECONDS);
     io.waitScope.poll();
     KJ_REQUIRE(parent->isClosed() && child->isClosed() && duringDrain->isClosed());
+    KJ_REQUIRE(backgroundOpen.poll(io.waitScope));
+    auto delayed = watchCallerLease(clock, kj::heap<CallerLeaseServer>(parent), snapshot);
+    KJ_REQUIRE(delayed->isClosed(), "delivery time cannot extend the captured drain deadline");
   }
 }
 

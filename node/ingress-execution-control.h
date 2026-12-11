@@ -1,6 +1,7 @@
 #pragma once
 
 #include "coworkerd.capnp.h"
+#include "caller-lease.h"
 #include "native-resource-plan.h"
 #include <capnp/compat/http-over-capnp.h>
 #include <kj/compat/http.h>
@@ -34,6 +35,7 @@ public:
   virtual ~IngressExecutionPolicy() noexcept(false) = default;
   virtual kj::Promise<void> watchExit() = 0;
   virtual v1::rpc::CallerLease::Client callerLease() { return nullptr; }
+  virtual CallerLeaseSnapshot callerLeaseSnapshot() { return {}; }
   // The returned service emits a platform refusal, not a retry of execution.
   // Once responseStatus is nonzero, only accounting is permitted; leave refusal empty.
   virtual kj::Promise<IngressFailureResolution> failure(IngressExecutionFailure value) = 0;

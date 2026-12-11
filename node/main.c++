@@ -9996,6 +9996,10 @@ public:
     return slot->requestLease ? rpc::CallerLease::Client(kj::heap<CallerLeaseServer>(slot->requestLease))
                               : rpc::CallerLease::Client(nullptr);
   }
+  coworkerd::CallerLeaseSnapshot callerLeaseSnapshot() override {
+    return slot->requestLease ? coworkerd::snapshotCallerLease(server.clock(), *slot->requestLease)
+                              : coworkerd::CallerLeaseSnapshot{};
+  }
   kj::Promise<void> watchExit() override {
     return slot->process->onExit().exclusiveJoin(server.whenLeaseExpires(slot->deadline, slot->requestLease))
         .catch_([this](kj::Exception&& error) -> kj::Promise<void> {

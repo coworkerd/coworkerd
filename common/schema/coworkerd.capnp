@@ -1399,7 +1399,10 @@ interface IngressExecutionControl {
 # Private accepting-owner callback. CONTROL retains candidate policy and waits
 # for native acceptance; the grant itself travels in the bounded local mailbox.
 interface IngressExecutionTransport {
-  openAttempt @0 (ticket :UInt64, control :IngressExecutionControl, callerLease :CallerLease) -> () $Cxx.allowCancellation;
+  # Same-process monotonic deadline; initialize the mirror before any native
+  # open can register a pre-abandonment cancellation wait.
+  openAttempt @0 (ticket :UInt64, control :IngressExecutionControl, callerLease :CallerLease,
+      callerClosing :Bool, callerAbandoned :Bool, callerDeadlineNanos :Int64) -> () $Cxx.allowCancellation;
   # Only an existing remote/compatibility adapter consumes these capabilities.
   # A local grant leaves props entirely on the accepting owner.
   fallbackProps @1 () -> (props :AnyPointer);

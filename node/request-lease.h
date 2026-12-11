@@ -13,6 +13,7 @@ public:
   KJ_DISALLOW_COPY_AND_MOVE(RequestLease);
 
   bool isClosed() const { return closed; }
+  bool isClosing() const { return draining || closed; }
   double remainingMs() const {
     if (closed) return 0;
     KJ_IF_SOME(at, deadline) {

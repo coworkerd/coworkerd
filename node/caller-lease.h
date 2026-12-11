@@ -8,6 +8,20 @@
 
 namespace coworkerd {
 
+// Scalar snapshot taken on CONTROL before its node-local open handoff. Apply
+// it before registering any cancellation wait on the receiving loop: a call
+// started during abandonment is allowed to use the remaining tree drain.
+struct CallerLeaseSnapshot {
+  bool closing = false, abandoned = false;
+  int64_t deadlineNanos = 0;
+};
+
+inline CallerLeaseSnapshot snapshotCallerLease(kj::Timer& timer, const RequestLease& lease) {
+  if (!lease.isClosing()) return {};
+  return {true, lease.wasAbandoned(), (timer.now() - kj::origin<kj::TimePoint>()) / kj::NANOSECONDS +
+      static_cast<int64_t>(lease.remainingMs() * 1000000)};
+}
+
 class CallerLeaseServer final: public v1::rpc::CallerLease::Server {
 public:
   explicit CallerLeaseServer(std::shared_ptr<coworkerd::RequestLease> lease): lease(std::move(lease)) {}
@@ -22,8 +36,18 @@ private:
   std::shared_ptr<coworkerd::RequestLease> lease;
 };
 
-inline std::shared_ptr<coworkerd::RequestLease> watchCallerLease(kj::Timer& timer, v1::rpc::CallerLease::Client caller) {
+inline std::shared_ptr<coworkerd::RequestLease> watchCallerLease(kj::Timer& timer, v1::rpc::CallerLease::Client caller,
+    CallerLeaseSnapshot initial = {}) {
   auto lease = std::make_shared<coworkerd::RequestLease>(timer);
+  KJ_REQUIRE(initial.closing || (!initial.abandoned && initial.deadlineNanos == 0), "invalid initial caller lease");
+  if (initial.closing) {
+    KJ_REQUIRE(initial.deadlineNanos >= 0, "invalid initial caller deadline");
+    const auto remaining = kj::max(0 * kj::NANOSECONDS,
+        kj::origin<kj::TimePoint>() + initial.deadlineNanos * kj::NANOSECONDS - timer.now());
+    KJ_REQUIRE(remaining <= REQUEST_DRAIN_LIMIT, "invalid initial caller drain time");
+    if (initial.abandoned) lease->abandon(remaining);
+    else lease->beginDrain(remaining);
+  }
   std::weak_ptr<coworkerd::RequestLease> weak = lease;
   auto drain = caller.waitForDrainRequest().send().then([weak](auto result) {
     if (auto current = weak.lock()) {
