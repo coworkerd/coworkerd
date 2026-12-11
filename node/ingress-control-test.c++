@@ -345,10 +345,12 @@ void rpcCallReports(bool releaseWhileHeld) {
   owner->rpcEvent(Rpc::RpcEvent::CALL);
   pumpUntil([&] { return state.updates == 1; });
   KJ_REQUIRE(state.calls == 1 && state.starts == 1);
-  for (unsigned i = 0; i < 10000; ++i) {
-    owner->rpcEvent(Rpc::RpcEvent::CALL);
+  for (unsigned i = 0; i < 10000; ++i) owner->rpcEvent(Rpc::RpcEvent::CALL);
+  timer.afterDelay(10 * kj::MILLISECONDS).wait(io.waitScope);
+  KJ_REQUIRE(state.updates == 1 && state.outstanding == 1,
+      "unacknowledged RPC counts must occupy only one CONTROL request");
+  for (unsigned i = 0; i < 10000; ++i)
     owner->rpcEvent(Rpc::RpcEvent::FAILED, i % 2 ? "LEASE_EXPIRED" : "DO_CODE_UPDATED");
-  }
   KJ_REQUIRE(memory->snapshot()[static_cast<size_t>(NativeExecutionBytes::BINDING)] > 0,
       "queued failure codes must be charged before their RPC allocation");
   if (releaseWhileHeld) owner->rpcEvent(Rpc::RpcEvent::RELEASED);
