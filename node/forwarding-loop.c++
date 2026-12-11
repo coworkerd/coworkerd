@@ -600,9 +600,9 @@ class LoopPeerExecutionDispatcher final: public v1::rpc::EventDispatcher::Server
 public:
   LoopPeerExecutionDispatcher(OpenEvent opened, v1::rpc::PeerExecutionControl::Client control,
       kj::ForkedPromise<void> exit, std::shared_ptr<RequestLease> lease,
-      capnp::HttpOverCapnpFactory& factory, kj::TaskSet& background)
+      capnp::HttpOverCapnpFactory& factory, kj::Timer& timer, kj::TaskSet& background)
       : opened(std::move(opened)), control(kj::mv(control)), exit(kj::mv(exit)),
-        lease(std::move(lease)), factory(factory), background(background) {}
+        lease(std::move(lease)), factory(factory), timer(timer), background(background) {}
 
   ~LoopPeerExecutionDispatcher() noexcept(false) {
     if (opened.httpEvents.requestFinished) {
@@ -622,7 +622,7 @@ public:
     auto raw = factory.capnpToKj(call.getHttp()).attach(kj::mv(call));
     kj::Own<kj::HttpService> wrapped = kj::mv(raw);
     if (opened.httpEvents.requestFinished) {
-      wrapped = kj::heap<ExecutionHttpService>(kj::mv(wrapped), std::move(opened.httpEvents), lease);
+      wrapped = kj::heap<ExecutionHttpService>(kj::mv(wrapped), std::move(opened.httpEvents), timer, lease);
       opened.httpEvents = {};
     }
     auto service = kj::heap<LoopPeerHttpService>(
@@ -652,6 +652,7 @@ private:
   kj::ForkedPromise<void> exit;
   std::shared_ptr<RequestLease> lease;
   capnp::HttpOverCapnpFactory& factory;
+  kj::Timer& timer;
   kj::TaskSet& background;
   bool dispatched = false;
 };
@@ -895,7 +896,7 @@ public:
     syncCounters();
     context.initResults().initResult().setAccepted(kj::heap<LoopPeerExecutionDispatcher>(
         std::move(opened), kj::mv(control), kj::mv(exit), std::move(loopLease),
-        factory, background));
+        factory, timer, background));
   }
 
 private:
@@ -1663,7 +1664,7 @@ public:
     KJ_REQUIRE(selected != nullptr && selected->binding.has_value() && selected->grantReturn.has_value() && selected->grantReturn->isWaiting(),
         "Binding preparation cancelled or missing metadata");
     auto transport = context.getParams().getTransport();
-    ControlIngressAttemptOpener opener(kj::cp(transport), selected, factory, memory);
+    ControlIngressAttemptOpener opener(kj::cp(transport), selected, factory, memory, false);
     std::optional<BindingMemoryRefused> memoryFailure;
     auto props = [&]() -> kj::Promise<BindingPreparationOwner::Props> {
       auto response = co_await transport.fallbackPropsRequest().send();
