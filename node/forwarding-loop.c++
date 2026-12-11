@@ -644,8 +644,10 @@ private:
     auto credit = std::make_unique<NativeExecutionByteCredit>(memory, NativeExecutionBytes::BINDING, 4096 + metadata.size());
     auto receiver = ExecutionGrantHandoff::reserve(memory);
     auto reservation = IngressExecutionHttp::tryReserve(memory);
-    if (!credit->isAcquired() || !receiver || !reservation)
-      throw BindingMemoryRefused{"node Binding preparation memory"};
+    if (!credit->isAcquired() || !receiver || !reservation) {
+      co_return v1::rpc::EventDispatcher::Client(kj::heap<BindingMemoryRefusalDispatcher>(
+          factory, BindingMemoryRefused{"node Binding preparation memory"}));
+    }
     auto selected = std::make_shared<SelectedIngressRequest>();
     selected->memory = std::move(credit);
     selected->binding = std::move(metadata);
@@ -691,9 +693,6 @@ kj::Promise<void> LoopRpcTarget::bind(uint64_t interfaceId, uint16_t methodId,
   } catch (const kj::Exception& error) {
     bootstrap.observeRpcFailure(rpcFailureCode(error));
     throw;
-  } catch (const BindingMemoryRefused& error) {
-    bootstrap.observeRpcFailure("OVERLOADED");
-    kj::throwFatalException(error.rpcError());
   }
 }
 
