@@ -40,6 +40,20 @@
 #include <random>
 #include <thread>
 
+// ThreadSanitizer brings its own allocation functions, so a build with it
+// leaves out these and the one case that needs them.
+#if defined(__SANITIZE_THREAD__)
+#define COWORKERD_TEST_FAILS_ALLOCATIONS 0
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+#define COWORKERD_TEST_FAILS_ALLOCATIONS 0
+#endif
+#endif
+#ifndef COWORKERD_TEST_FAILS_ALLOCATIONS
+#define COWORKERD_TEST_FAILS_ALLOCATIONS 1
+#endif
+
+#if COWORKERD_TEST_FAILS_ALLOCATIONS
 // The allocation that fails, counted from where it is set. 0: none.
 static thread_local uint32_t failAllocation = 0;
 void* operator new(std::size_t size) {
@@ -49,6 +63,7 @@ void* operator new(std::size_t size) {
 }
 void operator delete(void* memory) noexcept { std::free(memory); }
 void operator delete(void* memory, std::size_t) noexcept { std::free(memory); }
+#endif
 
 #ifdef __linux__
 namespace {
@@ -2576,6 +2591,7 @@ struct DurableLogChannelTest {
       answer.hold.finish();
       KJ_REQUIRE(untouched(one.object) && one.object.lastAccessMs == 0);
     }
+#if COWORKERD_TEST_FAILS_ALLOCATIONS
     { // Neither does a reservation that fails half-way.
       const auto one = subject();
       auto& object = one.object;
@@ -2598,6 +2614,7 @@ struct DurableLogChannelTest {
       call.neverSent();
       KJ_REQUIRE(untouched(object));
     }
+#endif
   }
 
   // The restored holder's reseal picks and builds its segments as it did on the event loop, byte for byte. The
