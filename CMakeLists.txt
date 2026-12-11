@@ -148,6 +148,7 @@ add_library(coworkerd-node OBJECT
   node/peer-journal-worker.c++
   node/alarm-publication.c++
   node/alarm-discovery.c++
+  node/alarm-schedule.c++
   node/recovery-history.c++
   node/database-seed.c++
   node/root-objects.c++
@@ -236,6 +237,7 @@ add_executable(coworkerd-durable-channel-test EXCLUDE_FROM_ALL
   node/peer-journal-worker.c++
   node/alarm-publication.c++
   node/alarm-discovery.c++
+  node/alarm-schedule.c++
   node/recovery-history.c++
   node/root-objects.c++
   node/durable-shards.c++
@@ -315,6 +317,7 @@ target_include_directories(coworkerd-node-contract-test PRIVATE "${CMAKE_CURRENT
 target_link_libraries(coworkerd-node-contract-test PRIVATE common)
 add_test(NAME durable-channel COMMAND coworkerd-durable-channel-test)
 add_test(NAME durable-threaded-channel COMMAND coworkerd-durable-channel-test threaded-channel)
+add_test(NAME durable-object-holds COMMAND coworkerd-durable-channel-test object-holds)
 add_test(NAME durable-threaded-channel-eof COMMAND coworkerd-durable-channel-test threaded-channel-eof)
 add_test(NAME durable-parked-websocket COMMAND coworkerd-durable-channel-test parked-websocket)
 add_test(NAME durable-websocket-handoff-progress COMMAND coworkerd-durable-channel-test websocket-handoff-progress)
@@ -322,6 +325,7 @@ add_test(NAME durable-websocket-handoff-position COMMAND coworkerd-durable-chann
 add_test(NAME durable-websocket-frame-budget COMMAND coworkerd-durable-channel-test websocket-frame-budget)
 add_test(NAME durable-websocket-upload-budget COMMAND coworkerd-durable-channel-test websocket-upload-budget)
 add_test(NAME durable-threaded-alarms COMMAND coworkerd-durable-channel-test threaded-alarms)
+add_test(NAME durable-alarm-hooks COMMAND coworkerd-durable-channel-test alarm-hooks)
 add_test(NAME durable-index COMMAND coworkerd-durable-channel-test index)
 add_test(NAME durable-tail-equivalence COMMAND coworkerd-durable-channel-test tail)
 add_test(NAME durable-tail-negative-controls COMMAND coworkerd-durable-channel-test tail-negative)
@@ -681,6 +685,8 @@ foreach(case export import migrations project-config wrangler-environment deploy
   add_test(NAME cli-${case} COMMAND "${COWORKERD_TEST_NODE}" --test "${CMAKE_CURRENT_SOURCE_DIR}/cli/test/${case}.test.mjs")
 endforeach()
 add_test(NAME node-error-contract COMMAND "${COWORKERD_TEST_NODE}" --test "${CMAKE_CURRENT_SOURCE_DIR}/node/error-contract.test.mjs")
+add_test(NAME accepting-http-cpu-profile COMMAND "${COWORKERD_TEST_NODE}" --test
+  "${CMAKE_CURRENT_SOURCE_DIR}/tests/cluster/main-thread-profile/accepting-perf.test.mjs")
 add_test(NAME node-compact-invocation-json COMMAND coworkerd-node-contract-test compact-invocation-json)
 
 add_executable(coworkerd-bench-http-forwarder EXCLUDE_FROM_ALL

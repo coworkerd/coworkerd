@@ -27,6 +27,7 @@
 #include "support.h"
 #include "membership.h"
 #include "durable-log.h"
+#include "alarm-schedule.h"
 #include "durable-tail-rpc.h"
 #include "durable-transaction.h"
 #include "database-seed.h"
@@ -570,6 +571,7 @@ struct AdmissionSlot {
   bool threadedSql = false;
   coworkerd::DurableLog::ObjectIdentity durableObject;
   coworkerd::DurableLog* durableLog = nullptr;
+  coworkerd::DurableLog::ObjectHold objectHold;
   struct ObjectActivity { std::string key; uint16_t hops; };
   std::optional<ObjectActivity> objectActivity;
   std::string durableDefinition;
@@ -3039,7 +3041,7 @@ public:
           if (const auto* space = desiredState.state().durableNamespace(version->workerId, name);
               space != nullptr && space->status == "active") trackRootNamespace(space->id);
       }
-      auto checked = durableLog.checkObjectDispatch({target.namespaceId, target.objectId, coworkerd::tenantOf(version->workerId),
+      auto checked = durableLog.reserveObject({target.namespaceId, target.objectId, coworkerd::tenantOf(version->workerId),
           target.dataEpoch, target.shardEpoch, target.shard}, process->processId, process->generation,
           process->threadedDurableRole() ? std::string_view(root->fingerprint) : std::string_view());
       if (!checked.ready) {
@@ -3057,6 +3059,7 @@ public:
         }
         throw DurableDispatchRefused{std::move(checked)};
       }
+      slot->objectHold = std::move(checked.hold);
     }
     const auto nowMonotonicMs = monotonicTimeMs();
     expireLeases(nowMonotonicMs);
@@ -3349,6 +3352,7 @@ private:
       prepared.slot->rejectionReason = "execution preparation abandoned before submission";
       prepared.slot->decide(false);
     }
+    if (prepared.slot) prepared.slot->objectHold.neverSent();
     if (prepared.deferredDecision) prepared.deferredDecision(false);
     leases.discard(prepared.process->invocationId, InvocationLeaseGeneration(prepared.leaseGeneration));
   }
@@ -3662,6 +3666,9 @@ private:
               ? "owner-unavailable" : "capacity-rejected",
           std::string(message.cStr()));
     };
+    if (slot && durable) process->onNeverSent = [slotRef = std::weak_ptr<AdmissionSlot>(slot)] {
+      if (auto pending = slotRef.lock()) pending->objectHold.neverSent();
+    };
     const bool threadedSql = durable && durable->sqlDeadline && durable->platformClass && process->threadedDurableRole();
     if (!durable) process->ordinaryCpuHeadroom = !nodeCpu.full(monotonicTimeMs());
     if (slot) slot->threadedSql = threadedSql;
@@ -3678,6 +3685,7 @@ private:
         direct ? std::string() : process->processId, process->generation,
         direct ? std::string() : version->definitionHash,
         std::string(descriptor.cStr(), descriptor.size()), threadedSql);
+    if (slot) slot->objectHold.sent();
     grant.ordinaryCpuHeadroom = process->ordinaryCpuHeadroom;
     grant.destination = process->executionDestination();
     grant.nodeIncarnation = runtime.executionIncarnationPublication();
@@ -9029,10 +9037,10 @@ class DurableDispatch final {
 public:
   static constexpr double DURABLE_WAIT_MS = 5000;
   DurableDispatch(ServerCore& server, PeerForwarder& peerForwarder, coworkerd::DurableShards& shards,
-      coworkerd::DurableLog& durableLog, capnp::HttpOverCapnpFactory& factory, const kj::HttpHeaderTable& headerTable,
-      kj::Timer& timer)
-      : server(server), peerForwarder(peerForwarder), shards(shards), durableLog(durableLog), factory(factory),
-        headerTable(headerTable), timer(timer) {}
+      coworkerd::DurableLog& durableLog, coworkerd::AlarmSchedule& alarmSchedule, capnp::HttpOverCapnpFactory& factory,
+      const kj::HttpHeaderTable& headerTable, kj::Timer& timer)
+      : server(server), peerForwarder(peerForwarder), shards(shards), durableLog(durableLog),
+        alarmSchedule(alarmSchedule), factory(factory), headerTable(headerTable), timer(timer) {}
 
   struct Request {
     std::string workerId;
@@ -9367,7 +9375,7 @@ private:
     if (current.refused) co_return refused(*current.refused);
     if (alarm) {
       if (shards.heldShardEpoch(target.namespaceId, target.shard) != target.shardEpoch ||
-          !durableLog.alarmFireIsCurrent(*alarm)) {
+          !alarmSchedule.alarmFireIsCurrent(*alarm)) {
         co_return refused(server.refusal("DO_ALARM_STALE", "the alarm lost its dispatch authority", 409));
       }
     }
@@ -9377,7 +9385,7 @@ private:
       server.rejectExpiredLease("lease expired before object execution");
       co_return refused(server.refusal("LEASE_EXPIRED", "lease expired before object execution", 410));
     }
-    if (target.alarmAtUnixMs) durableLog.alarmCapacityAvailable(server.durableProcessFor(target.key()));
+    if (target.alarmAtUnixMs) alarmSchedule.alarmCapacityAvailable(server.durableProcessFor(target.key()));
     if (target.platformClass && target.sqlDeadline && monotonicTimeMs() >= *target.sqlDeadline)
       co_return refused(server.refusal("SQL_LIMIT_EXCEEDED", coworkerd::SQL_DEADLINE_REASON));
     try {
@@ -9393,10 +9401,6 @@ private:
         }
       }
       auto opened = server.openDurable(version, target, request.allocation, slot, durableLog, retired.get());
-      if (!disposable) {
-        durableLog.objectDispatched({target.namespaceId, target.objectId, coworkerd::tenantOf(version->workerId),
-            target.dataEpoch, target.shardEpoch, target.shard}, slot->process->processId, slot->process->generation);
-      }
       // A durable HTTP response can return admission before this activity ends.
       slot->beginObjectActivity(target.key(), target.hops);
       slot->outcome = [this, line, target, process = slot->process, started](uint status, const std::string& code) {
@@ -9490,6 +9494,7 @@ private:
   PeerForwarder& peerForwarder;
   coworkerd::DurableShards& shards;
   coworkerd::DurableLog& durableLog;
+  coworkerd::AlarmSchedule& alarmSchedule;
   capnp::HttpOverCapnpFactory& factory;
   const kj::HttpHeaderTable& headerTable;
   kj::Timer& timer;
@@ -9563,7 +9568,7 @@ bool alarmCapacityRefusal(const std::string& code, const std::string& reason) {
       (code == "DO_UNAVAILABLE" && reason.starts_with("the durable process of this object ("));
 }
 kj::Promise<coworkerd::AlarmResult> fireDurableAlarm(DurableDispatch& durable, ServerCore& server,
-    coworkerd::DurableShards& shards, coworkerd::DurableLog& durableLog,
+    coworkerd::DurableShards& shards, coworkerd::DurableLog& durableLog, coworkerd::AlarmSchedule& alarmSchedule,
     capnp::HttpOverCapnpFactory& factory, const kj::HttpHeaderTable& headerTable, coworkerd::DurableAlarm alarm) {
   const auto space = alarmNamespaceStatus(server, alarm.namespaceId);
   if (space.status != coworkerd::AlarmNamespace::Status::ACTIVE)
@@ -9594,13 +9599,14 @@ kj::Promise<coworkerd::AlarmResult> fireDurableAlarm(DurableDispatch& durable, S
     if (alarmCapacityRefusal(capacity->code, capacity->reason)) co_return capacityResult(capacity->code, capacity->reason);
     co_return coworkerd::AlarmResult{coworkerd::AlarmOutcome::UNAVAILABLE, 0, capacity->reason};
   }
-  durableLog.alarmCapacityAvailable(destination);
+  alarmSchedule.alarmCapacityAvailable(destination);
   auto route = co_await shards.route(alarm.namespaceId, alarm.shard);
   if (route.kind != coworkerd::ShardRoute::Kind::LOCAL || route.epoch != alarm.shardEpoch ||
       (alarm.dataEpoch && route.dataEpoch != alarm.dataEpoch))
     co_return coworkerd::AlarmResult{coworkerd::AlarmOutcome::UNAVAILABLE, 0, "the alarm is no longer held locally"};
   coworkerd::DurableLog::ObjectIdentity identity{alarm.namespaceId, alarm.objectId, owner->tenant,
       route.dataEpoch, route.epoch, alarm.shard};
+  alarmSchedule.alarmOpening(identity);
   auto ready = co_await durableLog.openObject(identity, false, true, false);
   if (!ready.ready) {
     if (ready.code == "DO_ALARM_REBUILDING") {
@@ -9645,7 +9651,7 @@ kj::Promise<coworkerd::AlarmResult> fireDurableAlarm(DurableDispatch& durable, S
   if (outcome == "failed") co_return coworkerd::AlarmResult{coworkerd::AlarmOutcome::FAILED, 0, reason};
   if (code == "DO_ALARM_REBUILDING") {
     coworkerd::AlarmResult result{coworkerd::AlarmOutcome::REBUILDING};
-    result.resume = durableLog.waitForAlarmRebuild(alarm.namespaceId, alarm.objectId);co_return kj::mv(result);
+    result.resume = durableLog.waitForAlarmRebuild(identity);co_return kj::mv(result);
   }
   if (alarmCapacityRefusal(code, reason)) co_return capacityResult(code, reason);
   if (coworkerd::alarmAnswerFailed(answer.status, code, category))
@@ -12138,9 +12144,10 @@ class DrainController final: private kj::TaskSet::ErrorHandler {
 public:
   // `drainConnections` closes the ingress's idle connections and resolves once none is open.
   DrainController(ServerCore& server, coworkerd::ProcessPool& runtime, coworkerd::Membership& membership,
-      coworkerd::DurableShards& shards, coworkerd::DurableLog& durableLog, kj::Timer& timer, uint32_t announceDelayMs,
-      std::function<kj::Promise<void>()> drainConnections)
-      : server(server), runtime(runtime), membership(membership), shards(shards), durableLog(durableLog), timer(timer),
+      coworkerd::DurableShards& shards, coworkerd::DurableLog& durableLog, coworkerd::AlarmSchedule& alarmSchedule,
+      kj::Timer& timer, uint32_t announceDelayMs, std::function<kj::Promise<void>()> drainConnections)
+      : server(server), runtime(runtime), membership(membership), shards(shards), durableLog(durableLog),
+        alarmSchedule(alarmSchedule), timer(timer),
         timeoutMs(server.drainTimeoutMs()), announceDelayMs(announceDelayMs), drainConnections(std::move(drainConnections)) {
     server.onDrainRequested([this](std::string trigger) { begin(std::move(trigger)); });
   }
@@ -12252,6 +12259,7 @@ private:
       const auto waitedMs = monotonicTimeMs() - startedAt;
       auto closed = co_await runtime.closeDurable(deadline);
       const auto closedMs = monotonicTimeMs() - startedAt;
+      alarmSchedule.stop();
       // The records the peers hold go into a segment before the shards are let go, so the next owner finds the
       // whole history on the object store, and the files stay usable for this node's next start.
       co_await durableLog.stop(std::max(deadline, monotonicTimeMs()) + 10000);
@@ -12361,6 +12369,7 @@ private:
   coworkerd::Membership& membership;
   coworkerd::DurableShards& shards;
   coworkerd::DurableLog& durableLog;
+  coworkerd::AlarmSchedule& alarmSchedule;
   kj::Timer& timer;
   const uint32_t timeoutMs, announceDelayMs;
   std::function<kj::Promise<void>()> drainConnections;
@@ -13098,6 +13107,11 @@ int run(Launch launch) {
                    << ",\"reason\":\"" << jsonEscape(reason) << "\"}" << std::endl;
          co_return;
        }});
+  // The alarms of the objects whose shards this node holds (node/alarm-schedule.h).
+  coworkerd::AlarmSchedule alarmSchedule({server.placementConfig().serverId, launch.stackDirectory,
+      server.placementConfig().durableLog, durableLog.enabled()}, server.placementConfig().desiredState.objectStore,
+      io.provider->getNetwork(), timer, membership->view(), durableLog,
+      {[&shards](const std::string& namespaceId, uint32_t shard) { return shards.knownShardEpoch(namespaceId, shard); }, {}});
   durableLog.setTailConnectHook([&peerForwarder](coworkerd::DurableTailTarget target, coworkerd::DurableTailRound round) {
     return peerForwarder.connectDurableTail(std::move(target), round);
   });
@@ -13125,9 +13139,9 @@ int run(Launch launch) {
       [&durableLog](const std::string& processId) { durableLog.closeChannel(processId); },
       [&durableLog](const std::string& processId) { return durableLog.drainChannel(processId); },
       server.placementConfig().durableLog);
-  shards.onShardGone([&server, &durableLog](const std::string& namespaceId, uint32_t shard, const std::string& reason) {
+  shards.onShardGone([&server, &durableLog, &alarmSchedule](const std::string& namespaceId, uint32_t shard, const std::string& reason) {
     server.webSockets().goAwayShard(namespaceId, shard);
-    durableLog.shardGone(namespaceId, shard, reason);
+    durableLog.shardGone(namespaceId, shard, reason, alarmSchedule.shardGone(namespaceId, shard));
   });
   // The lease of this node's epoch is judged next to every confirmation (node/durable-log.h). Once it ends --
   // judged there, at a heartbeat or by the membership's expiry check -- the shards are given up at once, synchronously,
@@ -13145,18 +13159,19 @@ int run(Launch launch) {
     else durableLog.leaseSettled();
   });
   // A shard taken: the alarms its objects had scheduled are read from their hints, so the node that lost it does not
-  // take its objects' alarms with it (node/durable-log.h).
-  shards.onShardTaken([&durableLog, &server](const std::string& namespaceId, uint32_t shard, uint64_t shardEpoch,
+  // take its objects' alarms with it (node/alarm-schedule.h).
+  shards.onShardTaken([&alarmSchedule, &server](const std::string& namespaceId, uint32_t shard, uint64_t shardEpoch,
                           const std::string& reason) {
     auto owner = server.namespaceOwner(namespaceId);
-    durableLog.shardTaken(namespaceId, shard, shardEpoch, owner ? owner->tenant : std::string());
+    alarmSchedule.shardTaken(namespaceId, shard, shardEpoch, owner ? owner->tenant : std::string());
   });
-  DurableDispatch durable(server, peerForwarder, shards, durableLog, httpOverCapnpFactory, *headerTable, timer);
+  DurableDispatch durable(server, peerForwarder, shards, durableLog, alarmSchedule, httpOverCapnpFactory, *headerTable, timer);
+  KJ_DEFER(runtime.dropPendingAdmissions());
   KJ_DEFER(server.webSockets().stopManagedTransports());
   server.setDurableSocketDispatch([&durable, &server, &httpOverCapnpFactory, &headerTable](DurableSocketEvent event) {
     return deliverDurableSocket(durable, server, httpOverCapnpFactory, *headerTable, std::move(event));
   });
-  durableLog.setAlarmTakeoverHook([&shards, &server](std::string ns, uint32_t shard, uint32_t waited) {
+  alarmSchedule.setAlarmTakeoverHook([&shards, &server](std::string ns, uint32_t shard, uint32_t waited) {
     const auto owner = server.namespaceOwner(ns);
     if (!owner || !owner->active() || shard >= owner->shards) return kj::Promise<coworkerd::ShardRoute>(
         coworkerd::ShardRoute::refuse(503, "DO_UNAVAILABLE", "the alarm namespace is not active"));
@@ -13169,10 +13184,10 @@ int run(Launch launch) {
     const auto owner = server.namespaceOwner(ns);return owner && owner->active() && shard < owner->shards;
   }, [&shards](const std::string& ns, uint32_t shard) { return shards.heldShardEpoch(ns, shard); });
   // Firing an alarm is a request to the object, so it needs the dispatcher; the quota is the tenant's record.
-  durableLog.setAlarmSchedulingHooks([&server](const std::string& ns) { return alarmNamespaceStatus(server, ns); },
+  alarmSchedule.setAlarmSchedulingHooks([&server](const std::string& ns) { return alarmNamespaceStatus(server, ns); },
       [&server](const coworkerd::DurableAlarm& alarm) { return server.durableProcessFor(alarm.namespaceId + "/" + alarm.objectId); });
-  durableLog.setAlarmHook([&durable, &server, &shards, &durableLog, &httpOverCapnpFactory, &headerTable](coworkerd::DurableAlarm alarm) {
-    return fireDurableAlarm(durable, server, shards, durableLog, httpOverCapnpFactory, *headerTable, std::move(alarm));
+  alarmSchedule.setAlarmHook([&durable, &server, &shards, &durableLog, &alarmSchedule, &httpOverCapnpFactory, &headerTable](coworkerd::DurableAlarm alarm) {
+    return fireDurableAlarm(durable, server, shards, durableLog, alarmSchedule, httpOverCapnpFactory, *headerTable, std::move(alarm));
   });
   durableLog.setQuotaHook([&server](const std::string& tenant) {
     return server.tenantQuotas(tenant).durableObjectBytes;
@@ -13182,7 +13197,7 @@ int run(Launch launch) {
     return owner && owner->active();
   });
   server.addStateSection("durableShards", [&shards]() { return shards.json(); });
-  server.addStateSection("durableLog", [&durableLog]() { return durableLog.json(); });
+  server.addStateSection("durableLog", [&durableLog, &alarmSchedule]() { return durableLog.json(alarmSchedule.json()); });
   // Control-plane addresses read alongside members/ in the object store, beside the members' and this node's own.
   coworkerd::EgressService egress(egressConfig, server.placementConfig().serverId, io.provider->getNetwork(), timer, *headerTable,
       [&membership, &ownEndpoints]() {
@@ -13219,12 +13234,12 @@ int run(Launch launch) {
   server.addStateSection("controlPlane", [&membership]() { return membership->view().controlPlanes.json(monotonicTimeMs()); });
   server.addStateSection("peerAuth", [&peerAuth]() { return peerAuth.json(); });
   server.addStateSection("peerTransport", [&peerForwarder]() { return peerForwarder.messageCountsJson(); });
-  server.setDaemonMemory([&durableLog, &membership, &tenantUsage, &peerAuth, &runtime, &server, &timer, &memory]()
+  server.setDaemonMemory([&durableLog, &alarmSchedule, &membership, &tenantUsage, &peerAuth, &runtime, &server, &timer, &memory]()
       -> kj::Promise<std::string> {
     std::string containers;
     {
       coworkerd::eventLoopTrace::Span trace(coworkerd::eventLoopTrace::STATE_MEMORY);
-      containers = "{\"durableLog\":" + durableLog.memoryJson() +
+      containers = "{\"durableLog\":" + durableLog.memoryJson(alarmSchedule.reportedCount(), alarmSchedule.scheduledCount()) +
           ",\"membership\":{\"members\":{\"entries\":" + std::to_string(membership->view().members.size()) + "}}" +
           ",\"usage\":" + tenantUsage.memoryJson() + ",\"peerAuth\":" + peerAuth.memoryJson();
     }
@@ -13332,7 +13347,7 @@ int run(Launch launch) {
     server.setServerBinary(self.string(), sha256Hex(readFile(proc ? fs::path("/proc/self/exe") : self)));
   }
   std::unique_ptr<coworkerd::ForwardingLoops> forwarding;
-  DrainController drain(server, runtime, *membership, shards, durableLog, timer,
+  DrainController drain(server, runtime, *membership, shards, durableLog, alarmSchedule, timer,
       server.placementConfig().drainAnnounceDelayMsForTest,
       [&]() { return forwarding ? forwarding->drain() : httpServer.drain(); });
   // Another process holds this node's id: it writes the node's usage objects from now on, this one none (not even the
@@ -13428,6 +13443,7 @@ int run(Launch launch) {
                                : kj::Promise<void>(kj::NEVER_DONE))
       .exclusiveJoin(watchShardOwnership(server, runtime, shards, *membership, timer, leaseDroppedShards))
       .exclusiveJoin(durableLog.run())
+      .exclusiveJoin(alarmSchedule.run())
       .exclusiveJoin(coworkerd::eventLoopTrace::runTimer(timer))
       .exclusiveJoin(watchDurableEpoch(durableLog, *membership, timer))
       // A draining Server applies no further deployment change: the desired state's poll stops at the announcement.

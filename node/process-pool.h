@@ -66,6 +66,8 @@ public:
   PreExecutionRefusal preExecutionRefusal = PreExecutionRefusal::NONE;
   void setWebSocketUpgraded(bool upgraded);
   std::function<void(PreExecutionRefusal, kj::StringPtr)> onNativeRefused;
+  // The open ended before any of it was submitted to the process: a refusal here in the node, or a failure on the way.
+  std::function<void()> onNeverSent;
   std::shared_ptr<NativeInvocationOutcomes> nativeOutcomes;
   bool ordinaryCpuHeadroom = true;
 private:
@@ -105,6 +107,9 @@ public:
       Suspects& suspects, uint64_t configuredNodeMemory = 0);
   ~ProcessPool() noexcept(false);
   kj::Promise<void> run();
+  // The pool keeps the admission of a durable request until its open has a receipt. An admission ends with calls into
+  // the node's server and its log, so whoever destroys those before the pool drops what is left first.
+  void dropPendingAdmissions();
   bool available(const std::string& worker);
   bool quarantined(const std::string& worker) const;
   // Ready to take work: every ordinary process (a quarantine shard's state does not decide it).

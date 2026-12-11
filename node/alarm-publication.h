@@ -192,7 +192,7 @@ private:
   unsigned cpuDepth = 0;
   double hintRoundMs = 3600000, nextMarkerScan = 0, nextMarkerProbe = 0, nextFailureLog = 0;
   bool measureThreadCpu = false;
-  bool markerDenied = false, stopping = false, globalScanRunning = false, initialMarkerScan = true, drainingDeadlines = false, permissionProbeActive = false;
+  bool markerDenied = false, stopping = false, globalScanRunning = false, drainingDeadlines = false, permissionProbeActive = false;
   Metric reportMetric, completionMetric, tickMetric, deadlineMetric, markerLatencyMetric;
   kj::TaskSet tasks;
 };

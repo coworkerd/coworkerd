@@ -1592,6 +1592,7 @@ public:
   } sandbox;
   std::deque<std::string> recentLaunchFailures;
   kj::TaskSet tasks{*this};
+  kj::TaskSet pendingAdmissions{*this};
   std::shared_ptr<int> directCloseLifetime = std::make_shared<int>(0);
   bool stopping = false;
   // Server exit: no rotation starts once shutting down; nothing is started,
@@ -2778,6 +2779,7 @@ public:
         r->executionIncarnation = executionIncarnation;
         r->durableBudgets = p->durableBudgets;
         r->deferredDeletes = &tasks;
+        r->pendingAdmissions = &pendingAdmissions;
         // parseAddress yielded: an aborted rotation or shutdown must not
         // publish a fresh accepting destination after retiring this process.
         if (p->pid == 0 || p->retiring || p->closing || p->state == "killed") co_return;
@@ -3674,6 +3676,7 @@ ProcessPool::ProcessPool(ProcessPoolConfig config,
     : impl(std::make_unique<Impl>(std::move(config), std::move(directory),
         std::move(bindingAddress), std::move(sourceAddress), provider, eventPort, headers, suspects, configuredNodeMemory)) {}
 ProcessPool::~ProcessPool() noexcept(false) = default;
+void ProcessPool::dropPendingAdmissions() { impl->pendingAdmissions.clear(); }
 kj::Promise<void> ProcessPool::run() {
   impl->tasks.add(impl->watchProcessRss());
   if (impl->config.durableProcesses > 0 && !impl->config.threadedDurableTestStorage) impl->tasks.add(impl->watchUnconfirmedCloses());
@@ -4200,7 +4203,8 @@ OpenEvent ProcessPool::openOwned(std::shared_ptr<ProcessCall> call, std::string 
   auto operation = std::make_shared<NativeExecutionState>(call->invocationId, call->generation,
       call->nativeOutcomes, call->ordinaryCpuHeadroom,
       std::shared_ptr<NativeExecutionLifetime>(call, &call->nativeLifetime),
-      [call] { call->noteNativeAdmitted(); });
+      [call] { call->noteNativeAdmitted(); }, std::function<void(const NativeOpenSnapshot&)>{},
+      [call] { if (call->onNeverSent) call->onNeverSent(); });
   // Durable, load and trial adapters remain CONTROL-local.
   auto result = call->process->runtime->open(std::move(descriptor), std::move(nativeProps), kj::mv(budgetLifetime),
       [call] { call->noteNativeSubmitted(); },
