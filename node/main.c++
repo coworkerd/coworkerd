@@ -1868,6 +1868,55 @@ public:
   DrainRecord& drainRecord() { return drain; }
   uint32_t drainTimeoutMs() const { return serverConfig.drainTimeoutMs; }
   void onDrainRequested(std::function<void(std::string)> callback) { drainRequested = std::move(callback); }
+  void onSummaryChange(std::function<void()> callback) { summaryChangeCallback = std::move(callback); }
+  std::string summaryFingerprint() const {
+    const auto& ds = desiredState.state();
+    std::ostringstream out;
+    out << serverBinarySha256 << '|'
+        << ds.revision() << ':' << ds.generation() << ':' << ds.workers().size() << ':'
+        << ds.validCount() << ':' << ds.invalidWorkerCount() << ':' << ds.routes().size() << ':'
+        << ds.effectiveRouteCount() << ':' << (desiredState.watchConnected() ? 1 : 0) << '|'
+        << (drain.draining ? 1 : 0) << ':' << drain.phase << '|'
+        << runtime.summaryFingerprint();
+    return out.str();
+  }
+  kj::Promise<coworkerd::BuiltNodeSummary> buildNodeSummary() const {
+    auto proc = co_await runtime.summarySnapshot();
+    const auto& ds = desiredState.state();
+    const auto& mv = membership.view();
+    std::ostringstream fp;
+    fp << serverBinarySha256 << '|'
+       << ds.revision() << ':' << ds.generation() << ':' << ds.workers().size() << ':'
+       << ds.validCount() << ':' << ds.invalidWorkerCount() << ':' << ds.routes().size() << ':'
+       << ds.effectiveRouteCount() << ':' << (desiredState.watchConnected() ? 1 : 0) << '|'
+       << (drain.draining ? 1 : 0) << ':' << drain.phase << '|'
+       << proc.fingerprint;
+    std::ostringstream body;
+    body << "{\"nodeId\":\"" << jsonEscape(serverConfig.serverId)
+         << "\",\"epoch\":\"" << jsonEscape(mv.epoch)
+         << "\",\"instance\":\"" << jsonEscape(mv.instance)
+         << "\",\"version\":" << versionJson()
+         << ",\"storage\":{\"appliedTenantsRevision\":\"" << ds.revision() << "\"}"
+         << ",\"server\":{\"binarySha256\":\"" << serverBinarySha256
+         << "\",\"pid\":" << ::getpid()
+         << ",\"startedAtUnixMs\":" << serverStartedAtUnixMs << "}"
+         << ",\"drain\":{\"draining\":" << (drain.draining ? "true" : "false")
+         << ",\"phase\":\"" << jsonEscape(drain.phase) << "\"}"
+         << ",\"deployment\":{\"revision\":\"" << ds.revision()
+         << "\",\"generation\":" << ds.generation()
+         << ",\"workerCount\":" << ds.workers().size()
+         << ",\"validWorkerCount\":" << ds.validCount()
+         << ",\"invalidWorkerCount\":" << ds.invalidWorkerCount()
+         << ",\"routeCount\":" << ds.routes().size()
+         << ",\"effectiveRouteCount\":" << ds.effectiveRouteCount()
+         << ",\"watchConnected\":" << (desiredState.watchConnected() ? "true" : "false") << "}"
+         << ",\"processes\":" << proc.processesJson
+         << ",\"configuration\":" << proc.configurationJson
+         << ",\"sandbox\":" << proc.sandboxJson
+         << ",\"rotation\":" << proc.rotationJson
+         << "}";
+    co_return coworkerd::BuiltNodeSummary{fp.str(), body.str()};
+  }
   // POST /__coworkerd/drain: the same as the first SIGTERM.
   void requestDrain(const std::string& trigger) { if (drainRequested) drainRequested(trigger); }
   uint32_t ingressInFlight() const { return ingressRequests; }
@@ -1887,6 +1936,7 @@ public:
               << "\",\"event\":\"" << step << "\",\"phase\":\"" << drain.phase << "\",\"atUnixMs\":" << at
               << ",\"sinceStartMs\":" << (drain.startedAt > 0 ? monotonicTimeMs() - drain.startedAt : 0.0)
               << (detail.empty() ? "" : ",") << detail << "}" << std::endl;
+    if (summaryChangeCallback) summaryChangeCallback();
   }
   void beginDrain(const std::string& trigger, const std::string& processes) {
     drain.draining = true;
@@ -4172,6 +4222,7 @@ private:
   static constexpr const char* DRAIN_CUT = "coworkerd server drain deadline: request cut";
   DrainRecord drain;
   std::function<void(std::string)> drainRequested;
+  std::function<void()> summaryChangeCallback;
   uint32_t ingressRequests = 0;
   kj::Own<kj::PromiseFulfiller<void>> cutoffFulfiller;
   kj::ForkedPromise<void> cutoff = [this] {
@@ -12274,6 +12325,37 @@ int run(Launch launch) {
   durableLog.setNodeEpoch(std::strtoull(membership->view().epoch.c_str(), nullptr, 10)).wait(waitScope);
   durableLog.start().wait(waitScope);
 
+  std::optional<coworkerd::NodeSummaryPublisher> summaryPublisher;
+  if (membership->view().backend == "objectStore") {
+    coworkerd::NodeSummaryPublisherHooks hooks{
+        []() { return monotonicTimeMs(); },
+        []() { return wallTimeMsForTest(); },
+        [&membership]() {
+          const auto& mv = membership->view();
+          return !mv.epoch.empty() && mv.leaseStatus == "active" && !mv.selfExpired && !mv.identityTaken;
+        },
+        [&membership]() { return membership->view().epoch; },
+        [&server]() { return server.summaryFingerprint(); },
+        [&server]() { return server.buildNodeSummary(); },
+        [&membership](std::string body) { return membership->writeSummary(std::move(body)); },
+    };
+    summaryPublisher.emplace(timer, std::move(hooks));
+    auto notifySummary = [&summaryPublisher]() { summaryPublisher->notify(); };
+    desiredState->onApplied(notifySummary);
+    runtime.onSummaryChange(notifySummary);
+    server.onSummaryChange(notifySummary);
+    membership->onEpochChange(notifySummary);
+    server.addStateSection("stateSummary", [&summaryPublisher]() { return summaryPublisher->json(); });
+    // Publish an initial summary before printing ready so newly started nodes already appear reachable in /v1/status.
+    try { summaryPublisher->publishOnce().wait(waitScope); } catch (...) {}
+  }
+  KJ_DEFER(if (summaryPublisher) {
+    desiredState->onApplied({});
+    runtime.onSummaryChange({});
+    server.onSummaryChange({});
+    membership->onEpochChange({});
+  });
+
   if (forwardingCount != 0) {
     forwarding = std::make_unique<coworkerd::ForwardingLoops>(*io.lowLevelProvider, gateway,
         httpOverCapnpFactory, desiredState->ingressRoutingPublication(),
@@ -12309,6 +12391,7 @@ int run(Launch launch) {
       .exclusiveJoin(runtime.run())
       .exclusiveJoin(hostCheck.run(timer))
       .exclusiveJoin(suspects.run())
+      .exclusiveJoin(summaryPublisher ? summaryPublisher->run() : kj::Promise<void>(kj::NEVER_DONE))
       .exclusiveJoin(tenantUsage.run())
       .exclusiveJoin(runLeaseReaper(server, timer))
       .exclusiveJoin(sampleNodeCpu(server, timer))

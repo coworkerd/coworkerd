@@ -87,6 +87,9 @@ ClockCheck checkClock(const ClockSample& sample, uint32_t toleranceMs);
 //   members/<nodeId>/<epoch>.draining   its drain marker (seen in a listing; nobody reads its bytes)
 //   members/<nodeId>/<epoch>.suspects   its suspects (node/suspects.h): written while it has any, removed when it has none;
 //                                       the other members read it in their listing cycle when its ETag changed
+//   members/<nodeId>/<epoch>.summary    its bounded state summary (version, applied revision, drain, deployment counts,
+//                                       processes, configuration, sandbox, rotation): written on change and refreshed
+//                                       every 30 s for moving numbers; read by control planes for /v1/status and /v1/nodes
 //   members/<nodeId>/probe/...          the node's own create-if-absent measurement at startup, removed after
 //   members/control-plane-<id>          a control plane's address registration, renewed periodically and expired by
 //                                       the store's clock; single-segment so no node's members/<nodeId>/* write policy
@@ -99,12 +102,16 @@ constexpr uint64_t CONTROL_PLANE_DROP_GRACE_MS = 30 * 1000;
 constexpr uint64_t CONTROL_PLANE_PRUNE_AGE_MS = 24ULL * 60 * 60 * 1000;
 constexpr size_t CONTROL_PLANE_MAX_INSTANCES = 16;
 constexpr size_t CONTROL_PLANE_MAX_ADDRESSES = 64;
+constexpr size_t NODE_SUMMARY_MAX_BYTES = 256 * 1024;
+constexpr size_t NODE_SUMMARY_MAX_PROCESSES = 256;
+constexpr uint32_t NODE_SUMMARY_REFRESH_MS = 30 * 1000;
 std::string memberPrefix(const std::string& nodeId);  // members/<nodeId>/
 std::string memberEpochsPrefix(const std::string& nodeId);  // members/<nodeId>/epochs (a revision sequence)
 std::string memberRegistrationKey(const std::string& nodeId, uint64_t epoch);
 std::string memberHeartbeatKey(const std::string& nodeId, uint64_t epoch);
 std::string memberDrainKey(const std::string& nodeId, uint64_t epoch);
 std::string memberSuspectsKey(const std::string& nodeId, uint64_t epoch);
+std::string memberSummaryKey(const std::string& nodeId, uint64_t epoch);
 std::string memberProbePrefix(const std::string& nodeId);  // members/<nodeId>/probe/
 std::string controlPlaneRegistrationKey(const std::string& id);  // members/control-plane-<id>
 std::optional<std::string> parseControlPlaneKey(std::string_view key);
@@ -115,9 +122,9 @@ std::optional<std::string> parseControlPlaneKey(std::string_view key);
 struct ListedEpoch {
   uint64_t epoch = 0;
   uint64_t registeredUnixMs = 0, heartbeatUnixMs = 0, pageDateUnixMs = 0;
-  bool registered = false, heartbeat = false, draining = false, suspects = false;
-  uint64_t drainKeyUnixMs = 0, suspectsUnixMs = 0;
-  std::string suspectsEtag;
+  bool registered = false, heartbeat = false, draining = false, suspects = false, summary = false;
+  uint64_t drainKeyUnixMs = 0, suspectsUnixMs = 0, summaryUnixMs = 0, summaryPageDateUnixMs = 0;
+  std::string suspectsEtag, summaryEtag;
 };
 struct ListedNode {
   std::string id;
@@ -170,10 +177,182 @@ struct StoreMember {
   std::string id, address, state;
   uint64_t epoch = 0, startedAtUnixMs = 0, heartbeatUnixMs = 0;
   int64_t heartbeatAgeMs = 0;
+  bool hasSummary = false;
+  uint64_t summaryUnixMs = 0;
+  int64_t summaryAgeMs = -1;
+  std::string summaryEtag;
+  bool hasSuspects = false;
+  std::string suspectsEtag;
 };
 using StoreMemberCache = std::map<std::pair<std::string, uint64_t>, MemberRecord>;
 kj::Promise<std::vector<StoreMember>> readStoreMembers(ObjectStore& store, uint32_t ttlSeconds, uint32_t graceMs,
     StoreMemberCache* cache = nullptr);
+
+// ---- Node state summaries and suspects (read by control planes from members/) ----
+bool validateNodeSummaryJson(const std::string& bytes, const std::string& expectedNodeId, uint64_t expectedEpoch,
+    std::string* error = nullptr);
+
+struct MemberSuspectEntry {
+  std::string tenant, workerId, sourceNodeId, processId, invocationId;
+  uint64_t generation = 0, count = 0, recognizedAtUnixMs = 0, expiresAtUnixMs = 0, durationMs = 0;
+  std::string json() const;
+};
+std::optional<std::vector<MemberSuspectEntry>> parseMemberSuspects(const std::string& bytes,
+    const std::string& expectedNodeId, std::string* error = nullptr);
+
+// One member's state as the control plane renders it for /v1/status and /v1/nodes.
+struct EvaluatedMember {
+  StoreMember member;
+  bool reachable = false;
+  uint64_t heartbeatAgeMs = 0;
+  std::optional<uint64_t> summaryAgeMs;
+  std::optional<std::string> summaryJson;  // Last known valid summary JSON, retained alongside reachable: false during outages
+  std::vector<MemberSuspectEntry> suspects;
+  std::string problem;
+};
+
+std::string renderNodeSummaryJson(const EvaluatedMember& evaluated, bool detail, bool tenantView, uint64_t nowUnixMs = 0);
+
+struct ObjectFetchResult {
+  bool ok = false;
+  bool notFound = false;
+  std::string bytes;
+  std::string error;
+};
+
+// Control-plane directory of live members, their ETag-cached .summary objects, and their ETag-cached .suspects objects.
+// During an object-store outage, keeps the last listed members and cached summaries while advancing lastHeartbeatAgeMs
+// and summaryAgeMs on the monotonic clock; once heartbeatAgeMs exceeds ttlSeconds + graceMs, reachable transitions to
+// false with a problem naming since when the store could not be read, while last known fields and summaryAgeMs stay.
+class MemberStateDirectory {
+public:
+  MemberStateDirectory(uint32_t ttlSeconds, uint32_t graceMs) : ttlSeconds(ttlSeconds), graceMs(graceMs) {}
+
+  kj::Promise<std::vector<EvaluatedMember>> apply(const ObjectListing& listing, double nowMonotonicMs, uint64_t nowUnixMs,
+      std::function<kj::Promise<ObjectFetchResult>(std::string key)> fetch,
+      std::function<bool(const std::string& nodeId)> filter = {});
+
+  kj::Promise<std::vector<EvaluatedMember>> refresh(ObjectStore& store, double nowMonotonicMs, uint64_t nowUnixMs,
+      std::function<bool(const std::string& nodeId)> filter = {});
+
+  // Records a members/ listing failure (store outage) and returns the last known members evaluated at nowMonotonicMs,
+  // or std::nullopt if no listing has ever succeeded yet.
+  std::optional<std::vector<EvaluatedMember>> noteListingFailure(double nowMonotonicMs, uint64_t nowUnixMs,
+      std::string error);
+
+  std::vector<EvaluatedMember> evaluate(double nowMonotonicMs, uint64_t nowUnixMs) const;
+  bool hasListing() const { return lastMembers.has_value(); }
+  std::optional<uint64_t> storeUnavailableSince() const { return storeUnavailableSinceUnixMs; }
+  StoreMemberCache& recordsCache() { return memberRecords; }
+
+  uint64_t summaryReadsCount() const { return summaryReads; }
+  uint64_t summaryReadFailuresCount() const { return summaryReadFailures; }
+  uint64_t suspectsReadsCount() const { return suspectsReads; }
+
+private:
+  struct CachedSummary {
+    std::string etag;
+    std::string rawJson;
+    uint64_t summaryUnixMs = 0;
+    uint64_t ageAtListMs = 0;
+    double listedAtMonotonicMs = 0;
+  };
+  struct CachedSuspects {
+    std::string etag;
+    std::vector<MemberSuspectEntry> entries;
+  };
+  struct TrackedMember {
+    StoreMember member;
+    double listedAtMonotonicMs = 0;
+    std::optional<CachedSummary> summary;
+    bool summaryCurrent = false;
+    std::string summaryProblem;
+    std::vector<MemberSuspectEntry> suspects;
+  };
+
+  uint32_t ttlSeconds, graceMs;
+  StoreMemberCache memberRecords;
+  std::map<std::pair<std::string, uint64_t>, CachedSummary> summaryCache;
+  std::map<std::pair<std::string, uint64_t>, CachedSuspects> suspectsCache;
+  std::optional<std::vector<TrackedMember>> lastMembers;
+  std::optional<uint64_t> storeUnavailableSinceUnixMs;
+  std::string lastStoreError;
+  uint64_t summaryReads = 0, summaryReadFailures = 0, suspectsReads = 0;
+};
+
+// ---- Node state summary publisher (write on change, refresh slowly, one write at a time) ----
+struct NodeSummaryPublisherConfig {
+  uint32_t refreshIntervalMs = NODE_SUMMARY_REFRESH_MS;
+  uint32_t checkIntervalMs = 250;
+  uint32_t retryBaseMs = 250;
+  uint32_t retryMaxMs = 2000;
+  uint32_t unknownOutcomeRewriteMs = 1500;
+};
+
+struct BuiltNodeSummary {
+  std::string fingerprint;
+  std::string body;
+};
+
+struct NodeSummaryPublisherHooks {
+  std::function<double()> nowMonotonicMs;
+  std::function<uint64_t()> nowUnixMs;
+  std::function<bool()> isLive;
+  std::function<std::string()> epoch;
+  std::function<std::string()> structuralFingerprint;
+  std::function<kj::Promise<BuiltNodeSummary>()> buildSummary;
+  std::function<kj::Promise<void>(std::string)> writeSummary;
+};
+
+class NodeSummaryPublisher {
+public:
+  NodeSummaryPublisher(kj::Timer& timer, NodeSummaryPublisherHooks hooks,
+      NodeSummaryPublisherConfig config = {});
+
+  // Wakes the publisher loop to coalesce an immediate write if structural state changed.
+  void notify();
+  // Best-effort single attempt (used at node startup before opening ingress).
+  kj::Promise<bool> publishOnce();
+  // Main loop: at most one write in flight; writes immediately (coalesced) on structural or epoch changes,
+  // refreshes every refreshIntervalMs (30 s) for moving numbers, and rewrites once after recovering from an
+  // unknown write outcome so a late-arriving older write cannot overwrite a newer revision.
+  kj::Promise<void> run();
+
+  // Exposed for deterministic unit testing and GET /__coworkerd/state observability.
+  kj::Promise<bool> pollOnce();
+  double nextWakeDelayMs() const;
+  std::string json() const;
+
+  uint64_t writesCount() const { return writes; }
+  uint64_t writeFailuresCount() const { return writeFailures; }
+  uint64_t unknownOutcomeConfirmationsCount() const { return unknownOutcomeConfirmations; }
+  bool hasUnknownOutcomePending() const { return unknownOutcomePending; }
+  const std::string& lastWrittenEpoch() const { return writtenEpoch; }
+  const std::string& lastWrittenFingerprint() const { return writtenFingerprint; }
+
+private:
+  bool shouldWrite(double now, const std::string& currentEpoch, const std::string& currentFingerprint) const;
+
+  kj::Timer& timer;
+  NodeSummaryPublisherHooks hooks;
+  NodeSummaryPublisherConfig config;
+  bool inFlight = false;
+  bool hasWritten = false;
+  std::string writtenEpoch;
+  std::string writtenFingerprint;
+  double writtenAtMs = 0;
+  bool unknownOutcomePending = false;
+  std::string unknownOutcomeEpoch;
+  std::optional<double> confirmAfterMs;
+  uint32_t consecutiveFailures = 0;
+  double retryAfterMs = 0;
+  std::string lastFailedEpoch;
+  std::string lastFailedFingerprint;
+  uint64_t writes = 0, writeFailures = 0, unknownOutcomeConfirmations = 0;
+  uint64_t lastWriteAtUnixMs = 0;
+  std::string lastError;
+  kj::Own<kj::PromiseFulfiller<void>> wake;
+};
 
 // ---- Control-plane address registrations ----
 // Each control plane writes {"instance":"<host>:<pid>","addresses":[...]} at members/control-plane-<id> and renews it.

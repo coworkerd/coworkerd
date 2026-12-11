@@ -1206,6 +1206,375 @@ void controlPlaneAddresses() {
   }
 }
 
+void nodeSummary() {
+  auto io = kj::setupAsyncIo();
+
+  // Key parsing and listing separation: .summary is parsed on its epoch and never bumps ignoredKeys.
+  {
+    ObjectListing listing;
+    listing.dateUnixMs = 1'700'000'010'000;
+    listing.objects = {
+      {memberHeartbeatKey("node-1", 1), 1'700'000'008'000, "\"hb1\"", 120, 1'700'000'010'000},
+      {memberSummaryKey("node-1", 1), 1'700'000'006'000, "\"sum1\"", 420, 1'700'000'010'000},
+      {memberSuspectsKey("node-1", 1), 1'700'000'005'000, "\"sus1\"", 200, 1'700'000'010'000},
+      {controlPlaneRegistrationKey("cp-1"), 1'700'000'009'000, "\"cp1\"", 60, 1'700'000'010'000},
+    };
+    uint64_t ignored = 0;
+    auto nodes = readMemberListing(listing, &ignored);
+    KJ_REQUIRE(ignored == 0, ignored);
+    KJ_REQUIRE(nodes.size() == 1 && nodes.contains("node-1"));
+    const auto& ep = nodes.at("node-1").epochs.at(1);
+    KJ_REQUIRE(ep.heartbeat && ep.summary && ep.suspects);
+    KJ_REQUIRE(ep.summaryUnixMs == 1'700'000'006'000 && ep.summaryEtag == "\"sum1\"");
+    KJ_REQUIRE(ep.suspectsEtag == "\"sus1\"");
+  }
+
+  auto makeSummary = [](const std::string& nodeId, uint64_t epoch, uint64_t rev, uint64_t rss) {
+    return "{\"nodeId\":\"" + nodeId + "\",\"epoch\":\"" + std::to_string(epoch) + "\",\"instance\":\"inst-" + nodeId +
+        "\",\"version\":{\"server\":\"0.6.4\",\"source\":\"test\",\"workerdCommit\":\"0123456789abcdef0123456789abcdef01234567\","
+        "\"workerdUpstream\":null,\"patchSeriesSha256\":null}"
+        ",\"storage\":{\"appliedTenantsRevision\":\"" + std::to_string(rev) + "\"}"
+        ",\"server\":{\"binarySha256\":\"abc\",\"pid\":100,\"startedAtUnixMs\":1700000000000}"
+        ",\"drain\":{\"draining\":false,\"phase\":\"none\"}"
+        ",\"deployment\":{\"revision\":\"" + std::to_string(rev) + "\",\"generation\":1,\"workerCount\":2,"
+        "\"validWorkerCount\":2,\"invalidWorkerCount\":0,\"routeCount\":2,\"effectiveRouteCount\":2,\"watchConnected\":true}"
+        ",\"processes\":[{\"processId\":\"p0\",\"processClass\":\"ordinary\",\"generation\":1,\"pid\":101,\"state\":\"ready\","
+        "\"residentBytes\":" + std::to_string(rss) + ",\"inFlight\":0,\"restartCount\":0,\"rotationCount\":0,"
+        "\"spawnedAtUnixMs\":1700000000100,\"binarySha256\":\"def\"}]"
+        ",\"configuration\":{\"count\":1,\"quarantineProcesses\":1,\"cpuLimitMs\":30000,\"memoryLimitMiB\":256}"
+        ",\"sandbox\":{\"mode\":\"off\",\"active\":false,\"reason\":\"disabled\"},\"rotation\":{}}";
+  };
+
+  // Validation rejects wrong nodeId, wrong epoch, missing fields, and oversized payloads.
+  {
+    std::string err;
+    KJ_REQUIRE(validateNodeSummaryJson(makeSummary("node-1", 1, 5, 1024), "node-1", 1, &err));
+    KJ_REQUIRE(!validateNodeSummaryJson(makeSummary("node-2", 1, 5, 1024), "node-1", 1, &err));
+    KJ_REQUIRE(!validateNodeSummaryJson(makeSummary("node-1", 2, 5, 1024), "node-1", 1, &err));
+    KJ_REQUIRE(!validateNodeSummaryJson("{malformed", "node-1", 1, &err));
+    KJ_REQUIRE(!validateNodeSummaryJson(std::string(NODE_SUMMARY_MAX_BYTES + 1, ' '), "node-1", 1, &err));
+  }
+
+  // Suspects parser validates sourceNodeId and preserves fields rendered by /v1/nodes.
+  {
+    const std::string body = "{\"acme\":{\"workerId\":\"acme/bad\",\"sourceNodeId\":\"node-1\",\"processId\":\"p0\","
+        "\"generation\":1,\"invocationId\":\"inv-1\",\"count\":2,\"recognizedAtUnixMs\":1700000000000,"
+        "\"expiresAtUnixMs\":1700000060000,\"durationMs\":60000}}";
+    auto parsed = parseMemberSuspects(body, "node-1");
+    KJ_REQUIRE(parsed.has_value() && parsed->size() == 1);
+    KJ_REQUIRE((*parsed)[0].tenant == "acme" && (*parsed)[0].workerId == "acme/bad");
+    const auto rendered = (*parsed)[0].json();
+    KJ_REQUIRE(rendered.find("\"synced\":true") != std::string::npos);
+    KJ_REQUIRE(rendered.find("\"state\":\"suspected\"") != std::string::npos);
+    auto wrongSource = parseMemberSuspects(body, "node-2");
+    KJ_REQUIRE(wrongSource.has_value() && wrongSource->empty());
+  }
+
+  // MemberStateDirectory controlled-clock test:
+  //   - ETag caching (0 extra GETs when unchanged)
+  //   - Un-upgraded member without .summary -> reachable: false, summaryAgeMs: null, problem names missing summary
+  //   - Failed summary GET on changed ETag -> reachable: false while retaining last known fields + age
+  //   - Store outage: reachable stays true within TTL + grace while ages grow, then flips to false past TTL + grace
+  //     with problem naming since when the store could not be read and last known fields + summaryAgeMs retained
+  //   - Recovery: reachable flips back to true
+  MemberStateDirectory dir(/*ttlSeconds=*/15, /*graceMs=*/10000);  // liveness limit = 25,000 ms
+  std::map<std::string, std::string> store;
+  MemberRecord hb1{"node-1", "10.0.0.1:8934", "active", "inst-node-1", 1, 1'700'000'000'000, 1'700'000'008'000, 1, 0};
+  MemberRecord hb2{"node-2", "10.0.0.2:8934", "active", "inst-node-2", 1, 1'700'000'000'000, 1'700'000'008'000, 1, 0};
+  store[memberHeartbeatKey("node-1", 1)] = memberRecordJson(hb1);
+  store[memberHeartbeatKey("node-2", 1)] = memberRecordJson(hb2);
+  store[memberSummaryKey("node-1", 1)] = makeSummary("node-1", 1, 7, 4'000'000);
+  store[memberSuspectsKey("node-1", 1)] =
+      "{\"acme\":{\"workerId\":\"acme/bad\",\"sourceNodeId\":\"node-1\",\"processId\":\"p0\","
+      "\"generation\":1,\"invocationId\":\"inv-1\",\"count\":1,\"recognizedAtUnixMs\":1700000000000,"
+      "\"expiresAtUnixMs\":1700000120000,\"durationMs\":120000}}";
+
+  std::map<std::string, uint32_t> getCounts;
+  bool failSummaryGet = false;
+  auto fetch = [&](std::string key) -> kj::Promise<ObjectFetchResult> {
+    ++getCounts[key];
+    if (failSummaryGet && key == memberSummaryKey("node-1", 1)) {
+      return ObjectFetchResult{false, false, {}, "HTTP 503"};
+    }
+    auto found = store.find(key);
+    if (found == store.end()) return ObjectFetchResult{false, true, {}, "HTTP 404"};
+    return ObjectFetchResult{true, false, found->second, {}};
+  };
+
+  const uint64_t t0 = 1'700'000'010'000;  // 2023-11-14T22:13:30Z
+  auto makeListing = [&](uint64_t nowStore, uint64_t hb1Mod, uint64_t sum1Mod, std::string sum1Etag) {
+    ObjectListing listing;
+    listing.dateUnixMs = nowStore;
+    listing.objects = {
+      {memberHeartbeatKey("node-1", 1), hb1Mod, "\"hb1\"", 100, nowStore},
+      {memberSummaryKey("node-1", 1), sum1Mod, std::move(sum1Etag), 400, nowStore},
+      {memberSuspectsKey("node-1", 1), t0 - 5000, "\"sus1\"", 200, nowStore},
+      {memberHeartbeatKey("node-2", 1), hb1Mod, "\"hb2\"", 100, nowStore},  // no .summary (un-upgraded node)
+    };
+    return listing;
+  };
+
+  // Listing 1 at mono=10,000 ms: node-1 healthy, node-2 missing summary.
+  auto eval1 = dir.apply(makeListing(t0, t0 - 2000, t0 - 4000, "\"s1\""), 10'000.0, t0, fetch).wait(io.waitScope);
+  KJ_REQUIRE(eval1.size() == 2);
+  KJ_REQUIRE(eval1[0].member.id == "node-1" && eval1[0].reachable);
+  KJ_REQUIRE(eval1[0].heartbeatAgeMs == 2000 && eval1[0].summaryAgeMs == 4000);
+  KJ_REQUIRE(eval1[0].suspects.size() == 1);
+  KJ_REQUIRE(eval1[1].member.id == "node-2" && !eval1[1].reachable);
+  KJ_REQUIRE(!eval1[1].summaryAgeMs.has_value() && !eval1[1].summaryJson.has_value());
+  KJ_REQUIRE(eval1[1].problem.find("missing") != std::string::npos, eval1[1].problem.c_str());
+
+  // Render admin /v1/nodes and tenant /v1/status views for node-1 and node-2.
+  {
+    const auto adminDetail = renderNodeSummaryJson(eval1[0], true, false, t0);
+    KJ_REQUIRE(adminDetail.find("\"reachable\":true") != std::string::npos);
+    KJ_REQUIRE(adminDetail.find("\"summaryAgeMs\":4000") != std::string::npos);
+    KJ_REQUIRE(adminDetail.find("\"usage\":null") != std::string::npos);
+    KJ_REQUIRE(adminDetail.find("\"tenants\":null") != std::string::npos);
+    KJ_REQUIRE(adminDetail.find("\"appliedTenantsRevision\":\"7\"") != std::string::npos);
+    KJ_REQUIRE(adminDetail.find("\"acme/bad\"") != std::string::npos);
+    const auto tenantView = renderNodeSummaryJson(eval1[0], false, true, t0);
+    KJ_REQUIRE(tenantView.find("\"summaryAgeMs\":4000") != std::string::npos);
+    KJ_REQUIRE(tenantView.find("\"version\":{\"server\":\"0.6.4\"}") != std::string::npos);
+    KJ_REQUIRE(tenantView.find("\"address\"") == std::string::npos);
+    const auto missingDetail = renderNodeSummaryJson(eval1[1], true, false, t0);
+    KJ_REQUIRE(missingDetail.find("\"reachable\":false") != std::string::npos);
+    KJ_REQUIRE(missingDetail.find("\"summaryAgeMs\":null") != std::string::npos);
+    KJ_REQUIRE(missingDetail.find("missing") != std::string::npos);
+  }
+
+  // Listing 2 with unchanged ETag: 0 extra GETs for heartbeat, .summary, or .suspects.
+  const auto sumGetsBefore = getCounts[memberSummaryKey("node-1", 1)];
+  const auto susGetsBefore = getCounts[memberSuspectsKey("node-1", 1)];
+  const auto hbGetsBefore = getCounts[memberHeartbeatKey("node-1", 1)];
+  auto eval2 = dir.apply(makeListing(t0 + 5000, t0 + 3000, t0 - 4000, "\"s1\""), 15'000.0, t0 + 5000, fetch).wait(io.waitScope);
+  KJ_REQUIRE(getCounts[memberSummaryKey("node-1", 1)] == sumGetsBefore);
+  KJ_REQUIRE(getCounts[memberSuspectsKey("node-1", 1)] == susGetsBefore);
+  KJ_REQUIRE(getCounts[memberHeartbeatKey("node-1", 1)] == hbGetsBefore);
+  KJ_REQUIRE(eval2[0].reachable && eval2[0].heartbeatAgeMs == 2000 && eval2[0].summaryAgeMs == 9000);
+
+  // Store outage starting at mono=20,000 ms (5 s after listing 2):
+  // heartbeatAgeNow = 2,000 + 5,000 = 7,000 <= 25,000 -> reachable stays TRUE, ages grow!
+  const uint64_t outageStartUnix = t0 + 10'000;  // 2023-11-14T22:13:40Z
+  auto outageEarly = dir.noteListingFailure(20'000.0, outageStartUnix, "HTTP 503");
+  KJ_REQUIRE(outageEarly.has_value() && outageEarly->size() == 2);
+  KJ_REQUIRE((*outageEarly)[0].reachable);
+  KJ_REQUIRE((*outageEarly)[0].heartbeatAgeMs == 7000);
+  KJ_REQUIRE((*outageEarly)[0].summaryAgeMs == 14000);
+
+  // Store still unavailable at mono=40,000 ms (25 s after listing 2 -> heartbeatAgeNow = 27,000 > 25,000):
+  // reachable flips to FALSE, problem names since when the store could not be read, last known fields + age stay!
+  auto outageLate = dir.noteListingFailure(40'000.0, t0 + 30'000, "HTTP 503");
+  KJ_REQUIRE(outageLate.has_value() && outageLate->size() == 2);
+  KJ_REQUIRE(!(*outageLate)[0].reachable);
+  KJ_REQUIRE((*outageLate)[0].heartbeatAgeMs == 27000);
+  KJ_REQUIRE((*outageLate)[0].summaryAgeMs == 34000);
+  KJ_REQUIRE((*outageLate)[0].summaryJson.has_value());
+  KJ_REQUIRE((*outageLate)[0].problem.find("2023-11-14T22:13:40Z") != std::string::npos,
+      (*outageLate)[0].problem.c_str());
+  {
+    const auto rendered = renderNodeSummaryJson((*outageLate)[0], true, false, t0 + 30'000);
+    KJ_REQUIRE(rendered.find("\"reachable\":false") != std::string::npos);
+    KJ_REQUIRE(rendered.find("\"summaryAgeMs\":34000") != std::string::npos);
+    KJ_REQUIRE(rendered.find("\"lastHeartbeatAgeMs\":27000") != std::string::npos);
+    KJ_REQUIRE(rendered.find("2023-11-14T22:13:40Z") != std::string::npos);
+    KJ_REQUIRE(rendered.find("\"appliedTenantsRevision\":\"7\"") != std::string::npos);
+    KJ_REQUIRE(rendered.find("\"processes\":[") != std::string::npos);
+    KJ_REQUIRE(rendered.find("\"usage\":null") != std::string::npos);
+    const auto tenantRendered = renderNodeSummaryJson((*outageLate)[0], false, true, t0 + 30'000);
+    KJ_REQUIRE(tenantRendered.find("\"reachable\":false") != std::string::npos);
+    KJ_REQUIRE(tenantRendered.find("\"summaryAgeMs\":34000") != std::string::npos);
+    KJ_REQUIRE(tenantRendered.find("\"appliedTenantsRevision\":\"7\"") != std::string::npos);
+  }
+
+  // Listing recovers, ETag changed, but GET fails -> reachable: false with read error, prior fields + advancing age kept.
+  failSummaryGet = true;
+  auto failedGet = dir.apply(makeListing(t0 + 40'000, t0 + 39'000, t0 + 39'000, "\"s2\""), 50'000.0, t0 + 40'000, fetch)
+      .wait(io.waitScope);
+  KJ_REQUIRE(!failedGet[0].reachable);
+  KJ_REQUIRE(failedGet[0].summaryJson.has_value());
+  KJ_REQUIRE(failedGet[0].summaryAgeMs == 44000);  // prior summary age keeps advancing
+  KJ_REQUIRE(failedGet[0].problem.find("could not be read") != std::string::npos, failedGet[0].problem.c_str());
+
+  // Next listing with GET working -> new revision 9 loaded, reachable flips back to true!
+  failSummaryGet = false;
+  store[memberSummaryKey("node-1", 1)] = makeSummary("node-1", 1, 9, 5'000'000);
+  auto recovered = dir.apply(makeListing(t0 + 45'000, t0 + 44'000, t0 + 44'000, "\"s2\""), 55'000.0, t0 + 45'000, fetch)
+      .wait(io.waitScope);
+  KJ_REQUIRE(recovered[0].reachable && recovered[0].summaryAgeMs == 1000 && recovered[0].problem.empty());
+  const auto recoveredJson = renderNodeSummaryJson(recovered[0], false, false, t0 + 45'000);
+  KJ_REQUIRE(recoveredJson.find("\"appliedTenantsRevision\":\"9\"") != std::string::npos);
+}
+
+void summaryPublisher() {
+  auto io = kj::setupAsyncIo();
+  double monoNow = 1000.0;
+  uint64_t unixNow = 1'700'000'000'000;
+  bool live = true;
+  std::string epoch = "1";
+  uint64_t appliedRev = 1;
+  uint64_t rssBytes = 1000;
+  bool draining = false;
+  std::string procState = "starting";
+
+  std::string storedBody;
+  std::vector<std::string> writeLog;
+  uint32_t inFlightCount = 0, maxConcurrent = 0;
+  bool failNextWrite = false;
+  bool holdNextWrite = false;
+  kj::Own<kj::PromiseFulfiller<void>> releaseWrite;
+
+  auto fingerprint = [&]() {
+    return std::to_string(appliedRev) + "|" + (draining ? "1" : "0") + "|" + procState;
+  };
+  NodeSummaryPublisherConfig cfg;
+  cfg.refreshIntervalMs = 30'000;
+  cfg.checkIntervalMs = 50;
+  cfg.retryBaseMs = 250;
+  cfg.retryMaxMs = 2000;
+  cfg.unknownOutcomeRewriteMs = 1500;
+
+  NodeSummaryPublisher publisher(io.provider->getTimer(), {
+      [&]() { return monoNow; },
+      [&]() { return unixNow; },
+      [&]() { return live; },
+      [&]() { return epoch; },
+      fingerprint,
+      [&]() -> kj::Promise<BuiltNodeSummary> {
+        const auto fp = fingerprint();
+        const auto body = "{\"rev\":" + std::to_string(appliedRev) + ",\"rss\":" + std::to_string(rssBytes) +
+            ",\"state\":\"" + procState + "\",\"epoch\":\"" + epoch + "\"}";
+        return BuiltNodeSummary{fp, body};
+      },
+      [&](std::string body) -> kj::Promise<void> {
+        ++inFlightCount;
+        maxConcurrent = std::max(maxConcurrent, inFlightCount);
+        KJ_DEFER(--inFlightCount);
+        if (holdNextWrite) {
+          holdNextWrite = false;
+          auto paf = kj::newPromiseAndFulfiller<void>();
+          releaseWrite = kj::mv(paf.fulfiller);
+          co_await kj::mv(paf.promise);
+        }
+        if (failNextWrite) {
+          failNextWrite = false;
+          KJ_FAIL_REQUIRE("simulated unknown write outcome (timeout)");
+        }
+        storedBody = body;
+        writeLog.push_back(std::move(body));
+      },
+  }, cfg);
+
+  // 1. Very first write of epoch 1 fails with unknown outcome -> must retry and schedule confirmation rewrite.
+  failNextWrite = true;
+  KJ_REQUIRE(!publisher.pollOnce().wait(io.waitScope));
+  KJ_REQUIRE(publisher.writesCount() == 0 && publisher.writeFailuresCount() == 1);
+  KJ_REQUIRE(publisher.hasUnknownOutcomePending());
+  // Within retry backoff (250 ms) with unchanged fingerprint -> no spin write.
+  monoNow += 100.0;
+  KJ_REQUIRE(!publisher.pollOnce().wait(io.waitScope));
+  // Past retry backoff -> succeeds!
+  monoNow += 200.0;
+  KJ_REQUIRE(publisher.pollOnce().wait(io.waitScope));
+  KJ_REQUIRE(publisher.writesCount() == 1 && publisher.hasUnknownOutcomePending());
+  // Simulate the first timed-out write arriving late and overwriting storedBody with stale data.
+  storedBody = "{\"rev\":0,\"stale\":true}";
+  monoNow += 1000.0;  // before 1500 ms confirmation delay
+  KJ_REQUIRE(!publisher.pollOnce().wait(io.waitScope));
+  monoNow += 600.0;  // past 1500 ms confirmation delay -> automatic confirmation rewrite puts fresh body back!
+  KJ_REQUIRE(publisher.pollOnce().wait(io.waitScope));
+  KJ_REQUIRE(publisher.writesCount() == 2 && publisher.unknownOutcomeConfirmationsCount() == 1);
+  KJ_REQUIRE(!publisher.hasUnknownOutcomePending());
+  KJ_REQUIRE(storedBody.find("\"rev\":1") != std::string::npos);
+
+  // 2. Idle cluster: moving residentBytes alone does NOT trigger writes for < 30 s.
+  rssBytes = 2000;
+  for (int i = 0; i < 5; ++i) {
+    monoNow += 5000.0;  // +25 s total
+    KJ_REQUIRE(!publisher.pollOnce().wait(io.waitScope));
+  }
+  KJ_REQUIRE(publisher.writesCount() == 2);
+  // At 30 s -> periodic refresh writes once with the updated rssBytes.
+  monoNow += 5000.0;
+  KJ_REQUIRE(publisher.pollOnce().wait(io.waitScope));
+  KJ_REQUIRE(publisher.writesCount() == 3);
+  KJ_REQUIRE(storedBody.find("\"rss\":2000") != std::string::npos);
+
+  // 3. Structural change (applied revision) writes immediately, and rapid changes during an in-flight write
+  //    coalesce into one subsequent write with strictly one write in flight at a time.
+  monoNow += 100.0;
+  appliedRev = 5;
+  holdNextWrite = true;
+  auto loop = publisher.run();
+  // Pump event loop until the held write is in flight.
+  auto& timer = io.provider->getTimer();
+  while (!releaseWrite) timer.afterDelay(5 * kj::MILLISECONDS).wait(io.waitScope);
+  KJ_REQUIRE(inFlightCount == 1);
+  // While rev 5 write is in flight, rev 6, rev 7, and process state "ready" all arrive and call notify().
+  appliedRev = 6;
+  publisher.notify();
+  appliedRev = 7;
+  procState = "ready";
+  publisher.notify();
+  timer.afterDelay(20 * kj::MILLISECONDS).wait(io.waitScope);
+  KJ_REQUIRE(maxConcurrent == 1, maxConcurrent);  // never two writes in flight!
+  // Release held rev 5 write -> coalesced single follow-up write sends rev 7 + "ready" (never writes rev 6!).
+  releaseWrite->fulfill();
+  releaseWrite = nullptr;
+  while (publisher.writesCount() < 5) timer.afterDelay(5 * kj::MILLISECONDS).wait(io.waitScope);
+  KJ_REQUIRE(maxConcurrent == 1, maxConcurrent);
+  KJ_REQUIRE(publisher.writesCount() == 5, publisher.writesCount());
+  KJ_REQUIRE(storedBody.find("\"rev\":7") != std::string::npos && storedBody.find("\"state\":\"ready\"") != std::string::npos);
+  for (const auto& entry : writeLog) KJ_REQUIRE(entry.find("\"rev\":6") == std::string::npos, entry.c_str());
+
+  // 4. Unknown outcome on rev 8 followed by rev 9 arriving immediately -> rev 9 bypasses backoff, succeeds,
+  //    and triggers confirmation rewrite after 1500 ms so a late rev 8 cannot leave rev 8 stuck for 30 s.
+  monoNow += 100.0;
+  failNextWrite = true;
+  appliedRev = 8;
+  publisher.notify();
+  while (publisher.writeFailuresCount() < 2) timer.afterDelay(5 * kj::MILLISECONDS).wait(io.waitScope);
+  KJ_REQUIRE(publisher.hasUnknownOutcomePending());
+  // New revision 9 arrives right away (within backoff): writes immediately without waiting for backoff!
+  appliedRev = 9;
+  publisher.notify();
+  while (publisher.writesCount() < 6) timer.afterDelay(5 * kj::MILLISECONDS).wait(io.waitScope);
+  KJ_REQUIRE(storedBody.find("\"rev\":9") != std::string::npos);
+  KJ_REQUIRE(publisher.hasUnknownOutcomePending());
+  // Late arrival of timed-out rev 8 overwrites store -> first confirmation write fails, must retry after backoff
+  // (NOT wait 30 s) and then confirm rev 9 cleanly!
+  storedBody = "{\"rev\":8}";
+  failNextWrite = true;
+  monoNow += 1600.0;
+  publisher.notify();
+  while (publisher.writeFailuresCount() < 3) timer.afterDelay(5 * kj::MILLISECONDS).wait(io.waitScope);
+  KJ_REQUIRE(publisher.hasUnknownOutcomePending());
+  monoNow += 300.0;  // past 250 ms retry backoff (far below 30 s refresh)
+  publisher.notify();
+  while (publisher.writesCount() < 7) timer.afterDelay(5 * kj::MILLISECONDS).wait(io.waitScope);
+  KJ_REQUIRE(storedBody.find("\"rev\":9") != std::string::npos);
+  KJ_REQUIRE(publisher.hasUnknownOutcomePending());
+  monoNow += 1600.0;  // confirmation rewrite after the recovered write
+  publisher.notify();
+  while (publisher.writesCount() < 8) timer.afterDelay(5 * kj::MILLISECONDS).wait(io.waitScope);
+  KJ_REQUIRE(!publisher.hasUnknownOutcomePending());
+  KJ_REQUIRE(publisher.unknownOutcomeConfirmationsCount() == 2);
+  KJ_REQUIRE(storedBody.find("\"rev\":9") != std::string::npos);
+
+  // 5. Epoch change writes immediately to the new epoch; non-live suppresses writes.
+  live = false;
+  appliedRev = 10;
+  publisher.notify();
+  timer.afterDelay(80 * kj::MILLISECONDS).wait(io.waitScope);
+  KJ_REQUIRE(publisher.writesCount() == 8);
+  live = true;
+  epoch = "2";
+  publisher.notify();
+  while (publisher.writesCount() < 9) timer.afterDelay(5 * kj::MILLISECONDS).wait(io.waitScope);
+  KJ_REQUIRE(publisher.lastWrittenEpoch() == "2");
+  KJ_REQUIRE(storedBody.find("\"epoch\":\"2\"") != std::string::npos && storedBody.find("\"rev\":10") != std::string::npos);
+}
+
 }  // namespace
 }  // namespace coworkerd
 
@@ -1229,6 +1598,8 @@ int main(int argc, char** argv) {
     else if (label == "heartbeat") heartbeat();
     else if (label == "extra-answer") extraAnswer();
     else if (label == "control-plane-addresses") controlPlaneAddresses();
+    else if (label == "node-summary") nodeSummary();
+    else if (label == "summary-publisher") summaryPublisher();
     else KJ_FAIL_REQUIRE("unknown object store test case", argv[1]);
   } catch (const kj::Exception& error) {
     std::cerr << error.getDescription().cStr() << '\n';

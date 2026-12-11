@@ -1,5 +1,7 @@
 #include "object-state.h"
 #include "json.h"
+#include "log-cleaning.h"
+#include "tenancy.h"
 #include "tenant-manifest.h"
 #include "support.h"
 
@@ -11,6 +13,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cctype>
 #include <ctime>
 #include <set>
@@ -158,6 +161,7 @@ std::string memberRegistrationKey(const std::string& nodeId, uint64_t epoch) {
 std::string memberHeartbeatKey(const std::string& nodeId, uint64_t epoch) { return memberPrefix(nodeId) + padded(epoch); }
 std::string memberDrainKey(const std::string& nodeId, uint64_t epoch) { return memberHeartbeatKey(nodeId, epoch) + ".draining"; }
 std::string memberSuspectsKey(const std::string& nodeId, uint64_t epoch) { return memberHeartbeatKey(nodeId, epoch) + ".suspects"; }
+std::string memberSummaryKey(const std::string& nodeId, uint64_t epoch) { return memberHeartbeatKey(nodeId, epoch) + ".summary"; }
 std::string memberProbePrefix(const std::string& nodeId) { return memberPrefix(nodeId) + "probe/"; }
 std::string controlPlaneRegistrationKey(const std::string& id) { return std::string(CONTROL_PLANE_KEY_PREFIX) + id; }
 
@@ -182,11 +186,12 @@ std::map<std::string, ListedNode> readMemberListing(const ObjectListing& listing
     const std::string id(rooted ? key.substr(root.size(), slash - root.size()) : std::string_view());
     const auto rest = rooted ? key.substr(slash + 1) : std::string_view();
     std::optional<uint64_t> epoch;
-    enum { REGISTRATION, HEARTBEAT, DRAINING, SUSPECTS, NONE } kind = NONE;
+    enum { REGISTRATION, HEARTBEAT, DRAINING, SUSPECTS, SUMMARY, NONE } kind = NONE;
     if (rooted && safeName(id) && id != "." && id != "..") {
       if (rest.starts_with("epochs/")) { epoch = epochSegment(rest.substr(7)); kind = REGISTRATION; }
       else if (rest.ends_with(".draining")) { epoch = epochSegment(rest.substr(0, rest.size() - 9)); kind = DRAINING; }
       else if (rest.ends_with(".suspects")) { epoch = epochSegment(rest.substr(0, rest.size() - 9)); kind = SUSPECTS; }
+      else if (rest.ends_with(".summary")) { epoch = epochSegment(rest.substr(0, rest.size() - 8)); kind = SUMMARY; }
       else if (rest.starts_with("probe/")) { if (ignored) ++*ignored; continue; }
       else { epoch = epochSegment(rest); kind = HEARTBEAT; }
     }
@@ -201,7 +206,16 @@ std::map<std::string, ListedNode> readMemberListing(const ObjectListing& listing
       listed.heartbeatUnixMs = object.lastModifiedUnixMs;
       listed.pageDateUnixMs = object.pageDateUnixMs;
     } else if (kind == DRAINING) { listed.draining = true; listed.drainKeyUnixMs = object.lastModifiedUnixMs; }
-    else { listed.suspects = true; listed.suspectsUnixMs = object.lastModifiedUnixMs; listed.suspectsEtag = object.etag; }
+    else if (kind == SUSPECTS) {
+      listed.suspects = true;
+      listed.suspectsUnixMs = object.lastModifiedUnixMs;
+      listed.suspectsEtag = object.etag;
+    } else {
+      listed.summary = true;
+      listed.summaryUnixMs = object.lastModifiedUnixMs;
+      listed.summaryPageDateUnixMs = object.pageDateUnixMs;
+      listed.summaryEtag = object.etag;
+    }
   }
   return nodes;
 }
@@ -299,9 +313,10 @@ std::optional<MemberRecord> parseMemberRecord(const std::string& bytes, std::str
 kj::Promise<std::vector<StoreMember>> readStoreMembers(ObjectStore& store, uint32_t ttlSeconds, uint32_t graceMs,
     StoreMemberCache* cache) {
   auto listing = co_await store.list(MEMBERS_PREFIX);
+  auto nodes = readMemberListing(listing);
   std::vector<StoreMember> members;
   std::set<std::pair<std::string, uint64_t>> seen;
-  for (const auto& live : liveMembers(readMemberListing(listing), ttlSeconds, graceMs)) {
+  for (const auto& live : liveMembers(nodes, ttlSeconds, graceMs)) {
     const std::pair<std::string, uint64_t> name{live.id, live.epoch};
     seen.insert(name);
     std::optional<MemberRecord> record;
@@ -314,11 +329,617 @@ kj::Promise<std::vector<StoreMember>> readStoreMembers(ObjectStore& store, uint3
       if (!record) continue;
       if (cache) (*cache)[name] = *record;
     }
-    members.push_back({live.id, record->address, live.draining ? "draining" : "active", live.epoch, record->startedAtUnixMs,
-        live.heartbeatUnixMs, live.ageMs});
+    const auto& listedEpoch = nodes.at(live.id).epochs.at(live.epoch);
+    StoreMember entry{live.id, record->address, live.draining ? "draining" : "active", live.epoch, record->startedAtUnixMs,
+        live.heartbeatUnixMs, live.ageMs};
+    if (listedEpoch.summary) {
+      entry.hasSummary = true;
+      entry.summaryUnixMs = listedEpoch.summaryUnixMs;
+      const uint64_t date = listedEpoch.summaryPageDateUnixMs ? listedEpoch.summaryPageDateUnixMs : listedEpoch.pageDateUnixMs;
+      const int64_t rawAge = date > 0
+          ? static_cast<int64_t>(date) - static_cast<int64_t>(listedEpoch.summaryUnixMs) : 0;
+      entry.summaryAgeMs = std::max<int64_t>(0, rawAge);
+      entry.summaryEtag = listedEpoch.summaryEtag;
+    }
+    if (listedEpoch.suspects) {
+      entry.hasSuspects = true;
+      entry.suspectsEtag = listedEpoch.suspectsEtag;
+    }
+    members.push_back(std::move(entry));
   }
   if (cache) std::erase_if(*cache, [&](const auto& entry) { return !seen.contains(entry.first); });
   co_return members;
+}
+
+namespace {
+
+std::string formatIsoUtc(uint64_t unixMs) {
+  const auto seconds = static_cast<time_t>(unixMs / 1000);
+  std::tm utc{};
+  gmtime_r(&seconds, &utc);
+  char buf[32] = {};
+  std::strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%SZ", &utc);
+  return buf;
+}
+
+std::string pickJsonFields(capnp::JsonValue::Reader object, std::initializer_list<const char*> names,
+    bool includeNull = false) {
+  std::string picked = "{";
+  if (object.isObject()) {
+    for (auto name : names) {
+      auto value = json::field(object, name);
+      if (value.isNull() && !includeNull) continue;
+      picked += std::string(picked.size() > 1 ? "," : "") + "\"" + name + "\":" +
+          capnp::JsonCodec().encodeRaw(value).cStr();
+    }
+  }
+  return picked + "}";
+}
+
+uint64_t readSafeInteger(capnp::JsonValue::Reader value, const char* name) {
+  auto field = json::field(value, name);
+  KJ_REQUIRE(field.isNumber() && std::isfinite(field.getNumber()) && field.getNumber() >= 0 &&
+      field.getNumber() <= 9007199254740991.0 && std::floor(field.getNumber()) == field.getNumber(),
+      "invalid integer field", name);
+  return static_cast<uint64_t>(field.getNumber());
+}
+
+}  // namespace
+
+bool validateNodeSummaryJson(const std::string& bytes, const std::string& expectedNodeId, uint64_t expectedEpoch,
+    std::string* error) {
+  try {
+    KJ_REQUIRE(bytes.size() <= NODE_SUMMARY_MAX_BYTES, "node summary exceeds size limit");
+    capnp::MallocMessageBuilder message;
+    auto json = message.initRoot<capnp::JsonValue>();
+    capnp::JsonCodec().decodeRaw(kj::arrayPtr(bytes.data(), bytes.size()), json);
+    auto reader = json.asReader();
+    KJ_REQUIRE(reader.isObject(), "node summary is not a JSON object");
+    const auto nodeId = json::text(reader, "nodeId");
+    const auto epoch = json::text(reader, "epoch");
+    const auto instance = json::text(reader, "instance");
+    KJ_REQUIRE(nodeId == expectedNodeId, "node summary nodeId mismatch");
+    KJ_REQUIRE(epoch == std::to_string(expectedEpoch), "node summary epoch mismatch");
+    KJ_REQUIRE(!instance.empty() && instance.size() <= 128, "node summary missing instance");
+    KJ_REQUIRE(json::field(reader, "version").isObject(), "node summary missing version");
+    KJ_REQUIRE(json::field(reader, "storage").isObject(), "node summary missing storage");
+    KJ_REQUIRE(json::field(reader, "server").isObject(), "node summary missing server");
+    KJ_REQUIRE(json::field(reader, "drain").isObject(), "node summary missing drain");
+    KJ_REQUIRE(json::field(reader, "deployment").isObject(), "node summary missing deployment");
+    auto processes = json::field(reader, "processes");
+    KJ_REQUIRE(processes.isArray() && processes.getArray().size() <= NODE_SUMMARY_MAX_PROCESSES,
+        "node summary missing or oversized processes array");
+    for (auto entry : processes.getArray()) KJ_REQUIRE(entry.isObject(), "node summary process entry is not an object");
+    return true;
+  } catch (const kj::Exception& exception) {
+    if (error) *error = cleanReason(exception.getDescription().cStr());
+    return false;
+  }
+}
+
+std::string MemberSuspectEntry::json() const {
+  return "{\"tenant\":" + json::quote(tenant) + ",\"workerId\":" + json::quote(workerId) +
+      ",\"sourceNodeId\":" + json::quote(sourceNodeId) + ",\"processId\":" + json::quote(processId) +
+      ",\"generation\":" + std::to_string(generation) + ",\"invocationId\":" + json::quote(invocationId) +
+      ",\"count\":" + std::to_string(count) + ",\"recognizedAtUnixMs\":" + std::to_string(recognizedAtUnixMs) +
+      ",\"expiresAtUnixMs\":" + std::to_string(expiresAtUnixMs) + ",\"durationMs\":" + std::to_string(durationMs) +
+      ",\"synced\":true,\"state\":\"suspected\"}";
+}
+
+std::optional<std::vector<MemberSuspectEntry>> parseMemberSuspects(const std::string& bytes,
+    const std::string& expectedNodeId, std::string* error) {
+  try {
+    KJ_REQUIRE(bytes.size() <= NODE_SUMMARY_MAX_BYTES, "suspects object exceeds size limit");
+    capnp::MallocMessageBuilder message;
+    auto value = message.initRoot<capnp::JsonValue>();
+    capnp::JsonCodec().decodeRaw(kj::arrayPtr(bytes.data(), bytes.size()), value);
+    KJ_REQUIRE(value.isObject(), "suspects object is not a JSON object");
+    std::vector<MemberSuspectEntry> entries;
+    for (auto field : value.asReader().getObject()) {
+      const std::string tenant(field.getName().cStr());
+      auto item = field.getValue();
+      if (!item.isObject()) continue;
+      try {
+        MemberSuspectEntry entry{
+            tenant,
+            json::text(item, "workerId"),
+            json::text(item, "sourceNodeId"),
+            json::text(item, "processId"),
+            json::text(item, "invocationId"),
+            readSafeInteger(item, "generation"),
+            readSafeInteger(item, "count"),
+            readSafeInteger(item, "recognizedAtUnixMs"),
+            readSafeInteger(item, "expiresAtUnixMs"),
+            readSafeInteger(item, "durationMs"),
+        };
+        KJ_REQUIRE(tenantName(entry.tenant) && tenantOf(entry.workerId) == entry.tenant &&
+            entry.sourceNodeId == expectedNodeId && !entry.invocationId.empty() &&
+            entry.count > 0 && entry.durationMs > 0 &&
+            entry.expiresAtUnixMs == entry.recognizedAtUnixMs + entry.durationMs,
+            "invalid suspect record");
+        entries.push_back(std::move(entry));
+      } catch (const kj::Exception&) {
+        continue;
+      }
+    }
+    return entries;
+  } catch (const kj::Exception& exception) {
+    if (error) *error = cleanReason(exception.getDescription().cStr());
+    return std::nullopt;
+  }
+}
+
+std::string renderNodeSummaryJson(const EvaluatedMember& evaluated, bool detail, bool tenantView, uint64_t nowUnixMs) {
+  const auto& member = evaluated.member;
+  std::string out = "{\"nodeId\":" + json::quote(member.id) +
+      ",\"state\":" + json::quote(member.state) +
+      ",\"reachable\":" + (evaluated.reachable ? "true" : "false");
+  if (!tenantView) {
+    out += ",\"address\":" + json::quote(member.address) +
+        ",\"epoch\":" + json::quote(std::to_string(member.epoch)) +
+        ",\"startedAtUnixMs\":" + std::to_string(member.startedAtUnixMs) +
+        ",\"backend\":\"objectStore\",\"lastHeartbeatAgeMs\":" + std::to_string(evaluated.heartbeatAgeMs);
+  }
+  out += ",\"summaryAgeMs\":" +
+      (evaluated.summaryAgeMs ? std::to_string(*evaluated.summaryAgeMs) : std::string("null"));
+  if (!evaluated.reachable && !tenantView && !evaluated.problem.empty()) {
+    out += ",\"problem\":" + json::quote(evaluated.problem);
+  }
+  if (!evaluated.summaryJson) return out + "}";
+  try {
+    capnp::MallocMessageBuilder message;
+    auto json = message.initRoot<capnp::JsonValue>();
+    capnp::JsonCodec().decodeRaw(kj::arrayPtr(evaluated.summaryJson->data(), evaluated.summaryJson->size()), json);
+    auto reader = json.asReader();
+    auto version = json::field(reader, "version");
+    out += ",\"version\":" + (tenantView
+        ? pickJsonFields(version, {"server"})
+        : pickJsonFields(version, {"server", "source", "workerdCommit", "workerdUpstream", "patchSeriesSha256"}, true));
+    out += ",\"storage\":" + pickJsonFields(json::field(reader, "storage"), {"appliedTenantsRevision"});
+    if (tenantView) return out + "}";
+    out += ",\"server\":" + pickJsonFields(json::field(reader, "server"), {"binarySha256", "pid", "startedAtUnixMs"});
+    out += ",\"drain\":" + pickJsonFields(json::field(reader, "drain"), {"draining", "phase"});
+    out += ",\"deployment\":" + pickJsonFields(json::field(reader, "deployment"), {"revision", "generation", "workerCount",
+        "validWorkerCount", "invalidWorkerCount", "routeCount", "effectiveRouteCount", "watchConnected"});
+    out += ",\"processes\":[";
+    auto processes = json::field(reader, "processes");
+    if (processes.isArray()) {
+      size_t index = 0;
+      for (auto entry : processes.getArray()) {
+        out += std::string(index++ ? "," : "") + pickJsonFields(entry, {"processId", "processClass", "generation", "pid",
+            "state", "residentBytes", "inFlight", "restartCount", "rotationCount", "spawnedAtUnixMs", "binarySha256"});
+      }
+    }
+    out += "]";
+    if (detail) {
+      out += ",\"configuration\":" + pickJsonFields(json::field(reader, "configuration"),
+          {"count", "quarantineProcesses", "cpuLimitMs", "memoryLimitMiB"});
+      out += ",\"sandbox\":" + pickJsonFields(json::field(reader, "sandbox"), {"mode", "active", "reason"});
+      out += ",\"rotation\":" + pickJsonFields(json::field(reader, "rotation"),
+          {"maxAgeMs", "maxRequests", "residentBytes", "pending", "completed"});
+      out += ",\"suspects\":[";
+      size_t suspectIndex = 0;
+      for (const auto& entry : evaluated.suspects) {
+        if (nowUnixMs > 0 && entry.expiresAtUnixMs <= nowUnixMs) continue;
+        out += std::string(suspectIndex++ ? "," : "") + entry.json();
+      }
+      out += "],\"usage\":null,\"tenants\":null";
+    }
+  } catch (const kj::Exception& error) {
+    if (!tenantView && evaluated.problem.empty()) {
+      out += ",\"problem\":" + json::quote(cleanReason(error.getDescription().cStr()));
+    }
+  }
+  return out + "}";
+}
+
+namespace {
+struct MemberFetch {
+  LiveMember live;
+  ListedEpoch listedEpoch;
+  std::optional<MemberRecord> record;
+  bool fetchedRecord = false;
+  bool fetchedSummary = false;
+  ObjectFetchResult summaryResult;
+  bool fetchedSuspects = false;
+  ObjectFetchResult suspectsResult;
+};
+
+kj::Promise<MemberFetch> fetchMemberObjects(LiveMember item, ListedEpoch listedEpoch,
+    std::optional<MemberRecord> cachedRecord, bool needSummary, bool needSuspects,
+    std::function<kj::Promise<ObjectFetchResult>(std::string)> fetch) {
+  MemberFetch out{std::move(item), std::move(listedEpoch), std::move(cachedRecord)};
+  if (!out.record) {
+    out.fetchedRecord = true;
+    auto response = co_await fetch(memberHeartbeatKey(out.live.id, out.live.epoch));
+    if (response.ok) {
+      auto parsed = parseMemberRecord(response.bytes);
+      if (parsed && parsed->nodeId == out.live.id && parsed->epoch == out.live.epoch &&
+          !parsed->address.empty() && parsed->address.find(':') != std::string::npos &&
+          parsed->address.find("://") == std::string::npos) {
+        out.record = std::move(parsed);
+      }
+    }
+  }
+  if (!out.record) co_return out;
+  if (needSummary) {
+    out.fetchedSummary = true;
+    out.summaryResult = co_await fetch(memberSummaryKey(out.live.id, out.live.epoch));
+  }
+  if (needSuspects) {
+    out.fetchedSuspects = true;
+    out.suspectsResult = co_await fetch(memberSuspectsKey(out.live.id, out.live.epoch));
+  }
+  co_return out;
+}
+
+kj::Promise<ObjectFetchResult> fetchStoreObject(ObjectStore& store, std::string key) {
+  ObjectFetchResult result;
+  try {
+    auto response = co_await store.get(std::move(key));
+    result.ok = response.status == 200;
+    result.notFound = response.status == 404;
+    if (result.ok) result.bytes = std::move(response.bytes);
+    else if (!result.notFound) result.error = "HTTP " + std::to_string(response.status);
+  } catch (const kj::Exception& error) {
+    result.error = cleanReason(error.getDescription().cStr());
+  }
+  co_return result;
+}
+}  // namespace
+
+kj::Promise<std::vector<EvaluatedMember>> MemberStateDirectory::apply(const ObjectListing& listing, double nowMonotonicMs,
+    uint64_t nowUnixMs, std::function<kj::Promise<ObjectFetchResult>(std::string key)> fetch,
+    std::function<bool(const std::string& nodeId)> filter) {
+  auto nodes = readMemberListing(listing);
+  auto live = liveMembers(nodes, ttlSeconds, graceMs);
+  kj::Vector<kj::Promise<MemberFetch>> pending;
+  for (const auto& item : live) {
+    if (filter && !filter(item.id)) continue;
+    const auto& listedEpoch = nodes.at(item.id).epochs.at(item.epoch);
+    const std::pair<std::string, uint64_t> key{item.id, item.epoch};
+    std::optional<MemberRecord> cachedRecord;
+    if (auto found = memberRecords.find(key); found != memberRecords.end()) cachedRecord = found->second;
+    bool needSummary = false;
+    if (listedEpoch.summary) {
+      auto found = summaryCache.find(key);
+      needSummary = (found == summaryCache.end() || listedEpoch.summaryEtag.empty() ||
+          found->second.etag != listedEpoch.summaryEtag);
+    }
+    bool needSuspects = false;
+    if (listedEpoch.suspects) {
+      auto found = suspectsCache.find(key);
+      needSuspects = (found == suspectsCache.end() || listedEpoch.suspectsEtag.empty() ||
+          found->second.etag != listedEpoch.suspectsEtag);
+    }
+    pending.add(fetchMemberObjects(item, listedEpoch, std::move(cachedRecord), needSummary, needSuspects, fetch));
+  }
+  auto results = co_await kj::joinPromises(pending.releaseAsArray());
+
+  storeUnavailableSinceUnixMs.reset();
+  lastStoreError.clear();
+  std::set<std::pair<std::string, uint64_t>> seen;
+  std::vector<TrackedMember> next;
+  for (auto& fetched : results) {
+    if (!fetched.record) continue;
+    const std::pair<std::string, uint64_t> key{fetched.live.id, fetched.live.epoch};
+    seen.insert(key);
+    if (fetched.fetchedRecord) memberRecords[key] = *fetched.record;
+
+    TrackedMember tracked;
+    tracked.listedAtMonotonicMs = nowMonotonicMs;
+    tracked.member = StoreMember{fetched.live.id, fetched.record->address,
+        fetched.live.draining ? "draining" : "active", fetched.live.epoch, fetched.record->startedAtUnixMs,
+        fetched.live.heartbeatUnixMs, fetched.live.ageMs};
+
+    const auto& listed = fetched.listedEpoch;
+    if (!listed.summary) {
+      summaryCache.erase(key);
+      tracked.summaryCurrent = false;
+      tracked.summaryProblem = "node summary is missing (" + memberSummaryKey(fetched.live.id, fetched.live.epoch) + ")";
+    } else {
+      const uint64_t date = listed.summaryPageDateUnixMs ? listed.summaryPageDateUnixMs : listed.pageDateUnixMs;
+      const int64_t rawAge = date > 0 ? static_cast<int64_t>(date) - static_cast<int64_t>(listed.summaryUnixMs) : 0;
+      const uint64_t ageMs = static_cast<uint64_t>(std::max<int64_t>(0, rawAge));
+      tracked.member.hasSummary = true;
+      tracked.member.summaryUnixMs = listed.summaryUnixMs;
+      tracked.member.summaryAgeMs = static_cast<int64_t>(ageMs);
+      tracked.member.summaryEtag = listed.summaryEtag;
+
+      if (!fetched.fetchedSummary) {
+        auto& cached = summaryCache.at(key);
+        cached.summaryUnixMs = listed.summaryUnixMs;
+        cached.ageAtListMs = ageMs;
+        cached.listedAtMonotonicMs = nowMonotonicMs;
+        tracked.summary = cached;
+        tracked.summaryCurrent = true;
+      } else {
+        ++summaryReads;
+        if (fetched.summaryResult.ok) {
+          std::string parseError;
+          if (validateNodeSummaryJson(fetched.summaryResult.bytes, fetched.live.id, fetched.live.epoch, &parseError)) {
+            CachedSummary cached{listed.summaryEtag, std::move(fetched.summaryResult.bytes),
+                listed.summaryUnixMs, ageMs, nowMonotonicMs};
+            summaryCache[key] = cached;
+            tracked.summary = std::move(cached);
+            tracked.summaryCurrent = true;
+          } else {
+            ++summaryReadFailures;
+            tracked.summaryCurrent = false;
+            tracked.summaryProblem = "node summary is malformed: " + parseError;
+            if (auto prior = summaryCache.find(key); prior != summaryCache.end()) tracked.summary = prior->second;
+          }
+        } else if (fetched.summaryResult.notFound) {
+          summaryCache.erase(key);
+          tracked.member.hasSummary = false;
+          tracked.member.summaryAgeMs = -1;
+          tracked.summaryCurrent = false;
+          tracked.summaryProblem = "node summary is missing (" + memberSummaryKey(fetched.live.id, fetched.live.epoch) + ")";
+        } else {
+          ++summaryReadFailures;
+          tracked.summaryCurrent = false;
+          tracked.summaryProblem = "node summary could not be read: " +
+              (fetched.summaryResult.error.empty() ? std::string("unknown error") : fetched.summaryResult.error);
+          if (auto prior = summaryCache.find(key); prior != summaryCache.end()) tracked.summary = prior->second;
+        }
+      }
+    }
+
+    if (!listed.suspects) {
+      suspectsCache.erase(key);
+    } else {
+      tracked.member.hasSuspects = true;
+      tracked.member.suspectsEtag = listed.suspectsEtag;
+      if (!fetched.fetchedSuspects) {
+        tracked.suspects = suspectsCache.at(key).entries;
+      } else {
+        ++suspectsReads;
+        if (fetched.suspectsResult.ok) {
+          if (auto parsed = parseMemberSuspects(fetched.suspectsResult.bytes, fetched.live.id)) {
+            suspectsCache[key] = {listed.suspectsEtag, *parsed};
+            tracked.suspects = std::move(*parsed);
+          } else if (auto prior = suspectsCache.find(key); prior != suspectsCache.end()) {
+            tracked.suspects = prior->second.entries;
+          }
+        } else if (fetched.suspectsResult.notFound) {
+          suspectsCache.erase(key);
+        } else if (auto prior = suspectsCache.find(key); prior != suspectsCache.end()) {
+          tracked.suspects = prior->second.entries;
+        }
+      }
+    }
+
+    next.push_back(std::move(tracked));
+  }
+
+  std::erase_if(memberRecords, [&](const auto& entry) { return !seen.contains(entry.first); });
+  std::erase_if(summaryCache, [&](const auto& entry) { return !seen.contains(entry.first); });
+  std::erase_if(suspectsCache, [&](const auto& entry) { return !seen.contains(entry.first); });
+  lastMembers = std::move(next);
+  co_return evaluate(nowMonotonicMs, nowUnixMs);
+}
+
+kj::Promise<std::vector<EvaluatedMember>> MemberStateDirectory::refresh(ObjectStore& store, double nowMonotonicMs,
+    uint64_t nowUnixMs, std::function<bool(const std::string& nodeId)> filter) {
+  ObjectListing listing;
+  std::optional<std::string> failure;
+  try {
+    listing = co_await store.list(MEMBERS_PREFIX);
+  } catch (const kj::Exception& error) {
+    failure = error.getDescription().cStr();
+  }
+  if (failure) {
+    if (auto cached = noteListingFailure(nowMonotonicMs, nowUnixMs, cleanReason(*failure))) co_return *cached;
+    failStorage("object store request failed: the members cannot be listed (" + *failure + ")");
+  }
+  auto fetch = [&store](std::string key) -> kj::Promise<ObjectFetchResult> {
+    return fetchStoreObject(store, std::move(key));
+  };
+  co_return co_await apply(listing, nowMonotonicMs, nowUnixMs, std::move(fetch), std::move(filter));
+}
+
+std::optional<std::vector<EvaluatedMember>> MemberStateDirectory::noteListingFailure(double nowMonotonicMs,
+    uint64_t nowUnixMs, std::string error) {
+  if (!storeUnavailableSinceUnixMs) storeUnavailableSinceUnixMs = nowUnixMs;
+  lastStoreError = std::move(error);
+  if (!lastMembers) return std::nullopt;
+  return evaluate(nowMonotonicMs, nowUnixMs);
+}
+
+std::vector<EvaluatedMember> MemberStateDirectory::evaluate(double nowMonotonicMs, uint64_t nowUnixMs) const {
+  std::vector<EvaluatedMember> out;
+  if (!lastMembers) return out;
+  const uint64_t limitMs = static_cast<uint64_t>(ttlSeconds) * 1000 + graceMs;
+  out.reserve(lastMembers->size());
+  for (const auto& tracked : *lastMembers) {
+    EvaluatedMember eval;
+    eval.member = tracked.member;
+    const uint64_t elapsedSinceListMs = nowMonotonicMs > tracked.listedAtMonotonicMs
+        ? static_cast<uint64_t>(nowMonotonicMs - tracked.listedAtMonotonicMs) : 0;
+    const uint64_t baseHeartbeatAgeMs = static_cast<uint64_t>(std::max<int64_t>(0, tracked.member.heartbeatAgeMs));
+    eval.heartbeatAgeMs = baseHeartbeatAgeMs + elapsedSinceListMs;
+    if (tracked.summary) {
+      const uint64_t summaryElapsedMs = nowMonotonicMs > tracked.summary->listedAtMonotonicMs
+          ? static_cast<uint64_t>(nowMonotonicMs - tracked.summary->listedAtMonotonicMs) : 0;
+      eval.summaryAgeMs = tracked.summary->ageAtListMs + summaryElapsedMs;
+      eval.summaryJson = tracked.summary->rawJson;
+    }
+    for (const auto& entry : tracked.suspects) {
+      if (nowUnixMs == 0 || entry.expiresAtUnixMs > nowUnixMs) eval.suspects.push_back(entry);
+    }
+    if (storeUnavailableSinceUnixMs && eval.heartbeatAgeMs > limitMs) {
+      eval.reachable = false;
+      eval.problem = "object store could not be read since " + formatIsoUtc(*storeUnavailableSinceUnixMs);
+      if (!lastStoreError.empty()) eval.problem += " (" + lastStoreError + ")";
+    } else if (!tracked.summaryCurrent) {
+      eval.reachable = false;
+      eval.problem = tracked.summaryProblem;
+    } else if (eval.heartbeatAgeMs > limitMs) {
+      eval.reachable = false;
+      eval.problem = "member heartbeat is older than membership TTL plus grace";
+    } else {
+      eval.reachable = true;
+    }
+    out.push_back(std::move(eval));
+  }
+  return out;
+}
+
+NodeSummaryPublisher::NodeSummaryPublisher(kj::Timer& timer, NodeSummaryPublisherHooks hooks,
+    NodeSummaryPublisherConfig config)
+    : timer(timer), hooks(std::move(hooks)), config(config) {}
+
+void NodeSummaryPublisher::notify() {
+  if (wake && wake->isWaiting()) wake->fulfill();
+}
+
+bool NodeSummaryPublisher::shouldWrite(double now, const std::string& currentEpoch,
+    const std::string& currentFingerprint) const {
+  if (currentEpoch.empty()) return false;
+  const bool epochChanged = !hasWritten || currentEpoch != writtenEpoch;
+  const bool structuralChanged = epochChanged || currentFingerprint != writtenFingerprint;
+  const bool sameFailedAttempt = consecutiveFailures > 0 && lastFailedEpoch == currentEpoch &&
+      lastFailedFingerprint == currentFingerprint;
+  if (structuralChanged) {
+    if (sameFailedAttempt && now < retryAfterMs) return false;
+    return true;
+  }
+  if (unknownOutcomePending && unknownOutcomeEpoch == currentEpoch) {
+    if (!confirmAfterMs) {
+      return !(sameFailedAttempt && now < retryAfterMs);
+    }
+    if (now >= *confirmAfterMs) {
+      return !(sameFailedAttempt && now < retryAfterMs);
+    }
+  }
+  if (hasWritten && now - writtenAtMs >= static_cast<double>(config.refreshIntervalMs)) {
+    if (consecutiveFailures > 0 && now < retryAfterMs) return false;
+    return true;
+  }
+  return false;
+}
+
+double NodeSummaryPublisher::nextWakeDelayMs() const {
+  double delay = static_cast<double>(config.checkIntervalMs);
+  if (!hooks.isLive || !hooks.isLive()) return delay;
+  const double now = hooks.nowMonotonicMs();
+  const auto currentEpoch = hooks.epoch();
+  const auto currentFingerprint = hooks.structuralFingerprint();
+  if (shouldWrite(now, currentEpoch, currentFingerprint)) return 0.0;
+  if (consecutiveFailures > 0 && retryAfterMs > now) {
+    delay = std::min(delay, retryAfterMs - now);
+  }
+  if (unknownOutcomePending && confirmAfterMs && *confirmAfterMs > now) {
+    delay = std::min(delay, *confirmAfterMs - now);
+  }
+  if (hasWritten) {
+    const double nextRefresh = writtenAtMs + static_cast<double>(config.refreshIntervalMs);
+    if (nextRefresh > now) delay = std::min(delay, nextRefresh - now);
+  }
+  return std::max(1.0, delay);
+}
+
+kj::Promise<bool> NodeSummaryPublisher::publishOnce() {
+  if (inFlight || !hooks.isLive || !hooks.isLive()) co_return false;
+  const auto currentEpoch = hooks.epoch();
+  if (currentEpoch.empty()) co_return false;
+  inFlight = true;
+  KJ_DEFER(inFlight = false);
+  const double writeStartedAt = hooks.nowMonotonicMs();
+  BuiltNodeSummary built;
+  try {
+    built = co_await hooks.buildSummary();
+  } catch (const kj::Exception& error) {
+    ++writeFailures;
+    lastError = cleanReason(error.getDescription().cStr());
+    co_return false;
+  }
+  if (!hooks.isLive() || hooks.epoch() != currentEpoch) co_return false;
+  try {
+    co_await hooks.writeSummary(std::move(built.body));
+  } catch (const kj::Exception& error) {
+    const double failedAt = hooks.nowMonotonicMs();
+    ++writeFailures;
+    ++consecutiveFailures;
+    lastError = cleanReason(error.getDescription().cStr());
+    lastFailedEpoch = currentEpoch;
+    lastFailedFingerprint = std::move(built.fingerprint);
+    unknownOutcomePending = true;
+    unknownOutcomeEpoch = currentEpoch;
+    confirmAfterMs.reset();
+    const uint32_t shift = std::min<uint32_t>(consecutiveFailures - 1, 4);
+    const uint32_t backoff = std::min<uint32_t>(config.retryMaxMs, config.retryBaseMs << shift);
+    retryAfterMs = failedAt + static_cast<double>(backoff);
+    co_return false;
+  }
+  const double finishedAt = hooks.nowMonotonicMs();
+  ++writes;
+  lastWriteAtUnixMs = hooks.nowUnixMs();
+  lastError.clear();
+  consecutiveFailures = 0;
+  retryAfterMs = 0;
+  lastFailedEpoch.clear();
+  lastFailedFingerprint.clear();
+  writtenEpoch = currentEpoch;
+  writtenFingerprint = std::move(built.fingerprint);
+  writtenAtMs = finishedAt;
+  hasWritten = true;
+  if (unknownOutcomePending) {
+    if (unknownOutcomeEpoch != currentEpoch) {
+      unknownOutcomePending = false;
+      unknownOutcomeEpoch.clear();
+      confirmAfterMs.reset();
+    } else if (!confirmAfterMs) {
+      confirmAfterMs = finishedAt + static_cast<double>(config.unknownOutcomeRewriteMs);
+    } else if (writeStartedAt >= *confirmAfterMs) {
+      unknownOutcomePending = false;
+      unknownOutcomeEpoch.clear();
+      confirmAfterMs.reset();
+      ++unknownOutcomeConfirmations;
+    }
+  }
+  co_return true;
+}
+
+kj::Promise<bool> NodeSummaryPublisher::pollOnce() {
+  if (inFlight || !hooks.isLive || !hooks.isLive()) co_return false;
+  const double now = hooks.nowMonotonicMs();
+  const auto currentEpoch = hooks.epoch();
+  const auto currentFingerprint = hooks.structuralFingerprint();
+  if (!shouldWrite(now, currentEpoch, currentFingerprint)) co_return false;
+  co_return co_await publishOnce();
+}
+
+kj::Promise<void> NodeSummaryPublisher::run() {
+  while (true) {
+    if (hooks.isLive && hooks.isLive()) {
+      const double now = hooks.nowMonotonicMs();
+      const auto currentEpoch = hooks.epoch();
+      const auto currentFingerprint = hooks.structuralFingerprint();
+      if (shouldWrite(now, currentEpoch, currentFingerprint)) {
+        co_await publishOnce();
+        continue;
+      }
+    }
+    const double waitMs = nextWakeDelayMs();
+    auto paf = kj::newPromiseAndFulfiller<void>();
+    wake = kj::mv(paf.fulfiller);
+    co_await paf.promise.exclusiveJoin(timer.afterDelay(static_cast<uint64_t>(waitMs) * kj::MILLISECONDS));
+    wake = nullptr;
+  }
+}
+
+std::string NodeSummaryPublisher::json() const {
+  std::ostringstream out;
+  out << "{\"refreshIntervalMs\":" << config.refreshIntervalMs
+      << ",\"writes\":" << writes
+      << ",\"writeFailures\":" << writeFailures
+      << ",\"unknownOutcomePending\":" << (unknownOutcomePending ? "true" : "false")
+      << ",\"unknownOutcomeConfirmations\":" << unknownOutcomeConfirmations
+      << ",\"writtenEpoch\":" << json::quote(writtenEpoch)
+      << ",\"lastWriteAtUnixMs\":" << lastWriteAtUnixMs
+      << ",\"lastError\":" << json::quote(lastError) << "}";
+  return out.str();
 }
 
 std::vector<ListedControlPlane> readControlPlaneListing(const ObjectListing& listing) {

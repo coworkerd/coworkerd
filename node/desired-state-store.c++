@@ -220,6 +220,8 @@ public:
         << ",\"deploymentApplyDelayMsForTest\":" << settings.deploymentApplyDelayMsForTest << '}';
     return out.str();
   }
+  bool watchConnected() const override { return lastPollOk; }
+  void onApplied(std::function<void()> callback) override { appliedCallback = std::move(callback); }
   const DesiredStateConfig& config() const override { return settings; }
   void onTenants(TenantSink sink) override {
     tenantSink = std::move(sink);
@@ -413,6 +415,7 @@ private:
   uint64_t labelsForgotten = 0;
   std::set<std::string> undecryptable;  // <tenant>/<worker>/<name>
   TenantSink tenantSink;
+  std::function<void()> appliedCallback;
   bool lastPollOk = false;
   std::string lastPollError;
   struct {
@@ -515,11 +518,13 @@ private:
     ++polls.count;
     polls.lastAtUnixMs = nowUnixMs();
     std::string failure;
+    const bool wasOk = lastPollOk;
     try {
       co_await poll();
       lastPollOk = true;
       lastPollError.clear();
       polls.lastOkAtUnixMs = nowUnixMs();
+      if (!wasOk && appliedCallback) appliedCallback();
     } catch (const kj::Exception& error) {
       failure = error.getDescription().cStr();
     }
@@ -529,6 +534,7 @@ private:
       lastPollOk = false;
       lastPollError = failure;
       ++polls.failures;
+      if (wasOk && appliedCallback) appliedCallback();
       if (reasonChanged || polls.failures % 60 == 0)
         std::cerr << "[deployment] poll failed failures=" << polls.failures << " reason=" << failure << std::endl;
     }
@@ -836,6 +842,7 @@ private:
               << " valid=" << current.validCount() << '/' << current.workers().size()
               << " tenants=" << tenants.size() << " missingDefinitions=" << missingDefinitions.size()
               << " applyMicros=" << micros << " atUnixMs=" << nowUnixMs() << std::endl;
+    if (appliedCallback) appliedCallback();
   }
 };
 }  // namespace
