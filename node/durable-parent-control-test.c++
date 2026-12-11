@@ -66,6 +66,23 @@ void sqlCancellation() {
   auto denied = std::make_shared<NativeExecutionByteBudget>(1);
   DurableParentControl live;
   KJ_REQUIRE(!live.reserveSql(1, first, denied)); empty(denied);
+
+  // CONTROL can consume the child's parent return while the receiving loop's
+  // ACK is held. An answered or lost late receipt still releases all metadata.
+  for (bool lost: {false, true}) {
+    const auto ticket = live.allocateTicket();
+    KJ_REQUIRE(live.reserveSql(ticket, first, memory));
+    KJ_REQUIRE(live.cancelSql(ticket));
+    live.returned(ticket);
+    KJ_REQUIRE(!live.cancelSql(ticket) && !live.takeSql());
+    if (lost) live.lostSqlReceipt(ticket);
+    else live.acknowledgeSql(ticket);
+    KJ_REQUIRE(!live.takeSql()); empty(memory);
+  }
+  const auto lost = live.allocateTicket();
+  KJ_REQUIRE(live.reserveSql(lost, first, memory));
+  live.lostSqlReceipt(lost);
+  live.returned(lost); empty(memory);
 }
 
 void budgetReturns() {

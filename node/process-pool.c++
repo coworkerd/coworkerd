@@ -2746,7 +2746,7 @@ public:
       while (available - consumed >= sizeof(uint64_t)) {
         uint64_t ticket;
         std::memcpy(&ticket, bytes.data() + consumed, sizeof(ticket));
-        registry.finish(ticket);
+        registry.returned(ticket);
         consumed += sizeof(ticket);
       }
       partial = available - consumed;

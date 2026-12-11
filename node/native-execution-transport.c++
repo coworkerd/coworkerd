@@ -714,6 +714,10 @@ kj::Promise<v1::rpc::EventDispatcher::Client> NativeExecutionTransport::openThre
             finishBudget(ticket);
           }
           return opened;
+        }, [parent = durableControl, ticket = budgetTicket](kj::Exception&& error)
+            -> NativeExecutionOpenResult {
+          parent->lostSqlReceipt(ticket);
+          throw kj::mv(error);
         });
       }
       auto cancelWatch = std::make_shared<kj::Canceler>();

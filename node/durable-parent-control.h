@@ -95,18 +95,43 @@ public:
     decltype(returns)::node_type oldReturn;
     { std::lock_guard lock(mutex); oldSql = sql.extract(ticket); oldReturn = returns.extract(ticket); }
   }
+  // The parent return and the native ACK are read on different owners. Keep
+  // prepaid SQL metadata until both have settled, so an early budget return
+  // cannot turn a valid late ACK into a missing-registration failure.
+  void returned(uint64_t ticket) {
+    decltype(sql)::node_type oldSql;
+    decltype(returns)::node_type oldReturn;
+    { std::lock_guard lock(mutex);
+      oldReturn = returns.extract(ticket);
+      auto at = sql.find(ticket);
+      if (at != sql.end()) {
+        at->second.returned = true;
+        if (at->second.receiptEnded) oldSql = sql.extract(at);
+      }
+    }
+  }
   bool cancelSql(uint64_t ticket) {
     std::lock_guard lock(mutex);
     auto at = sql.find(ticket);
     return connected && at != sql.end() && cancel(at->second);
   }
   void acknowledgeSql(uint64_t ticket) {
+    decltype(sql)::node_type oldSql;
     std::lock_guard lock(mutex);
     auto at = sql.find(ticket);
     KJ_REQUIRE(connected && at != sql.end(), "shared SQL cancellation registration was lost");
     auto& attempt = at->second;
-    KJ_REQUIRE(!attempt.acknowledged); attempt.acknowledged = true;
-    if (attempt.canceled) queue(attempt);
+    KJ_REQUIRE(!attempt.receiptEnded); attempt.acknowledged = attempt.receiptEnded = true;
+    if (attempt.returned) oldSql = sql.extract(at);
+    else if (attempt.canceled) queue(attempt);
+  }
+  void lostSqlReceipt(uint64_t ticket) {
+    decltype(sql)::node_type oldSql;
+    std::lock_guard lock(mutex);
+    auto at = sql.find(ticket);
+    if (at == sql.end()) return;
+    at->second.receiptEnded = true;
+    if (at->second.returned) oldSql = sql.extract(at);
   }
   void cancelSessionSql(const NativeExecutionEndpoint& endpoint) {
     std::lock_guard lock(mutex);
@@ -141,10 +166,10 @@ private:
         : endpoint(std::move(endpoint)) { unsent.push_back(std::move(frame)); }
     NativeExecutionEndpoint endpoint;
     std::list<std::shared_ptr<const SqlFrame>> unsent;
-    bool acknowledged = false, canceled = false;
+    bool acknowledged = false, canceled = false, receiptEnded = false, returned = false;
   };
   bool cancel(SqlAttempt& attempt) {
-    if (attempt.canceled) return false;
+    if (attempt.canceled || attempt.returned) return false;
     attempt.canceled = true;
     if (attempt.acknowledged) queue(attempt);
     return !attempt.acknowledged;

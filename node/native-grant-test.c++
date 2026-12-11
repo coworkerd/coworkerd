@@ -580,11 +580,12 @@ void durableSqlGrant(unsigned mode) {
         while (child.cancels == 0 && timer.now() < until) timer.afterDelay(kj::MILLISECONDS).wait(io.waitScope);
         KJ_REQUIRE(child.cancels > 0 && !parent->takeSql(), "pre-ACK cancellation stays on the original session");
       }
+      if (mode == 3) parent->returned(child.budgetTicket);
       child.openGate->fulfill();
       auto error = kj::runCatchingExceptions([&] {
         timer.timeoutAfter(3 * kj::SECONDS, kj::mv(ready)).wait(io.waitScope);
       });
-      if (mode != 1) KJ_REQUIRE(error != kj::none);
+      if (mode == 0 || mode == 2) { KJ_REQUIRE(error != kj::none); }
       else {
         KJ_REQUIRE(error == kj::none && child.cancels == 0);
         opened.sqlClientDisconnected();
@@ -595,15 +596,21 @@ void durableSqlGrant(unsigned mode) {
             "ACK reaches prepaid cancellation exactly once on the parent channel");
         if (mode == 1) KJ_REQUIRE(child.cancels == 0, "post-ACK cancel uses only the parent channel");
       }
-      KJ_REQUIRE(!budgets.take(), "neither cancellation nor lost reply proves child budget release");
+      if (mode != 3) { KJ_REQUIRE(!budgets.take(), "neither cancellation nor lost reply proves child budget release"); }
+      else { KJ_REQUIRE(!parent->takeSql() && child.cancels == 0, "a parent return before ACK proves cancellation is unnecessary"); }
     }
     destination->retire();
     transport.reset();
   }
   timer.timeoutAfter(3 * kj::SECONDS, deletes.onEmpty()).wait(io.waitScope);
-  KJ_REQUIRE(!budgets.take(), "owner teardown cannot refund an uncertain parent ticket");
-  parent->disconnect();
-  auto returned = budgets.take(); KJ_REQUIRE(returned.has_value() && !budgets.take());
+  if (mode == 3) {
+    auto returned = budgets.take(); KJ_REQUIRE(returned.has_value() && !budgets.take());
+    parent->disconnect(); KJ_REQUIRE(!budgets.take());
+  } else {
+    KJ_REQUIRE(!budgets.take(), "owner teardown cannot refund an uncertain parent ticket");
+    parent->disconnect();
+    auto returned = budgets.take(); KJ_REQUIRE(returned.has_value() && !budgets.take());
+  }
   while (auto report = reports.take()) {
     KJ_REQUIRE(!report->report.provesNeverSent(), "a lost SQL reply is not non-submission proof");
   }
@@ -721,7 +728,7 @@ void evictedRegistration() {
 int main(int argc, char** argv) {
   if (argc == 2 && kj::StringPtr(argv[1]) == "binding-drain") { bindingDrainDuringOpen(); return 0; }
   if (argc == 2 && kj::StringPtr(argv[1]) == "durable-sql") {
-    durableSqlGrant(0); durableSqlGrant(1); durableSqlGrant(2); return 0;
+    durableSqlGrant(0); durableSqlGrant(1); durableSqlGrant(2); durableSqlGrant(3); return 0;
   }
   if (argc == 2 && kj::StringPtr(argv[1]) == "durable") {
     runGrant(1, false, false, false, true, true);
