@@ -101,17 +101,16 @@ does not promise recovery of the full 6–11% node CPU difference.
 
 ## Reproduction
 
-Raw captures, per-thread stack records and per-window summaries are retained
-locally, outside this PR's current diff. The public report contains aggregate
-results and their limits. Build/binary and capture-harness hashes remain in
-[`builds.json`](ordinary-http-cpu-attribution/builds.json).
+Raw captures, per-thread stack records, build manifests and per-window summaries
+are retained locally. Public results are the aggregate tables and named-stack
+findings above. The measured node binary SHA-256 identities are:
 
-The optional [`summarize.py`](ordinary-http-cpu-attribution/summarize.py) reads
-a local normalized bundle: `python3 summarize.py /path/to/captures.jsonl.gz`.
-It verifies response counts, errors, connection reuse, quotas, binary
-identities and sample-period accounting. The captured harness had uncommitted
-setup/interference changes; use the supplied file hashes rather than its
-checkout commit alone as the harness identity. Keep collected records local.
+- Main: `20d4ad0ac8244e2d313a1fd9665f703bdf0a9e798037ed3eb0689da931b72919`.
+- Candidate: `846e4404e72116818b25dc1b10784a5bce315f360259cf6491e5d8a6b9f9a747`.
+
+The captured harness had uncommitted setup/interference changes; its checkout
+commit alone is not a complete harness identity. Retained local manifests
+record those file hashes. Keep collected records local.
 
 Use `tests/cluster/measure-accepting-http.mjs` and the setup, source/SHA checks,
 interference guard and profiling instructions in
