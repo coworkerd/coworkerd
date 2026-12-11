@@ -1,4 +1,5 @@
 #include "websocket-transport.h"
+#include "ordinary-websocket-transport.h"
 
 #include <kj/async-io.h>
 #include <kj/debug.h>
@@ -126,6 +127,126 @@ void detach(kj::WaitScope& wait) {
   socket.whenAborted().wait(wait);
   KJ_REQUIRE(socket.sentByteCount() == 0 && socket.receivedByteCount() == 0);
 }
+
+void relayDuplex(kj::WaitScope& wait) {
+  kj::TimerImpl timer(kj::origin<kj::TimePoint>());
+  auto client = kj::newWebSocketPipe(), worker = kj::newWebSocketPipe();
+  unsigned messages = 0;
+  OrdinaryWebSocketTransport transport(timer, *client.ends[1], *worker.ends[0], true, false,
+      {.message = [&] { ++messages; }, .propagateAbruptClose = true});
+  auto running = transport.run();
+  KJ_REQUIRE(!running.poll(wait));
+  auto first = client.ends[0]->send(kj::StringPtr("first")); first.wait(wait);
+  auto second = client.ends[0]->send(kj::StringPtr("second"));
+  KJ_REQUIRE(!second.poll(wait) && messages == 1,
+      "a blocked destination must stop the next receive, not queue another frame");
+  auto one = worker.ends[1]->receive().wait(wait);
+  KJ_REQUIRE(one.get<kj::String>() == "first");
+  second.wait(wait);
+  auto two = worker.ends[1]->receive().wait(wait);
+  KJ_REQUIRE(two.get<kj::String>() == "second" && messages == 2);
+  const kj::byte payload[] = {0, 127, 255};
+  auto reply = worker.ends[1]->send(kj::arrayPtr(payload, 3));
+  auto received = client.ends[0]->receive().wait(wait); reply.wait(wait);
+  auto& binary = received.get<kj::Array<kj::byte>>();
+  KJ_REQUIRE(binary.size() == 3 && binary[0] == 0 && binary[2] == 255);
+  auto close = client.ends[0]->close(1000, "finished");
+  auto workerClose = worker.ends[1]->receive().wait(wait); close.wait(wait);
+  KJ_REQUIRE(workerClose.get<kj::WebSocket::Close>().code == 1000);
+  auto answer = worker.ends[1]->close(1000, "finished");
+  auto clientClose = client.ends[0]->receive().wait(wait); answer.wait(wait);
+  running.wait(wait);
+  KJ_REQUIRE(clientClose.get<kj::WebSocket::Close>().reason == "finished" &&
+      transport.closeCode() == 1000 && transport.closeReason() == "finished" &&
+      transport.state().toWorker == 2 && transport.state().toClient == 1 &&
+      !transport.state().closeGraceExpired);
+}
+
+void relayClose(kj::WaitScope& wait) {
+  for (bool drain: {false, true}) {
+    kj::TimerImpl timer(kj::origin<kj::TimePoint>());
+    auto client = kj::newWebSocketPipe(), worker = kj::newWebSocketPipe();
+    OrdinaryWebSocketTransport transport(timer, *client.ends[1], *worker.ends[0], true, false, {});
+    auto running = transport.run(); KJ_REQUIRE(!running.poll(wait));
+    if (drain) {
+      auto buffered = client.ends[0]->send(kj::StringPtr("before drain")); buffered.wait(wait);
+      KJ_REQUIRE(!running.poll(wait) && transport.state().toWorker == 1);
+      transport.goAway("drain"); transport.goAway("rotation");
+      auto a = client.ends[0]->receive().wait(wait);
+      auto queued = worker.ends[1]->receive().wait(wait);
+      KJ_REQUIRE(queued.get<kj::String>() == "before drain", "drain close must follow the blocked data write");
+      auto b = worker.ends[1]->receive().wait(wait);
+      KJ_REQUIRE(a.get<kj::WebSocket::Close>().code == 1001 && b.get<kj::WebSocket::Close>().code == 1001 &&
+          a.get<kj::WebSocket::Close>().reason == "the node is draining");
+      auto ca = client.ends[0]->close(1001, "draining");
+      auto cb = worker.ends[1]->close(1001, "draining");
+      ca.wait(wait); cb.wait(wait); running.wait(wait);
+      KJ_REQUIRE(transport.closeCode() == 1001 && transport.state().cause == "drain" &&
+          transport.state().direction == "node" && !transport.state().closeGraceExpired);
+    } else {
+      auto first = client.ends[0]->close(1000, "client close");
+      worker.ends[1]->receive().wait(wait); first.wait(wait);
+      KJ_REQUIRE(!running.poll(wait));
+      timer.advanceTo(kj::origin<kj::TimePoint>() + 1999 * kj::MILLISECONDS);
+      KJ_REQUIRE(!running.poll(wait), "close grace must not expire early");
+      timer.advanceTo(kj::origin<kj::TimePoint>() + 2000 * kj::MILLISECONDS);
+      auto answer = client.ends[0]->receive().wait(wait); running.wait(wait);
+      KJ_REQUIRE(answer.get<kj::WebSocket::Close>().code == 1000 && transport.state().closeGraceExpired &&
+          transport.state().cause == "grace" && transport.closeReason() == "client close");
+    }
+  }
+  kj::TimerImpl timer(kj::origin<kj::TimePoint>());
+  auto client = kj::newWebSocketPipe(), worker = kj::newWebSocketPipe();
+  OrdinaryWebSocketTransport transport(timer, *client.ends[1], *worker.ends[0], false, true, {});
+  auto running = transport.run(); KJ_REQUIRE(!running.poll(wait));
+  auto close = client.ends[0]->close(1000, "unanswered");
+  worker.ends[1]->receive().wait(wait); close.wait(wait);
+  // The worker never replies and the client never receives the synthesized
+  // reply. Its blocked close write must not defeat the bounded grace period.
+  timer.advanceTo(kj::origin<kj::TimePoint>() + 2000 * kj::MILLISECONDS);
+  KJ_REQUIRE(!running.poll(wait));
+  timer.advanceTo(kj::origin<kj::TimePoint>() + 2200 * kj::MILLISECONDS);
+  running.wait(wait);
+  KJ_REQUIRE(transport.state().closeGraceExpired && transport.state().cause == "grace");
+}
+
+void relayFailure(kj::WaitScope& wait) {
+  for (bool limit: {false, true}) {
+    kj::TimerImpl timer(kj::origin<kj::TimePoint>());
+    auto client = kj::newWebSocketPipe(), worker = kj::newWebSocketPipe();
+    std::string code;
+    OrdinaryWebSocketTransport transport(timer, *client.ends[1], *worker.ends[0], true, false,
+        {.limitCode = [&] { return code; }, .propagateAbruptClose = true});
+    auto running = transport.run(); KJ_REQUIRE(!running.poll(wait));
+    kj::Maybe<kj::Promise<void>> close;
+    if (limit) close = worker.ends[1]->close(1013, OrdinaryWebSocketTransport::OVERLOAD_REASON);
+    else worker.ends[1]->abort();
+    auto result = client.ends[0]->receive();
+    KJ_REQUIRE(!result.poll(wait), "worker settlement must be observed before classifying a transport failure");
+    if (limit) code = "CPU_LIMIT_EXCEEDED";
+    transport.innerSettled(true);
+    auto failed = result.wait(wait);
+    KJ_REQUIRE(failed.get<kj::WebSocket::Close>().code == 1011 &&
+        failed.get<kj::WebSocket::Close>().reason == (limit ? "CPU_LIMIT_EXCEEDED" : "RESULT_UNCERTAIN"));
+    KJ_IF_SOME(promise, close) { promise.wait(wait); }
+    auto answer = client.ends[0]->close(1011, "acknowledged"); answer.wait(wait);
+    if (limit) worker.ends[1]->receive().wait(wait);
+    running.wait(wait);
+    KJ_REQUIRE(transport.state().cause == (limit ? "limit" : "worker-lost"));
+  }
+  // An abrupt client loss remains an abort on the worker leg, including the
+  // ordinary relay that sits in front of a managed Durable Object socket.
+  kj::TimerImpl timer(kj::origin<kj::TimePoint>());
+  auto client = kj::newWebSocketPipe(), worker = kj::newWebSocketPipe();
+  OrdinaryWebSocketTransport transport(timer, *client.ends[1], *worker.ends[0], true, false,
+      {.propagateAbruptClose = true});
+  auto running = transport.run(); auto reading = worker.ends[1]->receive();
+  KJ_REQUIRE(!running.poll(wait)); client.ends[0]->abort();
+  running.wait(wait);
+  KJ_REQUIRE(kj::runCatchingExceptions([&] { reading.wait(wait); }) != kj::none &&
+      transport.state().cause == "ingress-lost" && transport.closeCode() == 1006);
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -135,5 +256,8 @@ int main(int argc, char** argv) {
   if (mode == "writer") writer(io.waitScope);
   else if (mode == "handoff-read") handoffRead(io.waitScope);
   else if (mode == "detach") detach(io.waitScope);
+  else if (mode == "relay-duplex") relayDuplex(io.waitScope);
+  else if (mode == "relay-close") relayClose(io.waitScope);
+  else if (mode == "relay-failure") relayFailure(io.waitScope);
   else KJ_FAIL_REQUIRE("unknown case", mode.c_str());
 }

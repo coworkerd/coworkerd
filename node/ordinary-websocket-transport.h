@@ -1,0 +1,200 @@
+#pragma once
+
+#include "websocket-transport.h"
+#include <functional>
+#include <kj/timer.h>
+
+namespace coworkerd {
+
+// One event loop owns the sockets and this session. The caller keeps both
+// sockets alive until the session and its run promise are destroyed. Frame pumps, ordered writers and
+// close timers. Policy callbacks belong to that same owner; cross-owner policy
+// must be represented by an owner-local client, never by a borrowed registry.
+// Managed/parked handoff keeps its separate transport until it can provide the
+// same ownership contract.
+class OrdinaryWebSocketTransport final {
+public:
+  static constexpr size_t MAX_MESSAGE_BYTES = WebSocketReadSlot::MAX_MESSAGE_BYTES;
+  static constexpr uint32_t CLOSE_GRACE_MS = 2000;
+  static constexpr const char* OVERLOAD_REASON = "Service overloaded; retry later.";
+  struct Hooks {
+    std::function<void()> message;
+    std::function<std::string()> limitCode;
+    bool propagateAbruptClose = false;
+  };
+  struct State {
+    bool closing = false, outerClosed = false, innerClosed = false, outerBroken = false,
+        innerBroken = false, innerFailed = false, closeGraceExpired = false;
+    uint64_t toWorker = 0, toClient = 0;
+    std::string direction, cause, failure, firstReason;
+    uint16_t firstCode = 0;
+  };
+  OrdinaryWebSocketTransport(kj::Timer& timer, kj::WebSocket& client, kj::WebSocket& worker,
+      bool execution, bool forwarded, Hooks hooks)
+      : timer(timer), outer(&client), inner(&worker), execution(execution), forwarded(forwarded),
+        hooks(std::move(hooks)) {}
+  OrdinaryWebSocketTransport(const OrdinaryWebSocketTransport&) = delete;
+  OrdinaryWebSocketTransport& operator=(const OrdinaryWebSocketTransport&) = delete;
+
+  kj::Promise<void> run() {
+    KJ_REQUIRE(!started, "WebSocket transport already started"); started = true;
+    co_await kj::joinPromises(kj::arr(pump(true), pump(false))).exclusiveJoin(end.addBranch());
+  }
+  void goAway(const std::string& why) {
+    if (progress.closing) return;
+    nodeClose(1001, why == "drain" ? "the node is draining" : why == "owner-expired" ? "the node no longer owns this object"
+        : why == "definition-changed" ? "the Durable Object definition changed"
+        : why == "facet-deleted" ? "the Durable Object facet was deleted"
+        : why == "facet-aborted" ? "the Durable Object facet was aborted" : "the process is being replaced", why);
+  }
+  void innerSettled(bool failed) {
+    progress.innerFailed = failed;
+    if (innerDoneFulfiller->isWaiting()) innerDoneFulfiller->fulfill();
+  }
+  const State& state() const { return progress; }
+  uint16_t closeCode() const {
+    auto code = progress.direction == "client" && progress.outerClosed ? progress.firstCode : outerWriter.hasClosed() ? outerWriter.sentCode() : 1006;
+    return code == 0 ? 1006 : code;
+  }
+  const std::string& closeReason() const {
+    return progress.direction == "client" && progress.outerClosed ? progress.firstReason : outerWriter.sentReason();
+  }
+private:
+  using Writer = WebSocketWriter;
+  kj::Promise<void> pump(bool towardWorker) {
+    auto& from = towardWorker ? *outer : *inner;
+    auto& to = towardWorker ? innerWriter : outerWriter;
+    auto& destination = towardWorker ? *inner : *outer;
+    while (true) {
+      kj::Maybe<kj::WebSocket::Message> received;
+      bool failed = false;
+      try { received = co_await from.receive(MAX_MESSAGE_BYTES); }
+      catch (const kj::Exception&) { failed = true; }
+      if (failed) { co_await sideFailed(!towardWorker); co_return; }
+      auto message = kj::mv(KJ_ASSERT_NONNULL(received));
+      if (message.is<kj::WebSocket::Close>()) {
+        auto& close = message.get<kj::WebSocket::Close>();
+        co_await closeFrom(towardWorker, close.code, std::string(close.reason.begin(), close.reason.size()));
+        co_return;
+      }
+      ++(towardWorker ? progress.toWorker : progress.toClient);
+      if (towardWorker && hooks.message) hooks.message();
+      bool sent = true;
+      try { co_await to.send(destination, kj::mv(message)); }
+      catch (const kj::Exception&) { sent = false; }
+      if (!sent) { co_await sideFailed(towardWorker); co_return; }
+    }
+  }
+  // A close frame from the client side (towardWorker) or the Worker side, passed on to the other; at the executing node
+  // the close capnp sends for a request a limit ended becomes 1011 with the limit's code.
+  kj::Promise<void> closeFrom(bool towardWorker, uint16_t code, std::string reason) {
+    if (progress.direction.empty()) { progress.direction = towardWorker ? "client" : "worker"; progress.firstCode = code; progress.firstReason = reason; }
+    (towardWorker ? progress.outerClosed : progress.innerClosed) = true;
+    if (!towardWorker && execution && code == 1013 && reason == OVERLOAD_REASON) {
+      auto limit = co_await failureCode(false);
+      if (!limit.empty()) { code = 1011; reason = limit; progress.cause = "limit"; progress.failure = limit; }
+    }
+    beginClosing();
+    try {
+      auto& destination = towardWorker ? *inner : *outer;
+      co_await (towardWorker ? innerWriter : outerWriter).close(destination, code, reason);
+    } catch (const kj::Exception&) {}
+  }
+
+  // A side ended without a close frame (its socket failed). The other ends abruptly, except at the executing node, where a
+  // failed Worker side closes the ingress side with 1011.
+  kj::Promise<void> sideFailed(bool innerSide) {
+    if ((innerSide ? progress.innerBroken : progress.outerBroken)) co_return;
+    (innerSide ? progress.innerBroken : progress.outerBroken) = true;
+    if (innerSide && execution && !progress.outerBroken && !outerWriter.hasClosed()) {
+      auto code = co_await failureCode(true);
+      if (code == "RESULT_UNCERTAIN" && progress.outerClosed && progress.firstCode != 1006) {
+        // The client already started a normal close. A peer can drop its
+        // receive side after seeing that frame, before relaying its reply.
+        try { co_await outerWriter.close(*outer, progress.firstCode, progress.firstReason); } catch (const kj::Exception&) {}
+        co_return;
+      }
+      if (progress.direction.empty()) progress.direction = "node";
+      if (progress.cause.empty()) progress.cause = code == "RESULT_UNCERTAIN" ? "worker-lost" : "limit";
+      progress.failure = code;
+      beginClosing();
+      try { co_await outerWriter.close(*outer, 1011, code); } catch (const kj::Exception&) {}
+      co_return;
+    }
+    // A threaded Durable Object can sit behind an ordinary Worker or a
+    // forwarded relay. Preserve the client's transport failure through those
+    // pipes so its node-owned socket gets an error event instead of a close.
+    if (!innerSide && !progress.innerBroken && hooks.propagateAbruptClose) inner->abort();
+    if (progress.cause.empty()) {
+      progress.cause = innerSide ? (forwarded ? "peer-lost" : "worker-lost") :
+          (!execution ? "client-lost" : "ingress-lost");
+      if (progress.direction.empty()) progress.direction = innerSide ? "worker" : "client";
+    }
+    finish();
+  }
+
+  // The code a failed Worker side ends the connection with: the limit that ended the request, else RESULT_UNCERTAIN. The
+  // request toward workerd ends after its socket (capnp closes the socket, then rethrows), so its outcome is awaited a
+  // little when no limit row is there yet.
+  kj::Promise<std::string> failureCode(bool failed) {
+    auto code = hooks.limitCode ? hooks.limitCode() : std::string();
+    if (code.empty()) {
+      co_await innerDone.addBranch().exclusiveJoin(timer.afterDelay(1000 * kj::MILLISECONDS));
+      code = hooks.limitCode ? hooks.limitCode() : std::string();
+    }
+    if (code.empty() && (failed || progress.innerFailed)) code = "RESULT_UNCERTAIN";
+    co_return code;
+  }
+
+  // The node ends the connection: both sides get `code` (1001 going away).
+  void nodeClose(uint16_t code, const std::string& reason, const std::string& why) {
+    if (progress.direction.empty()) { progress.direction = "node"; progress.firstCode = code; progress.firstReason = reason; }
+    if (progress.cause.empty()) progress.cause = why;
+    beginClosing();
+    if (!progress.outerBroken) tasks.add(outerWriter.close(*outer, code, reason).catch_([](kj::Exception&&) {}));
+    if (!progress.innerBroken) tasks.add(innerWriter.close(*inner, code, reason).catch_([](kj::Exception&&) {}));
+  }
+
+  // After the first close frame the other side has the grace to answer; then the relay answers what is still open with the
+  // first side's code and ends.
+  void beginClosing() {
+    if (progress.closing) return;
+    progress.closing = true;
+    grace = timer.afterDelay(CLOSE_GRACE_MS * kj::MILLISECONDS).then([this]() -> kj::Promise<void> {
+      if (progress.cause.empty()) progress.cause = "grace";
+      auto answer = [this](Writer& writer, kj::WebSocket& socket, bool broken) -> kj::Promise<void> {
+        if (broken || writer.hasClosed()) return kj::READY_NOW;
+        return writer.close(socket, progress.firstCode ? progress.firstCode : 1000, progress.firstReason).catch_([](kj::Exception&&) {});
+      };
+      auto innerAnswer = answer(innerWriter, *inner, progress.innerBroken);
+      return kj::joinPromises(kj::arr(answer(outerWriter, *outer, progress.outerBroken), kj::mv(innerAnswer)))
+          .exclusiveJoin(timer.afterDelay(200 * kj::MILLISECONDS));
+    }).then([this]() {
+      progress.closeGraceExpired = true;
+      finish();
+    }).eagerlyEvaluate(nullptr);
+  }
+  void finish() { if (endFulfiller->isWaiting()) endFulfiller->fulfill(); }
+
+  kj::Timer& timer;
+  kj::WebSocket* const outer;
+  kj::WebSocket* const inner;
+  const bool execution, forwarded;
+  Hooks hooks;
+  State progress;
+  Writer outerWriter;
+  Writer innerWriter;
+  static kj::ForkedPromise<void> fulfilledBy(kj::Own<kj::PromiseFulfiller<void>>& fulfiller) {
+    auto pair = kj::newPromiseAndFulfiller<void>();
+    fulfiller = kj::mv(pair.fulfiller);
+    return pair.promise.fork();
+  }
+  kj::Own<kj::PromiseFulfiller<void>> endFulfiller, innerDoneFulfiller;
+  kj::ForkedPromise<void> end = fulfilledBy(endFulfiller), innerDone = fulfilledBy(innerDoneFulfiller);
+  kj::Promise<void> grace = nullptr;
+  struct Errors final: kj::TaskSet::ErrorHandler { void taskFailed(kj::Exception&&) override {} } errors;
+  kj::TaskSet tasks{errors};
+  bool started = false;
+};
+
+}  // namespace coworkerd

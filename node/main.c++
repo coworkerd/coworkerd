@@ -3,6 +3,7 @@
 #include "invocation-leases.h"
 #include "websocket-handoff-progress.h"
 #include "websocket-transport.h"
+#include "ordinary-websocket-transport.h"
 #include "admission-credits.h"
 #include "admission-finish.h"
 #include "event-loop.h"
@@ -4979,6 +4980,7 @@ public:
     }
     objectHold = nullptr;
     if (!started) return;
+    syncOrdinaryTransport();
     // Ended from outside before its own end: the request it runs in was canceled -- at the executing node, because the
     // ingress side went away (its peer session broke).
     if (!runEnded && cause.empty()) {
@@ -5083,6 +5085,7 @@ public:
         toClient == (previous ? previous->toClient : 0) && (!previous || previous->bridgeWrites == 0);
   }
   void awaitLocalHandoff() {
+    KJ_REQUIRE(!ordinaryTransport, "handoff must be selected before ordinary transport starts");
     handoffRead = std::make_unique<HandoffRead>();
   }
   void awaitPeerBindingHandoff() {
@@ -5273,12 +5276,20 @@ public:
         }
       }
       if (closing && endFulfiller->isWaiting()) co_await end.addBranch();
+    } else if (!handoffRead && !peerHandoffRead && !closing) {
+      ordinaryTransport = std::make_unique<coworkerd::OrdinaryWebSocketTransport>(timer, *outer, *inner,
+          role == WebSocketRegistry::Role::EXECUTION, identity.forwarded,
+          coworkerd::OrdinaryWebSocketTransport::Hooks{hooks.message, hooks.limitCode, hooks.propagateAbruptClose});
+      if (!innerDoneFulfiller->isWaiting()) ordinaryTransport->innerSettled(innerFailed);
+      KJ_DEFER(syncOrdinaryTransport());
+      co_await ordinaryTransport->run();
     } else {
       co_await kj::joinPromises(kj::arr(pump(true), pump(false))).exclusiveJoin(end.addBranch());
     }
     runEnded = true;
   }
   void goAway(const std::string& why) override {
+    if (ordinaryTransport) { ordinaryTransport->goAway(why); return; }
     if (handedOff) return;
     if (managed) managed->fence(managedOwner);
     facetStarts.reset();
@@ -5291,10 +5302,15 @@ public:
   // The executing node: the request toward workerd ended -- its failure, if it failed.
   void innerSettled(kj::Maybe<kj::Exception> failure) {
     innerFailed = failure != kj::none;
+    if (ordinaryTransport) ordinaryTransport->innerSettled(innerFailed);
     if (innerDoneFulfiller->isWaiting()) innerDoneFulfiller->fulfill();
   }
-  bool expiredCloseGrace() const { return closeGraceExpired; }
-  kj::Own<kj::WebSocket> releaseWorkerSocket() { return kj::mv(inner); }
+  bool expiredCloseGrace() const { return ordinaryTransport ? ordinaryTransport->state().closeGraceExpired : closeGraceExpired; }
+  kj::Own<kj::WebSocket> releaseWorkerSocket() {
+    syncOrdinaryTransport();
+    ordinaryTransport.reset();  // Cancel close timers/writes before releasing their borrowed socket.
+    return kj::mv(inner);
+  }
 
 private:
   void acknowledgeHandoffHome() {
@@ -5613,10 +5629,23 @@ private:
   }
   void finish() { if (endFulfiller->isWaiting()) endFulfiller->fulfill(); }
 
+  void syncOrdinaryTransport() {
+    if (!ordinaryTransport) return;
+    ordinaryCloseResult = std::make_pair(ordinaryTransport->closeCode(), ordinaryTransport->closeReason());
+    const auto& state = ordinaryTransport->state();
+    closing = state.closing; outerClosed = state.outerClosed; innerClosed = state.innerClosed;
+    outerBroken = state.outerBroken; innerBroken = state.innerBroken; innerFailed = state.innerFailed;
+    closeGraceExpired = state.closeGraceExpired;
+    toWorker = state.toWorker; toClient = state.toClient;
+    direction = state.direction; cause = state.cause; failure = state.failure;
+    firstReason = state.firstReason; firstCode = state.firstCode;
+  }
+
   WebSocketRegistry::Ended ended(WebSocketRegistry::Role loggedRole = WebSocketRegistry::Role::EXECUTION) const {
     WebSocketRegistry::Ended out;
     // The code of the connection as the outer side has it: the one it sent first, else the one it was sent, else none.
     out.code = direction == "client" && outerClosed ? firstCode : outerWriter.hasClosed() ? outerWriter.sentCode() : 1006;
+    if (ordinaryCloseResult) out.code = ordinaryCloseResult->first;
     if (out.code == 0) out.code = 1006;
     out.direction = direction.empty() ? "node" : direction;
     out.cause = cause;
@@ -5651,7 +5680,8 @@ private:
       out << ",\"protocol\":\"" << jsonEscape(identity.protocol) << "\",\"handshakeMs\":" << handshakeMs;
     } else {
       const auto e = ended(loggedRole);
-      const auto& reason = direction == "client" && outerClosed ? firstReason : outerWriter.hasClosed() ? outerWriter.sentReason() : std::string();
+      const auto& reason = ordinaryCloseResult ? ordinaryCloseResult->second :
+          direction == "client" && outerClosed ? firstReason : outerWriter.hasClosed() ? outerWriter.sentReason() : std::string();
       out << ",\"direction\":\"" << e.direction << "\",\"code\":" << e.code << ",\"reason\":\"" << jsonEscape(cleanReason(reason))
           << "\",\"cause\":\"" << e.cause << "\",\"messages\":{\"toWorker\":" << e.toWorker
           << ",\"toClient\":" << e.toClient << "},\"durationMs\":" << monotonicTimeMs() - startedAt;
@@ -5668,6 +5698,8 @@ private:
   uint64_t durableGeneration = 0;
   kj::Own<void> objectHold;  // of the connection, while a process serves it
   kj::Own<kj::WebSocket> outer, inner;
+  std::unique_ptr<coworkerd::OrdinaryWebSocketTransport> ordinaryTransport;
+  std::optional<std::pair<uint16_t, std::string>> ordinaryCloseResult;
   std::unique_ptr<HandoffRead> handoffRead, peerHandoffRead;
   kj::Canceler ordinaryHandoffReads;
   coworkerd::WebSocketHandoffProgress handoffProgress;
