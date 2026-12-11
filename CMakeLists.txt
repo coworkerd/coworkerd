@@ -179,6 +179,12 @@ add_executable(coworkerd-platform-definition-test EXCLUDE_FROM_ALL
   node/platform-definition-test.c++ node/platform-definition.c++ node/platform-fixture.c++)
 target_link_libraries(coworkerd-platform-definition-test PRIVATE common)
 add_test(NAME node-platform-definition COMMAND coworkerd-platform-definition-test)
+add_executable(coworkerd-websocket-transport-test EXCLUDE_FROM_ALL node/websocket-transport-test.c++)
+target_link_libraries(coworkerd-websocket-transport-test PRIVATE common)
+foreach(case writer handoff-read detach)
+  add_test(NAME node-websocket-transport-${case} COMMAND coworkerd-websocket-transport-test ${case})
+  set_tests_properties(node-websocket-transport-${case} PROPERTIES TIMEOUT 10)
+endforeach()
 add_executable(coworkerd-http-relay-test EXCLUDE_FROM_ALL node/http-relay-test.c++)
 target_link_libraries(coworkerd-http-relay-test PRIVATE common)
 foreach(case known unknown duplex-cancel execution-lifecycle)
@@ -560,7 +566,7 @@ endif()
 add_custom_target(check
   COMMAND "${CMAKE_CTEST_COMMAND}" --output-on-failure --no-tests=error -C $<CONFIG> ${COWORKERD_TEST_REPORT_ARGS}
   DEPENDS coworkerd-egress-outbound-test coworkerd-activation-deletion-test coworkerd-deployment-limits-test coworkerd-durable-channel-test coworkerd-node-contract-test coworkerd-process-culprit-test coworkerd-log-cleaning-test coworkerd-config-test
-    coworkerd-http-relay-test coworkerd-object-store-test coworkerd-membership-test coworkerd-v8-sandbox-test coworkerd-platform-definition-test coworkerd-platform-test coworkerd-tenancy-test
+    coworkerd-websocket-transport-test coworkerd-http-relay-test coworkerd-object-store-test coworkerd-membership-test coworkerd-v8-sandbox-test coworkerd-platform-definition-test coworkerd-platform-test coworkerd-tenancy-test
     coworkerd coworkerd-apiserver coworkerd-forwarding-loop-test coworkerd-loop-mailbox-test coworkerd-ingress-control-test coworkerd-peer-sessions-test coworkerd-native-rpc-session-test coworkerd-binding-rpc-test coworkerd-native-grant-test coworkerd-durable-parent-control-test
   USES_TERMINAL)
 

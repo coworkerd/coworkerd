@@ -2,6 +2,7 @@
 #include "invocation-contract.h"
 #include "invocation-leases.h"
 #include "websocket-handoff-progress.h"
+#include "websocket-transport.h"
 #include "admission-credits.h"
 #include "admission-finish.h"
 #include "event-loop.h"
@@ -4911,7 +4912,7 @@ public:
     capnp::MallocMessageBuilder message;
     std::map<uint32_t, rpc::ThreadedSocketFacet::Reader> byId;
   };
-  static constexpr size_t MAX_MESSAGE_BYTES = 32u << 20;
+  static constexpr size_t MAX_MESSAGE_BYTES = coworkerd::WebSocketReadSlot::MAX_MESSAGE_BYTES;
   static constexpr uint32_t CLOSE_GRACE_MS = 2000;
   // The close capnp's HTTP-over-capnp sends on a WebSocket whose request failed with OVERLOADED: workerd ends a request
   // that way when a limit ended it.
@@ -4949,75 +4950,8 @@ public:
     // Destroying this end aborts both directions. Keep it through native response settlement.
     kj::Own<kj::WebSocket> attachmentPipe;
   };
-  // HTTP server upgrades borrow the request's stream. Drop that stream before
-  // the request unwinds, while the registry still delivers the terminal event.
-  class DetachableWebSocket final: public kj::WebSocket {
-  public:
-    explicit DetachableWebSocket(kj::Own<kj::WebSocket> socket): socket(kj::mv(socket)) {}
-    void detach() {
-      transport.cancel(disconnected());
-      socket = nullptr;
-    }
-    kj::Promise<void> send(kj::ArrayPtr<const kj::byte> bytes) override {
-      if (socket.get() == nullptr) return disconnected();
-      return transport.wrap(socket->send(bytes));
-    }
-    kj::Promise<void> send(kj::ArrayPtr<const char> text) override {
-      if (socket.get() == nullptr) return disconnected();
-      return transport.wrap(socket->send(text));
-    }
-    kj::Promise<void> close(uint16_t code, kj::StringPtr reason) override {
-      if (socket.get() == nullptr) return disconnected();
-      return transport.wrap(socket->close(code, reason));
-    }
-    kj::Promise<Message> receive(size_t maxBytes) override {
-      if (socket.get() == nullptr) return disconnected();
-      return transport.wrap(socket->receive(maxBytes));
-    }
-    void disconnect() override { if (socket.get() != nullptr) socket->disconnect(); }
-    void abort() override { if (socket.get() != nullptr) socket->abort(); }
-    kj::Promise<void> whenAborted() override {
-      if (socket.get() == nullptr) return kj::READY_NOW;
-      return transport.wrap(socket->whenAborted());
-    }
-    uint64_t sentByteCount() override { return socket.get() == nullptr ? 0 : socket->sentByteCount(); }
-    uint64_t receivedByteCount() override { return socket.get() == nullptr ? 0 : socket->receivedByteCount(); }
-    kj::Maybe<kj::String> getPreferredExtensions(ExtensionsContext context) override {
-      return socket.get() == nullptr ? kj::Maybe<kj::String>(kj::none) : socket->getPreferredExtensions(context);
-    }
-
-  private:
-    static kj::Exception disconnected() { return KJ_EXCEPTION(DISCONNECTED, "the upgraded WebSocket request ended"); }
-    kj::Own<kj::WebSocket> socket;
-    kj::Canceler transport;
-  };
-  // Keep the socket's next receive alive when its original consumer pauses.
-  // The new consumer takes the same complete frame, including a pending close.
-  struct HandoffRead {
-    kj::Promise<void> wait(kj::WebSocket& socket) {
-      if (reading == kj::none) {
-        reading = socket.receive(MAX_MESSAGE_BYTES).then(
-            [this](kj::WebSocket::Message value) { message = kj::mv(value); },
-            [this](kj::Exception&& error) { failure = kj::mv(error); }).fork();
-      }
-      return KJ_ASSERT_NONNULL(reading).addBranch();
-    }
-    kj::WebSocket::Message take() {
-      reading = kj::none;
-      KJ_IF_SOME(error, failure) {
-        auto rejected = kj::mv(error);
-        failure = kj::none;
-        kj::throwRecoverableException(kj::mv(rejected));
-      }
-      auto value = kj::mv(KJ_ASSERT_NONNULL(message));
-      message = kj::none;
-      return value;
-    }
-  private:
-    kj::Maybe<kj::WebSocket::Message> message;
-    kj::Maybe<kj::Exception> failure;
-    kj::Maybe<kj::ForkedPromise<void>> reading;
-  };
+  using DetachableWebSocket = coworkerd::DetachableWebSocket;
+  using HandoffRead = coworkerd::WebSocketReadSlot;
   struct OriginalLegs {
     kj::Own<kj::WebSocket> client, worker;
     std::unique_ptr<HandoffRead> pendingClientRead, pendingWorkerRead;
@@ -5415,46 +5349,7 @@ private:
     }
   }
 
-  // Serialize writes on each side, including writes initiated by goAway().
-  // The relay owns the transport through completion of each queued write.
-  class Writer {
-  public:
-    Writer(): last(kj::Promise<void>(kj::READY_NOW).fork()), closed(false), closeCode(0) {}
-    kj::Promise<void> send(kj::WebSocket& socket, kj::WebSocket::Message message) {
-      if (closed) return kj::READY_NOW;
-      return enqueue([&socket, message = kj::mv(message)]() mutable -> kj::Promise<void> {
-        KJ_SWITCH_ONEOF(message) {
-          KJ_CASE_ONEOF(text, kj::String) { return socket.send(text).attach(kj::mv(text)); }
-          KJ_CASE_ONEOF(bytes, kj::Array<kj::byte>) { return socket.send(bytes).attach(kj::mv(bytes)); }
-          KJ_CASE_ONEOF(close, kj::WebSocket::Close) { KJ_FAIL_ASSERT("a close frame goes through close()"); }
-        }
-        KJ_UNREACHABLE;
-      });
-    }
-    kj::Promise<void> close(kj::WebSocket& socket, uint16_t code, std::string reason) {
-      if (closed) return kj::READY_NOW;
-      closed = true;
-      closeCode = code;
-      closeReason = reason;
-      return enqueue([&socket, code, reason = kj::str(kj::arrayPtr(reason.data(), reason.size()))]() mutable {
-        return socket.close(code, reason).attach(kj::mv(reason));
-      });
-    }
-    bool hasClosed() const { return closed; }
-    uint16_t sentCode() const { return closeCode; }
-    const std::string& sentReason() const { return closeReason; }
-  private:
-    template <typename Step>
-    kj::Promise<void> enqueue(Step&& step) {
-      auto next = last.addBranch().then(kj::fwd<Step>(step)).fork();
-      last = kj::mv(next);
-      return last.addBranch();
-    }
-    kj::ForkedPromise<void> last;
-    bool closed;
-    uint16_t closeCode;
-    std::string closeReason;
-  };
+  using Writer = coworkerd::WebSocketWriter;
 
   kj::Promise<void> writeManaged(kj::WebSocket::Message message) {
     if (const auto* test = std::getenv("COWORKERD_DO_TEST_LIFECYCLE_DIR")) {
