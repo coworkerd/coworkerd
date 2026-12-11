@@ -167,6 +167,9 @@ public:
   SelectedRequestService(SelectedIngressOwner& owner,
       std::shared_ptr<const SelectedIngressRequest> selected)
       : owner(owner), selected(std::move(selected)) {}
+  SelectedRequestService(SelectedIngressOwner& owner,
+      std::shared_ptr<const SelectedIngressRequest> selected, kj::Own<kj::HttpService> prepared)
+      : owner(owner), selected(std::move(selected)), prepared(kj::mv(prepared)) {}
   kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr url,
       const kj::HttpHeaders& headers, kj::AsyncInputStream& body, Response& response) override {
     KJ_REQUIRE(!used, "selected ingress request already consumed");
@@ -175,11 +178,16 @@ public:
       KJ_REQUIRE(selected->http->method == method && selected->http->url == url.cStr(),
           "selected ingress metadata changed after selection");
     }
+    if (prepared.get() != nullptr) {
+      return prepared->request(method, url, headers, body, response)
+          .attach(kj::mv(prepared), std::move(selected));
+    }
     return owner.requestSelected(std::move(selected), method, url, headers, body, response);
   }
 private:
   SelectedIngressOwner& owner;
   std::shared_ptr<const SelectedIngressRequest> selected;
+  kj::Own<kj::HttpService> prepared;
   bool used = false;
 };
 
@@ -290,12 +298,20 @@ public:
           kj::heap<SelectedRequestService>(owner, std::move(selected))));
       co_return;
     }
-    KJ_REQUIRE(prepared->policy.get() != nullptr, "prepared execution requires its CONTROL policy");
     if (!sender.isWaiting()) {
       context.getResults().setResult(Result::CANCELLED);
       co_return;
     }
-    auto control = newIngressExecutionControl(kj::mv(prepared->policy), factory, memory);
+    if (auto* http = std::get_if<PreparedIngressHttp>(&*prepared)) {
+      KJ_REQUIRE(http->service.get() != nullptr, "prepared HTTP result requires a service");
+      context.getResults().setResult(Result::PREPARED_HTTP);
+      context.getResults().setHttp(factory.kjToCapnp(
+          kj::heap<SelectedRequestService>(owner, std::move(selected), kj::mv(http->service))));
+      co_return;
+    }
+    auto& native = std::get<PreparedIngressExecution>(*prepared);
+    KJ_REQUIRE(native.policy.get() != nullptr, "prepared execution requires its CONTROL policy");
+    auto control = newIngressExecutionControl(kj::mv(native.policy), factory, memory);
     if (!control) {
       context.getResults().setResult(Result::CAPACITY);
       co_return;
@@ -303,7 +319,7 @@ public:
     // No await between capability reservation, grant publication and the reply.
     // A receiver must wait for this reply before taking the grant. Cancellation
     // drops the unconsumed grant; failed publication drops the CONTROL policy.
-    switch (sender.publish(std::move(prepared->grant))) {
+    switch (sender.publish(std::move(native.grant))) {
       case ExecutionGrantHandoff::Published::ACCEPTED:
         context.getResults().setControl(kj::mv(*control));
         context.getResults().setResult(Result::NATIVE); break;
@@ -372,8 +388,8 @@ public:
       auto request = gateway.prepareRequest(); request.setTicket(ticket);
       auto reply = co_await request.send();
       using Result = v1::rpc::SelectedIngress::Preparation;
-      if (reply.getResult() == Result::COMPATIBILITY) {
-        KJ_REQUIRE(reply.hasHttp() && !reply.hasControl(), "invalid compatibility preparation");
+      if (reply.getResult() == Result::COMPATIBILITY || reply.getResult() == Result::PREPARED_HTTP) {
+        KJ_REQUIRE(reply.hasHttp() && !reply.hasControl() && !receiver->take(), "invalid HTTP preparation");
         receiver.reset(); policyMemory.reset();
         auto service = factory.capnpToKj(reply.getHttp());
         co_return co_await service->request(method, url, headers, body, traced);

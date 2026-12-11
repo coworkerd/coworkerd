@@ -179,6 +179,9 @@ public:
   std::optional<NativeStartReports::Sender> reserveNativeStart(
       const std::shared_ptr<ProcessCall>& call, uint64_t leaseGeneration);
   void bindExecutionHttp(ExecutionReturnId id, ExecutionHttpCallbacks callbacks);
+  // CONTROL-only: consume already-published native facts before interpreting a
+  // transport failure. Does not poll the transport or create retry authority.
+  void drainExecutionReports();
   // Final CONTROL-side claim before the grant leaves. Binds the lease once;
   // it neither creates a capability nor submits a native attempt.
   void claimTrackedExecution(const std::shared_ptr<ProcessCall>& call, const ExecutionGrant& grant,

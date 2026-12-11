@@ -34,6 +34,7 @@ import { durableWebSocketAdmission, forwardedWebSocketAdmission, webSocketResour
   from './websocket-resource-admission.mjs';
 import { forwardedParkedWebSocketHandoff, parkedWebSocketHomePeerProof, parkedWebSocketLifecycle, parkedWebSocketBusyHandoff }
   from './parked-websocket.mjs';
+import { acceptingNativeHttp } from './accepting-native-http.mjs';
 import { configureLocalHttpRelay, forwardingLoopHttpDrain, localHttpRelay } from './local-http-relay.mjs';
 import { forwardingLoopWebSocket } from './forwarding-loop.mjs';
 import { syscallRegression } from './syscall-cases.mjs';
@@ -151,6 +152,23 @@ function defaultSuites() {
     } },
     { selected: [['local-http-relay', localHttpRelay]], options: {
       singleNode: true, configureNode: configureLocalHttpRelay,
+    } },
+    ...[1, 2, 4].map(loops => ({
+      selected: [[`accepting-native-http-${loops}`, cluster => acceptingNativeHttp(cluster, loops)]],
+      options: {
+        singleNode: true,
+        configureNode: () => ({ ingressPlacement: false, processPool: { count: 1 }, durableObjects: { processes: 0 } }),
+        nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: String(loops) }),
+      },
+    })),
+    { selected: [['accepting-native-http-lifecycle', localHttpRelay]], options: {
+      singleNode: true, configureNode: () => ({ ...configureLocalHttpRelay(), ingressPlacement: false }),
+      nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: '2' }),
+    } },
+    { selected: [['accepting-native-http-drain', forwardingLoopHttpDrain]], options: {
+      singleNode: true,
+      configureNode: () => ({ ...configureLocalHttpRelay(), ingressPlacement: false, quarantineProcesses: 0, drainTimeoutMs: 15000 }),
+      nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: '1' }),
     } },
     { selected: [['forwarding-loop-http', localHttpRelay], ['forwarding-loop-websocket', forwardingLoopWebSocket]],
       options: {

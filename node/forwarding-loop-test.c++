@@ -27,13 +27,13 @@ class OwnerService final: public coworkerd::SelectedIngressOwner {
 public:
   explicit OwnerService(const kj::HttpHeaderTable& table): table(table) {}
   bool usesNativeIngressPreparation() const override { return true; }
-  kj::Promise<std::optional<coworkerd::PreparedIngressExecution>> prepareSelected(
+  kj::Promise<std::optional<coworkerd::PreparedIngressResult>> prepareSelected(
       std::shared_ptr<const coworkerd::SelectedIngressRequest> selected) override {
     KJ_REQUIRE(std::this_thread::get_id() == owner);
     if (prepareNative) return prepareNative(std::move(selected));
-    return std::optional<coworkerd::PreparedIngressExecution>{};
+    return std::optional<coworkerd::PreparedIngressResult>{};
   }
-  std::function<kj::Promise<std::optional<coworkerd::PreparedIngressExecution>>(
+  std::function<kj::Promise<std::optional<coworkerd::PreparedIngressResult>>(
       std::shared_ptr<const coworkerd::SelectedIngressRequest>)> prepareNative;
   kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders&,
       kj::AsyncInputStream& input, Response& response) override {
@@ -184,12 +184,33 @@ void preparationRpc() {
     public:
       PreparationOwner(std::function<ExecutionGrant()> produce, const kj::HttpHeaderTable& table)
           : produce(std::move(produce)), table(table) {}
-      kj::Promise<std::optional<PreparedIngressExecution>> prepareSelected(
+      kj::Promise<std::optional<PreparedIngressResult>> prepareSelected(
           std::shared_ptr<const SelectedIngressRequest> selected) override {
         KJ_REQUIRE(std::this_thread::get_id() == control && selected->http.has_value());
         KJ_REQUIRE(selected->http->method == kj::HttpMethod::POST && selected->http->url == "/prepared?one=1");
         ++prepared;
         KJ_DEFER(++finished);
+        if (preparedHttp) {
+          class Http final: public kj::HttpService {
+          public:
+            explicit Http(PreparationOwner& owner): owner(owner) { ++owner.httpCreated; }
+            ~Http() noexcept(false) { KJ_REQUIRE(std::this_thread::get_id() == owner.control); ++owner.httpDestroyed; }
+            kj::Promise<void> request(kj::HttpMethod, kj::StringPtr, const kj::HttpHeaders&,
+                kj::AsyncInputStream&, Response& response) override {
+              KJ_REQUIRE(std::this_thread::get_id() == owner.control); ++owner.httpRequests;
+              auto out = response.send(202, "Accepted", kj::HttpHeaders(owner.table), uint64_t(0));
+              return kj::READY_NOW;
+            }
+          private:
+            PreparationOwner& owner;
+          };
+          auto http = kj::heap<Http>(*this);
+          if (hold) {
+            auto signal = kj::newPromiseAndFulfiller<void>(); gate = kj::mv(signal.fulfiller);
+            co_await signal.promise;
+          }
+          co_return PreparedIngressResult(PreparedIngressHttp{kj::mv(http)});
+        }
         if (!native) co_return std::nullopt;
         auto grant = produce();
         KJ_REQUIRE(!failAfterReservation, "fixture preparation failed after reserving returns");
@@ -216,7 +237,7 @@ void preparationRpc() {
           auto signal = kj::newPromiseAndFulfiller<void>(); gate = kj::mv(signal.fulfiller);
           co_await signal.promise;
         }
-        co_return std::optional<PreparedIngressExecution>(PreparedIngressExecution{std::move(grant), kj::mv(policy)});
+        co_return std::optional<PreparedIngressResult>(PreparedIngressExecution{std::move(grant), kj::mv(policy)});
       }
       kj::Promise<void> request(kj::HttpMethod, kj::StringPtr, const kj::HttpHeaders&,
           kj::AsyncInputStream&, Response&) override { KJ_FAIL_REQUIRE("unexpected control route"); }
@@ -231,6 +252,8 @@ void preparationRpc() {
       }
       void observeForwardingRefusals(uint64_t) override {}
       bool native = false, hold = false, failAfterReservation = false, missingPolicy = false;
+      bool preparedHttp = false;
+      unsigned httpCreated = 0, httpDestroyed = 0, httpRequests = 0;
       unsigned policyCreated = 0, policyDestroyed = 0, policyCompletions = 0;
       uint64_t completedSequence = 0;
       unsigned prepared = 0, finished = 0, requests = 0;
@@ -404,6 +427,62 @@ void preparationRpc() {
       returned();
     }
     pumpUntil([&] { return owner.policyCreated == owner.policyDestroyed; });
+    owner.preparedHttp = true;
+    owner.hold = false;
+    const auto compatibilityRequests = owner.requests;
+    // A preparation that already reserved/selected a response never reruns
+    // compatibility admission. Its retained state is also released on loss.
+    for (unsigned mode: {0u, 1u, 2u}) {
+      const auto priorDestroyed = owner.httpDestroyed;
+      {
+        auto receiver = ExecutionGrantHandoff::reserve(memory); KJ_REQUIRE(receiver.has_value());
+        auto selected = select(*receiver);
+        auto reply = prepare(mailbox->put(selected)).wait(io.waitScope);
+        KJ_REQUIRE(reply.getResult() == Result::PREPARED_HTTP && reply.hasHttp() && !reply.hasControl());
+        KJ_REQUIRE(!receiver->take() && budgets.size() == 0 && starts.size() == 0);
+        auto http = factory.capnpToKj(reply.getHttp());
+        class Response final: public kj::HttpService::Response {
+        public:
+          kj::Own<kj::AsyncOutputStream> send(uint status, kj::StringPtr, const kj::HttpHeaders&,
+              kj::Maybe<uint64_t>) override { KJ_REQUIRE(status == 202); return kj::heap<kj::NullStream>(); }
+          kj::Own<kj::WebSocket> acceptWebSocket(const kj::HttpHeaders&) override { KJ_FAIL_REQUIRE("unexpected upgrade"); }
+        } response;
+        kj::NullStream body;
+        const auto priorRequests = owner.httpRequests;
+        if (mode == 0) {
+          http->request(kj::HttpMethod::POST, "/prepared?one=1", headers, body, response).wait(io.waitScope);
+          KJ_REQUIRE(owner.httpRequests == priorRequests + 1);
+          KJ_REQUIRE(kj::runCatchingExceptions([&] {
+            http->request(kj::HttpMethod::POST, "/prepared?one=1", headers, body, response).wait(io.waitScope);
+          }) != kj::none && owner.httpRequests == priorRequests + 1);
+        } else if (mode == 1) {
+          KJ_REQUIRE(kj::runCatchingExceptions([&] {
+            http->request(kj::HttpMethod::POST, "/different", headers, body, response).wait(io.waitScope);
+          }) != kj::none && owner.httpRequests == priorRequests);
+        } // mode2 drops the reply without invoking its HTTP capability.
+        KJ_REQUIRE(owner.requests == compatibilityRequests);
+      }
+      pumpUntil([&] { return owner.httpDestroyed == priorDestroyed + 1; });
+    }
+    owner.hold = true;
+    for (bool cancelRpc: {false, true}) {
+      owner.gate = nullptr;
+      auto receiver = ExecutionGrantHandoff::reserve(memory); KJ_REQUIRE(receiver.has_value());
+      auto selected = select(*receiver);
+      const auto priorFinished = owner.finished, priorDestroyed = owner.httpDestroyed;
+      {
+        auto pending = prepare(mailbox->put(selected));
+        pumpUntil([&] { return owner.gate.get() != nullptr; });
+        receiver.reset();
+        if (!cancelRpc) {
+          owner.gate->fulfill();
+          KJ_REQUIRE(pending.wait(io.waitScope).getResult() == Result::CANCELLED);
+        }
+      }
+      pumpUntil([&] { return owner.finished == priorFinished + 1 && owner.httpDestroyed == priorDestroyed + 1; });
+      KJ_REQUIRE(owner.requests == compatibilityRequests && budgets.size() == 0 && starts.size() == 0);
+    }
+    KJ_REQUIRE(owner.httpCreated == owner.httpDestroyed);
     KJ_REQUIRE(policyMemory->snapshot() == NativeExecutionByteBudget::Totals{});
     KJ_REQUIRE(mailbox->size() == 0);
   }
@@ -642,14 +721,14 @@ void test(unsigned count) {
       coworkerd::ExecutionBudgetReturns& budgets;
       std::thread::id thread;
     };
-    owner.prepareNative = [&](auto selected) -> kj::Promise<std::optional<coworkerd::PreparedIngressExecution>> {
+    owner.prepareNative = [&](auto selected) -> kj::Promise<std::optional<coworkerd::PreparedIngressResult>> {
       KJ_REQUIRE(selected->http->url == "/native-refused");
       coworkerd::ExecutionGrant grant("fixture", 1, 2, "fixture", 3, "hash", "{}", false);
       grant.nativeStart = starts.reserve(1, 2, 3); grant.budgetReturn = budgets.reserve("fixture", 1, 2, 3);
       grant.destination = std::make_shared<coworkerd::ExecutionDestination>("fixture", 3, "127.0.0.1:invalid");
       auto epoch = std::make_shared<coworkerd::ExecutionIncarnationPublication>(); epoch->publish("fixture");
       grant.nodeIncarnation = std::move(epoch);
-      return std::optional<coworkerd::PreparedIngressExecution>(coworkerd::PreparedIngressExecution{
+      return std::optional<coworkerd::PreparedIngressResult>(coworkerd::PreparedIngressExecution{
           std::move(grant), kj::heap<Policy>(state, starts, budgets)});
     };
     auto socket = address->connect().wait(io.waitScope);

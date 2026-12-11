@@ -13,6 +13,7 @@
 #include <string>
 #include <utility>
 #include <vector>
+#include <variant>
 
 namespace coworkerd {
 
@@ -127,6 +128,13 @@ struct PreparedIngressExecution {
   kj::Own<IngressExecutionPolicy> policy;
 };
 
+// Preparation may already have refused or selected a remote execution. This
+// service owns that result; invoking it must not repeat routing or admission.
+struct PreparedIngressHttp {
+  kj::Own<kj::HttpService> service;
+};
+using PreparedIngressResult = std::variant<PreparedIngressExecution, PreparedIngressHttp>;
+
 // Read only on the control owner; a snapshot selection is not live authority.
 inline std::pair<std::string, std::string> selectedIngressRefusal(
     const DeploymentState& deployment, const TenantView* tenants,
@@ -149,10 +157,12 @@ public:
   virtual bool usesNativeIngressPreparation() const { return false; }
   // CONTROL only. nullopt means no admission/preparation side effects: the
   // caller may use the returned compatibility HTTP service exactly once.
-  // Implementations return a grant and its CONTROL policy after registration;
+  // A prepared result owns either a grant and its CONTROL policy or the
+  // already-prepared HTTP response/execution; it must never repeat admission.
+  // Implementations return native grants only after CONTROL registration;
   // cancellation of this promise must release any unfinished preparation.
-  virtual kj::Promise<std::optional<PreparedIngressExecution>> prepareSelected(
-      std::shared_ptr<const SelectedIngressRequest>) { return std::optional<PreparedIngressExecution>{}; }
+  virtual kj::Promise<std::optional<PreparedIngressResult>> prepareSelected(
+      std::shared_ptr<const SelectedIngressRequest>) { return std::optional<PreparedIngressResult>{}; }
   // Called only on the control owner, including the final drain flush.
   virtual void observeForwardingRefusals(uint64_t count) = 0;
   virtual kj::Promise<void> requestSelected(std::shared_ptr<const SelectedIngressRequest> selected,

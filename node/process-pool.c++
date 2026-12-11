@@ -4095,6 +4095,7 @@ std::optional<NativeStartReports::Sender> ProcessPool::reserveNativeStart(
   if (!call->clientState) return {};
   return sender;
 }
+void ProcessPool::drainExecutionReports() { impl->nativeStarts->drain(); }
 void ProcessPool::bindExecutionHttp(ExecutionReturnId id, ExecutionHttpCallbacks callbacks) {
   impl->nativeStarts->bindHttp(id, std::move(callbacks));
 }

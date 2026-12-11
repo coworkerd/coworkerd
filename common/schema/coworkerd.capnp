@@ -1401,5 +1401,8 @@ interface SelectedIngress {
     native @1;
     cancelled @2;
     capacity @3;
+    # A one-shot HTTP result from preparation (refusal or an existing remote
+    # execution). It does not call compatibility routing/admission again.
+    preparedHttp @4;
   }
 }

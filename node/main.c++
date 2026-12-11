@@ -2577,6 +2577,7 @@ public:
               << "\",\"reason\":\"" << jsonEscape(cleanReason(failure.reason)) << "\",\"source\":\"" << source
               << "\",\"rerouted\":" << (rerouted ? "true" : "false") << ",\"observedAtUnixMs\":" << wallTimeMsForTest() << "}" << std::endl;
   }
+  void drainExecutionReports() { runtime.drainExecutionReports(); }
   void recordHttpForward(bool direct) {
     ++(direct ? directHttpRequests : bridgedHttpRequests);
   }
@@ -11005,6 +11006,116 @@ private:
   }
 };
 
+// Owned only by CONTROL. Native lease transitions come from the accepting
+// owner's reserved reports, never from a delayed capability destruction time.
+struct PreparedIngressLifetime {
+  explicit PreparedIngressLifetime(ServerCore& server): server(server), timing(pathTiming("ingress")) {
+    server.ingressBegin();
+  }
+  ~PreparedIngressLifetime() { end(); }
+  void end() {
+    if (ended) return;
+    ended = true;
+    server.endThreadedColdRoute(coldRoute);
+    server.ingressEnd();
+  }
+  std::string coldRoute;
+  ServerCore& server;
+  SharedPathTiming timing;
+  std::shared_ptr<coworkerd::RequestLease> lease;
+  bool ended = false;
+};
+
+class PreparedIngressResponseService final: public kj::HttpService {
+public:
+  PreparedIngressResponseService(kj::Own<kj::HttpService> inner,
+      std::shared_ptr<PreparedIngressLifetime> life)
+      : inner(kj::mv(inner)), life(std::move(life)) {}
+  kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
+      kj::AsyncInputStream& body, Response& response) override {
+    KJ_DEFER(life->end());
+    co_await inner->request(method, url, headers, body, response);
+  }
+private:
+  kj::Own<kj::HttpService> inner;
+  std::shared_ptr<PreparedIngressLifetime> life;
+};
+
+class LocalIngressExecutionPolicy final: public coworkerd::IngressExecutionPolicy {
+public:
+  LocalIngressExecutionPolicy(ServerCore& server, const kj::HttpHeaderTable& headers,
+      std::shared_ptr<AdmissionSlot> slot, std::shared_ptr<PreparedIngressLifetime> life, std::string target)
+      : server(server), headers(headers), slot(std::move(slot)), life(std::move(life)), target(std::move(target)) {}
+  kj::Promise<void> watchExit() override {
+    auto exit = slot->process->onExit().exclusiveJoin(server.ingressCutoff());
+    if (life->lease) exit = kj::mv(exit).exclusiveJoin(life->lease->whenClosed().then([]() -> kj::Promise<void> {
+      return KJ_EXCEPTION(DISCONNECTED, "caller lease ended during execution");
+    }));
+    return exit;
+  }
+  kj::Promise<coworkerd::IngressFailureResolution> failure(coworkerd::IngressExecutionFailure value) override {
+    server.drainExecutionReports();
+    auto error = kj::Exception(value.type, __FILE__, __LINE__, kj::str(value.detail.c_str()));
+    if (ServerCore::drainCut(error)) {
+      server.countCutIngress();
+      if (value.responseStatus != 0) co_return coworkerd::IngressFailureResolution{};
+      co_return refusal(503, "RESULT_UNCERTAIN", "request cut at the Server's drain deadline");
+    }
+    // Match the existing admission wrapper's crash observation/quarantine
+    // ordering before exposing its HTTP failure to the caller.
+    try { co_await slot->process->rejectAfterCrash(error.clone()); }
+    catch (const kj::Exception&) {}
+    server.drainExecutionReports();
+    if (value.opening) {
+      auto result = server.ordinaryOpenFailure(*slot, error);
+      server.observeLocalRefusal(result, "localIngress");
+      co_return coworkerd::IngressFailureResolution{kj::heap<LeaseRejectionHttpService>(
+          headers, result.status, statusText(result.status), refusalBody(result, slot->deadline))};
+    }
+    auto code = limitCode();
+    if (value.responseStatus != 0) {
+      slot->report(value.responseStatus, code);
+      co_return coworkerd::IngressFailureResolution{};
+    }
+    const auto platform = rpcFailureCode(error);
+    if (platform == "NOT_SUPPORTED" || platform == "PROCESS_MEMORY_PRESSURE" || platform == "DO_CODE_UPDATED")
+      code = platform;
+    if (code.empty()) code = "RESULT_UNCERTAIN";
+    const auto status = code == "NOT_SUPPORTED" ? 501u : 503u;
+    slot->report(status, code);
+    co_return refusal(status, code, code == "DO_CODE_UPDATED"
+        ? "Durable Object reset because its code was updated" : value.detail);
+  }
+  void responseDone(int64_t, uint64_t) override {
+    // Native reports retain the exact response-end/release timestamps and
+    // preserve their order even if CONTROL was delayed. Do not start a second
+    // lease deadline from receipt time (or replace a prior cancellation).
+    server.drainExecutionReports();
+    life->end();
+    pathMark(life->timing, "response-end");
+    if (life->timing) life->timing->emit();
+  }
+  void lateFailure(coworkerd::IngressExecutionFailure value, uint64_t completedAt) override {
+    auto error = kj::Exception(value.type, __FILE__, __LINE__, kj::str(value.detail.c_str()));
+    server.lateBackendFailure(target, error, completedAt);
+  }
+private:
+  std::string limitCode() const {
+    if (slot->process->processMemoryPressure()) return "PROCESS_MEMORY_PRESSURE";
+    if (slot->process->memoryLimitExceeded()) return "MEMORY_LIMIT_EXCEEDED";
+    if (slot->process->cpuLimitExceeded()) return "CPU_LIMIT_EXCEEDED";
+    return {};
+  }
+  coworkerd::IngressFailureResolution refusal(uint status, const std::string& code, const std::string& reason) {
+    return {kj::heap<LeaseRejectionHttpService>(headers, status, statusText(status), rejectionJson(code, reason, 0))};
+  }
+  ServerCore& server;
+  const kj::HttpHeaderTable& headers;
+  std::shared_ptr<AdmissionSlot> slot;
+  std::shared_ptr<PreparedIngressLifetime> life;
+  std::string target;
+};
+
 class GatewayService final: public coworkerd::SelectedIngressOwner, public kj::HttpServerCallbacks {
 public:
   GatewayService(
@@ -11030,6 +11141,38 @@ public:
     return requestSelected({}, method, url, headers, requestBody, response);
   }
 
+  bool usesNativeIngressPreparation() const override { return true; }
+
+  kj::Promise<std::optional<coworkerd::PreparedIngressResult>> prepareSelected(
+      std::shared_ptr<const coworkerd::SelectedIngressRequest> selected) override {
+    KJ_REQUIRE(selected != nullptr && selected->http.has_value());
+    // Compatibility must be decided before any live admission/preparation.
+    // Placement still owns its per-candidate open/accept/retry handshake; until
+    // that handshake is transported it must not be bypassed by a final grant.
+    const auto& selection = selected->selection;
+    if (selection.kind != coworkerd::DeploymentState::Selection::Kind::SELECTED ||
+        selection.version->assets || selected->path.starts_with("/__coworkerd/") ||
+        (server.placementConfig().ingressPlacement && !server.placementConfig().hasPlacement(selection.version->workerId)))
+      co_return std::nullopt;
+    kj::HttpHeaders headers(headerTable);
+    for (const auto& [name, value]: selected->http->headers) headers.addPtrPtr(name.c_str(), value.c_str());
+    if (headers.isWebSocket()) co_return std::nullopt;
+    auto life = std::make_shared<PreparedIngressLifetime>(server);
+    try {
+      co_return co_await prepareLocalIngress(std::move(selected), life).exclusiveJoin(
+          server.ingressCutoff().then([]() -> std::optional<coworkerd::PreparedIngressResult> {
+        KJ_FAIL_REQUIRE("drain cutoff resolved without rejection");
+      }));
+    } catch (const kj::Exception& error) {
+      if (ServerCore::drainCut(error)) {
+        server.countCutIngress();
+        co_return preparedResponse(503, rejectionJson("RESULT_UNCERTAIN", "request cut at the Server's drain deadline", 0), life);
+      }
+      std::cerr << "[server] ingress preparation failed: " << cleanReason(error.getDescription().cStr()) << std::endl;
+      co_return preparedResponse(500, rejectionJson("RESULT_UNCERTAIN", "Coworkerd execution failed", 0), life);
+    }
+  }
+
   void observeForwardingRefusals(uint64_t count) override {
     InvocationRejection refusal{503, "OVERLOADED", ""};
     server.observeLocalRefusal(refusal, "localIngress", count);
@@ -11044,22 +11187,25 @@ public:
     });
     // A request (not a management endpoint) still in flight at the drain deadline is cut.
     if (!std::string_view(url.cStr()).starts_with("/__coworkerd/")) request = request.exclusiveJoin(server.ingressCutoff());
-    return request.catch_([this, ptr = tracked.get()](kj::Exception&& error)
-        -> kj::Promise<void> {
-      if (ServerCore::drainCut(error)) {
-        server.countCutIngress();
-        std::cerr << "[server] RESULT_UNCERTAIN: ingress request cut at the drain deadline" << std::endl;
-        if (ptr->hasStarted()) return std::move(error);
-        return sendText(*ptr, 503, "Service Unavailable",
-            rejectionJson("RESULT_UNCERTAIN", "request cut at the Server's drain deadline", 0), "application/json");
-      }
-      std::cerr << "[server] request failed: " << cleanReason(error.getDescription().cStr()) << std::endl;
-      if (ptr->hasStarted()) return std::move(error);
-      return ptr->sendError(500, "Coworkerd execution failed", headerTable);
+    return request.catch_([this, ptr = tracked.get()](kj::Exception&& error) -> kj::Promise<void> {
+      return requestFailure(*ptr, kj::mv(error));
     }).attach(std::move(tracked));
   }
 
 private:
+  kj::Promise<void> requestFailure(TrackingHttpResponse& response, kj::Exception error) {
+    if (ServerCore::drainCut(error)) {
+      server.countCutIngress();
+      std::cerr << "[server] RESULT_UNCERTAIN: ingress request cut at the drain deadline" << std::endl;
+      if (response.hasStarted()) return std::move(error);
+      return sendText(response, 503, "Service Unavailable",
+          rejectionJson("RESULT_UNCERTAIN", "request cut at the Server's drain deadline", 0), "application/json");
+    }
+    std::cerr << "[server] request failed: " << cleanReason(error.getDescription().cStr()) << std::endl;
+    if (response.hasStarted()) return std::move(error);
+    return response.sendError(500, "Coworkerd execution failed", headerTable);
+  }
+
   struct LocalRootFailure { uint status; std::string body; };
   struct LocalRootExecution {
     ServerCore::RootPreparation preparation;
@@ -11124,6 +11270,116 @@ private:
       server.observeLocalRefusal(failure, "localIngress");
       co_return localFailure(failure, deadline);
     }
+  }
+
+  coworkerd::PreparedIngressResult preparedResponse(uint status, std::string body,
+      std::shared_ptr<PreparedIngressLifetime> life) {
+    return coworkerd::PreparedIngressHttp{kj::heap<PreparedIngressResponseService>(
+        kj::heap<LeaseRejectionHttpService>(headerTable, status, statusText(status), std::move(body)), std::move(life))};
+  }
+
+  class PreparedLocalHttp final: public kj::HttpService {
+  public:
+    PreparedLocalHttp(GatewayService& owner, LocalRootExecution local,
+        std::shared_ptr<PreparedIngressLifetime> life, std::string host)
+        : owner(owner), local(kj::mv(local)), life(std::move(life)), host(std::move(host)) {}
+    ~PreparedLocalHttp() noexcept(false) {
+      life->lease->abandonAt(owner.server.clock().now());
+    }
+    kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
+        kj::AsyncInputStream& body, Response& response) override {
+      auto tracked = kj::heap<TrackingHttpResponse>(response);
+      auto exchange = run(method, url, headers, body, *tracked).exclusiveJoin(owner.server.ingressCutoff());
+      return exchange.catch_([this, ptr = tracked.get()](kj::Exception&& error) {
+        return owner.requestFailure(*ptr, kj::mv(error));
+      }).attach(kj::mv(tracked), kj::defer([life = life] { life->end(); }));
+    }
+  private:
+    kj::Promise<void> run(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
+        kj::AsyncInputStream& body, Response& response) {
+      OpenEvent opened{nullptr, kj::READY_NOW};
+      std::optional<InvocationRejection> processFailure;
+      try { opened = owner.server.startExecutionPreparation(kj::mv(local.preparation)); }
+      catch (const ProcessUnavailable& error) { processFailure = owner.server.processRefusal(error, true); }
+      if (processFailure) {
+        owner.server.observeLocalRefusal(*processFailure, "localIngress");
+        co_return co_await owner.sendText(response, processFailure->status, statusText(processFailure->status),
+            refusalBody(*processFailure, local.slot->deadline), "application/json");
+      }
+
+      auto release = std::move(opened.requestReleased); opened.requestReleased = {};
+      KJ_DEFER(if (release) release((owner.server.clock().now() - kj::origin<kj::TimePoint>()) / kj::NANOSECONDS));
+      kj::Maybe<kj::Exception> failed;
+      try { co_await kj::mv(opened.ready); }
+      catch (const kj::Exception& error) { failed = error.clone(); }
+      KJ_IF_SOME(error, failed) {
+        const auto failure = owner.server.ordinaryOpenFailure(*local.slot, error);
+        owner.server.observeLocalRefusal(failure, "localIngress");
+        co_return co_await owner.sendText(response, failure.status, statusText(failure.status),
+            refusalBody(failure, local.slot->deadline), "application/json");
+      }
+      opened.ready = kj::READY_NOW;
+      co_await owner.forwarder.forward(std::move(opened), method, kj::str("http://", host.c_str(), url),
+          headers.clone(), body, response, life->lease, life->timing, local.targetKey, {});
+    }
+  private:
+    GatewayService& owner;
+    LocalRootExecution local;
+    std::shared_ptr<PreparedIngressLifetime> life;
+    std::string host;
+  };
+
+  kj::Promise<std::optional<coworkerd::PreparedIngressResult>> prepareLocalIngress(
+      std::shared_ptr<const coworkerd::SelectedIngressRequest> selected,
+      std::shared_ptr<PreparedIngressLifetime> life) {
+    const auto deadline = server.rootDeadline();
+    const auto reject = [&](const InvocationRejection& failure) {
+      server.observeLocalRefusal(failure, "localIngress");
+      return preparedResponse(failure.status, refusalBody(failure, deadline), life);
+    };
+    if (server.draining()) {
+      server.countDrainRefusal("localIngress");
+      co_return reject(server.drainingRefusal(true));
+    }
+    auto selection = selected->selection;
+    server.noteSelectedRoute(selection);
+    if (auto unavailable = server.selectedIngressRefusal(selection); !unavailable.first.empty())
+      co_return reject(server.refusal(unavailable.first, unavailable.second, 503, true));
+    if (auto unavailable = server.tenantUnavailable(coworkerd::tenantOf(selection.version->workerId)); !unavailable.empty())
+      co_return reject(server.refusal("TENANT_UNAVAILABLE", unavailable, 503, true));
+    if (server.requestDescriptorsOverBudget())
+      co_return reject(server.nodeResourceRefusal("node descriptors", true));
+    life->coldRoute = server.beginThreadedColdRoute(*selection.version);
+    if (!life->coldRoute.empty()) {
+      pathMark(life->timing, "cold-yield-start");
+      co_await coworkerd::yieldForIngress(server.clock());
+      pathMark(life->timing, "cold-yield-end");
+    }
+    if (life->timing) life->timing->target = selection.version->key();
+    pathMark(life->timing, "route");
+    if (auto refused = server.nodeDaemonMemoryRefusal(true, false)) co_return reject(*refused);
+    life->lease = std::make_shared<coworkerd::RequestLease>(server.clock());
+    auto localResult = co_await prepareLocalRoot(std::move(selection), deadline, life->lease, life->timing);
+    if (localResult.is<LocalRootFailure>()) {
+      auto& failure = localResult.get<LocalRootFailure>();
+      co_return preparedResponse(failure.status, std::move(failure.body), life);
+    }
+    auto& local = localResult.get<LocalRootExecution>();
+    try {
+      auto grant = server.releaseIngressExecution(local.preparation);
+      if (grant) {
+        auto policy = kj::heap<LocalIngressExecutionPolicy>(server, headerTable, local.slot, life, local.targetKey);
+        server.recordHttpForward(true);
+        co_return coworkerd::PreparedIngressResult(coworkerd::PreparedIngressExecution{std::move(*grant), kj::mv(policy)});
+      }
+    } catch (const ProcessUnavailable& error) {
+      co_return reject(server.processRefusal(error, true));
+    }
+    // A fixture/nontransferable preparation already owns its reservation. Run
+    // exactly that preparation, rather than returning compatibility and doing
+    // route/admission/load/preparation a second time.
+    co_return coworkerd::PreparedIngressResult(coworkerd::PreparedIngressHttp{
+        kj::heap<PreparedLocalHttp>(*this, kj::mv(local), std::move(life), selected->host)});
   }
 
   kj::Promise<void> routeRequest(
