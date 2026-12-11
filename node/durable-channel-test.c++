@@ -1120,6 +1120,29 @@ struct DurableLogChannelTest {
         log.fenceOwner(ns, 5, 3, "test", false);
         KJ_REQUIRE(log.knownEpoch(ns, 5) == 4);
       });
+      // Until the namespace is gone from the catalog. One that the catalog has never had is too new for it.
+      const std::string another(64, 'b'), newer(64, 'c');
+      const auto catalog = [&](std::vector<std::string> namespaces) {
+        auto owners = std::make_shared<DeploymentState::NamespaceOwners>();
+        for (auto& id : namespaces) owners->emplace(id, DeploymentState::NamespaceOwner{.tenant = "tenant"});
+        for (int i = 0; i < 200; ++i) owners->emplace(std::to_string(i), DeploymentState::NamespaceOwner{});
+        port.setCatalog({std::move(owners), {}});
+      };
+      for (const auto& id : {ns, another, newer})
+        for (uint32_t shard : {0u, 7u, 1023u}) port.shardEpochLearned(id, shard, 8, {});
+      catalog({ns, another});
+      catalog({another});
+      onLog(port, [](DurableLog&) {});
+      catalog({ns, another});
+      onLog(port, [](DurableLog&) {});
+      catalog({another});
+      onLog(port, [](DurableLog&) {});
+      duringLog(port, [](DurableLog& log) { return log.timer.afterDelay(5 * kj::MILLISECONDS); }).wait(io.waitScope);
+      onLog(port, [&](DurableLog& log) {
+        for (uint32_t shard : {0u, 7u, 1023u})
+          KJ_REQUIRE(log.knownEpoch(ns, shard) < 8 && log.knownEpoch(another, shard) == 8 && log.knownEpoch(newer, shard) == 8);
+        KJ_REQUIRE(log.knownEpoch(ns, 5) == 4, "a fence stays");
+      });
     }
   }
 

@@ -9045,6 +9045,25 @@ bool DurableLog::Catalog::active(const std::string& namespaceId) const {
   return found != namespaces->end() && found->second.active();
 }
 
+void DurableLog::setCatalog(Catalog applied) {
+  auto before = std::exchange(catalog, std::move(applied));
+  if (before.namespaces && catalog.namespaces && before.namespaces != catalog.namespaces)
+    tasks.add(forgetNamespaces(std::move(before.namespaces)));
+}
+
+// Drops what was learned of the shards of every namespace that was in the catalog and is not in it any more. One that
+// never was is newer than the catalog.
+kj::Promise<void> DurableLog::forgetNamespaces(std::shared_ptr<const DeploymentState::NamespaceOwners> before) {
+  StartupSlice budget(true);
+  for (const auto& [namespaceId, owner] : *before) {
+    if (!namespaceRegistered(namespaceId)) {
+      learnedShardEpochs.erase(learnedShardEpochs.lower_bound({namespaceId, 0}),
+          learnedShardEpochs.upper_bound({namespaceId, UINT32_MAX}));
+    }
+    if (budget.elapsed()) { co_await timer.afterDelay(0 * kj::MILLISECONDS); budget.reset(); }
+  }
+}
+
 bool DurableLog::namespaceRegistered(const std::string& namespaceId) const {
   return catalog.namespaces && catalog.namespaces->contains(namespaceId);
 }

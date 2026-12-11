@@ -383,7 +383,7 @@ public:
     // The tenant's durableObjectBytes quota (0: none).
     uint64_t quotaBytes(const std::string& tenant) const;
   };
-  void setCatalog(Catalog applied) { catalog = std::move(applied); }
+  void setCatalog(Catalog applied);
   // The shard is owned at this epoch, by whichever node. As a peer the log refuses the records of every earlier one.
   // `predecessor`, if this node has taken it: the object of the epoch before, which a recovery need not read again.
   void shardEpochLearned(const std::string& namespaceId, uint32_t shard, uint64_t shardEpoch,
@@ -1128,6 +1128,7 @@ private:
   kj::Promise<void> uploadSnapshotPart(std::string namespaceId, std::string objectId, uint64_t sequence,
       uint32_t facetId, uint64_t part, std::string bytes);
   kj::Promise<void> housekeeping();
+  kj::Promise<void> forgetNamespaces(std::shared_ptr<const DeploymentState::NamespaceOwners> before);
   void scheduleIdleCheckpoint(Object& object);
   kj::Promise<void> checkpointIdleObjects(double now);
   kj::Promise<void> resealEarlier();
@@ -1420,7 +1421,11 @@ private:
   std::map<std::string, Object> objects;         // objectName -> object
   // A complete remote owner proof freezes every earlier ownership in this
   // process. Keep the boundary even when no object of an epoch is resident.
-  std::map<std::pair<std::string, uint32_t>, uint64_t> ownerFenceThrough, learnedShardEpochs;
+  std::map<std::pair<std::string, uint32_t>, uint64_t> ownerFenceThrough;
+  // Not forgotten when the node's map of the shards drops an entry: what this log refuses as a peer, after it has given
+  // a newer owner the tail, may rest on it (raiseFloor). It has one entry for each shard at most, and those of a
+  // namespace go with it (forgetNamespaces).
+  std::map<std::pair<std::string, uint32_t>, uint64_t> learnedShardEpochs;
   // For a shard that this node holds: the epoch at which it took it, and what it read of the one before.
   struct PredecessorEpoch {
     uint64_t heldEpoch = 0;
