@@ -87,21 +87,22 @@ function workerResponses() {
   const limitSection = section(dispatch, 'std::string limitCode() const', 'kj::Own<kj::HttpService> inner');
   const limits = [...limitSection.matchAll(/process->([a-zA-Z]+)\(\)\) return "([A-Z_]+)";/g)];
   assert.ok(limits.length >= 2, 'CPU and memory limit producers');
-  if (dispatch.includes('const bool unsupported =')) {
-    const [, unsupported, specialStatus, normalStatus, reportedUncertain] = evidence(dispatch,
-      /const bool unsupported = code == "([A-Z_]+)";\s*report\(unsupported \? (\d{3}) : (\d{3}), code.empty\(\) \? "([A-Z_]+)" : code\);/);
-    uncertain = reportedUncertain;
-    add(specialStatus, unsupported, 'Partly executed');
-    add(normalStatus, uncertain, 'Result uncertain');
-    for (const [, method, code] of limits) {
-      add(normalStatus, code, method === 'processMemoryPressure' ? 'Result uncertain' : 'Partly executed');
-    }
-  } else {
-    const [, responseStatus, reportedUncertain] = evidence(dispatch, /slot->report\((\d{3}), code\.empty\(\) \? "([A-Z_]+)" : code\);/);
-    uncertain = reportedUncertain;
-    add(responseStatus, uncertain, 'Result uncertain');
-    assert.equal(limits.length, 2, 'CPU and memory limit responses');
-    for (const [, , code] of limits) add(responseStatus, code, 'Partly executed');
+  const classification = section(node, 'ExecutionFailureResponse executionFailureResponse(',
+    'std::string rejectionJson(');
+  const [, unsupported, specialStatus, normalStatus] = evidence(classification,
+    /return \{code == "([A-Z_]+)" \? (\d{3})u : (\d{3})u,/);
+  const [, reportedUncertain] = evidence(classification, /if \(code\.empty\(\)\) code = "([A-Z_]+)";/);
+  uncertain = reportedUncertain;
+  // Both execution adapters must use the same producer and preserve its result.
+  evidence(dispatch, /executionFailureResponse\(limitCode\(\), platformCode, failure,\s*slot->threadedSql, slot->outboundPolicy\)/);
+  evidence(dispatch, /report\(result\.status, result\.code\);/);
+  const local = section(node, 'class LocalIngressExecutionPolicy final', '\n};');
+  evidence(local, /executionFailureResponse\(std::move\(code\), rpcFailureCode\(error\), value\.detail,\s*slot->threadedSql, slot->outboundPolicy\)/);
+  evidence(local, /slot->report\(result\.status, result\.code\);/);
+  add(specialStatus, unsupported, 'Partly executed');
+  add(normalStatus, uncertain, 'Result uncertain');
+  for (const [, method, code] of limits) {
+    add(normalStatus, code, method === 'processMemoryPressure' ? 'Result uncertain' : 'Partly executed');
   }
 
   const [, budget, expired, outOfOrder] = evidence(node,
