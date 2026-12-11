@@ -1203,9 +1203,14 @@ void executionGrantHandoff() {
     auto tiny = std::make_shared<NativeExecutionByteBudget>(Handoff::RECORD_BYTES);
     auto receiver = Handoff::reserve(tiny); KJ_REQUIRE(receiver.has_value());
     KJ_REQUIRE(!Handoff::reserve(tiny), "reserve before retaining handoff state");
-    auto sender = receiver->sender();
-    KJ_REQUIRE(sender.publish(grant()) == Handoff::Published::NO_MEMORY);
-    KJ_REQUIRE(!receiver->take()); settled(1); receiver.reset();
+    {
+      auto sender = receiver->sender();
+      KJ_REQUIRE(sender.publish(grant()) == Handoff::Published::NO_MEMORY);
+      KJ_REQUIRE(!receiver->take()); settled(1); receiver.reset();
+      KJ_REQUIRE(tiny->snapshot()[static_cast<size_t>(NativeExecutionBytes::INGRESS)] == Handoff::RECORD_BYTES,
+          "weak publisher still retains the charged shared allocation");
+      KJ_REQUIRE(!Handoff::reserve(tiny), "a stale producer cannot hide its retained memory");
+    }
     KJ_REQUIRE(tiny->snapshot() == NativeExecutionByteBudget::Totals{});
   }
   KJ_REQUIRE(memory->snapshot() == NativeExecutionByteBudget::Totals{});

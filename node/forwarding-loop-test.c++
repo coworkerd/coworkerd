@@ -145,6 +145,186 @@ void metadataOwnership() {
   KJ_REQUIRE(memory->snapshot() == NativeExecutionByteBudget::Totals{});
 }
 
+void preparationRpc() {
+  using namespace coworkerd;
+  using Result = v1::rpc::SelectedIngress::Preparation;
+  auto memory = std::make_shared<NativeExecutionByteBudget>(8 * 1024 * 1024);
+  NativeStartReports starts(memory); ExecutionBudgetReturns budgets(memory);
+  uint64_t sequence = 0;
+  const auto produce = [&] {
+    const auto id = ++sequence;
+    ExecutionGrant grant("prepared", id, 3, "process", 7, "hash", "{}", false);
+    grant.nativeStart = starts.reserve(id, 3, 7);
+    grant.budgetReturn = budgets.reserve("prepared", id, 3, 7);
+    KJ_REQUIRE(grant.nativeStart.has_value() && grant.budgetReturn.has_value());
+    return grant;
+  };
+  const auto returned = [&] {
+    auto start = starts.take(); auto budget = budgets.take();
+    KJ_REQUIRE(start.has_value() && start->terminal && !start->report.submitted && budget.has_value());
+    KJ_REQUIRE(!starts.take() && !budgets.take() && starts.size() == 0 && budgets.size() == 0);
+  };
+  {
+    auto io = kj::setupAsyncIo();
+    auto& timer = io.provider->getTimer();
+    capnp::ByteStreamFactory bytes;
+    kj::HttpHeaderTable::Builder builder;
+    capnp::HttpOverCapnpFactory factory(bytes, builder, capnp::HttpOverCapnpFactory::LEVEL_2);
+    auto table = builder.build();
+    class PreparationOwner final: public SelectedIngressOwner {
+    public:
+      PreparationOwner(std::function<ExecutionGrant()> produce, const kj::HttpHeaderTable& table)
+          : produce(std::move(produce)), table(table) {}
+      kj::Promise<std::optional<ExecutionGrant>> prepareSelected(
+          std::shared_ptr<const SelectedIngressRequest> selected) override {
+        KJ_REQUIRE(std::this_thread::get_id() == control && selected->http.has_value());
+        KJ_REQUIRE(selected->http->method == kj::HttpMethod::POST && selected->http->url == "/prepared?one=1");
+        ++prepared;
+        KJ_DEFER(++finished);
+        if (!native) co_return std::nullopt;
+        auto grant = produce();
+        KJ_REQUIRE(!failAfterReservation, "fixture preparation failed after reserving returns");
+        if (hold) {
+          auto signal = kj::newPromiseAndFulfiller<void>(); gate = kj::mv(signal.fulfiller);
+          co_await signal.promise;
+        }
+        co_return std::optional<ExecutionGrant>(std::move(grant));
+      }
+      kj::Promise<void> request(kj::HttpMethod, kj::StringPtr, const kj::HttpHeaders&,
+          kj::AsyncInputStream&, Response&) override { KJ_FAIL_REQUIRE("unexpected control route"); }
+      kj::Promise<void> requestSelected(std::shared_ptr<const SelectedIngressRequest> selected,
+          kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders&,
+          kj::AsyncInputStream&, Response& response) override {
+        KJ_REQUIRE(std::this_thread::get_id() == control && selected->http.has_value() &&
+            selected->http->method == method && selected->http->url == url.cStr());
+        ++requests;
+        auto output = response.send(204, "No Content", kj::HttpHeaders(table), uint64_t(0));
+        return kj::READY_NOW;
+      }
+      void observeForwardingRefusals(uint64_t) override {}
+      bool native = false, hold = false, failAfterReservation = false;
+      unsigned prepared = 0, finished = 0, requests = 0;
+      kj::Own<kj::PromiseFulfiller<void>> gate;
+    private:
+      std::function<ExecutionGrant()> produce;
+      const kj::HttpHeaderTable& table;
+      const std::thread::id control = std::this_thread::get_id();
+    } owner(produce, *table);
+    auto mailbox = std::make_shared<SelectedIngressMailbox>();
+    capnp::TwoPartyServer server(newSelectedIngressGateway(owner, factory, mailbox));
+    auto pipe = io.provider->newTwoWayPipe();
+    server.accept(kj::mv(pipe.ends[0]));
+    capnp::TwoPartyClient client(*pipe.ends[1]);
+    auto gateway = client.bootstrap().castAs<v1::rpc::SelectedIngress>();
+    IngressRoutingPublication publication;
+    publication.publish(IngressRoutingView(DeploymentState::fromInput({}, 1, 1), nullptr));
+    IngressRoutingPublication::Reader reader(publication);
+    kj::HttpHeaders headers(*table); headers.setPtr(kj::HttpHeaderId::HOST, "localhost");
+    auto select = [&](ExecutionGrantHandoff::Receiver& receiver) {
+      return selectIngressRequest(reader, memory, kj::HttpMethod::POST, "/prepared?one=1", headers, receiver.sender());
+    };
+    auto prepare = [&](uint64_t ticket) {
+      auto request = gateway.prepareRequest(); request.setTicket(ticket); return request.send();
+    };
+    auto pumpUntil = [&](auto condition) {
+      const auto end = timer.now() + 3 * kj::SECONDS;
+      while (!condition() && timer.now() < end) timer.afterDelay(kj::MILLISECONDS).wait(io.waitScope);
+      KJ_REQUIRE(condition(), "preparation RPC condition timed out");
+    };
+    {
+      auto receiver = ExecutionGrantHandoff::reserve(memory); KJ_REQUIRE(receiver.has_value());
+      auto selected = select(*receiver); const auto ticket = mailbox->put(selected);
+      auto reply = prepare(ticket).wait(io.waitScope);
+      KJ_REQUIRE(reply.getResult() == Result::COMPATIBILITY && owner.prepared == 1 && owner.requests == 0);
+      KJ_REQUIRE(!receiver->take() && budgets.size() == 0, "fallback cannot reserve an execution grant");
+      auto http = factory.capnpToKj(reply.getHttp());
+      class Response final: public kj::HttpService::Response {
+      public:
+        kj::Own<kj::AsyncOutputStream> send(uint status, kj::StringPtr, const kj::HttpHeaders&,
+            kj::Maybe<uint64_t>) override { KJ_REQUIRE(status == 204); return kj::heap<kj::NullStream>(); }
+        kj::Own<kj::WebSocket> acceptWebSocket(const kj::HttpHeaders&) override {
+          KJ_FAIL_REQUIRE("unexpected upgrade");
+        }
+      } response;
+      kj::NullStream body;
+      http->request(kj::HttpMethod::POST, "/prepared?one=1", headers, body, response).wait(io.waitScope);
+      KJ_REQUIRE(owner.requests == 1);
+      KJ_REQUIRE(kj::runCatchingExceptions([&] {
+        http->request(kj::HttpMethod::POST, "/prepared?one=1", headers, body, response).wait(io.waitScope);
+      }) != kj::none && owner.requests == 1, "fallback service is single-use");
+      KJ_REQUIRE(kj::runCatchingExceptions([&] { prepare(ticket).wait(io.waitScope); }) != kj::none);
+    }
+    owner.native = true;
+    {
+      auto receiver = ExecutionGrantHandoff::reserve(memory); KJ_REQUIRE(receiver.has_value());
+      auto selected = select(*receiver); const auto ticket = mailbox->put(selected);
+      auto reply = prepare(ticket).wait(io.waitScope);
+      KJ_REQUIRE(reply.getResult() == Result::NATIVE && !reply.hasHttp());
+      auto delivery = receiver->take(); KJ_REQUIRE(delivery.has_value() && !receiver->take());
+      KJ_REQUIRE(delivery->grant.matches("prepared", sequence, "process", 7));
+      receiver.reset(); KJ_REQUIRE(!budgets.take()); delivery.reset(); returned();
+    }
+    {
+      auto receiver = ExecutionGrantHandoff::reserve(memory); KJ_REQUIRE(receiver.has_value());
+      auto selected = select(*receiver);
+      auto reply = prepare(mailbox->put(selected)).wait(io.waitScope);
+      KJ_REQUIRE(reply.getResult() == Result::NATIVE);
+      // The RPC response only notifies; losing the receiver before consuming
+      // that result must still return the unsubmitted grant exactly once.
+      receiver.reset(); returned();
+    }
+    {
+      owner.failAfterReservation = true;
+      auto receiver = ExecutionGrantHandoff::reserve(memory); KJ_REQUIRE(receiver.has_value());
+      auto selected = select(*receiver);
+      const auto prior = owner.requests;
+      KJ_REQUIRE(kj::runCatchingExceptions([&] {
+        prepare(mailbox->put(selected)).wait(io.waitScope);
+      }) != kj::none);
+      KJ_REQUIRE(!receiver->take() && owner.requests == prior,
+          "a failed preparation must not silently retry through compatibility");
+      returned(); owner.failAfterReservation = false;
+    }
+    {
+      auto receiver = ExecutionGrantHandoff::reserve(memory); KJ_REQUIRE(receiver.has_value());
+      auto selected = select(*receiver); const auto ticket = mailbox->put(selected);
+      receiver.reset(); const auto prior = owner.prepared;
+      KJ_REQUIRE(prepare(ticket).wait(io.waitScope).getResult() == Result::CANCELLED);
+      KJ_REQUIRE(owner.prepared == prior && budgets.size() == 0, "cancelled receiver cannot start preparation");
+    }
+    {
+      auto tiny = std::make_shared<NativeExecutionByteBudget>(ExecutionGrantHandoff::RECORD_BYTES);
+      auto receiver = ExecutionGrantHandoff::reserve(tiny); KJ_REQUIRE(receiver.has_value());
+      auto selected = select(*receiver);
+      KJ_REQUIRE(prepare(mailbox->put(selected)).wait(io.waitScope).getResult() == Result::CAPACITY);
+      KJ_REQUIRE(!receiver->take()); returned(); receiver.reset(); selected.reset();
+      KJ_REQUIRE(tiny->snapshot() == NativeExecutionByteBudget::Totals{});
+    }
+    owner.hold = true;
+    for (bool cancelRpc: {false, true}) {
+      owner.gate = nullptr;
+      auto receiver = ExecutionGrantHandoff::reserve(memory); KJ_REQUIRE(receiver.has_value());
+      auto selected = select(*receiver);
+      const auto prior = owner.finished;
+      {
+        auto pending = prepare(mailbox->put(selected));
+        pumpUntil([&] { return owner.gate.get() != nullptr; });
+        KJ_REQUIRE(budgets.size() == 1);
+        receiver.reset();
+        if (!cancelRpc) {
+          owner.gate->fulfill();
+          KJ_REQUIRE(pending.wait(io.waitScope).getResult() == Result::CANCELLED);
+        }
+      }
+      pumpUntil([&] { return owner.finished == prior + 1; });
+      returned();
+    }
+    KJ_REQUIRE(mailbox->size() == 0);
+  }
+  KJ_REQUIRE(memory->snapshot() == NativeExecutionByteBudget::Totals{},
+      "channel teardown must release metadata, handoff and execution returns");
+}
+
 void mailboxLifetime() {
   using namespace coworkerd;
   DeploymentInput input;
@@ -472,6 +652,7 @@ void test(unsigned count) {
 
 int main(int argc, char** argv) {
   KJ_REQUIRE(argc == 2);
+  if (kj::StringPtr(argv[1]) == "prepare") { preparationRpc(); return 0; }
   const auto count = kj::StringPtr(argv[1]).parseAs<unsigned>();
   KJ_REQUIRE(count == 1 || count == 2 || count == 4);
   mailboxLifetime();

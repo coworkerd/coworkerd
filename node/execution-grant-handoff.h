@@ -21,18 +21,24 @@ private:
   enum class Phase { WAITING, READY, TAKEN, CANCELLED };
   struct State {
     State(std::shared_ptr<NativeExecutionByteBudget> budget,
-        std::unique_ptr<NativeExecutionByteCredit> memory)
+        std::shared_ptr<NativeExecutionByteCredit> memory)
         : budget(std::move(budget)), memory(std::move(memory)) {}
     std::mutex mutex;
     Phase phase = Phase::WAITING;
     std::optional<Delivery> delivery;
     const std::shared_ptr<NativeExecutionByteBudget> budget;
-    const std::unique_ptr<NativeExecutionByteCredit> memory;
+    const std::shared_ptr<NativeExecutionByteCredit> memory;
   };
 public:
   static constexpr uint64_t RECORD_BYTES = sizeof(State) + 256;
   class Sender {
   public:
+    bool isWaiting() const {
+      auto shared = state.lock();
+      if (!shared) return false;
+      std::lock_guard lock(shared->mutex);
+      return shared->phase == Phase::WAITING;
+    }
     // Failure consumes the grant too: reserved returns must settle even if the
     // receiver disappeared during preparation. Destruction is outside the lock.
     Published publish(ExecutionGrant grant) const {
@@ -59,7 +65,11 @@ public:
     }
   private:
     friend class ExecutionGrantHandoff;
-    explicit Sender(std::weak_ptr<State> state): state(std::move(state)) {}
+    Sender(std::weak_ptr<State> state, std::shared_ptr<NativeExecutionByteCredit> memory)
+        : memory(std::move(memory)), state(std::move(state)) {}
+    // A weak reference still retains its shared allocation/control block after
+    // State destruction. Keep that charge until the weak endpoint also dies.
+    std::shared_ptr<NativeExecutionByteCredit> memory;
     std::weak_ptr<State> state;
   };
 
@@ -73,7 +83,7 @@ public:
     Receiver(const Receiver&) = delete;
     Receiver& operator=(const Receiver&) = delete;
     ~Receiver() { cancel(); }
-    Sender sender() const { return Sender(state); }
+    Sender sender() const { return Sender(state, state ? state->memory : nullptr); }
     std::optional<Delivery> take() {
       if (!state) return {};
       std::lock_guard lock(state->mutex);
@@ -103,7 +113,7 @@ public:
   };
 
   static std::optional<Receiver> reserve(std::shared_ptr<NativeExecutionByteBudget> budget) {
-    auto memory = std::make_unique<NativeExecutionByteCredit>(
+    auto memory = std::make_shared<NativeExecutionByteCredit>(
         budget, NativeExecutionBytes::INGRESS, RECORD_BYTES);
     if (!memory->isAcquired()) return {};
     return Receiver(std::make_shared<State>(std::move(budget), std::move(memory)));

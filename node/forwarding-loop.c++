@@ -197,6 +197,38 @@ public:
         kj::Own<kj::HttpService>(&owner, kj::NullDisposer::instance)));
     return kj::READY_NOW;
   }
+  kj::Promise<void> prepare(PrepareContext context) override {
+    using Result = v1::rpc::SelectedIngress::Preparation;
+    auto selected = mailbox->take(context.getParams().getTicket());
+    KJ_REQUIRE(selected != nullptr && selected->http.has_value() && selected->grantReturn.has_value(),
+        "ingress preparation requires owned metadata and a reserved result receiver");
+    auto sender = *selected->grantReturn;
+    if (!sender.isWaiting()) {
+      context.getResults().setResult(Result::CANCELLED);
+      co_return;
+    }
+    auto grant = co_await owner.prepareSelected(selected);
+    if (!grant) {
+      if (!sender.isWaiting()) {
+        context.getResults().setResult(Result::CANCELLED);
+        co_return;
+      }
+      context.getResults().setResult(Result::COMPATIBILITY);
+      context.getResults().setHttp(factory.kjToCapnp(
+          kj::heap<SelectedRequestService>(owner, std::move(selected))));
+      co_return;
+    }
+    switch (sender.publish(std::move(*grant))) {
+      case ExecutionGrantHandoff::Published::ACCEPTED:
+        context.getResults().setResult(Result::NATIVE); break;
+      case ExecutionGrantHandoff::Published::CANCELLED:
+        context.getResults().setResult(Result::CANCELLED); break;
+      case ExecutionGrantHandoff::Published::NO_MEMORY:
+        context.getResults().setResult(Result::CAPACITY); break;
+      case ExecutionGrantHandoff::Published::ALREADY_SETTLED:
+        KJ_FAIL_REQUIRE("ingress execution result was already published or consumed");
+    }
+  }
 private:
   SelectedIngressOwner& owner;
   capnp::HttpOverCapnpFactory& factory;
@@ -307,6 +339,11 @@ std::array<kj::OwnFd, 2> ownerChannel() {
 
 }  // namespace
 
+v1::rpc::SelectedIngress::Client newSelectedIngressGateway(SelectedIngressOwner& gateway,
+    capnp::HttpOverCapnpFactory& factory, std::shared_ptr<SelectedIngressMailbox> mailbox) {
+  return kj::heap<SelectedGateway>(gateway, factory, std::move(mailbox));
+}
+
 kj::Own<kj::ConnectionReceiver> newInvocationListener(kj::Own<kj::ConnectionReceiver> listener,
     std::optional<ServerConfig::TcpKeepalive> keepalive, kj::Timer& timer,
     std::shared_ptr<InvocationSocketBudget> sockets, InvocationSocket kind) {
@@ -413,7 +450,7 @@ ForwardingLoops::ForwardingLoops(kj::LowLevelAsyncIoProvider& provider, Selected
     const std::string& address, unsigned count, ServerConfig::TcpKeepalive keepalive,
     std::shared_ptr<InvocationSocketBudget> sockets, std::shared_ptr<NativeExecutionByteBudget> memory)
     : gateway(gateway), mailbox(std::make_shared<SelectedIngressMailbox>()),
-      owner(kj::heap<SelectedGateway>(gateway, factory, mailbox)) {
+      owner(newSelectedIngressGateway(gateway, factory, mailbox)) {
   auto listeners = listenSockets(address, count);
   boundPort = listeners.port;
   for (unsigned i = 0; i < count; ++i) {

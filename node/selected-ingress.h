@@ -3,6 +3,7 @@
 #include "ingress-routing.h"
 #include "invocation-rejection.h"
 #include "native-resource-plan.h"
+#include "execution-grant-handoff.h"
 
 #include <kj/compat/http.h>
 #include <map>
@@ -39,6 +40,7 @@ struct SelectedIngressRequest {
   DeploymentState::Selection selection;
   std::unique_ptr<NativeExecutionByteCredit> memory;
   std::optional<IngressHttpMetadata> http;
+  std::optional<ExecutionGrantHandoff::Sender> grantReturn;
 };
 
 inline std::shared_ptr<const SelectedIngressRequest> selectIngressRequest(
@@ -55,7 +57,8 @@ inline std::shared_ptr<const SelectedIngressRequest> selectIngressRequest(
 
 inline std::shared_ptr<const SelectedIngressRequest> selectIngressRequest(
     IngressRoutingPublication::Reader& reader, std::shared_ptr<NativeExecutionByteBudget> budget,
-    kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers) {
+    kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
+    std::optional<ExecutionGrantHandoff::Sender> grantReturn = {}) {
   std::string host = "localhost";
   KJ_IF_SOME(value, headers.get(kj::HttpHeaderId::HOST)) { host = value.cStr(); }
   host = ingressHost(std::move(host));
@@ -85,7 +88,8 @@ inline std::shared_ptr<const SelectedIngressRequest> selectIngressRequest(
         std::string(value.cStr(), value.size()));
   });
   return std::make_shared<const SelectedIngressRequest>(SelectedIngressRequest{
-      std::move(host), std::move(path), std::move(selection), std::move(credit), std::move(metadata)});
+      std::move(host), std::move(path), std::move(selection), std::move(credit), std::move(metadata),
+      std::move(grantReturn)});
 }
 
 // A ticket is consumed at most once. The sender owns the record while waiting;
@@ -132,6 +136,12 @@ inline std::pair<std::string, std::string> selectedIngressRefusal(
 
 class SelectedIngressOwner: public kj::HttpService {
 public:
+  // CONTROL only. nullopt means no admission/preparation side effects: the
+  // caller may use the returned compatibility HTTP service exactly once.
+  // Implementations return only an owned grant after all CONTROL registration;
+  // cancellation of this promise must release any unfinished preparation.
+  virtual kj::Promise<std::optional<ExecutionGrant>> prepareSelected(
+      std::shared_ptr<const SelectedIngressRequest>) { return std::optional<ExecutionGrant>{}; }
   // Called only on the control owner, including the final drain flush.
   virtual void observeForwardingRefusals(uint64_t count) = 0;
   virtual kj::Promise<void> requestSelected(std::shared_ptr<const SelectedIngressRequest> selected,

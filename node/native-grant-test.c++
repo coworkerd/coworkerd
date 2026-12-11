@@ -295,7 +295,6 @@ void runGrant(uint64_t owner, bool retire, bool releaseFirst = false, bool http 
   auto epoch = std::make_shared<ExecutionIncarnationPublication>(); epoch->publish("epoch");
   std::promise<std::string> address;
   auto receiver = ExecutionGrantHandoff::reserve(memory); KJ_REQUIRE(receiver.has_value());
-  auto sender = receiver->sender();
   std::promise<void> deliver;
   std::promise<int64_t> observed;
   std::promise<void> release;
@@ -420,7 +419,7 @@ void runGrant(uint64_t owner, bool retire, bool releaseFirst = false, bool http 
   grant.ordinaryCpuHeadroom = owner == 1; grant.destination = destination; grant.nodeIncarnation = epoch;
   grant.nativeStart = std::move(start); grant.clientState = client;
   grant.budgetReturn = budgets.reserve("grant-test", 7, 80, 9); KJ_REQUIRE(grant.budgetReturn.has_value());
-  KJ_REQUIRE(sender.publish(std::move(grant)) == ExecutionGrantHandoff::Published::ACCEPTED);
+  KJ_REQUIRE(receiver->sender().publish(std::move(grant)) == ExecutionGrantHandoff::Published::ACCEPTED);
   deliver.set_value();
   (void)observed.get_future().get();
   auto report = reports.take(); KJ_REQUIRE(report.has_value() && report->id == id && !report->terminal);

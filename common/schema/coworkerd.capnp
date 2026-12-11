@@ -1375,4 +1375,14 @@ struct BindingDescriptor {
 interface SelectedIngress {
   take @0 (ticket :UInt64) -> (http :HttpService);
   control @1 () -> (http :HttpService);
+  # Preparation carries only the ticket for owned metadata. An execution grant
+  # moves through the node-local one-shot return record, never as a capability
+  # or a public-client authorization. Compatibility does no execution work.
+  prepare @2 (ticket :UInt64) -> (result :Preparation, http :HttpService) $Cxx.allowCancellation;
+  enum Preparation {
+    compatibility @0;
+    native @1;
+    cancelled @2;
+    capacity @3;
+  }
 }
