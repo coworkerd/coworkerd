@@ -480,9 +480,9 @@ if(NOT COWORKERD_TEST_NODE)
   set(COWORKERD_TEST_NODE node)
 endif()
 
-add_test(NAME example-outbound-policy COMMAND "${COWORKERD_TEST_NODE}" --test
-  "${CMAKE_CURRENT_SOURCE_DIR}/examples/outbound-policy/policy.test.mjs")
-set_tests_properties(example-outbound-policy PROPERTIES TIMEOUT 10)
+add_test(NAME example-outbound-allowlist COMMAND "${COWORKERD_TEST_NODE}" --test
+  "${CMAKE_CURRENT_SOURCE_DIR}/examples/outbound-allowlist/policy.test.mjs")
+set_tests_properties(example-outbound-allowlist PROPERTIES TIMEOUT 10)
 
 foreach(case clean non-atomic http disconnect partial-http read-back recovered retried-winner retried-conflict
     committed-503 committed-503-read-back 503-read-back init init-retried)
