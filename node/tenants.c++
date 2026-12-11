@@ -34,6 +34,18 @@ void TenantView::update(const std::map<std::string, std::optional<TenantRecord>>
   for (const auto& [name, record] : tenants)
     if (!next.contains(name))
       std::cout << "[tenant] {\"event\":\"removed\",\"tenant\":\"" << name << "\",\"revision\":" << at << "}" << std::endl;
+  std::map<std::string, std::shared_ptr<const OutboundPolicyAttachment>> attachments;
+  if (!records) requiredOutbound.clear();
+  if (records) for (const auto& [name, record] : next) {
+    if (!record.outbound) { requiredOutbound.erase(name); continue; }
+    requiredOutbound.insert(name);
+    auto before = outboundPolicies.find(name);
+    if (before != outboundPolicies.end() && before->second->config == *record.outbound)
+      attachments.emplace(name, before->second);
+    else attachments.emplace(name, std::make_shared<const OutboundPolicyAttachment>(
+        OutboundPolicyAttachment{*record.outbound, outboundEnvironmentNames(*record.outbound), at}));
+  }
+  outboundPolicies = std::move(attachments);
   tenants = std::move(next);
   revision = at;
   withoutRecord = bare;
@@ -64,6 +76,11 @@ void TenantView::update(const std::map<std::string, std::optional<TenantRecord>>
 const TenantRecord* TenantView::tenant(const std::string& name) const {
   auto found = tenants.find(name);
   return found == tenants.end() ? nullptr : &found->second;
+}
+
+std::shared_ptr<const OutboundPolicyAttachment> TenantView::outbound(const std::string& name) const {
+  auto found = outboundPolicies.find(name);
+  return found == outboundPolicies.end() ? nullptr : found->second;
 }
 
 bool TenantView::deleting(const std::string& name) const {

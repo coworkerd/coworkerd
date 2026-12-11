@@ -8,7 +8,7 @@ One cluster serves one platform, and the platform is its only administrator. Res
 
 | Resource | Identifier | Holds | Changed by |
 | --- | --- | --- | --- |
-| Tenant | 1 to 63 lowercase letters, digits and `-`, starting with a letter or digit, neither `routes` nor `generation`, unique in the cluster | State (`active`, `deleting`), quotas, hostnames, default Worker limits | The administrator |
+| Tenant | 1 to 63 lowercase letters, digits and `-`, starting with a letter or digit, neither `routes` nor `generation`, unique in the cluster | State (`active`, `deleting`), quotas, hostnames, default Worker limits, outbound policy and network grant | The administrator |
 | Tenant credential | `keyId`, 16 hexadecimal characters | Its scope, one tenant; an optional expiry; whether it is revoked | Created by the administrator; revoked by the administrator, or by the tenant itself |
 | Worker | `<tenant>/<worker>`, a name of the same characters and length as a tenant's | Versions, the active version, routes, secrets, the Worker's CPU and memory limits | The tenant and the administrator |
 | Version | `<tenant>/<worker>/<version>` | The package in object storage and the definition (compatibility date and flags, variables, Bindings, declared secret names), identified by the definition's hash | Uploaded and deleted, never changed |
@@ -28,7 +28,7 @@ Every request carries `Authorization: Bearer <credential>`. Answers are JSON, ap
 | `GET /v1/usage` | Administrator | Hourly usage of every tenant |
 | `POST /v1/tenants`, `GET /v1/tenants` | Administrator | Create, list tenants |
 | `GET /v1/tenants/{t}` | The tenant or the administrator | The tenant's record, its counts and its usage of the last 24 hours |
-| `PATCH /v1/tenants/{t}`, `DELETE /v1/tenants/{t}` | Administrator | Change hostnames, quotas and default limits; delete the tenant record, credentials and eligible code objects; retained durable history is described in section 6 |
+| `PATCH /v1/tenants/{t}`, `DELETE /v1/tenants/{t}` | Administrator | Change hostnames, quotas, default limits, outbound policy and network grant; delete the tenant record, credentials and eligible code objects; retained durable history is described in section 6 |
 | `POST /v1/tenants/{t}/credentials`, `GET /v1/tenants/{t}/credentials` | Administrator | Issue, list the tenant's credentials |
 | `DELETE /v1/tenants/{t}/credentials/{keyId}` | The tenant or the administrator | Revoke a credential |
 | `GET /v1/tenants/{t}/usage` | The tenant or the administrator | The tenant's hourly usage |
@@ -53,6 +53,49 @@ Below `/v1/tenants/{t}/`, a tenant that is being deleted accepts only reads: a w
 **The status answer** names the answering control plane (`apiserver`: its version, its instance and when it started; for the administrator also `storageEndpoint` and `pathRouting`), the caller, the desired state's revisions as this control plane's mirror holds them -- `storage.tenantsRevision` and `storage.credentialsRevision`, with `storage.client`, what its object store client met (requests, retries, timeouts, creates decided by reading back) -- and every member. Two fields of earlier versions stay, always `null`: `etcdRevision`, and the administrator view's `apiserver.etcdEndpoint`. Each member of `/v1/nodes` carries `backend` (`objectStore`) and `lastHeartbeatAgeMs`, how far its heartbeat was behind the store's clock when the members were last listed; members of `/v1/nodes` and of the status answer carry `storage.appliedTenantsRevision` when their node state can be fetched (the field is omitted on that fetch failure), the tenant index revision the node has applied -- what `cowctl deploy`, `rollback` and `secret put` wait for (section 6).
 
 **The control plane keeps no state of its own; it holds a mirror.** At startup it reads the whole desired state from the object store -- the cluster's marker, the tenant index, every manifest the index names and the credentials index -- and refuses to start on a bucket without the marker. Every authentication, and every read of tenants, credentials and secrets' names, is answered from that mirror, so those reads go on while the store cannot be reached, and every write updates the mirror as it commits; a read of a tenant's Workers also needs their version definitions, which the control plane fetches from the store the first time it needs them and keeps -- until then that read answers `503 STORAGE_UNAVAILABLE` while the store cannot be reached. Every `control.pollIntervalMs` (5 s) it reads the two indexes' hints again and reads what another control plane on the same bucket changed. It can be stopped at any time: an interrupted request leaves at most immutable objects, or a committed revision whose hint or tenant index entry is still missing, which the next poll of any control plane on the bucket, or the next start of one, completes -- never a half-written change; an interrupted deletion leaves the tenant `deleting` until it is deleted again (section 6). It is not on the request path: a cluster serves calls while the control plane is down, and only changes wait. The members come from the store too: a listing of `members/` and, once per node and epoch, its heartbeat for the address.
+
+### Tenant outbound policy
+
+An administrator can attach its policy Worker to a tenant with `POST /v1/tenants` or
+`PATCH /v1/tenants/{t}`:
+
+```json
+{
+  "outbound": {
+    "worker": "platform/policy",
+    "entrypoint": "Policy",
+    "params": { "params_object": { "allowedHosts": ["api.example.com"] } }
+  },
+  "egress": { "privateNetwork": false }
+}
+```
+
+`worker` is a full tenant/Worker name; its tenant may differ from the customer. `entrypoint` is
+optional and otherwise selects the default export. `params` defaults to `{}` and must be a JSON
+object, at most 64 KiB serialized and 64 container levels deep. The existing 64 KiB API body limit
+also applies to the complete request, including the envelope and other fields. A malformed policy,
+unknown policy field, reserved `COWORKERD_OUTBOUND_SOURCE` parameter or non-boolean grant returns
+`400 INVALID_REQUEST`. A parameter or source metadata key colliding with a currently active target's
+variable, secret or binding returns `409 CONFLICT` naming the key. Selection checks again after
+activations; attaching a target with no active version is allowed and leaves outgoing calls closed.
+
+On creation, omission means no policy and no private-network grant. On PATCH, omitted fields stay;
+an `outbound` object replaces the entire attachment, and `outbound: null` removes it. An `egress`
+object changes only named fields; `egress: null` is invalid. The grant does not override the node's
+unconditional destination refusals. See [egress and authentication](egress-and-auth.md#10-proposed-tenant-outbound-workers)
+for routing, accounting, failure and migration rules.
+
+Administrator responses contain the full attachment. A tenant credential reading its own record
+sees only `outbound: {"attached": true}` (or `false`) and the effective `egress.privateNetwork` value;
+it never receives the policy's Worker, entrypoint or parameters. This projection is not a write shape.
+Tenant credentials cannot create tenants or patch these fields.
+
+`cowctl tenant create|update` accepts `--outbound-worker TENANT/WORKER`, with optional
+`--outbound-entrypoint NAME` and `--outbound-params-file FILE` (a JSON object file). Supply the Worker
+again when replacing parameters. `cowctl tenant update --outbound-worker X` without
+`--outbound-params-file` clears the stored parameters. Use `--no-outbound` to clear the attachment. `--private-network` and
+`--no-private-network` set or clear the grant. `cowctl tenant get T --json` shows the response allowed
+by its credential. Store credentials used by the policy in that Worker's secret bindings.
 
 ## 3. Credentials and scopes
 

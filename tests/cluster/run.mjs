@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import {outboundWorkerMeasure, outboundMeasureOptions} from './outbound-worker-measure.mjs';
+import {durableBackgroundLifetime, durableBackgroundOptions} from './durable-background-lifetime.mjs';
 import { mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -6,6 +8,7 @@ import { cases, durableGatedCases, fatalAttribution, webSocketCases, webSocketAd
   webSocketLocalPlacement } from './cases.mjs';
 import { Cluster } from './cluster.mjs';
 import { configureEgressLimits, egressLimits } from './egress-limits.mjs';
+import { outboundWorker, outboundWorkerLifetime, outboundWorkerHeldSocket, outboundWorkerHeaders, outboundWorkerOptions, outboundWorkerResources, outboundResourceOptions, outboundWorkerColdCancel, outboundWorkerActor } from './outbound-worker.mjs';
 import { ingressPlacementDefault, ingressPlacementEnabled, ingressPlacementHopLimit, ingressPlacementSaturation, ingressPlacementAllBusy,
   ingressPlacementUnrelatedStreams, placementHoldBudget, placementHoldWorker,
   placementHopDescriptorLimit, placementStreamWorker } from './ingress-placement.mjs';
@@ -243,6 +246,16 @@ function defaultSuites() {
       },
     })),
     { selected: [['egress-limits', egressLimits]], options: { configureNode: configureEgressLimits } },
+    {selected: [
+      ['outbound-worker', outboundWorker],
+      ['outbound-worker-lifetime', outboundWorkerLifetime],
+      ['outbound-worker-held-socket', outboundWorkerHeldSocket],
+    ], options: outboundWorkerOptions},
+    {selected: [['outbound-worker-actor', outboundWorkerActor]], options: {
+      singleNode: true, configureNode: () => ({processPool: {count: 1},
+        egress: {defaultPolicy: 'deny', timeoutMs: 5000, concurrency: 8}}),
+    }},
+    {selected: [['durable-background-lifetime', durableBackgroundLifetime]], options: durableBackgroundOptions},
     { selected: [['egress-shared-resources', cluster => egressLimits(cluster, true)]],
       options: { configureNode: configureEgressLimits,
         nodeEnvironment: () => ({ COWORKERD_NATIVE_SHARED_TRACE_FOR_TEST: '1' }) } },
@@ -494,7 +507,7 @@ async function main(args) {
     '       node tests/cluster/run.mjs --list [--shard INDEX/COUNT]',
     `Cases: ${[...names, 'fatal-attribution', 'stateless-placement-receipt', 'stateless-owner-handoff', 'stateless-thread-rotation',
       'stateless-cold-wait', 'stateless-cold-cancel', 'websocket-admission-accounting',
-      'live-request-lease-capacity', 'syscalls-observe', 'syscalls-enforce'].join('|')}`,
+      'live-request-lease-capacity', 'outbound-worker-headers', 'outbound-worker-resources', 'outbound-worker-cold-cancel', 'outbound-worker-measure', 'syscalls-observe', 'syscalls-enforce'].join('|')}`,
   ].join('\n');
   if (args[0] === '--help' && args.length === 1) return console.log(help);
   const invalid = () => {
@@ -515,6 +528,24 @@ async function main(args) {
   } else if (args.length === 2 && !list && names.includes(selection)) {
     const suite = suites.find(({ selected }) => selected.some(([name]) => name === selection));
     suites = [{ ...suite, selected: suite.selected.filter(([name]) => name === selection) }];
+  } else if (args.length === 2 && !list && selection === 'outbound-worker-headers') {
+    suites = [{selected: [[selection, outboundWorkerHeaders]], options: {
+      singleNode: true, nodeEnvironment: () => ({COWORKERD_LEASE_TTL_MS: '1000'}),
+      configureNode: () => ({processPool: {count: 1}, egress: {defaultPolicy: 'deny', timeoutMs: 10_000}}),
+    }}];
+  } else if (args.length === 2 && !list && selection === 'outbound-worker-resources') {
+    suites = [{ selected: [[selection, outboundWorkerResources]], options: outboundResourceOptions }];
+  } else if (args.length === 2 && !list && selection === 'outbound-worker-measure') {
+    suites = [{selected: [[selection, outboundWorkerMeasure]], options: outboundMeasureOptions}];
+  } else if (args.length === 2 && !list && selection === 'outbound-worker-cold-cancel') {
+    const testBinary = process.env.COWORKERD_CLUSTER_ORDINARY_TEST_BINARY;
+    if (!testBinary) throw new Error(`${selection} requires COWORKERD_CLUSTER_ORDINARY_TEST_BINARY`);
+    suites = [{selected: [[selection, outboundWorkerColdCancel]], options: {
+      singleNode: true, ordinaryTestBinary: resolve(testBinary), ordinaryJoinGateNode: 'node-1',
+      configureNode: () => ({loadCheck: false, quarantineProcesses: 1, durableObjects: {processes: 0},
+        processPool: {count: 1, ordinaryCopyLingerMs: 60_000},
+        egress: {defaultPolicy: 'deny', timeoutMs: 15_000, concurrency: 1}}),
+    }}];
   } else if (args.length === 2 && !list && selection === 'websocket-admission-accounting') {
     suites = [{ selected: [[selection, webSocketAdmissionAccounting]], options: webSocketAdmissionOptions }];
   } else if (args.length === 2 && !list && selection === 'live-request-lease-capacity') {

@@ -1,5 +1,6 @@
 // Tenant Workers' outbound requests: see egress.h.
 #include "egress.h"
+#include "rpc-error.h"
 #include "event-loop.h"
 #include "native-resource-plan.h"
 #include "support.h"
@@ -398,7 +399,16 @@ public:
   }
 };
 
+struct PolicyCounts {
+  uint64_t requests = 0, responses = 0, denied = 0, failed = 0;
+  std::string json() const {
+    return "{\"requests\":" + std::to_string(requests) + ",\"responses\":" + std::to_string(responses) +
+        ",\"denied\":" + std::to_string(denied) + ",\"failed\":" + std::to_string(failed) + "}";
+  }
+};
+
 struct Counts {
+  PolicyCounts policy;
   uint64_t requests = 0, allowed = 0, deniedTotal = 0, failedTotal = 0, requestBytes = 0, responseBytes = 0;
   uint32_t inFlight = 0, maxInFlight = 0;
   std::map<std::string, uint64_t> denied, failed;
@@ -422,12 +432,13 @@ struct EgressService::Impl {
   Impl(const EgressConfig& config, std::string serverId, kj::Network& network, kj::Timer& timer,
       const kj::HttpHeaderTable& headerTable, std::function<std::vector<std::string>()> clusterEndpoints,
       std::function<std::optional<EgressSource>(const std::string&)> source,
-      std::function<EgressDebit(const std::string&, bool)> charge,
+      std::function<EgressCharge(const EgressInvocation&)> charge,
       std::function<void(const std::string&, uint64_t)> metered,
-      std::shared_ptr<NativeExecutionByteBudget> memory, std::shared_ptr<InvocationSocketBudget> sockets)
+      std::shared_ptr<NativeExecutionByteBudget> memory, std::shared_ptr<InvocationSocketBudget> sockets,
+      std::function<EgressRoute(const EgressInvocation&)> route)
       : config(config), serverId(std::move(serverId)), network(network), timer(timer), headerTable(headerTable),
         clusterEndpoints(std::move(clusterEndpoints)), source(std::move(source)), charge(std::move(charge)),
-        metered(std::move(metered)), memory(std::move(memory)), sockets(std::move(sockets)) {
+        metered(std::move(metered)), memory(std::move(memory)), sockets(std::move(sockets)), route(std::move(route)) {
     for (const auto& [tenant, policy] : config.tenants) {
       auto& rules = tenants[tenant];
       rules.allow = parseRules(policy.allow, "allow");
@@ -603,11 +614,11 @@ struct EgressService::Impl {
   }
 
   // ---- Limits ----
-  std::string limit(Counts& counts, const TenantRules* rules) {
+  std::string limit(Counts& counts, const TenantRules* rules, bool consumeStart = true) {
     const uint32_t concurrency = rules && rules->concurrency ? rules->concurrency : config.concurrency;
     if (concurrency > 0 && counts.inFlight >= concurrency) return "concurrency-limit";
     const uint32_t perSecond = rules && rules->requestsPerSecond ? rules->requestsPerSecond : config.requestsPerSecond;
-    if (perSecond == 0) return "";
+    if (perSecond == 0 || !consumeStart) return "";
     const double now = monotonicTimeMs();
     if (counts.tokens < 0) counts.tokens = perSecond;
     else counts.tokens = std::min<double>(perSecond, counts.tokens + (now - counts.refilledAtMs) * perSecond / 1000.0);
@@ -625,7 +636,7 @@ struct EgressService::Impl {
   // CIDR matches the address as given or as judged; a name or wildcard rule matches a request naming a host by that
   // name, and an IP-literal URL by the addresses the rule stands for (`named`, ruleAddresses()).
   std::string decide(const TenantRules* rules, const Destination& d, const std::vector<Address>& addresses,
-      const std::map<const Rule*, std::vector<Address>>& named = {}) const {
+      const std::map<const Rule*, std::vector<Address>>& named = {}, bool privateNetwork = false) const {
     static const TenantRules NONE;
     const auto& r = rules ? *rules : NONE;
     auto matches = [&](const Rule& rule, const Address& given, const Address& address) {
@@ -645,10 +656,11 @@ struct EgressService::Impl {
         if (any(r.deny, given, address)) return "tenant-deny";
         const auto builtIn = classify(address, cluster);
         if (builtIn == "private-network") {
-          if (any(r.allowInternal, given, address)) continue;
+          if (privateNetwork || any(r.allowInternal, given, address)) continue;
           return builtIn;
         }
         if (!builtIn.empty()) return builtIn;
+        if (privateNetwork) continue;
         if (any(r.allow, given, address)) continue;
         if (config.defaultPolicy == "public") {
           if (std::find(config.publicPorts.begin(), config.publicPorts.end(), d.port) != config.publicPorts.end()) continue;
@@ -693,7 +705,9 @@ struct EgressService::Impl {
     uint32_t status = 0;
     uint64_t requestBytes = 0, responseBytes = 0;
     double startedAt = monotonicTimeMs();
-    bool websocket = false;
+    bool websocket = false, policy = false;
+    std::string policyWorker, policyVersion;
+    uint64_t attachmentRevision = 0;
   };
 
   void log(Exchange& ex, Counts* counts) {
@@ -716,6 +730,10 @@ struct EgressService::Impl {
          << ",\"status\":" << ex.status << ",\"websocket\":" << (ex.websocket ? "true" : "false")
          << ",\"requestBytes\":" << ex.requestBytes << ",\"responseBytes\":" << ex.responseBytes
          << ",\"durationMs\":" << (monotonicTimeMs() - ex.startedAt);
+    line << ",\"kind\":\"" << (ex.policy ? "policy" : "network") << "\"";
+    if (ex.policy) line << ",\"policyWorker\":\"" << jsonEscape(ex.policyWorker)
+        << "\",\"policyVersion\":" << (ex.policyVersion.empty() ? "null" : "\"" + jsonEscape(ex.policyVersion) + "\"")
+        << ",\"attachmentRevision\":" << ex.attachmentRevision;
     if (limitRefusal) line << ",\"suppressedSinceLastLine\":" << suppressed;
     line << ",\"observedAtUnixMs\":" << wallTimeMsForTest() << "}";
     std::cout << line.str() << std::endl;
@@ -727,11 +745,16 @@ struct EgressService::Impl {
     ex.result = denied ? "denied" : "failed";
     ex.rule = reason;
     ex.status = status;
-    if (counts) {
-      ++(denied ? counts->deniedTotal : counts->failedTotal);
-      ++(denied ? counts->denied : counts->failed)[reason];
+    if (ex.policy) {
+      if (counts) ++(denied ? counts->policy.denied : counts->policy.failed);
+      ++(denied ? policyCounts.denied : policyCounts.failed);
+    } else {
+      if (counts) {
+        ++(denied ? counts->deniedTotal : counts->failedTotal);
+        ++(denied ? counts->denied : counts->failed)[reason];
+      }
+      ++(denied ? totalDenied : totalFailed);
     }
-    ++(denied ? totalDenied : totalFailed);
     log(ex, counts);
     kj::HttpHeaders headers(headerTable);
     headers.add(kj::str(ERROR_HEADER), kj::str(code, ": ", reason.c_str()));
@@ -784,15 +807,87 @@ struct EgressService::Impl {
     }
   }
 
+  struct CountsCredit final: OutboundEgressCredit {
+    explicit CountsCredit(std::shared_ptr<Counts> counts): counts(std::move(counts)) {
+      ++this->counts->inFlight;
+      this->counts->maxInFlight = std::max(this->counts->maxInFlight, this->counts->inFlight);
+    }
+    ~CountsCredit() override { --counts->inFlight; }
+    std::shared_ptr<Counts> counts;
+  };
+
+  // Internal policy transport is unmetered. Only the physical network pumps
+  // charge bytes. The pipe gives response bodies the same per-read timeout as
+  // a direct response, including when a policy stops producing data.
+  class PolicyResponse final: public kj::HttpService::Response {
+  public:
+    PolicyResponse(Impl& owner, kj::HttpService::Response& inner, Exchange& exchange, Counts& counts, kj::HttpMethod method)
+        : owner(owner), inner(inner), exchange(exchange), counts(counts), method(method) {}
+    kj::Own<kj::AsyncOutputStream> send(uint status, kj::StringPtr text, const kj::HttpHeaders& headers,
+        kj::Maybe<uint64_t> length) override {
+      mark(status);
+      auto clean = filtered(headers);
+      auto output = inner.send(status, text, clean, length);
+      const bool noBody = method == kj::HttpMethod::HEAD || status == 204 || status == 304;
+      auto pipe = kj::newOneWayPipe(noBody ? kj::Maybe<uint64_t>(uint64_t{0}) : length);
+      transfer = copy(kj::mv(pipe.in), kj::mv(output))
+          .then([this] { completion.fulfiller->fulfill(); }, [this](kj::Exception&& error) {
+            completion.fulfiller->reject(kj::mv(error));
+          }).eagerlyEvaluate(nullptr);
+      return kj::mv(pipe.out);
+    }
+    kj::Own<kj::WebSocket> acceptWebSocket(const kj::HttpHeaders& headers) override {
+      mark(101);
+      auto clean = filtered(headers);
+      auto socket = inner.acceptWebSocket(clean);
+      completion.fulfiller->fulfill();
+      return socket;
+    }
+    kj::Promise<void> whenDone() { return kj::mv(completion.promise); }
+    bool started = false;
+  private:
+    void mark(uint status) {
+      KJ_REQUIRE(!started);
+      started = true;
+      exchange.status = status;
+      exchange.result = "allowed";
+      ++counts.policy.responses;
+      ++owner.policyCounts.responses;
+    }
+    kj::HttpHeaders filtered(const kj::HttpHeaders& headers) {
+      kj::HttpHeaders clean(owner.headerTable);
+      headers.forEach([&](kj::StringPtr name, kj::StringPtr value) {
+        if (!startsWithText(name, "x-coworkerd-egress")) clean.add(kj::str(name), kj::str(value));
+      });
+      return clean;
+    }
+    kj::Promise<void> copy(kj::Own<kj::AsyncInputStream> input, kj::Own<kj::AsyncOutputStream> output) {
+      auto buffer = kj::heapArray<kj::byte>(PUMP_BUFFER_BYTES);
+      while (true) {
+        auto size = co_await owner.timer.timeoutAfter(owner.config.timeoutMs * kj::MILLISECONDS,
+            input->tryRead(buffer.begin(), 1, buffer.size()));
+        if (size == 0) co_return;
+        co_await output->write(buffer.first(size));
+      }
+    }
+    Impl& owner;
+    kj::HttpService::Response& inner;
+    Exchange& exchange;
+    Counts& counts;
+    kj::HttpMethod method;
+    kj::PromiseFulfillerPair<void> completion = kj::newPromiseAndFulfiller<void>();
+    kj::Promise<void> transfer = kj::READY_NOW;
+  };
+
   kj::Promise<void> handle(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
       kj::AsyncInputStream& requestBody, kj::HttpService::Response& response) {
     Exchange ex;
     ex.method = kj::str(method).cStr();
-    ++totalRequests;
+    ex.host = hostOf(url.cStr());
+    ex.websocket = headers.isWebSocket();
     // Who sent it: the runtime's header, with the token of a live process.
     std::optional<std::string> sourceHeader;
-    std::string invocationId;
-    bool fromDurableProcess = false;
+    EgressInvocation invocation;
     bool repeated = false;
     headers.forEach([&](kj::StringPtr name, kj::StringPtr value) {
       if (!sameText(name, SOURCE_HEADER)) return;
@@ -802,33 +897,69 @@ struct EgressService::Impl {
       const auto space = sourceHeader->find(' ');
       const auto token = sourceHeader->substr(0, space);
       if (auto process = source(token); process && space != std::string::npos) {
+        bool validOwnership = true, ownershipSeen = false;
         try {
           capnp::MallocMessageBuilder message;
           auto json = message.initRoot<capnp::JsonValue>();
           const auto text = sourceHeader->substr(space + 1);
           capnp::JsonCodec().decodeRaw(kj::arrayPtr(text.data(), text.size()), json);
           if (json.isObject()) for (auto field : json.getObject()) {
+            if (field.getName() == "actorOwned") {
+              validOwnership = validOwnership && !ownershipSeen && field.getValue().isBoolean();
+              ownershipSeen = true;
+              if (validOwnership) invocation.actorOwned = field.getValue().getBoolean();
+              continue;
+            }
             if (!field.getValue().isString()) continue;
             const std::string name = field.getName().cStr(), value = field.getValue().getString().cStr();
             if (name == "workerId") ex.workerId = value;
             else if (name == "versionId") ex.versionId = value;
-            else if (name == "invocationId") invocationId = value;
+            else if (name == "invocationId") invocation.invocationId = value;
           }
         } catch (const kj::Exception&) {}
         // The Worker's full name: its tenant is whose limits, rules and usage this request counts against.
-        if (workerFullName(ex.workerId) && safeName(ex.versionId)) {
+        if (invocation.actorOwned && !process->durable)
+          validOwnership = false;
+        if (validOwnership && workerFullName(ex.workerId) && safeName(ex.versionId)) {
           ex.processId = process->processId + ":" + std::to_string(process->generation);
           ex.tenant = tenantOf(ex.workerId);
-          fromDurableProcess = process->durable;
+          invocation.execution = {ex.workerId, ex.versionId, process->processId, process->generation};
+          invocation.durable = process->durable;
         }
       }
     }
     if (ex.tenant == "-") {
       ++unknownSources;
+      ++totalRequests;
       co_return co_await refuse(response, ex, nullptr, "EGRESS_DENIED", "unknown-source", 403);
     }
-    auto& counts = tenantCounts[ex.tenant];
-    ++counts.requests;
+    if (!config.on()) {
+      ++totalRequests;
+      co_return co_await refuse(response, ex, nullptr, "EGRESS_DENIED", "mode-off", 403);
+    }
+    auto plan = route ? route(invocation) : EgressRoute{};
+    const auto policyTenant = ex.tenant;
+    if (plan.operation) ex.tenant = plan.operation->source.tenant;
+    auto& ledger = tenantCounts[ex.tenant];
+    if (!ledger) ledger = std::make_shared<Counts>();
+    auto& counts = *ledger;
+    ex.policy = bool(plan.policy);
+    if (ex.policy) {
+      ex.policyWorker = plan.policyWorker;
+      ex.attachmentRevision = plan.attachmentRevision;
+      ++counts.policy.requests;
+      ++policyCounts.requests;
+      // This parses only the log fields; it does not resolve or authorize the
+      // original destination before the policy can answer it.
+      auto parsed = parseDestination(url.cStr());
+      if (auto* destination = std::get_if<Destination>(&parsed)) {
+        ex.scheme = destination->scheme;
+        ex.port = destination->port;
+      }
+    } else {
+      ++counts.requests;
+      ++totalRequests;
+    }
     if (sockets && sockets->acceptedOverBudget())
       co_return co_await refuse(response, ex, &counts, "EGRESS_FAILED", "node descriptors", 502);
     kj::Own<NativeExecutionByteCredit> memoryCredit;
@@ -843,8 +974,13 @@ struct EgressService::Impl {
       if (!memoryCredit->isAcquired())
         co_return co_await refuse(response, ex, &counts, "EGRESS_FAILED", "node egress memory", 502);
     }
-    switch (charge(invocationId, fromDurableProcess)) {
+    const auto charged = charge(invocation);
+    switch (charged.result) {
       case EgressDebit::charged: break;
+      case EgressDebit::unknownSource:
+        co_return co_await refuse(response, ex, &counts, "EGRESS_DENIED", "unknown-source", 403);
+      case EgressDebit::outboundUnavailable:
+        co_return co_await refuse(response, ex, &counts, "EGRESS_FAILED", "outbound-unavailable", 503);
       case EgressDebit::exhausted:
         co_return co_await refuse(response, ex, &counts, "SUBREQUEST_BUDGET_EXHAUSTED",
             "this invocation has no remaining subrequests", 429);
@@ -852,8 +988,64 @@ struct EgressService::Impl {
         co_return co_await refuse(response, ex, &counts, "LEASE_EXPIRED", "the calling invocation has ended", 410);
     }
     const TenantRules* rules = nullptr;
-    if (auto found = tenants.find(ex.tenant); found != tenants.end()) rules = &found->second;
-    // The cluster's addresses are known (and follow membership) before anything is checked.
+    const bool attachedOperation = bool(plan.policy) || plan.operation != nullptr;
+    if (!attachedOperation && !plan.privateNetwork) {
+      if (auto found = tenants.find(policyTenant); found != tenants.end()) rules = &found->second;
+    }
+    const TenantRules* accountingRules = nullptr;
+    if (!attachedOperation) {
+      if (auto found = tenants.find(ex.tenant); found != tenants.end()) accountingRules = &found->second;
+    }
+    const auto deadline = timer.now() + config.timeoutMs * kj::MILLISECONDS;
+    std::shared_ptr<OutboundEgressCredit> reservation;
+    bool reuseStart = false;
+    if (plan.operation && !plan.operation->firstConnectionTaken) {
+      plan.operation->firstConnectionTaken = true;
+      reuseStart = true;
+      reservation = plan.operation->reservation.lock();
+    }
+    if (!reservation) {
+      if (auto refused = limit(counts, accountingRules, !reuseStart); !refused.empty())
+        co_return co_await refuse(response, ex, &counts, "EGRESS_DENIED", refused, 429);
+      reservation = std::make_shared<CountsCredit>(ledger);
+    }
+    if (plan.policy) {
+      auto operation = std::make_shared<OutboundEgressOperation>();
+      operation->source = {ex.tenant, ex.workerId, ex.versionId};
+      operation->reservation = reservation;
+      PolicyResponse tracked(*this, response, ex, counts, method);
+      std::string failed;
+      uint status = 502;
+      try {
+        auto selected = plan.policy(std::move(operation), monotonicTimeMs() + config.timeoutMs, charged);
+        ex.policyVersion = std::move(selected.version);
+        kj::HttpHeaders policyHeaders(headerTable);
+        headers.forEach([&](kj::StringPtr name, kj::StringPtr value) {
+          if (!startsWithText(name, "x-coworkerd-egress")) policyHeaders.add(kj::str(name), kj::str(value));
+        });
+        auto call = selected.service->request(method, url, policyHeaders, requestBody, tracked);
+        co_await kj::joinPromisesFailFast(kj::arr(kj::mv(call), tracked.whenDone()));
+        log(ex, &counts);
+        co_return;
+      } catch (const kj::Exception& error) {
+        if (tracked.started) {
+          ex.rule = "closed";
+          log(ex, &counts);
+          throw;
+        }
+        const auto code = rpcFailureCode(error);
+        const bool untagged = error.getDetail(COWORKERD_CODE_DETAIL_ID) == kj::none;
+        failed = code == "BINDING_HOP_LIMIT" ? "depth" : code == "OUTBOUND_LIMIT" ? "outbound-limit" :
+            code == "OUTBOUND_TIMEOUT" || (untagged && error.getType() == kj::Exception::Type::OVERLOADED) ? "timeout" :
+            code == "OUTBOUND_UNAVAILABLE" ? "outbound-unavailable" : "outbound-error";
+        status = failed == "depth" ? 508 : failed == "outbound-limit" ? 429 : failed == "outbound-unavailable" ? 503 : 502;
+      }
+      if (failed == "depth") co_return co_await refuse(response, ex, &counts, "BINDING_HOP_LIMIT",
+          "more than 8 nested calls to a Worker in one tree", status);
+      co_return co_await refuse(response, ex, &counts, "EGRESS_FAILED", failed, status);
+    }
+    // Only physical network requests resolve and check the destination. A
+    // policy can answer without resolving the original URL at all.
     co_await readyPromise.addBranch();
     co_await fresh();
     auto parsed = parseDestination(url.cStr());
@@ -867,17 +1059,11 @@ struct EgressService::Impl {
     ex.host = d.host;
     ex.port = d.port;
     ex.websocket = headers.isWebSocket();
-    if (auto refused = limit(counts, rules); !refused.empty())
-      co_return co_await refuse(response, ex, &counts, "EGRESS_DENIED", refused, 429);
-    ++counts.inFlight;
-    counts.maxInFlight = std::max(counts.maxInFlight, counts.inFlight);
-    KJ_DEFER(--counts.inFlight);
     // A rule on the name refuses before anything is resolved.
     if (rules && !d.literal) {
       for (const auto& rule : rules->deny)
         if (rule.matchesName(d.host, d.port)) co_return co_await refuse(response, ex, &counts, "EGRESS_DENIED", "tenant-deny", 403);
     }
-    const auto deadline = timer.now() + config.timeoutMs * kj::MILLISECONDS;
     std::vector<Address> addresses;
     if (d.literal) addresses = {*d.literal};
     else {
@@ -893,7 +1079,7 @@ struct EgressService::Impl {
     std::map<const Rule*, std::vector<Address>> named;
     if (rules && d.literal) named = co_await ruleAddresses(*rules, deadline);
     // Every address the name has now is checked; the connection goes only to these.
-    if (auto refused = decide(rules, d, addresses, named); !refused.empty()) {
+    if (auto refused = decide(rules, d, addresses, named, plan.privateNetwork); !refused.empty()) {
       ex.address = addresses.front().text();
       co_return co_await refuse(response, ex, &counts, "EGRESS_DENIED", refused, 403);
     }
@@ -1079,13 +1265,15 @@ struct EgressService::Impl {
         << "},\"totals\":{\"requests\":" << totalRequests << ",\"allowed\":" << totalAllowed << ",\"denied\":" << totalDenied
         << ",\"failed\":" << totalFailed << ",\"unknownSources\":" << unknownSources << ",\"requestBytes\":" << totalRequestBytes
         << ",\"responseBytes\":" << totalResponseBytes << ",\"egressBytes\":" << totalRequestBytes + totalResponseBytes
-        << "},\"tenants\":{";
+        << "},\"policy\":" << policyCounts.json() << ",\"tenants\":{";
     index = 0;
-    for (const auto& [tenant, c] : tenantCounts) {
+    for (const auto& [tenant, ledger] : tenantCounts) {
+      const auto& c = *ledger;
       out << (index++ ? "," : "") << "\"" << jsonEscape(tenant) << "\":{\"requests\":" << c.requests << ",\"allowed\":" << c.allowed
           << ",\"denied\":" << countsJson(c.denied) << ",\"failed\":" << countsJson(c.failed) << ",\"inFlight\":" << c.inFlight
           << ",\"maxInFlight\":" << c.maxInFlight << ",\"requestBytes\":" << c.requestBytes << ",\"responseBytes\":" << c.responseBytes
-          << ",\"egressBytes\":" << c.requestBytes + c.responseBytes << ",\"suppressedLines\":" << c.suppressedLines << "}";
+          << ",\"egressBytes\":" << c.requestBytes + c.responseBytes << ",\"suppressedLines\":" << c.suppressedLines
+          << ",\"policy\":" << c.policy.json() << "}";
     }
     out << "}}";
     return out.str();
@@ -1098,10 +1286,11 @@ struct EgressService::Impl {
   const kj::HttpHeaderTable& headerTable;
   std::function<std::vector<std::string>()> clusterEndpoints;
   std::function<std::optional<EgressSource>(const std::string&)> source;
-  std::function<EgressDebit(const std::string&, bool)> charge;
+  std::function<EgressCharge(const EgressInvocation&)> charge;
   std::function<void(const std::string&, uint64_t)> metered;
   std::shared_ptr<NativeExecutionByteBudget> memory;
   std::shared_ptr<InvocationSocketBudget> sockets;
+  std::function<EgressRoute(const EgressInvocation&)> route;
   std::map<std::string, TenantRules> tenants;
   std::vector<kj::TlsCertificate> certificates;
   kj::Own<kj::TlsContext> tls;
@@ -1118,7 +1307,8 @@ struct EgressService::Impl {
   kj::Own<kj::PromiseFulfiller<void>> readyFulfiller;
   std::map<std::string, std::pair<std::vector<Address>, double>> dnsCache;
   uint64_t dnsLookups = 0, dnsHits = 0, dnsFailures = 0;
-  std::map<std::string, Counts> tenantCounts;
+  std::map<std::string, std::shared_ptr<Counts>> tenantCounts;
+  PolicyCounts policyCounts;
   uint64_t totalRequests = 0, totalAllowed = 0, totalDenied = 0, totalFailed = 0, unknownSources = 0;
   uint64_t totalRequestBytes = 0, totalResponseBytes = 0;
 };
@@ -1126,11 +1316,12 @@ struct EgressService::Impl {
 EgressService::EgressService(const EgressConfig& config, std::string serverId, kj::Network& network, kj::Timer& timer,
     const kj::HttpHeaderTable& headerTable, std::function<std::vector<std::string>()> clusterEndpoints,
     std::function<std::optional<EgressSource>(const std::string&)> source,
-    std::function<EgressDebit(const std::string&, bool)> charge,
+    std::function<EgressCharge(const EgressInvocation&)> charge,
     std::function<void(const std::string& tenant, uint64_t bytes)> metered,
-    std::shared_ptr<NativeExecutionByteBudget> memory, std::shared_ptr<InvocationSocketBudget> sockets)
+    std::shared_ptr<NativeExecutionByteBudget> memory, std::shared_ptr<InvocationSocketBudget> sockets,
+      std::function<EgressRoute(const EgressInvocation&)> route)
     : impl(kj::heap<Impl>(config, std::move(serverId), network, timer, headerTable, std::move(clusterEndpoints), std::move(source),
-          std::move(charge), std::move(metered), std::move(memory), std::move(sockets))) {}
+          std::move(charge), std::move(metered), std::move(memory), std::move(sockets), std::move(route))) {}
 EgressService::~EgressService() noexcept(false) {}
 
 kj::Promise<void> EgressService::request(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
@@ -1155,7 +1346,7 @@ std::string EgressService::json() const { return impl->json(); }
 
 uint64_t EgressService::egressBytes(const std::string& tenant) const {
   auto found = impl->tenantCounts.find(tenant);
-  return found == impl->tenantCounts.end() ? 0 : found->second.requestBytes + found->second.responseBytes;
+  return found == impl->tenantCounts.end() ? 0 : found->second->requestBytes + found->second->responseBytes;
 }
 
 void EgressService::check(const EgressConfig& config) {

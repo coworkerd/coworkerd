@@ -486,7 +486,7 @@ private:
     if (!caller.mayAct(tenant))
       co_return co_await fail(response, 403, "FORBIDDEN", "a credential of tenant " + caller.tenant + " cannot act on tenant " + tenant);
     if (n == 3) {
-      if (is(kj::HttpMethod::GET)) co_return co_await tenantSummary(tenant, response);
+      if (is(kj::HttpMethod::GET)) co_return co_await tenantSummary(tenant, caller.admin, response);
       if (!caller.admin) co_return co_await adminOnly();
       if (is(kj::HttpMethod::PATCH)) {
         auto text = co_await readBody(body, response);
@@ -1296,7 +1296,7 @@ private:
   }
 
   // GET /v1/tenants/{t}: the record, what it holds, and its usage of the last 24 hours.
-  kj::Promise<void> tenantSummary(std::string tenant, ControlResponse& response) {
+  kj::Promise<void> tenantSummary(std::string tenant, bool administrator, ControlResponse& response) {
     auto read = coworkerd::readTenant(state, tenant);
     if (!read.tenant) co_return co_await fail(response, 404, "TENANT_NOT_FOUND", "there is no tenant " + tenant);
     auto counts = coworkerd::tenantCounts(state, tenant);
@@ -1315,7 +1315,7 @@ private:
       capnp::JsonCodec().decodeRaw(kj::arrayPtr(day.body.data(), day.body.size()), json);
       total = capnp::JsonCodec().encodeRaw(coworkerd::json::field(json, "total")).cStr();
     }
-    auto record = coworkerd::tenantRecordJson(*read.tenant);
+    auto record = administrator ? coworkerd::tenantRecordJson(*read.tenant) : coworkerd::tenantRecordPublicJson(*read.tenant);
     if (read.tenant->deletion == "null") { record.pop_back(); record += ",\"deletion\":null}"; }
     co_return co_await sendJson(response, 200, "{\"tenant\":" + record + ",\"counts\":{\"workers\":" + std::to_string(counts.versions.size()) +
         ",\"versions\":" + std::to_string(versions) + ",\"secrets\":" + std::to_string(counts.secretTotal) + "},\"usageLast24h\":" + total + "}");

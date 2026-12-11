@@ -90,6 +90,59 @@ async function moduleRegistrySelection(cluster) {
   }
 }
 
+// A deployed Worker with nodejs_compat reads its own modules as read-only files under /bundle
+// on both module registries, cannot modify /bundle, and keeps /tmp writable.
+async function bundleFs(cluster) {
+  const tenant = await cluster.tenant('bundle-fs-test');
+  const noteText = 'deployed-bundle-note\nsecond-line';
+  const binaryBytes = Buffer.from([0x00, 0x11, 0x7f, 0x80, 0xfe, 0xff]);
+  const source = `import fs from 'node:fs';
+export default {
+  fetch() {
+    const catchCode = (fn) => { try { fn(); return 'ok'; } catch (e) { return e.code || e.message; } };
+    fs.writeFileSync('/tmp/bundle-fs-scratch.txt', 'tmp-ok');
+    const tmp = fs.readFileSync('/tmp/bundle-fs-scratch.txt', 'utf8');
+    fs.unlinkSync('/tmp/bundle-fs-scratch.txt');
+    return Response.json({
+      esmHasMarker: fs.readFileSync('/bundle/index.js', 'utf8').includes('bundle-fs-scratch'),
+      note: fs.readFileSync('/bundle/sub/note.txt', 'utf8'),
+      bin: Array.from(fs.readFileSync('/bundle/sub/raw.bin')),
+      writeErr: catchCode(() => fs.writeFileSync('/bundle/new.txt', 'x')),
+      unlinkErr: catchCode(() => fs.unlinkSync('/bundle/sub/note.txt')),
+      tmp,
+      tmpGone: !fs.existsSync('/tmp/bundle-fs-scratch.txt'),
+    });
+  },
+};
+`;
+  const files = {
+    'sub/note.txt': noteText,
+    'sub/raw.bin': binaryBytes,
+  };
+  const selections = [
+    ['legacy', { compatibility_date: '2026-11-16', compatibility_flags: ['nodejs_compat'], no_bundle: true, find_additional_modules: true }],
+    ['current', { compatibility_date: '2026-11-17', compatibility_flags: ['nodejs_compat'], no_bundle: true, find_additional_modules: true }],
+  ];
+  for (const [name, wrangler] of selections) {
+    await cluster.deploy(tenant, name, source, { wrangler, files });
+    await eventually(`${name} reads /bundle on all three ingresses`, async () => {
+      const observed = await Promise.all(
+        cluster.nodes.map(node => request(cluster.urls[node], `/${tenant.name}/${name}`)));
+      for (const answer of observed) {
+        assert.equal(answer.status, 200, JSON.stringify(answer));
+        const body = JSON.parse(answer.text);
+        assert.equal(body.esmHasMarker, true, answer.text);
+        assert.equal(body.note, noteText, answer.text);
+        assert.deepEqual(body.bin, Array.from(binaryBytes), answer.text);
+        assert.notEqual(body.writeErr, 'ok', answer.text);
+        assert.notEqual(body.unlinkErr, 'ok', answer.text);
+        assert.equal(body.tmp, 'tmp-ok', answer.text);
+        assert.equal(body.tmpGone, true, answer.text);
+      }
+    });
+  }
+}
+
 async function webSocketAdmission(cluster, { handshakesOnly = false } = {}) {
   const [node, otherNode] = cluster.nodes;
   const { WebSocket } = createRequire(new URL('../../cli/package.json', import.meta.url))('ws');
@@ -3160,12 +3213,12 @@ async function invocationBudgetLifetime(cluster, withD1) {
     async function spend(env) {
       const first = await (await fetch(origin)).text();
       const second = env.DB ? await env.DB.prepare('SELECT 41 AS value').first('value') : await (await fetch(origin)).text();
-      let extraFetch, extraQuery;
-      try { await fetch(origin); } catch (error) { extraFetch = error.message; }
+      let extraFetch, extraFetchResult, extraQuery;
+      try { extraFetchResult = await (await fetch(origin)).text(); } catch (error) { extraFetch = error.message; }
       if (env.DB) {
         try { await env.DB.prepare('SELECT 42').run(); } catch (error) { extraQuery = error.message; }
       }
-      return { first, second, extraFetch, extraQuery };
+      return { first, second, extraFetch, extraFetchResult, extraQuery };
     }
     export class BudgetLifetime extends DurableObject {
       async fetch(request) {
@@ -3200,7 +3253,13 @@ async function invocationBudgetLifetime(cluster, withD1) {
         }
         await scheduler.wait(50);
         this.resumeBackground();
-        return Response.json(await this.background);
+        const background = await this.background;
+        const current = [];
+        for (let i = 0; i < 3; i++) {
+          try { current.push(await (await fetch(origin)).text()); }
+          catch (error) { current.push(error.message); }
+        }
+        return Response.json({background, current});
       }
       async alarm() {
         const done = Promise.withResolvers();
@@ -3237,11 +3296,17 @@ async function invocationBudgetLifetime(cluster, withD1) {
 
   const call = async action => json(await workerCall(cluster, node, tenant, `budget-lifetime?action=${action}`, { timeout: 20_000 }),
     200, `invocation budget lifetime ${action}`);
-  const verify = (value, checksD1 = withD1) => {
+  const verify = (value, checksD1 = withD1, detached = false) => {
     assert.equal(value.unexpected, undefined);
     assert.equal(value.first, 'origin');
     assert.equal(value.second, checksD1 ? 41 : 'origin');
-    assert.match(value.extraFetch, /^SUBREQUEST_BUDGET_EXHAUSTED:/);
+    if (detached) {
+      assert.equal(value.extraFetch, undefined, JSON.stringify(value));
+      assert.equal(value.extraFetchResult, 'origin', 'the detached callback does not debit an unrelated event');
+    } else {
+      assert.match(value.extraFetch, /^SUBREQUEST_BUDGET_EXHAUSTED:/);
+      assert.equal(value.extraFetchResult, undefined);
+    }
     if (checksD1) assert.match(value.extraQuery, /^D1_ERROR: D1_QUERY_BUDGET_EXHAUSTED:/);
   };
   assert.equal(await call('schedule'), 'scheduled');
@@ -3277,9 +3342,20 @@ async function invocationBudgetLifetime(cluster, withD1) {
   await eventually('the drained timer releases its budget on the owning node', async () => {
     assert.ok((await cluster.state(timer.nodeId)).leases.every(lease => lease.invocationId !== timer.invocationId));
   });
-  // The original event spends both subrequests. Its resumed callback uses the newer request's balance.
+  // The old event has spent both subrequests. Arrival of resume finishes its
+  // drain; its detached global fetches must not borrow the new event's budget.
   verify(await call('start'));
-  verify(await call('resume'));
+  const resumed = await call('resume');
+  console.log(`Resumed budget callback ${JSON.stringify(resumed)}`);
+  verify(resumed.background, withD1, true);
+  // D1 keeps its existing binding accounting: its successful query consumes
+  // one of the new handler's subrequests. Detached global fetches consume none.
+  const remaining = withD1 ? 1 : 2;
+  assert.deepEqual(resumed.current.slice(0, remaining), Array(remaining).fill('origin'));
+  assert.equal(resumed.current.length, 3);
+  for (const refused of resumed.current.slice(remaining)) {
+    assert.match(refused, /^SUBREQUEST_BUDGET_EXHAUSTED:/);
+  }
 }
 
 async function ordinaryProcess(cluster, node) {
@@ -6158,7 +6234,7 @@ export const cases = { 'version-provenance': versionProvenance, deployment, 'tri
   'version-upload-limits': versionUploadLimits, 'version-activation-concurrency': versionActivationConcurrency,
   'node-module-verdicts': nodeModuleVerdicts,
   'node-module-guide': nodeModuleGuide,
-  'module-registry-selection': moduleRegistrySelection, 'sql-atomicity': sqlAtomicity,
+  'module-registry-selection': moduleRegistrySelection, 'bundle-fs': bundleFs, 'sql-atomicity': sqlAtomicity,
   'invocation-budgets': invocationBudgets, 'd1-invocation-budgets': d1InvocationBudgets, 'cpu-isolation': cpuIsolation,
   'process-replacement': processReplacement, 'log-quota': logQuota,
   'durable-takeover': durableTakeover };

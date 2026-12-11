@@ -433,6 +433,17 @@ endfunction()
 add_forwarding_loop_case(one 1)
 add_forwarding_loop_case(two 2)
 add_forwarding_loop_case(four 4)
+add_executable(coworkerd-egress-outbound-test EXCLUDE_FROM_ALL
+  node/egress-outbound-test.c++ node/egress.c++)
+target_link_libraries(coworkerd-egress-outbound-test PRIVATE common kj-tls-local)
+foreach(case response unavailable thrown off stalled reservation background-reservation private-grant without-private-grant
+    timeout untagged-timeout tagged-overloaded depth head no-content not-modified
+    head-wire no-content-wire not-modified-wire source-ownership expired-event actor-budget held-socket deadlines)
+  add_test(NAME node-outbound-egress-${case} COMMAND coworkerd-egress-outbound-test ${case})
+  set_tests_properties(node-outbound-egress-${case} PROPERTIES TIMEOUT 10)
+endforeach()
+add_test(NAME node-outbound-attachment-lifetime COMMAND coworkerd-node-contract-test outbound-attachment-lifetime)
+add_test(NAME node-outbound-invocation-identity COMMAND coworkerd-node-contract-test outbound-invocation-identity)
 add_test(NAME node-admission-credit-lifetime COMMAND coworkerd-node-contract-test admission-credit-lifetime)
 add_test(NAME node-peer-half-close COMMAND coworkerd-node-contract-test peer-half-close)
 add_test(NAME node-peer-session-liveness COMMAND coworkerd-node-contract-test peer-session-liveness)
@@ -453,6 +464,11 @@ foreach(case reuse broken retry-rules backoff backoff-safety backoff-deadline sl
 endforeach()
 add_executable(coworkerd-config-test EXCLUDE_FROM_ALL common/config-test.c++)
 target_link_libraries(coworkerd-config-test PRIVATE common)
+add_executable(coworkerd-tenancy-test EXCLUDE_FROM_ALL common/tenancy-test.c++)
+target_link_libraries(coworkerd-tenancy-test PRIVATE common)
+foreach(case records fields bounds collisions)
+  add_test(NAME tenant-outbound-${case} COMMAND coworkerd-tenancy-test ${case})
+endforeach()
 add_test(NAME node-config-idle COMMAND coworkerd-config-test idle)
 add_test(NAME node-config-call-admission COMMAND coworkerd-config-test admission)
 add_test(NAME node-config-placement COMMAND coworkerd-config-test placement)
@@ -476,8 +492,8 @@ if(COWORKERD_TEST_JUNIT)
 endif()
 add_custom_target(check
   COMMAND "${CMAKE_CTEST_COMMAND}" --output-on-failure --no-tests=error -C $<CONFIG> ${COWORKERD_TEST_REPORT_ARGS}
-  DEPENDS coworkerd-activation-deletion-test coworkerd-deployment-limits-test coworkerd-durable-channel-test coworkerd-node-contract-test coworkerd-process-culprit-test coworkerd-log-cleaning-test coworkerd-config-test
-    coworkerd-http-relay-test coworkerd-object-store-test coworkerd-v8-sandbox-test coworkerd-platform-definition-test coworkerd-platform-test
+  DEPENDS coworkerd-egress-outbound-test coworkerd-activation-deletion-test coworkerd-deployment-limits-test coworkerd-durable-channel-test coworkerd-node-contract-test coworkerd-process-culprit-test coworkerd-log-cleaning-test coworkerd-config-test
+    coworkerd-http-relay-test coworkerd-object-store-test coworkerd-v8-sandbox-test coworkerd-platform-definition-test coworkerd-platform-test coworkerd-tenancy-test
     coworkerd coworkerd-apiserver coworkerd-forwarding-loop-test coworkerd-ingress-control-test coworkerd-native-rpc-session-test coworkerd-native-grant-test
   USES_TERMINAL)
 
@@ -497,6 +513,9 @@ endforeach()
 add_test(NAME apiserver-deployment-outcome COMMAND "${COWORKERD_TEST_NODE}"
   "${CMAKE_CURRENT_SOURCE_DIR}/apiserver/deployment-outcome.test.mjs" "$<TARGET_FILE:coworkerd-apiserver>")
 set_tests_properties(apiserver-deployment-outcome PROPERTIES TIMEOUT 65)
+add_test(NAME apiserver-tenant-outbound COMMAND "${COWORKERD_TEST_NODE}"
+  "${CMAKE_CURRENT_SOURCE_DIR}/apiserver/tenant-outbound.test.mjs" "$<TARGET_FILE:coworkerd-apiserver>")
+set_tests_properties(apiserver-tenant-outbound PROPERTIES TIMEOUT 40)
 
 # A configured patched Workerd is external to the CMake targets. This component
 # starts a single process on a loopback port, with no node, control plane, or storage.
@@ -632,7 +651,7 @@ if(NOT COWORKERD_TEST_WORKERD_PATH STREQUAL "")
 else()
   message(STATUS "Kernel tests omitted (no COWORKERD_TEST_WORKERD): node-log-redaction, node-child-memory, node-threaded-durable-launch, node-threaded-durable-rpc-events, node-threaded-durable-rpc-output-gate, node-threaded-durable-rpc-cpu, node-threaded-durable-http-isolation, node-threaded-durable-http-output-gate, node-threaded-durable-http-memory, node-threaded-durable-http-overlap, node-threaded-durable-group-refusal, node-threaded-durable-http, node-threaded-durable-placement, node-threaded-durable-queues, node-threaded-durable-fd-limit and node-threaded-durable-memory-reservation (Linux only)")
 endif()
-foreach(case export import migrations project-config wrangler-environment deployment-outcome version-deletion)
+foreach(case export import migrations project-config wrangler-environment deployment-outcome version-deletion tenant-outbound)
   add_test(NAME cli-${case} COMMAND "${COWORKERD_TEST_NODE}" --test "${CMAKE_CURRENT_SOURCE_DIR}/cli/test/${case}.test.mjs")
 endforeach()
 add_test(NAME node-error-contract COMMAND "${COWORKERD_TEST_NODE}" --test "${CMAKE_CURRENT_SOURCE_DIR}/node/error-contract.test.mjs")
