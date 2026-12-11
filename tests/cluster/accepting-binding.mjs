@@ -61,7 +61,14 @@ export async function acceptingBinding(cluster, rpc = false) {
         assert.equal(row.openAttempts?.length, 1, JSON.stringify(row));
         assert.equal(row.openAttempts[0].outcome, 'prepared', JSON.stringify(row));
         assert.equal(row.openAttempts[0].nodeOwner, loop + 1, JSON.stringify(row));
-        assert.equal(row.resultUncertain, false);
+        assert.equal(row.dispatched, true, JSON.stringify(row));
+        if (rpc) {
+          // The state API emits httpStatus/resultUncertain only for HTTP.
+          assert.equal(row.httpStatus, undefined, JSON.stringify(row));
+        } else {
+          assert.equal(row.httpStatus, 200, JSON.stringify(row));
+          assert.equal(row.resultUncertain, false);
+        }
       }
       assert.equal(state.placement.inFlight.roots, 0);
       assert.equal(state.drain.inFlightNow.ingress, 0);
