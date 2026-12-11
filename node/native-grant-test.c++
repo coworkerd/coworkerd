@@ -1,6 +1,9 @@
 #include "native-execution-transport.h"
 #include "native-execution-owner.h"
 #include "request-lease.h"
+#include "execution-http.h"
+#include <capnp/compat/http-over-capnp.h>
+#include <cstring>
 #include <capnp/compat/json.h>
 #include <algorithm>
 #include <chrono>
@@ -137,12 +140,42 @@ struct ChildState {
   unsigned registrations = 0, opens = 0, calls = 0;
   capnp::Capability::Client budget = nullptr;
   rpc::NativeLeaseControl::Client lease = nullptr;
+  capnp::HttpOverCapnpFactory* factory = nullptr;
+  const kj::HttpHeaderTable* headers = nullptr;
+  std::string upload;
+  kj::Own<kj::PromiseFulfiller<void>> httpFinished;
+  unsigned httpCalls = 0;
+  std::shared_ptr<native::BulkTransport> bulk;
+};
+class ChildHttp final: public kj::HttpService {
+public:
+  explicit ChildHttp(ChildState& state): state(state) {}
+  kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr,
+      const kj::HttpHeaders&, kj::AsyncInputStream& body, Response& response) override {
+    ++state.httpCalls;
+    auto bytes = co_await body.readAllBytes();
+    state.upload.assign(reinterpret_cast<const char*>(bytes.begin()), bytes.size());
+    kj::HttpHeaders headers(*state.headers);
+    headers.setPtr(kj::HttpHeaderId::CONTENT_TYPE, "application/octet-stream");
+    auto gate = kj::newPromiseAndFulfiller<void>();
+    state.httpFinished = kj::mv(gate.fulfiller);
+    auto output = response.send(200, "OK", headers, state.upload.size());
+    if (method != kj::HttpMethod::HEAD)
+      co_await output->write(kj::arrayPtr(state.upload.data(), state.upload.size()).asBytes());
+    co_await gate.promise;
+  }
+private:
+  ChildState& state;
 };
 class Dispatcher final: public rpc::EventDispatcher::Server {
 public:
   explicit Dispatcher(ChildState& state): state(state) {}
-  kj::Promise<void> getHttpService(GetHttpServiceContext) override {
+  kj::Promise<void> getHttpService(GetHttpServiceContext context) override {
     ++state.calls;
+    if (state.factory) {
+      context.getResults().setHttp(kj::heap<native::HttpBridge>(
+          state.factory->kjToCapnp(kj::heap<ChildHttp>(state)), state.bulk, native::HttpSide::EXECUTOR));
+    }
     return kj::READY_NOW;
   }
 private:
@@ -162,7 +195,10 @@ public:
     auto result = context.getResults().initResult();
     result.setAttempt(params.getAttempt());
     auto prepared = result.initPrepared();
-    prepared.setDispatcher(kj::heap<Dispatcher>(state));
+    rpc::EventDispatcher::Client dispatcher = kj::heap<Dispatcher>(state);
+    if (state.bulk) dispatcher = capnp::membrane(kj::mv(dispatcher),
+        kj::refcounted<native::ValueMembrane>(state.bulk));
+    prepared.setDispatcher(kj::mv(dispatcher));
     prepared.setBudgetAccepted(true);
     return kj::READY_NOW;
   }
@@ -195,11 +231,62 @@ kj::Promise<void> serve(kj::ConnectionReceiver& listener, ChildState& state, uin
   const kj::byte accepted = 'A';
   co_await stream->write(kj::arrayPtr(&accepted, 1));
   co_await capnp::writeMessage(*stream, reply);
+  if (state.factory) state.bulk = std::make_shared<native::BulkTransport>(stream->getFd(),
+      [](size_t bytes, bool) -> kj::Own<void> { return kj::heap<size_t>(bytes); });
   CoarseTwoPartyServer server(rpc::NativeExecutionSession::Client(kj::heap<Child>(state, endpoint)));
   co_await server.accept(*stream);
 }
 
-void runGrant(uint64_t owner, bool retire, bool releaseFirst = false) {
+struct HttpBytes {
+  std::string value;
+  unsigned closed = 0;
+  const std::thread::id owner = std::this_thread::get_id();
+};
+class HttpInput final: public kj::AsyncInputStream {
+public:
+  explicit HttpInput(std::string value): bytes(std::move(value)) {}
+  kj::Promise<size_t> tryRead(void* out, size_t, size_t max) override {
+    KJ_REQUIRE(owner == std::this_thread::get_id());
+    const auto n = std::min(max, bytes.size() - offset);
+    memcpy(out, bytes.data() + offset, n); offset += n; return n;
+  }
+  kj::Maybe<uint64_t> tryGetLength() override { return bytes.size() - offset; }
+private:
+  std::string bytes;
+  size_t offset = 0;
+  const std::thread::id owner = std::this_thread::get_id();
+};
+class HttpOutput final: public kj::AsyncOutputStream {
+public:
+  explicit HttpOutput(HttpBytes& bytes): bytes(bytes) {}
+  ~HttpOutput() { KJ_REQUIRE(bytes.owner == std::this_thread::get_id()); ++bytes.closed; }
+  kj::Promise<void> write(kj::ArrayPtr<const kj::byte> data) override {
+    KJ_REQUIRE(bytes.owner == std::this_thread::get_id());
+    bytes.value.append(reinterpret_cast<const char*>(data.begin()), data.size()); return kj::READY_NOW;
+  }
+  kj::Promise<void> write(kj::ArrayPtr<const kj::ArrayPtr<const kj::byte>> pieces) override {
+    for (auto piece: pieces) co_await write(piece);
+  }
+  kj::Promise<void> whenWriteDisconnected() override { return kj::NEVER_DONE; }
+private:
+  HttpBytes& bytes;
+};
+class HttpResponse final: public kj::HttpService::Response {
+public:
+  explicit HttpResponse(HttpBytes& bytes): bytes(bytes) {}
+  kj::Own<kj::AsyncOutputStream> send(uint status, kj::StringPtr,
+      const kj::HttpHeaders&, kj::Maybe<uint64_t>) override {
+    KJ_REQUIRE(status == 200 && bytes.owner == std::this_thread::get_id());
+    return kj::heap<HttpOutput>(bytes);
+  }
+  kj::Own<kj::WebSocket> acceptWebSocket(const kj::HttpHeaders&) override {
+    KJ_FAIL_REQUIRE("HTTP fixture cannot upgrade");
+  }
+private:
+  HttpBytes& bytes;
+};
+
+void runGrant(uint64_t owner, bool retire, bool releaseFirst = false, bool http = false) {
   auto memory = std::make_shared<NativeExecutionByteBudget>(64ull << 20);
   auto sockets = std::make_shared<InvocationSocketBudget>(64);
   NativeStartReports reports(memory);
@@ -227,7 +314,12 @@ void runGrant(uint64_t owner, bool retire, bool releaseFirst = false) {
         if (!retire) {
           KJ_REQUIRE(runtimes.get(grant.destination, grant.nodeIncarnation).wait(io.waitScope) == transport);
         }
+        capnp::ByteStreamFactory bytes;
+        kj::HttpHeaderTable::Builder builder;
+        capnp::HttpOverCapnpFactory factory(bytes, builder, capnp::HttpOverCapnpFactory::LEVEL_2);
+        auto headers = builder.build();
         ChildState child;
+        if (http) { child.factory = &factory; child.headers = headers.get(); }
         auto serving = serve(*listener, child, owner).eagerlyEvaluate(nullptr);
         auto lease = std::make_shared<RequestLease>(timer);
         {
@@ -241,9 +333,29 @@ void runGrant(uint64_t owner, bool retire, bool releaseFirst = false) {
             KJ_REQUIRE(denied && child.registrations == 0 && child.opens == 0, "retired grant must not dial or submit");
           } else {
             timer.timeoutAfter(3 * kj::SECONDS, kj::mv(opened.ready)).wait(io.waitScope);
-            timer.timeoutAfter(3 * kj::SECONDS, opened.dispatcher.getHttpServiceRequest().send())
-                .wait(io.waitScope);
+            if (http) {
+              auto request = opened.dispatcher.getHttpServiceRequest().send();
+              auto service = factory.capnpToKj(request.getHttp()).attach(kj::mv(request));
+              const std::string payload(64 * 1024, static_cast<char>('a' + owner));
+              HttpInput input(payload); HttpBytes received; HttpResponse response(received);
+              kj::TaskSet background(errors);
+              timer.timeoutAfter(3 * kj::SECONDS, relayExecutionHttp(background, kj::mv(service),
+                  std::move(opened), lease, timer,
+                  owner == 2 ? kj::HttpMethod::HEAD : kj::HttpMethod::POST,
+                  kj::str("http://fixture/native"), kj::HttpHeaders(*headers), input, response)).wait(io.waitScope);
+              KJ_REQUIRE(child.httpCalls == 1 && child.upload == payload && received.closed == 1 &&
+                  received.value == (owner == 2 ? "" : payload), "native HTTP bytes stay on their accepting owner");
+              KJ_REQUIRE(child.httpFinished.get() != nullptr && !background.isEmpty(),
+                  "complete response must retain unfinished backend work");
+              KJ_REQUIRE(lease->remainingMs() <= 30000 && !lease->wasAbandoned() && !lease->isClosed());
+              child.httpFinished->fulfill();
+              timer.timeoutAfter(3 * kj::SECONDS, background.onEmpty()).wait(io.waitScope);
+            } else {
+              timer.timeoutAfter(3 * kj::SECONDS, opened.dispatcher.getHttpServiceRequest().send())
+                  .wait(io.waitScope);
+            }
             KJ_REQUIRE(child.opens == 1 && child.calls == 1);
+            if (!http) {
             if (releaseFirst) opened.httpEvents.requestFinished();
             opened.httpEvents.responseStarted();
             opened.httpEvents.requestFinished();
@@ -255,6 +367,7 @@ void runGrant(uint64_t owner, bool retire, bool releaseFirst = false) {
             opened.requestReleased(nanos);
             KJ_REQUIRE(lease->remainingMs() <= 30000 && lease->wasAbandoned() == releaseFirst && !lease->isClosed(),
                 "local lease must advance while CONTROL consumption is paused");
+            }
           }
           observed.set_value((timer.now() - kj::origin<kj::TimePoint>()) / kj::NANOSECONDS);
           release.get_future().get();
@@ -313,7 +426,7 @@ void runGrant(uint64_t owner, bool retire, bool releaseFirst = false) {
     KJ_REQUIRE(report->report.leaseEvents.responseEnded && report->report.leaseEvents.requestReleased &&
         report->report.leaseEvents.releaseBeforeResponse == releaseFirst);
     KJ_REQUIRE(report->report.httpEvents.responseStarted && report->report.httpEvents.requestFinished &&
-        report->report.httpEvents.finishBeforeResponse == releaseFirst && report->report.httpEvents.status == 204);
+        report->report.httpEvents.finishBeforeResponse == releaseFirst && report->report.httpEvents.status == (http ? 200 : 204));
     KJ_REQUIRE(!budgets.take(), "HTTP response completion cannot return the retained child budget");
   }
   if (!retire) destination->retire();
@@ -331,4 +444,5 @@ void runGrant(uint64_t owner, bool retire, bool releaseFirst = false) {
 int main() {
   ownerCaches(1); ownerCaches(2); ownerCaches(4); ownerCacheBudget();
   runGrant(1, false); runGrant(2, false, true); runGrant(3, true);
+  runGrant(1, false, false, true); runGrant(2, false, false, true); runGrant(4, false, false, true);
 }

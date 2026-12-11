@@ -6,6 +6,7 @@
 #include "event-loop.h"
 #include "forwarding-loop.h"
 #include "http-relay.h"
+#include "execution-http.h"
 #include "request-counters.h"
 #include "rpc-clock.h"
 #include "tenant-line.h"
@@ -10422,17 +10423,11 @@ public:
     if (webSocket) opened.dispatcher = nullptr;
     if (!webSocket) {
       server.recordHttpForward(direct);
-      co_await coworkerd::relayHttp(tasks,
-          kj::mv(workerService).attach(kj::mv(getHttp), kj::mv(opened.ready)), method,
-          kj::mv(url), kj::mv(headers), requestBody, response, coworkerd::HttpRelayHooks{
+      co_await coworkerd::relayExecutionHttp(tasks,
+          kj::mv(workerService).attach(kj::mv(getHttp)), std::move(opened), requestLease,
+          server.clock(), method, kj::mv(url), kj::mv(headers), requestBody, response, coworkerd::HttpRelayHooks{
         .headers = [timing](uint) { pathMark(timing, "response-headers"); },
-        .complete = [requestLease, completed = std::move(opened.responseCompleted), &timer = server.clock()] {
-          const auto completedAt = wallTimeMsForTest();
-          const auto observedAt = timer.now();
-          if (completed) completed((observedAt - kj::origin<kj::TimePoint>()) / kj::NANOSECONDS);
-          else requestLease->beginDrainAt(observedAt);
-          return completedAt;
-        },
+        .complete = [] { return wallTimeMsForTest(); },
         .lateFailure = [this, target = std::move(target)](const kj::Exception& error, uint64_t completedAt) {
           server.lateBackendFailure(target, error, completedAt);
         },

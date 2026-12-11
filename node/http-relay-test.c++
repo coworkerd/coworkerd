@@ -1,4 +1,6 @@
 #include "http-relay.h"
+#include "execution-http.h"
+#include <kj/timer.h>
 
 #include <algorithm>
 #include <cstring>
@@ -155,6 +157,78 @@ void duplexAndCancel(kj::WaitScope& wait) {
   pending = nullptr;
   KJ_REQUIRE(canceled.backendDestroyed == 1 && canceled.writersClosed == 1 && canceled.completed == 0);
 }
+void executionLifecycle(kj::WaitScope& wait) {
+  for (int scenario = 0; scenario < 6; ++scenario) {
+    State state;
+    Errors errors; kj::TaskSet tasks(errors);
+    kj::HttpHeaderTable table;
+    kj::TimerImpl timer(kj::origin<kj::TimePoint>() + 100 * kj::SECONDS);
+    auto lease = std::make_shared<coworkerd::RequestLease>(timer);
+    unsigned starts = 0, finishes = 0, outcomes = 0, responses = 0, releases = 0;
+    int64_t responseAt = 0, releaseAt = 0;
+    coworkerd::OpenEvent opened{nullptr, kj::READY_NOW};
+    opened.httpEvents = {
+      [&] { ++starts; }, [&] { ++finishes; },
+      [&](uint status, kj::StringPtr code) { KJ_REQUIRE(status == 200 && code.size() == 0); ++outcomes; }
+    };
+    opened.responseCompleted = [&](int64_t at) {
+      ++responses; responseAt = at;
+      lease->beginDrainAt(kj::origin<kj::TimePoint>() + at * kj::NANOSECONDS);
+    };
+    opened.requestReleased = [&](int64_t at) {
+      ++releases; releaseAt = at;
+      lease->abandonAt(kj::origin<kj::TimePoint>() + at * kj::NANOSECONDS);
+    };
+    Input input; auto client = kj::heap<Response>(state);
+    const auto mode = scenario < 2 ? Backend::KNOWN : scenario == 5 ? Backend::MISSING : Backend::UNKNOWN;
+    auto pending = coworkerd::relayExecutionHttp(tasks, kj::heap<Backend>(state, mode),
+        std::move(opened), lease, timer, kj::HttpMethod::GET,
+        kj::str("http://test/"), kj::HttpHeaders(table), input, *client, hooks(state));
+    if (scenario < 2) {
+      pending.wait(wait);
+      KJ_REQUIRE(starts == 1 && finishes == 0 && outcomes == 0 && responses == 1 && releases == 1 &&
+          responseAt == releaseAt && !lease->wasAbandoned() && lease->remainingMs() == 30000);
+      client = nullptr; // Known-length response no longer owns the client.
+      timer.advanceTo(timer.now() + 5 * kj::SECONDS);
+      if (scenario == 0) state.release->fulfill();
+      else state.release->reject(KJ_EXCEPTION(FAILED, "late native HTTP failure"));
+      tasks.onEmpty().wait(wait);
+      KJ_REQUIRE(finishes == 1 && outcomes == (scenario == 0 ? 1 : 0) &&
+          responses == 1 && releases == 1 && lease->remainingMs() == 25000 &&
+          state.late == (scenario == 1 ? 1 : 0));
+    } else if (scenario < 5) {
+      KJ_REQUIRE(!pending.poll(wait) && starts == 1 && finishes == 0);
+      timer.advanceTo(timer.now() + 2 * kj::SECONDS);
+      if (scenario == 2) pending = nullptr;
+      else {
+        if (scenario == 3) lease->close();
+        else state.release->reject(KJ_EXCEPTION(FAILED, "backend body failed"));
+        KJ_REQUIRE(kj::runCatchingExceptions([&] { pending.wait(wait); }) != kj::none);
+      }
+      KJ_REQUIRE(finishes == 1 && outcomes == 0 && responses == 0 && releases == 1 &&
+          releaseAt == 102'000'000'000ll && state.backendDestroyed == 1 && state.writersClosed == 1,
+          "cancel/failure releases HTTP exactly once without claiming a completed response");
+      KJ_REQUIRE(scenario == 3 ? lease->isClosed() : lease->wasAbandoned());
+    } else {
+      KJ_REQUIRE(kj::runCatchingExceptions([&] { pending.wait(wait); }) != kj::none);
+      KJ_REQUIRE(starts == 0 && finishes == 1 && outcomes == 0 && responses == 0 && releases == 1);
+    }
+  }
+  // One grant authorizes one HTTP operation, even when its first request has
+  // completed and the caller still retains the service capability.
+  State state;
+  kj::HttpHeaderTable table;
+  unsigned starts = 0, finishes = 0;
+  coworkerd::ExecutionHttpService service(kj::heap<Backend>(state, Backend::DUPLEX),
+      {[&] { ++starts; }, [&] { ++finishes; }, {}}, {});
+  Input input("once"); Response client(state);
+  service.request(kj::HttpMethod::POST, "http://test/", kj::HttpHeaders(table), input, client).wait(wait);
+  Input second("twice");
+  KJ_REQUIRE(kj::runCatchingExceptions([&] {
+    service.request(kj::HttpMethod::POST, "http://test/", kj::HttpHeaders(table), second, client).wait(wait);
+  }) != kj::none);
+  KJ_REQUIRE(starts == 1 && finishes == 1 && state.bytes == "once");
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -165,5 +239,6 @@ int main(int argc, char** argv) {
   if (test == "known") known(wait);
   else if (test == "unknown") unknown(wait);
   else if (test == "duplex-cancel") duplexAndCancel(wait);
+  else if (test == "execution-lifecycle") executionLifecycle(wait);
   else KJ_FAIL_REQUIRE("unknown test");
 }
