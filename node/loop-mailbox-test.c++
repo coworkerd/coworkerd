@@ -84,6 +84,13 @@ void signal() {
   cell.raise();
   f.io.waitScope.poll();
   KJ_REQUIRE(runs == 2);
+
+  // Raised by its own delivery, it comes once more.
+  uint32_t again = 0;
+  MailboxSignal repeated(f.there, [&]() { if (++again == 1) repeated.raise(); });
+  repeated.raise();
+  f.io.waitScope.poll();
+  KJ_REQUIRE(again == 2);
 }
 
 void value() {
@@ -159,6 +166,25 @@ void question() {
   KJ_REQUIRE(f.errors.reasons.empty());
 }
 
+// What belongs to the other side is used there, in order, and given back there last.
+void object() {
+  Fixture f;
+  auto& wait = f.io.waitScope;
+  std::vector<std::string> released;
+  auto remote = kj::heap<RemoteObject<Held>>(f.there, std::make_shared<Held>(released, "object"));
+  KJ_REQUIRE(remote->ask<std::string>(f.here, [](Held& held) { return held.name; }).wait(wait) == "object");
+  remote->send([&](Held& held) { released.push_back("last use of " + held.name); });
+  remote = nullptr;
+  KJ_REQUIRE(released.empty());
+  wait.poll();
+  KJ_REQUIRE(released == std::vector<std::string>({"last use of object", "object"}));
+  remote = kj::heap<RemoteObject<Held>>(f.there, std::make_shared<Held>(released, "unused"));
+  remote = nullptr;
+  KJ_REQUIRE(released.size() == 2);
+  wait.poll();
+  KJ_REQUIRE(released.back() == "unused");
+}
+
 void questionClosed() {
   Fixture f;
   auto& wait = f.io.waitScope;
@@ -190,6 +216,7 @@ int main(int argc, char** argv) {
     else if (label == "value") value();
     else if (label == "question") question();
     else if (label == "question-closed") questionClosed();
+    else if (label == "object") object();
     else KJ_FAIL_REQUIRE("unknown mailbox test case", argv[1]);
   } catch (const kj::Exception& error) {
     std::cerr << kj::str(error).cStr() << '\n';

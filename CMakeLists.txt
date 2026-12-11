@@ -395,7 +395,7 @@ add_test(NAME durable-restored-tail-negative-controls COMMAND coworkerd-durable-
 # Freed memory is overwritten, so that a load touching its destroyed cache fails this test instead of passing by luck.
 set_tests_properties(durable-segment-cache PROPERTIES ENVIRONMENT "MALLOC_PERTURB_=165")
 add_test(NAME durable-lease-tracker COMMAND coworkerd-durable-channel-test lease-tracker)
-foreach(case held expired stale-timer slow-flush closed-elsewhere rotate completion-error wait wait-expired old-epoch
+foreach(case held expired stale-timer slow-flush closed-elsewhere stopped rotate completion-error wait wait-expired old-epoch
     not-held)
   add_test(NAME durable-lease-${case} COMMAND coworkerd-durable-channel-test lease-confirm ${case})
 endforeach()
@@ -407,7 +407,7 @@ foreach(case fenced full full-resend resend-held)
 endforeach()
 foreach(case fenced full cut-short limit corrupt fenced-reconnect full-reconnect cut-short-reconnect limit-reconnect
     corrupt-reconnect chunk pair-full pair-fenced fenced-drop fenced-unshown full-keeps fenced-drop-resend fenced-known
-    reacquired unreachable)
+    reacquired unreachable late-receipt)
   add_test(NAME durable-refused-owner-${case} COMMAND coworkerd-durable-channel-test refused-owner ${case})
 endforeach()
 foreach(case execution-grant-handoff execution-http-reports native-session-idle-budget request-release-reports response-end-reports native-refusal-reports execution-incarnation-publication execution-client-state native-open-reports native-start-reports execution-progress-snapshots execution-destination-retirement execution-budget-return-lifecycle execution-completion-reservations request-counters admission-finish-order execution-grant-ownership native-config cpu-affinity-and-process-heat deadlines event-loop shutdown-signals once-per-turn memory-events durable-not-sent tenant-line-truncation trial-verdicts leases tree-lease budget identity placement cpu-saturation package module-types cache
@@ -451,7 +451,7 @@ add_forwarding_loop_case(two 2)
 add_forwarding_loop_case(four 4)
 add_executable(coworkerd-loop-mailbox-test EXCLUDE_FROM_ALL node/loop-mailbox-test.c++)
 target_link_libraries(coworkerd-loop-mailbox-test PRIVATE common)
-foreach(case order turns closed signal value question question-closed)
+foreach(case order turns closed signal value question question-closed object)
   add_test(NAME node-loop-mailbox-${case} COMMAND coworkerd-loop-mailbox-test ${case})
   set_tests_properties(node-loop-mailbox-${case} PROPERTIES TIMEOUT 10)
 endforeach()

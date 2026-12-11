@@ -1472,10 +1472,11 @@ struct DurableLogChannelTest {
       // Closed: later records of the epoch are refused as well, and its end is not announced again.
       take(43);
       KJ_REQUIRE(answers().at(43) == 1 && confirmed() == 0 && lost == 1);
-    } else if (name == "slow-flush" || name == "closed-elsewhere") {
+    } else if (name == "slow-flush" || name == "closed-elsewhere" || name == "stopped") {
       // Case 2: the lease ends during the local flush. Taken while held; judged again after the flush, the
       // confirmation is refused (a check only before the flush would have confirmed it). "closed-elsewhere": by the
       // clock it would still be held, but the membership closed it meanwhile and this log has not heard of that.
+      // "stopped": the log was told to stop meanwhile. The record stays in the log, and nobody is answered.
       const auto trigger = std::filesystem::path(temp) / "slow-flush";
       { std::ofstream out(trigger); out << "300"; }
       log.slowFlushForTest = trigger.string();
@@ -1484,10 +1485,19 @@ struct DurableLogChannelTest {
       io.provider->getTimer().afterDelay(20 * kj::MILLISECONDS).wait(io.waitScope);
       KJ_REQUIRE(!flushed.poll(io.waitScope) && log.inFlight.contains(1) && confirmed() == 0,
           "the main loop's timer runs while the output gate waits for the log worker");
+      kj::Promise<void> stopping = nullptr;
       if (name == "slow-flush") Clock::ahead = ended;
+      else if (name == "stopped") stopping = log.stop(monotonicTimeMs());
       else lease->close(1, "the membership gave the epoch up");
       flushed.wait(io.waitScope);
       KJ_REQUIRE(!std::filesystem::exists(trigger), "the slow flush did not run");
+      if (name == "stopped") {
+        stopping.wait(io.waitScope);
+        KJ_REQUIRE(!answers().contains(44) && confirmed() == 0 && lost == 0 && log.isolated.empty() &&
+            log.flushedSeq == 1, "a log that has stopped confirms nothing");
+        log.closeChannel("d0");
+        return;
+      }
       KJ_REQUIRE(answers().at(44) == 1 && confirmed() == 0 && lost == 1 && lease->summary(1).closed,
           "a lease that ended during the local flush must refuse the confirmation");
       KJ_REQUIRE(log.isolated.size() == 1 && log.inFlight.empty(), "the refused record is excluded like any other");
@@ -1970,7 +1980,77 @@ struct DurableLogChannelTest {
       log.takeRecord(channel, std::move(record), request);
       log.waitForLogWrites().wait(io.waitScope);
     };
-    if (name == "unreachable") {
+    if (name == "late-receipt") {
+      // An answer counts only for the session that it was asked in: not when the peer has started again, not when the
+      // connection was opened again, and not under a later node epoch, where the sequence numbers begin again.
+      const auto taken = [&](std::deque<FakeSink::Call> sent, uint64_t last) {
+        for (auto& call : sent) call.fulfiller->fulfill({last, ""});
+        answers();
+      };
+      const auto reopen = [&]() {
+        auto& session = log.peers.at("peer");
+        session.attemptedAtMs = 0;
+        log.drivePeers();
+        answers();
+      };
+      KJ_REQUIRE(calls.size() == 3);
+      membership.members.at("peer").epoch = "6";
+      log.setMembers(membership);
+      taken(std::exchange(calls, {}), 3);
+      KJ_REQUIRE(log.confirmations == 0, "a peer that started again no longer holds what it took before");
+      reopen();
+      KJ_REQUIRE(opened == 2 && calls.size() == 3);
+      auto replaced = std::exchange(calls, {});
+      log.retirePeer(log.peers.at("peer"));
+      reopen();
+      KJ_REQUIRE(opened == 3 && calls.size() == 3);
+      taken(std::move(replaced), 3);
+      KJ_REQUIRE(log.confirmations == 0 && acks.empty(), "the answer of a session that was replaced");
+
+      // A shard leaves while the answers are on their way. Its record must not count, so the sessions begin again.
+      log.shardGone(ns, log.objects.at(hosts[0]).shard, 1, "test", 0);
+      taken(std::exchange(calls, {}), 3);
+      KJ_REQUIRE(log.confirmations == 0 && acks.size() == 1 && acks.at(101) != 0);
+      reopen();
+      KJ_REQUIRE(calls.size() == 2 && calls[0].sequence == 2);
+      taken(std::exchange(calls, {}), 3);
+      KJ_REQUIRE(log.confirmations == 2 && acks.at(102) == 0 && acks.at(103) == 0);
+
+      // Confirmed records are sent again in a new session, so answers can be on their way while nothing waits for them.
+      log.retirePeer(log.peers.at("peer"));
+      reopen();
+      KJ_REQUIRE(calls.size() == 2 && calls[1].sequence == 3);
+      auto earlier = std::exchange(calls, {});
+      log.setNodeEpoch(2).wait(io.waitScope);
+      const auto id = std::string(64, '6');
+      hosts.push_back(durableHostName(ns, id, 1));
+      auto& object = log.objects[hosts.back()];
+      log.locate(object, ns, id, 1);
+      object.objectName = hosts.back();
+      object.state = DurableLog::ObjectState::LOCAL;
+      object.shardEpoch = 1;
+      object.shard = 6;
+      std::filesystem::create_directories(object.positionPath(temp).parent_path());
+      write(3, 106);
+      for (auto& call : earlier) {
+        call.fulfiller->fulfill({3, ""});
+        answers();
+        KJ_REQUIRE(log.confirmations == 2 && !acks.contains(106), "the answer of an earlier node epoch");
+        reopen();
+      }
+      KJ_REQUIRE(calls.size() == 1 && calls[0].sequence == 1);
+      taken(std::exchange(calls, {}), 1);
+      KJ_REQUIRE(log.confirmations == 3 && acks.at(106) == 0);
+
+      write(3, 107);
+      answers();
+      KJ_REQUIRE(calls.size() == 1 && calls[0].sequence == 2);
+      auto stopped = log.stop(monotonicTimeMs());
+      taken(std::exchange(calls, {}), 2);
+      stopped.wait(io.waitScope);
+      answers();
+      KJ_REQUIRE(log.confirmations == 3 && !acks.contains(107), "a log that has stopped confirms nothing");
+    } else if (name == "unreachable") {
       log.waitForLogWrites().wait(io.waitScope);
       clock.advanceTo(KJ_ASSERT_NONNULL(clock.nextEvent()));
       answers();
@@ -2475,6 +2555,44 @@ struct DurableLogChannelTest {
     // It is asked for a process that has no channel, too.
     port.processEnded("d0-1").wait(io.waitScope);
     port.drainChannel("d0-1").wait(io.waitScope);
+
+    // The end can be found at any step of a read that is under way.
+    for (uint32_t steps = 0; steps < 20; ++steps) {
+      const auto next = "d0-" + std::to_string(steps + 2);
+      KJ_SYSCALL(::socketpair(AF_UNIX, SOCK_STREAM, 0, ends));
+      process = kj::OwnFd(ends[1]);
+      log.openChannel(next, steps + 2, kj::OwnFd(ends[0]));
+      auto& reopened = log.channels.at(next);
+      reopened.pid = 321;
+      reopened.openFacets.emplace(key, DurableLog::Channel::Open{{1, 1}, 9});
+      object.cacheOpen = facet.open = true;
+      object.openEpoch = object.openGeneration = facet.openEpoch = facet.openGeneration = 1;
+      facet.processId = next;
+      io.waitScope.poll();
+      written.clear();
+      closed(9, 16384 + steps);
+      KJ_REQUIRE(::send(process.get(), written.data(), written.size(), MSG_DONTWAIT) == ssize_t(written.size()));
+      io.waitScope.poll(steps);
+      log.processEnded(next).wait(io.waitScope);
+      KJ_REQUIRE(!facet.open && facet.databaseBytes == 16384 + steps, steps, facet.databaseBytes);
+    }
+
+    // The cluster tests cut a channel: its socket is gone before its process is.
+    KJ_SYSCALL(::socketpair(AF_UNIX, SOCK_STREAM, 0, ends));
+    process = kj::OwnFd(ends[1]);
+    log.openChannel("d0-cut", 22, kj::OwnFd(ends[0]));
+    log.cutChannelForTest = std::filesystem::path(temp) / "cut";
+    std::ofstream(log.cutChannelForTest) << "d0-cut";
+    {
+      auto peers = log.peerLoop().eagerlyEvaluate(nullptr);
+      io.waitScope.poll();
+    }
+    char byte;
+    KJ_REQUIRE(!log.channels.at("d0-cut").open && ::recv(process.get(), &byte, 1, MSG_DONTWAIT) == 0);
+    drained = port.drainChannel("d0-cut");
+    port.processEnded("d0-cut").wait(io.waitScope);
+    drained.wait(io.waitScope);
+    KJ_REQUIRE(!log.channels.contains("d0-cut"));
   }
 
   static void threadedChannelEof() {
@@ -3206,6 +3324,14 @@ struct DurableLogChannelTest {
       KJ_REQUIRE(untouched(object));
     }
 #endif
+    { // A hold that outlives the log finds it gone.
+      auto other = kj::heap<DurableLog>(DurableLog::Settings{"node", "instance", temp, {}}, store,
+          io.provider->getNetwork(), clock, *io.lowLevelProvider, membership, DurableLog::Hooks{});
+      const auto present = other->present;
+      KJ_REQUIRE(*present == other.get());
+      other = nullptr;
+      KJ_REQUIRE(*present == nullptr);
+    }
   }
 
   // A request asks for the object's files and then for its place with a process, each in a turn of the log's own. What
