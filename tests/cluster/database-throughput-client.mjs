@@ -4,7 +4,7 @@ import { readFileSync, readdirSync } from 'node:fs';
 import { Agent, request } from 'node:http';
 
 const [base, input] = process.argv.slice(2);
-const { operation, clients, targets, ids, warmMs, measureMs, pids, host, clockWindow } = JSON.parse(input);
+const { operation, clients, targets, ids, warmMs, measureMs, pids, host, clockWindow, threadDetails } = JSON.parse(input);
 const hz = Number(execFileSync('getconf', ['CLK_TCK'], { encoding: 'utf8' }));
 assert.ok(hz > 0);
 const agent = new Agent({ keepAlive: true, maxSockets: clients });
@@ -59,7 +59,9 @@ function cpuSample() {
     const threads = {};
     for (const tid of readdirSync(path + '/task')) {
       try {
-        threads[tid] = stat(path + '/task/' + tid + '/stat');
+        const sample = stat(path + '/task/' + tid + '/stat');
+        if (threadDetails) sample.name = optionalFile(path + '/task/' + tid + '/comm').trim();
+        threads[tid] = sample;
       } catch (error) {
         // A helper thread can exit while the process is being sampled.
         if (error.code !== 'ENOENT' && error.code !== 'ESRCH') throw error;
@@ -83,11 +85,23 @@ function cpuDelta(before, after, elapsedMs) {
     assert.ok(finish.ticks >= start.ticks);
     const threads = Object.entries(finish.threads)
       .filter(([tid, sample]) => start.threads[tid]?.start === sample.start)
-      .map(([tid, sample]) => ({ tid: Number(tid), ...usage(sample.ticks - start.threads[tid].ticks) }));
+      .map(([tid, sample]) => ({ tid: Number(tid), ...usage(sample.ticks - start.threads[tid].ticks),
+        ...(threadDetails && { name: sample.name, start: sample.start }) }));
     const main = threads.find(thread => thread.tid === finish.pid);
     assert.ok(main, role + ' main thread was sampled at both endpoints');
     const busiest = threads.reduce((max, thread) => thread.ticks > max.ticks ? thread : max, main);
-    processes[role] = { pid: finish.pid, start: finish.start, ...usage(finish.ticks - start.ticks), main, busiest };
+    processes[role] = { pid: finish.pid, start: finish.start, ...usage(finish.ticks - start.ticks), main, busiest,
+      ...(threadDetails && {
+        threads,
+        unmatchedBefore: Object.entries(start.threads).filter(([tid, sample]) => finish.threads[tid]?.start !== sample.start)
+          .map(([tid, sample]) => ({ tid: Number(tid), ...sample })),
+        unmatchedAfter: Object.entries(finish.threads).filter(([tid, sample]) => start.threads[tid]?.start !== sample.start)
+          .map(([tid, sample]) => ({ tid: Number(tid), ...sample })),
+        // /proc endpoint sampling cannot reconstruct a thread that exited. Keep
+        // that difference explicit instead of assigning its CPU to a survivor.
+        unattributedTicks: finish.ticks - start.ticks - threads.reduce((sum, thread) => sum + thread.ticks, 0),
+      }),
+    };
   }
   const host = Object.fromEntries(Object.entries(after.host).map(([key, ticks]) => [key, ticks - before.host[key]]));
   return { hz, processes, host: { ticks: host, logicalCpus: before.logicalCpus,

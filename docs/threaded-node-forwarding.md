@@ -323,9 +323,10 @@ At consumption the control owner checks that the Worker still exists and is vali
 that its tenant is still served. A snapshot grants neither of those permissions.
 Management traffic still uses the control service.
 
-This increment retains the private HTTP/body adapter. Admission, placement, execution
-connections, Binding/peer entry, and durability remain control-owned. It does not satisfy
-the final warm-traffic/control-stall or throughput gates. Those need the subsequent owner
+The route-selection increment retained the private HTTP/body adapter. The HTTP transport
+increment below now opens eligible ordinary executions on the accepting loop, while
+admission, placement, Binding/peer entry and durability remain control-owned. This still
+does not satisfy the final warm-traffic/control-stall or throughput gates. Those need the subsequent owner
 moves, not a change to the default thread count. The historical root-count and whole-node
 memory-band thresholds in this design are not reinstated: 0.6.3 resource admission remains
 the authority.
@@ -337,3 +338,58 @@ pending ticket, and hold the control event loop while a bounded set of requests 
 memory and descriptor refusals. They verify complete response bodies and that periodic
 collection and drain count every refusal exactly once. Existing HTTP affinity, streaming, WebSocket, cancellation and drain
 checks run through the same handoff.
+
+
+### Step 2: ordinary HTTP transport
+
+With `COWORKERD_FORWARDING_LOOPS_FOR_TEST=1`, `2` or `4`, a selected ordinary HTTP root retains its immutable
+version/closure selection while CONTROL performs live authorization, admission, code/load
+checks and placement. For each local candidate CONTROL reserves a move-only execution
+grant and bounded return storage. A node-private, single-use ticket delivers that grant to
+the accepting loop. That loop owns the native Unix connection, RPC session, client upload,
+response streaming, timers and destruction. CONTROL still decides candidate retry/commit;
+an accepted execution is never replayed. The shared generation's idle native-session cap
+is enforced across all loops, rather than copied into each cache.
+
+Native submission, acceptance/refusal, HTTP headers/finish, response-end and request-release
+notifications preserve operation identity, ordering and producer timestamps in reserved
+records. Invocation-budget release is a separate lifetime. Neither an HTTP response nor
+an early client disconnect prematurely releases retained backend work. CONTROL consumes
+reports before dependent policy decisions. Transferable grants contain owned values and
+synchronized records, never a `ProcessCall`, `AdmissionSlot`, borrowed KJ capability or
+foreign event-loop callback.
+
+The fixture pauses CONTROL after a real native request has been accepted and its response
+has begun, but before its upload ends. With loops 1, 2 and 4 the same request finishes its
+upload and complete response while the external pause marker still says paused. The loop-0
+counterexample remains blocked until CONTROL resumes. This proves independence of that
+accepted transport; it does **not** claim that a new admission or a control-dependent call
+can progress during a pause. The release executable does not enable the pause fixture.
+
+**Compatibility paths in this PR:** HTTP upgrade/WebSocket, assets, management requests,
+Binding and peer entry, durable execution/storage, load checks and non-transferable fixture
+preparations retain their existing owner adapters. Upgrades are selected before live
+preparation, so fallback does not repeat route/admission or an accepted attempt. The default
+remains unchanged (the test override defaults to `0`); this is not completion of #95.
+
+[Local HTTP CPU measurements](threaded-node-forwarding/http-cpu.md) include total node CPU,
+CONTROL CPU, the workerd process and observed busiest worker-thread counters. At 32 clients,
+loops 2 lowered CONTROL from 234 to 104 microseconds/request, while total node CPU rose from
+234 to 302. At one client, total node CPU rose from 364 to 587 and throughput fell. These
+are local ARM64 observations, not release thresholds or the final four-vCPU gate.
+
+### Remaining steps after the HTTP PR
+
+The [maintainer's updated order](https://github.com/coworkerd/coworkerd/issues/95#issuecomment-7611704888)
+puts Binding/peer movement before WebSocket ownership. The list below remains required;
+HTTP review does not shorten it.
+
+| Step | Work still to implement and verify |
+|---|---|
+| 3 — Binding and peer invocation | Owner-local Binding listeners, child and database invocation bridges, native selector/session ownership, ordered lease and credit exchanges and peer-generation fences. Preserve nested admission, version pins, outbound-policy/tenant checks, HTTP/JS RPC/retained handles, live FIN and early reset, rotation, peer pause, uncertain results without replay, and exact debit/refund across reordered completion/drain/cancellation. |
+| 4 — durability and WebSocket | Move object/home, storage and replication transport ownership while preserving the per-object durable protocol. Move ordinary WebSocket native/client sockets, ordered frames/close timers and completion reports together with the socket that becomes a local or peer DO handoff. Keep registry and policy authority on CONTROL; preserve admission at 101, per-message lease/log budgets, retained frames and writes, abrupt close, drain/limits, hibernation/adoption, alarms, owner retirement/restart, stale ACKs/answers, shard movement, crash order and acknowledged-write readback. |
+| 5 — default and cleanup | Keep the default off until performance, race and fault gates pass. Quantify whole-node CPU and latency overhead, several-Worker saturation and worker-thread limits, descriptors/memory and idle-session bounds, peer distribution, fairness and CONTROL/disk stalls. Validate one/two/four loops with the packaged kernel and instrumented node dependencies; then choose the Linux effective-CPU default and remove temporary compatibility adapters. |
+
+The complete warm-traffic bucket, database/write throughput and durable crash/replication
+acceptance gates above remain pending. A lower CONTROL CPU share alone is not sufficient
+to enable the default.

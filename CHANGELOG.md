@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Opt-in forwarding loops now own eligible ordinary HTTP execution connections and
+  upload/response streams. Admission and placement decisions remain on CONTROL;
+  WebSocket upgrades and other compatibility paths keep their existing owner.
+  The default loop setting is unchanged. Part of [#95](https://github.com/coworkerd/coworkerd/issues/95).
+
 - A Durable Object's background work is no longer cut off 35 seconds after its event. A quiet
   object's WebSocket message handler, `waitUntil` work and timers can continue until completion
   or object lifecycle cancellation, under the existing pending-operation retirement rules.
