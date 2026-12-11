@@ -1,5 +1,6 @@
 #include "forwarding-loop.h"
 #include "event-loop.h"
+#include "ingress-execution-control.h"
 #include "coworkerd.capnp.h"
 
 #include <capnp/compat/http-over-capnp.h>
@@ -180,6 +181,75 @@ private:
   bool used = false;
 };
 
+class IngressExecutionControl final: public v1::rpc::IngressExecutionControl::Server {
+public:
+  IngressExecutionControl(kj::Own<IngressExecutionPolicy> policy,
+      capnp::HttpOverCapnpFactory& factory, std::unique_ptr<NativeExecutionByteCredit> memory)
+      : memory(std::move(memory)), policy(kj::mv(policy)), factory(factory) {}
+  kj::Promise<void> watchExit(WatchExitContext) override {
+    KJ_REQUIRE(!watchStarted && !completed, "execution exit watch already consumed");
+    watchStarted = true;
+    return policy->watchExit();
+  }
+  kj::Promise<void> failure(FailureContext context) override {
+    KJ_REQUIRE(!failed && !completed, "execution failure already handled or response completed");
+    auto input = context.getParams();
+    const auto status = input.getResponseStatus();
+    KJ_REQUIRE(status == 0 || (status >= 100 && status <= 599), "invalid response status");
+    KJ_REQUIRE(!input.getOpening() || status == 0, "open failure cannot follow response headers");
+    failed = true;
+    auto resolution = co_await policy->failure({input.getOpening(), status,
+        failureType(input.getType()), failureDetail(input.getDetail())});
+    KJ_REQUIRE(status == 0 || resolution.refusal.get() == nullptr, "cannot replace an already started response");
+    if (completed) co_return; // A delayed classification cannot reopen a completed response.
+    if (resolution.refusal.get() != nullptr) {
+      context.getResults().setHttp(factory.kjToCapnp(kj::mv(resolution.refusal)));
+    }
+  }
+  kj::Promise<void> responseDone(ResponseDoneContext context) override {
+    if (completed) { context.getResults().setAccepted(false); return kj::READY_NOW; }
+    auto input = context.getParams();
+    KJ_REQUIRE(input.getObservedAtNanos() >= 0, "negative response completion timestamp");
+    completed = true;
+    completedAt = input.getCompletedAtUnixMs();
+    policy->responseDone(input.getObservedAtNanos(), completedAt);
+    context.getResults().setAccepted(true);
+    return kj::READY_NOW;
+  }
+  kj::Promise<void> lateFailure(LateFailureContext context) override {
+    if (lateReported) { context.getResults().setAccepted(false); return kj::READY_NOW; }
+    auto input = context.getParams();
+    KJ_REQUIRE(completed && input.getCompletedAtUnixMs() == completedAt,
+        "late failure must name the completed response");
+    lateReported = true;
+    policy->lateFailure({false, 0, failureType(input.getType()), failureDetail(input.getDetail())}, completedAt);
+    context.getResults().setAccepted(true);
+    return kj::READY_NOW;
+  }
+private:
+  static kj::Exception::Type failureType(v1::rpc::IngressExecutionControl::FailureType type) {
+    switch (type) {
+      case v1::rpc::IngressExecutionControl::FailureType::FAILED: return kj::Exception::Type::FAILED;
+      case v1::rpc::IngressExecutionControl::FailureType::OVERLOADED: return kj::Exception::Type::OVERLOADED;
+      case v1::rpc::IngressExecutionControl::FailureType::DISCONNECTED: return kj::Exception::Type::DISCONNECTED;
+      case v1::rpc::IngressExecutionControl::FailureType::UNIMPLEMENTED: return kj::Exception::Type::UNIMPLEMENTED;
+    }
+    KJ_FAIL_REQUIRE("unknown execution failure type");
+  }
+  static std::string failureDetail(kj::StringPtr text) {
+    // Do not truncate unredacted text: a partial secret could evade CONTROL's
+    // redactor. Oversized diagnostics are replaced in full by fixed text.
+    if (text.size() > INGRESS_FAILURE_BYTES) return "execution failure detail exceeded metadata limit";
+    return std::string(text.cStr(), text.size());
+  }
+  // Keep the reservation through destruction of CONTROL policy state.
+  std::unique_ptr<NativeExecutionByteCredit> memory;
+  kj::Own<IngressExecutionPolicy> policy;
+  capnp::HttpOverCapnpFactory& factory;
+  bool watchStarted = false, failed = false, completed = false, lateReported = false;
+  uint64_t completedAt = 0;
+};
+
 class SelectedGateway final: public v1::rpc::SelectedIngress::Server {
 public:
   SelectedGateway(SelectedIngressOwner& owner, capnp::HttpOverCapnpFactory& factory,
@@ -342,6 +412,16 @@ std::array<kj::OwnFd, 2> ownerChannel() {
 v1::rpc::SelectedIngress::Client newSelectedIngressGateway(SelectedIngressOwner& gateway,
     capnp::HttpOverCapnpFactory& factory, std::shared_ptr<SelectedIngressMailbox> mailbox) {
   return kj::heap<SelectedGateway>(gateway, factory, std::move(mailbox));
+}
+
+std::optional<v1::rpc::IngressExecutionControl::Client> newIngressExecutionControl(
+    kj::Own<IngressExecutionPolicy> policy, capnp::HttpOverCapnpFactory& factory,
+    std::shared_ptr<NativeExecutionByteBudget> memory) {
+  auto credit = std::make_unique<NativeExecutionByteCredit>(
+      std::move(memory), NativeExecutionBytes::INGRESS, INGRESS_CONTROL_BYTES);
+  if (!credit->isAcquired()) return {};
+  return v1::rpc::IngressExecutionControl::Client(
+      kj::heap<IngressExecutionControl>(kj::mv(policy), factory, std::move(credit)));
 }
 
 kj::Own<kj::ConnectionReceiver> newInvocationListener(kj::Own<kj::ConnectionReceiver> listener,

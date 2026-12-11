@@ -415,6 +415,11 @@ set_tests_properties(node-ingress-routing-incremental-reader PROPERTIES TIMEOUT 
 add_test(NAME node-ingress-routing-differential COMMAND coworkerd-node-contract-test ingress-routing-differential)
 add_executable(coworkerd-forwarding-loop-test EXCLUDE_FROM_ALL node/forwarding-loop-test.c++ node/forwarding-loop.c++ node/tenants.c++)
 target_link_libraries(coworkerd-forwarding-loop-test PRIVATE common)
+add_executable(coworkerd-ingress-control-test EXCLUDE_FROM_ALL
+  node/ingress-control-test.c++ node/forwarding-loop.c++ node/tenants.c++)
+target_link_libraries(coworkerd-ingress-control-test PRIVATE common)
+add_test(NAME node-ingress-execution-control COMMAND coworkerd-ingress-control-test)
+set_tests_properties(node-ingress-execution-control PROPERTIES TIMEOUT 30)
 add_test(NAME node-ingress-preparation COMMAND coworkerd-forwarding-loop-test prepare)
 set_tests_properties(node-ingress-preparation PROPERTIES TIMEOUT 30)
 function(add_forwarding_loop_case label count)
@@ -471,7 +476,7 @@ add_custom_target(check
   COMMAND "${CMAKE_CTEST_COMMAND}" --output-on-failure --no-tests=error -C $<CONFIG> ${COWORKERD_TEST_REPORT_ARGS}
   DEPENDS coworkerd-activation-deletion-test coworkerd-deployment-limits-test coworkerd-durable-channel-test coworkerd-node-contract-test coworkerd-process-culprit-test coworkerd-log-cleaning-test coworkerd-config-test
     coworkerd-http-relay-test coworkerd-object-store-test coworkerd-v8-sandbox-test coworkerd-platform-definition-test coworkerd-platform-test
-    coworkerd coworkerd-apiserver coworkerd-forwarding-loop-test coworkerd-native-rpc-session-test coworkerd-native-grant-test
+    coworkerd coworkerd-apiserver coworkerd-forwarding-loop-test coworkerd-ingress-control-test coworkerd-native-rpc-session-test coworkerd-native-grant-test
   USES_TERMINAL)
 
 # The CLI tests use the Wrangler and Miniflare versions pinned in cli/package-lock.json.

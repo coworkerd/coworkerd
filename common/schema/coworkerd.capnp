@@ -1372,6 +1372,21 @@ struct BindingDescriptor {
 # Node-internal only: on a private socket pair between a forwarding loop and
 # its control owner. The ticket names an owned record in that node, never a
 # version or authorization supplied by a public HTTP client.
+interface IngressExecutionControl {
+  # Bound to one CONTROL preparation. No request/response body is transported.
+  watchExit @0 () -> () $Cxx.allowCancellation;
+  failure @1 (opening :Bool, responseStatus :UInt16, type :FailureType, detail :Text)
+      -> (http :HttpService);
+  responseDone @2 (observedAtNanos :Int64, completedAtUnixMs :UInt64) -> (accepted :Bool);
+  lateFailure @3 (type :FailureType, detail :Text, completedAtUnixMs :UInt64) -> (accepted :Bool);
+  enum FailureType {
+    failed @0;
+    overloaded @1;
+    disconnected @2;
+    unimplemented @3;
+  }
+}
+
 interface SelectedIngress {
   take @0 (ticket :UInt64) -> (http :HttpService);
   control @1 () -> (http :HttpService);
