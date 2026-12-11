@@ -3097,9 +3097,9 @@ public:
   // Observes the exit of any generation of the slot. Only the current generation is restarted;
   // a generation the rotation closed itself leaves the slot's exit record untouched.
   void reap(Slot& s, const std::shared_ptr<ProcessGeneration>& p) {
-    nativeStarts->drain();
     int status; auto exited = waitpid(p->pid, &status, WNOHANG);
     if (exited != p->pid) return;
+    nativeStarts->drain();
     p->retireExecution();
     // The child can write nothing more: read its event pipe to the end before the pid is cleared.
     applyEvents(s, *p);

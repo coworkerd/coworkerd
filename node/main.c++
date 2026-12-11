@@ -3389,6 +3389,18 @@ private:
     // reserved channels. No ProcessCall, AdmissionSlot or KJ capability moves.
     prepared.owner = nullptr;
     if (prepared.deferredDecision) prepared.deferredDecision(true);
+    if (!abandonedReleasedPreparationForTest && prepared.process->workerId ==
+        platformDefinitions.abandonReleasedPreparationWorkerForTest) {
+      abandonedReleasedPreparationForTest = true;
+      // Both CONTROL execution and accepting-loop transfer abandon here, after
+      // rollback is disarmed and before a transport can issue a native open.
+      auto duplicateClaim = kj::runCatchingExceptions([&] {
+        runtime.claimTrackedExecution(prepared.process, prepared.grant, prepared.slot->requestLease);
+      });
+      KJ_REQUIRE(duplicateClaim != kj::none, "released execution cannot be claimed twice");
+      std::thread([owned = std::move(prepared.grant)] {}).join();
+      throw ProcessUnavailable{false, "released execution abandoned before submission"};
+    }
     return std::move(prepared.grant);
   }
 
@@ -3409,18 +3421,6 @@ private:
       if (reportHttp) bindPreparedHttp(prepared);
       return std::move(prepared.grant);
     }();
-    if (transfer && !abandonedReleasedPreparationForTest && prepared.process->workerId ==
-        platformDefinitions.abandonReleasedPreparationWorkerForTest) {
-      abandonedReleasedPreparationForTest = true;
-      // Test executable only: cancel after CONTROL has disarmed its rollback.
-      // The other thread has no control object and issues no native open.
-      auto duplicateClaim = kj::runCatchingExceptions([&] {
-        runtime.claimTrackedExecution(prepared.process, grant, prepared.slot->requestLease);
-      });
-      KJ_REQUIRE(duplicateClaim != kj::none, "released execution cannot be claimed twice");
-      std::thread([owned = std::move(grant)] {}).join();
-      throw ProcessUnavailable{false, "released execution abandoned before submission"};
-    }
     auto process = std::move(prepared.process);
     auto slot = std::move(prepared.slot);
     auto timing = std::move(prepared.timing);
