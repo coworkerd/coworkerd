@@ -5799,6 +5799,7 @@ public:
     slot->decide(true);
     auto body = inner.send(status, statusText, headers, expectedBodySize);
     started = true;
+    sentStatus = status;
     return body;
   }
   kj::Own<kj::WebSocket> acceptWebSocket(const kj::HttpHeaders& headers) override {
@@ -5942,6 +5943,7 @@ public:
     return kj::mv(pipe.ends[0]);
   }
   bool hasStarted() const { return started; }
+  uint status() const { return sentStatus; }
   bool upgraded() const { return running != kj::none; }
   bool nodeOwned() const { return managedInput != nullptr || localHandoffCommitted; }
   kj::Maybe<kj::Promise<void>> releaseForwardedHandoff() {
@@ -6198,6 +6200,7 @@ private:
   std::optional<double> localIngressAt;
   double startedAt;
   bool started = false;
+  uint sentStatus = 0;
   bool localHandoffCommitted = false, localSettlementTimedOut = false;
   std::string ordinaryHandoffProof;
   kj::Maybe<kj::PromiseFulfillerPair<bool>> localRelayClosed;
@@ -6378,9 +6381,16 @@ private:
       co_return;
     }
     KJ_IF_SOME(error, failed) {
-      if (tracked->hasStarted()) kj::throwFatalException(kj::mv(error));
+      if (tracked->hasStarted()) {
+        report(tracked->status(), limitCode());
+        kj::throwFatalException(kj::mv(error));
+      }
       co_await refuse(*tracked, failure, slot->process ? rpcFailureCode(error) : "");
+      co_return;
     }
+    // An upgrade that receives an ordinary response has the same outcome
+    // accounting as ordinary HTTP, including a body that fails after headers.
+    report(tracked->status(), slot->outcome ? limitCode() : std::string());
   }
   // A failure before the response started: the code the call's limits or its process say.
   kj::Promise<void> refuse(kj::HttpService::Response& tracked, const std::string& failure,
