@@ -230,16 +230,36 @@ async function webSocketAdmission(cluster, { handshakesOnly = false } = {}) {
     assert.equal((await state()).inUse, count);
   }, { timeout });
   let streamingDecline;
+  let readinessOwnerBytes = 0;
   try {
     if (handshakesOnly) {
       // Readiness HTTP calls can use different receiving owners from upgrades.
       // Start the exact live-upgrade accounting after their idle sessions return.
       await eventually('readiness calls return their native session charges', async () => {
         const current = await cluster.state(node);
-        assert.equal(current.webSockets.inUse, 0);
-        assert.equal(current.processes.invocationDescriptors.native, 0);
-        assert.equal(current.processes.nativeExecutionMemory.sessionBytes, 0);
-        assert.equal(current.processes.nativeExecutionMemory.attemptBytes, 0);
+        const entries = new Map();
+        for (const row of current.executions.filter(row =>
+          [first.name, second.name].some(tenant => row.target.startsWith(`${tenant}/socket@`)))) {
+          for (const open of row.openAttempts) {
+            if (open.nodeOwner === 0) continue;
+            const process = current.processes.entries.find(entry =>
+              entry.processId === row.processId && entry.generation === row.processGeneration);
+            assert.ok(process, 'readiness calls retain the same live process generation');
+            const key = `${row.processId}:${row.processGeneration}:${open.nodeOwner}`;
+            const address = `unix:${join(current.configuration.stackDirectory, 'run', process.socket)}`;
+            // NativeExecutionOwner::ENTRY_BYTES plus the exact parsed destination address.
+            entries.set(key, 4096 + Buffer.byteLength(address));
+          }
+        }
+        const cacheBytes = [...entries.values()].reduce((sum, bytes) => sum + bytes, 0);
+        const memory = current.processes.nativeExecutionMemory;
+        const details = JSON.stringify({ descriptors: current.processes.invocationDescriptors,
+          memory, cacheBytes, entries: [...entries] });
+        assert.equal(current.webSockets.inUse, 0, details);
+        assert.equal(current.processes.invocationDescriptors.native, 0, details);
+        assert.equal(memory.sessionBytes, cacheBytes, details);
+        assert.equal(memory.attemptBytes, 0, details);
+        readinessOwnerBytes = cacheBytes;
       }, { timeout: 5000, interval: 25 });
     }
     const limitedState = await cluster.state(node);
@@ -329,7 +349,8 @@ async function webSocketAdmission(cluster, { handshakesOnly = false } = {}) {
         assert.equal(current.webSockets.inUse, 0);
         assert.equal(current.processes.invocationDescriptors.native, 0);
         const memory = current.processes.nativeExecutionMemory;
-        assert.equal(memory.sessionBytes, 0);
+        assert.equal(memory.sessionBytes, readinessOwnerBytes,
+          'only the exact live-generation receiving-owner cache charge remains');
         assert.equal(memory.attemptBytes, 0);
         return { descriptors: current.processes.invocationDescriptors.native,
           sessionBytes: memory.sessionBytes, attemptBytes: memory.attemptBytes };
