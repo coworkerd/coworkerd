@@ -84,6 +84,8 @@ public:
 private:
   friend struct DurableLogChannelTest;
   void taskFailed(kj::Exception&& error) override;
+  // The log's questions to the node, each answered from a turn of the control loop.
+  DurableLog::Hooks asked(DurableLog::Hooks hooks);
   // On the log's side: what the node will hear of the object next. A later word replaces an earlier one that waits.
   ObjectNews& newsOf(const DurableLog::ObjectIdentity& object);
 

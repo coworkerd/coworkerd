@@ -12,7 +12,7 @@ DurableLogPort::DurableLogPort(DurableLog::Settings settings, const ObjectStoreC
     : nodeId(settings.nodeId), timer(timer),
       toControl(std::make_shared<LoopMailbox>(timer, static_cast<kj::TaskSet::ErrorHandler&>(*this))),
       toLog(std::make_shared<LoopMailbox>(timer, static_cast<kj::TaskSet::ErrorHandler&>(*this))),
-      durableLog(std::move(settings), store, network, timer, lowLevel, membership, std::move(hooks)),
+      durableLog(std::move(settings), store, network, timer, lowLevel, membership, asked(std::move(hooks))),
       commands(*this),
       heartbeatSettled(toLog, [this]() { durableLog.leaseSettled(); }),
       table(toLog, [this](MemberTable&& members) { durableLog.setMembers(std::move(members)); }),
@@ -33,6 +33,17 @@ DurableLogPort::DurableLogPort(DurableLog::Settings settings, const ObjectStoreC
   durableLog.setFacetDeletedHook([this](const Object& object, uint32_t facet) {
     newsOf(object).deletedFacets.insert(facet);
   });
+}
+
+DurableLog::Hooks DurableLogPort::asked(DurableLog::Hooks hooks) {
+  if (hooks.closeObjects) {
+    hooks.closeObjects = [this, closeObjects = std::move(hooks.closeObjects)](std::string reason) {
+      return askThrough<void>(toControl, toLog, [&closeObjects, reason = std::move(reason)]() mutable {
+        return closeObjects(std::move(reason));
+      });
+    };
+  }
+  return hooks;
 }
 
 DurableLogPort::~DurableLogPort() noexcept(false) {
