@@ -3,7 +3,8 @@ import { eventually } from './cluster.mjs';
 
 // Product Gateway, real kernel and actual native receipts. A forwarding header
 // alone only identifies the client socket, so compare it with the execution's
-// independently reported native owner for every upload/HEAD/GET.
+// independently reported nodeOwner for every upload/HEAD/GET. The kernel's
+// execution owner uses a separate ID space and need not equal the node loop.
 export async function acceptingNativeHttp(cluster, loops) {
   const node = cluster.nodes[0];
   const tenant = await cluster.tenant('accepting-native');
@@ -38,7 +39,9 @@ export async function acceptingNativeHttp(cluster, loops) {
       assert.equal(rows[0].openAttempts?.length, 1, JSON.stringify(rows));
       const [attempt] = rows[0].openAttempts;
       assert.equal(attempt.outcome, 'prepared', JSON.stringify(rows));
-      assert.equal(attempt.owner, loop + 1, 'native execution must belong to the accepting loop, not CONTROL owner0');
+      assert.equal(attempt.nodeOwner, loop + 1, 'confirmed native nodeOwner must name the accepting loop, not CONTROL owner0');
+      assert.ok(attempt.owner > 0 && attempt.ownerIncarnation > 0 && attempt.session > 0,
+        'the independently assigned kernel execution owner/session must also be present');
       assert.equal(rows[0].httpStatus, 200);
       assert.equal(rows[0].resultUncertain, false);
       assert.equal(state.placement.inFlight.roots, 0);

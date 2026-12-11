@@ -320,13 +320,13 @@ void nativeOpenReports() {
     outcomes->openCount = 1;
     observe(); // queued, not yet submitted
     source->submitted();
-    outcomes->opens[0] = {Outcome::PENDING_RECEIPT, Refusal::UNSPECIFIED, 1, 11, 21, 31, 4096};
+    outcomes->opens[0] = {Outcome::PENDING_RECEIPT, Refusal::UNSPECIFIED, 1, 11, 21, 31, 4096, 43};
     observe();
     outcomes->opens[0].outcome = Outcome::REFUSED;
     outcomes->opens[0].refusal = Refusal::FENCED;
     observe();
     outcomes->openCount = 2;
-    outcomes->opens[1] = {Outcome::PENDING_RECEIPT, Refusal::UNSPECIFIED, 2, 12, 22, 32, 8192};
+    outcomes->opens[1] = {Outcome::PENDING_RECEIPT, Refusal::UNSPECIFIED, 2, 12, 22, 32, 8192, 44};
     observe();
     // The caller timed out. The independent receipt observer must retain its
     // own storage/publisher, but must not retain the caller's lifetime state.
@@ -352,9 +352,11 @@ void nativeOpenReports() {
   KJ_REQUIRE(final->report.submitted && !final->report.admitted && final->report.hasOutcomes);
   static_cast<NativeOpenSnapshot&>(visible) = final->report.outcomes;
   KJ_REQUIRE(visible.openCount == 2 && visible.opens[0].outcome == Outcome::REFUSED &&
-      visible.opens[0].refusal == Refusal::FENCED && visible.opens[0].sequence == 31);
+      visible.opens[0].refusal == Refusal::FENCED && visible.opens[0].sequence == 31 &&
+      visible.opens[0].nodeOwner == 43 && visible.opens[0].owner == 1);
   KJ_REQUIRE(visible.opens[1].outcome == Outcome::PREPARED && visible.opens[1].session == 22 &&
-      visible.opens[1].sequence == 32 && visible.opens[1].reservedOpenBytes == 8192);
+      visible.opens[1].sequence == 32 && visible.opens[1].reservedOpenBytes == 8192 &&
+      visible.opens[1].nodeOwner == 44 && visible.opens[1].owner == 2);
   KJ_REQUIRE(visible.httpStatus == 504 && visible.resultUncertain,
       "a late native receipt must not rewrite the response already returned to the client");
   KJ_REQUIRE(reports.size() == 0 && !reports.take().has_value());

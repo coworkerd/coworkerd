@@ -3852,7 +3852,8 @@ public:
           const auto& attempt = native.opens[i];
           output << "{\"outcome\":\"" << nativeOpenOutcomeName(attempt.outcome) << '"';
           if (attempt.sequence != 0)
-            output << ",\"owner\":" << attempt.owner << ",\"ownerIncarnation\":" << attempt.ownerIncarnation
+            output << ",\"nodeOwner\":" << attempt.nodeOwner
+                   << ",\"owner\":" << attempt.owner << ",\"ownerIncarnation\":" << attempt.ownerIncarnation
                    << ",\"session\":" << attempt.session << ",\"sequence\":" << attempt.sequence
                    << ",\"reservedOpenBytes\":" << attempt.reservedOpenBytes;
           if (attempt.refusal != OpenRefusal::UNSPECIFIED)

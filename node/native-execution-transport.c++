@@ -670,7 +670,7 @@ kj::Promise<v1::rpc::EventDispatcher::Client> NativeExecutionTransport::openThre
         if (attemptRecord) {
           *attemptRecord = {Outcome::PENDING_RECEIPT, v1::rpc::NativeExecutionRefusal::UNSPECIFIED,
               endpoint.executionOwner, endpoint.executionIncarnation, endpoint.sessionIncarnation, sequence,
-              openBytes};
+              openBytes, endpoint.nodeOwner};
         }
         publishOutcomes();
       });

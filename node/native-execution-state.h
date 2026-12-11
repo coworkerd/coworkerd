@@ -17,6 +17,9 @@ struct NativeOpenAttempt {
   v1::rpc::NativeExecutionRefusal refusal = v1::rpc::NativeExecutionRefusal::UNSPECIFIED;
   uint64_t owner = 0, ownerIncarnation = 0, session = 0, sequence = 0;
   uint64_t reservedOpenBytes = 0;
+  // Node-side transport owner from the confirmed registration endpoint. The
+  // `owner` above identifies the kernel execution owner, not this event loop.
+  uint64_t nodeOwner = 0;
 };
 
 // Transport-owned diagnostics. HTTP status/uncertainty belong to the response

@@ -463,6 +463,9 @@ void runGrant(uint64_t owner, bool retire, bool releaseFirst = false, bool http 
     KJ_REQUIRE(report->report.submitted && report->report.admitted && report->report.hasOutcomes);
     KJ_REQUIRE(report->report.outcomes.openCount == 1 &&
         report->report.outcomes.opens[0].outcome == NativeOpenAttempt::Outcome::PREPARED);
+    const auto& attempt = report->report.outcomes.opens[0];
+    KJ_REQUIRE(attempt.nodeOwner == owner && attempt.owner == 3 && attempt.ownerIncarnation == 4 && attempt.session == 5,
+        "confirmed node transport and kernel execution owners must remain distinct in CONTROL reports");
     KJ_REQUIRE(report->report.leaseEvents.responseEnded && report->report.leaseEvents.requestReleased &&
         report->report.leaseEvents.releaseBeforeResponse == releaseFirst);
     KJ_REQUIRE(report->report.httpEvents.responseStarted && report->report.httpEvents.requestFinished &&
