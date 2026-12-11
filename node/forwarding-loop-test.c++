@@ -26,6 +26,15 @@ public:
 class OwnerService final: public coworkerd::SelectedIngressOwner {
 public:
   explicit OwnerService(const kj::HttpHeaderTable& table): table(table) {}
+  bool usesNativeIngressPreparation() const override { return true; }
+  kj::Promise<std::optional<coworkerd::PreparedIngressExecution>> prepareSelected(
+      std::shared_ptr<const coworkerd::SelectedIngressRequest> selected) override {
+    KJ_REQUIRE(std::this_thread::get_id() == owner);
+    if (prepareNative) return prepareNative(std::move(selected));
+    return std::optional<coworkerd::PreparedIngressExecution>{};
+  }
+  std::function<kj::Promise<std::optional<coworkerd::PreparedIngressExecution>>(
+      std::shared_ptr<const coworkerd::SelectedIngressRequest>)> prepareNative;
   kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders&,
       kj::AsyncInputStream& input, Response& response) override {
     KJ_REQUIRE(std::this_thread::get_id() == owner);
@@ -460,7 +469,7 @@ void stalledControl(unsigned count, bool descriptors = false) {
   IngressRoutingPublication::Reader reader(routing);
   KJ_REQUIRE(reader.get()->select("localhost", "/plain").kind == DeploymentState::Selection::Kind::SELECTED);
   auto sockets = std::make_shared<InvocationSocketBudget>(descriptors ? 0 : 64, 0);
-  auto memory = std::make_shared<NativeExecutionByteBudget>(8192);
+  auto memory = std::make_shared<NativeExecutionByteBudget>(12288);
   ForwardingLoops loops(*io.lowLevelProvider, owner, factory, routing,
       "127.0.0.1:0", count, {}, sockets, memory);
   auto running = loops.run(io.provider->getTimer()).eagerlyEvaluate(nullptr);
@@ -480,8 +489,17 @@ void stalledControl(unsigned count, bool descriptors = false) {
         const std::string text = "GET /plain HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
         KJ_REQUIRE(send(fd, text.data(), text.size(), 0) == text.size());
         connections.push_back(kj::mv(owned)); waiting.push_back({fd, POLLIN, 0});
+        if (i == 0 && !descriptors) {
+          // Establish one fully selected pending request before the burst.
+          // Otherwise simultaneous prepaid reservations can all be refused
+          // before any metadata fits, which is also bounded but a different case.
+          const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+          while (memory->snapshot()[static_cast<size_t>(NativeExecutionBytes::INGRESS)] < 8192 &&
+              std::chrono::steady_clock::now() < until) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+          KJ_REQUIRE(memory->snapshot()[static_cast<size_t>(NativeExecutionBytes::INGRESS)] >= 8192);
+        }
       }
-      const unsigned expected = descriptors ? 8 : 7;  // One selection fits in the 8 KiB budget.
+      const unsigned expected = descriptors ? 8 : 7;  // One selection and its prepaid policy client fit in the 12 KiB budget.
       std::vector<std::string> replies(waiting.size());
       unsigned count = 0;
       const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
@@ -586,6 +604,65 @@ void test(unsigned count) {
   kj::HttpHeaders headers(*table);
   headers.setPtr(kj::HttpHeaderId::HOST, "localhost");
   std::set<unsigned> seen;
+  {
+    // Exercise the real listener's native branch without launching a kernel:
+    // invalid local port syntax fails before a native connection/submission.
+    // CONTROL must see the unused grant returns before classifying that error.
+    struct State { unsigned failures = 0, completions = 0, destroyed = 0; } state;
+    coworkerd::NativeStartReports starts(memory);
+    coworkerd::ExecutionBudgetReturns budgets(memory);
+    class Refusal final: public kj::HttpService {
+    public:
+      kj::Promise<void> request(kj::HttpMethod, kj::StringPtr, const kj::HttpHeaders& headers,
+          kj::AsyncInputStream&, Response& response) override {
+        auto out = response.send(503, "Service Unavailable", headers, uint64_t(19));
+        co_await out->write(kj::StringPtr("native-open-refused").asBytes());
+      }
+    };
+    class Policy final: public coworkerd::IngressExecutionPolicy {
+    public:
+      Policy(State& state, coworkerd::NativeStartReports& starts, coworkerd::ExecutionBudgetReturns& budgets)
+          : state(state), starts(starts), budgets(budgets), thread(std::this_thread::get_id()) {}
+      ~Policy() noexcept(false) { KJ_REQUIRE(thread == std::this_thread::get_id()); ++state.destroyed; }
+      kj::Promise<void> watchExit() override { return kj::NEVER_DONE; }
+      kj::Promise<coworkerd::IngressFailureResolution> failure(coworkerd::IngressExecutionFailure failure) override {
+        KJ_REQUIRE(thread == std::this_thread::get_id() && failure.opening && failure.responseStatus == 0);
+        auto start = starts.take(); auto budget = budgets.take();
+        KJ_REQUIRE(start.has_value() && start->terminal && !start->report.submitted && budget.has_value());
+        KJ_REQUIRE(!starts.take() && !budgets.take()); ++state.failures;
+        return coworkerd::IngressFailureResolution{kj::heap<Refusal>()};
+      }
+      void responseDone(int64_t at, uint64_t wall) override {
+        KJ_REQUIRE(thread == std::this_thread::get_id() && at >= 0 && wall != 0); ++state.completions;
+      }
+      void lateFailure(coworkerd::IngressExecutionFailure, uint64_t) override { KJ_FAIL_REQUIRE("unexpected late failure"); }
+    private:
+      State& state;
+      coworkerd::NativeStartReports& starts;
+      coworkerd::ExecutionBudgetReturns& budgets;
+      std::thread::id thread;
+    };
+    owner.prepareNative = [&](auto selected) -> kj::Promise<std::optional<coworkerd::PreparedIngressExecution>> {
+      KJ_REQUIRE(selected->http->url == "/native-refused");
+      coworkerd::ExecutionGrant grant("fixture", 1, 2, "fixture", 3, "hash", "{}", false);
+      grant.nativeStart = starts.reserve(1, 2, 3); grant.budgetReturn = budgets.reserve("fixture", 1, 2, 3);
+      grant.destination = std::make_shared<coworkerd::ExecutionDestination>("fixture", 3, "127.0.0.1:invalid");
+      auto epoch = std::make_shared<coworkerd::ExecutionIncarnationPublication>(); epoch->publish("fixture");
+      grant.nodeIncarnation = std::move(epoch);
+      return std::optional<coworkerd::PreparedIngressExecution>(coworkerd::PreparedIngressExecution{
+          std::move(grant), kj::heap<Policy>(state, starts, budgets)});
+    };
+    auto socket = address->connect().wait(io.waitScope);
+    auto client = kj::newHttpClient(*table, *socket);
+    auto response = client->request(kj::HttpMethod::GET, "/native-refused", headers).response.wait(io.waitScope);
+    KJ_REQUIRE(response.statusCode == 503);
+    KJ_REQUIRE(response.body->readAllText(64).wait(io.waitScope) == "native-open-refused");
+    const auto end = timer.now() + 5 * kj::SECONDS;
+    while (state.destroyed == 0 && timer.now() < end) timer.afterDelay(kj::MILLISECONDS).wait(io.waitScope);
+    KJ_REQUIRE(state.failures == 1 && state.completions == 1 && state.destroyed == 1,
+        "native preparation, refusal and cleanup must return to CONTROL exactly once");
+    owner.prepareNative = {};
+  }
   // Bounded functional requests on fresh sockets. Each socket also proves
   // affinity through a HEAD and POST on its one HTTP connection.
   for (unsigned i = 0; i < 96 && seen.size() != count; ++i) {

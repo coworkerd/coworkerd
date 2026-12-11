@@ -144,6 +144,9 @@ inline std::pair<std::string, std::string> selectedIngressRefusal(
 
 class SelectedIngressOwner: public kj::HttpService {
 public:
+  // Fixed before listener threads start. Compatibility-only owners keep their
+  // existing pipelined path and do not reserve unused grant-return records.
+  virtual bool usesNativeIngressPreparation() const { return false; }
   // CONTROL only. nullopt means no admission/preparation side effects: the
   // caller may use the returned compatibility HTTP service exactly once.
   // Implementations return a grant and its CONTROL policy after registration;

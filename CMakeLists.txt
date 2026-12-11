@@ -413,10 +413,10 @@ add_test(NAME node-ingress-routing-store-publication COMMAND coworkerd-node-cont
 add_test(NAME node-ingress-routing-incremental-reader COMMAND coworkerd-node-contract-test ingress-routing-incremental-reader)
 set_tests_properties(node-ingress-routing-incremental-reader PROPERTIES TIMEOUT 60)
 add_test(NAME node-ingress-routing-differential COMMAND coworkerd-node-contract-test ingress-routing-differential)
-add_executable(coworkerd-forwarding-loop-test EXCLUDE_FROM_ALL node/forwarding-loop-test.c++ node/forwarding-loop.c++ node/tenants.c++)
+add_executable(coworkerd-forwarding-loop-test EXCLUDE_FROM_ALL node/forwarding-loop-test.c++ node/forwarding-loop.c++ node/native-execution-transport.c++ node/tenants.c++)
 target_link_libraries(coworkerd-forwarding-loop-test PRIVATE common)
 add_executable(coworkerd-ingress-control-test EXCLUDE_FROM_ALL
-  node/ingress-control-test.c++ node/forwarding-loop.c++ node/tenants.c++)
+  node/ingress-control-test.c++ node/forwarding-loop.c++ node/native-execution-transport.c++ node/tenants.c++)
 target_link_libraries(coworkerd-ingress-control-test PRIVATE common)
 add_test(NAME node-ingress-execution-control COMMAND coworkerd-ingress-control-test)
 add_test(NAME node-ingress-execution-http COMMAND coworkerd-ingress-control-test http)

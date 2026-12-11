@@ -12,10 +12,26 @@ class IngressExecutionHttp final: public std::enable_shared_from_this<IngressExe
 public:
   static constexpr uint64_t CLIENT_BYTES = 4096;
 
+  class Reservation {
+    friend class IngressExecutionHttp;
+    explicit Reservation(std::shared_ptr<NativeExecutionByteBudget> memory)
+        : credit(std::move(memory), NativeExecutionBytes::INGRESS, CLIENT_BYTES) {}
+    NativeExecutionByteCredit credit;
+  };
+  static std::unique_ptr<Reservation> tryReserve(std::shared_ptr<NativeExecutionByteBudget> memory) {
+    auto result = std::unique_ptr<Reservation>(new Reservation(std::move(memory)));
+    if (!result->credit.isAcquired()) return {};
+    return result;
+  }
   IngressExecutionHttp(v1::rpc::IngressExecutionControl::Client control,
       capnp::HttpOverCapnpFactory& factory, kj::Timer& timer, kj::TaskSet& background,
       std::shared_ptr<NativeExecutionByteBudget> memory)
-      : memory(reserve(std::move(memory))), control(kj::mv(control)), factory(factory), timer(timer), background(background),
+      : IngressExecutionHttp(kj::mv(control), factory, timer, background, tryReserve(std::move(memory))) {}
+
+  IngressExecutionHttp(v1::rpc::IngressExecutionControl::Client control,
+      capnp::HttpOverCapnpFactory& factory, kj::Timer& timer, kj::TaskSet& background,
+      std::unique_ptr<Reservation> memory)
+      : memory(requireReservation(std::move(memory))), control(kj::mv(control)), factory(factory), timer(timer), background(background),
         exit(this->control.watchExitRequest().send().then([](auto&&) -> kj::Promise<void> {
           return KJ_EXCEPTION(DISCONNECTED, "execution exit watch ended without a failure");
         }).fork()) {}
@@ -150,15 +166,12 @@ private:
     co_return IngressFailureResolution{};
   }
 
-  static std::unique_ptr<NativeExecutionByteCredit> reserve(
-      std::shared_ptr<NativeExecutionByteBudget> memory) {
-    auto credit = std::make_unique<NativeExecutionByteCredit>(
-        std::move(memory), NativeExecutionBytes::INGRESS, CLIENT_BYTES);
-    KJ_REQUIRE(credit->isAcquired(), "node execution HTTP policy memory");
-    return credit;
+  static std::unique_ptr<Reservation> requireReservation(std::unique_ptr<Reservation> memory) {
+    KJ_REQUIRE(memory != nullptr, "node execution HTTP policy memory");
+    return memory;
   }
   // Outstanding reports retain this owner and its reservation until settled.
-  std::unique_ptr<NativeExecutionByteCredit> memory;
+  std::unique_ptr<Reservation> memory;
   v1::rpc::IngressExecutionControl::Client control;
   capnp::HttpOverCapnpFactory& factory;
   kj::Timer& timer;
