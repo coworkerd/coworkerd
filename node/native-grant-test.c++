@@ -575,10 +575,17 @@ void durableSqlGrant(unsigned mode) {
       auto until = timer.now() + 3 * kj::SECONDS;
       while (child.openGate.get() == nullptr && timer.now() < until) timer.afterDelay(kj::MILLISECONDS).wait(io.waitScope);
       KJ_REQUIRE(child.openGate.get() != nullptr && child.opens == 1 && child.budgetTicket != 0);
-      if (mode == 0) {
+      if (mode == 0 || mode == 4) {
         opened.sqlClientDisconnected();
         while (child.cancels == 0 && timer.now() < until) timer.afterDelay(kj::MILLISECONDS).wait(io.waitScope);
         KJ_REQUIRE(child.cancels > 0 && !parent->takeSql(), "pre-ACK cancellation stays on the original session");
+      }
+      if (mode == 4) {
+        // Drop every HTTP-owned observer before the receipt. The transport must
+        // still consume that receipt and settle admission/SQL metadata once.
+        ready = kj::READY_NOW;
+        opened = OpenEvent{nullptr, kj::READY_NOW};
+        KJ_REQUIRE(child.openGate->isWaiting());
       }
       if (mode == 3) parent->returned(child.budgetTicket);
       child.openGate->fulfill();
@@ -586,9 +593,16 @@ void durableSqlGrant(unsigned mode) {
         timer.timeoutAfter(3 * kj::SECONDS, kj::mv(ready)).wait(io.waitScope);
       });
       if (mode == 0 || mode == 2) { KJ_REQUIRE(error != kj::none); }
-      else {
+      else if (mode != 4) {
         KJ_REQUIRE(error == kj::none && child.cancels == 0);
         opened.sqlClientDisconnected();
+      }
+      if (mode == 4) {
+        std::shared_ptr<DurableParentControl::SqlFrame> canceled;
+        while (!(canceled = parent->takeSql()) && timer.now() < until)
+          timer.afterDelay(kj::MILLISECONDS).wait(io.waitScope);
+        KJ_REQUIRE(canceled != nullptr && canceled->ticket == child.budgetTicket && !parent->takeSql(),
+            "a withdrawn caller still consumes its held SQL receipt exactly once");
       }
       if (mode < 2) {
         auto frame = parent->takeSql();
@@ -728,7 +742,7 @@ void evictedRegistration() {
 int main(int argc, char** argv) {
   if (argc == 2 && kj::StringPtr(argv[1]) == "binding-drain") { bindingDrainDuringOpen(); return 0; }
   if (argc == 2 && kj::StringPtr(argv[1]) == "durable-sql") {
-    durableSqlGrant(0); durableSqlGrant(1); durableSqlGrant(2); durableSqlGrant(3); return 0;
+    durableSqlGrant(0); durableSqlGrant(1); durableSqlGrant(2); durableSqlGrant(3); durableSqlGrant(4); return 0;
   }
   if (argc == 2 && kj::StringPtr(argv[1]) == "durable") {
     runGrant(1, false, false, false, true, true);
