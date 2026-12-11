@@ -2605,12 +2605,34 @@ public:
       std::shared_ptr<coworkerd::RequestLease> requestLease = {}) {
     const bool abandonForTest = !abandonedPreparationForTest && kind == "ingress" &&
         version->workerId == platformDefinitions.abandonPreparationWorkerForTest;
+    const auto reportsBefore = abandonForTest ? runtime.pendingExecutionReports() : 0;
+    const auto attemptBytesBefore = abandonForTest ? runtime.invocationMemoryBudget()->snapshot()[
+        static_cast<size_t>(coworkerd::NativeExecutionBytes::ATTEMPT)] : 0;
     auto preparation = prepareRoot(std::move(version), std::move(kind), std::move(pins),
         deadline, std::move(slot), check, std::move(requestLease));
     if (abandonForTest) {
       abandonedPreparationForTest = true;
-      // Only the fixture executable installs this target. Destroy a real
-      // preparation after reservation but before any native open is issued.
+      // Only the fixture executable installs this target. Retain the actual
+      // call AND admission slot while destroying the untracked preparation:
+      // a weak receiver that only works after call destruction misses this.
+      auto heldSlot = preparation.get<PreparedExecution>().slot;
+      auto heldCall = preparation.get<PreparedExecution>().process;
+      auto refused = std::make_shared<bool>(false);
+      auto originalRefusal = std::exchange(heldCall->onNativeRefused,
+          [refused](auto, auto) { *refused = true; });
+      {
+        auto abandoned = kj::mv(preparation.get<PreparedExecution>());
+      }
+      runtime.drainExecutionReports();
+      expireLeases(monotonicTimeMs());
+      KJ_REQUIRE(heldSlot->process == heldCall && !heldCall->hasExecutionTracking());
+      KJ_REQUIRE(!*refused && heldCall->preExecutionRefusal == coworkerd::PreExecutionRefusal::UNAVAILABLE,
+          "untracked cancellation keeps its reason without a native refusal callback");
+      KJ_REQUIRE(runtime.pendingExecutionReports() == reportsBefore &&
+          runtime.invocationMemoryBudget()->snapshot()[static_cast<size_t>(coworkerd::NativeExecutionBytes::ATTEMPT)] ==
+              attemptBytesBefore && leases.find(heldCall->invocationId) == nullptr,
+          "retained untracked call must leave no report, byte reservation or lease");
+      heldCall->onNativeRefused = std::move(originalRefusal);
       throw ProcessUnavailable{false, "execution preparation abandoned before submission"};
     }
     return kj::mv(preparation);
@@ -6286,6 +6308,12 @@ private:
       KJ_IF_SOME(socket, tracked->releaseForwardedHandoff()) {
         // The peer's HTTP response still anchors its WebSocket. Its
         // lifetime is now independent from the ordinary attempt.
+        // Settle and drop the ordinary report producer before retaining the
+        // peer socket; otherwise its reserved attempt bytes live until close.
+        {
+          auto completed = std::exchange(httpEvents, {});
+          if (completed.requestFinished) completed.requestFinished();
+        }
         tracked = nullptr;
         slot->memory = nullptr;
         slot->requestLease.reset();
@@ -6365,7 +6393,8 @@ private:
       });
     }
     auto service = kj::heap<AdmissionHttpService>(
-        factory.capnpToKj(call.getHttp(), {}, kj::mv(onResponseComplete)), slot, headers, localIngressAt, httpEvents);
+        factory.capnpToKj(call.getHttp(), {}, kj::mv(onResponseComplete)), slot, headers, localIngressAt,
+        std::exchange(httpEvents, {}));
     phaseTiming("in-flight-wrapper", started, slot->process);
     return service;
   }

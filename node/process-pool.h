@@ -51,6 +51,8 @@ public:
   void noteNativeAdmitted() const;
   void noteNativeSubmitted();
   void noteNativeRefused(PreExecutionRefusal reason, kj::StringPtr message);
+  bool hasExecutionTracking() const { return executionTracked; }
+  void discardUntrackedPreparation();
   std::shared_ptr<const ExecutionDestination> executionDestination() const;
   std::shared_ptr<const ExecutionClientState> executionClientState() const { return clientState; }
   const std::string processId;
@@ -182,6 +184,7 @@ public:
   // CONTROL-only: consume already-published native facts before interpreting a
   // transport failure. Does not poll the transport or create retry authority.
   void drainExecutionReports();
+  size_t pendingExecutionReports() const;
   // Final CONTROL-side claim before the grant leaves. Binds the lease once;
   // it neither creates a capability nor submits a native attempt.
   void claimTrackedExecution(const std::shared_ptr<ProcessCall>& call, const ExecutionGrant& grant,
