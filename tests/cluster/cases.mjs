@@ -242,7 +242,8 @@ async function webSocketAdmission(cluster, { handshakesOnly = false } = {}) {
     };
     const [soft, hard] = await descriptorLimits(otherNode, otherState);
     const { count, quarantineProcesses, durableProcesses } = otherState.processes.configuration;
-    const fixed = 512 + 128 * (count + quarantineProcesses + 1 + durableProcesses);
+    // A durable generation owns both ends of its cross-owner parent wake pipe.
+    const fixed = 512 + 128 * (count + quarantineProcesses + 1 + durableProcesses) + 2 * durableProcesses;
     assert.equal(otherState.webSockets.limitPerNode, Math.floor((hard - fixed - count - quarantineProcesses) / 2));
     const defaultSoft = Math.max(1024, fixed + count + quarantineProcesses + 2 * otherState.webSockets.limitPerNode);
     assert.equal(soft, defaultSoft, 'the default raises the soft limit for the descriptor-backed ceiling');
