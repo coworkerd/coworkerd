@@ -20,10 +20,14 @@ export async function nativeSessionWorkingSet(cluster) {
   }
   const generations = state => state.processes.entries.filter(p => p.processClass === 'ordinary' && p.state === 'ready')
     .map(p => ({pid:p.pid, generation:p.generation}));
-  const before = generations(await cluster.state(node));
-  assert.equal(before.length, 1);
   const registrations = async () => (await cluster.compose(['logs', '--no-color', node]))
     .split('\n').filter(line => line.includes('[native-shared-transport-test] ordinary register')).length;
+  const afterPublication = await registrations();
+  // Deploying the next Worker can invalidate previously prepared routes. Warm
+  // every copy after the final publication before measuring steady-state reuse.
+  for (const name of names) await request(name);
+  const before = generations(await cluster.state(node));
+  assert.equal(before.length, 1);
   const initial = await registrations();
   assert.ok(initial >= names.length);
   for (let round = 0; round < 2; ++round) {
@@ -32,6 +36,6 @@ export async function nativeSessionWorkingSet(cluster) {
   assert.deepEqual(generations(await cluster.state(node)), before);
   const final = await registrations();
   assert.equal(final, initial, 'warm working set must retain sessions beyond 32 copies');
-  console.log(JSON.stringify({workers:names.length, warmRequests:80, registrationsBefore:initial,
+  console.log(JSON.stringify({workers:names.length, warmRequests:80, registrationsAfterPublication:afterPublication, registrationsBefore:initial,
     registrationsAfter:final, generations:before, loops:0}));
 }
