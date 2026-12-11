@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import {once} from 'node:events';
+import {setTimeout as delay} from 'node:timers/promises';
 import {eventually, request} from './cluster.mjs';
 
 export async function heldSocketClose(cluster) {
@@ -20,6 +21,7 @@ export async function heldSocketClose(cluster) {
           async start(controller) {
             controller.enqueue(new TextEncoder().encode('binding-started'));
             await scheduler.wait(60_000);
+            console.log('binding-producer-timer-ended');
             controller.close();
           },
           async cancel() {
@@ -42,6 +44,7 @@ export async function heldSocketClose(cluster) {
           async start(controller) {
             controller.enqueue(new TextEncoder().encode('durable-started'));
             await scheduler.wait(60_000);
+            console.log('durable-producer-timer-ended');
             controller.close();
           },
           cancel() {console.log('durable-stream-canceled');},
@@ -133,6 +136,23 @@ export async function heldSocketClose(cluster) {
   }, {timeout: 5000, interval: 50});
   } catch (error) {
     console.log('Held socket post-close state ' + JSON.stringify(remaining));
+    let previous = JSON.stringify(remaining);
+    const observationEnds = closedAt + 70_000;
+    while (performance.now() < observationEnds) {
+      await delay(1000, undefined, {signal: cluster.signal});
+      const state = await cluster.state(node);
+      const snapshot = {leases: state.leases, inFlight: state.placement.inFlight,
+        processes: state.processes.entries.map(({processId, admissionInFlight}) => ({processId, admissionInFlight}))};
+      const text = JSON.stringify(snapshot);
+      if (text !== previous) {
+        console.log('Held socket delayed cleanup observation ' + JSON.stringify({
+          elapsedMs: performance.now() - closedAt, state: snapshot,
+        }));
+        previous = text;
+      }
+      if (!state.leases.length) break;
+    }
+    // Preserve the original five-second failure after observing its lifetime.
     throw error;
   }
   const countersReturnedMs = performance.now() - closedAt;
