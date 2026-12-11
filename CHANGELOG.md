@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Opt-in forwarding loops now own eligible ordinary HTTP execution connections and
+  upload/response streams. Admission and placement decisions remain on CONTROL;
+  WebSocket upgrades and other compatibility paths keep their existing owner.
+  The default loop setting is unchanged. Part of [#95](https://github.com/coworkerd/coworkerd/issues/95).
+
 - Administrators can attach an outbound Worker and per-call parameters to a tenant. Ordinary and
   Durable Object global fetches use that policy, with closed failures, customer resource accounting
   and independent body/socket lifetimes. Node `egress.tenants` lists and per-tenant rate overrides

@@ -50,7 +50,21 @@ A loop selector and a local table lookup avoid the normal parent authorization r
 
 ### Connection and descriptor budget at sixteen loops
 
-The default process shape is one ordinary, two quarantine and one durable generation. Reserve one extra ordinary generation for rotation. Keep the existing **32 idle node-to-process connections per generation**, leased across loop-local pools. Sixteen loops start with two idle connections each per generation and can redistribute credits by closing and replenishing idle connections. There are up to 64 distinct loop/generation pools and 128 idle transports in steady state, or 80 pools and 160 idle transports with the spare. Each process can have 32 accepted idle ends. Active invocations and their callbacks use generation-wide slot budgets. The native Binding selector adds a listener per loop, without a separate persistent callback connection per loop/generation. Reserving the old 32 independently on each loop would instead give 512 idle connections per generation and 2,560 across the five reserved generations, adding 2,400 daemon descriptors and up to 480 more in a child. Use the shared idle credits. [Current process pool](../node/process-pool.c++) · [Current descriptor plan](../node/eager-call-admission.h)
+Native sessions are per Worker copy, not a fixed pool of 32 per process generation.
+With forwarding disabled, the existing CONTROL dialing loop keeps at most one registered
+session per copy until the process closes it; no new idle cap is imposed. With forwarding
+enabled, each accepting loop owns one least-recently-used idle cache across its generation
+transports. Its share is `floor(invocationDescriptorLimit / (2 * forwardingLoopCount))`;
+all accepting loops together reserve at most half that descriptor budget for idle native
+sessions. Reusing a session removes it from the idle LRU, and only a final use release
+returns it at the most-recent end. Active/exported sessions are never eviction candidates.
+Physical descriptors remain charged until owner-local destruction; all dialing still obeys
+the existing shared descriptor budget. The split is conservative and does not borrow idle
+capacity from other loops. A process may temporarily name a cached session whose close it
+has not yet observed: registration then retries once with session reuse disabled, before
+any invocation submission. Generation retirement still fences all sessions belonging to it.
+The native Binding selector adds a listener per loop, not a persistent callback connection
+per loop/generation.
 
 For each remote peer, reserve sixteen outgoing and up to sixteen incoming active sessions. Each dialing loop may have one old and one new session during rotation. Inbound limits apply across accepting loops since several dials can land on the same acceptor. Bound old-session drain before opening a third generation. That makes **32 sessions per peer steady, 64 reserved**, including the bounded replacement. For a three-node cluster this is 64 steady and 128 reserved descriptors per node. A durability stream uses the designated forwarding session. Allocate a pre-authentication credit from the declared capacity for `P` remote peers before accepting. After authentication, charge the session to its peer's allotment or refuse it and return the credit. The global cap includes pending handshakes. The signed CONNECT nonce check is at session setup. Standalone peer HTTP requests retain their own authentication rules. The storage replication target of two peers is separate from the number of live peers in the topology.
 
@@ -221,15 +235,16 @@ These checks came from the review of the single-loop increment. The implementati
 move-only `ExecutionGrant`. It carries the invocation/lease/process identities, definition
 hash, serialized descriptor and SQL transport choice. The consumer checks the invocation
 sequence and process generation against its control-owned operation before opening it.
-The native send takes its own descriptor copy before the grant is destroyed. Load checks
+The descriptor moves from the grant into the native send coroutine frame; its local
+view remains valid for the lifetime of that send. Load checks
 and trials continue through their existing entry point without an invocation lease.
 
 This preparatory step keeps every socket and all mutable attachments on the control loop:
 `ProcessCall`, `AdmissionSlot`, request leases, native properties and budget capabilities
 are not grant fields. Descriptor encoding also remains on control. The subsequent transport
-move must reserve completion/cancellation capacity when issuing a grant, keep the shared
-32-idle-connection limit per generation across loops, and handle retire/cancel/drain before
-open. No transport migration or control-loop performance improvement is claimed here.
+move must reserve completion/cancellation capacity when issuing a grant, bound accepting-loop
+idle sessions by the descriptor budget with LRU eviction, and handle retire/cancel/drain before
+open. The default CONTROL path keeps its existing per-copy session reuse without an artificial cap. No transport migration or control-loop performance improvement is claimed here.
 
 `node-admission-finish-order` runs the production finish routine with real admission
 reservations and request leases. Observers check decision-before-close, closed lease before
@@ -322,9 +337,10 @@ At consumption the control owner checks that the Worker still exists and is vali
 that its tenant is still served. A snapshot grants neither of those permissions.
 Management traffic still uses the control service.
 
-This increment retains the private HTTP/body adapter. Admission, placement, execution
-connections, Binding/peer entry, and durability remain control-owned. It does not satisfy
-the final warm-traffic/control-stall or throughput gates. Those need the subsequent owner
+The route-selection increment retained the private HTTP/body adapter. The HTTP transport
+increment below now opens eligible ordinary executions on the accepting loop, while
+admission, placement, Binding/peer entry and durability remain control-owned. This still
+does not satisfy the final warm-traffic/control-stall or throughput gates. Those need the subsequent owner
 moves, not a change to the default thread count. The historical root-count and whole-node
 memory-band thresholds in this design are not reinstated: 0.6.3 resource admission remains
 the authority.
@@ -336,3 +352,58 @@ pending ticket, and hold the control event loop while a bounded set of requests 
 memory and descriptor refusals. They verify complete response bodies and that periodic
 collection and drain count every refusal exactly once. Existing HTTP affinity, streaming, WebSocket, cancellation and drain
 checks run through the same handoff.
+
+
+### Step 2: ordinary HTTP transport
+
+With `COWORKERD_FORWARDING_LOOPS_FOR_TEST=1`, `2` or `4`, a selected ordinary HTTP root retains its immutable
+version/closure selection while CONTROL performs live authorization, admission, code/load
+checks and placement. For each local candidate CONTROL reserves a move-only execution
+grant and bounded return storage. A node-private, single-use ticket delivers that grant to
+the accepting loop. That loop owns the native Unix connection, RPC session, client upload,
+response streaming, timers and destruction. CONTROL still decides candidate retry/commit;
+an accepted execution is never replayed. The shared generation's idle native-session cap
+is enforced across all loops, rather than copied into each cache.
+
+Native submission, acceptance/refusal, HTTP headers/finish, response-end and request-release
+notifications preserve operation identity, ordering and producer timestamps in reserved
+records. Invocation-budget release is a separate lifetime. Neither an HTTP response nor
+an early client disconnect prematurely releases retained backend work. CONTROL consumes
+reports before dependent policy decisions. Transferable grants contain owned values and
+synchronized records, never a `ProcessCall`, `AdmissionSlot`, borrowed KJ capability or
+foreign event-loop callback.
+
+The fixture pauses CONTROL after a real native request has been accepted and its response
+has begun, but before its upload ends. With loops 1, 2 and 4 the same request finishes its
+upload and complete response while the external pause marker still says paused. The loop-0
+counterexample remains blocked until CONTROL resumes. This proves independence of that
+accepted transport; it does **not** claim that a new admission or a control-dependent call
+can progress during a pause. The release executable does not enable the pause fixture.
+
+**Compatibility paths in this PR:** HTTP upgrade/WebSocket, assets, management requests,
+Binding and peer entry, durable execution/storage, load checks and non-transferable fixture
+preparations retain their existing owner adapters. Upgrades are selected before live
+preparation, so fallback does not repeat route/admission or an accepted attempt. The default
+remains unchanged (the test override defaults to `0`); this is not completion of #95.
+
+[Local HTTP CPU measurements](threaded-node-forwarding/http-cpu.md) include total node CPU,
+CONTROL CPU, the workerd process and observed busiest worker-thread counters. At 32 clients,
+loops 2 lowered CONTROL from 234 to 104 microseconds/request, while total node CPU rose from
+234 to 302. At one client, total node CPU rose from 364 to 587 and throughput fell. These
+are local ARM64 observations, not release thresholds or the final four-vCPU gate.
+
+### Remaining steps after the HTTP PR
+
+The [maintainer's updated order](https://github.com/coworkerd/coworkerd/issues/95#issuecomment-7611704888)
+puts Binding/peer movement before WebSocket ownership. The list below remains required;
+HTTP review does not shorten it.
+
+| Step | Work still to implement and verify |
+|---|---|
+| 3 — Binding and peer invocation | Owner-local Binding listeners, child and database invocation bridges, native selector/session ownership, ordered lease and credit exchanges and peer-generation fences. Preserve nested admission, version pins, outbound-policy/tenant checks, HTTP/JS RPC/retained handles, live FIN and early reset, rotation, peer pause, uncertain results without replay, and exact debit/refund across reordered completion/drain/cancellation. |
+| 4 — durability and WebSocket | Move object/home, storage and replication transport ownership while preserving the per-object durable protocol. Move ordinary WebSocket native/client sockets, ordered frames/close timers and completion reports together with the socket that becomes a local or peer DO handoff. Keep registry and policy authority on CONTROL; preserve admission at 101, per-message lease/log budgets, retained frames and writes, abrupt close, drain/limits, hibernation/adoption, alarms, owner retirement/restart, stale ACKs/answers, shard movement, crash order and acknowledged-write readback. |
+| 5 — default and cleanup | Keep the default off until performance, race and fault gates pass. Quantify whole-node CPU and latency overhead, several-Worker saturation and worker-thread limits, descriptors/memory and idle-session bounds, peer distribution, fairness and CONTROL/disk stalls. Validate one/two/four loops with the packaged kernel and instrumented node dependencies; then choose the Linux effective-CPU default and remove temporary compatibility adapters. |
+
+The complete warm-traffic bucket, database/write throughput and durable crash/replication
+acceptance gates above remain pending. A lower CONTROL CPU share alone is not sufficient
+to enable the default.

@@ -1,3 +1,4 @@
+import { nativeSessionWorkingSet } from './native-session-working-set.mjs';
 import assert from 'node:assert/strict';
 import {outboundWorkerMeasure, outboundMeasureOptions} from './outbound-worker-measure.mjs';
 import {durableBackgroundLifetime, durableBackgroundOptions} from './durable-background-lifetime.mjs';
@@ -15,6 +16,7 @@ import { outboundWorker, outboundWorkerLifetime, outboundWorkerHeldSocket, outbo
 import { ingressPlacementDefault, ingressPlacementEnabled, ingressPlacementHopLimit, ingressPlacementSaturation, ingressPlacementAllBusy,
   ingressPlacementUnrelatedStreams, placementHoldBudget, placementHoldWorker,
   placementHopDescriptorLimit, placementStreamWorker } from './ingress-placement.mjs';
+import { preparationAbandonment, preparationAbandonmentWorker } from './preparation-abandonment.mjs';
 import { dispatchGeneration, dispatchGenerationWorker } from './dispatch-generation.mjs';
 import { statelessCpuGrowth } from './stateless-cpu-growth.mjs';
 import { statelessCpuNeighbor } from './stateless-cpu-neighbor.mjs';
@@ -42,6 +44,9 @@ import { durableWebSocketAdmission, forwardedWebSocketAdmission, webSocketResour
   from './websocket-resource-admission.mjs';
 import { forwardedParkedWebSocketHandoff, parkedWebSocketHomePeerProof, parkedWebSocketLifecycle, parkedWebSocketBusyHandoff }
   from './parked-websocket.mjs';
+import { acceptingNativeHttp } from './accepting-native-http.mjs';
+import { acceptingNativeExit } from './accepting-native-exit.mjs';
+import { acceptingControlStall } from './accepting-control-stall.mjs';
 import { configureLocalHttpRelay, forwardingLoopHttpDrain, localHttpRelay } from './local-http-relay.mjs';
 import { forwardingLoopWebSocket } from './forwarding-loop.mjs';
 import { syscallRegression } from './syscall-cases.mjs';
@@ -77,6 +82,16 @@ async function checkNativeDurableEvents(cluster, kind, minimum, test) {
 }
 
 async function runSuite(selected, kernel, signal, options) {
+  // Diagnostic sweep of ordinary cases on accepting loops. Explicit owner-count
+  // fixtures retain their own setting so their assertions remain meaningful.
+  const loops = process.env.COWORKERD_CLUSTER_DEFAULT_FORWARDING_LOOPS;
+  if (loops !== undefined) {
+    assert.match(loops, /^(0|[1-9]|1[0-6])$/);
+    const original = options?.nodeEnvironment;
+    options = {...options, nodeEnvironment: node => ({
+      COWORKERD_FORWARDING_LOOPS_FOR_TEST: loops, ...original?.(node),
+    })};
+  }
   const cluster = new Cluster(await mkdtemp(join(tmpdir(), 'coworkerd-cluster-')), kernel, signal, options);
   let failed = 0;
   try {
@@ -157,10 +172,70 @@ function defaultSuites() {
       nodeComposeResources: { mem_limit: '4g', memswap_limit: '4g' },
       configureNode: () => ({ processPool: { count: 1 }, durableObjects: { processes: 1, peers: 0 } }),
     } },
+    { selected: [['native-session-working-set', nativeSessionWorkingSet]], options: {
+      singleNode: true,
+      configureNode: () => ({ ingressPlacement: false, processPool: { count: 1 }, durableObjects: { processes: 0 } }),
+      nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: '0', COWORKERD_NATIVE_SHARED_TRACE_FOR_TEST: '1' }),
+    } },
     { selected: [['local-http-relay', localHttpRelay]], options: {
       singleNode: true, configureNode: configureLocalHttpRelay,
     } },
-    { selected: [['forwarding-loop-http', localHttpRelay], ['forwarding-loop-websocket', forwardingLoopWebSocket]],
+    ...[1, 2, 4].map(loops => ({
+      selected: [[`accepting-native-http-${loops}`, cluster => acceptingNativeHttp(cluster, loops)]],
+      options: {
+        singleNode: true,
+        configureNode: () => ({ ingressPlacement: false, processPool: { count: 1 }, durableObjects: { processes: 0 } }),
+        nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: String(loops) }),
+      },
+    })),
+    ...[1, 2, 4].map(loops => ({
+      selected: [[`accepting-placement-http-${loops}`, cluster => acceptingNativeHttp(cluster, loops)]],
+      options: {
+        singleNode: true,
+        configureNode: () => ({ ingressPlacement: true, processPool: { count: 1 }, durableObjects: { processes: 0 } }),
+        nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: String(loops) }),
+      },
+    })),
+    { selected: [['accepting-placement-candidates', ingressPlacementEnabled]], options: {
+      configureNode: () => ({ ingressPlacement: true, processPool: { count: 1 }, durableObjects: { processes: 0 } }),
+      nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: '2' }),
+    } },
+    { selected: [['accepting-placement-saturation', ingressPlacementSaturation]], options: {
+      configureNode: () => ({ ingressPlacement: true, peerTimeoutMs: 1200, placement: { homeProbability: 1 } }),
+      nodeEnvironment: node => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: '2',
+        COWORKERD_NODE_CPU_PERMILLE_FOR_TEST: node === 'node-1' || node === 'node-2' ? 950 : 949 }),
+    } },
+    ...[0, 1, 2, 4].map(loops => ({
+      selected: [[`accepting-control-stall-${loops}`, cluster => acceptingControlStall(cluster, loops)]],
+      options: {
+        singleNode: true, platformFixture: () => [],
+        configureNode: () => ({ ingressPlacement: true, loadCheck: false, quarantineProcesses: 0,
+          processPool: { count: 1 }, durableObjects: { processes: 0 } }),
+        nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: String(loops),
+          COWORKERD_TEST_CONTROL_GATE: '/tmp/control-gate' }),
+      },
+    })),
+    { selected: [['accepting-placement-exit', acceptingNativeExit]], options: {
+      singleNode: true,
+      configureNode: () => ({ ingressPlacement: true, loadCheck: false, quarantineProcesses: 0,
+        processPool: { count: 1 }, durableObjects: { processes: 0 } }),
+      nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: '2' }),
+    } },
+    { selected: [['accepting-placement-drain', forwardingLoopHttpDrain]], options: {
+      singleNode: true,
+      configureNode: () => ({ ...configureLocalHttpRelay(), quarantineProcesses: 0, drainTimeoutMs: 15000 }),
+      nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: '1' }),
+    } },
+    { selected: [['accepting-native-http-lifecycle', cluster => localHttpRelay(cluster, { acceptingNative: true })]], options: {
+      singleNode: true, configureNode: () => ({ ...configureLocalHttpRelay(), ingressPlacement: false }),
+      nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: '2' }),
+    } },
+    { selected: [['accepting-native-http-drain', forwardingLoopHttpDrain]], options: {
+      singleNode: true,
+      configureNode: () => ({ ...configureLocalHttpRelay(), ingressPlacement: false, quarantineProcesses: 0, drainTimeoutMs: 15000 }),
+      nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: '1' }),
+    } },
+    { selected: [['forwarding-loop-http', cluster => localHttpRelay(cluster, { acceptingNative: true })], ['forwarding-loop-websocket', forwardingLoopWebSocket]],
       options: {
         singleNode: true, configureNode: configureLocalHttpRelay,
         nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: '2' }),
@@ -212,6 +287,20 @@ function defaultSuites() {
     { selected: [['egress-shared-resources', cluster => egressLimits(cluster, true)]],
       options: { configureNode: configureEgressLimits,
         nodeEnvironment: () => ({ COWORKERD_NATIVE_SHARED_TRACE_FOR_TEST: '1' }) } },
+    { selected: [['preparation-abandonment', preparationAbandonment]], options: {
+      singleNode: true, platformFixture: () => [],
+      nodeEnvironment: () => ({ COWORKERD_TEST_ABANDON_PREPARATION: preparationAbandonmentWorker }),
+    } },
+    { selected: [['tracked-preparation-abandonment', cluster => preparationAbandonment(cluster, true)]], options: {
+      singleNode: true, platformFixture: () => [],
+      configureNode: () => ({ loadCheck: false }),
+      nodeEnvironment: () => ({ COWORKERD_TEST_ABANDON_TRACKED_PREPARATION: preparationAbandonmentWorker }),
+    } },
+    { selected: [['released-preparation-abandonment', cluster => preparationAbandonment(cluster, true)]], options: {
+      singleNode: true, platformFixture: () => [],
+      configureNode: () => ({ loadCheck: false, ingressPlacement: false }),
+      nodeEnvironment: () => ({ COWORKERD_TEST_ABANDON_RELEASED_PREPARATION: preparationAbandonmentWorker }),
+    } },
     { selected: [['control-plane-addresses', controlPlaneAddresses]], options: {
       publishPeerPorts: true,
       membership: { ttlSeconds: 15, heartbeatIntervalMs: 1000, livenessGraceMs: 3000, listIntervalMs: 1000 },

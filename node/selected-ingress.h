@@ -3,12 +3,27 @@
 #include "ingress-routing.h"
 #include "invocation-rejection.h"
 #include "native-resource-plan.h"
+#include "execution-grant-handoff.h"
+#include "ingress-execution-control.h"
 
 #include <kj/compat/http.h>
 #include <map>
 #include <mutex>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+#include <variant>
 
 namespace coworkerd {
+
+// Owned request metadata for CONTROL preparation. The body, response and KJ
+// header table stay on the accepting loop; no borrowed StringPtr crosses it.
+struct IngressHttpMetadata {
+  kj::HttpMethod method;
+  std::string url;
+  std::vector<std::pair<std::string, std::string>> headers;
+};
 
 inline std::string ingressHost(std::string host) {
   if (host.starts_with('[')) {
@@ -20,12 +35,52 @@ inline std::string ingressHost(std::string host) {
 
 inline std::string ingressPath(const std::string& url) { return url.substr(0, url.find('?')); }
 
+// One in-flight placement attempt. Each retry gets a fresh one-shot receiver
+// and ticket; delayed replies cannot consume a later candidate's grant. The
+// selected request's ingress credit covers this fixed-size mailbox.
+class IngressAttemptMailbox {
+public:
+  uint64_t put(ExecutionGrantHandoff::Receiver receiver) {
+    std::lock_guard lock(mutex);
+    KJ_REQUIRE(!pending && next != UINT64_MAX, "overlapping ingress placement attempts");
+    pending.emplace(std::move(receiver));
+    return ++next;
+  }
+  std::optional<ExecutionGrantHandoff::Delivery> take(uint64_t ticket) {
+    std::optional<ExecutionGrantHandoff::Receiver> receiver;
+    {
+      std::lock_guard lock(mutex);
+      if (ticket != next || !pending) return {};
+      receiver = std::move(pending); pending.reset();
+    }
+    return receiver->take();
+  }
+  void cancel(uint64_t ticket) {
+    std::optional<ExecutionGrantHandoff::Receiver> receiver;
+    {
+      std::lock_guard lock(mutex);
+      if (ticket != next) return;
+      receiver = std::move(pending); pending.reset();
+    }
+  }
+private:
+  std::mutex mutex;
+  uint64_t next = 0;
+  std::optional<ExecutionGrantHandoff::Receiver> pending;
+};
+
 // The credit is acquired before retaining a version and survives owner handoff.
 // No event-loop objects or mutable deployment state cross this boundary.
 struct SelectedIngressRequest {
   std::string host, path;
   DeploymentState::Selection selection;
   std::unique_ptr<NativeExecutionByteCredit> memory;
+  std::optional<IngressHttpMetadata> http;
+  std::optional<ExecutionGrantHandoff::Sender> grantReturn;
+  // Producer timestamp for cancellation while CONTROL is still placing a
+  // remote candidate. No CONTROL timer/lease crosses to the accepting owner.
+  std::shared_ptr<std::atomic<int64_t>> releasedAtNanos = std::make_shared<std::atomic<int64_t>>(-1);
+  std::shared_ptr<IngressAttemptMailbox> attempts = std::make_shared<IngressAttemptMailbox>();
 };
 
 inline std::shared_ptr<const SelectedIngressRequest> selectIngressRequest(
@@ -38,6 +93,43 @@ inline std::shared_ptr<const SelectedIngressRequest> selectIngressRequest(
   KJ_REQUIRE(view != nullptr, "ingress routing requires a published view");
   return std::make_shared<const SelectedIngressRequest>(SelectedIngressRequest{
       host, path, view->select(host, path), std::move(credit)});
+}
+
+inline std::shared_ptr<const SelectedIngressRequest> selectIngressRequest(
+    IngressRoutingPublication::Reader& reader, std::shared_ptr<NativeExecutionByteBudget> budget,
+    kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
+    std::optional<ExecutionGrantHandoff::Sender> grantReturn = {}) {
+  std::string host = "localhost";
+  KJ_IF_SOME(value, headers.get(kj::HttpHeaderId::HOST)) { host = value.cStr(); }
+  host = ingressHost(std::move(host));
+  auto path = ingressPath(url.cStr());
+  uint64_t bytes = 4096;
+  const auto add = [&](uint64_t value) {
+    KJ_REQUIRE(value <= UINT64_MAX - bytes, "ingress metadata size overflow");
+    bytes += value;
+  };
+  add(url.size()); add(host.size()); add(path.size());
+  size_t headerCount = 0;
+  headers.forEach([&](kj::StringPtr name, kj::StringPtr value) {
+    // Cover owned string objects, their allocations and vector storage in
+    // addition to the byte payload; reserve the vector once after admission.
+    add(name.size()); add(value.size()); add(256);
+    ++headerCount;
+  });
+  auto credit = std::make_unique<NativeExecutionByteCredit>(budget, NativeExecutionBytes::INGRESS, bytes);
+  if (!credit->isAcquired()) return {};
+  const auto* view = reader.get();
+  KJ_REQUIRE(view != nullptr, "ingress routing requires a published view");
+  auto selection = view->select(host, path);
+  IngressHttpMetadata metadata{method, std::string(url.cStr(), url.size()), {}};
+  metadata.headers.reserve(headerCount);
+  headers.forEach([&](kj::StringPtr name, kj::StringPtr value) {
+    metadata.headers.emplace_back(std::string(name.cStr(), name.size()),
+        std::string(value.cStr(), value.size()));
+  });
+  return std::make_shared<const SelectedIngressRequest>(SelectedIngressRequest{
+      std::move(host), std::move(path), std::move(selection), std::move(credit), std::move(metadata),
+      std::move(grantReturn)});
 }
 
 // A ticket is consumed at most once. The sender owns the record while waiting;
@@ -67,6 +159,30 @@ private:
   std::map<uint64_t, std::weak_ptr<const SelectedIngressRequest>> pending;
 };
 
+// Created, held and destroyed on CONTROL. Only grant values go through the
+// shared handoff; the policy is exported as a capability on the private RPC.
+struct PreparedIngressExecution {
+  ExecutionGrant grant;
+  kj::Own<IngressExecutionPolicy> policy;
+};
+
+// Preparation may already have refused or selected a remote execution. This
+// service owns that result; invoking it must not repeat routing or admission.
+struct PreparedIngressHttp {
+  kj::Own<kj::HttpService> service;
+};
+// The accepting owner already opened the winning placement candidate.
+struct PreparedIngressOpened {};
+using PreparedIngressResult = std::variant<PreparedIngressExecution, PreparedIngressHttp, PreparedIngressOpened>;
+
+// CONTROL invokes this once per local candidate and awaits native acceptance
+// before its existing placement policy commits, retries or replaces a process.
+class IngressAttemptOpener {
+public:
+  virtual ~IngressAttemptOpener() noexcept(false) = default;
+  virtual kj::Promise<void> open(PreparedIngressExecution execution) = 0;
+};
+
 // Read only on the control owner; a snapshot selection is not live authority.
 inline std::pair<std::string, std::string> selectedIngressRefusal(
     const DeploymentState& deployment, const TenantView* tenants,
@@ -84,6 +200,21 @@ inline std::pair<std::string, std::string> selectedIngressRefusal(
 
 class SelectedIngressOwner: public kj::HttpService {
 public:
+  // Fixed before listener threads start. Compatibility-only owners keep their
+  // existing pipelined path and do not reserve unused grant-return records.
+  virtual bool usesNativeIngressPreparation() const { return false; }
+  // CONTROL only. nullopt means no admission/preparation side effects: the
+  // caller may use the returned compatibility HTTP service exactly once.
+  // A prepared result owns either a grant and its CONTROL policy or the
+  // already-prepared HTTP response/execution; it must never repeat admission.
+  // Implementations return native grants only after CONTROL registration;
+  // cancellation of this promise must release any unfinished preparation.
+  virtual kj::Promise<std::optional<PreparedIngressResult>> prepareSelected(
+      std::shared_ptr<const SelectedIngressRequest>) { return std::optional<PreparedIngressResult>{}; }
+  virtual kj::Promise<std::optional<PreparedIngressResult>> prepareSelectedWithTransport(
+      std::shared_ptr<const SelectedIngressRequest> selected, IngressAttemptOpener&) {
+    return prepareSelected(std::move(selected));
+  }
   // Called only on the control owner, including the final drain flush.
   virtual void observeForwardingRefusals(uint64_t count) = 0;
   virtual kj::Promise<void> requestSelected(std::shared_ptr<const SelectedIngressRequest> selected,

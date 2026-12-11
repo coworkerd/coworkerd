@@ -1,3 +1,4 @@
+#include "native-session-idle.h"
 #include "bundle-cache.h"
 #include "request-counters.h"
 #include "config.h"
@@ -7,6 +8,10 @@
 #include "admission-credits.h"
 #include "admission-finish.h"
 #include "execution-grant.h"
+#include "execution-grant-handoff.h"
+#include "execution-completions.h"
+#include "execution-progress.h"
+#include "membership.h"
 #include <type_traits>
 #include "ingress-routing.h"
 #include "desired-state.h"
@@ -32,6 +37,7 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <barrier>
 #include <capnp/compat/json.h>
 #include <capnp/message.h>
 #include <chrono>
@@ -80,18 +86,13 @@ namespace {
 // the same finish routine as AdmissionSlot and real admission/lease lifetimes.
 void admissionFinishOrder() {
   struct Process {
-    std::string processId = "process";
-    uint64_t generation = 19;
     bool dispatched = false, finished = false;
     std::function<void()> observe;
     void finish() { if (!finished) { observe(); finished = true; } }
   };
-  struct Durable {
+  struct Hold {
     std::function<void()> observe;
-    void objectRequestFinished(const std::string& object, const std::string& process, uint64_t generation) {
-      KJ_REQUIRE(object == "object" && process == "process" && generation == 19);
-      observe();
-    }
+    void finish() { if (auto held = std::exchange(observe, {})) held(); }
   };
   struct Server {
     std::function<void()> observe;
@@ -107,16 +108,15 @@ void admissionFinishOrder() {
     bool closeLeaseOnFinish = true, decided = false;
     struct Activity { std::string key; uint16_t hops; };
     std::optional<Activity> objectActivity;
-    std::string durableObject = "object";
-    Durable* durableLog = nullptr;
+    Hold objectHold;
     Server* server = nullptr;
     std::function<void(bool)> decision;
     void decide(bool executed) { if (!std::exchange(decided, true)) decision(executed); }
   };
   auto io = kj::setupAsyncIo();
-  // Ordinary pending/sent, durable pending/sent, and no-process teardown;
-  // root/nested reservations; early durable admission return; shared leases.
-  for (bool root : {false, true}) for (int path : {0, 1, 2, 3, 4})
+  // Ordinary pending/sent, durable pending/sent, no-process teardown, and an object reserved for a request that was
+  // never sent; root/nested reservations; early durable admission return; shared leases.
+  for (bool root : {false, true}) for (int path : {0, 1, 2, 3, 4, 5})
       for (bool closeLease : {false, true}) {
     AdmissionCredits credits;
     auto other = credits.reserve(!root);  // Never release another operation.
@@ -142,13 +142,14 @@ void admissionFinishOrder() {
       KJ_REQUIRE(!durable || slot.objectActivity.has_value());
       order.push_back("process");
     };
-    Durable log{[&] {
+    const auto held = [&] {
       KJ_REQUIRE(slot.process->finished && slot.requestLease->isClosed() == closeLease);
       KJ_REQUIRE(!slot.objectActivity.has_value(), "detach object activity before its callback");
       KJ_REQUIRE(credits.activeTotal() == 2 && credits.total() == admissionBefore,
           "durable notification must precede credit return");
       order.push_back("durable");
-    }};
+    };
+    if (durable || path == 5) slot.objectHold.observe = held;
     Server server{[&] {
       KJ_REQUIRE(slot.process->finished && order.back() == "durable");
       KJ_REQUIRE(credits.activeTotal() == 1 && credits.total() == 1,
@@ -157,12 +158,12 @@ void admissionFinishOrder() {
     }};
     if (durable) {
       slot.objectActivity.emplace(Slot::Activity{"object-key", 3});
-      slot.durableLog = &log;
       slot.server = &server;
     }
     finishAdmissionSlot(slot);
     const std::vector<std::string> expected = durable
         ? std::vector<std::string>{"decision", "process", "durable", "object"}
+        : path == 5 ? std::vector<std::string>{"decision", "process", "durable"}
         : path == 4 ? std::vector<std::string>{"decision"}
                     : std::vector<std::string>{"decision", "process"};
     KJ_REQUIRE(order == expected && credits.activeTotal() == 1 && credits.total() == 1);
@@ -171,6 +172,1014 @@ void admissionFinishOrder() {
     KJ_REQUIRE(order == expected && credits.activeTotal() == 1 && credits.total() == 1,
         "duplicate completion must not repeat effects or return another operation's credit");
   }
+}
+
+void executionIncarnationPublication() {
+  struct Owner final: Membership {
+    MembershipView state;
+    const MembershipView& view() const override { return state; }
+    kj::Promise<void> start() override { return kj::READY_NOW; }
+    kj::Promise<void> run() override { return kj::NEVER_DONE; }
+    kj::Promise<void> stop() override { return kj::READY_NOW; }
+    kj::Promise<void> announceDraining() override { return kj::READY_NOW; }
+    void adopt(std::string epoch) { state.epoch = epoch; publishExecutionIncarnation(std::move(epoch)); }
+  };
+  auto epoch = [](size_t n) { return std::to_string(n) + ":" + std::string(n % 2 ? 256 : 32, 'a' + n % 26); };
+  auto owner = std::make_shared<Owner>();
+  std::weak_ptr<Owner> weakOwner = owner;
+  auto reader = owner->executionIncarnation();
+  KJ_REQUIRE(reader->read().empty());
+  owner->adopt(epoch(0));
+  const auto registered = reader->read();
+  std::barrier phases(5);
+  std::latch ownerGone(1);
+  std::vector<std::thread> transports;
+  for (size_t i = 0; i < 4; ++i) {
+    ExecutionGrant grant("call", i + 1, 80, "process", 9, "hash", "{}", false);
+    grant.nodeIncarnation = reader;
+    transports.emplace_back([&, grant = std::move(grant)] {
+      for (size_t n = 0; n < 128; ++n) {
+        phases.arrive_and_wait();
+        const auto current = grant.nodeIncarnation->read();
+        KJ_REQUIRE(current == epoch(n));
+        if (n != 0) KJ_REQUIRE(current != registered, "an old registration must fail the fresh epoch comparison");
+        phases.arrive_and_wait();
+      }
+      phases.arrive_and_wait();
+      // Concurrent publications need no consumer turn, and a reader must never
+      // combine a prefix/suffix from two different membership epochs.
+      for (size_t n = 0; n < 2048; ++n) {
+        const auto current = grant.nodeIncarnation->read();
+        const auto revision = std::stoull(current.substr(0, current.find(':')));
+        KJ_REQUIRE(current == epoch(revision));
+      }
+      phases.arrive_and_wait();
+      ownerGone.wait();
+      KJ_REQUIRE(weakOwner.expired() && grant.nodeIncarnation->read().empty());
+      KJ_REQUIRE(registered == epoch(0), "retained registration bytes are owned, not a view into publication storage");
+    });
+  }
+  for (size_t n = 0; n < 128; ++n) {
+    owner->adopt(epoch(n));
+    KJ_REQUIRE(owner->view().epoch == reader->read());
+    phases.arrive_and_wait(); phases.arrive_and_wait();
+  }
+  phases.arrive_and_wait();
+  for (size_t n = 128; n < 640; ++n) owner->adopt(epoch(n));
+  phases.arrive_and_wait();
+  owner.reset();
+  ownerGone.count_down();
+  for (auto& transport: transports) transport.join();
+  Owner successor;
+  successor.adopt(epoch(640));
+  KJ_REQUIRE(successor.executionIncarnation() != reader && reader->read().empty());
+  KJ_REQUIRE(successor.executionIncarnation()->read() == epoch(640));
+}
+
+void executionClientState() {
+  constexpr size_t readers = 4, transitions = 128;
+  auto memory = std::make_shared<NativeExecutionByteBudget>(2 * ExecutionClientState::recordBytes());
+  const ExecutionReturnId id{1, 7, 80, 9}, nextId{2, 8, 81, 10};
+  struct Control { std::shared_ptr<ExecutionClientState> state; };
+  auto control = std::make_shared<Control>(Control{ExecutionClientState::reserve(memory, id)});
+  std::weak_ptr<Control> weakControl = control;
+  std::weak_ptr<const ExecutionClientState> weakState = control->state;
+  auto successor = ExecutionClientState::reserve(memory, nextId);
+  KJ_REQUIRE(control->state != nullptr && successor != nullptr && !successor->isWebSocketUpgraded());
+  KJ_REQUIRE(ExecutionClientState::reserve(memory, {3, 9, 82, 11}) == nullptr);
+  std::barrier phases(readers + 1);
+  std::latch controlGone(1);
+  std::vector<std::thread> loops;
+  for (size_t i = 0; i < readers; ++i) {
+    ExecutionGrant grant("call", 7, 80, "process", 9, "hash", "{}", false);
+    grant.clientState = control->state;
+    loops.emplace_back([&, grant = std::move(grant)]() mutable {
+      KJ_REQUIRE(grant.clientState->identity() == id && grant.clientState->identity() != nextId);
+      NativeExecutionLifetime local(std::move(grant.clientState));
+      for (size_t n = 0; n < transitions; ++n) {
+        phases.arrive_and_wait();
+        KJ_REQUIRE(local.isWebSocketUpgraded() == bool(n % 2));
+        phases.arrive_and_wait();
+      }
+      controlGone.wait();
+      KJ_REQUIRE(weakControl.expired() && local.isWebSocketUpgraded(),
+          "transport state must survive without retaining the control owner");
+    });
+  }
+  for (size_t n = 0; n < transitions; ++n) {
+    control->state->setWebSocketUpgraded(n % 2);
+    phases.arrive_and_wait(); phases.arrive_and_wait();
+    KJ_REQUIRE(!successor->isWebSocketUpgraded(), "another grant must not inherit an old upgrade");
+  }
+  control.reset();
+  KJ_REQUIRE(weakControl.expired() && !weakState.expired());
+  KJ_REQUIRE(memory->snapshot()[static_cast<size_t>(NativeExecutionBytes::ATTEMPT)] ==
+      2 * ExecutionClientState::recordBytes(), "readers must keep their own state charged");
+  controlGone.count_down();
+  for (auto& loop: loops) loop.join();
+  KJ_REQUIRE(weakState.expired());
+  KJ_REQUIRE(memory->snapshot()[static_cast<size_t>(NativeExecutionBytes::ATTEMPT)] ==
+      ExecutionClientState::recordBytes());
+  successor.reset();
+  KJ_REQUIRE(memory->snapshot()[static_cast<size_t>(NativeExecutionBytes::ATTEMPT)] == 0);
+
+  NativeExecutionLifetime durable;
+  durable.upgradedToWebSocket = true;
+  KJ_REQUIRE(durable.isWebSocketUpgraded());
+  durable.upgradedToWebSocket = false;
+  bool canceled = false;
+  durable.closeSqlInput = [&] { canceled = true; };
+  durable.sqlClientDisconnected();
+  KJ_REQUIRE(!durable.isWebSocketUpgraded() && durable.sqlClientGone && canceled);
+}
+
+void nativeOpenReports() {
+  using Outcome = NativeOpenAttempt::Outcome;
+  using Refusal = v1::rpc::NativeExecutionRefusal;
+  auto memory = std::make_shared<NativeExecutionByteBudget>(NativeStartReports::RECORD_BYTES);
+  NativeStartReports reports(memory);
+  auto sender = reports.reserve(7, 80, 9);
+  KJ_REQUIRE(sender.has_value());
+  const auto id = sender->identity();
+  NativeInvocationOutcomes visible;
+  visible.httpStatus = 504;
+  visible.resultUncertain = true;
+  std::latch callerGone(1), lateReceipt(1);
+  std::thread transport([&, sender = std::move(*sender)]() mutable {
+    auto source = std::move(sender).activate();
+    auto outcomes = std::make_shared<NativeInvocationOutcomes>();
+    auto lifetime = std::make_shared<NativeExecutionLifetime>();
+    std::weak_ptr<NativeExecutionLifetime> weakLifetime = lifetime;
+    auto operation = std::make_unique<NativeExecutionState>("call", 9, outcomes, true,
+        std::move(lifetime), [] {}, [source](const NativeOpenSnapshot& report) { source->outcomes(report); });
+    auto observe = operation->outcomeReporter();
+    outcomes->openCount = 1;
+    observe(); // queued, not yet submitted
+    source->submitted();
+    outcomes->opens[0] = {Outcome::PENDING_RECEIPT, Refusal::UNSPECIFIED, 1, 11, 21, 31, 4096, 43};
+    observe();
+    outcomes->opens[0].outcome = Outcome::REFUSED;
+    outcomes->opens[0].refusal = Refusal::FENCED;
+    observe();
+    outcomes->openCount = 2;
+    outcomes->opens[1] = {Outcome::PENDING_RECEIPT, Refusal::UNSPECIFIED, 2, 12, 22, 32, 8192, 44};
+    observe();
+    // The caller timed out. The independent receipt observer must retain its
+    // own storage/publisher, but must not retain the caller's lifetime state.
+    operation.reset(); source.reset();
+    KJ_REQUIRE(weakLifetime.expired());
+    callerGone.count_down(); lateReceipt.wait();
+    outcomes->opens[1].outcome = Outcome::PREPARED;
+    observe();
+  });
+  callerGone.wait();
+  auto first = reports.take();
+  KJ_REQUIRE(first.has_value() && first->id == id && !first->terminal);
+  KJ_REQUIRE(first->report.submitted && !first->report.admitted && first->report.hasOutcomes);
+  KJ_REQUIRE(first->report.outcomes.openCount == 2 &&
+      first->report.outcomes.opens[0].outcome == Outcome::REFUSED &&
+      first->report.outcomes.opens[1].outcome == Outcome::PENDING_RECEIPT);
+  static_cast<NativeOpenSnapshot&>(visible) = first->report.outcomes;
+  KJ_REQUIRE(visible.httpStatus == 504 && visible.resultUncertain);
+  KJ_REQUIRE(reports.size() == 1 && !reports.reserve(8, 81, 9).has_value());
+  lateReceipt.count_down(); transport.join();
+  auto final = reports.take();
+  KJ_REQUIRE(final.has_value() && final->id == id && final->terminal && final->revision > first->revision);
+  KJ_REQUIRE(final->report.submitted && !final->report.admitted && final->report.hasOutcomes);
+  static_cast<NativeOpenSnapshot&>(visible) = final->report.outcomes;
+  KJ_REQUIRE(visible.openCount == 2 && visible.opens[0].outcome == Outcome::REFUSED &&
+      visible.opens[0].refusal == Refusal::FENCED && visible.opens[0].sequence == 31 &&
+      visible.opens[0].nodeOwner == 43 && visible.opens[0].owner == 1);
+  KJ_REQUIRE(visible.opens[1].outcome == Outcome::PREPARED && visible.opens[1].session == 22 &&
+      visible.opens[1].sequence == 32 && visible.opens[1].reservedOpenBytes == 8192 &&
+      visible.opens[1].nodeOwner == 44 && visible.opens[1].owner == 2);
+  KJ_REQUIRE(visible.httpStatus == 504 && visible.resultUncertain,
+      "a late native receipt must not rewrite the response already returned to the client");
+  KJ_REQUIRE(reports.size() == 0 && !reports.take().has_value());
+  KJ_REQUIRE(memory->snapshot()[static_cast<size_t>(NativeExecutionBytes::ATTEMPT)] == 0);
+}
+
+void nativeSessionIdleBudget() {
+  auto budget = std::make_shared<NativeSessionIdleBudget>(2);
+  std::array<NativeSessionIdleState, 4> sessions;
+  std::vector<unsigned> evicted;
+  for (unsigned i = 0; i < sessions.size(); ++i) {
+    sessions[i].acquire();
+    sessions[i].enable(budget, [&, i] { evicted.push_back(i); });
+  }
+  sessions[0].release(); sessions[1].release();
+  sessions[0].acquire(); sessions[0].release();  // 0 is now most recent.
+  sessions[2].release();
+  KJ_REQUIRE(evicted.size() == 1 && evicted[0] == 1 && budget->used() == 2);
+  sessions[0].acquire();  // A retained invocation cannot be evicted.
+  sessions[3].release();
+  KJ_REQUIRE(evicted.size() == 1 && budget->used() == 2);
+  sessions[0].release();
+  KJ_REQUIRE(evicted.size() == 2 && evicted[1] == 2 && budget->used() == 2);
+  for (auto& session: sessions) session.disable();
+  KJ_REQUIRE(budget->used() == 0);
+  NativeSessionIdleState control;
+  for (unsigned i = 0; i < 100; ++i) { control.acquire(); control.release(); }
+  KJ_REQUIRE(control.activeUses() == 0);  // No optional cache: no artificial cap.
+}
+
+void executionHttpReports() {
+  static_assert(std::is_trivially_copyable_v<ExecutionHttpEvents>);
+  constexpr size_t count = 32;
+  auto memory = std::make_shared<NativeExecutionByteBudget>(count * NativeStartReports::RECORD_BYTES);
+  NativeStartReports reports(memory);
+  AdmissionCredits credits;
+  std::vector<AdmissionCredits::Reservation> admissions;
+  std::vector<NativeStartReports::Sender> senders;
+  std::vector<ExecutionReturnId> ids;
+  for (size_t i = 0; i < count; ++i) {
+    auto sender = reports.reserve(i + 1, 80 + i, 9); KJ_REQUIRE(sender.has_value());
+    ids.push_back(sender->identity()); senders.push_back(std::move(*sender));
+    admissions.push_back(credits.reserve(true));
+  }
+  const auto full = memory->snapshot();
+  KJ_REQUIRE(!reports.reserve(99, 1, 9).has_value());
+  std::latch published(4), release(1);
+  std::vector<std::thread> owners;
+  for (size_t owner = 0; owner < 4; ++owner) owners.emplace_back([&, owner] {
+    std::vector<std::shared_ptr<NativeStartReports::Source>> keep;
+    for (size_t i = owner; i < count; i += 4) {
+      auto source = std::move(senders[i]).activate();
+      if (i % 4 == 0) {
+        source->httpResponseStarted(); source->httpRequestFinished(); source->httpOutcome(200, "");
+      } else if (i % 4 == 1) {
+        source->httpRequestFinished(); source->httpResponseStarted(); source->httpOutcome(503, "RESULT_UNCERTAIN");
+      } else if (i % 4 == 2) {
+        source->httpRequestFinished(); // Client cancelled before response.
+      } // Fourth case: preparation/Open dropped without HTTP ever starting.
+      if (i % 4 < 3) KJ_REQUIRE(!source->httpRequestFinished());
+      if (i % 4 < 2) {
+        KJ_REQUIRE(!source->httpResponseStarted());
+        KJ_REQUIRE(!source->httpOutcome(500, "LATER_FAILURE")); // First outcome wins.
+      }
+      keep.push_back(std::move(source));
+    }
+    published.count_down(); release.wait();
+  });
+  auto join = kj::defer([&] { release.count_down(); for (auto& owner: owners) owner.join(); });
+  published.wait();
+  KJ_REQUIRE(credits.total() == count && memory->snapshot() == full);
+  std::array<ExecutionHttpEvents, count> consumed;
+  std::array<unsigned, count> finishes{}, outcomes{};
+  std::array<std::optional<bool>, count> decisions;
+  const auto control = std::this_thread::get_id();
+  auto consume = [&] {
+    while (auto update = reports.take()) {
+      const auto i = update->id.invocationSequence - 1;
+      KJ_REQUIRE(update->id == ids[i]);
+      ExecutionHttpCallbacks callbacks{
+        [&, i] {
+          KJ_REQUIRE(std::this_thread::get_id() == control);
+          if (!decisions[i]) decisions[i] = true;
+        },
+        [&, i] {
+          KJ_REQUIRE(std::this_thread::get_id() == control);
+          if (!decisions[i]) decisions[i] = false;
+          ++finishes[i]; admissions[i].release();
+        },
+        [&, i](uint status, kj::StringPtr code) {
+          KJ_REQUIRE(std::this_thread::get_id() == control);
+          ++outcomes[i];
+          KJ_REQUIRE(status == (i % 4 == 0 ? 200 : 503));
+          KJ_REQUIRE(code == (i % 4 == 0 ? "" : "RESULT_UNCERTAIN"));
+        }
+      };
+      update->report.httpEvents.apply(consumed[i], callbacks);
+      consumed[i] = update->report.httpEvents;
+      // A CONTROL owner dropping its final retained slot also returns admission
+      // when preparation/Open was abandoned before any HTTP request existed.
+      if (update->terminal && !consumed[i].requestFinished) callbacks.requestFinished();
+    }
+  };
+  consume();
+  KJ_REQUIRE(credits.total() == count / 4 && credits.activeTotal() == count / 4);
+  KJ_REQUIRE(memory->snapshot() == full, "HTTP finish must not return source/report capacity");
+  release.count_down(); for (auto& owner: owners) owner.join(); join.cancel();
+  consume();
+  KJ_REQUIRE(credits.total() == 0 && credits.activeTotal() == 0 && reports.size() == 0);
+  for (size_t i = 0; i < count; ++i) {
+    KJ_REQUIRE(finishes[i] == 1 && decisions[i].value() == (i % 4 == 0));
+    KJ_REQUIRE(outcomes[i] == (i % 4 < 2 ? 1 : 0));
+  }
+  KJ_REQUIRE(memory->snapshot()[static_cast<size_t>(NativeExecutionBytes::ATTEMPT)] == 0);
+  ExecutionHttpEvents invalid;
+  auto oversized = std::string(ExecutionHttpEvents::CODE_BYTES, 'x');
+  KJ_REQUIRE(kj::runCatchingExceptions([&] { invalid.report(503, oversized.c_str()); }) != kj::none);
+  KJ_REQUIRE(invalid.status == 0 && invalid.codeSize == 0);
+}
+
+void requestReleaseReports() {
+  kj::EventLoop loop;
+  kj::WaitScope waitScope(loop);
+  const auto origin = kj::origin<kj::TimePoint>();
+  constexpr int64_t at = 1'500'000'123;
+  kj::TimerImpl clock(origin);
+  auto memory = std::make_shared<NativeExecutionByteBudget>(4 * NativeStartReports::RECORD_BYTES);
+  NativeStartReports reports(memory);
+  std::vector<NativeStartReports::Sender> senders;
+  std::vector<ExecutionReturnId> ids;
+  std::array<std::unique_ptr<RequestLease>, 4> leases;
+  std::vector<kj::Promise<void>> interrupted;
+  for (size_t i = 0; i < 4; ++i) {
+    auto sender = reports.reserve(i + 1, i + 20, 8);
+    KJ_REQUIRE(sender.has_value()); ids.push_back(sender->identity());
+    senders.push_back(std::move(*sender));
+    leases[i] = std::make_unique<RequestLease>(clock);
+    interrupted.push_back(leases[i]->whenPendingCallInterrupted());
+  }
+  const auto full = memory->snapshot();
+  KJ_REQUIRE(!reports.reserve(5, 25, 8).has_value());
+  std::latch published(4), finish(1);
+  std::vector<std::thread> owners;
+  for (size_t i = 0; i < 4; ++i) owners.emplace_back([&, i, sender = std::move(senders[i])]() mutable {
+    auto source = std::move(sender).activate();
+    // Equal timestamps deliberately cannot be used to reconstruct producer
+    // order. One call is canceled before submission; a normal completion's
+    // later scope release must not masquerade as abandonment.
+    if (i != 2) source->submitted();
+    if (i == 0 || i == 3) { KJ_REQUIRE(source->responseEnded(at)); }
+    if (i != 3) { KJ_REQUIRE(source->requestReleased(at)); }
+    if (i == 1) { KJ_REQUIRE(source->responseEnded(at)); }
+    if (i != 3) { KJ_REQUIRE(!source->requestReleased(at + 60'000'000'000)); }
+    published.count_down(); finish.wait();
+  });
+  published.wait();
+  KJ_REQUIRE(memory->snapshot() == full);
+  clock.advanceTo(origin + 20 * kj::SECONDS);
+  std::array<RequestLeaseEvents, 4> consumed;
+  size_t count = 0;
+  while (auto update = reports.take()) {
+    const auto i = update->id.invocationSequence - 1;
+    KJ_REQUIRE(update->id == ids[i] && !update->terminal);
+    const auto& events = update->report.leaseEvents;
+    KJ_REQUIRE(events.requestReleased == (i != 3) && events.responseEnded == (i != 2));
+    KJ_REQUIRE(events.releaseBeforeResponse == (i == 1 || i == 2));
+    events.apply(*leases[i], consumed[i]);
+    consumed[i] = events;
+    KJ_REQUIRE(leases[i]->wasAbandoned() == (i == 1 || i == 2));
+    KJ_REQUIRE(interrupted[i].poll(waitScope) == (i == 1 || i == 2));
+    KJ_REQUIRE(!leases[i]->whenPendingCallInterrupted().poll(waitScope),
+        "background work begun during drain keeps the existing deadline");
+    KJ_REQUIRE(std::abs(leases[i]->remainingMs() - 11'500.000123) < 0.000001);
+    ++count;
+  }
+  KJ_REQUIRE(count == 4 && memory->snapshot() == full);
+  clock.advanceTo(origin + at * kj::NANOSECONDS + REQUEST_DRAIN_LIMIT);
+  for (auto& lease: leases) KJ_REQUIRE(lease->whenClosed().poll(waitScope));
+  clock.advanceTo(origin + 90 * kj::SECONDS);
+  finish.count_down();
+  for (auto& owner: owners) owner.join();
+  count = 0;
+  while (auto update = reports.take()) {
+    const auto i = update->id.invocationSequence - 1;
+    KJ_REQUIRE(update->terminal && update->id == ids[i]);
+    const auto& events = update->report.leaseEvents;
+    events.apply(*leases[i], consumed[i]);
+    KJ_REQUIRE(leases[i]->isClosed());
+    RequestLease delayed(clock);
+    events.apply(delayed, {});
+    KJ_REQUIRE(delayed.isClosed() && delayed.wasAbandoned() == (i == 1 || i == 2));
+    ++count;
+  }
+  KJ_REQUIRE(count == 4 && reports.size() == 0);
+  KJ_REQUIRE(memory->snapshot()[static_cast<size_t>(NativeExecutionBytes::ATTEMPT)] == 0);
+}
+
+void responseEndReports() {
+  kj::EventLoop loop;
+  kj::WaitScope waitScope(loop);
+  const auto origin = kj::origin<kj::TimePoint>();
+  kj::TimerImpl clock(origin);
+  constexpr int64_t observed = 1'500'000'123;
+  auto memory = std::make_shared<NativeExecutionByteBudget>(4 * NativeStartReports::RECORD_BYTES);
+  NativeStartReports reports(memory);
+  std::vector<NativeStartReports::Sender> senders;
+  std::vector<ExecutionReturnId> ids;
+  for (size_t i = 0; i < 4; ++i) {
+    auto sender = reports.reserve(i + 1, i + 10, 7);
+    KJ_REQUIRE(sender.has_value()); ids.push_back(sender->identity());
+    senders.push_back(std::move(*sender));
+  }
+  const auto full = memory->snapshot();
+  KJ_REQUIRE(!reports.reserve(5, 15, 7).has_value());
+  std::latch published(4), finish(1);
+  std::vector<std::thread> owners;
+  for (auto& sender: senders) owners.emplace_back([&, sender = std::move(sender)]() mutable {
+    auto source = std::move(sender).activate();
+    source->submitted(); source->admitted();
+    KJ_REQUIRE(source->responseEnded(observed));
+    KJ_REQUIRE(!source->responseEnded(observed + 60'000'000'000),
+        "a duplicate response end cannot move the original timestamp");
+    published.count_down(); finish.wait();
+  });
+  // A paused CONTROL must not prevent the producer from publishing at full
+  // budget. No KJ object, lease, timer, or callback crosses to these producers.
+  published.wait();
+  KJ_REQUIRE(memory->snapshot() == full);
+  RequestLease live(clock), expired(clock), fixed(clock), abandoned(clock);
+  fixed.startFixed(15 * kj::MINUTES);
+  abandoned.abandon(5 * kj::SECONDS);
+  auto waiting = live.whenPendingCallInterrupted();
+  auto closing = live.whenClosing();
+  clock.advanceTo(origin + 20 * kj::SECONDS);
+  std::array<RequestLease*, 4> leases{&live, &expired, &fixed, &abandoned};
+  std::set<uint64_t> seen;
+  while (auto update = reports.take()) {
+    const auto i = update->id.invocationSequence - 1;
+    KJ_REQUIRE(update->id == ids[i] && !update->terminal && seen.insert(i).second);
+    KJ_REQUIRE(update->report.leaseEvents.responseEnded && update->report.leaseEvents.responseEndedAtNanos == observed);
+    KJ_REQUIRE(update->report.submitted && update->report.admitted);
+    if (i != 1) leases[i]->beginDrainAt(origin + update->report.leaseEvents.responseEndedAtNanos * kj::NANOSECONDS);
+  }
+  KJ_REQUIRE(seen.size() == 4 && closing.poll(waitScope) && !waiting.poll(waitScope));
+  KJ_REQUIRE(std::abs(live.remainingMs() - 11'500.000123) < 0.000001);
+  KJ_REQUIRE(fixed.remainingMs() == 880'000 && abandoned.isClosed() && abandoned.wasAbandoned());
+  clock.advanceTo(origin + observed * kj::NANOSECONDS + REQUEST_DRAIN_LIMIT);
+  KJ_REQUIRE(live.whenClosed().poll(waitScope) && waiting.poll(waitScope));
+  // Terminal delivery may be delayed even longer than the entire drain limit.
+  clock.advanceTo(origin + 90 * kj::SECONDS);
+  finish.count_down();
+  for (auto& owner: owners) owner.join();
+  seen.clear();
+  while (auto update = reports.take()) {
+    const auto i = update->id.invocationSequence - 1;
+    KJ_REQUIRE(update->terminal && update->id == ids[i] && seen.insert(i).second);
+    KJ_REQUIRE(update->report.leaseEvents.responseEndedAtNanos == observed);
+    leases[i]->beginDrainAt(origin + update->report.leaseEvents.responseEndedAtNanos * kj::NANOSECONDS);
+  }
+  KJ_REQUIRE(seen.size() == 4 && reports.size() == 0);
+  KJ_REQUIRE(live.isClosed() && expired.isClosed() && abandoned.isClosed());
+  KJ_REQUIRE(expired.whenClosing().poll(waitScope) && expired.whenPendingCallInterrupted().poll(waitScope));
+  KJ_REQUIRE(fixed.remainingMs() == 810'000, "response reporting must not replace a fixed alarm deadline");
+  KJ_REQUIRE(memory->snapshot()[static_cast<size_t>(NativeExecutionBytes::ATTEMPT)] == 0);
+}
+
+void nativeRefusalReports() {
+  constexpr char memoryReason[] = "ordinary admission resource unavailable: memory";
+  const std::array<std::string, 8> reasons = {
+    memoryReason, "ordinary admission resource unavailable: descriptors",
+    "copy-lease-timeout", "request ended before native execution submission",
+    "shared execution generation is retiring", "node native open memory", "",
+    std::string(NativeStartReport::REFUSAL_TEXT_BYTES - 1, 'x')
+  };
+  constexpr size_t count = 32;
+  auto memory = std::make_shared<NativeExecutionByteBudget>(NativeStartReports::RECORD_BYTES * count);
+  NativeStartReports reports(memory);
+  std::vector<NativeStartReports::Sender> senders;
+  std::vector<ExecutionReturnId> ids;
+  for (size_t i = 0; i < count; ++i) {
+    auto sender = reports.reserve(i + 1, 100 + i, 9);
+    KJ_REQUIRE(sender.has_value()); ids.push_back(sender->identity());
+    senders.push_back(std::move(*sender));
+  }
+  KJ_REQUIRE(!reports.reserve(90, 90, 9).has_value());
+  const auto full = memory->snapshot();
+  std::latch published(4), release(1);
+  std::vector<std::thread> owners;
+  for (size_t loop = 0; loop < 4; ++loop) owners.emplace_back([&, loop] {
+    std::vector<std::shared_ptr<NativeStartReports::Source>> sources;
+    for (size_t i = loop; i < count; i += 4) {
+      auto source = std::move(senders[i]).activate();
+      // Exercise a refusal before sending and a confirmed rejection after Open.
+      if (i % 2) source->submitted();
+      std::string message = reasons[i % reasons.size()];
+      auto reason = i % 3 == 0 ? PreExecutionRefusal::CAPACITY
+          : i % 3 == 1 ? PreExecutionRefusal::UNAVAILABLE : PreExecutionRefusal::LEASE_EXPIRED;
+      KJ_REQUIRE(source->refused(reason, message.c_str()));
+      KJ_REQUIRE(!source->refused(reason, message.c_str()));
+      message.assign(message.size(), '?'); // No borrowed exception/message storage.
+      sources.push_back(std::move(source));
+    }
+    published.count_down(); release.wait();
+  });
+  published.wait();
+  KJ_REQUIRE(memory->snapshot() == full && reports.size() == count);
+  std::set<uint64_t> seen;
+  while (auto update = reports.take()) {
+    const auto i = update->id.invocationSequence - 1;
+    KJ_REQUIRE(update->id == ids[i] && !update->terminal && seen.insert(update->id.ticket).second);
+    KJ_REQUIRE(update->report.submitted == bool(i % 2) && !update->report.admitted);
+    KJ_REQUIRE(update->report.refusalMessage() == reasons[i % reasons.size()].c_str());
+    KJ_REQUIRE(update->report.refusalText[update->report.refusalSize] == 0);
+    KJ_REQUIRE(update->report.refusal == (i % 3 == 0 ? PreExecutionRefusal::CAPACITY
+        : i % 3 == 1 ? PreExecutionRefusal::UNAVAILABLE : PreExecutionRefusal::LEASE_EXPIRED));
+  }
+  KJ_REQUIRE(seen.size() == count && memory->snapshot() == full);
+  release.count_down();
+  for (auto& owner: owners) owner.join();
+  seen.clear();
+  while (auto update = reports.take()) {
+    const auto i = update->id.invocationSequence - 1;
+    KJ_REQUIRE(update->terminal && update->id == ids[i] && seen.insert(update->id.ticket).second);
+    KJ_REQUIRE(update->report.refusalMessage() == reasons[i % reasons.size()].c_str());
+  }
+  KJ_REQUIRE(seen.size() == count && reports.size() == 0);
+  KJ_REQUIRE(memory->snapshot()[static_cast<size_t>(NativeExecutionBytes::ATTEMPT)] == 0);
+
+  auto sender = reports.reserve(1, 101, 10);
+  KJ_REQUIRE(sender.has_value() && sender->identity() != ids[0]);
+  auto source = std::move(*sender).activate();
+  const auto oversized = std::string(NativeStartReport::REFUSAL_TEXT_BYTES, 'x');
+  KJ_REQUIRE(kj::runCatchingExceptions([&] {
+    source->refused(PreExecutionRefusal::CAPACITY, oversized.c_str());
+  }) != kj::none);
+  KJ_REQUIRE(!reports.take().has_value(), "an oversized local reason must not publish truncated text");
+  KJ_REQUIRE(source->refused(PreExecutionRefusal::CAPACITY, memoryReason));
+  KJ_REQUIRE(kj::runCatchingExceptions([&] { source->refused(PreExecutionRefusal::UNAVAILABLE, "changed"); }) != kj::none);
+  source.reset();
+  auto final = reports.take();
+  KJ_REQUIRE(final.has_value() && final->terminal && !final->report.submitted && !final->report.admitted);
+  KJ_REQUIRE(final->report.refusalMessage() == memoryReason);
+  KJ_REQUIRE(memory->snapshot()[static_cast<size_t>(NativeExecutionBytes::ATTEMPT)] == 0);
+}
+
+void nativeStartReports() {
+  constexpr size_t count = 4;
+  auto memory = std::make_shared<NativeExecutionByteBudget>(NativeStartReports::RECORD_BYTES * count);
+  NativeStartReports reports(memory);
+  std::vector<ExecutionGrant> grants;
+  std::vector<ExecutionReturnId> ids;
+  for (size_t i = 0; i < count; ++i) {
+    auto sender = reports.reserve(i + 1, 80 + i, 9);
+    KJ_REQUIRE(sender.has_value()); ids.push_back(sender->identity());
+    ExecutionGrant grant("call", i + 1, 80 + i, "process", 9, "hash", "{}", false);
+    grant.nativeStart = std::move(sender);
+    grants.push_back(std::move(grant));
+  }
+  KJ_REQUIRE(!reports.reserve(99, 1, 9).has_value());
+  const auto full = memory->snapshot();
+  std::latch submitted(count), admit(1), admitted(count), finish(1);
+  std::vector<std::thread> owners;
+  for (auto& grant: grants) owners.emplace_back([&, grant = std::move(grant)]() mutable {
+    auto source = std::move(*grant.nativeStart).activate();
+    KJ_REQUIRE(source->submitted() && !source->submitted());
+    submitted.count_down(); admit.wait();
+    auto receiptCallback = source;
+    KJ_REQUIRE(receiptCallback->admitted() && !receiptCallback->admitted());
+    source.reset(); // Another callback still owns the right to report.
+    admitted.count_down(); finish.wait();
+  });
+  submitted.wait();
+  std::set<uint64_t> seen;
+  while (auto update = reports.take()) {
+    KJ_REQUIRE(update->report.submitted && !update->report.admitted && !update->terminal);
+    KJ_REQUIRE(update->revision == 1 && update->id == ids.at(update->id.invocationSequence - 1));
+    seen.insert(update->id.ticket);
+  }
+  KJ_REQUIRE(seen.size() == count && reports.size() == count && memory->snapshot() == full);
+  admit.count_down(); admitted.wait(); seen.clear();
+  while (auto update = reports.take()) {
+    KJ_REQUIRE(update->report.submitted && update->report.admitted && !update->terminal);
+    KJ_REQUIRE(update->revision == 2 && update->id == ids.at(update->id.invocationSequence - 1));
+    seen.insert(update->id.ticket);
+  }
+  KJ_REQUIRE(seen.size() == count && reports.size() == count && memory->snapshot() == full);
+  finish.count_down();
+  for (auto& owner: owners) owner.join();
+  seen.clear();
+  while (auto update = reports.take()) {
+    KJ_REQUIRE(update->report.submitted && update->report.admitted && update->terminal && update->revision == 3);
+    seen.insert(update->id.ticket);
+  }
+  KJ_REQUIRE(seen.size() == count && reports.size() == 0 && memory->snapshot()[static_cast<size_t>(NativeExecutionBytes::ATTEMPT)] == 0);
+
+  // An unactivated or overwritten grant must release its exact record without
+  // inventing a submission. A slow consumer can still see all phases at once.
+  auto abandoned = reports.reserve(100, 91, 10);
+  auto replacement = reports.reserve(101, 92, 11);
+  const auto oldId = abandoned->identity(), newId = replacement->identity();
+  *abandoned = std::move(*replacement);
+  auto terminal = reports.take();
+  KJ_REQUIRE(terminal.has_value() && terminal->id == oldId && terminal->terminal &&
+      !terminal->report.submitted && !terminal->report.admitted);
+  {
+    auto source = std::move(*abandoned).activate();
+    source->submitted(); source->admitted();
+  }
+  terminal = reports.take();
+  KJ_REQUIRE(terminal.has_value() && terminal->id == newId && terminal->terminal &&
+      terminal->report.submitted && terminal->report.admitted && terminal->revision == 3);
+  KJ_REQUIRE(reports.size() == 0 && memory->snapshot()[static_cast<size_t>(NativeExecutionBytes::ATTEMPT)] == 0);
+  KJ_REQUIRE(!reports.reserve(102, 93, 11, UINT64_MAX).has_value());
+
+  // Shutdown may destroy CONTROL before the transport drops its last source.
+  std::optional<NativeStartReports::Sender> survivor;
+  {
+    NativeStartReports gone(memory);
+    survivor = gone.reserve(103, 94, 12);
+    KJ_REQUIRE(survivor.has_value());
+  }
+  KJ_REQUIRE(memory->snapshot()[static_cast<size_t>(NativeExecutionBytes::ATTEMPT)] == NativeStartReports::RECORD_BYTES);
+  std::thread late([sender = std::move(*survivor)]() mutable {
+    auto source = std::move(sender).activate();
+    source->submitted(); source->admitted();
+  });
+  late.join();
+  KJ_REQUIRE(memory->snapshot()[static_cast<size_t>(NativeExecutionBytes::ATTEMPT)] == 0);
+}
+
+void executionProgressSnapshots() {
+  struct Report { uint64_t phases = 0; double responseEndedAt = 0; };
+  using Queue = ExecutionProgress<Report>;
+  constexpr size_t count = 32;
+  auto memory = std::make_shared<NativeExecutionByteBudget>(Queue::RECORD_BYTES * count);
+  Queue queue(memory);
+  std::vector<ExecutionReturnId> ids;
+  for (size_t i = 0; i < count; ++i) {
+    auto id = queue.reserve(i + 1, 81, 9);
+    KJ_REQUIRE(id.has_value()); ids.push_back(*id);
+  }
+  KJ_REQUIRE(!queue.reserve(99, 81, 9).has_value());
+  const auto full = memory->snapshot();
+  std::latch start(4);
+  std::vector<std::thread> producers;
+  for (size_t loop = 0; loop < 4; ++loop) producers.emplace_back([&, loop] {
+    start.arrive_and_wait();
+    for (size_t i = loop; i < count; i += 4) {
+      for (uint64_t phase = 1; phase <= 16; ++phase) {
+        KJ_REQUIRE(queue.publish(ids[i], phase, {(1ull << phase) - 1, 1000.5}));
+        KJ_REQUIRE(!queue.publish(ids[i], phase, {0, 0}));
+      }
+    }
+  });
+  // Full byte budget and paused consumer: every producer must still finish.
+  for (auto& producer: producers) producer.join();
+  KJ_REQUIRE(queue.size() == count && memory->snapshot() == full);
+  std::set<uint64_t> consumed;
+  while (auto update = queue.take()) {
+    KJ_REQUIRE(consumed.insert(update->id.ticket).second);
+    KJ_REQUIRE(update->revision == 16 && update->report.phases == 65535 &&
+        update->report.responseEndedAt == 1000.5 && !update->terminal);
+  }
+  KJ_REQUIRE(consumed.size() == count && queue.size() == count && memory->snapshot() == full);
+  KJ_REQUIRE(!queue.reserve(99, 81, 9).has_value() && !queue.withdraw(ids[0]));
+
+  // Consume while four producers advance independently. Each operation's
+  // observed revisions increase; coalescing never resets an earlier phase or
+  // moves the actual response-end timestamp to the delayed consumer's clock.
+  producers.clear();
+  for (size_t loop = 0; loop < 4; ++loop) producers.emplace_back([&, loop] {
+    for (uint64_t phase = 17; phase <= 32; ++phase) {
+      for (size_t i = loop; i < count; i += 4)
+        KJ_REQUIRE(queue.publish(ids[i], phase, {(1ull << phase) - 1, 1000.5}, phase == 32));
+      std::this_thread::yield();
+    }
+  });
+  std::vector<uint64_t> last(count, 16);
+  consumed.clear();
+  while (consumed.size() != count) {
+    auto update = queue.take();
+    if (!update) { std::this_thread::yield(); continue; }
+    const auto i = update->id.invocationSequence - 1;
+    KJ_REQUIRE(update->id == ids[i] && update->revision > last[i]);
+    last[i] = update->revision;
+    KJ_REQUIRE(update->report.phases == (1ull << update->revision) - 1 &&
+        update->report.responseEndedAt == 1000.5);
+    if (update->terminal) {
+      KJ_REQUIRE(update->revision == 32 && consumed.insert(update->id.ticket).second);
+      KJ_REQUIRE(!queue.publish(update->id, 33, {}, true));
+    }
+  }
+  for (auto& producer: producers) producer.join();
+  KJ_REQUIRE(queue.size() == 0 && !queue.take().has_value());
+  KJ_REQUIRE(memory->snapshot()[static_cast<size_t>(NativeExecutionBytes::ATTEMPT)] == 0);
+
+  auto next = queue.reserve(1, 82, 10);
+  KJ_REQUIRE(next.has_value() && next->ticket != ids[0].ticket);
+  auto wrong = *next; --wrong.leaseGeneration;
+  KJ_REQUIRE(!queue.publish(wrong, 1, {}) && !queue.withdraw(wrong));
+  wrong = *next; --wrong.processGeneration;
+  KJ_REQUIRE(!queue.publish(wrong, 1, {}));
+  wrong = *next; ++wrong.invocationSequence;
+  KJ_REQUIRE(!queue.publish(wrong, 1, {}));
+  KJ_REQUIRE(!queue.publish(ids[0], 100, {}) && !queue.publish(*next, 0, {}));
+  KJ_REQUIRE(queue.publish(*next, 1, {1, 9}, true));
+  KJ_REQUIRE(!queue.publish(*next, 2, {3, 10}) && !queue.withdraw(*next));
+  auto terminal = queue.take();
+  KJ_REQUIRE(terminal.has_value() && terminal->terminal && terminal->report.phases == 1);
+  auto unused = queue.reserve(2, 82, 10, 64);
+  KJ_REQUIRE(unused.has_value() && queue.withdraw(*unused));
+  KJ_REQUIRE(!queue.reserve(3, 82, 10, UINT64_MAX).has_value());
+  KJ_REQUIRE(memory->snapshot()[static_cast<size_t>(NativeExecutionBytes::ATTEMPT)] == 0);
+}
+
+void executionCompletionReservations() {
+  struct Report {
+    enum Kind { FINISHED, CLIENT_GONE, RETIRED, DRAINED } kind = FINISHED;
+    uint32_t status = 0;
+  };
+  using Queue = ExecutionCompletions<Report>;
+  constexpr size_t count = 64;
+  auto memory = std::make_shared<NativeExecutionByteBudget>(Queue::RECORD_BYTES * count);
+  Queue queue(memory);
+  AdmissionCredits admission;
+  std::map<uint64_t, AdmissionCredits::Reservation> credits;
+  std::vector<ExecutionReturnId> ids;
+  for (size_t i = 0; i < count; ++i) {
+    auto id = queue.reserve(i + 1, 81, 9);
+    KJ_REQUIRE(id.has_value());
+    ids.push_back(*id);
+    credits.emplace(id->ticket, admission.reserve(true));
+  }
+  KJ_REQUIRE(!queue.reserve(100, 81, 9).has_value());
+  KJ_REQUIRE(!queue.take().has_value() && queue.size() == count);
+  const auto full = memory->snapshot();
+  KJ_REQUIRE(full[static_cast<size_t>(NativeExecutionBytes::ATTEMPT)] == memory->limit);
+  std::latch start(4);
+  std::vector<std::thread> loops;
+  for (size_t loop = 0; loop < 4; ++loop) loops.emplace_back([&, loop] {
+    start.arrive_and_wait();
+    for (size_t i = loop; i < count; i += 4) {
+      const Report report{static_cast<Report::Kind>(i % 4), i % 4 == 0 ? 200u : 0u};
+      KJ_REQUIRE(queue.publish(ids[i], report));
+      KJ_REQUIRE(!queue.publish(ids[i], {Report::FINISHED, 599}));
+    }
+  });
+  // Do not pump the control consumer until every producer has finished. A full
+  // mailbox cannot park a producer waiting for the consumer to make room.
+  for (auto& loop : loops) loop.join();
+  KJ_REQUIRE(memory->snapshot() == full && queue.size() == count);
+  KJ_REQUIRE(admission.total() == count && admission.activeTotal() == count);
+  std::set<uint64_t> settled;
+  while (auto completion = queue.take()) {
+    const auto& id = completion->id;
+    KJ_REQUIRE(id.leaseGeneration == 81 && id.processGeneration == 9);
+    KJ_REQUIRE(settled.insert(id.ticket).second);
+    const auto index = id.invocationSequence - 1;
+    KJ_REQUIRE(completion->report.kind == static_cast<Report::Kind>(index % 4));
+    KJ_REQUIRE(completion->report.status == (index % 4 == 0 ? 200u : 0u));
+    credits.at(id.ticket).release();
+    credits.at(id.ticket).release();
+    KJ_REQUIRE(!queue.publish(id, {Report::CLIENT_GONE, 0}));
+    KJ_REQUIRE(admission.activeTotal() == count - settled.size());
+  }
+  KJ_REQUIRE(settled.size() == count && queue.size() == 0);
+  KJ_REQUIRE(admission.total() == 0 && admission.activeTotal() == 0);
+  KJ_REQUIRE(memory->snapshot()[static_cast<size_t>(NativeExecutionBytes::ATTEMPT)] == 0);
+
+  // Reusing a logical invocation after a generation change must not allow its
+  // delayed completion, nor a forged/mismatched generation, to settle it.
+  auto next = queue.reserve(ids[0].invocationSequence, 82, 10);
+  KJ_REQUIRE(next.has_value() && next->ticket != ids[0].ticket);
+  KJ_REQUIRE(!queue.publish(ids[0], {Report::FINISHED, 200}));
+  auto stale = *next; stale.leaseGeneration = 81;
+  KJ_REQUIRE(!queue.publish(stale, {Report::FINISHED, 200}));
+  stale = *next; stale.processGeneration = 9;
+  KJ_REQUIRE(!queue.publish(stale, {Report::FINISHED, 200}));
+  stale = *next; ++stale.invocationSequence;
+  KJ_REQUIRE(!queue.publish(stale, {Report::FINISHED, 200}));
+  KJ_REQUIRE(!queue.take().has_value() && queue.size() == 1);
+  std::atomic<unsigned> accepted{0};
+  std::latch race(4); loops.clear();
+  for (int i = 0; i < 4; ++i) loops.emplace_back([&, i] {
+    race.arrive_and_wait();
+    if (queue.publish(*next, {static_cast<Report::Kind>(i), 0})) ++accepted;
+  });
+  for (auto& loop : loops) loop.join();
+  KJ_REQUIRE(accepted.load() == 1);
+  KJ_REQUIRE(!queue.withdraw(*next), "a published completion must survive a withdrawal");
+  auto result = queue.take();
+  KJ_REQUIRE(result.has_value() && result->id == *next);
+  KJ_REQUIRE(!queue.take().has_value() && queue.size() == 0);
+  KJ_REQUIRE(memory->snapshot()[static_cast<size_t>(NativeExecutionBytes::ATTEMPT)] == 0);
+  auto unissued = queue.reserve(77, 82, 10, 64);
+  KJ_REQUIRE(unissued.has_value());
+  auto wrong = *unissued; ++wrong.leaseGeneration;
+  KJ_REQUIRE(!queue.withdraw(wrong) && queue.withdraw(*unissued));
+  KJ_REQUIRE(queue.size() == 0 && !queue.publish(*unissued, {}));
+  KJ_REQUIRE(memory->snapshot()[static_cast<size_t>(NativeExecutionBytes::ATTEMPT)] == 0);
+  KJ_REQUIRE(!queue.reserve(78, 82, 10, UINT64_MAX));
+
+}
+
+void executionBudgetReturnLifecycle() {
+  static_assert(!std::is_copy_constructible_v<ExecutionBudgetReturns::Token>);
+  static_assert(std::is_nothrow_move_constructible_v<ExecutionBudgetReturns::Token>);
+  constexpr size_t count = 32;
+  const std::string name = "returned-invocation";
+  const auto charge = ExecutionBudgetReturns::RECORD_BYTES + name.size() + 3;
+  auto memory = std::make_shared<NativeExecutionByteBudget>(charge * count);
+  ExecutionBudgetReturns returns(memory);
+  InvocationLeases leases;
+  std::vector<ExecutionGrant> grants;
+  std::vector<InvocationLeaseGeneration> generations;
+  for (size_t i = 0; i < count; ++i) {
+    const auto invocation = name + (i < 10 ? "0" : "") + std::to_string(i);
+    auto generation = leases.add(invocation, InvocationLeaseState{invocation, {4, 2}, 0, 100, nullptr, "ingress"});
+    leases.holdBudget(invocation, generation);
+    generations.push_back(generation);
+    auto token = returns.reserve(invocation, i + 1, static_cast<uint64_t>(generation), 9);
+    KJ_REQUIRE(token.has_value());
+    grants.emplace_back(invocation, i + 1, static_cast<uint64_t>(generation), "process", 9, "hash", "{}", false);
+    grants.back().budgetReturn = std::move(token);
+  }
+  KJ_REQUIRE(!returns.reserve(name + "99", 99, 99, 9));
+  const auto full = memory->snapshot();
+  KJ_REQUIRE(full[static_cast<size_t>(NativeExecutionBytes::ATTEMPT)] == memory->limit);
+  std::vector<std::thread> producers;
+  std::latch start(4);
+  // Destroy complete owned grants on four producer threads while control does
+  // not consume. No callback or lease object accompanies the granted sender.
+  for (size_t lane = 0; lane < 4; ++lane) {
+    std::vector<ExecutionGrant> batch;
+    for (size_t i = lane; i < count; i += 4) batch.push_back(std::move(grants[i]));
+    producers.emplace_back([&start, batch = std::move(batch)]() mutable {
+      start.arrive_and_wait();
+      batch.clear();
+    });
+  }
+  for (auto& producer : producers) producer.join();
+  KJ_REQUIRE(memory->snapshot() == full && returns.size() == count);
+  for (size_t i = 0; i < count; ++i) KJ_REQUIRE(leases.find(name + (i < 10 ? "0" : "") + std::to_string(i))->budgetHeld);
+  // The original lease expires, is replaced, and then its queued old return
+  // arrives. Identity matching must leave the replacement's budget untouched.
+  leases.discard(name + "00", generations[0]);
+  auto replacement = leases.add(name + "00", InvocationLeaseState{name, {4, 2}, 0, 100, nullptr, "ingress"});
+  leases.holdBudget(name + "00", replacement);
+  size_t settled = 0;
+  while (auto returned = returns.take()) {
+    KJ_REQUIRE(returned->id.processGeneration == 9);
+    const auto index = returned->id.invocationSequence - 1;
+    const auto expired = leases.releaseBudget(returned->invocation,
+        InvocationLeaseGeneration(returned->id.leaseGeneration), 200);
+    KJ_REQUIRE(expired == (index != 0));
+    ++settled;
+  }
+  KJ_REQUIRE(settled == count && returns.size() == 0);
+  KJ_REQUIRE(leases.find(name + "00")->budgetHeld && leases.find(name + "00")->generation == replacement);
+  KJ_REQUIRE(memory->snapshot()[static_cast<size_t>(NativeExecutionBytes::ATTEMPT)] == 0);
+
+  // Explicit release plus destruction cannot publish twice. A token also
+  // remains safe if shutdown destroys the control receiver before transport.
+  {
+    auto token = returns.reserve(name, 40, 42, 10);
+    KJ_REQUIRE(token.has_value() && token->release() && !token->release());
+  }
+  KJ_REQUIRE(returns.take().has_value() && !returns.take().has_value());
+  std::optional<ExecutionBudgetReturns::Token> late;
+  {
+    ExecutionBudgetReturns owner(memory);
+    late = owner.reserve(name, 41, 43, 10);
+    KJ_REQUIRE(late.has_value());
+  }
+  late.reset();
+  KJ_REQUIRE(memory->snapshot()[static_cast<size_t>(NativeExecutionBytes::ATTEMPT)] == 0);
+}
+
+void executionDestinationRetirement() {
+  auto memory = std::make_shared<NativeExecutionByteBudget>(64 * 1024);
+  ExecutionBudgetReturns returns(memory);
+  auto original = std::make_shared<ExecutionDestination>("process", 9, "unix:/run/process-9.sock");
+  auto successor = std::make_shared<ExecutionDestination>("process", 10, "unix:/run/process-10.sock");
+  std::weak_ptr<const ExecutionDestination> observed = original;
+  std::latch holding(4), inspect(1);
+  std::vector<std::thread> readers;
+  for (size_t lane = 0; lane < 4; ++lane) {
+    ExecutionGrant grant("invocation-" + std::to_string(lane), lane + 1, lane + 11,
+        "process", 9, "hash", "{}", false);
+    grant.destination = original;
+    grant.budgetReturn = returns.reserve(grant.invocationId, lane + 1, lane + 11, 9);
+    KJ_REQUIRE(grant.destinationMatches() && grant.budgetReturn.has_value());
+    readers.emplace_back([&holding, &inspect, grant = std::move(grant)]() mutable {
+      KJ_REQUIRE(!grant.destination->isRetired());
+      holding.count_down();
+      // Exercise concurrent publication, not merely a read after thread join.
+      while (!grant.destination->isRetired()) std::this_thread::yield();
+      inspect.wait();
+      KJ_REQUIRE(grant.destinationMatches());
+      KJ_REQUIRE(grant.destination->address == "unix:/run/process-9.sock");
+      KJ_REQUIRE(grant.destination->identity == "process:9");
+      // A grant rejected before opening returns its reserved budget once even
+      // when the control process owner is already gone. No control callback.
+      KJ_REQUIRE(grant.budgetReturn->release() && !grant.budgetReturn->release());
+    });
+  }
+  holding.wait();
+  original->retire();
+  original->retire();
+  original.reset();
+  KJ_REQUIRE(!observed.expired() && !successor->isRetired());
+  inspect.count_down();
+  for (auto& reader: readers) reader.join();
+  KJ_REQUIRE(observed.expired() && !successor->isRetired());
+  size_t count = 0;
+  while (auto returned = returns.take()) {
+    KJ_REQUIRE(returned->id.processGeneration == 9);
+    KJ_REQUIRE(returned->id.invocationSequence + 10 == returned->id.leaseGeneration);
+    ++count;
+  }
+  KJ_REQUIRE(count == 4 && returns.size() == 0);
+  KJ_REQUIRE(memory->snapshot()[static_cast<size_t>(NativeExecutionBytes::ATTEMPT)] == 0);
+  ExecutionGrant stale("old", 1, 1, "process", 9, "hash", "{}", false);
+  stale.destination = successor;
+  KJ_REQUIRE(!stale.destinationMatches());
+  stale.destination = std::make_shared<ExecutionDestination>("other", 9, "unix:/run/other.sock");
+  KJ_REQUIRE(!stale.destinationMatches());
+}
+
+void executionGrantHandoff() {
+  using Handoff = ExecutionGrantHandoff;
+  auto memory = std::make_shared<NativeExecutionByteBudget>(16 * 1024 * 1024);
+  NativeStartReports starts(memory);
+  ExecutionBudgetReturns budgets(memory);
+  uint64_t sequence = 0;
+  auto grant = [&] {
+    const auto id = ++sequence;
+    ExecutionGrant value(std::to_string(id), id, 3, "process", 9, "hash", "{}", false);
+    value.nativeStart = starts.reserve(id, 3, 9);
+    value.budgetReturn = budgets.reserve(value.invocationId, id, 3, 9);
+    KJ_REQUIRE(value.nativeStart.has_value() && value.budgetReturn.has_value());
+    return value;
+  };
+  auto settled = [&](unsigned count, unsigned pending = 0) {
+    unsigned returned = 0, terminal = 0;
+    while (budgets.take()) ++returned;
+    while (auto event = starts.take()) {
+      KJ_REQUIRE(event->terminal && !event->report.submitted && !event->report.admitted,
+          "abandonment cannot submit native execution");
+      ++terminal;
+    }
+    KJ_REQUIRE(returned == count && terminal == count && starts.size() == pending && budgets.size() == pending,
+        returned, terminal, count, pending, starts.size(), budgets.size());
+  };
+  {
+    auto receiver = Handoff::reserve(memory); KJ_REQUIRE(receiver.has_value());
+    auto sender = receiver->sender();
+    KJ_REQUIRE(!receiver->take(), "pending take must not consume a future delivery");
+    KJ_REQUIRE(sender.publish(grant()) == Handoff::Published::ACCEPTED);
+    KJ_REQUIRE(sender.publish(grant()) == Handoff::Published::ALREADY_SETTLED);
+    settled(1, 1); // The accepted first grant is still waiting for its consumer.
+    auto result = receiver->take(); KJ_REQUIRE(result.has_value() && result->grant.invocationSequence == 1);
+    KJ_REQUIRE(!receiver->take(), "one grant cannot reach two consumers");
+    receiver->cancel(); receiver.reset();
+    KJ_REQUIRE(!budgets.take(), "receiver cancellation cannot revoke a taken grant");
+    result.reset(); settled(1);
+    KJ_REQUIRE(sender.publish(grant()) == Handoff::Published::CANCELLED); settled(1);
+  }
+  for (bool before: {true, false}) {
+    auto receiver = Handoff::reserve(memory); KJ_REQUIRE(receiver.has_value());
+    auto sender = receiver->sender();
+    if (before) receiver->cancel();
+    KJ_REQUIRE(sender.publish(grant()) ==
+        (before ? Handoff::Published::CANCELLED : Handoff::Published::ACCEPTED));
+    receiver.reset(); settled(1);
+  }
+  {
+    auto receiver = Handoff::reserve(memory); KJ_REQUIRE(receiver.has_value());
+    auto sender = receiver->sender();
+    auto first = grant(), second = grant();
+    std::barrier start(2);
+    std::atomic<unsigned> accepted{0};
+    auto publish = [&](ExecutionGrant value) {
+      start.arrive_and_wait();
+      const auto result = sender.publish(std::move(value));
+      KJ_REQUIRE(result == Handoff::Published::ACCEPTED || result == Handoff::Published::ALREADY_SETTLED);
+      if (result == Handoff::Published::ACCEPTED) ++accepted;
+    };
+    std::thread a(publish, std::move(first)), b(publish, std::move(second));
+    a.join(); b.join(); KJ_REQUIRE(accepted == 1); settled(1, 1);
+    std::barrier take(2); std::atomic<unsigned> consumed{0};
+    auto consume = [&] {
+      take.arrive_and_wait();
+      if (auto result = receiver->take()) ++consumed;
+    };
+    std::thread x(consume), y(consume); x.join(); y.join();
+    KJ_REQUIRE(consumed == 1); receiver.reset(); settled(1);
+  }
+  // Race publisher/cancellation after preparation, without a model or event
+  // loop involved. Every reservation must settle exactly once without Open.
+  for (unsigned i = 0; i < 128; ++i) {
+    auto receiver = Handoff::reserve(memory); KJ_REQUIRE(receiver.has_value());
+    auto sender = receiver->sender(); auto value = grant();
+    std::barrier start(2);
+    std::thread publisher([&start, sender, value = std::move(value)]() mutable {
+      start.arrive_and_wait();
+      const auto result = sender.publish(std::move(value));
+      KJ_REQUIRE(result == Handoff::Published::ACCEPTED || result == Handoff::Published::CANCELLED);
+    });
+    start.arrive_and_wait(); receiver->cancel(); publisher.join();
+    KJ_REQUIRE(!receiver->take()); receiver.reset(); settled(1);
+  }
+  {
+    auto tiny = std::make_shared<NativeExecutionByteBudget>(Handoff::RECORD_BYTES);
+    auto receiver = Handoff::reserve(tiny); KJ_REQUIRE(receiver.has_value());
+    KJ_REQUIRE(!Handoff::reserve(tiny), "reserve before retaining handoff state");
+    {
+      auto sender = receiver->sender();
+      KJ_REQUIRE(sender.publish(grant()) == Handoff::Published::NO_MEMORY);
+      KJ_REQUIRE(!receiver->take()); settled(1); receiver.reset();
+      KJ_REQUIRE(tiny->snapshot()[static_cast<size_t>(NativeExecutionBytes::INGRESS)] == Handoff::RECORD_BYTES,
+          "weak publisher still retains the charged shared allocation");
+      KJ_REQUIRE(!Handoff::reserve(tiny), "a stale producer cannot hide its retained memory");
+    }
+    KJ_REQUIRE(tiny->snapshot() == NativeExecutionByteBudget::Totals{});
+  }
+  KJ_REQUIRE(memory->snapshot() == NativeExecutionByteBudget::Totals{});
 }
 
 void executionGrantOwnership() {
@@ -2805,7 +3814,21 @@ int main(int argc, char* argv[]) {
     for (uint32_t seed : {1, 2, 3, 7, 11, 42, 101, 2026}) ingressRoutingDifferential(seed);
   }
   else if (name == "admission-finish-order") admissionFinishOrder();
+  else if (name == "execution-incarnation-publication") executionIncarnationPublication();
+  else if (name == "execution-client-state") executionClientState();
+  else if (name == "native-open-reports") nativeOpenReports();
+  else if (name == "native-start-reports") nativeStartReports();
+  else if (name == "native-refusal-reports") nativeRefusalReports();
+  else if (name == "response-end-reports") responseEndReports();
+  else if (name == "native-session-idle-budget") nativeSessionIdleBudget();
+  else if (name == "request-release-reports") requestReleaseReports();
+  else if (name == "execution-http-reports") executionHttpReports();
+  else if (name == "execution-progress-snapshots") executionProgressSnapshots();
+  else if (name == "execution-completion-reservations") executionCompletionReservations();
+  else if (name == "execution-budget-return-lifecycle") executionBudgetReturnLifecycle();
+  else if (name == "execution-destination-retirement") executionDestinationRetirement();
   else if (name == "execution-grant-ownership") executionGrantOwnership();
+  else if (name == "execution-grant-handoff") executionGrantHandoff();
   else if (name == "admission-credit-lifetime") admissionCreditLifetime();
   else if (name == "peer-half-close") { peerHalfClose(); httpReadBeforeFin(); }
   else if (name == "peer-session-liveness") peerSessionLiveness();

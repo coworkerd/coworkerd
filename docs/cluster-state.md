@@ -573,7 +573,11 @@ of a 90,672-byte WAL took 0.250 ms.
   durable generation is selected; if the object now needs recovery it is refused rather than sent to unreconstructed
   files.
 
-  This synchronous dispatch check precedes request accounting. An unavailable startup or recovery log refuses
+  This check and the registration of the request are one synchronous step before the request is handed over. A request
+  that is proven never to have left the node, such as one refused before its submission, takes its registration back:
+  the object is bound to the generation only if another request registered or went there, a rebuild does not wait for
+  an open that nobody will make, and the cache open marker is cleared under the conditions of a last close. After any
+  other end the generation may still open the files for the request. An unavailable startup or recovery log refuses
   with 503 `STORAGE_UNAVAILABLE`; lost or fenced ownership, a changed shard epoch, or GONE refuses with
   409 `DO_SHARD_EPOCH_MISMATCH`. Recovery in progress refuses
   with 503 `DO_RECOVERING`. A selected generation without an open replication channel refuses with 503

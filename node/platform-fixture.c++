@@ -8,6 +8,9 @@
 #include <capnp/message.h>
 #include <kj/debug.h>
 #include <cstdlib>
+#include <chrono>
+#include <fstream>
+#include <thread>
 #endif
 
 namespace coworkerd {
@@ -47,6 +50,33 @@ std::string daemonMemorySamplePathForTest() {
   return {};
 }
 
+bool pauseControlForTest() {
+#ifdef COWORKERD_PLATFORM_FIXTURE
+  const auto* directory = std::getenv("COWORKERD_TEST_CONTROL_GATE");
+  if (directory == nullptr) return false;
+  const std::filesystem::path gate(directory);
+  auto mark = [&](const char* state) {
+    std::ofstream output(gate / "state", std::ios::trunc);
+    output << state << '\n'; output.close();
+    KJ_REQUIRE(output.good(), "cannot write control gate state");
+  };
+  KJ_REQUIRE(!std::filesystem::exists(gate / "release"), "control gate release must be reset");
+  mark("paused");
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+  while (!std::filesystem::exists(gate / "release")) {
+    if (std::chrono::steady_clock::now() >= deadline) {
+      mark("expired");
+      KJ_FAIL_REQUIRE("control gate was not released within15seconds");
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  mark("resumed");
+  return true;
+#else
+  return false;
+#endif
+}
+
 PlatformDefinitions loadPlatformDefinitions() {
   PlatformDefinitions result;
 #ifdef COWORKERD_PLATFORM_FIXTURE
@@ -57,6 +87,18 @@ PlatformDefinitions loadPlatformDefinitions() {
   if (const auto* worker = std::getenv("COWORKERD_TEST_DISPATCH_GENERATION")) {
     KJ_REQUIRE(workerFullName(worker), "invalid worker for the dispatch-generation fixture");
     result.dispatchGenerationWorkerForTest = worker;
+  }
+  if (const auto* worker = std::getenv("COWORKERD_TEST_ABANDON_PREPARATION")) {
+    KJ_REQUIRE(workerFullName(worker), "invalid worker for the preparation-abandonment fixture");
+    result.abandonPreparationWorkerForTest = worker;
+  }
+  if (const auto* worker = std::getenv("COWORKERD_TEST_ABANDON_TRACKED_PREPARATION")) {
+    KJ_REQUIRE(workerFullName(worker), "invalid worker for the tracked-preparation fixture");
+    result.abandonTrackedPreparationWorkerForTest = worker;
+  }
+  if (const auto* worker = std::getenv("COWORKERD_TEST_ABANDON_RELEASED_PREPARATION")) {
+    KJ_REQUIRE(workerFullName(worker), "invalid worker for the released-preparation fixture");
+    result.abandonReleasedPreparationWorkerForTest = worker;
   }
   const char* fixturePath = std::getenv("COWORKERD_PLATFORM_FIXTURE");
   if (fixturePath == nullptr) return result;
