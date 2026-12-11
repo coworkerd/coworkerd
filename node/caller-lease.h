@@ -42,11 +42,12 @@ inline std::shared_ptr<coworkerd::RequestLease> watchCallerLease(kj::Timer& time
   KJ_REQUIRE(initial.closing || (!initial.abandoned && initial.deadlineNanos == 0), "invalid initial caller lease");
   if (initial.closing) {
     KJ_REQUIRE(initial.deadlineNanos >= 0, "invalid initial caller deadline");
-    const auto remaining = kj::max(0 * kj::NANOSECONDS,
-        kj::origin<kj::TimePoint>() + initial.deadlineNanos * kj::NANOSECONDS - timer.now());
-    KJ_REQUIRE(remaining <= REQUEST_DRAIN_LIMIT, "invalid initial caller drain time");
-    if (initial.abandoned) lease->abandon(remaining);
-    else lease->beginDrain(remaining);
+    // Each loop caches timer.now(); the receiving loop may still be behind
+    // CONTROL's current turn. Preserve the captured absolute stop time using
+    // the same producer-time API as native completion reports.
+    const auto stopAt = kj::origin<kj::TimePoint>() + initial.deadlineNanos * kj::NANOSECONDS;
+    if (initial.abandoned) lease->abandonAt(stopAt - REQUEST_DRAIN_LIMIT, REQUEST_DRAIN_LIMIT);
+    else lease->beginDrainAt(stopAt - REQUEST_DRAIN_LIMIT, REQUEST_DRAIN_LIMIT);
   }
   std::weak_ptr<coworkerd::RequestLease> weak = lease;
   auto drain = caller.waitForDrainRequest().send().then([weak](auto result) {
