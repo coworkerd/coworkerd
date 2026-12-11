@@ -81,6 +81,16 @@ async function checkNativeDurableEvents(cluster, kind, minimum, test) {
 }
 
 async function runSuite(selected, kernel, signal, options) {
+  // Diagnostic sweep of ordinary cases on accepting loops. Explicit owner-count
+  // fixtures retain their own setting so their assertions remain meaningful.
+  const loops = process.env.COWORKERD_CLUSTER_DEFAULT_FORWARDING_LOOPS;
+  if (loops !== undefined) {
+    assert.match(loops, /^(0|[1-9]|1[0-6])$/);
+    const original = options?.nodeEnvironment;
+    options = {...options, nodeEnvironment: node => ({
+      COWORKERD_FORWARDING_LOOPS_FOR_TEST: loops, ...original?.(node),
+    })};
+  }
   const cluster = new Cluster(await mkdtemp(join(tmpdir(), 'coworkerd-cluster-')), kernel, signal, options);
   let failed = 0;
   try {
