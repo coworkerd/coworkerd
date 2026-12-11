@@ -1764,7 +1764,7 @@ void runPeerJournalCreditTests() {
     KJ_REQUIRE(submit(primary, 1).wait(io.waitScope).accepted == 1);
     const auto charge = holder.peerJournalIndexBytes;
     KJ_REQUIRE(charge >= 256 && charge == holder.incoming.at(primary).positions.at(1).indexCharge);
-    KJ_REQUIRE(holder.json().find("\"recordIndexBytes\":\"" + std::to_string(charge) + "\"") != std::string::npos);
+    KJ_REQUIRE(holder.json("{}").find("\"recordIndexBytes\":\"" + std::to_string(charge) + "\"") != std::string::npos);
     KJ_REQUIRE(holder.peerJournalIndexLimit() == 2 * RECORD_LIMIT);
     holder.settings.config.peerBufferBytes = 4 * charge;
     KJ_REQUIRE(holder.peerJournalIndexLimit() == charge && holder.incomingRoom(frame(2).size()));
@@ -2221,7 +2221,7 @@ void runPeerJournalCreditTests() {
   KJ_REQUIRE(appended.appendedBytes > 0 && appended.syncedBytes == 0 && appended.reservedBytes == appended.appendedBytes);
   KJ_REQUIRE(appended.failedSyncFile.empty());
   KJ_REQUIRE(log.incoming.at(stream).uncredited.contains(1) && log.peerJournalIndexBytes != 0);
-  KJ_REQUIRE(log.json().find("\"restartRequired\":false,\"failedSyncFile\":null") != std::string::npos);
+  KJ_REQUIRE(log.json("{}").find("\"restartRequired\":false,\"failedSyncFile\":null") != std::string::npos);
   KJ_REQUIRE(std::filesystem::file_size(journalFile) == appended.appendedBytes);
   DurableTailAsk ask;
   ask.ownerNodeId = SOURCE.nodeId;
@@ -2332,7 +2332,7 @@ void runPeerJournalCreditTests() {
       afterFailedSync.reservedBytes == beforeFailedSync.reservedBytes &&
       afterFailedSync.appendedBytes == beforeFailedSync.appendedBytes && !failNextDataSync.load());
   KJ_REQUIRE(afterFailedSync.failedSyncFile == "2.data");
-  KJ_REQUIRE(log.json().find("\"restartRequired\":true,\"failedSyncFile\":\"2.data\"") != std::string::npos);
+  KJ_REQUIRE(log.json("{}").find("\"restartRequired\":true,\"failedSyncFile\":\"2.data\"") != std::string::npos);
 
   {
     constexpr uint32_t limit = 3 * APPEND_CHUNK_BYTES;
@@ -2800,7 +2800,7 @@ void runProtectedPeerControlTests() {
     second.wait(io.waitScope);
     const auto controls = worker.snapshot();
     KJ_REQUIRE(controls.syncedBytes > 0 && controls.syncedDataGeneration == 0);
-    KJ_REQUIRE(log.json().find("\"syncedDataGeneration\":\"0\"") != std::string::npos);
+    KJ_REQUIRE(log.json("{}").find("\"syncedDataGeneration\":\"0\"") != std::string::npos);
   });
 
   withReceiver("trim-race", [&](DurableLog& log, PeerJournalWorker&, MembershipView& membership) {
@@ -2856,7 +2856,7 @@ void runProtectedPeerControlTests() {
       rejected([&] { return requestDrop(log, stream, {2}); }, "control failure");
       KJ_REQUIRE(shortWriteSteps == 0 && !failNextDataSync.load());
       KJ_REQUIRE(!log.tailFor(ask).refusal.empty() && worker.creditRefusal() == "full: peer journal control failure");
-      KJ_REQUIRE(log.json().find("\"restartRequired\":true,\"failedSyncFile\":null") != std::string::npos);
+      KJ_REQUIRE(log.json("{}").find("\"restartRequired\":true,\"failedSyncFile\":null") != std::string::npos);
       log.closeIncoming(stream);
       stream = open(log, SOURCE);
       const auto refused = append(log, stream, 3).wait(io.waitScope);
