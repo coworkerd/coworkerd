@@ -1623,7 +1623,16 @@ async function durableResponseCredit(cluster) {
     const process = processes.entries.find(entry => entry.processClass === 'durable');
     assert.equal(process.state, 'ready');
     assert.equal(process.inFlight, inFlight, 'attempts still retained by the node');
-    assert.equal(processes.nativeExecutionMemory.attemptBytes, inFlight * 4096, 'retained attempt records');
+    // This is a node-wide counter: the ordinary Worker awaiting a partial DO
+    // response also retains charged progress/lifetime records. Do not treat it
+    // as the durable process's private counter or hard-code C++ record sizes.
+    const attemptBytes = processes.nativeExecutionMemory.attemptBytes;
+    if (inFlight === 0) assert.equal(attemptBytes, 0, 'all attempt records returned');
+    else assert.ok(attemptBytes >= inFlight * 4096, 'retained durable attempt records remain charged');
+    assert.ok(attemptBytes <= processes.nativeExecutionMemory.limit, 'attempt records remain within the node budget');
+    console.log('  response-credit ' + JSON.stringify({inFlight, admissionInFlight, attemptBytes,
+      ordinaryInFlight: processes.entries.filter(entry => entry.processClass === 'ordinary')
+        .reduce((sum, entry) => sum + entry.inFlight, 0)}));
     assert.equal(process.admissionInFlight, admissionInFlight, 'process admission count');
     assert.equal(placement.active.nested, inFlight, 'node drain count');
     assert.equal(placement.inFlight.nested, admissionInFlight, 'node admission count');

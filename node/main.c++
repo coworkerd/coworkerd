@@ -5,6 +5,8 @@
 #include "admission-finish.h"
 #include "event-loop.h"
 #include "forwarding-loop.h"
+#include "http-relay.h"
+#include "execution-http.h"
 #include "request-counters.h"
 #include "rpc-clock.h"
 #include "tenant-line.h"
@@ -78,6 +80,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <thread>
 #include <iomanip>
 #include <iostream>
 #include <limits>
@@ -307,6 +310,7 @@ struct ProcessUnavailable {
   bool quarantine = false;
   std::string reason;
   bool secretDictionary = false;
+  bool completionMemory = false;
 };
 // A trial probe that was never sent (TrialService::probe()).
 constexpr kj::Exception::DetailTypeId TRIAL_NOT_SENT_DETAIL = 0x6f1c2e94a7d35b08ull;
@@ -610,7 +614,8 @@ std::string refusalBody(const InvocationRejection& refusal, double deadline, boo
 
 rpc::EventDispatcher::Client trackAdmission(rpc::EventDispatcher::Client dispatcher,
     std::shared_ptr<AdmissionSlot> slot, capnp::HttpOverCapnpFactory& factory, const kj::HttpHeaderTable& headers,
-    capnp::CapabilityServerSet<rpc::EventDispatcher>& localDispatchers);
+    capnp::CapabilityServerSet<rpc::EventDispatcher>& localDispatchers,
+    coworkerd::ExecutionHttpCallbacks httpEvents = {});
 
 // The outcome of the load check before a dispatch (ServerCore::loadCheck).
 struct LoadCheck {
@@ -1206,7 +1211,47 @@ private:
 };
 
 class ServerCore final {
+  // Control-owned preparation. Only grant is transferable: process, slot,
+  // capabilities, timing, and the rollback authority stay on this owner.
+  struct PreparedExecution {
+    ServerCore* owner;
+    std::weak_ptr<int> lifetime;
+    coworkerd::ExecutionGrant grant;
+    const uint64_t leaseGeneration;
+    std::shared_ptr<coworkerd::ProcessCall> process;
+    std::shared_ptr<AdmissionSlot> slot;
+    kj::Maybe<capnp::Capability::Client> durableBudget;
+    bool threadedDurable;
+    double started;
+    SharedPathTiming timing;
+    std::function<void(bool)> deferredDecision;
+
+    PreparedExecution(ServerCore& owner, coworkerd::ExecutionGrant grant,
+        std::shared_ptr<coworkerd::ProcessCall> process, std::shared_ptr<AdmissionSlot> slot,
+        kj::Maybe<capnp::Capability::Client> durableBudget, bool threadedDurable,
+        double started, SharedPathTiming timing, std::function<void(bool)> deferredDecision)
+        : owner(&owner), lifetime(owner.executionLifetime), grant(std::move(grant)),
+          leaseGeneration(this->grant.leaseGeneration),
+          process(std::move(process)), slot(std::move(slot)), durableBudget(kj::mv(durableBudget)),
+          threadedDurable(threadedDurable), started(started), timing(std::move(timing)),
+          deferredDecision(std::move(deferredDecision)) {}
+    PreparedExecution(PreparedExecution&& other) noexcept
+        : owner(std::exchange(other.owner, nullptr)), lifetime(std::move(other.lifetime)),
+          grant(std::move(other.grant)), leaseGeneration(other.leaseGeneration), process(std::move(other.process)), slot(std::move(other.slot)),
+          durableBudget(kj::mv(other.durableBudget)), threadedDurable(other.threadedDurable),
+          started(other.started), timing(std::move(other.timing)), deferredDecision(std::move(other.deferredDecision)) {}
+    PreparedExecution(const PreparedExecution&) = delete;
+    PreparedExecution& operator=(const PreparedExecution&) = delete;
+    ~PreparedExecution() noexcept(false) {
+      if (owner != nullptr && !lifetime.expired()) owner->cancelPreparedExecution(*this);
+    }
+  };
+  using ExecutionPreparation = kj::OneOf<PreparedExecution, OpenEvent>;
+
 public:
+  // A control-owner handle. This includes admission/capabilities and must never
+  // be delivered to a forwarding loop; only its owned grant may cross.
+  using RootPreparation = ExecutionPreparation;
   static constexpr size_t MAX_EXECUTION_RECORDS = 1024;
   static constexpr uint64_t LEASE_REAPER_INTERVAL_MS = 100;
 
@@ -2092,8 +2137,8 @@ public:
   // At the deadline, the ingress requests still in flight are cut (the ones executing here
   // are lost with their processes first): RESULT_UNCERTAIN, counted apart.
   kj::Promise<void> ingressCutoff() { return cutoff.addBranch(); }
-  void cutIngress() { if (cutoffFulfiller) cutoffFulfiller->reject(KJ_EXCEPTION(DISCONNECTED, DRAIN_CUT)); }
-  static bool drainCut(const kj::Exception& error) { return error.getDescription().startsWith(DRAIN_CUT); }
+  void cutIngress() { if (cutoffFulfiller) cutoffFulfiller->reject(coworkerd::tagRpcError(KJ_EXCEPTION(DISCONNECTED, DRAIN_CUT), "INGRESS_DRAIN_CUT")); }
+  static bool drainCut(const kj::Exception& error) { return rpcFailureCode(error) == "INGRESS_DRAIN_CUT" || error.getDescription().startsWith(DRAIN_CUT); }
   void countCutIngress() { ++drain.cutIngress; }
   // GET /__coworkerd/drain?wait=1 answers once the lease is revoked, just before the exit.
   kj::Promise<std::string> waitForDrainEnd() {
@@ -2202,6 +2247,7 @@ public:
   }
 
   InvocationRejection processRefusal(const ProcessUnavailable& error, bool root = false) {
+    if (error.completionMemory) return nodeResourceRefusal("node completion memory", root);
     auto value = refusal(error.quarantine ? "QUARANTINE_UNAVAILABLE" : "PROCESS_UNAVAILABLE", !error.reason.empty() ? error.reason :
         error.quarantine ? "no ready quarantine process before dispatch" : "no ready workerd process before dispatch", 503, root);
     value.notExecuted = value.retryable = true;
@@ -2707,6 +2753,7 @@ public:
               << "\",\"reason\":\"" << jsonEscape(cleanReason(failure.reason)) << "\",\"source\":\"" << source
               << "\",\"rerouted\":" << (rerouted ? "true" : "false") << ",\"observedAtUnixMs\":" << wallTimeMsForTest() << "}" << std::endl;
   }
+  void drainExecutionReports() { runtime.drainExecutionReports(); }
   void recordHttpForward(bool direct) {
     ++(direct ? directHttpRequests : bridgedHttpRequests);
   }
@@ -2723,6 +2770,72 @@ public:
   }
 
   OpenEvent open(std::shared_ptr<const VersionDefinition> version, std::string kind,
+      SharedVersionPins pins, double deadline = 0, std::shared_ptr<AdmissionSlot> slot = {}, const LoadCheck& check = {},
+      std::shared_ptr<coworkerd::RequestLease> requestLease = {}) {
+    return startExecutionPreparation(prepareRequest(std::move(version), std::move(kind), std::move(pins),
+        deadline, std::move(slot), check, std::move(requestLease)));
+  }
+
+  RootPreparation prepareRequest(std::shared_ptr<const VersionDefinition> version, std::string kind,
+      SharedVersionPins pins, double deadline = 0, std::shared_ptr<AdmissionSlot> slot = {}, const LoadCheck& check = {},
+      std::shared_ptr<coworkerd::RequestLease> requestLease = {}) {
+    const bool abandonForTest = !abandonedPreparationForTest && kind == "ingress" &&
+        version->workerId == platformDefinitions.abandonPreparationWorkerForTest;
+    // Exclude already queued terminal reports from this fixture's baseline.
+    if (abandonForTest) runtime.drainExecutionReports();
+    const auto reportsBefore = abandonForTest ? runtime.pendingExecutionReports() : 0;
+    const auto attemptBytesBefore = abandonForTest ? runtime.invocationMemoryBudget()->snapshot()[
+        static_cast<size_t>(coworkerd::NativeExecutionBytes::ATTEMPT)] : 0;
+    auto preparation = prepareRoot(std::move(version), std::move(kind), std::move(pins),
+        deadline, std::move(slot), check, std::move(requestLease));
+    if (abandonForTest) {
+      abandonedPreparationForTest = true;
+      // Only the fixture executable installs this target. Retain the actual
+      // call AND admission slot while destroying the untracked preparation:
+      // a weak receiver that only works after call destruction misses this.
+      auto heldSlot = preparation.get<PreparedExecution>().slot;
+      auto heldCall = preparation.get<PreparedExecution>().process;
+      auto refused = std::make_shared<bool>(false);
+      auto originalRefusal = std::exchange(heldCall->onNativeRefused,
+          [refused](auto, auto) { *refused = true; });
+      {
+        auto abandoned = kj::mv(preparation.get<PreparedExecution>());
+      }
+      runtime.drainExecutionReports();
+      expireLeases(monotonicTimeMs());
+      KJ_REQUIRE(heldSlot->process == heldCall && !heldCall->hasExecutionTracking());
+      KJ_REQUIRE(!*refused && heldCall->preExecutionRefusal == coworkerd::PreExecutionRefusal::UNAVAILABLE,
+          "untracked cancellation keeps its reason without a native refusal callback");
+      KJ_REQUIRE(runtime.pendingExecutionReports() == reportsBefore &&
+          runtime.invocationMemoryBudget()->snapshot()[static_cast<size_t>(coworkerd::NativeExecutionBytes::ATTEMPT)] ==
+              attemptBytesBefore && leases.find(heldCall->invocationId) == nullptr,
+          "retained untracked call must leave no report, byte reservation or lease");
+      heldCall->onNativeRefused = std::move(originalRefusal);
+      throw ProcessUnavailable{false, "execution preparation abandoned before submission"};
+    }
+    return kj::mv(preparation);
+  }
+
+  OpenEvent startExecutionPreparation(ExecutionPreparation preparation) {
+    if (preparation.is<OpenEvent>()) return kj::mv(preparation.get<OpenEvent>());
+    return startPreparedExecution(kj::mv(preparation.get<PreparedExecution>()));
+  }
+
+  // Only this owned result may leave CONTROL. The preparation still contains
+  // control-only state and must be destroyed here. Refusal/fixture adapters and
+  // calls carrying native capabilities are not transferable through this API.
+  std::optional<coworkerd::ExecutionGrant> releaseIngressExecution(RootPreparation& preparation) {
+    if (!preparation.is<PreparedExecution>()) return {};
+    auto& prepared = preparation.get<PreparedExecution>();
+    KJ_REQUIRE(prepared.owner == this, "ingress preparation was already released or has another owner");
+    if (!transferableIngress(prepared)) return {};
+    return releasePreparedIngress(prepared);
+  }
+
+  // This performs the control-plane part of a root dispatch without opening a
+  // native socket or constructing a native capability. It remains control-owned
+  // until its owned grant and reserved returns are delivered to a transport.
+  ExecutionPreparation prepareRoot(std::shared_ptr<const VersionDefinition> version, std::string kind,
       SharedVersionPins pins, double deadline = 0, std::shared_ptr<AdmissionSlot> slot = {}, const LoadCheck& check = {},
       std::shared_ptr<coworkerd::RequestLease> requestLease = {}) {
     auto process = selectProcess(version->workerId);
@@ -2747,7 +2860,7 @@ public:
     InvocationLeaseState lease{id, budget, 0, expires, pins, serverConfig.serverId};
     lease.requestLease = std::move(requestLease);
     leases.add(id, std::move(lease));
-    return execute(std::move(version), sequence, id, id, std::move(kind), {}, 0, 0,
+    return prepareExecution(std::move(version), sequence, id, id, std::move(kind), {}, 0, 0,
         budget.subrequestLimit, 0, expires, pins, std::move(slot), std::move(process), serverConfig.serverId,
         check.coldLoaded);
   }
@@ -3071,6 +3184,14 @@ public:
   }
 
   OpenEvent executeAllocated(
+      std::shared_ptr<const VersionDefinition> version, std::string kind,
+      ChildAllocation allocation, std::shared_ptr<AdmissionSlot> slot = {}, const LoadCheck& check = {},
+      const coworkerd::ProcessCall* retired = nullptr) {
+    return startExecutionPreparation(prepareAllocated(std::move(version), std::move(kind),
+        std::move(allocation), std::move(slot), check, retired));
+  }
+
+  ExecutionPreparation prepareAllocated(
       std::shared_ptr<const VersionDefinition> version,
       std::string kind,
       ChildAllocation allocation, std::shared_ptr<AdmissionSlot> slot = {}, const LoadCheck& check = {},
@@ -3092,7 +3213,7 @@ public:
     lease.requestLease = allocation.requestLease;
     lease.outboundPolicy = std::move(allocation.outboundPolicy);
     leases.add(invocationId, std::move(lease));
-    return execute(
+    return prepareExecution(
         std::move(version),
         sequence,
         std::move(invocationId),
@@ -3218,7 +3339,129 @@ public:
   }
 
 private:
+
+  void cancelPreparedExecution(PreparedExecution& prepared) {
+    // No transport has consumed this preparation. Unlike a dropped native
+    // reply, abandonment here is positive proof that nothing was submitted.
+    prepared.process->preExecutionRefusal = coworkerd::PreExecutionRefusal::UNAVAILABLE;
+    if (prepared.slot && !prepared.slot->decided) {
+      prepared.slot->rejectionCode = "PROCESS_UNAVAILABLE";
+      prepared.slot->rejectionReason = "execution preparation abandoned before submission";
+      prepared.slot->decide(false);
+    }
+    if (prepared.slot) prepared.slot->objectHold.neverSent();
+    if (prepared.deferredDecision) prepared.deferredDecision(false);
+    leases.discard(prepared.process->invocationId, InvocationLeaseGeneration(prepared.leaseGeneration));
+  }
+
+  bool transferableIngress(const PreparedExecution& prepared) const {
+    return prepared.owner == this && prepared.grant.nativeStart.has_value() &&
+        prepared.slot && prepared.slot->root && !prepared.slot->durable &&
+        !prepared.slot->threadedSql && !prepared.slot->nativeProps &&
+        !prepared.threadedDurable && prepared.durableBudget == kj::none;
+  }
+
+  void trackPreparedExecution(PreparedExecution& prepared) {
+    KJ_REQUIRE(prepared.owner == this, "execution preparation belongs to another control owner");
+    runtime.trackExecution(prepared.process, prepared.grant);
+    if (!abandonedTrackedPreparationForTest && prepared.process->workerId ==
+        platformDefinitions.abandonTrackedPreparationWorkerForTest) {
+      abandonedTrackedPreparationForTest = true;
+      auto withdrawnGrant = std::move(prepared.grant);
+      throw ProcessUnavailable{false, "tracked execution abandoned before submission"};
+    }
+  }
+
+  void bindPreparedHttp(PreparedExecution& prepared) {
+    auto slot = prepared.slot;
+    KJ_REQUIRE(slot != nullptr && slot->root && !slot->durable && !slot->threadedSql);
+    runtime.bindExecutionHttp(prepared.grant.nativeStart->identity(), {
+      [slot] { slot->decide(true); },
+      [slot] { slot->finish(); },
+      {} // Weak diagnostics consume status without retaining the control slot.
+    });
+  }
+
+  coworkerd::ExecutionGrant releasePreparedIngress(PreparedExecution& prepared) {
+    KJ_REQUIRE(transferableIngress(prepared), "ingress preparation is not transferable");
+    trackPreparedExecution(prepared);
+    bindPreparedHttp(prepared);
+    runtime.claimTrackedExecution(prepared.process, prepared.grant, prepared.slot->requestLease);
+    // All CONTROL registration is complete before handing over the owned value.
+    // Sender/token destruction returns an abandoned transfer through its exact
+    // reserved channels. No ProcessCall, AdmissionSlot or KJ capability moves.
+    prepared.owner = nullptr;
+    if (prepared.deferredDecision) prepared.deferredDecision(true);
+    return std::move(prepared.grant);
+  }
+
+  OpenEvent startPreparedExecution(PreparedExecution prepared) {
+    const auto invocationId = prepared.process->invocationId;
+    const auto generation = InvocationLeaseGeneration(prepared.leaseGeneration);
+    const bool transfer = transferableIngress(prepared);
+    // The legacy adapters retain their existing rollback. Released ingress
+    // grants settle by reserved returns even when no transport consumes them.
+    KJ_ON_SCOPE_FAILURE(if (!transfer) leases.discard(invocationId, generation));
+    const bool reportHttp = prepared.grant.nativeStart.has_value() && prepared.slot &&
+        prepared.slot->root && !prepared.slot->durable;
+    auto grant = [&] {
+      if (transfer) return releasePreparedIngress(prepared);
+      trackPreparedExecution(prepared);
+      prepared.owner = nullptr;
+      if (prepared.deferredDecision) prepared.deferredDecision(true);
+      if (reportHttp) bindPreparedHttp(prepared);
+      return std::move(prepared.grant);
+    }();
+    if (transfer && !abandonedReleasedPreparationForTest && prepared.process->workerId ==
+        platformDefinitions.abandonReleasedPreparationWorkerForTest) {
+      abandonedReleasedPreparationForTest = true;
+      // Test executable only: cancel after CONTROL has disarmed its rollback.
+      // The other thread has no control object and issues no native open.
+      auto duplicateClaim = kj::runCatchingExceptions([&] {
+        runtime.claimTrackedExecution(prepared.process, grant, prepared.slot->requestLease);
+      });
+      KJ_REQUIRE(duplicateClaim != kj::none, "released execution cannot be claimed twice");
+      std::thread([owned = std::move(grant)] {}).join();
+      throw ProcessUnavailable{false, "released execution abandoned before submission"};
+    }
+    auto process = std::move(prepared.process);
+    auto slot = std::move(prepared.slot);
+    auto timing = std::move(prepared.timing);
+    const auto started = prepared.started;
+    auto opened = transfer
+        ? runtime.openClaimedExecution(process, std::move(grant), {}, slot->requestLease)
+        : runtime.openTracked(process, std::move(grant),
+            slot ? slot->nativeProps : NativeProps(), kj::mv(prepared.durableBudget),
+            slot ? slot->requestLease : nullptr, prepared.threadedDurable ? slot : nullptr);
+    opened.dispatcher = rpc::EventDispatcher::Client(
+        kj::heap<RpcDescriptorDispatcher>(kj::mv(opened.dispatcher), slot));
+    pathMark(timing, "open-runtime-send");
+    phaseTiming("open-runtime-send", started, process);
+    opened.ready = kj::mv(opened.ready).then([started, process, timing] {
+      pathMark(timing, "open-runtime-response"); phaseTiming("open-runtime-response", started, process);
+    });
+    auto httpEvents = std::exchange(opened.httpEvents, {});
+    if (slot) opened.dispatcher = trackAdmission(std::move(opened.dispatcher), std::move(slot), factory, headers,
+        localDispatchers, reportHttp ? std::move(httpEvents) : coworkerd::ExecutionHttpCallbacks{});
+    return opened;
+  }
+
   OpenEvent execute(
+      std::shared_ptr<const VersionDefinition> version,
+      uint64_t sequence, std::string invocationId, std::string treeId, std::string kind,
+      std::string parentInvocationId, uint64_t callSequence, uint64_t orderSequence,
+      uint32_t subrequestLimit, uint16_t depth, double expiresAtMonotonicMs,
+      SharedVersionPins pins, std::shared_ptr<AdmissionSlot> slot, std::shared_ptr<coworkerd::ProcessCall> process,
+      std::string ingressServerId = {}, bool coldLoaded = false, const DurableTarget* durable = nullptr,
+      const coworkerd::RootDispatch* root = nullptr) {
+    auto prepared = prepareExecution(std::move(version), sequence, std::move(invocationId), std::move(treeId),
+        std::move(kind), std::move(parentInvocationId), callSequence, orderSequence, subrequestLimit, depth,
+        expiresAtMonotonicMs, std::move(pins), std::move(slot), std::move(process),
+        std::move(ingressServerId), coldLoaded, durable, root);
+    return startExecutionPreparation(kj::mv(prepared));
+  }
+
+  ExecutionPreparation prepareExecution(
       std::shared_ptr<const VersionDefinition> version,
       uint64_t sequence,
       std::string invocationId,
@@ -3238,6 +3481,17 @@ private:
     KJ_ASSERT(lease != nullptr, "execution requires a published invocation lease");
     const auto generation = lease->generation;
     KJ_ON_SCOPE_FAILURE(leases.discard(invocationId, generation));
+    std::optional<coworkerd::ExecutionBudgetReturns::Token> budgetReturn;
+    std::optional<coworkerd::NativeStartReports::Sender> nativeStart;
+    if (durable == nullptr) {
+      budgetReturn = executionBudgetReturns.reserve(invocationId, sequence,
+          static_cast<uint64_t>(generation), process->generation);
+      if (!budgetReturn) {
+        if (slot) slot->notExecuted = true;
+        throw ProcessUnavailable{false, {}, false, true};
+      }
+    }
+
     lease->executionSource = coworkerd::InvocationExecutionSource{
         version->workerId, version->versionId, process->processId, process->generation};
     if (!parentInvocationId.empty() && version->workerId == platformDefinitions.failChildOpenForTest) {
@@ -3279,12 +3533,19 @@ private:
     process->invocationId = invocationId; process->treeId = treeId;
     process->invocationSequence = sequence;
     process->invocationDeadlineMonotonicMs = expiresAtMonotonicMs;
+    process->nativeOutcomes = std::make_shared<coworkerd::NativeInvocationOutcomes>();
+    if (durable == nullptr) {
+      nativeStart = runtime.reserveNativeStart(process, static_cast<uint64_t>(generation));
+      if (!nativeStart) {
+        if (slot) slot->notExecuted = true;
+        throw ProcessUnavailable{false, {}, false, true};
+      }
+    }
     if (slot) { slot->process = process; slot->ingressNodeId = ingressServerId; }
     if (executions.size() == MAX_EXECUTION_RECORDS) {
       executions.pop_front();
       ++droppedExecutions;
     }
-    process->nativeOutcomes = std::make_shared<coworkerd::NativeInvocationOutcomes>();
     executions.push_back(std::make_shared<ExecutionRecord>(ExecutionRecord{
       sequence, process->processId, process->generation,
       treeId,
@@ -3339,12 +3600,15 @@ private:
       }
       if (usage) usage->request(coworkerd::tenantOf(version->workerId));
     };
+    std::function<void(bool)> deferredDecision;
     if (slot && (durable == nullptr || threadedDurable)) {
       slot->executionDecision = std::move(decision);
       if (!threadedDurable) pendingDispatchDecisions[invocationId] = {generation, slot,
           coworkerd::nodeCompatibilityEnabled(version->compatibilityDate, version->compatibilityFlags)};
     } else {
-      decision(true);
+      // Preparation alone is not execution. Paths without an admission slot
+      // settle this decision when started, or reject it on abandonment.
+      deferredDecision = std::move(decision);
     }
     std::cout << "[server] execute target=" << version->key()
               << " kind=" << executions.back()->kind
@@ -3390,28 +3654,27 @@ private:
     const bool threadedSql = durable && durable->sqlDeadline && durable->platformClass && process->threadedDurableRole();
     if (!durable) process->ordinaryCpuHeadroom = !nodeCpu.full(monotonicTimeMs());
     if (slot) slot->threadedSql = threadedSql;
-    auto token = capnp::Capability::Client(kj::heap<InvocationBudgetLifetime>(
-        [this, lifetime = std::weak_ptr<int>(executionLifetime), invocationId, generation] {
-      if (!lifetime.expired() && leases.releaseBudget(invocationId, generation, monotonicTimeMs())) ++expiredLeases;
-    }));
+    kj::Maybe<capnp::Capability::Client> token;
+    if (durable != nullptr) {
+      // Durable parent-channel accounting stays on its existing control owner.
+      token = capnp::Capability::Client(kj::heap<InvocationBudgetLifetime>(
+          [this, lifetime = std::weak_ptr<int>(executionLifetime), invocationId, generation] {
+        if (!lifetime.expired() && leases.releaseBudget(invocationId, generation, monotonicTimeMs())) ++expiredLeases;
+      }));
+    }
     leases.holdBudget(invocationId, generation);
     coworkerd::ExecutionGrant grant(invocationId, sequence, static_cast<uint64_t>(generation),
         process->processId, process->generation, version->definitionHash,
         std::string(descriptor.cStr(), descriptor.size()), threadedSql);
     if (slot) slot->objectHold.sent();
-    auto opened = runtime.open(process, std::move(grant),
-        slot ? slot->nativeProps : NativeProps(), kj::mv(token),
-        slot ? slot->requestLease : nullptr, threadedDurable ? slot : nullptr);
-    opened.dispatcher = rpc::EventDispatcher::Client(
-        kj::heap<RpcDescriptorDispatcher>(kj::mv(opened.dispatcher), slot));
-    pathMark(timing, "open-runtime-send");
-    phaseTiming("open-runtime-send", started, process);
-    opened.ready = kj::mv(opened.ready).then([started, process, timing] {
-      pathMark(timing, "open-runtime-response"); phaseTiming("open-runtime-response", started, process);
-    });
-    if (slot) opened.dispatcher = trackAdmission(std::move(opened.dispatcher), std::move(slot), factory, headers,
-        localDispatchers);
-    return opened;
+    grant.ordinaryCpuHeadroom = process->ordinaryCpuHeadroom;
+    grant.destination = process->executionDestination();
+    grant.nodeIncarnation = runtime.executionIncarnationPublication();
+    grant.budgetReturn = std::move(budgetReturn);
+    grant.nativeStart = std::move(nativeStart);
+    grant.clientState = process->executionClientState();
+    return PreparedExecution(*this, std::move(grant), std::move(process), std::move(slot),
+        kj::mv(token), threadedDurable, started, std::move(timing), std::move(deferredDecision));
   }
 
   // The fixture defers a real node decision before sending anything to the
@@ -3807,7 +4070,8 @@ public:
           const auto& attempt = native.opens[i];
           output << "{\"outcome\":\"" << nativeOpenOutcomeName(attempt.outcome) << '"';
           if (attempt.sequence != 0)
-            output << ",\"owner\":" << attempt.owner << ",\"ownerIncarnation\":" << attempt.ownerIncarnation
+            output << ",\"nodeOwner\":" << attempt.nodeOwner
+                   << ",\"owner\":" << attempt.owner << ",\"ownerIncarnation\":" << attempt.ownerIncarnation
                    << ",\"session\":" << attempt.session << ",\"sequence\":" << attempt.sequence
                    << ",\"reservedOpenBytes\":" << attempt.reservedOpenBytes;
           if (attempt.refusal != OpenRefusal::UNSPECIFIED)
@@ -4197,6 +4461,12 @@ private:
   }
 
   void expireLeases(double nowMonotonicMs) {
+    // Native callbacks publish bounded values only. This is the sole lease
+    // consumer, on control, including while no new requests are arriving.
+    while (auto returned = executionBudgetReturns.take()) {
+      if (leases.releaseBudget(returned->invocation,
+          InvocationLeaseGeneration(returned->id.leaseGeneration), nowMonotonicMs)) ++expiredLeases;
+    }
     expiredLeases += leases.expire(nowMonotonicMs);
   }
 
@@ -4228,6 +4498,7 @@ private:
   std::shared_ptr<int> executionLifetime = std::make_shared<int>(0);
   std::deque<std::shared_ptr<DebitRecord>> debits;
   coworkerd::InvocationLeases leases;
+  coworkerd::ExecutionBudgetReturns executionBudgetReturns{runtime.invocationMemoryBudget()};
   std::map<std::string, uint64_t> nextArrivalOrder;
   LeaseConfig leaseConfig;
   ServerConfig serverConfig;
@@ -4309,6 +4580,8 @@ private:
   uint64_t logEventsOverBudget = 0;
   uint64_t leaseReaperRuns = 0;
   uint64_t sourceFetches = 0;
+  bool abandonedPreparationForTest = false, abandonedTrackedPreparationForTest = false,
+      abandonedReleasedPreparationForTest = false;
   uint64_t nextSequence = 1;
   uint64_t nextDebitSequence = 1;
   uint64_t budgetRejections = 0;
@@ -4485,6 +4758,23 @@ private:
 
 bool isQueuedSqlReset(std::string_view code, std::string_view reason) {
   return code == "DO_UNAVAILABLE" && reason.find("durable object reset is") != std::string_view::npos;
+}
+
+struct ExecutionFailureResponse {
+  uint status;
+  std::string code, reason;
+};
+ExecutionFailureResponse executionFailureResponse(std::string code, const std::string& platform,
+    const std::string& detail, bool sql, bool outbound) {
+  const bool reset = sql && isQueuedSqlReset(platform, detail);
+  if (platform == "NOT_SUPPORTED" || platform == "PROCESS_MEMORY_PRESSURE" ||
+      platform == "DO_CODE_UPDATED" || reset || (outbound && platform == "OUTBOUND_UNAVAILABLE") ||
+      (sql && platform == "SQL_LIMIT_EXCEEDED")) code = platform;
+  if (code.empty()) code = "RESULT_UNCERTAIN";
+  auto reason = code == "DO_CODE_UPDATED" ? "Durable Object reset because its code was updated" :
+      code == "SQL_LIMIT_EXCEEDED" ? coworkerd::SQL_DEADLINE_REASON :
+      reset ? coworkerd::SQL_RESET_REASON : detail;
+  return {code == "NOT_SUPPORTED" ? 501u : 503u, std::move(code), std::move(reason)};
 }
 
 std::string rejectionJson(
@@ -5540,14 +5830,16 @@ kj::Promise<void> PeerSocketHandoffTransport::releaseHttp(ReleaseHttpContext con
 
 class TrackingHttpResponse final: public kj::HttpService::Response {
 public:
-  explicit TrackingHttpResponse(Response& inner, SharedPathTiming timing = {}, std::shared_ptr<AdmissionSlot> slot = {})
-      : inner(inner), timing(std::move(timing)), slot(std::move(slot)) {}
+  explicit TrackingHttpResponse(Response& inner, SharedPathTiming timing = {}, std::shared_ptr<AdmissionSlot> slot = {},
+      std::function<void()> responseStarted = {})
+      : inner(inner), timing(std::move(timing)), slot(std::move(slot)), responseStarted(std::move(responseStarted)) {}
 
   kj::Own<kj::AsyncOutputStream> send(
       uint status, kj::StringPtr statusText, const kj::HttpHeaders& headers,
       kj::Maybe<uint64_t> expectedBodySize = kj::none) override {
     pathMark(timing, "workerd-headers");
-    if (slot) slot->decide(true);
+    if (responseStarted) responseStarted();
+    else if (slot) slot->decide(true);
     auto body = inner.send(status, statusText, headers, expectedBodySize);
     started = true;
     sentStatus = status;
@@ -5555,7 +5847,8 @@ public:
   }
 
   kj::Own<kj::WebSocket> acceptWebSocket(const kj::HttpHeaders& headers) override {
-    if (slot) slot->decide(true);
+    if (responseStarted) responseStarted();
+    else if (slot) slot->decide(true);
     auto socket = inner.acceptWebSocket(headers);
     started = true;
     sentStatus = 101;
@@ -5569,6 +5862,7 @@ private:
   Response& inner;
   SharedPathTiming timing;
   std::shared_ptr<AdmissionSlot> slot;
+  std::function<void()> responseStarted;
   bool started = false;
   uint sentStatus = 0;
 };
@@ -5663,7 +5957,7 @@ public:
     }
     if (handoffHeader.size() != 0) publicHeaders.addPtrPtr(MANAGED_SOCKET_HEADER, handoffHeader);
     auto ingress = inner.acceptWebSocket(publicHeaders);
-    process->upgradedToWebSocket = true;
+    process->setWebSocketUpgraded(true);
     started = true;
     if (handoff.ready != nullptr && (localIngressAt || forwardedRoot())) {
       auto& home = kj::downcast<WebSocketRelay>(*handoff.ready);
@@ -5829,7 +6123,7 @@ private:
   void noteHandoff(std::string_view disposition) {
     // Once its response bridge is retired, normal request-lease drain rules
     // apply to legitimate background work in the former ordinary invocation.
-    slot->process->upgradedToWebSocket = false;
+    slot->process->setWebSocketUpgraded(false);
     localHandoffCommitted = true;
     slot->server->webSockets().recordHandoffDisposition(disposition);
   }
@@ -6048,11 +6342,18 @@ private:
 class AdmissionHttpService final: public kj::HttpService {
 public:
   AdmissionHttpService(kj::Own<kj::HttpService> inner, std::shared_ptr<AdmissionSlot> slot,
-      const kj::HttpHeaderTable& headers, std::optional<double> localIngressAt)
-      : inner(std::move(inner)), slot(std::move(slot)), headers(headers), localIngressAt(localIngressAt) {}
+      const kj::HttpHeaderTable& headers, std::optional<double> localIngressAt,
+      coworkerd::ExecutionHttpCallbacks httpEvents)
+      : inner(std::move(inner)), slot(std::move(slot)), headers(headers), localIngressAt(localIngressAt),
+        httpEvents(std::move(httpEvents)) {}
   kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& requestHeaders,
       kj::AsyncInputStream& body, Response& response) override {
-    auto finish = kj::defer([this, slot = slot] {
+    const bool upgrade = method == kj::HttpMethod::GET && requestHeaders.isWebSocket();
+    auto finish = kj::defer([this, slot = slot, upgrade] {
+      if (!upgrade && httpEvents.requestFinished) {
+        httpEvents.requestFinished();
+        return;
+      }
       if (slot->durable && slot->server != nullptr) {
         if (const auto* test = std::getenv("COWORKERD_DO_TEST_LIFECYCLE_DIR")) {
           const auto gate = fs::path(test) / "hold-durable-http-release";
@@ -6071,7 +6372,6 @@ public:
       }
       slot->finish();
     });
-    const bool upgrade = method == kj::HttpMethod::GET && requestHeaders.isWebSocket();
     if (slot->peerIngressUpgrade.value_or(false) && !upgrade) {
       auto refused = slot->server->refusal("WEBSOCKET_UPGRADE_MISMATCH",
           "the forwarded HTTP request did not match its WebSocket upgrade intent", 400, true);
@@ -6092,7 +6392,7 @@ public:
     // An ingress root's upgrade, or one to a Durable Object, may become a WebSocket connection relayed here.
     if (upgrade && (slot->root || slot->durable) && slot->server != nullptr)
       co_return co_await webSocketRequest(method, url, requestHeaders, body, response);
-    auto tracked = kj::heap<TrackingHttpResponse>(response, slot->timing, slot);
+    auto tracked = kj::heap<TrackingHttpResponse>(response, slot->timing, slot, httpEvents.responseStarted);
     auto started = monotonicTimeMs();
     std::string failure;
     std::string platformCode;
@@ -6118,18 +6418,22 @@ public:
       if (slot->timing && slot->timing->kind == "binding") slot->timing->emit();
       // Only a call with an outcome to report (a Durable Object's [do] line) needs its limit code: limitCode() reads the
       // process's event pipe three times.
-      slot->report(tracked->status(), slot->outcome ? limitCode() : std::string());
+      report(tracked->status(), slot->outcome ? limitCode() : std::string());
       co_return;
     } catch (const kj::Exception& error) {
       answered = true;
       if (slot->process) slot->process->snapshotAfterFailure();
-      if (tracked->hasStarted()) { slot->report(tracked->status(), limitCode()); throw; }
+      if (tracked->hasStarted()) { report(tracked->status(), limitCode()); throw; }
       failure = error.getDescription().cStr();
       if (slot->process) platformCode = rpcFailureCode(error);
     }
     co_await refuse(*tracked, failure, platformCode);
   }
 private:
+  void report(uint status, const std::string& code) {
+    if (httpEvents.outcome) httpEvents.outcome(status, code.c_str());
+    else slot->report(status, code);
+  }
   kj::Promise<void> refuseBeforeDispatch(Response& response, const InvocationRejection& refused,
       const char* source) {
     slot->decide(false);
@@ -6174,6 +6478,12 @@ private:
       KJ_IF_SOME(socket, tracked->releaseForwardedHandoff()) {
         // The peer's HTTP response still anchors its WebSocket. Its
         // lifetime is now independent from the ordinary attempt.
+        // Settle and drop the ordinary report producer before retaining the
+        // peer socket; otherwise its reserved attempt bytes live until close.
+        {
+          auto completed = std::exchange(httpEvents, {});
+          if (completed.requestFinished) completed.requestFinished();
+        }
         tracked = nullptr;
         slot->memory = nullptr;
         slot->requestLease.reset();
@@ -6190,20 +6500,11 @@ private:
   // A failure before the response started: the code the call's limits or its process say.
   kj::Promise<void> refuse(kj::HttpService::Response& tracked, const std::string& failure,
       const std::string& platformCode = "") {
-    auto code = limitCode();
-    const bool sqlReset = slot->threadedSql && isQueuedSqlReset(platformCode, failure);
-    if (platformCode == "NOT_SUPPORTED" || platformCode == "PROCESS_MEMORY_PRESSURE" ||
-        platformCode == "DO_CODE_UPDATED" || sqlReset ||
-        (slot->outboundPolicy && platformCode == "OUTBOUND_UNAVAILABLE") ||
-        (slot->threadedSql && platformCode == "SQL_LIMIT_EXCEEDED")) code = platformCode;
-    const bool unsupported = code == "NOT_SUPPORTED";
-    slot->report(unsupported ? 501 : 503, code.empty() ? "RESULT_UNCERTAIN" : code);
-    const auto reason = code == "DO_CODE_UPDATED" ? "Durable Object reset because its code was updated" :
-        code == "SQL_LIMIT_EXCEEDED" ? coworkerd::SQL_DEADLINE_REASON :
-        sqlReset ? coworkerd::SQL_RESET_REASON : failure;
-    auto rejection = kj::heap<LeaseRejectionHttpService>(headers, unsupported ? 501 : 503,
-        unsupported ? "Not Implemented" : "Service Unavailable",
-        rejectionJson(code.empty() ? "RESULT_UNCERTAIN" : code, reason, 0));
+    auto result = executionFailureResponse(limitCode(), platformCode, failure,
+        slot->threadedSql, slot->outboundPolicy);
+    report(result.status, result.code);
+    auto rejection = kj::heap<LeaseRejectionHttpService>(headers, result.status,
+        statusText(result.status), rejectionJson(result.code, result.reason, 0));
     co_await rejection->respond(tracked);
   }
   // The limit that ended the call, if one did ("" otherwise).
@@ -6217,12 +6518,15 @@ private:
   std::shared_ptr<AdmissionSlot> slot;
   const kj::HttpHeaderTable& headers;
   std::optional<double> localIngressAt;
+  coworkerd::ExecutionHttpCallbacks httpEvents;
 };
 class AdmissionDispatcher final: public rpc::EventDispatcher::Server {
 public:
   AdmissionDispatcher(rpc::EventDispatcher::Client inner, std::shared_ptr<AdmissionSlot> slot,
-      capnp::HttpOverCapnpFactory& factory, const kj::HttpHeaderTable& headers)
-      : inner(std::move(inner)), slot(std::move(slot)), factory(factory), headers(headers) {}
+      capnp::HttpOverCapnpFactory& factory, const kj::HttpHeaderTable& headers,
+      coworkerd::ExecutionHttpCallbacks httpEvents)
+      : inner(std::move(inner)), slot(std::move(slot)), factory(factory), headers(headers),
+        httpEvents(std::move(httpEvents)) {}
   kj::Promise<void> getHttpService(GetHttpServiceContext context) override {
     context.initResults().setHttp(factory.kjToCapnp(openHttpService()));
     // Resolution failures travel through the pipelined service and are classified there.
@@ -6259,7 +6563,8 @@ private:
       });
     }
     auto service = kj::heap<AdmissionHttpService>(
-        factory.capnpToKj(call.getHttp(), {}, kj::mv(onResponseComplete)), slot, headers, localIngressAt);
+        factory.capnpToKj(call.getHttp(), {}, kj::mv(onResponseComplete)), slot, headers, localIngressAt,
+        std::exchange(httpEvents, {}));
     phaseTiming("in-flight-wrapper", started, slot->process);
     return service;
   }
@@ -6267,11 +6572,13 @@ private:
   std::shared_ptr<AdmissionSlot> slot;
   capnp::HttpOverCapnpFactory& factory;
   const kj::HttpHeaderTable& headers;
+  coworkerd::ExecutionHttpCallbacks httpEvents;
 };
 rpc::EventDispatcher::Client trackAdmission(rpc::EventDispatcher::Client dispatcher,
     std::shared_ptr<AdmissionSlot> slot, capnp::HttpOverCapnpFactory& factory, const kj::HttpHeaderTable& headers,
-    capnp::CapabilityServerSet<rpc::EventDispatcher>& localDispatchers) {
-  return localDispatchers.add(kj::heap<AdmissionDispatcher>(std::move(dispatcher), std::move(slot), factory, headers));
+    capnp::CapabilityServerSet<rpc::EventDispatcher>& localDispatchers, coworkerd::ExecutionHttpCallbacks httpEvents) {
+  return localDispatchers.add(kj::heap<AdmissionDispatcher>(std::move(dispatcher), std::move(slot), factory, headers,
+      std::move(httpEvents)));
 }
 
 kj::Own<kj::HttpService> ServerCore::openLocalRootHttp(rpc::EventDispatcher::Client& dispatcher,
@@ -7154,7 +7461,8 @@ public:
 
   // `forwarded`: the call went to another node; `placedOn`: the node it went to.
   kj::Promise<rpc::EventDispatcher::Client> place(std::shared_ptr<const VersionDefinition> version,
-      ChildAllocation allocation, bool* forwarded = nullptr, std::string* placedOn = nullptr) {
+      ChildAllocation allocation, bool* forwarded = nullptr, std::string* placedOn = nullptr,
+      std::function<kj::Promise<OpenEvent>(ServerCore::RootPreparation, std::shared_ptr<AdmissionSlot>)> localOpen = {}) {
     if (allocation.timing) allocation.timing->treeId = allocation.treeId;
     pathMark(allocation.timing, "placement-start");
     const auto& config = server.placementConfig();
@@ -7252,8 +7560,10 @@ public:
             co_return InvocationAttempt{nullptr, server.refusal("LEASE_EXPIRED", "lease expired before execution", 410), true};
           }
           try {
-            auto opened = server.executeAllocated(version, allocation.ingressRoot ? "ingress" : "binding",
+            auto preparation = server.prepareAllocated(version, allocation.ingressRoot ? "ingress" : "binding",
                 allocation, slot, check, retired.get());
+            auto opened = localOpen ? co_await localOpen(kj::mv(preparation), slot)
+                : server.startExecutionPreparation(kj::mv(preparation));
             // Commit placement only after the native admission decision.
             co_await kj::mv(opened.ready);
             result = {std::move(opened.dispatcher), std::nullopt, false};
@@ -10409,7 +10719,21 @@ public:
       workerService = factory.capnpToKj(getHttp.getHttp());
     }
     if (webSocket) opened.dispatcher = nullptr;
-    if (!webSocket) server.recordHttpForward(direct);
+    if (!webSocket) {
+      server.recordHttpForward(direct);
+      co_await coworkerd::relayExecutionHttp(tasks,
+          kj::mv(workerService).attach(kj::mv(getHttp)), std::move(opened), requestLease,
+          server.clock(), method, kj::mv(url), kj::mv(headers), requestBody, response, coworkerd::HttpRelayHooks{
+        .headers = [timing](uint) { pathMark(timing, "response-headers"); },
+        .complete = [] { return wallTimeMsForTest(); },
+        .lateFailure = [this, target = std::move(target)](const kj::Exception& error, uint64_t completedAt) {
+          server.lateBackendFailure(target, error, completedAt);
+        },
+      });
+      pathMark(timing, "response-end");
+      if (timing) timing->emit();
+      co_return;
+    }
     auto exchange = kj::heap<Exchange>(server, response, method, timing, std::move(target),
         std::move(requestLease), std::move(webSocket), localUpgrade);
     auto& ref = *exchange;
@@ -10979,6 +11303,123 @@ private:
   }
 };
 
+// Owned only by CONTROL. Native lease transitions come from the accepting
+// owner's reserved reports, never from a delayed capability destruction time.
+struct PreparedIngressLifetime {
+  explicit PreparedIngressLifetime(ServerCore& server): server(server), timing(pathTiming("ingress")) {
+    server.ingressBegin();
+  }
+  ~PreparedIngressLifetime() {
+    releaseLegacyLease();
+    end();
+  }
+  void releaseLegacyLease() {
+    if (!lease || nativeLeaseReports) return;
+    const auto at = releasedAtNanos ? releasedAtNanos->load(std::memory_order_acquire) : -1;
+    lease->abandonAt(at >= 0 ? kj::origin<kj::TimePoint>() + at * kj::NANOSECONDS : server.clock().now());
+  }
+  void end() {
+    if (ended) return;
+    ended = true;
+    server.endThreadedColdRoute(coldRoute);
+    server.ingressEnd();
+  }
+  std::string coldRoute;
+  ServerCore& server;
+  SharedPathTiming timing;
+  std::shared_ptr<coworkerd::RequestLease> lease;
+  std::shared_ptr<std::atomic<int64_t>> releasedAtNanos;
+  bool nativeLeaseReports = false, ended = false;
+};
+
+class PreparedIngressResponseService final: public kj::HttpService {
+public:
+  PreparedIngressResponseService(kj::Own<kj::HttpService> inner,
+      std::shared_ptr<PreparedIngressLifetime> life)
+      : inner(kj::mv(inner)), life(std::move(life)) {}
+  kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
+      kj::AsyncInputStream& body, Response& response) override {
+    KJ_DEFER(life->end());
+    co_await inner->request(method, url, headers, body, response);
+  }
+private:
+  kj::Own<kj::HttpService> inner;
+  std::shared_ptr<PreparedIngressLifetime> life;
+};
+
+class LocalIngressExecutionPolicy final: public coworkerd::IngressExecutionPolicy {
+public:
+  LocalIngressExecutionPolicy(ServerCore& server, const kj::HttpHeaderTable& headers,
+      std::shared_ptr<AdmissionSlot> slot, std::shared_ptr<PreparedIngressLifetime> life, std::string target)
+      : server(server), headers(headers), slot(std::move(slot)), life(std::move(life)), target(std::move(target)) {}
+  kj::Promise<void> watchExit() override {
+    auto exit = slot->process->onExit().exclusiveJoin(server.ingressCutoff());
+    if (life->lease) exit = kj::mv(exit).exclusiveJoin(life->lease->whenClosed().then([]() -> kj::Promise<void> {
+      return KJ_EXCEPTION(DISCONNECTED, "caller lease ended during execution");
+    }));
+    return exit;
+  }
+  kj::Promise<coworkerd::IngressFailureResolution> failure(coworkerd::IngressExecutionFailure value) override {
+    server.drainExecutionReports();
+    auto error = coworkerd::tagRpcError(
+        kj::Exception(value.type, __FILE__, __LINE__, kj::str(value.detail.c_str())), value.code.c_str());
+    if (ServerCore::drainCut(error)) {
+      server.countCutIngress();
+      if (value.responseStatus != 0) co_return coworkerd::IngressFailureResolution{};
+      co_return refusal(503, "RESULT_UNCERTAIN", "request cut at the Server's drain deadline");
+    }
+    // Match the existing admission wrapper's crash observation/quarantine
+    // ordering before exposing its HTTP failure to the caller.
+    try { co_await slot->process->rejectAfterCrash(error.clone()); }
+    catch (const kj::Exception&) {}
+    server.drainExecutionReports();
+    if (value.opening) {
+      auto result = server.ordinaryOpenFailure(*slot, error);
+      server.observeLocalRefusal(result, "localIngress");
+      co_return coworkerd::IngressFailureResolution{kj::heap<LeaseRejectionHttpService>(
+          headers, result.status, statusText(result.status), refusalBody(result, slot->deadline))};
+    }
+    auto code = limitCode();
+    if (value.responseStatus != 0) {
+      slot->report(value.responseStatus, code);
+      co_return coworkerd::IngressFailureResolution{};
+    }
+    auto result = executionFailureResponse(std::move(code), rpcFailureCode(error), value.detail,
+        slot->threadedSql, slot->outboundPolicy);
+    slot->report(result.status, result.code);
+    co_return refusal(result.status, result.code, result.reason);
+  }
+  void responseDone(int64_t, uint64_t) override {
+    // Native reports retain the exact response-end/release timestamps and
+    // preserve their order even if CONTROL was delayed. Do not start a second
+    // lease deadline from receipt time (or replace a prior cancellation).
+    server.drainExecutionReports();
+    life->end();
+    pathMark(life->timing, "response-end");
+    if (life->timing) life->timing->emit();
+  }
+  void lateFailure(coworkerd::IngressExecutionFailure value, uint64_t completedAt) override {
+    auto error = coworkerd::tagRpcError(
+        kj::Exception(value.type, __FILE__, __LINE__, kj::str(value.detail.c_str())), value.code.c_str());
+    server.lateBackendFailure(target, error, completedAt);
+  }
+private:
+  std::string limitCode() const {
+    if (slot->process->processMemoryPressure()) return "PROCESS_MEMORY_PRESSURE";
+    if (slot->process->memoryLimitExceeded()) return "MEMORY_LIMIT_EXCEEDED";
+    if (slot->process->cpuLimitExceeded()) return "CPU_LIMIT_EXCEEDED";
+    return {};
+  }
+  coworkerd::IngressFailureResolution refusal(uint status, const std::string& code, const std::string& reason) {
+    return {kj::heap<LeaseRejectionHttpService>(headers, status, statusText(status), rejectionJson(code, reason, 0))};
+  }
+  ServerCore& server;
+  const kj::HttpHeaderTable& headers;
+  std::shared_ptr<AdmissionSlot> slot;
+  std::shared_ptr<PreparedIngressLifetime> life;
+  std::string target;
+};
+
 class GatewayService final: public coworkerd::SelectedIngressOwner, public kj::HttpServerCallbacks {
 public:
   GatewayService(
@@ -11004,6 +11445,49 @@ public:
     return requestSelected({}, method, url, headers, requestBody, response);
   }
 
+  bool usesNativeIngressPreparation() const override { return true; }
+
+  kj::Promise<std::optional<coworkerd::PreparedIngressResult>> prepareSelected(
+      std::shared_ptr<const coworkerd::SelectedIngressRequest> selected) override {
+    return prepareIngress(std::move(selected), nullptr);
+  }
+  kj::Promise<std::optional<coworkerd::PreparedIngressResult>> prepareSelectedWithTransport(
+      std::shared_ptr<const coworkerd::SelectedIngressRequest> selected,
+      coworkerd::IngressAttemptOpener& opener) override {
+    return prepareIngress(std::move(selected), &opener);
+  }
+  kj::Promise<std::optional<coworkerd::PreparedIngressResult>> prepareIngress(
+      std::shared_ptr<const coworkerd::SelectedIngressRequest> selected,
+      coworkerd::IngressAttemptOpener* opener) {
+    KJ_REQUIRE(selected != nullptr && selected->http.has_value());
+    // Compatibility must be decided before any live admission/preparation.
+    // Default placement needs the accepting owner's per-candidate callback.
+    // Compatibility without that callback must precede admission side effects.
+    const auto& selection = selected->selection;
+    if (selection.kind != coworkerd::DeploymentState::Selection::Kind::SELECTED ||
+        selection.version->assets || selected->path.starts_with("/__coworkerd/") ||
+        (!opener && server.placementConfig().ingressPlacement && !server.placementConfig().hasPlacement(selection.version->workerId)))
+      co_return std::nullopt;
+    kj::HttpHeaders headers(headerTable);
+    for (const auto& [name, value]: selected->http->headers) headers.addPtrPtr(name.c_str(), value.c_str());
+    if (headers.isWebSocket()) co_return std::nullopt;
+    auto life = std::make_shared<PreparedIngressLifetime>(server);
+    life->releasedAtNanos = selected->releasedAtNanos;
+    try {
+      co_return co_await prepareLocalIngress(std::move(selected), life, opener).exclusiveJoin(
+          server.ingressCutoff().then([]() -> std::optional<coworkerd::PreparedIngressResult> {
+        KJ_FAIL_REQUIRE("drain cutoff resolved without rejection");
+      }));
+    } catch (const kj::Exception& error) {
+      if (ServerCore::drainCut(error)) {
+        server.countCutIngress();
+        co_return preparedResponse(503, rejectionJson("RESULT_UNCERTAIN", "request cut at the Server's drain deadline", 0), life);
+      }
+      std::cerr << "[server] ingress preparation failed: " << cleanReason(error.getDescription().cStr()) << std::endl;
+      co_return preparedResponse(500, rejectionJson("RESULT_UNCERTAIN", "Coworkerd execution failed", 0), life);
+    }
+  }
+
   void observeForwardingRefusals(uint64_t count) override {
     InvocationRejection refusal{503, "OVERLOADED", ""};
     server.observeLocalRefusal(refusal, "localIngress", count);
@@ -11018,22 +11502,269 @@ public:
     });
     // A request (not a management endpoint) still in flight at the drain deadline is cut.
     if (!std::string_view(url.cStr()).starts_with("/__coworkerd/")) request = request.exclusiveJoin(server.ingressCutoff());
-    return request.catch_([this, ptr = tracked.get()](kj::Exception&& error)
-        -> kj::Promise<void> {
-      if (ServerCore::drainCut(error)) {
-        server.countCutIngress();
-        std::cerr << "[server] RESULT_UNCERTAIN: ingress request cut at the drain deadline" << std::endl;
-        if (ptr->hasStarted()) return std::move(error);
-        return sendText(*ptr, 503, "Service Unavailable",
-            rejectionJson("RESULT_UNCERTAIN", "request cut at the Server's drain deadline", 0), "application/json");
-      }
-      std::cerr << "[server] request failed: " << cleanReason(error.getDescription().cStr()) << std::endl;
-      if (ptr->hasStarted()) return std::move(error);
-      return ptr->sendError(500, "Coworkerd execution failed", headerTable);
+    return request.catch_([this, ptr = tracked.get()](kj::Exception&& error) -> kj::Promise<void> {
+      return requestFailure(*ptr, kj::mv(error));
     }).attach(std::move(tracked));
   }
 
 private:
+  kj::Promise<void> requestFailure(TrackingHttpResponse& response, kj::Exception error) {
+    if (ServerCore::drainCut(error)) {
+      server.countCutIngress();
+      std::cerr << "[server] RESULT_UNCERTAIN: ingress request cut at the drain deadline" << std::endl;
+      if (response.hasStarted()) return std::move(error);
+      return sendText(response, 503, "Service Unavailable",
+          rejectionJson("RESULT_UNCERTAIN", "request cut at the Server's drain deadline", 0), "application/json");
+    }
+    std::cerr << "[server] request failed: " << cleanReason(error.getDescription().cStr()) << std::endl;
+    if (response.hasStarted()) return std::move(error);
+    return response.sendError(500, "Coworkerd execution failed", headerTable);
+  }
+
+  struct LocalRootFailure { uint status; std::string body; };
+  struct LocalRootExecution {
+    ServerCore::RootPreparation preparation;
+    std::shared_ptr<AdmissionSlot> slot;
+    std::string targetKey;
+  };
+  using LocalRootPreparation = kj::OneOf<LocalRootFailure, LocalRootExecution>;
+
+  LocalRootFailure localFailure(const InvocationRejection& failure, double deadline) {
+    return {failure.status, refusalBody(failure, deadline)};
+  }
+
+  // Control-only local preparation, after live route/tenant, resource, asset,
+  // upgrade and placement checks in routeRequest. No client body or response
+  // enters this coroutine and it does not open the native execution transport.
+  // Re-admission after each asynchronous preparation retains the same slot.
+  kj::Promise<LocalRootPreparation> prepareLocalRoot(coworkerd::DeploymentState::Selection selected,
+      double deadline, std::shared_ptr<coworkerd::RequestLease> requestLease, SharedPathTiming timing) {
+    auto admitted = co_await server.admit(selected.version->workerId, true, deadline);
+    pathMark(timing, "admission-end");
+    if (admitted.refused) co_return localFailure(*admitted.refused, deadline);
+    auto slot = std::move(admitted.slot);
+    slot->timing = timing;
+    pathMark(timing, "code-start");
+    std::string unavailable;
+    unavailable = co_await server.ensureCode(*selected.version, deadline);
+    pathMark(timing, "code-end");
+    if (!unavailable.empty()) {
+      server.rejectVersionUnavailable(unavailable);
+      server.observeLocalRefusal(server.refusal("VERSION_UNAVAILABLE", unavailable, 409, true), "localIngress");
+      co_return LocalRootFailure{409, rejectionJson("VERSION_UNAVAILABLE", unavailable, deadline)};
+    }
+    if (remainingLeaseMs(deadline) == 0) {
+      auto failure = server.refusal("LEASE_EXPIRED", "lease expired before root execution", 410, true);
+      server.observeLocalRefusal(failure, "localIngress");
+      co_return localFailure(failure, deadline);
+    }
+    if (auto missing = server.secretRefusal(*selected.version, true)) {
+      server.observeLocalRefusal(*missing, "localIngress");
+      co_return LocalRootFailure{missing->status, rejectionJson(missing->code, missing->reason, deadline)};
+    }
+    auto current = co_await server.admit(selected.version->workerId, true,
+        deadline, true, false, nullptr, slot);
+    if (current.refused) co_return localFailure(*current.refused, deadline);
+    auto check = co_await server.loadCheck(selected.version, "", deadline, true);
+    if (check.refusal) {
+      server.observeLocalRefusal(*check.refusal, "localIngress");
+      if (check.refusal->code == "LOAD_FAILED")
+        server.loadFailed(*selected.version, *check.refusal, server.placementConfig().serverId, "ingress", false);
+      co_return localFailure(*check.refusal, deadline);
+    }
+    current = co_await server.admit(selected.version->workerId, true,
+        deadline, true, false, nullptr, slot);
+    if (current.refused) co_return localFailure(*current.refused, deadline);
+    try {
+      auto targetKey = selected.version->key();
+      auto execution = server.prepareRequest(std::move(selected.version), "ingress", std::move(selected.pins),
+          deadline, slot, check, std::move(requestLease));
+      co_return LocalRootExecution{kj::mv(execution), std::move(slot), std::move(targetKey)};
+    } catch (const ProcessUnavailable& error) {
+      auto failure = server.processRefusal(error, true);
+      server.observeLocalRefusal(failure, "localIngress");
+      co_return localFailure(failure, deadline);
+    }
+  }
+
+  coworkerd::PreparedIngressResult preparedResponse(uint status, std::string body,
+      std::shared_ptr<PreparedIngressLifetime> life) {
+    return coworkerd::PreparedIngressHttp{kj::heap<PreparedIngressResponseService>(
+        kj::heap<LeaseRejectionHttpService>(headerTable, status, statusText(status), std::move(body)), std::move(life))};
+  }
+
+  class PreparedLocalHttp final: public kj::HttpService {
+  public:
+    PreparedLocalHttp(GatewayService& owner, LocalRootExecution local,
+        std::shared_ptr<PreparedIngressLifetime> life, std::string host)
+        : owner(owner), local(kj::mv(local)), life(std::move(life)), host(std::move(host)) {}
+    ~PreparedLocalHttp() noexcept(false) {
+      life->releaseLegacyLease();
+    }
+    kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
+        kj::AsyncInputStream& body, Response& response) override {
+      auto tracked = kj::heap<TrackingHttpResponse>(response);
+      auto exchange = run(method, url, headers, body, *tracked).exclusiveJoin(owner.server.ingressCutoff());
+      return exchange.catch_([this, ptr = tracked.get()](kj::Exception&& error) {
+        return owner.requestFailure(*ptr, kj::mv(error));
+      }).attach(kj::mv(tracked), kj::defer([life = life] { life->end(); }));
+    }
+  private:
+    kj::Promise<void> run(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
+        kj::AsyncInputStream& body, Response& response) {
+      OpenEvent opened{nullptr, kj::READY_NOW};
+      std::optional<InvocationRejection> processFailure;
+      try { opened = owner.server.startExecutionPreparation(kj::mv(local.preparation)); }
+      catch (const ProcessUnavailable& error) { processFailure = owner.server.processRefusal(error, true); }
+      if (processFailure) {
+        owner.server.observeLocalRefusal(*processFailure, "localIngress");
+        co_return co_await owner.sendText(response, processFailure->status, statusText(processFailure->status),
+            refusalBody(*processFailure, local.slot->deadline), "application/json");
+      }
+
+      auto release = std::move(opened.requestReleased); opened.requestReleased = {};
+      KJ_DEFER(if (release) release((owner.server.clock().now() - kj::origin<kj::TimePoint>()) / kj::NANOSECONDS));
+      kj::Maybe<kj::Exception> failed;
+      try { co_await kj::mv(opened.ready); }
+      catch (const kj::Exception& error) { failed = error.clone(); }
+      KJ_IF_SOME(error, failed) {
+        const auto failure = owner.server.ordinaryOpenFailure(*local.slot, error);
+        owner.server.observeLocalRefusal(failure, "localIngress");
+        co_return co_await owner.sendText(response, failure.status, statusText(failure.status),
+            refusalBody(failure, local.slot->deadline), "application/json");
+      }
+      opened.ready = kj::READY_NOW;
+      co_await owner.forwarder.forward(std::move(opened), method, kj::str("http://", host.c_str(), url),
+          headers.clone(), body, response, life->lease, life->timing, local.targetKey, {});
+    }
+  private:
+    GatewayService& owner;
+    LocalRootExecution local;
+    std::shared_ptr<PreparedIngressLifetime> life;
+    std::string host;
+  };
+
+  class PreparedPlacedHttp final: public kj::HttpService {
+  public:
+    PreparedPlacedHttp(GatewayService& owner, rpc::EventDispatcher::Client dispatcher,
+        std::shared_ptr<PreparedIngressLifetime> life, std::string host, std::string target, bool proxy)
+        : owner(owner), dispatcher(std::move(dispatcher)), life(std::move(life)), host(std::move(host)),
+          target(std::move(target)), proxy(proxy) {
+      if (proxy) owner.server.proxyIngress(true);
+    }
+    ~PreparedPlacedHttp() noexcept(false) {
+      life->releaseLegacyLease();
+      if (proxy) owner.server.proxyIngress(false);
+    }
+    kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
+        kj::AsyncInputStream& body, Response& response) override {
+      KJ_REQUIRE(!used, "prepared placement already consumed"); used = true;
+      auto tracked = kj::heap<TrackingHttpResponse>(response);
+      auto exchange = owner.forwarder.forward({std::move(dispatcher), kj::READY_NOW}, method,
+          kj::str("http://", host.c_str(), url), headers.clone(), body, *tracked, life->lease,
+          life->timing, target, {}).exclusiveJoin(owner.server.ingressCutoff());
+      return exchange.catch_([this, ptr = tracked.get()](kj::Exception&& error) {
+        return owner.requestFailure(*ptr, kj::mv(error));
+      }).attach(kj::mv(tracked), kj::defer([life = life] { life->end(); }));
+    }
+  private:
+    GatewayService& owner;
+    rpc::EventDispatcher::Client dispatcher;
+    std::shared_ptr<PreparedIngressLifetime> life;
+    std::string host, target;
+    bool proxy, used = false;
+  };
+
+  kj::Promise<std::optional<coworkerd::PreparedIngressResult>> prepareLocalIngress(
+      std::shared_ptr<const coworkerd::SelectedIngressRequest> selected,
+      std::shared_ptr<PreparedIngressLifetime> life, coworkerd::IngressAttemptOpener* opener) {
+    const auto deadline = server.rootDeadline();
+    const auto reject = [&](const InvocationRejection& failure) {
+      server.observeLocalRefusal(failure, "localIngress");
+      return preparedResponse(failure.status, refusalBody(failure, deadline), life);
+    };
+    if (server.draining()) {
+      server.countDrainRefusal("localIngress");
+      co_return reject(server.drainingRefusal(true));
+    }
+    auto selection = selected->selection;
+    server.noteSelectedRoute(selection);
+    if (auto unavailable = server.selectedIngressRefusal(selection); !unavailable.first.empty())
+      co_return reject(server.refusal(unavailable.first, unavailable.second, 503, true));
+    if (auto unavailable = server.tenantUnavailable(coworkerd::tenantOf(selection.version->workerId)); !unavailable.empty())
+      co_return reject(server.refusal("TENANT_UNAVAILABLE", unavailable, 503, true));
+    if (server.requestDescriptorsOverBudget())
+      co_return reject(server.nodeResourceRefusal("node descriptors", true));
+    life->coldRoute = server.beginThreadedColdRoute(*selection.version);
+    if (!life->coldRoute.empty()) {
+      pathMark(life->timing, "cold-yield-start");
+      co_await coworkerd::yieldForIngress(server.clock());
+      pathMark(life->timing, "cold-yield-end");
+    }
+    if (life->timing) life->timing->target = selection.version->key();
+    pathMark(life->timing, "route");
+    if (auto refused = server.nodeDaemonMemoryRefusal(true, false)) co_return reject(*refused);
+    life->lease = std::make_shared<coworkerd::RequestLease>(server.clock());
+    if (server.placementConfig().ingressPlacement && !server.placementConfig().hasPlacement(selection.version->workerId)) {
+      KJ_REQUIRE(opener != nullptr);
+      auto allocation = server.allocateRoot(selection.pins, deadline);
+      allocation.requestLease = life->lease; allocation.timing = life->timing;
+      pathMark(life->timing, "allocate-root");
+      bool proxy = false, nativeOpened = false;
+      auto open = [&](ServerCore::RootPreparation preparation, std::shared_ptr<AdmissionSlot> slot)
+          -> kj::Promise<OpenEvent> {
+        auto grant = server.releaseIngressExecution(preparation);
+        if (!grant) co_return server.startExecutionPreparation(kj::mv(preparation));
+        auto policy = kj::heap<LocalIngressExecutionPolicy>(server, headerTable, slot, life, selection.version->key());
+        life->nativeLeaseReports = true;
+        kj::Maybe<kj::Exception> failure;
+        try { co_await opener->open({std::move(*grant), kj::mv(policy)}); }
+        catch (const kj::Exception& error) { failure = error.clone(); }
+        server.drainExecutionReports();
+        KJ_IF_SOME(error, failure) {
+          life->nativeLeaseReports = false;
+          try { co_await slot->process->rejectAfterCrash(error.clone()); }
+          catch (const kj::Exception&) {}
+          server.drainExecutionReports();
+          co_return co_await kj::Promise<OpenEvent>(error.clone());
+        }
+        nativeOpened = true;
+        co_return OpenEvent{nullptr, kj::READY_NOW};
+      };
+      auto dispatcher = co_await peerForwarder.place(selection.version, allocation, &proxy, nullptr, open);
+      if (nativeOpened) {
+        KJ_REQUIRE(!proxy);
+        server.recordHttpForward(true);
+        co_return coworkerd::PreparedIngressResult(coworkerd::PreparedIngressOpened{});
+      }
+      co_return coworkerd::PreparedIngressResult(coworkerd::PreparedIngressHttp{
+          kj::heap<PreparedPlacedHttp>(*this, std::move(dispatcher), life, selected->host,
+              selection.version->key(), proxy)});
+    }
+    auto localResult = co_await prepareLocalRoot(std::move(selection), deadline, life->lease, life->timing);
+    if (localResult.is<LocalRootFailure>()) {
+      auto& failure = localResult.get<LocalRootFailure>();
+      co_return preparedResponse(failure.status, std::move(failure.body), life);
+    }
+    auto& local = localResult.get<LocalRootExecution>();
+    try {
+      auto grant = server.releaseIngressExecution(local.preparation);
+      if (grant) {
+        life->nativeLeaseReports = true;
+        auto policy = kj::heap<LocalIngressExecutionPolicy>(server, headerTable, local.slot, life, local.targetKey);
+        server.recordHttpForward(true);
+        co_return coworkerd::PreparedIngressResult(coworkerd::PreparedIngressExecution{std::move(*grant), kj::mv(policy)});
+      }
+    } catch (const ProcessUnavailable& error) {
+      co_return reject(server.processRefusal(error, true));
+    }
+    // A fixture/nontransferable preparation already owns its reservation. Run
+    // exactly that preparation, rather than returning compatibility and doing
+    // route/admission/load/preparation a second time.
+    co_return coworkerd::PreparedIngressResult(coworkerd::PreparedIngressHttp{
+        kj::heap<PreparedLocalHttp>(*this, kj::mv(local), std::move(life), selected->host)});
+  }
+
   kj::Promise<void> routeRequest(
       kj::HttpMethod method,
       kj::StringPtr url,
@@ -11045,6 +11776,10 @@ private:
     if (auto refused = server.managementRefusal(url, headers); !refused.empty()) {
       server.managementRefused("ingress", method, url, refused);
       co_return co_await sendUnauthorized(response, headerTable);
+    }
+    if (method == kj::HttpMethod::POST && url == "/__coworkerd/test-control-pause" &&
+        coworkerd::pauseControlForTest()) {
+      co_return co_await sendText(response, 200, "OK", "resumed\n", "text/plain");
     }
     if (url == "/__coworkerd/probe") {
       // Liveness: the process serves, whatever its readiness or drain.
@@ -11283,8 +12018,14 @@ private:
       webSocket->versionId = selected.version->versionId;
     }
     auto requestLease = std::make_shared<coworkerd::RequestLease>(server.clock());
-    // The forwarder has already begun a normal drain after a complete response.
-    auto drainRequest = kj::defer([&requestLease]() { requestLease->abandon(); });
+    std::function<void(int64_t)> reportRequestReleased;
+    // After a complete response this release must leave its earlier drain
+    // unchanged. Before response completion it interrupts pending execution.
+    auto drainRequest = kj::defer([&requestLease, &reportRequestReleased, &timer = server.clock()] {
+      const auto at = timer.now();
+      if (reportRequestReleased) reportRequestReleased((at - kj::origin<kj::TimePoint>()) / kj::NANOSECONDS);
+      else requestLease->abandonAt(at);
+    });
     if (server.placementConfig().ingressPlacement && !server.placementConfig().hasPlacement(selected.version->workerId)) {
       auto allocation = server.allocateRoot(selected.pins, deadline);
       allocation.webSocketUpgrade = upgrade;
@@ -11303,54 +12044,19 @@ private:
           timing, selected.version->key(),
           std::move(webSocket));
     }
-    auto admitted = co_await server.admit(selected.version->workerId, true, deadline);
-    pathMark(timing, "admission-end");
-    if (admitted.refused) co_return co_await sendText(response, admitted.refused->status, statusText(admitted.refused->status), refusalBody(*admitted.refused, deadline),
-        "application/json");
-    auto slot = std::move(admitted.slot);
-    slot->timing = timing;
-    pathMark(timing, "code-start");
-    std::string unavailable;
-    unavailable = co_await server.ensureCode(*selected.version, deadline);
-    pathMark(timing, "code-end");
-    if (!unavailable.empty()) {
-      server.rejectVersionUnavailable(unavailable);
-      server.observeLocalRefusal(server.refusal("VERSION_UNAVAILABLE", unavailable, 409, true), "localIngress");
-      co_return co_await sendText(response, 409, "Conflict",
-          rejectionJson("VERSION_UNAVAILABLE", unavailable, deadline), "application/json");
+    auto preparedLocal = co_await prepareLocalRoot(std::move(selected), deadline, requestLease, timing);
+    if (preparedLocal.is<LocalRootFailure>()) {
+      auto& failure = preparedLocal.get<LocalRootFailure>();
+      co_return co_await sendText(response, failure.status, statusText(failure.status),
+          std::move(failure.body), "application/json");
     }
-    if (remainingLeaseMs(deadline) == 0) {
-      auto failure = server.refusal("LEASE_EXPIRED", "lease expired before root execution", 410, true);
-      server.observeLocalRefusal(failure, "localIngress");
-      co_return co_await sendText(response, 410, "Gone", refusalBody(failure, deadline), "application/json");
-    }
-    if (auto missing = server.secretRefusal(*selected.version, true)) {
-      server.observeLocalRefusal(*missing, "localIngress");
-      co_return co_await sendText(response, missing->status, statusText(missing->status),
-          rejectionJson(missing->code, missing->reason, deadline), "application/json");
-    }
-    auto current = co_await server.admit(selected.version->workerId, true,
-        deadline, true, false, nullptr, slot);
-    if (current.refused) co_return co_await sendText(response, current.refused->status, statusText(current.refused->status),
-        refusalBody(*current.refused, deadline), "application/json");
-    auto check = co_await server.loadCheck(selected.version, "", deadline, true);
-    if (check.refusal) {
-      server.observeLocalRefusal(*check.refusal, "localIngress");
-      if (check.refusal->code == "LOAD_FAILED")
-        server.loadFailed(*selected.version, *check.refusal, server.placementConfig().serverId, "ingress", false);
-      co_return co_await sendText(response, check.refusal->status, statusText(check.refusal->status),
-          refusalBody(*check.refusal, deadline), "application/json");
-    }
-    current = co_await server.admit(selected.version->workerId, true,
-        deadline, true, false, nullptr, slot);
-    if (current.refused) co_return co_await sendText(response, current.refused->status, statusText(current.refused->status),
-        refusalBody(*current.refused, deadline), "application/json");
+    auto& local = preparedLocal.get<LocalRootExecution>();
     std::optional<InvocationRejection> processFailure;
     try {
-    auto targetKey = selected.version->key();
-    auto opening = slot;
-    auto opened = server.open(std::move(selected.version), "ingress", std::move(selected.pins), deadline,
-        std::move(slot), check, requestLease);
+    auto opening = local.slot;
+    auto targetKey = std::move(local.targetKey);
+    auto opened = server.startExecutionPreparation(kj::mv(local.preparation));
+    reportRequestReleased = std::move(opened.requestReleased);
     try {
       co_await kj::mv(opened.ready);
     } catch (const kj::Exception& error) {
@@ -12278,7 +12984,7 @@ int run(Launch launch) {
       stackDirectory.string(), bindingSocketAddress, sourceSocketAddress, *io.provider, io.unixEventPort,
       *headerTable, suspects, serverConfig.memoryBudgetBytes);
   runtime.setHostCheckOomGuard([&hostCheck]() { return hostCheck.takeOomExposure(); });
-  runtime.setExecutionIncarnationProvider([&membership] { return membership->view().epoch; });
+  runtime.setExecutionIncarnation(membership->executionIncarnation());
   if (egressOn) runtime.enableEgress("unix:" + egressSocket);
   // The heartbeats announce the durable processes: a node without one is no Durable Object shard's default owner.
   membership->setDurableProcesses(runtime.durableProcesses());

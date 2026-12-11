@@ -1,5 +1,9 @@
 #pragma once
 
+#include "execution-budget-returns.h"
+#include "execution-destination.h"
+#include "execution-incarnation.h"
+#include "native-start-reports.h"
 #include <cstdint>
 #include <string>
 #include <utility>
@@ -18,6 +22,13 @@ struct ExecutionGrant {
   std::string definitionHash;
   std::string descriptor;
   bool threadedSql;
+  bool ordinaryCpuHeadroom = false;
+  std::shared_ptr<const ExecutionDestination> destination;
+  std::shared_ptr<const ExecutionIncarnationPublication> nodeIncarnation;
+  // Ordinary grants reserve this return before any transport can open.
+  std::optional<ExecutionBudgetReturns::Token> budgetReturn;
+  std::optional<NativeStartReports::Sender> nativeStart;
+  std::shared_ptr<const ExecutionClientState> clientState;
 
   ExecutionGrant(std::string invocationId, uint64_t invocationSequence, uint64_t leaseGeneration,
       std::string processId, uint64_t processGeneration, std::string definitionHash,
@@ -34,6 +45,10 @@ struct ExecutionGrant {
       const std::string& process, uint64_t generation) const {
     return invocationId == invocation && invocationSequence == sequence &&
         processId == process && processGeneration == generation;
+  }
+
+  bool destinationMatches() const {
+    return destination && destination->processId == processId && destination->generation == processGeneration;
   }
 };
 

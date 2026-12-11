@@ -1369,7 +1369,44 @@ struct BindingDescriptor {
 # Node-internal only: on a private socket pair between a forwarding loop and
 # its control owner. The ticket names an owned record in that node, never a
 # version or authorization supplied by a public HTTP client.
+interface IngressExecutionControl {
+  # Bound to one CONTROL preparation. No request/response body is transported.
+  watchExit @0 () -> () $Cxx.allowCancellation;
+  failure @1 (opening :Bool, responseStatus :UInt16, type :FailureType, detail :Text, code :Text)
+      -> (http :HttpService);
+  responseDone @2 (observedAtNanos :Int64, completedAtUnixMs :UInt64) -> (accepted :Bool);
+  lateFailure @3 (type :FailureType, detail :Text, completedAtUnixMs :UInt64, code :Text) -> (accepted :Bool);
+  enum FailureType {
+    failed @0;
+    overloaded @1;
+    disconnected @2;
+    unimplemented @3;
+  }
+}
+
+# Private accepting-owner callback. CONTROL retains candidate policy and waits
+# for native acceptance; the grant itself travels in the bounded local mailbox.
+interface IngressExecutionTransport {
+  openAttempt @0 (ticket :UInt64, control :IngressExecutionControl) -> () $Cxx.allowCancellation;
+}
+
 interface SelectedIngress {
   take @0 (ticket :UInt64) -> (http :HttpService);
   control @1 () -> (http :HttpService);
+  # Preparation carries only the ticket for owned metadata. An execution grant
+  # moves through the node-local one-shot return record, never as a capability
+  # or a public-client authorization. A native result also exports the policy
+  # for that grant; the receiver waits for both before opening it. Compatibility
+  # does no execution work and does not export a policy.
+  prepare @2 (ticket :UInt64, transport :IngressExecutionTransport) -> (result :Preparation, http :HttpService, control :IngressExecutionControl) $Cxx.allowCancellation;
+  enum Preparation {
+    compatibility @0;
+    native @1;
+    cancelled @2;
+    capacity @3;
+    # A one-shot HTTP result from preparation (refusal or an existing remote
+    # execution). It does not call compatibility routing/admission again.
+    preparedHttp @4;
+    openedNative @5;
+  }
 }

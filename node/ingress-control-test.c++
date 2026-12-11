@@ -1,0 +1,327 @@
+#include "ingress-execution-control.h"
+#include "ingress-execution-http.h"
+#include <capnp/rpc-twoparty.h>
+#include <kj/async-io.h>
+#include <thread>
+
+namespace {
+using namespace coworkerd;
+using Rpc = v1::rpc::IngressExecutionControl;
+struct State {
+  const std::thread::id owner = std::this_thread::get_id();
+  unsigned watched = 0, watchEnded = 0, failures = 0, completed = 0, late = 0, destroyed = 0;
+  int64_t at = 0;
+  uint64_t wall = 0;
+  bool holdFailure = false;
+  std::shared_ptr<NativeExecutionByteBudget> chargedMemory;
+  std::optional<IngressExecutionFailure> failure;
+  kj::Own<kj::PromiseFulfiller<void>> watchGate, failureGate;
+  void check() const { KJ_REQUIRE(owner == std::this_thread::get_id()); }
+};
+class Refusal final: public kj::HttpService {
+public:
+  explicit Refusal(const kj::HttpHeaderTable& headers): headers(headers) {}
+  kj::Promise<void> request(kj::HttpMethod, kj::StringPtr, const kj::HttpHeaders&,
+      kj::AsyncInputStream&, Response& response) override {
+    auto body = response.send(503, "Service Unavailable", kj::HttpHeaders(headers), uint64_t(7));
+    co_await body->write(kj::StringPtr("refused").asBytes());
+  }
+private:
+  const kj::HttpHeaderTable& headers;
+};
+class Policy final: public IngressExecutionPolicy {
+public:
+  Policy(State& state, const kj::HttpHeaderTable& headers): state(state), headers(headers) {}
+  ~Policy() noexcept(false) {
+    state.check();
+    if (state.chargedMemory) {
+      KJ_REQUIRE(state.chargedMemory->snapshot()[static_cast<size_t>(NativeExecutionBytes::INGRESS)] ==
+          INGRESS_CONTROL_BYTES, "policy state must remain charged through destruction");
+    }
+    ++state.destroyed;
+  }
+  kj::Promise<void> watchExit() override {
+    state.check(); ++state.watched;
+    auto signal = kj::newPromiseAndFulfiller<void>(); state.watchGate = kj::mv(signal.fulfiller);
+    co_await signal.promise.attach(kj::defer([this] { state.check(); ++state.watchEnded; }));
+  }
+  kj::Promise<IngressFailureResolution> failure(IngressExecutionFailure value) override {
+    state.check(); ++state.failures; state.failure = std::move(value);
+    if (state.holdFailure) {
+      auto signal = kj::newPromiseAndFulfiller<void>(); state.failureGate = kj::mv(signal.fulfiller);
+      co_await signal.promise;
+    }
+    if (state.failure->responseStatus != 0) co_return IngressFailureResolution{};
+    co_return IngressFailureResolution{kj::heap<Refusal>(headers)};
+  }
+  void responseDone(int64_t observedAtNanos, uint64_t completedAtUnixMs) override {
+    state.check(); ++state.completed; state.at = observedAtNanos; state.wall = completedAtUnixMs;
+  }
+  void lateFailure(IngressExecutionFailure value, uint64_t completedAtUnixMs) override {
+    state.check(); ++state.late; state.failure = std::move(value);
+    KJ_REQUIRE(completedAtUnixMs == state.wall);
+  }
+private:
+  State& state;
+  const kj::HttpHeaderTable& headers;
+};
+
+void run(unsigned mode) {
+  auto memory = std::make_shared<NativeExecutionByteBudget>(INGRESS_CONTROL_BYTES);
+  State state; state.chargedMemory = memory;
+  {
+    auto io = kj::setupAsyncIo(); auto& timer = io.provider->getTimer();
+    capnp::ByteStreamFactory bytes;
+    kj::HttpHeaderTable::Builder builder;
+    capnp::HttpOverCapnpFactory factory(bytes, builder, capnp::HttpOverCapnpFactory::LEVEL_2);
+    auto headers = builder.build();
+    auto control = newIngressExecutionControl(kj::heap<Policy>(state, *headers), factory, memory);
+    KJ_REQUIRE(control.has_value() && memory->snapshot()[static_cast<size_t>(NativeExecutionBytes::INGRESS)] ==
+        INGRESS_CONTROL_BYTES);
+    capnp::TwoPartyServer server(kj::mv(*control)); control.reset();
+    auto pipe = io.provider->newTwoWayPipe(); server.accept(kj::mv(pipe.ends[0]));
+    capnp::TwoPartyClient client(*pipe.ends[1]); auto rpc = client.bootstrap().castAs<Rpc>();
+    auto pumpUntil = [&](auto condition) {
+      const auto end = timer.now() + 3 * kj::SECONDS;
+      while (!condition() && timer.now() < end) timer.afterDelay(kj::MILLISECONDS).wait(io.waitScope);
+      KJ_REQUIRE(condition(), "control policy RPC condition timed out");
+    };
+    auto failure = [&](bool opening, uint16_t status, kj::StringPtr detail) {
+      auto request = rpc.failureRequest(); request.setOpening(opening); request.setResponseStatus(status);
+      request.setType(Rpc::FailureType::DISCONNECTED); request.setDetail(detail); request.setCode("PROCESS_MEMORY_PRESSURE"); return request.send();
+    };
+    auto done = [&] {
+      auto request = rpc.responseDoneRequest(); request.setObservedAtNanos(1234567); request.setCompletedAtUnixMs(8123);
+      return request.send();
+    };
+    auto late = [&](uint64_t at) {
+      auto request = rpc.lateFailureRequest(); request.setCompletedAtUnixMs(at);
+      request.setType(Rpc::FailureType::FAILED); request.setDetail("late result"); request.setCode("DO_CODE_UPDATED"); return request.send();
+    };
+    if (mode == 0 || mode == 1) {
+      auto watched = rpc.watchExitRequest().send(); pumpUntil([&] { return state.watched == 1; });
+      KJ_REQUIRE(kj::runCatchingExceptions([&] { rpc.watchExitRequest().send().wait(io.waitScope); }) != kj::none);
+      state.watchGate->reject(KJ_EXCEPTION(DISCONNECTED, "fixture generation exited"));
+      KJ_REQUIRE(kj::runCatchingExceptions([&] { watched.wait(io.waitScope); }) != kj::none);
+      auto result = failure(mode == 0, mode == 0 ? 0 : 200, "native transport ended").wait(io.waitScope);
+      KJ_REQUIRE(state.watchEnded == 1 && state.failures == 1 && state.failure->opening == (mode == 0) &&
+          state.failure->responseStatus == (mode == 0 ? 0 : 200) &&
+          state.failure->type == kj::Exception::Type::DISCONNECTED && state.failure->detail == "native transport ended" &&
+          state.failure->code == "PROCESS_MEMORY_PRESSURE");
+      KJ_REQUIRE(result.hasHttp() == (mode == 0), "started responses cannot receive a replacement body");
+      if (mode == 0) {
+        class Response final: public kj::HttpService::Response {
+        public:
+          kj::Own<kj::AsyncOutputStream> send(uint status, kj::StringPtr, const kj::HttpHeaders&,
+              kj::Maybe<uint64_t> length) override {
+            KJ_REQUIRE(status == 503 && length.orDefault(0) == 7); ++sent; return kj::heap<kj::NullStream>();
+          }
+          kj::Own<kj::WebSocket> acceptWebSocket(const kj::HttpHeaders&) override { KJ_FAIL_REQUIRE("unexpected upgrade"); }
+          unsigned sent = 0;
+        } response;
+        auto http = factory.capnpToKj(result.getHttp()); kj::NullStream body;
+        http->request(kj::HttpMethod::GET, "/", kj::HttpHeaders(*headers), body, response).wait(io.waitScope);
+        KJ_REQUIRE(response.sent == 1);
+      }
+      KJ_REQUIRE(kj::runCatchingExceptions([&] { failure(false, 0, "duplicate").wait(io.waitScope); }) != kj::none);
+      KJ_REQUIRE(state.failures == 1);
+    } else if (mode == 2) {
+      {
+        auto watched = rpc.watchExitRequest().send(); pumpUntil([&] { return state.watched == 1; });
+      }
+      pumpUntil([&] { return state.watchEnded == 1; });
+      KJ_REQUIRE(kj::runCatchingExceptions([&] { late(8123).wait(io.waitScope); }) != kj::none);
+      KJ_REQUIRE(state.late == 0 && done().wait(io.waitScope).getAccepted());
+      KJ_REQUIRE(!done().wait(io.waitScope).getAccepted() && state.completed == 1 && state.at == 1234567);
+      KJ_REQUIRE(kj::runCatchingExceptions([&] { late(8124).wait(io.waitScope); }) != kj::none);
+      KJ_REQUIRE(late(8123).wait(io.waitScope).getAccepted() && !late(8123).wait(io.waitScope).getAccepted());
+      KJ_REQUIRE(state.late == 1 && state.failure->detail == "late result" && state.failure->code == "DO_CODE_UPDATED");
+      KJ_REQUIRE(kj::runCatchingExceptions([&] { failure(false, 0, "after response").wait(io.waitScope); }) != kj::none);
+      KJ_REQUIRE(state.failures == 0);
+    } else if (mode == 3) {
+      state.holdFailure = true;
+      auto pending = failure(false, 0, "delayed classification");
+      pumpUntil([&] { return state.failureGate.get() != nullptr; });
+      KJ_REQUIRE(done().wait(io.waitScope).getAccepted()); state.failureGate->fulfill();
+      KJ_REQUIRE(!pending.wait(io.waitScope).hasHttp() && state.failures == 1 && state.completed == 1,
+          "a late policy result cannot reopen a completed response");
+    } else if (mode == 4) {
+      const std::string detail(INGRESS_FAILURE_BYTES + 1, 'x');
+      failure(false, 0, detail.c_str()).wait(io.waitScope);
+      KJ_REQUIRE(state.failure->detail == "execution failure detail exceeded metadata limit",
+          "oversized unredacted text must be replaced, never partially copied");
+    } else {
+      auto request = rpc.failureRequest(); request.setType(static_cast<Rpc::FailureType>(65535));
+      KJ_REQUIRE(kj::runCatchingExceptions([&] { request.send().wait(io.waitScope); }) != kj::none);
+      KJ_REQUIRE(state.failures == 0);
+    }
+  }
+  KJ_REQUIRE(state.destroyed == 1 && memory->snapshot() == NativeExecutionByteBudget::Totals{});
+}
+struct HttpState {
+  unsigned calls = 0, ended = 0, responses = 0, status = 0, closed = 0;
+  unsigned nativeStarted = 0, nativeFinished = 0;
+  std::string bytes;
+  kj::Own<kj::PromiseFulfiller<void>> gate;
+};
+class TestBackend final: public kj::HttpService {
+public:
+  TestBackend(HttpState& state, unsigned mode, const std::string& code): state(state), mode(mode), code(code) {}
+  kj::Promise<void> request(kj::HttpMethod, kj::StringPtr, const kj::HttpHeaders& headers,
+      kj::AsyncInputStream&, Response& response) override {
+    ++state.calls; KJ_DEFER(++state.ended);
+    if (mode == 1) throw tagRpcError(KJ_EXCEPTION(FAILED, "fixture failed before headers"), code.c_str());
+    if (mode == 7) {
+      const std::string text(INGRESS_FAILURE_BYTES + 1, 'x');
+      throw tagRpcError(KJ_EXCEPTION(FAILED, text.c_str()), code.c_str());
+    }
+    if (mode != 4 && mode != 5) {
+      auto output = response.send(200, "OK", headers, uint64_t(mode == 2 ? 4 : 3));
+      co_await output->write(kj::StringPtr("abc").asBytes());
+      if (mode == 2) KJ_FAIL_REQUIRE("fixture failed after partial body");
+    }
+    auto signal = kj::newPromiseAndFulfiller<void>(); state.gate = kj::mv(signal.fulfiller);
+    co_await signal.promise;
+  }
+private:
+  HttpState& state;
+  unsigned mode;
+  const std::string& code;
+};
+class TestResponse final: public kj::HttpService::Response {
+public:
+  explicit TestResponse(HttpState& state): state(state) {}
+  class Output final: public kj::AsyncOutputStream {
+  public:
+    explicit Output(HttpState& state): state(state) {}
+    ~Output() noexcept(false) { ++state.closed; }
+    kj::Promise<void> write(kj::ArrayPtr<const kj::byte> bytes) override {
+      state.bytes.append(reinterpret_cast<const char*>(bytes.begin()), bytes.size()); return kj::READY_NOW;
+    }
+    kj::Promise<void> write(kj::ArrayPtr<const kj::ArrayPtr<const kj::byte>> pieces) override {
+      for (auto bytes: pieces) state.bytes.append(reinterpret_cast<const char*>(bytes.begin()), bytes.size());
+      return kj::READY_NOW;
+    }
+    kj::Promise<void> whenWriteDisconnected() override { return kj::NEVER_DONE; }
+  private:
+    HttpState& state;
+  };
+  kj::Own<kj::AsyncOutputStream> send(uint status, kj::StringPtr, const kj::HttpHeaders&,
+      kj::Maybe<uint64_t>) override {
+    KJ_REQUIRE(state.responses++ == 0, "client received a second response");
+    state.status = status; return kj::heap<Output>(state);
+  }
+  kj::Own<kj::WebSocket> acceptWebSocket(const kj::HttpHeaders&) override { KJ_FAIL_REQUIRE("unexpected upgrade"); }
+private:
+  HttpState& state;
+};
+class TaskErrors final: public kj::TaskSet::ErrorHandler {
+public:
+  void taskFailed(kj::Exception&& error) override { ++count; detail = error.getDescription().cStr(); }
+  unsigned count = 0;
+  std::string detail;
+};
+void runHttp(unsigned mode, const std::string& code = "OUTBOUND_UNAVAILABLE") {
+  auto memory = std::make_shared<NativeExecutionByteBudget>(
+      INGRESS_CONTROL_BYTES + IngressExecutionHttp::CLIENT_BYTES);
+  State state; state.chargedMemory = memory;
+  {
+    auto io = kj::setupAsyncIo(); auto& timer = io.provider->getTimer();
+    capnp::ByteStreamFactory bytes; kj::HttpHeaderTable::Builder builder;
+    capnp::HttpOverCapnpFactory factory(bytes, builder, capnp::HttpOverCapnpFactory::LEVEL_2);
+    auto headers = builder.build();
+    auto control = newIngressExecutionControl(kj::heap<Policy>(state, *headers), factory, memory);
+    capnp::TwoPartyServer server(kj::mv(*control)); control.reset();
+    auto pipe = io.provider->newTwoWayPipe(); server.accept(kj::mv(pipe.ends[0]));
+    capnp::TwoPartyClient client(*pipe.ends[1]);
+    TaskErrors errors; kj::TaskSet background(errors);
+    auto exhausted = std::make_shared<NativeExecutionByteBudget>(IngressExecutionHttp::CLIENT_BYTES - 1);
+    KJ_REQUIRE(kj::runCatchingExceptions([&] {
+      auto denied = std::make_shared<IngressExecutionHttp>(
+          client.bootstrap().castAs<Rpc>(), factory, timer, background, exhausted);
+    }) != kj::none);
+    KJ_REQUIRE(exhausted->snapshot() == NativeExecutionByteBudget::Totals{} && state.watched == 0,
+        "owner memory denial must precede CONTROL watch or execution");
+    auto owner = std::make_shared<IngressExecutionHttp>(client.bootstrap().castAs<Rpc>(), factory, timer, background, memory);
+    auto pumpUntil = [&](auto condition) {
+      const auto end = timer.now() + 3 * kj::SECONDS;
+      while (!condition() && timer.now() < end) timer.afterDelay(kj::MILLISECONDS).wait(io.waitScope);
+      KJ_REQUIRE(condition(), "HTTP control condition timed out");
+    };
+    pumpUntil([&] { return state.watched == 1; });
+    if (mode == 6) {
+      auto ready = owner->watchOpening(kj::NEVER_DONE);
+      state.watchGate->reject(KJ_EXCEPTION(DISCONNECTED, "fixture exited before admission"));
+      auto error = kj::runCatchingExceptions([&] { ready.wait(io.waitScope); });
+      KJ_REQUIRE(error != kj::none);
+      auto resolution = owner->openingFailure(KJ_ASSERT_NONNULL(error)).wait(io.waitScope);
+      KJ_REQUIRE(resolution.refusal.get() != nullptr && state.failures == 1 && state.failure->opening);
+    } else {
+      HttpState http; TestResponse response(http); kj::NullStream input;
+      OpenEvent opened{nullptr, kj::READY_NOW};
+      opened.httpEvents.responseStarted = [&] { ++http.nativeStarted; };
+      opened.httpEvents.requestFinished = [&] { ++http.nativeFinished; };
+      auto service = owner->wrapNative(kj::heap<TestBackend>(http, mode, code), opened, {});
+      KJ_REQUIRE(!opened.httpEvents.requestFinished, "native accounting must have a single owner");
+      auto relay = relayHttp(background, kj::mv(service), kj::HttpMethod::GET,
+          kj::str("http://fixture/"), kj::HttpHeaders(*headers), input, response, owner->hooks()).eagerlyEvaluate(nullptr);
+      if (mode == 4 || mode == 5) {
+        pumpUntil([&] { return http.gate.get() != nullptr; });
+        if (mode == 4) state.watchGate->reject(KJ_EXCEPTION(DISCONNECTED, "fixture exited during request"));
+      }
+      if (mode == 5) {
+        relay = nullptr;
+        KJ_REQUIRE(http.ended == 1 && http.responses == 0 && state.failures == 0 && state.completed == 0);
+      } else if (mode == 2) {
+        KJ_REQUIRE(kj::runCatchingExceptions([&] { relay.wait(io.waitScope); }) != kj::none);
+        KJ_REQUIRE(http.responses == 1 && http.status == 200 && http.bytes == "abc" && http.closed == 1);
+        KJ_REQUIRE(state.failures == 1 && state.failure->responseStatus == 200 && state.completed == 0);
+      } else {
+        timer.timeoutAfter(3 * kj::SECONDS, kj::mv(relay)).wait(io.waitScope);
+        if (mode == 0 || mode == 3) {
+          pumpUntil([&] { return http.gate.get() != nullptr && state.completed == 1; });
+          KJ_REQUIRE(http.bytes == "abc" && http.closed == 1 && !background.isEmpty() && http.ended == 0,
+              "response completion must release the writer before backend completion");
+          if (mode == 3) http.gate->reject(tagRpcError(KJ_EXCEPTION(FAILED, "fixture late failure"), code.c_str()));
+          else http.gate->fulfill();
+        } else {
+          KJ_REQUIRE(http.responses == 1 && http.status == 503 && http.bytes == "refused");
+          KJ_REQUIRE(state.failures == 1 && !state.failure->opening && state.failure->code == (mode == 4 ? "EXECUTION_FAILED" : code));
+          if (mode == 7) { KJ_REQUIRE(state.failure->detail == "execution failure detail exceeded metadata limit"); }
+        }
+        timer.timeoutAfter(3 * kj::SECONDS, background.onEmpty()).wait(io.waitScope);
+        KJ_REQUIRE(state.completed == 1 && state.at >= 0 && state.wall != 0);
+        KJ_REQUIRE(state.late == (mode == 3 ? 1 : 0));
+        if (mode == 3) { KJ_REQUIRE(state.failure->code == code); }
+        if (mode == 0 || mode == 3) { KJ_REQUIRE(state.failures == 0); }
+        KJ_REQUIRE(http.calls == 1 && http.ended == 1);
+      }
+      KJ_REQUIRE(http.nativeFinished == 1);
+      KJ_REQUIRE(http.nativeStarted == (mode == 0 || mode == 2 || mode == 3 ? 1 : 0),
+          "a CONTROL refusal is not a native execution response");
+    }
+    owner.reset();
+    pumpUntil([&] { return state.watchEnded == 1; });
+    KJ_REQUIRE(errors.count == 0, errors.detail.c_str());
+  }
+  KJ_REQUIRE(state.destroyed == 1 && memory->snapshot() == NativeExecutionByteBudget::Totals{});
+}
+}  // namespace
+
+int main(int argc, char**) {
+  if (argc > 1) {
+    for (unsigned mode = 0; mode < 8; ++mode) runHttp(mode);
+    for (const auto* code: {"NOT_SUPPORTED", "DO_CODE_UPDATED", "PROCESS_MEMORY_PRESSURE", "INGRESS_DRAIN_CUT"}) {
+      runHttp(1, code); runHttp(3, code);
+    }
+    return 0;
+  }
+  for (unsigned mode = 0; mode < 6; ++mode) run(mode);
+  State state;
+  auto memory = std::make_shared<NativeExecutionByteBudget>(INGRESS_CONTROL_BYTES - 1);
+  capnp::ByteStreamFactory bytes; kj::HttpHeaderTable::Builder builder;
+  capnp::HttpOverCapnpFactory factory(bytes, builder, capnp::HttpOverCapnpFactory::LEVEL_2);
+  auto headers = builder.build();
+  KJ_REQUIRE(!newIngressExecutionControl(kj::heap<Policy>(state, *headers), factory, memory));
+  KJ_REQUIRE(state.destroyed == 1 && memory->snapshot() == NativeExecutionByteBudget::Totals{});
+}
