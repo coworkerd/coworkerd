@@ -48,6 +48,8 @@ public:
       auto transport = std::make_shared<NativeExecutionTransport>();
       transport->ownerMemory = std::move(credit);
       transport->destination = destination;
+      transport->durableControl = destination->durableControl;
+      transport->threadedDurable = transport->durableControl != nullptr;
       transport->executionIncarnation = std::move(incarnation);
       transport->nodeOwner = owner;
       transport->nativeSockets = sockets;

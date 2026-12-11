@@ -57,11 +57,14 @@ capnp::Capability::Client newExecutionBudgetToken(ExecutionBudgetReturns::Token 
 OpenEvent NativeExecutionTransport::openGranted(ExecutionGrant grant,
     std::shared_ptr<capnp::MallocMessageBuilder> localProps,
     std::shared_ptr<RequestLease> localLease, std::function<void()> afterReport) {
-  KJ_REQUIRE(!threadedDurable && !grant.threadedSql && grant.nativeStart && grant.budgetReturn,
-      "ordinary native transport requires reserved start and budget returns");
+  KJ_REQUIRE(grant.nativeStart.has_value() && grant.budgetReturn.has_value() &&
+      (!grant.threadedSql || threadedDurable),
+      "native transport requires reserved start and budget returns");
   KJ_REQUIRE(grant.destinationMatches() && grant.destination == destination &&
       grant.nodeIncarnation != nullptr && grant.nodeIncarnation == executionIncarnation,
       "native execution grant names another destination or incarnation publication");
+  KJ_REQUIRE(durableControl == grant.destination->durableControl &&
+      threadedDurable == (durableControl != nullptr), "grant has another durable parent channel");
   auto matches = [&](ExecutionReturnId id) {
     return id.invocationSequence == grant.invocationSequence && id.leaseGeneration == grant.leaseGeneration &&
         id.processGeneration == grant.processGeneration;
@@ -82,9 +85,14 @@ OpenEvent NativeExecutionTransport::openGranted(ExecutionGrant grant,
       grant.processGeneration, std::make_shared<NativeInvocationOutcomes>(), grant.ordinaryCpuHeadroom,
       std::make_shared<NativeExecutionLifetime>(std::move(grant.clientState)),
       std::move(admitted), std::move(outcomes));
+  kj::Maybe<capnp::Capability::Client> budget;
+  std::shared_ptr<ExecutionBudgetReturns::Token> transferred;
+  if (threadedDurable) transferred = std::make_shared<ExecutionBudgetReturns::Token>(std::move(*grant.budgetReturn));
+  else budget = newExecutionBudgetToken(std::move(*grant.budgetReturn));
+  auto sqlLifetime = grant.threadedSql ? operation->lifetime : nullptr;
   auto result = open(std::move(grant.descriptor), std::move(localProps),
-      newExecutionBudgetToken(std::move(*grant.budgetReturn)), std::move(submitted), std::move(refused),
-      false, localLease, std::move(operation), {});
+      kj::mv(budget), std::move(submitted), std::move(refused),
+      grant.threadedSql, localLease, std::move(operation), {}, std::move(transferred));
   result.httpEvents.responseStarted = [source, flush] { source->httpResponseStarted(); flush(); };
   result.httpEvents.requestFinished = [source, flush] { source->httpRequestFinished(); flush(); };
   result.httpEvents.outcome = [source, flush](uint status, kj::StringPtr code) {
@@ -97,7 +105,8 @@ OpenEvent NativeExecutionTransport::openGranted(ExecutionGrant grant,
       localLease->beginDrainAt(kj::origin<kj::TimePoint>() + at * kj::NANOSECONDS);
       flush();
     };
-    result.requestReleased = [source, flush, localLease, reportLease](int64_t at) {
+    result.requestReleased = [source, flush, localLease, reportLease, sqlLifetime](int64_t at) {
+      if (sqlLifetime) sqlLifetime->sqlClientDisconnected();
       if (reportLease) source->requestReleased(at);
       localLease->abandonAt(kj::origin<kj::TimePoint>() + at * kj::NANOSECONDS);
       flush();
@@ -318,7 +327,7 @@ kj::Promise<NativeRpcSession::Use> NativeExecutionTransport::registerSharedSessi
     });
   }
   tasks.add(socket->onDisconnect().then([this, id, expected, identity = sharedExecutions.at(id).endpoint] {
-    if (durableBudgets) durableBudgets->control->cancelSessionSql(identity);
+    if (durableControl) durableControl->cancelSessionSql(identity);
     forgetSharedExecution(id, expected);
   }));
   tasks.add(socket->observeDrain([durable = threadedDurable, id, generation] {
@@ -375,7 +384,8 @@ kj::Promise<v1::rpc::EventDispatcher::Client> NativeExecutionTransport::openThre
     std::shared_ptr<capnp::MallocMessageBuilder> nativeProps, kj::Maybe<capnp::Capability::Client> budgetLifetime,
     std::function<void()> onDispatched, std::function<void(PreExecutionRefusal, kj::StringPtr)> onRefused,
     kj::Own<kj::PromiseFulfiller<void>> ready, kj::Own<kj::PromiseFulfiller<PreExecutionRefusal>> refused,
-    bool threadedSql, std::shared_ptr<RequestLease> lease, std::shared_ptr<NativeExecutionState> operation) {
+    bool threadedSql, std::shared_ptr<RequestLease> lease, std::shared_ptr<NativeExecutionState> operation,
+    std::shared_ptr<ExecutionBudgetReturns::Token> transferredBudget) {
   // The coroutine frame owns the payload. The view never outlives this send.
   const kj::StringPtr descriptor(ownedDescriptor.c_str(), ownedDescriptor.size());
   auto lifetime = shared_from_this();
@@ -574,8 +584,13 @@ kj::Promise<v1::rpc::EventDispatcher::Client> NativeExecutionTransport::openThre
       refuseOwner("native execution owner unavailable before submission");
     uint64_t budgetTicket = 0;
     bool ticketSubmitted = false;
+    const bool legacyBudget = !transferredBudget;
+    auto finishBudget = [parent = durableControl, registry = durableBudgets, legacyBudget](uint64_t ticket) {
+      if (legacyBudget) registry->finish(ticket);
+      else parent->finish(ticket);
+    };
     auto cancelBudget = kj::defer([&] {
-      if (budgetTicket != 0 && !ticketSubmitted) durableBudgets->finish(budgetTicket);
+      if (budgetTicket != 0 && !ticketSubmitted) finishBudget(budgetTicket);
     });
     bool reselected = false;
     const char* openKind = sharedSql ? "sql" : alarm ? "alarm" : socketEvent ? "socket"
@@ -600,6 +615,10 @@ kj::Promise<v1::rpc::EventDispatcher::Client> NativeExecutionTransport::openThre
         throw;
       }
       capnp::Capability::Client budgetToken = nullptr;
+      if (transferredBudget) {
+        KJ_REQUIRE(threadedDurable && durableControl != nullptr);
+        budgetTicket = durableControl->retain(transferredBudget, sharedMemory);
+      }
       KJ_IF_SOME(token, budgetLifetime) {
         if (threadedDurable) {
           KJ_REQUIRE(durableBudgets != nullptr && durableBudgets->control->isConnected(), "durable budget channel disconnected");
@@ -653,14 +672,14 @@ kj::Promise<v1::rpc::EventDispatcher::Client> NativeExecutionTransport::openThre
         sequence = attempt.sequence;
         if (threadedSql) {
           KJ_REQUIRE(budgetTicket != 0, "shared SQL must have a durable budget ticket");
-          if (!durableBudgets->control->reserveSql(budgetTicket, attempt, sharedMemory))
+          if (!durableControl->reserveSql(budgetTicket, attempt, sharedMemory))
             refuseCapacity("native SQL cancellation memory");
           auto identified = std::make_shared<NativeExecutionAttempt>(
               NativeExecutionAttempt{endpoint, kj::str(attempt.invocationId), sequence});
           operation->lifetime->closeSqlInput = [runtime = weak_from_this(), ticket = budgetTicket, identified,
               session = connection.weak()] {
             auto owner = runtime.lock();
-            if (!owner || !owner->durableBudgets->control->cancelSql(ticket)) return;
+            if (!owner || !owner->durableControl->cancelSql(ticket)) return;
             if (auto pending = session.lock()) {
               auto cancel = NativeExecutionAttempt{
                 identified->endpoint, kj::str(identified->invocationId), identified->sequence};
@@ -685,14 +704,14 @@ kj::Promise<v1::rpc::EventDispatcher::Client> NativeExecutionTransport::openThre
       });
       if (threadedSql) {
         // Observe an exact reply even if the local caller drops its wait.
-        submitted = kj::mv(submitted).then([registry = durableBudgets, ticket = budgetTicket](
+        submitted = kj::mv(submitted).then([parent = durableControl, finishBudget, ticket = budgetTicket](
             NativeExecutionOpenResult opened) {
           if (opened.is<NativeExecutionPrepared>()) {
             KJ_REQUIRE(opened.get<NativeExecutionPrepared>().budgetAccepted,
                 "durable execution did not accept its SQL budget ticket");
-            registry->control->acknowledgeSql(ticket);
+            parent->acknowledgeSql(ticket);
           } else {
-            registry->finish(ticket);
+            finishBudget(ticket);
           }
           return opened;
         });
@@ -769,7 +788,7 @@ kj::Promise<v1::rpc::EventDispatcher::Client> NativeExecutionTransport::openThre
         traceOpen(denial.reason == Reason::FENCED ? "fenced"
             : denial.reason == Reason::RETIRING ? "retiring" : "refused");
         if (budgetTicket != 0) {
-          durableBudgets->finish(budgetTicket);
+          finishBudget(budgetTicket);
           budgetTicket = 0;
         }
         ticketSubmitted = false;

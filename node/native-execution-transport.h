@@ -31,6 +31,7 @@ public:
   bool threadedDurable = false;
   kj::TaskSet* deferredDeletes = nullptr;
   std::shared_ptr<DurableBudgetRegistry> durableBudgets;
+  std::shared_ptr<DurableParentControl> durableControl;
   kj::Timer* timer = nullptr;
   std::shared_ptr<InvocationSocketBudget> nativeSockets;
   std::shared_ptr<NativeExecutionByteBudget> sharedMemory;
@@ -75,7 +76,7 @@ public:
       active += execution.socket->activeWriteBytes();
     }
   }
-  // Consumes only the owned ordinary grant. Props, lease, and report observer
+  // Consumes only the owned grant. Props, lease, and report observer
   // are constructed on THIS transport owner, never transferred from CONTROL.
   // The legacy CONTROL adapter supplies an immediate local report drain; an
   // accepting owner leaves that observer empty and uses the reserved channel.
@@ -88,19 +89,21 @@ public:
       std::function<void()> onDispatched, std::function<void(PreExecutionRefusal, kj::StringPtr)> onRefused,
       kj::Own<kj::PromiseFulfiller<void>> ready, kj::Own<kj::PromiseFulfiller<PreExecutionRefusal>> refused,
       bool threadedSql, std::shared_ptr<RequestLease> lease,
-      std::shared_ptr<NativeExecutionState> operation);
+      std::shared_ptr<NativeExecutionState> operation,
+      std::shared_ptr<ExecutionBudgetReturns::Token> transferredBudget = {});
   kj::Own<kj::NetworkAddress> address;
   OpenEvent open(std::string descriptor, std::shared_ptr<capnp::MallocMessageBuilder> nativeProps,
       kj::Maybe<capnp::Capability::Client> budgetLifetime, std::function<void()> onDispatched,
       std::function<void(PreExecutionRefusal, kj::StringPtr)> onRefused, bool threadedSql,
       std::shared_ptr<RequestLease> lease, std::shared_ptr<NativeExecutionState> operation,
-      std::shared_ptr<void> pendingDurableAdmission) {
+      std::shared_ptr<void> pendingDurableAdmission,
+      std::shared_ptr<ExecutionBudgetReturns::Token> transferredBudget = {}) {
     auto ready = kj::newPromiseAndFulfiller<void>();
     auto refusal = threadedDurable ? kj::newPromiseAndFulfiller<PreExecutionRefusal>()
         : kj::PromiseFulfillerPair<PreExecutionRefusal>{PreExecutionRefusal::NONE, {}};
     v1::rpc::EventDispatcher::Client dispatcher(openThreaded(std::move(descriptor), std::move(nativeProps),
         kj::mv(budgetLifetime), std::move(onDispatched), std::move(onRefused), kj::mv(ready.fulfiller),
-        kj::mv(refusal.fulfiller), threadedSql, std::move(lease), std::move(operation)));
+        kj::mv(refusal.fulfiller), threadedSql, std::move(lease), std::move(operation), std::move(transferredBudget)));
     if (pendingDurableAdmission) {
       // The application can drop its dispatcher before the child's cancel or
       // refusal arrives. Keep the charged preparation and its decision alive

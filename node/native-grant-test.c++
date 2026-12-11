@@ -4,6 +4,7 @@
 #include "execution-http.h"
 #include "ingress-execution-http.h"
 #include "execution-grant-handoff.h"
+#include "durable-parent-control.h"
 #include <capnp/compat/http-over-capnp.h>
 #include <cstring>
 #include <capnp/compat/json.h>
@@ -140,6 +141,8 @@ void ownerCacheBudget() {
 }
 struct ChildState {
   unsigned registrations = 0, opens = 0, calls = 0;
+  bool durable = false;
+  uint64_t budgetTicket = 0;
   bool staleReuse = false;
   bool holdRegistration = false;
   kj::Own<kj::PromiseFulfiller<void>> registrationGate;
@@ -192,11 +195,15 @@ public:
   kj::Promise<void> open(OpenContext context) override {
     const auto params = context.getParams();
     KJ_REQUIRE(NativeExecutionEndpoint::read(params.getAttempt().getEndpoint()) == endpoint);
-    KJ_REQUIRE((params.getOrdinaryCpuHeadroom() == (endpoint.nodeOwner == 1)) && params.hasBudgetLifetime() && params.hasLease());
+    if (state.durable) {
+      KJ_REQUIRE(!params.getOrdinaryCpuHeadroom() && !params.hasBudgetLifetime() && !params.hasLease());
+      state.budgetTicket = params.getBudgetTicket(); KJ_REQUIRE(state.budgetTicket != 0);
+    } else {
+      KJ_REQUIRE((params.getOrdinaryCpuHeadroom() == (endpoint.nodeOwner == 1)) && params.hasBudgetLifetime() && params.hasLease());
+    }
     KJ_REQUIRE(params.getAttempt().getInvocationId() == "grant-test" && params.getAttempt().getSequence() == 1);
     ++state.opens;
-    state.budget = params.getBudgetLifetime();
-    state.lease = params.getLease();
+    if (!state.durable) { state.budget = params.getBudgetLifetime(); state.lease = params.getLease(); }
     auto result = context.getResults().initResult();
     result.setAttempt(params.getAttempt());
     auto prepared = result.initPrepared();
@@ -227,7 +234,9 @@ kj::Promise<void> serve(kj::ConnectionReceiver& listener, ChildState& state, uin
   capnp::MallocMessageBuilder message;
   auto offer = message.initRoot<rpc::NativeExecutionRegistration>();
   capnp::JsonCodec().decode(kj::arrayPtr(body.data(), body.size()), offer);
-  KJ_REQUIRE(offer.getProcessIdentity() == "ordinary:9" && offer.getOrdinaryRoute().size() > 0);
+  KJ_REQUIRE(offer.getProcessIdentity() == "ordinary:9");
+  KJ_REQUIRE(state.durable ? offer.isDurableRouteJson() && offer.getDurableRouteJson().size() > 0
+      : offer.isOrdinaryRoute() && offer.getOrdinaryRoute().size() > 0);
   auto endpoint = NativeExecutionEndpoint::read(offer.getEndpoint());
   KJ_REQUIRE(endpoint.nodeOwner == owner && endpoint.nodeIncarnation == "epoch" && endpoint.processGeneration == 9);
   endpoint.executionOwner = 3; endpoint.executionIncarnation = 4; endpoint.sessionIncarnation = 5;
@@ -328,7 +337,7 @@ private:
   PolicyState& state;
 };
 
-void runGrant(uint64_t owner, bool retire, bool releaseFirst = false, bool http = false, bool binding = false) {
+void runGrant(uint64_t owner, bool retire, bool releaseFirst = false, bool http = false, bool binding = false, bool durable = false) {
   auto memory = std::make_shared<NativeExecutionByteBudget>(64ull << 20);
   auto sockets = std::make_shared<InvocationSocketBudget>(64);
   NativeStartReports reports(memory);
@@ -338,6 +347,8 @@ void runGrant(uint64_t owner, bool retire, bool releaseFirst = false, bool http 
   auto receiver = ExecutionGrantHandoff::reserve(memory); KJ_REQUIRE(receiver.has_value());
   std::promise<void> deliver;
   std::promise<int64_t> observed;
+  std::promise<uint64_t> parentTicket;
+  auto parent = durable ? std::make_shared<DurableParentControl>() : nullptr;
   std::promise<void> release;
   const auto control = std::this_thread::get_id();
   auto worker = std::async(std::launch::async, [&] {
@@ -364,7 +375,7 @@ void runGrant(uint64_t owner, bool retire, bool releaseFirst = false, bool http 
         kj::HttpHeaderTable::Builder builder;
         capnp::HttpOverCapnpFactory factory(bytes, builder, capnp::HttpOverCapnpFactory::LEVEL_2);
         auto headers = builder.build();
-        ChildState child;
+        ChildState child; child.durable = durable;
         if (http) { child.factory = &factory; child.headers = headers.get(); }
         auto serving = serve(*listener, child, owner).eagerlyEvaluate(nullptr);
         auto lease = std::make_shared<RequestLease>(timer);
@@ -427,6 +438,7 @@ void runGrant(uint64_t owner, bool retire, bool releaseFirst = false, bool http 
                 "local lease must advance while CONTROL consumption is paused");
             }
           }
+          parentTicket.set_value(child.budgetTicket);
           observed.set_value((timer.now() - kj::origin<kj::TimePoint>()) / kj::NANOSECONDS);
           release.get_future().get();
         }
@@ -434,7 +446,7 @@ void runGrant(uint64_t owner, bool retire, bool releaseFirst = false, bool http 
         auto retained = std::weak_ptr<NativeExecutionTransport>(transport);
         transport.reset();
         runtimes.collectRetired();
-        if (!retire) {
+        if (!retire && !durable) {
           KJ_REQUIRE(runtimes.size() == 1 && !retained.expired(),
               "retirement must retain runtime tasks through exported child lifetimes");
         }
@@ -459,15 +471,16 @@ void runGrant(uint64_t owner, bool retire, bool releaseFirst = false, bool http 
     try { deliver.set_exception(std::make_exception_ptr(std::runtime_error("control test ended"))); } catch (...) {}
     try { release.set_value(); } catch (...) {}
   });
-  auto destination = std::make_shared<ExecutionDestination>("ordinary", 9, address.get_future().get());
+  auto destination = std::make_shared<ExecutionDestination>("ordinary", 9, address.get_future().get(), parent);
   if (retire) destination->retire();
   auto start = reports.reserve(7, 80, 9); KJ_REQUIRE(start.has_value());
   const auto id = start->identity();
   auto client = ExecutionClientState::reserve(memory, id); KJ_REQUIRE(client != nullptr);
   const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
-  const auto descriptor = "{\"workerId\":\"tenant/app\",\"versionId\":\"v1\",\"definitionHash\":\"hash\","
+  auto descriptor = "{\"workerId\":\"tenant/app\",\"versionId\":\"v1\",\"definitionHash\":\"hash\","
       "\"invocationId\":\"grant-test\",\"rootSelection\":{},\"rootPlan\":{\"versionFingerprint\":\"revision\"},"
       "\"lease\":{\"expiresAtMonotonicMs\":" + std::to_string(ms + 30000) + "}}";
+  if (durable) descriptor.insert(1, "\"durableTestRoute\":{\"namespaceId\":\"ns\",\"objectId\":\"object\",\"dataEpoch\":1,\"shardEpoch\":1,\"openId\":1,\"definition\":\"hash\"},");
   ExecutionGrant grant("grant-test", 7, 80, "ordinary", 9, "hash", descriptor, false);
   grant.ordinaryCpuHeadroom = owner == 1; grant.destination = destination; grant.nodeIncarnation = epoch;
   grant.nativeStart = std::move(start); grant.clientState = client;
@@ -499,6 +512,11 @@ void runGrant(uint64_t owner, bool retire, bool releaseFirst = false, bool http 
   }
   if (!retire) destination->retire();
   release.set_value(); worker.get();
+  if (durable && !retire) {
+    KJ_REQUIRE(!budgets.take(), "dropping the receiving transport cannot return a durable parent ticket");
+    const auto ticket = parentTicket.get_future().get();
+    KJ_REQUIRE(ticket != 0); parent->finish(ticket); parent->finish(ticket);
+  }
   bool terminal = false;
   while (auto next = reports.take()) { KJ_REQUIRE(next->id == id); terminal |= next->terminal; }
   KJ_REQUIRE(terminal && reports.size() == 0);
@@ -618,6 +636,11 @@ void evictedRegistration() {
 }  // namespace
 int main(int argc, char** argv) {
   if (argc == 2 && kj::StringPtr(argv[1]) == "binding-drain") { bindingDrainDuringOpen(); return 0; }
+  if (argc == 2 && kj::StringPtr(argv[1]) == "durable") {
+    runGrant(1, false, false, false, true, true);
+    runGrant(2, false, true, false, true, true);
+    runGrant(3, true, false, false, true, true); return 0;
+  }
   KJ_REQUIRE(argc == 1);
   evictedRegistration();
   ownerCaches(1); ownerCaches(2); ownerCaches(4); ownerCacheBudget();

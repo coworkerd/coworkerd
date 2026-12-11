@@ -2833,7 +2833,8 @@ public:
         }
         auto r = std::make_shared<NativeExecutionTransport>();
         r->timer = &provider.getTimer();
-        auto destination = std::make_shared<ExecutionDestination>(p->id, p->generation, text);
+        auto destination = std::make_shared<ExecutionDestination>(p->id, p->generation, text,
+            p->durableBudgets ? p->durableBudgets->control : nullptr);
         r->address = co_await provider.getNetwork().parseAddress(destination->address.c_str());
         r->destination = destination;
         r->threadedDurable = p->durable;
@@ -2842,6 +2843,7 @@ public:
         r->sharedMemory = sharedMemory;
         r->executionIncarnation = executionIncarnation;
         r->durableBudgets = p->durableBudgets;
+        r->durableControl = destination->durableControl;
         r->deferredDeletes = &tasks;
         // parseAddress yielded: an aborted rotation or shutdown must not
         // publish a fresh accepting destination after retiring this process.

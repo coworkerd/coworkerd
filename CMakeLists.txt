@@ -269,6 +269,8 @@ add_executable(coworkerd-native-grant-test EXCLUDE_FROM_ALL
   node/native-grant-test.c++ node/native-execution-transport.c++)
 target_link_libraries(coworkerd-native-grant-test PRIVATE common)
 add_test(NAME node-native-grant-owner COMMAND coworkerd-native-grant-test)
+add_test(NAME node-durable-grant-owner COMMAND coworkerd-native-grant-test durable)
+set_tests_properties(node-durable-grant-owner PROPERTIES TIMEOUT 30)
 add_test(NAME node-binding-open-drain COMMAND coworkerd-native-grant-test binding-drain)
 set_tests_properties(node-binding-open-drain PROPERTIES TIMEOUT 30)
 set_tests_properties(node-native-grant-owner PROPERTIES TIMEOUT 30)
