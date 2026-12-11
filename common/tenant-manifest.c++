@@ -46,11 +46,11 @@ std::string string(Json::Reader object, const char* name) {
   return value.getString().cStr();
 }
 template <typename F>
-auto decoded(const std::string& bytes, F&& read) {
+auto decoded(const std::string& bytes, F&& read, unsigned maxDepth = 32) {
   capnp::MallocMessageBuilder message;
   auto json = message.initRoot<Json>();
   capnp::JsonCodec codec;
-  codec.setMaxNestingDepth(32);
+  codec.setMaxNestingDepth(maxDepth);
   codec.decodeRaw(kj::arrayPtr(bytes.data(), bytes.size()), json);
   KJ_REQUIRE(json.isObject(), "expected a JSON object");
   return read(json.asReader());
@@ -323,7 +323,7 @@ TenantManifest decodeTenantManifest(const std::string& bytes) {
       }
     }
     return manifest;
-  });
+  }, TENANT_POLICY_JSON_DEPTH);
 }
 
 bool sameContent(const TenantManifest& a, const TenantManifest& b) {

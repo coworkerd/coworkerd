@@ -1311,6 +1311,19 @@ struct InvocationDescriptor {
   durableObject @29 :DurableObjectTarget;
   # A trial load (and a load check): the Durable Object classes the version declares, checked among its exports.
   durableObjectClasses @30 :List(Text);
+  # Values for one local outbound-policy fetch; the node retains its role and
+  # accounting operation on the invocation lease, never in the Worker env.
+  outboundPolicy @31 :OutboundPolicy;
+
+  struct OutboundPolicy {
+    paramsJson @0 :Text;
+    source @1 :Source;
+    struct Source {
+      tenant @0 :Text;
+      worker @1 :Text;
+      version @2 :Text;
+    }
+  }
 
   struct Secret {
     name @0 :Text;
