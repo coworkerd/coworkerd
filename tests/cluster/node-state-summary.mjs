@@ -10,7 +10,6 @@ export function configureNodeStateSummary() {
     egress: {
       defaultPolicy: 'deny',
       clusterAddresses: [],
-      tenants: [{ tenant: tenantName, allowInternal: ['apiserver:8940'] }],
     },
     durableObjects: { processes: 0, peers: 0 },
   };
@@ -43,11 +42,12 @@ export async function nodeStateSummary(cluster) {
       assert.ok(node.configuration && typeof node.configuration.count === 'number');
       assert.ok(node.sandbox && typeof node.sandbox.mode === 'string');
     }
-  }, 20000, 300);
+  }, { timeout: 20000, interval: 300 });
 
   // 2. Deploy a Worker with trial load enabled: deployment confirms its tenant-index revision promptly via stored
   //    summaries, and tenant code still cannot reach the control plane (EGRESS_DENIED: cluster).
   const tenant = await cluster.tenant(tenantName);
+  await cluster.grantPrivateNetwork(tenant);
   const workerDir = join(cluster.directory, 'summary-deploy');
   await mkdir(workerDir, { recursive: true });
   await Promise.all([
@@ -117,7 +117,7 @@ export async function nodeStateSummary(cluster) {
         assert.ok(node.summaryAgeMs > beforeAgeByNode[node.nodeId],
           `${node.nodeId} summaryAgeMs did not advance: ${beforeAgeByNode[node.nodeId]} -> ${node.summaryAgeMs}`);
       }
-    }, 5000, 300);
+    }, { timeout: 5000, interval: 300 });
 
     // Tenant code still cannot reach control plane while store is down.
     await probeAll('while store is unavailable');
@@ -139,7 +139,7 @@ export async function nodeStateSummary(cluster) {
           assert.ok(Array.isArray(node.processes) && node.processes.length > 0, `${node.nodeId} missing last known processes`);
         }
       }
-    }, 20000, 400);
+    }, { timeout: 20000, interval: 400 });
 
     const statusCli = await cluster.runCowctl(['status'], { cwd: adminCliDir, token: cluster.admin });
     assert.match(statusCli, /unreachable at .*: object store could not be read since /);
@@ -158,7 +158,7 @@ export async function nodeStateSummary(cluster) {
       assert.equal(node.reachable, true, JSON.stringify(node));
       assert.equal(node.problem, undefined);
     }
-  }, 30000, 500);
+  }, { timeout: 30000, interval: 500 });
 
   const finalStats = await proxyStats();
   assert.equal(finalStats.blockedRequests, 0,
