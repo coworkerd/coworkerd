@@ -5050,7 +5050,7 @@ struct DurableLogChannelTest {
       update();
       if (cancel) {
         KJ_REQUIRE(log.ownerTailPages.active() == 1);
-        waiting = kj::Promise<DurableTailAnswer>(nullptr);
+        waiting = nullptr;
         KJ_REQUIRE(log.ownerTailPages.active() == 0);
         auto next = timer.timeoutAfter(2 * kj::SECONDS, log.readRemoteTailPage(ask, pageLimit));
         resume();

@@ -1338,7 +1338,7 @@ DurableLog::DurableLog(Settings settingsParam, const ObjectStoreConfig& storeCon
   if (const auto* v = std::getenv("COWORKERD_SLOW_FLUSH_FOR_TEST"); v != nullptr && *v != '\0') slowFlushForTest = v;
   if (const auto* v = std::getenv("COWORKERD_HOLD_PEER_ACK_FOR_TEST"); v != nullptr) peerAckGateForTest = v;
   if (const auto* v = std::getenv("COWORKERD_CUT_DURABLE_CHANNEL_FOR_TEST"); v != nullptr) cutChannelForTest = v;
-  if (settings.objectStore && !storeConfig.endpoint.empty()) {
+  if (enabled(settings, storeConfig)) {
     store.emplace(storeConfig, network, timer);
     workerStoreConfig = storeConfig;
     segmentCache = std::make_unique<SegmentDecodeCache>([this](std::string key) { return store->get(std::move(key)); },
@@ -1372,8 +1372,10 @@ void DurableLog::taskFailed(kj::Exception&& error) {
 }
 
 void DurableLog::log(const std::string& event, const std::string& fields) const {
-  std::cout << "[do-log] {\"event\":" << quote(event) << ",\"nodeId\":" << quote(settings.nodeId) << ",\"nodeEpoch\":\""
-            << nodeEpoch << "\"" << (fields.empty() ? "" : "," + fields) << "}" << std::endl;
+  auto line = "[do-log] {\"event\":" + quote(event) + ",\"nodeId\":" + quote(settings.nodeId) + ",\"nodeEpoch\":\"" +
+      std::to_string(nodeEpoch) + "\"" + (fields.empty() ? "" : "," + fields) + "}";
+  if (hooks.line) hooks.line(std::move(line));
+  else std::cout << line << std::endl;
 }
 
 kj::Promise<std::vector<std::filesystem::path>> DurableLog::objectDirectories(std::error_code& code, bool slice) {
@@ -3080,7 +3082,7 @@ kj::Promise<void> DurableLog::writeLogBatch(std::vector<LogAppend> batch, bool f
   };
   const auto epoch = nodeEpoch;
   auto outcome = co_await logWorker->submit(
-      [batch = std::move(batch), flush, epoch, limit = recordLimitBytes(), trigger = slowFlushForTest](int& fd) {
+      [batch = std::move(batch), flush, epoch, limit = recordLimitBytes(settings.config), trigger = slowFlushForTest](int& fd) {
     auto fail = [&](int error, size_t partialBytes, bool flushFailed) {
       if (fd >= 0) ::close(std::exchange(fd, -1));
       return Outcome{error, partialBytes, flushFailed, std::nullopt, {}};
@@ -3193,15 +3195,15 @@ void DurableLog::failLogWrites(const std::string& reason) {
     if (auto* object = objectOf(name)) markRepair(*object, reason);
 }
 
-uint64_t DurableLog::recordLimitBytes() const {
+uint64_t DurableLog::recordLimitBytes(const DurableLogConfig& config) {
   // The local FD uses UInt32 lengths. The fragment cap and peer RPC reader
   // are tighter bounds.
   const auto rawLimit = std::min({uint64_t(capnp::ReaderOptions().traversalLimitInWords * sizeof(capnp::word)),
-      uint64_t(RECORD_BYTES_LIMIT), settings.config.peerBufferBytes, uint64_t(UINT32_MAX)});
+      uint64_t(RECORD_BYTES_LIMIT), config.peerBufferBytes, uint64_t(UINT32_MAX)});
   return rawLimit > TAIL_RPC_HEADROOM_BYTES ? rawLimit - TAIL_RPC_HEADROOM_BYTES : 0;
 }
 
-uint64_t DurableLog::sqlWalFrameLimitBytes(const RootStorageRef& storage) const {
+uint64_t DurableLog::sqlWalFrameLimitBytes(const DurableLogConfig& config, const RootStorageRef& storage) {
   // takeRecord() encodes the canonical object identity, with an empty root facet
   // name. Reserve the WAL generation header that can accompany the first commit.
   LogRecord root;
@@ -3209,7 +3211,7 @@ uint64_t DurableLog::sqlWalFrameLimitBytes(const RootStorageRef& storage) const 
   root.storageId = storage.storageId;
   root.header.resize(32);
   const auto overhead = encodedLogRecordSize(root);
-  const auto limit = recordLimitBytes();
+  const auto limit = recordLimitBytes(config);
   KJ_REQUIRE(limit > overhead, "the recoverable record limit cannot fit a SQL WAL record");
   return limit - overhead;
 }
@@ -3301,7 +3303,7 @@ void DurableLog::takeRecord(Channel& channel, LogRecord&& record, uint64_t reque
   record.shardEpoch = object->shardEpoch;
   record.txn = heldFacet == object->facets.end() ? 1 : heldFacet->second.txn + 1;
   auto encoded = encodeLogRecord(record);
-  const auto limit = recordLimitBytes();
+  const auto limit = recordLimitBytes(settings.config);
   if (encoded.size() > limit) {
     ++recordLimitRefusals;
     const std::string reason = "the encoded WAL record exceeds the recoverable record limit";
@@ -7691,10 +7693,10 @@ kj::Promise<DurableLog::TailRecovery> DurableLog::fetchTails(
       const auto withinRetry = [&](auto request) {
         return retryBy ? timer.timeoutAt(*retryBy, kj::mv(request)) : kj::mv(request);
       };
-      const auto boundedPage = [&](kj::Promise<DurableTailAnswer> request,
-                                   std::shared_ptr<DurableTailConnection> active = {}) {
+      const auto boundedPage = [&]<typename Answer>(kj::Promise<Answer> request,
+                                                    std::shared_ptr<DurableTailConnection> active = {}) {
         const auto wait = retryBy ? std::max(0 * kj::MILLISECONDS, *retryBy - timer.now()) : pageWait;
-        auto timeout = timer.afterDelay(wait).then([active]() -> DurableTailAnswer {
+        auto timeout = timer.afterDelay(wait).then([active]() -> Answer {
           if (active && active->failed) active->failed();
           KJ_FAIL_REQUIRE("a tail page did not arrive within its transfer budget");
         });
@@ -7712,6 +7714,7 @@ kj::Promise<DurableLog::TailRecovery> DurableLog::fetchTails(
         ask.afterSeq = probe.after;
         ask.objectId = identity.objectId;
         DurableTailAnswer answer;
+        std::shared_ptr<void> staging;  // of a page from this node's disk, through its consumption
         auto transferAt = timer.now();
         if (probe.target.nodeId == settings.nodeId) {
           if (!owner) {
@@ -7740,7 +7743,9 @@ kj::Promise<DurableLog::TailRecovery> DurableLog::fetchTails(
           // scheduler decides whether it needs to start peer probes.
           if (answer.refusal.empty() && !disk.peerReads.empty()) {
             transferAt = timer.now();
-            answer = co_await boundedPage(readSelectedTailPage(ask, false, TAIL_ANSWER_BYTES, std::move(disk)));
+            auto held = co_await boundedPage(readSelectedTailPage(ask, false, TAIL_ANSWER_BYTES, std::move(disk)));
+            staging = std::move(held.staging);
+            answer = std::move(held);
             transferring += timer.now() - transferAt;
           }
         } else {
@@ -10050,14 +10055,14 @@ DurableTailAnswer DurableLog::tailFor(const DurableTailAsk& ask, bool remote) {
 }
 
 namespace {
-DurableTailAnswer refuseTail(std::string reason) {
-  DurableTailAnswer answer;
+DurableHeldTail refuseTail(std::string reason) {
+  DurableHeldTail answer;
   answer.refusal = std::move(reason);
   return answer;
 }
 }
 
-kj::Promise<DurableTailAnswer> DurableLog::readRemoteTail(DurableTailAsk ask) {
+kj::Promise<DurableHeldTail> DurableLog::readRemoteTail(DurableTailAsk ask) {
   return readRemoteTailPage(std::move(ask), TAIL_ANSWER_BYTES);
 }
 
@@ -10068,19 +10073,19 @@ kj::Own<void> DurableLog::tryReservePeerTailReply() {
   return kj::heap(std::move(lease));
 }
 
-kj::Promise<DurableTailAnswer> DurableLog::readRemoteTailPage(DurableTailAsk ask, size_t pageBytes) {
+kj::Promise<DurableHeldTail> DurableLog::readRemoteTailPage(DurableTailAsk ask, size_t pageBytes) {
   return readTailPage(std::move(ask), true, pageBytes);
 }
 
-kj::Promise<DurableTailAnswer> DurableLog::readTailPage(DurableTailAsk ask, bool remote, size_t pageBytes) {
+kj::Promise<DurableHeldTail> DurableLog::readTailPage(DurableTailAsk ask, bool remote, size_t pageBytes) {
   TailDiskPage disk;
   auto answer = tailForPage(ask, remote, pageBytes, &disk);
   if (!answer.refusal.empty()) return refuseTail(std::move(answer.refusal));
-  if (disk.reads.empty() && disk.peerReads.empty()) return std::move(answer);
+  if (disk.reads.empty() && disk.peerReads.empty()) return DurableHeldTail{std::move(answer), {}};
   return readSelectedTailPage(std::move(ask), remote, pageBytes, std::move(disk));
 }
 
-kj::Promise<DurableTailAnswer> DurableLog::readSelectedTailPage(
+kj::Promise<DurableHeldTail> DurableLog::readSelectedTailPage(
     DurableTailAsk ask, bool remote, size_t pageBytes, TailDiskPage disk) {
   const auto journal = hooks.peerJournal;
   if (!disk.peerReads.empty()) {
@@ -10158,9 +10163,8 @@ kj::Promise<DurableTailAnswer> DurableLog::readSelectedTailPage(
         ",\"lastSeq\":" + std::to_string(answer.lastSeq) + ",\"journalRecords\":" +
         std::to_string(disk.peerReads.size()) + ",\"journalBytes\":" + std::to_string(journalBytes) +
         ",\"elapsedUs\":" + std::to_string(elapsed) + ",\"more\":" + (answer.more ? "true" : "false"));
-    answer.holderStaging = std::move(disk.holderPermit);
   }
-  co_return std::move(answer);
+  co_return DurableHeldTail{std::move(answer), std::move(disk.holderPermit)};
 }
 
 // A peer answering a newer owner's tail request first raises its floor for the shard,
@@ -10803,7 +10807,7 @@ std::string DurableLog::json(const std::string& alarms) const {
     }
   }
   out << "]},\"settings\":{\"confirmTimeoutMs\":" << settings.config.confirmTimeoutMs << ",\"recoverTimeoutMs\":"
-      << settings.config.recoverTimeoutMs << ",\"recordLimitBytes\":\"" << recordLimitBytes()
+      << settings.config.recoverTimeoutMs << ",\"recordLimitBytes\":\"" << recordLimitBytes(settings.config)
       << "\",\"segmentIntervalMs\":" << settings.config.segmentIntervalMs
       << ",\"segmentBytes\":\"" << settings.config.segmentBytes << "\",\"snapshotBytes\":\""
       << settings.config.snapshotBytes << "\",\"objectBytes\":\"" << settings.config.objectBytes

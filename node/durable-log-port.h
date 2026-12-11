@@ -146,7 +146,9 @@ public:
   kj::Own<void> holdConnection(DurableLog::ObjectIdentity object, std::string processId, uint64_t generation);
   // What a WAL frame may take (DurableLog::sqlWalFrameLimitBytes). It follows from the settings alone, so it is no
   // question.
-  uint64_t sqlWalFrameLimitBytes(const RootStorageRef& storage) const { return durableLog.sqlWalFrameLimitBytes(storage); }
+  uint64_t sqlWalFrameLimitBytes(const RootStorageRef& storage) const {
+    return DurableLog::sqlWalFrameLimitBytes(config, storage);
+  }
   // A request to the object failed (DurableLog::objectFailed).
   void objectFailed(std::string namespaceId, std::string objectId, uint64_t shardEpoch, std::string kind, std::string reason);
   kj::Promise<std::optional<DurableLog::SocketOpenAuthority>> authorizeSocketOpen(DurableLog::ObjectIdentity object,
@@ -185,6 +187,7 @@ private:
   ObjectNews& newsOf(const DurableLog::ObjectIdentity& object);
 
   const std::string nodeId;
+  const DurableLogConfig config;
   kj::Timer& timer;
   std::shared_ptr<LoopMailbox> toControl, toLog;
   Events events;

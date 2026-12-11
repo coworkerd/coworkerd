@@ -249,8 +249,6 @@ struct DurableTailAsk {
   bool acceptMultipart = false;
 };
 struct DurableTailAnswer {
-  // A holder page keeps its staging reservation through consumption.
-  std::shared_ptr<void> holderStaging;
   std::vector<TransactionRecord> records;
   uint64_t firstSeq = 0, lastSeq = 0, droppedTo = 0;
   uint32_t count = 0;
@@ -261,6 +259,8 @@ struct DurableTailAnswer {
   // The session had failed before this page was asked for. Nothing was sent, and another session can be asked.
   bool sessionGone = false;
 };
+// What this node holds itself. A page from its disk keeps the reservation of the staging through its consumption.
+struct DurableHeldTail: DurableTailAnswer { std::shared_ptr<void> staging; };
 
 // A recovery destination may have expired out of live membership. Its old epoch
 // is still addressed: lease expiry alone does not destroy a process's tail.
@@ -355,6 +355,8 @@ public:
     // Component fixture for testing append receipts independently of the worker.
     std::function<kj::Promise<PeerJournalFile::Position>(PeerJournalSource, std::shared_ptr<const std::string>)>
         appendPeerJournal;
+    // Takes the log's lines. Without it they go to the standard output.
+    std::function<void(std::string line)> line;
   };
   DurableLog(Settings settings, const ObjectStoreConfig& store, kj::Network& network, kj::Timer& timer,
       kj::LowLevelAsyncIoProvider& lowLevel, MemberTable membership, Hooks hooks);
@@ -502,7 +504,8 @@ public:
   // step, so that another request cannot prepare these files for another generation in between.
   ObjectReservation reserveObject(const ObjectIdentity& identity, const std::string& processId,
       uint64_t generation, std::string_view definition = {});
-  uint64_t sqlWalFrameLimitBytes(const RootStorageRef& storage) const;
+  // The most that the frames of one record may take of a database's WAL.
+  static uint64_t sqlWalFrameLimitBytes(const DurableLogConfig& config, const RootStorageRef& storage);
   // What became of the process's attempts to give the node an object's sockets and to take them back. It lasts as long
   // as the object's files stay open. Only the socket control reads and writes it, never the log.
   struct SocketTransitions {
@@ -553,7 +556,7 @@ public:
   kj::Promise<void> dropPersistentIncoming(uint64_t streamId, size_t positions,
       kj::FunctionParam<uint64_t(size_t)> readPosition);
   bool persistentPeerControlsEnabled() const;
-  kj::Promise<DurableTailAnswer> readRemoteTail(DurableTailAsk ask);
+  kj::Promise<DurableHeldTail> readRemoteTail(DurableTailAsk ask);
   // A node may serialize one disk-backed holder reply into the transport at
   // a time. The returned reservation is independent of disk read staging.
   kj::Own<void> tryReservePeerTailReply();
@@ -577,7 +580,11 @@ public:
   // two counts of its tables among the memory's.
   std::string json(const std::string& alarms) const;
   std::string memoryJson(size_t reportedAlarms, size_t scheduledAlarms) const;
-  bool enabled() const { return settings.objectStore && store.has_value(); }
+  bool enabled() const { return store.has_value(); }
+  // The same, before there is a log.
+  static bool enabled(const Settings& settings, const ObjectStoreConfig& store) {
+    return settings.objectStore && !store.endpoint.empty();
+  }
 
   // ---- What the seed of a database needs (DatabaseSeed), on the event loop of this log ----
   // Whether this node may write for the shard that it took at this epoch, as far as the log knows.
@@ -987,9 +994,9 @@ private:
   };
   DurableTailAnswer tailForPage(const DurableTailAsk& ask, bool remote, size_t pageBytes,
       TailDiskPage* disk = nullptr);
-  kj::Promise<DurableTailAnswer> readRemoteTailPage(DurableTailAsk ask, size_t pageBytes);
-  kj::Promise<DurableTailAnswer> readTailPage(DurableTailAsk ask, bool remote, size_t pageBytes);
-  kj::Promise<DurableTailAnswer> readSelectedTailPage(DurableTailAsk ask, bool remote, size_t pageBytes, TailDiskPage disk);
+  kj::Promise<DurableHeldTail> readRemoteTailPage(DurableTailAsk ask, size_t pageBytes);
+  kj::Promise<DurableHeldTail> readTailPage(DurableTailAsk ask, bool remote, size_t pageBytes);
+  kj::Promise<DurableHeldTail> readSelectedTailPage(DurableTailAsk ask, bool remote, size_t pageBytes, TailDiskPage disk);
   kj::Promise<TransactionRecord> pageOwnerTailRecord(OwnerTailRead read);
   void noteOwnerWalRead(size_t bytes);
   static OwnerWalPart locateOwnerWalPart(TransactionPart part, uint64_t offset, uint64_t device, uint64_t inode,
@@ -1009,7 +1016,7 @@ private:
   kj::Promise<void> writeLogBatch(std::vector<LogAppend>, bool flush);
   void failLogWrites(const std::string& reason);
   void sendAppendedRecords(uint64_t from, uint64_t through);
-  uint64_t recordLimitBytes() const;
+  static uint64_t recordLimitBytes(const DurableLogConfig& config);
   void takeRecord(Channel& channel, LogRecord&& record, uint64_t request);
   void sendOne(PeerStream& peer, uint64_t sequence, const std::string& encoded);
   void sendRecord(PeerStream& peer, uint64_t sequence, const std::shared_ptr<const std::string>& encoded);

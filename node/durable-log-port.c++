@@ -59,7 +59,7 @@ std::shared_ptr<DurableTailConnection> tailHandle(const std::shared_ptr<LoopMail
 DurableLogPort::DurableLogPort(DurableLog::Settings settings, const ObjectStoreConfig& store, kj::Network& network,
     kj::Timer& timer, kj::LowLevelAsyncIoProvider& lowLevel, const MembershipView& membership,
     std::shared_ptr<NodeLease> lease, DurableLog::Hooks hooks)
-    : nodeId(settings.nodeId), timer(timer),
+    : nodeId(settings.nodeId), config(settings.config), timer(timer),
       toControl(std::make_shared<LoopMailbox>(timer, static_cast<kj::TaskSet::ErrorHandler&>(*this))),
       toLog(std::make_shared<LoopMailbox>(timer, static_cast<kj::TaskSet::ErrorHandler&>(*this))),
       durableLog(std::move(settings), store, network, timer, lowLevel, membership, asked(std::move(hooks))),
