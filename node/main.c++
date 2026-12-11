@@ -10466,7 +10466,6 @@ public:
           return rpc::ThreadedBootstrap::Client(kj::mv(owned));
         }()), rpcServer(kj::cp(bootstrap)) {}
 
-  rpc::ThreadedBootstrap::Client compatibility() override { return kj::cp(bootstrap); }
   void observeRpcFailure(const std::string& code) override { preparation->observeRpcFailure(code); }
   kj::Promise<rpc::EventDispatcher::Client> prepareBinding(
       std::shared_ptr<const coworkerd::SelectedIngressRequest> selected,

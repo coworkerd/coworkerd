@@ -629,11 +629,6 @@ public:
     bindingOwner->observeRpcFailure(context.getParams().getCode().cStr());
     return kj::READY_NOW;
   }
-  kj::Promise<void> bindingBootstrap(BindingBootstrapContext context) override {
-    KJ_REQUIRE(bindingOwner != nullptr, "Binding owner is not configured");
-    context.getResults().setBootstrap(bindingOwner->compatibility());
-    return kj::READY_NOW;
-  }
   kj::Promise<void> binding(BindingContext context) override {
     KJ_REQUIRE(bindingOwner != nullptr && context.getParams().hasTransport(), "Binding preparation requires its owners");
     auto selected = mailbox->take(context.getParams().getTicket());

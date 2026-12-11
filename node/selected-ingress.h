@@ -195,7 +195,6 @@ public:
   using Props = std::shared_ptr<capnp::MallocMessageBuilder>;
   using FallbackProps = std::function<kj::Promise<Props>()>;
   virtual ~BindingPreparationOwner() noexcept(false) = default;
-  virtual v1::rpc::ThreadedBootstrap::Client compatibility() = 0;
   virtual void observeRpcFailure(const std::string&) = 0;
   virtual kj::Promise<v1::rpc::EventDispatcher::Client> prepareBinding(
       std::shared_ptr<const SelectedIngressRequest>, IngressAttemptOpener&, FallbackProps) = 0;

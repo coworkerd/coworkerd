@@ -1410,8 +1410,7 @@ interface SelectedIngress {
   # does no execution work and does not export a policy.
   prepare @2 (ticket :UInt64, transport :IngressExecutionTransport) -> (result :Preparation, http :HttpService, control :IngressExecutionControl) $Cxx.allowCancellation;
   binding @3 (ticket :UInt64, transport :IngressExecutionTransport) -> (dispatcher :EventDispatcher) $Cxx.allowCancellation;
-  bindingBootstrap @4 () -> (bootstrap :ThreadedBootstrap);
-  bindingFailure @5 (code :Text) -> ();
+  bindingFailure @4 (code :Text) -> ();
   enum Preparation {
     compatibility @0;
     native @1;
