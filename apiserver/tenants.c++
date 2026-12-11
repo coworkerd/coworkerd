@@ -285,7 +285,12 @@ kj::Promise<ApiAnswer> updateTenant(ManifestStore& state, std::string tenantName
       const auto previous = tenant.hostnames;
       bool hostnamesChanged = false;
       if (auto problem = applyTenantFields(tenant, body->json, false, hostnamesChanged)) refuseWith(refused, *problem);
-      if (auto problem = co_await outboundConflict(state, tenant)) refuseWith(refused, *problem);
+      for (auto entry : body->json.getObject()) {
+        if (entry.getName() == "outbound") {
+          if (auto problem = co_await outboundConflict(state, tenant)) refuseWith(refused, *problem);
+          break;
+        }
+      }
       if (hostnamesChanged) {
         for (const auto& [other, record] : recordsOf(state)) {
           if (other == tenantName) continue;

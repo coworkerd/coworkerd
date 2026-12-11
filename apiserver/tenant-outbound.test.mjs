@@ -17,6 +17,7 @@ test('outbound tenant records persist, validate and expose only authorized confi
   const directory = await mkdtemp(join(tmpdir(), 'coworkerd-tenant-outbound-'));
   const objects = new Map();
   const reads = [];
+  let trials = 0;
   let child, closed, logs = '';
   const reply = (response, status, body = '') => response.writeHead(status, {
     'content-length': Buffer.byteLength(body),
@@ -27,6 +28,10 @@ test('outbound tenant records persist, validate and expose only authorized confi
     const parts = [];
     for await (const part of request) parts.push(part);
     const body = Buffer.concat(parts);
+    if (url.pathname === '/__coworkerd/trial-load') {
+      ++trials;
+      return reply(response, 200, JSON.stringify({ok: true, nodeId: 'fixture'}));
+    }
     if (url.searchParams.has('list-type')) {
       const prefix = url.searchParams.get('prefix');
       const entries = [...objects].filter(([key]) => key.startsWith(prefix)).map(([key, value]) =>
@@ -70,13 +75,18 @@ test('outbound tenant records persist, validate and expose only authorized confi
   const contentHash = createHash('sha256').update(source).digest('hex');
   const workers = [];
   for (const workerId of ['policy', 'helper']) {
-    const root = join(directory, workerId, 'v1');
-    await mkdir(root, { recursive: true });
-    await writeFile(join(root, 'index.js'), source);
-    workers.push({ workerId, activeVersion: 'v1', versions: [{ versionId: 'v1',
-      mainModule: 'index.js', contentHash,
-      bindings: workerId === 'policy' ? [{ name: 'TARGET_BINDING', workerId: 'helper' }] : [],
-    }] });
+    const versions = [];
+    for (const versionId of workerId === 'policy' ? ['v1', 'v2'] : ['v1']) {
+      const root = join(directory, workerId, versionId);
+      await mkdir(root, { recursive: true });
+      await writeFile(join(root, 'index.js'), source);
+      versions.push({versionId, mainModule: 'index.js', contentHash,
+        bindings: workerId === 'policy' ? [{
+          name: versionId === 'v1' ? 'TARGET_BINDING' : 'privateConfiguration', workerId: 'helper',
+        }] : [],
+      });
+    }
+    workers.push({workerId, activeVersion: 'v1', versions});
   }
   const manifest = join(directory, 'manifest.json');
   await writeFile(manifest, JSON.stringify({ compatibilityDate: '2026-10-01', workers,
@@ -85,6 +95,16 @@ test('outbound tenant records persist, validate and expose only authorized confi
   await execute(binary, ['tool', 'apply', '--storage-endpoint', endpoint, '--storage-bucket', 'coworkerd',
     '--tenant', 'platform', '--manifest', manifest, '--no-trial'],
     { env, timeout: 5000, killSignal: 'SIGKILL' });
+  // The operations tool also serves tenants without an administrator record.
+  // Seed that record before starting the API so its activation route can run.
+  const platformKey = [...objects.keys()].filter(key => /^tenants\/platform\/manifest\/\d+$/.test(key)).sort().at(-1);
+  const platformManifest = JSON.parse(objects.get(platformKey));
+  platformManifest.record = {name: 'platform', status: 'active'};
+  objects.set(platformKey, Buffer.from(JSON.stringify(platformManifest)));
+  objects.set(`members/fixture/${'1'.padStart(20, '0')}`, Buffer.from(JSON.stringify({
+    nodeId: 'fixture', epoch: '1', instance: 'fixture-instance', state: 'active',
+    address: `127.0.0.1:${store.address().port}`, startedAtUnixMs: Date.now(), writtenAtUnixMs: Date.now(),
+  })));
   const keyFile = join(directory, 'key.json');
   await writeFile(keyFile, JSON.stringify({ key: 'ab'.repeat(32) }), { mode: 0o600 });
   const config = join(directory, 'server.json');
@@ -116,7 +136,8 @@ test('outbound tenant records persist, validate and expose only authorized confi
   const ok = answer => { assert.equal(answer.status, 200, JSON.stringify(answer)); return answer.body; };
   const policy = { worker: 'platform/policy', entrypoint: 'Policy', params: { privateConfiguration: ['api.example'] } };
   const targetEntry = [...objects].find(([key, bytes]) =>
-    key.startsWith('definitions/') && JSON.parse(bytes).workerId === 'platform/policy');
+    key.startsWith('definitions/') && JSON.parse(bytes).workerId === 'platform/policy' &&
+    JSON.parse(bytes).versionId === 'v1');
   assert.ok(targetEntry, 'the tool stored the active policy definition');
   const [targetKey, targetBytes] = targetEntry;
   for (const broken of [undefined, Buffer.from('{}')]) {
@@ -163,6 +184,33 @@ test('outbound tenant records persist, validate and expose only authorized confi
   let current = ok(await request('tenants/customer')).tenant;
   assert.deepEqual(current.outbound, policy);
   assert.equal(current.egress.privateNetwork, true);
+  // A newly activated policy may collide with stored parameters. That closes
+  // calls through the policy, but must not prevent unrelated tenant changes.
+  ok(await request('tenants/platform/workers/policy/versions/v2:activate', 'POST'));
+  assert.equal(trials, 1, 'the real activation endpoint ran its trial');
+  const policyReads = () => reads.filter(key => key.startsWith('definitions/')).length;
+  const beforeQuota = policyReads();
+  const changedQuota = ok(await request('tenants/customer', 'PATCH', {quotas: {workers: 20}})).tenant;
+  assert.equal(changedQuota.quotas.workers, 20);
+  assert.deepEqual(changedQuota.outbound, policy);
+  assert.equal(policyReads(), beforeQuota, 'an unrelated PATCH does not read the policy definition');
+  const activeConflict = await request('tenants/customer', 'PATCH', {outbound: policy});
+  assert.equal(activeConflict.status, 409, JSON.stringify(activeConflict));
+  assert.equal(activeConflict.body.code, 'CONFLICT');
+  assert.match(JSON.stringify(activeConflict.body), /privateConfiguration/);
+  const [activeKey, activeBytes] = [...objects].find(([key, bytes]) =>
+    key.startsWith('definitions/') && JSON.parse(bytes).workerId === 'platform/policy' &&
+    JSON.parse(bytes).versionId === 'v2');
+  objects.delete(activeKey);
+  const beforeMissing = policyReads();
+  const changedWithoutPolicy = ok(await request('tenants/customer', 'PATCH', {quotas: {workers: 21}})).tenant;
+  assert.equal(changedWithoutPolicy.quotas.workers, 21);
+  assert.deepEqual(changedWithoutPolicy.outbound, policy);
+  assert.equal(policyReads(), beforeMissing, 'an unavailable policy does not block an unrelated PATCH');
+  const unavailable = await request('tenants/customer', 'PATCH', {outbound: policy});
+  assert.equal(unavailable.status, 503, JSON.stringify(unavailable));
+  assert.equal(unavailable.body.code, 'STORAGE_UNAVAILABLE');
+  objects.set(activeKey, activeBytes);
   ok(await request('tenants/customer', 'PATCH', { outbound: { worker: 'platform/next' } }));
   current = ok(await request('tenants/customer')).tenant;
   assert.deepEqual(current.outbound, { worker: 'platform/next', params: {} });
