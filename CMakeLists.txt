@@ -342,6 +342,7 @@ add_test(NAME durable-log-cannot-go-on COMMAND coworkerd-durable-channel-test lo
 add_test(NAME durable-log-short-silences COMMAND coworkerd-durable-channel-test log-short-silences)
 add_test(NAME durable-log-stands-still COMMAND coworkerd-durable-channel-test log-stands-still)
 add_test(NAME durable-log-loop-trace COMMAND coworkerd-durable-channel-test log-loop-trace)
+add_test(NAME durable-peer-limits COMMAND coworkerd-durable-channel-test peer-limits)
 add_test(NAME durable-index COMMAND coworkerd-durable-channel-test index)
 add_test(NAME durable-tail-equivalence COMMAND coworkerd-durable-channel-test tail)
 add_test(NAME durable-tail-negative-controls COMMAND coworkerd-durable-channel-test tail-negative)

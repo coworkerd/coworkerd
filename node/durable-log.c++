@@ -9398,6 +9398,17 @@ bool DurableLog::holdIncoming(PeerBuffer& buffer, LogRecord&& record, const std:
   return inserted;
 }
 
+void DurableLog::incomingGap(uint64_t streamId) {
+  auto found = incoming.find(streamId);
+  if (found == incoming.end()) return;
+  auto& buffer = found->second;
+  ++bufferRefusals;
+  if (!buffer.receiverEpoch) return clearIncomingFragment(buffer);
+  buffer.heldRetry.reset();
+  buffer.fragmentedJournalRetry.reset();
+  buffer.needsAppendStart = true;
+}
+
 // Legacy sessions still answer after memory admission. Protected sessions can
 // only grant credit through the append worker's receipt.
 DurableLog::AppendResult DurableLog::appendIncoming(uint64_t streamId, std::string_view bytes, bool partial) {
@@ -9477,10 +9488,7 @@ kj::Promise<DurableLog::AppendResult> DurableLog::appendPersistentIncoming(
   auto owner = pendingPeerAppendCallsByOwner.find(buffer.nodeId);
   if (pendingPeerAppendCalls >= MAX_PENDING_PEER_APPEND_CALLS ||
       (owner != pendingPeerAppendCallsByOwner.end() && owner->second >= MAX_PENDING_PEER_APPEND_CALLS_PER_OWNER)) {
-    buffer.heldRetry.reset();
-    buffer.fragmentedJournalRetry.reset();
-    buffer.needsAppendStart = true;
-    ++bufferRefusals;
+    incomingGap(streamId);
     return AppendResult{0, "full: too many persistent peer append calls are pending"};
   }
   // A rejected piece leaves a gap. Previously admitted calls keep their place

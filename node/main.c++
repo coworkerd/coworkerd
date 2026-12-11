@@ -7954,15 +7954,14 @@ class DurableDispatch;
 // its shards over.
 class DurableLogSinkServer final: public rpc::DurableLogSink::Server {
 public:
-  DurableLogSinkServer(coworkerd::DurableLogPort& log, uint64_t streamId, bool persistent)
-      : log(log), streamId(streamId), persistent(persistent) {}
+  DurableLogSinkServer(coworkerd::DurableLogPort& log, coworkerd::DurableLogPort::IncomingStream stream)
+      : log(log), stream(std::move(stream)) {}
 
   // Admitted persistent calls reply in request order. Queue saturation can
   // refuse immediately. The persistent owner accounts for replies in send order.
   kj::Promise<void> append(AppendContext context) override {
     const auto records = context.getParams().getRecords();
-    auto answer = log.appendIncoming(streamId, persistent,
-        std::string(reinterpret_cast<const char*>(records.begin()), records.size()),
+    auto answer = log.appendIncoming(stream, std::string(reinterpret_cast<const char*>(records.begin()), records.size()),
         context.getParams().getPartial(), context.getParams().getRecordOffset());
     context.releaseParams();
     const auto result = co_await answer;
@@ -7970,19 +7969,18 @@ public:
     if (!result.refusal.empty()) context.getResults().setRefused(result.refusal.c_str());
   }
   kj::Promise<void> trim(TrimContext context) override {
-    return log.trimIncoming(streamId, persistent, context.getParams().getUpTo());
+    return log.trimIncoming(stream, context.getParams().getUpTo());
   }
   kj::Promise<void> drop(DropContext context) override {
     std::vector<uint64_t> sequences;
     for (auto sequence : context.getParams().getSequences()) sequences.push_back(sequence);
     context.releaseParams();
-    return log.dropIncoming(streamId, persistent, std::move(sequences));
+    return log.dropIncoming(stream, std::move(sequences));
   }
 
 private:
   coworkerd::DurableLogPort& log;
-  uint64_t streamId;
-  bool persistent;
+  coworkerd::DurableLogPort::IncomingStream stream;
 };
 
 class PeerBootstrap final: public rpc::PeerServer::Server {
@@ -8014,10 +8012,10 @@ public:
     auto session = context.getParams().getSession();
     const bool persistent = session.getRequirePersistentAppend();
     KJ_REQUIRE(!persistent || authenticated, "protected peer streams need an authenticated CONNECT");
-    const auto streamId = co_await logPort.openIncoming({.nodeId = session.getNodeId().cStr(),
+    auto stream = co_await logPort.openIncoming({.nodeId = session.getNodeId().cStr(),
         .instance = session.getInstance().cStr(), .destinationEpoch = session.getDestinationEpoch().cStr(),
         .nodeEpoch = session.getNodeEpoch(), .firstSeq = session.getFirstSeq(), .persistent = persistent});
-    context.getResults().setSink(kj::heap<DurableLogSinkServer>(logPort, streamId, persistent));
+    context.getResults().setSink(kj::heap<DurableLogSinkServer>(logPort, std::move(stream)));
     context.getResults().setPersistentAppend(persistent);
   }
 

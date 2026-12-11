@@ -544,6 +544,8 @@ public:
     std::string refusal;
   };
   AppendResult appendIncoming(uint64_t streamId, std::string_view records, bool partial = false);
+  // A piece was refused before it came here: what the pieces before it have begun cannot be completed any more.
+  void incomingGap(uint64_t streamId);
   kj::Promise<AppendResult> appendPersistentIncoming(
       uint64_t streamId, std::string_view records, bool partial, uint32_t recordOffset);
   bool peerAckGateClosedForTest() const;

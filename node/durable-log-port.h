@@ -7,6 +7,7 @@
 #include "loop-mailbox.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <map>
 #include <optional>
@@ -34,6 +35,27 @@ template <> inline constexpr bool crossesLoops<DurableLog::PeerSink::Accepted> =
 // Of the log it has the pointer alone: only the control loop reads and writes what it points to, and any thread may
 // drop it.
 template <> inline constexpr bool crossesLoops<DurableLog::SocketOpenAuthority> = plainStruct<DurableLog::SocketOpenAuthority>;
+
+// What is on its way from one loop to the other. Whoever sends it adds a charge, which goes with the entry as one of its
+// arguments and ends when that has been delivered or dropped, on either thread.
+struct LoopLoad {
+  std::atomic<uint64_t> calls = 0, bytes = 0;
+
+  class Charge {
+  public:
+    Charge(uint64_t bytes, std::shared_ptr<LoopLoad> all, std::shared_ptr<LoopLoad> part = {})
+        : bytes(bytes), loads{std::move(all), std::move(part)} {
+      for (auto& load : loads) if (load) { ++load->calls; load->bytes += bytes; }
+    }
+    Charge(Charge&&) = default;
+    ~Charge() { for (auto& load : loads) if (load) { --load->calls; load->bytes -= bytes; } }
+
+  private:
+    uint64_t bytes;
+    std::array<std::shared_ptr<LoopLoad>, 2> loads;
+  };
+};
+template <> inline constexpr bool crossesLoops<LoopLoad::Charge> = true;
 
 // The durable log on an event loop of its own, and the control loop's end of it (docs/durable-log-loop.md). The port
 // belongs to the control loop, its LogSide to the thread of the log. They share nothing but `Shared`; everything else
@@ -118,13 +140,25 @@ public:
     uint64_t nodeEpoch = 0, firstSeq = 0;
     bool persistent = false;  // every append is on this node's disk before it is answered
   };
-  // Another node's log stream: its number, for the calls below, which the log handles in the order they are made.
-  kj::Promise<uint64_t> openIncoming(IncomingSession session);
-  kj::Promise<DurableLog::AppendResult> appendIncoming(uint64_t stream, bool persistent, std::string records,
-      bool partial, uint32_t recordOffset);
-  kj::Promise<void> trimIncoming(uint64_t stream, bool persistent, uint64_t through);
-  kj::Promise<void> dropIncoming(uint64_t stream, bool persistent, std::vector<uint64_t> sequences);
+  // Another node's log stream, for the calls below, which the log handles in the order they are made.
+  struct IncomingStream {
+    uint64_t number = 0;
+    bool persistent = false;
+    std::shared_ptr<LoopLoad> node;  // what is on its way to the log from this node
+    bool gap = false;                // a piece was refused that the log has not heard of
+  };
+  kj::Promise<IncomingStream> openIncoming(IncomingSession session);
+  kj::Promise<DurableLog::AppendResult> appendIncoming(IncomingStream& stream, std::string records, bool partial,
+      uint32_t recordOffset);
+  kj::Promise<void> trimIncoming(const IncomingStream& stream, uint64_t through);
+  kj::Promise<void> dropIncoming(const IncomingStream& stream, std::vector<uint64_t> sequences);
   kj::Promise<DurableTailReply> answerTail(DurableTailAsk ask, std::string destinationEpoch);
+  // What may be on its way from other nodes to the log. A peer does not send more bytes than this unanswered, apart from
+  // the piece that reaches it. Past a limit an append is refused as full and comes again, a tail too, and a trim is left
+  // to the next one. A drop is counted and never refused: a sender that opens a stream sends its drops first, so a node
+  // that stays loaded would never take the stream again. It is 8 bytes for each record, and the sender's records that
+  // it isolated bound how many there are.
+  static constexpr uint64_t MAX_PEER_CALLS = 4096, MAX_PEER_CALLS_PER_NODE = 1024, MAX_PEER_BYTES_PER_NODE = 8u << 20;
 
   // ---- The objects ----
   // The answers come in the order of the questions, and what they say can change on their way. Whoever uses one compares
@@ -219,6 +253,7 @@ private:
     std::map<ObjectKey, ObjectNews> news;
     LoopLines lines;
     LoopSignal<DurableLogPort> linesAdded{toControl, [](DurableLogPort& port) { port.shared.lines.write(); }};
+    const std::shared_ptr<LoopLoad> recordsToPeers = std::make_shared<LoopLoad>();
     std::atomic<uint64_t> turns = 0;  // counted up by the log's loop, at least every TURN_INTERVAL_MS
   };
   // What the thread is started with.
@@ -251,6 +286,11 @@ private:
   kj::Promise<OpenedSink> openSink(std::string node, uint64_t ownerEpoch, uint64_t firstSeq);
   kj::Promise<OpenedTail> openTail(DurableTailTarget target, DurableTailRound round);
   kj::Promise<void> watchTurns();
+  // Whether the node may send the log one more call now.
+  bool hasRoom(const LoopLoad& node) const {
+    return callsFromPeers->calls < MAX_PEER_CALLS && node.calls < MAX_PEER_CALLS_PER_NODE &&
+        node.bytes < MAX_PEER_BYTES_PER_NODE;
+  }
   // Asks about an object. While the log stands still nobody waits longer than a write waits for its confirmation, and
   // nothing more is asked: the request is refused and has not run.
   template <typename Answer, typename Func, typename... Args>
@@ -265,6 +305,8 @@ private:
   DurableLog::Hooks hooks;
   Events events;
   Shared shared;
+  const std::shared_ptr<LoopLoad> callsFromPeers = std::make_shared<LoopLoad>();
+  std::map<std::string, std::weak_ptr<LoopLoad>> peerLoads;  // by node, while it has a stream here
   // What the log holds of the control loop's. A call that is under way keeps its own reference.
   uint64_t lastOpened = 0, lastConnectionHold = 0;
   std::map<uint64_t, std::shared_ptr<kj::Own<DurableLog::PeerSink>>> sinks;

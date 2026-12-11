@@ -2,6 +2,7 @@
 
 #include "event-loop.h"
 #include "event-loop-trace.h"
+#include "memory-observation.h"
 #include "support.h"
 
 #include <iostream>
@@ -21,11 +22,12 @@ public:
   bool usesPersistentAppend() const override { return opened.persistent; }
   bool supportsMultipartAppend() const override { return opened.multipart; }
   kj::Promise<Accepted> append(std::string records, bool partial, uint32_t recordOffset) override {
+    const auto size = records.size();
     return side.end.ask<Accepted>(side.shared.toControl,
-        [](DurableLogPort& port, uint64_t number, std::string records, bool partial, uint32_t recordOffset) {
+        [](DurableLogPort& port, uint64_t number, std::string records, bool partial, uint32_t recordOffset, LoopLoad::Charge) {
       auto sink = port.sinks.at(number);
       return (*sink)->append(std::move(records), partial, recordOffset).attach(std::move(sink));
-    }, opened.sink.number(), std::move(records), partial, recordOffset);
+    }, opened.sink.number(), std::move(records), partial, recordOffset, LoopLoad::Charge(size, side.shared.recordsToPeers));
   }
   kj::Promise<void> trim(uint64_t upTo) override {
     return side.end.ask<void>(side.shared.toControl, [](DurableLogPort& port, uint64_t number, uint64_t upTo) {
@@ -370,8 +372,14 @@ void DurableLogPort::shardGone(const std::string& namespaceId, uint32_t shard, u
   }, namespaceId, shard, shardEpoch, reason, droppedAlarms);
 }
 
-kj::Promise<uint64_t> DurableLogPort::openIncoming(IncomingSession session) {
-  return end.ask<uint64_t>(shared.toLog, [](LogSide& side, IncomingSession session) {
+kj::Promise<DurableLogPort::IncomingStream> DurableLogPort::openIncoming(IncomingSession session) {
+  std::erase_if(peerLoads, [](const auto& entry) { return entry.second.expired(); });
+  auto& known = peerLoads[session.nodeId];
+  auto node = known.lock();
+  if (!node) known = node = std::make_shared<LoopLoad>();
+  KJ_REQUIRE(hasRoom(*node), "full: too many calls of other nodes wait for this node's log");
+  IncomingStream stream{0, session.persistent, node};
+  return end.ask<uint64_t>(shared.toLog, [](LogSide& side, IncomingSession session, LoopLoad::Charge) {
     KJ_REQUIRE(!session.persistent || side.log.persistentPeerControlsEnabled(),
         "protected peer streams need a persistent control lane");
     uint64_t stream = 0;
@@ -379,46 +387,64 @@ kj::Promise<uint64_t> DurableLogPort::openIncoming(IncomingSession session) {
         session.destinationEpoch, session.firstSeq, stream, session.persistent);
     KJ_REQUIRE(refusal.empty(), "this node does not take that Durable Object log stream", refusal.c_str());
     return stream;
-  }, std::move(session));
+  }, std::move(session), LoopLoad::Charge(0, callsFromPeers, node)).then([stream = std::move(stream)](uint64_t number) mutable {
+    stream.number = number;
+    return std::move(stream);
+  });
 }
 
-kj::Promise<DurableLog::AppendResult> DurableLogPort::appendIncoming(uint64_t stream, bool persistent,
-    std::string records, bool partial, uint32_t recordOffset) {
+kj::Promise<DurableLog::AppendResult> DurableLogPort::appendIncoming(IncomingStream& stream, std::string records,
+    bool partial, uint32_t recordOffset) {
   using Result = DurableLog::AppendResult;
+  if (!hasRoom(*stream.node)) {
+    stream.gap = true;
+    return Result{0, "full: too much of this node waits for the log of its peer"};
+  }
+  LoopLoad::Charge charge(records.size(), callsFromPeers, stream.node);
   // The records are not kept until the answer.
-  return end.ask<Result>(shared.toLog, [](LogSide& side, uint64_t stream, bool persistent, std::string records,
-      bool partial, uint32_t recordOffset) -> kj::Promise<Result> {
+  return end.ask<Result>(shared.toLog, [](LogSide& side, uint64_t stream, bool persistent, bool gap, std::string records,
+      bool partial, uint32_t recordOffset, LoopLoad::Charge) -> kj::Promise<Result> {
+    if (gap) side.log.incomingGap(stream);
     if (persistent) return side.log.appendPersistentIncoming(stream, records, partial, recordOffset);
     auto result = side.log.appendIncoming(stream, records, partial);
     const bool holdsRecord = !partial && result.refusal.empty() && result.accepted != 0;
     return side.holdAckForTest(stream, std::move(result), holdsRecord);
-  }, stream, persistent, std::move(records), partial, recordOffset);
+  }, stream.number, stream.persistent, std::exchange(stream.gap, false), std::move(records), partial, recordOffset,
+     kj::mv(charge));
 }
 
-kj::Promise<void> DurableLogPort::trimIncoming(uint64_t stream, bool persistent, uint64_t through) {
-  return end.ask<void>(shared.toLog, [](LogSide& side, uint64_t stream, bool persistent, uint64_t through)
+kj::Promise<void> DurableLogPort::trimIncoming(const IncomingStream& stream, uint64_t through) {
+  if (!hasRoom(*stream.node)) return kj::READY_NOW;
+  return end.ask<void>(shared.toLog, [](LogSide& side, uint64_t stream, bool persistent, uint64_t through, LoopLoad::Charge)
       -> kj::Promise<void> {
     if (persistent) return side.log.trimPersistentIncoming(stream, through);
     side.log.trimIncoming(stream, through);
     return kj::READY_NOW;
-  }, stream, persistent, through);
+  }, stream.number, stream.persistent, through, LoopLoad::Charge(0, callsFromPeers, stream.node));
 }
 
-kj::Promise<void> DurableLogPort::dropIncoming(uint64_t stream, bool persistent, std::vector<uint64_t> sequences) {
-  return end.ask<void>(shared.toLog, [](LogSide& side, uint64_t stream, bool persistent, std::vector<uint64_t> sequences)
-      -> kj::Promise<void> {
+kj::Promise<void> DurableLogPort::dropIncoming(const IncomingStream& stream, std::vector<uint64_t> sequences) {
+  LoopLoad::Charge charge(sequences.size() * sizeof(uint64_t), callsFromPeers, stream.node);
+  return end.ask<void>(shared.toLog, [](LogSide& side, uint64_t stream, bool persistent, std::vector<uint64_t> sequences,
+      LoopLoad::Charge) -> kj::Promise<void> {
     if (persistent) {
       return side.log.dropPersistentIncoming(stream, sequences.size(), [&](size_t index) { return sequences[index]; });
     }
     side.log.dropIncoming(stream, sequences);
     return kj::READY_NOW;
-  }, stream, persistent, std::move(sequences));
+  }, stream.number, stream.persistent, std::move(sequences), kj::mv(charge));
 }
 
 kj::Promise<DurableTailReply> DurableLogPort::answerTail(DurableTailAsk ask, std::string destinationEpoch) {
-  return end.ask<AnsweredTail>(shared.toLog, [](LogSide& side, DurableTailAsk ask, std::string destinationEpoch) {
+  if (callsFromPeers->calls >= MAX_PEER_CALLS) {
+    DurableTailReply full;
+    full.refusal = "full: too many calls of other nodes wait for this node's log";
+    return full;
+  }
+  return end.ask<AnsweredTail>(shared.toLog, [](LogSide& side, DurableTailAsk ask, std::string destinationEpoch,
+      LoopLoad::Charge) {
     return side.answerTail(std::move(ask), std::move(destinationEpoch));
-  }, std::move(ask), std::move(destinationEpoch)).then([](AnsweredTail answer) {
+  }, std::move(ask), std::move(destinationEpoch), LoopLoad::Charge(0, callsFromPeers)).then([](AnsweredTail answer) {
     DurableTailReply reply{std::move(answer.page), {}, {}};
     if (answer.staging) reply.staging = std::make_shared<LoopHandle<LogSide>>(kj::mv(answer.staging));
     if (answer.outbound) reply.outbound = kj::heap(kj::mv(answer.outbound));
@@ -561,7 +587,13 @@ kj::Promise<std::string> DurableLogPort::stateJson(std::string alarms) {
 kj::Promise<std::string> DurableLogPort::memoryJson(size_t reportedAlarms, size_t scheduledAlarms) {
   return askForState([](LogSide& side, size_t reportedAlarms, size_t scheduledAlarms) {
     return side.log.memoryJson(reportedAlarms, scheduledAlarms);
-  }, reportedAlarms, scheduledAlarms);
+  }, reportedAlarms, scheduledAlarms).then([fromPeers = callsFromPeers, toPeers = shared.recordsToPeers](std::string section) {
+    MemoryContainers between;
+    between.count("callsFromPeers", fromPeers->calls, fromPeers->bytes);
+    between.count("recordsToPeers", toPeers->calls, toPeers->bytes);
+    section.back() = ',';
+    return section + between.json().substr(1);
+  });
 }
 
 void DurableLogPort::taskFailed(kj::Exception&& error) {
