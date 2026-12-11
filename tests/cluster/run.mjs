@@ -44,7 +44,7 @@ import { durableWebSocketAdmission, forwardedWebSocketAdmission, webSocketResour
   from './websocket-resource-admission.mjs';
 import { forwardedParkedWebSocketHandoff, parkedWebSocketHomePeerProof, parkedWebSocketLifecycle, parkedWebSocketBusyHandoff }
   from './parked-websocket.mjs';
-import { acceptingBinding, acceptingDurableBinding } from './accepting-binding.mjs';
+import { acceptingBinding, acceptingDurableBinding, acceptingBindingUpgrade } from './accepting-binding.mjs';
 import { acceptingNativeHttp } from './accepting-native-http.mjs';
 import { acceptingNativeExit } from './accepting-native-exit.mjs';
 import { acceptingControlStall } from './accepting-control-stall.mjs';
@@ -181,7 +181,8 @@ function defaultSuites() {
     { selected: [['local-http-relay', localHttpRelay]], options: {
       singleNode: true, configureNode: configureLocalHttpRelay,
     } },
-    { selected: [['accepting-binding-durable', acceptingDurableBinding]], options: {
+    { selected: [['accepting-binding-durable', acceptingDurableBinding],
+      ['accepting-binding-upgrade', acceptingBindingUpgrade]], options: {
       singleNode: true, holdPeerAcks: false,
       configureNode: () => ({ ingressPlacement: false, placement: { subcalls: 'local' },
         processPool: { count: 1 }, durableObjects: { processes: 1, peers: 0 } }),
