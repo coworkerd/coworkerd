@@ -4,6 +4,7 @@
 #include "invocation-rejection.h"
 #include "native-resource-plan.h"
 #include "execution-grant-handoff.h"
+#include "ingress-execution-control.h"
 
 #include <kj/compat/http.h>
 #include <map>
@@ -119,6 +120,13 @@ private:
   std::map<uint64_t, std::weak_ptr<const SelectedIngressRequest>> pending;
 };
 
+// Created, held and destroyed on CONTROL. Only grant values go through the
+// shared handoff; the policy is exported as a capability on the private RPC.
+struct PreparedIngressExecution {
+  ExecutionGrant grant;
+  kj::Own<IngressExecutionPolicy> policy;
+};
+
 // Read only on the control owner; a snapshot selection is not live authority.
 inline std::pair<std::string, std::string> selectedIngressRefusal(
     const DeploymentState& deployment, const TenantView* tenants,
@@ -138,10 +146,10 @@ class SelectedIngressOwner: public kj::HttpService {
 public:
   // CONTROL only. nullopt means no admission/preparation side effects: the
   // caller may use the returned compatibility HTTP service exactly once.
-  // Implementations return only an owned grant after all CONTROL registration;
+  // Implementations return a grant and its CONTROL policy after registration;
   // cancellation of this promise must release any unfinished preparation.
-  virtual kj::Promise<std::optional<ExecutionGrant>> prepareSelected(
-      std::shared_ptr<const SelectedIngressRequest>) { return std::optional<ExecutionGrant>{}; }
+  virtual kj::Promise<std::optional<PreparedIngressExecution>> prepareSelected(
+      std::shared_ptr<const SelectedIngressRequest>) { return std::optional<PreparedIngressExecution>{}; }
   // Called only on the control owner, including the final drain flush.
   virtual void observeForwardingRefusals(uint64_t count) = 0;
   virtual kj::Promise<void> requestSelected(std::shared_ptr<const SelectedIngressRequest> selected,

@@ -253,8 +253,8 @@ private:
 class SelectedGateway final: public v1::rpc::SelectedIngress::Server {
 public:
   SelectedGateway(SelectedIngressOwner& owner, capnp::HttpOverCapnpFactory& factory,
-      std::shared_ptr<SelectedIngressMailbox> mailbox)
-      : owner(owner), factory(factory), mailbox(std::move(mailbox)) {}
+      std::shared_ptr<SelectedIngressMailbox> mailbox, std::shared_ptr<NativeExecutionByteBudget> memory)
+      : owner(owner), factory(factory), mailbox(std::move(mailbox)), memory(std::move(memory)) {}
   kj::Promise<void> take(TakeContext context) override {
     auto selected = mailbox->take(context.getParams().getTicket());
     KJ_REQUIRE(selected != nullptr, "selected ingress request cancelled or already consumed");
@@ -277,8 +277,8 @@ public:
       context.getResults().setResult(Result::CANCELLED);
       co_return;
     }
-    auto grant = co_await owner.prepareSelected(selected);
-    if (!grant) {
+    auto prepared = co_await owner.prepareSelected(selected);
+    if (!prepared) {
       if (!sender.isWaiting()) {
         context.getResults().setResult(Result::CANCELLED);
         co_return;
@@ -288,8 +288,22 @@ public:
           kj::heap<SelectedRequestService>(owner, std::move(selected))));
       co_return;
     }
-    switch (sender.publish(std::move(*grant))) {
+    KJ_REQUIRE(prepared->policy.get() != nullptr, "prepared execution requires its CONTROL policy");
+    if (!sender.isWaiting()) {
+      context.getResults().setResult(Result::CANCELLED);
+      co_return;
+    }
+    auto control = newIngressExecutionControl(kj::mv(prepared->policy), factory, memory);
+    if (!control) {
+      context.getResults().setResult(Result::CAPACITY);
+      co_return;
+    }
+    // No await between capability reservation, grant publication and the reply.
+    // A receiver must wait for this reply before taking the grant. Cancellation
+    // drops the unconsumed grant; failed publication drops the CONTROL policy.
+    switch (sender.publish(std::move(prepared->grant))) {
       case ExecutionGrantHandoff::Published::ACCEPTED:
+        context.getResults().setControl(kj::mv(*control));
         context.getResults().setResult(Result::NATIVE); break;
       case ExecutionGrantHandoff::Published::CANCELLED:
         context.getResults().setResult(Result::CANCELLED); break;
@@ -303,6 +317,7 @@ private:
   SelectedIngressOwner& owner;
   capnp::HttpOverCapnpFactory& factory;
   std::shared_ptr<SelectedIngressMailbox> mailbox;
+  std::shared_ptr<NativeExecutionByteBudget> memory;
 };
 
 class ForwardingService final: public kj::HttpService, public kj::HttpServerCallbacks {
@@ -410,8 +425,9 @@ std::array<kj::OwnFd, 2> ownerChannel() {
 }  // namespace
 
 v1::rpc::SelectedIngress::Client newSelectedIngressGateway(SelectedIngressOwner& gateway,
-    capnp::HttpOverCapnpFactory& factory, std::shared_ptr<SelectedIngressMailbox> mailbox) {
-  return kj::heap<SelectedGateway>(gateway, factory, std::move(mailbox));
+    capnp::HttpOverCapnpFactory& factory, std::shared_ptr<SelectedIngressMailbox> mailbox,
+    std::shared_ptr<NativeExecutionByteBudget> memory) {
+  return kj::heap<SelectedGateway>(gateway, factory, std::move(mailbox), std::move(memory));
 }
 
 std::optional<v1::rpc::IngressExecutionControl::Client> newIngressExecutionControl(
@@ -530,7 +546,7 @@ ForwardingLoops::ForwardingLoops(kj::LowLevelAsyncIoProvider& provider, Selected
     const std::string& address, unsigned count, ServerConfig::TcpKeepalive keepalive,
     std::shared_ptr<InvocationSocketBudget> sockets, std::shared_ptr<NativeExecutionByteBudget> memory)
     : gateway(gateway), mailbox(std::make_shared<SelectedIngressMailbox>()),
-      owner(newSelectedIngressGateway(gateway, factory, mailbox)) {
+      owner(newSelectedIngressGateway(gateway, factory, mailbox, memory)) {
   auto listeners = listenSockets(address, count);
   boundPort = listeners.port;
   for (unsigned i = 0; i < count; ++i) {

@@ -1392,8 +1392,10 @@ interface SelectedIngress {
   control @1 () -> (http :HttpService);
   # Preparation carries only the ticket for owned metadata. An execution grant
   # moves through the node-local one-shot return record, never as a capability
-  # or a public-client authorization. Compatibility does no execution work.
-  prepare @2 (ticket :UInt64) -> (result :Preparation, http :HttpService) $Cxx.allowCancellation;
+  # or a public-client authorization. A native result also exports the policy
+  # for that grant; the receiver waits for both before opening it. Compatibility
+  # does no execution work and does not export a policy.
+  prepare @2 (ticket :UInt64) -> (result :Preparation, http :HttpService, control :IngressExecutionControl) $Cxx.allowCancellation;
   enum Preparation {
     compatibility @0;
     native @1;
