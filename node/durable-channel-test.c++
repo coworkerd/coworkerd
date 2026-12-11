@@ -967,6 +967,17 @@ struct DurableLogChannelTest {
       return object;
     };
 
+    { // The log finds that another node owns the shard.
+      auto& object = take(0);
+      KJ_REQUIRE(schedule.alarms.size() == 1);
+      log.fenceOwner(ns, 0, 1, "another node owns the shard", true);
+      KJ_REQUIRE(gone == std::vector<Gone>({{0, 1, "fenced"}}) && !shards.holds(ns, 0));
+      KJ_REQUIRE(schedule.alarms.empty(), "the alarms of the shard are the new owner's");
+      KJ_REQUIRE(object.state == DurableLog::ObjectState::GONE && log.ownerFenced(ns, 0, 1));
+      KJ_REQUIRE(!log.ownerFenced(ns, 0, 2), "the node may take the shard again");
+      log.fenceOwner(ns, 0, 1, "another node owns the shard", true);
+      KJ_REQUIRE(gone.size() == 1);
+    }
     { // The word about an epoch arrives when the node serves the object at the next one already.
       gone.clear();
       auto& object = take(1);

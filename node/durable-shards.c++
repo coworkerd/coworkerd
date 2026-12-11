@@ -790,10 +790,15 @@ uint64_t DurableShards::knownShardEpoch(const std::string& namespaceId, uint32_t
 void DurableShards::fenceOwner(const std::string& namespaceId, uint32_t shard, uint64_t through) {
   const Key key{namespaceId, shard};
   auto& fence = ownerFenceThrough[key];fence = std::max(fence, through);
-  if (auto own = held.find(key); own != held.end() && own->second.epoch <= fence) held.erase(own);
+  uint64_t gone = 0;
+  if (auto own = held.find(key); own != held.end() && own->second.epoch <= fence) {
+    gone = own->second.epoch;
+    held.erase(own);
+  }
   if (auto known = cache.find(key); known != cache.end() && known->second.record.epoch <= fence) cache.erase(known);
   restartForwards.erase(key);
   log("owner-fenced", namespaceId, shard, "\"throughShardEpoch\":\"" + std::to_string(fence) + "\"");
+  if (gone && shardGone) shardGone(key.first, shard, gone, "fenced");
 }
 
 void DurableShards::onShardTaken(

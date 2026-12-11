@@ -134,8 +134,9 @@ public:
   // owner whose epoch is older than this has been fenced (node/durable-log.h).
   uint64_t knownShardEpoch(const std::string& namespaceId, uint32_t shard) const;
   void fenceOwner(const std::string& namespaceId, uint32_t shard, uint64_t through);
-  // Called for every shard this node stops holding (released, lost or dropped), so its objects' data is left alone.
   void setRootGuard(DurableRootGuard& guard) { rootGuard = &guard; }
+  // Called for every shard this node stops holding (released, fenced, lost or dropped), so its objects' data is left
+  // alone, their alarms are no longer fired here and their connections go to the new owner.
   // `shardEpoch` is the epoch it held the shard at: nothing of a later one may be touched.
   using ShardGone = std::function<void(const std::string& namespaceId, uint32_t shard, uint64_t shardEpoch,
       const std::string& reason)>;
