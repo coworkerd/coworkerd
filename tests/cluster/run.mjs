@@ -44,6 +44,7 @@ import { durableWebSocketAdmission, forwardedWebSocketAdmission, webSocketResour
   from './websocket-resource-admission.mjs';
 import { forwardedParkedWebSocketHandoff, parkedWebSocketHomePeerProof, parkedWebSocketLifecycle, parkedWebSocketBusyHandoff }
   from './parked-websocket.mjs';
+import { acceptingBinding } from './accepting-binding.mjs';
 import { acceptingNativeHttp } from './accepting-native-http.mjs';
 import { acceptingNativeExit } from './accepting-native-exit.mjs';
 import { acceptingControlStall } from './accepting-control-stall.mjs';
@@ -180,6 +181,15 @@ function defaultSuites() {
     { selected: [['local-http-relay', localHttpRelay]], options: {
       singleNode: true, configureNode: configureLocalHttpRelay,
     } },
+    ...[false, true].map(rpc => ({
+      selected: [[`accepting-binding-${rpc ? 'rpc' : 'http'}`, cluster => acceptingBinding(cluster, rpc)]],
+      options: {
+        singleNode: true,
+        configureNode: () => ({ ingressPlacement: false, placement: { subcalls: 'local' },
+          processPool: { count: 1 }, durableObjects: { processes: 0 } }),
+        nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: '2' }),
+      },
+    })),
     ...[1, 2, 4].map(loops => ({
       selected: [[`accepting-native-http-${loops}`, cluster => acceptingNativeHttp(cluster, loops)]],
       options: {
