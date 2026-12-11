@@ -4280,6 +4280,10 @@ public:
     ++receivedPeerInvocations;
     ++peerOrigins[originServerId];
   }
+  void observePeerLoopGrant() { ++peerLoopGrants; }
+  void observePeerLegacyFallback() { ++peerLegacyFallbacks; }
+  uint64_t peerLoopGrantCount() const { return peerLoopGrants; }
+  uint64_t peerLegacyFallbackCount() const { return peerLegacyFallbacks; }
 
   // Trial loads: a deployment asks this Server to load a version before
   // its pointer flips. The probe takes the ordinary process selection
@@ -4753,6 +4757,8 @@ private:
   uint64_t versionPinMismatchRejections = 0;
   uint64_t placementHopRejections = 0;
   uint64_t receivedPeerInvocations = 0;
+  uint64_t peerLoopGrants = 0;
+  uint64_t peerLegacyFallbacks = 0;
   uint64_t remoteInvocationBytes = 0;
   size_t remoteInvocationPinCount = 0;
   std::map<std::string, uint64_t> peerOrigins;
@@ -13416,6 +13422,7 @@ public:
       co_return;
     }
     if (admitted.outcome == RemoteInvocationAdmission::Outcome::NEEDS_RELAY) {
+      server.observePeerLegacyFallback();
       results.setOutcome(Outcome::LEGACY);
       co_return;
     }
@@ -13439,6 +13446,7 @@ public:
         // Non-transferable preparations stay on CONTROL via legacyPeer with the
         // caller's real CallerLease capability; dropping `prepared` discards its
         // untracked reservation cleanly before returning LEGACY.
+        server.observePeerLegacyFallback();
         results.setOutcome(Outcome::LEGACY);
         co_return;
       }
@@ -13447,6 +13455,7 @@ public:
           req->treeId, req->parentInvocationId, std::move(targetKey), req->ingressRoot, std::move(credit)));
       const auto published = req->grantReturn.publish(std::move(*grant));
       if (published == coworkerd::ExecutionGrantHandoff::Published::ACCEPTED) {
+        server.observePeerLoopGrant();
         results.setOutcome(Outcome::NATIVE_GRANT);
         results.setControl(kj::mv(control));
         co_return;
@@ -14095,13 +14104,15 @@ int run(Launch launch) {
     }
   });
   KJ_DEFER(membership->memberDirectoryPublication().removeObserver(budgetObserverId));
-  server.addStateSection("peerInbound", [inboundBudget]() {
+  server.addStateSection("peerInbound", [inboundBudget, &server]() {
     const auto s = inboundBudget->snapshot();
     return "{\"pendingHandshakes\":" + std::to_string(s.pendingHandshakes) +
         ",\"activeSessions\":" + std::to_string(s.activeSessions) +
         ",\"maxPendingHandshakes\":" + std::to_string(s.maxPendingHandshakes) +
         ",\"maxTotalSessions\":" + std::to_string(s.maxTotalSessions) +
-        ",\"refused\":" + std::to_string(s.refused) + "}";
+        ",\"refused\":" + std::to_string(s.refused) +
+        ",\"nativeGrants\":" + std::to_string(server.peerLoopGrantCount()) +
+        ",\"legacyFallbacks\":" + std::to_string(server.peerLegacyFallbackCount()) + "}";
   });
   auto purposeRouter = std::make_shared<coworkerd::PeerPurposeRouter>();
   auto peerInvocationMailbox = std::make_shared<coworkerd::PeerInvocationMailbox>();
