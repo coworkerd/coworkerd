@@ -804,7 +804,7 @@ struct DurableLogChannelTest {
     for (const auto* objectId : {"first", "second", "third"}) log.alarmReported(opened(objectId), 0, wall);
     flush();
     KJ_REQUIRE(schedule.activeAlarmFires == 4 && attempts.size() == beforeParallel + 3);
-    log.shardGone("namespace", 0, "test ownership change", schedule.shardGone("namespace", 0));
+    log.shardGone("namespace", 0, 7, "test ownership change", schedule.shardGone("namespace", 0));
     KJ_REQUIRE(schedule.alarms.empty() && !schedule.alarmFireIsCurrent(attempts.back().alarm));
     for (auto& attempt : attempts) {
       if (attempt.result->isWaiting()) attempt.result->fulfill(AlarmResult{AlarmOutcome::UNAVAILABLE});
@@ -908,6 +908,92 @@ struct DurableLogChannelTest {
     KJ_REQUIRE(schedule.nodeEpoch == 6);
     for (uint32_t i = 0; i < 4; ++i) tick();
     KJ_REQUIRE(held.listCalls[ownMarkers] > listed, "the first listing of another epoch does not wait for that pause");
+  }
+
+  // A shard that leaves names the epoch it was held at, and what that epoch had on this node goes with it: its alarms,
+  // and the objects' right to confirm. What the node serves at a later epoch stays.
+  static void shardLeaves() {
+    auto temp = (std::filesystem::temp_directory_path() / "coworkerd-shard-leaves-XXXXXX").string();
+    KJ_REQUIRE(::mkdtemp(temp.data()) != nullptr);
+    KJ_DEFER({ std::error_code ignored; std::filesystem::remove_all(temp, ignored); });
+    auto io = kj::setupAsyncIo();
+    auto& timer = io.provider->getTimer();
+    kj::HttpHeaderTable::Builder builder;
+    auto ifNoneMatch = builder.add("If-None-Match");
+    auto table = builder.build();
+    HeldStore store(*table, ifNoneMatch);
+    auto listener = io.provider->getNetwork().parseAddress("127.0.0.1", 0).wait(io.waitScope)->listen();
+    kj::HttpServer server(timer, *table, store);
+    auto listening = server.listenHttp(*listener).eagerlyEvaluate(nullptr);
+    ObjectStoreConfig config;
+    config.bucket = "b";
+    config.endpoint = "http://127.0.0.1:" + std::to_string(listener->getPort());
+    config.accessKey = "test-only";
+    config.secretKey = "test-only";
+    MembershipView membership;
+    membership.epoch = "9";
+    membership.conditionalPutAtomic = "true";
+    DurableLog log({"node", "instance", temp, {}}, config, io.provider->getNetwork(), timer, *io.lowLevelProvider,
+        membership, {});
+    log.setNodeEpoch(9).wait(io.waitScope);
+    AlarmSchedule schedule({.config = {}, .objectStore = false}, {}, io.provider->getNetwork(), timer, membership, log, {});
+    DurableShards shards({"node"}, config, io.provider->getNetwork(), timer, membership, [] { return false; });
+
+    using Gone = std::tuple<uint32_t, uint64_t, std::string>;
+    std::vector<Gone> gone;
+    shards.onShardGone([&](const std::string& ns, uint32_t shard, uint64_t shardEpoch, const std::string& reason) {
+      gone.emplace_back(shard, shardEpoch, reason);
+      log.shardGone(ns, shard, shardEpoch, reason, schedule.shardGone(ns, shard));
+    });
+    log.setOwnerFenceHook([&](const std::string& ns, uint32_t shard, uint64_t through) {
+      shards.fenceOwner(ns, shard, through);
+    });
+
+    const std::string ns(64, 'a');
+    // The node takes the shard and serves one object of it, which has an alarm.
+    const auto take = [&](uint32_t shard) -> DurableLog::Object& {
+      const auto route = shards.accept(ns, shard, 0, "peer").wait(io.waitScope);
+      KJ_REQUIRE(route.kind == ShardRoute::Kind::LOCAL && route.epoch == 1, route.code.c_str(), route.reason.c_str());
+      char id[65];
+      snprintf(id, sizeof(id), "%064x", shard + 1);
+      const auto name = durableHostName(ns, id, 1);
+      auto& object = log.objects[name];
+      log.locate(object, ns, id, 1);
+      object.objectName = name;
+      object.state = DurableLog::ObjectState::LOCAL;
+      object.shard = shard;
+      object.shardEpoch = route.epoch;
+      log.alarmReported(name, 0, UINT64_MAX / 2);
+      return object;
+    };
+
+    { // The word about an epoch arrives when the node serves the object at the next one already.
+      gone.clear();
+      auto& object = take(1);
+      object.shardEpoch = 2;
+      log.shardGone(ns, 1, 1, "late", 0);
+      KJ_REQUIRE(object.state == DurableLog::ObjectState::LOCAL && log.ownerFenced(ns, 1, 1) && !log.ownerFenced(ns, 1, 2));
+      shards.fenceOwner(ns, 1, 0);
+      KJ_REQUIRE(gone.empty() && shards.holds(ns, 1) && schedule.alarms.size() == 1);
+    }
+    { // The membership is lost: every shard goes, nothing is written.
+      auto& object = take(2);
+      KJ_REQUIRE(shards.dropAll("dropped") == 2);
+      KJ_REQUIRE(gone == std::vector<Gone>({{1, 1, "dropped"}, {2, 1, "dropped"}}));
+      KJ_REQUIRE(object.state == DurableLog::ObjectState::GONE && schedule.alarms.empty());
+    }
+    { // The node drains.
+      gone.clear();
+      take(3);
+      KJ_REQUIRE(shards.releaseAll(1e18).wait(io.waitScope).written == 1);
+      KJ_REQUIRE(gone == std::vector<Gone>({{3, 1, "released"}}) && schedule.alarms.empty());
+      KJ_REQUIRE(store.objects.contains(shardReleasedKey(ns, 3, 1)));
+      gone.clear();
+      take(4);
+      KJ_REQUIRE(shards.releaseAll(0).wait(io.waitScope).failed == 1);
+      KJ_REQUIRE(gone == std::vector<Gone>({{4, 1, "released-deadline"}}) && schedule.alarms.empty());
+      KJ_REQUIRE(!store.objects.contains(shardReleasedKey(ns, 4, 1)));
+    }
   }
 
   // The lease of a membership epoch, by the tracker alone. TTL 5 s, interval 1 s.
@@ -6289,6 +6375,7 @@ int main(int argc, char* argv[]) {
   else if (mode == "websocket-upload-budget") coworkerd::DurableLogChannelTest::webSocketUploadBudget();
   else if (mode == "threaded-alarms") coworkerd::DurableLogChannelTest::threadedAlarms();
   else if (mode == "alarm-hooks") coworkerd::DurableLogChannelTest::alarmHooks();
+  else if (mode == "shard-leaves") coworkerd::DurableLogChannelTest::shardLeaves();
   else if (mode == "publish-gate") coworkerd::DurableLogChannelTest::publishGate();
   else if (mode == "recovery-admission") coworkerd::DurableLogChannelTest::recoveryAdmission();
   else if (mode == "recovery-local-tail-slice") coworkerd::DurableLogChannelTest::recoveryLocalTailSlice();

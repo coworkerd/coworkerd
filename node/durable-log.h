@@ -492,9 +492,11 @@ public:
   std::vector<std::string> drainThreadedNamespaces(const std::vector<std::string>& namespaces);
   void objectConnectionOpened(const ObjectIdentity& identity, const std::string& processId, uint64_t generation);
   void objectConnectionClosed(const ObjectIdentity& identity, const std::string& processId, uint64_t generation);
-  // The shard is this node's no longer (released, lost or dropped): its objects' records stop going out.
-  // `droppedAlarms` is what the alarm schedule dropped with it, for the same line.
-  void shardGone(const std::string& namespaceId, uint32_t shard, const std::string& reason, uint32_t droppedAlarms);
+  // The shard is this node's no longer (released, lost or dropped): its objects' records stop going out. `shardEpoch`
+  // is the epoch that ended; an object this node serves at a later one is not touched. `droppedAlarms` is what the
+  // alarm schedule dropped with it, for the same line.
+  void shardGone(const std::string& namespaceId, uint32_t shard, uint64_t shardEpoch, const std::string& reason,
+      uint32_t droppedAlarms);
 
   // ---- Durable Object storage per tenant (the durableObjectBytes quota) ----
   // What this node's objects of the tenant hold, and what the cluster holds as the nodes last published it.
@@ -993,7 +995,8 @@ private:
   void markRepair(Object& object, const std::string& reason);
   // The newest epoch of the shard this node knows: the shards' view (hooks.knownShardEpoch) and this log's own fence.
   uint64_t knownEpoch(const std::string& namespaceId, uint32_t shard) const;
-  void fenceOwner(const std::string& namespaceId, uint32_t shard, uint64_t through,
+  // Nothing of the shard's epochs up to `through` is confirmed from here on. Returns how many objects that covers.
+  uint32_t fenceOwner(const std::string& namespaceId, uint32_t shard, uint64_t through,
       const std::string& reason, bool notifyShard);
   kj::Promise<void> openPeer(std::string nodeId);
   void retryRefused(const std::string& nodeId, uint64_t session, uint64_t sequence);

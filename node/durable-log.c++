@@ -9098,9 +9098,9 @@ uint64_t DurableLog::knownEpoch(const std::string& namespaceId, uint32_t shard) 
   return known;
 }
 
-void DurableLog::fenceOwner(const std::string& namespaceId, uint32_t shard, uint64_t through,
+uint32_t DurableLog::fenceOwner(const std::string& namespaceId, uint32_t shard, uint64_t through,
     const std::string& reason, bool notifyShard) {
-  if (!through) return;
+  if (!through) return 0;
   auto& boundary = ownerFenceThrough[{namespaceId, shard}];
   if (through > boundary) {
     boundary = through;
@@ -9118,8 +9118,10 @@ void DurableLog::fenceOwner(const std::string& namespaceId, uint32_t shard, uint
       lostShardChecks.erase(watched);
     }
   }
+  uint32_t covered = 0;
   for (auto& [name, object] : objects) {
     if (object.namespaceId != namespaceId || object.shard != shard || object.shardEpoch > boundary) continue;
+    ++covered;
     isolateObjectPending(object, reason);
     markObjectGone(object);
     ++object.snapshotVersion;
@@ -9127,24 +9129,13 @@ void DurableLog::fenceOwner(const std::string& namespaceId, uint32_t shard, uint
       canceler->second->cancel("the recovery owner epoch was fenced");
   }
   if (notifyShard && ownerFenceHook) ownerFenceHook(namespaceId, shard, boundary);
+  return covered;
 }
 
-void DurableLog::shardGone(const std::string& namespaceId, uint32_t shard, const std::string& reason,
-    uint32_t droppedAlarms) {
-  uint64_t through = hooks.knownShardEpoch ? hooks.knownShardEpoch(namespaceId, shard) : 0;
-  for (const auto& [name, object] : objects)
-    if (object.namespaceId == namespaceId && object.shard == shard) through = std::max(through, object.shardEpoch);
-  // DurableShards is already dropping its holdings. Do not mutate that map
-  // through the proof callback while it is iterating over the same holdings.
-  fenceOwner(namespaceId, shard, through, reason, false);
-  uint32_t count = 0;
-  for (auto& [name, object] : objects) {
-    if (object.namespaceId != namespaceId || object.shard != shard) continue;
-    markObjectGone(object);
-    if (auto canceler = rebuildCancelers.find(name); canceler != rebuildCancelers.end())
-      canceler->second->cancel("the shard was lost during object recovery");
-    ++count;
-  }
+void DurableLog::shardGone(const std::string& namespaceId, uint32_t shard, uint64_t shardEpoch,
+    const std::string& reason, uint32_t droppedAlarms) {
+  // DurableShards has given the shard up itself: the loss is not reported back to it.
+  const auto count = fenceOwner(namespaceId, shard, shardEpoch, reason, false);
   if (count || droppedAlarms)
     log("shard-gone", "\"namespaceId\":" + quote(namespaceId) + ",\"shard\":" + std::to_string(shard) +
             ",\"objects\":" + std::to_string(count) + ",\"alarms\":" + std::to_string(droppedAlarms) +

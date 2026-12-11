@@ -136,7 +136,10 @@ public:
   void fenceOwner(const std::string& namespaceId, uint32_t shard, uint64_t through);
   // Called for every shard this node stops holding (released, lost or dropped), so its objects' data is left alone.
   void setRootGuard(DurableRootGuard& guard) { rootGuard = &guard; }
-  void onShardGone(std::function<void(const std::string& namespaceId, uint32_t shard, const std::string& reason)> callback);
+  // `shardEpoch` is the epoch it held the shard at: nothing of a later one may be touched.
+  using ShardGone = std::function<void(const std::string& namespaceId, uint32_t shard, uint64_t shardEpoch,
+      const std::string& reason)>;
+  void onShardGone(ShardGone callback) { shardGone = std::move(callback); }
   // This node has taken a shard (an epoch of its own): the replicator reads the alarm hints of its objects, so the
   // alarms the node before it had scheduled go on being fired here (node/durable-log.h).
   void onShardTaken(std::function<void(const std::string& namespaceId, uint32_t shard, uint64_t shardEpoch,
@@ -229,7 +232,7 @@ private:
   std::map<Key, std::pair<uint64_t, uint64_t>> restartForwards;
   std::set<Key> refreshingRestarts;
   std::map<std::string, uint64_t> takeovers, refusals, forwards;
-  std::function<void(const std::string&, uint32_t, const std::string&)> shardGone;
+  ShardGone shardGone;
   std::function<void(const std::string&, uint32_t, uint64_t, const std::string&)> shardTaken;
   uint64_t acquireAttempts = 0, acquireConflicts = 0, acquireFailures = 0, acquiredAfterReadBack = 0;
   uint64_t releases = 0, releaseFailures = 0, dropped = 0, drops = 0;

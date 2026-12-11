@@ -13118,9 +13118,10 @@ int run(Launch launch) {
       [&durableLog](const std::string& processId) { durableLog.closeChannel(processId); },
       [&durableLog](const std::string& processId) { return durableLog.drainChannel(processId); },
       server.placementConfig().durableLog);
-  shards.onShardGone([&server, &durableLog, &alarmSchedule](const std::string& namespaceId, uint32_t shard, const std::string& reason) {
+  shards.onShardGone([&server, &durableLog, &alarmSchedule](const std::string& namespaceId, uint32_t shard,
+                         uint64_t shardEpoch, const std::string& reason) {
     server.webSockets().goAwayShard(namespaceId, shard);
-    durableLog.shardGone(namespaceId, shard, reason, alarmSchedule.shardGone(namespaceId, shard));
+    durableLog.shardGone(namespaceId, shard, shardEpoch, reason, alarmSchedule.shardGone(namespaceId, shard));
   });
   // The lease of this node's epoch ended -- found next to a confirmation (Events::leaseEnded), at a heartbeat or by the
   // membership's own check. It was closed first, so nothing is confirmed under that epoch any more. The shards are
