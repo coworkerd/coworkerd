@@ -917,9 +917,18 @@ void invocationLeaseLifecycle() {
   auto http = std::make_shared<RequestLease>(timer);
   const auto socket = leases.add("socket", make(http));
   leases.holdBudget("socket", socket);
-  leases.holdSocket("socket", socket, 130);
+  auto connection = std::make_shared<RequestLease>(timer);
+  leases.holdSocket("socket", socket, 130, connection);
   auto* held = leases.find("socket");
-  KJ_REQUIRE(held->held && !held->requestLease && held->presents(100) && !held->presents(130));
+  KJ_REQUIRE(held->held && held->requestLease == connection && held->presents(100) && !held->presents(130));
+  http->beginDrain();
+  timer.advanceTo(timer.now() + 40 * kj::SECONDS);
+  KJ_REQUIRE(http->whenClosed().poll(waitScope) && held->live(40'100));
+  KJ_REQUIRE(held->childDeadline(40'100, 30) == 40'130,
+      "a quiet open socket gives each new child a fresh preparation bound");
+  auto child = make(connection);
+  auto closed = connection->whenClosed();
+  auto interrupted = connection->whenPendingCallInterrupted();
   KJ_REQUIRE(held->budget.debit(true) == BudgetDebit::charged);
   using SocketMessage = InvocationLeases::SocketMessage;
   auto receive = [&](double deadline) { return leases.receiveSocketMessage("socket", socket, deadline, [] {}); };
@@ -928,7 +937,9 @@ void invocationLeaseLifecycle() {
   KJ_REQUIRE(receive(160) == SocketMessage::RENEWED);
   KJ_REQUIRE(!leases.releaseBudget("socket", socket, 141) && leases.expire(140) == 0);
   leases.releaseSocket("socket", socket);
-  KJ_REQUIRE(leases.expire(159) == 0 && leases.expire(160) == 1 && leases.records().empty());
+  KJ_REQUIRE(closed.poll(waitScope) && interrupted.poll(waitScope) && !child.live(141));
+  KJ_REQUIRE(child.childDeadline(141, 30) == 141 && leases.records().empty(),
+      "closing the socket cancels inherited work and cannot grant a new preparation interval");
 }
 
 void invocationLeaseGeneration(const std::string_view which) {
@@ -983,7 +994,7 @@ void invocationLeaseGeneration(const std::string_view which) {
   const auto current = leases.add(key, std::move(next));
   KJ_REQUIRE(current != old);
   leases.holdBudget(key, current);
-  if (which == "socket") leases.holdSocket(key, current, 150);
+  if (which == "socket") leases.holdSocket(key, current, 150, std::make_shared<RequestLease>(timer));
   auto* lease = leases.find(key);
   KJ_REQUIRE(lease && lease->budget.debit(true) == BudgetDebit::charged);
   auto newCredit = credits.reserve(true);
@@ -1019,11 +1030,14 @@ void invocationLeaseGeneration(const std::string_view which) {
 
 void invocationLeaseSocketLogEvent() {
   using SocketMessage = InvocationLeases::SocketMessage;
+  kj::EventLoop loop;
+  kj::WaitScope waitScope(loop);
+  kj::TimerImpl timer(kj::origin<kj::TimePoint>());
   InvocationLeases leases;
   const std::string key = "node.invocation";
   auto open = [&](const char* tree) {
     auto generation = leases.add(key, InvocationLeaseState{tree, {4, 2}, 0, 100, nullptr, "ingress"});
-    leases.holdSocket(key, generation, 100);
+    leases.holdSocket(key, generation, 100, std::make_shared<RequestLease>(timer));
     return generation;
   };
   // The log event under the invocation key currently belongs to whichever
@@ -1040,7 +1054,7 @@ void invocationLeaseSocketLogEvent() {
   KJ_REQUIRE(leases.find(key)->expiresAtMonotonicMs == 100 && leases.expiryCount() == 1);
 
   leases.releaseSocket(key, old);
-  KJ_REQUIRE(leases.expire(100) == 1);
+  KJ_REQUIRE(!leases.find(key) && leases.expire(100) == 0);
   const auto replacement = open("new-tree");
   auto* current = leases.find(key);
   KJ_REQUIRE(current && current->budget.debit(true) == BudgetDebit::charged);
@@ -1053,7 +1067,7 @@ void invocationLeaseSocketLogEvent() {
   KJ_REQUIRE(current->expiresAtMonotonicMs == 120 && current->budget.remaining == 4);
 
   leases.releaseSocket(key, replacement);
-  KJ_REQUIRE(leases.expire(120) == 1);
+  KJ_REQUIRE(!leases.find(key) && leases.expire(120) == 0);
   log = exhausted;
   KJ_REQUIRE(receive(old, 250) == SocketMessage::STALE && log.bytes == exhausted.bytes && log.warned,
       "an ordinary callback cannot reset a retained log event after the lease is gone");

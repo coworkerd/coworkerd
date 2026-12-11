@@ -1594,7 +1594,7 @@ public:
   // The version pins of a live parent lease. An ASSETS Binding call runs no child
   // invocation: it takes no subrequest budget, but the lease it was granted under
   // must still be live, as for any Binding call.
-  // `deadline`: the lease's own (a WebSocket connection's lease is renewed past the one presented).
+  // `deadline`: a fresh preparation bound, within the live caller's remaining time.
   SharedVersionPins livePins(const std::string& treeId, const std::string& parentInvocationId,
       double presentedExpiresAtMonotonicMs, double* deadline = nullptr) {
     const auto nowMonotonicMs = monotonicTimeMs();
@@ -1758,11 +1758,12 @@ public:
     return out.str();
   }
   void observeRpcProxied(uint64_t capabilities) { rpcProxied += capabilities; }
-  // The executing node holds the lease while the connection is open. Each message renews the deadline and refills
-  // both balances to the invocation's own limits. Binding calls charge the current balance when callbacks for
-  // different messages overlap. They present the deadline the runtime was given at the start (presents()).
+  // The execution relay owns the connection lease. Each message refills both
+  // balances; overlapping callbacks charge the current balance. Every Binding
+  // call has a fresh preparation bound and presents the original descriptor.
   void holdLease(const std::string& invocationId, InvocationLeaseGeneration generation) {
-    leases.holdSocket(invocationId, generation, monotonicTimeMs() + static_cast<double>(leaseConfig.ttlMs));
+    leases.holdSocket(invocationId, generation, monotonicTimeMs() + static_cast<double>(leaseConfig.ttlMs),
+        std::make_shared<coworkerd::RequestLease>(timer));
   }
   void receiveSocketMessage(const std::string& invocationId, InvocationLeaseGeneration generation) {
     const auto deadline = monotonicTimeMs() + static_cast<double>(leaseConfig.ttlMs);
@@ -1770,7 +1771,7 @@ public:
         coworkerd::InvocationLeases::SocketMessage::RENEWED)
       ++renewedLeases;
   }
-  // The connection ended: its lease expires as any other from here on.
+  // Closing the connection ends its Binding call tree, including pending calls.
   void releaseLease(const std::string& invocationId, InvocationLeaseGeneration generation) {
     leases.releaseSocket(invocationId, generation);
   }

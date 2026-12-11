@@ -30,8 +30,8 @@ struct InvocationLeaseState {
   double expiresAtMonotonicMs;
   SharedVersionPins pins;
   std::string ingressServerId;
-  // A held WebSocket presents the deadline given to the runtime even after
-  // renewal. Its handlers can expire between messages while the record stays.
+  // A held WebSocket keeps presenting the original descriptor deadline. Its
+  // connection lease, rather than the last message's timestamp, governs life.
   double presentedExpiresAtMonotonicMs = 0;
   bool held = false;
   bool budgetHeld = false;
@@ -111,16 +111,20 @@ public:
     return expired;
   }
 
-  void holdSocket(const std::string& id, InvocationLeaseGeneration generation, double deadline) {
+  void holdSocket(const std::string& id, InvocationLeaseGeneration generation, double deadline,
+      std::shared_ptr<RequestLease> socketLease) {
     auto lease = current(id, generation);
     if (lease == leases.end()) return;
     auto& state = lease->second;
+    if (state.held) return;
+    KJ_REQUIRE(socketLease != nullptr && !socketLease->isClosed(), "holding a closed socket lease");
     state.held = true;
-    if (state.requestLease) {
-      state.requestLease.reset();
+    if (state.presentedExpiresAtMonotonicMs == 0)
       state.presentedExpiresAtMonotonicMs = state.expiresAtMonotonicMs;
-      state.expiresAtMonotonicMs = deadline;
-    }
+    // The HTTP upgrade begins its own drain at 101. New socket callbacks and
+    // their descendants instead share a lease closed by the execution relay.
+    state.requestLease = std::move(socketLease);
+    state.expiresAtMonotonicMs = deadline;
   }
 
   enum class SocketMessage { STALE, ACCEPTED, RENEWED };
@@ -136,7 +140,7 @@ public:
     state.budget.refill();
     auto result = SocketMessage::ACCEPTED;
     if (deadline > state.expiresAtMonotonicMs) {
-      queueExpiry(lease, deadline);
+      if (!state.requestLease) queueExpiry(lease, deadline);
       if (state.presentedExpiresAtMonotonicMs == 0) state.presentedExpiresAtMonotonicMs = state.expiresAtMonotonicMs;
       state.expiresAtMonotonicMs = deadline;
       result = SocketMessage::RENEWED;
@@ -147,9 +151,11 @@ public:
 
   void releaseSocket(const std::string& id, InvocationLeaseGeneration generation) {
     auto lease = current(id, generation);
-    if (lease == leases.end()) return;
-    queueExpiry(lease, lease->second.expiresAtMonotonicMs);
-    lease->second.held = false;
+    if (lease == leases.end() || !lease->second.held) return;
+    auto& state = lease->second;
+    state.held = false;
+    state.requestLease->close();
+    if (!state.budgetHeld) leases.erase(lease);
   }
 
   size_t expire(double now) {
