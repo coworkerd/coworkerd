@@ -241,18 +241,28 @@ async function webSocketAdmission(cluster, { handshakesOnly = false } = {}) {
       return limits.slice(1).map(Number);
     };
     const [soft, hard] = await descriptorLimits(otherNode, otherState);
-    const { count, quarantineProcesses, durableProcesses } = otherState.processes.configuration;
-    // A durable generation owns both ends of its cross-owner parent wake pipe.
-    const fixed = 512 + 128 * (count + quarantineProcesses + 1 + durableProcesses) + 2 * durableProcesses;
+    const { count, quarantineProcesses } = otherState.processes.configuration;
+    const fixedDescriptors = (member, state) => {
+      const { count, quarantineProcesses, durableProcesses } = state.processes.configuration;
+      const loops = Number(cluster.nodeEnvironment?.(member)?.COWORKERD_FORWARDING_LOOPS_FOR_TEST ?? 0);
+      assert.ok(Number.isInteger(loops) && loops >= 0 && loops <= 16);
+      // Extra listeners, both ends of CONTROL channels, and event-loop/wake FDs.
+      const forwarding = loops === 0 ? 0 : 2 * (loops - 1) + 2 * loops + 4 * loops;
+      // A durable generation owns both ends of its cross-owner parent wake pipe.
+      return 512 + 128 * (count + quarantineProcesses + 1 + durableProcesses) + 2 * durableProcesses + forwarding;
+    };
+    const fixed = fixedDescriptors(otherNode, otherState);
     assert.equal(otherState.webSockets.limitPerNode, Math.floor((hard - fixed - count - quarantineProcesses) / 2));
     const defaultSoft = Math.max(1024, fixed + count + quarantineProcesses + 2 * otherState.webSockets.limitPerNode);
     assert.equal(soft, defaultSoft, 'the default raises the soft limit for the descriptor-backed ceiling');
     assert.equal(hard, 524288);
     assert.equal(otherState.processes.invocationDescriptors.limit, soft - fixed);
     if (handshakesOnly) {
-      const limitedSoft = Math.max(1024, fixed + count + quarantineProcesses + 2 * limitedState.webSockets.limitPerNode);
+      const limitedFixed = fixedDescriptors(node, limitedState);
+      const { count, quarantineProcesses } = limitedState.processes.configuration;
+      const limitedSoft = Math.max(1024, limitedFixed + count + quarantineProcesses + 2 * limitedState.webSockets.limitPerNode);
       assert.deepEqual(await descriptorLimits(node, limitedState), [limitedSoft, hard]);
-      assert.equal(limitedState.processes.invocationDescriptors.limit, limitedSoft - fixed);
+      assert.equal(limitedState.processes.invocationDescriptors.limit, limitedSoft - limitedFixed);
     }
     const descriptorState = (places, native) => eventually(`${places} open WebSockets and accounted descriptors`, async () => {
       const state = await cluster.state(node);
