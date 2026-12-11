@@ -161,7 +161,7 @@ function defaultSuites() {
         nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: String(loops) }),
       },
     })),
-    { selected: [['accepting-native-http-lifecycle', localHttpRelay]], options: {
+    { selected: [['accepting-native-http-lifecycle', cluster => localHttpRelay(cluster, { acceptingNative: true })]], options: {
       singleNode: true, configureNode: () => ({ ...configureLocalHttpRelay(), ingressPlacement: false }),
       nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: '2' }),
     } },
