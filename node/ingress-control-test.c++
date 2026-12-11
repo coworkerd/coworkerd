@@ -191,7 +191,8 @@ void runUpgrade(unsigned mode) {
   };
   if (mode == 0) {
     identity->withdrawReceivingHttp();
-    KJ_REQUIRE(kj::runCatchingExceptions([&] { transfer().wait(io.waitScope); }) != kj::none);
+    KJ_REQUIRE(kj::runCatchingExceptions([&] { transfer().wait(io.waitScope); }) != kj::none,
+        "a cancelled receiver cannot transfer HTTP ownership");
     KJ_REQUIRE(state.upgrades == 0 && state.upgradeFinishes == 0,
         "a cancelled receiver keeps settlement; CONTROL cannot adopt it");
     return;
