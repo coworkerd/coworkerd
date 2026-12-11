@@ -570,6 +570,7 @@ struct AdmissionSlot {
   bool threadedSql = false;
   coworkerd::DurableLog::ObjectIdentity durableObject;
   coworkerd::DurableLog* durableLog = nullptr;
+  coworkerd::DurableLog::ObjectHold objectHold;
   struct ObjectActivity { std::string key; uint16_t hops; };
   std::optional<ObjectActivity> objectActivity;
   std::string durableDefinition;
@@ -3037,7 +3038,7 @@ public:
           if (const auto* space = desiredState.state().durableNamespace(version->workerId, name);
               space != nullptr && space->status == "active") trackRootNamespace(space->id);
       }
-      auto checked = durableLog.checkObjectDispatch({target.namespaceId, target.objectId, coworkerd::tenantOf(version->workerId),
+      auto checked = durableLog.reserveObject({target.namespaceId, target.objectId, coworkerd::tenantOf(version->workerId),
           target.dataEpoch, target.shardEpoch, target.shard}, process->processId, process->generation,
           process->threadedDurableRole() ? std::string_view(root->fingerprint) : std::string_view());
       if (!checked.ready) {
@@ -3055,6 +3056,7 @@ public:
         }
         throw DurableDispatchRefused{std::move(checked)};
       }
+      slot->objectHold = std::move(checked.hold);
     }
     const auto nowMonotonicMs = monotonicTimeMs();
     expireLeases(nowMonotonicMs);
@@ -3347,6 +3349,7 @@ private:
       prepared.slot->rejectionReason = "execution preparation abandoned before submission";
       prepared.slot->decide(false);
     }
+    if (prepared.slot) prepared.slot->objectHold.neverSent();
     if (prepared.deferredDecision) prepared.deferredDecision(false);
     leases.discard(prepared.process->invocationId, InvocationLeaseGeneration(prepared.leaseGeneration));
   }
@@ -3645,6 +3648,9 @@ private:
               ? "owner-unavailable" : "capacity-rejected",
           std::string(message.cStr()));
     };
+    if (slot && durable) process->onNeverSent = [slotRef = std::weak_ptr<AdmissionSlot>(slot)] {
+      if (auto pending = slotRef.lock()) pending->objectHold.neverSent();
+    };
     const bool threadedSql = durable && durable->sqlDeadline && durable->platformClass && process->threadedDurableRole();
     if (!durable) process->ordinaryCpuHeadroom = !nodeCpu.full(monotonicTimeMs());
     if (slot) slot->threadedSql = threadedSql;
@@ -3660,6 +3666,7 @@ private:
     coworkerd::ExecutionGrant grant(invocationId, sequence, static_cast<uint64_t>(generation),
         process->processId, process->generation, version->definitionHash,
         std::string(descriptor.cStr(), descriptor.size()), threadedSql);
+    if (slot) slot->objectHold.sent();
     grant.ordinaryCpuHeadroom = process->ordinaryCpuHeadroom;
     grant.destination = process->executionDestination();
     grant.nodeIncarnation = runtime.executionIncarnationPublication();
@@ -9369,10 +9376,6 @@ private:
         }
       }
       auto opened = server.openDurable(version, target, request.allocation, slot, durableLog, retired.get());
-      if (!disposable) {
-        durableLog.objectDispatched({target.namespaceId, target.objectId, coworkerd::tenantOf(version->workerId),
-            target.dataEpoch, target.shardEpoch, target.shard}, slot->process->processId, slot->process->generation);
-      }
       // A durable HTTP response can return admission before this activity ends.
       slot->beginObjectActivity(target.key(), target.hops);
       slot->outcome = [this, line, target, process = slot->process, started](uint status, const std::string& code) {
@@ -13128,6 +13131,7 @@ int run(Launch launch) {
     durableLog.shardTaken(namespaceId, shard, shardEpoch, owner ? owner->tenant : std::string());
   });
   DurableDispatch durable(server, peerForwarder, shards, durableLog, httpOverCapnpFactory, *headerTable, timer);
+  KJ_DEFER(runtime.dropPendingAdmissions());
   KJ_DEFER(server.webSockets().stopManagedTransports());
   server.setDurableSocketDispatch([&durable, &server, &httpOverCapnpFactory, &headerTable](DurableSocketEvent event) {
     return deliverDurableSocket(durable, server, httpOverCapnpFactory, *headerTable, std::move(event));

@@ -30,6 +30,8 @@ public:
   std::unique_ptr<NativeExecutionByteCredit> ownerMemory;
   bool threadedDurable = false;
   kj::TaskSet* deferredDeletes = nullptr;
+  // The admissions of the durable opens without a receipt (ProcessPool::dropPendingAdmissions).
+  kj::TaskSet* pendingAdmissions = nullptr;
   std::shared_ptr<DurableBudgetRegistry> durableBudgets;
   kj::Timer* timer = nullptr;
   std::shared_ptr<InvocationSocketBudget> nativeSockets;
@@ -106,7 +108,8 @@ public:
       // refusal arrives. Keep the charged preparation and its decision alive
       // through the receipt, then leave the prepared event to its own owner.
       auto observed = kj::mv(refusal.promise).fork();
-      tasks.add(observed.addBranch().ignoreResult()
+      KJ_REQUIRE(pendingAdmissions != nullptr);
+      pendingAdmissions->add(observed.addBranch().ignoreResult()
           .attach(kj::cp(dispatcher), std::move(pendingDurableAdmission)).catch_([](kj::Exception&&) {}));
       refusal.promise = observed.addBranch();
     }

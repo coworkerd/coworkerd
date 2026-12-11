@@ -13,10 +13,9 @@ void finishAdmissionSlot(Slot& slot) {
   slot.decide(!slot.process || slot.process->dispatched);
   if (slot.closeLeaseOnFinish && slot.requestLease) slot.requestLease->close();
   if (slot.process) slot.process->finish();
-  auto activity = std::exchange(slot.objectActivity, {});
   // Object activity stays with the transport and ends on teardown.
-  if (activity && slot.durableLog)
-    slot.durableLog->objectRequestFinished(slot.durableObject, slot.process->processId, slot.process->generation);
+  auto activity = std::exchange(slot.objectActivity, {});
+  slot.objectHold.finish();
   slot.credit.release();
   if (activity) slot.server->objectEnd(activity->key, activity->hops);
 }

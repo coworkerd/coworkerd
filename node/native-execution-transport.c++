@@ -393,6 +393,7 @@ kj::Promise<v1::rpc::EventDispatcher::Client> NativeExecutionTransport::openThre
     return attempt;
   };
   auto* attemptRecord = nextAttempt();
+  bool everSubmitted = false;
   KJ_DEFER({
     if (attemptRecord && attemptRecord->outcome == Outcome::QUEUED)
       attemptRecord->outcome = Outcome::NOT_SENT;
@@ -668,6 +669,7 @@ kj::Promise<v1::rpc::EventDispatcher::Client> NativeExecutionTransport::openThre
             }
           };
         }
+        everSubmitted = true;
         onDispatched();
         // A submitted ticket can be returned by the child or by generation
         // failure. An uncertain session outcome cannot refund it at the node.
@@ -861,6 +863,7 @@ kj::Promise<v1::rpc::EventDispatcher::Client> NativeExecutionTransport::openThre
       co_return kj::mv(prepared.dispatcher);
     }
   } catch (const kj::Exception& error) {
+    if (!everSubmitted) operation->noteNeverSent();
     if (refused.get() != nullptr && refused->isWaiting()) refused->fulfill(PreExecutionRefusal::NONE);
     if (ready->isWaiting()) ready->reject(error.clone());
     throw;
