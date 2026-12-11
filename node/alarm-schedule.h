@@ -76,7 +76,7 @@ public:
     std::function<kj::Promise<AlarmResult>(DurableAlarm alarm)> fireAlarm;
   };
   AlarmSchedule(Settings settings, const ObjectStoreConfig& store, kj::Network& network, kj::Timer& timer,
-      const MembershipView& membership, DurableLog& durableLog, Hooks hooks);
+      const MembershipView& membership, Hooks hooks);
   ~AlarmSchedule() noexcept(false);
 
   void setAlarmHook(std::function<kj::Promise<AlarmResult>(DurableAlarm alarm)> hook) {
@@ -94,12 +94,21 @@ public:
   // This node has taken the shard: the alarm hints of its objects are read, so the alarms the node before it had
   // scheduled go on being fired here. Each one is checked against the object's own database when it fires.
   void shardTaken(const std::string& namespaceId, uint32_t shard, uint64_t shardEpoch, const std::string& tenant);
+  // An object's durable process has reported the alarm its database holds (0: none). The word may come when the shard
+  // has left this node already; its alarms are then the next owner's.
+  void alarmReported(const ObjectIdentity& object, uint32_t facetId, uint64_t atUnixMs);
+  // Whether the object's files on this node are ready. An alarm of an object that has to be rebuilt first waits for one
+  // of the few places that such alarms have.
+  void objectLocal(const ObjectIdentity& object, bool local);
+  // The node's log writes under this epoch from here on.
+  void setNodeEpoch(uint64_t epoch);
   bool alarmFireIsCurrent(const DurableAlarm& alarm) const;
   // The object whose alarm is being fired is about to be opened here at this data epoch, which a hint does not name.
   void alarmOpening(const ObjectIdentity& identity);
   // The shard is this node's no longer: its alarms are no longer fired here. Returns how many there were.
   uint32_t shardGone(const std::string& namespaceId, uint32_t shard);
 
+  // Called once the log has read what is on this node.
   kj::Promise<void> run();
   // The node gives up its shards: nothing is fired or published any more.
   void stop() { stopped = true; }
@@ -125,6 +134,7 @@ private:
     // Read from the hint in the store rather than reported by the object: the object's own database decides when it
     // is opened, and a hint that turns out to be stale is dropped.
     bool fromHint = false;
+    bool local = false;       // what objectLocal() said last
     bool indexed = false;
     bool retryIndexed = false, dueObserved = false, namespaceWaiting = false;
     bool preparationWaiting = false, rebuildWaiting = false;
@@ -132,7 +142,6 @@ private:
     std::string destination;
   };
 
-  void alarmReported(const ObjectIdentity& object, uint32_t facetId, uint64_t atUnixMs);
   void writeAlarmHint(std::string namespaceId, std::string objectId, uint32_t shard, uint64_t atUnixMs,
       uint32_t facetId, uint64_t shardEpoch, std::string tenant);
   kj::Promise<void> readAlarmHints(std::string namespaceId, uint32_t shard, uint64_t shardEpoch, std::string tenant);
@@ -169,11 +178,10 @@ private:
   Settings settings;
   kj::Timer& timer;
   const MembershipView& membership;
-  DurableLog& durableLog;
   Hooks hooks;
   std::optional<ObjectStore> store;
   uint64_t nodeEpoch = 0;
-  bool stopped = false;
+  bool running = false, stopped = false;
 
   std::map<std::string, AlarmState> alarms;      // "<objectName>/<facetId>" -> the alarm to fire
   // objectName -> the alarm the object's database holds, as its durable process last reported it; none: no entry.

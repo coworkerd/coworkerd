@@ -377,11 +377,8 @@ public:
     auto& known = learnedShardEpochs[{namespaceId, shard}];
     known = std::max(known, shardEpoch);
   }
-  // The membership epoch this node's records carry: the present one at once, if there is one, and then every other.
-  void setNodeEpochHook(std::function<void(uint64_t nodeEpoch)> hook) {
-    nodeEpochHook = std::move(hook);
-    if (nodeEpochHook && nodeEpoch) nodeEpochHook(nodeEpoch);
-  }
+  // Called with every epoch this node's records carry from then on.
+  void setNodeEpochHook(std::function<void(uint64_t nodeEpoch)> hook) { nodeEpochHook = std::move(hook); }
   void setOwnerFenceHook(std::function<void(const std::string&, uint32_t, uint64_t)> hook) {
     ownerFenceHook = std::move(hook);
   }
@@ -429,8 +426,13 @@ public:
   }
   // An object's durable process has reported the alarm its database holds (0: none), at the report's own place in the
   // process's stream.
-  void setAlarmReportedHook(std::function<void(const ObjectIdentity&, uint32_t facetId, uint64_t atUnixMs)> hook) {
+  void setAlarmReportedHook(std::function<void(const ObjectIdentity&, uint64_t atUnixMs)> hook) {
     alarmReportedHook = std::move(hook);
+  }
+  // Whether the object's files on this machine are ready: with every report of its alarm, and when it changes while
+  // the node holds the shard.
+  void setObjectLocalHook(std::function<void(const ObjectIdentity&, bool local)> hook) {
+    objectLocalHook = std::move(hook);
   }
   void setFacetDeletedHook(std::function<void(const ObjectIdentity&, uint32_t)> hook) {
     facetDeletedHook = std::move(hook);
@@ -569,12 +571,6 @@ public:
   std::string json(const std::string& alarms) const;
   std::string memoryJson(size_t reportedAlarms, size_t scheduledAlarms) const;
   bool enabled() const { return settings.objectStore && store.has_value(); }
-  // What was on this machine's disk is judged, and this node's own log read.
-  bool startupComplete() const { return startupReady; }
-  // A complete proof of a newer owner has ended this epoch of the shard here.
-  bool ownerFenced(const std::string& namespaceId, uint32_t shard, uint64_t epoch) const;
-  // The object's files are here and serve this epoch of its shard.
-  bool objectLocal(const std::string& objectName, uint64_t shardEpoch) const;
 
 private:
   DurableRootGuard* rootGuard = nullptr;
@@ -904,6 +900,10 @@ private:
 
   // ---- the log ----
   Object* objectOf(const std::string& objectName);
+  static ObjectIdentity identityOf(const Object& object);
+  void setState(Object& object, ObjectState state);
+  // A complete proof of a newer owner has ended this epoch of the shard here.
+  bool ownerFenced(const std::string& namespaceId, uint32_t shard, uint64_t epoch) const;
   class FileWorker;
   class RebuildFileWorkers;
   struct OwnerWalPart {
@@ -1369,7 +1369,8 @@ private:
   // process. Keep the boundary even when no object of an epoch is resident.
   std::map<std::pair<std::string, uint32_t>, uint64_t> ownerFenceThrough, learnedShardEpochs;
   std::function<void(const std::string&, uint32_t, uint64_t)> ownerFenceHook;
-  std::function<void(const ObjectIdentity&, uint32_t, uint64_t)> alarmReportedHook;
+  std::function<void(const ObjectIdentity&, uint64_t)> alarmReportedHook;
+  std::function<void(const ObjectIdentity&, bool)> objectLocalHook;
   std::function<void(uint64_t)> nodeEpochHook;
   std::function<void(const ObjectIdentity&, std::string_view)> actorResetHook;
   std::function<void(const ObjectIdentity&, uint32_t)> facetDeletedHook;

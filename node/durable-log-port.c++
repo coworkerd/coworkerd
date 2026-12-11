@@ -8,11 +8,10 @@ namespace coworkerd {
 
 DurableLogPort::DurableLogPort(DurableLog::Settings settings, const ObjectStoreConfig& store, kj::Network& network,
     kj::Timer& timer, kj::LowLevelAsyncIoProvider& lowLevel, const MembershipView& membership,
-    std::shared_ptr<NodeLease> lease, DurableLog::Hooks hooks, Events eventsParam)
+    std::shared_ptr<NodeLease> lease, DurableLog::Hooks hooks)
     : nodeId(settings.nodeId), timer(timer),
       toControl(std::make_shared<LoopMailbox>(timer, static_cast<kj::TaskSet::ErrorHandler&>(*this))),
       toLog(std::make_shared<LoopMailbox>(timer, static_cast<kj::TaskSet::ErrorHandler&>(*this))),
-      events(std::move(eventsParam)),
       durableLog(std::move(settings), store, network, timer, lowLevel, membership, std::move(hooks)),
       commands(*this),
       heartbeatSettled(toLog, [this]() { durableLog.leaseSettled(); }),
@@ -24,11 +23,28 @@ DurableLogPort::DurableLogPort(DurableLog::Settings settings, const ObjectStoreC
   durableLog.setOwnerFenceHook([this](const std::string& namespaceId, uint32_t shard, uint64_t through) {
     toControl->send([this, namespaceId, shard, through]() { events.shardLost(namespaceId, shard, through); });
   });
+  durableLog.setNodeEpochHook([this](uint64_t epoch) {
+    toControl->send([this, epoch]() { events.epochWritten(epoch); });
+  });
+  using Object = DurableLog::ObjectIdentity;
+  durableLog.setAlarmReportedHook([this](const Object& object, uint64_t at) { newsOf(object).alarmAtUnixMs = at; });
+  durableLog.setObjectLocalHook([this](const Object& object, bool local) { newsOf(object).local = local; });
+  durableLog.setActorResetHook([this](const Object& object, std::string_view code) { newsOf(object).reset = code; });
+  durableLog.setFacetDeletedHook([this](const Object& object, uint32_t facet) {
+    newsOf(object).deletedFacets.insert(facet);
+  });
 }
 
 DurableLogPort::~DurableLogPort() noexcept(false) {
   toLog->close();
   toControl->close();
+}
+
+DurableLogPort::ObjectNews& DurableLogPort::newsOf(const DurableLog::ObjectIdentity& object) {
+  const auto [entry, added] = news.try_emplace(
+      std::tuple(object.namespaceId, object.objectId, object.dataEpoch, object.shardEpoch), ObjectNews{object});
+  if (added) toControl->send([this, key = entry->first]() { events.objectChanged(news.extract(key).mapped()); });
+  return entry->second;
 }
 
 kj::Promise<void> DurableLogPort::start(uint64_t nodeEpoch) {

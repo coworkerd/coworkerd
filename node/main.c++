@@ -9587,6 +9587,7 @@ kj::Promise<coworkerd::AlarmResult> fireDurableAlarm(DurableDispatch& durable, S
     }
     co_return coworkerd::AlarmResult{coworkerd::AlarmOutcome::UNAVAILABLE, 0, ready.reason};
   }
+  alarmSchedule.objectLocal(identity, true);
   CollectedResponse answer;
   try {
     request.target.shardEpoch = route.epoch;
@@ -13067,10 +13068,6 @@ int run(Launch launch) {
                    << jsonEscape(server.placementConfig().serverId) << "\",\"processesReset\":" << killed
                    << ",\"reason\":\"" << jsonEscape(reason) << "\"}" << std::endl;
          co_return;
-       }},
-      {[&membership](uint64_t epoch) { membership->leaseEnded(epoch); },
-       [&shards](const std::string& namespaceId, uint32_t shard, uint64_t through) {
-         shards.fenceOwner(namespaceId, shard, through);
        }});
   auto& durableLog = logPort.log();
   shards.onEpochLearned([&logPort](const std::string& namespaceId, uint32_t shard, uint64_t shardEpoch) {
@@ -13079,25 +13076,31 @@ int run(Launch launch) {
   // The alarms of the objects whose shards this node holds (node/alarm-schedule.h).
   coworkerd::AlarmSchedule alarmSchedule({server.placementConfig().serverId, launch.stackDirectory,
       server.placementConfig().durableLog, durableLog.enabled()}, server.placementConfig().desiredState.objectStore,
-      io.provider->getNetwork(), timer, membership->view(), durableLog,
+      io.provider->getNetwork(), timer, membership->view(),
       {[&shards](const std::string& namespaceId, uint32_t shard) { return shards.knownShardEpoch(namespaceId, shard); }, {}});
+  logPort.listen({
+      .leaseEnded = [&membership](uint64_t epoch) { membership->leaseEnded(epoch); },
+      .shardLost = [&shards](const std::string& namespaceId, uint32_t shard, uint64_t through) {
+        shards.fenceOwner(namespaceId, shard, through);
+      },
+      .epochWritten = [&alarmSchedule](uint64_t epoch) { alarmSchedule.setNodeEpoch(epoch); },
+      .objectChanged = [&server, &alarmSchedule](const coworkerd::DurableLogPort::ObjectNews& news) {
+        if (news.reset || !news.deletedFacets.empty()) {
+          for (auto* candidate : server.webSockets().managedObject(news.object.namespaceId, news.object.objectId)) {
+            auto& relay = static_cast<WebSocketRelay&>(*candidate);
+            if (!relay.belongsTo(news.object)) continue;
+            if (news.deletedFacets.contains(relay.facetId())) relay.goAway("facet-deleted");
+            else if (news.reset) relay.actorReset(*news.reset);
+          }
+        }
+        if (news.alarmAtUnixMs) alarmSchedule.alarmReported(news.object, 0, *news.alarmAtUnixMs);
+        if (news.local) alarmSchedule.objectLocal(news.object, *news.local);
+      }});
   durableLog.setTailConnectHook([&peerForwarder](coworkerd::DurableTailTarget target, coworkerd::DurableTailRound round) {
     return peerForwarder.connectDurableTail(std::move(target), round);
   });
   durableLog.setPredecessorEpochHook([&shards](const std::string& ns, uint32_t shard, uint64_t held, uint64_t source) {
     return shards.heldPredecessor(ns, shard, held, source);
-  });
-  durableLog.setActorResetHook([&server](const auto& object, std::string_view code) {
-    for (auto* candidate : server.webSockets().managedObject(object.namespaceId, object.objectId)) {
-      auto& relay = static_cast<WebSocketRelay&>(*candidate);
-      if (relay.belongsTo(object)) relay.actorReset(code);
-    }
-  });
-  durableLog.setFacetDeletedHook([&server](const auto& object, uint32_t facet) {
-    for (auto* candidate : server.webSockets().managedObject(object.namespaceId, object.objectId)) {
-      auto& relay = static_cast<WebSocketRelay&>(*candidate);
-      if (relay.facetId() == facet && relay.belongsTo(object)) relay.goAway("facet-deleted");
-    }
   });
   runtime.setDurableChannel([&durableLog](const std::string& processId, uint64_t threadedGeneration) {
         return durableLog.openChannel(processId, threadedGeneration);

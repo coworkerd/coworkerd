@@ -33,11 +33,10 @@ uint64_t randomBelow(uint64_t bound) {
 }  // namespace
 
 AlarmSchedule::AlarmSchedule(Settings settingsParam, const ObjectStoreConfig& storeConfig, kj::Network& network,
-    kj::Timer& timerParam, const MembershipView& membershipParam, DurableLog& durableLogParam, Hooks hooksParam)
+    kj::Timer& timerParam, const MembershipView& membershipParam, Hooks hooksParam)
     : settings(std::move(settingsParam)),
       timer(timerParam),
       membership(membershipParam),
-      durableLog(durableLogParam),
       hooks(std::move(hooksParam)) {
   if (const auto* v = std::getenv("COWORKERD_ALARM_THREAD_CPU_FOR_TEST")) measureAlarmCpu = std::string_view(v) == "1";
   if (settings.objectStore && !storeConfig.endpoint.empty()) {
@@ -45,7 +44,6 @@ AlarmSchedule::AlarmSchedule(Settings settingsParam, const ObjectStoreConfig& st
     alarmPublication = std::make_unique<AlarmPublication>(*store, timer, this->settings.nodeId,
         [this](const std::string& ns, uint32_t shard, uint64_t epoch, uint64_t memberEpoch) {
           if (stopped || memberEpoch != nodeEpoch || membership.selfExpired || membership.identityTaken) return false;
-          if (durableLog.ownerFenced(ns, shard, epoch)) return false;
           if (epoch && alarmHeld && alarmHeld(ns, shard) != epoch) return false;
           const auto known = hooks.knownShardEpoch ? hooks.knownShardEpoch(ns, shard) : 0;
           return !epoch || !known || known == epoch;
@@ -59,7 +57,7 @@ AlarmSchedule::AlarmSchedule(Settings settingsParam, const ObjectStoreConfig& st
           else unindexAlarm(key, found->second);
           auto& state = alarms[key];state.namespaceId = ns;state.objectId = object;state.tenant = tenant;
           state.shard = shard;state.shardEpoch = epoch;state.atUnixMs = at;state.fromHint = true;
-          state.dueObserved = false;state.objectName.clear();state.dataEpoch = 0;
+          state.dueObserved = state.local = false;state.objectName.clear();state.dataEpoch = 0;
           indexAlarm(key, state);
         }, [this](const std::string& event, const std::string& fields) { log(event, fields); });
     const auto pendingDirectory = this->settings.stackDirectory / "alarm-pending";
@@ -69,7 +67,7 @@ AlarmSchedule::AlarmSchedule(Settings settingsParam, const ObjectStoreConfig& st
         pendingDirectory, this->settings.config.alarmDiscoveryIntervalMs,
         this->settings.config.alarmTakeoverConcurrency},
         *store, timer, membership, alarmReads,
-        [this]() { return durableLog.startupComplete() && !stopped && alarmTake && alarmValid && nodeEpoch && membership.epoch == std::to_string(nodeEpoch) && membership.durableProcesses; },
+        [this]() { return running && !stopped && alarmTake && alarmValid && nodeEpoch && membership.epoch == std::to_string(nodeEpoch) && membership.durableProcesses; },
         [this](std::string ns, uint32_t shard, uint32_t waited) { return alarmTake(std::move(ns), shard, waited); },
         [this](const std::string& ns) { return alarmTenant ? alarmTenant(ns) : ns; },
         [this](const std::string& ns, uint32_t shard, const std::string& exclude) { return alarmRank ? alarmRank(ns, shard, exclude) : 0; },
@@ -83,21 +81,17 @@ AlarmSchedule::AlarmSchedule(Settings settingsParam, const ObjectStoreConfig& st
         [this](const std::string& ns, uint32_t shard, uint64_t epoch) { return alarmPublication->hintsReady(ns, shard, epoch); },
         [this](const std::string& ns, uint32_t shard, uint64_t epoch, const std::string& marker) { return alarmPublication->claimRetirement(ns, shard, epoch, marker); });
   }
-  durableLog.setAlarmReportedHook([this](const ObjectIdentity& object, uint32_t facetId, uint64_t atUnixMs) {
-    alarmReported(object, facetId, atUnixMs);
-  });
-  durableLog.setNodeEpochHook([this](uint64_t epoch) {
-    nodeEpoch = epoch;
-    if (alarmPublication) alarmPublication->setNodeEpoch(epoch);
-  });
 }
 
 AlarmSchedule::~AlarmSchedule() noexcept(false) {
   stopped = true;
-  durableLog.setAlarmReportedHook({});
-  durableLog.setNodeEpochHook({});
   alarmDiscovery.reset();
   alarmPublication.reset();
+}
+
+void AlarmSchedule::setNodeEpoch(uint64_t epoch) {
+  nodeEpoch = epoch;
+  if (alarmPublication) alarmPublication->setNodeEpoch(epoch);
 }
 
 void AlarmSchedule::taskFailed(kj::Exception&& error) {
@@ -111,6 +105,7 @@ void AlarmSchedule::log(const std::string& event, const std::string& fields) con
 
 kj::Promise<void> AlarmSchedule::run() {
   if (!enabled()) co_await kj::Promise<void>(kj::NEVER_DONE);
+  running = true;
   tasks.add(alarmLoop());
   co_await kj::Promise<void>(kj::NEVER_DONE);
 }
@@ -123,6 +118,7 @@ kj::Promise<void> AlarmSchedule::run() {
 // the lease is renewed and the lines are kept. A hint beside the shard's epochs names each object's next alarm, so
 // the node that takes the shard over knows which objects to wake; the object's own database then decides.
 void AlarmSchedule::alarmReported(const ObjectIdentity& object, uint32_t facetId, uint64_t atUnixMs) {
+  if (atUnixMs && alarmHeld && alarmHeld(object.namespaceId, object.shard) != object.shardEpoch) return;
   const auto objectName = durableHostName(object.namespaceId, object.objectId, object.dataEpoch);
   const auto key = object.namespaceId + "/" + object.objectId + "/" + std::to_string(facetId);
   const auto found = reportedAlarms.find(objectName);
@@ -301,9 +297,12 @@ bool AlarmSchedule::eraseAlarm(const std::string& key) {
   auto it = alarms.find(key);if (it == alarms.end()) return false;
   unindexAlarm(key, it->second);alarms.erase(it);return true;
 }
-bool AlarmSchedule::alarmLocallyReady(const AlarmState& state) const {
-  if (state.objectName.empty()) return false;
-  return durableLog.objectLocal(state.objectName, state.shardEpoch);
+bool AlarmSchedule::alarmLocallyReady(const AlarmState& state) const { return !state.objectName.empty() && state.local; }
+void AlarmSchedule::objectLocal(const ObjectIdentity& identity, bool local) {
+  auto alarm = alarms.find(identity.namespaceId + "/" + identity.objectId + "/0");
+  if (alarm == alarms.end() || alarm->second.shardEpoch != identity.shardEpoch ||
+      (alarm->second.dataEpoch && alarm->second.dataEpoch != identity.dataEpoch)) return;
+  alarm->second.local = local;
 }
 void AlarmSchedule::alarmOpening(const ObjectIdentity& identity) {
   auto alarm = alarms.find(identity.namespaceId + "/" + identity.objectId + "/0");

@@ -2892,8 +2892,7 @@ void DurableLog::onMessage(Channel& channel, std::string_view message) {
           !isCurrentOpen(objectName + "/0")) return;
       const auto* object = objectOf(objectName);
       if (object == nullptr || object->dispatchedChannel != channel.processId || !actorResetHook) return;
-      actorResetHook({object->namespaceId, object->objectId, object->tenant, object->dataEpoch,
-          object->shardEpoch, object->shard}, code);
+      actorResetHook(identityOf(*object), code);
       return;
     }
     case FROM_GAVE_UP: {
@@ -2923,9 +2922,13 @@ DurableLog::Object* DurableLog::objectOf(const std::string& objectName) {
   return found == objects.end() ? nullptr : &found->second;
 }
 
-bool DurableLog::objectLocal(const std::string& objectName, uint64_t shardEpoch) const {
-  auto object = objects.find(objectName);
-  return object != objects.end() && object->second.state == ObjectState::LOCAL && object->second.shardEpoch == shardEpoch;
+DurableLog::ObjectIdentity DurableLog::identityOf(const Object& object) {
+  return {object.namespaceId, object.objectId, object.tenant, object.dataEpoch, object.shardEpoch, object.shard};
+}
+
+void DurableLog::setState(Object& object, ObjectState state) {
+  const bool wasLocal = std::exchange(object.state, state) == ObjectState::LOCAL;
+  if (wasLocal != (state == ObjectState::LOCAL) && objectLocalHook) objectLocalHook(identityOf(object), !wasLocal);
 }
 
 kj::Promise<void> DurableLog::waitForLogWrites() {
@@ -3332,10 +3335,7 @@ void DurableLog::takeRecord(Channel& channel, LogRecord&& record, uint64_t reque
   }
   facet.lastSeq = record.nodeSeq;
   facet.deleted = record.kind == LogRecordKind::DELETED;
-  if (facet.deleted && facetDeletedHook) {
-    facetDeletedHook({object->namespaceId, object->objectId, object->tenant, object->dataEpoch,
-        object->shardEpoch, object->shard}, record.facetId);
-  }
+  if (facet.deleted && facetDeletedHook) facetDeletedHook(identityOf(*object), record.facetId);
   ++recordsTaken;
   bytesTaken += encoded.size();
   recordBytes += encoded.size();
@@ -4084,7 +4084,7 @@ void DurableLog::markRepair(Object& object, const std::string& reason) {
   beginRepair(object);
   if (object.state == ObjectState::REPAIR) return;
   ++object.snapshotVersion;
-  object.state = ObjectState::REPAIR;
+  setState(object, ObjectState::REPAIR);
   isolateObjectPending(object, reason);
   object.repairReason = reason;
   ++repairs;
@@ -6070,7 +6070,7 @@ kj::Promise<void> DurableLog::dropColdFiles(uint64_t reservedBytes) {
     }
     std::filesystem::remove(object->facetIndexPath(settings.stackDirectory), code);
     ++object->snapshotVersion;
-    object->state = ObjectState::UNKNOWN;
+    setState(*object, ObjectState::UNKNOWN);
     object->facets.clear();
     accountCacheSize(*object);
     total -= std::min<uint64_t>(total, freed);
@@ -6733,7 +6733,7 @@ kj::Promise<void> DurableLog::rebuildAttempt(std::string objectName, std::string
     KJ_REQUIRE(appendRecovery({recoveryEvent(RecoveryKind::REBUILD_BEGIN, *object, object->rebuildGeneration)}, false),
         "the rebuild begin marker could not be written");
     ++object->snapshotVersion;
-    object->state = ObjectState::REBUILDING;
+    setState(*object, ObjectState::REBUILDING);
     log("rebuild-started", "\"object\":" + quote(objectName) + ",\"reason\":" + quote(reason) + ",\"repair\":" +
             (repair ? "true" : "false"));
     if (closeLive && !(co_await closeThreadedObject(objectName)) && hooks.closeObjects) {
@@ -7111,7 +7111,7 @@ kj::Promise<void> DurableLog::rebuildAttempt(std::string objectName, std::string
     check();
     if (written) ++positionWrites;
   }
-  object->state = ObjectState::LOCAL;
+  setState(*object, ObjectState::LOCAL);
   object->recoveryStartedMs = 0;
   object->recoveryTails.clear();
   object->recoveryManifestRevision.reset();
@@ -8725,8 +8725,8 @@ void DurableLog::alarmReported(const std::string& objectName, uint32_t facetId, 
     log("alarm-unknown", "\"object\":" + quote(objectName) + ",\"facet\":" + std::to_string(facetId));
     return;
   }
-  if (alarmReportedHook) alarmReportedHook({object->namespaceId, object->objectId, object->tenant, object->dataEpoch,
-      object->shardEpoch, object->shard}, facetId, atUnixMs);
+  if (alarmReportedHook) alarmReportedHook(identityOf(*object), atUnixMs);
+  if (objectLocalHook) objectLocalHook(identityOf(*object), object->state == ObjectState::LOCAL);
 }
 
 // ---- What this machine's files are at, so the same boot reuses them ----

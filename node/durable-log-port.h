@@ -3,6 +3,11 @@
 #include "durable-log.h"
 #include "loop-mailbox.h"
 
+#include <map>
+#include <optional>
+#include <set>
+#include <tuple>
+
 namespace coworkerd {
 
 // The control loop's end of the durable log (docs/durable-log-loop.md). The log will run on an event loop of its own.
@@ -10,20 +15,36 @@ namespace coworkerd {
 // side may rely on an effect or an answer at once.
 class DurableLogPort final: private kj::TaskSet::ErrorHandler {
 public:
+  // What happened to one object since the node heard of it last.
+  struct ObjectNews {
+    DurableLog::ObjectIdentity object;
+    std::set<uint32_t> deletedFacets;
+    std::optional<std::string> reset;          // its process has ended the running object, with this code
+    std::optional<uint64_t> alarmAtUnixMs;     // the alarm its database holds now (0: none)
+    std::optional<bool> local;                 // whether its files on this machine are ready
+  };
   // What the log reports to the node, each in a turn of the control loop.
   struct Events {
     // The log found the lease of `epoch` ended and has refused every record that waited under it.
-    std::function<void(uint64_t epoch)> leaseEnded;
+    std::function<void(uint64_t epoch)> leaseEnded = [](uint64_t) {};
     // The log learned that another node owns the shard. Nothing of its epochs up to `through` is confirmed any more.
-    std::function<void(const std::string& namespaceId, uint32_t shard, uint64_t through)> shardLost;
+    std::function<void(const std::string& namespaceId, uint32_t shard, uint64_t through)> shardLost =
+        [](const std::string&, uint32_t, uint64_t) {};
+    // The log's records carry this epoch of the node from here on.
+    std::function<void(uint64_t epoch)> epochWritten = [](uint64_t) {};
+    // At most one of these waits for each object at one ownership of it. It may name a shard that has left since.
+    std::function<void(const ObjectNews&)> objectChanged = [](const ObjectNews&) {};
   };
 
   DurableLogPort(DurableLog::Settings settings, const ObjectStoreConfig& store, kj::Network& network, kj::Timer& timer,
       kj::LowLevelAsyncIoProvider& lowLevel, const MembershipView& membership, std::shared_ptr<NodeLease> lease,
-      DurableLog::Hooks hooks, Events events);
+      DurableLog::Hooks hooks);
   // From here on nothing is delivered in either direction. What is still sent is dropped with what it holds.
   ~DurableLogPort() noexcept(false);
   KJ_DISALLOW_COPY_AND_MOVE(DurableLogPort);
+
+  // Called once, before start().
+  void listen(Events newEvents) { events = std::move(newEvents); }
 
   // What is not yet behind this boundary.
   DurableLog& log() { return durableLog; }
@@ -63,11 +84,15 @@ public:
 private:
   friend struct DurableLogChannelTest;
   void taskFailed(kj::Exception&& error) override;
+  // On the log's side: what the node will hear of the object next. A later word replaces an earlier one that waits.
+  ObjectNews& newsOf(const DurableLog::ObjectIdentity& object);
 
   const std::string nodeId;
   kj::Timer& timer;
   std::shared_ptr<LoopMailbox> toControl, toLog;
   Events events;
+  // By namespace, object, data epoch and shard epoch.
+  std::map<std::tuple<std::string, std::string, uint64_t, uint64_t>, ObjectNews> news;
   DurableLog durableLog;
   // What the commands started on the log's side.
   kj::TaskSet commands;
