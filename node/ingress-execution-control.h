@@ -1,0 +1,49 @@
+#pragma once
+
+#include "coworkerd.capnp.h"
+#include "native-resource-plan.h"
+#include <capnp/compat/http-over-capnp.h>
+#include <kj/compat/http.h>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <string>
+
+namespace coworkerd {
+
+struct IngressExecutionFailure {
+  bool opening;
+  uint16_t responseStatus;
+  kj::Exception::Type type;
+  std::string detail;
+  std::string code;
+};
+
+struct IngressFailureResolution {
+  // The enclosing value distinguishes a successful accounting-only result
+  // from an absent Promise value.
+  kj::Own<kj::HttpService> refusal;
+};
+
+// Implemented and destroyed only on CONTROL. Transport owners hold its private
+// RPC client, never an AdmissionSlot, ProcessCall, timer or callback from here.
+class IngressExecutionPolicy {
+public:
+  virtual ~IngressExecutionPolicy() noexcept(false) = default;
+  virtual kj::Promise<void> watchExit() = 0;
+  // The returned service emits a platform refusal, not a retry of execution.
+  // Once responseStatus is nonzero, only accounting is permitted; leave refusal empty.
+  virtual kj::Promise<IngressFailureResolution> failure(IngressExecutionFailure value) = 0;
+  virtual void responseDone(int64_t observedAtNanos, uint64_t completedAtUnixMs) = 0;
+  virtual void lateFailure(IngressExecutionFailure value, uint64_t completedAtUnixMs) = 0;
+};
+
+// Includes bounded failure text and the RPC server/control-block overhead.
+inline constexpr uint64_t INGRESS_CONTROL_BYTES = 8192;
+inline constexpr size_t INGRESS_FAILURE_BYTES = 4096;
+
+std::optional<v1::rpc::IngressExecutionControl::Client> newIngressExecutionControl(
+    kj::Own<IngressExecutionPolicy> policy, capnp::HttpOverCapnpFactory& factory,
+    std::shared_ptr<NativeExecutionByteBudget> memory);
+
+}  // namespace coworkerd

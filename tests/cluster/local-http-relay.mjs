@@ -213,7 +213,7 @@ async function withLocalHttpRelay(cluster, run) {
   }
 }
 
-export async function localHttpRelay(cluster) {
+export async function localHttpRelay(cluster, { acceptingNative = false } = {}) {
   await withLocalHttpRelay(cluster, async ({ node, tenant, url, probe, control }) => {
     const initialPaths = (await cluster.state(node)).httpForwarder;
     assert.ok(initialPaths, 'node state exposes HTTP forwarder paths');
@@ -241,9 +241,18 @@ export async function localHttpRelay(cluster) {
       });
       assert.equal((await cluster.state(node)).placement.proxyingIngress, 0);
       assert.deepEqual(await probe(), { status: 200, text: node });
+      const beforeUpload = (await cluster.state(node)).httpForwarder;
       const posted = await fetch(url, { method: 'POST', body: 'upload', signal: deadline });
       assert.equal(posted.status, 200);
       assert.equal(await posted.text(), 'upload');
+      // Legacy CONTROL forwarding optimizes only bodyless reads; its POST
+      // uses the HTTP bridge. Accepting-owner native forwarding owns upload
+      // as well, so this exact POST is direct there. Choose the expectation
+      // from the suite configuration, never from the observed counters.
+      assert.deepEqual((await cluster.state(node)).httpForwarder, {
+        direct: beforeUpload.direct + (acceptingNative ? 1 : 0),
+        bridge: beforeUpload.bridge + (acceptingNative ? 0 : 1),
+      });
 
       cancel.abort();
       await removed;
@@ -293,7 +302,20 @@ export async function localHttpRelay(cluster) {
       assert.equal((await cluster.state(node)).placement.inFlight.roots, 0);
     });
     assert.deepEqual((await cluster.state(node)).httpForwarder,
-      { direct: initialPaths.direct + 8, bridge: initialPaths.bridge + 1 });
+      { direct: initialPaths.direct + (acceptingNative ? 9 : 8),
+        bridge: initialPaths.bridge + (acceptingNative ? 0 : 1) });
+    if (acceptingNative) {
+      await eventually('all local lifecycle executions have confirmed accepting transport owners', async () => {
+        const rows = (await cluster.state(node)).executions.filter(row =>
+          row.kind === 'ingress' && row.target === `${tenant.name}/probe@v1`);
+        assert.ok(rows.length >= 9, JSON.stringify(rows));
+        for (const row of rows) {
+          assert.equal(row.openAttempts?.length, 1, JSON.stringify(row));
+          assert.equal(row.openAttempts[0].outcome, 'prepared', JSON.stringify(row));
+          assert.ok(row.openAttempts[0].nodeOwner > 0, JSON.stringify(row));
+        }
+      });
+    }
   });
 }
 

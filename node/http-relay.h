@@ -1,0 +1,147 @@
+#pragma once
+
+#include <kj/async-io.h>
+#include <kj/compat/http.h>
+#include <kj/debug.h>
+#include <functional>
+
+namespace coworkerd {
+
+// An ordinary HTTP exchange owned entirely by the calling event loop. The
+// hooks are owner-local observers, not control-plane objects sent across loops.
+struct HttpRelayHooks {
+  std::function<void(unsigned int)> headers;
+  std::function<uint64_t()> complete;
+  std::function<void(const kj::Exception&, uint64_t)> lateFailure;
+};
+
+class HttpRelayExchange final: public kj::HttpService::Response {
+public:
+  HttpRelayExchange(kj::HttpService::Response& client, kj::HttpMethod method, HttpRelayHooks hooks)
+      : client(client), method(method), hooks(std::move(hooks)) {
+    auto signal = kj::newPromiseAndFulfiller<void>();
+    done = kj::mv(signal.promise);
+    doneFulfiller = kj::mv(signal.fulfiller);
+  }
+
+  void track(kj::Promise<void> request) {
+    backend = request.then([this] { settled(kj::none); },
+        [this](kj::Exception&& error) { settled(kj::mv(error)); }).eagerlyEvaluate(nullptr);
+  }
+  kj::Promise<void> whenDone() { return kj::mv(done); }
+  bool backendSettled() const { return isSettled; }
+  kj::Promise<void> releaseBackend() { return kj::mv(backend); }
+
+  kj::Own<kj::AsyncOutputStream> send(unsigned int status, kj::StringPtr text, const kj::HttpHeaders& headers,
+      kj::Maybe<uint64_t> expectedBodySize = kj::none) override {
+    KJ_REQUIRE(!started, "the backend sent a second response");
+    if (hooks.headers) hooks.headers(status);
+    started = true;
+    expected = expectedBodySize;
+    clientBody = client.send(status, text, headers, expectedBodySize);
+    bool empty = method == kj::HttpMethod::HEAD;
+    KJ_IF_SOME(size, expected) { empty = empty || size == 0; }
+    if (empty) {
+      complete();
+      return kj::heap<kj::NullStream>();
+    }
+    return kj::heap<Relay>(*this);
+  }
+  kj::Own<kj::WebSocket> acceptWebSocket(const kj::HttpHeaders&) override {
+    KJ_FAIL_REQUIRE("an ordinary HTTP exchange cannot accept a WebSocket");
+  }
+
+private:
+  class Relay final: public kj::AsyncOutputStream {
+  public:
+    explicit Relay(HttpRelayExchange& exchange): exchange(exchange) {}
+    kj::Promise<void> write(kj::ArrayPtr<const kj::byte> bytes) override {
+      return exchange.write(bytes.size(), bytes);
+    }
+    kj::Promise<void> write(kj::ArrayPtr<const kj::ArrayPtr<const kj::byte>> pieces) override {
+      uint64_t count = 0;
+      for (auto piece: pieces) count += piece.size();
+      return exchange.write(count, pieces);
+    }
+    kj::Promise<void> whenWriteDisconnected() override {
+      return exchange.clientBody.get() != nullptr ? exchange.clientBody->whenWriteDisconnected()
+          : kj::Promise<void>(kj::NEVER_DONE);
+    }
+  private:
+    HttpRelayExchange& exchange;
+  };
+
+  template <typename Data>
+  kj::Promise<void> write(uint64_t count, Data data) {
+    if (count == 0) return kj::READY_NOW;
+    KJ_REQUIRE(clientBody.get() != nullptr && !completed, "response body written after its end");
+    written += count;
+    return clientBody->write(data).then([this] {
+      KJ_IF_SOME(length, expected) { if (written >= length) complete(); }
+    });
+  }
+  void complete() {
+    if (completed) return;
+    completed = true;
+    // Release the client writer before allowing the connection's next request.
+    clientBody = nullptr;
+    if (hooks.complete) completedAt = hooks.complete();
+    if (doneFulfiller->isWaiting()) doneFulfiller->fulfill();
+  }
+  void settled(kj::Maybe<kj::Exception> failure) {
+    isSettled = true;
+    KJ_IF_SOME(error, failure) {
+      if (completed) {
+        if (hooks.lateFailure) hooks.lateFailure(error, completedAt);
+        return;
+      }
+      if (clientBody.get() != nullptr) {
+        clientBody->abortWrite(error.clone());
+        clientBody = nullptr;
+      }
+      if (doneFulfiller->isWaiting()) doneFulfiller->reject(kj::mv(error));
+      return;
+    }
+    if (!completed && !started) {
+      if (doneFulfiller->isWaiting())
+        doneFulfiller->reject(KJ_EXCEPTION(FAILED, "the backend returned without a response"));
+      return;
+    }
+    // Unknown-length bodies end only at backend completion. A short declared
+    // body closes its writer too, leaving HTTP to reject the incomplete body.
+    complete();
+  }
+
+  kj::HttpService::Response& client;
+  kj::HttpMethod method;
+  HttpRelayHooks hooks;
+  kj::Promise<void> done = nullptr;
+  kj::Own<kj::PromiseFulfiller<void>> doneFulfiller;
+  kj::Own<kj::AsyncOutputStream> clientBody;
+  kj::Maybe<uint64_t> expected;
+  uint64_t written = 0, completedAt = 0;
+  bool started = false, completed = false, isSettled = false;
+  // Destroy the backend first: its callbacks and body writer refer to us.
+  kj::Promise<void> backend = nullptr;
+};
+
+inline kj::Promise<void> relayHttp(kj::TaskSet& background, kj::Own<kj::HttpService> service,
+    kj::HttpMethod method, kj::String url, kj::HttpHeaders headers, kj::AsyncInputStream& input,
+    kj::HttpService::Response& response, HttpRelayHooks hooks) {
+  auto exchange = kj::heap<HttpRelayExchange>(response, method, std::move(hooks));
+  auto& ref = *exchange;
+  auto body = kj::newOneWayPipe(input.tryGetLength());
+  auto ownHeaders = kj::heap(kj::mv(headers));
+  auto backend = service->request(method, url, *ownHeaders, *body.in, ref);
+  ref.track(kj::mv(backend).attach(kj::mv(body.in), kj::mv(service), kj::mv(url), kj::mv(ownHeaders)));
+  auto upload = input.pumpTo(*body.out).then([out = kj::mv(body.out)](uint64_t) mutable {
+    // Publish upload EOF immediately, including while a duplex reply is open.
+    out = nullptr;
+  });
+  co_await kj::joinPromisesFailFast(kj::arr(kj::mv(upload), ref.whenDone()));
+  // Known-length/HEAD responses can finish before backend waitUntil work. Keep
+  // the backend and all its inputs alive without retaining the client writer.
+  if (!ref.backendSettled()) background.add(ref.releaseBackend().attach(kj::mv(exchange)));
+}
+
+}  // namespace coworkerd

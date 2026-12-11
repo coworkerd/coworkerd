@@ -8,6 +8,8 @@
 #include "config.h"
 #include "invocation-contract.h"
 #include "execution-grant.h"
+#include "execution-event.h"
+#include "native-execution-state.h"
 #include "egress.h"
 #include "suspects.h"
 #include "tenancy.h"
@@ -26,34 +28,10 @@
 
 namespace coworkerd {
 
-struct OpenEvent {
-  v1::rpc::EventDispatcher::Client dispatcher;
-  kj::Promise<void> ready;
-  // The threaded durable child can confirm a refusal before issuing the event dispatcher.
-  kj::Promise<PreExecutionRefusal> preExecutionRefusal = PreExecutionRefusal::NONE;
-};
-
 struct ProcessGeneration;
 struct DurableAttemptMemoryRefused {};
 class ProcessPool;
 class RequestLease;
-
-struct NativeOpenAttempt {
-  enum class Outcome { QUEUED, NOT_SENT, PENDING_RECEIPT, REFUSED, PREPARED, UNCERTAIN };
-  Outcome outcome = Outcome::QUEUED;
-  v1::rpc::NativeExecutionRefusal refusal = v1::rpc::NativeExecutionRefusal::UNSPECIFIED;
-  uint64_t owner = 0, ownerIncarnation = 0, session = 0, sequence = 0;
-  uint64_t reservedOpenBytes = 0;
-};
-
-struct NativeInvocationOutcomes {
-  // A matching FENCED receipt permits one more open in this generation.
-  // A retiring generation's replacement has its own execution record.
-  std::array<NativeOpenAttempt, 2> opens;
-  size_t openCount = 0;
-  unsigned httpStatus = 0;
-  bool resultUncertain = false;
-};
 
 class ProcessCall final {
 public:
@@ -63,8 +41,6 @@ public:
   // Exceptional completion only: capture a dying generation before its calls are released.
   void snapshotAfterFailure() noexcept;
   void sqlClientDisconnected() noexcept;
-  bool sqlClientGone = false;
-  std::function<void()> closeSqlInput;
   kj::Promise<void> rejectAfterCrash(kj::Exception&& error);
   kj::Promise<void> onExit();
   bool threadedDurableTestRole() const;
@@ -73,6 +49,12 @@ public:
   bool memoryLimitExceeded() const;
   bool processMemoryPressure() const;
   void noteNativeAdmitted() const;
+  void noteNativeSubmitted();
+  void noteNativeRefused(PreExecutionRefusal reason, kj::StringPtr message);
+  bool hasExecutionTracking() const { return executionTracked; }
+  void discardUntrackedPreparation();
+  std::shared_ptr<const ExecutionDestination> executionDestination() const;
+  std::shared_ptr<const ExecutionClientState> executionClientState() const { return clientState; }
   const std::string processId;
   const uint64_t generation;
   std::string invocationId, treeId, workerId, versionId;
@@ -82,7 +64,7 @@ public:
   uint64_t startedAtUnixMs = 0;
   bool dispatched = false;
   PreExecutionRefusal preExecutionRefusal = PreExecutionRefusal::NONE;
-  bool upgradedToWebSocket = false;
+  void setWebSocketUpgraded(bool upgraded);
   std::function<void(PreExecutionRefusal, kj::StringPtr)> onNativeRefused;
   std::shared_ptr<NativeInvocationOutcomes> nativeOutcomes;
   bool ordinaryCpuHeadroom = true;
@@ -93,7 +75,13 @@ private:
   std::shared_ptr<ProcessGeneration> process;
   kj::Own<NativeExecutionByteCredit> memory;
   bool finished = false;
+  // nativeOpened reserves the one transport consumer; submission is a separate
+  // receipt fact, including when a claimed grant is abandoned before any open.
+  bool executionTracked = false, nativeOpened = false;
+  uint64_t trackedLeaseGeneration = 0;
   bool durableResponseComplete = false;
+  NativeExecutionLifetime nativeLifetime;
+  std::shared_ptr<ExecutionClientState> clientState;
 };
 
 // The Server and its workerd processes talk only over descriptors the Server creates. Each
@@ -136,7 +124,8 @@ public:
   void setWorkerLimits(WorkerLimitsView view);
   // Poll namespace removals from the node's catalog on the supervisor cadence.
   void setRootMaintenance(std::function<void()> maintain);
-  void setExecutionIncarnationProvider(std::function<std::string()> incarnation);
+  void setExecutionIncarnation(std::shared_ptr<const ExecutionIncarnationPublication> incarnation);
+  std::shared_ptr<const ExecutionIncarnationPublication> executionIncarnationPublication() const;
   // cgroup OOM counters have no victim identity: helper exposure makes a new
   // increment foreign, rather than evidence against a workerd SIGKILL exit.
   void setHostCheckOomGuard(std::function<bool()> guard);
@@ -186,7 +175,25 @@ public:
   std::vector<SecretDictionary::Residents> residentPlans() const;
   // The quarantine process a tenant's trials and (when it is a suspect) calls go to first; "" without one.
   std::string quarantineShard(const std::string& tenant) const;
-  OpenEvent open(std::shared_ptr<ProcessCall> call, ExecutionGrant grant,
+  // Control-only accounting before an owned grant leaves this owner. This does
+  // not create a socket/capability or mark an attempt as submitted.
+  void trackExecution(const std::shared_ptr<ProcessCall>& call, const ExecutionGrant& grant);
+  std::optional<NativeStartReports::Sender> reserveNativeStart(
+      const std::shared_ptr<ProcessCall>& call, uint64_t leaseGeneration);
+  void bindExecutionHttp(ExecutionReturnId id, ExecutionHttpCallbacks callbacks);
+  // CONTROL-only: consume already-published native facts before interpreting a
+  // transport failure. Does not poll the transport or create retry authority.
+  void drainExecutionReports();
+  size_t pendingExecutionReports() const;
+  // Final CONTROL-side claim before the grant leaves. Binds the lease once;
+  // it neither creates a capability nor submits a native attempt.
+  void claimTrackedExecution(const std::shared_ptr<ProcessCall>& call, const ExecutionGrant& grant,
+      std::shared_ptr<RequestLease> requestLease);
+  // Existing CONTROL-local consumer after the same claim used by handoff.
+  OpenEvent openClaimedExecution(std::shared_ptr<ProcessCall> call, ExecutionGrant grant,
+      std::shared_ptr<capnp::MallocMessageBuilder> nativeProps = {},
+      std::shared_ptr<RequestLease> requestLease = {});
+  OpenEvent openTracked(std::shared_ptr<ProcessCall> call, ExecutionGrant grant,
       std::shared_ptr<capnp::MallocMessageBuilder> nativeProps = {},
       kj::Maybe<capnp::Capability::Client> budgetLifetime = kj::none,
       std::shared_ptr<RequestLease> requestLease = {}, std::shared_ptr<void> pendingDurableAdmission = {});
@@ -250,6 +257,13 @@ public:
   kj::Promise<std::string> closeAll();
   Killed killAll(const std::string& reason);
 private:
+  void beginExecutionTracking(const std::shared_ptr<ProcessCall>& call, const std::string& definitionHash);
+  void validateExecutionGrant(const std::shared_ptr<ProcessCall>& call, const ExecutionGrant& grant) const;
+  OpenEvent openOwned(std::shared_ptr<ProcessCall> call, std::string descriptor,
+      std::shared_ptr<capnp::MallocMessageBuilder> nativeProps,
+      kj::Maybe<capnp::Capability::Client> budgetLifetime, bool threadedSql,
+      std::shared_ptr<RequestLease> requestLease, std::shared_ptr<void> pendingDurableAdmission);
+
   std::shared_ptr<ProcessGeneration> ordinaryProcess(const std::string& worker, bool quarantine) const;
   std::shared_ptr<ProcessCall> admitDurableAttempt(std::shared_ptr<ProcessGeneration> process);
   class Impl;

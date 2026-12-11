@@ -3,6 +3,7 @@
 #include "config.h"
 #include "native-resource-plan.h"
 #include "selected-ingress.h"
+#include "coworkerd.capnp.h"
 #include <capnp/compat/http-over-capnp.h>
 
 #include <capnp/rpc-twoparty.h>
@@ -15,6 +16,12 @@
 #include <vector>
 
 namespace coworkerd {
+
+// Bootstrap for a private node-internal channel. Its server and factory stay
+// on CONTROL; the shared mailbox contains owned values only.
+v1::rpc::SelectedIngress::Client newSelectedIngressGateway(SelectedIngressOwner& gateway,
+    capnp::HttpOverCapnpFactory& factory, std::shared_ptr<SelectedIngressMailbox> mailbox,
+    std::shared_ptr<NativeExecutionByteBudget> memory);
 
 kj::Own<kj::ConnectionReceiver> newInvocationListener(kj::Own<kj::ConnectionReceiver> listener,
     std::optional<ServerConfig::TcpKeepalive> keepalive, kj::Timer& timer,

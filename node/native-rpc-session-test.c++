@@ -231,6 +231,32 @@ kj::Promise<void> acknowledgeRegistration(kj::AsyncIoStream& stream, coworkerd::
   co_await capnp::writeMessage(stream, reply);
 }
 
+void exerciseIdleEviction() {
+  auto io = kj::setupAsyncIo();
+  TaskErrors errors;
+  kj::TaskSet deferredDeletes(errors);
+  auto budget = std::make_shared<coworkerd::NativeSessionIdleBudget>(1);
+  auto oldest = coworkerd::NativeRpcSession::create(deferredDeletes);
+  auto cached = coworkerd::NativeRpcSession::create(deferredDeletes);
+  bool oldEvicted = false, newEvicted = false;
+  auto oldUse = oldest->use();
+  oldest->enableIdleCache(budget, [&] { oldEvicted = true; oldest.reset(); });
+  oldUse.reset();
+  auto caller = cached->use();
+  cached->enableIdleCache(budget, [&] { newEvicted = true; cached.reset(); });
+  uint dispatches = 0;
+  auto dispatcher = cached->retainInvocation(kj::heap<Dispatcher>(dispatches));
+  caller.reset();
+  KJ_REQUIRE(!oldEvicted && !newEvicted && budget->used() == 1);
+  dispatcher.getHttpServiceRequest().send().wait(io.waitScope);
+  dispatcher = nullptr;
+  KJ_REQUIRE(dispatches == 1 && oldEvicted && !newEvicted && cached,
+      "returning a hot session evicts the oldest idle session, not itself");
+  cached->disableIdleCache(); cached.reset();
+  deferredDeletes.onEmpty().wait(io.waitScope);
+  KJ_REQUIRE(budget->used() == 0);
+}
+
 void exerciseExecutionReceipts() {
   auto io = kj::setupAsyncIo();
   auto& timer = io.provider->getTimer();
@@ -256,6 +282,14 @@ void exerciseExecutionReceipts() {
   const auto& result = KJ_REQUIRE_NONNULL(registration);
   KJ_REQUIRE(result.endpoint == endpoint && !result.reuseRegisteredSession);
 
+  auto idleBudget = std::make_shared<coworkerd::NativeSessionIdleBudget>(32);
+  {
+    auto registering = session->use();
+    session->enableIdleCache(idleBudget, [] { KJ_FAIL_REQUIRE("single session exhausted idle cache"); });
+    KJ_REQUIRE(idleBudget->used() == 0);
+  }
+  KJ_REQUIRE(idleBudget->used() == 1);
+
   auto submitted = session->whenFirstOpenSubmitted();
   ExecutionBootstrap::Opens registered;
   auto registerAttempt = [&](const coworkerd::NativeExecutionAttempt& attempt) {
@@ -264,6 +298,7 @@ void exerciseExecutionReceipts() {
   };
   {
     auto a = session->prepareOpen("A", "accepted");
+    KJ_REQUIRE(idleBudget->used() == 0, "unsent preparation pins session");
     {
       auto abandoned = session->prepareOpen("abandoned", "accepted");
       timer.afterDelay(1 * kj::MILLISECONDS).wait(io.waitScope);
@@ -290,7 +325,10 @@ void exerciseExecutionReceipts() {
     const ExecutionBootstrap::Opens expected{{"B", 1}, {"A", 2}};
     KJ_REQUIRE(opens == expected && registered == expected,
         "every submitted open arrives in submission order, and an abandoned open consumes no sequence");
+    KJ_REQUIRE(idleBudget->used() == 0, "prepared dispatchers pin their session after receipt");
   }
+
+  KJ_REQUIRE(idleBudget->used() == 1, "final dispatcher release returns session to idle");
 
   auto open = [&](kj::StringPtr id, kj::StringPtr descriptor, uint64_t ticket = 0) {
     return timer.timeoutAfter(5 * kj::SECONDS,
@@ -341,11 +379,16 @@ void exerciseExecutionReceipts() {
     KJ_REQUIRE(ready.budgetAccepted);
     timer.timeoutAfter(5 * kj::SECONDS, ready.dispatcher.getHttpServiceRequest().send()).wait(io.waitScope);
     KJ_REQUIRE(!receiptObserver.poll(io.waitScope) && dispatches == 1);
+    prepared = coworkerd::NativeExecutionRefused{rpc::NativeExecutionRefusal::UNAVAILABLE,
+        rpc::NativeResourceOwner::UNSPECIFIED, rpc::NativeResource::UNSPECIFIED};
+    KJ_REQUIRE(idleBudget->used() == 0, "pending receipt observer pins session after other dispatchers end");
     KJ_REQUIRE(std::count_if(opens.begin(), opens.end(),
         [](const auto& open) { return open.first == "first"; }) == 1);
   }
   KJ_REQUIRE(nodeOpenMemory->snapshot()[openKind] == 0);
   timer.timeoutAfter(5 * kj::SECONDS, kj::mv(canceled.promise)).wait(io.waitScope);
+
+  KJ_REQUIRE(idleBudget->used() == 1, "canceling final receipt observer restores idle slot");
 
   auto capacityAttempt = session->prepareOpen("third", "capacity");
   auto capacity = timer.timeoutAfter(5 * kj::SECONDS,
@@ -896,6 +939,7 @@ void exerciseLargeNativeJsValue() {
 
 int main() {
   exerciseSession();
+  exerciseIdleEviction();
   exerciseExecutionReceipts();
   exerciseDurableExecutionRefusals();
   exerciseExistingExecutionHint();

@@ -134,6 +134,7 @@ add_library(coworkerd-node OBJECT
   node/main.c++
   node/forwarding-loop.c++
   node/process-pool.c++
+  node/native-execution-transport.c++
   node/secret-dictionary.c++
   node/async-log.c++
   node/memory-watermark.c++
@@ -176,6 +177,12 @@ add_executable(coworkerd-platform-definition-test EXCLUDE_FROM_ALL
   node/platform-definition-test.c++ node/platform-definition.c++ node/platform-fixture.c++)
 target_link_libraries(coworkerd-platform-definition-test PRIVATE common)
 add_test(NAME node-platform-definition COMMAND coworkerd-platform-definition-test)
+add_executable(coworkerd-http-relay-test EXCLUDE_FROM_ALL node/http-relay-test.c++)
+target_link_libraries(coworkerd-http-relay-test PRIVATE common)
+foreach(case known unknown duplex-cancel execution-lifecycle)
+  add_test(NAME node-http-relay-${case} COMMAND coworkerd-http-relay-test ${case})
+  set_tests_properties(node-http-relay-${case} PROPERTIES TIMEOUT 10)
+endforeach()
 
 add_library(coworkerd-control
   apiserver/deployment-tool.c++
@@ -250,6 +257,11 @@ add_executable(coworkerd-native-rpc-session-test EXCLUDE_FROM_ALL node/native-rp
 target_link_libraries(coworkerd-native-rpc-session-test PRIVATE common)
 add_test(NAME node-native-rpc-session COMMAND coworkerd-native-rpc-session-test)
 set_tests_properties(node-native-rpc-session PROPERTIES TIMEOUT 30)
+add_executable(coworkerd-native-grant-test EXCLUDE_FROM_ALL
+  node/native-grant-test.c++ node/native-execution-transport.c++)
+target_link_libraries(coworkerd-native-grant-test PRIVATE common)
+add_test(NAME node-native-grant-owner COMMAND coworkerd-native-grant-test)
+set_tests_properties(node-native-grant-owner PROPERTIES TIMEOUT 30)
 add_executable(coworkerd-process-culprit-test EXCLUDE_FROM_ALL node/process-culprit-test.c++)
 target_link_libraries(coworkerd-process-culprit-test PRIVATE common)
 add_test(NAME node-threaded-cpu-culprit COMMAND coworkerd-process-culprit-test cpu)
@@ -382,10 +394,12 @@ foreach(case fenced full cut-short limit corrupt fenced-reconnect full-reconnect
     reacquired unreachable)
   add_test(NAME durable-refused-owner-${case} COMMAND coworkerd-durable-channel-test refused-owner ${case})
 endforeach()
-foreach(case request-counters admission-finish-order execution-grant-ownership native-config cpu-affinity-and-process-heat deadlines event-loop shutdown-signals once-per-turn memory-events durable-not-sent tenant-line-truncation trial-verdicts leases tree-lease budget identity placement cpu-saturation package module-types cache
+foreach(case execution-grant-handoff execution-http-reports native-session-idle-budget request-release-reports response-end-reports native-refusal-reports execution-incarnation-publication execution-client-state native-open-reports native-start-reports execution-progress-snapshots execution-destination-retirement execution-budget-return-lifecycle execution-completion-reservations request-counters admission-finish-order execution-grant-ownership native-config cpu-affinity-and-process-heat deadlines event-loop shutdown-signals once-per-turn memory-events durable-not-sent tenant-line-truncation trial-verdicts leases tree-lease budget identity placement cpu-saturation package module-types cache
     cache-unavailable cache-deadline cache-capacity cache-single-flight cpu-culprit-current-behavior memory-culprit rejected-manifest manifest-write-outcomes)
   add_test(NAME node-${case} COMMAND coworkerd-node-contract-test ${case})
 endforeach()
+set_tests_properties(node-execution-http-reports node-native-session-idle-budget node-request-release-reports node-response-end-reports node-native-refusal-reports node-execution-incarnation-publication node-execution-client-state node-native-open-reports node-native-start-reports node-execution-progress-snapshots node-execution-destination-retirement node-execution-budget-return-lifecycle node-execution-completion-reservations
+  PROPERTIES TIMEOUT 20)
 add_test(NAME node-durable-home-plan COMMAND coworkerd-node-contract-test durable-home-plan)
 add_test(NAME node-durable-admission-budget COMMAND coworkerd-node-contract-test durable-admission-budget)
 add_test(NAME node-alarm-answer-classification COMMAND coworkerd-node-contract-test alarm-answer-classification)
@@ -399,8 +413,17 @@ add_test(NAME node-ingress-routing-store-publication COMMAND coworkerd-node-cont
 add_test(NAME node-ingress-routing-incremental-reader COMMAND coworkerd-node-contract-test ingress-routing-incremental-reader)
 set_tests_properties(node-ingress-routing-incremental-reader PROPERTIES TIMEOUT 60)
 add_test(NAME node-ingress-routing-differential COMMAND coworkerd-node-contract-test ingress-routing-differential)
-add_executable(coworkerd-forwarding-loop-test EXCLUDE_FROM_ALL node/forwarding-loop-test.c++ node/forwarding-loop.c++ node/tenants.c++)
+add_executable(coworkerd-forwarding-loop-test EXCLUDE_FROM_ALL node/forwarding-loop-test.c++ node/forwarding-loop.c++ node/native-execution-transport.c++ node/tenants.c++)
 target_link_libraries(coworkerd-forwarding-loop-test PRIVATE common)
+add_executable(coworkerd-ingress-control-test EXCLUDE_FROM_ALL
+  node/ingress-control-test.c++ node/forwarding-loop.c++ node/native-execution-transport.c++ node/tenants.c++)
+target_link_libraries(coworkerd-ingress-control-test PRIVATE common)
+add_test(NAME node-ingress-execution-control COMMAND coworkerd-ingress-control-test)
+add_test(NAME node-ingress-execution-http COMMAND coworkerd-ingress-control-test http)
+set_tests_properties(node-ingress-execution-http PROPERTIES TIMEOUT 30)
+set_tests_properties(node-ingress-execution-control PROPERTIES TIMEOUT 30)
+add_test(NAME node-ingress-preparation COMMAND coworkerd-forwarding-loop-test prepare)
+set_tests_properties(node-ingress-preparation PROPERTIES TIMEOUT 30)
 function(add_forwarding_loop_case label count)
   add_test(NAME node-forwarding-loop-${label} COMMAND "${CMAKE_COMMAND}"
     "-DPROGRAM=$<TARGET_FILE:coworkerd-forwarding-loop-test>" "-DCOUNT=${count}"
@@ -478,8 +501,8 @@ endif()
 add_custom_target(check
   COMMAND "${CMAKE_CTEST_COMMAND}" --output-on-failure --no-tests=error -C $<CONFIG> ${COWORKERD_TEST_REPORT_ARGS}
   DEPENDS coworkerd-egress-outbound-test coworkerd-activation-deletion-test coworkerd-deployment-limits-test coworkerd-durable-channel-test coworkerd-node-contract-test coworkerd-process-culprit-test coworkerd-log-cleaning-test coworkerd-config-test
-    coworkerd-object-store-test coworkerd-membership-test coworkerd-v8-sandbox-test coworkerd-platform-definition-test coworkerd-platform-test coworkerd-tenancy-test
-    coworkerd coworkerd-apiserver coworkerd-forwarding-loop-test coworkerd-native-rpc-session-test
+    coworkerd-http-relay-test coworkerd-object-store-test coworkerd-membership-test coworkerd-v8-sandbox-test coworkerd-platform-definition-test coworkerd-platform-test coworkerd-tenancy-test
+    coworkerd coworkerd-apiserver coworkerd-forwarding-loop-test coworkerd-ingress-control-test coworkerd-native-rpc-session-test coworkerd-native-grant-test
   USES_TERMINAL)
 
 # The CLI tests use the Wrangler and Miniflare versions pinned in cli/package-lock.json.

@@ -28,11 +28,16 @@ struct PlatformDefinitions {
   std::map<std::pair<std::string, std::string>, PlatformClassRef> fixtureClasses;
   std::string failChildOpenForTest;
   std::string dispatchGenerationWorkerForTest;
+  std::string abandonPreparationWorkerForTest;
+  std::string abandonTrackedPreparationWorkerForTest;
+  std::string abandonReleasedPreparationWorkerForTest;
 };
 
 PlatformDefinitions loadPlatformDefinitions();
 std::optional<uint64_t> alarmWallOverrideForTest(uint64_t maximum);
 std::string daemonMemorySamplePathForTest();
+// Synchronously gates only the fixture executable's calling (CONTROL) thread.
+bool pauseControlForTest();
 const std::string& sqlDatabaseSource();
 inline constexpr std::string_view PLATFORM_WORKER_SUFFIX = "/:platform";
 std::optional<PlatformClassRef> platformClassFor(const DeploymentState::NamespaceOwner& owner,
