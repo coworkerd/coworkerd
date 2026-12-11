@@ -60,6 +60,9 @@ void TenantView::update(const std::map<std::string, std::optional<TenantRecord>>
   }
   if (*owners != hosts) owners = std::make_shared<const HostOwners>(std::move(hosts));
   sharedHostnames = shared;
+  StorageQuotas bytes;
+  for (const auto& [name, record] : tenants) bytes.emplace(name, record.quotas.durableObjectBytes);
+  if (*storage != bytes) storage = std::make_shared<const StorageQuotas>(std::move(bytes));
   // The log quotas the drainer holds follow the records.
   std::map<std::string, std::pair<uint64_t, uint64_t>> wanted;
   for (const auto& [name, record] : tenants) wanted[name] = {record.quotas.logLinesPerSecond, record.quotas.logBufferBytes};

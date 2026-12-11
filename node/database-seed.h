@@ -7,6 +7,8 @@
 
 namespace coworkerd {
 
+class DurableLogPort;
+
 struct DatabaseSeedInput {
   std::string sourceNamespace, sourceObject, sourceSha256;
   uint64_t sourceRevision = 0;
@@ -17,11 +19,12 @@ struct DatabaseSeedInput {
 
 // Memory-only jobs. Completion is the destination's immutable manifest 1, not
 // this cache, a local position file, or a persistent job/tenant status.
+// They run on the durable log's side (DurableLogPort::startSeed) and judge by what the log knows.
 class DatabaseSeed final: private kj::TaskSet::ErrorHandler {
 public:
-  DatabaseSeed(DurableLog& log, DurableShards& shards, std::function<bool(const std::string&)> registered);
-  kj::Promise<ShardRoute> route(const std::string& namespaceId);
-  std::string start(DatabaseSeedInput input, const ShardRoute& route);
+  DatabaseSeed(DurableLog& log, kj::Timer& timer);
+  // `owner`: the destination's shard as this node holds it.
+  std::string start(DatabaseSeedInput input, const ShardRoute& owner);
   kj::Promise<std::string> progress(std::string namespaceId);
 private:
   struct Job {
@@ -44,8 +47,7 @@ private:
   void disk(Job& job, uint64_t imageBytes) const;
   void taskFailed(kj::Exception&& error) override;
   DurableLog& log;
-  DurableShards& shards;
-  std::function<bool(const std::string&)> registered;
+  kj::Timer& timer;
   std::map<std::string, std::shared_ptr<Job>> jobs;
   std::shared_ptr<Job> running;
   kj::TaskSet tasks{*this};
@@ -55,17 +57,20 @@ private:
 // traffic is delegated unchanged; no tenant binding exposes these operations.
 class DatabaseSeedService final: public kj::HttpService {
 public:
-  DatabaseSeedService(kj::HttpService& next, DatabaseSeed& seed, kj::Network& network, kj::Timer& timer,
-      const kj::HttpHeaderTable& headers,
+  DatabaseSeedService(kj::HttpService& next, DurableLogPort& log, DurableShards& shards,
+      const MembershipView& membership, kj::Network& network, kj::Timer& timer, const kj::HttpHeaderTable& headers,
       std::function<bool(kj::StringPtr, const kj::HttpHeaders&)> authorize);
   kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
       kj::AsyncInputStream& body, Response& response) override;
   kj::Promise<void> connect(kj::StringPtr host, const kj::HttpHeaders& headers, kj::AsyncIoStream& connection,
       ConnectResponse& response, kj::HttpConnectSettings settings) override;
 private:
+  kj::Promise<ShardRoute> route(const std::string& namespaceId);
   kj::Promise<void> answer(Response& response, uint status, std::string json);
   kj::HttpService& next;
-  DatabaseSeed& seed;
+  DurableLogPort& log;
+  DurableShards& shards;
+  const MembershipView& membership;
   kj::Network& network;
   kj::Timer& timer;
   const kj::HttpHeaderTable& headers;

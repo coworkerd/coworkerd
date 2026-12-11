@@ -129,12 +129,12 @@ const PeerJournalSource SOURCE{"source-a", 2, "first-process", 3};
 #ifdef __linux__
 class HeldTailRpcFixture final: public v1::rpc::PeerServer::Server {
 public:
-  HeldTailRpcFixture(DurableLog& log, MembershipView& member, PeerReceiveLiveness* liveness = nullptr)
-      : log(log), member(member), liveness(liveness) {}
+  explicit HeldTailRpcFixture(DurableLog& log, PeerReceiveLiveness* liveness = nullptr): log(log), liveness(liveness) {}
 
   kj::Promise<void> fetchDurableTail(FetchDurableTailContext context) override {
-    return serveDurableTail(log, kj::mv(context),
-        [this](const std::string& destination) { return member.heldEpochs.contains(destination); });
+    return serveDurableTail([this](DurableTailAsk ask, std::string destinationEpoch) {
+      return answerDurableTail(log, std::move(ask), std::move(destinationEpoch));
+    }, kj::mv(context));
   }
 
   kj::Promise<void> keepAlive(KeepAliveContext) override {
@@ -144,7 +144,6 @@ public:
 
 private:
   DurableLog& log;
-  MembershipView& member;
   PeerReceiveLiveness* liveness;
 };
 
@@ -1915,8 +1914,8 @@ void runPeerJournalCreditTests() {
         };
         PauseTailReply outbound(*slow.ends[0]);
         CoarseTwoPartyServer slowServer(
-            v1::rpc::PeerServer::Client(kj::heap<HeldTailRpcFixture>(holder, member, &watchdog)));
-        CoarseTwoPartyServer healthyServer(v1::rpc::PeerServer::Client(kj::heap<HeldTailRpcFixture>(holder, member)));
+            v1::rpc::PeerServer::Client(kj::heap<HeldTailRpcFixture>(holder, &watchdog)));
+        CoarseTwoPartyServer healthyServer(v1::rpc::PeerServer::Client(kj::heap<HeldTailRpcFixture>(holder)));
         auto session = slowServer.accept(outbound).exclusiveJoin(watchdog.whenExpired());
         auto healthySession = healthyServer.accept(*healthy.ends[0]);
         CoarseTwoPartyClient slowClient(*slow.ends[1]), healthyClient(*healthy.ends[1]);
@@ -2508,6 +2507,7 @@ void runPeerJournalReceiverEpochTests() {
   auto enterEpoch = [&](uint64_t epoch) {
     membership.epoch = std::to_string(epoch);
     membership.heldEpochs = {membership.epoch};
+    log.setMembers(membership);
     log.setNodeEpoch(epoch).wait(io.waitScope);
     uint64_t stream = 0;
     KJ_REQUIRE(log.openIncoming(SOURCE.nodeId, SOURCE.nodeEpoch, SOURCE.instance, membership.epoch,
@@ -2607,11 +2607,11 @@ void runProtectedPeerControlTests() {
     store.endpoint = "unused";
     DurableLog::Hooks hooks;
     hooks.peerJournal = worker;
-    hooks.knownShardEpoch = [](const std::string&, uint32_t shard) -> uint64_t { return shard == 1 ? 2 : 1; };
     DurableLog log({"receiver", "instance", stack, {}}, store, io.provider->getNetwork(), timer,
         *io.lowLevelProvider, membership, std::move(hooks));
     log.setNodeEpoch(SOURCE.receiverEpoch).wait(io.waitScope);
-    run(log, *worker, membership);
+    log.shardEpochLearned(std::string(64, 'a'), 1, 2);
+    run(log, *worker, log.membership);
     return path;
   };
 
@@ -2639,7 +2639,7 @@ void runProtectedPeerControlTests() {
   };
 
   const auto concurrentPath = withReceiver("concurrent", [&](DurableLog& log, PeerJournalWorker& worker,
-                                       MembershipView& membership) {
+                                       MemberTable& membership) {
     auto stream = open(log, SOURCE, 50);
     const auto otherStream = open(log, other);
     KJ_REQUIRE(log.tailFor(ask).droppedTo == 0, "an append start does not prove a durable trim");
@@ -2753,7 +2753,7 @@ void runProtectedPeerControlTests() {
   const std::vector<uint64_t> expectedRaw{1, 3, 4, 5}, expectedRetained{3, 5};
   KJ_REQUIRE(raw == expectedRaw && retained == expectedRetained);
 
-  withReceiver("file-budget", [&](DurableLog& log, PeerJournalWorker& worker, MembershipView&) {
+  withReceiver("file-budget", [&](DurableLog& log, PeerJournalWorker& worker, MemberTable&) {
     const auto stream = open(log, SOURCE);
     const auto otherStream = open(log, other);
     log.dropPersistentIncoming(stream, 230, [](size_t index) { return uint64_t(index) + 10; }).wait(io.waitScope);
@@ -2774,7 +2774,7 @@ void runProtectedPeerControlTests() {
     KJ_REQUIRE(append(log, stream, 1).wait(io.waitScope).accepted == 0 && !log.tailFor(ask).refusal.empty());
   });
 
-  withReceiver("reservation-rollback", [&](DurableLog& log, PeerJournalWorker& worker, MembershipView& membership) {
+  withReceiver("reservation-rollback", [&](DurableLog& log, PeerJournalWorker& worker, MemberTable& membership) {
     const auto stream = open(log, SOURCE);
     const auto otherStream = open(log, other);
     const auto beforeInvalid = worker.snapshot().reservedBytes;
@@ -2803,7 +2803,7 @@ void runProtectedPeerControlTests() {
     KJ_REQUIRE(log.json("{}").find("\"syncedDataGeneration\":\"0\"") != std::string::npos);
   });
 
-  withReceiver("trim-race", [&](DurableLog& log, PeerJournalWorker&, MembershipView& membership) {
+  withReceiver("trim-race", [&](DurableLog& log, PeerJournalWorker&, MemberTable& membership) {
     const auto stream = open(log, SOURCE);
     KJ_REQUIRE(append(log, stream, 1).wait(io.waitScope).accepted == 1);
     PausedIo writing(nextWriteGate);
@@ -2823,7 +2823,7 @@ void runProtectedPeerControlTests() {
     KJ_REQUIRE(tail.refusal.empty() && tail.droppedTo == 2 && tail.records.empty());
   });
 
-  const auto canceledPath = withReceiver("cancel", [&](DurableLog& log, PeerJournalWorker&, MembershipView&) {
+  const auto canceledPath = withReceiver("cancel", [&](DurableLog& log, PeerJournalWorker&, MemberTable&) {
     const auto stream = open(log, SOURCE);
     KJ_REQUIRE(append(log, stream, 1).wait(io.waitScope).accepted == 1);
     PausedIo syncing(nextSyncGate);
@@ -2846,7 +2846,7 @@ void runProtectedPeerControlTests() {
 
   for (const bool failWrite : {true, false}) {
     const auto failedPath = withReceiver(failWrite ? "short-write" : "sync-failure",
-        [&](DurableLog& log, PeerJournalWorker& worker, MembershipView&) {
+        [&](DurableLog& log, PeerJournalWorker& worker, MemberTable&) {
       auto stream = open(log, SOURCE);
       KJ_REQUIRE(append(log, stream, 1).wait(io.waitScope).accepted == 1);
       log.trimPersistentIncoming(stream, 1).wait(io.waitScope);

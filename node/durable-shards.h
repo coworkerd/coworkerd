@@ -130,13 +130,22 @@ public:
   kj::Promise<Released> releaseAll(double deadlineMonotonicMs);
 
   // What this node knows of a shard's current epoch -- from what it holds, its cache or the hint it last read, never
-  // a read of its own; 0 when it knows nothing. The records it takes as another node's peer are judged by it: an
-  // owner whose epoch is older than this has been fenced (node/durable-log.h).
+  // a read of its own; 0 when it knows nothing.
   uint64_t knownShardEpoch(const std::string& namespaceId, uint32_t shard) const;
   void fenceOwner(const std::string& namespaceId, uint32_t shard, uint64_t through);
-  // Called for every shard this node stops holding (released, lost or dropped), so its objects' data is left alone.
   void setRootGuard(DurableRootGuard& guard) { rootGuard = &guard; }
-  void onShardGone(std::function<void(const std::string& namespaceId, uint32_t shard, const std::string& reason)> callback);
+  // Called for every shard this node stops holding (released, fenced, lost or dropped), so its objects' data is left
+  // alone, their alarms are no longer fired here and their connections go to the new owner.
+  // `shardEpoch` is the epoch it held the shard at: nothing of a later one may be touched.
+  using ShardGone = std::function<void(const std::string& namespaceId, uint32_t shard, uint64_t shardEpoch,
+      const std::string& reason)>;
+  void onShardGone(ShardGone callback) { shardGone = std::move(callback); }
+  // Called whenever this node learns from the store at which epoch a shard is owned, by another node or by itself. When
+  // it has just taken the shard, `predecessor` is the object of the epoch before, as the read that led to this
+  // ownership found it. Neither the owner hint nor a route to another node can supply it.
+  using EpochLearned = std::function<void(const std::string& namespaceId, uint32_t shard, uint64_t shardEpoch,
+      std::shared_ptr<const ObjectResponse> predecessor)>;
+  void onEpochLearned(EpochLearned callback) { epochLearned = std::move(callback); }
   // This node has taken a shard (an epoch of its own): the replicator reads the alarm hints of its objects, so the
   // alarms the node before it had scheduled go on being fired here (node/durable-log.h).
   void onShardTaken(std::function<void(const std::string& namespaceId, uint32_t shard, uint64_t shardEpoch,
@@ -147,10 +156,6 @@ public:
   uint64_t heldShardEpoch(const std::string& ns, uint32_t shard) const {
     auto it = held.find({ns, shard});return it == held.end() ? 0 : it->second.epoch;
   }
-  // The exact predecessor GET that led to acquiring this local ownership
-  // epoch. Neither the owner hint nor a route to another node can supply it.
-  std::shared_ptr<const ObjectResponse> heldPredecessor(const std::string& ns, uint32_t shard,
-      uint64_t heldEpoch, uint64_t sourceEpoch) const;
   size_t heldCount() const { return held.size(); }
   bool holds(const std::string& namespaceId, uint32_t shard) const { return held.contains({namespaceId, shard}); }
   // The state endpoint's section: the shards held, by namespace, the takeovers by reason, the releases, the refusals
@@ -163,7 +168,6 @@ private:
   struct Held {
     uint64_t epoch = 0, dataEpoch = 0, nodeEpoch = 0, acquiredAtUnixMs = 0;
     std::string reason;
-    std::shared_ptr<const ObjectResponse> predecessor;
   };
   struct Cached {
     ShardEpoch record;
@@ -201,6 +205,7 @@ private:
   kj::Promise<ShardRoute> acquire(std::string namespaceId, uint32_t shard, Latest latest, std::string reason, bool repairHint = true);
   kj::Promise<ShardRoute> acquireNow(std::string namespaceId, uint32_t shard, Latest latest, std::string reason, bool repairHint = true);
   kj::Promise<ShardRoute> waitForAtomic();
+  void remember(const Key& key, const Latest& latest);
   void writeHint(const std::string& namespaceId, uint32_t shard, const ShardEpoch& record, bool released);
   ShardRoute forwardTo(const ShardEpoch& record, const std::string& source);
   kj::Promise<void> refreshRestartForward(std::string namespaceId, uint32_t shard, std::string nodeId, uint64_t nodeEpoch);
@@ -229,7 +234,8 @@ private:
   std::map<Key, std::pair<uint64_t, uint64_t>> restartForwards;
   std::set<Key> refreshingRestarts;
   std::map<std::string, uint64_t> takeovers, refusals, forwards;
-  std::function<void(const std::string&, uint32_t, const std::string&)> shardGone;
+  ShardGone shardGone;
+  EpochLearned epochLearned;
   std::function<void(const std::string&, uint32_t, uint64_t, const std::string&)> shardTaken;
   uint64_t acquireAttempts = 0, acquireConflicts = 0, acquireFailures = 0, acquiredAfterReadBack = 0;
   uint64_t releases = 0, releaseFailures = 0, dropped = 0, drops = 0;

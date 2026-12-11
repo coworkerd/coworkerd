@@ -27,13 +27,10 @@ struct DurableTailTest {
     store.backend = "directory"; store.directory = temp; store.endpoint = "unused";
     MembershipView membership;
     membership.heldEpochs.insert("3"); membership.heldEpochs.insert("9");
-    uint64_t known = 0;
-    DurableLog::Hooks hooks;
-    hooks.knownShardEpoch = [&](const std::string&, uint32_t) { return known; };
     DurableLog::Settings settings{"reply", "instance", temp, {}};
     settings.config.peerBufferBytes = 512u << 20;
     DurableLog log(std::move(settings), store, io.provider->getNetwork(), timer,
-        *io.lowLevelProvider, membership, std::move(hooks));
+        *io.lowLevelProvider, membership, {});
     log.nodeEpoch = 9;
     std::mt19937 random(seed);
     const std::string ns(64,'1');
@@ -202,11 +199,11 @@ struct DurableTailTest {
     if (control == Control::SAME_OBJECT_CONFLICT) sameConflict.clear();
     KJ_REQUIRE(sameConflict == "conflicting bytes for one tail record", "same-object conflicting bytes must refuse");
     log.closeIncoming(s5);
-    known=4;
+    log.shardEpochLearned(ask.namespaceId, ask.shard, 4);
     auto shardFence = log.tailFor(ask, true).refusal;
     if (control == Control::SHARD_FENCE) shardFence.clear();
     KJ_REQUIRE(shardFence == "the requesting shard epoch has been fenced", "shard fence remains active");
-    known=0;
+    log.learnedShardEpochs.clear();
     ask.ownerNodeId="reply";ask.ownerNodeEpoch=6;
     log.diskTrusted=true;log.sameBootCache=true;log.predecessorLogs[6].complete=true;
     auto wrongDestinationIsAccepted = log.canAnswerRestoredTail(ask, "5");
