@@ -42,7 +42,7 @@ node tests/cluster/run.mjs --help
 ```
 
 The runner reports every case, its elapsed time, and the total with cluster setup and teardown. A failed case,
-setup or teardown exits nonzero. Linux pull-request CI runs six shards on separate Ubuntu runners,
+setup or teardown exits nonzero. Linux pull-request CI runs seven shards on separate Ubuntu runners,
 using the same daemons and verified kernel from the Linux build. Each shard runs its assigned projects
 sequentially. Cases that share a Compose project stay in their original order on the same shard.
 The required Linux check passes when the Linux build, unit tests and every shard pass.
