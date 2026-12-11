@@ -8,6 +8,7 @@ import { join, resolve } from 'node:path';
 import { cases, durableGatedCases, fatalAttribution, webSocketCases, webSocketAdmissionAccounting,
   webSocketLocalPlacement } from './cases.mjs';
 import { Cluster } from './cluster.mjs';
+import { configureControlPlaneAddresses, controlPlaneAddresses } from './control-plane-addresses.mjs';
 import { configureEgressLimits, egressLimits } from './egress-limits.mjs';
 import {outboundWorkerExample, outboundExampleOptions} from './outbound-worker-example.mjs';
 import { outboundWorker, outboundWorkerLifetime, outboundWorkerHeldSocket, outboundWorkerHeaders, outboundWorkerOptions, outboundWorkerResources, outboundResourceOptions, outboundWorkerColdCancel, outboundWorkerActor } from './outbound-worker.mjs';
@@ -31,6 +32,9 @@ import { alarmRequestLease, actorRequestLease, boundedChildRequestLeases, connec
   from './live-request-lease.mjs';
 import { liveRequestCapacity } from './live-request-load.mjs';
 import { localWebSocketClose } from './local-websocket-close.mjs';
+import {heldSocketBindings} from './held-socket-bindings.mjs';
+import {heldSocketClose} from './held-socket-close.mjs';
+import {heldSocketDrain} from './held-socket-drain.mjs';
 import { webSocketMaximumMessage } from './websocket-maximum-message.mjs';
 import { cpuLimitOptimizedLoops, memoryLimitObject, memoryLimitResizable, memoryLimitWorker }
   from './memory-limit.mjs';
@@ -253,6 +257,11 @@ function defaultSuites() {
       },
     })),
     { selected: [['egress-limits', egressLimits]], options: { configureNode: configureEgressLimits } },
+    {selected: [['held-socket-bindings', heldSocketBindings], ['held-socket-close', heldSocketClose],
+      ['held-socket-drain-normal', cluster => heldSocketDrain(cluster, false)],
+      ['held-socket-drain-lost', cluster => heldSocketDrain(cluster, true)]], options: {
+      singleNode: true, configureNode: () => ({processPool: {count: 1}}),
+    }},
     { selected: [['outbound-worker-example', outboundWorkerExample]], options: outboundExampleOptions },
     {selected: [
       ['outbound-worker', outboundWorker],
@@ -280,6 +289,11 @@ function defaultSuites() {
       singleNode: true, platformFixture: () => [],
       configureNode: () => ({ loadCheck: false, ingressPlacement: false }),
       nodeEnvironment: () => ({ COWORKERD_TEST_ABANDON_RELEASED_PREPARATION: preparationAbandonmentWorker }),
+    } },
+    { selected: [['control-plane-addresses', controlPlaneAddresses]], options: {
+      publishPeerPorts: true,
+      membership: { ttlSeconds: 15, heartbeatIntervalMs: 1000, livenessGraceMs: 3000, listIntervalMs: 1000 },
+      configureNode: configureControlPlaneAddresses,
     } },
     { selected: [['dispatch-generation', dispatchGeneration]], options: {
       singleNode: true, platformFixture: () => [],

@@ -7,9 +7,11 @@
 #include <kj/async-io.h>
 
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 // The cluster's state on the object store, above the client (docs/s3-truth-and-durable-objects.md, sections 1 and 2):
@@ -86,8 +88,17 @@ ClockCheck checkClock(const ClockSample& sample, uint32_t toleranceMs);
 //   members/<nodeId>/<epoch>.suspects   its suspects (node/suspects.h): written while it has any, removed when it has none;
 //                                       the other members read it in their listing cycle when its ETag changed
 //   members/<nodeId>/probe/...          the node's own create-if-absent measurement at startup, removed after
+//   members/control-plane-<id>          a control plane's address registration, renewed periodically and expired by
+//                                       the store's clock; single-segment so no node's members/<nodeId>/* write policy
+//                                       covers it while every node reads it in its existing listing of members/
 // <epoch> is written 20 digits wide in keys; the epoch is the positive integer (in call ids, `<nodeId>.<epoch>-...`).
 constexpr const char* MEMBERS_PREFIX = "members/";
+constexpr const char* CONTROL_PLANE_KEY_PREFIX = "members/control-plane-";
+constexpr uint64_t CONTROL_PLANE_EXPIRY_MS = 10 * 60 * 1000;
+constexpr uint64_t CONTROL_PLANE_DROP_GRACE_MS = 30 * 1000;
+constexpr uint64_t CONTROL_PLANE_PRUNE_AGE_MS = 24ULL * 60 * 60 * 1000;
+constexpr size_t CONTROL_PLANE_MAX_INSTANCES = 16;
+constexpr size_t CONTROL_PLANE_MAX_ADDRESSES = 64;
 std::string memberPrefix(const std::string& nodeId);  // members/<nodeId>/
 std::string memberEpochsPrefix(const std::string& nodeId);  // members/<nodeId>/epochs (a revision sequence)
 std::string memberRegistrationKey(const std::string& nodeId, uint64_t epoch);
@@ -95,6 +106,8 @@ std::string memberHeartbeatKey(const std::string& nodeId, uint64_t epoch);
 std::string memberDrainKey(const std::string& nodeId, uint64_t epoch);
 std::string memberSuspectsKey(const std::string& nodeId, uint64_t epoch);
 std::string memberProbePrefix(const std::string& nodeId);  // members/<nodeId>/probe/
+std::string controlPlaneRegistrationKey(const std::string& id);  // members/control-plane-<id>
+std::optional<std::string> parseControlPlaneKey(std::string_view key);
 
 // What a listing of members/ says about one epoch of one node: when its registration was created, when its heartbeat
 // was last written, whether it announced its drain -- all by the store's clock -- and the Date of the page that
@@ -161,6 +174,76 @@ struct StoreMember {
 using StoreMemberCache = std::map<std::pair<std::string, uint64_t>, MemberRecord>;
 kj::Promise<std::vector<StoreMember>> readStoreMembers(ObjectStore& store, uint32_t ttlSeconds, uint32_t graceMs,
     StoreMemberCache* cache = nullptr);
+
+// ---- Control-plane address registrations ----
+// Each control plane writes {"instance":"<host>:<pid>","addresses":[...]} at members/control-plane-<id> and renews it.
+// Nodes read the registrations with their existing listing of members/, keep the 16 most recently renewed valid entries,
+// cache each body by (id, ETag), keep the last set across listing or GET failures, and drop expired registrations only
+// after listings have succeeded continuously for CONTROL_PLANE_DROP_GRACE_MS (30 s, three renewals).
+struct ListedControlPlane {
+  std::string id, key, etag;
+  uint64_t lastModifiedUnixMs = 0, pageDateUnixMs = 0;
+};
+std::vector<ListedControlPlane> readControlPlaneListing(const ObjectListing& listing);
+
+struct ControlPlaneRecord {
+  std::string instance;
+  std::vector<std::string> addresses;  // IPv6 literals bracketed ([::1]) as EgressService reads HOST[:PORT]
+};
+std::string controlPlaneRecordJson(const ControlPlaneRecord& record);
+std::optional<ControlPlaneRecord> parseControlPlaneRecord(const std::string& bytes, std::string* error = nullptr);
+
+struct ControlPlaneEntry {
+  std::string id, key, etag, instance;
+  std::vector<std::string> addresses;
+  uint64_t lastModifiedUnixMs = 0;
+  // Store-clock age at the listing that last saw this entry (clamped >= 0), and the monotonic ms of that listing.
+  uint64_t ageAtListMs = 0;
+  double listedAtMonotonicMs = 0;
+};
+
+struct ControlPlaneFetchResult {
+  bool ok = false;
+  bool notFound = false;
+  std::string bytes;
+  std::string error;
+};
+
+class ControlPlaneDirectory {
+public:
+  explicit ControlPlaneDirectory(uint64_t expiryMs = CONTROL_PLANE_EXPIRY_MS,
+      uint64_t dropGraceMs = CONTROL_PLANE_DROP_GRACE_MS,
+      size_t maxInstances = CONTROL_PLANE_MAX_INSTANCES)
+      : expiryMs(expiryMs), dropGraceMs(dropGraceMs), maxInstances(maxInstances) {}
+
+  // Listing failed (or was incomplete): keep the last entries intact and reset the continuous-listing grace.
+  void noteListingFailure() { listingsSucceededSinceMs.reset(); }
+
+  bool canDropExpired(double nowMonotonicMs) const {
+    return listingsSucceededSinceMs.has_value() && *listingsSucceededSinceMs <= nowMonotonicMs &&
+        (nowMonotonicMs - *listingsSucceededSinceMs >= static_cast<double>(dropGraceMs));
+  }
+
+  // Applies one members/ listing. Returns the number of non-404 GET read failures in this cycle (malformed bodies and
+  // 404s do not count as read failures).
+  kj::Promise<uint64_t> apply(const ObjectListing& listing, double nowMonotonicMs,
+      std::function<kj::Promise<ControlPlaneFetchResult>(const std::string& key)> fetch);
+
+  std::vector<std::string> endpoints() const;
+  std::string json(double nowMonotonicMs) const;
+
+  const std::map<std::string, ControlPlaneEntry>& entries() const { return current; }
+  uint64_t readsCount() const { return reads; }
+  uint64_t readFailuresCount() const { return readFailures; }
+  uint64_t refusedCount() const { return refused; }
+
+private:
+  uint64_t expiryMs, dropGraceMs;
+  size_t maxInstances;
+  std::optional<double> listingsSucceededSinceMs;
+  std::map<std::string, ControlPlaneEntry> current;
+  uint64_t reads = 0, readFailures = 0, refused = 0;
+};
 
 // ---- Whether the store's create-if-absent holds under concurrency ----
 // `writers` concurrent creates of one key, in `rounds` rounds over as many keys under `prefix` (every round at once:

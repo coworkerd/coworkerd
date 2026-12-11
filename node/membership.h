@@ -4,6 +4,7 @@
 #include "execution-incarnation.h"
 
 #include "config.h"
+#include "object-state.h"
 
 #include <kj/async-io.h>
 #include <kj/compat/http.h>
@@ -195,6 +196,8 @@ struct MembershipView {
   // The node's create-if-absent measurement at startup: "pending", "true", "false" or "failed: ...", and its record.
   std::string conditionalPutAtomic = "pending";
   std::string conditionalPutProbe = "null";
+  // Control-plane address registrations read alongside members/ (objectStore).
+  ControlPlaneDirectory controlPlanes;
 
   std::string json() const;
   // objectStore: the state endpoint's "storage" section (the store, its create-if-absent measurement and the clock).
