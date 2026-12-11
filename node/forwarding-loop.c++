@@ -44,41 +44,37 @@ struct BoundListeners {
   uint16_t port;
 };
 
-BoundListeners listenSockets(const std::string& address, unsigned count) {
+BoundListeners listenSockets(const std::string& address, unsigned count, bool allowHostname = false) {
   KJ_REQUIRE(count > 0);
   const auto separator = address.rfind(':');
-  KJ_REQUIRE(separator != std::string::npos, "forwarding loops require a numeric TCP host and port", address.c_str());
+  KJ_REQUIRE(separator != std::string::npos, "forwarding loops require a TCP host and port", address.c_str());
   auto host = address.substr(0, separator);
   if (host.starts_with('[') && host.ends_with(']')) host = host.substr(1, host.size() - 2);
   if (host == "*") host = "::";
   addrinfo hints{};
   hints.ai_family = AF_UNSPEC;
   hints.ai_socktype = SOCK_STREAM;
-  hints.ai_flags = AI_NUMERICHOST | AI_NUMERICSERV;
+  hints.ai_flags = AI_NUMERICSERV | (allowHostname ? 0 : AI_NUMERICHOST);
   addrinfo* resolved = nullptr;
   const int error = getaddrinfo(host.c_str(), address.c_str() + separator + 1, &hints, &resolved);
-  KJ_REQUIRE(error == 0, "forwarding loops require a numeric TCP host and port", address.c_str(), gai_strerror(error));
+  KJ_REQUIRE(error == 0,
+      allowHostname ? "forwarding loops require a resolvable TCP host and numeric port"
+                    : "forwarding loops require a numeric TCP host and port",
+      address.c_str(), gai_strerror(error));
   KJ_DEFER(freeaddrinfo(resolved));
+  const addrinfo* chosen = nullptr;
   sockaddr_storage bound{};
-  socklen_t length = resolved->ai_addrlen;
-  KJ_REQUIRE(length <= sizeof(bound));
-  std::memcpy(&bound, resolved->ai_addr, length);
-  auto* socketAddress = reinterpret_cast<sockaddr*>(&bound);
+  socklen_t length = 0;
   std::vector<kj::OwnFd> listeners;
-  for (unsigned i = 0; i < count; ++i) {
+  for (const addrinfo* candidate = resolved; candidate != nullptr; candidate = candidate->ai_next) {
+    if (candidate->ai_addrlen > sizeof(bound)) continue;
     int fd;
-#ifdef __APPLE__
-    if (!listeners.empty()) {
-      KJ_SYSCALL(fd = fcntl(listeners.front().get(), F_DUPFD_CLOEXEC, 0));
-      listeners.emplace_back(fd);
-      continue;
-    }
-#endif
 #ifdef __linux__
-    KJ_SYSCALL(fd = socket(resolved->ai_family, SOCK_STREAM | SOCK_CLOEXEC, 0));
+    fd = socket(candidate->ai_family, SOCK_STREAM | SOCK_CLOEXEC, 0);
 #else
-    KJ_SYSCALL(fd = socket(resolved->ai_family, SOCK_STREAM, 0));
+    fd = socket(candidate->ai_family, SOCK_STREAM, 0);
 #endif
+    if (fd < 0) continue;
     kj::OwnFd listener(fd);
 #ifdef __APPLE__
     KJ_SYSCALL(fcntl(fd, F_SETFD, FD_CLOEXEC));
@@ -88,13 +84,39 @@ BoundListeners listenSockets(const std::string& address, unsigned count) {
 #ifdef __linux__
     KJ_SYSCALL(setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &enabled, sizeof(enabled)));
 #endif
+    if (bind(fd, candidate->ai_addr, candidate->ai_addrlen) != 0) {
+      if (candidate->ai_next != nullptr) continue;
+      KJ_FAIL_SYSCALL("bind", errno, address.c_str());
+    }
+    KJ_SYSCALL(listen(fd, SOMAXCONN));
+    length = sizeof(bound);
+    KJ_SYSCALL(getsockname(fd, reinterpret_cast<sockaddr*>(&bound), &length));
+    chosen = candidate;
+    listeners.push_back(kj::mv(listener));
+    break;
+  }
+  KJ_REQUIRE(chosen != nullptr && !listeners.empty(), "failed to bind forwarding listener", address.c_str());
+  auto* socketAddress = reinterpret_cast<sockaddr*>(&bound);
+  for (unsigned i = 1; i < count; ++i) {
+    int fd;
+#ifdef __APPLE__
+    KJ_SYSCALL(fd = fcntl(listeners.front().get(), F_DUPFD_CLOEXEC, 0));
+    listeners.emplace_back(fd);
+    continue;
+#endif
+#ifdef __linux__
+    KJ_SYSCALL(fd = socket(chosen->ai_family, SOCK_STREAM | SOCK_CLOEXEC, 0));
+#else
+    KJ_SYSCALL(fd = socket(chosen->ai_family, SOCK_STREAM, 0));
+#endif
+    kj::OwnFd listener(fd);
+    const int enabled = 1;
+    KJ_SYSCALL(setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &enabled, sizeof(enabled)));
+#ifdef __linux__
+    KJ_SYSCALL(setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &enabled, sizeof(enabled)));
+#endif
     KJ_SYSCALL(bind(fd, socketAddress, length), address.c_str());
     KJ_SYSCALL(listen(fd, SOMAXCONN));
-    // Keep the first listener open and bind the other sockets to its port,
-    // including when the caller asked the kernel for an ephemeral port.
-    if (listeners.empty()) {
-      KJ_SYSCALL(getsockname(fd, socketAddress, &length));
-    }
     listeners.push_back(kj::mv(listener));
   }
   const auto port = bound.ss_family == AF_INET ? reinterpret_cast<const sockaddr_in&>(bound).sin_port
@@ -425,58 +447,65 @@ private:
   const char* text;
 };
 
-struct PeerJsSessionHold {
-  v1::rpc::PeerExecutionControl::Client control;
-  std::shared_ptr<RequestLease> lease;
-  kj::Timer& timer;
-  kj::TaskSet& background;
-  std::function<void(int64_t)> requestReleased;
-  std::function<void()> requestFinished;
-
-  PeerJsSessionHold(v1::rpc::PeerExecutionControl::Client control,
-      std::shared_ptr<RequestLease> lease,
-      kj::Timer& timer, kj::TaskSet& background,
-      std::function<void(int64_t)> requestReleased,
-      std::function<void()> requestFinished)
-      : control(kj::mv(control)), lease(std::move(lease)),
-        timer(timer), background(background), requestReleased(std::move(requestReleased)),
-        requestFinished(std::move(requestFinished)) {}
-  ~PeerJsSessionHold() noexcept(false) {
-    if (requestReleased) {
-      requestReleased((timer.now() - kj::origin<kj::TimePoint>()) / kj::NANOSECONDS);
-    }
-    if (requestFinished) requestFinished();
-    if (lease) {
-      auto done = control.finishHttpRequest().send().ignoreResult().catch_([](kj::Exception&&) {});
-      background.add(kj::mv(done).attach(kj::mv(control)));
-    }
-  }
-};
+constexpr uint64_t PEER_JS_RPC_TARGET_TYPE_ID = 0xa1a96525142a9d98ull;
+constexpr kj::StringPtr PEER_JS_RPC_BIND_METHOD = "coworkerd-bind"_kj;
 
 class LoopPeerJsRpcTarget final: public v1::rpc::JsRpcTarget::Server {
 public:
-  LoopPeerJsRpcTarget(capnp::Capability::Client inner, std::shared_ptr<PeerJsSessionHold> hold)
-      : inner(kj::mv(inner)), hold(std::move(hold)) {}
+  LoopPeerJsRpcTarget(capnp::Capability::Client inner,
+      v1::rpc::PeerExecutionControl::Client control,
+      bool hasLease,
+      kj::TaskSet& background,
+      std::function<void()> requestFinished)
+      : inner(kj::mv(inner)),
+        admission(std::make_unique<AdmissionRelease>(
+            kj::mv(control), hasLease, background, std::move(requestFinished))) {}
 
   DispatchCallResult dispatchCall(uint64_t interfaceId, uint16_t methodId,
       capnp::CallContext<capnp::AnyPointer, capnp::AnyPointer> context) override {
-    auto request = inner.typelessRequest(interfaceId, methodId, context.getParams().targetSize(), {});
-    request.set(context.getParams());
+    KJ_REQUIRE(interfaceId == PEER_JS_RPC_TARGET_TYPE_ID && methodId == 0,
+        "a Coworkerd JS RPC session carries one method call");
+    auto params = context.getParams().getAs<v1::rpc::JsRpcTarget::CallParams>();
+    auto request = inner.typelessRequest(interfaceId, methodId, params.totalSize(), {});
+    auto builder = request.initAs<v1::rpc::JsRpcTarget::CallParams>();
+    builder.setMethodName(PEER_JS_RPC_BIND_METHOD);
+    auto handler = params.getResultsStreamHandler();
+    if (handler.which() == v1::rpc::JsRpcTarget::CallParams::ResultsStreamHandler::EXTERNAL_PUSHER) {
+      builder.getResultsStreamHandler().setExternalPusher(handler.getExternalPusher());
+    }
+    if (params.hasCallerSpanContext()) builder.getCallerSpanContext().set(params.getCallerSpanContext());
+    // The runtime answers with a capability, not by running a method: the property is read.
+    builder.getOperation().setGetProperty();
     context.releaseParams();
-    return {context.tailCall(kj::mv(request)), false, true};
+    // Transfer the one-shot admission reservation to the first top-level call
+    // so admission returns when that call settles (success or failure), not
+    // when downstream tenant stubs are eventually dropped.
+    auto pending = std::move(admission);
+    return {context.tailCall(kj::mv(request)).attach(std::move(pending)), false, true};
   }
-private:
-  capnp::Capability::Client inner;
-  std::shared_ptr<PeerJsSessionHold> hold;
-};
 
-class LoopPeerJsRpcSession final: public v1::rpc::JsRpcSession::Server {
-public:
-  LoopPeerJsRpcSession(v1::rpc::JsRpcSession::Client inner, std::shared_ptr<PeerJsSessionHold> hold)
-      : inner(kj::mv(inner)), hold(std::move(hold)) {}
 private:
-  v1::rpc::JsRpcSession::Client inner;
-  std::shared_ptr<PeerJsSessionHold> hold;
+  struct AdmissionRelease {
+    v1::rpc::PeerExecutionControl::Client control;
+    bool hasLease;
+    kj::TaskSet& background;
+    std::function<void()> requestFinished;
+
+    AdmissionRelease(v1::rpc::PeerExecutionControl::Client control, bool hasLease,
+        kj::TaskSet& background, std::function<void()> requestFinished)
+        : control(kj::mv(control)), hasLease(hasLease), background(background),
+          requestFinished(std::move(requestFinished)) {}
+    ~AdmissionRelease() noexcept(false) {
+      if (requestFinished) requestFinished();
+      if (hasLease) {
+        auto done = control.finishHttpRequest().send().ignoreResult().catch_([](kj::Exception&&) {});
+        background.add(kj::mv(done).attach(kj::mv(control)));
+      }
+    }
+  };
+
+  capnp::Capability::Client inner;
+  std::unique_ptr<AdmissionRelease> admission;
 };
 
 kj::Promise<void> bridgeLoopLeaseToControl(std::shared_ptr<RequestLease> lease,
@@ -501,27 +530,19 @@ public:
       kj::ForkedPromise<void> exit,
       capnp::HttpOverCapnpFactory& factory,
       std::shared_ptr<RequestLease> lease,
-      kj::Timer& timer,
-      kj::TaskSet& background,
-      std::function<void(int64_t)> requestReleased)
+      kj::TaskSet& background)
       : inner(kj::mv(inner)), control(kj::mv(control)), exit(kj::mv(exit)), factory(factory),
-        lease(std::move(lease)), timer(timer),
-        background(background), requestReleased(std::move(requestReleased)) {}
+        lease(std::move(lease)), background(background) {}
 
   ~LoopPeerHttpService() noexcept(false) {
-    releaseNow();
-    if (lease && !finishedControl) {
-      finishedControl = true;
-      auto done = control.finishHttpRequest().send().ignoreResult().catch_([](kj::Exception&&) {});
-      background.add(kj::mv(done).attach(kj::mv(control)));
-    }
+    finishControl();
   }
 
   kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr url,
       const kj::HttpHeaders& headers, kj::AsyncInputStream& body, Response& response) override {
     KJ_REQUIRE(!used, "peer execution HTTP service already consumed");
     used = true;
-    KJ_DEFER(releaseNow());
+    KJ_DEFER(finishControl());
     TrackedResponse tracked(response);
     kj::Maybe<kj::Exception> failure;
     try {
@@ -566,9 +587,14 @@ private:
     Response& downstream;
   };
 
-  void releaseNow() {
-    auto cb = std::exchange(requestReleased, {});
-    if (cb) cb((timer.now() - kj::origin<kj::TimePoint>()) / kj::NANOSECONDS);
+  void finishControl() {
+    // The caller decides drain vs abandonment via CallerLease; the receiver
+    // only releases its HTTP admission slot here and mirrors CallerLease.
+    if (lease && !finishedControl) {
+      finishedControl = true;
+      auto done = control.finishHttpRequest().send().ignoreResult().catch_([](kj::Exception&&) {});
+      background.add(kj::mv(done).attach(kj::mv(control)));
+    }
   }
 
   kj::Own<kj::HttpService> inner;
@@ -576,9 +602,7 @@ private:
   kj::ForkedPromise<void> exit;
   capnp::HttpOverCapnpFactory& factory;
   std::shared_ptr<RequestLease> lease;
-  kj::Timer& timer;
   kj::TaskSet& background;
-  std::function<void(int64_t)> requestReleased;
   bool used = false;
   bool finishedControl = false;
 };
@@ -587,15 +611,11 @@ class LoopPeerExecutionDispatcher final: public v1::rpc::EventDispatcher::Server
 public:
   LoopPeerExecutionDispatcher(OpenEvent opened, v1::rpc::PeerExecutionControl::Client control,
       kj::ForkedPromise<void> exit, std::shared_ptr<RequestLease> lease,
-      capnp::HttpOverCapnpFactory& factory, kj::Timer& timer, kj::TaskSet& background)
+      capnp::HttpOverCapnpFactory& factory, kj::TaskSet& background)
       : opened(std::move(opened)), control(kj::mv(control)), exit(kj::mv(exit)),
-        lease(std::move(lease)), factory(factory), timer(timer), background(background) {}
+        lease(std::move(lease)), factory(factory), background(background) {}
 
   ~LoopPeerExecutionDispatcher() noexcept(false) {
-    if (opened.requestReleased) {
-      opened.requestReleased((timer.now() - kj::origin<kj::TimePoint>()) / kj::NANOSECONDS);
-      opened.requestReleased = {};
-    }
     if (opened.httpEvents.requestFinished) {
       opened.httpEvents.requestFinished();
       opened.httpEvents = {};
@@ -617,8 +637,7 @@ public:
       opened.httpEvents = {};
     }
     auto service = kj::heap<LoopPeerHttpService>(
-        kj::mv(wrapped), control, exit.addBranch().fork(), factory, lease,
-        timer, background, std::exchange(opened.requestReleased, {}));
+        kj::mv(wrapped), control, exit.addBranch().fork(), factory, lease, background);
     opened.dispatcher = nullptr;
     context.initResults().setHttp(factory.kjToCapnp(kj::mv(service)));
     return kj::READY_NOW;
@@ -628,14 +647,13 @@ public:
     KJ_REQUIRE(!dispatched, "peer execution dispatcher already consumed");
     dispatched = true;
     auto started = opened.dispatcher.jsRpcSessionRequest(capnp::MessageSize{4, 0}).send();
-    auto hold = std::make_shared<PeerJsSessionHold>(
-        control, lease, timer, background,
-        std::exchange(opened.requestReleased, {}),
-        std::exchange(opened.httpEvents.requestFinished, {}));
-    opened.httpEvents = {};
     auto results = context.initResults(capnp::MessageSize{4, 2});
-    results.setTopLevel(kj::heap<LoopPeerJsRpcTarget>(started.getTopLevel(), hold));
-    results.setSession(kj::heap<LoopPeerJsRpcSession>(started.getSession(), std::move(hold)));
+    results.setTopLevel(kj::heap<LoopPeerJsRpcTarget>(
+        started.getTopLevel(), control, lease != nullptr, background,
+        std::exchange(opened.httpEvents.requestFinished, {})));
+    // Pass the runtime's session capability through unchanged: the kernel
+    // watches it resolve to null to detect session completion.
+    results.setSession(started.getSession());
     return kj::READY_NOW;
   }
 
@@ -645,7 +663,6 @@ private:
   kj::ForkedPromise<void> exit;
   std::shared_ptr<RequestLease> lease;
   capnp::HttpOverCapnpFactory& factory;
-  kj::Timer& timer;
   kj::TaskSet& background;
   bool dispatched = false;
 };
@@ -806,10 +823,15 @@ public:
         writePeerRejection(context.initResults().initResult().initRejected(), refusal);
         co_return;
       }
-      case Outcome::FALLBACK:
-        KJ_REQUIRE(reply.hasFallback(), "peer preparation fallback requires a dispatcher");
-        context.initResults().initResult().setAccepted(reply.getFallback());
+      case Outcome::LEGACY: {
+        loopLease.reset();
+        receiver.reset();
+        auto legacyReq = legacy().openInvocationRequest();
+        legacyReq.setInvocation(remote);
+        auto legacyRes = co_await legacyReq.send();
+        context.initResults().setResult(legacyRes.getResult());
         co_return;
+      }
       case Outcome::NATIVE_GRANT:
         break;
     }
@@ -819,6 +841,12 @@ public:
     KJ_REQUIRE(delivery.has_value(), "native peer grant missing from handoff");
     receiver.reset();
     auto control = reply.getControl();
+    if (loopLease && loopLease->remainingMs() == 0) {
+      delivery.reset();
+      auto cancelRes = co_await control.cancelBeforeOpenRequest().send();
+      context.initResults().initResult().setRejected(cancelRes.getRejection());
+      co_return;
+    }
     auto exit = control.watchExitRequest().send().then([](auto&&) -> kj::Promise<void> {
       return KJ_EXCEPTION(DISCONNECTED, "peer execution exit watch ended");
     }).fork();
@@ -831,7 +859,13 @@ public:
         opened = transport->openGranted(std::move(delivery->grant), {}, loopLease);
         co_await kj::mv(opened.ready);
       };
-      co_await open().exclusiveJoin(exit.addBranch());
+      auto stop = exit.addBranch();
+      if (loopLease) {
+        stop = kj::mv(stop).exclusiveJoin(loopLease->whenClosed().then([]() -> kj::Promise<void> {
+          return KJ_EXCEPTION(DISCONNECTED, "caller lease ended during peer open");
+        }));
+      }
+      co_await open().exclusiveJoin(kj::mv(stop));
     } catch (const kj::Exception& error) {
       failure = error.clone();
     }
@@ -854,7 +888,7 @@ public:
     syncCounters();
     context.initResults().initResult().setAccepted(kj::heap<LoopPeerExecutionDispatcher>(
         std::move(opened), kj::mv(control), kj::mv(exit), std::move(loopLease),
-        factory, timer, background));
+        factory, background));
   }
 
 private:
@@ -1001,7 +1035,7 @@ public:
     auto control = newIngressExecutionControl(kj::mv(policy), factory, memory);
     if (!control.has_value()) {
       co_return RemotePeerAttemptResult{
-          RemotePeerAttemptResult::Outcome::CONNECT_FAILED, std::nullopt,
+          RemotePeerAttemptResult::Outcome::LOCAL_OVERLOAD, std::nullopt,
           "node ingress attempt memory", monotonicTimeMs(), 0, attempt.memberIdentity};
     }
     const auto memberIdentity = attempt.memberIdentity;
@@ -1049,7 +1083,6 @@ public:
     if (callback) callback((timer.now() - kj::origin<kj::TimePoint>()) / kj::NANOSECONDS);
     if (opened.httpEvents.requestFinished) opened.httpEvents.requestFinished();
     opened.httpEvents = {};
-    if (acceptedPeer && !consumed && lease) lease->abandonAt(timer.now());
   }
   kj::Promise<void> open(uint64_t ticket, v1::rpc::IngressExecutionControl::Client control) {
     KJ_REQUIRE(!withdrawn && !opening && !accepted, "ingress attempt cancelled, overlapping or already accepted");
@@ -1105,7 +1138,7 @@ public:
     if (!reserved) reserved = IngressExecutionHttp::tryReserve(memory);
     if (reserved == nullptr) {
       selected->peerAttempts->complete(ticket, RemotePeerAttemptResult{
-          RemotePeerAttemptResult::Outcome::CONNECT_FAILED, std::nullopt,
+          RemotePeerAttemptResult::Outcome::LOCAL_OVERLOAD, std::nullopt,
           "node ingress attempt client memory", attemptStartedAtMs, 0, attempt->memberIdentity});
       co_return;
     }
@@ -1126,9 +1159,9 @@ public:
       outcome.sessionOpenedAtMs = connected->openedAtMs();
       if (const auto* view = peerSessions->currentDirectory(); view != nullptr) {
         const auto* current = view->member(attempt->targetServerId);
-        if (current == nullptr || current->address != attempt->targetAddress) {
+        if (current == nullptr || current->memberIdentity() != attempt->memberIdentity) {
           outcome.outcome = RemotePeerAttemptResult::Outcome::STALE_MEMBER;
-          outcome.detail = "target is not in membership or its address changed before dispatch: node=" +
+          outcome.detail = "target is not in membership or its identity changed before dispatch: node=" +
               attempt->targetServerId;
           co_return;
         }
@@ -1151,19 +1184,28 @@ public:
       remote.setPreferIdle(attempt->preferIdle);
       remote.setWebSocketUpgrade(attempt->webSocketUpgrade);
       remote.setEntrypoint(attempt->entrypoint.c_str());
+      // Arm lease abandonment as soon as the caller lease is exported. After a
+      // complete response relayExecutionHttp calls beginDrainAt() first, making
+      // abandonAt() a no-op; on disconnect/withdrawal before completion it ends
+      // the exported CallerLease cleanly.
+      release = [exported = lease](int64_t at) {
+        exported->abandonAt(kj::origin<kj::TimePoint>() + at * kj::NANOSECONDS);
+      };
       remote.setCallerLease(kj::heap<LoopCallerLeaseServer>(lease));
       remote.setCallSequence(attempt->callSequence);
       remote.setOrderSequence(attempt->orderSequence);
       remote.setDestinationEpoch(attempt->destinationEpoch.c_str());
-      auto pins = remote.initVersionPins(attempt->pins.size());
-      for (size_t i = 0; i < attempt->pins.size(); ++i) {
-        pins[i].setWorkerId(attempt->pins[i].workerId.c_str());
-        pins[i].setVersionId(attempt->pins[i].versionId.c_str());
-        pins[i].setContentHash(attempt->pins[i].contentHash.c_str());
-        pins[i].setDefinitionHash(attempt->pins[i].definitionHash.c_str());
+      KJ_REQUIRE(attempt->pins != nullptr, "remote peer attempt missing version pins");
+      auto pins = remote.initVersionPins(attempt->pins->size());
+      size_t pinIndex = 0;
+      for (const auto& [worker, pin] : *attempt->pins) {
+        pins[pinIndex].setWorkerId(pin.workerId.c_str());
+        pins[pinIndex].setVersionId(pin.versionId.c_str());
+        pins[pinIndex].setContentHash(pin.contentHash.c_str());
+        pins[pinIndex++].setDefinitionHash(pin.definitionHash.c_str());
       }
       outcome.remoteInvocationBytes = remote.asReader().totalSize().wordCount * sizeof(capnp::word);
-      outcome.remoteInvocationPinCount = attempt->pins.size();
+      outcome.remoteInvocationPinCount = attempt->pins->size();
       const auto remaining = std::max(0.0, attempt->expiresAtMonotonicMs - monotonicTimeMs());
       if (remaining == 0 || lease->isClosed()) {
         InvocationRejection expired{410, "LEASE_EXPIRED", "lease expired before forwarding"};
@@ -1205,6 +1247,7 @@ public:
       selected->peerAttempts->complete(ticket, std::move(outcome));
       co_return;
     }
+    release = {};
     lease->abandonAt(timer.now());
     remoteDispatcher = nullptr;
     remoteSession = kj::none;
@@ -1223,8 +1266,10 @@ public:
       remoteDispatcher = nullptr;
       remoteSession = kj::none;
       auto service = policy->wrap(kj::mv(inner));
+      OpenEvent peerOpened{nullptr, kj::READY_NOW};
+      peerOpened.requestReleased = std::exchange(release, {});
       syncPeerCounters();
-      return relayExecutionHttp(background, kj::mv(service), OpenEvent{nullptr, kj::READY_NOW}, lease, timer,
+      return relayExecutionHttp(background, kj::mv(service), std::move(peerOpened), lease, timer,
           method, kj::str("http://", selected->host.c_str(), url), headers.clone(), body, response, policy->hooks());
     }
     auto http = opened.dispatcher.getHttpServiceRequest().send();
@@ -1563,7 +1608,7 @@ private:
 
 struct LoopPeerRuntime {
   v1::rpc::PeerControl::Client peerControl;
-  const kj::HttpHeaderTable& peerHeaderTable;
+  std::shared_ptr<const kj::HttpHeaderTable> headerTable;
   capnp::HttpOverCapnpFactory& factory;
   NativeExecutionOwner& native;
   PeerSessionPool& peerSessions;
@@ -1581,6 +1626,11 @@ struct LoopPeerRuntime {
 
 kj::Promise<void> servePeerConnection(LoopPeerRuntime& runtime, kj::Own<kj::AsyncIoStream> stream) {
   auto socketCredit = std::make_unique<InvocationSocketCredit>(runtime.sockets, InvocationSocket::PEER_INBOUND);
+  // Reserve a pending handshake slot at TCP accept so slow or stalled pre-auth
+  // connections are bounded before any HTTP headers are parsed. Plain HTTP
+  // requests release this slot immediately once their method is parsed.
+  auto pendingSlot = runtime.inboundBudget->tryAcquirePending();
+  if (!pendingSlot) co_return;
   kj::Maybe<kj::HttpServer::SuspendedRequest> handoffSuspended;
   kj::OwnFd handoffFd;
   std::shared_ptr<PeerSocketInbox> handoffInbox;
@@ -1589,14 +1639,19 @@ kj::Promise<void> servePeerConnection(LoopPeerRuntime& runtime, kj::Own<kj::Asyn
   auto serviceFactory = [&](kj::HttpServer::SuspendableRequest& req)
       -> kj::Maybe<kj::Own<kj::HttpService>> {
     if (!req.method.is<kj::HttpConnectMethod>()) {
+      pendingSlot.reset();
       return runtime.factory.capnpToKj(runtime.peerControl.managementHttpRequest().send().getHttp());
     }
     if (req.url != "coworkerd-peer") {
-      return kj::heap<RejectConnectService>(runtime.peerHeaderTable, 400, "Bad Request");
+      pendingSlot.reset();
+      return kj::heap<RejectConnectService>(*runtime.headerTable, 400, "Bad Request");
     }
-    auto slot = runtime.inboundBudget->tryAcquirePending();
+    auto slot = std::move(pendingSlot);
     if (!slot) {
-      return kj::heap<RejectConnectService>(runtime.peerHeaderTable, 503, "Service Unavailable");
+      slot = runtime.inboundBudget->tryAcquirePending();
+      if (!slot) {
+        return kj::heap<RejectConnectService>(*runtime.headerTable, 503, "Service Unavailable");
+      }
     }
     const auto purpose = findPeerHeaderValue(req.headers, PEER_PURPOSE_HEADER);
     if (runtime.purposeRouter) {
@@ -1613,7 +1668,7 @@ kj::Promise<void> servePeerConnection(LoopPeerRuntime& runtime, kj::Own<kj::Asyn
       }
     }
     return kj::heap<LoopPeerConnectService>(
-        runtime.peerControl, runtime.peerHeaderTable, runtime.factory, runtime.native,
+        runtime.peerControl, *runtime.headerTable, runtime.factory, runtime.native,
         runtime.peerInvocationMailbox, runtime.memory, runtime.timer, runtime.background,
         runtime.peerSessions.livenessClock(), runtime.peerSessions.messageCounts(),
         runtime.peerSent, runtime.peerReceived, std::move(slot));
@@ -1630,6 +1685,7 @@ kj::Promise<void> servePeerConnection(LoopPeerRuntime& runtime, kj::Own<kj::Asyn
           kj::mv(handoffFd),
           std::move(socketCredit),
           std::move(handoffSlot),
+          runtime.headerTable,
           kj::mv(suspended),
       });
     }
@@ -1697,7 +1753,6 @@ class ForwardingLoops::Loop {
 public:
   struct PeerInit {
     kj::OwnFd peerSocket;
-    const kj::HttpHeaderTable* peerHeaderTable = nullptr;
     const MemberDirectoryPublication* memberDirectory = nullptr;
     const PeerAuth* peerAuth = nullptr;
     std::shared_ptr<PeerInboundSessionBudget> inboundBudget;
@@ -1739,7 +1794,8 @@ public:
         kj::HttpHeaderTable::Builder builder;
         auto loopHeader = builder.add("X-Coworkerd-Forwarding-Loop");
         capnp::HttpOverCapnpFactory factory(bytes, builder, capnp::HttpOverCapnpFactory::LEVEL_2);
-        auto headers = builder.build();
+        auto ownedHeaders = std::make_shared<kj::Own<const kj::HttpHeaderTable>>(builder.build());
+        std::shared_ptr<const kj::HttpHeaderTable> headers(ownedHeaders, ownedHeaders->get());
         class TaskErrors final: public kj::TaskSet::ErrorHandler {
           void taskFailed(kj::Exception&&) override { KJ_LOG(ERROR, "ingress execution task failed"); }
         } errors;
@@ -1758,19 +1814,21 @@ public:
         kj::TaskSet peerTasks(errors);
         if (handoff->peerInit.has_value()) {
           auto& init = *handoff->peerInit;
-          KJ_REQUIRE(init.peerHeaderTable != nullptr && init.memberDirectory != nullptr &&
+          KJ_REQUIRE(init.memberDirectory != nullptr &&
               init.peerAuth != nullptr && init.inboundBudget != nullptr &&
               init.peerInvocationMailbox != nullptr, "incomplete forwarding peer configuration");
           auto peerControl = selectedGateway.peerControlRequest().send().getPeer();
           peerAuthClient = std::make_unique<RpcPeerAuthClient>(peerControl, *init.peerAuth);
           peerSessions = std::make_unique<PeerSessionPool>(
-              io.provider->getNetwork(), timer, *init.peerHeaderTable, *init.memberDirectory,
+              io.provider->getNetwork(), timer, *headers, *init.memberDirectory,
               *peerAuthClient, sockets, PEER_PURPOSE_CALLS, init.advertisedCapabilities);
           peerFallbackService = std::make_unique<RejectConnectService>(
-              *init.peerHeaderTable, 404, "Cap'n Proto CONNECT required");
-          peerHttpServer = std::make_unique<kj::HttpServer>(timer, *init.peerHeaderTable, *peerFallbackService);
+              *headers, 404, "Cap'n Proto CONNECT required");
+          // One table per loop for both HttpServer parsing and HttpOverCapnpFactory
+          // so header IDs never mismatch when management HTTP crosses to CONTROL.
+          peerHttpServer = std::make_unique<kj::HttpServer>(timer, *headers, *peerFallbackService);
           peerRuntime = std::make_unique<LoopPeerRuntime>(LoopPeerRuntime{
-              kj::mv(peerControl), *init.peerHeaderTable, factory, native, *peerSessions,
+              kj::mv(peerControl), headers, factory, native, *peerSessions,
               sockets, memory, std::move(init.inboundBudget), std::move(init.purposeRouter),
               std::move(init.peerInvocationMailbox), timer, background, *peerHttpServer,
               peerSent, peerReceived});
@@ -1857,7 +1915,7 @@ ForwardingLoops::ForwardingLoops(kj::LowLevelAsyncIoProvider& provider, Selected
   boundPort = listeners.port;
   std::optional<BoundListeners> peerListeners;
   if (peerConfig.has_value()) {
-    peerListeners = listenSockets(peerConfig->peerListenAddress, count);
+    peerListeners = listenSockets(peerConfig->peerListenAddress, count, /*allowHostname=*/true);
     boundPeerPort = peerListeners->port;
   }
   for (unsigned i = 0; i < count; ++i) {
@@ -1867,7 +1925,6 @@ ForwardingLoops::ForwardingLoops(kj::LowLevelAsyncIoProvider& provider, Selected
     if (peerConfig.has_value()) {
       init = Loop::PeerInit{
           kj::mv(peerListeners->sockets[i]),
-          peerConfig->peerHeaderTable,
           peerConfig->memberDirectory,
           peerConfig->peerAuth,
           peerConfig->inboundBudget,

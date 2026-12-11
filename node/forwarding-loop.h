@@ -29,7 +29,6 @@ namespace coworkerd {
 // ForwardingLoops. When omitted, ForwardingLoops handles only public ingress.
 struct ForwardingPeerConfig {
   std::string peerListenAddress;
-  const kj::HttpHeaderTable* peerHeaderTable = nullptr;
   const MemberDirectoryPublication* memberDirectory = nullptr;
   const PeerAuth* peerAuth = nullptr;
   std::shared_ptr<PeerInboundSessionBudget> inboundBudget;

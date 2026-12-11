@@ -29,6 +29,9 @@ struct PeerHandoffSocket {
   kj::OwnFd fd;
   std::unique_ptr<InvocationSocketCredit> socketCredit;
   std::unique_ptr<PeerInboundSessionBudget::Slot> inboundSlot;
+  // Keeps the accepting loop's HttpHeaderTable alive for `suspended.headers`
+  // even if the accepting loop exits before the destination loop drains it.
+  std::shared_ptr<const kj::HttpHeaderTable> headerTable;
   kj::HttpServer::SuspendedRequest suspended;
 };
 

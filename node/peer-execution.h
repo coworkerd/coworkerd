@@ -41,7 +41,7 @@ struct RemotePeerAttempt {
   std::string originServerId;
   uint64_t callSequence = 0;
   uint64_t orderSequence = 0;
-  std::vector<VersionPin> pins;
+  SharedVersionPins pins;
   bool ingressRoot = true;
   std::string ingressServerId;
   std::string entrypoint;
@@ -54,6 +54,7 @@ struct RemotePeerAttemptResult {
     ACCEPTED,
     REJECTED,
     CONNECT_FAILED,
+    LOCAL_OVERLOAD,
     STALE_MEMBER,
     UNCERTAIN,
   };

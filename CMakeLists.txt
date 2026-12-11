@@ -436,7 +436,7 @@ add_forwarding_loop_case(four 4)
 add_executable(coworkerd-peer-sessions-test EXCLUDE_FROM_ALL
   node/peer-sessions-test.c++ node/forwarding-loop.c++ node/native-execution-transport.c++ node/peer-auth.c++ node/tenants.c++)
 target_link_libraries(coworkerd-peer-sessions-test PRIVATE common)
-foreach(case nonce-replay key-retirement peer-replacement loss-and-avoidance purpose-and-budget ingress-peer-forward)
+foreach(case nonce-replay key-retirement peer-replacement loss-and-avoidance purpose-and-budget ingress-peer-forward lease-and-rpc)
   add_test(NAME node-peer-sessions-${case} COMMAND coworkerd-peer-sessions-test ${case})
   set_tests_properties(node-peer-sessions-${case} PROPERTIES TIMEOUT 30)
 endforeach()

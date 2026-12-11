@@ -198,6 +198,7 @@ public:
         advertisedCapabilities(advertisedCapabilities),
         peerClock(timer),
         peerConnects(timer, maxConcurrentConnects),
+        cleanupTasks(cleanupErrors),
         wakeState(std::make_shared<WakeState>()) {
     observerId = directory.addObserver([wake = wakeState]() {
       kj::Maybe<kj::Own<kj::CrossThreadPromiseFulfiller<void>>> notify;
@@ -221,6 +222,7 @@ public:
       wakeState->fulfiller = kj::none;
     }
     directoryWatch = kj::READY_NOW;
+    cleanupTasks.clear();
   }
 
   KJ_DISALLOW_COPY_AND_MOVE(PeerSessionPool);
@@ -284,22 +286,30 @@ public:
     }
 
     const auto generation = ++state.generation;
+    const auto dialSigningGen = state.signingGeneration;
     ++state.connectAttempts;
     state.connectingSettled = false;
     auto connected = connectPeer(targetServerId, addressText, memberIdentity, generation, timeoutMs)
-        .then([this, targetServerId, memberIdentity, generation](kj::Rc<PeerSession>&& session)
+        .then([this, targetServerId, memberIdentity, generation, dialSigningGen](kj::Rc<PeerSession>&& session)
                   -> kj::Rc<PeerSession> {
-          reconcileDirectory();
+          // Never touch state.connecting inside the fork's own continuation:
+          // when every caller waiting on it was cancelled, releasing connecting
+          // here destroys the fork while it runs its callback (use after free
+          // in KJ's ForkHub). Mark connectingSettled and leave cleanup to
+          // getSession(), reconcileDirectory(), or the next-turn cleanup task.
           const auto* view = directoryReader.get();
           const bool memberCurrent = view == nullptr ||
               (view->member(targetServerId) != nullptr &&
                view->member(targetServerId)->memberIdentity() == memberIdentity);
-          const bool keyCurrent = authClient.currentSigningGeneration() == session->getSigningGeneration();
+          const auto currentSigning = authClient.currentSigningGeneration();
+          const bool keyCurrent = currentSigning == session->getSigningGeneration() &&
+              currentSigning == dialSigningGen;
           auto found = peerStates.find(targetServerId);
           if (!memberCurrent || !keyCurrent || found == peerStates.end() ||
               found->second.generation != generation) {
             if (found != peerStates.end() && found->second.generation == generation) {
               found->second.connectingSettled = true;
+              scheduleSettledCleanup(targetServerId, generation);
             }
             session->markDisconnected();
             kj::throwRecoverableException(KJ_EXCEPTION(DISCONNECTED,
@@ -308,12 +318,19 @@ public:
           found->second.connection = session.addRef();
           found->second.connectingSettled = true;
           ++found->second.successfulConnections;
+          scheduleSettledCleanup(targetServerId, generation);
           session->watchDisconnect(peerClock, [this, targetServerId, generation]() {
             auto entry = peerStates.find(targetServerId);
             if (entry == peerStates.end()) return;
             ++entry->second.disconnects;
             if (entry->second.generation == generation) {
-              entry->second.connection = kj::none;
+              // Never clear entry->second.connection directly inside this
+              // callback: if the pool holds the last reference to PeerSession,
+              // destroying it here destroys session->disconnectWatch while it
+              // is executing its own continuation. PeerSession::markDisconnected()
+              // already flipped isDisconnected() to true, so synchronous
+              // getSession() callers ignore it and next-turn cleanup drops it.
+              scheduleSettledCleanup(targetServerId, generation);
             }
           });
           return kj::mv(session);
@@ -322,6 +339,7 @@ public:
           auto found = peerStates.find(targetServerId);
           if (found != peerStates.end() && found->second.generation == generation) {
             found->second.connectingSettled = true;
+            scheduleSettledCleanup(targetServerId, generation);
           }
           return kj::mv(error);
         }).fork();
@@ -368,12 +386,37 @@ private:
 
   struct PeerState: PeerConnectionReuse<PeerSession> {
     kj::Maybe<kj::ForkedPromise<kj::Rc<PeerSession>>> connecting;
+    // The attempt in `connecting` has settled. Its fork is released by the next
+    // getSession(), reconcileDirectory(), or a next-turn cleanup task, never
+    // from the fork's own continuation: when every caller waiting on it was
+    // cancelled, that would destroy the fork while it runs the continuation
+    // (a use after free in KJ's ForkHub).
     bool connectingSettled = false;
     uint64_t connectAttempts = 0;
     uint64_t successfulConnections = 0;
     uint64_t disconnects = 0;
     uint64_t signingGeneration = 0;
   };
+
+  struct CleanupErrorHandler final: kj::TaskSet::ErrorHandler {
+    void taskFailed(kj::Exception&&) override {}
+  };
+
+  void scheduleSettledCleanup(const std::string& targetServerId, uint64_t generation) {
+    cleanupTasks.add(kj::evalLater([this, targetServerId, generation]() {
+      auto entry = peerStates.find(targetServerId);
+      if (entry == peerStates.end() || entry->second.generation != generation) return;
+      if (entry->second.connectingSettled) {
+        entry->second.connecting = kj::none;
+        entry->second.connectingSettled = false;
+      }
+      KJ_IF_SOME(conn, entry->second.connection) {
+        if (conn->isDisconnected()) {
+          entry->second.connection = kj::none;
+        }
+      }
+    }));
+  }
 
   kj::Promise<void> watchDirectory() {
     for (;;) {
@@ -485,6 +528,8 @@ private:
   PeerLivenessClock peerClock;
   RecoveryGate peerConnects;
   std::map<std::string, PeerState> peerStates;
+  CleanupErrorHandler cleanupErrors;
+  kj::TaskSet cleanupTasks;
   std::shared_ptr<WakeState> wakeState;
   uint64_t observerId = 0;
   kj::Promise<void> directoryWatch = kj::READY_NOW;

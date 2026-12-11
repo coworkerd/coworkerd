@@ -1,5 +1,9 @@
+#include "execution-completions.h"
+#include "execution-grant.h"
 #include "forwarding-loop.h"
 #include "member-directory.h"
+#include "native-execution-transport.h"
+#include "native-execution-owner.h"
 #include "peer-auth.h"
 #include "peer-avoidance.h"
 #include "peer-execution.h"
@@ -12,6 +16,9 @@
 #include "coworkerd.capnp.h"
 
 #include <capnp/compat/http-over-capnp.h>
+#include <capnp/compat/json.h>
+#include <capnp/membrane.h>
+#include <capnp/serialize.h>
 #include <kj/async-io.h>
 #include <kj/compat/http.h>
 #include <kj/debug.h>
@@ -26,6 +33,7 @@
 #include <iostream>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <sstream>
 #include <string>
 #include <sys/stat.h>
@@ -336,11 +344,16 @@ public:
     class MgmtService final: public kj::HttpService {
     public:
       explicit MgmtService(const kj::HttpHeaderTable& table): table(table) {}
-      kj::Promise<void> request(kj::HttpMethod, kj::StringPtr, const kj::HttpHeaders&,
+      kj::Promise<void> request(kj::HttpMethod, kj::StringPtr, const kj::HttpHeaders& headers,
           kj::AsyncInputStream&, Response& response) override {
+        std::string authVal;
+        headers.forEach([&](kj::StringPtr name, kj::StringPtr value) {
+          if (strcasecmp(name.cStr(), "authorization") == 0) authVal.assign(value.cStr(), value.size());
+        });
+        auto body = authVal.empty() ? kj::str("mgmt") : kj::str("auth:", authVal.c_str());
         kj::HttpHeaders out(table);
-        auto stream = response.send(200, "OK", out, 4);
-        co_await stream->write(kj::StringPtr("mgmt").asBytes());
+        auto stream = response.send(200, "OK", out, body.size());
+        co_await stream->write(body.asBytes());
       }
     private:
       const kj::HttpHeaderTable& table;
@@ -357,10 +370,8 @@ public:
   kj::Promise<void> preparePeerInvocation(PreparePeerInvocationContext context) override {
     auto req = mailbox->take(context.getParams().getTicket());
     KJ_REQUIRE(req != nullptr);
-    ++legacyHooks->invocationOpens;
     auto results = context.getResults();
-    results.setOutcome(rpc::PeerControl::PeerPreparationOutcome::FALLBACK);
-    results.setFallback(kj::heap<DummyEventDispatcher>(factory, headerTable, "prepared-fallback"));
+    results.setOutcome(rpc::PeerControl::PeerPreparationOutcome::LEGACY);
     return kj::READY_NOW;
   }
 
@@ -422,7 +433,6 @@ void testNonceReplay() {
   MinimalIngressOwner ingressOwner(*headerTable);
   coworkerd::ForwardingPeerConfig peerConfig;
   peerConfig.peerListenAddress = "127.0.0.1:0";
-  peerConfig.peerHeaderTable = headerTable.get();
   peerConfig.memberDirectory = &directory;
   peerConfig.peerAuth = &receiverAuth;
   peerConfig.inboundBudget = inboundBudget;
@@ -509,7 +519,6 @@ void testKeyRetirement() {
   MinimalIngressOwner ingressOwner(*headerTable);
   coworkerd::ForwardingPeerConfig peerConfig;
   peerConfig.peerListenAddress = "127.0.0.1:0";
-  peerConfig.peerHeaderTable = headerTable.get();
   peerConfig.memberDirectory = &directory;
   peerConfig.peerAuth = &receiverAuth;
   peerConfig.inboundBudget = inboundBudget;
@@ -764,6 +773,136 @@ void testPeerReplacement() {
   timer.afterDelay(50 * kj::MILLISECONDS).wait(io.waitScope);
   KJ_REQUIRE(!pool1.metrics()["node-b"].connected && !pool2.metrics()["node-b"].connected,
       "directory observer must fence idle sessions promptly when peer leaves");
+
+  // Step 8: Abandoned dial whose ONLY waiter was dropped MUST NOT self-destruct
+  // its own ForkHub when the signing key or member epoch changes before the dial
+  // finishes, and the next getSession() must open a fresh session.
+  {
+    class GatedAuthClient final: public coworkerd::PeerAuthClient {
+    public:
+      uint64_t currentSigningGeneration() const override { return gen.load(); }
+      kj::Promise<coworkerd::SignedPeerConnect> signConnect(
+          const std::string&, coworkerd::PeerCapabilities) override {
+        auto myGen = gen.load();
+        auto pendingHold = kj::mv(holdSign);
+        holdSign = kj::none;
+        KJ_IF_SOME(p, pendingHold) {
+          co_await kj::mv(p);
+        }
+        coworkerd::SignedPeerConnect out;
+        out.signingGeneration = myGen;
+        co_return out;
+      }
+      kj::Promise<coworkerd::PeerCapabilities> verifyConnectResponse(
+          const coworkerd::SignedPeerConnect&,
+          const std::vector<std::pair<std::string, std::string>>&) override {
+        return coworkerd::PeerCapabilities{0};
+      }
+      std::atomic<uint64_t> gen{1};
+      kj::Maybe<kj::Promise<void>> holdSign;
+    };
+
+    auto isolatedSockets = std::make_shared<coworkerd::InvocationSocketBudget>(64, 4);
+    coworkerd::MemberDirectoryPublication dir2;
+    coworkerd::MemberDirectoryView dv1;
+    dv1.members["node-b"] = {"node-b", newAddr, "10"};
+    dir2.publish(dv1);
+    GatedAuthClient gatedAuth;
+    coworkerd::PeerSessionPool pool3(io.provider->getNetwork(), timer, *headerTable, dir2,
+        gatedAuth, isolatedSockets, coworkerd::PEER_PURPOSE_CALLS, 0);
+
+    // Case A: hold dial, drop its ONLY waiter, rotate signing key, release dial.
+    {
+      auto gate = kj::newPromiseAndFulfiller<void>();
+      gatedAuth.holdSign = kj::mv(gate.promise);
+      auto abandoned = pool3.getSession("node-b", newAddr, newAddr + "#10", 5000);
+      timer.afterDelay(20 * kj::MILLISECONDS).wait(io.waitScope);
+      abandoned = kj::NEVER_DONE;  // Drop the only caller branch!
+      gatedAuth.gen.store(2);
+      gate.fulfiller->fulfill();
+      timer.afterDelay(40 * kj::MILLISECONDS).wait(io.waitScope);
+      auto fresh = pool3.getSession("node-b", newAddr, newAddr + "#10", 5000).wait(io.waitScope);
+      KJ_REQUIRE(fresh->getSigningGeneration() == 2 && !fresh->isDisconnected(),
+          "next getSession() after abandoned key-rotated dial must open fresh session");
+    }
+
+    // Case B: hold dial, drop its ONLY waiter, replace member epoch, release dial.
+    {
+      coworkerd::MemberDirectoryView dv2;
+      dv2.members["node-b"] = {"node-b", newAddr, "11"};
+      dir2.publish(dv2);
+      timer.afterDelay(20 * kj::MILLISECONDS).wait(io.waitScope);
+
+      auto gate = kj::newPromiseAndFulfiller<void>();
+      gatedAuth.holdSign = kj::mv(gate.promise);
+      auto abandoned = pool3.getSession("node-b", newAddr, newAddr + "#11", 5000);
+      timer.afterDelay(20 * kj::MILLISECONDS).wait(io.waitScope);
+      abandoned = kj::NEVER_DONE;  // Drop the only caller branch!
+
+      coworkerd::MemberDirectoryView dv3;
+      dv3.members["node-b"] = {"node-b", newAddr, "12"};
+      dir2.publish(dv3);
+      gate.fulfiller->fulfill();
+      timer.afterDelay(40 * kj::MILLISECONDS).wait(io.waitScope);
+
+      auto fresh = pool3.getSession("node-b", newAddr, newAddr + "#12", 5000).wait(io.waitScope);
+      KJ_REQUIRE(fresh->identity() == newAddr + "#12" && !fresh->isDisconnected(),
+          "next getSession() after abandoned epoch-changed dial must open fresh session");
+    }
+
+    // Step 9: Natural disconnect must release the settled fork and its PEER_OUTBOUND
+    // descriptor on the next event-loop turn without waiting for another getSession().
+    {
+      auto killGate = kj::newPromiseAndFulfiller<void>();
+      class ClosingPeer final: public kj::HttpService {
+      public:
+        ClosingPeer(capnp::HttpOverCapnpFactory& f, const kj::HttpHeaderTable& t,
+            std::shared_ptr<MockPeerServer::Hooks> h, kj::Promise<void> kill)
+            : f(f), t(t), h(std::move(h)), kill(kj::mv(kill).fork()) {}
+        kj::Promise<void> request(kj::HttpMethod, kj::StringPtr, const kj::HttpHeaders&,
+            kj::AsyncInputStream&, Response& r) override { return r.sendError(404, "CONNECT", t); }
+        kj::Promise<void> connect(kj::StringPtr, const kj::HttpHeaders&, kj::AsyncIoStream& conn,
+            ConnectResponse& resp, kj::HttpConnectSettings) override {
+          kj::HttpHeaders out(t);
+          out.addPtrPtr("X-Coworkerd-Peer-Protocol", "2");
+          resp.accept(200, "OK", out);
+          coworkerd::CoarseTwoPartyServer rpcServer(rpc::PeerServer::Client(kj::heap<MockPeerServer>(f, t, h)));
+          co_await rpcServer.accept(conn).exclusiveJoin(kill.addBranch());
+        }
+      private:
+        capnp::HttpOverCapnpFactory& f;
+        const kj::HttpHeaderTable& t;
+        std::shared_ptr<MockPeerServer::Hooks> h;
+        kj::ForkedPromise<void> kill;
+      };
+      auto closingHooks = std::make_shared<MockPeerServer::Hooks>();
+      ClosingPeer closingPeer(factory, *headerTable, closingHooks, kj::mv(killGate.promise));
+      kj::HttpServer closingServer(timer, *headerTable, closingPeer);
+      auto closingListener = io.provider->getNetwork().parseAddress("127.0.0.1:0").wait(io.waitScope)->listen();
+      const auto closingAddr = "127.0.0.1:" + std::to_string(closingListener->getPort());
+      auto servingClosing = closingServer.listenHttp(*closingListener).eagerlyEvaluate(nullptr);
+
+      auto discSockets = std::make_shared<coworkerd::InvocationSocketBudget>(64, 4);
+      coworkerd::MemberDirectoryPublication discDir;
+      coworkerd::MemberDirectoryView ddv;
+      ddv.members["node-close"] = {"node-close", closingAddr, "1"};
+      discDir.publish(ddv);
+      coworkerd::PeerSessionPool discPool(io.provider->getNetwork(), timer, *headerTable, discDir,
+          authClient, discSockets, coworkerd::PEER_PURPOSE_CALLS, 0);
+      {
+        auto s = discPool.getSession("node-close", closingAddr, closingAddr + "#1", 3000).wait(io.waitScope);
+        s->client().keepAliveRequest().send().wait(io.waitScope);
+        KJ_REQUIRE(discSockets->snapshot().owned(coworkerd::InvocationSocket::PEER_OUTBOUND) == 1);
+      }
+      // Drop server side naturally; do NOT call getSession() again.
+      killGate.fulfiller->fulfill();
+      for (int i = 0; i < 40 && discSockets->snapshot().owned(coworkerd::InvocationSocket::PEER_OUTBOUND) > 0; ++i) {
+        timer.afterDelay(10 * kj::MILLISECONDS).wait(io.waitScope);
+      }
+      KJ_REQUIRE(discSockets->snapshot().owned(coworkerd::InvocationSocket::PEER_OUTBOUND) == 0,
+          "natural disconnect must release settled fork and PEER_OUTBOUND descriptor without next lookup");
+    }
+  }
   std::cout << "[pass] peer-replacement" << std::endl;
 }
 
@@ -948,6 +1087,7 @@ kj::Promise<void> serveMockHandoff(kj::LowLevelAsyncIoProvider& provider, kj::Ht
     std::shared_ptr<MockPeerServer::Hooks> h;
     std::unique_ptr<coworkerd::PeerInboundSessionBudget::Slot> s;
   };
+  auto headerTableHold = std::move(handoff.headerTable);
   auto stream = provider.wrapSocketFd(kj::mv(handoff.fd));
   auto credit = std::move(handoff.socketCredit);
   auto slot = std::move(handoff.inboundSlot);
@@ -1123,7 +1263,6 @@ void testPurposeAndBudget() {
   MinimalIngressOwner ingressOwner(*headerTable);
   coworkerd::ForwardingPeerConfig peerConfig;
   peerConfig.peerListenAddress = "127.0.0.1:0";
-  peerConfig.peerHeaderTable = headerTable.get();
   peerConfig.memberDirectory = &directory;
   peerConfig.peerAuth = &openAuth;
   peerConfig.inboundBudget = inboundBudget;
@@ -1206,6 +1345,81 @@ void testPurposeAndBudget() {
     KJ_REQUIRE(legacyHooks->durableLogs.load() == 1 && legacyHooks->durableTails.load() == 1 &&
         legacyHooks->objectOpens.load() == 1 && legacyHooks->invocationOpens.load() == 1,
         "headerless 0.6.3 peer session must serve every PeerServer RPC in full");
+  }
+
+  // 4. Management HTTP with Authorization header through a forwarding loop's
+  //    peer listener must preserve exact header names across the loop's single
+  //    HttpHeaderTable (no Authorization ID scrambling).
+  {
+    auto peerNetAddr = io.provider->getNetwork().parseAddress(peerAddr.c_str()).wait(io.waitScope);
+    auto mgmtClient = kj::newHttpClient(timer, *headerTable, *peerNetAddr);
+    kj::HttpHeaders reqHeaders(*headerTable);
+    reqHeaders.setPtr(kj::HttpHeaderId::HOST, "peer.test");
+    reqHeaders.addPtrPtr("Authorization", "Bearer peer-mgmt-secret-437");
+    auto resp = mgmtClient->request(kj::HttpMethod::GET, "/__coworkerd/state", reqHeaders)
+                    .response.wait(io.waitScope);
+    KJ_REQUIRE(resp.statusCode == 200);
+    auto body = resp.body->readAllText(4096).wait(io.waitScope);
+    KJ_REQUIRE(body == "auth:Bearer peer-mgmt-secret-437",
+        "Authorization header must arrive intact on CONTROL managementHttp", body.cStr());
+  }
+
+  // 5. Hostname resolution for peerListenAddress ("localhost:0") + pre-CONNECT
+  //    pending handshake cap at TCP accept (while plain HTTP releases its slot).
+  {
+    auto tightBudget = std::make_shared<coworkerd::PeerInboundSessionBudget>(1, 2, 4);
+    coworkerd::ForwardingPeerConfig hostCfg;
+    hostCfg.peerListenAddress = "localhost:0";
+    hostCfg.memberDirectory = &directory;
+    hostCfg.peerAuth = &openAuth;
+    hostCfg.inboundBudget = tightBudget;
+    hostCfg.purposeRouter = purposeRouter;
+    hostCfg.peerInvocationMailbox = peerMailbox;
+    hostCfg.advertisedCapabilities = 0;
+    hostCfg.createPeerControl = [&]() {
+      return rpc::PeerControl::Client(kj::heap<TestPeerControl>(
+          openAuth, factory, *headerTable, legacyHooks, peerMailbox));
+    };
+    coworkerd::ForwardingLoops hostLoops(*io.lowLevelProvider, ingressOwner, factory, routing,
+        "127.0.0.1:0", 2, coworkerd::ServerConfig::TcpKeepalive{}, sockets, memory, std::move(hostCfg));
+    KJ_REQUIRE(hostLoops.peerPort() != 0, "hostname peerListenAddress must resolve and bind");
+    const auto hostPeerAddr = "localhost:" + std::to_string(hostLoops.peerPort());
+    auto netAddr = io.provider->getNetwork().parseAddress(hostPeerAddr.c_str()).wait(io.waitScope);
+
+    // Open 2 silent TCP connections (send zero bytes) -> both occupy pending slots.
+    auto silent1 = netAddr->connect().wait(io.waitScope);
+    auto silent2 = netAddr->connect().wait(io.waitScope);
+    for (int i = 0; i < 40 && tightBudget->snapshot().pendingHandshakes < 2; ++i) {
+      timer.afterDelay(10 * kj::MILLISECONDS).wait(io.waitScope);
+    }
+    KJ_REQUIRE(tightBudget->snapshot().pendingHandshakes == 2,
+        "pre-CONNECT silent TCP sockets must occupy pending handshake slots at accept",
+        tightBudget->snapshot().pendingHandshakes);
+    // 3rd TCP connection exceeds maxPending=2 -> immediately refused at accept!
+    auto rejected = netAddr->connect().wait(io.waitScope);
+    for (int i = 0; i < 40 && tightBudget->snapshot().refused == 0; ++i) {
+      timer.afterDelay(10 * kj::MILLISECONDS).wait(io.waitScope);
+    }
+    KJ_REQUIRE(tightBudget->snapshot().refused >= 1,
+        "excess pre-CONNECT TCP connection must be refused at accept");
+    rejected = nullptr;
+
+    // Close one silent socket -> plain HTTP management request succeeds and
+    // releases its pending slot once parsed as non-CONNECT.
+    silent2 = nullptr;
+    for (int i = 0; i < 40 && tightBudget->snapshot().pendingHandshakes != 1; ++i) {
+      timer.afterDelay(10 * kj::MILLISECONDS).wait(io.waitScope);
+    }
+    auto mgmtClient = kj::newHttpClient(timer, *headerTable, *netAddr);
+    kj::HttpHeaders reqHeaders(*headerTable);
+    reqHeaders.addPtrPtr("Authorization", "Bearer host-ok");
+    auto resp = mgmtClient->request(kj::HttpMethod::GET, "/__coworkerd/state", reqHeaders)
+                    .response.wait(io.waitScope);
+    KJ_REQUIRE(resp.statusCode == 200);
+    KJ_REQUIRE(resp.body->readAllText(4096).wait(io.waitScope) == "auth:Bearer host-ok");
+    KJ_REQUIRE(tightBudget->snapshot().pendingHandshakes == 1,
+        "plain HTTP must release its pending handshake slot while keep-alive stays open");
+    silent1 = nullptr;
   }
 
   std::cout << "[pass] purpose-and-budget" << std::endl;
@@ -1368,9 +1582,11 @@ void testIngressPeerForward() {
   class PeerForwardOwner final: public coworkerd::SelectedIngressOwner {
   public:
     PeerForwardOwner(const kj::HttpHeaderTable& table, std::string deadAddr, std::string goodAddr,
-        std::string dropAddr, std::atomic<uint64_t>& doneCount, std::atomic<uint64_t>& compatHits)
+        std::string dropAddr, std::shared_ptr<coworkerd::NativeExecutionByteBudget> memory,
+        std::atomic<uint64_t>& doneCount, std::atomic<uint64_t>& compatHits)
         : table(table), deadAddr(std::move(deadAddr)), goodAddr(std::move(goodAddr)),
-          dropAddr(std::move(dropAddr)), doneCount(doneCount), compatHits(compatHits) {}
+          dropAddr(std::move(dropAddr)), memory(std::move(memory)),
+          doneCount(doneCount), compatHits(compatHits) {}
 
     bool usesNativeIngressPreparation() const override { return true; }
     void observeForwardingRefusals(uint64_t) override {}
@@ -1392,7 +1608,9 @@ void testIngressPeerForward() {
       a.originServerId = "node-a";
       a.ingressRoot = true;
       a.ingressServerId = "node-a";
-      a.pins = {{workerId, "v1", KEY1_SECRET, KEY1_SECRET}};
+      auto pins = std::make_shared<coworkerd::VersionPins>();
+      pins->emplace(workerId, coworkerd::VersionPin{workerId, "v1", KEY1_SECRET, KEY1_SECRET});
+      a.pins = std::move(pins);
       return a;
     }
 
@@ -1437,6 +1655,55 @@ void testIngressPeerForward() {
         co_return coworkerd::PreparedIngressResult(coworkerd::PreparedIngressHttp{
             kj::heap<UncertainService>(table)});
       }
+      if (selected->path == "/local-overload") {
+        // Exhaust remaining budget right before openPeer() so local attempt
+        // memory reservation fails -> must return LOCAL_OVERLOAD, not CONNECT_FAILED.
+        uint64_t used = 0;
+        for (auto v : memory->snapshot()) used += v;
+        auto filler = std::make_unique<coworkerd::NativeExecutionByteCredit>(
+            memory, coworkerd::NativeExecutionBytes::INGRESS, memory->limit - used);
+        KJ_REQUIRE(filler->isAcquired());
+        auto r = co_await opener.openPeer(makeAttempt("node-good", goodAddr, "t/w"),
+            kj::heap<DummyPolicy>(doneCount));
+        filler.reset();
+        KJ_REQUIRE(r.outcome == Outcome::LOCAL_OVERLOAD,
+            "local attempt memory shortage must classify as LOCAL_OVERLOAD, not CONNECT_FAILED");
+        class OverloadService final: public kj::HttpService {
+        public:
+          explicit OverloadService(const kj::HttpHeaderTable& t): t(t) {}
+          kj::Promise<void> request(kj::HttpMethod, kj::StringPtr, const kj::HttpHeaders&,
+              kj::AsyncInputStream&, Response& response) override {
+            kj::HttpHeaders out(t);
+            auto body = response.send(503, "Service Unavailable", out, 14);
+            co_await body->write(kj::StringPtr("LOCAL_OVERLOAD").asBytes());
+          }
+        private:
+          const kj::HttpHeaderTable& t;
+        };
+        co_return coworkerd::PreparedIngressResult(coworkerd::PreparedIngressHttp{
+            kj::heap<OverloadService>(table)});
+      }
+      if (selected->path == "/stale-epoch-same-addr") {
+        // Attempt targets node-good at goodAddr#1 after directory moved node-good to goodAddr#2.
+        auto r = co_await opener.openPeer(makeAttempt("node-good", goodAddr, "t/w"),
+            kj::heap<DummyPolicy>(doneCount));
+        KJ_REQUIRE(r.outcome == Outcome::STALE_MEMBER || r.outcome == Outcome::CONNECT_FAILED,
+            "stale epoch at same IP:port must not dispatch to replacement");
+        class StaleService final: public kj::HttpService {
+        public:
+          explicit StaleService(const kj::HttpHeaderTable& t): t(t) {}
+          kj::Promise<void> request(kj::HttpMethod, kj::StringPtr, const kj::HttpHeaders&,
+              kj::AsyncInputStream&, Response& response) override {
+            kj::HttpHeaders out(t);
+            auto body = response.send(503, "Service Unavailable", out, 12);
+            co_await body->write(kj::StringPtr("STALE_MEMBER").asBytes());
+          }
+        private:
+          const kj::HttpHeaderTable& t;
+        };
+        co_return coworkerd::PreparedIngressResult(coworkerd::PreparedIngressHttp{
+            kj::heap<StaleService>(table)});
+      }
       co_return std::nullopt;
     }
 
@@ -1456,16 +1723,16 @@ void testIngressPeerForward() {
   private:
     const kj::HttpHeaderTable& table;
     std::string deadAddr, goodAddr, dropAddr;
+    std::shared_ptr<coworkerd::NativeExecutionByteBudget> memory;
     std::atomic<uint64_t>& doneCount;
     std::atomic<uint64_t>& compatHits;
   };
 
   coworkerd::IngressRoutingPublication routing;
   routing.publish(coworkerd::IngressRoutingView(coworkerd::DeploymentState::fromInput({}, 1, 1), nullptr));
-  PeerForwardOwner owner(*headerTable, deadAddr, goodAddr, dropAddr, doneCount, compatibilityHits);
+  PeerForwardOwner owner(*headerTable, deadAddr, goodAddr, dropAddr, memory, doneCount, compatibilityHits);
   coworkerd::ForwardingPeerConfig peerConfig;
   peerConfig.peerListenAddress = "127.0.0.1:0";
-  peerConfig.peerHeaderTable = headerTable.get();
   peerConfig.memberDirectory = &directory;
   peerConfig.peerAuth = &openAuth;
   peerConfig.inboundBudget = inboundBudget;
@@ -1510,10 +1777,729 @@ void testIngressPeerForward() {
     KJ_REQUIRE(dropPeer.opens.load() == 1, "post-send uncertain drop must NOT be retried");
   }
 
+  // 3. Exhaust attempt memory inside prepareSelectedWithTransport -> openPeer must return LOCAL_OVERLOAD.
+  {
+    kj::HttpHeaders h(*headerTable);
+    h.setPtr(kj::HttpHeaderId::HOST, "example.test");
+    auto resp = client->request(kj::HttpMethod::GET, "/local-overload", h).response.wait(io.waitScope);
+    KJ_REQUIRE(resp.statusCode == 503);
+    KJ_REQUIRE(resp.body->readAllText(4096).wait(io.waitScope) == "LOCAL_OVERLOAD");
+  }
+
+  // 4. Same address with a new epoch in MemberDirectoryPublication must not dispatch.
+  {
+    const auto opensBefore = goodPeer.opens.load();
+    coworkerd::MemberDirectoryView dir2 = dir;
+    dir2.members["node-good"] = {"node-good", goodAddr, "2"};
+    directory.publish(dir2);
+    timer.afterDelay(30 * kj::MILLISECONDS).wait(io.waitScope);
+    kj::HttpHeaders h(*headerTable);
+    h.setPtr(kj::HttpHeaderId::HOST, "example.test");
+    auto resp = client->request(kj::HttpMethod::GET, "/stale-epoch-same-addr", h).response.wait(io.waitScope);
+    KJ_REQUIRE(resp.statusCode == 503);
+    KJ_REQUIRE(resp.body->readAllText(4096).wait(io.waitScope) == "STALE_MEMBER");
+    KJ_REQUIRE(goodPeer.opens.load() == opensBefore,
+        "stale epoch at same IP:port must not send openInvocation to replacement");
+  }
+
   // Wait briefly for background responseDone RPC to reach CONTROL.
   timer.afterDelay(50 * kj::MILLISECONDS).wait(io.waitScope);
   KJ_REQUIRE(doneCount.load() >= 1, "responseDone must be delivered to CONTROL policy");
   std::cout << "[pass] ingress-peer-forward" << std::endl;
+}
+
+// ============================================================================
+// (g) Receiver & sender lease lifecycle and JS RPC session passthrough:
+//     - Gone caller lease before openGranted() -> LEASE_EXPIRED, zero Worker open
+//     - Complete HTTP response while waitUntil stays open -> receiver mirrors
+//       clean drain (NOT abandoned!), admission slot returns immediately
+//     - Client disconnects mid-upload -> sender abandons exported callerLease,
+//       receiver sees lease end promptly
+//     - JS RPC session through LoopPeerExecutionDispatcher passes `session`
+//       through unchanged and releases admission when the first top-level call
+//       settles (both on success with a live child stub and on failure)
+// ============================================================================
+struct MockKernelState {
+  capnp::HttpOverCapnpFactory* factory = nullptr;
+  const kj::HttpHeaderTable* headers = nullptr;
+  std::shared_ptr<coworkerd::native::BulkTransport> bulk;
+  std::atomic<uint64_t> opens{0};
+  std::atomic<bool> failNextJsFirstCall{false};
+  std::atomic<bool> uploadStarted{false};
+  std::atomic<bool> uploadBodyCanceled{false};
+  // Captured from the latest open():
+  std::mutex mutex;
+  std::string lastOpenedInvId;
+  std::set<std::string> endedInvIds;
+  std::atomic<uint64_t> jsBindChecks{0};
+  // Session fulfiller for JS RPC session lifetime verification (resolved externally):
+  kj::Own<kj::CrossThreadPromiseFulfiller<void>> crossResolveJsSession;
+
+  std::string latestInvId() {
+    std::lock_guard lock(mutex);
+    return lastOpenedInvId;
+  }
+  bool isEnded(const std::string& id) {
+    std::lock_guard lock(mutex);
+    return endedInvIds.contains(id);
+  }
+};
+
+class MockJsChildStub final: public rpc::JsRpcTarget::Server {
+public:
+  kj::Promise<void> call(CallContext) override { return kj::READY_NOW; }
+};
+
+class MockJsTopLevel final: public rpc::JsRpcTarget::Server {
+public:
+  MockJsTopLevel(MockKernelState& state, bool shouldFail): state(state), shouldFail(shouldFail) {}
+  kj::Promise<void> call(CallContext context) override {
+    auto params = context.getParams();
+    KJ_REQUIRE(params.which() == rpc::JsRpcTarget::CallParams::METHOD_NAME &&
+        std::string_view(params.getMethodName().cStr()) == "coworkerd-bind",
+        "receiver loop must rewrite top-level JS RPC bind method");
+    KJ_REQUIRE(params.getOperation().isGetProperty(),
+        "receiver loop must rewrite top-level JS RPC bind operation to getProperty");
+    ++state.jsBindChecks;
+    if (shouldFail) {
+      return KJ_EXCEPTION(FAILED, "synthetic first JS RPC call failure");
+    }
+    context.getResults().setCallPipeline(kj::heap<MockJsChildStub>());
+    return kj::READY_NOW;
+  }
+private:
+  MockKernelState& state;
+  bool shouldFail;
+};
+
+class MockKernelHttp final: public kj::HttpService {
+public:
+  explicit MockKernelHttp(MockKernelState& state): state(state) {}
+  kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders&,
+      kj::AsyncInputStream& body, Response& response) override {
+    if (std::string_view(url.cStr()).find("/upload-drop") != std::string_view::npos) {
+      state.uploadStarted = true;
+      bool finished = false;
+      KJ_DEFER(if (!finished) state.uploadBodyCanceled = true);
+      co_await body.readAllText(1 << 20);
+      kj::HttpHeaders out(*state.headers);
+      auto stream = response.send(200, "OK", out, 2);
+      co_await stream->write(kj::StringPtr("ok").asBytes());
+      finished = true;
+      co_return;
+    }
+    (void)method;
+    kj::HttpHeaders out(*state.headers);
+    out.setPtr(kj::HttpHeaderId::CONTENT_TYPE, "text/plain");
+    auto stream = response.send(200, "OK", out, 9);
+    co_await stream->write(kj::StringPtr("waituntil").asBytes());
+  }
+private:
+  MockKernelState& state;
+};
+
+class MockKernelDispatcher final: public rpc::EventDispatcher::Server {
+public:
+  MockKernelDispatcher(MockKernelState& state, std::shared_ptr<coworkerd::native::BulkTransport> bulk)
+      : state(state), bulk(std::move(bulk)) {}
+  kj::Promise<void> getHttpService(GetHttpServiceContext context) override {
+    context.getResults().setHttp(kj::heap<coworkerd::native::HttpBridge>(
+        state.factory->kjToCapnp(kj::heap<MockKernelHttp>(state)),
+        bulk, coworkerd::native::HttpSide::EXECUTOR));
+    return kj::READY_NOW;
+  }
+  kj::Promise<void> jsRpcSession(JsRpcSessionContext context) override {
+    auto results = context.initResults(capnp::MessageSize{4, 2});
+    results.setTopLevel(kj::heap<MockJsTopLevel>(state, state.failNextJsFirstCall.load()));
+    auto pair = kj::newPromiseAndCrossThreadFulfiller<void>();
+    {
+      std::lock_guard lock(state.mutex);
+      state.crossResolveJsSession = kj::mv(pair.fulfiller);
+    }
+    // Unresolved session capability that resolves to null ONLY when fulfilled.
+    results.setSession(pair.promise.then([]() -> rpc::JsRpcSession::Client { return nullptr; }));
+    return kj::READY_NOW;
+  }
+private:
+  MockKernelState& state;
+  std::shared_ptr<coworkerd::native::BulkTransport> bulk;
+};
+
+class MockKernelSession final: public rpc::NativeExecutionSession::Server {
+public:
+  MockKernelSession(MockKernelState& state, coworkerd::NativeExecutionEndpoint endpoint,
+      std::shared_ptr<coworkerd::native::BulkTransport> bulk, kj::TaskSet& tasks)
+      : state(state), endpoint(std::move(endpoint)), bulk(std::move(bulk)), tasks(tasks) {}
+  kj::Promise<void> open(OpenContext context) override {
+    const auto params = context.getParams();
+    const std::string invId = params.getAttempt().getInvocationId().cStr();
+    {
+      std::lock_guard lock(state.mutex);
+      state.lastOpenedInvId = invId;
+    }
+    ++state.opens;
+    if (params.hasLease()) {
+      auto lease = params.getLease();
+      tasks.add(lease.whenEndedRequest().send().then([this, invId](auto&&) {
+        std::lock_guard lock(state.mutex);
+        state.endedInvIds.insert(invId);
+      }).catch_([this, invId](kj::Exception&&) {
+        std::lock_guard lock(state.mutex);
+        state.endedInvIds.insert(invId);
+      }).attach(kj::mv(lease)));
+    }
+    auto result = context.getResults().initResult();
+    result.setAttempt(params.getAttempt());
+    auto prepared = result.initPrepared();
+    rpc::EventDispatcher::Client dispatcher = kj::heap<MockKernelDispatcher>(state, bulk);
+    if (bulk) {
+      dispatcher = capnp::membrane(kj::mv(dispatcher),
+          kj::refcounted<coworkerd::native::ValueMembrane>(bulk));
+    }
+    prepared.setDispatcher(kj::mv(dispatcher));
+    prepared.setBudgetAccepted(true);
+    return kj::READY_NOW;
+  }
+  kj::Promise<void> observeDrain(ObserveDrainContext) override { return kj::NEVER_DONE; }
+private:
+  MockKernelState& state;
+  coworkerd::NativeExecutionEndpoint endpoint;
+  std::shared_ptr<coworkerd::native::BulkTransport> bulk;
+  kj::TaskSet& tasks;
+};
+
+kj::Promise<void> serveMockKernel(kj::ConnectionReceiver& listener, MockKernelState& state, kj::TaskSet& tasks) {
+  for (;;) {
+    auto stream = co_await listener.accept();
+    auto handle = [](kj::Own<kj::AsyncIoStream> stream, MockKernelState& state, kj::TaskSet& tasks)
+        -> kj::Promise<void> {
+      kj::byte ch = 0;
+      co_await stream->read(kj::arrayPtr(&ch, 1));
+      KJ_REQUIRE(ch == 'S');
+      std::string body;
+      do {
+        co_await stream->read(kj::arrayPtr(&ch, 1));
+        KJ_REQUIRE(body.size() < 4096);
+        if (ch != '\n') body.push_back(ch);
+      } while (ch != '\n');
+      capnp::MallocMessageBuilder message;
+      auto offer = message.initRoot<rpc::NativeExecutionRegistration>();
+      capnp::JsonCodec().decode(kj::arrayPtr(body.data(), body.size()), offer);
+      auto endpoint = coworkerd::NativeExecutionEndpoint::read(offer.getEndpoint());
+      endpoint.executionOwner = 3;
+      endpoint.executionIncarnation = 4;
+      endpoint.sessionIncarnation = 5;
+      capnp::MallocMessageBuilder reply;
+      endpoint.write(reply.initRoot<rpc::NativeExecutionEndpoint>());
+      const kj::byte accepted = 'A';
+      co_await stream->write(kj::arrayPtr(&accepted, 1));
+      co_await capnp::writeMessage(*stream, reply);
+      auto bulk = std::make_shared<coworkerd::native::BulkTransport>(stream->getFd(),
+          [](size_t bytes, bool) -> kj::Own<void> { return kj::heap<size_t>(bytes); });
+      coworkerd::CoarseTwoPartyServer server(
+          rpc::NativeExecutionSession::Client(kj::heap<MockKernelSession>(state, endpoint, bulk, tasks)));
+      co_await server.accept(*stream);
+    };
+    tasks.add(handle(kj::mv(stream), state, tasks).catch_([](kj::Exception&&) {}));
+  }
+}
+
+void testLeaseAndJsRpc() {
+  auto io = kj::setupAsyncIo();
+  auto& timer = io.provider->getTimer();
+  capnp::ByteStreamFactory bytes;
+  kj::HttpHeaderTable::Builder builder;
+  capnp::HttpOverCapnpFactory factory(bytes, builder, capnp::HttpOverCapnpFactory::LEVEL_2);
+  auto headerTable = builder.build();
+
+  // Start mock native kernel on a Unix domain socket.
+  const fs::path sockPath = fs::temp_directory_path() /
+      ("cow-peer-kernel-" + std::to_string(getpid()) + "-" +
+       std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".sock");
+  ::unlink(sockPath.c_str());
+  KJ_DEFER(::unlink(sockPath.c_str()));
+
+  MockKernelState kernelState;
+  kernelState.factory = &factory;
+  kernelState.headers = headerTable.get();
+  class KernelErrors final: public kj::TaskSet::ErrorHandler { void taskFailed(kj::Exception&&) override {} } kernelErrors;
+  kj::TaskSet kernelTasks(kernelErrors);
+  auto kernelListener = io.provider->getNetwork().parseAddress(("unix:" + sockPath.string()).c_str())
+                            .wait(io.waitScope)->listen();
+  auto servingKernel = serveMockKernel(*kernelListener, kernelState, kernelTasks).eagerlyEvaluate(nullptr);
+
+  // Build receiver ForwardingLoops wired to a PeerControl that issues real ExecutionGrants
+  // targeting the mock kernel!
+  coworkerd::PeerAuth openAuth({}, "node-b", timer);
+  coworkerd::IngressRoutingPublication routing;
+  routing.publish(coworkerd::IngressRoutingView(coworkerd::DeploymentState::fromInput({}, 1, 1), nullptr));
+  coworkerd::MemberDirectoryPublication directory;
+  auto sockets = std::make_shared<coworkerd::InvocationSocketBudget>(1024, 32);
+  auto memory = std::make_shared<coworkerd::NativeExecutionByteBudget>(64u << 20);
+  auto inboundBudget = std::make_shared<coworkerd::PeerInboundSessionBudget>(4);
+  auto purposeRouter = std::make_shared<coworkerd::PeerPurposeRouter>();
+  auto peerMailbox = std::make_shared<coworkerd::PeerInvocationMailbox>();
+  auto incarnation = std::make_shared<coworkerd::ExecutionIncarnationPublication>();
+  incarnation->publish("epoch");
+  auto destination = std::make_shared<coworkerd::ExecutionDestination>(
+      "ordinary", 9, "unix:" + sockPath.string());
+  coworkerd::NativeStartReports nativeStarts(memory);
+  coworkerd::ExecutionBudgetReturns budgetReturns(memory);
+
+  struct ControlObs {
+    std::atomic<uint64_t> finishHttpCalls{0};
+    std::atomic<uint64_t> cancelBeforeOpenCalls{0};
+    std::atomic<uint64_t> drainCalls{0};
+    std::atomic<uint64_t> abandonedDrainCalls{0};
+    std::atomic<uint64_t> endCalls{0};
+    std::atomic<uint64_t> sequence{0};
+    std::atomic<bool> gatePrepare{false};
+    kj::Maybe<kj::Own<kj::PromiseFulfiller<void>>> releasePrepare;
+    kj::Maybe<kj::Own<kj::PromiseFulfiller<void>>> prepareEntered;
+  } obs;
+
+  class MockPeerExecControl final: public rpc::PeerExecutionControl::Server {
+  public:
+    explicit MockPeerExecControl(ControlObs& obs): obs(obs) {}
+    kj::Promise<void> watchExit(WatchExitContext) override { return kj::NEVER_DONE; }
+    kj::Promise<void> openFailure(OpenFailureContext context) override {
+      auto rej = context.getResults().initRejection();
+      rej.setCode("RESULT_UNCERTAIN");
+      rej.setReason(context.getParams().getDetail());
+      rej.setStatus(503);
+      return kj::READY_NOW;
+    }
+    kj::Promise<void> runtimeFailure(RuntimeFailureContext) override { return kj::READY_NOW; }
+    kj::Promise<void> callerLeaseDrain(CallerLeaseDrainContext context) override {
+      ++obs.drainCalls;
+      if (context.getParams().getAbandoned()) ++obs.abandonedDrainCalls;
+      return kj::READY_NOW;
+    }
+    kj::Promise<void> callerLeaseEnd(CallerLeaseEndContext) override {
+      ++obs.endCalls;
+      return kj::READY_NOW;
+    }
+    kj::Promise<void> finishHttp(FinishHttpContext) override {
+      ++obs.finishHttpCalls;
+      return kj::READY_NOW;
+    }
+    kj::Promise<void> cancelBeforeOpen(CancelBeforeOpenContext context) override {
+      ++obs.cancelBeforeOpenCalls;
+      auto rej = context.getResults().initRejection();
+      rej.setCode("LEASE_EXPIRED");
+      rej.setReason("the direct caller is gone");
+      rej.setStatus(410);
+      rej.setNotExecuted(true);
+      return kj::READY_NOW;
+    }
+  private:
+    ControlObs& obs;
+  };
+
+  class GrantPeerControl final: public rpc::PeerControl::Server {
+  public:
+    GrantPeerControl(coworkerd::PeerAuth& auth, capnp::HttpOverCapnpFactory& factory,
+        const kj::HttpHeaderTable& table, std::shared_ptr<coworkerd::PeerInvocationMailbox> mailbox,
+        std::shared_ptr<const coworkerd::ExecutionDestination> dest,
+        std::shared_ptr<const coworkerd::ExecutionIncarnationPublication> inc,
+        std::shared_ptr<coworkerd::NativeExecutionByteBudget> memory,
+        coworkerd::NativeStartReports& starts,
+        coworkerd::ExecutionBudgetReturns& budgets,
+        ControlObs& obs)
+        : auth(auth), factory(factory), table(table), mailbox(std::move(mailbox)),
+          dest(std::move(dest)), inc(std::move(inc)), memory(std::move(memory)),
+          starts(starts), budgets(budgets), obs(obs) {}
+
+    kj::Promise<void> signConnect(SignConnectContext context) override {
+      auto results = context.getResults();
+      results.setSigningGeneration(auth.signingGeneration());
+      return kj::READY_NOW;
+    }
+    kj::Promise<void> verifyConnectResponse(VerifyConnectResponseContext context) override {
+      context.getResults().setCapabilities(0);
+      return kj::READY_NOW;
+    }
+    kj::Promise<void> authorizeConnect(AuthorizeConnectContext context) override {
+      auto results = context.getResults();
+      results.setStatus(200);
+      results.setAuthenticated(false);
+      results.setCapabilities(0);
+      auto out = results.initResponseHeaders(2);
+      out[0].setName("X-Coworkerd-Tail-Owner"); out[0].setValue("1");
+      out[1].setName("X-Coworkerd-Peer-Protocol"); out[1].setValue("2");
+      return kj::READY_NOW;
+    }
+    kj::Promise<void> managementHttp(ManagementHttpContext context) override {
+      context.getResults().setHttp(factory.kjToCapnp(kj::heap<MinimalIngressOwner>(table)));
+      return kj::READY_NOW;
+    }
+    kj::Promise<void> legacyPeer(LegacyPeerContext) override { KJ_UNIMPLEMENTED("unused"); }
+    kj::Promise<void> preparePeerInvocation(PreparePeerInvocationContext context) override {
+      auto req = mailbox->take(context.getParams().getTicket());
+      KJ_REQUIRE(req != nullptr);
+      if (obs.gatePrepare.exchange(false)) {
+        auto pair = kj::newPromiseAndFulfiller<void>();
+        obs.releasePrepare = kj::mv(pair.fulfiller);
+        KJ_IF_SOME(entered, obs.prepareEntered) {
+          entered->fulfill();
+          obs.prepareEntered = kj::none;
+        }
+        co_await kj::mv(pair.promise);
+      }
+      const auto seq = ++obs.sequence;
+      const auto invId = "inv-" + std::to_string(seq);
+      const auto descriptor = "{\"workerId\":\"t/w\",\"versionId\":\"v1\",\"definitionHash\":\"hash\","
+          "\"invocationId\":\"" + invId + "\",\"rootSelection\":{},\"rootPlan\":{\"versionFingerprint\":\"rev\"},"
+          "\"lease\":{\"expiresAtMonotonicMs\":" + std::to_string(coworkerd::monotonicTimeMs() + 30000) + "}}";
+      coworkerd::ExecutionGrant grant(invId, seq, 1, "ordinary", 9, "hash", descriptor, false);
+      grant.destination = dest;
+      grant.nodeIncarnation = inc;
+      auto sender = starts.reserve(seq, 1, 9);
+      auto budget = budgets.reserve(grant.invocationId, seq, 1, 9);
+      KJ_REQUIRE(sender.has_value() && budget.has_value());
+      grant.clientState = coworkerd::ExecutionClientState::reserve(memory, sender->identity());
+      KJ_REQUIRE(grant.clientState != nullptr);
+      grant.nativeStart = std::move(*sender);
+      grant.budgetReturn = std::move(*budget);
+      KJ_REQUIRE(req->grantReturn.publish(std::move(grant)) == coworkerd::ExecutionGrantHandoff::Published::ACCEPTED);
+      auto results = context.getResults();
+      results.setOutcome(rpc::PeerControl::PeerPreparationOutcome::NATIVE_GRANT);
+      results.setControl(kj::heap<MockPeerExecControl>(obs));
+    }
+  private:
+    coworkerd::PeerAuth& auth;
+    capnp::HttpOverCapnpFactory& factory;
+    const kj::HttpHeaderTable& table;
+    std::shared_ptr<coworkerd::PeerInvocationMailbox> mailbox;
+    std::shared_ptr<const coworkerd::ExecutionDestination> dest;
+    std::shared_ptr<const coworkerd::ExecutionIncarnationPublication> inc;
+    std::shared_ptr<coworkerd::NativeExecutionByteBudget> memory;
+    coworkerd::NativeStartReports& starts;
+    coworkerd::ExecutionBudgetReturns& budgets;
+    ControlObs& obs;
+  };
+
+  MinimalIngressOwner recvIngressOwner(*headerTable);
+  coworkerd::ForwardingPeerConfig recvPeerCfg;
+  recvPeerCfg.peerListenAddress = "127.0.0.1:0";
+  recvPeerCfg.memberDirectory = &directory;
+  recvPeerCfg.peerAuth = &openAuth;
+  recvPeerCfg.inboundBudget = inboundBudget;
+  recvPeerCfg.purposeRouter = purposeRouter;
+  recvPeerCfg.peerInvocationMailbox = peerMailbox;
+  recvPeerCfg.advertisedCapabilities = 0;
+  recvPeerCfg.createPeerControl = [&]() {
+    return rpc::PeerControl::Client(kj::heap<GrantPeerControl>(
+        openAuth, factory, *headerTable, peerMailbox, destination, incarnation, memory, nativeStarts, budgetReturns, obs));
+  };
+  coworkerd::ForwardingLoops receiver(*io.lowLevelProvider, recvIngressOwner, factory, routing,
+      "127.0.0.1:0", 2, coworkerd::ServerConfig::TcpKeepalive{}, sockets, memory, std::move(recvPeerCfg));
+  const auto recvPeerAddr = "127.0.0.1:" + std::to_string(receiver.peerPort());
+
+  coworkerd::MemberDirectoryView dir;
+  dir.members["node-b"] = {"node-b", recvPeerAddr, "1"};
+  directory.publish(dir);
+
+  // ---- Test 2 (Item #2): Caller lease ends while preparePeerInvocation is suspended ----
+  // Receiver must check loopLease BEFORE calling openGranted(), refuse LEASE_EXPIRED (410),
+  // invoke cancelBeforeOpen, and NEVER open the Worker!
+  {
+    coworkerd::DirectPeerAuthClient directAuth(openAuth, *headerTable);
+    coworkerd::PeerSessionPool directPool(io.provider->getNetwork(), timer, *headerTable, directory,
+        directAuth, sockets, coworkerd::PEER_PURPOSE_CALLS, 0);
+    auto sess = directPool.getSession("node-b", recvPeerAddr, recvPeerAddr + "#1", 3000).wait(io.waitScope);
+
+    class ManualCallerLease final: public rpc::CallerLease::Server {
+    public:
+      kj::Promise<void> waitForDrain(WaitForDrainContext context) override {
+        drainSeen = true;
+        if (!ended) {
+          auto pair = kj::newPromiseAndFulfiller<void>();
+          drainFulfiller = kj::mv(pair.fulfiller);
+          co_await kj::mv(pair.promise);
+        }
+        context.getResults().setRemainingMs(0);
+        context.getResults().setAbandoned(true);
+      }
+      kj::Promise<void> waitForEnd(WaitForEndContext) override {
+        endSeen = true;
+        if (!ended) {
+          auto pair = kj::newPromiseAndFulfiller<void>();
+          endFulfiller = kj::mv(pair.fulfiller);
+          co_await kj::mv(pair.promise);
+        }
+      }
+      void endNow() {
+        ended = true;
+        KJ_IF_SOME(f, drainFulfiller) { f->fulfill(); drainFulfiller = kj::none; }
+        KJ_IF_SOME(f, endFulfiller) { f->fulfill(); endFulfiller = kj::none; }
+      }
+      bool ended = false;
+      bool drainSeen = false;
+      bool endSeen = false;
+      kj::Maybe<kj::Own<kj::PromiseFulfiller<void>>> drainFulfiller;
+      kj::Maybe<kj::Own<kj::PromiseFulfiller<void>>> endFulfiller;
+    };
+    auto manualLease = kj::heap<ManualCallerLease>();
+    auto* manualLeasePtr = manualLease.get();
+
+    auto entered = kj::newPromiseAndFulfiller<void>();
+    obs.prepareEntered = kj::mv(entered.fulfiller);
+    obs.gatePrepare = true;
+
+    auto req = sess->client().openInvocationRequest();
+    auto inv = req.initInvocation();
+    inv.setWorkerId("t/w"); inv.setVersionId("v1");
+    inv.setContentHash(KEY1_SECRET.c_str()); inv.setDefinitionHash(KEY1_SECRET.c_str());
+    inv.setTreeId("tree-gone"); inv.setOriginServerId("node-a");
+    inv.setIngressRoot(true); inv.setIngressServerId("node-a"); inv.setAlreadyPlaced(true);
+    inv.setRemainingMs(5000);
+    inv.setCallerLease(kj::mv(manualLease));
+    auto pin = inv.initVersionPins(1)[0];
+    pin.setWorkerId("t/w"); pin.setVersionId("v1");
+    pin.setContentHash(KEY1_SECRET.c_str()); pin.setDefinitionHash(KEY1_SECRET.c_str());
+    auto pendingOpen = req.send();
+
+    // Wait until preparePeerInvocation is suspended on CONTROL, then end the caller lease!
+    timer.timeoutAfter(3 * kj::SECONDS, kj::mv(entered.promise)).wait(io.waitScope);
+    manualLeasePtr->endNow();
+    // Wait until the receiver loop's watchLoopCallerLease RPCs have arrived and been answered.
+    for (int i = 0; i < 60 && (!manualLeasePtr->drainSeen || !manualLeasePtr->endSeen); ++i) {
+      timer.afterDelay(5 * kj::MILLISECONDS).wait(io.waitScope);
+    }
+    timer.afterDelay(30 * kj::MILLISECONDS).wait(io.waitScope);
+    KJ_IF_SOME(rel, obs.releasePrepare) { rel->fulfill(); obs.releasePrepare = kj::none; }
+
+    auto openRes = timer.timeoutAfter(3 * kj::SECONDS, kj::mv(pendingOpen)).wait(io.waitScope);
+    KJ_REQUIRE(openRes.getResult().isRejected(), "gone caller must be rejected before openGranted()");
+    auto rej = openRes.getResult().getRejected();
+    KJ_REQUIRE(std::string(rej.getCode().cStr()) == "LEASE_EXPIRED",
+        rej.getCode().cStr(), rej.getReason().cStr());
+    KJ_REQUIRE(rej.getStatus() == 410);
+    KJ_REQUIRE(obs.cancelBeforeOpenCalls.load() == 1, "cancelBeforeOpen must settle the unsubmitted grant");
+    KJ_REQUIRE(kernelState.opens.load() == 0, "Worker must NEVER start for a gone caller");
+  }
+
+  // ---- Test 5 (Item #5): JS RPC session passthrough + first-call admission release ----
+  {
+    coworkerd::DirectPeerAuthClient directAuth(openAuth, *headerTable);
+    coworkerd::PeerSessionPool directPool(io.provider->getNetwork(), timer, *headerTable, directory,
+        directAuth, sockets, coworkerd::PEER_PURPOSE_CALLS, 0);
+    auto sess = directPool.getSession("node-b", recvPeerAddr, recvPeerAddr + "#1", 3000).wait(io.waitScope);
+
+    auto openJs = [&](bool failFirstCall) {
+      kernelState.failNextJsFirstCall = failFirstCall;
+      const auto finishBefore = obs.finishHttpCalls.load();
+      auto req = sess->client().openInvocationRequest();
+      auto inv = req.initInvocation();
+      inv.setWorkerId("t/rpc"); inv.setVersionId("v1");
+      inv.setContentHash(KEY1_SECRET.c_str()); inv.setDefinitionHash(KEY1_SECRET.c_str());
+      inv.setTreeId("tree-rpc"); inv.setOriginServerId("node-a");
+      inv.setIngressRoot(true); inv.setIngressServerId("node-a"); inv.setAlreadyPlaced(true);
+      inv.setRemainingMs(5000);
+      class KeepLease final: public rpc::CallerLease::Server {
+        kj::Promise<void> waitForDrain(WaitForDrainContext) override { return kj::NEVER_DONE; }
+        kj::Promise<void> waitForEnd(WaitForEndContext) override { return kj::NEVER_DONE; }
+      };
+      inv.setCallerLease(kj::heap<KeepLease>());
+      auto pin = inv.initVersionPins(1)[0];
+      pin.setWorkerId("t/rpc"); pin.setVersionId("v1");
+      pin.setContentHash(KEY1_SECRET.c_str()); pin.setDefinitionHash(KEY1_SECRET.c_str());
+      auto opened = req.send().wait(io.waitScope);
+      KJ_REQUIRE(opened.getResult().isAccepted(),
+          opened.getResult().isRejected() ? opened.getResult().getRejected().getReason().cStr() : "not accepted");
+      auto js = opened.getResult().getAccepted().jsRpcSessionRequest().send().wait(io.waitScope);
+      auto sessionCap = js.getSession();
+      auto top = js.getTopLevel();
+
+      // 1. Verify `session` capability is NOT resolved yet (passed through unchanged!).
+      bool resolvedEarly = false;
+      auto sessionResolved = sessionCap.whenResolved().then([&]() { resolvedEarly = true; }).eagerlyEvaluate(nullptr);
+      timer.afterDelay(30 * kj::MILLISECONDS).wait(io.waitScope);
+      KJ_REQUIRE(!resolvedEarly, "JS RPC session capability must remain unresolved until runtime resolves it");
+
+      // 2. Make the first call on topLevel; admission MUST return when it settles
+      //    (both on success while child stub stays alive, and on failure)!
+      auto callReq = top.callRequest();
+      callReq.setMethodName("bind");
+      capnp::Capability::Client heldChildStub = nullptr;
+      if (failFirstCall) {
+        auto err = kj::runCatchingExceptions([&] { callReq.send().wait(io.waitScope); });
+        KJ_REQUIRE(err != kj::none, "expected synthetic first-call failure");
+      } else {
+        auto callRes = callReq.send().wait(io.waitScope);
+        heldChildStub = callRes.getCallPipeline();
+      }
+      for (int i = 0; i < 40 && obs.finishHttpCalls.load() == finishBefore; ++i) {
+        timer.afterDelay(10 * kj::MILLISECONDS).wait(io.waitScope);
+      }
+      KJ_REQUIRE(obs.finishHttpCalls.load() == finishBefore + 1,
+          "JS RPC admission must release as soon as first top-level call settles (even with live child stub)");
+
+      // 3. Session stays unresolved until the mock runtime resolves it to null!
+      KJ_REQUIRE(!resolvedEarly, "JS RPC session must still be open before runtime resolves it");
+      {
+        std::lock_guard lock(kernelState.mutex);
+        kernelState.crossResolveJsSession->fulfill();
+      }
+      timer.timeoutAfter(2 * kj::SECONDS, kj::mv(sessionResolved)).wait(io.waitScope);
+      KJ_REQUIRE(resolvedEarly, "JS RPC session must resolve once runtime resolves it");
+      heldChildStub = nullptr;
+    };
+
+    openJs(/*failFirstCall=*/false);
+    openJs(/*failFirstCall=*/true);
+    KJ_REQUIRE(kernelState.jsBindChecks.load() == 2,
+        "receiver loop must rewrite both JS RPC top-level calls to coworkerd-bind getProperty");
+  }
+
+  // ---- Test 4a & 4b (Item #4): Full 2-loop sender -> receiver HTTP lease lifecycle ----
+  {
+    class LeaseDummyPolicy final: public coworkerd::IngressExecutionPolicy {
+    public:
+      kj::Promise<void> watchExit() override { return kj::NEVER_DONE; }
+      kj::Promise<coworkerd::IngressFailureResolution> failure(coworkerd::IngressExecutionFailure) override {
+        co_return coworkerd::IngressFailureResolution{};
+      }
+      void responseDone(int64_t, uint64_t) override {}
+      void lateFailure(coworkerd::IngressExecutionFailure, uint64_t) override {}
+    };
+
+    class SenderOwner final: public coworkerd::SelectedIngressOwner {
+    public:
+      explicit SenderOwner(std::string targetAddr): targetAddr(std::move(targetAddr)) {}
+      bool usesNativeIngressPreparation() const override { return true; }
+      void observeForwardingRefusals(uint64_t) override {}
+      kj::Promise<std::optional<coworkerd::PreparedIngressResult>> prepareSelectedWithTransport(
+          std::shared_ptr<const coworkerd::SelectedIngressRequest>,
+          coworkerd::IngressAttemptOpener& opener) override {
+        coworkerd::RemotePeerAttempt a;
+        a.targetServerId = "node-b";
+        a.targetAddress = targetAddr;
+        a.destinationEpoch = "1";
+        a.memberIdentity = targetAddr + "#1";
+        a.peerTimeoutMs = 3000;
+        a.workerId = "t/w";
+        a.versionId = "v1";
+        a.contentHash = KEY1_SECRET;
+        a.definitionHash = KEY1_SECRET;
+        a.treeId = "tree-lease";
+        a.expiresAtMonotonicMs = coworkerd::monotonicTimeMs() + 10000;
+        a.originServerId = "node-a";
+        a.ingressRoot = true;
+        a.ingressServerId = "node-a";
+        auto pins = std::make_shared<coworkerd::VersionPins>();
+        pins->emplace("t/w", coworkerd::VersionPin{"t/w", "v1", KEY1_SECRET, KEY1_SECRET});
+        a.pins = std::move(pins);
+        auto res = co_await opener.openPeer(std::move(a), kj::heap<LeaseDummyPolicy>());
+        KJ_REQUIRE(res.outcome == coworkerd::RemotePeerAttemptResult::Outcome::ACCEPTED);
+        co_return coworkerd::PreparedIngressResult(coworkerd::PreparedIngressOpened{});
+      }
+      kj::Promise<void> request(kj::HttpMethod, kj::StringPtr, const kj::HttpHeaders&,
+          kj::AsyncInputStream&, Response&) override { KJ_UNIMPLEMENTED("unused"); }
+      kj::Promise<void> requestSelected(std::shared_ptr<const coworkerd::SelectedIngressRequest>,
+          kj::HttpMethod, kj::StringPtr, const kj::HttpHeaders&, kj::AsyncInputStream&, Response&) override {
+        KJ_UNIMPLEMENTED("unused");
+      }
+    private:
+      std::string targetAddr;
+    };
+
+    SenderOwner senderOwner(recvPeerAddr);
+    auto senderPeerMailbox = std::make_shared<coworkerd::PeerInvocationMailbox>();
+    auto senderInbound = std::make_shared<coworkerd::PeerInboundSessionBudget>(4);
+    auto senderRouter = std::make_shared<coworkerd::PeerPurposeRouter>();
+    auto senderLegacyHooks = std::make_shared<MockPeerServer::Hooks>();
+    coworkerd::ForwardingPeerConfig senderCfg;
+    senderCfg.peerListenAddress = "127.0.0.1:0";
+    senderCfg.memberDirectory = &directory;
+    senderCfg.peerAuth = &openAuth;
+    senderCfg.inboundBudget = senderInbound;
+    senderCfg.purposeRouter = senderRouter;
+    senderCfg.peerInvocationMailbox = senderPeerMailbox;
+    senderCfg.advertisedCapabilities = 0;
+    senderCfg.createPeerControl = [&]() {
+      return rpc::PeerControl::Client(kj::heap<TestPeerControl>(
+          openAuth, factory, *headerTable, senderLegacyHooks, senderPeerMailbox));
+    };
+    coworkerd::ForwardingLoops sender(*io.lowLevelProvider, senderOwner, factory, routing,
+        "127.0.0.1:0", 2, coworkerd::ServerConfig::TcpKeepalive{}, sockets, memory, std::move(senderCfg));
+    const auto senderIngressAddr = "127.0.0.1:" + std::to_string(sender.port());
+    auto netAddr = io.provider->getNetwork().parseAddress(senderIngressAddr.c_str()).wait(io.waitScope);
+
+    // Let prior Test 5 leases finish closing after directPool teardown so
+    // obs counters are completely quiet before measuring Test 4a & 4b.
+    for (int i = 0; i < 40 && obs.endCalls.load() < 2; ++i) {
+      timer.afterDelay(10 * kj::MILLISECONDS).wait(io.waitScope);
+    }
+
+    // 4a: Complete HTTP response while waitUntil stays open -> receiver mirrors
+    //     clean drain (NOT abandoned!), admission slot returns immediately.
+    {
+      const auto finishBefore = obs.finishHttpCalls.load();
+      const auto drainBefore = obs.drainCalls.load();
+      const auto abandonedBefore = obs.abandonedDrainCalls.load();
+      const auto endBefore = obs.endCalls.load();
+      auto client = kj::newHttpClient(timer, *headerTable, *netAddr);
+      kj::HttpHeaders h(*headerTable);
+      h.setPtr(kj::HttpHeaderId::HOST, "example.test");
+      auto resp = client->request(kj::HttpMethod::GET, "/waituntil", h).response.wait(io.waitScope);
+      KJ_REQUIRE(resp.statusCode == 200);
+      KJ_REQUIRE(resp.body->readAllText(4096).wait(io.waitScope) == "waituntil");
+      const auto inv4 = kernelState.latestInvId();
+
+      for (int i = 0; i < 40 && (obs.finishHttpCalls.load() == finishBefore ||
+                                 obs.drainCalls.load() == drainBefore); ++i) {
+        timer.afterDelay(10 * kj::MILLISECONDS).wait(io.waitScope);
+      }
+      timer.afterDelay(30 * kj::MILLISECONDS).wait(io.waitScope);
+      KJ_REQUIRE(obs.finishHttpCalls.load() == finishBefore + 1, "HTTP admission must return on completion");
+      KJ_REQUIRE(obs.drainCalls.load() == drainBefore + 1,
+          "receiver must receive caller drain notice after complete response");
+      KJ_REQUIRE(obs.abandonedDrainCalls.load() == abandonedBefore,
+          "complete response must NOT mark receiver lease abandoned while waitUntil runs");
+      KJ_REQUIRE(obs.endCalls.load() == endBefore && !kernelState.isEnded(inv4),
+          "complete response must keep receiver lease draining (not ended) during waitUntil");
+    }
+
+    // 4b: Client disconnects in the middle of an upload -> sender abandons exported
+    //     CallerLease and receiver observes abandoned drain + upload cancellation!
+    {
+      kernelState.uploadStarted = false;
+      kernelState.uploadBodyCanceled = false;
+      const auto finishBefore = obs.finishHttpCalls.load();
+      const auto abandonedBefore = obs.abandonedDrainCalls.load();
+
+      auto rawConn = netAddr->connect().wait(io.waitScope);
+      const std::string partialPost =
+          "POST /upload-drop HTTP/1.1\r\n"
+          "Host: example.test\r\n"
+          "Content-Length: 65536\r\n"
+          "\r\n"
+          "partial-chunk";
+      rawConn->write(kj::arrayPtr(partialPost.data(), partialPost.size()).asBytes()).wait(io.waitScope);
+      for (int i = 0; i < 60 && !kernelState.uploadStarted.load(); ++i) {
+        timer.afterDelay(10 * kj::MILLISECONDS).wait(io.waitScope);
+      }
+      KJ_REQUIRE(kernelState.uploadStarted.load(), "upload must reach receiver Worker before client disconnects");
+
+      // Abruptly disconnect client mid-upload!
+      rawConn = nullptr;
+      for (int i = 0; i < 80 && (obs.abandonedDrainCalls.load() == abandonedBefore ||
+                                 obs.finishHttpCalls.load() == finishBefore ||
+                                 !kernelState.uploadBodyCanceled.load()); ++i) {
+        timer.afterDelay(10 * kj::MILLISECONDS).wait(io.waitScope);
+      }
+      KJ_REQUIRE(obs.abandonedDrainCalls.load() == abandonedBefore + 1,
+          "mid-upload client disconnect must abandon sender CallerLease and notify receiver");
+      KJ_REQUIRE(obs.finishHttpCalls.load() == finishBefore + 1,
+          "mid-upload disconnect must release receiver HTTP admission slot");
+      KJ_REQUIRE(kernelState.uploadBodyCanceled.load(),
+          "mid-upload disconnect must cancel receiver request body stream");
+    }
+  }
+
+  std::cout << "[pass] lease-and-rpc" << std::endl;
 }
 
 }  // namespace
@@ -1526,9 +2512,11 @@ int main(int argc, char** argv) {
   if (which == "all" || which == "loss-and-avoidance") testLossAndAvoidance();
   if (which == "all" || which == "purpose-and-budget") testPurposeAndBudget();
   if (which == "all" || which == "ingress-peer-forward") testIngressPeerForward();
+  if (which == "all" || which == "lease-and-rpc") testLeaseAndJsRpc();
   if (which != "all" && which != "nonce-replay" && which != "key-retirement" &&
       which != "peer-replacement" && which != "loss-and-avoidance" &&
-      which != "purpose-and-budget" && which != "ingress-peer-forward") {
+      which != "purpose-and-budget" && which != "ingress-peer-forward" &&
+      which != "lease-and-rpc") {
     KJ_FAIL_REQUIRE("unknown peer-sessions test case", which.c_str());
   }
   return 0;

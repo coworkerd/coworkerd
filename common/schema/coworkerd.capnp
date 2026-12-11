@@ -1419,6 +1419,7 @@ interface PeerExecutionControl {
   callerLeaseDrain @3 (remainingMs :Float64, abandoned :Bool) -> ();
   callerLeaseEnd @4 () -> ();
   finishHttp @5 () -> ();
+  cancelBeforeOpen @6 () -> (rejection :InvocationRejection);
 }
 
 # Node-internal only: on a private socket pair between a non-control loop and
@@ -1435,11 +1436,11 @@ interface PeerControl {
   legacyPeer @4 (authenticated :Bool, capabilities :UInt64) -> (peer :PeerServer);
   preparePeerInvocation @5 (ticket :UInt64)
       -> (outcome :PeerPreparationOutcome, rejection :InvocationRejection,
-          control :PeerExecutionControl, fallback :EventDispatcher) $Cxx.allowCancellation;
+          control :PeerExecutionControl) $Cxx.allowCancellation;
   enum PeerPreparationOutcome {
     rejected @0;
     nativeGrant @1;
-    fallback @2;
+    legacy @2;
     capacity @3;
   }
 }
