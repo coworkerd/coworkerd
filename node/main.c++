@@ -571,8 +571,8 @@ struct AdmissionSlot {
   bool durable = false;
   bool threadedSql = false;
   coworkerd::DurableLog::ObjectIdentity durableObject;
-  coworkerd::DurableLog* durableLog = nullptr;
-  coworkerd::DurableLog::ObjectHold objectHold;
+  coworkerd::DurableLogPort* durableLog = nullptr;
+  coworkerd::DurableLogPort::ObjectHold objectHold;
   struct ObjectActivity { std::string key; uint16_t hops; };
   std::optional<ObjectActivity> objectActivity;
   std::string durableDefinition;
@@ -2871,6 +2871,9 @@ public:
   bool durableReady(const std::string& objectKey) { return runtime.durableAvailable(objectKey); }
   bool usesDisposableDurableStorage() const { return serverConfig.processPool.threadedDurableTestStorage; }
   std::string durableProcessFor(const std::string& objectKey) const { return runtime.durableProcessFor(objectKey); }
+  std::string durableNotReadyReason(const DurableTarget& target) const {
+    return "the durable process of this object (" + durableProcessFor(target.key()) + ") is not ready";
+  }
   // How many Durable Object calls led to an object's requests: the most of those in flight, else its latest one's. A call
   // the object makes counts one more (DO_HOP_LIMIT beyond MAX_DURABLE_HOPS): the node's own count, whatever the tenant's
   // code sends.
@@ -2972,10 +2975,14 @@ public:
     return version;
   }
 
-  // An object event inherits the caller's tree when there is a caller lease. Events without a caller start a tree.
-  OpenEvent openDurable(std::shared_ptr<const VersionDefinition> version, const DurableTarget& target,
-      std::optional<ChildAllocation> allocation, std::shared_ptr<AdmissionSlot> slot,
-      coworkerd::DurableLog& durableLog, const coworkerd::ProcessCall* retired = nullptr) {
+  // A request to an object that needs only its place with the object to go (DurableLogPort::reserveObject).
+  struct PreparedDurable {
+    std::shared_ptr<coworkerd::ProcessCall> process;
+    coworkerd::RootDispatch root;
+    std::pair<uint64_t, uint64_t> catalog;  // of which `root` was made
+  };
+  PreparedDurable prepareDurable(const VersionDefinition& version, const DurableTarget& target, AdmissionSlot& slot,
+      const coworkerd::ProcessCall* retired = nullptr) {
     std::shared_ptr<coworkerd::ProcessCall> process;
     if (!retired) process = runtime.selectDurable(target.key());
     else if (runtime.durableProcessFor(target.key()) == retired->processId) process = runtime.selectReplacement(*retired);
@@ -2989,6 +2996,26 @@ public:
     }
     if (target.platformClass && !process->threadedDurableRole())
       throw DurableDispatchRefused{{false, 501, "NOT_SUPPORTED", "platform objects require the threaded durable role"}};
+    auto root = durableRoot(version, target, *process);
+    if (process->threadedDurableRole()) slot.durableDefinition = root.fingerprint;
+    if (!process->threadedDurableTestRole()) {
+      trackRootNamespace(target.namespaceId);
+      if (!target.isDatabase()) {
+        // One installation registers every declared class, including classes never opened here.
+        for (const auto& name : version.declaredClasses)
+          if (const auto* space = desiredState.state().durableNamespace(version.workerId, name);
+              space != nullptr && space->status == "active") trackRootNamespace(space->id);
+      }
+    }
+    return {std::move(process), std::move(root), catalogView()};
+  }
+  std::pair<uint64_t, uint64_t> catalogView() const {
+    return {desiredState.state().revision(), desiredState.state().generation()};
+  }
+
+  // What the process runs for the object, if the catalog still allows the request.
+  coworkerd::RootDispatch durableRoot(const VersionDefinition& version, const DurableTarget& target,
+      const coworkerd::ProcessCall& process) {
     // These catalog checks must not leave an open marker when no facet will be started.
     if (target.isDatabase()) {
       const auto owner = databaseNamespace(target);
@@ -3001,50 +3028,54 @@ public:
         if (!owner || platformClassFor(owner->workerId, target) != target.platformClass ||
             !durableVersion(owner->workerId, target, code, reason))
           throw DurableDispatchRefused{{false, 409, "DO_NAMESPACE_UNAVAILABLE", "the platform namespace changed"}};
-      } else if (process->threadedDurableRole()) {
+      } else if (process.threadedDurableRole()) {
         std::string code, reason;
-        const auto active = durableVersion(version->workerId, target, code, reason);
+        const auto active = durableVersion(version.workerId, target, code, reason);
         if (!active) throw DurableDispatchRefused{{false, 409, code, reason}};
-        if (coworkerd::versionPin(*active) != coworkerd::versionPin(*version))
+        if (coworkerd::versionPin(*active) != coworkerd::versionPin(version))
           throw DurableDispatchRefused{{false, 409, "VERSION_UNAVAILABLE",
               "the prepared Durable Object version was superseded"}};
       }
-      if (auto missing = secretRefusal(*version, false, true))
+      if (auto missing = secretRefusal(version, false, true))
         throw DurableDispatchRefused{{false, missing->status, missing->code, missing->reason}};
     }
-    const auto limits = namedLimits(version->workerId);
+    const auto limits = namedLimits(version.workerId);
     auto root = target.platformClass
-        ? std::optional{coworkerd::preparePlatformRootDispatch(*target.platformClass, *version,
+        ? std::optional{coworkerd::preparePlatformRootDispatch(*target.platformClass, version,
             std::min(limits.cpuMs, 30000u), limits.memoryMiB, target.namespaceId, target.objectId,
             target.dataEpoch, target.alarmAtUnixMs, target.alarmFacetId, target.isDatabase())}
-        : coworkerd::prepareRootDispatch(desiredState.state(), *version, limits.cpuMs, limits.memoryMiB,
+        : coworkerd::prepareRootDispatch(desiredState.state(), version, limits.cpuMs, limits.memoryMiB,
         target.namespaceId, target.objectId, target.dataEpoch, target.alarmAtUnixMs,
         target.alarmFacetId);
     if (!root) throw DurableDispatchRefused{{false, 409, "DO_NAMESPACE_UNAVAILABLE",
         "the Durable Object namespace is unavailable or being deleted"}};
-    if (process->threadedDurableRole()) {
-      if (!webSocketRegistry.validateSocketDefinition(target, root->fingerprint))
-        throw DurableDispatchRefused{{false, 409, "DO_SOCKET_STALE", "the socket lost its pinned definition"}};
-      slot->durableDefinition = root->fingerprint;
-    }
+    if (process.threadedDurableRole() && !webSocketRegistry.validateSocketDefinition(target, root->fingerprint))
+      throw DurableDispatchRefused{{false, 409, "DO_SOCKET_STALE", "the socket lost its pinned definition"}};
+    return std::move(*root);
+  }
+
+  // In the turn in which the log's answer arrives: what only the node knows is compared once more, and nothing waits
+  // from there until the request is handed over.
+  // An object event inherits the caller's tree when there is a caller lease. Events without a caller start a tree.
+  OpenEvent openDurable(std::shared_ptr<const VersionDefinition> version, const DurableTarget& target,
+      std::optional<ChildAllocation> allocation, std::shared_ptr<AdmissionSlot> slot, PreparedDurable prepared,
+      coworkerd::DurableLogPort::ObjectReservation checked, const coworkerd::ProcessCall* retired = nullptr) {
+    auto& process = prepared.process;
     if (!process->threadedDurableTestRole()) {
-      trackRootNamespace(target.namespaceId);
-      if (!target.isDatabase()) {
-        // One installation registers every declared class, including classes never opened here.
-        for (const auto& name : version->declaredClasses)
-          if (const auto* space = desiredState.state().durableNamespace(version->workerId, name);
-              space != nullptr && space->status == "active") trackRootNamespace(space->id);
+      const bool takesCalls = runtime.takesCalls(*process);
+      // The process ended or retires since: what the log says of it is not said of the one that follows.
+      if (!takesCalls && (checked.ready || checked.channelMissing)) {
+        static_cast<coworkerd::DurableLog::ObjectReady&>(checked) = {false, 503, coworkerd::durableNotSentCode(false),
+            durableNotReadyReason(target)};
+        checked.notReady = true;
       }
-      auto checked = durableLog.reserveObject({target.namespaceId, target.objectId, coworkerd::tenantOf(version->workerId),
-          target.dataEpoch, target.shardEpoch, target.shard}, process->processId, process->generation,
-          process->threadedDurableRole() ? std::string_view(root->fingerprint) : std::string_view());
       if (!checked.ready) {
         if (checked.code == "DO_VERSION_DRAINING") webSocketRegistry.goAwayObject(target);
         std::cout << "[do-dispatch-refused] {\"object\":\"" << jsonEscape(target.key())
                   << "\",\"processId\":\"" << jsonEscape(process->processId) << "\",\"generation\":" << process->generation
                   << ",\"status\":" << checked.status << ",\"code\":\"" << jsonEscape(checked.code)
                   << "\",\"reason\":\"" << jsonEscape(cleanReason(checked.reason)) << "\"}" << std::endl;
-        if (checked.channelMissing || checked.generationMustClose) {
+        if (takesCalls && (checked.channelMissing || checked.generationMustClose)) {
           try { runtime.requestAutomaticRotation(process->processId, checked.channelMissing ? "channel" : "object-definition-drain"); }
           catch (...) {
             std::cout << "[do-channel-rotation-failed] {\"processId\":\"" << process->processId
@@ -3053,7 +3084,17 @@ public:
         }
         throw DurableDispatchRefused{std::move(checked)};
       }
-      slot->objectHold = std::move(checked.hold);
+      slot->objectHold = kj::mv(checked.hold);
+      if (prepared.catalog != catalogView()) {
+        auto root = durableRoot(*version, target, *process);
+        if (root.fingerprint != prepared.root.fingerprint)
+          throw DurableDispatchRefused{{false, 409, "VERSION_UNAVAILABLE",
+              "the prepared Durable Object version was superseded"}};
+        prepared.root = std::move(root);
+      } else if (target.socket && process->threadedDurableRole() &&
+          !webSocketRegistry.validateSocketDefinition(target, prepared.root.fingerprint)) {
+        throw DurableDispatchRefused{{false, 409, "DO_SOCKET_STALE", "the socket lost its pinned definition"}};
+      }
     }
     const auto nowMonotonicMs = monotonicTimeMs();
     expireLeases(nowMonotonicMs);
@@ -3071,7 +3112,7 @@ public:
       return execute(std::move(version), sequence, std::move(id), allocation->treeId, "durable", allocation->parentInvocationId,
           allocation->callSequence, allocation->orderSequence, budget.subrequestLimit, allocation->depth,
           allocation->expiresAtMonotonicMs, allocation->pins, std::move(slot), std::move(process), allocation->ingressServerId, false, &target,
-          &*root);
+          &prepared.root);
     }
     auto tree = retired ? retired->treeId : coworkerd::invocationName(serverConfig.serverId, epoch(), "-tree-", nextTreeSequence++);
     const auto expires = retired ? retired->invocationDeadlineMonotonicMs : nowMonotonicMs + static_cast<double>(
@@ -3086,7 +3127,7 @@ public:
     leases.add(id, std::move(lease));
     return execute(std::move(version), sequence, std::move(id), tree, "durable", {}, 0, 0, budget.subrequestLimit,
         0, expires, pins, std::move(slot), std::move(process), serverConfig.serverId, false, &target,
-        &*root);
+        &prepared.root);
   }
 
   ChildAllocation allocateChild(
@@ -4249,7 +4290,7 @@ private:
       const std::string& ingressServerId, const std::string& entrypoint, bool trial = false,
       bool loadCheck = false, const std::string& sourceInvocationId = {}, bool coldLoaded = false,
       const DurableTarget* durable = nullptr, const coworkerd::RootDispatch* root = nullptr,
-      const std::string& dispatchReceipt = {}, const coworkerd::DurableLog* durableLog = nullptr,
+      const std::string& dispatchReceipt = {}, const coworkerd::DurableLogPort* durableLog = nullptr,
       const coworkerd::WorkerLimits* trialLimits = nullptr) const {
     auto encodeJson = [&](rpc::InvocationDescriptor::Reader descriptor) {
       capnp::MallocMessageBuilder message(128);
@@ -5036,8 +5077,7 @@ public:
     if (managedInput && !managedInput->handoffOffer.empty()) {
       registry.expireHandoff(managedInput->handoffOffer);
     }
-    if (durableLog != nullptr && !durableProcessId.empty())
-      durableLog->objectConnectionClosed(durableObject, durableProcessId, durableGeneration);
+    objectHold = nullptr;
     if (!started) return;
     // Ended from outside before its own end: the request it runs in was canceled -- at the executing node, because the
     // ingress side went away (its peer session broke).
@@ -5059,10 +5099,10 @@ public:
     }
   }
   void setPlace(std::string processId, uint64_t generation) { this->processId = std::move(processId); this->generation = generation; }
-  void holdObject(coworkerd::DurableLog& log, coworkerd::DurableLog::ObjectIdentity object,
+  void holdObject(coworkerd::DurableLogPort& log, coworkerd::DurableLog::ObjectIdentity object,
       std::string processId, uint64_t generation) {
-    durableObject = std::move(object); durableProcessId = std::move(processId); durableGeneration = generation;
-    log.objectConnectionOpened(durableObject, durableProcessId, durableGeneration);
+    durableObject = std::move(object); durableGeneration = generation;
+    objectHold = log.holdConnection(durableObject, std::move(processId), generation);
     durableLog = &log;
   }
   const coworkerd::DurableLog::ObjectIdentity* durableIdentity() const override {
@@ -5278,9 +5318,8 @@ public:
     managed->parkOpen(managedOwner, generation, std::move(snapshot));
     notifyHandoffProgress();
     facetStarts = std::move(starts);
-    if (!durableProcessId.empty()) {
-      durableLog->objectConnectionClosed(durableObject, durableProcessId, durableGeneration);
-      durableProcessId.clear();
+    if (objectHold.get() != nullptr) {
+      objectHold = nullptr;
       processId.clear();
     }
   }
@@ -5763,10 +5802,10 @@ private:
   kj::Timer& timer;
   Identity identity;
   Hooks hooks;
-  coworkerd::DurableLog* durableLog = nullptr;
+  coworkerd::DurableLogPort* durableLog = nullptr;
   coworkerd::DurableLog::ObjectIdentity durableObject;
-  std::string durableProcessId;
   uint64_t durableGeneration = 0;
+  kj::Own<void> objectHold;  // of the connection, while a process serves it
   kj::Own<kj::WebSocket> outer, inner;
   std::unique_ptr<HandoffRead> handoffRead, peerHandoffRead;
   kj::Canceler ordinaryHandoffReads;
@@ -8971,7 +9010,7 @@ public:
   DurableDispatch(ServerCore& server, PeerForwarder& peerForwarder, coworkerd::DurableShards& shards,
       coworkerd::DurableLogPort& logPort, coworkerd::AlarmSchedule& alarmSchedule, capnp::HttpOverCapnpFactory& factory,
       const kj::HttpHeaderTable& headerTable, kj::Timer& timer)
-      : server(server), peerForwarder(peerForwarder), shards(shards), logPort(logPort), durableLog(logPort.log()),
+      : server(server), peerForwarder(peerForwarder), shards(shards), logPort(logPort),
         alarmSchedule(alarmSchedule), factory(factory), headerTable(headerTable), timer(timer) {}
 
   struct Request {
@@ -9239,6 +9278,7 @@ private:
     const auto target = request.target;
     const bool disposable = server.usesDisposableDurableStorage();
     const auto requestedVersion = version;
+    const auto nodeEpoch = std::strtoull(server.epoch().c_str(), nullptr, 10);
     auto refused = [&](const InvocationRejection& refusal) {
       server.observeLocalRefusal(refusal, "durableObject");
       log(line, target, nullptr, refusal.status, refusal.code, started);
@@ -9259,6 +9299,8 @@ private:
       co_return refused(server.refusal("NOT_SUPPORTED", "the threaded durable role only accepts local alarm dispatch", 501));
     }
     const auto objectKey = target.key();
+    const coworkerd::DurableLog::ObjectIdentity object{target.namespaceId, target.objectId,
+        coworkerd::tenantOf(version->workerId), target.dataEpoch, target.shardEpoch, target.shard};
     if (auto recovering = server.durableCloseRecoveryRefusal(objectKey)) co_return refused(*recovering);
     // This machine's files for the object are brought up to date with its replicated history first: a shard taken
     // over from another node, or an object whose write was not confirmed, is rebuilt before it serves anything
@@ -9269,9 +9311,7 @@ private:
               false, false, &target)) co_return refused(*capacity);
     }
     if (!disposable) {
-      auto ready = co_await durableLog.openObject({target.namespaceId, target.objectId,
-          coworkerd::tenantOf(version->workerId), target.dataEpoch, target.shardEpoch, target.shard}, false,
-          target.alarmAtUnixMs != 0, target.alarmAtUnixMs == 0);
+      auto ready = co_await logPort.openObject(object, nodeEpoch, target.alarmAtUnixMs != 0, target.alarmAtUnixMs == 0);
       if (!ready.ready) {
         line.recovered = ready.elapsedMs;
         co_return refused(server.refusal(ready.code, ready.reason, ready.status));
@@ -9292,9 +9332,8 @@ private:
     if (admitted.refused) co_return refused(*admitted.refused);
     auto slot = std::move(admitted.slot);
     slot->durable = true;
-    slot->durableObject = {target.namespaceId, target.objectId, coworkerd::tenantOf(version->workerId),
-        target.dataEpoch, target.shardEpoch, target.shard};
-    if (!disposable) slot->durableLog = &durableLog;
+    slot->durableObject = object;
+    if (!disposable) slot->durableLog = &logPort;
     slot->timing = request.timing;
     // The admitting daemon serves platform packages directly to the durable kernel.
     if (!target.isDatabase() && !target.platformClass) {
@@ -9311,21 +9350,27 @@ private:
     auto current = co_await server.admit(version->workerId, false,
         deadline, false, false, &target, slot);
     if (current.refused) co_return refused(*current.refused);
-    if (alarm) {
-      if (shards.heldShardEpoch(target.namespaceId, target.shard) != target.shardEpoch ||
-          !alarmSchedule.alarmFireIsCurrent(*alarm)) {
-        co_return refused(server.refusal("DO_ALARM_STALE", "the alarm lost its dispatch authority", 409));
+    // What the node alone knows. The log cannot judge it, so it is compared again in the turn of the log's last answer.
+    auto lost = [&]() -> std::optional<InvocationRejection> {
+      const bool held = disposable || shards.heldShardEpoch(target.namespaceId, target.shard) == target.shardEpoch;
+      if (alarm && (!held || !alarmSchedule.alarmFireIsCurrent(*alarm)))
+        return server.refusal("DO_ALARM_STALE", "the alarm lost its dispatch authority", 409);
+      if (!held) return server.refusal("DO_SHARD_EPOCH_MISMATCH", "the object's shard changed before dispatch", 409);
+      if (request.allocation && requestLeaseEnded(request.allocation->requestLease)) {
+        server.rejectExpiredLease("lease expired before object execution");
+        return server.refusal("LEASE_EXPIRED", "lease expired before object execution", 410);
       }
-    }
-    if (target.socket && shards.heldShardEpoch(target.namespaceId, target.shard) != target.shardEpoch)
-      co_return refused(server.refusal("DO_SHARD_EPOCH_MISMATCH", "the socket shard changed before dispatch", 409));
-    if (request.allocation && requestLeaseEnded(request.allocation->requestLease)) {
-      server.rejectExpiredLease("lease expired before object execution");
-      co_return refused(server.refusal("LEASE_EXPIRED", "lease expired before object execution", 410));
-    }
+      if (target.platformClass && target.sqlDeadline && monotonicTimeMs() >= *target.sqlDeadline)
+        return server.refusal("SQL_LIMIT_EXCEEDED", coworkerd::SQL_DEADLINE_REASON);
+      return std::nullopt;
+    };
+    if (auto refusal = lost()) co_return refused(*refusal);
     if (target.alarmAtUnixMs) alarmSchedule.alarmCapacityAvailable(server.durableProcessFor(target.key()));
-    if (target.platformClass && target.sqlDeadline && monotonicTimeMs() >= *target.sqlDeadline)
-      co_return refused(server.refusal("SQL_LIMIT_EXCEEDED", coworkerd::SQL_DEADLINE_REASON));
+    // A request that was not sent may be prepared once more, while its caller still waits.
+    auto mayRetry = [&]() {
+      return !line.retriedOpen && (!request.allocation || !requestLeaseEnded(request.allocation->requestLease)) &&
+          remainingLeaseMs(deadline) > 0;
+    };
     try {
       if (target.isDatabase()) {
         if (const auto* test = std::getenv("COWORKERD_DO_TEST_LIFECYCLE_DIR")) {
@@ -9338,7 +9383,15 @@ private:
           }
         }
       }
-      auto opened = server.openDurable(version, target, request.allocation, slot, durableLog, retired.get());
+      auto prepared = server.prepareDurable(*version, target, *slot, retired.get());
+      coworkerd::DurableLogPort::ObjectReservation place;
+      if (!prepared.process->threadedDurableTestRole()) {
+        place = co_await logPort.reserveObject(object, nodeEpoch, prepared.process->processId,
+            prepared.process->generation, slot->durableDefinition);
+        if (auto refusal = lost()) co_return refused(*refusal);
+      }
+      auto opened = server.openDurable(version, target, request.allocation, slot, std::move(prepared), kj::mv(place),
+          retired.get());
       // A durable HTTP response can return admission before this activity ends.
       slot->beginObjectActivity(target.key(), target.hops);
       slot->outcome = [this, line, target, process = slot->process, started](uint status, const std::string& code) {
@@ -9359,10 +9412,7 @@ private:
           }
           const bool retryWal = reason == coworkerd::PreExecutionRefusal::WAL_UNAVAILABLE &&
               line.attempt == 1 && request.allocation && request.allocation->requestLease;
-          if (!line.retriedOpen &&
-              (retryWal || reason == coworkerd::PreExecutionRefusal::RETIRING) &&
-              (!request.allocation || !requestLeaseEnded(request.allocation->requestLease)) &&
-              remainingLeaseMs(deadline) > 0) {
+          if ((retryWal || reason == coworkerd::PreExecutionRefusal::RETIRING) && mayRetry()) {
             auto previous = retryWal ? nullptr : slot->process;
             slot->finish();
             line.retriedOpen = true;
@@ -9386,12 +9436,18 @@ private:
       co_return refused(server.durableStartRefusal(
           coworkerd::PreExecutionRefusal::CAPACITY, "node attempt memory"));
     } catch (const DurableDispatchRefused& failure) {
-      co_return refused(server.refusal(failure.result.code, failure.result.reason, failure.result.status));
+      if (!failure.result.notReady || !mayRetry())
+        co_return refused(server.refusal(failure.result.code, failure.result.reason, failure.result.status));
     } catch (const ProcessUnavailable& error) {
       // Nothing was sent: the durable process is not ready, or the secret dictionary could not take the values.
-      co_return refused(server.refusal(coworkerd::durableNotSentCode(error.secretDictionary), !error.reason.empty() ? error.reason : "the durable process of this object (" +
-          server.durableProcessFor(target.key()) + ") is not ready", 503));
+      co_return refused(server.refusal(coworkerd::durableNotSentCode(error.secretDictionary),
+          !error.reason.empty() ? error.reason : server.durableNotReadyReason(target), 503));
     }
+    // Between the two questions to the log the object or its process stopped being ready.
+    slot->finish();
+    line.retriedOpen = true;
+    ++line.attempt;
+    co_return co_await runHere(std::move(request), requestedVersion, std::move(line), started, deadline, alarm);
   }
 
   // [do-shard] refused: a request to an object of the shard turned away for its ownership -- at the caller's node (no owner
@@ -9413,7 +9469,7 @@ private:
       double started) {
     if (process != nullptr && process->preExecutionRefusal == coworkerd::PreExecutionRefusal::NONE &&
         !process->threadedDurableTestRole() && status >= 500)
-      durableLog.objectFailed(target.namespaceId, target.objectId, target.shardEpoch, "request",
+      logPort.objectFailed(target.namespaceId, target.objectId, target.shardEpoch, "request",
           code.empty() ? "HTTP " + std::to_string(status) : code);
     std::cout << std::setprecision(17) << "[do] {\"nodeId\":\"" << jsonEscape(server.placementConfig().serverId) << "\",\"workerId\":\""
               << jsonEscape(line.workerId) << "\",\"versionId\":\"" << jsonEscape(line.versionId) << "\",\"className\":\""
@@ -9432,7 +9488,6 @@ private:
   PeerForwarder& peerForwarder;
   coworkerd::DurableShards& shards;
   coworkerd::DurableLogPort& logPort;
-  coworkerd::DurableLog& durableLog;
   coworkerd::AlarmSchedule& alarmSchedule;
   capnp::HttpOverCapnpFactory& factory;
   const kj::HttpHeaderTable& headerTable;
@@ -9507,7 +9562,7 @@ bool alarmCapacityRefusal(const std::string& code, const std::string& reason) {
       (code == "DO_UNAVAILABLE" && reason.starts_with("the durable process of this object ("));
 }
 kj::Promise<coworkerd::AlarmResult> fireDurableAlarm(DurableDispatch& durable, ServerCore& server,
-    coworkerd::DurableShards& shards, coworkerd::DurableLog& durableLog, coworkerd::AlarmSchedule& alarmSchedule,
+    coworkerd::DurableShards& shards, coworkerd::DurableLogPort& logPort, coworkerd::AlarmSchedule& alarmSchedule,
     capnp::HttpOverCapnpFactory& factory, const kj::HttpHeaderTable& headerTable, coworkerd::DurableAlarm alarm) {
   const auto space = alarmNamespaceStatus(server, alarm.namespaceId);
   if (space.status != coworkerd::AlarmNamespace::Status::ACTIVE)
@@ -9546,11 +9601,11 @@ kj::Promise<coworkerd::AlarmResult> fireDurableAlarm(DurableDispatch& durable, S
   coworkerd::DurableLog::ObjectIdentity identity{alarm.namespaceId, alarm.objectId, owner->tenant,
       route.dataEpoch, route.epoch, alarm.shard};
   alarmSchedule.alarmOpening(identity);
-  auto ready = co_await durableLog.openObject(identity, false, true, false);
+  auto ready = co_await logPort.openObject(identity, std::strtoull(server.epoch().c_str(), nullptr, 10), true, false);
   if (!ready.ready) {
     if (ready.code == "DO_ALARM_REBUILDING") {
       coworkerd::AlarmResult result{coworkerd::AlarmOutcome::REBUILDING};
-      result.resume = durableLog.waitForAlarmRebuild(identity);co_return kj::mv(result);
+      result.resume = logPort.waitForAlarmRebuild(identity);co_return kj::mv(result);
     }
     co_return coworkerd::AlarmResult{coworkerd::AlarmOutcome::UNAVAILABLE, 0, ready.reason};
   }
@@ -9591,7 +9646,7 @@ kj::Promise<coworkerd::AlarmResult> fireDurableAlarm(DurableDispatch& durable, S
   if (outcome == "failed") co_return coworkerd::AlarmResult{coworkerd::AlarmOutcome::FAILED, 0, reason};
   if (code == "DO_ALARM_REBUILDING") {
     coworkerd::AlarmResult result{coworkerd::AlarmOutcome::REBUILDING};
-    result.resume = durableLog.waitForAlarmRebuild(identity);co_return kj::mv(result);
+    result.resume = logPort.waitForAlarmRebuild(identity);co_return kj::mv(result);
   }
   if (alarmCapacityRefusal(code, reason)) co_return capacityResult(code, reason);
   if (coworkerd::alarmAnswerFailed(answer.status, code, category))
@@ -13120,8 +13175,8 @@ int run(Launch launch) {
   // Firing an alarm is a request to the object, so it needs the dispatcher.
   alarmSchedule.setAlarmSchedulingHooks([&server](const std::string& ns) { return alarmNamespaceStatus(server, ns); },
       [&server](const coworkerd::DurableAlarm& alarm) { return server.durableProcessFor(alarm.namespaceId + "/" + alarm.objectId); });
-  alarmSchedule.setAlarmHook([&durable, &server, &shards, &durableLog, &alarmSchedule, &httpOverCapnpFactory, &headerTable](coworkerd::DurableAlarm alarm) {
-    return fireDurableAlarm(durable, server, shards, durableLog, alarmSchedule, httpOverCapnpFactory, *headerTable, std::move(alarm));
+  alarmSchedule.setAlarmHook([&durable, &server, &shards, &logPort, &alarmSchedule, &httpOverCapnpFactory, &headerTable](coworkerd::DurableAlarm alarm) {
+    return fireDurableAlarm(durable, server, shards, logPort, alarmSchedule, httpOverCapnpFactory, *headerTable, std::move(alarm));
   });
   // The log judges opens and writes by the namespaces and quotas published here.
   auto publishCatalog = [&logPort, &desiredState, &tenantView,

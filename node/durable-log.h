@@ -451,6 +451,9 @@ public:
     bool rebuilt = false;
     bool channelMissing = false;
     bool generationMustClose = false;
+    // Of reserveObject(): nothing speaks against the request, but what openObject() had made ready is so no longer, or
+    // the process is only beginning or ending. The caller starts again with openObject(), once.
+    bool notReady = false;
   };
   // Before a request reaches a durable process: the object's files are brought up to date with its replicated
   // history when this node has not served it at this data epoch (a shard taken over, or a repair), and the answer
@@ -458,6 +461,8 @@ public:
   // A dispatch caller may defer the open marker to reserveObject(), after catalog/admission checks.
   kj::Promise<ObjectReady> openObject(ObjectIdentity identity, bool prepareDispatch = true,
       bool background = false, bool waitForRebuild = true);
+  // Whether the node is still registered with `epoch`, as far as the log was told.
+  bool registeredAt(uint64_t epoch) const { return !enabled() || registeredEpoch == epoch; }
   // Done when the rebuild of the object that is under way has ended, and at once when there is none.
   kj::Promise<void> waitForAlarmRebuild(const ObjectIdentity&);
   // One request's place in the registration of its object. While it exists the object stays with the generation it
@@ -482,8 +487,8 @@ public:
   private:
     friend class DurableLog;
     ObjectHold(DurableLog& log, std::string objectName, std::string channel, std::optional<uint64_t> expectedOpen)
-        : log(&log), objectName(std::move(objectName)), channel(std::move(channel)), expectedOpen(expectedOpen) {}
-    DurableLog* log = nullptr;
+        : log(log.present), objectName(std::move(objectName)), channel(std::move(channel)), expectedOpen(expectedOpen) {}
+    std::shared_ptr<DurableLog*> log;
     std::string objectName, channel;
     // Object::opens at a reservation that counts in Object::dispatchPending.
     std::optional<uint64_t> expectedOpen;
@@ -513,8 +518,8 @@ public:
   std::optional<SocketOpenAuthority> authorizeSocketOpen(const ObjectIdentity&, uint64_t generation,
       uint64_t openId);
   std::vector<std::string> drainThreadedNamespaces(const std::vector<std::string>& namespaces);
-  void objectConnectionOpened(const ObjectIdentity& identity, const std::string& processId, uint64_t generation);
-  void objectConnectionClosed(const ObjectIdentity& identity, const std::string& processId, uint64_t generation);
+  // Keeps the object with the process that serves one of its WebSockets, until the answer is dropped.
+  kj::Own<void> holdConnection(const ObjectIdentity& identity, const std::string& processId, uint64_t generation);
   // The shard is this node's no longer (released, lost or dropped): its objects' records stop going out. `shardEpoch`
   // is the epoch that ended; an object this node serves at a later one is not touched. `droppedAlarms` is what the
   // alarm schedule dropped with it, for the same line.
@@ -1379,10 +1384,18 @@ private:
   RestoredTailControl restoredTailControlForTest = RestoredTailControl::NONE;
   std::set<std::string> carriedRecoveryObjects;
 
+  // For what may be given back after the log has gone: null from then on.
+  const std::shared_ptr<DurableLog*> present = std::make_shared<DurableLog*>(this);
   std::map<std::string, Object> objects;         // objectName -> object
   // A complete remote owner proof freezes every earlier ownership in this
   // process. Keep the boundary even when no object of an epoch is resident.
   std::map<std::pair<std::string, uint32_t>, uint64_t> ownerFenceThrough, learnedShardEpochs;
+  // For a shard that this node holds: the epoch at which it took it, and what it read of the one before.
+  struct PredecessorEpoch {
+    uint64_t heldEpoch = 0;
+    std::shared_ptr<const ObjectResponse> response;
+  };
+  std::map<std::pair<std::string, uint32_t>, PredecessorEpoch> predecessorEpochs;
   std::function<void(const std::string&, uint32_t, uint64_t)> ownerFenceHook;
   std::function<void(const ObjectIdentity&, uint64_t)> alarmReportedHook;
   std::function<void(const ObjectIdentity&, bool)> objectLocalHook;
@@ -1390,12 +1403,6 @@ private:
   std::function<void(const ObjectIdentity&, std::string_view)> actorResetHook;
   std::function<void(const ObjectIdentity&, uint32_t)> facetDeletedHook;
   uint64_t ownerFenceEvents = 0;
-  // For a shard that this node holds: the epoch at which it took it, and what it read of the one before.
-  struct PredecessorEpoch {
-    uint64_t heldEpoch = 0;
-    std::shared_ptr<const ObjectResponse> response;
-  };
-  std::map<std::pair<std::string, uint32_t>, PredecessorEpoch> predecessorEpochs;
   std::shared_ptr<NodeLease> lease;
   std::function<void(uint64_t epoch)> leaseEnded;
   // The log epoch whose lease was lost (its records are refused), and the pending wake of a WAIT.

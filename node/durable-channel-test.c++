@@ -3142,14 +3142,45 @@ struct DurableLogChannelTest {
       other.neverSent();
       KJ_REQUIRE(untouched(three.object));
     }
-    { // A refusal registers nothing.
+    { // A refusal registers nothing. "Not ready" is said only of what can pass: the caller may start again.
       const auto one = subject();
+      const auto answered = [&](const DurableLog::ObjectIdentity& identity, uint64_t generation,
+          const std::string& code, bool notReady) {
+        auto answer = log.reserveObject(identity, "d0", generation);
+        KJ_REQUIRE(!answer.ready && answer.code == code && answer.notReady == notReady,
+            answer.code.c_str(), answer.reason.c_str());
+        answer.hold.sent();
+        answer.hold.finish();
+        KJ_REQUIRE(untouched(one.object) && one.object.lastAccessMs == 0);
+        return answer.channelMissing;
+      };
       log.channels.at("d0-8").draining = true;
-      auto answer = log.reserveObject(one.identity, "d0", 8);
-      KJ_REQUIRE(!answer.ready && answer.code == "DO_UNAVAILABLE");
-      answer.hold.sent();
-      answer.hold.finish();
-      KJ_REQUIRE(untouched(one.object) && one.object.lastAccessMs == 0);
+      answered(one.identity, 8, "DO_UNAVAILABLE", true);
+      log.channels.at("d0-8").draining = false;
+      const auto pid = std::exchange(log.channels.at("d0-8").pid, 0);
+      KJ_REQUIRE(!answered(one.identity, 8, "DO_UNAVAILABLE", true));
+      log.channels.at("d0-8").pid = pid;
+      for (const auto state : {DurableLog::ObjectState::UNKNOWN, DurableLog::ObjectState::REPAIR,
+          DurableLog::ObjectState::REBUILDING}) {
+        one.object.state = state;
+        answered(one.identity, 8, "DO_RECOVERING", true);
+      }
+      one.object.state = DurableLog::ObjectState::LOCAL;
+      log.epochChanging = true;
+      answered(one.identity, 8, "STORAGE_UNAVAILABLE", true);
+      log.epochChanging = false;
+
+      KJ_REQUIRE(answered(one.identity, 99, "STORAGE_UNAVAILABLE", false));
+      auto later = one.identity;
+      later.shardEpoch = 2;
+      answered(later, 8, "DO_SHARD_EPOCH_MISMATCH", false);
+      one.object.state = DurableLog::ObjectState::GONE;
+      answered(one.identity, 8, "DO_SHARD_EPOCH_MISMATCH", false);
+      one.object.state = DurableLog::ObjectState::LOCAL;
+      log.recoveryWriteFailed = true;
+      answered(one.identity, 8, "STORAGE_UNAVAILABLE", false);
+      log.recoveryWriteFailed = false;
+      send(one, 8).neverSent();
     }
 #if COWORKERD_TEST_FAILS_ALLOCATIONS
     { // Neither does a reservation that fails half-way.
@@ -3175,6 +3206,265 @@ struct DurableLogChannelTest {
       KJ_REQUIRE(untouched(object));
     }
 #endif
+  }
+
+  // A request asks for the object's files and then for its place with a process, each in a turn of the log's own. What
+  // changes between a question, its answer and the use of the answer leaves nothing behind.
+  static void objectBoundary() {
+    auto temp = (std::filesystem::temp_directory_path() / "coworkerd-object-boundary-XXXXXX").string();
+    KJ_REQUIRE(::mkdtemp(temp.data()) != nullptr);
+    KJ_DEFER({ std::error_code ignored; std::filesystem::remove_all(temp, ignored); });
+    auto io = kj::setupAsyncIo();
+    ObjectStoreConfig store;
+    store.backend = "directory"; store.directory = temp; store.endpoint = "unused";
+    MembershipView membership;
+    auto portOwn = kj::heap<DurableLogPort>(DurableLog::Settings{"node", "instance", temp, {}}, store,
+        io.provider->getNetwork(), io.provider->getTimer(), *io.lowLevelProvider, membership,
+        std::shared_ptr<NodeLease>(), DurableLog::Hooks{});
+    auto& port = *portOwn;
+    auto& log = port.log();
+    log.setNodeEpoch(1).wait(io.waitScope);
+    const auto settle = [&] { io.waitScope.poll(); };
+
+    const auto integer = [](std::string& out, uint64_t value, int size) {
+      for (int i = 0; i < size; ++i) out.push_back(char(value >> (i * 8)));
+    };
+    const auto text = [&](std::string& out, std::string_view value) {
+      integer(out, value.size(), 2);
+      out += value;
+    };
+    std::vector<kj::OwnFd> processes;
+    const auto attach = [&](uint64_t generation) {
+      const auto channel = "d0-" + std::to_string(generation);
+      processes.emplace_back(attachChannel(log, channel, generation));
+      log.channels.at(channel).pid = 321;
+      log.channels.at(channel).threadedGeneration = generation;
+    };
+    attach(7);
+    attach(8);
+
+    const std::string ns(64, '1'), id(64, '2');
+    const DurableLog::ObjectIdentity identity{ns, id, "tenant", 1, 1, 0};
+    const auto name = durableHostName(ns, id, 1);
+    auto& object = log.objects[name];
+    log.locate(object, ns, id, 1);
+    std::filesystem::create_directories(object.positionPath(temp).parent_path());
+    object.objectName = name;
+    object.state = DurableLog::ObjectState::LOCAL;
+    object.shardEpoch = 1;
+    const auto untouched = [&] {
+      settle();
+      return object.holders.empty() && object.dispatchedChannel.empty() && object.dispatchPending == 0 &&
+          !object.cacheOpen;
+    };
+    // As if no generation had ever had it.
+    const auto fresh = [&] {
+      object.dispatchedChannel.clear();
+      object.dispatchSent = object.cacheOpen = false;
+      object.dispatchPending = 0;
+      KJ_REQUIRE(untouched());
+    };
+    const auto ask = [&](uint64_t generation) { return port.reserveObject(identity, 1, "d0", generation, ""); };
+    const auto reserve = [&](uint64_t generation) {
+      auto reserved = ask(generation).wait(io.waitScope);
+      KJ_REQUIRE(reserved.ready, reserved.code.c_str(), reserved.reason.c_str());
+      return kj::mv(reserved.hold);
+    };
+    uint64_t opens = 0;
+    const auto open = [&](const std::string& channel) {
+      std::string body(1, '\x03');
+      integer(body, ++opens, 8);
+      text(body, name + "/0");
+      text(body, name);
+      text(body, object.storageId);
+      integer(body, 0, 4); // root facet
+      integer(body, 0, 4); // parent
+      text(body, "");
+      for (int i = 0; i < 3; ++i) integer(body, 0, 4); // salts and frames
+      integer(body, 0, 8); // WAL bytes
+      integer(body, 8192, 8); // database bytes
+      log.onMessage(log.channels.at(channel), body);
+    };
+    const auto close = [&](const std::string& channel) {
+      std::string body(1, '\x07');
+      integer(body, opens, 8);
+      text(body, name + "/0");
+      integer(body, 0, 8);
+      integer(body, 8192, 8);
+      log.onMessage(log.channels.at(channel), body);
+    };
+
+    { // Both questions, and a request that is sent.
+      KJ_REQUIRE(port.openObject(identity, 1).wait(io.waitScope).ready && untouched(), "the first one promises nothing");
+      auto asked = ask(7);
+      KJ_REQUIRE(object.holders.empty(), "the log answers in a turn of its own");
+      auto reserved = asked.wait(io.waitScope);
+      KJ_REQUIRE(reserved.ready && object.holders.at("d0-7").requests == 1 && object.dispatchPending == 1);
+      auto hold = kj::mv(reserved.hold);
+      hold.sent();
+      hold.finish();
+      KJ_REQUIRE(object.holders.contains("d0-7"));
+      settle();
+      KJ_REQUIRE(object.holders.empty() && object.dispatchPending == 1 && object.dispatchedChannel == "d0-7",
+          "the generation may still open the files for it");
+      open("d0-7");
+      close("d0-7");
+      fresh();
+    }
+    { // One that is not.
+      { auto unused = reserve(7); }
+      KJ_REQUIRE(untouched());
+      auto refused = reserve(7);
+      refused.sent();
+      refused.neverSent();
+      KJ_REQUIRE(untouched());
+      refused.sent();
+      refused.finish();
+      KJ_REQUIRE(untouched(), "a hold is given back once");
+      auto first = reserve(7);
+      first.sent();
+      auto second = kj::mv(first);
+      first.neverSent();
+      settle();
+      KJ_REQUIRE(object.holders.at("d0-7").requests == 1);
+      second = {};
+      settle();
+      KJ_REQUIRE(object.holders.empty() && object.dispatchPending == 1, "it left, and it was not taken back");
+      fresh();
+    }
+    { // Nobody waits for the answer any more, at any moment until it is there.
+      uint32_t turns = 0, registered = 0;
+      for (bool answered = false; !answered; ++turns) {
+        KJ_REQUIRE(turns < 100);
+        auto asked = ask(7);
+        io.waitScope.poll(turns);
+        registered += object.holders.contains("d0-7");
+        answered = turns > 0 && object.holders.contains("d0-7") && asked.poll(io.waitScope);
+        asked = nullptr;
+        KJ_REQUIRE(untouched(), turns);
+      }
+      KJ_REQUIRE(registered > 0);
+    }
+    { // What was sent before the question counts for its answer, and what comes after it for the next one.
+      auto before = ask(7);
+      log.channels.at("d0-7").draining = true;
+      auto answer = before.wait(io.waitScope);
+      KJ_REQUIRE(!answer.ready && answer.notReady && answer.code == "DO_UNAVAILABLE");
+      log.channels.at("d0-7").draining = false;
+
+      auto hold = reserve(7);
+      object.state = DurableLog::ObjectState::REBUILDING;
+      answer = ask(7).wait(io.waitScope);
+      KJ_REQUIRE(!answer.ready && answer.notReady && answer.code == "DO_RECOVERING");
+      hold.neverSent();
+      settle();
+      KJ_REQUIRE(object.holders.empty() && object.dispatchedChannel.empty(), "a rebuild waits for no such request");
+      object.state = DurableLog::ObjectState::LOCAL;
+      fresh();
+
+      hold = reserve(7);
+      auto drained = port.drainChannel("d0-7");
+      settle();
+      KJ_REQUIRE(!drained.poll(io.waitScope), "the process may still get the request");
+      hold.neverSent();
+      drained.wait(io.waitScope);
+      KJ_REQUIRE(untouched());
+
+      hold = reserve(8);
+      port.processEnded("d0-8").wait(io.waitScope);
+      answer = ask(8).wait(io.waitScope);
+      KJ_REQUIRE(!answer.ready && answer.channelMissing && !answer.notReady);
+      hold.neverSent();
+      KJ_REQUIRE(untouched());
+      log.channels.at("d0-7").draining = false;
+    }
+    { // The log learns of an ended request after it has learnt of the connection that stays with the object.
+      auto hold = reserve(7);
+      hold.sent();
+      open("d0-7");
+      auto connection = port.holdConnection(identity, "d0", 7);
+      hold.finish();
+      while (object.holders.contains("d0-7") && object.holders.at("d0-7").requests) io.waitScope.poll(1);
+      KJ_REQUIRE(object.holders.at("d0-7").connections == 1);
+      connection = nullptr;
+      settle();
+      KJ_REQUIRE(object.holders.empty());
+      { auto gone = port.holdConnection(identity, "d0", 7); }
+      settle();
+      KJ_REQUIRE(object.holders.empty());
+    }
+    { // A process's attempts to move the sockets belong to one open of the files.
+      const auto authority = [&](uint64_t generation, uint64_t openId) {
+        return port.authorizeSocketOpen(identity, generation, openId).wait(io.waitScope);
+      };
+      KJ_REQUIRE(!authority(8, opens) && !authority(7, opens - 1) && !authority(7, 0));
+      const auto first = authority(7, opens);
+      KJ_REQUIRE(first.has_value() && first->process == "d0");
+      first->transitions->park = {3, true};
+      KJ_REQUIRE(authority(7, opens)->transitions->park.attempt == 3);
+      close("d0-7");
+      KJ_REQUIRE(!authority(7, opens));
+      open("d0-7");
+      const auto second = authority(7, opens);
+      KJ_REQUIRE(second.has_value() && second->transitions->park.attempt == 0 && first->transitions->park.accepted);
+      close("d0-7");
+      fresh();
+    }
+    { // A caller that does not want to wait for a rebuild asks for its end.
+      auto rebuild = kj::newPromiseAndFulfiller<void>();
+      object.state = DurableLog::ObjectState::REBUILDING;
+      log.rebuilding.insert({name, rebuild.promise.fork()});
+      auto waits = port.openObject(identity, 1);
+      KJ_REQUIRE(port.openObject(identity, 1, true, false).wait(io.waitScope).code == "DO_ALARM_REBUILDING");
+      auto ended = port.waitForAlarmRebuild(identity);
+      KJ_REQUIRE(!ended.poll(io.waitScope) && !waits.poll(io.waitScope));
+      object.state = DurableLog::ObjectState::LOCAL;
+      rebuild.fulfiller->fulfill();
+      ended.wait(io.waitScope);
+      KJ_REQUIRE(waits.wait(io.waitScope).ready);
+      log.rebuilding.erase(name);
+      port.waitForAlarmRebuild(identity).wait(io.waitScope);
+    }
+    { // A shard that leaves.
+      auto hold = reserve(7);
+      port.shardGone(ns, 0, 1, "test", 0);
+      auto answer = ask(7).wait(io.waitScope);
+      KJ_REQUIRE(!answer.ready && !answer.notReady && answer.code == "DO_SHARD_EPOCH_MISMATCH");
+      KJ_REQUIRE(port.openObject(identity, 1).wait(io.waitScope).code == "DO_SHARD_EPOCH_MISMATCH");
+      hold.neverSent();
+      settle();
+      KJ_REQUIRE(object.holders.empty() && object.dispatchedChannel.empty());
+    }
+    { // What was asked under an earlier epoch of the node. The shard epochs of the two do not have to differ.
+      object.state = DurableLog::ObjectState::LOCAL;
+      object.shardEpoch = 2;
+      fresh();
+      auto again = identity;
+      again.shardEpoch = 2;
+      port.setNodeEpoch(2);
+      KJ_REQUIRE(port.openObject(again, 1).wait(io.waitScope).code == "DO_SHARD_EPOCH_MISMATCH");
+      auto answer = port.reserveObject(again, 1, "d0", 7, "").wait(io.waitScope);
+      KJ_REQUIRE(!answer.ready && !answer.notReady && answer.code == "DO_SHARD_EPOCH_MISMATCH");
+      KJ_REQUIRE(port.openObject(again, 2).wait(io.waitScope).ready);
+      KJ_REQUIRE(port.reserveObject(again, 2, "d0", 7, "").wait(io.waitScope).ready);
+      KJ_REQUIRE(untouched());
+
+      // What is still out when the log ends does nothing.
+      answer = port.reserveObject(again, 2, "d0", 7, "").wait(io.waitScope);
+      auto hold = kj::mv(answer.hold);
+      auto reserved = log.reserveObject(again, "d0", 7);
+      auto own = kj::mv(reserved.hold);
+      auto connection = port.holdConnection(again, "d0", 7);
+      auto ownConnection = log.holdConnection(again, "d0", 7);
+      settle();
+      hold.sent();
+      own.sent();
+      portOwn = nullptr;
+      hold.finish();
+      own.finish();
+      connection = nullptr;
+      ownConnection = nullptr;
+    }
   }
 
   // The restored holder's reseal picks and builds its segments as it did on the event loop, byte for byte. The
@@ -3894,6 +4184,10 @@ struct DurableLogChannelTest {
     store.objects[DO_ROOT_FORMAT_KEY] = DO_ROOT_FORMAT_BYTES;
     DurableRootGuard guard(rootStore, timer, rootStore.get(DO_ROOT_FORMAT_KEY).wait(io.waitScope));
     shards.setRootGuard(guard);
+    shards.onEpochLearned([&](const std::string& ns, uint32_t shard, uint64_t shardEpoch,
+        std::shared_ptr<const ObjectResponse> predecessor) {
+      log.shardEpochLearned(ns, shard, shardEpoch, std::move(predecessor));
+    });
     store.unreadable.insert(DO_ROOT_FORMAT_KEY);
     const auto unavailable = shards.accept(reusedNs, 0, 0, "peer").wait(io.waitScope);
     KJ_REQUIRE(unavailable.code == "STORAGE_UNAVAILABLE" && !store.objects.contains(shardEpochKey(reusedNs, 0, 2)));
@@ -3906,6 +4200,16 @@ struct DurableLogChannelTest {
     const auto response = log.readSourceEpoch(reused, 1, false).wait(io.waitScope);
     KJ_REQUIRE(response->bytes == predecessor && response->lastModifiedUnixMs > 0 &&
         log.recoveryMetadata.started() == started && log.reusedPredecessorEpochs == 1);
+    // It stands for this shard, this ownership and the epoch before it, and for nothing else.
+    for (const auto& [ns, shard, held, source] : std::vector<std::tuple<std::string, uint32_t, uint64_t, uint64_t>>{
+        {reusedNs, 0, 2, 2}, {reusedNs, 0, 3, 1}, {reusedNs, 0, 3, 2}, {reusedNs, 1, 2, 1}, {std::string(64, 'e'), 0, 2, 1}}) {
+      auto other = reused;
+      other.namespaceId = ns;
+      other.shard = shard;
+      other.shardEpoch = held;
+      (void)kj::runCatchingExceptions([&] { log.readSourceEpoch(other, source, false).wait(io.waitScope); });
+      KJ_REQUIRE(log.reusedPredecessorEpochs == 1, shard, held, source);
+    }
     // The same read protects both recovery-only publication and snapshot replacement.
     log.setRootGuard(guard);
     auto& object = log.objects[durableHostName(reusedNs, reused.objectId, 2)];
@@ -4176,10 +4480,6 @@ struct DurableLogChannelTest {
     }
     auto badCrc = tail;
     badCrc.back() ^= 1;
-    shards.onEpochLearned([&](const std::string& ns, uint32_t shard, uint64_t shardEpoch,
-        std::shared_ptr<const ObjectResponse> predecessor) {
-      log.shardEpochLearned(ns, shard, shardEpoch, std::move(predecessor));
-    });
     KJ_REQUIRE(reload(badCrc)->recoveryStates.at(host).exclusions.size() == 1);
     auto reopened = reload(tail);
     const auto& restored = reopened->recoveryStates.at(host);
@@ -4197,16 +4497,6 @@ struct DurableLogChannelTest {
     ++wrongFacet.facetId;
     auto error = kj::runCatchingExceptions([&] {
       reopened->recoveryExcluded(wrongFacet, TransactionPart{2, 2, true});
-    // It stands for this shard, this ownership and the epoch before it, and for nothing else.
-    for (const auto& [ns, shard, held, source] : std::vector<std::tuple<std::string, uint32_t, uint64_t, uint64_t>>{
-        {reusedNs, 0, 2, 2}, {reusedNs, 0, 3, 1}, {reusedNs, 0, 3, 2}, {reusedNs, 1, 2, 1}, {std::string(64, 'e'), 0, 2, 1}}) {
-      auto other = reused;
-      other.namespaceId = ns;
-      other.shard = shard;
-      other.shardEpoch = held;
-      (void)kj::runCatchingExceptions([&] { log.readSourceEpoch(other, source, false).wait(io.waitScope); });
-      KJ_REQUIRE(log.reusedPredecessorEpochs == 1, shard, held, source);
-    }
     });
     KJ_REQUIRE(error != kj::none, "a different identity cannot use an excluded position");
     wal.back().nodeSeq = 6;
@@ -6815,6 +7105,7 @@ int main(int argc, char* argv[]) {
   else if (mode == "epoch-command") coworkerd::DurableLogChannelTest::epochCommand();
   else if (mode == "bounded-stop") coworkerd::DurableLogChannelTest::boundedStop();
   else if (mode == "object-news") coworkerd::DurableLogChannelTest::objectNews();
+  else if (mode == "object-boundary") coworkerd::DurableLogChannelTest::objectBoundary();
   else if (mode == "publish-gate") coworkerd::DurableLogChannelTest::publishGate();
   else if (mode == "recovery-admission") coworkerd::DurableLogChannelTest::recoveryAdmission();
   else if (mode == "recovery-local-tail-slice") coworkerd::DurableLogChannelTest::recoveryLocalTailSlice();

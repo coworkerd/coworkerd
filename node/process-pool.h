@@ -152,6 +152,8 @@ public:
   bool durableAvailable(const std::string& objectKey);
   std::shared_ptr<ProcessCall> selectDurable(const std::string& objectKey);
   std::shared_ptr<ProcessCall> selectReplacement(const ProcessCall& retired);
+  // Whether the generation that was selected for this call is still the one that takes calls.
+  bool takesCalls(const ProcessCall& call);
   // The calls in flight on the durable processes (every live generation).
   uint32_t durableInFlight();
   // The node no longer owns the objects its durable processes run (its membership expired): each live durable generation

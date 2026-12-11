@@ -236,6 +236,62 @@ kj::Promise<DurableTailReply> DurableLogPort::answerTail(DurableTailAsk ask, std
   });
 }
 
+namespace {
+DurableLog::ObjectReady askedTooLate() {
+  return {false, 409, "DO_SHARD_EPOCH_MISMATCH", "the node has registered a newer epoch since"};
+}
+}  // namespace
+
+kj::Promise<DurableLog::ObjectReady> DurableLogPort::openObject(DurableLog::ObjectIdentity object, uint64_t nodeEpoch,
+    bool background, bool waitForRebuild) {
+  return askThrough<DurableLog::ObjectReady>(toLog, toControl,
+      [this, object = std::move(object), nodeEpoch, background, waitForRebuild]() mutable
+      -> kj::Promise<DurableLog::ObjectReady> {
+    if (!durableLog.registeredAt(nodeEpoch)) return askedTooLate();
+    return durableLog.openObject(std::move(object), false, background, waitForRebuild);
+  });
+}
+
+kj::Promise<void> DurableLogPort::waitForAlarmRebuild(DurableLog::ObjectIdentity object) {
+  return askThrough<void>(toLog, toControl, [this, object = std::move(object)]() {
+    return durableLog.waitForAlarmRebuild(object);
+  });
+}
+
+DurableLogPort::ObjectHold::ObjectHold(std::shared_ptr<LoopMailbox> toLog, DurableLog::ObjectHold hold) {
+  auto held = std::make_shared<Place>(kj::mv(hold));
+  left = &held->left;
+  place = kj::heap<RemoteObject<Place>>(kj::mv(toLog), kj::mv(held));
+}
+
+kj::Promise<DurableLogPort::ObjectReservation> DurableLogPort::reserveObject(DurableLog::ObjectIdentity object,
+    uint64_t nodeEpoch, std::string processId, uint64_t generation, std::string definition) {
+  return askThrough<ObjectReservation>(toLog, toControl, [this, object = std::move(object), nodeEpoch,
+      processId = std::move(processId), generation, definition = std::move(definition)]() -> ObjectReservation {
+    if (!durableLog.registeredAt(nodeEpoch)) return {askedTooLate(), {}};
+    auto reserved = durableLog.reserveObject(object, processId, generation, definition);
+    ObjectReservation answer{std::move(static_cast<DurableLog::ObjectReady&>(reserved)), {}};
+    if (answer.ready) answer.hold = ObjectHold(toLog, kj::mv(reserved.hold));
+    return answer;
+  });
+}
+
+kj::Own<void> DurableLogPort::holdConnection(DurableLog::ObjectIdentity object, std::string processId, uint64_t generation) {
+  auto held = kj::heap<RemoteObject<kj::Own<void>>>(toLog, std::make_shared<kj::Own<void>>());
+  held->send([this, object = std::move(object), processId = std::move(processId), generation](kj::Own<void>& connection) {
+    connection = durableLog.holdConnection(object, processId, generation);
+  });
+  return held;
+}
+
+void DurableLogPort::objectFailed(std::string namespaceId, std::string objectId, uint64_t shardEpoch, std::string kind,
+    std::string reason) {
+  toLog->send([this, namespaceId = std::move(namespaceId), objectId = std::move(objectId), shardEpoch,
+      kind = std::move(kind), reason = std::move(reason)]() {
+    durableLog.objectFailed(namespaceId, objectId, shardEpoch, kind, reason);
+  });
+}
+
 kj::Promise<std::optional<DurableLog::SocketOpenAuthority>> DurableLogPort::authorizeSocketOpen(
     DurableLog::ObjectIdentity object, uint64_t generation, uint64_t openId) {
   using Authority = std::optional<DurableLog::SocketOpenAuthority>;

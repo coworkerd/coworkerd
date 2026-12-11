@@ -95,7 +95,52 @@ public:
   kj::Promise<DurableTailReply> answerTail(DurableTailAsk ask, std::string destinationEpoch);
 
   // ---- The objects ----
-  // The answers come in the order of the questions. Each is to be used in the turn in which it arrives.
+  // The answers come in the order of the questions, and what they say can change on their way. Whoever uses one compares
+  // in that turn what only the node knows; everything else is judged by the log once more when the process opens the
+  // files and at each record. A question that was asked before the node registered a newer epoch is refused.
+
+  // Brings the object's files up to date (DurableLog::openObject). It promises nothing: reserveObject() does.
+  kj::Promise<DurableLog::ObjectReady> openObject(DurableLog::ObjectIdentity object, uint64_t nodeEpoch,
+      bool background = false, bool waitForRebuild = true);
+  kj::Promise<void> waitForAlarmRebuild(DurableLog::ObjectIdentity object);
+  // One request's place in the registration of its object (DurableLog::ObjectHold). The log learns at the end of the
+  // hold whether the request left, and until then takes it for one that may arrive. A hold whose answer nobody waits
+  // for any more gives itself back.
+  class ObjectHold {
+  public:
+    ObjectHold() = default;
+    // In the turn in which the request is handed to whoever sends it, before that.
+    void sent() { if (place.get() != nullptr) *left = true; }
+    // Proof that the request did not leave and never will.
+    void neverSent() {
+      if (place.get() != nullptr) *left = false;
+      finish();
+    }
+    // Ends the hold. One that was not sent() never left.
+    void finish() { place = nullptr; }
+
+  private:
+    friend class DurableLogPort;
+    struct Place {
+      ~Place() { if (left) hold.sent(); }
+      DurableLog::ObjectHold hold;
+      bool left = false;
+    };
+    ObjectHold(std::shared_ptr<LoopMailbox> toLog, DurableLog::ObjectHold hold);
+    bool* left = nullptr;  // in the place: written here, and read by the log after the place was given back
+    kj::Own<RemoteObject<Place>> place;
+  };
+  struct ObjectReservation: DurableLog::ObjectReady { ObjectHold hold; };
+  // The check and the registration of one request for this generation of a process (DurableLog::reserveObject).
+  kj::Promise<ObjectReservation> reserveObject(DurableLog::ObjectIdentity object, uint64_t nodeEpoch,
+      std::string processId, uint64_t generation, std::string definition);
+  // Keeps the object with the process that serves one of its WebSockets, until it is dropped.
+  kj::Own<void> holdConnection(DurableLog::ObjectIdentity object, std::string processId, uint64_t generation);
+  // What a WAL frame may take (DurableLog::sqlWalFrameLimitBytes). It follows from the settings alone, so it is no
+  // question.
+  uint64_t sqlWalFrameLimitBytes(const RootStorageRef& storage) const { return durableLog.sqlWalFrameLimitBytes(storage); }
+  // A request to the object failed (DurableLog::objectFailed).
+  void objectFailed(std::string namespaceId, std::string objectId, uint64_t shardEpoch, std::string kind, std::string reason);
   kj::Promise<std::optional<DurableLog::SocketOpenAuthority>> authorizeSocketOpen(DurableLog::ObjectIdentity object,
       uint64_t generation, uint64_t openId);
 

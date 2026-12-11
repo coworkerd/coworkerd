@@ -3861,6 +3861,12 @@ std::shared_ptr<ProcessCall> ProcessPool::selectReplacement(const ProcessCall& r
   }
   return {};
 }
+bool ProcessPool::takesCalls(const ProcessCall& call) {
+  impl->refresh();
+  for (const auto& slot: impl->slots)
+    if (slot.current == call.process) return slot.current && impl->readyForDispatch(*slot.current);
+  return false;
+}
 uint32_t ProcessPool::durableInFlight() {
   impl->refresh();
   uint32_t calls = 0;

@@ -1361,6 +1361,7 @@ DurableLog::DurableLog(Settings settingsParam, const ObjectStoreConfig& storeCon
 
 DurableLog::~DurableLog() noexcept(false) {
   stopped = true;
+  *present = nullptr;
   if (rebuildFileWorkers) rebuildFileWorkers->stop();
   segmentCache.reset();
   if (recoveryFd >= 0) ::close(recoveryFd);
@@ -6109,24 +6110,32 @@ kj::Promise<void> DurableLog::dropColdFiles(uint64_t reservedBytes) {
 
 DurableLog::ObjectReady DurableLog::prepareObjectDispatch(
     Object* object, const ObjectIdentity& identity, const std::string& target, std::string_view definition) {
-  if ((startupAttempted && !startupReady) || epochChanging || recoveryWriteFailed)
-    return {false, 503, "STORAGE_UNAVAILABLE", "the node's recovery log is not ready"};
+  const auto notReady = [](std::string code, std::string reason) {
+    ObjectReady result{false, 503, std::move(code), std::move(reason)};
+    result.notReady = true;
+    return result;
+  };
+  if (recoveryWriteFailed) return {false, 503, "STORAGE_UNAVAILABLE", "the node's recovery log is not ready"};
+  if ((startupAttempted && !startupReady) || epochChanging)
+    return notReady("STORAGE_UNAVAILABLE", "the node's recovery log is not ready");
   if (judgeLease().verdict == LeaseTracker::Verdict::EXPIRED)
     return {false, 503, "DO_OWNER_EXPIRED", "this node's membership expired: it holds no shard until it registers again"};
   if (ownerFenced(identity.namespaceId, identity.shard, identity.shardEpoch) ||
       (object != nullptr && (object->shardEpoch != identity.shardEpoch || object->state == ObjectState::GONE)))
     return {false, 409, "DO_SHARD_EPOCH_MISMATCH", "the object's shard ownership changed before dispatch"};
   if (object == nullptr || object->state != ObjectState::LOCAL)
-    return {false, 503, "DO_RECOVERING", "the object needs recovery before dispatch"};
+    return notReady("DO_RECOVERING", "the object needs recovery before dispatch");
   const auto selectedChannel = channels.find(target);
-  if (selectedChannel == channels.end() || !selectedChannel->second.open ||
-      selectedChannel->second.pid == 0) {
+  // A process that has just been started: its first message is still to be read.
+  if (selectedChannel != channels.end() && selectedChannel->second.open && selectedChannel->second.pid == 0)
+    return notReady("DO_UNAVAILABLE", "the selected durable generation has not introduced itself yet");
+  if (selectedChannel == channels.end() || !selectedChannel->second.open) {
     ObjectReady result{false, 503, "STORAGE_UNAVAILABLE", "the selected durable generation has no replication channel"};
     result.channelMissing = true;
     return result;
   }
   if (selectedChannel->second.draining)
-    return {false, 503, "DO_UNAVAILABLE", "the selected durable generation is draining"};
+    return notReady("DO_UNAVAILABLE", "the selected durable generation is draining");
   for (const auto& [id, channel] : channels) {
     if (id == target) continue;
     if (object->dispatchedChannel == id)
@@ -6209,12 +6218,13 @@ DurableLog::ObjectHold& DurableLog::ObjectHold::operator=(ObjectHold&& other) no
 void DurableLog::ObjectHold::sent() { unsent = false; }
 
 void DurableLog::ObjectHold::neverSent() {
-  if (auto* held = std::exchange(log, nullptr)) held->objectNeverSent(objectName, channel, expectedOpen);
+  if (const auto held = std::exchange(log, nullptr); held && *held)
+    (*held)->objectNeverSent(objectName, channel, expectedOpen);
 }
 
 void DurableLog::ObjectHold::finish() {
   if (unsent) return neverSent();
-  if (auto* held = std::exchange(log, nullptr)) held->objectRequestFinished(objectName, channel);
+  if (const auto held = std::exchange(log, nullptr); held && *held) (*held)->objectRequestFinished(objectName, channel);
 }
 
 std::vector<std::string> DurableLog::drainThreadedNamespaces(const std::vector<std::string>& namespaces) {
@@ -6262,14 +6272,16 @@ void DurableLog::objectRequestFinished(const std::string& objectName, const std:
   if (object->dispatchedChannel == channel) object->dispatchSent = true;
 }
 
-void DurableLog::objectConnectionOpened(const ObjectIdentity& identity, const std::string& processId, uint64_t generation) {
-  if (auto* object = objectOf(durableHostName(identity.namespaceId, identity.objectId, identity.dataEpoch)))
-    ++object->holders[processId + "-" + std::to_string(generation)].connections;
-}
-
-void DurableLog::objectConnectionClosed(const ObjectIdentity& identity, const std::string& processId, uint64_t generation) {
-  if (auto* object = objectOf(durableHostName(identity.namespaceId, identity.objectId, identity.dataEpoch)))
-    finishObjectHolder(*object, processId + "-" + std::to_string(generation), true);
+kj::Own<void> DurableLog::holdConnection(const ObjectIdentity& identity, const std::string& processId, uint64_t generation) {
+  auto name = durableHostName(identity.namespaceId, identity.objectId, identity.dataEpoch);
+  auto channel = processId + "-" + std::to_string(generation);
+  auto* object = objectOf(name);
+  if (object == nullptr) return {};
+  ++object->holders[channel].connections;
+  return kj::heap(kj::defer([log = present, name = std::move(name), channel = std::move(channel)]() {
+    if (*log == nullptr) return;
+    if (auto* object = (*log)->objectOf(name)) (*log)->finishObjectHolder(*object, channel, true);
+  }));
 }
 
 void DurableLog::channelRequestEnded(const std::string& processId) {
@@ -9132,9 +9144,19 @@ uint64_t DurableLog::knownEpoch(const std::string& namespaceId, uint32_t shard) 
       fence == ownerFenceThrough.end() ? 0 : fence->second + 1);
 }
 
+void DurableLog::shardEpochLearned(const std::string& namespaceId, uint32_t shard, uint64_t shardEpoch,
+    std::shared_ptr<const ObjectResponse> predecessor) {
+  const std::pair key{namespaceId, shard};
+  auto& known = learnedShardEpochs[key];
+  known = std::max(known, shardEpoch);
+  if (predecessor) predecessorEpochs[key] = {shardEpoch, std::move(predecessor)};
+}
+
 uint32_t DurableLog::fenceOwner(const std::string& namespaceId, uint32_t shard, uint64_t through,
     const std::string& reason, bool notifyShard) {
   if (!through) return 0;
+  if (const auto held = predecessorEpochs.find({namespaceId, shard});
+      held != predecessorEpochs.end() && held->second.heldEpoch <= through) predecessorEpochs.erase(held);
   auto& boundary = ownerFenceThrough[{namespaceId, shard}];
   if (through > boundary) {
     boundary = through;
@@ -9144,19 +9166,9 @@ uint32_t DurableLog::fenceOwner(const std::string& namespaceId, uint32_t shard, 
   }
   // A shard a peer's fenced refusal made this node check is lost once the fence covers the refused record.
   if (!lostShardChecks.empty()) {
-void DurableLog::shardEpochLearned(const std::string& namespaceId, uint32_t shard, uint64_t shardEpoch,
-    std::shared_ptr<const ObjectResponse> predecessor) {
-  const std::pair key{namespaceId, shard};
-  auto& known = learnedShardEpochs[key];
-  known = std::max(known, shardEpoch);
-  if (predecessor) predecessorEpochs[key] = {shardEpoch, std::move(predecessor)};
-}
-
     if (const auto watched = lostShardChecks.find({namespaceId, shard});
         watched != lostShardChecks.end() && watched->second <= boundary) {
       ++fencedShardsLost;
-  if (const auto held = predecessorEpochs.find({namespaceId, shard});
-      held != predecessorEpochs.end() && held->second.heldEpoch <= through) predecessorEpochs.erase(held);
       log("shard-lost-fenced", "\"namespaceId\":" + quote(namespaceId) + ",\"shard\":" + std::to_string(shard) +
           ",\"shardEpoch\":\"" + std::to_string(watched->second) + "\"");
       lostShardChecks.erase(watched);
