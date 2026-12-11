@@ -574,6 +574,7 @@ struct AdmissionSlot {
   bool threadedSql = false;
   coworkerd::DurableLog::ObjectIdentity durableObject;
   coworkerd::DurableLog* durableLog = nullptr;
+  coworkerd::DurableLog::ObjectHold objectHold;
   struct ObjectActivity { std::string key; uint16_t hops; };
   std::optional<ObjectActivity> objectActivity;
   std::string durableDefinition;
@@ -2871,7 +2872,7 @@ public:
           if (const auto* space = desiredState.state().durableNamespace(version->workerId, name);
               space != nullptr && space->status == "active") trackRootNamespace(space->id);
       }
-      auto checked = durableLog.checkObjectDispatch({target.namespaceId, target.objectId, coworkerd::tenantOf(version->workerId),
+      auto checked = durableLog.reserveObject({target.namespaceId, target.objectId, coworkerd::tenantOf(version->workerId),
           target.dataEpoch, target.shardEpoch, target.shard}, process->processId, process->generation,
           process->threadedDurableRole() ? std::string_view(root->fingerprint) : std::string_view());
       if (!checked.ready) {
@@ -2889,6 +2890,7 @@ public:
         }
         throw DurableDispatchRefused{std::move(checked)};
       }
+      slot->objectHold = std::move(checked.hold);
     }
     const auto nowMonotonicMs = monotonicTimeMs();
     expireLeases(nowMonotonicMs);
@@ -9219,10 +9221,7 @@ private:
         }
       }
       auto opened = server.openDurable(version, target, request.allocation, slot, durableLog, retired.get());
-      if (!disposable) {
-        durableLog.objectDispatched({target.namespaceId, target.objectId, coworkerd::tenantOf(version->workerId),
-            target.dataEpoch, target.shardEpoch, target.shard}, slot->process->processId, slot->process->generation);
-      }
+      slot->objectHold.sent();
       // A durable HTTP response can return admission before this activity ends.
       slot->beginObjectActivity(target.key(), target.hops);
       slot->outcome = [this, line, target, process = slot->process, started](uint status, const std::string& code) {
