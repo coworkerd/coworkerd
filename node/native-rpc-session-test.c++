@@ -5,6 +5,8 @@
 #include <sys/socket.h>
 
 #include <algorithm>
+#include <chrono>
+#include <cstdio>
 #include <future>
 #include <string>
 #include <vector>
@@ -938,18 +940,27 @@ void exerciseLargeNativeJsValue() {
 }  // namespace
 
 int main() {
-  exerciseSession();
-  exerciseIdleEviction();
-  exerciseExecutionReceipts();
-  exerciseDurableExecutionRefusals();
-  exerciseExistingExecutionHint();
-  rejectStaleRegistration();
-  reportRegistrationResource();
-  reportRegistrationUnavailable();
-  exerciseNativeWebSocket();
+  auto run = [](const char* name, auto&& test) {
+    KJ_CONTEXT(name);
+    const auto start = std::chrono::steady_clock::now();
+    std::fprintf(stderr, "RUN %s\n", name);
+    test();
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - start).count();
+    std::fprintf(stderr, "PASS %s (%lld ms)\n", name, static_cast<long long>(elapsed));
+  };
+  run("session", exerciseSession);
+  run("idle eviction", exerciseIdleEviction);
+  run("execution receipts", exerciseExecutionReceipts);
+  run("durable execution refusals", exerciseDurableExecutionRefusals);
+  run("existing execution hint", exerciseExistingExecutionHint);
+  run("stale registration", rejectStaleRegistration);
+  run("registration resource", reportRegistrationResource);
+  run("registration unavailable", reportRegistrationUnavailable);
+  run("native WebSocket", [] { exerciseNativeWebSocket(); });
   // The advertised logical-message maximum crosses the bounded native wire
   // window in fragments. Both payload kinds retain credit until delivery.
-  exerciseNativeWebSocket(32u << 20, 32u << 20);
-  exerciseNativeBodyWindow();
-  exerciseLargeNativeJsValue();
+  run("maximum native WebSocket", [] { exerciseNativeWebSocket(32u << 20, 32u << 20); });
+  run("native body window", exerciseNativeBodyWindow);
+  run("large native JS value", exerciseLargeNativeJsValue);
 }
