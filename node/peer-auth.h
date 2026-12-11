@@ -6,6 +6,7 @@
 #include <kj/async-io.h>
 #include <kj/compat/http.h>
 
+#include <atomic>
 #include <map>
 #include <string>
 #include <string_view>
@@ -63,8 +64,13 @@ public:
   void sessionRetired(const std::string& keyTag);
   // Changes whenever the signing key does: connections opened with an older one are not reused.
   uint64_t signingGeneration() const { return generation; }
+  // Lock-free cross-loop observation of signing key rotation and enablement.
+  uint64_t signingGenerationAtomic() const { return atomicGeneration.load(std::memory_order_acquire); }
+  bool enabledAtomic() const { return authEnabled; }
 
   // Re-reads the key file when it changes; retires removed keys.
+  bool checkReload();
+  void advanceRetirements();
   kj::Promise<void> run();
   std::string json() const;
   std::string memoryJson() const;
@@ -92,6 +98,8 @@ private:
   kj::Timer& timer;
   std::vector<Key> keys;
   std::string signature;  // of the key file as last read
+  const bool authEnabled = false;
+  std::atomic<uint64_t> atomicGeneration{1};
   uint64_t generation = 1, reloads = 0, reloadFailures = 0, signedRequests = 0, retiredSessions = 0;
   std::string lastReloadError;
   std::map<std::string, double> nonces;  // nonce -> when it can be forgotten (ms)

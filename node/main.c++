@@ -49,7 +49,11 @@
 #include "egress-lease.h"
 #include "json.h"
 #include "peer-auth.h"
+#include "peer-avoidance.h"
+#include "peer-execution.h"
 #include "peer-liveness.h"
+#include "peer-purpose-router.h"
+#include "peer-session-budget.h"
 #include "request-lease.h"
 #include "tenancy.h"
 #include "tenant-manifest.h"
@@ -2237,11 +2241,16 @@ public:
     return value;
   }
 
-  void observeRefusal(const InvocationRejection& refusal, const std::string& source = "localBinding") {
-    ++placementRejections[refusal.code];
-    if (refusal.code == "QUARANTINE_UNAVAILABLE") decision("quarantineUnavailable", source == "localIngress" || source == "peerIngress");
-    ++placementRejectionReasons[cleanReason(refusal.reason)];
-    observeLocalRefusal(refusal, source);
+  void observeRefusal(const InvocationRejection& refusal, const std::string& source = "localBinding",
+      uint64_t count = 1) {
+    placementRejections[refusal.code] += count;
+    if (refusal.code == "QUARANTINE_UNAVAILABLE") {
+      for (uint64_t i = 0; i < count; ++i) {
+        decision("quarantineUnavailable", source == "localIngress" || source == "peerIngress");
+      }
+    }
+    placementRejectionReasons[cleanReason(refusal.reason)] += count;
+    observeLocalRefusal(refusal, source, count);
   }
 
   void observeLocalRefusal(const InvocationRejection& refusal, const std::string& source,
@@ -2836,6 +2845,15 @@ public:
     return releasePreparedIngress(prepared);
   }
 
+  std::optional<coworkerd::ExecutionGrant> releasePeerExecution(RootPreparation& preparation) {
+    if (!preparation.is<PreparedExecution>()) return {};
+    auto& prepared = preparation.get<PreparedExecution>();
+    KJ_REQUIRE(prepared.owner == this, "peer preparation was already released or has another owner");
+    KJ_REQUIRE(!prepared.grant.direct, "a preparation for another loop needs the mailbox grant");
+    if (!transferablePeer(prepared)) return {};
+    return releasePreparedPeer(prepared);
+  }
+
   // This performs the control-plane part of a root dispatch without opening a
   // native socket or constructing a native capability. It remains control-owned
   // until its owned grant and reserved returns are delivered to a transport.
@@ -3268,7 +3286,7 @@ public:
         allocation.pins, std::move(slot), std::move(process), allocation.ingressServerId, check.coldLoaded, nullptr, nullptr, mailbox);
   }
 
-  OpenEvent openForwarded(
+  ExecutionPreparation prepareForwarded(
       std::shared_ptr<const VersionDefinition> version,
       std::string treeId,
       std::string parentInvocationId,
@@ -3278,7 +3296,7 @@ public:
       uint64_t orderSequence,
       SharedVersionPins pins, std::shared_ptr<AdmissionSlot> slot = {},
       bool ingressRoot = false, std::string ingressServerId = {}, const LoadCheck& check = {},
-      std::shared_ptr<coworkerd::RequestLease> requestLease = {}) {
+      std::shared_ptr<coworkerd::RequestLease> requestLease = {}, bool mailbox = false) {
     auto process = selectProcess(version->workerId);
     const auto nowMonotonicMs = monotonicTimeMs();
     expireLeases(nowMonotonicMs);
@@ -3294,7 +3312,7 @@ public:
     InvocationLeaseState lease{treeId, budget, depth, expiresAtMonotonicMs, pins, ingressServerId};
     lease.requestLease = std::move(requestLease);
     leases.add(invocationId, std::move(lease));
-    return execute(
+    return prepareExecution(
         std::move(version),
         sequence,
         std::move(invocationId),
@@ -3306,7 +3324,25 @@ public:
         budget.subrequestLimit,
         depth,
         expiresAtMonotonicMs,
-        pins, std::move(slot), std::move(process), std::move(ingressServerId), check.coldLoaded);
+        pins, std::move(slot), std::move(process), std::move(ingressServerId), check.coldLoaded,
+        nullptr, nullptr, mailbox);
+  }
+
+  OpenEvent openForwarded(
+      std::shared_ptr<const VersionDefinition> version,
+      std::string treeId,
+      std::string parentInvocationId,
+      uint16_t depth,
+      double expiresAtMonotonicMs,
+      uint64_t callSequence,
+      uint64_t orderSequence,
+      SharedVersionPins pins, std::shared_ptr<AdmissionSlot> slot = {},
+      bool ingressRoot = false, std::string ingressServerId = {}, const LoadCheck& check = {},
+      std::shared_ptr<coworkerd::RequestLease> requestLease = {}) {
+    return startExecutionPreparation(prepareForwarded(
+        std::move(version), std::move(treeId), std::move(parentInvocationId), depth, expiresAtMonotonicMs,
+        callSequence, orderSequence, std::move(pins), std::move(slot), ingressRoot,
+        std::move(ingressServerId), check, std::move(requestLease)));
   }
 
   void recordForward(
@@ -3401,6 +3437,13 @@ private:
         !prepared.threadedDurable && prepared.durableBudget == kj::none;
   }
 
+  bool transferablePeer(const PreparedExecution& prepared) const {
+    return prepared.owner == this && prepared.grant.nativeStart.has_value() &&
+        prepared.slot && !prepared.slot->durable &&
+        !prepared.slot->threadedSql && !prepared.slot->nativeProps &&
+        !prepared.threadedDurable && prepared.durableBudget == kj::none;
+  }
+
   void trackPreparedExecution(PreparedExecution& prepared) {
     KJ_REQUIRE(prepared.owner == this, "execution preparation belongs to another control owner");
     runtime.trackExecution(prepared.process, prepared.grant,
@@ -3421,7 +3464,7 @@ private:
 
   void bindPreparedHttp(PreparedExecution& prepared) {
     auto slot = prepared.slot;
-    KJ_REQUIRE(slot != nullptr && slot->root && !slot->durable && !slot->threadedSql);
+    KJ_REQUIRE(slot != nullptr && !slot->durable && !slot->threadedSql);
     runtime.bindExecutionHttp(prepared.grant, {
       [slot] { slot->decide(true); },
       [slot] { slot->finish(); },
@@ -3451,6 +3494,16 @@ private:
       std::thread([owned = std::move(prepared.grant)] {}).join();
       throw ProcessUnavailable{false, "released execution abandoned before submission"};
     }
+    return std::move(prepared.grant);
+  }
+
+  coworkerd::ExecutionGrant releasePreparedPeer(PreparedExecution& prepared) {
+    KJ_REQUIRE(transferablePeer(prepared), "peer preparation is not transferable");
+    trackPreparedExecution(prepared);
+    bindPreparedHttp(prepared);
+    runtime.claimTrackedExecution(prepared.process, prepared.grant, prepared.slot->requestLease);
+    prepared.owner = nullptr;
+    if (prepared.deferredDecision) prepared.deferredDecision(true);
     return std::move(prepared.grant);
   }
 
@@ -4227,6 +4280,10 @@ public:
     ++receivedPeerInvocations;
     ++peerOrigins[originServerId];
   }
+  void observePeerLoopGrant() { ++peerLoopGrants; }
+  void observePeerLegacyFallback() { ++peerLegacyFallbacks; }
+  uint64_t peerLoopGrantCount() const { return peerLoopGrants; }
+  uint64_t peerLegacyFallbackCount() const { return peerLegacyFallbacks; }
 
   // Trial loads: a deployment asks this Server to load a version before
   // its pointer flips. The probe takes the ordinary process selection
@@ -4700,6 +4757,8 @@ private:
   uint64_t versionPinMismatchRejections = 0;
   uint64_t placementHopRejections = 0;
   uint64_t receivedPeerInvocations = 0;
+  uint64_t peerLoopGrants = 0;
+  uint64_t peerLegacyFallbacks = 0;
   uint64_t remoteInvocationBytes = 0;
   size_t remoteInvocationPinCount = 0;
   std::map<std::string, uint64_t> peerOrigins;
@@ -4914,13 +4973,16 @@ rpc::EventDispatcher::Client rejectedDispatcher(capnp::HttpOverCapnpFactory& fac
       factory, headers, refusal.status, statusText(refusal.status), refusalBody(refusal, deadline, d1Error), refusal.code));
 }
 
-void writeRefusal(rpc::InvocationOpenResult::Builder result, const InvocationRejection& value) {
-  auto refusal = result.initRejected();
+void writeRejection(rpc::InvocationRejection::Builder refusal, const InvocationRejection& value) {
   refusal.setCode(value.code.c_str()); refusal.setReason(cleanReason(value.reason).c_str());
   refusal.setInFlight(value.inFlight);
   refusal.setLimit(value.limit); refusal.setAvoidMs(value.avoidMs); refusal.setStatus(value.status);
   refusal.setNotExecuted(value.notExecuted); refusal.setRetryable(value.retryable);
   if (!value.category.empty()) refusal.setCategory(value.category.c_str());
+}
+
+void writeRefusal(rpc::InvocationOpenResult::Builder result, const InvocationRejection& value) {
+  writeRejection(result.initRejected(), value);
 }
 
 InvocationRejection readRefusal(rpc::InvocationRejection::Reader value) {
@@ -6659,6 +6721,9 @@ struct InvocationAttempt {
   std::optional<InvocationRejection> failure;
   bool retryable = false;
   bool connectionFailure = false;
+  double attemptStartedAtMs = 0;
+  double sessionOpenedAtMs = 0;
+  std::string memberIdentity;
 };
 
 struct RemoteInvocationData {
@@ -6790,6 +6855,8 @@ class PeerConnection final {
 public:
   PeerConnection(
       uint64_t generation,
+      double openedAtMs,
+      std::unique_ptr<coworkerd::InvocationSocketCredit> socketCredit,
       kj::Own<kj::NetworkAddress> address,
       kj::Own<kj::HttpClient> connector,
       kj::Own<kj::AsyncIoStream> stream,
@@ -6797,6 +6864,8 @@ public:
       rpc::PeerServer::Client peer,
       const coworkerd::PeerAuth& auth)
       : generation(generation),
+        openedAt(openedAtMs),
+        socketCredit(std::move(socketCredit)),
         address(std::move(address)),
         connector(std::move(connector)),
         stream(std::move(stream)),
@@ -6807,6 +6876,7 @@ public:
   rpc::PeerServer::Client& client() {
     return peer;
   }
+  double openedAtMs() const { return openedAt; }
   void setOwnerTailSupport(bool supported) { ownerTailSupport = supported; }
   bool supportsOwnerTail() const { return ownerTailSupport; }
   void setPeerCapabilities(coworkerd::PeerCapabilities bits) { peerCapabilities = bits; }
@@ -6849,6 +6919,8 @@ public:
 
 private:
   uint64_t generation;
+  double openedAt = 0;
+  std::unique_ptr<coworkerd::InvocationSocketCredit> socketCredit;
   kj::Own<kj::NetworkAddress> address;
   kj::Own<kj::HttpClient> connector;
   kj::Own<kj::AsyncIoStream> stream;
@@ -7089,9 +7161,16 @@ class PeerForwarder final {
 public:
   coworkerd::RpcMessageCounts& messageCounts() { return rpcMessages; }
   coworkerd::PeerLivenessClock& livenessClock() { return peerClock; }
+  void setExtraMessageCounts(std::function<std::pair<uint64_t, uint64_t>()> callback) {
+    extraMessageCounts = std::move(callback);
+  }
+  void countPeerUnavailable(const std::string& targetServerId) {
+    ++peerStates[targetServerId].peerUnavailableResponses;
+  }
   std::string messageCountsJson() const {
-    return "{\"sent\":" + std::to_string(rpcMessages.sent) + ",\"received\":" +
-        std::to_string(rpcMessages.received) + "}";
+    const auto extra = extraMessageCounts ? extraMessageCounts() : std::pair<uint64_t, uint64_t>{0, 0};
+    return "{\"sent\":" + std::to_string(rpcMessages.sent + extra.first) + ",\"received\":" +
+        std::to_string(rpcMessages.received + extra.second) + "}";
   }
 
   PeerForwarder(
@@ -7100,13 +7179,15 @@ public:
       kj::Timer& timer,
       const kj::HttpHeaderTable& headerTable,
       capnp::HttpOverCapnpFactory& factory,
-      coworkerd::PeerAuth& peerAuth, coworkerd::PeerCapabilities advertisedCapabilities)
+      coworkerd::PeerAuth& peerAuth, coworkerd::PeerCapabilities advertisedCapabilities,
+      std::shared_ptr<coworkerd::InvocationSocketBudget> invocationSockets = {})
       : server(server),
         network(network),
         timer(timer),
         headerTable(headerTable),
         factory(factory),
-        peerAuth(peerAuth), advertisedCapabilities(advertisedCapabilities) {}
+        peerAuth(peerAuth), advertisedCapabilities(advertisedCapabilities),
+        invocationSockets(std::move(invocationSockets)) {}
 
   coworkerd::PeerCapabilities localPeerCapabilities() const { return advertisedCapabilities; }
 
@@ -7301,6 +7382,7 @@ public:
     const auto address = peer->address;
     const auto epoch = peer->epoch;
     const auto deadline = invocation.expiresAtMonotonicMs;
+    const auto attemptStartedAtMs = monotonicTimeMs();
     if (remainingLeaseMs(deadline) == 0) {
       server.rejectExpiredLease("lease expired before forwarding");
       co_return InvocationAttempt{nullptr, server.refusal("LEASE_EXPIRED", "lease expired before forwarding", 410), true};
@@ -7312,9 +7394,11 @@ public:
       auto reason = "peer unavailable node=" + targetServerId + " detail=" + error.getDescription().cStr();
       server.rejectPeerUnavailable(reason);
       ++peerStates[targetServerId].peerUnavailableResponses;
-      co_return InvocationAttempt{nullptr, server.refusal("PEER_UNAVAILABLE", reason), true, true};
+      co_return InvocationAttempt{nullptr, server.refusal("PEER_UNAVAILABLE", reason), true, true,
+          attemptStartedAtMs, 0, identity};
     }
     auto connection = KJ_ASSERT_NONNULL(connected).addRef();
+    const auto sessionOpenedAtMs = connection->openedAtMs();
     auto current = server.member(targetServerId);
     // A watch update may observe re-registration while the connection opens.
     // Keep the captured epoch; the receiver knows whether this instance held it.
@@ -7371,7 +7455,8 @@ public:
       if (result.isRejected()) {
         auto refused = readRefusal(result.getRejected());
         const bool retry = rerouteAfter(refused);
-        co_return InvocationAttempt{nullptr, std::move(refused), retry};
+        co_return InvocationAttempt{nullptr, std::move(refused), retry, false,
+            attemptStartedAtMs, sessionOpenedAtMs, identity};
       }
       auto proxy = kj::heap<PeerProxyEventDispatcher>(
           result.getAccepted(), connection.addRef(), factory, headerTable, targetServerId, deadline);
@@ -7404,6 +7489,7 @@ public:
     }
     const auto identity = address + "#" + std::to_string(invocation.destinationEpoch);
     const auto deadline = invocation.allocation ? invocation.allocation->expiresAtMonotonicMs : server.rootDeadline();
+    const auto attemptStartedAtMs = monotonicTimeMs();
     if (remainingLeaseMs(deadline) == 0) {
       server.rejectExpiredLease("lease expired before forwarding");
       co_return InvocationAttempt{nullptr, server.refusal("LEASE_EXPIRED", "lease expired before forwarding", 410), true};
@@ -7415,9 +7501,11 @@ public:
       auto reason = "peer unavailable node=" + targetServerId + " detail=" + error.getDescription().cStr();
       server.rejectPeerUnavailable(reason);
       ++peerStates[targetServerId].peerUnavailableResponses;
-      co_return InvocationAttempt{nullptr, server.refusal("PEER_UNAVAILABLE", reason), true, true};
+      co_return InvocationAttempt{nullptr, server.refusal("PEER_UNAVAILABLE", reason), true, true,
+          attemptStartedAtMs, 0, identity};
     }
     auto connection = KJ_ASSERT_NONNULL(connected).addRef();
+    const auto sessionOpenedAtMs = connection->openedAtMs();
     auto request = connection->client().openObjectInvocationRequest();
     auto remote = request.initInvocation();
     const auto& target = invocation.target;
@@ -7496,7 +7584,8 @@ public:
       if (result.isRejected()) {
         auto refused = readRefusal(result.getRejected());
         const bool retry = rerouteAfter(refused);
-        co_return InvocationAttempt{nullptr, std::move(refused), retry};
+        co_return InvocationAttempt{nullptr, std::move(refused), retry, false,
+            attemptStartedAtMs, sessionOpenedAtMs, identity};
       }
       co_return InvocationAttempt{rpc::EventDispatcher::Client(kj::heap<PeerProxyEventDispatcher>(
           result.getAccepted(), connection.addRef(), factory, headerTable, targetServerId, deadline,
@@ -7513,19 +7602,14 @@ public:
   }
 
   std::string avoidanceJson() const {
-    std::ostringstream out; out << "["; size_t index = 0;
-    for (const auto& [id, value] : avoidance) if (value.until > monotonicTimeMs()) {
-      if (index++) out << ',';
-      out << "{\"nodeId\":\"" << id << "\",\"untilMonotonicMs\":" << std::setprecision(17) << value.until
-          << ",\"remainingMs\":" << value.until - monotonicTimeMs() << ",\"failures\":" << value.failures << "}";
-    }
-    out << "]"; return out.str();
+    return avoidance.json(monotonicTimeMs());
   }
 
   // `forwarded`: the call went to another node; `placedOn`: the node it went to.
   kj::Promise<rpc::EventDispatcher::Client> place(std::shared_ptr<const VersionDefinition> version,
       ChildAllocation allocation, bool* forwarded = nullptr, std::string* placedOn = nullptr,
-      std::function<kj::Promise<OpenEvent>(ServerCore::RootPreparation, std::shared_ptr<AdmissionSlot>)> localOpen = {}) {
+      std::function<kj::Promise<OpenEvent>(ServerCore::RootPreparation, std::shared_ptr<AdmissionSlot>)> localOpen = {},
+      std::function<kj::Promise<InvocationAttempt>(std::string, RemoteInvocationData)> remoteOpen = {}) {
     if (allocation.timing) allocation.timing->treeId = allocation.treeId;
     pathMark(allocation.timing, "placement-start");
     const auto& config = server.placementConfig();
@@ -7539,8 +7623,7 @@ public:
     const bool selfRanked = std::find(ranked.begin(), ranked.end(), config.serverId) != ranked.end();
     auto ordered = coworkerd::placementOrder(ranked, config.serverId, lastResort, home, selfRanked);
     if (forwarded) *forwarded = false;
-    auto avoidedHome = avoidance.find(home);
-    bool homeFailed = avoidedHome != avoidance.end() && avoidedHome->second.until > monotonicTimeMs();
+    bool homeFailed = avoidance.avoided(home, monotonicTimeMs());
     bool localFirst = coworkerd::chooseHotLocalPlacement(lastResort, selfRanked,
         [&] { return server.hot(version->definitionHash); }, [&] {
           return !server.admission(version->workerId, allocation.ingressRoot,
@@ -7561,7 +7644,7 @@ public:
     // Preserve Home -> local -> ranked order within both avoidance partitions.
     // A hot, admitted local version stays first; no candidate is removed.
     coworkerd::orderByPlacementAvoidance(ordered, localFirst, [this](const auto& id) {
-      auto found = avoidance.find(id); return found == avoidance.end() || found->second.until <= monotonicTimeMs();
+      return !avoidance.avoided(id, monotonicTimeMs());
     });
     server.decisionTiming(decisionStart);
     pathMark(allocation.timing, "placement-decision");
@@ -7674,8 +7757,7 @@ public:
         const bool localLast = server.lastResort();
         coworkerd::orderSaturationFallbacks(saturated, nextSaturationFallback++, [&](const auto& nodeId) {
           if (localLast && nodeId == config.serverId) return 2;
-          auto found = avoidance.find(nodeId);
-          return found != avoidance.end() && found->second.until > now ? 1 : 0;
+          return avoidance.avoided(nodeId, now) ? 1 : 0;
         });
       }
       const auto& id = fallback ? saturated[i - firstPassSize] : ordered[i];
@@ -7683,6 +7765,7 @@ public:
       InvocationAttempt result;
       const auto startedAt = wallTimeMsForTest();
       if (id == config.serverId) result = co_await attemptHere(preferIdle);
+      else if (remoteOpen) result = co_await remoteOpen(id, invocationFor(hops, preferIdle));
       else result = co_await tryOpen(id, invocationFor(hops, preferIdle));
       server.observeAttempt(id, allocation.ingressRoot, result.failure);
       if (id == config.serverId && result.failure && result.retryable)
@@ -7712,7 +7795,7 @@ public:
         server.loadFailed(*version, *result.failure, id, allocation.ingressRoot ? "ingress" : "binding",
             result.retryable && i + 1 < firstPassSize + saturated.size());
       if (!result.failure) {
-        avoidance.erase(id);
+        avoidance.clear(id);
         if (forwarded) *forwarded = id != config.serverId;
         if (placedOn) *placedOn = id;
         if (fallback) server.decision("saturationFallback", allocation.ingressRoot);
@@ -7740,10 +7823,16 @@ public:
         packagesUnavailable = packagesUnavailable && refusal.code == "LOAD_FAILED" &&
             refusal.category == PACKAGE_UNAVAILABLE;
         if (!coworkerd::placementSaturationRefusal(refusal.code)) {
-          auto& avoid = avoidance[id];
-          const auto delay = coworkerd::advancePlacementAvoidance(avoid.failures, refusal.avoidMs,
-              result.connectionFailure, config.connectBackoffMs, config.avoidMaxMs);
-          avoid.until = monotonicTimeMs() + delay;
+          avoidance.recordFailure(id, {
+              monotonicTimeMs(),
+              result.attemptStartedAtMs,
+              result.sessionOpenedAtMs,
+              result.memberIdentity,
+              refusal.avoidMs,
+              result.connectionFailure,
+              config.connectBackoffMs,
+              config.avoidMaxMs,
+          });
         }
       }
       if (i + 1 < firstPassSize + saturated.size()) server.reroute(result.failure->code);
@@ -7774,8 +7863,7 @@ private:
     for (const auto& [id, pin] : *pins) value += id + "\n" + pin.definitionHash + "\n";
     return sha256Hex(value);
   }
-  struct Avoidance { double until = 0; uint32_t failures = 0; };
-  std::map<std::string, Avoidance> avoidance;
+  coworkerd::PeerAvoidanceTable avoidance;
   uint64_t nextSaturationFallback = 0;
 
   struct PeerState: coworkerd::PeerConnectionReuse<PeerConnection> {
@@ -7868,49 +7956,53 @@ private:
       uint64_t generation,
       uint32_t timeoutMs) {
     auto permit = co_await peerConnects.acquire(targetServerId + "@" + addressText);
-    co_return co_await timer.timeoutAfter(
-        timeoutMs * kj::MILLISECONDS,
-        network.parseAddress(addressText.c_str()).then(
-            [this, generation, timeoutMs, targetServerId](kj::Own<kj::NetworkAddress>&& address)
-                -> kj::Promise<kj::Rc<PeerConnection>> {
+    auto dial = [&]() -> kj::Promise<kj::Rc<PeerConnection>> {
+      std::unique_ptr<coworkerd::InvocationSocketCredit> socketCredit;
+      if (invocationSockets) {
+        socketCredit = std::make_unique<coworkerd::InvocationSocketCredit>(
+            invocationSockets, coworkerd::InvocationSocket::PEER_OUTBOUND);
+        KJ_REQUIRE(socketCredit->isAcquired(), "node descriptors exhausted for outbound peer session");
+      }
+      auto address = co_await network.parseAddress(addressText.c_str());
       auto connector = kj::newHttpClient(timer, headerTable, *address);
       // The connection is signed for its target with the cluster key (peer-auth.h); every call it carries is
       // inside the authenticated session.
       kj::HttpHeaders connectHeaders(headerTable);
       connectHeaders.addPtrPtr("X-Coworkerd-Peer-Protocol", "2");
+      connectHeaders.addPtrPtr("X-Coworkerd-Peer-Purpose", coworkerd::PEER_PURPOSE_CONTROL);
       auto challenge = peerAuth.signConnect(connectHeaders, targetServerId, advertisedCapabilities);
-      auto tunnel = connector->connect(
-          "coworkerd-peer", connectHeaders, {});
+      auto tunnel = connector->connect("coworkerd-peer", connectHeaders, {});
+      // Await the 200 CONNECT response BEFORE creating CoarseTwoPartyClient or
+      // sending a Bootstrap message so purpose handoff finishes cleanly first.
+      auto status = co_await kj::mv(tunnel.status);
+      KJ_REQUIRE(status.statusCode == 200, "peer rejected Cap'n Proto CONNECT");
+      KJ_REQUIRE(headerValue(*status.headers, "x-coworkerd-peer-protocol") == "2",
+          "incompatible peer protocol revision");
+      bool supported = false;
+      status.headers->forEach([&](kj::StringPtr name, kj::StringPtr value) {
+        std::string key(name.cStr());
+        std::transform(key.begin(), key.end(), key.begin(), [](unsigned char c) { return char(std::tolower(c)); });
+        if (key == "x-coworkerd-tail-owner" && value == "1") supported = true;
+      });
+      const auto remote = peerAuth.verifyConnectCapabilities(
+          *status.headers, challenge, coworkerd::PeerAuth::ConnectDirection::RESPONSE);
       auto stream = std::move(tunnel.connection);
       auto rpcSystem = kj::heap<coworkerd::CoarseTwoPartyClient>(*stream, rpcMessages);
       auto peerClient = rpcSystem->bootstrap().castAs<rpc::PeerServer>();
       auto connection = kj::rc<PeerConnection>(
           generation,
+          monotonicTimeMs(),
+          std::move(socketCredit),
           std::move(address),
           std::move(connector),
           std::move(stream),
           std::move(rpcSystem),
           std::move(peerClient), peerAuth);
-      return timer.timeoutAfter(
-          timeoutMs * kj::MILLISECONDS, std::move(tunnel.status))
-          .then([this, connection = connection.addRef(), challenge = std::move(challenge)](
-                    kj::HttpClient::ConnectRequest::Status&& status) mutable {
-        KJ_REQUIRE(status.statusCode == 200, "peer rejected Cap'n Proto CONNECT");
-        KJ_REQUIRE(headerValue(*status.headers, "x-coworkerd-peer-protocol") == "2",
-            "incompatible peer protocol revision");
-        bool supported = false;
-        status.headers->forEach([&](kj::StringPtr name, kj::StringPtr value) {
-          std::string key(name.cStr());
-          std::transform(key.begin(), key.end(), key.begin(), [](unsigned char c) { return char(std::tolower(c)); });
-          if (key == "x-coworkerd-tail-owner" && value == "1") supported = true;
-        });
-        connection->setOwnerTailSupport(supported);
-        const auto remote = peerAuth.verifyConnectCapabilities(
-            *status.headers, challenge, coworkerd::PeerAuth::ConnectDirection::RESPONSE);
-        connection->setPeerCapabilities(remote & advertisedCapabilities);
-        return std::move(connection);
-      }).attach(std::move(connection));
-    }));
+      connection->setOwnerTailSupport(supported);
+      connection->setPeerCapabilities(remote & advertisedCapabilities);
+      co_return kj::mv(connection);
+    };
+    co_return co_await timer.timeoutAfter(timeoutMs * kj::MILLISECONDS, dial());
   }
 
   void markConnectionDisconnected(
@@ -7939,6 +8031,8 @@ private:
   capnp::HttpOverCapnpFactory& factory;
   coworkerd::PeerAuth& peerAuth;
   const coworkerd::PeerCapabilities advertisedCapabilities;
+  std::shared_ptr<coworkerd::InvocationSocketBudget> invocationSockets;
+  std::function<std::pair<uint64_t, uint64_t>()> extraMessageCounts;
   coworkerd::RpcMessageCounts rpcMessages;
   capnp::CapabilityServerSet<rpc::EventDispatcher> ingressDispatchers;
   coworkerd::PeerLivenessClock peerClock{timer};
@@ -7984,6 +8078,130 @@ private:
   uint64_t streamId;
   bool persistent;
 };
+
+struct RemoteInvocationAdmission {
+  enum class Outcome { ADMITTED, REJECTED, NEEDS_RELAY };
+  Outcome outcome = Outcome::REJECTED;
+  std::optional<InvocationRejection> rejection;
+  std::shared_ptr<const VersionDefinition> version;
+  std::shared_ptr<AdmissionSlot> slot;
+  LoadCheck check;
+};
+
+// Shared validation and admission sequence for peer invocations, called by both
+// PeerBootstrap::openInvocation (CONTROL/legacy) and PeerControlServer::preparePeerInvocation
+// (forwarding loops) so both paths enforce identical checks in identical order.
+kj::Promise<RemoteInvocationAdmission> admitRemoteInvocation(
+    ServerCore& server,
+    const RemoteInvocationData& invocation,
+    const std::string& destinationEpoch,
+    double remainingMs,
+    bool handleRelayHere,
+    std::function<bool()> callerGone) {
+  KJ_REQUIRE(coworkerd::workerFullName(invocation.workerId), "invalid remote workerId");
+  KJ_REQUIRE(safeName(invocation.versionId), "invalid remote versionId");
+  KJ_REQUIRE(validSha256(invocation.contentHash), "invalid remote contentHash");
+  KJ_REQUIRE(safeName(invocation.treeId), "invalid remote treeId");
+  KJ_REQUIRE((invocation.ingressRoot ? invocation.parentInvocationId.empty() : safeName(invocation.parentInvocationId)),
+      "invalid remote parentInvocationId");
+  KJ_REQUIRE(!invocation.ingressRoot || (invocation.depth == 0 && invocation.alreadyPlaced &&
+      safeName(invocation.ingressServerId)), "invalid forwarded root identity");
+  KJ_REQUIRE(!invocation.webSocketUpgrade || invocation.ingressRoot,
+      "WebSocket upgrade intent is only valid on a peer ingress root");
+  KJ_REQUIRE(safeName(invocation.originServerId), "invalid remote originServerId");
+  KJ_REQUIRE(invocation.expiresAtMonotonicMs > 0, "missing remote lease deadline");
+
+  const auto& config = server.placementConfig();
+  const auto alreadyPlaced = invocation.alreadyPlaced && !config.disableAlreadyPlacedForTest;
+  // When forwarding loops ask CONTROL to prepare a peer call that needs a relay,
+  // hand it back before emitting [peer-open] or consuming admission so legacyPeer
+  // runs the relay once with the caller's real CallerLease capability.
+  if (!handleRelayHere && !invocation.ingressRoot &&
+      server.shouldForward(invocation.workerId, alreadyPlaced)) {
+    co_return RemoteInvocationAdmission{RemoteInvocationAdmission::Outcome::NEEDS_RELAY};
+  }
+
+  server.observePeerOrigin(invocation.originServerId);
+  std::cout << "[peer-open] {\"nodeId\":\"" << config.serverId
+            << "\",\"treeId\":\"" << invocation.treeId << "\",\"remainingMs\":" << remainingMs
+            << ",\"expiresAtMonotonicMs\":" << std::setprecision(17) << invocation.expiresAtMonotonicMs
+            << ",\"depth\":" << invocation.depth
+            << ",\"ingressRoot\":" << (invocation.ingressRoot ? "true" : "false")
+            << ",\"observedAtUnixMs\":" << wallTimeMsForTest() << "}" << std::endl;
+
+  auto reject = [](InvocationRejection refusal) {
+    return RemoteInvocationAdmission{RemoteInvocationAdmission::Outcome::REJECTED, std::move(refusal)};
+  };
+  if (server.draining()) {
+    // An invocation from another Server after the announcement: explicitly refused,
+    // nothing executed; the sender reroutes as for any refusal.
+    server.countDrainRefusal(invocation.ingressRoot ? "peerIngress" : "peerBinding");
+    co_return reject(server.drainingRefusal(invocation.ingressRoot));
+  }
+  // (objectStore) A node whose epoch expired by its own clock still serves the stateless calls addressed to any epoch
+  // it held (held epochs accumulate): a store outage longer than the TTL fails no call. Refusal after expiry is
+  // ownership work's (0.5).
+  if (!destinationEpoch.empty() && !server.holdsEpoch(destinationEpoch)) {
+    co_return reject(server.refusal("PEER_UNAVAILABLE", "target epoch changed before execution"));
+  }
+  if (!server.pinMatches(invocation.pins, {invocation.workerId, invocation.versionId,
+      invocation.contentHash, invocation.definitionHash})) {
+    auto reason = "RemoteInvocation version fields disagree with version pins";
+    server.rejectPinMismatch(reason);
+    co_return reject(server.refusal("VERSION_PIN_MISMATCH", reason, 409));
+  }
+  std::string unavailable;
+  auto version = co_await server.availableVersion(invocation.workerId, invocation.pins, unavailable,
+      invocation.expiresAtMonotonicMs);
+  if (version == nullptr) {
+    server.rejectVersionUnavailable(unavailable);
+    co_return reject(server.refusal("VERSION_UNAVAILABLE", unavailable, 409));
+  }
+  if (!invocation.ingressRoot && server.shouldForward(invocation.workerId, alreadyPlaced)) {
+    co_return RemoteInvocationAdmission{RemoteInvocationAdmission::Outcome::NEEDS_RELAY,
+        std::nullopt, std::move(version)};
+  }
+  if (invocation.webSocketUpgrade) {
+    if (auto refusal = server.nodeDaemonMemoryRefusal(true, true)) co_return reject(*refusal);
+  }
+  if (auto refusal = server.admission(version->workerId, invocation.ingressRoot,
+      invocation.expiresAtMonotonicMs, false, invocation.ingressRoot, nullptr, true, invocation.preferIdle)) {
+    co_return reject(*refusal);
+  }
+  auto reserved = server.reserve(invocation.ingressRoot, version->workerId);
+  if (reserved.refused) co_return reject(*reserved.refused);
+  auto slot = std::move(reserved.slot);
+  slot->entrypoint = invocation.entrypoint;
+  if (invocation.ingressRoot) slot->peerIngressUpgrade = invocation.webSocketUpgrade;
+  unavailable = co_await server.ensureCode(*version, invocation.expiresAtMonotonicMs);
+  if (!unavailable.empty()) {
+    server.rejectVersionUnavailable(unavailable);
+    co_return reject(server.refusal("VERSION_UNAVAILABLE", unavailable, 409));
+  }
+  if (remainingLeaseMs(invocation.expiresAtMonotonicMs) == 0) {
+    server.rejectExpiredLease("lease expired before remote execution");
+    co_return reject(server.refusal("LEASE_EXPIRED", "lease expired before remote execution", 410));
+  }
+  if (auto missing = server.secretRefusal(*version, invocation.ingressRoot)) co_return reject(*missing);
+  auto current = co_await server.admit(version->workerId, invocation.ingressRoot,
+      invocation.expiresAtMonotonicMs, false, invocation.ingressRoot, nullptr, slot, invocation.preferIdle);
+  if (current.refused) co_return reject(*current.refused);
+  // The load check: a version that does not load here is refused before acceptance; the sender
+  // decides whether another candidate follows (only for a package this Server lacks).
+  auto check = co_await server.loadCheck(version, invocation.entrypoint, invocation.expiresAtMonotonicMs,
+      invocation.ingressRoot);
+  if (check.refusal) co_return reject(*check.refusal);
+  current = co_await server.admit(version->workerId, invocation.ingressRoot,
+      invocation.expiresAtMonotonicMs, false, invocation.ingressRoot, nullptr, slot, invocation.preferIdle);
+  if (current.refused) co_return reject(*current.refused);
+  if (callerGone && callerGone()) {
+    server.rejectExpiredLease("the direct caller is gone");
+    co_return reject(server.refusal("LEASE_EXPIRED", "the direct caller is gone", 410, invocation.ingressRoot));
+  }
+  co_return RemoteInvocationAdmission{
+      RemoteInvocationAdmission::Outcome::ADMITTED, std::nullopt,
+      std::move(version), std::move(slot), std::move(check)};
+}
 
 class PeerBootstrap final: public rpc::PeerServer::Server {
 public:
@@ -8077,26 +8295,6 @@ public:
       remote.getWebSocketUpgrade(),
     };
     if (remote.hasCallerLease()) invocation.requestLease = watchCallerLease(server.clock(), remote.getCallerLease());
-    KJ_REQUIRE(coworkerd::workerFullName(invocation.workerId), "invalid remote workerId");
-    KJ_REQUIRE(safeName(invocation.versionId), "invalid remote versionId");
-    KJ_REQUIRE(validSha256(invocation.contentHash), "invalid remote contentHash");
-    KJ_REQUIRE(safeName(invocation.treeId), "invalid remote treeId");
-    KJ_REQUIRE((invocation.ingressRoot ? invocation.parentInvocationId.empty() : safeName(invocation.parentInvocationId)),
-        "invalid remote parentInvocationId");
-    KJ_REQUIRE(!invocation.ingressRoot || (invocation.depth == 0 && invocation.alreadyPlaced &&
-        safeName(invocation.ingressServerId)), "invalid forwarded root identity");
-    KJ_REQUIRE(!invocation.webSocketUpgrade || invocation.ingressRoot,
-        "WebSocket upgrade intent is only valid on a peer ingress root");
-    KJ_REQUIRE(safeName(invocation.originServerId), "invalid remote originServerId");
-    KJ_REQUIRE(invocation.expiresAtMonotonicMs > 0, "missing remote lease deadline");
-    server.observePeerOrigin(invocation.originServerId);
-    std::cout << "[peer-open] {\"nodeId\":\"" << server.placementConfig().serverId
-              << "\",\"treeId\":\"" << invocation.treeId << "\",\"remainingMs\":" << remainingMs
-              << ",\"expiresAtMonotonicMs\":" << std::setprecision(17) << expiresAtMonotonicMs
-              << ",\"depth\":" << invocation.depth
-              << ",\"ingressRoot\":" << (invocation.ingressRoot ? "true" : "false")
-              << ",\"observedAtUnixMs\":" << wallTimeMsForTest() << "}" << std::endl;
-
     auto reject = [&](InvocationRejection refusal) {
       server.observeRefusal(refusal, invocation.ingressRoot ? "peerIngress" : "peerBinding");
       std::cout << "[refusal] {\"treeId\":\"" << invocation.treeId << "\",\"parentInvocationId\":\""
@@ -8106,38 +8304,16 @@ public:
                 << wallTimeMsForTest() << ",\"failure\":" << refusal.json() << "}" << std::endl;
       writeRefusal(context.initResults().initResult(), refusal);
     };
-    if (server.draining()) {
-      // An invocation from another Server after the announcement: explicitly refused,
-      // nothing executed; the sender reroutes as for any refusal.
-      server.countDrainRefusal(invocation.ingressRoot ? "peerIngress" : "peerBinding");
-      reject(server.drainingRefusal(invocation.ingressRoot));
+    const auto destinationEpoch = std::string(remote.getDestinationEpoch().cStr());
+    auto admitted = co_await admitRemoteInvocation(
+        server, invocation, destinationEpoch, remainingMs, /*handleRelayHere=*/true,
+        [&]() { return requestLeaseEnded(invocation.requestLease); });
+    if (admitted.outcome == RemoteInvocationAdmission::Outcome::REJECTED) {
+      reject(*admitted.rejection);
       co_return;
     }
-    // (objectStore) A node whose epoch expired by its own clock still serves the stateless calls addressed to any epoch
-    // it held (held epochs accumulate): a store outage longer than the TTL fails no call. Refusal after expiry is
-    // ownership work's (0.5).
-    auto destinationEpoch = std::string(remote.getDestinationEpoch().cStr());
-    if (!destinationEpoch.empty() && !server.holdsEpoch(destinationEpoch)) {
-      reject(server.refusal("PEER_UNAVAILABLE", "target epoch changed before execution"));
-      co_return;
-    }
-    if (!server.pinMatches(invocation.pins, {invocation.workerId, invocation.versionId,
-        invocation.contentHash, invocation.definitionHash})) {
-      auto reason = "RemoteInvocation version fields disagree with version pins";
-      server.rejectPinMismatch(reason);
-      reject(server.refusal("VERSION_PIN_MISMATCH", reason, 409));
-      co_return;
-    }
-    std::string unavailable;
-    auto version = co_await server.availableVersion(invocation.workerId, invocation.pins, unavailable, invocation.expiresAtMonotonicMs);
-    if (version == nullptr) {
-      server.rejectVersionUnavailable(unavailable);
-      reject(server.refusal("VERSION_UNAVAILABLE", unavailable, 409));
-      co_return;
-    }
-    const auto& config = server.placementConfig();
-    auto alreadyPlaced = invocation.alreadyPlaced && !config.disableAlreadyPlacedForTest;
-    if (!invocation.ingressRoot && server.shouldForward(invocation.workerId, alreadyPlaced)) {
+    if (admitted.outcome == RemoteInvocationAdmission::Outcome::NEEDS_RELAY) {
+      const auto& config = server.placementConfig();
       if (invocation.placementHops == 0) {
         auto reason = "placement hops exhausted target=" + invocation.workerId + "@" + invocation.versionId + " node=" + config.serverId;
         server.rejectPlacementHops(reason);
@@ -8145,7 +8321,7 @@ public:
         co_return;
       }
       auto target = server.targetServer(invocation.workerId);
-      server.recordRelay(invocation.treeId, invocation.parentInvocationId, version->key(), target,
+      server.recordRelay(invocation.treeId, invocation.parentInvocationId, admitted.version->key(), target,
           invocation.depth, invocation.expiresAtMonotonicMs);
       --invocation.placementHops; invocation.alreadyPlaced = true;
       auto result = co_await peerForwarder.tryOpen(target, invocation);
@@ -8155,53 +8331,13 @@ public:
       else context.initResults().initResult().setAccepted(result.dispatcher);
       co_return;
     }
-    if (invocation.webSocketUpgrade) {
-      if (auto refusal = server.nodeDaemonMemoryRefusal(true, true)) { reject(*refusal); co_return; }
-    }
-    if (auto refusal = server.admission(version->workerId, invocation.ingressRoot,
-        invocation.expiresAtMonotonicMs, false, invocation.ingressRoot, nullptr, true, invocation.preferIdle)) {
-      reject(*refusal); co_return;
-    }
-    auto reserved = server.reserve(invocation.ingressRoot, version->workerId);
-    if (reserved.refused) {
-      reject(*reserved.refused);
-      co_return;
-    }
-    auto slot = std::move(reserved.slot);
-    slot->entrypoint = invocation.entrypoint;
-    if (invocation.ingressRoot) slot->peerIngressUpgrade = invocation.webSocketUpgrade;
-    unavailable = co_await server.ensureCode(*version, invocation.expiresAtMonotonicMs);
-    if (!unavailable.empty()) {
-      server.rejectVersionUnavailable(unavailable);
-      reject(server.refusal("VERSION_UNAVAILABLE", unavailable, 409));
-      co_return;
-    }
-    if (remainingLeaseMs(invocation.expiresAtMonotonicMs) == 0) {
-      server.rejectExpiredLease("lease expired before remote execution");
-      reject(server.refusal("LEASE_EXPIRED", "lease expired before remote execution", 410)); co_return;
-    }
-    if (auto missing = server.secretRefusal(*version, invocation.ingressRoot)) { reject(*missing); co_return; }
-    auto current = co_await server.admit(version->workerId, invocation.ingressRoot,
-        invocation.expiresAtMonotonicMs, false, invocation.ingressRoot, nullptr, slot, invocation.preferIdle);
-    if (current.refused) { reject(*current.refused); co_return; }
-    // The load check: a version that does not load here is refused before acceptance; the sender
-    // decides whether another candidate follows (only for a package this Server lacks).
-    auto check = co_await server.loadCheck(version, invocation.entrypoint, invocation.expiresAtMonotonicMs, invocation.ingressRoot);
-    if (check.refusal) { reject(*check.refusal); co_return; }
-    current = co_await server.admit(version->workerId, invocation.ingressRoot,
-        invocation.expiresAtMonotonicMs, false, invocation.ingressRoot, nullptr, slot, invocation.preferIdle);
-    if (current.refused) { reject(*current.refused); co_return; }
+    auto slot = std::move(admitted.slot);
     slot->nativeProps = invocation.nativeProps;
-    if (requestLeaseEnded(invocation.requestLease)) {
-      server.rejectExpiredLease("the direct caller is gone");
-      reject(server.refusal("LEASE_EXPIRED", "the direct caller is gone", 410, invocation.ingressRoot));
-      co_return;
-    }
     try {
-      auto opened = server.openForwarded(std::move(version), invocation.treeId, invocation.parentInvocationId,
+      auto opened = server.openForwarded(std::move(admitted.version), invocation.treeId, invocation.parentInvocationId,
           invocation.depth, invocation.expiresAtMonotonicMs, invocation.callSequence,
-          invocation.orderSequence, invocation.pins, slot, invocation.ingressRoot, invocation.ingressServerId, check,
-          invocation.requestLease);
+          invocation.orderSequence, invocation.pins, slot, invocation.ingressRoot, invocation.ingressServerId,
+          admitted.check, invocation.requestLease);
       // A refused owner never received RPC bytes. Propagate that proof on the
       // peer open before exporting a dispatcher and committing this placement.
       co_await kj::mv(opened.ready);
@@ -8357,10 +8493,12 @@ public:
       capnp::HttpOverCapnpFactory& factory,
       const kj::HttpHeaderTable& headerTable,
       kj::Function<kj::Promise<void>(kj::HttpMethod, kj::AsyncInputStream&, Response&)> trial,
-      WorkerLogsEndpoint& logs, kj::Function<kj::Promise<std::string>()> state, coworkerd::PeerAuth& peerAuth)
+      WorkerLogsEndpoint& logs, kj::Function<kj::Promise<std::string>()> state, coworkerd::PeerAuth& peerAuth,
+      std::shared_ptr<coworkerd::PeerInboundSessionBudget> inboundBudget = {})
       : server(server), headerTable(headerTable),
         trial(kj::mv(trial)), logs(logs), state(kj::mv(state)), peerAuth(peerAuth),
-        durable(durable), factory(factory), peerForwarder(peerForwarder), logPort(logPort) {}
+        durable(durable), factory(factory), peerForwarder(peerForwarder), logPort(logPort),
+        inboundBudget(std::move(inboundBudget)) {}
 
   // Besides the Cap'n Proto CONNECT, the peer listener (the address a member
   // advertises) answers the deployment tool's trial loads, and the control
@@ -8486,12 +8624,13 @@ public:
                             : std::move(answer.body));
   }
 
-  kj::Promise<void> connect(
+  kj::Promise<void> connectWithSlot(
       kj::StringPtr host,
       const kj::HttpHeaders& headers,
       kj::AsyncIoStream& connection,
       ConnectResponse& response,
-      kj::HttpConnectSettings) override {
+      kj::HttpConnectSettings,
+      std::unique_ptr<coworkerd::PeerInboundSessionBudget::Slot> slot) {
     KJ_REQUIRE(host == "coworkerd-peer", "invalid peer Cap'n Proto CONNECT host");
     // A peer session only with the cluster key's signature (peer-auth.h); refused, nothing of the session exists.
     auto verdict = peerAuth.verify(headers, "CONNECT", host);
@@ -8504,6 +8643,7 @@ public:
       response.reject(409, "Incompatible peer protocol", kj::HttpHeaders(headerTable), uint64_t(0));
       return kj::READY_NOW;
     }
+    if (slot) slot->promote();
     kj::HttpHeaders accepted(headerTable);
     accepted.addPtrPtr("X-Coworkerd-Tail-Owner", "1");
     accepted.addPtrPtr("X-Coworkerd-Peer-Protocol", "2");
@@ -8517,10 +8657,27 @@ public:
         server, peerForwarder, durable, logPort, factory, headerTable, liveness, !verdict.keyTag.empty(),
         local & remote)));
     auto session = rpcServer.accept(connection, &peerForwarder.messageCounts()).exclusiveJoin(liveness->whenExpired());
-    if (verdict.keyTag.empty()) return kj::mv(session).attach(std::move(liveness));
+    if (verdict.keyTag.empty()) return kj::mv(session).attach(std::move(liveness), std::move(slot));
     // A session accepted with a key that later leaves the key file ends windowMs after it left.
     return kj::mv(session).exclusiveJoin(peerAuth.retired(verdict.keyTag).then(
-        [this, tag = verdict.keyTag]() { peerAuth.sessionRetired(tag); })).attach(std::move(liveness));
+        [this, tag = verdict.keyTag]() { peerAuth.sessionRetired(tag); })).attach(std::move(liveness), std::move(slot));
+  }
+
+  kj::Promise<void> connect(
+      kj::StringPtr host,
+      const kj::HttpHeaders& headers,
+      kj::AsyncIoStream& connection,
+      ConnectResponse& response,
+      kj::HttpConnectSettings settings) override {
+    std::unique_ptr<coworkerd::PeerInboundSessionBudget::Slot> slot;
+    if (inboundBudget) {
+      slot = inboundBudget->tryAcquirePending();
+      if (!slot) {
+        response.reject(503, "Service Unavailable", kj::HttpHeaders(headerTable), uint64_t(0));
+        return kj::READY_NOW;
+      }
+    }
+    return connectWithSlot(host, headers, connection, response, settings, std::move(slot));
   }
 
 private:
@@ -8534,6 +8691,7 @@ private:
   capnp::HttpOverCapnpFactory& factory;
   PeerForwarder& peerForwarder;
   coworkerd::DurableLogPort& logPort;
+  std::shared_ptr<coworkerd::PeerInboundSessionBudget> inboundBudget;
 };
 
 // The path of a request target, origin-form ("/a?b") or absolute
@@ -11467,6 +11625,83 @@ private:
   std::string target;
 };
 
+// One shared owner for both halves of ServerCore::proxyIngress(true/false) so
+// dropping RemoteIngressExecutionPolicy before openPeer() returns can never
+// leave proxyingIngress elevated.
+struct ProxyIngressState {
+  explicit ProxyIngressState(ServerCore& server): server(server) {}
+  void activate() {
+    if (destroyed || active) return;
+    active = true;
+    server.proxyIngress(true);
+  }
+  void deactivate() {
+    destroyed = true;
+    if (!active) return;
+    active = false;
+    server.proxyIngress(false);
+  }
+  ServerCore& server;
+  bool active = false;
+  bool destroyed = false;
+};
+
+class RemoteIngressExecutionPolicy final: public coworkerd::IngressExecutionPolicy {
+public:
+  RemoteIngressExecutionPolicy(ServerCore& server, const kj::HttpHeaderTable& headers,
+      std::shared_ptr<PreparedIngressLifetime> life, std::string targetServerId,
+      std::string targetKey, double deadline, std::shared_ptr<ProxyIngressState> proxyState)
+      : server(server), headers(headers), life(std::move(life)),
+        targetServerId(std::move(targetServerId)), targetKey(std::move(targetKey)),
+        deadline(deadline), proxyState(std::move(proxyState)) {}
+  ~RemoteIngressExecutionPolicy() noexcept(false) override {
+    if (proxyState) proxyState->deactivate();
+  }
+  kj::Promise<void> watchExit() override {
+    auto exit = server.ingressCutoff();
+    if (life->lease) exit = kj::mv(exit).exclusiveJoin(life->lease->whenClosed().then([]() -> kj::Promise<void> {
+      return KJ_EXCEPTION(DISCONNECTED, "caller lease ended during execution");
+    }));
+    return exit;
+  }
+  kj::Promise<coworkerd::IngressFailureResolution> failure(coworkerd::IngressExecutionFailure value) override {
+    auto error = coworkerd::tagRpcError(
+        kj::Exception(value.type, __FILE__, __LINE__, kj::str(value.detail.c_str())), value.code.c_str());
+    if (ServerCore::drainCut(error)) {
+      server.countCutIngress();
+      if (value.responseStatus != 0) co_return coworkerd::IngressFailureResolution{};
+      co_return refusal(503, "RESULT_UNCERTAIN", "request cut at the Server's drain deadline", 0);
+    }
+    if (value.responseStatus != 0) co_return coworkerd::IngressFailureResolution{};
+    auto reason = "peer request result uncertain node=" + targetServerId + " detail=" + value.detail;
+    std::cerr << "[server] RESULT_UNCERTAIN: " << cleanReason(reason) << std::endl;
+    co_return refusal(503, "RESULT_UNCERTAIN", reason, deadline);
+  }
+  void responseDone(int64_t, uint64_t) override {
+    life->end();
+    pathMark(life->timing, "response-end");
+    if (life->timing) life->timing->emit();
+  }
+  void lateFailure(coworkerd::IngressExecutionFailure value, uint64_t completedAt) override {
+    auto error = coworkerd::tagRpcError(
+        kj::Exception(value.type, __FILE__, __LINE__, kj::str(value.detail.c_str())), value.code.c_str());
+    server.lateBackendFailure(targetKey, error, completedAt);
+  }
+private:
+  coworkerd::IngressFailureResolution refusal(uint status, const std::string& code,
+      const std::string& reason, double expires) {
+    return {kj::heap<LeaseRejectionHttpService>(
+        headers, status, statusText(status), rejectionJson(code, reason, expires))};
+  }
+  ServerCore& server;
+  const kj::HttpHeaderTable& headers;
+  std::shared_ptr<PreparedIngressLifetime> life;
+  std::string targetServerId;
+  std::string targetKey;
+  double deadline;
+  std::shared_ptr<ProxyIngressState> proxyState;
+};
+
 class GatewayService final: public coworkerd::SelectedIngressOwner, public kj::HttpServerCallbacks {
 public:
   GatewayService(
@@ -11538,6 +11773,17 @@ public:
   void observeForwardingRefusals(uint64_t count) override {
     InvocationRejection refusal{503, "OVERLOADED", ""};
     server.observeLocalRefusal(refusal, "localIngress", count);
+  }
+
+  void observePeerForwardingRefusals(uint64_t ingressCount, uint64_t bindingCount) override {
+    if (ingressCount != 0) {
+      server.observeRefusal(server.nodeResourceRefusal("node peer invocation memory", true),
+          "peerIngress", ingressCount);
+    }
+    if (bindingCount != 0) {
+      server.observeRefusal(server.nodeResourceRefusal("node peer invocation memory", false),
+          "peerBinding", bindingCount);
+    }
   }
 
   kj::Promise<void> requestSelected(std::shared_ptr<const coworkerd::SelectedIngressRequest> selected,
@@ -11757,7 +12003,7 @@ private:
       auto allocation = server.allocateRoot(selection.pins, deadline);
       allocation.requestLease = life->lease; allocation.timing = life->timing;
       pathMark(life->timing, "allocate-root");
-      bool proxy = false, nativeOpened = false;
+      bool proxy = false, nativeOpened = false, peerOpened = false;
       auto open = [&](ServerCore::RootPreparation preparation, std::shared_ptr<AdmissionSlot> slot)
           -> kj::Promise<OpenEvent> {
         auto grant = server.releaseIngressExecution(preparation);
@@ -11778,9 +12024,107 @@ private:
         nativeOpened = true;
         co_return OpenEvent{nullptr, kj::READY_NOW};
       };
-      auto dispatcher = co_await peerForwarder.place(selection.version, allocation, &proxy, nullptr, open);
-      if (nativeOpened) {
-        KJ_REQUIRE(!proxy);
+      std::function<kj::Promise<InvocationAttempt>(std::string, RemoteInvocationData)> remoteOpen;
+      if (opener->supportsPeerAttempts()) {
+        remoteOpen = [&](std::string targetServerId, RemoteInvocationData invocation)
+            -> kj::Promise<InvocationAttempt> {
+          const auto& config = server.placementConfig();
+          auto peer = server.member(targetServerId);
+          if (peer == nullptr) {
+            auto reason = ("target is " + coworkerd::reasons::NOT_IN_MEMBERSHIP + ": node=") + targetServerId;
+            server.rejectPeerUnavailable(reason);
+            co_return InvocationAttempt{nullptr, server.refusal("PEER_UNAVAILABLE", reason), true};
+          }
+          if (remainingLeaseMs(invocation.expiresAtMonotonicMs) == 0) {
+            server.rejectExpiredLease("lease expired before forwarding");
+            co_return InvocationAttempt{nullptr, server.refusal("LEASE_EXPIRED", "lease expired before forwarding", 410), true};
+          }
+          const auto identity = peer->address + "#" + peer->epoch;
+          coworkerd::RemotePeerAttempt attempt{
+              targetServerId,
+              peer->address,
+              peer->epoch,
+              identity,
+              config.peerTimeoutMs,
+              invocation.workerId,
+              invocation.versionId,
+              invocation.contentHash,
+              invocation.definitionHash,
+              invocation.treeId,
+              invocation.parentInvocationId,
+              invocation.expiresAtMonotonicMs,
+              invocation.depth,
+              invocation.placementHops,
+              invocation.alreadyPlaced,
+              invocation.originServerId,
+              invocation.callSequence,
+              invocation.orderSequence,
+              invocation.pins,
+              invocation.ingressRoot,
+              invocation.ingressServerId,
+              invocation.entrypoint,
+              invocation.preferIdle,
+              invocation.webSocketUpgrade,
+          };
+          auto proxyState = std::make_shared<ProxyIngressState>(server);
+          auto policy = kj::heap<RemoteIngressExecutionPolicy>(
+              server, headerTable, life, targetServerId, selection.version->key(),
+              invocation.expiresAtMonotonicMs, proxyState);
+          auto outcome = co_await opener->openPeer(std::move(attempt), kj::mv(policy));
+          if (outcome.remoteInvocationBytes != 0) {
+            server.observeRemoteInvocationSize(outcome.remoteInvocationBytes, outcome.remoteInvocationPinCount);
+          }
+          using Outcome = coworkerd::RemotePeerAttemptResult::Outcome;
+          switch (outcome.outcome) {
+            case Outcome::ACCEPTED:
+              proxyState->activate();
+              life->nativeLeaseReports = true;
+              peerOpened = true;
+              co_return InvocationAttempt{nullptr, std::nullopt, false, false,
+                  outcome.attemptStartedAtMs, outcome.sessionOpenedAtMs, identity};
+            case Outcome::REJECTED: {
+              auto refused = outcome.rejection.value_or(server.refusal("PEER_UNAVAILABLE", "peer rejected invocation"));
+              const bool retry = rerouteAfter(refused);
+              co_return InvocationAttempt{nullptr, std::move(refused), retry, false,
+                  outcome.attemptStartedAtMs, outcome.sessionOpenedAtMs, identity};
+            }
+            case Outcome::LOCAL_OVERLOAD: {
+              // Local attempt memory exhaustion must not blame or avoid the peer.
+              auto reason = outcome.detail.empty() ? std::string("node ingress attempt memory") : outcome.detail;
+              auto refused = server.refusal("OVERLOADED", reason, 503, true);
+              refused.notExecuted = true;
+              refused.retryable = true;
+              co_return InvocationAttempt{nullptr, std::move(refused), false, false,
+                  outcome.attemptStartedAtMs, outcome.sessionOpenedAtMs, identity};
+            }
+            case Outcome::STALE_MEMBER: {
+              auto reason = outcome.detail.empty()
+                  ? ("target is " + coworkerd::reasons::NOT_IN_MEMBERSHIP + " or its identity changed before dispatch: node=") + targetServerId
+                  : outcome.detail;
+              server.rejectPeerUnavailable(reason);
+              co_return InvocationAttempt{nullptr, server.refusal("PEER_UNAVAILABLE", reason), true, false,
+                  outcome.attemptStartedAtMs, outcome.sessionOpenedAtMs, identity};
+            }
+            case Outcome::CONNECT_FAILED: {
+              auto reason = "peer unavailable node=" + targetServerId + " detail=" + outcome.detail;
+              server.rejectPeerUnavailable(reason);
+              peerForwarder.countPeerUnavailable(targetServerId);
+              co_return InvocationAttempt{nullptr, server.refusal("PEER_UNAVAILABLE", reason), true, true,
+                  outcome.attemptStartedAtMs, outcome.sessionOpenedAtMs, identity};
+            }
+            case Outcome::UNCERTAIN: {
+              auto reason = "peer open result uncertain node=" + targetServerId + " detail=" + outcome.detail;
+              std::cerr << "[server] RESULT_UNCERTAIN: " << cleanReason(reason) << std::endl;
+              co_return InvocationAttempt{nullptr, server.refusal("RESULT_UNCERTAIN", reason), false, false,
+                  outcome.attemptStartedAtMs, outcome.sessionOpenedAtMs, identity};
+            }
+          }
+          KJ_UNREACHABLE;
+        };
+      }
+      auto dispatcher = co_await peerForwarder.place(selection.version, allocation, &proxy, nullptr, open, remoteOpen);
+      if (nativeOpened || peerOpened) {
+        KJ_REQUIRE(!nativeOpened || !proxy);
         server.recordHttpForward(true);
         co_return coworkerd::PreparedIngressResult(coworkerd::PreparedIngressOpened{});
       }
@@ -12763,11 +13107,458 @@ void applyProcessPoolEnvironment(ServerConfig& config) {
   pool.validate();
 }
 
+class PeerSessionFenceServer final: public rpc::PeerSessionFence::Server {
+public:
+  PeerSessionFenceServer(coworkerd::PeerAuth& peerAuth, std::string keyTag, kj::ForkedPromise<void> retired)
+      : peerAuth(peerAuth), keyTag(std::move(keyTag)), retired(kj::mv(retired)) {}
+  kj::Promise<void> waitRetired(WaitRetiredContext) override {
+    co_await retired.addBranch();
+    peerAuth.sessionRetired(keyTag);
+  }
+private:
+  coworkerd::PeerAuth& peerAuth;
+  std::string keyTag;
+  kj::ForkedPromise<void> retired;
+};
+
+class PeerExecutionControlServer final: public rpc::PeerExecutionControl::Server {
+public:
+  PeerExecutionControlServer(ServerCore& server, const kj::HttpHeaderTable& headers,
+      capnp::HttpOverCapnpFactory& factory, std::shared_ptr<AdmissionSlot> slot,
+      std::string treeId, std::string parentInvocationId, std::string targetKey, bool ingressRoot,
+      std::unique_ptr<coworkerd::NativeExecutionByteCredit> memory)
+      : memory(std::move(memory)), server(server), headers(headers), factory(factory),
+        slot(std::move(slot)), treeId(std::move(treeId)),
+        parentInvocationId(std::move(parentInvocationId)), targetKey(std::move(targetKey)),
+        ingressRoot(ingressRoot) {}
+
+  ~PeerExecutionControlServer() noexcept(false) {
+    server.drainExecutionReports();
+  }
+
+  kj::Promise<void> finishHttp(FinishHttpContext) override {
+    server.drainExecutionReports();
+    slot.reset();
+    return kj::READY_NOW;
+  }
+
+  kj::Promise<void> cancelBeforeOpen(CancelBeforeOpenContext context) override {
+    auto currentSlot = std::move(slot);
+    if (currentSlot) {
+      currentSlot->notExecuted = true;
+      currentSlot->rejectionCode = "LEASE_EXPIRED";
+      currentSlot->rejectionReason = "the direct caller is gone";
+      currentSlot->decide(false);
+    }
+    server.drainExecutionReports();
+    server.rejectExpiredLease("the direct caller is gone");
+    auto refusal = server.refusal("LEASE_EXPIRED", "the direct caller is gone", 410, ingressRoot);
+    server.observeRefusal(refusal, ingressRoot ? "peerIngress" : "peerBinding");
+    std::cout << "[refusal] {\"treeId\":\"" << treeId << "\",\"parentInvocationId\":\""
+              << parentInvocationId << "\",\"target\":\"" << targetKey
+              << "\",\"source\":\"" << (ingressRoot ? "peerIngress" : "peerBinding")
+              << "\",\"nodeId\":\"" << server.placementConfig().serverId << "\",\"observedAtUnixMs\":"
+              << wallTimeMsForTest() << ",\"failure\":" << refusal.json() << "}" << std::endl;
+    writeRejection(context.getResults().initRejection(), refusal);
+    return kj::READY_NOW;
+  }
+
+  kj::Promise<void> watchExit(WatchExitContext) override {
+    KJ_REQUIRE(!watchStarted && slot != nullptr, "peer execution exit watch already consumed");
+    watchStarted = true;
+    return slot->process->onExit();
+  }
+
+  kj::Promise<void> openFailure(OpenFailureContext context) override {
+    auto currentSlot = slot;
+    KJ_REQUIRE(currentSlot != nullptr, "peer execution slot already finished");
+    server.drainExecutionReports();
+    auto input = context.getParams();
+    auto error = coworkerd::tagRpcError(
+        kj::Exception(failureType(input.getType()), __FILE__, __LINE__, kj::str(boundedDetail(input.getDetail()).c_str())),
+        boundedCode(input.getCode()).c_str());
+    try { co_await currentSlot->process->rejectAfterCrash(error.clone()); }
+    catch (const kj::Exception&) {}
+    server.drainExecutionReports();
+    auto refusal = server.ordinaryOpenFailure(*currentSlot, error);
+    server.observeRefusal(refusal, ingressRoot ? "peerIngress" : "peerBinding");
+    std::cout << "[refusal] {\"treeId\":\"" << treeId << "\",\"parentInvocationId\":\""
+              << parentInvocationId << "\",\"target\":\"" << targetKey
+              << "\",\"source\":\"" << (ingressRoot ? "peerIngress" : "peerBinding")
+              << "\",\"nodeId\":\"" << server.placementConfig().serverId << "\",\"observedAtUnixMs\":"
+              << wallTimeMsForTest() << ",\"failure\":" << refusal.json() << "}" << std::endl;
+    writeRejection(context.getResults().initRejection(), refusal);
+  }
+
+  kj::Promise<void> runtimeFailure(RuntimeFailureContext context) override {
+    auto currentSlot = slot;
+    KJ_REQUIRE(currentSlot != nullptr, "peer execution slot already finished");
+    server.drainExecutionReports();
+    auto input = context.getParams();
+    const auto status = input.getResponseStatus();
+    KJ_REQUIRE(status == 0 || (status >= 100 && status <= 599), "invalid peer response status");
+    auto detail = boundedDetail(input.getDetail());
+    auto error = coworkerd::tagRpcError(
+        kj::Exception(failureType(input.getType()), __FILE__, __LINE__, kj::str(detail.c_str())),
+        boundedCode(input.getCode()).c_str());
+    try { co_await currentSlot->process->rejectAfterCrash(error.clone()); }
+    catch (const kj::Exception&) {}
+    server.drainExecutionReports();
+    auto code = limitCode(*currentSlot);
+    if (status != 0) {
+      currentSlot->report(status, code);
+      co_return;
+    }
+    auto result = executionFailureResponse(std::move(code), rpcFailureCode(error), detail,
+        currentSlot->threadedSql, currentSlot->outboundPolicy);
+    currentSlot->report(result.status, result.code);
+    context.getResults().setHttp(factory.kjToCapnp(kj::heap<LeaseRejectionHttpService>(
+        headers, result.status, statusText(result.status), rejectionJson(result.code, result.reason, 0))));
+  }
+
+private:
+  static kj::Exception::Type failureType(rpc::IngressExecutionControl::FailureType type) {
+    switch (type) {
+      case rpc::IngressExecutionControl::FailureType::FAILED: return kj::Exception::Type::FAILED;
+      case rpc::IngressExecutionControl::FailureType::OVERLOADED: return kj::Exception::Type::OVERLOADED;
+      case rpc::IngressExecutionControl::FailureType::DISCONNECTED: return kj::Exception::Type::DISCONNECTED;
+      case rpc::IngressExecutionControl::FailureType::UNIMPLEMENTED: return kj::Exception::Type::UNIMPLEMENTED;
+    }
+    KJ_FAIL_REQUIRE("unknown peer execution failure type");
+  }
+  static std::string boundedCode(kj::StringPtr code) {
+    KJ_REQUIRE(code.size() <= 128, "peer failure code exceeds metadata limit");
+    return std::string(code.cStr(), code.size());
+  }
+  static std::string boundedDetail(kj::StringPtr text) {
+    if (text.size() > coworkerd::INGRESS_FAILURE_BYTES) return "execution failure detail exceeded metadata limit";
+    return std::string(text.cStr(), text.size());
+  }
+  static std::string limitCode(const AdmissionSlot& currentSlot) {
+    if (currentSlot.process->processMemoryPressure()) return "PROCESS_MEMORY_PRESSURE";
+    if (currentSlot.process->memoryLimitExceeded()) return "MEMORY_LIMIT_EXCEEDED";
+    if (currentSlot.process->cpuLimitExceeded()) return "CPU_LIMIT_EXCEEDED";
+    return {};
+  }
+
+  std::unique_ptr<coworkerd::NativeExecutionByteCredit> memory;
+  ServerCore& server;
+  const kj::HttpHeaderTable& headers;
+  capnp::HttpOverCapnpFactory& factory;
+  std::shared_ptr<AdmissionSlot> slot;
+  std::string treeId, parentInvocationId, targetKey;
+  bool ingressRoot = false;
+  bool watchStarted = false;
+};
+
+class PeerControlServer final: public rpc::PeerControl::Server {
+public:
+  PeerControlServer(ServerCore& server, PeerForwarder& peerForwarder, DurableDispatch& durable,
+      coworkerd::DurableLogPort& logPort, capnp::HttpOverCapnpFactory& factory,
+      const kj::HttpHeaderTable& headerTable, coworkerd::PeerAuth& peerAuth,
+      kj::HttpService& managementService, std::shared_ptr<coworkerd::PeerInvocationMailbox> mailbox,
+      std::shared_ptr<coworkerd::NativeExecutionByteBudget> memory)
+      : server(server), peerForwarder(peerForwarder), durable(durable), logPort(logPort),
+        factory(factory), headerTable(headerTable), peerAuth(peerAuth),
+        managementService(managementService), mailbox(std::move(mailbox)), memory(std::move(memory)) {}
+
+  kj::Promise<void> signConnect(SignConnectContext context) override {
+    auto params = context.getParams();
+    kj::HttpHeaders headers(headerTable);
+    auto challenge = peerAuth.signConnect(headers, params.getTargetServerId().cStr(), params.getCapabilities());
+    auto results = context.getResults();
+    results.setSigningGeneration(peerAuth.signingGeneration());
+    auto outChallenge = results.initChallenge();
+    outChallenge.setKeyTag(challenge.keyTag.c_str());
+    outChallenge.setTarget(challenge.target.c_str());
+    outChallenge.setNonce(challenge.nonce.c_str());
+    std::vector<std::pair<std::string, std::string>> pairs;
+    headers.forEach([&](kj::StringPtr name, kj::StringPtr value) {
+      pairs.emplace_back(std::string(name.cStr(), name.size()), std::string(value.cStr(), value.size()));
+    });
+    auto list = results.initHeaders(pairs.size());
+    for (size_t i = 0; i < pairs.size(); ++i) {
+      list[i].setName(pairs[i].first.c_str());
+      list[i].setValue(pairs[i].second.c_str());
+    }
+    return kj::READY_NOW;
+  }
+
+  kj::Promise<void> verifyConnectResponse(VerifyConnectResponseContext context) override {
+    auto params = context.getParams();
+    auto inChallenge = params.getChallenge();
+    coworkerd::PeerAuth::ConnectChallenge challenge{
+        inChallenge.getKeyTag().cStr(), inChallenge.getTarget().cStr(), inChallenge.getNonce().cStr()};
+    kj::HttpHeaders headers(headerTable);
+    for (auto header : params.getHeaders()) {
+      headers.addPtrPtr(header.getName().cStr(), header.getValue().cStr());
+    }
+    const auto bits = peerAuth.verifyConnectCapabilities(
+        headers, challenge, coworkerd::PeerAuth::ConnectDirection::RESPONSE);
+    context.getResults().setCapabilities(bits);
+    return kj::READY_NOW;
+  }
+
+  kj::Promise<void> authorizeConnect(AuthorizeConnectContext context) override {
+    auto params = context.getParams();
+    const auto host = params.getHost();
+    KJ_REQUIRE(host == "coworkerd-peer", "invalid peer Cap'n Proto CONNECT host");
+    kj::HttpHeaders headers(headerTable);
+    for (auto header : params.getHeaders()) {
+      headers.addPtrPtr(header.getName().cStr(), header.getValue().cStr());
+    }
+    auto verdict = peerAuth.verify(headers, "CONNECT", host);
+    auto results = context.getResults();
+    if (!verdict.refusal.empty()) {
+      peerAuth.refused("peer", "CONNECT", verdict);
+      results.setStatus(401);
+      return kj::READY_NOW;
+    }
+    if (headerValue(headers, "x-coworkerd-peer-protocol") != "2") {
+      results.setStatus(409);
+      return kj::READY_NOW;
+    }
+    kj::HttpHeaders accepted(headerTable);
+    accepted.addPtrPtr("X-Coworkerd-Tail-Owner", "1");
+    accepted.addPtrPtr("X-Coworkerd-Peer-Protocol", "2");
+    const auto local = peerForwarder.localPeerCapabilities();
+    const auto remote = peerAuth.verifyConnectCapabilities(
+        headers, verdict.connect, coworkerd::PeerAuth::ConnectDirection::REQUEST);
+    peerAuth.addConnectCapabilities(accepted, verdict.connect, coworkerd::PeerAuth::ConnectDirection::RESPONSE, local);
+
+    results.setStatus(200);
+    results.setAuthenticated(!verdict.keyTag.empty());
+    results.setCapabilities(local & remote);
+    std::vector<std::pair<std::string, std::string>> pairs;
+    accepted.forEach([&](kj::StringPtr name, kj::StringPtr value) {
+      pairs.emplace_back(std::string(name.cStr(), name.size()), std::string(value.cStr(), value.size()));
+    });
+    auto list = results.initResponseHeaders(pairs.size());
+    for (size_t i = 0; i < pairs.size(); ++i) {
+      list[i].setName(pairs[i].first.c_str());
+      list[i].setValue(pairs[i].second.c_str());
+    }
+    if (!verdict.keyTag.empty()) {
+      // Register the retirement watcher synchronously BEFORE replying so key
+      // retirement while the handshake answer is in transit still closes the session.
+      auto retired = peerAuth.retired(verdict.keyTag).fork();
+      results.setFence(kj::heap<PeerSessionFenceServer>(peerAuth, verdict.keyTag, kj::mv(retired)));
+    }
+    return kj::READY_NOW;
+  }
+
+  kj::Promise<void> managementHttp(ManagementHttpContext context) override {
+    context.getResults().setHttp(factory.kjToCapnp(
+        kj::Own<kj::HttpService>(&managementService, kj::NullDisposer::instance)));
+    return kj::READY_NOW;
+  }
+
+  kj::Promise<void> legacyPeer(LegacyPeerContext context) override {
+    auto params = context.getParams();
+    auto liveness = std::make_shared<coworkerd::PeerReceiveLiveness>(peerForwarder.livenessClock());
+    context.getResults().setPeer(kj::heap<PeerBootstrap>(
+        server, peerForwarder, durable, logPort, factory, headerTable,
+        std::move(liveness), params.getAuthenticated(), params.getCapabilities()));
+    return kj::READY_NOW;
+  }
+
+  kj::Promise<void> preparePeerInvocation(PreparePeerInvocationContext context) override {
+    using Outcome = rpc::PeerControl::PeerPreparationOutcome;
+    auto req = mailbox->take(context.getParams().getTicket());
+    KJ_REQUIRE(req != nullptr, "peer invocation request cancelled or already consumed");
+    auto results = context.getResults();
+
+    auto pins = std::make_shared<VersionPins>();
+    KJ_REQUIRE(!req->pins.empty() && req->pins.size() <= coworkerd::MAX_DEPLOYMENT_CLOSURE,
+        "invalid remote version pin count");
+    for (const auto& value : req->pins) {
+      KJ_REQUIRE(coworkerd::workerFullName(value.workerId) && safeName(value.versionId) &&
+          validSha256(value.contentHash) && validSha256(value.definitionHash), "invalid remote version pin");
+      KJ_REQUIRE(pins->emplace(value.workerId, value).second, "duplicate remote version pin");
+    }
+    RemoteInvocationData invocation{
+        req->workerId,
+        req->versionId,
+        req->contentHash,
+        req->treeId,
+        req->parentInvocationId,
+        req->expiresAtMonotonicMs,
+        req->depth,
+        req->placementHops,
+        req->alreadyPlaced,
+        req->originServerId,
+        req->callSequence,
+        req->orderSequence,
+        pins,
+        req->definitionHash,
+        req->ingressRoot,
+        req->ingressServerId,
+        req->entrypoint,
+        {},
+        req->preferIdle,
+        {},
+        req->webSocketUpgrade,
+    };
+    if (context.getParams().hasCallerLease()) {
+      invocation.requestLease = watchCallerLease(server.clock(), context.getParams().getCallerLease());
+    }
+
+    auto reject = [&](InvocationRejection refusal) {
+      server.observeRefusal(refusal, req->ingressRoot ? "peerIngress" : "peerBinding");
+      std::cout << "[refusal] {\"treeId\":\"" << req->treeId << "\",\"parentInvocationId\":\""
+                << req->parentInvocationId << "\",\"target\":\"" << req->workerId << "@" << req->versionId
+                << "\",\"source\":\"" << (req->ingressRoot ? "peerIngress" : "peerBinding")
+                << "\",\"nodeId\":\"" << server.placementConfig().serverId << "\",\"observedAtUnixMs\":"
+                << wallTimeMsForTest() << ",\"failure\":" << refusal.json() << "}" << std::endl;
+      results.setOutcome(Outcome::REJECTED);
+      writeRejection(results.initRejection(), refusal);
+    };
+
+    auto admitted = co_await admitRemoteInvocation(
+        server, invocation, req->destinationEpoch, req->remainingMs, /*handleRelayHere=*/false,
+        [&]() { return !req->grantReturn.isWaiting() || requestLeaseEnded(invocation.requestLease); });
+    if (admitted.outcome == RemoteInvocationAdmission::Outcome::REJECTED) {
+      reject(*admitted.rejection);
+      co_return;
+    }
+    if (admitted.outcome == RemoteInvocationAdmission::Outcome::NEEDS_RELAY) {
+      server.observePeerLegacyFallback();
+      results.setOutcome(Outcome::LEGACY);
+      co_return;
+    }
+
+    auto slot = std::move(admitted.slot);
+    auto credit = std::make_unique<coworkerd::NativeExecutionByteCredit>(
+        memory, coworkerd::NativeExecutionBytes::INGRESS, coworkerd::INGRESS_CONTROL_BYTES);
+    if (!credit->isAcquired()) {
+      server.observeRefusal(server.nodeResourceRefusal("node peer preparation memory", req->ingressRoot),
+          req->ingressRoot ? "peerIngress" : "peerBinding");
+      results.setOutcome(Outcome::CAPACITY);
+      co_return;
+    }
+    try {
+      auto targetKey = admitted.version->key();
+      auto prepared = server.prepareForwarded(std::move(admitted.version), req->treeId, req->parentInvocationId,
+          req->depth, req->expiresAtMonotonicMs, req->callSequence, req->orderSequence,
+          pins, slot, req->ingressRoot, req->ingressServerId, admitted.check, invocation.requestLease, true);
+      auto grant = server.releasePeerExecution(prepared);
+      if (!grant) {
+        // Non-transferable preparations stay on CONTROL via legacyPeer with the
+        // caller's real CallerLease capability; dropping `prepared` discards its
+        // untracked reservation cleanly before returning LEGACY.
+        server.observePeerLegacyFallback();
+        results.setOutcome(Outcome::LEGACY);
+        co_return;
+      }
+      auto control = rpc::PeerExecutionControl::Client(kj::heap<PeerExecutionControlServer>(
+          server, headerTable, factory, slot,
+          req->treeId, req->parentInvocationId, std::move(targetKey), req->ingressRoot, std::move(credit)));
+      const auto published = req->grantReturn.publish(std::move(*grant));
+      if (published == coworkerd::ExecutionGrantHandoff::Published::ACCEPTED) {
+        server.observePeerLoopGrant();
+        results.setOutcome(Outcome::NATIVE_GRANT);
+        results.setControl(kj::mv(control));
+        co_return;
+      }
+      if (published == coworkerd::ExecutionGrantHandoff::Published::CANCELLED) {
+        slot->notExecuted = true;
+        slot->rejectionCode = "LEASE_EXPIRED";
+        slot->rejectionReason = "the direct caller is gone";
+        slot->decide(false);
+      } else if (published == coworkerd::ExecutionGrantHandoff::Published::NO_MEMORY) {
+        slot->notExecuted = true;
+        slot->rejectionCode = "OVERLOADED";
+        slot->rejectionReason = "node peer preparation memory";
+        slot->decide(false);
+      }
+      grant.reset();
+      server.drainExecutionReports();
+      switch (published) {
+        case coworkerd::ExecutionGrantHandoff::Published::ACCEPTED:
+          KJ_UNREACHABLE;
+        case coworkerd::ExecutionGrantHandoff::Published::NO_MEMORY:
+          server.observeRefusal(server.nodeResourceRefusal("node peer preparation memory", req->ingressRoot),
+              req->ingressRoot ? "peerIngress" : "peerBinding");
+          results.setOutcome(Outcome::CAPACITY);
+          co_return;
+        case coworkerd::ExecutionGrantHandoff::Published::CANCELLED:
+          server.rejectExpiredLease("the direct caller is gone");
+          reject(server.refusal("LEASE_EXPIRED", "the direct caller is gone", 410, req->ingressRoot));
+          co_return;
+        case coworkerd::ExecutionGrantHandoff::Published::ALREADY_SETTLED:
+          KJ_FAIL_REQUIRE("peer execution grant was already published or consumed");
+      }
+    } catch (const ProcessUnavailable& error) {
+      reject(server.processRefusal(error));
+    } catch (const kj::Exception& error) {
+      reject(server.ordinaryOpenFailure(*slot, error));
+    }
+  }
+
+private:
+  ServerCore& server;
+  PeerForwarder& peerForwarder;
+  DurableDispatch& durable;
+  coworkerd::DurableLogPort& logPort;
+  capnp::HttpOverCapnpFactory& factory;
+  const kj::HttpHeaderTable& headerTable;
+  coworkerd::PeerAuth& peerAuth;
+  kj::HttpService& managementService;
+  std::shared_ptr<coworkerd::PeerInvocationMailbox> mailbox;
+  std::shared_ptr<coworkerd::NativeExecutionByteBudget> memory;
+};
+
+class ControlPeerConnectAdapter final: public kj::HttpService {
+public:
+  ControlPeerConnectAdapter(PeerRpcService& peerRpc, const kj::HttpHeaderTable& headerTable,
+      std::unique_ptr<coworkerd::PeerInboundSessionBudget::Slot> slot)
+      : peerRpc(peerRpc), headerTable(headerTable), slot(std::move(slot)) {}
+  kj::Promise<void> request(kj::HttpMethod, kj::StringPtr, const kj::HttpHeaders&,
+      kj::AsyncInputStream&, Response& response) override {
+    return response.sendError(404, "Cap'n Proto CONNECT required", headerTable);
+  }
+  kj::Promise<void> connect(kj::StringPtr host, const kj::HttpHeaders& headers,
+      kj::AsyncIoStream& connection, ConnectResponse& response, kj::HttpConnectSettings settings) override {
+    return peerRpc.connectWithSlot(host, headers, connection, response, settings, std::move(slot));
+  }
+private:
+  PeerRpcService& peerRpc;
+  const kj::HttpHeaderTable& headerTable;
+  std::unique_ptr<coworkerd::PeerInboundSessionBudget::Slot> slot;
+};
+
+kj::Promise<void> serveControlPeerHandoff(kj::LowLevelAsyncIoProvider& provider, kj::HttpServer& peerServer,
+    PeerRpcService& peerRpc, const kj::HttpHeaderTable& headerTable, coworkerd::PeerHandoffSocket handoff) {
+  auto headerTableHold = std::move(handoff.headerTable);
+  auto stream = provider.wrapSocketFd(kj::mv(handoff.fd));
+  auto credit = std::move(handoff.socketCredit);
+  auto slot = std::move(handoff.inboundSlot);
+  auto factory = [&](kj::HttpServer::SuspendableRequest&) -> kj::Maybe<kj::Own<kj::HttpService>> {
+    return kj::heap<ControlPeerConnectAdapter>(peerRpc, headerTable, std::move(slot));
+  };
+  co_await peerServer.listenHttpCleanDrain(*stream, kj::mv(factory), kj::mv(handoff.suspended));
+}
+
+kj::Promise<void> drainControlPeerInbox(kj::LowLevelAsyncIoProvider& provider, kj::HttpServer& peerServer,
+    PeerRpcService& peerRpc, const kj::HttpHeaderTable& headerTable,
+    coworkerd::PeerSocketInbox& inbox, kj::TaskSet& tasks) {
+  for (;;) {
+    auto next = co_await inbox.pop();
+    KJ_IF_SOME(handoff, next) {
+      tasks.add(serveControlPeerHandoff(provider, peerServer, peerRpc, headerTable, std::move(handoff))
+          .catch_([](kj::Exception&&) {}));
+    } else {
+      co_return;
+    }
+  }
+}
+
 // Budget the active and replacement generations, other ingress traffic, and the open WebSockets together.
-void applyNodeDescriptorLimit(ServerConfig& config) {
+void applyNodeDescriptorLimit(ServerConfig& config, unsigned forwardingLoops = 0) {
   const auto& pool = config.processPool;
   const auto nativeGenerations = uint64_t(pool.count) + pool.quarantineProcesses + 1;
   const auto poolDescriptors = coworkerd::poolDescriptors(nativeGenerations, pool.durableProcesses);
+  const auto forwardingFixed = coworkerd::forwardingFixedDescriptors(forwardingLoops);
   rlimit limits;
   KJ_SYSCALL(getrlimit(RLIMIT_NOFILE, &limits));
   auto soft = limits.rlim_cur == RLIM_INFINITY ? UINT64_MAX : uint64_t(limits.rlim_cur);
@@ -12775,8 +13566,8 @@ void applyNodeDescriptorLimit(ServerConfig& config) {
   soft = std::min(soft, hard);
   const uint64_t minimumOrdinaryDescriptors = pool.count + pool.quarantineProcesses;
   const auto plan = coworkerd::planIngressDescriptors(
-      soft, hard, poolDescriptors + minimumOrdinaryDescriptors, config.webSocketsPerNode);
-  const auto fixedDescriptors = poolDescriptors + coworkerd::OTHER_INGRESS_DESCRIPTORS;
+      soft, hard, poolDescriptors + minimumOrdinaryDescriptors + forwardingFixed, config.webSocketsPerNode);
+  const auto fixedDescriptors = poolDescriptors + coworkerd::OTHER_INGRESS_DESCRIPTORS + forwardingFixed;
   const auto minimum = fixedDescriptors + minimumOrdinaryDescriptors + coworkerd::DESCRIPTORS_PER_WEBSOCKET;
   KJ_REQUIRE(hard >= minimum, "insufficient host descriptor hard limit for a native session and ingress traffic",
       "required", minimum, "hard limit", hard);
@@ -12923,8 +13714,10 @@ int run(Launch launch) {
   if (serverConfig.peerListenAddress.empty()) {
     serverConfig.peerListenAddress = "127.0.0.1:0";
   }
+  const auto forwardingCount = environmentUnsigned(
+      "COWORKERD_FORWARDING_LOOPS_FOR_TEST", 0, coworkerd::MAX_NODE_FORWARDING_LOOPS);
   applyProcessPoolEnvironment(serverConfig);
-  applyNodeDescriptorLimit(serverConfig);
+  applyNodeDescriptorLimit(serverConfig, forwardingCount);
   // Outbound requests and the peer key, as the file says or these override; the rules are checked here.
   if (const char* mode = std::getenv("COWORKERD_EGRESS_MODE"); mode != nullptr && *mode) serverConfig.egress.mode = mode;
   if (const char* policy = std::getenv("COWORKERD_EGRESS_DEFAULT_POLICY"); policy != nullptr && *policy) serverConfig.egress.defaultPolicy = policy;
@@ -13086,7 +13879,8 @@ int run(Launch launch) {
   server.setConfiguration(configuration, "{\"form\":\"" + launch.form + "\",\"configFile\":\"" + jsonEscape(launch.configFile.string()) +
       "\",\"experimentalNaiveLease\":" + (launch.experimentalNaiveLease ? "true" : "false") + "}");
   PeerForwarder peerForwarder(
-      server, io.provider->getNetwork(), timer, *headerTable, httpOverCapnpFactory, peerAuth, peerCapabilities);
+      server, io.provider->getNetwork(), timer, *headerTable, httpOverCapnpFactory, peerAuth, peerCapabilities,
+      runtime.invocationSocketBudget());
   // Durable Object shards: which this node owns, and where each request to an object runs (durable-shards.h).
   coworkerd::DurableShards shards({server.placementConfig().serverId, runtime.durableProcesses(),
       membership->view().backend == "objectStore", server.placementConfig().membership.ttlSeconds,
@@ -13301,6 +14095,30 @@ int run(Launch launch) {
     return "{\"ready\":" + std::string(server.processesReady() && !server.draining() ? "true" : "false") + ",\"quarantine\":" +
         runtime.quarantineReadinessJson() + "}";
   });
+  auto invocationSockets = runtime.invocationSocketBudget();
+  auto inboundBudget = std::make_shared<coworkerd::PeerInboundSessionBudget>(membership->view().members.size());
+  const auto budgetObserverId = membership->memberDirectoryPublication().addObserver([inboundBudget, &membership]() {
+    if (auto snap = membership->memberDirectoryPublication().snapshot()) {
+      const size_t remotePeers = snap->members.size() > 0 ? snap->members.size() - 1 : 0;
+      inboundBudget->setRemotePeerCount(remotePeers);
+    }
+  });
+  KJ_DEFER(membership->memberDirectoryPublication().removeObserver(budgetObserverId));
+  server.addStateSection("peerInbound", [inboundBudget, &server]() {
+    const auto s = inboundBudget->snapshot();
+    return "{\"pendingHandshakes\":" + std::to_string(s.pendingHandshakes) +
+        ",\"activeSessions\":" + std::to_string(s.activeSessions) +
+        ",\"maxPendingHandshakes\":" + std::to_string(s.maxPendingHandshakes) +
+        ",\"maxTotalSessions\":" + std::to_string(s.maxTotalSessions) +
+        ",\"refused\":" + std::to_string(s.refused) +
+        ",\"nativeGrants\":" + std::to_string(server.peerLoopGrantCount()) +
+        ",\"legacyFallbacks\":" + std::to_string(server.peerLegacyFallbackCount()) + "}";
+  });
+  auto purposeRouter = std::make_shared<coworkerd::PeerPurposeRouter>();
+  auto peerInvocationMailbox = std::make_shared<coworkerd::PeerInvocationMailbox>();
+  auto controlInbox = std::make_shared<coworkerd::PeerSocketInbox>();
+  KJ_DEFER(controlInbox->close());
+
   HttpForwarder forwarder(server, peerForwarder, httpOverCapnpFactory);
   TrialService trials(server, timer, httpOverCapnpFactory, *headerTable);
   WorkerLogsEndpoint workerLogs(server.placementConfig().serverId, *io.lowLevelProvider, timer, *headerTable);
@@ -13313,7 +14131,7 @@ int run(Launch launch) {
         return trials.serve(method, body, response);
       },
       workerLogs, [&server, &peerForwarder]() { return server.stateJson(peerForwarder.stateJson(), peerForwarder.avoidanceJson(), peerForwarder.connectBudgetJson()); },
-      peerAuth);
+      peerAuth, inboundBudget);
   coworkerd::DatabaseSeedService seedPeer(peerRpc, logPort, shards, membership->view(), io.provider->getNetwork(), timer, *headerTable,
       [&server](kj::StringPtr path, const kj::HttpHeaders& headers) {
         return server.managementTokenSet() && server.managementRefusal(path, headers).empty();
@@ -13330,8 +14148,13 @@ int run(Launch launch) {
   kj::HttpServer sourceServer(timer, *headerTable, source, {.callbacks = source});
   kj::HttpServer egressServer(timer, *headerTable, egress);
 
-  auto invocationSockets = runtime.invocationSocketBudget();
-  const auto forwardingCount = environmentUnsigned("COWORKERD_FORWARDING_LOOPS_FOR_TEST", 0, 4);
+  class ControlPeerTaskErrors final: public kj::TaskSet::ErrorHandler {
+    void taskFailed(kj::Exception&& error) override {
+      std::cerr << "[server] control peer session failed: " << cleanReason(error.getDescription().cStr()) << std::endl;
+    }
+  } controlPeerErrors;
+  kj::TaskSet controlPeerTasks(controlPeerErrors);
+
   kj::Own<kj::ConnectionReceiver> httpListener;
   if (forwardingCount == 0) {
     auto address = io.provider->getNetwork().parseAddress(launch.listenAddress.c_str()).wait(waitScope);
@@ -13343,11 +14166,15 @@ int run(Launch launch) {
   auto sourceAddress =
       io.provider->getNetwork().parseAddress(sourceSocketAddress.c_str()).wait(waitScope);
   auto peerAddressText = server.placementConfig().peerListenAddress;
-  auto peerAddress = io.provider->getNetwork()
-      .parseAddress(peerAddressText.c_str()).wait(waitScope);
   auto bindingListener = coworkerd::newInvocationListener(bindingAddress->listen(),
       std::nullopt, timer, invocationSockets, coworkerd::InvocationSocket::BINDING);
-  auto peerListener = peerAddress->listen();
+  kj::Own<kj::ConnectionReceiver> peerListener;
+  if (forwardingCount == 0) {
+    auto peerAddress = io.provider->getNetwork()
+        .parseAddress(peerAddressText.c_str()).wait(waitScope);
+    peerListener = coworkerd::newInvocationListener(peerAddress->listen(),
+        std::nullopt, timer, invocationSockets, coworkerd::InvocationSocket::PEER_INBOUND);
+  }
   auto sourceListener = sourceAddress->listen();
   kj::Own<kj::ConnectionReceiver> egressListener;
   if (egressOn) {
@@ -13424,11 +14251,32 @@ int run(Launch launch) {
   });
 
   if (forwardingCount != 0) {
+    purposeRouter->setOwner(coworkerd::PEER_PURPOSE_CONTROL, controlInbox);
+    coworkerd::ForwardingPeerConfig peerConfig;
+    peerConfig.peerListenAddress = peerAddressText;
+    peerConfig.memberDirectory = &membership->memberDirectoryPublication();
+    peerConfig.peerAuth = &peerAuth;
+    peerConfig.inboundBudget = inboundBudget;
+    peerConfig.purposeRouter = purposeRouter;
+    peerConfig.peerInvocationMailbox = peerInvocationMailbox;
+    peerConfig.advertisedCapabilities = peerCapabilities;
+    auto memoryBudget = runtime.invocationMemoryBudget();
+    peerConfig.createPeerControl = [&server, &peerForwarder, &durable, &logPort, &httpOverCapnpFactory,
+        &headerTable, &peerAuth, &seedPeer, peerInvocationMailbox, memoryBudget]() {
+      return rpc::PeerControl::Client(kj::heap<PeerControlServer>(
+          server, peerForwarder, durable, logPort, httpOverCapnpFactory, *headerTable,
+          peerAuth, seedPeer, peerInvocationMailbox, memoryBudget));
+    };
     forwarding = std::make_unique<coworkerd::ForwardingLoops>(*io.lowLevelProvider, gateway,
         httpOverCapnpFactory, desiredState->ingressRoutingPublication(),
         launch.listenAddress, forwardingCount, server.placementConfig().ingressKeepalive, invocationSockets,
-        runtime.invocationMemoryBudget());
+        runtime.invocationMemoryBudget(), std::move(peerConfig));
+    peerForwarder.setExtraMessageCounts([&forwarding]() {
+      return forwarding ? std::pair{forwarding->peerMessagesSent(), forwarding->peerMessagesReceived()}
+                        : std::pair<uint64_t, uint64_t>{0, 0};
+    });
   }
+  KJ_DEFER(peerForwarder.setExtraMessageCounts({}));
   std::cout << "[server] ready http=" << launch.listenAddress
             << " binding-rpc=" << bindingSocketAddress
             << " peer-rpc=" << peerAddressText
@@ -13450,8 +14298,11 @@ int run(Launch launch) {
     return httpServer.listenHttp(*httpListener).exclusiveJoin(drain.ingressClosed())
         .then([&httpListener]() -> kj::Promise<void> { httpListener = nullptr; return kj::NEVER_DONE; });
   }();
+  auto peerService = forwarding
+      ? drainControlPeerInbox(*io.lowLevelProvider, peerServer, peerRpc, *headerTable, *controlInbox, controlPeerTasks)
+      : peerServer.listenHttp(*peerListener);
   ingress.exclusiveJoin(bindingServer.listenHttp(*bindingListener))
-      .exclusiveJoin(peerServer.listenHttp(*peerListener))
+      .exclusiveJoin(kj::mv(peerService))
       .exclusiveJoin(sourceServer.listenHttp(*sourceListener))
       .exclusiveJoin(egressOn ? egressServer.listenHttp(*egressListener).exclusiveJoin(egress.run()) : kj::Promise<void>(kj::NEVER_DONE))
       .exclusiveJoin(peerAuth.run())
