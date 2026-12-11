@@ -2229,8 +2229,17 @@ struct DurableLogChannelTest {
     KJ_DEFER({ std::error_code ignored; std::filesystem::remove_all(temp, ignored); });
     auto io = kj::setupAsyncIo();
     kj::TimerImpl clock(kj::origin<kj::TimePoint>());
+    kj::HttpHeaderTable::Builder builder;
+    auto ifNoneMatch = builder.add("If-None-Match");
+    auto table = builder.build();
+    HeldStore remote(*table, ifNoneMatch);
+    auto listener = io.provider->getNetwork().parseAddress("127.0.0.1", 0).wait(io.waitScope)->listen();
+    kj::HttpServer server(io.provider->getTimer(), *table, remote);
+    auto listening = server.listenHttp(*listener).eagerlyEvaluate(nullptr);
     ObjectStoreConfig store;
-    store.backend = "directory"; store.directory = temp; store.endpoint = "unused";
+    store.bucket = "b";
+    store.endpoint = "http://127.0.0.1:" + std::to_string(listener->getPort());
+    store.accessKey = "test-only"; store.secretKey = "test-only";
     MembershipView membership;
     DurableLog log({"node", "instance", temp, {}}, store, io.provider->getNetwork(), clock,
         *io.lowLevelProvider, membership, {});
