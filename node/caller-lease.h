@@ -1,6 +1,7 @@
 #pragma once
 
 #include "coworkerd.capnp.h"
+#include <kj/debug.h>
 #include "request-lease.h"
 #include <cmath>
 #include <memory>

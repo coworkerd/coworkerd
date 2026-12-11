@@ -1,5 +1,6 @@
 #include "native-execution-transport.h"
 #include "native-execution-owner.h"
+#include <cmath>
 #include "request-lease.h"
 #include "execution-http.h"
 #include "ingress-execution-http.h"
