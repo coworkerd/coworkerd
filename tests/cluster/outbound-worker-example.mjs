@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import {readFile, writeFile} from 'node:fs/promises';
+import {cp, readFile, writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {eventually, json, request} from './cluster.mjs';
 
@@ -56,9 +56,15 @@ export async function outboundWorkerExample(cluster) {
     const customer = await cluster.tenant('example-customer');
     const direct = await cluster.tenant('example-direct');
     const example = new URL('../../examples/outbound-allowlist/', import.meta.url);
-    const source = await readFile(new URL('src/index.mjs', example), 'utf8');
     const wrangler = JSON.parse(await readFile(new URL('wrangler.jsonc', example), 'utf8'));
-    await cluster.deploy(platform, wrangler.name, source, {wrangler: {...wrangler, main: 'index.js'}});
+    const exampleProject = join(cluster.directory, 'checked-in-outbound-example');
+    await cp(example, exampleProject, {recursive: true});
+    await writeFile(join(exampleProject, 'cowctl.json'), JSON.stringify({
+      tenant: platform.name, controlPlane: cluster.urls.apiserver,
+      ingress: cluster.urls[cluster.nodes[0]], worker: wrangler.name,
+    }));
+    console.log(await cluster.runCowctl(['deploy', '--version', 'v1'],
+      {cwd: exampleProject, token: platform.token}));
     const caller = `export default {async fetch(request) {
       const target = new URL(request.url).searchParams.get('target');
       try {
