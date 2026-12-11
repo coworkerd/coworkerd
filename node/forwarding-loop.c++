@@ -1,7 +1,6 @@
 #include "forwarding-loop.h"
 #include "caller-lease.h"
 #include "event-loop.h"
-#include "rpc-clock.h"
 #include "binding-rpc.h"
 #include "binding-memory.h"
 #include "ingress-execution-control.h"

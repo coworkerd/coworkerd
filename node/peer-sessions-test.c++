@@ -445,7 +445,8 @@ void testNonceReplay() {
   };
 
   coworkerd::ForwardingLoops loops(*io.lowLevelProvider, ingressOwner, factory, routing,
-      "127.0.0.1:0", 2, coworkerd::ServerConfig::TcpKeepalive{}, sockets, memory, std::move(peerConfig));
+      "127.0.0.1:0", 2, coworkerd::ServerConfig::TcpKeepalive{}, sockets, memory, nullptr,
+      std::vector<std::string>{}, std::move(peerConfig));
   const auto peerAddr = "127.0.0.1:" + std::to_string(loops.peerPort());
 
   // 1. Concurrent presentation of the EXACT same signed CONNECT nonce across 2 clients.
@@ -531,7 +532,8 @@ void testKeyRetirement() {
   };
 
   coworkerd::ForwardingLoops loops(*io.lowLevelProvider, ingressOwner, factory, routing,
-      "127.0.0.1:0", 2, coworkerd::ServerConfig::TcpKeepalive{}, sockets, memory, std::move(peerConfig));
+      "127.0.0.1:0", 2, coworkerd::ServerConfig::TcpKeepalive{}, sockets, memory, nullptr,
+      std::vector<std::string>{}, std::move(peerConfig));
   const auto peerAddr = "127.0.0.1:" + std::to_string(loops.peerPort());
 
   // 1. Open a session authenticated with k1 (active before retirement).
@@ -1277,7 +1279,8 @@ void testPurposeAndBudget() {
   };
 
   coworkerd::ForwardingLoops loops(*io.lowLevelProvider, ingressOwner, factory, routing,
-      "127.0.0.1:0", 2, coworkerd::ServerConfig::TcpKeepalive{}, sockets, memory, std::move(peerConfig));
+      "127.0.0.1:0", 2, coworkerd::ServerConfig::TcpKeepalive{}, sockets, memory, nullptr,
+      std::vector<std::string>{}, std::move(peerConfig));
   const auto peerAddr = "127.0.0.1:" + std::to_string(loops.peerPort());
 
   coworkerd::MemberDirectoryView dir;
@@ -1862,7 +1865,8 @@ void testIngressPeerForward() {
   };
 
   auto loops = std::make_unique<coworkerd::ForwardingLoops>(*io.lowLevelProvider, owner, factory, routing,
-      "127.0.0.1:0", 2, coworkerd::ServerConfig::TcpKeepalive{}, sockets, memory, std::move(peerConfig));
+      "127.0.0.1:0", 2, coworkerd::ServerConfig::TcpKeepalive{}, sockets, memory, nullptr,
+      std::vector<std::string>{}, std::move(peerConfig));
   const auto ingressAddr = "127.0.0.1:" + std::to_string(loops->port());
   auto addr = io.provider->getNetwork().parseAddress(ingressAddr.c_str()).wait(io.waitScope);
   auto client = kj::newHttpClient(timer, *headerTable, *addr);

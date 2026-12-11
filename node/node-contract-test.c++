@@ -2142,6 +2142,23 @@ void callerLeaseTransitions() {
     auto delayed = watchCallerLease(clock, kj::heap<CallerLeaseServer>(parent), snapshot);
     KJ_REQUIRE(delayed->isClosed(), "delivery time cannot extend the captured drain deadline");
   }
+  // A producer-time event may be ahead of this loop's cached timer. Both RPC
+  // and snapshot senders cap the exported remaining drain to thirty seconds.
+  kj::TimerImpl clock(kj::origin<kj::TimePoint>());
+  auto parent = std::make_shared<RequestLease>(clock);
+  parent->beginDrainAt(clock.now() + 5 * kj::SECONDS);
+  KJ_REQUIRE(parent->remainingMs() == 35000);
+  v1::rpc::CallerLease::Client server(kj::heap<CallerLeaseServer>(parent));
+  auto sent = server.waitForDrainRequest().send().wait(io.waitScope);
+  KJ_REQUIRE(sent.getRemainingMs() == 30000);
+  const auto snapshot = snapshotCallerLease(clock, *parent);
+  KJ_REQUIRE(snapshot.deadlineNanos == 30000ll * 1000000);
+  auto child = watchCallerLease(clock, kj::cp(server), snapshot);
+  io.waitScope.poll();
+  KJ_REQUIRE(!child->isClosed() && child->remainingMs() == 30000);
+  clock.advanceTo(clock.now() + 30 * kj::SECONDS);
+  io.waitScope.poll();
+  KJ_REQUIRE(child->isClosed() && !parent->isClosed());
 }
 
 void liveRequestLease() {
