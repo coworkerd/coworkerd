@@ -315,7 +315,7 @@ struct DurableTailRound {
 // its objects, their snapshots, and the rebuild of an object from all of it.
 class DurableLog final: private kj::TaskSet::ErrorHandler {
 public:
-  // One peer's end of a log stream (node/main.c++ carries the calls over the signed peer session).
+  // One peer's end of a log stream (DurableLogPeers carries the calls over a signed session of the log's own).
   class PeerSink {
   public:
     virtual ~PeerSink() noexcept(false) = default;
@@ -364,6 +364,7 @@ public:
 
   // The members as the node knows them now. A pass that waits for something must not keep a reference into the old ones.
   void setMembers(MemberTable members) { membership = std::move(members); }
+  const MemberTable& members() const { return membership; }
 
   // The node's membership epoch, as its records carry it; set at registration and at every new epoch. Once it is
   // called no object opens under an earlier one. Resolves when the log writes under it, or under a still newer one.

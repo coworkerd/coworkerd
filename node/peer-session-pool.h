@@ -145,6 +145,9 @@ public:
     disconnected = true;
     return true;
   }
+  // A page of a tail did not come in time: the session is not used for tails any more (DurableTailConnection).
+  bool markTailFailed() { return !std::exchange(tailFailed, true); }
+  bool canFetchTails() const { return !disconnected && !tailFailed; }
 
 private:
   // Destroy disconnectWatch -> peer -> rpcSystem -> stream -> connector -> address -> socketCredit.
@@ -159,10 +162,72 @@ private:
   kj::Own<CoarseTwoPartyClient> rpcSystem;
   v1::rpc::PeerServer::Client peer;
   bool disconnected = false;
+  bool tailFailed = false;
   bool ownerTailSupport = false;
   PeerCapabilities peerCapabilities = 0;
   kj::Promise<void> disconnectWatch = kj::READY_NOW;
 };
+
+// Opens one outbound peer session: the Cap'n Proto CONNECT to `addressText`, signed for `targetServerId` and naming
+// `purpose`, whose 200 answer comes before any Cap'n Proto message, so that the accepting node can hand the socket to
+// the loop that owns the purpose. The session's descriptor is counted as PEER_OUTBOUND in `sockets`, when given. No
+// timeout of its own: whoever dials bounds it.
+inline kj::Promise<kj::Rc<PeerSession>> dialPeerSession(kj::Network& network, kj::Timer& timer,
+    const kj::HttpHeaderTable& headerTable, PeerAuthClient& authClient, std::shared_ptr<InvocationSocketBudget> sockets,
+    std::string purpose, PeerCapabilities advertisedCapabilities, RpcMessageCounts& rpcMessages,
+    std::string targetServerId, std::string addressText, std::string memberIdentity, uint64_t generation) {
+  std::unique_ptr<InvocationSocketCredit> socketCredit;
+  if (sockets) {
+    socketCredit = std::make_unique<InvocationSocketCredit>(sockets, InvocationSocket::PEER_OUTBOUND);
+    KJ_REQUIRE(socketCredit->isAcquired(), "node descriptors exhausted for outbound peer session");
+  }
+  auto signedConnect = co_await authClient.signConnect(targetServerId, advertisedCapabilities);
+  auto address = co_await network.parseAddress(addressText.c_str());
+  auto connector = kj::newHttpClient(timer, headerTable, *address);
+  kj::HttpHeaders connectHeaders(headerTable);
+  connectHeaders.addPtrPtr("X-Coworkerd-Peer-Protocol", "2");
+  if (!purpose.empty()) {
+    connectHeaders.addPtrPtr("X-Coworkerd-Peer-Purpose", purpose.c_str());
+  }
+  for (const auto& [name, value] : signedConnect.headers) {
+    connectHeaders.addPtrPtr(name.c_str(), value.c_str());
+  }
+  auto tunnel = connector->connect("coworkerd-peer", connectHeaders, {});
+  // Await the 200 CONNECT response BEFORE creating CoarseTwoPartyClient or
+  // sending any Cap'n Proto Bootstrap message. That guarantees zero RPC bytes
+  // are pipelined before the peer authenticates and finishes purpose handoff.
+  auto status = co_await kj::mv(tunnel.status);
+  KJ_REQUIRE(status.statusCode == 200, "peer rejected Cap'n Proto CONNECT", status.statusCode);
+  KJ_REQUIRE(peerHeader(*status.headers, "x-coworkerd-peer-protocol") == "2",
+      "incompatible peer protocol revision");
+  bool tailOwnerSupported = false;
+  std::vector<std::pair<std::string, std::string>> responseHeaders;
+  status.headers->forEach([&](kj::StringPtr name, kj::StringPtr value) {
+    if (strcasecmp(name.cStr(), "x-coworkerd-tail-owner") == 0 && value == "1") {
+      tailOwnerSupported = true;
+    }
+    responseHeaders.emplace_back(std::string(name.cStr(), name.size()),
+        std::string(value.cStr(), value.size()));
+  });
+  const auto remoteCaps = co_await authClient.verifyConnectResponse(signedConnect, responseHeaders);
+  auto stream = kj::mv(tunnel.connection);
+  auto rpcSystem = kj::heap<CoarseTwoPartyClient>(*stream, rpcMessages);
+  auto peerClient = rpcSystem->bootstrap().castAs<v1::rpc::PeerServer>();
+  auto session = kj::rc<PeerSession>(
+      generation,
+      signedConnect.signingGeneration,
+      monotonicTimeMs(),
+      std::move(memberIdentity),
+      std::move(socketCredit),
+      kj::mv(address),
+      kj::mv(connector),
+      kj::mv(stream),
+      kj::mv(rpcSystem),
+      kj::mv(peerClient));
+  session->setOwnerTailSupport(tailOwnerSupported);
+  session->setPeerCapabilities(remoteCaps & advertisedCapabilities);
+  co_return kj::mv(session);
+}
 
 // Loop-agnostic outbound peer session pool. Not coupled to ForwardingLoops so
 // forwarding loops, CONTROL, or a dedicated durability loop can each own one
@@ -442,16 +507,6 @@ private:
     }
   }
 
-  static std::string findHeaderValue(const kj::HttpHeaders& headers, std::string_view key) {
-    std::string found;
-    headers.forEach([&](kj::StringPtr name, kj::StringPtr value) {
-      if (name.size() == key.size() && strncasecmp(name.cStr(), key.data(), key.size()) == 0) {
-        found.assign(value.cStr(), value.size());
-      }
-    });
-    return found;
-  }
-
   kj::Promise<kj::Rc<PeerSession>> connectPeer(
       std::string targetServerId,
       std::string addressText,
@@ -459,60 +514,9 @@ private:
       uint64_t generation,
       uint32_t timeoutMs) {
     auto permit = co_await peerConnects.acquire(targetServerId + "@" + addressText);
-    auto dial = [&]() -> kj::Promise<kj::Rc<PeerSession>> {
-      std::unique_ptr<InvocationSocketCredit> socketCredit;
-      if (sockets) {
-        socketCredit = std::make_unique<InvocationSocketCredit>(sockets, InvocationSocket::PEER_OUTBOUND);
-        KJ_REQUIRE(socketCredit->isAcquired(), "node descriptors exhausted for outbound peer session");
-      }
-      auto signedConnect = co_await authClient.signConnect(targetServerId, advertisedCapabilities);
-      auto address = co_await network.parseAddress(addressText.c_str());
-      auto connector = kj::newHttpClient(timer, headerTable, *address);
-      kj::HttpHeaders connectHeaders(headerTable);
-      connectHeaders.addPtrPtr("X-Coworkerd-Peer-Protocol", "2");
-      if (!purpose.empty()) {
-        connectHeaders.addPtrPtr("X-Coworkerd-Peer-Purpose", purpose.c_str());
-      }
-      for (const auto& [name, value] : signedConnect.headers) {
-        connectHeaders.addPtrPtr(name.c_str(), value.c_str());
-      }
-      auto tunnel = connector->connect("coworkerd-peer", connectHeaders, {});
-      // Await the 200 CONNECT response BEFORE creating CoarseTwoPartyClient or
-      // sending any Cap'n Proto Bootstrap message. That guarantees zero RPC bytes
-      // are pipelined before the peer authenticates and finishes purpose handoff.
-      auto status = co_await kj::mv(tunnel.status);
-      KJ_REQUIRE(status.statusCode == 200, "peer rejected Cap'n Proto CONNECT", status.statusCode);
-      KJ_REQUIRE(findHeaderValue(*status.headers, "x-coworkerd-peer-protocol") == "2",
-          "incompatible peer protocol revision");
-      bool tailOwnerSupported = false;
-      std::vector<std::pair<std::string, std::string>> responseHeaders;
-      status.headers->forEach([&](kj::StringPtr name, kj::StringPtr value) {
-        if (strcasecmp(name.cStr(), "x-coworkerd-tail-owner") == 0 && value == "1") {
-          tailOwnerSupported = true;
-        }
-        responseHeaders.emplace_back(std::string(name.cStr(), name.size()),
-            std::string(value.cStr(), value.size()));
-      });
-      const auto remoteCaps = co_await authClient.verifyConnectResponse(signedConnect, responseHeaders);
-      auto stream = kj::mv(tunnel.connection);
-      auto rpcSystem = kj::heap<CoarseTwoPartyClient>(*stream, rpcMessages);
-      auto peerClient = rpcSystem->bootstrap().castAs<v1::rpc::PeerServer>();
-      auto session = kj::rc<PeerSession>(
-          generation,
-          signedConnect.signingGeneration,
-          monotonicTimeMs(),
-          std::move(memberIdentity),
-          std::move(socketCredit),
-          kj::mv(address),
-          kj::mv(connector),
-          kj::mv(stream),
-          kj::mv(rpcSystem),
-          kj::mv(peerClient));
-      session->setOwnerTailSupport(tailOwnerSupported);
-      session->setPeerCapabilities(remoteCaps & advertisedCapabilities);
-      co_return kj::mv(session);
-    };
-    co_return co_await timer.timeoutAfter(timeoutMs * kj::MILLISECONDS, dial());
+    co_return co_await timer.timeoutAfter(timeoutMs * kj::MILLISECONDS, dialPeerSession(network, timer, headerTable,
+        authClient, sockets, purpose, advertisedCapabilities, rpcMessages, std::move(targetServerId),
+        std::move(addressText), std::move(memberIdentity), generation));
   }
 
   kj::Network& network;

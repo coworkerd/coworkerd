@@ -143,6 +143,7 @@ add_library(coworkerd-node OBJECT
   node/membership.c++
   node/durable-shards.c++
   node/durable-log.c++
+  node/durable-log-peers.c++
   node/durable-log-port.c++
   node/durable-tail-rpc.c++
   node/peer-journal.c++
@@ -233,6 +234,7 @@ add_executable(coworkerd-durable-channel-test EXCLUDE_FROM_ALL
   ${DURABLE_TAIL_TEST_HEADERS}
   node/memory-watermark.c++
   node/durable-log.c++
+  node/durable-log-peers.c++
   node/durable-log-port.c++
   node/durable-tail-rpc.c++
   node/peer-journal.c++
@@ -336,13 +338,14 @@ add_test(NAME durable-object-news COMMAND coworkerd-durable-channel-test object-
 add_test(NAME durable-object-boundary COMMAND coworkerd-durable-channel-test object-boundary)
 add_test(NAME durable-seed-boundary COMMAND coworkerd-durable-channel-test seed-boundary)
 add_test(NAME durable-process-end COMMAND coworkerd-durable-channel-test process-end)
-add_test(NAME durable-peer-boundary COMMAND coworkerd-durable-channel-test peer-boundary)
+add_test(NAME durable-peer-sessions COMMAND coworkerd-durable-channel-test peer-sessions)
+add_test(NAME durable-peer-inbox COMMAND coworkerd-durable-channel-test peer-inbox)
+add_test(NAME durable-peer-sessions-end COMMAND coworkerd-durable-channel-test peer-sessions-end)
 add_test(NAME durable-log-ends-in-flight COMMAND coworkerd-durable-channel-test log-ends-in-flight)
 add_test(NAME durable-log-cannot-go-on COMMAND coworkerd-durable-channel-test log-cannot-go-on)
 add_test(NAME durable-log-short-silences COMMAND coworkerd-durable-channel-test log-short-silences)
 add_test(NAME durable-log-stands-still COMMAND coworkerd-durable-channel-test log-stands-still)
 add_test(NAME durable-log-loop-trace COMMAND coworkerd-durable-channel-test log-loop-trace)
-add_test(NAME durable-peer-limits COMMAND coworkerd-durable-channel-test peer-limits)
 add_test(NAME durable-index COMMAND coworkerd-durable-channel-test index)
 add_test(NAME durable-tail-equivalence COMMAND coworkerd-durable-channel-test tail)
 add_test(NAME durable-tail-negative-controls COMMAND coworkerd-durable-channel-test tail-negative)

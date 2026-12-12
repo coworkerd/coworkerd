@@ -4565,7 +4565,7 @@ async function durableSlowHolder(cluster) {
       assert.equal(entry.ownerEpoch, originalState.durableLog.nodeEpoch);
       assert.ok(entry.waitingMs >= 8500);
       assert.equal(state.durableLog.objects.activeRebuilds, 0);
-      assert.ok(state.peerConnections[original.nodeId].tailFailures > 0, 'a real page timeout marked its connection');
+      assert.ok(state.durableLog.peerSessions[original.nodeId].tailFailures > 0, 'a real page timeout marked its session');
     }, { timeout: 22000, interval: 75 });
     assert.equal(answered, false, 'the successor cannot serve the object while the holder is slow');
     const stillAlive = await cluster.state(original.nodeId);
