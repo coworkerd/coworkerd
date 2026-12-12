@@ -1890,14 +1890,14 @@ private:
   kj::Promise<void> flush() {
     KJ_DEFER(sending = false);
     try {
-      auto snapshot = reports->snapshot();
+      auto snapshot = reports->acceptingSnapshot();
       for (;;) {
         auto request = control.webSocketProgressRequest();
         request.setThrough(snapshot.latest.sequence);
         request.setObservedAtNanos((snapshot.latest.observedAt - kj::origin<kj::TimePoint>()) / kj::NANOSECONDS);
         request.setClosed(snapshot.closed);
         co_await request.send();
-        const auto latest = reports->snapshot();
+        const auto latest = reports->acceptingSnapshot();
         if (latest.latest.sequence == snapshot.latest.sequence && latest.closed == snapshot.closed) co_return;
         snapshot = latest;
       }

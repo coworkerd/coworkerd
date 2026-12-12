@@ -3,6 +3,7 @@
 #include "native-resource-plan.h"
 #include <kj/timer.h>
 #include <array>
+#include <atomic>
 #include <map>
 #include <optional>
 #include <string_view>
@@ -41,37 +42,38 @@ public:
   }
 
   bool publish(WebSocketFrameObservation frame) {
-    std::lock_guard lock(mutex);
     if (progress.closed || frame.sequence <= progress.latest.sequence) return false;
     progress.latest = frame;
+    published.store(frame.sequence, std::memory_order_release);
     return true;
   }
 
-  // Terminal delivery has its own slot. A duplicate close or late frame
-  // cannot cause a second lease transition.
+  // Only the accepting owner writes observations and closes the report.
+  // CONTROL never owns a lock that the transport needs to publish.
   bool close(Terminal terminal) {
-    std::lock_guard lock(mutex);
     if (progress.closed) return false;
-    pendingTerminal = terminal;
+    pendingTerminal.emplace(terminal);
     progress.closed = true;
+    terminalState.store(TerminalState::READY, std::memory_order_release);
     return true;
   }
 
-  Progress snapshot() const {
-    std::lock_guard lock(mutex);
-    return progress;
-  }
+  Progress acceptingSnapshot() const { return progress; }
+  uint64_t publishedThrough() const { return published.load(std::memory_order_acquire); }
 
   std::optional<Terminal> takeTerminal() {
-    std::lock_guard lock(mutex);
-    return std::exchange(pendingTerminal, std::nullopt);
+    auto expected = TerminalState::READY;
+    if (!terminalState.compare_exchange_strong(expected, TerminalState::TAKEN, std::memory_order_acquire)) return {};
+    return *pendingTerminal;
   }
 
 private:
   explicit WebSocketPolicyReports(std::unique_ptr<NativeExecutionByteCredit> credit): credit(std::move(credit)) {}
   std::unique_ptr<NativeExecutionByteCredit> credit;
-  mutable std::mutex mutex;
   Progress progress;
+  std::atomic<uint64_t> published{0};
+  enum class TerminalState : uint8_t { OPEN, READY, TAKEN };
+  std::atomic<TerminalState> terminalState{TerminalState::OPEN};
   std::optional<Terminal> pendingTerminal;
 };
 
@@ -96,7 +98,7 @@ public:
   std::optional<WebSocketBindingObservation> capture(std::string_view invocation) const {
     auto found = sockets.find(invocation);
     if (found == sockets.end()) return {};
-    const auto progress = found->second->snapshot();
+    const auto progress = found->second->acceptingSnapshot();
     if (progress.closed || progress.latest.sequence == 0) return {};
     return WebSocketBindingObservation{found->second, progress.latest};
   }

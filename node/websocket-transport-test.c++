@@ -239,9 +239,9 @@ void relayCoalescedObservation(kj::WaitScope& wait) {
     KJ_REQUIRE(client.ends[0]->receive().wait(wait).get<kj::String>() == "outbound");
     reply.wait(wait);
   }
-  auto latest = reports->snapshot();
+  auto latest = reports->acceptingSnapshot();
   KJ_REQUIRE(latest.latest.sequence == 128 && latest.latest.observedAt == timer.now() && !latest.closed);
-  KJ_REQUIRE(budget->snapshot() == reserved);
+  KJ_REQUIRE(budget->snapshot() == reserved && reports->publishedThrough() == 128);
   auto closing = client.ends[0]->close(1000, "done");
   KJ_REQUIRE(worker.ends[1]->receive().wait(wait).get<kj::WebSocket::Close>().code == 1000);
   closing.wait(wait);
@@ -252,7 +252,7 @@ void relayCoalescedObservation(kj::WaitScope& wait) {
 
   KJ_REQUIRE(reports->close({timer.now(), false}) && !reports->close({timer.now(), true}));
   KJ_REQUIRE(!reports->publish({129, timer.now()}));
-  auto closed = reports->snapshot();
+  auto closed = reports->acceptingSnapshot();
   KJ_REQUIRE(closed.closed && closed.latest.sequence == latest.latest.sequence);
   const auto terminal = reports->takeTerminal();
   KJ_REQUIRE(terminal.has_value() && !terminal->abandoned && !reports->takeTerminal());

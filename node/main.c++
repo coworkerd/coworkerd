@@ -1823,7 +1823,7 @@ public:
     // Source HTTP uses a different connection from Binding and progress RPCs.
     // Advance only the log cursor here. The next Binding must still see the
     // budget refill at the point where it was queued by the accepting loop.
-    advanceSocketLogEvent(id, report.generation, report.source->snapshot().latest.sequence);
+    advanceSocketLogEvent(id, report.generation, report.source->publishedThrough());
   }
   void advanceSocketLogEvent(const std::string& id, InvocationLeaseGeneration generation, uint64_t through) {
     auto found = socketReports.find(id);
