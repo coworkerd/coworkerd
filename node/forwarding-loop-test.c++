@@ -805,7 +805,9 @@ void stalledControl(unsigned count, bool descriptors = false, AssetExercise exer
     kj::Promise<AssetIndexRead> readAssetIndex(std::string, double) override {
       KJ_REQUIRE(sockets.waitingIngress() == 0, "asset routing must release the CONTROL wait");
       ++indexesRead;
-      if (reacquire) KJ_REQUIRE(sockets.open(InvocationSocket::EGRESS_CLIENT));
+      if (reacquire) {
+        KJ_REQUIRE(sockets.open(InvocationSocket::EGRESS_CLIENT));
+      }
       return AssetIndexRead{index, {}};
     }
     kj::Promise<AssetRead> readAssetBytes(std::string, double) override {

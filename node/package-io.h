@@ -6,6 +6,7 @@
 #include <kj/async-io.h>
 #include <atomic>
 #include <future>
+#include <optional>
 #include <thread>
 #include <utility>
 
@@ -68,7 +69,7 @@ public:
 
   template <typename Factory>
   explicit PackageIo(Factory makeBackend) {
-    std::promise<void> started;
+    std::promise<std::optional<kj::Exception>> started;
     auto ready = started.get_future();
     auto stopped = kj::newPromiseAndCrossThreadFulfiller<void>();
     exited = kj::mv(stopped.promise);
@@ -82,18 +83,21 @@ public:
         auto failed = kj::newPromiseAndFulfiller<void>();
         Owner owner(backend, *failed.fulfiller);
         LoopEnd<Owner> receiver(owner, mailbox, io.provider->getTimer(), owner);
-        started.set_value();
+        started.set_value(std::nullopt);
         ownerStarted = true;
         receiver.closed().exclusiveJoin(kj::mv(failed.promise)).wait(io.waitScope);
         (*exit)->fulfill();
       } catch (...) {
         mailbox->close();
-        if (ownerStarted) (*exit)->reject(kj::getCaughtExceptionAsKj());
-        else started.set_exception(std::current_exception());
+        // The thrown KJ exception belongs to its originating thread. Pass
+        // the exception value, then throw it anew on the initiating loop.
+        auto error = kj::getCaughtExceptionAsKj();
+        if (ownerStarted) (*exit)->reject(kj::mv(error));
+        else started.set_value(kj::mv(error));
       }
     });
     try {
-      ready.get();
+      if (auto error = ready.get()) kj::throwFatalException(kj::mv(*error));
     } catch (...) {
       thread.join();
       throw;
