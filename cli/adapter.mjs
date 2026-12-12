@@ -154,11 +154,13 @@ function projectWrangler(projectDir) {
     if (dirname(directory) === directory) return null;
   }
 }
-// Hard-link the adapter's read-only dependencies into the staged directory tree so esbuild sees them at the fixed
-// relative path without copying ~250 MiB of files on filesystems without reflinks (such as Linux ext4). A directory
-// symlink cannot be used here because esbuild resolves symlinks back to the adapter's install path. Falls back to
-// copying when hard links are unavailable across filesystems or refused by link policy.
-const LINK_TREE_FALLBACK = new Set(["EXDEV", "EOPNOTSUPP"]);
+// Hard-link the adapter's read-only dependencies into the staged directory tree on platforms without file clones
+// (such as Linux ext4) so esbuild sees them at the fixed relative path without copying ~250 MiB of files. On macOS
+// (darwin), APFS clones via COPYFILE_FICLONE already copy no data blocks and give the staged tree its own files, so
+// `stage()` keeps `cp` there. A directory symlink cannot be used because esbuild resolves symlinks back to the
+// adapter's install path. A linked file is shared with the installation and must not be written through. Falls back
+// to copying when hard links are unavailable across filesystems or refused by link policy.
+const LINK_TREE_FALLBACK = new Set(["EXDEV", "EOPNOTSUPP", "ENOTSUP"]);
 const LINK_FILE_FALLBACK = new Set(["EPERM", "EACCES", "EMLINK"]);
 async function stageDependencies(source, target, copy) {
   async function walk(from, to) {
@@ -192,7 +194,8 @@ async function stage(projectDir, configPath, temporary) {
   const project = join(temporary, "stage", "project"), packages = join(temporary, "stage", "adapter", "node_modules");
   const copy = { recursive: true, verbatimSymlinks: true, mode: constants.COPYFILE_FICLONE };
   await cp(projectDir, project, { ...copy, filter: source => !leftOut(basename(source)) });
-  await stageDependencies(dependencies, packages, copy);
+  if (process.platform === "darwin") await cp(dependencies, packages, copy);
+  else await stageDependencies(dependencies, packages, copy);
   const bin = typeof pinned.bin === "string" ? pinned.bin : pinned.bin.wrangler;
   return { project, builder: { source: "adapter", version: pinned.version, packageDirectory: join(packages, "wrangler"), cli: resolve(packages, "wrangler", bin) } };
 }
