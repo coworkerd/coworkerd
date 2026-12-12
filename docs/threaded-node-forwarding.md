@@ -408,7 +408,8 @@ response. Remote targets retain their CONTROL adapter pending the peer transport
 Child completion does not finish the parent's lease. Retained RPC capabilities hold their
 native session until release and revoke with that lease.
 
-Object admission and the raw `ObjectHold` stay on CONTROL. In the reservation turn,
+Object admission and `DurableLogPort::ObjectHold` stay on CONTROL;
+`DurableLog::ObjectHold` stays on the log's loop. In the reservation turn,
 CONTROL marks the hold sent before handing out the grant. The reserved terminal report
 ends it with `neverSent()` only when transport positively proves no Open was submitted;
 otherwise it uses `finish()`. Submission wins over a contradictory non-send fact. Neither

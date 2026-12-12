@@ -72,7 +72,12 @@ public:
     }));
     // Do not convert arbitrary failures into a platform result here. The caller
     // retains the CONTROL classification/response policy and observes failures.
-    co_await kj::mv(request);
+    try {
+      co_await kj::mv(request);
+    } catch (const kj::Exception&) {
+      if (reported.status != 0 && events.outcome) events.outcome(reported.status, "");
+      throw;
+    }
     answered = true;
     if (reported.status != 0 && events.outcome) events.outcome(reported.status, "");
   }

@@ -83,6 +83,18 @@ void sqlCancellation() {
   KJ_REQUIRE(live.reserveSql(lost, first, memory));
   live.lostSqlReceipt(lost);
   live.returned(lost); empty(memory);
+
+  const auto written = live.allocateTicket();
+  KJ_REQUIRE(live.reserveSql(written, first, memory));
+  const auto charged = memory->snapshot();
+  live.acknowledgeSql(written);
+  KJ_REQUIRE(!live.cancelSql(written));
+  frame = live.takeSql();
+  KJ_REQUIRE(frame != nullptr); checkFrame(*frame, written, first);
+  frame.reset();  // The parent writer finished before the child's budget return.
+  KJ_REQUIRE(memory->snapshot() == charged,
+      "the registered endpoint and table entry remain charged after the write");
+  live.returned(written); empty(memory);
 }
 
 void budgetReturns() {
@@ -134,6 +146,22 @@ void wakePublication() {
   KJ_REQUIRE(parent.takeDrain() && readable(parent));
   parent.clearWake(); KJ_REQUIRE(!readable(parent));
 }
+void disconnectedWake() {
+  DurableParentControl retired;
+  const int readFd = retired.wakeDescriptor();
+  int witness;
+  KJ_SYSCALL(witness = dup(readFd));
+  KJ_DEFER(close(witness));
+  retired.disconnect();
+  KJ_REQUIRE(retired.wakeDescriptor() == -1 && fcntl(readFd, F_GETFD) == -1 && errno == EBADF);
+  char byte;
+  KJ_REQUIRE(read(witness, &byte, 1) == 0,
+      "all wake writers close even while the retired control remains retained");
+  DurableParentControl replacement;
+  retired.disconnect();
+  KJ_REQUIRE(!retired.requestExecutionDrain() && replacement.requestExecutionDrain());
+  KJ_REQUIRE(readable(replacement), "repeated retirement cannot close a reused descriptor");
+}
 }
 
-int main() { sqlCancellation(); budgetReturns(); wakePublication(); }
+int main() { sqlCancellation(); budgetReturns(); wakePublication(); disconnectedWake(); }

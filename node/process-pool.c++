@@ -2720,9 +2720,11 @@ public:
   kj::Promise<void> watchDurableBudgets(std::shared_ptr<ProcessGeneration> p) {
     auto& registry = *p->durableBudgets;
     KJ_DEFER(registry.disconnect());
-    kj::UnixEventPort::FdObserver observer(eventPort, p->parentWrite, kj::UnixEventPort::FdObserver::OBSERVE_READ_WRITE);
-    auto channel = readDurableBudgets(*p, observer).exclusiveJoin(writeDurableParentControl(*p, observer));
-    co_await kj::mv(channel);
+    {
+      kj::UnixEventPort::FdObserver observer(eventPort, p->parentWrite, kj::UnixEventPort::FdObserver::OBSERVE_READ_WRITE);
+      auto channel = readDurableBudgets(*p, observer).exclusiveJoin(writeDurableParentControl(*p, observer));
+      co_await kj::mv(channel);
+    }
     registry.disconnect();
     if (p->pid > 0 && !p->closing && !p->plannedExit && !closingAll) {
       // Normal child exits also close this socket. Give waitpid a chance to record the actual exit.

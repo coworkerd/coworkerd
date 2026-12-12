@@ -538,6 +538,8 @@ void runGrant(uint64_t owner, bool retire, bool releaseFirst = false, bool http 
   (void)observed.get_future().get();
   auto report = reports.take(); KJ_REQUIRE(report.has_value() && report->id == id);
   bool terminal = report->terminal;
+  if (terminal) KJ_REQUIRE(report->report.provesNeverSent() == retire,
+      "only an unused grant can undo the object's dispatch expectation");
   if (retire) {
     KJ_REQUIRE(!report->report.submitted && report->report.refusal == PreExecutionRefusal::RETIRING);
   } else {

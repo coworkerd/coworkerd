@@ -1303,8 +1303,8 @@ public:
       if (selected->binding) bindingMetadata = reserveBindingHttpMetadata(memory, url, headers);
     } catch (const BindingMemoryRefused& error) { memoryFailure = error; }
     if (memoryFailure) {
-      releaseRequest();
-      co_return co_await sendBindingMemoryRefusal(*memoryFailure, method, headers, response);
+      co_return co_await sendBindingMemoryRefusal(*memoryFailure, method, headers, response,
+          opened.httpEvents.outcome, [this] { releaseRequest(); });
     }
     if (acceptedPeer) {
       auto session = KJ_ASSERT_NONNULL(remoteSession).addRef();

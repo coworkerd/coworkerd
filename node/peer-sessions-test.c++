@@ -1122,7 +1122,8 @@ void testPurposeAndBudget() {
   // Part 1: Inbound session budget & descriptor math.
   {
     KJ_REQUIRE(coworkerd::forwardingFixedDescriptors(0) == 0);
-    KJ_REQUIRE(coworkerd::forwardingFixedDescriptors(2) > 0);
+    KJ_REQUIRE(coworkerd::forwardingFixedDescriptors(1) == 7);
+    KJ_REQUIRE(coworkerd::forwardingFixedDescriptors(2) == 16);
     KJ_REQUIRE(coworkerd::PEER_INBOUND_STEADY_PER_PEER == 18);
     KJ_REQUIRE(coworkerd::PEER_INBOUND_MAX_PER_PEER == 36);
     KJ_REQUIRE(coworkerd::peerInboundSessionCapacity(1) == 4 * 36);

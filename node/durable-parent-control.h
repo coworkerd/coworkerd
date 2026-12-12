@@ -34,7 +34,7 @@ public:
       KJ_SYSCALL(fcntl(fd, F_SETFL, O_NONBLOCK));
     }
   }
-  ~DurableParentControl() noexcept { close(readFd); close(writeFd); }
+  ~DurableParentControl() noexcept { closeWake(); }
   KJ_DISALLOW_COPY_AND_MOVE(DurableParentControl);
 
   int wakeDescriptor() const { return readFd; }
@@ -158,14 +158,20 @@ public:
     decltype(returns) oldReturns;
     decltype(outgoing) oldOutgoing;
     { std::lock_guard lock(mutex); connected = false; drainPending = false;
-      oldSql.swap(sql); oldReturns.swap(returns); oldOutgoing.swap(outgoing); }
+      oldSql.swap(sql); oldReturns.swap(returns); oldOutgoing.swap(outgoing);
+      // CONTROL stops the writer and its observer before disconnecting. Other
+      // owners test connected under this mutex before publishing a wake.
+      closeWake(); }
   }
 private:
   struct Returned { Budget budget; std::unique_ptr<NativeExecutionByteCredit> memory; };
   struct SqlAttempt {
     SqlAttempt(NativeExecutionEndpoint endpoint, std::shared_ptr<const SqlFrame> frame)
-        : endpoint(std::move(endpoint)) { unsent.push_back(std::move(frame)); }
+        : endpoint(std::move(endpoint)), frame(std::move(frame)) { unsent.push_back(this->frame); }
     NativeExecutionEndpoint endpoint;
+    // The same charge also covers this table entry and its endpoint. A writer
+    // finishing the frame cannot release it before the receipt and return.
+    std::shared_ptr<const SqlFrame> frame;
     std::list<std::shared_ptr<const SqlFrame>> unsent;
     bool acknowledged = false, canceled = false, receiptEnded = false, returned = false;
   };
@@ -183,6 +189,10 @@ private:
     ssize_t n;
     do { n = write(writeFd, &byte, 1); } while (n < 0 && errno == EINTR);
     KJ_REQUIRE(n == 1 || (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)), "parent control wake failed");
+  }
+  void closeWake() noexcept {
+    if (readFd >= 0) close(std::exchange(readFd, -1));
+    if (writeFd >= 0) close(std::exchange(writeFd, -1));
   }
   mutable std::mutex mutex;
   int readFd = -1, writeFd = -1;

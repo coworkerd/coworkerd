@@ -3343,7 +3343,8 @@ private:
         "native preparation is not transferable");
     trackPreparedExecution(prepared);
     if (prepared.slot->durable) {
-      // #442: raw holds stay on CONTROL; only terminal facts cross the loop.
+      // DurableLogPort::ObjectHold stays on CONTROL; DurableLog::ObjectHold
+      // stays on the log's loop. Only terminal facts cross the receiving loop.
       // sent() already ran in the reservation turn, before any handoff.
       auto hold = std::make_shared<coworkerd::DurableLogPort::ObjectHold>(std::move(prepared.slot->objectHold));
       prepared.slot->pendingObjectHold = hold;
@@ -10295,6 +10296,9 @@ public:
     json.decode(kj::StringPtr(selected->binding->c_str()), descriptor);
     const auto target = std::string(descriptor.getWorkerId().cStr()) + "@" + descriptor.getVersionId().cStr();
     const auto startedAt = monotonicTimeMs();
+    const double presented = descriptor.getExpiresAtMonotonicMs();
+    const double rpcDeadline = selected->bindingRpc
+        ? (presented > 0 ? presented : server.rootDeadline()) : 0;
     bool nativeOpened = false;
     auto localOpen = [&](ServerCore::RootPreparation preparation, std::shared_ptr<AdmissionSlot> slot)
         -> kj::Promise<OpenEvent> {
@@ -10325,11 +10329,10 @@ public:
     }
     if (selected->bindingRpc) {
       if (nativeOpened) {
-        const auto deadline = descriptor.getExpiresAtMonotonicMs();
-        recordRpcBinding(descriptor.asReader(), startedAt, deadline > 0 ? deadline : server.rootDeadline());
+        recordRpcBinding(descriptor.asReader(), startedAt, rpcDeadline);
       } else {
         auto done = kj::newPromiseAndFulfiller<void>();
-        auto target = co_await finishRpcTarget(descriptor.asReader(), std::move(result), kj::mv(done.fulfiller), startedAt);
+        auto target = co_await finishRpcTarget(descriptor.asReader(), std::move(result), kj::mv(done.fulfiller), startedAt, rpcDeadline);
         auto session = done.promise.then([] { return rpc::JsRpcSession::Client(nullptr); },
             [](kj::Exception&&) { return rpc::JsRpcSession::Client(nullptr); });
         co_return rpc::EventDispatcher::Client(kj::heap<coworkerd::binding_rpc::PreparedRpcDispatcher>(
@@ -10661,15 +10664,15 @@ public:
     json.setRejectUnknownFields(true);
     json.decode(envelope, descriptor);
     const auto startedAt = monotonicTimeMs();
+    const double presented = descriptor.getExpiresAtMonotonicMs();
+    const double deadline = presented > 0 ? presented : server.rootDeadline();
     BindingDispatch::Dispatched out;
     co_await openBinding(descriptor.asReader(), std::move(timing), out, false, std::move(nativeProps));
-    co_return co_await finishRpcTarget(descriptor.asReader(), std::move(out), kj::mv(done), startedAt);
+    co_return co_await finishRpcTarget(descriptor.asReader(), std::move(out), kj::mv(done), startedAt, deadline);
   }
 
   kj::Promise<capnp::Capability::Client> finishRpcTarget(rpc::BindingDescriptor::Reader descriptor,
-      BindingDispatch::Dispatched out, kj::Own<kj::PromiseFulfiller<void>> done, double startedAt) {
-    const double presented = descriptor.getExpiresAtMonotonicMs();
-    const double deadline = presented > 0 ? presented : server.rootDeadline();
+      BindingDispatch::Dispatched out, kj::Own<kj::PromiseFulfiller<void>> done, double startedAt, double deadline) {
     const bool durableCall = descriptor.hasDurableObject();
     auto started = out.dispatcher.jsRpcSessionRequest(capnp::MessageSize{4, 0}).send();
     server.observeRpcSession(durableCall);

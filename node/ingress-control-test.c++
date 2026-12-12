@@ -363,7 +363,17 @@ void bindingMemoryRefusals() {
     catch (const BindingMemoryRefused& error) { failure = error; }
     KJ_REQUIRE(failure.has_value());
     HttpState state; TestResponse response(state);
-    sendBindingMemoryRefusal(*failure, kj::HttpMethod::GET, inputHeaders, response).wait(io.waitScope);
+    unsigned reported = 0, released = 0;
+    sendBindingMemoryRefusal(*failure, kj::HttpMethod::GET, inputHeaders, response,
+        [&](uint status, kj::StringPtr code) {
+          KJ_REQUIRE(status == 503 && code == "OVERLOADED" && released == 0 && state.responses == 0);
+          ++reported;
+        }, [&] {
+          KJ_REQUIRE(reported == 1 && state.responses == 0,
+              "the prepared execution records the refusal before request release");
+          ++released;
+        }).wait(io.waitScope);
+    KJ_REQUIRE(reported == 1 && released == 1);
     assertRefusal(state);
   }
   timer.timeoutAfter(3 * kj::SECONDS, background.onEmpty()).wait(io.waitScope);

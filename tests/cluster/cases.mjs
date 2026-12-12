@@ -13,6 +13,7 @@ import { trialLoadLimits, versionUploadLimits, versionActivationConcurrency } fr
 import { nodeModuleVerdicts } from './node-module-verdicts.mjs';
 import { nodeModuleGuide } from './node-module-guide.mjs';
 import { uploadArchive } from './upload-archive.mjs';
+import { pinnedIngress } from './pinned-ingress.mjs';
 
 function respondWith(value) {
   return `export default { fetch() { return new Response(${JSON.stringify(value)}); } };`;
@@ -278,7 +279,7 @@ async function webSocketAdmission(cluster, { handshakesOnly = false } = {}) {
       const loops = Number(cluster.nodeEnvironment?.(member)?.COWORKERD_FORWARDING_LOOPS_FOR_TEST ?? 0);
       assert.ok(Number.isInteger(loops) && loops >= 0 && loops <= 16);
       // Extra listeners, both ends of CONTROL channels, and event-loop/wake FDs.
-      const forwarding = loops === 0 ? 0 : 2 * (loops - 1) + 2 * loops + 4 * loops;
+      const forwarding = loops === 0 ? 0 : 2 * (loops - 1) + 2 * loops + loops + 4 * loops;
       // A durable generation owns both ends of its cross-owner parent wake pipe.
       return 512 + 128 * (count + quarantineProcesses + 1 + durableProcesses) + 2 * durableProcesses + forwarding;
     };
@@ -1416,11 +1417,9 @@ async function durableIdleSharedReopen(cluster) {
     export default { fetch(request, env) { return env.COUNTER.getByName('stable').fetch(request); } };
   `, { wrangler: { migrations: [{ tag: 'v1', new_sqlite_classes: ['Counter'] }],
     durable_objects: { bindings: [{ name: 'COUNTER', class_name: 'Counter' }] } } });
-  const call = async () => {
-    const response = await fetch(cluster.urls[node] + path, {
-      headers: { connection: 'close' }, signal: AbortSignal.timeout(5000),
-    });
-    return json({ status: response.status, text: await response.text() }, 200, 'durable idle reopen');
+  const call = async client => {
+    const response = await client.request(path);
+    return { value: json(response, 200, 'durable idle reopen'), owner: response.owner };
   };
   const executionRows = async () => (await cluster.state(node)).executions.filter(row =>
     row.target.startsWith(`${tenant.name}/counter@`) && row.kind === 'durable');
@@ -1443,83 +1442,96 @@ async function durableIdleSharedReopen(cluster) {
   const loops = Number(cluster.nodeEnvironment?.(node)?.COWORKERD_FORWARDING_LOOPS_FOR_TEST ?? 0);
   const ownerCount = loops || 1;
   const sessions = new Map();
-  const observed = new Set();
-  let deliveries = 0;
-  let firstInstance;
-  const observeCall = async (reopened = false) => {
-    const value = await call();
-    assert.equal(value.deliveries, ++deliveries);
-    if (firstInstance === undefined) firstInstance = value.instance;
-    else if (reopened) assert.notEqual(value.instance, firstInstance);
-    else assert.equal(value.instance, firstInstance);
-    const rows = await prepared(deliveries);
-    const fresh = rows.filter(row => !observed.has(row.invocationId));
-    assert.equal(fresh.length, 1);
-    const row = fresh[0];
-    observed.add(row.invocationId);
-    const open = row.openAttempts[0];
-    assert.ok(Number.isInteger(open.nodeOwner) &&
-      (loops ? open.nodeOwner >= 1 && open.nodeOwner <= loops : open.nodeOwner === 0));
-    const previous = sessions.get(open.nodeOwner);
-    if (previous) {
-      assert.equal(row.processGeneration, previous.processGeneration);
-      assert.deepEqual([open.owner, open.ownerIncarnation, open.session, open.sequence],
-        [previous.owner, previous.ownerIncarnation, previous.session, previous.sequence + 1]);
-    } else {
-      assert.equal(reopened, false, 'every receiving owner must be warm before retirement');
-      assert.equal(open.sequence, 1);
+  const clients = new Map();
+  const openedClients = [];
+  try {
+    const observed = new Set();
+    let deliveries = 0;
+    let firstInstance;
+    const observeCall = async (client, reopened = false) => {
+      const { value, owner } = await call(client);
+      assert.equal(value.deliveries, ++deliveries);
+      if (firstInstance === undefined) firstInstance = value.instance;
+      else if (reopened) assert.notEqual(value.instance, firstInstance);
+      else assert.equal(value.instance, firstInstance);
+      const rows = await prepared(deliveries);
+      const fresh = rows.filter(row => !observed.has(row.invocationId));
+      assert.equal(fresh.length, 1);
+      const row = fresh[0];
+      observed.add(row.invocationId);
+      const open = row.openAttempts[0];
+      assert.equal(open.nodeOwner, owner, 'native receipt matches this connection\'s ingress owner');
+      assert.ok(Number.isInteger(open.nodeOwner) &&
+        (loops ? open.nodeOwner >= 1 && open.nodeOwner <= loops : open.nodeOwner === 0));
+      const previous = sessions.get(open.nodeOwner);
+      if (previous) {
+        assert.equal(row.processGeneration, previous.processGeneration);
+        assert.deepEqual([open.owner, open.ownerIncarnation, open.session, open.sequence],
+          [previous.owner, previous.ownerIncarnation, previous.session, previous.sequence + 1]);
+      } else {
+        assert.equal(reopened, false, 'every receiving owner must be warm before retirement');
+        assert.equal(open.sequence, 1);
+        clients.set(owner, client);
+      }
+      sessions.set(open.nodeOwner, {...open, processGeneration: row.processGeneration});
+      assert.deepEqual(await registrations(), Array.from({ length: sessions.size },
+        () => ['connect', 'register']).flat(), 'each sequentially observed session connects before registering');
+      return {nodeOwner: open.nodeOwner, instance: value.instance};
+    };
+    // SO_REUSEPORT assigns TCP connections, not requests, to receiving loops.
+    // Keep one connection for each observed owner across retirement; correctness
+    // does not depend on a fresh connection sampling every configured owner.
+    for (let index = 0; index < ownerCount; ++index) {
+      const client = pinnedIngress(cluster.urls[node], loops);
+      openedClients.push(client);
+      await observeCall(client);
     }
-    sessions.set(open.nodeOwner, {...open, processGeneration: row.processGeneration});
-    return {nodeOwner: open.nodeOwner, instance: value.instance};
-  };
-  // Each receiving loop owns its own native session to the same cached home.
-  // Warm every owner before retiring the root, then require exact reuse on all of them.
-  for (let call = 0; sessions.size < ownerCount && call < ownerCount * 8; ++call) await observeCall();
-  assert.equal(sessions.size, ownerCount, 'every configured receiving owner was exercised');
-  assert.equal(new Set([...sessions.values()].map(open => open.owner)).size, 1, 'all sessions share one home');
-  assert.equal(new Set([...sessions.values()].map(open => open.session)).size, ownerCount);
-  const before = await eventually('the first durable tree is published as resident', async () => {
-    const child = await durableGeneration(cluster, node);
-    assert.equal(child.lifecycle.durableAdmission.residentRoots, 1);
-    return child;
-  }, { interval: 25 });
-  const priorRegistrations = await registrations();
-  assert.equal(priorRegistrations.filter(phase => phase === 'connect').length, ownerCount);
-  assert.equal(priorRegistrations.filter(phase => phase === 'register').length, ownerCount);
-  assert.equal(priorRegistrations.length, 2 * ownerCount);
-  const control = name => join(cluster.durableLifecycleGate, name);
-  await writeFile(control('idle-offset-next'), '180000');
-  await rename(control('idle-offset-next'), control('idle-offset-ms'));
-  let retired;
-  await eventually('idle retirement drops the tree and preserves the cached home', async () => {
-    const child = await durableGeneration(cluster, node);
-    const admission = child.lifecycle.durableAdmission;
-    assert.equal(child.pid, before.pid);
-    assert.equal(child.generation, before.generation);
-    assert.equal(admission.residentRoots, 0);
-    assert.equal(admission.idleRetirements, before.lifecycle.durableAdmission.idleRetirements + 1);
-    assert.equal(admission.workerThreads, 1);
-    assert.equal(admission.nativeSocketReservedDescriptors, ownerCount);
-    retired = child;
-  }, { interval: 50 });
+    const observedOwners = sessions.size;
+    assert.equal(new Set([...sessions.values()].map(open => open.owner)).size, 1, 'all sessions share one home');
+    assert.equal(new Set([...sessions.values()].map(open => open.session)).size, observedOwners);
+    const before = await eventually('the first durable tree is published as resident', async () => {
+      const child = await durableGeneration(cluster, node);
+      assert.equal(child.lifecycle.durableAdmission.residentRoots, 1);
+      return child;
+    }, { interval: 25 });
+    const priorRegistrations = await registrations();
+    assert.deepEqual(priorRegistrations, Array.from({ length: observedOwners }, () => ['connect', 'register']).flat());
+    const control = name => join(cluster.durableLifecycleGate, name);
+    await writeFile(control('idle-offset-next'), '180000');
+    await rename(control('idle-offset-next'), control('idle-offset-ms'));
+    let retired;
+    await eventually('idle retirement drops the tree and preserves the cached home', async () => {
+      const child = await durableGeneration(cluster, node);
+      const admission = child.lifecycle.durableAdmission;
+      assert.equal(child.pid, before.pid);
+      assert.equal(child.generation, before.generation);
+      assert.equal(admission.residentRoots, 0);
+      assert.equal(admission.idleRetirements, before.lifecycle.durableAdmission.idleRetirements + 1);
+      assert.equal(admission.workerThreads, 1);
+      assert.equal(admission.nativeSocketReservedDescriptors, observedOwners);
+      retired = child;
+    }, { interval: 50 });
 
-  const reused = new Set();
-  let reopenedInstance;
-  for (let call = 0; reused.size < ownerCount && call < ownerCount * 8; ++call) {
-    const next = await observeCall(true);
-    if (reopenedInstance === undefined) reopenedInstance = next.instance;
-    else assert.equal(next.instance, reopenedInstance, 'all owners share the same reopened root');
-    reused.add(next.nodeOwner);
+    const reused = new Set();
+    let reopenedInstance;
+    for (const client of clients.values()) {
+      const next = await observeCall(client, true);
+      if (reopenedInstance === undefined) reopenedInstance = next.instance;
+      else assert.equal(next.instance, reopenedInstance, 'all owners share the same reopened root');
+      reused.add(next.nodeOwner);
+    }
+    assert.deepEqual(reused, new Set(clients.keys()), 'each pinned receiving session is reused after idle retirement');
+    assert.deepEqual(await registrations(), priorRegistrations);
+    console.log(JSON.stringify({ event: 'durable-idle-shared-reopen', sessions: [...sessions], deliveries,
+      priorIdleRetirements: before.lifecycle.durableAdmission.idleRetirements,
+      idleRetirements: retired.lifecycle.durableAdmission.idleRetirements,
+      durableConnections: observedOwners, configuredOwners: ownerCount }));
+  } finally {
+    for (const client of openedClients) client.close();
   }
-  assert.equal(reused.size, ownerCount, 'each warm receiving session is reused after idle retirement');
-  assert.deepEqual(await registrations(), priorRegistrations);
-  console.log(JSON.stringify({ event: 'durable-idle-shared-reopen', sessions: [...sessions], deliveries,
-    priorIdleRetirements: before.lifecycle.durableAdmission.idleRetirements,
-    idleRetirements: retired.lifecycle.durableAdmission.idleRetirements,
-    durableConnections: ownerCount }));
 }
 
-async function durableHomeReuse(cluster) {
+async function durableHomeReuse(cluster, placeWaiter = false) {
   const [owner] = cluster.nodes;
   const tenants = [];
   for (const name of ['home-first', 'home-second', 'home-third']) {
@@ -1611,9 +1623,11 @@ async function durableHomeReuse(cluster) {
     assertDurableCapacityRefusal(refusal);
     const before = (await snapshot()).lifecycle.durableAdmission;
     assert.equal(before.homeRetirements, 0);
+    const refusals = await threadRefusals();
     const settling = join(cluster.durableLifecycleGate, 'hold-response-session');
     await writeFile(settling, '1');
     let replacement;
+    let replacementStarted;
     try {
       json(await call(first, 'a', { op: 'release' }), 200, 'release the first home');
       json(await holdFirst, 200, 'first running event completed');
@@ -1621,7 +1635,11 @@ async function durableHomeReuse(cluster) {
         const { lifecycle: { durableAdmission: state } } = await snapshot();
         assert.equal(state.homeResponseSettlingReadyForTest, true);
       }, { timeout: 3000, interval: 25 });
-      replacement = read(third, 'a');
+      const withdrawReplacement = new AbortController();
+      replacementStarted = performance.now();
+      replacement = fetch(`${cluster.urls[owner]}/${third.name}/worker/a`, {
+        signal: AbortSignal.any([withdrawReplacement.signal, cluster.signal]),
+      }).then(async response => json({ status: response.status, text: await response.text() }, 200, 'replacement'));
       void replacement.catch(() => {});
       const claimed = await eventually('the replacement observes the held answered session', async () => {
         const { lifecycle: { durableAdmission: state } } = await snapshot();
@@ -1630,7 +1648,6 @@ async function durableHomeReuse(cluster) {
         assert.equal(state.homeSettlingClaims, 1);
         return state;
       }, { timeout: 5000, interval: 25 });
-      const refusals = await threadRefusals();
       // A registration behind an existing retirement waits without claiming
       // another home. Awaiting its deadline here would keep the selected home
       // blocked past its own settling deadline and lose the replacement too.
@@ -1638,7 +1655,8 @@ async function durableHomeReuse(cluster) {
       let competingFinished = false;
       const competing = fetch(`${cluster.urls[owner]}/${third.name}/worker/b`, {
         signal: AbortSignal.any([cancel.signal, cluster.signal]),
-      }).finally(() => { competingFinished = true; });
+      }).then(async response => json({ status: response.status, text: await response.text() }, 200, 'waiting replacement'))
+        .finally(() => { competingFinished = true; });
       void competing.catch(() => {});
       const unchanged = state => {
         for (const name of ['homeSettlingClaims', 'homeRetirements', 'workerThreads',
@@ -1654,21 +1672,40 @@ async function durableHomeReuse(cluster) {
           assert.equal(state.reservedDescriptors, claimed.reservedDescriptors + 1);
           assert.ok(state.reservedBytes > claimed.reservedBytes);
         }, { timeout: 1000, interval: 10 });
-      } finally {
+      } catch (error) {
         cancel.abort();
+        throw error;
       }
-      await assert.rejects(competing, { name: 'AbortError' });
-      await eventually('withdrawing the unassigned registration returns its credits before retirement', async () => {
-        const { lifecycle: { durableAdmission: state } } = await snapshot();
-        unchanged(state);
-        assert.equal(state.reservedDescriptors, claimed.reservedDescriptors);
-        assert.equal(state.reservedBytes, claimed.reservedBytes);
-      }, { timeout: 1000, interval: 10 });
-      assert.equal(await threadRefusals(), refusals, 'neither waiting registration reached its refusal deadline');
+      if (placeWaiter) {
+        withdrawReplacement.abort();
+        await assert.rejects(replacement, { name: 'AbortError' });
+        replacement = competing;
+        await eventually('the unassigned waiter takes the withdrawn exclusive claim', async () => {
+          const { lifecycle: { durableAdmission: state } } = await snapshot();
+          unchanged(state);
+          assert.equal(state.reservedDescriptors, claimed.reservedDescriptors);
+          assert.equal(competingFinished, false);
+        }, { timeout: 1000, interval: 10 });
+      } else {
+        cancel.abort();
+        await assert.rejects(competing, { name: 'AbortError' });
+        await eventually('withdrawing the unassigned registration returns its credits before retirement', async () => {
+          const { lifecycle: { durableAdmission: state } } = await snapshot();
+          unchanged(state);
+          assert.equal(state.reservedDescriptors, claimed.reservedDescriptors);
+          assert.equal(state.reservedBytes, claimed.reservedBytes);
+        }, { timeout: 1000, interval: 10 });
+      }
     } finally {
       await unlink(settling);
+      if (replacementStarted !== undefined) console.log(JSON.stringify({
+        event: 'durable-home-reuse-gate-time', placeWaiter,
+        forwardingLoops: Number(cluster.nodeEnvironment?.(owner)?.COWORKERD_FORWARDING_LOOPS_FOR_TEST ?? 0),
+        replacementToUnlinkMs: performance.now() - replacementStarted,
+      }));
     }
     const newcomer = await replacement;
+    assert.equal(await threadRefusals(), refusals, 'neither waiting registration reached its refusal deadline');
     assert.notEqual(newcomer.copy, roots.get('home-first-a').copy);
     const retained = await read(second, 'b');
     assert.deepEqual(retained, roots.get('home-second-b'), 'the other home was preserved');
@@ -6447,6 +6484,12 @@ export const durableGatedCases = {
   },
   'durable-threaded-shared-home-reuse': {
     test: durableHomeReuse, nodes: ['node-1'], singleNode: true, holdPeerAcks: false,
+    controlDurableLifecycle: true,
+    nodeEnvironment: () => ({ COWORKERD_NATIVE_SHARED_TRACE_FOR_TEST: '1' }),
+    configureNode: () => ({ durableObjects: { peers: 0, maxHomes: 2 } }),
+  },
+  'durable-threaded-home-wait-placement': {
+    test: cluster => durableHomeReuse(cluster, true), nodes: ['node-1'], singleNode: true, holdPeerAcks: false,
     controlDurableLifecycle: true,
     nodeEnvironment: () => ({ COWORKERD_NATIVE_SHARED_TRACE_FOR_TEST: '1' }),
     configureNode: () => ({ durableObjects: { peers: 0, maxHomes: 2 } }),

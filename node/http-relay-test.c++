@@ -9,6 +9,7 @@
 namespace {
 struct State {
   std::string bytes;
+  uint status = 200;
   unsigned writersClosed = 0, backendDestroyed = 0, completed = 0, late = 0, headers = 0;
   bool aborted = false;
   kj::Own<kj::PromiseFulfiller<void>> release;
@@ -49,7 +50,7 @@ public:
   explicit Response(State& state): state(state) {}
   kj::Own<kj::AsyncOutputStream> send(unsigned int status, kj::StringPtr, const kj::HttpHeaders&,
       kj::Maybe<uint64_t>) override {
-    KJ_REQUIRE(status == 200);
+    KJ_REQUIRE(status == state.status);
     ++state.headers;
     return kj::heap<Output>(state);
   }
@@ -69,7 +70,7 @@ public:
     if (mode == KNOWN) length = 3;
     if (mode == EMPTY) length = uint64_t(0);
     if (mode == EARLY_FAILURE) length = 10;
-    auto output = response.send(200, "OK", headers, length);
+    auto output = response.send(state.status, "Fixture response", headers, length);
     if (mode == DUPLEX) { co_await input.pumpTo(*output); co_return; }
     if (mode != EMPTY && method != kj::HttpMethod::HEAD)
       co_await output->write(kj::StringPtr("abc").asBytes());
@@ -158,8 +159,9 @@ void duplexAndCancel(kj::WaitScope& wait) {
   KJ_REQUIRE(canceled.backendDestroyed == 1 && canceled.writersClosed == 1 && canceled.completed == 0);
 }
 void executionLifecycle(kj::WaitScope& wait) {
-  for (int scenario = 0; scenario < 6; ++scenario) {
+  for (uint status: {200u, 503u}) for (int scenario = 0; scenario < 6; ++scenario) {
     State state;
+    state.status = status;
     Errors errors; kj::TaskSet tasks(errors);
     kj::HttpHeaderTable table;
     kj::TimerImpl timer(kj::origin<kj::TimePoint>() + 100 * kj::SECONDS);
@@ -169,7 +171,7 @@ void executionLifecycle(kj::WaitScope& wait) {
     coworkerd::OpenEvent opened{nullptr, kj::READY_NOW};
     opened.httpEvents = {
       [&] { ++starts; }, [&] { ++finishes; },
-      [&](uint status, kj::StringPtr code) { KJ_REQUIRE(status == 200 && code.size() == 0); ++outcomes; }
+      [&](uint reported, kj::StringPtr code) { KJ_REQUIRE(reported == status && code.size() == 0); ++outcomes; }
     };
     opened.responseCompleted = [&](int64_t at) {
       ++responses; responseAt = at;
@@ -193,7 +195,7 @@ void executionLifecycle(kj::WaitScope& wait) {
       if (scenario == 0) state.release->fulfill();
       else state.release->reject(KJ_EXCEPTION(FAILED, "late native HTTP failure"));
       tasks.onEmpty().wait(wait);
-      KJ_REQUIRE(finishes == 1 && outcomes == (scenario == 0 ? 1 : 0) &&
+      KJ_REQUIRE(finishes == 1 && outcomes == 1 &&
           responses == 1 && releases == 1 && lease->remainingMs() == 25000 &&
           state.late == (scenario == 1 ? 1 : 0));
     } else if (scenario < 5) {
@@ -205,9 +207,9 @@ void executionLifecycle(kj::WaitScope& wait) {
         else state.release->reject(KJ_EXCEPTION(FAILED, "backend body failed"));
         KJ_REQUIRE(kj::runCatchingExceptions([&] { pending.wait(wait); }) != kj::none);
       }
-      KJ_REQUIRE(finishes == 1 && outcomes == 0 && responses == 0 && releases == 1 &&
+      KJ_REQUIRE(finishes == 1 && outcomes == (scenario == 2 ? 0 : 1) && responses == 0 && releases == 1 &&
           releaseAt == 102'000'000'000ll && state.backendDestroyed == 1 && state.writersClosed == 1,
-          "cancel/failure releases HTTP exactly once without claiming a completed response");
+          "a started response retains its status on failure without claiming completion");
       KJ_REQUIRE(scenario == 3 ? lease->isClosed() : lease->wasAbandoned());
     } else {
       KJ_REQUIRE(kj::runCatchingExceptions([&] { pending.wait(wait); }) != kj::none);

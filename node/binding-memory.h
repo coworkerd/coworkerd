@@ -7,6 +7,7 @@
 #include <kj/compat/http.h>
 #include <memory>
 #include <limits>
+#include <functional>
 
 namespace coworkerd {
 
@@ -18,7 +19,10 @@ struct BindingMemoryRefused {
 };
 
 inline kj::Promise<void> sendBindingMemoryRefusal(const BindingMemoryRefused& failure,
-    kj::HttpMethod method, const kj::HttpHeaders& headers, kj::HttpService::Response& response) {
+    kj::HttpMethod method, const kj::HttpHeaders& headers, kj::HttpService::Response& response,
+    std::function<void(uint, kj::StringPtr)> outcome = {}, std::function<void()> release = {}) {
+  if (outcome) outcome(503, "OVERLOADED");
+  if (release) release();
   InvocationRejection refusal{503, "OVERLOADED", failure.reason};
   refusal.notExecuted = refusal.retryable = true;
   auto out = headers.cloneShallow(); out.clear();
