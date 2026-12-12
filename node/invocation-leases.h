@@ -153,11 +153,10 @@ public:
     auto lease = current(id, generation);
     if (lease == leases.end()) return SocketMessage::STALE;
     auto& state = lease->second;
-    if (state.socketDraining || (state.requestLease && state.requestLease->isClosed())) return SocketMessage::STALE;
+    if (!state.held || state.requestLease->isClosed()) return SocketMessage::STALE;
     state.budget.refill();
     auto result = SocketMessage::ACCEPTED;
     if (deadline > state.expiresAtMonotonicMs) {
-      if (!state.requestLease) queueExpiry(lease, deadline);
       if (state.presentedExpiresAtMonotonicMs == 0) state.presentedExpiresAtMonotonicMs = state.expiresAtMonotonicMs;
       state.expiresAtMonotonicMs = deadline;
       result = SocketMessage::RENEWED;
@@ -166,15 +165,17 @@ public:
     return result;
   }
 
-  void releaseSocket(const std::string& id, InvocationLeaseGeneration generation, double now,
-      bool abandoned = false) {
+  void releaseSocket(const std::string& id, InvocationLeaseGeneration generation, kj::TimePoint observedAt,
+      double now, bool abandoned = false) {
     auto lease = current(id, generation);
     if (lease == leases.end() || !lease->second.held) return;
     auto& state = lease->second;
     state.held = false;
     state.socketDraining = true;
-    if (abandoned) state.requestLease->abandon();
-    else state.requestLease->beginDrain();
+    // A queued terminal report can consume some or all of the one drain
+    // interval before CONTROL sees it.
+    if (abandoned) state.requestLease->abandonAt(observedAt);
+    else state.requestLease->beginDrainAt(observedAt);
     if (!state.budgetHeld) {
       state.requestLease->close();
       leases.erase(lease);

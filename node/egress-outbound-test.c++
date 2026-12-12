@@ -376,7 +376,7 @@ void heldSocket() {
     const auto limits = outboundDeadlines(event, *lease, 40'000, 30'000, 100'000);
     KJ_REQUIRE(limits.preparation == 70'000 && limits.headers == 100'000);
 
-    leases.releaseSocket("socket", generation, 40'000, abandoned);
+    leases.releaseSocket("socket", generation, timer.now(), 40'000, abandoned);
     KJ_REQUIRE(!lease->held && lease->socketDraining && connection->wasAbandoned() == abandoned);
     for (bool attached : {false, true}) {
       KJ_REQUIRE(debitEgressEvent(event, lease, attached, false, 40'000) == EgressDebit::charged);
@@ -385,7 +385,7 @@ void heldSocket() {
     const auto draining = outboundDeadlines(event, *lease, 40'000, 30'000, 100'000);
     KJ_REQUIRE(draining.preparation == 70'000 && draining.headers == 70'000);
     timer.advanceTo(timer.now() + 29 * kj::SECONDS);
-    leases.releaseSocket("socket", generation, 69'000, !abandoned);
+    leases.releaseSocket("socket", generation, timer.now(), 69'000, !abandoned);
     const auto repeated = outboundDeadlines(event, *lease, 69'000, 30'000, 100'000);
     KJ_REQUIRE(repeated.preparation == 70'000 && repeated.headers == 70'000);
     KJ_REQUIRE(leases.expire(69'999) == 0);

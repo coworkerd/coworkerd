@@ -1786,8 +1786,9 @@ public:
       ++renewedLeases;
   }
   // A connection ends like HTTP: registered work has one bounded drain.
-  void releaseLease(const std::string& invocationId, InvocationLeaseGeneration generation, bool abandoned) {
-    leases.releaseSocket(invocationId, generation, monotonicTimeMs(), abandoned);
+  void releaseLease(const std::string& invocationId, InvocationLeaseGeneration generation,
+      kj::TimePoint observedAt, bool abandoned) {
+    leases.releaseSocket(invocationId, generation, observedAt, monotonicTimeMs(), abandoned);
   }
   bool holdsSocketLease(const std::string& invocationId, InvocationLeaseGeneration generation) {
     const auto* lease = leases.find(invocationId);
@@ -5954,7 +5955,7 @@ public:
       return {};
     };
     hooks.ended = [&server, invocation, leaseGeneration](bool abandoned) {
-      server.releaseLease(invocation, leaseGeneration, abandoned);
+      server.releaseLease(invocation, leaseGeneration, server.clock().now(), abandoned);
     };
     hooks.propagateAbruptClose = true;
     slot->report(101, "");
