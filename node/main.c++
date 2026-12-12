@@ -14378,6 +14378,7 @@ int main(int argc, char** argv) {
     coworkerd::executableArgument = argv[0];
     return coworkerd::runHostCheckChild(argc - 2, argv + 2);
   }
+  kj::printStackTraceOnCrash();
   coworkerd::MemoryWatermark::initializeDaemonThp();
   std::optional<fs::path> durableTestStack;
   const auto removeDurableTestStack = kj::defer([&] {
