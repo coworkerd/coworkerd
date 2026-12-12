@@ -1,6 +1,7 @@
 #pragma once
 
 #include "native-execution-transport.h"
+#include "parked-websocket.h"
 #include <kj/async-io.h>
 
 namespace coworkerd {
@@ -20,15 +21,23 @@ public:
   static constexpr uint64_t ENTRY_BYTES = 4096;
   NativeExecutionOwner(kj::Network& network, kj::Timer& timer, kj::TaskSet& deferredDeletes,
       uint64_t owner, std::shared_ptr<InvocationSocketBudget> sockets,
-      std::shared_ptr<NativeExecutionByteBudget> memory, unsigned loopCount = 1)
+      std::shared_ptr<NativeExecutionByteBudget> memory, unsigned loopCount = 1,
+      std::shared_ptr<DurableSocketFrameBudget> socketFrames = nullptr)
       : network(network), timer(timer), deferredDeletes(deferredDeletes), owner(owner),
-        sockets(std::move(sockets)), memory(std::move(memory)), pendingAdmissions(*this) {
+        sockets(std::move(sockets)), memory(std::move(memory)),
+        socketFrames(std::move(socketFrames)), pendingAdmissions(*this) {
     KJ_REQUIRE(loopCount > 0);
     idleSessions = std::make_shared<NativeSessionIdleBudget>(this->sockets->limit / (2ull * loopCount));
     KJ_REQUIRE(owner != 0, "accepting execution owner must not alias CONTROL");
   }
   KJ_DISALLOW_COPY_AND_MOVE(NativeExecutionOwner);
   ~NativeExecutionOwner() noexcept(false) { stop(); }
+  // The registry and every decoder charge the same node limit. Never
+  // create a private allowance when an owner has no managed transport.
+  DurableSocketFrameBudget& socketFrameBudget() const {
+    KJ_REQUIRE(socketFrames != nullptr, "managed WebSocket frame budget unavailable");
+    return *socketFrames;
+  }
   void stop() {
     stopped = true;
     pendingAdmissions.clear();
@@ -104,6 +113,7 @@ private:
   const uint64_t owner;
   const std::shared_ptr<InvocationSocketBudget> sockets;
   const std::shared_ptr<NativeExecutionByteBudget> memory;
+  const std::shared_ptr<DurableSocketFrameBudget> socketFrames;
   std::shared_ptr<NativeSessionIdleBudget> idleSessions;
   std::map<Key, std::shared_ptr<Entry>> entries;
   // Destroy receipt waiters before the cached transports. A transport cannot
