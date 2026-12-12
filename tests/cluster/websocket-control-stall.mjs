@@ -136,7 +136,7 @@ export async function websocketControlStall(cluster, expectProgress) {
   }
 }
 
-export async function websocketPlacedPeerFallback(cluster, pauseIngress = false) {
+export async function websocketPlacedPeerFallback(cluster, pauseAt) {
   const [ingress, home] = cluster.nodes;
   const tenant = await cluster.tenant('websocket-placed-fallback');
   const rank = (worker, node) => createHash('sha256').update(`${tenant.name}/${worker}\0${node}`).digest().readBigUInt64BE();
@@ -159,10 +159,11 @@ export async function websocketPlacedPeerFallback(cluster, pauseIngress = false)
 
   const url = new URL(path, cluster.urls[ingress]);
   url.protocol = 'ws:';
-  const gate = (...args) => cluster.compose(['exec', '-T', ingress, ...args]);
+  const pausedNode = pauseAt === 'home' ? home : ingress;
+  const gate = (...args) => cluster.compose(['exec', '-T', pausedNode, ...args]);
   const stateFile = '/tmp/control-gate/state';
   const releaseFile = '/tmp/control-gate/release';
-  if (pauseIngress) {
+  if (pauseAt) {
     await gate('mkdir', '-p', '/tmp/control-gate');
     await gate('rm', '-f', stateFile, releaseFile);
   }
@@ -181,21 +182,21 @@ export async function websocketPlacedPeerFallback(cluster, pauseIngress = false)
   try {
     await once(socket, 'open', {signal});
     await check(1);
-    if (pauseIngress) {
-      pause = fetch(`${cluster.urls[ingress]}/__coworkerd/test-control-pause`, {
+    if (pauseAt) {
+      pause = fetch(`${cluster.urls[pausedNode]}/__coworkerd/test-control-pause`, {
         method: 'POST', headers: {authorization: `Bearer ${cluster.management}`}, signal,
       });
       void pause.catch(() => {});
-      await eventually('ingress CONTROL is paused outside the accepting loop', async () => {
+      await eventually(`${pauseAt} CONTROL is paused outside the accepting loop`, async () => {
         assert.equal(await gate('cat', stateFile), 'paused');
       }, {timeout: 5000, interval: 25});
     }
-    const echoSignal = pauseIngress ? AbortSignal.any([signal, AbortSignal.timeout(5000)]) : signal;
+    const echoSignal = pauseAt ? AbortSignal.any([signal, AbortSignal.timeout(5000)]) : signal;
     const message = once(socket, 'message', {signal: echoSignal});
     socket.send('placed');
     const [echo] = await message.catch(error => {
-      if (!pauseIngress || signal.aborted) throw error;
-      throw new Error('peer WebSocket still depends on paused ingress CONTROL', {cause: error});
+      if (!pauseAt || signal.aborted) throw error;
+      throw new Error(`peer WebSocket still depends on paused ${pauseAt} CONTROL`, {cause: error});
     });
     assert.equal(echo.data, `${home}:placed`);
     if (pause) {

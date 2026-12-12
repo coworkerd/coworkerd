@@ -8049,6 +8049,11 @@ kj::Promise<RemoteInvocationAdmission> admitRemoteInvocation(
     server.rejectVersionUnavailable(unavailable);
     co_return reject(server.refusal("VERSION_UNAVAILABLE", unavailable, 409));
   }
+  if (!handleRelayHere && invocation.webSocketUpgrade &&
+      (!version->bindings.empty() || version->hasDurableObjects())) {
+    co_return RemoteInvocationAdmission{RemoteInvocationAdmission::Outcome::NEEDS_RELAY,
+        std::nullopt, std::move(version)};
+  }
   if (!invocation.ingressRoot && server.shouldForward(invocation.workerId, alreadyPlaced)) {
     co_return RemoteInvocationAdmission{RemoteInvocationAdmission::Outcome::NEEDS_RELAY,
         std::nullopt, std::move(version)};
@@ -11658,25 +11663,28 @@ struct PreparedIngressLifetime {
 class AcceptingSocketRegistration final: public WebSocketRegistry::Relay {
 public:
   AcceptingSocketRegistration(ServerCore& server, std::shared_ptr<AdmissionSlot> slot,
-      std::shared_ptr<PreparedIngressLifetime> life, std::shared_ptr<coworkerd::WebSocketPolicyReports> reports)
+      std::shared_ptr<PreparedIngressLifetime> life, std::shared_ptr<coworkerd::WebSocketPolicyReports> reports,
+      double preparedAt = monotonicTimeMs())
       : server(server), slot(std::move(slot)), life(std::move(life)), reports(std::move(reports)),
         invocation(this->slot ? this->slot->process->invocationId : this->life->socket->treeId),
-        leaseGeneration(this->slot ? this->slot->leaseGeneration : InvocationLeaseGeneration{}) {
-    const auto& ingress = *this->life->socket;
-    tenant = ingress.tenant;
+        leaseGeneration(this->slot ? this->slot->leaseGeneration : InvocationLeaseGeneration{}), preparedAt(preparedAt) {
     identity.nodeId = server.placementConfig().serverId;
     if (this->slot) {
       const auto& process = *this->slot->process;
       role = WebSocketRegistry::Role::EXECUTION;
-      alsoIngress = true;
+      alsoIngress = this->life != nullptr;
+      tenant = coworkerd::tenantOf(process.workerId);
       processId = process.processId;
       generation = process.generation;
       identity.workerId = process.workerId;
       identity.versionId = process.versionId;
       identity.treeId = process.treeId;
       identity.invocationId = invocation;
-      identity.peerNodeId = identity.nodeId;
+      identity.peerNodeId = alsoIngress ? identity.nodeId : this->slot->ingressNodeId;
+      identity.forwarded = !identity.peerNodeId.empty() && identity.peerNodeId != identity.nodeId;
     } else {
+      const auto& ingress = *this->life->socket;
+      tenant = ingress.tenant;
       identity.workerId = ingress.workerId;
       identity.versionId = ingress.versionId;
       identity.treeId = ingress.treeId;
@@ -11689,18 +11697,19 @@ public:
     if (auto terminal = reports->takeTerminal()) {
       close(*terminal);
     } else {
-      const auto observedAt = life->releasedAtNanos ? life->releasedAtNanos->load(std::memory_order_acquire) : -1;
+      const auto observedAt = life && life->releasedAtNanos ? life->releasedAtNanos->load(std::memory_order_acquire) : -1;
       close({observedAt < 0 ? server.clock().now() : kj::origin<kj::TimePoint>() + observedAt * kj::NANOSECONDS, true});
     }
   }
   coworkerd::OpenedAcceptingWebSocket open(kj::StringPtr protocol,
       rpc::IngressExecutionControl::AcceptingWebSocket::Client nextOwner, std::string_view handoffNonce) {
-    KJ_REQUIRE(!registered && life->socket && !server.draining() && !requestLeaseEnded(life->lease),
+    KJ_REQUIRE(!registered && (life ? life->socket != nullptr : slot != nullptr) && !server.draining() &&
+        !requestLeaseEnded(life ? life->lease : slot->requestLease),
         "accepting WebSocket preparation is no longer live");
     owner = kj::mv(nextOwner);
     startedAt = monotonicTimeMs();
     identity.protocol = protocol.cStr();
-    identity.handshakeMs = startedAt - life->socket->receivedAtMonotonicMs;
+    identity.handshakeMs = startedAt - (life ? life->socket->receivedAtMonotonicMs : preparedAt);
     if (!slot) {
       server.webSockets().opened(*this);
       registered = true;
@@ -11708,7 +11717,7 @@ public:
       WebSocketRelay::logConnection(role, identity, tenant, processId, generation);
       return {invocation, false, false};
     }
-    identity.ingressHandshakeMs = identity.handshakeMs;
+    if (alsoIngress) identity.ingressHandshakeMs = identity.handshakeMs;
     slot->decide(true);
     slot->process->setWebSocketUpgraded(true);
     server.holdLease(invocation, leaseGeneration);
@@ -11718,10 +11727,10 @@ public:
     registered = true;
     slot->report(101, "");
     slot->finish();
-    WebSocketRelay::logConnection(WebSocketRegistry::Role::INGRESS, identity, tenant, processId, generation);
+    if (alsoIngress) WebSocketRelay::logConnection(WebSocketRegistry::Role::INGRESS, identity, tenant, processId, generation);
     WebSocketRelay::logConnection(role, identity, tenant, processId, generation);
-    phaseTiming("websocket-accepting-open", life->socket->receivedAtMonotonicMs, slot->process);
-    return {invocation, server.webSockets().canPrepareOrdinaryHandoff(handoffNonce, invocation, leaseGeneration)};
+    phaseTiming("websocket-accepting-open", life ? life->socket->receivedAtMonotonicMs : preparedAt, slot->process);
+    return {invocation, alsoIngress && server.webSockets().canPrepareOrdinaryHandoff(handoffNonce, invocation, leaseGeneration)};
   }
   void consume(coworkerd::WebSocketPolicyReports::Progress progress) {
     if (!registered) return;
@@ -11762,10 +11771,12 @@ private:
     }
     server.webSockets().closed(*this, ended, ingress);
     WebSocketRelay::logConnection(role, identity, tenant, processId, generation, &ended, terminal.reason.data(), duration);
-    WebSocketRelay::logConnection(WebSocketRegistry::Role::INGRESS, identity, tenant, processId, generation,
-        &ingress, terminal.reason.data(), duration);
+    if (alsoIngress) {
+      WebSocketRelay::logConnection(WebSocketRegistry::Role::INGRESS, identity, tenant, processId, generation,
+          &ingress, terminal.reason.data(), duration);
+    }
     server.releaseLease(invocation, leaseGeneration, terminal.observedAt, terminal.abandoned);
-    life->socket.reset();
+    if (life) life->socket.reset();
   }
   ServerCore& server;
   std::shared_ptr<AdmissionSlot> slot;
@@ -11774,6 +11785,7 @@ private:
   std::string invocation;
   InvocationLeaseGeneration leaseGeneration;
   WebSocketRelay::Identity identity;
+  const double preparedAt;
   double startedAt = 0;
   rpc::IngressExecutionControl::AcceptingWebSocket::Client owner = nullptr;
   kj::Maybe<kj::Promise<void>> closeCommand;
@@ -11804,7 +11816,8 @@ public:
         socketReports(std::move(socketReports)) {}
   kj::Promise<void> watchExit() override {
     auto exit = slot->process->onExit().exclusiveJoin(server.ingressCutoff());
-    if (life->lease) exit = kj::mv(exit).exclusiveJoin(life->lease->whenClosed().then([this]() -> kj::Promise<void> {
+    const auto& lease = life ? life->lease : slot->requestLease;
+    if (lease) exit = kj::mv(exit).exclusiveJoin(lease->whenClosed().then([this]() -> kj::Promise<void> {
       if (socket) return kj::NEVER_DONE;
       return KJ_EXCEPTION(DISCONNECTED, "caller lease ended during execution");
     }));
@@ -11812,10 +11825,10 @@ public:
   }
   coworkerd::OpenedAcceptingWebSocket openWebSocket(kj::StringPtr protocol,
       rpc::IngressExecutionControl::AcceptingWebSocket::Client owner, std::string_view handoffNonce) override {
-    KJ_REQUIRE(socketReports != nullptr && life->socket != nullptr && socket == nullptr,
+    KJ_REQUIRE(socketReports != nullptr && (!life || life->socket != nullptr) && socket == nullptr,
         "ingress has no reserved WebSocket preparation");
     server.drainExecutionReports();
-    auto registration = std::make_unique<AcceptingSocketRegistration>(server, slot, life, socketReports);
+    auto registration = std::make_unique<AcceptingSocketRegistration>(server, slot, life, socketReports, preparedAt);
     auto opened = registration->open(protocol, kj::mv(owner), handoffNonce);
     socket = std::move(registration);
     return opened;
@@ -11864,9 +11877,11 @@ public:
     // preserve their order even if CONTROL was delayed. Do not start a second
     // lease deadline from receipt time (or replace a prior cancellation).
     server.drainExecutionReports();
-    life->end();
-    pathMark(life->timing, "response-end");
-    if (life->timing) life->timing->emit();
+    if (life) {
+      life->end();
+      pathMark(life->timing, "response-end");
+      if (life->timing) life->timing->emit();
+    }
   }
   void lateFailure(coworkerd::IngressExecutionFailure value, uint64_t completedAt) override {
     server.drainExecutionReports();
@@ -11891,6 +11906,7 @@ private:
   std::shared_ptr<PreparedIngressLifetime> life;
   std::string target;
   std::shared_ptr<coworkerd::WebSocketPolicyReports> socketReports;
+  const double preparedAt = monotonicTimeMs();
   std::unique_ptr<AcceptingSocketRegistration> socket;
 };
 
@@ -13761,6 +13777,16 @@ public:
       results.setOutcome(Outcome::CAPACITY);
       co_return;
     }
+    std::optional<rpc::IngressExecutionControl::Client> socketControl;
+    if (req->webSocketUpgrade) {
+      KJ_REQUIRE(req->socketReports != nullptr, "peer WebSocket preparation has no report reservation");
+      socketControl = coworkerd::newIngressExecutionControl(kj::heap<LocalIngressExecutionPolicy>(
+          server, headerTable, slot, nullptr, admitted.version->key(), req->socketReports), factory, memory);
+      if (!socketControl) {
+        results.setOutcome(Outcome::CAPACITY);
+        co_return;
+      }
+    }
     try {
       auto targetKey = admitted.version->key();
       auto prepared = server.prepareForwarded(std::move(admitted.version), req->treeId, req->parentInvocationId,
@@ -13775,6 +13801,7 @@ public:
         results.setOutcome(Outcome::LEGACY);
         co_return;
       }
+      if (req->webSocketUpgrade) server.markSocketHandoffParent(slot->process->invocationId, slot->leaseGeneration);
       auto control = rpc::PeerExecutionControl::Client(kj::heap<PeerExecutionControlServer>(
           server, headerTable, factory, slot,
           req->treeId, req->parentInvocationId, std::move(targetKey), req->ingressRoot, std::move(credit)));
@@ -13783,6 +13810,7 @@ public:
         server.observePeerLoopGrant();
         results.setOutcome(Outcome::NATIVE_GRANT);
         results.setControl(kj::mv(control));
+        if (socketControl) results.setSocketControl(kj::mv(*socketControl));
         co_return;
       }
       if (published == coworkerd::ExecutionGrantHandoff::Published::CANCELLED) {

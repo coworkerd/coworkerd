@@ -294,16 +294,23 @@ function defaultSuites() {
           COWORKERD_TEST_CONTROL_GATE: '/tmp/control-gate' }),
       },
     })),
-    ...[false, true].map(pauseIngress => ({
-      selected: [[pauseIngress ? 'websocket-accepting-peer-control-stall' : 'websocket-placed-peer-fallback',
-        cluster => websocketPlacedPeerFallback(cluster, pauseIngress)]],
+    ...[
+      ['websocket-placed-peer-fallback'],
+      ['websocket-accepting-peer-control-stall', 'ingress'],
+      ['websocket-executing-peer-control-stall', 'home'],
+    ].map(([name, pauseAt]) => ({
+      selected: [[name, cluster => websocketPlacedPeerFallback(cluster, pauseAt)]],
       options: {
         delayRecoveryPeers: true, platformFixture: () => [],
-        ...(pauseIngress && { nodeComposeResources: { cpus: 2 } }),
+        ...(pauseAt && { nodeComposeResources: { cpus: 2 } }),
         configureNode: node => ({ processPool: { count: 1 }, durableObjects: { processes: 0, peers: 0 },
           ...(node === 'node-1' && { ingressPlacement: true, placement: { homeProbability: 1 } }) }),
-        nodeEnvironment: node => node === 'node-1' ? { COWORKERD_FORWARDING_LOOPS_FOR_TEST: '2',
-          ...(pauseIngress && { COWORKERD_TEST_CONTROL_GATE: '/tmp/control-gate' }) } : {},
+        nodeEnvironment: node => ({
+          ...(node === 'node-1' || (node === 'node-2' && pauseAt === 'home') ?
+            { COWORKERD_FORWARDING_LOOPS_FOR_TEST: '2' } : {}),
+          ...((node === 'node-1' && pauseAt === 'ingress') || (node === 'node-2' && pauseAt === 'home') ?
+            { COWORKERD_TEST_CONTROL_GATE: '/tmp/control-gate' } : {}),
+        }),
       },
     })),
     { selected: [['websocket-accepting-cpu-limit', websocketAcceptingCpuLimit]], options: {

@@ -1471,7 +1471,7 @@ interface PeerControl {
   legacyPeer @4 (authenticated :Bool, capabilities :UInt64) -> (peer :PeerServer);
   preparePeerInvocation @5 (ticket :UInt64, callerLease :CallerLease)
       -> (outcome :PeerPreparationOutcome, rejection :InvocationRejection,
-          control :PeerExecutionControl) $Cxx.allowCancellation;
+          control :PeerExecutionControl, socketControl :IngressExecutionControl) $Cxx.allowCancellation;
   enum PeerPreparationOutcome {
     rejected @0;
     nativeGrant @1;

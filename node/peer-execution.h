@@ -18,6 +18,8 @@
 
 namespace coworkerd {
 
+class WebSocketPolicyReports;
+
 // Owned cross-thread payload for one remote placement attempt executed by an
 // accepting loop over its own PeerSessionPool. Kept completely separate from
 // ExecutionGrant so local native execution grants remain untouched.
@@ -145,6 +147,7 @@ struct PeerInvocationRequest {
   bool webSocketUpgrade = false;
   ExecutionGrantHandoff::Sender grantReturn;
   std::unique_ptr<NativeExecutionByteCredit> memory;
+  std::shared_ptr<WebSocketPolicyReports> socketReports;
 };
 
 class PeerInvocationMailbox {
