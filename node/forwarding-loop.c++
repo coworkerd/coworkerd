@@ -2183,6 +2183,7 @@ public:
       if (reply.getResult() == Result::COMPATIBILITY || reply.getResult() == Result::PREPARED_HTTP) {
         KJ_REQUIRE(reply.hasHttp() && !reply.hasControl() && !receiver->take(), "invalid HTTP preparation");
         receiver.reset(); attempt.reset();
+        traced.budgetWebSocketReceive(memory);
         auto service = factory.capnpToKj(reply.getHttp());
         co_return co_await service->request(method, url, headers, body, traced);
       }
@@ -2240,6 +2241,7 @@ public:
     }
     auto take = gateway.takeRequest();
     take.setTicket(ticket);
+    traced.budgetWebSocketReceive(memory);
     auto service = factory.capnpToKj(take.send().getHttp());
     co_await service->request(method, url, headers, body, traced);
   }
@@ -2255,6 +2257,10 @@ private:
     LoopResponse(Response& downstream, kj::HttpHeaderId header, kj::StringPtr loop)
         : downstream(downstream), header(header), loop(loop) {}
 
+    void budgetWebSocketReceive(const std::shared_ptr<NativeExecutionByteBudget>& budget) {
+      receiveBudget = budget;
+    }
+
     kj::Own<kj::AsyncOutputStream> send(uint status, kj::StringPtr text, const kj::HttpHeaders& headers,
         kj::Maybe<uint64_t> size) override {
       auto tagged = headers.cloneShallow();
@@ -2265,13 +2271,18 @@ private:
     kj::Own<kj::WebSocket> acceptWebSocket(const kj::HttpHeaders& headers) override {
       auto tagged = headers.cloneShallow();
       tagged.setPtr(header, loop);
-      return downstream.acceptWebSocket(tagged);
+      auto socket = downstream.acceptWebSocket(tagged);
+      // The HTTP compatibility RPC has its own WebSocket endpoint on CONTROL.
+      // Install on this loop's network decoder before the RPC starts pumping it.
+      if (receiveBudget) socket->setReceiveAllocator(webSocketReceiveAllocator(receiveBudget));
+      return socket;
     }
 
   private:
     Response& downstream;
     kj::HttpHeaderId header;
     kj::StringPtr loop;
+    std::shared_ptr<NativeExecutionByteBudget> receiveBudget;
   };
 
   v1::rpc::SelectedIngress::Client gateway;

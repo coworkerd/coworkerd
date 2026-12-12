@@ -174,9 +174,11 @@ try {
       }));
       await expectBudget(0);
       const nativeBytes = await ingressBytes();
-      assert.ok(nativeBytes >= wave.length * firstHalf.length * 2,
-        'fragmented managed messages reserve native frame memory before home delivery');
-      receiving = { ...await snapshot(), budget: await expectBudget(0), nativeBytes };
+      const fragmentBytes = nativeBytes - baselineIngressBytes;
+      const expectedBytes = wave.length * firstHalf.length * 2;
+      assert.ok(fragmentBytes >= expectedBytes,
+        `fragmented managed messages reserve native frame memory before home delivery (${fragmentBytes} >= ${expectedBytes})`);
+      receiving = { ...await snapshot(), budget: await expectBudget(0), nativeBytes, fragmentBytes };
     }
     const sendStart = samples.length;
     const replies = Promise.all(wave.map(async socket => {
