@@ -13405,11 +13405,11 @@ kj::Promise<void> drainControlPeerInbox(kj::LowLevelAsyncIoProvider& provider, k
 }
 
 // Budget the active and replacement generations, other ingress traffic, and the open WebSockets together.
-void applyNodeDescriptorLimit(ServerConfig& config, unsigned forwardingLoops = 0) {
+void applyNodeDescriptorLimit(ServerConfig& config, unsigned forwardingLoops, uint64_t listenerDescriptors) {
   const auto& pool = config.processPool;
   const auto nativeGenerations = uint64_t(pool.count) + pool.quarantineProcesses + 1;
   const auto poolDescriptors = coworkerd::poolDescriptors(nativeGenerations, pool.durableProcesses);
-  const auto forwardingFixed = coworkerd::forwardingFixedDescriptors(forwardingLoops);
+  const auto listenerFixed = coworkerd::forwardingFixedDescriptors(forwardingLoops) + listenerDescriptors;
   rlimit limits;
   KJ_SYSCALL(getrlimit(RLIMIT_NOFILE, &limits));
   auto soft = limits.rlim_cur == RLIM_INFINITY ? UINT64_MAX : uint64_t(limits.rlim_cur);
@@ -13417,8 +13417,8 @@ void applyNodeDescriptorLimit(ServerConfig& config, unsigned forwardingLoops = 0
   soft = std::min(soft, hard);
   const uint64_t minimumOrdinaryDescriptors = pool.count + pool.quarantineProcesses;
   const auto plan = coworkerd::planIngressDescriptors(
-      soft, hard, poolDescriptors + minimumOrdinaryDescriptors + forwardingFixed, config.webSocketsPerNode);
-  const auto fixedDescriptors = poolDescriptors + coworkerd::OTHER_INGRESS_DESCRIPTORS + forwardingFixed;
+      soft, hard, poolDescriptors + minimumOrdinaryDescriptors + listenerFixed, config.webSocketsPerNode);
+  const auto fixedDescriptors = poolDescriptors + coworkerd::OTHER_INGRESS_DESCRIPTORS + listenerFixed;
   const auto minimum = fixedDescriptors + minimumOrdinaryDescriptors + coworkerd::DESCRIPTORS_PER_WEBSOCKET;
   KJ_REQUIRE(hard >= minimum, "insufficient host descriptor hard limit for a native session and ingress traffic",
       "required", minimum, "hard limit", hard);
@@ -13529,6 +13529,10 @@ std::string configurationJson(const Launch& launch, const ServerConfig& c, const
 // SIGTERM and SIGINT (main() sets this before run()).
 coworkerd::ShutdownSignals* shutdownSignals = nullptr;
 
+unsigned nodeForwardingLoopCount() {
+  return environmentUnsigned("COWORKERD_FORWARDING_LOOPS_FOR_TEST", 0, coworkerd::MAX_NODE_FORWARDING_LOOPS);
+}
+
 int run(Launch launch) {
   KJ_REQUIRE(shutdownSignals != nullptr);
   auto io = kj::setupAsyncIo();
@@ -13565,10 +13569,12 @@ int run(Launch launch) {
   if (serverConfig.peerListenAddress.empty()) {
     serverConfig.peerListenAddress = "127.0.0.1:0";
   }
-  const auto forwardingCount = environmentUnsigned(
-      "COWORKERD_FORWARDING_LOOPS_FOR_TEST", 0, coworkerd::MAX_NODE_FORWARDING_LOOPS);
+  const auto forwardingCount = nodeForwardingLoopCount();
+  auto listenPlan = std::make_unique<coworkerd::NodeListenPlan>(
+      io, launch.listenAddress, serverConfig.peerListenAddress);
   applyProcessPoolEnvironment(serverConfig);
-  applyNodeDescriptorLimit(serverConfig, forwardingCount);
+  applyNodeDescriptorLimit(serverConfig, forwardingCount, listenPlan->extraDescriptors(forwardingCount));
+  listenPlan->reserveConfiguredPorts();
   // Outbound requests and the peer key, as the file says or these override; the rules are checked here.
   if (const char* mode = std::getenv("COWORKERD_EGRESS_MODE"); mode != nullptr && *mode) serverConfig.egress.mode = mode;
   if (const char* policy = std::getenv("COWORKERD_EGRESS_DEFAULT_POLICY"); policy != nullptr && *policy) serverConfig.egress.defaultPolicy = policy;
@@ -14017,8 +14023,7 @@ int run(Launch launch) {
 
   kj::Own<kj::ConnectionReceiver> httpListener;
   if (forwardingCount == 0) {
-    auto address = io.provider->getNetwork().parseAddress(launch.listenAddress.c_str()).wait(waitScope);
-    httpListener = coworkerd::newInvocationListener(address->listen(),
+    httpListener = coworkerd::newInvocationListener(listenPlan->listenIngressOnControl(*io.lowLevelProvider),
         server.placementConfig().ingressKeepalive, timer, invocationSockets, coworkerd::InvocationSocket::INGRESS);
   }
   auto bindingAddress =
@@ -14030,9 +14035,7 @@ int run(Launch launch) {
       std::nullopt, timer, invocationSockets, coworkerd::InvocationSocket::BINDING);
   kj::Own<kj::ConnectionReceiver> peerListener;
   if (forwardingCount == 0) {
-    auto peerAddress = io.provider->getNetwork()
-        .parseAddress(peerAddressText.c_str()).wait(waitScope);
-    peerListener = coworkerd::newInvocationListener(peerAddress->listen(),
+    peerListener = coworkerd::newInvocationListener(listenPlan->listenPeerOnControl(*io.lowLevelProvider),
         std::nullopt, timer, invocationSockets, coworkerd::InvocationSocket::PEER_INBOUND);
   }
   auto sourceListener = sourceAddress->listen();
@@ -14114,7 +14117,6 @@ int run(Launch launch) {
   if (forwardingCount != 0) {
     purposeRouter->setOwner(coworkerd::PEER_PURPOSE_CONTROL, controlInbox);
     coworkerd::ForwardingPeerConfig peerConfig;
-    peerConfig.peerListenAddress = peerAddressText;
     peerConfig.memberDirectory = &membership->memberDirectoryPublication();
     peerConfig.peerAuth = &peerAuth;
     peerConfig.inboundBudget = inboundBudget;
@@ -14130,7 +14132,7 @@ int run(Launch launch) {
     };
     forwarding = std::make_unique<coworkerd::ForwardingLoops>(*io.lowLevelProvider, gateway,
         httpOverCapnpFactory, desiredState->ingressRoutingPublication(),
-        launch.listenAddress, forwardingCount, server.placementConfig().ingressKeepalive, invocationSockets,
+        std::move(listenPlan), forwardingCount, server.placementConfig().ingressKeepalive, invocationSockets,
         runtime.invocationMemoryBudget(), &bindingRpc, bindingLoopAddresses, std::move(peerConfig));
     peerForwarder.setExtraMessageCounts([&forwarding]() {
       return forwarding ? std::pair{forwarding->peerMessagesSent(), forwarding->peerMessagesReceived()}
@@ -14213,10 +14215,13 @@ int runSelfCheck(const std::vector<std::string>& args) {
     std::cout << "[check] {\"check\":\"" << check << "\",\"ok\":" << (passed ? "true" : "false") << fields << "}" << std::endl;
   };
   std::optional<Launch> launch;
+  auto io = kj::setupAsyncIo();
   try {
     launch = serveLaunch(options, false);
+    const auto forwardingCount = nodeForwardingLoopCount();
+    coworkerd::NodeListenPlan listeners(io, launch->listenAddress, launch->config.peerListenAddress);
     applyProcessPoolEnvironment(launch->config);
-    applyNodeDescriptorLimit(launch->config);
+    applyNodeDescriptorLimit(launch->config, forwardingCount, listeners.extraDescriptors(forwardingCount));
     report("configuration", true, ",\"configFile\":\"" + jsonEscape(launch->configFile.string()) + "\",\"nodeId\":\"" +
         jsonEscape(launch->config.serverId) + "\",\"webSocketsPerNode\":" + std::to_string(launch->config.webSocketAdmissionLimit));
   } catch (const kj::Exception& error) {
@@ -14225,7 +14230,6 @@ int runSelfCheck(const std::vector<std::string>& args) {
     return 1;
   }
   auto& c = launch->config;
-  auto io = kj::setupAsyncIo();
   auto& timer = io.provider->getTimer();
   auto headerTable = kj::HttpHeaderTable::Builder().build();
   // The management token (management.token, else COWORKERD_MANAGEMENT_TOKEN): without one the node does not start,

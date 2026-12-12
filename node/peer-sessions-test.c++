@@ -432,7 +432,6 @@ void testNonceReplay() {
 
   MinimalIngressOwner ingressOwner(*headerTable);
   coworkerd::ForwardingPeerConfig peerConfig;
-  peerConfig.peerListenAddress = "127.0.0.1:0";
   peerConfig.memberDirectory = &directory;
   peerConfig.peerAuth = &receiverAuth;
   peerConfig.inboundBudget = inboundBudget;
@@ -445,7 +444,8 @@ void testNonceReplay() {
   };
 
   coworkerd::ForwardingLoops loops(*io.lowLevelProvider, ingressOwner, factory, routing,
-      "127.0.0.1:0", 2, coworkerd::ServerConfig::TcpKeepalive{}, sockets, memory, nullptr,
+      std::make_unique<coworkerd::NodeListenPlan>(io, "127.0.0.1:0", "127.0.0.1:0"),
+        2, coworkerd::ServerConfig::TcpKeepalive{}, sockets, memory, nullptr,
       std::vector<std::string>{}, std::move(peerConfig));
   const auto peerAddr = "127.0.0.1:" + std::to_string(loops.peerPort());
 
@@ -519,7 +519,6 @@ void testKeyRetirement() {
 
   MinimalIngressOwner ingressOwner(*headerTable);
   coworkerd::ForwardingPeerConfig peerConfig;
-  peerConfig.peerListenAddress = "127.0.0.1:0";
   peerConfig.memberDirectory = &directory;
   peerConfig.peerAuth = &receiverAuth;
   peerConfig.inboundBudget = inboundBudget;
@@ -532,7 +531,8 @@ void testKeyRetirement() {
   };
 
   coworkerd::ForwardingLoops loops(*io.lowLevelProvider, ingressOwner, factory, routing,
-      "127.0.0.1:0", 2, coworkerd::ServerConfig::TcpKeepalive{}, sockets, memory, nullptr,
+      std::make_unique<coworkerd::NodeListenPlan>(io, "127.0.0.1:0", "127.0.0.1:0"),
+        2, coworkerd::ServerConfig::TcpKeepalive{}, sockets, memory, nullptr,
       std::vector<std::string>{}, std::move(peerConfig));
   const auto peerAddr = "127.0.0.1:" + std::to_string(loops.peerPort());
 
@@ -1267,7 +1267,6 @@ void testPurposeAndBudget() {
 
   MinimalIngressOwner ingressOwner(*headerTable);
   coworkerd::ForwardingPeerConfig peerConfig;
-  peerConfig.peerListenAddress = "127.0.0.1:0";
   peerConfig.memberDirectory = &directory;
   peerConfig.peerAuth = &openAuth;
   peerConfig.inboundBudget = inboundBudget;
@@ -1280,7 +1279,8 @@ void testPurposeAndBudget() {
   };
 
   coworkerd::ForwardingLoops loops(*io.lowLevelProvider, ingressOwner, factory, routing,
-      "127.0.0.1:0", 2, coworkerd::ServerConfig::TcpKeepalive{}, sockets, memory, nullptr,
+      std::make_unique<coworkerd::NodeListenPlan>(io, "127.0.0.1:0", "127.0.0.1:0"),
+        2, coworkerd::ServerConfig::TcpKeepalive{}, sockets, memory, nullptr,
       std::vector<std::string>{}, std::move(peerConfig));
   const auto peerAddr = "127.0.0.1:" + std::to_string(loops.peerPort());
 
@@ -1418,7 +1418,6 @@ void testPurposeAndBudget() {
   {
     auto tightBudget = std::make_shared<coworkerd::PeerInboundSessionBudget>(1, 2, 4);
     coworkerd::ForwardingPeerConfig hostCfg;
-    hostCfg.peerListenAddress = "localhost:0";
     hostCfg.memberDirectory = &directory;
     hostCfg.peerAuth = &openAuth;
     hostCfg.inboundBudget = tightBudget;
@@ -1430,7 +1429,8 @@ void testPurposeAndBudget() {
           openAuth, factory, *headerTable, legacyHooks, peerMailbox));
     };
     coworkerd::ForwardingLoops hostLoops(*io.lowLevelProvider, ingressOwner, factory, routing,
-        "127.0.0.1:0", 2, coworkerd::ServerConfig::TcpKeepalive{}, sockets, memory, nullptr,
+        std::make_unique<coworkerd::NodeListenPlan>(io, "127.0.0.1:0", "localhost:0"),
+        2, coworkerd::ServerConfig::TcpKeepalive{}, sockets, memory, nullptr,
         std::vector<std::string>{}, std::move(hostCfg));
     KJ_REQUIRE(hostLoops.peerPort() != 0, "hostname peerListenAddress must resolve and bind");
     const auto hostPeerAddr = "localhost:" + std::to_string(hostLoops.peerPort());
@@ -1897,7 +1897,6 @@ void testIngressPeerForward() {
   PeerForwardOwner owner(*headerTable, deadAddr, goodAddr, dropAddr, gatedAddr, silentAddr,
       memory, doneCount, compatibilityHits);
   coworkerd::ForwardingPeerConfig peerConfig;
-  peerConfig.peerListenAddress = "127.0.0.1:0";
   peerConfig.memberDirectory = &directory;
   peerConfig.peerAuth = &openAuth;
   peerConfig.inboundBudget = inboundBudget;
@@ -1910,7 +1909,8 @@ void testIngressPeerForward() {
   };
 
   auto loops = std::make_unique<coworkerd::ForwardingLoops>(*io.lowLevelProvider, owner, factory, routing,
-      "127.0.0.1:0", 2, coworkerd::ServerConfig::TcpKeepalive{}, sockets, memory, nullptr,
+      std::make_unique<coworkerd::NodeListenPlan>(io, "127.0.0.1:0", "127.0.0.1:0"),
+        2, coworkerd::ServerConfig::TcpKeepalive{}, sockets, memory, nullptr,
       std::vector<std::string>{}, std::move(peerConfig));
   const auto ingressAddr = "127.0.0.1:" + std::to_string(loops->port());
   auto addr = io.provider->getNetwork().parseAddress(ingressAddr.c_str()).wait(io.waitScope);
@@ -2440,7 +2440,6 @@ void testLeaseAndJsRpc() {
 
   CountingRecvOwner recvIngressOwner(*headerTable);
   coworkerd::ForwardingPeerConfig recvPeerCfg;
-  recvPeerCfg.peerListenAddress = "127.0.0.1:0";
   recvPeerCfg.memberDirectory = &directory;
   recvPeerCfg.peerAuth = &openAuth;
   recvPeerCfg.inboundBudget = inboundBudget;
@@ -2453,7 +2452,8 @@ void testLeaseAndJsRpc() {
         budgetReturns, watchControlCallerLease, obs));
   };
   coworkerd::ForwardingLoops receiver(*io.lowLevelProvider, recvIngressOwner, factory, routing,
-      "127.0.0.1:0", 2, coworkerd::ServerConfig::TcpKeepalive{}, sockets, memory, nullptr,
+      std::make_unique<coworkerd::NodeListenPlan>(io, "127.0.0.1:0", "127.0.0.1:0"),
+        2, coworkerd::ServerConfig::TcpKeepalive{}, sockets, memory, nullptr,
         std::vector<std::string>{}, std::move(recvPeerCfg));
   auto runningReceiver = receiver.run(timer).eagerlyEvaluate([](kj::Exception&&) {});
   const auto recvPeerAddr = "127.0.0.1:" + std::to_string(receiver.peerPort());
@@ -2851,7 +2851,6 @@ void testLeaseAndJsRpc() {
     auto senderRouter = std::make_shared<coworkerd::PeerPurposeRouter>();
     auto senderLegacyHooks = std::make_shared<MockPeerServer::Hooks>();
     coworkerd::ForwardingPeerConfig senderCfg;
-    senderCfg.peerListenAddress = "127.0.0.1:0";
     senderCfg.memberDirectory = &directory;
     senderCfg.peerAuth = &openAuth;
     senderCfg.inboundBudget = senderInbound;
@@ -2863,7 +2862,8 @@ void testLeaseAndJsRpc() {
           openAuth, factory, *headerTable, senderLegacyHooks, senderPeerMailbox));
     };
     coworkerd::ForwardingLoops sender(*io.lowLevelProvider, senderOwner, factory, routing,
-        "127.0.0.1:0", 2, coworkerd::ServerConfig::TcpKeepalive{}, sockets, memory, nullptr,
+        std::make_unique<coworkerd::NodeListenPlan>(io, "127.0.0.1:0", "127.0.0.1:0"),
+        2, coworkerd::ServerConfig::TcpKeepalive{}, sockets, memory, nullptr,
         std::vector<std::string>{}, std::move(senderCfg));
     const auto senderIngressAddr = "127.0.0.1:" + std::to_string(sender.port());
     auto netAddr = io.provider->getNetwork().parseAddress(senderIngressAddr.c_str()).wait(io.waitScope);
