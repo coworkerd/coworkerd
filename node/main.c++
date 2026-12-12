@@ -1780,12 +1780,14 @@ public:
         std::make_shared<coworkerd::RequestLease>(timer));
   }
   void receiveSocketMessage(const std::string& invocationId, InvocationLeaseGeneration generation,
-      coworkerd::WebSocketFrameObservation frame) {
+      coworkerd::WebSocketFrameObservation frame, bool coalesced = false) {
     const auto delay = kj::max(timer.now() - frame.observedAt, 0 * kj::NANOSECONDS);
     const auto deadline = monotonicTimeMs() - (delay / kj::NANOSECONDS) / 1'000'000.0 + leaseConfig.ttlMs;
-    if (leases.receiveSocketMessage(invocationId, generation, frame.sequence, deadline, [&] { nextLogEvent(invocationId); }) ==
-        coworkerd::InvocationLeases::SocketMessage::RENEWED)
-      ++renewedLeases;
+    auto startLogEvent = [&] { nextLogEvent(invocationId); };
+    const auto result = coalesced
+        ? leases.receiveSocketProgress(invocationId, generation, frame.sequence, deadline, startLogEvent)
+        : leases.receiveSocketMessage(invocationId, generation, frame.sequence, deadline, startLogEvent);
+    if (result == coworkerd::InvocationLeases::SocketMessage::RENEWED) ++renewedLeases;
   }
   // A connection ends like HTTP: registered work has one bounded drain.
   void releaseLease(const std::string& invocationId, InvocationLeaseGeneration generation,
@@ -1796,14 +1798,16 @@ public:
     const auto* lease = leases.find(invocationId);
     return lease != nullptr && lease->generation == generation && lease->held;
   }
-  void registerSocketReports(const std::string& id, std::function<void()> consume) {
-    KJ_REQUIRE(socketReports.emplace(id, std::move(consume)).second, "duplicate accepting WebSocket reports");
+  void registerSocketReports(const std::string& id,
+      const coworkerd::WebSocketPolicyReports& source, InvocationLeaseGeneration generation) {
+    KJ_REQUIRE(socketReports.emplace(id, SocketReportSource{&source, generation}).second,
+        "duplicate accepting WebSocket reports");
   }
   void unregisterSocketReports(const std::string& id) { socketReports.erase(id); }
-  void consumeSocketReports(const std::string& id) {
-    if (auto found = socketReports.find(id); found != socketReports.end()) {
-      auto consume = found->second;  // Terminal consumption can erase the registration.
-      consume();
+  void applySocketBindingObservation(const std::string& id, const coworkerd::WebSocketBindingObservation& observation) {
+    auto found = socketReports.find(id);
+    if (found != socketReports.end() && found->second.source == observation.source.get()) {
+      receiveSocketMessage(id, found->second.generation, observation.through, true);
     }
   }
 
@@ -1848,7 +1852,6 @@ public:
   bool chargeLogLine(const std::string& invocationId, uint64_t bytes, LogBudget& own, bool& warn) {
     LogBudget* budget = &own;
     if (!invocationId.empty()) {
-      consumeSocketReports(invocationId);
       pruneLogEvents();
       const auto now = monotonicTimeMs();
       if (auto object = logObjects.find(invocationId); object != logObjects.end()) object->second.second = now;
@@ -3023,7 +3026,6 @@ public:
       uint64_t callSequence,
       uint64_t orderSequence,
       double presentedExpiresAtMonotonicMs, SubrequestKind kind = SubrequestKind::worker) {
-    consumeSocketReports(parentInvocationId);
     const auto nowMonotonicMs = monotonicTimeMs();
     expireLeases(nowMonotonicMs);
     // Coworkerd Servers are assumed to share one trust domain. The trusted runtime
@@ -4514,7 +4516,11 @@ private:
   std::shared_ptr<int> executionLifetime = std::make_shared<int>(0);
   std::deque<std::shared_ptr<DebitRecord>> debits;
   coworkerd::InvocationLeases leases;
-  std::map<std::string, std::function<void()>> socketReports;
+  struct SocketReportSource {
+    const coworkerd::WebSocketPolicyReports* source;
+    InvocationLeaseGeneration generation;
+  };
+  std::map<std::string, SocketReportSource> socketReports;
   coworkerd::ExecutionBudgetReturns executionBudgetReturns{runtime.invocationMemoryBudget()};
   std::map<std::string, uint64_t> nextArrivalOrder;
   LeaseConfig leaseConfig;
@@ -5294,15 +5300,8 @@ public:
       if (closing && endFulfiller->isWaiting()) co_await end.addBranch();
     } else if (!handoffRead && !peerHandoffRead && !closing) {
       coworkerd::OrdinaryWebSocketTransport::Hooks transportHooks{
-        .limitCode = hooks.limitCode, .propagateAbruptClose = hooks.propagateAbruptClose,
+        .message = hooks.message, .limitCode = hooks.limitCode, .propagateAbruptClose = hooks.propagateAbruptClose,
       };
-      if (hooks.message) {
-        transportHooks.message = [this](coworkerd::WebSocketFrameObservation frame)
-            -> kj::Maybe<kj::Promise<void>> {
-          hooks.message(frame);
-          return kj::none;
-        };
-      }
       ordinaryTransport = std::make_unique<coworkerd::OrdinaryWebSocketTransport>(timer, *outer, *inner,
           role == WebSocketRegistry::Role::EXECUTION, identity.forwarded,
           std::move(transportHooks));
@@ -10301,6 +10300,9 @@ public:
     auto descriptor = message.initRoot<rpc::BindingDescriptor>();
     capnp::JsonCodec json; json.setRejectUnknownFields(true);
     json.decode(kj::StringPtr(selected->binding->c_str()), descriptor);
+    if (selected->bindingSocketObservation) {
+      server.applySocketBindingObservation(descriptor.getParentInvocationId().cStr(), *selected->bindingSocketObservation);
+    }
     const auto target = std::string(descriptor.getWorkerId().cStr()) + "@" + descriptor.getVersionId().cStr();
     const auto startedAt = monotonicTimeMs();
     const double presented = descriptor.getExpiresAtMonotonicMs();
@@ -11634,13 +11636,15 @@ public:
     identity.peerNodeId = identity.nodeId;
   }
   ~AcceptingSocketRegistration() {
-    consume();
-    if (registered) {
+    if (!registered) return;
+    if (auto terminal = reports->takeTerminal()) {
+      close(*terminal);
+    } else {
       const auto observedAt = life->releasedAtNanos ? life->releasedAtNanos->load(std::memory_order_acquire) : -1;
       close({observedAt < 0 ? server.clock().now() : kj::origin<kj::TimePoint>() + observedAt * kj::NANOSECONDS, true});
     }
   }
-  void open(kj::StringPtr protocol, rpc::IngressExecutionControl::AcceptingWebSocket::Client nextOwner) {
+  std::string open(kj::StringPtr protocol, rpc::IngressExecutionControl::AcceptingWebSocket::Client nextOwner) {
     KJ_REQUIRE(!registered && life->socket && !server.draining() && !requestLeaseEnded(life->lease),
         "accepting WebSocket preparation is no longer live");
     owner = kj::mv(nextOwner);
@@ -11652,7 +11656,7 @@ public:
     slot->process->setWebSocketUpgraded(true);
     server.holdLease(invocation, leaseGeneration);
     KJ_REQUIRE(server.holdsSocketLease(invocation, leaseGeneration), "accepting WebSocket lost its invocation lease");
-    server.registerSocketReports(invocation, [this] { consume(); });
+    server.registerSocketReports(invocation, *reports, leaseGeneration);
     server.webSockets().opened(*this);
     registered = true;
     slot->report(101, "");
@@ -11660,12 +11664,14 @@ public:
     WebSocketRelay::logConnection(WebSocketRegistry::Role::INGRESS, identity, tenant, processId, generation);
     WebSocketRelay::logConnection(role, identity, tenant, processId, generation);
     phaseTiming("websocket-accepting-open", life->socket->receivedAtMonotonicMs, slot->process);
+    return invocation;
   }
-  void consume() {
+  void consume(coworkerd::WebSocketPolicyReports::Progress progress) {
     if (!registered) return;
-    const auto batch = reports->take();
-    for (size_t i = 0; i < batch.size; ++i) server.receiveSocketMessage(invocation, leaseGeneration, batch.frames[i]);
-    if (batch.terminal) close(*batch.terminal);
+    server.receiveSocketMessage(invocation, leaseGeneration, progress.latest, true);
+    if (progress.closed) {
+      if (auto terminal = reports->takeTerminal()) close(*terminal);
+    }
   }
   void goAway(const std::string& cause) override {
     if (!registered || closeCommand != kj::none) return;
@@ -11741,17 +11747,18 @@ public:
     }));
     return exit;
   }
-  void openWebSocket(kj::StringPtr protocol, rpc::IngressExecutionControl::AcceptingWebSocket::Client owner) override {
+  std::string openWebSocket(kj::StringPtr protocol, rpc::IngressExecutionControl::AcceptingWebSocket::Client owner) override {
     KJ_REQUIRE(socketReports != nullptr && life->socket != nullptr && socket == nullptr,
         "ingress has no reserved WebSocket preparation");
     server.drainExecutionReports();
     auto registration = std::make_unique<AcceptingSocketRegistration>(server, slot, life, socketReports);
-    registration->open(protocol, kj::mv(owner));
+    auto invocation = registration->open(protocol, kj::mv(owner));
     socket = std::move(registration);
+    return invocation;
   }
-  void webSocketProgress() override {
+  void webSocketProgress(coworkerd::WebSocketPolicyReports::Progress progress) override {
     KJ_REQUIRE(socket != nullptr);
-    socket->consume();
+    socket->consume(progress);
   }
   std::string webSocketLimit() override {
     KJ_REQUIRE(socket != nullptr);

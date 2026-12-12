@@ -3,7 +3,9 @@
 #include "native-resource-plan.h"
 #include <kj/timer.h>
 #include <array>
+#include <map>
 #include <optional>
+#include <string_view>
 
 namespace coworkerd {
 
@@ -13,12 +15,10 @@ struct WebSocketFrameObservation {
 };
 
 // One reservation belongs to one prepared WebSocket. The accepting owner
-// publishes before it sends the frame into workerd. CONTROL takes the copied
-// observations without holding the mailbox lock while applying policy.
+// publishes before it sends the frame into workerd. Publication only replaces
+// the latest cumulative observation, regardless of how long CONTROL takes.
 class WebSocketPolicyReports final {
 public:
-  static constexpr size_t FRAME_CAPACITY = 64;
-  enum class Publish { ACCEPTED, FULL, CLOSED };
   struct Terminal {
     kj::TimePoint observedAt;
     bool abandoned;
@@ -28,10 +28,9 @@ public:
     std::array<char, 16> direction{};
     std::array<char, 124> reason{};
   };
-  struct Batch {
-    std::array<WebSocketFrameObservation, FRAME_CAPACITY> frames{};
-    size_t size = 0;
-    std::optional<Terminal> terminal;
+  struct Progress {
+    WebSocketFrameObservation latest;
+    bool closed = false;
   };
 
   static std::shared_ptr<WebSocketPolicyReports> reserve(std::shared_ptr<NativeExecutionByteBudget> budget) {
@@ -41,38 +40,69 @@ public:
     return std::shared_ptr<WebSocketPolicyReports>(new WebSocketPolicyReports(std::move(credit)));
   }
 
-  Publish publish(WebSocketFrameObservation frame) {
+  bool publish(WebSocketFrameObservation frame) {
     std::lock_guard lock(mutex);
-    if (sealed) return Publish::CLOSED;
-    if (pending.size == FRAME_CAPACITY) return Publish::FULL;
-    pending.frames[pending.size++] = frame;
-    return Publish::ACCEPTED;
-  }
-
-  // Terminal delivery has its own slot. A full window, a duplicate close or
-  // a late frame cannot cause a second lease transition.
-  bool close(Terminal terminal) {
-    std::lock_guard lock(mutex);
-    if (sealed) return false;
-    pending.terminal = terminal;
-    sealed = true;
+    if (progress.closed || frame.sequence <= progress.latest.sequence) return false;
+    progress.latest = frame;
     return true;
   }
 
-  Batch take() {
+  // Terminal delivery has its own slot. A duplicate close or late frame
+  // cannot cause a second lease transition.
+  bool close(Terminal terminal) {
     std::lock_guard lock(mutex);
-    auto batch = pending;
-    pending.size = 0;
-    pending.terminal.reset();
-    return batch;
+    if (progress.closed) return false;
+    pendingTerminal = terminal;
+    progress.closed = true;
+    return true;
+  }
+
+  Progress snapshot() const {
+    std::lock_guard lock(mutex);
+    return progress;
+  }
+
+  std::optional<Terminal> takeTerminal() {
+    std::lock_guard lock(mutex);
+    return std::exchange(pendingTerminal, std::nullopt);
   }
 
 private:
   explicit WebSocketPolicyReports(std::unique_ptr<NativeExecutionByteCredit> credit): credit(std::move(credit)) {}
   std::unique_ptr<NativeExecutionByteCredit> credit;
-  std::mutex mutex;
-  Batch pending;
-  bool sealed = false;
+  mutable std::mutex mutex;
+  Progress progress;
+  std::optional<Terminal> pendingTerminal;
+};
+
+// Each Binding carries the observation at its enqueue point. The shared
+// source identifies the registration without trusting an invocation ID alone.
+struct WebSocketBindingObservation {
+  std::shared_ptr<const WebSocketPolicyReports> source;
+  WebSocketFrameObservation through;
+};
+
+// Accessed only by the accepting loop that owns both the socket and its
+// Worker's Binding connection.
+class AcceptingWebSocketReports {
+public:
+  void open(const std::string& invocation, std::shared_ptr<WebSocketPolicyReports> reports) {
+    KJ_REQUIRE(sockets.emplace(invocation, std::move(reports)).second, "duplicate socket invocation");
+  }
+
+  void close(const std::string& invocation) { sockets.erase(invocation); }
+  bool empty() const { return sockets.empty(); }
+
+  std::optional<WebSocketBindingObservation> capture(std::string_view invocation) const {
+    auto found = sockets.find(invocation);
+    if (found == sockets.end()) return {};
+    const auto progress = found->second->snapshot();
+    if (progress.closed || progress.latest.sequence == 0) return {};
+    return WebSocketBindingObservation{found->second, progress.latest};
+  }
+
+private:
+  std::map<std::string, std::shared_ptr<WebSocketPolicyReports>, std::less<>> sockets;
 };
 
 }  // namespace coworkerd

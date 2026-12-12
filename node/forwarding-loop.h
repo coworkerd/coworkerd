@@ -28,7 +28,8 @@ namespace coworkerd {
 class NativeExecutionOwner;
 v1::rpc::ThreadedBootstrap::Client newLoopBindingBootstrap(v1::rpc::SelectedIngress::Client gateway,
     std::shared_ptr<SelectedIngressMailbox> mailbox, std::shared_ptr<NativeExecutionByteBudget> memory,
-    NativeExecutionOwner& native, capnp::HttpOverCapnpFactory& factory, kj::Timer& timer, kj::TaskSet& background);
+    NativeExecutionOwner& native, capnp::HttpOverCapnpFactory& factory, kj::Timer& timer, kj::TaskSet& background,
+    AcceptingWebSocketReports* socketReports = nullptr);
 
 // Optional peer listener & outbound peer-session configuration for
 // ForwardingLoops. When omitted, ForwardingLoops handles only public ingress.

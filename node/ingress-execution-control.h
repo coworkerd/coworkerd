@@ -3,6 +3,7 @@
 #include "coworkerd.capnp.h"
 #include "caller-lease.h"
 #include "native-resource-plan.h"
+#include "websocket-policy-reports.h"
 #include <capnp/compat/http-over-capnp.h>
 #include <kj/compat/http.h>
 #include <cstdint>
@@ -48,10 +49,12 @@ public:
   }
   virtual void withdrawUpgrade() { KJ_FAIL_REQUIRE("this preparation has no upgrade handoff"); }
   virtual kj::Maybe<kj::Function<void()>> upgradeResponseComplete() { return kj::none; }
-  virtual void openWebSocket(kj::StringPtr, v1::rpc::IngressExecutionControl::AcceptingWebSocket::Client) {
+  virtual std::string openWebSocket(kj::StringPtr, v1::rpc::IngressExecutionControl::AcceptingWebSocket::Client) {
     KJ_FAIL_REQUIRE("this preparation has no accepting WebSocket owner");
   }
-  virtual void webSocketProgress() { KJ_FAIL_REQUIRE("this preparation has no WebSocket reports"); }
+  virtual void webSocketProgress(WebSocketPolicyReports::Progress) {
+    KJ_FAIL_REQUIRE("this preparation has no WebSocket reports");
+  }
   virtual std::string webSocketLimit() { KJ_FAIL_REQUIRE("this preparation has no WebSocket process"); }
   virtual void rpcEvent(ExecutionRpcEvent, const std::string&, uint64_t) {
     KJ_FAIL_REQUIRE("this preparation does not support JS RPC");

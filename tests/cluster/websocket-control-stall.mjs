@@ -84,6 +84,11 @@ export async function websocketControlStall(cluster, expectProgress) {
     socket.send(binary);
     socket.send(expected[3]);
     if (expectProgress) {
+      for (let frame = 4; frame <= 128; frame++) {
+        const text = `frame ${frame}`;
+        expected.push(text);
+        socket.send(text);
+      }
       await eventually('all ordered echoes arrive while CONTROL is paused', () => {
         assert.deepEqual(received, expected);
       }, {timeout: 5000, interval: 25});

@@ -151,11 +151,26 @@ public:
   template <typename StartLogEvent>
   SocketMessage receiveSocketMessage(const std::string& id, InvocationLeaseGeneration generation, uint64_t sequence,
       double deadline, StartLogEvent&& startLogEvent) {
+    return applySocketProgress(id, generation, sequence, deadline, false, startLogEvent);
+  }
+
+  // With no intervening charge, a range of messages has the same refill
+  // effect as its last message. The sequence still counts every observation.
+  template <typename StartLogEvent>
+  SocketMessage receiveSocketProgress(const std::string& id, InvocationLeaseGeneration generation, uint64_t through,
+      double deadline, StartLogEvent&& startLogEvent) {
+    return applySocketProgress(id, generation, through, deadline, true, startLogEvent);
+  }
+
+private:
+  template <typename StartLogEvent>
+  SocketMessage applySocketProgress(const std::string& id, InvocationLeaseGeneration generation, uint64_t sequence,
+      double deadline, bool coalesced, StartLogEvent&& startLogEvent) {
     auto lease = current(id, generation);
     if (lease == leases.end()) return SocketMessage::STALE;
     auto& state = lease->second;
     if (!state.held || state.requestLease->isClosed()) return SocketMessage::STALE;
-    if (sequence <= state.socketMessageSequence || sequence - state.socketMessageSequence != 1) {
+    if (sequence <= state.socketMessageSequence || (!coalesced && sequence - state.socketMessageSequence != 1)) {
       return SocketMessage::STALE;
     }
     state.socketMessageSequence = sequence;
@@ -170,6 +185,7 @@ public:
     return result;
   }
 
+public:
   void releaseSocket(const std::string& id, InvocationLeaseGeneration generation, kj::TimePoint observedAt,
       double now, bool abandoned = false) {
     auto lease = current(id, generation);
