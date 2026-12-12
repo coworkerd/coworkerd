@@ -95,7 +95,7 @@ public:
       std::shared_ptr<InvocationSocketBudget> sockets,
       std::shared_ptr<NativeExecutionByteBudget> memory, BindingPreparationOwner* bindingOwner = nullptr,
       std::vector<std::string> bindingAddresses = {},
-      std::optional<ForwardingPeerConfig> peerConfig = std::nullopt,
+      std::optional<ForwardingPeerConfig> peerConfig = std::nullopt, bool traceOwnerForTest = false,
       std::shared_ptr<DurableSocketFrameBudget> socketFrames = nullptr);
   ~ForwardingLoops() noexcept(false);
   KJ_DISALLOW_COPY_AND_MOVE(ForwardingLoops);
@@ -111,8 +111,8 @@ public:
 
 private:
   class Loop;
-  void collectRefusals();
-  kj::Promise<void> observeRefusals(kj::Timer& timer);
+  void collectReports();
+  kj::Promise<void> observeReports(kj::Timer& timer);
   SelectedIngressOwner& gateway;
   std::shared_ptr<SelectedIngressMailbox> mailbox;
   capnp::TwoPartyServer owner;
