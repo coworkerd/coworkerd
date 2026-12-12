@@ -8,11 +8,17 @@
   `Sec-WebSocket-Protocol` value over 1,024 bytes. If it cannot determine the
   Worker limit that ended a connection within one second, it reports
   `RESULT_UNCERTAIN` in the close reason. [#438](https://github.com/coworkerd/coworkerd/issues/438)
+
+- With forwarding loops enabled, the accepting loop serves static assets for public
+  ingress, Service Bindings and `ASSETS`. A node-wide package owner loads verified
+  indexes and bytes. A drain counts local asset responses and cuts them at its
+  ingress deadline. [#461](https://github.com/coworkerd/coworkerd/issues/461)
+
 - `GET /__coworkerd/state` now includes `forwardingPeerConnections` next to `peerConnections`,
   reporting the forwarding loops' outbound peer sessions summed per peer (`connected`, `connecting`,
   `connectAttempts`, `successfulConnections`, `disconnects`). Each loop publishes its pool snapshot
   on state changes so reads do not block any forwarding loop; `peerConnections` continues to count
-  only the control loop's own sessions. [#480](https://github.com/coworkerd/coworkerd/issues/480)
+   only the control loop's own sessions. [#480](https://github.com/coworkerd/coworkerd/issues/480)
 
 - `cowctl deploy` no longer copies the adapter's dependencies when staging a
   Wrangler build on filesystems without file clones (such as Linux ext4); it
@@ -56,6 +62,10 @@
   revoke the capability without incrementing the sending node's
   `jsRpc.failures.LEASE_EXPIRED` counter.
   [#462](https://github.com/coworkerd/coworkerd/issues/462)
+
+- A call that needs a new native session to a busy Durable Object home can wait
+  for registration up to its own invocation deadline.
+  [#489](https://github.com/coworkerd/coworkerd/issues/489)
 
 - Administrators can attach an outbound Worker and per-call parameters to a tenant. Ordinary and
   Durable Object global fetches use that policy, with closed failures, customer resource accounting

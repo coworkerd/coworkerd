@@ -29,6 +29,16 @@
 namespace coworkerd {
 
 class NativeExecutionOwner;
+class AssetLayer;
+class AssetReader;
+class AssetStats;
+
+struct ForwardingAssetConfig {
+  AssetReader& reader;
+  AssetStats& stats;
+  double ttlMs;
+};
+
 struct BindingFrameRoute {
   v1::rpc::SelectedIngress::Client gateway;
   std::shared_ptr<SelectedIngressMailbox> mailbox;
@@ -43,7 +53,7 @@ v1::rpc::ManagedSocketOutput::Client newBindingSocketOwner(std::shared_ptr<Manag
 v1::rpc::ThreadedBootstrap::Client newLoopBindingBootstrap(v1::rpc::SelectedIngress::Client gateway,
     std::shared_ptr<SelectedIngressMailbox> mailbox, std::shared_ptr<NativeExecutionByteBudget> memory,
     NativeExecutionOwner& native, capnp::HttpOverCapnpFactory& factory, kj::Timer& timer, kj::TaskSet& background,
-    AcceptingWebSocketReports* socketReports = nullptr);
+    AcceptingWebSocketReports* socketReports = nullptr, AssetLayer* assets = nullptr);
 
 kj::Promise<DurableSocketResult> openManagedWebSocketFrame(v1::rpc::SelectedIngress::Client gateway,
     std::shared_ptr<SelectedIngressMailbox> mailbox, std::shared_ptr<NativeExecutionByteBudget> memory,
@@ -117,6 +127,7 @@ public:
       std::shared_ptr<NativeExecutionByteBudget> memory, BindingPreparationOwner* bindingOwner = nullptr,
       std::vector<std::string> bindingAddresses = {},
       std::optional<ForwardingPeerConfig> peerConfig = std::nullopt, bool traceOwnerForTest = false,
+      std::optional<ForwardingAssetConfig> assetConfig = std::nullopt,
       std::shared_ptr<DurableSocketFrameBudget> socketFrames = nullptr);
   ~ForwardingLoops() noexcept(false);
   KJ_DISALLOW_COPY_AND_MOVE(ForwardingLoops);
@@ -130,6 +141,7 @@ public:
   kj::Promise<void> run(kj::Timer& timer);
   void beginDrain();
   void stopAccepting();
+  void cutIngressAssets();
   kj::Promise<void> drain();
 
 private:
