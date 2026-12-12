@@ -447,7 +447,7 @@ maintains the verified manifest cache and shares its immutable indexes across
 loops. That owner also runs package/code prefetch, module reads and cache disk
 I/O, so an asset wait or disk read does not hold up an accepting loop.
 The owner admits at most 64 queued or active requests across asset and code
-reads. This is four per maximum configured forwarding loop and bounds the
+reads. This is four slots per loop at the maximum of 16 and bounds the
 work retained during an owner stall, including entries whose callers have
 gone away. Further requests receive `ASSET_UNAVAILABLE` or `CODE_UNAVAILABLE`.
 Owner initialization must succeed before the node serves. A failed owner

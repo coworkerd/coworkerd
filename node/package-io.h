@@ -60,7 +60,7 @@ class PackageIo final {
   };
 
 public:
-  // Four request slots per maximum configured forwarding loop. Code and asset
+  // Four request slots per loop at the maximum of 16. Code and asset
   // reads share the node's slots, so a stalled owner cannot retain an unbounded
   // number of mailbox entries or active reads.
   static constexpr size_t MAX_PENDING_REQUESTS = 64;

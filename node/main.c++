@@ -12410,11 +12410,11 @@ private:
         // What is left is lost with its process: RESULT_UNCERTAIN, counted apart.
         r.outcome = "timeout";
         r.inFlightAtDeadline = server.inFlightJson(state.json);
+        cutForwardedAssets();
         auto killed = runtime.killBusy(startedAt, timeoutMs, "server drain timeout");
         r.killedCalls = killed.calls; r.killedContexts = killed.contexts; r.killedProcesses = killed.processes;
         server.drainStep("deadline", "\"inFlight\":" + r.inFlightAtDeadline + ",\"killedCalls\":" + std::to_string(killed.calls) +
             ",\"killedContexts\":" + std::to_string(killed.contexts) + ",\"killedProcesses\":" + std::to_string(killed.processes));
-        cutForwardedAssets();
         // The calls lost with their processes answer RESULT_UNCERTAIN on their own; then the ingress
         // requests still waiting on another Server are cut. Both waits are bounded: the processes are
         // closed next anyway.
