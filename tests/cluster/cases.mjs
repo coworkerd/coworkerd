@@ -1623,19 +1623,48 @@ async function durableHomeReuse(cluster) {
       }, { timeout: 3000, interval: 25 });
       replacement = read(third, 'a');
       void replacement.catch(() => {});
-      await eventually('the replacement observes the held answered session', async () => {
+      const claimed = await eventually('the replacement observes the held answered session', async () => {
         const { lifecycle: { durableAdmission: state } } = await snapshot();
         assert.equal(state.homeRetirements, before.homeRetirements);
         assert.ok(state.homeResponseSettlingRetries > before.homeResponseSettlingRetries);
         assert.equal(state.homeSettlingClaims, 1);
+        return state;
       }, { timeout: 5000, interval: 25 });
       const refusals = await threadRefusals();
-      const competing = json(await call(third, 'b'), 503, 'a second placement cannot claim the same home');
-      assertDurableCapacityRefusal(competing);
-      assert.equal(await threadRefusals(), refusals + 1);
-      const { lifecycle: { durableAdmission: held } } = await snapshot();
-      assert.equal(held.homeSettlingClaims, 1);
-      assert.equal(held.homeRetirements, before.homeRetirements);
+      // A registration behind an existing retirement waits without claiming
+      // another home. Awaiting its deadline here would keep the selected home
+      // blocked past its own settling deadline and lose the replacement too.
+      const cancel = new AbortController();
+      let competingFinished = false;
+      const competing = fetch(`${cluster.urls[owner]}/${third.name}/worker/b`, {
+        signal: AbortSignal.any([cancel.signal, cluster.signal]),
+      }).finally(() => { competingFinished = true; });
+      void competing.catch(() => {});
+      const unchanged = state => {
+        for (const name of ['homeSettlingClaims', 'homeRetirements', 'workerThreads',
+          'homeReservedDescriptors', 'homeReservedBytes', 'trees', 'residentRoots', 'running', 'waiting']) {
+          assert.equal(state[name], claimed[name], name);
+        }
+      };
+      try {
+        await eventually('the competing registration waits with one charged socket and no home claim', async () => {
+          const { lifecycle: { durableAdmission: state } } = await snapshot();
+          unchanged(state);
+          assert.equal(competingFinished, false);
+          assert.equal(state.reservedDescriptors, claimed.reservedDescriptors + 1);
+          assert.ok(state.reservedBytes > claimed.reservedBytes);
+        }, { timeout: 1000, interval: 10 });
+      } finally {
+        cancel.abort();
+      }
+      await assert.rejects(competing, { name: 'AbortError' });
+      await eventually('withdrawing the unassigned registration returns its credits before retirement', async () => {
+        const { lifecycle: { durableAdmission: state } } = await snapshot();
+        unchanged(state);
+        assert.equal(state.reservedDescriptors, claimed.reservedDescriptors);
+        assert.equal(state.reservedBytes, claimed.reservedBytes);
+      }, { timeout: 1000, interval: 10 });
+      assert.equal(await threadRefusals(), refusals, 'neither waiting registration reached its refusal deadline');
     } finally {
       await unlink(settling);
     }
