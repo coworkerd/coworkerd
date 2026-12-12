@@ -879,7 +879,9 @@ void socketOutput(kj::WaitScope& wait) {
   auto current = slot->put(kj::str("retained"));
   auto stale = owner.writeRequest();
   stale.setTicket(old);
-  KJ_REQUIRE(kj::runCatchingExceptions([&] { stale.send().wait(wait); }) != kj::none);
+  auto rejected = stale.send();
+  KJ_REQUIRE(rejected.poll(wait), "stale ticket must fail without waiting for a socket write");
+  KJ_REQUIRE(kj::runCatchingExceptions([&] { rejected.wait(wait); }) != kj::none);
   KJ_REQUIRE(slot->take(current).get<kj::String>() == "retained");
 
   // Detachment cancels an in-flight write and releases its memory. A late
