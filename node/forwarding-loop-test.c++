@@ -1,4 +1,5 @@
 #include "forwarding-loop.h"
+#include "log-cleaning.h"
 
 #include <capnp/compat/http-over-capnp.h>
 #include <kj/compat/http.h>
@@ -1216,6 +1217,12 @@ int main(int argc, char** argv) {
   KJ_REQUIRE(count == 1 || count == 2 || count == 4);
   mailboxLifetime();
   metadataOwnership();
+  auto& redactions = coworkerd::secretRedactions();
+  redactions.stamp = [owner = std::this_thread::get_id()] {
+    KJ_REQUIRE(std::this_thread::get_id() == owner, "redaction belongs to CONTROL");
+    return std::pair<uint64_t, uint64_t>{1, 1};
+  };
+  redactions.values = [] { return std::vector<std::string>{"synthetic forwarding failure"}; };
   test(count);
   stalledControl(count);
   stalledControl(count, true);

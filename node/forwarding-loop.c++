@@ -1,4 +1,7 @@
 #include "forwarding-loop.h"
+#include "log-cleaning.h"
+#include <iostream>
+#include <mutex>
 #include "caller-lease.h"
 #include "event-loop.h"
 #include "binding-rpc.h"
@@ -31,14 +34,52 @@
 namespace coworkerd {
 namespace {
 
+// Each loop writes only to its own bounded queue. CONTROL owns the redaction
+// cache. Never truncate raw text: a partial value could escape redaction.
+class ForwardingDiagnostics {
+public:
+  void push(kj::LogSeverity severity, const char* file, int line, int depth, kj::StringPtr text) {
+    std::lock_guard lock(mutex);
+    if (pending.size() < 16 && text.size() <= 8192) {
+      auto message = kj::str(kj::repeat('_', depth), file, ":", line, ": ", severity, ": ", text);
+      if (message.size() <= 8192) {
+        pending.push_back({monotonicTimeMs(), std::string(message.begin(), message.size())});
+        return;
+      }
+    }
+    ++omitted;
+  }
+
+  void flush() {
+    std::vector<Entry> batch;
+    uint64_t dropped;
+    {
+      std::lock_guard lock(mutex);
+      batch.swap(pending);
+      dropped = std::exchange(omitted, 0);
+    }
+    for (auto& entry : batch) {
+      if (monotonicTimeMs() - entry.at >= LOG_LINE_STALE_MS) ++dropped;
+      else std::cerr << cleanLogDiagnostic(std::move(entry.text)) << '\n';
+    }
+    if (dropped) std::cerr << "forwarding loop diagnostics omitted: " << dropped << '\n';
+  }
+
+private:
+  struct Entry { double at; std::string text; };
+  std::mutex mutex;
+  std::vector<Entry> pending;
+  uint64_t omitted = 0;
+};
+
 class ForwardingLogCallback final: public kj::ExceptionCallback {
 public:
-  void logMessage(kj::LogSeverity severity, const char*, int, int, kj::String&&) override {
-    // The control thread owns the redaction cache. The default KJ sink can
-    // write this fixed single-line record without touching that cache or
-    // exposing any part of an exception received from a Worker.
-    next.logMessage(severity, __FILE__, __LINE__, 0, kj::str("forwarding loop diagnostic"));
+  explicit ForwardingLogCallback(ForwardingDiagnostics& diagnostics): diagnostics(diagnostics) {}
+  void logMessage(kj::LogSeverity severity, const char* file, int line, int depth, kj::String&& text) override {
+    diagnostics.push(severity, file, line, depth, text);
   }
+private:
+  ForwardingDiagnostics& diagnostics;
 };
 
 struct ListenerAddress {
@@ -2229,7 +2270,7 @@ public:
         std::move(listeners), kj::mv(channel), std::move(peerInit), {}, kj::mv(exit.fulfiller), kj::mv(drained.fulfiller)});
     auto ready = handoff->started.get_future();
     thread = std::thread([this, handoff = std::move(handoff), bindingAddress = std::move(bindingAddress), id, keepalive, preparesNative, loopCount, traceOwnerForTest, &draining, &routing, sockets = std::move(sockets), memory = std::move(memory), mailbox = std::move(mailbox)] {
-      ForwardingLogCallback logCallback;
+      ForwardingLogCallback logCallback(diagnostics);
       bool startedServing = false;
       try {
         const auto name = kj::str("cow-ingress-", id);
@@ -2346,8 +2387,10 @@ public:
   ~Loop() {
     commands.stop->fulfill();
     thread.join();
+    diagnostics.flush();
   }
 
+  ForwardingDiagnostics diagnostics;
   std::atomic<uint64_t> refusals{0};
   std::atomic<uint64_t> peerIngressRefusals{0};
   std::atomic<uint64_t> peerBindingRefusals{0};
@@ -2428,11 +2471,12 @@ uint64_t ForwardingLoops::peerMessagesReceived() const {
   return total;
 }
 
-void ForwardingLoops::collectRefusals() {
+void ForwardingLoops::collectReports() {
   uint64_t count = 0;
   uint64_t peerIngress = 0;
   uint64_t peerBinding = 0;
   for (auto& loop : loops) {
+    loop->diagnostics.flush();
     count += loop->refusals.exchange(0, std::memory_order_relaxed);
     peerIngress += loop->peerIngressRefusals.exchange(0, std::memory_order_relaxed);
     peerBinding += loop->peerBindingRefusals.exchange(0, std::memory_order_relaxed);
@@ -2443,17 +2487,17 @@ void ForwardingLoops::collectRefusals() {
   }
 }
 
-kj::Promise<void> ForwardingLoops::observeRefusals(kj::Timer& timer) {
+kj::Promise<void> ForwardingLoops::observeReports(kj::Timer& timer) {
   for (;;) {
     co_await timer.afterDelay(100 * kj::MILLISECONDS);
-    collectRefusals();
+    collectReports();
   }
 }
 
 kj::Promise<void> ForwardingLoops::run(kj::Timer& timer) {
   auto exits = kj::heapArrayBuilder<kj::Promise<void>>(loops.size());
   for (auto& loop : loops) exits.add(kj::mv(loop->exited));
-  return kj::joinPromisesFailFast(exits.finish()).exclusiveJoin(observeRefusals(timer));
+  return kj::joinPromisesFailFast(exits.finish()).exclusiveJoin(observeReports(timer));
 }
 
 void ForwardingLoops::beginDrain() { draining.store(true, std::memory_order_release); }
@@ -2468,7 +2512,7 @@ kj::Promise<void> ForwardingLoops::drain() {
     loop->drain();
     done.add(kj::mv(loop->drainedConnection));
   }
-  return kj::joinPromisesFailFast(done.finish()).then([this] { collectRefusals(); });
+  return kj::joinPromisesFailFast(done.finish()).then([this] { collectReports(); });
 }
 
 }  // namespace coworkerd

@@ -102,8 +102,8 @@ public:
 
 private:
   class Loop;
-  void collectRefusals();
-  kj::Promise<void> observeRefusals(kj::Timer& timer);
+  void collectReports();
+  kj::Promise<void> observeReports(kj::Timer& timer);
   SelectedIngressOwner& gateway;
   std::shared_ptr<SelectedIngressMailbox> mailbox;
   capnp::TwoPartyServer owner;

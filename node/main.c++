@@ -141,7 +141,6 @@ using coworkerd::jsonEscape;
 using coworkerd::launcherSha256;
 using coworkerd::monotonicTimeMs;
 using coworkerd::readFile;
-using coworkerd::redactSecrets;
 using coworkerd::runLogClock;
 using coworkerd::rpcFailureCode;
 using coworkerd::safeName;
@@ -160,9 +159,8 @@ public:
     // Match KJ's original stderr format, through the complete-line sink. An exception KJ logs may
     // carry what a Worker threw: secret values hidden, and one line (no forged line from a
     // newline in a Worker's message). Unlike a reason it keeps its length and paths: a diagnostic.
-    auto message = redactSecrets(kj::str(kj::repeat('_', depth), file, ":", line, ": ", severity, ": ", text).cStr());
-    for (auto& c : message) if (static_cast<unsigned char>(c) < 0x20 && c != '\t') c = ' ';
-    std::cerr << message << '\n';
+    auto message = kj::str(kj::repeat('_', depth), file, ":", line, ": ", severity, ": ", text);
+    std::cerr << coworkerd::cleanLogDiagnostic(std::string(message.begin(), message.size())) << '\n';
   }
 };
 
