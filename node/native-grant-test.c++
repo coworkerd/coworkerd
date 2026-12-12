@@ -610,7 +610,8 @@ void durableSqlGrant(unsigned mode) {
     ChildState child; child.durable = true; child.holdOpen = true; child.failOpen = mode == 2;
     auto serving = serve(*listener, child, 2).eagerlyEvaluate(nullptr);
     {
-      const std::string descriptor = R"({"invocationId":"grant-test","durableTestRoute":{"namespaceId":"ns","objectId":"object","dataEpoch":1,"shardEpoch":1,"openId":1,"definition":"hash"}})";
+      const std::string descriptor = R"({"invocationId":"grant-test","durableTestRoute":{"namespaceId":"ns","objectId":"object","dataEpoch":1,"shardEpoch":1,"openId":1,"definition":"hash"},"lease":{"expiresAtMonotonicMs":)" +
+          std::to_string(monotonicTimeMs() + 30000) + "}}";
       ExecutionGrant grant("grant-test", 7, 80, "ordinary", 9, "hash", descriptor, true);
       grant.reportRequestLease = false; grant.destination = destination; grant.nodeIncarnation = epoch;
       grant.nativeStart = reports.reserve(7, 80, 9);
@@ -684,6 +685,68 @@ void durableSqlGrant(unsigned mode) {
   }
   KJ_REQUIRE(reports.size() == 0 && memory->snapshot() == NativeExecutionByteBudget::Totals{} &&
       sockets->snapshot().owned(InvocationSocket::NATIVE) == 0);
+}
+
+void durableRegistrationDeadline() {
+  auto io = kj::setupAsyncIo();
+  auto& timer = io.provider->getTimer();
+  auto memory = std::make_shared<NativeExecutionByteBudget>(64ull << 20);
+  auto sockets = std::make_shared<InvocationSocketBudget>(64);
+  auto parent = std::make_shared<DurableParentControl>();
+  auto epoch = std::make_shared<ExecutionIncarnationPublication>();
+  epoch->publish("epoch");
+  auto listener = io.provider->getNetwork().parseAddress("127.0.0.1", 0).wait(io.waitScope)->listen();
+  auto destination = std::make_shared<ExecutionDestination>("ordinary", 9,
+      "127.0.0.1:" + std::to_string(listener->getPort()), parent);
+  Errors errors;
+  kj::TaskSet deletes(errors);
+  NativeExecutionOwner owner(io.provider->getNetwork(), timer, deletes, 2, sockets, memory);
+  auto transport = owner.get(destination, epoch).wait(io.waitScope);
+  NativeStartReports reports(memory);
+  ExecutionBudgetReturns budgets(memory);
+  auto open = [&](uint64_t sequence, double deadline) {
+    auto start = reports.reserve(sequence, sequence, 9);
+    KJ_REQUIRE(start.has_value());
+    const auto id = start->identity();
+    const auto descriptor = R"({"invocationId":"grant-test","durableTestRoute":{"namespaceId":"ns","objectId":"object","dataEpoch":1,"shardEpoch":1,"openId":1,"definition":"hash"},"lease":{"expiresAtMonotonicMs":)" +
+        std::to_string(deadline) + "}}";
+    ExecutionGrant grant("grant-test", sequence, sequence, "ordinary", 9, "hash", descriptor, false);
+    grant.destination = destination;
+    grant.nodeIncarnation = epoch;
+    grant.nativeStart = std::move(start);
+    grant.clientState = ExecutionClientState::reserve(memory, id);
+    grant.budgetReturn = budgets.reserve("grant-test", sequence, sequence, 9);
+    KJ_REQUIRE(grant.budgetReturn.has_value());
+    return transport->openGranted(std::move(grant), {}, std::make_shared<RequestLease>(timer));
+  };
+  auto bytes = [&](NativeExecutionBytes resource) { return memory->snapshot()[static_cast<size_t>(resource)]; };
+
+  ChildState held, fresh;
+  held.durable = true;
+  held.holdRegistration = true;
+  fresh.durable = true;
+  auto firstSocket = serve(*listener, held, 2).eagerlyEvaluate(nullptr);
+  auto shortCall = open(7, monotonicTimeMs() + 2000);
+  const auto joinBy = timer.now() + kj::SECONDS;
+  while (held.registrationGate.get() == nullptr && timer.now() < joinBy)
+    timer.afterDelay(kj::MILLISECONDS).wait(io.waitScope);
+  KJ_REQUIRE(held.registrationGate.get() != nullptr);
+  const auto waiting = bytes(NativeExecutionBytes::WAITER);
+  const auto registration = bytes(NativeExecutionBytes::REGISTRATION);
+  auto secondSocket = serve(*listener, fresh, 2).eagerlyEvaluate(nullptr);
+  auto longCall = open(8, monotonicTimeMs() + 10000);
+  while (bytes(NativeExecutionBytes::WAITER) == waiting && timer.now() < joinBy)
+    timer.afterDelay(kj::MILLISECONDS).wait(io.waitScope);
+  KJ_REQUIRE(bytes(NativeExecutionBytes::WAITER) > waiting &&
+      bytes(NativeExecutionBytes::REGISTRATION) == registration && fresh.registrations == 0,
+      "the longer call first joins the pending registration");
+
+  KJ_REQUIRE(timer.timeoutAfter(3 * kj::SECONDS, kj::mv(shortCall.preExecutionRefusal)).wait(io.waitScope) ==
+      PreExecutionRefusal::LEASE_EXPIRED);
+  timer.timeoutAfter(3 * kj::SECONDS, kj::mv(longCall.ready)).wait(io.waitScope);
+  KJ_REQUIRE(held.opens == 0 && fresh.registrations == 1 && fresh.opens == 1,
+      "only the live caller submits after the expired preface is replaced");
+  KJ_REQUIRE(bytes(NativeExecutionBytes::WAITER) == 0 && bytes(NativeExecutionBytes::REGISTRATION) == 0);
 }
 
 void bindingDrainDuringOpen() {
@@ -932,6 +995,7 @@ void bindingForwardMemoryRefusal() {
 int main(int argc, char** argv) {
   if (argc == 2 && kj::StringPtr(argv[1]) == "binding-memory") { bindingForwardMemoryRefusal(); return 0; }
   if (argc == 2 && kj::StringPtr(argv[1]) == "binding-drain") { bindingDrainDuringOpen(); return 0; }
+  if (argc == 2 && kj::StringPtr(argv[1]) == "durable-registration-deadline") { durableRegistrationDeadline(); return 0; }
   if (argc == 2 && kj::StringPtr(argv[1]) == "durable-sql") {
     durableSqlGrant(0); durableSqlGrant(1); durableSqlGrant(2); durableSqlGrant(3); durableSqlGrant(4); durableSqlGrant(5); return 0;
   }

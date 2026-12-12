@@ -3096,6 +3096,76 @@ async function threadedSqlDeadline(cluster) {
   });
 }
 
+async function threadedSqlColdRegistration(cluster) {
+  const [owner, peer] = cluster.nodes;
+  await waitForDurableMembership(cluster, [owner]);
+  const tenant = await cluster.tenant('sql-cold-registration');
+  const { databases } = await createDatabaseHomes(cluster, tenant, new Map([[owner, 1]]), { candidates: [owner] });
+  const [db] = databases.get(owner);
+  const path = `/__coworkerd/databases/${tenant.name}/${db.name}/query`;
+  const query = (node, sql) => request(cluster.urls[node], path, {
+    method: 'POST', token: cluster.management, body: { sql }, timeout: 35000,
+  });
+  const read = 'SELECT 17 AS value';
+  // All setup reaches the owning node via CONTROL. The peer call will need
+  // a different native session on the owner's accepting loop.
+  await eventually('the database has opened on CONTROL', async () => {
+    assert.deepEqual(json(await query(owner, read), 200).results, [{ value: 17 }]);
+  });
+  const sqlOpens = state => state.executions.filter(row =>
+    row.target.startsWith(`${tenant.name}/__databases@`)).flatMap(row =>
+    (row.openAttempts ?? []).filter(open => open.outcome === 'prepared').map(open => ({
+      ...open, invocationId: row.invocationId,
+    })));
+  const baseline = new Set(sqlOpens(await cluster.state(owner)).map(open => open.invocationId));
+  const currentOpens = state => sqlOpens(state).filter(open => !baseline.has(open.invocationId));
+  const longQuery = 'WITH RECURSIVE r(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM r WHERE n < 1000000000)' +
+    ' SELECT sum(n) FROM r';
+  const blocker = fetch(cluster.urls[owner] + path, {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${cluster.management}`,
+      'content-type': 'application/json',
+      'x-coworkerd-sql-remaining-ms': '15000',
+    },
+    body: JSON.stringify({ sql: longQuery }),
+    signal: AbortSignal.timeout(20000),
+  }).then(async response => ({ status: response.status, text: await response.text() }));
+  void blocker.catch(() => {});
+  const blockingOpen = await eventually('the synchronous SQL statement is running on CONTROL', async () => {
+    const state = await cluster.state(owner);
+    const durable = state.processes.entries.find(entry => entry.processClass === 'durable');
+    assert.equal(durable.lifecycle.durableAdmission.running, 1);
+    const [open] = currentOpens(state);
+    assert.equal(open?.nodeOwner, 0);
+    assert.equal(state.processes.nativeExecutionMemory.registrationBytes, 0);
+    return open;
+  });
+
+  const started = performance.now();
+  const cold = query(peer, read).then(response => ({ response, elapsed: performance.now() - started }));
+  void cold.catch(() => {});
+  await eventually('the accepting loop has a cold registration and has not submitted a read', async () => {
+    const state = await cluster.state(owner);
+    assert.ok(state.processes.nativeExecutionMemory.registrationBytes > 0);
+    assert.deepEqual(currentOpens(state), [blockingOpen]);
+  }, { timeout: 5000 });
+
+  const [blocked, { response, elapsed }] = await Promise.all([blocker, cold]);
+  const limit = json(blocked, 503, 'the synchronous statement reaches the SQL wall limit');
+  assert.equal(limit.code, 'SQL_LIMIT_EXCEEDED');
+  assert.deepEqual(json(response, 200, 'the read waits for its cold native session').results, [{ value: 17 }]);
+  assert.ok(elapsed >= 6000, `cold read only waited ${elapsed.toFixed(1)} ms`);
+  await eventually('the two SQL statements used distinct sessions on the same home', async () => {
+    const [reader] = currentOpens(await cluster.state(owner))
+      .filter(open => open.invocationId !== blockingOpen.invocationId);
+    assert.equal(reader?.nodeOwner, 1);
+    assert.equal(reader.owner, blockingOpen.owner);
+    assert.equal(reader.ownerIncarnation, blockingOpen.ownerIncarnation);
+    assert.notEqual(reader.session, blockingOpen.session);
+  });
+}
+
 async function interruptSqlWriter(cluster, {owner, tenant, db, write, read, sql, activity, shared = false}) {
   const openSamples = async () => (await cluster.state(owner)).durableLog.threadedHomeIo.openSamples;
   const trace = () => cluster.compose(['logs', '--no-color', owner]);
@@ -6554,6 +6624,12 @@ export const durableGatedCases = {
   'threaded-sql-deadline': {
     test: threadedSqlDeadline, nodes: ['node-1'],
     nodeEnvironment: () => ({ COWORKERD_NATIVE_SHARED_TRACE_FOR_TEST: '1' }),
+  },
+  'threaded-sql-cold-registration': {
+    test: threadedSqlColdRegistration, nodes: ['node-1'], holdPeerAcks: false,
+    configureNode: node => ({ durableObjects: { processes: node === 'node-1' ? 1 : 0, peers: 0 } }),
+    nodeComposeResources: { cpus: 2 },
+    nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: '1' }),
   },
   'threaded-shared-sql-cancel': {
     test: threadedSharedSqlCancel, nodes: ['node-1'], holdPeerAcks: false,
