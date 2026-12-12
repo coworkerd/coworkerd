@@ -11929,7 +11929,7 @@ private:
               input->relay->commitIngress(*this, identity.handshakeMs, kj::mv(output), kj::mv(reservation));
               committed = input;
               phaseTiming("websocket-accepting-handoff", startedAt, slot->process);
-              slot->process->setWebSocketUpgraded(false);
+              slot->process->retireWebSocketBridge();
               registry.recordHandoffDisposition(life ? "local-committed" : "forwarded-committed");
               registry.recordHandoffDisposition(life ? "local-committed-after-101" : "forwarded-committed-after-101");
               co_return;
