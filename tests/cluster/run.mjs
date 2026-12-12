@@ -293,7 +293,7 @@ function defaultSuites() {
       configureNode: () => ({ ingressPlacement: false, loadCheck: false, quarantineProcesses: 0,
         placement: { subcalls: 'local' }, processPool: { count: 1 }, durableObjects: { processes: 0 } }),
       nodeComposeResources: { cpus: 2 },
-      nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: '2',
+      nodeEnvironment: () => ({ ...affinityEnvironment(2),
         COWORKERD_TEST_CONTROL_GATE: '/tmp/control-gate' }),
     } },
     { selected: [['websocket-control-stall-baseline', cluster => websocketControlStall(cluster, false)]], options: {

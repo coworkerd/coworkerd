@@ -37,6 +37,7 @@ const cluster = new Cluster(await mkdtemp(join(tmpdir(), 'coworkerd-ws-frame-mem
   nodeComposeResources: { cpus: 2, mem_limit: memoryLimitBytes, memswap_limit: memoryLimitBytes },
   nodeEnvironment: forwardingLoops === undefined ? undefined : () => ({
     COWORKERD_FORWARDING_LOOPS_FOR_TEST: forwardingLoops,
+    ...(forwardingLoops !== '0' && { COWORKERD_FORWARDING_HEADER_FOR_TEST: '1' }),
   }),
   configureNode: () => ({
     processPool: { count: 1, inFlightLimit: 32 }, quarantineProcesses: 0,
