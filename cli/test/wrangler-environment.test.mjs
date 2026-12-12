@@ -310,3 +310,50 @@ record("wrangler-session");`);
     assert.equal(existsSync(callerFile), false);
   });
 });
+
+test('a staged build with Node.js polyfills keeps adapter paths relative without leaking the install path', async () => {
+  const adapterRoot = fileURLToPath(new URL('..', import.meta.url));
+  await isolated({}, async directory => {
+    const root = await project(directory, 'project', {
+      source: 'import os from "node:os";\nexport default { fetch: () => new Response(os.platform()) };\n',
+    });
+    await writeFile(join(root, 'wrangler.toml'),
+      'name = "test-worker"\nmain = "index.js"\ncompatibility_date = "2024-09-23"\ncompatibility_flags = ["nodejs_compat"]\n');
+    const out = join(directory, 'out');
+    const { record } = await adapt({ config: join(root, 'wrangler.toml'), output: out });
+    assert.equal(record.wranglerSource, 'adapter');
+    const bundled = await readFile(join(out, 'test-worker', 'v1', 'index.js'), 'utf8');
+    assert.match(bundled, /\.\.\/adapter\/node_modules\/unenv\//);
+    assert.equal(bundled.includes(adapterRoot), false);
+  });
+});
+
+test('terminating the adapter with SIGTERM stops its Wrangler process and preserves SIGTERM exit status', async () => {
+  await isolated({}, async directory => {
+    const root = await project(directory, 'project');
+    const pidFile = join(directory, 'wrangler.pid');
+    await standIn(root, `writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
+setInterval(() => {}, 60_000);`);
+    const child = spawn(process.execPath, [fileURLToPath(new URL('../adapter.mjs', import.meta.url)), join(root, 'wrangler.toml'),
+      join(directory, 'out')], { stdio: ['ignore', 'pipe', 'pipe'] });
+    const closed = new Promise(done => child.on('close', (code, signal) => done({ code, signal })));
+    let wranglerPid;
+    try {
+      await exists(pidFile);
+      wranglerPid = Number(await readFile(pidFile, 'utf8'));
+      child.kill('SIGTERM');
+      const result = await Promise.race([closed, delay(10_000, 'timed out', { ref: false })]);
+      assert.deepEqual(result, { code: null, signal: 'SIGTERM' });
+      let alive = true;
+      for (let i = 0; i < 40; i++) {
+        try { process.kill(wranglerPid, 0); } catch (error) { if (error.code === 'ESRCH') { alive = false; break; } }
+        await delay(50);
+      }
+      assert.equal(alive, false, `Wrangler process ${wranglerPid} remained alive after adapter received SIGTERM`);
+    } finally {
+      child.kill('SIGKILL');
+      try { if (wranglerPid) process.kill(wranglerPid, 'SIGKILL'); } catch {}
+      await closed;
+    }
+  });
+});

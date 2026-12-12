@@ -7,6 +7,13 @@
   indexes and bytes. A drain counts local asset responses and cuts them at its
   ingress deadline. [#461](https://github.com/coworkerd/coworkerd/issues/461)
 
+- `cowctl deploy` no longer copies the adapter's dependencies when staging a
+  Wrangler build on filesystems without file clones (such as Linux ext4); it
+  hard-links them instead and falls back to copying where hard links are
+  unavailable, while macOS keeps APFS clones. Sending `SIGTERM` or `SIGINT` to
+  a running deploy now also stops its Wrangler process and keeps the signal as
+  the exit status. [#476](https://github.com/coworkerd/coworkerd/issues/476)
+
 - The `ingress` count in node state and drain records now includes requests waiting for
   the control loop. Forwarding loops log the cleaned text of errors on one line.
   Management requests receive HTTP 503 when the node's shared 1 MiB allowance for
@@ -28,10 +35,12 @@
   lines and at the state endpoint. With `COWORKERD_EVENT_LOOP_TRACE` the log writes a second file, `<path>.durable-log`.
   Part of [#436](https://github.com/coworkerd/coworkerd/issues/436).
 
-- Opt-in forwarding loops now own eligible ordinary HTTP execution connections and
-  upload/response streams. Admission and placement decisions remain on CONTROL;
-  WebSocket upgrades and other compatibility paths keep their existing owner.
-  The default loop setting is unchanged. Part of [#95](https://github.com/coworkerd/coworkerd/issues/95).
+- Forwarding loops now own eligible ordinary HTTP execution connections and
+  upload and response streams. Admission and placement decisions remain on
+  CONTROL, as do WebSocket upgrades and other compatibility paths. The node
+  starts one forwarding loop per available logical CPU, up to 16, accounting for
+  Linux cgroup v2 quotas. Set `COWORKERD_FORWARDING_LOOPS_FOR_TEST=0` to use
+  CONTROL ingress. Part of [#439](https://github.com/coworkerd/coworkerd/issues/439).
 
 - Remote Service Binding HTTP and JS RPC, Durable Object and D1 calls use forwarding
   loop sessions for transport. CONTROL still owns placement, admission and completion.
