@@ -268,6 +268,14 @@ function defaultSuites() {
           COWORKERD_TEST_CONTROL_GATE: '/tmp/control-gate' }),
       },
     })),
+    { selected: [['accepting-binding-upgrade-control-stall', cluster => acceptingControlStall(cluster, 2, true)]], options: {
+      singleNode: true, platformFixture: () => [],
+      configureNode: () => ({ ingressPlacement: false, loadCheck: false, quarantineProcesses: 0,
+        placement: { subcalls: 'local' }, processPool: { count: 1 }, durableObjects: { processes: 0 } }),
+      nodeComposeResources: { cpus: 2 },
+      nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: '2',
+        COWORKERD_TEST_CONTROL_GATE: '/tmp/control-gate' }),
+    } },
     { selected: [['websocket-control-stall-baseline', cluster => websocketControlStall(cluster, false)]], options: {
       singleNode: true, platformFixture: () => [],
       configureNode: () => ({ ingressPlacement: true, loadCheck: false, quarantineProcesses: 0,

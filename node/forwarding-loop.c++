@@ -1362,7 +1362,8 @@ public:
           method, kj::str("http://", selected->host.c_str(), url), headers.clone(), body, response, policy->hooks());
     }
     auto http = opened.dispatcher.getHttpServiceRequest().send();
-    if (selected->binding && method == kj::HttpMethod::GET && headers.isWebSocket()) {
+    const bool bindingUpgrade = selected->binding && method == kj::HttpMethod::GET && headers.isWebSocket();
+    if (bindingUpgrade && opened.httpEvents.durable) {
       KJ_DEFER(releaseRequest());
       // #438 replaces this compatibility round trip with its socket owner.
       // The native event is already open: pass its HTTP capability exactly once.
@@ -1373,10 +1374,24 @@ public:
       opened.sqlClientDisconnected = {};
       co_return co_await compatibility->request(method, url, headers, body, response);
     }
+    auto hooks = policy->hooks();
+    if (bindingUpgrade) {
+      hooks.webSocket = [this, &response, outcome = opened.httpEvents.outcome,
+                            finish = opened.httpEvents.requestFinished](
+                            kj::HttpHeaders headers, kj::Own<kj::WebSocket> worker) -> kj::Promise<void> {
+        auto caller = response.acceptWebSocket(headers);
+        OrdinaryWebSocketTransport relay(timer, *caller, *worker, false, false,
+            {.propagateAbruptClose = true, .receiveBudget = memory, .budgetWorkerReceive = true});
+        if (outcome) outcome(101, "");
+        if (finish) finish();
+        co_await relay.run();
+      };
+    } else {
+      hooks = acceptingIngressHooks(*policy, opened, selected->socketReports, headers, response, timer, background,
+          memory, socketReports);
+    }
     auto service = policy->wrapNative(factory.capnpToKj(http.getHttp()).attach(kj::mv(http)), opened, lease)
         .attach(std::move(bindingMetadata));
-    auto hooks = acceptingIngressHooks(*policy, opened, selected->socketReports, headers, response, timer, background,
-        memory, socketReports);
     co_return co_await relayExecutionHttp(background, kj::mv(service), std::move(opened), lease, timer,
         method, selected->binding ? kj::str(url) : kj::str("http://", selected->host.c_str(), url),
         headers.clone(), body, response, std::move(hooks));
