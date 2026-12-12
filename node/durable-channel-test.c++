@@ -12,6 +12,7 @@
 #include "durable-transaction.h"
 #include "durable-shards.h"
 #include "parked-websocket.h"
+#include "managed-websocket-upload.h"
 #include "websocket-handoff-progress.h"
 #include "recovery-history.h"
 
@@ -575,6 +576,31 @@ struct DurableLogChannelTest {
     newOwner.join();
   }
 
+  static void webSocketUploadMetadata() {
+    using Kind = ManagedWebSocketFrame::Kind;
+    DurableSocketFrameBudget budget(6);
+    auto payload = kj::heapArray<kj::byte>(3);
+    payload[0] = 0;
+    payload[1] = 0xff;
+    payload[2] = 1;
+    auto* original = payload.begin();
+    auto upload = kj::heap<ManagedWebSocketUpload>(budget.tryReserve(3), kj::mv(payload), true, false);
+    const auto binary = upload->metadata();
+    KJ_REQUIRE(binary.kind == Kind::BINARY && binary.bytes == 3 && upload->body().begin() == original);
+    KJ_REQUIRE(upload->body().size() == binary.bytes && budget.usedBytes() == 6);
+    upload = nullptr;
+    KJ_REQUIRE(budget.usedBytes() == 0 && binary.bytes == 3, "metadata must not hold the upload credit");
+
+    ManagedWebSocketUpload closed(budget.tryReserve(0), kj::WebSocket::Close{1000, kj::str("end")}, true, false);
+    const auto close = closed.metadata();
+    KJ_REQUIRE(close.kind == Kind::CLOSE && close.closeCode == 1000 && close.wasClean && close.bytes == 3);
+    KJ_REQUIRE(std::string_view(closed.body().asChars().begin(), closed.body().size()) == "end");
+    ManagedWebSocketUpload failed(budget.tryReserve(0), kj::WebSocket::Close{1006, kj::str("lost")}, false, true);
+    const auto error = failed.metadata();
+    KJ_REQUIRE(error.kind == Kind::ERROR && !error.wasClean && error.closeCode == 0 && error.bytes == 0);
+    KJ_REQUIRE(failed.body().size() == 0, "transport errors must not upload the synthetic close reason");
+  }
+
   static void webSocketUploadBudget() {
     auto io = kj::setupAsyncIo();
     DurableSocketFrameBudget budget(8);
@@ -628,9 +654,11 @@ struct DurableLogChannelTest {
           kj::mv(allowResponse.promise), *headers, scenario));
       auto credit = budget.tryReserve(4);
       KJ_REQUIRE(credit.has_value());
-      auto message = kj::heap<kj::String>(kj::str("hold"));
-      auto bytes = message->asBytes();
-      auto service = factory.capnpToKj(kj::mv(home), message.attach(std::move(*credit)));
+      auto message = kj::heap<ManagedWebSocketUpload>(std::move(credit), kj::str("hold"), true, false);
+      const auto frame = message->metadata();
+      auto bytes = message->body();
+      KJ_REQUIRE(frame.kind == ManagedWebSocketFrame::Kind::TEXT && frame.bytes == bytes.size());
+      auto service = factory.capnpToKj(kj::mv(home), kj::mv(message));
       auto pipe = kj::newOneWayPipe(bytes.size());
       auto upload = pipe.out->write(bytes)
           .then([out = kj::mv(pipe.out)]() mutable { out = nullptr; }).eagerlyEvaluate(nullptr);
@@ -8225,6 +8253,7 @@ int main(int argc, char* argv[]) {
   else if (mode == "websocket-handoff-progress") coworkerd::DurableLogChannelTest::webSocketHandoffProgress();
   else if (mode == "websocket-handoff-position") coworkerd::DurableLogChannelTest::webSocketHandoffPosition();
   else if (mode == "websocket-frame-budget") coworkerd::DurableLogChannelTest::webSocketFrameBudget();
+  else if (mode == "websocket-upload-metadata") coworkerd::DurableLogChannelTest::webSocketUploadMetadata();
   else if (mode == "websocket-upload-budget") coworkerd::DurableLogChannelTest::webSocketUploadBudget();
   else if (mode == "threaded-alarms") coworkerd::DurableLogChannelTest::threadedAlarms();
   else if (mode == "alarm-hooks") coworkerd::DurableLogChannelTest::alarmHooks();

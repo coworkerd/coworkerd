@@ -347,6 +347,7 @@ add_test(NAME durable-parked-websocket COMMAND coworkerd-durable-channel-test pa
 add_test(NAME durable-websocket-handoff-progress COMMAND coworkerd-durable-channel-test websocket-handoff-progress)
 add_test(NAME durable-websocket-handoff-position COMMAND coworkerd-durable-channel-test websocket-handoff-position)
 add_test(NAME durable-websocket-frame-budget COMMAND coworkerd-durable-channel-test websocket-frame-budget)
+add_test(NAME durable-websocket-upload-metadata COMMAND coworkerd-durable-channel-test websocket-upload-metadata)
 add_test(NAME durable-websocket-upload-budget COMMAND coworkerd-durable-channel-test websocket-upload-budget)
 add_test(NAME durable-threaded-alarms COMMAND coworkerd-durable-channel-test threaded-alarms)
 add_test(NAME durable-alarm-hooks COMMAND coworkerd-durable-channel-test alarm-hooks)

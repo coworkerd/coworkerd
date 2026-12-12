@@ -40,6 +40,7 @@
 #include "durable-shards.h"
 #include "durable-root-guard.h"
 #include "parked-websocket.h"
+#include "managed-websocket-upload.h"
 #include "platform-definition.h"
 #include "object-state.h"
 #include "deployment.h"
@@ -465,10 +466,7 @@ struct DurableTarget {
     uint64_t frame;
     uint32_t facet;
     std::optional<uint64_t> autoResponseTime;
-    const char* kind = nullptr;
-    size_t bytes = 0;
-    uint16_t closeCode = 0;
-    bool wasClean = false;
+    coworkerd::ManagedWebSocketFrame metadata;
   };
   std::optional<SocketEvent> socket;
   std::optional<coworkerd::PlatformClassRef> platformClass;
@@ -479,20 +477,14 @@ struct DurableTarget {
 
 struct DurableSocketEvent {
   coworkerd::DurableLog::ObjectIdentity object;
-  std::string socketId;
-  uint64_t frame;
-  std::optional<coworkerd::DurableSocketFrameBudget::Reservation> credit;
-  kj::WebSocket::Message message;
-  std::optional<uint64_t> autoResponseTime;
-  bool wasClean = true;
-  bool transportError = false;
-  uint32_t facet = 0;
+  DurableTarget::SocketEvent socket;
 };
 struct DurableSocketResult {
   bool delivered = false;
   std::string terminalCode;
 };
-using DurableSocketDispatch = std::function<kj::Promise<DurableSocketResult>(DurableSocketEvent)>;
+using DurableSocketDispatch = std::function<kj::Promise<DurableSocketResult>(
+    DurableSocketEvent, kj::Own<coworkerd::ManagedWebSocketUpload>)>;
 bool socketLimitCode(std::string_view code) {
   return code == "CPU_LIMIT_EXCEEDED" || code == "MEMORY_LIMIT_EXCEEDED" || code == "PROCESS_MEMORY_PRESSURE";
 }
@@ -4441,7 +4433,7 @@ private:
                 << "\",\"invocationId\":\"" << jsonEscape(invocationId) << "\",\"generation\":\"" << process.generation
                 << "\",\"dataEpoch\":\"" << durable->dataEpoch << "\",\"shardEpoch\":\"" << durable->shardEpoch
                 << "\",\"openId\":\"1\",\"uniqueKey\":\"" << storage.uniqueKey << "\",\"storageId\":\"" << storage.storageId
-                << "\",\"queuedBytes\":\"" << encoded.size() + (durable->socket ? durable->socket->bytes : 0)
+                << "\",\"queuedBytes\":\"" << encoded.size() + (durable->socket ? durable->socket->metadata.bytes : 0)
                 << "\",\"expiresMonotonicNs\":\""
                 << uint64_t(expiresAtMonotonicMs * 1000000) << "\"}}";
           encoded.pop_back();
@@ -4464,13 +4456,13 @@ private:
             encoded += ",\"durableSocket\":{\"id\":\"" + jsonEscape(socket->id) +
                 "\",\"frame\":\"" + std::to_string(socket->frame) +
                 "\",\"facet\":\"" + std::to_string(socket->facet) +
-                "\",\"kind\":\"" + socket->kind + "\",\"bytes\":\"" + std::to_string(socket->bytes) + "\"";
+                "\",\"kind\":\"" + socket->metadata.kindName() + "\",\"bytes\":\"" + std::to_string(socket->metadata.bytes) + "\"";
             if (socket->autoResponseTime) {
               encoded += ",\"autoResponseUnixMs\":\"" + std::to_string(*socket->autoResponseTime) + "\"";
             }
-            if (std::string_view(socket->kind) == "close") {
-              encoded += ",\"code\":\"" + std::to_string(socket->closeCode) +
-                  "\",\"wasClean\":" + (socket->wasClean ? "true" : "false");
+            if (socket->metadata.kind == coworkerd::ManagedWebSocketFrame::Kind::CLOSE) {
+              encoded += ",\"code\":\"" + std::to_string(socket->metadata.closeCode) +
+                  "\",\"wasClean\":" + (socket->metadata.wasClean ? "true" : "false");
             }
             encoded += '}';
           }
@@ -5520,10 +5512,11 @@ private:
         closeReason.assign(reason.begin(), reason.size());
       }
       if (!closingFrame) ++toWorker;
-      const auto result = co_await dispatchManaged({durableObject, identity.invocationId, action.position,
-          std::move(credit), kj::mv(message), managed->autoResponseTime(),
-          !disconnected && syntheticClose == SyntheticClose::NONE,
-          transportError, managedFacet});
+      auto upload = kj::heap<coworkerd::ManagedWebSocketUpload>(std::move(credit), kj::mv(message),
+          !disconnected && syntheticClose == SyntheticClose::NONE, transportError);
+      DurableSocketEvent event{durableObject, {identity.invocationId, action.position, managedFacet,
+          managed->autoResponseTime(), upload->metadata()}};
+      const auto result = co_await dispatchManaged(std::move(event), kj::mv(upload));
       managed->complete(managedOwner, action.position);
       notifyHandoffProgress();
       if (syntheticClose != SyntheticClose::NONE) co_return;
@@ -6046,7 +6039,7 @@ private:
     const auto invocation = process->invocationId;
     WebSocketRelay::Hooks hooks;
     const auto leaseGeneration = slot->leaseGeneration;
-    // Managed frames use deliverDurableSocket(), which opens a fresh object
+    // Managed frames use prepareDurableSocket(), which opens a fresh object
     // log event on dispatch even after the upgrade's ordinary lease retires.
     if (!nodeTransport) hooks.message = [&server, invocation, leaseGeneration](coworkerd::WebSocketFrameObservation frame) {
       server.receiveSocketMessage(invocation, leaseGeneration, frame);
@@ -9764,10 +9757,12 @@ kj::Promise<coworkerd::AlarmResult> fireDurableAlarm(DurableDispatch& durable, S
       reason.empty() ? "the object answered " + std::to_string(answer.status) : reason};
 }
 
-kj::Promise<DurableSocketResult> deliverDurableSocket(DurableDispatch& durable, ServerCore& server,
-    capnp::HttpOverCapnpFactory& factory, const kj::HttpHeaderTable& headers, DurableSocketEvent event) {
+// Admission needs the object, delivery position and frame metadata only. In
+// particular it cannot retain the decoder buffer or release its byte credit.
+kj::Promise<std::optional<BindingDispatch::Dispatched>> prepareDurableSocket(
+    DurableDispatch& durable, ServerCore& server, DurableSocketEvent event) {
   auto owner = server.namespaceOwner(event.object.namespaceId);
-  if (!owner || !owner->active() || owner->isDatabase()) co_return DurableSocketResult{};
+  if (!owner || !owner->active() || owner->isDatabase()) co_return std::nullopt;
   DurableDispatch::Request request;
   request.workerId = owner->workerId;
   request.target.namespaceId = event.object.namespaceId;
@@ -9776,32 +9771,18 @@ kj::Promise<DurableSocketResult> deliverDurableSocket(DurableDispatch& durable, 
   request.target.tenant = owner->tenant;
   request.target.dataEpoch = event.object.dataEpoch;
   request.target.shardEpoch = event.object.shardEpoch;
-  auto& socket = request.target.socket.emplace(std::move(event.socketId), event.frame, event.facet,
-      event.autoResponseTime);
-  const auto shard = event.object.shard;
-  auto upload = kj::heap<DurableSocketEvent>(kj::mv(event));
-  kj::ArrayPtr<const kj::byte> body;
-  KJ_SWITCH_ONEOF(upload->message) {
-    KJ_CASE_ONEOF(text, kj::String) {
-      socket.kind = "text";
-      body = text.asBytes();
-    }
-    KJ_CASE_ONEOF(binary, kj::Array<kj::byte>) {
-      socket.kind = "binary";
-      body = binary.asPtr();
-    }
-    KJ_CASE_ONEOF(close, kj::WebSocket::Close) {
-      socket.kind = upload->transportError ? "error" : "close";
-      if (!upload->transportError) {
-        socket.closeCode = close.code;
-        socket.wasClean = upload->wasClean;
-        body = close.reason.asBytes();
-      }
-    }
-  }
-  socket.bytes = body.size();
-  auto opened = co_await durable.dispatchLocalEvent(std::move(request), shard);
-  auto result = co_await collectObjectResponse(kj::mv(opened), factory, headers, DURABLE_SOCKET_PATH,
+  request.target.socket = std::move(event.socket);
+  co_return co_await durable.dispatchLocalEvent(std::move(request), event.object.shard);
+}
+
+kj::Promise<DurableSocketResult> deliverDurableSocket(
+    kj::Promise<std::optional<BindingDispatch::Dispatched>> preparation,
+    capnp::HttpOverCapnpFactory& factory, const kj::HttpHeaderTable& headers,
+    kj::Own<coworkerd::ManagedWebSocketUpload> upload) {
+  auto opened = co_await preparation;
+  if (!opened) co_return DurableSocketResult{};
+  const auto body = upload->body();
+  auto result = co_await collectObjectResponse(kj::mv(*opened), factory, headers, DURABLE_SOCKET_PATH,
       body, "application/octet-stream", kj::mv(upload));
   if (result.status == 204) co_return DurableSocketResult{true, {}};
   try {
@@ -14354,8 +14335,10 @@ int run(Launch launch) {
   DurableDispatch durable(server, peerForwarder, shards, logPort, alarmSchedule, httpOverCapnpFactory, *headerTable, timer);
   KJ_DEFER(runtime.dropPendingAdmissions());
   KJ_DEFER(server.webSockets().stopManagedTransports());
-  server.setDurableSocketDispatch([&durable, &server, &httpOverCapnpFactory, &headerTable](DurableSocketEvent event) {
-    return deliverDurableSocket(durable, server, httpOverCapnpFactory, *headerTable, std::move(event));
+  server.setDurableSocketDispatch([&durable, &server, &httpOverCapnpFactory, &headerTable](
+      DurableSocketEvent event, kj::Own<coworkerd::ManagedWebSocketUpload> upload) {
+    return deliverDurableSocket(prepareDurableSocket(durable, server, std::move(event)),
+        httpOverCapnpFactory, *headerTable, kj::mv(upload));
   });
   alarmSchedule.setAlarmTakeoverHook([&shards, &server](std::string ns, uint32_t shard, uint32_t waited) {
     const auto owner = server.namespaceOwner(ns);
