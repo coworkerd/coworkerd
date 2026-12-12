@@ -194,7 +194,8 @@ foreach(case writer peer-transfer handoff-read managed-handoff-read detach relay
 endforeach()
 add_executable(coworkerd-http-relay-test EXCLUDE_FROM_ALL node/http-relay-test.c++)
 target_link_libraries(coworkerd-http-relay-test PRIVATE common)
-foreach(case known unknown duplex-cancel execution-lifecycle)
+foreach(case known unknown duplex-cancel duplex-unknown-length early-response
+    client-upload-disconnect backend-upload-disconnect execution-lifecycle)
   add_test(NAME node-http-relay-${case} COMMAND coworkerd-http-relay-test ${case})
   set_tests_properties(node-http-relay-${case} PROPERTIES TIMEOUT 10)
 endforeach()

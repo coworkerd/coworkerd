@@ -4,6 +4,7 @@ import { once } from 'node:events';
 import { readFile, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
+import { text } from 'node:stream/consumers';
 import { waitForDurableMembership } from './cases.mjs';
 import { eventually, json, request } from './cluster.mjs';
 
@@ -617,7 +618,7 @@ export async function parkedWebSocketHomePeerProof(cluster, forwarded = false, p
     const ordinary = readyOrdinary(exec);
     assert.ok(ordinary?.contextsCompleted > 0);
     assert.ok(ordinary.lifecycle.copyOwners.every(owner => owner.inFlight === 0));
-    // The ordinary context can finish before the home releases its warm-up attempt.
+    // The home can still be releasing its warm-up attempt after the ordinary call completes.
     assert.equal(durable.processes.nativeExecutionMemory.attemptBytes, 0);
     return { open: ordinary.openContexts, completed: ordinary.contextsCompleted,
       homeBytes: durable.processes.nativeExecutionMemory.attemptBytes };
@@ -813,20 +814,17 @@ export async function parkedWebSocketHomePeerProof(cluster, forwarded = false, p
         assert.equal(state.peerAuth.signingKey, keys[1]);
         assert.ok(state.peerAuth.keys.includes(keys[0]), 'the original session can still relay ordinary traffic');
       }, { interval: 20 });
+      // An ordinary fetch can use a forwarding loop's own peer session. Ask for an upgrade
+      // to replace the session carrying the pending handoff. The home declines it with HTTP 200.
       const health = new URL(httpUrl);
-      health.pathname += 'home-health';
-      // Ordinary HTTP Bindings can use a separate forwarding-loop pool. Ask
-      // for an upgrade to exercise the same peer path as the pending handoff.
-      // The health endpoint still returns HTTP 200 without opening a socket.
       health.protocol = 'ws:';
+      health.pathname += 'home-health';
       const probe = new WebSocket(health, { handshakeTimeout: 10000, perMessageDeflate: false });
       probe.on('error', () => {});
       try {
         const [, response] = await once(probe, 'unexpected-response', { signal: connectionSignal(cluster) });
         assert.equal(response.statusCode, 200);
-        const chunks = [];
-        for await (const chunk of response) chunks.push(chunk);
-        assert.equal(Buffer.concat(chunks).toString(), 'home ready');
+        assert.equal(await text(response), 'home ready');
       } finally {
         probe.terminate();
       }

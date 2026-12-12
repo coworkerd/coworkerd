@@ -55,6 +55,7 @@ import { websocketAcceptingCpuLimit, websocketControlStall, websocketPlacedPeerF
 import { remoteObjectControlStall } from './remote-object-control-stall.mjs';
 import { configureLocalHttpRelay, forwardingLoopHttpDrain, localHttpRelay } from './local-http-relay.mjs';
 import { forwardedChildWaitUntil, forwardingLoopWebSocket } from './forwarding-loop.mjs';
+import { remoteCallerLease } from './remote-caller-lease.mjs';
 import { syscallRegression } from './syscall-cases.mjs';
 import { tenantLogDelivery } from './tenant-log-delivery.mjs';
 import { sessionLossOptions, sessionLossOutcomes } from './session-loss-outcomes.mjs';
@@ -259,6 +260,17 @@ function defaultSuites() {
       configureNode: () => ({ ingressPlacement: true, processPool: { count: 1 }, durableObjects: { processes: 0 } }),
       nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: '2' }),
     } },
+    ...[0, 2].flatMap(loops => ['object', 'service'].map(kind => ({
+      selected: [[`remote-caller-lease-${kind}-${loops}`, cluster => remoteCallerLease(cluster, kind, loops)]],
+      options: {
+        objectDrainGate: kind === 'object',
+        nodeComposeResources: { cpus: 2 },
+        configureNode: () => ({ ingressPlacement: false,
+          placement: { subcalls: 'home', homeProbability: 1 },
+          processPool: { count: 1 }, durableObjects: { processes: 1, peers: 0 } }),
+        nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: String(loops) }),
+      },
+    }))),
     ...[0, 2].map(loops => ({
       selected: [[`forwarded-child-wait-until-${loops}`, cluster => forwardedChildWaitUntil(cluster, loops)]],
       options: {
