@@ -60,20 +60,21 @@ private:
 };
 class Backend final: public kj::HttpService {
 public:
-  enum Mode { KNOWN, EMPTY, UNKNOWN, MISSING, EARLY_FAILURE, DUPLEX };
+  enum Mode { KNOWN, EMPTY, UNKNOWN, MISSING, EARLY_FAILURE, EARLY_RESPONSE, DUPLEX };
   Backend(State& state, Mode mode): state(state), mode(mode) {}
   ~Backend() { ++state.backendDestroyed; }
   kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr, const kj::HttpHeaders& headers,
       kj::AsyncInputStream& input, Response& response) override {
     if (mode == MISSING) co_return;
     kj::Maybe<uint64_t> length;
-    if (mode == KNOWN) length = 3;
+    if (mode == KNOWN || mode == EARLY_RESPONSE) length = 3;
     if (mode == EMPTY) length = uint64_t(0);
     if (mode == EARLY_FAILURE) length = 10;
     auto output = response.send(state.status, "Fixture response", headers, length);
     if (mode == DUPLEX) { co_await input.pumpTo(*output); co_return; }
     if (mode != EMPTY && method != kj::HttpMethod::HEAD)
       co_await output->write(kj::StringPtr("abc").asBytes());
+    if (mode == EARLY_RESPONSE) co_return;
     if (mode == EARLY_FAILURE) KJ_FAIL_REQUIRE("backend failed during body");
     auto gate = kj::newPromiseAndFulfiller<void>();
     state.release = kj::mv(gate.fulfiller);
@@ -157,6 +158,33 @@ void duplexAndCancel(kj::WaitScope& wait) {
   KJ_REQUIRE(!pending.poll(wait) && canceled.bytes == "abc");
   pending = nullptr;
   KJ_REQUIRE(canceled.backendDestroyed == 1 && canceled.writersClosed == 1 && canceled.completed == 0);
+}
+void earlyResponse(kj::WaitScope& wait) {
+  Errors errors; kj::TaskSet tasks(errors);
+  kj::HttpHeaderTable table;
+  State refusal;
+  refusal.status = 503;
+  Input input("unread request body");
+  Response client(refusal);
+  coworkerd::relayHttp(tasks, kj::heap<Backend>(refusal, Backend::EARLY_RESPONSE),
+      kj::HttpMethod::POST, kj::str("http://test/"), kj::HttpHeaders(table), input, client, hooks(refusal)).wait(wait);
+  KJ_REQUIRE(refusal.headers == 1 && refusal.bytes == "abc" && refusal.completed == 1 && !refusal.aborted);
+
+  class DisconnectedInput final: public kj::AsyncInputStream {
+  public:
+    kj::Promise<size_t> tryRead(void*, size_t, size_t) override {
+      return KJ_EXCEPTION(DISCONNECTED, "client upload interrupted");
+    }
+  } disconnected;
+  State canceled;
+  Response other(canceled);
+  const auto failure = kj::runCatchingExceptions([&] {
+    coworkerd::relayHttp(tasks, kj::heap<Backend>(canceled, Backend::DUPLEX),
+        kj::HttpMethod::POST, kj::str("http://test/"), kj::HttpHeaders(table), disconnected, other, hooks(canceled)).wait(wait);
+  });
+  const auto& error = KJ_REQUIRE_NONNULL(failure);
+  KJ_REQUIRE(error.getType() == kj::Exception::Type::DISCONNECTED &&
+      error.getDescription() == "client upload interrupted" && canceled.completed == 0);
 }
 void executionLifecycle(kj::WaitScope& wait) {
   for (uint status: {200u, 503u}) for (int scenario = 0; scenario < 6; ++scenario) {
@@ -254,6 +282,7 @@ int main(int argc, char** argv) {
   if (test == "known") known(wait);
   else if (test == "unknown") unknown(wait);
   else if (test == "duplex-cancel") duplexAndCancel(wait);
+  else if (test == "early-response") earlyResponse(wait);
   else if (test == "execution-lifecycle") executionLifecycle(wait);
   else KJ_FAIL_REQUIRE("unknown test");
 }

@@ -134,10 +134,16 @@ inline kj::Promise<void> relayHttp(kj::TaskSet& background, kj::Own<kj::HttpServ
   auto ownHeaders = kj::heap(kj::mv(headers));
   auto backend = service->request(method, url, *ownHeaders, *body.in, ref);
   ref.track(kj::mv(backend).attach(kj::mv(body.in), kj::mv(service), kj::mv(url), kj::mv(ownHeaders)));
-  auto upload = input.pumpTo(*body.out).then([out = kj::mv(body.out)](uint64_t) mutable {
-    // Publish upload EOF immediately, including while a duplex reply is open.
-    out = nullptr;
+  auto upload = input.pumpTo(*body.out).ignoreResult().catch_([](kj::Exception&& error) -> kj::Promise<void> {
+    if (error.getType() != kj::Exception::Type::DISCONNECTED) return kj::mv(error);
+    // Dropping the relay's read end can reject the pending write before its
+    // disconnect notification reaches the race below.
+    return kj::evalLast([error = kj::mv(error)]() mutable -> kj::Promise<void> { return kj::mv(error); });
   });
+  // An early backend response may leave the upload unread. Stop pumping when
+  // the backend drops the reader and let its response determine the result.
+  // Closing the writer also publishes upload EOF while a duplex reply is open.
+  upload = body.out->whenWriteDisconnected().exclusiveJoin(kj::mv(upload)).attach(kj::mv(body.out));
   co_await kj::joinPromisesFailFast(kj::arr(kj::mv(upload), ref.whenDone()));
   // Known-length/HEAD responses can finish before backend waitUntil work. Keep
   // the backend and all its inputs alive without retaining the client writer.
