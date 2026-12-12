@@ -849,14 +849,39 @@ void socketInput() {
   KJ_REQUIRE(socket.beginDelivery(authority, 2) && socket.complete(authority, 2));
   KJ_REQUIRE(socket.configure(authority, home, std::pair{zero, zero}));
   KJ_REQUIRE(socket.park(authority, home, 2, {}));
-  auto reply = input.select(text).wait(io.waitScope);
-  KJ_REQUIRE(reply.action == Action::ANSWER && reply.answer == zero && reply.position == 3);
-  KJ_REQUIRE(input.answered(3).wait(io.waitScope) && progressed == 2);
+  auto client = kj::newWebSocketPipe();
+  WebSocketWriter writer;
+  DurableSocketFrameBudget budget(6);
+  auto writing = input.process(kj::str(kj::arrayPtr(zero.data(), zero.size())), writer,
+      *client.ends[0], budget).eagerlyEvaluate(nullptr);
+  KJ_REQUIRE(!writing.poll(io.waitScope) && progressed == 1 && budget.usedBytes() == 0,
+      "a queued reply must not advance the automatic response watermark");
+  KJ_REQUIRE(input.select(text).wait(io.waitScope).action == Action::BUSY && progressed == 1);
+  auto response = client.ends[1]->receive().wait(io.waitScope);
+  auto& answer = response.get<kj::String>();
+  KJ_REQUIRE(answer.size() == zero.size() && memcmp(answer.begin(), zero.data(), zero.size()) == 0);
+  auto reply = writing.wait(io.waitScope);
+  KJ_REQUIRE(reply.action == Action::ANSWER && !reply.delivery && reply.position == 3 && progressed == 2,
+      "an automatic reply must settle after the write");
   auto bytes = kj::heapArray<kj::byte>(3);
   memcpy(bytes.begin(), zero.data(), 3);
-  kj::WebSocket::Message binary = kj::mv(bytes);
-  auto wake = input.select(binary).wait(io.waitScope);
-  KJ_REQUIRE(wake.action == Action::WAKE && wake.position == 4);
+  {
+    auto wake = input.process(kj::mv(bytes), writer, *client.ends[0], budget).wait(io.waitScope);
+    KJ_REQUIRE(wake.action == Action::WAKE && wake.position == 4 && wake.delivery.has_value());
+    auto& frame = *wake.delivery;
+    KJ_REQUIRE(!frame.refusal && frame.upload->metadata().kind == ManagedWebSocketFrame::Kind::BINARY &&
+        budget.usedBytes() == 6, "the decoder must retain both copies until upload release");
+    auto rejected = prepareSocketUpload(budget, kj::str("x"), false, false);
+    KJ_REQUIRE(rejected.refusal.has_value() && rejected.upload->metadata().closeCode == 1013 &&
+        !rejected.upload->metadata().wasClean && budget.refusals() == 1);
+  }
+  KJ_REQUIRE(budget.usedBytes() == 0);
+  auto badClose = prepareSocketUpload(budget, kj::WebSocket::Close{1000, kj::str(std::string(124, 'x').c_str())},
+      false, false);
+  KJ_REQUIRE(badClose.refusal.has_value() && badClose.upload->metadata().closeCode == 1002 &&
+      !badClose.upload->metadata().wasClean);
+  auto error = prepareSocketUpload(budget, kj::WebSocket::Close{1006, kj::str("lost")}, true, true);
+  KJ_REQUIRE(error.upload->metadata().kind == ManagedWebSocketFrame::Kind::ERROR && error.upload->body().size() == 0);
   KJ_REQUIRE(socket.beginDelivery(authority, 4) && socket.complete(authority, 4));
   socket.adopt(authority, home);
   KJ_REQUIRE(socket.configure(authority, home, std::nullopt));
@@ -932,7 +957,11 @@ void forwardNativeHttp(bool socketEvent, bool cancelUpload = false) {
       KJ_REQUIRE(frame.id == "upgrade" && frame.owner.nodeEpoch == 2 && frame.owner.shardEpoch == 3);
       KJ_REQUIRE(frame.metadata.kind == ManagedWebSocketFrame::Kind::BINARY && frame.metadata.bytes == 4);
       ++prepared;
-      if (frame.position == 1) co_return SocketAdmission{false, "DO_CODE_UPDATED"};
+      KJ_REQUIRE(socket.beginDelivery(frame.owner, frame.position));
+      if (frame.position == 1) {
+        KJ_REQUIRE(socket.complete(frame.owner, frame.position));
+        co_return SocketAdmission{false, "DO_CODE_UPDATED"};
+      }
       KJ_REQUIRE(frame.position == 2);
       class SocketPolicy final: public IngressExecutionPolicy {
       public:
@@ -945,6 +974,7 @@ void forwardNativeHttp(bool socketEvent, bool cancelUpload = false) {
       };
       co_await opener.open({produce(), kj::heap<SocketPolicy>()});
       co_return SocketAdmission{true, {}, kj::heap<SocketDelivery>([this](DurableSocketResult result) {
+        KJ_REQUIRE(socket.complete({2, 3}, 2));
         ++completed;
         delivered = result.delivered;
         if (settled.get()) settled->fulfill();
@@ -959,6 +989,7 @@ void forwardNativeHttp(bool socketEvent, bool cancelUpload = false) {
     kj::Promise<void> request(kj::HttpMethod, kj::StringPtr, const kj::HttpHeaders&,
         kj::AsyncInputStream&, Response&) override { KJ_FAIL_REQUIRE("unexpected root request"); }
     kj::Own<kj::PromiseFulfiller<void>> settled;
+    ParkedWebSocket socket{{2, 3}, {"upgrade", 4}};
     unsigned prepared = 0, completed = 0;
     bool delivered = false;
   private:
@@ -971,14 +1002,18 @@ void forwardNativeHttp(bool socketEvent, bool cancelUpload = false) {
   auto gateway = connection.bootstrap().castAs<rpc::SelectedIngress>();
   if (socketEvent) {
     DurableSocketFrameBudget budget(8);
-    auto deliver = [&](uint64_t position) {
-      auto credit = budget.tryReserve(4);
-      KJ_REQUIRE(credit.has_value());
+    auto client = kj::newWebSocketPipe();
+    WebSocketWriter writer;
+    ManagedSocketInput input(kj::heap<ManagedSocketInputPolicy>(ParkedWebSocket::Owner{2, 3},
+        [&] { return &owner.socket; }, [] { return uint64_t{17}; }, [] {}));
+    auto deliver = [&](uint64_t position) -> kj::Promise<DurableSocketResult> {
       auto data = kj::heapArray<kj::byte>(4);
       memcpy(data.begin(), "a\0bc", 4);
-      auto upload = kj::heap<ManagedWebSocketUpload>(std::move(credit), kj::mv(data), true, false);
-      ManagedWebSocketDelivery frame{"upgrade", {2, 3}, position, upload->metadata()};
-      return openManagedWebSocketFrame(kj::cp(gateway), mailbox, memory, native, factory, *headers,
+      auto selected = co_await input.process(kj::mv(data), writer, *client.ends[0], budget);
+      KJ_REQUIRE(selected.action == ManagedSocketInput::Action::FORWARD && selected.position == position);
+      auto upload = kj::mv(selected.delivery->upload);
+      ManagedWebSocketDelivery frame{"upgrade", {2, 3}, selected.position, upload->metadata()};
+      co_return co_await openManagedWebSocketFrame(kj::cp(gateway), mailbox, memory, native, factory, *headers,
           timer, background, std::move(frame), kj::mv(upload));
     };
     auto refused = deliver(1).wait(io.waitScope);
@@ -991,7 +1026,8 @@ void forwardNativeHttp(bool socketEvent, bool cancelUpload = false) {
     {
       auto pending = deliver(2).eagerlyEvaluate(nullptr);
       timer.timeoutAfter(3 * kj::SECONDS, kj::mv(arrived.promise)).wait(io.waitScope);
-      KJ_REQUIRE(owner.completed == 0, "a frame awaiting its native response still blocks handoff");
+      KJ_REQUIRE(owner.completed == 0 && !owner.socket.handoffPosition({2, 3}, 4),
+          "a frame awaiting its native response still blocks handoff");
       if (!cancelUpload) {
         child.httpFinished->fulfill();
         auto result = kj::mv(pending).wait(io.waitScope);
@@ -1002,6 +1038,7 @@ void forwardNativeHttp(bool socketEvent, bool cancelUpload = false) {
     timer.timeoutAfter(3 * kj::SECONDS, kj::mv(settled.promise)).wait(io.waitScope);
     if (cancelUpload && child.httpFinished->isWaiting()) child.httpFinished->fulfill();
     KJ_REQUIRE(owner.completed == 1 && owner.delivered == !cancelUpload, "settle exactly once on release");
+    KJ_REQUIRE(owner.socket.handoffPosition({2, 3}, 4) == 2);
     KJ_REQUIRE(owner.prepared == 2 && child.opens == 1 && child.httpCalls == 1);
     KJ_REQUIRE(child.upload == std::string("a\0bc", 4), "native socket upload must retain the binary frame");
     KJ_REQUIRE(budget.usedBytes() == 0 && mailbox->size() == 0);

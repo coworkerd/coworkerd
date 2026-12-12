@@ -4,6 +4,7 @@
 #include "coworkerd.capnp.h"
 #include <functional>
 #include "managed-websocket-upload.h"
+#include "websocket-transport.h"
 #include "object-response.h"
 #include <capnp/compat/http-over-capnp.h>
 #include <capnp/message.h>
@@ -104,6 +105,41 @@ public:
       else match.reset();
     }
   }
+  struct Frame {
+    Action action;
+    uint64_t position;
+    std::optional<PreparedSocketUpload> delivery;
+  };
+
+  // Called serially by the owner. The next read must wait for either this
+  // answer or the returned upload to settle at the home.
+  kj::Promise<Frame> process(kj::WebSocket::Message message, WebSocketWriter& writer,
+      kj::WebSocket& client, DurableSocketFrameBudget& budget, bool disconnected = false,
+      bool transportError = false, std::optional<DurableSocketRefusal> refusal = std::nullopt) {
+    auto decision = co_await select(message);
+    auto position = decision.position;
+    switch (decision.action) {
+      case Action::ANSWER: {
+        message = kj::String();
+        if (writer.hasClosed()) co_return Frame{Action::REFUSE, position, {}};
+        auto& answer = decision.answer;
+        co_await writer.send(client, kj::str(kj::arrayPtr(answer.data(), answer.size())));
+        const bool accepted = co_await answered(position);
+        co_return Frame{accepted ? Action::ANSWER : Action::REFUSE, position, {}};
+      }
+      case Action::FORWARD:
+      case Action::WAKE:
+        co_return Frame{decision.action, position,
+            prepareSocketUpload(budget, kj::mv(message), disconnected, transportError, refusal)};
+      case Action::REFUSE:
+        co_return Frame{Action::REFUSE, position, {}};
+      case Action::BUSY:
+      case Action::REFRESH:
+        KJ_FAIL_REQUIRE("unexpected managed socket frame decision");
+    }
+    KJ_UNREACHABLE;
+  }
+
   kj::Promise<bool> answered(uint64_t position) {
     auto request = policy.answeredRequest();
     request.setPosition(position);

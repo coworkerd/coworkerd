@@ -5538,33 +5538,24 @@ private:
         continue;
       }
       KJ_REQUIRE(action.action != Action::BACKPRESSURE, "socket already has a frame in progress");
-      size_t payloadBytes = text ? text->size() : 0;
-      KJ_IF_SOME(binary, message.tryGet<kj::Array<kj::byte>>()) { payloadBytes = binary.size(); }
-      auto credit = registry.frameBudget().tryReserve(payloadBytes);
-      size_t closeReasonBytes = 0;
-      KJ_IF_SOME(close, message.tryGet<kj::WebSocket::Close>()) { closeReasonBytes = close.reason.size(); }
-      // Drop a refused payload before any more awaits. The close uses the same delivery
-      // path so a live or parked home can dispose of its socket and run its handler.
-      if (!refusal) refusal = coworkerd::durableSocketRefusal(closeReasonBytes, credit.has_value());
-      if (refusal) {
-        message = kj::WebSocket::Close{refusal->code, kj::str(refusal->reason)};
+      auto prepared = coworkerd::prepareSocketUpload(registry.frameBudget(), kj::mv(message),
+          disconnected, transportError, refusal);
+      if (auto& rejected = prepared.refusal) {
         syntheticClose = SyntheticClose::DELIVERING;
-        nodeClose(refusal->code, refusal->reason, refusal->cause);
+        nodeClose(rejected->code, rejected->reason, rejected->cause);
       }
       KJ_DEFER(if (syntheticClose == SyntheticClose::DELIVERING) syntheticClose = SyntheticClose::SETTLED);
       if (action.action == Action::WAKE) registry.recordSocketWake();
-      const bool closingFrame = message.is<kj::WebSocket::Close>();
-      const auto closeCode = closingFrame ? message.get<kj::WebSocket::Close>().code : 0;
+      const auto metadata = prepared.upload->metadata();
+      const bool closingFrame = disconnected || metadata.kind == coworkerd::ManagedWebSocketFrame::Kind::CLOSE;
       std::string closeReason;
-      if (closingFrame && syntheticClose == SyntheticClose::NONE) {
-        auto& reason = message.get<kj::WebSocket::Close>().reason;
+      if (metadata.wasClean && metadata.bytes > 0) {
+        auto reason = prepared.upload->body().asChars();
         closeReason.assign(reason.begin(), reason.size());
       }
       if (!closingFrame) ++toWorker;
-      auto upload = kj::heap<coworkerd::ManagedWebSocketUpload>(std::move(credit), kj::mv(message),
-          !disconnected && syntheticClose == SyntheticClose::NONE, transportError);
-      coworkerd::ManagedWebSocketDelivery event{identity.invocationId, managedOwner, action.position, upload->metadata()};
-      const auto result = co_await dispatchManaged(std::move(event), kj::mv(upload));
+      coworkerd::ManagedWebSocketDelivery event{identity.invocationId, managedOwner, action.position, metadata};
+      const auto result = co_await dispatchManaged(std::move(event), kj::mv(prepared.upload));
       managed->complete(managedOwner, action.position);
       notifyHandoffProgress();
       if (syntheticClose != SyntheticClose::NONE) co_return;
@@ -5579,8 +5570,8 @@ private:
           direction = "client";
           cause = "ingress-lost";
         } else {
-          co_await closeFrom(true, closeCode, closeReason);
-          co_await outerWriter.close(*outer, closeCode, closeReason);
+          co_await closeFrom(true, metadata.closeCode, closeReason);
+          co_await outerWriter.close(*outer, metadata.closeCode, closeReason);
         }
         co_return;
       }

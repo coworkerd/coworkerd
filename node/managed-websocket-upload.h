@@ -74,4 +74,25 @@ private:
   bool wasClean, transportError;
 };
 
+// Reserve on the decoder owner before asking for an execution. Even when
+// overloaded, deliver a bounded synthetic close so the home can retire.
+struct PreparedSocketUpload {
+  kj::Own<ManagedWebSocketUpload> upload;
+  std::optional<DurableSocketRefusal> refusal;
+};
+
+inline PreparedSocketUpload prepareSocketUpload(DurableSocketFrameBudget& budget,
+    kj::WebSocket::Message message, bool disconnected, bool transportError,
+    std::optional<DurableSocketRefusal> refusal = std::nullopt) {
+  size_t bytes = 0, reasonBytes = 0;
+  KJ_IF_SOME(text, message.tryGet<kj::String>()) { bytes = text.size(); }
+  KJ_IF_SOME(binary, message.tryGet<kj::Array<kj::byte>>()) { bytes = binary.size(); }
+  KJ_IF_SOME(close, message.tryGet<kj::WebSocket::Close>()) { reasonBytes = close.reason.size(); }
+  auto credit = budget.tryReserve(bytes);
+  if (!refusal) refusal = durableSocketRefusal(reasonBytes, credit.has_value());
+  if (refusal) message = kj::WebSocket::Close{refusal->code, kj::str(refusal->reason)};
+  return {kj::heap<ManagedWebSocketUpload>(std::move(credit), kj::mv(message),
+      !disconnected && !refusal, transportError), refusal};
+}
+
 }  // namespace coworkerd
