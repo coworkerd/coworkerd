@@ -17,6 +17,7 @@
 #include "membership.h"
 #include <type_traits>
 #include "ingress-routing.h"
+#include "selected-ingress.h"
 #include "desired-state.h"
 #include "durable-root-guard.h"
 #include "tenant-manifest.h"
@@ -3733,19 +3734,35 @@ void assetPackageOwner() {
   kj::HttpHeaderTable headers;
   auto desired = newDesiredState(config, {}, network, timer, headers);
   AssetStats stats;
+  BindingAssetHandoff handoff;
+  VersionDefinition version;
+  version.versionId = "v1";
+  version.contentHash = package;
+  const auto deadline = monotonicTimeMs() + 5000;
   using Read = std::pair<AssetIndexRead, AssetRead>;
-  std::barrier start(2);
+  std::barrier start(3);
   std::array<std::future<Read>, 2> results;
   std::array<std::jthread, 2> readers;
   for (size_t i = 0; i < readers.size(); ++i) {
     std::promise<Read> completion;
     results[i] = completion.get_future();
-    readers[i] = std::jthread([&, result = std::move(completion)]() mutable {
+    readers[i] = std::jthread([&, i, result = std::move(completion)]() mutable {
       start.arrive_and_wait();
       try {
         auto caller = kj::setupAsyncIo();
-        const auto deadline = monotonicTimeMs() + 5000;
-        auto index = desired->readAssetIndex(package, deadline).wait(caller.waitScope);
+        auto selectedHash = package;
+        if (i == 0) {
+          // This caller uses the selection published by another thread. The
+          // pinned definition remains owned after the handoff is consumed.
+          std::optional<BindingAssetSelection> selected;
+          while (!(selected = handoff.take())) {
+            KJ_REQUIRE(monotonicTimeMs() < deadline, "asset Binding selection was not handed off");
+            caller.provider->getTimer().afterDelay(1 * kj::MILLISECONDS).wait(caller.waitScope);
+          }
+          KJ_REQUIRE(selected->assetsOnly && selected->deadline == deadline && selected->version->versionId == "v1");
+          selectedHash = selected->version->contentHash;
+        }
+        auto index = desired->readAssetIndex(std::move(selectedHash), deadline).wait(caller.waitScope);
         auto body = desired->readAssetBytes(hash, deadline).wait(caller.waitScope);
         auto& counters = stats.counters("default/assets", AssetStats::Source::INGRESS);
         ++counters.requests;
@@ -3756,8 +3773,12 @@ void assetPackageOwner() {
       }
     });
   }
+  start.arrive_and_wait();
+  handoff.publish({std::make_shared<const VersionDefinition>(std::move(version)), deadline, true});
   const auto first = results[0].get();
   const auto second = results[1].get();
+  KJ_REQUIRE(!handoff.take(), "the asset Binding selection is consumed once");
+  KJ_REQUIRE(desired->bundlesJson().contains("\"packageManifests\":"), "CONTROL can read the package owner's status");
   KJ_REQUIRE(first.first.index != nullptr && first.first.index == second.first.index,
       "the node publishes one immutable asset index to concurrent readers");
   KJ_REQUIRE(first.first.index->find("/asset.txt") && first.second.bytes == bytes && second.second.bytes == bytes);
