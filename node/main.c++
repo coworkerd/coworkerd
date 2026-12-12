@@ -8661,7 +8661,7 @@ public:
 
   kj::Promise<void> getHttpService(GetHttpServiceContext context) override {
     auto start = std::exchange(open, {});
-    KJ_REQUIRE(start, "a Binding call carries one request");
+    KJ_REQUIRE(bool(start), "a Binding call carries one request");
     auto dispatched = co_await start();
     if (dispatched) {
       auto result = co_await dispatched->getHttpServiceRequest().send();

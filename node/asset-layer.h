@@ -44,6 +44,11 @@ public:
     return workers[workerId][static_cast<size_t>(source)];
   }
 
+  size_t size() const {
+    std::lock_guard lock(mutex);
+    return workers.size();
+  }
+
   // Entries are never erased. Only map access takes this lock. Each request
   // updates the stable per-Worker and per-source counters without holding it.
   std::string json() const {
