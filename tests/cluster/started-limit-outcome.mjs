@@ -5,6 +5,10 @@ import { eventually } from './cluster.mjs';
 // Match the native receipt, execution record and one-shot [do] outcome by ID.
 export async function startedLimitOutcome(cluster, loops) {
   const [node] = cluster.nodes;
+  const cpuMax = (await cluster.compose(['exec', '-T', node, 'cat', '/sys/fs/cgroup/cpu.max'])).trim();
+  const [quota, period] = cpuMax.split(/\s+/).map(Number);
+  assert.ok(quota > 0 && period > 0 && quota === 2 * period, `two-CPU limit is active: ${cpuMax}`);
+  console.log(JSON.stringify({ event: 'qualification-cpu-limit', quota, period }));
   const tenant = await cluster.tenant('started-limit-outcome');
   await cluster.deploy(tenant, 'stream', `
     import { DurableObject } from 'cloudflare:workers';

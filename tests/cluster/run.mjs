@@ -193,6 +193,7 @@ function defaultSuites() {
       selected: [[loops ? 'accepting-started-limit-outcome' : 'control-started-limit-outcome',
         cluster => startedLimitOutcome(cluster, loops)]], options: {
         singleNode: true, holdPeerAcks: false,
+        nodeComposeResources: { cpus: 2 },
         configureNode: () => ({ ingressPlacement: false, placement: { subcalls: 'local' },
           processPool: { count: 1 }, durableObjects: { processes: 1, peers: 0 } }),
         nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: String(loops) }),

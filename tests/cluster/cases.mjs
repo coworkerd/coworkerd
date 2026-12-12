@@ -1402,6 +1402,10 @@ async function durableDatabaseOwnerDrain(cluster) {
 
 async function durableIdleSharedReopen(cluster) {
   const [node] = cluster.nodes;
+  const cpuMax = (await cluster.compose(['exec', '-T', node, 'cat', '/sys/fs/cgroup/cpu.max'])).trim();
+  const [quota, period] = cpuMax.split(/\s+/).map(Number);
+  assert.ok(quota > 0 && period > 0 && quota === 2 * period, `two-CPU limit is active: ${cpuMax}`);
+  console.log(JSON.stringify({ event: 'qualification-cpu-limit', quota, period }));
   const tenant = await cluster.tenant('durable-idle-reopen');
   const path = `/${tenant.name}/counter`;
   await cluster.deploy(tenant, 'counter', `
@@ -6480,6 +6484,7 @@ export const durableGatedCases = {
   'durable-threaded-idle-shared-reopen': {
     test: durableIdleSharedReopen, nodes: ['node-1'], singleNode: true, controlDurableLifecycle: true,
     holdPeerAcks: false,
+    nodeComposeResources: { cpus: 2 },
     nodeEnvironment: () => ({ COWORKERD_NATIVE_SHARED_TRACE_FOR_TEST: '1' }),
     configureNode: () => ({ durableObjects: { peers: 0, processes: 1 } }),
   },
