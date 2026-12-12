@@ -1,6 +1,7 @@
 #pragma once
 
 #include "deployment.h"
+#include "caller-lease.h"
 #include "execution-grant-handoff.h"
 #include "invocation-rejection.h"
 #include "native-resource-plan.h"
@@ -145,6 +146,7 @@ struct PeerInvocationRequest {
   bool webSocketUpgrade = false;
   ExecutionGrantHandoff::Sender grantReturn;
   std::unique_ptr<NativeExecutionByteCredit> memory;
+  CallerLeaseSnapshot callerLeaseState;
 };
 
 class PeerInvocationMailbox {

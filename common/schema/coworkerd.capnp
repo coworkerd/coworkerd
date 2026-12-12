@@ -430,6 +430,14 @@ interface CallerLease $Cxx.allowCancellation {
   waitForEnd @1 () -> ();
 }
 
+# State at send time. The default is an open lease. A closing lease carries
+# only a duration; the sender's clock never crosses the node boundary.
+struct CallerLeaseState {
+  closing @0 :Bool;
+  abandoned @1 :Bool;
+  remainingMs @2 :Float64;
+}
+
 struct InvocationRejection {
   code @0 :Text;
   reason @1 :Text;
@@ -479,6 +487,7 @@ struct RemoteInvocation {
   # The ingress saw a GET WebSocket upgrade. The executing node validates the
   # request before dispatch and can refuse the open before selecting a process.
   webSocketUpgrade @22 :Bool;
+  callerLeaseState @23 :CallerLeaseState;
 }
 
 # A request to a Durable Object from the node where its caller runs to the node that owns the object's shard. The owner
@@ -526,6 +535,7 @@ struct ObjectInvocation {
   callerLease @26 :CallerLease;
   socketHandoffNonce @27 :Text;
   socketHandoff @28 :PeerSocketHandoff;
+  callerLeaseState @29 :CallerLeaseState;
 }
 
 # A receipt from the home over the authenticated Binding's own peer session.

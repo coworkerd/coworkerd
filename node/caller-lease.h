@@ -23,6 +23,35 @@ inline CallerLeaseSnapshot snapshotCallerLease(kj::Timer& timer, const RequestLe
       static_cast<int64_t>(std::clamp(lease.remainingMs(), 0.0, 30000.0) * 1000000)};
 }
 
+// For a call to another node, "before" or "after" the client left is decided
+// by the sender's lease at the moment of the send. A call sent while open is
+// withdrawn if it still waits when the notice arrives; one sent during the
+// drain is not. Origins, receiving loops and relays all export the time left
+// on their own clock, including any time spent holding a local snapshot.
+inline void writeCallerLeaseState(kj::Timer& timer, CallerLeaseSnapshot snapshot,
+    v1::rpc::CallerLeaseState::Builder state) {
+  state.setClosing(snapshot.closing);
+  state.setAbandoned(snapshot.abandoned);
+  const auto now = (timer.now() - kj::origin<kj::TimePoint>()) / kj::NANOSECONDS;
+  state.setRemainingMs(snapshot.closing
+      ? std::clamp(double(snapshot.deadlineNanos - now) / 1000000, 0.0, 30000.0) : 0);
+}
+
+inline CallerLeaseSnapshot readCallerLeaseState(kj::Timer& timer,
+    v1::rpc::CallerLeaseState::Reader state) {
+  const auto remaining = state.getRemainingMs();
+  KJ_REQUIRE(std::isfinite(remaining) && remaining >= 0 && remaining <= 30000,
+      "invalid initial caller drain time");
+  KJ_REQUIRE(state.getClosing() || (!state.getAbandoned() && remaining == 0),
+      "invalid initial caller state");
+  if (!state.getClosing()) return {};
+  // The copy's deadline can trail the sender's by the delivery delay, and no
+  // more. The ongoing waitForEnd watch can close it earlier. Local handoffs
+  // retain this absolute snapshot rather than starting another interval.
+  return {true, state.getAbandoned(), (timer.now() - kj::origin<kj::TimePoint>()) / kj::NANOSECONDS +
+      static_cast<int64_t>(remaining * 1000000)};
+}
+
 class CallerLeaseServer final: public v1::rpc::CallerLease::Server {
 public:
   explicit CallerLeaseServer(std::shared_ptr<coworkerd::RequestLease> lease): lease(std::move(lease)) {}

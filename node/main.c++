@@ -7263,7 +7263,10 @@ public:
     remote.setPreferIdle(invocation.preferIdle);
     remote.setWebSocketUpgrade(invocation.webSocketUpgrade);
     remote.setEntrypoint(invocation.entrypoint.c_str());
-    if (invocation.requestLease) remote.setCallerLease(kj::heap<CallerLeaseServer>(invocation.requestLease));
+    if (invocation.requestLease) {
+      remote.setCallerLease(kj::heap<CallerLeaseServer>(invocation.requestLease));
+      remote.initCallerLeaseState();
+    }
     if (invocation.nativeProps) remote.getCoworkerdProps().set(invocation.nativeProps->getRoot<capnp::AnyPointer>());
     remote.setCallSequence(invocation.callSequence); remote.setOrderSequence(invocation.orderSequence);
     remote.setDestinationEpoch(epoch.c_str());
@@ -7293,6 +7296,8 @@ public:
     try {
       // No capability is exposed to workerd until this explicit result arrives.
       auto started = monotonicTimeMs();
+      if (invocation.requestLease) coworkerd::writeCallerLeaseState(timer,
+          coworkerd::snapshotCallerLease(timer, *invocation.requestLease), remote.getCallerLeaseState());
       auto response = co_await timer.timeoutAfter(config.peerTimeoutMs * kj::MILLISECONDS, request.send());
       recordSend();
       phaseTiming("peer-open-response", started);
@@ -7424,6 +7429,8 @@ public:
       remote.setSqlRemainingMs(std::max(0.0, *target.sqlDeadline - monotonicTimeMs()));
     try {
       // No capability is exposed to workerd until this explicit result arrives.
+      if (invocation.allocation && invocation.allocation->requestLease) coworkerd::writeCallerLeaseState(timer,
+          coworkerd::snapshotCallerLease(timer, *invocation.allocation->requestLease), remote.initCallerLeaseState());
       auto response = co_await timer.timeoutAfter(config.peerTimeoutMs * kj::MILLISECONDS, request.send());
       auto result = response.getResult();
       if (result.isRejected()) {
@@ -8145,7 +8152,8 @@ public:
       {},
       remote.getWebSocketUpgrade(),
     };
-    if (remote.hasCallerLease()) invocation.requestLease = watchCallerLease(server.clock(), remote.getCallerLease());
+    if (remote.hasCallerLease()) invocation.requestLease = watchCallerLease(server.clock(), remote.getCallerLease(),
+        coworkerd::readCallerLeaseState(server.clock(), remote.getCallerLeaseState()));
     auto reject = [&](InvocationRejection refusal) {
       server.observeRefusal(refusal, invocation.ingressRoot ? "peerIngress" : "peerBinding");
       std::cout << "[refusal] {\"treeId\":\"" << invocation.treeId << "\",\"parentInvocationId\":\""
@@ -9831,7 +9839,8 @@ kj::Promise<void> PeerBootstrap::openObjectInvocation(OpenObjectInvocationContex
     // The object inherits the caller's deadline and starts its own budget when dispatched.
     ChildAllocation allocation{treeId, parent, remote.getCallSequence(), remote.getOrderSequence(), 0, 0,
         remote.getDepth(), receivedAtMonotonicMs + remainingMs, nullptr, false, ingress};
-    if (remote.hasCallerLease()) allocation.requestLease = watchCallerLease(server.clock(), remote.getCallerLease());
+    if (remote.hasCallerLease()) allocation.requestLease = watchCallerLease(server.clock(), remote.getCallerLease(),
+        coworkerd::readCallerLeaseState(server.clock(), remote.getCallerLeaseState()));
     request.allocation = std::move(allocation);
     const auto nonce = remote.getSocketHandoffNonce();
     if (authenticated && (peerCapabilities & coworkerd::PEER_SOCKET_HANDOFF) && remote.getDepth() == 1 &&
@@ -13472,7 +13481,7 @@ public:
         req->webSocketUpgrade,
     };
     if (context.getParams().hasCallerLease()) {
-      invocation.requestLease = watchCallerLease(server.clock(), context.getParams().getCallerLease());
+      invocation.requestLease = watchCallerLease(server.clock(), context.getParams().getCallerLease(), req->callerLeaseState);
     }
 
     auto reject = [&](InvocationRejection refusal) {

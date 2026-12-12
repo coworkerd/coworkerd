@@ -705,8 +705,11 @@ public:
   }
 
   kj::Promise<void> openObjectInvocation(OpenObjectInvocationContext context) override {
+    auto remote = context.getParams().getInvocation();
+    const auto callerState = readCallerLeaseState(timer, remote.getCallerLeaseState());
     auto req = legacy().openObjectInvocationRequest();
-    req.setInvocation(context.getParams().getInvocation());
+    req.setInvocation(remote);
+    writeCallerLeaseState(timer, callerState, req.getInvocation().initCallerLeaseState());
     auto res = co_await req.send();
     context.getResults().setResult(res.getResult());
   }
@@ -714,11 +717,13 @@ public:
   kj::Promise<void> openInvocation(OpenInvocationContext context) override {
     syncCounters();
     auto remote = context.getParams().getInvocation();
+    const auto callerState = readCallerLeaseState(timer, remote.getCallerLeaseState());
     // WebSocket upgrades and invocations carrying native capability props stay
     // on CONTROL's PeerBootstrap for full compatibility.
     if (remote.getWebSocketUpgrade() || !remote.getCoworkerdProps().isNull()) {
       auto req = legacy().openInvocationRequest();
       req.setInvocation(remote);
+      writeCallerLeaseState(timer, callerState, req.getInvocation().initCallerLeaseState());
       auto res = co_await req.send();
       context.getResults().setResult(res.getResult());
       co_return;
@@ -799,7 +804,8 @@ public:
 
     std::shared_ptr<RequestLease> loopLease;
     if (remote.hasCallerLease()) {
-      loopLease = watchCallerLease(timer, remote.getCallerLease());
+      loopLease = watchCallerLease(timer, remote.getCallerLease(), callerState);
+      request->callerLeaseState = callerState;
     }
 
     const auto ticket = mailbox->put(request);
@@ -823,12 +829,14 @@ public:
         co_return;
       }
       case Outcome::LEGACY: {
+        const auto relayState = loopLease ? snapshotCallerLease(timer, *loopLease) : callerState;
         loopLease.reset();
         receiver.reset();
         auto legacyReq = legacy().openInvocationRequest();
         legacyReq.setInvocation(remote);
         const auto elapsedMs = std::max(0.0, monotonicTimeMs() - receivedAtMonotonicMs);
         legacyReq.getInvocation().setRemainingMs(std::max(0.0, remainingMs - elapsedMs));
+        writeCallerLeaseState(timer, relayState, legacyReq.getInvocation().initCallerLeaseState());
         auto legacyRes = co_await legacyReq.send();
         context.initResults().setResult(legacyRes.getResult());
         co_return;
@@ -1233,6 +1241,7 @@ public:
         exported->abandonAt(kj::origin<kj::TimePoint>() + at * kj::NANOSECONDS);
       };
       remote.setCallerLease(kj::heap<CallerLeaseServer>(lease));
+      remote.initCallerLeaseState();
       remote.setCallSequence(attempt->callSequence);
       remote.setOrderSequence(attempt->orderSequence);
       remote.setDestinationEpoch(attempt->destinationEpoch.c_str());
@@ -1257,6 +1266,7 @@ public:
       }
       remote.setRemainingMs(remaining);
       sentOpen = true;
+      writeCallerLeaseState(timer, snapshotCallerLease(timer, *lease), remote.getCallerLeaseState());
       auto response = co_await timer.timeoutAfter(attempt->peerTimeoutMs * kj::MILLISECONDS, request.send());
       auto result = response.getResult();
       if (result.isRejected()) {
