@@ -5332,13 +5332,17 @@ public:
         }
       }
       if (closing && endFulfiller->isWaiting()) co_await end.addBranch();
-    } else if (!handoffRead && !peerHandoffRead && !closing) {
+    } else if (!closing && (peerSpliced || (!handoffRead && !peerHandoffRead))) {
       coworkerd::OrdinaryWebSocketTransport::Hooks transportHooks{
         .message = hooks.message, .limitCode = hooks.limitCode, .propagateAbruptClose = hooks.propagateAbruptClose,
       };
       ordinaryTransport = std::make_unique<coworkerd::OrdinaryWebSocketTransport>(timer, *outer, *inner,
           role == WebSocketRegistry::Role::EXECUTION, identity.forwarded,
           std::move(transportHooks));
+      if (peerSpliced) {
+        ordinaryTransport->resumeFromHandoff({toWorker, toClient},
+            {std::move(handoffRead), std::move(peerHandoffRead)});
+      }
       if (!innerDoneFulfiller->isWaiting()) ordinaryTransport->innerSettled(innerFailed);
       KJ_DEFER(syncOrdinaryTransport());
       co_await ordinaryTransport->run();
@@ -5548,7 +5552,6 @@ private:
           co_await ordinaryHandoffReads.wrap(pending->wait(from));
           if (handedOff) co_return;
           received = pending->take();
-          if (peerSpliced) pending.reset();
         } else {
           auto read = from.receive(MAX_MESSAGE_BYTES);
           if (handoffRead || peerHandoffRead) read = ordinaryHandoffReads.wrap(kj::mv(read));

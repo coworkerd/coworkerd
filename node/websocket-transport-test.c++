@@ -331,8 +331,11 @@ void relayHandoffPause(kj::WaitScope& wait) {
         {.preserveHandoffReads = true});
     auto running = relay.run();
     KJ_REQUIRE(!running.poll(wait));
+    auto prior = client.ends[0]->send("before switch"_kj);
+    KJ_REQUIRE(worker.ends[1]->receive().wait(wait).get<kj::String>() == "before switch");
+    prior.wait(wait);
     auto prepared = relay.prepareHandoff(9);
-    const WebSocketHandoffWatermark initial{}, stale{1, 0};
+    const WebSocketHandoffWatermark initial{1, 0}, stale{2, 0};
     KJ_REQUIRE(prepared.has_value() && prepared->wait(wait) == initial);
     // Both pending reads keep their distinct messages while the old pumps
     // stand still. A stale registry reply must leave those messages there.
@@ -346,11 +349,26 @@ void relayHandoffPause(kj::WaitScope& wait) {
     KJ_REQUIRE(transferred.has_value() && !relay.commitHandoff(9, initial).has_value());
     running.wait(wait);
     KJ_REQUIRE(!relay.prepareHandoff(10).has_value());
-    transferred->fromClient->wait(*client.ends[1]).wait(wait);
-    transferred->fromWorker->wait(*worker.ends[0]).wait(wait);
-    KJ_REQUIRE(transferred->fromClient->take().get<kj::String>() == "client retained" &&
-        transferred->fromWorker->take().get<kj::String>() == "worker retained");
     KJ_REQUIRE(!oldClientRead.poll(wait) && !oldWorkerRead.poll(wait));
+    OrdinaryWebSocketTransport replacement(timer, *client.ends[1], *worker.ends[0], true, false, {});
+    replacement.resumeFromHandoff(initial, std::move(*transferred));
+    auto replacing = replacement.run();
+    KJ_REQUIRE(!replacing.poll(wait));
+    KJ_REQUIRE(oldWorkerRead.poll(wait) && oldWorkerRead.wait(wait).get<kj::String>() == "client retained");
+    KJ_REQUIRE(oldClientRead.poll(wait) && oldClientRead.wait(wait).get<kj::String>() == "worker retained");
+    const WebSocketHandoffWatermark resumed{2, 1};
+    KJ_REQUIRE(!replacing.poll(wait) && replacement.handoffWatermark() == resumed,
+        "the replacement must keep the original frame counts");
+    auto nextWorkerRead = worker.ends[1]->receive();
+    auto nextClientRead = client.ends[0]->receive();
+    KJ_REQUIRE(!nextWorkerRead.poll(wait) && !nextClientRead.poll(wait), "a retained frame must only be forwarded once");
+    auto closing = worker.ends[1]->close(1000, "replacement close");
+    KJ_REQUIRE(nextClientRead.wait(wait).get<kj::WebSocket::Close>().reason == "replacement close");
+    closing.wait(wait);
+    auto acknowledged = client.ends[0]->close(1000, "replacement close");
+    KJ_REQUIRE(nextWorkerRead.wait(wait).get<kj::WebSocket::Close>().code == 1000);
+    acknowledged.wait(wait);
+    replacing.wait(wait);
   }
   for (bool writeInFlight : {false, true}) {
     kj::TimerImpl timer(kj::origin<kj::TimePoint>());

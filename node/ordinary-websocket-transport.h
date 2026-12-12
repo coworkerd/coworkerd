@@ -91,6 +91,16 @@ public:
     bool terminalPending() const { return fromClient->terminalPending() || fromWorker->terminalPending(); }
   };
 
+  // Each slot still belongs to the socket that started its receive. The
+  // replacement adopts the two sockets on their owner loop before either
+  // side starts a new receive.
+  void resumeFromHandoff(WebSocketHandoffWatermark position, HandoffReads reads) {
+    KJ_REQUIRE(!started && !resumedReads && !handoff, "WebSocket transport cannot adopt pending reads twice");
+    progress.toWorker = position.toWorker;
+    progress.toClient = position.toClient;
+    resumedReads.emplace(std::move(reads));
+  }
+
   // The CONTROL offer belongs to one accepting transport. A canceled or
   // expired offer resumes the old pumps. No socket leaves its event loop.
   std::optional<kj::Promise<std::optional<WebSocketHandoffWatermark>>> prepareHandoff(uint64_t token) {
@@ -211,6 +221,15 @@ private:
           }
           if (handoff->offer) continue;
           received = slot.take();
+        } else if (resumedReads) {
+          auto& pending = towardWorker ? resumedReads->fromClient : resumedReads->fromWorker;
+          if (pending) {
+            co_await pending->wait(from);
+            received = pending->take();
+            pending.reset();
+          } else {
+            received = co_await from.receive(MAX_MESSAGE_BYTES);
+          }
         } else {
           received = co_await from.receive(MAX_MESSAGE_BYTES);
         }
@@ -351,6 +370,7 @@ private:
   State progress;
   WebSocketHandoffProgress handoffProgress;
   std::unique_ptr<Handoff> handoff;
+  std::optional<HandoffReads> resumedReads;
   Writer outerWriter;
   Writer innerWriter;
   static kj::ForkedPromise<void> fulfilledBy(kj::Own<kj::PromiseFulfiller<void>>& fulfiller) {
