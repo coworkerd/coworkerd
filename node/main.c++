@@ -4990,20 +4990,17 @@ public:
   };
   struct ManagedInput {
     void abort() {
-      if ((local && local->committed) || peerHttpReleased) return;
-      aborted = true;
-      read.cancel(KJ_EXCEPTION(DISCONNECTED, "the ingress request was canceled"));
+      if (!peerHttpReleased) reader.abortOriginal();
     }
     struct LocalHandoff {
       kj::Own<kj::PromiseFulfiller<void>> retiredFulfiller, closedFulfiller;
       kj::Own<kj::PromiseFulfiller<void>> bindingCanRetire;
       kj::ForkedPromise<void> retired = fulfilledBy(retiredFulfiller);
       kj::ForkedPromise<void> closed = fulfilledBy(closedFulfiller);
-      bool committed = false, forwarded = false;
+      bool forwarded = false;
     };
-    bool aborted = false;
     bool peerHttpReleased = false;
-    kj::Canceler read;
+    coworkerd::ManagedWebSocketReader reader;
     WebSocketRelay* committedRelay = nullptr;
     std::unique_ptr<LocalHandoff> local;
     std::optional<kj::PromiseFulfillerPair<void>> peerHttp;
@@ -5034,7 +5031,11 @@ public:
   }
   ~WebSocketRelay() noexcept(false) {
     notifyHandoffProgress();
-    if (managedInput) managedInput->committedRelay = nullptr;
+    if (managedInput) {
+      // The HTTP request can retain ManagedInput past the socket lifetime.
+      managedInput->reader.stop();
+      managedInput->committedRelay = nullptr;
+    }
     managedCommands.cancel("the node closed the socket");
     if (managedInput && !managedInput->handoffOffer.empty()) {
       registry.expireHandoff(managedInput->handoffOffer);
@@ -5057,7 +5058,7 @@ public:
       }
     }
     if (hooks.ended) hooks.ended(!outerClosed && (outerBroken || cause == "ingress-lost"));
-    if (managedInput && managedInput->local && managedInput->local->committed) {
+    if (managedInput && managedInput->local && managedInput->reader.committed()) {
       managedInput->local->closedFulfiller->fulfill();
     }
   }
@@ -5076,7 +5077,7 @@ public:
   }
   const char* managedRoute() const override {
     if (managedInput && managedInput->peerHttpReleased) return "peer-transport";
-    if (!managedInput || !managedInput->local || !managedInput->local->committed) return "managed";
+    if (!managedInput || !managedInput->reader.committed()) return "managed";
     return managedInput->local->forwarded ? "forwarded-handoff" : "local-handoff";
   }
   std::string_view peerNode() const override { return identity.peerNodeId; }
@@ -5120,7 +5121,7 @@ public:
     peerHandoffOffer = std::move(offer);
   }
   bool releasePeerHandoffHttp(uint64_t nodeEpoch, uint64_t generation) {
-    if (!managedInput->peerHttp || closing || managedInput->aborted || nodeEpoch != managedOwner.nodeEpoch ||
+    if (!managedInput->peerHttp || closing || managedInput->reader.aborted() || nodeEpoch != managedOwner.nodeEpoch ||
         !managed->authorized(managedOwner, {identity.invocationId, generation})) return false;
     if (!managedInput->peerHttpReleased) {
       managedInput->peerHttpReleased = true;
@@ -5130,8 +5131,8 @@ public:
     return true;
   }
   bool canAcceptLocalHandoff(bool allowParked = false) {
-    return managed && !closing && !outerBroken && managedInput->local && !managedInput->local->committed &&
-        !managedInput->aborted && !attached.fulfiller->isWaiting() && managed->alive(managedOwner) &&
+    return managed && !closing && !outerBroken && managedInput->local && !managedInput->reader.committed() &&
+        !managedInput->reader.aborted() && !attached.fulfiller->isWaiting() && managed->alive(managedOwner) &&
         (allowParked || !parked());
   }
   // Allocate a notification only while a confirmed handoff awaits a boundary.
@@ -5195,35 +5196,28 @@ public:
     return {kj::mv(outer), kj::mv(inner), std::move(handoffRead), std::move(peerHandoffRead)};
   }
   void detachCommittedClient() {
-    if (managedInput->aborted) return;
-    managedInput->aborted = true;
+    if (managedInput->reader.aborted()) return;
+    managedInput->reader.stop();
     outerBroken = true;
-    const auto disconnected = KJ_EXCEPTION(DISCONNECTED, "the upgraded WebSocket request ended");
-    managedInput->read.cancel(disconnected);
-    managedCommands.cancel(disconnected);
+    managedCommands.cancel(KJ_EXCEPTION(DISCONNECTED, "the upgraded WebSocket request ended"));
     parkWriteTimeout = kj::none;
-    handoffRead.reset();
     kj::downcast<DetachableWebSocket>(*outer).detach();
   }
   std::shared_ptr<ManagedInput> commitLocalHandoff(kj::Own<kj::WebSocket> client, std::optional<double> ingressAt,
       std::unique_ptr<HandoffRead> nextClientRead = {}, WebSocketRelay* previous = nullptr) {
     auto& local = *managedInput->local;
     KJ_ASSERT(readyForLocalHandoff(previous) && !alsoIngress);
-    local.committed = true;
+    managedInput->reader.adopt(std::move(nextClientRead));
     local.forwarded = !ingressAt.has_value();
     // Current managed delivery events report their own limits. The opening
     // attempt has no further authority over this socket.
     hooks.limitCode = {};
-    // The public response just sent 101. It has never started its first read.
-    // Withdraw the read from the old binding before changing the managed leg.
-    managedInput->read.cancel(KJ_EXCEPTION(DISCONNECTED, "the local WebSocket was handed off"));
     auto old = kj::mv(outer);
     // A local ingress decoder was budgeted at 101. Its pending read and any
     // fragment reservations move with that socket when the relay takes it.
     if (!ingressAt) registry.accountReceive(*client);
     outer = kj::heap<DetachableWebSocket>(kj::mv(client));
     managedInput->committedRelay = this;
-    handoffRead = std::move(nextClientRead);
     if (ingressAt) {
       identity.ingressHandshakeMs = monotonicTimeMs() - *ingressAt;
       if (previous) registry.transferLocalIngress(*previous, *this);
@@ -5463,24 +5457,17 @@ private:
     using Action = ManagedSocket::Frame::Action;
     co_await timer.timeoutAfter(10 * kj::SECONDS, kj::mv(attached.promise));
     while (!closing || (innerClosed && !outerClosed)) {
-      const bool onOriginalLeg = !managedInput->local || !managedInput->local->committed;
+      const bool onOriginalLeg = !managedInput->reader.committed();
       kj::WebSocket::Message message;
       bool disconnected = false, transportError = false;
       std::optional<coworkerd::DurableSocketRefusal> refusal;
       try {
-        if (managedInput->aborted)
+        message = co_await managedInput->reader.receive(*outer);
+        // A detach can win after the read resolves but before this pump resumes.
+        if (managedInput->reader.aborted())
           kj::throwRecoverableException(KJ_EXCEPTION(DISCONNECTED, "the ingress request was canceled"));
-        if (handoffRead) {
-          co_await managedInput->read.wrap(handoffRead->wait(*outer));
-          if (managedInput->aborted)
-            kj::throwRecoverableException(KJ_EXCEPTION(DISCONNECTED, "the ingress request was canceled"));
-          message = handoffRead->take();
-          handoffRead.reset();
-        } else {
-          message = co_await managedInput->read.wrap(outer->receive(MAX_MESSAGE_BYTES));
-        }
       } catch (const kj::Exception& error) {
-        if (onOriginalLeg && managedInput->local && managedInput->local->committed) continue;
+        if (onOriginalLeg && managedInput->reader.committed()) continue;
         if (coworkerd::webSocketFrameCapacityExceeded(error)) {
           refusal = coworkerd::durableSocketRefusal(0, false);
           message = kj::WebSocket::Close{refusal->code, kj::str(refusal->reason)};
@@ -5490,7 +5477,7 @@ private:
           disconnected = outerBroken = true;
         }
       }
-      if (onOriginalLeg && managedInput->local && managedInput->local->committed) continue;
+      if (onOriginalLeg && managedInput->reader.committed()) continue;
       if (closing && !message.is<kj::WebSocket::Close>()) continue;
       std::optional<std::string_view> text;
       KJ_IF_SOME(value, message.tryGet<kj::String>()) text.emplace(value.begin(), value.size());
@@ -5501,11 +5488,11 @@ private:
         try {
           co_await outerWriter.send(*outer, kj::str(kj::arrayPtr(action.answer.data(), action.answer.size())));
         } catch (const kj::Exception&) {
-          if (!managedInput->aborted) throw;
+          if (!managedInput->reader.aborted()) throw;
         }
         managed->answered(managedOwner, action.position, wallTimeMsForTest());
         notifyHandoffProgress();
-        if (managedInput->aborted) continue;
+        if (managedInput->reader.aborted()) continue;
         ++toClient;
         continue;
       }
@@ -5540,7 +5527,7 @@ private:
       managed->complete(managedOwner, action.position);
       notifyHandoffProgress();
       if (syntheticClose != SyntheticClose::NONE) co_return;
-      if (managedInput->aborted && !closingFrame) continue;
+      if (managedInput->reader.aborted() && !closingFrame) continue;
       if (!result.delivered) {
         if (!closing && result.terminalCode == "DO_CODE_UPDATED") goAway("definition-changed");
         else if (!closing && socketLimitCode(result.terminalCode)) actorReset(result.terminalCode);

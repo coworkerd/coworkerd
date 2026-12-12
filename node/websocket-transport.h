@@ -3,6 +3,7 @@
 #include "native-resource-plan.h"
 #include <kj/async.h>
 #include <kj/compat/http.h>
+#include <memory>
 #include <string>
 
 namespace coworkerd {
@@ -103,6 +104,44 @@ private:
   kj::Maybe<kj::WebSocket::Message> message;
   kj::Maybe<kj::Exception> failure;
   kj::Maybe<kj::ForkedPromise<void>> reading;
+};
+
+// The socket owner switches its managed pump from the Binding to the public
+// decoder once. The old HTTP request may still end after the switch. Only
+// detaching the committed client may then cancel the retained receive.
+class ManagedWebSocketReader {
+public:
+  bool committed() const { return adopted; }
+  bool aborted() const { return stopped; }
+
+  void adopt(std::unique_ptr<WebSocketReadSlot> pending) {
+    KJ_REQUIRE(!adopted && !stopped, "managed WebSocket cannot change its input twice");
+    adopted = true;
+    reading.cancel(KJ_EXCEPTION(DISCONNECTED, "the local WebSocket was handed off"));
+    retained = std::move(pending);
+  }
+
+  void abortOriginal() {
+    if (!adopted) stop();
+  }
+  void stop() {
+    if (stopped) return;
+    stopped = true;
+    reading.cancel(KJ_EXCEPTION(DISCONNECTED, "the ingress request was canceled"));
+    retained.reset();
+  }
+
+  kj::Promise<kj::WebSocket::Message> receive(kj::WebSocket& socket) {
+    if (stopped) return KJ_EXCEPTION(DISCONNECTED, "the ingress request was canceled");
+    if (!retained) return reading.wrap(socket.receive(WebSocketReadSlot::MAX_MESSAGE_BYTES));
+    auto ready = retained->wait(socket);
+    return reading.wrap(ready.then([slot = std::move(retained)] { return slot->take(); }));
+  }
+
+private:
+  bool adopted = false, stopped = false;
+  std::unique_ptr<WebSocketReadSlot> retained;
+  kj::Canceler reading;
 };
 
 // Serialize writes on each side, including writes initiated by goAway().

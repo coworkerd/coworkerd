@@ -112,6 +112,44 @@ void handoffRead(kj::WaitScope& wait) {
   KJ_REQUIRE(error != kj::none, "handoff preserves the failed receive, not a fabricated close frame");
 }
 
+void managedHandoffRead(kj::WaitScope& wait) {
+  auto binding = kj::newWebSocketPipe(), client = kj::newWebSocketPipe();
+  ManagedWebSocketReader reader;
+  auto old = reader.receive(*binding.ends[0]);
+  KJ_REQUIRE(!old.poll(wait));
+  auto retained = std::make_unique<WebSocketReadSlot>();
+  auto ready = retained->wait(*client.ends[0]);
+  client.ends[1]->send("already decoded"_kj).wait(wait);
+  ready.wait(wait);
+  reader.adopt(std::move(retained));
+  KJ_REQUIRE(old.poll(wait) && kj::runCatchingExceptions([&] { old.wait(wait); }) != kj::none);
+  reader.abortOriginal();
+  KJ_REQUIRE(reader.committed() && !reader.aborted(), "retiring the Binding canceled the new client");
+  auto first = reader.receive(*client.ends[0]);
+  KJ_REQUIRE(first.poll(wait), "the managed owner lost its retained frame");
+  KJ_REQUIRE(first.wait(wait).get<kj::String>() == "already decoded");
+  auto next = reader.receive(*client.ends[0]);
+  KJ_REQUIRE(!next.poll(wait), "the retained frame was delivered twice");
+  auto close = client.ends[1]->close(1000, "after handoff");
+  KJ_REQUIRE(next.wait(wait).get<kj::WebSocket::Close>().reason == "after handoff");
+  close.wait(wait);
+
+  auto pending = kj::newWebSocketPipe();
+  ManagedWebSocketReader detached;
+  auto slot = std::make_unique<WebSocketReadSlot>();
+  { auto paused = slot->wait(*pending.ends[0]); KJ_REQUIRE(!paused.poll(wait)); }
+  detached.adopt(std::move(slot));
+  auto receiving = detached.receive(*pending.ends[0]);
+  detached.abortOriginal();
+  KJ_REQUIRE(!receiving.poll(wait));
+  detached.stop();
+  KJ_REQUIRE(receiving.poll(wait) && kj::runCatchingExceptions([&] { receiving.wait(wait); }) != kj::none);
+  KJ_REQUIRE(detached.aborted());
+  ManagedWebSocketReader canceled;
+  canceled.abortOriginal();
+  KJ_REQUIRE(kj::runCatchingExceptions([&] { canceled.adopt(nullptr); }) != kj::none);
+}
+
 void detach(kj::WaitScope& wait) {
   auto pipe = kj::newWebSocketPipe();
   DetachableWebSocket socket(kj::mv(pipe.ends[0]));
@@ -645,6 +683,7 @@ int main(int argc, char** argv) {
   auto io = kj::setupAsyncIo();
   const std::string mode = argv[1];
   if (mode == "writer") writer(io.waitScope);
+  else if (mode == "managed-handoff-read") managedHandoffRead(io.waitScope);
   else if (mode == "handoff-read") handoffRead(io.waitScope);
   else if (mode == "detach") detach(io.waitScope);
   else if (mode == "relay-duplex") relayDuplex(io.waitScope);
