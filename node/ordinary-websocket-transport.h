@@ -23,6 +23,7 @@ public:
     // after publishing when the receiving owner has space for observations.
     std::function<kj::Maybe<kj::Promise<void>>(WebSocketFrameObservation)> message;
     std::function<std::string()> limitCode;
+    std::function<kj::Promise<std::string>()> lookupLimit;
     bool propagateAbruptClose = false;
   };
   struct State {
@@ -152,10 +153,19 @@ private:
   // request toward workerd ends after its socket (capnp closes the socket, then rethrows), so its outcome is awaited a
   // little when no limit row is there yet.
   kj::Promise<std::string> failureCode(bool failed) {
-    auto code = hooks.limitCode ? hooks.limitCode() : std::string();
+    const auto deadline = timer.now() + 1000 * kj::MILLISECONDS;
+    auto lookup = [&]() -> kj::Promise<std::string> {
+      if (hooks.limitCode) co_return hooks.limitCode();
+      if (hooks.lookupLimit && timer.now() < deadline) {
+        try { co_return co_await timer.timeoutAt(deadline, hooks.lookupLimit()); }
+        catch (const kj::Exception&) {}
+      }
+      co_return std::string();
+    };
+    auto code = co_await lookup();
     if (code.empty()) {
-      co_await innerDone.addBranch().exclusiveJoin(timer.afterDelay(1000 * kj::MILLISECONDS));
-      code = hooks.limitCode ? hooks.limitCode() : std::string();
+      if (timer.now() < deadline) co_await innerDone.addBranch().exclusiveJoin(timer.atTime(deadline));
+      code = co_await lookup();
     }
     if (code.empty() && (failed || progress.innerFailed)) code = "RESULT_UNCERTAIN";
     co_return code;

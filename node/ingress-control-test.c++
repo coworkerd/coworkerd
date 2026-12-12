@@ -19,6 +19,7 @@ struct State {
   uint64_t wall = 0;
   bool holdFailure = false;
   unsigned upgrades = 0, upgradeFinishes = 0;
+  unsigned socketCommits = 0;
   std::shared_ptr<const ExecutionClientState> clientState;
   std::shared_ptr<BindingUpgradeControl> upgrade;
   std::shared_ptr<NativeExecutionByteBudget> chargedMemory;
@@ -65,6 +66,15 @@ public:
     return kj::Function<void()>([&state = state] { state.check(); ++state.completed; });
   }
   void withdrawUpgrade() override { state.check(); KJ_REQUIRE(state.upgrade != nullptr); state.upgrade->withdraw(); }
+  void openWebSocket(kj::StringPtr, Rpc::AcceptingWebSocket::Client) override {
+    state.check();
+    ++state.socketCommits;
+  }
+  std::string webSocketLimit() override {
+    state.check();
+    KJ_REQUIRE(state.socketCommits == 1);
+    return state.limitCode;
+  }
   kj::Promise<void> watchExit() override {
     state.check(); ++state.watched;
     auto signal = kj::newPromiseAndFulfiller<void>(); state.watchGate = kj::mv(signal.fulfiller);
@@ -314,6 +324,10 @@ public:
 };
 
 void nativeUpgradeResponse(bool accept) {
+  class Commands final: public Rpc::AcceptingWebSocket::Server {
+  public:
+    kj::Promise<void> goAway(GoAwayContext) override { return kj::READY_NOW; }
+  };
   class Backend final: public kj::HttpService {
   public:
     Backend(bool accept, const kj::HttpHeaderTable& headers): accept(accept), headers(headers) {}
@@ -364,7 +378,8 @@ void nativeUpgradeResponse(bool accept) {
   auto pipe = io.provider->newTwoWayPipe(); server.accept(kj::mv(pipe.ends[0]));
   capnp::TwoPartyClient client(*pipe.ends[1]);
   TaskErrors errors; kj::TaskSet background(errors);
-  auto owner = std::make_shared<IngressExecutionHttp>(client.bootstrap().castAs<Rpc>(), factory, timer, background, memory);
+  auto rpc = client.bootstrap().castAs<Rpc>();
+  auto owner = std::make_shared<IngressExecutionHttp>(kj::cp(rpc), factory, timer, background, memory);
   HttpState http; ClientResponse response(http); kj::NullStream body;
   OpenEvent opened{nullptr, kj::READY_NOW};
   opened.httpEvents.responseStarted = [&] { ++http.nativeStarted; };
@@ -385,6 +400,13 @@ void nativeUpgradeResponse(bool accept) {
       timer.afterDelay(kj::MILLISECONDS).wait(io.waitScope);
     }
     KJ_REQUIRE(response.socket.get() != nullptr && http.nativeStarted == 1 && http.nativeFinished == 0);
+    KJ_REQUIRE(kj::runCatchingExceptions([&] { bounded(rpc.webSocketLimitRequest().send()).wait(io.waitScope); }) != kj::none);
+    auto open = rpc.openWebSocketRequest();
+    open.setOwner(kj::heap<Commands>());
+    bounded(open.send()).wait(io.waitScope);
+    state.limitCode = "CPU_LIMIT_EXCEEDED";
+    auto limit = bounded(rpc.webSocketLimitRequest().send()).wait(io.waitScope);
+    KJ_REQUIRE(limit.getCode() == "CPU_LIMIT_EXCEEDED" && state.socketCommits == 1);
     lease->close();
     bounded(response.socket->send("echo"_kj)).wait(io.waitScope);
     KJ_REQUIRE(bounded(response.socket->receive()).wait(io.waitScope).get<kj::String>() == "echo");

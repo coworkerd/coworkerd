@@ -52,6 +52,7 @@ public:
     KJ_FAIL_REQUIRE("this preparation has no accepting WebSocket owner");
   }
   virtual void webSocketProgress() { KJ_FAIL_REQUIRE("this preparation has no WebSocket reports"); }
+  virtual std::string webSocketLimit() { KJ_FAIL_REQUIRE("this preparation has no WebSocket process"); }
   virtual void rpcEvent(ExecutionRpcEvent, const std::string&, uint64_t) {
     KJ_FAIL_REQUIRE("this preparation does not support JS RPC");
   }

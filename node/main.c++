@@ -11753,6 +11753,11 @@ public:
     KJ_REQUIRE(socket != nullptr);
     socket->consume();
   }
+  std::string webSocketLimit() override {
+    KJ_REQUIRE(socket != nullptr);
+    slot->process->snapshotAfterFailure();
+    return limitCode();
+  }
   kj::Promise<coworkerd::IngressFailureResolution> failure(coworkerd::IngressExecutionFailure value) override {
     server.drainExecutionReports();
     auto error = coworkerd::tagRpcError(

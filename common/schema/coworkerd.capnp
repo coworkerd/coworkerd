@@ -1387,6 +1387,7 @@ interface IngressExecutionControl {
   # Worker 101 metadata and a close command capability reach CONTROL.
   openWebSocket @7 (protocol :Text, owner :AcceptingWebSocket) -> ();
   webSocketProgress @8 () -> ();
+  webSocketLimit @9 () -> (code :Text);
   interface AcceptingWebSocket {
     goAway @0 (cause :Text) -> ();
   }

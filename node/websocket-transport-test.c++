@@ -323,6 +323,33 @@ void relayFailure(kj::WaitScope& wait) {
       transport.state().cause == "ingress-lost" && transport.closeCode() == 1006);
 }
 
+void relayRemoteLimit(kj::WaitScope& wait) {
+  for (const bool reply: {true, false}) {
+    kj::TimerImpl timer(kj::origin<kj::TimePoint>());
+    auto client = kj::newWebSocketPipe(), worker = kj::newWebSocketPipe();
+    auto policy = kj::newPromiseAndFulfiller<std::string>();
+    unsigned queries = 0;
+    OrdinaryWebSocketTransport transport(timer, *client.ends[1], *worker.ends[0], true, false,
+        {.lookupLimit = [&] {
+          ++queries;
+          return kj::mv(policy.promise);
+        }});
+    auto running = transport.run();
+    KJ_REQUIRE(!running.poll(wait));
+    worker.ends[1]->abort();
+    auto closed = client.ends[0]->receive();
+    KJ_REQUIRE(!closed.poll(wait) && queries == 1);
+    if (reply) policy.fulfiller->fulfill(std::string("MEMORY_LIMIT_EXCEEDED"));
+    else timer.advanceTo(timer.now() + kj::SECONDS);
+    auto closedMessage = closed.wait(wait);
+    auto& close = closedMessage.get<kj::WebSocket::Close>();
+    KJ_REQUIRE(close.code == 1011 && close.reason == (reply ? "MEMORY_LIMIT_EXCEEDED" : "RESULT_UNCERTAIN"));
+    client.ends[0]->close(1011, "acknowledged").wait(wait);
+    running.wait(wait);
+    KJ_REQUIRE(queries == 1 && transport.state().cause == (reply ? "limit" : "worker-lost"));
+  }
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -336,5 +363,6 @@ int main(int argc, char** argv) {
   else if (mode == "relay-close") relayClose(io.waitScope);
   else if (mode == "relay-observation-backpressure") relayObservationBackpressure(io.waitScope);
   else if (mode == "relay-failure") relayFailure(io.waitScope);
+  else if (mode == "relay-remote-limit") relayRemoteLimit(io.waitScope);
   else KJ_FAIL_REQUIRE("unknown case", mode.c_str());
 }

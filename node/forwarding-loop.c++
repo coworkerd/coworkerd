@@ -289,6 +289,12 @@ public:
     policy->webSocketProgress();
     return kj::READY_NOW;
   }
+  kj::Promise<void> webSocketLimit(WebSocketLimitContext context) override {
+    KJ_REQUIRE(socketOpened, "WebSocket limit query precedes the commit");
+    const auto code = policy->webSocketLimit();
+    context.getResults().setCode(code.c_str());
+    return kj::READY_NOW;
+  }
   kj::Promise<void> rpcEvent(RpcEventContext context) override {
     KJ_REQUIRE(!upgradeHandedOff, "receiving owner cannot report a handed-off execution");
     auto params = context.getParams();
@@ -1822,6 +1828,10 @@ public:
     if (completed) completed((timer.now() - kj::origin<kj::TimePoint>()) / kj::NANOSECONDS);
     transport = std::make_unique<OrdinaryWebSocketTransport>(timer, *client, *worker, true, false,
         OrdinaryWebSocketTransport::Hooks{.message = [this](WebSocketFrameObservation event) { return publish(event); },
+          .lookupLimit = [this]() -> kj::Promise<std::string> {
+            const auto reply = co_await control.webSocketLimitRequest().send();
+            co_return reply.getCode().cStr();
+          },
           .propagateAbruptClose = true});
     if (workerSettled) transport->innerSettled(workerFailed);
     if (closeCause) transport->goAway(*closeCause);
