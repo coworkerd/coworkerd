@@ -136,7 +136,7 @@ export async function websocketControlStall(cluster, expectProgress) {
   }
 }
 
-export async function websocketPlacedPeerFallback(cluster) {
+export async function websocketPlacedPeerFallback(cluster, pauseIngress = false) {
   const [ingress, home] = cluster.nodes;
   const tenant = await cluster.tenant('websocket-placed-fallback');
   const rank = (worker, node) => createHash('sha256').update(`${tenant.name}/${worker}\0${node}`).digest().readBigUInt64BE();
@@ -159,6 +159,13 @@ export async function websocketPlacedPeerFallback(cluster) {
 
   const url = new URL(path, cluster.urls[ingress]);
   url.protocol = 'ws:';
+  const gate = (...args) => cluster.compose(['exec', '-T', ingress, ...args]);
+  const stateFile = '/tmp/control-gate/state';
+  const releaseFile = '/tmp/control-gate/release';
+  if (pauseIngress) {
+    await gate('mkdir', '-p', '/tmp/control-gate');
+    await gate('rm', '-f', stateFile, releaseFile);
+  }
   const socket = new WebSocket(url);
   const signal = AbortSignal.any([cluster.signal, AbortSignal.timeout(25_000)]);
   const check = count => eventually(`forwarded WebSocket places reach ${count}`, async () => {
@@ -170,18 +177,42 @@ export async function websocketPlacedPeerFallback(cluster) {
     assert.equal(back.webSockets.execution.open, count);
     assert.equal(back.webSockets.inUse, 0);
   });
+  let pause;
   try {
     await once(socket, 'open', {signal});
     await check(1);
-    const message = once(socket, 'message', {signal});
+    if (pauseIngress) {
+      pause = fetch(`${cluster.urls[ingress]}/__coworkerd/test-control-pause`, {
+        method: 'POST', headers: {authorization: `Bearer ${cluster.management}`}, signal,
+      });
+      void pause.catch(() => {});
+      await eventually('ingress CONTROL is paused outside the accepting loop', async () => {
+        assert.equal(await gate('cat', stateFile), 'paused');
+      }, {timeout: 5000, interval: 25});
+    }
+    const echoSignal = pauseIngress ? AbortSignal.any([signal, AbortSignal.timeout(5000)]) : signal;
+    const message = once(socket, 'message', {signal: echoSignal});
     socket.send('placed');
-    assert.equal((await message)[0].data, `${home}:placed`);
+    const [echo] = await message.catch(error => {
+      if (!pauseIngress || signal.aborted) throw error;
+      throw new Error('peer WebSocket still depends on paused ingress CONTROL', {cause: error});
+    });
+    assert.equal(echo.data, `${home}:placed`);
+    if (pause) {
+      assert.equal(await gate('cat', stateFile), 'paused');
+      await gate('touch', releaseFile);
+      const resumed = await pause;
+      assert.equal(resumed.status, 200);
+      assert.equal(await resumed.text(), 'resumed\n');
+    }
     const close = once(socket, 'close', {signal});
     socket.close(1000, 'done');
     assert.equal((await close)[0].code, 1000);
     await check(0);
   } finally {
+    if (pause) await gate('touch', releaseFile).catch(() => {});
     if (socket.readyState === WebSocket.OPEN) socket.close();
+    if (pause) await pause.catch(() => {});
   }
 }
 

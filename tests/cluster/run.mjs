@@ -294,12 +294,18 @@ function defaultSuites() {
           COWORKERD_TEST_CONTROL_GATE: '/tmp/control-gate' }),
       },
     })),
-    { selected: [['websocket-placed-peer-fallback', websocketPlacedPeerFallback]], options: {
-      delayRecoveryPeers: true, platformFixture: () => [],
-      configureNode: node => ({ processPool: { count: 1 }, durableObjects: { processes: 0, peers: 0 },
-        ...(node === 'node-1' && { ingressPlacement: true, placement: { homeProbability: 1 } }) }),
-      nodeEnvironment: node => node === 'node-1' ? { COWORKERD_FORWARDING_LOOPS_FOR_TEST: '2' } : {},
-    } },
+    ...[false, true].map(pauseIngress => ({
+      selected: [[pauseIngress ? 'websocket-accepting-peer-control-stall' : 'websocket-placed-peer-fallback',
+        cluster => websocketPlacedPeerFallback(cluster, pauseIngress)]],
+      options: {
+        delayRecoveryPeers: true, platformFixture: () => [],
+        ...(pauseIngress && { nodeComposeResources: { cpus: 2 } }),
+        configureNode: node => ({ processPool: { count: 1 }, durableObjects: { processes: 0, peers: 0 },
+          ...(node === 'node-1' && { ingressPlacement: true, placement: { homeProbability: 1 } }) }),
+        nodeEnvironment: node => node === 'node-1' ? { COWORKERD_FORWARDING_LOOPS_FOR_TEST: '2',
+          ...(pauseIngress && { COWORKERD_TEST_CONTROL_GATE: '/tmp/control-gate' }) } : {},
+      },
+    })),
     { selected: [['websocket-accepting-cpu-limit', websocketAcceptingCpuLimit]], options: {
       singleNode: true, platformFixture: () => [], nodeComposeResources: { cpus: 2 },
       configureNode: () => ({ ingressPlacement: true, loadCheck: false, quarantineProcesses: 0,

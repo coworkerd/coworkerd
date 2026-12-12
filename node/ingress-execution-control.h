@@ -33,6 +33,7 @@ struct IngressFailureResolution {
 struct OpenedAcceptingWebSocket {
   std::string invocation;
   bool handoffAllowed = false;
+  bool execution = true;
 };
 
 // Implemented and destroyed only on CONTROL. Transport owners hold its private

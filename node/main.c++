@@ -11660,18 +11660,29 @@ public:
   AcceptingSocketRegistration(ServerCore& server, std::shared_ptr<AdmissionSlot> slot,
       std::shared_ptr<PreparedIngressLifetime> life, std::shared_ptr<coworkerd::WebSocketPolicyReports> reports)
       : server(server), slot(std::move(slot)), life(std::move(life)), reports(std::move(reports)),
-        invocation(this->slot->process->invocationId), leaseGeneration(this->slot->leaseGeneration) {
-    role = WebSocketRegistry::Role::EXECUTION;
-    alsoIngress = true;
-    tenant = this->life->socket->tenant;
-    processId = this->slot->process->processId;
-    generation = this->slot->process->generation;
+        invocation(this->slot ? this->slot->process->invocationId : this->life->socket->treeId),
+        leaseGeneration(this->slot ? this->slot->leaseGeneration : InvocationLeaseGeneration{}) {
+    const auto& ingress = *this->life->socket;
+    tenant = ingress.tenant;
     identity.nodeId = server.placementConfig().serverId;
-    identity.workerId = this->slot->process->workerId;
-    identity.versionId = this->slot->process->versionId;
-    identity.treeId = this->slot->process->treeId;
-    identity.invocationId = invocation;
-    identity.peerNodeId = identity.nodeId;
+    if (this->slot) {
+      const auto& process = *this->slot->process;
+      role = WebSocketRegistry::Role::EXECUTION;
+      alsoIngress = true;
+      processId = process.processId;
+      generation = process.generation;
+      identity.workerId = process.workerId;
+      identity.versionId = process.versionId;
+      identity.treeId = process.treeId;
+      identity.invocationId = invocation;
+      identity.peerNodeId = identity.nodeId;
+    } else {
+      identity.workerId = ingress.workerId;
+      identity.versionId = ingress.versionId;
+      identity.treeId = ingress.treeId;
+      identity.forwarded = true;
+      identity.peerNodeId = ingress.executingNodeId;
+    }
   }
   ~AcceptingSocketRegistration() {
     if (!registered) return;
@@ -11690,6 +11701,13 @@ public:
     startedAt = monotonicTimeMs();
     identity.protocol = protocol.cStr();
     identity.handshakeMs = startedAt - life->socket->receivedAtMonotonicMs;
+    if (!slot) {
+      server.webSockets().opened(*this);
+      registered = true;
+      life->lease->beginDrain();
+      WebSocketRelay::logConnection(role, identity, tenant, processId, generation);
+      return {invocation, false, false};
+    }
     identity.ingressHandshakeMs = identity.handshakeMs;
     slot->decide(true);
     slot->process->setWebSocketUpgraded(true);
@@ -11707,7 +11725,7 @@ public:
   }
   void consume(coworkerd::WebSocketPolicyReports::Progress progress) {
     if (!registered) return;
-    server.receiveSocketMessage(invocation, leaseGeneration, progress.latest, true);
+    if (slot) server.receiveSocketMessage(invocation, leaseGeneration, progress.latest, true);
     if (progress.closed) {
       if (auto terminal = reports->takeTerminal()) close(*terminal);
     }
@@ -11724,11 +11742,18 @@ public:
 private:
   void close(const coworkerd::WebSocketPolicyReports::Terminal& terminal) {
     registered = false;
-    server.unregisterSocketReports(invocation);
     WebSocketRegistry::Ended ended{terminal.code, terminal.direction.data(), terminal.cause.data(),
         terminal.toWorker, terminal.toClient};
     if (ended.direction.empty()) ended.direction = "node";
-    if (ended.cause.empty() && terminal.abandoned) ended.cause = "ingress-lost";
+    if (ended.cause.empty() && terminal.abandoned) ended.cause = slot ? "ingress-lost" : "client-lost";
+    const auto duration = monotonicTimeMs() - startedAt;
+    if (!slot) {
+      server.webSockets().closed(*this, ended);
+      WebSocketRelay::logConnection(role, identity, tenant, processId, generation, &ended, terminal.reason.data(), duration);
+      life->socket.reset();
+      return;
+    }
+    server.unregisterSocketReports(invocation);
     auto ingress = ended;
     if (ended.cause == "ingress-lost") ingress.cause = "client-lost";
     else if (ended.cause == "rotation" || ended.cause == "limit" || ended.cause == "worker-lost") {
@@ -11736,7 +11761,6 @@ private:
       ingress.cause.clear();
     }
     server.webSockets().closed(*this, ended, ingress);
-    const auto duration = monotonicTimeMs() - startedAt;
     WebSocketRelay::logConnection(role, identity, tenant, processId, generation, &ended, terminal.reason.data(), duration);
     WebSocketRelay::logConnection(WebSocketRegistry::Role::INGRESS, identity, tenant, processId, generation,
         &ingress, terminal.reason.data(), duration);
@@ -11895,19 +11919,34 @@ class RemoteIngressExecutionPolicy final: public coworkerd::IngressExecutionPoli
 public:
   RemoteIngressExecutionPolicy(ServerCore& server, const kj::HttpHeaderTable& headers,
       std::shared_ptr<PreparedIngressLifetime> life, std::string targetServerId,
-      std::string targetKey, double deadline, std::shared_ptr<ProxyIngressState> proxyState)
+      std::string targetKey, double deadline, std::shared_ptr<ProxyIngressState> proxyState,
+      std::shared_ptr<coworkerd::WebSocketPolicyReports> socketReports)
       : server(server), headers(headers), life(std::move(life)),
         targetServerId(std::move(targetServerId)), targetKey(std::move(targetKey)),
-        deadline(deadline), proxyState(std::move(proxyState)) {}
+        deadline(deadline), proxyState(std::move(proxyState)), socketReports(std::move(socketReports)) {}
   ~RemoteIngressExecutionPolicy() noexcept(false) override {
     if (proxyState) proxyState->deactivate();
   }
   kj::Promise<void> watchExit() override {
     auto exit = server.ingressCutoff();
-    if (life->lease) exit = kj::mv(exit).exclusiveJoin(life->lease->whenClosed().then([]() -> kj::Promise<void> {
+    if (life->lease) exit = kj::mv(exit).exclusiveJoin(life->lease->whenClosed().then([this]() -> kj::Promise<void> {
+      if (socket) return kj::NEVER_DONE;
       return KJ_EXCEPTION(DISCONNECTED, "caller lease ended during execution");
     }));
     return exit;
+  }
+  coworkerd::OpenedAcceptingWebSocket openWebSocket(kj::StringPtr protocol,
+      rpc::IngressExecutionControl::AcceptingWebSocket::Client owner, std::string_view handoffNonce) override {
+    KJ_REQUIRE(socketReports && life->socket && life->socket->forwarded && socket == nullptr,
+        "peer ingress has no reserved WebSocket preparation");
+    auto registration = std::make_unique<AcceptingSocketRegistration>(server, nullptr, life, socketReports);
+    auto opened = registration->open(protocol, kj::mv(owner), handoffNonce);
+    socket = std::move(registration);
+    return opened;
+  }
+  void webSocketProgress(coworkerd::WebSocketPolicyReports::Progress progress) override {
+    KJ_REQUIRE(socket != nullptr);
+    socket->consume(progress);
   }
   kj::Promise<coworkerd::IngressFailureResolution> failure(coworkerd::IngressExecutionFailure value) override {
     auto error = coworkerd::tagRpcError(
@@ -11923,6 +11962,7 @@ public:
     co_return refusal(503, "RESULT_UNCERTAIN", reason, deadline);
   }
   void responseDone(int64_t, uint64_t) override {
+    life->socket.reset();
     life->end();
     pathMark(life->timing, "response-end");
     if (life->timing) life->timing->emit();
@@ -11945,6 +11985,8 @@ private:
   std::string targetKey;
   double deadline;
   std::shared_ptr<ProxyIngressState> proxyState;
+  std::shared_ptr<coworkerd::WebSocketPolicyReports> socketReports;
+  std::unique_ptr<AcceptingSocketRegistration> socket;
 };
 
 class GatewayService final: public coworkerd::SelectedIngressOwner, public kj::HttpServerCallbacks {
@@ -12295,9 +12337,7 @@ private:
         co_return OpenEvent{nullptr, kj::READY_NOW};
       };
       std::function<kj::Promise<InvocationAttempt>(std::string, RemoteInvocationData)> remoteOpen;
-      // A peer upgrade still owns its legacy peer relay. Retain the existing
-      // peer open path until both upgraded legs can be transferred together.
-      if (!upgrade && opener->supportsPeerAttempts()) {
+      if (opener->supportsPeerAttempts()) {
         remoteOpen = [&](std::string targetServerId, RemoteInvocationData invocation)
             -> kj::Promise<InvocationAttempt> {
           const auto& config = server.placementConfig();
@@ -12341,7 +12381,7 @@ private:
           auto proxyState = std::make_shared<ProxyIngressState>(server);
           auto policy = kj::heap<RemoteIngressExecutionPolicy>(
               server, headerTable, life, targetServerId, selection.version->key(),
-              invocation.expiresAtMonotonicMs, proxyState);
+              invocation.expiresAtMonotonicMs, proxyState, selected->socketReports);
           auto outcome = co_await opener->openPeer(std::move(attempt), kj::mv(policy));
           if (outcome.remoteInvocationBytes != 0) {
             server.observeRemoteInvocationSize(outcome.remoteInvocationBytes, outcome.remoteInvocationPinCount);
@@ -12351,6 +12391,10 @@ private:
             case Outcome::ACCEPTED:
               proxyState->activate();
               life->nativeLeaseReports = true;
+              if (life->socket) {
+                life->socket->forwarded = true;
+                life->socket->executingNodeId = targetServerId;
+              }
               peerOpened = true;
               co_return InvocationAttempt{nullptr, std::nullopt, false, false,
                   outcome.attemptStartedAtMs, outcome.sessionOpenedAtMs, identity};

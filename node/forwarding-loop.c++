@@ -289,6 +289,7 @@ public:
     auto result = context.getResults();
     result.setInvocationId(opened.invocation.c_str());
     result.setHandoffAllowed(opened.handoffAllowed);
+    result.setExecution(opened.execution);
     return kj::READY_NOW;
   }
   kj::Promise<void> webSocketProgress(WebSocketProgressContext context) override {
@@ -1357,9 +1358,14 @@ public:
       auto service = policy->wrap(kj::mv(inner));
       OpenEvent peerOpened{nullptr, kj::READY_NOW};
       peerOpened.requestReleased = std::exchange(release, {});
+      peerOpened.responseCompleted = [lease = lease](int64_t at) {
+        lease->beginDrainAt(kj::origin<kj::TimePoint>() + at * kj::NANOSECONDS);
+      };
+      auto hooks = acceptingIngressHooks(*policy, peerOpened, selected->socketReports, headers,
+          response, timer, background, memory, socketReports);
       syncPeerCounters();
       co_return co_await relayExecutionHttp(background, kj::mv(service), std::move(peerOpened), lease, timer,
-          method, kj::str("http://", selected->host.c_str(), url), headers.clone(), body, response, policy->hooks());
+          method, kj::str("http://", selected->host.c_str(), url), headers.clone(), body, response, std::move(hooks));
     }
     auto http = opened.dispatcher.getHttpServiceRequest().send();
     const bool bindingUpgrade = selected->binding && method == kj::HttpMethod::GET && headers.isWebSocket();
@@ -1921,7 +1927,8 @@ public:
     KJ_DEFER(if (socketReports) socketReports->close(invocation));
     client = response.acceptWebSocket(publicHeaders);
     if (completed) completed((timer.now() - kj::origin<kj::TimePoint>()) / kj::NANOSECONDS);
-    transport = std::make_unique<OrdinaryWebSocketTransport>(timer, *client, *worker, true, false,
+    const bool execution = opened.getExecution();
+    transport = std::make_unique<OrdinaryWebSocketTransport>(timer, *client, *worker, execution, !execution,
         OrdinaryWebSocketTransport::Hooks{.message = [this](WebSocketFrameObservation event) { publish(event); },
           .lookupLimit = [this]() -> kj::Promise<std::string> {
             const auto reply = co_await control.webSocketLimitRequest().send();

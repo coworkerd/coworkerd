@@ -1387,7 +1387,7 @@ interface IngressExecutionControl {
   # Worker 101 metadata and a close command capability reach CONTROL.
   # A private handoff nonce only enables preparation for this invocation.
   openWebSocket @7 (protocol :Text, owner :AcceptingWebSocket, handoffNonce :Text)
-      -> (invocationId :Text, handoffAllowed :Bool);
+      -> (invocationId :Text, handoffAllowed :Bool, execution :Bool = true);
   # Cumulative inbound messages and the observation time of the last one.
   webSocketProgress @8 (through :UInt64, observedAtNanos :Int64, closed :Bool) -> ();
   webSocketLimit @9 () -> (code :Text);
