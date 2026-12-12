@@ -253,7 +253,7 @@ target_link_libraries(coworkerd-durable-channel-test PRIVATE common kj-tls-local
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   target_link_options(coworkerd-durable-channel-test PRIVATE
     "LINKER:--wrap=fsync" "LINKER:--wrap=fdatasync" "LINKER:--wrap=close" "LINKER:--wrap=writev"
-    "LINKER:--wrap=pread")
+    "LINKER:--wrap=pread" "LINKER:--wrap=recv")
 endif()
 
 # This gate runs the already built unit/component tests without starting a cluster.
@@ -351,6 +351,12 @@ add_test(NAME durable-object-boundary COMMAND coworkerd-durable-channel-test obj
 add_test(NAME durable-seed-boundary COMMAND coworkerd-durable-channel-test seed-boundary)
 add_test(NAME durable-process-end COMMAND coworkerd-durable-channel-test process-end)
 add_test(NAME durable-peer-boundary COMMAND coworkerd-durable-channel-test peer-boundary)
+add_test(NAME durable-log-ends-in-flight COMMAND coworkerd-durable-channel-test log-ends-in-flight)
+add_test(NAME durable-log-cannot-go-on COMMAND coworkerd-durable-channel-test log-cannot-go-on)
+add_test(NAME durable-log-short-silences COMMAND coworkerd-durable-channel-test log-short-silences)
+add_test(NAME durable-log-stands-still COMMAND coworkerd-durable-channel-test log-stands-still)
+add_test(NAME durable-log-loop-trace COMMAND coworkerd-durable-channel-test log-loop-trace)
+add_test(NAME durable-peer-limits COMMAND coworkerd-durable-channel-test peer-limits)
 add_test(NAME durable-index COMMAND coworkerd-durable-channel-test index)
 add_test(NAME durable-tail-equivalence COMMAND coworkerd-durable-channel-test tail)
 add_test(NAME durable-tail-negative-controls COMMAND coworkerd-durable-channel-test tail-negative)
@@ -479,7 +485,7 @@ foreach(case nonce-replay key-retirement peer-replacement loss-and-avoidance pur
 endforeach()
 add_executable(coworkerd-loop-mailbox-test EXCLUDE_FROM_ALL node/loop-mailbox-test.c++)
 target_link_libraries(coworkerd-loop-mailbox-test PRIVATE common)
-foreach(case order turns closed signal value question question-closed object)
+foreach(case order turns closed signal value question question-closed second-asker ended object in-flight)
   add_test(NAME node-loop-mailbox-${case} COMMAND coworkerd-loop-mailbox-test ${case})
   set_tests_properties(node-loop-mailbox-${case} PROPERTIES TIMEOUT 10)
 endforeach()
@@ -518,7 +524,7 @@ add_executable(coworkerd-membership-test EXCLUDE_FROM_ALL node/membership-test.c
 target_include_directories(coworkerd-membership-test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/node")
 target_link_libraries(coworkerd-membership-test PRIVATE common)
 foreach(case control-plane-member-order control-plane-startup-retry lease-ended-event lease-closed-before-removal
-    lease-judged-by-two-threads)
+    lease-judged-by-two-threads heartbeat-withheld)
   add_test(NAME node-membership-${case} COMMAND coworkerd-membership-test ${case})
   set_tests_properties(node-membership-${case} PROPERTIES TIMEOUT 30)
 endforeach()

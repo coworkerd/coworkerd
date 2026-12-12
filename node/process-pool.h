@@ -164,7 +164,8 @@ public:
   uint32_t resetDurable(const std::string& reason);
   kj::Promise<uint32_t> resetDurableAndWait(const std::string& reason, kj::Duration timeout);
   // The drain's close of the durable processes alone (as closeAll() closes every process), before the node lets its
-  // shards go: no durable generation starts from then on. Resolves with the record once they exited.
+  // shards go: no durable generation starts from then on. Resolves with the record once they exited. The log may still
+  // read what they wrote last: its stop comes after that and has a limit, so nothing here waits for the log.
   kj::Promise<std::string> closeDurable(double deadlineMonotonicMs);
   // The Durable Object log channel (node/durable-log.h): a durable process inherits one end of a socket under
   // descriptor 9 and ships its objects' WAL frames over it. The settings the processes read come from the same block.

@@ -6,6 +6,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <stdexcept>
+#include <string>
 #include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
@@ -53,7 +54,8 @@ struct Trace {
   Record data[CAPACITY];
 };
 
-inline Trace* trace = nullptr;
+// Each event loop that is traced writes to a file of its own.
+inline thread_local Trace* trace = nullptr;
 
 inline uint64_t clockNs(clockid_t clock) {
   timespec now{};
@@ -61,10 +63,11 @@ inline uint64_t clockNs(clockid_t clock) {
   return uint64_t(now.tv_sec) * 1000000000 + now.tv_nsec;
 }
 
-inline void openTrace() {
-  const char* path = std::getenv("COWORKERD_EVENT_LOOP_TRACE");
-  if (!path || !*path) return;
-  const int fd = open(path, O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0600);
+inline void openTrace(const char* suffix = "") {
+  const char* configured = std::getenv("COWORKERD_EVENT_LOOP_TRACE");
+  if (!configured || !*configured) return;
+  const auto path = std::string(configured) + suffix;
+  const int fd = open(path.c_str(), O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0600);
   if (fd < 0) throw std::runtime_error("could not create event loop trace");
   auto buffer = ftruncate(fd, sizeof(Trace)) == 0
       ? mmap(nullptr, sizeof(Trace), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;

@@ -19,6 +19,7 @@
 #include <kj/debug.h>
 #include <kj/io.h>
 #include <openssl/evp.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/resource.h>
@@ -1338,7 +1339,7 @@ DurableLog::DurableLog(Settings settingsParam, const ObjectStoreConfig& storeCon
   if (const auto* v = std::getenv("COWORKERD_SLOW_FLUSH_FOR_TEST"); v != nullptr && *v != '\0') slowFlushForTest = v;
   if (const auto* v = std::getenv("COWORKERD_HOLD_PEER_ACK_FOR_TEST"); v != nullptr) peerAckGateForTest = v;
   if (const auto* v = std::getenv("COWORKERD_CUT_DURABLE_CHANNEL_FOR_TEST"); v != nullptr) cutChannelForTest = v;
-  if (settings.objectStore && !storeConfig.endpoint.empty()) {
+  if (enabled(settings, storeConfig)) {
     store.emplace(storeConfig, network, timer);
     workerStoreConfig = storeConfig;
     segmentCache = std::make_unique<SegmentDecodeCache>([this](std::string key) { return store->get(std::move(key)); },
@@ -1372,8 +1373,10 @@ void DurableLog::taskFailed(kj::Exception&& error) {
 }
 
 void DurableLog::log(const std::string& event, const std::string& fields) const {
-  std::cout << "[do-log] {\"event\":" << quote(event) << ",\"nodeId\":" << quote(settings.nodeId) << ",\"nodeEpoch\":\""
-            << nodeEpoch << "\"" << (fields.empty() ? "" : "," + fields) << "}" << std::endl;
+  auto line = "[do-log] {\"event\":" + quote(event) + ",\"nodeId\":" + quote(settings.nodeId) + ",\"nodeEpoch\":\"" +
+      std::to_string(nodeEpoch) + "\"" + (fields.empty() ? "" : "," + fields) + "}";
+  if (hooks.line) hooks.line(std::move(line));
+  else std::cout << line << std::endl;
 }
 
 kj::Promise<std::vector<std::filesystem::path>> DurableLog::objectDirectories(std::error_code& code, bool slice) {
@@ -2469,11 +2472,19 @@ void DurableLog::closeChannel(const std::string& processId) {
   // The coroutine borrows this Channel and its stream. Cancel it before the map entry is destroyed.
   channel.reader = nullptr;
   if (!channel.failed && channel.stream.get() != nullptr) {  // none: a test has cut the channel
-    // Not until the end of the stream: somebody else may have inherited the process's end and hold it open.
+    // All that the process wrote is in the socket by now. Not until the end of the stream: somebody else may have
+    // inherited the process's end, hold it open and even go on writing.
     const int fd = KJ_ASSERT_NONNULL(channel.stream->getFd());
+    int left = 0;
+    KJ_SYSCALL(::ioctl(fd, FIONREAD, &left));
     char bytes[65536];
-    for (ssize_t read; (read = ::recv(fd, bytes, sizeof(bytes), MSG_DONTWAIT)) > 0 || (read < 0 && errno == EINTR);)
-      if (read > 0) channel.inbox.append(bytes, size_t(read));
+    while (left > 0) {
+      const auto read = ::recv(fd, bytes, std::min(size_t(left), sizeof(bytes)), MSG_DONTWAIT);
+      if (read < 0 && errno == EINTR) continue;
+      if (read <= 0) break;
+      channel.inbox.append(bytes, size_t(read));
+      left -= int(read);
+    }
   }
   channelEnded(channel, "the durable process was closed");
   auto ended = channels.extract(found);
@@ -3080,7 +3091,7 @@ kj::Promise<void> DurableLog::writeLogBatch(std::vector<LogAppend> batch, bool f
   };
   const auto epoch = nodeEpoch;
   auto outcome = co_await logWorker->submit(
-      [batch = std::move(batch), flush, epoch, limit = recordLimitBytes(), trigger = slowFlushForTest](int& fd) {
+      [batch = std::move(batch), flush, epoch, limit = recordLimitBytes(settings.config), trigger = slowFlushForTest](int& fd) {
     auto fail = [&](int error, size_t partialBytes, bool flushFailed) {
       if (fd >= 0) ::close(std::exchange(fd, -1));
       return Outcome{error, partialBytes, flushFailed, std::nullopt, {}};
@@ -3193,15 +3204,15 @@ void DurableLog::failLogWrites(const std::string& reason) {
     if (auto* object = objectOf(name)) markRepair(*object, reason);
 }
 
-uint64_t DurableLog::recordLimitBytes() const {
+uint64_t DurableLog::recordLimitBytes(const DurableLogConfig& config) {
   // The local FD uses UInt32 lengths. The fragment cap and peer RPC reader
   // are tighter bounds.
   const auto rawLimit = std::min({uint64_t(capnp::ReaderOptions().traversalLimitInWords * sizeof(capnp::word)),
-      uint64_t(RECORD_BYTES_LIMIT), settings.config.peerBufferBytes, uint64_t(UINT32_MAX)});
+      uint64_t(RECORD_BYTES_LIMIT), config.peerBufferBytes, uint64_t(UINT32_MAX)});
   return rawLimit > TAIL_RPC_HEADROOM_BYTES ? rawLimit - TAIL_RPC_HEADROOM_BYTES : 0;
 }
 
-uint64_t DurableLog::sqlWalFrameLimitBytes(const RootStorageRef& storage) const {
+uint64_t DurableLog::sqlWalFrameLimitBytes(const DurableLogConfig& config, const RootStorageRef& storage) {
   // takeRecord() encodes the canonical object identity, with an empty root facet
   // name. Reserve the WAL generation header that can accompany the first commit.
   LogRecord root;
@@ -3209,7 +3220,7 @@ uint64_t DurableLog::sqlWalFrameLimitBytes(const RootStorageRef& storage) const 
   root.storageId = storage.storageId;
   root.header.resize(32);
   const auto overhead = encodedLogRecordSize(root);
-  const auto limit = recordLimitBytes();
+  const auto limit = recordLimitBytes(config);
   KJ_REQUIRE(limit > overhead, "the recoverable record limit cannot fit a SQL WAL record");
   return limit - overhead;
 }
@@ -3301,7 +3312,7 @@ void DurableLog::takeRecord(Channel& channel, LogRecord&& record, uint64_t reque
   record.shardEpoch = object->shardEpoch;
   record.txn = heldFacet == object->facets.end() ? 1 : heldFacet->second.txn + 1;
   auto encoded = encodeLogRecord(record);
-  const auto limit = recordLimitBytes();
+  const auto limit = recordLimitBytes(settings.config);
   if (encoded.size() > limit) {
     ++recordLimitRefusals;
     const std::string reason = "the encoded WAL record exceeds the recoverable record limit";
@@ -7691,10 +7702,10 @@ kj::Promise<DurableLog::TailRecovery> DurableLog::fetchTails(
       const auto withinRetry = [&](auto request) {
         return retryBy ? timer.timeoutAt(*retryBy, kj::mv(request)) : kj::mv(request);
       };
-      const auto boundedPage = [&](kj::Promise<DurableTailAnswer> request,
-                                   std::shared_ptr<DurableTailConnection> active = {}) {
+      const auto boundedPage = [&]<typename Answer>(kj::Promise<Answer> request,
+                                                    std::shared_ptr<DurableTailConnection> active = {}) {
         const auto wait = retryBy ? std::max(0 * kj::MILLISECONDS, *retryBy - timer.now()) : pageWait;
-        auto timeout = timer.afterDelay(wait).then([active]() -> DurableTailAnswer {
+        auto timeout = timer.afterDelay(wait).then([active]() -> Answer {
           if (active && active->failed) active->failed();
           KJ_FAIL_REQUIRE("a tail page did not arrive within its transfer budget");
         });
@@ -7712,6 +7723,7 @@ kj::Promise<DurableLog::TailRecovery> DurableLog::fetchTails(
         ask.afterSeq = probe.after;
         ask.objectId = identity.objectId;
         DurableTailAnswer answer;
+        std::shared_ptr<void> staging;  // of a page from this node's disk, through its consumption
         auto transferAt = timer.now();
         if (probe.target.nodeId == settings.nodeId) {
           if (!owner) {
@@ -7740,7 +7752,9 @@ kj::Promise<DurableLog::TailRecovery> DurableLog::fetchTails(
           // scheduler decides whether it needs to start peer probes.
           if (answer.refusal.empty() && !disk.peerReads.empty()) {
             transferAt = timer.now();
-            answer = co_await boundedPage(readSelectedTailPage(ask, false, TAIL_ANSWER_BYTES, std::move(disk)));
+            auto held = co_await boundedPage(readSelectedTailPage(ask, false, TAIL_ANSWER_BYTES, std::move(disk)));
+            staging = std::move(held.staging);
+            answer = std::move(held);
             transferring += timer.now() - transferAt;
           }
         } else {
@@ -9040,6 +9054,25 @@ bool DurableLog::Catalog::active(const std::string& namespaceId) const {
   return found != namespaces->end() && found->second.active();
 }
 
+void DurableLog::setCatalog(Catalog applied) {
+  auto before = std::exchange(catalog, std::move(applied));
+  if (before.namespaces && catalog.namespaces && before.namespaces != catalog.namespaces)
+    tasks.add(forgetNamespaces(std::move(before.namespaces)));
+}
+
+// Drops what was learned of the shards of every namespace that was in the catalog and is not in it any more. One that
+// never was is newer than the catalog.
+kj::Promise<void> DurableLog::forgetNamespaces(std::shared_ptr<const DeploymentState::NamespaceOwners> before) {
+  StartupSlice budget(true);
+  for (const auto& [namespaceId, owner] : *before) {
+    if (!namespaceRegistered(namespaceId)) {
+      learnedShardEpochs.erase(learnedShardEpochs.lower_bound({namespaceId, 0}),
+          learnedShardEpochs.upper_bound({namespaceId, UINT32_MAX}));
+    }
+    if (budget.elapsed()) { co_await timer.afterDelay(0 * kj::MILLISECONDS); budget.reset(); }
+  }
+}
+
 bool DurableLog::namespaceRegistered(const std::string& namespaceId) const {
   return catalog.namespaces && catalog.namespaces->contains(namespaceId);
 }
@@ -9365,6 +9398,17 @@ bool DurableLog::holdIncoming(PeerBuffer& buffer, LogRecord&& record, const std:
   return inserted;
 }
 
+void DurableLog::incomingGap(uint64_t streamId) {
+  auto found = incoming.find(streamId);
+  if (found == incoming.end()) return;
+  auto& buffer = found->second;
+  ++bufferRefusals;
+  if (!buffer.receiverEpoch) return clearIncomingFragment(buffer);
+  buffer.heldRetry.reset();
+  buffer.fragmentedJournalRetry.reset();
+  buffer.needsAppendStart = true;
+}
+
 // Legacy sessions still answer after memory admission. Protected sessions can
 // only grant credit through the append worker's receipt.
 DurableLog::AppendResult DurableLog::appendIncoming(uint64_t streamId, std::string_view bytes, bool partial) {
@@ -9444,10 +9488,7 @@ kj::Promise<DurableLog::AppendResult> DurableLog::appendPersistentIncoming(
   auto owner = pendingPeerAppendCallsByOwner.find(buffer.nodeId);
   if (pendingPeerAppendCalls >= MAX_PENDING_PEER_APPEND_CALLS ||
       (owner != pendingPeerAppendCallsByOwner.end() && owner->second >= MAX_PENDING_PEER_APPEND_CALLS_PER_OWNER)) {
-    buffer.heldRetry.reset();
-    buffer.fragmentedJournalRetry.reset();
-    buffer.needsAppendStart = true;
-    ++bufferRefusals;
+    incomingGap(streamId);
     return AppendResult{0, "full: too many persistent peer append calls are pending"};
   }
   // A rejected piece leaves a gap. Previously admitted calls keep their place
@@ -10050,14 +10091,14 @@ DurableTailAnswer DurableLog::tailFor(const DurableTailAsk& ask, bool remote) {
 }
 
 namespace {
-DurableTailAnswer refuseTail(std::string reason) {
-  DurableTailAnswer answer;
+DurableHeldTail refuseTail(std::string reason) {
+  DurableHeldTail answer;
   answer.refusal = std::move(reason);
   return answer;
 }
 }
 
-kj::Promise<DurableTailAnswer> DurableLog::readRemoteTail(DurableTailAsk ask) {
+kj::Promise<DurableHeldTail> DurableLog::readRemoteTail(DurableTailAsk ask) {
   return readRemoteTailPage(std::move(ask), TAIL_ANSWER_BYTES);
 }
 
@@ -10068,19 +10109,19 @@ kj::Own<void> DurableLog::tryReservePeerTailReply() {
   return kj::heap(std::move(lease));
 }
 
-kj::Promise<DurableTailAnswer> DurableLog::readRemoteTailPage(DurableTailAsk ask, size_t pageBytes) {
+kj::Promise<DurableHeldTail> DurableLog::readRemoteTailPage(DurableTailAsk ask, size_t pageBytes) {
   return readTailPage(std::move(ask), true, pageBytes);
 }
 
-kj::Promise<DurableTailAnswer> DurableLog::readTailPage(DurableTailAsk ask, bool remote, size_t pageBytes) {
+kj::Promise<DurableHeldTail> DurableLog::readTailPage(DurableTailAsk ask, bool remote, size_t pageBytes) {
   TailDiskPage disk;
   auto answer = tailForPage(ask, remote, pageBytes, &disk);
   if (!answer.refusal.empty()) return refuseTail(std::move(answer.refusal));
-  if (disk.reads.empty() && disk.peerReads.empty()) return std::move(answer);
+  if (disk.reads.empty() && disk.peerReads.empty()) return DurableHeldTail{std::move(answer), {}};
   return readSelectedTailPage(std::move(ask), remote, pageBytes, std::move(disk));
 }
 
-kj::Promise<DurableTailAnswer> DurableLog::readSelectedTailPage(
+kj::Promise<DurableHeldTail> DurableLog::readSelectedTailPage(
     DurableTailAsk ask, bool remote, size_t pageBytes, TailDiskPage disk) {
   const auto journal = hooks.peerJournal;
   if (!disk.peerReads.empty()) {
@@ -10158,9 +10199,8 @@ kj::Promise<DurableTailAnswer> DurableLog::readSelectedTailPage(
         ",\"lastSeq\":" + std::to_string(answer.lastSeq) + ",\"journalRecords\":" +
         std::to_string(disk.peerReads.size()) + ",\"journalBytes\":" + std::to_string(journalBytes) +
         ",\"elapsedUs\":" + std::to_string(elapsed) + ",\"more\":" + (answer.more ? "true" : "false"));
-    answer.holderStaging = std::move(disk.holderPermit);
   }
-  co_return std::move(answer);
+  co_return DurableHeldTail{std::move(answer), std::move(disk.holderPermit)};
 }
 
 // A peer answering a newer owner's tail request first raises its floor for the shard,
@@ -10803,7 +10843,7 @@ std::string DurableLog::json(const std::string& alarms) const {
     }
   }
   out << "]},\"settings\":{\"confirmTimeoutMs\":" << settings.config.confirmTimeoutMs << ",\"recoverTimeoutMs\":"
-      << settings.config.recoverTimeoutMs << ",\"recordLimitBytes\":\"" << recordLimitBytes()
+      << settings.config.recoverTimeoutMs << ",\"recordLimitBytes\":\"" << recordLimitBytes(settings.config)
       << "\",\"segmentIntervalMs\":" << settings.config.segmentIntervalMs
       << ",\"segmentBytes\":\"" << settings.config.segmentBytes << "\",\"snapshotBytes\":\""
       << settings.config.snapshotBytes << "\",\"objectBytes\":\"" << settings.config.objectBytes
