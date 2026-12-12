@@ -4,6 +4,7 @@
 #include <kj/async-io.h>
 #include <kj/debug.h>
 #include <cstring>
+#include <future>
 #include <string>
 #include <vector>
 
@@ -28,6 +29,12 @@ public:
   kj::Maybe<kj::String> getPreferredExtensions(ExtensionsContext) override { return kj::none; }
   uint64_t sentByteCount() override { return 0; }
   uint64_t receivedByteCount() override { return 0; }
+  kj::Promise<void> waitForWrite() {
+    if (gate.get()) return kj::READY_NOW;
+    auto pair = kj::newPromiseAndFulfiller<void>();
+    startedWrite = kj::mv(pair.fulfiller);
+    return kj::mv(pair.promise);
+  }
   void release() { auto next = kj::mv(gate); next->fulfill(); }
   void reject() { auto next = kj::mv(gate); next->reject(KJ_EXCEPTION(DISCONNECTED, "fixture write failed")); }
   std::vector<std::string> started, finished;
@@ -38,10 +45,68 @@ private:
     started.emplace_back(kind);
     auto pair = kj::newPromiseAndFulfiller<void>();
     gate = kj::mv(pair.fulfiller);
+    if (startedWrite.get()) { auto wake = kj::mv(startedWrite); wake->fulfill(); }
     return pair.promise.then([this, borrowed] { finished.emplace_back(borrowed.begin(), borrowed.size()); });
   }
-  kj::Own<kj::PromiseFulfiller<void>> gate;
+  kj::Own<kj::PromiseFulfiller<void>> gate, startedWrite;
 };
+
+void peerTransfer(kj::AsyncIoContext& io) {
+  auto& wait = io.waitScope;
+  auto& timer = io.provider->getTimer();
+  WebSocketFrameTransfer transfer;
+  auto channel = kj::newWebSocketPipe();
+  WebSocketReadSlot pending;
+  auto first = pending.wait(*channel.ends[0]);
+  channel.ends[1]->send(kj::StringPtr("first")).wait(wait);
+  first.wait(wait);
+  auto read = transfer.from(*channel.ends[0], pending).eagerlyEvaluate(nullptr);
+  auto second = channel.ends[1]->send(kj::StringPtr("second"));
+  KJ_REQUIRE(!second.poll(wait), "the retained read must wait for its write");
+
+  auto held = kj::newPromiseAndCrossThreadFulfiller<void>();
+  std::promise<void> release;
+  auto peer = std::async(std::launch::async, [&, ready = release.get_future()] {
+    auto local = kj::setupAsyncIo();
+    auto& loop = local.waitScope;
+    auto& clock = local.provider->getTimer();
+    GatedSocket target;
+    WebSocketWriter writer;
+    auto run = transfer.to(target, writer).eagerlyEvaluate(nullptr);
+    for (unsigned i = 0; i < 3; ++i) {
+      clock.timeoutAfter(3 * kj::SECONDS, target.waitForWrite()).wait(loop);
+      if (i == 0) {
+        held.fulfiller->fulfill();
+        KJ_REQUIRE((ready.wait_for(std::chrono::seconds(3)) == std::future_status::ready));
+      }
+      target.release();
+    }
+    clock.timeoutAfter(3 * kj::SECONDS, kj::mv(run)).wait(loop);
+    KJ_REQUIRE(target.finished == std::vector<std::string>({"first", "second", "end"}));
+    KJ_REQUIRE(target.codes.size() == 1 && target.codes[0] == 1000);
+  });
+  timer.timeoutAfter(3 * kj::SECONDS, kj::mv(held.promise)).wait(wait);
+  KJ_REQUIRE(!second.poll(wait), "a held peer write permitted another read");
+  release.set_value();
+  timer.timeoutAfter(3 * kj::SECONDS, kj::mv(second)).wait(wait);
+  channel.ends[1]->close(1000, "end").wait(wait);
+  timer.timeoutAfter(3 * kj::SECONDS, kj::mv(read)).wait(wait);
+  peer.get();
+
+  // Losing the destination must wake an idle source, even without a message.
+  WebSocketFrameTransfer canceled;
+  auto idle = kj::newWebSocketPipe();
+  WebSocketReadSlot slot;
+  auto reading = canceled.from(*idle.ends[0], slot);
+  GatedSocket target;
+  WebSocketWriter writer;
+  {
+    auto writing = canceled.to(target, writer);
+    KJ_REQUIRE(!writing.poll(wait));
+  }
+  KJ_REQUIRE(reading.poll(wait));
+  KJ_REQUIRE(kj::runCatchingExceptions([&] { reading.wait(wait); }) != kj::none);
+}
 
 void writer(kj::WaitScope& wait) {
   GatedSocket socket;
@@ -726,7 +791,8 @@ int main(int argc, char** argv) {
   KJ_REQUIRE(argc == 2);
   auto io = kj::setupAsyncIo();
   const std::string mode = argv[1];
-  if (mode == "writer") writer(io.waitScope);
+  if (mode == "peer-transfer") peerTransfer(io);
+  else if (mode == "writer") writer(io.waitScope);
   else if (mode == "managed-handoff-read") managedHandoffRead(io.waitScope);
   else if (mode == "handoff-read") handoffRead(io.waitScope);
   else if (mode == "detach") detach(io.waitScope);

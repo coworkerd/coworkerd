@@ -4,6 +4,8 @@
 #include <kj/async.h>
 #include <kj/compat/http.h>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <string>
 
 namespace coworkerd {
@@ -200,5 +202,110 @@ private:
   std::string closeReason;
 };
 
+
+// The public leg and the home leg may live on different forwarding loops.
+// Use one direction per pump. Only the owned, already charged frame crosses
+// loops. The sender cannot start another receive until the socket write ends.
+class WebSocketFrameTransfer final {
+  using Signal = kj::Own<kj::CrossThreadPromiseFulfiller<void>>;
+public:
+  kj::Promise<void> from(kj::WebSocket& source, WebSocketReadSlot& pending) {
+    return watch(sourceStop, [this, &source, &pending] { return readFrames(source, pending); });
+  }
+  kj::Promise<void> to(kj::WebSocket& destination, WebSocketWriter& writer) {
+    return watch(destinationStop, [this, &destination, &writer] { return writeFrames(destination, writer); });
+  }
+  void stop() {
+    Signal a, b;
+    {
+      std::lock_guard lock(mutex);
+      if (stopped) return;
+      stopped = true;
+      frame.reset();
+      a = kj::mv(sourceStop);
+      b = kj::mv(destinationStop);
+    }
+    if (a.get()) a->reject(disconnected());
+    if (b.get()) b->reject(disconnected());
+  }
+private:
+  static kj::Exception disconnected() {
+    return KJ_EXCEPTION(DISCONNECTED, "WebSocket handoff leg stopped");
+  }
+  template <typename Start>
+  kj::Promise<void> watch(Signal& onStop, Start start) {
+    auto end = kj::newPromiseAndCrossThreadFulfiller<void>();
+    {
+      std::lock_guard lock(mutex);
+      if (stopped) kj::throwRecoverableException(disconnected());
+      KJ_REQUIRE(!onStop.get(), "duplicate WebSocket handoff leg");
+      onStop = kj::mv(end.fulfiller);
+    }
+    bool finished = false;
+    KJ_DEFER(if (!finished) stop());
+    co_await start().exclusiveJoin(kj::mv(end.promise));
+    finished = true;
+  }
+  kj::Promise<void> readFrames(kj::WebSocket& source, WebSocketReadSlot& pending) {
+    for (;;) {
+      co_await pending.wait(source);
+      auto message = pending.take();
+      const bool closing = message.is<kj::WebSocket::Close>();
+      auto done = kj::newPromiseAndCrossThreadFulfiller<void>();
+      Signal wake;
+      {
+        std::lock_guard lock(mutex);
+        KJ_REQUIRE(!stopped && !written.get() && !frame, "inactive or busy WebSocket handoff");
+        written = kj::mv(done.fulfiller);
+        frame.emplace(kj::mv(message));
+        wake = kj::mv(reader);
+      }
+      if (wake.get()) wake->fulfill();
+      co_await kj::mv(done.promise);
+      if (closing) co_return;
+    }
+  }
+  kj::Promise<void> writeFrames(kj::WebSocket& destination, WebSocketWriter& writer) {
+    for (;;) {
+      auto message = co_await receive();
+      const bool closing = message.is<kj::WebSocket::Close>();
+      KJ_IF_SOME(close, message.tryGet<kj::WebSocket::Close>()) {
+        co_await writer.close(destination, close.code, std::string(close.reason.begin(), close.reason.size()));
+      } else {
+        co_await writer.send(destination, kj::mv(message));
+      }
+      Signal done;
+      {
+        std::lock_guard lock(mutex);
+        if (stopped) co_return;
+        done = kj::mv(written);
+      }
+      done->fulfill();
+      if (closing) co_return;
+    }
+  }
+  kj::Promise<kj::WebSocket::Message> receive() {
+    for (;;) {
+      kj::Promise<void> ready = nullptr;
+      {
+        std::lock_guard lock(mutex);
+        KJ_REQUIRE(!stopped, "WebSocket handoff leg stopped");
+        if (frame) {
+          auto next = kj::mv(*frame);
+          frame.reset();
+          co_return kj::mv(next);
+        }
+        auto wait = kj::newPromiseAndCrossThreadFulfiller<void>();
+        reader = kj::mv(wait.fulfiller);
+        ready = kj::mv(wait.promise);
+      }
+      co_await kj::mv(ready);
+    }
+  }
+  std::mutex mutex;
+  std::optional<kj::WebSocket::Message> frame;
+  Signal reader, written, sourceStop, destinationStop;
+  bool stopped = false;
+};
 
 }  // namespace coworkerd
