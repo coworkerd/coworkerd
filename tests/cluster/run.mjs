@@ -49,6 +49,7 @@ import { startedLimitOutcome } from './started-limit-outcome.mjs';
 import { acceptingNativeHttp } from './accepting-native-http.mjs';
 import { acceptingNativeExit } from './accepting-native-exit.mjs';
 import { acceptingControlStall } from './accepting-control-stall.mjs';
+import { websocketControlStall } from './websocket-control-stall.mjs';
 import { configureLocalHttpRelay, forwardingLoopHttpDrain, localHttpRelay } from './local-http-relay.mjs';
 import { forwardedChildWaitUntil, forwardingLoopWebSocket } from './forwarding-loop.mjs';
 import { syscallRegression } from './syscall-cases.mjs';
@@ -267,6 +268,13 @@ function defaultSuites() {
           COWORKERD_TEST_CONTROL_GATE: '/tmp/control-gate' }),
       },
     })),
+    { selected: [['websocket-control-stall-baseline', cluster => websocketControlStall(cluster, false)]], options: {
+      singleNode: true, platformFixture: () => [],
+      configureNode: () => ({ ingressPlacement: true, loadCheck: false, quarantineProcesses: 0,
+        processPool: { count: 1 }, durableObjects: { processes: 0 } }),
+      nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: '0',
+        COWORKERD_TEST_CONTROL_GATE: '/tmp/control-gate' }),
+    } },
     { selected: [['accepting-placement-exit', acceptingNativeExit]], options: {
       singleNode: true,
       configureNode: () => ({ ingressPlacement: true, loadCheck: false, quarantineProcesses: 0,
