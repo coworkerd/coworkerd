@@ -1,4 +1,5 @@
 #include "loop-mailbox.h"
+#include "peer-caller-lease.h"
 
 #include <kj/async-io.h>
 
@@ -411,6 +412,294 @@ void inFlight() {
   }
 }
 
+struct LeaseSourceLoop {
+  explicit LeaseSourceLoop(std::shared_ptr<PeerCallerLeaseControl::Mailbox> toControl) {
+    std::promise<void> ready;
+    thread = std::thread([this, toControl = std::move(toControl), &ready]() mutable {
+      auto io = kj::setupAsyncIo();
+      auto& timer = io.provider->getTimer();
+      PeerCallerLeaseSource source(1, std::move(toControl), timer);
+      auto mailbox = std::make_shared<LoopMailbox<SourceHost>>();
+      SourceHost host{timer, source};
+      class Errors final: public kj::TaskSet::ErrorHandler {
+        void taskFailed(kj::Exception&& error) override { KJ_LOG(ERROR, error); }
+      } errors;
+      LoopEnd<SourceHost> end(host, mailbox, timer, errors);
+      cmdMailbox = mailbox;
+      ready.set_value();
+      end.closed().wait(io.waitScope);
+      // Destroy all test-held source leases on the source thread before closing source.
+      host.held.clear();
+      source.close();
+    });
+    ready.get_future().wait();
+  }
+  ~LeaseSourceLoop() { stop(); }
+  void stop() {
+    if (cmdMailbox) cmdMailbox->close();
+    if (thread.joinable()) thread.join();
+  }
+
+  struct SourceHost {
+    kj::Timer& timer;
+    PeerCallerLeaseSource& source;
+    std::map<uint64_t, std::shared_ptr<RequestLease>> held;
+  };
+
+  template <typename Func>
+  auto run(Func&& func) {
+    using R = std::invoke_result_t<Func, SourceHost&>;
+    std::promise<R> done;
+    auto fut = done.get_future();
+    cmdMailbox->send([](SourceHost& host, uintptr_t fnPtr, uintptr_t donePtr) {
+      auto& fn = *reinterpret_cast<std::decay_t<Func>*>(fnPtr);
+      auto& p = *reinterpret_cast<std::promise<R>*>(donePtr);
+      try {
+        if constexpr (std::is_void_v<R>) {
+          fn(host);
+          p.set_value();
+        } else {
+          p.set_value(fn(host));
+        }
+      } catch (...) {
+        p.set_exception(std::current_exception());
+      }
+    }, reinterpret_cast<uintptr_t>(&func), reinterpret_cast<uintptr_t>(&done));
+    return fut.get();
+  }
+
+  std::shared_ptr<LoopMailbox<SourceHost>> cmdMailbox;
+  std::thread thread;
+};
+
+void callerLease() {
+
+  auto io = kj::setupAsyncIo();
+  auto& timer = io.provider->getTimer();
+  auto& wait = io.waitScope;
+  auto waitUntil = [&](auto pred, const char* msg) {
+    const auto deadline = timer.now() + 5 * kj::SECONDS;
+    while (!pred()) {
+      KJ_REQUIRE(timer.now() < deadline, msg);
+      timer.afterDelay(1 * kj::MILLISECONDS).wait(wait);
+    }
+  };
+
+  {
+    PeerCallerLeaseControl control(timer);
+    LeaseSourceLoop src(control.mailbox());
+    auto sourceCount = [&]() { return src.run([](auto& h) { return h.source.activeSourceCountForTest(); }); };
+
+    // 1. Normal completion: 10 open leases attached and dropped without drain/end.
+    {
+      std::vector<std::shared_ptr<RequestLease>> mirrors;
+      for (int i = 0; i < 10; ++i) {
+        auto offer = src.run([](auto& h) {
+          auto lease = std::make_shared<RequestLease>(h.timer);
+          lease->attachCallerWatch(std::make_shared<Bound>());
+          return h.source.mirror(std::move(lease));
+        });
+        mirrors.push_back(control.attach(offer));
+      }
+      KJ_REQUIRE(control.activeMirrorCountForTest() == 10);
+      KJ_REQUIRE(sourceCount() == 10);
+      mirrors.clear();
+      KJ_REQUIRE(control.activeMirrorCountForTest() == 0);
+      waitUntil([&]() { return sourceCount() == 0; }, "normal completion must reap all source leases");
+    }
+
+    // 2. Unclaimed offer dropped before attach() still reaps source lease.
+    {
+      auto offer = src.run([](auto& h) {
+        auto lease = std::make_shared<RequestLease>(h.timer);
+        lease->attachCallerWatch(std::make_shared<Bound>());
+        return h.source.mirror(std::move(lease));
+      });
+      KJ_REQUIRE(sourceCount() == 1);
+      offer.reset();
+      waitUntil([&]() { return sourceCount() == 0; }, "unclaimed offer destruction must reap source lease");
+    }
+
+    // 3. Pre-attach drain (normal & abandoned) and pre-attach close.
+    {
+      auto offerNormal = src.run([](auto& h) {
+        auto lease = std::make_shared<RequestLease>(h.timer);
+        lease->attachCallerWatch(std::make_shared<Bound>());
+        auto off = h.source.mirror(lease);
+        lease->beginDrain(5 * kj::SECONDS);
+        return off;
+      });
+      auto mirrorNormal = control.attach(offerNormal);
+      timer.afterDelay(0 * kj::MILLISECONDS).wait(wait);
+      KJ_REQUIRE(mirrorNormal->isClosing() && !mirrorNormal->wasAbandoned() && !mirrorNormal->isClosed());
+      KJ_REQUIRE(mirrorNormal->remainingMs() > 0 && mirrorNormal->remainingMs() <= 5000, mirrorNormal->remainingMs());
+      mirrorNormal.reset();
+
+      auto offerAbandon = src.run([](auto& h) {
+        auto lease = std::make_shared<RequestLease>(h.timer);
+        lease->attachCallerWatch(std::make_shared<Bound>());
+        auto off = h.source.mirror(lease);
+        lease->abandon(5 * kj::SECONDS);
+        return off;
+      });
+      auto mirrorAbandon = control.attach(offerAbandon);
+      KJ_REQUIRE(mirrorAbandon->isClosing() && mirrorAbandon->wasAbandoned() && !mirrorAbandon->isClosed());
+      mirrorAbandon.reset();
+
+      auto offerClosed = src.run([](auto& h) {
+        auto lease = std::make_shared<RequestLease>(h.timer);
+        lease->attachCallerWatch(std::make_shared<Bound>());
+        auto off = h.source.mirror(lease);
+        lease->abandon(0 * kj::MILLISECONDS);
+        return off;
+      });
+      auto mirrorClosed = control.attach(offerClosed);
+      KJ_REQUIRE(mirrorClosed->isClosed() && mirrorClosed->wasAbandoned());
+      mirrorClosed.reset();
+      waitUntil([&]() { return sourceCount() == 0; }, "pre-attach transitioned leases must reap cleanly");
+    }
+
+    // 4. Post-attach normal drain -> close, and abandoned drain -> close.
+    for (const bool abandoned : {false, true}) {
+      auto offer = src.run([](auto& h) {
+        auto lease = std::make_shared<RequestLease>(h.timer);
+        lease->attachCallerWatch(std::make_shared<Bound>());
+        h.held[1] = lease;
+        return h.source.mirror(lease);
+      });
+      auto mirror = control.attach(offer);
+      auto closing = mirror->whenClosing();
+      auto interrupted = mirror->whenPendingCallInterrupted();
+      auto closed = mirror->whenClosed();
+      src.run([abandoned](auto& h) {
+        if (abandoned) h.held[1]->abandon(10 * kj::SECONDS);
+        else h.held[1]->beginDrain(10 * kj::SECONDS);
+      });
+      timer.timeoutAfter(2 * kj::SECONDS, kj::mv(closing)).wait(wait);
+      KJ_REQUIRE(mirror->isClosing() && !mirror->isClosed() && mirror->wasAbandoned() == abandoned);
+      KJ_REQUIRE(interrupted.poll(wait) == abandoned);
+      src.run([](auto& h) {
+        h.held[1]->close();
+        h.held.erase(1);
+      });
+      timer.timeoutAfter(2 * kj::SECONDS, kj::mv(closed)).wait(wait);
+      KJ_REQUIRE(mirror->isClosed() && mirror->wasAbandoned() == abandoned);
+      mirror.reset();
+      waitUntil([&]() { return sourceCount() == 0; }, "closed mirrored lease must reap cleanly");
+    }
+
+    // 5. stopWatchingCaller() detaches cleanly without clearing an existing deadline.
+    {
+      auto offerOpen = src.run([](auto& h) {
+        auto lease = std::make_shared<RequestLease>(h.timer);
+        lease->attachCallerWatch(std::make_shared<Bound>());
+        h.held[2] = lease;
+        return h.source.mirror(lease);
+      });
+      auto mirrorOpen = control.attach(offerOpen);
+      mirrorOpen->stopWatchingCaller();
+      KJ_REQUIRE(control.activeMirrorCountForTest() == 0);
+      waitUntil([&]() { return sourceCount() == 0; }, "stopWatchingCaller must reap source lease");
+      src.run([](auto& h) { h.held[2]->close(); h.held.erase(2); });
+      timer.afterDelay(10 * kj::MILLISECONDS).wait(wait);
+      KJ_REQUIRE(!mirrorOpen->isClosing() && !mirrorOpen->isClosed(),
+          "source close after stopWatchingCaller must not affect CONTROL lease");
+
+      auto offerDraining = src.run([](auto& h) {
+        auto lease = std::make_shared<RequestLease>(h.timer);
+        lease->attachCallerWatch(std::make_shared<Bound>());
+        h.held[3] = lease;
+        return h.source.mirror(lease);
+      });
+      auto mirrorDraining = control.attach(offerDraining);
+      auto closing = mirrorDraining->whenClosing();
+      src.run([](auto& h) { h.held[3]->abandon(10 * kj::SECONDS); });
+      timer.timeoutAfter(2 * kj::SECONDS, kj::mv(closing)).wait(wait);
+      mirrorDraining->stopWatchingCaller();
+      src.run([](auto& h) { h.held[3]->close(); h.held.erase(3); });
+      timer.afterDelay(10 * kj::MILLISECONDS).wait(wait);
+      KJ_REQUIRE(mirrorDraining->isClosing() && mirrorDraining->wasAbandoned() && !mirrorDraining->isClosed(),
+          "stopWatchingCaller must preserve existing deadline while ignoring subsequent source close");
+      waitUntil([&]() { return sourceCount() == 0; }, "draining stopWatchingCaller must reap source lease");
+    }
+
+    // 6. Concurrent race hammer across both event-loop threads (TSan coverage).
+    {
+      static constexpr int COUNT = 200;
+      std::vector<std::shared_ptr<PeerCallerLeaseOffer>> offers;
+      offers.reserve(COUNT);
+      for (int i = 0; i < COUNT; ++i) {
+        offers.push_back(src.run([i](auto& h) {
+          auto lease = std::make_shared<RequestLease>(h.timer);
+          lease->attachCallerWatch(std::make_shared<Bound>());
+          h.held[static_cast<uint64_t>(100 + i)] = lease;
+          return h.source.mirror(lease);
+        }));
+      }
+      // Fire transitions concurrently on the source loop while CONTROL attaches,
+      // detaches, or drops offers.
+      src.cmdMailbox->send([](LeaseSourceLoop::SourceHost& h) {
+        for (int i = 0; i < COUNT; ++i) {
+          auto it = h.held.find(static_cast<uint64_t>(100 + i));
+          if (it == h.held.end()) continue;
+          if (i % 4 == 0) it->second->beginDrain(5 * kj::SECONDS);
+          else if (i % 4 == 1) it->second->abandon(5 * kj::SECONDS);
+          if (i % 3 == 0) it->second->close();
+          h.held.erase(it);
+        }
+      });
+      std::vector<std::shared_ptr<RequestLease>> attached;
+      for (int i = 0; i < COUNT; ++i) {
+        if (i % 7 == 0) {
+          offers[i].reset();  // drop unclaimed
+          continue;
+        }
+        auto m = control.attach(offers[i]);
+        if (i % 5 == 0) m->stopWatchingCaller();
+        if (i % 2 == 0) attached.push_back(std::move(m));
+      }
+      offers.clear();
+      timer.afterDelay(10 * kj::MILLISECONDS).wait(wait);
+      attached.clear();
+      KJ_REQUIRE(control.activeMirrorCountForTest() == 0);
+      waitUntil([&]() { return sourceCount() == 0; }, "concurrent hammer must reap every source lease");
+    }
+
+    // 7. Source loop shuts down while CONTROL still holds an open mirror.
+    {
+      auto offer = src.run([](auto& h) {
+        auto lease = std::make_shared<RequestLease>(h.timer);
+        lease->attachCallerWatch(std::make_shared<Bound>());
+        return h.source.mirror(std::move(lease));
+      });
+      auto mirror = control.attach(offer);
+      auto closed = mirror->whenClosed();
+      src.stop();
+      timer.timeoutAfter(2 * kj::SECONDS, kj::mv(closed)).wait(wait);
+      KJ_REQUIRE(mirror->isClosed(), "source loop shutdown must close open CONTROL mirrors");
+    }
+  }
+
+  // 8. Control shuts down while CONTROL still retains a mirrored RequestLease.
+  {
+    std::shared_ptr<RequestLease> outliving;
+    auto control = std::make_unique<PeerCallerLeaseControl>(timer);
+    LeaseSourceLoop src(control->mailbox());
+    auto offer = src.run([](auto& h) {
+      auto lease = std::make_shared<RequestLease>(h.timer);
+      lease->attachCallerWatch(std::make_shared<Bound>());
+      return h.source.mirror(std::move(lease));
+    });
+    outliving = control->attach(offer);
+    control.reset();
+    KJ_REQUIRE(outliving->isClosed(), "control shutdown must close open mirrors");
+    outliving.reset();
+    waitUntil([&]() { return src.run([](auto& h) { return h.source.activeSourceCountForTest(); }) == 0; },
+        "destroying an outliving mirror after control shutdown must still reap source");
+  }
+  KJ_REQUIRE(alive == 0 && misplaced == 0, alive.load(), misplaced.load());
+}
+
 }  // namespace
 }  // namespace coworkerd
 
@@ -430,6 +719,7 @@ int main(int argc, char** argv) {
     else if (label == "ended") ended();
     else if (label == "object") object();
     else if (label == "in-flight") inFlight();
+    else if (label == "caller-lease") callerLease();
     else KJ_FAIL_REQUIRE("unknown mailbox test case", argv[1]);
     KJ_REQUIRE(alive == 0 && misplaced == 0, "destroyed on the wrong thread, or not at all", alive.load(), misplaced.load());
   } catch (const kj::Exception& error) {

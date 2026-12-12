@@ -114,6 +114,7 @@ struct SelectedIngressRequest {
   bool bindingRpc = false;
   bool bindingHasProps = false;
   std::shared_ptr<RemotePeerAttemptMailbox> peerAttempts = std::make_shared<RemotePeerAttemptMailbox>();
+  std::shared_ptr<PeerCallerLeaseOffer> callerLease;
 };
 
 inline std::shared_ptr<const SelectedIngressRequest> selectIngressRequest(

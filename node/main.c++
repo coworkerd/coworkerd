@@ -9655,7 +9655,8 @@ kj::Promise<CollectedResponse> queryDatabase(DurableDispatch& durable, ServerCor
 kj::Promise<DurableDispatch::Received> receivePeerObject(ServerCore& server, DurableDispatch& durable,
     rpc::ObjectInvocation::Reader remote, double receivedAtMonotonicMs, bool authenticated,
     coworkerd::PeerCapabilities peerCapabilities, coworkerd::CallerLeaseSnapshot callerState,
-    BindingDispatch::LocalOpen localOpen = {}) {
+    BindingDispatch::LocalOpen localOpen = {},
+    std::shared_ptr<coworkerd::RequestLease> callerLeaseOverride = {}) {
   const auto remainingMs = remote.getRemainingMs();
   KJ_REQUIRE(std::isfinite(remainingMs) && remainingMs >= 0 && std::isfinite(receivedAtMonotonicMs + remainingMs),
       "remote lease remainingMs is invalid");
@@ -9700,8 +9701,11 @@ kj::Promise<DurableDispatch::Received> receivePeerObject(ServerCore& server, Dur
     // The object inherits the caller's deadline and starts its own budget when dispatched.
     ChildAllocation allocation{treeId, parent, remote.getCallSequence(), remote.getOrderSequence(), 0, 0,
         remote.getDepth(), receivedAtMonotonicMs + remainingMs, nullptr, false, ingress};
-    if (remote.hasCallerLease())
+    if (callerLeaseOverride) {
+      allocation.requestLease = std::move(callerLeaseOverride);
+    } else if (remote.hasCallerLease()) {
       allocation.requestLease = watchCallerLease(server.clock(), remote.getCallerLease(), callerState);
+    }
     request.allocation = std::move(allocation);
     const auto nonce = remote.getSocketHandoffNonce();
     if (authenticated && (peerCapabilities & coworkerd::PEER_SOCKET_HANDOFF) && remote.getDepth() == 1 &&
@@ -13343,11 +13347,13 @@ public:
       const kj::HttpHeaderTable& headerTable, coworkerd::PeerAuth& peerAuth,
       kj::HttpService& managementService, std::shared_ptr<coworkerd::PeerInvocationMailbox> mailbox,
       std::shared_ptr<coworkerd::SelectedIngressMailbox> peerObjectMailbox,
+      std::shared_ptr<coworkerd::PeerCallerLeaseControl> peerCallerLeases,
       std::shared_ptr<coworkerd::NativeExecutionByteBudget> memory)
       : server(server), peerForwarder(peerForwarder), durable(durable), logPort(logPort),
         factory(factory), headerTable(headerTable), peerAuth(peerAuth),
         managementService(managementService), mailbox(std::move(mailbox)),
-        peerObjectMailbox(std::move(peerObjectMailbox)), memory(std::move(memory)) {}
+        peerObjectMailbox(std::move(peerObjectMailbox)), peerCallerLeases(std::move(peerCallerLeases)),
+        memory(std::move(memory)) {}
 
   kj::Promise<void> signConnect(SignConnectContext context) override {
     auto params = context.getParams();
@@ -13455,8 +13461,14 @@ public:
     KJ_REQUIRE(selected != nullptr && selected->grantReturn->isWaiting() && params.hasTransport(),
         "peer object preparation cancelled before admission");
     auto transport = params.getTransport();
+    const bool hasCallerLease = selected->callerLease != nullptr || params.getInvocation().hasCallerLease();
     auto opener = coworkerd::newControlIngressAttemptOpener(kj::cp(transport), selected, factory, memory,
-        params.getInvocation().hasCallerLease());
+        hasCallerLease);
+    std::shared_ptr<coworkerd::RequestLease> callerLease;
+    if (selected->callerLease) {
+      KJ_REQUIRE(peerCallerLeases != nullptr, "peer caller lease control is required");
+      callerLease = peerCallerLeases->attach(selected->callerLease);
+    }
     bool nativeOpened = false;
     auto localOpen = [&](ServerCore::RootPreparation preparation, std::shared_ptr<AdmissionSlot> slot)
         -> kj::Promise<OpenEvent> {
@@ -13484,7 +13496,8 @@ public:
     };
     auto received = co_await receivePeerObject(server, durable, params.getInvocation(),
         params.getReceivedAtMonotonicMs(), false, 0,
-        {params.getCallerClosing(), params.getCallerAbandoned(), params.getCallerDeadlineNanos()}, localOpen);
+        {params.getCallerClosing(), params.getCallerAbandoned(), params.getCallerDeadlineNanos()},
+        localOpen, std::move(callerLease));
     context.releaseParams();
     if (received.refusal) {
       writeRefusal(context.initResults().initResult(), *received.refusal);
@@ -13535,7 +13548,10 @@ public:
         {},
         req->webSocketUpgrade,
     };
-    if (context.getParams().hasCallerLease()) {
+    if (req->callerLease) {
+      KJ_REQUIRE(peerCallerLeases != nullptr, "peer caller lease control is required");
+      invocation.requestLease = peerCallerLeases->attach(req->callerLease);
+    } else if (context.getParams().hasCallerLease()) {
       invocation.requestLease = watchCallerLease(server.clock(), context.getParams().getCallerLease(), req->callerLeaseState);
     }
 
@@ -13642,6 +13658,7 @@ private:
   kj::HttpService& managementService;
   std::shared_ptr<coworkerd::PeerInvocationMailbox> mailbox;
   std::shared_ptr<coworkerd::SelectedIngressMailbox> peerObjectMailbox;
+  std::shared_ptr<coworkerd::PeerCallerLeaseControl> peerCallerLeases;
   std::shared_ptr<coworkerd::NativeExecutionByteBudget> memory;
 };
 
@@ -14261,6 +14278,7 @@ int run(Launch launch) {
   });
   auto purposeRouter = std::make_shared<coworkerd::PeerPurposeRouter>();
   auto peerInvocationMailbox = std::make_shared<coworkerd::PeerInvocationMailbox>();
+  std::shared_ptr<coworkerd::PeerCallerLeaseControl> peerCallerLeases;
   auto controlInbox = std::make_shared<coworkerd::PeerSocketInbox>();
   KJ_DEFER(controlInbox->close());
 
@@ -14410,14 +14428,16 @@ int run(Launch launch) {
     peerConfig.peerInvocationMailbox = peerInvocationMailbox;
     auto peerObjectMailbox = std::make_shared<coworkerd::SelectedIngressMailbox>();
     peerConfig.peerObjectMailbox = peerObjectMailbox;
+    peerCallerLeases = std::make_shared<coworkerd::PeerCallerLeaseControl>(timer);
+    peerConfig.peerCallerLeases = peerCallerLeases->mailbox();
     peerConfig.newObjectCallerLease = coworkerd::newObjectCallerLease;
     peerConfig.advertisedCapabilities = peerCapabilities;
     auto memoryBudget = runtime.invocationMemoryBudget();
     peerConfig.createPeerControl = [&server, &peerForwarder, &durable, &logPort, &httpOverCapnpFactory,
-        &headerTable, &peerAuth, &seedPeer, peerInvocationMailbox, peerObjectMailbox, memoryBudget]() {
+        &headerTable, &peerAuth, &seedPeer, peerInvocationMailbox, peerObjectMailbox, peerCallerLeases, memoryBudget]() {
       return rpc::PeerControl::Client(kj::heap<PeerControlServer>(
           server, peerForwarder, durable, logPort, httpOverCapnpFactory, *headerTable,
-          peerAuth, seedPeer, peerInvocationMailbox, peerObjectMailbox, memoryBudget));
+          peerAuth, seedPeer, peerInvocationMailbox, peerObjectMailbox, peerCallerLeases, memoryBudget));
     };
     forwarding = std::make_unique<coworkerd::ForwardingLoops>(*io.lowLevelProvider, gateway,
         httpOverCapnpFactory, desiredState->ingressRoutingPublication(),
