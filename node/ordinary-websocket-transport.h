@@ -6,6 +6,11 @@
 
 namespace coworkerd {
 
+struct WebSocketFrameObservation {
+  uint64_t sequence;
+  kj::TimePoint observedAt;
+};
+
 // One event loop owns the sockets and this session. The caller keeps both
 // sockets alive until the session and its run promise are destroyed. Frame pumps, ordered writers and
 // close timers. Policy callbacks belong to that same owner; cross-owner policy
@@ -18,7 +23,7 @@ public:
   static constexpr uint32_t CLOSE_GRACE_MS = 2000;
   static constexpr const char* OVERLOAD_REASON = "Service overloaded; retry later.";
   struct Hooks {
-    std::function<void()> message;
+    std::function<void(WebSocketFrameObservation)> message;
     std::function<std::string()> limitCode;
     bool propagateAbruptClose = false;
   };
@@ -78,7 +83,7 @@ private:
         co_return;
       }
       ++(towardWorker ? progress.toWorker : progress.toClient);
-      if (towardWorker && hooks.message) hooks.message();
+      if (towardWorker && hooks.message) hooks.message({progress.toWorker, timer.now()});
       bool sent = true;
       try { co_await to.send(destination, kj::mv(message)); }
       catch (const kj::Exception&) { sent = false; }

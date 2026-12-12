@@ -1779,9 +1779,11 @@ public:
     leases.holdSocket(invocationId, generation, monotonicTimeMs() + static_cast<double>(leaseConfig.ttlMs),
         std::make_shared<coworkerd::RequestLease>(timer));
   }
-  void receiveSocketMessage(const std::string& invocationId, InvocationLeaseGeneration generation) {
-    const auto deadline = monotonicTimeMs() + static_cast<double>(leaseConfig.ttlMs);
-    if (leases.receiveSocketMessage(invocationId, generation, deadline, [&] { nextLogEvent(invocationId); }) ==
+  void receiveSocketMessage(const std::string& invocationId, InvocationLeaseGeneration generation,
+      coworkerd::WebSocketFrameObservation frame) {
+    const auto delay = kj::max(timer.now() - frame.observedAt, 0 * kj::NANOSECONDS);
+    const auto deadline = monotonicTimeMs() - (delay / kj::NANOSECONDS) / 1'000'000.0 + leaseConfig.ttlMs;
+    if (leases.receiveSocketMessage(invocationId, generation, frame.sequence, deadline, [&] { nextLogEvent(invocationId); }) ==
         coworkerd::InvocationLeases::SocketMessage::RENEWED)
       ++renewedLeases;
   }
@@ -4959,7 +4961,7 @@ public:
     std::unique_ptr<HandoffRead> pendingClientRead, pendingWorkerRead;
   };
   struct Hooks {
-    std::function<void()> message;           // each message toward the Worker
+    std::function<void(coworkerd::WebSocketFrameObservation)> message; // each message toward the Worker
     std::function<std::string()> limitCode;  // the code a limit ended the request with, "" when none did
     std::function<void(bool)> ended;         // true when the client transport was lost without a close frame
     bool propagateAbruptClose = false;
@@ -5507,7 +5509,7 @@ private:
         co_return;
       }
       ++(towardWorker ? toWorker : toClient);
-      if (towardWorker && hooks.message) hooks.message();
+      if (towardWorker && hooks.message) hooks.message({toWorker, timer.now()});
       ++bridgeWrites;
       auto written = kj::defer([this]() { --bridgeWrites; notifyHandoffProgress(); });
       bool sent = true;
@@ -5961,8 +5963,8 @@ private:
     const auto leaseGeneration = slot->leaseGeneration;
     // Managed frames use deliverDurableSocket(), which opens a fresh object
     // log event on dispatch even after the upgrade's ordinary lease retires.
-    if (!nodeTransport) hooks.message = [&server, invocation, leaseGeneration]() {
-      server.receiveSocketMessage(invocation, leaseGeneration);
+    if (!nodeTransport) hooks.message = [&server, invocation, leaseGeneration](coworkerd::WebSocketFrameObservation frame) {
+      server.receiveSocketMessage(invocation, leaseGeneration, frame);
     };
     hooks.limitCode = [process]() -> std::string {
       if (process->processMemoryPressure()) return "PROCESS_MEMORY_PRESSURE";

@@ -2278,7 +2278,8 @@ void invocationLeaseLifecycle() {
   auto interrupted = connection->whenPendingCallInterrupted();
   KJ_REQUIRE(held->budget.debit(true) == BudgetDebit::charged);
   using SocketMessage = InvocationLeases::SocketMessage;
-  auto receive = [&](double deadline) { return leases.receiveSocketMessage("socket", socket, deadline, [] {}); };
+  uint64_t nextFrame = 0;
+  auto receive = [&](double deadline) { return leases.receiveSocketMessage("socket", socket, ++nextFrame, deadline, [] {}); };
   KJ_REQUIRE(receive(130) == SocketMessage::ACCEPTED && held->budget.remaining == 4 && held->budget.d1Remaining == 2);
   KJ_REQUIRE(receive(140) == SocketMessage::RENEWED);
   KJ_REQUIRE(receive(160) == SocketMessage::RENEWED);
@@ -2301,7 +2302,7 @@ void invocationLeaseLifecycle() {
     KJ_REQUIRE(drain->wasAbandoned() == abandoned && pending.poll(waitScope) == abandoned);
     KJ_REQUIRE(state->socketDraining && !state->held && state->live(1000) &&
         state->childDeadline(1000, 30'000) == 31'000 && state->presents(100));
-    KJ_REQUIRE(leases.receiveSocketMessage("draining-socket", generation, 80'000, [] {
+    KJ_REQUIRE(leases.receiveSocketMessage("draining-socket", generation, 1, 80'000, [] {
       KJ_FAIL_REQUIRE("a draining socket cannot begin a message log event");
     }) == SocketMessage::STALE);
     KJ_REQUIRE(state->budget.remaining == 3 && state->budget.d1Remaining == 1);
@@ -2390,7 +2391,7 @@ void invocationLeaseGeneration(const std::string_view which) {
       leases.discard(key, old);
     } else {
       KJ_REQUIRE(which == "socket");
-      leases.receiveSocketMessage(key, old, 200, [] {});
+      leases.receiveSocketMessage(key, old, 1, 200, [] {});
       leases.releaseSocket(key, old, timer.now(), 100);
     }
     oldCredit.release();
@@ -2430,7 +2431,7 @@ void invocationLeaseGeneration(const std::string_view which) {
 
   if (which == "socket") {
     leases.releaseSocket(key, current, timer.now(), 150);
-    KJ_REQUIRE(leases.receiveSocketMessage(key, current, 300, [] {
+    KJ_REQUIRE(leases.receiveSocketMessage(key, current, 1, 300, [] {
       KJ_FAIL_REQUIRE("a closed socket must not start another log event");
     }) == InvocationLeases::SocketMessage::STALE);
     KJ_REQUIRE(leases.find(key)->budget.remaining == 3 && leases.find(key)->live(150));
@@ -2462,18 +2463,18 @@ void invocationLeaseSocketLogEvent() {
   struct LogEvent { uint64_t bytes; bool warned; };
   constexpr LogEvent exhausted{256 * 1024, true};
   LogEvent log = exhausted;
-  auto receive = [&](InvocationLeaseGeneration generation, double deadline) {
-    return leases.receiveSocketMessage(key, generation, deadline, [&] { log = {}; });
+  auto receive = [&](InvocationLeaseGeneration generation, uint64_t sequence, double deadline) {
+    return leases.receiveSocketMessage(key, generation, sequence, deadline, [&] { log = {}; });
   };
   const auto preparing = leases.add(key, InvocationLeaseState{"http-tree", {4, 2}, 0, 100, nullptr, "ingress"});
   auto* http = leases.find(key);
   KJ_REQUIRE(http->budget.debit(true) == BudgetDebit::charged);
-  KJ_REQUIRE(receive(preparing, 150) == SocketMessage::STALE && log.bytes == exhausted.bytes &&
+  KJ_REQUIRE(receive(preparing, 1, 150) == SocketMessage::STALE && log.bytes == exhausted.bytes &&
       log.warned && http->budget.remaining == 3 && http->expiresAtMonotonicMs == 100);
   leases.discard(key, preparing);
   KJ_REQUIRE(leases.expire(100) == 0);
   const auto old = open("old-tree");
-  KJ_REQUIRE(receive(old, 100) == SocketMessage::ACCEPTED && log.bytes == 0 && !log.warned,
+  KJ_REQUIRE(receive(old, 1, 100) == SocketMessage::ACCEPTED && log.bytes == 0 && !log.warned,
       "a current message starts a log event without advancing the deadline");
   KJ_REQUIRE(leases.find(key)->expiresAtMonotonicMs == 100 && leases.expiryCount() == 1);
 
@@ -2483,17 +2484,24 @@ void invocationLeaseSocketLogEvent() {
   auto* current = leases.find(key);
   KJ_REQUIRE(current && current->budget.debit(true) == BudgetDebit::charged);
   log = exhausted;
-  const auto stale = receive(old, 200);
+  const auto stale = receive(old, 2, 200);
   KJ_REQUIRE(log.bytes == exhausted.bytes && log.warned, "a stale message must not reset the replacement's log event");
   KJ_REQUIRE(stale == SocketMessage::STALE && current->expiresAtMonotonicMs == 100 &&
       current->budget.remaining == 3 && current->budget.d1Remaining == 1 && leases.expiryCount() == 1);
-  KJ_REQUIRE(receive(replacement, 120) == SocketMessage::RENEWED && log.bytes == 0 && !log.warned);
+  KJ_REQUIRE(receive(replacement, 2, 200) == SocketMessage::STALE &&
+      current->budget.remaining == 3 && log.warned, "a gap cannot skip a frame's policy update");
+  KJ_REQUIRE(receive(replacement, 1, 120) == SocketMessage::RENEWED && log.bytes == 0 && !log.warned);
   KJ_REQUIRE(current->expiresAtMonotonicMs == 120 && current->budget.remaining == 4);
-
-  leases.releaseSocket(key, replacement, timer.now(), 120);
-  KJ_REQUIRE(!leases.find(key) && leases.expire(120) == 0);
+  KJ_REQUIRE(current->budget.debit(true) == BudgetDebit::charged);
   log = exhausted;
-  KJ_REQUIRE(receive(old, 250) == SocketMessage::STALE && log.bytes == exhausted.bytes && log.warned,
+  KJ_REQUIRE(receive(replacement, 1, 300) == SocketMessage::STALE && current->expiresAtMonotonicMs == 120 &&
+      current->budget.remaining == 3 && log.warned, "a duplicate must neither extend the lease nor refill the event");
+  KJ_REQUIRE(receive(replacement, 2, 150) == SocketMessage::RENEWED && current->budget.remaining == 4 && !log.warned);
+
+  leases.releaseSocket(key, replacement, timer.now(), 150);
+  KJ_REQUIRE(!leases.find(key) && leases.expire(150) == 0);
+  log = exhausted;
+  KJ_REQUIRE(receive(old, 3, 250) == SocketMessage::STALE && log.bytes == exhausted.bytes && log.warned,
       "an ordinary callback cannot reset a retained log event after the lease is gone");
 }
 

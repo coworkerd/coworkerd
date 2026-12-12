@@ -132,19 +132,26 @@ void relayDuplex(kj::WaitScope& wait) {
   kj::TimerImpl timer(kj::origin<kj::TimePoint>());
   auto client = kj::newWebSocketPipe(), worker = kj::newWebSocketPipe();
   unsigned messages = 0;
+  auto observedAt = timer.now();
   OrdinaryWebSocketTransport transport(timer, *client.ends[1], *worker.ends[0], true, false,
-      {.message = [&] { ++messages; }, .propagateAbruptClose = true});
+      {.message = [&](WebSocketFrameObservation frame) {
+        ++messages;
+        KJ_REQUIRE(frame.sequence == messages);
+        observedAt = frame.observedAt;
+      }, .propagateAbruptClose = true});
   auto running = transport.run();
   KJ_REQUIRE(!running.poll(wait));
   auto first = client.ends[0]->send(kj::StringPtr("first")); first.wait(wait);
   auto second = client.ends[0]->send(kj::StringPtr("second"));
   KJ_REQUIRE(!second.poll(wait) && messages == 1,
       "a blocked destination must stop the next receive, not queue another frame");
+  KJ_REQUIRE(observedAt == timer.now());
+  timer.advanceTo(timer.now() + 2 * kj::MILLISECONDS);
   auto one = worker.ends[1]->receive().wait(wait);
   KJ_REQUIRE(one.get<kj::String>() == "first");
   second.wait(wait);
   auto two = worker.ends[1]->receive().wait(wait);
-  KJ_REQUIRE(two.get<kj::String>() == "second" && messages == 2);
+  KJ_REQUIRE(two.get<kj::String>() == "second" && messages == 2 && observedAt == timer.now());
   const kj::byte payload[] = {0, 127, 255};
   auto reply = worker.ends[1]->send(kj::arrayPtr(payload, 3));
   auto received = client.ends[0]->receive().wait(wait); reply.wait(wait);

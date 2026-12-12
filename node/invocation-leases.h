@@ -48,6 +48,7 @@ struct InvocationLeaseState {
   bool socketDraining = false;
   std::shared_ptr<const OutboundPolicyInvocation> outboundPolicy;
   std::optional<InvocationExecutionSource> executionSource;
+  uint64_t socketMessageSequence = 0;
 
   bool matchesExecution(const InvocationExecutionSource& source) const {
     return executionSource && *executionSource == source;
@@ -148,12 +149,16 @@ public:
   // The ordinary relay starts a log event only for the lease that owns the
   // message. Managed object sockets open a fresh object event for delivery.
   template <typename StartLogEvent>
-  SocketMessage receiveSocketMessage(const std::string& id, InvocationLeaseGeneration generation, double deadline,
-      StartLogEvent&& startLogEvent) {
+  SocketMessage receiveSocketMessage(const std::string& id, InvocationLeaseGeneration generation, uint64_t sequence,
+      double deadline, StartLogEvent&& startLogEvent) {
     auto lease = current(id, generation);
     if (lease == leases.end()) return SocketMessage::STALE;
     auto& state = lease->second;
     if (!state.held || state.requestLease->isClosed()) return SocketMessage::STALE;
+    if (sequence <= state.socketMessageSequence || sequence - state.socketMessageSequence != 1) {
+      return SocketMessage::STALE;
+    }
+    state.socketMessageSequence = sequence;
     state.budget.refill();
     auto result = SocketMessage::ACCEPTED;
     if (deadline > state.expiresAtMonotonicMs) {
