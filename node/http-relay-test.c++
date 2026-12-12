@@ -16,16 +16,20 @@ struct State {
 };
 class Input final: public kj::AsyncInputStream {
 public:
-  explicit Input(std::string data = {}): data(std::move(data)) {}
+  explicit Input(std::string data = {}, bool knownLength = true): data(std::move(data)), knownLength(knownLength) {}
   kj::Promise<size_t> tryRead(void* buffer, size_t, size_t max) override {
     auto count = std::min(max, data.size() - position);
     memcpy(buffer, data.data() + position, count);
     position += count;
     return count;
   }
-  kj::Maybe<uint64_t> tryGetLength() override { return data.size() - position; }
+  kj::Maybe<uint64_t> tryGetLength() override {
+    if (!knownLength) return kj::none;
+    return data.size() - position;
+  }
 private:
   std::string data;
+  bool knownLength;
   size_t position = 0;
 };
 class Output final: public kj::AsyncOutputStream {
@@ -159,6 +163,18 @@ void duplexAndCancel(kj::WaitScope& wait) {
   pending = nullptr;
   KJ_REQUIRE(canceled.backendDestroyed == 1 && canceled.writersClosed == 1 && canceled.completed == 0);
 }
+void duplexUnknownLength(kj::WaitScope& wait) {
+  State state;
+  Errors errors; kj::TaskSet tasks(errors);
+  kj::HttpHeaderTable table;
+  Input input("unknown-length body", false);
+  Response client(state);
+  auto pending = coworkerd::relayHttp(tasks, kj::heap<Backend>(state, Backend::DUPLEX), kj::HttpMethod::POST,
+      kj::str("http://test/"), kj::HttpHeaders(table), input, client, hooks(state));
+  KJ_REQUIRE(pending.poll(wait), "the backend is still waiting for upload EOF");
+  pending.wait(wait);
+  KJ_REQUIRE(state.bytes == "unknown-length body" && state.completed == 1 && state.backendDestroyed == 1);
+}
 void earlyResponse(kj::WaitScope& wait) {
   Errors errors; kj::TaskSet tasks(errors);
   kj::HttpHeaderTable table;
@@ -282,6 +298,7 @@ int main(int argc, char** argv) {
   if (test == "known") known(wait);
   else if (test == "unknown") unknown(wait);
   else if (test == "duplex-cancel") duplexAndCancel(wait);
+  else if (test == "duplex-unknown-length") duplexUnknownLength(wait);
   else if (test == "early-response") earlyResponse(wait);
   else if (test == "execution-lifecycle") executionLifecycle(wait);
   else KJ_FAIL_REQUIRE("unknown test");

@@ -143,7 +143,10 @@ inline kj::Promise<void> relayHttp(kj::TaskSet& background, kj::Own<kj::HttpServ
   // An early backend response may leave the upload unread. Stop pumping when
   // the backend drops the reader and let its response determine the result.
   // Closing the writer also publishes upload EOF while a duplex reply is open.
-  upload = body.out->whenWriteDisconnected().exclusiveJoin(kj::mv(upload)).attach(kj::mv(body.out));
+  auto disconnected = body.out->whenWriteDisconnected();
+  upload = kj::mv(disconnected).exclusiveJoin(kj::mv(upload)).then([out = kj::mv(body.out)]() mutable {
+    out = nullptr;
+  });
   co_await kj::joinPromisesFailFast(kj::arr(kj::mv(upload), ref.whenDone()));
   // Known-length/HEAD responses can finish before backend waitUntil work. Keep
   // the backend and all its inputs alive without retaining the client writer.
