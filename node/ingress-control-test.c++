@@ -396,7 +396,7 @@ void fallbackPropsMemoryRefusals() {
     unsigned prepared = 0, dispatched = 0, classified = 0;
     bool consumeFailure = false;
     kj::Promise<v1::rpc::EventDispatcher::Client> prepareBinding(
-        std::shared_ptr<const SelectedIngressRequest>, IngressAttemptOpener&, FallbackProps props) override {
+        std::shared_ptr<const SelectedIngressRequest>, std::shared_ptr<IngressAttemptOpener>, FallbackProps props) override {
       ++prepared;
       // A candidate on another node needs CONTROL's owned props before it can
       // forward. Exercise both propagation and the dispatcher's classification.

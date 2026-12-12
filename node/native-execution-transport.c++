@@ -15,6 +15,7 @@
 namespace coworkerd {
 namespace {
 constexpr char NATIVE_NODE_CAPACITY[] = "NATIVE_NODE_CAPACITY";
+constexpr char NATIVE_REGISTRATION_PREFACE_EXPIRED[] = "NATIVE_REGISTRATION_PREFACE_EXPIRED";
 double mono() { return std::chrono::duration<double, std::milli>(
     std::chrono::steady_clock::now().time_since_epoch()).count(); }
 uint64_t nativeEndpointBytes(int fd) {
@@ -198,7 +199,8 @@ void NativeExecutionTransport::rememberSharedRoute(std::string key, uint64_t ses
 }
 
 kj::Promise<NativeRpcSession::Use> NativeExecutionTransport::findSharedSession(
-    std::string key, kj::String route, uint64_t generation, uint64_t fencedSession) {
+    std::string key, kj::String route, uint64_t generation, uint64_t fencedSession,
+    kj::Maybe<kj::TimePoint> durableDeadline) {
   auto incarnation = executionIncarnation->read();
   if (incarnation.empty() || isRetiring()) co_return ExecutionSession{};
   key = incarnation + "\n" + key;
@@ -229,8 +231,17 @@ kj::Promise<NativeRpcSession::Use> NativeExecutionTransport::findSharedSession(
         pendingSharedSessions.erase(current);
       pending->bytes = nullptr;
     };
-    tasks.add(pending->registration.wrap(
-        registerSharedSession(std::move(key), kj::mv(route), incarnation, generation, fencedSession))
+    auto registrationWork = registerSharedSession(std::move(key), kj::mv(route), incarnation, generation, fencedSession);
+    KJ_IF_SOME(deadline, durableDeadline) {
+      // A new home can reserve placement using the lease in this preface.
+      // If that lease ends, callers with time left can register again with
+      // their own preface. Each caller still withdraws at its own deadline.
+      registrationWork = kj::mv(registrationWork).exclusiveJoin(timer->atTime(deadline).then([]() -> ExecutionSession {
+        throw tagRpcError(KJ_EXCEPTION(DISCONNECTED, "native registration preface expired"),
+            NATIVE_REGISTRATION_PREFACE_EXPIRED);
+      }));
+    }
+    tasks.add(pending->registration.wrap(kj::mv(registrationWork))
         .then([clear, pending](ExecutionSession socket) {
       clear();
       pending->signal.fulfiller->fulfill(std::move(socket));
@@ -273,10 +284,10 @@ kj::Promise<NativeRpcSession::Use> NativeExecutionTransport::registerSharedSessi
         } while (access(gate, F_OK) == 0);
       }
     }
-    // Registration can be shared by callers with different deadlines. Each
-    // caller withdraws independently, and the last withdrawal closes it.
-    const auto limit = timer->now() + (threadedDurable ? 6 * kj::SECONDS : REQUEST_DRAIN_LIMIT);
-    auto stream = co_await timer->timeoutAt(limit, connectNative(kj::mv(credit)));
+    const auto ordinaryLimit = timer->now() + REQUEST_DRAIN_LIMIT;
+    auto connecting = connectNative(kj::mv(credit));
+    if (!threadedDurable) connecting = timer->timeoutAt(ordinaryLimit, kj::mv(connecting));
+    auto stream = co_await connecting;
     auto memory = kj::heap<NativeExecutionByteCredit>(sharedMemory, NativeExecutionBytes::SESSION,
         nativeEndpointBytes(KJ_REQUIRE_NONNULL(stream->getFd())));
     if (!memory->isAcquired())
@@ -290,8 +301,10 @@ kj::Promise<NativeRpcSession::Use> NativeExecutionTransport::registerSharedSessi
     const auto excluded = !threadedDurable && fenced != sharedExecutions.end()
         ? fenced->second.endpoint.executionOwner : 0;
     const auto excludedIncarnation = excluded == 0 ? 0 : fenced->second.endpoint.executionIncarnation;
-    auto confirmed = co_await timer->timeoutAt(limit, socket->registerExecution(
-        options, destination->identity.c_str(), requested, route, threadedDurable, excluded, excludedIncarnation, reuseRegistered));
+    auto registering = socket->registerExecution(
+        options, destination->identity.c_str(), requested, route, threadedDurable, excluded, excludedIncarnation, reuseRegistered);
+    if (!threadedDurable) registering = timer->timeoutAt(ordinaryLimit, kj::mv(registering));
+    auto confirmed = co_await registering;
     if (confirmed == kj::none || isRetiring() || executionIncarnation->read() != requested.nodeIncarnation)
       co_return ExecutionSession{};
     auto& registration = KJ_ASSERT_NONNULL(confirmed);
@@ -429,15 +442,17 @@ kj::Promise<v1::rpc::EventDispatcher::Client> NativeExecutionTransport::openThre
     capnp::JsonCodec codec;
     auto root = builder.initRoot<capnp::JsonValue>();
     codec.decodeRaw(descriptor.asArray(), root);
-    kj::Maybe<kj::TimePoint> ordinaryReceiptDeadline;
-    if (!threadedDurable) {
-      const auto expiry = json::field(json::field(root.asReader(), "lease"), "expiresAtMonotonicMs");
-      KJ_REQUIRE(expiry.isNumber() && std::isfinite(expiry.getNumber()) && expiry.getNumber() > 0,
-          "missing ordinary invocation deadline");
-      const auto remaining = std::clamp(expiry.getNumber() - mono(), 0.0,
-          double(REQUEST_DRAIN_LIMIT / kj::MILLISECONDS));
-      ordinaryReceiptDeadline = timer->now() + int64_t(remaining * 1000000) * kj::NANOSECONDS;
-    }
+    const auto expiry = json::field(json::field(root.asReader(), "lease"), "expiresAtMonotonicMs");
+    KJ_REQUIRE(expiry.isNumber() && std::isfinite(expiry.getNumber()) && expiry.getNumber() > 0 &&
+        expiry.getNumber() < double(INT64_MAX) / 1000000, "invalid native invocation deadline");
+    const auto remaining = std::max(expiry.getNumber() - mono(), 0.0);
+    const auto waitMs = threadedDurable ? remaining : std::min(remaining,
+        double(REQUEST_DRAIN_LIMIT / kj::MILLISECONDS));
+    const auto registrationDeadline = timer->now() + int64_t(waitMs * 1000000) * kj::NANOSECONDS;
+    const kj::Maybe<kj::TimePoint> ordinaryReceiptDeadline =
+        threadedDurable ? kj::Maybe<kj::TimePoint>() : registrationDeadline;
+    const kj::Maybe<kj::TimePoint> durableDeadline =
+        threadedDurable ? registrationDeadline : kj::Maybe<kj::TimePoint>();
     const bool beganDuringDrain = lease && lease->wasAbandoned();
     auto maySubmit = [&] {
       return !lease || (!lease->isClosed() &&
@@ -475,6 +490,7 @@ kj::Promise<v1::rpc::EventDispatcher::Client> NativeExecutionTransport::openThre
       return tagRpcError(KJ_EXCEPTION(DISCONNECTED, reason), "LEASE_EXPIRED");
     };
     auto refuseRegistrationDeadline = [&]() {
+      if (threadedDurable) return refuseEndedLease();
       confirmRefusal(PreExecutionRefusal::UNAVAILABLE, "copy-lease-timeout");
       return tagRpcError(KJ_EXCEPTION(DISCONNECTED, "copy-lease-timeout"), "PROCESS_UNAVAILABLE");
     };
@@ -483,45 +499,45 @@ kj::Promise<v1::rpc::EventDispatcher::Client> NativeExecutionTransport::openThre
           escape(invocation.cStr()).c_str(), resource.cStr());
     };
     auto findShared = [&](uint64_t fencedSession = 0) -> kj::Promise<ExecutionSession> {
-      if (!maySubmit()) throw refuseEndedLease();
-      KJ_IF_SOME(deadline, ordinaryReceiptDeadline) {
-        if (timer->now() >= deadline) throw refuseRegistrationDeadline();
-      }
-      auto registration = findSharedSession(sharedKey, kj::str(sharedRoute), operation->generation, fencedSession);
-      KJ_IF_SOME(deadline, ordinaryReceiptDeadline) {
-        registration = kj::mv(registration).exclusiveJoin(timer->atTime(deadline).then([]() -> ExecutionSession {
+      for (;;) {
+        if (!maySubmit()) throw refuseEndedLease();
+        if (timer->now() >= registrationDeadline) throw refuseRegistrationDeadline();
+        auto registration = findSharedSession(
+            sharedKey, kj::str(sharedRoute), operation->generation, fencedSession, durableDeadline);
+        registration = kj::mv(registration).exclusiveJoin(timer->atTime(registrationDeadline).then([]() -> ExecutionSession {
           throw tagRpcError(KJ_EXCEPTION(DISCONNECTED, "native registration deadline expired"),
               "NATIVE_REGISTRATION_DEADLINE");
         }));
-      }
-      if (lease) {
-        registration = kj::mv(registration).exclusiveJoin(lease->whenPendingCallInterrupted().then(
-            [this]() -> kj::Promise<ExecutionSession> {
-          traceSharedTransport("registration-wait-canceled");
-          return tagRpcError(
-              KJ_EXCEPTION(DISCONNECTED, "request ended before native execution submission"), "LEASE_EXPIRED");
-        }));
-      }
-      try {
-        co_return co_await registration;
-      } catch (const kj::Exception& error) {
-        auto code = rpcFailureCode(error);
-        if (code == "LEASE_EXPIRED") throw refuseEndedLease();
-        if (code == "NATIVE_REGISTRATION_DEADLINE") throw refuseRegistrationDeadline();
-        if (code == NATIVE_REGISTRATION_UNAVAILABLE) {
-          confirmRefusal(PreExecutionRefusal::UNAVAILABLE, error.getDescription());
-          throw tagRpcError(error.clone(), "PROCESS_UNAVAILABLE");
+        if (lease) {
+          registration = kj::mv(registration).exclusiveJoin(lease->whenPendingCallInterrupted().then(
+              [this]() -> kj::Promise<ExecutionSession> {
+            traceSharedTransport("registration-wait-canceled");
+            return tagRpcError(
+                KJ_EXCEPTION(DISCONNECTED, "request ended before native execution submission"), "LEASE_EXPIRED");
+          }));
         }
-        if (code == NATIVE_REGISTRATION_UNCERTAIN) {
-          if (attemptRecord) attemptRecord->outcome = Outcome::UNCERTAIN;
-          publishOutcomes();
-          throw;
+        try {
+          co_return co_await registration;
+        } catch (const kj::Exception& error) {
+          auto code = rpcFailureCode(error);
+          if (code == NATIVE_REGISTRATION_PREFACE_EXPIRED) continue;
+          if (code == "LEASE_EXPIRED") throw refuseEndedLease();
+          if (code == "NATIVE_REGISTRATION_DEADLINE") throw refuseRegistrationDeadline();
+          if (code == NATIVE_REGISTRATION_UNAVAILABLE) {
+            confirmRefusal(PreExecutionRefusal::UNAVAILABLE, error.getDescription());
+            throw tagRpcError(error.clone(), "PROCESS_UNAVAILABLE");
+          }
+          if (code == NATIVE_REGISTRATION_UNCERTAIN) {
+            if (attemptRecord) attemptRecord->outcome = Outcome::UNCERTAIN;
+            publishOutcomes();
+            throw;
+          }
+          if (code != NATIVE_NODE_CAPACITY && code != NATIVE_REGISTRATION_CAPACITY) throw;
+          if (threadedDurable) recordAdmissionRefusal(error.getDescription());
+          refuseCapacity(error.getDescription());
         }
-        if (code != NATIVE_NODE_CAPACITY && code != NATIVE_REGISTRATION_CAPACITY) throw;
-        if (threadedDurable) recordAdmissionRefusal(error.getDescription());
-        refuseCapacity(error.getDescription());
+        KJ_UNREACHABLE;
       }
-      co_return ExecutionSession{};
     };
     const auto loadCheck = json::field(root.asReader(), "loadCheck");
     const auto trial = json::field(root.asReader(), "trial");
@@ -612,9 +628,7 @@ kj::Promise<v1::rpc::EventDispatcher::Client> NativeExecutionTransport::openThre
         : loadCheck.isBoolean() && loadCheck.getBoolean() ? "load-check" : preparation ? "trial" : "application";
     for (;;) {
       if (!maySubmit()) throw refuseEndedLease();
-      KJ_IF_SOME(deadline, ordinaryReceiptDeadline) {
-        if (timer->now() >= deadline) throw refuseRegistrationDeadline();
-      }
+      if (timer->now() >= registrationDeadline) throw refuseRegistrationDeadline();
       KJ_REQUIRE(!threadedSql || !operation->lifetime->sqlClientGone, "SQL client disconnected before native execution submission");
       // Charge the copied invocation envelope, framing, and RPC question before
       // Cap'n Proto builds the request, including for a fenced resubmission.
