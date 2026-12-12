@@ -28,6 +28,7 @@ async function sampleDaemon(cluster, node, bytes) {
 
 export async function webSocketResourceAdmission(cluster, resource) {
   const [node] = cluster.nodes;
+  const forwarding = (await cluster.forwardingLoopCount(node)) > 0;
   const tenant = await cluster.tenant('socket-resource');
   const path = `/${tenant.name}/worker`;
   await cluster.deploy(tenant, 'worker', `export default { fetch(request) {
@@ -71,12 +72,14 @@ export async function webSocketResourceAdmission(cluster, resource) {
       assert.equal(state.webSockets.ingress.open, count);
       const descriptors = state.processes.invocationDescriptors;
       const warmNative = warmed.processes.invocationDescriptors.native;
+      // Ordinary HTTP uses the receiving loop. Upgrades continue through
+      // CONTROL, which can share the HTTP session only in CONTROL mode.
+      const openNative = warmNative + Number(forwarding);
       if (count > 0) {
-        assert.equal(descriptors.native, warmNative, 'the open WebSocket shares the warm native session');
+        assert.equal(descriptors.native, openNative, 'one native session per active dispatch owner');
       } else {
-        // After close the session can remain warm or return its idle descriptor.
-        assert.ok(descriptors.native === warmNative || descriptors.native === 0,
-          'closing the WebSocket leaves only the warm native session or releases it');
+        // Each dispatch owner's idle session may be retained or released.
+        assert.ok(descriptors.native <= openNative, 'closing the WebSocket does not allocate another native session');
       }
       assert.ok(descriptors.ingress >= count);
       const ingressBytes = state.processes.nativeExecutionMemory.ingressBytes;

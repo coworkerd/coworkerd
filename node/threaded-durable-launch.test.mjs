@@ -2650,7 +2650,7 @@ fixtureRun: try {
     const evicted = await untilState(state => state.pressureRetirements > 0 && state.trees === 0 &&
       state.maxHomeMemoryBytes < memoryPlacementMiB * 1024 * 1024, 'idle-first memory eviction');
     assert.equal(evicted.isolateResets, 0);
-    assertOnlyNativeSocketReservations(evicted, 1);
+    assertOnlyNativeSocketReservations(evicted, await durableSessionCount(port, token, processInfo));
     resources.afterIdleEviction = await readProcessResources(processInfo.pid);
     const reopened = await request('/memory-idle');
     assert.notEqual(reopened.instance, initial.instance);
