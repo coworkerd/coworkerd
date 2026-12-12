@@ -13,11 +13,17 @@ export async function acceptingAssets(cluster) {
   const coldBytes = 'cold asset reads while CONTROL is paused\n';
   const etag = `"${createHash('sha256').update(publicBytes).digest('hex')}"`;
 
-  await cluster.deploy(tenant, 'site', `export default { fetch(request, env) {
-    const path = new URL(request.url).pathname;
-    if (path.endsWith('/from-assets')) return env.ASSETS.fetch('https://asset.test/binding.txt');
-    return new Response('worker:' + path);
-  } };`, {
+  await cluster.deploy(tenant, 'site', `
+    import { WorkerEntrypoint } from 'cloudflare:workers';
+    export default class extends WorkerEntrypoint {
+      fetch(request) {
+        const path = new URL(request.url).pathname;
+        if (path.endsWith('/from-assets')) return this.env.ASSETS.fetch('https://asset.test/binding.txt');
+        return new Response('worker:' + path);
+      }
+      echo(value) { return 'worker:' + value; }
+    }
+  `, {
     wrangler: { assets: { directory: './assets', binding: 'ASSETS' } },
     files: {
       [`assets/${worker}/public.txt`]: publicBytes,
@@ -25,8 +31,10 @@ export async function acceptingAssets(cluster) {
       'assets/binding.txt': bindingBytes,
     },
   });
-  await cluster.deploy(tenant, 'caller', `export default { fetch(request, env) {
-    const file = new URL(request.url).pathname.endsWith('/hit') ? 'binding.txt' : 'missing';
+  await cluster.deploy(tenant, 'caller', `export default { async fetch(request, env) {
+    const path = new URL(request.url).pathname;
+    if (path.endsWith('/rpc')) return new Response(await env.SITE.echo('method'));
+    const file = path.endsWith('/hit') ? 'binding.txt' : 'missing';
     return env.SITE.fetch('https://asset.test/' + file);
   } };`, { wrangler: { services: [{ binding: 'SITE', service: 'site' }] } });
 
@@ -75,12 +83,13 @@ export async function acceptingAssets(cluster) {
   const assetsOwner = await matches(await call(`/${worker}/from-assets`), bindingBytes);
   await matches(await call(`/${parent}/hit`), bindingBytes);
   const bindingOwner = await matches(await call(`/${parent}/miss`), 'worker:/missing');
+  const rpcOwner = await matches(await call(`/${parent}/rpc`), 'worker:method');
 
   await eventually('asset requests share the Worker counters and admit only Worker routes', async () => {
     const state = await cluster.state(node);
     const executions = state.executions.filter(row => row.sequence > before && row.target === `${worker}@v1`);
     assert.deepEqual(executions.map(row => [row.kind, row.openAttempts?.length, row.openAttempts?.[0]?.nodeOwner]),
-      [['ingress', 1, missOwner], ['ingress', 1, assetsOwner], ['binding', 1, bindingOwner]]);
+      [['ingress', 1, missOwner], ['ingress', 1, assetsOwner], ['binding', 1, bindingOwner], ['binding', 1, rpcOwner]]);
     const stats = state.assets[worker];
     assert.equal(stats.requests, 8);
     assert.equal(stats.hits, 5);

@@ -3685,7 +3685,7 @@ void assetResolveHtml() {
   const auto expect = [&](const std::string& request, const std::string& asset) {
     const auto intent = resolveAsset(index, request, "none");
     KJ_REQUIRE(intent.asset == index.find(asset) && intent.asset != nullptr && intent.status == 200 && !intent.fallback,
-        request, asset);
+        request.c_str(), asset.c_str());
   };
   expect("/", "/index.html");
   expect("/guide", "/guide/index.html");

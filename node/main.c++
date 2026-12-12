@@ -10202,7 +10202,9 @@ public:
             "VERSION_UNAVAILABLE", unavailable, expiresAtMonotonicMs));
         co_return;
       }
-      if (version->assets && (entrypoint.empty() || entrypoint == "default")) {
+      // Forwarding-loop RPC calls already have an accepting owner and go
+      // straight to its Worker preparation. Only fetch needs asset routing.
+      if (version->assets && (awaitReady || !localOpen) && (entrypoint.empty() || entrypoint == "default")) {
         if (assetHandoff) {
           assetHandoff->publish({version, expiresAtMonotonicMs, false});
           auto open = [this, version = std::move(version), allocation = std::move(allocation),
