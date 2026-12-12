@@ -5083,6 +5083,22 @@ public:
     return DurableSocketEvent{durableObject, {identity.invocationId, frame.position, managedFacet,
         managed->autoResponseTime(), frame.metadata}};
   }
+  // Issued only for this transport. A delayed request cannot select a
+  // similarly named socket after the managed relay has been retired.
+  kj::Own<coworkerd::ManagedSocketInputPolicy> inputPolicy() {
+    KJ_REQUIRE(managed.has_value() && managedInput != nullptr);
+    std::weak_ptr<ManagedInput> input = managedInput;
+    return kj::heap<coworkerd::ManagedSocketInputPolicy>(managedOwner,
+        [input]() -> ManagedSocket* {
+          auto state = input.lock();
+          return state && state->relay ? &*state->relay->managed : nullptr;
+        },
+        [] { return wallTimeMsForTest(); },
+        [input]() {
+          if (auto state = input.lock(); state && state->relay) state->relay->notifyHandoffProgress();
+        });
+  }
+
   using SocketDelivery = coworkerd::BindingPreparationOwner::SocketDelivery;
   kj::Own<SocketDelivery> holdDelivery(const coworkerd::ManagedWebSocketDelivery& frame) {
     return kj::heap<SocketDelivery>([input = std::weak_ptr<ManagedInput>(managedInput),

@@ -818,6 +818,62 @@ void evictedRegistration(bool refuseFresh) {
   timer.timeoutAfter(3 * kj::SECONDS, deletes.onEmpty()).wait(io.waitScope);
 }
 
+void socketInput() {
+  auto io = kj::setupAsyncIo();
+  using Action = ManagedSocketInput::Action;
+  ParkedWebSocket::Owner authority{2, 3};
+  ParkedWebSocket::Home home{"upgrade", 4};
+  ParkedWebSocket socket(authority, home);
+  auto* live = &socket;
+  unsigned progressed = 0;
+  capnp::TwoPartyServer control(kj::heap<ManagedSocketInputPolicy>(authority, [&] { return live; },
+      [] { return uint64_t{17}; }, [&] { ++progressed; }));
+  auto pipe = io.provider->newTwoWayPipe();
+  control.accept(kj::mv(pipe.ends[0]));
+  capnp::TwoPartyClient connection(*pipe.ends[1]);
+  ManagedSocketInput input(connection.bootstrap().castAs<rpc::ManagedSocketInput>());
+  const std::string zero("a\0b", 3);
+  kj::WebSocket::Message text = kj::str(kj::arrayPtr(zero.data(), zero.size()));
+  KJ_REQUIRE(socket.configure(authority, home, std::pair{zero, std::string("first")}));
+  auto first = input.select(text).wait(io.waitScope);
+  KJ_REQUIRE(first.action == Action::ANSWER && first.position == 1 && first.answer == "first",
+      "a rule refresh must not consume a position");
+  KJ_REQUIRE(!socket.handoffPosition(authority, home.generation));
+  KJ_REQUIRE(input.select(text).wait(io.waitScope).action == Action::BUSY);
+  KJ_REQUIRE(!input.answered(2).wait(io.waitScope) && progressed == 0);
+  KJ_REQUIRE(input.answered(1).wait(io.waitScope) && progressed == 1);
+  KJ_REQUIRE(!input.answered(1).wait(io.waitScope) && socket.autoResponseTime() == 17);
+  KJ_REQUIRE(socket.configure(authority, home, std::pair{std::string("a"), std::string("replacement")}));
+  auto next = input.select(text).wait(io.waitScope);
+  KJ_REQUIRE(next.action == Action::FORWARD && next.position == 2, "a stale match cannot answer");
+  KJ_REQUIRE(socket.beginDelivery(authority, 2) && socket.complete(authority, 2));
+  KJ_REQUIRE(socket.configure(authority, home, std::pair{zero, zero}));
+  KJ_REQUIRE(socket.park(authority, home, 2, {}));
+  auto reply = input.select(text).wait(io.waitScope);
+  KJ_REQUIRE(reply.action == Action::ANSWER && reply.answer == zero && reply.position == 3);
+  KJ_REQUIRE(input.answered(3).wait(io.waitScope) && progressed == 2);
+  auto bytes = kj::heapArray<kj::byte>(3);
+  memcpy(bytes.begin(), zero.data(), 3);
+  kj::WebSocket::Message binary = kj::mv(bytes);
+  auto wake = input.select(binary).wait(io.waitScope);
+  KJ_REQUIRE(wake.action == Action::WAKE && wake.position == 4);
+  KJ_REQUIRE(socket.beginDelivery(authority, 4) && socket.complete(authority, 4));
+  socket.adopt(authority, home);
+  KJ_REQUIRE(socket.configure(authority, home, std::nullopt));
+  auto cleared = input.select(text).wait(io.waitScope);
+  KJ_REQUIRE(cleared.action == Action::FORWARD && cleared.position == 5);
+  KJ_REQUIRE(socket.beginDelivery(authority, 5) && socket.complete(authority, 5));
+  KJ_REQUIRE(socket.configure(authority, home, std::pair{std::string(), std::string()}));
+  kj::WebSocket::Message empty = kj::str("");
+  auto blank = input.select(empty).wait(io.waitScope);
+  KJ_REQUIRE(blank.action == Action::ANSWER && blank.position == 6 && blank.answer.empty());
+  socket.fence(authority);
+  KJ_REQUIRE(!input.answered(6).wait(io.waitScope) && progressed == 2);
+  KJ_REQUIRE(input.select(text).wait(io.waitScope).action == Action::REFUSE);
+  live = nullptr;
+  KJ_REQUIRE(input.select(text).wait(io.waitScope).action == Action::REFUSE);
+}
+
 // Use the real private gateway, reverse opener, native session and HTTP bridge.
 // Binding exhausts metadata after open. Socket delivery refuses one frame
 // before opening, then sends a binary message to the chosen durable child.
@@ -1005,6 +1061,7 @@ void forwardNativeHttp(bool socketEvent, bool cancelUpload = false) {
 }  // namespace
 int main(int argc, char** argv) {
   if (argc == 2 && kj::StringPtr(argv[1]) == "binding-memory") { forwardNativeHttp(false); return 0; }
+  if (argc == 2 && kj::StringPtr(argv[1]) == "socket-input") { socketInput(); return 0; }
   if (argc == 2 && kj::StringPtr(argv[1]) == "socket-frame") {
     forwardNativeHttp(true); forwardNativeHttp(true, true); return 0;
   }

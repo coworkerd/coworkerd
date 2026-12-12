@@ -1480,6 +1480,22 @@ interface PeerControl {
   }
 }
 
+# Private to a single managed socket. Compare text on the decoder owner.
+# Only bounded automatic response settings and their match result cross the channel.
+interface ManagedSocketInput {
+  select @0 (text :Bool, revision :UInt64, matched :Bool)
+      -> (action :Action, position :UInt64, revision :UInt64, configured :Bool, value :Data);
+  answered @1 (position :UInt64) -> (accepted :Bool);
+  enum Action {
+    refuse @0;
+    refresh @1;
+    answer @2;
+    forward @3;
+    wake @4;
+    busy @5;
+  }
+}
+
 interface SelectedIngress {
   take @0 (ticket :UInt64) -> (http :HttpService);
   control @1 () -> (http :HttpService);

@@ -174,18 +174,28 @@ public:
   bool configure(Owner expected, const Home& from,
       std::optional<std::pair<std::string, std::string>> response) {
     if (!authorized(expected, from)) return false;
+    if (automaticResponse == response) return true;
+    if (automaticRevision == UINT64_MAX) return false;
+    ++automaticRevision;
     automaticResponse = std::move(response);
     return true;
   }
 
+  uint64_t responseRevision() const { return automaticRevision; }
+
   Frame receive(Owner expected, std::optional<std::string_view> text) {
+    return receiveMatched(expected, text && automaticResponse && *text == automaticResponse->first);
+  }
+
+  // Called on CONTROL after the input owner has matched the current rule.
+  Frame receiveMatched(Owner expected, bool matched) {
     using Action = Frame::Action;
     if (expected != owner || closed) return {Action::REFUSE, lastFrame, {}};
     // A relay awaits completion before reading again. Follow the same rule
     // when a caller gets here while the earlier frame is still in flight.
     if (pendingApplication || pendingAnswer) return {Action::BACKPRESSURE, lastFrame, {}};
     const auto position = ++lastFrame;
-    if (text && automaticResponse && *text == automaticResponse->first) {
+    if (matched && automaticResponse) {
       pendingAnswer = position;
       return {Action::ANSWER, position, automaticResponse->second};
     }
@@ -229,6 +239,7 @@ private:
   std::optional<Home> home;
   Snapshot snapshot;
   std::optional<std::pair<std::string, std::string>> automaticResponse;
+  uint64_t automaticRevision = 0;
   uint64_t lastFrame = 0, lastApplicationFrame = 0;
   std::optional<uint64_t> pendingApplication, pendingAnswer;
   bool delivering = false;
