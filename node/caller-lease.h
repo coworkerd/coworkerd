@@ -52,7 +52,7 @@ inline CallerLeaseSnapshot readCallerLeaseState(kj::Timer& timer,
       static_cast<int64_t>(remaining * 1000000)};
 }
 
-class CallerLeaseServer final: public v1::rpc::CallerLease::Server {
+class CallerLeaseServer: public v1::rpc::CallerLease::Server {
 public:
   explicit CallerLeaseServer(std::shared_ptr<coworkerd::RequestLease> lease): lease(std::move(lease)) {}
   kj::Promise<void> waitForDrain(WaitForDrainContext context) override {
@@ -65,6 +65,9 @@ public:
 private:
   std::shared_ptr<coworkerd::RequestLease> lease;
 };
+
+// The test executable can delay just the drain reply of an outgoing object call.
+kj::Own<CallerLeaseServer> newObjectCallerLease(kj::Timer& timer, std::shared_ptr<RequestLease> lease);
 
 inline std::shared_ptr<coworkerd::RequestLease> watchCallerLease(kj::Timer& timer, v1::rpc::CallerLease::Client caller,
     CallerLeaseSnapshot initial = {}) {

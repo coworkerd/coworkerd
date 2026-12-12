@@ -7377,7 +7377,7 @@ public:
       remote.setCallSequence(allocation.callSequence);
       remote.setOrderSequence(allocation.orderSequence);
       remote.setIngressServerId(allocation.ingressServerId.c_str());
-      if (allocation.requestLease) remote.setCallerLease(kj::heap<CallerLeaseServer>(allocation.requestLease));
+      if (allocation.requestLease) remote.setCallerLease(coworkerd::newObjectCallerLease(timer, allocation.requestLease));
       if (!target.isDatabase() && !target.alarmAtUnixMs && invocation.destinationEpoch != 0 &&
           (connection->negotiatedPeerCapabilities() & coworkerd::PEER_SOCKET_HANDOFF)) {
         if (auto parent = server.socketHandoffParent(allocation)) {

@@ -241,6 +241,7 @@ function defaultSuites() {
     ...[0, 2].flatMap(loops => ['object', 'service'].map(kind => ({
       selected: [[`remote-caller-lease-${kind}-${loops}`, cluster => remoteCallerLease(cluster, kind, loops)]],
       options: {
+        objectDrainGate: kind === 'object',
         nodeComposeResources: { cpus: 2 },
         configureNode: () => ({ ingressPlacement: false,
           placement: { subcalls: 'home', homeProbability: 1 },

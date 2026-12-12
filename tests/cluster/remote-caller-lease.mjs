@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { writeFile, unlink } from 'node:fs/promises';
+import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { eventually, json, request } from './cluster.mjs';
 
@@ -177,6 +179,11 @@ export async function remoteCallerLease(cluster, kind, loops) {
     const owner = parent.openAttempts[0].nodeOwner;
     assert.ok(loops ? owner === 1 || owner === 2 : owner === 0, JSON.stringify(parent));
     assert.equal(await cluster.command('docker', ['logs', client]), '');
+    const gate = cluster.objectDrainGate;
+    if (gate) {
+      await writeFile(join(gate, 'notice'), '');
+      await writeFile(join(gate, 'registration'), '');
+    }
     const disconnectedAt = performance.now();
     await cluster.command('docker', ['kill', '--signal=SIGUSR2', client]);
     const waitFor = async (key, timeout) => {
@@ -189,6 +196,22 @@ export async function remoteCallerLease(cluster, kind, loops) {
       return rows;
     };
     await waitFor('departure', 3000);
+    if (gate) {
+      // Keep the first remote object registration pending across the real
+      // abandonment notice. Neither the lease nor the RPC result is mocked.
+      const logs = () => cluster.compose(['logs', '--no-color', '--no-log-prefix', caller, target]);
+      await eventually('the first object open and its drain reply are both pending', async () => {
+        const text = await logs();
+        assert.ok(text.includes('[object-drain-test] holding notice'));
+        assert.ok(text.includes('[native-shared-transport-test] durable registration-held'));
+      }, { timeout: 2500, interval: 50 });
+      await unlink(join(gate, 'notice'));
+      await eventually('the origin released its drain reply', async () => {
+        assert.ok((await logs()).includes('[object-drain-test] released notice'));
+      }, { timeout: 1000, interval: 50 });
+      await delay(100, undefined, { signal: cluster.signal });
+      await unlink(join(gate, 'registration'));
+    }
     await waitFor('first-batch', 10000);
     const rows = await waitFor('near-deadline', 24000);
     for (let sequence = 0; sequence <= 32; ++sequence) {
