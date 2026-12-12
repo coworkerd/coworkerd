@@ -3037,62 +3037,100 @@ async function threadedSqlDeadline(cluster) {
   const openSamples = async () => (await cluster.state(owner)).durableLog.threadedHomeIo.openSamples;
 
   await eventually('SQL homes are idle before the live write deadlines', () => activity(0));
-  const opensBeforeDeadline = await openSamples();
-  const openBytes = state => state.processes.nativeExecutionMemory.openBytes;
-  const idle = await eventually('the node has returned earlier SQL open credits', async () => {
-    const state = await cluster.state(owner);
-    assert.equal(openBytes(state), 0);
-    return state;
-  });
-  const baseline = openBytes(idle);
   const sqlExecutions = state => state.executions.filter(row =>
     row.processId === original.processId && row.processGeneration === original.generation &&
     row.target.startsWith(`${tenant.name}/__databases@`));
-  const earlier = new Set(sqlExecutions(idle).map(row => row.invocationId));
-  const newAttempts = state => sqlExecutions(state).filter(row => !earlier.has(row.invocationId))
-    .flatMap(row => row.openAttempts ?? []);
-  const timedWrites = Promise.all([
-    withTiming('HTTP write deadline', () => sql(databases[0], write), checkHttp),
-    withTiming('D1 write deadline', () => binding(2, 'write'), checkBinding),
-  ]);
-  void timedWrites.catch(() => {});
-  await eventually('both writes are running before requests queue behind them', () => activity(2));
-  const writers = await eventually('both writers were prepared on distinct sessions', async () => {
-    const opens = newAttempts(await cluster.state(owner));
-    assert.equal(opens.length, 2);
-    assert.ok(opens.every(open => open.outcome === 'prepared'));
-    assert.notEqual(opens[0].session, opens[1].session);
-    return opens;
-  });
-  const queued = Promise.all([sql(databases[0], read), binding(2, 'read')]);
-  void queued.catch(() => {});
-  const pendingOpenBytes = await eventually('both writing sessions retain their next read Open', async () => {
-    const state = await cluster.state(owner);
-    const pending = newAttempts(state).filter(open => open.outcome === 'pendingReceipt');
-    assert.equal(pending.length, 2);
-    for (const writer of writers) {
-      const reader = pending.find(open => open.session === writer.session);
-      assert.ok(reader);
-      assert.equal(reader.owner, writer.owner);
-      assert.equal(reader.sequence, writer.sequence + 1);
-      assert.ok(reader.reservedOpenBytes > 4096);
+  const sessionKey = ({ nodeOwner, owner, ownerIncarnation, session }) =>
+    `${nodeOwner}/${owner}/${ownerIncarnation}/${session}`;
+  const callD1 = (client, op = 'read') => client.request(bindingPath(2, op), { signal: AbortSignal.timeout(40000) });
+  const connections = [];
+  try {
+    // Warm two independent sockets on the same D1 home session so the read
+    // can submit its Open while the write is still running.
+    const bySession = new Map();
+    const acceptingOwners = (await cluster.forwardingLoopCount(ingress)) || 1;
+    let d1Writer, d1Reader, warmedSession;
+    for (let index = 0; index <= acceptingOwners; ++index) {
+      const client = pinnedIngress(cluster.urls[ingress]);
+      connections.push(client);
+      const before = new Set(sqlExecutions(await cluster.state(owner)).map(row => row.invocationId));
+      assert.deepEqual(json(await callD1(client), 200, 'warm D1 connection'), [{ id: 1 }]);
+      const open = await eventually('the home recorded the warm D1 call', async () => {
+        const attempts = sqlExecutions(await cluster.state(owner)).filter(row => !before.has(row.invocationId))
+          .flatMap(row => row.openAttempts ?? []);
+        assert.equal(attempts.length, 1);
+        assert.equal(attempts[0].outcome, 'prepared');
+        return attempts[0];
+      });
+      const key = sessionKey(open);
+      const previous = bySession.get(key);
+      if (previous) {
+        d1Writer = previous;
+        d1Reader = client;
+        warmedSession = key;
+        break;
+      }
+      bySession.set(key, client);
     }
-    // The synchronous queries occupy both owner loops, ahead of the read RPCs.
-    await activity(2, null);
-    const retained = pending.reduce((bytes, open) => bytes + open.reservedOpenBytes, 0);
-    assert.equal(openBytes(state), baseline + retained);
-    return pending.map(open => open.reservedOpenBytes);
-  });
-  await timedWrites;
-  const [queuedHttp, queuedBinding] = await queued;
-  checkQueuedHttp(queuedHttp);
-  checkQueuedBinding(queuedBinding);
-  assert.equal(await openSamples(), opensBeforeDeadline, 'the HTTP and D1 queries reused their open databases');
-  await eventually('the same process returns both retained SQL open credits', async () => {
-    await activity(0);
-    assert.equal(openBytes(await cluster.state(owner)), baseline);
-  });
-  console.log(JSON.stringify({event: 'sql-waiting-open-credit', pendingOpenBytes, baseline, returned: true}));
+    assert.ok(d1Writer && d1Reader, 'two independent D1 sockets reached the same native session');
+
+    const opensBeforeDeadline = await openSamples();
+    const openBytes = state => state.processes.nativeExecutionMemory.openBytes;
+    const idle = await eventually('the node has returned earlier SQL open credits', async () => {
+      const state = await cluster.state(owner);
+      assert.equal(openBytes(state), 0);
+      return state;
+    });
+    const baseline = openBytes(idle);
+    const earlier = new Set(sqlExecutions(idle).map(row => row.invocationId));
+    const newAttempts = state => sqlExecutions(state).filter(row => !earlier.has(row.invocationId))
+      .flatMap(row => row.openAttempts ?? []);
+    const timedWrites = Promise.all([
+      withTiming('HTTP write deadline', () => sql(databases[0], write), checkHttp),
+      withTiming('D1 write deadline', () => callD1(d1Writer, 'write'), checkBinding),
+    ]);
+    void timedWrites.catch(() => {});
+    await eventually('both writes are running before requests queue behind them', () => activity(2));
+    const writers = await eventually('both writers were prepared on distinct sessions', async () => {
+      const opens = newAttempts(await cluster.state(owner));
+      assert.equal(opens.length, 2);
+      assert.ok(opens.every(open => open.outcome === 'prepared'));
+      assert.notEqual(opens[0].session, opens[1].session);
+      assert.ok(opens.some(open => sessionKey(open) === warmedSession), 'the D1 writer uses the warmed session');
+      return opens;
+    });
+    const queued = Promise.all([sql(databases[0], read), callD1(d1Reader)]);
+    void queued.catch(() => {});
+    const pendingOpenBytes = await eventually('both writing sessions retain their next read Open', async () => {
+      const state = await cluster.state(owner);
+      const pending = newAttempts(state).filter(open => open.outcome === 'pendingReceipt');
+      assert.equal(pending.length, 2);
+      for (const writer of writers) {
+        const reader = pending.find(open => open.session === writer.session);
+        assert.ok(reader);
+        assert.equal(reader.owner, writer.owner);
+        assert.equal(reader.sequence, writer.sequence + 1);
+        assert.ok(reader.reservedOpenBytes > 4096);
+      }
+      // The synchronous queries occupy both owner loops, ahead of the read RPCs.
+      await activity(2, null);
+      const retained = pending.reduce((bytes, open) => bytes + open.reservedOpenBytes, 0);
+      assert.equal(openBytes(state), baseline + retained);
+      return pending.map(open => open.reservedOpenBytes);
+    });
+    await timedWrites;
+    const [queuedHttp, queuedBinding] = await queued;
+    checkQueuedHttp(queuedHttp);
+    checkQueuedBinding(queuedBinding);
+    assert.equal(await openSamples(), opensBeforeDeadline, 'the HTTP and D1 queries reused their open databases');
+    await eventually('the same process returns both retained SQL open credits', async () => {
+      await activity(0);
+      assert.equal(openBytes(await cluster.state(owner)), baseline);
+    });
+    console.log(JSON.stringify({event: 'sql-waiting-open-credit', pendingOpenBytes, baseline, returned: true}));
+  } finally {
+    connections.forEach(client => client.close());
+  }
 
   await interruptSqlWriter(cluster, {
     owner, tenant, db: databases[0], write, read, sql, activity, shared: true,
