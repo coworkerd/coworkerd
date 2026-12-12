@@ -80,6 +80,8 @@ Before a positive acknowledgement, check the node membership lease with the exis
 
 **Copying and backpressure.** Copy transient headers, descriptor data, identifiers and small control records into owner-neutral values at an inter-loop boundary. Where a header view aliases an input buffer, keep the immutable backing alive or copy that header before posting. Move or share immutable refcounted body, WebSocket and WAL buffers for as long as any operation needs them. Account queued bytes across ownership changes. Keep the existing upload and confirmation lifetime rules. Each subsequent boundary can borrow an owned span on its own event loop and attach the owner until the downstream send or upload acknowledgement. Keep TLS/RPC framing and JS deserialization on the appropriate endpoint. Record bytes copied, held bytes, and queue residency per operation so a hidden whole-body copy or credit leak shows up in tests.
 
+**WebSocket memory.** When a process session opens, it takes a fixed charge from the node's byte budget. The session arena keeps the [existing 64 MiB encoded message limit at each end](execution-model.md#resource-admission-and-lifetime-of-a-process-generation). As soon as the node can attribute a frame to a socket, the same node-wide budget covers the public socket's decode buffers, the frame held for its ordered write, and copies on both paths to the process. A pending send or handover keeps its charge until the last owner releases the buffer, including across a change of ownership.
+
 ## Prototype and performance envelope
 
 ### One, two and four KJ loops
