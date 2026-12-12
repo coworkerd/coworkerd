@@ -2564,10 +2564,11 @@ public:
     co_await transport->run();
     if (!retiring) {
       const auto& state = transport->state();
-      if (execution && state.innerClosed && state.outerClosed && !state.closeGraceExpired && !workerSettled) {
+      if (state.innerClosed && state.outerClosed && !state.closeGraceExpired && !workerSettled) {
         // Publish the actual close before waiting. Completing socketWork
-        // destroys the backend HTTP request, which may still be returning
-        // from the close handler. Give it one bounded settlement interval.
+        // cancels the backend HTTP request. On ingress that also cancels
+        // the peer relay while it is settling the native close handler.
+        // Bound the wait on both legs, even if the peer never returns.
         settle();
         auto done = kj::newPromiseAndFulfiller<void>();
         settlement = kj::mv(done.fulfiller);

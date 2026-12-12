@@ -11982,6 +11982,8 @@ private:
       server.webSockets().closed(*this, ended);
       WebSocketRelay::logConnection(role, identity, tenant, processId, generation, &ended, terminal.reason.data(), duration);
       life->socket.reset();
+      pathMark(life->timing, "response-end");
+      if (life->timing) life->timing->emit();
       return;
     }
     if (!settlementObserved && ended.cause == "grace") {
@@ -12652,6 +12654,7 @@ private:
               if (life->socket) {
                 life->socket->forwarded = true;
                 life->socket->executingNodeId = targetServerId;
+                pathMark(life->timing, "peer-websocket-direct");
               }
               peerOpened = true;
               co_return InvocationAttempt{nullptr, std::nullopt, false, false,
