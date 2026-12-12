@@ -1628,12 +1628,16 @@ void testIngressPeerForward() {
       class Peer final: public rpc::PeerServer::Server {
       public:
         Peer(capnp::HttpOverCapnpFactory& f, const kj::HttpHeaderTable& t, bool drop,
-            kj::PromiseFulfiller<void>* trigger, std::atomic<uint64_t>& opens)
-            : f(f), t(t), drop(drop), trigger(trigger), opens(opens) {}
+            kj::PromiseFulfiller<void>* trigger, std::atomic<uint64_t>& opens, std::atomic<uint64_t>& objectOpens)
+            : f(f), t(t), drop(drop), trigger(trigger), opens(opens), objectOpens(objectOpens) {}
         kj::Promise<void> keepAlive(KeepAliveContext) override { return kj::READY_NOW; }
         kj::Promise<void> openDurableLog(OpenDurableLogContext) override { KJ_UNIMPLEMENTED("unused"); }
         kj::Promise<void> fetchDurableTail(FetchDurableTailContext) override { KJ_UNIMPLEMENTED("unused"); }
-        kj::Promise<void> openObjectInvocation(OpenObjectInvocationContext) override { KJ_UNIMPLEMENTED("unused"); }
+        kj::Promise<void> openObjectInvocation(OpenObjectInvocationContext) override {
+          ++objectOpens;
+          if (drop && trigger->isWaiting()) trigger->fulfill();
+          return kj::NEVER_DONE;
+        }
         kj::Promise<void> openInvocation(OpenInvocationContext context) override {
           ++opens;
           if (drop) {
@@ -1660,12 +1664,14 @@ void testIngressPeerForward() {
         bool drop;
         kj::PromiseFulfiller<void>* trigger;
         std::atomic<uint64_t>& opens;
+        std::atomic<uint64_t>& objectOpens;
       };
       coworkerd::CoarseTwoPartyServer rpcServer(rpc::PeerServer::Client(
-          kj::heap<Peer>(f, t, dropPostSend, dropSignal.fulfiller.get(), opens)));
+          kj::heap<Peer>(f, t, dropPostSend, dropSignal.fulfiller.get(), opens, objectOpens)));
       co_await rpcServer.accept(conn).exclusiveJoin(kj::mv(dropSignal.promise));
     }
     std::atomic<uint64_t> opens{0};
+    std::atomic<uint64_t> objectOpens{0};
     std::atomic<bool> holdConnect{false};
     kj::Maybe<kj::Own<kj::PromiseFulfiller<void>>> connectEntered;
     kj::Maybe<kj::Own<kj::PromiseFulfiller<void>>> releaseConnect;
@@ -1793,25 +1799,49 @@ void testIngressPeerForward() {
         KJ_REQUIRE(r3.outcome == Outcome::ACCEPTED);
         co_return coworkerd::PreparedIngressResult(coworkerd::PreparedIngressOpened{});
       }
-      if (selected->path == "/post-send-drop") {
-        auto r = co_await opener.openPeer(makeAttempt("node-drop", dropAddr, "t/w"),
-            kj::heap<DummyPolicy>(doneCount));
-        KJ_REQUIRE(r.outcome == Outcome::UNCERTAIN,
-            "drop after openInvocation send MUST classify as non-retryable UNCERTAIN");
-        class UncertainService final: public kj::HttpService {
+      if (selected->path == "/post-send-drop" || selected->path == "/object-open-drop" ||
+          selected->path == "/object-open-timeout") {
+        const bool object = selected->path != "/post-send-drop";
+        const bool timeout = selected->path == "/object-open-timeout";
+        auto attempt = timeout ? makeAttempt("node-good", goodAddr, "t/w") : makeAttempt("node-drop", dropAddr, "t/w");
+        if (object) attempt.object.emplace();
+        if (timeout) attempt.peerTimeoutMs = 1000;
+        auto r = co_await opener.openPeer(std::move(attempt), kj::heap<DummyPolicy>(doneCount));
+        KJ_REQUIRE(r.outcome == (object ? Outcome::OBJECT_OPEN_LOST : Outcome::UNCERTAIN),
+            "loss of an object open reply must stay distinct from an uncertain ordinary invocation");
+        class FailureService final: public kj::HttpService {
         public:
-          explicit UncertainService(const kj::HttpHeaderTable& t): t(t) {}
+          FailureService(const kj::HttpHeaderTable& t, kj::StringPtr code): t(t), code(code) {}
           kj::Promise<void> request(kj::HttpMethod, kj::StringPtr, const kj::HttpHeaders&,
               kj::AsyncInputStream&, Response& response) override {
             kj::HttpHeaders out(t);
-            auto body = response.send(503, "Service Unavailable", out, 16);
-            co_await body->write(kj::StringPtr("RESULT_UNCERTAIN").asBytes());
+            auto body = response.send(503, "Service Unavailable", out, code.size());
+            co_await body->write(code.asBytes());
           }
         private:
           const kj::HttpHeaderTable& t;
+          kj::StringPtr code;
         };
         co_return coworkerd::PreparedIngressResult(coworkerd::PreparedIngressHttp{
-            kj::heap<UncertainService>(table)});
+            kj::heap<FailureService>(table, object ? "OBJECT_OPEN_LOST" : "RESULT_UNCERTAIN")});
+      }
+      if (selected->path == "/replacement-object-open") {
+        auto attempt = makeAttempt("node-gated", gatedAddr, "t/w");
+        attempt.object.emplace();
+        attempt.destinationEpoch = "2";
+        attempt.memberIdentity = gatedAddr + "#2";
+        auto r = co_await opener.openPeer(std::move(attempt), kj::heap<DummyPolicy>(doneCount));
+        KJ_REQUIRE(r.outcome == Outcome::STALE_MEMBER, "the unpublished replacement must be fenced before open");
+        unsigned controlOpens = 0;
+        auto result = co_await coworkerd::retryStaleDurablePeerOpen(
+            coworkerd::InvocationAttempt{.failure = coworkerd::InvocationRejection{503, "PEER_UNAVAILABLE"},
+              .staleMemberBeforeSend = r.outcome == Outcome::STALE_MEMBER},
+            [&]() -> kj::Promise<coworkerd::InvocationAttempt> {
+          ++controlOpens;
+          return coworkerd::InvocationAttempt{};
+        });
+        KJ_REQUIRE(!result.failure && controlOpens == 1, "the stale object open must use CONTROL exactly once");
+        co_return std::nullopt;
       }
       if (selected->path == "/local-overload") {
         // Exhaust remaining budget right before openPeer() so local attempt
@@ -1941,6 +1971,24 @@ void testIngressPeerForward() {
     auto body = resp.body->readAllText(4096).wait(io.waitScope);
     KJ_REQUIRE(body == "RESULT_UNCERTAIN");
     KJ_REQUIRE(dropPeer.opens.load() == 1, "post-send uncertain drop must NOT be retried");
+  }
+
+  for (const auto* path : {"/object-open-drop", "/object-open-timeout"}) {
+    kj::HttpHeaders h(*headerTable);
+    h.setPtr(kj::HttpHeaderId::HOST, "example.test");
+    auto resp = client->request(kj::HttpMethod::GET, path, h).response.wait(io.waitScope);
+    KJ_REQUIRE(resp.statusCode == 503, "object open loss must reach its distinct failure response", path, resp.statusCode);
+    KJ_REQUIRE(resp.body->readAllText(4096).wait(io.waitScope) == "OBJECT_OPEN_LOST");
+  }
+  KJ_REQUIRE(dropPeer.objectOpens.load() == 1 && goodPeer.objectOpens.load() == 1,
+      "both failure paths must send open and lose its answer before dispatch");
+  {
+    kj::HttpHeaders h(*headerTable);
+    h.setPtr(kj::HttpHeaderId::HOST, "example.test");
+    auto resp = client->request(kj::HttpMethod::GET, "/replacement-object-open", h).response.wait(io.waitScope);
+    KJ_REQUIRE(resp.statusCode == 200, "stale replacement open did not reach the CONTROL fallback", resp.statusCode);
+    KJ_REQUIRE(resp.body->readAllText(4096).wait(io.waitScope) == "compat");
+    KJ_REQUIRE(gatedPeer.objectOpens.load() == 0, "the stale loop session must never receive object open");
   }
 
   // 3. Exhaust attempt memory inside prepareSelectedWithTransport -> openPeer must return LOCAL_OVERLOAD.

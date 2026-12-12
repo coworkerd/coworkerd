@@ -409,17 +409,21 @@ CONTROL-selected candidate on its own peer session. The peer's accepting loop co
 the CONTROL grant and carries the response on that session. An object's open first
 acknowledges the shard decision, then waits for the peer to use the dispatcher before
 submitting the native event. CONTROL keeps the shard, placement and admission decisions.
-An addressed node that no longer holds the shard returns the existing refusal. Losing
-the answer after peer submission leaves the attempt uncertain and placement cannot
-replay it.
+An addressed node that no longer holds the shard returns the existing refusal. If an
+object's open reply is lost before the dispatcher is used, the node returns
+`PEER_UNAVAILABLE` and can refresh the shard route once. A lost ordinary invocation
+open or a transport failure after the object dispatcher is used leaves the result uncertain.
 
 Native capability props, additional relays, socket handoff offers and preparations
 without a transferable grant use the CONTROL adapter. Alarm invocations use it at both
 ends because the Binding handoff does not carry the alarm's scheduled time, retry count
-or facet. The fallback makes no second native submission. The wire caller lease carries
-the state and time remaining at send. Each loop initializes its local mirror before it
-can wait for execution. Child completion leaves the parent lease in force. Retained RPC
-capabilities hold their session until release and revoke with that lease.
+or facet. When a shard probe finds a restarted owner before its new epoch is published
+in membership, a stale-directory refusal before send allows CONTROL to dial the probed
+address and let the receiver check the epoch. The fallback makes no second native
+submission. The wire caller lease carries the state and time remaining at send. Each
+loop initializes its local mirror before it can wait for execution. Child completion
+leaves the parent lease in force. Retained RPC capabilities hold their session until
+release and revoke with that lease.
 
 Object admission and `DurableLogPort::ObjectHold` stay on CONTROL;
 `DurableLog::ObjectHold` stays on the log's loop. In the reservation turn,

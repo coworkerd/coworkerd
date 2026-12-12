@@ -7,6 +7,7 @@
 #include "native-resource-plan.h"
 
 #include <kj/debug.h>
+#include <kj/function.h>
 
 #include <cstdint>
 #include <map>
@@ -18,6 +19,26 @@
 #include <vector>
 
 namespace coworkerd {
+
+struct InvocationAttempt {
+  v1::rpc::EventDispatcher::Client dispatcher = nullptr;
+  std::optional<InvocationRejection> failure;
+  bool retryable = false;
+  bool connectionFailure = false;
+  double attemptStartedAtMs = 0;
+  double sessionOpenedAtMs = 0;
+  std::string memberIdentity;
+  bool staleMemberBeforeSend = false;
+};
+
+// The shard route can come from a storage probe ahead of membership publication.
+// A stale directory refusal proves no peer open was sent on the forwarding loop.
+inline kj::Promise<InvocationAttempt> retryStaleDurablePeerOpen(kj::Promise<InvocationAttempt> loopOpen,
+    kj::Function<kj::Promise<InvocationAttempt>()> controlOpen) {
+  auto attempt = co_await kj::mv(loopOpen);
+  if (attempt.staleMemberBeforeSend) co_return co_await controlOpen();
+  co_return attempt;
+}
 
 struct RemotePeerObject {
   std::string namespaceId, objectId, className, database;
@@ -68,6 +89,7 @@ struct RemotePeerAttemptResult {
     CONNECT_FAILED,
     LOCAL_OVERLOAD,
     STALE_MEMBER,
+    OBJECT_OPEN_LOST,
     UNCERTAIN,
   };
 

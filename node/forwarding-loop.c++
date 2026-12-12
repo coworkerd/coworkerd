@@ -1238,19 +1238,29 @@ public:
     outcome.attemptStartedAtMs = attemptStartedAtMs;
     outcome.memberIdentity = attempt->memberIdentity;
 
+    auto memberIsCurrent = [&] {
+      const auto* view = peerSessions->currentDirectory();
+      if (view == nullptr) return true;
+      const auto* current = view->member(attempt->targetServerId);
+      return current != nullptr && current->memberIdentity() == attempt->memberIdentity;
+    };
+    auto markStaleMember = [&] {
+      outcome.outcome = RemotePeerAttemptResult::Outcome::STALE_MEMBER;
+      outcome.detail = "target is not in membership or its identity changed before dispatch: node=" +
+          attempt->targetServerId;
+    };
     auto run = [&]() -> kj::Promise<void> {
+      if (!memberIsCurrent()) {
+        markStaleMember();
+        co_return;
+      }
       auto connected = co_await dialCanceler.wrap(peerSessions->getSession(
           attempt->targetServerId, attempt->targetAddress, attempt->memberIdentity, attempt->peerTimeoutMs));
       KJ_REQUIRE(!withdrawn, "ingress peer attempt caller cancelled during connect");
       outcome.sessionOpenedAtMs = connected->openedAtMs();
-      if (const auto* view = peerSessions->currentDirectory(); view != nullptr) {
-        const auto* current = view->member(attempt->targetServerId);
-        if (current == nullptr || current->memberIdentity() != attempt->memberIdentity) {
-          outcome.outcome = RemotePeerAttemptResult::Outcome::STALE_MEMBER;
-          outcome.detail = "target is not in membership or its identity changed before dispatch: node=" +
-              attempt->targetServerId;
-          co_return;
-        }
+      if (!memberIsCurrent()) {
+        markStaleMember();
+        co_return;
       }
       session = connected.addRef();
       auto writeCommon = [&](auto remote) {
@@ -1360,19 +1370,26 @@ public:
       co_await policy->watchOpening(openingCancel.wrap(run()));
     } catch (const kj::Exception& error) {
       outcome.detail = error.getDescription().cStr();
-      if (sentOpen) {
+      const auto code = rpcFailureCode(error);
+      if (sentOpen && (!attempt->object || (code != "LEASE_EXPIRED" && code != "INGRESS_DRAIN_CUT"))) {
         KJ_IF_SOME(conn, session) { peerSessions->markDisconnected(attempt->targetServerId, conn); }
-        outcome.outcome = RemotePeerAttemptResult::Outcome::UNCERTAIN;
-      } else if (rpcFailureCode(error) == "LEASE_EXPIRED") {
+        // An object peer only acknowledges its shard route at open. The native
+        // event starts when the caller first uses the returned dispatcher.
+        outcome.outcome = attempt->object ? RemotePeerAttemptResult::Outcome::OBJECT_OPEN_LOST
+                                          : RemotePeerAttemptResult::Outcome::UNCERTAIN;
+      } else if (code == "LEASE_EXPIRED") {
         InvocationRejection expired{410, "LEASE_EXPIRED", "lease expired before forwarding"};
         expired.notExecuted = expired.retryable = true;
         outcome.outcome = RemotePeerAttemptResult::Outcome::REJECTED;
         outcome.rejection = std::move(expired);
-      } else if (rpcFailureCode(error) == "INGRESS_DRAIN_CUT") {
+      } else if (code == "INGRESS_DRAIN_CUT") {
         InvocationRejection draining{503, "SERVER_DRAINING", "the node drained before forwarding"};
         draining.notExecuted = true;
         outcome.outcome = RemotePeerAttemptResult::Outcome::REJECTED;
         outcome.rejection = std::move(draining);
+      } else if (!memberIsCurrent()) {
+        // getSession() can itself refuse a membership change during the dial.
+        markStaleMember();
       } else {
         outcome.outcome = RemotePeerAttemptResult::Outcome::CONNECT_FAILED;
       }

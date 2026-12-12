@@ -17,6 +17,14 @@
   WebSocket upgrades and other compatibility paths keep their existing owner.
   The default loop setting is unchanged. Part of [#95](https://github.com/coworkerd/coworkerd/issues/95).
 
+- Remote Service Binding HTTP and JS RPC, Durable Object and D1 calls use forwarding
+  loop sessions for transport. CONTROL still owns placement, admission and completion.
+  The per-peer dial and disconnect counters in `peerConnections` cover CONTROL-owned
+  sessions. Expiry of a retained remote JS RPC capability on a forwarding loop can
+  revoke the capability without incrementing the sending node's
+  `jsRpc.failures.LEASE_EXPIRED` counter.
+  [#462](https://github.com/coworkerd/coworkerd/issues/462)
+
 - Administrators can attach an outbound Worker and per-call parameters to a tenant. Ordinary and
   Durable Object global fetches use that policy, with closed failures, customer resource accounting
   and independent body/socket lifetimes. Node `egress.tenants` lists and per-tenant rate overrides

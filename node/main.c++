@@ -548,6 +548,7 @@ constexpr uint16_t MAX_BINDING_DEPTH = 8;
 enum class SubrequestKind { worker, object, d1 };
 
 using coworkerd::InvocationRejection;
+using coworkerd::InvocationAttempt;
 
 // A load failure is the version's own and the same everywhere -- except a code package
 // this Server could not get or verify, which another Server (another cache) may have.
@@ -6593,16 +6594,6 @@ kj::Own<kj::HttpService> ServerCore::openLocalRootHttp(rpc::EventDispatcher::Cli
   return {};
 }
 
-struct InvocationAttempt {
-  rpc::EventDispatcher::Client dispatcher = nullptr;
-  std::optional<InvocationRejection> failure;
-  bool retryable = false;
-  bool connectionFailure = false;
-  double attemptStartedAtMs = 0;
-  double sessionOpenedAtMs = 0;
-  std::string memberIdentity;
-};
-
 struct RemoteInvocationData {
   std::string workerId;
   std::string versionId;
@@ -7165,8 +7156,8 @@ public:
     }
   }
 
-  // A request to a Durable Object, to the node that owns its shard: refused or not connected -- nothing ran, the caller
-  // may look for the owner again --, accepted, or uncertain once sent.
+  // Open a route to the shard owner. The first operation on the accepted
+  // dispatcher is the point after which the object may have executed.
   kj::Promise<InvocationAttempt> tryOpenObject(std::string targetServerId, ObjectInvocationData invocation,
       const VersionDefinition& version, std::string address = {}) {
     const auto& config = server.placementConfig();
@@ -7312,6 +7303,7 @@ public:
     attempt.targetServerId = target;
     attempt.memberIdentity = attempt.targetAddress + "#" + attempt.destinationEpoch;
     attempt.peerTimeoutMs = server.placementConfig().peerTimeoutMs;
+    const bool object = attempt.object.has_value();
     auto result = co_await opener.openPeer(std::move(attempt), kj::mv(policy));
     if (result.remoteInvocationBytes != 0)
       server.observeRemoteInvocationSize(result.remoteInvocationBytes, result.remoteInvocationPinCount);
@@ -7331,10 +7323,19 @@ public:
         refusal = server.refusal("OVERLOADED", result.detail);
         refusal->notExecuted = refusal->retryable = true;
         break;
+      case Outcome::OBJECT_OPEN_LOST: {
+        auto reason = "peer unavailable before object dispatch node=" + target + " detail=" + result.detail;
+        server.rejectPeerUnavailable(reason);
+        countPeerUnavailable(target);
+        refusal = server.refusal("PEER_UNAVAILABLE", reason);
+        refusal->notExecuted = refusal->retryable = true;
+        retry = true;
+        break;
+      }
       case Outcome::CONNECT_FAILED:
       case Outcome::STALE_MEMBER: {
         auto reason = "peer unavailable node=" + target + " detail=" + result.detail;
-        server.rejectPeerUnavailable(reason);
+        if (!object || result.outcome != Outcome::STALE_MEMBER) server.rejectPeerUnavailable(reason);
         connectionFailure = result.outcome == Outcome::CONNECT_FAILED;
         if (connectionFailure) countPeerUnavailable(target);
         refusal = server.refusal("PEER_UNAVAILABLE", reason);
@@ -7349,7 +7350,8 @@ public:
       }
     }
     co_return InvocationAttempt{nullptr, std::move(refusal), retry, connectionFailure,
-        result.attemptStartedAtMs, result.sessionOpenedAtMs, std::move(result.memberIdentity)};
+        result.attemptStartedAtMs, result.sessionOpenedAtMs, std::move(result.memberIdentity),
+        object && result.outcome == Outcome::STALE_MEMBER};
   }
 
   std::string avoidanceJson() const {
@@ -8927,9 +8929,8 @@ public:
 
   // A request from a caller on this node -- a stateless Worker's Binding call, or an object's call. The object's shard
   // decides where it runs (durable-shards.h): here when this node holds the shard or takes it now, else on the shard's
-  // owner through the peer session, with the shard's epoch this node expects the owner to hold. A request the owner
-  // refused, or that could not be sent, is tried once more after the shard is read from the store again; once sent, a
-  // lost answer is RESULT_UNCERTAIN.
+  // owner through the peer session, with the shard's epoch this node expects the owner to hold. An open refused or
+  // lost before dispatch can refresh the shard route once. Transport failure after dispatch is RESULT_UNCERTAIN.
   kj::Promise<BindingDispatch::Dispatched> dispatch(Request request) {
     const auto started = monotonicTimeMs();
     if (request.target.isDatabase() && !request.target.alarmAtUnixMs && !request.target.sqlDeadline)
@@ -8978,13 +8979,19 @@ public:
       line.node = route.nodeId;
       request.target.shardEpoch = route.epoch;
       request.target.dataEpoch = route.dataEpoch;
-      ObjectInvocationData invocation{workerId, request.target, route.epoch, route.nodeEpoch,
-          request.allocation, request.callerNamespaceId, request.callerObjectId};
+      auto makeInvocation = [&]() {
+        return ObjectInvocationData{workerId, request.target, route.epoch, route.nodeEpoch,
+            request.allocation, request.callerNamespaceId, request.callerObjectId};
+      };
       const bool socketHandoff = request.allocation && !request.target.isDatabase() &&
           server.socketHandoffParent(*request.allocation).has_value();
+      auto controlOpen = [&]() {
+        return peerForwarder.tryOpenObject(route.nodeId, makeInvocation(), *version, route.address);
+      };
       auto result = request.remoteOpen && !socketHandoff && request.target.alarmAtUnixMs == 0
-          ? co_await request.remoteOpen(route.nodeId, std::move(invocation), route.address, deadline)
-          : co_await peerForwarder.tryOpenObject(route.nodeId, std::move(invocation), *version, route.address);
+          ? co_await coworkerd::retryStaleDurablePeerOpen(
+                request.remoteOpen(route.nodeId, makeInvocation(), route.address, deadline), controlOpen)
+          : co_await controlOpen();
       if (!result.failure) {
         if (!designated) shards.confirmed(request.target.namespaceId, request.target.shard, route.epoch);
         shards.forwarded(designated, "accepted");
@@ -12183,6 +12190,8 @@ private:
               co_return InvocationAttempt{nullptr, server.refusal("PEER_UNAVAILABLE", reason), true, true,
                   outcome.attemptStartedAtMs, outcome.sessionOpenedAtMs, identity};
             }
+            case Outcome::OBJECT_OPEN_LOST:
+              KJ_FAIL_REQUIRE("object open result returned for ordinary ingress");
             case Outcome::UNCERTAIN: {
               auto reason = "peer open result uncertain node=" + targetServerId + " detail=" + outcome.detail;
               std::cerr << "[server] RESULT_UNCERTAIN: " << cleanReason(reason) << std::endl;
