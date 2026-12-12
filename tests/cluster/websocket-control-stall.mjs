@@ -1,12 +1,15 @@
 import assert from 'node:assert/strict';
+import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
+import { get } from 'node:http';
 import { setTimeout as delay } from 'node:timers/promises';
 import { eventually } from './cluster.mjs';
 
 export async function websocketControlStall(cluster, expectProgress) {
   const [node] = cluster.nodes;
   const tenant = await cluster.tenant('websocket-control-stall');
-  await cluster.deploy(tenant, 'echo', `export default { fetch() {
+  await cluster.deploy(tenant, 'echo', `export default { fetch(request) {
+    if (new URL(request.url).pathname.endsWith('/decline')) return new Response('upgrade declined', {status: 403});
     const [client, server] = Object.values(new WebSocketPair());
     server.accept();
     server.addEventListener('message', event => server.send(event.data));
@@ -21,6 +24,35 @@ export async function websocketControlStall(cluster, expectProgress) {
   await run('rm', '-f', stateFile, releaseFile);
 
   const url = new URL(`/${tenant.name}/echo`, cluster.urls[node]);
+  const signal = AbortSignal.any([cluster.signal, AbortSignal.timeout(35_000)]);
+  async function allPlacesReturned() {
+    await eventually('the connection returns its node-wide WebSocket place', async () => {
+      const state = await cluster.state(node);
+      assert.equal(state.webSockets.ingress.open, 0);
+      assert.equal(state.webSockets.execution.open, 0);
+      assert.equal(state.webSockets.inUse, 0);
+    }, {timeout: 5000});
+  }
+  if (expectProgress) {
+    const declined = await new Promise((resolve, reject) => {
+      const options = {signal, headers: {
+        connection: 'Upgrade', upgrade: 'websocket', 'Sec-WebSocket-Version': '13',
+        'Sec-WebSocket-Key': randomBytes(16).toString('base64'),
+      }};
+      const request = get(new URL(`${url.pathname}/decline`, url), options, response => {
+        let body = '';
+        response.setEncoding('utf8');
+        response.on('data', data => { body += data; });
+        response.once('error', reject);
+        response.once('end', () => resolve({status: response.statusCode, body}));
+      });
+      request.once('error', reject);
+      request.once('upgrade', (_, unexpected) => { unexpected.destroy(); reject(new Error('decline upgraded')); });
+    });
+    assert.deepEqual(declined, {status: 403, body: 'upgrade declined'});
+    await allPlacesReturned();
+  }
+
   url.protocol = 'ws:';
   const socket = new WebSocket(url);
   socket.binaryType = 'arraybuffer';
@@ -28,7 +60,6 @@ export async function websocketControlStall(cluster, expectProgress) {
   socket.addEventListener('message', event => {
     received.push(typeof event.data === 'string' ? event.data : Array.from(new Uint8Array(event.data)));
   });
-  const signal = AbortSignal.any([cluster.signal, AbortSignal.timeout(25_000)]);
   let pause;
   try {
     await once(socket, 'open', {signal});
@@ -73,12 +104,26 @@ export async function websocketControlStall(cluster, expectProgress) {
     const closed = once(socket, 'close', {signal});
     socket.close(1000, 'checked');
     assert.equal((await closed)[0].code, 1000);
-    await eventually('the connection returns its node-wide WebSocket place', async () => {
-      const state = await cluster.state(node);
-      assert.equal(state.webSockets.ingress.open, 0);
-      assert.equal(state.webSockets.execution.open, 0);
-      assert.equal(state.webSockets.inUse, 0);
-    }, {timeout: 5000});
+    await allPlacesReturned();
+    if (expectProgress) {
+      const drained = new WebSocket(url);
+      try {
+        await once(drained, 'open', {signal});
+        const closed = once(drained, 'close', {signal});
+        void closed.catch(() => {});
+        const drain = await fetch(`${cluster.urls[node]}/__coworkerd/drain`, {
+          method: 'POST', headers: {authorization: `Bearer ${cluster.management}`}, signal,
+        });
+        assert.equal(drain.status, 200);
+        assert.deepEqual((await drain.json()).webSockets, {ingress: 1, execution: 1, toldToGoAway: 2});
+        const [event] = await closed;
+        assert.equal(event.code, 1001);
+        assert.equal(event.reason, 'the node is draining');
+        await allPlacesReturned();
+      } finally {
+        if (drained.readyState === WebSocket.OPEN) drained.close();
+      }
+    }
   } finally {
     await run('touch', releaseFile).catch(() => {});
     if (socket.readyState === WebSocket.OPEN) socket.close();
