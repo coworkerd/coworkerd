@@ -21,6 +21,7 @@
 namespace coworkerd {
 
 class WebSocketPolicyReports;
+class ManagedSocketWriteSlot;
 
 struct InvocationAttempt {
   v1::rpc::EventDispatcher::Client dispatcher = nullptr;
@@ -199,6 +200,7 @@ struct PeerInvocationRequest {
   std::unique_ptr<NativeExecutionByteCredit> memory;
   std::shared_ptr<WebSocketPolicyReports> socketReports;
   CallerLeaseSnapshot callerLeaseState;
+  std::shared_ptr<ManagedSocketWriteSlot> socketOutput;
 };
 
 class PeerInvocationMailbox {

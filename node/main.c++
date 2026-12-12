@@ -5234,8 +5234,12 @@ public:
     KJ_REQUIRE(managedInput->switching.has_value() && canAcceptLocalHandoff(true) && !alsoIngress);
     acceptingInput = output->activate();
     acceptingReservation = kj::mv(reservation);
-    registry.transferLocalIngress(previous, *this);
-    identity.ingressHandshakeMs = handshakeMs;
+    // A forwarded root keeps its public reservation on the ingress node.
+    managedInput->local->forwarded = !previous.alsoIngress;
+    if (previous.alsoIngress) {
+      registry.transferLocalIngress(previous, *this);
+      identity.ingressHandshakeMs = handshakeMs;
+    }
     hooks.limitCode = {};
     auto old = kj::mv(outer);
     // The writer uses the capability exclusively. No byte stream or pending
@@ -11797,7 +11801,8 @@ public:
     }
   }
   coworkerd::OpenedAcceptingWebSocket open(kj::StringPtr protocol,
-      rpc::IngressExecutionControl::AcceptingWebSocket::Client nextOwner, std::string_view handoffNonce) {
+      rpc::IngressExecutionControl::AcceptingWebSocket::Client nextOwner, std::string_view handoffNonce,
+      std::shared_ptr<coworkerd::ManagedSocketWriteSlot> peerOutput = {}) {
     KJ_REQUIRE(!registered && (life ? life->socket != nullptr : slot != nullptr) && !server.draining() &&
         !requestLeaseEnded(life ? life->lease : slot->requestLease),
         "accepting WebSocket preparation is no longer live");
@@ -11826,14 +11831,15 @@ public:
     WebSocketRelay::logConnection(role, identity, tenant, processId, generation);
     phaseTiming("websocket-accepting-open", life ? life->socket->receivedAtMonotonicMs : preparedAt, slot->process);
     auto& registry = server.webSockets();
-    if (!alsoIngress || !slot->root || slot->durable || !life->attempts ||
+    if (!slot->root || slot->durable || (life ? !life->attempts : !peerOutput) ||
         !registry.canPrepareOrdinaryHandoff(handoffNonce, invocation, leaseGeneration)) return {invocation, false};
     auto proof = registry.proveOrdinaryHandoff(handoffNonce, invocation, leaseGeneration);
     registry.checkReplayedHandoffForTest(handoffNonce, invocation, leaseGeneration);
     if (proof.ready) proof.awaitingHome = kj::Promise<std::string>(std::string(proof.ready->managedId()));
     KJ_IF_SOME(wait, proof.awaitingHome) {
-      handoff = kj::mv(wait).then([this, expires = proof.expiresAt](std::string id) {
-        return moveToHome(std::move(id), expires);
+      auto output = life ? life->attempts->socketOutput() : std::move(peerOutput);
+      handoff = kj::mv(wait).then([this, expires = proof.expiresAt, output = std::move(output)](std::string id) {
+        return moveToHome(std::move(id), expires, output);
       }).eagerlyEvaluate([](kj::Exception&&) {});
       return {invocation, true};
     }
@@ -11866,10 +11872,11 @@ public:
 
 private:
   bool mayTransfer() const {
-    return registered && alsoIngress && closeCommand == kj::none && !server.draining() &&
+    return registered && closeCommand == kj::none && !server.draining() &&
         server.holdsSocketLease(invocation, leaseGeneration);
   }
-  kj::Promise<void> moveToHome(std::string id, double expires) {
+  kj::Promise<void> moveToHome(std::string id, double expires,
+      std::shared_ptr<coworkerd::ManagedSocketWriteSlot> outputSlot) {
     if (id.empty()) co_return;
     auto& registry = server.webSockets();
     bool deferred = false;
@@ -11916,14 +11923,15 @@ private:
             if (reply.getCommitted()) {
               if (!mayTransfer() || !input->relay || registry.managedSocket(id) != input->relay ||
                   !input->relay->canAcceptLocalHandoff(true)) co_return;
-              auto output = kj::heap<coworkerd::ManagedSocketOutput>(life->attempts->socketOutput(), reply.getOwner());
-              input->relay->commitIngress(*this, identity.handshakeMs, kj::mv(output),
-                  kj::heap<std::unique_ptr<IngressWebSocket>>(std::move(life->socket)));
+              auto output = kj::heap<coworkerd::ManagedSocketOutput>(std::move(outputSlot), reply.getOwner());
+              kj::Own<void> reservation;
+              if (life) reservation = kj::heap<std::unique_ptr<IngressWebSocket>>(std::move(life->socket));
+              input->relay->commitIngress(*this, identity.handshakeMs, kj::mv(output), kj::mv(reservation));
               committed = input;
               phaseTiming("websocket-accepting-handoff", startedAt, slot->process);
               slot->process->setWebSocketUpgraded(false);
-              registry.recordHandoffDisposition("local-committed");
-              registry.recordHandoffDisposition("local-committed-after-101");
+              registry.recordHandoffDisposition(life ? "local-committed" : "forwarded-committed");
+              registry.recordHandoffDisposition(life ? "local-committed-after-101" : "forwarded-committed-after-101");
               co_return;
             }
           }
@@ -12005,9 +12013,10 @@ class LocalIngressExecutionPolicy final: public coworkerd::IngressExecutionPolic
 public:
   LocalIngressExecutionPolicy(ServerCore& server, const kj::HttpHeaderTable& headers,
       std::shared_ptr<AdmissionSlot> slot, std::shared_ptr<PreparedIngressLifetime> life, std::string target,
-      std::shared_ptr<coworkerd::WebSocketPolicyReports> socketReports = {})
+      std::shared_ptr<coworkerd::WebSocketPolicyReports> socketReports = {},
+      std::shared_ptr<coworkerd::ManagedSocketWriteSlot> peerOutput = {})
       : server(server), headers(headers), slot(std::move(slot)), life(std::move(life)), target(std::move(target)),
-        socketReports(std::move(socketReports)) {}
+        socketReports(std::move(socketReports)), peerOutput(std::move(peerOutput)) {}
   kj::Promise<void> watchExit() override {
     auto exit = slot->process->onExit().exclusiveJoin(server.ingressCutoff());
     const auto& lease = life ? life->lease : slot->requestLease;
@@ -12023,7 +12032,7 @@ public:
         "ingress has no reserved WebSocket preparation");
     server.drainExecutionReports();
     auto registration = std::make_unique<AcceptingSocketRegistration>(server, slot, life, socketReports, preparedAt);
-    auto opened = registration->open(protocol, kj::mv(owner), handoffNonce);
+    auto opened = registration->open(protocol, kj::mv(owner), handoffNonce, std::move(peerOutput));
     socket = std::move(registration);
     return opened;
   }
@@ -12100,6 +12109,7 @@ private:
   std::shared_ptr<PreparedIngressLifetime> life;
   std::string target;
   std::shared_ptr<coworkerd::WebSocketPolicyReports> socketReports;
+  std::shared_ptr<coworkerd::ManagedSocketWriteSlot> peerOutput;
   const double preparedAt = monotonicTimeMs();
   std::unique_ptr<AcceptingSocketRegistration> socket;
 };
@@ -14034,7 +14044,8 @@ public:
     if (req->webSocketUpgrade) {
       KJ_REQUIRE(req->socketReports != nullptr, "peer WebSocket preparation has no report reservation");
       socketControl = coworkerd::newIngressExecutionControl(kj::heap<LocalIngressExecutionPolicy>(
-          server, headerTable, slot, nullptr, admitted.version->key(), req->socketReports), factory, memory);
+          server, headerTable, slot, nullptr, admitted.version->key(), req->socketReports, req->socketOutput),
+          factory, memory);
       if (!socketControl) {
         results.setOutcome(Outcome::CAPACITY);
         co_return;

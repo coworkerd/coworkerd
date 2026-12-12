@@ -730,9 +730,10 @@ public:
   LoopPeerWebSocketService(kj::Own<kj::HttpService> native, OpenEvent opened,
       std::shared_ptr<IngressExecutionHttp> policy, std::shared_ptr<WebSocketPolicyReports> reports,
       std::shared_ptr<RequestLease> lease, std::shared_ptr<NativeExecutionByteBudget> memory,
-      kj::Timer& timer, kj::TaskSet& background)
+      kj::Timer& timer, kj::TaskSet& background, CreateManagedOwner createOwner)
       : native(kj::mv(native)), opened(std::move(opened)), policy(std::move(policy)), reports(std::move(reports)),
-        lease(std::move(lease)), memory(std::move(memory)), timer(timer), background(background) {}
+        lease(std::move(lease)), memory(std::move(memory)), timer(timer), background(background),
+        createOwner(std::move(createOwner)) {}
 
   ~LoopPeerWebSocketService() noexcept(false) {
     if (opened.httpEvents.requestFinished) opened.httpEvents.requestFinished();
@@ -759,7 +760,8 @@ public:
     // its transport outcome without starting a second drain.
     opened.responseCompleted = {};
     opened.requestReleased = {};
-    auto hooks = acceptingIngressHooks(*policy, opened, reports, headers, response, timer, background, memory, nullptr);
+    auto hooks = acceptingIngressHooks(*policy, opened, reports, headers, response, timer, background, memory, nullptr,
+        std::move(createOwner));
     auto service = policy->wrapNative(kj::mv(native), opened, lease);
     co_await relayExecutionHttp(background, kj::mv(service), std::move(opened), nullptr, timer,
         method, kj::str(url), headers.clone(), body, response, std::move(hooks));
@@ -773,6 +775,7 @@ private:
   std::shared_ptr<NativeExecutionByteBudget> memory;
   kj::Timer& timer;
   kj::TaskSet& background;
+  CreateManagedOwner createOwner;
   bool used = false;
 };
 
@@ -782,10 +785,11 @@ public:
       kj::ForkedPromise<void> exit, std::shared_ptr<RequestLease> lease,
       capnp::HttpOverCapnpFactory& factory, kj::Timer& timer, kj::TaskSet& background,
       std::shared_ptr<IngressExecutionHttp> socketPolicy, std::shared_ptr<WebSocketPolicyReports> socketReports,
-      std::shared_ptr<NativeExecutionByteBudget> memory)
+      std::shared_ptr<NativeExecutionByteBudget> memory, CreateManagedOwner createOwner)
       : opened(std::move(opened)), control(kj::mv(control)), exit(kj::mv(exit)),
         lease(std::move(lease)), factory(factory), timer(timer), background(background),
-        socketPolicy(std::move(socketPolicy)), socketReports(std::move(socketReports)), memory(std::move(memory)) {}
+        socketPolicy(std::move(socketPolicy)), socketReports(std::move(socketReports)), memory(std::move(memory)),
+        createOwner(std::move(createOwner)) {}
 
   ~LoopPeerExecutionDispatcher() noexcept(false) {
     if (opened.httpEvents.requestFinished) {
@@ -806,7 +810,8 @@ public:
     if (socketPolicy) {
       opened.dispatcher = nullptr;
       context.initResults().setHttp(factory.kjToCapnp(kj::heap<LoopPeerWebSocketService>(
-          kj::mv(raw), std::move(opened), std::move(socketPolicy), std::move(socketReports), lease, memory, timer, background)));
+          kj::mv(raw), std::move(opened), std::move(socketPolicy), std::move(socketReports), lease, memory, timer, background,
+          std::move(createOwner))));
       return kj::READY_NOW;
     }
     kj::Own<kj::HttpService> wrapped = kj::mv(raw);
@@ -846,6 +851,7 @@ private:
   std::shared_ptr<IngressExecutionHttp> socketPolicy;
   std::shared_ptr<WebSocketPolicyReports> socketReports;
   std::shared_ptr<NativeExecutionByteBudget> memory;
+  CreateManagedOwner createOwner;
   bool dispatched = false;
 };
 
@@ -855,7 +861,7 @@ public:
       capnp::HttpOverCapnpFactory& factory,
       NativeExecutionOwner& native,
       std::shared_ptr<PeerInvocationMailbox> mailbox,
-      std::shared_ptr<SelectedIngressMailbox> peerObjectMailbox,
+      std::shared_ptr<SelectedIngressMailbox> peerObjectMailbox, std::shared_ptr<BindingFrameRoute> frameRoute,
       std::shared_ptr<NativeExecutionByteBudget> memory,
       kj::Timer& timer,
       kj::TaskSet& background,
@@ -868,7 +874,8 @@ public:
       std::atomic<uint64_t>& peerIngressRefusals,
       std::atomic<uint64_t>& peerBindingRefusals)
       : peerControl(kj::mv(peerControl)), factory(factory), native(native),
-        mailbox(std::move(mailbox)), peerObjectMailbox(std::move(peerObjectMailbox)), memory(std::move(memory)), timer(timer),
+        mailbox(std::move(mailbox)), peerObjectMailbox(std::move(peerObjectMailbox)),
+        frameRoute(std::move(frameRoute)), memory(std::move(memory)), timer(timer),
         background(background), liveness(std::move(liveness)),
         authenticated(authenticated), peerCapabilities(peerCapabilities),
         rpcMessages(rpcMessages), sentCounter(sentCounter), receivedCounter(receivedCounter),
@@ -966,6 +973,9 @@ public:
         std::move(credit),
         socketReports,
     });
+    if (request->webSocketUpgrade && request->ingressRoot) {
+      request->socketOutput = std::make_shared<ManagedSocketWriteSlot>();
+    }
     request->pins.reserve(remote.getVersionPins().size());
     for (auto pin : remote.getVersionPins()) {
       request->pins.push_back(VersionPin{
@@ -1084,9 +1094,19 @@ public:
     }
     opened.ready = kj::READY_NOW;
     syncCounters();
+    // Keep the ingress-to-execution leg on this loop after the Worker retires.
+    // Only the write slot is shared with CONTROL, never the peer socket.
+    CreateManagedOwner createOwner;
+    if (request->socketOutput) {
+      createOwner = [slot = request->socketOutput, route = frameRoute, memory = memory,
+          &native = native, &factory = factory, &timer = timer, &background = background](auto endpoint) {
+        return newBindingSocketOwner(slot, std::move(endpoint),
+            {kj::cp(route->gateway), route->mailbox, route->headers}, memory, native, factory, timer, background);
+      };
+    }
     context.initResults().initResult().setAccepted(kj::heap<LoopPeerExecutionDispatcher>(
         std::move(opened), kj::mv(control), kj::mv(exit), std::move(loopLease),
-        factory, timer, background, std::move(socketPolicy), std::move(socketReports), memory));
+        factory, timer, background, std::move(socketPolicy), std::move(socketReports), memory, std::move(createOwner)));
   }
 
 private:
@@ -1108,6 +1128,7 @@ private:
   NativeExecutionOwner& native;
   std::shared_ptr<PeerInvocationMailbox> mailbox;
   std::shared_ptr<SelectedIngressMailbox> peerObjectMailbox;
+  std::shared_ptr<BindingFrameRoute> frameRoute;
   std::shared_ptr<NativeExecutionByteBudget> memory;
   kj::Timer& timer;
   kj::TaskSet& background;
@@ -1129,7 +1150,7 @@ public:
       capnp::HttpOverCapnpFactory& factory,
       NativeExecutionOwner& native,
       std::shared_ptr<PeerInvocationMailbox> mailbox,
-      std::shared_ptr<SelectedIngressMailbox> peerObjectMailbox,
+      std::shared_ptr<SelectedIngressMailbox> peerObjectMailbox, std::shared_ptr<BindingFrameRoute> frameRoute,
       std::shared_ptr<NativeExecutionByteBudget> memory,
       kj::Timer& timer,
       kj::TaskSet& background,
@@ -1141,7 +1162,8 @@ public:
       std::atomic<uint64_t>& peerBindingRefusals,
       std::unique_ptr<PeerInboundSessionBudget::Slot> slot)
       : peerControl(kj::mv(peerControl)), headerTable(headerTable), factory(factory),
-        native(native), mailbox(std::move(mailbox)), peerObjectMailbox(std::move(peerObjectMailbox)), memory(std::move(memory)),
+        native(native), mailbox(std::move(mailbox)), peerObjectMailbox(std::move(peerObjectMailbox)),
+        frameRoute(std::move(frameRoute)), memory(std::move(memory)),
         timer(timer), background(background), peerClock(peerClock),
         rpcMessages(rpcMessages), sentCounter(sentCounter), receivedCounter(receivedCounter),
         peerIngressRefusals(peerIngressRefusals), peerBindingRefusals(peerBindingRefusals),
@@ -1183,7 +1205,7 @@ public:
 
     auto liveness = std::make_shared<PeerReceiveLiveness>(peerClock);
     CoarseTwoPartyServer rpcServer(v1::rpc::PeerServer::Client(kj::heap<LoopPeerBootstrap>(
-        peerControl, factory, native, mailbox, peerObjectMailbox, memory, timer, background, liveness,
+        peerControl, factory, native, mailbox, peerObjectMailbox, frameRoute, memory, timer, background, liveness,
         reply.getAuthenticated(), reply.getCapabilities(), rpcMessages, sentCounter, receivedCounter,
         peerIngressRefusals, peerBindingRefusals)));
     auto session = rpcServer.accept(connection, &rpcMessages).exclusiveJoin(liveness->whenExpired());
@@ -1203,6 +1225,7 @@ private:
   NativeExecutionOwner& native;
   std::shared_ptr<PeerInvocationMailbox> mailbox;
   std::shared_ptr<SelectedIngressMailbox> peerObjectMailbox;
+  std::shared_ptr<BindingFrameRoute> frameRoute;
   std::shared_ptr<NativeExecutionByteBudget> memory;
   kj::Timer& timer;
   kj::TaskSet& background;
@@ -2883,6 +2906,7 @@ struct LoopPeerRuntime {
   std::shared_ptr<PeerPurposeRouter> purposeRouter;
   std::shared_ptr<PeerInvocationMailbox> peerInvocationMailbox;
   std::shared_ptr<SelectedIngressMailbox> peerObjectMailbox;
+  std::shared_ptr<BindingFrameRoute> frameRoute;
   kj::Timer& timer;
   kj::TaskSet& background;
   kj::HttpServer& peerHttpServer;
@@ -2938,7 +2962,7 @@ kj::Promise<void> servePeerConnection(LoopPeerRuntime& runtime, kj::Own<kj::Asyn
     }
     return kj::heap<LoopPeerConnectService>(
         runtime.peerControl, *runtime.headerTable, runtime.factory, runtime.native,
-        runtime.peerInvocationMailbox, runtime.peerObjectMailbox, runtime.memory, runtime.timer, runtime.background,
+        runtime.peerInvocationMailbox, runtime.peerObjectMailbox, runtime.frameRoute, runtime.memory, runtime.timer, runtime.background,
         runtime.peerSessions.livenessClock(), runtime.peerSessions.messageCounts(),
         runtime.peerSent, runtime.peerReceived,
         runtime.peerIngressRefusals, runtime.peerBindingRefusals, std::move(slot));
@@ -3252,7 +3276,9 @@ public:
           peerRuntime = std::make_unique<LoopPeerRuntime>(LoopPeerRuntime{
               kj::mv(peerControl), headers, factory, native, *peerSessions,
               sockets, memory, std::move(init.inboundBudget), std::move(init.purposeRouter),
-              std::move(init.peerInvocationMailbox), std::move(init.peerObjectMailbox), timer, background, *peerHttpServer,
+              std::move(init.peerInvocationMailbox), std::move(init.peerObjectMailbox),
+              std::make_shared<BindingFrameRoute>(BindingFrameRoute{kj::cp(selectedGateway), mailbox, *headers}),
+              timer, background, *peerHttpServer,
               peerSent, peerReceived, peerIngressRefusals, peerBindingRefusals});
           peerListener = wrapListeners(*io.lowLevelProvider, std::move(init.peerSockets));
         }
