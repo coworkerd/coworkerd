@@ -52,6 +52,7 @@ import { acceptingNativeHttp } from './accepting-native-http.mjs';
 import { acceptingNativeExit } from './accepting-native-exit.mjs';
 import { acceptingAssets } from './accepting-assets.mjs';
 import { acceptingControlStall } from './accepting-control-stall.mjs';
+import { remoteObjectControlStall } from './remote-object-control-stall.mjs';
 import { configureLocalHttpRelay, forwardingLoopHttpDrain, localHttpRelay } from './local-http-relay.mjs';
 import { forwardedChildWaitUntil, forwardingLoopWebSocket } from './forwarding-loop.mjs';
 import { syscallRegression } from './syscall-cases.mjs';
@@ -291,6 +292,15 @@ function defaultSuites() {
           COWORKERD_TEST_CONTROL_GATE: '/tmp/control-gate' }),
       },
     })),
+    { selected: [['remote-object-control-stall', remoteObjectControlStall]], options: {
+      platformFixture: () => [],
+      nodeComposeResources: { cpus: 2 },
+      configureNode: node => ({ ingressPlacement: false, loadCheck: false, quarantineProcesses: 0,
+        placements: [{ workerId: 'remote-object-stall/service', nodeId: 'node-2' }],
+        processPool: { count: 1 }, durableObjects: { processes: node === 'node-2' ? 1 : 0, peers: 0 } }),
+      nodeEnvironment: () => ({ ...affinityEnvironment(2),
+        COWORKERD_TEST_CONTROL_GATE: '/tmp/control-gate' }),
+    } },
     { selected: [['accepting-placement-exit', acceptingNativeExit]], options: {
       singleNode: true,
       configureNode: () => ({ ingressPlacement: true, loadCheck: false, quarantineProcesses: 0,

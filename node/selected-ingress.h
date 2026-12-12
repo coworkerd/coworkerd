@@ -151,6 +151,7 @@ struct SelectedIngressRequest {
   // Binding descriptors are owned metadata; native props stay on their loop.
   std::optional<std::string> binding;
   bool bindingRpc = false;
+  bool bindingHasProps = false;
   std::shared_ptr<BindingAssetHandoff> bindingAsset;
   std::shared_ptr<RemotePeerAttemptMailbox> peerAttempts = std::make_shared<RemotePeerAttemptMailbox>();
   // Set on the accepting loop, before publishing the request to CONTROL.

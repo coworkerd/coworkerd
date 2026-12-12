@@ -42,6 +42,13 @@ v1::rpc::ThreadedBootstrap::Client newLoopBindingBootstrap(v1::rpc::SelectedIngr
     NativeExecutionOwner& native, capnp::HttpOverCapnpFactory& factory, kj::Timer& timer, kj::TaskSet& background,
     AssetLayer* assets = nullptr);
 
+std::unique_ptr<IngressAttemptOpener> newControlIngressAttemptOpener(
+    v1::rpc::IngressExecutionTransport::Client transport,
+    std::shared_ptr<const SelectedIngressRequest> selected, capnp::HttpOverCapnpFactory& factory,
+    std::shared_ptr<NativeExecutionByteBudget> memory, bool ownsCallerLease = false);
+
+using ObjectCallerLeaseFactory = kj::Own<CallerLeaseServer>(*)(kj::Timer&, std::shared_ptr<RequestLease>);
+
 // Optional peer listener & outbound peer-session configuration for
 // ForwardingLoops. When omitted, ForwardingLoops handles only public ingress.
 struct ForwardingPeerConfig {
@@ -50,6 +57,8 @@ struct ForwardingPeerConfig {
   std::shared_ptr<PeerInboundSessionBudget> inboundBudget;
   std::shared_ptr<PeerPurposeRouter> purposeRouter;
   std::shared_ptr<PeerInvocationMailbox> peerInvocationMailbox;
+  std::shared_ptr<SelectedIngressMailbox> peerObjectMailbox;
+  ObjectCallerLeaseFactory newObjectCallerLease = nullptr;
   std::function<v1::rpc::PeerControl::Client()> createPeerControl;
   PeerCapabilities advertisedCapabilities = 0;
 };
