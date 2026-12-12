@@ -115,6 +115,7 @@ struct SelectedIngressRequest {
   std::optional<std::string> binding;
   bool bindingRpc = false;
   std::optional<WebSocketBindingObservation> bindingSocketObservation;
+  bool bindingHasProps = false;
   std::shared_ptr<RemotePeerAttemptMailbox> peerAttempts = std::make_shared<RemotePeerAttemptMailbox>();
   std::shared_ptr<WebSocketPolicyReports> socketReports;
   std::optional<ManagedWebSocketDelivery> socketFrame;

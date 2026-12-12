@@ -343,11 +343,11 @@ interface NativeJsTarget @0x9d28f77ac49ac690 {
 
 interface PeerServer @0xab4d6df924ec776f {
   openInvocation @0 (invocation :RemoteInvocation)
-      -> (result :InvocationOpenResult);
+      -> (result :InvocationOpenResult) $Cxx.allowCancellation;
   # A request to a Durable Object, sent to the node that owns the object's shard: accepted only when the receiver holds
   # the shard at the epoch the sender expects (or, with epoch 0, once it took the shard), refused before anything ran.
   openObjectInvocation @1 (invocation :ObjectInvocation)
-      -> (result :InvocationOpenResult);
+      -> (result :InvocationOpenResult) $Cxx.allowCancellation;
   # The Durable Object log of the node that calls: its replicator opens one stream per peer and sends it the records of
   # every shard this node is a peer of, and this node buffers them until a segment on the object store covers them.
   openDurableLog @2 (session :DurableLogSession) -> (sink :DurableLogSink, persistentAppend :Bool);
@@ -430,6 +430,14 @@ interface CallerLease $Cxx.allowCancellation {
   waitForEnd @1 () -> ();
 }
 
+# State at send time. The default is an open lease. A closing lease carries
+# only a duration; the sender's clock never crosses the node boundary.
+struct CallerLeaseState {
+  closing @0 :Bool;
+  abandoned @1 :Bool;
+  remainingMs @2 :Float64;
+}
+
 struct InvocationRejection {
   code @0 :Text;
   reason @1 :Text;
@@ -479,6 +487,7 @@ struct RemoteInvocation {
   # The ingress saw a GET WebSocket upgrade. The executing node validates the
   # request before dispatch and can refuse the open before selecting a process.
   webSocketUpgrade @22 :Bool;
+  callerLeaseState @23 :CallerLeaseState;
 }
 
 # A request to a Durable Object from the node where its caller runs to the node that owns the object's shard. The owner
@@ -526,6 +535,7 @@ struct ObjectInvocation {
   callerLease @26 :CallerLease;
   socketHandoffNonce @27 :Text;
   socketHandoff @28 :PeerSocketHandoff;
+  callerLeaseState @29 :CallerLeaseState;
 }
 
 # A receipt from the home over the authenticated Binding's own peer session.
@@ -1425,7 +1435,11 @@ interface IngressExecutionTransport {
   # Only an existing remote/compatibility adapter consumes these capabilities.
   # A local grant leaves props entirely on the accepting owner.
   fallbackProps @2 () -> (props :AnyPointer);
-  openPeerAttempt @1 (ticket :UInt64, control :IngressExecutionControl) -> () $Cxx.allowCancellation;
+  openPeerAttempt @1 (ticket :UInt64, control :IngressExecutionControl, callerLease :CallerLease,
+      callerClosing :Bool, callerAbandoned :Bool, callerDeadlineNanos :Int64) -> () $Cxx.allowCancellation;
+  # Acknowledge the shard decision before waiting for the peer to use the
+  # dispatcher. No object event is submitted just because its peer open arrived.
+  awaitObjectDispatch @3 () -> () $Cxx.allowCancellation;
 }
 
 struct PeerHeader {
@@ -1472,6 +1486,10 @@ interface PeerControl {
   preparePeerInvocation @5 (ticket :UInt64, callerLease :CallerLease)
       -> (outcome :PeerPreparationOutcome, rejection :InvocationRejection,
           control :PeerExecutionControl, socketControl :IngressExecutionControl) $Cxx.allowCancellation;
+  preparePeerObject @6 (invocation :ObjectInvocation, ticket :UInt64,
+      transport :IngressExecutionTransport, receivedAtMonotonicMs :Float64,
+      callerClosing :Bool, callerAbandoned :Bool, callerDeadlineNanos :Int64)
+      -> (result :InvocationOpenResult) $Cxx.allowCancellation;
   enum PeerPreparationOutcome {
     rejected @0;
     nativeGrant @1;
