@@ -4867,7 +4867,9 @@ async function threadedAlarmTakeover(cluster) {
       async fetch(request) {
         if (request.method === 'POST') {
           const at = await request.json();
-          if (new URL(request.url).searchParams.has('stop')) await this.ctx.storage.put('stop', true);
+          const flags = new URL(request.url).searchParams;
+          if (flags.has('stop')) await this.ctx.storage.put('stop', true);
+          if (flags.has('defer-to-v2')) await this.ctx.storage.put('defer-to-v2', true);
           await this.ctx.storage.setAlarm(at);
           return Response.json(at);
         }
@@ -4881,6 +4883,11 @@ async function threadedAlarmTakeover(cluster) {
         });
       }
       async alarm() {
+        // Keep the constructor alarm pending while this node still serves v1.
+        if (${version === 'v1'} && await this.ctx.storage.get('defer-to-v2')) {
+          await this.ctx.storage.setAlarm(Date.now() + 1000);
+          return;
+        }
         if (await this.ctx.storage.get('stop')) this.ctx.abort('stop this alarm', { retryAlarm: false });
         await this.ctx.storage.put('fired', ((await this.ctx.storage.get('fired')) ?? 0) + 1);
       }
@@ -4926,7 +4933,7 @@ async function threadedAlarmTakeover(cluster) {
   const reviewAt = Date.now() + 12000;
   await eventually('schedule the two reviewed alarm outcomes', async () => {
     const set = { method: 'POST', body: reviewAt };
-    assert.equal(json(await call(entry, constructorFailure, set), 200, 'constructor schedule'), reviewAt);
+    assert.equal(json(await call(entry, constructorFailure + '&defer-to-v2', set), 200, 'constructor schedule'), reviewAt);
     assert.equal(json(await call(entry, noRetry + '&stop', set), 200, 'nonretrying schedule'), reviewAt);
   });
   await deploy('v2', idOf(constructorFailure));
