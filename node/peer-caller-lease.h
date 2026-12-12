@@ -6,11 +6,11 @@
 // loop-local RequestLease. Rather than exporting a second CallerLeaseServer
 // capability and issuing waitForDrain + waitForEnd RPCs on every invocation,
 // the forwarding loop passes a PeerCallerLeaseOffer in the shared invocation
-// record. CONTROL attaches a local RequestLease mirror with zero RPCs and zero
-// cross-thread wakeups on the normal path, learns of drain/abandon/end via a
-// single push entry on its LoopMailbox when a transition happens, and records
-// dropped lease IDs in a lock-protected reaper vector that the forwarding loop
-// drains inline on new calls or on a short idle sweep while sources remain.
+// record. CONTROL attaches a local RequestLease mirror with zero CallerLease
+// RPCs, learns of drain/abandon/end via a single push entry on its
+// LoopMailbox when a transition happens, and releases dropped lease IDs back
+// to the owning forwarding loop through that loop's LoopMailbox (zero idle
+// timers; LoopMailbox wakes the loop only while sleeping).
 //
 // Thread confinement matches LoopMailbox: RequestLease objects stay in their
 // own loop's table and are touched and destroyed only on that loop's thread.
@@ -19,42 +19,20 @@
 #include "loop-mailbox.h"
 #include "request-lease.h"
 
-#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
 #include <utility>
-#include <vector>
 
 namespace coworkerd {
 
 class PeerCallerLeaseControl;
 class PeerCallerLeaseSource;
 
-struct PeerCallerLeaseReaper {
-  void release(uint64_t id) {
-    std::lock_guard lock(mutex);
-    released.push_back(id);
-    pending.store(true, std::memory_order_release);
-  }
-
-  bool hasPending() const { return pending.load(std::memory_order_acquire); }
-
-  std::vector<uint64_t> take() {
-    std::lock_guard lock(mutex);
-    pending.store(false, std::memory_order_relaxed);
-    return std::exchange(released, {});
-  }
-
-  std::mutex mutex;
-  std::vector<uint64_t> released;
-  std::atomic<bool> pending{false};
-};
-
 struct PeerCallerLeaseState {
   uint64_t id = 0;
-  std::shared_ptr<PeerCallerLeaseReaper> reaper;
+  std::shared_ptr<LoopMailbox<PeerCallerLeaseSource>> toSource;
   std::shared_ptr<LoopMailbox<PeerCallerLeaseControl>> toControl;
 
   std::mutex mutex;
@@ -65,6 +43,8 @@ struct PeerCallerLeaseState {
   bool sourceActive = true;
   bool controlAttached = false;
 };
+
+void releasePeerCallerLeaseSource(const std::shared_ptr<PeerCallerLeaseState>& state);
 
 // Owned by SelectedIngressRequest or PeerInvocationRequest until CONTROL
 // claims it via PeerCallerLeaseControl::attach(). If the request is dropped
@@ -81,7 +61,7 @@ public:
       std::lock_guard lock(state->mutex);
       if (!claimed) release = std::exchange(state->sourceActive, false);
     }
-    if (release && state->reaper) state->reaper->release(state->id);
+    if (release) releasePeerCallerLeaseSource(state);
   }
   KJ_DISALLOW_COPY_AND_MOVE(PeerCallerLeaseOffer);
 
@@ -143,7 +123,7 @@ public:
         s.controlAttached = true;
       }
     });
-    if (releaseSource && state->reaper) state->reaper->release(state->id);
+    if (releaseSource) releasePeerCallerLeaseSource(state);
 
     auto lease = std::make_shared<RequestLease>(timer);
     if (alreadyClosed) {
@@ -162,11 +142,12 @@ public:
           state->controlAttached = false;
           release = std::exchange(state->sourceActive, false);
         }
-        if (release && state->reaper) state->reaper->release(state->id);
+        if (release) releasePeerCallerLeaseSource(state);
         return lease;
       }
     }
-    mirrors->entries.emplace(state->id, lease);
+    KJ_REQUIRE(mirrors->entries.emplace(state->id, lease).second,
+        "duplicate peer caller lease mirror id", state->id);
     lease->attachCallerWatch(std::make_shared<ControlWatch>(std::move(state), mirrors));
     return lease;
   }
@@ -224,7 +205,7 @@ private:
         state->controlAttached = false;
         release = std::exchange(state->sourceActive, false);
       }
-      if (release && state->reaper) state->reaper->release(state->id);
+      if (release) releasePeerCallerLeaseSource(state);
     }
     std::shared_ptr<PeerCallerLeaseState> state;
     std::shared_ptr<MirrorTable> mirrors;
@@ -239,26 +220,22 @@ private:
 
 // Forwarding-loop-side publisher for mirrored peer caller leases. Keeps each
 // source RequestLease alive on its owning loop while CONTROL's mirror is still
-// alive and open, and reaps released IDs in batches without cross-thread wakes
-// from CONTROL on the normal completed-call path.
-class PeerCallerLeaseSource {
+// alive and open, and receives release IDs over its own LoopMailbox.
+class PeerCallerLeaseSource final: private kj::TaskSet::ErrorHandler {
 public:
-  static constexpr kj::Duration REAP_INTERVAL = 10 * kj::MILLISECONDS;
-
   PeerCallerLeaseSource(uint16_t loopId, std::shared_ptr<PeerCallerLeaseControl::Mailbox> toControl,
       kj::Timer& timer)
       : idPrefix(uint64_t(loopId) << 48),
-        timer(timer),
         toControl(std::move(toControl)),
-        reaper(std::make_shared<PeerCallerLeaseReaper>()) {}
+        toSource(std::make_shared<LoopMailbox<PeerCallerLeaseSource>>()),
+        end(*this, toSource, timer, *this) {}
 
   ~PeerCallerLeaseSource() noexcept(false) { close(); }
   KJ_DISALLOW_COPY_AND_MOVE(PeerCallerLeaseSource);
 
   void close() {
     closed = true;
-    sweeping = false;
-    sweepTask = kj::READY_NOW;
+    end.close();
     auto remaining = std::exchange(sources, {});
     for (auto& [id, entry] : remaining) {
       if (entry.lease) entry.lease->clearObserver();
@@ -283,11 +260,10 @@ public:
 
   std::shared_ptr<PeerCallerLeaseOffer> mirror(std::shared_ptr<RequestLease> lease) {
     KJ_REQUIRE(lease != nullptr, "peer caller lease source requires a lease");
-    reap();
     const uint64_t id = idPrefix | (++nextSeq & ((uint64_t(1) << 48) - 1));
     auto state = std::make_shared<PeerCallerLeaseState>();
     state->id = id;
-    state->reaper = reaper;
+    state->toSource = toSource;
     state->toControl = toControl;
     state->abandoned = lease->wasAbandoned();
     if (closed || lease->isClosed()) {
@@ -303,38 +279,25 @@ public:
       }
     }
     lease->setObserver(std::make_shared<Observer>(state));
-    sources.emplace(id, Entry{std::move(lease), state});
-    ensureSweep();
+    KJ_REQUIRE(sources.emplace(id, Entry{std::move(lease), state}).second,
+        "duplicate peer caller lease source id", id);
     return std::make_shared<PeerCallerLeaseOffer>(std::move(state));
   }
 
-  void reap() {
-    if (!reaper->hasPending()) return;
-    auto ids = reaper->take();
-    for (uint64_t id : ids) {
-      if (auto found = sources.find(id); found != sources.end()) {
-        auto entry = std::move(found->second);
-        sources.erase(found);
-        if (entry.lease) entry.lease->clearObserver();
-      }
+  // Delivered on the owning forwarding loop via LoopEnd<PeerCallerLeaseSource>.
+  void release(uint64_t id) {
+    if (auto found = sources.find(id); found != sources.end()) {
+      auto entry = std::move(found->second);
+      sources.erase(found);
+      if (entry.lease) entry.lease->clearObserver();
     }
   }
 
   size_t activeSourceCountForTest() const { return sources.size(); }
 
 private:
-  void ensureSweep() {
-    if (closed || sweeping || sources.empty()) return;
-    sweeping = true;
-    sweepTask = runSweep().eagerlyEvaluate([](kj::Exception&&) {});
-  }
-
-  kj::Promise<void> runSweep() {
-    while (!closed && !sources.empty()) {
-      co_await timer.afterDelay(REAP_INTERVAL);
-      reap();
-    }
-    sweeping = false;
+  void taskFailed(kj::Exception&& error) override {
+    KJ_LOG(ERROR, "peer caller lease source delivery failed", error);
   }
 
   struct Observer final: public RequestLease::Observer {
@@ -377,9 +340,7 @@ private:
           side.applyClosed(id, wasAbandoned);
         }, state->id, abandoned);
       }
-      if (releaseLocal && state->reaper) {
-        state->reaper->release(state->id);
-      }
+      if (releaseLocal) releasePeerCallerLeaseSource(state);
     }
 
     std::shared_ptr<PeerCallerLeaseState> state;
@@ -393,12 +354,18 @@ private:
   const uint64_t idPrefix;
   uint64_t nextSeq = 0;
   bool closed = false;
-  bool sweeping = false;
-  kj::Timer& timer;
   std::shared_ptr<PeerCallerLeaseControl::Mailbox> toControl;
-  std::shared_ptr<PeerCallerLeaseReaper> reaper;
+  std::shared_ptr<LoopMailbox<PeerCallerLeaseSource>> toSource;
   std::unordered_map<uint64_t, Entry> sources;
-  kj::Promise<void> sweepTask = kj::READY_NOW;
+  LoopEnd<PeerCallerLeaseSource> end;
 };
+
+inline void releasePeerCallerLeaseSource(const std::shared_ptr<PeerCallerLeaseState>& state) {
+  if (state->toSource) {
+    state->toSource->send([](PeerCallerLeaseSource& side, uint64_t id) {
+      side.release(id);
+    }, state->id);
+  }
+}
 
 }  // namespace coworkerd
