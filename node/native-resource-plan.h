@@ -99,11 +99,37 @@ struct InvocationSocketBudget {
   enum class IngressDecision { OVER_BUDGET, WAITING, DRAINING };
   IngressDecision beginIngressWait() {
     std::lock_guard lock(mutex);
-    if (usedLocked(acceptedFromReserveLocked(), peerFromReserveLocked()) > limit)
-      return IngressDecision::OVER_BUDGET;
-    if (draining) return IngressDecision::DRAINING;
-    ++waiting;
-    return IngressDecision::WAITING;
+    return beginIngressWaitLocked();
+  }
+  // Move between CONTROL wait and local service under the same lock that
+  // drain uses to take its in-flight snapshot.
+  bool startIngressAsset() {
+    std::lock_guard lock(mutex);
+    if (draining) return false;
+    --waiting;
+    ++servingAssets;
+    return true;
+  }
+  IngressDecision handoffIngressAsset() {
+    std::lock_guard lock(mutex);
+    --servingAssets;
+    return beginIngressWaitLocked();
+  }
+  void endIngressAsset() {
+    std::lock_guard lock(mutex);
+    --servingAssets;
+  }
+  uint64_t forwardingIngressInFlight() const {
+    std::lock_guard lock(mutex);
+    return waiting + servingAssets;
+  }
+  void countIngressAssetCut() {
+    std::lock_guard lock(mutex);
+    ++cutAssets;
+  }
+  uint64_t ingressAssetsCut() const {
+    std::lock_guard lock(mutex);
+    return cutAssets;
   }
   void endIngressWait() {
     std::lock_guard lock(mutex);
@@ -126,6 +152,13 @@ struct InvocationSocketBudget {
   const uint64_t acceptedStreamReserve;
   const uint64_t peerSessionReserve;
 private:
+  IngressDecision beginIngressWaitLocked() {
+    if (usedLocked(acceptedFromReserveLocked(), peerFromReserveLocked()) > limit)
+      return IngressDecision::OVER_BUDGET;
+    if (draining) return IngressDecision::DRAINING;
+    ++waiting;
+    return IngressDecision::WAITING;
+  }
   uint64_t acceptedFromReserveLocked() const {
     return std::min(acceptedStreamReserve, counts[1] + counts[2] + counts[3]);
   }
@@ -141,7 +174,7 @@ private:
   }
   mutable std::mutex mutex;
   std::array<uint64_t, 7> counts{};
-  uint64_t waiting = 0;
+  uint64_t waiting = 0, servingAssets = 0, cutAssets = 0;
   bool draining = false;
 };
 

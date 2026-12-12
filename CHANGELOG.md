@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- With forwarding loops enabled, the accepting loop serves static assets for public
+  ingress, Service Bindings and `ASSETS`. A node-wide package owner loads verified
+  indexes and bytes. A drain counts local asset responses and cuts them at its
+  ingress deadline. [#461](https://github.com/coworkerd/coworkerd/issues/461)
+
 - The `ingress` count in node state and drain records now includes requests waiting for
   the control loop. Forwarding loops log the cleaned text of errors on one line.
   Management requests receive HTTP 503 when the node's shared 1 MiB allowance for

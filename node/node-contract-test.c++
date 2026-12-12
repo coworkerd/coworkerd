@@ -19,6 +19,7 @@
 #include "ingress-routing.h"
 #include "selected-ingress.h"
 #include "desired-state.h"
+#include "package-io.h"
 #include "durable-root-guard.h"
 #include "tenant-manifest.h"
 #include "peer-liveness.h"
@@ -2713,6 +2714,11 @@ void storeIngressRoutingPublication(bool incrementalReader) {
       manifest.revision = manifest.generation = rev;
       auto& record = manifest.record.emplace();
       record.name = tenant;
+      if (rev == 3 && tenant == "beta" && !incrementalReader) {
+        index.tenants[tenant] = indexEntryOf(manifest);
+        put(revisionKey(tenantManifestPrefix(tenant), rev), tenantManifestJson(manifest));
+        continue;
+      }
       auto& worker = manifest.workers["fixture"];
       worker.active = ManifestPointer{"v1", definition};
       worker.versions.emplace("v1", ManifestVersion{definition, 1});
@@ -2742,7 +2748,7 @@ void storeIngressRoutingPublication(bool incrementalReader) {
     ++sinkCalls;
     const auto* old = observer.get();
     const auto before = observer.revision();
-    intactThroughSink &= before == (rev == 4 ? 2 : rev - 1);
+    intactThroughSink &= before == rev - 1;
     tenants.update(records, rev, known);
     intactThroughSink &= observer.get() == old && observer.revision() == before;
     if (rev == 3) KJ_FAIL_REQUIRE("fixture tenant sink failure after its update");
@@ -2769,16 +2775,21 @@ void storeIngressRoutingPublication(bool incrementalReader) {
   stage(3, "alpha");
   deployment->refresh().wait(io.waitScope);
   KJ_REQUIRE(deployment->state().revision() == 3 && tenants.hostOwners()->at(host) == "alpha");
-  KJ_REQUIRE(observer.get() == second && observer.revision() == 2 && sinkCalls == 3);
-  KJ_REQUIRE(second->select(host, "/app").workerId == "beta/fixture" &&
-      second->select(host, "/probe").kind == Kind::NOT_FOUND);
+  KJ_REQUIRE(deployment->state().worker("beta/fixture") == nullptr);
+  // Keep the old beta ownership, but no longer route to beta's deleted Worker.
+  // Alpha's replacement routes are live on hosts that alpha may still serve.
+  const auto* fallback = observer.get();
+  KJ_REQUIRE(fallback && observer.revision() == 3 && sinkCalls == 3);
+  KJ_REQUIRE(fallback->select(host, "/app").kind == Kind::NOT_FOUND &&
+      fallback->select(host, "/probe").kind == Kind::NOT_FOUND &&
+      fallback->select("unowned.example", "/probe").workerId == "alpha/fixture");
   deployment->refresh().wait(io.waitScope);
-  KJ_REQUIRE(observer.get() == second && sinkCalls == 3, "the same catalog revision is skipped");
+  KJ_REQUIRE(observer.get() == fallback && sinkCalls == 3, "the same catalog revision is skipped");
 
   stage(4, "alpha");
   deployment->refresh().wait(io.waitScope);
   const auto* recovered = observer.get();
-  KJ_REQUIRE(recovered && observer.revision() == 3 && sinkCalls == 4 && intactThroughSink);
+  KJ_REQUIRE(recovered && observer.revision() == 4 && sinkCalls == 4 && intactThroughSink);
   KJ_REQUIRE(recovered->select(host, "/app").workerId == "alpha/fixture" &&
       recovered->select(host, "/probe").kind == Kind::SELECTED);
 }
@@ -3709,7 +3720,7 @@ void assetResolveNotFound() {
   KJ_REQUIRE(spa.asset == index.find("/index.html") && spa.status == 200 && spa.fallback);
 }
 
-void assetPackageOwner() {
+void assetPackageOwner(bool invalidStartup = false) {
   TempDir directory;
   auto io = kj::setupAsyncIo();
   auto& timer = io.provider->getTimer();
@@ -3732,7 +3743,23 @@ void assetPackageOwner() {
   storage.put("modules/" + hash, bytes).wait(io.waitScope);
 
   kj::HttpHeaderTable headers;
+  if (invalidStartup) {
+    constexpr auto setting = "COWORKERD_ASSET_MAX_FILE_BYTES";
+    const auto* current = getenv(setting);
+    const auto saved = current == nullptr ? std::nullopt : std::optional<std::string>(current);
+    KJ_REQUIRE(setenv(setting, "invalid", 1) == 0);
+    KJ_DEFER(if (saved) setenv(setting, saved->c_str(), 1); else unsetenv(setting));
+    auto failure = kj::runCatchingExceptions([&] { newDesiredState(config, {}, network, timer, headers); });
+    KJ_IF_SOME(error, failure) {
+      KJ_REQUIRE(error.getDescription().contains(setting), error);
+      return;
+    }
+    KJ_FAIL_REQUIRE("invalid package limits must abort startup");
+  }
   auto desired = newDesiredState(config, {}, network, timer, headers);
+  const auto initial = desired->bundlesJson();
+  KJ_REQUIRE(initial.contains("\"packageClient\":") && initial.contains("\"packageManifests\":"),
+      "package owner status must be available immediately after construction");
   AssetStats stats;
   BindingAssetHandoff handoff;
   VersionDefinition version;
@@ -3786,6 +3813,61 @@ void assetPackageOwner() {
   KJ_REQUIRE(counters.requests == 2 && counters.bytes == 2 * bytes.size());
   const auto missing = desired->readAssetIndex(std::string(64, 'f'), monotonicTimeMs() + 5000).wait(io.waitScope);
   KJ_REQUIRE(!missing.index && missing.reason.starts_with(reasons::ASSETS_UNAVAILABLE));
+}
+
+void assetPackageOwnerExit() {
+  auto io = kj::setupAsyncIo();
+  PackageIo<int> owner([](kj::AsyncIoProvider&) { return 0; });
+  auto watch = owner.watch();
+  owner.update([](int&) { KJ_FAIL_REQUIRE("fixture unexpected owner failure"); });
+  auto failure = kj::runCatchingExceptions([&] {
+    io.provider->getTimer().timeoutAfter(2 * kj::SECONDS, kj::mv(watch)).wait(io.waitScope);
+  });
+  KJ_IF_SOME(error, failure) {
+    KJ_REQUIRE(error.getDescription().contains("fixture unexpected owner failure"), error);
+    return;
+  }
+  KJ_FAIL_REQUIRE("an unexpected package owner failure must fail the node's watch");
+}
+
+void assetPackageCapacity() {
+  auto io = kj::setupAsyncIo();
+  std::latch release(1);
+  PackageIo<int> owner([](kj::AsyncIoProvider&) { return 0; });
+  auto& timer = io.provider->getTimer();
+  auto code = [] { return reasons::detail(reasons::CODE_UNAVAILABLE, decltype(owner)::CAPACITY_REASON); };
+  auto asset = [] {
+    return AssetRead{{}, reasons::detail(reasons::ASSETS_UNAVAILABLE, decltype(owner)::CAPACITY_REASON)};
+  };
+  auto active = owner.request<std::string>([](int&) { return kj::Promise<std::string>(kj::NEVER_DONE); }, code);
+  auto blocked = kj::newPromiseAndCrossThreadFulfiller<void>();
+  owner.update([&release, ready = kj::mv(blocked.fulfiller)](int&) {
+    ready->fulfill();
+    release.wait();
+  });
+  bool released = false;
+  KJ_DEFER(if (!released) release.count_down());
+  timer.timeoutAfter(2 * kj::SECONDS, kj::mv(blocked.promise)).wait(io.waitScope);
+  active = kj::NEVER_DONE;  // Owner already started it.
+  for (size_t i = 1; i < 64; ++i) {
+    auto queued = owner.request<std::string>([](int&) { return std::string(); }, code);
+    KJ_REQUIRE(!queued.poll(io.waitScope), "a slot below the bound must be accepted", i);
+    // Dropping the caller does not yet remove the entry from the stalled owner.
+  }
+  auto refusedAsset = owner.request<AssetRead>([](int&) { return AssetRead{}; }, asset);
+  auto refusedCode = owner.request<std::string>([](int&) { return std::string(); }, code);
+  KJ_REQUIRE(refusedAsset.poll(io.waitScope) && refusedCode.poll(io.waitScope),
+      "the 65th pending request must be refused without waiting for the owner");
+  KJ_REQUIRE(refusedAsset.wait(io.waitScope).reason == asset().reason && refusedCode.wait(io.waitScope) == code());
+
+  auto flushed = kj::newPromiseAndCrossThreadFulfiller<void>();
+  owner.update([done = kj::mv(flushed.fulfiller)](int&) { done->fulfill(); });
+  released = true;
+  release.count_down();
+  timer.timeoutAfter(2 * kj::SECONDS, kj::mv(flushed.promise)).wait(io.waitScope);
+  auto recovered = owner.request<std::string>([](int&) { return std::string("recovered"); }, code);
+  KJ_REQUIRE(timer.timeoutAfter(2 * kj::SECONDS, kj::mv(recovered)).wait(io.waitScope) == "recovered",
+      "discarding canceled mailbox entries returns their slots");
 }
 
 void cacheSingleFlight() {
@@ -4439,6 +4521,9 @@ int main(int argc, char* argv[]) {
   else if (name == "asset-resolve-html") assetResolveHtml();
   else if (name == "asset-resolve-not-found") assetResolveNotFound();
   else if (name == "asset-package-owner") assetPackageOwner();
+  else if (name == "asset-package-startup") assetPackageOwner(true);
+  else if (name == "asset-package-owner-exit") assetPackageOwnerExit();
+  else if (name == "asset-package-capacity") assetPackageCapacity();
   else if (name == "package") package();
   else if (name == "module-types") moduleTypes();
   else if (name == "cache") cache();

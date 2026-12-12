@@ -110,6 +110,7 @@ public:
   kj::Promise<void> run(kj::Timer& timer);
   void beginDrain();
   void stopAccepting();
+  void cutIngressAssets();
   kj::Promise<void> drain();
 
 private:

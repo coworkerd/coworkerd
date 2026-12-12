@@ -1906,15 +1906,16 @@ public:
       std::shared_ptr<InvocationSocketBudget> sockets, std::shared_ptr<NativeExecutionByteBudget> memory,
       const std::atomic<bool>& draining, std::atomic<uint64_t>& refusals, std::optional<kj::HttpHeaderId> loopHeader, unsigned loop,
       bool preparesNative, NativeExecutionOwner& native, kj::Timer& timer, kj::TaskSet& background,
-      const kj::HttpHeaderTable& errorHeaders, PeerSessionPool* peerSessions = nullptr,
-      std::atomic<uint64_t>* peerSent = nullptr, std::atomic<uint64_t>* peerReceived = nullptr,
-      AssetLayer* assets = nullptr)
+      const kj::HttpHeaderTable& errorHeaders, PeerSessionPool* peerSessions,
+      std::atomic<uint64_t>* peerSent, std::atomic<uint64_t>* peerReceived,
+      AssetLayer* assets, kj::ForkedPromise<void> assetCutoff)
       : gateway(kj::mv(gateway)), factory(factory), reader(routing), mailbox(std::move(mailbox)),
         sockets(std::move(sockets)), memory(std::move(memory)),
         owner(factory.capnpToKj(this->gateway.controlRequest().send().getHttp())),
         draining(draining), refusals(refusals), loopHeader(loopHeader), loopId(kj::str(loop)),
         preparesNative(preparesNative), native(native), timer(timer), background(background),
-        errorHeaders(errorHeaders), peerSessions(peerSessions), peerSent(peerSent), peerReceived(peerReceived), assets(assets) {}
+        errorHeaders(errorHeaders), peerSessions(peerSessions), peerSent(peerSent), peerReceived(peerReceived),
+        assets(assets), assetCutoff(kj::mv(assetCutoff)) {}
 
   bool shouldClose() override { return draining.load(std::memory_order_acquire); }
   kj::Promise<void> handleApplicationError(kj::Exception error,
@@ -1928,9 +1929,7 @@ public:
   kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
       kj::AsyncInputStream& body, Response& response) override {
     // Only the affinity fixtures annotate HTTP and upgrade responses.
-    std::optional<LoopResponse> annotation;
-    if (loopHeader) annotation.emplace(response, *loopHeader, loopId);
-    Response& traced = annotation ? static_cast<Response&>(*annotation) : response;
+    LoopResponse traced(response, loopHeader, loopId);
     if (std::string_view(url.cStr(), url.size()).starts_with("/__coworkerd/")) {
       auto credit = mailbox->reserveControlHeaders(url, headers);
       if (!credit.isAcquired())
@@ -1963,13 +1962,28 @@ public:
       wait.finish();
       co_return co_await refuse(descriptors);
     }
-    if (assets != nullptr && selected->mayServeAssets && !draining.load(std::memory_order_acquire)) {
-      auto& controlWait = selected->http->wait;
-      controlWait.finish();
+    auto& controlWait = selected->http->wait;
+    if (assets != nullptr && selected->mayServeAssets && controlWait.startAsset()) {
       const auto deadline = assets->deadline();
-      if (co_await assets->serve(*selected->selection.version, AssetLayer::Source::INGRESS, method,
-          selected->path, headers, traced, deadline)) co_return;
-      controlWait.begin(sockets);
+      auto result = co_await assets->serve(*selected->selection.version, AssetLayer::Source::INGRESS, method,
+          selected->path, headers, traced, deadline)
+          .then([](bool served) { return std::optional(served); })
+          .exclusiveJoin(assetCutoff.addBranch().then([] { return std::optional<bool>(); }));
+      if (!result) {
+        sockets->countIngressAssetCut();
+        constexpr auto reason = "request cut at the Server's drain deadline";
+        if (traced.hasStarted()) throw KJ_EXCEPTION(DISCONNECTED, reason);
+        auto refused = headers.cloneShallow();
+        refused.clear();
+        refused.setPtr(kj::HttpHeaderId::CONTENT_TYPE, "application/json");
+        const auto message = invocationRefusalBody({503, "RESULT_UNCERTAIN", reason}, 0, reason);
+        auto output = traced.send(503, "Service Unavailable", refused, message.size());
+        if (method != kj::HttpMethod::HEAD)
+          co_await output->write(kj::arrayPtr(message.data(), message.size()).asBytes());
+        co_return;
+      }
+      if (*result) co_return;
+      controlWait.handoffAsset();
       if (controlWait.overBudget()) co_return co_await refuse(true);
       selected->assetRouteDeadline = deadline;
     }
@@ -2071,26 +2085,33 @@ public:
 private:
   class LoopResponse final: public Response {
   public:
-    LoopResponse(Response& downstream, kj::HttpHeaderId header, kj::StringPtr loop)
+    LoopResponse(Response& downstream, std::optional<kj::HttpHeaderId> header, kj::StringPtr loop)
         : downstream(downstream), header(header), loop(loop) {}
 
     kj::Own<kj::AsyncOutputStream> send(uint status, kj::StringPtr text, const kj::HttpHeaders& headers,
         kj::Maybe<uint64_t> size) override {
+      started = true;
+      if (!header) return downstream.send(status, text, headers, size);
       auto tagged = headers.cloneShallow();
-      tagged.setPtr(header, loop);
+      tagged.setPtr(*header, loop);
       return downstream.send(status, text, tagged, size);
     }
 
     kj::Own<kj::WebSocket> acceptWebSocket(const kj::HttpHeaders& headers) override {
+      started = true;
+      if (!header) return downstream.acceptWebSocket(headers);
       auto tagged = headers.cloneShallow();
-      tagged.setPtr(header, loop);
+      tagged.setPtr(*header, loop);
       return downstream.acceptWebSocket(tagged);
     }
 
+    bool hasStarted() const { return started; }
+
   private:
     Response& downstream;
-    kj::HttpHeaderId header;
+    std::optional<kj::HttpHeaderId> header;
     kj::StringPtr loop;
+    bool started = false;
   };
 
   v1::rpc::SelectedIngress::Client gateway;
@@ -2113,6 +2134,7 @@ private:
   std::atomic<uint64_t>* peerSent = nullptr;
   std::atomic<uint64_t>* peerReceived = nullptr;
   AssetLayer* assets;
+  kj::ForkedPromise<void> assetCutoff;
 };
 
 struct LoopPeerRuntime {
@@ -2435,10 +2457,11 @@ public:
         std::optional<AssetLayer> assets;
         if (assetConfig) assets.emplace(assetConfig->reader, assetConfig->stats, timer, assetConfig->ttlMs, *headers);
         auto* assetLayer = assets ? &*assets : nullptr;
+        auto assetCutoff = kj::newPromiseAndCrossThreadFulfiller<void>();
         ForwardingService service(kj::mv(selectedGateway), factory,
             routing, mailbox, sockets, memory, draining, refusals, loopHeader, id,
             preparesNative, native, timer, background, *headers,
-            peerSessions.get(), &peerSent, &peerReceived, assetLayer);
+            peerSessions.get(), &peerSent, &peerReceived, assetLayer, assetCutoff.promise.fork());
         kj::HttpServer server(timer, *headers, service,
             {.errorHandler = service, .callbacks = service, .cancelHttpOnClientDisconnect = true});
 
@@ -2467,7 +2490,8 @@ public:
         auto drainingConnections = drain.promise.then([&accepting] { return accepting.addBranch(); })
             .then([&server] { return server.drain(); })
             .then([&]() -> kj::Promise<void> { handoff->drained->fulfill(); return kj::NEVER_DONE; });
-        handoff->started.set_value({kj::mv(close.fulfiller), kj::mv(drain.fulfiller), kj::mv(stop.fulfiller)});
+        handoff->started.set_value({kj::mv(close.fulfiller), kj::mv(drain.fulfiller), kj::mv(stop.fulfiller),
+            kj::mv(assetCutoff.fulfiller)});
         startedServing = true;
         accepting.addBranch().then([]() -> kj::Promise<void> { return kj::NEVER_DONE; })
             .exclusiveJoin(kj::mv(peerAccepting))
@@ -2503,10 +2527,11 @@ public:
   kj::Promise<void> drainedConnection = kj::NEVER_DONE;
   void stopAccepting() { commands.close->fulfill(); }
   void drain() { commands.drain->fulfill(); }
+  void cutIngressAssets() { commands.assetCutoff->fulfill(); }
 
 private:
   struct Commands {
-    kj::Own<kj::CrossThreadPromiseFulfiller<void>> close, drain, stop;
+    kj::Own<kj::CrossThreadPromiseFulfiller<void>> close, drain, stop, assetCutoff;
   };
   struct Handoff {
     std::vector<kj::OwnFd> listeners;
@@ -2608,6 +2633,10 @@ void ForwardingLoops::beginDrain() { draining.store(true, std::memory_order_rele
 
 void ForwardingLoops::stopAccepting() {
   for (auto& loop : loops) loop->stopAccepting();
+}
+
+void ForwardingLoops::cutIngressAssets() {
+  for (auto& loop : loops) loop->cutIngressAssets();
 }
 
 kj::Promise<void> ForwardingLoops::drain() {

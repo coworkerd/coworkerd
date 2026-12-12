@@ -126,7 +126,7 @@ public:
     co_return packageSource(manifest, bytes);
   }
   std::string statusJson() const {
-    return ",\"modules\":" + cacheStatus(modules) + ",\"packages\":" + cacheStatus(packages) +
+    return ",\"packageClient\":" + storage.stats().json() + ",\"modules\":" + cacheStatus(modules) + ",\"packages\":" + cacheStatus(packages) +
         ",\"packagePrefetchPending\":" + std::to_string(packagePrefetchPending) +
         ",\"assets\":{\"indexes\":" + std::to_string(std::count_if(packageCache.begin(), packageCache.end(),
             [](const auto& entry) { return !entry.second.package->assets->byPath.empty(); })) +
@@ -312,6 +312,7 @@ public:
       co_await pollShared();
     }
   }
+  kj::Promise<void> watchPackageOwner() override { return packageIo.watch(); }
   kj::Promise<void> refresh() override {
     // A poll already running may have read the hint before the write the caller knows of: wait for it, then read again.
     if (pollFlight) co_await pollFlight->addBranch();
@@ -356,7 +357,8 @@ public:
     if (version.format == "v1") return cache.ensure(version.contentHash, remainingMs);
     const auto delay = static_cast<int64_t>(std::clamp(remainingMs, 0.0, 86400000.0) * 1000) * kj::MICROSECONDS;
     return packageIo.request<std::string>([hash = version.contentHash, deadline = monotonicTimeMs() + remainingMs]
-        (ObjectPackageCache& packages) { return packages.ensureCode(hash, deadline - monotonicTimeMs()); })
+        (ObjectPackageCache& packages) { return packages.ensureCode(hash, deadline - monotonicTimeMs()); },
+        [] { return reasons::detail(reasons::CODE_UNAVAILABLE, decltype(packageIo)::CAPACITY_REASON); })
         .exclusiveJoin(timer.afterDelay(delay).then([] {
       return reasons::detail(reasons::CODE_UNAVAILABLE, "fetch timed out (call deadline)");
     }));
@@ -364,15 +366,20 @@ public:
   kj::Promise<std::string> source(const VersionDefinition& version) override {
     if (version.format == "v1") return cache.source(version.contentHash);
     return packageIo.request<std::string>([hash = version.contentHash]
-        (ObjectPackageCache& packages) { return packages.source(hash); });
+        (ObjectPackageCache& packages) { return packages.source(hash); }, [] {
+      auto reason = reasons::detail(reasons::CODE_UNAVAILABLE, decltype(packageIo)::CAPACITY_REASON);
+      return kj::Promise<std::string>(KJ_EXCEPTION(OVERLOADED, reason.c_str()));
+    });
   }
   kj::Promise<AssetIndexRead> readAssetIndex(std::string hash, double deadline) override {
     return packageIo.request<AssetIndexRead>([hash = std::move(hash), deadline]
-        (ObjectPackageCache& packages) { return packages.assets(hash, deadline - monotonicTimeMs()); });
+        (ObjectPackageCache& packages) { return packages.assets(hash, deadline - monotonicTimeMs()); },
+        [] { return AssetIndexRead{nullptr, reasons::detail(reasons::ASSETS_UNAVAILABLE, decltype(packageIo)::CAPACITY_REASON)}; });
   }
   kj::Promise<AssetRead> readAssetBytes(std::string hash, double deadline) override {
     return packageIo.request<AssetRead>([hash = std::move(hash), deadline]
-        (ObjectPackageCache& packages) { return packages.assetBytes(hash, deadline - monotonicTimeMs()); });
+        (ObjectPackageCache& packages) { return packages.assetBytes(hash, deadline - monotonicTimeMs()); },
+        [] { return AssetRead{{}, reasons::detail(reasons::ASSETS_UNAVAILABLE, decltype(packageIo)::CAPACITY_REASON)}; });
   }
   std::string bundlesJson() const override {
     auto result = cache.json();
@@ -382,7 +389,8 @@ public:
       std::lock_guard lock(packageStatus->mutex);
       snapshot = packageStatus->snapshot;
     }
-    if (snapshot) result += *snapshot;
+    KJ_ASSERT(snapshot, "package I/O owner did not publish its initial status");
+    result += *snapshot;
     return result + ",\"outOfBandDefinitions\":" + std::to_string(outOfBandDefinitions) +
         ",\"definitionFetchFailures\":" + std::to_string(definitionFetchFailures) + "}";
   }
@@ -502,6 +510,7 @@ private:
   uint64_t labelsForgotten = 0;
   std::set<std::string> undecryptable;  // <tenant>/<worker>/<name>
   TenantSink tenantSink;
+  TenantView::IngressView ingressTenants;
   std::function<void()> appliedCallback;
   bool lastPollOk = false;
   std::string lastPollError;
@@ -875,16 +884,19 @@ private:
     routeConflicts = conflicts;
     undecryptable = std::move(nextUndecryptable);
     if (!changes.empty()) polls.lastChangeAtUnixMs = nowUnixMs();
-    // Apply the tenants' records before publishing the combined routing view.
-    // A throwing sink leaves the previous complete view. The catalog already
-    // advanced, so a same-revision poll may skip and a later revision can publish.
-    TenantView::IngressView ingressTenants;
-    if (tenantSink) {
-      std::map<std::string, std::optional<TenantRecord>> records;
-      for (const auto& [tenant, manifest] : tenants) records.emplace(tenant, manifest.record);
-      ingressTenants = tenantSink(records, revision, true);
+    // The catalog has advanced. Publish its routes even if the tenant sink
+    // fails, so a deletion takes effect on accepting loops in this revision.
+    try {
+      if (tenantSink) {
+        std::map<std::string, std::optional<TenantRecord>> records;
+        for (const auto& [tenant, manifest] : tenants) records.emplace(tenant, manifest.record);
+        ingressTenants = tenantSink(records, revision, true);
+      }
+    } catch (...) {
+      publishIngressRouting(current, ingressTenants);
+      throw;
     }
-    publishIngressRouting(current, std::move(ingressTenants));
+    publishIngressRouting(current, ingressTenants);
     // Background prefetch of the served code, as after every applied revision.
     std::vector<std::string> bundles;
     bundles.reserve(servedBundles.size());

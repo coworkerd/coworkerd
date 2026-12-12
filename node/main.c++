@@ -1917,7 +1917,7 @@ public:
   // POST /__coworkerd/drain: the same as the first SIGTERM.
   void requestDrain(const std::string& trigger) { if (drainRequested) drainRequested(trigger); }
   uint64_t ingressInFlight() const {
-    return ingressRequests + runtime.invocationSocketBudget()->waitingIngress();
+    return ingressRequests + runtime.invocationSocketBudget()->forwardingIngressInFlight();
   }
   uint32_t executionInFlight() const { return admissionCredits.activeTotal(); }
   void ingressBegin() { ++ingressRequests; }
@@ -1969,6 +1969,9 @@ public:
   void cutIngress() { if (cutoffFulfiller) cutoffFulfiller->reject(coworkerd::tagRpcError(KJ_EXCEPTION(DISCONNECTED, DRAIN_CUT), "INGRESS_DRAIN_CUT")); }
   static bool drainCut(const kj::Exception& error) { return rpcFailureCode(error) == "INGRESS_DRAIN_CUT" || error.getDescription().startsWith(DRAIN_CUT); }
   void countCutIngress() { ++drain.cutIngress; }
+  uint64_t cutIngressCount() const {
+    return drain.cutIngress + runtime.invocationSocketBudget()->ingressAssetsCut();
+  }
   // GET /__coworkerd/drain?wait=1 answers once the lease is revoked, just before the exit.
   kj::Promise<std::string> waitForDrainEnd() {
     if (drain.finished) return drainJson();
@@ -1999,7 +2002,7 @@ public:
         << ",\"inFlightAtStart\":" << r.inFlightAtStart << ",\"inFlightNow\":" << inFlightJson(r.progress)
         << ",\"inFlightAtDeadline\":" << r.inFlightAtDeadline << ",\"killedCalls\":" << r.killedCalls
         << ",\"killedContexts\":" << r.killedContexts << ",\"killedProcesses\":" << r.killedProcesses
-        << ",\"cutIngress\":" << r.cutIngress << ",\"webSockets\":{\"ingress\":" << r.webSocketsIngress
+        << ",\"cutIngress\":" << cutIngressCount() << ",\"webSockets\":{\"ingress\":" << r.webSocketsIngress
         << ",\"execution\":" << r.webSocketsExecution << ",\"toldToGoAway\":" << r.webSocketsToldToGoAway << "},\"durableObjects\":"
         << r.durableObjects << ",\"refused\":{";
     size_t n = 0;
@@ -12252,10 +12255,12 @@ public:
   // `drainConnections` closes the ingress's idle connections and resolves once none is open.
   DrainController(ServerCore& server, coworkerd::ProcessPool& runtime, coworkerd::Membership& membership,
       coworkerd::DurableShards& shards, coworkerd::DurableLogPort& durableLog, coworkerd::AlarmSchedule& alarmSchedule,
-      kj::Timer& timer, uint32_t announceDelayMs, std::function<kj::Promise<void>()> drainConnections)
+      kj::Timer& timer, uint32_t announceDelayMs, std::function<kj::Promise<void>()> drainConnections,
+      std::function<void()> cutForwardedAssets)
       : server(server), runtime(runtime), membership(membership), shards(shards), durableLog(durableLog),
         alarmSchedule(alarmSchedule), timer(timer),
-        timeoutMs(server.drainTimeoutMs()), announceDelayMs(announceDelayMs), drainConnections(std::move(drainConnections)) {
+        timeoutMs(server.drainTimeoutMs()), announceDelayMs(announceDelayMs), drainConnections(std::move(drainConnections)),
+        cutForwardedAssets(std::move(cutForwardedAssets)) {
     server.onDrainRequested([this](std::string trigger) { begin(std::move(trigger)); });
   }
   ~DrainController() noexcept(false) { server.onDrainRequested({}); }
@@ -12409,6 +12414,7 @@ private:
         r.killedCalls = killed.calls; r.killedContexts = killed.contexts; r.killedProcesses = killed.processes;
         server.drainStep("deadline", "\"inFlight\":" + r.inFlightAtDeadline + ",\"killedCalls\":" + std::to_string(killed.calls) +
             ",\"killedContexts\":" + std::to_string(killed.contexts) + ",\"killedProcesses\":" + std::to_string(killed.processes));
+        cutForwardedAssets();
         // The calls lost with their processes answer RESULT_UNCERTAIN on their own; then the ingress
         // requests still waiting on another Server are cut. Both waits are bounded: the processes are
         // closed next anyway.
@@ -12426,7 +12432,7 @@ private:
     r.drainedAtUnixMs = wallTimeMsForTest();
     r.phase = "closing";
     server.drainStep("drained", "\"outcome\":\"" + r.outcome + "\",\"killedCalls\":" + std::to_string(r.killedCalls) +
-        ",\"cutIngress\":" + std::to_string(r.cutIngress) + ",\"inFlight\":" + server.inFlightJson(r.progress));
+        ",\"cutIngress\":" + std::to_string(server.cutIngressCount()) + ",\"inFlight\":" + server.inFlightJson(r.progress));
     // 3. Close every slot's processes; nothing new is started.
     r.close = co_await runtime.closeAll();
     r.processesClosedAtUnixMs = wallTimeMsForTest();
@@ -12483,6 +12489,7 @@ private:
   kj::Timer& timer;
   const uint32_t timeoutMs, announceDelayMs;
   std::function<kj::Promise<void>()> drainConnections;
+  std::function<void()> cutForwardedAssets;
   static constexpr uint32_t CONNECTION_GRACE_MS = 100;
   double startedAt = 0;
   bool begun = false, emergencyBegun = false, completed = false;
@@ -13948,7 +13955,8 @@ int run(Launch launch) {
   std::unique_ptr<coworkerd::ForwardingLoops> forwarding;
   DrainController drain(server, runtime, *membership, shards, logPort, alarmSchedule, timer,
       server.placementConfig().drainAnnounceDelayMsForTest,
-      [&]() { return forwarding ? forwarding->drain() : httpServer.drain(); });
+      [&]() { return forwarding ? forwarding->drain() : httpServer.drain(); },
+      [&]() { if (forwarding) forwarding->cutIngressAssets(); });
   // Another process holds this node's id: it writes the node's usage objects from now on, this one none (not even the
   // drain's last flush), then this one drains and exits.
   membership->onIdentityTaken([&drain, &tenantUsage](std::string reason) {
@@ -14079,6 +14087,7 @@ int run(Launch launch) {
       .exclusiveJoin(alarmSchedule.run())
       .exclusiveJoin(coworkerd::eventLoopTrace::runTimer(timer))
       // A draining Server applies no further deployment change: the desired state's poll stops at the announcement.
+      .exclusiveJoin(desiredState->watchPackageOwner())
       .exclusiveJoin(desiredState->run().exclusiveJoin(drain.started())
           .then([]() -> kj::Promise<void> { return kj::NEVER_DONE; }))
       .exclusiveJoin(drain.signals(shutdown.addBranch(), *shutdownSignals, io.unixEventPort))

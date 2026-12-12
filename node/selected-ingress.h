@@ -29,23 +29,34 @@ public:
   IngressWait(IngressWait&&) = default;
   IngressWait& operator=(IngressWait&&) = delete;
   ~IngressWait() { finish(); }
-  // Before publishing a selection, the accepting loop may start a wait
-  // after it has finished serving or routing assets on its own loop.
   void begin(std::shared_ptr<InvocationSocketBudget> sockets) {
     KJ_ASSERT(!budget, "ingress wait already started");
     decision = sockets->beginIngressWait();
     if (decision == InvocationSocketBudget::IngressDecision::WAITING) budget = std::move(sockets);
   }
+  bool startAsset() {
+    if (!budget || !budget->startIngressAsset()) return false;
+    servingAsset = true;
+    return true;
+  }
+  void handoffAsset() {
+    KJ_ASSERT(budget && servingAsset);
+    decision = budget->handoffIngressAsset();
+    servingAsset = false;
+    if (decision != InvocationSocketBudget::IngressDecision::WAITING) budget.reset();
+  }
   bool overBudget() const { return decision == InvocationSocketBudget::IngressDecision::OVER_BUDGET; }
   void finish() const {
     if (budget) {
-      budget->endIngressWait();
+      if (servingAsset) budget->endIngressAsset();
+      else budget->endIngressWait();
       budget.reset();
     }
   }
 private:
   InvocationSocketBudget::IngressDecision decision = InvocationSocketBudget::IngressDecision::DRAINING;
   mutable std::shared_ptr<InvocationSocketBudget> budget;
+  bool servingAsset = false;
 };
 
 // Owned request metadata for CONTROL preparation. The body, response and KJ

@@ -25,6 +25,7 @@ public:
   virtual ~DesiredState() noexcept(false) = default;
   virtual kj::Promise<void> start() = 0;
   virtual kj::Promise<void> run() = 0;
+  virtual kj::Promise<void> watchPackageOwner() = 0;
   virtual void reload() = 0;
   virtual std::optional<ObjectResponse> startupRootFormat() const { return std::nullopt; }
   // The current revision's view. Callers use it synchronously; apply replaces
