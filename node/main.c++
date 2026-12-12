@@ -698,8 +698,10 @@ public:
     std::string direction, cause;
     uint64_t toWorker = 0, toClient = 0;
   };
-  WebSocketRegistry(uint32_t ingressLimit, bool limitedByDescriptors, uint64_t frameLimit)
-      : ingressLimit(ingressLimit), limitedByDescriptors(limitedByDescriptors), frames(frameLimit) {}
+  WebSocketRegistry(uint32_t ingressLimit, bool limitedByDescriptors, uint64_t frameLimit,
+      std::shared_ptr<coworkerd::NativeExecutionByteBudget> frameMemory)
+      : ingressLimit(ingressLimit), limitedByDescriptors(limitedByDescriptors), frames(frameLimit),
+        frameMemory(std::move(frameMemory)) {}
   uint32_t limit() const { return ingressLimit; }
   uint32_t inUse() const { return ingressInUse; }
   const char* fullReason() const {
@@ -707,6 +709,11 @@ public:
   }
   void noteRefusal(const std::string& tenant) { ++refusedByTenant[tenant]; }
   coworkerd::DurableSocketFrameBudget& frameBudget() { return frames; }
+  void accountManagedReceive(kj::WebSocket& socket) {
+    // A legacy endpoint may decline this hook. Its home delivery still
+    // reserves against the configured frame budget before dispatch.
+    socket.setReceiveAllocator(coworkerd::webSocketReceiveAllocator(frameMemory));
+  }
   // Reserve before dispatch so that upgrades in progress and open connections both count.
   bool reserve(const std::string& tenant) {
     if (ingressInUse >= ingressLimit) {
@@ -1032,6 +1039,7 @@ private:
   const uint32_t ingressLimit;
   const bool limitedByDescriptors;
   coworkerd::DurableSocketFrameBudget frames;
+  const std::shared_ptr<coworkerd::NativeExecutionByteBudget> frameMemory;
   uint32_t ingressInUse = 0;
   std::set<Relay*> relays;
   std::map<std::string, Relay*, std::less<>> managed;
@@ -4557,7 +4565,7 @@ private:
   ServerConfig serverConfig;
   WebSocketRegistry webSocketRegistry{serverConfig.webSocketAdmissionLimit,
       serverConfig.webSocketsPerNode == 0 || serverConfig.webSocketDescriptorLimit < serverConfig.webSocketsPerNode,
-      serverConfig.durableSocketFrameBytesPerNode};
+      serverConfig.durableSocketFrameBytesPerNode, runtime.invocationMemoryBudget()};
   capnp::CapabilityServerSet<rpc::EventDispatcher> localDispatchers;
   DurableSocketDispatch durableSocketDispatch;
   // What the forked log writers hide on this node, and which calls with secrets it starts
@@ -5090,6 +5098,7 @@ public:
     dispatchManaged = std::move(dispatch);
     managedDefinition = std::move(definition);
     managedFacet = facet;
+    registry.accountManagedReceive(*outer);
     innerBroken = true;
     innerWriter.reset();
     managedInput = std::make_shared<ManagedInput>();
@@ -5207,6 +5216,7 @@ public:
     // Withdraw the read from the old binding before changing the managed leg.
     managedInput->read.cancel(KJ_EXCEPTION(DISCONNECTED, "the local WebSocket was handed off"));
     auto old = kj::mv(outer);
+    registry.accountManagedReceive(*client);
     outer = kj::heap<DetachableWebSocket>(kj::mv(client));
     managedInput->committedRelay = this;
     handoffRead = std::move(nextClientRead);
@@ -5451,6 +5461,7 @@ private:
       const bool onOriginalLeg = !managedInput->local || !managedInput->local->committed;
       kj::WebSocket::Message message;
       bool disconnected = false, transportError = false;
+      std::optional<coworkerd::DurableSocketRefusal> refusal;
       try {
         if (managedInput->aborted)
           kj::throwRecoverableException(KJ_EXCEPTION(DISCONNECTED, "the ingress request was canceled"));
@@ -5465,9 +5476,14 @@ private:
         }
       } catch (const kj::Exception& error) {
         if (onOriginalLeg && managedInput->local && managedInput->local->committed) continue;
-        transportError = error.getType() != kj::Exception::Type::DISCONNECTED;
-        message = kj::WebSocket::Close{1006, kj::str("client disconnected")};
-        disconnected = outerBroken = true;
+        if (coworkerd::webSocketFrameCapacityExceeded(error)) {
+          refusal = coworkerd::durableSocketRefusal(0, false);
+          message = kj::WebSocket::Close{refusal->code, kj::str(refusal->reason)};
+        } else {
+          transportError = error.getType() != kj::Exception::Type::DISCONNECTED;
+          message = kj::WebSocket::Close{1006, kj::str("client disconnected")};
+          disconnected = outerBroken = true;
+        }
       }
       if (onOriginalLeg && managedInput->local && managedInput->local->committed) continue;
       if (closing && !message.is<kj::WebSocket::Close>()) continue;
@@ -5496,7 +5512,8 @@ private:
       KJ_IF_SOME(close, message.tryGet<kj::WebSocket::Close>()) { closeReasonBytes = close.reason.size(); }
       // Drop a refused payload before any more awaits. The close uses the same delivery
       // path so a live or parked home can dispose of its socket and run its handler.
-      if (const auto refusal = coworkerd::durableSocketRefusal(closeReasonBytes, credit.has_value())) {
+      if (!refusal) refusal = coworkerd::durableSocketRefusal(closeReasonBytes, credit.has_value());
+      if (refusal) {
         message = kj::WebSocket::Close{refusal->code, kj::str(refusal->reason)};
         syntheticClose = SyntheticClose::DELIVERING;
         nodeClose(refusal->code, refusal->reason, refusal->cause);

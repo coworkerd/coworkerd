@@ -19,7 +19,7 @@ public:
   static constexpr size_t MAX_MESSAGE_BYTES = WebSocketReadSlot::MAX_MESSAGE_BYTES;
   static constexpr uint32_t CLOSE_GRACE_MS = 2000;
   static constexpr const char* OVERLOAD_REASON = "Service overloaded; retry later.";
-  static constexpr const char* FRAME_CAPACITY_REASON = "WebSocket frame capacity";
+  static constexpr const char* FRAME_CAPACITY_REASON = WEBSOCKET_FRAME_CAPACITY_REASON;
   struct Hooks {
     // Policy publication does not gate the frame into workerd.
     std::function<void(WebSocketFrameObservation)> message;
@@ -43,21 +43,12 @@ public:
         hooks(std::move(hooks)) {
     if (this->hooks.preserveHandoffReads) handoff = std::make_unique<Handoff>();
     if (this->hooks.receiveBudget) {
-      auto allocate = [budget = this->hooks.receiveBudget](size_t size) -> kj::Maybe<kj::Array<kj::byte>> {
-        // Reserve space for the payload, its other transport copy, and the
-        // charge and fragment bookkeeping. The array retains this reservation
-        // through assembly, pending handoff, and the ordered write.
-        constexpr uint64_t overhead = sizeof(NativeExecutionByteCredit) + 128;
-        KJ_REQUIRE(size <= (UINT64_MAX - overhead) / 2, "WebSocket allocation size overflow");
-        auto credit = kj::heap<NativeExecutionByteCredit>(budget, NativeExecutionBytes::INGRESS, size * 2 + overhead);
-        if (!credit->isAcquired()) return kj::none;
-        return kj::heapArray<kj::byte>(size).attach(kj::mv(credit));
-      };
       if (this->hooks.budgetWorkerReceive) {
-        auto workerAllocator = allocate;
-        KJ_REQUIRE(inner->setReceiveAllocator(kj::mv(workerAllocator)), "native WebSocket lacks a budgeted pipe");
+        KJ_REQUIRE(inner->setReceiveAllocator(webSocketReceiveAllocator(this->hooks.receiveBudget)),
+            "native WebSocket lacks a budgeted pipe");
       }
-      KJ_REQUIRE(outer->setReceiveAllocator(kj::mv(allocate)), "accepting WebSocket lacks a budgeted decoder");
+      KJ_REQUIRE(outer->setReceiveAllocator(webSocketReceiveAllocator(this->hooks.receiveBudget)),
+          "accepting WebSocket lacks a budgeted decoder");
     }
   }
   OrdinaryWebSocketTransport(const OrdinaryWebSocketTransport&) = delete;
@@ -236,7 +227,7 @@ private:
       } catch (const kj::Exception& error) {
         failed = true;
         capacity = hooks.receiveBudget && (towardWorker || hooks.budgetWorkerReceive) &&
-            error.getType() == kj::Exception::Type::OVERLOADED && error.getDescription() == FRAME_CAPACITY_REASON;
+            webSocketFrameCapacityExceeded(error);
       }
       if (failed) {
         if (capacity) nodeClose(1013, FRAME_CAPACITY_REASON, "frame-capacity");

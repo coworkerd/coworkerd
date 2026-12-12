@@ -50,6 +50,7 @@ const secondHalf = Buffer.alloc(messageBytes / 2, 0xa5);
 const fullMessage = Buffer.concat([firstHalf, secondHalf]);
 const next = (socket, event) => once(socket, event, { signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]) });
 const state = () => cluster.state(node);
+const ingressBytes = async () => (await state()).processes.nativeExecutionMemory.ingressBytes;
 const expectBudget = async reservedBytes => {
   const budget = (await state()).webSockets.homeFrames;
   assert.deepEqual(budget, { limitBytes: reservationBytes, reservedBytes, refused: 0 });
@@ -139,6 +140,7 @@ try {
     if (row.length === 4 && row.every(value => value > 0)) samples.push(row);
   });
   const baseline = { ...await snapshot(), budget: await expectBudget(0) };
+  const baselineIngressBytes = await ingressBytes();
 
   const waves = [];
   let defaultDelivery;
@@ -171,7 +173,10 @@ try {
         assert.equal((await pong)[0].toString(), 'received');
       }));
       await expectBudget(0);
-      receiving = { ...await snapshot(), budget: await expectBudget(0) };
+      const nativeBytes = await ingressBytes();
+      assert.ok(nativeBytes >= wave.length * firstHalf.length * 2,
+        'fragmented managed messages reserve native frame memory before home delivery');
+      receiving = { ...await snapshot(), budget: await expectBudget(0), nativeBytes };
     }
     const sendStart = samples.length;
     const replies = Promise.all(wave.map(async socket => {
@@ -193,6 +198,11 @@ try {
     await replies;
     const active = summarize(samples.slice(handoffStart));
     const settledBudget = await eventually('uploads returned their reservations', () => expectBudget(0), { timeout: 3000 });
+    if (gated) {
+      await eventually('managed decoder credits returned after delivery', async () => {
+        assert.ok(await ingressBytes() < baselineIngressBytes + firstHalf.length);
+      }, {timeout: 3000, interval: 25});
+    }
     waves.push({ receiving, held, active, settledBudget });
   }
   await delay(300, undefined, { signal });

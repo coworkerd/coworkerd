@@ -1,10 +1,30 @@
 #pragma once
 
+#include "native-resource-plan.h"
 #include <kj/async.h>
 #include <kj/compat/http.h>
 #include <string>
 
 namespace coworkerd {
+
+inline constexpr const char* WEBSOCKET_FRAME_CAPACITY_REASON = "WebSocket frame capacity";
+
+inline kj::WebSocket::ReceiveAllocator webSocketReceiveAllocator(std::shared_ptr<NativeExecutionByteBudget> budget) {
+  return [budget = std::move(budget)](size_t size) -> kj::Maybe<kj::Array<kj::byte>> {
+    // The frame owns the credit for its allocation, a transport copy, and
+    // bookkeeping through assembly, handoff, or the downstream operation.
+    constexpr uint64_t overhead = sizeof(NativeExecutionByteCredit) + 128;
+    KJ_REQUIRE(size <= (UINT64_MAX - overhead) / 2, "WebSocket allocation size overflow");
+    auto credit = kj::heap<NativeExecutionByteCredit>(budget, NativeExecutionBytes::INGRESS, size * 2 + overhead);
+    if (!credit->isAcquired()) return kj::none;
+    return kj::heapArray<kj::byte>(size).attach(kj::mv(credit));
+  };
+}
+
+inline bool webSocketFrameCapacityExceeded(const kj::Exception& error) {
+  return error.getType() == kj::Exception::Type::OVERLOADED &&
+      error.getDescription() == WEBSOCKET_FRAME_CAPACITY_REASON;
+}
 
 // Event-loop-local transport state. These helpers neither reference the
 // CONTROL registry/admission objects nor cross event loops with a socket.
