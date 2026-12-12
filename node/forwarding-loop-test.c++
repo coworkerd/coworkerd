@@ -1,4 +1,5 @@
 #include "forwarding-loop.h"
+#include "asset-layer.h"
 #include "log-cleaning.h"
 
 #include <capnp/compat/http-over-capnp.h>
@@ -609,7 +610,7 @@ void bindingPreparationRpc() {
       Owner(State& state, NativeStartReports& starts, ExecutionBudgetReturns& budgets)
           : state(state), starts(starts), budgets(budgets) {}
       kj::Promise<rpc::EventDispatcher::Client> prepareBinding(
-          std::shared_ptr<const SelectedIngressRequest> selected, IngressAttemptOpener& opener,
+          std::shared_ptr<const SelectedIngressRequest> selected, std::shared_ptr<IngressAttemptOpener> opener,
           FallbackProps) override {
         KJ_REQUIRE(std::this_thread::get_id() == thread && selected->binding == "owned-envelope");
         const auto sequence = ++state.prepared;
@@ -632,7 +633,7 @@ void bindingPreparationRpc() {
           State& state;
           const std::thread::id thread = std::this_thread::get_id();
         };
-        co_await opener.open({std::move(grant), kj::heap<Policy>(state)});
+        co_await opener->open({std::move(grant), kj::heap<Policy>(state)});
         co_return rpc::EventDispatcher::Client(nullptr);
       }
       void observeRpcFailure(const std::string&) override { KJ_FAIL_REQUIRE("unexpected Binding failure"); }
@@ -749,7 +750,13 @@ void mailboxLifetime() {
   KJ_REQUIRE(budget->snapshot() == NativeExecutionByteBudget::Totals{});
 }
 
-void stalledControl(unsigned count, bool descriptors = false) {
+enum class AssetExercise { NONE, ROUTE, REACQUIRE, DRAIN };
+
+void stalledControl(unsigned count, bool descriptors = false, AssetExercise exercise = AssetExercise::NONE) {
+  const bool assetRouting = exercise != AssetExercise::NONE;
+  const bool reacquire = exercise == AssetExercise::REACQUIRE;
+  const bool drainAsset = exercise == AssetExercise::DRAIN;
+  constexpr size_t HELD_ASSET_BYTES = 8 * 1024 * 1024;
   using namespace coworkerd;
   auto io = kj::setupAsyncIo();
   capnp::ByteStreamFactory bytes;
@@ -761,6 +768,11 @@ void stalledControl(unsigned count, bool descriptors = false) {
   auto version = std::make_shared<VersionDefinition>();
   version->workerId = "alpha/held"; version->versionId = "one";
   version->mainModule = "index.js"; version->compatibilityDate = "2026-01-01";
+  if (assetRouting) {
+    version->assets = true;
+    version->format = "v2";
+    version->assetsNotFoundHandling = "none";
+  }
   version->contentHash = deploymentSha256(version->key());
   version->definitionHash = deploymentSha256(definitionEncoding(*version));
   input.versions.emplace(version->key(), version);
@@ -771,7 +783,7 @@ void stalledControl(unsigned count, bool descriptors = false) {
   routing.publish(IngressRoutingView(deployment, nullptr));
   IngressRoutingPublication::Reader reader(routing);
   KJ_REQUIRE(reader.get()->select("localhost", "/plain").kind == DeploymentState::Selection::Kind::SELECTED);
-  auto sockets = std::make_shared<InvocationSocketBudget>(descriptors ? 0 : 64, 0);
+  auto sockets = std::make_shared<InvocationSocketBudget>(descriptors ? 0 : reacquire ? 1 : 64, 0);
   if (descriptors) {
     for (unsigned i = 0; i < INGRESS_REFUSAL_DESCRIPTORS; ++i) {
       KJ_REQUIRE(!sockets->pauseIngressAccept());
@@ -782,9 +794,107 @@ void stalledControl(unsigned count, bool descriptors = false) {
     KJ_REQUIRE(!sockets->pauseIngressAccept());
   }
   auto memory = std::make_shared<NativeExecutionByteBudget>(12288);
+  class TestAssets final: public AssetReader {
+  public:
+    TestAssets(InvocationSocketBudget& sockets, bool reacquire, size_t bodySize)
+        : sockets(sockets), reacquire(reacquire), bodySize(bodySize) {
+      auto entries = std::make_shared<AssetIndex>();
+      entries->byPath.emplace("/asset", CodeAsset{"/asset", deploymentSha256("asset"), "text/plain", bodySize});
+      index = std::move(entries);
+    }
+    kj::Promise<AssetIndexRead> readAssetIndex(std::string, double) override {
+      KJ_REQUIRE(sockets.waitingIngress() == 0, "asset routing must release the CONTROL wait");
+      ++indexesRead;
+      if (reacquire) {
+        KJ_REQUIRE(sockets.open(InvocationSocket::EGRESS_CLIENT));
+      }
+      return AssetIndexRead{index, {}};
+    }
+    kj::Promise<AssetRead> readAssetBytes(std::string, double) override {
+      KJ_REQUIRE(sockets.waitingIngress() == 0, "an asset hit must keep the CONTROL wait released");
+      return AssetRead{bodySize == 5 ? "asset" : std::string(bodySize, 'a'), {}};
+    }
+    std::atomic<unsigned> indexesRead{0};
+  private:
+    InvocationSocketBudget& sockets;
+    const bool reacquire;
+    const size_t bodySize;
+    SharedAssetIndex index;
+  } assetReader(*sockets, reacquire, drainAsset ? HELD_ASSET_BYTES : 5);
+  AssetStats assetStats;
+  std::optional<ForwardingAssetConfig> assets;
+  if (assetRouting) assets.emplace(ForwardingAssetConfig{assetReader, assetStats, 5000});
   ForwardingLoops loops(*io.lowLevelProvider, owner, factory, routing,
-      std::make_unique<coworkerd::NodeListenPlan>(io, "127.0.0.1:0"), count, {}, sockets, memory);
-  auto running = loops.run(io.provider->getTimer()).eagerlyEvaluate(nullptr);
+      std::make_unique<coworkerd::NodeListenPlan>(io, "127.0.0.1:0"), count, {}, sockets, memory,
+      nullptr, {}, std::nullopt, false, assets);
+  auto& timer = io.provider->getTimer();
+  auto running = loops.run(timer).eagerlyEvaluate(nullptr);
+  if (reacquire || drainAsset) {
+    unsigned controlPosts = 0;
+    owner.prepareNative = [&](auto) -> kj::Promise<std::optional<PreparedIngressResult>> {
+      ++controlPosts;
+      return std::optional<PreparedIngressResult>{};
+    };
+    auto address = io.provider->getNetwork().parseAddress("127.0.0.1", loops.port()).wait(io.waitScope);
+    auto connection = address->connect().wait(io.waitScope);
+    if (drainAsset) {
+      const int receiveBuffer = 4096;
+      connection->setsockopt(SOL_SOCKET, SO_RCVBUF, &receiveBuffer, sizeof(receiveBuffer));
+    }
+    auto http = kj::newHttpClient(*table, *connection);
+    kj::HttpHeaders headers(*table);
+    headers.setPtr(kj::HttpHeaderId::HOST, "localhost");
+    auto response = timer.timeoutAfter(5 * kj::SECONDS,
+        http->request(kj::HttpMethod::GET, drainAsset ? "/asset" : "/plain", headers).response).wait(io.waitScope);
+    if (reacquire) {
+      KJ_REQUIRE(response.statusCode == 503, "descriptor pressure raised during routing must refuse an asset miss");
+      auto body = timer.timeoutAfter(5 * kj::SECONDS, response.body->readAllText(1024)).wait(io.waitScope);
+      KJ_REQUIRE(body.contains("OVERLOADED") && body.contains("node descriptors"));
+      KJ_REQUIRE(controlPosts == 0 && sockets->forwardingIngressInFlight() == 0,
+          "refusal on reacquisition must never post to CONTROL or retain an ingress credit");
+      sockets->close(InvocationSocket::EGRESS_CLIENT);
+      return;
+    }
+
+    KJ_REQUIRE(response.statusCode == 200);
+    KJ_IF_SOME(length, response.body->tryGetLength()) { KJ_REQUIRE(length == HELD_ASSET_BYTES); }
+    sockets->beginIngressDrain();
+    loops.beginDrain();
+    loops.stopAccepting();
+    auto closing = loops.drain();
+    KJ_REQUIRE(!closing.poll(io.waitScope), "the asset response is held by the client");
+    KJ_REQUIRE(sockets->waitingIngress() == 0 && sockets->forwardingIngressInFlight() == 1,
+        "drain must count a held asset response with no CONTROL wait");
+    // Signal the same cutoff the node sends at its drain deadline. The client
+    // still does not consume its body, so only a cutoff can finish the drain.
+    loops.cutIngressAssets();
+    timer.timeoutAfter(2 * kj::SECONDS, kj::mv(closing)).wait(io.waitScope);
+    KJ_REQUIRE(controlPosts == 0 && sockets->ingressAssetsCut() == 1 && sockets->forwardingIngressInFlight() == 0,
+        "the deadline must cut the held response and release its ingress credit");
+    return;
+  }
+  if (assetRouting) {
+    owner.prepareNative = [](auto) -> kj::Promise<std::optional<PreparedIngressResult>> {
+      KJ_FAIL_REQUIRE("an asset hit must not call CONTROL");
+    };
+    {
+      auto address = io.provider->getNetwork().parseAddress("127.0.0.1", loops.port()).wait(io.waitScope);
+      auto connection = address->connect().wait(io.waitScope);
+      auto http = kj::newHttpClient(*table, *connection);
+      kj::HttpHeaders headers(*table);
+      headers.setPtr(kj::HttpHeaderId::HOST, "localhost");
+      auto response = timer.timeoutAfter(5 * kj::SECONDS,
+          http->request(kj::HttpMethod::GET, "/asset", headers).response).wait(io.waitScope);
+      KJ_REQUIRE(response.statusCode == 200, "the asset hit must answer locally");
+      auto body = timer.timeoutAfter(5 * kj::SECONDS, response.body->readAllText(64)).wait(io.waitScope);
+      KJ_REQUIRE(body == "asset");
+    }
+    const auto deadline = timer.now() + 5 * kj::SECONDS;
+    while (memory->snapshot() != NativeExecutionByteBudget::Totals{} && timer.now() < deadline)
+      timer.afterDelay(1 * kj::MILLISECONDS).wait(io.waitScope);
+    KJ_REQUIRE(memory->snapshot() == NativeExecutionByteBudget::Totals{});
+    owner.prepareNative = {};
+  }
   std::promise<unsigned> refused;
   auto seen = refused.get_future();
   std::promise<void> snapshot;
@@ -808,9 +918,13 @@ void stalledControl(unsigned count, bool descriptors = false) {
           // Otherwise simultaneous prepaid reservations can all be refused
           // before any metadata fits, which is also bounded but a different case.
           const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-          while (memory->snapshot()[static_cast<size_t>(NativeExecutionBytes::INGRESS)] < 8192 &&
-              std::chrono::steady_clock::now() < until) std::this_thread::sleep_for(std::chrono::milliseconds(1));
-          KJ_REQUIRE(memory->snapshot()[static_cast<size_t>(NativeExecutionBytes::INGRESS)] >= 8192);
+          const auto selectionWaiting = [&] {
+            if (assetRouting && (assetReader.indexesRead.load() != 2 || sockets->waitingIngress() != 1)) return false;
+            return memory->snapshot()[static_cast<size_t>(NativeExecutionBytes::INGRESS)] >= 8192;
+          };
+          while (!selectionWaiting() && std::chrono::steady_clock::now() < until)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+          KJ_REQUIRE(selectionWaiting(), "a miss that reaches CONTROL must acquire one wait credit");
         }
       }
       const unsigned expected = descriptors ? 8 : 7;  // One selection and its prepaid policy client fit in the 12 KiB budget.
@@ -1251,6 +1365,8 @@ int main(int argc, char** argv) {
 #endif
   if (kj::StringPtr(argv[1]) == "binding") { bindingPreparationRpc(); return 0; }
   if (kj::StringPtr(argv[1]) == "prepare") { preparationRpc(); return 0; }
+  if (kj::StringPtr(argv[1]) == "asset-reacquire") { stalledControl(2, false, AssetExercise::REACQUIRE); return 0; }
+  if (kj::StringPtr(argv[1]) == "asset-drain") { stalledControl(2, false, AssetExercise::DRAIN); return 0; }
   const auto count = kj::StringPtr(argv[1]).parseAs<unsigned>();
   KJ_REQUIRE(count == 1 || count == 2 || count == 4);
   mailboxLifetime();
@@ -1264,6 +1380,7 @@ int main(int argc, char** argv) {
   test(count);
   stalledControl(count);
   stalledControl(count, true);
+  if (count == 2) stalledControl(count, false, AssetExercise::ROUTE);
   KJ_REQUIRE(coworkerd::ingressHost("[::1]:8080") == "[::1]");
   KJ_REQUIRE(coworkerd::ingressHost("example.test:8080") == "example.test");
   KJ_REQUIRE(coworkerd::ingressHost("example.test") == "example.test");

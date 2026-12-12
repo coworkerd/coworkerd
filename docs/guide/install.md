@@ -717,6 +717,9 @@ the node leaves them there and continues to let the kernel distribute new connec
 after each ingress accept so established connections can make progress. A proxy that sends all traffic
 over one persistent connection uses only one ingress loop.
 
+The accepting loop serves static assets for public HTTP, Service Bindings and `ASSETS`.
+Public asset responses count as in-flight ingress up to the ingress drain deadline.
+
 To inspect forwarding on a particular node, read `GET /__coworkerd/state` with the management token
 ([section 8](#8-management-endpoints-and-the-token)). On Linux, set `pid` to the value of `server.pid`
 and run this in the node's PID namespace to count the running forwarding threads.
