@@ -51,6 +51,7 @@ import { startedLimitOutcome } from './started-limit-outcome.mjs';
 import { acceptingNativeHttp } from './accepting-native-http.mjs';
 import { acceptingNativeExit } from './accepting-native-exit.mjs';
 import { acceptingControlStall } from './accepting-control-stall.mjs';
+import { websocketAcceptingCpuLimit, websocketControlStall, websocketPlacedPeerFallback } from './websocket-control-stall.mjs';
 import { remoteObjectControlStall } from './remote-object-control-stall.mjs';
 import { configureLocalHttpRelay, forwardingLoopHttpDrain, localHttpRelay } from './local-http-relay.mjs';
 import { forwardedChildWaitUntil, forwardingLoopWebSocket } from './forwarding-loop.mjs';
@@ -84,6 +85,10 @@ async function checkNativeDurableEvents(cluster, kind, minimum, test) {
   assert.ok(receipts.length >= minimum, `expected at least ${minimum} prepared native ${kind} events`);
   assert.equal(new Set(receipts.map(row => row.invocationId)).size, receipts.length);
   assert.ok(receipts.every(row => row.session > 0 && row.generation > 0 && row.sequence > 0));
+  if (kind === 'socket' && Number(process.env.COWORKERD_CLUSTER_DEFAULT_FORWARDING_LOOPS) > 0) {
+    assert.ok(receipts.every(row => row.transferredBudget && row.budgetTicket > 0),
+      'each managed socket event must use its own transferred execution budget');
+  }
   console.log(`Verified ${receipts.length} prepared native ${kind} events.`);
 }
 
@@ -296,6 +301,62 @@ function defaultSuites() {
           COWORKERD_TEST_CONTROL_GATE: '/tmp/control-gate' }),
       },
     })),
+    { selected: [['accepting-binding-upgrade-control-stall', cluster => acceptingControlStall(cluster, 2, true)]], options: {
+      singleNode: true, platformFixture: () => [],
+      configureNode: () => ({ ingressPlacement: false, loadCheck: false, quarantineProcesses: 0,
+        placement: { subcalls: 'local' }, processPool: { count: 1 }, durableObjects: { processes: 0 } }),
+      nodeComposeResources: { cpus: 2 },
+      nodeEnvironment: () => ({ ...affinityEnvironment(2),
+        COWORKERD_TEST_CONTROL_GATE: '/tmp/control-gate' }),
+    } },
+    { selected: [['websocket-control-stall-baseline', cluster => websocketControlStall(cluster, false)]], options: {
+      singleNode: true, platformFixture: () => [],
+      configureNode: () => ({ ingressPlacement: true, loadCheck: false, quarantineProcesses: 0,
+        processPool: { count: 1 }, durableObjects: { processes: 0 } }),
+      nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: '0',
+        COWORKERD_TEST_CONTROL_GATE: '/tmp/control-gate' }),
+    } },
+    ...[
+      ['websocket-accepting-control-stall', false],
+      ['websocket-accepting-placed-control-stall', true],
+      ['websocket-service-control-stall', true, true],
+    ].map(([name, ingressPlacement, viaService]) => ({
+      selected: [[name, cluster => websocketControlStall(cluster, true, viaService)]],
+      options: {
+        singleNode: true, platformFixture: () => [],
+        ...(viaService && { nodeComposeResources: { cpus: 2 } }),
+        configureNode: () => ({ ingressPlacement, loadCheck: false, quarantineProcesses: 0,
+          processPool: { count: 1 }, durableObjects: { processes: 0 } }),
+        nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: '2',
+          COWORKERD_TEST_CONTROL_GATE: '/tmp/control-gate' }),
+      },
+    })),
+    ...[
+      ['websocket-placed-peer-fallback'],
+      ['websocket-accepting-peer-control-stall', 'ingress'],
+      ['websocket-executing-peer-control-stall', 'home'],
+      ['websocket-service-peer-control-stall', 'home', true],
+    ].map(([name, pauseAt, withService]) => ({
+      selected: [[name, cluster => websocketPlacedPeerFallback(cluster, pauseAt, withService)]],
+      options: {
+        delayRecoveryPeers: true, platformFixture: () => [],
+        ...(pauseAt && { nodeComposeResources: { cpus: 2 } }),
+        configureNode: node => ({ processPool: { count: 1 }, durableObjects: { processes: 0, peers: 0 },
+          ...(node === 'node-1' && { ingressPlacement: true, placement: { homeProbability: 1 } }) }),
+        nodeEnvironment: node => ({
+          ...(node === 'node-1' || (node === 'node-2' && pauseAt === 'home') ?
+            { COWORKERD_FORWARDING_LOOPS_FOR_TEST: '2' } : {}),
+          ...((node === 'node-1' && pauseAt === 'ingress') || (node === 'node-2' && pauseAt === 'home') ?
+            { COWORKERD_TEST_CONTROL_GATE: '/tmp/control-gate' } : {}),
+        }),
+      },
+    })),
+    { selected: [['websocket-accepting-cpu-limit', websocketAcceptingCpuLimit]], options: {
+      singleNode: true, platformFixture: () => [], nodeComposeResources: { cpus: 2 },
+      configureNode: () => ({ ingressPlacement: true, loadCheck: false, quarantineProcesses: 0,
+        processPool: { count: 1 }, durableObjects: { processes: 0 } }),
+      nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: '2' }),
+    } },
     { selected: [['remote-object-control-stall', remoteObjectControlStall]], options: {
       platformFixture: () => [],
       nodeComposeResources: { cpus: 2 },

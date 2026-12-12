@@ -1,0 +1,416 @@
+#pragma once
+
+#include "websocket-transport.h"
+#include "websocket-policy-reports.h"
+#include "websocket-handoff-progress.h"
+#include <functional>
+#include <filesystem>
+#include <fstream>
+#include <cstdlib>
+#include <kj/timer.h>
+
+namespace coworkerd {
+
+inline kj::Promise<void> waitForSocketTestGate(kj::Timer& timer, std::filesystem::path marker) {
+  std::error_code error;
+  while (std::filesystem::exists(marker, error)) co_await timer.afterDelay(20 * kj::MILLISECONDS);
+}
+
+inline kj::Promise<void> holdHandoffWriteForTest(kj::Timer& timer, bool towardWorker) {
+  namespace fs = std::filesystem;
+  const auto* test = std::getenv("COWORKERD_DO_TEST_LIFECYCLE_DIR");
+  if (!test) co_return;
+  const auto gate = fs::path(test) / "hold-socket-handoff-write";
+  std::error_code error;
+  if (!fs::exists(gate, error) || (towardWorker &&
+      fs::exists(fs::path(test) / "hold-socket-handoff-client-write", error))) co_return;
+  // Publish the blocked write and release the proof in one loop turn.
+  if (fs::exists(fs::path(test) / "signal-socket-handoff-write", error)) {
+    std::ofstream(fs::path(test) / "socket-handoff-write-held").put('1');
+    fs::remove(fs::path(test) / "hold-socket-handoff-ack", error);
+  }
+  co_await waitForSocketTestGate(timer, gate);
+}
+
+
+// One event loop owns the sockets and this session. The caller keeps both
+// sockets alive until the session and its run promise are destroyed. Frame pumps, ordered writers and
+// close timers. Policy callbacks belong to that same owner; cross-owner policy
+// must be represented by an owner-local client, never by a borrowed registry.
+// Managed/parked handoff keeps its separate transport until it can provide the
+// same ownership contract.
+class OrdinaryWebSocketTransport final {
+public:
+  static constexpr size_t MAX_MESSAGE_BYTES = WebSocketReadSlot::MAX_MESSAGE_BYTES;
+  static constexpr uint32_t CLOSE_GRACE_MS = 2000;
+  static constexpr const char* OVERLOAD_REASON = "Service overloaded; retry later.";
+  static constexpr const char* FRAME_CAPACITY_REASON = WEBSOCKET_FRAME_CAPACITY_REASON;
+  struct Hooks {
+    // Policy publication does not gate the frame into workerd.
+    std::function<void(WebSocketFrameObservation)> message;
+    std::function<std::string()> limitCode;
+    std::function<kj::Promise<std::string>()> lookupLimit;
+    bool propagateAbruptClose = false;
+    std::shared_ptr<NativeExecutionByteBudget> receiveBudget;
+    bool budgetWorkerReceive = false;
+    bool preserveHandoffReads = false;
+    bool clientReceiveBudgeted = false;
+  };
+  struct State {
+    bool closing = false, outerClosed = false, innerClosed = false, outerBroken = false,
+        innerBroken = false, innerFailed = false, closeGraceExpired = false;
+    uint64_t toWorker = 0, toClient = 0;
+    std::string direction, cause, failure, firstReason;
+    uint16_t firstCode = 0;
+  };
+  OrdinaryWebSocketTransport(kj::Timer& timer, kj::WebSocket& client, kj::WebSocket& worker,
+      bool execution, bool forwarded, Hooks hooks)
+      : timer(timer), outer(&client), inner(&worker), execution(execution), forwarded(forwarded),
+        hooks(std::move(hooks)) {
+    if (this->hooks.preserveHandoffReads) handoff = std::make_unique<Handoff>();
+    if (this->hooks.receiveBudget) {
+      if (this->hooks.budgetWorkerReceive) {
+        KJ_REQUIRE(inner->setReceiveAllocator(webSocketReceiveAllocator(this->hooks.receiveBudget)),
+            "native WebSocket lacks a budgeted pipe");
+      }
+      KJ_REQUIRE(outer->setReceiveAllocator(webSocketReceiveAllocator(this->hooks.receiveBudget)),
+          "accepting WebSocket lacks a budgeted decoder");
+      this->hooks.clientReceiveBudgeted = true;
+    }
+  }
+  OrdinaryWebSocketTransport(const OrdinaryWebSocketTransport&) = delete;
+  OrdinaryWebSocketTransport& operator=(const OrdinaryWebSocketTransport&) = delete;
+
+  kj::Promise<void> run() {
+    KJ_REQUIRE(!started, "WebSocket transport already started"); started = true;
+    KJ_DEFER(fenceHandoff());
+    co_await kj::joinPromises(kj::arr(pump(true), pump(false))).exclusiveJoin(end.addBranch());
+  }
+  void goAway(const std::string& why) {
+    if (progress.closing || (handoff && handoff->committed)) return;
+    nodeClose(1001, why == "drain" ? "the node is draining" : why == "owner-expired" ? "the node no longer owns this object"
+        : why == "definition-changed" ? "the Durable Object definition changed"
+        : why == "facet-deleted" ? "the Durable Object facet was deleted"
+        : why == "facet-aborted" ? "the Durable Object facet was aborted" : "the process is being replaced", why);
+  }
+  void innerSettled(bool failed) {
+    progress.innerFailed = failed;
+    if (failed) fenceHandoff();
+    if (innerDoneFulfiller->isWaiting()) innerDoneFulfiller->fulfill();
+  }
+  const State& state() const { return progress; }
+  std::optional<WebSocketHandoffWatermark> handoffWatermark() const {
+    if (!started) return {};
+    return handoffProgress.atBoundary({progress.toWorker, progress.toClient});
+  }
+  struct HandoffReads {
+    std::unique_ptr<WebSocketReadSlot> fromClient = std::make_unique<WebSocketReadSlot>();
+    std::unique_ptr<WebSocketReadSlot> fromWorker = std::make_unique<WebSocketReadSlot>();
+    bool terminalPending() const { return fromClient->terminalPending() || fromWorker->terminalPending(); }
+  };
+
+  // Each slot still belongs to the socket that started its receive. The
+  // replacement adopts the two sockets on their owner loop before either
+  // side starts a new receive.
+  void resumeFromHandoff(WebSocketHandoffWatermark position, HandoffReads reads) {
+    KJ_REQUIRE(!started && !resumedReads && !handoff, "WebSocket transport cannot adopt pending reads twice");
+    progress.toWorker = position.toWorker;
+    progress.toClient = position.toClient;
+    resumedReads.emplace(std::move(reads));
+  }
+
+  // The CONTROL offer belongs to one accepting transport. A canceled or
+  // expired offer resumes the old pumps. No socket leaves its event loop.
+  std::optional<kj::Promise<std::optional<WebSocketHandoffWatermark>>> prepareHandoff(uint64_t token) {
+    if (!handoff || !started || handoffProgress.isFenced() || handoff->committed ||
+        handoff->offer || token <= handoff->lastToken) return {};
+    auto ready = kj::newPromiseAndFulfiller<std::optional<WebSocketHandoffWatermark>>();
+    auto resume = kj::newPromiseAndFulfiller<void>();
+    handoff->lastToken = token;
+    handoff->offer.emplace(Offer{kj::mv(ready.fulfiller), resume.promise.fork(), kj::mv(resume.fulfiller)});
+    handoff->receivers.cancel(KJ_EXCEPTION(DISCONNECTED, "WebSocket read paused for handoff"));
+    tasks.add(handoff->deadline.wrap(timer.afterDelay(WEBSOCKET_HANDOFF_OFFER_LIFETIME))
+        .then([this, token] { cancelHandoff(token); }).catch_([](kj::Exception&&) {}));
+    return kj::mv(ready.promise);
+  }
+
+  bool cancelHandoff(uint64_t token) {
+    if (!handoff || !handoff->offer || token != handoff->lastToken) return false;
+    auto offer = std::move(*handoff->offer);
+    handoff->offer.reset();
+    const auto ended = KJ_EXCEPTION(DISCONNECTED, "WebSocket handoff ended");
+    handoff->deadline.cancel(ended.clone());
+    handoff->terminalWatches.cancel(ended.clone());
+    if (offer.ready->isWaiting()) offer.ready->fulfill(std::optional<WebSocketHandoffWatermark>{});
+    offer.resume->fulfill();
+    return true;
+  }
+
+  // The replacement owner consumes these slots on the same event loop. This
+  // is called only once registry approval names this offer and exact watermark.
+  std::optional<HandoffReads> commitHandoff(uint64_t token, WebSocketHandoffWatermark approved,
+      bool retireWorker = false) {
+    if (!handoff || !handoff->offer || token != handoff->lastToken || !handoff->offer->bothPaused()) return {};
+    if (handoff->reads.terminalPending()) {
+      fenceHandoff();
+      return {};
+    }
+    // A managed replacement keeps only the client. A Worker frame decoded
+    // after preparation must drain on this bridge before we can retire it.
+    if (retireWorker && handoff->reads.fromWorker->messagePending()) return {};
+    if (handoffWatermark() != approved) return {};
+    auto reads = std::move(handoff->reads);
+    handoff->committed = true;
+    fenceHandoff();
+    finish();
+    return reads;
+  }
+  uint16_t closeCode() const {
+    auto code = progress.direction == "client" && progress.outerClosed ? progress.firstCode : outerWriter.hasClosed() ? outerWriter.sentCode() : 1006;
+    return code == 0 ? 1006 : code;
+  }
+  const std::string& closeReason() const {
+    return progress.direction == "client" && progress.outerClosed ? progress.firstReason : outerWriter.sentReason();
+  }
+private:
+  struct Offer {
+    kj::Own<kj::PromiseFulfiller<std::optional<WebSocketHandoffWatermark>>> ready;
+    kj::ForkedPromise<void> resumed;
+    kj::Own<kj::PromiseFulfiller<void>> resume;
+    bool clientPaused = false, workerPaused = false;
+
+    bool bothPaused() const { return clientPaused && workerPaused; }
+  };
+  struct Handoff {
+    HandoffReads reads;
+    kj::Canceler receivers, deadline, terminalWatches;
+    std::optional<Offer> offer;
+    uint64_t lastToken = 0;
+    bool committed = false;
+  };
+
+  void fenceHandoff() {
+    handoffProgress.fence();
+    if (handoff) cancelHandoff(handoff->lastToken);
+  }
+
+  void watchPausedRead(bool towardWorker, uint64_t token) {
+    auto& slot = *(towardWorker ? handoff->reads.fromClient : handoff->reads.fromWorker);
+    auto& source = towardWorker ? *outer : *inner;
+    // A pump that just drained a write may not have started its next read.
+    // Retain one read in either case so a terminal frame can cancel the offer.
+    tasks.add(handoff->terminalWatches.wrap(slot.wait(source)).then([this, token, towardWorker] {
+      if (!handoff->offer || token != handoff->lastToken) return;
+      auto& read = *(towardWorker ? handoff->reads.fromClient : handoff->reads.fromWorker);
+      if (read.terminalPending()) fenceHandoff();
+    }).catch_([](kj::Exception&&) {}));
+  }
+
+  kj::Promise<void> pauseAtHandoff(bool towardWorker) {
+    auto& offer = *handoff->offer;
+    auto resumed = offer.resumed.addBranch();
+    (towardWorker ? offer.clientPaused : offer.workerPaused) = true;
+    watchPausedRead(towardWorker, handoff->lastToken);
+    if (offer.bothPaused() && offer.ready->isWaiting()) {
+      if (handoff->reads.terminalPending()) fenceHandoff();
+      else offer.ready->fulfill(handoffWatermark());
+    }
+    return resumed;
+  }
+
+  using Writer = WebSocketWriter;
+  kj::Promise<void> pump(bool towardWorker) {
+    auto& from = towardWorker ? *outer : *inner;
+    auto& to = towardWorker ? innerWriter : outerWriter;
+    auto& destination = towardWorker ? *inner : *outer;
+    while (true) {
+      if (handoff && handoff->committed) co_return;
+      if (handoff && handoff->offer) {
+        co_await pauseAtHandoff(towardWorker);
+        continue;
+      }
+      kj::Maybe<kj::WebSocket::Message> received;
+      bool failed = false;
+      bool capacity = false;
+      try {
+        if (handoff) {
+          auto& slot = *(towardWorker ? handoff->reads.fromClient : handoff->reads.fromWorker);
+          const auto readToken = handoff->lastToken;
+          try { co_await handoff->receivers.wrap(slot.wait(from)); }
+          catch (const kj::Exception&) {
+            if (readToken != handoff->lastToken) continue;
+            throw;
+          }
+          if (handoff->offer) continue;
+          received = slot.take();
+        } else if (resumedReads) {
+          auto& pending = towardWorker ? resumedReads->fromClient : resumedReads->fromWorker;
+          if (pending) {
+            co_await pending->wait(from);
+            received = pending->take();
+            pending.reset();
+          } else {
+            received = co_await from.receive(MAX_MESSAGE_BYTES);
+          }
+        } else {
+          received = co_await from.receive(MAX_MESSAGE_BYTES);
+        }
+      } catch (const kj::Exception& error) {
+        failed = true;
+        capacity = (towardWorker ? hooks.clientReceiveBudgeted : hooks.receiveBudget && hooks.budgetWorkerReceive) &&
+            webSocketFrameCapacityExceeded(error);
+      }
+      if (failed) {
+        if (capacity) nodeClose(1013, FRAME_CAPACITY_REASON, "frame-capacity");
+        else co_await sideFailed(!towardWorker);
+        co_return;
+      }
+      auto message = kj::mv(KJ_ASSERT_NONNULL(received));
+      if (message.is<kj::WebSocket::Close>()) {
+        auto& close = message.get<kj::WebSocket::Close>();
+        co_await closeFrom(towardWorker, close.code, std::string(close.reason.begin(), close.reason.size()));
+        co_return;
+      }
+      ++(towardWorker ? progress.toWorker : progress.toClient);
+      handoffProgress.beganWrite();
+      KJ_DEFER(handoffProgress.finishedWrite());
+      if (towardWorker && hooks.message) hooks.message({progress.toWorker, timer.now()});
+      bool sent = true;
+      try {
+        if (handoff && std::getenv("COWORKERD_DO_TEST_LIFECYCLE_DIR")) {
+          co_await holdHandoffWriteForTest(timer, towardWorker);
+        }
+        co_await to.send(destination, kj::mv(message));
+      }
+      catch (const kj::Exception&) { sent = false; }
+      if (!sent) { co_await sideFailed(towardWorker); co_return; }
+    }
+  }
+  // A close frame from the client side (towardWorker) or the Worker side, passed on to the other; at the executing node
+  // the close capnp sends for a request a limit ended becomes 1011 with the limit's code.
+  kj::Promise<void> closeFrom(bool towardWorker, uint16_t code, std::string reason) {
+    if (progress.direction.empty()) { progress.direction = towardWorker ? "client" : "worker"; progress.firstCode = code; progress.firstReason = reason; }
+    (towardWorker ? progress.outerClosed : progress.innerClosed) = true;
+    fenceHandoff();
+    if (!towardWorker && execution && code == 1013 && reason == OVERLOAD_REASON) {
+      auto limit = co_await failureCode(false);
+      if (!limit.empty()) { code = 1011; reason = limit; progress.cause = "limit"; progress.failure = limit; }
+    }
+    beginClosing();
+    try {
+      auto& destination = towardWorker ? *inner : *outer;
+      co_await (towardWorker ? innerWriter : outerWriter).close(destination, code, reason);
+    } catch (const kj::Exception&) {}
+  }
+
+  // A side ended without a close frame (its socket failed). The other ends abruptly, except at the executing node, where a
+  // failed Worker side closes the ingress side with 1011.
+  kj::Promise<void> sideFailed(bool innerSide) {
+    if ((innerSide ? progress.innerBroken : progress.outerBroken)) co_return;
+    (innerSide ? progress.innerBroken : progress.outerBroken) = true;
+    fenceHandoff();
+    if (innerSide && execution && !progress.outerBroken && !outerWriter.hasClosed()) {
+      auto code = co_await failureCode(true);
+      if (code == "RESULT_UNCERTAIN" && progress.outerClosed && progress.firstCode != 1006) {
+        // The client already started a normal close. A peer can drop its
+        // receive side after seeing that frame, before relaying its reply.
+        try { co_await outerWriter.close(*outer, progress.firstCode, progress.firstReason); } catch (const kj::Exception&) {}
+        co_return;
+      }
+      if (progress.direction.empty()) progress.direction = "node";
+      if (progress.cause.empty()) progress.cause = code == "RESULT_UNCERTAIN" ? "worker-lost" : "limit";
+      progress.failure = code;
+      beginClosing();
+      try { co_await outerWriter.close(*outer, 1011, code); } catch (const kj::Exception&) {}
+      co_return;
+    }
+    // A threaded Durable Object can sit behind an ordinary Worker or a
+    // forwarded relay. Preserve the client's transport failure through those
+    // pipes so its node-owned socket gets an error event instead of a close.
+    if (!innerSide && !progress.innerBroken && hooks.propagateAbruptClose) inner->abort();
+    if (progress.cause.empty()) {
+      progress.cause = innerSide ? (forwarded ? "peer-lost" : "worker-lost") :
+          (!execution ? "client-lost" : "ingress-lost");
+      if (progress.direction.empty()) progress.direction = innerSide ? "worker" : "client";
+    }
+    finish();
+  }
+
+  // The code a failed Worker side ends the connection with: the limit that ended the request, else RESULT_UNCERTAIN. The
+  // request toward workerd ends after its socket (capnp closes the socket, then rethrows), so its outcome is awaited a
+  // little when no limit row is there yet.
+  kj::Promise<std::string> failureCode(bool failed) {
+    const auto deadline = timer.now() + 1000 * kj::MILLISECONDS;
+    auto lookup = [&]() -> kj::Promise<std::string> {
+      if (hooks.limitCode) co_return hooks.limitCode();
+      if (hooks.lookupLimit && timer.now() < deadline) {
+        try { co_return co_await timer.timeoutAt(deadline, hooks.lookupLimit()); }
+        catch (const kj::Exception&) {}
+      }
+      co_return std::string();
+    };
+    auto code = co_await lookup();
+    if (code.empty()) {
+      if (timer.now() < deadline) co_await innerDone.addBranch().exclusiveJoin(timer.atTime(deadline));
+      code = co_await lookup();
+    }
+    if (code.empty() && (failed || progress.innerFailed)) code = "RESULT_UNCERTAIN";
+    co_return code;
+  }
+
+  // The node ends the connection: both sides get `code` (1001 going away).
+  void nodeClose(uint16_t code, const std::string& reason, const std::string& why) {
+    if (progress.direction.empty()) { progress.direction = "node"; progress.firstCode = code; progress.firstReason = reason; }
+    if (progress.cause.empty()) progress.cause = why;
+    beginClosing();
+    if (!progress.outerBroken) tasks.add(outerWriter.close(*outer, code, reason).catch_([](kj::Exception&&) {}));
+    if (!progress.innerBroken) tasks.add(innerWriter.close(*inner, code, reason).catch_([](kj::Exception&&) {}));
+  }
+
+  // After the first close frame the other side has the grace to answer; then the relay answers what is still open with the
+  // first side's code and ends.
+  void beginClosing() {
+    if (progress.closing) return;
+    progress.closing = true;
+    fenceHandoff();
+    grace = timer.afterDelay(CLOSE_GRACE_MS * kj::MILLISECONDS).then([this]() -> kj::Promise<void> {
+      if (progress.cause.empty()) progress.cause = "grace";
+      auto answer = [this](Writer& writer, kj::WebSocket& socket, bool broken) -> kj::Promise<void> {
+        if (broken || writer.hasClosed()) return kj::READY_NOW;
+        return writer.close(socket, progress.firstCode ? progress.firstCode : 1000, progress.firstReason).catch_([](kj::Exception&&) {});
+      };
+      auto innerAnswer = answer(innerWriter, *inner, progress.innerBroken);
+      return kj::joinPromises(kj::arr(answer(outerWriter, *outer, progress.outerBroken), kj::mv(innerAnswer)))
+          .exclusiveJoin(timer.afterDelay(200 * kj::MILLISECONDS));
+    }).then([this]() {
+      progress.closeGraceExpired = true;
+      finish();
+    }).eagerlyEvaluate(nullptr);
+  }
+  void finish() { if (endFulfiller->isWaiting()) endFulfiller->fulfill(); }
+
+  kj::Timer& timer;
+  kj::WebSocket* const outer;
+  kj::WebSocket* const inner;
+  const bool execution, forwarded;
+  Hooks hooks;
+  State progress;
+  WebSocketHandoffProgress handoffProgress;
+  std::unique_ptr<Handoff> handoff;
+  std::optional<HandoffReads> resumedReads;
+  Writer outerWriter;
+  Writer innerWriter;
+  static kj::ForkedPromise<void> fulfilledBy(kj::Own<kj::PromiseFulfiller<void>>& fulfiller) {
+    auto pair = kj::newPromiseAndFulfiller<void>();
+    fulfiller = kj::mv(pair.fulfiller);
+    return pair.promise.fork();
+  }
+  kj::Own<kj::PromiseFulfiller<void>> endFulfiller, innerDoneFulfiller;
+  kj::ForkedPromise<void> end = fulfilledBy(endFulfiller), innerDone = fulfilledBy(innerDoneFulfiller);
+  kj::Promise<void> grace = nullptr;
+  struct Errors final: kj::TaskSet::ErrorHandler { void taskFailed(kj::Exception&&) override {} } errors;
+  kj::TaskSet tasks{errors};
+  bool started = false;
+};
+
+}  // namespace coworkerd

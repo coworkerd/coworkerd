@@ -3,6 +3,7 @@
 #include "execution-event.h"
 #include "http-relay.h"
 #include "request-lease.h"
+#include <capnp/compat/http-over-capnp.h>
 
 #include <memory>
 #include <cstdio>
@@ -38,6 +39,58 @@ void holdDurableHttpReleaseForTest(kj::Timer& timer, std::filesystem::path gate,
       .detach([](kj::Exception&&) {});
 }
 
+// Preserve the native response receiver through the HTTP policy and reporting
+// decorators. Only an explicitly upgrade-aware downstream may own the socket.
+class NativeExecutionResponse final: public capnp::HttpOverCapnpFactory::WebSocketReceiver {
+public:
+  NativeExecutionResponse(Response& downstream, bool requestedUpgrade,
+      const std::function<void()>* responseStarted = nullptr)
+      : downstream(downstream), receiver(requestedUpgrade ? socketReceiver(downstream) : nullptr),
+        responseStarted(responseStarted) {}
+
+  bool allowsUpgrade() const { return receiver != nullptr; }
+  kj::Own<kj::AsyncOutputStream> send(uint code, kj::StringPtr text, const kj::HttpHeaders& headers,
+      kj::Maybe<uint64_t> size) override {
+    KJ_REQUIRE(code >= 100 && code <= 599, "invalid execution response status");
+    start(code);
+    return downstream.send(code, text, headers, size);
+  }
+  kj::Own<kj::WebSocket> acceptWebSocket(const kj::HttpHeaders& headers) override {
+    KJ_REQUIRE(allowsUpgrade(), "execution response has no WebSocket owner");
+    start(101);
+    return receiver->acceptWebSocket(headers);
+  }
+  bool retainsWebSocket(const kj::HttpHeaders& headers) override {
+    return allowsUpgrade() && status == 0 && receiver->retainsWebSocket(headers);
+  }
+  void takeWebSocket(const kj::HttpHeaders& headers, kj::Own<kj::WebSocket> socket) override {
+    KJ_REQUIRE(allowsUpgrade(), "execution response has no WebSocket owner");
+    start(101);
+    receiver->takeWebSocket(headers, kj::mv(socket));
+  }
+
+  uint16_t status = 0;
+private:
+  static WebSocketReceiver* socketReceiver(Response& response) {
+    KJ_IF_SOME(wrapper, kj::dynamicDowncastIfAvailable<NativeExecutionResponse>(response)) {
+      return wrapper.allowsUpgrade() ? &wrapper : nullptr;
+    }
+    KJ_IF_SOME(relay, kj::dynamicDowncastIfAvailable<HttpRelayExchange>(response)) {
+      return relay.supportsWebSocket() ? &relay : nullptr;
+    }
+    KJ_IF_SOME(native, kj::dynamicDowncastIfAvailable<WebSocketReceiver>(response)) { return &native; }
+    return nullptr;
+  }
+  void start(uint16_t code) {
+    KJ_REQUIRE(status == 0, "execution sent another response");
+    if (responseStarted && *responseStarted) (*responseStarted)();
+    status = code;
+  }
+  Response& downstream;
+  WebSocketReceiver* receiver;
+  const std::function<void()>* responseStarted;
+};
+
 // Entirely local to the native transport owner. These publishers contain only
 // the reserved return channel; they must never capture CONTROL admission state.
 class ExecutionHttpService final: public kj::HttpService {
@@ -63,11 +116,13 @@ public:
     });
     bool answered = false;
     KJ_DEFER(if (!answered && sqlCanceled) sqlCanceled());
-    KJ_REQUIRE(!headers.isWebSocket(), "ordinary execution HTTP does not accept upgrades");
-    ReportedResponse reported(response, events);
+    const auto upgrade = headers.isWebSocket();
+    NativeExecutionResponse reported(response, method == kj::HttpMethod::GET && upgrade, &events.responseStarted);
+    KJ_REQUIRE(!upgrade || reported.allowsUpgrade(), "execution HTTP requires a native WebSocket owner");
     SqlBody sqlBody(body);
     auto request = inner->request(method, url, headers, sqlCanceled ? sqlBody : body, reported);
-    if (lease) request = kj::mv(request).exclusiveJoin(lease->whenClosed().then([]() -> kj::Promise<void> {
+    if (lease) request = kj::mv(request).exclusiveJoin(lease->whenClosed().then([&reported]() -> kj::Promise<void> {
+      if (reported.status == 101) return kj::NEVER_DONE;
       return KJ_EXCEPTION(DISCONNECTED, "caller lease ended during execution");
     }));
     // Do not convert arbitrary failures into a platform result here. The caller
@@ -88,25 +143,6 @@ private:
     kj::Maybe<uint64_t> tryGetLength() override { return inner.tryGetLength(); }
   private:
     kj::AsyncInputStream& inner;
-  };
-  class ReportedResponse final: public Response {
-  public:
-    ReportedResponse(Response& downstream, ExecutionHttpCallbacks& events)
-        : downstream(downstream), events(events) {}
-    kj::Own<kj::AsyncOutputStream> send(uint code, kj::StringPtr text,
-        const kj::HttpHeaders& headers, kj::Maybe<uint64_t> size) override {
-      KJ_REQUIRE(status == 0, "execution sent another response");
-      if (events.responseStarted) events.responseStarted();
-      status = code;
-      return downstream.send(code, text, headers, size);
-    }
-    kj::Own<kj::WebSocket> acceptWebSocket(const kj::HttpHeaders&) override {
-      KJ_FAIL_REQUIRE("ordinary execution HTTP cannot upgrade");
-    }
-    uint status = 0;
-  private:
-    Response& downstream;
-    ExecutionHttpCallbacks& events;
   };
   kj::Own<kj::HttpService> inner;
   ExecutionHttpCallbacks events;

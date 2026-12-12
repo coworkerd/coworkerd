@@ -46,7 +46,7 @@ else()
   endif()
 endif()
 foreach(patch IN ITEMS kj-http-abort.diff kj-peer-half-close.diff kj-tsan-refcount.diff kj-unix-listen-addresses.diff
-    capnp-rpc-result-lifetime.diff ${capnp_http_patches})
+    capnp-rpc-result-lifetime.diff kj-websocket-receive-allocation.diff ${capnp_http_patches})
   set(patch_file "${CMAKE_CURRENT_SOURCE_DIR}/patches/${patch}")
   execute_process(COMMAND "${GIT_EXECUTABLE}" apply --reverse --check "${patch_file}"
     WORKING_DIRECTORY "${capnproto_SOURCE_DIR}" RESULT_VARIABLE patch_check
@@ -186,6 +186,12 @@ add_executable(coworkerd-platform-definition-test EXCLUDE_FROM_ALL
   node/platform-definition-test.c++ node/platform-definition.c++ node/platform-fixture.c++)
 target_link_libraries(coworkerd-platform-definition-test PRIVATE common)
 add_test(NAME node-platform-definition COMMAND coworkerd-platform-definition-test)
+add_executable(coworkerd-websocket-transport-test EXCLUDE_FROM_ALL node/websocket-transport-test.c++)
+target_link_libraries(coworkerd-websocket-transport-test PRIVATE common)
+foreach(case writer peer-transfer handoff-read managed-handoff-read detach relay-duplex relay-close relay-handoff-terminal relay-handoff-pause relay-coalesced-observation relay-receive-budget relay-native-pipe-budget relay-failure relay-remote-limit)
+  add_test(NAME node-websocket-transport-${case} COMMAND coworkerd-websocket-transport-test ${case})
+  set_tests_properties(node-websocket-transport-${case} PROPERTIES TIMEOUT 10)
+endforeach()
 add_executable(coworkerd-http-relay-test EXCLUDE_FROM_ALL node/http-relay-test.c++)
 target_link_libraries(coworkerd-http-relay-test PRIVATE common)
 foreach(case known unknown duplex-cancel duplex-unknown-length early-response
@@ -288,6 +294,10 @@ set_tests_properties(node-durable-sql-grant PROPERTIES TIMEOUT 30)
 add_test(NAME node-durable-grant-owner COMMAND coworkerd-native-grant-test durable)
 set_tests_properties(node-durable-grant-owner PROPERTIES TIMEOUT 30)
 add_test(NAME node-binding-open-drain COMMAND coworkerd-native-grant-test binding-drain)
+add_test(NAME node-managed-websocket-input COMMAND coworkerd-native-grant-test socket-input)
+set_tests_properties(node-managed-websocket-input PROPERTIES TIMEOUT 30)
+add_test(NAME node-managed-websocket-grant COMMAND coworkerd-native-grant-test socket-frame)
+set_tests_properties(node-managed-websocket-grant PROPERTIES TIMEOUT 30)
 add_test(NAME node-binding-forward-memory-refusal COMMAND coworkerd-native-grant-test binding-memory)
 set_tests_properties(node-binding-open-drain PROPERTIES TIMEOUT 30)
 set_tests_properties(node-native-grant-owner PROPERTIES TIMEOUT 30)
@@ -350,6 +360,8 @@ add_test(NAME durable-parked-websocket COMMAND coworkerd-durable-channel-test pa
 add_test(NAME durable-websocket-handoff-progress COMMAND coworkerd-durable-channel-test websocket-handoff-progress)
 add_test(NAME durable-websocket-handoff-position COMMAND coworkerd-durable-channel-test websocket-handoff-position)
 add_test(NAME durable-websocket-frame-budget COMMAND coworkerd-durable-channel-test websocket-frame-budget)
+add_test(NAME durable-websocket-upload-metadata COMMAND coworkerd-durable-channel-test websocket-upload-metadata)
+add_test(NAME durable-websocket-delivery COMMAND coworkerd-durable-channel-test websocket-delivery)
 add_test(NAME durable-websocket-upload-budget COMMAND coworkerd-durable-channel-test websocket-upload-budget)
 add_test(NAME durable-threaded-alarms COMMAND coworkerd-durable-channel-test threaded-alarms)
 add_test(NAME durable-alarm-hooks COMMAND coworkerd-durable-channel-test alarm-hooks)
@@ -468,11 +480,14 @@ target_link_libraries(coworkerd-ingress-control-test PRIVATE common)
 add_test(NAME node-binding-upgrade-handoff COMMAND coworkerd-ingress-control-test upgrade)
 add_test(NAME node-binding-rpc-counts COMMAND coworkerd-ingress-control-test rpc-counts)
 add_test(NAME node-binding-memory-refusals COMMAND coworkerd-ingress-control-test binding-memory)
+add_test(NAME node-websocket-binding-refill COMMAND coworkerd-ingress-control-test websocket-binding-refill)
+set_tests_properties(node-websocket-binding-refill PROPERTIES TIMEOUT 10)
 set_tests_properties(node-binding-memory-refusals PROPERTIES TIMEOUT 30)
 set_tests_properties(node-binding-rpc-counts PROPERTIES TIMEOUT 30)
 add_test(NAME node-ingress-execution-control COMMAND coworkerd-ingress-control-test)
 add_test(NAME node-ingress-execution-http COMMAND coworkerd-ingress-control-test http)
-set_tests_properties(node-ingress-execution-http PROPERTIES TIMEOUT 30)
+add_test(NAME node-native-upgrade-response COMMAND coworkerd-ingress-control-test native-upgrade-response)
+set_tests_properties(node-ingress-execution-http node-native-upgrade-response PROPERTIES TIMEOUT 30)
 set_tests_properties(node-ingress-execution-control PROPERTIES TIMEOUT 30)
 add_test(NAME node-ingress-preparation COMMAND coworkerd-forwarding-loop-test prepare)
 add_test(NAME node-binding-preparation COMMAND coworkerd-forwarding-loop-test binding)
@@ -575,7 +590,7 @@ endif()
 add_custom_target(check
   COMMAND "${CMAKE_CTEST_COMMAND}" --output-on-failure --no-tests=error -C $<CONFIG> ${COWORKERD_TEST_REPORT_ARGS}
   DEPENDS coworkerd-egress-outbound-test coworkerd-activation-deletion-test coworkerd-deployment-limits-test coworkerd-durable-channel-test coworkerd-node-contract-test coworkerd-process-culprit-test coworkerd-log-cleaning-test coworkerd-config-test
-    coworkerd-http-relay-test coworkerd-object-store-test coworkerd-membership-test coworkerd-v8-sandbox-test coworkerd-platform-definition-test coworkerd-platform-test coworkerd-tenancy-test
+    coworkerd-websocket-transport-test coworkerd-http-relay-test coworkerd-object-store-test coworkerd-membership-test coworkerd-v8-sandbox-test coworkerd-platform-definition-test coworkerd-platform-test coworkerd-tenancy-test
     coworkerd coworkerd-apiserver coworkerd-forwarding-loop-test coworkerd-loop-mailbox-test coworkerd-ingress-control-test coworkerd-peer-sessions-test coworkerd-native-rpc-session-test coworkerd-binding-rpc-test coworkerd-native-grant-test coworkerd-durable-parent-control-test
   USES_TERMINAL)
 

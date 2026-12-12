@@ -1,7 +1,9 @@
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -29,44 +31,57 @@ constexpr std::optional<DurableSocketRefusal> durableSocketRefusal(
   return std::nullopt;
 }
 
-// Shared by all home deliveries on the node's event loop. Charge the received
-// payload and room for its copy in HTTP-over-Cap'n Proto.
+// One budget for all home deliveries on this node. A reservation owns the
+// charge through an upload or a transport handoff, including across loops.
 class DurableSocketFrameBudget {
+  struct State {
+    explicit State(uint64_t limit): limit(limit) {}
+    const uint64_t limit;
+    std::atomic<uint64_t> used{0}, refused{0};
+  };
+
 public:
   class Reservation {
   public:
-    Reservation(Reservation&& other) noexcept
-        : budget(std::exchange(other.budget, nullptr)), bytes(other.bytes) {}
-    ~Reservation() { if (budget) budget->used -= bytes; }
+    Reservation(Reservation&&) noexcept = default;
+    ~Reservation() {
+      if (state) state->used.fetch_sub(bytes, std::memory_order_relaxed);
+    }
 
   private:
     friend class DurableSocketFrameBudget;
-    Reservation(DurableSocketFrameBudget& budget, uint64_t bytes): budget(&budget), bytes(bytes) {}
+    Reservation(std::shared_ptr<State> state, uint64_t bytes): state(std::move(state)), bytes(bytes) {}
 
-    DurableSocketFrameBudget* budget;
+    std::shared_ptr<State> state;
     uint64_t bytes;
   };
 
-  explicit DurableSocketFrameBudget(uint64_t limit): limit(limit) {}
+  explicit DurableSocketFrameBudget(uint64_t limit): state(std::make_shared<State>(limit)) {}
+  DurableSocketFrameBudget(const DurableSocketFrameBudget&) = delete;
+  DurableSocketFrameBudget& operator=(const DurableSocketFrameBudget&) = delete;
 
   std::optional<Reservation> tryReserve(uint64_t payloadBytes) {
-    if (payloadBytes > (limit - used) / 2) {
-      ++refused;
-      return std::nullopt;
+    auto used = state->used.load(std::memory_order_relaxed);
+    for (;;) {
+      // Charge the received payload and room for its HTTP-over-Cap'n Proto
+      // copy. Check the available space before multiplication.
+      if (payloadBytes > (state->limit - used) / 2) {
+        state->refused.fetch_add(1, std::memory_order_relaxed);
+        return std::nullopt;
+      }
+      const auto bytes = payloadBytes * 2;
+      if (state->used.compare_exchange_weak(used, used + bytes, std::memory_order_relaxed)) {
+        return Reservation(state, bytes);
+      }
     }
-    const auto bytes = payloadBytes * 2;
-    used += bytes;
-    return Reservation(*this, bytes);
   }
 
-  uint64_t limitBytes() const { return limit; }
-  uint64_t usedBytes() const { return used; }
-  uint64_t refusals() const { return refused; }
+  uint64_t limitBytes() const { return state->limit; }
+  uint64_t usedBytes() const { return state->used.load(std::memory_order_relaxed); }
+  uint64_t refusals() const { return state->refused.load(std::memory_order_relaxed); }
 
 private:
-  const uint64_t limit;
-  uint64_t used = 0;
-  uint64_t refused = 0;
+  const std::shared_ptr<State> state;
 };
 
 // Each relay owns this state on the node's event loop. The transport continues
@@ -159,18 +174,28 @@ public:
   bool configure(Owner expected, const Home& from,
       std::optional<std::pair<std::string, std::string>> response) {
     if (!authorized(expected, from)) return false;
+    if (automaticResponse == response) return true;
+    if (automaticRevision == UINT64_MAX) return false;
+    ++automaticRevision;
     automaticResponse = std::move(response);
     return true;
   }
 
+  uint64_t responseRevision() const { return automaticRevision; }
+
   Frame receive(Owner expected, std::optional<std::string_view> text) {
+    return receiveMatched(expected, text && automaticResponse && *text == automaticResponse->first);
+  }
+
+  // Called on CONTROL after the input owner has matched the current rule.
+  Frame receiveMatched(Owner expected, bool matched) {
     using Action = Frame::Action;
     if (expected != owner || closed) return {Action::REFUSE, lastFrame, {}};
     // A relay awaits completion before reading again. Follow the same rule
     // when a caller gets here while the earlier frame is still in flight.
     if (pendingApplication || pendingAnswer) return {Action::BACKPRESSURE, lastFrame, {}};
     const auto position = ++lastFrame;
-    if (text && automaticResponse && *text == automaticResponse->first) {
+    if (matched && automaticResponse) {
       pendingAnswer = position;
       return {Action::ANSWER, position, automaticResponse->second};
     }
@@ -178,15 +203,24 @@ public:
     return {home ? Action::FORWARD : Action::WAKE, position, {}};
   }
 
-  bool answered(Owner expected, uint64_t position, uint64_t unixMs) {
+  bool answered(Owner expected, uint64_t position, std::optional<uint64_t> unixMs) {
     if (expected != owner || pendingAnswer != position || closed) return false;
-    snapshot.autoResponseTime = unixMs;
+    if (unixMs) snapshot.autoResponseTime = unixMs;
     pendingAnswer.reset();
     return true;
   }
 
+  // Claim once before admission. A retry of an unopened process stays inside
+  // that admission and cannot claim the same frame a second time.
+  bool beginDelivery(Owner expected, uint64_t position) {
+    if (!alive(expected) || pendingApplication != position || delivering) return false;
+    delivering = true;
+    return true;
+  }
+
   bool complete(Owner expected, uint64_t position) {
-    if (expected != owner || pendingApplication != position || closed) return false;
+    if (!alive(expected) || pendingApplication != position || !delivering) return false;
+    delivering = false;
     pendingApplication.reset();
     return true;
   }
@@ -194,6 +228,7 @@ public:
   void fence(Owner expected) {
     if (expected != owner) return;
     closed = true;
+    delivering = false;
     home.reset();
     pendingApplication.reset();
     pendingAnswer.reset();
@@ -204,8 +239,10 @@ private:
   std::optional<Home> home;
   Snapshot snapshot;
   std::optional<std::pair<std::string, std::string>> automaticResponse;
+  uint64_t automaticRevision = 0;
   uint64_t lastFrame = 0, lastApplicationFrame = 0;
   std::optional<uint64_t> pendingApplication, pendingAnswer;
+  bool delivering = false;
   bool closed = false;
   bool adopted = false;
 };

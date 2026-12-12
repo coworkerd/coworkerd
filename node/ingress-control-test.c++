@@ -1,3 +1,4 @@
+#include "invocation-leases.h"
 #include "ingress-execution-control.h"
 #include "binding-upgrade.h"
 #include "binding-rpc.h"
@@ -11,6 +12,7 @@
 
 namespace {
 using namespace coworkerd;
+constexpr auto ACCEPTING_HANDOFF_NONCE = "0123456789abcdef0123456789abcdef";
 using Rpc = v1::rpc::IngressExecutionControl;
 struct State {
   const std::thread::id owner = std::this_thread::get_id();
@@ -19,6 +21,7 @@ struct State {
   uint64_t wall = 0;
   bool holdFailure = false;
   unsigned upgrades = 0, upgradeFinishes = 0;
+  unsigned socketCommits = 0;
   std::shared_ptr<const ExecutionClientState> clientState;
   std::shared_ptr<BindingUpgradeControl> upgrade;
   std::shared_ptr<NativeExecutionByteBudget> chargedMemory;
@@ -65,6 +68,17 @@ public:
     return kj::Function<void()>([&state = state] { state.check(); ++state.completed; });
   }
   void withdrawUpgrade() override { state.check(); KJ_REQUIRE(state.upgrade != nullptr); state.upgrade->withdraw(); }
+  OpenedAcceptingWebSocket openWebSocket(kj::StringPtr, Rpc::AcceptingWebSocket::Client,
+      std::string_view handoffNonce) override {
+    state.check();
+    ++state.socketCommits;
+    return {"socket-invocation", handoffNonce == ACCEPTING_HANDOFF_NONCE};
+  }
+  std::string webSocketLimit() override {
+    state.check();
+    KJ_REQUIRE(state.socketCommits == 1);
+    return state.limitCode;
+  }
   kj::Promise<void> watchExit() override {
     state.check(); ++state.watched;
     auto signal = kj::newPromiseAndFulfiller<void>(); state.watchGate = kj::mv(signal.fulfiller);
@@ -312,6 +326,220 @@ public:
   unsigned count = 0;
   std::string detail;
 };
+
+void nativeUpgradeResponse(bool accept, const char* handoffNonce = ACCEPTING_HANDOFF_NONCE) {
+  class Commands final: public Rpc::AcceptingWebSocket::Server {
+  public:
+    kj::Promise<void> goAway(GoAwayContext) override { return kj::READY_NOW; }
+  };
+  class Backend final: public kj::HttpService {
+  public:
+    Backend(bool accept, const kj::HttpHeaderTable& headers): accept(accept), headers(headers) {}
+    kj::Promise<void> request(kj::HttpMethod, kj::StringPtr, const kj::HttpHeaders&,
+        kj::AsyncInputStream&, Response& response) override {
+      if (!accept) {
+        auto out = response.send(403, "Forbidden", kj::HttpHeaders(headers), uint64_t(4));
+        co_await out->write("deny"_kj.asBytes());
+        co_return;
+      }
+      auto socket = response.acceptWebSocket(kj::HttpHeaders(headers));
+      auto message = co_await socket->receive();
+      co_await socket->send(message.get<kj::String>().asPtr());
+      auto closing = co_await socket->receive();
+      auto& close = closing.get<kj::WebSocket::Close>();
+      co_await socket->close(close.code, close.reason);
+    }
+  private:
+    bool accept;
+    const kj::HttpHeaderTable& headers;
+  };
+  class ClientResponse final: public capnp::HttpOverCapnpFactory::WebSocketReceiver {
+  public:
+    explicit ClientResponse(HttpState& state): http(state) {}
+    kj::Own<kj::AsyncOutputStream> send(uint status, kj::StringPtr text, const kj::HttpHeaders& headers,
+        kj::Maybe<uint64_t> size) override { return http.send(status, text, headers, size); }
+    kj::Own<kj::WebSocket> acceptWebSocket(const kj::HttpHeaders&) override {
+      KJ_FAIL_REQUIRE("the prepared receiver must retain the native socket");
+    }
+    bool retainsWebSocket(const kj::HttpHeaders&) override { return true; }
+    void takeWebSocket(const kj::HttpHeaders&, kj::Own<kj::WebSocket> value) override {
+      KJ_REQUIRE(socket.get() == nullptr);
+      socket = kj::mv(value);
+    }
+    kj::Own<kj::WebSocket> socket;
+  private:
+    TestResponse http;
+  };
+  auto io = kj::setupAsyncIo(); auto& timer = io.provider->getTimer();
+  capnp::ByteStreamFactory bytes; kj::HttpHeaderTable::Builder builder;
+  capnp::HttpOverCapnpFactory factory(bytes, builder, capnp::HttpOverCapnpFactory::LEVEL_2);
+  auto headers = builder.build();
+  auto memory = std::make_shared<NativeExecutionByteBudget>(INGRESS_CONTROL_BYTES + IngressExecutionHttp::CLIENT_BYTES);
+  State state;
+  auto control = newIngressExecutionControl(kj::heap<Policy>(state, *headers), factory, memory);
+  KJ_REQUIRE(control.has_value());
+  capnp::TwoPartyServer server(kj::mv(*control));
+  auto pipe = io.provider->newTwoWayPipe(); server.accept(kj::mv(pipe.ends[0]));
+  capnp::TwoPartyClient client(*pipe.ends[1]);
+  TaskErrors errors; kj::TaskSet background(errors);
+  auto rpc = client.bootstrap().castAs<Rpc>();
+  auto owner = std::make_shared<IngressExecutionHttp>(kj::cp(rpc), factory, timer, background, memory);
+  HttpState http; ClientResponse response(http); kj::NullStream body;
+  OpenEvent opened{nullptr, kj::READY_NOW};
+  opened.httpEvents.responseStarted = [&] { ++http.nativeStarted; };
+  opened.httpEvents.requestFinished = [&] { ++http.nativeFinished; };
+  opened.httpEvents.outcome = [&](uint status, kj::StringPtr code) { state.report(status, code); };
+  auto lease = std::make_shared<RequestLease>(timer);
+  auto backend = factory.capnpToKj(factory.kjToCapnp(kj::heap<Backend>(accept, *headers)));
+  auto service = owner->wrapNative(kj::mv(backend), opened, lease);
+  kj::HttpHeaders requestHeaders(*headers);
+  requestHeaders.setPtr(kj::HttpHeaderId::UPGRADE, "websocket");
+  KJ_REQUIRE(requestHeaders.isWebSocket());
+  const auto bounded = [&](auto promise) { return timer.timeoutAfter(3 * kj::SECONDS, kj::mv(promise)); };
+  auto running = bounded(service->request(kj::HttpMethod::GET, "http://fixture/", requestHeaders, body, response))
+      .eagerlyEvaluate(nullptr);
+  if (accept) {
+    const auto deadline = timer.now() + 2 * kj::SECONDS;
+    while (response.socket.get() == nullptr && timer.now() < deadline) {
+      timer.afterDelay(kj::MILLISECONDS).wait(io.waitScope);
+    }
+    KJ_REQUIRE(response.socket.get() != nullptr && http.nativeStarted == 1 && http.nativeFinished == 0);
+    KJ_REQUIRE(kj::runCatchingExceptions([&] { bounded(rpc.webSocketLimitRequest().send()).wait(io.waitScope); }) != kj::none);
+    auto invalid = rpc.openWebSocketRequest();
+    invalid.setOwner(kj::heap<Commands>());
+    invalid.setHandoffNonce("0123456789abcdef0123456789abcdeg");
+    const auto malformed = kj::runCatchingExceptions([&] { bounded(invalid.send()).wait(io.waitScope); });
+    KJ_REQUIRE(malformed != kj::none && state.socketCommits == 0);
+    auto open = rpc.openWebSocketRequest();
+    open.setOwner(kj::heap<Commands>());
+    open.setHandoffNonce(handoffNonce);
+    const auto opened = bounded(open.send()).wait(io.waitScope);
+    KJ_REQUIRE(opened.getInvocationId() == "socket-invocation" &&
+        opened.getHandoffAllowed() == (std::string_view(handoffNonce) == ACCEPTING_HANDOFF_NONCE));
+    state.limitCode = "CPU_LIMIT_EXCEEDED";
+    auto limit = bounded(rpc.webSocketLimitRequest().send()).wait(io.waitScope);
+    KJ_REQUIRE(limit.getCode() == "CPU_LIMIT_EXCEEDED" && state.socketCommits == 1);
+    lease->close();
+    bounded(response.socket->send("echo"_kj)).wait(io.waitScope);
+    KJ_REQUIRE(bounded(response.socket->receive()).wait(io.waitScope).get<kj::String>() == "echo");
+    bounded(response.socket->close(1000, "done")).wait(io.waitScope);
+    auto ending = bounded(response.socket->receive()).wait(io.waitScope);
+    KJ_REQUIRE(ending.get<kj::WebSocket::Close>().code == 1000 && http.responses == 0);
+  }
+  running.wait(io.waitScope);
+  if (!accept) KJ_REQUIRE(response.socket.get() == nullptr && http.status == 403 && http.bytes == "deny");
+  KJ_REQUIRE(http.nativeStarted == 1 && http.nativeFinished == 1 && state.failures == 0 &&
+      state.outcome.has_value() && state.outcome->first == (accept ? 101 : 403));
+}
+
+void webSocketBindingRefill() {
+  constexpr auto invocation = "socket-call";
+  constexpr auto envelope = R"({"parentInvocationId":"socket-call"})";
+  class Gateway final: public v1::rpc::SelectedIngress::Server {
+  public:
+    Gateway(SelectedIngressMailbox& mailbox, kj::ForkedPromise<void>& gate, InvocationLeases& leases,
+        InvocationLeaseGeneration generation, WebSocketPolicyReports& reports)
+        : mailbox(mailbox), gate(gate), leases(leases), generation(generation), reports(reports) {}
+
+    kj::Promise<void> binding(BindingContext context) override {
+      auto selected = mailbox.take(context.getParams().getTicket());
+      ++queued;
+      co_await gate.addBranch();
+      KJ_REQUIRE(selected != nullptr && selected->bindingSocketObservation.has_value());
+      const auto& observation = *selected->bindingSocketObservation;
+      KJ_REQUIRE(observation.source.get() == &reports);
+      seen.push_back(observation.through.sequence);
+      auto* lease = leases.find("socket-call");
+      const auto accepted = leases.receiveSocketProgress("socket-call", generation, observation.through.sequence,
+          100 + observation.through.sequence, [&] { ++logEvents; });
+      using Progress = InvocationLeases::SocketMessage;
+      if (seen.size() <= 2) {
+        KJ_REQUIRE(accepted == Progress::RENEWED && lease->budget.debit(false) == BudgetDebit::charged);
+      } else {
+        KJ_REQUIRE(accepted == Progress::STALE && lease->budget.remaining == 0);
+      }
+    }
+
+    uint64_t queued = 0;
+    uint64_t logEvents = 0;
+    std::vector<uint64_t> seen;
+
+  private:
+    SelectedIngressMailbox& mailbox;
+    kj::ForkedPromise<void>& gate;
+    InvocationLeases& leases;
+    InvocationLeaseGeneration generation;
+    WebSocketPolicyReports& reports;
+  };
+
+  auto io = kj::setupAsyncIo();
+  auto& timer = io.provider->getTimer();
+  InvocationLeases leases;
+  auto generation = leases.add(invocation, InvocationLeaseState{"socket-tree", {1, 1}, 0, 100, nullptr, "ingress"});
+  leases.holdSocket(invocation, generation, 100, std::make_shared<RequestLease>(timer));
+  auto* lease = leases.find(invocation);
+  KJ_REQUIRE(lease->budget.debit(false) == BudgetDebit::charged && lease->budget.remaining == 0);
+
+  capnp::ByteStreamFactory bytes;
+  kj::HttpHeaderTable::Builder builder;
+  capnp::HttpOverCapnpFactory factory(bytes, builder, capnp::HttpOverCapnpFactory::LEVEL_2);
+  auto headers = builder.build();
+  TaskErrors errors;
+  kj::TaskSet background(errors);
+  auto memory = std::make_shared<NativeExecutionByteBudget>(1024 * 1024);
+  auto sockets = std::make_shared<InvocationSocketBudget>(128);
+  NativeExecutionOwner native(io.provider->getNetwork(), timer, background, 1, sockets, memory);
+  auto mailbox = std::make_shared<SelectedIngressMailbox>();
+  auto reports = WebSocketPolicyReports::reserve(memory);
+  KJ_REQUIRE(reports != nullptr);
+  AcceptingWebSocketReports socketReports;
+  socketReports.open(invocation, reports);
+  {
+    auto release = kj::newPromiseAndFulfiller<void>();
+    auto gate = release.promise.fork();
+    auto gateway = kj::heap<Gateway>(*mailbox, gate, leases, generation, *reports);
+    auto& observed = *gateway;
+    capnp::TwoPartyServer server(kj::mv(gateway));
+    auto pipe = io.provider->newTwoWayPipe();
+    server.accept(kj::mv(pipe.ends[0]));
+    capnp::TwoPartyClient client(*pipe.ends[1]);
+    auto bootstrap = newLoopBindingBootstrap(client.bootstrap().castAs<v1::rpc::SelectedIngress>(), mailbox,
+        memory, native, factory, timer, background, &socketReports);
+
+    auto enqueue = [&] {
+      auto request = bootstrap.startEventRequest();
+      request.setCfBlobJson(envelope);
+      return request.send();
+    };
+    auto waitForQueued = [&](uint64_t count) {
+      auto deadline = timer.now() + 2 * kj::SECONDS;
+      while (observed.queued < count && timer.now() < deadline) timer.afterDelay(kj::MILLISECONDS).wait(io.waitScope);
+      KJ_REQUIRE(observed.queued == count && observed.seen.empty() && lease->budget.remaining == 0);
+    };
+    KJ_REQUIRE(reports->publish({1, timer.now()}));
+    auto first = enqueue();
+    waitForQueued(1);
+    for (uint64_t sequence = 2; sequence <= 128; ++sequence) KJ_REQUIRE(reports->publish({sequence, timer.now()}));
+    auto second = enqueue();
+    waitForQueued(2);
+    auto duplicate = enqueue();
+    waitForQueued(3);
+
+    release.fulfiller->fulfill();
+    first.wait(io.waitScope);
+    second.wait(io.waitScope);
+    duplicate.wait(io.waitScope);
+    const std::vector<uint64_t> expected{1, 128, 128};
+    KJ_REQUIRE(observed.seen == expected && observed.logEvents == 2 && lease->socketMessageSequence == 128 &&
+        lease->budget.remaining == 0 && errors.count == 0);
+  }
+  // Destroy both ends of the RPC channel before checking the transport
+  // capability's last reference and its associated Binding reservation.
+  socketReports.close(invocation);
+  reports.reset();
+  KJ_REQUIRE(memory->snapshot() == NativeExecutionByteBudget::Totals{});
+}
+
 void bindingMemoryRefusals() {
   class Gateway final: public v1::rpc::SelectedIngress::Server {
   public:
@@ -688,6 +916,9 @@ int main(int argc, char** argv) {
     }
     return 0;
   }
+  if (argc > 1 && kj::StringPtr(argv[1]) == "websocket-binding-refill") {
+    webSocketBindingRefill(); return 0;
+  }
   if (argc > 1 && kj::StringPtr(argv[1]) == "binding-memory") {
     bindingMemoryRefusals(); fallbackPropsMemoryRefusals(); return 0;
   }
@@ -696,6 +927,12 @@ int main(int argc, char** argv) {
   }
   if (argc > 1 && kj::StringPtr(argv[1]) == "upgrade") {
     runUpgrade(0); runUpgrade(1); runUpgrade(2); return 0;
+  }
+  if (argc > 1 && kj::StringPtr(argv[1]) == "native-upgrade-response") {
+    nativeUpgradeResponse(true);
+    nativeUpgradeResponse(true, "ffffffffffffffffffffffffffffffff");
+    nativeUpgradeResponse(false);
+    return 0;
   }
   if (argc > 1) {
     for (unsigned mode = 0; mode < 8; ++mode) runHttp(mode);

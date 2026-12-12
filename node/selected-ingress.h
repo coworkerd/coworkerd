@@ -1,11 +1,13 @@
 #pragma once
 
 #include "ingress-routing.h"
+#include "managed-websocket-delivery.h"
 #include "invocation-rejection.h"
 #include "native-resource-plan.h"
 #include "execution-grant-handoff.h"
 #include "ingress-execution-control.h"
 #include "peer-execution.h"
+#include "websocket-policy-reports.h"
 
 #include <kj/compat/http.h>
 #include <capnp/message.h>
@@ -68,6 +70,11 @@ inline std::string ingressPath(const std::string& url) { return url.substr(0, ur
 // selected request's ingress credit covers this fixed-size mailbox.
 class IngressAttemptMailbox {
 public:
+  std::shared_ptr<ManagedSocketWriteSlot> socketOutput() {
+    std::lock_guard lock(mutex);
+    if (!output) output = std::make_shared<ManagedSocketWriteSlot>();
+    return output;
+  }
   uint64_t put(ExecutionGrantHandoff::Receiver receiver) {
     std::lock_guard lock(mutex);
     KJ_REQUIRE(!pending && next != UINT64_MAX, "overlapping ingress placement attempts");
@@ -95,6 +102,7 @@ private:
   std::mutex mutex;
   uint64_t next = 0;
   std::optional<ExecutionGrantHandoff::Receiver> pending;
+  std::shared_ptr<ManagedSocketWriteSlot> output;
 };
 
 // The credit is acquired before retaining a version and survives owner handoff.
@@ -112,8 +120,12 @@ struct SelectedIngressRequest {
   // Binding descriptors are owned metadata; native props stay on their loop.
   std::optional<std::string> binding;
   bool bindingRpc = false;
+  std::optional<WebSocketBindingObservation> bindingSocketObservation;
   bool bindingHasProps = false;
   std::shared_ptr<RemotePeerAttemptMailbox> peerAttempts = std::make_shared<RemotePeerAttemptMailbox>();
+  std::shared_ptr<WebSocketPolicyReports> socketReports;
+  std::optional<ManagedWebSocketDelivery> socketFrame;
+  bool isInternalCall() const { return binding.has_value() || socketFrame.has_value(); }
 };
 
 inline std::shared_ptr<const SelectedIngressRequest> selectIngressRequest(
@@ -160,9 +172,13 @@ inline std::shared_ptr<const SelectedIngressRequest> selectIngressRequest(
     metadata.headers.emplace_back(std::string(name.cStr(), name.size()),
         std::string(value.cStr(), value.size()));
   });
-  return std::make_shared<const SelectedIngressRequest>(SelectedIngressRequest{
+  auto request = std::make_shared<SelectedIngressRequest>(SelectedIngressRequest{
       std::move(host), std::move(path), std::move(selection), std::move(credit), std::move(metadata),
       std::move(grantReturn)});
+  if (request->grantReturn && method == kj::HttpMethod::GET && headers.isWebSocket()) {
+    request->socketReports = WebSocketPolicyReports::reserve(std::move(budget));
+  }
+  return request;
 }
 
 // A ticket is consumed at most once. The sender owns the record while waiting;
@@ -243,6 +259,37 @@ public:
   using FallbackProps = std::function<kj::Promise<Props>()>;
   virtual ~BindingPreparationOwner() noexcept(false) = default;
   virtual void observeRpcFailure(const std::string&) = 0;
+  // This capability owns a particular registry claim on CONTROL. It never
+  // looks up a replacement socket by name when a late reply arrives.
+  class SocketDelivery final: public v1::rpc::SelectedIngress::SocketDelivery::Server {
+  public:
+    explicit SocketDelivery(std::function<void(DurableSocketResult)> settle): settle(std::move(settle)) {}
+    ~SocketDelivery() noexcept(false) {
+      if (settle) settle({});
+    }
+    void complete(DurableSocketResult outcome) {
+      KJ_REQUIRE(static_cast<bool>(settle), "socket delivery already settled");
+      auto callback = std::exchange(settle, {});
+      callback(std::move(outcome));
+    }
+    kj::Promise<void> finish(FinishContext context) override {
+      auto params = context.getParams();
+      auto code = params.getTerminalCode();
+      complete(params.getDelivered() ? DurableSocketResult{true, {}} :
+          managedSocketRefusal(std::string_view(code.begin(), code.size())));
+      return kj::READY_NOW;
+    }
+  private:
+    std::function<void(DurableSocketResult)> settle;
+  };
+  struct SocketAdmission {
+    bool opened;
+    std::string terminalCode;
+    kj::Own<SocketDelivery> delivery;
+  };
+  virtual kj::Promise<SocketAdmission> prepareSocket(ManagedWebSocketDelivery, IngressAttemptOpener&) {
+    KJ_UNIMPLEMENTED("this owner does not prepare managed socket events");
+  }
   virtual kj::Promise<v1::rpc::EventDispatcher::Client> prepareBinding(
       std::shared_ptr<const SelectedIngressRequest>, IngressAttemptOpener&, FallbackProps) = 0;
 };

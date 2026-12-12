@@ -1,6 +1,7 @@
 #pragma once
 
 #include "config.h"
+#include "managed-websocket-delivery.h"
 #include "member-directory.h"
 #include "native-resource-plan.h"
 #include "peer-auth.h"
@@ -27,9 +28,27 @@
 namespace coworkerd {
 
 class NativeExecutionOwner;
+struct BindingFrameRoute {
+  v1::rpc::SelectedIngress::Client gateway;
+  std::shared_ptr<SelectedIngressMailbox> mailbox;
+  const kj::HttpHeaderTable& headers;
+  AcceptingWebSocketReports* acceptingReports = nullptr;
+};
+v1::rpc::ManagedSocketOutput::Client newBindingSocketOwner(std::shared_ptr<ManagedSocketWriteSlot> slot,
+    std::weak_ptr<ManagedSocketWriteOwner::Endpoint> endpoint, BindingFrameRoute route,
+    std::shared_ptr<NativeExecutionByteBudget> memory, NativeExecutionOwner& native,
+    capnp::HttpOverCapnpFactory& factory, kj::Timer& timer, kj::TaskSet& background);
+
 v1::rpc::ThreadedBootstrap::Client newLoopBindingBootstrap(v1::rpc::SelectedIngress::Client gateway,
     std::shared_ptr<SelectedIngressMailbox> mailbox, std::shared_ptr<NativeExecutionByteBudget> memory,
-    NativeExecutionOwner& native, capnp::HttpOverCapnpFactory& factory, kj::Timer& timer, kj::TaskSet& background);
+    NativeExecutionOwner& native, capnp::HttpOverCapnpFactory& factory, kj::Timer& timer, kj::TaskSet& background,
+    AcceptingWebSocketReports* socketReports = nullptr);
+
+kj::Promise<DurableSocketResult> openManagedWebSocketFrame(v1::rpc::SelectedIngress::Client gateway,
+    std::shared_ptr<SelectedIngressMailbox> mailbox, std::shared_ptr<NativeExecutionByteBudget> memory,
+    NativeExecutionOwner& native, capnp::HttpOverCapnpFactory& factory, const kj::HttpHeaderTable& headers,
+    kj::Timer& timer, kj::TaskSet& background, std::string id, ParkedWebSocket::Owner owner,
+    ManagedSocketInput::Frame input);
 
 std::unique_ptr<IngressAttemptOpener> newControlIngressAttemptOpener(
     v1::rpc::IngressExecutionTransport::Client transport,
@@ -96,7 +115,8 @@ public:
       std::shared_ptr<InvocationSocketBudget> sockets,
       std::shared_ptr<NativeExecutionByteBudget> memory, BindingPreparationOwner* bindingOwner = nullptr,
       std::vector<std::string> bindingAddresses = {},
-      std::optional<ForwardingPeerConfig> peerConfig = std::nullopt, bool traceOwnerForTest = false);
+      std::optional<ForwardingPeerConfig> peerConfig = std::nullopt, bool traceOwnerForTest = false,
+      std::shared_ptr<DurableSocketFrameBudget> socketFrames = nullptr);
   ~ForwardingLoops() noexcept(false);
   KJ_DISALLOW_COPY_AND_MOVE(ForwardingLoops);
 

@@ -65,6 +65,13 @@ public:
   bool dispatched = false;
   PreExecutionRefusal preExecutionRefusal = PreExecutionRefusal::NONE;
   void setWebSocketUpgraded(bool upgraded);
+  // Only after an irreversible handoff. The HTTP exchange can outlive
+  // the opening attempt. Native readers keep their own reference and
+  // its charge until they observe the return to ordinary lease rules.
+  void retireWebSocketBridge() {
+    setWebSocketUpgraded(false);
+    clientState.reset();
+  }
   std::function<void(PreExecutionRefusal, kj::StringPtr)> onNativeRefused;
   // The open ended before any of it was submitted to the process: a refusal here in the node, or a failure on the way.
   std::function<void()> onNeverSent;

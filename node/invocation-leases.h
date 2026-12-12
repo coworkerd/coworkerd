@@ -4,6 +4,7 @@
 #include "invocation-contract.h"
 #include "outbound-policy.h"
 #include "request-lease.h"
+#include "websocket-policy-reports.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -48,6 +49,7 @@ struct InvocationLeaseState {
   bool socketDraining = false;
   std::shared_ptr<const OutboundPolicyInvocation> outboundPolicy;
   std::optional<InvocationExecutionSource> executionSource;
+  uint64_t socketMessageSequence = 0;
 
   bool matchesExecution(const InvocationExecutionSource& source) const {
     return executionSource && *executionSource == source;
@@ -148,16 +150,34 @@ public:
   // The ordinary relay starts a log event only for the lease that owns the
   // message. Managed object sockets open a fresh object event for delivery.
   template <typename StartLogEvent>
-  SocketMessage receiveSocketMessage(const std::string& id, InvocationLeaseGeneration generation, double deadline,
-      StartLogEvent&& startLogEvent) {
+  SocketMessage receiveSocketMessage(const std::string& id, InvocationLeaseGeneration generation, uint64_t sequence,
+      double deadline, StartLogEvent&& startLogEvent) {
+    return applySocketProgress(id, generation, sequence, deadline, false, startLogEvent);
+  }
+
+  // With no intervening charge, a range of messages has the same refill
+  // effect as its last message. The sequence still counts every observation.
+  template <typename StartLogEvent>
+  SocketMessage receiveSocketProgress(const std::string& id, InvocationLeaseGeneration generation, uint64_t through,
+      double deadline, StartLogEvent&& startLogEvent) {
+    return applySocketProgress(id, generation, through, deadline, true, startLogEvent);
+  }
+
+private:
+  template <typename StartLogEvent>
+  SocketMessage applySocketProgress(const std::string& id, InvocationLeaseGeneration generation, uint64_t sequence,
+      double deadline, bool coalesced, StartLogEvent&& startLogEvent) {
     auto lease = current(id, generation);
     if (lease == leases.end()) return SocketMessage::STALE;
     auto& state = lease->second;
-    if (state.socketDraining || (state.requestLease && state.requestLease->isClosed())) return SocketMessage::STALE;
+    if (!state.held || state.requestLease->isClosed()) return SocketMessage::STALE;
+    if (sequence <= state.socketMessageSequence || (!coalesced && sequence - state.socketMessageSequence != 1)) {
+      return SocketMessage::STALE;
+    }
+    state.socketMessageSequence = sequence;
     state.budget.refill();
     auto result = SocketMessage::ACCEPTED;
     if (deadline > state.expiresAtMonotonicMs) {
-      if (!state.requestLease) queueExpiry(lease, deadline);
       if (state.presentedExpiresAtMonotonicMs == 0) state.presentedExpiresAtMonotonicMs = state.expiresAtMonotonicMs;
       state.expiresAtMonotonicMs = deadline;
       result = SocketMessage::RENEWED;
@@ -166,15 +186,26 @@ public:
     return result;
   }
 
-  void releaseSocket(const std::string& id, InvocationLeaseGeneration generation, double now,
-      bool abandoned = false) {
+public:
+  bool applyPublishedSocketEnd(const std::string& id, InvocationLeaseGeneration generation,
+      const WebSocketPolicyReports& reports, double now) {
+    auto* end = reports.publishedEnd();
+    if (!end) return false;
+    releaseSocket(id, generation, end->observedAt, now, end->abandoned);
+    return true;
+  }
+
+  void releaseSocket(const std::string& id, InvocationLeaseGeneration generation, kj::TimePoint observedAt,
+      double now, bool abandoned = false) {
     auto lease = current(id, generation);
     if (lease == leases.end() || !lease->second.held) return;
     auto& state = lease->second;
     state.held = false;
     state.socketDraining = true;
-    if (abandoned) state.requestLease->abandon();
-    else state.requestLease->beginDrain();
+    // A queued terminal report can consume some or all of the one drain
+    // interval before CONTROL sees it.
+    if (abandoned) state.requestLease->abandonAt(observedAt);
+    else state.requestLease->beginDrainAt(observedAt);
     if (!state.budgetHeld) {
       state.requestLease->close();
       leases.erase(lease);

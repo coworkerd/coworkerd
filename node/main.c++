@@ -2,6 +2,8 @@
 #include "invocation-contract.h"
 #include "invocation-leases.h"
 #include "websocket-handoff-progress.h"
+#include "websocket-transport.h"
+#include "ordinary-websocket-transport.h"
 #include "admission-credits.h"
 #include "admission-finish.h"
 #include "event-loop.h"
@@ -38,6 +40,8 @@
 #include "durable-shards.h"
 #include "durable-root-guard.h"
 #include "parked-websocket.h"
+#include "managed-websocket-delivery.h"
+#include "object-response.h"
 #include "platform-definition.h"
 #include "object-state.h"
 #include "deployment.h"
@@ -130,6 +134,9 @@ std::function<void(bool)> deferPreparedCpuUsage(const std::shared_ptr<ProcessCal
 namespace {
 
 // The configuration, the helpers and the cleaning both daemons share (common/).
+using coworkerd::CollectedResponse;
+using coworkerd::DurableSocketResult;
+using coworkerd::socketLimitCode;
 using coworkerd::ServerConfig;
 using coworkerd::SecretRedactions;
 using coworkerd::bearerRefusal;
@@ -461,10 +468,7 @@ struct DurableTarget {
     uint64_t frame;
     uint32_t facet;
     std::optional<uint64_t> autoResponseTime;
-    const char* kind = nullptr;
-    size_t bytes = 0;
-    uint16_t closeCode = 0;
-    bool wasClean = false;
+    coworkerd::ManagedWebSocketFrame metadata;
   };
   std::optional<SocketEvent> socket;
   std::optional<coworkerd::PlatformClassRef> platformClass;
@@ -475,34 +479,21 @@ struct DurableTarget {
 
 struct DurableSocketEvent {
   coworkerd::DurableLog::ObjectIdentity object;
-  std::string socketId;
-  uint64_t frame;
-  std::optional<coworkerd::DurableSocketFrameBudget::Reservation> credit;
-  kj::WebSocket::Message message;
-  std::optional<uint64_t> autoResponseTime;
-  bool wasClean = true;
-  bool transportError = false;
-  uint32_t facet = 0;
+  DurableTarget::SocketEvent socket;
 };
-struct DurableSocketResult {
-  bool delivered = false;
-  std::string terminalCode;
-};
-using DurableSocketDispatch = std::function<kj::Promise<DurableSocketResult>(DurableSocketEvent)>;
-bool socketLimitCode(std::string_view code) {
-  return code == "CPU_LIMIT_EXCEEDED" || code == "MEMORY_LIMIT_EXCEEDED" || code == "PROCESS_MEMORY_PRESSURE";
-}
-kj::Promise<void> waitForSocketTestGate(kj::Timer& timer, fs::path marker) {
-  std::error_code error;
-  while (fs::exists(marker, error)) co_await timer.afterDelay(20 * kj::MILLISECONDS);
-}
-constexpr const char* MANAGED_SOCKET_HEADER = "x-coworkerd-managed-socket";
-constexpr std::string_view SOCKET_HANDOFF_PREFIX = "handoff:";
-constexpr auto SOCKET_HANDOFF_OFFER_LIFETIME = 2 * kj::SECONDS;
+using DurableSocketDispatch = std::function<kj::Promise<DurableSocketResult>(
+    coworkerd::ManagedWebSocketDelivery, kj::Own<coworkerd::ManagedWebSocketUpload>)>;
+using coworkerd::waitForSocketTestGate;
+constexpr auto MANAGED_SOCKET_HEADER = coworkerd::MANAGED_WEBSOCKET_HEADER;
+constexpr auto SOCKET_HANDOFF_PREFIX = coworkerd::WEBSOCKET_HANDOFF_PREFIX;
+constexpr auto SOCKET_HANDOFF_OFFER_LIFETIME = coworkerd::WEBSOCKET_HANDOFF_OFFER_LIFETIME;
 
 struct SocketHandoffParent {
   std::string invocationId;
   InvocationLeaseGeneration generation;
+  bool matches(std::string_view invocation, InvocationLeaseGeneration leaseGeneration) const {
+    return invocationId == invocation && generation == leaseGeneration;
+  }
 };
 struct PeerSocketHandoffOffer {
   std::string nonce;
@@ -587,6 +578,7 @@ struct AdmissionSlot {
   std::optional<ObjectActivity> objectActivity;
   std::string durableDefinition;
   std::optional<SocketHandoffParent> socketHandoffParent;
+  kj::Own<coworkerd::ManagedSocketOutput> socketOutput;
   std::optional<PeerSocketHandoffOffer> peerSocketHandoff;
   std::function<void(uint status, const std::string& code)> outcome;
   // Only the platform runtime receives this receipt. A tenant response cannot
@@ -692,15 +684,24 @@ public:
     std::string direction, cause;
     uint64_t toWorker = 0, toClient = 0;
   };
-  WebSocketRegistry(uint32_t ingressLimit, bool limitedByDescriptors, uint64_t frameLimit)
-      : ingressLimit(ingressLimit), limitedByDescriptors(limitedByDescriptors), frames(frameLimit) {}
+  WebSocketRegistry(uint32_t ingressLimit, bool limitedByDescriptors, uint64_t frameLimit,
+      std::shared_ptr<coworkerd::NativeExecutionByteBudget> frameMemory)
+      : ingressLimit(ingressLimit), limitedByDescriptors(limitedByDescriptors), frames(std::make_shared<coworkerd::DurableSocketFrameBudget>(frameLimit)),
+        frameMemory(std::move(frameMemory)) {}
   uint32_t limit() const { return ingressLimit; }
   uint32_t inUse() const { return ingressInUse; }
   const char* fullReason() const {
     return limitedByDescriptors ? "node descriptors" : "the node's ingress WebSocket capacity is full";
   }
   void noteRefusal(const std::string& tenant) { ++refusedByTenant[tenant]; }
-  coworkerd::DurableSocketFrameBudget& frameBudget() { return frames; }
+  const std::shared_ptr<coworkerd::DurableSocketFrameBudget>& frameBudget() const { return frames; }
+  kj::Maybe<kj::WebSocket::Message> copyOutput(rpc::ThreadedSocketFrame::Reader frame) {
+    return coworkerd::copyManagedSocketOutput(frame, frameMemory);
+  }
+  void accountReceive(kj::WebSocket& socket) {
+    KJ_REQUIRE(socket.setReceiveAllocator(coworkerd::webSocketReceiveAllocator(frameMemory)),
+        "WebSocket endpoint lacks a budgeted decoder");
+  }
   // Reserve before dispatch so that upgrades in progress and open connections both count.
   bool reserve(const std::string& tenant) {
     if (ingressInUse >= ingressLimit) {
@@ -787,7 +788,7 @@ public:
     return found == managed.end() ? nullptr : found->second;
   }
   std::string offerHandoff(const SocketHandoffParent& parent, std::shared_ptr<PeerSocketHandoffAttempt> peer = {}) {
-    std::array<unsigned char, 16> random;
+    std::array<unsigned char, coworkerd::WEBSOCKET_HANDOFF_NONCE_SIZE / 2> random;
     if (RAND_bytes(random.data(), random.size()) != 1) return {};
     static constexpr char HEX[] = "0123456789abcdef";
     std::string nonce;
@@ -831,12 +832,17 @@ public:
     }
     recordHandoffProofs(offer);
   }
+  bool canPrepareOrdinaryHandoff(
+      std::string_view nonce, const std::string& invocation, InvocationLeaseGeneration generation) {
+    if (nonce.empty()) return false;
+    auto offer = currentHandoff(nonce);
+    return offer != handoffOffers.end() && !offer->second.ordinary && offer->second.parent.matches(invocation, generation);
+  }
   HandoffProof proveOrdinaryHandoff(
       std::string_view nonce, const std::string& invocation, InvocationLeaseGeneration generation) {
     auto offer = currentHandoff(nonce);
     if (offer == handoffOffers.end()) return {};
-    const auto& parent = offer->second.parent;
-    if (parent.invocationId != invocation || parent.generation != generation) {
+    if (!offer->second.parent.matches(invocation, generation)) {
       ++handoffOutcomes["ordinary-attempt-mismatch"];
       return {};
     }
@@ -966,9 +972,9 @@ public:
         ",\"handoffProofs\":" + counts(handoffOutcomes) +
         ",\"handoffDispositions\":" + counts(handoffDispositions) +
         ",\"socketWakes\":" + std::to_string(socketWakes) +
-        ",\"homeFrames\":{\"limitBytes\":" + std::to_string(frames.limitBytes()) +
-        ",\"reservedBytes\":" + std::to_string(frames.usedBytes()) +
-        ",\"refused\":" + std::to_string(frames.refusals()) + "}}";
+        ",\"homeFrames\":{\"limitBytes\":" + std::to_string(frames->limitBytes()) +
+        ",\"reservedBytes\":" + std::to_string(frames->usedBytes()) +
+        ",\"refused\":" + std::to_string(frames->refusals()) + "}}";
   }
 
 private:
@@ -1020,7 +1026,8 @@ private:
   struct Totals { std::map<std::string, uint64_t> codes, causes; uint64_t toWorker = 0, toClient = 0; };
   const uint32_t ingressLimit;
   const bool limitedByDescriptors;
-  coworkerd::DurableSocketFrameBudget frames;
+  const std::shared_ptr<coworkerd::DurableSocketFrameBudget> frames;
+  const std::shared_ptr<coworkerd::NativeExecutionByteBudget> frameMemory;
   uint32_t ingressInUse = 0;
   std::set<Relay*> relays;
   std::map<std::string, Relay*, std::less<>> managed;
@@ -1180,6 +1187,13 @@ public:
           monotonicTimeMs(), rootBudget);
       if (result.result == coworkerd::EgressDebit::exhausted) ++budgetRejections;
       return result;
+    }
+    const auto* current = leases.find(invocation.invocationId);
+    if (current && current->held && current->matchesExecution(invocation.execution)) {
+      if (auto found = socketReports.find(invocation.invocationId); found != socketReports.end()) {
+        const auto& report = found->second;
+        receiveSocketMessage(invocation.invocationId, report.generation, report.source->publishedFrame(), true);
+      }
     }
     const auto result = coworkerd::debitEgressEvent(invocation, leases.find(invocation.invocationId),
         attached, tenants && tenants->outboundUnavailable(tenant), monotonicTimeMs());
@@ -1776,19 +1790,64 @@ public:
     leases.holdSocket(invocationId, generation, monotonicTimeMs() + static_cast<double>(leaseConfig.ttlMs),
         std::make_shared<coworkerd::RequestLease>(timer));
   }
-  void receiveSocketMessage(const std::string& invocationId, InvocationLeaseGeneration generation) {
-    const auto deadline = monotonicTimeMs() + static_cast<double>(leaseConfig.ttlMs);
-    if (leases.receiveSocketMessage(invocationId, generation, deadline, [&] { nextLogEvent(invocationId); }) ==
-        coworkerd::InvocationLeases::SocketMessage::RENEWED)
-      ++renewedLeases;
+  void receiveSocketMessage(const std::string& invocationId, InvocationLeaseGeneration generation,
+      coworkerd::WebSocketFrameObservation frame, bool coalesced = false) {
+    if (coalesced && applyPublishedSocketEnd(invocationId)) return;
+    const auto delay = kj::max(timer.now() - frame.observedAt, 0 * kj::NANOSECONDS);
+    const auto deadline = monotonicTimeMs() - (delay / kj::NANOSECONDS) / 1'000'000.0 + leaseConfig.ttlMs;
+    auto startLogEvent = [&] {
+      if (coalesced) advanceSocketLogEvent(invocationId, generation, frame.sequence);
+      else nextLogEvent(invocationId);
+    };
+    const auto result = coalesced
+        ? leases.receiveSocketProgress(invocationId, generation, frame.sequence, deadline, startLogEvent)
+        : leases.receiveSocketMessage(invocationId, generation, frame.sequence, deadline, startLogEvent);
+    if (result == coworkerd::InvocationLeases::SocketMessage::RENEWED) ++renewedLeases;
   }
   // A connection ends like HTTP: registered work has one bounded drain.
-  void releaseLease(const std::string& invocationId, InvocationLeaseGeneration generation, bool abandoned) {
-    leases.releaseSocket(invocationId, generation, monotonicTimeMs(), abandoned);
+  void releaseLease(const std::string& invocationId, InvocationLeaseGeneration generation,
+      kj::TimePoint observedAt, bool abandoned) {
+    leases.releaseSocket(invocationId, generation, observedAt, monotonicTimeMs(), abandoned);
   }
   bool holdsSocketLease(const std::string& invocationId, InvocationLeaseGeneration generation) {
     const auto* lease = leases.find(invocationId);
     return lease != nullptr && lease->generation == generation && lease->held;
+  }
+  void registerSocketReports(const std::string& id,
+      const coworkerd::WebSocketPolicyReports& source, InvocationLeaseGeneration generation) {
+    KJ_REQUIRE(socketReports.emplace(id, SocketReportSource{&source, generation}).second,
+        "duplicate accepting WebSocket reports");
+  }
+  void unregisterSocketReports(const std::string& id) { socketReports.erase(id); }
+  bool applyPublishedSocketEnd(const std::string& id) {
+    auto found = socketReports.find(id);
+    if (found == socketReports.end()) return false;
+    return leases.applyPublishedSocketEnd(id, found->second.generation,
+        *found->second.source, monotonicTimeMs());
+  }
+  void applySocketBindingObservation(const std::string& id, const coworkerd::WebSocketBindingObservation& observation) {
+    auto found = socketReports.find(id);
+    if (found != socketReports.end() && found->second.source == observation.source.get()) {
+      receiveSocketMessage(id, found->second.generation, observation.through, true);
+    }
+  }
+
+  void observeSocketLogEvents(const std::string& id) {
+    auto found = socketReports.find(id);
+    if (found == socketReports.end()) return;
+    const auto& report = found->second;
+    const auto* lease = leases.find(id);
+    if (lease == nullptr || lease->generation != report.generation || !lease->held || lease->requestLease->isClosed()) return;
+    // Source HTTP uses a different connection from Binding and progress RPCs.
+    // Advance only the log cursor here. The next Binding must still see the
+    // budget refill at the point where it was queued by the accepting loop.
+    advanceSocketLogEvent(id, report.generation, report.source->publishedThrough());
+  }
+  void advanceSocketLogEvent(const std::string& id, InvocationLeaseGeneration generation, uint64_t through) {
+    auto found = socketReports.find(id);
+    if (found == socketReports.end() || generation != found->second.generation || through <= found->second.logThrough) return;
+    found->second.logThrough = through;
+    nextLogEvent(id);
   }
 
   // ---- A Worker's log lines: 256 KB an event ----
@@ -2686,6 +2745,18 @@ public:
     return grant;
   }
 
+  // A managed frame is a new object event with its own admission. While the
+  // relay lives here, consume the same owned grant on the local transport.
+  OpenEvent openManagedSocketEvent(RootPreparation preparation, std::shared_ptr<AdmissionSlot> slot) {
+    KJ_REQUIRE(slot->durable && !slot->requestLease && !slot->threadedSql);
+    auto grant = releaseBindingExecution(preparation);
+    KJ_REQUIRE(grant.has_value(), "managed socket event requires a native object grant");
+    auto opened = runtime.openClaimedExecution(slot->process, std::move(*grant), {}, nullptr);
+    opened.dispatcher = trackAdmission(kj::mv(opened.dispatcher), std::move(slot), factory, headers,
+        localDispatchers, std::exchange(opened.httpEvents, {}));
+    return opened;
+  }
+
   void takeBindingHttpOwnership(const std::shared_ptr<AdmissionSlot>& slot) {
     auto state = slot->process->executionClientState();
     KJ_REQUIRE(state != nullptr && state->controlOwnsHttp(), "Binding HTTP was not handed off");
@@ -3014,6 +3085,7 @@ public:
     // Coworkerd Servers are assumed to share one trust domain. The trusted runtime
     // descriptor and RemoteInvocation fields are accepted directly. Crossing a
     // trust-domain boundary requires a new authentication and authorization design.
+    applyPublishedSocketEnd(parentInvocationId);
     auto* parent = leases.find(parentInvocationId);
     if (!coworkerd::validBindingParent(parent, treeId, presentedExpiresAtMonotonicMs, nowMonotonicMs)) {
       if (parent && !parent->live(nowMonotonicMs) &&
@@ -4387,7 +4459,7 @@ private:
                 << "\",\"invocationId\":\"" << jsonEscape(invocationId) << "\",\"generation\":\"" << process.generation
                 << "\",\"dataEpoch\":\"" << durable->dataEpoch << "\",\"shardEpoch\":\"" << durable->shardEpoch
                 << "\",\"openId\":\"1\",\"uniqueKey\":\"" << storage.uniqueKey << "\",\"storageId\":\"" << storage.storageId
-                << "\",\"queuedBytes\":\"" << encoded.size() + (durable->socket ? durable->socket->bytes : 0)
+                << "\",\"queuedBytes\":\"" << encoded.size() + (durable->socket ? durable->socket->metadata.bytes : 0)
                 << "\",\"expiresMonotonicNs\":\""
                 << uint64_t(expiresAtMonotonicMs * 1000000) << "\"}}";
           encoded.pop_back();
@@ -4410,13 +4482,13 @@ private:
             encoded += ",\"durableSocket\":{\"id\":\"" + jsonEscape(socket->id) +
                 "\",\"frame\":\"" + std::to_string(socket->frame) +
                 "\",\"facet\":\"" + std::to_string(socket->facet) +
-                "\",\"kind\":\"" + socket->kind + "\",\"bytes\":\"" + std::to_string(socket->bytes) + "\"";
+                "\",\"kind\":\"" + socket->metadata.kindName() + "\",\"bytes\":\"" + std::to_string(socket->metadata.bytes) + "\"";
             if (socket->autoResponseTime) {
               encoded += ",\"autoResponseUnixMs\":\"" + std::to_string(*socket->autoResponseTime) + "\"";
             }
-            if (std::string_view(socket->kind) == "close") {
-              encoded += ",\"code\":\"" + std::to_string(socket->closeCode) +
-                  "\",\"wasClean\":" + (socket->wasClean ? "true" : "false");
+            if (socket->metadata.kind == coworkerd::ManagedWebSocketFrame::Kind::CLOSE) {
+              encoded += ",\"code\":\"" + std::to_string(socket->metadata.closeCode) +
+                  "\",\"wasClean\":" + (socket->metadata.wasClean ? "true" : "false");
             }
             encoded += '}';
           }
@@ -4499,13 +4571,19 @@ private:
   std::shared_ptr<int> executionLifetime = std::make_shared<int>(0);
   std::deque<std::shared_ptr<DebitRecord>> debits;
   coworkerd::InvocationLeases leases;
+  struct SocketReportSource {
+    const coworkerd::WebSocketPolicyReports* source;
+    InvocationLeaseGeneration generation;
+    uint64_t logThrough = 0;
+  };
+  std::map<std::string, SocketReportSource> socketReports;
   coworkerd::ExecutionBudgetReturns executionBudgetReturns{runtime.invocationMemoryBudget()};
   std::map<std::string, uint64_t> nextArrivalOrder;
   LeaseConfig leaseConfig;
   ServerConfig serverConfig;
   WebSocketRegistry webSocketRegistry{serverConfig.webSocketAdmissionLimit,
       serverConfig.webSocketsPerNode == 0 || serverConfig.webSocketDescriptorLimit < serverConfig.webSocketsPerNode,
-      serverConfig.durableSocketFrameBytesPerNode};
+      serverConfig.durableSocketFrameBytesPerNode, runtime.invocationMemoryBudget()};
   capnp::CapabilityServerSet<rpc::EventDispatcher> localDispatchers;
   DurableSocketDispatch durableSocketDispatch;
   // What the forked log writers hide on this node, and which calls with secrets it starts
@@ -4913,7 +4991,7 @@ public:
     capnp::MallocMessageBuilder message;
     std::map<uint32_t, rpc::ThreadedSocketFacet::Reader> byId;
   };
-  static constexpr size_t MAX_MESSAGE_BYTES = 32u << 20;
+  static constexpr size_t MAX_MESSAGE_BYTES = coworkerd::WebSocketReadSlot::MAX_MESSAGE_BYTES;
   static constexpr uint32_t CLOSE_GRACE_MS = 2000;
   // The close capnp's HTTP-over-capnp sends on a WebSocket whose request failed with OVERLOADED: workerd ends a request
   // that way when a limit ended it.
@@ -4930,105 +5008,49 @@ public:
   };
   struct ManagedInput {
     void abort() {
-      if ((local && local->committed) || peerHttpReleased) return;
-      aborted = true;
-      read.cancel(KJ_EXCEPTION(DISCONNECTED, "the ingress request was canceled"));
+      if (!peerHttpReleased) reader.abortOriginal();
     }
     struct LocalHandoff {
       kj::Own<kj::PromiseFulfiller<void>> retiredFulfiller, closedFulfiller;
       kj::Own<kj::PromiseFulfiller<void>> bindingCanRetire;
       kj::ForkedPromise<void> retired = fulfilledBy(retiredFulfiller);
       kj::ForkedPromise<void> closed = fulfilledBy(closedFulfiller);
-      bool committed = false, forwarded = false;
+      bool forwarded = false;
     };
-    bool aborted = false;
     bool peerHttpReleased = false;
-    kj::Canceler read;
-    WebSocketRelay* committedRelay = nullptr;
+    coworkerd::ManagedWebSocketReader reader;
+    kj::Maybe<rpc::ManagedSocketOutput::Client> binding;
+    kj::Canceler bindingPump;
+    // Only held during the irreversible RPC. Sends arriving while the owner
+    // changes must wait for the decision before selecting a writer.
+    struct Switch {
+      explicit Switch(kj::PromiseFulfillerPair<void> gate)
+          : resume(kj::mv(gate.fulfiller)), ready(gate.promise.fork()) {}
+      kj::Own<kj::PromiseFulfiller<void>> resume;
+      kj::ForkedPromise<void> ready;
+      ~Switch() noexcept(false) { resume->fulfill(); }
+    };
+    std::optional<Switch> switching;
+    // CONTROL-only. Invalidate before canceling any pending read in the destructor.
+    WebSocketRelay* relay = nullptr;
     std::unique_ptr<LocalHandoff> local;
     std::optional<kj::PromiseFulfillerPair<void>> peerHttp;
     std::string handoffOffer;
     // Destroying this end aborts both directions. Keep it through native response settlement.
     kj::Own<kj::WebSocket> attachmentPipe;
   };
-  // HTTP server upgrades borrow the request's stream. Drop that stream before
-  // the request unwinds, while the registry still delivers the terminal event.
-  class DetachableWebSocket final: public kj::WebSocket {
-  public:
-    explicit DetachableWebSocket(kj::Own<kj::WebSocket> socket): socket(kj::mv(socket)) {}
-    void detach() {
-      transport.cancel(disconnected());
-      socket = nullptr;
-    }
-    kj::Promise<void> send(kj::ArrayPtr<const kj::byte> bytes) override {
-      if (socket.get() == nullptr) return disconnected();
-      return transport.wrap(socket->send(bytes));
-    }
-    kj::Promise<void> send(kj::ArrayPtr<const char> text) override {
-      if (socket.get() == nullptr) return disconnected();
-      return transport.wrap(socket->send(text));
-    }
-    kj::Promise<void> close(uint16_t code, kj::StringPtr reason) override {
-      if (socket.get() == nullptr) return disconnected();
-      return transport.wrap(socket->close(code, reason));
-    }
-    kj::Promise<Message> receive(size_t maxBytes) override {
-      if (socket.get() == nullptr) return disconnected();
-      return transport.wrap(socket->receive(maxBytes));
-    }
-    void disconnect() override { if (socket.get() != nullptr) socket->disconnect(); }
-    void abort() override { if (socket.get() != nullptr) socket->abort(); }
-    kj::Promise<void> whenAborted() override {
-      if (socket.get() == nullptr) return kj::READY_NOW;
-      return transport.wrap(socket->whenAborted());
-    }
-    uint64_t sentByteCount() override { return socket.get() == nullptr ? 0 : socket->sentByteCount(); }
-    uint64_t receivedByteCount() override { return socket.get() == nullptr ? 0 : socket->receivedByteCount(); }
-    kj::Maybe<kj::String> getPreferredExtensions(ExtensionsContext context) override {
-      return socket.get() == nullptr ? kj::Maybe<kj::String>(kj::none) : socket->getPreferredExtensions(context);
-    }
-
-  private:
-    static kj::Exception disconnected() { return KJ_EXCEPTION(DISCONNECTED, "the upgraded WebSocket request ended"); }
-    kj::Own<kj::WebSocket> socket;
-    kj::Canceler transport;
-  };
-  // Keep the socket's next receive alive when its original consumer pauses.
-  // The new consumer takes the same complete frame, including a pending close.
-  struct HandoffRead {
-    kj::Promise<void> wait(kj::WebSocket& socket) {
-      if (reading == kj::none) {
-        reading = socket.receive(MAX_MESSAGE_BYTES).then(
-            [this](kj::WebSocket::Message value) { message = kj::mv(value); },
-            [this](kj::Exception&& error) { failure = kj::mv(error); }).fork();
-      }
-      return KJ_ASSERT_NONNULL(reading).addBranch();
-    }
-    kj::WebSocket::Message take() {
-      reading = kj::none;
-      KJ_IF_SOME(error, failure) {
-        auto rejected = kj::mv(error);
-        failure = kj::none;
-        kj::throwRecoverableException(kj::mv(rejected));
-      }
-      auto value = kj::mv(KJ_ASSERT_NONNULL(message));
-      message = kj::none;
-      return value;
-    }
-  private:
-    kj::Maybe<kj::WebSocket::Message> message;
-    kj::Maybe<kj::Exception> failure;
-    kj::Maybe<kj::ForkedPromise<void>> reading;
-  };
+  using DetachableWebSocket = coworkerd::DetachableWebSocket;
+  using HandoffRead = coworkerd::WebSocketReadSlot;
   struct OriginalLegs {
     kj::Own<kj::WebSocket> client, worker;
     std::unique_ptr<HandoffRead> pendingClientRead, pendingWorkerRead;
   };
   struct Hooks {
-    std::function<void()> message;           // each message toward the Worker
+    std::function<void(coworkerd::WebSocketFrameObservation)> message; // each message toward the Worker
     std::function<std::string()> limitCode;  // the code a limit ended the request with, "" when none did
     std::function<void(bool)> ended;         // true when the client transport was lost without a close frame
     bool propagateAbruptClose = false;
+    bool clientReceiveBudgeted = false;
   };
   WebSocketRelay(WebSocketRegistry& registry, kj::Timer& timer, WebSocketRegistry::Role role, Identity identity,
       kj::Own<kj::WebSocket> outerSocket, kj::Own<kj::WebSocket> innerSocket, Hooks hooks, bool tracked = true)
@@ -5040,13 +5062,18 @@ public:
   }
   ~WebSocketRelay() noexcept(false) {
     notifyHandoffProgress();
-    if (managedInput) managedInput->committedRelay = nullptr;
+    if (managedInput) {
+      // The HTTP request can retain ManagedInput past the socket lifetime.
+      managedInput->relay = nullptr;
+      managedInput->reader.stop();
+    }
     managedCommands.cancel("the node closed the socket");
     if (managedInput && !managedInput->handoffOffer.empty()) {
       registry.expireHandoff(managedInput->handoffOffer);
     }
     objectHold = nullptr;
     if (!started) return;
+    syncOrdinaryTransport();
     // Ended from outside before its own end: the request it runs in was canceled -- at the executing node, because the
     // ingress side went away (its peer session broke).
     if (!runEnded && cause.empty()) {
@@ -5062,7 +5089,7 @@ public:
       }
     }
     if (hooks.ended) hooks.ended(!outerClosed && (outerBroken || cause == "ingress-lost"));
-    if (managedInput && managedInput->local && managedInput->local->committed) {
+    if (managedInput && managedInput->local && managedInput->reader.committed()) {
       managedInput->local->closedFulfiller->fulfill();
     }
   }
@@ -5079,9 +5106,59 @@ public:
   std::string_view managedId() const override {
     return managed ? std::string_view(identity.invocationId) : std::string_view();
   }
+  std::optional<DurableSocketEvent> beginDelivery(const coworkerd::ManagedWebSocketDelivery& frame) {
+    if (!managed || frame.id != identity.invocationId || !managed->beginDelivery(frame.owner, frame.position))
+      return std::nullopt;
+    return DurableSocketEvent{durableObject, {identity.invocationId, frame.position, managedFacet,
+        managed->autoResponseTime(), frame.metadata}};
+  }
+  // Issued only for this transport. A delayed request cannot select a
+  // similarly named socket after the managed relay has been retired.
+  kj::Own<coworkerd::ManagedSocketInputPolicy> inputPolicy(bool originalBinding = false) {
+    KJ_REQUIRE(managed.has_value() && managedInput != nullptr);
+    std::weak_ptr<ManagedInput> input = managedInput;
+    return kj::heap<coworkerd::ManagedSocketInputPolicy>(managedOwner,
+        [input, originalBinding]() -> ManagedSocket* {
+          auto state = input.lock();
+          if (!state || !state->relay || (originalBinding && state->reader.committed())) return nullptr;
+          return &*state->relay->managed;
+        },
+        [] { return wallTimeMsForTest(); },
+        [input](bool written) {
+          if (auto state = input.lock(); state && state->relay) {
+            // Publish the count before waking anyone waiting for matching
+            // handoff positions. A failed write cannot complete a handoff.
+            auto& relay = *state->relay;
+            if (written) ++relay.toClient;
+            else relay.handoffProgress.fence();
+            relay.notifyHandoffProgress();
+          }
+        });
+  }
+
+  using SocketDelivery = coworkerd::BindingPreparationOwner::SocketDelivery;
+  kj::Own<SocketDelivery> holdDelivery(const coworkerd::ManagedWebSocketDelivery& frame) {
+    if (frame.wake) registry.recordSocketWake();
+    if (frame.refusal) {
+      syntheticClose = SyntheticClose::DELIVERING;
+      nodeClose(frame.refusal->code, frame.refusal->reason, frame.refusal->cause);
+    }
+    if (frame.metadata.kind == coworkerd::ManagedWebSocketFrame::Kind::TEXT ||
+        frame.metadata.kind == coworkerd::ManagedWebSocketFrame::Kind::BINARY) ++toWorker;
+    return kj::heap<SocketDelivery>([input = std::weak_ptr<ManagedInput>(managedInput),
+        owner = frame.owner, position = frame.position](DurableSocketResult result) {
+      auto state = input.lock();
+      if (!state || !state->relay) return;
+      auto& relay = *state->relay;
+      if (!relay.managed->complete(owner, position)) return;
+      if (relay.syntheticClose == SyntheticClose::DELIVERING) relay.syntheticClose = SyntheticClose::SETTLED;
+      if (!result.delivered) relay.refuseDelivery(result);
+      relay.notifyHandoffProgress();
+    });
+  }
   const char* managedRoute() const override {
     if (managedInput && managedInput->peerHttpReleased) return "peer-transport";
-    if (!managedInput || !managedInput->local || !managedInput->local->committed) return "managed";
+    if (!managedInput || !managedInput->reader.committed()) return "managed";
     return managedInput->local->forwarded ? "forwarded-handoff" : "local-handoff";
   }
   std::string_view peerNode() const override { return identity.peerNodeId; }
@@ -5104,11 +5181,17 @@ public:
     dispatchManaged = std::move(dispatch);
     managedDefinition = std::move(definition);
     managedFacet = facet;
+    registry.accountReceive(*outer);
     innerBroken = true;
     innerWriter.reset();
     managedInput = std::make_shared<ManagedInput>();
+    managedInput->relay = this;
     managedInput->attachmentPipe = kj::mv(inner);
     return managedInput;
+  }
+  void setManagedOutput(kj::Own<coworkerd::WebSocketWriter::Output> output) {
+    KJ_REQUIRE(managedInput != nullptr && !started);
+    outerWriter.setOutput(kj::mv(output));
   }
   void watchHandoffOffer(std::string offer) {
     if (offer.empty()) return;
@@ -5124,7 +5207,7 @@ public:
     peerHandoffOffer = std::move(offer);
   }
   bool releasePeerHandoffHttp(uint64_t nodeEpoch, uint64_t generation) {
-    if (!managedInput->peerHttp || closing || managedInput->aborted || nodeEpoch != managedOwner.nodeEpoch ||
+    if (!managedInput->peerHttp || closing || managedInput->reader.aborted() || nodeEpoch != managedOwner.nodeEpoch ||
         !managed->authorized(managedOwner, {identity.invocationId, generation})) return false;
     if (!managedInput->peerHttpReleased) {
       managedInput->peerHttpReleased = true;
@@ -5134,8 +5217,8 @@ public:
     return true;
   }
   bool canAcceptLocalHandoff(bool allowParked = false) {
-    return managed && !closing && !outerBroken && managedInput->local && !managedInput->local->committed &&
-        !managedInput->aborted && !attached.fulfiller->isWaiting() && managed->alive(managedOwner) &&
+    return managed && !closing && !outerBroken && managedInput->local && !managedInput->reader.committed() &&
+        !managedInput->reader.aborted() && !attached.fulfiller->isWaiting() && managed->alive(managedOwner) &&
         (allowParked || !parked());
   }
   // Allocate a notification only while a confirmed handoff awaits a boundary.
@@ -5143,14 +5226,46 @@ public:
   kj::Promise<void> onHandoffProgress() { return handoffProgress.wait(); }
   void notifyHandoffProgress() { handoffProgress.notify(); }
   bool readyForLocalHandoff(const WebSocketRelay* previous = nullptr) {
-    if (!canAcceptLocalHandoff() || managedWrites != 0) return false;
+    if (!canAcceptLocalHandoff()) return false;
     // Both node relays observe the same ordered application messages. The
     // ordinary end is a native pass-through, so a count gap is still in flight.
     const auto position = managed->handoffPosition(managedOwner, durableGeneration);
-    return position && *position == (previous ? previous->toWorker : 0) &&
-        toClient == (previous ? previous->toClient : 0) && (!previous || previous->bridgeWrites == 0);
+    if (!position) return false;
+    const auto original = previous
+        ? previous->handoffProgress.atBoundary({previous->toWorker, previous->toClient})
+        : std::optional(coworkerd::WebSocketHandoffWatermark{});
+    return coworkerd::matchingWebSocketHandoff(original, handoffProgress.atBoundary({*position, toClient}));
+  }
+  std::shared_ptr<ManagedInput> pauseForIngress(coworkerd::WebSocketHandoffWatermark position) {
+    if (!canAcceptLocalHandoff() || alsoIngress || managedInput->switching) return {};
+    const auto at = managed->handoffPosition(managedOwner, durableGeneration);
+    if (!at || !coworkerd::matchingWebSocketHandoff(position, handoffProgress.atBoundary({*at, toClient}))) return {};
+    managedInput->switching.emplace(kj::newPromiseAndFulfiller<void>());
+    return managedInput;
+  }
+  void commitIngress(WebSocketRegistry::Relay& previous, double handshakeMs,
+      kj::Own<coworkerd::ManagedSocketOutput> output, kj::Own<void> reservation) {
+    KJ_REQUIRE(managedInput->switching.has_value() && canAcceptLocalHandoff(true) && !alsoIngress);
+    acceptingInput = output->activate();
+    acceptingReservation = kj::mv(reservation);
+    // A forwarded root keeps its public reservation on the ingress node.
+    managedInput->local->forwarded = !previous.alsoIngress;
+    if (previous.alsoIngress) {
+      registry.transferLocalIngress(previous, *this);
+      identity.ingressHandshakeMs = handshakeMs;
+    }
+    hooks.limitCode = {};
+    auto old = kj::mv(outer);
+    // The writer uses the capability exclusively. No byte stream or pending
+    // receive crosses back from the accepting loop.
+    outer = kj::heap<DetachableWebSocket>(kj::Own<kj::WebSocket>());
+    outerWriter.setOutput(kj::mv(output));
+    managedInput->reader.adopt({});
+    managedInput->bindingPump.cancel(KJ_EXCEPTION(DISCONNECTED, "public socket took over managed input"));
+    retireBinding(kj::mv(old));
   }
   void awaitLocalHandoff() {
+    KJ_REQUIRE(!ordinaryTransport, "handoff must be selected before ordinary transport starts");
     handoffRead = std::make_unique<HandoffRead>();
   }
   void awaitPeerBindingHandoff() {
@@ -5164,8 +5279,9 @@ public:
     return handoffLegsOpen() && tenant == home.tenant;
   }
   bool readyForPeerHandoff(const WebSocketRelay& binding) const {
-    return handoffLegsOpen() && binding.handoffLegsOpen() && bridgeWrites == 0 && binding.bridgeWrites == 0 &&
-        toWorker == binding.toWorker && toClient == binding.toClient;
+    return handoffLegsOpen() && binding.handoffLegsOpen() && coworkerd::matchingWebSocketHandoff(
+        handoffProgress.atBoundary({toWorker, toClient}),
+        binding.handoffProgress.atBoundary({binding.toWorker, binding.toClient}));
   }
   kj::Own<WebSocketRelay> splicePeerHandoff(OriginalLegs& original, OriginalLegs& binding,
       const std::string& home, bool local) {
@@ -5176,7 +5292,8 @@ public:
     direct.ingressHandshakeMs.reset();
     auto relay = kj::heap<WebSocketRelay>(registry, timer,
         local ? WebSocketRegistry::Role::INGRESS : WebSocketRegistry::Role::EXECUTION, std::move(direct),
-        kj::mv(original.client), kj::mv(binding.worker), Hooks{.propagateAbruptClose = true});
+        kj::mv(original.client), kj::mv(binding.worker),
+        Hooks{.propagateAbruptClose = true, .clientReceiveBudgeted = hooks.clientReceiveBudgeted});
     relay->handoffRead = std::move(original.pendingClientRead);
     relay->peerHandoffRead = std::move(binding.pendingWorkerRead);
     relay->peerSpliced = true;
@@ -5193,32 +5310,31 @@ public:
     return {kj::mv(outer), kj::mv(inner), std::move(handoffRead), std::move(peerHandoffRead)};
   }
   void detachCommittedClient() {
-    if (managedInput->aborted) return;
-    managedInput->aborted = true;
+    if (managedInput->reader.aborted()) return;
+    managedInput->reader.stop();
     outerBroken = true;
-    const auto disconnected = KJ_EXCEPTION(DISCONNECTED, "the upgraded WebSocket request ended");
-    managedInput->read.cancel(disconnected);
-    managedCommands.cancel(disconnected);
+    managedCommands.cancel(KJ_EXCEPTION(DISCONNECTED, "the upgraded WebSocket request ended"));
     parkWriteTimeout = kj::none;
-    handoffRead.reset();
     kj::downcast<DetachableWebSocket>(*outer).detach();
   }
   std::shared_ptr<ManagedInput> commitLocalHandoff(kj::Own<kj::WebSocket> client, std::optional<double> ingressAt,
       std::unique_ptr<HandoffRead> nextClientRead = {}, WebSocketRelay* previous = nullptr) {
     auto& local = *managedInput->local;
     KJ_ASSERT(readyForLocalHandoff(previous) && !alsoIngress);
-    local.committed = true;
+    // Both directions are drained. Retire the Binding writer before installing
+    // the public socket so no subsequent frame can reach the previous leg.
+    outerWriter.clearOutput();
+    managedInput->reader.adopt(std::move(nextClientRead));
+    managedInput->bindingPump.cancel(KJ_EXCEPTION(DISCONNECTED, "managed Binding handed off"));
     local.forwarded = !ingressAt.has_value();
     // Current managed delivery events report their own limits. The opening
     // attempt has no further authority over this socket.
     hooks.limitCode = {};
-    // The public response just sent 101. It has never started its first read.
-    // Withdraw the read from the old binding before changing the managed leg.
-    managedInput->read.cancel(KJ_EXCEPTION(DISCONNECTED, "the local WebSocket was handed off"));
     auto old = kj::mv(outer);
+    // A local ingress decoder was budgeted at 101. Its pending read and any
+    // fragment reservations move with that socket when the relay takes it.
+    if (!ingressAt) registry.accountReceive(*client);
     outer = kj::heap<DetachableWebSocket>(kj::mv(client));
-    managedInput->committedRelay = this;
-    handoffRead = std::move(nextClientRead);
     if (ingressAt) {
       identity.ingressHandshakeMs = monotonicTimeMs() - *ingressAt;
       if (previous) registry.transferLocalIngress(*previous, *this);
@@ -5227,6 +5343,11 @@ public:
         log("open", WebSocketRegistry::Role::INGRESS);
       }
     }
+    retireBinding(kj::mv(old));
+    return managedInput;
+  }
+  void retireBinding(kj::Own<kj::WebSocket> old) {
+    auto& local = *managedInput->local;
     auto release = kj::newPromiseAndFulfiller<void>();
     local.bindingCanRetire = kj::mv(release.fulfiller);
     // Keep the old Binding leg alive until the ordinary side delivers the
@@ -5239,20 +5360,29 @@ public:
     registry.keepManagedTransport(kj::mv(retire).then([input = managedInput]() {
       input->local->retiredFulfiller->fulfill();
     }));
-    return managedInput;
+  }
+  void refuseManagedWrite() {
+    if (!closing) nodeClose(1013, coworkerd::WEBSOCKET_FRAME_CAPACITY_REASON, "frame-capacity");
+  }
+  auto trackManagedWrite() {
+    handoffProgress.beganWrite();
+    return kj::defer([this] {
+      handoffProgress.finishedWrite();
+      if (!handoffProgress.writePending()) parkWriteTimeout = kj::none;
+    });
   }
   kj::Promise<void> managedSend(kj::WebSocket::Message message) {
-    ++managedWrites;
-    auto writing = kj::defer([this] {
-      if (--managedWrites == 0) parkWriteTimeout = kj::none;
-      notifyHandoffProgress();
-    });
+    if (managedInput->switching) {
+      return managedCommands.wrap(managedInput->switching->ready.addBranch().then(
+          [this, message = kj::mv(message)]() mutable { return managedSend(kj::mv(message)); }));
+    }
     KJ_IF_SOME(close, message.tryGet<kj::WebSocket::Close>()) {
+      auto writing = trackManagedWrite();
       return managedCommands.wrap(closeFrom(false, close.code,
           std::string(close.reason.begin(), close.reason.size())).attach(kj::mv(writing)));
     }
     ++toClient;
-    return managedCommands.wrap(writeManaged(kj::mv(message)).attach(kj::mv(writing)));
+    return managedCommands.wrap(writeManaged(kj::mv(message)));
   }
   bool belongsTo(const coworkerd::DurableLog::ObjectIdentity& object) const {
     return object.namespaceId == durableObject.namespaceId && object.objectId == durableObject.objectId &&
@@ -5266,9 +5396,9 @@ public:
     else nodeClose(1011, "Durable Object reset", "actor-reset");
   }
   bool canPark(const coworkerd::DurableLog::ObjectIdentity& object, uint64_t generation, uint64_t position) {
-    if (!managed || closing || !belongsTo(object) ||
+    if (!managed || closing || managedInput->switching || !belongsTo(object) ||
         !managed->canParkOpen(managedOwner, generation, position)) return false;
-    if (managedWrites == 0) return true;
+    if (!handoffProgress.writePending()) return true;
     if (parkWriteTimeout == kj::none) {
       parkWriteTimeout = timer.afterDelay(5 * kj::SECONDS).then([this] {
         if (closing) return;
@@ -5341,12 +5471,28 @@ public:
         }
       }
       if (closing && endFulfiller->isWaiting()) co_await end.addBranch();
+    } else if (!closing && (peerSpliced || (!handoffRead && !peerHandoffRead))) {
+      coworkerd::OrdinaryWebSocketTransport::Hooks transportHooks{
+        .message = hooks.message, .limitCode = hooks.limitCode, .propagateAbruptClose = hooks.propagateAbruptClose,
+        .clientReceiveBudgeted = hooks.clientReceiveBudgeted,
+      };
+      ordinaryTransport = std::make_unique<coworkerd::OrdinaryWebSocketTransport>(timer, *outer, *inner,
+          role == WebSocketRegistry::Role::EXECUTION, identity.forwarded,
+          std::move(transportHooks));
+      if (peerSpliced) {
+        ordinaryTransport->resumeFromHandoff({toWorker, toClient},
+            {std::move(handoffRead), std::move(peerHandoffRead)});
+      }
+      if (!innerDoneFulfiller->isWaiting()) ordinaryTransport->innerSettled(innerFailed);
+      KJ_DEFER(syncOrdinaryTransport());
+      co_await ordinaryTransport->run();
     } else {
       co_await kj::joinPromises(kj::arr(pump(true), pump(false))).exclusiveJoin(end.addBranch());
     }
     runEnded = true;
   }
   void goAway(const std::string& why) override {
+    if (ordinaryTransport) { ordinaryTransport->goAway(why); return; }
     if (handedOff) return;
     if (managed) managed->fence(managedOwner);
     facetStarts.reset();
@@ -5359,10 +5505,16 @@ public:
   // The executing node: the request toward workerd ended -- its failure, if it failed.
   void innerSettled(kj::Maybe<kj::Exception> failure) {
     innerFailed = failure != kj::none;
+    if (innerFailed) handoffProgress.fence();
+    if (ordinaryTransport) ordinaryTransport->innerSettled(innerFailed);
     if (innerDoneFulfiller->isWaiting()) innerDoneFulfiller->fulfill();
   }
-  bool expiredCloseGrace() const { return closeGraceExpired; }
-  kj::Own<kj::WebSocket> releaseWorkerSocket() { return kj::mv(inner); }
+  bool expiredCloseGrace() const { return ordinaryTransport ? ordinaryTransport->state().closeGraceExpired : closeGraceExpired; }
+  kj::Own<kj::WebSocket> releaseWorkerSocket() {
+    syncOrdinaryTransport();
+    ordinaryTransport.reset();  // Cancel close timers/writes before releasing their borrowed socket.
+    return kj::mv(inner);
+  }
 
 private:
   void acknowledgeHandoffHome() {
@@ -5417,48 +5569,10 @@ private:
     }
   }
 
-  // Serialize writes on each side, including writes initiated by goAway().
-  // The relay owns the transport through completion of each queued write.
-  class Writer {
-  public:
-    Writer(): last(kj::Promise<void>(kj::READY_NOW).fork()), closed(false), closeCode(0) {}
-    kj::Promise<void> send(kj::WebSocket& socket, kj::WebSocket::Message message) {
-      if (closed) return kj::READY_NOW;
-      return enqueue([&socket, message = kj::mv(message)]() mutable -> kj::Promise<void> {
-        KJ_SWITCH_ONEOF(message) {
-          KJ_CASE_ONEOF(text, kj::String) { return socket.send(text).attach(kj::mv(text)); }
-          KJ_CASE_ONEOF(bytes, kj::Array<kj::byte>) { return socket.send(bytes).attach(kj::mv(bytes)); }
-          KJ_CASE_ONEOF(close, kj::WebSocket::Close) { KJ_FAIL_ASSERT("a close frame goes through close()"); }
-        }
-        KJ_UNREACHABLE;
-      });
-    }
-    kj::Promise<void> close(kj::WebSocket& socket, uint16_t code, std::string reason) {
-      if (closed) return kj::READY_NOW;
-      closed = true;
-      closeCode = code;
-      closeReason = reason;
-      return enqueue([&socket, code, reason = kj::str(kj::arrayPtr(reason.data(), reason.size()))]() mutable {
-        return socket.close(code, reason).attach(kj::mv(reason));
-      });
-    }
-    bool hasClosed() const { return closed; }
-    uint16_t sentCode() const { return closeCode; }
-    const std::string& sentReason() const { return closeReason; }
-  private:
-    template <typename Step>
-    kj::Promise<void> enqueue(Step&& step) {
-      auto next = last.addBranch().then(kj::fwd<Step>(step)).fork();
-      last = kj::mv(next);
-      return last.addBranch();
-    }
-    kj::ForkedPromise<void> last;
-    bool closed;
-    uint16_t closeCode;
-    std::string closeReason;
-  };
+  using Writer = coworkerd::WebSocketWriter;
 
   kj::Promise<void> writeManaged(kj::WebSocket::Message message) {
+    auto writing = trackManagedWrite();
     if (const auto* test = std::getenv("COWORKERD_DO_TEST_LIFECYCLE_DIR")) {
       const auto gate = fs::path(test) / "hold-socket-write";
       std::error_code error;
@@ -5467,103 +5581,114 @@ private:
         co_await waitForSocketTestGate(timer, gate);
       }
     }
-    co_await outerWriter.send(*outer, kj::mv(message));
+    co_await outerWriter.send(*outer, kj::mv(message), kj::mv(writing));
   }
 
-  // One direction: toward the Worker reads `outer` and writes `inner`, toward the client the other way round.
-  kj::Promise<void> pumpManaged() {
-    using Action = ManagedSocket::Frame::Action;
-    co_await timer.timeoutAfter(10 * kj::SECONDS, kj::mv(attached.promise));
-    while (!closing || (innerClosed && !outerClosed)) {
-      const bool onOriginalLeg = !managedInput->local || !managedInput->local->committed;
-      kj::WebSocket::Message message;
-      bool disconnected = false, transportError = false;
-      try {
-        if (managedInput->aborted)
-          kj::throwRecoverableException(KJ_EXCEPTION(DISCONNECTED, "the ingress request was canceled"));
-        if (handoffRead) {
-          co_await managedInput->read.wrap(handoffRead->wait(*outer));
-          if (managedInput->aborted)
-            kj::throwRecoverableException(KJ_EXCEPTION(DISCONNECTED, "the ingress request was canceled"));
-          message = handoffRead->take();
-          handoffRead.reset();
-        } else {
-          message = co_await managedInput->read.wrap(outer->receive(MAX_MESSAGE_BYTES));
-        }
-      } catch (const kj::Exception& error) {
-        if (onOriginalLeg && managedInput->local && managedInput->local->committed) continue;
-        transportError = error.getType() != kj::Exception::Type::DISCONNECTED;
-        message = kj::WebSocket::Close{1006, kj::str("client disconnected")};
-        disconnected = outerBroken = true;
+  void refuseDelivery(const DurableSocketResult& result) {
+    if (!closing && result.terminalCode == "DO_CODE_UPDATED") goAway("definition-changed");
+    else if (!closing && socketLimitCode(result.terminalCode)) actorReset(result.terminalCode);
+    if (!closing) nodeClose(1013, "Durable Object socket wake refused", "wake-refused");
+  }
+
+  // A Binding pump may be interrupted by adoption. A public pump is
+  // terminal and can only fall back to a synthetic disconnect.
+  kj::Promise<bool> pumpOwner(rpc::ManagedSocketOutput::Client& owner, bool original) {
+    auto request = owner.pumpRequest();
+    request.setId(identity.invocationId.c_str());
+    request.setNodeEpoch(managedOwner.nodeEpoch);
+    request.setShardEpoch(managedOwner.shardEpoch);
+    request.setPolicy(inputPolicy(original));
+    auto switched = [&] { return original && managedInput->reader.committed(); };
+    try {
+      auto result = co_await managedInput->bindingPump.wrap(request.send());
+      if (switched()) co_return false;
+      using End = rpc::ManagedSocketOutput::End;
+      if (result.getEnd() == End::DISCONNECTED) {
+        outerBroken = true;
+        direction = "client";
+        cause = "ingress-lost";
+      } else if (result.getEnd() == End::CLOSED && syntheticClose == SyntheticClose::NONE) {
+        auto reason = result.getReason().asChars();
+        KJ_REQUIRE(reason.size() <= coworkerd::WEBSOCKET_CLOSE_REASON_BYTES);
+        std::string text(reason.begin(), reason.size());
+        co_await closeFrom(true, result.getCode(), text);
+        co_await outerWriter.close(*outer, result.getCode(), text);
+      } else if (result.getEnd() == End::REFUSED && !closing) {
+        refuseDelivery({});
       }
-      if (onOriginalLeg && managedInput->local && managedInput->local->committed) continue;
-      if (closing && !message.is<kj::WebSocket::Close>()) continue;
-      std::optional<std::string_view> text;
-      KJ_IF_SOME(value, message.tryGet<kj::String>()) text.emplace(value.begin(), value.size());
-      const auto action = managed->receive(managedOwner, text);
-      if (action.action == Action::REFUSE) co_return;
-      if (action.action == Action::ANSWER) {
-        message = kj::String();
-        try {
-          co_await outerWriter.send(*outer, kj::str(kj::arrayPtr(action.answer.data(), action.answer.size())));
-        } catch (const kj::Exception&) {
-          if (!managedInput->aborted) throw;
-        }
-        managed->answered(managedOwner, action.position, wallTimeMsForTest());
-        notifyHandoffProgress();
-        if (managedInput->aborted) continue;
-        ++toClient;
-        continue;
-      }
-      KJ_REQUIRE(action.action != Action::BACKPRESSURE, "socket already has a frame in progress");
-      size_t payloadBytes = text ? text->size() : 0;
-      KJ_IF_SOME(binary, message.tryGet<kj::Array<kj::byte>>()) { payloadBytes = binary.size(); }
-      auto credit = registry.frameBudget().tryReserve(payloadBytes);
-      size_t closeReasonBytes = 0;
-      KJ_IF_SOME(close, message.tryGet<kj::WebSocket::Close>()) { closeReasonBytes = close.reason.size(); }
-      // Drop a refused payload before any more awaits. The close uses the same delivery
-      // path so a live or parked home can dispose of its socket and run its handler.
-      if (const auto refusal = coworkerd::durableSocketRefusal(closeReasonBytes, credit.has_value())) {
-        message = kj::WebSocket::Close{refusal->code, kj::str(refusal->reason)};
-        syntheticClose = SyntheticClose::DELIVERING;
-        nodeClose(refusal->code, refusal->reason, refusal->cause);
-      }
-      KJ_DEFER(if (syntheticClose == SyntheticClose::DELIVERING) syntheticClose = SyntheticClose::SETTLED);
-      if (action.action == Action::WAKE) registry.recordSocketWake();
-      const bool closingFrame = message.is<kj::WebSocket::Close>();
-      const auto closeCode = closingFrame ? message.get<kj::WebSocket::Close>().code : 0;
-      std::string closeReason;
-      if (closingFrame && syntheticClose == SyntheticClose::NONE) {
-        auto& reason = message.get<kj::WebSocket::Close>().reason;
-        closeReason.assign(reason.begin(), reason.size());
-      }
-      if (!closingFrame) ++toWorker;
-      const auto result = co_await dispatchManaged({durableObject, identity.invocationId, action.position,
-          std::move(credit), kj::mv(message), managed->autoResponseTime(),
-          !disconnected && syntheticClose == SyntheticClose::NONE,
-          transportError, managedFacet});
-      managed->complete(managedOwner, action.position);
-      notifyHandoffProgress();
-      if (syntheticClose != SyntheticClose::NONE) co_return;
-      if (managedInput->aborted && !closingFrame) continue;
-      if (!result.delivered) {
-        if (!closing && result.terminalCode == "DO_CODE_UPDATED") goAway("definition-changed");
-        else if (!closing && socketLimitCode(result.terminalCode)) actorReset(result.terminalCode);
-        if (!closing) nodeClose(1013, "Durable Object socket wake refused", "wake-refused");
-        co_await end.addBranch();
-        co_return;
-      }
-      if (closingFrame) {
-        if (disconnected) {
-          direction = "client";
-          cause = "ingress-lost";
-        } else {
-          co_await closeFrom(true, closeCode, closeReason);
-          co_await outerWriter.close(*outer, closeCode, closeReason);
-        }
-        co_return;
-      }
+      co_return true;
+    } catch (const kj::Exception&) {
+      if (switched()) co_return false;
+      if (closing) co_return true;
+      managedInput->reader.stop();
+      co_return false;
     }
+  }
+
+  kj::Promise<void> pumpManaged() {
+    using Input = coworkerd::ManagedSocketInput;
+    co_await timer.timeoutAfter(10 * kj::SECONDS, kj::mv(attached.promise));
+    KJ_IF_SOME(binding, managedInput->binding) {
+      if (!managedInput->reader.committed() && co_await pumpOwner(binding, true)) co_return;
+      managedInput->binding = kj::none;
+    }
+    for (;;) {
+      KJ_IF_SOME(owner, acceptingInput) {
+        if (co_await pumpOwner(owner, false)) co_return;
+        acceptingInput = kj::none;
+      }
+      Input input(inputPolicy());
+      co_await input.pump(managedInput->reader, outerWriter, outer, *registry.frameBudget(), outerBroken,
+          [this] {
+            if (acceptingInput != kj::none) return Input::ReadMode::STOP;
+            if (!closing) return Input::ReadMode::OPEN;
+            return innerClosed && !outerClosed ? Input::ReadMode::CLOSE_ONLY : Input::ReadMode::STOP;
+          },
+          [this](Input::Frame frame, bool disconnected) {
+            return deliverManaged(kj::mv(frame), disconnected);
+          });
+      if (acceptingInput == kj::none) co_return;
+    }
+  }
+
+  kj::Promise<bool> deliverManaged(coworkerd::ManagedSocketInput::Frame action, bool disconnected) {
+    auto& prepared = *action.delivery;
+    if (auto& rejected = prepared.refusal) {
+      syntheticClose = SyntheticClose::DELIVERING;
+      nodeClose(rejected->code, rejected->reason, rejected->cause);
+    }
+    KJ_DEFER(if (syntheticClose == SyntheticClose::DELIVERING) syntheticClose = SyntheticClose::SETTLED);
+    if (action.action == coworkerd::ManagedSocketInput::Action::WAKE) registry.recordSocketWake();
+    const auto metadata = prepared.upload->metadata();
+    const bool closingFrame = disconnected || metadata.kind == coworkerd::ManagedWebSocketFrame::Kind::CLOSE;
+    std::string closeReason;
+    if (metadata.wasClean && metadata.bytes > 0) {
+      auto reason = prepared.upload->body().asChars();
+      closeReason.assign(reason.begin(), reason.size());
+    }
+    if (!closingFrame) ++toWorker;
+    coworkerd::ManagedWebSocketDelivery event{identity.invocationId, managedOwner, action.position, metadata};
+    const auto result = co_await dispatchManaged(std::move(event), kj::mv(prepared.upload));
+    managed->complete(managedOwner, action.position);
+    notifyHandoffProgress();
+    if (syntheticClose != SyntheticClose::NONE) co_return false;
+    if (managedInput->reader.aborted() && !closingFrame) co_return true;
+    if (!result.delivered) {
+      refuseDelivery(result);
+      co_await end.addBranch();
+      co_return false;
+    }
+    if (closingFrame) {
+      if (disconnected) {
+        direction = "client";
+        cause = "ingress-lost";
+      } else {
+        co_await closeFrom(true, metadata.closeCode, closeReason);
+        co_await outerWriter.close(*outer, metadata.closeCode, closeReason);
+      }
+      co_return false;
+    }
+    co_return true;
   }
 
   kj::Promise<void> pump(bool towardWorker) {
@@ -5579,13 +5704,16 @@ private:
           co_await ordinaryHandoffReads.wrap(pending->wait(from));
           if (handedOff) co_return;
           received = pending->take();
-          if (peerSpliced) pending.reset();
         } else {
           auto read = from.receive(MAX_MESSAGE_BYTES);
           if (handoffRead || peerHandoffRead) read = ordinaryHandoffReads.wrap(kj::mv(read));
           received = co_await kj::mv(read);
         }
-      } catch (const kj::Exception&) {
+      } catch (const kj::Exception& error) {
+        if (!handedOff && towardWorker && hooks.clientReceiveBudgeted && coworkerd::webSocketFrameCapacityExceeded(error)) {
+          nodeClose(1013, coworkerd::WEBSOCKET_FRAME_CAPACITY_REASON, "frame-capacity");
+          co_return;
+        }
         failed = true;
       }
       if (handedOff) co_return;
@@ -5597,27 +5725,13 @@ private:
         co_return;
       }
       ++(towardWorker ? toWorker : toClient);
-      if (towardWorker && hooks.message) hooks.message();
-      ++bridgeWrites;
-      auto written = kj::defer([this]() { --bridgeWrites; notifyHandoffProgress(); });
+      if (towardWorker && hooks.message) hooks.message({toWorker, timer.now()});
+      handoffProgress.beganWrite();
+      KJ_DEFER(handoffProgress.finishedWrite());
       bool sent = true;
       try {
-        if (handoffRead) {
-          if (const auto* test = std::getenv("COWORKERD_DO_TEST_LIFECYCLE_DIR")) {
-            const auto gate = fs::path(test) / "hold-socket-handoff-write";
-            std::error_code error;
-            if (fs::exists(gate, error) && (!towardWorker ||
-                !fs::exists(fs::path(test) / "hold-socket-handoff-client-write", error))) {
-              // The busy fixture releases the proof from this same event-loop
-              // turn. It need not fit a Docker log query into the offer window.
-              const auto signal = fs::path(test) / "signal-socket-handoff-write";
-              if (fs::exists(signal, error)) {
-                std::ofstream(fs::path(test) / "socket-handoff-write-held").put('1');
-                fs::remove(fs::path(test) / "hold-socket-handoff-ack");
-              }
-              co_await waitForSocketTestGate(timer, gate);
-            }
-          }
+        if (handoffRead && std::getenv("COWORKERD_DO_TEST_LIFECYCLE_DIR")) {
+          co_await coworkerd::holdHandoffWriteForTest(timer, towardWorker);
         }
         co_await to.send(destination, kj::mv(message));
       } catch (const kj::Exception&) {
@@ -5649,6 +5763,7 @@ private:
   kj::Promise<void> sideFailed(bool innerSide) {
     if ((innerSide ? innerBroken : outerBroken)) co_return;
     (innerSide ? innerBroken : outerBroken) = true;
+    handoffProgress.fence();
     if (innerSide && role == WebSocketRegistry::Role::EXECUTION && !outerBroken && !outerWriter.hasClosed()) {
       auto code = co_await failureCode(true);
       if (code == "RESULT_UNCERTAIN" && outerClosed && firstCode != 1006) {
@@ -5703,7 +5818,7 @@ private:
   void beginClosing() {
     if (closing) return;
     closing = true;
-    notifyHandoffProgress();
+    handoffProgress.fence();
     grace = timer.afterDelay(CLOSE_GRACE_MS * kj::MILLISECONDS).then([this]() -> kj::Promise<void> {
       if (cause.empty()) cause = "grace";
       auto answer = [this](Writer& writer, kj::WebSocket& socket, bool broken) -> kj::Promise<void> {
@@ -5720,10 +5835,23 @@ private:
   }
   void finish() { if (endFulfiller->isWaiting()) endFulfiller->fulfill(); }
 
+  void syncOrdinaryTransport() {
+    if (!ordinaryTransport) return;
+    ordinaryCloseResult = std::make_pair(ordinaryTransport->closeCode(), ordinaryTransport->closeReason());
+    const auto& state = ordinaryTransport->state();
+    closing = state.closing; outerClosed = state.outerClosed; innerClosed = state.innerClosed;
+    outerBroken = state.outerBroken; innerBroken = state.innerBroken; innerFailed = state.innerFailed;
+    closeGraceExpired = state.closeGraceExpired;
+    toWorker = state.toWorker; toClient = state.toClient;
+    direction = state.direction; cause = state.cause; failure = state.failure;
+    firstReason = state.firstReason; firstCode = state.firstCode;
+  }
+
   WebSocketRegistry::Ended ended(WebSocketRegistry::Role loggedRole = WebSocketRegistry::Role::EXECUTION) const {
     WebSocketRegistry::Ended out;
     // The code of the connection as the outer side has it: the one it sent first, else the one it was sent, else none.
     out.code = direction == "client" && outerClosed ? firstCode : outerWriter.hasClosed() ? outerWriter.sentCode() : 1006;
+    if (ordinaryCloseResult) out.code = ordinaryCloseResult->first;
     if (out.code == 0) out.code = 1006;
     out.direction = direction.empty() ? "node" : direction;
     out.cause = cause;
@@ -5741,7 +5869,11 @@ private:
     }
     return out;
   }
-  void log(const char* event, WebSocketRegistry::Role loggedRole) const {
+public:
+  static void logConnection(WebSocketRegistry::Role loggedRole, const Identity& identity,
+      const std::string& tenant, const std::string& processId, uint64_t generation,
+      const WebSocketRegistry::Ended* ended = nullptr, const std::string& reason = {}, double durationMs = 0) {
+    const auto* event = ended == nullptr ? "open" : "close";
     const bool execution = loggedRole == WebSocketRegistry::Role::EXECUTION;
     std::ostringstream out;
     out << std::setprecision(17) << "[websocket] {\"event\":\"" << event << "\",\"nodeId\":\"" << jsonEscape(identity.nodeId)
@@ -5753,18 +5885,28 @@ private:
         << "\",\"forwarded\":" << (identity.forwarded ? "true" : "false");
     if (execution)
       out << ",\"processId\":\"" << jsonEscape(processId) << "\",\"processGeneration\":" << generation;
-    if (std::string_view(event) == "open") {
+    if (ended == nullptr) {
       const auto handshakeMs = execution ? identity.handshakeMs : identity.ingressHandshakeMs.value_or(identity.handshakeMs);
       out << ",\"protocol\":\"" << jsonEscape(identity.protocol) << "\",\"handshakeMs\":" << handshakeMs;
     } else {
-      const auto e = ended(loggedRole);
-      const auto& reason = direction == "client" && outerClosed ? firstReason : outerWriter.hasClosed() ? outerWriter.sentReason() : std::string();
+      const auto& e = *ended;
       out << ",\"direction\":\"" << e.direction << "\",\"code\":" << e.code << ",\"reason\":\"" << jsonEscape(cleanReason(reason))
           << "\",\"cause\":\"" << e.cause << "\",\"messages\":{\"toWorker\":" << e.toWorker
-          << ",\"toClient\":" << e.toClient << "},\"durationMs\":" << monotonicTimeMs() - startedAt;
+          << ",\"toClient\":" << e.toClient << "},\"durationMs\":" << durationMs;
     }
     out << ",\"observedAtUnixMs\":" << wallTimeMsForTest() << "}";
     std::cout << out.str() << std::endl;
+  }
+private:
+  void log(const char* event, WebSocketRegistry::Role loggedRole) const {
+    if (std::string_view(event) == "open") {
+      logConnection(loggedRole, identity, tenant, processId, generation);
+    } else {
+      const auto e = ended(loggedRole);
+      const auto& reason = ordinaryCloseResult ? ordinaryCloseResult->second :
+          direction == "client" && outerClosed ? firstReason : outerWriter.hasClosed() ? outerWriter.sentReason() : std::string();
+      logConnection(loggedRole, identity, tenant, processId, generation, &e, reason, monotonicTimeMs() - startedAt);
+    }
   }
   WebSocketRegistry& registry;
   kj::Timer& timer;
@@ -5775,9 +5917,13 @@ private:
   uint64_t durableGeneration = 0;
   kj::Own<void> objectHold;  // of the connection, while a process serves it
   kj::Own<kj::WebSocket> outer, inner;
+  std::unique_ptr<coworkerd::OrdinaryWebSocketTransport> ordinaryTransport;
+  std::optional<std::pair<uint16_t, std::string>> ordinaryCloseResult;
   std::unique_ptr<HandoffRead> handoffRead, peerHandoffRead;
   kj::Canceler ordinaryHandoffReads;
   coworkerd::WebSocketHandoffProgress handoffProgress;
+  // Queued write guards release both of these when the writer is destroyed.
+  kj::Maybe<kj::Promise<void>> parkWriteTimeout;
   Writer outerWriter;
   std::optional<Writer> innerWriter;
   std::optional<ManagedSocket> managed;
@@ -5786,12 +5932,11 @@ private:
   ManagedSocket::Owner managedOwner{};
   DurableSocketDispatch dispatchManaged;
   std::shared_ptr<ManagedInput> managedInput;
+  kj::Own<void> acceptingReservation;
+  kj::Maybe<rpc::ManagedSocketOutput::Client> acceptingInput;
   std::optional<PeerSocketHandoffOffer> peerHandoffOffer;
   kj::PromiseFulfillerPair<void> attached = kj::newPromiseAndFulfiller<void>();
   std::string managedDefinition;
-  uint64_t managedWrites = 0;
-  uint32_t bridgeWrites = 0;
-  kj::Maybe<kj::Promise<void>> parkWriteTimeout;
   kj::Canceler managedCommands;
   struct Errors final: public kj::TaskSet::ErrorHandler { void taskFailed(kj::Exception&&) override {} } errors;
   kj::TaskSet tasks{errors};
@@ -5891,8 +6036,8 @@ std::string headerValue(const kj::HttpHeaders& headers, std::string_view name) {
 }
 
 // The response of an ingress root on the node that executes it -- this node's ingress or another's --, when the request
-// asks for a WebSocket. When the Worker accepts it (101), the response's WebSocket toward the ingress and one end of a
-// pipe, whose other end goes back toward workerd, become the connection's relay on this node (WebSocketRelay): the
+// asks for a WebSocket. When the Worker accepts it (101), the response's WebSocket toward the ingress and the socket
+// toward workerd become the connection's relay on this node (WebSocketRelay): the
 // connection holds its call tree's lease, renewed at each message toward the Worker, and gives its admission slot back
 // at once -- between two messages it is not executing --; a limit that ends the request closes it with 1011 and the
 // limit's code. Otherwise it is an HTTP response like TrackingHttpResponse's.
@@ -5902,7 +6047,44 @@ public:
   virtual void keepLocalManagedSocket(kj::Promise<void> closed, kj::Function<void()> cancel) = 0;
 };
 
-class ExecutionResponse final: public kj::HttpService::Response {
+struct WebSocketUpgradeDecision {
+  std::optional<uint32_t> managedFacet;
+  WebSocketRegistry::HandoffProof handoff;
+  std::string handoffMarker;
+};
+
+// Resolve the Worker's private 101 metadata against the live invocation and
+// registry on CONTROL before the transport opens the client socket.
+WebSocketUpgradeDecision resolveWebSocketUpgrade(AdmissionSlot& slot, const kj::HttpHeaders& headers) {
+  auto& server = *slot.server;
+  auto& process = *slot.process;
+  auto marker = headerValue(headers, MANAGED_SOCKET_HEADER);
+  WebSocketUpgradeDecision decision;
+  if (slot.durableLog && process.threadedDurableRole() && server.socketDispatch()) {
+    if (marker == process.invocationId) {
+      decision.managedFacet = 0;
+    } else if (marker.starts_with(process.invocationId + ":")) {
+      const auto digits = std::string_view(marker).substr(process.invocationId.size() + 1);
+      uint32_t facet;
+      const auto parsed = std::from_chars(digits.begin(), digits.end(), facet);
+      if (parsed.ec == std::errc() && parsed.ptr == digits.end() && facet > 0 && facet <= UINT16_MAX) {
+        decision.managedFacet = facet;
+      }
+    }
+  }
+  if (slot.root && !slot.durable && !requestLeaseEnded(slot.requestLease) &&
+      marker.starts_with(SOCKET_HANDOFF_PREFIX)) {
+    const auto nonce = std::string_view(marker).substr(SOCKET_HANDOFF_PREFIX.size());
+    decision.handoff = server.webSockets().proveOrdinaryHandoff(nonce, process.invocationId, slot.leaseGeneration);
+    server.webSockets().checkReplayedHandoffForTest(nonce, process.invocationId, slot.leaseGeneration);
+    if (decision.handoff.ready != nullptr || decision.handoff.awaitingHome != kj::none || decision.handoff.peer) {
+      decision.handoffMarker = std::move(marker);
+    }
+  }
+  return decision;
+}
+
+class ExecutionResponse final: public capnp::HttpOverCapnpFactory::WebSocketReceiver {
 public:
   ExecutionResponse(Response& inner, std::shared_ptr<AdmissionSlot> slot, std::optional<double> localIngressAt)
       : inner(inner), slot(std::move(slot)), localIngressAt(localIngressAt), startedAt(monotonicTimeMs()) {
@@ -5922,29 +6104,32 @@ public:
     return body;
   }
   kj::Own<kj::WebSocket> acceptWebSocket(const kj::HttpHeaders& headers) override {
+    auto pipe = kj::newWebSocketPipe();
+    startWebSocket(headers, kj::mv(pipe.ends[1]));
+    return kj::mv(pipe.ends[0]);
+  }
+  bool retainsWebSocket(const kj::HttpHeaders& headers) override {
+    // A colocated ordinary relay can adopt the native response's socket on
+    // this owner. Managed markers still take the existing handoff path.
+    return localIngressAt.has_value() && slot->root && !slot->durable &&
+        headerValue(headers, MANAGED_SOCKET_HEADER).empty();
+  }
+  void takeWebSocket(const kj::HttpHeaders& headers, kj::Own<kj::WebSocket> worker) override {
+    startWebSocket(headers, kj::mv(worker));
+    phaseTiming("websocket-native-retained", startedAt, slot->process);
+  }
+
+private:
+  void startWebSocket(const kj::HttpHeaders& headers, kj::Own<kj::WebSocket> worker) {
     pathMark(slot->timing, "workerd-headers");
     slot->decide(true);
     auto& server = *slot->server;
     auto process = slot->process;
     KJ_ASSERT(process != nullptr, "a WebSocket answered without a process call");
-    const auto marker = headerValue(headers, MANAGED_SOCKET_HEADER);
-    uint32_t facet = 0;
-    bool validMarker = marker == process->invocationId;
-    if (!validMarker && marker.starts_with(process->invocationId + ":")) {
-      const auto digits = std::string_view(marker).substr(process->invocationId.size() + 1);
-      const auto parsed = std::from_chars(digits.begin(), digits.end(), facet);
-      validMarker = parsed.ec == std::errc() && parsed.ptr == digits.end() && facet > 0 && facet <= UINT16_MAX;
-    }
-    const bool nodeTransport = slot->durableLog && process->threadedDurableRole() &&
-        server.socketDispatch() && validMarker;
-    WebSocketRegistry::HandoffProof handoff;
-    if (slot->root && !slot->durable && !requestLeaseEnded(slot->requestLease) &&
-        marker.starts_with(SOCKET_HANDOFF_PREFIX)) {
-      const auto nonce = std::string_view(marker).substr(SOCKET_HANDOFF_PREFIX.size());
-      handoff = server.webSockets().proveOrdinaryHandoff(nonce, process->invocationId, slot->leaseGeneration);
-      server.webSockets().checkReplayedHandoffForTest(nonce, process->invocationId, slot->leaseGeneration);
-      if (handoff.ready != nullptr || handoff.awaitingHome != kj::none || handoff.peer) ordinaryHandoffProof = marker;
-    }
+    auto decision = resolveWebSocketUpgrade(*slot, headers);
+    const bool nodeTransport = decision.managedFacet.has_value();
+    auto& handoff = decision.handoff;
+    ordinaryHandoffProof = std::move(decision.handoffMarker);
     kj::HttpHeaders publicHeaders(server.responseHeaders());
     headers.forEach([&](kj::StringPtr name, kj::StringPtr value) {
       if (strcasecmp(name.cStr(), MANAGED_SOCKET_HEADER) != 0) publicHeaders.addPtrPtr(name, value);
@@ -5961,6 +6146,10 @@ public:
       handoffHeader = kj::str(SOCKET_HANDOFF_PREFIX.data(), handoffOffer.c_str());
     }
     if (handoffHeader.size() != 0) publicHeaders.addPtrPtr(MANAGED_SOCKET_HEADER, handoffHeader);
+    kj::Maybe<rpc::ManagedSocketOutput::Client> bindingInput;
+    if (nodeTransport && slot->socketOutput.get()) {
+      bindingInput = slot->socketOutput->activate();
+    }
     auto ingress = inner.acceptWebSocket(publicHeaders);
     process->setWebSocketUpgraded(true);
     started = true;
@@ -5971,9 +6160,8 @@ public:
         rememberHandoff(std::move(state));
         slot->report(101, "");
         slot->finish();
-        auto pipe = kj::newWebSocketPipe();
-        running = retireOrdinaryLeg(kj::mv(pipe.ends[1])).fork();
-        return kj::mv(pipe.ends[0]);
+        running = retireOrdinaryLeg(kj::mv(worker)).fork();
+        return;
       }
       if (home.canAcceptLocalHandoff()) {
         handoff.awaitingHome = kj::Promise<std::string>(std::string(home.managedId()));
@@ -5994,10 +6182,10 @@ public:
     const auto invocation = process->invocationId;
     WebSocketRelay::Hooks hooks;
     const auto leaseGeneration = slot->leaseGeneration;
-    // Managed frames use deliverDurableSocket(), which opens a fresh object
+    // Managed frames use prepareDurableSocket(), which opens a fresh object
     // log event on dispatch even after the upgrade's ordinary lease retires.
-    if (!nodeTransport) hooks.message = [&server, invocation, leaseGeneration]() {
-      server.receiveSocketMessage(invocation, leaseGeneration);
+    if (!nodeTransport) hooks.message = [&server, invocation, leaseGeneration](coworkerd::WebSocketFrameObservation frame) {
+      server.receiveSocketMessage(invocation, leaseGeneration, frame);
     };
     hooks.limitCode = [process]() -> std::string {
       if (process->processMemoryPressure()) return "PROCESS_MEMORY_PRESSURE";
@@ -6006,13 +6194,13 @@ public:
       return {};
     };
     hooks.ended = [&server, invocation, leaseGeneration](bool abandoned) {
-      server.releaseLease(invocation, leaseGeneration, abandoned);
+      server.releaseLease(invocation, leaseGeneration, server.clock().now(), abandoned);
     };
     hooks.propagateAbruptClose = true;
+    hooks.clientReceiveBudgeted = localIngressAt.has_value();
     slot->report(101, "");
-    auto pipe = kj::newWebSocketPipe();
     relay = kj::heap<WebSocketRelay>(server.webSockets(), server.clock(), WebSocketRegistry::Role::EXECUTION, std::move(identity),
-        kj::mv(ingress), kj::mv(pipe.ends[1]), std::move(hooks));
+        kj::mv(ingress), kj::mv(worker), std::move(hooks));
     relay->setPlace(process->processId, process->generation);
     if ((localIngressAt || forwardedRoot()) && (handoff.awaitingHome != kj::none || handoff.peer)) {
       relay->awaitLocalHandoff();
@@ -6021,7 +6209,9 @@ public:
       relay->holdObject(*slot->durableLog, slot->durableObject, process->processId, process->generation);
     if (nodeTransport) {
       managedInput = relay->useNodeTransport(std::strtoull(server.epoch().c_str(), nullptr, 10),
-          server.socketDispatch(), slot->durableDefinition, facet);
+          server.socketDispatch(), slot->durableDefinition, *decision.managedFacet);
+      managedInput->binding = kj::mv(bindingInput);
+      relay->setManagedOutput(kj::mv(slot->socketOutput));
       relay->watchHandoffOffer(std::exchange(handoffOffer, {}));
       relay->watchPeerHandoffOffer(std::exchange(slot->peerSocketHandoff, std::nullopt));
     }
@@ -6059,8 +6249,9 @@ public:
         }
       }
     }
-    return kj::mv(pipe.ends[0]);
   }
+
+public:
   bool hasStarted() const { return started; }
   uint status() const { return sentStatus; }
   bool upgraded() const { return running != kj::none; }
@@ -6122,7 +6313,7 @@ private:
     handoffHomeForRetirement = state;
     auto closed = state->local->closed.addBranch();
     keepManagedSocket(kj::mv(closed), [state = std::move(state)] {
-      if (state->committedRelay != nullptr) state->committedRelay->detachCommittedClient();
+      if (state->relay && state->reader.committed()) state->relay->detachCommittedClient();
     });
     noteHandoff(localIngressAt ? "local-committed" : "forwarded-committed");
   }
@@ -7872,6 +8063,10 @@ kj::Promise<RemoteInvocationAdmission> admitRemoteInvocation(
     server.rejectVersionUnavailable(unavailable);
     co_return reject(server.refusal("VERSION_UNAVAILABLE", unavailable, 409));
   }
+  if (!handleRelayHere && invocation.webSocketUpgrade && version->hasDurableObjects()) {
+    co_return RemoteInvocationAdmission{RemoteInvocationAdmission::Outcome::NEEDS_RELAY,
+        std::nullopt, std::move(version)};
+  }
   if (!invocation.ingressRoot && server.shouldForward(invocation.workerId, alreadyPlaced)) {
     co_return RemoteInvocationAdmission{RemoteInvocationAdmission::Outcome::NEEDS_RELAY,
         std::nullopt, std::move(version)};
@@ -8130,50 +8325,6 @@ private:
   kj::LowLevelAsyncIoProvider& provider;
   kj::Timer& timer;
   const kj::HttpHeaderTable& headerTable;
-};
-
-// An answer the node collects for itself: a request it makes of an object (an alarm, a SQL statement) has no client
-// to relay to, so the status and the body are kept here.
-class CollectedResponse final: public kj::HttpService::Response {
-public:
-  kj::Own<kj::AsyncOutputStream> send(uint status, kj::StringPtr statusText, const kj::HttpHeaders& headers,
-      kj::Maybe<uint64_t> expectedBodySize = kj::none) override {
-    this->status = status;
-    return kj::heap<Collector>(body, overflowed);
-  }
-  kj::Own<kj::WebSocket> acceptWebSocket(const kj::HttpHeaders& headers) override {
-    KJ_FAIL_REQUIRE("this request cannot become a connection");
-  }
-  uint status = 0;
-  std::string body;
-  bool overflowed = false;
-  static constexpr const char* OVERFLOW_REASON = "the object's response exceeds the node's 8388608-byte limit";
-
-private:
-  class Collector final: public kj::AsyncOutputStream {
-  public:
-    Collector(std::string& into, bool& overflowed): into(into), overflowed(overflowed) {}
-    kj::Promise<void> write(kj::ArrayPtr<const kj::byte> buffer) override {
-      append(buffer);
-      return kj::READY_NOW;
-    }
-    kj::Promise<void> write(kj::ArrayPtr<const kj::ArrayPtr<const kj::byte>> pieces) override {
-      for (auto& piece : pieces) append(piece);
-      return kj::READY_NOW;
-    }
-    kj::Promise<void> whenWriteDisconnected() override { return kj::Promise<void>(kj::NEVER_DONE); }
-
-  private:
-    static constexpr size_t BODY_LIMIT = 8u << 20;
-    void append(kj::ArrayPtr<const kj::byte> buffer) {
-      if (overflowed) return;
-      const auto remaining = BODY_LIMIT - into.size();
-      into.append(reinterpret_cast<const char*>(buffer.begin()), std::min(buffer.size(), remaining));
-      if (buffer.size() > remaining) overflowed = true;
-    }
-    std::string& into;
-    bool& overflowed;
-  };
 };
 
 // One SQL statement on a tenant's database, defined with the other requests the node makes of an object (below).
@@ -9020,19 +9171,29 @@ public:
     }
   }
 
-  kj::Promise<BindingDispatch::Dispatched> dispatchLocalEvent(Request request, uint32_t shard,
+  struct LocalEventResult {
+    std::optional<InvocationRejection> refusal;
+    BindingDispatch::Dispatched dispatched{nullptr};
+  };
+
+  // Node events never move to another home during admission. Preserve the
+  // refusal as data so a socket owner never needs to send a rejected frame.
+  kj::Promise<LocalEventResult> prepareLocalEvent(Request request, uint32_t shard, double deadline,
       const coworkerd::DurableAlarm* alarm = nullptr) {
     Line line{request.workerId, {}, "node", "local", {}};
-    const auto deadline = server.rootDeadline();
     std::string code, reason;
     auto version = checked(request, line, code, reason);
     if (!version || request.target.shard != shard ||
         shards.heldShardEpoch(request.target.namespaceId, shard) != request.target.shardEpoch) {
-      const auto refusal = version ? server.refusal("DO_SHARD_EPOCH_MISMATCH", "the event shard changed", 409)
-                                   : server.refusal(code, reason, 409);
-      co_return BindingDispatch::Dispatched{rejectedDispatcher(factory, headerTable, refusal, deadline)};
+      co_return LocalEventResult{version ? server.refusal("DO_SHARD_EPOCH_MISMATCH", "the event shard changed", 409)
+                            : server.refusal(code, reason, 409)};
     }
-    auto ran = co_await runHere(std::move(request), std::move(version), line, monotonicTimeMs(), deadline, alarm);
+    co_return co_await runHere(std::move(request), std::move(version), line, monotonicTimeMs(), deadline, alarm);
+  }
+
+  kj::Promise<BindingDispatch::Dispatched> dispatchLocalAlarm(Request request, const coworkerd::DurableAlarm& alarm) {
+    const auto deadline = server.rootDeadline();
+    auto ran = co_await prepareLocalEvent(std::move(request), alarm.shard, deadline, &alarm);
     if (ran.refusal)
       co_return BindingDispatch::Dispatched{rejectedDispatcher(factory, headerTable, *ran.refusal, deadline)};
     co_return kj::mv(ran.dispatched);
@@ -9141,11 +9302,6 @@ private:
     double recovered = 0;
     bool retriedOpen = false;
   };
-  struct Ran {
-    std::optional<InvocationRejection> refusal;
-    BindingDispatch::Dispatched dispatched{nullptr};
-  };
-
   // The checks before the shard: the hop limit, the version and its class's namespace, the tenant; the object's shard.
   std::shared_ptr<const VersionDefinition> checked(Request& request, Line& line, std::string& code,
       std::string& reason) {
@@ -9185,7 +9341,7 @@ private:
   }
 
   // The request on this node's durable process for the object (the shard is this node's).
-  kj::Promise<Ran> runHere(Request request, std::shared_ptr<const VersionDefinition> version, Line line, double started,
+  kj::Promise<LocalEventResult> runHere(Request request, std::shared_ptr<const VersionDefinition> version, Line line, double started,
       double deadline, const coworkerd::DurableAlarm* alarm = nullptr,
       std::shared_ptr<coworkerd::ProcessCall> retired = {}) {
     const auto target = request.target;
@@ -9195,7 +9351,7 @@ private:
     auto refused = [&](const InvocationRejection& refusal) {
       server.observeLocalRefusal(refusal, "durableObject");
       log(line, target, nullptr, refusal.status, refusal.code, started);
-      return Ran{refusal};
+      return LocalEventResult{refusal};
     };
     if (target.platformClass) {
       const auto* definition = server.platformDefinition(target.platformClass->definition);
@@ -9335,7 +9491,8 @@ private:
             co_return co_await runHere(std::move(request), requestedVersion, std::move(line),
                 started, deadline, alarm, std::move(previous));
           }
-          co_return Ran{std::nullopt, {rejectedDispatcher(factory, headerTable, refusal, deadline, target.isDatabase())}};
+          if (target.socket) co_return LocalEventResult{std::move(refusal)};
+          co_return LocalEventResult{std::nullopt, {rejectedDispatcher(factory, headerTable, refusal, deadline, target.isDatabase())}};
         }
         slot->decide(true);
       }
@@ -9346,7 +9503,7 @@ private:
       } else if (request.allocation && request.callerObjectId.empty()) {
         slot->socketHandoffParent = server.socketHandoffParent(*request.allocation);
       }
-      co_return Ran{std::nullopt, BindingDispatch::Dispatched{std::move(opened.dispatcher), std::move(opened.ready)}};
+      co_return LocalEventResult{std::nullopt, BindingDispatch::Dispatched{std::move(opened.dispatcher), std::move(opened.ready)}};
     } catch (const coworkerd::DurableAttemptMemoryRefused&) {
       co_return refused(server.durableStartRefusal(
           coworkerd::PreExecutionRefusal::CAPACITY, "node attempt memory"));
@@ -9415,34 +9572,11 @@ private:
 // One request the node makes of an object itself, through the ordinary dispatch: the shard's owner runs it, which
 // may be another node. There is no caller's call tree, so it opens one of its own, as an object's call does.
 kj::Promise<CollectedResponse> collectObjectResponse(BindingDispatch::Dispatched dispatched,
-    capnp::HttpOverCapnpFactory& factory, const kj::HttpHeaderTable& headerTable, kj::StringPtr path,
-    kj::ArrayPtr<const kj::byte> body, kj::StringPtr contentType, kj::Own<void> bodyOwner = {}) {
+    capnp::HttpOverCapnpFactory& factory, const kj::HttpHeaderTable& headerTable, kj::StringPtr path, std::string body) {
   auto ready = kj::mv(dispatched.ready).eagerlyEvaluate([](kj::Exception&&) {});
   auto getHttp = dispatched.dispatcher.getHttpServiceRequest().send();
-  auto service = factory.capnpToKj(getHttp.getHttp(), kj::mv(bodyOwner));
-  kj::HttpHeaders headers(headerTable);
-  headers.set(kj::HttpHeaderId::HOST, "coworkerd-node");
-  headers.setPtr(kj::HttpHeaderId::CONTENT_TYPE, contentType);
-  auto pipe = kj::newOneWayPipe(body.size());
-  // With a write pending, KJ pumps the borrowed range directly into the RPC
-  // ByteStream. It does not first copy the range into a pump buffer.
-  auto upload = pipe.out->write(body)
-                    .then([out = kj::mv(pipe.out)]() mutable { out = nullptr; }).eagerlyEvaluate(nullptr);
-  CollectedResponse collected;
-  // A refused dispatch answers without reading the body. Once the response is complete, cancel any remaining upload.
-  co_await service->request(kj::HttpMethod::POST, path, headers, *pipe.in, collected);
-  if (collected.overflowed) {
-    // The object may already have executed. Return a complete error, never a partial reply or a reroute refusal.
-    collected.status = 502;
-    collected.body = std::string("{\"code\":\"RESPONSE_TOO_LARGE\",\"reason\":\"") +
-        CollectedResponse::OVERFLOW_REASON + "\"}";
-  }
-  co_return kj::mv(collected);
-}
-
-kj::Promise<CollectedResponse> collectObjectResponse(BindingDispatch::Dispatched dispatched,
-    capnp::HttpOverCapnpFactory& factory, const kj::HttpHeaderTable& headerTable, kj::StringPtr path, std::string body) {
-  co_return co_await collectObjectResponse(kj::mv(dispatched), factory, headerTable, path,
+  auto service = factory.capnpToKj(getHttp.getHttp());
+  co_return co_await coworkerd::postToObject(*service, headerTable, path,
       kj::arrayPtr(body.data(), body.size()).asBytes(), "application/json");
 }
 
@@ -9455,7 +9589,6 @@ kj::Promise<CollectedResponse> askObject(DurableDispatch& durable, capnp::HttpOv
 // The path the runtime answers for an alarm, and for one SQL statement on a database's object.
 // Absolute: the runtime remakes the request for the object's facet, and a Request is made from a full URL.
 constexpr const char* DURABLE_ALARM_PATH = "http://coworkerd-node/__coworkerd/durable-alarm";
-constexpr const char* DURABLE_SOCKET_PATH = "http://coworkerd-node/__coworkerd/durable-socket";
 // The object answers D1's own protocol, so a statement from the control plane goes to /query like one from a
 // d1_databases Binding does (src/cloudflare/internal/d1-api.ts).
 
@@ -9532,7 +9665,7 @@ kj::Promise<coworkerd::AlarmResult> fireDurableAlarm(DurableDispatch& durable, S
   try {
     request.target.shardEpoch = route.epoch;
     request.target.dataEpoch = route.dataEpoch;
-    auto dispatched = co_await durable.dispatchLocalEvent(std::move(request), alarm.shard, &alarm);
+    auto dispatched = co_await durable.dispatchLocalAlarm(std::move(request), alarm);
     answer = co_await collectObjectResponse(kj::mv(dispatched), factory, headerTable, DURABLE_ALARM_PATH, "{}");
   } catch (const kj::Exception& error) {
     co_return coworkerd::AlarmResult{coworkerd::AlarmOutcome::UNAVAILABLE, 0,
@@ -9573,56 +9706,45 @@ kj::Promise<coworkerd::AlarmResult> fireDurableAlarm(DurableDispatch& durable, S
       reason.empty() ? "the object answered " + std::to_string(answer.status) : reason};
 }
 
-kj::Promise<DurableSocketResult> deliverDurableSocket(DurableDispatch& durable, ServerCore& server,
-    capnp::HttpOverCapnpFactory& factory, const kj::HttpHeaderTable& headers, DurableSocketEvent event) {
-  auto owner = server.namespaceOwner(event.object.namespaceId);
-  if (!owner || !owner->active() || owner->isDatabase()) co_return DurableSocketResult{};
+// Admission needs the object, delivery position and frame metadata only. In
+// particular it cannot retain the decoder buffer or release its byte credit.
+kj::Promise<DurableDispatch::LocalEventResult> prepareDurableSocket(
+    DurableDispatch& durable, ServerCore& server, coworkerd::ManagedWebSocketDelivery frame,
+    BindingDispatch::LocalOpen open, kj::Own<WebSocketRelay::SocketDelivery>* completion = nullptr) {
+  auto event = [&]() -> std::optional<DurableSocketEvent> {
+    auto* relay = dynamic_cast<WebSocketRelay*>(server.webSockets().managedSocket(frame.id));
+    if (!relay) return std::nullopt;
+    auto claimed = relay->beginDelivery(frame);
+    if (claimed && completion) *completion = relay->holdDelivery(frame);
+    return claimed;
+  }();
+  if (!event)
+    co_return DurableDispatch::LocalEventResult{server.refusal("DO_UNAVAILABLE", "the socket frame is no longer pending", 409)};
+  auto owner = server.namespaceOwner(event->object.namespaceId);
+  if (!owner || !owner->active() || owner->isDatabase())
+    co_return DurableDispatch::LocalEventResult{server.refusal("DO_NAMESPACE_UNAVAILABLE", "the socket namespace is unavailable", 409)};
   DurableDispatch::Request request;
   request.workerId = owner->workerId;
-  request.target.namespaceId = event.object.namespaceId;
-  request.target.objectId = event.object.objectId;
+  request.target.namespaceId = event->object.namespaceId;
+  request.target.objectId = event->object.objectId;
   request.target.className = owner->className;
   request.target.tenant = owner->tenant;
-  request.target.dataEpoch = event.object.dataEpoch;
-  request.target.shardEpoch = event.object.shardEpoch;
-  auto& socket = request.target.socket.emplace(std::move(event.socketId), event.frame, event.facet,
-      event.autoResponseTime);
-  const auto shard = event.object.shard;
-  auto upload = kj::heap<DurableSocketEvent>(kj::mv(event));
-  kj::ArrayPtr<const kj::byte> body;
-  KJ_SWITCH_ONEOF(upload->message) {
-    KJ_CASE_ONEOF(text, kj::String) {
-      socket.kind = "text";
-      body = text.asBytes();
-    }
-    KJ_CASE_ONEOF(binary, kj::Array<kj::byte>) {
-      socket.kind = "binary";
-      body = binary.asPtr();
-    }
-    KJ_CASE_ONEOF(close, kj::WebSocket::Close) {
-      socket.kind = upload->transportError ? "error" : "close";
-      if (!upload->transportError) {
-        socket.closeCode = close.code;
-        socket.wasClean = upload->wasClean;
-        body = close.reason.asBytes();
-      }
-    }
-  }
-  socket.bytes = body.size();
-  auto opened = co_await durable.dispatchLocalEvent(std::move(request), shard);
-  auto result = co_await collectObjectResponse(kj::mv(opened), factory, headers, DURABLE_SOCKET_PATH,
-      body, "application/octet-stream", kj::mv(upload));
-  if (result.status == 204) co_return DurableSocketResult{true, {}};
-  try {
-    capnp::MallocMessageBuilder message;
-    auto value = message.initRoot<capnp::JsonValue>();
-    capnp::JsonCodec().decodeRaw(kj::arrayPtr(result.body.data(), result.body.size()), value);
-    auto code = coworkerd::json::field(value.asReader(), "code");
-    if (code.isString() &&
-        (socketLimitCode(code.getString().cStr()) || code.getString() == "DO_CODE_UPDATED"))
-      co_return DurableSocketResult{false, code.getString().cStr()};
-  } catch (const kj::Exception&) {}
-  co_return DurableSocketResult{};
+  request.target.dataEpoch = event->object.dataEpoch;
+  request.target.shardEpoch = event->object.shardEpoch;
+  request.target.socket = std::move(event->socket);
+  request.localOpen = std::move(open);
+  co_return co_await durable.prepareLocalEvent(std::move(request), event->object.shard, server.rootDeadline());
+}
+
+kj::Promise<DurableSocketResult> deliverDurableSocket(
+    kj::Promise<DurableDispatch::LocalEventResult> preparation,
+    capnp::HttpOverCapnpFactory& factory, const kj::HttpHeaderTable& headers,
+    kj::Own<coworkerd::ManagedWebSocketUpload> upload) {
+  auto opened = co_await preparation;
+  if (opened.refusal) co_return coworkerd::managedSocketRefusal(opened.refusal->code);
+  auto ready = kj::mv(opened.dispatched.ready).eagerlyEvaluate([](kj::Exception&&) {});
+  auto getHttp = opened.dispatched.dispatcher.getHttpServiceRequest().send();
+  co_return co_await coworkerd::deliverManagedWebSocketFrame(getHttp.getHttp(), factory, headers, kj::mv(upload));
 }
 
 // One SQL statement on a database's object (POST /v1/tenants/{t}/databases/{d}/query, forwarded by the control
@@ -9792,23 +9914,13 @@ public:
     auto* relay = find(authority);
     KJ_REQUIRE(relay != nullptr && relay->managedAuthority(epoch(), authority, frame.isClose()),
         "stale Durable Object socket");
-    switch (frame.which()) {
-      case rpc::ThreadedSocketFrame::TEXT:
-        KJ_REQUIRE(frame.getText().size() <= WebSocketRelay::MAX_MESSAGE_BYTES);
-        co_await relay->managedSend(kj::str(frame.getText()));
-        break;
-      case rpc::ThreadedSocketFrame::BINARY: {
-        auto binary = frame.getBinary();
-        KJ_REQUIRE(binary.size() <= WebSocketRelay::MAX_MESSAGE_BYTES);
-        co_await relay->managedSend(kj::heapArray<kj::byte>(kj::arrayPtr(binary.begin(), binary.size())));
-        break;
-      }
-      case rpc::ThreadedSocketFrame::CLOSE: {
-        auto close = frame.getClose();
-        KJ_REQUIRE(close.getReason().size() <= coworkerd::WEBSOCKET_CLOSE_REASON_BYTES);
-        co_await relay->managedSend(kj::WebSocket::Close{close.getCode(), kj::str(close.getReason())});
-        break;
-      }
+    auto output = server.webSockets().copyOutput(frame);
+    context.releaseParams();
+    KJ_IF_SOME(message, output) {
+      co_await relay->managedSend(kj::mv(message));
+    } else {
+      relay->refuseManagedWrite();
+      kj::throwRecoverableException(KJ_EXCEPTION(OVERLOADED, "WebSocket frame capacity"));
     }
   }
 
@@ -10026,8 +10138,13 @@ private:
 class LocalBindingExecutionPolicy final: public coworkerd::IngressExecutionPolicy {
 public:
   LocalBindingExecutionPolicy(ServerCore& server, const kj::HttpHeaderTable& headers,
-      std::shared_ptr<AdmissionSlot> slot, std::string target)
-      : server(server), headers(headers), slot(std::move(slot)), target(std::move(target)) {}
+      std::shared_ptr<AdmissionSlot> slot, std::string target,
+      std::shared_ptr<coworkerd::IngressAttemptMailbox> attempts = {})
+      : server(server), headers(headers), slot(std::move(slot)), target(std::move(target)), attempts(std::move(attempts)) {}
+  void bindSocketOutput(rpc::ManagedSocketOutput::Client output) override {
+    KJ_REQUIRE(attempts != nullptr && slot->durable && !slot->socketOutput.get());
+    slot->socketOutput = kj::heap<coworkerd::ManagedSocketOutput>(attempts->socketOutput(), kj::mv(output));
+  }
   ~LocalBindingExecutionPolicy() noexcept(false) {
     if (rpcStarted && !rpcReleased) server.observeRpcReleased();
   }
@@ -10144,6 +10261,7 @@ private:
   bool rpcStarted = false, rpcReleased = false;
   uint64_t rpcCallsReported = 0;
   std::shared_ptr<coworkerd::BindingUpgradeControl> upgrade;
+  std::shared_ptr<coworkerd::IngressAttemptMailbox> attempts;
 };
 
 // A remote Binding owns no native admission slot on the caller's node.
@@ -10225,6 +10343,50 @@ public:
         dispatcher(server, peerForwarder, factory, headerTable),
         durable(durable) {}
 
+  kj::Promise<OpenEvent> openOnOwner(coworkerd::IngressAttemptOpener& opener, bool& nativeOpened,
+      ServerCore::RootPreparation preparation, std::shared_ptr<AdmissionSlot> slot, std::string target,
+      std::shared_ptr<coworkerd::IngressAttemptMailbox> attempts = {}) {
+    auto grant = server.releaseBindingExecution(preparation);
+    KJ_REQUIRE(grant.has_value(), "local execution requires an owned native grant");
+    auto policy = kj::heap<LocalBindingExecutionPolicy>(server, headerTable, slot, target, std::move(attempts));
+    kj::Maybe<kj::Exception> failure;
+    try { co_await opener.open({std::move(*grant), kj::mv(policy)}); }
+    catch (const kj::Exception& error) { failure = error.clone(); }
+    server.drainExecutionReports();
+    KJ_IF_SOME(error, failure) {
+      try { co_await slot->process->rejectAfterCrash(error.clone()); }
+      catch (const kj::Exception&) {}
+      server.drainExecutionReports();
+      if (slot->durable && slot->process->preExecutionRefusal != coworkerd::PreExecutionRefusal::NONE)
+        co_return OpenEvent{nullptr, kj::READY_NOW, slot->process->preExecutionRefusal};
+      co_return co_await kj::Promise<OpenEvent>(error.clone());
+    }
+    nativeOpened = true;
+    co_return OpenEvent{nullptr, kj::READY_NOW};
+  }
+
+  kj::Promise<coworkerd::BindingPreparationOwner::SocketAdmission> prepareSocket(
+      coworkerd::ManagedWebSocketDelivery frame, coworkerd::IngressAttemptOpener& opener) {
+    using Admission = coworkerd::BindingPreparationOwner::SocketAdmission;
+    if (server.perCallForTest() || server.usesDisposableDurableStorage()) co_return Admission{false, {}};
+    bool opened = false;
+    auto localOpen = [&](ServerCore::RootPreparation preparation, std::shared_ptr<AdmissionSlot> slot) {
+      KJ_REQUIRE(slot->durable && !slot->requestLease && !slot->threadedSql);
+      auto target = slot->process->workerId + "@" + slot->process->versionId;
+      return openOnOwner(opener, opened, kj::mv(preparation), std::move(slot), std::move(target));
+    };
+    kj::Own<WebSocketRelay::SocketDelivery> delivery;
+    auto result = co_await prepareDurableSocket(durable, server, std::move(frame), localOpen, &delivery);
+    if (result.refusal) {
+      KJ_REQUIRE(!opened, "cannot refuse a socket frame after opening it");
+      auto refusal = coworkerd::managedSocketRefusal(result.refusal->code);
+      if (delivery.get()) delivery->complete(refusal);
+      co_return Admission{false, std::move(refusal.terminalCode)};
+    }
+    KJ_REQUIRE(opened, "socket event did not reach its native owner");
+    co_return Admission{true, {}, kj::mv(delivery)};
+  }
+
   kj::Promise<rpc::EventDispatcher::Client> prepareBinding(
       std::shared_ptr<const coworkerd::SelectedIngressRequest> selected,
       coworkerd::IngressAttemptOpener& opener, coworkerd::BindingPreparationOwner::FallbackProps fallbackProps) {
@@ -10233,31 +10395,17 @@ public:
     auto descriptor = message.initRoot<rpc::BindingDescriptor>();
     capnp::JsonCodec json; json.setRejectUnknownFields(true);
     json.decode(kj::StringPtr(selected->binding->c_str()), descriptor);
+    if (selected->bindingSocketObservation) {
+      server.applySocketBindingObservation(descriptor.getParentInvocationId().cStr(), *selected->bindingSocketObservation);
+    }
     const auto target = std::string(descriptor.getWorkerId().cStr()) + "@" + descriptor.getVersionId().cStr();
     const auto startedAt = monotonicTimeMs();
     const double presented = descriptor.getExpiresAtMonotonicMs();
     const double rpcDeadline = selected->bindingRpc
         ? (presented > 0 ? presented : server.rootDeadline()) : 0;
     bool nativeOpened = false;
-    auto localOpen = [&](ServerCore::RootPreparation preparation, std::shared_ptr<AdmissionSlot> slot)
-        -> kj::Promise<OpenEvent> {
-      auto grant = server.releaseBindingExecution(preparation);
-      KJ_REQUIRE(grant.has_value(), "local Binding preparation requires an owned native grant");
-      auto policy = kj::heap<LocalBindingExecutionPolicy>(server, headerTable, slot, target);
-      kj::Maybe<kj::Exception> failure;
-      try { co_await opener.open({std::move(*grant), kj::mv(policy)}); }
-      catch (const kj::Exception& error) { failure = error.clone(); }
-      server.drainExecutionReports();
-      KJ_IF_SOME(error, failure) {
-        try { co_await slot->process->rejectAfterCrash(error.clone()); }
-        catch (const kj::Exception&) {}
-        server.drainExecutionReports();
-        if (slot->durable && slot->process->preExecutionRefusal != coworkerd::PreExecutionRefusal::NONE)
-          co_return OpenEvent{nullptr, kj::READY_NOW, slot->process->preExecutionRefusal};
-        co_return co_await kj::Promise<OpenEvent>(error.clone());
-      }
-      nativeOpened = true;
-      co_return OpenEvent{nullptr, kj::READY_NOW};
+    auto localOpen = [&](ServerCore::RootPreparation preparation, std::shared_ptr<AdmissionSlot> slot) {
+      return openOnOwner(opener, nativeOpened, kj::mv(preparation), std::move(slot), target, selected->attempts);
     };
     auto openPeer = [&](std::string node, coworkerd::RemotePeerAttempt attempt,
         std::shared_ptr<coworkerd::RequestLease> caller) -> kj::Promise<InvocationAttempt> {
@@ -10778,6 +10926,10 @@ public:
           return rpc::ThreadedBootstrap::Client(kj::mv(owned));
         }()), rpcServer(kj::cp(bootstrap)) {}
 
+  kj::Promise<SocketAdmission> prepareSocket(
+      coworkerd::ManagedWebSocketDelivery frame, coworkerd::IngressAttemptOpener& opener) override {
+    return preparation->prepareSocket(std::move(frame), opener);
+  }
   void observeRpcFailure(const std::string& code) override { preparation->observeRpcFailure(code); }
   kj::Promise<rpc::EventDispatcher::Client> prepareBinding(
       std::shared_ptr<const coworkerd::SelectedIngressRequest> selected,
@@ -10861,6 +11013,7 @@ private:
     }
     auto entries = coworkerd::json::field(json, "lines");
     KJ_REQUIRE(entries.isArray(), "a log post holds {workerId, versionId, invocationId, lines}");
+    if (!invocationId.empty()) server.observeSocketLogEvents(invocationId);
     std::string lines;
     uint64_t kept = 0, cut = 0;
     ServerCore::LogBudget own;
@@ -11089,6 +11242,7 @@ private:
       pathMark(timing, "response-headers");
       started = true;
       auto socket = client.acceptWebSocket(headers);
+      server.webSockets().accountReceive(*socket);
       requestLease->beginDrain();
       // The local execution relay owns the client socket through the close.
       if (localUpgrade) return socket;
@@ -11102,7 +11256,7 @@ private:
       auto pipe = kj::newWebSocketPipe();
       relay = kj::heap<WebSocketRelay>(server.webSockets(), server.clock(), WebSocketRegistry::Role::INGRESS, std::move(identity),
           kj::mv(socket), kj::mv(pipe.ends[1]), WebSocketRelay::Hooks{
-            .propagateAbruptClose = true});
+            .propagateAbruptClose = true, .clientReceiveBudgeted = true});
       relayTask = relay->run().then([this]() { complete(); }, [this](kj::Exception&&) { complete(); }).eagerlyEvaluate(nullptr);
       return kj::mv(pipe.ends[0]);
     }
@@ -11610,8 +11764,261 @@ struct PreparedIngressLifetime {
   ServerCore& server;
   SharedPathTiming timing;
   std::shared_ptr<coworkerd::RequestLease> lease;
+  std::unique_ptr<IngressWebSocket> socket;
+  std::shared_ptr<coworkerd::IngressAttemptMailbox> attempts;
   std::shared_ptr<std::atomic<int64_t>> releasedAtNanos;
   bool nativeLeaseReports = false, ended = false;
+};
+
+// This CONTROL registration owns policy and the node-wide place. Neither
+// end of the upgraded connection is present here.
+class AcceptingSocketRegistration final: public WebSocketRegistry::Relay {
+public:
+  AcceptingSocketRegistration(ServerCore& server, std::shared_ptr<AdmissionSlot> slot,
+      std::shared_ptr<PreparedIngressLifetime> life, std::shared_ptr<coworkerd::WebSocketPolicyReports> reports,
+      double preparedAt = monotonicTimeMs())
+      : server(server), slot(std::move(slot)), life(std::move(life)), reports(std::move(reports)),
+        invocation(this->slot ? this->slot->process->invocationId : this->life->socket->treeId),
+        leaseGeneration(this->slot ? this->slot->leaseGeneration : InvocationLeaseGeneration{}), preparedAt(preparedAt) {
+    identity.nodeId = server.placementConfig().serverId;
+    if (this->slot) {
+      const auto& process = *this->slot->process;
+      role = WebSocketRegistry::Role::EXECUTION;
+      alsoIngress = this->life != nullptr;
+      tenant = coworkerd::tenantOf(process.workerId);
+      processId = process.processId;
+      generation = process.generation;
+      identity.workerId = process.workerId;
+      identity.versionId = process.versionId;
+      identity.treeId = process.treeId;
+      identity.invocationId = invocation;
+      identity.peerNodeId = alsoIngress ? identity.nodeId : this->slot->ingressNodeId;
+      identity.forwarded = !identity.peerNodeId.empty() && identity.peerNodeId != identity.nodeId;
+    } else {
+      const auto& ingress = *this->life->socket;
+      tenant = ingress.tenant;
+      identity.workerId = ingress.workerId;
+      identity.versionId = ingress.versionId;
+      identity.treeId = ingress.treeId;
+      identity.forwarded = true;
+      identity.peerNodeId = ingress.executingNodeId;
+    }
+  }
+  ~AcceptingSocketRegistration() {
+    handoff = kj::none;
+    if (!registered) return;
+    if (auto terminal = reports->takeTerminal()) {
+      close(*terminal);
+    } else {
+      const auto observedAt = life && life->releasedAtNanos ? life->releasedAtNanos->load(std::memory_order_acquire) : -1;
+      close({observedAt < 0 ? server.clock().now() : kj::origin<kj::TimePoint>() + observedAt * kj::NANOSECONDS, true});
+    }
+  }
+  coworkerd::OpenedAcceptingWebSocket open(kj::StringPtr protocol,
+      rpc::IngressExecutionControl::AcceptingWebSocket::Client nextOwner, std::string_view handoffNonce,
+      std::shared_ptr<coworkerd::ManagedSocketWriteSlot> peerOutput = {}) {
+    KJ_REQUIRE(!registered && (life ? life->socket != nullptr : slot != nullptr) && !server.draining() &&
+        !requestLeaseEnded(life ? life->lease : slot->requestLease),
+        "accepting WebSocket preparation is no longer live");
+    owner = kj::mv(nextOwner);
+    startedAt = monotonicTimeMs();
+    identity.protocol = protocol.cStr();
+    identity.handshakeMs = startedAt - (life ? life->socket->receivedAtMonotonicMs : preparedAt);
+    if (!slot) {
+      server.webSockets().opened(*this);
+      registered = true;
+      life->lease->beginDrain();
+      WebSocketRelay::logConnection(role, identity, tenant, processId, generation);
+      return {invocation, false, false};
+    }
+    if (alsoIngress) identity.ingressHandshakeMs = identity.handshakeMs;
+    slot->decide(true);
+    slot->process->setWebSocketUpgraded(true);
+    server.holdLease(invocation, leaseGeneration);
+    KJ_REQUIRE(server.holdsSocketLease(invocation, leaseGeneration), "accepting WebSocket lost its invocation lease");
+    server.registerSocketReports(invocation, *reports, leaseGeneration);
+    server.webSockets().opened(*this);
+    registered = true;
+    slot->report(101, "");
+    slot->finish();
+    if (alsoIngress) WebSocketRelay::logConnection(WebSocketRegistry::Role::INGRESS, identity, tenant, processId, generation);
+    WebSocketRelay::logConnection(role, identity, tenant, processId, generation);
+    phaseTiming("websocket-accepting-open", life ? life->socket->receivedAtMonotonicMs : preparedAt, slot->process);
+    auto& registry = server.webSockets();
+    if (!slot->root || slot->durable || (life ? !life->attempts : !peerOutput) ||
+        !registry.canPrepareOrdinaryHandoff(handoffNonce, invocation, leaseGeneration)) return {invocation, false};
+    auto proof = registry.proveOrdinaryHandoff(handoffNonce, invocation, leaseGeneration);
+    registry.checkReplayedHandoffForTest(handoffNonce, invocation, leaseGeneration);
+    if (proof.ready) proof.awaitingHome = kj::Promise<std::string>(std::string(proof.ready->managedId()));
+    KJ_IF_SOME(wait, proof.awaitingHome) {
+      auto output = life ? life->attempts->socketOutput() : std::move(peerOutput);
+      handoff = kj::mv(wait).then([this, expires = proof.expiresAt, output = std::move(output)](std::string id) {
+        return moveToHome(std::move(id), expires, output);
+      }).eagerlyEvaluate([](kj::Exception&&) {});
+      return {invocation, true};
+    }
+    return {invocation, false};
+  }
+  void consume(coworkerd::WebSocketPolicyReports::Progress progress) {
+    if (slot && !settlementObserved) {
+      using End = coworkerd::WebSocketPolicyReports::WorkerEnd;
+      auto result = reports->workerEnd();
+      if (result == End::TIMED_OUT) {
+        phaseTiming("websocket-workerd-grace-expired", startedAt, slot->process);
+        settlementObserved = true;
+      } else if (result == End::COMPLETED || (committed && result == End::DISCONNECTED)) {
+        phaseTiming(result == End::COMPLETED ? "websocket-workerd-complete" :
+            "websocket-workerd-handoff-disconnected", startedAt, slot->process);
+        settlementObserved = true;
+      }
+    }
+    if (!registered) return;
+    if (slot) server.receiveSocketMessage(invocation, leaseGeneration, progress.latest, true);
+    if (progress.closed) {
+      if (auto terminal = reports->takeTerminal()) close(*terminal);
+    }
+  }
+  void goAway(const std::string& cause) override {
+    if (!registered || closeCommand != kj::none) return;
+    auto request = owner.goAwayRequest();
+    request.setCause(cause.c_str());
+    closeCommand = request.send().ignoreResult().eagerlyEvaluate([](kj::Exception&&) {});
+  }
+  const coworkerd::DurableLog::ObjectIdentity* durableIdentity() const override { return nullptr; }
+  std::string_view peerNode() const override { return identity.peerNodeId; }
+
+private:
+  bool mayTransfer() const {
+    return registered && closeCommand == kj::none && !server.draining() &&
+        server.holdsSocketLease(invocation, leaseGeneration);
+  }
+  kj::Promise<void> moveToHome(std::string id, double expires,
+      std::shared_ptr<coworkerd::ManagedSocketWriteSlot> outputSlot) {
+    if (id.empty()) co_return;
+    auto& registry = server.webSockets();
+    bool deferred = false;
+    KJ_DEFER(if (!committed) registry.recordHandoffDisposition(
+        deferred ? "local-deferred-client-ended" : "local-attempt-cancelled"));
+    for (uint64_t token = 1; token != 0; ++token) {
+      // Let the accepting loop consume the 101 decision before asking it
+      // to pause. Each offer expires independently on that loop.
+      co_await server.clock().afterDelay(token == 1 ? kj::MILLISECONDS : 20 * kj::MILLISECONDS);
+      if (!mayTransfer()) co_return;
+      auto* found = registry.managedSocket(id);
+      if (!found || found->tenant != tenant) co_return;
+      auto& home = kj::downcast<WebSocketRelay>(*found);
+      if (!home.canAcceptLocalHandoff(true)) co_return;
+      if (monotonicTimeMs() >= expires && !deferred) {
+        registry.recordHandoffDisposition("local-deferred-busy");
+        deferred = true;
+      }
+      if (home.parked() && !deferred) {
+        co_await home.onHandoffProgress().exclusiveJoin(server.clock().afterDelay(
+            int64_t(std::max(0.0, expires - monotonicTimeMs())) * kj::MILLISECONDS));
+        continue;
+      }
+      if (home.parked()) {
+        co_await home.onHandoffProgress();
+        continue;
+      }
+      auto prepare = owner.prepareHandoffRequest();
+      prepare.setOffer(token);
+      auto paused = co_await prepare.send();
+      if (!paused.getReady()) continue;
+      if (mayTransfer()) {
+        auto* current = registry.managedSocket(id);
+        if (current && current->tenant == tenant) {
+          auto input = kj::downcast<WebSocketRelay>(*current).pauseForIngress(
+              {paused.getToWorker(), paused.getToClient()});
+          if (input) {
+            KJ_DEFER(input->switching.reset());
+            auto commit = owner.commitHandoffRequest();
+            commit.setOffer(token);
+            commit.setToWorker(paused.getToWorker());
+            commit.setToClient(paused.getToClient());
+            auto reply = co_await commit.send();
+            if (reply.getCommitted()) {
+              auto output = kj::heap<coworkerd::ManagedSocketOutput>(std::move(outputSlot), reply.getOwner());
+              if (!mayTransfer() || !input->relay || registry.managedSocket(id) != input->relay ||
+                  !input->relay->canAcceptLocalHandoff(true)) {
+                // Commit is irreversible. The old transport no longer handles
+                // goAway(). Keep the replacement alive for the close write.
+                registry.keepManagedTransport(coworkerd::closeUnadoptedSocket(server.clock(),
+                    kj::mv(output), server.draining()));
+                co_return;
+              }
+              kj::Own<void> reservation;
+              if (life) reservation = kj::heap<std::unique_ptr<IngressWebSocket>>(std::move(life->socket));
+              input->relay->commitIngress(*this, identity.handshakeMs, kj::mv(output), kj::mv(reservation));
+              committed = input;
+              phaseTiming("websocket-accepting-handoff", startedAt, slot->process);
+              slot->process->retireWebSocketBridge();
+              registry.recordHandoffDisposition(life ? "local-committed" : "forwarded-committed");
+              registry.recordHandoffDisposition(life ? "local-committed-after-101" : "forwarded-committed-after-101");
+              co_return;
+            }
+          }
+        }
+      }
+      auto cancel = owner.cancelHandoffRequest();
+      cancel.setOffer(token);
+      co_await cancel.send();
+    }
+  }
+  void close(const coworkerd::WebSocketPolicyReports::Terminal& terminal) {
+    registered = false;
+    WebSocketRegistry::Ended ended{terminal.code, terminal.direction.data(), terminal.cause.data(),
+        terminal.toWorker, terminal.toClient};
+    if (ended.direction.empty()) ended.direction = "node";
+    if (ended.cause.empty() && terminal.abandoned) ended.cause = slot ? "ingress-lost" : "client-lost";
+    const auto duration = monotonicTimeMs() - startedAt;
+    if (!slot) {
+      server.webSockets().closed(*this, ended);
+      WebSocketRelay::logConnection(role, identity, tenant, processId, generation, &ended, terminal.reason.data(), duration);
+      life->socket.reset();
+      return;
+    }
+    if (!settlementObserved && ended.cause == "grace") {
+      phaseTiming("websocket-workerd-grace-expired", startedAt, slot->process);
+      settlementObserved = true;
+    }
+    server.unregisterSocketReports(invocation);
+    if (committed) {
+      server.webSockets().closed(*this, ended, {}, true);
+      auto& release = committed->local->bindingCanRetire;
+      if (release->isWaiting()) release->fulfill();
+      server.releaseLease(invocation, leaseGeneration, terminal.observedAt, terminal.abandoned);
+      return;
+    }
+    auto ingress = ended;
+    if (ended.cause == "ingress-lost") ingress.cause = "client-lost";
+    else if (ended.cause == "rotation" || ended.cause == "limit" || ended.cause == "worker-lost") {
+      if (ingress.direction == "node") ingress.direction = "worker";
+      ingress.cause.clear();
+    }
+    server.webSockets().closed(*this, ended, ingress);
+    WebSocketRelay::logConnection(role, identity, tenant, processId, generation, &ended, terminal.reason.data(), duration);
+    if (alsoIngress) {
+      WebSocketRelay::logConnection(WebSocketRegistry::Role::INGRESS, identity, tenant, processId, generation,
+          &ingress, terminal.reason.data(), duration);
+    }
+    server.releaseLease(invocation, leaseGeneration, terminal.observedAt, terminal.abandoned);
+    if (life) life->socket.reset();
+  }
+  ServerCore& server;
+  std::shared_ptr<AdmissionSlot> slot;
+  std::shared_ptr<PreparedIngressLifetime> life;
+  std::shared_ptr<coworkerd::WebSocketPolicyReports> reports;
+  std::string invocation;
+  InvocationLeaseGeneration leaseGeneration;
+  WebSocketRelay::Identity identity;
+  const double preparedAt;
+  double startedAt = 0;
+  rpc::IngressExecutionControl::AcceptingWebSocket::Client owner = nullptr;
+  kj::Maybe<kj::Promise<void>> closeCommand;
+  bool registered = false, settlementObserved = false;
+  std::shared_ptr<WebSocketRelay::ManagedInput> committed;
+  kj::Maybe<kj::Promise<void>> handoff;
 };
 
 class PreparedIngressResponseService final: public kj::HttpService {
@@ -11632,14 +12039,38 @@ private:
 class LocalIngressExecutionPolicy final: public coworkerd::IngressExecutionPolicy {
 public:
   LocalIngressExecutionPolicy(ServerCore& server, const kj::HttpHeaderTable& headers,
-      std::shared_ptr<AdmissionSlot> slot, std::shared_ptr<PreparedIngressLifetime> life, std::string target)
-      : server(server), headers(headers), slot(std::move(slot)), life(std::move(life)), target(std::move(target)) {}
+      std::shared_ptr<AdmissionSlot> slot, std::shared_ptr<PreparedIngressLifetime> life, std::string target,
+      std::shared_ptr<coworkerd::WebSocketPolicyReports> socketReports = {},
+      std::shared_ptr<coworkerd::ManagedSocketWriteSlot> peerOutput = {})
+      : server(server), headers(headers), slot(std::move(slot)), life(std::move(life)), target(std::move(target)),
+        socketReports(std::move(socketReports)), peerOutput(std::move(peerOutput)) {}
   kj::Promise<void> watchExit() override {
     auto exit = slot->process->onExit().exclusiveJoin(server.ingressCutoff());
-    if (life->lease) exit = kj::mv(exit).exclusiveJoin(life->lease->whenClosed().then([]() -> kj::Promise<void> {
+    const auto& lease = life ? life->lease : slot->requestLease;
+    if (lease) exit = kj::mv(exit).exclusiveJoin(lease->whenClosed().then([this]() -> kj::Promise<void> {
+      if (socket) return kj::NEVER_DONE;
       return KJ_EXCEPTION(DISCONNECTED, "caller lease ended during execution");
     }));
     return exit;
+  }
+  coworkerd::OpenedAcceptingWebSocket openWebSocket(kj::StringPtr protocol,
+      rpc::IngressExecutionControl::AcceptingWebSocket::Client owner, std::string_view handoffNonce) override {
+    KJ_REQUIRE(socketReports != nullptr && (!life || life->socket != nullptr) && socket == nullptr,
+        "ingress has no reserved WebSocket preparation");
+    server.drainExecutionReports();
+    auto registration = std::make_unique<AcceptingSocketRegistration>(server, slot, life, socketReports, preparedAt);
+    auto opened = registration->open(protocol, kj::mv(owner), handoffNonce, std::move(peerOutput));
+    socket = std::move(registration);
+    return opened;
+  }
+  void webSocketProgress(coworkerd::WebSocketPolicyReports::Progress progress) override {
+    KJ_REQUIRE(socket != nullptr);
+    socket->consume(progress);
+  }
+  std::string webSocketLimit() override {
+    KJ_REQUIRE(socket != nullptr);
+    slot->process->snapshotAfterFailure();
+    return limitCode();
   }
   kj::Promise<coworkerd::IngressFailureResolution> failure(coworkerd::IngressExecutionFailure value) override {
     server.drainExecutionReports();
@@ -11676,9 +12107,11 @@ public:
     // preserve their order even if CONTROL was delayed. Do not start a second
     // lease deadline from receipt time (or replace a prior cancellation).
     server.drainExecutionReports();
-    life->end();
-    pathMark(life->timing, "response-end");
-    if (life->timing) life->timing->emit();
+    if (life) {
+      life->end();
+      pathMark(life->timing, "response-end");
+      if (life->timing) life->timing->emit();
+    }
   }
   void lateFailure(coworkerd::IngressExecutionFailure value, uint64_t completedAt) override {
     server.drainExecutionReports();
@@ -11702,6 +12135,10 @@ private:
   std::shared_ptr<AdmissionSlot> slot;
   std::shared_ptr<PreparedIngressLifetime> life;
   std::string target;
+  std::shared_ptr<coworkerd::WebSocketPolicyReports> socketReports;
+  std::shared_ptr<coworkerd::ManagedSocketWriteSlot> peerOutput;
+  const double preparedAt = monotonicTimeMs();
+  std::unique_ptr<AcceptingSocketRegistration> socket;
 };
 
 // One shared owner for both halves of ServerCore::proxyIngress(true/false) so
@@ -11729,19 +12166,34 @@ class RemoteIngressExecutionPolicy final: public coworkerd::IngressExecutionPoli
 public:
   RemoteIngressExecutionPolicy(ServerCore& server, const kj::HttpHeaderTable& headers,
       std::shared_ptr<PreparedIngressLifetime> life, std::string targetServerId,
-      std::string targetKey, double deadline, std::shared_ptr<ProxyIngressState> proxyState)
+      std::string targetKey, double deadline, std::shared_ptr<ProxyIngressState> proxyState,
+      std::shared_ptr<coworkerd::WebSocketPolicyReports> socketReports)
       : server(server), headers(headers), life(std::move(life)),
         targetServerId(std::move(targetServerId)), targetKey(std::move(targetKey)),
-        deadline(deadline), proxyState(std::move(proxyState)) {}
+        deadline(deadline), proxyState(std::move(proxyState)), socketReports(std::move(socketReports)) {}
   ~RemoteIngressExecutionPolicy() noexcept(false) override {
     if (proxyState) proxyState->deactivate();
   }
   kj::Promise<void> watchExit() override {
     auto exit = server.ingressCutoff();
-    if (life->lease) exit = kj::mv(exit).exclusiveJoin(life->lease->whenClosed().then([]() -> kj::Promise<void> {
+    if (life->lease) exit = kj::mv(exit).exclusiveJoin(life->lease->whenClosed().then([this]() -> kj::Promise<void> {
+      if (socket) return kj::NEVER_DONE;
       return KJ_EXCEPTION(DISCONNECTED, "caller lease ended during execution");
     }));
     return exit;
+  }
+  coworkerd::OpenedAcceptingWebSocket openWebSocket(kj::StringPtr protocol,
+      rpc::IngressExecutionControl::AcceptingWebSocket::Client owner, std::string_view handoffNonce) override {
+    KJ_REQUIRE(socketReports != nullptr && life->socket != nullptr && life->socket->forwarded && socket == nullptr,
+        "peer ingress has no reserved WebSocket preparation");
+    auto registration = std::make_unique<AcceptingSocketRegistration>(server, nullptr, life, socketReports);
+    auto opened = registration->open(protocol, kj::mv(owner), handoffNonce);
+    socket = std::move(registration);
+    return opened;
+  }
+  void webSocketProgress(coworkerd::WebSocketPolicyReports::Progress progress) override {
+    KJ_REQUIRE(socket != nullptr);
+    socket->consume(progress);
   }
   kj::Promise<coworkerd::IngressFailureResolution> failure(coworkerd::IngressExecutionFailure value) override {
     auto error = coworkerd::tagRpcError(
@@ -11757,6 +12209,7 @@ public:
     co_return refusal(503, "RESULT_UNCERTAIN", reason, deadline);
   }
   void responseDone(int64_t, uint64_t) override {
+    life->socket.reset();
     life->end();
     pathMark(life->timing, "response-end");
     if (life->timing) life->timing->emit();
@@ -11779,6 +12232,8 @@ private:
   std::string targetKey;
   double deadline;
   std::shared_ptr<ProxyIngressState> proxyState;
+  std::shared_ptr<coworkerd::WebSocketPolicyReports> socketReports;
+  std::unique_ptr<AcceptingSocketRegistration> socket;
 };
 
 class GatewayService final: public coworkerd::SelectedIngressOwner, public kj::HttpServerCallbacks {
@@ -11831,7 +12286,11 @@ public:
       co_return std::nullopt;
     kj::HttpHeaders headers(headerTable);
     for (const auto& [name, value]: selected->http->headers) headers.addPtrPtr(name.c_str(), value.c_str());
-    if (headers.isWebSocket()) co_return std::nullopt;
+    // Service Binding upgrades have their own receiving-loop transport.
+    // Only a direct Durable Object call can offer this root a managed socket.
+    if (headers.isWebSocket() && (!selected->socketReports || selection.version->hasDurableObjects())) {
+      co_return std::nullopt;
+    }
     auto life = std::make_shared<PreparedIngressLifetime>(server);
     selected->http->wait.finish();
     life->releasedAtNanos = selected->releasedAtNanos;
@@ -12008,7 +12467,7 @@ private:
       }
       opened.ready = kj::READY_NOW;
       co_await owner.forwarder.forward(std::move(opened), method, kj::str("http://", host.c_str(), url),
-          headers.clone(), body, response, life->lease, life->timing, local.targetKey, {});
+          headers.clone(), body, response, life->lease, life->timing, local.targetKey, std::move(life->socket));
     }
   private:
     GatewayService& owner;
@@ -12035,7 +12494,7 @@ private:
       auto tracked = kj::heap<TrackingHttpResponse>(response);
       auto exchange = owner.forwarder.forward({std::move(dispatcher), kj::READY_NOW}, method,
           kj::str("http://", host.c_str(), url), headers.clone(), body, *tracked, life->lease,
-          life->timing, target, {}).exclusiveJoin(owner.server.ingressCutoff());
+          life->timing, target, std::move(life->socket)).exclusiveJoin(owner.server.ingressCutoff());
       return exchange.catch_([this, ptr = tracked.get()](kj::Exception&& error) {
         return owner.requestFailure(*ptr, kj::mv(error));
       }).attach(kj::mv(tracked), kj::defer([life = life] { life->end(); }));
@@ -12076,19 +12535,42 @@ private:
     }
     if (life->timing) life->timing->target = selection.version->key();
     pathMark(life->timing, "route");
-    if (auto refused = server.nodeDaemonMemoryRefusal(true, false)) co_return reject(*refused);
+    const bool upgrade = selected->socketReports != nullptr;
+    const auto tenant = coworkerd::tenantOf(selection.version->workerId);
+    if (auto refused = server.nodeDaemonMemoryRefusal(true, upgrade)) {
+      if (upgrade) server.webSockets().noteRefusal(tenant);
+      co_return reject(*refused);
+    }
+    if (upgrade) {
+      auto& sockets = server.webSockets();
+      life->attempts = selected->attempts;
+      life->socket = std::make_unique<IngressWebSocket>(sockets, tenant);
+      if (!life->socket->reserved) {
+        auto refused = server.refusal("WEBSOCKET_NODE_CAPACITY", sockets.fullReason(), 503, true);
+        refused.inFlight = sockets.inUse();
+        refused.limit = sockets.limit();
+        refused.notExecuted = refused.retryable = true;
+        co_return reject(refused);
+      }
+      life->socket->workerId = selection.version->workerId;
+      life->socket->versionId = selection.version->versionId;
+    }
     life->lease = std::make_shared<coworkerd::RequestLease>(server.clock());
     if (server.placementConfig().ingressPlacement && !server.placementConfig().hasPlacement(selection.version->workerId)) {
       KJ_REQUIRE(opener != nullptr);
       auto allocation = server.allocateRoot(selection.pins, deadline);
+      allocation.webSocketUpgrade = upgrade;
       allocation.requestLease = life->lease; allocation.timing = life->timing;
+      if (life->socket) life->socket->treeId = allocation.treeId;
       pathMark(life->timing, "allocate-root");
       bool proxy = false, nativeOpened = false, peerOpened = false;
       auto open = [&](ServerCore::RootPreparation preparation, std::shared_ptr<AdmissionSlot> slot)
           -> kj::Promise<OpenEvent> {
         auto grant = server.releaseIngressExecution(preparation);
         if (!grant) co_return server.startExecutionPreparation(kj::mv(preparation));
-        auto policy = kj::heap<LocalIngressExecutionPolicy>(server, headerTable, slot, life, selection.version->key());
+        if (upgrade) server.markSocketHandoffParent(slot->process->invocationId, slot->leaseGeneration);
+        auto policy = kj::heap<LocalIngressExecutionPolicy>(server, headerTable, slot, life, selection.version->key(),
+            selected->socketReports);
         life->nativeLeaseReports = true;
         kj::Maybe<kj::Exception> failure;
         try { co_await opener->open({std::move(*grant), kj::mv(policy)}); }
@@ -12149,7 +12631,7 @@ private:
           auto proxyState = std::make_shared<ProxyIngressState>(server);
           auto policy = kj::heap<RemoteIngressExecutionPolicy>(
               server, headerTable, life, targetServerId, selection.version->key(),
-              invocation.expiresAtMonotonicMs, proxyState);
+              invocation.expiresAtMonotonicMs, proxyState, selected->socketReports);
           auto outcome = co_await opener->openPeer(std::move(attempt), kj::mv(policy));
           if (outcome.remoteInvocationBytes != 0) {
             server.observeRemoteInvocationSize(outcome.remoteInvocationBytes, outcome.remoteInvocationPinCount);
@@ -12159,6 +12641,10 @@ private:
             case Outcome::ACCEPTED:
               proxyState->activate();
               life->nativeLeaseReports = true;
+              if (life->socket) {
+                life->socket->forwarded = true;
+                life->socket->executingNodeId = targetServerId;
+              }
               peerOpened = true;
               co_return InvocationAttempt{nullptr, std::nullopt, false, false,
                   outcome.attemptStartedAtMs, outcome.sessionOpenedAtMs, identity};
@@ -12204,11 +12690,17 @@ private:
           KJ_UNREACHABLE;
         };
       }
-      auto dispatcher = co_await peerForwarder.place(selection.version, allocation, &proxy, nullptr, open, remoteOpen);
+      std::string placedOn;
+      auto dispatcher = co_await peerForwarder.place(selection.version, allocation, &proxy,
+          upgrade ? &placedOn : nullptr, open, remoteOpen);
       if (nativeOpened || peerOpened) {
         KJ_REQUIRE(!nativeOpened || !proxy);
         server.recordHttpForward(true);
         co_return coworkerd::PreparedIngressResult(coworkerd::PreparedIngressOpened{});
+      }
+      if (life->socket) {
+        life->socket->forwarded = proxy;
+        life->socket->executingNodeId = std::move(placedOn);
       }
       co_return coworkerd::PreparedIngressResult(coworkerd::PreparedIngressHttp{
           kj::heap<PreparedPlacedHttp>(*this, std::move(dispatcher), life, selected->host,
@@ -12220,11 +12712,14 @@ private:
       co_return preparedResponse(failure.status, std::move(failure.body), life);
     }
     auto& local = localResult.get<LocalRootExecution>();
+    if (life->socket) life->socket->treeId = local.slot->process->treeId;
     try {
       auto grant = server.releaseIngressExecution(local.preparation);
       if (grant) {
+        if (upgrade) server.markSocketHandoffParent(local.slot->process->invocationId, local.slot->leaseGeneration);
         life->nativeLeaseReports = true;
-        auto policy = kj::heap<LocalIngressExecutionPolicy>(server, headerTable, local.slot, life, local.targetKey);
+        auto policy = kj::heap<LocalIngressExecutionPolicy>(server, headerTable, local.slot, life, local.targetKey,
+            selected->socketReports);
         server.recordHttpForward(true);
         co_return coworkerd::PreparedIngressResult(coworkerd::PreparedIngressExecution{std::move(*grant), kj::mv(policy)});
       }
@@ -13465,7 +13960,7 @@ public:
         server.observePeerLegacyFallback();
         co_return server.startExecutionPreparation(kj::mv(preparation));
       }
-      auto policy = kj::heap<LocalBindingExecutionPolicy>(server, headerTable, slot, slot->process->workerId);
+      auto policy = kj::heap<LocalBindingExecutionPolicy>(server, headerTable, slot, slot->process->workerId, selected->attempts);
       kj::Maybe<kj::Exception> failure;
       try { co_await opener->open({std::move(*grant), kj::mv(policy)}); }
       catch (const kj::Exception& error) { failure = error.clone(); }
@@ -13572,6 +14067,17 @@ public:
       results.setOutcome(Outcome::CAPACITY);
       co_return;
     }
+    std::optional<rpc::IngressExecutionControl::Client> socketControl;
+    if (req->webSocketUpgrade) {
+      KJ_REQUIRE(req->socketReports != nullptr, "peer WebSocket preparation has no report reservation");
+      socketControl = coworkerd::newIngressExecutionControl(kj::heap<LocalIngressExecutionPolicy>(
+          server, headerTable, slot, nullptr, admitted.version->key(), req->socketReports, req->socketOutput),
+          factory, memory);
+      if (!socketControl) {
+        results.setOutcome(Outcome::CAPACITY);
+        co_return;
+      }
+    }
     try {
       auto targetKey = admitted.version->key();
       auto prepared = server.prepareForwarded(std::move(admitted.version), req->treeId, req->parentInvocationId,
@@ -13586,6 +14092,7 @@ public:
         results.setOutcome(Outcome::LEGACY);
         co_return;
       }
+      if (req->webSocketUpgrade) server.markSocketHandoffParent(slot->process->invocationId, slot->leaseGeneration);
       auto control = rpc::PeerExecutionControl::Client(kj::heap<PeerExecutionControlServer>(
           server, headerTable, factory, slot,
           req->treeId, req->parentInvocationId, std::move(targetKey), req->ingressRoot, std::move(credit)));
@@ -13594,6 +14101,7 @@ public:
         server.observePeerLoopGrant();
         results.setOutcome(Outcome::NATIVE_GRANT);
         results.setControl(kj::mv(control));
+        if (socketControl) results.setSocketControl(kj::mv(*socketControl));
         co_return;
       }
       if (published == coworkerd::ExecutionGrantHandoff::Published::CANCELLED) {
@@ -14123,8 +14631,17 @@ int run(Launch launch) {
   DurableDispatch durable(server, peerForwarder, shards, logPort, alarmSchedule, httpOverCapnpFactory, *headerTable, timer);
   KJ_DEFER(runtime.dropPendingAdmissions());
   KJ_DEFER(server.webSockets().stopManagedTransports());
-  server.setDurableSocketDispatch([&durable, &server, &httpOverCapnpFactory, &headerTable](DurableSocketEvent event) {
-    return deliverDurableSocket(durable, server, httpOverCapnpFactory, *headerTable, std::move(event));
+  BindingDispatch::LocalOpen socketOpen;
+  if (forwardingCount != 0 && !server.usesDisposableDurableStorage() && !server.perCallForTest()) {
+    socketOpen = [&server](ServerCore::RootPreparation preparation, std::shared_ptr<AdmissionSlot> slot)
+        -> kj::Promise<OpenEvent> {
+      return server.openManagedSocketEvent(kj::mv(preparation), std::move(slot));
+    };
+  }
+  server.setDurableSocketDispatch([&durable, &server, &httpOverCapnpFactory, &headerTable, socketOpen](
+      coworkerd::ManagedWebSocketDelivery frame, kj::Own<coworkerd::ManagedWebSocketUpload> upload) {
+    return deliverDurableSocket(prepareDurableSocket(durable, server, std::move(frame), socketOpen),
+        httpOverCapnpFactory, *headerTable, kj::mv(upload));
   });
   alarmSchedule.setAlarmTakeoverHook([&shards, &server](std::string ns, uint32_t shard, uint32_t waited) {
     const auto owner = server.namespaceOwner(ns);
@@ -14423,7 +14940,8 @@ int run(Launch launch) {
         httpOverCapnpFactory, desiredState->ingressRoutingPublication(),
         std::move(listenPlan), forwardingCount, server.placementConfig().ingressKeepalive, invocationSockets,
         runtime.invocationMemoryBudget(), &bindingRpc, bindingLoopAddresses, std::move(peerConfig),
-        environmentUnsigned("COWORKERD_FORWARDING_HEADER_FOR_TEST", 0, 1) == 1);
+        environmentUnsigned("COWORKERD_FORWARDING_HEADER_FOR_TEST", 0, 1) == 1,
+        server.webSockets().frameBudget());
     peerForwarder.setExtraMessageCounts([&forwarding]() {
       return forwarding ? std::pair{forwarding->peerMessagesSent(), forwarding->peerMessagesReceived()}
                         : std::pair<uint64_t, uint64_t>{0, 0};

@@ -12,6 +12,7 @@
 #include "durable-transaction.h"
 #include "durable-shards.h"
 #include "parked-websocket.h"
+#include "managed-websocket-delivery.h"
 #include "websocket-handoff-progress.h"
 #include "recovery-history.h"
 
@@ -23,6 +24,7 @@
 #include <capnp/message.h>
 #include <kj/async-io.h>
 #include <kj/timer.h>
+#include <barrier>
 #include <poll.h>
 #include <sys/socket.h>
 #ifdef __linux__
@@ -540,6 +542,134 @@ struct DurableLogChannelTest {
     KJ_REQUIRE(!durableSocketRefusal(123, true).has_value());
     KJ_REQUIRE(durableSocketRefusal(124, true)->code == 1002);
     KJ_REQUIRE(durableSocketRefusal(0, false)->code == 1013);
+
+    DurableSocketFrameBudget shared(8);
+    std::barrier phase(3);
+    auto reserve = [&](bool& admitted) {
+      phase.arrive_and_wait();
+      auto reservation = shared.tryReserve(4);
+      admitted = reservation.has_value();
+      phase.arrive_and_wait();
+      phase.arrive_and_wait(); // Retain the winner until the reader observes the full budget.
+    };
+    bool first = false, second = false;
+    std::thread firstLoop(reserve, std::ref(first)), secondLoop(reserve, std::ref(second));
+    phase.arrive_and_wait();
+    phase.arrive_and_wait();
+    const auto heldBytes = shared.usedBytes(), refused = shared.refusals();
+    phase.arrive_and_wait();
+    firstLoop.join();
+    secondLoop.join();
+    KJ_REQUIRE(first != second && heldBytes == 8 && refused == 1 && shared.usedBytes() == 0,
+        "independent loops must share the same frame budget");
+
+    auto surviving = [] {
+      DurableSocketFrameBudget registry(8);
+      return registry.tryReserve(4);
+    }();
+    KJ_REQUIRE(surviving.has_value());
+    std::thread newOwner([credit = std::move(*surviving)] {
+      // Destroy the retained credit on this owner after the registry has ended.
+      (void)credit;
+    });
+    surviving.reset();
+    newOwner.join();
+  }
+
+  static void webSocketUploadMetadata() {
+    using Kind = ManagedWebSocketFrame::Kind;
+    DurableSocketFrameBudget budget(6);
+    auto payload = kj::heapArray<kj::byte>(3);
+    payload[0] = 0;
+    payload[1] = 0xff;
+    payload[2] = 1;
+    auto* original = payload.begin();
+    auto upload = kj::heap<ManagedWebSocketUpload>(budget.tryReserve(3), kj::mv(payload), true, false);
+    const auto binary = upload->metadata();
+    KJ_REQUIRE(binary.kind == Kind::BINARY && binary.bytes == 3 && upload->body().begin() == original);
+    KJ_REQUIRE(upload->body().size() == binary.bytes && budget.usedBytes() == 6);
+    upload = nullptr;
+    KJ_REQUIRE(budget.usedBytes() == 0 && binary.bytes == 3, "metadata must not hold the upload credit");
+
+    ManagedWebSocketUpload closed(budget.tryReserve(0), kj::WebSocket::Close{1000, kj::str("end")}, true, false);
+    const auto close = closed.metadata();
+    KJ_REQUIRE(close.kind == Kind::CLOSE && close.closeCode == 1000 && close.wasClean && close.bytes == 3);
+    KJ_REQUIRE(std::string_view(closed.body().asChars().begin(), closed.body().size()) == "end");
+    ManagedWebSocketUpload failed(budget.tryReserve(0), kj::WebSocket::Close{1006, kj::str("lost")}, false, true);
+    const auto error = failed.metadata();
+    KJ_REQUIRE(error.kind == Kind::ERROR && !error.wasClean && error.closeCode == 0 && error.bytes == 0);
+    KJ_REQUIRE(failed.body().size() == 0, "transport errors must not upload the synthetic close reason");
+  }
+
+  static void webSocketDelivery() {
+    auto io = kj::setupAsyncIo();
+    DurableSocketFrameBudget budget(8);
+    kj::HttpHeaderTable::Builder builder;
+    capnp::HttpOverCapnpFactory::HeaderIdBundle ids(builder);
+    auto headers = builder.build();
+    capnp::ByteStreamFactory streams;
+    capnp::HttpOverCapnpFactory factory(streams, kj::mv(ids), capnp::HttpOverCapnpFactory::LEVEL_2);
+    class Home final: public kj::HttpService {
+    public:
+      Home(kj::StringPtr reply, kj::PromiseFulfiller<void>& entered, kj::Promise<void> read)
+          : reply(reply), entered(entered), read(kj::mv(read)) {}
+      kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
+          kj::AsyncInputStream& body, Response& response) override {
+        KJ_REQUIRE(method == kj::HttpMethod::POST && url == "http://coworkerd-node/__coworkerd/durable-socket");
+        KJ_REQUIRE(KJ_ASSERT_NONNULL(headers.get(kj::HttpHeaderId::CONTENT_TYPE)) == "application/octet-stream");
+        entered.fulfill();
+        if (reply.size() != 0) {
+          auto out = response.send(503, "Unavailable", headers, uint64_t(reply.size()));
+          co_await out->write(reply.asBytes());
+          co_return;
+        }
+        co_await read;
+        auto bytes = co_await body.readAllBytes();
+        KJ_REQUIRE(bytes.size() == 4 && memcmp(bytes.begin(), "a\0bc", 4) == 0);
+        response.send(204, "No Content", headers, uint64_t{0});
+      }
+    private:
+      kj::StringPtr reply;
+      kj::PromiseFulfiller<void>& entered;
+      kj::Promise<void> read;
+    };
+    auto exercise = [&](kj::StringPtr reply, kj::StringPtr expected, bool cancel = false) {
+      auto entered = kj::newPromiseAndFulfiller<void>();
+      auto read = kj::newPromiseAndFulfiller<void>();
+      auto home = factory.kjToCapnp(kj::heap<Home>(reply, *entered.fulfiller, kj::mv(read.promise)));
+      auto credit = budget.tryReserve(4);
+      KJ_REQUIRE(credit.has_value());
+      auto data = kj::heapArray<kj::byte>(4);
+      memcpy(data.begin(), "a\0bc", 4);
+      auto request = deliverManagedWebSocketFrame(kj::mv(home), factory, *headers,
+          kj::heap<ManagedWebSocketUpload>(std::move(credit), kj::mv(data), true, false));
+      entered.promise.wait(io.waitScope);
+      if (reply.size() == 0) {
+        KJ_REQUIRE(budget.usedBytes() == 8);
+        if (cancel) {
+          request = nullptr;
+          KJ_REQUIRE(budget.usedBytes() == 0);
+          return;
+        }
+        read.fulfiller->fulfill();
+      }
+      auto result = request.wait(io.waitScope);
+      KJ_REQUIRE(result.delivered == (reply.size() == 0));
+      KJ_REQUIRE(result.terminalCode == expected.cStr() && budget.usedBytes() == 0);
+    };
+    exercise("", "");
+    exercise("", "", true);
+    exercise(R"({"code":"CPU_LIMIT_EXCEEDED"})", "CPU_LIMIT_EXCEEDED");
+    exercise(R"({"code":"DO_CODE_UPDATED"})", "DO_CODE_UPDATED");
+    exercise(R"({"code":"UNKNOWN"})", "");
+    exercise("invalid", "");
+    exercise(R"({"code":"CPU_LIMIT_EXCEEDED\u0000suffix"})", "");
+    for (auto code : {"CPU_LIMIT_EXCEEDED", "MEMORY_LIMIT_EXCEEDED", "PROCESS_MEMORY_PRESSURE", "DO_CODE_UPDATED"}) {
+      auto refusal = managedSocketRefusal(code);
+      KJ_REQUIRE(!refusal.delivered && refusal.terminalCode == code);
+    }
+    auto stale = managedSocketRefusal("DO_SHARD_EPOCH_MISMATCH");
+    KJ_REQUIRE(!stale.delivered && stale.terminalCode.empty());
   }
 
   static void webSocketUploadBudget() {
@@ -595,9 +725,11 @@ struct DurableLogChannelTest {
           kj::mv(allowResponse.promise), *headers, scenario));
       auto credit = budget.tryReserve(4);
       KJ_REQUIRE(credit.has_value());
-      auto message = kj::heap<kj::String>(kj::str("hold"));
-      auto bytes = message->asBytes();
-      auto service = factory.capnpToKj(kj::mv(home), message.attach(std::move(*credit)));
+      auto message = kj::heap<ManagedWebSocketUpload>(std::move(credit), kj::str("hold"), true, false);
+      const auto frame = message->metadata();
+      auto bytes = message->body();
+      KJ_REQUIRE(frame.kind == ManagedWebSocketFrame::Kind::TEXT && frame.bytes == bytes.size());
+      auto service = factory.capnpToKj(kj::mv(home), kj::mv(message));
       auto pipe = kj::newOneWayPipe(bytes.size());
       auto upload = pipe.out->write(bytes)
           .then([out = kj::mv(pipe.out)]() mutable { out = nullptr; }).eagerlyEvaluate(nullptr);
@@ -668,7 +800,14 @@ struct DurableLogChannelTest {
     KJ_REQUIRE(!socket.handoffPosition(staleOwner, home.generation), "a stale owner cannot hand off");
     const auto application = socket.receive(owner, "message");
     KJ_REQUIRE(!socket.handoffPosition(owner, home.generation), "an application frame is still in flight");
+    KJ_REQUIRE(!socket.complete(owner, application.position), "no event was admitted");
+    KJ_REQUIRE(!socket.beginDelivery(staleOwner, application.position));
+    KJ_REQUIRE(!socket.beginDelivery(owner, application.position + 1));
+    KJ_REQUIRE(socket.beginDelivery(owner, application.position));
+    KJ_REQUIRE(!socket.beginDelivery(owner, application.position), "a replay cannot admit another event");
+    KJ_REQUIRE(!socket.handoffPosition(owner, home.generation));
     KJ_REQUIRE(socket.complete(owner, application.position));
+    KJ_REQUIRE(!socket.beginDelivery(owner, application.position));
     KJ_REQUIRE(socket.handoffPosition(owner, home.generation) == application.position);
     KJ_REQUIRE(socket.configure(owner, home, std::pair{std::string("ping"), std::string("pong")}));
     const auto automatic = socket.receive(owner, "ping");
@@ -676,7 +815,11 @@ struct DurableLogChannelTest {
     KJ_REQUIRE(!socket.handoffPosition(owner, home.generation), "an automatic reply is still in flight");
     KJ_REQUIRE(socket.answered(owner, automatic.position, 1000));
     KJ_REQUIRE(socket.handoffPosition(owner, home.generation) == automatic.position);
+    const auto last = socket.receive(owner, "last");
+    KJ_REQUIRE(socket.beginDelivery(owner, last.position));
     socket.fence(owner);
+    KJ_REQUIRE(!socket.complete(owner, last.position));
+    KJ_REQUIRE(!socket.beginDelivery(owner, last.position));
     KJ_REQUIRE(!socket.handoffPosition(owner, home.generation), "a fenced connection cannot hand off");
   }
 
@@ -690,6 +833,7 @@ struct DurableLogChannelTest {
     const auto current = socket.receive(owner, "message");
     KJ_REQUIRE(current.action == Action::FORWARD && current.position == 1);
     KJ_REQUIRE(!socket.canPark(owner, first, current.position));
+    KJ_REQUIRE(socket.beginDelivery(owner, current.position));
     KJ_REQUIRE(socket.complete(owner, current.position));
     KJ_REQUIRE(!socket.canPark(staleOwner, first, current.position));
     KJ_REQUIRE(!socket.canPark(owner, first, current.position - 1));
@@ -699,6 +843,7 @@ struct DurableLogChannelTest {
     KJ_REQUIRE(!socket.authorized(owner, first));
     const auto automatic = socket.receive(owner, "ping");
     KJ_REQUIRE(automatic.action == Action::ANSWER && automatic.answer == "pong");
+    KJ_REQUIRE(!socket.beginDelivery(owner, automatic.position));
     KJ_REQUIRE(!socket.complete(owner, automatic.position));
     KJ_REQUIRE(socket.answered(owner, automatic.position, 1000));
 
@@ -708,6 +853,8 @@ struct DurableLogChannelTest {
     const auto* restored = socket.parked(owner);
     KJ_REQUIRE(restored && restored->tags == saved.tags && restored->attachment == saved.attachment);
     KJ_REQUIRE(restored->autoResponseTime == 1000);
+    KJ_REQUIRE(!socket.beginDelivery(owner, current.position));
+    KJ_REQUIRE(socket.beginDelivery(owner, wake.position));
     KJ_REQUIRE(!socket.complete(staleOwner, wake.position));
     socket.adopt(staleOwner, next);
     KJ_REQUIRE(!socket.authorized(owner, next));
@@ -715,6 +862,7 @@ struct DurableLogChannelTest {
     KJ_REQUIRE(socket.authorized(owner, next));
     KJ_REQUIRE(socket.adoptable(owner, next) == restored);
     KJ_REQUIRE(!socket.adoptable(owner, first));
+    KJ_REQUIRE(!socket.beginDelivery(owner, wake.position), "adoption cannot reopen delivery");
     KJ_REQUIRE(socket.complete(owner, wake.position));
     KJ_REQUIRE(!socket.park(owner, first, wake.position, saved));
     KJ_REQUIRE(socket.park(owner, next, wake.position, saved));
@@ -8464,6 +8612,8 @@ int main(int argc, char* argv[]) {
   else if (mode == "websocket-handoff-progress") coworkerd::DurableLogChannelTest::webSocketHandoffProgress();
   else if (mode == "websocket-handoff-position") coworkerd::DurableLogChannelTest::webSocketHandoffPosition();
   else if (mode == "websocket-frame-budget") coworkerd::DurableLogChannelTest::webSocketFrameBudget();
+  else if (mode == "websocket-upload-metadata") coworkerd::DurableLogChannelTest::webSocketUploadMetadata();
+  else if (mode == "websocket-delivery") coworkerd::DurableLogChannelTest::webSocketDelivery();
   else if (mode == "websocket-upload-budget") coworkerd::DurableLogChannelTest::webSocketUploadBudget();
   else if (mode == "threaded-alarms") coworkerd::DurableLogChannelTest::threadedAlarms();
   else if (mode == "alarm-hooks") coworkerd::DurableLogChannelTest::alarmHooks();

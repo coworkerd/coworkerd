@@ -19,6 +19,8 @@ if (!kernel || extra.length || (mode && !['--default-mailbox', '--maximum-messag
 }
 const defaultMailbox = mode === '--default-mailbox';
 const maximumMessage = mode === '--maximum-message';
+const forwardingLoops = process.env.COWORKERD_CLUSTER_DEFAULT_FORWARDING_LOOPS;
+if (forwardingLoops !== undefined) assert.match(forwardingLoops, /^(0|[1-9]|1[0-6])$/);
 const memoryLimitBytes = maximumMessage ? 4 * 1024 * MiB : 512 * MiB;
 const messageBytes = maximumMessage ? 32 * MiB : defaultMailbox ? 3 * MiB : MiB / 2;
 const reservationBytes = defaultMailbox || maximumMessage ? 128 * MiB : 2 * MiB;
@@ -33,6 +35,10 @@ const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(420_000)]
 const cluster = new Cluster(await mkdtemp(join(tmpdir(), 'coworkerd-ws-frame-memory-')), resolve(kernel), signal, {
   singleNode: true, durableFixtureNodes: ['node-1'], controlDurableLifecycle: true,
   nodeComposeResources: { cpus: 2, mem_limit: memoryLimitBytes, memswap_limit: memoryLimitBytes },
+  nodeEnvironment: forwardingLoops === undefined ? undefined : () => ({
+    COWORKERD_FORWARDING_LOOPS_FOR_TEST: forwardingLoops,
+    ...(forwardingLoops !== '0' && { COWORKERD_FORWARDING_HEADER_FOR_TEST: '1' }),
+  }),
   configureNode: () => ({
     processPool: { count: 1, inFlightLimit: 32 }, quarantineProcesses: 0,
     ingress: { webSocketsPerNode: connectionCount },
@@ -50,6 +56,7 @@ const secondHalf = Buffer.alloc(messageBytes / 2, 0xa5);
 const fullMessage = Buffer.concat([firstHalf, secondHalf]);
 const next = (socket, event) => once(socket, event, { signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]) });
 const state = () => cluster.state(node);
+const ingressBytes = async () => (await state()).processes.nativeExecutionMemory.ingressBytes;
 const expectBudget = async reservedBytes => {
   const budget = (await state()).webSockets.homeFrames;
   assert.deepEqual(budget, { limitBytes: reservationBytes, reservedBytes, refused: 0 });
@@ -116,12 +123,20 @@ try {
     durable_objects: { bindings: [{ name: 'RECEIVER', class_name: 'Receiver' }] } } });
   const address = new URL(`/${tenant.name}/socket`, cluster.urls[node]);
   address.protocol = 'ws:';
+  const acceptingLoops = [];
   for (let i = 0; i < connectionCount; ++i) {
     const socket = new WebSocket(address, { perMessageDeflate: false });
     sockets.push(socket);
     socket.on('error', () => {});
     socket.on('close', (code, reason) => closures.push({ socket: i, code, reason: reason.toString() }));
-    await next(socket, 'open');
+    const [[upgrade]] = await Promise.all([next(socket, 'upgrade'), next(socket, 'open')]);
+    const loop = upgrade.headers['x-coworkerd-forwarding-loop'];
+    if (forwardingLoops === '0') assert.equal(loop, undefined);
+    else if (forwardingLoops !== undefined) {
+      assert.match(loop, /^\d+$/);
+      assert.ok(Number(loop) < Number(forwardingLoops));
+    }
+    acceptingLoops.push(loop ?? null);
   }
   await writeFile(control('idle-offset-next'), '60000');
   await rename(control('idle-offset-next'), control('idle-offset-ms'));
@@ -139,6 +154,7 @@ try {
     if (row.length === 4 && row.every(value => value > 0)) samples.push(row);
   });
   const baseline = { ...await snapshot(), budget: await expectBudget(0) };
+  const baselineIngressBytes = await ingressBytes();
 
   const waves = [];
   let defaultDelivery;
@@ -171,7 +187,12 @@ try {
         assert.equal((await pong)[0].toString(), 'received');
       }));
       await expectBudget(0);
-      receiving = { ...await snapshot(), budget: await expectBudget(0) };
+      const nativeBytes = await ingressBytes();
+      const fragmentBytes = nativeBytes - baselineIngressBytes;
+      const expectedBytes = wave.length * firstHalf.length * 2;
+      assert.ok(fragmentBytes >= expectedBytes,
+        `fragmented managed messages reserve native frame memory before home delivery (${fragmentBytes} >= ${expectedBytes})`);
+      receiving = { ...await snapshot(), budget: await expectBudget(0), nativeBytes, fragmentBytes };
     }
     const sendStart = samples.length;
     const replies = Promise.all(wave.map(async socket => {
@@ -193,6 +214,11 @@ try {
     await replies;
     const active = summarize(samples.slice(handoffStart));
     const settledBudget = await eventually('uploads returned their reservations', () => expectBudget(0), { timeout: 3000 });
+    if (gated) {
+      await eventually('managed decoder credits returned after delivery', async () => {
+        assert.ok(await ingressBytes() < baselineIngressBytes + firstHalf.length);
+      }, {timeout: 3000, interval: 25});
+    }
     waves.push({ receiving, held, active, settledBudget });
   }
   await delay(300, undefined, { signal });
@@ -215,7 +241,7 @@ try {
   assert.equal(swapLimitBytes, 0);
   assert.ok(peakBytes > 0 && peakBytes <= limitBytes);
   assert.equal(oomKills, 0);
-  console.log(JSON.stringify({ node, pids, connectionCount, waveSize, messageBytes, reservationBytes,
+  console.log(JSON.stringify({ node, pids, connectionCount, waveSize, messageBytes, reservationBytes, acceptingLoops,
     baseline, waves, defaultDelivery, drained, sampled, cgroup: { limitBytes, swapLimitBytes, peakBytes, oomKills } }));
 } catch (error) {
   console.error('Socket closes before fixture cleanup:', closures);

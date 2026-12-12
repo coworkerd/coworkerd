@@ -3,12 +3,14 @@
 #include "coworkerd.capnp.h"
 #include "caller-lease.h"
 #include "native-resource-plan.h"
+#include "websocket-policy-reports.h"
 #include <capnp/compat/http-over-capnp.h>
 #include <kj/compat/http.h>
 #include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 
 namespace coworkerd {
 
@@ -26,6 +28,12 @@ struct IngressFailureResolution {
   // The enclosing value distinguishes a successful accounting-only result
   // from an absent Promise value.
   kj::Own<kj::HttpService> refusal;
+};
+
+struct OpenedAcceptingWebSocket {
+  std::string invocation;
+  bool handoffAllowed = false;
+  bool execution = true;
 };
 
 // Implemented and destroyed only on CONTROL. Transport owners hold its private
@@ -46,8 +54,19 @@ public:
   virtual kj::Own<kj::HttpService> handoffUpgrade(kj::Own<kj::HttpService>) {
     KJ_FAIL_REQUIRE("this preparation does not support an upgrade handoff");
   }
+  virtual void bindSocketOutput(v1::rpc::ManagedSocketOutput::Client) {
+    KJ_FAIL_REQUIRE("this preparation has no managed socket output");
+  }
   virtual void withdrawUpgrade() { KJ_FAIL_REQUIRE("this preparation has no upgrade handoff"); }
   virtual kj::Maybe<kj::Function<void()>> upgradeResponseComplete() { return kj::none; }
+  virtual OpenedAcceptingWebSocket openWebSocket(kj::StringPtr, v1::rpc::IngressExecutionControl::AcceptingWebSocket::Client,
+      std::string_view) {
+    KJ_FAIL_REQUIRE("this preparation has no accepting WebSocket owner");
+  }
+  virtual void webSocketProgress(WebSocketPolicyReports::Progress) {
+    KJ_FAIL_REQUIRE("this preparation has no WebSocket reports");
+  }
+  virtual std::string webSocketLimit() { KJ_FAIL_REQUIRE("this preparation has no WebSocket process"); }
   virtual void rpcEvent(ExecutionRpcEvent, const std::string&, uint64_t) {
     KJ_FAIL_REQUIRE("this preparation does not support JS RPC");
   }

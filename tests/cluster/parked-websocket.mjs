@@ -201,6 +201,10 @@ export async function parkedWebSocketLifecycle(cluster) {
           const completions = logs.split('\n').filter(line => line.startsWith('[phase-time] '))
             .map(line => JSON.parse(line.slice('[phase-time] '.length)));
           const ordinary = completions.filter(event => event.treeId === managedOpen.treeId && /^p\d/.test(event.processId));
+          if (ordinary.some(event => event.stage === 'websocket-accepting-open')) {
+            assert.equal(ordinary.filter(event => event.stage === 'websocket-accepting-handoff').length, 1,
+              'the accepting owner committed this exact socket once');
+          }
           const settled = ordinary.find(event => event.stage === 'websocket-workerd-complete' ||
             event.stage === 'websocket-workerd-handoff-disconnected');
           assert.ok(settled, `no native settlement in ${JSON.stringify(ordinary)}`);

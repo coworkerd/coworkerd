@@ -1391,8 +1391,30 @@ interface IngressExecutionControl {
   struct RpcFailureCount { code @0 :Text; count @1 :UInt64; }
   # Temporary Binding upgrade adapter; #438 removes it when the socket
   # registry moves. Reuses the prepared native HTTP capability, never opens.
-  handoffUpgrade @5 (http :HttpService) -> (http :HttpService);
+  handoffUpgrade @5 (http :HttpService, output :ManagedSocketOutput) -> (http :HttpService);
   withdrawUpgrade @6 () -> ();
+  # The accepting owner retains the native and client sockets. Only the
+  # Worker 101 metadata and a close command capability reach CONTROL.
+  # A private handoff nonce only enables preparation for this invocation.
+  openWebSocket @7 (protocol :Text, owner :AcceptingWebSocket, handoffNonce :Text)
+      -> (invocationId :Text, handoffAllowed :Bool, execution :Bool = true);
+  # Cumulative inbound messages and the observation time of the last one.
+  webSocketProgress @8 (through :UInt64, observedAtNanos :Int64, closed :Bool) -> ();
+  webSocketLimit @9 () -> (code :Text);
+  interface AcceptingWebSocket {
+    goAway @0 (cause :Text) -> ();
+    # A read-only probe. Registry acknowledgment and owner transfer are separate;
+    # the transport is free to advance after returning this observation.
+    handoffWatermark @1 () -> (ready :Bool, toWorker :UInt64, toClient :UInt64);
+    # Both writes have drained and the owner preserves unfinished reads. A
+    # later registry decision must name this exact offer and watermark.
+    prepareHandoff @2 (offer :UInt64) -> (ready :Bool, toWorker :UInt64, toClient :UInt64) $Cxx.allowCancellation;
+    cancelHandoff @3 (offer :UInt64) -> ();
+    # Commit is irreversible. A dropped reply releases the new capability
+    # and its public socket instead of resuming the old pair of pumps.
+    commitHandoff @4 (offer :UInt64, toWorker :UInt64, toClient :UInt64)
+        -> (committed :Bool, owner :ManagedSocketOutput);
+  }
   enum RpcEvent {
     started @0;
     call @1;
@@ -1467,7 +1489,7 @@ interface PeerControl {
   legacyPeer @4 (authenticated :Bool, capabilities :UInt64) -> (peer :PeerServer);
   preparePeerInvocation @5 (ticket :UInt64, callerLease :CallerLease)
       -> (outcome :PeerPreparationOutcome, rejection :InvocationRejection,
-          control :PeerExecutionControl) $Cxx.allowCancellation;
+          control :PeerExecutionControl, socketControl :IngressExecutionControl) $Cxx.allowCancellation;
   preparePeerObject @6 (invocation :ObjectInvocation, ticket :UInt64,
       transport :IngressExecutionTransport, receivedAtMonotonicMs :Float64,
       callerClosing :Bool, callerAbandoned :Bool, callerDeadlineNanos :Int64)
@@ -1477,6 +1499,41 @@ interface PeerControl {
     nativeGrant @1;
     legacy @2;
     capacity @3;
+  }
+}
+
+# Private to this upgrade. The ticket moves one already charged output
+# buffer to the accepting owner. Acknowledgement follows the socket write.
+interface ManagedSocketOutput {
+  write @0 (ticket :UInt64) -> ();
+
+  # Run once on the Binding decoder owner. Only the terminal disposition and
+  # a bounded clean close reason come back. Messages go to the native grant.
+  pump @1 (id :Text, nodeEpoch :UInt64, shardEpoch :UInt64, policy :ManagedSocketInput)
+      -> (end :End, code :UInt16, reason :Data) $Cxx.allowCancellation;
+  enum End {
+    stopped @0;
+    closed @1;
+    disconnected @2;
+    refused @3;
+  }
+}
+
+# Private to a single managed socket. Compare text on the decoder owner.
+# Only bounded automatic response settings and their match result cross the channel.
+interface ManagedSocketInput {
+  select @0 (text :Bool, revision :UInt64, matched :Bool)
+      -> (action :Action, position :UInt64, revision :UInt64, configured :Bool, value :Data);
+  # A canceled write releases the pending position without advancing the
+  # last successful response time. The terminal event must still be admitted.
+  answered @1 (position :UInt64, canceled :Bool) -> (accepted :Bool);
+  enum Action {
+    refuse @0;
+    refresh @1;
+    answer @2;
+    forward @3;
+    wake @4;
+    busy @5;
   }
 }
 
@@ -1492,6 +1549,16 @@ interface SelectedIngress {
   peerControl @3 () -> (peer :PeerControl);
   binding @4 (ticket :UInt64, transport :IngressExecutionTransport) -> (dispatcher :EventDispatcher) $Cxx.allowCancellation;
   bindingFailure @5 (code :Text) -> ();
+  # Node-private. The ticket names a pending frame in the local registry.
+  # Only the reverse transport can accept the grant. There is no fallback
+  # HTTP capability on which to send the frame body back to CONTROL.
+  socketEvent @6 (ticket :UInt64, transport :IngressExecutionTransport)
+      -> (opened :Bool, terminalCode :Text, delivery :SocketDelivery) $Cxx.allowCancellation;
+  # Each opened frame has one completion on CONTROL. The upload owner waits
+  # for settlement before issuing another frame. Dropping it cancels delivery.
+  interface SocketDelivery {
+    finish @0 (delivered :Bool, terminalCode :Text) -> ();
+  }
   enum Preparation {
     compatibility @0;
     native @1;
