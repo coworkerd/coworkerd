@@ -702,6 +702,10 @@ and a quota of `150000 100000` it starts two loops. With 32 CPUs and no quota it
 The loops share those CPUs with the Worker processes.
 Changing `processPool.count` changes the number of ordinary Worker processes independently.
 
+Leave `COWORKERD_FORWARDING_LOOPS_FOR_TEST` unset to use the default. If an old test setup sets it to
+`0`, remove that setting before upgrading. A node with a count of zero fails to start and names the
+setting in its error message.
+
 On Linux, a node reserves each ingress and peer TCP port in its network namespace until it exits.
 Two nodes in the same network namespace must use different ports, even when their bind addresses differ.
 This applies to IPv4 and IPv6, including wildcard addresses.
