@@ -296,7 +296,7 @@ node tests/cluster/run.mjs <kernel-directory> http-drain-default-quarantine-on
 Before making dedicated forwarding the default, track the following cutover work. [Maintainer review](https://github.com/coworkerd/coworkerd/pull/225#issuecomment-7265392203)
 
 - Bound sockets and parsed headers awaiting control-loop work while control is stalled, using the shared ingress descriptor accounting with #207.
-- Ensure a second same-user node cannot join an already running node's reuse-port listener group on the same address.
+- Linux holds an abstract Unix socket for each ingress and peer TCP port. A second node in the same network namespace cannot reserve that port, even on a different address. A temporary TCP socket selects an ephemeral port before the node reserves it and binds its listeners. CONTROL and forwarding use the same address parser.
 - Account for requests parsed on a forwarding loop and awaiting admission at drain, alongside the existing control-owner drain policy.
 - Gate or remove the diagnostic owner header for the default path. It is attached to every response handled by the opt-in forwarding loops.
 - Hand forwarding-thread diagnostics to the control thread for redaction and single-line logging, so operators can distinguish failures when forwarding becomes the default. [Diagnostics requirement](https://github.com/coworkerd/coworkerd/pull/225#issuecomment-7267115800)
