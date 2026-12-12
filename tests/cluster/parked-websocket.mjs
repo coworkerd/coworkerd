@@ -613,6 +613,8 @@ export async function parkedWebSocketHomePeerProof(cluster, forwarded = false, p
     const ordinary = readyOrdinary(exec);
     assert.ok(ordinary?.contextsCompleted > 0);
     assert.ok(ordinary.lifecycle.copyOwners.every(owner => owner.inFlight === 0));
+    // The ordinary context can finish before the home releases its warm-up attempt.
+    assert.equal(durable.processes.nativeExecutionMemory.attemptBytes, 0);
     return { open: ordinary.openContexts, completed: ordinary.contextsCompleted,
       homeBytes: durable.processes.nativeExecutionMemory.attemptBytes };
   });
