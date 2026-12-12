@@ -1006,14 +1006,14 @@ class ControlIngressAttemptOpener final: public IngressAttemptOpener {
 public:
   ControlIngressAttemptOpener(v1::rpc::IngressExecutionTransport::Client transport,
       std::shared_ptr<const SelectedIngressRequest> selected, capnp::HttpOverCapnpFactory& factory,
-      std::shared_ptr<NativeExecutionByteBudget> memory, bool peerEnabled)
+      std::shared_ptr<NativeExecutionByteBudget> memory, bool peerEnabled, bool ownsCallerLease = false)
       : transport(kj::mv(transport)), selected(std::move(selected)), factory(factory),
-        memory(std::move(memory)), peerEnabled(peerEnabled) {}
+        memory(std::move(memory)), peerEnabled(peerEnabled), ownsCallerLease(ownsCallerLease) {}
   kj::Promise<void> open(PreparedIngressExecution execution) override {
     KJ_REQUIRE(selected->grantReturn->isWaiting(), "ingress placement caller cancelled");
     auto receiver = ExecutionGrantHandoff::reserve(memory);
-    auto callerLease = execution.policy->callerLease();
-    const auto callerState = execution.policy->callerLeaseSnapshot();
+    auto callerLease = ownsCallerLease ? v1::rpc::CallerLease::Client(nullptr) : execution.policy->callerLease();
+    const auto callerState = ownsCallerLease ? CallerLeaseSnapshot{} : execution.policy->callerLeaseSnapshot();
     auto control = newIngressExecutionControl(kj::mv(execution.policy), factory, memory);
     KJ_REQUIRE(receiver.has_value() && control.has_value(), "node ingress attempt memory");
     auto sender = receiver->sender();
@@ -1068,6 +1068,7 @@ private:
   capnp::HttpOverCapnpFactory& factory;
   std::shared_ptr<NativeExecutionByteBudget> memory;
   const bool peerEnabled;
+  const bool ownsCallerLease;
 };
 
 // This object and its capabilities never leave the accepting loop. CONTROL
@@ -1084,6 +1085,10 @@ public:
         memory(std::move(memory)), reserved(std::move(reserved)), peerSessions(peerSessions),
         peerSent(peerSent), peerReceived(peerReceived), newObjectCallerLease(newObjectCallerLease), props(std::move(props)) {}
   ~AcceptingIngressAttempt() noexcept(false) { releaseRequest(); }
+  void followPeerCaller(std::shared_ptr<RequestLease> caller) {
+    KJ_REQUIRE(!opening && !accepted && peerCaller == nullptr);
+    peerCaller = std::move(caller);
+  }
   void releaseRequest() {
     if (std::exchange(withdrawn, true)) return;
     dialCanceler.cancel("ingress peer attempt cancelled");
@@ -1112,8 +1117,13 @@ public:
     if (!reserved) reserved = IngressExecutionHttp::tryReserve(memory);
     KJ_REQUIRE(reserved != nullptr, "node ingress attempt client memory");
     policy = std::make_shared<IngressExecutionHttp>(kj::mv(control), factory, timer, background, std::move(reserved));
-    lease = followsCaller ? watchCallerLease(timer, kj::mv(callerLease), initial) : std::make_shared<RequestLease>(timer);
-    if (selected->binding && !followsCaller) {
+    // An inbound peer invocation has already initialized this owner's
+    // mirror at receive time. Its CONTROL copy supplies policy only.
+    lease = peerCaller;
+    if (!lease) {
+      lease = followsCaller ? watchCallerLease(timer, kj::mv(callerLease), initial) : std::make_shared<RequestLease>(timer);
+    }
+    if (selected->binding && !followsCaller && !peerCaller) {
       std::weak_ptr<RequestLease> weak = lease;
       lease->watchCaller(policy->whenExited().then([weak] { if (auto value = weak.lock()) value->close(); },
           [weak](kj::Exception&&) { if (auto value = weak.lock()) value->close(); }));
@@ -1427,6 +1437,7 @@ private:
   ObjectCallerLeaseFactory newObjectCallerLease;
   std::shared_ptr<IngressExecutionHttp> policy;
   BindingPreparationOwner::Props props;
+  std::shared_ptr<RequestLease> peerCaller;
   std::shared_ptr<RequestLease> lease;
   std::shared_ptr<const ExecutionClientState> clientState;
   OpenEvent opened{nullptr, kj::READY_NOW};
@@ -1603,6 +1614,11 @@ kj::Promise<void> LoopPeerBootstrap::openObjectInvocation(OpenObjectInvocationCo
   request.setCallerAbandoned(callerState.abandoned);
   request.setCallerDeadlineNanos(callerState.deadlineNanos);
   request.setInvocation(remote);
+  if (remote.hasCallerLease()) {
+    auto lease = watchCallerLease(timer, remote.getCallerLease(), callerState);
+    request.getInvocation().setCallerLease(kj::heap<CallerLeaseServer>(lease));
+    attempt->followPeerCaller(std::move(lease));
+  }
   request.setTransport(kj::heap<AcceptingIngressTransport>(attempt, gate));
   context.releaseParams();
   auto preparation = request.send().then([](auto response) {
@@ -2288,9 +2304,9 @@ v1::rpc::ThreadedBootstrap::Client newLoopBindingBootstrap(v1::rpc::SelectedIngr
 std::unique_ptr<IngressAttemptOpener> newControlIngressAttemptOpener(
     v1::rpc::IngressExecutionTransport::Client transport,
     std::shared_ptr<const SelectedIngressRequest> selected, capnp::HttpOverCapnpFactory& factory,
-    std::shared_ptr<NativeExecutionByteBudget> memory) {
+    std::shared_ptr<NativeExecutionByteBudget> memory, bool ownsCallerLease) {
   return std::make_unique<ControlIngressAttemptOpener>(kj::mv(transport), std::move(selected), factory,
-      std::move(memory), false);
+      std::move(memory), false, ownsCallerLease);
 }
 
 v1::rpc::SelectedIngress::Client newSelectedIngressGateway(SelectedIngressOwner& gateway,

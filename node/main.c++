@@ -13441,7 +13441,8 @@ public:
     KJ_REQUIRE(selected != nullptr && selected->grantReturn->isWaiting() && params.hasTransport(),
         "peer object preparation cancelled before admission");
     auto transport = params.getTransport();
-    auto opener = coworkerd::newControlIngressAttemptOpener(kj::cp(transport), selected, factory, memory);
+    auto opener = coworkerd::newControlIngressAttemptOpener(kj::cp(transport), selected, factory, memory,
+        params.getInvocation().hasCallerLease());
     bool nativeOpened = false;
     auto localOpen = [&](ServerCore::RootPreparation preparation, std::shared_ptr<AdmissionSlot> slot)
         -> kj::Promise<OpenEvent> {

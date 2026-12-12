@@ -33,7 +33,7 @@ v1::rpc::ThreadedBootstrap::Client newLoopBindingBootstrap(v1::rpc::SelectedIngr
 std::unique_ptr<IngressAttemptOpener> newControlIngressAttemptOpener(
     v1::rpc::IngressExecutionTransport::Client transport,
     std::shared_ptr<const SelectedIngressRequest> selected, capnp::HttpOverCapnpFactory& factory,
-    std::shared_ptr<NativeExecutionByteBudget> memory);
+    std::shared_ptr<NativeExecutionByteBudget> memory, bool ownsCallerLease = false);
 
 using ObjectCallerLeaseFactory = kj::Own<CallerLeaseServer>(*)(kj::Timer&, std::shared_ptr<RequestLease>);
 
