@@ -12,6 +12,7 @@
 
 namespace {
 using namespace coworkerd;
+constexpr auto ACCEPTING_HANDOFF_NONCE = "0123456789abcdef0123456789abcdef";
 using Rpc = v1::rpc::IngressExecutionControl;
 struct State {
   const std::thread::id owner = std::this_thread::get_id();
@@ -67,10 +68,11 @@ public:
     return kj::Function<void()>([&state = state] { state.check(); ++state.completed; });
   }
   void withdrawUpgrade() override { state.check(); KJ_REQUIRE(state.upgrade != nullptr); state.upgrade->withdraw(); }
-  std::string openWebSocket(kj::StringPtr, Rpc::AcceptingWebSocket::Client) override {
+  OpenedAcceptingWebSocket openWebSocket(kj::StringPtr, Rpc::AcceptingWebSocket::Client,
+      std::string_view handoffNonce) override {
     state.check();
     ++state.socketCommits;
-    return "socket-invocation";
+    return {"socket-invocation", handoffNonce == ACCEPTING_HANDOFF_NONCE};
   }
   std::string webSocketLimit() override {
     state.check();
@@ -325,7 +327,7 @@ public:
   std::string detail;
 };
 
-void nativeUpgradeResponse(bool accept) {
+void nativeUpgradeResponse(bool accept, const char* handoffNonce = ACCEPTING_HANDOFF_NONCE) {
   class Commands final: public Rpc::AcceptingWebSocket::Server {
   public:
     kj::Promise<void> goAway(GoAwayContext) override { return kj::READY_NOW; }
@@ -403,9 +405,17 @@ void nativeUpgradeResponse(bool accept) {
     }
     KJ_REQUIRE(response.socket.get() != nullptr && http.nativeStarted == 1 && http.nativeFinished == 0);
     KJ_REQUIRE(kj::runCatchingExceptions([&] { bounded(rpc.webSocketLimitRequest().send()).wait(io.waitScope); }) != kj::none);
+    auto invalid = rpc.openWebSocketRequest();
+    invalid.setOwner(kj::heap<Commands>());
+    invalid.setHandoffNonce("0123456789abcdef0123456789abcdeg");
+    const auto malformed = kj::runCatchingExceptions([&] { bounded(invalid.send()).wait(io.waitScope); });
+    KJ_REQUIRE(malformed != kj::none && state.socketCommits == 0);
     auto open = rpc.openWebSocketRequest();
     open.setOwner(kj::heap<Commands>());
-    KJ_REQUIRE(bounded(open.send()).wait(io.waitScope).getInvocationId() == "socket-invocation");
+    open.setHandoffNonce(handoffNonce);
+    const auto opened = bounded(open.send()).wait(io.waitScope);
+    KJ_REQUIRE(opened.getInvocationId() == "socket-invocation" &&
+        opened.getHandoffAllowed() == (std::string_view(handoffNonce) == ACCEPTING_HANDOFF_NONCE));
     state.limitCode = "CPU_LIMIT_EXCEEDED";
     auto limit = bounded(rpc.webSocketLimitRequest().send()).wait(io.waitScope);
     KJ_REQUIRE(limit.getCode() == "CPU_LIMIT_EXCEEDED" && state.socketCommits == 1);
@@ -919,7 +929,10 @@ int main(int argc, char** argv) {
     runUpgrade(0); runUpgrade(1); runUpgrade(2); return 0;
   }
   if (argc > 1 && kj::StringPtr(argv[1]) == "native-upgrade-response") {
-    nativeUpgradeResponse(true); nativeUpgradeResponse(false); return 0;
+    nativeUpgradeResponse(true);
+    nativeUpgradeResponse(true, "ffffffffffffffffffffffffffffffff");
+    nativeUpgradeResponse(false);
+    return 0;
   }
   if (argc > 1) {
     for (unsigned mode = 0; mode < 8; ++mode) runHttp(mode);

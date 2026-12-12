@@ -1385,7 +1385,9 @@ interface IngressExecutionControl {
   withdrawUpgrade @6 () -> ();
   # The accepting owner retains the native and client sockets. Only the
   # Worker 101 metadata and a close command capability reach CONTROL.
-  openWebSocket @7 (protocol :Text, owner :AcceptingWebSocket) -> (invocationId :Text);
+  # A private handoff nonce only enables preparation for this invocation.
+  openWebSocket @7 (protocol :Text, owner :AcceptingWebSocket, handoffNonce :Text)
+      -> (invocationId :Text, handoffAllowed :Bool);
   # Cumulative inbound messages and the observation time of the last one.
   webSocketProgress @8 (through :UInt64, observedAtNanos :Int64, closed :Bool) -> ();
   webSocketLimit @9 () -> (code :Text);

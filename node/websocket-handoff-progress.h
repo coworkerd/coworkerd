@@ -12,6 +12,12 @@ namespace coworkerd {
 inline constexpr auto WEBSOCKET_HANDOFF_OFFER_LIFETIME = 2 * kj::SECONDS;
 inline constexpr const char* MANAGED_WEBSOCKET_HEADER = "x-coworkerd-managed-socket";
 inline constexpr std::string_view WEBSOCKET_HANDOFF_PREFIX = "handoff:";
+inline constexpr size_t WEBSOCKET_HANDOFF_NONCE_SIZE = 32;
+
+inline bool validWebSocketHandoffNonce(std::string_view nonce) {
+  return nonce.size() == WEBSOCKET_HANDOFF_NONCE_SIZE &&
+      nonce.find_first_not_of("0123456789abcdef") == std::string_view::npos;
+}
 
 struct WebSocketHandoffWatermark {
   uint64_t toWorker = 0, toClient = 0;

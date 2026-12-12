@@ -279,11 +279,16 @@ public:
   kj::Promise<void> openWebSocket(OpenWebSocketContext context) override {
     auto input = context.getParams();
     const auto protocol = input.getProtocol();
+    const auto nonce = input.getHandoffNonce();
     KJ_REQUIRE(!failed && !completed && !upgradeHandedOff && !socketOpened && input.hasOwner() && protocol.size() <= 1024,
         "invalid accepting WebSocket commit");
-    const auto invocation = policy->openWebSocket(protocol, input.getOwner());
+    const std::string_view handoffNonce(nonce.begin(), nonce.size());
+    KJ_REQUIRE(handoffNonce.empty() || validWebSocketHandoffNonce(handoffNonce), "invalid WebSocket handoff nonce");
+    const auto opened = policy->openWebSocket(protocol, input.getOwner(), handoffNonce);
     socketOpened = true;
-    context.getResults().setInvocationId(invocation.c_str());
+    auto result = context.getResults();
+    result.setInvocationId(opened.invocation.c_str());
+    result.setHandoffAllowed(opened.handoffAllowed);
     return kj::READY_NOW;
   }
   kj::Promise<void> webSocketProgress(WebSocketProgressContext context) override {
@@ -1875,15 +1880,23 @@ public:
     publicHeaders.clear();
     auto open = control.openWebSocketRequest();
     open.setOwner(kj::heap<Commands>(weak_from_this()));
-    bool preserveHandoffReads = false;
+    std::optional<std::string_view> handoffNonce;
     headers.forEach([&](kj::StringPtr name, kj::StringPtr value) {
       if (strcasecmp(name.cStr(), MANAGED_WEBSOCKET_HEADER) == 0) {
-        preserveHandoffReads = std::string_view(value.begin(), value.size()).starts_with(WEBSOCKET_HANDOFF_PREFIX);
+        auto marker = std::string_view(value.begin(), value.size());
+        if (!handoffNonce && marker.starts_with(WEBSOCKET_HANDOFF_PREFIX)) {
+          handoffNonce = marker.substr(WEBSOCKET_HANDOFF_PREFIX.size());
+        } else {
+          handoffNonce = std::string_view{};
+        }
         return;
       }
       if (strcasecmp(name.cStr(), "sec-websocket-protocol") == 0) open.setProtocol(value);
       publicHeaders.addPtrPtr(name, value);
     });
+    if (handoffNonce && validWebSocketHandoffNonce(*handoffNonce)) {
+      open.setHandoffNonce(kj::str(kj::arrayPtr(handoffNonce->data(), handoffNonce->size())));
+    }
     const auto opened = co_await open.send();
     auto invocation = std::string(opened.getInvocationId().cStr());
     KJ_REQUIRE(!invocation.empty(), "accepting WebSocket commit has no invocation");
@@ -1900,7 +1913,7 @@ public:
             co_return reply.getCode().cStr();
           },
           .propagateAbruptClose = true, .receiveBudget = memory, .budgetWorkerReceive = true,
-          .preserveHandoffReads = preserveHandoffReads});
+          .preserveHandoffReads = opened.getHandoffAllowed()});
     if (workerSettled) transport->innerSettled(workerFailed);
     if (closeCause) transport->goAway(*closeCause);
     co_await transport->run();

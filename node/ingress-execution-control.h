@@ -10,6 +10,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 
 namespace coworkerd {
 
@@ -27,6 +28,11 @@ struct IngressFailureResolution {
   // The enclosing value distinguishes a successful accounting-only result
   // from an absent Promise value.
   kj::Own<kj::HttpService> refusal;
+};
+
+struct OpenedAcceptingWebSocket {
+  std::string invocation;
+  bool handoffAllowed = false;
 };
 
 // Implemented and destroyed only on CONTROL. Transport owners hold its private
@@ -49,7 +55,8 @@ public:
   }
   virtual void withdrawUpgrade() { KJ_FAIL_REQUIRE("this preparation has no upgrade handoff"); }
   virtual kj::Maybe<kj::Function<void()>> upgradeResponseComplete() { return kj::none; }
-  virtual std::string openWebSocket(kj::StringPtr, v1::rpc::IngressExecutionControl::AcceptingWebSocket::Client) {
+  virtual OpenedAcceptingWebSocket openWebSocket(kj::StringPtr, v1::rpc::IngressExecutionControl::AcceptingWebSocket::Client,
+      std::string_view) {
     KJ_FAIL_REQUIRE("this preparation has no accepting WebSocket owner");
   }
   virtual void webSocketProgress(WebSocketPolicyReports::Progress) {

@@ -507,6 +507,9 @@ constexpr auto SOCKET_HANDOFF_OFFER_LIFETIME = coworkerd::WEBSOCKET_HANDOFF_OFFE
 struct SocketHandoffParent {
   std::string invocationId;
   InvocationLeaseGeneration generation;
+  bool matches(std::string_view invocation, InvocationLeaseGeneration leaseGeneration) const {
+    return invocationId == invocation && generation == leaseGeneration;
+  }
 };
 struct PeerSocketHandoffOffer {
   std::string nonce;
@@ -790,7 +793,7 @@ public:
     return found == managed.end() ? nullptr : found->second;
   }
   std::string offerHandoff(const SocketHandoffParent& parent, std::shared_ptr<PeerSocketHandoffAttempt> peer = {}) {
-    std::array<unsigned char, 16> random;
+    std::array<unsigned char, coworkerd::WEBSOCKET_HANDOFF_NONCE_SIZE / 2> random;
     if (RAND_bytes(random.data(), random.size()) != 1) return {};
     static constexpr char HEX[] = "0123456789abcdef";
     std::string nonce;
@@ -834,12 +837,17 @@ public:
     }
     recordHandoffProofs(offer);
   }
+  bool canPrepareOrdinaryHandoff(
+      std::string_view nonce, const std::string& invocation, InvocationLeaseGeneration generation) {
+    if (nonce.empty()) return false;
+    auto offer = currentHandoff(nonce);
+    return offer != handoffOffers.end() && !offer->second.ordinary && offer->second.parent.matches(invocation, generation);
+  }
   HandoffProof proveOrdinaryHandoff(
       std::string_view nonce, const std::string& invocation, InvocationLeaseGeneration generation) {
     auto offer = currentHandoff(nonce);
     if (offer == handoffOffers.end()) return {};
-    const auto& parent = offer->second.parent;
-    if (parent.invocationId != invocation || parent.generation != generation) {
+    if (!offer->second.parent.matches(invocation, generation)) {
       ++handoffOutcomes["ordinary-attempt-mismatch"];
       return {};
     }
@@ -11671,7 +11679,8 @@ public:
       close({observedAt < 0 ? server.clock().now() : kj::origin<kj::TimePoint>() + observedAt * kj::NANOSECONDS, true});
     }
   }
-  std::string open(kj::StringPtr protocol, rpc::IngressExecutionControl::AcceptingWebSocket::Client nextOwner) {
+  coworkerd::OpenedAcceptingWebSocket open(kj::StringPtr protocol,
+      rpc::IngressExecutionControl::AcceptingWebSocket::Client nextOwner, std::string_view handoffNonce) {
     KJ_REQUIRE(!registered && life->socket && !server.draining() && !requestLeaseEnded(life->lease),
         "accepting WebSocket preparation is no longer live");
     owner = kj::mv(nextOwner);
@@ -11691,7 +11700,7 @@ public:
     WebSocketRelay::logConnection(WebSocketRegistry::Role::INGRESS, identity, tenant, processId, generation);
     WebSocketRelay::logConnection(role, identity, tenant, processId, generation);
     phaseTiming("websocket-accepting-open", life->socket->receivedAtMonotonicMs, slot->process);
-    return invocation;
+    return {invocation, server.webSockets().canPrepareOrdinaryHandoff(handoffNonce, invocation, leaseGeneration)};
   }
   void consume(coworkerd::WebSocketPolicyReports::Progress progress) {
     if (!registered) return;
@@ -11774,14 +11783,15 @@ public:
     }));
     return exit;
   }
-  std::string openWebSocket(kj::StringPtr protocol, rpc::IngressExecutionControl::AcceptingWebSocket::Client owner) override {
+  coworkerd::OpenedAcceptingWebSocket openWebSocket(kj::StringPtr protocol,
+      rpc::IngressExecutionControl::AcceptingWebSocket::Client owner, std::string_view handoffNonce) override {
     KJ_REQUIRE(socketReports != nullptr && life->socket != nullptr && socket == nullptr,
         "ingress has no reserved WebSocket preparation");
     server.drainExecutionReports();
     auto registration = std::make_unique<AcceptingSocketRegistration>(server, slot, life, socketReports);
-    auto invocation = registration->open(protocol, kj::mv(owner));
+    auto opened = registration->open(protocol, kj::mv(owner), handoffNonce);
     socket = std::move(registration);
-    return invocation;
+    return opened;
   }
   void webSocketProgress(coworkerd::WebSocketPolicyReports::Progress progress) override {
     KJ_REQUIRE(socket != nullptr);
@@ -12263,6 +12273,7 @@ private:
           -> kj::Promise<OpenEvent> {
         auto grant = server.releaseIngressExecution(preparation);
         if (!grant) co_return server.startExecutionPreparation(kj::mv(preparation));
+        if (upgrade) server.markSocketHandoffParent(slot->process->invocationId, slot->leaseGeneration);
         auto policy = kj::heap<LocalIngressExecutionPolicy>(server, headerTable, slot, life, selection.version->key(),
             selected->socketReports);
         life->nativeLeaseReports = true;
@@ -12406,6 +12417,7 @@ private:
     try {
       auto grant = server.releaseIngressExecution(local.preparation);
       if (grant) {
+        if (upgrade) server.markSocketHandoffParent(local.slot->process->invocationId, local.slot->leaseGeneration);
         life->nativeLeaseReports = true;
         auto policy = kj::heap<LocalIngressExecutionPolicy>(server, headerTable, local.slot, life, local.targetKey,
             selected->socketReports);
