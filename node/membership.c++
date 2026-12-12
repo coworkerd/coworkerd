@@ -44,7 +44,8 @@ bool advertised(const std::string& address) {
 std::string memberJson(const Member& member) {
   return "{\"nodeId\":" + quote(member.id) + ",\"address\":" + quote(member.address) +
       ",\"epoch\":" + quote(member.epoch) + ",\"startedAtUnixMs\":" +
-      std::to_string(member.startedAtUnixMs) + ",\"state\":" + quote(member.state) + "}";
+      std::to_string(member.startedAtUnixMs) + ",\"state\":" + quote(member.state) +
+      ",\"interNodeGeneration\":" + std::to_string(member.interNodeGeneration) + "}";
 }
 
 // One line per change of the local member table, so that when other Servers saw
@@ -398,12 +399,13 @@ private:
     record.writtenAtUnixMs = nowUnixMs();
     record.durableProcesses = state.durableProcesses;
     record.peerCapabilities = peerCapabilities;
+    record.interNodeGeneration = INTER_NODE_GENERATION;
     return record;
   }
 
   Member selfMember() const {
     return {serverId, config.advertisedAddress, std::to_string(epoch), startedAtUnixMs, state.draining ? "draining" : "active",
-        state.lastHeartbeatAtUnixMs, 0, state.durableProcesses, instance, peerCapabilities};
+        state.lastHeartbeatAtUnixMs, 0, state.durableProcesses, instance, peerCapabilities, INTER_NODE_GENERATION};
   }
 
   kj::Promise<std::pair<ObjectListing, ClockSample>> timedList(std::string prefix) {
@@ -541,6 +543,7 @@ private:
     for (uint32_t attempt = 1;; ++attempt) {
       KJ_REQUIRE(attempt <= MAX_REGISTRATION_ATTEMPTS, "membership registration did not settle", attempt);
       KJ_REQUIRE(!stopping, "membership stopped during registration");
+      co_await waitForCompatibleMembers(starting);
       ++state.registrationAttempts;
       auto [listing, sample] = co_await timedList(memberPrefix(serverId));
       if (starting || state.clockChecks == 0) noteClock(sample, starting);
@@ -754,6 +757,51 @@ private:
     co_return record;
   }
 
+  void noteGenerationMismatches(const std::map<std::string, Member>& members, bool registering) {
+    std::map<std::string, Member> next;
+    for (const auto& [id, member] : members) {
+      if (member.interNodeGeneration == INTER_NODE_GENERATION) continue;
+      next.emplace(id, member);
+      const auto previous = state.generationMismatches.find(id);
+      if (previous != state.generationMismatches.end() && previous->second.epoch == member.epoch &&
+          previous->second.instance == member.instance &&
+          previous->second.interNodeGeneration == member.interNodeGeneration) continue;
+      std::cout << "[membership] {\"event\":\"inter-node-generation-mismatch\",\"nodeId\":" << quote(serverId)
+                << ",\"interNodeGeneration\":" << INTER_NODE_GENERATION << ",\"member\":" << quote(id)
+                << ",\"epoch\":" << quote(member.epoch) << ",\"memberGeneration\":" << member.interNodeGeneration
+                << ",\"phase\":\"" << (registering ? "registration" : "registered") << "\"}" << std::endl;
+    }
+    state.generationMismatches.swap(next);
+  }
+
+  // The store's existing liveness rule, not our wall clock or a separate lease,
+  // decides when an incompatible member has left. No own record is published
+  // while blocked. Only a successful incompatible scan pauses startup's timeout;
+  // failed listings/GETs/parsing still take the normal startup failure path.
+  kj::Promise<void> waitForCompatibleMembers(bool starting) {
+    for (;;) {
+      KJ_REQUIRE(!stopping, "membership stopped while waiting for a compatible generation");
+      const auto began = timer.now();
+      auto [listing, sample] = co_await timedList(MEMBERS_PREFIX);
+      if (starting && state.clockChecks == 0) noteClock(sample, true);
+      KJ_REQUIRE(sample.dateUnixMs != 0, "cannot judge member liveness without the object store's Date header");
+      const auto nodes = readMemberListing(listing);
+      std::map<std::string, Member> live;
+      for (const auto& entry : liveMembers(nodes, config.ttlSeconds, config.livenessGraceMs)) {
+        const auto record = co_await addressOf(entry.id, entry.epoch);
+        KJ_REQUIRE(record.has_value(), "cannot establish the generation of a live member", entry.id.c_str());
+        live[entry.id] = {entry.id, record->address, std::to_string(entry.epoch), record->startedAtUnixMs,
+            entry.draining ? "draining" : "active", entry.heartbeatUnixMs, entry.ageMs, record->durableProcesses,
+            record->instance, record->peerCapabilities, record->interNodeGeneration};
+      }
+      noteGenerationMismatches(live, true);
+      if (state.generationMismatches.empty()) co_return;
+      state.leaseStatus = "waiting-generation";
+      co_await timer.afterDelay(config.listIntervalMs * kj::MILLISECONDS);
+      if (starting) startupDeadline += timer.now() - began;
+    }
+  }
+
   // One listing of members/: the member table, this id's newer epochs, this epoch's own heartbeat, the clock,
   // and (after publishing the new member table) control-plane address registrations.
   kj::Promise<void> listMembers(bool starting = false) {
@@ -843,7 +891,7 @@ private:
       if (!record) continue;
       next[live.id] = {live.id, record->address, std::to_string(live.epoch), record->startedAtUnixMs,
           live.draining ? "draining" : "active", live.heartbeatUnixMs, live.ageMs, record->durableProcesses,
-          record->instance, record->peerCapabilities};
+          record->instance, record->peerCapabilities, record->interNodeGeneration};
     }
     std::erase_if(addresses, [&](const auto& entry) { return !seen.contains(entry.first); });
     // The suspects objects ride this listing: a live member's is read only when its ETag changed since the last read.
@@ -856,6 +904,7 @@ private:
     }
     std::erase_if(suspectsEtags, [&](const auto& entry) { return !seen.contains(entry.first); });
     if (epoch && !state.identityTaken) next[serverId] = selfMember();
+    noteGenerationMismatches(next, false);
     state.lastListMembers = next.size();
     logMemberChanges(serverId, state.members, next, state.lists, state);
     state.members.swap(next);
@@ -1180,6 +1229,7 @@ std::string MembershipView::json() const {
   std::ostringstream output;
   if (backend == "objectStore") {
     output << "{\"backend\":" << quote(backend) << ",\"epoch\":" << quote(epoch) << ",\"instance\":" << quote(instance)
+           << ",\"interNodeGeneration\":" << interNodeGeneration
            << ",\"leaseStatus\":" << quote(leaseStatus) << ",\"grantedTtlSeconds\":" << grantedTtlSeconds
            << ",\"storeConnected\":" << (leaseConnected && watchConnected ? "true" : "false")
            << ",\"heartbeatConnected\":" << (leaseConnected ? "true" : "false")
@@ -1229,6 +1279,11 @@ std::string MembershipView::json() const {
            << ",\"storeClient\":" << (storeClient.empty() ? std::string("null") : storeClient) << ",\"heldEpochs\":[";
     size_t held = 0;
     for (const auto& value : heldEpochs) output << (held++ ? "," : "") << quote(value);
+    output << "],\"generationMismatches\":[";
+    size_t mismatches = 0;
+    for (const auto& [id, member] : generationMismatches) {
+      output << (mismatches++ ? "," : "") << memberJson(member);
+    }
     output << "],\"members\":[";
     size_t index = 0;
     for (const auto& [id, member] : members) {

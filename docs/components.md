@@ -66,7 +66,7 @@ Durable objects run in a separate category of workerd processes, `d0`, `d1`, …
 | --- | --- | --- |
 | Ingress, port 8930 | Clients and the platform's load balancer -> nodes | None for tenant traffic: the platform's own gateway is in front |
 | Management endpoints, `/__coworkerd/` on the ingress port (the state, the logs and trial loads also on the peer port) | The control plane, the operations tool and operators -> nodes | The management token, except for `ready` and `probe` |
-| Peer sessions, port 8934 | Node -> node: one Cap'n Proto session per peer, opened by an HTTP CONNECT | The CONNECT is signed with the cluster key |
+| Peer sessions, port 8934 | Node -> node: Cap'n Proto sessions opened by an HTTP CONNECT, each for one purpose (calls, the control loop's work, the durable log) | The CONNECT is signed with the cluster key |
 | Peer HTTP, port 8934 | The control plane and the operations tool -> nodes, at their advertised addresses: state, logs and trial loads | The management token |
 | `/v1`, port 8940 | The platform's own systems and `cowctl` -> the control plane | The admin credential or a tenant credential |
 | Object storage | Nodes and the control plane with its tool -> the store | Signed requests: each node with an identity of its own that writes its own membership and usage prefixes and the shared Durable Object prefixes, the control plane and its tool with the deploy identity |

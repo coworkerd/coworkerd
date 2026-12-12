@@ -187,7 +187,7 @@ Keep the two passes for the first implementation. At four vCPUs the retained cos
 1. Extract the read-only view and explicit lifetime/credit handles while using the existing single loop. Use temporary owner adapters to compare routing, pinned versions, secret rotation and overload disposition in existing fixtures. Add deterministic generation and reservation tests that fail on stale completion or double release.
 2. Put listeners, timers, connections and stateless request/response forwarding on a single dedicated forwarding loop. Keep an owner-thread adapter for the state that has not moved. Turn on a second and fourth loop in tests before changing the production default. Prove keep-alive/stream/WebSocket affinity, per-tenant and global saturation, deployment flips, first/cold opens and one- and multi-node placement. Exercise egress isolation with concurrent snapshot churn.
 3. Move Binding and peer invocation bridges to their owning loops and introduce the native per-loop selector, ordered lease/credit exchanges and peer-session generation fences. Exercise HTTP, JS RPC and retained handles, live client FIN, early reset, process rotation, peer pause and an uncertain result with no replay. Force completion, drain, and cancellation reorderings using a small injected mailbox scheduler. Verify exact debit/refund and one execution per accepted attempt.
-4. Move the durability and socket ownership boundaries, retaining the existing per-object protocol. The durable log has a loop of its own and reads the processes' channels there, so a record and its confirmation cross no queue; its sessions to peers are still on main ([the durable log on an event loop of its own](durable-log-loop.md)). Run replication, ownership, readback after confirmed writes, alarms, hibernation/adoption, home retirement and restart through all loop counts. Include a lost old-generation ACK, a stale peer answer, an object waking while its home retires, and backlog while a shard moves. Inject failures at every durable record boundary and keep the crash-order and disk-stall checks from #22.
+4. Move the durability and socket ownership boundaries, retaining the existing per-object protocol. The durable log has a loop of its own and reads the processes' channels there, so a record and its confirmation cross no queue, and it has sessions of its own with its peers ([the durable log on an event loop of its own](durable-log-loop.md)). Run replication, ownership, readback after confirmed writes, alarms, hibernation/adoption, home retirement and restart through all loop counts. Include a lost old-generation ACK, a stale peer answer, an object waking while its home retires, and backlog while a shard moves. Inject failures at every durable record boundary and keep the crash-order and disk-stall checks from #22.
 5. Switch Linux to the effective CPU default after the performance gates. Remove temporary compatibility adapters and the old single-structural-loop path. A count of one keeps the same ownership, mailbox, and dispatch implementation for diagnosis. Measure descriptor reservations, objects in flight, queued/streaming bytes, long-lived peer distribution, main-loop stall attribution, and per-worker CPU on every accepted step.
 
 Keep the existing CI component and cluster suite green at each step. First run the normal Linux/macOS builds and all cluster shards. Additionally run Linux with the one-loop and four-loop modes against the same packaged kernel. Use deliberate async barriers to cover publication while a dispatch starts, cancellation racing an ACK, stale generation reuse, concurrent budget release, WAL ACK versus lease loss, and pending operations during shutdown. Run each failing mutation with its matching regression to show the assertion observes the ordering error.
@@ -296,7 +296,7 @@ node tests/cluster/run.mjs <kernel-directory> http-drain-default-quarantine-on
 Before making dedicated forwarding the default, track the following cutover work. [Maintainer review](https://github.com/coworkerd/coworkerd/pull/225#issuecomment-7265392203)
 
 - Bound sockets and parsed headers awaiting control-loop work while control is stalled, using the shared ingress descriptor accounting with #207.
-- Ensure a second same-user node cannot join an already running node's reuse-port listener group on the same address.
+- Linux holds an abstract Unix socket for each ingress and peer TCP port. A second node in the same network namespace cannot reserve that port, even on a different address. A temporary TCP socket selects an ephemeral port before the node reserves it and binds its listeners. CONTROL and forwarding use the same address parser.
 - Account for requests parsed on a forwarding loop and awaiting admission at drain, alongside the existing control-owner drain policy.
 - Gate or remove the diagnostic owner header for the default path. It is attached to every response handled by the opt-in forwarding loops.
 - Hand forwarding-thread diagnostics to the control thread for redaction and single-line logging, so operators can distinguish failures when forwarding becomes the default. [Diagnostics requirement](https://github.com/coworkerd/coworkerd/pull/225#issuecomment-7267115800)
@@ -404,9 +404,26 @@ generation, invocation, parent, tree, pins and deadline before issuing any grant
 Local Service Binding HTTP/JS RPC, object stubs and D1 Bindings use the same owned execution
 grant as ordinary HTTP ingress. CONTROL allocates the child and decides placement and
 retry; the receiving loop opens the native target and owns its props, capabilities and
-response. Remote targets retain their CONTROL adapter pending the peer transport step.
-Child completion does not finish the parent's lease. Retained RPC capabilities hold their
-native session until release and revoke with that lease.
+response. For remote Service Binding, object and D1 calls, the Binding loop opens the
+CONTROL-selected candidate on its own peer session. The peer's accepting loop consumes
+the CONTROL grant and carries the response on that session. An object's open first
+acknowledges the shard decision, then waits for the peer to use the dispatcher before
+submitting the native event. CONTROL keeps the shard, placement and admission decisions.
+An addressed node that no longer holds the shard returns the existing refusal. If an
+object's open reply is lost before the dispatcher is used, the node returns
+`PEER_UNAVAILABLE` and can refresh the shard route once. A lost ordinary invocation
+open or a transport failure after the object dispatcher is used leaves the result uncertain.
+
+Native capability props, additional relays, socket handoff offers and preparations
+without a transferable grant use the CONTROL adapter. Alarm invocations use it at both
+ends because the Binding handoff does not carry the alarm's scheduled time, retry count
+or facet. When a shard probe finds a restarted owner before its new epoch is published
+in membership, a stale-directory refusal before send allows CONTROL to dial the probed
+address and let the receiver check the epoch. The fallback makes no second native
+submission. The wire caller lease carries the state and time remaining at send. Each
+loop initializes its local mirror before it can wait for execution. Child completion
+leaves the parent lease in force. Retained RPC capabilities hold their session until
+release and revoke with that lease.
 
 Object admission and `DurableLogPort::ObjectHold` stay on CONTROL;
 `DurableLog::ObjectHold` stays on the log's loop. In the reservation turn,

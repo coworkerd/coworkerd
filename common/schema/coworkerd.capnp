@@ -343,11 +343,11 @@ interface NativeJsTarget @0x9d28f77ac49ac690 {
 
 interface PeerServer @0xab4d6df924ec776f {
   openInvocation @0 (invocation :RemoteInvocation)
-      -> (result :InvocationOpenResult);
+      -> (result :InvocationOpenResult) $Cxx.allowCancellation;
   # A request to a Durable Object, sent to the node that owns the object's shard: accepted only when the receiver holds
   # the shard at the epoch the sender expects (or, with epoch 0, once it took the shard), refused before anything ran.
   openObjectInvocation @1 (invocation :ObjectInvocation)
-      -> (result :InvocationOpenResult);
+      -> (result :InvocationOpenResult) $Cxx.allowCancellation;
   # The Durable Object log of the node that calls: its replicator opens one stream per peer and sends it the records of
   # every shard this node is a peer of, and this node buffers them until a segment on the object store covers them.
   openDurableLog @2 (session :DurableLogSession) -> (sink :DurableLogSink, persistentAppend :Bool);
@@ -1417,7 +1417,11 @@ interface IngressExecutionTransport {
   # Only an existing remote/compatibility adapter consumes these capabilities.
   # A local grant leaves props entirely on the accepting owner.
   fallbackProps @2 () -> (props :AnyPointer);
-  openPeerAttempt @1 (ticket :UInt64, control :IngressExecutionControl) -> () $Cxx.allowCancellation;
+  openPeerAttempt @1 (ticket :UInt64, control :IngressExecutionControl, callerLease :CallerLease,
+      callerClosing :Bool, callerAbandoned :Bool, callerDeadlineNanos :Int64) -> () $Cxx.allowCancellation;
+  # Acknowledge the shard decision before waiting for the peer to use the
+  # dispatcher. No object event is submitted just because its peer open arrived.
+  awaitObjectDispatch @3 () -> () $Cxx.allowCancellation;
 }
 
 struct PeerHeader {
@@ -1464,6 +1468,10 @@ interface PeerControl {
   preparePeerInvocation @5 (ticket :UInt64, callerLease :CallerLease)
       -> (outcome :PeerPreparationOutcome, rejection :InvocationRejection,
           control :PeerExecutionControl) $Cxx.allowCancellation;
+  preparePeerObject @6 (invocation :ObjectInvocation, ticket :UInt64,
+      transport :IngressExecutionTransport, receivedAtMonotonicMs :Float64,
+      callerClosing :Bool, callerAbandoned :Bool, callerDeadlineNanos :Int64)
+      -> (result :InvocationOpenResult) $Cxx.allowCancellation;
   enum PeerPreparationOutcome {
     rejected @0;
     nativeGrant @1;

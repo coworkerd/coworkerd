@@ -18,6 +18,12 @@ FetchContent_Declare(
 )
 FetchContent_MakeAvailable(capnproto)
 
+# Let KJ print module-relative addresses in crash stack traces.
+target_compile_definitions(kj PRIVATE KJ_HAS_LIBDL=1)
+if(CMAKE_DL_LIBS)
+  target_link_libraries(kj PRIVATE ${CMAKE_DL_LIBS})
+endif()
+
 # Patch HTTP disconnect handling, ownership through upload acknowledgment,
 # and the Cap'n Proto response completion hook used by durable admission.
 find_package(Git REQUIRED)
@@ -39,7 +45,7 @@ else()
     set(capnp_http_patches capnp-http-retain-websocket.diff)
   endif()
 endif()
-foreach(patch IN ITEMS kj-http-abort.diff kj-peer-half-close.diff kj-tsan-refcount.diff
+foreach(patch IN ITEMS kj-http-abort.diff kj-peer-half-close.diff kj-tsan-refcount.diff kj-unix-listen-addresses.diff
     capnp-rpc-result-lifetime.diff ${capnp_http_patches})
   set(patch_file "${CMAKE_CURRENT_SOURCE_DIR}/patches/${patch}")
   execute_process(COMMAND "${GIT_EXECUTABLE}" apply --reverse --check "${patch_file}"
@@ -143,6 +149,7 @@ add_library(coworkerd-node OBJECT
   node/membership.c++
   node/durable-shards.c++
   node/durable-log.c++
+  node/durable-log-peers.c++
   node/durable-log-port.c++
   node/durable-tail-rpc.c++
   node/peer-journal.c++
@@ -233,6 +240,7 @@ add_executable(coworkerd-durable-channel-test EXCLUDE_FROM_ALL
   ${DURABLE_TAIL_TEST_HEADERS}
   node/memory-watermark.c++
   node/durable-log.c++
+  node/durable-log-peers.c++
   node/durable-log-port.c++
   node/durable-tail-rpc.c++
   node/peer-journal.c++
@@ -351,13 +359,14 @@ add_test(NAME durable-object-news COMMAND coworkerd-durable-channel-test object-
 add_test(NAME durable-object-boundary COMMAND coworkerd-durable-channel-test object-boundary)
 add_test(NAME durable-seed-boundary COMMAND coworkerd-durable-channel-test seed-boundary)
 add_test(NAME durable-process-end COMMAND coworkerd-durable-channel-test process-end)
-add_test(NAME durable-peer-boundary COMMAND coworkerd-durable-channel-test peer-boundary)
+add_test(NAME durable-peer-sessions COMMAND coworkerd-durable-channel-test peer-sessions)
+add_test(NAME durable-peer-inbox COMMAND coworkerd-durable-channel-test peer-inbox)
+add_test(NAME durable-peer-sessions-end COMMAND coworkerd-durable-channel-test peer-sessions-end)
 add_test(NAME durable-log-ends-in-flight COMMAND coworkerd-durable-channel-test log-ends-in-flight)
 add_test(NAME durable-log-cannot-go-on COMMAND coworkerd-durable-channel-test log-cannot-go-on)
 add_test(NAME durable-log-short-silences COMMAND coworkerd-durable-channel-test log-short-silences)
 add_test(NAME durable-log-stands-still COMMAND coworkerd-durable-channel-test log-stands-still)
 add_test(NAME durable-log-loop-trace COMMAND coworkerd-durable-channel-test log-loop-trace)
-add_test(NAME durable-peer-limits COMMAND coworkerd-durable-channel-test peer-limits)
 add_test(NAME durable-index COMMAND coworkerd-durable-channel-test index)
 add_test(NAME durable-tail-equivalence COMMAND coworkerd-durable-channel-test tail)
 add_test(NAME durable-tail-negative-controls COMMAND coworkerd-durable-channel-test tail-negative)
@@ -477,10 +486,15 @@ endfunction()
 add_forwarding_loop_case(one 1)
 add_forwarding_loop_case(two 2)
 add_forwarding_loop_case(four 4)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_test(NAME node-forwarding-loop-port-reservation COMMAND coworkerd-forwarding-loop-test port-reservation)
+  set_tests_properties(node-forwarding-loop-port-reservation PROPERTIES TIMEOUT 10)
+endif()
 add_executable(coworkerd-peer-sessions-test EXCLUDE_FROM_ALL
   node/peer-sessions-test.c++ node/forwarding-loop.c++ node/native-execution-transport.c++ node/peer-auth.c++ node/tenants.c++)
 target_link_libraries(coworkerd-peer-sessions-test PRIVATE common)
-foreach(case nonce-replay key-retirement peer-replacement loss-and-avoidance purpose-and-budget ingress-peer-forward lease-and-rpc)
+foreach(case nonce-replay key-retirement peer-replacement loss-and-avoidance purpose-and-budget ingress-peer-forward lease-and-rpc
+    binding-peer-attempt-races peer-object-dispatch-races)
   add_test(NAME node-peer-sessions-${case} COMMAND coworkerd-peer-sessions-test ${case})
   set_tests_properties(node-peer-sessions-${case} PROPERTIES TIMEOUT 30)
 endforeach()
@@ -525,7 +539,7 @@ add_executable(coworkerd-membership-test EXCLUDE_FROM_ALL node/membership-test.c
 target_include_directories(coworkerd-membership-test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/node")
 target_link_libraries(coworkerd-membership-test PRIVATE common)
 foreach(case control-plane-member-order control-plane-startup-retry lease-ended-event lease-closed-before-removal
-    lease-judged-by-two-threads heartbeat-withheld)
+    lease-judged-by-two-threads heartbeat-withheld generation-record generation-wait generation-late generation-unreadable)
   add_test(NAME node-membership-${case} COMMAND coworkerd-membership-test ${case})
   set_tests_properties(node-membership-${case} PROPERTIES TIMEOUT 30)
 endforeach()
@@ -608,6 +622,10 @@ if(NOT COWORKERD_TEST_WORKERD_PATH STREQUAL "")
     if(NOT EXISTS "${COWORKERD_TEST_THREADED_PATH}")
       message(FATAL_ERROR "The threaded test kernel does not exist: ${COWORKERD_TEST_THREADED_PATH}")
     endif()
+    add_test(NAME node-forwarding-listener-startup COMMAND "${COWORKERD_TEST_NODE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/node/forwarding-listener-startup.test.mjs" "$<TARGET_FILE:coworkerd>"
+      "${COWORKERD_TEST_THREADED_PATH}")
+    set_tests_properties(node-forwarding-listener-startup PROPERTIES TIMEOUT 40)
     add_test(NAME node-child-memory COMMAND "${COWORKERD_TEST_NODE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/node/node-child-memory.test.mjs" "$<TARGET_FILE:coworkerd>"
       "${COWORKERD_TEST_THREADED_PATH}")

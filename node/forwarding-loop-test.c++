@@ -1,4 +1,5 @@
 #include "forwarding-loop.h"
+#include "log-cleaning.h"
 
 #include <capnp/compat/http-over-capnp.h>
 #include <kj/compat/http.h>
@@ -88,6 +89,7 @@ public:
     KJ_REQUIRE(selected->http.has_value() && selected->http->method == method &&
         selected->http->url == url.cStr(), "real listener carries owned request metadata");
     if (beforeConsume) beforeConsume(*selected);
+    selected->http->wait.finish();
     if (deployment != nullptr) {
       const auto refusal = coworkerd::selectedIngressRefusal(*deployment, tenants, selected->selection);
       if (!refusal.first.empty()) {
@@ -139,6 +141,22 @@ void metadataOwnership() {
     auto url = kj::str("/ready?query=value");
     headers.setPtr(kj::HttpHeaderId::HOST, host);
     headers.setPtr(fixture, value);
+    SelectedIngressMailbox mailbox;
+    {
+      // Fill the node-wide control allowance with a handful of large headers.
+      // Ordinary ingress credits must remain available throughout.
+      const auto large = kj::str(kj::repeat('a', 120 * 1024));
+      kj::HttpHeaders management(*table);
+      management.setPtr(fixture, large);
+      std::vector<std::unique_ptr<NativeExecutionByteCredit>> held;
+      for (unsigned i = 0; i < 8; ++i) {
+        held.emplace_back(new NativeExecutionByteCredit(mailbox.reserveControlHeaders("/__coworkerd/state", management)));
+        KJ_REQUIRE(held.back()->isAcquired());
+      }
+      KJ_REQUIRE(!mailbox.reserveControlHeaders("/__coworkerd/state", management).isAcquired());
+      KJ_REQUIRE(memory->snapshot() == NativeExecutionByteBudget::Totals{});
+    }
+    KJ_REQUIRE(mailbox.reserveControlHeaders("/__coworkerd/drain", headers).isAcquired());
     auto tiny = std::make_shared<NativeExecutionByteBudget>(4096);
     KJ_REQUIRE(!selectIngressRequest(reader, tiny, kj::HttpMethod::POST, url, headers));
     KJ_REQUIRE(tiny->snapshot() == NativeExecutionByteBudget::Totals{});
@@ -754,12 +772,23 @@ void stalledControl(unsigned count, bool descriptors = false) {
   IngressRoutingPublication::Reader reader(routing);
   KJ_REQUIRE(reader.get()->select("localhost", "/plain").kind == DeploymentState::Selection::Kind::SELECTED);
   auto sockets = std::make_shared<InvocationSocketBudget>(descriptors ? 0 : 64, 0);
+  if (descriptors) {
+    for (unsigned i = 0; i < INGRESS_REFUSAL_DESCRIPTORS; ++i) {
+      KJ_REQUIRE(!sockets->pauseIngressAccept());
+      KJ_REQUIRE(sockets->open(InvocationSocket::INGRESS));
+    }
+    KJ_REQUIRE(sockets->pauseIngressAccept(), "bound partial headers before CONTROL runs");
+    for (unsigned i = 0; i < INGRESS_REFUSAL_DESCRIPTORS; ++i) sockets->close(InvocationSocket::INGRESS);
+    KJ_REQUIRE(!sockets->pauseIngressAccept());
+  }
   auto memory = std::make_shared<NativeExecutionByteBudget>(12288);
   ForwardingLoops loops(*io.lowLevelProvider, owner, factory, routing,
-      "127.0.0.1:0", count, {}, sockets, memory);
+      std::make_unique<coworkerd::NodeListenPlan>(io, "127.0.0.1:0"), count, {}, sockets, memory);
   auto running = loops.run(io.provider->getTimer()).eagerlyEvaluate(nullptr);
   std::promise<unsigned> refused;
   auto seen = refused.get_future();
+  std::promise<void> snapshot;
+  auto release = snapshot.get_future();
   std::thread client([&] {
     std::vector<kj::OwnFd> connections;
     std::vector<pollfd> waiting;
@@ -804,6 +833,8 @@ void stalledControl(unsigned count, bool descriptors = false) {
           KJ_REQUIRE(reply.starts_with("HTTP/1.1 503"));
           auto header = reply.substr(0, bodyAt);
           for (auto& c : header) c = std::tolower(static_cast<unsigned char>(c));
+          KJ_REQUIRE(header.find("x-coworkerd-forwarding-loop:") == std::string::npos,
+              "ordinary listeners must not add the affinity test header");
           const auto lengthAt = header.find("content-length:");
           KJ_REQUIRE(lengthAt != std::string::npos);
           const auto length = std::stoul(header.substr(lengthAt + 15));
@@ -822,14 +853,22 @@ void stalledControl(unsigned count, bool descriptors = false) {
           fd.fd = -1; ++count;
         }
       }
+      // Keep the selected client open until CONTROL has taken its snapshot.
       refused.set_value(count);
+      release.wait();
     } catch (...) { refused.set_exception(std::current_exception()); }
   });
   // No KJ wait here: the control owner cannot consume any selected request.
   const bool ready = seen.wait_for(std::chrono::seconds(8)) == std::future_status::ready;
+  sockets->beginIngressDrain();
+  const auto waiting = sockets->waitingIngress();
+  snapshot.set_value();
   client.join();
   KJ_REQUIRE(ready, "a stalled owner must not prevent bounded ingress refusal");
   const auto refusedCount = seen.get();
+  KJ_REQUIRE(waiting == (descriptors ? 0 : 1), "drain must see the request waiting for CONTROL", waiting);
+  IngressWait late(sockets);
+  KJ_REQUIRE(sockets->waitingIngress() <= waiting, "a new arrival cannot extend drain");
   KJ_REQUIRE(refusedCount == (descriptors ? 8 : 7));
   KJ_REQUIRE(owner.forwardingRefusals == 0, "only the control owner folds the counters");
   const auto peak = memory->peak()[static_cast<size_t>(NativeExecutionBytes::INGRESS)];
@@ -843,6 +882,7 @@ void stalledControl(unsigned count, bool descriptors = false) {
   KJ_REQUIRE(owner.forwardingRefusals == refusedCount);
   io.provider->getTimer().afterDelay(150 * kj::MILLISECONDS).wait(io.waitScope);
   KJ_REQUIRE(owner.forwardingRefusals == refusedCount, "an exchanged count must not be observed twice");
+  KJ_REQUIRE(sockets->waitingIngress() == 0, "cancellation returns the wait credit");
   KJ_REQUIRE(memory->snapshot() == NativeExecutionByteBudget::Totals{},
       "cancellation and drain must return all pending selection credits");
 }
@@ -878,7 +918,8 @@ void test(unsigned count) {
   owner.deployment = &deployment; owner.tenants = &tenants;
   auto memory = std::make_shared<coworkerd::NativeExecutionByteBudget>(1024 * 1024);
   coworkerd::ForwardingLoops forwarding(*io.lowLevelProvider, owner, factory, routing,
-      "127.0.0.1:0", count, {}, sockets, memory);
+      std::make_unique<coworkerd::NodeListenPlan>(io, "127.0.0.1:0"), count, {}, sockets, memory,
+      nullptr, {}, std::nullopt, true);
   KJ_REQUIRE(forwarding.port() != 0);
   auto address = network.parseAddress("127.0.0.1", forwarding.port()).wait(io.waitScope);
   auto loopFailure = forwarding.run(timer).eagerlyEvaluate(nullptr);
@@ -1091,6 +1132,7 @@ void test(unsigned count) {
   nextVersion->definitionHash = coworkerd::deploymentSha256(coworkerd::definitionEncoding(*nextVersion));
   unsigned publications = 0;
   owner.beforeConsume = [&](const coworkerd::SelectedIngressRequest& selected) {
+    KJ_REQUIRE(sockets->waitingIngress() == 1, "compatibility keeps the wait through the second RPC");
     if (publications++ == 0) {
       input.versions.emplace(nextVersion->key(), nextVersion);
       input.active[version->workerId] = coworkerd::versionPin(*nextVersion);
@@ -1110,7 +1152,7 @@ void test(unsigned count) {
     KJ_REQUIRE(response.statusCode == 200);
     KJ_REQUIRE(response.body->readAllText(64).wait(io.waitScope) == "ready");
   }
-  KJ_REQUIRE(publications == 2);
+  KJ_REQUIRE(publications == 2 && sockets->waitingIngress() == 0);
   owner.beforeConsume = {};
 
 
@@ -1174,7 +1216,8 @@ void test(unsigned count) {
       co_return std::nullopt;
     };
     auto stopping = std::make_unique<coworkerd::ForwardingLoops>(*io.lowLevelProvider, owner, factory,
-        routing, "127.0.0.1:0", count, coworkerd::ServerConfig::TcpKeepalive{}, sockets, memory);
+        routing, std::make_unique<coworkerd::NodeListenPlan>(io, "127.0.0.1:0"),
+        count, coworkerd::ServerConfig::TcpKeepalive{}, sockets, memory);
     auto endpoint = network.parseAddress("127.0.0.1", stopping->port()).wait(io.waitScope);
     auto socket = endpoint->connect().wait(io.waitScope);
     auto client = kj::newHttpClient(*table, *socket);
@@ -1191,12 +1234,33 @@ void test(unsigned count) {
 
 int main(int argc, char** argv) {
   KJ_REQUIRE(argc == 2);
+#ifdef __linux__
+  if (kj::StringPtr(argv[1]) == "port-reservation") {
+    auto io = kj::setupAsyncIo();
+    auto address = io.provider->getNetwork().parseAddress("127.0.0.1:0").wait(io.waitScope);
+    auto listener = address->listen();
+    auto port = static_cast<uint16_t>(listener->getPort());
+    {
+      auto reservation = coworkerd::tryReserveListenerPort(port);
+      KJ_REQUIRE(reservation != kj::none, "first reservation should succeed");
+      KJ_REQUIRE(coworkerd::tryReserveListenerPort(port) == kj::none, "second reservation should fail");
+    }
+    KJ_REQUIRE(coworkerd::tryReserveListenerPort(port) != kj::none, "closing the reservation should release the port");
+    return 0;
+  }
+#endif
   if (kj::StringPtr(argv[1]) == "binding") { bindingPreparationRpc(); return 0; }
   if (kj::StringPtr(argv[1]) == "prepare") { preparationRpc(); return 0; }
   const auto count = kj::StringPtr(argv[1]).parseAs<unsigned>();
   KJ_REQUIRE(count == 1 || count == 2 || count == 4);
   mailboxLifetime();
   metadataOwnership();
+  auto& redactions = coworkerd::secretRedactions();
+  redactions.stamp = [owner = std::this_thread::get_id()] {
+    KJ_REQUIRE(std::this_thread::get_id() == owner, "redaction belongs to CONTROL");
+    return std::pair<uint64_t, uint64_t>{1, 1};
+  };
+  redactions.values = [] { return std::vector<std::string>{"synthetic forwarding failure"}; };
   test(count);
   stalledControl(count);
   stalledControl(count, true);

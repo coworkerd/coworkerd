@@ -18,6 +18,7 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -30,15 +31,23 @@ v1::rpc::ThreadedBootstrap::Client newLoopBindingBootstrap(v1::rpc::SelectedIngr
     std::shared_ptr<SelectedIngressMailbox> mailbox, std::shared_ptr<NativeExecutionByteBudget> memory,
     NativeExecutionOwner& native, capnp::HttpOverCapnpFactory& factory, kj::Timer& timer, kj::TaskSet& background);
 
+std::unique_ptr<IngressAttemptOpener> newControlIngressAttemptOpener(
+    v1::rpc::IngressExecutionTransport::Client transport,
+    std::shared_ptr<const SelectedIngressRequest> selected, capnp::HttpOverCapnpFactory& factory,
+    std::shared_ptr<NativeExecutionByteBudget> memory, bool ownsCallerLease = false);
+
+using ObjectCallerLeaseFactory = kj::Own<CallerLeaseServer>(*)(kj::Timer&, std::shared_ptr<RequestLease>);
+
 // Optional peer listener & outbound peer-session configuration for
 // ForwardingLoops. When omitted, ForwardingLoops handles only public ingress.
 struct ForwardingPeerConfig {
-  std::string peerListenAddress;
   const MemberDirectoryPublication* memberDirectory = nullptr;
   const PeerAuth* peerAuth = nullptr;
   std::shared_ptr<PeerInboundSessionBudget> inboundBudget;
   std::shared_ptr<PeerPurposeRouter> purposeRouter;
   std::shared_ptr<PeerInvocationMailbox> peerInvocationMailbox;
+  std::shared_ptr<SelectedIngressMailbox> peerObjectMailbox;
+  ObjectCallerLeaseFactory newObjectCallerLease = nullptr;
   std::function<v1::rpc::PeerControl::Client()> createPeerControl;
   PeerCapabilities advertisedCapabilities = 0;
 };
@@ -54,17 +63,40 @@ kj::Own<kj::ConnectionReceiver> newInvocationListener(kj::Own<kj::ConnectionRece
     std::optional<ServerConfig::TcpKeepalive> keepalive, kj::Timer& timer,
     std::shared_ptr<InvocationSocketBudget> sockets, InvocationSocket kind);
 
+#ifdef __linux__
+kj::Maybe<kj::OwnFd> tryReserveListenerPort(uint16_t port);
+#endif
+
+// Resolve each endpoint once, with the same parser for CONTROL and forwarding.
+// The plan holds the Linux reservations until both kinds of listener have closed.
+class NodeListenPlan {
+public:
+  NodeListenPlan(kj::AsyncIoContext& io, const std::string& ingressAddress, const std::string& peerAddress = {});
+  void reserveConfiguredPorts();
+  uint64_t extraDescriptors(unsigned forwardingLoops) const;
+  kj::Own<kj::ConnectionReceiver> listenIngressOnControl(kj::LowLevelAsyncIoProvider& provider);
+  kj::Own<kj::ConnectionReceiver> listenPeerOnControl(kj::LowLevelAsyncIoProvider& provider);
+
+private:
+  friend class ForwardingLoops;
+  kj::Own<kj::ConnectionReceiver> listenOnControl(kj::LowLevelAsyncIoProvider& provider,
+      kj::NetworkAddress& address, kj::ArrayPtr<const kj::NetworkAddress::UnixListenAddress> resolved);
+  kj::Own<kj::NetworkAddress> ingress, peer;
+  kj::Array<kj::NetworkAddress::UnixListenAddress> ingressAddresses, peerAddresses;
+  std::map<uint16_t, kj::OwnFd> reservations;
+};
+
 // The control loop owns the Gateway capability. Each forwarding thread takes
 // its listener and one end of a private control channel before accepting.
 class ForwardingLoops {
 public:
   ForwardingLoops(kj::LowLevelAsyncIoProvider& provider, SelectedIngressOwner& gateway,
       capnp::HttpOverCapnpFactory& factory, const IngressRoutingPublication& routing,
-      const std::string& address, unsigned count, ServerConfig::TcpKeepalive keepalive,
+      std::unique_ptr<NodeListenPlan> listenPlan, unsigned count, ServerConfig::TcpKeepalive keepalive,
       std::shared_ptr<InvocationSocketBudget> sockets,
       std::shared_ptr<NativeExecutionByteBudget> memory, BindingPreparationOwner* bindingOwner = nullptr,
       std::vector<std::string> bindingAddresses = {},
-      std::optional<ForwardingPeerConfig> peerConfig = std::nullopt);
+      std::optional<ForwardingPeerConfig> peerConfig = std::nullopt, bool traceOwnerForTest = false);
   ~ForwardingLoops() noexcept(false);
   KJ_DISALLOW_COPY_AND_MOVE(ForwardingLoops);
 
@@ -79,14 +111,15 @@ public:
 
 private:
   class Loop;
-  void collectRefusals();
-  kj::Promise<void> observeRefusals(kj::Timer& timer);
+  void collectReports();
+  kj::Promise<void> observeReports(kj::Timer& timer);
   SelectedIngressOwner& gateway;
   std::shared_ptr<SelectedIngressMailbox> mailbox;
   capnp::TwoPartyServer owner;
   uint16_t boundPort = 0;
   uint16_t boundPeerPort = 0;
   std::atomic<bool> draining{false};
+  std::unique_ptr<NodeListenPlan> listenPlan;
   std::vector<std::unique_ptr<Loop>> loops;
 };
 

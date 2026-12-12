@@ -47,7 +47,7 @@ jobs:
       - name: Test syscall trace parsing and cluster diagnostics
         run: |
           python3 scripts/test-syscall-trace.py
-          node --test tests/cluster/seccomp-audit.test.mjs tests/cluster/cowctl-deploy-diagnostics.test.mjs
+          node --test tests/cluster/seccomp-audit.test.mjs tests/cluster/cowctl-deploy-diagnostics.test.mjs tests/cluster/image-cleanup.test.mjs
       - name: Test kernel archive verification
         run: python3 scripts/test-kernel-artifacts.py
       - name: Verify workerd commit and tree against the fork

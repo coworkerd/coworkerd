@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { setTimeout as delay } from 'node:timers/promises';
 import { eventually, json, request } from './cluster.mjs';
+import { forwardingFixedDescriptors } from './descriptor-budget.mjs';
 
 async function checkIngressPlacement(cluster, enabled, { acceptingLoops = 0 } = {}) {
   for (const node of cluster.nodes) {
@@ -132,8 +133,10 @@ export const placementHoldBudget = {
 const placementHopNativeSessions = 1;
 const placementHopUpstreams = 2;
 const placementHopSocketAllowance = placementHopNativeSessions + placementHopUpstreams;
-// One ordinary generation and one replacement, fixed ingress, and the shared socket budget.
-export const placementHopDescriptorLimit = 256 + (1 + 1) * 128 + 256 + placementHopSocketAllowance;
+// Preserve the three invocation credits after paying for fixed loop infrastructure.
+export function placementHopDescriptorLimit(forwardingLoops) {
+  return 256 + (1 + 1) * 128 + 256 + forwardingFixedDescriptors(forwardingLoops) + placementHopSocketAllowance;
+}
 
 export async function ingressPlacementHopLimit(cluster) {
   const [home, ingress] = cluster.nodes;
@@ -141,32 +144,58 @@ export async function ingressPlacementHopLimit(cluster) {
   const [third, fourth] = ranked.filter(node => node !== home && node !== ingress);
   const expected = [home, ingress, third];
   await cluster.deploy(tenant, 'hold', `export default { async fetch(request) {
-    const origin = await fetch('http://budget-origin:8080/hold', { signal: request.signal });
-    return new Response(origin.body, {
-      status: origin.status,
-      headers: { 'x-execution-node': request.cf.nodeId },
-    });
+    // One invocation owns both upstreams, so the setup uses exactly one
+    // native session even when separate ingress connections choose other loops.
+    const origins = await Promise.all(Array.from({ length: ${placementHopUpstreams} }, () =>
+      fetch('http://budget-origin:8080/hold', { signal: request.signal })));
+    const readers = origins.map(origin => origin.body.getReader());
+    return new Response(new ReadableStream({
+      async start(controller) {
+        for (const reader of readers) {
+          for (;;) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            controller.enqueue(value);
+          }
+        }
+        controller.close();
+      },
+      cancel(reason) { return Promise.all(readers.map(reader => reader.cancel(reason))); },
+    }), { headers: { 'x-execution-node': request.cf.nodeId } });
   } };`, { wrangler: { compatibility_flags: ['enable_request_signal'] } });
   const readBudget = async node => (await cluster.state(node)).processes.invocationDescriptors;
+  // Deployment trials use CONTROL even with load checks disabled. Their idle
+  // native session can overlap a new accepting-loop session, leaving only one
+  // credit for the two upstreams. Establish the empty three-credit budget before
+  // occupying it; never retry a failed held request or increase the allowance.
+  const afterDeploy = Object.fromEntries(await Promise.all(cluster.nodes.map(async node =>
+    [node, await readBudget(node)])));
+  console.log(`Descriptor budgets after deployment: ${JSON.stringify(afterDeploy)}`);
+  await eventually('deployment sessions return the complete three-credit budget', async () => {
+    for (const node of cluster.nodes) {
+      const budget = await readBudget(node);
+      assert.equal(budget.limit, placementHopSocketAllowance, node);
+      assert.equal(budget.native, 0, `${node}: deployment native sessions have retired`);
+      assert.equal(budget.egressUpstream, 0, node);
+      assert.equal(budget.remaining, placementHopSocketAllowance, node);
+    }
+  }, { timeout: 10_000, interval: 40 });
   const held = new AbortController();
   const signal = AbortSignal.any([cluster.signal, held.signal, AbortSignal.timeout(60_000)]);
   try {
-    const streams = (await Promise.all(expected.map(async node => {
+    const streams = await Promise.all(expected.map(async node => {
       const { limit } = await readBudget(node);
       assert.equal(limit, placementHopSocketAllowance, `${node} has the configured shared descriptor allowance`);
-      const responses = [];
-      for (let i = 0; i < placementHopUpstreams; ++i) {
-        const response = await fetch(`${cluster.urls[node]}/${placementHoldWorker}`, { signal });
-        assert.equal(response.status, 200);
-        assert.equal(response.headers.get('x-execution-node'), node);
-        responses.push(response);
-      }
+      const response = await fetch(`${cluster.urls[node]}/${placementHoldWorker}`, { signal });
+      assert.equal(response.status, 200,
+        response.status === 200 ? undefined : `${node}: ${await response.text()}`);
+      assert.equal(response.headers.get('x-execution-node'), node);
       const budget = await readBudget(node);
       assert.equal(budget.native, placementHopNativeSessions);
       assert.equal(budget.egressUpstream, placementHopUpstreams);
       assert.equal(budget.remaining, 0);
-      return responses;
-    }))).flat();
+      return response;
+    }));
 
     const result = json(await call(), 503, 'three capacity refusals exhaust default placement');
     assert.equal(result.code, 'PLACEMENT_EXHAUSTED');
@@ -197,8 +226,11 @@ export async function ingressPlacementHopLimit(cluster) {
       fetch('http://127.0.0.1:8080/release', { method: 'POST', signal: AbortSignal.timeout(5000) })
         .then(async response => console.log(await response.text()));
     `], { timeout: 10000 });
-    assert.equal(released, String(streams.length), 'all held streams remained open until explicit release');
-    await Promise.all(streams.map(async response => assert.equal(await response.text(), 'held\nreleased\n')));
+    assert.equal(released, String(streams.length * placementHopUpstreams),
+      'both upstreams of every held invocation remained open until explicit release');
+    await Promise.all(streams.map(async response => {
+      assert.equal(await response.text(), 'held\nreleased\n'.repeat(placementHopUpstreams));
+    }));
     await eventually('the shared native sessions and upstream descriptors return', async () => {
       const budgets = await Promise.all(expected.map(readBudget));
       for (const budget of budgets) {

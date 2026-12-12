@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- The `ingress` count in node state and drain records now includes requests waiting for
+  the control loop. Forwarding loops log the cleaned text of errors on one line.
+  Management requests receive HTTP 503 when the node's shared 1 MiB allowance for
+  their request headers is exhausted. [#439](https://github.com/coworkerd/coworkerd/issues/439)
+
+- The node prints a stack trace with module-relative addresses for SIGSEGV, SIGBUS,
+  SIGFPE, SIGABRT, SIGILL, SIGSYS and `std::terminate`. It exits with status 1
+  without a core dump. A signal previously ended the process directly, which
+  shells report as 139 for SIGSEGV or 134 for SIGABRT.
+  [#453](https://github.com/coworkerd/coworkerd/issues/453)
+
 - Finished ordinary HTTP operations release their execution-report records even while
   background work retains the request lease. Process-exit handling consumes pending
   execution reports after confirming the exit.
@@ -16,6 +27,14 @@
   upload/response streams. Admission and placement decisions remain on CONTROL;
   WebSocket upgrades and other compatibility paths keep their existing owner.
   The default loop setting is unchanged. Part of [#95](https://github.com/coworkerd/coworkerd/issues/95).
+
+- Remote Service Binding HTTP and JS RPC, Durable Object and D1 calls use forwarding
+  loop sessions for transport. CONTROL still owns placement, admission and completion.
+  The per-peer dial and disconnect counters in `peerConnections` cover CONTROL-owned
+  sessions. Expiry of a retained remote JS RPC capability on a forwarding loop can
+  revoke the capability without incrementing the sending node's
+  `jsRpc.failures.LEASE_EXPIRED` counter.
+  [#462](https://github.com/coworkerd/coworkerd/issues/462)
 
 - Administrators can attach an outbound Worker and per-call parameters to a tenant. Ordinary and
   Durable Object global fetches use that policy, with closed failures, customer resource accounting

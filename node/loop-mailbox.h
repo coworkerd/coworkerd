@@ -44,6 +44,7 @@ template <typename T> inline constexpr bool crossesLoops<std::optional<T>> = cro
 template <typename T> inline constexpr bool crossesLoops<std::vector<T>> = crossesLoops<T>;
 template <typename T> inline constexpr bool crossesLoops<std::set<T>> = crossesLoops<T>;
 template <typename... T> inline constexpr bool crossesLoops<std::tuple<T...>> = (crossesLoops<T> && ...);
+template <typename A, typename B> inline constexpr bool crossesLoops<std::pair<A, B>> = crossesLoops<A> && crossesLoops<B>;
 template <typename K, typename V> inline constexpr bool crossesLoops<std::unordered_map<K, V>> =
     crossesLoops<K> && crossesLoops<V>;
 // What nobody changes any more. The last of its readers destroys it.

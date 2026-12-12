@@ -2,12 +2,12 @@
 
 #include "database-seed.h"
 #include "durable-log.h"
+#include "durable-log-peers.h"
 #include "durable-tail-rpc.h"
 #include "loop-lines.h"
 #include "loop-mailbox.h"
 
 #include <algorithm>
-#include <array>
 #include <atomic>
 #include <map>
 #include <optional>
@@ -36,26 +36,19 @@ template <> inline constexpr bool crossesLoops<DurableLog::PeerSink::Accepted> =
 // drop it.
 template <> inline constexpr bool crossesLoops<DurableLog::SocketOpenAuthority> = plainStruct<DurableLog::SocketOpenAuthority>;
 
-// What is on its way from one loop to the other. Whoever sends it adds a charge, which goes with the entry as one of its
-// arguments and ends when that has been delivered or dropped, on either thread.
-struct LoopLoad {
-  std::atomic<uint64_t> calls = 0, bytes = 0;
+// What a handshake with a peer carries.
+template <> inline constexpr bool crossesLoops<PeerAuth::ConnectChallenge> = plainStruct<PeerAuth::ConnectChallenge>;
+template <> inline constexpr bool crossesLoops<SignedPeerConnect> = plainStruct<SignedPeerConnect>;
+template <> inline constexpr bool crossesLoops<PeerConnectVerdict> = plainStruct<PeerConnectVerdict>;
 
-  class Charge {
-  public:
-    Charge(uint64_t bytes, std::shared_ptr<LoopLoad> all, std::shared_ptr<LoopLoad> part = {})
-        : bytes(bytes), loads{std::move(all), std::move(part)} {
-      for (auto& load : loads) if (load) { ++load->calls; load->bytes += bytes; }
-    }
-    Charge(Charge&&) = default;
-    ~Charge() { for (auto& load : loads) if (load) { --load->calls; load->bytes -= bytes; } }
-
-  private:
-    uint64_t bytes;
-    std::array<std::shared_ptr<LoopLoad>, 2> loads;
-  };
+// The sessions of a node's log with its peers, on the log's loop (DurableLogPeers). Without `auth` the log has none.
+struct DurableLogPeerSessions {
+  // The cluster key. The control loop signs and judges the handshakes; the log's loop reads only the signing
+  // generation (PeerAuth::signingGenerationAtomic). It outlives the port.
+  PeerAuth* auth = nullptr;
+  PeerCapabilities capabilities = 0;  // what this node offers a peer
+  std::shared_ptr<InvocationSocketBudget> sockets;  // the sessions' descriptors are counted here
 };
-template <> inline constexpr bool crossesLoops<LoopLoad::Charge> = true;
 
 // The durable log on an event loop of its own, and the control loop's end of it (docs/durable-log-loop.md). The port
 // belongs to the control loop, its LogSide to the thread of the log. They share nothing but `Shared`; everything else
@@ -85,10 +78,11 @@ public:
     std::function<void()> rootChanged = []() {};
   };
 
-  // Starts the thread. Of the hooks, which are called on the control loop, it takes the ones that reach other nodes and
-  // the durable processes; the others belong to a log that a test builds alone.
+  using PeerSessions = DurableLogPeerSessions;
+  // Starts the thread. Of the hooks, which are called on the control loop, it takes the one that reaches the durable
+  // processes (closeObjects); the others belong to a log that a test builds alone.
   DurableLogPort(DurableLog::Settings settings, const ObjectStoreConfig& store, kj::Timer& timer,
-      const MemberTable& members, std::shared_ptr<NodeLease> lease, DurableLog::Hooks hooks);
+      const MemberTable& members, std::shared_ptr<NodeLease> lease, DurableLog::Hooks hooks, PeerSessions peers = {});
   // From here on nothing is delivered in either direction. What is still sent is dropped with what it holds. Waits for
   // the thread, which ends without waiting for anything that only this one could do.
   ~DurableLogPort() noexcept(false);
@@ -104,8 +98,9 @@ public:
   bool enabled() const { return logEnabled; }
 
   // Reads this node's own log and judges its files, before anything is served. The epoch is the one the node is
-  // registered with.
-  kj::Promise<void> start(uint64_t nodeEpoch);
+  // registered with. Then the log takes the sessions that peers open to it, which `router` hands it
+  // (PEER_PURPOSE_DURABLE_LOG) until the port ends.
+  kj::Promise<void> start(uint64_t nodeEpoch, std::shared_ptr<PeerPurposeRouter> router = {});
   // Ends only when the log cannot go on, with the reason, and the node must then end too.
   kj::Promise<void> run() { return kj::mv(lost.promise); }
   // Ends the confirming: once the log runs this, it takes and confirms nothing. Then it puts what it holds into
@@ -134,31 +129,9 @@ public:
   void shardGone(const std::string& namespaceId, uint32_t shard, uint64_t shardEpoch, const std::string& reason,
       uint32_t droppedAlarms);
 
-  // ---- As a peer (DurableLog) ----
-  struct IncomingSession {
-    std::string nodeId, instance, destinationEpoch;
-    uint64_t nodeEpoch = 0, firstSeq = 0;
-    bool persistent = false;  // every append is on this node's disk before it is answered
-  };
-  // Another node's log stream, for the calls below, which the log handles in the order they are made.
-  struct IncomingStream {
-    uint64_t number = 0;
-    bool persistent = false;
-    std::shared_ptr<LoopLoad> node;  // what is on its way to the log from this node
-    bool gap = false;                // a piece was refused that the log has not heard of
-  };
-  kj::Promise<IncomingStream> openIncoming(IncomingSession session);
-  kj::Promise<DurableLog::AppendResult> appendIncoming(IncomingStream& stream, std::string records, bool partial,
-      uint32_t recordOffset);
-  kj::Promise<void> trimIncoming(const IncomingStream& stream, uint64_t through);
-  kj::Promise<void> dropIncoming(const IncomingStream& stream, std::vector<uint64_t> sequences);
-  kj::Promise<DurableTailReply> answerTail(DurableTailAsk ask, std::string destinationEpoch);
-  // What may be on its way from other nodes to the log. A peer does not send more bytes than this unanswered, apart from
-  // the piece that reaches it. Past a limit an append is refused as full and comes again, a tail too, and a trim is left
-  // to the next one. A drop is counted and never refused: a sender that opens a stream sends its drops first, so a node
-  // that stays loaded would never take the stream again. It is 8 bytes for each record, and the sender's records that
-  // it isolated bound how many there are.
-  static constexpr uint64_t MAX_PEER_CALLS = 4096, MAX_PEER_CALLS_PER_NODE = 1024, MAX_PEER_BYTES_PER_NODE = 8u << 20;
+  // ---- As a peer ----
+  // The sessions that peers open to this node's log, and the ones it opens to them, are on the log's loop
+  // (DurableLogPeers). The control loop signs and judges their handshakes.
 
   // ---- The objects ----
   // The answers come in the order of the questions, and what they say can change on their way. Whoever uses one compares
@@ -253,7 +226,9 @@ private:
     std::map<ObjectKey, ObjectNews> news;
     LoopLines lines;
     LoopSignal<DurableLogPort> linesAdded{toControl, [](DurableLogPort& port) { port.shared.lines.write(); }};
-    const std::shared_ptr<LoopLoad> recordsToPeers = std::make_shared<LoopLoad>();
+    // The sessions that peers open to the log, from the loop that accepted them (PeerPurposeRouter).
+    const std::shared_ptr<PeerSocketInbox> peerInbox =
+        std::make_shared<PeerSocketInbox>(DurableLogPeers::WAITING_SESSIONS);
     std::atomic<uint64_t> turns = 0;  // counted up by the log's loop, at least every TURN_INTERVAL_MS
   };
   // What the thread is started with.
@@ -262,35 +237,27 @@ private:
     ObjectStoreConfig store;
     MemberTable members;
     std::shared_ptr<NodeLease> lease;
-    bool opensStreams, connectsTails, closesObjects;  // the hooks that the node has
+    bool closesObjects;  // the hook that the node has
+    PeerSessions peers;
   };
   // The thread of the log, from its first to its last turn.
   static void runLog(Shared& shared, Start start);
   void taskFailed(kj::Exception&& error) override;
 
-  // What the log gets of the control loop's, by the number that it has there.
-  struct OpenedSink {
-    bool persistent, multipart;
-    LoopHandle<DurableLogPort> sink;
-  };
-  struct OpenedTail {
-    DurableTailTarget target;
-    uint64_t generation = 0;
-    LoopHandle<DurableLogPort> connection;  // none: the node knows no such peer
-  };
-  // What the control loop gets with a page (DurableTailReply).
-  struct AnsweredTail {
-    DurableTailRecords page;
-    LoopHandle<LogSide> staging, outbound;
-  };
-  kj::Promise<OpenedSink> openSink(std::string node, uint64_t ownerEpoch, uint64_t firstSeq);
-  kj::Promise<OpenedTail> openTail(DurableTailTarget target, DurableTailRound round);
   kj::Promise<void> watchTurns();
-  // Whether the node may send the log one more call now.
-  bool hasRoom(const LoopLoad& node) const {
-    return callsFromPeers->calls < MAX_PEER_CALLS && node.calls < MAX_PEER_CALLS_PER_NODE &&
-        node.bytes < MAX_PEER_BYTES_PER_NODE;
-  }
+  // The control loop's part of the handshakes of the log's sessions (DurableLogPeers::Control).
+  struct PeerVerdict {
+    PeerConnectVerdict verdict;
+    // The session's fence: its end gives the fence back. None: no key signed the session.
+    LoopHandle<DurableLogPort> fence;
+  };
+  kj::Promise<SignedPeerConnect> signPeer(std::string target, PeerCapabilities capabilities);
+  kj::Promise<PeerCapabilities> verifyPeer(SignedPeerConnect signedConnect,
+      std::vector<std::pair<std::string, std::string>> responseHeaders);
+  PeerVerdict authorizePeer(std::vector<std::pair<std::string, std::string>> headers);
+  // Ends when the key of fence `number` has left the key file for windowMs (PeerAuth::retired). Never, for a fence that
+  // was given back.
+  kj::Promise<void> waitPeerRetired(uint64_t number);
   // Asks about an object. While the log stands still nobody waits longer than a write waits for its confirmation, and
   // nothing more is asked: the request is refused and has not run.
   template <typename Answer, typename Func, typename... Args>
@@ -305,12 +272,19 @@ private:
   DurableLog::Hooks hooks;
   Events events;
   Shared shared;
-  const std::shared_ptr<LoopLoad> callsFromPeers = std::make_shared<LoopLoad>();
-  std::map<std::string, std::weak_ptr<LoopLoad>> peerLoads;  // by node, while it has a stream here
-  // What the log holds of the control loop's. A call that is under way keeps its own reference.
-  uint64_t lastOpened = 0, lastConnectionHold = 0;
-  std::map<uint64_t, std::shared_ptr<kj::Own<DurableLog::PeerSink>>> sinks;
-  std::map<uint64_t, std::shared_ptr<DurableTailConnection>> tails;
+  const PeerSessions peerSessions;
+  const kj::HttpHeaderTable peerHeaders;
+  kj::Maybe<DirectPeerAuthClient> peerSigning;  // with peerSessions.auth
+  // The fences of the sessions that peers opened to the log, by the number that the log's loop has: the retirement of
+  // the key that signed it, registered before the session was accepted.
+  struct PeerFence {
+    std::string keyTag;
+    kj::ForkedPromise<void> retired;
+  };
+  uint64_t lastFence = 0;
+  std::map<uint64_t, PeerFence> fences;
+  std::shared_ptr<PeerPurposeRouter> router;  // where the log is the owner of PEER_PURPOSE_DURABLE_LOG
+  uint64_t lastConnectionHold = 0;
   // Why the log cannot go on.
   kj::PromiseFulfillerPair<void> lost = kj::newPromiseAndFulfiller<void>();
   LoopSignal<LogSide> heartbeatSettled;
@@ -328,6 +302,8 @@ private:
 // The log's side: the log, what it needs of its own loop, and what the control loop holds of it.
 struct DurableLogPort::LogSide final: private kj::TaskSet::ErrorHandler {
   LogSide(Start start, Shared& shared, kj::AsyncIoContext& io);
+  // The sessions that peers opened end before the log does: they call it.
+  ~LogSide() noexcept(false);
 
   // Ends when the mailbox was closed. Fails when the log cannot go on.
   kj::Promise<void> run();
@@ -336,18 +312,19 @@ struct DurableLogPort::LogSide final: private kj::TaskSet::ErrorHandler {
   kj::Promise<void> start(uint64_t nodeEpoch);
   kj::Promise<void> stop(double sealUntilMs);
   kj::Promise<void> processEnded(const std::string& processId);
-  kj::Promise<AnsweredTail> answerTail(DurableTailAsk ask, std::string destinationEpoch);
-  // While the fixture holds answers back (DurableLog::waitForPeerAckGateForTest).
-  kj::Promise<DurableLog::AppendResult> holdAckForTest(uint64_t stream, DurableLog::AppendResult result, bool holdsRecord);
 
   const std::string nodeId;
   Shared& shared;
   kj::Timer& timer;
   // What the control loop holds, by the number that it has there. The log goes before them, and then they end without it.
-  uint64_t lastObjectHold = 0, lastReservation = 0;
+  uint64_t lastObjectHold = 0;
   std::map<uint64_t, DurableLog::ObjectHold> objectHolds;
   std::map<uint64_t, kj::Own<void>> connectionHolds;   // numbered by the control loop
-  std::map<uint64_t, kj::Own<void>> tailReservations;  // for tail pages from the disk (DurableTailReply)
+  // The sessions with the peers, with the control loop's part of their handshakes. The log uses them, and they use
+  // the log: they are made before it with a reference that they use only later, and they end after it.
+  class PeerControl;
+  kj::Own<PeerControl> peerControl;
+  kj::Own<DurableLogPeers> peers;  // none: the node has no PeerSessions
   DurableLog log;
   DatabaseSeed seeds;
   // What the commands started.
@@ -358,16 +335,9 @@ struct DurableLogPort::LogSide final: private kj::TaskSet::ErrorHandler {
   uint32_t ending = 0;
   kj::Maybe<kj::Own<kj::PromiseFulfiller<void>>> allEnded;
   kj::Maybe<kj::ForkedPromise<void>> stopping;
-  struct HeldAcks {
-    kj::ForkedPromise<void> last = nullptr;
-    std::shared_ptr<size_t> pending = std::make_shared<size_t>(0);
-  };
-  std::map<uint64_t, HeldAcks> heldAcksForTest;  // by stream
   LoopEnd<LogSide> end;
 
 private:
-  class Sink;
-  LoopHandle<LogSide> keepReservation(kj::Own<void> reservation);
   DurableLog::Hooks asking(const Start& start);
   // Changes what the node will hear of the object next.
   template <typename Change>
@@ -375,11 +345,8 @@ private:
   void taskFailed(kj::Exception&& error) override;
 };
 
-template <> inline constexpr bool crossesLoops<DurableLogPort::IncomingSession> = plainStruct<DurableLogPort::IncomingSession>;
-// The others have a handle.
-template <> inline constexpr bool crossesLoops<DurableLogPort::OpenedSink> = true;
-template <> inline constexpr bool crossesLoops<DurableLogPort::OpenedTail> = crossesLoops<DurableTailTarget>;
-template <> inline constexpr bool crossesLoops<DurableLogPort::AnsweredTail> = crossesLoops<DurableTailRecords>;
+// These have a handle.
+template <> inline constexpr bool crossesLoops<DurableLogPort::PeerVerdict> = crossesLoops<PeerConnectVerdict>;
 template <> inline constexpr bool crossesLoops<DurableLogPort::ObjectReservation> = crossesLoops<DurableLog::ObjectReady>;
 
 }  // namespace coworkerd
