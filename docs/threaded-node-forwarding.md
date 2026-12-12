@@ -10,7 +10,7 @@ The one-loop node spends 0.296 ms of main-thread CPU per plain reply, 0.876 ms p
 
 **Connections.** Each forwarding loop has a KJ I/O provider, timer, task set, HTTP services, and local upstream pools. Start with the effective CPU count from affinity and cgroup quota on Linux. Use a separate Linux `SO_REUSEPORT` TCP listener per loop, and a distinct Unix Binding endpoint per loop. Duplicate the bound descriptor before starting shared Unix accepts such as egress. The loop that accepts or dials a connection owns the stream, HTTP or Cap’n Proto state, capabilities, timeout, and callbacks through its final byte and destruction. Measure the distribution for long-lived connections. Adjust new accepts or replenish idle sessions between calls. Existing streams retain their affinity.
 
-On macOS, development defaults to one forwarding loop. Explicit multi-loop tests duplicate a single bound nonblocking TCP listener and register one descriptor in each loop's kqueue. Each loop accepts for itself, yields on a drained queue and tolerates other loops seeing the same readiness. This is a correctness fallback with kernel scheduling, with no Linux distribution or throughput guarantee. It uses the same connection, dispatch and completion code, including per-loop Binding endpoints. There is no acceptor-to-loop socket transfer.
+On macOS, duplicate a single bound nonblocking TCP listener and register one descriptor in each loop's kqueue. Each loop accepts for itself, yields on a drained queue and tolerates other loops seeing the same readiness. This is a correctness fallback with kernel scheduling, with no Linux distribution or throughput guarantee. It uses the same connection, dispatch and completion code, including per-loop Binding endpoints. There is no acceptor-to-loop socket transfer.
 
 **Control publications.** The control loop publishes one immutable routing view with a monotonic revision. It contains resolved tenant and host routes, deployment version and closure pins, validated configuration and tenant limits, peer instance and address records, and shard route and generation hints. A forwarding loop installs a complete view between callbacks and latches it for a new root. A tree retains its authorized version pins. Later lease and placement checks can still reject it. Share owned immutable buffers and value types with thread-safe reference counting. KJ objects and mutable caches stay with their loop. Coalesce intermediate ordinary publications and keep only the latest uninstalled view per loop. Publish revocations through a separate fenced lifecycle, with acknowledgements where a revoked authority or descriptor may still be in use. A stale view can send a route query to its authority. It cannot grant a generation, lease, or ownership.
 
@@ -276,7 +276,7 @@ The earlier #213 measurements timed apply only. The original pre-publication cod
 
 ### Dedicated ingress loops
 
-Component tests exercise one, two and four forwarding loops with a port assigned to the first listener by the kernel. The cluster tests set `COWORKERD_FORWARDING_LOOPS_FOR_TEST` to one or two on a numeric TCP listen address. The normal node continues to serve through its existing ingress until the forwarding path is ready for the product gates. Each test loop owns its KJ context, public HTTP server, listener and accepted client connections until close. Linux binds a reuse-port listener per thread. The macOS fallback registers duplicates of the same listening socket. Test responses carry `X-Coworkerd-Forwarding-Loop` so repeated requests can assert connection affinity.
+By default, the node starts one forwarding loop per available logical CPU, up to 16. On Linux the count follows process affinity and cgroup v2 CPU quotas, rounded up. An explicit `COWORKERD_FORWARDING_LOOPS_FOR_TEST=0` selects the CONTROL ingress path. Component tests exercise one, two and four forwarding loops with a port assigned to the first listener by the kernel. Each loop owns its KJ context, public HTTP server, listener and accepted client connections until close. Linux binds a reuse-port listener per thread. The macOS fallback registers duplicates of the same listening socket. Tests set `COWORKERD_FORWARDING_HEADER_FOR_TEST=1` to enable the `X-Coworkerd-Forwarding-Loop` diagnostic header for connection-affinity assertions.
 
 A private socket pair per loop adapts requests back to the control-owned Gateway. The Gateway still runs route selection, admission and the existing Worker and peer relay, including #218's local HTTP path. Each side constructs and destroys its own KJ streams and Cap’n Proto capabilities. The adapter moves public HTTP framing and client I/O onto the forwarding loop. While it is in use, dispatch still depends on control progress and streaming crosses the private channel. Native placement, generation-scoped execution connections and removal of the temporary adapter are separate steps. Drain closes every forwarding listener before draining the accepted HTTP connections, with the control loop still available to complete their requests.
 
@@ -293,12 +293,12 @@ node tests/cluster/run.mjs <kernel-directory> http-drain-default-quarantine-off
 node tests/cluster/run.mjs <kernel-directory> http-drain-default-quarantine-on
 ```
 
-Before making dedicated forwarding the default, track the following cutover work. [Maintainer review](https://github.com/coworkerd/coworkerd/pull/225#issuecomment-7265392203)
+The cutover checklist also covers the remaining work to retire the CONTROL ingress path. [Maintainer review](https://github.com/coworkerd/coworkerd/pull/225#issuecomment-7265392203)
 
 - Bound sockets and parsed headers awaiting control-loop work while control is stalled, using the shared ingress descriptor accounting with #207.
-- Linux holds an abstract Unix socket for each ingress and peer TCP port. A second node in the same network namespace cannot reserve that port, even on a different address. A temporary TCP socket selects an ephemeral port before the node reserves it and binds its listeners. CONTROL and forwarding use the same address parser.
+- Linux holds an abstract Unix socket for each ingress and peer TCP port. A second node in the same network namespace cannot reserve that port, even on a different address. For an ephemeral port, binding the first TCP socket selects the port. The node reserves it before that socket starts listening. CONTROL and forwarding use the same address parser.
 - Account for requests parsed on a forwarding loop and awaiting admission at drain, alongside the existing control-owner drain policy.
-- Gate or remove the diagnostic owner header for the default path. It is attached to every response handled by the opt-in forwarding loops.
+- The diagnostic owner header is available only with `COWORKERD_FORWARDING_HEADER_FOR_TEST=1`.
 - Hand forwarding-thread diagnostics to the control thread for redaction and single-line logging, so operators can distinguish failures when forwarding becomes the default. [Diagnostics requirement](https://github.com/coworkerd/coworkerd/pull/225#issuecomment-7267115800)
 - Cover return of a WebSocket place after the client disconnects on a forwarding loop.
 
@@ -310,7 +310,7 @@ An established plain request with a valid view and a warm generation continues w
 
 ### Forwarder-owned route selection
 
-Each opt-in forwarding loop has its own reader of the immutable routing publication.
+Each forwarding loop has its own reader of the immutable routing publication.
 Before it retains a selection, it reserves the request's metadata from the node's existing
 `NativeExecutionByteBudget`, under `INGRESS`. This is the same shared budget used by the
 control owner and native execution metadata; it is not a separate allowance per loop.

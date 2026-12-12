@@ -275,14 +275,14 @@ async function webSocketAdmission(cluster, { handshakesOnly = false } = {}) {
     };
     const [soft, hard] = await descriptorLimits(otherNode, otherState);
     const { count, quarantineProcesses } = otherState.processes.configuration;
-    const fixedDescriptors = (member, state) => {
+    const fixedDescriptors = async (member, state) => {
       const { count, quarantineProcesses, durableProcesses } = state.processes.configuration;
-      const loops = Number(cluster.nodeEnvironment?.(member)?.COWORKERD_FORWARDING_LOOPS_FOR_TEST ?? 0);
+      const loops = await cluster.forwardingLoopCount(member);
       const forwarding = forwardingFixedDescriptors(loops);
       // A durable generation owns both ends of its cross-owner parent wake pipe.
       return 512 + 128 * (count + quarantineProcesses + 1 + durableProcesses) + 2 * durableProcesses + forwarding;
     };
-    const fixed = fixedDescriptors(otherNode, otherState);
+    const fixed = await fixedDescriptors(otherNode, otherState);
     assert.equal(otherState.webSockets.limitPerNode, Math.floor((hard - fixed - count - quarantineProcesses) / 2));
     const defaultSoft = Math.max(1024, fixed + count + quarantineProcesses + 2 * otherState.webSockets.limitPerNode);
     assert.equal(soft, defaultSoft, 'the default raises the soft limit for the descriptor-backed ceiling');
@@ -1442,7 +1442,9 @@ async function durableIdleSharedReopen(cluster) {
       match => match[1]);
   };
 
-  const loops = Number(cluster.nodeEnvironment?.(node)?.COWORKERD_FORWARDING_LOOPS_FOR_TEST ?? 0);
+  const loops = await cluster.forwardingLoopCount(node);
+  const diagnosticLoops = cluster.nodeEnvironment?.(node)?.COWORKERD_FORWARDING_HEADER_FOR_TEST === '1'
+    ? loops : undefined;
   const ownerCount = loops || 1;
   const sessions = new Map();
   const clients = new Map();
@@ -1463,7 +1465,7 @@ async function durableIdleSharedReopen(cluster) {
       const row = fresh[0];
       observed.add(row.invocationId);
       const open = row.openAttempts[0];
-      assert.equal(open.nodeOwner, owner, 'native receipt matches this connection\'s ingress owner');
+      if (owner !== undefined) assert.equal(open.nodeOwner, owner, 'native receipt matches the diagnostic owner');
       assert.ok(Number.isInteger(open.nodeOwner) &&
         (loops ? open.nodeOwner >= 1 && open.nodeOwner <= loops : open.nodeOwner === 0));
       const previous = sessions.get(open.nodeOwner);
@@ -1471,10 +1473,11 @@ async function durableIdleSharedReopen(cluster) {
         assert.equal(row.processGeneration, previous.processGeneration);
         assert.deepEqual([open.owner, open.ownerIncarnation, open.session, open.sequence],
           [previous.owner, previous.ownerIncarnation, previous.session, previous.sequence + 1]);
+        if (reopened) assert.equal(clients.get(open.nodeOwner), client, 'the same socket retained its receiving owner');
       } else {
         assert.equal(reopened, false, 'every receiving owner must be warm before retirement');
         assert.equal(open.sequence, 1);
-        clients.set(owner, client);
+        clients.set(open.nodeOwner, client);
       }
       sessions.set(open.nodeOwner, {...open, processGeneration: row.processGeneration});
       assert.deepEqual(await registrations(), Array.from({ length: sessions.size },
@@ -1485,7 +1488,7 @@ async function durableIdleSharedReopen(cluster) {
     // Keep one connection for every configured owner across retirement. A
     // bounded sampling failure must not silently qualify a single-owner run.
     for (let index = 0; index < 64 && sessions.size < ownerCount; ++index) {
-      const client = pinnedIngress(cluster.urls[node], loops);
+      const client = pinnedIngress(cluster.urls[node], diagnosticLoops);
       openedClients.push(client);
       await observeCall(client);
     }
@@ -1537,6 +1540,7 @@ async function durableIdleSharedReopen(cluster) {
 
 async function durableHomeReuse(cluster, placeWaiter = false) {
   const [owner] = cluster.nodes;
+  const loops = await cluster.forwardingLoopCount(owner);
   const cpuMax = (await cluster.compose(['exec', '-T', owner, 'cat', '/sys/fs/cgroup/cpu.max'])).trim();
   const [quota, period] = cpuMax.split(/\s+/).map(Number);
   assert.ok(quota > 0 && period > 0 && quota === 2 * period, `two-CPU limit is active: ${cpuMax}`);
@@ -1709,7 +1713,7 @@ async function durableHomeReuse(cluster, placeWaiter = false) {
       await unlink(settling);
       if (replacementStarted !== undefined) console.log(JSON.stringify({
         event: 'durable-home-reuse-gate-time', placeWaiter,
-        forwardingLoops: Number(cluster.nodeEnvironment?.(owner)?.COWORKERD_FORWARDING_LOOPS_FOR_TEST ?? 0),
+        forwardingLoops: loops,
         replacementToUnlinkMs: performance.now() - replacementStarted,
       }));
     }
@@ -1727,7 +1731,6 @@ async function durableHomeReuse(cluster, placeWaiter = false) {
       // independently from successful native receipts, not the socket counter.
       const sessions = new Map();
       const homes = new Set();
-      const loops = Number(cluster.nodeEnvironment?.(owner)?.COWORKERD_FORWARDING_LOOPS_FOR_TEST ?? 0);
       for (const tenant of [second, third]) {
         const rows = executions.filter(row => row.kind === 'durable' &&
           row.target === `${tenant.name}/worker@v1` && row.dispatched);
@@ -1874,6 +1877,7 @@ async function durableResponseCredit(cluster) {
 
 async function durableProcessSelectionRefusal(cluster) {
   const [owner] = cluster.nodes;
+  const loops = await cluster.forwardingLoopCount(owner);
   const tenant = await cluster.tenant('durable-selection-refusal');
   const { databases } = await createDatabaseHomes(cluster, tenant, new Map([[owner, 1]]));
   const [db] = databases.get(owner);
@@ -1961,7 +1965,6 @@ async function durableProcessSelectionRefusal(cluster) {
     assertDurableResourceAdmission(snapshot);
     const { processes } = snapshot;
     const memory = processes.nativeExecutionMemory;
-    const loops = Number(cluster.nodeEnvironment?.(owner)?.COWORKERD_FORWARDING_LOOPS_FOR_TEST ?? 0);
     assert.equal(memory.durableAttemptRecordBytes, 4096);
     assert.ok(Number.isSafeInteger(memory.mailboxAttemptRecordBytes) && memory.mailboxAttemptRecordBytes > 0);
     // A retained receiving HTTP service also keeps its prepaid native reports,
@@ -3034,62 +3037,103 @@ async function threadedSqlDeadline(cluster) {
   const openSamples = async () => (await cluster.state(owner)).durableLog.threadedHomeIo.openSamples;
 
   await eventually('SQL homes are idle before the live write deadlines', () => activity(0));
-  const opensBeforeDeadline = await openSamples();
-  const openBytes = state => state.processes.nativeExecutionMemory.openBytes;
-  const idle = await eventually('the node has returned earlier SQL open credits', async () => {
-    const state = await cluster.state(owner);
-    assert.equal(openBytes(state), 0);
-    return state;
-  });
-  const baseline = openBytes(idle);
   const sqlExecutions = state => state.executions.filter(row =>
     row.processId === original.processId && row.processGeneration === original.generation &&
     row.target.startsWith(`${tenant.name}/__databases@`));
-  const earlier = new Set(sqlExecutions(idle).map(row => row.invocationId));
-  const newAttempts = state => sqlExecutions(state).filter(row => !earlier.has(row.invocationId))
-    .flatMap(row => row.openAttempts ?? []);
-  const timedWrites = Promise.all([
-    withTiming('HTTP write deadline', () => sql(databases[0], write), checkHttp),
-    withTiming('D1 write deadline', () => binding(2, 'write'), checkBinding),
-  ]);
-  void timedWrites.catch(() => {});
-  await eventually('both writes are running before requests queue behind them', () => activity(2));
-  const writers = await eventually('both writers were prepared on distinct sessions', async () => {
-    const opens = newAttempts(await cluster.state(owner));
-    assert.equal(opens.length, 2);
-    assert.ok(opens.every(open => open.outcome === 'prepared'));
-    assert.notEqual(opens[0].session, opens[1].session);
-    return opens;
-  });
-  const queued = Promise.all([sql(databases[0], read), binding(2, 'read')]);
-  void queued.catch(() => {});
-  const pendingOpenBytes = await eventually('both writing sessions retain their next read Open', async () => {
-    const state = await cluster.state(owner);
-    const pending = newAttempts(state).filter(open => open.outcome === 'pendingReceipt');
-    assert.equal(pending.length, 2);
-    for (const writer of writers) {
-      const reader = pending.find(open => open.session === writer.session);
-      assert.ok(reader);
-      assert.equal(reader.owner, writer.owner);
-      assert.equal(reader.sequence, writer.sequence + 1);
-      assert.ok(reader.reservedOpenBytes > 4096);
+  const sessionKey = ({ nodeOwner, owner, ownerIncarnation, session }) =>
+    `${nodeOwner}/${owner}/${ownerIncarnation}/${session}`;
+  const callD1 = (client, op = 'read') => client.request(bindingPath(2, op), { signal: AbortSignal.timeout(40000) });
+  const connections = [];
+  try {
+    // Warm two independent sockets on the same D1 home session so the read
+    // can submit its Open while the write is still running.
+    const bySession = new Map();
+    const acceptingOwners = (await cluster.forwardingLoopCount(ingress)) || 1;
+    let d1Writer, d1Reader, warmedSession;
+    for (let index = 0; index <= acceptingOwners; ++index) {
+      const client = pinnedIngress(cluster.urls[ingress]);
+      connections.push(client);
+      const before = new Set(sqlExecutions(await cluster.state(owner)).map(row => row.invocationId));
+      assert.deepEqual(json(await callD1(client), 200, 'warm D1 connection'), [{ id: 1 }]);
+      const open = await eventually('the home recorded the warm D1 call', async () => {
+        const attempts = sqlExecutions(await cluster.state(owner)).filter(row => !before.has(row.invocationId))
+          .flatMap(row => row.openAttempts ?? []);
+        assert.equal(attempts.length, 1);
+        assert.equal(attempts[0].outcome, 'prepared');
+        return attempts[0];
+      });
+      const key = sessionKey(open);
+      const previous = bySession.get(key);
+      if (previous) {
+        d1Writer = previous;
+        d1Reader = client;
+        warmedSession = key;
+        break;
+      }
+      bySession.set(key, client);
     }
-    // The synchronous queries occupy both owner loops, ahead of the read RPCs.
-    await activity(2, null);
-    const retained = pending.reduce((bytes, open) => bytes + open.reservedOpenBytes, 0);
-    assert.equal(openBytes(state), baseline + retained);
-    return pending.map(open => open.reservedOpenBytes);
-  });
-  await timedWrites;
-  const [queuedHttp, queuedBinding] = await queued;
-  checkQueuedHttp(queuedHttp);
-  checkQueuedBinding(queuedBinding);
-  assert.equal(await openSamples(), opensBeforeDeadline, 'the HTTP and D1 queries reused their open databases');
-  await eventually('the same process returns both retained SQL open credits', async () => {
-    await activity(0);
-    assert.equal(openBytes(await cluster.state(owner)), baseline);
-  });
-  console.log(JSON.stringify({event: 'sql-waiting-open-credit', pendingOpenBytes, baseline, returned: true}));
+    assert.ok(d1Writer && d1Reader, 'two independent D1 sockets reached the same native session');
+
+    const opensBeforeDeadline = await openSamples();
+    const openBytes = state => state.processes.nativeExecutionMemory.openBytes;
+    const idle = await eventually('the node has returned earlier SQL open credits', async () => {
+      const state = await cluster.state(owner);
+      assert.equal(openBytes(state), 0);
+      return state;
+    });
+    const baseline = openBytes(idle);
+    const earlier = new Set(sqlExecutions(idle).map(row => row.invocationId));
+    const newAttempts = state => sqlExecutions(state).filter(row => !earlier.has(row.invocationId))
+      .flatMap(row => row.openAttempts ?? []);
+    const timedWrites = Promise.all([
+      withTiming('HTTP write deadline', () => sql(databases[0], write), checkHttp),
+      withTiming('D1 write deadline', () => callD1(d1Writer, 'write'), checkBinding),
+    ]);
+    void timedWrites.catch(() => {});
+    await eventually('both writes are running before requests queue behind them', () => activity(2));
+    const writers = await eventually('both writers were prepared on distinct sessions', async () => {
+      const opens = newAttempts(await cluster.state(owner));
+      assert.equal(opens.length, 2);
+      assert.ok(opens.every(open => open.outcome === 'prepared'));
+      assert.notEqual(opens[0].session, opens[1].session);
+      assert.ok(opens.some(open => sessionKey(open) === warmedSession), 'the D1 writer uses the warmed session');
+      return opens;
+    });
+    // Queue during both writes, with the same stagger as the earlier deadline
+    // probe. The reads' own wall limits include their time in the queue.
+    await delay(2500);
+    const queued = Promise.all([sql(databases[0], read), callD1(d1Reader)]);
+    void queued.catch(() => {});
+    const pendingOpenBytes = await eventually('both writing sessions retain their next read Open', async () => {
+      const state = await cluster.state(owner);
+      const pending = newAttempts(state).filter(open => open.outcome === 'pendingReceipt');
+      assert.equal(pending.length, 2);
+      for (const writer of writers) {
+        const reader = pending.find(open => open.session === writer.session);
+        assert.ok(reader);
+        assert.equal(reader.owner, writer.owner);
+        assert.equal(reader.sequence, writer.sequence + 1);
+        assert.ok(reader.reservedOpenBytes > 4096);
+      }
+      // The synchronous queries occupy both owner loops, ahead of the read RPCs.
+      await activity(2, null);
+      const retained = pending.reduce((bytes, open) => bytes + open.reservedOpenBytes, 0);
+      assert.equal(openBytes(state), baseline + retained);
+      return pending.map(open => open.reservedOpenBytes);
+    });
+    await timedWrites;
+    const [queuedHttp, queuedBinding] = await queued;
+    checkQueuedHttp(queuedHttp);
+    checkQueuedBinding(queuedBinding);
+    assert.equal(await openSamples(), opensBeforeDeadline, 'the HTTP and D1 queries reused their open databases');
+    await eventually('the same process returns both retained SQL open credits', async () => {
+      await activity(0);
+      assert.equal(openBytes(await cluster.state(owner)), baseline);
+    });
+    console.log(JSON.stringify({event: 'sql-waiting-open-credit', pendingOpenBytes, baseline, returned: true}));
+  } finally {
+    connections.forEach(client => client.close());
+  }
 
   await interruptSqlWriter(cluster, {
     owner, tenant, db: databases[0], write, read, sql, activity, shared: true,

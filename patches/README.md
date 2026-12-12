@@ -9,5 +9,6 @@ The product build applies these changes when it fetches and builds Cap'n Proto.
 | `kj-peer-half-close.diff` | Exposes a peer's write-side shutdown without consuming any input so ingress can cancel an HTTP response when the client sends FIN after the request is complete |
 | `kj-tsan-refcount.diff` | Uses an acquire-release reference count decrement in sanitizer builds so ThreadSanitizer can observe the ownership transfer |
 | `capnp-rpc-result-lifetime.diff` | Lets a server result keep a reservation until the outgoing RPC message is sent or discarded, including while it is queued or being written |
+| `kj-unix-listen-addresses.diff` | Exposes the addresses KJ already resolved so node forwarding owners can bind every address without a separate parser |
 
 See [Workerd kernel](../docs/kernel.md) for the separate runtime fork.

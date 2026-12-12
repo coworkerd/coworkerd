@@ -94,6 +94,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
+import { pinnedIngress } from '../tests/cluster/pinned-ingress.mjs';
 
 const [nodeBinary, threaded, scenario, homeArg = '8', treeArg = '64', busyArg = '3000'] = process.argv.slice(2);
 const measure = scenario === 'measure';
@@ -157,6 +158,7 @@ if (placementControl) assert.equal(Number(busyArg), 4000);
 if (queues) assert.ok(Number.isInteger(treesPerHome) && treesPerHome >= 1 && treesPerHome <= 4096);
 const exec = promisify(execFile);
 const scratch = await mkdtemp(join(tmpdir(), 'cwkd-durable-'));
+const ingressClients = [];
 const ordinaryGate = join(scratch, 'ordinary');
 const sharedRotationGate = join(scratch, 'shared-rotation');
 const sharedRegistrationGate = join(scratch, 'shared-registration');
@@ -302,6 +304,28 @@ function assertOnlyNativeSocketReservations(admission, expectedSockets) {
     (expectedSockets === 0 ? nativeSocketReservedBytes === 0 : nativeSocketReservedBytes > 0), state);
   assert.equal(reservedBytes, nativeSocketReservedBytes, state);
   assert.equal(reservedDescriptors, nativeSocketReservedDescriptors, state);
+}
+
+async function durableSessionCount(port, token, child) {
+  const response = await fetch(`http://127.0.0.1:${port}/__coworkerd/state`, {
+    headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(1000),
+  });
+  assert.equal(response.status, 200);
+  const {executions} = await response.json();
+  const sessions = new Map();
+  for (const row of executions) {
+    if (row.processId !== child.processId || row.processGeneration !== child.generation) continue;
+    for (const attempt of row.openAttempts ?? []) {
+      if (attempt.outcome !== 'prepared') continue;
+      const owner = `${attempt.nodeOwner}:${attempt.owner}:${attempt.ownerIncarnation}`;
+      const previous = sessions.get(owner);
+      if (previous !== undefined) assert.equal(attempt.session, previous, 'one native session per pair of owners');
+      sessions.set(owner, attempt.session);
+    }
+  }
+  assert.ok(sessions.size > 0, 'the durable child has a prepared native session');
+  assert.equal(new Set(sessions.values()).size, sessions.size);
+  return sessions.size;
 }
 
 async function readProcessResources(pid) {
@@ -1401,6 +1425,8 @@ fixtureRun: try {
           }));
           assert.equal(ids.size, across.length);
           const rows = (await state()).executions.filter(row => ids.has(row.invocationId));
+          // Forwarding owners publish diagnostics back to CONTROL asynchronously.
+          if (rows.length < across.length || rows.some(row => !row.openAttempts)) return;
           assert.equal(rows.length, across.length);
           for (const row of rows) assert.deepEqual(row.openAttempts, [{outcome: 'queued'}]);
           return ids;
@@ -1464,14 +1490,20 @@ fixtureRun: try {
       break fixtureRun;
     }
     const phases = [];
+    const exitBase = `http://127.0.0.1:${port}`;
+    const serial = sharedExitRole ? pinnedIngress(exitBase) : undefined;
+    if (serial) ingressClients.push(serial);
     for (const [role, route] of [['ordinary', '/native-ordinary?nativeOrdinary'], ['durable', '/native-do?nativeShared']]) {
       const url = `http://127.0.0.1:${port}${route}`;
       const request = async (marker, target = url) => {
-        const response = await fetch(`${target}&marker=${marker}`, {
+        const path = `${target}&marker=${marker}`;
+        const options = {
           headers: {'x-placement-call-id': `${role}-${marker}`}, signal: AbortSignal.timeout(5000),
-        });
-        const body = await response.json();
-        assert.equal(response.status, 200, JSON.stringify(body) + diagnostics);
+        };
+        const response = serial ? await serial.request(path, options) : await fetch(path, options);
+        const text = serial ? response.text : await response.text();
+        assert.equal(response.status, 200, text + diagnostics);
+        const body = JSON.parse(text);
         assert.equal(body.marker, marker);
         assert.equal(body.entries, 1, `repeated application handler for ${marker}`);
         return body;
@@ -1491,9 +1523,14 @@ fixtureRun: try {
         assert.equal(probe.coldLoad, true);
         const probeOpens = forInvocation(probe.invocationId);
         assert.deepEqual(probeOpens.map(open => open.phase), ['submitted', 'prepared']);
-        assert.ok(probeOpens.every(open => open.kind === 'load-check' && open.session === coldReceipt.session &&
-          open.generation === coldReceipt.generation && open.owner === coldReceipt.owner && open.sequence === 1));
-        assert.equal(coldReceipt.sequence, 2);
+        const [, preparedProbe] = probeOpens;
+        assert.deepEqual(probeOpens[0], {...preparedProbe, phase: 'submitted'});
+        assert.equal(preparedProbe.kind, 'load-check');
+        assert.equal(preparedProbe.generation, coldReceipt.generation);
+        assert.equal(preparedProbe.owner, coldReceipt.owner);
+        assert.equal(preparedProbe.sequence, 1);
+        // The CONTROL load check and the forwarding owner can use separate sessions.
+        assert.equal(coldReceipt.sequence, preparedProbe.session === coldReceipt.session ? 2 : 1);
         cold = {receipt: coldReceipt, probe: probeOpens[1], handlerEntries: initial.entries};
       } else {
         const coldReceipt = await observe(() => receipts(role)[0], 'cold durable application receipt');
@@ -1524,6 +1561,8 @@ fixtureRun: try {
       }
 
       const durableDescriptors = role === 'durable' ? (await readAdmission(socketPath)).reservedDescriptors : undefined;
+      const warmDurableSessions = role === 'durable' && sharedExitRole
+        ? await durableSessionCount(port, token, processInfo) : undefined;
       let subsequentInstance = first.instance;
       let subsequentSession = completed[0].session;
       let reselected;
@@ -1585,7 +1624,9 @@ fixtureRun: try {
         if (durableDescriptors !== undefined) {
           const active = await readAdmission(socketPath);
           assert.ok(active.running >= 1);
-          assert.equal(active.reservedDescriptors, durableDescriptors);
+          const extraSessions = warmDurableSessions === undefined ? 0
+            : await durableSessionCount(port, token, processInfo) - warmDurableSessions;
+          assert.equal(active.reservedDescriptors, durableDescriptors + extraSessions);
         }
       } finally {
         abort.abort();
@@ -1607,6 +1648,7 @@ fixtureRun: try {
         };
         const beforeTree = await waitForAdmission(socketPath, 0, 0, {running: 0});
         const last = receipts(role).at(-1);
+        const beforeAlternating = receipts(role).length;
         const beforeWarm = transports();
         const neighborUrl = `http://127.0.0.1:${port}/native-other-do?nativeShared`;
         const neighbor = await request('first-other-tree', neighborUrl);
@@ -1620,7 +1662,7 @@ fixtureRun: try {
           handlerEntries.push(answer.entries);
         }
         const interleaved = await observe(() => {
-          const later = receipts(role).filter(open => open.sequence > last.sequence || open.session !== last.session);
+          const later = receipts(role).slice(beforeAlternating);
           return later.length >= 5 && later;
         }, 'shared receipt for both durable trees');
         assert.deepEqual(interleaved.map(open => [open.generation, open.owner, open.session, open.sequence]),
@@ -1770,11 +1812,31 @@ fixtureRun: try {
       assert.ok(victim && victim.pid > 0, JSON.stringify(ready));
       const route = sharedExitRole === 'ordinary' ? '/native-ordinary?nativeOrdinary' : '/native-do?nativeShared';
       const url = `http://127.0.0.1:${port}${route}`;
-      const warmed = await fetch(`${url}&marker=warm-for-exit`, {signal: AbortSignal.timeout(5000)});
-      assert.equal(warmed.status, 200);
-      await warmed.text();
+      const warmed = new Map();
+      let heldClient, progressClient;
+      // There are at most 16 receiving loops. Keep sampling distinct TCP
+      // connections until two reach the same native session.
+      for (let index = 0; index <= 16; ++index) {
+        const client = pinnedIngress(exitBase);
+        ingressClients.push(client);
+        const before = receipts(sharedExitRole).length;
+        const response = await client.request(`${url}&marker=warm-for-exit-${index}`);
+        assert.equal(response.status, 200);
+        const prepared = receipts(sharedExitRole);
+        assert.equal(prepared.length, before + 1);
+        const {session, owner, generation} = prepared.at(-1);
+        assert.equal(generation, victim.generation);
+        const key = `${owner}:${session}`;
+        if (warmed.has(key)) {
+          heldClient = warmed.get(key);
+          progressClient = client;
+          break;
+        }
+        warmed.set(key, client);
+      }
+      assert.ok(heldClient && progressClient, 'two receiving connections must share a native session');
       const openedBeforeExit = receipts(sharedExitRole).length;
-      const lost = fetch(`${url}&hold&suspend&marker=lost`, {
+      const lost = heldClient.request(`${url}&hold&suspend&marker=lost`, {
         headers: {'x-placement-call-id': `${sharedExitRole}-lost`}, signal: AbortSignal.timeout(5000),
       });
       lost.catch(() => {});
@@ -1784,9 +1846,9 @@ fixtureRun: try {
       }
       let held;
       for (const until = performance.now() + 1500; performance.now() < until;) {
-        const result = await fetch(`${url}&marker=beside-crash`, {signal: AbortSignal.timeout(5000)});
+        const result = await progressClient.request(`${url}&marker=beside-crash`);
         assert.equal(result.status, 200);
-        held = await result.json();
+        held = JSON.parse(result.text);
         if (held.held > 0) break;
         await delay(10);
       }
@@ -1798,7 +1860,7 @@ fixtureRun: try {
       assert.equal(last.generation, victim.generation);
       process.kill(victim.pid, 'SIGKILL');
       const failed = await lost;
-      const outcome = await failed.json();
+      const outcome = JSON.parse(failed.text);
       assert.ok(failed.status === 503 || (sharedExitRole === 'durable' && failed.status === 502),
         JSON.stringify(outcome) + diagnostics);
       assert.equal(outcome.code, 'RESULT_UNCERTAIN', JSON.stringify(outcome) + diagnostics);
@@ -2372,7 +2434,7 @@ fixtureRun: try {
       console.log(JSON.stringify({event: 'http-idle-observed', round, admission: idle}));
       assert.equal(idle.residentRoots, 0, JSON.stringify(idle));
       assert.equal(idle.trees, 0);
-      assertOnlyNativeSocketReservations(idle, 1);
+      assertOnlyNativeSocketReservations(idle, await durableSessionCount(port, token, processInfo));
       assert.ok(idle.idleRetirements >= before.idleRetirements + paths.length);
       for (const [index, path] of paths.entries()) {
         const previous = records[index];
@@ -2415,6 +2477,16 @@ fixtureRun: try {
       facets.push(await request(`/overlap-${index}?facet`, {method: 'POST', body: `facet ${index}`}));
     }
     const quiet = await waitForAdmission(socketPath, 0, 0, { running: 0, retainedAttemptBytes: 0 });
+    const warmSessions = await durableSessionCount(port, token, processInfo);
+    assert.equal(quiet.nativeSocketReservedDescriptors, warmSessions);
+    const bytesPerSession = quiet.nativeSocketReservedBytes / warmSessions;
+    assert.ok(Number.isSafeInteger(bytesPerSession) && bytesPerSession > 0);
+    const additionalSessionReservations = async admission => {
+      const sessions = await durableSessionCount(port, token, processInfo);
+      assert.equal(admission.nativeSocketReservedDescriptors, sessions);
+      assert.equal(admission.nativeSocketReservedBytes, sessions * bytesPerSession);
+      return sessions - warmSessions;
+    };
     const warm = await readProcessResources(processInfo.pid);
     const held = [];
     const bodyBytes = 16 * 1024;
@@ -2437,7 +2509,7 @@ fixtureRun: try {
     }
     const loaded = await waitForAdmission(socketPath, 0, 0, { running: held.length });
     assert.equal(loaded.residentRoots, 4);
-    assert.equal(loaded.reservedDescriptors, quiet.reservedDescriptors, 'held events share the warm session');
+    assert.equal(loaded.reservedDescriptors, quiet.reservedDescriptors + await additionalSessionReservations(loaded));
     const full = await readProcessResources(processInfo.pid);
     // Admission counts an event as running before the facet finishes its upload and write.
     const observations = await Promise.all(facets.map(async (_, index) => {
@@ -2465,9 +2537,10 @@ fixtureRun: try {
     assert.equal(observed.homeSessions, 0);
     assert.equal(observed.trees, quiet.trees);
     assert.equal(observed.residentRoots, quiet.residentRoots);
-    assert.equal(observed.reservedBytes, quiet.reservedBytes + observed.running * 4096 + observed.retainedAttemptBytes,
-      JSON.stringify(observed));
-    assert.equal(observed.reservedDescriptors, quiet.reservedDescriptors);
+    const observedSessions = await additionalSessionReservations(observed);
+    assert.equal(observed.reservedBytes, quiet.reservedBytes + observedSessions * bytesPerSession +
+      observed.running * 4096 + observed.retainedAttemptBytes, JSON.stringify(observed));
+    assert.equal(observed.reservedDescriptors, quiet.reservedDescriptors + observedSessions);
     let foreground;
     for (const until = performance.now() + 1000; performance.now() < until;) {
       const response = await fetch(`http://127.0.0.1:${port}/__coworkerd/state`, {
@@ -2496,8 +2569,9 @@ fixtureRun: try {
     assert.deepEqual(await request('/overlap-neighbor'), neighbor);
     const drained = await waitForAdmission(socketPath, 0, 0, { running: 0, retainedAttemptBytes: 0 });
     assert.equal(drained.running, 0);
-    assert.equal(drained.reservedBytes, quiet.reservedBytes + 16 * 1024);
-    assert.equal(drained.reservedDescriptors, quiet.reservedDescriptors + 4);
+    const drainedSessions = await additionalSessionReservations(drained);
+    assert.equal(drained.reservedBytes, quiet.reservedBytes + drainedSessions * bytesPerSession + 16 * 1024);
+    assert.equal(drained.reservedDescriptors, quiet.reservedDescriptors + drainedSessions + 4);
     assert.equal(drained.actorResets, 0);
     assert.equal(drained.isolateResets, 0);
     const current = await fetch(`http://127.0.0.1:${port}/__coworkerd/state`, {
@@ -2576,7 +2650,7 @@ fixtureRun: try {
     const evicted = await untilState(state => state.pressureRetirements > 0 && state.trees === 0 &&
       state.maxHomeMemoryBytes < memoryPlacementMiB * 1024 * 1024, 'idle-first memory eviction');
     assert.equal(evicted.isolateResets, 0);
-    assertOnlyNativeSocketReservations(evicted, 1);
+    assertOnlyNativeSocketReservations(evicted, await durableSessionCount(port, token, processInfo));
     resources.afterIdleEviction = await readProcessResources(processInfo.pid);
     const reopened = await request('/memory-idle');
     assert.notEqual(reopened.instance, initial.instance);
@@ -2903,6 +2977,10 @@ fixtureRun: try {
         // Foreground completion can precede return of the session attempt's credit.
         const before = await waitForAdmission(socketPath, 0, 0,
           { running: 0, retainedAttemptBytes: 0 });
+        const sessionsBefore = await durableSessionCount(port, token, processInfo);
+        assert.equal(before.nativeSocketReservedDescriptors, sessionsBefore);
+        const bytesPerSession = before.nativeSocketReservedBytes / sessionsBefore;
+        assert.ok(Number.isSafeInteger(bytesPerSession) && bytesPerSession > 0);
         let caller;
         const aborted = new Promise((resolve, reject) => {
           caller = get(`http://127.0.0.1:${port}/first?hold&cancelable`, response => {
@@ -2927,8 +3005,16 @@ fixtureRun: try {
         assert.equal((await aborted).code, 'ECONNRESET');
         const drained = await waitForAdmission(socketPath, 0, 0,
           { running: 0, retainedAttemptBytes: 0 });
-        for (const field of ['reservedBytes', 'reservedDescriptors', 'residentRoots',
-          'actorResets', 'isolateResets']) assert.equal(drained[field], before[field], field);
+        // A fresh TCP connection can warm a different receiving owner's
+        // native session. Subtract only the sessions proved by the receipts.
+        const sessionsAfter = await durableSessionCount(port, token, processInfo);
+        assert.equal(drained.nativeSocketReservedDescriptors, sessionsAfter);
+        const extraSessions = sessionsAfter - sessionsBefore;
+        assert.equal(drained.nativeSocketReservedBytes, before.nativeSocketReservedBytes + extraSessions * bytesPerSession);
+        assert.equal(drained.reservedBytes, before.reservedBytes + extraSessions * bytesPerSession);
+        assert.equal(drained.reservedDescriptors, before.reservedDescriptors + extraSessions);
+        for (const field of ['residentRoots', 'actorResets', 'isolateResets'])
+          assert.equal(drained[field], before[field], field);
         console.log(JSON.stringify({event: 'http-cancellation-settled', attempt: attempt + 1, before, drained}));
         assert.equal(await request('/first?aborts'), attempt + 1);
         assert.deepEqual(await request('/first'), initial);
@@ -3073,6 +3159,7 @@ fixtureRun: try {
   }
   throw error;
 } finally {
+  for (const client of ingressClients) client.close();
   if (child?.pid && child.exitCode === null && child.signalCode === null) {
     try { process.kill(-child.pid, 'SIGTERM'); } catch {}
     const timer = setTimeout(() => { try { process.kill(-child.pid, 'SIGKILL'); } catch {} }, 1500);
