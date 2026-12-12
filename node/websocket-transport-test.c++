@@ -277,7 +277,7 @@ void relayReceiveBudget(kj::AsyncIoContext& io) {
   uint64_t delivered = 0;
   auto hooks = [&] {
     return OrdinaryWebSocketTransport::Hooks{
-      .message = [&](WebSocketFrameObservation) { ++delivered; }, .clientReceiveBudget = budget};
+      .message = [&](WebSocketFrameObservation) { ++delivered; }, .receiveBudget = budget};
   };
   OrdinaryWebSocketTransport relayA(timer, *firstNode, firstWorker, true, false, hooks());
   OrdinaryWebSocketTransport relayB(timer, *secondNode, secondWorker, true, false, hooks());
@@ -312,7 +312,7 @@ void relayFragmentBudget(kj::AsyncIoContext& io) {
   GatedSocket worker;
   auto budget = std::make_shared<NativeExecutionByteBudget>(1024);
   OrdinaryWebSocketTransport relay(io.provider->getTimer(), *connection, worker, true, false,
-      {.clientReceiveBudget = budget});
+      {.receiveBudget = budget});
   auto running = relay.run();
   auto& wait = io.waitScope;
   KJ_REQUIRE(!running.poll(wait));
@@ -334,6 +334,62 @@ void relayFragmentBudget(kj::AsyncIoContext& io) {
   worker.release();
   KJ_REQUIRE(!running.poll(wait) && worker.finished.size() == 1 && worker.finished[0] == "abcdefgh");
   KJ_REQUIRE(budget->snapshot() == NativeExecutionByteBudget::Totals{});
+}
+
+void relayNativePipeBudget(kj::WaitScope& wait) {
+  constexpr auto ingress = static_cast<size_t>(NativeExecutionBytes::INGRESS);
+  constexpr auto frameCapacity = OrdinaryWebSocketTransport::FRAME_CAPACITY_REASON;
+  constexpr auto payload = "data"_kj;
+  for (bool senderFirst: {false, true}) {
+    for (bool text: {false, true}) {
+      for (bool refused: {false, true}) {
+        auto pipe = kj::newWebSocketPipe();
+        auto budget = std::make_shared<NativeExecutionByteBudget>(refused ? 1 : 16);
+        auto allocator = [budget](size_t bytes) -> kj::Maybe<kj::Array<kj::byte>> {
+          auto credit = kj::heap<NativeExecutionByteCredit>(budget, NativeExecutionBytes::INGRESS, bytes);
+          if (!credit->isAcquired()) return kj::none;
+          return kj::heapArray<kj::byte>(bytes).attach(kj::mv(credit));
+        };
+        auto send = [&] {
+          return text ? pipe.ends[0]->send(payload.asArray()) : pipe.ends[0]->send(payload.asBytes());
+        };
+        kj::Promise<void> writing = nullptr;
+        kj::Promise<kj::WebSocket::Message> reading = nullptr;
+        if (senderFirst) {
+          writing = send();
+          KJ_REQUIRE(!writing.poll(wait));
+          // Native readiness can already be queued when the receiver starts.
+          KJ_REQUIRE(pipe.ends[1]->setReceiveAllocator(kj::mv(allocator)));
+          reading = pipe.ends[1]->receive();
+        } else {
+          KJ_REQUIRE(pipe.ends[1]->setReceiveAllocator(kj::mv(allocator)));
+          reading = pipe.ends[1]->receive();
+          KJ_REQUIRE(!reading.poll(wait));
+          writing = send();
+        }
+        if (refused) {
+          auto readFailure = kj::runCatchingExceptions([&] { reading.wait(wait); });
+          auto writeFailure = kj::runCatchingExceptions([&] { writing.wait(wait); });
+          KJ_REQUIRE(readFailure != kj::none && writeFailure != kj::none);
+          for (auto* error: {&KJ_ASSERT_NONNULL(readFailure), &KJ_ASSERT_NONNULL(writeFailure)}) {
+            KJ_REQUIRE(error->getType() == kj::Exception::Type::OVERLOADED &&
+                error->getDescription() == frameCapacity);
+          }
+        } else {
+          auto message = reading.wait(wait);
+          writing.wait(wait);
+          KJ_REQUIRE(budget->snapshot()[ingress] == payload.size() + size_t(text));
+          if (text) {
+            KJ_REQUIRE(message.get<kj::String>() == payload);
+          } else {
+            const auto received = message.get<kj::Array<kj::byte>>().asChars();
+            KJ_REQUIRE(std::string_view(received.begin(), received.size()) == "data");
+          }
+        }
+        KJ_REQUIRE(budget->snapshot() == NativeExecutionByteBudget::Totals{});
+      }
+    }
+  }
 }
 
 void relayFailure(kj::WaitScope& wait) {
@@ -416,6 +472,7 @@ int main(int argc, char** argv) {
     relayReceiveBudget(io);
     relayFragmentBudget(io);
   }
+  else if (mode == "relay-native-pipe-budget") relayNativePipeBudget(io.waitScope);
   else if (mode == "relay-failure") relayFailure(io.waitScope);
   else if (mode == "relay-remote-limit") relayRemoteLimit(io.waitScope);
   else KJ_FAIL_REQUIRE("unknown case", mode.c_str());

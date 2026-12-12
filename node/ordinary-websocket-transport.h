@@ -18,14 +18,15 @@ public:
   static constexpr size_t MAX_MESSAGE_BYTES = WebSocketReadSlot::MAX_MESSAGE_BYTES;
   static constexpr uint32_t CLOSE_GRACE_MS = 2000;
   static constexpr const char* OVERLOAD_REASON = "Service overloaded; retry later.";
+  static constexpr const char* FRAME_CAPACITY_REASON = "WebSocket frame capacity";
   struct Hooks {
     // Policy publication does not gate the frame into workerd.
     std::function<void(WebSocketFrameObservation)> message;
     std::function<std::string()> limitCode;
     std::function<kj::Promise<std::string>()> lookupLimit;
     bool propagateAbruptClose = false;
-    // The node budget covers public decoding and the native RPC's send copy.
-    std::shared_ptr<NativeExecutionByteBudget> clientReceiveBudget;
+    std::shared_ptr<NativeExecutionByteBudget> receiveBudget;
+    bool budgetWorkerReceive = false;
   };
   struct State {
     bool closing = false, outerClosed = false, innerClosed = false, outerBroken = false,
@@ -38,17 +39,21 @@ public:
       bool execution, bool forwarded, Hooks hooks)
       : timer(timer), outer(&client), inner(&worker), execution(execution), forwarded(forwarded),
         hooks(std::move(hooks)) {
-    if (this->hooks.clientReceiveBudget) {
-      auto allocate = [budget = this->hooks.clientReceiveBudget](size_t size) -> kj::Maybe<kj::Array<kj::byte>> {
-        // Reserve before allocating, including space for the charge, fragment
-        // bookkeeping and a native send copy. The array owns the reservation
-        // through aggregation, any pending handoff, and the ordered write.
+    if (this->hooks.receiveBudget) {
+      auto allocate = [budget = this->hooks.receiveBudget](size_t size) -> kj::Maybe<kj::Array<kj::byte>> {
+        // Reserve space for the payload, its other transport copy, and the
+        // charge and fragment bookkeeping. The array retains this reservation
+        // through assembly, pending handoff, and the ordered write.
         constexpr uint64_t overhead = sizeof(NativeExecutionByteCredit) + 128;
         KJ_REQUIRE(size <= (UINT64_MAX - overhead) / 2, "WebSocket allocation size overflow");
         auto credit = kj::heap<NativeExecutionByteCredit>(budget, NativeExecutionBytes::INGRESS, size * 2 + overhead);
         if (!credit->isAcquired()) return kj::none;
         return kj::heapArray<kj::byte>(size).attach(kj::mv(credit));
       };
+      if (this->hooks.budgetWorkerReceive) {
+        auto workerAllocator = allocate;
+        KJ_REQUIRE(inner->setReceiveAllocator(kj::mv(workerAllocator)), "native WebSocket lacks a budgeted pipe");
+      }
       KJ_REQUIRE(outer->setReceiveAllocator(kj::mv(allocate)), "accepting WebSocket lacks a budgeted decoder");
     }
   }
@@ -86,15 +91,17 @@ private:
     auto& destination = towardWorker ? *inner : *outer;
     while (true) {
       kj::Maybe<kj::WebSocket::Message> received;
-      kj::Maybe<kj::Exception::Type> failure;
+      bool failed = false;
+      bool capacity = false;
       try { received = co_await from.receive(MAX_MESSAGE_BYTES); }
-      catch (const kj::Exception& error) { failure = error.getType(); }
-      KJ_IF_SOME(type, failure) {
-        if (towardWorker && hooks.clientReceiveBudget && type == kj::Exception::Type::OVERLOADED) {
-          nodeClose(1013, "WebSocket frame capacity", "frame-capacity");
-        } else {
-          co_await sideFailed(!towardWorker);
-        }
+      catch (const kj::Exception& error) {
+        failed = true;
+        capacity = hooks.receiveBudget && (towardWorker || hooks.budgetWorkerReceive) &&
+            error.getType() == kj::Exception::Type::OVERLOADED && error.getDescription() == FRAME_CAPACITY_REASON;
+      }
+      if (failed) {
+        if (capacity) nodeClose(1013, FRAME_CAPACITY_REASON, "frame-capacity");
+        else co_await sideFailed(!towardWorker);
         co_return;
       }
       auto message = kj::mv(KJ_ASSERT_NONNULL(received));

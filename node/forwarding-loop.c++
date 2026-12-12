@@ -1862,7 +1862,7 @@ public:
             const auto reply = co_await control.webSocketLimitRequest().send();
             co_return reply.getCode().cStr();
           },
-          .propagateAbruptClose = true, .clientReceiveBudget = memory});
+          .propagateAbruptClose = true, .receiveBudget = memory, .budgetWorkerReceive = true});
     if (workerSettled) transport->innerSettled(workerFailed);
     if (closeCause) transport->goAway(*closeCause);
     co_await transport->run();

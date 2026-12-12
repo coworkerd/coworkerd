@@ -89,11 +89,10 @@ diff --git a/c++/src/kj/compat/http.c++ b/c++/src/kj/compat/http.c++
        // Both WebSockets are raw WebSockets, so we can pump the streams directly rather than read
        // whole messages.
 
-@@ -3748,6 +3765,26 @@
-
+@@ -3749,6 +3766,26 @@
    kj::Maybe<kj::Exception> receiveException;
    // If set, all future calls to receive() will throw this exception.
-+
+
 +  kj::Maybe<ReceiveAllocator> receiveAllocator;
 +
 +  kj::Array<byte> allocateReceiveBytes(size_t size, bool data) {
@@ -113,6 +112,154 @@ diff --git a/c++/src/kj/compat/http.c++ b/c++/src/kj/compat/http.c++
 +    }
 +    return kj::heapArray<byte>(size);
 +  }
-
++
    kj::Maybe<ControlMessage> queuedControlMessage;
    // queuedControlMessage holds the body of the next control message to write; it is cleared when the message is
+   // written.
+@@ -4183,11 +4220,18 @@
+     }
+   }
+   kj::Maybe<kj::Promise<void>> tryPumpFrom(WebSocket& other) override {
++    if (receiveAllocator != kj::none) return kj::none;
+     KJ_IF_SOME(s, state) {
+       return s.tryPumpFrom(other);
+     } else {
+       return newAdaptedPromise<void, BlockedPumpFrom>(*this, other);
+     }
++  }
++
++  bool setReceiveAllocator(ReceiveAllocator allocator) override {
++    KJ_REQUIRE(receiveAllocator == kj::none, "a WebSocket pipe receive allocator is already set");
++    receiveAllocator = kj::mv(allocator);
++    return true;
+   }
+
+   kj::Promise<Message> receive(size_t maxSize) override {
+@@ -4202,6 +4246,9 @@
+       return KJ_EXCEPTION(DISCONNECTED, "WebSocket was aborted");
+     });
+
++    if (receiveAllocator != kj::none) {
++      return pumpWebSocketLoop(*this, other).exclusiveJoin(kj::mv(onAbort));
++    }
+     return pumpToNoAbort(other).exclusiveJoin(kj::mv(onAbort));
+   }
+
+@@ -4242,6 +4289,22 @@
+   // outstanding, `state` is null.
+
+   kj::Own<WebSocket> ownState;
++  kj::Maybe<ReceiveAllocator> receiveAllocator;
++
++  kj::OneOf<Message, kj::Exception> copyBudgetedData(kj::ArrayPtr<const byte> payload, bool text, size_t maxSize) {
++    if (payload.size() > maxSize) return KJ_EXCEPTION(FAILED, "WebSocket pipe message exceeds receive limit");
++    auto allocation = KJ_ASSERT_NONNULL(receiveAllocator)(payload.size() + size_t(text));
++    KJ_IF_SOME(buffer, allocation) {
++      KJ_REQUIRE(buffer.size() == payload.size() + size_t(text), "WebSocket allocator returned the wrong size");
++      buffer.first(payload.size()).copyFrom(payload);
++      if (text) {
++        buffer.back() = 0;
++        return Message(kj::String(buffer.releaseAsChars()));
++      }
++      return Message(kj::mv(buffer));
++    }
++    return KJ_EXCEPTION(OVERLOADED, "WebSocket frame capacity");
++  }
+
+   uint64_t transferredBytes = 0;
+
+@@ -4302,6 +4365,20 @@
+
+     kj::Promise<Message> receive(size_t maxSize) override {
+       KJ_REQUIRE(canceler.isEmpty(), "already pumping");
++      if (pipe.receiveAllocator != kj::none && !message.is<ClosePtr>()) {
++        const bool text = message.is<kj::ArrayPtr<const char>>();
++        auto data = text ? message.get<kj::ArrayPtr<const char>>().asBytes()
++                         : message.get<kj::ArrayPtr<const byte>>();
++        auto result = pipe.copyBudgetedData(data, text, maxSize);
++        pipe.endState(*this);
++        if (result.is<Message>()) {
++          fulfiller.fulfill();
++          return kj::mv(result.get<Message>());
++        }
++        auto failure = kj::mv(result.get<kj::Exception>());
++        fulfiller.reject(failure.clone());
++        return kj::mv(failure);
++      }
+       fulfiller.fulfill();
+       pipe.endState(*this);
+       KJ_SWITCH_ONEOF(message) {
+@@ -4477,6 +4554,7 @@
+
+     kj::Promise<void> send(kj::ArrayPtr<const byte> message) override {
+       KJ_REQUIRE(canceler.isEmpty(), "already pumping");
++      if (pipe.receiveAllocator != kj::none) return sendBudgeted(message, false);
+       auto copy = kj::heapArray<byte>(message.size());
+       memcpy(copy.begin(), message.begin(), message.size());
+       fulfiller.fulfill(Message(kj::mv(copy)));
+@@ -4485,6 +4563,7 @@
+     }
+     kj::Promise<void> send(kj::ArrayPtr<const char> message) override {
+       KJ_REQUIRE(canceler.isEmpty(), "already pumping");
++      if (pipe.receiveAllocator != kj::none) return sendBudgeted(message.asBytes(), true);
+       fulfiller.fulfill(Message(kj::str(message)));
+       pipe.endState(*this);
+       return kj::READY_NOW;
+@@ -4535,6 +4614,18 @@
+     };
+
+   private:
++    kj::Promise<void> sendBudgeted(kj::ArrayPtr<const byte> payload, bool text) {
++      auto result = pipe.copyBudgetedData(payload, text, maxSize);
++      pipe.endState(*this);
++      if (result.is<Message>()) {
++        fulfiller.fulfill(kj::mv(result.get<Message>()));
++        return kj::READY_NOW;
++      }
++      auto failure = kj::mv(result.get<kj::Exception>());
++      fulfiller.reject(failure.clone());
++      return kj::mv(failure);
++    }
++
+     kj::PromiseFulfiller<Message>& fulfiller;
+     WebSocketPipeImpl& pipe;
+     size_t maxSize;
+@@ -4764,6 +4855,9 @@
+     }
+   }
+
++  bool setReceiveAllocator(ReceiveAllocator allocator) override {
++    return in->setReceiveAllocator(kj::mv(allocator));
++  }
+   kj::Promise<Message> receive(size_t maxSize) override {
+     return in->receive(maxSize);
+   }
+diff --git a/c++/src/capnp/compat/http-over-capnp.c++ b/c++/src/capnp/compat/http-over-capnp.c++
+--- a/c++/src/capnp/compat/http-over-capnp.c++
++++ b/c++/src/capnp/compat/http-over-capnp.c++
+@@ -283,11 +283,17 @@
+     });
+   }
+
++  bool setReceiveAllocator(ReceiveAllocator allocator) override {
++    budgetedReceive = KJ_ASSERT_NONNULL(in)->setReceiveAllocator(kj::mv(allocator));
++    return budgetedReceive;
++  }
++
+   kj::Promise<Message> receive(size_t maxSize) override {
+     return KJ_ASSERT_NONNULL(in)->receive(maxSize);
+   }
+
+   kj::Promise<void> pumpTo(WebSocket& other) override {
++    if (budgetedReceive) return KJ_ASSERT_NONNULL(in)->pumpTo(other);
+     KJ_IF_SOME(optimized, kj::dynamicDowncastIfAvailable<KjToCapnpWebSocketAdapter>(other)) {
+       shorteningFulfiller->fulfill(
+           kj::cp(KJ_REQUIRE_NONNULL(optimized.out, "already called disconnect()")));
+@@ -317,6 +323,7 @@
+   kj::Maybe<capnp::WebSocket::Client> out;  // Used only for sending.
+   kj::Own<kj::PromiseFulfiller<kj::Promise<Capability::Client>>> shorteningFulfiller;
+   uint64_t sentBytes = 0;
++  bool budgetedReceive = false;
+ };
+
+ // =======================================================================================
