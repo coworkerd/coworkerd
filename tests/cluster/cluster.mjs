@@ -9,6 +9,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { seccompAuditSince } from './seccomp-audit.mjs';
+import { removeFixtureImage } from './image-cleanup.mjs';
 
 const exec = promisify(execFile);
 const root = fileURLToPath(new URL('../../', import.meta.url));
@@ -534,7 +535,7 @@ export class Cluster {
       if (this.started) await this.compose(['down', '--volumes', '--remove-orphans', '--timeout', '5'], { cleanup: true });
     } finally {
       try {
-        if (this.built) await this.command('docker', ['image', 'rm', this.image], { cleanup: true });
+        if (this.built) await removeFixtureImage(this.command.bind(this), this.image, this.project);
       } finally {
         await rm(this.directory, { recursive: true, force: true });
       }
