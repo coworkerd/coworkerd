@@ -267,7 +267,8 @@ std::string memberRecordJson(const MemberRecord& record) {
       ",\"address\":" + quote(record.address) + ",\"startedAtUnixMs\":" + std::to_string(record.startedAtUnixMs) +
       ",\"state\":" + quote(record.state) + ",\"writtenAtUnixMs\":" + std::to_string(record.writtenAtUnixMs) +
       ",\"instance\":" + quote(record.instance) + ",\"durableProcesses\":" + std::to_string(record.durableProcesses) +
-      ",\"peerCapabilities\":" + quote(std::to_string(record.peerCapabilities)) + "}";
+      ",\"peerCapabilities\":" + quote(std::to_string(record.peerCapabilities)) +
+      ",\"interNodeGeneration\":" + std::to_string(record.interNodeGeneration) + "}";
 }
 
 std::optional<MemberRecord> parseMemberRecord(const std::string& bytes, std::string* error) {
@@ -277,6 +278,17 @@ std::optional<MemberRecord> parseMemberRecord(const std::string& bytes, std::str
     capnp::JsonCodec().decodeRaw(kj::arrayPtr(bytes.data(), bytes.size()), json);
     auto reader = json.asReader();
     MemberRecord record;
+    bool generationSeen = false;
+    for (auto entry : reader.getObject()) {
+      if (entry.getName() != "interNodeGeneration") continue;
+      auto value = entry.getValue();
+      KJ_REQUIRE(!generationSeen && value.isNumber(), "invalid member interNodeGeneration");
+      const double number = value.getNumber();
+      KJ_REQUIRE(std::isfinite(number) && number >= 0 && number <= UINT32_MAX && std::floor(number) == number,
+          "invalid member interNodeGeneration");
+      record.interNodeGeneration = static_cast<uint32_t>(number);
+      generationSeen = true;
+    }
     record.nodeId = json::text(reader, "nodeId");
     const auto epoch = json::text(reader, "epoch");
     KJ_REQUIRE(safeName(record.nodeId), "invalid member nodeId");

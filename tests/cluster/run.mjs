@@ -1,3 +1,4 @@
+import { membershipGeneration } from './membership-generation.mjs';
 import { nativeSessionWorkingSet } from './native-session-working-set.mjs';
 import assert from 'node:assert/strict';
 import {outboundWorkerMeasure, outboundMeasureOptions} from './outbound-worker-measure.mjs';
@@ -140,6 +141,12 @@ function defaultSuites() {
     },
   };
   return [
+    { selected: [['membership-generation', membershipGeneration]], options: {
+      membership: { ttlSeconds: 8, heartbeatIntervalMs: 1000, livenessGraceMs: 2500,
+        listIntervalMs: 200, startupTimeoutMs: 3000, createSettleMs: 0 },
+      nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: '2' }),
+      nodeComposeResources: { cpus: 2 },
+    } },
     { selected: [['native-session-loss-outcomes', sessionLossOutcomes]], options: sessionLossOptions },
     // Keep the shared projects together, including the owner kill at the end of the regular group.
     { selected: Object.entries(regularCases) },
