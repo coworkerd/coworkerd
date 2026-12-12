@@ -1,6 +1,7 @@
 #pragma once
 
 #include "coworkerd.capnp.h"
+#include "caller-lease.h"
 #include "native-resource-plan.h"
 #include <capnp/compat/http-over-capnp.h>
 #include <kj/compat/http.h>
@@ -10,6 +11,8 @@
 #include <string>
 
 namespace coworkerd {
+
+enum class ExecutionRpcEvent { STARTED, CALL, RELEASED, FAILED };
 
 struct IngressExecutionFailure {
   bool opening;
@@ -31,11 +34,26 @@ class IngressExecutionPolicy {
 public:
   virtual ~IngressExecutionPolicy() noexcept(false) = default;
   virtual kj::Promise<void> watchExit() = 0;
+  virtual v1::rpc::CallerLease::Client callerLease() { return nullptr; }
+  virtual CallerLeaseSnapshot callerLeaseSnapshot() { return {}; }
   // The returned service emits a platform refusal, not a retry of execution.
   // Once responseStatus is nonzero, only accounting is permitted; leave refusal empty.
   virtual kj::Promise<IngressFailureResolution> failure(IngressExecutionFailure value) = 0;
   virtual void responseDone(int64_t observedAtNanos, uint64_t completedAtUnixMs) = 0;
   virtual void lateFailure(IngressExecutionFailure value, uint64_t completedAtUnixMs) = 0;
+  // #435 compatibility until #438 moves socket ownership. Only a GET upgrade
+  // uses this, carrying the existing HTTP capability rather than a new grant.
+  virtual kj::Own<kj::HttpService> handoffUpgrade(kj::Own<kj::HttpService>) {
+    KJ_FAIL_REQUIRE("this preparation does not support an upgrade handoff");
+  }
+  virtual void withdrawUpgrade() { KJ_FAIL_REQUIRE("this preparation has no upgrade handoff"); }
+  virtual kj::Maybe<kj::Function<void()>> upgradeResponseComplete() { return kj::none; }
+  virtual void rpcEvent(ExecutionRpcEvent, const std::string&, uint64_t) {
+    KJ_FAIL_REQUIRE("this preparation does not support JS RPC");
+  }
+  virtual void rpcFailure(const std::string&, uint64_t) {
+    KJ_FAIL_REQUIRE("this preparation does not support JS RPC failures");
+  }
 };
 
 // Includes bounded failure text and the RPC server/control-block overhead.

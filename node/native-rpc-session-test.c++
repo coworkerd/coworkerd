@@ -5,6 +5,8 @@
 #include <sys/socket.h>
 
 #include <algorithm>
+#include <chrono>
+#include <cstdio>
 #include <future>
 #include <string>
 #include <vector>
@@ -645,7 +647,8 @@ private:
   size_t binaryBytes;
 };
 
-void exerciseNativeWebSocket(size_t textBytes = 79'001, size_t binaryBytes = 95'731) {
+void exerciseNativeWebSocket(size_t textBytes = 79'001, size_t binaryBytes = 95'731,
+    kj::Duration completionTimeout = 2 * kj::SECONDS) {
   namespace native = coworkerd::native;
   int pair[2];
   KJ_SYSCALL(socketpair(AF_UNIX, SOCK_STREAM, 0, pair));
@@ -680,7 +683,7 @@ void exerciseNativeWebSocket(size_t textBytes = 79'001, size_t binaryBytes = 95'
     auto message = source.sendTextRequest();
     auto chars = message.initText(messageBytes).asArray();
     std::memset(chars.begin(), 'z', chars.size());
-    timer.timeoutAfter(2 * kj::SECONDS, message.send()).wait(wait);
+    timer.timeoutAfter(completionTimeout, message.send()).wait(wait);
     KJ_REQUIRE(used[0] == 0 && used[1] == 0, "complete text releases both directions");
   }
   KJ_REQUIRE(messages == 2);
@@ -689,7 +692,7 @@ void exerciseNativeWebSocket(size_t textBytes = 79'001, size_t binaryBytes = 95'
     auto data = request.initData(binaryBytes);
     std::memset(data.begin(), 73, data.size());
     auto completed = request.send();
-    const auto limit = timer.now() + 2 * kj::SECONDS;
+    const auto limit = timer.now() + completionTimeout;
     while (!stalled && timer.now() < limit) timer.afterDelay(kj::MILLISECONDS).wait(wait);
     KJ_REQUIRE(stalled, "the complete binary message reached the slow consumer");
     const auto socketWindow = sending->writeCredits().window;
@@ -697,14 +700,14 @@ void exerciseNativeWebSocket(size_t textBytes = 79'001, size_t binaryBytes = 95'
     KJ_REQUIRE(messages == 3 && !completed.poll(wait));
     KJ_REQUIRE(used[0] == 2 * binaryBytes + (16 << 10) && used[1] == binaryBytes + (16 << 10) + window);
     hold.fulfiller->fulfill();
-    timer.timeoutAfter(2 * kj::SECONDS, kj::mv(completed)).wait(wait);
+    timer.timeoutAfter(completionTimeout, kj::mv(completed)).wait(wait);
   }
   KJ_REQUIRE(used[0] == 0 && used[1] == 0);
 
   auto start = receiver.startMessageRequest();
   start.setSequence(4);
   start.setBytes(20'000);
-  auto assembling = timer.timeoutAfter(2 * kj::SECONDS, start.send()).wait(wait);
+  auto assembling = timer.timeoutAfter(completionTimeout, start.send()).wait(wait);
   auto part = assembling.getBody().writeRequest();
   part.initBytes(8192);
   part.send().wait(wait);
@@ -938,18 +941,32 @@ void exerciseLargeNativeJsValue() {
 }  // namespace
 
 int main() {
-  exerciseSession();
-  exerciseIdleEviction();
-  exerciseExecutionReceipts();
-  exerciseDurableExecutionRefusals();
-  exerciseExistingExecutionHint();
-  rejectStaleRegistration();
-  reportRegistrationResource();
-  reportRegistrationUnavailable();
-  exerciseNativeWebSocket();
+  auto run = [](const char* name, auto&& test) {
+    KJ_CONTEXT(name);
+    const auto start = std::chrono::steady_clock::now();
+    std::fprintf(stderr, "RUN %s\n", name);
+    test();
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - start).count();
+    std::fprintf(stderr, "PASS %s (%lld ms)\n", name, static_cast<long long>(elapsed));
+  };
+  run("session", exerciseSession);
+  run("idle eviction", exerciseIdleEviction);
+  run("execution receipts", exerciseExecutionReceipts);
+  run("durable execution refusals", exerciseDurableExecutionRefusals);
+  run("existing execution hint", exerciseExistingExecutionHint);
+  run("stale registration", rejectStaleRegistration);
+  run("registration resource", reportRegistrationResource);
+  run("registration unavailable", reportRegistrationUnavailable);
+  run("native WebSocket", [] { exerciseNativeWebSocket(); });
   // The advertised logical-message maximum crosses the bounded native wire
   // window in fragments. Both payload kinds retain credit until delivery.
-  exerciseNativeWebSocket(32u << 20, 32u << 20);
-  exerciseNativeBodyWindow();
-  exerciseLargeNativeJsValue();
+  // This is a byte/credit/ordering test, not a throughput bound. Its two
+  // 32 MiB messages take several seconds with all transport dependencies under
+  // TSan; retain the short timeout for the small-message fixture.
+  run("maximum native WebSocket", [] {
+    exerciseNativeWebSocket(32u << 20, 32u << 20, 30 * kj::SECONDS);
+  });
+  run("native body window", exerciseNativeBodyWindow);
+  run("large native JS value", exerciseLargeNativeJsValue);
 }

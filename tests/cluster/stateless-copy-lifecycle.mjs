@@ -3,6 +3,7 @@ import { rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { eventually, request } from './cluster.mjs';
+import { pinnedIngress } from './pinned-ingress.mjs';
 
 export const statelessOrigin = { tenant: 'stateless-waits', leaseMs: 30_000, delayMs: 1800 };
 
@@ -52,77 +53,111 @@ export async function statelessColdWait(cluster) {
     let calls = 0;
     export default { fetch() { return new Response(String(++calls)); } };
   `);
-  const gate = join(cluster.ordinaryJoinGate, 'hold.load');
-  await writeFile(gate, '');
-  const path = '/' + workerId;
-  const call = () => request(cluster.urls[node], path, { timeout: 20000 });
-  const snapshot = async () => {
-    const { processes, executions } = await cluster.state(node);
-    const child = processes.entries.find(entry => entry.processClass === 'ordinary');
-    assert.ok(child?.lifecycle);
-    const { copyOwners, copyThreads, resourceBudget } = child.lifecycle;
-    const attempts = executions.filter(row => row.target === workerId + '@v1' &&
-      row.processId === child.processId && row.processGeneration === child.generation);
-    return { pid: child.pid, generation: child.generation, copyOwners, copyThreads,
-      descriptors: resourceBudget.descriptors, attempts };
-  };
-  // Each cold call has its own Open and shares the owner's one native socket.
-  const waitForColdCalls = (count, inFlight, initial) => eventually(
-    `${count} prepared Opens and ${inFlight} active calls on one bootstrapping owner`, async () => {
-      const current = await snapshot();
-      const details = JSON.stringify(current);
-      assert.equal(current.copyThreads, 1, details);
-      assert.equal(current.copyOwners.length, 1, details);
-      assert.equal(current.copyOwners[0].ready, false, details);
-      assert.equal(current.copyOwners[0].inFlight, inFlight, details);
-      assert.equal(current.descriptors, 7, details);
-      assert.equal(current.attempts.length, count, details);
-      const opens = current.attempts.map(row => {
-        assert.equal(row.openAttempts?.length, 1, details);
-        assert.equal(row.openAttempts[0].outcome, 'prepared', details);
-        return row.openAttempts[0];
-      }).sort((a, b) => a.sequence - b.sequence);
-      const [firstOpen] = opens;
-      for (const [index, open] of opens.entries()) {
-        assert.deepEqual([open.owner, open.ownerIncarnation, open.session, open.sequence],
-          [firstOpen.owner, firstOpen.ownerIncarnation, firstOpen.session, firstOpen.sequence + index], details);
-      }
-      if (initial) {
-        assert.deepEqual([current.pid, current.generation], [initial.pid, initial.generation], details);
-        assert.deepEqual(firstOpen, initial.attempts[0].openAttempts[0], details);
-      }
-      return current;
-    }, { timeout: 4000, interval: 25 });
-  const first = call();
-  first.catch(() => {});
+  const loops = Number(cluster.nodeEnvironment?.(node)?.COWORKERD_FORWARDING_LOOPS_FOR_TEST ?? 0);
+  const clients = Array.from({ length: 3 }, () => pinnedIngress(cluster.urls[node], loops));
   try {
-    const initial = await waitForColdCalls(1, 1);
-    const second = call();
-    second.catch(() => {});
-    await waitForColdCalls(2, 2, initial);
-    const controller = new AbortController();
-    const cancelled = fetch(cluster.urls[node] + path, { signal: controller.signal });
-    cancelled.catch(() => {});
+    // A missing route needs no Worker load. Observe each TCP connection's ingress
+    // owner before the cold-load gate can keep a call from returning headers.
+    for (const client of clients) await client.request('/missing-cold-owner-probe/worker');
+    const gate = join(cluster.ordinaryJoinGate, 'hold.load');
+    await writeFile(gate, '');
+    const path = '/' + workerId;
+    const ingressOwners = [];
+    const call = async (client = clients[0], signal = AbortSignal.timeout(20000)) => {
+      ingressOwners.push(client.owner);
+      const { status, text } = await client.request(path, { signal });
+      return { status, text };
+    };
+    const snapshot = async () => {
+      const { processes, executions } = await cluster.state(node);
+      const child = processes.entries.find(entry => entry.processClass === 'ordinary');
+      assert.ok(child?.lifecycle);
+      const { copyOwners, copyThreads, resourceBudget } = child.lifecycle;
+      const attempts = executions.filter(row => row.target === workerId + '@v1' &&
+        row.processId === child.processId && row.processGeneration === child.generation)
+        .sort((a, b) => a.sequence - b.sequence);
+      return { pid: child.pid, generation: child.generation, copyOwners, copyThreads,
+        descriptors: resourceBudget.descriptors, attempts };
+    };
+    // Each receiving node owner has one native session to the same bootstrapping copy.
+    const waitForColdCalls = (count, inFlight, initial) => eventually(
+      `${count} prepared Opens and ${inFlight} active calls on one bootstrapping owner`, async () => {
+        const current = await snapshot();
+        const details = JSON.stringify(current);
+        assert.equal(current.copyThreads, 1, details);
+        assert.equal(current.copyOwners.length, 1, details);
+        assert.equal(current.copyOwners[0].ready, false, details);
+        assert.equal(current.copyOwners[0].inFlight, inFlight, details);
+        assert.equal(current.attempts.length, count, details);
+        const opens = current.attempts.map((row, index) => {
+          assert.equal(row.openAttempts?.length, 1, details);
+          assert.equal(row.openAttempts[0].outcome, 'prepared', details);
+          assert.equal(row.openAttempts[0].nodeOwner, ingressOwners[index],
+            'each native receipt belongs to the ingress owner of its pinned call: ' + details);
+          return row.openAttempts[0];
+        });
+        const [firstOpen] = opens;
+        const sessions = new Map();
+        for (const open of opens) {
+          assert.ok(Number.isInteger(open.nodeOwner) &&
+            (loops ? open.nodeOwner >= 1 && open.nodeOwner <= loops : open.nodeOwner === 0), details);
+          assert.deepEqual([open.owner, open.ownerIncarnation],
+            [firstOpen.owner, firstOpen.ownerIncarnation], details);
+          const session = sessions.get(open.nodeOwner) ?? { id: open.session, sequences: [] };
+          assert.equal(open.session, session.id, details);
+          session.sequences.push(open.sequence);
+          sessions.set(open.nodeOwner, session);
+        }
+        assert.equal(new Set([...sessions.values()].map(session => session.id)).size, sessions.size, details);
+        for (const session of sessions.values()) {
+          assert.deepEqual(session.sequences.sort((a, b) => a - b),
+            Array.from({ length: session.sequences.length }, (_, index) => index + 1), details);
+        }
+        // Six fixed copy-owner descriptors, plus one socket per exact receiving-owner session.
+        assert.equal(current.descriptors, 6 + sessions.size, details);
+        if (initial) {
+          assert.deepEqual([current.pid, current.generation], [initial.pid, initial.generation], details);
+          assert.deepEqual(firstOpen, initial.attempts[0].openAttempts[0], details);
+        }
+        return current;
+      }, { timeout: 4000, interval: 25 });
+    const first = call();
+    first.catch(() => {});
     try {
-      await waitForColdCalls(3, 3, initial);
+      const initial = await waitForColdCalls(1, 1);
+      const second = call(clients[1]);
+      second.catch(() => {});
+      await waitForColdCalls(2, 2, initial);
+      const controller = new AbortController();
+      const cancelled = call(clients[2], controller.signal);
+      cancelled.catch(() => {});
+      try {
+        await waitForColdCalls(3, 3, initial);
+      } finally {
+        controller.abort();
+      }
+      await assert.rejects(cancelled, { name: 'AbortError' });
+      const remaining = await waitForColdCalls(3, 2, initial);
+      assert.equal(await Promise.race([second.then(() => 'answered'), delay(2050, 'waiting')]), 'waiting',
+        'the parked call must survive the original two-second native receipt deadline');
+      await rm(gate);
+      const replies = await Promise.all([first, second]);
+      assert.deepEqual(replies.map(reply => reply.status), [200, 200]);
+      assert.deepEqual(replies.map(reply => reply.text).sort(), ['1', '2']);
+      assert.deepEqual(await call(), { status: 200, text: '3' });
+      const { owner } = initial.attempts[0].openAttempts[0];
+      const sessions = [...new Map(remaining.attempts.map(row => {
+        const {nodeOwner, session} = row.openAttempts[0];
+        return [nodeOwner, {nodeOwner, session}];
+      })).values()];
+      console.log(JSON.stringify({event: 'ordinary-cold-owner-wait', owner, sessions, descriptors: remaining.descriptors,
+        generation: remaining.generation, prepared: remaining.attempts.length, survivors: replies.map(reply => reply.text)}));
     } finally {
-      controller.abort();
+      await rm(gate, { force: true });
+      await Promise.allSettled([first]);
     }
-    await assert.rejects(cancelled, { name: 'AbortError' });
-    const remaining = await waitForColdCalls(3, 2, initial);
-    assert.equal(await Promise.race([second.then(() => 'answered'), delay(2050, 'waiting')]), 'waiting',
-      'the parked call must survive the original two-second native receipt deadline');
-    await rm(gate);
-    const replies = await Promise.all([first, second]);
-    assert.deepEqual(replies.map(reply => reply.status), [200, 200]);
-    assert.deepEqual(replies.map(reply => reply.text).sort(), ['1', '2']);
-    assert.deepEqual(await call(), { status: 200, text: '3' });
-    const { owner, session } = initial.attempts[0].openAttempts[0];
-    console.log(JSON.stringify({event: 'ordinary-cold-owner-wait', owner, session, descriptors: remaining.descriptors,
-      generation: remaining.generation, prepared: remaining.attempts.length, survivors: replies.map(reply => reply.text)}));
   } finally {
-    await rm(gate, { force: true });
-    await Promise.allSettled([first]);
+    for (const client of clients) client.close();
   }
 }
 

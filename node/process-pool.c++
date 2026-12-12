@@ -1357,12 +1357,16 @@ template <typename T> uint32_t processClassCode(const T& p) { return p.durable ?
 
 // This receiver and its weak ProcessCalls remain on CONTROL. Transport sources
 // know only their reserved identities/values, not this map or its callbacks.
+constexpr uint64_t DURABLE_ATTEMPT_RECORD_BYTES = 4096;
+
 class ControlNativeStarts {
   using Owner = ControlNativeExecution<ProcessCall>;
 public:
+  static constexpr uint64_t OWNER_BYTES = sizeof(Owner) + 256;
+  static constexpr uint64_t RECORD_BYTES = NativeStartReports::RECORD_BYTES + OWNER_BYTES;
   explicit ControlNativeStarts(std::shared_ptr<NativeExecutionByteBudget> memory): reports(std::move(memory)) {}
   std::optional<NativeStartReports::Sender> reserve(const std::shared_ptr<ProcessCall>& call, uint64_t lease) {
-    auto sender = reports.reserve(call->invocationSequence, lease, call->generation, sizeof(Owner) + 256);
+    auto sender = reports.reserve(call->invocationSequence, lease, call->generation, OWNER_BYTES);
     if (!sender) return {};
     const auto id = sender->identity();
     pending.emplace(id.ticket, std::make_shared<Owner>(id, call));
@@ -1377,8 +1381,11 @@ public:
   void bindRequestLease(ExecutionReturnId id, std::shared_ptr<RequestLease> lease) {
     find(id)->bindRequestLease(std::move(lease));
   }
-  void bindHttp(ExecutionReturnId id, ExecutionHttpCallbacks callbacks) {
-    find(id)->bindHttp(std::move(callbacks));
+  void bindHttp(ExecutionReturnId id, ExecutionHttpCallbacks callbacks, bool awaitReceipt) {
+    find(id)->bindHttp(std::move(callbacks), awaitReceipt);
+  }
+  void bindTerminal(ExecutionReturnId id, std::function<void(bool)> callback) {
+    find(id)->bindTerminal(std::move(callback));
   }
   void drain() {
     while (auto update = reports.take()) {
@@ -1388,6 +1395,16 @@ public:
       KJ_ASSERT(owner->id == update->id);
       if (update->terminal) pending.erase(found);
       owner->consume(update->report, update->terminal);
+    }
+  }
+  void detachHttp(ExecutionReturnId id) {
+    find(id)->detachHttp();
+  }
+  void dropAdmissions() {
+    // Forwarding owners may release their final source after server teardown.
+    // Drop CONTROL callbacks/holds while the server and its log still exist.
+    for (auto& [id, value]: pending) {
+      value->dropAdmissions();
     }
   }
   size_t size() const { return pending.size(); }
@@ -1456,7 +1473,7 @@ public:
   std::shared_ptr<InvocationSocketBudget> ordinaryBudget;
   std::shared_ptr<NativeExecutionByteBudget> sharedMemory;
   std::shared_ptr<ControlNativeStarts> nativeStarts;
-  std::string directory, runDirectory, bindingAddress, sourceAddress;
+  std::string directory, runDirectory, bindingAddress, sourceAddress, bindingAddressesJson;
   std::string egressAddress;  // empty while tenant Workers have no network
   kj::AsyncIoProvider& provider;
   kj::UnixEventPort& eventPort;
@@ -1608,7 +1625,7 @@ public:
   Impl(ProcessPoolConfig config,
       std::string directory, std::string bindingAddress, std::string sourceAddress,
       kj::AsyncIoProvider& provider, kj::UnixEventPort& eventPort, const kj::HttpHeaderTable& headers,
-      Suspects& suspects, uint64_t configuredNodeMemory)
+      Suspects& suspects, uint64_t configuredNodeMemory, std::vector<std::string> bindingAddresses)
       : config(std::move(config)),
         ordinaryBudget(std::make_shared<InvocationSocketBudget>(this->config.ordinaryNodeDescriptors,
             OTHER_ACCEPTED_STREAM_DESCRIPTORS, OTHER_PEER_SESSION_DESCRIPTORS)),
@@ -1619,6 +1636,16 @@ public:
         nativeStarts(std::make_shared<ControlNativeStarts>(sharedMemory)),
         directory(std::move(directory)), runDirectory(this->directory + "/run"), bindingAddress(std::move(bindingAddress)),
         sourceAddress(std::move(sourceAddress)), provider(provider), eventPort(eventPort), headers(headers), suspects(suspects) {
+    if (!bindingAddresses.empty()) {
+      KJ_REQUIRE(bindingAddresses.front() == this->bindingAddress, "first Binding address must belong to CONTROL");
+      bindingAddressesJson = "[";
+      for (const auto& address : bindingAddresses) {
+        KJ_REQUIRE(!address.empty(), "empty Binding address");
+        if (bindingAddressesJson.size() > 1) bindingAddressesJson += ',';
+        bindingAddressesJson += "\"" + escape(address) + "\"";
+      }
+      bindingAddressesJson += ']';
+    }
     if (auto* text = std::getenv("COWORKERD_MEMORY_LIMIT_MIB")) {
       char* end = nullptr; auto value = std::strtoull(text, &end, 10);
       KJ_REQUIRE(*text && *text != '-' && end && !*end && value <= UINT32_MAX, "invalid memory limit override");
@@ -2318,8 +2345,8 @@ public:
       KJ_REQUIRE(posix_spawn_file_actions_adddup2(&actions, STDOUT_FILENO, spawnTarget<STDERR_FILENO>()) == 0);
     }
     const bool returnsBudgets = p->durable;
-    auto parent = parentPipe(returnsBudgets);
     if (returnsBudgets) p->durableBudgets = std::make_shared<DurableBudgetRegistry>();
+    auto parent = parentPipe(returnsBudgets);
     const int parentRead = parent.first;
     p->parentWrite = parent.second;
     auto closeParentRead = kj::defer([parentRead] { ::close(parentRead); });
@@ -2460,6 +2487,8 @@ public:
     childEnvironment.push_back("COWORKERD_THREADED_WASM_MAX_MIB=" + std::to_string(p->wasmMemoryCapMiB));
     childEnvironment.push_back("COWORKERD_THREADED_IDLE_EVICT_MS=" + std::to_string(config.idleEvictMs));
     childEnvironment.push_back("COWORKERD_THREADED_BINDING_ADDRESS=" + bindingAddress);
+    if (!bindingAddressesJson.empty())
+      childEnvironment.push_back("COWORKERD_THREADED_BINDING_ADDRESSES=" + bindingAddressesJson);
     childEnvironment.push_back("COWORKERD_THREADED_EGRESS_ADDRESS=" + egressAddress);
     childEnvironment.push_back("COWORKERD_THREADED_EGRESS_TOKEN=" + p->egressToken);
     std::vector<char*> childEnv;
@@ -2624,39 +2653,33 @@ public:
   }
 
   kj::Promise<void> writeDurableParentControl(ProcessGeneration& p, kj::UnixEventPort::FdObserver& observer) {
-    auto& registry = *p.durableBudgets;
+    auto control = p.durableBudgets->control;
+    kj::UnixEventPort::FdObserver wake(eventPort, control->wakeDescriptor(),
+        kj::UnixEventPort::FdObserver::OBSERVE_READ);
     auto drain = v1::rpc::NATIVE_EXECUTION_DRAIN_CONTROL;
-    size_t offset = 0;
-    bool writingDrain = false;
     for (;;) {
-      if (offset == 0) writingDrain = registry.drainPending;
-      if (!writingDrain && registry.sqlOutgoing.empty()) {
-        auto ready = kj::newPromiseAndFulfiller<void>();
-        registry.controlWake = kj::mv(ready.fulfiller);
-        KJ_DEFER(registry.controlWake = kj::none);
-        co_await ready.promise;
+      control->clearWake();
+      const bool writingDrain = control->takeDrain();
+      auto frame = writingDrain ? nullptr : control->takeSql();
+      if (!writingDrain && !frame) {
+        co_await wake.whenBecomesReadable();
         continue;
       }
-      auto bytes = writingDrain ? kj::arrayPtr(&drain, 1).asBytes() : registry.sqlOutgoing.front()->words.asBytes();
-      const auto written = send(p.parentWrite, bytes.begin() + offset, bytes.size() - offset,
-          MSG_DONTWAIT | MSG_NOSIGNAL);
-      if (written < 0 && errno == EINTR) continue;
-      if (written < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-        co_await observer.whenBecomesWritable();
-        continue;
-      }
-      if (written <= 0) co_return;
-      offset += written;
-      if (offset == bytes.size()) {
-        if (writingDrain) {
-          registry.drainPending = false;
-        } else {
-          fprintf(stderr, "[native-shared-sql-test] sent generation=%llu ticket=%llu\n",
-              (unsigned long long)p.generation, (unsigned long long)registry.sqlOutgoing.front()->ticket);
-          registry.sqlOutgoing.pop_front();
+      auto bytes = writingDrain ? kj::arrayPtr(&drain, 1).asBytes() : frame->words.asBytes();
+      size_t offset = 0;
+      while (offset < bytes.size()) {
+        const auto written = send(p.parentWrite, bytes.begin() + offset, bytes.size() - offset,
+            MSG_DONTWAIT | MSG_NOSIGNAL);
+        if (written < 0 && errno == EINTR) continue;
+        if (written < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+          co_await observer.whenBecomesWritable();
+          continue;
         }
-        offset = 0;
+        if (written <= 0) co_return;
+        offset += written;
       }
+      if (!writingDrain) fprintf(stderr, "[native-shared-sql-test] sent generation=%llu ticket=%llu\n",
+          (unsigned long long)p.generation, (unsigned long long)frame->ticket);
     }
   }
   kj::Promise<void> readDurableBudgets(ProcessGeneration& p, kj::UnixEventPort::FdObserver& observer) {
@@ -2685,7 +2708,7 @@ public:
       while (available - consumed >= sizeof(uint64_t)) {
         uint64_t ticket;
         std::memcpy(&ticket, bytes.data() + consumed, sizeof(ticket));
-        registry.finish(ticket);
+        registry.returned(ticket);
         consumed += sizeof(ticket);
       }
       partial = available - consumed;
@@ -2697,9 +2720,11 @@ public:
   kj::Promise<void> watchDurableBudgets(std::shared_ptr<ProcessGeneration> p) {
     auto& registry = *p->durableBudgets;
     KJ_DEFER(registry.disconnect());
-    kj::UnixEventPort::FdObserver observer(eventPort, p->parentWrite, kj::UnixEventPort::FdObserver::OBSERVE_READ_WRITE);
-    auto channel = readDurableBudgets(*p, observer).exclusiveJoin(writeDurableParentControl(*p, observer));
-    co_await kj::mv(channel);
+    {
+      kj::UnixEventPort::FdObserver observer(eventPort, p->parentWrite, kj::UnixEventPort::FdObserver::OBSERVE_READ_WRITE);
+      auto channel = readDurableBudgets(*p, observer).exclusiveJoin(writeDurableParentControl(*p, observer));
+      co_await kj::mv(channel);
+    }
     registry.disconnect();
     if (p->pid > 0 && !p->closing && !p->plannedExit && !closingAll) {
       // Normal child exits also close this socket. Give waitpid a chance to record the actual exit.
@@ -2781,7 +2806,8 @@ public:
         }
         auto r = std::make_shared<NativeExecutionTransport>();
         r->timer = &provider.getTimer();
-        auto destination = std::make_shared<ExecutionDestination>(p->id, p->generation, text);
+        auto destination = std::make_shared<ExecutionDestination>(p->id, p->generation, text,
+            p->durableBudgets ? p->durableBudgets->control : nullptr);
         r->address = co_await provider.getNetwork().parseAddress(destination->address.c_str());
         r->destination = destination;
         r->threadedDurable = p->durable;
@@ -2790,6 +2816,7 @@ public:
         r->sharedMemory = sharedMemory;
         r->executionIncarnation = executionIncarnation;
         r->durableBudgets = p->durableBudgets;
+        r->durableControl = destination->durableControl;
         r->deferredDeletes = &tasks;
         r->pendingAdmissions = &pendingAdmissions;
         // parseAddress yielded: an aborted rotation or shutdown must not
@@ -3141,7 +3168,7 @@ public:
   }
   bool readyForDispatch(const ProcessGeneration& p) const {
     return p.pid > 0 && p.state == "ready" && p.runtime &&
-        (!p.durableBudgets || p.durableBudgets->connected);
+        (!p.durableBudgets || p.durableBudgets->control->isConnected());
   }
   // ---- Rotation ----
   void track(uint64_t id, const std::string& status, uint64_t rotationId = 0) {
@@ -3705,11 +3732,14 @@ public:
 ProcessPool::ProcessPool(ProcessPoolConfig config,
     std::string directory, std::string bindingAddress, std::string sourceAddress,
     kj::AsyncIoProvider& provider, kj::UnixEventPort& eventPort, const kj::HttpHeaderTable& headers,
-    Suspects& suspects, uint64_t configuredNodeMemory)
+    Suspects& suspects, uint64_t configuredNodeMemory, std::vector<std::string> bindingAddresses)
     : impl(std::make_unique<Impl>(std::move(config), std::move(directory),
-        std::move(bindingAddress), std::move(sourceAddress), provider, eventPort, headers, suspects, configuredNodeMemory)) {}
+        std::move(bindingAddress), std::move(sourceAddress), provider, eventPort, headers, suspects, configuredNodeMemory, std::move(bindingAddresses))) {}
 ProcessPool::~ProcessPool() noexcept(false) = default;
-void ProcessPool::dropPendingAdmissions() { impl->pendingAdmissions.clear(); }
+void ProcessPool::dropPendingAdmissions() {
+  impl->pendingAdmissions.clear();
+  impl->nativeStarts->dropAdmissions();
+}
 kj::Promise<void> ProcessPool::run() {
   impl->tasks.add(impl->watchProcessRss());
   if (impl->config.durableProcesses > 0 && !impl->config.threadedDurableTestStorage) impl->tasks.add(impl->watchUnconfirmedCloses());
@@ -3771,9 +3801,8 @@ std::shared_ptr<ProcessCall> ProcessPool::admitDurableAttempt(std::shared_ptr<Pr
   // Holds the call record, identity strings and associated map entries until the
   // last reference to the call is released. Pending registration and wire
   // envelopes have their own charges.
-  constexpr uint64_t ATTEMPT_BYTES = 4096;
   auto memory = kj::heap<NativeExecutionByteCredit>(
-      impl->sharedMemory, NativeExecutionBytes::ATTEMPT, ATTEMPT_BYTES);
+      impl->sharedMemory, NativeExecutionBytes::ATTEMPT, DURABLE_ATTEMPT_RECORD_BYTES);
   if (!memory->isAcquired()) throw DurableAttemptMemoryRefused{};
   auto call = std::shared_ptr<ProcessCall>(new ProcessCall(std::move(process), kj::mv(memory)));
   ++impl->durableDispatches;
@@ -4120,17 +4149,22 @@ std::shared_ptr<ControlNativeExecution<ProcessCall>> ProcessPool::prepareDirectE
 void ProcessPool::cancelDirectExecution(std::shared_ptr<ControlNativeExecution<ProcessCall>> owner) noexcept {
   ControlNativeExecution<ProcessCall>::cancel(impl->tasks, std::move(owner));
 }
-void ProcessPool::bindExecutionHttp(const ExecutionGrant& grant, ExecutionHttpCallbacks callbacks) {
-  if (grant.direct) grant.direct->bindHttp(std::move(callbacks));
-  else impl->nativeStarts->bindHttp(grant.nativeStart->identity(), std::move(callbacks));
+void ProcessPool::bindExecutionHttp(const ExecutionGrant& grant, ExecutionHttpCallbacks callbacks, bool awaitReceipt) {
+  if (grant.direct) grant.direct->bindHttp(std::move(callbacks), awaitReceipt);
+  else impl->nativeStarts->bindHttp(grant.nativeStart->identity(), std::move(callbacks), awaitReceipt);
 }
+void ProcessPool::bindExecutionTerminal(ExecutionReturnId id, std::function<void(bool)> callback) {
+  impl->nativeStarts->bindTerminal(id, std::move(callback));
+}
+void ProcessPool::detachExecutionHttp(ExecutionReturnId id) { impl->nativeStarts->detachHttp(id); }
 void ProcessPool::claimTrackedExecution(const std::shared_ptr<ProcessCall>& call,
     const ExecutionGrant& grant, std::shared_ptr<RequestLease> requestLease) {
   validateExecutionGrant(call, grant);
   KJ_REQUIRE(grant.nativeStart.has_value() && grant.budgetReturn.has_value() && call->executionTracked &&
       call->trackedLeaseGeneration == grant.leaseGeneration && !call->finished &&
-      !call->nativeOpened && !call->threadedDurableRole(),
-      "ordinary native grant must claim a live tracked operation exactly once");
+      !call->nativeOpened &&
+      call->threadedDurableRole() == (grant.destination->durableControl != nullptr),
+      "native grant must claim a live tracked operation exactly once");
   KJ_REQUIRE(grant.clientState == call->clientState && call->nativeOutcomes &&
       call->nativeOutcomes->openCount == 0, "ordinary grant has another or already opened control record");
   impl->nativeStarts->bindRequestLease(grant.nativeStart->identity(), std::move(requestLease));
@@ -4328,6 +4362,9 @@ kj::Promise<std::string> ProcessPool::stateJson(uint32_t idleMs, kj::Timer& time
       << ",\"sessionBytes\":" << nativeMemory[static_cast<size_t>(NativeExecutionBytes::SESSION)]
       << ",\"openBytes\":" << nativeMemory[static_cast<size_t>(NativeExecutionBytes::OPEN)]
       << ",\"attemptBytes\":" << nativeMemory[static_cast<size_t>(NativeExecutionBytes::ATTEMPT)]
+      << ",\"durableAttemptRecordBytes\":" << DURABLE_ATTEMPT_RECORD_BYTES
+      << ",\"mailboxAttemptRecordBytes\":" <<
+          ControlNativeStarts::RECORD_BYTES + ExecutionClientState::recordBytes()
       << ",\"bulkSendBytes\":" << nativeMemory[static_cast<size_t>(NativeExecutionBytes::BULK_SEND)]
       << ",\"bulkReceiveBytes\":" << nativeMemory[static_cast<size_t>(NativeExecutionBytes::BULK_RECEIVE)]
       << ",\"ingressBytes\":" << nativeMemory[static_cast<size_t>(NativeExecutionBytes::INGRESS)]

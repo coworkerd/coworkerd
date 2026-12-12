@@ -25,6 +25,11 @@
 
 namespace coworkerd {
 
+class NativeExecutionOwner;
+v1::rpc::ThreadedBootstrap::Client newLoopBindingBootstrap(v1::rpc::SelectedIngress::Client gateway,
+    std::shared_ptr<SelectedIngressMailbox> mailbox, std::shared_ptr<NativeExecutionByteBudget> memory,
+    NativeExecutionOwner& native, capnp::HttpOverCapnpFactory& factory, kj::Timer& timer, kj::TaskSet& background);
+
 // Optional peer listener & outbound peer-session configuration for
 // ForwardingLoops. When omitted, ForwardingLoops handles only public ingress.
 struct ForwardingPeerConfig {
@@ -42,7 +47,7 @@ struct ForwardingPeerConfig {
 // on CONTROL; the shared mailbox contains owned values only.
 v1::rpc::SelectedIngress::Client newSelectedIngressGateway(SelectedIngressOwner& gateway,
     capnp::HttpOverCapnpFactory& factory, std::shared_ptr<SelectedIngressMailbox> mailbox,
-    std::shared_ptr<NativeExecutionByteBudget> memory,
+    std::shared_ptr<NativeExecutionByteBudget> memory, BindingPreparationOwner* bindingOwner = nullptr,
     std::function<v1::rpc::PeerControl::Client()> createPeerControl = {});
 
 kj::Own<kj::ConnectionReceiver> newInvocationListener(kj::Own<kj::ConnectionReceiver> listener,
@@ -57,7 +62,8 @@ public:
       capnp::HttpOverCapnpFactory& factory, const IngressRoutingPublication& routing,
       const std::string& address, unsigned count, ServerConfig::TcpKeepalive keepalive,
       std::shared_ptr<InvocationSocketBudget> sockets,
-      std::shared_ptr<NativeExecutionByteBudget> memory,
+      std::shared_ptr<NativeExecutionByteBudget> memory, BindingPreparationOwner* bindingOwner = nullptr,
+      std::vector<std::string> bindingAddresses = {},
       std::optional<ForwardingPeerConfig> peerConfig = std::nullopt);
   ~ForwardingLoops() noexcept(false);
   KJ_DISALLOW_COPY_AND_MOVE(ForwardingLoops);

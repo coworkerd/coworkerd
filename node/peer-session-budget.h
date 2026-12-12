@@ -20,13 +20,15 @@ inline constexpr uint32_t PEER_INBOUND_MINIMUM_PEERS = 4;
 
 // Extra fixed descriptors needed when forwarding loops own listeners and
 // private control channels: extra ingress/peer listeners, loop<->CONTROL
-// socketpairs, and per-loop event loop / wake FDs. Returns 0 when disabled.
+// socketpairs, per-loop Binding listeners, and event loop / wake FDs.
+// Returns 0 when disabled.
 inline constexpr uint64_t forwardingFixedDescriptors(unsigned forwardingLoops) {
   if (forwardingLoops == 0) return 0;
   const uint64_t extraListeners = 2 * uint64_t(forwardingLoops - 1);
   const uint64_t controlChannels = 2 * uint64_t(forwardingLoops);
+  const uint64_t bindingListeners = forwardingLoops;
   const uint64_t loopOverhead = 4 * uint64_t(forwardingLoops);
-  return extraListeners + controlChannels + loopOverhead;
+  return extraListeners + controlChannels + bindingListeners + loopOverhead;
 }
 
 inline constexpr uint64_t peerInboundSessionCapacity(size_t remotePeers) {
