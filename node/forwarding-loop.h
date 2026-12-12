@@ -26,9 +26,20 @@
 namespace coworkerd {
 
 class NativeExecutionOwner;
+class AssetLayer;
+class AssetReader;
+class AssetStats;
+
+struct ForwardingAssetConfig {
+  AssetReader& reader;
+  AssetStats& stats;
+  double ttlMs;
+};
+
 v1::rpc::ThreadedBootstrap::Client newLoopBindingBootstrap(v1::rpc::SelectedIngress::Client gateway,
     std::shared_ptr<SelectedIngressMailbox> mailbox, std::shared_ptr<NativeExecutionByteBudget> memory,
-    NativeExecutionOwner& native, capnp::HttpOverCapnpFactory& factory, kj::Timer& timer, kj::TaskSet& background);
+    NativeExecutionOwner& native, capnp::HttpOverCapnpFactory& factory, kj::Timer& timer, kj::TaskSet& background,
+    AssetLayer* assets = nullptr);
 
 // Optional peer listener & outbound peer-session configuration for
 // ForwardingLoops. When omitted, ForwardingLoops handles only public ingress.
@@ -64,7 +75,8 @@ public:
       std::shared_ptr<InvocationSocketBudget> sockets,
       std::shared_ptr<NativeExecutionByteBudget> memory, BindingPreparationOwner* bindingOwner = nullptr,
       std::vector<std::string> bindingAddresses = {},
-      std::optional<ForwardingPeerConfig> peerConfig = std::nullopt);
+      std::optional<ForwardingPeerConfig> peerConfig = std::nullopt,
+      std::optional<ForwardingAssetConfig> assetConfig = std::nullopt);
   ~ForwardingLoops() noexcept(false);
   KJ_DISALLOW_COPY_AND_MOVE(ForwardingLoops);
 

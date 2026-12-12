@@ -71,6 +71,30 @@ private:
   std::optional<ExecutionGrantHandoff::Receiver> pending;
 };
 
+struct BindingAssetSelection {
+  std::shared_ptr<const VersionDefinition> version;
+  double deadline;
+  bool assetsOnly;
+};
+
+class BindingAssetHandoff {
+public:
+  void publish(BindingAssetSelection selected) {
+    std::lock_guard lock(mutex);
+    KJ_REQUIRE(!selection.has_value(), "a Binding may prepare only one asset selection");
+    selection = std::move(selected);
+  }
+
+  std::optional<BindingAssetSelection> take() {
+    std::lock_guard lock(mutex);
+    return std::exchange(selection, std::nullopt);
+  }
+
+private:
+  std::mutex mutex;
+  std::optional<BindingAssetSelection> selection;
+};
+
 // The credit is acquired before retaining a version and survives owner handoff.
 // No event-loop objects or mutable deployment state cross this boundary.
 struct SelectedIngressRequest {
@@ -86,7 +110,11 @@ struct SelectedIngressRequest {
   // Binding descriptors are owned metadata; native props stay on their loop.
   std::optional<std::string> binding;
   bool bindingRpc = false;
+  std::shared_ptr<BindingAssetHandoff> bindingAsset;
   std::shared_ptr<RemotePeerAttemptMailbox> peerAttempts = std::make_shared<RemotePeerAttemptMailbox>();
+  // Set on the accepting loop, before publishing the request to CONTROL.
+  bool mayServeAssets = false;
+  std::optional<double> assetRouteDeadline;
 };
 
 inline std::shared_ptr<const SelectedIngressRequest> selectIngressRequest(
@@ -101,7 +129,7 @@ inline std::shared_ptr<const SelectedIngressRequest> selectIngressRequest(
       host, path, view->select(host, path), std::move(credit)});
 }
 
-inline std::shared_ptr<const SelectedIngressRequest> selectIngressRequest(
+inline std::shared_ptr<SelectedIngressRequest> selectIngressRequest(
     IngressRoutingPublication::Reader& reader, std::shared_ptr<NativeExecutionByteBudget> budget,
     kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
     std::optional<ExecutionGrantHandoff::Sender> grantReturn = {}) {
@@ -133,9 +161,12 @@ inline std::shared_ptr<const SelectedIngressRequest> selectIngressRequest(
     metadata.headers.emplace_back(std::string(name.cStr(), name.size()),
         std::string(value.cStr(), value.size()));
   });
-  return std::make_shared<const SelectedIngressRequest>(SelectedIngressRequest{
+  const bool mayServeAssets = selection.version && selection.version->assets && view->mayServeAssets(selection.workerId);
+  auto request = std::make_shared<SelectedIngressRequest>(SelectedIngressRequest{
       std::move(host), std::move(path), std::move(selection), std::move(credit), std::move(metadata),
       std::move(grantReturn)});
+  request->mayServeAssets = mayServeAssets;
+  return request;
 }
 
 // A ticket is consumed at most once. The sender owns the record while waiting;
@@ -204,7 +235,7 @@ public:
   virtual ~BindingPreparationOwner() noexcept(false) = default;
   virtual void observeRpcFailure(const std::string&) = 0;
   virtual kj::Promise<v1::rpc::EventDispatcher::Client> prepareBinding(
-      std::shared_ptr<const SelectedIngressRequest>, IngressAttemptOpener&, FallbackProps) = 0;
+      std::shared_ptr<const SelectedIngressRequest>, std::shared_ptr<IngressAttemptOpener>, FallbackProps) = 0;
 };
 
 // Read only on the control owner; a snapshot selection is not live authority.

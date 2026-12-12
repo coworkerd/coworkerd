@@ -6,6 +6,8 @@
 #include "object-store.h"
 #include "code-package.h"
 #include "bundle-cache.h"
+#include "package-io.h"
+#include "support.h"
 #include "tenant-manifest.h"
 
 #include <capnp/message.h>
@@ -52,11 +54,245 @@ constexpr size_t FETCH_CONCURRENCY = 8;
 // A definition that could not be read is tried again at the next poll, but not more often than this.
 constexpr uint64_t DEFINITION_RETRY_MS = 2000;
 
+struct PackageStatus {
+  mutable std::mutex mutex;
+  std::shared_ptr<const std::string> snapshot;
+};
+
+class ObjectPackageCache final: private kj::TaskSet::ErrorHandler {
+public:
+  ObjectPackageCache(DesiredStateConfig settings, kj::AsyncIoProvider& io, std::shared_ptr<PackageStatus> status)
+      : settings(std::move(settings)), timer(io.getTimer()), storage(this->settings.objectStore, io.getNetwork(), timer),
+        status(std::move(status)), tasks(*this) {
+    publishStatus();
+  }
+
+  ~ObjectPackageCache() noexcept(false) { stopping = true; }
+
+  void prefetch(std::set<std::string> hashes, bool servingChanged) {
+    if (servingChanged) dropUnservedPackages(hashes);
+    packagePrefetchPending = hashes.size();
+    ++packagePrefetchEpoch;
+    if (!hashes.empty()) tasks.add(prefetchPackages(std::move(hashes), packagePrefetchEpoch));
+    scheduleStatus();
+  }
+
+  kj::Promise<std::string> ensureCode(std::string hash, double remainingMs) {
+    KJ_DEFER(scheduleStatus());
+    initializePackageCaches();
+    const auto deadline = timer.now() + static_cast<int64_t>(std::max(0.0, remainingMs) * 1000) * kj::MICROSECONDS;
+    auto remaining = [&] { return std::max(0.0, static_cast<double>((deadline - timer.now()) / kj::MICROSECONDS) / 1000); };
+    // Every package's manifest is read from the local cache, checked against its
+    // hash and parsed once; later calls use the parsed copy (no manifest file
+    // read per call). Module bytes are still verified whenever they are read.
+    auto read = co_await packageManifest(hash, remaining());
+    if (!read.package) co_return read.reason;
+    // Code modules only: asset bytes are fetched when first requested.
+    for (const auto& m : read.package->modules) {
+      auto reason = co_await modules->ensure(m.sha256, remaining());
+      if (!reason.empty()) co_return reason;
+    }
+    co_return std::string();
+  }
+  kj::Promise<AssetIndexRead> assets(std::string hash, double remainingMs) {
+    KJ_DEFER(scheduleStatus());
+    auto read = co_await packageManifest(std::move(hash), remainingMs);
+    if (read.package) co_return AssetIndexRead{read.package->assets, {}};
+    ++assetCounters.manifestFailures;
+    const auto detail = unprefixed(read.reason);
+    co_return AssetIndexRead{nullptr, coworkerd::reasons::detail(coworkerd::reasons::ASSETS_UNAVAILABLE,
+        detail.starts_with("package manifest") ? detail : "package manifest: " + detail)};
+  }
+  kj::Promise<AssetRead> assetBytes(std::string hash, double remainingMs) {
+    KJ_DEFER(scheduleStatus());
+    initializePackageCaches();
+    auto read = co_await modules->read(std::move(hash), remainingMs);
+    if (!read.reason.empty()) {
+      ++assetCounters.fetchFailures;
+      co_return AssetRead{{}, (coworkerd::reasons::ASSETS_UNAVAILABLE + ": ") + unprefixed(read.reason)};
+    }
+    co_return AssetRead{std::move(read.bytes), {}};
+  }
+  kj::Promise<std::string> source(std::string hash) {
+    KJ_DEFER(scheduleStatus());
+    initializePackageCaches();
+    auto manifest = co_await packages->source(hash);
+    std::map<std::string, std::string> bytes;
+    for (const auto& m : readCodePackage(manifest)) {
+      auto content = co_await modules->source(m.sha256);
+      KJ_REQUIRE(content.size() == m.bytes, "module byte count mismatch");
+      bytes.emplace(m.sha256, std::move(content));
+    }
+    co_return packageSource(manifest, bytes);
+  }
+  std::string statusJson() const {
+    return ",\"modules\":" + cacheStatus(modules) + ",\"packages\":" + cacheStatus(packages) +
+        ",\"packagePrefetchPending\":" + std::to_string(packagePrefetchPending) +
+        ",\"assets\":{\"indexes\":" + std::to_string(std::count_if(packageCache.begin(), packageCache.end(),
+            [](const auto& entry) { return !entry.second.package->assets->byPath.empty(); })) +
+        ",\"indexedAssets\":" + std::to_string(packageCacheEntries) +
+        ",\"manifestFailures\":" + std::to_string(assetCounters.manifestFailures) +
+        ",\"fetchFailures\":" + std::to_string(assetCounters.fetchFailures) + "}" +
+        ",\"packageManifests\":{\"entries\":" + std::to_string(packageCache.size()) +
+        ",\"limit\":" + std::to_string(PACKAGE_CACHE_LIMIT) + ",\"assetEntries\":" + std::to_string(packageCacheEntries) +
+        ",\"assetLimit\":" + std::to_string(PACKAGE_CACHE_ASSET_LIMIT) + ",\"hits\":" + std::to_string(manifestCounters.hits) +
+        ",\"parses\":" + std::to_string(manifestCounters.parses) + ",\"merged\":" + std::to_string(manifestCounters.merged) +
+        ",\"evictions\":" + std::to_string(manifestCounters.evictions) +
+        ",\"invalidations\":" + std::to_string(manifestCounters.invalidations) + ",\"packages\":" + cachedPackagesJson() + "}";
+  }
+private:
+  void taskFailed(kj::Exception&& error) override { KJ_LOG(ERROR, "package cache task failed", error); }
+
+  void publishStatus() {
+    auto snapshot = std::make_shared<const std::string>(statusJson());
+    std::lock_guard lock(status->mutex);
+    status->snapshot.swap(snapshot);
+  }
+  void scheduleStatus() {
+    if (statusPending || stopping) return;
+    statusPending = true;
+    tasks.add(timer.afterDelay(100 * kj::MILLISECONDS).then([this] {
+      statusPending = false;
+      publishStatus();
+    }));
+  }
+
+  const DesiredStateConfig settings;
+  kj::Timer& timer;
+  ObjectStore storage;
+  std::shared_ptr<PackageStatus> status;
+  bool statusPending = false, stopping = false;
+  std::unique_ptr<BundleCache> packages, modules;
+  void initializePackageCaches() {
+    // A v1-only deployment retains its original flat cache directory.
+    if (packages) return;
+    auto packageFiles = std::make_unique<BundleCache>(storage, BundleCacheConfig{
+        settings.cache.directory / "packages", settings.cache.maxBytes, settings.cache.prefetchConcurrency}, timer, "packages/");
+    modules = std::make_unique<BundleCache>(storage, BundleCacheConfig{
+        settings.cache.directory / "modules", settings.cache.maxBytes, settings.cache.prefetchConcurrency}, timer, "modules/");
+    packages = std::move(packageFiles);
+  }
+  std::string cacheStatus(const std::unique_ptr<BundleCache>& value) const {
+    if (value) return value->json();
+    return "{\"backend\":" + quote(storage.config().backend) + ",\"entries\":0,\"bytes\":0,\"maxBytes\":" +
+        std::to_string(settings.cache.maxBytes) +
+        ",\"hits\":0,\"misses\":0,\"fetchStarted\":0,\"fetchSucceeded\":0,\"singleFlightMerged\":0,\"evictions\":0,"
+        "\"prefetchQueueLength\":0,\"prefetchFailures\":0,\"lastError\":\"\",\"failures\":{}}";
+  }
+  // Verified, parsed manifests of every package, by package hash: the code
+  // module list and the asset index (empty without assets). A manifest is read
+  // and parsed once (concurrent first uses share that read); bounded by package
+  // count and by the number of indexed assets, least recently used out; the
+  // packages no Worker serves any more are dropped when a revision is applied
+  // (a call still pinned to one reads and verifies its manifest again).
+  static constexpr size_t PACKAGE_CACHE_LIMIT = 128;
+  static constexpr size_t PACKAGE_CACHE_ASSET_LIMIT = 200000;
+  struct ParsedPackage { CodePackage modules; SharedAssetIndex assets; };
+  using SharedPackage = std::shared_ptr<const ParsedPackage>;
+  struct CachedPackage { SharedPackage package; uint64_t used = 0; };
+  std::map<std::string, CachedPackage> packageCache;
+  uint64_t packageCacheSequence = 0, packageCacheEntries = 0;
+  struct { uint64_t hits = 0, parses = 0, merged = 0, evictions = 0, invalidations = 0; } manifestCounters;
+  struct { uint64_t manifestFailures = 0, fetchFailures = 0; } assetCounters;
+  struct ManifestRead { SharedPackage package; std::string reason; };
+  std::map<std::string, std::unique_ptr<kj::ForkedPromise<ManifestRead>>> manifestFlights;
+  // The package hashes whose parsed manifests are held (at most PACKAGE_CACHE_LIMIT).
+  std::string cachedPackagesJson() const {
+    std::string out = "[";
+    for (const auto& [hash, entry] : packageCache) { if (out.size() > 1) out += ','; out += quote(hash); }
+    return out + ']';
+  }
+  kj::Promise<ManifestRead> packageManifest(std::string packageHash, double remainingMs) {
+    initializePackageCaches();
+    if (auto found = packageCache.find(packageHash); found != packageCache.end()) {
+      found->second.used = ++packageCacheSequence;
+      ++manifestCounters.hits;
+      return ManifestRead{found->second.package, {}};
+    }
+    auto flight = manifestFlights.find(packageHash);
+    if (flight == manifestFlights.end()) {
+      auto read = readManifest(packageHash).then([this, packageHash](ManifestRead result) {
+        manifestFlights.erase(packageHash);
+        return result;
+      }).fork();
+      flight = manifestFlights.emplace(packageHash, std::make_unique<kj::ForkedPromise<ManifestRead>>(kj::mv(read))).first;
+      tasks.add(flight->second->addBranch().ignoreResult());
+    } else {
+      ++manifestCounters.merged;
+    }
+    // Each caller keeps its own deadline; the read itself has the object store's.
+    auto delay = static_cast<int64_t>(std::max(0.0, std::min(remainingMs, 86400000.0)) * 1000);
+    return flight->second->addBranch().exclusiveJoin(timer.afterDelay(delay * kj::MICROSECONDS).then([] {
+      return ManifestRead{nullptr, coworkerd::reasons::detail(coworkerd::reasons::CODE_UNAVAILABLE, "fetch timed out (call deadline)")};
+    }));
+  }
+  kj::Promise<ManifestRead> readManifest(std::string packageHash) {
+    auto reason = co_await packages->ensure(packageHash, settings.objectStore.timeoutMs + 1);
+    if (!reason.empty()) co_return ManifestRead{nullptr, reason};
+    try {
+      auto manifest = co_await packages->source(packageHash);
+      auto contents = readPackage(manifest, limits);
+      KJ_REQUIRE(packageJson(contents) == manifest, "package is not canonical");
+      co_return ManifestRead{rememberPackage(packageHash, std::move(contents)), {}};
+    } catch (const kj::Exception&) {
+      co_return ManifestRead{nullptr, coworkerd::reasons::detail(coworkerd::reasons::CODE_UNAVAILABLE, "package manifest validation failed")};
+    }
+  }
+  void dropUnservedPackages(const std::set<std::string>& served) {
+    for (auto entry = packageCache.begin(); entry != packageCache.end();) {
+      if (served.contains(entry->first)) { ++entry; continue; }
+      packageCacheEntries -= entry->second.package->assets->byPath.size();
+      entry = packageCache.erase(entry);
+      ++manifestCounters.invalidations;
+    }
+  }
+  AssetLimits limits = AssetLimits::fromEnvironment();
+  static std::string unprefixed(const std::string& reason) {
+    const std::string prefix = (coworkerd::reasons::CODE_UNAVAILABLE + ": ");
+    return reason.starts_with(prefix) ? reason.substr(prefix.size()) : reason;
+  }
+  SharedPackage rememberPackage(const std::string& packageHash, PackageContents contents) {
+    if (auto existing = packageCache.find(packageHash); existing != packageCache.end()) return existing->second.package;
+    ++manifestCounters.parses;
+    auto index = std::make_shared<AssetIndex>();
+    for (auto& asset : contents.assets) index->byPath.emplace(asset.path, std::move(asset));
+    index->bytes = contents.assetBytes;
+    while (!packageCache.empty() && (packageCache.size() >= PACKAGE_CACHE_LIMIT ||
+        packageCacheEntries + index->byPath.size() > PACKAGE_CACHE_ASSET_LIMIT)) {
+      auto oldest = std::min_element(packageCache.begin(), packageCache.end(),
+          [](const auto& a, const auto& b) { return a.second.used < b.second.used; });
+      packageCacheEntries -= oldest->second.package->assets->byPath.size();
+      packageCache.erase(oldest);
+      ++manifestCounters.evictions;
+    }
+    packageCacheEntries += index->byPath.size();
+    auto package = std::make_shared<const ParsedPackage>(ParsedPackage{std::move(contents.modules), std::move(index)});
+    packageCache[packageHash] = {package, ++packageCacheSequence};
+    return package;
+  }
+  uint64_t packagePrefetchPending = 0, packagePrefetchEpoch = 0;
+  kj::Promise<void> prefetchPackages(std::set<std::string> hashes, uint64_t epoch) {
+    for (const auto& hash : hashes) {
+      uint32_t backoff = 100;
+      while (epoch == packagePrefetchEpoch) {
+        auto reason = co_await ensureCode(hash, settings.objectStore.timeoutMs + 1);
+        if (epoch != packagePrefetchEpoch) co_return;
+        if (reason.empty()) { --packagePrefetchPending; scheduleStatus(); break; }
+        co_await timer.afterDelay(backoff * kj::MILLISECONDS);
+        backoff = std::min<uint32_t>(backoff * 2, 5000);
+      }
+    }
+  }
+  kj::TaskSet tasks;
+};
+
 class ObjectStoreDesiredState final: public DesiredState, private kj::TaskSet::ErrorHandler {
 public:
   ObjectStoreDesiredState(DesiredStateConfig config, kj::Network& network, kj::Timer& timer)
       : settings(std::move(config)), timer(timer), storage(settings.objectStore, network, timer),
-        cache(storage, settings.cache, timer), definitionTasks(*this), key(SecretsKey::load(settings.secretsKeyFile)) {
+        cache(storage, settings.cache, timer), packageIo([settings = settings, status = packageStatus](kj::AsyncIoProvider& io) {
+          return ObjectPackageCache(settings, io, status);
+        }), definitionTasks(*this), key(SecretsKey::load(settings.secretsKeyFile)) {
     KJ_REQUIRE(settings.startupTimeoutMs > 0 && settings.retryMs > 0 && settings.pollIntervalMs > 0,
         "deployment timeouts must be positive");
   }
@@ -117,69 +353,38 @@ public:
     co_return resolved;
   }
   kj::Promise<std::string> ensureCode(const VersionDefinition& version, double remainingMs) override {
-    if (version.format == "v1") co_return co_await cache.ensure(version.contentHash, remainingMs);
-    initializePackageCaches();
-    const auto deadline = timer.now() + static_cast<int64_t>(std::max(0.0, remainingMs) * 1000) * kj::MICROSECONDS;
-    auto remaining = [&] { return std::max(0.0, static_cast<double>((deadline - timer.now()) / kj::MICROSECONDS) / 1000); };
-    // Every package's manifest is read from the local cache, checked against its
-    // hash and parsed once; later calls use the parsed copy (no manifest file
-    // read per call). Module bytes are still verified whenever they are read.
-    auto read = co_await packageManifest(version.contentHash, remaining());
-    if (!read.package) co_return read.reason;
-    // Code modules only: asset bytes are fetched when first requested.
-    for (const auto& m : read.package->modules) {
-      auto reason = co_await modules->ensure(m.sha256, remaining());
-      if (!reason.empty()) co_return reason;
-    }
-    co_return std::string();
-  }
-  kj::Promise<SharedAssetIndex> assets(const VersionDefinition& version, double remainingMs, std::string& reason) override {
-    auto read = co_await packageManifest(version.contentHash, remainingMs);
-    if (read.package) co_return read.package->assets;
-    ++assetCounters.manifestFailures;
-    const auto detail = unprefixed(read.reason);
-    reason = (coworkerd::reasons::ASSETS_UNAVAILABLE + ": ") + (detail.starts_with("package manifest") ? detail : "package manifest: " + detail);
-    co_return nullptr;
-  }
-  kj::Promise<AssetRead> assetBytes(const CodeAsset& asset, double remainingMs) override {
-    initializePackageCaches();
-    auto read = co_await modules->read(asset.sha256, remainingMs);
-    if (!read.reason.empty()) {
-      ++assetCounters.fetchFailures;
-      co_return AssetRead{{}, (coworkerd::reasons::ASSETS_UNAVAILABLE + ": ") + unprefixed(read.reason)};
-    }
-    co_return AssetRead{std::move(read.bytes), {}};
+    if (version.format == "v1") return cache.ensure(version.contentHash, remainingMs);
+    const auto delay = static_cast<int64_t>(std::clamp(remainingMs, 0.0, 86400000.0) * 1000) * kj::MICROSECONDS;
+    return packageIo.request<std::string>([hash = version.contentHash, deadline = monotonicTimeMs() + remainingMs]
+        (ObjectPackageCache& packages) { return packages.ensureCode(hash, deadline - monotonicTimeMs()); })
+        .exclusiveJoin(timer.afterDelay(delay).then([] {
+      return reasons::detail(reasons::CODE_UNAVAILABLE, "fetch timed out (call deadline)");
+    }));
   }
   kj::Promise<std::string> source(const VersionDefinition& version) override {
-    if (version.format == "v1") co_return co_await cache.source(version.contentHash);
-    initializePackageCaches();
-    auto manifest = co_await packages->source(version.contentHash);
-    std::map<std::string, std::string> bytes;
-    for (const auto& m : readCodePackage(manifest)) {
-      auto content = co_await modules->source(m.sha256);
-      KJ_REQUIRE(content.size() == m.bytes, "module byte count mismatch");
-      bytes.emplace(m.sha256, std::move(content));
-    }
-    co_return packageSource(manifest, bytes);
+    if (version.format == "v1") return cache.source(version.contentHash);
+    return packageIo.request<std::string>([hash = version.contentHash]
+        (ObjectPackageCache& packages) { return packages.source(hash); });
+  }
+  kj::Promise<AssetIndexRead> readAssetIndex(std::string hash, double deadline) override {
+    return packageIo.request<AssetIndexRead>([hash = std::move(hash), deadline]
+        (ObjectPackageCache& packages) { return packages.assets(hash, deadline - monotonicTimeMs()); });
+  }
+  kj::Promise<AssetRead> readAssetBytes(std::string hash, double deadline) override {
+    return packageIo.request<AssetRead>([hash = std::move(hash), deadline]
+        (ObjectPackageCache& packages) { return packages.assetBytes(hash, deadline - monotonicTimeMs()); });
   }
   std::string bundlesJson() const override {
     auto result = cache.json();
     result.pop_back();
-    return result + ",\"modules\":" + cacheStatus(modules) + ",\"packages\":" + cacheStatus(packages) +
-        ",\"packagePrefetchPending\":" + std::to_string(packagePrefetchPending) +
-        ",\"outOfBandDefinitions\":" + std::to_string(outOfBandDefinitions) +
-        ",\"definitionFetchFailures\":" + std::to_string(definitionFetchFailures) +
-        ",\"assets\":{\"indexes\":" + std::to_string(std::count_if(packageCache.begin(), packageCache.end(),
-            [](const auto& entry) { return !entry.second.package->assets->byPath.empty(); })) +
-        ",\"indexedAssets\":" + std::to_string(packageCacheEntries) +
-        ",\"manifestFailures\":" + std::to_string(assetCounters.manifestFailures) +
-        ",\"fetchFailures\":" + std::to_string(assetCounters.fetchFailures) + "}" +
-        ",\"packageManifests\":{\"entries\":" + std::to_string(packageCache.size()) +
-        ",\"limit\":" + std::to_string(PACKAGE_CACHE_LIMIT) + ",\"assetEntries\":" + std::to_string(packageCacheEntries) +
-        ",\"assetLimit\":" + std::to_string(PACKAGE_CACHE_ASSET_LIMIT) + ",\"hits\":" + std::to_string(manifestCounters.hits) +
-        ",\"parses\":" + std::to_string(manifestCounters.parses) + ",\"merged\":" + std::to_string(manifestCounters.merged) +
-        ",\"evictions\":" + std::to_string(manifestCounters.evictions) +
-        ",\"invalidations\":" + std::to_string(manifestCounters.invalidations) + ",\"packages\":" + cachedPackagesJson() + "}}";
+    std::shared_ptr<const std::string> snapshot;
+    {
+      std::lock_guard lock(packageStatus->mutex);
+      snapshot = packageStatus->snapshot;
+    }
+    if (snapshot) result += *snapshot;
+    return result + ",\"outOfBandDefinitions\":" + std::to_string(outOfBandDefinitions) +
+        ",\"definitionFetchFailures\":" + std::to_string(definitionFetchFailures) + "}";
   }
   std::string json(bool full) const override {
     std::ostringstream out;
@@ -232,126 +437,8 @@ private:
   kj::Timer& timer;
   ObjectStore storage;
   BundleCache cache;
-  std::unique_ptr<BundleCache> packages, modules;
-  void initializePackageCaches() {
-    // A v1-only deployment retains its original flat cache directory.
-    if (packages) return;
-    packages = std::make_unique<BundleCache>(storage, BundleCacheConfig{
-        settings.cache.directory / "packages", settings.cache.maxBytes, settings.cache.prefetchConcurrency}, timer, "packages/");
-    modules = std::make_unique<BundleCache>(storage, BundleCacheConfig{
-        settings.cache.directory / "modules", settings.cache.maxBytes, settings.cache.prefetchConcurrency}, timer, "modules/");
-  }
-  std::string cacheStatus(const std::unique_ptr<BundleCache>& value) const {
-    if (value) return value->json();
-    return "{\"backend\":" + quote(storage.config().backend) + ",\"entries\":0,\"bytes\":0,\"maxBytes\":" +
-        std::to_string(settings.cache.maxBytes) +
-        ",\"hits\":0,\"misses\":0,\"fetchStarted\":0,\"fetchSucceeded\":0,\"singleFlightMerged\":0,\"evictions\":0,"
-        "\"prefetchQueueLength\":0,\"prefetchFailures\":0,\"lastError\":\"\",\"failures\":{}}";
-  }
-  // Verified, parsed manifests of every package, by package hash: the code
-  // module list and the asset index (empty without assets). A manifest is read
-  // and parsed once (concurrent first uses share that read); bounded by package
-  // count and by the number of indexed assets, least recently used out; the
-  // packages no Worker serves any more are dropped when a revision is applied
-  // (a call still pinned to one reads and verifies its manifest again).
-  static constexpr size_t PACKAGE_CACHE_LIMIT = 128;
-  static constexpr size_t PACKAGE_CACHE_ASSET_LIMIT = 200000;
-  struct ParsedPackage { CodePackage modules; SharedAssetIndex assets; };
-  using SharedPackage = std::shared_ptr<const ParsedPackage>;
-  struct CachedPackage { SharedPackage package; uint64_t used = 0; };
-  std::map<std::string, CachedPackage> packageCache;
-  uint64_t packageCacheSequence = 0, packageCacheEntries = 0;
-  struct { uint64_t hits = 0, parses = 0, merged = 0, evictions = 0, invalidations = 0; } manifestCounters;
-  struct { uint64_t manifestFailures = 0, fetchFailures = 0; } assetCounters;
-  struct ManifestRead { SharedPackage package; std::string reason; };
-  std::map<std::string, std::unique_ptr<kj::ForkedPromise<ManifestRead>>> manifestFlights;
-  // The package hashes whose parsed manifests are held (at most PACKAGE_CACHE_LIMIT).
-  std::string cachedPackagesJson() const {
-    std::string out = "[";
-    for (const auto& [hash, entry] : packageCache) { if (out.size() > 1) out += ','; out += quote(hash); }
-    return out + ']';
-  }
-  kj::Promise<ManifestRead> packageManifest(std::string packageHash, double remainingMs) {
-    initializePackageCaches();
-    if (auto found = packageCache.find(packageHash); found != packageCache.end()) {
-      found->second.used = ++packageCacheSequence;
-      ++manifestCounters.hits;
-      return ManifestRead{found->second.package, {}};
-    }
-    auto flight = manifestFlights.find(packageHash);
-    if (flight == manifestFlights.end()) {
-      auto read = readManifest(packageHash).then([this, packageHash](ManifestRead result) {
-        manifestFlights.erase(packageHash);
-        return result;
-      }).fork();
-      flight = manifestFlights.emplace(packageHash, std::make_unique<kj::ForkedPromise<ManifestRead>>(kj::mv(read))).first;
-      definitionTasks.add(flight->second->addBranch().ignoreResult());
-    } else {
-      ++manifestCounters.merged;
-    }
-    // Each caller keeps its own deadline; the read itself has the object store's.
-    auto delay = static_cast<int64_t>(std::max(0.0, std::min(remainingMs, 86400000.0)) * 1000);
-    return flight->second->addBranch().exclusiveJoin(timer.afterDelay(delay * kj::MICROSECONDS).then([] {
-      return ManifestRead{nullptr, coworkerd::reasons::detail(coworkerd::reasons::CODE_UNAVAILABLE, "fetch timed out (call deadline)")};
-    }));
-  }
-  kj::Promise<ManifestRead> readManifest(std::string packageHash) {
-    auto reason = co_await packages->ensure(packageHash, settings.objectStore.timeoutMs + 1);
-    if (!reason.empty()) co_return ManifestRead{nullptr, reason};
-    try {
-      auto manifest = co_await packages->source(packageHash);
-      auto contents = readPackage(manifest, limits);
-      KJ_REQUIRE(packageJson(contents) == manifest, "package is not canonical");
-      co_return ManifestRead{rememberPackage(packageHash, std::move(contents)), {}};
-    } catch (const kj::Exception&) {
-      co_return ManifestRead{nullptr, coworkerd::reasons::detail(coworkerd::reasons::CODE_UNAVAILABLE, "package manifest validation failed")};
-    }
-  }
-  void dropUnservedPackages() {
-    for (auto entry = packageCache.begin(); entry != packageCache.end();) {
-      if (servedPackages.contains(entry->first)) { ++entry; continue; }
-      packageCacheEntries -= entry->second.package->assets->byPath.size();
-      entry = packageCache.erase(entry);
-      ++manifestCounters.invalidations;
-    }
-  }
-  AssetLimits limits = AssetLimits::fromEnvironment();
-  static std::string unprefixed(const std::string& reason) {
-    const std::string prefix = (coworkerd::reasons::CODE_UNAVAILABLE + ": ");
-    return reason.starts_with(prefix) ? reason.substr(prefix.size()) : reason;
-  }
-  SharedPackage rememberPackage(const std::string& packageHash, PackageContents contents) {
-    if (auto existing = packageCache.find(packageHash); existing != packageCache.end()) return existing->second.package;
-    ++manifestCounters.parses;
-    auto index = std::make_shared<AssetIndex>();
-    for (auto& asset : contents.assets) index->byPath.emplace(asset.path, std::move(asset));
-    index->bytes = contents.assetBytes;
-    while (!packageCache.empty() && (packageCache.size() >= PACKAGE_CACHE_LIMIT ||
-        packageCacheEntries + index->byPath.size() > PACKAGE_CACHE_ASSET_LIMIT)) {
-      auto oldest = std::min_element(packageCache.begin(), packageCache.end(),
-          [](const auto& a, const auto& b) { return a.second.used < b.second.used; });
-      packageCacheEntries -= oldest->second.package->assets->byPath.size();
-      packageCache.erase(oldest);
-      ++manifestCounters.evictions;
-    }
-    packageCacheEntries += index->byPath.size();
-    auto package = std::make_shared<const ParsedPackage>(ParsedPackage{std::move(contents.modules), std::move(index)});
-    packageCache[packageHash] = {package, ++packageCacheSequence};
-    return package;
-  }
-  uint64_t packagePrefetchPending = 0, packagePrefetchEpoch = 0;
-  kj::Promise<void> prefetchPackages(std::vector<std::shared_ptr<const VersionDefinition>> versions, uint64_t epoch) {
-    for (const auto& version : versions) {
-      uint32_t backoff = 100;
-      while (epoch == packagePrefetchEpoch) {
-        auto reason = co_await ensureCode(*version, settings.objectStore.timeoutMs + 1);
-        if (epoch != packagePrefetchEpoch) co_return;
-        if (reason.empty()) { --packagePrefetchPending; break; }
-        co_await timer.afterDelay(backoff * kj::MILLISECONDS);
-        backoff = std::min<uint32_t>(backoff * 2, 5000);
-      }
-    }
-  }
+  std::shared_ptr<PackageStatus> packageStatus = std::make_shared<PackageStatus>();
+  PackageIo<ObjectPackageCache> packageIo;
   struct DefinitionResult { std::shared_ptr<const VersionDefinition> version; std::string reason; };
   std::map<std::string, std::unique_ptr<kj::ForkedPromise<DefinitionResult>>> definitionFlights;
   uint64_t outOfBandDefinitions = 0, definitionFetchFailures = 0;
@@ -435,7 +522,7 @@ private:
   // Code of the served Workers, kept current from each batch's served changes
   // so that background prefetch never rescans every Worker.
   std::map<std::string, size_t> servedBundles;
-  std::map<std::string, std::pair<size_t, std::shared_ptr<const VersionDefinition>>> servedPackages;
+  std::map<std::string, size_t> servedPackages;
   struct {
     uint64_t count = 0, lastMicros = 0, maxMicros = 0, totalMicros = 0;
     size_t lastKeys = 0, lastWorkers = 0, lastEvaluated = 0, lastRoutes = 0;
@@ -699,10 +786,9 @@ private:
   void serve(const std::shared_ptr<const VersionDefinition>& version, int delta) {
     if (!version) return;
     if (version->format == "v2") {
-      auto& entry = servedPackages[version->contentHash];
-      entry.first += delta;
-      if (delta > 0) entry.second = version;
-      if (entry.first == 0) servedPackages.erase(version->contentHash);
+      auto& count = servedPackages[version->contentHash];
+      count += delta;
+      if (count == 0) servedPackages.erase(version->contentHash);
     } else {
       auto& count = servedBundles[version->contentHash];
       count += delta;
@@ -764,7 +850,6 @@ private:
         if (!full) serve(change.before, -1);
         serve(change.after, 1);
       }
-      if (!stats.served.empty() || full) dropUnservedPackages();
     } catch (const kj::Exception& error) {
       if (lastRejectedRevision != revision) ++rejectedRevisions;
       lastRejectedRevision = revision;
@@ -793,22 +878,22 @@ private:
     // Apply the tenants' records before publishing the combined routing view.
     // A throwing sink leaves the previous complete view. The catalog already
     // advanced, so a same-revision poll may skip and a later revision can publish.
-    std::shared_ptr<const TenantView::HostOwners> owners;
+    TenantView::IngressView ingressTenants;
     if (tenantSink) {
       std::map<std::string, std::optional<TenantRecord>> records;
       for (const auto& [tenant, manifest] : tenants) records.emplace(tenant, manifest.record);
-      owners = tenantSink(records, revision, true);
+      ingressTenants = tenantSink(records, revision, true);
     }
-    publishIngressRouting(current, std::move(owners));
+    publishIngressRouting(current, std::move(ingressTenants));
     // Background prefetch of the served code, as after every applied revision.
     std::vector<std::string> bundles;
     bundles.reserve(servedBundles.size());
     for (const auto& [hash, count] : servedBundles) bundles.push_back(hash);
     cache.prefetch(std::move(bundles));
-    std::vector<std::shared_ptr<const VersionDefinition>> v2;
-    for (const auto& [hash, entry] : servedPackages) v2.push_back(entry.second);
-    packagePrefetchPending = v2.size(); ++packagePrefetchEpoch;
-    if (!v2.empty()) definitionTasks.add(prefetchPackages(std::move(v2), packagePrefetchEpoch));
+    std::set<std::string> v2;
+    for (const auto& [hash, count] : servedPackages) v2.insert(hash);
+    packageIo.update([hashes = std::move(v2), servingChanged = full || !stats.served.empty()]
+        (ObjectPackageCache& packages) mutable { packages.prefetch(std::move(hashes), servingChanged); });
     const auto micros = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
         std::chrono::steady_clock::now() - begin).count());
     ++applies.count; applies.lastMicros = micros; applies.maxMicros = std::max(applies.maxMicros, micros);

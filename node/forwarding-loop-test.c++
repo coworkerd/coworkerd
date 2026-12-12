@@ -591,7 +591,7 @@ void bindingPreparationRpc() {
       Owner(State& state, NativeStartReports& starts, ExecutionBudgetReturns& budgets)
           : state(state), starts(starts), budgets(budgets) {}
       kj::Promise<rpc::EventDispatcher::Client> prepareBinding(
-          std::shared_ptr<const SelectedIngressRequest> selected, IngressAttemptOpener& opener,
+          std::shared_ptr<const SelectedIngressRequest> selected, std::shared_ptr<IngressAttemptOpener> opener,
           FallbackProps) override {
         KJ_REQUIRE(std::this_thread::get_id() == thread && selected->binding == "owned-envelope");
         const auto sequence = ++state.prepared;
@@ -614,7 +614,7 @@ void bindingPreparationRpc() {
           State& state;
           const std::thread::id thread = std::this_thread::get_id();
         };
-        co_await opener.open({std::move(grant), kj::heap<Policy>(state)});
+        co_await opener->open({std::move(grant), kj::heap<Policy>(state)});
         co_return rpc::EventDispatcher::Client(nullptr);
       }
       void observeRpcFailure(const std::string&) override { KJ_FAIL_REQUIRE("unexpected Binding failure"); }

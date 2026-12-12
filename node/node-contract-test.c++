@@ -1,6 +1,7 @@
 #include "control-native-execution.h"
 #include "native-session-idle.h"
 #include "bundle-cache.h"
+#include "asset-layer.h"
 #include "request-counters.h"
 #include "config.h"
 #include "code-package.h"
@@ -48,6 +49,7 @@
 #include <deque>
 #include <exception>
 #include <fstream>
+#include <future>
 #include <iostream>
 #include <kj/async-io.h>
 #include <kj/compat/http.h>
@@ -2583,7 +2585,7 @@ void checkIncrementalIngressReader(DesiredState& deployment, TenantView& tenants
   const auto routeKey = host + "/app";
   deployment.onTenants([&](const auto& records, uint64_t revision, bool known) {
     tenants.update(records, revision, known);
-    return tenants.hostOwners();
+    return tenants.ingressView();
   });
   stage(1, "alpha");
   deployment.start().wait(waitScope);
@@ -2743,7 +2745,7 @@ void storeIngressRoutingPublication(bool incrementalReader) {
     tenants.update(records, rev, known);
     intactThroughSink &= observer.get() == old && observer.revision() == before;
     if (rev == 3) KJ_FAIL_REQUIRE("fixture tenant sink failure after its update");
-    return tenants.hostOwners();
+    return tenants.ingressView();
   });
 
   stage(1, "alpha");
@@ -3618,6 +3620,153 @@ void cacheFaults(bool slow) {
   KJ_REQUIRE(number(cache.json(), "entries") == 1 && number(cache.json(), "fetchSucceeded") == 1);
 }
 
+AssetIndex fixtureAssets(std::initializer_list<const char*> paths) {
+  AssetIndex index;
+  for (const auto* path : paths) index.byPath.emplace(path, CodeAsset{path, {}, "text/html", 0});
+  return index;
+}
+
+void assetRouteTarget() {
+  using Route = AssetRoute;
+  const auto index = fixtureAssets({"/hello world.txt"});
+  VersionDefinition version;
+  auto route = routeAsset(version, index, "/missing", false);
+  KJ_REQUIRE(route.target == Route::Target::ASSETS && route.reason == Route::Reason::NO_CODE);
+  version.mainModule = "index.js";
+  route = routeAsset(version, index, "/dot/../hello%20world.txt", false);
+  KJ_REQUIRE(route.target == Route::Target::ASSETS && route.reason == Route::Reason::INTENT);
+  route = routeAsset(version, index, "/missing", false);
+  KJ_REQUIRE(route.target == Route::Target::WORKER && route.reason == Route::Reason::MISS);
+}
+
+void assetRouteWorkerFirst() {
+  using Route = AssetRoute;
+  const auto index = fixtureAssets({"/api/asset.txt", "/api/public/file.txt"});
+  VersionDefinition version;
+  version.mainModule = "index.js";
+  version.assetsRunWorkerFirst = true;
+  auto route = routeAsset(version, index, "/api/asset.txt", false);
+  KJ_REQUIRE(route.target == Route::Target::WORKER && route.reason == Route::Reason::RUN_WORKER_FIRST);
+  version.assetsRunWorkerFirst = false;
+  version.assetsRunWorkerFirstRules = {"/api/*", "!/api/public/*", "/encoded%20path"};
+  route = routeAsset(version, index, "/api/asset.txt", false);
+  KJ_REQUIRE(route.target == Route::Target::WORKER && route.reason == Route::Reason::RULE);
+  route = routeAsset(version, index, "/api/public/file.txt", false);
+  KJ_REQUIRE(route.target == Route::Target::ASSETS && route.reason == Route::Reason::EXCLUDED);
+  route = routeAsset(version, index, "/encoded%20path", false);
+  KJ_REQUIRE(route.target == Route::Target::WORKER && route.reason == Route::Reason::RULE);
+}
+
+void assetRouteNavigation() {
+  using Route = AssetRoute;
+  const auto index = fixtureAssets({"/index.html"});
+  VersionDefinition version;
+  version.mainModule = "index.js";
+  version.compatibilityDate = "2025-04-01";
+  version.assetsNotFoundHandling = "single-page-application";
+  auto route = routeAsset(version, index, "/missing", false);
+  KJ_REQUIRE(route.target == Route::Target::WORKER && route.reason == Route::Reason::MISS);
+  route = routeAsset(version, index, "/missing", true);
+  KJ_REQUIRE(route.target == Route::Target::ASSETS && route.reason == Route::Reason::NAVIGATION);
+  version.compatibilityFlags = {"assets_navigation_has_no_effect"};
+  KJ_REQUIRE(routeAsset(version, index, "/missing", true).target == Route::Target::WORKER);
+  version.compatibilityDate = "2025-03-31";
+  version.compatibilityFlags = {};
+  KJ_REQUIRE(routeAsset(version, index, "/missing", true).target == Route::Target::WORKER);
+  version.compatibilityFlags = {"assets_navigation_prefers_asset_serving"};
+  KJ_REQUIRE(routeAsset(version, index, "/missing", true).reason == Route::Reason::NAVIGATION);
+  version.assetsRunWorkerFirstRules = {"/api/*"};
+  route = routeAsset(version, index, "/missing", false);
+  KJ_REQUIRE(route.target == Route::Target::ASSETS && route.reason == Route::Reason::INTENT);
+}
+
+void assetResolveHtml() {
+  const auto index = fixtureAssets({"/index.html", "/guide/index.html", "/info.html", "/both", "/both.html"});
+  const auto expect = [&](const std::string& request, const std::string& asset) {
+    const auto intent = resolveAsset(index, request, "none");
+    KJ_REQUIRE(intent.asset == index.find(asset) && intent.asset != nullptr && intent.status == 200 && !intent.fallback,
+        request, asset);
+  };
+  expect("/", "/index.html");
+  expect("/guide", "/guide/index.html");
+  expect("/guide/", "/guide/index.html");
+  expect("/guide/index", "/guide/index.html");
+  expect("/info", "/info.html");
+  expect("/info/", "/info.html");
+  expect("/both", "/both");
+}
+
+void assetResolveNotFound() {
+  const auto index = fixtureAssets({"/index.html", "/404.html", "/guide/404.html"});
+  const auto miss = resolveAsset(index, "/guide/missing", "none");
+  KJ_REQUIRE(miss.asset == nullptr && !miss.fallback);
+  const auto local = resolveAsset(index, "/guide/subdirectory/missing", "404-page");
+  KJ_REQUIRE(local.asset == index.find("/guide/404.html") && local.status == 404 && local.fallback);
+  const auto root = resolveAsset(index, "/other/missing", "404-page");
+  KJ_REQUIRE(root.asset == index.find("/404.html") && root.status == 404 && root.fallback);
+  const auto spa = resolveAsset(index, "/guide/missing", "single-page-application");
+  KJ_REQUIRE(spa.asset == index.find("/index.html") && spa.status == 200 && spa.fallback);
+}
+
+void assetPackageOwner() {
+  TempDir directory;
+  auto io = kj::setupAsyncIo();
+  auto& timer = io.provider->getTimer();
+  auto& network = io.provider->getNetwork();
+  DesiredStateConfig config;
+  config.backend = "objectStore";
+  config.cache.directory = directory / "cache";
+  config.secretsKeyFile = (directory / "secrets.json").string();
+  write(config.secretsKeyFile, SecretsKey::generateJson());
+  std::filesystem::permissions(config.secretsKeyFile, std::filesystem::perms::owner_read |
+      std::filesystem::perms::owner_write, std::filesystem::perm_options::replace);
+  config.objectStore.backend = "directory";
+  config.objectStore.directory = (directory / "store").string();
+  ObjectStore storage(config.objectStore, network, timer);
+  const std::string bytes = "verified asset";
+  const auto hash = deploymentSha256(bytes);
+  const auto manifest = packageJson(CodePackage{}, CodeAssets{{"/asset.txt", hash, "text/plain", bytes.size()}});
+  const auto package = deploymentSha256(manifest);
+  storage.put("packages/" + package, manifest).wait(io.waitScope);
+  storage.put("modules/" + hash, bytes).wait(io.waitScope);
+
+  kj::HttpHeaderTable headers;
+  auto desired = newDesiredState(config, {}, network, timer, headers);
+  AssetStats stats;
+  using Read = std::pair<AssetIndexRead, AssetRead>;
+  std::barrier start(2);
+  std::array<std::future<Read>, 2> results;
+  std::array<std::jthread, 2> readers;
+  for (size_t i = 0; i < readers.size(); ++i) {
+    std::promise<Read> completion;
+    results[i] = completion.get_future();
+    readers[i] = std::jthread([&, result = std::move(completion)]() mutable {
+      start.arrive_and_wait();
+      try {
+        auto caller = kj::setupAsyncIo();
+        const auto deadline = monotonicTimeMs() + 5000;
+        auto index = desired->readAssetIndex(package, deadline).wait(caller.waitScope);
+        auto body = desired->readAssetBytes(hash, deadline).wait(caller.waitScope);
+        auto& counters = stats.counters("default/assets", AssetStats::Source::INGRESS);
+        ++counters.requests;
+        counters.bytes += body.bytes.size();
+        result.set_value({std::move(index), std::move(body)});
+      } catch (...) {
+        result.set_exception(std::current_exception());
+      }
+    });
+  }
+  const auto first = results[0].get();
+  const auto second = results[1].get();
+  KJ_REQUIRE(first.first.index != nullptr && first.first.index == second.first.index,
+      "the node publishes one immutable asset index to concurrent readers");
+  KJ_REQUIRE(first.first.index->find("/asset.txt") && first.second.bytes == bytes && second.second.bytes == bytes);
+  auto& counters = stats.counters("default/assets", AssetStats::Source::INGRESS);
+  KJ_REQUIRE(counters.requests == 2 && counters.bytes == 2 * bytes.size());
+  const auto missing = desired->readAssetIndex(std::string(64, 'f'), monotonicTimeMs() + 5000).wait(io.waitScope);
+  KJ_REQUIRE(!missing.index && missing.reason.starts_with(reasons::ASSETS_UNAVAILABLE));
+}
+
 void cacheSingleFlight() {
   using Mode = BundleStoreFault::Mode;
   for (const auto failure : {false, true}) {
@@ -4263,6 +4412,12 @@ int main(int argc, char* argv[]) {
   else if (name == "cpu-saturation") nodeCpuUse();
   else if (name == "cpu-culprit-current-behavior") cpuCulpritCurrentBehavior();
   else if (name == "memory-culprit") memoryCulprit();
+  else if (name == "asset-route-target") assetRouteTarget();
+  else if (name == "asset-route-worker-first") assetRouteWorkerFirst();
+  else if (name == "asset-route-navigation") assetRouteNavigation();
+  else if (name == "asset-resolve-html") assetResolveHtml();
+  else if (name == "asset-resolve-not-found") assetResolveNotFound();
+  else if (name == "asset-package-owner") assetPackageOwner();
   else if (name == "package") package();
   else if (name == "module-types") moduleTypes();
   else if (name == "cache") cache();

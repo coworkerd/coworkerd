@@ -10,6 +10,7 @@
 #include <optional>
 #include <string>
 
+#include "asset-reader.h"
 #include "config.h"
 #include "deployment.h"
 #include "ingress-routing.h"
@@ -19,7 +20,7 @@
 // manifests on the object store (desired-state-store.c++).
 namespace coworkerd {
 
-class DesiredState {
+class DesiredState: public AssetReader {
 public:
   virtual ~DesiredState() noexcept(false) = default;
   virtual kj::Promise<void> start() = 0;
@@ -43,11 +44,6 @@ public:
   virtual kj::Promise<std::string> ensureCode(const VersionDefinition& version, double remainingMs) = 0;
   virtual kj::Promise<std::string> source(const VersionDefinition& version) = 0;
   virtual std::string bundlesJson() const = 0;
-  // The asset index of a version's package, fetched on first use. Null with a
-  // reason when the package manifest cannot be obtained or verified.
-  virtual kj::Promise<SharedAssetIndex> assets(const VersionDefinition& version, double remainingMs, std::string& reason) = 0;
-  // The verified bytes of one asset, fetched by hash on first use.
-  virtual kj::Promise<AssetRead> assetBytes(const CodeAsset& asset, double remainingMs) = 0;
   // Full status (`full`) or the deployment summary without per-Worker maps.
   virtual std::string json(bool full = true) const = 0;
   virtual bool watchConnected() const { return true; }
@@ -60,14 +56,14 @@ public:
   virtual kj::Promise<void> refresh() { return kj::READY_NOW; }
   // The tenants the desired state names, each with its record (none: a tenant only the operations tool writes), at
   // every applied revision; `records` false when this backend has no records (the file backend never calls).
-  using TenantSink = std::function<std::shared_ptr<const TenantView::HostOwners>(
+  using TenantSink = std::function<TenantView::IngressView(
       const std::map<std::string, std::optional<TenantRecord>>&, uint64_t revision, bool records)>;
   virtual void onTenants(TenantSink) {}
 
 protected:
   void publishIngressRouting(const DeploymentState& deployment,
-      std::shared_ptr<const TenantView::HostOwners> owners = {}) {
-    routing.publish(IngressRoutingView(deployment.routingView(), std::move(owners)));
+      TenantView::IngressView tenants = {}) {
+    routing.publish(IngressRoutingView(deployment.routingView(), std::move(tenants)));
   }
 
 private:

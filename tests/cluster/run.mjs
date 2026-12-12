@@ -49,6 +49,7 @@ import { acceptingBinding, acceptingDurableBinding, acceptingBindingUpgrade, acc
 import { startedLimitOutcome } from './started-limit-outcome.mjs';
 import { acceptingNativeHttp } from './accepting-native-http.mjs';
 import { acceptingNativeExit } from './accepting-native-exit.mjs';
+import { acceptingAssets } from './accepting-assets.mjs';
 import { acceptingControlStall } from './accepting-control-stall.mjs';
 import { configureLocalHttpRelay, forwardingLoopHttpDrain, localHttpRelay } from './local-http-relay.mjs';
 import { forwardedChildWaitUntil, forwardingLoopWebSocket } from './forwarding-loop.mjs';
@@ -263,6 +264,13 @@ function defaultSuites() {
     { selected: [['accepting-durable-peer-ack', durableGatedCases['durable-peer-ack'].test]], options: {
       holdPeerAcks: true,
       nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: '2' }),
+    } },
+    { selected: [['accepting-assets', acceptingAssets]], options: {
+      singleNode: true, platformFixture: () => [], nodeComposeResources: { cpus: 2 },
+      configureNode: () => ({ ingressPlacement: false, placement: { subcalls: 'local' },
+        processPool: { count: 1 }, durableObjects: { processes: 0 } }),
+      nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: '2',
+        COWORKERD_TEST_CONTROL_GATE: '/tmp/control-gate' }),
     } },
     ...[0, 1, 2, 4].map(loops => ({
       selected: [[`accepting-control-stall-${loops}`, cluster => acceptingControlStall(cluster, loops)]],
