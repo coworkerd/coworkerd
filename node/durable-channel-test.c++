@@ -4198,7 +4198,8 @@ struct DurableLogChannelTest {
     const std::string ns(64, '1'), id(64, '2');
     const DurableLog::ObjectIdentity identity{ns, id, "tenant", 1, 1, 0};
     const auto name = durableHostName(ns, id, 1);
-    // The log's, like everything below that is done `there`.
+    // The log's, like everything below that is done `there`. What the test thread needs of it is a copy.
+    std::string storageId;
     auto& object = onLog(port, [&](DurableLog& log) -> DurableLog::Object& {
       auto& object = log.objects[name];
       log.locate(object, ns, id, 1);
@@ -4206,6 +4207,7 @@ struct DurableLogChannelTest {
       object.objectName = name;
       object.state = DurableLog::ObjectState::LOCAL;
       object.shardEpoch = 1;
+      storageId = object.storageId;
       return object;
     });
     const auto there = [&](auto func) { return onLog(port, std::move(func)); };
@@ -4241,7 +4243,7 @@ struct DurableLogChannelTest {
       integer(body, ++opens, 8);
       text(body, name + "/0");
       text(body, name);
-      text(body, object.storageId);
+      text(body, storageId);
       integer(body, 0, 4); // root facet
       integer(body, 0, 4); // parent
       text(body, "");
