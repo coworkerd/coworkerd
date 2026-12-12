@@ -847,7 +847,7 @@ void bindingForwardMemoryRefusal() {
   public:
     explicit Owner(std::function<ExecutionGrant()> produce): produce(std::move(produce)) {}
     kj::Promise<rpc::EventDispatcher::Client> prepareBinding(
-        std::shared_ptr<const SelectedIngressRequest>, IngressAttemptOpener& opener, FallbackProps) override {
+        std::shared_ptr<const SelectedIngressRequest>, std::shared_ptr<IngressAttemptOpener> opener, FallbackProps) override {
       class Policy final: public IngressExecutionPolicy {
       public:
         kj::Promise<void> watchExit() override { return kj::NEVER_DONE; }
@@ -858,7 +858,7 @@ void bindingForwardMemoryRefusal() {
         void lateFailure(IngressExecutionFailure, uint64_t) override { KJ_FAIL_REQUIRE("unexpected late failure"); }
       };
       ++prepared;
-      co_await opener.open({produce(), kj::heap<Policy>()});
+      co_await opener->open({produce(), kj::heap<Policy>()});
       co_return rpc::EventDispatcher::Client(nullptr);
     }
     void observeRpcFailure(const std::string&) override { KJ_FAIL_REQUIRE("unexpected RPC failure"); }

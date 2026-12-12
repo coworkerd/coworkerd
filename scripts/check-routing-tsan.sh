@@ -76,7 +76,7 @@ cmake -S "$root" -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo \
   -DCMAKE_EXE_LINKER_FLAGS=-fsanitize=thread -DCOWORKERD_TEST_WORKERD=
 cmake --build "$build" --target coworkerd-node-contract-test coworkerd-forwarding-loop-test coworkerd-loop-mailbox-test \
   coworkerd-durable-channel-test coworkerd-peer-sessions-test
-ctest --test-dir "$build" --no-tests=error --output-on-failure -R '^node-(ingress-routing-|forwarding-loop-|peer-sessions-(binding-peer-attempt-races|peer-object-dispatch-races)$)'
+ctest --test-dir "$build" --no-tests=error --output-on-failure -R '^node-(ingress-routing-|forwarding-loop-|asset-package-|peer-sessions-(binding-peer-attempt-races|peer-object-dispatch-races)$)'
 ctest --test-dir "$build" --no-tests=error --output-on-failure --repeat until-fail:20 \
   -R '^durable-(peer-journal(-controls|-worker|-credit|-epoch)?|persistent-peer-append(-queue-limit)?|protected-peer-controls)$'
 # The durable log on its thread, with the control loop's end of it.

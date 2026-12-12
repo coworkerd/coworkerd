@@ -1,6 +1,7 @@
 #include "control-native-execution.h"
 #include "native-session-idle.h"
 #include "bundle-cache.h"
+#include "asset-layer.h"
 #include "request-counters.h"
 #include "config.h"
 #include "code-package.h"
@@ -16,7 +17,9 @@
 #include "membership.h"
 #include <type_traits>
 #include "ingress-routing.h"
+#include "selected-ingress.h"
 #include "desired-state.h"
+#include "package-io.h"
 #include "durable-root-guard.h"
 #include "tenant-manifest.h"
 #include "peer-liveness.h"
@@ -48,6 +51,7 @@
 #include <deque>
 #include <exception>
 #include <fstream>
+#include <future>
 #include <iostream>
 #include <kj/async-io.h>
 #include <kj/compat/http.h>
@@ -2583,7 +2587,7 @@ void checkIncrementalIngressReader(DesiredState& deployment, TenantView& tenants
   const auto routeKey = host + "/app";
   deployment.onTenants([&](const auto& records, uint64_t revision, bool known) {
     tenants.update(records, revision, known);
-    return tenants.hostOwners();
+    return tenants.ingressView();
   });
   stage(1, "alpha");
   deployment.start().wait(waitScope);
@@ -2710,6 +2714,11 @@ void storeIngressRoutingPublication(bool incrementalReader) {
       manifest.revision = manifest.generation = rev;
       auto& record = manifest.record.emplace();
       record.name = tenant;
+      if (rev == 3 && tenant == "beta" && !incrementalReader) {
+        index.tenants[tenant] = indexEntryOf(manifest);
+        put(revisionKey(tenantManifestPrefix(tenant), rev), tenantManifestJson(manifest));
+        continue;
+      }
       auto& worker = manifest.workers["fixture"];
       worker.active = ManifestPointer{"v1", definition};
       worker.versions.emplace("v1", ManifestVersion{definition, 1});
@@ -2739,11 +2748,11 @@ void storeIngressRoutingPublication(bool incrementalReader) {
     ++sinkCalls;
     const auto* old = observer.get();
     const auto before = observer.revision();
-    intactThroughSink &= before == (rev == 4 ? 2 : rev - 1);
+    intactThroughSink &= before == rev - 1;
     tenants.update(records, rev, known);
     intactThroughSink &= observer.get() == old && observer.revision() == before;
     if (rev == 3) KJ_FAIL_REQUIRE("fixture tenant sink failure after its update");
-    return tenants.hostOwners();
+    return tenants.ingressView();
   });
 
   stage(1, "alpha");
@@ -2766,16 +2775,21 @@ void storeIngressRoutingPublication(bool incrementalReader) {
   stage(3, "alpha");
   deployment->refresh().wait(io.waitScope);
   KJ_REQUIRE(deployment->state().revision() == 3 && tenants.hostOwners()->at(host) == "alpha");
-  KJ_REQUIRE(observer.get() == second && observer.revision() == 2 && sinkCalls == 3);
-  KJ_REQUIRE(second->select(host, "/app").workerId == "beta/fixture" &&
-      second->select(host, "/probe").kind == Kind::NOT_FOUND);
+  KJ_REQUIRE(deployment->state().worker("beta/fixture") == nullptr);
+  // Keep the old beta ownership, but no longer route to beta's deleted Worker.
+  // Alpha's replacement routes are live on hosts that alpha may still serve.
+  const auto* fallback = observer.get();
+  KJ_REQUIRE(fallback && observer.revision() == 3 && sinkCalls == 3);
+  KJ_REQUIRE(fallback->select(host, "/app").kind == Kind::NOT_FOUND &&
+      fallback->select(host, "/probe").kind == Kind::NOT_FOUND &&
+      fallback->select("unowned.example", "/probe").workerId == "alpha/fixture");
   deployment->refresh().wait(io.waitScope);
-  KJ_REQUIRE(observer.get() == second && sinkCalls == 3, "the same catalog revision is skipped");
+  KJ_REQUIRE(observer.get() == fallback && sinkCalls == 3, "the same catalog revision is skipped");
 
   stage(4, "alpha");
   deployment->refresh().wait(io.waitScope);
   const auto* recovered = observer.get();
-  KJ_REQUIRE(recovered && observer.revision() == 3 && sinkCalls == 4 && intactThroughSink);
+  KJ_REQUIRE(recovered && observer.revision() == 4 && sinkCalls == 4 && intactThroughSink);
   KJ_REQUIRE(recovered->select(host, "/app").workerId == "alpha/fixture" &&
       recovered->select(host, "/probe").kind == Kind::SELECTED);
 }
@@ -3618,6 +3632,244 @@ void cacheFaults(bool slow) {
   KJ_REQUIRE(number(cache.json(), "entries") == 1 && number(cache.json(), "fetchSucceeded") == 1);
 }
 
+AssetIndex fixtureAssets(std::initializer_list<const char*> paths) {
+  AssetIndex index;
+  for (const auto* path : paths) index.byPath.emplace(path, CodeAsset{path, {}, "text/html", 0});
+  return index;
+}
+
+void assetRouteTarget() {
+  using Route = AssetRoute;
+  const auto index = fixtureAssets({"/hello world.txt"});
+  VersionDefinition version;
+  auto route = routeAsset(version, index, "/missing", false);
+  KJ_REQUIRE(route.target == Route::Target::ASSETS && route.reason == Route::Reason::NO_CODE);
+  version.mainModule = "index.js";
+  route = routeAsset(version, index, "/dot/../hello%20world.txt", false);
+  KJ_REQUIRE(route.target == Route::Target::ASSETS && route.reason == Route::Reason::INTENT);
+  route = routeAsset(version, index, "/missing", false);
+  KJ_REQUIRE(route.target == Route::Target::WORKER && route.reason == Route::Reason::MISS);
+}
+
+void assetRouteWorkerFirst() {
+  using Route = AssetRoute;
+  const auto index = fixtureAssets({"/api/asset.txt", "/api/public/file.txt"});
+  VersionDefinition version;
+  version.mainModule = "index.js";
+  version.assetsRunWorkerFirst = true;
+  auto route = routeAsset(version, index, "/api/asset.txt", false);
+  KJ_REQUIRE(route.target == Route::Target::WORKER && route.reason == Route::Reason::RUN_WORKER_FIRST);
+  version.assetsRunWorkerFirst = false;
+  version.assetsRunWorkerFirstRules = {"/api/*", "!/api/public/*", "/encoded%20path"};
+  route = routeAsset(version, index, "/api/asset.txt", false);
+  KJ_REQUIRE(route.target == Route::Target::WORKER && route.reason == Route::Reason::RULE);
+  route = routeAsset(version, index, "/api/public/file.txt", false);
+  KJ_REQUIRE(route.target == Route::Target::ASSETS && route.reason == Route::Reason::EXCLUDED);
+  route = routeAsset(version, index, "/encoded%20path", false);
+  KJ_REQUIRE(route.target == Route::Target::WORKER && route.reason == Route::Reason::RULE);
+}
+
+void assetRouteNavigation() {
+  using Route = AssetRoute;
+  const auto index = fixtureAssets({"/index.html"});
+  VersionDefinition version;
+  version.mainModule = "index.js";
+  version.compatibilityDate = "2025-04-01";
+  version.assetsNotFoundHandling = "single-page-application";
+  auto route = routeAsset(version, index, "/missing", false);
+  KJ_REQUIRE(route.target == Route::Target::WORKER && route.reason == Route::Reason::MISS);
+  route = routeAsset(version, index, "/missing", true);
+  KJ_REQUIRE(route.target == Route::Target::ASSETS && route.reason == Route::Reason::NAVIGATION);
+  version.compatibilityFlags = {"assets_navigation_has_no_effect"};
+  KJ_REQUIRE(routeAsset(version, index, "/missing", true).target == Route::Target::WORKER);
+  version.compatibilityDate = "2025-03-31";
+  version.compatibilityFlags = {};
+  KJ_REQUIRE(routeAsset(version, index, "/missing", true).target == Route::Target::WORKER);
+  version.compatibilityFlags = {"assets_navigation_prefers_asset_serving"};
+  KJ_REQUIRE(routeAsset(version, index, "/missing", true).reason == Route::Reason::NAVIGATION);
+  version.assetsRunWorkerFirstRules = {"/api/*"};
+  route = routeAsset(version, index, "/missing", false);
+  KJ_REQUIRE(route.target == Route::Target::ASSETS && route.reason == Route::Reason::INTENT);
+}
+
+void assetResolveHtml() {
+  const auto index = fixtureAssets({"/index.html", "/guide/index.html", "/info.html", "/both", "/both.html"});
+  const auto expect = [&](const std::string& request, const std::string& asset) {
+    const auto intent = resolveAsset(index, request, "none");
+    KJ_REQUIRE(intent.asset == index.find(asset) && intent.asset != nullptr && intent.status == 200 && !intent.fallback,
+        request.c_str(), asset.c_str());
+  };
+  expect("/", "/index.html");
+  expect("/guide", "/guide/index.html");
+  expect("/guide/", "/guide/index.html");
+  expect("/guide/index", "/guide/index.html");
+  expect("/info", "/info.html");
+  expect("/info/", "/info.html");
+  expect("/both", "/both");
+}
+
+void assetResolveNotFound() {
+  const auto index = fixtureAssets({"/index.html", "/404.html", "/guide/404.html"});
+  const auto miss = resolveAsset(index, "/guide/missing", "none");
+  KJ_REQUIRE(miss.asset == nullptr && !miss.fallback);
+  const auto local = resolveAsset(index, "/guide/subdirectory/missing", "404-page");
+  KJ_REQUIRE(local.asset == index.find("/guide/404.html") && local.status == 404 && local.fallback);
+  const auto root = resolveAsset(index, "/other/missing", "404-page");
+  KJ_REQUIRE(root.asset == index.find("/404.html") && root.status == 404 && root.fallback);
+  const auto spa = resolveAsset(index, "/guide/missing", "single-page-application");
+  KJ_REQUIRE(spa.asset == index.find("/index.html") && spa.status == 200 && spa.fallback);
+}
+
+void assetPackageOwner(bool invalidStartup = false) {
+  TempDir directory;
+  auto io = kj::setupAsyncIo();
+  auto& timer = io.provider->getTimer();
+  auto& network = io.provider->getNetwork();
+  DesiredStateConfig config;
+  config.backend = "objectStore";
+  config.cache.directory = directory / "cache";
+  config.secretsKeyFile = (directory / "secrets.json").string();
+  write(config.secretsKeyFile, SecretsKey::generateJson());
+  std::filesystem::permissions(config.secretsKeyFile, std::filesystem::perms::owner_read |
+      std::filesystem::perms::owner_write, std::filesystem::perm_options::replace);
+  config.objectStore.backend = "directory";
+  config.objectStore.directory = (directory / "store").string();
+  ObjectStore storage(config.objectStore, network, timer);
+  const std::string bytes = "verified asset";
+  const auto hash = deploymentSha256(bytes);
+  const auto manifest = packageJson(CodePackage{}, CodeAssets{{"/asset.txt", hash, "text/plain", bytes.size()}});
+  const auto package = deploymentSha256(manifest);
+  storage.put("packages/" + package, manifest).wait(io.waitScope);
+  storage.put("modules/" + hash, bytes).wait(io.waitScope);
+
+  kj::HttpHeaderTable headers;
+  if (invalidStartup) {
+    constexpr auto setting = "COWORKERD_ASSET_MAX_FILE_BYTES";
+    const auto* current = getenv(setting);
+    const auto saved = current == nullptr ? std::nullopt : std::optional<std::string>(current);
+    KJ_REQUIRE(setenv(setting, "invalid", 1) == 0);
+    KJ_DEFER(if (saved) setenv(setting, saved->c_str(), 1); else unsetenv(setting));
+    auto failure = kj::runCatchingExceptions([&] { newDesiredState(config, {}, network, timer, headers); });
+    KJ_IF_SOME(error, failure) {
+      KJ_REQUIRE(error.getDescription().contains(setting), error);
+      return;
+    }
+    KJ_FAIL_REQUIRE("invalid package limits must abort startup");
+  }
+  auto desired = newDesiredState(config, {}, network, timer, headers);
+  const auto initial = desired->bundlesJson();
+  KJ_REQUIRE(initial.contains("\"packageClient\":") && initial.contains("\"packageManifests\":"),
+      "package owner status must be available immediately after construction");
+  AssetStats stats;
+  BindingAssetHandoff handoff;
+  VersionDefinition version;
+  version.versionId = "v1";
+  version.contentHash = package;
+  const auto deadline = monotonicTimeMs() + 5000;
+  using Read = std::pair<AssetIndexRead, AssetRead>;
+  std::barrier start(3);
+  std::array<std::future<Read>, 2> results;
+  std::array<std::jthread, 2> readers;
+  for (size_t i = 0; i < readers.size(); ++i) {
+    std::promise<Read> completion;
+    results[i] = completion.get_future();
+    readers[i] = std::jthread([&, i, result = std::move(completion)]() mutable {
+      start.arrive_and_wait();
+      try {
+        auto caller = kj::setupAsyncIo();
+        auto selectedHash = package;
+        if (i == 0) {
+          // This caller uses the selection published by another thread. The
+          // pinned definition remains owned after the handoff is consumed.
+          std::optional<BindingAssetSelection> selected;
+          while (!(selected = handoff.take())) {
+            KJ_REQUIRE(monotonicTimeMs() < deadline, "asset Binding selection was not handed off");
+            caller.provider->getTimer().afterDelay(1 * kj::MILLISECONDS).wait(caller.waitScope);
+          }
+          KJ_REQUIRE(selected->assetsOnly && selected->deadline == deadline && selected->version->versionId == "v1");
+          selectedHash = selected->version->contentHash;
+        }
+        auto index = desired->readAssetIndex(std::move(selectedHash), deadline).wait(caller.waitScope);
+        auto body = desired->readAssetBytes(hash, deadline).wait(caller.waitScope);
+        auto& counters = stats.counters("default/assets", AssetStats::Source::INGRESS);
+        ++counters.requests;
+        counters.bytes += body.bytes.size();
+        result.set_value({std::move(index), std::move(body)});
+      } catch (...) {
+        result.set_exception(std::current_exception());
+      }
+    });
+  }
+  start.arrive_and_wait();
+  handoff.publish({std::make_shared<const VersionDefinition>(std::move(version)), deadline, true});
+  const auto first = results[0].get();
+  const auto second = results[1].get();
+  KJ_REQUIRE(!handoff.take(), "the asset Binding selection is consumed once");
+  KJ_REQUIRE(desired->bundlesJson().contains("\"packageManifests\":"), "CONTROL can read the package owner's status");
+  KJ_REQUIRE(first.first.index != nullptr && first.first.index == second.first.index,
+      "the node publishes one immutable asset index to concurrent readers");
+  KJ_REQUIRE(first.first.index->find("/asset.txt") && first.second.bytes == bytes && second.second.bytes == bytes);
+  auto& counters = stats.counters("default/assets", AssetStats::Source::INGRESS);
+  KJ_REQUIRE(counters.requests == 2 && counters.bytes == 2 * bytes.size());
+  const auto missing = desired->readAssetIndex(std::string(64, 'f'), monotonicTimeMs() + 5000).wait(io.waitScope);
+  KJ_REQUIRE(!missing.index && missing.reason.starts_with(reasons::ASSETS_UNAVAILABLE));
+}
+
+void assetPackageOwnerExit() {
+  auto io = kj::setupAsyncIo();
+  PackageIo<int> owner([](kj::AsyncIoProvider&) { return 0; });
+  auto watch = owner.watch();
+  owner.update([](int&) { KJ_FAIL_REQUIRE("fixture unexpected owner failure"); });
+  auto failure = kj::runCatchingExceptions([&] {
+    io.provider->getTimer().timeoutAfter(2 * kj::SECONDS, kj::mv(watch)).wait(io.waitScope);
+  });
+  KJ_IF_SOME(error, failure) {
+    KJ_REQUIRE(error.getDescription().contains("fixture unexpected owner failure"), error);
+    return;
+  }
+  KJ_FAIL_REQUIRE("an unexpected package owner failure must fail the node's watch");
+}
+
+void assetPackageCapacity() {
+  auto io = kj::setupAsyncIo();
+  std::latch release(1);
+  PackageIo<int> owner([](kj::AsyncIoProvider&) { return 0; });
+  auto& timer = io.provider->getTimer();
+  auto code = [] { return reasons::detail(reasons::CODE_UNAVAILABLE, decltype(owner)::CAPACITY_REASON); };
+  auto asset = [] {
+    return AssetRead{{}, reasons::detail(reasons::ASSETS_UNAVAILABLE, decltype(owner)::CAPACITY_REASON)};
+  };
+  auto active = owner.request<std::string>([](int&) { return kj::Promise<std::string>(kj::NEVER_DONE); }, code);
+  auto blocked = kj::newPromiseAndCrossThreadFulfiller<void>();
+  owner.update([&release, ready = kj::mv(blocked.fulfiller)](int&) {
+    ready->fulfill();
+    release.wait();
+  });
+  bool released = false;
+  KJ_DEFER(if (!released) release.count_down());
+  timer.timeoutAfter(2 * kj::SECONDS, kj::mv(blocked.promise)).wait(io.waitScope);
+  active = kj::NEVER_DONE;  // Owner already started it.
+  for (size_t i = 1; i < 64; ++i) {
+    auto queued = owner.request<std::string>([](int&) { return std::string(); }, code);
+    KJ_REQUIRE(!queued.poll(io.waitScope), "a slot below the bound must be accepted", i);
+    // Dropping the caller does not yet remove the entry from the stalled owner.
+  }
+  auto refusedAsset = owner.request<AssetRead>([](int&) { return AssetRead{}; }, asset);
+  auto refusedCode = owner.request<std::string>([](int&) { return std::string(); }, code);
+  KJ_REQUIRE(refusedAsset.poll(io.waitScope) && refusedCode.poll(io.waitScope),
+      "the 65th pending request must be refused without waiting for the owner");
+  KJ_REQUIRE(refusedAsset.wait(io.waitScope).reason == asset().reason && refusedCode.wait(io.waitScope) == code());
+
+  auto flushed = kj::newPromiseAndCrossThreadFulfiller<void>();
+  owner.update([done = kj::mv(flushed.fulfiller)](int&) { done->fulfill(); });
+  released = true;
+  release.count_down();
+  timer.timeoutAfter(2 * kj::SECONDS, kj::mv(flushed.promise)).wait(io.waitScope);
+  auto recovered = owner.request<std::string>([](int&) { return std::string("recovered"); }, code);
+  KJ_REQUIRE(timer.timeoutAfter(2 * kj::SECONDS, kj::mv(recovered)).wait(io.waitScope) == "recovered",
+      "discarding canceled mailbox entries returns their slots");
+}
+
 void cacheSingleFlight() {
   using Mode = BundleStoreFault::Mode;
   for (const auto failure : {false, true}) {
@@ -4263,6 +4515,15 @@ int main(int argc, char* argv[]) {
   else if (name == "cpu-saturation") nodeCpuUse();
   else if (name == "cpu-culprit-current-behavior") cpuCulpritCurrentBehavior();
   else if (name == "memory-culprit") memoryCulprit();
+  else if (name == "asset-route-target") assetRouteTarget();
+  else if (name == "asset-route-worker-first") assetRouteWorkerFirst();
+  else if (name == "asset-route-navigation") assetRouteNavigation();
+  else if (name == "asset-resolve-html") assetResolveHtml();
+  else if (name == "asset-resolve-not-found") assetResolveNotFound();
+  else if (name == "asset-package-owner") assetPackageOwner();
+  else if (name == "asset-package-startup") assetPackageOwner(true);
+  else if (name == "asset-package-owner-exit") assetPackageOwnerExit();
+  else if (name == "asset-package-capacity") assetPackageCapacity();
   else if (name == "package") package();
   else if (name == "module-types") moduleTypes();
   else if (name == "cache") cache();

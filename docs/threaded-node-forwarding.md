@@ -456,6 +456,25 @@ fixture starts an upgrade inside an ordinary HTTP parent so the new handoff is e
 The kernel and product changes do not enable the forwarding-loop default or satisfy the
 remaining whole-node performance gates by themselves.
 
+### Static assets
+
+The accepting loop routes and writes public ingress, Service Binding and
+`ASSETS` responses using the pinned Worker version. One package I/O owner
+maintains the verified manifest cache and shares its immutable indexes across
+loops. That owner also runs package/code prefetch, module reads and cache disk
+I/O, so an asset wait or disk read does not hold up an accepting loop.
+The owner admits at most 64 queued or active requests across asset and code
+reads. This is four slots per loop at the maximum of 16 and bounds the
+work retained during an owner stall, including entries whose callers have
+gone away. Further requests receive `ASSET_UNAVAILABLE` or `CODE_UNAVAILABLE`.
+Owner initialization must succeed before the node serves. A failed owner
+ends the node just as a failed forwarding loop does. The state endpoint
+exposes the package owner's object-store client counters at
+`bundles.packageClient` from startup. `deployment.poll.client` reports the
+CONTROL client's counters. A local ingress asset response counts toward
+drain until it completes, is canceled or reaches the ingress drain deadline.
+On a Worker fallback, the loop reacquires a CONTROL wait before forwarding.
+
 ### Remaining steps after the HTTP PR
 
 The [maintainer's updated order](https://github.com/coworkerd/coworkerd/issues/95#issuecomment-7611704888)

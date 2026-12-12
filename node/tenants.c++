@@ -60,6 +60,15 @@ void TenantView::update(const std::map<std::string, std::optional<TenantRecord>>
   }
   if (*owners != hosts) owners = std::make_shared<const HostOwners>(std::move(hosts));
   sharedHostnames = shared;
+  if (records) {
+    std::set<std::string> served;
+    if (!tenants.contains(DEFAULT_TENANT)) served.insert(DEFAULT_TENANT);
+    for (const auto& [name, record] : tenants)
+      if (record.status != "deleting") served.insert(name);
+    if (!available || *available != served) available = std::make_shared<const std::set<std::string>>(std::move(served));
+  } else {
+    available.reset();
+  }
   StorageQuotas bytes;
   for (const auto& [name, record] : tenants) bytes.emplace(name, record.quotas.durableObjectBytes);
   if (*storage != bytes) storage = std::make_shared<const StorageQuotas>(std::move(bytes));

@@ -1,6 +1,7 @@
 #include "reasons.h"
 #include "desired-state.h"
 #include "code-package.h"
+#include "package-io.h"
 
 #include <capnp/compat/json.h>
 #include <capnp/message.h>
@@ -19,16 +20,50 @@ std::string quote(const std::string& value) {
   return capnp::JsonCodec().encodeRaw(json).cStr();
 }
 
+// A file reload registers immutable package contents before publishing its
+// routing view. Old pinned versions keep their content across reloads.
+struct FilePackages {
+  std::map<std::string, std::string> objects;
+  std::map<std::string, SharedAssetIndex> indexes;
+
+  AssetIndexRead index(const std::string& hash) {
+    if (auto cached = indexes.find(hash); cached != indexes.end()) return {cached->second, {}};
+    auto manifest = objects.find("packages/" + hash);
+    if (manifest != objects.end()) {
+      try {
+        auto contents = readPackage(manifest->second);
+        auto index = std::make_shared<AssetIndex>();
+        for (auto& asset : contents.assets) index->byPath.emplace(asset.path, std::move(asset));
+        index->bytes = contents.assetBytes;
+        indexes.emplace(hash, index);
+        return {std::move(index), {}};
+      } catch (const kj::Exception&) {
+        return {nullptr, reasons::detail(reasons::ASSETS_UNAVAILABLE, "package manifest validation failed")};
+      }
+    }
+    return {nullptr, reasons::detail(reasons::ASSETS_UNAVAILABLE, "package manifest missing")};
+  }
+
+  AssetRead read(const std::string& hash) const {
+    auto found = objects.find("modules/" + hash);
+    if (found == objects.end() || deploymentSha256(found->second) != hash)
+      return {{}, reasons::detail(reasons::ASSETS_UNAVAILABLE, "missing or hash mismatch")};
+    return {found->second, {}};
+  }
+};
+
 class FileDesiredState final: public DesiredState {
 public:
   FileDesiredState(DesiredStateConfig config, std::filesystem::path manifest,
       bool disposableDurableNamespaces)
       : settings(std::move(config)), manifest(std::move(manifest)),
-        disposableDurableNamespaces(disposableDurableNamespaces) {
+        disposableDurableNamespaces(disposableDurableNamespaces),
+        packageIo([](kj::AsyncIoProvider&) { return FilePackages{}; }) {
     if (settings.codeDirectory.empty()) settings.codeDirectory = this->manifest.parent_path();
   }
   kj::Promise<void> start() override { reload(); return kj::READY_NOW; }
   kj::Promise<void> run() override { return kj::NEVER_DONE; }
+  kj::Promise<void> watchPackageOwner() override { return packageIo.watch(); }
   void reload() override {
     auto input = readDeploymentManifest(manifest);
     // A single-machine reload stays all-or-nothing, including label immutability
@@ -72,8 +107,13 @@ public:
       fingerprints.emplace(label, version->definitionHash);
     }
     for (auto& [hash, source] : code.sources) sources.emplace(hash, std::move(source));
-    for (auto& [key, bytes] : code.objects) {
-      if (key.starts_with("packages/") || key.starts_with("modules/")) objects.emplace(key, std::move(bytes));
+    std::erase_if(code.objects, [](const auto& item) {
+      return !item.first.starts_with("packages/") && !item.first.starts_with("modules/");
+    });
+    if (!code.objects.empty()) {
+      packageIo.update([objects = std::move(code.objects)](FilePackages& packages) mutable {
+        packages.objects.merge(objects);
+      });
     }
     current = std::move(next);
     publishIngressRouting(*current);
@@ -101,25 +141,13 @@ public:
     return sources.at(version.definitionHash);
   }
   std::string bundlesJson() const override { return "{\"backend\":\"file\"}"; }
-  kj::Promise<SharedAssetIndex> assets(const VersionDefinition& version, double, std::string& reason) override {
-    auto manifest = objects.find("packages/" + version.contentHash);
-    if (manifest == objects.end()) { reason = coworkerd::reasons::detail(coworkerd::reasons::ASSETS_UNAVAILABLE, "package manifest missing"); return SharedAssetIndex(); }
-    auto& cached = assetIndexes[version.contentHash];
-    if (!cached) {
-      auto index = std::make_shared<AssetIndex>();
-      auto contents = readPackage(manifest->second);
-      for (auto& asset : contents.assets) index->byPath.emplace(asset.path, std::move(asset));
-      index->bytes = contents.assetBytes;
-      cached = std::move(index);
-    }
-    return cached;
+  kj::Promise<AssetIndexRead> readAssetIndex(std::string hash, double) override {
+    return packageIo.request<AssetIndexRead>([hash = std::move(hash)](FilePackages& packages) { return packages.index(hash); },
+        [] { return AssetIndexRead{nullptr, reasons::detail(reasons::ASSETS_UNAVAILABLE, decltype(packageIo)::CAPACITY_REASON)}; });
   }
-  kj::Promise<AssetRead> assetBytes(const CodeAsset& asset, double) override {
-    auto found = objects.find("modules/" + asset.sha256);
-    if (found == objects.end() || deploymentSha256(found->second) != asset.sha256) {
-      return AssetRead{{}, coworkerd::reasons::detail(coworkerd::reasons::ASSETS_UNAVAILABLE, "missing or hash mismatch")};
-    }
-    return AssetRead{found->second, {}};
+  kj::Promise<AssetRead> readAssetBytes(std::string hash, double) override {
+    return packageIo.request<AssetRead>([hash = std::move(hash)](FilePackages& packages) { return packages.read(hash); },
+        [] { return AssetRead{{}, reasons::detail(reasons::ASSETS_UNAVAILABLE, decltype(packageIo)::CAPACITY_REASON)}; });
   }
   std::string json(bool full) const override;
   const DesiredStateConfig& config() const override { return settings; }
@@ -133,9 +161,7 @@ private:
   std::map<std::string, std::string> fingerprints;
   std::unique_ptr<DeploymentState> current;
   std::map<std::string, std::string> sources;
-  // Package manifests and module/asset bytes by object key (append-only, like sources).
-  std::map<std::string, std::string> objects;
-  std::map<std::string, SharedAssetIndex> assetIndexes;
+  PackageIo<FilePackages> packageIo;
 };
 
 std::string activeVersionsJson(const DeploymentState& state, bool details) {

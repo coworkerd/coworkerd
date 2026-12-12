@@ -1,3 +1,4 @@
+#include "asset-layer.h"
 #include "caller-lease.h"
 #include "invocation-contract.h"
 #include "invocation-leases.h"
@@ -1586,18 +1587,12 @@ public:
   // Static assets: answered by the asset layer without workerd, a lease or
   // placement, for the ingress, Service Bindings to a Worker with assets and the
   // ASSETS Binding.
-  enum class AssetSource { INGRESS, BINDING, ASSETS_BINDING };
-  struct AssetCounters {
-    uint64_t requests = 0, hits = 0, misses = 0, fallbacks = 0, notModified = 0, bytes = 0,
-        toWorker = 0, notFound = 0, methodNotAllowed = 0, unavailable = 0,
-        runWorkerFirst = 0, excluded = 0, navigationFallbacks = 0;
-  };
-  AssetCounters& assetCounters(const std::string& workerId, AssetSource source) {
-    return assetStats[workerId][static_cast<size_t>(source)];
+  coworkerd::AssetLayer assetLayer(const kj::HttpHeaderTable& headers) {
+    return coworkerd::AssetLayer(desiredState, assetStats, timer, leaseConfig.ttlMs, headers);
   }
-  kj::Promise<coworkerd::SharedAssetIndex> assetIndex(const VersionDefinition& version, double deadline, std::string& reason) {
-    return desiredState.assets(version, deadline - monotonicTimeMs(), reason);
-  }
+  coworkerd::AssetReader& assetReader() { return desiredState; }
+  coworkerd::AssetStats& assetStatistics() { return assetStats; }
+  double assetTtlMs() const { return leaseConfig.ttlMs; }
   // A version by its exact identity (the caller's own, for an ASSETS Binding call).
   kj::Promise<std::shared_ptr<const VersionDefinition>> resolveVersion(VersionPin pin, double deadline, std::string& reason) {
     return desiredState.resolve(std::move(pin), deadline - monotonicTimeMs(), reason);
@@ -1622,9 +1617,6 @@ public:
     }
     if (deadline) *deadline = parent->childDeadline(nowMonotonicMs, leaseConfig.ttlMs);
     return parent->pins;
-  }
-  kj::Promise<coworkerd::AssetRead> assetBytes(const coworkerd::CodeAsset& asset, double deadline) {
-    return desiredState.assetBytes(asset, deadline - monotonicTimeMs());
   }
   double rootDeadline() const { return monotonicTimeMs() + leaseConfig.ttlMs; }
 
@@ -1926,7 +1918,7 @@ public:
   // POST /__coworkerd/drain: the same as the first SIGTERM.
   void requestDrain(const std::string& trigger) { if (drainRequested) drainRequested(trigger); }
   uint64_t ingressInFlight() const {
-    return ingressRequests + runtime.invocationSocketBudget()->waitingIngress();
+    return ingressRequests + runtime.invocationSocketBudget()->forwardingIngressInFlight();
   }
   uint32_t executionInFlight() const { return admissionCredits.activeTotal(); }
   void ingressBegin() { ++ingressRequests; }
@@ -1978,6 +1970,9 @@ public:
   void cutIngress() { if (cutoffFulfiller) cutoffFulfiller->reject(coworkerd::tagRpcError(KJ_EXCEPTION(DISCONNECTED, DRAIN_CUT), "INGRESS_DRAIN_CUT")); }
   static bool drainCut(const kj::Exception& error) { return rpcFailureCode(error) == "INGRESS_DRAIN_CUT" || error.getDescription().startsWith(DRAIN_CUT); }
   void countCutIngress() { ++drain.cutIngress; }
+  uint64_t cutIngressCount() const {
+    return drain.cutIngress + runtime.invocationSocketBudget()->ingressAssetsCut();
+  }
   // GET /__coworkerd/drain?wait=1 answers once the lease is revoked, just before the exit.
   kj::Promise<std::string> waitForDrainEnd() {
     if (drain.finished) return drainJson();
@@ -2008,7 +2003,7 @@ public:
         << ",\"inFlightAtStart\":" << r.inFlightAtStart << ",\"inFlightNow\":" << inFlightJson(r.progress)
         << ",\"inFlightAtDeadline\":" << r.inFlightAtDeadline << ",\"killedCalls\":" << r.killedCalls
         << ",\"killedContexts\":" << r.killedContexts << ",\"killedProcesses\":" << r.killedProcesses
-        << ",\"cutIngress\":" << r.cutIngress << ",\"webSockets\":{\"ingress\":" << r.webSocketsIngress
+        << ",\"cutIngress\":" << cutIngressCount() << ",\"webSockets\":{\"ingress\":" << r.webSocketsIngress
         << ",\"execution\":" << r.webSocketsExecution << ",\"toldToGoAway\":" << r.webSocketsToldToGoAway << "},\"durableObjects\":"
         << r.durableObjects << ",\"refused\":{";
     size_t n = 0;
@@ -3781,7 +3776,7 @@ public:
 
   std::string deploymentJson() const {
     return "{\"nodeId\":\"" + jsonEscape(serverConfig.serverId) + "\",\"deployment\":" + desiredState.json(false) +
-        ",\"routeRejections\":" + routeRejectionsJson() + ",\"assets\":" + assetsJson() +
+        ",\"routeRejections\":" + routeRejectionsJson() + ",\"assets\":" + assetStats.json() +
         ",\"serverNowUnixMs\":" + std::to_string(static_cast<uint64_t>(wallTimeMsForTest())) + '}';
   }
 
@@ -3922,7 +3917,7 @@ public:
            << ",\"generation\":" << desiredState.state().generation()
            << ",\"routeRejections\":" << routeRejectionsJson()
            << ",\"jsRpc\":" << jsRpcJson()
-           << ",\"assets\":" << assetsJson()
+           << ",\"assets\":" << assetStats.json()
            << ",\"maxExecutionRecords\":" << MAX_EXECUTION_RECORDS
            << ",\"droppedExecutions\":" << capturedDropped
            << ",\"leaseCount\":" << stateLeases.size()
@@ -4595,35 +4590,7 @@ private:
   mutable std::map<coworkerd::DeploymentState::Selection::Kind, uint64_t> routeRejections;
   // The synthetic definition of each tenant's databases (databaseVersion), made once.
   mutable std::map<std::string, std::shared_ptr<const VersionDefinition>> databaseVersions;
-  std::map<std::string, std::array<AssetCounters, 3>> assetStats;
-  static std::string assetCountersJson(const AssetCounters& c) {
-    return "{\"requests\":" + std::to_string(c.requests) + ",\"hits\":" + std::to_string(c.hits) +
-        ",\"misses\":" + std::to_string(c.misses) + ",\"fallbacks\":" + std::to_string(c.fallbacks) +
-        ",\"notModified\":" + std::to_string(c.notModified) + ",\"bytes\":" + std::to_string(c.bytes) +
-        ",\"toWorker\":" + std::to_string(c.toWorker) + ",\"notFound\":" + std::to_string(c.notFound) +
-        ",\"methodNotAllowed\":" + std::to_string(c.methodNotAllowed) + ",\"unavailable\":" + std::to_string(c.unavailable) +
-        ",\"runWorkerFirst\":" + std::to_string(c.runWorkerFirst) + ",\"excluded\":" + std::to_string(c.excluded) +
-        ",\"navigationFallbacks\":" + std::to_string(c.navigationFallbacks) + '}';
-  }
-  // Per Worker: the totals, then the same counters by source.
-  std::string assetsJson() const {
-    std::string out = "{";
-    for (const auto& [id, sources] : assetStats) {
-      AssetCounters total;
-      for (const auto& c : sources) {
-        total.requests += c.requests; total.hits += c.hits; total.misses += c.misses; total.fallbacks += c.fallbacks;
-        total.notModified += c.notModified; total.bytes += c.bytes; total.toWorker += c.toWorker; total.notFound += c.notFound;
-        total.methodNotAllowed += c.methodNotAllowed; total.unavailable += c.unavailable; total.runWorkerFirst += c.runWorkerFirst;
-        total.excluded += c.excluded; total.navigationFallbacks += c.navigationFallbacks;
-      }
-      if (out.size() > 1) out += ',';
-      auto totals = assetCountersJson(total);
-      totals.pop_back();
-      out += "\"" + jsonEscape(id) + "\":" + totals + ",\"sources\":{\"ingress\":" + assetCountersJson(sources[0]) +
-          ",\"binding\":" + assetCountersJson(sources[1]) + ",\"assetsBinding\":" + assetCountersJson(sources[2]) + "}}";
-    }
-    return out + '}';
-  }
+  coworkerd::AssetStats assetStats;
   std::string routeRejectionsJson() const {
     using Kind = coworkerd::DeploymentState::Selection::Kind;
     auto count = [&](Kind kind) { auto found = routeRejections.find(kind); return found == routeRejections.end() ? 0 : found->second; };
@@ -8392,139 +8359,6 @@ private:
   std::shared_ptr<coworkerd::PeerInboundSessionBudget> inboundBudget;
 };
 
-// The path of a request target, origin-form ("/a?b") or absolute
-// ("http://host/a?b", as a Binding call carries it), without query or fragment.
-std::string requestPath(kj::StringPtr url) {
-  std::string value = url.cStr();
-  if (!value.starts_with("/")) {
-    const auto scheme = value.find("://");
-    const auto path = scheme == std::string::npos ? std::string::npos : value.find('/', scheme + 3);
-    const auto end = scheme == std::string::npos ? std::string::npos : value.find_first_of("?#", scheme + 3);
-    value = path == std::string::npos || (end != std::string::npos && end < path) ? "/" : value.substr(path);
-  }
-  const auto end = value.find_first_of("?#");
-  if (end != std::string::npos) value.resize(end);
-  return value;
-}
-
-// The asset layer of a version with assets: Cloudflare's router and
-// asset worker as wrangler 4.136.1 implements them. It sends a request to the
-// Worker or answers it from the assets, without workerd, a lease or placement:
-// at the ingress, for a Service Binding call to a Worker with assets, and for
-// the ASSETS Binding, whose calls the assets always answer (env.ASSETS.fetch).
-class AssetLayer final {
-public:
-  using Source = ServerCore::AssetSource;
-  AssetLayer(ServerCore& server, const kj::HttpHeaderTable& headerTable): server(server), headerTable(headerTable) {}
-
-  // False when the request belongs to the Worker.
-  kj::Promise<bool> serve(const VersionDefinition& version, Source source, kj::HttpMethod method, const std::string& path,
-      const kj::HttpHeaders& headers, kj::HttpService::Response& response, double deadline) {
-    auto& counters = server.assetCounters(version.workerId, source);
-    ++counters.requests;
-    std::string reason;
-    auto index = co_await server.assetIndex(version, deadline, reason);
-    if (!index) {
-      ++counters.unavailable;
-      co_await sendText(response, 503, "Service Unavailable", rejectionJson("ASSET_UNAVAILABLE", reason, deadline), "application/json");
-      co_return true;
-    }
-    if (source != Source::ASSETS_BINDING) {
-      using Route = coworkerd::AssetRoute;
-      const auto route = coworkerd::routeAsset(version, *index, path, requestHeader(headers, "sec-fetch-mode") == "navigate");
-      if (route.target == Route::Target::WORKER) {
-        ++counters.toWorker;
-        if (route.reason == Route::Reason::MISS) ++counters.misses; else ++counters.runWorkerFirst;
-        co_return false;
-      }
-      if (route.reason == Route::Reason::EXCLUDED) ++counters.excluded;
-      if (route.reason == Route::Reason::NAVIGATION) ++counters.navigationFallbacks;
-    }
-    // The asset worker: html_handling lookups, then not_found_handling.
-    auto intent = coworkerd::resolveAsset(*index, coworkerd::assetRequestPath(path), version.assetsNotFoundHandling);
-    if (!intent.asset) {
-      ++counters.misses;
-      ++counters.notFound;
-      response.send(404, "Not Found", kj::HttpHeaders(headerTable), uint64_t(0));
-      co_return true;
-    }
-    // A path the asset layer answers takes only GET and HEAD, with or without a Worker.
-    if (method != kj::HttpMethod::GET && method != kj::HttpMethod::HEAD) {
-      ++counters.methodNotAllowed;
-      response.send(405, "Method Not Allowed", kj::HttpHeaders(headerTable), uint64_t(0));
-      co_return true;
-    }
-    if (intent.fallback) { ++counters.misses; ++counters.fallbacks; } else ++counters.hits;
-    const auto& asset = *intent.asset;
-    const auto status = intent.status;
-    const kj::StringPtr text = status == 404 ? "Not Found" : "OK";
-    kj::HttpHeaders out(headerTable);
-    auto etag = kj::str("\"", asset.sha256.c_str(), "\"");
-    out.addPtrPtr("ETag", etag);
-    out.setPtr(kj::HttpHeaderId::CONTENT_TYPE, asset.contentType.c_str());
-    if (!requestHeader(headers, "authorization") && !requestHeader(headers, "range"))
-      out.addPtrPtr("Cache-Control", "public, max-age=0, must-revalidate");
-    auto condition = requestHeader(headers, "if-none-match");
-    if (condition && etagMatches(*condition, etag)) {
-      ++counters.notModified;
-      response.send(304, "Not Modified", out, uint64_t(0));
-      co_return true;
-    }
-    if (method == kj::HttpMethod::HEAD) {
-      auto length = kj::str(asset.bytes);
-      out.setPtr(kj::HttpHeaderId::CONTENT_LENGTH, length);
-      response.send(status, text, out, asset.bytes);
-      co_return true;
-    }
-    // Bytes from the local module cache, fetched by hash on first use and
-    // verified on every read: a failure is an explicit 503, never other bytes.
-    auto read = co_await server.assetBytes(asset, deadline);
-    if (!read.reason.empty()) {
-      ++counters.unavailable;
-      co_await sendText(response, 503, "Service Unavailable", rejectionJson("ASSET_UNAVAILABLE", read.reason, deadline), "application/json");
-      co_return true;
-    }
-    counters.bytes += read.bytes.size();
-    auto body = response.send(status, text, out, read.bytes.size());
-    co_await body->write(kj::arrayPtr(reinterpret_cast<const kj::byte*>(read.bytes.data()), read.bytes.size()));
-    co_return true;
-  }
-
-  // A request header by case-insensitive name; repeated fields joined as a list.
-  static std::optional<std::string> requestHeader(const kj::HttpHeaders& headers, kj::StringPtr name) {
-    std::optional<std::string> found;
-    headers.forEach([&](kj::StringPtr key, kj::StringPtr value) {
-      if (key.size() != name.size()) return;
-      for (size_t i = 0; i < key.size(); ++i) if (std::tolower(static_cast<unsigned char>(key[i])) != name[i]) return;
-      found = found ? *found + ", " + value.cStr() : std::string(value.cStr());
-    });
-    return found;
-  }
-  // If-None-Match: "*" or a list with the entity tag, strong or weak.
-  static bool etagMatches(const std::string& condition, kj::StringPtr etag) {
-    std::istringstream list(condition);
-    for (std::string item; std::getline(list, item, ',');) {
-      const auto first = item.find_first_not_of(" \t"), last = item.find_last_not_of(" \t");
-      if (first == std::string::npos) continue;
-      item = item.substr(first, last - first + 1);
-      if (item == "*" || item == etag.cStr() || item == std::string("W/") + etag.cStr()) return true;
-    }
-    return false;
-  }
-
-private:
-  kj::Promise<void> sendText(kj::HttpService::Response& response, uint status, kj::StringPtr statusText, std::string text,
-      kj::StringPtr contentType) {
-    kj::HttpHeaders headers(headerTable);
-    headers.setPtr(kj::HttpHeaderId::CONTENT_TYPE, contentType);
-    auto body = response.send(status, statusText, headers, text.size());
-    co_await body->write(kj::arrayPtr(reinterpret_cast<const kj::byte*>(text.data()), text.size()));
-  }
-
-  ServerCore& server;
-  const kj::HttpHeaderTable& headerTable;
-};
-
 // Dispatch of a Binding call to Worker code once its child is allocated:
 // dynamic or static placement, admission, code and execution.
 class BindingDispatch final {
@@ -8836,7 +8670,7 @@ private:
 // allocated when the call started. For the ASSETS Binding the assets answer.
 class AssetFirstHttpService final: public kj::HttpService {
 public:
-  AssetFirstHttpService(AssetLayer& assets, BindingDispatch& dispatch, capnp::HttpOverCapnpFactory& factory,
+  AssetFirstHttpService(coworkerd::AssetLayer& assets, BindingDispatch& dispatch, capnp::HttpOverCapnpFactory& factory,
       std::shared_ptr<const VersionDefinition> version, std::optional<ChildAllocation> allocation, std::string workerId,
       double deadline)
       : assets(assets), dispatch(dispatch), factory(factory), version(std::move(version)),
@@ -8846,8 +8680,8 @@ public:
       kj::AsyncInputStream& body, Response& response) override {
     KJ_REQUIRE(!used, "a Binding call carries one request");
     used = true;
-    const auto source = allocation ? AssetLayer::Source::BINDING : AssetLayer::Source::ASSETS_BINDING;
-    if (co_await assets.serve(*version, source, method, requestPath(url), headers, response, deadline)) co_return;
+    const auto source = allocation ? coworkerd::AssetLayer::Source::BINDING : coworkerd::AssetLayer::Source::ASSETS_BINDING;
+    if (co_await assets.serve(*version, source, method, coworkerd::requestPath(url), headers, response, deadline)) co_return;
     KJ_ASSERT(allocation.has_value(), "the ASSETS Binding never reaches a Worker");
     auto dispatched = co_await dispatch.dispatch(version, std::move(*allocation), workerId);
     auto ready = kj::mv(dispatched.ready).eagerlyEvaluate([](kj::Exception&&) {});
@@ -8865,7 +8699,7 @@ public:
   }
 
 private:
-  AssetLayer& assets;
+  coworkerd::AssetLayer& assets;
   BindingDispatch& dispatch;
   capnp::HttpOverCapnpFactory& factory;
   std::shared_ptr<const VersionDefinition> version;
@@ -8896,6 +8730,28 @@ public:
 private:
   capnp::HttpOverCapnpFactory& factory;
   kj::Own<AssetFirstHttpService> service;
+};
+
+// The receiving loop calls this capability only on a Service Binding's
+// Worker route. It owns the original allocation and opens it at most once.
+class BindingAfterAssets final: public rpc::EventDispatcher::Server {
+public:
+  using Open = std::function<kj::Promise<std::optional<rpc::EventDispatcher::Client>>()>;
+  explicit BindingAfterAssets(Open open): open(std::move(open)) {}
+
+  kj::Promise<void> getHttpService(GetHttpServiceContext context) override {
+    auto start = std::exchange(open, {});
+    KJ_REQUIRE(bool(start), "a Binding call carries one request");
+    auto dispatched = co_await start();
+    if (dispatched) {
+      auto result = co_await dispatched->getHttpServiceRequest().send();
+      context.getResults().setHttp(result.getHttp());
+    }
+    // A native open has already given the accepting owner its execution.
+  }
+
+private:
+  Open open;
 };
 
 // A request to a Durable Object (docs/compatibility.md, section 7): from a stateless Worker's namespace Binding, or from
@@ -10221,13 +10077,13 @@ public:
         peerForwarder(peerForwarder),
         factory(factory),
         headerTable(headerTable),
-        assets(server, headerTable),
+        assets(server.assetLayer(headerTable)),
         dispatcher(server, peerForwarder, factory, headerTable),
         durable(durable) {}
 
   kj::Promise<rpc::EventDispatcher::Client> prepareBinding(
       std::shared_ptr<const coworkerd::SelectedIngressRequest> selected,
-      coworkerd::IngressAttemptOpener& opener, coworkerd::BindingPreparationOwner::FallbackProps fallbackProps) {
+      std::shared_ptr<coworkerd::IngressAttemptOpener> opener, coworkerd::BindingPreparationOwner::FallbackProps fallbackProps) {
     KJ_REQUIRE(selected->binding.has_value() && selected->binding->size() <= 65536, "invalid owned Binding descriptor");
     capnp::MallocMessageBuilder message;
     auto descriptor = message.initRoot<rpc::BindingDescriptor>();
@@ -10238,14 +10094,15 @@ public:
     const double presented = descriptor.getExpiresAtMonotonicMs();
     const double rpcDeadline = selected->bindingRpc
         ? (presented > 0 ? presented : server.rootDeadline()) : 0;
-    bool nativeOpened = false;
-    auto localOpen = [&](ServerCore::RootPreparation preparation, std::shared_ptr<AdmissionSlot> slot)
+    auto nativeOpened = std::make_shared<bool>(false);
+    auto localOpen = [this, opener, nativeOpened, target](
+        ServerCore::RootPreparation preparation, std::shared_ptr<AdmissionSlot> slot)
         -> kj::Promise<OpenEvent> {
       auto grant = server.releaseBindingExecution(preparation);
       KJ_REQUIRE(grant.has_value(), "local Binding preparation requires an owned native grant");
       auto policy = kj::heap<LocalBindingExecutionPolicy>(server, headerTable, slot, target);
       kj::Maybe<kj::Exception> failure;
-      try { co_await opener.open({std::move(*grant), kj::mv(policy)}); }
+      try { co_await opener->open({std::move(*grant), kj::mv(policy)}); }
       catch (const kj::Exception& error) { failure = error.clone(); }
       server.drainExecutionReports();
       KJ_IF_SOME(error, failure) {
@@ -10256,21 +10113,21 @@ public:
           co_return OpenEvent{nullptr, kj::READY_NOW, slot->process->preExecutionRefusal};
         co_return co_await kj::Promise<OpenEvent>(error.clone());
       }
-      nativeOpened = true;
+      *nativeOpened = true;
       co_return OpenEvent{nullptr, kj::READY_NOW};
     };
-    auto openPeer = [&](std::string node, coworkerd::RemotePeerAttempt attempt,
+    auto openPeer = [this, opener, nativeOpened](std::string node, coworkerd::RemotePeerAttempt attempt,
         std::shared_ptr<coworkerd::RequestLease> caller) -> kj::Promise<InvocationAttempt> {
       auto policy = kj::heap<RemoteBindingExecutionPolicy>(server, headerTable, std::move(caller),
           attempt.expiresAtMonotonicMs, node, attempt.object.has_value());
-      auto result = co_await peerForwarder.tryBindingOnLoop(opener, std::move(node), std::move(attempt), kj::mv(policy));
-      if (!result.failure) nativeOpened = true;
+      auto result = co_await peerForwarder.tryBindingOnLoop(*opener, std::move(node), std::move(attempt), kj::mv(policy));
+      if (!result.failure) *nativeOpened = true;
       co_return result;
     };
     PeerForwarder::RemoteOpen remoteOpen;
     DurableDispatch::RemoteOpen remoteObjectOpen;
-    if (opener.supportsPeerAttempts()) {
-      remoteOpen = [&](std::string node, RemoteInvocationData invocation) -> kj::Promise<InvocationAttempt> {
+    if (opener->supportsPeerAttempts()) {
+      remoteOpen = [openPeer](std::string node, RemoteInvocationData invocation) -> kj::Promise<InvocationAttempt> {
         co_return co_await openPeer(std::move(node), {
             .workerId = std::move(invocation.workerId),
             .versionId = std::move(invocation.versionId),
@@ -10292,7 +10149,7 @@ public:
             .preferIdle = invocation.preferIdle,
         }, std::move(invocation.requestLease));
       };
-      remoteObjectOpen = [&](std::string node, ObjectInvocationData invocation, std::string address, double deadline)
+      remoteObjectOpen = [this, openPeer](std::string node, ObjectInvocationData invocation, std::string address, double deadline)
           -> kj::Promise<InvocationAttempt> {
         const auto& object = invocation.target;
         const auto& allocation = invocation.allocation;
@@ -10325,15 +10182,17 @@ public:
       };
     }
     BindingDispatch::Dispatched result;
+    auto assetHandoff = selected->bindingAsset;
     if (server.perCallForTest()) {
       auto props = co_await fallbackProps();
-      co_await openBinding(descriptor.asReader(), pathTiming("binding"), result, !selected->bindingRpc, std::move(props));
+      co_await openBinding(descriptor.asReader(), pathTiming("binding"), result, !selected->bindingRpc,
+          std::move(props), {}, {}, {}, {}, assetHandoff, nativeOpened);
     } else {
-      co_await openBinding(descriptor.asReader(), pathTiming("binding"), result, !selected->bindingRpc, {}, localOpen,
-          std::move(fallbackProps), std::move(remoteOpen), std::move(remoteObjectOpen));
+      co_await openBinding(descriptor.asReader(), pathTiming("binding"), result, !selected->bindingRpc, {}, std::move(localOpen),
+          std::move(fallbackProps), std::move(remoteOpen), std::move(remoteObjectOpen), assetHandoff, nativeOpened);
     }
     if (selected->bindingRpc) {
-      if (nativeOpened) {
+      if (*nativeOpened) {
         recordRpcBinding(descriptor.asReader(), startedAt, rpcDeadline);
       } else {
         auto done = kj::newPromiseAndFulfiller<void>();
@@ -10361,7 +10220,8 @@ public:
   kj::Promise<void> openBinding(rpc::BindingDescriptor::Reader descriptor, SharedPathTiming timing,
       BindingDispatch::Dispatched& out, bool awaitReady, NativeProps nativeProps = {},
       BindingDispatch::LocalOpen localOpen = {}, coworkerd::BindingPreparationOwner::FallbackProps fallbackProps = {},
-      PeerForwarder::RemoteOpen remoteOpen = {}, DurableDispatch::RemoteOpen remoteObjectOpen = {}) {
+      PeerForwarder::RemoteOpen remoteOpen = {}, DurableDispatch::RemoteOpen remoteObjectOpen = {},
+      std::shared_ptr<coworkerd::BindingAssetHandoff> assetHandoff = {}, std::shared_ptr<bool> nativeOpened = {}) {
     // `context` below is this one, not the RPC call's: the body is what `startEvent` has always been, and it names
     // the dispatcher it chose in the one way it always has, so that the `fetch` path's behaviour is unchanged while a
     // method call opens its event through the very same code.
@@ -10524,6 +10384,10 @@ public:
               "VERSION_UNAVAILABLE", unavailable, expiresAtMonotonicMs));
           co_return;
         }
+        if (assetHandoff) {
+          assetHandoff->publish({std::move(version), expiresAtMonotonicMs, true});
+          co_return;
+        }
         context.initResults().setDispatcher(rpc::EventDispatcher::Client(kj::heap<AssetFirstDispatcher>(factory,
             kj::heap<AssetFirstHttpService>(assets, dispatcher, factory, std::move(version), std::nullopt, workerId,
                 expiresAtMonotonicMs))));
@@ -10566,7 +10430,32 @@ public:
             "VERSION_UNAVAILABLE", unavailable, expiresAtMonotonicMs));
         co_return;
       }
-      if (version->assets && (entrypoint.empty() || entrypoint == "default")) {
+      // Forwarding-loop RPC calls already have an accepting owner and go
+      // straight to its Worker preparation. Only fetch needs asset routing.
+      if (version->assets && (awaitReady || !localOpen) && (entrypoint.empty() || entrypoint == "default")) {
+        if (assetHandoff) {
+          assetHandoff->publish({version, expiresAtMonotonicMs, false});
+          auto open = [this, version = std::move(version), allocation = std::move(allocation),
+              workerId = std::move(workerId), localOpen = std::move(localOpen), remoteOpen = std::move(remoteOpen),
+              nativeOpened]() mutable
+              -> kj::Promise<std::optional<rpc::EventDispatcher::Client>> {
+            const auto deadline = allocation.expiresAtMonotonicMs;
+            try {
+              auto dispatched = co_await dispatcher.dispatch(std::move(version), std::move(allocation),
+                  std::move(workerId), std::move(localOpen), std::move(remoteOpen));
+              co_await kj::mv(dispatched.ready);
+              if (*nativeOpened) co_return std::nullopt;
+              co_return std::move(dispatched.dispatcher);
+            } catch (const kj::Exception& error) {
+              if (coworkerd::rpcFailureCode(error) != "OVERLOADED" ||
+                  !error.getDescription().contains("node Binding capability memory")) throw;
+              auto refused = server.refusal("OVERLOADED", "node Binding capability memory", 503, true);
+              co_return rejectedDispatcher(factory, headerTable, refused, deadline);
+            }
+          };
+          context.initResults().setDispatcher(kj::heap<BindingAfterAssets>(std::move(open)));
+          co_return;
+        }
         if (allocation.fallbackProps) {
           allocation.nativeProps = co_await allocation.fallbackProps();
           allocation.fallbackProps = {};
@@ -10724,7 +10613,7 @@ private:
   PeerForwarder& peerForwarder;
   capnp::HttpOverCapnpFactory& factory;
   const kj::HttpHeaderTable& headerTable;
-  AssetLayer assets;
+  coworkerd::AssetLayer assets;
   BindingDispatch dispatcher;
   DurableDispatch& durable;
 };
@@ -10781,8 +10670,8 @@ public:
   void observeRpcFailure(const std::string& code) override { preparation->observeRpcFailure(code); }
   kj::Promise<rpc::EventDispatcher::Client> prepareBinding(
       std::shared_ptr<const coworkerd::SelectedIngressRequest> selected,
-      coworkerd::IngressAttemptOpener& opener, FallbackProps props) override {
-    return preparation->prepareBinding(std::move(selected), opener, std::move(props));
+      std::shared_ptr<coworkerd::IngressAttemptOpener> opener, FallbackProps props) override {
+    return preparation->prepareBinding(std::move(selected), std::move(opener), std::move(props));
   }
 
   kj::Promise<void> request(
@@ -10903,8 +10792,8 @@ private:
       kj::StringPtr url,
       kj::AsyncInputStream& body,
       Response& response) {
-    if (method == kj::HttpMethod::POST && requestPath(url) == "/v1/log") co_return co_await log(url, body, response);
-    if (method == kj::HttpMethod::POST && requestPath(url) == "/v1/dispatch-state") {
+    if (method == kj::HttpMethod::POST && coworkerd::requestPath(url) == "/v1/log") co_return co_await log(url, body, response);
+    if (method == kj::HttpMethod::POST && coworkerd::requestPath(url) == "/v1/dispatch-state") {
       std::optional<std::string> refused;
       try {
         auto text = co_await body.readAllText(4096);
@@ -11791,7 +11680,7 @@ public:
       WorkerLogsEndpoint& logs,
       const kj::HttpHeaderTable& headerTable)
       : server(server), peerForwarder(peerForwarder), forwarder(forwarder), trials(trials), logs(logs),
-        headerTable(headerTable), assets(server, headerTable) {}
+        headerTable(headerTable), assets(server.assetLayer(headerTable)) {}
 
   // A draining Server closes each connection after its response: clients stop reusing
   // connections to it, so none is open when the ingress closes.
@@ -11826,7 +11715,7 @@ public:
     // Compatibility without that callback must precede admission side effects.
     const auto& selection = selected->selection;
     if (selection.kind != coworkerd::DeploymentState::Selection::Kind::SELECTED ||
-        selection.version->assets || selected->path.starts_with("/__coworkerd/") ||
+        (selection.version->assets && !selected->assetRouteDeadline) || selected->path.starts_with("/__coworkerd/") ||
         (!opener && server.placementConfig().ingressPlacement && !server.placementConfig().hasPlacement(selection.version->workerId)))
       co_return std::nullopt;
     kj::HttpHeaders headers(headerTable);
@@ -12051,7 +11940,7 @@ private:
   kj::Promise<std::optional<coworkerd::PreparedIngressResult>> prepareLocalIngress(
       std::shared_ptr<const coworkerd::SelectedIngressRequest> selected,
       std::shared_ptr<PreparedIngressLifetime> life, coworkerd::IngressAttemptOpener* opener) {
-    const auto deadline = server.rootDeadline();
+    const auto deadline = selected->assetRouteDeadline.value_or(server.rootDeadline());
     const auto reject = [&](const InvocationRejection& failure) {
       server.observeLocalRefusal(failure, "localIngress");
       return preparedResponse(failure.status, refusalBody(failure, deadline), life);
@@ -12410,7 +12299,7 @@ private:
       host = coworkerd::ingressHost(std::move(host));
     }
     const auto path = prepared ? prepared->path : coworkerd::ingressPath(url.cStr());
-    const auto deadline = server.rootDeadline();
+    const auto deadline = prepared && prepared->assetRouteDeadline ? *prepared->assetRouteDeadline : server.rootDeadline();
     auto selected = prepared ? prepared->selection : server.route(host, path);
     if (prepared) {
       server.noteSelectedRoute(selected);
@@ -12467,8 +12356,9 @@ private:
       co_await coworkerd::yieldForIngress(server.clock());
       pathMark(timing, "cold-yield-end");
     }
-    if (selected.version->assets && co_await assets.serve(*selected.version, AssetLayer::Source::INGRESS, method, path, headers,
-        response, deadline)) co_return;
+    if (selected.version->assets && (!prepared || !prepared->assetRouteDeadline) &&
+        co_await assets.serve(*selected.version, coworkerd::AssetLayer::Source::INGRESS, method, path, headers,
+            response, deadline)) co_return;
     if (timing) timing->target = selected.version->key();
     pathMark(timing, "route");
     const bool upgrade = method == kj::HttpMethod::GET && headers.isWebSocket();
@@ -12572,7 +12462,7 @@ private:
   TrialService& trials;
   WorkerLogsEndpoint& logs;
   const kj::HttpHeaderTable& headerTable;
-  AssetLayer assets;
+  coworkerd::AssetLayer assets;
 };
 
 template <typename T>
@@ -12594,10 +12484,12 @@ public:
   // `drainConnections` closes the ingress's idle connections and resolves once none is open.
   DrainController(ServerCore& server, coworkerd::ProcessPool& runtime, coworkerd::Membership& membership,
       coworkerd::DurableShards& shards, coworkerd::DurableLogPort& durableLog, coworkerd::AlarmSchedule& alarmSchedule,
-      kj::Timer& timer, uint32_t announceDelayMs, std::function<kj::Promise<void>()> drainConnections)
+      kj::Timer& timer, uint32_t announceDelayMs, std::function<kj::Promise<void>()> drainConnections,
+      std::function<void()> cutForwardedAssets)
       : server(server), runtime(runtime), membership(membership), shards(shards), durableLog(durableLog),
         alarmSchedule(alarmSchedule), timer(timer),
-        timeoutMs(server.drainTimeoutMs()), announceDelayMs(announceDelayMs), drainConnections(std::move(drainConnections)) {
+        timeoutMs(server.drainTimeoutMs()), announceDelayMs(announceDelayMs), drainConnections(std::move(drainConnections)),
+        cutForwardedAssets(std::move(cutForwardedAssets)) {
     server.onDrainRequested([this](std::string trigger) { begin(std::move(trigger)); });
   }
   ~DrainController() noexcept(false) { server.onDrainRequested({}); }
@@ -12747,6 +12639,7 @@ private:
         // What is left is lost with its process: RESULT_UNCERTAIN, counted apart.
         r.outcome = "timeout";
         r.inFlightAtDeadline = server.inFlightJson(state.json);
+        cutForwardedAssets();
         auto killed = runtime.killBusy(startedAt, timeoutMs, "server drain timeout");
         r.killedCalls = killed.calls; r.killedContexts = killed.contexts; r.killedProcesses = killed.processes;
         server.drainStep("deadline", "\"inFlight\":" + r.inFlightAtDeadline + ",\"killedCalls\":" + std::to_string(killed.calls) +
@@ -12768,7 +12661,7 @@ private:
     r.drainedAtUnixMs = wallTimeMsForTest();
     r.phase = "closing";
     server.drainStep("drained", "\"outcome\":\"" + r.outcome + "\",\"killedCalls\":" + std::to_string(r.killedCalls) +
-        ",\"cutIngress\":" + std::to_string(r.cutIngress) + ",\"inFlight\":" + server.inFlightJson(r.progress));
+        ",\"cutIngress\":" + std::to_string(server.cutIngressCount()) + ",\"inFlight\":" + server.inFlightJson(r.progress));
     // 3. Close every slot's processes; nothing new is started.
     r.close = co_await runtime.closeAll();
     r.processesClosedAtUnixMs = wallTimeMsForTest();
@@ -12825,6 +12718,7 @@ private:
   kj::Timer& timer;
   const uint32_t timeoutMs, announceDelayMs;
   std::function<kj::Promise<void>()> drainConnections;
+  std::function<void()> cutForwardedAssets;
   static constexpr uint32_t CONNECTION_GRACE_MS = 100;
   double startedAt = 0;
   bool begun = false, emergencyBegun = false, completed = false;
@@ -13916,7 +13810,7 @@ int run(Launch launch) {
   desiredState->onTenants([&tenantView](const std::map<std::string, std::optional<coworkerd::TenantRecord>>& records,
       uint64_t revision, bool known) {
     tenantView.update(records, revision, known);
-    return tenantView.hostOwners();
+    return tenantView.ingressView();
   });
   struct QuotaTasks final: kj::TaskSet::ErrorHandler {
     void taskFailed(kj::Exception&& error) override {
@@ -14342,7 +14236,8 @@ int run(Launch launch) {
   std::unique_ptr<coworkerd::ForwardingLoops> forwarding;
   DrainController drain(server, runtime, *membership, shards, logPort, alarmSchedule, timer,
       server.placementConfig().drainAnnounceDelayMsForTest,
-      [&]() { return forwarding ? forwarding->drain() : httpServer.drain(); });
+      [&]() { return forwarding ? forwarding->drain() : httpServer.drain(); },
+      [&]() { if (forwarding) forwarding->cutIngressAssets(); });
   // Another process holds this node's id: it writes the node's usage objects from now on, this one none (not even the
   // drain's last flush), then this one drains and exits.
   membership->onIdentityTaken([&drain, &tenantUsage](std::string reason) {
@@ -14423,7 +14318,8 @@ int run(Launch launch) {
         httpOverCapnpFactory, desiredState->ingressRoutingPublication(),
         std::move(listenPlan), forwardingCount, server.placementConfig().ingressKeepalive, invocationSockets,
         runtime.invocationMemoryBudget(), &bindingRpc, bindingLoopAddresses, std::move(peerConfig),
-        environmentUnsigned("COWORKERD_FORWARDING_HEADER_FOR_TEST", 0, 1) == 1);
+        environmentUnsigned("COWORKERD_FORWARDING_HEADER_FOR_TEST", 0, 1) == 1,
+        coworkerd::ForwardingAssetConfig{server.assetReader(), server.assetStatistics(), server.assetTtlMs()});
     peerForwarder.setExtraMessageCounts([&forwarding]() {
       return forwarding ? std::pair{forwarding->peerMessagesSent(), forwarding->peerMessagesReceived()}
                         : std::pair<uint64_t, uint64_t>{0, 0};
@@ -14475,6 +14371,7 @@ int run(Launch launch) {
       .exclusiveJoin(alarmSchedule.run())
       .exclusiveJoin(coworkerd::eventLoopTrace::runTimer(timer))
       // A draining Server applies no further deployment change: the desired state's poll stops at the announcement.
+      .exclusiveJoin(desiredState->watchPackageOwner())
       .exclusiveJoin(desiredState->run().exclusiveJoin(drain.started())
           .then([]() -> kj::Promise<void> { return kj::NEVER_DONE; }))
       .exclusiveJoin(drain.signals(shutdown.addBranch(), *shutdownSignals, io.unixEventPort))
