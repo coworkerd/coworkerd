@@ -4529,15 +4529,21 @@ struct DurableLogChannelTest {
     }
     // Hold the write-drain boundary: rejecting the old seed only proves the
     // new epoch was registered, not that its log descriptor has been opened.
-    KJ_REQUIRE(!log.logWriting && log.pendingLogAppends.empty() && !log.logFlushRequested);
-    log.logWriting = true;
-    KJ_DEFER({ log.logWriting = false; log.driveLogWrites(); });
+    onLog(port, [](DurableLog& log) {
+      KJ_REQUIRE(!log.logWriting && log.pendingLogAppends.empty() && !log.logFlushRequested);
+      log.logWriting = true;
+    });
+    KJ_DEFER(onLog(port, [](DurableLog& log) { log.logWriting = false; log.driveLogWrites(); }));
     during(late, [&] { port.setNodeEpoch(2); });
-    KJ_REQUIRE(log.registeredEpoch == 2 && log.nodeEpoch == 1 && log.epochChanging);
-    log.logWriting = false;
-    log.driveLogWrites();
+    onLog(port, [](DurableLog& log) {
+      KJ_REQUIRE(log.registeredEpoch == 2 && log.nodeEpoch == 1 && log.epochChanging);
+      log.logWriting = false;
+      log.driveLogWrites();
+    });
     io.provider->getTimer().timeoutAfter(10 * kj::SECONDS, kj::mv(epochTwoWritten.promise)).wait(io.waitScope);
-    KJ_REQUIRE(log.nodeEpoch == 2 && log.registeredEpoch == 2 && !log.epochChanging);
+    onLog(port, [](DurableLog& log) {
+      KJ_REQUIRE(log.nodeEpoch == 2 && log.registeredEpoch == 2 && !log.epochChanging);
+    });
     owner.nodeEpoch = 2;
     for (char name : {'7', '8'}) {
       // Another format of the store: nothing of this node's is published there, and the node is told once.
