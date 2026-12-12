@@ -200,8 +200,17 @@ public:
     return true;
   }
 
+  // Claim once before admission. A retry of an unopened process stays inside
+  // that admission and cannot claim the same frame a second time.
+  bool beginDelivery(Owner expected, uint64_t position) {
+    if (!alive(expected) || pendingApplication != position || delivering) return false;
+    delivering = true;
+    return true;
+  }
+
   bool complete(Owner expected, uint64_t position) {
-    if (expected != owner || pendingApplication != position || closed) return false;
+    if (!alive(expected) || pendingApplication != position || !delivering) return false;
+    delivering = false;
     pendingApplication.reset();
     return true;
   }
@@ -209,6 +218,7 @@ public:
   void fence(Owner expected) {
     if (expected != owner) return;
     closed = true;
+    delivering = false;
     home.reset();
     pendingApplication.reset();
     pendingAnswer.reset();
@@ -221,6 +231,7 @@ private:
   std::optional<std::pair<std::string, std::string>> automaticResponse;
   uint64_t lastFrame = 0, lastApplicationFrame = 0;
   std::optional<uint64_t> pendingApplication, pendingAnswer;
+  bool delivering = false;
   bool closed = false;
   bool adopted = false;
 };

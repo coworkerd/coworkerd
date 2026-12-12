@@ -663,6 +663,13 @@ struct DurableLogChannelTest {
     exercise(R"({"code":"DO_CODE_UPDATED"})", "DO_CODE_UPDATED");
     exercise(R"({"code":"UNKNOWN"})", "");
     exercise("invalid", "");
+    exercise(R"({"code":"CPU_LIMIT_EXCEEDED\u0000suffix"})", "");
+    for (auto code : {"CPU_LIMIT_EXCEEDED", "MEMORY_LIMIT_EXCEEDED", "PROCESS_MEMORY_PRESSURE", "DO_CODE_UPDATED"}) {
+      auto refusal = managedSocketRefusal(code);
+      KJ_REQUIRE(!refusal.delivered && refusal.terminalCode == code);
+    }
+    auto stale = managedSocketRefusal("DO_SHARD_EPOCH_MISMATCH");
+    KJ_REQUIRE(!stale.delivered && stale.terminalCode.empty());
   }
 
   static void webSocketUploadBudget() {
@@ -793,7 +800,14 @@ struct DurableLogChannelTest {
     KJ_REQUIRE(!socket.handoffPosition(staleOwner, home.generation), "a stale owner cannot hand off");
     const auto application = socket.receive(owner, "message");
     KJ_REQUIRE(!socket.handoffPosition(owner, home.generation), "an application frame is still in flight");
+    KJ_REQUIRE(!socket.complete(owner, application.position), "no event was admitted");
+    KJ_REQUIRE(!socket.beginDelivery(staleOwner, application.position));
+    KJ_REQUIRE(!socket.beginDelivery(owner, application.position + 1));
+    KJ_REQUIRE(socket.beginDelivery(owner, application.position));
+    KJ_REQUIRE(!socket.beginDelivery(owner, application.position), "a replay cannot admit another event");
+    KJ_REQUIRE(!socket.handoffPosition(owner, home.generation));
     KJ_REQUIRE(socket.complete(owner, application.position));
+    KJ_REQUIRE(!socket.beginDelivery(owner, application.position));
     KJ_REQUIRE(socket.handoffPosition(owner, home.generation) == application.position);
     KJ_REQUIRE(socket.configure(owner, home, std::pair{std::string("ping"), std::string("pong")}));
     const auto automatic = socket.receive(owner, "ping");
@@ -801,7 +815,11 @@ struct DurableLogChannelTest {
     KJ_REQUIRE(!socket.handoffPosition(owner, home.generation), "an automatic reply is still in flight");
     KJ_REQUIRE(socket.answered(owner, automatic.position, 1000));
     KJ_REQUIRE(socket.handoffPosition(owner, home.generation) == automatic.position);
+    const auto last = socket.receive(owner, "last");
+    KJ_REQUIRE(socket.beginDelivery(owner, last.position));
     socket.fence(owner);
+    KJ_REQUIRE(!socket.complete(owner, last.position));
+    KJ_REQUIRE(!socket.beginDelivery(owner, last.position));
     KJ_REQUIRE(!socket.handoffPosition(owner, home.generation), "a fenced connection cannot hand off");
   }
 
@@ -815,6 +833,7 @@ struct DurableLogChannelTest {
     const auto current = socket.receive(owner, "message");
     KJ_REQUIRE(current.action == Action::FORWARD && current.position == 1);
     KJ_REQUIRE(!socket.canPark(owner, first, current.position));
+    KJ_REQUIRE(socket.beginDelivery(owner, current.position));
     KJ_REQUIRE(socket.complete(owner, current.position));
     KJ_REQUIRE(!socket.canPark(staleOwner, first, current.position));
     KJ_REQUIRE(!socket.canPark(owner, first, current.position - 1));
@@ -824,6 +843,7 @@ struct DurableLogChannelTest {
     KJ_REQUIRE(!socket.authorized(owner, first));
     const auto automatic = socket.receive(owner, "ping");
     KJ_REQUIRE(automatic.action == Action::ANSWER && automatic.answer == "pong");
+    KJ_REQUIRE(!socket.beginDelivery(owner, automatic.position));
     KJ_REQUIRE(!socket.complete(owner, automatic.position));
     KJ_REQUIRE(socket.answered(owner, automatic.position, 1000));
 
@@ -833,6 +853,8 @@ struct DurableLogChannelTest {
     const auto* restored = socket.parked(owner);
     KJ_REQUIRE(restored && restored->tags == saved.tags && restored->attachment == saved.attachment);
     KJ_REQUIRE(restored->autoResponseTime == 1000);
+    KJ_REQUIRE(!socket.beginDelivery(owner, current.position));
+    KJ_REQUIRE(socket.beginDelivery(owner, wake.position));
     KJ_REQUIRE(!socket.complete(staleOwner, wake.position));
     socket.adopt(staleOwner, next);
     KJ_REQUIRE(!socket.authorized(owner, next));
@@ -840,6 +862,7 @@ struct DurableLogChannelTest {
     KJ_REQUIRE(socket.authorized(owner, next));
     KJ_REQUIRE(socket.adoptable(owner, next) == restored);
     KJ_REQUIRE(!socket.adoptable(owner, first));
+    KJ_REQUIRE(!socket.beginDelivery(owner, wake.position), "adoption cannot reopen delivery");
     KJ_REQUIRE(socket.complete(owner, wake.position));
     KJ_REQUIRE(!socket.park(owner, first, wake.position, saved));
     KJ_REQUIRE(socket.park(owner, next, wake.position, saved));

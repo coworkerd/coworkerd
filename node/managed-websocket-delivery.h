@@ -9,6 +9,15 @@
 
 namespace coworkerd {
 
+// Only the registry can resolve the socket to an object, facet and last
+// automatic response time. This request owns no connection or payload.
+struct ManagedWebSocketDelivery {
+  std::string id;
+  ParkedWebSocket::Owner owner;
+  uint64_t position;
+  ManagedWebSocketFrame metadata;
+};
+
 struct DurableSocketResult {
   bool delivered = false;
   std::string terminalCode;
@@ -16,6 +25,13 @@ struct DurableSocketResult {
 
 inline bool socketLimitCode(std::string_view code) {
   return code == "CPU_LIMIT_EXCEEDED" || code == "MEMORY_LIMIT_EXCEEDED" || code == "PROCESS_MEMORY_PRESSURE";
+}
+
+// Admission and a refusal from an already opened home use the same close
+// policy. Never forward an arbitrary response string as a close reason.
+inline DurableSocketResult managedSocketRefusal(std::string_view code) {
+  if (socketLimitCode(code) || code == "DO_CODE_UPDATED") return {false, std::string(code)};
+  return {};
 }
 
 // The owner of the native HTTP capability also owns the upload. Only the
@@ -33,9 +49,10 @@ inline kj::Promise<DurableSocketResult> deliverManagedWebSocketFrame(
     auto value = message.initRoot<capnp::JsonValue>();
     capnp::JsonCodec().decodeRaw(kj::arrayPtr(result.body.data(), result.body.size()), value);
     auto code = coworkerd::json::field(value.asReader(), "code");
-    if (code.isString() &&
-        (socketLimitCode(code.getString().cStr()) || code.getString() == "DO_CODE_UPDATED"))
-      co_return DurableSocketResult{false, code.getString().cStr()};
+    if (code.isString()) {
+      auto text = code.getString();
+      co_return managedSocketRefusal(std::string_view(text.begin(), text.size()));
+    }
   } catch (const kj::Exception&) {}
   co_return DurableSocketResult{};
 }

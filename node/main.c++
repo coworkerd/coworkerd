@@ -484,7 +484,7 @@ struct DurableSocketEvent {
   DurableTarget::SocketEvent socket;
 };
 using DurableSocketDispatch = std::function<kj::Promise<DurableSocketResult>(
-    DurableSocketEvent, kj::Own<coworkerd::ManagedWebSocketUpload>)>;
+    coworkerd::ManagedWebSocketDelivery, kj::Own<coworkerd::ManagedWebSocketUpload>)>;
 kj::Promise<void> waitForSocketTestGate(kj::Timer& timer, fs::path marker) {
   std::error_code error;
   while (fs::exists(marker, error)) co_await timer.afterDelay(20 * kj::MILLISECONDS);
@@ -5076,6 +5076,12 @@ public:
   std::string_view managedId() const override {
     return managed ? std::string_view(identity.invocationId) : std::string_view();
   }
+  std::optional<DurableSocketEvent> beginDelivery(const coworkerd::ManagedWebSocketDelivery& frame) {
+    if (!managed || frame.id != identity.invocationId || !managed->beginDelivery(frame.owner, frame.position))
+      return std::nullopt;
+    return DurableSocketEvent{durableObject, {identity.invocationId, frame.position, managedFacet,
+        managed->autoResponseTime(), frame.metadata}};
+  }
   const char* managedRoute() const override {
     if (managedInput && managedInput->peerHttpReleased) return "peer-transport";
     if (!managedInput || !managedInput->reader.committed()) return "managed";
@@ -5523,8 +5529,7 @@ private:
       if (!closingFrame) ++toWorker;
       auto upload = kj::heap<coworkerd::ManagedWebSocketUpload>(std::move(credit), kj::mv(message),
           !disconnected && syntheticClose == SyntheticClose::NONE, transportError);
-      DurableSocketEvent event{durableObject, {identity.invocationId, action.position, managedFacet,
-          managed->autoResponseTime(), upload->metadata()}};
+      coworkerd::ManagedWebSocketDelivery event{identity.invocationId, managedOwner, action.position, upload->metadata()};
       const auto result = co_await dispatchManaged(std::move(event), kj::mv(upload));
       managed->complete(managedOwner, action.position);
       notifyHandoffProgress();
@@ -8947,19 +8952,29 @@ public:
     }
   }
 
-  kj::Promise<BindingDispatch::Dispatched> dispatchLocalEvent(Request request, uint32_t shard,
+  struct LocalEventResult {
+    std::optional<InvocationRejection> refusal;
+    BindingDispatch::Dispatched dispatched{nullptr};
+  };
+
+  // Node events never move to another home during admission. Preserve the
+  // refusal as data so a socket owner never needs to send a rejected frame.
+  kj::Promise<LocalEventResult> prepareLocalEvent(Request request, uint32_t shard, double deadline,
       const coworkerd::DurableAlarm* alarm = nullptr) {
     Line line{request.workerId, {}, "node", "local", {}};
-    const auto deadline = server.rootDeadline();
     std::string code, reason;
     auto version = checked(request, line, code, reason);
     if (!version || request.target.shard != shard ||
         shards.heldShardEpoch(request.target.namespaceId, shard) != request.target.shardEpoch) {
-      const auto refusal = version ? server.refusal("DO_SHARD_EPOCH_MISMATCH", "the event shard changed", 409)
-                                   : server.refusal(code, reason, 409);
-      co_return BindingDispatch::Dispatched{rejectedDispatcher(factory, headerTable, refusal, deadline)};
+      co_return LocalEventResult{version ? server.refusal("DO_SHARD_EPOCH_MISMATCH", "the event shard changed", 409)
+                            : server.refusal(code, reason, 409)};
     }
-    auto ran = co_await runHere(std::move(request), std::move(version), line, monotonicTimeMs(), deadline, alarm);
+    co_return co_await runHere(std::move(request), std::move(version), line, monotonicTimeMs(), deadline, alarm);
+  }
+
+  kj::Promise<BindingDispatch::Dispatched> dispatchLocalAlarm(Request request, const coworkerd::DurableAlarm& alarm) {
+    const auto deadline = server.rootDeadline();
+    auto ran = co_await prepareLocalEvent(std::move(request), alarm.shard, deadline, &alarm);
     if (ran.refusal)
       co_return BindingDispatch::Dispatched{rejectedDispatcher(factory, headerTable, *ran.refusal, deadline)};
     co_return kj::mv(ran.dispatched);
@@ -9069,11 +9084,6 @@ private:
     double recovered = 0;
     bool retriedOpen = false;
   };
-  struct Ran {
-    std::optional<InvocationRejection> refusal;
-    BindingDispatch::Dispatched dispatched{nullptr};
-  };
-
   // The checks before the shard: the hop limit, the version and its class's namespace, the tenant; the object's shard.
   std::shared_ptr<const VersionDefinition> checked(Request& request, Line& line, std::string& code,
       std::string& reason) {
@@ -9113,7 +9123,7 @@ private:
   }
 
   // The request on this node's durable process for the object (the shard is this node's).
-  kj::Promise<Ran> runHere(Request request, std::shared_ptr<const VersionDefinition> version, Line line, double started,
+  kj::Promise<LocalEventResult> runHere(Request request, std::shared_ptr<const VersionDefinition> version, Line line, double started,
       double deadline, const coworkerd::DurableAlarm* alarm = nullptr,
       std::shared_ptr<coworkerd::ProcessCall> retired = {}) {
     const auto target = request.target;
@@ -9123,7 +9133,7 @@ private:
     auto refused = [&](const InvocationRejection& refusal) {
       server.observeLocalRefusal(refusal, "durableObject");
       log(line, target, nullptr, refusal.status, refusal.code, started);
-      return Ran{refusal};
+      return LocalEventResult{refusal};
     };
     if (target.platformClass) {
       const auto* definition = server.platformDefinition(target.platformClass->definition);
@@ -9263,7 +9273,8 @@ private:
             co_return co_await runHere(std::move(request), requestedVersion, std::move(line),
                 started, deadline, alarm, std::move(previous));
           }
-          co_return Ran{std::nullopt, {rejectedDispatcher(factory, headerTable, refusal, deadline, target.isDatabase())}};
+          if (target.socket) co_return LocalEventResult{std::move(refusal)};
+          co_return LocalEventResult{std::nullopt, {rejectedDispatcher(factory, headerTable, refusal, deadline, target.isDatabase())}};
         }
         slot->decide(true);
       }
@@ -9274,7 +9285,7 @@ private:
       } else if (request.allocation && request.callerObjectId.empty()) {
         slot->socketHandoffParent = server.socketHandoffParent(*request.allocation);
       }
-      co_return Ran{std::nullopt, BindingDispatch::Dispatched{std::move(opened.dispatcher), std::move(opened.ready)}};
+      co_return LocalEventResult{std::nullopt, BindingDispatch::Dispatched{std::move(opened.dispatcher), std::move(opened.ready)}};
     } catch (const coworkerd::DurableAttemptMemoryRefused&) {
       co_return refused(server.durableStartRefusal(
           coworkerd::PreExecutionRefusal::CAPACITY, "node attempt memory"));
@@ -9436,7 +9447,7 @@ kj::Promise<coworkerd::AlarmResult> fireDurableAlarm(DurableDispatch& durable, S
   try {
     request.target.shardEpoch = route.epoch;
     request.target.dataEpoch = route.dataEpoch;
-    auto dispatched = co_await durable.dispatchLocalEvent(std::move(request), alarm.shard, &alarm);
+    auto dispatched = co_await durable.dispatchLocalAlarm(std::move(request), alarm);
     answer = co_await collectObjectResponse(kj::mv(dispatched), factory, headerTable, DURABLE_ALARM_PATH, "{}");
   } catch (const kj::Exception& error) {
     co_return coworkerd::AlarmResult{coworkerd::AlarmOutcome::UNAVAILABLE, 0,
@@ -9479,31 +9490,39 @@ kj::Promise<coworkerd::AlarmResult> fireDurableAlarm(DurableDispatch& durable, S
 
 // Admission needs the object, delivery position and frame metadata only. In
 // particular it cannot retain the decoder buffer or release its byte credit.
-kj::Promise<std::optional<BindingDispatch::Dispatched>> prepareDurableSocket(
-    DurableDispatch& durable, ServerCore& server, DurableSocketEvent event, BindingDispatch::LocalOpen open) {
-  auto owner = server.namespaceOwner(event.object.namespaceId);
-  if (!owner || !owner->active() || owner->isDatabase()) co_return std::nullopt;
+kj::Promise<DurableDispatch::LocalEventResult> prepareDurableSocket(
+    DurableDispatch& durable, ServerCore& server, coworkerd::ManagedWebSocketDelivery frame,
+    BindingDispatch::LocalOpen open) {
+  auto event = [&]() -> std::optional<DurableSocketEvent> {
+    auto* relay = dynamic_cast<WebSocketRelay*>(server.webSockets().managedSocket(frame.id));
+    return relay ? relay->beginDelivery(frame) : std::nullopt;
+  }();
+  if (!event)
+    co_return DurableDispatch::LocalEventResult{server.refusal("DO_UNAVAILABLE", "the socket frame is no longer pending", 409)};
+  auto owner = server.namespaceOwner(event->object.namespaceId);
+  if (!owner || !owner->active() || owner->isDatabase())
+    co_return DurableDispatch::LocalEventResult{server.refusal("DO_NAMESPACE_UNAVAILABLE", "the socket namespace is unavailable", 409)};
   DurableDispatch::Request request;
   request.workerId = owner->workerId;
-  request.target.namespaceId = event.object.namespaceId;
-  request.target.objectId = event.object.objectId;
+  request.target.namespaceId = event->object.namespaceId;
+  request.target.objectId = event->object.objectId;
   request.target.className = owner->className;
   request.target.tenant = owner->tenant;
-  request.target.dataEpoch = event.object.dataEpoch;
-  request.target.shardEpoch = event.object.shardEpoch;
-  request.target.socket = std::move(event.socket);
+  request.target.dataEpoch = event->object.dataEpoch;
+  request.target.shardEpoch = event->object.shardEpoch;
+  request.target.socket = std::move(event->socket);
   request.localOpen = std::move(open);
-  co_return co_await durable.dispatchLocalEvent(std::move(request), event.object.shard);
+  co_return co_await durable.prepareLocalEvent(std::move(request), event->object.shard, server.rootDeadline());
 }
 
 kj::Promise<DurableSocketResult> deliverDurableSocket(
-    kj::Promise<std::optional<BindingDispatch::Dispatched>> preparation,
+    kj::Promise<DurableDispatch::LocalEventResult> preparation,
     capnp::HttpOverCapnpFactory& factory, const kj::HttpHeaderTable& headers,
     kj::Own<coworkerd::ManagedWebSocketUpload> upload) {
   auto opened = co_await preparation;
-  if (!opened) co_return DurableSocketResult{};
-  auto ready = kj::mv(opened->ready).eagerlyEvaluate([](kj::Exception&&) {});
-  auto getHttp = opened->dispatcher.getHttpServiceRequest().send();
+  if (opened.refusal) co_return coworkerd::managedSocketRefusal(opened.refusal->code);
+  auto ready = kj::mv(opened.dispatched.ready).eagerlyEvaluate([](kj::Exception&&) {});
+  auto getHttp = opened.dispatched.dispatcher.getHttpServiceRequest().send();
   co_return co_await coworkerd::deliverManagedWebSocketFrame(getHttp.getHttp(), factory, headers, kj::mv(upload));
 }
 
@@ -14053,8 +14072,8 @@ int run(Launch launch) {
     };
   }
   server.setDurableSocketDispatch([&durable, &server, &httpOverCapnpFactory, &headerTable, socketOpen](
-      DurableSocketEvent event, kj::Own<coworkerd::ManagedWebSocketUpload> upload) {
-    return deliverDurableSocket(prepareDurableSocket(durable, server, std::move(event), socketOpen),
+      coworkerd::ManagedWebSocketDelivery frame, kj::Own<coworkerd::ManagedWebSocketUpload> upload) {
+    return deliverDurableSocket(prepareDurableSocket(durable, server, std::move(frame), socketOpen),
         httpOverCapnpFactory, *headerTable, kj::mv(upload));
   });
   alarmSchedule.setAlarmTakeoverHook([&shards, &server](std::string ns, uint32_t shard, uint32_t waited) {
