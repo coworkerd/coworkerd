@@ -1320,15 +1320,58 @@ void testPurposeAndBudget() {
         "custom purpose must hand off directly to its registered owner loop");
   }
 
-  // 3. Legacy 0.6.3 session (NO X-Coworkerd-Peer-Purpose header): works in full!
+  // 2b. Purpose = "durable-log" while nobody owns it (before the log registers, after it has gone): the accepting loop
+  //     answers 503 and serves no session for it; the CONNECT keeps no place in the inbound budget, its socket none
+  //     once it is closed.
+  {
+    purposeRouter->clearOwner(coworkerd::PEER_PURPOSE_DURABLE_LOG);
+    const auto quiet = [&]() {
+      const auto budget = inboundBudget->snapshot();
+      return budget.pendingHandshakes == 0 && budget.activeSessions == 0 &&
+          sockets->snapshot().owned(coworkerd::InvocationSocket::PEER_INBOUND) == 0;
+    };
+    const auto settle = [&](const char* what) {
+      for (int i = 0; i < 1000 && !quiet(); ++i) timer.afterDelay(5 * kj::MILLISECONDS).wait(io.waitScope);
+      const auto budget = inboundBudget->snapshot();
+      KJ_REQUIRE(quiet(), what, budget.pendingHandshakes, budget.activeSessions,
+          sockets->snapshot().owned(coworkerd::InvocationSocket::PEER_INBOUND));
+    };
+    settle("the sessions before are not given back");
+    const auto handled = durabilityHandled.load();
+    {
+      coworkerd::PeerSessionPool durPool(io.provider->getNetwork(), timer, *headerTable, directory,
+          authClient, sockets, coworkerd::PEER_PURPOSE_DURABLE_LOG, 0);
+      std::string refusal;
+      try {
+        durPool.getSession("node-b", peerAddr, peerAddr + "#1", 3000).wait(io.waitScope);
+      } catch (const kj::Exception& error) {
+        refusal = error.getDescription().cStr();
+      }
+      KJ_REQUIRE(refusal.find("statusCode = 503") != std::string::npos,
+          "a CONNECT for the durable log without an owner must be refused with 503", refusal.c_str());
+    }
+    settle("a refused CONNECT for the durable log keeps what it took");
+    KJ_REQUIRE(durabilityHandled.load() == handled && legacyHooks->durableLogs.load() == 0);
+    purposeRouter->setOwner(coworkerd::PEER_PURPOSE_DURABLE_LOG, durabilityInbox);
+  }
+
+  // 3. Legacy 0.6.3 session (NO X-Coworkerd-Peer-Purpose header): serves every call but the durable log's, which only
+  //    the log's own loop serves (purpose "durable-log"); the forwarding loop does not pass them to the control loop.
   {
     coworkerd::PeerSessionPool legacyPool(io.provider->getNetwork(), timer, *headerTable, directory,
         authClient, sockets, "", 0);
     auto sess = legacyPool.getSession("node-b", peerAddr, peerAddr + "#1", 3000).wait(io.waitScope);
     sess->client().keepAliveRequest().send().wait(io.waitScope);
-    auto logRes = sess->client().openDurableLogRequest().send().wait(io.waitScope);
-    KJ_REQUIRE(logRes.getSink().appendRequest().send().wait(io.waitScope).getAccepted() == 1);
-    KJ_REQUIRE(sess->client().fetchDurableTailRequest().send().wait(io.waitScope).getResult().getFirstSeq() == 1);
+    const auto unimplemented = [&](auto request) {
+      try {
+        request.send().wait(io.waitScope);
+      } catch (const kj::Exception& error) {
+        return error.getType() == kj::Exception::Type::UNIMPLEMENTED;
+      }
+      return false;
+    };
+    KJ_REQUIRE(unimplemented(sess->client().openDurableLogRequest()) &&
+        unimplemented(sess->client().fetchDurableTailRequest()), "a session without a purpose serves the log's calls");
     KJ_REQUIRE(sess->client().openObjectInvocationRequest().send().wait(io.waitScope).getResult().isAccepted());
     auto invReq = sess->client().openInvocationRequest();
     auto inv = invReq.initInvocation();
@@ -1348,9 +1391,9 @@ void testPurposeAndBudget() {
     pin.setContentHash(KEY1_SECRET.c_str());
     pin.setDefinitionHash(KEY1_SECRET.c_str());
     KJ_REQUIRE(invReq.send().wait(io.waitScope).getResult().isAccepted());
-    KJ_REQUIRE(legacyHooks->durableLogs.load() == 1 && legacyHooks->durableTails.load() == 1 &&
+    KJ_REQUIRE(legacyHooks->durableLogs.load() == 0 && legacyHooks->durableTails.load() == 0 &&
         legacyHooks->objectOpens.load() == 1 && legacyHooks->invocationOpens.load() == 1,
-        "headerless 0.6.3 peer session must serve every PeerServer RPC in full");
+        "headerless 0.6.3 peer session must serve every PeerServer RPC but the log's");
   }
 
   // 4. Management HTTP with Authorization header through a forwarding loop's

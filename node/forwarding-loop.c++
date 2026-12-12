@@ -25,7 +25,6 @@
 #include <netdb.h>
 #include <netinet/tcp.h>
 #include <pthread.h>
-#include <strings.h>
 #include <sys/socket.h>
 #include <thread>
 
@@ -424,16 +423,6 @@ kj::StringPtr boundedPeerDetail(const kj::Exception& error) {
       ? kj::StringPtr("execution failure detail exceeded metadata limit") : text;
 }
 
-std::string findPeerHeaderValue(const kj::HttpHeaders& headers, std::string_view key) {
-  std::string found;
-  headers.forEach([&](kj::StringPtr name, kj::StringPtr value) {
-    if (name.size() == key.size() && strncasecmp(name.cStr(), key.data(), key.size()) == 0) {
-      found.assign(value.cStr(), value.size());
-    }
-  });
-  return found;
-}
-
 class RejectConnectService final: public kj::HttpService {
 public:
   RejectConnectService(const kj::HttpHeaderTable& headerTable, uint status, const char* text)
@@ -688,21 +677,6 @@ public:
     liveness->receivedPing();
     syncCounters();
     return kj::READY_NOW;
-  }
-
-  kj::Promise<void> openDurableLog(OpenDurableLogContext context) override {
-    auto req = legacy().openDurableLogRequest();
-    req.setSession(context.getParams().getSession());
-    auto res = co_await req.send();
-    context.getResults().setSink(res.getSink());
-    context.getResults().setPersistentAppend(res.getPersistentAppend());
-  }
-
-  kj::Promise<void> fetchDurableTail(FetchDurableTailContext context) override {
-    auto req = legacy().fetchDurableTailRequest();
-    req.setRequest(context.getParams().getRequest());
-    auto res = co_await req.send();
-    context.getResults().setResult(res.getResult());
   }
 
   kj::Promise<void> openObjectInvocation(OpenObjectInvocationContext context) override;
@@ -2230,19 +2204,20 @@ kj::Promise<void> servePeerConnection(LoopPeerRuntime& runtime, kj::Own<kj::Asyn
         return kj::heap<RejectConnectService>(*runtime.headerTable, 503, "Service Unavailable");
       }
     }
-    const auto purpose = findPeerHeaderValue(req.headers, PEER_PURPOSE_HEADER);
-    if (runtime.purposeRouter) {
-      if (auto ownerInbox = runtime.purposeRouter->ownerFor(purpose)) {
-        KJ_IF_SOME(rawFd, stream->getFd()) {
-          int dupFd = -1;
-          KJ_SYSCALL(dupFd = fcntl(rawFd, F_DUPFD_CLOEXEC, 0));
-          handoffFd = kj::OwnFd(dupFd);
-          handoffInbox = std::move(ownerInbox);
-          handoffSlot = std::move(slot);
-          handoffSuspended = req.suspend();
-          return kj::none;
-        }
+    const auto purpose = peerHeader(req.headers, PEER_PURPOSE_HEADER);
+    if (auto ownerInbox = runtime.purposeRouter ? runtime.purposeRouter->ownerFor(purpose) : nullptr) {
+      KJ_IF_SOME(rawFd, stream->getFd()) {
+        int dupFd = -1;
+        KJ_SYSCALL(dupFd = fcntl(rawFd, F_DUPFD_CLOEXEC, 0));
+        handoffFd = kj::OwnFd(dupFd);
+        handoffInbox = std::move(ownerInbox);
+        handoffSlot = std::move(slot);
+        handoffSuspended = req.suspend();
+        return kj::none;
       }
+    } else if (peerPurposeNeedsOwner(purpose)) {
+      // The slot goes back now, the socket's place when the connection ends.
+      return kj::heap<RejectConnectService>(*runtime.headerTable, 503, "Service Unavailable");
     }
     return kj::heap<LoopPeerConnectService>(
         runtime.peerControl, *runtime.headerTable, runtime.factory, runtime.native,

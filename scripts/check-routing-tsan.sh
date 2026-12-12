@@ -81,4 +81,4 @@ ctest --test-dir "$build" --no-tests=error --output-on-failure --repeat until-fa
   -R '^durable-(peer-journal(-controls|-worker|-credit|-epoch)?|persistent-peer-append(-queue-limit)?|protected-peer-controls)$'
 # The durable log on its thread, with the control loop's end of it.
 ctest --test-dir "$build" --no-tests=error --output-on-failure -R \
-  '^(node-loop-mailbox-.*|durable-(shard-leaves|epoch-command|bounded-stop|process-end|seed-boundary|object-(news|boundary)|peer-(boundary|limits)|log-(ends-in-flight|cannot-go-on|stands-still|loop-trace)))$'
+  '^(node-loop-mailbox-.*|durable-(shard-leaves|epoch-command|bounded-stop|process-end|seed-boundary|object-(news|boundary)|peer-(sessions(-end)?|inbox)|log-(ends-in-flight|cannot-go-on|stands-still|loop-trace)))$'
