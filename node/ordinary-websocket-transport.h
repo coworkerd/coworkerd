@@ -164,13 +164,14 @@ private:
 
   void watchPausedRead(bool towardWorker, uint64_t token) {
     auto& slot = *(towardWorker ? handoff->reads.fromClient : handoff->reads.fromWorker);
-    KJ_IF_SOME(pending, slot.waitIfStarted()) {
-      tasks.add(handoff->terminalWatches.wrap(kj::mv(pending)).then([this, token, towardWorker] {
-        if (!handoff->offer || token != handoff->lastToken) return;
-        auto& read = *(towardWorker ? handoff->reads.fromClient : handoff->reads.fromWorker);
-        if (read.terminalPending()) fenceHandoff();
-      }).catch_([](kj::Exception&&) {}));
-    }
+    auto& source = towardWorker ? *outer : *inner;
+    // A pump that just drained a write may not have started its next read.
+    // Retain one read in either case so a terminal frame can cancel the offer.
+    tasks.add(handoff->terminalWatches.wrap(slot.wait(source)).then([this, token, towardWorker] {
+      if (!handoff->offer || token != handoff->lastToken) return;
+      auto& read = *(towardWorker ? handoff->reads.fromClient : handoff->reads.fromWorker);
+      if (read.terminalPending()) fenceHandoff();
+    }).catch_([](kj::Exception&&) {}));
   }
 
   kj::Promise<void> pauseAtHandoff(bool towardWorker) {

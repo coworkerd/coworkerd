@@ -352,23 +352,30 @@ void relayHandoffPause(kj::WaitScope& wait) {
         transferred->fromWorker->take().get<kj::String>() == "worker retained");
     KJ_REQUIRE(!oldClientRead.poll(wait) && !oldWorkerRead.poll(wait));
   }
-  {
+  for (bool writeInFlight : {false, true}) {
     kj::TimerImpl timer(kj::origin<kj::TimePoint>());
     auto client = kj::newWebSocketPipe(), worker = kj::newWebSocketPipe();
     OrdinaryWebSocketTransport relay(timer, *client.ends[1], *worker.ends[0], true, false,
         {.preserveHandoffReads = true});
     auto running = relay.run();
     KJ_REQUIRE(!running.poll(wait));
+    if (writeInFlight) client.ends[0]->send("drain this write"_kj).wait(wait);
     auto prepared = relay.prepareHandoff(4);
-    const WebSocketHandoffWatermark initial{};
-    KJ_REQUIRE(prepared.has_value() && prepared->wait(wait) == initial);
+    KJ_REQUIRE(prepared.has_value());
+    if (writeInFlight) {
+      KJ_REQUIRE(!prepared->poll(wait));
+      KJ_REQUIRE(worker.ends[1]->receive().wait(wait).get<kj::String>() == "drain this write");
+    }
+    const WebSocketHandoffWatermark boundary{writeInFlight ? 1u : 0u, 0};
+    KJ_REQUIRE(prepared->wait(wait) == boundary);
     auto closing = client.ends[0]->close(1000, "close during pause");
+    KJ_REQUIRE(closing.poll(wait), "a paused pump must read the next frame after draining its previous write");
     closing.wait(wait);
     auto receiving = worker.ends[1]->receive();
     KJ_REQUIRE(receiving.poll(wait), "close must resume the old transport without waiting for registry acknowledgment");
     const auto observed = receiving.wait(wait);
     KJ_REQUIRE(observed.get<kj::WebSocket::Close>().reason == "close during pause");
-    KJ_REQUIRE(!relay.commitHandoff(4, initial).has_value(), "a pending terminal frame must fence the offer");
+    KJ_REQUIRE(!relay.commitHandoff(4, boundary).has_value(), "a pending terminal frame must fence the offer");
     auto acknowledged = worker.ends[1]->close(1000, "close during pause");
     KJ_REQUIRE(client.ends[0]->receive().wait(wait).get<kj::WebSocket::Close>().code == 1000);
     acknowledged.wait(wait);
