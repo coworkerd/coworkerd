@@ -282,7 +282,7 @@ function defaultSuites() {
       configureNode: node => ({ ingressPlacement: false, loadCheck: false, quarantineProcesses: 0,
         placements: [{ workerId: 'remote-object-stall/service', nodeId: 'node-2' }],
         processPool: { count: 1 }, durableObjects: { processes: node === 'node-2' ? 1 : 0, peers: 0 } }),
-      nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: '2',
+      nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: '2', COWORKERD_FORWARDING_HEADER_FOR_TEST: '1',
         COWORKERD_TEST_CONTROL_GATE: '/tmp/control-gate' }),
     } },
     { selected: [['accepting-placement-exit', acceptingNativeExit]], options: {

@@ -414,11 +414,12 @@ the answer after peer submission leaves the attempt uncertain and placement cann
 replay it.
 
 Native capability props, additional relays, socket handoff offers and preparations
-without a transferable grant use the CONTROL adapter. The fallback makes no second
-native submission. The wire caller lease carries the state and time remaining at send;
-each loop initializes its local mirror before it can wait for execution. Child
-completion leaves the parent lease in force. Retained RPC capabilities hold their
-session until release and revoke with that lease.
+without a transferable grant use the CONTROL adapter. Alarm invocations use it at both
+ends because the Binding handoff does not carry the alarm's scheduled time, retry count
+or facet. The fallback makes no second native submission. The wire caller lease carries
+the state and time remaining at send. Each loop initializes its local mirror before it
+can wait for execution. Child completion leaves the parent lease in force. Retained RPC
+capabilities hold their session until release and revoke with that lease.
 
 Object admission and `DurableLogPort::ObjectHold` stay on CONTROL;
 `DurableLog::ObjectHold` stays on the log's loop. In the reservation turn,
