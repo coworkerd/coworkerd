@@ -3230,6 +3230,457 @@ void testLeaseAndJsRpc(bool objectOnly = false) {
   std::cout << "[pass] lease-and-rpc" << std::endl;
 }
 
+void testPublishedPeerMetrics() {
+  auto io = kj::setupAsyncIo();
+  auto& timer = io.provider->getTimer();
+  capnp::ByteStreamFactory bytes;
+  kj::HttpHeaderTable::Builder builder;
+  capnp::HttpOverCapnpFactory factory(bytes, builder, capnp::HttpOverCapnpFactory::LEVEL_2);
+  auto headerTable = builder.build();
+
+  coworkerd::PeerAuth openAuth({}, "node-a", timer);
+  coworkerd::MemberDirectoryPublication directory;
+  auto sockets = std::make_shared<coworkerd::InvocationSocketBudget>(1024, 32);
+
+  class EchoHttpService final: public kj::HttpService {
+  public:
+    explicit EchoHttpService(const kj::HttpHeaderTable& t): t(t) {}
+    kj::Promise<void> request(kj::HttpMethod, kj::StringPtr, const kj::HttpHeaders&,
+        kj::AsyncInputStream&, Response& response) override {
+      kj::HttpHeaders out(t);
+      auto stream = response.send(200, "OK", out, 2);
+      co_await stream->write(kj::StringPtr("ok").asBytes());
+    }
+  private:
+    const kj::HttpHeaderTable& t;
+  };
+
+  class EchoDispatcher final: public rpc::EventDispatcher::Server {
+  public:
+    EchoDispatcher(capnp::HttpOverCapnpFactory& f, const kj::HttpHeaderTable& t): f(f), t(t) {}
+    kj::Promise<void> getHttpService(GetHttpServiceContext context) override {
+      context.initResults().setHttp(f.kjToCapnp(kj::heap<EchoHttpService>(t)));
+      return kj::READY_NOW;
+    }
+    kj::Promise<void> jsRpcSession(JsRpcSessionContext) override { KJ_UNIMPLEMENTED("unused"); }
+  private:
+    capnp::HttpOverCapnpFactory& f;
+    const kj::HttpHeaderTable& t;
+  };
+
+  class ControllablePeerService final: public kj::HttpService {
+  public:
+    ControllablePeerService(capnp::HttpOverCapnpFactory& f, const kj::HttpHeaderTable& t, bool dropOnOpen)
+        : f(f), t(t), dropOnOpen(dropOnOpen) {}
+    kj::Promise<void> request(kj::HttpMethod, kj::StringPtr, const kj::HttpHeaders&,
+        kj::AsyncInputStream&, Response& r) override { return r.sendError(404, "CONNECT", t); }
+    kj::Promise<void> connect(kj::StringPtr, const kj::HttpHeaders&, kj::AsyncIoStream& conn,
+        ConnectResponse& resp, kj::HttpConnectSettings) override {
+      if (holdConnect.exchange(false)) {
+        auto pair = kj::newPromiseAndFulfiller<void>();
+        releaseConnect = kj::mv(pair.fulfiller);
+        KJ_IF_SOME(entered, connectEntered) {
+          entered->fulfill();
+          connectEntered = kj::none;
+        }
+        co_await kj::mv(pair.promise);
+      }
+      kj::HttpHeaders out(t);
+      out.addPtrPtr("X-Coworkerd-Peer-Protocol", "2");
+      resp.accept(200, "OK", out);
+      auto dropSignal = kj::newPromiseAndFulfiller<void>();
+      activeDrops.push_back(kj::mv(dropSignal.fulfiller));
+      auto* dropPtr = activeDrops.back().get();
+      class Peer final: public rpc::PeerServer::Server {
+      public:
+        Peer(capnp::HttpOverCapnpFactory& f, const kj::HttpHeaderTable& t, bool dropOnOpen,
+            kj::PromiseFulfiller<void>* trigger)
+            : f(f), t(t), dropOnOpen(dropOnOpen), trigger(trigger) {}
+        kj::Promise<void> keepAlive(KeepAliveContext) override { return kj::READY_NOW; }
+        kj::Promise<void> openDurableLog(OpenDurableLogContext) override { KJ_UNIMPLEMENTED("unused"); }
+        kj::Promise<void> fetchDurableTail(FetchDurableTailContext) override { KJ_UNIMPLEMENTED("unused"); }
+        kj::Promise<void> openObjectInvocation(OpenObjectInvocationContext) override { KJ_UNIMPLEMENTED("unused"); }
+        kj::Promise<void> openInvocation(OpenInvocationContext context) override {
+          if (dropOnOpen) {
+            if (trigger->isWaiting()) trigger->fulfill();
+            return kj::NEVER_DONE;
+          }
+          context.initResults().initResult().setAccepted(kj::heap<EchoDispatcher>(f, t));
+          return kj::READY_NOW;
+        }
+      private:
+        capnp::HttpOverCapnpFactory& f;
+        const kj::HttpHeaderTable& t;
+        bool dropOnOpen;
+        kj::PromiseFulfiller<void>* trigger;
+      };
+      coworkerd::CoarseTwoPartyServer rpcServer(rpc::PeerServer::Client(
+          kj::heap<Peer>(f, t, dropOnOpen, dropPtr)));
+      co_await rpcServer.accept(conn).exclusiveJoin(kj::mv(dropSignal.promise));
+    }
+
+    void dropAllActive() {
+      for (auto& fulfiller : activeDrops) {
+        if (fulfiller->isWaiting()) fulfiller->fulfill();
+      }
+      activeDrops.clear();
+    }
+
+    std::atomic<bool> holdConnect{false};
+    kj::Maybe<kj::Own<kj::PromiseFulfiller<void>>> connectEntered;
+    kj::Maybe<kj::Own<kj::PromiseFulfiller<void>>> releaseConnect;
+  private:
+    capnp::HttpOverCapnpFactory& f;
+    const kj::HttpHeaderTable& t;
+    bool dropOnOpen;
+    std::vector<kj::Own<kj::PromiseFulfiller<void>>> activeDrops;
+  };
+
+  ControllablePeerService goodPeer(factory, *headerTable, false);
+  ControllablePeerService dropPeer(factory, *headerTable, true);
+  kj::HttpServer goodServer(timer, *headerTable, goodPeer);
+  kj::HttpServer dropServer(timer, *headerTable, dropPeer);
+  auto goodListener = io.provider->getNetwork().parseAddress("127.0.0.1:0").wait(io.waitScope)->listen();
+  auto dropListener = io.provider->getNetwork().parseAddress("127.0.0.1:0").wait(io.waitScope)->listen();
+  const auto goodAddr = "127.0.0.1:" + std::to_string(goodListener->getPort());
+  const auto dropAddr = "127.0.0.1:" + std::to_string(dropListener->getPort());
+  auto servingGood = goodServer.listenHttp(*goodListener).eagerlyEvaluate(nullptr);
+  auto servingDrop = dropServer.listenHttp(*dropListener).eagerlyEvaluate(nullptr);
+
+  uint16_t deadPort = 0;
+  {
+    auto tmp = io.provider->getNetwork().parseAddress("127.0.0.1:0").wait(io.waitScope)->listen();
+    deadPort = tmp->getPort();
+  }
+  const auto deadAddr = "127.0.0.1:" + std::to_string(deadPort);
+
+  coworkerd::MemberDirectoryView dir;
+  dir.members["node-good"] = {"node-good", goodAddr, "1"};
+  dir.members["node-drop"] = {"node-drop", dropAddr, "1"};
+  dir.members["node-dead"] = {"node-dead", deadAddr, "1"};
+  directory.publish(dir);
+
+  // 1. Direct PeerSessionPool::MetricsPublication tracks in-flight dials,
+  //    connections, idle disconnects, failed dials, directory fencing and teardown.
+  {
+    coworkerd::DirectPeerAuthClient authClient(openAuth, *headerTable);
+    auto published = std::make_shared<coworkerd::PeerSessionPool::MetricsPublication>();
+    KJ_REQUIRE(published->snapshot() == nullptr, "unused publication starts empty");
+    {
+      coworkerd::PeerSessionPool pool(io.provider->getNetwork(), timer, *headerTable, directory,
+          authClient, sockets, coworkerd::PEER_PURPOSE_CALLS, 0, 4, published);
+
+      // Hold the first CONNECT so connecting=true is observable before it completes.
+      auto entered = kj::newPromiseAndFulfiller<void>();
+      goodPeer.connectEntered = kj::mv(entered.fulfiller);
+      goodPeer.holdConnect.store(true);
+      auto dialing = pool.getSession("node-good", goodAddr, goodAddr + "#1", 3000);
+      entered.promise.wait(io.waitScope);
+      {
+        auto snap = published->snapshot();
+        KJ_REQUIRE(snap != nullptr && snap->count("node-good") == 1);
+        const auto& m = snap->at("node-good");
+        KJ_REQUIRE(!m.connected && m.connecting && m.connectAttempts == 1 &&
+            m.successfulConnections == 0 && m.disconnects == 0,
+            "in-flight dial must publish connecting=true and connectAttempts=1");
+      }
+      KJ_ASSERT_NONNULL(goodPeer.releaseConnect)->fulfill();
+      goodPeer.releaseConnect = kj::none;
+      auto session = dialing.wait(io.waitScope);
+      KJ_REQUIRE(!session->isDisconnected());
+      {
+        auto snap = published->snapshot();
+        const auto& m = snap->at("node-good");
+        KJ_REQUIRE(m.connected && !m.connecting && m.connectAttempts == 1 &&
+            m.successfulConnections == 1 && m.disconnects == 0,
+            "completed connect must publish connected=true and successfulConnections=1");
+      }
+
+      // Drop the idle session on the server side without making another call.
+      goodPeer.dropAllActive();
+      for (int i = 0; i < 60; ++i) {
+        auto snap = published->snapshot();
+        if (snap != nullptr && !snap->at("node-good").connected && snap->at("node-good").disconnects == 1) break;
+        timer.afterDelay(10 * kj::MILLISECONDS).wait(io.waitScope);
+      }
+      {
+        auto snap = published->snapshot();
+        const auto& m = snap->at("node-good");
+        KJ_REQUIRE(!m.connected && !m.connecting && m.disconnects == 1,
+            "idle server disconnect must publish connected=false and disconnects=1");
+      }
+
+      // Reconnect, then fence the peer via MemberDirectoryPublication (watchDirectory -> reconcileDirectory).
+      session = pool.getSession("node-good", goodAddr, goodAddr + "#1", 3000).wait(io.waitScope);
+      {
+        auto snap = published->snapshot();
+        const auto& m = snap->at("node-good");
+        KJ_REQUIRE(m.connected && m.connectAttempts == 2 && m.successfulConnections == 2 && m.disconnects == 1);
+      }
+      coworkerd::MemberDirectoryView rotated = dir;
+      rotated.members["node-good"].epoch = "2";
+      directory.publish(rotated);
+      for (int i = 0; i < 60; ++i) {
+        auto snap = published->snapshot();
+        if (snap != nullptr && !snap->at("node-good").connected) break;
+        timer.afterDelay(10 * kj::MILLISECONDS).wait(io.waitScope);
+      }
+      {
+        auto snap = published->snapshot();
+        const auto& m = snap->at("node-good");
+        KJ_REQUIRE(!m.connected && !m.connecting && m.connectAttempts == 2 &&
+            m.successfulConnections == 2 && m.disconnects == 1,
+            "directory rotation must clear connected without waiting for a new call");
+      }
+
+      // A failed dial increments connectAttempts and clears connecting on failure.
+      auto failed = pool.getSession("node-dead", deadAddr, deadAddr + "#1", 1000)
+          .then([](kj::Rc<coworkerd::PeerSession>) { return false; },
+                [](kj::Exception&&) { return true; }).wait(io.waitScope);
+      KJ_REQUIRE(failed, "dead peer dial must fail");
+      {
+        auto snap = published->snapshot();
+        KJ_REQUIRE(snap != nullptr && snap->count("node-dead") == 1);
+        const auto& m = snap->at("node-dead");
+        KJ_REQUIRE(!m.connected && !m.connecting && m.connectAttempts == 1 &&
+            m.successfulConnections == 0 && m.disconnects == 0,
+            "failed dial must leave connectAttempts=1 and connecting=false");
+      }
+
+      // Re-establish on epoch 2 and verify pool destructor clears connected while retaining counts.
+      session = pool.getSession("node-good", goodAddr, goodAddr + "#2", 3000).wait(io.waitScope);
+      KJ_REQUIRE(published->snapshot()->at("node-good").connected);
+    }
+    {
+      auto snap = published->snapshot();
+      const auto& m = snap->at("node-good");
+      KJ_REQUIRE(!m.connected && !m.connecting && m.connectAttempts == 3 && m.successfulConnections == 3,
+          "pool teardown must clear connected while preserving cumulative counters");
+    }
+  }
+
+  // Restore epoch 1 for the multi-pool aggregation and ForwardingLoops tests below.
+  directory.publish(dir);
+  goodPeer.dropAllActive();
+
+  // 1b. Two independent PeerSessionPools aggregate cleanly per peer (connected + connecting + counters).
+  {
+    coworkerd::DirectPeerAuthClient authClient(openAuth, *headerTable);
+    auto pub1 = std::make_shared<coworkerd::PeerSessionPool::MetricsPublication>();
+    auto pub2 = std::make_shared<coworkerd::PeerSessionPool::MetricsPublication>();
+    coworkerd::PeerSessionPool pool1(io.provider->getNetwork(), timer, *headerTable, directory,
+        authClient, sockets, coworkerd::PEER_PURPOSE_CALLS, 0, 4, pub1);
+    coworkerd::PeerSessionPool pool2(io.provider->getNetwork(), timer, *headerTable, directory,
+        authClient, sockets, coworkerd::PEER_PURPOSE_CALLS, 0, 4, pub2);
+
+    auto s1 = pool1.getSession("node-good", goodAddr, goodAddr + "#1", 3000).wait(io.waitScope);
+    auto s2 = pool2.getSession("node-good", goodAddr, goodAddr + "#1", 3000).wait(io.waitScope);
+    auto totals = coworkerd::PeerSessionPool::aggregateMetrics({pub1, pub2});
+    const auto& both = totals.at("node-good");
+    KJ_REQUIRE(both.connected == 2 && both.connecting == 0 && both.connectAttempts == 2 &&
+        both.successfulConnections == 2 && both.disconnects == 0,
+        "two connected pools must aggregate to connected=2, successfulConnections=2");
+
+    // Mark pool1 disconnected, then start a held redial on pool1 while pool2 stays connected.
+    pool1.markDisconnected("node-good", s1);
+    auto entered = kj::newPromiseAndFulfiller<void>();
+    goodPeer.connectEntered = kj::mv(entered.fulfiller);
+    goodPeer.holdConnect.store(true);
+    auto redial = pool1.getSession("node-good", goodAddr, goodAddr + "#1", 3000);
+    entered.promise.wait(io.waitScope);
+
+    auto mixed = coworkerd::PeerSessionPool::aggregateMetrics({pub1, pub2});
+    const auto& m = mixed.at("node-good");
+    KJ_REQUIRE(m.connected == 1 && m.connecting == 1 && m.connectAttempts == 3 &&
+        m.successfulConnections == 2 && m.disconnects == 1,
+        "one connected pool plus one redialing pool must aggregate to connected=1, connecting=1, attempts=3, disconnects=1");
+    const auto expectedJson =
+        "{\"node-good\":{\"connected\":1,\"connecting\":1,\"connectAttempts\":3,"
+        "\"successfulConnections\":2,\"disconnects\":1}}";
+    KJ_REQUIRE(coworkerd::PeerSessionPool::aggregatedMetricsJson(mixed) == expectedJson,
+        "unexpected aggregated peer JSON", coworkerd::PeerSessionPool::aggregatedMetricsJson(mixed).c_str());
+
+    KJ_ASSERT_NONNULL(goodPeer.releaseConnect)->fulfill();
+    goodPeer.releaseConnect = kj::none;
+    s1 = redial.wait(io.waitScope);
+    (void)s2;
+    goodPeer.dropAllActive();
+  }
+
+  // 2. ForwardingLoops publishes per-peer totals across loops without blocking any loop.
+  {
+    auto memory = std::make_shared<coworkerd::NativeExecutionByteBudget>(64u << 20);
+    auto inboundBudget = std::make_shared<coworkerd::PeerInboundSessionBudget>(8);
+    auto purposeRouter = std::make_shared<coworkerd::PeerPurposeRouter>();
+    auto peerMailbox = std::make_shared<coworkerd::PeerInvocationMailbox>();
+    auto legacyHooks = std::make_shared<MockPeerServer::Hooks>();
+
+    class DummyPolicy final: public coworkerd::IngressExecutionPolicy {
+    public:
+      kj::Promise<void> watchExit() override { return kj::NEVER_DONE; }
+      kj::Promise<coworkerd::IngressFailureResolution> failure(coworkerd::IngressExecutionFailure) override {
+        co_return coworkerd::IngressFailureResolution{};
+      }
+      void responseDone(int64_t, uint64_t) override {}
+      void lateFailure(coworkerd::IngressExecutionFailure, uint64_t) override {}
+    };
+
+    class MetricsForwardOwner final: public coworkerd::SelectedIngressOwner {
+    public:
+      MetricsForwardOwner(const kj::HttpHeaderTable& t, std::string goodAddr, std::string dropAddr)
+          : t(t), goodAddr(std::move(goodAddr)), dropAddr(std::move(dropAddr)) {}
+      bool usesNativeIngressPreparation() const override { return true; }
+      void observeForwardingRefusals(uint64_t) override {}
+      kj::Promise<std::optional<coworkerd::PreparedIngressResult>> prepareSelectedWithTransport(
+          std::shared_ptr<const coworkerd::SelectedIngressRequest> selected,
+          coworkerd::IngressAttemptOpener& opener) override {
+        const bool toDrop = selected->path == "/drop";
+        coworkerd::RemotePeerAttempt a;
+        a.targetServerId = toDrop ? "node-drop" : "node-good";
+        a.targetAddress = toDrop ? dropAddr : goodAddr;
+        a.destinationEpoch = "1";
+        a.memberIdentity = a.targetAddress + "#1";
+        a.peerTimeoutMs = 3000;
+        a.workerId = "t/w";
+        a.versionId = "v1";
+        a.contentHash = KEY1_SECRET;
+        a.definitionHash = KEY1_SECRET;
+        a.treeId = "tree-metrics";
+        a.expiresAtMonotonicMs = coworkerd::monotonicTimeMs() + 10000;
+        a.originServerId = "node-a";
+        a.ingressRoot = true;
+        a.ingressServerId = "node-a";
+        auto pins = std::make_shared<coworkerd::VersionPins>();
+        pins->emplace("t/w", coworkerd::VersionPin{"t/w", "v1", KEY1_SECRET, KEY1_SECRET});
+        a.pins = std::move(pins);
+        auto r = co_await opener.openPeer(std::move(a), kj::heap<DummyPolicy>());
+        if (r.outcome == coworkerd::RemotePeerAttemptResult::Outcome::ACCEPTED) {
+          co_return coworkerd::PreparedIngressResult(coworkerd::PreparedIngressOpened{});
+        }
+        class ErrService final: public kj::HttpService {
+        public:
+          explicit ErrService(const kj::HttpHeaderTable& t): t(t) {}
+          kj::Promise<void> request(kj::HttpMethod, kj::StringPtr, const kj::HttpHeaders&,
+              kj::AsyncInputStream&, Response& response) override {
+            kj::HttpHeaders out(t);
+            auto stream = response.send(503, "Service Unavailable", out, 4);
+            co_await stream->write(kj::StringPtr("drop").asBytes());
+          }
+        private:
+          const kj::HttpHeaderTable& t;
+        };
+        co_return coworkerd::PreparedIngressResult(coworkerd::PreparedIngressHttp{kj::heap<ErrService>(t)});
+      }
+      kj::Promise<void> request(kj::HttpMethod, kj::StringPtr, const kj::HttpHeaders&,
+          kj::AsyncInputStream&, Response& r) override {
+        return r.sendError(500, "unexpected compatibility", t);
+      }
+      kj::Promise<void> requestSelected(std::shared_ptr<const coworkerd::SelectedIngressRequest>,
+          kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
+          kj::AsyncInputStream& body, Response& response) override {
+        return request(method, url, headers, body, response);
+      }
+    private:
+      const kj::HttpHeaderTable& t;
+      std::string goodAddr, dropAddr;
+    };
+
+    coworkerd::IngressRoutingPublication routing;
+    routing.publish(coworkerd::IngressRoutingView(coworkerd::DeploymentState::fromInput({}, 1, 1), nullptr));
+    MetricsForwardOwner owner(*headerTable, goodAddr, dropAddr);
+    coworkerd::ForwardingPeerConfig peerConfig;
+    peerConfig.memberDirectory = &directory;
+    peerConfig.peerAuth = &openAuth;
+    peerConfig.inboundBudget = inboundBudget;
+    peerConfig.purposeRouter = purposeRouter;
+    peerConfig.peerInvocationMailbox = peerMailbox;
+    peerConfig.advertisedCapabilities = 0;
+    peerConfig.createPeerControl = [&]() {
+      return rpc::PeerControl::Client(kj::heap<TestPeerControl>(
+          openAuth, factory, *headerTable, legacyHooks, peerMailbox));
+    };
+
+    coworkerd::ForwardingLoops loops(*io.lowLevelProvider, owner, factory, routing,
+        std::make_unique<coworkerd::NodeListenPlan>(io, "127.0.0.1:0", "127.0.0.1:0"),
+        2, coworkerd::ServerConfig::TcpKeepalive{}, sockets, memory, nullptr,
+        std::vector<std::string>{}, std::move(peerConfig));
+    KJ_REQUIRE(loops.peerConnectionMetrics().empty() && loops.peerConnectionsJson() == "{}",
+        "fresh forwarding loops must publish empty peer connections");
+
+    const auto ingressAddr = "127.0.0.1:" + std::to_string(loops.port());
+    auto addr = io.provider->getNetwork().parseAddress(ingressAddr.c_str()).wait(io.waitScope);
+    auto client = kj::newHttpClient(timer, *headerTable, *addr);
+
+    // Hold CONNECT to node-good so the forwarding loop publishes connecting=1 while dialing.
+    auto entered = kj::newPromiseAndFulfiller<void>();
+    goodPeer.connectEntered = kj::mv(entered.fulfiller);
+    goodPeer.holdConnect.store(true);
+    kj::HttpHeaders h(*headerTable);
+    h.setPtr(kj::HttpHeaderId::HOST, "example.test");
+    auto pending = client->request(kj::HttpMethod::GET, "/good", h).response;
+    entered.promise.wait(io.waitScope);
+    for (int i = 0; i < 60; ++i) {
+      auto metrics = loops.peerConnectionMetrics();
+      if (metrics.count("node-good") && metrics.at("node-good").connecting == 1) break;
+      timer.afterDelay(10 * kj::MILLISECONDS).wait(io.waitScope);
+    }
+    {
+      auto metrics = loops.peerConnectionMetrics();
+      KJ_REQUIRE(metrics.count("node-good") == 1);
+      const auto& m = metrics.at("node-good");
+      KJ_REQUIRE(m.connected == 0 && m.connecting == 1 && m.connectAttempts == 1 &&
+          m.successfulConnections == 0 && m.disconnects == 0,
+          "forwarding loop must publish connecting=1 while dialing peer");
+    }
+    KJ_ASSERT_NONNULL(goodPeer.releaseConnect)->fulfill();
+    goodPeer.releaseConnect = kj::none;
+    auto resp = pending.wait(io.waitScope);
+    KJ_REQUIRE(resp.statusCode == 200 && resp.body->readAllText(4096).wait(io.waitScope) == "ok");
+    {
+      auto metrics = loops.peerConnectionMetrics();
+      const auto& m = metrics.at("node-good");
+      KJ_REQUIRE(m.connected == 1 && m.connecting == 0 && m.connectAttempts == 1 &&
+          m.successfulConnections == 1 && m.disconnects == 0);
+      const auto expectedJson =
+          "{\"node-good\":{\"connected\":1,\"connecting\":0,\"connectAttempts\":1,"
+          "\"successfulConnections\":1,\"disconnects\":0}}";
+      KJ_REQUIRE(loops.peerConnectionsJson() == expectedJson,
+          "unexpected forwarding peerConnectionsJson", loops.peerConnectionsJson().c_str());
+    }
+
+    // Forward to node-drop -> connects then drops post-send -> disconnects=1, connected=0.
+    {
+      auto dropResp = client->request(kj::HttpMethod::GET, "/drop", h).response.wait(io.waitScope);
+      KJ_REQUIRE(dropResp.statusCode == 503 && dropResp.body->readAllText(4096).wait(io.waitScope) == "drop");
+      for (int i = 0; i < 60; ++i) {
+        auto metrics = loops.peerConnectionMetrics();
+        if (metrics.count("node-drop") && !metrics.at("node-drop").connected && metrics.at("node-drop").disconnects >= 1) break;
+        timer.afterDelay(10 * kj::MILLISECONDS).wait(io.waitScope);
+      }
+      auto metrics = loops.peerConnectionMetrics();
+      const auto& d = metrics.at("node-drop");
+      KJ_REQUIRE(d.connected == 0 && d.connecting == 0 && d.connectAttempts == 1 &&
+          d.successfulConnections == 1 && d.disconnects == 1);
+    }
+
+    // Drop node-good's idle session -> forwarding loop updates its published snapshot asynchronously.
+    goodPeer.dropAllActive();
+    for (int i = 0; i < 60; ++i) {
+      auto metrics = loops.peerConnectionMetrics();
+      if (metrics.at("node-good").connected == 0 && metrics.at("node-good").disconnects == 1) break;
+      timer.afterDelay(10 * kj::MILLISECONDS).wait(io.waitScope);
+    }
+    {
+      auto metrics = loops.peerConnectionMetrics();
+      const auto& g = metrics.at("node-good");
+      KJ_REQUIRE(g.connected == 0 && g.connecting == 0 && g.disconnects == 1,
+          "idle disconnect on forwarding loop must update published metrics");
+    }
+  }
+
+  std::cout << "[pass] published-peer-metrics" << std::endl;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -3243,10 +3694,12 @@ int main(int argc, char** argv) {
   if (which == "all" || which == "lease-and-rpc") testLeaseAndJsRpc();
   if (which == "all" || which == "binding-peer-attempt-races") testBindingPeerAttemptRaces();
   if (which == "all" || which == "peer-object-dispatch-races") testLeaseAndJsRpc(true);
+  if (which == "all" || which == "published-peer-metrics") testPublishedPeerMetrics();
   if (which != "all" && which != "nonce-replay" && which != "key-retirement" &&
       which != "peer-replacement" && which != "loss-and-avoidance" &&
       which != "purpose-and-budget" && which != "ingress-peer-forward" &&
-      which != "lease-and-rpc" && which != "binding-peer-attempt-races" && which != "peer-object-dispatch-races") {
+      which != "lease-and-rpc" && which != "binding-peer-attempt-races" &&
+      which != "peer-object-dispatch-races" && which != "published-peer-metrics") {
     KJ_FAIL_REQUIRE("unknown peer-sessions test case", which.c_str());
   }
   return 0;

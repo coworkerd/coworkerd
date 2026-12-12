@@ -79,6 +79,8 @@ async function assertOccupant(port, address) {
   assert.equal(response.headers.get('x-coworkerd-forwarding-loop'), null);
   const state = await response.json();
   assert.equal(state.nodeId, 'listener-owner');
+  assert.deepEqual(state.peerConnections, {});
+  assert.deepEqual(state.forwardingPeerConnections, {});
 }
 
 async function assertRefused(node, port) {
