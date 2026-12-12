@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- `cowctl deploy` no longer copies the adapter's dependencies when staging a
+  Wrangler build on filesystems without file clones (such as Linux ext4); it
+  hard-links them instead and falls back to copying where hard links are
+  unavailable, while macOS keeps APFS clones. Sending `SIGTERM` or `SIGINT` to
+  a running deploy now also stops its Wrangler process and keeps the signal as
+  the exit status. [#476](https://github.com/coworkerd/coworkerd/issues/476)
+
 - The `ingress` count in node state and drain records now includes requests waiting for
   the control loop. Forwarding loops log the cleaned text of errors on one line.
   Management requests receive HTTP 503 when the node's shared 1 MiB allowance for
