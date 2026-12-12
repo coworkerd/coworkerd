@@ -1,4 +1,5 @@
 #include "forwarding-loop.h"
+#include "asset-layer.h"
 #include "log-cleaning.h"
 
 #include <capnp/compat/http-over-capnp.h>
@@ -749,7 +750,7 @@ void mailboxLifetime() {
   KJ_REQUIRE(budget->snapshot() == NativeExecutionByteBudget::Totals{});
 }
 
-void stalledControl(unsigned count, bool descriptors = false) {
+void stalledControl(unsigned count, bool descriptors = false, bool assetRouting = false) {
   using namespace coworkerd;
   auto io = kj::setupAsyncIo();
   capnp::ByteStreamFactory bytes;
@@ -761,6 +762,11 @@ void stalledControl(unsigned count, bool descriptors = false) {
   auto version = std::make_shared<VersionDefinition>();
   version->workerId = "alpha/held"; version->versionId = "one";
   version->mainModule = "index.js"; version->compatibilityDate = "2026-01-01";
+  if (assetRouting) {
+    version->assets = true;
+    version->format = "v2";
+    version->assetsNotFoundHandling = "none";
+  }
   version->contentHash = deploymentSha256(version->key());
   version->definitionHash = deploymentSha256(definitionEncoding(*version));
   input.versions.emplace(version->key(), version);
@@ -782,9 +788,57 @@ void stalledControl(unsigned count, bool descriptors = false) {
     KJ_REQUIRE(!sockets->pauseIngressAccept());
   }
   auto memory = std::make_shared<NativeExecutionByteBudget>(12288);
+  class TestAssets final: public AssetReader {
+  public:
+    explicit TestAssets(const InvocationSocketBudget& sockets): sockets(sockets) {
+      auto entries = std::make_shared<AssetIndex>();
+      entries->byPath.emplace("/asset", CodeAsset{"/asset", deploymentSha256("asset"), "text/plain", 5});
+      index = std::move(entries);
+    }
+    kj::Promise<AssetIndexRead> readAssetIndex(std::string, double) override {
+      KJ_REQUIRE(sockets.waitingIngress() == 0, "asset routing must release the CONTROL wait");
+      ++indexesRead;
+      return AssetIndexRead{index, {}};
+    }
+    kj::Promise<AssetRead> readAssetBytes(std::string, double) override {
+      KJ_REQUIRE(sockets.waitingIngress() == 0, "an asset hit must keep the CONTROL wait released");
+      return AssetRead{"asset", {}};
+    }
+    std::atomic<unsigned> indexesRead{0};
+  private:
+    const InvocationSocketBudget& sockets;
+    SharedAssetIndex index;
+  } assetReader(*sockets);
+  AssetStats assetStats;
+  std::optional<ForwardingAssetConfig> assets;
+  if (assetRouting) assets.emplace(ForwardingAssetConfig{assetReader, assetStats, 5000});
   ForwardingLoops loops(*io.lowLevelProvider, owner, factory, routing,
-      std::make_unique<coworkerd::NodeListenPlan>(io, "127.0.0.1:0"), count, {}, sockets, memory);
-  auto running = loops.run(io.provider->getTimer()).eagerlyEvaluate(nullptr);
+      std::make_unique<coworkerd::NodeListenPlan>(io, "127.0.0.1:0"), count, {}, sockets, memory,
+      nullptr, {}, std::nullopt, false, assets);
+  auto& timer = io.provider->getTimer();
+  auto running = loops.run(timer).eagerlyEvaluate(nullptr);
+  if (assetRouting) {
+    owner.prepareNative = [](auto) -> kj::Promise<std::optional<PreparedIngressResult>> {
+      KJ_FAIL_REQUIRE("an asset hit must not call CONTROL");
+    };
+    {
+      auto address = io.provider->getNetwork().parseAddress("127.0.0.1", loops.port()).wait(io.waitScope);
+      auto connection = address->connect().wait(io.waitScope);
+      auto http = kj::newHttpClient(*table, *connection);
+      kj::HttpHeaders headers(*table);
+      headers.setPtr(kj::HttpHeaderId::HOST, "localhost");
+      auto response = timer.timeoutAfter(5 * kj::SECONDS,
+          http->request(kj::HttpMethod::GET, "/asset", headers).response).wait(io.waitScope);
+      KJ_REQUIRE(response.statusCode == 200, "the asset hit must answer locally");
+      auto body = timer.timeoutAfter(5 * kj::SECONDS, response.body->readAllText(64)).wait(io.waitScope);
+      KJ_REQUIRE(body == "asset");
+    }
+    const auto deadline = timer.now() + 5 * kj::SECONDS;
+    while (memory->snapshot() != NativeExecutionByteBudget::Totals{} && timer.now() < deadline)
+      timer.afterDelay(1 * kj::MILLISECONDS).wait(io.waitScope);
+    KJ_REQUIRE(memory->snapshot() == NativeExecutionByteBudget::Totals{});
+    owner.prepareNative = {};
+  }
   std::promise<unsigned> refused;
   auto seen = refused.get_future();
   std::promise<void> snapshot;
@@ -808,9 +862,13 @@ void stalledControl(unsigned count, bool descriptors = false) {
           // Otherwise simultaneous prepaid reservations can all be refused
           // before any metadata fits, which is also bounded but a different case.
           const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-          while (memory->snapshot()[static_cast<size_t>(NativeExecutionBytes::INGRESS)] < 8192 &&
-              std::chrono::steady_clock::now() < until) std::this_thread::sleep_for(std::chrono::milliseconds(1));
-          KJ_REQUIRE(memory->snapshot()[static_cast<size_t>(NativeExecutionBytes::INGRESS)] >= 8192);
+          const auto selectionWaiting = [&] {
+            if (assetRouting && (assetReader.indexesRead.load() != 2 || sockets->waitingIngress() != 1)) return false;
+            return memory->snapshot()[static_cast<size_t>(NativeExecutionBytes::INGRESS)] >= 8192;
+          };
+          while (!selectionWaiting() && std::chrono::steady_clock::now() < until)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+          KJ_REQUIRE(selectionWaiting(), "a miss that reaches CONTROL must acquire one wait credit");
         }
       }
       const unsigned expected = descriptors ? 8 : 7;  // One selection and its prepaid policy client fit in the 12 KiB budget.
@@ -1264,6 +1322,7 @@ int main(int argc, char** argv) {
   test(count);
   stalledControl(count);
   stalledControl(count, true);
+  if (count == 2) stalledControl(count, false, true);
   KJ_REQUIRE(coworkerd::ingressHost("[::1]:8080") == "[::1]");
   KJ_REQUIRE(coworkerd::ingressHost("example.test:8080") == "example.test");
   KJ_REQUIRE(coworkerd::ingressHost("example.test") == "example.test");
