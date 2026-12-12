@@ -40,7 +40,8 @@
 #include "durable-shards.h"
 #include "durable-root-guard.h"
 #include "parked-websocket.h"
-#include "managed-websocket-upload.h"
+#include "managed-websocket-delivery.h"
+#include "object-response.h"
 #include "platform-definition.h"
 #include "object-state.h"
 #include "deployment.h"
@@ -133,6 +134,9 @@ std::function<void(bool)> deferPreparedCpuUsage(const std::shared_ptr<ProcessCal
 namespace {
 
 // The configuration, the helpers and the cleaning both daemons share (common/).
+using coworkerd::CollectedResponse;
+using coworkerd::DurableSocketResult;
+using coworkerd::socketLimitCode;
 using coworkerd::ServerConfig;
 using coworkerd::SecretRedactions;
 using coworkerd::bearerRefusal;
@@ -479,15 +483,8 @@ struct DurableSocketEvent {
   coworkerd::DurableLog::ObjectIdentity object;
   DurableTarget::SocketEvent socket;
 };
-struct DurableSocketResult {
-  bool delivered = false;
-  std::string terminalCode;
-};
 using DurableSocketDispatch = std::function<kj::Promise<DurableSocketResult>(
     DurableSocketEvent, kj::Own<coworkerd::ManagedWebSocketUpload>)>;
-bool socketLimitCode(std::string_view code) {
-  return code == "CPU_LIMIT_EXCEEDED" || code == "MEMORY_LIMIT_EXCEEDED" || code == "PROCESS_MEMORY_PRESSURE";
-}
 kj::Promise<void> waitForSocketTestGate(kj::Timer& timer, fs::path marker) {
   std::error_code error;
   while (fs::exists(marker, error)) co_await timer.afterDelay(20 * kj::MILLISECONDS);
@@ -8129,50 +8126,6 @@ private:
   const kj::HttpHeaderTable& headerTable;
 };
 
-// An answer the node collects for itself: a request it makes of an object (an alarm, a SQL statement) has no client
-// to relay to, so the status and the body are kept here.
-class CollectedResponse final: public kj::HttpService::Response {
-public:
-  kj::Own<kj::AsyncOutputStream> send(uint status, kj::StringPtr statusText, const kj::HttpHeaders& headers,
-      kj::Maybe<uint64_t> expectedBodySize = kj::none) override {
-    this->status = status;
-    return kj::heap<Collector>(body, overflowed);
-  }
-  kj::Own<kj::WebSocket> acceptWebSocket(const kj::HttpHeaders& headers) override {
-    KJ_FAIL_REQUIRE("this request cannot become a connection");
-  }
-  uint status = 0;
-  std::string body;
-  bool overflowed = false;
-  static constexpr const char* OVERFLOW_REASON = "the object's response exceeds the node's 8388608-byte limit";
-
-private:
-  class Collector final: public kj::AsyncOutputStream {
-  public:
-    Collector(std::string& into, bool& overflowed): into(into), overflowed(overflowed) {}
-    kj::Promise<void> write(kj::ArrayPtr<const kj::byte> buffer) override {
-      append(buffer);
-      return kj::READY_NOW;
-    }
-    kj::Promise<void> write(kj::ArrayPtr<const kj::ArrayPtr<const kj::byte>> pieces) override {
-      for (auto& piece : pieces) append(piece);
-      return kj::READY_NOW;
-    }
-    kj::Promise<void> whenWriteDisconnected() override { return kj::Promise<void>(kj::NEVER_DONE); }
-
-  private:
-    static constexpr size_t BODY_LIMIT = 8u << 20;
-    void append(kj::ArrayPtr<const kj::byte> buffer) {
-      if (overflowed) return;
-      const auto remaining = BODY_LIMIT - into.size();
-      into.append(reinterpret_cast<const char*>(buffer.begin()), std::min(buffer.size(), remaining));
-      if (buffer.size() > remaining) overflowed = true;
-    }
-    std::string& into;
-    bool& overflowed;
-  };
-};
-
 // One SQL statement on a tenant's database, defined with the other requests the node makes of an object (below).
 kj::Promise<CollectedResponse> queryDatabase(DurableDispatch& durable, ServerCore& server,
     capnp::HttpOverCapnpFactory& factory, const kj::HttpHeaderTable& headerTable, std::string tenant,
@@ -9390,34 +9343,11 @@ private:
 // One request the node makes of an object itself, through the ordinary dispatch: the shard's owner runs it, which
 // may be another node. There is no caller's call tree, so it opens one of its own, as an object's call does.
 kj::Promise<CollectedResponse> collectObjectResponse(BindingDispatch::Dispatched dispatched,
-    capnp::HttpOverCapnpFactory& factory, const kj::HttpHeaderTable& headerTable, kj::StringPtr path,
-    kj::ArrayPtr<const kj::byte> body, kj::StringPtr contentType, kj::Own<void> bodyOwner = {}) {
+    capnp::HttpOverCapnpFactory& factory, const kj::HttpHeaderTable& headerTable, kj::StringPtr path, std::string body) {
   auto ready = kj::mv(dispatched.ready).eagerlyEvaluate([](kj::Exception&&) {});
   auto getHttp = dispatched.dispatcher.getHttpServiceRequest().send();
-  auto service = factory.capnpToKj(getHttp.getHttp(), kj::mv(bodyOwner));
-  kj::HttpHeaders headers(headerTable);
-  headers.set(kj::HttpHeaderId::HOST, "coworkerd-node");
-  headers.setPtr(kj::HttpHeaderId::CONTENT_TYPE, contentType);
-  auto pipe = kj::newOneWayPipe(body.size());
-  // With a write pending, KJ pumps the borrowed range directly into the RPC
-  // ByteStream. It does not first copy the range into a pump buffer.
-  auto upload = pipe.out->write(body)
-                    .then([out = kj::mv(pipe.out)]() mutable { out = nullptr; }).eagerlyEvaluate(nullptr);
-  CollectedResponse collected;
-  // A refused dispatch answers without reading the body. Once the response is complete, cancel any remaining upload.
-  co_await service->request(kj::HttpMethod::POST, path, headers, *pipe.in, collected);
-  if (collected.overflowed) {
-    // The object may already have executed. Return a complete error, never a partial reply or a reroute refusal.
-    collected.status = 502;
-    collected.body = std::string("{\"code\":\"RESPONSE_TOO_LARGE\",\"reason\":\"") +
-        CollectedResponse::OVERFLOW_REASON + "\"}";
-  }
-  co_return kj::mv(collected);
-}
-
-kj::Promise<CollectedResponse> collectObjectResponse(BindingDispatch::Dispatched dispatched,
-    capnp::HttpOverCapnpFactory& factory, const kj::HttpHeaderTable& headerTable, kj::StringPtr path, std::string body) {
-  co_return co_await collectObjectResponse(kj::mv(dispatched), factory, headerTable, path,
+  auto service = factory.capnpToKj(getHttp.getHttp());
+  co_return co_await coworkerd::postToObject(*service, headerTable, path,
       kj::arrayPtr(body.data(), body.size()).asBytes(), "application/json");
 }
 
@@ -9430,7 +9360,6 @@ kj::Promise<CollectedResponse> askObject(DurableDispatch& durable, capnp::HttpOv
 // The path the runtime answers for an alarm, and for one SQL statement on a database's object.
 // Absolute: the runtime remakes the request for the object's facet, and a Request is made from a full URL.
 constexpr const char* DURABLE_ALARM_PATH = "http://coworkerd-node/__coworkerd/durable-alarm";
-constexpr const char* DURABLE_SOCKET_PATH = "http://coworkerd-node/__coworkerd/durable-socket";
 // The object answers D1's own protocol, so a statement from the control plane goes to /query like one from a
 // d1_databases Binding does (src/cloudflare/internal/d1-api.ts).
 
@@ -9573,20 +9502,9 @@ kj::Promise<DurableSocketResult> deliverDurableSocket(
     kj::Own<coworkerd::ManagedWebSocketUpload> upload) {
   auto opened = co_await preparation;
   if (!opened) co_return DurableSocketResult{};
-  const auto body = upload->body();
-  auto result = co_await collectObjectResponse(kj::mv(*opened), factory, headers, DURABLE_SOCKET_PATH,
-      body, "application/octet-stream", kj::mv(upload));
-  if (result.status == 204) co_return DurableSocketResult{true, {}};
-  try {
-    capnp::MallocMessageBuilder message;
-    auto value = message.initRoot<capnp::JsonValue>();
-    capnp::JsonCodec().decodeRaw(kj::arrayPtr(result.body.data(), result.body.size()), value);
-    auto code = coworkerd::json::field(value.asReader(), "code");
-    if (code.isString() &&
-        (socketLimitCode(code.getString().cStr()) || code.getString() == "DO_CODE_UPDATED"))
-      co_return DurableSocketResult{false, code.getString().cStr()};
-  } catch (const kj::Exception&) {}
-  co_return DurableSocketResult{};
+  auto ready = kj::mv(opened->ready).eagerlyEvaluate([](kj::Exception&&) {});
+  auto getHttp = opened->dispatcher.getHttpServiceRequest().send();
+  co_return co_await coworkerd::deliverManagedWebSocketFrame(getHttp.getHttp(), factory, headers, kj::mv(upload));
 }
 
 // One SQL statement on a database's object (POST /v1/tenants/{t}/databases/{d}/query, forwarded by the control

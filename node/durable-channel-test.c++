@@ -12,7 +12,7 @@
 #include "durable-transaction.h"
 #include "durable-shards.h"
 #include "parked-websocket.h"
-#include "managed-websocket-upload.h"
+#include "managed-websocket-delivery.h"
 #include "websocket-handoff-progress.h"
 #include "recovery-history.h"
 
@@ -599,6 +599,70 @@ struct DurableLogChannelTest {
     const auto error = failed.metadata();
     KJ_REQUIRE(error.kind == Kind::ERROR && !error.wasClean && error.closeCode == 0 && error.bytes == 0);
     KJ_REQUIRE(failed.body().size() == 0, "transport errors must not upload the synthetic close reason");
+  }
+
+  static void webSocketDelivery() {
+    auto io = kj::setupAsyncIo();
+    DurableSocketFrameBudget budget(8);
+    kj::HttpHeaderTable::Builder builder;
+    capnp::HttpOverCapnpFactory::HeaderIdBundle ids(builder);
+    auto headers = builder.build();
+    capnp::ByteStreamFactory streams;
+    capnp::HttpOverCapnpFactory factory(streams, kj::mv(ids), capnp::HttpOverCapnpFactory::LEVEL_2);
+    class Home final: public kj::HttpService {
+    public:
+      Home(kj::StringPtr reply, kj::PromiseFulfiller<void>& entered, kj::Promise<void> read)
+          : reply(reply), entered(entered), read(kj::mv(read)) {}
+      kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
+          kj::AsyncInputStream& body, Response& response) override {
+        KJ_REQUIRE(method == kj::HttpMethod::POST && url == "http://coworkerd-node/__coworkerd/durable-socket");
+        KJ_REQUIRE(KJ_ASSERT_NONNULL(headers.get(kj::HttpHeaderId::CONTENT_TYPE)) == "application/octet-stream");
+        entered.fulfill();
+        if (reply.size() != 0) {
+          auto out = response.send(503, "Unavailable", headers, uint64_t(reply.size()));
+          co_await out->write(reply.asBytes());
+          co_return;
+        }
+        co_await read;
+        auto bytes = co_await body.readAllBytes();
+        KJ_REQUIRE(bytes.size() == 4 && memcmp(bytes.begin(), "a\0bc", 4) == 0);
+        response.send(204, "No Content", headers, uint64_t{0});
+      }
+    private:
+      kj::StringPtr reply;
+      kj::PromiseFulfiller<void>& entered;
+      kj::Promise<void> read;
+    };
+    auto exercise = [&](kj::StringPtr reply, kj::StringPtr expected, bool cancel = false) {
+      auto entered = kj::newPromiseAndFulfiller<void>();
+      auto read = kj::newPromiseAndFulfiller<void>();
+      auto home = factory.kjToCapnp(kj::heap<Home>(reply, *entered.fulfiller, kj::mv(read.promise)));
+      auto credit = budget.tryReserve(4);
+      KJ_REQUIRE(credit.has_value());
+      auto data = kj::heapArray<kj::byte>(4);
+      memcpy(data.begin(), "a\0bc", 4);
+      auto request = deliverManagedWebSocketFrame(kj::mv(home), factory, *headers,
+          kj::heap<ManagedWebSocketUpload>(std::move(credit), kj::mv(data), true, false));
+      entered.promise.wait(io.waitScope);
+      if (reply.size() == 0) {
+        KJ_REQUIRE(budget.usedBytes() == 8);
+        if (cancel) {
+          request = nullptr;
+          KJ_REQUIRE(budget.usedBytes() == 0);
+          return;
+        }
+        read.fulfiller->fulfill();
+      }
+      auto result = request.wait(io.waitScope);
+      KJ_REQUIRE(result.delivered == (reply.size() == 0));
+      KJ_REQUIRE(result.terminalCode == expected.cStr() && budget.usedBytes() == 0);
+    };
+    exercise("", "");
+    exercise("", "", true);
+    exercise(R"({"code":"CPU_LIMIT_EXCEEDED"})", "CPU_LIMIT_EXCEEDED");
+    exercise(R"({"code":"DO_CODE_UPDATED"})", "DO_CODE_UPDATED");
+    exercise(R"({"code":"UNKNOWN"})", "");
+    exercise("invalid", "");
   }
 
   static void webSocketUploadBudget() {
@@ -8526,6 +8590,7 @@ int main(int argc, char* argv[]) {
   else if (mode == "websocket-handoff-position") coworkerd::DurableLogChannelTest::webSocketHandoffPosition();
   else if (mode == "websocket-frame-budget") coworkerd::DurableLogChannelTest::webSocketFrameBudget();
   else if (mode == "websocket-upload-metadata") coworkerd::DurableLogChannelTest::webSocketUploadMetadata();
+  else if (mode == "websocket-delivery") coworkerd::DurableLogChannelTest::webSocketDelivery();
   else if (mode == "websocket-upload-budget") coworkerd::DurableLogChannelTest::webSocketUploadBudget();
   else if (mode == "threaded-alarms") coworkerd::DurableLogChannelTest::threadedAlarms();
   else if (mode == "alarm-hooks") coworkerd::DurableLogChannelTest::alarmHooks();
