@@ -804,6 +804,8 @@ void stalledControl(unsigned count, bool descriptors = false) {
           KJ_REQUIRE(reply.starts_with("HTTP/1.1 503"));
           auto header = reply.substr(0, bodyAt);
           for (auto& c : header) c = std::tolower(static_cast<unsigned char>(c));
+          KJ_REQUIRE(header.find("x-coworkerd-forwarding-loop:") == std::string::npos,
+              "ordinary listeners must not add the affinity test header");
           const auto lengthAt = header.find("content-length:");
           KJ_REQUIRE(lengthAt != std::string::npos);
           const auto length = std::stoul(header.substr(lengthAt + 15));
@@ -878,7 +880,8 @@ void test(unsigned count) {
   owner.deployment = &deployment; owner.tenants = &tenants;
   auto memory = std::make_shared<coworkerd::NativeExecutionByteBudget>(1024 * 1024);
   coworkerd::ForwardingLoops forwarding(*io.lowLevelProvider, owner, factory, routing,
-      std::make_unique<coworkerd::NodeListenPlan>(io, "127.0.0.1:0"), count, {}, sockets, memory);
+      std::make_unique<coworkerd::NodeListenPlan>(io, "127.0.0.1:0"), count, {}, sockets, memory,
+      nullptr, {}, std::nullopt, true);
   KJ_REQUIRE(forwarding.port() != 0);
   auto address = network.parseAddress("127.0.0.1", forwarding.port()).wait(io.waitScope);
   auto loopFailure = forwarding.run(timer).eagerlyEvaluate(nullptr);
