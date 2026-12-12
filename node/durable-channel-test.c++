@@ -2812,6 +2812,7 @@ struct DurableLogChannelTest {
       };
       port->start(1).then([&answered]() { ++answered; }, [&refused](kj::Exception&&) { ++refused; }).wait(io.waitScope);
       DurableLogPort::IncomingStream stream{1, false, std::make_shared<LoopLoad>()};
+      kj::Maybe<kj::Promise<void>> taken;
       for (uint32_t i = 0; i < 20; ++i) {
         ask(port->memoryJson(0, 0));
         ask(port->openObject(object, 1));
@@ -2826,8 +2827,13 @@ struct DurableLogChannelTest {
           side.log.hooks.line("in flight");
         }, i);
         if (round % 5 == 1) io.waitScope.poll(i % 4);
+        // Some rounds end once the log has taken the questions up to a point and its answers to them have come back:
+        // up to a point, not for a time, because the log's loop may get its turns late.
+        if (round % 5 == 2 && i == round % 7 * 3) taken = port->end.ask<void>(port->shared.toLog, [](LogSide&) {
+          return kj::Promise<void>(kj::READY_NOW);
+        });
       }
-      if (round % 5 == 2) timer.afterDelay((round % 7) * 300 * kj::MICROSECONDS).wait(io.waitScope);
+      KJ_IF_SOME(promise, taken) promise.wait(io.waitScope);
       if (round % 5 == 3) {
         port->shared.toLog->send([](LogSide& side) { side.failed.fulfiller->reject(KJ_EXCEPTION(FAILED, "enough")); });
         if (round % 2) port->run().catch_([](kj::Exception&&) {}).wait(io.waitScope);
@@ -2927,16 +2933,18 @@ struct DurableLogChannelTest {
       KJ_REQUIRE(port->silentMs() == 0, port->silent);
       timer.afterDelay(5 * kj::MILLISECONDS).wait(io.waitScope);
     }
-    // One turn of the log takes half a second, and requests come before it and during it.
+    // One turn of the log lasts until the control loop has counted 300 ms of it, and requests come before it and during
+    // it. The turn ends by that count, not by the wall clock: where the timers fire late, fewer intervals fit in a given
+    // time. The deadline only reports a hang.
     go = false;
     port->shared.toLog->send([](LogSide&, uintptr_t go) {
       while (!*reinterpret_cast<std::atomic<bool>*>(go)) ::usleep(1000);
     }, reinterpret_cast<uintptr_t>(&go));
-    const auto began = monotonicTimeMs();
     auto before = port->reserveObject(object, 1, "d0-1", 1, "");
     kj::Maybe<decltype(before)> during;
     double longest = 0;
-    while (monotonicTimeMs() - began < 500) {
+    for (const auto until = monotonicTimeMs() + 10000; longest < 300 || during == kj::none;) {
+      KJ_REQUIRE(monotonicTimeMs() < until, "the turn was not seen as one", longest);
       timer.afterDelay(5 * kj::MILLISECONDS).wait(io.waitScope);
       longest = std::max(longest, port->silent);
       if (during == kj::none && port->silent >= 200) during.emplace(port->reserveObject(object, 1, "d0-1", 1, ""));
@@ -2959,7 +2967,7 @@ struct DurableLogChannelTest {
     const std::string ns(64, '1');
     const DurableLog::ObjectIdentity object{ns, std::string(64, '2'), "tenant", 1, 1, 0};
     std::atomic<uint32_t> held = 0;
-    std::atomic<bool> go = false;
+    std::atomic<bool> go = false, holding = false;
     DurableLogConfig config;
     config.confirmTimeoutMs = 2000;
     auto port = busyPort(temp, timer, held, config);
@@ -2967,9 +2975,11 @@ struct DurableLogChannelTest {
     port->start(1).wait(io.waitScope);
     const auto pause = [&]() {
       go = false;
-      port->shared.toLog->send([](LogSide&, uintptr_t go) {
+      holding = false;
+      port->shared.toLog->send([](LogSide&, uintptr_t go, uintptr_t holding) {
+        reinterpret_cast<std::atomic<bool>*>(holding)->store(true);
         while (!*reinterpret_cast<std::atomic<bool>*>(go)) ::usleep(1000);
-      }, reinterpret_cast<uintptr_t>(&go));
+      }, reinterpret_cast<uintptr_t>(&go), reinterpret_cast<uintptr_t>(&holding));
     };
     const std::string noAnswer = "{\"error\":\"the durable log has not answered\",\"silentMs\":";
     const auto refused = [](const DurableLog::ObjectReady& answer) {
@@ -2984,10 +2994,26 @@ struct DurableLogChannelTest {
       const auto began = monotonicTimeMs();
       auto opening = port->openObject(object, 1);
       auto reserving = port->reserveObject(object, 1, "d0-1", 1, "");
+      // The state is asked once the control loop counts the turn that holds the log. From then on each of its intervals
+      // adds to the count, and the first one is due long before the state's limit, however late the timers fire. What
+      // the control loop counts while the state waits says that the state did not stop it and waited less than the log
+      // takes to stand still. The wall clock says only that the state waited its limit: a timer may fire late, never
+      // early. The deadline only reports a hang.
+      for (const auto until = monotonicTimeMs() + 10000; !holding;) {
+        KJ_REQUIRE(monotonicTimeMs() < until, "the log does not take the turn that holds it");
+        timer.afterDelay(1 * kj::MILLISECONDS).wait(io.waitScope);
+      }
+      const auto atHold = port->silent;
+      for (const auto until = monotonicTimeMs() + 10000; port->silent <= atHold;) {
+        KJ_REQUIRE(monotonicTimeMs() < until, "the control loop counts no silence", port->silent);
+        timer.afterDelay(5 * kj::MILLISECONDS).wait(io.waitScope);
+      }
+      const auto counted = port->silent;
+      const auto asked = monotonicTimeMs();
       KJ_REQUIRE(port->stateJson("null").wait(io.waitScope).starts_with(noAnswer));
       const auto answered = monotonicTimeMs();
-      KJ_REQUIRE(answered - began >= 990 && answered - began < 1800 && port->silent >= 500, "the state waited",
-          answered - began, port->silent);
+      KJ_REQUIRE(answered - asked >= 990 && port->silent > counted && port->silent - counted < 1800, "the state waited",
+          answered - asked, counted, port->silent);
       KJ_REQUIRE(!opening.poll(io.waitScope) && !reserving.poll(io.waitScope), "nobody waits for the log");
       KJ_REQUIRE(refused(opening.wait(io.waitScope)) && refused(reserving.wait(io.waitScope)));
       KJ_REQUIRE(port->silentMs() >= 2000 && monotonicTimeMs() - began >= 1800);
@@ -3028,7 +3054,24 @@ struct DurableLogChannelTest {
       auto port = busyPort(temp, timer, held);
       port->start(1).wait(io.waitScope);
       port->stateJson("null").wait(io.waitScope);
-      timer.afterDelay(20 * kj::MILLISECONDS).wait(io.waitScope);
+      // The log's loop has a sample by the time a timer that it sets now fires: the sample was set earlier and is due
+      // sooner. On this loop a sample is recorded when it fires and sets the next one then, so the second one recorded
+      // from now on was set after the state began. So many samples, not a time: where timers fire late, fewer fit in
+      // one. The deadline only reports a hang.
+      port->end.ask<void>(port->shared.toLog, [](LogSide& side) { return side.timer.afterDelay(2 * kj::MILLISECONDS); })
+          .wait(io.waitScope);
+      const auto from = eventLoopTrace::trace->count;
+      const auto samples = [from]() {
+        uint32_t found = 0;
+        for (auto i = from; i < eventLoopTrace::trace->count; ++i) {
+          found += eventLoopTrace::trace->data[i % eventLoopTrace::Trace::CAPACITY].kind == eventLoopTrace::TIMER;
+        }
+        return found;
+      };
+      for (const auto until = monotonicTimeMs() + 10000; samples() < 2;) {
+        KJ_REQUIRE(monotonicTimeMs() < until, "this loop records no samples", samples());
+        timer.afterDelay(1 * kj::MILLISECONDS).wait(io.waitScope);
+      }
     }
     // By kind: how many, and when the last one began.
     const auto kinds = [](const std::string& path) {
