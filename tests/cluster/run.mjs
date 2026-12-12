@@ -510,9 +510,10 @@ function defaultSuites() {
     { selected: [['ingress-placement-hop-limit', ingressPlacementHopLimit]], options: {
       fourNodes: true,
       budgetLifetime: placementHoldBudget,
-      nodeComposeResources: { ulimits: { nofile: {
-        soft: placementHopDescriptorLimit, hard: placementHopDescriptorLimit,
-      } } },
+      nodeComposeResources: (_node, environment) => {
+        const limit = placementHopDescriptorLimit(Number(environment.COWORKERD_FORWARDING_LOOPS_FOR_TEST ?? 0));
+        return { ulimits: { nofile: { soft: limit, hard: limit } } };
+      },
       nodeEnvironment: () => ({
         COWORKERD_NODE_CPU_PERMILLE_FOR_TEST: '0',
       }),

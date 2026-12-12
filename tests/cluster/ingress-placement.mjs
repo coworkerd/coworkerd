@@ -132,8 +132,13 @@ export const placementHoldBudget = {
 const placementHopNativeSessions = 1;
 const placementHopUpstreams = 2;
 const placementHopSocketAllowance = placementHopNativeSessions + placementHopUpstreams;
-// One ordinary generation and one replacement, fixed ingress, and the shared socket budget.
-export const placementHopDescriptorLimit = 256 + (1 + 1) * 128 + 256 + placementHopSocketAllowance;
+// Preserve the three invocation credits after paying for fixed loop infrastructure.
+// node/peer-session-budget.h: two extra listeners per loop after the first,
+// one CONTROL socketpair and four event-loop/wake descriptors per loop.
+export function placementHopDescriptorLimit(forwardingLoops) {
+  const forwardingFixed = forwardingLoops === 0 ? 0 : 2 * (forwardingLoops - 1) + 6 * forwardingLoops;
+  return 256 + (1 + 1) * 128 + 256 + forwardingFixed + placementHopSocketAllowance;
+}
 
 export async function ingressPlacementHopLimit(cluster) {
   const [home, ingress] = cluster.nodes;

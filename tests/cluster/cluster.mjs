@@ -292,16 +292,18 @@ export class Cluster {
         ...this.configureNode?.(node),
       }));
       const extraService = overrides[node];
+      const nodeEnvironment = this.nodeEnvironment?.(node) ?? {};
       overrides[node] = {
         ...extraService,
-        ...this.nodeComposeResources,
+        ...(typeof this.nodeComposeResources === 'function'
+          ? this.nodeComposeResources(node, nodeEnvironment) : this.nodeComposeResources),
         ...(this.publishPeerPorts && { ports: ['127.0.0.1:0:8934'] }),
         ...(this.webSocketsPerNode ? { ulimits: { nofile: { soft: 1024, hard: 524288 } } } : {}),
         // Keep a killed owner down so that only a different node can recover the object.
         restart: 'no',
         environment: {
           ...(extraService && { COWORKERD_NODE_ID: node }),
-          ...this.nodeEnvironment?.(node), ...(!this.useComposeNodeConfig && { COWORKERD_CONFIG: target }),
+          ...nodeEnvironment, ...(!this.useComposeNodeConfig && { COWORKERD_CONFIG: target }),
         },
         volumes: [
           ...(extraService ? [
