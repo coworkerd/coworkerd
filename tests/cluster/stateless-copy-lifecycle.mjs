@@ -542,8 +542,9 @@ export async function statelessStreamingBuffers(cluster) {
       }
       assert.equal(kernelOwners.size, 1, 'all streams share the same kernel execution owner');
       assert.ok(sessions.size < count, 'at least one session actually multiplexes concurrent calls');
-      // Six kernel owner-loop descriptors plus one socket per dialing owner,
-      // rather than one socket per request or one socket for every node loop.
+      // Six kernel owner-loop descriptors plus one socket per dialing owner.
+      // With loops absent, sessions.size must be one: require exactly seven
+      // descriptors, so opening a separate socket per request still fails.
       assert.equal(lifecycle.resourceBudget.descriptors, 6 + sessions.size);
       assert.ok(lifecycle.resourceBudget.processRssBytes > 0);
       const budget = lifecycle.resourceBudget;

@@ -9,6 +9,7 @@ import { createConnection } from 'node:net';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { assertStatus, eventually, json, request } from './cluster.mjs';
+import { forwardingFixedDescriptors } from './descriptor-budget.mjs';
 import { trialLoadLimits, versionUploadLimits, versionActivationConcurrency } from './version-upload-limits.mjs';
 import { nodeModuleVerdicts } from './node-module-verdicts.mjs';
 import { nodeModuleGuide } from './node-module-guide.mjs';
@@ -242,7 +243,8 @@ async function webSocketAdmission(cluster, { handshakesOnly = false } = {}) {
     };
     const [soft, hard] = await descriptorLimits(otherNode, otherState);
     const { count, quarantineProcesses, durableProcesses } = otherState.processes.configuration;
-    const fixed = 512 + 128 * (count + quarantineProcesses + 1 + durableProcesses);
+    const loops = Number(cluster.nodeEnvironment?.(otherNode)?.COWORKERD_FORWARDING_LOOPS_FOR_TEST ?? 0);
+    const fixed = 512 + 128 * (count + quarantineProcesses + 1 + durableProcesses) + forwardingFixedDescriptors(loops);
     assert.equal(otherState.webSockets.limitPerNode, Math.floor((hard - fixed - count - quarantineProcesses) / 2));
     const defaultSoft = Math.max(1024, fixed + count + quarantineProcesses + 2 * otherState.webSockets.limitPerNode);
     assert.equal(soft, defaultSoft, 'the default raises the soft limit for the descriptor-backed ceiling');

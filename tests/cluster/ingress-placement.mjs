@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { setTimeout as delay } from 'node:timers/promises';
 import { eventually, json, request } from './cluster.mjs';
+import { forwardingFixedDescriptors } from './descriptor-budget.mjs';
 
 async function checkIngressPlacement(cluster, enabled, { acceptingLoops = 0 } = {}) {
   for (const node of cluster.nodes) {
@@ -133,11 +134,8 @@ const placementHopNativeSessions = 1;
 const placementHopUpstreams = 2;
 const placementHopSocketAllowance = placementHopNativeSessions + placementHopUpstreams;
 // Preserve the three invocation credits after paying for fixed loop infrastructure.
-// node/peer-session-budget.h: two extra listeners per loop after the first,
-// one CONTROL socketpair and four event-loop/wake descriptors per loop.
 export function placementHopDescriptorLimit(forwardingLoops) {
-  const forwardingFixed = forwardingLoops === 0 ? 0 : 2 * (forwardingLoops - 1) + 6 * forwardingLoops;
-  return 256 + (1 + 1) * 128 + 256 + forwardingFixed + placementHopSocketAllowance;
+  return 256 + (1 + 1) * 128 + 256 + forwardingFixedDescriptors(forwardingLoops) + placementHopSocketAllowance;
 }
 
 export async function ingressPlacementHopLimit(cluster) {
