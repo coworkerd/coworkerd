@@ -11742,7 +11742,8 @@ public:
     return exit;
   }
   void openWebSocket(kj::StringPtr protocol, rpc::IngressExecutionControl::AcceptingWebSocket::Client owner) override {
-    KJ_REQUIRE(socketReports && life->socket && !socket, "ingress has no reserved WebSocket preparation");
+    KJ_REQUIRE(socketReports != nullptr && life->socket != nullptr && socket == nullptr,
+        "ingress has no reserved WebSocket preparation");
     server.drainExecutionReports();
     auto registration = std::make_unique<AcceptingSocketRegistration>(server, slot, life, socketReports);
     registration->open(protocol, kj::mv(owner));
