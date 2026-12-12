@@ -6484,7 +6484,7 @@ export const durableGatedCases = {
     test: durableIdleSharedReopen, nodes: ['node-1'], singleNode: true, controlDurableLifecycle: true,
     holdPeerAcks: false,
     nodeComposeResources: { cpus: 2 },
-    nodeEnvironment: () => ({ COWORKERD_NATIVE_SHARED_TRACE_FOR_TEST: '1' }),
+    nodeEnvironment: () => ({ COWORKERD_NATIVE_SHARED_TRACE_FOR_TEST: '1', COWORKERD_FORWARDING_HEADER_FOR_TEST: '1' }),
     configureNode: () => ({ durableObjects: { peers: 0, processes: 1 } }),
   },
   'durable-threaded-home-reuse': {

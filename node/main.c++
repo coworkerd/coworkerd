@@ -141,7 +141,6 @@ using coworkerd::jsonEscape;
 using coworkerd::launcherSha256;
 using coworkerd::monotonicTimeMs;
 using coworkerd::readFile;
-using coworkerd::redactSecrets;
 using coworkerd::runLogClock;
 using coworkerd::rpcFailureCode;
 using coworkerd::safeName;
@@ -160,9 +159,8 @@ public:
     // Match KJ's original stderr format, through the complete-line sink. An exception KJ logs may
     // carry what a Worker threw: secret values hidden, and one line (no forged line from a
     // newline in a Worker's message). Unlike a reason it keeps its length and paths: a diagnostic.
-    auto message = redactSecrets(kj::str(kj::repeat('_', depth), file, ":", line, ": ", severity, ": ", text).cStr());
-    for (auto& c : message) if (static_cast<unsigned char>(c) < 0x20 && c != '\t') c = ' ';
-    std::cerr << message << '\n';
+    auto message = kj::str(kj::repeat('_', depth), file, ":", line, ": ", severity, ": ", text);
+    std::cerr << coworkerd::cleanLogDiagnostic(std::string(message.begin(), message.size())) << '\n';
   }
 };
 
@@ -1927,12 +1925,14 @@ public:
   }
   // POST /__coworkerd/drain: the same as the first SIGTERM.
   void requestDrain(const std::string& trigger) { if (drainRequested) drainRequested(trigger); }
-  uint32_t ingressInFlight() const { return ingressRequests; }
+  uint64_t ingressInFlight() const {
+    return ingressRequests + runtime.invocationSocketBudget()->waitingIngress();
+  }
   uint32_t executionInFlight() const { return admissionCredits.activeTotal(); }
   void ingressBegin() { ++ingressRequests; }
   void ingressEnd() { KJ_ASSERT(ingressRequests > 0, "ingress count underflow"); --ingressRequests; }
   std::string inFlightJson(const std::string& processes) const {
-    return "{\"ingress\":" + std::to_string(ingressRequests) + ",\"proxyingIngress\":" + std::to_string(proxyingIngress) +
+    return "{\"ingress\":" + std::to_string(ingressInFlight()) + ",\"proxyingIngress\":" + std::to_string(proxyingIngress) +
         ",\"roots\":" + std::to_string(admissionCredits.activeRoots()) +
         ",\"nested\":" + std::to_string(admissionCredits.activeNested()) +
         ",\"processes\":" + processes + "}";
@@ -1947,6 +1947,7 @@ public:
     if (summaryChangeCallback) summaryChangeCallback();
   }
   void beginDrain(const std::string& trigger, const std::string& processes) {
+    runtime.invocationSocketBudget()->beginIngressDrain();
     drain.draining = true;
     drain.trigger = trigger;
     drain.phase = "draining";
@@ -11832,6 +11833,7 @@ public:
     for (const auto& [name, value]: selected->http->headers) headers.addPtrPtr(name.c_str(), value.c_str());
     if (headers.isWebSocket()) co_return std::nullopt;
     auto life = std::make_shared<PreparedIngressLifetime>(server);
+    selected->http->wait.finish();
     life->releasedAtNanos = selected->releasedAtNanos;
     try {
       co_return co_await prepareLocalIngress(std::move(selected), life, opener).exclusiveJoin(
@@ -12386,6 +12388,9 @@ private:
           co_await server.stateJson(peerForwarder.stateJson(), peerForwarder.avoidanceJson(), peerForwarder.connectBudgetJson()), "application/json");
     }
 
+    // Compatibility preparations retain the wait until this second RPC.
+    // No suspension between releasing the wait and entering the active count.
+    if (prepared && prepared->http) prepared->http->wait.finish();
     if (server.draining()) {
       // A new root while draining: refused before anything executes; the client (or the
       // front load balancer) sends it to another Server.
@@ -14417,7 +14422,8 @@ int run(Launch launch) {
     forwarding = std::make_unique<coworkerd::ForwardingLoops>(*io.lowLevelProvider, gateway,
         httpOverCapnpFactory, desiredState->ingressRoutingPublication(),
         std::move(listenPlan), forwardingCount, server.placementConfig().ingressKeepalive, invocationSockets,
-        runtime.invocationMemoryBudget(), &bindingRpc, bindingLoopAddresses, std::move(peerConfig));
+        runtime.invocationMemoryBudget(), &bindingRpc, bindingLoopAddresses, std::move(peerConfig),
+        environmentUnsigned("COWORKERD_FORWARDING_HEADER_FOR_TEST", 0, 1) == 1);
     peerForwarder.setExtraMessageCounts([&forwarding]() {
       return forwarding ? std::pair{forwarding->peerMessagesSent(), forwarding->peerMessagesReceived()}
                         : std::pair<uint64_t, uint64_t>{0, 0};
@@ -14662,6 +14668,7 @@ int main(int argc, char** argv) {
     coworkerd::executableArgument = argv[0];
     return coworkerd::runHostCheckChild(argc - 2, argv + 2);
   }
+  kj::printStackTraceOnCrash();
   coworkerd::MemoryWatermark::initializeDaemonThp();
   std::optional<fs::path> durableTestStack;
   const auto removeDurableTestStack = kj::defer([&] {
