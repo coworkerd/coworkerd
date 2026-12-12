@@ -1924,12 +1924,14 @@ public:
   }
   // POST /__coworkerd/drain: the same as the first SIGTERM.
   void requestDrain(const std::string& trigger) { if (drainRequested) drainRequested(trigger); }
-  uint32_t ingressInFlight() const { return ingressRequests; }
+  uint64_t ingressInFlight() const {
+    return ingressRequests + runtime.invocationSocketBudget()->waitingIngress();
+  }
   uint32_t executionInFlight() const { return admissionCredits.activeTotal(); }
   void ingressBegin() { ++ingressRequests; }
   void ingressEnd() { KJ_ASSERT(ingressRequests > 0, "ingress count underflow"); --ingressRequests; }
   std::string inFlightJson(const std::string& processes) const {
-    return "{\"ingress\":" + std::to_string(ingressRequests) + ",\"proxyingIngress\":" + std::to_string(proxyingIngress) +
+    return "{\"ingress\":" + std::to_string(ingressInFlight()) + ",\"proxyingIngress\":" + std::to_string(proxyingIngress) +
         ",\"roots\":" + std::to_string(admissionCredits.activeRoots()) +
         ",\"nested\":" + std::to_string(admissionCredits.activeNested()) +
         ",\"processes\":" + processes + "}";
@@ -1944,6 +1946,7 @@ public:
     if (summaryChangeCallback) summaryChangeCallback();
   }
   void beginDrain(const std::string& trigger, const std::string& processes) {
+    runtime.invocationSocketBudget()->beginIngressDrain();
     drain.draining = true;
     drain.trigger = trigger;
     drain.phase = "draining";
@@ -11603,6 +11606,7 @@ public:
     for (const auto& [name, value]: selected->http->headers) headers.addPtrPtr(name.c_str(), value.c_str());
     if (headers.isWebSocket()) co_return std::nullopt;
     auto life = std::make_shared<PreparedIngressLifetime>(server);
+    selected->http->wait.finish();
     life->releasedAtNanos = selected->releasedAtNanos;
     try {
       co_return co_await prepareLocalIngress(std::move(selected), life, opener).exclusiveJoin(
@@ -12155,6 +12159,9 @@ private:
           co_await server.stateJson(peerForwarder.stateJson(), peerForwarder.avoidanceJson(), peerForwarder.connectBudgetJson()), "application/json");
     }
 
+    // Compatibility preparations retain the wait until this second RPC.
+    // No suspension between releasing the wait and entering the active count.
+    if (prepared && prepared->http) prepared->http->wait.finish();
     if (server.draining()) {
       // A new root while draining: refused before anything executes; the client (or the
       // front load balancer) sends it to another Server.

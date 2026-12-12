@@ -1860,14 +1860,16 @@ public:
     if (std::string_view(url.cStr(), url.size()).starts_with("/__coworkerd/")) {
       co_return co_await owner->request(method, url, headers, body, traced);
     }
-    const bool descriptors = sockets->acceptedOverBudget();
+    IngressWait wait(sockets);
+    const bool descriptors = wait.overBudget();
     auto policyMemory = preparesNative && !descriptors ? IngressExecutionHttp::tryReserve(memory) : nullptr;
     auto receiver = preparesNative && policyMemory != nullptr && !descriptors ? ExecutionGrantHandoff::reserve(memory)
                                                  : std::optional<ExecutionGrantHandoff::Receiver>{};
     auto selected = descriptors || (preparesNative && (!receiver || policyMemory == nullptr)) ? nullptr
         : selectIngressRequest(reader, memory, method, url, headers,
-            receiver ? std::optional{receiver->sender()} : std::nullopt);
+            receiver ? std::optional{receiver->sender()} : std::nullopt, std::move(wait));
     if (!selected) {
+      wait.finish();
       auto refused = headers.cloneShallow();
       refused.clear();
       refused.setPtr(kj::HttpHeaderId::CONTENT_TYPE, "application/json");

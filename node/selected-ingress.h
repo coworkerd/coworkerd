@@ -19,12 +19,38 @@
 
 namespace coworkerd {
 
+// The forwarding loop moves this credit into the selection. Only CONTROL may
+// finish it after publication. Cancellation before handoff releases it with
+// the last reference, even when CONTROL never consumes the mailbox ticket.
+class IngressWait {
+public:
+  IngressWait() = default;
+  explicit IngressWait(std::shared_ptr<InvocationSocketBudget> sockets)
+      : decision(sockets->beginIngressWait()) {
+    if (decision == InvocationSocketBudget::IngressDecision::WAITING) budget = std::move(sockets);
+  }
+  IngressWait(IngressWait&&) = default;
+  IngressWait& operator=(IngressWait&&) = delete;
+  ~IngressWait() { finish(); }
+  bool overBudget() const { return decision == InvocationSocketBudget::IngressDecision::OVER_BUDGET; }
+  void finish() const {
+    if (budget) {
+      budget->endIngressWait();
+      budget.reset();
+    }
+  }
+private:
+  InvocationSocketBudget::IngressDecision decision = InvocationSocketBudget::IngressDecision::DRAINING;
+  mutable std::shared_ptr<InvocationSocketBudget> budget;
+};
+
 // Owned request metadata for CONTROL preparation. The body, response and KJ
 // header table stay on the accepting loop; no borrowed StringPtr crosses it.
 struct IngressHttpMetadata {
   kj::HttpMethod method;
   std::string url;
   std::vector<std::pair<std::string, std::string>> headers;
+  IngressWait wait;
 };
 
 inline std::string ingressHost(std::string host) {
@@ -104,7 +130,7 @@ inline std::shared_ptr<const SelectedIngressRequest> selectIngressRequest(
 inline std::shared_ptr<const SelectedIngressRequest> selectIngressRequest(
     IngressRoutingPublication::Reader& reader, std::shared_ptr<NativeExecutionByteBudget> budget,
     kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
-    std::optional<ExecutionGrantHandoff::Sender> grantReturn = {}) {
+    std::optional<ExecutionGrantHandoff::Sender> grantReturn = {}, IngressWait wait = {}) {
   std::string host = "localhost";
   KJ_IF_SOME(value, headers.get(kj::HttpHeaderId::HOST)) { host = value.cStr(); }
   host = ingressHost(std::move(host));
@@ -127,7 +153,7 @@ inline std::shared_ptr<const SelectedIngressRequest> selectIngressRequest(
   const auto* view = reader.get();
   KJ_REQUIRE(view != nullptr, "ingress routing requires a published view");
   auto selection = view->select(host, path);
-  IngressHttpMetadata metadata{method, std::string(url.cStr(), url.size()), {}};
+  IngressHttpMetadata metadata{method, std::string(url.cStr(), url.size()), {}, std::move(wait)};
   metadata.headers.reserve(headerCount);
   headers.forEach([&](kj::StringPtr name, kj::StringPtr value) {
     metadata.headers.emplace_back(std::string(name.cStr(), name.size()),

@@ -89,6 +89,7 @@ public:
     KJ_REQUIRE(selected->http.has_value() && selected->http->method == method &&
         selected->http->url == url.cStr(), "real listener carries owned request metadata");
     if (beforeConsume) beforeConsume(*selected);
+    selected->http->wait.finish();
     if (deployment != nullptr) {
       const auto refusal = coworkerd::selectedIngressRefusal(*deployment, tenants, selected->selection);
       if (!refusal.first.empty()) {
@@ -761,6 +762,8 @@ void stalledControl(unsigned count, bool descriptors = false) {
   auto running = loops.run(io.provider->getTimer()).eagerlyEvaluate(nullptr);
   std::promise<unsigned> refused;
   auto seen = refused.get_future();
+  std::promise<void> snapshot;
+  auto release = snapshot.get_future();
   std::thread client([&] {
     std::vector<kj::OwnFd> connections;
     std::vector<pollfd> waiting;
@@ -825,14 +828,22 @@ void stalledControl(unsigned count, bool descriptors = false) {
           fd.fd = -1; ++count;
         }
       }
+      // Keep the selected client open until CONTROL has taken its snapshot.
       refused.set_value(count);
+      release.wait();
     } catch (...) { refused.set_exception(std::current_exception()); }
   });
   // No KJ wait here: the control owner cannot consume any selected request.
   const bool ready = seen.wait_for(std::chrono::seconds(8)) == std::future_status::ready;
+  sockets->beginIngressDrain();
+  const auto waiting = sockets->waitingIngress();
+  snapshot.set_value();
   client.join();
   KJ_REQUIRE(ready, "a stalled owner must not prevent bounded ingress refusal");
   const auto refusedCount = seen.get();
+  KJ_REQUIRE(waiting == (descriptors ? 0 : 1), "drain must see the request waiting for CONTROL", waiting);
+  IngressWait late(sockets);
+  KJ_REQUIRE(sockets->waitingIngress() <= waiting, "a new arrival cannot extend drain");
   KJ_REQUIRE(refusedCount == (descriptors ? 8 : 7));
   KJ_REQUIRE(owner.forwardingRefusals == 0, "only the control owner folds the counters");
   const auto peak = memory->peak()[static_cast<size_t>(NativeExecutionBytes::INGRESS)];
@@ -846,6 +857,7 @@ void stalledControl(unsigned count, bool descriptors = false) {
   KJ_REQUIRE(owner.forwardingRefusals == refusedCount);
   io.provider->getTimer().afterDelay(150 * kj::MILLISECONDS).wait(io.waitScope);
   KJ_REQUIRE(owner.forwardingRefusals == refusedCount, "an exchanged count must not be observed twice");
+  KJ_REQUIRE(sockets->waitingIngress() == 0, "cancellation returns the wait credit");
   KJ_REQUIRE(memory->snapshot() == NativeExecutionByteBudget::Totals{},
       "cancellation and drain must return all pending selection credits");
 }
@@ -1095,6 +1107,7 @@ void test(unsigned count) {
   nextVersion->definitionHash = coworkerd::deploymentSha256(coworkerd::definitionEncoding(*nextVersion));
   unsigned publications = 0;
   owner.beforeConsume = [&](const coworkerd::SelectedIngressRequest& selected) {
+    KJ_REQUIRE(sockets->waitingIngress() == 1, "compatibility keeps the wait through the second RPC");
     if (publications++ == 0) {
       input.versions.emplace(nextVersion->key(), nextVersion);
       input.active[version->workerId] = coworkerd::versionPin(*nextVersion);
@@ -1114,7 +1127,7 @@ void test(unsigned count) {
     KJ_REQUIRE(response.statusCode == 200);
     KJ_REQUIRE(response.body->readAllText(64).wait(io.waitScope) == "ready");
   }
-  KJ_REQUIRE(publications == 2);
+  KJ_REQUIRE(publications == 2 && sockets->waitingIngress() == 0);
   owner.beforeConsume = {};
 
 

@@ -85,6 +85,30 @@ struct InvocationSocketBudget {
     std::lock_guard lock(mutex);
     return usedLocked(acceptedFromReserveLocked(), peerFromReserveLocked()) > limit;
   }
+  // Publish the wait in the same critical section as the descriptor check.
+  // Once CONTROL starts draining, new arrivals can only receive a refusal and
+  // must not keep the pre-drain count alive.
+  enum class IngressDecision { OVER_BUDGET, WAITING, DRAINING };
+  IngressDecision beginIngressWait() {
+    std::lock_guard lock(mutex);
+    if (usedLocked(acceptedFromReserveLocked(), peerFromReserveLocked()) > limit)
+      return IngressDecision::OVER_BUDGET;
+    if (draining) return IngressDecision::DRAINING;
+    ++waiting;
+    return IngressDecision::WAITING;
+  }
+  void endIngressWait() {
+    std::lock_guard lock(mutex);
+    --waiting;
+  }
+  void beginIngressDrain() {
+    std::lock_guard lock(mutex);
+    draining = true;
+  }
+  uint64_t waitingIngress() const {
+    std::lock_guard lock(mutex);
+    return waiting;
+  }
   void close(InvocationSocket kind) {
     std::lock_guard lock(mutex);
     --counts[static_cast<uint8_t>(kind)];
@@ -109,6 +133,8 @@ private:
   }
   mutable std::mutex mutex;
   std::array<uint64_t, 7> counts{};
+  uint64_t waiting = 0;
+  bool draining = false;
 };
 
 class InvocationSocketCredit {
