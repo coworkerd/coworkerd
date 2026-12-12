@@ -415,6 +415,13 @@ export class Cluster {
     return json(await request(this.urls[node], '/__coworkerd/state', { token: this.management }), 200, `${node} state`);
   }
 
+  async forwardingLoopCount(node) {
+    const { server: { pid } } = await this.state(node);
+    assert.ok(Number.isSafeInteger(pid) && pid > 0);
+    const names = await this.compose(['exec', '-T', node, 'sh', '-c', 'cat /proc/"$1"/task/*/comm', 'sh', String(pid)]);
+    return names.split('\n').filter(name => /^cow-ingress-\d+$/.test(name)).length;
+  }
+
   async releaseShardForRecoveryTest(namespaceId, { nodeId, nodeEpoch, shard, epoch }) {
     assert.ok(this.recoveryRelayGate);
     assert.match(namespaceId, /^[a-f0-9]{64}$/);

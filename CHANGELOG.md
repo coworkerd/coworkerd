@@ -32,8 +32,10 @@
 
 - Forwarding loops accept ingress and peer connections and own eligible ordinary
   HTTP execution connections, uploads and responses. Admission and placement
-  decisions remain on CONTROL. The node starts one forwarding loop per available
-  logical CPU, up to 16. The old CONTROL listeners are removed, and setting
+  decisions remain on CONTROL, as do WebSocket upgrades and other compatibility
+  paths. The node starts one forwarding loop per available logical CPU, up to
+  16, accounting for Linux cgroup v2 quotas. The old CONTROL ingress and peer
+  listeners are removed, and setting
   `COWORKERD_FORWARDING_LOOPS_FOR_TEST=0` causes a startup configuration error.
   [#439](https://github.com/coworkerd/coworkerd/issues/439)
 
