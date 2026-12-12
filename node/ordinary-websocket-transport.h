@@ -29,6 +29,7 @@ public:
     std::shared_ptr<NativeExecutionByteBudget> receiveBudget;
     bool budgetWorkerReceive = false;
     bool preserveHandoffReads = false;
+    bool clientReceiveBudgeted = false;
   };
   struct State {
     bool closing = false, outerClosed = false, innerClosed = false, outerBroken = false,
@@ -49,6 +50,7 @@ public:
       }
       KJ_REQUIRE(outer->setReceiveAllocator(webSocketReceiveAllocator(this->hooks.receiveBudget)),
           "accepting WebSocket lacks a budgeted decoder");
+      this->hooks.clientReceiveBudgeted = true;
     }
   }
   OrdinaryWebSocketTransport(const OrdinaryWebSocketTransport&) = delete;
@@ -226,7 +228,7 @@ private:
         }
       } catch (const kj::Exception& error) {
         failed = true;
-        capacity = hooks.receiveBudget && (towardWorker || hooks.budgetWorkerReceive) &&
+        capacity = (towardWorker ? hooks.clientReceiveBudgeted : hooks.receiveBudget && hooks.budgetWorkerReceive) &&
             webSocketFrameCapacityExceeded(error);
       }
       if (failed) {

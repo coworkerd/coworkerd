@@ -457,12 +457,12 @@ void relayReceiveBudget(kj::AsyncIoContext& io) {
   auto secondNode = kj::newWebSocket(kj::mv(second.ends[1]), kj::none);
   GatedSocket firstWorker, secondWorker;
   uint64_t delivered = 0;
-  auto hooks = [&] {
-    return OrdinaryWebSocketTransport::Hooks{
-      .message = [&](WebSocketFrameObservation) { ++delivered; }, .receiveBudget = budget};
-  };
-  OrdinaryWebSocketTransport relayA(timer, *firstNode, firstWorker, true, false, hooks());
-  OrdinaryWebSocketTransport relayB(timer, *secondNode, secondWorker, true, false, hooks());
+  auto observed = [&](WebSocketFrameObservation) { ++delivered; };
+  OrdinaryWebSocketTransport relayA(timer, *firstNode, firstWorker, true, false,
+      {.message = observed, .receiveBudget = budget});
+  KJ_REQUIRE(secondNode->setReceiveAllocator(webSocketReceiveAllocator(budget)));
+  OrdinaryWebSocketTransport relayB(timer, *secondNode, secondWorker, true, false,
+      {.message = observed, .clientReceiveBudgeted = true});
   auto runA = relayA.run(), runB = relayB.run();
   const auto ingress = static_cast<size_t>(NativeExecutionBytes::INGRESS);
   KJ_REQUIRE(!runA.poll(wait) && !runB.poll(wait) && budget->snapshot()[ingress] == 0);

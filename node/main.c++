@@ -709,8 +709,7 @@ public:
   }
   void noteRefusal(const std::string& tenant) { ++refusedByTenant[tenant]; }
   coworkerd::DurableSocketFrameBudget& frameBudget() { return frames; }
-  const auto& nativeFrameBudget() const { return frameMemory; }
-  void accountManagedReceive(kj::WebSocket& socket) {
+  void accountReceive(kj::WebSocket& socket) {
     // A legacy endpoint may decline this hook. Its home delivery still
     // reserves against the configured frame budget before dispatch.
     socket.setReceiveAllocator(coworkerd::webSocketReceiveAllocator(frameMemory));
@@ -5023,7 +5022,7 @@ public:
     std::function<std::string()> limitCode;  // the code a limit ended the request with, "" when none did
     std::function<void(bool)> ended;         // true when the client transport was lost without a close frame
     bool propagateAbruptClose = false;
-    bool budgetClientReceive = false;
+    bool clientReceiveBudgeted = false;
   };
   WebSocketRelay(WebSocketRegistry& registry, kj::Timer& timer, WebSocketRegistry::Role role, Identity identity,
       kj::Own<kj::WebSocket> outerSocket, kj::Own<kj::WebSocket> innerSocket, Hooks hooks, bool tracked = true)
@@ -5100,7 +5099,7 @@ public:
     dispatchManaged = std::move(dispatch);
     managedDefinition = std::move(definition);
     managedFacet = facet;
-    registry.accountManagedReceive(*outer);
+    registry.accountReceive(*outer);
     innerBroken = true;
     innerWriter.reset();
     managedInput = std::make_shared<ManagedInput>();
@@ -5178,7 +5177,8 @@ public:
     direct.ingressHandshakeMs.reset();
     auto relay = kj::heap<WebSocketRelay>(registry, timer,
         local ? WebSocketRegistry::Role::INGRESS : WebSocketRegistry::Role::EXECUTION, std::move(direct),
-        kj::mv(original.client), kj::mv(binding.worker), Hooks{.propagateAbruptClose = true});
+        kj::mv(original.client), kj::mv(binding.worker),
+        Hooks{.propagateAbruptClose = true, .clientReceiveBudgeted = hooks.clientReceiveBudgeted});
     relay->handoffRead = std::move(original.pendingClientRead);
     relay->peerHandoffRead = std::move(binding.pendingWorkerRead);
     relay->peerSpliced = true;
@@ -5218,7 +5218,9 @@ public:
     // Withdraw the read from the old binding before changing the managed leg.
     managedInput->read.cancel(KJ_EXCEPTION(DISCONNECTED, "the local WebSocket was handed off"));
     auto old = kj::mv(outer);
-    registry.accountManagedReceive(*client);
+    // A local ingress decoder was budgeted at 101. Its pending read and any
+    // fragment reservations move with that socket when the relay takes it.
+    if (!ingressAt) registry.accountReceive(*client);
     outer = kj::heap<DetachableWebSocket>(kj::mv(client));
     managedInput->committedRelay = this;
     handoffRead = std::move(nextClientRead);
@@ -5347,7 +5349,7 @@ public:
     } else if (!closing && (peerSpliced || (!handoffRead && !peerHandoffRead))) {
       coworkerd::OrdinaryWebSocketTransport::Hooks transportHooks{
         .message = hooks.message, .limitCode = hooks.limitCode, .propagateAbruptClose = hooks.propagateAbruptClose,
-        .receiveBudget = hooks.budgetClientReceive ? registry.nativeFrameBudget() : nullptr,
+        .clientReceiveBudgeted = hooks.clientReceiveBudgeted,
       };
       ordinaryTransport = std::make_unique<coworkerd::OrdinaryWebSocketTransport>(timer, *outer, *inner,
           role == WebSocketRegistry::Role::EXECUTION, identity.forwarded,
@@ -5577,7 +5579,11 @@ private:
           if (handoffRead || peerHandoffRead) read = ordinaryHandoffReads.wrap(kj::mv(read));
           received = co_await kj::mv(read);
         }
-      } catch (const kj::Exception&) {
+      } catch (const kj::Exception& error) {
+        if (!handedOff && towardWorker && hooks.clientReceiveBudgeted && coworkerd::webSocketFrameCapacityExceeded(error)) {
+          nodeClose(1013, coworkerd::WEBSOCKET_FRAME_CAPACITY_REASON, "frame-capacity");
+          co_return;
+        }
         failed = true;
       }
       if (handedOff) co_return;
@@ -6068,6 +6074,7 @@ private:
       server.releaseLease(invocation, leaseGeneration, server.clock().now(), abandoned);
     };
     hooks.propagateAbruptClose = true;
+    hooks.clientReceiveBudgeted = localIngressAt.has_value();
     slot->report(101, "");
     relay = kj::heap<WebSocketRelay>(server.webSockets(), server.clock(), WebSocketRegistry::Role::EXECUTION, std::move(identity),
         kj::mv(ingress), kj::mv(worker), std::move(hooks));
@@ -11152,6 +11159,7 @@ private:
       pathMark(timing, "response-headers");
       started = true;
       auto socket = client.acceptWebSocket(headers);
+      server.webSockets().accountReceive(*socket);
       requestLease->beginDrain();
       // The local execution relay owns the client socket through the close.
       if (localUpgrade) return socket;
@@ -11165,7 +11173,7 @@ private:
       auto pipe = kj::newWebSocketPipe();
       relay = kj::heap<WebSocketRelay>(server.webSockets(), server.clock(), WebSocketRegistry::Role::INGRESS, std::move(identity),
           kj::mv(socket), kj::mv(pipe.ends[1]), WebSocketRelay::Hooks{
-            .propagateAbruptClose = true, .budgetClientReceive = true});
+            .propagateAbruptClose = true, .clientReceiveBudgeted = true});
       relayTask = relay->run().then([this]() { complete(); }, [this](kj::Exception&&) { complete(); }).eagerlyEvaluate(nullptr);
       return kj::mv(pipe.ends[0]);
     }
