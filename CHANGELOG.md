@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+- `cowctl deploy` no longer copies the adapter's dependencies when staging a
+  Wrangler build on filesystems without file clones (such as Linux ext4); it
+  hard-links them instead and falls back to copying where hard links are
+  unavailable, while macOS keeps APFS clones. Sending `SIGTERM` or `SIGINT` to
+  a running deploy now also stops its Wrangler process and keeps the signal as
+  the exit status. [#476](https://github.com/coworkerd/coworkerd/issues/476)
+
+- The `ingress` count in node state and drain records now includes requests waiting for
+  the control loop. Forwarding loops log the cleaned text of errors on one line.
+  Management requests receive HTTP 503 when the node's shared 1 MiB allowance for
+  their request headers is exhausted. [#439](https://github.com/coworkerd/coworkerd/issues/439)
+
+- The node prints a stack trace with module-relative addresses for SIGSEGV, SIGBUS,
+  SIGFPE, SIGABRT, SIGILL, SIGSYS and `std::terminate`. It exits with status 1
+  without a core dump. A signal previously ended the process directly, which
+  shells report as 139 for SIGSEGV or 134 for SIGABRT.
+  [#453](https://github.com/coworkerd/coworkerd/issues/453)
+
 - Finished ordinary HTTP operations release their execution-report records even while
   background work retains the request lease. Process-exit handling consumes pending
   execution reports after confirming the exit.
@@ -12,10 +30,20 @@
   lines and at the state endpoint. With `COWORKERD_EVENT_LOOP_TRACE` the log writes a second file, `<path>.durable-log`.
   Part of [#436](https://github.com/coworkerd/coworkerd/issues/436).
 
-- Opt-in forwarding loops now own eligible ordinary HTTP execution connections and
-  upload/response streams. Admission and placement decisions remain on CONTROL;
-  WebSocket upgrades and other compatibility paths keep their existing owner.
-  The default loop setting is unchanged. Part of [#95](https://github.com/coworkerd/coworkerd/issues/95).
+- Forwarding loops now own eligible ordinary HTTP execution connections and
+  upload and response streams. Admission and placement decisions remain on
+  CONTROL, as do WebSocket upgrades and other compatibility paths. The node
+  starts one forwarding loop per available logical CPU, up to 16, accounting for
+  Linux cgroup v2 quotas. Set `COWORKERD_FORWARDING_LOOPS_FOR_TEST=0` to use
+  CONTROL ingress. Part of [#439](https://github.com/coworkerd/coworkerd/issues/439).
+
+- Remote Service Binding HTTP and JS RPC, Durable Object and D1 calls use forwarding
+  loop sessions for transport. CONTROL still owns placement, admission and completion.
+  The per-peer dial and disconnect counters in `peerConnections` cover CONTROL-owned
+  sessions. Expiry of a retained remote JS RPC capability on a forwarding loop can
+  revoke the capability without incrementing the sending node's
+  `jsRpc.failures.LEASE_EXPIRED` counter.
+  [#462](https://github.com/coworkerd/coworkerd/issues/462)
 
 - Administrators can attach an outbound Worker and per-call parameters to a tenant. Ordinary and
   Durable Object global fetches use that policy, with closed failures, customer resource accounting

@@ -18,6 +18,12 @@ FetchContent_Declare(
 )
 FetchContent_MakeAvailable(capnproto)
 
+# Let KJ print module-relative addresses in crash stack traces.
+target_compile_definitions(kj PRIVATE KJ_HAS_LIBDL=1)
+if(CMAKE_DL_LIBS)
+  target_link_libraries(kj PRIVATE ${CMAKE_DL_LIBS})
+endif()
+
 # Patch HTTP disconnect handling, ownership through upload acknowledgment,
 # and the Cap'n Proto response completion hook used by durable admission.
 find_package(Git REQUIRED)
@@ -182,7 +188,8 @@ target_link_libraries(coworkerd-platform-definition-test PRIVATE common)
 add_test(NAME node-platform-definition COMMAND coworkerd-platform-definition-test)
 add_executable(coworkerd-http-relay-test EXCLUDE_FROM_ALL node/http-relay-test.c++)
 target_link_libraries(coworkerd-http-relay-test PRIVATE common)
-foreach(case known unknown duplex-cancel execution-lifecycle)
+foreach(case known unknown duplex-cancel duplex-unknown-length early-response
+    client-upload-disconnect backend-upload-disconnect execution-lifecycle)
   add_test(NAME node-http-relay-${case} COMMAND coworkerd-http-relay-test ${case})
   set_tests_properties(node-http-relay-${case} PROPERTIES TIMEOUT 10)
 endforeach()
@@ -487,7 +494,8 @@ endif()
 add_executable(coworkerd-peer-sessions-test EXCLUDE_FROM_ALL
   node/peer-sessions-test.c++ node/forwarding-loop.c++ node/native-execution-transport.c++ node/peer-auth.c++ node/tenants.c++)
 target_link_libraries(coworkerd-peer-sessions-test PRIVATE common)
-foreach(case nonce-replay key-retirement peer-replacement loss-and-avoidance purpose-and-budget ingress-peer-forward lease-and-rpc)
+foreach(case nonce-replay key-retirement peer-replacement loss-and-avoidance purpose-and-budget ingress-peer-forward lease-and-rpc
+    binding-peer-attempt-races peer-object-dispatch-races)
   add_test(NAME node-peer-sessions-${case} COMMAND coworkerd-peer-sessions-test ${case})
   set_tests_properties(node-peer-sessions-${case} PROPERTIES TIMEOUT 30)
 endforeach()

@@ -10,20 +10,24 @@ export function pinnedIngress(base, loops) {
   return {
     get owner() { return owner; },
     close() { agent.destroy(); },
-    request(path, { signal = AbortSignal.timeout(5000) } = {}) {
+    request(path, { signal = AbortSignal.timeout(5000), headers } = {}) {
       return new Promise((resolve, reject) => {
-        const req = request(new URL(path, base), { agent, signal }, response => {
+        const req = request(new URL(path, base), { agent, signal, headers }, response => {
           const chunks = [];
           response.on('error', reject);
           response.on('data', chunk => chunks.push(chunk));
           response.on('end', () => {
             try {
               const header = response.headers['x-coworkerd-forwarding-loop'];
-              const received = loops ? Number(header) + 1 : 0;
-              if (loops) assert.ok(header !== undefined && Number.isInteger(received) &&
-                received >= 1 && received <= loops, 'receiving owner header');
-              if (owner === undefined) owner = received;
-              else assert.equal(received, owner, 'the pinned connection retained its ingress owner');
+              if (loops) {
+                const received = Number(header) + 1;
+                assert.ok(Number.isInteger(received) && received >= 1 && received <= loops, 'receiving owner header');
+                if (owner === undefined) owner = received;
+                else assert.equal(received, owner, 'the pinned connection retained its ingress owner');
+              } else {
+                assert.equal(header, undefined, 'an implicit count or explicit zero has no owner header');
+                if (loops === 0) owner = 0;
+              }
               resolve({ status: response.statusCode, text: Buffer.concat(chunks).toString(), owner });
             } catch (error) { reject(error); }
           });

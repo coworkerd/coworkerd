@@ -76,7 +76,7 @@ function workerResponses() {
   add(missingStatus, missing);
   for (const code of [brokenRoute, brokenWorker]) add(invalidStatus, code);
 
-  const dispatch = section(node, 'class AdmissionHttpService final', 'struct InvocationAttempt');
+  const dispatch = section(node, 'class AdmissionHttpService final', 'struct RemoteInvocationData');
   // Ordinary ingress outcomes now return through the owner-local publisher;
   // other adapters still report directly. Check both branches pass the same
   // status/code through unchanged before reading the response producer below.

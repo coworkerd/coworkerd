@@ -424,6 +424,12 @@ std::string redactSecrets(std::string text) {
   return redactNeedles(std::move(text), secretRedactions().needles());
 }
 
+std::string cleanLogDiagnostic(std::string text) {
+  auto message = redactSecrets(std::move(text));
+  for (auto& c : message) if (static_cast<unsigned char>(c) < 0x20 && c != '\t') c = ' ';
+  return message;
+}
+
 // The frames of a JavaScript stack ("    at fetch (index.js:3:11)") after a description's first line.
 std::string withoutStackFrames(const std::string& text) {
   if (text.find('\n') == std::string::npos) return text;

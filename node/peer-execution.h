@@ -1,11 +1,13 @@
 #pragma once
 
+#include "caller-lease.h"
 #include "deployment.h"
 #include "execution-grant-handoff.h"
 #include "invocation-rejection.h"
 #include "native-resource-plan.h"
 
 #include <kj/debug.h>
+#include <kj/function.h>
 
 #include <cstdint>
 #include <map>
@@ -17,6 +19,36 @@
 #include <vector>
 
 namespace coworkerd {
+
+struct InvocationAttempt {
+  v1::rpc::EventDispatcher::Client dispatcher = nullptr;
+  std::optional<InvocationRejection> failure;
+  bool retryable = false;
+  bool connectionFailure = false;
+  double attemptStartedAtMs = 0;
+  double sessionOpenedAtMs = 0;
+  std::string memberIdentity;
+  bool staleMemberBeforeSend = false;
+};
+
+// The shard route can come from a storage probe ahead of membership publication.
+// A stale directory refusal proves no peer open was sent on the forwarding loop.
+inline kj::Promise<InvocationAttempt> retryStaleDurablePeerOpen(kj::Promise<InvocationAttempt> loopOpen,
+    kj::Function<kj::Promise<InvocationAttempt>()> controlOpen) {
+  auto attempt = co_await kj::mv(loopOpen);
+  if (attempt.staleMemberBeforeSend) co_return co_await controlOpen();
+  co_return attempt;
+}
+
+struct RemotePeerObject {
+  std::string namespaceId, objectId, className, database;
+  std::string callerNamespaceId, callerObjectId;
+  std::string platformDefinition, platformClass;
+  uint32_t shard;
+  uint64_t shardEpoch;
+  uint16_t hops;
+  std::optional<double> sqlDeadline;
+};
 
 // Owned cross-thread payload for one remote placement attempt executed by an
 // accepting loop over its own PeerSessionPool. Kept completely separate from
@@ -47,6 +79,7 @@ struct RemotePeerAttempt {
   std::string entrypoint;
   bool preferIdle = false;
   bool webSocketUpgrade = false;
+  std::optional<RemotePeerObject> object;
 };
 
 struct RemotePeerAttemptResult {
@@ -56,6 +89,7 @@ struct RemotePeerAttemptResult {
     CONNECT_FAILED,
     LOCAL_OVERLOAD,
     STALE_MEMBER,
+    OBJECT_OPEN_LOST,
     UNCERTAIN,
   };
 
@@ -76,31 +110,44 @@ class RemotePeerAttemptMailbox {
 public:
   uint64_t put(RemotePeerAttempt attempt) {
     std::lock_guard lock(mutex);
-    KJ_REQUIRE(!pending && next != UINT64_MAX, "overlapping remote peer placement attempts");
+    KJ_REQUIRE(state == State::IDLE && next != UINT64_MAX, "overlapping remote peer placement attempts");
     pending.emplace(std::move(attempt));
-    settled.reset();
+    state = State::PUBLISHED;
     return ++next;
   }
 
   std::optional<RemotePeerAttempt> take(uint64_t ticket) {
     std::lock_guard lock(mutex);
-    if (ticket != next || !pending) return {};
+    if (ticket != next || state != State::PUBLISHED) return {};
     auto value = std::move(*pending);
     pending.reset();
+    state = State::TAKEN;
     return value;
   }
 
-  void complete(uint64_t ticket, RemotePeerAttemptResult result) {
+  // This is the last action before send() on the session owner. A concurrent
+  // cancellation either prevents submission or abandons an uncertain send.
+  bool beginSend(uint64_t ticket) {
     std::lock_guard lock(mutex);
-    if (ticket != next) return;
+    if (ticket != next || state != State::TAKEN) return false;
+    state = State::SENDING;
+    return true;
+  }
+
+  bool complete(uint64_t ticket, RemotePeerAttemptResult result) {
+    std::lock_guard lock(mutex);
+    if (ticket != next || (state != State::TAKEN && state != State::SENDING)) return false;
     settled.emplace(std::move(result));
+    state = State::COMPLETED;
+    return true;
   }
 
   std::optional<RemotePeerAttemptResult> takeResult(uint64_t ticket) {
     std::lock_guard lock(mutex);
-    if (ticket != next || !settled) return {};
+    if (ticket != next || state != State::COMPLETED) return {};
     auto value = std::move(*settled);
     settled.reset();
+    state = State::IDLE;
     return value;
   }
 
@@ -109,11 +156,14 @@ public:
     if (ticket != next) return;
     pending.reset();
     settled.reset();
+    state = State::IDLE;
   }
 
 private:
+  enum class State { IDLE, PUBLISHED, TAKEN, SENDING, COMPLETED };
   std::mutex mutex;
   uint64_t next = 0;
+  State state = State::IDLE;
   std::optional<RemotePeerAttempt> pending;
   std::optional<RemotePeerAttemptResult> settled;
 };
@@ -145,6 +195,7 @@ struct PeerInvocationRequest {
   bool webSocketUpgrade = false;
   ExecutionGrantHandoff::Sender grantReturn;
   std::unique_ptr<NativeExecutionByteCredit> memory;
+  CallerLeaseSnapshot callerLeaseState;
 };
 
 class PeerInvocationMailbox {

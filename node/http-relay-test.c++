@@ -16,16 +16,20 @@ struct State {
 };
 class Input final: public kj::AsyncInputStream {
 public:
-  explicit Input(std::string data = {}): data(std::move(data)) {}
+  explicit Input(std::string data = {}, bool knownLength = true): data(std::move(data)), knownLength(knownLength) {}
   kj::Promise<size_t> tryRead(void* buffer, size_t, size_t max) override {
     auto count = std::min(max, data.size() - position);
     memcpy(buffer, data.data() + position, count);
     position += count;
     return count;
   }
-  kj::Maybe<uint64_t> tryGetLength() override { return data.size() - position; }
+  kj::Maybe<uint64_t> tryGetLength() override {
+    if (!knownLength) return kj::none;
+    return data.size() - position;
+  }
 private:
   std::string data;
+  bool knownLength;
   size_t position = 0;
 };
 class Output final: public kj::AsyncOutputStream {
@@ -45,6 +49,22 @@ public:
 private:
   State& state;
 };
+class DisconnectedInput final: public kj::AsyncInputStream {
+public:
+  kj::Promise<size_t> tryRead(void*, size_t, size_t) override {
+    return KJ_EXCEPTION(DISCONNECTED, "client upload interrupted");
+  }
+};
+class RefusingSink final: public kj::AsyncOutputStream {
+public:
+  kj::Promise<void> write(kj::ArrayPtr<const kj::byte>) override {
+    return KJ_EXCEPTION(DISCONNECTED, "backend stopped reading");
+  }
+  kj::Promise<void> write(kj::ArrayPtr<const kj::ArrayPtr<const kj::byte>>) override {
+    return KJ_EXCEPTION(DISCONNECTED, "backend stopped reading");
+  }
+  kj::Promise<void> whenWriteDisconnected() override { return kj::NEVER_DONE; }
+};
 class Response final: public kj::HttpService::Response {
 public:
   explicit Response(State& state): state(state) {}
@@ -60,20 +80,43 @@ private:
 };
 class Backend final: public kj::HttpService {
 public:
-  enum Mode { KNOWN, EMPTY, UNKNOWN, MISSING, EARLY_FAILURE, DUPLEX };
+  enum Mode { KNOWN, EMPTY, UNKNOWN, MISSING, EARLY_FAILURE, EARLY_RESPONSE, DUPLEX, HOLD_AFTER_READ_FAILURE, REFUSING_SINK };
   Backend(State& state, Mode mode): state(state), mode(mode) {}
   ~Backend() { ++state.backendDestroyed; }
   kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr, const kj::HttpHeaders& headers,
       kj::AsyncInputStream& input, Response& response) override {
     if (mode == MISSING) co_return;
+    if (mode == HOLD_AFTER_READ_FAILURE) {
+      kj::byte value;
+      co_await input.tryRead(&value, 1, 1).then([](size_t) {
+        KJ_FAIL_REQUIRE("the fixture input did not fail");
+      }, [](kj::Exception&& error) {
+        KJ_REQUIRE(error.getType() == kj::Exception::Type::DISCONNECTED);
+      });
+      co_await kj::Promise<void>(kj::NEVER_DONE);
+    }
+    if (mode == REFUSING_SINK) {
+      RefusingSink sink;
+      co_await input.pumpTo(sink).then([](uint64_t) {
+        KJ_FAIL_REQUIRE("the fixture sink accepted the upload");
+      }, [](kj::Exception&& error) {
+        KJ_REQUIRE(error.getType() == kj::Exception::Type::DISCONNECTED &&
+            error.getDescription() == "backend stopped reading");
+      });
+      // Keep the pipe reader live until the test lets this response proceed.
+      auto gate = kj::newPromiseAndFulfiller<void>();
+      state.release = kj::mv(gate.fulfiller);
+      co_await gate.promise;
+    }
     kj::Maybe<uint64_t> length;
-    if (mode == KNOWN) length = 3;
+    if (mode == KNOWN || mode == EARLY_RESPONSE || mode == REFUSING_SINK) length = 3;
     if (mode == EMPTY) length = uint64_t(0);
     if (mode == EARLY_FAILURE) length = 10;
     auto output = response.send(state.status, "Fixture response", headers, length);
     if (mode == DUPLEX) { co_await input.pumpTo(*output); co_return; }
     if (mode != EMPTY && method != kj::HttpMethod::HEAD)
       co_await output->write(kj::StringPtr("abc").asBytes());
+    if (mode == EARLY_RESPONSE || mode == REFUSING_SINK) co_return;
     if (mode == EARLY_FAILURE) KJ_FAIL_REQUIRE("backend failed during body");
     auto gate = kj::newPromiseAndFulfiller<void>();
     state.release = kj::mv(gate.fulfiller);
@@ -157,6 +200,77 @@ void duplexAndCancel(kj::WaitScope& wait) {
   KJ_REQUIRE(!pending.poll(wait) && canceled.bytes == "abc");
   pending = nullptr;
   KJ_REQUIRE(canceled.backendDestroyed == 1 && canceled.writersClosed == 1 && canceled.completed == 0);
+}
+void duplexUnknownLength(kj::WaitScope& wait) {
+  State state;
+  Errors errors; kj::TaskSet tasks(errors);
+  kj::HttpHeaderTable table;
+  Input input("unknown-length body", false);
+  Response client(state);
+  auto pending = coworkerd::relayHttp(tasks, kj::heap<Backend>(state, Backend::DUPLEX), kj::HttpMethod::POST,
+      kj::str("http://test/"), kj::HttpHeaders(table), input, client, hooks(state));
+  KJ_REQUIRE(pending.poll(wait), "the backend is still waiting for upload EOF");
+  pending.wait(wait);
+  KJ_REQUIRE(state.bytes == "unknown-length body" && state.completed == 1 && state.backendDestroyed == 1);
+}
+void earlyResponse(kj::WaitScope& wait) {
+  Errors errors; kj::TaskSet tasks(errors);
+  kj::HttpHeaderTable table;
+  State refusal;
+  refusal.status = 503;
+  Input input("unread request body");
+  Response client(refusal);
+  coworkerd::relayHttp(tasks, kj::heap<Backend>(refusal, Backend::EARLY_RESPONSE),
+      kj::HttpMethod::POST, kj::str("http://test/"), kj::HttpHeaders(table), input, client, hooks(refusal)).wait(wait);
+  KJ_REQUIRE(refusal.headers == 1 && refusal.bytes == "abc" && refusal.completed == 1 && !refusal.aborted);
+
+  DisconnectedInput disconnected;
+  State canceled;
+  Response other(canceled);
+  const auto failure = kj::runCatchingExceptions([&] {
+    coworkerd::relayHttp(tasks, kj::heap<Backend>(canceled, Backend::DUPLEX),
+        kj::HttpMethod::POST, kj::str("http://test/"), kj::HttpHeaders(table), disconnected, other, hooks(canceled)).wait(wait);
+  });
+  const auto& error = KJ_REQUIRE_NONNULL(failure);
+  KJ_REQUIRE(error.getType() == kj::Exception::Type::DISCONNECTED &&
+      error.getDescription() == "client upload interrupted" && canceled.completed == 0);
+}
+void clientUploadDisconnect(kj::WaitScope& wait) {
+  Errors errors; kj::TaskSet tasks(errors);
+  kj::HttpHeaderTable table;
+  State state;
+  DisconnectedInput input;
+  Response client(state);
+  bool busyTaskFinished = false;
+  auto keepRunnable = [&]() -> kj::Promise<void> {
+    for (unsigned i = 0; i < 100; ++i) co_await kj::yield();
+    busyTaskFinished = true;
+  };
+  tasks.add(keepRunnable());
+  auto upload = coworkerd::relayHttp(tasks, kj::heap<Backend>(state, Backend::HOLD_AFTER_READ_FAILURE),
+      kj::HttpMethod::POST, kj::str("http://test/"), kj::HttpHeaders(table), input, client, hooks(state));
+  upload.then([] {
+    KJ_FAIL_REQUIRE("the relay ignored the client read failure");
+  }, [&](kj::Exception&& error) {
+    KJ_REQUIRE(!busyTaskFinished, "reporting the upload error waited for the busy task");
+    KJ_REQUIRE(error.getType() == kj::Exception::Type::DISCONNECTED &&
+        error.getDescription() == "client upload interrupted");
+  }).wait(wait);
+}
+void backendUploadDisconnect(kj::WaitScope& wait) {
+  Errors errors; kj::TaskSet tasks(errors);
+  kj::HttpHeaderTable table;
+  State refusal;
+  refusal.status = 503;
+  Input input("request body refused by the sink");
+  Response client(refusal);
+  auto pending = coworkerd::relayHttp(tasks, kj::heap<Backend>(refusal, Backend::REFUSING_SINK),
+      kj::HttpMethod::POST, kj::str("http://test/"), kj::HttpHeaders(table), input, client, hooks(refusal));
+  KJ_REQUIRE(!pending.poll(wait) && refusal.release.get() != nullptr,
+      "the backend could not finish its response after declining the upload");
+  refusal.release->fulfill();
+  pending.wait(wait);
+  KJ_REQUIRE(refusal.headers == 1 && refusal.bytes == "abc" && refusal.completed == 1 && !refusal.aborted);
 }
 void executionLifecycle(kj::WaitScope& wait) {
   for (uint status: {200u, 503u}) for (int scenario = 0; scenario < 6; ++scenario) {
@@ -254,6 +368,10 @@ int main(int argc, char** argv) {
   if (test == "known") known(wait);
   else if (test == "unknown") unknown(wait);
   else if (test == "duplex-cancel") duplexAndCancel(wait);
+  else if (test == "duplex-unknown-length") duplexUnknownLength(wait);
+  else if (test == "early-response") earlyResponse(wait);
+  else if (test == "client-upload-disconnect") clientUploadDisconnect(wait);
+  else if (test == "backend-upload-disconnect") backendUploadDisconnect(wait);
   else if (test == "execution-lifecycle") executionLifecycle(wait);
   else KJ_FAIL_REQUIRE("unknown test");
 }

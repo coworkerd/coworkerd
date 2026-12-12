@@ -1,3 +1,4 @@
+#include "caller-lease.h"
 #include "platform-definition.h"
 #include "platform-source.h"
 
@@ -14,6 +15,36 @@
 #endif
 
 namespace coworkerd {
+
+kj::Own<CallerLeaseServer> newObjectCallerLease(kj::Timer& timer, std::shared_ptr<RequestLease> lease) {
+#ifdef COWORKERD_PLATFORM_FIXTURE
+  if (const char* gate = std::getenv("COWORKERD_TEST_OBJECT_DRAIN_GATE");
+      gate && std::filesystem::exists(gate)) {
+    class HeldDrain final: public CallerLeaseServer {
+    public:
+      HeldDrain(kj::Timer& timer, std::shared_ptr<RequestLease> lease, const char* gate)
+          : CallerLeaseServer(std::move(lease)), timer(timer), gate(gate) {}
+      kj::Promise<void> waitForDrain(WaitForDrainContext context) override {
+        const auto deadline = timer.now() + 5 * kj::SECONDS;
+        fprintf(stderr, "[object-drain-test] holding notice\n");
+        while (std::filesystem::exists(gate)) {
+          KJ_REQUIRE(timer.now() < deadline, "object drain test gate timed out");
+          co_await timer.afterDelay(5 * kj::MILLISECONDS);
+        }
+        co_await CallerLeaseServer::waitForDrain(kj::mv(context));
+        fprintf(stderr, "[object-drain-test] released notice\n");
+      }
+    private:
+      kj::Timer& timer;
+      std::filesystem::path gate;
+    };
+    return kj::heap<HeldDrain>(timer, std::move(lease), gate);
+  }
+#else
+  (void)timer;
+#endif
+  return kj::heap<CallerLeaseServer>(std::move(lease));
+}
 
 const std::string& sqlDatabaseSource() {
   static const auto source = []() {

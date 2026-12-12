@@ -694,17 +694,18 @@ with `COWORKERD_CONFIG=<file>` set, that file is used directly. Both ways give t
 
 ### Forwarding loops
 
-In 0.6.4, a Linux node runs one forwarding loop per available CPU by default, up to 16 loops.
-Each loop has its own thread. The node counts the logical CPUs in its affinity mask at
+In 0.6.4, a node runs one forwarding loop per available logical CPU by default, up to 16 loops.
+Each loop has its own thread. On Linux the node counts the CPUs in its affinity mask at
 startup and applies the tightest visible cgroup v2 `cpu.max` quota on its cgroup or any parent
 cgroup. It rounds a fractional CPU up and always runs at least one loop. With eight CPUs in the mask
 and a quota of `150000 100000` it starts two loops. With 32 CPUs and no quota it starts 16.
+On macOS the node uses the logical CPU count reported by the system, with the same limit of 16.
 The loops share those CPUs with the Worker processes.
 Changing `processPool.count` changes the number of ordinary Worker processes independently.
 
 Leave `COWORKERD_FORWARDING_LOOPS_FOR_TEST` unset to use the default. If an old test setup sets it to
-`0`, remove that setting before upgrading. A node with a count of zero fails to start and names the
-setting in its error message.
+`0`, remove that setting before upgrading. Once the old ingress path is removed, a count of zero
+prevents startup. The error message names the setting.
 
 On Linux, a node reserves each ingress and peer TCP port in its network namespace until it exits.
 Two nodes in the same network namespace must use different ports, even when their bind addresses differ.
@@ -717,7 +718,12 @@ after each ingress accept so established connections can make progress. A proxy 
 over one persistent connection uses only one ingress loop.
 
 To inspect forwarding on a particular node, read `GET /__coworkerd/state` with the management token
-([section 8](#8-management-endpoints-and-the-token)).
+([section 8](#8-management-endpoints-and-the-token)). On Linux, set `pid` to the value of `server.pid`
+and run this in the node's PID namespace to count the running forwarding threads.
+
+```sh
+grep -hE '^cow-ingress-[0-9]+$' /proc/"$pid"/task/*/comm | wc -l
+```
 
 | Field | What to look for |
 | --- | --- |
@@ -725,6 +731,7 @@ To inspect forwarding on a particular node, read `GET /__coworkerd/state` with t
 | `peerInbound` | `pendingHandshakes` counts against `maxPendingHandshakes`. Pending handshakes and `activeSessions` together count against `maxTotalSessions` across all loops. A rising `refused` means a new handshake hit one of these limits. |
 | `peerInbound.nativeGrants`, `peerInbound.legacyFallbacks` | The first counts incoming calls granted to a forwarding loop. The second counts preparations returned to the control loop for relay or execution. Both record decisions before a call completes. |
 | `processes.invocationDescriptors` | `peerInbound` and `peerOutbound` count descriptors by direction. `peerFromReserve` is the part covered by `peerSessionReserve`. The rest reduces the common budget shown as `remaining`. |
+| `peerConnections` | These counters cover the control loop's outgoing sessions by peer node ID. A forwarding loop can open its own session without increasing `successfulConnections` here. |
 | `durableLog.peerSessions` | The durable log dials its own sessions. For a peer node ID, check `connected`, `connecting`, `connectAttempts`, `successfulConnections`, `disconnects` and `tailFailures` when investigating replication or recovery. |
 
 ### Waiting-call admission

@@ -16,8 +16,42 @@ env:
   WRANGLER_SEND_METRICS: 'false'
 
 jobs:
+  changes:
+    # A pull request that changes only documents skips the builds and the cluster and runs the document check.
+    name: Changed paths
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      pull-requests: read
+    outputs:
+      code: ${{ steps.files.outputs.code }}
+    steps:
+      - name: Check for changes outside documentation
+        id: files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CHANGED_FILES: ${{ github.event.pull_request.changed_files }}
+        run: |
+          code=true
+          if [[ "${{ github.event_name }}" == pull_request ]] &&
+             files=$(gh api "repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/files" --paginate --jq '.[].filename') &&
+             [[ -n "$files" && $(wc -l <<< "$files") -eq "$CHANGED_FILES" ]]; then
+            code=false
+            while IFS= read -r file; do
+              case "$file" in
+                # A cluster case compares this page with the product.
+                docs/guide/compat.md) code=true; break ;;
+                docs/*|*.md) ;;
+                *) code=true; break ;;
+              esac
+            done <<< "$files"
+          fi
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+
   linux-build-and-unit-tests:
     name: Linux build and unit tests
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 55
     env:
@@ -130,6 +164,57 @@ jobs:
           # The runtime controls in the script determine whether TSan works on this runner.
           sudo -n sysctl -w vm.mmap_rnd_bits=28 || true
           bash scripts/check-routing-tsan.sh build/routing-tsan
+
+  linux-build:
+    # The cluster shards need only the daemons, so they start from this job and do not wait for the unit tests.
+    name: Linux build for cluster tests
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CC: clang-19
+      CXX: clang++-19
+      CMAKE_BUILD_PARALLEL_LEVEL: 4
+    steps:
+      - *checkout
+      - *setup-node
+      - name: Install Ubuntu build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang-19 llvm-19 libclang-rt-19-dev libstdc++-14-dev cmake ninja-build libssl-dev git curl ca-certificates python3
+      - *install-cli
+      - name: Verify workerd commit and tree against the fork
+        run: python3 scripts/workerd-source.py verify-pin
+      - name: Read the Linux kernel pins
+        id: kernel-pin
+        run: |
+          digest=$(python3 scripts/fetch-kernel.py --arch linux-x86_64 --sha256)
+          arm_digest=$(jq -r '.archives["linux-arm64"] // ""' kernel/artifacts.json)
+          printf 'sha256=%s\narm_sha256=%s\n' "$digest" "$arm_digest" >> "$GITHUB_OUTPUT"
+      - name: Cache the Linux kernel archive
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .cache/kernel/${{ steps.kernel-pin.outputs.sha256 }}
+          key: kernel-linux-x86_64-${{ steps.kernel-pin.outputs.sha256 }}
+      - name: Cache the Linux arm64 kernel archive
+        if: steps.kernel-pin.outputs.arm_sha256 != ''
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .cache/kernel/${{ steps.kernel-pin.outputs.arm_sha256 }}
+          key: kernel-linux-arm64-${{ steps.kernel-pin.outputs.arm_sha256 }}
+      - name: Verify the Linux arm64 archive pin
+        if: steps.kernel-pin.outputs.arm_sha256 != ''
+        run: python3 scripts/fetch-kernel.py --arch linux-arm64
+      - name: Fetch and verify the Linux kernel
+        run: |
+          kernel=$(python3 scripts/fetch-kernel.py --arch linux-x86_64)
+          printf 'TEST_WORKERD=%s/workerd\n' "$kernel" >> "$GITHUB_ENV"
+      - *build-daemons
+      # The cluster's database fixture; the build above leaves it to the unit tests' target.
+      - name: Build the cluster's platform fixture
+        run: cmake --build build --target coworkerd-platform-test
       - name: Pack cluster test inputs
         run: |
           tar -cf "$RUNNER_TEMP/cluster-inputs.tar" \
@@ -145,8 +230,22 @@ jobs:
           overwrite: true
           retention-days: 30
 
+  docs-checks:
+    name: Document checks
+    needs: changes
+    if: needs.changes.outputs.code == 'false'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - *checkout
+      - *setup-node
+      - name: Test the error contract
+        run: node --test node/error-contract.test.mjs
+
   macos-build-and-unit-tests:
     name: Build and unit tests (macos-arm64)
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: macos-26
     timeout-minutes: 55
     env:
@@ -167,7 +266,8 @@ jobs:
 
   cluster:
     name: Cluster integration tests (shard ${{ matrix.shard }})
-    needs: linux-build-and-unit-tests
+    needs: [changes, linux-build]
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
     # The longest shard takes about 20 minutes on a usual runner. Add a shard, not minutes, when it nears the limit.
     timeout-minutes: 35
@@ -213,12 +313,26 @@ jobs:
   linux-required:
     # This name is the required status check in the main ruleset.
     name: Build and unit tests (linux-x86_64)
-    needs: [linux-build-and-unit-tests, cluster]
+    needs: [changes, linux-build, linux-build-and-unit-tests, cluster, docs-checks]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
+      - name: Require successful change detection and the selected checks
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          CODE: ${{ needs.changes.outputs.code }}
+          BUILD_RESULT: ${{ needs.linux-build.result }}
+          DOCS_RESULT: ${{ needs.docs-checks.result }}
+        run: |
+          test "$CHANGES_RESULT" = success
+          case "$CODE" in
+            true) test "$BUILD_RESULT" = success ;;
+            false) test "$DOCS_RESULT" = success ;;
+            *) exit 1 ;;
+          esac
       - name: Require a successful Linux build and every cluster shard
+        if: needs.changes.outputs.code == 'true'
         env:
           UNIT_RESULT: ${{ needs.linux-build-and-unit-tests.result }}
           CLUSTER_RESULT: ${{ needs.cluster.result }}
