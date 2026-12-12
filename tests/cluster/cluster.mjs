@@ -58,7 +58,7 @@ export async function eventually(description, probe, { timeout = 30000, interval
 
 export class Cluster {
   constructor(directory, kernel, signal, {
-    holdPeerAcks = false, durableFixtureNodes = [], membership, confirmTimeoutMs, versionDrainTimeoutMs,
+    holdPeerAcks = false, objectDrainGate = false, durableFixtureNodes = [], membership, confirmTimeoutMs, versionDrainTimeoutMs,
     controlDurableLifecycle = false, writableDurableLifecycle = false, delayRecoveryPeers = false, fatalTestBinary, webSocketsPerNode, configureNode,
     budgetLifetime, nodeEnvironment, nodeVolumes, nodeComposeResources, binariesDirectory, singleNode = false, publishPeerPorts = false, productRoot = root, platformFixture,
     databaseAlarmFixture = false, alarmWallMs, launcherSandbox = false, ordinaryJoinGateNode, ordinaryTestBinary,
@@ -85,6 +85,7 @@ export class Cluster {
     this.releaseImage = process.env.COWORKERD_CLUSTER_RELEASE_IMAGE;
     this.cowctl = process.env.COWORKERD_CLUSTER_COWCTL;
     this.override = join(directory, 'compose.json');
+    this.objectDrainGate = objectDrainGate ? join(directory, 'object-drain') : null;
     this.peerAckGate = holdPeerAcks ? join(directory, 'peer-acks') : null;
     this.fatalTestBinary = fatalTestBinary;
     this.fatalControl = fatalTestBinary ? join(directory, 'fatal-control') : null;
@@ -147,7 +148,7 @@ export class Cluster {
   }
 
   async prepareImage() {
-    const fixture = this.platformFixture || this.databaseAlarmFixture || this.alarmWallMs !== undefined;
+    const fixture = this.objectDrainGate || this.platformFixture || this.databaseAlarmFixture || this.alarmWallMs !== undefined;
     const binaries = this.binariesDirectory ?? process.env.COWORKERD_CLUSTER_BIN_DIR ?? join(this.productRoot, 'build');
     if (this.releaseImage && !this.fatalTestBinary && !this.ordinaryTestBinary) {
       if (!fixture) {
@@ -183,6 +184,7 @@ export class Cluster {
   }
 
   async start() {
+    if (this.objectDrainGate) await mkdir(this.objectDrainGate, { mode: 0o755 });
     if (this.peerAckGate) await mkdir(this.peerAckGate, { mode: 0o755 });
     if (this.fatalControl) await mkdir(this.fatalControl, { mode: 0o755 });
     if (this.durableLifecycleGate) {
@@ -340,6 +342,15 @@ export class Cluster {
         const gate = '/tmp/cluster-test-durable-lifecycle';
         overrides[node].environment.COWORKERD_DO_TEST_LIFECYCLE_DIR = gate;
         overrides[node].volumes.push({ type: 'bind', source: this.durableLifecycleGate, target: gate, read_only: !this.writableDurableLifecycle });
+      }
+      if (this.objectDrainGate) {
+        const gate = '/tmp/cluster-test-object-drain';
+        if (node === nodes[0]) overrides[node].environment.COWORKERD_TEST_OBJECT_DRAIN_GATE = gate + '/notice';
+        if (node === nodes[1]) {
+          overrides[node].environment.COWORKERD_NATIVE_SHARED_HOLD_REGISTRATION_FOR_TEST = gate + '/registration';
+          overrides[node].environment.COWORKERD_NATIVE_SHARED_TRACE_FOR_TEST = '1';
+        }
+        overrides[node].volumes.push({ type: 'bind', source: this.objectDrainGate, target: gate, read_only: true });
       }
       if (this.peerAckGate) {
         const gate = '/tmp/cluster-test-peer-acks';
