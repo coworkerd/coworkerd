@@ -818,8 +818,56 @@ void evictedRegistration(bool refuseFresh) {
   timer.timeoutAfter(3 * kj::SECONDS, deletes.onEmpty()).wait(io.waitScope);
 }
 
+void socketOutput(kj::WaitScope& wait) {
+  auto memory = std::make_shared<NativeExecutionByteBudget>(1024);
+  const auto idle = memory->snapshot();
+  capnp::MallocMessageBuilder arena;
+  auto command = arena.initRoot<rpc::ThreadedSocketFrame>();
+  auto channel = kj::newWebSocketPipe();
+  WebSocketWriter writer;
+  for (bool text: {true, false}) {
+    auto payload = kj::heapArray<kj::byte>(300);
+    for (size_t i = 0; i < payload.size(); ++i) payload[i] = i % 119;
+    if (text) command.setText(kj::str(payload.asChars()));
+    else command.setBinary(payload);
+    auto output = copyManagedSocketOutput(command.asReader(), memory);
+    auto pending = writer.send(*channel.ends[0], kj::mv(KJ_ASSERT_NONNULL(output)));
+    KJ_REQUIRE(!pending.poll(wait));
+    KJ_REQUIRE(memory->snapshot() != idle && copyManagedSocketOutput(command.asReader(), memory) == kj::none,
+        "a pending managed write must hold node credit until the client reads");
+    auto close = command.initClose();
+    close.setCode(1001);
+    close.setReason("leaving");
+    auto terminal = copyManagedSocketOutput(command.asReader(), memory);
+    KJ_REQUIRE(KJ_ASSERT_NONNULL(terminal).get<kj::WebSocket::Close>().code == 1001);
+    auto received = channel.ends[1]->receive().wait(wait);
+    if (text) {
+      KJ_REQUIRE(received.get<kj::String>().asBytes() == payload.asPtr());
+    } else {
+      KJ_REQUIRE(received.get<kj::Array<kj::byte>>().asPtr() == payload.asPtr());
+    }
+    pending.wait(wait);
+    KJ_REQUIRE(memory->snapshot() == idle, "managed write retained credit after completion");
+  }
+
+  // Canceling the RPC drops a waiter, not the writer's ordered queue.
+  command.setText("queued");
+  {
+    auto output = copyManagedSocketOutput(command.asReader(), memory);
+    auto pending = writer.send(*channel.ends[0], kj::mv(KJ_ASSERT_NONNULL(output)));
+    KJ_REQUIRE(!pending.poll(wait));
+  }
+  KJ_REQUIRE(memory->snapshot() != idle, "canceling a waiter released a queued frame");
+  auto closed = writer.close(*channel.ends[0], 1000, "done");
+  KJ_REQUIRE(channel.ends[1]->receive().wait(wait).get<kj::String>() == "queued");
+  KJ_REQUIRE(channel.ends[1]->receive().wait(wait).get<kj::WebSocket::Close>().code == 1000);
+  closed.wait(wait);
+  KJ_REQUIRE(memory->snapshot() == idle);
+}
+
 void socketInput() {
   auto io = kj::setupAsyncIo();
+  socketOutput(io.waitScope);
   using Action = ManagedSocketInput::Action;
   ParkedWebSocket::Owner authority{2, 3};
   ParkedWebSocket::Home home{"upgrade", 4};

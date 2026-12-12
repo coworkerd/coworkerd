@@ -2,6 +2,7 @@
 
 #include "json.h"
 #include "coworkerd.capnp.h"
+#include <cstring>
 #include <functional>
 #include "managed-websocket-upload.h"
 #include "websocket-transport.h"
@@ -11,6 +12,31 @@
 #include <string_view>
 
 namespace coworkerd {
+
+// A Worker command borrows its RPC arena. Charge the socket-owned copy before
+// allocating it, and keep the credit on the bytes through the ordered write.
+// A bounded close must still get through when the data budget is exhausted.
+inline kj::Maybe<kj::WebSocket::Message> copyManagedSocketOutput(
+    v1::rpc::ThreadedSocketFrame::Reader frame, std::shared_ptr<NativeExecutionByteBudget> budget) {
+  if (frame.isClose()) {
+    auto close = frame.getClose();
+    KJ_REQUIRE(close.getReason().size() <= WEBSOCKET_CLOSE_REASON_BYTES);
+    return kj::WebSocket::Message(kj::WebSocket::Close{close.getCode(), kj::str(close.getReason())});
+  }
+  const bool text = frame.isText();
+  const kj::ArrayPtr<const kj::byte> data = text ? frame.getText().asBytes() : frame.getBinary().asBytes();
+  KJ_REQUIRE(data.size() <= WebSocketReadSlot::MAX_MESSAGE_BYTES);
+  auto allocation = webSocketReceiveAllocator(std::move(budget))(data.size() + (text ? 1 : 0));
+  KJ_IF_SOME(bytes, allocation) {
+    if (data.size()) std::memcpy(bytes.begin(), data.begin(), data.size());
+    if (text) {
+      bytes[data.size()] = 0;
+      return kj::WebSocket::Message(kj::String(bytes.releaseAsChars()));
+    }
+    return kj::WebSocket::Message(kj::mv(bytes));
+  }
+  return kj::none;
+}
 
 // The registry stays on CONTROL. Resolve a weak reference to the original
 // relay on each call, never a fresh registry lookup with a reused id.

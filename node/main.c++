@@ -698,6 +698,9 @@ public:
   }
   void noteRefusal(const std::string& tenant) { ++refusedByTenant[tenant]; }
   const std::shared_ptr<coworkerd::DurableSocketFrameBudget>& frameBudget() const { return frames; }
+  kj::Maybe<kj::WebSocket::Message> copyOutput(rpc::ThreadedSocketFrame::Reader frame) {
+    return coworkerd::copyManagedSocketOutput(frame, frameMemory);
+  }
   void accountReceive(kj::WebSocket& socket) {
     // A legacy endpoint may decline this hook. Its home delivery still
     // reserves against the configured frame budget before dispatch.
@@ -5283,6 +5286,9 @@ public:
     }));
     return managedInput;
   }
+  void refuseManagedWrite() {
+    if (!closing) nodeClose(1013, coworkerd::WEBSOCKET_FRAME_CAPACITY_REASON, "frame-capacity");
+  }
   kj::Promise<void> managedSend(kj::WebSocket::Message message) {
     handoffProgress.beganWrite();
     auto writing = kj::defer([this] {
@@ -9709,23 +9715,13 @@ public:
     auto* relay = find(authority);
     KJ_REQUIRE(relay != nullptr && relay->managedAuthority(epoch(), authority, frame.isClose()),
         "stale Durable Object socket");
-    switch (frame.which()) {
-      case rpc::ThreadedSocketFrame::TEXT:
-        KJ_REQUIRE(frame.getText().size() <= WebSocketRelay::MAX_MESSAGE_BYTES);
-        co_await relay->managedSend(kj::str(frame.getText()));
-        break;
-      case rpc::ThreadedSocketFrame::BINARY: {
-        auto binary = frame.getBinary();
-        KJ_REQUIRE(binary.size() <= WebSocketRelay::MAX_MESSAGE_BYTES);
-        co_await relay->managedSend(kj::heapArray<kj::byte>(kj::arrayPtr(binary.begin(), binary.size())));
-        break;
-      }
-      case rpc::ThreadedSocketFrame::CLOSE: {
-        auto close = frame.getClose();
-        KJ_REQUIRE(close.getReason().size() <= coworkerd::WEBSOCKET_CLOSE_REASON_BYTES);
-        co_await relay->managedSend(kj::WebSocket::Close{close.getCode(), kj::str(close.getReason())});
-        break;
-      }
+    auto output = server.webSockets().copyOutput(frame);
+    context.releaseParams();
+    KJ_IF_SOME(message, output) {
+      co_await relay->managedSend(kj::mv(message));
+    } else {
+      relay->refuseManagedWrite();
+      kj::throwRecoverableException(KJ_EXCEPTION(OVERLOADED, "WebSocket frame capacity"));
     }
   }
 
