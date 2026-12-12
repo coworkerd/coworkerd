@@ -706,6 +706,12 @@ On Linux, a node reserves each ingress and peer TCP port in its network namespac
 Two nodes in the same network namespace must use different ports, even when their bind addresses differ.
 This applies to IPv4 and IPv6, including wildcard addresses.
 
+Linux distributes new TCP connections among the forwarding loops with `SO_REUSEPORT`. The same loop
+handles every request on a keep-alive connection. If many long-lived connections gather on one loop,
+the node leaves them there and continues to let the kernel distribute new connections. The loop yields
+after each ingress accept so established connections can make progress. A proxy that sends all traffic
+over one persistent connection uses only one ingress loop.
+
 To inspect forwarding on a particular node, read `GET /__coworkerd/state` with the management token
 ([section 8](#8-management-endpoints-and-the-token)).
 
