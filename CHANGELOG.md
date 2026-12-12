@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- `GET /__coworkerd/state` now includes `forwardingPeerConnections` next to `peerConnections`,
+  reporting the forwarding loops' outbound peer sessions summed per peer (`connected`, `connecting`,
+  `connectAttempts`, `successfulConnections`, `disconnects`). Each loop publishes its pool snapshot
+  on state changes so reads do not block any forwarding loop; `peerConnections` continues to count
+  only the control loop's own sessions. [#480](https://github.com/coworkerd/coworkerd/issues/480)
+
 - `cowctl deploy` no longer copies the adapter's dependencies when staging a
   Wrangler build on filesystems without file clones (such as Linux ext4); it
   hard-links them instead and falls back to copying where hard links are

@@ -8,6 +8,7 @@
 #include "peer-execution.h"
 #include "peer-purpose-router.h"
 #include "peer-session-budget.h"
+#include "peer-session-pool.h"
 #include "selected-ingress.h"
 #include "coworkerd.capnp.h"
 #include <capnp/compat/http-over-capnp.h>
@@ -104,6 +105,8 @@ public:
   uint16_t peerPort() const { return boundPeerPort; }
   uint64_t peerMessagesSent() const;
   uint64_t peerMessagesReceived() const;
+  std::map<std::string, PeerSessionPool::AggregatedPeerMetrics> peerConnectionMetrics() const;
+  std::string peerConnectionsJson() const;
   kj::Promise<void> run(kj::Timer& timer);
   void beginDrain();
   void stopAccepting();

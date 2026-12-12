@@ -3951,6 +3951,7 @@ public:
            << ",\"peerUnavailableRejections\":" << peerUnavailableRejections
            << ",\"placement\":" << [&]() { auto value = placementJson(); value.pop_back(); return value + ",\"avoidance\":" + avoidanceJson + "}"; }()
            << ",\"peerConnections\":" << peerConnectionsJson
+           << ",\"forwardingPeerConnections\":" << (forwardingPeerConnections ? forwardingPeerConnections() : "{}")
            << ",\"peerConnectBudget\":" << peerConnectBudgetJson
            << ",\"versionUnavailableRejections\":" << versionUnavailableRejections
            << ",\"versionUnavailableByReason\":{\"definitionUnknown\":" << versionUnknownRejections
@@ -4107,8 +4108,10 @@ public:
   }
   std::vector<std::pair<std::string, StateSection>> stateSections;
   void setDaemonMemory(std::function<kj::Promise<std::string>()> section) { daemonMemory = std::move(section); }
+  void setForwardingPeerConnections(std::function<std::string()> section) { forwardingPeerConnections = std::move(section); }
   bool buildingState = false;
   std::function<kj::Promise<std::string>()> daemonMemory;
+  std::function<std::string()> forwardingPeerConnections;
   kj::Promise<std::string> memoryStateJson() const {
     auto result = memory.json();
     if (daemonMemory) {
@@ -14436,8 +14439,12 @@ int run(Launch launch) {
       return forwarding ? std::pair{forwarding->peerMessagesSent(), forwarding->peerMessagesReceived()}
                         : std::pair<uint64_t, uint64_t>{0, 0};
     });
+    server.setForwardingPeerConnections([&forwarding]() {
+      return forwarding ? forwarding->peerConnectionsJson() : std::string("{}");
+    });
   }
   KJ_DEFER(peerForwarder.setExtraMessageCounts({}));
+  KJ_DEFER(server.setForwardingPeerConnections({}));
   std::cout << "[server] ready http=" << launch.listenAddress
             << " binding-rpc=" << bindingSocketAddress
             << " peer-rpc=" << peerAddressText
