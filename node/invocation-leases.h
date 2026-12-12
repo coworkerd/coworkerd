@@ -4,6 +4,7 @@
 #include "invocation-contract.h"
 #include "outbound-policy.h"
 #include "request-lease.h"
+#include "websocket-policy-reports.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -186,6 +187,14 @@ private:
   }
 
 public:
+  bool applyPublishedSocketEnd(const std::string& id, InvocationLeaseGeneration generation,
+      const WebSocketPolicyReports& reports, double now) {
+    auto* end = reports.publishedEnd();
+    if (!end) return false;
+    releaseSocket(id, generation, end->observedAt, now, end->abandoned);
+    return true;
+  }
+
   void releaseSocket(const std::string& id, InvocationLeaseGeneration generation, kj::TimePoint observedAt,
       double now, bool abandoned = false) {
     auto lease = current(id, generation);

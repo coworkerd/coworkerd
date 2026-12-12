@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- WebSocket control frames larger than 125 bytes now close the connection with
+  code 1002. If the node cannot reserve memory for a frame, it closes with
+  1013. The forwarding loop rejects upgrade responses with a
+  `Sec-WebSocket-Protocol` value over 1,024 bytes. If it cannot determine the
+  Worker limit that ended a connection within one second, it reports
+  `RESULT_UNCERTAIN` in the close reason. [#438](https://github.com/coworkerd/coworkerd/issues/438)
+
 - `cowctl deploy` no longer copies the adapter's dependencies when staging a
   Wrangler build on filesystems without file clones (such as Linux ext4); it
   hard-links them instead and falls back to copying where hard links are

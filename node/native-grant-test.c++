@@ -1160,6 +1160,40 @@ void forwardNativeHttp(bool socketEvent, bool cancelUpload = false) {
     }
     KJ_REQUIRE(budget.usedBytes() == 0 && frames->usedBytes() == 0);
     {
+      // The accepting owner already committed with one decoded frame.
+      // CONTROL begins draining before it can install the new object owner.
+      auto slot = std::make_shared<ManagedSocketWriteSlot>();
+      auto live = std::make_shared<ManagedSocketWriteOwner::Endpoint>();
+      auto channel = kj::newWebSocketPipe();
+      live->socket = kj::mv(channel.ends[0]);
+      auto worker = kj::newWebSocketPipe();
+      OrdinaryWebSocketTransport bridge(timer, *live->socket, *worker.ends[0], true, false,
+          {.preserveHandoffReads = true});
+      auto pumping = bridge.run();
+      KJ_REQUIRE(!pumping.poll(io.waitScope));
+      auto paused = bridge.prepareHandoff(8);
+      KJ_REQUIRE(paused.has_value() && paused->wait(io.waitScope) == WebSocketHandoffWatermark{});
+      channel.ends[1]->send(kj::StringPtr("retained")).wait(io.waitScope);
+      auto reads = bridge.commitHandoff(8, {}, true);
+      KJ_REQUIRE(reads.has_value());
+      live->pendingClient = std::move(reads->fromClient);
+      pumping.wait(io.waitScope);
+      bridge.goAway("drain");
+      capnp::TwoPartyServer accepting(newBindingSocketOwner(slot, live, {kj::cp(gateway), mailbox, *headers},
+          memory, native, factory, timer, background));
+      auto link = io.provider->newTwoWayPipe();
+      accepting.accept(kj::mv(link.ends[0]));
+      capnp::TwoPartyClient commands(*link.ends[1]);
+      auto output = kj::heap<ManagedSocketOutput>(slot, commands.bootstrap().castAs<rpc::ManagedSocketOutput>());
+      auto closing = closeUnadoptedSocket(timer, kj::mv(output), true);
+      auto reply = timer.timeoutAfter(3 * kj::SECONDS, channel.ends[1]->receive()).wait(io.waitScope);
+      auto& close = reply.get<kj::WebSocket::Close>();
+      KJ_REQUIRE(close.code == 1001 && close.reason == "the node is draining");
+      closing.wait(io.waitScope);
+      KJ_REQUIRE(!slot->active() && live->pendingClient->messagePending() && !live->started);
+      live->detach();
+    }
+    {
       // Exercise the actual reverse pump command. Once a Binding retires,
       // neither a replay nor a late policy answer may consume another frame.
       auto slot = std::make_shared<ManagedSocketWriteSlot>();

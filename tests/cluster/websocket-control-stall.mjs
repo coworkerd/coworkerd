@@ -157,13 +157,22 @@ export async function websocketPlacedPeerFallback(cluster, pauseAt, withService 
   if (withService) {
     await cluster.deploy(tenant, 'label', `export default { fetch() { return new Response('bound:'); } };`);
     wrangler.services = [{binding: 'LABEL', service: 'label'}];
+    wrangler.limits = { subrequests: 1 };
   }
   await cluster.deploy(tenant, worker, `export default { async fetch(request, env) {
     if (request.headers.get('upgrade') !== 'websocket') return new Response(request.cf.nodeId);
     const label = env.LABEL ? await (await env.LABEL.fetch('https://label.test/')).text() : '';
     const [client, server] = Object.values(new WebSocketPair());
     server.accept();
-    server.addEventListener('message', event => server.send(label + request.cf.nodeId + ':' + event.data));
+    server.addEventListener('message', async ({data}) => {
+      if (!env.LABEL || data === 'placed') {
+        server.send(label + request.cf.nodeId + ':' + data);
+        return;
+      }
+      const call = env.LABEL.fetch('https://label.test/');
+      server.send('started:' + data);
+      server.send((await (await call).text()) + data);
+    });
     return new Response(null, {status: 101, webSocket: client});
   } };`, { wrangler });
   const path = `/${tenant.name}/${worker}`;
@@ -213,12 +222,31 @@ export async function websocketPlacedPeerFallback(cluster, pauseAt, withService 
       throw new Error(`peer WebSocket still depends on paused ${pauseAt} CONTROL`, {cause: error});
     });
     assert.equal(echo.data, `${withService ? 'bound:' : ''}${home}:placed`);
+    const results = [];
+    if (withService) {
+      // One progress report is held. Enqueue a call on each subsequent
+      // frame before CONTROL can reply or advance the report cursor.
+      socket.addEventListener('message', ({data}) => {
+        if (!data.startsWith('started:')) results.push(data);
+      });
+      for (const frame of ['A', 'B']) {
+        const started = once(socket, 'message', {signal: echoSignal});
+        socket.send(frame);
+        assert.equal((await started)[0].data, 'started:' + frame);
+      }
+      assert.deepEqual(results, []);
+    }
     if (pause) {
       assert.equal(await gate('cat', stateFile), 'paused');
       await gate('touch', releaseFile);
       const resumed = await pause;
       assert.equal(resumed.status, 200);
       assert.equal(await resumed.text(), 'resumed\n');
+    }
+    if (withService) {
+      await eventually('each peer call gets its message refill', () => {
+        assert.deepEqual([...results].sort(), ['bound:A', 'bound:B']);
+      });
     }
     const close = once(socket, 'close', {signal});
     socket.close(1000, 'done');

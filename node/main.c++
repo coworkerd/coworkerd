@@ -699,9 +699,8 @@ public:
     return coworkerd::copyManagedSocketOutput(frame, frameMemory);
   }
   void accountReceive(kj::WebSocket& socket) {
-    // A legacy endpoint may decline this hook. Its home delivery still
-    // reserves against the configured frame budget before dispatch.
-    socket.setReceiveAllocator(coworkerd::webSocketReceiveAllocator(frameMemory));
+    KJ_REQUIRE(socket.setReceiveAllocator(coworkerd::webSocketReceiveAllocator(frameMemory)),
+        "WebSocket endpoint lacks a budgeted decoder");
   }
   // Reserve before dispatch so that upgrades in progress and open connections both count.
   bool reserve(const std::string& tenant) {
@@ -1188,6 +1187,13 @@ public:
           monotonicTimeMs(), rootBudget);
       if (result.result == coworkerd::EgressDebit::exhausted) ++budgetRejections;
       return result;
+    }
+    const auto* current = leases.find(invocation.invocationId);
+    if (current && current->held && current->matchesExecution(invocation.execution)) {
+      if (auto found = socketReports.find(invocation.invocationId); found != socketReports.end()) {
+        const auto& report = found->second;
+        receiveSocketMessage(invocation.invocationId, report.generation, report.source->publishedFrame(), true);
+      }
     }
     const auto result = coworkerd::debitEgressEvent(invocation, leases.find(invocation.invocationId),
         attached, tenants && tenants->outboundUnavailable(tenant), monotonicTimeMs());
@@ -1786,6 +1792,7 @@ public:
   }
   void receiveSocketMessage(const std::string& invocationId, InvocationLeaseGeneration generation,
       coworkerd::WebSocketFrameObservation frame, bool coalesced = false) {
+    if (coalesced && applyPublishedSocketEnd(invocationId)) return;
     const auto delay = kj::max(timer.now() - frame.observedAt, 0 * kj::NANOSECONDS);
     const auto deadline = monotonicTimeMs() - (delay / kj::NANOSECONDS) / 1'000'000.0 + leaseConfig.ttlMs;
     auto startLogEvent = [&] {
@@ -1812,6 +1819,12 @@ public:
         "duplicate accepting WebSocket reports");
   }
   void unregisterSocketReports(const std::string& id) { socketReports.erase(id); }
+  bool applyPublishedSocketEnd(const std::string& id) {
+    auto found = socketReports.find(id);
+    if (found == socketReports.end()) return false;
+    return leases.applyPublishedSocketEnd(id, found->second.generation,
+        *found->second.source, monotonicTimeMs());
+  }
   void applySocketBindingObservation(const std::string& id, const coworkerd::WebSocketBindingObservation& observation) {
     auto found = socketReports.find(id);
     if (found != socketReports.end() && found->second.source == observation.source.get()) {
@@ -3072,6 +3085,7 @@ public:
     // Coworkerd Servers are assumed to share one trust domain. The trusted runtime
     // descriptor and RemoteInvocation fields are accepted directly. Crossing a
     // trust-domain boundary requires a new authentication and authorization design.
+    applyPublishedSocketEnd(parentInvocationId);
     auto* parent = leases.find(parentInvocationId);
     if (!coworkerd::validBindingParent(parent, treeId, presentedExpiresAtMonotonicMs, nowMonotonicMs)) {
       if (parent && !parent->live(nowMonotonicMs) &&
@@ -11846,10 +11860,10 @@ public:
     return {invocation, false};
   }
   void consume(coworkerd::WebSocketPolicyReports::Progress progress) {
-    if (committed && !settlementObserved) {
+    if (slot && !settlementObserved) {
       using End = coworkerd::WebSocketPolicyReports::WorkerEnd;
       auto result = reports->workerEnd();
-      if (result == End::COMPLETED || result == End::DISCONNECTED) {
+      if (result == End::COMPLETED || (committed && result == End::DISCONNECTED)) {
         phaseTiming(result == End::COMPLETED ? "websocket-workerd-complete" :
             "websocket-workerd-handoff-disconnected", startedAt, slot->process);
         settlementObserved = true;
@@ -11921,9 +11935,15 @@ private:
             commit.setToClient(paused.getToClient());
             auto reply = co_await commit.send();
             if (reply.getCommitted()) {
-              if (!mayTransfer() || !input->relay || registry.managedSocket(id) != input->relay ||
-                  !input->relay->canAcceptLocalHandoff(true)) co_return;
               auto output = kj::heap<coworkerd::ManagedSocketOutput>(std::move(outputSlot), reply.getOwner());
+              if (!mayTransfer() || !input->relay || registry.managedSocket(id) != input->relay ||
+                  !input->relay->canAcceptLocalHandoff(true)) {
+                // Commit is irreversible. The old transport no longer handles
+                // goAway(). Keep the replacement alive for the close write.
+                registry.keepManagedTransport(coworkerd::closeUnadoptedSocket(server.clock(),
+                    kj::mv(output), server.draining()));
+                co_return;
+              }
               kj::Own<void> reservation;
               if (life) reservation = kj::heap<std::unique_ptr<IngressWebSocket>>(std::move(life->socket));
               input->relay->commitIngress(*this, identity.handshakeMs, kj::mv(output), kj::mv(reservation));
@@ -11954,6 +11974,10 @@ private:
       WebSocketRelay::logConnection(role, identity, tenant, processId, generation, &ended, terminal.reason.data(), duration);
       life->socket.reset();
       return;
+    }
+    if (!settlementObserved && ended.cause == "grace") {
+      phaseTiming("websocket-workerd-grace-expired", startedAt, slot->process);
+      settlementObserved = true;
     }
     server.unregisterSocketReports(invocation);
     if (committed) {

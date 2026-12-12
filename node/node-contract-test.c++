@@ -2446,9 +2446,20 @@ void invocationLeaseLifecycle() {
     auto connection = std::make_shared<RequestLease>(timer);
     leases.holdSocket("delayed-socket", generation, 130, connection);
     const auto endedAt = timer.now();
+    auto reports = WebSocketPolicyReports::reserve(std::make_shared<NativeExecutionByteBudget>(4096));
+    KJ_REQUIRE(reports->publish({1, endedAt}));
+    KJ_REQUIRE(!leases.applyPublishedSocketEnd("delayed-socket", generation, *reports, 1000));
+    KJ_REQUIRE(reports->close({endedAt, true}));
     timer.advanceTo(endedAt + delay);
     const auto now = 1000.0 + delay / kj::MILLISECONDS;
-    leases.releaseSocket("delayed-socket", generation, endedAt, now, true);
+    KJ_REQUIRE(leases.applyPublishedSocketEnd("delayed-socket", generation, *reports, now));
+    auto* state = leases.find("delayed-socket");
+    KJ_REQUIRE(!state->held && state->socketDraining && state->live(now) == (delay < REQUEST_DRAIN_LIMIT));
+    KJ_REQUIRE(leases.receiveSocketProgress("delayed-socket", generation, 1, now + 30000, [] {
+      KJ_FAIL_REQUIRE("late progress must not refill after a published end");
+    }) == SocketMessage::STALE);
+    KJ_REQUIRE(reports->takeTerminal().has_value() && !reports->takeTerminal());
+    leases.releaseSocket("delayed-socket", generation, timer.now(), now, false);
     const auto expected = kj::max(0.0, 31'000.0 - now);
     KJ_REQUIRE(connection->wasAbandoned() && connection->remainingMs() == expected);
     const auto deadline = now + expected;

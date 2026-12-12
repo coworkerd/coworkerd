@@ -572,6 +572,9 @@ void relayCoalescedObservation(kj::WaitScope& wait) {
   auto latest = reports->acceptingSnapshot();
   KJ_REQUIRE(latest.latest.sequence == 128 && latest.latest.observedAt == timer.now() && !latest.closed);
   KJ_REQUIRE(budget->snapshot() == reserved && reports->publishedThrough() == 128);
+  const auto debit = reports->publishedFrame();
+  KJ_REQUIRE(debit.sequence == latest.latest.sequence && debit.observedAt == latest.latest.observedAt);
+  KJ_REQUIRE(reports->publishedEnd() == nullptr);
   auto closing = client.ends[0]->close(1000, "done");
   KJ_REQUIRE(worker.ends[1]->receive().wait(wait).get<kj::WebSocket::Close>().code == 1000);
   closing.wait(wait);

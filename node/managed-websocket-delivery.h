@@ -99,6 +99,18 @@ private:
   v1::rpc::ManagedSocketOutput::Client owner;
 };
 
+// A retained frame cannot be delivered to a fenced object or replayed on
+// the retired Worker. Report the failed adoption to the client before the
+// endpoint releases its pending read, even if CONTROL drops the old bridge.
+inline kj::Promise<void> closeUnadoptedSocket(kj::Timer& timer, kj::Own<ManagedSocketOutput> output, bool draining) {
+  auto reason = draining ? "the node is draining" : "the node no longer owns this object";
+  try {
+    co_await timer.timeoutAfter(2 * kj::SECONDS, output->write(kj::WebSocket::Close{1001, kj::str(reason)}));
+  } catch (const kj::Exception&) {
+    // A dead client or an expired close grace releases the owner as well.
+  }
+}
+
 // The response owns this endpoint. A late command cannot retain the HTTP
 // request or select a replacement socket by invocation ID.
 class ManagedSocketWriteOwner: public v1::rpc::ManagedSocketOutput::Server {

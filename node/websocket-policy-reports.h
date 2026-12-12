@@ -43,7 +43,11 @@ public:
 
   bool publish(WebSocketFrameObservation frame) {
     if (progress.closed || frame.sequence <= progress.latest.sequence) return false;
+    // Transport publishes each frame. Only the RPC notifications coalesce.
+    KJ_REQUIRE(frame.sequence == progress.latest.sequence + 1);
     progress.latest = frame;
+    publishedAt[frame.sequence & 1].store((frame.observedAt - kj::origin<kj::TimePoint>()) / kj::NANOSECONDS,
+        std::memory_order_release);
     published.store(frame.sequence, std::memory_order_release);
     return true;
   }
@@ -67,6 +71,28 @@ public:
   Progress acceptingSnapshot() const { return progress; }
   uint64_t publishedThrough() const { return published.load(std::memory_order_acquire); }
 
+  // An outbound request reaches CONTROL on a different connection. Read
+  // the sequence and timestamp of the same publication, without advancing
+  // the accepting loop's RPC cursor.
+  WebSocketFrameObservation publishedFrame() const {
+    for (;;) {
+      const auto sequence = publishedThrough();
+      // The next writer fills the other slot. Retry only when a new
+      // publication completed, never while the writer is suspended.
+      const auto at = publishedAt[sequence & 1].load(std::memory_order_acquire);
+      if (sequence == publishedThrough()) {
+        return {sequence, kj::origin<kj::TimePoint>() + at * kj::NANOSECONDS};
+      }
+    }
+  }
+
+  // Admission must observe the end even when a progress RPC is outstanding.
+  // The terminal record is immutable. Only the registry takes it for logging.
+  const Terminal* publishedEnd() const {
+    if (terminalState.load(std::memory_order_acquire) == TerminalState::OPEN) return nullptr;
+    return &*pendingTerminal;
+  }
+
   std::optional<Terminal> takeTerminal() {
     auto expected = TerminalState::READY;
     if (!terminalState.compare_exchange_strong(expected, TerminalState::TAKEN, std::memory_order_acquire)) return {};
@@ -79,6 +105,7 @@ private:
   Progress progress;
   std::atomic<WorkerEnd> worker{WorkerEnd::PENDING};
   std::atomic<uint64_t> published{0};
+  std::atomic<int64_t> publishedAt[2]{};
   enum class TerminalState : uint8_t { OPEN, READY, TAKEN };
   std::atomic<TerminalState> terminalState{TerminalState::OPEN};
   std::optional<Terminal> pendingTerminal;

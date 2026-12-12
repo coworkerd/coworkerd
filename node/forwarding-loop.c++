@@ -731,10 +731,10 @@ public:
   LoopPeerWebSocketService(kj::Own<kj::HttpService> native, OpenEvent opened,
       std::shared_ptr<IngressExecutionHttp> policy, std::shared_ptr<WebSocketPolicyReports> reports,
       std::shared_ptr<RequestLease> lease, std::shared_ptr<NativeExecutionByteBudget> memory,
-      kj::Timer& timer, kj::TaskSet& background, CreateManagedOwner createOwner)
+      kj::Timer& timer, kj::TaskSet& background, CreateManagedOwner createOwner, AcceptingWebSocketReports& acceptingReports)
       : native(kj::mv(native)), opened(std::move(opened)), policy(std::move(policy)), reports(std::move(reports)),
         lease(std::move(lease)), memory(std::move(memory)), timer(timer), background(background),
-        createOwner(std::move(createOwner)) {}
+        createOwner(std::move(createOwner)), acceptingReports(acceptingReports) {}
 
   ~LoopPeerWebSocketService() noexcept(false) {
     if (opened.httpEvents.requestFinished) opened.httpEvents.requestFinished();
@@ -761,7 +761,7 @@ public:
     // its transport outcome without starting a second drain.
     opened.responseCompleted = {};
     opened.requestReleased = {};
-    auto hooks = acceptingIngressHooks(*policy, opened, reports, headers, response, timer, background, memory, nullptr,
+    auto hooks = acceptingIngressHooks(*policy, opened, reports, headers, response, timer, background, memory, &acceptingReports,
         std::move(createOwner));
     auto service = policy->wrapNative(kj::mv(native), opened, lease);
     co_await relayExecutionHttp(background, kj::mv(service), std::move(opened), nullptr, timer,
@@ -777,6 +777,7 @@ private:
   kj::Timer& timer;
   kj::TaskSet& background;
   CreateManagedOwner createOwner;
+  AcceptingWebSocketReports& acceptingReports;
   bool used = false;
 };
 
@@ -786,11 +787,11 @@ public:
       kj::ForkedPromise<void> exit, std::shared_ptr<RequestLease> lease,
       capnp::HttpOverCapnpFactory& factory, kj::Timer& timer, kj::TaskSet& background,
       std::shared_ptr<IngressExecutionHttp> socketPolicy, std::shared_ptr<WebSocketPolicyReports> socketReports,
-      std::shared_ptr<NativeExecutionByteBudget> memory, CreateManagedOwner createOwner)
+      std::shared_ptr<NativeExecutionByteBudget> memory, CreateManagedOwner createOwner, AcceptingWebSocketReports& acceptingReports)
       : opened(std::move(opened)), control(kj::mv(control)), exit(kj::mv(exit)),
         lease(std::move(lease)), factory(factory), timer(timer), background(background),
         socketPolicy(std::move(socketPolicy)), socketReports(std::move(socketReports)), memory(std::move(memory)),
-        createOwner(std::move(createOwner)) {}
+        createOwner(std::move(createOwner)), acceptingReports(acceptingReports) {}
 
   ~LoopPeerExecutionDispatcher() noexcept(false) {
     if (opened.httpEvents.requestFinished) {
@@ -812,7 +813,7 @@ public:
       opened.dispatcher = nullptr;
       context.initResults().setHttp(factory.kjToCapnp(kj::heap<LoopPeerWebSocketService>(
           kj::mv(raw), std::move(opened), std::move(socketPolicy), std::move(socketReports), lease, memory, timer, background,
-          std::move(createOwner))));
+          std::move(createOwner), acceptingReports)));
       return kj::READY_NOW;
     }
     kj::Own<kj::HttpService> wrapped = kj::mv(raw);
@@ -853,6 +854,7 @@ private:
   std::shared_ptr<WebSocketPolicyReports> socketReports;
   std::shared_ptr<NativeExecutionByteBudget> memory;
   CreateManagedOwner createOwner;
+  AcceptingWebSocketReports& acceptingReports;
   bool dispatched = false;
 };
 
@@ -1105,9 +1107,11 @@ public:
             {kj::cp(route->gateway), route->mailbox, route->headers}, memory, native, factory, timer, background);
       };
     }
+    KJ_REQUIRE(frameRoute != nullptr && frameRoute->acceptingReports != nullptr, "missing peer loop WebSocket reports");
     context.initResults().initResult().setAccepted(kj::heap<LoopPeerExecutionDispatcher>(
         std::move(opened), kj::mv(control), kj::mv(exit), std::move(loopLease),
-        factory, timer, background, std::move(socketPolicy), std::move(socketReports), memory, std::move(createOwner)));
+        factory, timer, background, std::move(socketPolicy), std::move(socketReports), memory, std::move(createOwner),
+        *frameRoute->acceptingReports));
   }
 
 private:
@@ -1380,7 +1384,8 @@ public:
     // pump here would install a second reader and take frames to CONTROL.
     control = kj::mv(socket);
     endpoint->socket = downstream.acceptWebSocket(headers);
-    endpoint->socket->setReceiveAllocator(webSocketReceiveAllocator(memory));
+    KJ_REQUIRE(endpoint->socket->setReceiveAllocator(webSocketReceiveAllocator(memory)),
+        "managed Binding socket lacks a budgeted decoder");
   }
   kj::Own<kj::AsyncOutputStream> send(uint status, kj::StringPtr text, const kj::HttpHeaders& headers,
       kj::Maybe<uint64_t> size) override {
@@ -2526,8 +2531,8 @@ public:
     kj::Maybe<kj::Promise<void>> released;
     KJ_DEFER(if (adopted) { adopted->detach(); adopted.reset(); });
     KJ_DEFER(if (!settledOrdinary) settle(); retiring.reset());
-    if (socketReports) socketReports->open(invocation, reports);
-    bool observing = socketReports != nullptr;
+    bool observing = opened.getExecution() && socketReports != nullptr;
+    if (observing) socketReports->open(invocation, reports);
     KJ_DEFER(if (observing) socketReports->close(invocation));
     client = response.acceptWebSocket(publicHeaders);
     if (completed) completed((timer.now() - kj::origin<kj::TimePoint>()) / kj::NANOSECONDS);
@@ -2595,7 +2600,7 @@ public:
 
   void settled(const kj::Exception* error) {
     const bool failed = error != nullptr;
-    if (adopted) {
+    if (transport || adopted || settledOrdinary) {
       using End = Reports::WorkerEnd;
       reports->workerEnded(!error ? End::COMPLETED :
           error->getType() == kj::Exception::Type::DISCONNECTED ? End::DISCONNECTED : End::FAILED);
@@ -2904,7 +2909,10 @@ private:
 
     kj::Own<kj::WebSocket> acceptWebSocket(const kj::HttpHeaders& headers) override {
       auto socket = downstream.acceptWebSocket(headers);
-      if (memory) socket->setReceiveAllocator(webSocketReceiveAllocator(memory));
+      if (memory) {
+        KJ_REQUIRE(socket->setReceiveAllocator(webSocketReceiveAllocator(memory)),
+            "compatibility socket lacks a budgeted decoder");
+      }
       return socket;
     }
 
@@ -3318,7 +3326,7 @@ public:
               kj::mv(peerControl), headers, factory, native, *peerSessions,
               sockets, memory, std::move(init.inboundBudget), std::move(init.purposeRouter),
               std::move(init.peerInvocationMailbox), std::move(init.peerObjectMailbox),
-              std::make_shared<BindingFrameRoute>(BindingFrameRoute{kj::cp(selectedGateway), mailbox, *headers}),
+              std::make_shared<BindingFrameRoute>(BindingFrameRoute{kj::cp(selectedGateway), mailbox, *headers, &socketReports}),
               timer, background, *peerHttpServer,
               peerSent, peerReceived, peerIngressRefusals, peerBindingRefusals});
           peerListener = wrapListeners(*io.lowLevelProvider, std::move(init.peerSockets));

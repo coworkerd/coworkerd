@@ -32,6 +32,7 @@ struct BindingFrameRoute {
   v1::rpc::SelectedIngress::Client gateway;
   std::shared_ptr<SelectedIngressMailbox> mailbox;
   const kj::HttpHeaderTable& headers;
+  AcceptingWebSocketReports* acceptingReports = nullptr;
 };
 v1::rpc::ManagedSocketOutput::Client newBindingSocketOwner(std::shared_ptr<ManagedSocketWriteSlot> slot,
     std::weak_ptr<ManagedSocketWriteOwner::Endpoint> endpoint, BindingFrameRoute route,

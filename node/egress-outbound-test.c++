@@ -373,6 +373,22 @@ void heldSocket() {
       KJ_REQUIRE(debitEgressEvent(event, lease, attached, false, 40'000) == EgressDebit::charged);
     }
     KJ_REQUIRE(lease->budget.remaining == 3);
+    // A fetch can reach CONTROL before the progress notification. The
+    // notification must not refill twice after that fetch consumed credit.
+    auto reports = WebSocketPolicyReports::reserve(std::make_shared<NativeExecutionByteBudget>(4096));
+    for (uint64_t sequence: {1u, 2u}) {
+      while (lease->budget.remaining) {
+        KJ_REQUIRE(debitEgressEvent(event, lease, true, false, 40'000) == EgressDebit::charged);
+      }
+      KJ_REQUIRE(reports->publish({sequence, timer.now()}));
+      auto frame = reports->publishedFrame();
+      using Result = InvocationLeases::SocketMessage;
+      KJ_REQUIRE(leases.receiveSocketProgress("socket", generation, frame.sequence, 70'000, [] {}) != Result::STALE);
+      KJ_REQUIRE(debitEgressEvent(event, lease, true, false, 40'000) == EgressDebit::charged);
+      KJ_REQUIRE(leases.receiveSocketProgress("socket", generation, sequence, 70'000, [] {}) == Result::STALE);
+      KJ_REQUIRE(lease->budget.remaining == 4);
+    }
+    KJ_REQUIRE(debitEgressEvent(event, lease, false, false, 40'000) == EgressDebit::charged);
     const auto limits = outboundDeadlines(event, *lease, 40'000, 30'000, 100'000);
     KJ_REQUIRE(limits.preparation == 70'000 && limits.headers == 100'000);
 
