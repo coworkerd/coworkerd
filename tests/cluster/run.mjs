@@ -59,15 +59,13 @@ import { syscallRegression } from './syscall-cases.mjs';
 import { tenantLogDelivery } from './tenant-log-delivery.mjs';
 import { sessionLossOptions, sessionLossOutcomes } from './session-loss-outcomes.mjs';
 
-const leaseCases = {
+const sharedLeaseCases = {
   'live-request-lease': connectedRequestLease,
   'upgrade-request-lease': upgradeRequestLease,
   'disconnected-request-lease': disconnectedRequestLease,
   'response-drain-request-lease': responseDrainRequestLease,
   'silent-request-lease': silentRequestLease,
   'graceful-close-request-lease': gracefulCloseRequestLease,
-  'bounded-child-request-leases': boundedChildRequestLeases,
-  'peer-partition-request-lease': peerPartitionRequestLease,
 };
 const actorLeaseCases = { 'actor-request-lease': true, 'threaded-actor-request-lease': false };
 const requestLeaseNode = () => ({
@@ -160,7 +158,7 @@ function defaultSuites() {
     } },
     { selected: [['native-session-loss-outcomes', sessionLossOutcomes]], options: sessionLossOptions },
     // Keep the shared projects together, including the owner kill at the end of the regular group.
-    { selected: Object.entries(regularCases) },
+    { selected: Object.entries(regularCases), weight: 6 },
     { selected: Object.entries(webSocketCases), options: webSocketAdmissionOptions },
     { selected: [['websocket-local-placement', webSocketLocalPlacement]], options: {
       singleNode: true,
@@ -459,15 +457,18 @@ function defaultSuites() {
       // check can retain an independent CONTROL session beside the loop sessions.
       configureNode: () => ({ loadCheck: false }),
     } },
-    ...Object.entries(leaseCases).map(([name, test]) => ({
-      selected: [[name, test]], options: {
-        configureNode: requestLeaseNode,
-        ...(name === 'bounded-child-request-leases' && {
-          platformFixture: () => [],
-          nodeEnvironment: () => ({ COWORKERD_TEST_FAIL_CHILD_OPEN: 'live-request-drain/lease-open-failure' }),
-        }),
-      },
-    })),
+    // These cases use distinct tenants and leave all three nodes running.
+    { selected: Object.entries(sharedLeaseCases), weight: 9, options: { configureNode: requestLeaseNode } },
+    // Only this project should fail the child Open for the drain tenant.
+    { selected: [['bounded-child-request-leases', boundedChildRequestLeases]], options: {
+      configureNode: requestLeaseNode,
+      platformFixture: () => [],
+      nodeEnvironment: () => ({ COWORKERD_TEST_FAIL_CHILD_OPEN: 'live-request-drain/lease-open-failure' }),
+    } },
+    // Pauses an execution node and reuses the disconnected-request-lease tenant.
+    { selected: [['peer-partition-request-lease', peerPartitionRequestLease]],
+      options: { configureNode: requestLeaseNode } },
+    // Both variants create live-request-timers, with different database bindings.
     ...Object.entries(actorLeaseCases).map(([name, withD1]) => ({
       selected: [[name, cluster => actorRequestLease(cluster, withD1)]],
       options: {
@@ -673,8 +674,15 @@ async function main(args) {
     const index = Number(match[1]);
     const count = Number(match[2]);
     if (index > count || count > suites.length) return invalid();
-    // Each project belongs to exactly one shard. Preserve the sequence within each project.
-    suites = suites.filter((_, i) => i % count === index - 1);
+    // Assign whole projects in registration order. In CI run 49011144199 a project
+    // averaged 55 s including setup and cleanup. The regular and shared lease cases
+    // take about 300 s and 465 s respectively with one setup each.
+    const loads = Array(count).fill(0);
+    suites = suites.filter(({ weight = 1 }) => {
+      const shardIndex = loads.indexOf(Math.min(...loads));
+      loads[shardIndex] += weight;
+      return shardIndex === index - 1;
+    });
   } else if (args.length === 2 && !list && names.includes(selection)) {
     const suite = suites.find(({ selected }) => selected.some(([name]) => name === selection));
     suites = [{ ...suite, selected: suite.selected.filter(([name]) => name === selection) }];
