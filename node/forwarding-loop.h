@@ -67,21 +67,15 @@ kj::Own<kj::ConnectionReceiver> newInvocationListener(kj::Own<kj::ConnectionRece
 kj::Maybe<kj::OwnFd> tryReserveListenerPort(uint16_t port);
 #endif
 
-// Resolve each endpoint once, with the same parser for CONTROL and forwarding.
-// The plan holds the Linux reservations until both kinds of listener have closed.
+// Resolve each endpoint once and hold Linux port reservations for the lifetime of the listeners.
 class NodeListenPlan {
 public:
   NodeListenPlan(kj::AsyncIoContext& io, const std::string& ingressAddress, const std::string& peerAddress = {});
   void reserveConfiguredPorts();
   uint64_t extraDescriptors(unsigned forwardingLoops) const;
-  kj::Own<kj::ConnectionReceiver> listenIngressOnControl(kj::LowLevelAsyncIoProvider& provider);
-  kj::Own<kj::ConnectionReceiver> listenPeerOnControl(kj::LowLevelAsyncIoProvider& provider);
 
 private:
   friend class ForwardingLoops;
-  kj::Own<kj::ConnectionReceiver> listenOnControl(kj::LowLevelAsyncIoProvider& provider,
-      kj::NetworkAddress& address, kj::ArrayPtr<const kj::NetworkAddress::UnixListenAddress> resolved);
-  kj::Own<kj::NetworkAddress> ingress, peer;
   kj::Array<kj::NetworkAddress::UnixListenAddress> ingressAddresses, peerAddresses;
   std::map<uint16_t, kj::OwnFd> reservations;
 };

@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
 import { request } from 'node:http';
-import { setTimeout as delay } from 'node:timers/promises';
 import { eventually } from './cluster.mjs';
 
 // Freeze only CONTROL, after a real ordinary native execution has returned
@@ -52,13 +51,9 @@ export async function acceptingControlStall(cluster, loops) {
       assert.equal(rows[0].openAttempts[0].outcome, 'prepared');
       return rows[0];
     });
-    if (loops > 0) {
-      const owner = incoming.headers['x-coworkerd-forwarding-loop'];
-      assert.match(owner ?? '', /^\d+$/);
-      assert.equal(accepted.openAttempts[0].nodeOwner, Number(owner) + 1);
-    } else {
-      assert.equal(accepted.openAttempts[0].nodeOwner, 0);
-    }
+    const owner = incoming.headers['x-coworkerd-forwarding-loop'];
+    assert.match(owner ?? '', new RegExp(`^[0-${loops - 1}]$`));
+    assert.equal(accepted.openAttempts[0].nodeOwner, Number(owner) + 1);
     pause = fetch(cluster.urls[node] + '/__coworkerd/test-control-pause', {
       method: 'POST', headers: { authorization: `Bearer ${cluster.management}` },
       signal: AbortSignal.any([cluster.signal, AbortSignal.timeout(25000)]),
@@ -70,21 +65,13 @@ export async function acceptingControlStall(cluster, loops) {
       assert.equal(await command('cat', '/tmp/control-gate/state'), 'paused');
     }, { timeout: 5000, interval: 25 });
     outgoing.end('last');
-    if (loops > 0) {
-      let timer;
-      try {
-        await Promise.race([completed, new Promise((_, reject) => {
-          timer = setTimeout(() => reject(new Error('HTTP still depends on paused CONTROL')), 5000);
-        })]);
-      } finally { clearTimeout(timer); }
-      assert.equal(bytes, 'ready\nfirst-last');
-    } else {
-      // Counterexample: the same operation on the original CONTROL transport
-      // remains pending until the gate opens. This checks the test's oracle.
-      await delay(300);
-      assert.equal(ended, false, 'CONTROL baseline unexpectedly completed while CONTROL was stopped');
-      assert.equal(bytes, 'ready\n');
-    }
+    let timer;
+    try {
+      await Promise.race([completed, new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error('HTTP still depends on paused CONTROL')), 5000);
+      })]);
+    } finally { clearTimeout(timer); }
+    assert.equal(bytes, 'ready\nfirst-last');
     assert.equal(await command('cat', '/tmp/control-gate/state'), 'paused');
     await command('touch', '/tmp/control-gate/release');
     const response = await pause;

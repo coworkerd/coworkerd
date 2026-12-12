@@ -685,6 +685,11 @@ Some settings have no field in the file and are set only this way: `COWORKERD_LE
 the limits on a package's assets, `COWORKERD_ASSET_MAX_COUNT` (`20000`), `COWORKERD_ASSET_MAX_FILE_BYTES` (25 MiB) and `COWORKERD_ASSET_MAX_TOTAL_BYTES` (100 MiB); and the log buffers `COWORKERD_LOG_BUFFER_BYTES` and `COWORKERD_WORKERD_LOG_BUFFER_BYTES` (4 MiB each).
 Names ending in `_FOR_TEST` are for tests only.
 
+The node starts one forwarding loop per available logical CPU, up to 16.
+On Linux the count accounts for CPU affinity and cgroup v2 CPU quotas. A
+fractional quota rounds up to a whole CPU. An explicit
+`COWORKERD_FORWARDING_LOOPS_FOR_TEST=0` causes a startup configuration error.
+
 On Linux, a node reserves each ingress and peer TCP port in its network namespace until it exits.
 Two nodes in the same network namespace must use different ports, even when their bind addresses differ.
 This applies to IPv4 and IPv6, including wildcard addresses.

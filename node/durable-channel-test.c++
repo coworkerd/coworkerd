@@ -6,6 +6,7 @@
 #include "event-loop-trace.h"
 #include "alarm-schedule.h"
 #include "durable-root-guard.h"
+#include "forwarding-loop.h"
 #include "peer-auth.h"
 #include "peer-journal-worker.h"
 #include "durable-tail-legacy-test.capnp.h"
@@ -2503,23 +2504,38 @@ struct DurableLogChannelTest {
     std::filesystem::permissions(staging, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write);
     std::filesystem::rename(staging, path);
   }
-  // A node with its log on a loop of its own and its peer listener on this thread, which hands the log the sessions
-  // that peers open to it, the way a node does without forwarding loops (RoutedPeerListener). The control loop is
-  // this thread's.
+  struct PeerTestIngress final: SelectedIngressOwner {
+    void observeForwardingRefusals(uint64_t) override {}
+    kj::Promise<void> request(kj::HttpMethod, kj::StringPtr, const kj::HttpHeaders&,
+        kj::AsyncInputStream&, Response&) override {
+      KJ_FAIL_REQUIRE("unexpected public HTTP request in durable peer test");
+    }
+    kj::Promise<void> requestSelected(std::shared_ptr<const SelectedIngressRequest>, kj::HttpMethod method,
+        kj::StringPtr url, const kj::HttpHeaders& headers, kj::AsyncInputStream& body, Response& response) override {
+      return request(method, url, headers, body, response);
+    }
+  };
+
+  // The production forwarding listener hands sessions to the log's loop.
+  // CONTROL runs on the test thread.
   struct PeerNode {
     PeerNode(kj::AsyncIoContext& io, std::string nodeId, const std::filesystem::path& keys, uint32_t windowMs = 30000,
         uint64_t pendingHandshakes = PEER_PENDING_HANDSHAKES_MAX)
         : id(std::move(nodeId)), timer(io.provider->getTimer()), auth({keys.string(), windowMs}, id, timer),
           budget(std::make_shared<PeerInboundSessionBudget>(4, pendingHandshakes, 1000)),
-          server(timer, *table, *fallback),
-          listening(server, {router, budget, sockets,
-              std::shared_ptr<const kj::HttpHeaderTable>(std::shared_ptr<void>(), table.get()),
-              [this](kj::AsyncIoStream&) -> kj::Own<kj::HttpService> {
-                return kj::heap<RejectPeerConnect>(*table, 404, "Not Found");
-              }}),
-          listener(io.provider->getNetwork().parseAddress("127.0.0.1", 0).wait(io.waitScope)->listen()),
-          accepting(listening.listen(*listener).eagerlyEvaluate(nullptr)) {}
-    std::string address() { return "127.0.0.1:" + std::to_string(listener->getPort()); }
+          factory(bytes, tableBuilder, capnp::HttpOverCapnpFactory::LEVEL_2), table(tableBuilder.build()),
+          forwarding(*io.lowLevelProvider, ingress, factory, routing,
+              std::make_unique<NodeListenPlan>(io, "127.0.0.1:0", "127.0.0.1:0"), 1, {}, sockets, memory,
+              nullptr, {}, ForwardingPeerConfig{
+                .memberDirectory = &directory,
+                .peerAuth = &auth,
+                .inboundBudget = budget,
+                .purposeRouter = router,
+                .peerInvocationMailbox = std::make_shared<PeerInvocationMailbox>(),
+                .createPeerControl = [] { return v1::rpc::PeerControl::Client(nullptr); },
+              }),
+          accepting(forwarding.run(timer).eagerlyEvaluate(nullptr)) {}
+    std::string address() { return "127.0.0.1:" + std::to_string(forwarding.peerPort()); }
     void open(const std::filesystem::path& directory, const MemberTable& members) {
       std::filesystem::create_directories(directory);
       ObjectStoreConfig store;
@@ -2534,11 +2550,15 @@ struct DurableLogChannelTest {
     const std::shared_ptr<InvocationSocketBudget> sockets = std::make_shared<InvocationSocketBudget>(1024);
     const std::shared_ptr<PeerInboundSessionBudget> budget;
     const std::shared_ptr<PeerPurposeRouter> router = std::make_shared<PeerPurposeRouter>();
-    const kj::Own<kj::HttpHeaderTable> table = kj::heap<kj::HttpHeaderTable>();
-    kj::Own<kj::HttpService> fallback = kj::heap<RejectPeerConnect>(*table, 404, "Not Found");
-    kj::HttpServer server;
-    RoutedPeerListener listening;
-    kj::Own<kj::ConnectionReceiver> listener;
+    capnp::ByteStreamFactory bytes;
+    kj::HttpHeaderTable::Builder tableBuilder;
+    capnp::HttpOverCapnpFactory factory;
+    const kj::Own<const kj::HttpHeaderTable> table;
+    IngressRoutingPublication routing;
+    MemberDirectoryPublication directory;
+    const std::shared_ptr<NativeExecutionByteBudget> memory = std::make_shared<NativeExecutionByteBudget>(64u << 20);
+    PeerTestIngress ingress;
+    ForwardingLoops forwarding;
     kj::Promise<void> accepting;
     kj::Own<DurableLogPort> port;
   };
@@ -2612,9 +2632,9 @@ struct DurableLogChannelTest {
           b.sockets->snapshot().owned(InvocationSocket::PEER_INBOUND));
     };
 
-    // Until the log has started, the listener answers a CONNECT for it 503 and hands it to nothing (the service behind
-    // it answers 404 here). Then the control loop judges it.
-    KJ_REQUIRE(connect(a.auth).status == 503 && inbound() == Counts(0, 0, 0));
+    // Until the log has registered, the listener answers a CONNECT for it with 503.
+    KJ_REQUIRE(connect(a.auth).status == 503);
+    waitUntil(io, [&] { return inbound() == Counts(0, 0, 0); }, "the listener kept a refused handshake");
     a.port->start(7, a.router).wait(ws);
     b.port->start(9, b.router).wait(ws);
     KJ_REQUIRE(connect(stranger).status == 401);
@@ -2812,7 +2832,7 @@ struct DurableLogChannelTest {
     waitUntil(io, [&] { return inbound() == Counts(0, 0, 0); }, "a peer that has gone holds its sessions");
 
     // From then on the listener answers a CONNECT for the log 503 again, and each stream of the owner dials anew.
-    KJ_REQUIRE(connect(a.auth).status == 503 && inbound() == Counts(0, 0, 0));
+    KJ_REQUIRE(connect(a.auth).status == 503);
     const auto attempts = [&]() {
       return onSide(*a.port, [](LogSide& side) { return side.peers->states.at("b").connectAttempts; });
     };
@@ -2830,12 +2850,12 @@ struct DurableLogChannelTest {
           "the owner's stream is not refused by the listener, or is refused without a dial", refusal.c_str(), before,
           attempts());
     }
-    KJ_REQUIRE(inbound() == Counts(0, 0, 0));
+    waitUntil(io, [&] { return inbound() == Counts(0, 0, 0); }, "the listener kept a refused handshake");
   }
 
   // While the log stands still, no more of the node's pending handshakes wait for it than its inbox holds: the others
-  // are closed, and the peers dial again. Past the node's own bound a CONNECT is refused at once. A session that the
-  // log takes is counted as an active one and as a descriptor while it lives.
+  // are closed, and the peers dial again. The acceptor checks the node's pending budget before reading a CONNECT.
+  // A session that the log takes is counted as an active one and as a descriptor while it lives.
   static void peerInbox() {
     auto temp = (std::filesystem::temp_directory_path() / "coworkerd-peer-inbox-XXXXXX").string();
     KJ_REQUIRE(::mkdtemp(temp.data()) != nullptr);
@@ -2845,7 +2865,7 @@ struct DurableLogChannelTest {
     auto& ws = io.waitScope;
     writePeerKeys(dir / "keys.json", {{"k1", '1'}});
     PeerAuth owner({(dir / "keys.json").string(), 30000}, "a", io.provider->getTimer());
-    const auto standing = [&](uint64_t pendingHandshakes, uint32_t dials, uint32_t refused, uint32_t closed) {
+    const auto standing = [&](uint64_t pendingHandshakes, uint32_t dials, uint32_t closed, uint64_t budgetRefused) {
       PeerNode b(io, "b", dir / "keys.json", 30000, pendingHandshakes);
       MemberTable members;
       members.heldEpochs = {"9"};
@@ -2857,21 +2877,22 @@ struct DurableLogChannelTest {
         while (!reinterpret_cast<std::atomic<bool>*>(go)->load()) ::usleep(1000);
       }, reinterpret_cast<uintptr_t>(&go));
       std::vector<Connected> accepted;
-      uint32_t refusedSeen = 0, closedSeen = 0;
+      uint32_t closedSeen = 0;
       kj::Vector<kj::Promise<void>> dialing;
       for (uint32_t i = 0; i < dials; ++i) {
         dialing.add(connectPeer(io, *b.table, owner, "b", b.address()).then([&](Connected connected) {
-          KJ_REQUIRE(connected.status == 200 || connected.status == 503, connected.status);
-          if (connected.status == 503) ++refusedSeen;
-          else accepted.push_back(kj::mv(connected));
+          KJ_REQUIRE(connected.status == 200, connected.status);
+          accepted.push_back(kj::mv(connected));
         }, [&](kj::Exception&&) { ++closedSeen; }).eagerlyEvaluate(nullptr));
       }
-      const auto waiting = dials - refused - closed;
-      waitUntil(io, [&] { return refusedSeen + closedSeen == refused + closed && b.budget->snapshot().pendingHandshakes == waiting; },
+      const auto waiting = dials - closed;
+      waitUntil(io, [&] { return closedSeen == closed && b.budget->snapshot().pendingHandshakes == waiting; },
           "the handshakes were not judged");
       io.provider->getTimer().afterDelay(20 * kj::MILLISECONDS).wait(ws);
-      KJ_REQUIRE(refusedSeen == refused && closedSeen == closed && accepted.empty(), refusedSeen, closedSeen, accepted.size());
-      KJ_REQUIRE(b.budget->snapshot().pendingHandshakes == waiting, b.budget->snapshot().pendingHandshakes);
+      KJ_REQUIRE(closedSeen == closed && accepted.empty(), closedSeen, accepted.size());
+      const auto pending = b.budget->snapshot();
+      KJ_REQUIRE(pending.pendingHandshakes == waiting && pending.refused == budgetRefused,
+          pending.pendingHandshakes, pending.refused);
       go = true;
       waitUntil(io, [&] { return accepted.size() == waiting; }, "the sessions that waited were not taken");
       const auto budget = b.budget->snapshot();
@@ -2886,8 +2907,8 @@ struct DurableLogChannelTest {
       }, "sessions that ended are counted");
     };
     // The node's bound is below the inbox's, and then the inbox's below the node's.
-    standing(4, 6, 2, 0);
-    standing(PEER_PENDING_HANDSHAKES_MAX, DurableLogPeers::WAITING_SESSIONS + 8, 0, 8);
+    standing(4, 6, 2, 2);
+    standing(PEER_PENDING_HANDSHAKES_MAX, DurableLogPeers::WAITING_SESSIONS + 8, 8, 0);
   }
 
   // Either log goes while its sessions have calls under way in both directions, or while a handshake is. Each thread

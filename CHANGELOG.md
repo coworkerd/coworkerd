@@ -30,10 +30,12 @@
   lines and at the state endpoint. With `COWORKERD_EVENT_LOOP_TRACE` the log writes a second file, `<path>.durable-log`.
   Part of [#436](https://github.com/coworkerd/coworkerd/issues/436).
 
-- Opt-in forwarding loops now own eligible ordinary HTTP execution connections and
-  upload/response streams. Admission and placement decisions remain on CONTROL;
-  WebSocket upgrades and other compatibility paths keep their existing owner.
-  The default loop setting is unchanged. Part of [#95](https://github.com/coworkerd/coworkerd/issues/95).
+- Forwarding loops accept ingress and peer connections and own eligible ordinary
+  HTTP execution connections, uploads and responses. Admission and placement
+  decisions remain on CONTROL. The node starts one forwarding loop per available
+  logical CPU, up to 16. The old CONTROL listeners are removed, and setting
+  `COWORKERD_FORWARDING_LOOPS_FOR_TEST=0` causes a startup configuration error.
+  [#439](https://github.com/coworkerd/coworkerd/issues/439)
 
 - Remote Service Binding HTTP and JS RPC, Durable Object and D1 calls use forwarding
   loop sessions for transport. CONTROL still owns placement, admission and completion.

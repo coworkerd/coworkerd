@@ -18,18 +18,15 @@ inline constexpr auto SQL_REMAINING_HEADER = "X-Coworkerd-Sql-Remaining-Ms";
 // A read-side EOF is also how a caller half-closes while waiting for its reply.
 class SqlHttpCancellation final : public kj::HttpService {
 public:
-  enum class Route { CONTROL_PLANE, PEER };
-
-  SqlHttpCancellation(kj::HttpService& service, kj::AsyncIoStream& connection, Route route)
-      : service(service), connection(connection), route(route) {}
+  SqlHttpCancellation(kj::HttpService& service, kj::AsyncIoStream& connection)
+      : service(service), connection(connection) {}
 
   kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
       kj::AsyncInputStream& body, Response& response) override {
     std::string_view path(url.begin(), url.size());
     path = path.substr(0, path.find('?'));
-    const bool sql = path.ends_with("/query") && (route == Route::PEER
-        ? path.starts_with("/__coworkerd/databases/")
-        : path.starts_with("/v1/tenants/") && path.find("/databases/") != std::string_view::npos);
+    const bool sql = path.starts_with("/v1/tenants/") && path.find("/databases/") != std::string_view::npos &&
+        path.ends_with("/query");
     auto work = service.request(method, url, headers, body, response);
     if (method == kj::HttpMethod::POST && sql) {
       return work.exclusiveJoin(connection.whenWriteDisconnected().then([] {
@@ -47,7 +44,6 @@ public:
 private:
   kj::HttpService& service;
   kj::AsyncIoStream& connection;
-  Route route;
 };
 
 }  // namespace coworkerd
