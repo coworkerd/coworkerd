@@ -47,6 +47,7 @@ struct ForwardingPeerConfig {
   std::shared_ptr<PeerPurposeRouter> purposeRouter;
   std::shared_ptr<PeerInvocationMailbox> peerInvocationMailbox;
   std::shared_ptr<SelectedIngressMailbox> peerObjectMailbox;
+  std::shared_ptr<PeerCallerLeaseControl::Mailbox> peerCallerLeases;
   ObjectCallerLeaseFactory newObjectCallerLease = nullptr;
   std::function<v1::rpc::PeerControl::Client()> createPeerControl;
   PeerCapabilities advertisedCapabilities = 0;

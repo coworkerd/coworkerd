@@ -500,7 +500,7 @@ foreach(case nonce-replay key-retirement peer-replacement loss-and-avoidance pur
 endforeach()
 add_executable(coworkerd-loop-mailbox-test EXCLUDE_FROM_ALL node/loop-mailbox-test.c++)
 target_link_libraries(coworkerd-loop-mailbox-test PRIVATE common)
-foreach(case order turns closed signal value question question-closed second-asker ended object in-flight)
+foreach(case order turns closed signal value question question-closed second-asker ended object in-flight caller-lease)
   add_test(NAME node-loop-mailbox-${case} COMMAND coworkerd-loop-mailbox-test ${case})
   set_tests_properties(node-loop-mailbox-${case} PROPERTIES TIMEOUT 10)
 endforeach()
