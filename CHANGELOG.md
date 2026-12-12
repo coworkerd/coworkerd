@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- WebSocket control frames larger than 125 bytes now close the connection with
+  code 1002. If the node cannot reserve memory for a frame, it closes with
+  1013. The forwarding loop rejects upgrade responses with a
+  `Sec-WebSocket-Protocol` value over 1,024 bytes. If it cannot determine the
+  Worker limit that ended a connection within one second, it reports
+  `RESULT_UNCERTAIN` in the close reason. [#438](https://github.com/coworkerd/coworkerd/issues/438)
+
 - With forwarding loops enabled, the accepting loop serves static assets for public
   ingress, Service Bindings and `ASSETS`. A node-wide package owner loads verified
   indexes and bytes. A drain counts local asset responses and cuts them at its
