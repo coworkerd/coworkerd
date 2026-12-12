@@ -275,6 +275,13 @@ function defaultSuites() {
       nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: '0',
         COWORKERD_TEST_CONTROL_GATE: '/tmp/control-gate' }),
     } },
+    { selected: [['websocket-accepting-control-stall', cluster => websocketControlStall(cluster, true)]], options: {
+      singleNode: true, platformFixture: () => [],
+      configureNode: () => ({ ingressPlacement: false, loadCheck: false, quarantineProcesses: 0,
+        processPool: { count: 1 }, durableObjects: { processes: 0 } }),
+      nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: '2',
+        COWORKERD_TEST_CONTROL_GATE: '/tmp/control-gate' }),
+    } },
     { selected: [['accepting-placement-exit', acceptingNativeExit]], options: {
       singleNode: true,
       configureNode: () => ({ ingressPlacement: true, loadCheck: false, quarantineProcesses: 0,

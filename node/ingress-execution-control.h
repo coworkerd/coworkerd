@@ -48,6 +48,10 @@ public:
   }
   virtual void withdrawUpgrade() { KJ_FAIL_REQUIRE("this preparation has no upgrade handoff"); }
   virtual kj::Maybe<kj::Function<void()>> upgradeResponseComplete() { return kj::none; }
+  virtual void openWebSocket(kj::StringPtr, v1::rpc::IngressExecutionControl::AcceptingWebSocket::Client) {
+    KJ_FAIL_REQUIRE("this preparation has no accepting WebSocket owner");
+  }
+  virtual void webSocketProgress() { KJ_FAIL_REQUIRE("this preparation has no WebSocket reports"); }
   virtual void rpcEvent(ExecutionRpcEvent, const std::string&, uint64_t) {
     KJ_FAIL_REQUIRE("this preparation does not support JS RPC");
   }

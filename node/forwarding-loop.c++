@@ -6,6 +6,7 @@
 #include "ingress-execution-control.h"
 #include "ingress-execution-http.h"
 #include "native-execution-owner.h"
+#include "ordinary-websocket-transport.h"
 #include "peer-liveness.h"
 #include "peer-session-pool.h"
 #include "rpc-clock.h"
@@ -234,7 +235,8 @@ public:
     return policy->watchExit();
   }
   kj::Promise<void> failure(FailureContext context) override {
-    KJ_REQUIRE(!failed && !completed && !upgradeHandedOff, "execution failure already handled or ownership transferred");
+    KJ_REQUIRE(!failed && !completed && !upgradeHandedOff && !socketOpened,
+        "execution failure already handled or ownership transferred");
     auto input = context.getParams();
     const auto status = input.getResponseStatus();
     KJ_REQUIRE(status == 0 || (status >= 100 && status <= 599), "invalid response status");
@@ -249,7 +251,7 @@ public:
     }
   }
   kj::Promise<void> responseDone(ResponseDoneContext context) override {
-    KJ_REQUIRE(!upgradeHandedOff, "receiving owner cannot complete a handed-off execution");
+    KJ_REQUIRE(!upgradeHandedOff && !socketOpened, "ordinary completion cannot settle an upgraded execution");
     if (completed) { context.getResults().setAccepted(false); return kj::READY_NOW; }
     auto input = context.getParams();
     KJ_REQUIRE(input.getObservedAtNanos() >= 0, "negative response completion timestamp");
@@ -260,7 +262,7 @@ public:
     return kj::READY_NOW;
   }
   kj::Promise<void> handoffUpgrade(HandoffUpgradeContext context) override {
-    KJ_REQUIRE(!failed && !completed && !upgradeHandedOff && context.getParams().hasHttp(),
+    KJ_REQUIRE(!failed && !completed && !upgradeHandedOff && !socketOpened && context.getParams().hasHttp(),
         "execution cannot hand off HTTP ownership twice");
     auto service = policy->handoffUpgrade(factory.capnpToKj(
         context.getParams().getHttp(), {}, policy->upgradeResponseComplete()));
@@ -271,6 +273,20 @@ public:
   kj::Promise<void> withdrawUpgrade(WithdrawUpgradeContext) override {
     KJ_REQUIRE(upgradeHandedOff, "upgrade withdrawal precedes ownership transfer");
     policy->withdrawUpgrade();
+    return kj::READY_NOW;
+  }
+  kj::Promise<void> openWebSocket(OpenWebSocketContext context) override {
+    auto input = context.getParams();
+    const auto protocol = input.getProtocol();
+    KJ_REQUIRE(!failed && !completed && !upgradeHandedOff && !socketOpened && input.hasOwner() && protocol.size() <= 1024,
+        "invalid accepting WebSocket commit");
+    policy->openWebSocket(protocol, input.getOwner());
+    socketOpened = true;
+    return kj::READY_NOW;
+  }
+  kj::Promise<void> webSocketProgress(WebSocketProgressContext) override {
+    KJ_REQUIRE(socketOpened, "WebSocket progress precedes the commit");
+    policy->webSocketProgress();
     return kj::READY_NOW;
   }
   kj::Promise<void> rpcEvent(RpcEventContext context) override {
@@ -330,7 +346,8 @@ private:
   std::unique_ptr<NativeExecutionByteCredit> memory;
   kj::Own<IngressExecutionPolicy> policy;
   capnp::HttpOverCapnpFactory& factory;
-  bool watchStarted = false, failed = false, completed = false, lateReported = false, upgradeHandedOff = false;
+  bool watchStarted = false, failed = false, completed = false, lateReported = false, upgradeHandedOff = false,
+       socketOpened = false;
   uint64_t completedAt = 0;
 };
 
@@ -1764,6 +1781,136 @@ private:
   std::function<v1::rpc::PeerControl::Client()> createPeerControl;
 };
 
+class AcceptingIngressWebSocket final: public std::enable_shared_from_this<AcceptingIngressWebSocket> {
+  using Control = v1::rpc::IngressExecutionControl;
+  using Reports = WebSocketPolicyReports;
+  class Commands final: public Control::AcceptingWebSocket::Server {
+  public:
+    explicit Commands(std::weak_ptr<AcceptingIngressWebSocket> owner): owner(std::move(owner)) {}
+    kj::Promise<void> goAway(GoAwayContext context) override {
+      if (auto socket = owner.lock()) socket->goAway(context.getParams().getCause().cStr());
+      return kj::READY_NOW;
+    }
+  private:
+    std::weak_ptr<AcceptingIngressWebSocket> owner;
+  };
+public:
+  AcceptingIngressWebSocket(Control::Client control, std::shared_ptr<Reports> reports, kj::Timer& timer,
+      kj::TaskSet& background, const kj::HttpHeaderTable& headerTable)
+      : control(kj::mv(control)), reports(std::move(reports)), timer(timer), background(background), headerTable(headerTable) {}
+
+  kj::Promise<void> run(kj::HttpService::Response& response, kj::HttpHeaders headers, kj::Own<kj::WebSocket> worker,
+      const std::function<void(int64_t)>& completed) {
+    kj::HttpHeaders publicHeaders(headerTable);
+    auto open = control.openWebSocketRequest();
+    open.setOwner(kj::heap<Commands>(weak_from_this()));
+    headers.forEach([&](kj::StringPtr name, kj::StringPtr value) {
+      if (strcasecmp(name.cStr(), "x-coworkerd-managed-socket") == 0) return;
+      if (strcasecmp(name.cStr(), "sec-websocket-protocol") == 0) open.setProtocol(value);
+      publicHeaders.addPtrPtr(name, value);
+    });
+    co_await open.send();
+    kj::Own<kj::WebSocket> client;
+    KJ_DEFER(settle());
+    client = response.acceptWebSocket(publicHeaders);
+    if (completed) completed((timer.now() - kj::origin<kj::TimePoint>()) / kj::NANOSECONDS);
+    transport = std::make_unique<OrdinaryWebSocketTransport>(timer, *client, *worker, true, false,
+        OrdinaryWebSocketTransport::Hooks{.message = [this](WebSocketFrameObservation event) { return publish(event); },
+          .propagateAbruptClose = true});
+    if (workerSettled) transport->innerSettled(workerFailed);
+    if (closeCause) transport->goAway(*closeCause);
+    co_await transport->run();
+  }
+
+  void settled(bool failed) {
+    workerSettled = true;
+    workerFailed = failed;
+    if (transport) transport->innerSettled(failed);
+  }
+
+private:
+  void goAway(std::string cause) {
+    if (closeCause) return;
+    closeCause = std::move(cause);
+    if (transport) transport->goAway(*closeCause);
+  }
+  kj::Maybe<kj::Promise<void>> publish(WebSocketFrameObservation frame) {
+    if (reportFailed) return kj::Promise<void>(KJ_EXCEPTION(DISCONNECTED, "WebSocket policy owner disconnected"));
+    switch (reports->publish(frame)) {
+      case Reports::Publish::ACCEPTED:
+        notify();
+        return kj::none;
+      case Reports::Publish::FULL: {
+        KJ_REQUIRE(room.get() == nullptr && sending, "another frame is waiting for WebSocket policy");
+        auto ready = kj::newPromiseAndFulfiller<void>();
+        room = kj::mv(ready.fulfiller);
+        return ready.promise.then([this, frame]() -> kj::Promise<void> {
+          KJ_IF_SOME(wait, publish(frame)) { return kj::mv(wait); }
+          return kj::READY_NOW;
+        });
+      }
+      case Reports::Publish::CLOSED:
+        return kj::Promise<void>(KJ_EXCEPTION(DISCONNECTED, "WebSocket policy stream closed"));
+    }
+    KJ_UNREACHABLE;
+  }
+  void notify() {
+    ++revision;
+    if (sending || reportFailed) return;
+    sending = true;
+    background.add(flush().attach(shared_from_this()));
+  }
+  kj::Promise<void> flush() {
+    KJ_DEFER(sending = false);
+    try {
+      for (;;) {
+        const auto reported = revision;
+        co_await control.webSocketProgressRequest().send();
+        if (room.get() != nullptr) {
+          auto waiting = kj::mv(room);
+          if (waiting->isWaiting()) waiting->fulfill();
+        }
+        if (reported == revision) co_return;
+      }
+    } catch (const kj::Exception& error) {
+      reportFailed = true;
+      if (room.get() != nullptr && room->isWaiting()) room->reject(error.clone());
+      room = nullptr;
+      goAway("owner-expired");
+    }
+  }
+  template <size_t N>
+  static void copyField(std::array<char, N>& into, const std::string& value) {
+    std::copy_n(value.begin(), std::min(value.size(), N - 1), into.begin());
+  }
+  void settle() {
+    Reports::Terminal terminal{timer.now(), true};
+    if (transport) {
+      const auto& state = transport->state();
+      terminal.abandoned = !state.outerClosed && (state.outerBroken || state.cause == "ingress-lost");
+      terminal.code = transport->closeCode();
+      terminal.toWorker = state.toWorker;
+      terminal.toClient = state.toClient;
+      copyField(terminal.cause, state.cause);
+      copyField(terminal.direction, state.direction);
+      copyField(terminal.reason, transport->closeReason());
+      transport.reset();
+    }
+    if (reports->close(terminal)) notify();
+  }
+
+  Control::Client control;
+  std::shared_ptr<Reports> reports;
+  kj::Timer& timer;
+  kj::TaskSet& background;
+  const kj::HttpHeaderTable& headerTable;
+  std::unique_ptr<OrdinaryWebSocketTransport> transport;
+  kj::Own<kj::PromiseFulfiller<void>> room;
+  std::optional<std::string> closeCause;
+  uint64_t revision = 0;
+  bool sending = false, reportFailed = false, workerSettled = false, workerFailed = false;
+};
+
 class ForwardingService final: public kj::HttpService, public kj::HttpServerCallbacks, public kj::HttpServerErrorHandler {
 public:
   ForwardingService(v1::rpc::SelectedIngress::Client gateway, capnp::HttpOverCapnpFactory& factory,
@@ -1871,7 +2018,6 @@ public:
       KJ_DEFER(if (releaseRequest) releaseRequest(
           (timer.now() - kj::origin<kj::TimePoint>()) / kj::NANOSECONDS));
       auto open = [&]() -> kj::Promise<void> {
-        KJ_REQUIRE(!headers.isWebSocket(), "ordinary native preparation cannot upgrade");
         auto transport = co_await native.get(delivery->grant.destination, delivery->grant.nodeIncarnation);
         opened = transport->openGranted(std::move(delivery->grant), {}, lease);
         releaseRequest = std::move(opened.requestReleased); opened.requestReleased = {};
@@ -1892,10 +2038,21 @@ public:
       }
       auto http = opened.dispatcher.getHttpServiceRequest().send();
       auto service = policy->wrapNative(factory.capnpToKj(http.getHttp()).attach(kj::mv(http)), opened, lease);
+      auto hooks = policy->hooks();
+      if (headers.isWebSocket()) {
+        KJ_REQUIRE(selected->socketReports != nullptr, "native preparation has no WebSocket observation window");
+        auto socket = std::make_shared<AcceptingIngressWebSocket>(policy->socketControl(), selected->socketReports,
+            timer, background, errorHeaders);
+        hooks.webSocket = [socket, &traced, completed = opened.responseCompleted](kj::HttpHeaders headers,
+            kj::Own<kj::WebSocket> worker) {
+          return socket->run(traced, kj::mv(headers), kj::mv(worker), completed);
+        };
+        hooks.webSocketSettled = [socket](bool failed) { socket->settled(failed); };
+      }
       // The enclosing scope releases the request at response completion or
       // cancellation; backend lease/budget exports can outlive that response.
       co_return co_await relayExecutionHttp(background, kj::mv(service), std::move(opened), lease, timer,
-          method, kj::str("http://", selected->host.c_str(), url), headers.clone(), body, traced, policy->hooks());
+          method, kj::str("http://", selected->host.c_str(), url), headers.clone(), body, traced, std::move(hooks));
     }
     auto take = gateway.takeRequest();
     take.setTicket(ticket);

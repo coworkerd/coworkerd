@@ -46,6 +46,7 @@ public:
   }
 
   kj::Promise<void> whenExited() { return exit.addBranch(); }
+  v1::rpc::IngressExecutionControl::Client socketControl() { return kj::cp(control); }
   kj::Promise<kj::Own<kj::HttpService>> handoffUpgrade(kj::Own<kj::HttpService> native) {
     KJ_REQUIRE(!wrapped && !classified && !completed, "execution HTTP ownership already consumed");
     wrapped = true;
@@ -190,6 +191,7 @@ private:
         co_return;
       } catch (const kj::Exception& error) { failure = error.clone(); }
       auto& error = KJ_ASSERT_NONNULL(failure);
+      if (tracked.status == 101) co_return co_await kj::Promise<void>(error.clone());
       // After a complete response the relay reports this as a late result;
       // neither failure classification nor a second response is permitted.
       if (owner->completed) {

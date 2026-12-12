@@ -3,6 +3,7 @@
 #include <kj/async-io.h>
 #include <kj/compat/http.h>
 #include <kj/debug.h>
+#include <capnp/compat/http-over-capnp.h>
 #include <functional>
 
 namespace coworkerd {
@@ -13,9 +14,11 @@ struct HttpRelayHooks {
   std::function<void(unsigned int)> headers;
   std::function<uint64_t()> complete;
   std::function<void(const kj::Exception&, uint64_t)> lateFailure;
+  std::function<kj::Promise<void>(kj::HttpHeaders, kj::Own<kj::WebSocket>)> webSocket;
+  std::function<void(bool)> webSocketSettled;
 };
 
-class HttpRelayExchange final: public kj::HttpService::Response {
+class HttpRelayExchange final: public capnp::HttpOverCapnpFactory::WebSocketReceiver {
 public:
   HttpRelayExchange(kj::HttpService::Response& client, kj::HttpMethod method, HttpRelayHooks hooks)
       : client(client), method(method), hooks(std::move(hooks)) {
@@ -30,6 +33,8 @@ public:
   }
   kj::Promise<void> whenDone() { return kj::mv(done); }
   bool backendSettled() const { return isSettled; }
+  bool upgraded() const { return socketTaken; }
+  bool supportsWebSocket() const { return bool(hooks.webSocket); }
   kj::Promise<void> releaseBackend() { return kj::mv(backend); }
 
   kj::Own<kj::AsyncOutputStream> send(unsigned int status, kj::StringPtr text, const kj::HttpHeaders& headers,
@@ -48,7 +53,17 @@ public:
     return kj::heap<Relay>(*this);
   }
   kj::Own<kj::WebSocket> acceptWebSocket(const kj::HttpHeaders&) override {
-    KJ_FAIL_REQUIRE("an ordinary HTTP exchange cannot accept a WebSocket");
+    KJ_FAIL_REQUIRE("the relay requires a native WebSocket socket");
+  }
+  bool retainsWebSocket(const kj::HttpHeaders&) override { return !started && supportsWebSocket(); }
+  void takeWebSocket(const kj::HttpHeaders& headers, kj::Own<kj::WebSocket> socket) override {
+    KJ_REQUIRE(!started && hooks.webSocket, "no accepting WebSocket owner");
+    started = socketTaken = true;
+    socketWork = hooks.webSocket(headers.clone(), kj::mv(socket)).then([this] {
+      if (doneFulfiller->isWaiting()) doneFulfiller->fulfill();
+    }, [this](kj::Exception&& error) {
+      if (doneFulfiller->isWaiting()) doneFulfiller->reject(kj::mv(error));
+    }).eagerlyEvaluate(nullptr);
   }
 
 private:
@@ -90,6 +105,10 @@ private:
   }
   void settled(kj::Maybe<kj::Exception> failure) {
     isSettled = true;
+    if (socketTaken) {
+      if (hooks.webSocketSettled) hooks.webSocketSettled(failure != kj::none);
+      return;
+    }
     KJ_IF_SOME(error, failure) {
       if (completed) {
         if (hooks.lateFailure) hooks.lateFailure(error, completedAt);
@@ -120,7 +139,8 @@ private:
   kj::Own<kj::AsyncOutputStream> clientBody;
   kj::Maybe<uint64_t> expected;
   uint64_t written = 0, completedAt = 0;
-  bool started = false, completed = false, isSettled = false;
+  bool started = false, completed = false, isSettled = false, socketTaken = false;
+  kj::Promise<void> socketWork = nullptr;
   // Destroy the backend first: its callbacks and body writer refer to us.
   kj::Promise<void> backend = nullptr;
 };
@@ -141,7 +161,7 @@ inline kj::Promise<void> relayHttp(kj::TaskSet& background, kj::Own<kj::HttpServ
   co_await kj::joinPromisesFailFast(kj::arr(kj::mv(upload), ref.whenDone()));
   // Known-length/HEAD responses can finish before backend waitUntil work. Keep
   // the backend and all its inputs alive without retaining the client writer.
-  if (!ref.backendSettled()) background.add(ref.releaseBackend().attach(kj::mv(exchange)));
+  if (!ref.upgraded() && !ref.backendSettled()) background.add(ref.releaseBackend().attach(kj::mv(exchange)));
 }
 
 }  // namespace coworkerd

@@ -1383,6 +1383,13 @@ interface IngressExecutionControl {
   # registry moves. Reuses the prepared native HTTP capability, never opens.
   handoffUpgrade @5 (http :HttpService) -> (http :HttpService);
   withdrawUpgrade @6 () -> ();
+  # The accepting owner retains the native and client sockets. Only the
+  # Worker 101 metadata and a close command capability reach CONTROL.
+  openWebSocket @7 (protocol :Text, owner :AcceptingWebSocket) -> ();
+  webSocketProgress @8 () -> ();
+  interface AcceptingWebSocket {
+    goAway @0 (cause :Text) -> ();
+  }
   enum RpcEvent {
     started @0;
     call @1;

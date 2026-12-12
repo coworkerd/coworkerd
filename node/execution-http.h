@@ -75,6 +75,9 @@ private:
     KJ_IF_SOME(wrapper, kj::dynamicDowncastIfAvailable<NativeExecutionResponse>(response)) {
       return wrapper.allowsUpgrade() ? &wrapper : nullptr;
     }
+    KJ_IF_SOME(relay, kj::dynamicDowncastIfAvailable<HttpRelayExchange>(response)) {
+      return relay.supportsWebSocket() ? &relay : nullptr;
+    }
     KJ_IF_SOME(native, kj::dynamicDowncastIfAvailable<WebSocketReceiver>(response)) { return &native; }
     return nullptr;
   }

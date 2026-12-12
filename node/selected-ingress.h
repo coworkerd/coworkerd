@@ -6,6 +6,7 @@
 #include "execution-grant-handoff.h"
 #include "ingress-execution-control.h"
 #include "peer-execution.h"
+#include "websocket-policy-reports.h"
 
 #include <kj/compat/http.h>
 #include <capnp/message.h>
@@ -87,6 +88,7 @@ struct SelectedIngressRequest {
   std::optional<std::string> binding;
   bool bindingRpc = false;
   std::shared_ptr<RemotePeerAttemptMailbox> peerAttempts = std::make_shared<RemotePeerAttemptMailbox>();
+  std::shared_ptr<WebSocketPolicyReports> socketReports;
 };
 
 inline std::shared_ptr<const SelectedIngressRequest> selectIngressRequest(
@@ -133,9 +135,13 @@ inline std::shared_ptr<const SelectedIngressRequest> selectIngressRequest(
     metadata.headers.emplace_back(std::string(name.cStr(), name.size()),
         std::string(value.cStr(), value.size()));
   });
-  return std::make_shared<const SelectedIngressRequest>(SelectedIngressRequest{
+  auto request = std::make_shared<SelectedIngressRequest>(SelectedIngressRequest{
       std::move(host), std::move(path), std::move(selection), std::move(credit), std::move(metadata),
       std::move(grantReturn)});
+  if (request->grantReturn && method == kj::HttpMethod::GET && headers.isWebSocket()) {
+    request->socketReports = WebSocketPolicyReports::reserve(std::move(budget));
+  }
+  return request;
 }
 
 // A ticket is consumed at most once. The sender owns the record while waiting;

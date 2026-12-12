@@ -22,6 +22,11 @@ public:
   struct Terminal {
     kj::TimePoint observedAt;
     bool abandoned;
+    uint16_t code = 1006;
+    uint64_t toWorker = 0, toClient = 0;
+    std::array<char, 32> cause{};
+    std::array<char, 16> direction{};
+    std::array<char, 124> reason{};
   };
   struct Batch {
     std::array<WebSocketFrameObservation, FRAME_CAPACITY> frames{};
