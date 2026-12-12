@@ -2557,7 +2557,24 @@ public:
     if (workerSettled) transport->innerSettled(workerFailed);
     if (closeCause) transport->goAway(*closeCause);
     co_await transport->run();
-    if (!retiring) co_return;
+    if (!retiring) {
+      const auto& state = transport->state();
+      if (execution && state.innerClosed && state.outerClosed && !state.closeGraceExpired && !workerSettled) {
+        // Publish the actual close before waiting. Completing socketWork
+        // destroys the backend HTTP request, which may still be returning
+        // from the close handler. Give it one bounded settlement interval.
+        settle();
+        auto done = kj::newPromiseAndFulfiller<void>();
+        settlement = kj::mv(done.fulfiller);
+        co_await kj::mv(done.promise).exclusiveJoin(
+            timer.afterDelay(OrdinaryWebSocketTransport::CLOSE_GRACE_MS * kj::MILLISECONDS));
+        if (!workerSettled) {
+          reports->workerEnded(Reports::WorkerEnd::TIMED_OUT);
+          notify();
+        }
+      }
+      co_return;
+    }
     // The old bridge can now release its invocation. Finish its pending
     // read instead of starting another receive on the same Worker leg.
     auto proof = kj::str(WEBSOCKET_HANDOFF_PREFIX.data(), kj::arrayPtr(handoffNonce->data(), handoffNonce->size()));
@@ -2609,6 +2626,7 @@ public:
     workerSettled = true;
     workerFailed = failed;
     if (transport) transport->innerSettled(failed);
+    if (settlement.get() && settlement->isWaiting()) settlement->fulfill();
   }
 
 private:
@@ -2682,6 +2700,7 @@ private:
   CreateManagedOwner createOwner;
   std::shared_ptr<ManagedSocketWriteOwner::Endpoint> adopted;
   std::unique_ptr<WebSocketReadSlot> retiring;
+  kj::Own<kj::PromiseFulfiller<void>> settlement;
   bool settledOrdinary = false;
   std::optional<std::string> closeCause;
   bool sending = false, reportFailed = false, workerSettled = false, workerFailed = false;

@@ -11863,7 +11863,10 @@ public:
     if (slot && !settlementObserved) {
       using End = coworkerd::WebSocketPolicyReports::WorkerEnd;
       auto result = reports->workerEnd();
-      if (result == End::COMPLETED || (committed && result == End::DISCONNECTED)) {
+      if (result == End::TIMED_OUT) {
+        phaseTiming("websocket-workerd-grace-expired", startedAt, slot->process);
+        settlementObserved = true;
+      } else if (result == End::COMPLETED || (committed && result == End::DISCONNECTED)) {
         phaseTiming(result == End::COMPLETED ? "websocket-workerd-complete" :
             "websocket-workerd-handoff-disconnected", startedAt, slot->process);
         settlementObserved = true;

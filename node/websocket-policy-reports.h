@@ -64,7 +64,7 @@ public:
 
   // Worker settlement can follow the retirement of the ordinary transport.
   // Neither a successful 101 nor a close on its own proves settlement.
-  enum class WorkerEnd : uint8_t { PENDING, COMPLETED, DISCONNECTED, FAILED };
+  enum class WorkerEnd : uint8_t { PENDING, COMPLETED, DISCONNECTED, FAILED, TIMED_OUT };
   void workerEnded(WorkerEnd result) { worker.store(result, std::memory_order_release); }
   WorkerEnd workerEnd() const { return worker.load(std::memory_order_acquire); }
 

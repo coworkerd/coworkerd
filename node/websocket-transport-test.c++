@@ -548,7 +548,38 @@ void relayHandoffPause(kj::WaitScope& wait) {
   }
 }
 
+void concurrentPolicyReports() {
+  auto reports = WebSocketPolicyReports::reserve(std::make_shared<NativeExecutionByteBudget>(4096));
+  KJ_REQUIRE(reports != nullptr);
+  constexpr uint64_t count = 4096;
+  const auto origin = kj::origin<kj::TimePoint>();
+  std::promise<void> ready;
+  auto reader = std::async(std::launch::async, [&] {
+    ready.set_value();
+    uint64_t last = 0;
+    for (uint64_t i = 0; i < count; ++i) {
+      auto frame = reports->publishedFrame();
+      KJ_REQUIRE(frame.sequence >= last && frame.observedAt == origin + frame.sequence * kj::NANOSECONDS);
+      last = frame.sequence;
+      if (auto end = reports->publishedEnd()) {
+        KJ_REQUIRE(end->toWorker == count && reports->publishedThrough() == count);
+        break;
+      }
+    }
+  });
+  ready.get_future().wait();
+  for (uint64_t i = 1; i <= count; ++i) {
+    KJ_REQUIRE(reports->publish({i, origin + i * kj::NANOSECONDS}));
+  }
+  KJ_REQUIRE(reports->close({origin + count * kj::NANOSECONDS, false, 1000, count}));
+  reader.get();
+  auto terminal = reports->takeTerminal();
+  KJ_REQUIRE(terminal.has_value() && terminal->toWorker == count);
+  KJ_REQUIRE(reports->publishedEnd() != nullptr && reports->publishedEnd()->code == 1000);
+}
+
 void relayCoalescedObservation(kj::WaitScope& wait) {
+  concurrentPolicyReports();
   kj::TimerImpl timer(kj::origin<kj::TimePoint>());
   auto client = kj::newWebSocketPipe(), worker = kj::newWebSocketPipe();
   using Reports = WebSocketPolicyReports;
