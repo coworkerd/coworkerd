@@ -1301,7 +1301,8 @@ public:
     auto live = endpoint.lock();
     KJ_REQUIRE(live != nullptr && live->socket.get() != nullptr && slot->active() &&
         !std::exchange(live->started, true), "managed Binding input is unavailable");
-    return live->operations.wrap(run(*live, native.socketFrameBudget(), kj::mv(context)));
+    auto pumping = live->input.wrap(run(*live, native.socketFrameBudget(), kj::mv(context)));
+    return pumping.attach(std::move(live));
   }
 private:
   kj::Promise<void> run(Endpoint& live, DurableSocketFrameBudget& budget, PumpContext context) {
@@ -1331,7 +1332,7 @@ private:
           factory, route.headers, timer, background, id, owner, kj::mv(frame));
       if (!result.delivered) results.setEnd(End::REFUSED);
       co_return result.delivered && !terminal;
-    });
+    }, &live.terminalDecoded);
   }
   BindingFrameRoute route;
   std::shared_ptr<NativeExecutionByteBudget> memory;

@@ -1090,6 +1090,12 @@ void forwardNativeHttp(bool socketEvent, bool cancelUpload = false) {
     }
     kj::Promise<SocketAdmission> prepareSocket(ManagedWebSocketDelivery frame, IngressAttemptOpener& opener) override {
       KJ_REQUIRE(frame.id == "upgrade" && frame.owner.nodeEpoch == 2 && frame.owner.shardEpoch == 3);
+      if (frame.metadata.kind == ManagedWebSocketFrame::Kind::CLOSE) {
+        KJ_REQUIRE(frame.metadata.wasClean && frame.metadata.closeCode == 1000 && frame.position == 1);
+        ++closes;
+        co_await kj::mv(closeGate.promise);
+        co_return SocketAdmission{false, "DO_CODE_UPDATED"};
+      }
       KJ_REQUIRE(frame.metadata.kind == ManagedWebSocketFrame::Kind::BINARY && frame.metadata.bytes == 4);
       ++prepared;
       KJ_REQUIRE(socket.beginDelivery(frame.owner, frame.position));
@@ -1125,7 +1131,8 @@ void forwardNativeHttp(bool socketEvent, bool cancelUpload = false) {
         kj::AsyncInputStream&, Response&) override { KJ_FAIL_REQUIRE("unexpected root request"); }
     kj::Own<kj::PromiseFulfiller<void>> settled;
     ParkedWebSocket socket{{2, 3}, {"upgrade", 4}};
-    unsigned prepared = 0, completed = 0;
+    unsigned prepared = 0, completed = 0, closes = 0;
+    kj::PromiseFulfillerPair<void> closeGate = kj::newPromiseAndFulfiller<void>();
     bool delivered = false;
   private:
     std::function<ExecutionGrant()> produce;
@@ -1210,6 +1217,34 @@ void forwardNativeHttp(bool socketEvent, bool cancelUpload = false) {
       KJ_REQUIRE(kj::runCatchingExceptions([&] { running.wait(io.waitScope); }) != kj::none);
       KJ_REQUIRE(kj::runCatchingExceptions([&] { start().wait(io.waitScope); }) != kj::none);
       KJ_REQUIRE(owner.prepared == 0 && socket.handoffPosition({2, 3}, 4) == 1 && budget.usedBytes() == 0);
+    }
+    {
+      // Hold the actual admission reply after a clean close has crossed the
+      // mailbox. Retiring the HTTP leg must not cancel this final delivery.
+      auto slot = std::make_shared<ManagedSocketWriteSlot>();
+      auto live = std::make_shared<ManagedSocketWriteOwner::Endpoint>();
+      auto channel = kj::newWebSocketPipe();
+      live->socket = kj::mv(channel.ends[0]);
+      slot->activate();
+      rpc::ManagedSocketOutput::Client remote(newBindingSocketOwner(slot, live,
+          {kj::cp(gateway), mailbox, *headers}, memory, native, factory, timer, background));
+      ParkedWebSocket socket({2, 3}, {"upgrade", 4});
+      auto request = remote.pumpRequest();
+      request.setId("upgrade");
+      request.setNodeEpoch(2);
+      request.setShardEpoch(3);
+      request.setPolicy(kj::heap<ManagedSocketInputPolicy>(ParkedWebSocket::Owner{2, 3},
+          [&] { return &socket; }, [] { return uint64_t{31}; }, [](bool) {}));
+      auto running = request.send();
+      channel.ends[1]->close(1000, "end").wait(io.waitScope);
+      KJ_REQUIRE(!running.poll(io.waitScope) && owner.closes == 1 && live->terminalDecoded);
+      live->detach();
+      KJ_REQUIRE(!live->socket.get() && !live->writer);
+      live.reset();
+      KJ_REQUIRE(!running.poll(io.waitScope), "detach canceled a decoded close before admission settled");
+      owner.closeGate.fulfiller->fulfill();
+      KJ_REQUIRE(running.wait(io.waitScope).getEnd() == rpc::ManagedSocketOutput::End::REFUSED);
+      KJ_REQUIRE(owner.closes == 1 && mailbox->size() == 0 && budget.usedBytes() == 0);
     }
     auto client = kj::newWebSocketPipe();
     WebSocketWriter writer;

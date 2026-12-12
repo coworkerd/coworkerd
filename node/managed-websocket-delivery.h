@@ -106,12 +106,16 @@ public:
   struct Endpoint {
     kj::Own<kj::WebSocket> socket;
     std::optional<WebSocketWriter> writer{std::in_place};
-    kj::Canceler operations;
+    kj::Canceler operations, input;
+    bool terminalDecoded = false;
     std::unique_ptr<WebSocketReadSlot> pendingClient;
     kj::Own<kj::PromiseFulfiller<void>> released;
     bool started = false;
 
     void detach() {
+      // A decoded close has no further socket I/O. Its registry decision and
+      // upload must survive the end of the HTTP exchange that owned this leg.
+      if (!terminalDecoded) input.cancel(KJ_EXCEPTION(DISCONNECTED, "managed WebSocket detached"));
       operations.cancel(KJ_EXCEPTION(DISCONNECTED, "managed WebSocket detached"));
       pendingClient.reset();
       writer.reset();
@@ -266,7 +270,7 @@ public:
   // next iteration. The delivery callback settles before another read starts.
   kj::Promise<void> pump(ManagedWebSocketReader& reader, WebSocketWriter& writer,
       kj::Own<kj::WebSocket>& client, DurableSocketFrameBudget& budget, bool& broken,
-      std::function<ReadMode()> mode, Deliver deliver) {
+      std::function<ReadMode()> mode, Deliver deliver, bool* terminalDecoded = nullptr) {
     while (mode() != ReadMode::STOP) {
       const bool original = !reader.committed();
       kj::WebSocket::Message message;
@@ -291,13 +295,15 @@ public:
       }
       // A successful read can also race the commit before the pump resumes.
       if (original && reader.committed()) continue;
-      if (mode() != ReadMode::OPEN && !message.is<kj::WebSocket::Close>()) continue;
+      const bool terminal = message.is<kj::WebSocket::Close>();
+      if (mode() != ReadMode::OPEN && !terminal) continue;
+      if (terminal && terminalDecoded) *terminalDecoded = true;
       auto frame = co_await process(kj::mv(message), writer, *client, budget, disconnected,
           transportError, refusal, &reader);
       if (frame.action == Action::REFUSE) co_return;
       // After a canceled automatic reply the home still needs its disconnect.
       if (frame.action == Action::ANSWER) continue;
-      if (!(co_await deliver(kj::mv(frame), disconnected))) co_return;
+      if (!(co_await deliver(kj::mv(frame), disconnected)) || terminal) co_return;
     }
   }
 
@@ -311,6 +317,7 @@ public:
     auto position = decision.position;
     switch (decision.action) {
       case Action::ANSWER: {
+        KJ_REQUIRE(message.is<kj::String>(), "automatic responses require a text frame");
         message = kj::String();
         bool canceled = writer.hasClosed() || (reader && reader->aborted());
         kj::Maybe<kj::Exception> failure;
