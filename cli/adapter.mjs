@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
 import { constants, existsSync, readFileSync } from "node:fs";
-import { cp, mkdir, mkdtemp, open, link, rename, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { cp, copyFile, mkdir, mkdtemp, open, link, rename, readFile, readdir, readlink, rm, symlink, writeFile } from "node:fs/promises";
 import { basename, delimiter, dirname, join, matchesGlob, relative, resolve, sep } from "node:path";
 import { tmpdir } from "node:os";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -142,7 +142,7 @@ function redirect(projectDir) {
 // The Wrangler that builds the modules. Esbuild names every bundled file by its path relative to the project, including
 // the polyfills and templates Wrangler injects from its own installation, so that installation must sit at a fixed place
 // relative to the project: the project's own Wrangler when it has one (the node_modules lookup `npx wrangler` makes),
-// otherwise this adapter's pinned Wrangler, run on a copy of the project staged next to a copy of the adapter's dependencies.
+// otherwise this adapter's pinned Wrangler, run on a copy of the project staged next to the adapter's dependencies.
 function projectWrangler(projectDir) {
   for (let directory = projectDir; ; directory = dirname(directory)) {
     const manifest = join(directory, "node_modules", "wrangler", "package.json");
@@ -154,12 +154,45 @@ function projectWrangler(projectDir) {
     if (dirname(directory) === directory) return null;
   }
 }
+// Hard-link the adapter's read-only dependencies into the staged directory tree so esbuild sees them at the fixed
+// relative path without copying ~250 MiB of files on filesystems without reflinks (such as Linux ext4). A directory
+// symlink cannot be used here because esbuild resolves symlinks back to the adapter's install path. Falls back to
+// copying when hard links are unavailable across filesystems or refused by link policy.
+const LINK_TREE_FALLBACK = new Set(["EXDEV", "EOPNOTSUPP"]);
+const LINK_FILE_FALLBACK = new Set(["EPERM", "EACCES", "EMLINK"]);
+async function stageDependencies(source, target, copy) {
+  async function walk(from, to) {
+    await mkdir(to, { recursive: true });
+    for (const entry of await readdir(from, { withFileTypes: true })) {
+      const src = join(from, entry.name), dst = join(to, entry.name);
+      if (entry.isDirectory()) await walk(src, dst);
+      else if (entry.isSymbolicLink()) await symlink(await readlink(src), dst);
+      else if (entry.isFile()) {
+        try {
+          await link(src, dst);
+        } catch (error) {
+          if (LINK_FILE_FALLBACK.has(error.code)) await copyFile(src, dst, constants.COPYFILE_FICLONE);
+          else throw error;
+        }
+      } else {
+        await cp(src, dst, copy);
+      }
+    }
+  }
+  try {
+    await walk(source, target);
+  } catch (error) {
+    if (!LINK_TREE_FALLBACK.has(error.code)) throw error;
+    await rm(target, { recursive: true, force: true });
+    await cp(source, target, copy);
+  }
+}
 async function stage(projectDir, configPath, temporary) {
   if (relative(projectDir, configPath).split(sep)[0] === "..") throw new Error(`Configuration outside the project directory: ${configPath}`);
   const project = join(temporary, "stage", "project"), packages = join(temporary, "stage", "adapter", "node_modules");
   const copy = { recursive: true, verbatimSymlinks: true, mode: constants.COPYFILE_FICLONE };
   await cp(projectDir, project, { ...copy, filter: source => !leftOut(basename(source)) });
-  await cp(dependencies, packages, copy);
+  await stageDependencies(dependencies, packages, copy);
   const bin = typeof pinned.bin === "string" ? pinned.bin : pinned.bin.wrangler;
   return { project, builder: { source: "adapter", version: pinned.version, packageDirectory: join(packages, "wrangler"), cli: resolve(packages, "wrangler", bin) } };
 }
@@ -196,29 +229,55 @@ async function run(command, args, cwd, record) {
   // build's own: Wrangler takes WRANGLER_OUTPUT_FILE_PATH before WRANGLER_OUTPUT_FILE_DIRECTORY.
   const child = spawn(process.execPath, [command, ...args], { cwd, env: { ...process.env, PATH: path, WRANGLER_SEND_METRICS: "false",
     WRANGLER_HIDE_BANNER: "true", NO_COLOR: "1", WRANGLER_OUTPUT_FILE_PATH: record }, stdio: ["ignore", "pipe", "pipe"] });
-  let stdout = "", stderr = "", endedAfterRecord = false;
-  child.stdout.on("data", c => { stdout += c; }); child.stderr.on("data", c => { stderr += c; });
-  const closed = new Promise((done, reject) => { child.on("error", reject); child.on("close", done); });
-  const over = closed.then(() => true, () => true);
-  // A process that exits on its own, before or after its record, gives the build its exit code, as does one that
-  // records no result. One that has not exited RECORDED_RESULT_GRACE_MS after its record gets SIGTERM: Wrangler's
-  // launcher (bin/wrangler.js) passes it on to the Wrangler process, which runs its exit handlers (they remove its
-  // temporary directories) and exits, and the request it waited for ends with it; esbuild's service process exits when
-  // the Wrangler process has. A process that does not exit on SIGTERM is waited for. A process that has exited while a
-  // process it started still holds its output open gets no signal (kill() returns false once the child has exited),
-  // and the build has its exit code.
-  const bound = (async () => {
-    while (!(await Promise.race([over, sleep(250, false, { ref: false })]))) {
-      if (!(await recordedResult(record))) continue;
-      if (!(await Promise.race([over, sleep(RECORDED_RESULT_GRACE_MS, false, { ref: false })]))) {
-        endedAfterRecord = child.kill("SIGTERM");
+  // Forward termination signals to the spawned Wrangler process and briefly wait for it to exit so an interrupted
+  // deploy reaps Wrangler (and esbuild) instead of leaving orphans, while preserving this process's signal exit status.
+  let terminating = false, signalTimer;
+  const forwardSignal = signal => {
+    if (terminating) return;
+    terminating = true;
+    child.kill(signal);
+    const reraise = () => {
+      clearTimeout(signalTimer);
+      process.off("SIGTERM", forwardSignal);
+      process.off("SIGINT", forwardSignal);
+      process.kill(process.pid, signal);
+    };
+    if (child.exitCode !== null || child.signalCode !== null) { reraise(); return; }
+    signalTimer = setTimeout(reraise, 1_000);
+    signalTimer.unref();
+    child.once("exit", reraise);
+  };
+  process.on("SIGTERM", forwardSignal);
+  process.on("SIGINT", forwardSignal);
+  try {
+    let stdout = "", stderr = "", endedAfterRecord = false;
+    child.stdout.on("data", c => { stdout += c; }); child.stderr.on("data", c => { stderr += c; });
+    const closed = new Promise((done, reject) => { child.on("error", reject); child.on("close", done); });
+    const over = closed.then(() => true, () => true);
+    // A process that exits on its own, before or after its record, gives the build its exit code, as does one that
+    // records no result. One that has not exited RECORDED_RESULT_GRACE_MS after its record gets SIGTERM: Wrangler's
+    // launcher (bin/wrangler.js) passes it on to the Wrangler process, which runs its exit handlers (they remove its
+    // temporary directories) and exits, and the request it waited for ends with it; esbuild's service process exits when
+    // the Wrangler process has. A process that does not exit on SIGTERM is waited for. A process that has exited while a
+    // process it started still holds its output open gets no signal (kill() returns false once the child has exited),
+    // and the build has its exit code.
+    const bound = (async () => {
+      while (!(await Promise.race([over, sleep(250, false, { ref: false })]))) {
+        if (!(await recordedResult(record))) continue;
+        if (!(await Promise.race([over, sleep(RECORDED_RESULT_GRACE_MS, false, { ref: false })]))) {
+          endedAfterRecord = child.kill("SIGTERM");
+        }
+        return;
       }
-      return;
-    }
-  })();
-  const [exitCode] = await Promise.all([closed, bound]);
-  return { command: [process.execPath, command, ...args], cwd, startedAtUnixMs, elapsedMs: performance.now() - start, exitCode,
-    ...(endedAfterRecord && { endedAfterRecord }), stdout, stderr };
+    })();
+    const [exitCode] = await Promise.all([closed, bound]);
+    return { command: [process.execPath, command, ...args], cwd, startedAtUnixMs, elapsedMs: performance.now() - start, exitCode,
+      ...(endedAfterRecord && { endedAfterRecord }), stdout, stderr };
+  } finally {
+    clearTimeout(signalTimer);
+    process.off("SIGTERM", forwardSignal);
+    process.off("SIGINT", forwardSignal);
+  }
 }
 async function files(directory, prefix = "") {
   const result = [];
