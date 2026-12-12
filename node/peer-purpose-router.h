@@ -27,6 +27,11 @@ inline constexpr const char* PEER_PURPOSE_CONTROL = "control";
 // previous owner's log (docs/durable-log-loop.md, section 3.5).
 inline constexpr const char* PEER_PURPOSE_DURABLE_LOG = "durable-log";
 
+// A purpose whose sessions only its owner serves: while none has registered, a CONNECT for it is answered 503. The
+// log's calls are served only on its loop, and its sessions to a peer are used for as long as they stay connected, so
+// one that the node's other peer services made would refuse its streams for as long. Refused, the owner dials again.
+inline bool peerPurposeNeedsOwner(std::string_view purpose) { return purpose == PEER_PURPOSE_DURABLE_LOG; }
+
 // The value of a header, by its name in any case; empty when it is not there.
 inline std::string peerHeader(const kj::HttpHeaders& headers, std::string_view name) {
   std::string found;
@@ -165,8 +170,9 @@ private:
 
 // The peer listener of a node whose control loop accepts the peers' connections itself (no forwarding loop does): a
 // Cap'n Proto CONNECT whose purpose has an owner (PeerPurposeRouter) goes to that owner's loop before it is answered,
-// the way the forwarding loops hand it on (forwarding-loop.c++, servePeerConnection). Everything else `serve` answers
-// here. Made, used and destroyed on the loop of `server`.
+// the way the forwarding loops hand it on (forwarding-loop.c++, servePeerConnection); one whose purpose needs an owner
+// that has not registered is answered 503 (peerPurposeNeedsOwner). Everything else `serve` answers here. Made, used and
+// destroyed on the loop of `server`.
 class RoutedPeerListener final: private kj::TaskSet::ErrorHandler {
 public:
   struct Routing {
@@ -195,7 +201,11 @@ public:
     kj::Maybe<kj::HttpServer::SuspendedRequest> suspended;
     auto factory = [&](kj::HttpServer::SuspendableRequest& request) -> kj::Maybe<kj::Own<kj::HttpService>> {
       if (request.method.is<kj::HttpConnectMethod>() && request.url == "coworkerd-peer") {
-        auto owner = routing.router->ownerFor(peerHeader(request.headers, PEER_PURPOSE_HEADER));
+        const auto purpose = peerHeader(request.headers, PEER_PURPOSE_HEADER);
+        auto owner = routing.router->ownerFor(purpose);
+        if (!owner && peerPurposeNeedsOwner(purpose)) {
+          return kj::heap<RejectPeerConnect>(*routing.headerTable, 503, "Service Unavailable");
+        }
         KJ_IF_SOME(raw, stream->getFd()) {
           if (owner) {
             if (routing.budget && !(slot = routing.budget->tryAcquirePending())) {

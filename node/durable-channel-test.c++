@@ -2612,8 +2612,9 @@ struct DurableLogChannelTest {
           b.sockets->snapshot().owned(InvocationSocket::PEER_INBOUND));
     };
 
-    // Until the log has started, a CONNECT for it is not handed to it. Then the control loop judges it.
-    KJ_REQUIRE(connect(a.auth).status == 404);
+    // Until the log has started, the listener answers a CONNECT for it 503 and hands it to nothing (the service behind
+    // it answers 404 here). Then the control loop judges it.
+    KJ_REQUIRE(connect(a.auth).status == 503 && inbound() == Counts(0, 0, 0));
     a.port->start(7, a.router).wait(ws);
     b.port->start(9, b.router).wait(ws);
     KJ_REQUIRE(connect(stranger).status == 401);
@@ -2809,6 +2810,27 @@ struct DurableLogChannelTest {
     KJ_REQUIRE(onSide(*a.port, [](LogSide& side) { return side.peers->states.at("b").connection == kj::none; }),
         "the owner keeps a session that has ended");
     waitUntil(io, [&] { return inbound() == Counts(0, 0, 0); }, "a peer that has gone holds its sessions");
+
+    // From then on the listener answers a CONNECT for the log 503 again, and each stream of the owner dials anew.
+    KJ_REQUIRE(connect(a.auth).status == 503 && inbound() == Counts(0, 0, 0));
+    const auto attempts = [&]() {
+      return onSide(*a.port, [](LogSide& side) { return side.peers->states.at("b").connectAttempts; });
+    };
+    for (int i = 0; i < 2; ++i) {
+      const auto before = attempts();
+      std::string refusal;
+      sending([&](LogSide& side) -> kj::Promise<void> {
+        try {
+          co_await side.log.hooks.openStream("b", 2, 17);
+        } catch (const kj::Exception& error) {
+          refusal = error.getDescription().cStr();
+        }
+      });
+      KJ_REQUIRE(refusal.find("statusCode = 503") != std::string::npos && attempts() == before + 1,
+          "the owner's stream is not refused by the listener, or is refused without a dial", refusal.c_str(), before,
+          attempts());
+    }
+    KJ_REQUIRE(inbound() == Counts(0, 0, 0));
   }
 
   // While the log stands still, no more of the node's pending handshakes wait for it than its inbox holds: the others
