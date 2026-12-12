@@ -19,6 +19,7 @@ export async function membershipGeneration(cluster) {
   await store('seed');
   const seedAt = performance.now();
   await cluster.compose(['start', restarting]);
+  await cluster.refreshUrl(restarting);
   await eventually('starting node names the incompatible legacy member', async () => {
     const log = await cluster.compose(['logs', '--no-color', restarting]);
     assert.match(log, /"event":"inter-node-generation-mismatch".*"member":"legacy-generation".*"memberGeneration":0.*"phase":"registration"/);
