@@ -27,6 +27,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <future>
+#include <limits>
 #include <netinet/tcp.h>
 #include <pthread.h>
 #include <sys/socket.h>
@@ -1908,8 +1909,17 @@ class LoopPeerObjectDispatcher final: public v1::rpc::EventDispatcher::Server {
 public:
   LoopPeerObjectDispatcher(std::shared_ptr<PeerObjectDispatchGate> gate,
       kj::Promise<std::shared_ptr<PeerObjectPreparation>> preparation,
-      std::shared_ptr<AcceptingIngressAttempt> attempt, capnp::HttpOverCapnpFactory& factory)
-      : gate(std::move(gate)), preparation(kj::mv(preparation)), attempt(std::move(attempt)), factory(factory) {}
+      std::shared_ptr<AcceptingIngressAttempt> attempt, capnp::HttpOverCapnpFactory& factory,
+      kj::Timer& timer, double deadline, std::shared_ptr<RequestLease> caller)
+      : gate(std::move(gate)), preparation(kj::mv(preparation)), attempt(std::move(attempt)), factory(factory),
+        deadline(deadline), caller(std::move(caller)) {
+    const auto latest = kj::origin<kj::TimePoint>() + std::numeric_limits<int64_t>::max() * kj::NANOSECONDS;
+    const auto maxDelayMs = (latest - timer.now()) / kj::MILLISECONDS;
+    const auto remaining = std::clamp(deadline - monotonicTimeMs(), 0.0, double(maxDelayMs));
+    auto wait = timer.afterDelay(static_cast<int64_t>(std::ceil(remaining)) * kj::MILLISECONDS);
+    if (this->caller) wait = wait.exclusiveJoin(this->caller->whenClosed());
+    expiry = wait.then([this] { expire(); }).eagerlyEvaluate(nullptr);
+  }
 
   kj::Promise<void> getHttpService(GetHttpServiceContext context) override {
     auto opened = start().getHttpServiceRequest().send();
@@ -1926,8 +1936,29 @@ public:
   }
 
 private:
+  static kj::Exception expiryError() {
+    return tagRpcError(KJ_EXCEPTION(FAILED,
+        "jsg.Error: LEASE_EXPIRED: the peer object dispatcher expired before use"), "LEASE_EXPIRED");
+  }
+
+  void expire() {
+    expired = true;
+    gate->dispatch.fulfiller->reject(expiryError());
+    gate.reset();
+    preparation = kj::NEVER_DONE;
+    attempt.reset();
+    caller.reset();
+  }
+
   v1::rpc::EventDispatcher::Client start() {
+    if (gate && (deadline <= monotonicTimeMs() || (caller && caller->remainingMs() == 0))) {
+      expiry = kj::READY_NOW;
+      expire();
+    }
+    if (expired) return v1::rpc::EventDispatcher::Client(expiryError());
     KJ_REQUIRE(gate != nullptr && gate->dispatch.fulfiller->isWaiting(), "peer object dispatcher already used");
+    expiry = kj::READY_NOW;
+    caller.reset();
     auto once = std::exchange(gate, {});
     once->dispatch.fulfiller->fulfill();
     return v1::rpc::EventDispatcher::Client(kj::mv(preparation).then(
@@ -1942,6 +1973,11 @@ private:
   kj::Promise<std::shared_ptr<PeerObjectPreparation>> preparation;
   std::shared_ptr<AcceptingIngressAttempt> attempt;
   capnp::HttpOverCapnpFactory& factory;
+  const double deadline;
+  std::shared_ptr<RequestLease> caller;
+  bool expired = false;
+  // Cancel the idle wait before destroying the gate or anything it releases.
+  kj::Promise<void> expiry = kj::READY_NOW;
 };
 
 kj::Promise<void> LoopPeerBootstrap::openObjectInvocation(OpenObjectInvocationContext context) {
@@ -1958,6 +1994,10 @@ kj::Promise<void> LoopPeerBootstrap::openObjectInvocation(OpenObjectInvocationCo
   }
 
   const auto receivedAt = monotonicTimeMs();
+  const auto remainingMs = remote.getRemainingMs();
+  const auto deadline = receivedAt + remainingMs;
+  KJ_REQUIRE(std::isfinite(remainingMs) && remainingMs >= 0 && std::isfinite(deadline),
+      "remote lease remainingMs is invalid");
   const auto words = remote.totalSize().wordCount;
   KJ_REQUIRE(words <= 8192, "peer object metadata exceeds limit");
   auto credit = std::make_unique<NativeExecutionByteCredit>(memory, NativeExecutionBytes::INGRESS,
@@ -1988,10 +2028,11 @@ kj::Promise<void> LoopPeerBootstrap::openObjectInvocation(OpenObjectInvocationCo
   request.setCallerAbandoned(callerState.abandoned);
   request.setCallerDeadlineNanos(callerState.deadlineNanos);
   request.setInvocation(remote);
+  std::shared_ptr<RequestLease> caller;
   if (remote.hasCallerLease()) {
-    auto lease = watchCallerLease(timer, remote.getCallerLease(), callerState);
-    request.getInvocation().setCallerLease(kj::heap<CallerLeaseServer>(lease));
-    attempt->followPeerCaller(std::move(lease));
+    caller = watchCallerLease(timer, remote.getCallerLease(), callerState);
+    request.getInvocation().setCallerLease(kj::heap<CallerLeaseServer>(caller));
+    attempt->followPeerCaller(caller);
   }
   request.setTransport(kj::heap<AcceptingIngressTransport>(attempt, gate));
   context.releaseParams();
@@ -2015,7 +2056,7 @@ kj::Promise<void> LoopPeerBootstrap::openObjectInvocation(OpenObjectInvocationCo
     co_return;
   }
   result.setAccepted(kj::heap<LoopPeerObjectDispatcher>(
-      std::move(gate), preparation.addBranch(), std::move(attempt), factory));
+      std::move(gate), preparation.addBranch(), std::move(attempt), factory, timer, deadline, std::move(caller)));
 }
 
 class LoopBindingBootstrap;
