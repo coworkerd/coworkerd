@@ -584,15 +584,17 @@ function defaultSuites() {
       options: {
         singleNode: true,
         configureNode: () => ({ ...configureLocalHttpRelay(), drainTimeoutMs: 15000 }),
-        ...(forwarding && { nodeEnvironment: () => affinityEnvironment(1) }),
+        nodeEnvironment: () => affinityEnvironment(forwarding ? 1 : 0),
       },
     })),
     { selected: [['ingress-placement-hop-limit', ingressPlacementHopLimit]], options: {
       fourNodes: true,
       budgetLifetime: placementHoldBudget,
       nodeComposeResources: (_node, environment) => {
-        const limit = placementHopDescriptorLimit(Number(environment.COWORKERD_FORWARDING_LOOPS_FOR_TEST ?? 0));
-        return { ulimits: { nofile: { soft: limit, hard: limit } } };
+        // A one-CPU quota gives the product default a predictable fixed cost.
+        const override = environment.COWORKERD_FORWARDING_LOOPS_FOR_TEST;
+        const limit = placementHopDescriptorLimit(Number(override ?? 1));
+        return { ...(override === undefined && { cpus: 1 }), ulimits: { nofile: { soft: limit, hard: limit } } };
       },
       nodeEnvironment: () => ({
         COWORKERD_NODE_CPU_PERMILLE_FOR_TEST: '0',
@@ -624,9 +626,10 @@ function defaultSuites() {
         singleNode: true,
         ...(resource === 'memory' && { platformFixture: () => [], daemonSampleFixture: true }),
         nodeComposeResources: (_node, environment) => {
-          const loops = Number(environment.COWORKERD_FORWARDING_LOOPS_FOR_TEST ?? 0);
+          const override = environment.COWORKERD_FORWARDING_LOOPS_FOR_TEST;
+          const loops = Number(override ?? 1);
           const limit = (resource === 'memory' ? 775 : 771) + forwardingFixedDescriptors(loops);
-          return { ulimits: { nofile: { soft: limit, hard: limit } } };
+          return { ...(override === undefined && { cpus: 1 }), ulimits: { nofile: { soft: limit, hard: limit } } };
         },
         // Allow a spare ordinary invocation and three places for the memory case, without idle preconnects.
         configureNode: () => ({

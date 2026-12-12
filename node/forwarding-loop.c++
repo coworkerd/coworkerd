@@ -148,18 +148,20 @@ kj::OwnFd bindListenerSocket(const ListenerAddress& address, bool reusePort, boo
   return socket;
 }
 
-uint16_t selectEphemeralPort(const ListenerAddress& first, std::map<uint16_t, kj::OwnFd>& reservations) {
-  // A temporary socket without SO_REUSEPORT asks the kernel to choose a port.
-  // Keep it bound until the reservation succeeds, then bind the real listeners.
-  std::vector<kj::OwnFd> probes;
+std::pair<kj::OwnFd, uint16_t> bindEphemeralListener(const ListenerAddress& first,
+    std::map<uint16_t, kj::OwnFd>& reservations, bool forwarding) {
+  // Keep each rejected socket bound so the kernel picks a different port on
+  // the next attempt. The successful socket stays bound and becomes the first
+  // listener once the port reservation is held.
+  std::vector<kj::OwnFd> rejected;
   for (unsigned attempt = 0; attempt < 8; ++attempt) {
-    auto probe = bindListenerSocket(first, false);
+    auto socket = bindListenerSocket(first, forwarding, !forwarding);
     auto bound = first;
-    KJ_SYSCALL(getsockname(probe, reinterpret_cast<sockaddr*>(&bound.address), &bound.length));
+    KJ_SYSCALL(getsockname(socket, reinterpret_cast<sockaddr*>(&bound.address), &bound.length));
     const auto port = bound.port();
     KJ_REQUIRE(port != 0, "the kernel did not assign a TCP listen port");
-    if (tryHoldPort(reservations, port)) return port;
-    probes.push_back(kj::mv(probe));
+    if (tryHoldPort(reservations, port)) return {kj::mv(socket), port};
+    rejected.push_back(kj::mv(socket));
   }
   KJ_FAIL_REQUIRE("could not reserve a kernel-assigned TCP listen port");
 }
@@ -175,10 +177,13 @@ BoundListeners listenSockets(kj::ArrayPtr<const kj::NetworkAddress::UnixListenAd
   const ListenerAddress first(resolved[0]);
   BoundListeners listeners;
   listeners.sockets.resize(count);
+  kj::OwnFd initial;
   if (first.isTcp()) {
     listeners.port = first.port();
     if (listeners.port == 0) {
-      listeners.port = selectEphemeralPort(first, reservations);
+      auto [socket, port] = bindEphemeralListener(first, reservations, forwarding);
+      initial = kj::mv(socket);
+      listeners.port = port;
     } else {
       holdPort(reservations, listeners.port);
     }
@@ -186,7 +191,7 @@ BoundListeners listenSockets(kj::ArrayPtr<const kj::NetworkAddress::UnixListenAd
   for (const auto& endpoint : resolved) {
     ListenerAddress address(endpoint);
     address.setPort(listeners.port);
-    auto initial = bindListenerSocket(address, forwarding && address.isTcp(), !forwarding);
+    if (initial.get() < 0) initial = bindListenerSocket(address, forwarding && address.isTcp(), !forwarding);
     KJ_SYSCALL(::listen(initial, SOMAXCONN));
     listeners.sockets.front().push_back(kj::mv(initial));
     for (unsigned i = 1; i < count; ++i) {
