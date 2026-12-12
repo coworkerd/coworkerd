@@ -322,11 +322,11 @@ void relayFragmentBudget(kj::AsyncIoContext& io) {
   const kj::byte last[] = {0x80, 0x84, 0x55, 0x66, 0x77, 0x88,
       'e' ^ 0x55, 'f' ^ 0x66, 'g' ^ 0x77, 'h' ^ 0x88};
   const auto ingress = static_cast<size_t>(NativeExecutionBytes::INGRESS);
-  wire.ends[0]->write(first, sizeof(first)).wait(wait);
+  wire.ends[0]->write(kj::arrayPtr(first, sizeof(first))).wait(wait);
   KJ_REQUIRE(!running.poll(wait) && worker.started.empty());
   const auto fragment = budget->snapshot()[ingress];
   KJ_REQUIRE(fragment > 0, "a pending fragment must already be charged");
-  wire.ends[0]->write(last, sizeof(last)).wait(wait);
+  wire.ends[0]->write(kj::arrayPtr(last, sizeof(last))).wait(wait);
   KJ_REQUIRE(!running.poll(wait) && worker.started.size() == 1 && worker.started[0] == "binary");
   const auto message = budget->snapshot()[ingress];
   KJ_REQUIRE(message > fragment && budget->peak()[ingress] >= fragment + message,
