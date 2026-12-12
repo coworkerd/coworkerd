@@ -709,6 +709,7 @@ public:
   }
   void noteRefusal(const std::string& tenant) { ++refusedByTenant[tenant]; }
   coworkerd::DurableSocketFrameBudget& frameBudget() { return frames; }
+  const auto& nativeFrameBudget() const { return frameMemory; }
   void accountManagedReceive(kj::WebSocket& socket) {
     // A legacy endpoint may decline this hook. Its home delivery still
     // reserves against the configured frame budget before dispatch.
@@ -5022,6 +5023,7 @@ public:
     std::function<std::string()> limitCode;  // the code a limit ended the request with, "" when none did
     std::function<void(bool)> ended;         // true when the client transport was lost without a close frame
     bool propagateAbruptClose = false;
+    bool budgetClientReceive = false;
   };
   WebSocketRelay(WebSocketRegistry& registry, kj::Timer& timer, WebSocketRegistry::Role role, Identity identity,
       kj::Own<kj::WebSocket> outerSocket, kj::Own<kj::WebSocket> innerSocket, Hooks hooks, bool tracked = true)
@@ -5345,6 +5347,7 @@ public:
     } else if (!closing && (peerSpliced || (!handoffRead && !peerHandoffRead))) {
       coworkerd::OrdinaryWebSocketTransport::Hooks transportHooks{
         .message = hooks.message, .limitCode = hooks.limitCode, .propagateAbruptClose = hooks.propagateAbruptClose,
+        .receiveBudget = hooks.budgetClientReceive ? registry.nativeFrameBudget() : nullptr,
       };
       ordinaryTransport = std::make_unique<coworkerd::OrdinaryWebSocketTransport>(timer, *outer, *inner,
           role == WebSocketRegistry::Role::EXECUTION, identity.forwarded,
@@ -11162,7 +11165,7 @@ private:
       auto pipe = kj::newWebSocketPipe();
       relay = kj::heap<WebSocketRelay>(server.webSockets(), server.clock(), WebSocketRegistry::Role::INGRESS, std::move(identity),
           kj::mv(socket), kj::mv(pipe.ends[1]), WebSocketRelay::Hooks{
-            .propagateAbruptClose = true});
+            .propagateAbruptClose = true, .budgetClientReceive = true});
       relayTask = relay->run().then([this]() { complete(); }, [this](kj::Exception&&) { complete(); }).eagerlyEvaluate(nullptr);
       return kj::mv(pipe.ends[0]);
     }
