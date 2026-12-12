@@ -166,7 +166,7 @@ export async function forwardedWebSocket(cluster) {
     await checkRelays(1);
     // Forwarding loops publish per-peer totals. With loops disabled the
     // control loop owns the session and publishes a boolean instead.
-    const threaded = process.env.COWORKERD_CLUSTER_DEFAULT_FORWARDING_LOOPS !== '0';
+    const threaded = (await cluster.forwardingLoopCount(ingress)) > 0;
     const peerState = async () => {
       const state = await cluster.state(ingress);
       return (threaded ? state.forwardingPeerConnections : state.peerConnections)[execution];
