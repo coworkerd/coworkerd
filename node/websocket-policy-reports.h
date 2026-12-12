@@ -58,6 +58,12 @@ public:
     return true;
   }
 
+  // Worker settlement can follow the retirement of the ordinary transport.
+  // Neither a successful 101 nor a close on its own proves settlement.
+  enum class WorkerEnd : uint8_t { PENDING, COMPLETED, DISCONNECTED, FAILED };
+  void workerEnded(WorkerEnd result) { worker.store(result, std::memory_order_release); }
+  WorkerEnd workerEnd() const { return worker.load(std::memory_order_acquire); }
+
   Progress acceptingSnapshot() const { return progress; }
   uint64_t publishedThrough() const { return published.load(std::memory_order_acquire); }
 
@@ -71,6 +77,7 @@ private:
   explicit WebSocketPolicyReports(std::unique_ptr<NativeExecutionByteCredit> credit): credit(std::move(credit)) {}
   std::unique_ptr<NativeExecutionByteCredit> credit;
   Progress progress;
+  std::atomic<WorkerEnd> worker{WorkerEnd::PENDING};
   std::atomic<uint64_t> published{0};
   enum class TerminalState : uint8_t { OPEN, READY, TAKEN };
   std::atomic<TerminalState> terminalState{TerminalState::OPEN};

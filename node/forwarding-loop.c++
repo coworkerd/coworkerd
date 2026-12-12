@@ -2505,7 +2505,14 @@ public:
     co_await kj::mv(KJ_ASSERT_NONNULL(released));
   }
 
-  void settled(bool failed) {
+  void settled(const kj::Exception* error) {
+    const bool failed = error != nullptr;
+    if (adopted) {
+      using End = Reports::WorkerEnd;
+      reports->workerEnded(!error ? End::COMPLETED :
+          error->getType() == kj::Exception::Type::DISCONNECTED ? End::DISCONNECTED : End::FAILED);
+      notify();
+    }
     workerSettled = true;
     workerFailed = failed;
     if (transport) transport->innerSettled(failed);
@@ -2530,13 +2537,15 @@ private:
     try {
       auto snapshot = reports->acceptingSnapshot();
       for (;;) {
+        const auto workerEnd = reports->workerEnd();
         auto request = control.webSocketProgressRequest();
         request.setThrough(snapshot.latest.sequence);
         request.setObservedAtNanos((snapshot.latest.observedAt - kj::origin<kj::TimePoint>()) / kj::NANOSECONDS);
         request.setClosed(snapshot.closed);
         co_await request.send();
         const auto latest = reports->acceptingSnapshot();
-        if (latest.latest.sequence == snapshot.latest.sequence && latest.closed == snapshot.closed) co_return;
+        if (latest.latest.sequence == snapshot.latest.sequence && latest.closed == snapshot.closed &&
+            reports->workerEnd() == workerEnd) co_return;
         snapshot = latest;
       }
     } catch (const kj::Exception&) {
@@ -2599,7 +2608,7 @@ HttpRelayHooks acceptingIngressHooks(IngressExecutionHttp& policy, const OpenEve
         kj::Own<kj::WebSocket> worker) {
       return socket->run(response, kj::mv(headers), kj::mv(worker), completed);
     };
-    hooks.webSocketSettled = [socket](bool failed) { socket->settled(failed); };
+    hooks.webSocketSettled = [socket](const kj::Exception* error) { socket->settled(error); };
   }
   return hooks;
 }

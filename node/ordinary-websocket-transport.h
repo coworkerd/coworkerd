@@ -4,9 +4,29 @@
 #include "websocket-policy-reports.h"
 #include "websocket-handoff-progress.h"
 #include <functional>
+#include <filesystem>
+#include <fstream>
+#include <cstdlib>
 #include <kj/timer.h>
 
 namespace coworkerd {
+
+inline kj::Promise<void> holdHandoffWriteForTest(kj::Timer& timer, bool towardWorker) {
+  namespace fs = std::filesystem;
+  const auto* test = std::getenv("COWORKERD_DO_TEST_LIFECYCLE_DIR");
+  if (!test) co_return;
+  const auto gate = fs::path(test) / "hold-socket-handoff-write";
+  std::error_code error;
+  if (!fs::exists(gate, error) || (towardWorker &&
+      fs::exists(fs::path(test) / "hold-socket-handoff-client-write", error))) co_return;
+  // Publish the blocked write and release the proof in one loop turn.
+  if (fs::exists(fs::path(test) / "signal-socket-handoff-write", error)) {
+    std::ofstream(fs::path(test) / "socket-handoff-write-held").put('1');
+    fs::remove(fs::path(test) / "hold-socket-handoff-ack", error);
+  }
+  while (fs::exists(gate, error)) co_await timer.afterDelay(20 * kj::MILLISECONDS);
+}
+
 
 // One event loop owns the sockets and this session. The caller keeps both
 // sockets alive until the session and its run promise are destroyed. Frame pumps, ordered writers and
@@ -251,7 +271,12 @@ private:
       KJ_DEFER(handoffProgress.finishedWrite());
       if (towardWorker && hooks.message) hooks.message({progress.toWorker, timer.now()});
       bool sent = true;
-      try { co_await to.send(destination, kj::mv(message)); }
+      try {
+        if (handoff && std::getenv("COWORKERD_DO_TEST_LIFECYCLE_DIR")) {
+          co_await holdHandoffWriteForTest(timer, towardWorker);
+        }
+        co_await to.send(destination, kj::mv(message));
+      }
       catch (const kj::Exception&) { sent = false; }
       if (!sent) { co_await sideFailed(towardWorker); co_return; }
     }

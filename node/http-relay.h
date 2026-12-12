@@ -15,7 +15,7 @@ struct HttpRelayHooks {
   std::function<uint64_t()> complete;
   std::function<void(const kj::Exception&, uint64_t)> lateFailure;
   std::function<kj::Promise<void>(kj::HttpHeaders, kj::Own<kj::WebSocket>)> webSocket;
-  std::function<void(bool)> webSocketSettled;
+  std::function<void(const kj::Exception*)> webSocketSettled;
 };
 
 class HttpRelayExchange final: public capnp::HttpOverCapnpFactory::WebSocketReceiver {
@@ -106,7 +106,10 @@ private:
   void settled(kj::Maybe<kj::Exception> failure) {
     isSettled = true;
     if (socketTaken) {
-      if (hooks.webSocketSettled) hooks.webSocketSettled(failure != kj::none);
+      if (hooks.webSocketSettled) {
+        KJ_IF_SOME(error, failure) { hooks.webSocketSettled(&error); }
+        else { hooks.webSocketSettled(nullptr); }
+      }
       return;
     }
     KJ_IF_SOME(error, failure) {
