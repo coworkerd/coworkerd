@@ -191,7 +191,7 @@ function defaultSuites() {
       nodeComposeResources: { mem_limit: '4g', memswap_limit: '4g' },
       configureNode: () => ({ processPool: { count: 1 }, durableObjects: { processes: 1, peers: 0 } }),
     } },
-    { selected: [['native-session-working-set', nativeSessionWorkingSet]], options: {
+    { selected: [['native-session-working-set', nativeSessionWorkingSet]], weight: 4, options: {
       singleNode: true,
       configureNode: () => ({ ingressPlacement: false, processPool: { count: 1 }, durableObjects: { processes: 0 } }),
       nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: '0', COWORKERD_NATIVE_SHARED_TRACE_FOR_TEST: '1' }),
@@ -374,7 +374,7 @@ function defaultSuites() {
       ['outbound-worker', outboundWorker],
       ['outbound-worker-lifetime', outboundWorkerLifetime],
       ['outbound-worker-held-socket', outboundWorkerHeldSocket],
-    ], options: outboundWorkerOptions},
+    ], weight: 4, options: outboundWorkerOptions},
     {selected: [['outbound-worker-actor', outboundWorkerActor]], options: {
       singleNode: true, configureNode: () => ({processPool: {count: 1},
         egress: {defaultPolicy: 'deny', timeoutMs: 5000, concurrency: 8}}),
@@ -685,9 +685,9 @@ async function main(args) {
     const index = Number(match[1]);
     const count = Number(match[2]);
     if (index > count || count > suites.length) return invalid();
-    // Assign whole projects in registration order. In CI run 49011144199 a project
-    // averaged 55 s including setup and cleanup. The regular and shared lease cases
-    // take about 300 s and 465 s respectively with one setup each.
+    // Assign whole projects in registration order. One unit is about 55 s including
+    // setup and cleanup. In CI run 49030587079 the regular, working set, outbound
+    // and lease projects took about 300, 230, 200 and 460 s respectively.
     const loads = Array(count).fill(0);
     suites = suites.filter(({ weight = 1 }) => {
       const shardIndex = loads.indexOf(Math.min(...loads));
