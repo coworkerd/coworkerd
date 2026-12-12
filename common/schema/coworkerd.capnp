@@ -1394,6 +1394,10 @@ interface IngressExecutionControl {
     # A read-only probe. Registry acknowledgment and owner transfer are separate;
     # the transport is free to advance after returning this observation.
     handoffWatermark @1 () -> (ready :Bool, toWorker :UInt64, toClient :UInt64);
+    # Both writes have drained and the owner preserves unfinished reads. A
+    # later registry decision must name this exact offer and watermark.
+    prepareHandoff @2 (offer :UInt64) -> (ready :Bool, toWorker :UInt64, toClient :UInt64) $Cxx.allowCancellation;
+    cancelHandoff @3 (offer :UInt64) -> ();
   }
   enum RpcEvent {
     started @0;

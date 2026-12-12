@@ -1837,6 +1837,28 @@ class AcceptingIngressWebSocket final: public std::enable_shared_from_this<Accep
       }
       return kj::READY_NOW;
     }
+    kj::Promise<void> prepareHandoff(PrepareHandoffContext context) override {
+      auto socket = owner.lock();
+      if (!socket || !socket->transport) co_return;
+      const auto offer = context.getParams().getOffer();
+      auto pending = socket->transport->prepareHandoff(offer);
+      if (!pending) co_return;
+      bool prepared = false;
+      KJ_DEFER(if (!prepared && socket->transport) socket->transport->cancelHandoff(offer));
+      if (auto position = co_await kj::mv(*pending)) {
+        auto result = context.getResults();
+        result.setReady(true);
+        result.setToWorker(position->toWorker);
+        result.setToClient(position->toClient);
+        prepared = true;
+      }
+    }
+    kj::Promise<void> cancelHandoff(CancelHandoffContext context) override {
+      if (auto socket = owner.lock(); socket && socket->transport) {
+        socket->transport->cancelHandoff(context.getParams().getOffer());
+      }
+      return kj::READY_NOW;
+    }
   private:
     std::weak_ptr<AcceptingIngressWebSocket> owner;
   };
@@ -1853,8 +1875,12 @@ public:
     publicHeaders.clear();
     auto open = control.openWebSocketRequest();
     open.setOwner(kj::heap<Commands>(weak_from_this()));
+    bool preserveHandoffReads = false;
     headers.forEach([&](kj::StringPtr name, kj::StringPtr value) {
-      if (strcasecmp(name.cStr(), "x-coworkerd-managed-socket") == 0) return;
+      if (strcasecmp(name.cStr(), MANAGED_WEBSOCKET_HEADER) == 0) {
+        preserveHandoffReads = std::string_view(value.begin(), value.size()).starts_with(WEBSOCKET_HANDOFF_PREFIX);
+        return;
+      }
       if (strcasecmp(name.cStr(), "sec-websocket-protocol") == 0) open.setProtocol(value);
       publicHeaders.addPtrPtr(name, value);
     });
@@ -1873,7 +1899,8 @@ public:
             const auto reply = co_await control.webSocketLimitRequest().send();
             co_return reply.getCode().cStr();
           },
-          .propagateAbruptClose = true, .receiveBudget = memory, .budgetWorkerReceive = true});
+          .propagateAbruptClose = true, .receiveBudget = memory, .budgetWorkerReceive = true,
+          .preserveHandoffReads = preserveHandoffReads});
     if (workerSettled) transport->innerSettled(workerFailed);
     if (closeCause) transport->goAway(*closeCause);
     co_await transport->run();

@@ -2,10 +2,16 @@
 
 #include <kj/async.h>
 #include <kj/debug.h>
+#include <kj/time.h>
 #include <cstdint>
 #include <optional>
+#include <string_view>
 
 namespace coworkerd {
+
+inline constexpr auto WEBSOCKET_HANDOFF_OFFER_LIFETIME = 2 * kj::SECONDS;
+inline constexpr const char* MANAGED_WEBSOCKET_HEADER = "x-coworkerd-managed-socket";
+inline constexpr std::string_view WEBSOCKET_HANDOFF_PREFIX = "handoff:";
 
 struct WebSocketHandoffWatermark {
   uint64_t toWorker = 0, toClient = 0;
@@ -29,6 +35,7 @@ public:
     notify();
   }
   bool writePending() const { return writes != 0; }
+  bool isFenced() const { return fenced; }
   std::optional<WebSocketHandoffWatermark> atBoundary(WebSocketHandoffWatermark watermark) const {
     if (fenced || writePending()) return {};
     return watermark;

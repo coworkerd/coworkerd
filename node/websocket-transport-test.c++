@@ -285,6 +285,95 @@ void relayHandoffTerminal(kj::WaitScope& wait) {
   }
 }
 
+void relayHandoffPause(kj::WaitScope& wait) {
+  {
+    kj::TimerImpl timer(kj::origin<kj::TimePoint>());
+    auto client = kj::newWebSocketPipe(), worker = kj::newWebSocketPipe();
+    OrdinaryWebSocketTransport relay(timer, *client.ends[1], *worker.ends[0], true, false,
+        {.preserveHandoffReads = true});
+    auto running = relay.run();
+    KJ_REQUIRE(!running.poll(wait));
+    client.ends[0]->send("before pause"_kj).wait(wait);
+    auto paused = relay.prepareHandoff(1);
+    KJ_REQUIRE(paused.has_value() && !paused->poll(wait), "the prior write must drain before the offer is ready");
+    KJ_REQUIRE(!relay.prepareHandoff(1).has_value() && !relay.prepareHandoff(2).has_value());
+    KJ_REQUIRE(worker.ends[1]->receive().wait(wait).get<kj::String>() == "before pause");
+    const WebSocketHandoffWatermark first{1, 0};
+    KJ_REQUIRE(paused->wait(wait) == first);
+
+    auto waitingWrite = client.ends[0]->send("client after pause"_kj);
+    auto heldWorkerRead = worker.ends[1]->receive();
+    worker.ends[1]->send("worker after pause"_kj).wait(wait);
+    auto heldClientRead = client.ends[0]->receive();
+    KJ_REQUIRE(!heldWorkerRead.poll(wait) && !heldClientRead.poll(wait));
+    KJ_REQUIRE(!relay.cancelHandoff(2) && relay.cancelHandoff(1));
+    KJ_REQUIRE(heldWorkerRead.wait(wait).get<kj::String>() == "client after pause");
+    waitingWrite.wait(wait);
+    KJ_REQUIRE(heldClientRead.wait(wait).get<kj::String>() == "worker after pause");
+    KJ_REQUIRE(!relay.prepareHandoff(1).has_value());
+
+    auto timed = relay.prepareHandoff(2);
+    const WebSocketHandoffWatermark second{2, 1};
+    KJ_REQUIRE(timed.has_value() && timed->wait(wait) == second);
+    auto afterTimeout = worker.ends[1]->send("expired offer"_kj);
+    auto receiving = client.ends[0]->receive();
+    timer.advanceTo(timer.now() + WEBSOCKET_HANDOFF_OFFER_LIFETIME - kj::MILLISECONDS);
+    KJ_REQUIRE(!receiving.poll(wait));
+    timer.advanceTo(timer.now() + kj::MILLISECONDS);
+    KJ_REQUIRE(receiving.wait(wait).get<kj::String>() == "expired offer");
+    afterTimeout.wait(wait);
+    KJ_REQUIRE(!relay.cancelHandoff(2));
+  }
+  {
+    kj::TimerImpl timer(kj::origin<kj::TimePoint>());
+    auto client = kj::newWebSocketPipe(), worker = kj::newWebSocketPipe();
+    OrdinaryWebSocketTransport relay(timer, *client.ends[1], *worker.ends[0], true, false,
+        {.preserveHandoffReads = true});
+    auto running = relay.run();
+    KJ_REQUIRE(!running.poll(wait));
+    auto prepared = relay.prepareHandoff(9);
+    const WebSocketHandoffWatermark initial{}, stale{1, 0};
+    KJ_REQUIRE(prepared.has_value() && prepared->wait(wait) == initial);
+    // Both pending reads keep their distinct messages while the old pumps
+    // stand still. A stale registry reply must leave those messages there.
+    client.ends[0]->send("client retained"_kj).wait(wait);
+    worker.ends[1]->send("worker retained"_kj).wait(wait);
+    auto oldClientRead = client.ends[0]->receive();
+    auto oldWorkerRead = worker.ends[1]->receive();
+    KJ_REQUIRE(!oldClientRead.poll(wait) && !oldWorkerRead.poll(wait));
+    KJ_REQUIRE(!relay.commitHandoff(8, initial).has_value() && !relay.commitHandoff(9, stale).has_value());
+    auto transferred = relay.commitHandoff(9, initial);
+    KJ_REQUIRE(transferred.has_value() && !relay.commitHandoff(9, initial).has_value());
+    running.wait(wait);
+    KJ_REQUIRE(!relay.prepareHandoff(10).has_value());
+    transferred->fromClient->wait(*client.ends[1]).wait(wait);
+    transferred->fromWorker->wait(*worker.ends[0]).wait(wait);
+    KJ_REQUIRE(transferred->fromClient->take().get<kj::String>() == "client retained" &&
+        transferred->fromWorker->take().get<kj::String>() == "worker retained");
+    KJ_REQUIRE(!oldClientRead.poll(wait) && !oldWorkerRead.poll(wait));
+  }
+  {
+    kj::TimerImpl timer(kj::origin<kj::TimePoint>());
+    auto client = kj::newWebSocketPipe(), worker = kj::newWebSocketPipe();
+    OrdinaryWebSocketTransport relay(timer, *client.ends[1], *worker.ends[0], true, false,
+        {.preserveHandoffReads = true});
+    auto running = relay.run();
+    KJ_REQUIRE(!running.poll(wait));
+    auto prepared = relay.prepareHandoff(4);
+    const WebSocketHandoffWatermark initial{};
+    KJ_REQUIRE(prepared.has_value() && prepared->wait(wait) == initial);
+    auto closing = client.ends[0]->close(1000, "close during pause");
+    closing.wait(wait);
+    KJ_REQUIRE(!relay.commitHandoff(4, initial).has_value(), "a pending terminal frame must fence the offer");
+    const auto observed = worker.ends[1]->receive().wait(wait);
+    KJ_REQUIRE(observed.get<kj::WebSocket::Close>().reason == "close during pause");
+    auto acknowledged = worker.ends[1]->close(1000, "close during pause");
+    KJ_REQUIRE(client.ends[0]->receive().wait(wait).get<kj::WebSocket::Close>().code == 1000);
+    acknowledged.wait(wait);
+    running.wait(wait);
+  }
+}
+
 void relayCoalescedObservation(kj::WaitScope& wait) {
   kj::TimerImpl timer(kj::origin<kj::TimePoint>());
   auto client = kj::newWebSocketPipe(), worker = kj::newWebSocketPipe();
@@ -534,6 +623,7 @@ int main(int argc, char** argv) {
   else if (mode == "relay-duplex") relayDuplex(io.waitScope);
   else if (mode == "relay-close") relayClose(io.waitScope);
   else if (mode == "relay-handoff-terminal") relayHandoffTerminal(io.waitScope);
+  else if (mode == "relay-handoff-pause") relayHandoffPause(io.waitScope);
   else if (mode == "relay-coalesced-observation") relayCoalescedObservation(io.waitScope);
   else if (mode == "relay-receive-budget") {
     relayReceiveBudget(io);

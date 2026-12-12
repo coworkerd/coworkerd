@@ -500,9 +500,9 @@ kj::Promise<void> waitForSocketTestGate(kj::Timer& timer, fs::path marker) {
   std::error_code error;
   while (fs::exists(marker, error)) co_await timer.afterDelay(20 * kj::MILLISECONDS);
 }
-constexpr const char* MANAGED_SOCKET_HEADER = "x-coworkerd-managed-socket";
-constexpr std::string_view SOCKET_HANDOFF_PREFIX = "handoff:";
-constexpr auto SOCKET_HANDOFF_OFFER_LIFETIME = 2 * kj::SECONDS;
+constexpr auto MANAGED_SOCKET_HEADER = coworkerd::MANAGED_WEBSOCKET_HEADER;
+constexpr auto SOCKET_HANDOFF_PREFIX = coworkerd::WEBSOCKET_HANDOFF_PREFIX;
+constexpr auto SOCKET_HANDOFF_OFFER_LIFETIME = coworkerd::WEBSOCKET_HANDOFF_OFFER_LIFETIME;
 
 struct SocketHandoffParent {
   std::string invocationId;
@@ -5353,6 +5353,7 @@ public:
   // The executing node: the request toward workerd ended -- its failure, if it failed.
   void innerSettled(kj::Maybe<kj::Exception> failure) {
     innerFailed = failure != kj::none;
+    if (innerFailed) handoffProgress.fence();
     if (ordinaryTransport) ordinaryTransport->innerSettled(innerFailed);
     if (innerDoneFulfiller->isWaiting()) innerDoneFulfiller->fulfill();
   }
