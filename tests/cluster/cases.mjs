@@ -3103,22 +3103,34 @@ async function threadedSqlColdRegistration(cluster) {
   const { databases } = await createDatabaseHomes(cluster, tenant, new Map([[owner, 1]]), { candidates: [owner] });
   const [db] = databases.get(owner);
   const path = `/__coworkerd/databases/${tenant.name}/${db.name}/query`;
-  const query = (node, sql) => request(cluster.urls[node], path, {
+  const query = sql => request(cluster.urls[owner], path, {
     method: 'POST', token: cluster.management, body: { sql }, timeout: 35000,
   });
   const read = 'SELECT 17 AS value';
+  await cluster.deploy(tenant, 'probe', `export default { async fetch(request, env) {
+    if (new URL(request.url).searchParams.has('ready')) return new Response('ready');
+    try {
+      return Response.json((await env.DB.prepare(${JSON.stringify(read)}).all()).results);
+    } catch (error) {
+      return Response.json({ message: error.message, cause: error.cause?.message }, { status: 503 });
+    }
+  } };`, { wrangler: { d1_databases: [{ binding: 'DB', database_name: db.name }] } });
+  const probe = (suffix = '') => request(cluster.urls[peer], `/${tenant.name}/probe${suffix}`, { timeout: 35000 });
+  await eventually('the peer worker is ready without opening its D1 binding', async () => {
+    assert.deepEqual(await probe('?ready'), { status: 200, text: 'ready' });
+  });
   // All setup reaches the owning node via CONTROL. The peer call will need
   // a different native session on the owner's accepting loop.
   await eventually('the database has opened on CONTROL', async () => {
-    assert.deepEqual(json(await query(owner, read), 200).results, [{ value: 17 }]);
+    assert.deepEqual(json(await query(read), 200).results, [{ value: 17 }]);
   });
-  const sqlOpens = state => state.executions.filter(row =>
-    row.target.startsWith(`${tenant.name}/__databases@`)).flatMap(row =>
+  const sqlRows = state => state.executions.filter(row => row.target.startsWith(`${tenant.name}/__databases@`));
+  const baseline = new Set(sqlRows(await cluster.state(owner)).map(row => row.invocationId));
+  const currentRows = state => sqlRows(state).filter(row => !baseline.has(row.invocationId));
+  const currentOpens = state => currentRows(state).flatMap(row =>
     (row.openAttempts ?? []).filter(open => open.outcome === 'prepared').map(open => ({
       ...open, invocationId: row.invocationId,
     })));
-  const baseline = new Set(sqlOpens(await cluster.state(owner)).map(open => open.invocationId));
-  const currentOpens = state => sqlOpens(state).filter(open => !baseline.has(open.invocationId));
   const longQuery = 'WITH RECURSIVE r(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM r WHERE n < 1000000000)' +
     ' SELECT sum(n) FROM r';
   const blocker = fetch(cluster.urls[owner] + path, {
@@ -3143,7 +3155,7 @@ async function threadedSqlColdRegistration(cluster) {
   });
 
   const started = performance.now();
-  const cold = query(peer, read).then(response => ({ response, elapsed: performance.now() - started }));
+  const cold = probe().then(response => ({ response, elapsed: performance.now() - started }));
   void cold.catch(() => {});
   await eventually('the accepting loop has a cold registration and has not submitted a read', async () => {
     const state = await cluster.state(owner);
@@ -3154,11 +3166,15 @@ async function threadedSqlColdRegistration(cluster) {
   const [blocked, { response, elapsed }] = await Promise.all([blocker, cold]);
   const limit = json(blocked, 503, 'the synchronous statement reaches the SQL wall limit');
   assert.equal(limit.code, 'SQL_LIMIT_EXCEEDED');
-  assert.deepEqual(json(response, 200, 'the read waits for its cold native session').results, [{ value: 17 }]);
+  assert.deepEqual(json(response, 200, 'the read waits for its cold native session'), [{ value: 17 }]);
   assert.ok(elapsed >= 6000, `cold read only waited ${elapsed.toFixed(1)} ms`);
   await eventually('the two SQL statements used distinct sessions on the same home', async () => {
-    const [reader] = currentOpens(await cluster.state(owner))
-      .filter(open => open.invocationId !== blockingOpen.invocationId);
+    const reads = currentRows(await cluster.state(owner))
+      .filter(row => row.invocationId !== blockingOpen.invocationId);
+    assert.equal(reads.length, 1, 'the cold call has no earlier refused attempt');
+    assert.equal(reads[0].openAttempts?.length, 1);
+    const [reader] = reads[0].openAttempts;
+    assert.equal(reader.outcome, 'prepared');
     assert.equal(reader?.nodeOwner, 1);
     assert.equal(reader.owner, blockingOpen.owner);
     assert.equal(reader.ownerIncarnation, blockingOpen.ownerIncarnation);
