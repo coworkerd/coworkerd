@@ -43,6 +43,10 @@
   `jsRpc.failures.LEASE_EXPIRED` counter.
   [#462](https://github.com/coworkerd/coworkerd/issues/462)
 
+- A call that needs a new native session to a busy Durable Object home can wait
+  for registration up to its own invocation deadline.
+  [#489](https://github.com/coworkerd/coworkerd/issues/489)
+
 - Administrators can attach an outbound Worker and per-call parameters to a tenant. Ordinary and
   Durable Object global fetches use that policy, with closed failures, customer resource accounting
   and independent body/socket lifetimes. Node `egress.tenants` lists and per-tenant rate overrides
