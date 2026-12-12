@@ -668,11 +668,11 @@ kj::Promise<v1::rpc::EventDispatcher::Client> NativeExecutionTransport::openThre
         if (!traceNativeSessions()) return;
         fprintf(stderr, "[native-shared-test] {\"phase\":\"%s\",\"kind\":\"%s\",\"role\":\"%s\","
             "\"invocationId\":\"%s\",\"generation\":%llu,\"owner\":%llu,\"session\":%llu,\"sequence\":%llu,"
-            "\"budgetTicket\":%llu}\n",
+            "\"budgetTicket\":%llu,\"transferredBudget\":%s}\n",
             phase, openKind, threadedDurable ? "durable" : "ordinary", escape(invocationId.getString().cStr()).c_str(),
             (unsigned long long)endpoint.processGeneration, (unsigned long long)endpoint.executionOwner,
             (unsigned long long)endpoint.sessionIncarnation, (unsigned long long)sequence,
-            (unsigned long long)budgetTicket);
+            (unsigned long long)budgetTicket, transferredBudget ? "true" : "false");
       };
       // After the send boundary, only a validated reply can establish a refusal or preparation.
       // Keep observing it independently of the caller's wait.

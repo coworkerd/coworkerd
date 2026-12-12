@@ -83,6 +83,10 @@ async function checkNativeDurableEvents(cluster, kind, minimum, test) {
   assert.ok(receipts.length >= minimum, `expected at least ${minimum} prepared native ${kind} events`);
   assert.equal(new Set(receipts.map(row => row.invocationId)).size, receipts.length);
   assert.ok(receipts.every(row => row.session > 0 && row.generation > 0 && row.sequence > 0));
+  if (kind === 'socket' && Number(process.env.COWORKERD_CLUSTER_DEFAULT_FORWARDING_LOOPS) > 0) {
+    assert.ok(receipts.every(row => row.transferredBudget && row.budgetTicket > 0),
+      'each managed socket event must use its own transferred execution budget');
+  }
   console.log(`Verified ${receipts.length} prepared native ${kind} events.`);
 }
 

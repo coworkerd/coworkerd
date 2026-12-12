@@ -2732,6 +2732,18 @@ public:
     return grant;
   }
 
+  // A managed frame is a new object event with its own admission. While the
+  // relay lives here, consume the same owned grant on the local transport.
+  OpenEvent openManagedSocketEvent(RootPreparation preparation, std::shared_ptr<AdmissionSlot> slot) {
+    KJ_REQUIRE(slot->durable && !slot->requestLease && !slot->threadedSql);
+    auto grant = releaseBindingExecution(preparation);
+    KJ_REQUIRE(grant.has_value(), "managed socket event requires a native object grant");
+    auto opened = runtime.openClaimedExecution(slot->process, std::move(*grant), {}, nullptr);
+    opened.dispatcher = trackAdmission(kj::mv(opened.dispatcher), std::move(slot), factory, headers,
+        localDispatchers, std::exchange(opened.httpEvents, {}));
+    return opened;
+  }
+
   void takeBindingHttpOwnership(const std::shared_ptr<AdmissionSlot>& slot) {
     auto state = slot->process->executionClientState();
     KJ_REQUIRE(state != nullptr && state->controlOwnsHttp(), "Binding HTTP was not handed off");
@@ -9539,7 +9551,7 @@ kj::Promise<coworkerd::AlarmResult> fireDurableAlarm(DurableDispatch& durable, S
 // Admission needs the object, delivery position and frame metadata only. In
 // particular it cannot retain the decoder buffer or release its byte credit.
 kj::Promise<std::optional<BindingDispatch::Dispatched>> prepareDurableSocket(
-    DurableDispatch& durable, ServerCore& server, DurableSocketEvent event) {
+    DurableDispatch& durable, ServerCore& server, DurableSocketEvent event, BindingDispatch::LocalOpen open) {
   auto owner = server.namespaceOwner(event.object.namespaceId);
   if (!owner || !owner->active() || owner->isDatabase()) co_return std::nullopt;
   DurableDispatch::Request request;
@@ -9551,6 +9563,7 @@ kj::Promise<std::optional<BindingDispatch::Dispatched>> prepareDurableSocket(
   request.target.dataEpoch = event.object.dataEpoch;
   request.target.shardEpoch = event.object.shardEpoch;
   request.target.socket = std::move(event.socket);
+  request.localOpen = std::move(open);
   co_return co_await durable.dispatchLocalEvent(std::move(request), event.object.shard);
 }
 
@@ -14114,9 +14127,16 @@ int run(Launch launch) {
   DurableDispatch durable(server, peerForwarder, shards, logPort, alarmSchedule, httpOverCapnpFactory, *headerTable, timer);
   KJ_DEFER(runtime.dropPendingAdmissions());
   KJ_DEFER(server.webSockets().stopManagedTransports());
-  server.setDurableSocketDispatch([&durable, &server, &httpOverCapnpFactory, &headerTable](
+  BindingDispatch::LocalOpen socketOpen;
+  if (forwardingCount != 0 && !server.usesDisposableDurableStorage() && !server.perCallForTest()) {
+    socketOpen = [&server](ServerCore::RootPreparation preparation, std::shared_ptr<AdmissionSlot> slot)
+        -> kj::Promise<OpenEvent> {
+      return server.openManagedSocketEvent(kj::mv(preparation), std::move(slot));
+    };
+  }
+  server.setDurableSocketDispatch([&durable, &server, &httpOverCapnpFactory, &headerTable, socketOpen](
       DurableSocketEvent event, kj::Own<coworkerd::ManagedWebSocketUpload> upload) {
-    return deliverDurableSocket(prepareDurableSocket(durable, server, std::move(event)),
+    return deliverDurableSocket(prepareDurableSocket(durable, server, std::move(event), socketOpen),
         httpOverCapnpFactory, *headerTable, kj::mv(upload));
   });
   alarmSchedule.setAlarmTakeoverHook([&shards, &server](std::string ns, uint32_t shard, uint32_t waited) {
