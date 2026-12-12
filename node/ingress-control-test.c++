@@ -484,43 +484,47 @@ void webSocketBindingRefill() {
   KJ_REQUIRE(reports != nullptr);
   AcceptingWebSocketReports socketReports;
   socketReports.open(invocation, reports);
-  auto release = kj::newPromiseAndFulfiller<void>();
-  auto gate = release.promise.fork();
-  auto gateway = kj::heap<Gateway>(*mailbox, gate, leases, generation, *reports);
-  auto& observed = *gateway;
-  capnp::TwoPartyServer server(kj::mv(gateway));
-  auto pipe = io.provider->newTwoWayPipe();
-  server.accept(kj::mv(pipe.ends[0]));
-  capnp::TwoPartyClient client(*pipe.ends[1]);
-  auto bootstrap = newLoopBindingBootstrap(client.bootstrap().castAs<v1::rpc::SelectedIngress>(), mailbox,
-      memory, native, factory, timer, background, &socketReports);
+  {
+    auto release = kj::newPromiseAndFulfiller<void>();
+    auto gate = release.promise.fork();
+    auto gateway = kj::heap<Gateway>(*mailbox, gate, leases, generation, *reports);
+    auto& observed = *gateway;
+    capnp::TwoPartyServer server(kj::mv(gateway));
+    auto pipe = io.provider->newTwoWayPipe();
+    server.accept(kj::mv(pipe.ends[0]));
+    capnp::TwoPartyClient client(*pipe.ends[1]);
+    auto bootstrap = newLoopBindingBootstrap(client.bootstrap().castAs<v1::rpc::SelectedIngress>(), mailbox,
+        memory, native, factory, timer, background, &socketReports);
 
-  auto enqueue = [&] {
-    auto request = bootstrap.startEventRequest();
-    request.setCfBlobJson(envelope);
-    return request.send();
-  };
-  auto waitForQueued = [&](uint64_t count) {
-    auto deadline = timer.now() + 2 * kj::SECONDS;
-    while (observed.queued < count && timer.now() < deadline) timer.afterDelay(kj::MILLISECONDS).wait(io.waitScope);
-    KJ_REQUIRE(observed.queued == count && observed.seen.empty() && lease->budget.remaining == 0);
-  };
-  KJ_REQUIRE(reports->publish({1, timer.now()}));
-  auto first = enqueue();
-  waitForQueued(1);
-  for (uint64_t sequence = 2; sequence <= 128; ++sequence) KJ_REQUIRE(reports->publish({sequence, timer.now()}));
-  auto second = enqueue();
-  waitForQueued(2);
-  auto duplicate = enqueue();
-  waitForQueued(3);
+    auto enqueue = [&] {
+      auto request = bootstrap.startEventRequest();
+      request.setCfBlobJson(envelope);
+      return request.send();
+    };
+    auto waitForQueued = [&](uint64_t count) {
+      auto deadline = timer.now() + 2 * kj::SECONDS;
+      while (observed.queued < count && timer.now() < deadline) timer.afterDelay(kj::MILLISECONDS).wait(io.waitScope);
+      KJ_REQUIRE(observed.queued == count && observed.seen.empty() && lease->budget.remaining == 0);
+    };
+    KJ_REQUIRE(reports->publish({1, timer.now()}));
+    auto first = enqueue();
+    waitForQueued(1);
+    for (uint64_t sequence = 2; sequence <= 128; ++sequence) KJ_REQUIRE(reports->publish({sequence, timer.now()}));
+    auto second = enqueue();
+    waitForQueued(2);
+    auto duplicate = enqueue();
+    waitForQueued(3);
 
-  release.fulfiller->fulfill();
-  first.wait(io.waitScope);
-  second.wait(io.waitScope);
-  duplicate.wait(io.waitScope);
-  const std::vector<uint64_t> expected{1, 128, 128};
-  KJ_REQUIRE(observed.seen == expected && observed.logEvents == 2 && lease->socketMessageSequence == 128 &&
-      lease->budget.remaining == 0 && errors.count == 0);
+    release.fulfiller->fulfill();
+    first.wait(io.waitScope);
+    second.wait(io.waitScope);
+    duplicate.wait(io.waitScope);
+    const std::vector<uint64_t> expected{1, 128, 128};
+    KJ_REQUIRE(observed.seen == expected && observed.logEvents == 2 && lease->socketMessageSequence == 128 &&
+        lease->budget.remaining == 0 && errors.count == 0);
+  }
+  // Destroy both ends of the RPC channel before checking the transport
+  // capability's last reference and its associated Binding reservation.
   socketReports.close(invocation);
   reports.reset();
   KJ_REQUIRE(memory->snapshot() == NativeExecutionByteBudget::Totals{});
