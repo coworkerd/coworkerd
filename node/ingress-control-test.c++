@@ -682,6 +682,12 @@ void runHttp(unsigned mode, const std::string& code = "OUTBOUND_UNAVAILABLE") {
 }  // namespace
 
 int main(int argc, char** argv) {
+  if (argc > 1 && kj::StringPtr(argv[1]) == "limit-outcome") {
+    for (const auto* code: {"MEMORY_LIMIT_EXCEEDED", "CPU_LIMIT_EXCEEDED", "PROCESS_MEMORY_PRESSURE"}) {
+      runHttp(2, code); runHttp(3, code);
+    }
+    return 0;
+  }
   if (argc > 1 && kj::StringPtr(argv[1]) == "binding-memory") {
     bindingMemoryRefusals(); fallbackPropsMemoryRefusals(); return 0;
   }
