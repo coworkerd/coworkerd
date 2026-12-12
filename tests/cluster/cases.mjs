@@ -3096,6 +3096,7 @@ async function threadedSqlDeadline(cluster) {
   });
 }
 
+// A call from a loop without a session completes after a synchronous statement on the same home.
 async function threadedSqlColdRegistration(cluster) {
   const [owner, peer] = cluster.nodes;
   await waitForDurableMembership(cluster, [owner]);
