@@ -5827,6 +5827,43 @@ public:
   virtual void keepLocalManagedSocket(kj::Promise<void> closed, kj::Function<void()> cancel) = 0;
 };
 
+struct WebSocketUpgradeDecision {
+  std::optional<uint32_t> managedFacet;
+  WebSocketRegistry::HandoffProof handoff;
+  std::string handoffMarker;
+};
+
+// Resolve the Worker's private 101 metadata against the live invocation and
+// registry on CONTROL before the transport opens the client socket.
+WebSocketUpgradeDecision resolveWebSocketUpgrade(AdmissionSlot& slot, const kj::HttpHeaders& headers) {
+  auto& server = *slot.server;
+  auto& process = *slot.process;
+  auto marker = headerValue(headers, MANAGED_SOCKET_HEADER);
+  WebSocketUpgradeDecision decision;
+  if (slot.durableLog && process.threadedDurableRole() && server.socketDispatch()) {
+    if (marker == process.invocationId) {
+      decision.managedFacet = 0;
+    } else if (marker.starts_with(process.invocationId + ":")) {
+      const auto digits = std::string_view(marker).substr(process.invocationId.size() + 1);
+      uint32_t facet;
+      const auto parsed = std::from_chars(digits.begin(), digits.end(), facet);
+      if (parsed.ec == std::errc() && parsed.ptr == digits.end() && facet > 0 && facet <= UINT16_MAX) {
+        decision.managedFacet = facet;
+      }
+    }
+  }
+  if (slot.root && !slot.durable && !requestLeaseEnded(slot.requestLease) &&
+      marker.starts_with(SOCKET_HANDOFF_PREFIX)) {
+    const auto nonce = std::string_view(marker).substr(SOCKET_HANDOFF_PREFIX.size());
+    decision.handoff = server.webSockets().proveOrdinaryHandoff(nonce, process.invocationId, slot.leaseGeneration);
+    server.webSockets().checkReplayedHandoffForTest(nonce, process.invocationId, slot.leaseGeneration);
+    if (decision.handoff.ready != nullptr || decision.handoff.awaitingHome != kj::none || decision.handoff.peer) {
+      decision.handoffMarker = std::move(marker);
+    }
+  }
+  return decision;
+}
+
 class ExecutionResponse final: public kj::HttpService::Response {
 public:
   ExecutionResponse(Response& inner, std::shared_ptr<AdmissionSlot> slot, std::optional<double> localIngressAt)
@@ -5852,24 +5889,10 @@ public:
     auto& server = *slot->server;
     auto process = slot->process;
     KJ_ASSERT(process != nullptr, "a WebSocket answered without a process call");
-    const auto marker = headerValue(headers, MANAGED_SOCKET_HEADER);
-    uint32_t facet = 0;
-    bool validMarker = marker == process->invocationId;
-    if (!validMarker && marker.starts_with(process->invocationId + ":")) {
-      const auto digits = std::string_view(marker).substr(process->invocationId.size() + 1);
-      const auto parsed = std::from_chars(digits.begin(), digits.end(), facet);
-      validMarker = parsed.ec == std::errc() && parsed.ptr == digits.end() && facet > 0 && facet <= UINT16_MAX;
-    }
-    const bool nodeTransport = slot->durableLog && process->threadedDurableRole() &&
-        server.socketDispatch() && validMarker;
-    WebSocketRegistry::HandoffProof handoff;
-    if (slot->root && !slot->durable && !requestLeaseEnded(slot->requestLease) &&
-        marker.starts_with(SOCKET_HANDOFF_PREFIX)) {
-      const auto nonce = std::string_view(marker).substr(SOCKET_HANDOFF_PREFIX.size());
-      handoff = server.webSockets().proveOrdinaryHandoff(nonce, process->invocationId, slot->leaseGeneration);
-      server.webSockets().checkReplayedHandoffForTest(nonce, process->invocationId, slot->leaseGeneration);
-      if (handoff.ready != nullptr || handoff.awaitingHome != kj::none || handoff.peer) ordinaryHandoffProof = marker;
-    }
+    auto decision = resolveWebSocketUpgrade(*slot, headers);
+    const bool nodeTransport = decision.managedFacet.has_value();
+    auto& handoff = decision.handoff;
+    ordinaryHandoffProof = std::move(decision.handoffMarker);
     kj::HttpHeaders publicHeaders(server.responseHeaders());
     headers.forEach([&](kj::StringPtr name, kj::StringPtr value) {
       if (strcasecmp(name.cStr(), MANAGED_SOCKET_HEADER) != 0) publicHeaders.addPtrPtr(name, value);
@@ -5946,7 +5969,7 @@ public:
       relay->holdObject(*slot->durableLog, slot->durableObject, process->processId, process->generation);
     if (nodeTransport) {
       managedInput = relay->useNodeTransport(std::strtoull(server.epoch().c_str(), nullptr, 10),
-          server.socketDispatch(), slot->durableDefinition, facet);
+          server.socketDispatch(), slot->durableDefinition, *decision.managedFacet);
       relay->watchHandoffOffer(std::exchange(handoffOffer, {}));
       relay->watchPeerHandoffOffer(std::exchange(slot->peerSocketHandoff, std::nullopt));
     }
