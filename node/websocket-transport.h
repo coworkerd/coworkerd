@@ -63,6 +63,10 @@ public:
     }
     return KJ_ASSERT_NONNULL(reading).addBranch();
   }
+  kj::Maybe<kj::Promise<void>> waitIfStarted() {
+    KJ_IF_SOME(pending, reading) { return pending.addBranch(); }
+    return kj::none;
+  }
   bool terminalPending() const {
     if (failure != kj::none) return true;
     KJ_IF_SOME(value, message) { return value.is<kj::WebSocket::Close>(); }

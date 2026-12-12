@@ -110,7 +110,9 @@ public:
     if (!handoff || !handoff->offer || token != handoff->lastToken) return false;
     auto offer = std::move(*handoff->offer);
     handoff->offer.reset();
-    handoff->deadline.cancel(KJ_EXCEPTION(DISCONNECTED, "WebSocket handoff ended"));
+    const auto ended = KJ_EXCEPTION(DISCONNECTED, "WebSocket handoff ended");
+    handoff->deadline.cancel(ended.clone());
+    handoff->terminalWatches.cancel(ended.clone());
     if (offer.ready->isWaiting()) offer.ready->fulfill(std::optional<WebSocketHandoffWatermark>{});
     offer.resume->fulfill();
     return true;
@@ -149,7 +151,7 @@ private:
   };
   struct Handoff {
     HandoffReads reads;
-    kj::Canceler receivers, deadline;
+    kj::Canceler receivers, deadline, terminalWatches;
     std::optional<Offer> offer;
     uint64_t lastToken = 0;
     bool committed = false;
@@ -160,10 +162,22 @@ private:
     if (handoff) cancelHandoff(handoff->lastToken);
   }
 
+  void watchPausedRead(bool towardWorker, uint64_t token) {
+    auto& slot = *(towardWorker ? handoff->reads.fromClient : handoff->reads.fromWorker);
+    KJ_IF_SOME(pending, slot.waitIfStarted()) {
+      tasks.add(handoff->terminalWatches.wrap(kj::mv(pending)).then([this, token, towardWorker] {
+        if (!handoff->offer || token != handoff->lastToken) return;
+        auto& read = *(towardWorker ? handoff->reads.fromClient : handoff->reads.fromWorker);
+        if (read.terminalPending()) fenceHandoff();
+      }).catch_([](kj::Exception&&) {}));
+    }
+  }
+
   kj::Promise<void> pauseAtHandoff(bool towardWorker) {
     auto& offer = *handoff->offer;
     auto resumed = offer.resumed.addBranch();
     (towardWorker ? offer.clientPaused : offer.workerPaused) = true;
+    watchPausedRead(towardWorker, handoff->lastToken);
     if (offer.bothPaused() && offer.ready->isWaiting()) {
       if (handoff->reads.terminalPending()) fenceHandoff();
       else offer.ready->fulfill(handoffWatermark());

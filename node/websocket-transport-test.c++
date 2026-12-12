@@ -364,9 +364,11 @@ void relayHandoffPause(kj::WaitScope& wait) {
     KJ_REQUIRE(prepared.has_value() && prepared->wait(wait) == initial);
     auto closing = client.ends[0]->close(1000, "close during pause");
     closing.wait(wait);
-    KJ_REQUIRE(!relay.commitHandoff(4, initial).has_value(), "a pending terminal frame must fence the offer");
-    const auto observed = worker.ends[1]->receive().wait(wait);
+    auto receiving = worker.ends[1]->receive();
+    KJ_REQUIRE(receiving.poll(wait), "close must resume the old transport without waiting for registry acknowledgment");
+    const auto observed = receiving.wait(wait);
     KJ_REQUIRE(observed.get<kj::WebSocket::Close>().reason == "close during pause");
+    KJ_REQUIRE(!relay.commitHandoff(4, initial).has_value(), "a pending terminal frame must fence the offer");
     auto acknowledged = worker.ends[1]->close(1000, "close during pause");
     KJ_REQUIRE(client.ends[0]->receive().wait(wait).get<kj::WebSocket::Close>().code == 1000);
     acknowledged.wait(wait);
