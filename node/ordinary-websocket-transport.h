@@ -24,6 +24,8 @@ public:
     std::function<std::string()> limitCode;
     std::function<kj::Promise<std::string>()> lookupLimit;
     bool propagateAbruptClose = false;
+    // The node budget covers public decoding and the native RPC's send copy.
+    std::shared_ptr<NativeExecutionByteBudget> clientReceiveBudget;
   };
   struct State {
     bool closing = false, outerClosed = false, innerClosed = false, outerBroken = false,
@@ -35,7 +37,21 @@ public:
   OrdinaryWebSocketTransport(kj::Timer& timer, kj::WebSocket& client, kj::WebSocket& worker,
       bool execution, bool forwarded, Hooks hooks)
       : timer(timer), outer(&client), inner(&worker), execution(execution), forwarded(forwarded),
-        hooks(std::move(hooks)) {}
+        hooks(std::move(hooks)) {
+    if (this->hooks.clientReceiveBudget) {
+      auto allocate = [budget = this->hooks.clientReceiveBudget](size_t size) -> kj::Maybe<kj::Array<kj::byte>> {
+        // Reserve before allocating, including space for the charge, fragment
+        // bookkeeping and a native send copy. The array owns the reservation
+        // through aggregation, any pending handoff, and the ordered write.
+        constexpr uint64_t overhead = sizeof(NativeExecutionByteCredit) + 128;
+        KJ_REQUIRE(size <= (UINT64_MAX - overhead) / 2, "WebSocket allocation size overflow");
+        auto credit = kj::heap<NativeExecutionByteCredit>(budget, NativeExecutionBytes::INGRESS, size * 2 + overhead);
+        if (!credit->isAcquired()) return kj::none;
+        return kj::heapArray<kj::byte>(size).attach(kj::mv(credit));
+      };
+      KJ_REQUIRE(outer->setReceiveAllocator(kj::mv(allocate)), "accepting WebSocket lacks a budgeted decoder");
+    }
+  }
   OrdinaryWebSocketTransport(const OrdinaryWebSocketTransport&) = delete;
   OrdinaryWebSocketTransport& operator=(const OrdinaryWebSocketTransport&) = delete;
 
@@ -70,10 +86,17 @@ private:
     auto& destination = towardWorker ? *inner : *outer;
     while (true) {
       kj::Maybe<kj::WebSocket::Message> received;
-      bool failed = false;
+      kj::Maybe<kj::Exception::Type> failure;
       try { received = co_await from.receive(MAX_MESSAGE_BYTES); }
-      catch (const kj::Exception&) { failed = true; }
-      if (failed) { co_await sideFailed(!towardWorker); co_return; }
+      catch (const kj::Exception& error) { failure = error.getType(); }
+      KJ_IF_SOME(type, failure) {
+        if (towardWorker && hooks.clientReceiveBudget && type == kj::Exception::Type::OVERLOADED) {
+          nodeClose(1013, "WebSocket frame capacity", "frame-capacity");
+        } else {
+          co_await sideFailed(!towardWorker);
+        }
+        co_return;
+      }
       auto message = kj::mv(KJ_ASSERT_NONNULL(received));
       if (message.is<kj::WebSocket::Close>()) {
         auto& close = message.get<kj::WebSocket::Close>();

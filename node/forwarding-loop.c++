@@ -1119,7 +1119,7 @@ private:
 HttpRelayHooks acceptingIngressHooks(IngressExecutionHttp& policy, const OpenEvent& opened,
     const std::shared_ptr<WebSocketPolicyReports>& reports, const kj::HttpHeaders& requestHeaders,
     kj::HttpService::Response& response, kj::Timer& timer, kj::TaskSet& background,
-    AcceptingWebSocketReports* socketReports);
+    const std::shared_ptr<NativeExecutionByteBudget>& memory, AcceptingWebSocketReports* socketReports);
 
 class AcceptingIngressAttempt final: public std::enable_shared_from_this<AcceptingIngressAttempt> {
 public:
@@ -1371,7 +1371,7 @@ public:
     auto service = policy->wrapNative(factory.capnpToKj(http.getHttp()).attach(kj::mv(http)), opened, lease)
         .attach(std::move(bindingMetadata));
     auto hooks = acceptingIngressHooks(*policy, opened, selected->socketReports, headers, response, timer, background,
-        socketReports);
+        memory, socketReports);
     co_return co_await relayExecutionHttp(background, kj::mv(service), std::move(opened), lease, timer,
         method, selected->binding ? kj::str(url) : kj::str("http://", selected->host.c_str(), url),
         headers.clone(), body, response, std::move(hooks));
@@ -1831,9 +1831,10 @@ class AcceptingIngressWebSocket final: public std::enable_shared_from_this<Accep
   };
 public:
   AcceptingIngressWebSocket(Control::Client control, std::shared_ptr<Reports> reports, kj::Timer& timer,
-      kj::TaskSet& background, AcceptingWebSocketReports* socketReports)
+      kj::TaskSet& background, std::shared_ptr<NativeExecutionByteBudget> memory,
+      AcceptingWebSocketReports* socketReports)
       : control(kj::mv(control)), reports(std::move(reports)), timer(timer), background(background),
-        socketReports(socketReports) {}
+        memory(std::move(memory)), socketReports(socketReports) {}
 
   kj::Promise<void> run(kj::HttpService::Response& response, kj::HttpHeaders headers, kj::Own<kj::WebSocket> worker,
       const std::function<void(int64_t)>& completed) {
@@ -1861,7 +1862,7 @@ public:
             const auto reply = co_await control.webSocketLimitRequest().send();
             co_return reply.getCode().cStr();
           },
-          .propagateAbruptClose = true});
+          .propagateAbruptClose = true, .clientReceiveBudget = memory});
     if (workerSettled) transport->innerSettled(workerFailed);
     if (closeCause) transport->goAway(*closeCause);
     co_await transport->run();
@@ -1931,6 +1932,7 @@ private:
   kj::Timer& timer;
   kj::TaskSet& background;
   std::unique_ptr<OrdinaryWebSocketTransport> transport;
+  std::shared_ptr<NativeExecutionByteBudget> memory;
   AcceptingWebSocketReports* socketReports;
   std::optional<std::string> closeCause;
   bool sending = false, reportFailed = false, workerSettled = false, workerFailed = false;
@@ -1939,12 +1941,12 @@ private:
 HttpRelayHooks acceptingIngressHooks(IngressExecutionHttp& policy, const OpenEvent& opened,
     const std::shared_ptr<WebSocketPolicyReports>& reports, const kj::HttpHeaders& requestHeaders,
     kj::HttpService::Response& response, kj::Timer& timer, kj::TaskSet& background,
-    AcceptingWebSocketReports* socketReports) {
+    const std::shared_ptr<NativeExecutionByteBudget>& memory, AcceptingWebSocketReports* socketReports) {
   auto hooks = policy.hooks();
   if (requestHeaders.isWebSocket()) {
     KJ_REQUIRE(reports != nullptr, "native preparation has no WebSocket observation window");
     auto socket = std::make_shared<AcceptingIngressWebSocket>(policy.socketControl(), reports, timer, background,
-        socketReports);
+        memory, socketReports);
     hooks.webSocket = [socket, &response, completed = opened.responseCompleted](kj::HttpHeaders headers,
         kj::Own<kj::WebSocket> worker) {
       return socket->run(response, kj::mv(headers), kj::mv(worker), completed);
@@ -2084,7 +2086,7 @@ public:
       auto http = opened.dispatcher.getHttpServiceRequest().send();
       auto service = policy->wrapNative(factory.capnpToKj(http.getHttp()).attach(kj::mv(http)), opened, lease);
       auto hooks = acceptingIngressHooks(*policy, opened, selected->socketReports, headers, traced, timer, background,
-          &socketReports);
+          memory, &socketReports);
       // The enclosing scope releases the request at response completion or
       // cancellation; backend lease/budget exports can outlive that response.
       co_return co_await relayExecutionHttp(background, kj::mv(service), std::move(opened), lease, timer,

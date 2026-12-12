@@ -3,6 +3,7 @@
 
 #include <kj/async-io.h>
 #include <kj/debug.h>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -260,6 +261,81 @@ void relayCoalescedObservation(kj::WaitScope& wait) {
   KJ_REQUIRE(budget->snapshot() == NativeExecutionByteBudget::Totals{});
 }
 
+void relayReceiveBudget(kj::AsyncIoContext& io) {
+  struct Entropy final: kj::EntropySource {
+    void generate(kj::ArrayPtr<kj::byte> bytes) override { memset(bytes.begin(), 0x65, bytes.size()); }
+  } entropy;
+  auto& wait = io.waitScope;
+  auto& timer = io.provider->getTimer();
+  auto budget = std::make_shared<NativeExecutionByteBudget>(64 * 1024);
+  auto first = io.provider->newTwoWayPipe(), second = io.provider->newTwoWayPipe();
+  auto firstClient = kj::newWebSocket(kj::mv(first.ends[0]), entropy);
+  auto firstNode = kj::newWebSocket(kj::mv(first.ends[1]), kj::none);
+  auto secondClient = kj::newWebSocket(kj::mv(second.ends[0]), entropy);
+  auto secondNode = kj::newWebSocket(kj::mv(second.ends[1]), kj::none);
+  GatedSocket firstWorker, secondWorker;
+  uint64_t delivered = 0;
+  auto hooks = [&] {
+    return OrdinaryWebSocketTransport::Hooks{
+      .message = [&](WebSocketFrameObservation) { ++delivered; }, .clientReceiveBudget = budget};
+  };
+  OrdinaryWebSocketTransport relayA(timer, *firstNode, firstWorker, true, false, hooks());
+  OrdinaryWebSocketTransport relayB(timer, *secondNode, secondWorker, true, false, hooks());
+  auto runA = relayA.run(), runB = relayB.run();
+  const auto ingress = static_cast<size_t>(NativeExecutionBytes::INGRESS);
+  KJ_REQUIRE(!runA.poll(wait) && !runB.poll(wait) && budget->snapshot()[ingress] == 0);
+
+  auto payload = kj::heapArray<kj::byte>(24 * 1024);
+  memset(payload.begin(), 0x25, payload.size());
+  firstClient->send(payload.asPtr()).wait(wait);
+  KJ_REQUIRE(!runA.poll(wait) && firstWorker.started.size() == 1 && delivered == 1);
+  const auto held = budget->snapshot()[ingress];
+  KJ_REQUIRE(held >= payload.size() * 2 && held <= budget->limit);
+
+  auto close = secondClient->receive();
+  auto sending = secondClient->send(payload.asPtr());
+  auto closing = close.wait(wait);
+  KJ_REQUIRE(closing.is<kj::WebSocket::Close>() && closing.get<kj::WebSocket::Close>().code == 1013 &&
+      closing.get<kj::WebSocket::Close>().reason == "WebSocket frame capacity");
+  KJ_REQUIRE(delivered == 1 && secondWorker.started.size() == 1 && secondWorker.started[0] == "close" &&
+      relayB.state().cause == "frame-capacity" && budget->snapshot()[ingress] == held);
+  secondWorker.release();
+  firstWorker.release();
+  KJ_REQUIRE(!runA.poll(wait) && budget->snapshot() == NativeExecutionByteBudget::Totals{});
+  KJ_REQUIRE(firstWorker.finished.size() == 1 &&
+      firstWorker.finished[0] == std::string(payload.size(), '%'));
+}
+
+void relayFragmentBudget(kj::AsyncIoContext& io) {
+  auto wire = io.provider->newTwoWayPipe();
+  auto connection = kj::newWebSocket(kj::mv(wire.ends[1]), kj::none);
+  GatedSocket worker;
+  auto budget = std::make_shared<NativeExecutionByteBudget>(1024);
+  OrdinaryWebSocketTransport relay(io.provider->getTimer(), *connection, worker, true, false,
+      {.clientReceiveBudget = budget});
+  auto running = relay.run();
+  auto& wait = io.waitScope;
+  KJ_REQUIRE(!running.poll(wait));
+  // A masked binary fragment and its final continuation on the local pipe.
+  const kj::byte first[] = {0x02, 0x84, 0x11, 0x22, 0x33, 0x44,
+      'a' ^ 0x11, 'b' ^ 0x22, 'c' ^ 0x33, 'd' ^ 0x44};
+  const kj::byte last[] = {0x80, 0x84, 0x55, 0x66, 0x77, 0x88,
+      'e' ^ 0x55, 'f' ^ 0x66, 'g' ^ 0x77, 'h' ^ 0x88};
+  const auto ingress = static_cast<size_t>(NativeExecutionBytes::INGRESS);
+  wire.ends[0]->write(first, sizeof(first)).wait(wait);
+  KJ_REQUIRE(!running.poll(wait) && worker.started.empty());
+  const auto fragment = budget->snapshot()[ingress];
+  KJ_REQUIRE(fragment > 0, "a pending fragment must already be charged");
+  wire.ends[0]->write(last, sizeof(last)).wait(wait);
+  KJ_REQUIRE(!running.poll(wait) && worker.started.size() == 1 && worker.started[0] == "binary");
+  const auto message = budget->snapshot()[ingress];
+  KJ_REQUIRE(message > fragment && budget->peak()[ingress] >= fragment + message,
+      "the assembly buffer must be charged while the previous fragment is still owned");
+  worker.release();
+  KJ_REQUIRE(!running.poll(wait) && worker.finished.size() == 1 && worker.finished[0] == "abcdefgh");
+  KJ_REQUIRE(budget->snapshot() == NativeExecutionByteBudget::Totals{});
+}
+
 void relayFailure(kj::WaitScope& wait) {
   for (bool limit: {false, true}) {
     kj::TimerImpl timer(kj::origin<kj::TimePoint>());
@@ -336,6 +412,10 @@ int main(int argc, char** argv) {
   else if (mode == "relay-duplex") relayDuplex(io.waitScope);
   else if (mode == "relay-close") relayClose(io.waitScope);
   else if (mode == "relay-coalesced-observation") relayCoalescedObservation(io.waitScope);
+  else if (mode == "relay-receive-budget") {
+    relayReceiveBudget(io);
+    relayFragmentBudget(io);
+  }
   else if (mode == "relay-failure") relayFailure(io.waitScope);
   else if (mode == "relay-remote-limit") relayRemoteLimit(io.waitScope);
   else KJ_FAIL_REQUIRE("unknown case", mode.c_str());

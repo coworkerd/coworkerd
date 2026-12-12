@@ -40,7 +40,7 @@ else()
   endif()
 endif()
 foreach(patch IN ITEMS kj-http-abort.diff kj-peer-half-close.diff kj-tsan-refcount.diff
-    capnp-rpc-result-lifetime.diff ${capnp_http_patches})
+    capnp-rpc-result-lifetime.diff kj-websocket-receive-allocation.diff ${capnp_http_patches})
   set(patch_file "${CMAKE_CURRENT_SOURCE_DIR}/patches/${patch}")
   execute_process(COMMAND "${GIT_EXECUTABLE}" apply --reverse --check "${patch_file}"
     WORKING_DIRECTORY "${capnproto_SOURCE_DIR}" RESULT_VARIABLE patch_check
@@ -181,7 +181,7 @@ target_link_libraries(coworkerd-platform-definition-test PRIVATE common)
 add_test(NAME node-platform-definition COMMAND coworkerd-platform-definition-test)
 add_executable(coworkerd-websocket-transport-test EXCLUDE_FROM_ALL node/websocket-transport-test.c++)
 target_link_libraries(coworkerd-websocket-transport-test PRIVATE common)
-foreach(case writer handoff-read detach relay-duplex relay-close relay-coalesced-observation relay-failure relay-remote-limit)
+foreach(case writer handoff-read detach relay-duplex relay-close relay-coalesced-observation relay-receive-budget relay-failure relay-remote-limit)
   add_test(NAME node-websocket-transport-${case} COMMAND coworkerd-websocket-transport-test ${case})
   set_tests_properties(node-websocket-transport-${case} PROPERTIES TIMEOUT 10)
 endforeach()
