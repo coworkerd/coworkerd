@@ -18,6 +18,12 @@ FetchContent_Declare(
 )
 FetchContent_MakeAvailable(capnproto)
 
+# Let KJ print module-relative addresses in crash stack traces.
+target_compile_definitions(kj PRIVATE KJ_HAS_LIBDL=1)
+if(CMAKE_DL_LIBS)
+  target_link_libraries(kj PRIVATE ${CMAKE_DL_LIBS})
+endif()
+
 # Patch HTTP disconnect handling, ownership through upload acknowledgment,
 # and the Cap'n Proto response completion hook used by durable admission.
 find_package(Git REQUIRED)

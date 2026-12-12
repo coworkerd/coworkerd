@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- The node prints a stack trace with module-relative addresses for SIGSEGV, SIGBUS,
+  SIGFPE, SIGABRT, SIGILL, SIGSYS and `std::terminate`. It exits with status 1
+  without a core dump. A signal previously ended the process directly, which
+  shells report as 139 for SIGSEGV or 134 for SIGABRT.
+  [#453](https://github.com/coworkerd/coworkerd/issues/453)
+
 - Finished ordinary HTTP operations release their execution-report records even while
   background work retains the request lease. Process-exit handling consumes pending
   execution reports after confirming the exit.
