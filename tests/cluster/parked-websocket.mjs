@@ -811,9 +811,21 @@ export async function parkedWebSocketHomePeerProof(cluster, forwarded = false, p
       }, { interval: 20 });
       const health = new URL(httpUrl);
       health.pathname += 'home-health';
-      const response = await fetch(health, { signal: cluster.signal });
-      assert.equal(response.status, 200);
-      assert.equal(await response.text(), 'home ready');
+      // Ordinary HTTP Bindings can use a separate forwarding-loop pool. Ask
+      // for an upgrade to exercise the same peer path as the pending handoff.
+      // The health endpoint still returns HTTP 200 without opening a socket.
+      health.protocol = 'ws:';
+      const probe = new WebSocket(health, { handshakeTimeout: 10000, perMessageDeflate: false });
+      probe.on('error', () => {});
+      try {
+        const [, response] = await once(probe, 'unexpected-response', { signal: connectionSignal(cluster) });
+        assert.equal(response.statusCode, 200);
+        const chunks = [];
+        for await (const chunk of response) chunks.push(chunk);
+        assert.equal(Buffer.concat(chunks).toString(), 'home ready');
+      } finally {
+        probe.terminate();
+      }
       assert.ok((await cluster.state(execution)).peerConnections[home].successfulConnections > before,
         'an unrelated call has opened a new authenticated peer session');
       await rm(ackGate);
