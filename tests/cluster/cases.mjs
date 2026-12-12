@@ -6248,15 +6248,22 @@ async function threadedSocketRetirement(cluster) {
     assert.equal(ordinary.readyState, Socket.OPEN, 'the ordinary socket remains open until the managed socket is parked');
     assert.deepEqual(JSON.parse(await send(ordinary, 'mutate')), Array(4).fill('InvalidStateError'),
       'an ordinary handler cannot change the managed transport after the snapshot');
+    const opens = snapshot => snapshot.executions.filter(row =>
+      row.target.startsWith(`${tenant.name}/sleeper@`) &&
+      row.kind === 'durable' && row.processGeneration === generation);
+    const beforeOpen = await cluster.state(owner.nodeId);
+    const currentOpens = async () => opens(await cluster.state(owner.nodeId));
+    const sessions = new Set(opens(beforeOpen).flatMap(row => (row.openAttempts ?? []).map(open => open.session)));
     const baseline = await activity();
+    const sessionBytes = baseline.nativeSocketReservedBytes / baseline.nativeSocketReservedDescriptors;
+    assert.ok(Number.isSafeInteger(sessionBytes) && sessionBytes > 0);
+    const textWireBytes = length => 8 * Math.ceil((length + 1) / 8);
     const canceledOpen = new AbortController();
     const canceledRequest = fetch(cluster.urls[ingress] + path + '/status', { signal: canceledOpen.signal });
     void canceledRequest.catch(() => {});
-    const currentOpens = async () => (await cluster.state(owner.nodeId)).executions.filter(row =>
-      row.target.startsWith(`${tenant.name}/sleeper@`) &&
-      row.kind === 'durable' && row.processGeneration === generation);
-    const reservationCounters = ({ reservedBytes, reservedDescriptors, running, waiting }) =>
-      ({ reservedBytes, reservedDescriptors, running, waiting });
+    const reservationCounters = ({ reservedBytes, reservedDescriptors, nativeSocketReservedBytes,
+      nativeSocketReservedDescriptors, running, waiting }) =>
+      ({ reservedBytes, reservedDescriptors, nativeSocketReservedBytes, nativeSocketReservedDescriptors, running, waiting });
     const samples = [];
     const observationStarted = performance.now();
     let waiting;
@@ -6275,9 +6282,24 @@ async function threadedSocketRetirement(cluster) {
         sample.counters = reservationCounters(state);
         assert.equal(state.running, baseline.running);
         assert.equal(state.waiting, baseline.waiting);
-        assert.equal(state.reservedDescriptors, baseline.reservedDescriptors);
-        assert.ok(state.reservedBytes > baseline.reservedBytes);
-        return pending[0];
+        const [row] = pending;
+        const [open] = row.openAttempts;
+        // A cold loop registers a real socket to the durable process. The
+        // waiting Open itself adds no descriptor and holds only its record.
+        const newSessions = sessions.has(open.session) ? 0 : 1;
+        const newSessionBytes = newSessions * sessionBytes;
+        assert.equal(state.nativeSocketReservedDescriptors, baseline.nativeSocketReservedDescriptors + newSessions);
+        assert.equal(state.nativeSocketReservedBytes, baseline.nativeSocketReservedBytes + newSessionBytes);
+        assert.equal(state.reservedDescriptors, baseline.reservedDescriptors + newSessions);
+        // This fetch has no native props. The kernel charges 4096 bytes plus
+        // the Open parameters (7 words), attempt (3), endpoint (6), and texts.
+        // The node's Open credit includes the descriptor text without padding.
+        const recordBytes = 4096 + 8 * (7 + 3 + 6)
+          + textWireBytes(open.reservedOpenBytes - 4096)
+          + textWireBytes(Buffer.byteLength(row.invocationId))
+          + textWireBytes(Buffer.byteLength(beforeOpen.membership.epoch));
+        assert.equal(state.reservedBytes, baseline.reservedBytes + newSessionBytes + recordBytes);
+        return { row, newSessions, newSessionBytes, recordBytes };
       }, { timeout: 2000, interval: 25 });
     } catch (error) {
       const diagnostics = { baseline: reservationCounters(baseline), samples };
@@ -6288,19 +6310,22 @@ Close-wait reservation observations ${JSON.stringify(diagnostics)}`, { cause: er
     }
     await assert.rejects(canceledRequest, { name: 'AbortError' });
     await eventually('cancel returns the close-wait bytes before parking can finish', async () => {
-      const row = (await currentOpens()).find(row => row.invocationId === waiting.invocationId);
+      const row = (await currentOpens()).find(row => row.invocationId === waiting.row.invocationId);
       assert.equal(row.dispatched, false);
       assert.deepEqual(row.openAttempts, [{
-        ...waiting.openAttempts[0], outcome: 'refused', refusal: 'leaseExpired',
+        ...waiting.row.openAttempts[0], outcome: 'refused', refusal: 'leaseExpired',
       }]);
       const state = await activity();
-      assert.equal(state.reservedBytes, baseline.reservedBytes);
-      assert.equal(state.reservedDescriptors, baseline.reservedDescriptors);
+      assert.equal(state.nativeSocketReservedBytes, baseline.nativeSocketReservedBytes + waiting.newSessionBytes);
+      assert.equal(state.nativeSocketReservedDescriptors, baseline.nativeSocketReservedDescriptors + waiting.newSessions);
+      assert.equal(state.reservedBytes, baseline.reservedBytes + waiting.newSessionBytes);
+      assert.equal(state.reservedDescriptors, baseline.reservedDescriptors + waiting.newSessions);
       assert.equal(state.running, baseline.running);
       assert.equal(state.waiting, baseline.waiting);
     }, { timeout: 2000, interval: 25 });
-    console.log(JSON.stringify({event: 'durable-close-wait-canceled', invocationId: waiting.invocationId,
-      generation, ...waiting.openAttempts[0], baselineBytes: baseline.reservedBytes, resourcesReturned: true}));
+    console.log(JSON.stringify({event: 'durable-close-wait-canceled', invocationId: waiting.row.invocationId,
+      generation, ...waiting.row.openAttempts[0], baselineBytes: baseline.reservedBytes,
+      newSessions: waiting.newSessions, recordBytes: waiting.recordBytes, resourcesReturned: true}));
     let settled = false;
     const racingRequest = call('/status', { timeout: 7000 })
       .then(response => { settled = true; return response; });
