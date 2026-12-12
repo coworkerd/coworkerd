@@ -1,5 +1,8 @@
 #include "asset-layer.h"
 #include "forwarding-loop.h"
+#include "log-cleaning.h"
+#include <iostream>
+#include <mutex>
 #include "caller-lease.h"
 #include "event-loop.h"
 #include "binding-rpc.h"
@@ -32,14 +35,52 @@
 namespace coworkerd {
 namespace {
 
+// Each loop writes only to its own bounded queue. CONTROL owns the redaction
+// cache. Never truncate raw text: a partial value could escape redaction.
+class ForwardingDiagnostics {
+public:
+  void push(kj::LogSeverity severity, const char* file, int line, int depth, kj::StringPtr text) {
+    std::lock_guard lock(mutex);
+    if (pending.size() < 16 && text.size() <= 8192) {
+      auto message = kj::str(kj::repeat('_', depth), file, ":", line, ": ", severity, ": ", text);
+      if (message.size() <= 8192) {
+        pending.push_back({monotonicTimeMs(), std::string(message.begin(), message.size())});
+        return;
+      }
+    }
+    ++omitted;
+  }
+
+  void flush() {
+    std::vector<Entry> batch;
+    uint64_t dropped;
+    {
+      std::lock_guard lock(mutex);
+      batch.swap(pending);
+      dropped = std::exchange(omitted, 0);
+    }
+    for (auto& entry : batch) {
+      if (monotonicTimeMs() - entry.at >= LOG_LINE_STALE_MS) ++dropped;
+      else std::cerr << cleanLogDiagnostic(std::move(entry.text)) << '\n';
+    }
+    if (dropped) std::cerr << "forwarding loop diagnostics omitted: " << dropped << '\n';
+  }
+
+private:
+  struct Entry { double at; std::string text; };
+  std::mutex mutex;
+  std::vector<Entry> pending;
+  uint64_t omitted = 0;
+};
+
 class ForwardingLogCallback final: public kj::ExceptionCallback {
 public:
-  void logMessage(kj::LogSeverity severity, const char*, int, int, kj::String&&) override {
-    // The control thread owns the redaction cache. The default KJ sink can
-    // write this fixed single-line record without touching that cache or
-    // exposing any part of an exception received from a Worker.
-    next.logMessage(severity, __FILE__, __LINE__, 0, kj::str("forwarding loop diagnostic"));
+  explicit ForwardingLogCallback(ForwardingDiagnostics& diagnostics): diagnostics(diagnostics) {}
+  void logMessage(kj::LogSeverity severity, const char* file, int line, int depth, kj::String&& text) override {
+    diagnostics.push(severity, file, line, depth, text);
   }
+private:
+  ForwardingDiagnostics& diagnostics;
 };
 
 struct ListenerAddress {
@@ -206,6 +247,11 @@ private:
   auto acceptWithRetry(Accept accept) -> decltype(accept()) {
     for (;;) {
       try {
+        // One outstanding accept per loop may race the shared check.
+        static_assert(OTHER_ACCEPTED_STREAM_DESCRIPTORS + OTHER_PEER_SESSION_DESCRIPTORS +
+            INGRESS_REFUSAL_DESCRIPTORS + MAX_NODE_FORWARDING_LOOPS < OTHER_INGRESS_DESCRIPTORS);
+        while (kind == InvocationSocket::INGRESS && sockets->pauseIngressAccept())
+          co_await timer.afterDelay(25 * kj::MILLISECONDS);
         co_return co_await accept();
       } catch (const kj::Exception& error) {
         if (!descriptorLimitError(error)) throw;
@@ -1858,7 +1904,7 @@ public:
   ForwardingService(v1::rpc::SelectedIngress::Client gateway, capnp::HttpOverCapnpFactory& factory,
       const IngressRoutingPublication& routing, std::shared_ptr<SelectedIngressMailbox> mailbox,
       std::shared_ptr<InvocationSocketBudget> sockets, std::shared_ptr<NativeExecutionByteBudget> memory,
-      const std::atomic<bool>& draining, std::atomic<uint64_t>& refusals, kj::HttpHeaderId loopHeader, unsigned loop,
+      const std::atomic<bool>& draining, std::atomic<uint64_t>& refusals, std::optional<kj::HttpHeaderId> loopHeader, unsigned loop,
       bool preparesNative, NativeExecutionOwner& native, kj::Timer& timer, kj::TaskSet& background,
       const kj::HttpHeaderTable& errorHeaders, PeerSessionPool* peerSessions = nullptr,
       std::atomic<uint64_t>* peerSent = nullptr, std::atomic<uint64_t>* peerReceived = nullptr,
@@ -1881,19 +1927,25 @@ public:
 
   kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
       kj::AsyncInputStream& body, Response& response) override {
-    // Every forwarding-loop response carries its owner ID for affinity tests.
-    LoopResponse traced(response, loopHeader, loopId);
+    // Only the affinity fixtures annotate HTTP and upgrade responses.
+    std::optional<LoopResponse> annotation;
+    if (loopHeader) annotation.emplace(response, *loopHeader, loopId);
+    Response& traced = annotation ? static_cast<Response&>(*annotation) : response;
     if (std::string_view(url.cStr(), url.size()).starts_with("/__coworkerd/")) {
+      auto credit = mailbox->reserveControlHeaders(url, headers);
+      if (!credit.isAcquired())
+        co_return co_await traced.sendError(503, "Service Unavailable", errorHeaders);
       co_return co_await owner->request(method, url, headers, body, traced);
     }
-    const bool descriptors = sockets->acceptedOverBudget();
+    IngressWait wait(sockets);
+    const bool descriptors = wait.overBudget();
     auto policyMemory = preparesNative && !descriptors ? IngressExecutionHttp::tryReserve(memory) : nullptr;
     auto receiver = preparesNative && policyMemory != nullptr && !descriptors ? ExecutionGrantHandoff::reserve(memory)
                                                  : std::optional<ExecutionGrantHandoff::Receiver>{};
     auto selected = descriptors || (preparesNative && (!receiver || policyMemory == nullptr)) ? nullptr
         : selectIngressRequest(reader, memory, method, url, headers,
-            receiver ? std::optional{receiver->sender()} : std::nullopt);
-    if (!selected) {
+            receiver ? std::optional{receiver->sender()} : std::nullopt, std::move(wait));
+    auto refuse = [&](bool descriptors) -> kj::Promise<void> {
       auto refused = headers.cloneShallow();
       refused.clear();
       refused.setPtr(kj::HttpHeaderId::CONTENT_TYPE, "application/json");
@@ -1906,12 +1958,19 @@ public:
       auto output = traced.send(rejection.status, "Service Unavailable", refused, message.size());
       if (method != kj::HttpMethod::HEAD)
         co_await output->write(kj::arrayPtr(message.data(), message.size()).asBytes());
-      co_return;
+    };
+    if (!selected) {
+      wait.finish();
+      co_return co_await refuse(descriptors);
     }
     if (assets != nullptr && selected->mayServeAssets && !draining.load(std::memory_order_acquire)) {
+      auto& controlWait = selected->http->wait;
+      controlWait.finish();
       const auto deadline = assets->deadline();
       if (co_await assets->serve(*selected->selection.version, AssetLayer::Source::INGRESS, method,
           selected->path, headers, traced, deadline)) co_return;
+      controlWait.begin(sockets);
+      if (controlWait.overBudget()) co_return co_await refuse(true);
       selected->assetRouteDeadline = deadline;
     }
     const auto ticket = mailbox->put(selected);
@@ -2001,7 +2060,12 @@ public:
 
   kj::Promise<void> connect(kj::StringPtr host, const kj::HttpHeaders& headers, kj::AsyncIoStream& connection,
       ConnectResponse& response, kj::HttpConnectSettings settings) override {
-    return owner->connect(host, headers, connection, response, settings);
+    auto credit = mailbox->reserveControlHeaders(host, headers);
+    if (!credit.isAcquired()) {
+      response.reject(503, "Service Unavailable", kj::HttpHeaders(errorHeaders), uint64_t(0));
+      co_return;
+    }
+    co_await owner->connect(host, headers, connection, response, settings);
   }
 
 private:
@@ -2038,7 +2102,7 @@ private:
   kj::Own<kj::HttpService> owner;
   const std::atomic<bool>& draining;
   std::atomic<uint64_t>& refusals;
-  kj::HttpHeaderId loopHeader;
+  std::optional<kj::HttpHeaderId> loopHeader;
   kj::String loopId;
   const bool preparesNative;
   NativeExecutionOwner& native;
@@ -2294,7 +2358,7 @@ public:
   Loop(std::vector<kj::OwnFd> listeners, kj::OwnFd channel, unsigned id, ServerConfig::TcpKeepalive keepalive,
       const std::atomic<bool>& draining, std::shared_ptr<InvocationSocketBudget> sockets,
       std::shared_ptr<NativeExecutionByteBudget> memory, const IngressRoutingPublication& routing,
-      std::shared_ptr<SelectedIngressMailbox> mailbox, bool preparesNative, unsigned loopCount,
+      std::shared_ptr<SelectedIngressMailbox> mailbox, bool preparesNative, unsigned loopCount, bool traceOwnerForTest,
       std::string bindingAddress, std::optional<PeerInit> peerInit, std::optional<ForwardingAssetConfig> assetConfig) {
     auto exit = kj::newPromiseAndCrossThreadFulfiller<void>();
     auto drained = kj::newPromiseAndCrossThreadFulfiller<void>();
@@ -2303,8 +2367,10 @@ public:
     auto handoff = std::make_unique<Handoff>(Handoff{
         std::move(listeners), kj::mv(channel), std::move(peerInit), {}, kj::mv(exit.fulfiller), kj::mv(drained.fulfiller)});
     auto ready = handoff->started.get_future();
-    thread = std::thread([this, handoff = std::move(handoff), bindingAddress = std::move(bindingAddress), id, keepalive, preparesNative, loopCount, assetConfig, &draining, &routing, sockets = std::move(sockets), memory = std::move(memory), mailbox = std::move(mailbox)] {
-      ForwardingLogCallback logCallback;
+    thread = std::thread([this, handoff = std::move(handoff), bindingAddress = std::move(bindingAddress), id, keepalive,
+        preparesNative, loopCount, traceOwnerForTest, assetConfig, &draining, &routing, sockets = std::move(sockets),
+        memory = std::move(memory), mailbox = std::move(mailbox)] {
+      ForwardingLogCallback logCallback(diagnostics);
       bool startedServing = false;
       try {
         const auto name = kj::str("cow-ingress-", id);
@@ -2322,7 +2388,8 @@ public:
         auto control = io.lowLevelProvider->wrapSocketFd(kj::mv(handoff->channel));
         capnp::ByteStreamFactory bytes;
         kj::HttpHeaderTable::Builder builder;
-        auto loopHeader = builder.add("X-Coworkerd-Forwarding-Loop");
+        std::optional<kj::HttpHeaderId> loopHeader;
+        if (traceOwnerForTest) loopHeader = builder.add("X-Coworkerd-Forwarding-Loop");
         capnp::HttpOverCapnpFactory factory(bytes, builder, capnp::HttpOverCapnpFactory::LEVEL_2);
         auto ownedHeaders = std::make_shared<kj::Own<const kj::HttpHeaderTable>>(builder.build());
         std::shared_ptr<const kj::HttpHeaderTable> headers(ownedHeaders, ownedHeaders->get());
@@ -2423,8 +2490,10 @@ public:
   ~Loop() {
     commands.stop->fulfill();
     thread.join();
+    diagnostics.flush();
   }
 
+  ForwardingDiagnostics diagnostics;
   std::atomic<uint64_t> refusals{0};
   std::atomic<uint64_t> peerIngressRefusals{0};
   std::atomic<uint64_t> peerBindingRefusals{0};
@@ -2455,7 +2524,7 @@ ForwardingLoops::ForwardingLoops(kj::LowLevelAsyncIoProvider& provider, Selected
     std::unique_ptr<NodeListenPlan> plan, unsigned count, ServerConfig::TcpKeepalive keepalive,
     std::shared_ptr<InvocationSocketBudget> sockets, std::shared_ptr<NativeExecutionByteBudget> memory,
     BindingPreparationOwner* bindingOwner, std::vector<std::string> bindingAddresses,
-    std::optional<ForwardingPeerConfig> peerConfig,
+    std::optional<ForwardingPeerConfig> peerConfig, bool traceOwnerForTest,
     std::optional<ForwardingAssetConfig> assetConfig)
     : gateway(gateway), mailbox(std::make_shared<SelectedIngressMailbox>()),
       owner(newSelectedIngressGateway(gateway, factory, mailbox, memory, bindingOwner,
@@ -2487,7 +2556,7 @@ ForwardingLoops::ForwardingLoops(kj::LowLevelAsyncIoProvider& provider, Selected
     }
     loops.push_back(std::make_unique<Loop>(
         kj::mv(listeners.sockets[i]), kj::mv(channel[1]), i, keepalive, draining, sockets, memory,
-        routing, mailbox, gateway.usesNativeIngressPreparation(), count,
+        routing, mailbox, gateway.usesNativeIngressPreparation(), count, traceOwnerForTest,
         bindingAddresses.empty() ? std::string() : std::move(bindingAddresses[i]), std::move(init), assetConfig));
   }
 }
@@ -2506,11 +2575,12 @@ uint64_t ForwardingLoops::peerMessagesReceived() const {
   return total;
 }
 
-void ForwardingLoops::collectRefusals() {
+void ForwardingLoops::collectReports() {
   uint64_t count = 0;
   uint64_t peerIngress = 0;
   uint64_t peerBinding = 0;
   for (auto& loop : loops) {
+    loop->diagnostics.flush();
     count += loop->refusals.exchange(0, std::memory_order_relaxed);
     peerIngress += loop->peerIngressRefusals.exchange(0, std::memory_order_relaxed);
     peerBinding += loop->peerBindingRefusals.exchange(0, std::memory_order_relaxed);
@@ -2521,17 +2591,17 @@ void ForwardingLoops::collectRefusals() {
   }
 }
 
-kj::Promise<void> ForwardingLoops::observeRefusals(kj::Timer& timer) {
+kj::Promise<void> ForwardingLoops::observeReports(kj::Timer& timer) {
   for (;;) {
     co_await timer.afterDelay(100 * kj::MILLISECONDS);
-    collectRefusals();
+    collectReports();
   }
 }
 
 kj::Promise<void> ForwardingLoops::run(kj::Timer& timer) {
   auto exits = kj::heapArrayBuilder<kj::Promise<void>>(loops.size());
   for (auto& loop : loops) exits.add(kj::mv(loop->exited));
-  return kj::joinPromisesFailFast(exits.finish()).exclusiveJoin(observeRefusals(timer));
+  return kj::joinPromisesFailFast(exits.finish()).exclusiveJoin(observeReports(timer));
 }
 
 void ForwardingLoops::beginDrain() { draining.store(true, std::memory_order_release); }
@@ -2546,7 +2616,7 @@ kj::Promise<void> ForwardingLoops::drain() {
     loop->drain();
     done.add(kj::mv(loop->drainedConnection));
   }
-  return kj::joinPromisesFailFast(done.finish()).then([this] { collectRefusals(); });
+  return kj::joinPromisesFailFast(done.finish()).then([this] { collectReports(); });
 }
 
 }  // namespace coworkerd

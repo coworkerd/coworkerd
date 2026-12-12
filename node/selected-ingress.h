@@ -19,12 +19,42 @@
 
 namespace coworkerd {
 
+// The forwarding loop moves this credit into the selection. Only CONTROL may
+// finish it after publication. Cancellation before handoff releases it with
+// the last reference, even when CONTROL never consumes the mailbox ticket.
+class IngressWait {
+public:
+  IngressWait() = default;
+  explicit IngressWait(std::shared_ptr<InvocationSocketBudget> sockets) { begin(std::move(sockets)); }
+  IngressWait(IngressWait&&) = default;
+  IngressWait& operator=(IngressWait&&) = delete;
+  ~IngressWait() { finish(); }
+  // Before publishing a selection, the accepting loop may start a wait
+  // after it has finished serving or routing assets on its own loop.
+  void begin(std::shared_ptr<InvocationSocketBudget> sockets) {
+    KJ_ASSERT(!budget, "ingress wait already started");
+    decision = sockets->beginIngressWait();
+    if (decision == InvocationSocketBudget::IngressDecision::WAITING) budget = std::move(sockets);
+  }
+  bool overBudget() const { return decision == InvocationSocketBudget::IngressDecision::OVER_BUDGET; }
+  void finish() const {
+    if (budget) {
+      budget->endIngressWait();
+      budget.reset();
+    }
+  }
+private:
+  InvocationSocketBudget::IngressDecision decision = InvocationSocketBudget::IngressDecision::DRAINING;
+  mutable std::shared_ptr<InvocationSocketBudget> budget;
+};
+
 // Owned request metadata for CONTROL preparation. The body, response and KJ
 // header table stay on the accepting loop; no borrowed StringPtr crosses it.
 struct IngressHttpMetadata {
   kj::HttpMethod method;
   std::string url;
   std::vector<std::pair<std::string, std::string>> headers;
+  IngressWait wait;
 };
 
 inline std::string ingressHost(std::string host) {
@@ -132,7 +162,7 @@ inline std::shared_ptr<const SelectedIngressRequest> selectIngressRequest(
 inline std::shared_ptr<SelectedIngressRequest> selectIngressRequest(
     IngressRoutingPublication::Reader& reader, std::shared_ptr<NativeExecutionByteBudget> budget,
     kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
-    std::optional<ExecutionGrantHandoff::Sender> grantReturn = {}) {
+    std::optional<ExecutionGrantHandoff::Sender> grantReturn = {}, IngressWait wait = {}) {
   std::string host = "localhost";
   KJ_IF_SOME(value, headers.get(kj::HttpHeaderId::HOST)) { host = value.cStr(); }
   host = ingressHost(std::move(host));
@@ -155,7 +185,7 @@ inline std::shared_ptr<SelectedIngressRequest> selectIngressRequest(
   const auto* view = reader.get();
   KJ_REQUIRE(view != nullptr, "ingress routing requires a published view");
   auto selection = view->select(host, path);
-  IngressHttpMetadata metadata{method, std::string(url.cStr(), url.size()), {}};
+  IngressHttpMetadata metadata{method, std::string(url.cStr(), url.size()), {}, std::move(wait)};
   metadata.headers.reserve(headerCount);
   headers.forEach([&](kj::StringPtr name, kj::StringPtr value) {
     metadata.headers.emplace_back(std::string(name.cStr(), name.size()),
@@ -173,6 +203,16 @@ inline std::shared_ptr<SelectedIngressRequest> selectIngressRequest(
 // cancellation removes its weak entry without retaining its version or credit.
 class SelectedIngressMailbox {
 public:
+  // Management requests and CONNECT use the private CONTROL service without
+  // a route selection. Keep their headers bounded even when CONTROL stalls,
+  // independently of tenant pressure so state and drain remain reachable.
+  NativeExecutionByteCredit reserveControlHeaders(kj::StringPtr target, const kj::HttpHeaders& headers) const {
+    uint64_t bytes = 4096 + target.size();
+    headers.forEach([&](kj::StringPtr name, kj::StringPtr value) {
+      bytes += name.size() + value.size() + 256;
+    });
+    return {controlMemory, NativeExecutionBytes::INGRESS, bytes};
+  }
   uint64_t put(const std::shared_ptr<const SelectedIngressRequest>& request) {
     std::lock_guard lock(mutex);
     KJ_REQUIRE(next != UINT64_MAX, "selected ingress ticket exhausted");
@@ -194,6 +234,9 @@ private:
   mutable std::mutex mutex;
   uint64_t next = 0;
   std::map<uint64_t, std::weak_ptr<const SelectedIngressRequest>> pending;
+  // One MiB per node across all listeners, including the management URLs.
+  const std::shared_ptr<NativeExecutionByteBudget> controlMemory =
+      std::make_shared<NativeExecutionByteBudget>(1u << 20);
 };
 
 // Created, held and destroyed on CONTROL. Only grant values go through the
