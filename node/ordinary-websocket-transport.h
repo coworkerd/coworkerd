@@ -11,6 +11,11 @@
 
 namespace coworkerd {
 
+inline kj::Promise<void> waitForSocketTestGate(kj::Timer& timer, std::filesystem::path marker) {
+  std::error_code error;
+  while (std::filesystem::exists(marker, error)) co_await timer.afterDelay(20 * kj::MILLISECONDS);
+}
+
 inline kj::Promise<void> holdHandoffWriteForTest(kj::Timer& timer, bool towardWorker) {
   namespace fs = std::filesystem;
   const auto* test = std::getenv("COWORKERD_DO_TEST_LIFECYCLE_DIR");
@@ -24,7 +29,7 @@ inline kj::Promise<void> holdHandoffWriteForTest(kj::Timer& timer, bool towardWo
     std::ofstream(fs::path(test) / "socket-handoff-write-held").put('1');
     fs::remove(fs::path(test) / "hold-socket-handoff-ack", error);
   }
-  while (fs::exists(gate, error)) co_await timer.afterDelay(20 * kj::MILLISECONDS);
+  co_await waitForSocketTestGate(timer, gate);
 }
 
 

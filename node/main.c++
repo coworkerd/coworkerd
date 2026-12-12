@@ -483,10 +483,7 @@ struct DurableSocketEvent {
 };
 using DurableSocketDispatch = std::function<kj::Promise<DurableSocketResult>(
     coworkerd::ManagedWebSocketDelivery, kj::Own<coworkerd::ManagedWebSocketUpload>)>;
-kj::Promise<void> waitForSocketTestGate(kj::Timer& timer, fs::path marker) {
-  std::error_code error;
-  while (fs::exists(marker, error)) co_await timer.afterDelay(20 * kj::MILLISECONDS);
-}
+using coworkerd::waitForSocketTestGate;
 constexpr auto MANAGED_SOCKET_HEADER = coworkerd::MANAGED_WEBSOCKET_HEADER;
 constexpr auto SOCKET_HANDOFF_PREFIX = coworkerd::WEBSOCKET_HANDOFF_PREFIX;
 constexpr auto SOCKET_HANDOFF_OFFER_LIFETIME = coworkerd::WEBSOCKET_HANDOFF_OFFER_LIFETIME;
@@ -11923,6 +11920,7 @@ private:
               input->relay->commitIngress(*this, identity.handshakeMs, kj::mv(output),
                   kj::heap<std::unique_ptr<IngressWebSocket>>(std::move(life->socket)));
               committed = input;
+              phaseTiming("websocket-accepting-handoff", startedAt, slot->process);
               slot->process->setWebSocketUpgraded(false);
               registry.recordHandoffDisposition("local-committed");
               registry.recordHandoffDisposition("local-committed-after-101");

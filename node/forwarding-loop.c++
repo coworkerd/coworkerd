@@ -2499,10 +2499,33 @@ public:
       socketReports->close(invocation);
       observing = false;
     }
+    // Exercise the same lifetime edges as the original CONTROL exchange.
+    // A retired bridge must have no authority over the adopted socket.
+    if (const auto* test = std::getenv("COWORKERD_DO_TEST_LIFECYCLE_DIR")) {
+      auto gate = std::filesystem::path(test) / "hold-retired-socket-relay";
+      std::error_code error;
+      if (std::filesystem::exists(gate, error)) {
+        std::cout << "[websocket-test] retired ordinary relay held" << std::endl;
+        co_await timer.timeoutAfter(10 * kj::SECONDS, waitForSocketTestGate(timer, gate))
+            .catch_([](kj::Exception&&) {});
+      }
+    }
     settle();
     retiring.reset();
     worker = nullptr;
-    co_await kj::mv(KJ_ASSERT_NONNULL(released));
+    auto lifetime = kj::mv(KJ_ASSERT_NONNULL(released));
+    if (const auto* test = std::getenv("COWORKERD_DO_TEST_LIFECYCLE_DIR")) {
+      auto gate = std::filesystem::path(test) / "cancel-committed-local-exchange";
+      std::error_code error;
+      if (std::filesystem::exists(gate, error)) {
+        std::cout << "[websocket-test] committed exchange awaiting cancellation" << std::endl;
+        auto cancel = timer.timeoutAfter(45 * kj::SECONDS, waitForSocketTestGate(timer, gate)).then([] {
+          kj::throwRecoverableException(KJ_EXCEPTION(DISCONNECTED, "test canceled the committed exchange"));
+        });
+        co_return co_await lifetime.exclusiveJoin(kj::mv(cancel));
+      }
+    }
+    co_await kj::mv(lifetime);
   }
 
   void settled(const kj::Exception* error) {
