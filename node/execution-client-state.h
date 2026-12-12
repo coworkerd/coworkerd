@@ -23,6 +23,20 @@ public:
     return sizeof(ExecutionClientState) + sizeof(NativeExecutionByteCredit) + 256;
   }
   ExecutionReturnId identity() const { return id; }
+  enum class HttpOwner { RECEIVING, CANCELLED, CONTROL };
+  // Exactly one side wins the upgrade/cancellation race. This is only the
+  // ownership of an already-open HTTP execution, never another admission.
+  bool handoffHttpToControl() const noexcept {
+    auto expected = HttpOwner::RECEIVING;
+    return httpOwner.compare_exchange_strong(expected, HttpOwner::CONTROL, std::memory_order_acq_rel);
+  }
+  HttpOwner withdrawReceivingHttp() const noexcept {
+    auto expected = HttpOwner::RECEIVING;
+    if (httpOwner.compare_exchange_strong(expected, HttpOwner::CANCELLED, std::memory_order_acq_rel))
+      return HttpOwner::CANCELLED;
+    return expected;
+  }
+  bool controlOwnsHttp() const noexcept { return httpOwner.load(std::memory_order_acquire) == HttpOwner::CONTROL; }
   void setWebSocketUpgraded(bool value) noexcept { upgraded.store(value, std::memory_order_release); }
   bool isWebSocketUpgraded() const noexcept { return upgraded.load(std::memory_order_acquire); }
 private:
@@ -31,6 +45,7 @@ private:
   const ExecutionReturnId id;
   const std::unique_ptr<NativeExecutionByteCredit> credit;
   std::atomic<bool> upgraded{false};
+  mutable std::atomic<HttpOwner> httpOwner{HttpOwner::RECEIVING};
 };
 
 }  // namespace coworkerd

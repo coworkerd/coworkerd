@@ -8,6 +8,7 @@
 #include "peer-execution.h"
 
 #include <kj/compat/http.h>
+#include <capnp/message.h>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -82,6 +83,9 @@ struct SelectedIngressRequest {
   // remote candidate. No CONTROL timer/lease crosses to the accepting owner.
   std::shared_ptr<std::atomic<int64_t>> releasedAtNanos = std::make_shared<std::atomic<int64_t>>(-1);
   std::shared_ptr<IngressAttemptMailbox> attempts = std::make_shared<IngressAttemptMailbox>();
+  // Binding descriptors are owned metadata; native props stay on their loop.
+  std::optional<std::string> binding;
+  bool bindingRpc = false;
   std::shared_ptr<RemotePeerAttemptMailbox> peerAttempts = std::make_shared<RemotePeerAttemptMailbox>();
 };
 
@@ -188,6 +192,19 @@ public:
       RemotePeerAttempt, kj::Own<IngressExecutionPolicy>) {
     KJ_UNIMPLEMENTED("peer attempts not supported by this opener");
   }
+};
+
+// The Binding preparation shares the same grant and per-candidate opener.
+// Only the remote/compatibility path requests native props across the private
+// control channel. Local execution constructs and retains them on its owner.
+class BindingPreparationOwner {
+public:
+  using Props = std::shared_ptr<capnp::MallocMessageBuilder>;
+  using FallbackProps = std::function<kj::Promise<Props>()>;
+  virtual ~BindingPreparationOwner() noexcept(false) = default;
+  virtual void observeRpcFailure(const std::string&) = 0;
+  virtual kj::Promise<v1::rpc::EventDispatcher::Client> prepareBinding(
+      std::shared_ptr<const SelectedIngressRequest>, IngressAttemptOpener&, FallbackProps) = 0;
 };
 
 // Read only on the control owner; a snapshot selection is not live authority.

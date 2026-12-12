@@ -3,6 +3,7 @@
 #include "native-start-reports.h"
 #include <cstdio>
 #include <exception>
+#include <utility>
 
 namespace coworkerd {
 
@@ -48,11 +49,21 @@ public:
     leaseBound = true;
     lease = std::move(value);
   }
-  void bindHttp(ExecutionHttpCallbacks callbacks) {
+  void bindHttp(ExecutionHttpCallbacks callbacks, bool waitForReceipt = false) {
     KJ_REQUIRE(!httpBound, "HTTP admission must bind once to its execution");
     httpBound = true;
+    awaitReceipt = waitForReceipt;
     http = std::move(callbacks);
   }
+  void bindTerminal(std::function<void(bool)> callback) {
+    KJ_REQUIRE(!dispatchTerminal, "terminal settlement must bind once to its execution");
+    dispatchTerminal = std::move(callback);
+  }
+  void detachHttp() {
+    http = {}; dispatchTerminal = {}; lease = {};
+    call.reset(); outcomes.reset();
+  }
+  void dropAdmissions() { http = {}; dispatchTerminal = {}; }
   void submitted() { native(true, admitted_, refusal_, refusalMessage(), false); }
   void admitted() {
     KJ_REQUIRE(submitted_ && refusal_ == PreExecutionRefusal::NONE,
@@ -96,7 +107,15 @@ public:
     // Submission/refusal precedes admission release even in a coalesced report.
     if (terminal) closed = true;
     native(report.submitted, report.admitted, report.refusal, report.refusalMessage(), terminal);
-    const auto& httpEvents = report.httpEvents;
+    auto httpEvents = report.httpEvents;
+    // A cancelled durable caller cannot decide execution before its receipt.
+    if (awaitReceipt && !terminal && !report.admitted && report.refusal == PreExecutionRefusal::NONE)
+      httpEvents.requestFinished = false;
+    // A moved-from std::function may remain callable (for example in libc++).
+    // Clear the owner explicitly before applying a one-shot settlement.
+    auto settle = report.settlesDispatchHold(terminal)
+        ? std::exchange(dispatchTerminal, {}) : std::function<void(bool)>();
+    if (settle) settle(terminal && report.provesNeverSent());
     // Preserve callbacks for all facts in this single report, including a
     // response observed after finish. Later reports must not pin admission.
     auto callbacks = http;
@@ -157,6 +176,8 @@ private:
   std::weak_ptr<NativeInvocationOutcomes> outcomes;
   std::shared_ptr<RequestLease> lease;
   ExecutionHttpCallbacks http;
+  std::function<void(bool)> dispatchTerminal;
+  bool awaitReceipt = false;
   // Bound refusal storage before admission, just as the mailbox producer does.
   std::array<char, NativeStartReport::REFUSAL_TEXT_BYTES> refusalText{};
   uint16_t refusalSize = 0;

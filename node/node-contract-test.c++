@@ -5,6 +5,7 @@
 #include "config.h"
 #include "code-package.h"
 #include "invocation-contract.h"
+#include "invocation-rejection.h"
 #include "invocation-leases.h"
 #include "admission-credits.h"
 #include "admission-finish.h"
@@ -20,6 +21,7 @@
 #include "tenant-manifest.h"
 #include "peer-liveness.h"
 #include "request-lease.h"
+#include "caller-lease.h"
 #include "native-resource-plan.h"
 #include "memory-watermark.h"
 #include "event-loop.h"
@@ -238,6 +240,25 @@ void executionIncarnationPublication() {
 }
 
 void executionClientState() {
+  for (unsigned mode = 0; mode < 3; ++mode) {
+    auto budget = std::make_shared<NativeExecutionByteBudget>(ExecutionClientState::recordBytes());
+    auto state = ExecutionClientState::reserve(budget, {1, 1, 1, 1});
+    KJ_REQUIRE(state != nullptr);
+    if (mode == 0) state->withdrawReceivingHttp();
+    if (mode == 1) KJ_REQUIRE(state->handoffHttpToControl());
+    bool taken = false;
+    ExecutionClientState::HttpOwner ended = ExecutionClientState::HttpOwner::RECEIVING;
+    std::latch begin(1);
+    std::thread control([&] { begin.wait(); taken = state->handoffHttpToControl(); });
+    std::thread receiver([&] { begin.wait(); ended = state->withdrawReceivingHttp(); });
+    begin.count_down(); control.join(); receiver.join();
+    KJ_REQUIRE(state->controlOwnsHttp() == (mode == 1 || taken));
+    KJ_REQUIRE((ended == ExecutionClientState::HttpOwner::CONTROL) == state->controlOwnsHttp(),
+        "withdrawal must settle on exactly the owner that won the handoff");
+    KJ_REQUIRE(!state->handoffHttpToControl(), "a cancelled or transferred HTTP execution cannot move again");
+    state.reset(); KJ_REQUIRE(budget->snapshot() == NativeExecutionByteBudget::Totals{});
+  }
+
   constexpr size_t readers = 4, transitions = 128;
   auto memory = std::make_shared<NativeExecutionByteBudget>(2 * ExecutionClientState::recordBytes());
   const ExecutionReturnId id{1, 7, 80, 9}, nextId{2, 8, 81, 10};
@@ -403,7 +424,70 @@ struct ControlExecutionTestCall {
       if (onRefused) onRefused();
     }
 };
+// Receiving durable HTTP may finish before its native receipt. Admission and
+// the dispatch hold follow different boundaries; retained RPC values can keep
+// a report source alive after both are settled.
+void controlExecutionDurableReports() {
+  using Call = ControlExecutionTestCall;
+  auto io = kj::setupAsyncIo();
+  auto memory = std::make_shared<NativeExecutionByteBudget>(1 << 20);
+  NativeStartReports reports(memory);
+  for (unsigned mode = 0; mode < 4; ++mode) {
+    auto call = std::make_shared<Call>();
+    auto sender = reports.reserve(7, 80, 9); KJ_REQUIRE(sender.has_value());
+    auto id = sender->identity();
+    auto source = std::move(*sender).activate();
+    auto owner = std::make_shared<ControlNativeExecution<Call>>(id, call);
+    auto lease = std::make_shared<RequestLease>(io.provider->getTimer());
+    owner->bindRequestLease(lease);
+    unsigned finished = 0, settled = 0;
+    std::optional<bool> neverSent;
+    owner->bindHttp({{}, [&] {
+      KJ_REQUIRE(call->admitted + call->refused == 1,
+          "HTTP release cannot precede the native admission decision");
+      ++finished;
+    }, {}}, true);
+    owner->bindTerminal([&](bool unused) { ++settled; neverSent = unused; });
+    auto consume = [&] { while (auto update = reports.take()) owner->consume(update->report, update->terminal); };
+    if (mode != 2) source->submitted();
+    if (mode == 3) owner->detachHttp();
+    if (mode != 2) {
+      source->httpRequestFinished(); consume();
+      KJ_REQUIRE(finished == 0 && settled == 0,
+          "caller teardown alone cannot settle a durable dispatch before its receipt");
+      if (mode == 1) source->refused(PreExecutionRefusal::CAPACITY, "fixture capacity");
+      else source->admitted();
+      consume();
+      if (mode == 0) {
+        KJ_REQUIRE(finished == 1 && settled == 1 && neverSent == false && reports.size() == 1,
+            "admitted bind releases its dispatch hold before a retained RPC value ends");
+      } else if (mode == 1) {
+        KJ_REQUIRE(finished == 1 && settled == 0,
+            "refused admission is released but the dispatch hold still needs terminal proof");
+      } else {
+        const auto at = (io.provider->getTimer().now() - kj::origin<kj::TimePoint>()) / kj::NANOSECONDS;
+        source->responseEnded(at); source->requestReleased(at); consume();
+        KJ_REQUIRE(finished == 0 && settled == 0 && call->submitted == 0 && call->admitted == 0 &&
+            !lease->wasAbandoned() && std::isinf(lease->remainingMs()),
+            "an HTTP handoff detaches the old owner before late report and lease facts");
+      }
+    }
+    source.reset(); consume();
+    KJ_REQUIRE(reports.size() == 0);
+    if (mode == 3) { KJ_REQUIRE(settled == 0 && finished == 0); }
+    else {
+      KJ_REQUIRE(settled == 1 && neverSent == (mode == 2),
+          mode, settled, neverSent.value_or(false),
+          "terminal reports settle each hold once and only positive non-send can undo it");
+      KJ_REQUIRE(finished == (mode == 2 ? 0 : 1));
+    }
+    owner.reset();
+    KJ_REQUIRE(memory->snapshot() == NativeExecutionByteBudget::Totals{});
+  }
+}
+
 void controlExecutionEntrances(bool mailbox) {
+  if (mailbox) controlExecutionDurableReports();
   using Call = ControlExecutionTestCall;
   auto io = kj::setupAsyncIo();
   auto memory = std::make_shared<NativeExecutionByteBudget>(1 << 20);
@@ -852,6 +936,26 @@ void nativeRefusalReports() {
 }
 
 void nativeStartReports() {
+  // A failed registration can be uncertain while the transport still proves
+  // that no Open left it. Receipt uncertainty after submission never can.
+  for (unsigned mode = 0; mode < 3; ++mode) {
+    auto budget = std::make_shared<NativeExecutionByteBudget>(NativeStartReports::RECORD_BYTES);
+    NativeStartReports events(budget);
+    auto sender = events.reserve(1, 1, 1);
+    KJ_REQUIRE(sender.has_value());
+    {
+      auto source = std::move(*sender).activate();
+      NativeOpenSnapshot snapshot;
+      snapshot.openCount = 1;
+      snapshot.opens[0].outcome = NativeOpenAttempt::Outcome::UNCERTAIN;
+      source->outcomes(snapshot);
+      if (mode != 0) source->neverSubmitted();
+      if (mode == 2) source->submitted(); // Submission wins over a stale proof.
+    }
+    auto end = events.take();
+    KJ_REQUIRE(end.has_value() && end->terminal && end->report.provesNeverSent() == (mode == 1),
+        "registration uncertainty needs positive non-send proof; submission always wins");
+  }
   constexpr size_t count = 4;
   auto memory = std::make_shared<NativeExecutionByteBudget>(NativeStartReports::RECORD_BYTES * count);
   NativeStartReports reports(memory);
@@ -1044,18 +1148,20 @@ void executionCompletionReservations() {
   const auto full = memory->snapshot();
   KJ_REQUIRE(full[static_cast<size_t>(NativeExecutionBytes::ATTEMPT)] == memory->limit);
   std::latch start(4);
+  std::atomic<unsigned> duplicateCompletions{0};
   std::vector<std::thread> loops;
   for (size_t loop = 0; loop < 4; ++loop) loops.emplace_back([&, loop] {
     start.arrive_and_wait();
     for (size_t i = loop; i < count; i += 4) {
       const Report report{static_cast<Report::Kind>(i % 4), i % 4 == 0 ? 200u : 0u};
       KJ_REQUIRE(queue.publish(ids[i], report));
-      KJ_REQUIRE(!queue.publish(ids[i], {Report::FINISHED, 599}));
+      if (queue.publish(ids[i], {Report::FINISHED, 599})) ++duplicateCompletions;
     }
   });
   // Do not pump the control consumer until every producer has finished. A full
   // mailbox cannot park a producer waiting for the consumer to make room.
   for (auto& loop : loops) loop.join();
+  KJ_REQUIRE(duplicateCompletions.load() == 0, "duplicate completions cannot replace the first report");
   KJ_REQUIRE(memory->snapshot() == full && queue.size() == count);
   KJ_REQUIRE(admission.total() == count && admission.activeTotal() == count);
   std::set<uint64_t> settled;
@@ -1827,7 +1933,7 @@ void durableHomePlan() {
 
 void durableAdmissionBudget() {
   const auto descriptors = poolDescriptors(0, 1);
-  KJ_REQUIRE(descriptors == 256 + 128);
+  KJ_REQUIRE(descriptors == 256 + 128 + 2);
   const auto hardLimit = descriptors + OTHER_INGRESS_DESCRIPTORS + DESCRIPTORS_PER_WEBSOCKET;
   KJ_REQUIRE(planIngressDescriptors(0, hardLimit - 1, descriptors, 1).webSockets == 0);
   const auto minimal = planIngressDescriptors(0, hardLimit, descriptors, 1);
@@ -2001,6 +2107,58 @@ void peerSessionLiveness() {
     KJ_REQUIRE(kj::runCatchingExceptions([&]() { receiver.receivedPing(); }) != kj::none,
         "a late ping cannot reopen a session");
   }
+}
+
+void callerLeaseTransitions() {
+  auto io = kj::setupAsyncIo();
+  for (bool abandoned: {false, true}) {
+    kj::TimerImpl clock(kj::origin<kj::TimePoint>());
+    auto parent = std::make_shared<RequestLease>(clock);
+    auto child = watchCallerLease(clock, kj::heap<CallerLeaseServer>(parent));
+    io.waitScope.poll();
+    clock.advanceTo(clock.now() + 31 * kj::SECONDS);
+    io.waitScope.poll();
+    KJ_REQUIRE(!child->isClosed() && std::isinf(child->remainingMs()),
+        "a streaming parent grants no independent child drain deadline");
+    auto unsent = child->whenPendingCallInterrupted();
+    if (abandoned) parent->abandon(20 * kj::MILLISECONDS);
+    else parent->beginDrain(20 * kj::MILLISECONDS);
+    io.waitScope.poll();
+    KJ_REQUIRE(child->wasAbandoned() == abandoned && child->remainingMs() <= 20 &&
+        unsent.poll(io.waitScope) == abandoned, "caller cancellation withdraws a preexisting unsent call");
+    clock.advanceTo(clock.now() + 10 * kj::MILLISECONDS);
+    const auto snapshot = snapshotCallerLease(clock, *parent);
+    auto duringDrain = watchCallerLease(clock, kj::heap<CallerLeaseServer>(parent), snapshot);
+    auto backgroundOpen = duringDrain->whenPendingCallInterrupted();
+    io.waitScope.poll();
+    KJ_REQUIRE(!backgroundOpen.poll(io.waitScope),
+        "a new background open must not mistake initial abandonment for a later cancellation");
+    KJ_REQUIRE(duringDrain->remainingMs() <= 10 && !duringDrain->isClosed(),
+        "a later child gets only the remaining parent drain");
+    clock.advanceTo(clock.now() + 11 * kj::MILLISECONDS);
+    io.waitScope.poll();
+    KJ_REQUIRE(parent->isClosed() && child->isClosed() && duringDrain->isClosed());
+    KJ_REQUIRE(backgroundOpen.poll(io.waitScope));
+    auto delayed = watchCallerLease(clock, kj::heap<CallerLeaseServer>(parent), snapshot);
+    KJ_REQUIRE(delayed->isClosed(), "delivery time cannot extend the captured drain deadline");
+  }
+  // A producer-time event may be ahead of this loop's cached timer. Both RPC
+  // and snapshot senders cap the exported remaining drain to thirty seconds.
+  kj::TimerImpl clock(kj::origin<kj::TimePoint>());
+  auto parent = std::make_shared<RequestLease>(clock);
+  parent->beginDrainAt(clock.now() + 5 * kj::SECONDS);
+  KJ_REQUIRE(parent->remainingMs() == 35000);
+  v1::rpc::CallerLease::Client server(kj::heap<CallerLeaseServer>(parent));
+  auto sent = server.waitForDrainRequest().send().wait(io.waitScope);
+  KJ_REQUIRE(sent.getRemainingMs() == 30000);
+  const auto snapshot = snapshotCallerLease(clock, *parent);
+  KJ_REQUIRE(snapshot.deadlineNanos == 30000ll * 1000000);
+  auto child = watchCallerLease(clock, kj::cp(server), snapshot);
+  io.waitScope.poll();
+  KJ_REQUIRE(!child->isClosed() && child->remainingMs() == 30000);
+  clock.advanceTo(clock.now() + 30 * kj::SECONDS);
+  io.waitScope.poll();
+  KJ_REQUIRE(child->isClosed() && !parent->isClosed());
 }
 
 void liveRequestLease() {
@@ -2791,7 +2949,7 @@ void ordinaryResourceAdmission() {
   KJ_REQUIRE(!descriptorLimitError(KJ_EXCEPTION(OVERLOADED, "socket()", strerror(EAGAIN))));
 
   constexpr auto fixed = poolDescriptors(4, 1) + OTHER_INGRESS_DESCRIPTORS;
-  KJ_REQUIRE(invocationSocketLimit(65536, fixed) == 64384);
+  KJ_REQUIRE(invocationSocketLimit(65536, fixed) == 64382);
   InvocationSocketBudget sockets(3);
   KJ_REQUIRE(sockets.open(InvocationSocket::INGRESS));
   KJ_REQUIRE(sockets.open(InvocationSocket::BINDING));
@@ -2863,15 +3021,15 @@ void ingressDescriptorPlan() {
     uint64_t effectiveSoft;
   };
   for (const auto& row : {
-      Case{"low inherited soft", 1024, 524288, 0, 261566, 261566, 524287},
-      Case{"service soft limit", 65536, 65536, 0, 32190, 32190, 65536},
+      Case{"low inherited soft", 1024, 524288, 0, 261565, 261565, 524287},
+      Case{"service soft limit", 65536, 65536, 0, 32189, 32189, 65536},
       Case{"unlimited", UINT64_MAX, UINT64_MAX, 0, UINT32_MAX, UINT32_MAX, UINT64_MAX},
-      Case{"default clamped by hard limit", 1024, 1158, 0, 1, 1, 1157},
-      Case{"one configured slot", 1024, 1158, 5, 1, 1, 1157},
-      Case{"zero configured slots", 1024, 1156, 5, 0, 0, 1024},
-      Case{"above hard limit", 1024, 65536, 40000, 32190, 32190, 65535},
-      Case{"large override", 1024, 65536, 20000, 32190, 20000, 41155},
-      Case{"small override", 1024, 524288, 2, 261566, 2, 1159},
+      Case{"default clamped by hard limit", 1024, 1160, 0, 1, 1, 1159},
+      Case{"one configured slot", 1024, 1160, 5, 1, 1, 1159},
+      Case{"zero configured slots", 1024, 1158, 5, 0, 0, 1024},
+      Case{"above hard limit", 1024, 65536, 40000, 32189, 32189, 65535},
+      Case{"large override", 1024, 65536, 20000, 32189, 20000, 41157},
+      Case{"small override", 1024, 524288, 2, 261565, 2, 1161},
   }) {
     const auto plan = planIngressDescriptors(row.soft, row.hard, pool, row.configured);
     KJ_REQUIRE(plan.descriptorWebSockets == row.descriptorSockets && plan.webSockets == row.sockets &&
@@ -2990,6 +3148,14 @@ void tenantLineTruncation() {
 // A Durable Object call its node's secret dictionary could not take is SECRET_UNAVAILABLE, as at its admission,
 // whether admission or the descriptor finds it; a durable process not ready stays DO_UNAVAILABLE.
 void durableNotSent() {
+  const auto completion = durablePreparationRefusal(true, false, {}, "ready-process");
+  KJ_REQUIRE(completion.status == 503 && completion.code == "OVERLOADED" &&
+      completion.reason == "node completion memory" && completion.notExecuted && completion.retryable,
+      "a denied durable completion reservation must not report an unavailable process");
+  const auto secret = durablePreparationRefusal(false, true, "secret capacity", "ready-process");
+  KJ_REQUIRE(secret.code == "SECRET_UNAVAILABLE" && secret.reason == "secret capacity");
+  const auto process = durablePreparationRefusal(false, false, {}, "unready-process");
+  KJ_REQUIRE(process.code == "DO_UNAVAILABLE" && process.reason.find("unready-process") != std::string::npos);
   KJ_REQUIRE(std::string_view(durableNotSentCode(true)) == "SECRET_UNAVAILABLE");
   KJ_REQUIRE(std::string_view(durableNotSentCode(false)) == "DO_UNAVAILABLE");
   KJ_REQUIRE(acceptsForwardedAlarm(0));
@@ -3156,6 +3322,40 @@ void leases() {
   KJ_REQUIRE(presentsLease(deadline, 2000.125, deadline));
   KJ_REQUIRE(!presentsLease(2000.125, 2000.125, deadline));
 }
+void bindingParent() {
+  kj::EventLoop loop;
+  kj::WaitScope waitScope(loop);
+  kj::TimerImpl timer(kj::origin<kj::TimePoint>());
+  for (unsigned mode: {0u, 1u, 2u, 3u, 4u}) {
+    InvocationLeases leases;
+    auto connection = std::make_shared<RequestLease>(timer);
+    InvocationLeaseState parent{"tree", {4, 2}, 1, 100,
+        std::make_shared<const VersionPins>(), "ingress"};
+    parent.requestLease = connection;
+    const auto generation = leases.add("parent", std::move(parent));
+    leases.holdBudget("parent", generation);
+    auto gate = kj::newPromiseAndFulfiller<void>();
+    // Pause the arrival before CONTROL's authoritative lookup. Closing the
+    // request may leave its budget record alive until the child returns it.
+    auto arrival = gate.promise.then([&] {
+      return validBindingParent(leases.find("parent"), mode == 3 ? "other-tree" : "tree",
+          mode == 4 ? 101 : 100, 0);
+    });
+    KJ_REQUIRE(!arrival.poll(waitScope));
+    if (mode == 1) connection->close();
+    if (mode == 2) leases.discard("parent", generation);
+    gate.fulfiller->fulfill();
+    KJ_REQUIRE(arrival.wait(waitScope) == (mode == 0),
+        "ended or mismatched parent must not authorize a held Binding arrival", mode);
+    if (mode == 1) {
+      KJ_REQUIRE(leases.find("parent") != nullptr && leases.find("parent")->budgetHeld &&
+          leases.find("parent")->budget.remaining == 4,
+          "retained accounting must neither reopen authority nor debit a refused child");
+      KJ_REQUIRE(leases.releaseBudget("parent", generation, 0) && !leases.find("parent"));
+    }
+  }
+}
+
 void treeLease() {
   struct Parent { double expiresAtMonotonicMs; std::string ingressServerId; };
   const Parent root{116947232.28310399, "first-ingress"};
@@ -4039,6 +4239,7 @@ int main(int argc, char* argv[]) {
   else if (name == "admission-credit-lifetime") admissionCreditLifetime();
   else if (name == "peer-half-close") { peerHalfClose(); httpReadBeforeFin(); }
   else if (name == "peer-session-liveness") peerSessionLiveness();
+  else if (name == "caller-lease-transitions") callerLeaseTransitions();
   else if (name == "live-request-lease") liveRequestLease();
   else if (name == "invocation-lease-lifecycle") invocationLeaseLifecycle();
   else if (name == "invocation-lease-websocket-log-event") invocationLeaseSocketLogEvent();
@@ -4054,6 +4255,7 @@ int main(int argc, char* argv[]) {
   else if (name == "memory-events") memoryEvents();
   else if (name == "trial-verdicts") trialVerdicts();
   else if (name == "leases") leases();
+  else if (name == "binding-parent") bindingParent();
   else if (name == "tree-lease") treeLease();
   else if (name == "budget") budget();
   else if (name == "identity") identity();

@@ -104,7 +104,7 @@ public:
   ProcessPool(ProcessPoolConfig config,
       std::string directory, std::string bindingAddress, std::string sourceAddress,
       kj::AsyncIoProvider& provider, kj::UnixEventPort& eventPort, const kj::HttpHeaderTable& headers,
-      Suspects& suspects, uint64_t configuredNodeMemory = 0);
+      Suspects& suspects, uint64_t configuredNodeMemory = 0, std::vector<std::string> bindingAddresses = {});
   ~ProcessPool() noexcept(false);
   kj::Promise<void> run();
   // The pool keeps the admission of a durable request until its open has a receipt. An admission ends with calls into
@@ -197,8 +197,12 @@ public:
       const std::shared_ptr<ProcessCall>& call, uint64_t leaseGeneration);
   std::shared_ptr<ControlNativeExecution<ProcessCall>> prepareDirectExecution(
       const std::shared_ptr<ProcessCall>& call, uint64_t leaseGeneration);
-  void bindExecutionHttp(const ExecutionGrant& grant, ExecutionHttpCallbacks callbacks);
+  void bindExecutionHttp(const ExecutionGrant& grant, ExecutionHttpCallbacks callbacks, bool awaitReceipt = false);
   void cancelDirectExecution(std::shared_ptr<ControlNativeExecution<ProcessCall>> owner) noexcept;
+  // CONTROL-only hold settlement. The callback stays here; the grant carries
+  // its existing reserved terminal publisher. True means positive non-send.
+  void bindExecutionTerminal(ExecutionReturnId id, std::function<void(bool)> callback);
+  void detachExecutionHttp(ExecutionReturnId id);
   // CONTROL-only: consume already-published native facts before interpreting a
   // transport failure. Does not poll the transport or create retry authority.
   void drainExecutionReports();

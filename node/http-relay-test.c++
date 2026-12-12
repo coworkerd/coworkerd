@@ -9,6 +9,7 @@
 namespace {
 struct State {
   std::string bytes;
+  uint status = 200;
   unsigned writersClosed = 0, backendDestroyed = 0, completed = 0, late = 0, headers = 0;
   bool aborted = false;
   kj::Own<kj::PromiseFulfiller<void>> release;
@@ -49,7 +50,7 @@ public:
   explicit Response(State& state): state(state) {}
   kj::Own<kj::AsyncOutputStream> send(unsigned int status, kj::StringPtr, const kj::HttpHeaders&,
       kj::Maybe<uint64_t>) override {
-    KJ_REQUIRE(status == 200);
+    KJ_REQUIRE(status == state.status);
     ++state.headers;
     return kj::heap<Output>(state);
   }
@@ -69,7 +70,7 @@ public:
     if (mode == KNOWN) length = 3;
     if (mode == EMPTY) length = uint64_t(0);
     if (mode == EARLY_FAILURE) length = 10;
-    auto output = response.send(200, "OK", headers, length);
+    auto output = response.send(state.status, "Fixture response", headers, length);
     if (mode == DUPLEX) { co_await input.pumpTo(*output); co_return; }
     if (mode != EMPTY && method != kj::HttpMethod::HEAD)
       co_await output->write(kj::StringPtr("abc").asBytes());
@@ -158,8 +159,9 @@ void duplexAndCancel(kj::WaitScope& wait) {
   KJ_REQUIRE(canceled.backendDestroyed == 1 && canceled.writersClosed == 1 && canceled.completed == 0);
 }
 void executionLifecycle(kj::WaitScope& wait) {
-  for (int scenario = 0; scenario < 6; ++scenario) {
+  for (uint status: {200u, 503u}) for (int scenario = 0; scenario < 6; ++scenario) {
     State state;
+    state.status = status;
     Errors errors; kj::TaskSet tasks(errors);
     kj::HttpHeaderTable table;
     kj::TimerImpl timer(kj::origin<kj::TimePoint>() + 100 * kj::SECONDS);
@@ -169,7 +171,7 @@ void executionLifecycle(kj::WaitScope& wait) {
     coworkerd::OpenEvent opened{nullptr, kj::READY_NOW};
     opened.httpEvents = {
       [&] { ++starts; }, [&] { ++finishes; },
-      [&](uint status, kj::StringPtr code) { KJ_REQUIRE(status == 200 && code.size() == 0); ++outcomes; }
+      [&](uint reported, kj::StringPtr code) { KJ_REQUIRE(reported == status && code.size() == 0); ++outcomes; }
     };
     opened.responseCompleted = [&](int64_t at) {
       ++responses; responseAt = at;
@@ -207,12 +209,25 @@ void executionLifecycle(kj::WaitScope& wait) {
       }
       KJ_REQUIRE(finishes == 1 && outcomes == 0 && responses == 0 && releases == 1 &&
           releaseAt == 102'000'000'000ll && state.backendDestroyed == 1 && state.writersClosed == 1,
-          "cancel/failure releases HTTP exactly once without claiming a completed response");
+          "CONTROL classification owns a failed response's status and limit code");
       KJ_REQUIRE(scenario == 3 ? lease->isClosed() : lease->wasAbandoned());
     } else {
       KJ_REQUIRE(kj::runCatchingExceptions([&] { pending.wait(wait); }) != kj::none);
       KJ_REQUIRE(starts == 0 && finishes == 1 && outcomes == 0 && responses == 0 && releases == 1);
     }
+  }
+  // SQL cancellation follows backend failure/cancel, not a completed response.
+  kj::TimerImpl timer(kj::origin<kj::TimePoint>() + 100 * kj::SECONDS);
+  for (bool cancel: {false, true}) {
+    State state; kj::HttpHeaderTable table;
+    unsigned canceled = 0;
+    coworkerd::ExecutionHttpService service(kj::heap<Backend>(state, cancel ? Backend::UNKNOWN : Backend::DUPLEX),
+        {}, timer, {}, [&] { ++canceled; });
+    Input input("sql"); Response response(state);
+    auto request = service.request(kj::HttpMethod::POST, "http://test/", kj::HttpHeaders(table), input, response);
+    if (cancel) { KJ_REQUIRE(!request.poll(wait)); request = nullptr; }
+    else request.wait(wait);
+    KJ_REQUIRE(canceled == (cancel ? 1 : 0));
   }
   // One grant authorizes one HTTP operation, even when its first request has
   // completed and the caller still retains the service capability.
@@ -220,7 +235,7 @@ void executionLifecycle(kj::WaitScope& wait) {
   kj::HttpHeaderTable table;
   unsigned starts = 0, finishes = 0;
   coworkerd::ExecutionHttpService service(kj::heap<Backend>(state, Backend::DUPLEX),
-      {[&] { ++starts; }, [&] { ++finishes; }, {}}, {});
+      {[&] { ++starts; }, [&] { ++finishes; }, {}}, timer, {});
   Input input("once"); Response client(state);
   service.request(kj::HttpMethod::POST, "http://test/", kj::HttpHeaders(table), input, client).wait(wait);
   Input second("twice");

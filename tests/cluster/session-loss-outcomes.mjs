@@ -97,7 +97,8 @@ export async function sessionLossOutcomes(cluster) {
   const partials = [];
   try {
     for (const call of calls) {
-      call.response = fetch(url + '?stage=' + call.stage + '&marker=' + call.marker, {signal});
+      call.response = fetch(url + '?stage=' + call.stage + '&marker=' + call.marker,
+        {signal, headers: {connection: 'close'}});
       call.response.catch(() => {});
     }
     const before = await eventually('all six handlers entered and both ledger writes completed', async () => {
@@ -129,9 +130,20 @@ export async function sessionLossOutcomes(cluster) {
       assert.equal(row.openAttempts[0].outcome, 'prepared');
       return {marker: call.marker, stage: call.stage, invocationId: row.invocationId, open: row.openAttempts[0]};
     });
-    const session = captured[0].open;
-    assert.ok(captured.every(row => row.open.owner === session.owner &&
-      row.open.session === session.session && row.open.ownerIncarnation === session.ownerIncarnation));
+    // Receiving loops own separate sessions to this same process. Losing the
+    // process must preserve the outcome of every call, on every such session.
+    const loops = Number(cluster.nodeEnvironment?.(node)?.COWORKERD_FORWARDING_LOOPS_FOR_TEST ?? 0);
+    const sessions = new Map();
+    for (const row of captured) {
+      const {nodeOwner, owner, session, ownerIncarnation} = row.open;
+      assert.ok(Number.isInteger(nodeOwner) && (loops ? nodeOwner >= 1 && nodeOwner <= loops : nodeOwner === 0));
+      assert.ok(owner > 0 && session > 0 && ownerIncarnation > 0);
+      const identity = {owner, session, ownerIncarnation};
+      if (sessions.has(nodeOwner)) assert.deepEqual(identity, sessions.get(nodeOwner));
+      else sessions.set(nodeOwner, identity);
+      console.log(JSON.stringify({event: 'session-loss-before-kill', ...row}));
+    }
+    assert.ok(sessions.size >= Math.min(loops || 1, 2), 'exercise multiple receiving owners when enabled');
     await cluster.compose(['exec', '-T', node, 'sh', '-c', 'kill -KILL "$1"', 'sh', String(original.pid)]);
     for (const call of calls) {
       if (call.stage === 'partial') {

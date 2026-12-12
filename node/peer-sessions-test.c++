@@ -445,7 +445,8 @@ void testNonceReplay() {
   };
 
   coworkerd::ForwardingLoops loops(*io.lowLevelProvider, ingressOwner, factory, routing,
-      "127.0.0.1:0", 2, coworkerd::ServerConfig::TcpKeepalive{}, sockets, memory, std::move(peerConfig));
+      "127.0.0.1:0", 2, coworkerd::ServerConfig::TcpKeepalive{}, sockets, memory, nullptr,
+      std::vector<std::string>{}, std::move(peerConfig));
   const auto peerAddr = "127.0.0.1:" + std::to_string(loops.peerPort());
 
   // 1. Concurrent presentation of the EXACT same signed CONNECT nonce across 2 clients.
@@ -531,7 +532,8 @@ void testKeyRetirement() {
   };
 
   coworkerd::ForwardingLoops loops(*io.lowLevelProvider, ingressOwner, factory, routing,
-      "127.0.0.1:0", 2, coworkerd::ServerConfig::TcpKeepalive{}, sockets, memory, std::move(peerConfig));
+      "127.0.0.1:0", 2, coworkerd::ServerConfig::TcpKeepalive{}, sockets, memory, nullptr,
+      std::vector<std::string>{}, std::move(peerConfig));
   const auto peerAddr = "127.0.0.1:" + std::to_string(loops.peerPort());
 
   // 1. Open a session authenticated with k1 (active before retirement).
@@ -1120,7 +1122,8 @@ void testPurposeAndBudget() {
   // Part 1: Inbound session budget & descriptor math.
   {
     KJ_REQUIRE(coworkerd::forwardingFixedDescriptors(0) == 0);
-    KJ_REQUIRE(coworkerd::forwardingFixedDescriptors(2) > 0);
+    KJ_REQUIRE(coworkerd::forwardingFixedDescriptors(1) == 7);
+    KJ_REQUIRE(coworkerd::forwardingFixedDescriptors(2) == 16);
     KJ_REQUIRE(coworkerd::PEER_INBOUND_STEADY_PER_PEER == 18);
     KJ_REQUIRE(coworkerd::PEER_INBOUND_MAX_PER_PEER == 36);
     KJ_REQUIRE(coworkerd::peerInboundSessionCapacity(1) == 4 * 36);
@@ -1277,7 +1280,8 @@ void testPurposeAndBudget() {
   };
 
   coworkerd::ForwardingLoops loops(*io.lowLevelProvider, ingressOwner, factory, routing,
-      "127.0.0.1:0", 2, coworkerd::ServerConfig::TcpKeepalive{}, sockets, memory, std::move(peerConfig));
+      "127.0.0.1:0", 2, coworkerd::ServerConfig::TcpKeepalive{}, sockets, memory, nullptr,
+      std::vector<std::string>{}, std::move(peerConfig));
   const auto peerAddr = "127.0.0.1:" + std::to_string(loops.peerPort());
 
   coworkerd::MemberDirectoryView dir;
@@ -1383,7 +1387,8 @@ void testPurposeAndBudget() {
           openAuth, factory, *headerTable, legacyHooks, peerMailbox));
     };
     coworkerd::ForwardingLoops hostLoops(*io.lowLevelProvider, ingressOwner, factory, routing,
-        "127.0.0.1:0", 2, coworkerd::ServerConfig::TcpKeepalive{}, sockets, memory, std::move(hostCfg));
+        "127.0.0.1:0", 2, coworkerd::ServerConfig::TcpKeepalive{}, sockets, memory, nullptr,
+        std::vector<std::string>{}, std::move(hostCfg));
     KJ_REQUIRE(hostLoops.peerPort() != 0, "hostname peerListenAddress must resolve and bind");
     const auto hostPeerAddr = "localhost:" + std::to_string(hostLoops.peerPort());
     auto netAddr = io.provider->getNetwork().parseAddress(hostPeerAddr.c_str()).wait(io.waitScope);
@@ -1862,7 +1867,8 @@ void testIngressPeerForward() {
   };
 
   auto loops = std::make_unique<coworkerd::ForwardingLoops>(*io.lowLevelProvider, owner, factory, routing,
-      "127.0.0.1:0", 2, coworkerd::ServerConfig::TcpKeepalive{}, sockets, memory, std::move(peerConfig));
+      "127.0.0.1:0", 2, coworkerd::ServerConfig::TcpKeepalive{}, sockets, memory, nullptr,
+      std::vector<std::string>{}, std::move(peerConfig));
   const auto ingressAddr = "127.0.0.1:" + std::to_string(loops->port());
   auto addr = io.provider->getNetwork().parseAddress(ingressAddr.c_str()).wait(io.waitScope);
   auto client = kj::newHttpClient(timer, *headerTable, *addr);
@@ -2404,7 +2410,8 @@ void testLeaseAndJsRpc() {
         budgetReturns, watchControlCallerLease, obs));
   };
   coworkerd::ForwardingLoops receiver(*io.lowLevelProvider, recvIngressOwner, factory, routing,
-      "127.0.0.1:0", 2, coworkerd::ServerConfig::TcpKeepalive{}, sockets, memory, std::move(recvPeerCfg));
+      "127.0.0.1:0", 2, coworkerd::ServerConfig::TcpKeepalive{}, sockets, memory, nullptr,
+        std::vector<std::string>{}, std::move(recvPeerCfg));
   auto runningReceiver = receiver.run(timer).eagerlyEvaluate([](kj::Exception&&) {});
   const auto recvPeerAddr = "127.0.0.1:" + std::to_string(receiver.peerPort());
 
@@ -2475,7 +2482,7 @@ void testLeaseAndJsRpc() {
     // Wait until preparePeerInvocation is suspended on CONTROL, then end the caller lease!
     timer.timeoutAfter(3 * kj::SECONDS, kj::mv(entered.promise)).wait(io.waitScope);
     manualLeasePtr->endNow();
-    // Wait until the receiver loop's watchLoopCallerLease RPCs have arrived and been answered.
+    // Wait until the receiver loop's watchCallerLease RPCs have arrived and been answered.
     for (int i = 0; i < 60 && (!manualLeasePtr->drainSeen || !manualLeasePtr->endSeen); ++i) {
       timer.afterDelay(5 * kj::MILLISECONDS).wait(io.waitScope);
     }
@@ -2813,7 +2820,8 @@ void testLeaseAndJsRpc() {
           openAuth, factory, *headerTable, senderLegacyHooks, senderPeerMailbox));
     };
     coworkerd::ForwardingLoops sender(*io.lowLevelProvider, senderOwner, factory, routing,
-        "127.0.0.1:0", 2, coworkerd::ServerConfig::TcpKeepalive{}, sockets, memory, std::move(senderCfg));
+        "127.0.0.1:0", 2, coworkerd::ServerConfig::TcpKeepalive{}, sockets, memory, nullptr,
+        std::vector<std::string>{}, std::move(senderCfg));
     const auto senderIngressAddr = "127.0.0.1:" + std::to_string(sender.port());
     auto netAddr = io.provider->getNetwork().parseAddress(senderIngressAddr.c_str()).wait(io.waitScope);
 
