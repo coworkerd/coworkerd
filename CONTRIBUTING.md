@@ -83,7 +83,11 @@ after GitHub creates the draft, inspect the draft before retrying.
 
 The `CI` workflow runs on every pull request and on pushes to `main`, on GitHub-hosted Ubuntu 24.04 x86_64
 and macOS 26 arm64 runners. The required **`Build and unit tests (linux-x86_64)`** check waits for
-the Linux build, unit tests and every [cluster integration shard](tests/cluster/README.md).
+the Linux build, unit tests and every [cluster integration shard](tests/cluster/README.md). The shards start when
+a build job of their own has uploaded the daemons; they do not wait for the unit tests.
+A pull request that changes only documents (`docs/` and `*.md`; `docs/guide/compat.md` counts as code, because a
+cluster case compares it with the product) runs a document check instead of the builds and the cluster, and the
+required check passes on that.
 **`Build and unit tests (macos-arm64)`** reports the macOS job independently.
 Both runners build the daemons with `scripts/build.sh` and run the `check` target. The Ubuntu runner also builds the
 Linux launcher. Build dependencies come from Ubuntu or the macOS runner image, with the pinned Cap'n Proto source
@@ -202,6 +206,36 @@ prepared as section 4 describes runs it with `docker-compose.sandbox.yml`) and o
 
 The [cluster integration suite](tests/cluster/README.md) starts its own three-node cluster and object store. Use its
 runner to check all cases, one case or a shard on Linux.
+
+## What to test before a review
+
+Every pull request gets the full run from the hosted checks: the build, the unit and component tests and all cluster
+shards, on its merge with `main`. What an author is asked to add to that is small on purpose.
+
+Asked for:
+
+- **A new cluster case** passes ten times in a row, run by its name
+  (`node tests/cluster/run.mjs "$kernel" <case>`; the runner gives each node its two-CPU quota).
+- **A change to an existing cluster case, or to the code a case is there for**: ten runs of the cases it touches.
+- **A new unit or component test** has one mutation check: break the line the test is there for, see the test fail,
+  restore the line.
+- **New state that more than one thread reads or writes**: its tests join the ThreadSanitizer set
+  (`scripts/check-routing-tsan.sh`).
+- **A test that failed once and passed on a repeat** is a finding. Name it in the pull request or open an issue; it is
+  settled before the merge.
+
+The pull request says what was run and what came out, in a few lines. The output of a failing run goes into the pull
+request or the issue.
+
+Not asked for:
+
+- A local run of the whole cluster suite. The hosted shards do that in parallel on every push.
+- More than ten repeats, repeats of cases the change does not touch, or a mutation check for every step of a change.
+- Records of the host, hashes of the source or of built files, or archives of test output.
+- Measurements, unless the issue asks for one. A reading an issue asks for is taken once, with its commands beside it.
+
+Open the pull request as a draft as soon as there is something to read. A question is settled sooner on a draft than
+after a long local run.
 
 ## Taking an issue
 
