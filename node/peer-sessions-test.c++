@@ -12,6 +12,7 @@
 #include "peer-session-budget.h"
 #include "peer-session-pool.h"
 #include "rpc-clock.h"
+#include "rpc-error.h"
 #include "support.h"
 #include "coworkerd.capnp.h"
 
@@ -2366,25 +2367,12 @@ void testLeaseAndJsRpc(bool objectOnly = false) {
     kj::Maybe<kj::Own<kj::PromiseFulfiller<void>>> objectCanContinue, objectDispatchEntered;
     kj::Maybe<kj::Promise<void>> objectExit;
     std::shared_ptr<coworkerd::RequestLease> latestControlLease;
+    bool initialControlAbandoned = false;
   } obs;
 
-  auto watchControlCallerLease = [&](rpc::CallerLease::Client caller) {
-    auto lease = std::make_shared<coworkerd::RequestLease>(timer);
+  auto watchControlCallerLease = [&](rpc::CallerLease::Client caller, coworkerd::CallerLeaseSnapshot initial) {
+    auto lease = coworkerd::watchCallerLease(timer, kj::mv(caller), initial);
     std::weak_ptr<coworkerd::RequestLease> weak = lease;
-    auto drain = caller.waitForDrainRequest().send().then([weak](auto result) {
-      if (auto current = weak.lock()) {
-        const auto remaining = result.getRemainingMs();
-        const auto duration = static_cast<int64_t>(remaining * 1000000) * kj::NANOSECONDS;
-        if (result.getAbandoned()) current->abandon(duration);
-        else current->beginDrain(duration);
-      }
-    });
-    auto ended = caller.waitForEndRequest().send().ignoreResult().then([weak]() {
-      if (auto current = weak.lock()) current->close();
-    });
-    lease->watchCaller(kj::joinPromisesFailFast(kj::arr(kj::mv(drain), kj::mv(ended))).catch_([weak](kj::Exception&&) {
-      if (auto current = weak.lock()) current->close();
-    }));
     kernelTasks.add(lease->whenClosing().then([&obs, weak]() {
       if (auto current = weak.lock()) {
         ++obs.drainCalls;
@@ -2437,7 +2425,8 @@ void testLeaseAndJsRpc(bool objectOnly = false) {
         std::shared_ptr<coworkerd::NativeExecutionByteBudget> memory,
         coworkerd::NativeStartReports& starts,
         coworkerd::ExecutionBudgetReturns& budgets,
-        std::function<std::shared_ptr<coworkerd::RequestLease>(rpc::CallerLease::Client)> watchLease,
+        std::function<std::shared_ptr<coworkerd::RequestLease>(rpc::CallerLease::Client,
+            coworkerd::CallerLeaseSnapshot)> watchLease,
         ControlObs& obs)
         : auth(auth), factory(factory), table(table), mailbox(std::move(mailbox)),
           objectMailbox(std::move(objectMailbox)),
@@ -2472,7 +2461,8 @@ void testLeaseAndJsRpc(bool objectOnly = false) {
       auto req = mailbox->take(context.getParams().getTicket());
       KJ_REQUIRE(req != nullptr);
       if (context.getParams().hasCallerLease()) {
-        obs.latestControlLease = watchLease(context.getParams().getCallerLease());
+        obs.latestControlLease = watchLease(context.getParams().getCallerLease(), req->callerLeaseState);
+        obs.initialControlAbandoned = obs.latestControlLease->wasAbandoned();
       }
       if (obs.gatePrepare.exchange(false)) {
         auto pair = kj::newPromiseAndFulfiller<void>();
@@ -2557,7 +2547,8 @@ void testLeaseAndJsRpc(bool objectOnly = false) {
     std::shared_ptr<coworkerd::NativeExecutionByteBudget> memory;
     coworkerd::NativeStartReports& starts;
     coworkerd::ExecutionBudgetReturns& budgets;
-    std::function<std::shared_ptr<coworkerd::RequestLease>(rpc::CallerLease::Client)> watchLease;
+    std::function<std::shared_ptr<coworkerd::RequestLease>(rpc::CallerLease::Client,
+            coworkerd::CallerLeaseSnapshot)> watchLease;
     ControlObs& obs;
   };
 
@@ -2612,31 +2603,58 @@ void testLeaseAndJsRpc(bool objectOnly = false) {
   directory.publish(dir);
 
   if (objectOnly) {
-    auto openObject = [&](rpc::PeerServer::Client peer) {
+    auto openObject = [&](rpc::PeerServer::Client peer, double remainingMs = 5000,
+        const std::shared_ptr<coworkerd::RequestLease>& caller = {}) {
       auto request = peer.openObjectInvocationRequest();
-      request.initInvocation().setRemainingMs(5000);
+      auto invocation = request.initInvocation();
+      invocation.setRemainingMs(remainingMs);
+      if (caller) invocation.setCallerLease(kj::heap<coworkerd::CallerLeaseServer>(caller));
       auto response = request.send().wait(io.waitScope);
       auto result = response.getResult();
       KJ_REQUIRE(result.isAccepted());
       return result.getAccepted();
     };
-    auto untilSettled = [&](uint64_t count) {
+    auto untilSettled = [&](uint64_t count, const char* reason = "peer object preparation must settle exactly once") {
       const auto deadline = timer.now() + 2 * kj::SECONDS;
       while (obs.objectSettlements < count && timer.now() < deadline)
         timer.afterDelay(kj::MILLISECONDS).wait(io.waitScope);
-      KJ_REQUIRE(obs.objectSettlements == count, "peer object preparation must settle exactly once");
+      KJ_REQUIRE(obs.objectSettlements == count, reason);
     };
+    uint64_t settled = 0;
+    for (const bool leaseEndsFirst : {false, true}) {
+      auto wire = sendSignedConnect(io.provider->getNetwork(), timer, *headerTable, recvPeerAddr, {}).wait(io.waitScope);
+      KJ_REQUIRE(wire.statusCode == 200);
+      coworkerd::CoarseTwoPartyClient client(*wire.connection);
+      const auto baseline = memory->snapshot();
+      auto caller = std::make_shared<coworkerd::RequestLease>(timer);
+      auto dispatcher = openObject(client.bootstrap().castAs<rpc::PeerServer>(),
+          leaseEndsFirst ? 5000 : 500, caller);
+      KJ_REQUIRE(memory->snapshot() != baseline, "the unused dispatcher must hold its reservations");
+      if (leaseEndsFirst) caller->close();
+      untilSettled(++settled, "unused peer object dispatcher must settle on expiry");
+      const auto wait = timer.now() + 2 * kj::SECONDS;
+      while (memory->snapshot() != baseline && timer.now() < wait) {
+        timer.afterDelay(kj::MILLISECONDS).wait(io.waitScope);
+      }
+      KJ_REQUIRE(memory->snapshot() == baseline, "an expired dispatcher must return all reservations while retained");
+      KJ_REQUIRE(obs.objectRoutes == settled && obs.objectDispatches == 0 && kernelState.opens == 0);
+      KJ_REQUIRE(nativeStarts.size() == 0 && budgetReturns.size() == 0);
+      auto opened = dispatcher.getHttpServiceRequest().send().getHttp();
+      auto failure = opened.whenResolved().then([] { return std::string(); },
+          [](kj::Exception&& error) { return coworkerd::rpcFailureCode(error); });
+      KJ_REQUIRE(timer.timeoutAfter(2 * kj::SECONDS, kj::mv(failure)).wait(io.waitScope) == "LEASE_EXPIRED");
+    }
     {
       auto wire = sendSignedConnect(io.provider->getNetwork(), timer, *headerTable, recvPeerAddr, {}).wait(io.waitScope);
       KJ_REQUIRE(wire.statusCode == 200);
       coworkerd::CoarseTwoPartyClient client(*wire.connection);
       auto peer = client.bootstrap().castAs<rpc::PeerServer>();
       auto dispatcher = openObject(peer);
-      KJ_REQUIRE(obs.objectRoutes == 1 && obs.objectDispatches == 0 && kernelState.opens == 0,
+      KJ_REQUIRE(obs.objectRoutes == settled + 1 && obs.objectDispatches == 0 && kernelState.opens == 0,
           "acknowledging an object route must not trigger a native open");
       // A cancelled call drops the dispatcher while CONTROL waits for its use.
     }
-    untilSettled(1);
+    untilSettled(++settled);
     KJ_REQUIRE(obs.objectDispatches == 0 && nativeStarts.size() == 0 && budgetReturns.size() == 0);
 
     {
@@ -2654,7 +2672,7 @@ void testLeaseAndJsRpc(bool objectOnly = false) {
       wire.connection->abortRead();
       wire.connection->shutdownWrite();
     }
-    untilSettled(2);
+    untilSettled(++settled);
     KJ_IF_SOME(late, obs.objectCanContinue) {
       KJ_REQUIRE(!late->isWaiting() && kernelState.opens == 0,
           "peer loss must cancel a pending grant, even if preparation later continues");
@@ -2677,7 +2695,7 @@ void testLeaseAndJsRpc(bool objectOnly = false) {
       KJ_REQUIRE(timer.timeoutAfter(2 * kj::SECONDS, kj::mv(refused)).wait(io.waitScope),
           "drain must withdraw a peer object with a held native open reply");
     }
-    untilSettled(3);
+    untilSettled(++settled);
     KJ_REQUIRE(kernelState.opens == 1);
     KJ_IF_SOME(reply, kernelState.releaseOpen) {
       if (reply->isWaiting()) reply->fulfill();
@@ -2709,8 +2727,8 @@ void testLeaseAndJsRpc(bool objectOnly = false) {
       auto received = timer.timeoutAfter(2 * kj::SECONDS, kj::mv(response.response)).wait(io.waitScope);
       KJ_REQUIRE(received.statusCode == 200 && received.body->readAllText().wait(io.waitScope) == "waituntil");
     }
-    untilSettled(4);
-    KJ_REQUIRE(obs.objectRoutes == 4 && obs.objectDispatches == 3 && kernelState.opens == 2);
+    untilSettled(++settled);
+    KJ_REQUIRE(obs.objectRoutes == settled && obs.objectDispatches == 3 && kernelState.opens == 2);
     // Drain cuts subsequent accepts without replaying the earlier open.
     receiver.beginDrain();
     receiver.stopAccepting();
@@ -3196,6 +3214,59 @@ void testLeaseAndJsRpc(bool objectOnly = false) {
       KJ_REQUIRE(kernelState.uploadBodyCanceled.load(),
           "mid-upload disconnect must cancel receiver request body stream");
     }
+  }
+
+  // The initial state crosses the receiving loop and its owned CONTROL mailbox
+  // before either can receive a drain notice from the origin.
+  {
+    class EndOnlyLease final: public rpc::CallerLease::Server {
+    public:
+      explicit EndOnlyLease(kj::Promise<void> end): end(kj::mv(end)) {}
+      kj::Promise<void> waitForDrain(WaitForDrainContext) override { return kj::NEVER_DONE; }
+      kj::Promise<void> waitForEnd(WaitForEndContext) override { return kj::mv(end); }
+    private:
+      kj::Promise<void> end;
+    };
+    coworkerd::DirectPeerAuthClient directAuth(openAuth, *headerTable);
+    coworkerd::PeerSessionPool directPool(io.provider->getNetwork(), timer, *headerTable, directory,
+        directAuth, sockets, coworkerd::PEER_PURPOSE_CALLS, 0);
+    auto sess = directPool.getSession("node-b", recvPeerAddr, recvPeerAddr + "#1", 3000).wait(io.waitScope);
+    auto ended = kj::newPromiseAndFulfiller<void>();
+    auto entered = kj::newPromiseAndFulfiller<void>();
+    obs.prepareEntered = kj::mv(entered.fulfiller);
+    obs.gatePrepare = true;
+    const auto opensBefore = kernelState.opens.load();
+    auto req = sess->client().openInvocationRequest();
+    auto inv = req.initInvocation();
+    inv.setWorkerId("t/w"); inv.setVersionId("v1");
+    inv.setContentHash(KEY1_SECRET.c_str()); inv.setDefinitionHash(KEY1_SECRET.c_str());
+    inv.setTreeId("tree-already-abandoned"); inv.setOriginServerId("node-a");
+    inv.setIngressRoot(false); inv.setIngressServerId("node-a"); inv.setAlreadyPlaced(true);
+    inv.setRemainingMs(5000);
+    inv.setCallerLease(kj::heap<EndOnlyLease>(kj::mv(ended.promise)));
+    auto origin = std::make_shared<coworkerd::RequestLease>(timer);
+    origin->abandon(5 * kj::SECONDS);
+    coworkerd::writeCallerLeaseState(timer, coworkerd::snapshotCallerLease(timer, *origin),
+        inv.initCallerLeaseState());
+    auto pin = inv.initVersionPins(1)[0];
+    pin.setWorkerId("t/w"); pin.setVersionId("v1");
+    pin.setContentHash(KEY1_SECRET.c_str()); pin.setDefinitionHash(KEY1_SECRET.c_str());
+    auto opening = req.send();
+    timer.timeoutAfter(3 * kj::SECONDS, kj::mv(entered.promise)).wait(io.waitScope);
+    KJ_REQUIRE(obs.initialControlAbandoned,
+        "CONTROL must see initial abandonment synchronously before its first wait");
+    auto pending = obs.latestControlLease->whenPendingCallInterrupted();
+    timer.afterDelay(50 * kj::MILLISECONDS).wait(io.waitScope);
+    KJ_REQUIRE(!pending.poll(io.waitScope) && obs.latestControlLease->remainingMs() < 5000,
+        "CONTROL keeps a new pending call and charges time spent in its handoff");
+    KJ_IF_SOME(release, obs.releasePrepare) { release->fulfill(); obs.releasePrepare = kj::none; }
+    auto opened = timer.timeoutAfter(3 * kj::SECONDS, kj::mv(opening)).wait(io.waitScope);
+    KJ_REQUIRE(opened.getResult().isAccepted() && kernelState.opens.load() == opensBefore + 1,
+        "a new remote call during abandonment reaches native execution");
+    ended.fulfiller->fulfill();
+    timer.timeoutAfter(3 * kj::SECONDS, obs.latestControlLease->whenClosed()).wait(io.waitScope);
+    KJ_REQUIRE(pending.poll(io.waitScope), "the origin's end still reaches CONTROL through the loop");
+    obs.latestControlLease.reset();
   }
 
   std::cout << "[pass] lease-and-rpc" << std::endl;

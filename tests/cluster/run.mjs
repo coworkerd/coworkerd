@@ -54,6 +54,7 @@ import { acceptingControlStall } from './accepting-control-stall.mjs';
 import { remoteObjectControlStall } from './remote-object-control-stall.mjs';
 import { configureLocalHttpRelay, forwardingLoopHttpDrain, localHttpRelay } from './local-http-relay.mjs';
 import { forwardedChildWaitUntil, forwardingLoopWebSocket } from './forwarding-loop.mjs';
+import { remoteCallerLease } from './remote-caller-lease.mjs';
 import { syscallRegression } from './syscall-cases.mjs';
 import { tenantLogDelivery } from './tenant-log-delivery.mjs';
 import { sessionLossOptions, sessionLossOutcomes } from './session-loss-outcomes.mjs';
@@ -242,6 +243,17 @@ function defaultSuites() {
       configureNode: () => ({ ingressPlacement: true, processPool: { count: 1 }, durableObjects: { processes: 0 } }),
       nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: '2' }),
     } },
+    ...['object', 'service'].map(kind => ({
+      selected: [[`remote-caller-lease-${kind}-2`, cluster => remoteCallerLease(cluster, kind, 2)]],
+      options: {
+        objectDrainGate: kind === 'object',
+        nodeComposeResources: { cpus: 2 },
+        configureNode: () => ({ ingressPlacement: false,
+          placement: { subcalls: 'home', homeProbability: 1 },
+          processPool: { count: 1 }, durableObjects: { processes: 1, peers: 0 } }),
+        nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: '2' }),
+      },
+    })),
     {
       selected: [['forwarded-child-wait-until-2', forwardedChildWaitUntil]],
       options: {
