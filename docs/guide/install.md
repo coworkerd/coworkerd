@@ -685,6 +685,10 @@ Some settings have no field in the file and are set only this way: `COWORKERD_LE
 the limits on a package's assets, `COWORKERD_ASSET_MAX_COUNT` (`20000`), `COWORKERD_ASSET_MAX_FILE_BYTES` (25 MiB) and `COWORKERD_ASSET_MAX_TOTAL_BYTES` (100 MiB); and the log buffers `COWORKERD_LOG_BUFFER_BYTES` and `COWORKERD_WORKERD_LOG_BUFFER_BYTES` (4 MiB each).
 Names ending in `_FOR_TEST` are for tests only.
 
+On Linux, a node reserves each ingress and peer TCP port in its network namespace until it exits.
+Two nodes in the same network namespace must use different ports, even when their bind addresses differ.
+This applies to IPv4 and IPv6, including wildcard addresses.
+
 **The image's entry point script** writes a configuration file from environment variables (to `config.json` in the stack directory `COWORKERD_STACK_DIR`, by default `/var/lib/coworkerd`) and then starts: `COWORKERD_NODE_ID` and
 `COWORKERD_STORAGE_ENDPOINT` (these two are required), `COWORKERD_STORAGE_BUCKET`, `COWORKERD_STORAGE_REGION`,
 `COWORKERD_STORAGE_CREDENTIALS_FILE` (by default `server.json`, the node's own identity, in the secrets directory), `COWORKERD_SECRETS_KEY_FILE` (by default `secrets-key.json` there; the node does not start without it),

@@ -7014,42 +7014,6 @@ private:
   std::shared_ptr<PeerSocketHandoffAttempt> attempt;
 };
 
-// One peer's end of this node's Durable Object log, over the signed peer session: the calls of a stream of their own,
-// so that the records never queue behind an object's requests. The connection is held for the stream's life.
-class DurableLogSinkClient final: public coworkerd::DurableLog::PeerSink {
-public:
-  DurableLogSinkClient(kj::Rc<PeerConnection> connection, rpc::DurableLogSink::Client sink, bool persistent)
-      : connection(kj::mv(connection)), sink(kj::mv(sink)), persistent(persistent) {}
-
-  bool usesPersistentAppend() const override { return persistent; }
-
-  kj::Promise<Accepted> append(std::string records, bool partial, uint32_t recordOffset) override {
-    auto request = sink.appendRequest();
-    request.setRecords(kj::arrayPtr(reinterpret_cast<const kj::byte*>(records.data()), records.size()));
-    request.setPartial(partial);
-    if (persistent) request.setRecordOffset(recordOffset);
-    return request.send().then([](capnp::Response<rpc::DurableLogSink::AppendResults> response) {
-      return Accepted{response.getAccepted(), std::string(response.getRefused().cStr())};
-    });
-  }
-  kj::Promise<void> trim(uint64_t upTo) override {
-    auto request = sink.trimRequest();
-    request.setUpTo(upTo);
-    return request.send().ignoreResult();
-  }
-  kj::Promise<void> drop(std::vector<uint64_t> sequences) override {
-    auto request = sink.dropRequest();
-    auto list = request.initSequences(sequences.size());
-    for (size_t i = 0; i < sequences.size(); i++) list.set(i, sequences[i]);
-    return request.send().ignoreResult();
-  }
-
-private:
-  kj::Rc<PeerConnection> connection;
-  rpc::DurableLogSink::Client sink;
-  bool persistent;
-};
-
 class PeerForwarder final {
 public:
   coworkerd::RpcMessageCounts& messageCounts() { return rpcMessages; }
@@ -7104,7 +7068,6 @@ public:
              << ",\"connectAttempts\":" << state.connectAttempts
              << ",\"successfulConnections\":" << state.successfulConnections
              << ",\"disconnects\":" << state.disconnects
-             << ",\"tailFailures\":" << state.tailFailures
              << ",\"peerUnavailableResponses\":" << state.peerUnavailableResponses
              << "}";
     }
@@ -7139,127 +7102,6 @@ public:
       return kj::downcast<PeerProxyEventDispatcher>(proxy).openHttpService();
     }
     return {};
-  }
-
-  // A Durable Object log stream to one peer: the member's current epoch is addressed, and the stream stays on that
-  // connection (a new one is opened when the session is replaced).
-  kj::Promise<kj::Own<coworkerd::DurableLog::PeerSink>> openDurableLog(std::string targetServerId, uint64_t nodeEpoch,
-      std::string instance, uint64_t firstSeq, bool persistent = false) {
-    const auto& config = server.placementConfig();
-    auto peer = server.member(targetServerId);
-    KJ_REQUIRE(peer != nullptr, "the peer is not in the member table", targetServerId.c_str());
-    const auto identity = peer->address + "#" + peer->epoch;
-    const auto address = peer->address;
-    const auto epoch = peer->epoch;
-    auto connection = co_await getConnection(targetServerId, address, identity, config.peerTimeoutMs);
-    auto request = connection->client().openDurableLogRequest();
-    auto session = request.initSession();
-    session.setNodeId(config.serverId.c_str());
-    session.setNodeEpoch(nodeEpoch);
-    session.setInstance(instance.c_str());
-    session.setDestinationEpoch(epoch.c_str());
-    session.setFirstSeq(firstSeq);
-    if (persistent) session.setRequirePersistentAppend(true);
-    auto response = co_await request.send();
-    KJ_REQUIRE(response.getPersistentAppend() == persistent, "the peer did not agree to the requested append mode");
-    kj::Own<coworkerd::DurableLog::PeerSink> sink =
-        kj::heap<DurableLogSinkClient>(connection.addRef(), response.getSink(), persistent);
-    co_return kj::mv(sink);
-  }
-
-  // What a node holds of a previous owner's log for one shard.
-  using TailConnection = std::shared_ptr<coworkerd::DurableTailConnection>;
-  kj::Promise<TailConnection> connectDurableTail(coworkerd::DurableTailTarget target, coworkerd::DurableTailRound round) {
-    const auto key = target.key();
-    const auto now = monotonicTimeMs();
-    const auto signingGeneration = peerAuth.signingGeneration();
-    std::optional<uint64_t> lastFinalTick;
-    bool refresh = round.final;
-    if (auto found = tailConnections.find(key); found != tailConnections.end() &&
-        found->second.signingGeneration == signingGeneration) {
-      auto& batch = found->second;
-      batch.lastUseMs = now;
-      lastFinalTick = batch.lastFinalTick;
-      refresh = round.final && (!lastFinalTick || *lastFinalTick < round.tick);
-      if (!batch.result->settled || (!refresh &&
-          (batch.result->handle && batch.result->handle->usable())) ||
-          (!refresh && !batch.result->handle && batch.attemptTick >= round.tick)) {
-        if (refresh) batch.lastFinalTick = round.tick;
-        return batch.connection.addBranch();
-      }
-    }
-    std::erase_if(tailConnections, [now](const auto& item) {
-      return item.second.result->settled && now - item.second.lastUseMs > 2000;
-    });
-    auto result = std::make_shared<TailDialResult>();
-    auto open = openTailConnection(std::move(target), refresh, result).fork();
-    auto branch = open.addBranch();
-    tailConnections.insert_or_assign(key, TailBatch{kj::mv(open), std::move(result), round.tick,
-        refresh ? std::optional(round.tick) : lastFinalTick, now, signingGeneration});
-    return branch;
-  }
-
-private:
-  struct TailDialResult {
-    bool settled = false;
-    TailConnection handle;
-  };
-
-  kj::Promise<TailConnection> openTailConnection(coworkerd::DurableTailTarget target, bool refresh,
-      std::shared_ptr<TailDialResult> result) {
-    const auto done = kj::defer([&]() { result->settled = true; });
-    const auto identity = target.address + "#" + target.destinationEpoch;
-    if (refresh) {
-      if (auto found = peerStates.find(target.nodeId); found != peerStates.end() && found->second.connection != kj::none)
-        found->second.markStale(identity, found->second.generation);
-    }
-    const auto timeout = server.placementConfig().peerTimeoutMs;
-    auto connection = co_await getConnection(target.nodeId, target.address, identity, timeout);
-    const auto nodeId = target.nodeId;
-    result->handle = coworkerd::bindDurableTailConnection(std::move(target), std::move(connection), fetchDurableTail,
-        [this, nodeId, identity](uint64_t generation) {
-      auto found = peerStates.find(nodeId);
-      if (found != peerStates.end() && found->second.markStale(identity, generation)) ++found->second.tailFailures;
-    });
-    co_return result->handle;
-  }
-
-  static kj::Promise<coworkerd::DurableTailAnswer> fetchDurableTail(
-      std::shared_ptr<kj::Rc<PeerConnection>> transport, coworkerd::DurableTailAsk ask, std::string epoch) {
-    auto& connection = *transport;
-    auto request = connection->client().fetchDurableTailRequest();
-    auto parameters = request.initRequest();
-    parameters.setNamespaceId(ask.namespaceId.c_str());
-    parameters.setShard(ask.shard);
-    parameters.setShardEpoch(ask.shardEpoch);
-    parameters.setOwnerNodeId(ask.ownerNodeId.c_str());
-    parameters.setOwnerNodeEpoch(ask.ownerNodeEpoch);
-    parameters.setAfterSeq(ask.afterSeq);
-    parameters.setObjectId(ask.objectId.c_str());
-    parameters.setDestinationEpoch(epoch.c_str());
-    auto response = co_await request.send();
-    auto result = response.getResult();
-    coworkerd::DurableTailAnswer answer;
-    answer.ownerConfirmed = connection->supportsOwnerTail();
-    answer.firstSeq = result.getFirstSeq();
-    answer.lastSeq = result.getLastSeq();
-    answer.droppedTo = result.getDroppedTo();
-    answer.count = result.getCount();
-    answer.more = result.getMore();
-    answer.refusal = result.getRefused().cStr();
-    if (answer.refusal.empty()) {
-      auto records = result.getRecords();
-      std::string error;
-      for (const auto& encoded : coworkerd::splitRecords(
-               std::string_view(reinterpret_cast<const char*>(records.begin()), records.size()), &error)) {
-        auto record = coworkerd::decodeLogRecord(encoded);
-        KJ_REQUIRE(record.has_value(), "a peer tail contains an invalid record");
-        answer.records.push_back({std::move(*record), std::nullopt});
-      }
-      KJ_REQUIRE(error.empty(), "a peer tail is truncated", error.c_str());
-      KJ_REQUIRE(answer.count == answer.records.size(), "a peer tail's record count does not match");
-    }
-    co_return answer;
   }
 
 public:
@@ -7778,16 +7620,6 @@ private:
     uint64_t disconnects = 0;
     uint64_t peerUnavailableResponses = 0;
     uint64_t signingGeneration = 0;
-    uint64_t tailFailures = 0;
-  };
-
-  struct TailBatch {
-    kj::ForkedPromise<TailConnection> connection;
-    std::shared_ptr<TailDialResult> result;
-    uint64_t attemptTick;
-    std::optional<uint64_t> lastFinalTick;
-    double lastUseMs;
-    uint64_t signingGeneration;
   };
 
   kj::Promise<kj::Rc<PeerConnection>> getConnection(
@@ -7939,44 +7771,9 @@ private:
   coworkerd::PeerLivenessClock peerClock{timer};
   coworkerd::RecoveryGate peerConnects{timer, 4};
   std::map<std::string, PeerState> peerStates;
-  std::map<std::string, TailBatch> tailConnections;
 };
 
 class DurableDispatch;
-
-// The records another node's replicator sends here: this node holds them until that node says a segment covers them
-// (node/durable-log.h). The buffer outlives the stream -- an owner that died leaves its tail here for whoever takes
-// its shards over.
-class DurableLogSinkServer final: public rpc::DurableLogSink::Server {
-public:
-  DurableLogSinkServer(coworkerd::DurableLogPort& log, coworkerd::DurableLogPort::IncomingStream stream)
-      : log(log), stream(std::move(stream)) {}
-
-  // Admitted persistent calls reply in request order. Queue saturation can
-  // refuse immediately. The persistent owner accounts for replies in send order.
-  kj::Promise<void> append(AppendContext context) override {
-    const auto records = context.getParams().getRecords();
-    auto answer = log.appendIncoming(stream, std::string(reinterpret_cast<const char*>(records.begin()), records.size()),
-        context.getParams().getPartial(), context.getParams().getRecordOffset());
-    context.releaseParams();
-    const auto result = co_await answer;
-    context.getResults().setAccepted(result.accepted);
-    if (!result.refusal.empty()) context.getResults().setRefused(result.refusal.c_str());
-  }
-  kj::Promise<void> trim(TrimContext context) override {
-    return log.trimIncoming(stream, context.getParams().getUpTo());
-  }
-  kj::Promise<void> drop(DropContext context) override {
-    std::vector<uint64_t> sequences;
-    for (auto sequence : context.getParams().getSequences()) sequences.push_back(sequence);
-    context.releaseParams();
-    return log.dropIncoming(stream, std::move(sequences));
-  }
-
-private:
-  coworkerd::DurableLogPort& log;
-  coworkerd::DurableLogPort::IncomingStream stream;
-};
 
 struct RemoteInvocationAdmission {
   enum class Outcome { ADMITTED, REJECTED, NEEDS_RELAY };
@@ -8129,24 +7926,6 @@ public:
   kj::Promise<void> keepAlive(KeepAliveContext) override {
     liveness->receivedPing();
     return kj::READY_NOW;
-  }
-
-  // A log stream another node opens here, and the tail this node holds of a previous owner's log for one shard.
-  kj::Promise<void> openDurableLog(OpenDurableLogContext context) override {
-    auto session = context.getParams().getSession();
-    const bool persistent = session.getRequirePersistentAppend();
-    KJ_REQUIRE(!persistent || authenticated, "protected peer streams need an authenticated CONNECT");
-    auto stream = co_await logPort.openIncoming({.nodeId = session.getNodeId().cStr(),
-        .instance = session.getInstance().cStr(), .destinationEpoch = session.getDestinationEpoch().cStr(),
-        .nodeEpoch = session.getNodeEpoch(), .firstSeq = session.getFirstSeq(), .persistent = persistent});
-    context.getResults().setSink(kj::heap<DurableLogSinkServer>(logPort, std::move(stream)));
-    context.getResults().setPersistentAppend(persistent);
-  }
-
-  kj::Promise<void> fetchDurableTail(FetchDurableTailContext context) override {
-    return coworkerd::serveDurableTail([this](coworkerd::DurableTailAsk ask, std::string destinationEpoch) {
-      return logPort.answerTail(std::move(ask), std::move(destinationEpoch));
-    }, kj::mv(context));
   }
 
   // A request to a Durable Object whose shard this node is expected to own (DurableDispatch::receive).
@@ -13903,11 +13682,11 @@ kj::Promise<void> drainControlPeerInbox(kj::LowLevelAsyncIoProvider& provider, k
 }
 
 // Budget the active and replacement generations, other ingress traffic, and the open WebSockets together.
-void applyNodeDescriptorLimit(ServerConfig& config, unsigned forwardingLoops = 0) {
+void applyNodeDescriptorLimit(ServerConfig& config, unsigned forwardingLoops, uint64_t listenerDescriptors) {
   const auto& pool = config.processPool;
   const auto nativeGenerations = uint64_t(pool.count) + pool.quarantineProcesses + 1;
   const auto poolDescriptors = coworkerd::poolDescriptors(nativeGenerations, pool.durableProcesses);
-  const auto forwardingFixed = coworkerd::forwardingFixedDescriptors(forwardingLoops);
+  const auto listenerFixed = coworkerd::forwardingFixedDescriptors(forwardingLoops) + listenerDescriptors;
   rlimit limits;
   KJ_SYSCALL(getrlimit(RLIMIT_NOFILE, &limits));
   auto soft = limits.rlim_cur == RLIM_INFINITY ? UINT64_MAX : uint64_t(limits.rlim_cur);
@@ -13915,8 +13694,8 @@ void applyNodeDescriptorLimit(ServerConfig& config, unsigned forwardingLoops = 0
   soft = std::min(soft, hard);
   const uint64_t minimumOrdinaryDescriptors = pool.count + pool.quarantineProcesses;
   const auto plan = coworkerd::planIngressDescriptors(
-      soft, hard, poolDescriptors + minimumOrdinaryDescriptors + forwardingFixed, config.webSocketsPerNode);
-  const auto fixedDescriptors = poolDescriptors + coworkerd::OTHER_INGRESS_DESCRIPTORS + forwardingFixed;
+      soft, hard, poolDescriptors + minimumOrdinaryDescriptors + listenerFixed, config.webSocketsPerNode);
+  const auto fixedDescriptors = poolDescriptors + coworkerd::OTHER_INGRESS_DESCRIPTORS + listenerFixed;
   const auto minimum = fixedDescriptors + minimumOrdinaryDescriptors + coworkerd::DESCRIPTORS_PER_WEBSOCKET;
   KJ_REQUIRE(hard >= minimum, "insufficient host descriptor hard limit for a native session and ingress traffic",
       "required", minimum, "hard limit", hard);
@@ -14027,6 +13806,10 @@ std::string configurationJson(const Launch& launch, const ServerConfig& c, const
 // SIGTERM and SIGINT (main() sets this before run()).
 coworkerd::ShutdownSignals* shutdownSignals = nullptr;
 
+unsigned nodeForwardingLoopCount() {
+  return environmentUnsigned("COWORKERD_FORWARDING_LOOPS_FOR_TEST", 0, coworkerd::MAX_NODE_FORWARDING_LOOPS);
+}
+
 int run(Launch launch) {
   KJ_REQUIRE(shutdownSignals != nullptr);
   auto io = kj::setupAsyncIo();
@@ -14063,10 +13846,12 @@ int run(Launch launch) {
   if (serverConfig.peerListenAddress.empty()) {
     serverConfig.peerListenAddress = "127.0.0.1:0";
   }
-  const auto forwardingCount = environmentUnsigned(
-      "COWORKERD_FORWARDING_LOOPS_FOR_TEST", 0, coworkerd::MAX_NODE_FORWARDING_LOOPS);
+  const auto forwardingCount = nodeForwardingLoopCount();
+  auto listenPlan = std::make_unique<coworkerd::NodeListenPlan>(
+      io, launch.listenAddress, serverConfig.peerListenAddress);
   applyProcessPoolEnvironment(serverConfig);
-  applyNodeDescriptorLimit(serverConfig, forwardingCount);
+  applyNodeDescriptorLimit(serverConfig, forwardingCount, listenPlan->extraDescriptors(forwardingCount));
+  listenPlan->reserveConfiguredPorts();
   // Outbound requests and the peer key, as the file says or these override; the rules are checked here.
   if (const char* mode = std::getenv("COWORKERD_EGRESS_MODE"); mode != nullptr && *mode) serverConfig.egress.mode = mode;
   if (const char* policy = std::getenv("COWORKERD_EGRESS_DEFAULT_POLICY"); policy != nullptr && *policy) serverConfig.egress.defaultPolicy = policy;
@@ -14253,12 +14038,7 @@ int run(Launch launch) {
       uint32_t(uint64_t(server.placementConfig().membership.ttlSeconds) * 1000 +
           server.placementConfig().membership.livenessGraceMs), server.placementConfig().peerTimeoutMs},
       server.placementConfig().desiredState.objectStore, timer, membership->view(), membership->lease(),
-      {[&peerForwarder, &membership](std::string nodeId, uint64_t ownerEpoch, uint64_t firstSeq) {
-         return peerForwarder.openDurableLog(std::move(nodeId),
-             ownerEpoch, membership->view().instance, firstSeq);
-       },
-       {},
-       [&runtime, &server](std::string reason) -> kj::Promise<void> {
+      {.closeObjects = [&runtime, &server](std::string reason) -> kj::Promise<void> {
          // Recovery can replace the image only after the pool has reaped the generations
          // whose SQLite handles could still be live.
          const auto killed = co_await runtime.resetDurableAndWait(reason, 5 * kj::SECONDS);
@@ -14266,10 +14046,9 @@ int run(Launch launch) {
                    << jsonEscape(server.placementConfig().serverId) << "\",\"processesReset\":" << killed
                    << ",\"reason\":\"" << jsonEscape(reason) << "\"}" << std::endl;
          co_return;
-       },
-       [&peerForwarder](coworkerd::DurableTailTarget target, coworkerd::DurableTailRound round) {
-         return peerForwarder.connectDurableTail(std::move(target), round);
-       }});
+       }},
+      // The log's own sessions with its peers, on its loop (node/durable-log-peers.h).
+      {&peerAuth, peerCapabilities, runtime.invocationSocketBudget()});
   shards.onEpochLearned([&logPort](const std::string& namespaceId, uint32_t shard, uint64_t shardEpoch,
       std::shared_ptr<const coworkerd::ObjectResponse> predecessor) {
     logPort.shardEpochLearned(namespaceId, shard, shardEpoch, std::move(predecessor));
@@ -14504,6 +14283,13 @@ int run(Launch launch) {
     return kj::heap<coworkerd::SqlHttpCancellation>(
         seedPeer, connection, coworkerd::SqlHttpCancellation::Route::PEER);
   });
+  // Without forwarding loops the peers' sessions are accepted here; the durable log's go on to its loop. The table
+  // outlives the log's thread.
+  coworkerd::RoutedPeerListener peerListening(peerServer, {purposeRouter, inboundBudget, invocationSockets,
+      std::shared_ptr<const kj::HttpHeaderTable>(std::shared_ptr<void>(), headerTable.get()),
+      [&seedPeer](kj::AsyncIoStream& connection) -> kj::Own<kj::HttpService> {
+        return kj::heap<coworkerd::SqlHttpCancellation>(seedPeer, connection, coworkerd::SqlHttpCancellation::Route::PEER);
+      }});
   kj::HttpServer sourceServer(timer, *headerTable, source, {.callbacks = source});
   kj::HttpServer egressServer(timer, *headerTable, egress);
 
@@ -14516,8 +14302,7 @@ int run(Launch launch) {
 
   kj::Own<kj::ConnectionReceiver> httpListener;
   if (forwardingCount == 0) {
-    auto address = io.provider->getNetwork().parseAddress(launch.listenAddress.c_str()).wait(waitScope);
-    httpListener = coworkerd::newInvocationListener(address->listen(),
+    httpListener = coworkerd::newInvocationListener(listenPlan->listenIngressOnControl(*io.lowLevelProvider),
         server.placementConfig().ingressKeepalive, timer, invocationSockets, coworkerd::InvocationSocket::INGRESS);
   }
   auto bindingAddress =
@@ -14529,9 +14314,7 @@ int run(Launch launch) {
       std::nullopt, timer, invocationSockets, coworkerd::InvocationSocket::BINDING);
   kj::Own<kj::ConnectionReceiver> peerListener;
   if (forwardingCount == 0) {
-    auto peerAddress = io.provider->getNetwork()
-        .parseAddress(peerAddressText.c_str()).wait(waitScope);
-    peerListener = coworkerd::newInvocationListener(peerAddress->listen(),
+    peerListener = coworkerd::newInvocationListener(listenPlan->listenPeerOnControl(*io.lowLevelProvider),
         std::nullopt, timer, invocationSockets, coworkerd::InvocationSocket::PEER_INBOUND);
   }
   auto sourceListener = sourceAddress->listen();
@@ -14582,7 +14365,7 @@ int run(Launch launch) {
   membership->dependsOnLoop("durable log", [&logPort]() { return logPort.silentMs(); });
   KJ_DEFER(membership->onMembers({}); membership->onEpochChange({}); membership->dependsOnLoop({}, {}));
   // This machine's Durable Object files are judged and this node's own log read before anything is served.
-  logPort.start(nodeEpoch()).wait(waitScope);
+  logPort.start(nodeEpoch(), purposeRouter).wait(waitScope);
 
   if (membership->view().backend == "objectStore") {
     coworkerd::NodeSummaryPublisherHooks hooks{
@@ -14613,7 +14396,6 @@ int run(Launch launch) {
   if (forwardingCount != 0) {
     purposeRouter->setOwner(coworkerd::PEER_PURPOSE_CONTROL, controlInbox);
     coworkerd::ForwardingPeerConfig peerConfig;
-    peerConfig.peerListenAddress = peerAddressText;
     peerConfig.memberDirectory = &membership->memberDirectoryPublication();
     peerConfig.peerAuth = &peerAuth;
     peerConfig.inboundBudget = inboundBudget;
@@ -14629,7 +14411,7 @@ int run(Launch launch) {
     };
     forwarding = std::make_unique<coworkerd::ForwardingLoops>(*io.lowLevelProvider, gateway,
         httpOverCapnpFactory, desiredState->ingressRoutingPublication(),
-        launch.listenAddress, forwardingCount, server.placementConfig().ingressKeepalive, invocationSockets,
+        std::move(listenPlan), forwardingCount, server.placementConfig().ingressKeepalive, invocationSockets,
         runtime.invocationMemoryBudget(), &bindingRpc, bindingLoopAddresses, std::move(peerConfig));
     peerForwarder.setExtraMessageCounts([&forwarding]() {
       return forwarding ? std::pair{forwarding->peerMessagesSent(), forwarding->peerMessagesReceived()}
@@ -14660,7 +14442,7 @@ int run(Launch launch) {
   }();
   auto peerService = forwarding
       ? drainControlPeerInbox(*io.lowLevelProvider, peerServer, peerRpc, *headerTable, *controlInbox, controlPeerTasks)
-      : peerServer.listenHttp(*peerListener);
+      : peerListening.listen(*peerListener);
   ingress.exclusiveJoin(bindingServer.listenHttp(*bindingListener))
       .exclusiveJoin(kj::mv(peerService))
       .exclusiveJoin(sourceServer.listenHttp(*sourceListener))
@@ -14712,10 +14494,13 @@ int runSelfCheck(const std::vector<std::string>& args) {
     std::cout << "[check] {\"check\":\"" << check << "\",\"ok\":" << (passed ? "true" : "false") << fields << "}" << std::endl;
   };
   std::optional<Launch> launch;
+  auto io = kj::setupAsyncIo();
   try {
     launch = serveLaunch(options, false);
+    const auto forwardingCount = nodeForwardingLoopCount();
+    coworkerd::NodeListenPlan listeners(io, launch->listenAddress, launch->config.peerListenAddress);
     applyProcessPoolEnvironment(launch->config);
-    applyNodeDescriptorLimit(launch->config);
+    applyNodeDescriptorLimit(launch->config, forwardingCount, listeners.extraDescriptors(forwardingCount));
     report("configuration", true, ",\"configFile\":\"" + jsonEscape(launch->configFile.string()) + "\",\"nodeId\":\"" +
         jsonEscape(launch->config.serverId) + "\",\"webSocketsPerNode\":" + std::to_string(launch->config.webSocketAdmissionLimit));
   } catch (const kj::Exception& error) {
@@ -14724,7 +14509,6 @@ int runSelfCheck(const std::vector<std::string>& args) {
     return 1;
   }
   auto& c = launch->config;
-  auto io = kj::setupAsyncIo();
   auto& timer = io.provider->getTimer();
   auto headerTable = kj::HttpHeaderTable::Builder().build();
   // The management token (management.token, else COWORKERD_MANAGEMENT_TOKEN): without one the node does not start,
@@ -14873,6 +14657,7 @@ int main(int argc, char** argv) {
     coworkerd::executableArgument = argv[0];
     return coworkerd::runHostCheckChild(argc - 2, argv + 2);
   }
+  kj::printStackTraceOnCrash();
   coworkerd::MemoryWatermark::initializeDaemonThp();
   std::optional<fs::path> durableTestStack;
   const auto removeDurableTestStack = kj::defer([&] {

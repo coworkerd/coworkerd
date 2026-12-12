@@ -1,0 +1,46 @@
+diff --git a/c++/src/kj/async-io-unix.c++ b/c++/src/kj/async-io-unix.c++
+index c809eb05..53948991 100644
+--- a/c++/src/kj/async-io-unix.c++
++++ b/c++/src/kj/async-io-unix.c++
+@@ -908,6 +908,7 @@ public:
+
+   const struct sockaddr* getRaw() const { return &addr.generic; }
+   socklen_t getRawSize() const { return addrlen; }
++  bool isWildcard() const { return wildcard; }
+
+   kj::OwnFd socket(int type) const {
+     bool isStream = type == SOCK_STREAM;
+@@ -1604,6 +1605,13 @@ public:
+     }
+   }
+
++  Array<UnixListenAddress> getUnixListenAddresses() const override {
++    return KJ_MAP(addr, addrs) {
++      auto bytes = arrayPtr(reinterpret_cast<const byte*>(addr.getRaw()), addr.getRawSize());
++      return UnixListenAddress{heapArray(bytes), addr.isWildcard()};
++    };
++  }
++
+   Own<DatagramPort> bindDatagramPort() override {
+     if (addrs.size() > 1) {
+       KJ_LOG(WARNING, "Bind address resolved to multiple addresses.  Only the first address will "
+diff --git a/c++/src/kj/async-io.h b/c++/src/kj/async-io.h
+index 955f8a52..4ccbba01 100644
+--- a/c++/src/kj/async-io.h
++++ b/c++/src/kj/async-io.h
+@@ -631,6 +631,15 @@ public:
+   //
+   // The address must be local.
+
++  struct UnixListenAddress {
++    Array<byte> bytes;
++    bool wildcard;
++  };
++  virtual Array<UnixListenAddress> getUnixListenAddresses() const { return nullptr; }
++  // The addresses already resolved by parseAddress(), for callers that prepare Unix listener
++  // descriptors before handing them to another event loop. The wildcard flag directs the caller
++  // to make an IPv6 wildcard socket dual-stack, as listen() does.
++
+   virtual Own<DatagramPort> bindDatagramPort();
+   // Open this address as a datagram (e.g. UDP) port.
+   //

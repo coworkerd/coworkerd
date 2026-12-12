@@ -518,35 +518,74 @@ export async function statelessStreamingBuffers(cluster) {
     } };
   `);
   assert.equal((await request(url, path)).status, 200);
-  const warmDescriptors = await eventually('the warm ordinary owner has one native transport', async () => {
+  // A completed warm-up can retire its kernel owner before this observation.
+  // The retained isolate is the warm state; session reuse is checked below while
+  // uploads are explicitly held open, using the actual native receipts.
+  await eventually('the ordinary isolate is warm', async () => {
     const { lifecycle } = (await ordinary(cluster)).child;
-    assert.equal(lifecycle.copyThreads, 1);
     assert.ok(lifecycle.residentWorkers.some(copy => copy.workerId === workerId));
-    // Six owner-loop descriptors and one registered execution socket.
-    assert.equal(lifecycle.resourceBudget.descriptors, 7);
-    return lifecycle.resourceBudget.descriptors;
   }, { timeout: 4000, interval: 40 });
+  const node = cluster.nodes[0];
+  const loops = Number(cluster.nodeEnvironment?.(node)?.COWORKERD_FORWARDING_LOOPS_FOR_TEST ?? 0);
+  const count = Math.max(2, loops + 1); // At least two calls must share a dialing owner.
+  const before = (await cluster.state(node)).executions.reduce((max, row) => Math.max(max, row.sequence), 0);
   const expected = Buffer.alloc(512 * 1024, 0x61);
   const transfers = [];
   // Exercise ordinary upload and response beyond the fixed envelope floor.
   // The flow checks use a fixed small payload and a deliberately slow reader.
   const abort = new AbortController();
   try {
-    for (let index = 0; index < 2; ++index) {
-      const response = await fetch(url + path, { method: 'POST', body: expected, signal: abort.signal });
+    const finishUploads = [];
+    for (let index = 0; index < count; ++index) {
+      const body = new ReadableStream({ start(controller) {
+        controller.enqueue(expected.subarray(0, expected.length / 2));
+        finishUploads.push(() => {
+          controller.enqueue(expected.subarray(expected.length / 2));
+          controller.close();
+        });
+      } });
+      const response = await fetch(url + path, { method: 'POST', body, duplex: 'half',
+        headers: { 'content-length': String(expected.length) }, signal: abort.signal });
       assert.equal(response.status, 200);
       transfers.push(response);
     }
-    await eventually('both native streaming contexts share the warm execution socket', async () => {
-      const { lifecycle } = (await ordinary(cluster)).child;
+    await eventually('active streams multiplex one native session per dialing owner', async () => {
+      const state = await cluster.state(node);
+      const child = state.processes.entries.find(entry => entry.processClass === 'ordinary');
+      assert.ok(child?.lifecycle);
+      const { lifecycle } = child;
       const active = lifecycle.residentWorkers.filter(copy => copy.workerId === workerId && copy.active);
       assert.equal(active.length, 1);
-      assert.equal(active[0].active, 2);
-      assert.equal(lifecycle.resourceBudget.descriptors, warmDescriptors);
+      assert.equal(active[0].active, count);
+      assert.equal(lifecycle.copyThreads, 1);
+      const rows = state.executions.filter(row => row.sequence > before && row.target === workerId + '@v1');
+      assert.equal(rows.length, count);
+      const sessions = new Map();
+      const kernelOwners = new Set();
+      for (const row of rows) {
+        assert.equal(row.processId, child.processId);
+        assert.equal(row.processGeneration, child.generation);
+        assert.equal(row.openAttempts?.length, 1);
+        const [receipt] = row.openAttempts;
+        assert.equal(receipt.outcome, 'prepared');
+        assert.ok(receipt.owner > 0 && receipt.ownerIncarnation > 0 && receipt.session > 0);
+        assert.ok(loops ? receipt.nodeOwner >= 1 && receipt.nodeOwner <= loops : receipt.nodeOwner === 0);
+        kernelOwners.add(`${receipt.owner}:${receipt.ownerIncarnation}`);
+        if (sessions.has(receipt.nodeOwner)) {
+          assert.equal(receipt.session, sessions.get(receipt.nodeOwner), 'same dialing owner reuses its session');
+        } else sessions.set(receipt.nodeOwner, receipt.session);
+      }
+      assert.equal(kernelOwners.size, 1, 'all streams share the same kernel execution owner');
+      assert.ok(sessions.size < count, 'at least one session actually multiplexes concurrent calls');
+      // Six kernel owner-loop descriptors plus one socket per dialing owner.
+      // With loops absent, sessions.size must be one: require exactly seven
+      // descriptors, so opening a separate socket per request still fails.
+      assert.equal(lifecycle.resourceBudget.descriptors, 6 + sessions.size);
       assert.ok(lifecycle.resourceBudget.processRssBytes > 0);
       const budget = lifecycle.resourceBudget;
       assert.equal(budget.claimHeadroomBytes, budget.memoryMaximum - budget.admissionMaximum);
     }, { timeout: 4000, interval: 40 });
+    for (const finish of finishUploads) finish();
     assert.deepEqual(await request(url, path), { status: 200, text: 'ready' });
     for (const response of transfers) assert.deepEqual(Buffer.from(await response.arrayBuffer()), expected);
     const interrupted = await fetch(url + path, { method: 'POST', body: expected, signal: abort.signal });

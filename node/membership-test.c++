@@ -235,6 +235,118 @@ void pumpUntil(kj::AsyncIoContext& io, const std::function<bool()>& condition, u
   }
 }
 
+MemberRecord generationPeer(uint32_t generation) {
+  MemberRecord peer;
+  peer.nodeId = "node-legacy";
+  peer.epoch = 1;
+  peer.address = "127.0.0.1:19802";
+  peer.instance = "legacy-instance";
+  peer.interNodeGeneration = generation;
+  return peer;
+}
+
+std::string withoutGeneration(const MemberRecord& record) {
+  auto bytes = memberRecordJson(record);
+  const auto at = bytes.find(",\"interNodeGeneration\":");
+  KJ_REQUIRE(at != std::string::npos);
+  return bytes.substr(0, at) + "}";
+}
+
+void testGenerationRecord() {
+  auto peer = generationPeer(INTER_NODE_GENERATION);
+  auto legacy = parseMemberRecord(withoutGeneration(peer));
+  KJ_REQUIRE(legacy.has_value());
+  KJ_REQUIRE(legacy->interNodeGeneration == 0);
+  for (uint32_t generation : {0u, INTER_NODE_GENERATION, INTER_NODE_GENERATION + 1, UINT32_MAX}) {
+    peer.interNodeGeneration = generation;
+    auto parsed = parseMemberRecord(memberRecordJson(peer));
+    KJ_REQUIRE(parsed.has_value());
+    KJ_REQUIRE(parsed->interNodeGeneration == generation);
+  }
+  auto prefix = withoutGeneration(peer); prefix.pop_back();
+  for (const auto* value : {"null", "-1", "1.5", "4294967296", "\"1\"", "true", "{}"}) {
+    KJ_REQUIRE(!parseMemberRecord(prefix + ",\"interNodeGeneration\":" + value + "}"), value);
+  }
+  KJ_REQUIRE(!parseMemberRecord(prefix + ",\"interNodeGeneration\":1,\"interNodeGeneration\":0}"));
+}
+
+void testGenerationWait() {
+  auto io = kj::setupAsyncIo();
+  auto headers = kj::HttpHeaderTable::Builder().build();
+  MockS3 store(io, *headers);
+  const auto peer = generationPeer(0);
+  const auto key = memberHeartbeatKey(peer.nodeId, peer.epoch);
+  store.put(key, withoutGeneration(peer));
+  auto config = testMembershipConfig("127.0.0.1:19801");
+  config.startupTimeoutMs = 300;
+  auto membership = newMembership(config, "node-1", config.advertisedAddress, {},
+      io.provider->getNetwork(), io.provider->getTimer(), *headers, store.storeConfig());
+  bool started = false;
+  auto startup = membership->start().then([&] { started = true; }).eagerlyEvaluate(nullptr);
+  pumpUntil(io, [&] { return membership->view().leaseStatus == "waiting-generation"; }, 2000, "legacy generation wait");
+  io.provider->getTimer().afterDelay(600 * kj::MILLISECONDS).wait(io.waitScope);
+  KJ_REQUIRE(!started && membership->view().registrations == 0 && membership->view().heldEpochs.empty());
+  for (const auto& [name, ignored] : store.objects) KJ_REQUIRE(!name.starts_with(memberPrefix("node-1")));
+  KJ_REQUIRE(membership->view().generationMismatches.at(peer.nodeId).interNodeGeneration == 0);
+  // Expire it using the same LastModified/Date liveness calculation as a real listing.
+  store.objects.at(key).lastModified = "2000-01-01T00:00:00Z";
+  startup.wait(io.waitScope);
+  KJ_REQUIRE(started && membership->view().generationMismatches.empty());
+  const auto own = parseMemberRecord(store.objects.at(memberHeartbeatKey("node-1", 1)).bytes);
+  KJ_REQUIRE(own.has_value());
+  KJ_REQUIRE(own->interNodeGeneration == INTER_NODE_GENERATION);
+  membership->stop().wait(io.waitScope);
+}
+
+void testGenerationLate() {
+  auto io = kj::setupAsyncIo();
+  auto headers = kj::HttpHeaderTable::Builder().build();
+  MockS3 store(io, *headers);
+  auto peer = generationPeer(INTER_NODE_GENERATION);
+  const auto key = memberHeartbeatKey(peer.nodeId, peer.epoch);
+  store.put(key, memberRecordJson(peer));
+  auto config = testMembershipConfig("127.0.0.1:19901");
+  auto membership = newMembership(config, "node-1", config.advertisedAddress, {},
+      io.provider->getNetwork(), io.provider->getTimer(), *headers, store.storeConfig());
+  membership->start().wait(io.waitScope);
+  KJ_REQUIRE(membership->view().generationMismatches.empty(), "matching generation can join");
+  auto running = membership->run();
+  // A different incarnation appears after admission. It remains in placement
+  // membership in this first step, but is named in the incompatibility state.
+  peer.epoch = 2; peer.instance = "future-instance"; peer.interNodeGeneration = INTER_NODE_GENERATION + 1;
+  store.put(memberHeartbeatKey(peer.nodeId, 2), memberRecordJson(peer));
+  std::ostringstream logs;
+  auto* old = std::cout.rdbuf(logs.rdbuf());
+  KJ_DEFER(std::cout.rdbuf(old));
+  pumpUntil(io, [&] { return membership->view().generationMismatches.contains(peer.nodeId); }, 3000, "late generation mismatch");
+  KJ_REQUIRE(membership->view().members.contains(peer.nodeId));
+  KJ_REQUIRE(membership->view().generationMismatches.at(peer.nodeId).interNodeGeneration == INTER_NODE_GENERATION + 1);
+  KJ_REQUIRE(membership->view().json().find("\"generationMismatches\":[{\"nodeId\":\"node-legacy\"") != std::string::npos);
+  io.provider->getTimer().afterDelay(200 * kj::MILLISECONDS).wait(io.waitScope);
+  const auto text = logs.str(); const auto first = text.find("inter-node-generation-mismatch");
+  KJ_REQUIRE(first != std::string::npos && text.find("inter-node-generation-mismatch", first + 1) == std::string::npos,
+      "repeated refreshes must not repeat the diagnostic");
+  store.objects.erase(memberHeartbeatKey(peer.nodeId, 2));
+  pumpUntil(io, [&] { return membership->view().generationMismatches.empty(); }, 3000, "mismatch removal");
+  membership->stop().wait(io.waitScope);
+}
+
+void testGenerationUnreadable() {
+  auto io = kj::setupAsyncIo();
+  auto headers = kj::HttpHeaderTable::Builder().build();
+  MockS3 store(io, *headers);
+  const auto peer = generationPeer(INTER_NODE_GENERATION);
+  const auto key = memberHeartbeatKey(peer.nodeId, 1);
+  store.put(key, "{malformed");
+  auto config = testMembershipConfig("127.0.0.1:19911"); config.startupTimeoutMs = 150;
+  auto membership = newMembership(config, "node-1", config.advertisedAddress, {},
+      io.provider->getNetwork(), io.provider->getTimer(), *headers, store.storeConfig());
+  bool failed = false;
+  try { membership->start().wait(io.waitScope); } catch (const kj::Exception&) { failed = true; }
+  KJ_REQUIRE(failed && membership->view().registrations == 0, "unreadable live generation is not an empty cluster");
+  for (const auto& [name, ignored] : store.objects) KJ_REQUIRE(!name.starts_with(memberPrefix("node-1")));
+}
+
 // A held control-plane GET must not delay publishing the new member table.
 void testMemberTablePublishedBeforeControlPlaneGets() {
   auto io = kj::setupAsyncIo();
@@ -492,6 +604,10 @@ int main(int argc, char** argv) {
     else if (label == "lease-closed-before-removal") testLeaseClosedBeforeRemoval();
     else if (label == "lease-judged-by-two-threads") testLeaseJudgedByTwoThreads();
     else if (label == "heartbeat-withheld") testHeartbeatWithheld();
+    else if (label == "generation-record") testGenerationRecord();
+    else if (label == "generation-wait") testGenerationWait();
+    else if (label == "generation-late") testGenerationLate();
+    else if (label == "generation-unreadable") testGenerationUnreadable();
     else KJ_FAIL_REQUIRE("unknown membership test case", argv[1]);
   } catch (const kj::Exception& error) {
     std::cerr << error.getDescription().cStr() << '\n';

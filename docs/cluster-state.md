@@ -84,6 +84,31 @@ A node therefore cannot change what is deployed, cannot read the credentials ind
 
 ## 3. Membership
 
+**Inter-node compatibility.** Object-store membership records carry the unsigned integer
+`interNodeGeneration`. A record without the field is generation 0 (versions through 0.6.3);
+generation 1 accompanies the durable log's dedicated peer sessions. Incompatible protocol
+changes must raise `INTER_NODE_GENERATION` in `common/inter-node-generation.h` manually.
+An explicitly malformed value is not treated as an old version.
+
+Before writing a registration, the node lists live members and compares their generations.
+It publishes neither a registration nor a heartbeat while any live member has another
+generation. The log event `inter-node-generation-mismatch` names the member, epoch, local
+and remote generations, and whether the node is registering or already registered.
+The normal store-clock TTL and liveness grace determine when the blocker expires. This
+intentional wait does not consume the startup-failure timeout; unavailable storage or an
+unreadable live record still prevents admission and follows the startup error rules.
+Stop every node before starting a new incompatible version; old heartbeats age out without
+manually deleting membership objects.
+
+After admission, normal member refreshes expose incompatible members in
+`membership.generationMismatches`, with the local value in `membership.interNodeGeneration`
+and each member's value in `membership.members[].interNodeGeneration`. Unchanged
+incompatible member incarnations do not emit a line on every refresh. This first-step guard
+does not filter durable-log peers or forwarding targets and is not an atomic cluster-wide
+version lock: an older node unaware of the guard can appear later, and concurrent initial
+registrations can race. Such appearances are reported; running mixed generations is not
+supported. File-backed static development membership has no object-store admission gate.
+
 - **Registering.** At startup a node lists its own prefix `members/<nodeId>/`. When the id is in use -- one of its heartbeats, or its newest registration, is less than `membership.ttlSeconds` (15 s) old by the listing's `Date` -- it waits, listing again every 0.5 s, until it is free; if the id is written again meanwhile, or is still in use after the TTL plus `membership.livenessGraceMs` plus 2 s, another process holds it, and startup fails with `membership nodeId conflict`. Then it creates `epochs/<n>` only if absent, `n` one more than the largest epoch the id has had, waits `membership.createSettleMs` (1 s) and reads the registration back: one that holds another process's instance is lost, and the node decides again. The read-back keeps two processes from sharing an epoch even on a store whose create-if-absent does not hold under concurrency. Startup goes on once the first heartbeat is written and the node has listed the members.
 - **The heartbeat.** The node overwrites `members/<nodeId>/<epoch>` on a fixed cadence of `membership.heartbeatIntervalMs` (5 s): the n-th heartbeat of an epoch goes out n intervals after its first, whether the one before has finished or not -- at startup from the first heartbeat on, while the node still removes its old epochs' objects and lists the members. Every request of the membership is bounded by that interval, its connection's 2 s included; a heartbeat that runs out of it is given up and counted as a failure, so at most two heartbeats are in flight and one that hangs never holds up the next. One given up on may still reach the store after a later one, and the object then holds the older bytes: nothing changes, since liveness reads only `LastModified` and the bytes name the same process. While the event loop of the node's durable log has stood still for longer than one interval, and one second at least, the node sends no heartbeat and registers no epoch. It could not confirm a write, so the others take its shards over as they do from a lost node. The `[membership]` lines `heartbeat-withheld` and `heartbeat-resumed` name the loop.
 - **Liveness.** Every `membership.listIntervalMs` (10 s) each node lists `members/` and judges every heartbeat by the store's clock alone: one whose `LastModified` is more than the TTL plus the grace (10 s) behind the `Date` of the page that listed it is out, and a node is its newest live epoch. A new node and epoch is read once, for its address. A node that joins is seen within a listing interval -- measured, 6.6 s -- and one that crashed drops out of the others' tables 25 to 35 s after its last heartbeat.
@@ -629,7 +654,7 @@ of a 90,672-byte WAL took 0.250 ms.
   sharing the same 256 MiB aggregate payload budget with current epochs and potentially causing new appends to
   be refused as full. `durableLog.buffer.bytes`, `limitBytes`, `refusals` and `owners` expose the retained bytes
   and source epochs. A peer also refuses as full what arrives faster than its log takes it: past 1,024 calls or
-  8 MiB from one node, or 4,096 calls from all, that its log has not seen yet. A drop is counted and never refused,
+  8 MiB from one node, or 4,096 calls from all, that its log has not answered yet. A drop is counted and never refused,
   because an owner sends its drops first when it opens a stream again. The memory state shows them as
   `callsFromPeers`. This bound covers payload, not the per-record and per-stream metadata reported in memory state.
   Old writers can also erase `snapshotShardEpoch` from a later manifest, invalidating a recovery cut; finish

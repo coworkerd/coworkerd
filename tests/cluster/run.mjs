@@ -1,3 +1,4 @@
+import { membershipGeneration } from './membership-generation.mjs';
 import { nativeSessionWorkingSet } from './native-session-working-set.mjs';
 import assert from 'node:assert/strict';
 import {outboundWorkerMeasure, outboundMeasureOptions} from './outbound-worker-measure.mjs';
@@ -8,6 +9,7 @@ import { join, resolve } from 'node:path';
 import { cases, durableGatedCases, fatalAttribution, webSocketCases, webSocketAdmissionAccounting,
   webSocketLocalPlacement } from './cases.mjs';
 import { Cluster } from './cluster.mjs';
+import { forwardingFixedDescriptors } from './descriptor-budget.mjs';
 import { configureControlPlaneAddresses, controlPlaneAddresses } from './control-plane-addresses.mjs';
 import { configureNodeStateSummary, nodeStateSummary } from './node-state-summary.mjs';
 import { configureEgressLimits, egressLimits } from './egress-limits.mjs';
@@ -141,6 +143,12 @@ function defaultSuites() {
     },
   };
   return [
+    { selected: [['membership-generation', membershipGeneration]], options: {
+      membership: { ttlSeconds: 8, heartbeatIntervalMs: 1000, livenessGraceMs: 2500,
+        listIntervalMs: 200, startupTimeoutMs: 3000, createSettleMs: 0 },
+      nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: '2' }),
+      nodeComposeResources: { cpus: 2 },
+    } },
     { selected: [['native-session-loss-outcomes', sessionLossOutcomes]], options: sessionLossOptions },
     // Keep the shared projects together, including the owner kill at the end of the regular group.
     { selected: Object.entries(regularCases) },
@@ -467,7 +475,12 @@ function defaultSuites() {
       singleNode: true,
       configureNode: () => ({ idleEvictMs: 2500, placement: { idleMs: 500 }, quarantineProcesses: 0, processPool: { ordinaryCopyLingerMs: 100 } }),
     } },
-    { selected: [['stateless-streaming-buffers', statelessStreamingBuffers]], options: { singleNode: true } },
+    { selected: [['stateless-streaming-buffers', statelessStreamingBuffers]], options: {
+      singleNode: true,
+      // Count only the sessions exercised by this streaming fixture. A load
+      // check can retain an independent CONTROL session beside the loop sessions.
+      configureNode: () => ({ loadCheck: false }),
+    } },
     ...Object.entries(leaseCases).map(([name, test]) => ({
       selected: [[name, test]], options: {
         configureNode: requestLeaseNode,
@@ -599,9 +612,10 @@ function defaultSuites() {
     { selected: [['ingress-placement-hop-limit', ingressPlacementHopLimit]], options: {
       fourNodes: true,
       budgetLifetime: placementHoldBudget,
-      nodeComposeResources: { ulimits: { nofile: {
-        soft: placementHopDescriptorLimit, hard: placementHopDescriptorLimit,
-      } } },
+      nodeComposeResources: (_node, environment) => {
+        const limit = placementHopDescriptorLimit(Number(environment.COWORKERD_FORWARDING_LOOPS_FOR_TEST ?? 0));
+        return { ulimits: { nofile: { soft: limit, hard: limit } } };
+      },
       nodeEnvironment: () => ({
         COWORKERD_NODE_CPU_PERMILLE_FOR_TEST: '0',
       }),
@@ -631,8 +645,11 @@ function defaultSuites() {
       options: {
         singleNode: true,
         ...(resource === 'memory' && { platformFixture: () => [], daemonSampleFixture: true }),
-        nodeComposeResources: { ulimits: { nofile: resource === 'memory' ?
-          { soft: 775, hard: 775 } : { soft: 771, hard: 771 } } },
+        nodeComposeResources: (_node, environment) => {
+          const loops = Number(environment.COWORKERD_FORWARDING_LOOPS_FOR_TEST ?? 0);
+          const limit = (resource === 'memory' ? 775 : 771) + forwardingFixedDescriptors(loops);
+          return { ulimits: { nofile: { soft: limit, hard: limit } } };
+        },
         // Allow a spare ordinary invocation and three places for the memory case, without idle preconnects.
         configureNode: () => ({
           quarantineProcesses: 0, processPool: { count: 1 }, durableObjects: { processes: 0 },
