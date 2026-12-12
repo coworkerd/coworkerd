@@ -2804,23 +2804,15 @@ uint64_t ForwardingLoops::peerMessagesReceived() const {
   return total;
 }
 
-std::map<std::string, ForwardingLoops::PeerConnectionMetrics> ForwardingLoops::peerConnectionMetrics() const {
+std::map<std::string, PeerSessionPool::AggregatedPeerMetrics> ForwardingLoops::peerConnectionMetrics() const {
   std::vector<std::shared_ptr<PeerSessionPool::MetricsPublication>> publications;
   publications.reserve(loops.size());
   for (const auto& loop : loops) publications.push_back(loop->peerSessionMetrics);
-  std::map<std::string, PeerConnectionMetrics> totals;
-  for (const auto& [serverId, item] : PeerSessionPool::aggregateMetrics(publications)) {
-    totals.emplace(serverId, PeerConnectionMetrics{
-        item.connected, item.connecting, item.connectAttempts, item.successfulConnections, item.disconnects});
-  }
-  return totals;
+  return PeerSessionPool::aggregateMetrics(publications);
 }
 
 std::string ForwardingLoops::peerConnectionsJson() const {
-  std::vector<std::shared_ptr<PeerSessionPool::MetricsPublication>> publications;
-  publications.reserve(loops.size());
-  for (const auto& loop : loops) publications.push_back(loop->peerSessionMetrics);
-  return PeerSessionPool::aggregatedMetricsJson(PeerSessionPool::aggregateMetrics(publications));
+  return PeerSessionPool::aggregatedMetricsJson(peerConnectionMetrics());
 }
 
 void ForwardingLoops::collectReports() {

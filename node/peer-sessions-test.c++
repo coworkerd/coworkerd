@@ -3481,8 +3481,16 @@ void testPublishedPeerMetrics() {
         both.successfulConnections == 2 && both.disconnects == 0,
         "two connected pools must aggregate to connected=2, successfulConnections=2");
 
-    // Mark pool1 disconnected, then start a held redial on pool1 while pool2 stays connected.
+    // Mark pool1 disconnected, verify immediate publication before any redial,
+    // then start a held redial on pool1 while pool2 stays connected.
     pool1.markDisconnected("node-good", s1);
+    {
+      auto afterDrop = coworkerd::PeerSessionPool::aggregateMetrics({pub1, pub2});
+      const auto& d = afterDrop.at("node-good");
+      KJ_REQUIRE(d.connected == 1 && d.connecting == 0 && d.connectAttempts == 2 &&
+          d.successfulConnections == 2 && d.disconnects == 1,
+          "markDisconnected must immediately publish connected=1 and disconnects=1 before redial");
+    }
     auto entered = kj::newPromiseAndFulfiller<void>();
     goodPeer.connectEntered = kj::mv(entered.fulfiller);
     goodPeer.holdConnect.store(true);

@@ -8,6 +8,7 @@
 #include "peer-execution.h"
 #include "peer-purpose-router.h"
 #include "peer-session-budget.h"
+#include "peer-session-pool.h"
 #include "selected-ingress.h"
 #include "coworkerd.capnp.h"
 #include <capnp/compat/http-over-capnp.h>
@@ -100,19 +101,11 @@ public:
   ~ForwardingLoops() noexcept(false);
   KJ_DISALLOW_COPY_AND_MOVE(ForwardingLoops);
 
-  struct PeerConnectionMetrics {
-    uint64_t connected = 0;
-    uint64_t connecting = 0;
-    uint64_t connectAttempts = 0;
-    uint64_t successfulConnections = 0;
-    uint64_t disconnects = 0;
-  };
-
   uint16_t port() const { return boundPort; }
   uint16_t peerPort() const { return boundPeerPort; }
   uint64_t peerMessagesSent() const;
   uint64_t peerMessagesReceived() const;
-  std::map<std::string, PeerConnectionMetrics> peerConnectionMetrics() const;
+  std::map<std::string, PeerSessionPool::AggregatedPeerMetrics> peerConnectionMetrics() const;
   std::string peerConnectionsJson() const;
   kj::Promise<void> run(kj::Timer& timer);
   void beginDrain();
