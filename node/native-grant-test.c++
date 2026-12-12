@@ -1107,15 +1107,46 @@ void forwardNativeHttp(bool socketEvent, bool cancelUpload = false) {
     KJ_REQUIRE(budget.usedBytes() == 0 && frames->usedBytes() == 0);
     auto client = kj::newWebSocketPipe();
     WebSocketWriter writer;
-    ManagedSocketInput input(kj::heap<ManagedSocketInputPolicy>(ParkedWebSocket::Owner{2, 3},
+    capnp::TwoPartyServer registry(kj::heap<ManagedSocketInputPolicy>(ParkedWebSocket::Owner{2, 3},
         [&] { return &owner.socket; }, [] { return uint64_t{17}; }, [](bool) {}));
+    auto pair = io.provider->newTwoWayPipe();
+    registry.accept(kj::mv(pair.ends[0]));
+    capnp::TwoPartyClient policy(*pair.ends[1]);
+    ManagedSocketInput input(policy.bootstrap().castAs<rpc::ManagedSocketInput>());
+    ManagedWebSocketReader reader;
+    bool broken = false;
+    auto endpoint = kj::mv(client.ends[0]);
     auto deliver = [&](uint64_t position) -> kj::Promise<DurableSocketResult> {
+      DurableSocketResult outcome;
+      auto running = input.pump(reader, writer, endpoint, budget, broken,
+          [] { return ManagedSocketInput::ReadMode::OPEN; },
+          [&](ManagedSocketInput::Frame frame, bool disconnected) -> kj::Promise<bool> {
+            KJ_REQUIRE(!disconnected && frame.position == position &&
+                frame.action == ManagedSocketInput::Action::FORWARD);
+            KJ_REQUIRE(budget.usedBytes() == 8 && frame.delivery->upload->body().size() == 4,
+                "the selected frame must hold its upload credit before native submission");
+            outcome = co_await openManagedWebSocketFrame(kj::cp(gateway), mailbox, memory, native,
+                factory, *headers, timer, background, "upgrade", {2, 3}, kj::mv(frame));
+            co_return false;
+          }).eagerlyEvaluate(nullptr);
       auto data = kj::heapArray<kj::byte>(4);
       memcpy(data.begin(), "a\0bc", 4);
-      auto selected = co_await input.process(kj::mv(data), writer, *client.ends[0], budget);
-      KJ_REQUIRE(selected.action == ManagedSocketInput::Action::FORWARD && selected.position == position);
-      co_return co_await openManagedWebSocketFrame(kj::cp(gateway), mailbox, memory, native, factory, *headers,
-          timer, background, "upgrade", {2, 3}, kj::mv(selected));
+      if (position == 2) {
+        // A frame is already decoded when ownership passes to this reader.
+        // The abandoned read must not consume a position or close the home.
+        auto replacement = kj::newWebSocketPipe();
+        auto retained = std::make_unique<WebSocketReadSlot>();
+        auto ready = retained->wait(*replacement.ends[0]);
+        co_await replacement.ends[1]->send(data);
+        co_await ready;
+        reader.adopt(std::move(retained));
+        endpoint = kj::mv(replacement.ends[0]);
+        client.ends[1] = kj::mv(replacement.ends[1]);
+      } else {
+        co_await client.ends[1]->send(data);
+      }
+      co_await running;
+      co_return outcome;
     };
     auto refused = deliver(1).wait(io.waitScope);
     KJ_REQUIRE(!refused.delivered && refused.terminalCode == "DO_CODE_UPDATED");
@@ -1127,8 +1158,16 @@ void forwardNativeHttp(bool socketEvent, bool cancelUpload = false) {
     {
       auto pending = deliver(2).eagerlyEvaluate(nullptr);
       timer.timeoutAfter(3 * kj::SECONDS, kj::mv(arrived.promise)).wait(io.waitScope);
+      KJ_REQUIRE(reader.committed() && !broken,
+          "canceling the original read must not disconnect the adopted client");
       KJ_REQUIRE(owner.completed == 0 && !owner.socket.handoffPosition({2, 3}, 4),
           "a frame awaiting its native response still blocks handoff");
+      auto later = client.ends[1]->send(kj::StringPtr("later")).eagerlyEvaluate(nullptr);
+      // The HTTP upload can release its bytes before the Worker responds.
+      // The delivery position still gates the next read and any handoff.
+      KJ_REQUIRE(!later.poll(io.waitScope) && owner.prepared == 2 && owner.completed == 0 &&
+          !owner.socket.handoffPosition({2, 3}, 4),
+          "the next frame must wait for native delivery settlement");
       if (!cancelUpload) {
         child.httpFinished->fulfill();
         auto result = kj::mv(pending).wait(io.waitScope);

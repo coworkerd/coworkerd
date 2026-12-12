@@ -160,6 +160,49 @@ public:
     std::optional<PreparedSocketUpload> delivery;
   };
 
+  enum class ReadMode { OPEN, CLOSE_ONLY, STOP };
+  using Deliver = std::function<kj::Promise<bool>(Frame, bool disconnected)>;
+
+  // Only the decoder owner reads or writes the live socket. A handoff can
+  // replace the Binding leg during receive(), so reload the endpoint on the
+  // next iteration. The delivery callback settles before another read starts.
+  kj::Promise<void> pump(ManagedWebSocketReader& reader, WebSocketWriter& writer,
+      kj::Own<kj::WebSocket>& client, DurableSocketFrameBudget& budget, bool& broken,
+      std::function<ReadMode()> mode, Deliver deliver) {
+    while (mode() != ReadMode::STOP) {
+      const bool original = !reader.committed();
+      kj::WebSocket::Message message;
+      bool disconnected = false, transportError = false;
+      std::optional<DurableSocketRefusal> refusal;
+      try {
+        message = co_await reader.receive(*client);
+        if (reader.aborted()) {
+          kj::throwRecoverableException(KJ_EXCEPTION(DISCONNECTED, "the ingress request was canceled"));
+        }
+      } catch (const kj::Exception& error) {
+        // Canceling the replaced leg is not a disconnect of the new client.
+        if (original && reader.committed()) continue;
+        if (webSocketFrameCapacityExceeded(error)) {
+          refusal = durableSocketRefusal(0, false);
+          message = kj::WebSocket::Close{refusal->code, kj::str(refusal->reason)};
+        } else {
+          transportError = error.getType() != kj::Exception::Type::DISCONNECTED;
+          message = kj::WebSocket::Close{1006, kj::str("client disconnected")};
+          disconnected = broken = true;
+        }
+      }
+      // A successful read can also race the commit before the pump resumes.
+      if (original && reader.committed()) continue;
+      if (mode() != ReadMode::OPEN && !message.is<kj::WebSocket::Close>()) continue;
+      auto frame = co_await process(kj::mv(message), writer, *client, budget, disconnected,
+          transportError, refusal, &reader);
+      if (frame.action == Action::REFUSE) co_return;
+      // After a canceled automatic reply the home still needs its disconnect.
+      if (frame.action == Action::ANSWER) continue;
+      if (!(co_await deliver(kj::mv(frame), disconnected))) co_return;
+    }
+  }
+
   // Called serially by the owner. The next read must wait for either this
   // answer or the returned upload to settle at the home.
   kj::Promise<Frame> process(kj::WebSocket::Message message, WebSocketWriter& writer,

@@ -5508,74 +5508,57 @@ private:
   }
 
   kj::Promise<void> pumpManaged() {
-    using Action = coworkerd::ManagedSocketInput::Action;
-    coworkerd::ManagedSocketInput input(inputPolicy());
+    using Input = coworkerd::ManagedSocketInput;
+    Input input(inputPolicy());
     co_await timer.timeoutAfter(10 * kj::SECONDS, kj::mv(attached.promise));
-    while (!closing || (innerClosed && !outerClosed)) {
-      const bool onOriginalLeg = !managedInput->reader.committed();
-      kj::WebSocket::Message message;
-      bool disconnected = false, transportError = false;
-      std::optional<coworkerd::DurableSocketRefusal> refusal;
-      try {
-        message = co_await managedInput->reader.receive(*outer);
-        // A detach can win after the read resolves but before this pump resumes.
-        if (managedInput->reader.aborted())
-          kj::throwRecoverableException(KJ_EXCEPTION(DISCONNECTED, "the ingress request was canceled"));
-      } catch (const kj::Exception& error) {
-        if (onOriginalLeg && managedInput->reader.committed()) continue;
-        if (coworkerd::webSocketFrameCapacityExceeded(error)) {
-          refusal = coworkerd::durableSocketRefusal(0, false);
-          message = kj::WebSocket::Close{refusal->code, kj::str(refusal->reason)};
-        } else {
-          transportError = error.getType() != kj::Exception::Type::DISCONNECTED;
-          message = kj::WebSocket::Close{1006, kj::str("client disconnected")};
-          disconnected = outerBroken = true;
-        }
-      }
-      if (onOriginalLeg && managedInput->reader.committed()) continue;
-      if (closing && !message.is<kj::WebSocket::Close>()) continue;
-      auto action = co_await input.process(kj::mv(message), outerWriter, *outer, *registry.frameBudget(),
-          disconnected, transportError, refusal, &managedInput->reader);
-      if (action.action == Action::REFUSE) co_return;
-      // An aborted reader still owes the home its terminal disconnect.
-      if (action.action == Action::ANSWER) continue;
-      auto& prepared = *action.delivery;
-      if (auto& rejected = prepared.refusal) {
-        syntheticClose = SyntheticClose::DELIVERING;
-        nodeClose(rejected->code, rejected->reason, rejected->cause);
-      }
-      KJ_DEFER(if (syntheticClose == SyntheticClose::DELIVERING) syntheticClose = SyntheticClose::SETTLED);
-      if (action.action == Action::WAKE) registry.recordSocketWake();
-      const auto metadata = prepared.upload->metadata();
-      const bool closingFrame = disconnected || metadata.kind == coworkerd::ManagedWebSocketFrame::Kind::CLOSE;
-      std::string closeReason;
-      if (metadata.wasClean && metadata.bytes > 0) {
-        auto reason = prepared.upload->body().asChars();
-        closeReason.assign(reason.begin(), reason.size());
-      }
-      if (!closingFrame) ++toWorker;
-      coworkerd::ManagedWebSocketDelivery event{identity.invocationId, managedOwner, action.position, metadata};
-      const auto result = co_await dispatchManaged(std::move(event), kj::mv(prepared.upload));
-      managed->complete(managedOwner, action.position);
-      notifyHandoffProgress();
-      if (syntheticClose != SyntheticClose::NONE) co_return;
-      if (managedInput->reader.aborted() && !closingFrame) continue;
-      if (!result.delivered) {
-        refuseDelivery(result);
-        co_await end.addBranch();
-        co_return;
-      }
-      if (closingFrame) {
-        if (disconnected) {
-          direction = "client";
-          cause = "ingress-lost";
-        } else {
-          co_await closeFrom(true, metadata.closeCode, closeReason);
-          co_await outerWriter.close(*outer, metadata.closeCode, closeReason);
-        }
-        co_return;
-      }
+    co_await input.pump(managedInput->reader, outerWriter, outer, *registry.frameBudget(), outerBroken,
+        [this] {
+          if (!closing) return Input::ReadMode::OPEN;
+          return innerClosed && !outerClosed ? Input::ReadMode::CLOSE_ONLY : Input::ReadMode::STOP;
+        },
+        [this](Input::Frame frame, bool disconnected) {
+          return deliverManaged(kj::mv(frame), disconnected);
+        });
+  }
+
+  kj::Promise<bool> deliverManaged(coworkerd::ManagedSocketInput::Frame action, bool disconnected) {
+    auto& prepared = *action.delivery;
+    if (auto& rejected = prepared.refusal) {
+      syntheticClose = SyntheticClose::DELIVERING;
+      nodeClose(rejected->code, rejected->reason, rejected->cause);
     }
+    KJ_DEFER(if (syntheticClose == SyntheticClose::DELIVERING) syntheticClose = SyntheticClose::SETTLED);
+    if (action.action == coworkerd::ManagedSocketInput::Action::WAKE) registry.recordSocketWake();
+    const auto metadata = prepared.upload->metadata();
+    const bool closingFrame = disconnected || metadata.kind == coworkerd::ManagedWebSocketFrame::Kind::CLOSE;
+    std::string closeReason;
+    if (metadata.wasClean && metadata.bytes > 0) {
+      auto reason = prepared.upload->body().asChars();
+      closeReason.assign(reason.begin(), reason.size());
+    }
+    if (!closingFrame) ++toWorker;
+    coworkerd::ManagedWebSocketDelivery event{identity.invocationId, managedOwner, action.position, metadata};
+    const auto result = co_await dispatchManaged(std::move(event), kj::mv(prepared.upload));
+    managed->complete(managedOwner, action.position);
+    notifyHandoffProgress();
+    if (syntheticClose != SyntheticClose::NONE) co_return false;
+    if (managedInput->reader.aborted() && !closingFrame) co_return true;
+    if (!result.delivered) {
+      refuseDelivery(result);
+      co_await end.addBranch();
+      co_return false;
+    }
+    if (closingFrame) {
+      if (disconnected) {
+        direction = "client";
+        cause = "ingress-lost";
+      } else {
+        co_await closeFrom(true, metadata.closeCode, closeReason);
+        co_await outerWriter.close(*outer, metadata.closeCode, closeReason);
+      }
+      co_return false;
+    }
+    co_return true;
   }
 
   kj::Promise<void> pump(bool towardWorker) {
