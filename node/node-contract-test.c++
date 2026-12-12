@@ -2109,8 +2109,114 @@ void peerSessionLiveness() {
   }
 }
 
+void callerLeaseWireState(kj::WaitScope& waitScope) {
+  class DelayedNotice final: public v1::rpc::CallerLease::Server {
+  public:
+    DelayedNotice(std::shared_ptr<RequestLease> parent, kj::Promise<void> drain, kj::Promise<void> end)
+        : parent(std::move(parent)), drain(kj::mv(drain)), end(kj::mv(end)) {}
+    kj::Promise<void> waitForDrain(WaitForDrainContext context) override {
+      co_await parent->whenClosing();
+      const auto remaining = parent->remainingMs();
+      const bool abandoned = parent->wasAbandoned();
+      co_await kj::mv(drain);
+      context.getResults().setRemainingMs(remaining);
+      context.getResults().setAbandoned(abandoned);
+    }
+    kj::Promise<void> waitForEnd(WaitForEndContext) override {
+      co_await parent->whenClosed();
+      co_await kj::mv(end);
+    }
+  private:
+    std::shared_ptr<RequestLease> parent;
+    kj::Promise<void> drain, end;
+  };
+
+  for (bool deliverEnd: {false, true}) {
+    const auto originStart = kj::origin<kj::TimePoint>() + 100 * kj::SECONDS;
+    const auto copyStart = kj::origin<kj::TimePoint>() + 900 * kj::SECONDS;
+    kj::TimerImpl origin(originStart), receiver(copyStart);
+    auto parent = std::make_shared<RequestLease>(origin);
+    parent->abandon(20 * kj::MILLISECONDS);
+    capnp::MallocMessageBuilder message;
+    auto state = message.initRoot<v1::rpc::CallerLeaseState>();
+    writeCallerLeaseState(origin, snapshotCallerLease(origin, *parent), state);
+    KJ_REQUIRE(state.getClosing() && state.getAbandoned() && state.getRemainingMs() == 20);
+
+    // The message spends d=7ms in transit between clocks with different origins.
+    origin.advanceTo(originStart + 7 * kj::MILLISECONDS);
+    receiver.advanceTo(copyStart + 7 * kj::MILLISECONDS);
+    const auto initial = readCallerLeaseState(receiver, state.asReader());
+    auto drain = kj::newPromiseAndFulfiller<void>();
+    auto end = kj::newPromiseAndFulfiller<void>();
+    auto copy = watchCallerLease(receiver,
+        kj::heap<DelayedNotice>(parent, kj::mv(drain.promise), kj::mv(end.promise)), initial);
+    auto pending = copy->whenPendingCallInterrupted();
+    waitScope.poll();
+    KJ_REQUIRE(copy->wasAbandoned() && !pending.poll(waitScope),
+        "a call sent during abandonment retains its pending open");
+    KJ_REQUIRE(copy->remainingMs() == 20);
+
+    origin.advanceTo(originStart + 12 * kj::MILLISECONDS);
+    receiver.advanceTo(copyStart + 12 * kj::MILLISECONDS);
+    drain.fulfiller->fulfill();
+    waitScope.poll();
+    KJ_REQUIRE(copy->remainingMs() == 15 && !pending.poll(waitScope),
+        "a delayed drain notice cannot reset the initial deadline or withdraw the new call");
+    // A relay and a delayed local handoff both subtract their local holding time.
+    capnp::MallocMessageBuilder relayMessage;
+    auto relay = relayMessage.initRoot<v1::rpc::CallerLeaseState>();
+    writeCallerLeaseState(receiver, initial, relay);
+    KJ_REQUIRE(relay.getRemainingMs() == 15);
+
+    origin.advanceTo(originStart + 20 * kj::MILLISECONDS);
+    receiver.advanceTo(copyStart + 20 * kj::MILLISECONDS);
+    waitScope.poll();
+    KJ_REQUIRE(parent->isClosed() && !copy->isClosed() && copy->remainingMs() == 7);
+    if (deliverEnd) {
+      end.fulfiller->fulfill();
+      waitScope.poll();
+      KJ_REQUIRE(copy->isClosed(), "the origin end notice still ends a copy with an initial deadline");
+    } else {
+      receiver.advanceTo(copyStart + 27 * kj::MILLISECONDS);
+      waitScope.poll();
+      KJ_REQUIRE(copy->isClosed() && pending.poll(waitScope),
+          "without an end notice the copy ends no later than delivery delay d after the origin");
+      end.fulfiller->fulfill();
+    }
+    writeCallerLeaseState(receiver, initial, relay);
+    KJ_REQUIRE(relay.getRemainingMs() == (deliverEnd ? 7 : 0));
+  }
+
+  // A call sent while open remains a pre-departure call even if the client
+  // leaves before the receiver creates its copy.
+  kj::TimerImpl clock(kj::origin<kj::TimePoint>());
+  auto parent = std::make_shared<RequestLease>(clock);
+  capnp::MallocMessageBuilder message;
+  auto state = message.initRoot<v1::rpc::CallerLeaseState>();
+  writeCallerLeaseState(clock, snapshotCallerLease(clock, *parent), state);
+  KJ_REQUIRE(!state.getClosing() && !state.getAbandoned() && state.getRemainingMs() == 0);
+  parent->abandon();
+  auto copy = watchCallerLease(clock, kj::heap<CallerLeaseServer>(parent),
+      readCallerLeaseState(clock, state.asReader()));
+  auto pending = copy->whenPendingCallInterrupted();
+  waitScope.poll();
+  KJ_REQUIRE(pending.poll(waitScope), "a call sent before departure is withdrawn on the later notice");
+  parent->close();
+  writeCallerLeaseState(clock, snapshotCallerLease(clock, *parent), state);
+  auto expired = watchCallerLease(clock, kj::heap<CallerLeaseServer>(parent),
+      readCallerLeaseState(clock, state.asReader()));
+  KJ_REQUIRE(expired->isClosed(), "an expired wire snapshot closes the copy before any wait");
+
+  auto future = std::make_shared<RequestLease>(clock);
+  future->beginDrainAt(clock.now() + 5 * kj::SECONDS);
+  writeCallerLeaseState(clock, snapshotCallerLease(clock, *future), state);
+  KJ_REQUIRE(state.getClosing() && !state.getAbandoned() && state.getRemainingMs() == 30000,
+      "a producer ahead of this cached clock exports at most thirty seconds");
+}
+
 void callerLeaseTransitions() {
   auto io = kj::setupAsyncIo();
+  callerLeaseWireState(io.waitScope);
   for (bool abandoned: {false, true}) {
     kj::TimerImpl clock(kj::origin<kj::TimePoint>());
     auto parent = std::make_shared<RequestLease>(clock);

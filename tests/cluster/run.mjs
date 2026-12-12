@@ -54,6 +54,7 @@ import { acceptingControlStall } from './accepting-control-stall.mjs';
 import { remoteObjectControlStall } from './remote-object-control-stall.mjs';
 import { configureLocalHttpRelay, forwardingLoopHttpDrain, localHttpRelay } from './local-http-relay.mjs';
 import { forwardedChildWaitUntil, forwardingLoopWebSocket } from './forwarding-loop.mjs';
+import { remoteCallerLease } from './remote-caller-lease.mjs';
 import { syscallRegression } from './syscall-cases.mjs';
 import { tenantLogDelivery } from './tenant-log-delivery.mjs';
 import { sessionLossOptions, sessionLossOutcomes } from './session-loss-outcomes.mjs';
@@ -254,6 +255,17 @@ function defaultSuites() {
       configureNode: () => ({ ingressPlacement: true, processPool: { count: 1 }, durableObjects: { processes: 0 } }),
       nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: '2' }),
     } },
+    ...[0, 2].flatMap(loops => ['object', 'service'].map(kind => ({
+      selected: [[`remote-caller-lease-${kind}-${loops}`, cluster => remoteCallerLease(cluster, kind, loops)]],
+      options: {
+        objectDrainGate: kind === 'object',
+        nodeComposeResources: { cpus: 2 },
+        configureNode: () => ({ ingressPlacement: false,
+          placement: { subcalls: 'home', homeProbability: 1 },
+          processPool: { count: 1 }, durableObjects: { processes: 1, peers: 0 } }),
+        nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: String(loops) }),
+      },
+    }))),
     ...[0, 2].map(loops => ({
       selected: [[`forwarded-child-wait-until-${loops}`, cluster => forwardedChildWaitUntil(cluster, loops)]],
       options: {
@@ -572,15 +584,17 @@ function defaultSuites() {
       options: {
         singleNode: true,
         configureNode: () => ({ ...configureLocalHttpRelay(), drainTimeoutMs: 15000 }),
-        ...(forwarding && { nodeEnvironment: () => affinityEnvironment(1) }),
+        nodeEnvironment: () => affinityEnvironment(forwarding ? 1 : 0),
       },
     })),
     { selected: [['ingress-placement-hop-limit', ingressPlacementHopLimit]], options: {
       fourNodes: true,
       budgetLifetime: placementHoldBudget,
       nodeComposeResources: (_node, environment) => {
-        const limit = placementHopDescriptorLimit(Number(environment.COWORKERD_FORWARDING_LOOPS_FOR_TEST ?? 0));
-        return { ulimits: { nofile: { soft: limit, hard: limit } } };
+        // A one-CPU quota gives the product default a predictable fixed cost.
+        const override = environment.COWORKERD_FORWARDING_LOOPS_FOR_TEST;
+        const limit = placementHopDescriptorLimit(Number(override ?? 1));
+        return { ...(override === undefined && { cpus: 1 }), ulimits: { nofile: { soft: limit, hard: limit } } };
       },
       nodeEnvironment: () => ({
         COWORKERD_NODE_CPU_PERMILLE_FOR_TEST: '0',
@@ -612,9 +626,10 @@ function defaultSuites() {
         singleNode: true,
         ...(resource === 'memory' && { platformFixture: () => [], daemonSampleFixture: true }),
         nodeComposeResources: (_node, environment) => {
-          const loops = Number(environment.COWORKERD_FORWARDING_LOOPS_FOR_TEST ?? 0);
+          const override = environment.COWORKERD_FORWARDING_LOOPS_FOR_TEST;
+          const loops = Number(override ?? 1);
           const limit = (resource === 'memory' ? 775 : 771) + forwardingFixedDescriptors(loops);
-          return { ulimits: { nofile: { soft: limit, hard: limit } } };
+          return { ...(override === undefined && { cpus: 1 }), ulimits: { nofile: { soft: limit, hard: limit } } };
         },
         // Allow a spare ordinary invocation and three places for the memory case, without idle preconnects.
         configureNode: () => ({
