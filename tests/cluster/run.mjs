@@ -86,16 +86,6 @@ async function checkNativeDurableEvents(cluster, kind, minimum, test) {
 }
 
 async function runSuite(selected, kernel, signal, options) {
-  // Diagnostic sweep of ordinary cases on accepting loops. Explicit owner-count
-  // fixtures retain their own setting so their assertions remain meaningful.
-  const loops = process.env.COWORKERD_CLUSTER_DEFAULT_FORWARDING_LOOPS;
-  if (loops !== undefined) {
-    assert.match(loops, /^(0|[1-9]|1[0-6])$/);
-    const original = options?.nodeEnvironment;
-    options = {...options, nodeEnvironment: node => ({
-      COWORKERD_FORWARDING_LOOPS_FOR_TEST: loops, ...original?.(node),
-    })};
-  }
   const cluster = new Cluster(await mkdtemp(join(tmpdir(), 'coworkerd-cluster-')), kernel, signal, options);
   let failed = 0;
   try {
@@ -185,7 +175,7 @@ function defaultSuites() {
     { selected: [['native-session-working-set', nativeSessionWorkingSet]], options: {
       singleNode: true,
       configureNode: () => ({ ingressPlacement: false, processPool: { count: 1 }, durableObjects: { processes: 0 } }),
-      nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: '0', COWORKERD_NATIVE_SHARED_TRACE_FOR_TEST: '1' }),
+      nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: '1', COWORKERD_NATIVE_SHARED_TRACE_FOR_TEST: '1' }),
     } },
     { selected: [['local-http-relay', localHttpRelay]], options: {
       singleNode: true, configureNode: configureLocalHttpRelay,
@@ -197,25 +187,23 @@ function defaultSuites() {
         processPool: { count: 1 }, durableObjects: { processes: 1, peers: 0 } }),
       nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: '2' }),
     } },
-    ...[0, 2].map(loops => ({
-      selected: [[loops ? 'accepting-started-limit-outcome' : 'control-started-limit-outcome',
-        cluster => startedLimitOutcome(cluster, loops)]], options: {
+    {
+      selected: [['accepting-started-limit-outcome', startedLimitOutcome]], options: {
         singleNode: true, holdPeerAcks: false,
         nodeComposeResources: { cpus: 2 },
         configureNode: () => ({ ingressPlacement: false, placement: { subcalls: 'local' },
           processPool: { count: 1 }, durableObjects: { processes: 1, peers: 0 } }),
-        nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: String(loops) }),
+        nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: '2' }),
       },
-    })),
-    ...[0, 2].map(loops => ({
-      selected: [[loops ? 'accepting-binding-tree-lease' : 'control-binding-tree-lease',
-        cluster => acceptingBindingTreeLease(cluster, loops)]], options: {
+    },
+    {
+      selected: [['accepting-binding-tree-lease', acceptingBindingTreeLease]], options: {
         singleNode: true, holdPeerAcks: false,
         configureNode: () => ({ ingressPlacement: false, placement: { subcalls: 'local' },
           processPool: { count: 1 }, durableObjects: { processes: 1, peers: 0 } }),
-        nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: String(loops) }),
+        nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: '2' }),
       },
-    })),
+    },
     ...[false, true].map(rpc => ({
       selected: [[`accepting-binding-${rpc ? 'rpc' : 'http'}`, cluster => acceptingBinding(cluster, rpc)]],
       options: {
@@ -245,13 +233,13 @@ function defaultSuites() {
       configureNode: () => ({ ingressPlacement: true, processPool: { count: 1 }, durableObjects: { processes: 0 } }),
       nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: '2' }),
     } },
-    ...[0, 2].map(loops => ({
-      selected: [[`forwarded-child-wait-until-${loops}`, cluster => forwardedChildWaitUntil(cluster, loops)]],
+    {
+      selected: [['forwarded-child-wait-until-2', forwardedChildWaitUntil]],
       options: {
         configureNode: () => ({ ingressPlacement: true, processPool: { count: 1 }, durableObjects: { processes: 1, peers: 0 } }),
-        nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: String(loops) }),
+        nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: '2' }),
       },
-    })),
+    },
     { selected: [['accepting-placement-saturation', ingressPlacementSaturation]], options: {
       configureNode: () => ({ ingressPlacement: true, peerTimeoutMs: 1200, placement: { homeProbability: 1 } }),
       nodeEnvironment: node => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: '2',
@@ -265,7 +253,7 @@ function defaultSuites() {
       holdPeerAcks: true,
       nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: '2' }),
     } },
-    ...[0, 1, 2, 4].map(loops => ({
+    ...[1, 2, 4].map(loops => ({
       selected: [[`accepting-control-stall-${loops}`, cluster => acceptingControlStall(cluster, loops)]],
       options: {
         singleNode: true, platformFixture: () => [],
@@ -548,15 +536,14 @@ function defaultSuites() {
         nodeEnvironment: node => node === 'node-2' ? { COWORKERD_TEST_DISABLE_PEER_SOCKET_HANDOFF: '1' } : {},
       },
     }] : []),
-    ...[false, true].map(forwarding => ({
-      selected: [[`http-drain-default-quarantine-${forwarding ? 'on' : 'off'}`,
-        cluster => forwardingLoopHttpDrain(cluster, forwarding ? '0' : null)]],
+    {
+      selected: [['http-drain-default-quarantine-on', forwardingLoopHttpDrain]],
       options: {
         singleNode: true,
         configureNode: () => ({ ...configureLocalHttpRelay(), drainTimeoutMs: 15000 }),
-        ...(forwarding && { nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: '1' }) }),
+        nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: '1' }),
       },
-    })),
+    },
     { selected: [['ingress-placement-hop-limit', ingressPlacementHopLimit]], options: {
       fourNodes: true,
       budgetLifetime: placementHoldBudget,

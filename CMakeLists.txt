@@ -236,6 +236,9 @@ add_executable(coworkerd-durable-channel-test EXCLUDE_FROM_ALL
   node/durable-segment-test.c++
   node/durable-transaction-test.c++
   node/peer-journal-test.c++
+  node/forwarding-loop.c++
+  node/native-execution-transport.c++
+  node/tenants.c++
   ${DURABLE_TAIL_TEST_SOURCES}
   ${DURABLE_TAIL_TEST_HEADERS}
   node/memory-watermark.c++

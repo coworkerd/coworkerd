@@ -276,7 +276,7 @@ The earlier #213 measurements timed apply only. The original pre-publication cod
 
 ### Dedicated ingress loops
 
-Component tests exercise one, two and four forwarding loops with a port assigned to the first listener by the kernel. The cluster tests set `COWORKERD_FORWARDING_LOOPS_FOR_TEST` to one or two on a numeric TCP listen address. The normal node continues to serve through its existing ingress until the forwarding path is ready for the product gates. Each test loop owns its KJ context, public HTTP server, listener and accepted client connections until close. Linux binds a reuse-port listener per thread. The macOS fallback registers duplicates of the same listening socket. Test responses carry `X-Coworkerd-Forwarding-Loop` so repeated requests can assert connection affinity.
+The node starts one forwarding loop per available logical CPU, up to 16. It rejects an explicit `COWORKERD_FORWARDING_LOOPS_FOR_TEST=0` at startup. Component tests exercise one, two and four loops with a port assigned by the kernel. Each loop owns its KJ context, public HTTP server, listener and accepted client connections until close. Linux binds a reuse-port listener per thread. The macOS fallback registers duplicates of the same listening socket. Affinity fixtures read `X-Coworkerd-Forwarding-Loop` to check connection ownership.
 
 A private socket pair per loop adapts requests back to the control-owned Gateway. The Gateway still runs route selection, admission and the existing Worker and peer relay, including #218's local HTTP path. Each side constructs and destroys its own KJ streams and Cap’n Proto capabilities. The adapter moves public HTTP framing and client I/O onto the forwarding loop. While it is in use, dispatch still depends on control progress and streaming crosses the private channel. Native placement, generation-scoped execution connections and removal of the temporary adapter are separate steps. Drain closes every forwarding listener before draining the accepted HTTP connections, with the control loop still available to complete their requests.
 
@@ -286,10 +286,9 @@ Each forwarding thread installs its own KJ log callback. It writes a fixed singl
 
 The single-loop cluster case holds a Worker's event stream at its origin while the same loop completes ordinary requests on other connections. It then starts a drain with that request already in flight, checks that a new root is refused, and releases the held response. The client receives its final event and the node records a clean drain with the ordinary process generation serving the request.
 
-The default cluster suite also runs this fixture with the default quarantine pool and dedicated forwarding off and on. Both cases require the admitted response to finish and all process generations to drain before the deadline, with no calls or processes killed. You can run either case by name. [Node drain issue #237](https://github.com/coworkerd/coworkerd/issues/237)
+The cluster suite also runs this fixture with the default quarantine pool. The admitted response must finish and all process generations must drain before the deadline, with no calls or processes killed. [Node drain issue #237](https://github.com/coworkerd/coworkerd/issues/237)
 
 ```sh
-node tests/cluster/run.mjs <kernel-directory> http-drain-default-quarantine-off
 node tests/cluster/run.mjs <kernel-directory> http-drain-default-quarantine-on
 ```
 
@@ -310,7 +309,7 @@ An established plain request with a valid view and a warm generation continues w
 
 ### Forwarder-owned route selection
 
-Each opt-in forwarding loop has its own reader of the immutable routing publication.
+Each forwarding loop has its own reader of the immutable routing publication.
 Before it retains a selection, it reserves the request's metadata from the node's existing
 `NativeExecutionByteBudget`, under `INGRESS`. This is the same shared budget used by the
 control owner and native execution metadata; it is not a separate allowance per loop.
@@ -356,7 +355,7 @@ checks run through the same handoff.
 
 ### Step 2: ordinary HTTP transport
 
-With `COWORKERD_FORWARDING_LOOPS_FOR_TEST=1`, `2` or `4`, a selected ordinary HTTP root retains its immutable
+On a forwarding loop a selected ordinary HTTP root retains its immutable
 version/closure selection while CONTROL performs live authorization, admission, code/load
 checks and placement. For each local candidate CONTROL reserves a move-only execution
 grant and bounded return storage. A node-private, single-use ticket delivers that grant to
@@ -375,8 +374,7 @@ foreign event-loop callback.
 
 The fixture pauses CONTROL after a real native request has been accepted and its response
 has begun, but before its upload ends. With loops 1, 2 and 4 the same request finishes its
-upload and complete response while the external pause marker still says paused. The loop-0
-counterexample remains blocked until CONTROL resumes. This proves independence of that
+upload and complete response while the external pause marker still says paused. This proves independence of that
 accepted transport; it does **not** claim that a new admission or a control-dependent call
 can progress during a pause. The release executable does not enable the pause fixture.
 

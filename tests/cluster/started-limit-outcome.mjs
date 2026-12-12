@@ -3,7 +3,7 @@ import { eventually } from './cluster.mjs';
 
 // A real Object starts an HTTP response, then exceeds an execution limit.
 // Match the native receipt, execution record and one-shot [do] outcome by ID.
-export async function startedLimitOutcome(cluster, loops) {
+export async function startedLimitOutcome(cluster) {
   const [node] = cluster.nodes;
   const cpuMax = (await cluster.compose(['exec', '-T', node, 'cat', '/sys/fs/cgroup/cpu.max'])).trim();
   const [quota, period] = cpuMax.split(/\s+/).map(Number);
@@ -58,8 +58,9 @@ export async function startedLimitOutcome(cluster, loops) {
     const response = await fetch(url + '/' + mode, { headers: { connection: 'close' },
       signal: AbortSignal.any([cluster.signal, AbortSignal.timeout(15000)]) });
     assert.equal(response.status, 201, `${mode}: the native response must start before the limit`);
-    const owner = loops ? Number(response.headers.get('x-coworkerd-forwarding-loop')) + 1 : 0;
-    assert.ok(loops ? owner >= 1 && owner <= loops : owner === 0);
+    const loop = response.headers.get('x-coworkerd-forwarding-loop');
+    assert.match(loop ?? '', /^[01]$/);
+    const owner = Number(loop) + 1;
     const reader = response.body.getReader();
     assert.equal(new TextDecoder().decode((await reader.read()).value), 'started');
     await assert.rejects(async () => { while (!(await reader.read()).done) {} },
@@ -81,7 +82,7 @@ export async function startedLimitOutcome(cluster, loops) {
       assert.equal(outcomes.length, 1, JSON.stringify(outcomes));
       assert.equal(outcomes[0].status, 201);
       assert.equal(outcomes[0].code, code);
-      console.log(JSON.stringify({ event: 'started-limit-outcome', forwardingLoops: loops,
+      console.log(JSON.stringify({ event: 'started-limit-outcome', forwardingLoops: 2,
         invocationId: row.invocationId, owner, status: outcomes[0].status, code: outcomes[0].code }));
     });
   }

@@ -28,7 +28,7 @@ async function availablePorts(count) {
   }
 }
 
-async function start(nodeId, ingressAddress, peerListenAddress) {
+async function start(nodeId, ingressAddress, peerListenAddress, loops = '2') {
   const stack = join(directory, nodeId);
   const workers = join(stack, 'workers');
   const config = join(stack, 'config.json');
@@ -41,7 +41,7 @@ async function start(nodeId, ingressAddress, peerListenAddress) {
     durableObjects: { processes: 0 },
     processPool: { count: 1 },
   }));
-  const env = { ...process.env, COWORKERD_FORWARDING_LOOPS_FOR_TEST: '2', COWORKERD_QUARANTINE_PROCESSES: '0' };
+  const env = { ...process.env, COWORKERD_FORWARDING_LOOPS_FOR_TEST: loops, COWORKERD_QUARANTINE_PROCESSES: '0' };
   delete env.COWORKERD_MANAGEMENT_TOKEN;
   const child = spawn(daemon, [join(workers, 'manifest.json'), threaded, ingressAddress, 'unused', 'unused', config],
     { env, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -81,18 +81,21 @@ async function assertOccupant(port, address) {
   assert.equal(state.nodeId, 'listener-owner');
 }
 
-async function assertRefused(node, port) {
+async function assertRefused(node, reason) {
   const [code, signal] = await Promise.race([
     node.closed,
-    delay(8000, null, { ref: false }).then(() => assert.fail(`Second node still running.\n${node.output}`)),
+    delay(8000, null, { ref: false }).then(() => assert.fail(`Rejected node still running.\n${node.output}`)),
   ]);
   assert.equal(signal, null, node.output);
   assert.notEqual(code, 0, node.output);
-  assert.match(node.output, new RegExp(`TCP listen port reserved by another coworkerd node.*${port}`));
+  assert.match(node.output, reason);
 }
 
 try {
   const [ingress, peer, otherIngress, otherPeer] = await availablePorts(4);
+  const zero = await start('zero-forwarding-loops', `127.0.0.1:${ingress}`, `127.0.0.1:${peer}`, '0');
+  await assertRefused(zero, /at least one forwarding loop is required.*COWORKERD_FORWARDING_LOOPS_FOR_TEST/);
+
   const owner = await start('listener-owner', `localhost:${ingress}`, `localhost:${peer}`);
   await waitForReadiness(owner, ingress);
   for (const { address } of await lookup('localhost', { all: true, hints: ADDRCONFIG })) {
@@ -100,9 +103,9 @@ try {
   }
 
   const sameIngress = await start('same-ingress', `127.0.0.1:${ingress}`, `127.0.0.1:${otherPeer}`);
-  await assertRefused(sameIngress, ingress);
+  await assertRefused(sameIngress, new RegExp(`TCP listen port reserved by another coworkerd node.*${ingress}`));
   const samePeer = await start('same-peer', `127.0.0.1:${otherIngress}`, `127.0.0.2:${peer}`);
-  await assertRefused(samePeer, peer);
+  await assertRefused(samePeer, new RegExp(`TCP listen port reserved by another coworkerd node.*${peer}`));
 
   for (let connection = 0; connection < 8; ++connection) await assertOccupant(ingress);
   const response = await get(ingress, '/');
