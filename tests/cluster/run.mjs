@@ -283,13 +283,13 @@ function defaultSuites() {
       } },
     ...Object.entries(durableGatedCases).map(([name, { test, nodes, membership, confirmTimeoutMs, versionDrainTimeoutMs,
       controlDurableLifecycle, delayRecoveryPeers, budgetLifetime, platformFixture, databaseAlarmFixture,
-      publishPeerPorts, configureNode, nodeEnvironment, singleNode, holdPeerAcks = true }]) => {
+      publishPeerPorts, configureNode, nodeEnvironment, nodeComposeResources, singleNode, holdPeerAcks = true }]) => {
       return {
         selected: [[name, test]],
         options: {
           durableFixtureNodes: nodes, holdPeerAcks, membership, confirmTimeoutMs, versionDrainTimeoutMs,
           controlDurableLifecycle, delayRecoveryPeers, budgetLifetime, platformFixture,
-          databaseAlarmFixture, publishPeerPorts, configureNode, nodeEnvironment, singleNode,
+          databaseAlarmFixture, publishPeerPorts, configureNode, nodeEnvironment, nodeComposeResources, singleNode,
         },
       };
     }),

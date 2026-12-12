@@ -1533,6 +1533,10 @@ async function durableIdleSharedReopen(cluster) {
 
 async function durableHomeReuse(cluster, placeWaiter = false) {
   const [owner] = cluster.nodes;
+  const cpuMax = (await cluster.compose(['exec', '-T', owner, 'cat', '/sys/fs/cgroup/cpu.max'])).trim();
+  const [quota, period] = cpuMax.split(/\s+/).map(Number);
+  assert.ok(quota > 0 && period > 0 && quota === 2 * period, `two-CPU limit is active: ${cpuMax}`);
+  console.log(JSON.stringify({ event: 'durable-home-reuse-cpu-limit', quota, period }));
   const tenants = [];
   for (const name of ['home-first', 'home-second', 'home-third']) {
     const tenant = await cluster.tenant(name);
@@ -6480,17 +6484,20 @@ export const durableGatedCases = {
   'durable-threaded-home-reuse': {
     test: durableHomeReuse, nodes: ['node-1'], singleNode: true, holdPeerAcks: false,
     controlDurableLifecycle: true,
+    nodeComposeResources: { cpus: 2 },
     configureNode: () => ({ durableObjects: { peers: 0, maxHomes: 2 } }),
   },
   'durable-threaded-shared-home-reuse': {
     test: durableHomeReuse, nodes: ['node-1'], singleNode: true, holdPeerAcks: false,
     controlDurableLifecycle: true,
+    nodeComposeResources: { cpus: 2 },
     nodeEnvironment: () => ({ COWORKERD_NATIVE_SHARED_TRACE_FOR_TEST: '1' }),
     configureNode: () => ({ durableObjects: { peers: 0, maxHomes: 2 } }),
   },
   'durable-threaded-home-wait-placement': {
     test: cluster => durableHomeReuse(cluster, true), nodes: ['node-1'], singleNode: true, holdPeerAcks: false,
     controlDurableLifecycle: true,
+    nodeComposeResources: { cpus: 2 },
     nodeEnvironment: () => ({ COWORKERD_NATIVE_SHARED_TRACE_FOR_TEST: '1' }),
     configureNode: () => ({ durableObjects: { peers: 0, maxHomes: 2 } }),
   },
