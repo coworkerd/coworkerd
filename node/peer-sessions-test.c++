@@ -2369,6 +2369,7 @@ void testLeaseAndJsRpc(bool objectOnly = false) {
     kj::Maybe<kj::Own<kj::PromiseFulfiller<void>>> objectCanContinue, objectDispatchEntered;
     kj::Maybe<kj::Promise<void>> objectExit;
     std::shared_ptr<coworkerd::RequestLease> latestControlLease;
+    bool initialControlAbandoned = false;
   } obs;
 
   auto watchControlCallerLease = [&](const std::shared_ptr<coworkerd::PeerCallerLeaseOffer>& offer) {
@@ -2464,6 +2465,7 @@ void testLeaseAndJsRpc(bool objectOnly = false) {
           "preparePeerInvocation must mirror caller leases without exporting CallerLease RPCs");
       if (req->callerLease) {
         obs.latestControlLease = watchLease(req->callerLease);
+        obs.initialControlAbandoned = obs.latestControlLease->wasAbandoned();
       }
       if (obs.gatePrepare.exchange(false)) {
         auto pair = kj::newPromiseAndFulfiller<void>();
@@ -3325,6 +3327,59 @@ void testLeaseAndJsRpc(bool objectOnly = false) {
       KJ_REQUIRE(kernelState.uploadBodyCanceled.load(),
           "mid-upload disconnect must cancel receiver request body stream");
     }
+  }
+
+  // The initial state crosses the receiving loop and its owned CONTROL mailbox
+  // before either can receive a drain notice from the origin.
+  {
+    class EndOnlyLease final: public rpc::CallerLease::Server {
+    public:
+      explicit EndOnlyLease(kj::Promise<void> end): end(kj::mv(end)) {}
+      kj::Promise<void> waitForDrain(WaitForDrainContext) override { return kj::NEVER_DONE; }
+      kj::Promise<void> waitForEnd(WaitForEndContext) override { return kj::mv(end); }
+    private:
+      kj::Promise<void> end;
+    };
+    coworkerd::DirectPeerAuthClient directAuth(openAuth, *headerTable);
+    coworkerd::PeerSessionPool directPool(io.provider->getNetwork(), timer, *headerTable, directory,
+        directAuth, sockets, coworkerd::PEER_PURPOSE_CALLS, 0);
+    auto sess = directPool.getSession("node-b", recvPeerAddr, recvPeerAddr + "#1", 3000).wait(io.waitScope);
+    auto ended = kj::newPromiseAndFulfiller<void>();
+    auto entered = kj::newPromiseAndFulfiller<void>();
+    obs.prepareEntered = kj::mv(entered.fulfiller);
+    obs.gatePrepare = true;
+    const auto opensBefore = kernelState.opens.load();
+    auto req = sess->client().openInvocationRequest();
+    auto inv = req.initInvocation();
+    inv.setWorkerId("t/w"); inv.setVersionId("v1");
+    inv.setContentHash(KEY1_SECRET.c_str()); inv.setDefinitionHash(KEY1_SECRET.c_str());
+    inv.setTreeId("tree-already-abandoned"); inv.setOriginServerId("node-a");
+    inv.setIngressRoot(false); inv.setIngressServerId("node-a"); inv.setAlreadyPlaced(true);
+    inv.setRemainingMs(5000);
+    inv.setCallerLease(kj::heap<EndOnlyLease>(kj::mv(ended.promise)));
+    auto origin = std::make_shared<coworkerd::RequestLease>(timer);
+    origin->abandon(5 * kj::SECONDS);
+    coworkerd::writeCallerLeaseState(timer, coworkerd::snapshotCallerLease(timer, *origin),
+        inv.initCallerLeaseState());
+    auto pin = inv.initVersionPins(1)[0];
+    pin.setWorkerId("t/w"); pin.setVersionId("v1");
+    pin.setContentHash(KEY1_SECRET.c_str()); pin.setDefinitionHash(KEY1_SECRET.c_str());
+    auto opening = req.send();
+    timer.timeoutAfter(3 * kj::SECONDS, kj::mv(entered.promise)).wait(io.waitScope);
+    KJ_REQUIRE(obs.initialControlAbandoned,
+        "CONTROL must see initial abandonment synchronously before its first wait");
+    auto pending = obs.latestControlLease->whenPendingCallInterrupted();
+    timer.afterDelay(50 * kj::MILLISECONDS).wait(io.waitScope);
+    KJ_REQUIRE(!pending.poll(io.waitScope) && obs.latestControlLease->remainingMs() < 5000,
+        "CONTROL keeps a new pending call and charges time spent in its handoff");
+    KJ_IF_SOME(release, obs.releasePrepare) { release->fulfill(); obs.releasePrepare = kj::none; }
+    auto opened = timer.timeoutAfter(3 * kj::SECONDS, kj::mv(opening)).wait(io.waitScope);
+    KJ_REQUIRE(opened.getResult().isAccepted() && kernelState.opens.load() == opensBefore + 1,
+        "a new remote call during abandonment reaches native execution");
+    ended.fulfiller->fulfill();
+    timer.timeoutAfter(3 * kj::SECONDS, obs.latestControlLease->whenClosed()).wait(io.waitScope);
+    KJ_REQUIRE(pending.poll(io.waitScope), "the origin's end still reaches CONTROL through the loop");
+    obs.latestControlLease.reset();
   }
 
   std::cout << "[pass] lease-and-rpc" << std::endl;
