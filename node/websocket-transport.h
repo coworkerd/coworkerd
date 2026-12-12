@@ -149,7 +149,10 @@ private:
 class WebSocketWriter {
 public:
   WebSocketWriter(): last(kj::Promise<void>(kj::READY_NOW).fork()), closed(false), closeCode(0) {}
-  kj::Promise<void> send(kj::WebSocket& socket, kj::WebSocket::Message message) {
+  // The queue owns a pending write even if the RPC waiting for it is canceled.
+  // Keep its handoff guard on the write itself through backpressure.
+  template <typename... Guards>
+  kj::Promise<void> send(kj::WebSocket& socket, kj::WebSocket::Message message, Guards&&... guards) {
     if (closed) return kj::READY_NOW;
     return enqueue([&socket, message = kj::mv(message)]() mutable -> kj::Promise<void> {
       KJ_SWITCH_ONEOF(message) {
@@ -158,7 +161,7 @@ public:
         KJ_CASE_ONEOF(close, kj::WebSocket::Close) { KJ_FAIL_ASSERT("a close frame goes through close()"); }
       }
       KJ_UNREACHABLE;
-    });
+    }, kj::fwd<Guards>(guards)...);
   }
   kj::Promise<void> close(kj::WebSocket& socket, uint16_t code, std::string reason) {
     if (closed) return kj::READY_NOW;
@@ -173,10 +176,11 @@ public:
   uint16_t sentCode() const { return closeCode; }
   const std::string& sentReason() const { return closeReason; }
 private:
-  template <typename Step>
-  kj::Promise<void> enqueue(Step&& step) {
-    auto next = last.addBranch().then(kj::fwd<Step>(step)).fork();
-    last = kj::mv(next);
+  template <typename Step, typename... Guards>
+  kj::Promise<void> enqueue(Step&& step, Guards&&... guards) {
+    auto next = last.addBranch().then(kj::fwd<Step>(step));
+    if constexpr (sizeof...(Guards) != 0) next = next.attach(kj::fwd<Guards>(guards)...);
+    last = next.fork();
     return last.addBranch();
   }
   kj::ForkedPromise<void> last;

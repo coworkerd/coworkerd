@@ -76,6 +76,28 @@ void writer(kj::WaitScope& wait) {
   subscribed.release(); finalClose.wait(wait);
   KJ_REQUIRE(subscribed.finished.size() == 2 && subscribed.codes.size() == 1);
 
+  // Two abandoned RPCs may leave one active write and another in the queue.
+  // Neither parking nor a socket switch can pass the resulting watermark.
+  GatedSocket held;
+  WebSocketHandoffProgress progress;
+  WebSocketWriter queue;
+  for (auto value : {"one", "two"}) {
+    progress.beganWrite();
+    auto rpc = queue.send(held, kj::str(value), kj::defer([&] { progress.finishedWrite(); }));
+    KJ_REQUIRE(!rpc.poll(wait));
+  }
+  KJ_REQUIRE(!progress.atBoundary({0, 2}), "canceled RPC exposed a pending WebSocket write");
+  auto first = progress.wait();
+  held.release();
+  first.wait(wait);
+  KJ_REQUIRE(!progress.atBoundary({0, 2}), "a queued write still owns the socket");
+  auto second = progress.wait();
+  KJ_REQUIRE(!second.poll(wait) && held.started.size() == 2);
+  held.release();
+  second.wait(wait);
+  KJ_REQUIRE(progress.atBoundary({0, 2}).has_value() && held.finished.size() == 2 &&
+      held.finished[0] == "one" && held.finished[1] == "two");
+
   GatedSocket broken;
   WebSocketWriter failed;
   auto a = failed.send(broken, kj::str("lost"));

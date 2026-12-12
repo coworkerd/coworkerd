@@ -5291,18 +5291,21 @@ public:
   void refuseManagedWrite() {
     if (!closing) nodeClose(1013, coworkerd::WEBSOCKET_FRAME_CAPACITY_REASON, "frame-capacity");
   }
-  kj::Promise<void> managedSend(kj::WebSocket::Message message) {
+  auto trackManagedWrite() {
     handoffProgress.beganWrite();
-    auto writing = kj::defer([this] {
+    return kj::defer([this] {
       handoffProgress.finishedWrite();
       if (!handoffProgress.writePending()) parkWriteTimeout = kj::none;
     });
+  }
+  kj::Promise<void> managedSend(kj::WebSocket::Message message) {
     KJ_IF_SOME(close, message.tryGet<kj::WebSocket::Close>()) {
+      auto writing = trackManagedWrite();
       return managedCommands.wrap(closeFrom(false, close.code,
           std::string(close.reason.begin(), close.reason.size())).attach(kj::mv(writing)));
     }
     ++toClient;
-    return managedCommands.wrap(writeManaged(kj::mv(message)).attach(kj::mv(writing)));
+    return managedCommands.wrap(writeManaged(kj::mv(message)));
   }
   bool belongsTo(const coworkerd::DurableLog::ObjectIdentity& object) const {
     return object.namespaceId == durableObject.namespaceId && object.objectId == durableObject.objectId &&
@@ -5492,6 +5495,7 @@ private:
   using Writer = coworkerd::WebSocketWriter;
 
   kj::Promise<void> writeManaged(kj::WebSocket::Message message) {
+    auto writing = trackManagedWrite();
     if (const auto* test = std::getenv("COWORKERD_DO_TEST_LIFECYCLE_DIR")) {
       const auto gate = fs::path(test) / "hold-socket-write";
       std::error_code error;
@@ -5500,7 +5504,7 @@ private:
         co_await waitForSocketTestGate(timer, gate);
       }
     }
-    co_await outerWriter.send(*outer, kj::mv(message));
+    co_await outerWriter.send(*outer, kj::mv(message), kj::mv(writing));
   }
 
   void refuseDelivery(const DurableSocketResult& result) {
@@ -5808,6 +5812,8 @@ private:
   std::unique_ptr<HandoffRead> handoffRead, peerHandoffRead;
   kj::Canceler ordinaryHandoffReads;
   coworkerd::WebSocketHandoffProgress handoffProgress;
+  // Queued write guards release both of these when the writer is destroyed.
+  kj::Maybe<kj::Promise<void>> parkWriteTimeout;
   Writer outerWriter;
   std::optional<Writer> innerWriter;
   std::optional<ManagedSocket> managed;
@@ -5819,7 +5825,6 @@ private:
   std::optional<PeerSocketHandoffOffer> peerHandoffOffer;
   kj::PromiseFulfillerPair<void> attached = kj::newPromiseAndFulfiller<void>();
   std::string managedDefinition;
-  kj::Maybe<kj::Promise<void>> parkWriteTimeout;
   kj::Canceler managedCommands;
   struct Errors final: public kj::TaskSet::ErrorHandler { void taskFailed(kj::Exception&&) override {} } errors;
   kj::TaskSet tasks{errors};
