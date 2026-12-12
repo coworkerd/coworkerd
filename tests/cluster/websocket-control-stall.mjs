@@ -179,3 +179,49 @@ export async function websocketPlacedPeerFallback(cluster) {
     if (socket.readyState === WebSocket.OPEN) socket.close();
   }
 }
+
+export async function websocketAcceptingCpuLimit(cluster) {
+  const [node] = cluster.nodes;
+  const tenant = await cluster.tenant('websocket-accepting-limit');
+  await cluster.deploy(tenant, 'worker', `export default { fetch(request) {
+    if (request.headers.get('upgrade') !== 'websocket') return new Response('ready');
+    const [client, server] = Object.values(new WebSocketPair());
+    server.accept();
+    server.addEventListener('message', () => {
+      let value = 0;
+      for (let i = 0; i < 4_000_000_000; ++i) value = Math.imul(value ^ i, 1664525);
+      server.send(String(value));
+    });
+    return new Response(null, {status: 101, webSocket: client});
+  } };`);
+  await cluster.api(`${tenant.path}/workers/worker`, {
+    token: tenant.token, method: 'PATCH', body: {limits: {cpuMs: 1000}},
+  });
+  const workerId = `${tenant.name}/worker`;
+  const path = `/${workerId}`;
+  await eventually('the socket Worker and its CPU limit are ready', async () => {
+    assert.deepEqual(await request(cluster.urls[node], path), {status: 200, text: 'ready'});
+    const state = await cluster.state(node);
+    const limits = state.tenants.tenants[tenant.name]?.workerLimits ?? [];
+    assert.equal(limits.find(row => row.workerId === workerId)?.applied?.cpuMs, 1000);
+  });
+  const url = new URL(path, cluster.urls[node]);
+  url.protocol = 'ws:';
+  const socket = new WebSocket(url);
+  const signal = AbortSignal.any([cluster.signal, AbortSignal.timeout(15_000)]);
+  try {
+    await once(socket, 'open', {signal});
+    const ended = once(socket, 'close', {signal});
+    socket.send('cpu');
+    const [close] = await ended;
+    assert.equal(close.code, 1011);
+    assert.equal(close.reason, 'CPU_LIMIT_EXCEEDED');
+    await eventually('the limited socket releases the receiving place', async () => {
+      const { webSockets } = await cluster.state(node);
+      assert.equal(webSockets.inUse, 0);
+      assert.equal(webSockets.execution.closeCodes['1011'], 1);
+    });
+  } finally {
+    if (socket.readyState === WebSocket.OPEN) socket.close();
+  }
+}
