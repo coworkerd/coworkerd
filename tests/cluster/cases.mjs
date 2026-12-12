@@ -1443,8 +1443,8 @@ async function durableIdleSharedReopen(cluster) {
   };
 
   const loops = await cluster.forwardingLoopCount(node);
-  const diagnosticLoops = cluster.nodeEnvironment?.(node)?.COWORKERD_FORWARDING_LOOPS_FOR_TEST === undefined
-    ? undefined : loops;
+  const diagnosticLoops = cluster.nodeEnvironment?.(node)?.COWORKERD_FORWARDING_HEADER_FOR_TEST === '1'
+    ? loops : undefined;
   const ownerCount = loops || 1;
   const sessions = new Map();
   const clients = new Map();
@@ -6487,7 +6487,7 @@ export const durableGatedCases = {
     test: durableIdleSharedReopen, nodes: ['node-1'], singleNode: true, controlDurableLifecycle: true,
     holdPeerAcks: false,
     nodeComposeResources: { cpus: 2 },
-    nodeEnvironment: () => ({ COWORKERD_NATIVE_SHARED_TRACE_FOR_TEST: '1' }),
+    nodeEnvironment: () => ({ COWORKERD_NATIVE_SHARED_TRACE_FOR_TEST: '1', COWORKERD_FORWARDING_HEADER_FOR_TEST: '1' }),
     configureNode: () => ({ durableObjects: { peers: 0, processes: 1 } }),
   },
   'durable-threaded-home-reuse': {

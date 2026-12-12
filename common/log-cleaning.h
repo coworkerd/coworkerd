@@ -151,6 +151,8 @@ SecretRedactions& secretRedactions();
 std::string trialRedact(std::string text, const std::vector<std::string>& secrets, const std::vector<std::string>& variables);
 // The secret values only, nothing shortened (KJ's own log lines).
 std::string redactSecrets(std::string text);
+// Redact a complete diagnostic before flattening any embedded line breaks.
+std::string cleanLogDiagnostic(std::string text);
 std::string withoutStackFrames(const std::string& text);
 std::string trialWithoutPaths(const std::string& text);
 std::string trialWithoutJsonInput(const std::string& text);

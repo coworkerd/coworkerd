@@ -54,8 +54,8 @@ export async function statelessColdWait(cluster) {
     export default { fetch() { return new Response(String(++calls)); } };
   `);
   const loops = await cluster.forwardingLoopCount(node);
-  const diagnosticLoops = cluster.nodeEnvironment?.(node)?.COWORKERD_FORWARDING_LOOPS_FOR_TEST === undefined
-    ? undefined : loops;
+  const diagnosticLoops = cluster.nodeEnvironment?.(node)?.COWORKERD_FORWARDING_HEADER_FOR_TEST === '1'
+    ? loops : undefined;
   const clients = Array.from({ length: 3 }, () => pinnedIngress(cluster.urls[node], diagnosticLoops));
   try {
     // Establish each TCP connection without warming the Worker.
