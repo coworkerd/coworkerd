@@ -2644,7 +2644,8 @@ public:
           peerAuthClient = std::make_unique<RpcPeerAuthClient>(peerControl, *init.peerAuth);
           peerSessions = std::make_unique<PeerSessionPool>(
               io.provider->getNetwork(), timer, *headers, *init.memberDirectory,
-              *peerAuthClient, sockets, PEER_PURPOSE_CALLS, init.advertisedCapabilities);
+              *peerAuthClient, sockets, PEER_PURPOSE_CALLS, init.advertisedCapabilities,
+              4, peerSessionMetrics);
           peerFallbackService = std::make_unique<RejectConnectService>(
               *headers, 404, "Cap'n Proto CONNECT required");
           // One table per loop for both HttpServer parsing and HttpOverCapnpFactory
@@ -2724,6 +2725,8 @@ public:
   std::atomic<uint64_t> peerBindingRefusals{0};
   std::atomic<uint64_t> peerSent{0};
   std::atomic<uint64_t> peerReceived{0};
+  std::shared_ptr<PeerSessionPool::MetricsPublication> peerSessionMetrics =
+      std::make_shared<PeerSessionPool::MetricsPublication>();
   kj::Promise<void> exited = kj::NEVER_DONE;
   kj::Promise<void> drainedConnection = kj::NEVER_DONE;
   void stopAccepting() { commands.close->fulfill(); }
@@ -2799,6 +2802,17 @@ uint64_t ForwardingLoops::peerMessagesReceived() const {
   uint64_t total = 0;
   for (const auto& loop : loops) total += loop->peerReceived.load(std::memory_order_relaxed);
   return total;
+}
+
+std::map<std::string, PeerSessionPool::AggregatedPeerMetrics> ForwardingLoops::peerConnectionMetrics() const {
+  std::vector<std::shared_ptr<PeerSessionPool::MetricsPublication>> publications;
+  publications.reserve(loops.size());
+  for (const auto& loop : loops) publications.push_back(loop->peerSessionMetrics);
+  return PeerSessionPool::aggregateMetrics(publications);
+}
+
+std::string ForwardingLoops::peerConnectionsJson() const {
+  return PeerSessionPool::aggregatedMetricsJson(peerConnectionMetrics());
 }
 
 void ForwardingLoops::collectReports() {
