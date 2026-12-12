@@ -1375,7 +1375,8 @@ interface IngressExecutionControl {
   failure @1 (opening :Bool, responseStatus :UInt16, type :FailureType, detail :Text, code :Text)
       -> (http :HttpService);
   responseDone @2 (observedAtNanos :Int64, completedAtUnixMs :UInt64) -> (accepted :Bool);
-  lateFailure @3 (type :FailureType, detail :Text, completedAtUnixMs :UInt64, code :Text) -> (accepted :Bool);
+  lateFailure @3 (type :FailureType, detail :Text, completedAtUnixMs :UInt64, code :Text,
+      responseStatus :UInt16) -> (accepted :Bool);
   rpcEvent @4 (event :RpcEvent, code :Text, calls :UInt64, failures :List(RpcFailureCount)) -> ();
   struct RpcFailureCount { code @0 :Text; count @1 :UInt64; }
   # Temporary Binding upgrade adapter; #438 removes it when the socket

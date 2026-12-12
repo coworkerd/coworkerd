@@ -143,6 +143,7 @@ public:
       request.setType(failureType(error.getType()));
       request.setCode(rpcFailureCode(error).c_str());
       request.setDetail(boundedDetail(error)); request.setCompletedAtUnixMs(at);
+      request.setResponseStatus(self->lateResponseStatus);
       self->background.add(request.send().ignoreResult().attach(self));
     };
     return result;
@@ -191,7 +192,10 @@ private:
       auto& error = KJ_ASSERT_NONNULL(failure);
       // After a complete response the relay reports this as a late result;
       // neither failure classification nor a second response is permitted.
-      if (owner->completed) co_return co_await kj::Promise<void>(error.clone());
+      if (owner->completed) {
+        owner->lateResponseStatus = tracked.status;
+        co_return co_await kj::Promise<void>(error.clone());
+      }
       auto resolution = co_await owner->classify(false, tracked.status, error);
       if (resolution.refusal.get() != nullptr && tracked.status == 0 && !owner->completed) {
         co_return co_await resolution.refusal->request(method, url, headers, body, tracked);
@@ -262,6 +266,7 @@ private:
   kj::TaskSet& background;
   kj::ForkedPromise<void> exit;
   uint64_t completedAt = 0;
+  uint16_t lateResponseStatus = 0;
   uint64_t rpcCalls = 0;
   uint64_t rpcPlainFailures = 0;
   struct FailureCount {

@@ -1479,13 +1479,14 @@ async function durableIdleSharedReopen(cluster) {
       return {nodeOwner: open.nodeOwner, instance: value.instance};
     };
     // SO_REUSEPORT assigns TCP connections, not requests, to receiving loops.
-    // Keep one connection for each observed owner across retirement; correctness
-    // does not depend on a fresh connection sampling every configured owner.
-    for (let index = 0; index < ownerCount; ++index) {
+    // Keep one connection for every configured owner across retirement. A
+    // bounded sampling failure must not silently qualify a single-owner run.
+    for (let index = 0; index < 64 && sessions.size < ownerCount; ++index) {
       const client = pinnedIngress(cluster.urls[node], loops);
       openedClients.push(client);
       await observeCall(client);
     }
+    assert.equal(sessions.size, ownerCount, `receiving owners sampled: ${[...sessions.keys()]}`);
     const observedOwners = sessions.size;
     assert.equal(new Set([...sessions.values()].map(open => open.owner)).size, 1, 'all sessions share one home');
     assert.equal(new Set([...sessions.values()].map(open => open.session)).size, observedOwners);
@@ -1688,6 +1689,7 @@ async function durableHomeReuse(cluster, placeWaiter = false) {
           const { lifecycle: { durableAdmission: state } } = await snapshot();
           unchanged(state);
           assert.equal(state.reservedDescriptors, claimed.reservedDescriptors);
+          assert.equal(state.reservedBytes, claimed.reservedBytes);
           assert.equal(competingFinished, false);
         }, { timeout: 1000, interval: 10 });
       } else {

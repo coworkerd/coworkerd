@@ -195,7 +195,7 @@ void executionLifecycle(kj::WaitScope& wait) {
       if (scenario == 0) state.release->fulfill();
       else state.release->reject(KJ_EXCEPTION(FAILED, "late native HTTP failure"));
       tasks.onEmpty().wait(wait);
-      KJ_REQUIRE(finishes == 1 && outcomes == 1 &&
+      KJ_REQUIRE(finishes == 1 && outcomes == (scenario == 0 ? 1 : 0) &&
           responses == 1 && releases == 1 && lease->remainingMs() == 25000 &&
           state.late == (scenario == 1 ? 1 : 0));
     } else if (scenario < 5) {
@@ -207,9 +207,9 @@ void executionLifecycle(kj::WaitScope& wait) {
         else state.release->reject(KJ_EXCEPTION(FAILED, "backend body failed"));
         KJ_REQUIRE(kj::runCatchingExceptions([&] { pending.wait(wait); }) != kj::none);
       }
-      KJ_REQUIRE(finishes == 1 && outcomes == (scenario == 2 ? 0 : 1) && responses == 0 && releases == 1 &&
+      KJ_REQUIRE(finishes == 1 && outcomes == 0 && responses == 0 && releases == 1 &&
           releaseAt == 102'000'000'000ll && state.backendDestroyed == 1 && state.writersClosed == 1,
-          "a started response retains its status on failure without claiming completion");
+          "CONTROL classification owns a failed response's status and limit code");
       KJ_REQUIRE(scenario == 3 ? lease->isClosed() : lease->wasAbandoned());
     } else {
       KJ_REQUIRE(kj::runCatchingExceptions([&] { pending.wait(wait); }) != kj::none);

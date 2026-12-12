@@ -23,6 +23,11 @@ struct State {
   std::shared_ptr<BindingUpgradeControl> upgrade;
   std::shared_ptr<NativeExecutionByteBudget> chargedMemory;
   std::optional<IngressExecutionFailure> failure;
+  std::string limitCode;
+  std::optional<std::pair<uint, std::string>> outcome;
+  void report(uint status, kj::StringPtr code) {
+    if (!outcome) outcome = std::pair<uint, std::string>{status, code.cStr()};
+  }
   kj::Own<kj::PromiseFulfiller<void>> watchGate, failureGate;
   void check() const { KJ_REQUIRE(owner == std::this_thread::get_id()); }
 };
@@ -71,7 +76,10 @@ public:
       auto signal = kj::newPromiseAndFulfiller<void>(); state.failureGate = kj::mv(signal.fulfiller);
       co_await signal.promise;
     }
-    if (state.failure->responseStatus != 0) co_return IngressFailureResolution{};
+    if (state.failure->responseStatus != 0) {
+      state.report(state.failure->responseStatus, state.limitCode.c_str());
+      co_return IngressFailureResolution{};
+    }
     co_return IngressFailureResolution{kj::heap<Refusal>(headers)};
   }
   void responseDone(int64_t observedAtNanos, uint64_t completedAtUnixMs) override {
@@ -80,6 +88,8 @@ public:
   void lateFailure(IngressExecutionFailure value, uint64_t completedAtUnixMs) override {
     state.check(); ++state.late; state.failure = std::move(value);
     KJ_REQUIRE(completedAtUnixMs == state.wall);
+    if (state.failure->responseStatus != 0)
+      state.report(state.failure->responseStatus, state.limitCode.c_str());
   }
 private:
   State& state;
@@ -579,6 +589,8 @@ void runHttp(unsigned mode, const std::string& code = "OUTBOUND_UNAVAILABLE") {
   auto memory = std::make_shared<NativeExecutionByteBudget>(
       INGRESS_CONTROL_BYTES + IngressExecutionHttp::CLIENT_BYTES);
   State state; state.chargedMemory = memory;
+  if (code == "MEMORY_LIMIT_EXCEEDED" || code == "CPU_LIMIT_EXCEEDED" || code == "PROCESS_MEMORY_PRESSURE")
+    state.limitCode = code;
   {
     auto io = kj::setupAsyncIo(); auto& timer = io.provider->getTimer();
     capnp::ByteStreamFactory bytes; kj::HttpHeaderTable::Builder builder;
@@ -615,6 +627,7 @@ void runHttp(unsigned mode, const std::string& code = "OUTBOUND_UNAVAILABLE") {
       OpenEvent opened{nullptr, kj::READY_NOW};
       opened.httpEvents.responseStarted = [&] { ++http.nativeStarted; };
       opened.httpEvents.requestFinished = [&] { ++http.nativeFinished; };
+      opened.httpEvents.outcome = [&](uint status, kj::StringPtr code) { state.report(status, code); };
       auto service = owner->wrapNative(kj::heap<TestBackend>(http, mode, code), opened, {});
       KJ_REQUIRE(!opened.httpEvents.requestFinished, "native accounting must have a single owner");
       auto relay = relayHttp(background, kj::mv(service), kj::HttpMethod::GET,
@@ -630,6 +643,8 @@ void runHttp(unsigned mode, const std::string& code = "OUTBOUND_UNAVAILABLE") {
         KJ_REQUIRE(kj::runCatchingExceptions([&] { relay.wait(io.waitScope); }) != kj::none);
         KJ_REQUIRE(http.responses == 1 && http.status == 200 && http.bytes == "abc" && http.closed == 1);
         KJ_REQUIRE(state.failures == 1 && state.failure->responseStatus == 200 && state.completed == 0);
+        KJ_REQUIRE(state.outcome && state.outcome->first == 200 && state.outcome->second == state.limitCode,
+            "the first outcome must retain the started status and CONTROL's process limit code");
       } else {
         timer.timeoutAfter(3 * kj::SECONDS, kj::mv(relay)).wait(io.waitScope);
         if (mode == 0 || mode == 3) {
@@ -646,7 +661,11 @@ void runHttp(unsigned mode, const std::string& code = "OUTBOUND_UNAVAILABLE") {
         timer.timeoutAfter(3 * kj::SECONDS, background.onEmpty()).wait(io.waitScope);
         KJ_REQUIRE(state.completed == 1 && state.at >= 0 && state.wall != 0);
         KJ_REQUIRE(state.late == (mode == 3 ? 1 : 0));
-        if (mode == 3) { KJ_REQUIRE(state.failure->code == code); }
+        if (mode == 3) {
+          KJ_REQUIRE(state.failure->code == code && state.failure->responseStatus == 200);
+          KJ_REQUIRE(state.outcome && state.outcome->first == 200 && state.outcome->second == state.limitCode,
+              "late failure carries the completed response status to CONTROL for classification");
+        }
         if (mode == 0 || mode == 3) { KJ_REQUIRE(state.failures == 0); }
         KJ_REQUIRE(http.calls == 1 && http.ended == 1);
       }
@@ -676,6 +695,9 @@ int main(int argc, char** argv) {
     for (unsigned mode = 0; mode < 8; ++mode) runHttp(mode);
     for (const auto* code: {"NOT_SUPPORTED", "DO_CODE_UPDATED", "PROCESS_MEMORY_PRESSURE", "INGRESS_DRAIN_CUT"}) {
       runHttp(1, code); runHttp(3, code);
+    }
+    for (const auto* code: {"MEMORY_LIMIT_EXCEEDED", "CPU_LIMIT_EXCEEDED", "PROCESS_MEMORY_PRESSURE"}) {
+      runHttp(2, code); runHttp(3, code);
     }
     return 0;
   }

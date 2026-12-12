@@ -300,7 +300,9 @@ public:
     KJ_REQUIRE(completed && input.getCompletedAtUnixMs() == completedAt,
         "late failure must name the completed response");
     lateReported = true;
-    policy->lateFailure({false, 0, failureType(input.getType()), failureDetail(input.getDetail()), failureCode(input.getCode())}, completedAt);
+    const auto status = input.getResponseStatus();
+    KJ_REQUIRE(status == 0 || (status >= 100 && status <= 599), "invalid late response status");
+    policy->lateFailure({false, status, failureType(input.getType()), failureDetail(input.getDetail()), failureCode(input.getCode())}, completedAt);
     context.getResults().setAccepted(true);
     return kj::READY_NOW;
   }

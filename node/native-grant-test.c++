@@ -4,6 +4,7 @@
 #include "request-lease.h"
 #include "execution-http.h"
 #include "ingress-execution-http.h"
+#include "forwarding-loop.h"
 #include "execution-grant-handoff.h"
 #include "durable-parent-control.h"
 #include "rpc-error.h"
@@ -808,8 +809,128 @@ void evictedRegistration(bool refuseFresh) {
   timer.timeoutAfter(3 * kj::SECONDS, deletes.onEmpty()).wait(io.waitScope);
 }
 
+// Reach AcceptingIngressAttempt::forward through the real Binding bootstrap,
+// after native preparation has succeeded. Exhaust only the later HTTP metadata
+// reservation, then inspect its actual native execution report before dropping
+// the service. A missing outcome or release argument at forward() must fail.
+void bindingForwardMemoryRefusal() {
+  auto io = kj::setupAsyncIo(); auto& timer = io.provider->getTimer();
+  auto memory = std::make_shared<NativeExecutionByteBudget>(64ull << 20);
+  auto sockets = std::make_shared<InvocationSocketBudget>(64);
+  NativeStartReports reports(memory); ExecutionBudgetReturns budgets(memory);
+  Errors errors; kj::TaskSet background(errors);
+  capnp::ByteStreamFactory bytes; kj::HttpHeaderTable::Builder builder;
+  capnp::HttpOverCapnpFactory factory(bytes, builder, capnp::HttpOverCapnpFactory::LEVEL_2);
+  auto headers = builder.build();
+  auto listener = io.provider->getNetwork().parseAddress("127.0.0.1", 0).wait(io.waitScope)->listen();
+  ChildState child; child.factory = &factory; child.headers = headers.get();
+  auto serving = serve(*listener, child, 1).eagerlyEvaluate(nullptr);
+  auto destination = std::make_shared<ExecutionDestination>("ordinary", 9,
+      "127.0.0.1:" + std::to_string(listener->getPort()));
+  auto epoch = std::make_shared<ExecutionIncarnationPublication>(); epoch->publish("epoch");
+  NativeExecutionOwner native(io.provider->getNetwork(), timer, background, 1, sockets, memory);
+  auto produce = [&] {
+    auto start = reports.reserve(7, 80, 9); KJ_REQUIRE(start.has_value());
+    auto client = ExecutionClientState::reserve(memory, start->identity()); KJ_REQUIRE(client != nullptr);
+    const auto descriptor = "{\"invocationId\":\"grant-test\",\"rootSelection\":{},"
+        "\"rootPlan\":{\"versionFingerprint\":\"revision\"},\"lease\":{\"expiresAtMonotonicMs\":" +
+        std::to_string(monotonicTimeMs() + 30000) + "}}";
+    ExecutionGrant grant("grant-test", 7, 80, "ordinary", 9, "hash", descriptor, false);
+    grant.ordinaryCpuHeadroom = true; grant.reportRequestLease = false;
+    grant.destination = destination; grant.nodeIncarnation = epoch;
+    grant.nativeStart = std::move(start); grant.clientState = std::move(client);
+    grant.budgetReturn = budgets.reserve("grant-test", 7, 80, 9);
+    KJ_REQUIRE(grant.budgetReturn.has_value());
+    return grant;
+  };
+  class Owner final: public SelectedIngressOwner, public BindingPreparationOwner {
+  public:
+    explicit Owner(std::function<ExecutionGrant()> produce): produce(std::move(produce)) {}
+    kj::Promise<rpc::EventDispatcher::Client> prepareBinding(
+        std::shared_ptr<const SelectedIngressRequest>, IngressAttemptOpener& opener, FallbackProps) override {
+      class Policy final: public IngressExecutionPolicy {
+      public:
+        kj::Promise<void> watchExit() override { return kj::NEVER_DONE; }
+        kj::Promise<IngressFailureResolution> failure(IngressExecutionFailure) override {
+          KJ_FAIL_REQUIRE("metadata refusal must not classify a native execution failure");
+        }
+        void responseDone(int64_t, uint64_t) override { KJ_FAIL_REQUIRE("metadata refusal has no native response"); }
+        void lateFailure(IngressExecutionFailure, uint64_t) override { KJ_FAIL_REQUIRE("unexpected late failure"); }
+      };
+      ++prepared;
+      co_await opener.open({produce(), kj::heap<Policy>()});
+      co_return rpc::EventDispatcher::Client(nullptr);
+    }
+    void observeRpcFailure(const std::string&) override { KJ_FAIL_REQUIRE("unexpected RPC failure"); }
+    void observeForwardingRefusals(uint64_t) override { KJ_FAIL_REQUIRE("unexpected ingress refusal"); }
+    kj::Promise<void> requestSelected(std::shared_ptr<const SelectedIngressRequest>, kj::HttpMethod,
+        kj::StringPtr, const kj::HttpHeaders&, kj::AsyncInputStream&, Response&) override {
+      KJ_FAIL_REQUIRE("unexpected compatibility route");
+    }
+    kj::Promise<void> request(kj::HttpMethod, kj::StringPtr, const kj::HttpHeaders&,
+        kj::AsyncInputStream&, Response&) override { KJ_FAIL_REQUIRE("unexpected root request"); }
+    unsigned prepared = 0;
+  private:
+    std::function<ExecutionGrant()> produce;
+  } owner(produce);
+  auto mailbox = std::make_shared<SelectedIngressMailbox>();
+  capnp::TwoPartyServer control(newSelectedIngressGateway(owner, factory, mailbox, memory, &owner));
+  auto pipe = io.provider->newTwoWayPipe(); control.accept(kj::mv(pipe.ends[0]));
+  capnp::TwoPartyClient connection(*pipe.ends[1]);
+  auto bootstrap = newLoopBindingBootstrap(connection.bootstrap().castAs<rpc::SelectedIngress>(),
+      mailbox, memory, native, factory, timer, background);
+  {
+    auto event = bootstrap.startEventRequest(); event.setCfBlobJson("fixture");
+    auto dispatcher = event.send().wait(io.waitScope).getDispatcher();
+    KJ_REQUIRE(owner.prepared == 1 && child.opens == 1 && child.calls == 0);
+    auto request = dispatcher.getHttpServiceRequest().send();
+    auto service = factory.capnpToKj(request.getHttp()).attach(kj::mv(request));
+    uint64_t used = 0;
+    for (auto value: memory->snapshot()) used += value;
+    NativeExecutionByteCredit fill(memory, NativeExecutionBytes::BINDING, memory->limit - used);
+    KJ_REQUIRE(fill.isAcquired());
+    class Response final: public kj::HttpService::Response {
+    public:
+      explicit Response(HttpBytes& body): body(body) {}
+      kj::Own<kj::AsyncOutputStream> send(uint status, kj::StringPtr, const kj::HttpHeaders&,
+          kj::Maybe<uint64_t>) override {
+        KJ_REQUIRE(status == 503 && ++responses == 1); return kj::heap<HttpOutput>(body);
+      }
+      kj::Own<kj::WebSocket> acceptWebSocket(const kj::HttpHeaders&) override { KJ_FAIL_REQUIRE("unexpected upgrade"); }
+      unsigned responses = 0;
+    private:
+      HttpBytes& body;
+    };
+    HttpBytes received; Response response(received); kj::NullStream input;
+    timer.timeoutAfter(3 * kj::SECONDS, service->request(kj::HttpMethod::GET,
+        "https://fixture/metadata", kj::HttpHeaders(*headers), input, response)).wait(io.waitScope);
+    KJ_REQUIRE(response.responses == 1 && received.value.find("\"code\":\"OVERLOADED\"") != std::string::npos);
+    KJ_REQUIRE(child.calls == 0 && child.httpCalls == 0, "refused metadata must not request the child's HTTP service");
+    bool outcome = false, finished = false;
+    while (auto report = reports.take()) {
+      KJ_REQUIRE(report->report.submitted && report->report.admitted);
+      const auto& http = report->report.httpEvents;
+      if (http.status != 0) {
+        KJ_REQUIRE(http.status == 503 && http.platformCode() == "OVERLOADED"); outcome = true;
+      }
+      finished |= http.requestFinished;
+    }
+    KJ_REQUIRE(outcome && finished,
+        "forward() must publish the refusal and finish the execution while its HTTP service is retained");
+  }
+  child.budget = nullptr; child.lease = nullptr;
+  destination->retire();
+  const auto end = timer.now() + 3 * kj::SECONDS;
+  while (native.size() != 0 && timer.now() < end) {
+    native.collectRetired(); timer.afterDelay(kj::MILLISECONDS).wait(io.waitScope);
+  }
+  KJ_REQUIRE(native.size() == 0);
+  timer.timeoutAfter(3 * kj::SECONDS, background.onEmpty()).wait(io.waitScope);
+}
+
 }  // namespace
 int main(int argc, char** argv) {
+  if (argc == 2 && kj::StringPtr(argv[1]) == "binding-memory") { bindingForwardMemoryRefusal(); return 0; }
   if (argc == 2 && kj::StringPtr(argv[1]) == "binding-drain") { bindingDrainDuringOpen(); return 0; }
   if (argc == 2 && kj::StringPtr(argv[1]) == "durable-sql") {
     durableSqlGrant(0); durableSqlGrant(1); durableSqlGrant(2); durableSqlGrant(3); durableSqlGrant(4); durableSqlGrant(5); return 0;

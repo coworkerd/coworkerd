@@ -45,6 +45,7 @@ import { durableWebSocketAdmission, forwardedWebSocketAdmission, webSocketResour
 import { forwardedParkedWebSocketHandoff, parkedWebSocketHomePeerProof, parkedWebSocketLifecycle, parkedWebSocketBusyHandoff }
   from './parked-websocket.mjs';
 import { acceptingBinding, acceptingDurableBinding, acceptingBindingUpgrade, acceptingBindingTreeLease } from './accepting-binding.mjs';
+import { startedLimitOutcome } from './started-limit-outcome.mjs';
 import { acceptingNativeHttp } from './accepting-native-http.mjs';
 import { acceptingNativeExit } from './accepting-native-exit.mjs';
 import { acceptingControlStall } from './accepting-control-stall.mjs';
@@ -188,6 +189,15 @@ function defaultSuites() {
         processPool: { count: 1 }, durableObjects: { processes: 1, peers: 0 } }),
       nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: '2' }),
     } },
+    ...[0, 2].map(loops => ({
+      selected: [[loops ? 'accepting-started-limit-outcome' : 'control-started-limit-outcome',
+        cluster => startedLimitOutcome(cluster, loops)]], options: {
+        singleNode: true, holdPeerAcks: false,
+        configureNode: () => ({ ingressPlacement: false, placement: { subcalls: 'local' },
+          processPool: { count: 1 }, durableObjects: { processes: 1, peers: 0 } }),
+        nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: String(loops) }),
+      },
+    })),
     ...[0, 2].map(loops => ({
       selected: [[loops ? 'accepting-binding-tree-lease' : 'control-binding-tree-lease',
         cluster => acceptingBindingTreeLease(cluster, loops)]], options: {

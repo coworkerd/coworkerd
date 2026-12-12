@@ -10250,6 +10250,8 @@ public:
     if (slot->durable && !slot->threadedSql) slot->markDurableResponseComplete();
   }
   void lateFailure(coworkerd::IngressExecutionFailure value, uint64_t at) override {
+    server.drainExecutionReports();
+    if (value.responseStatus != 0) slot->report(value.responseStatus, limitCode());
     auto error = coworkerd::tagRpcError(
         kj::Exception(value.type, __FILE__, __LINE__, kj::str(value.detail.c_str())), value.code.c_str());
     server.lateBackendFailure(target, error, at);
@@ -11672,6 +11674,8 @@ public:
     if (life->timing) life->timing->emit();
   }
   void lateFailure(coworkerd::IngressExecutionFailure value, uint64_t completedAt) override {
+    server.drainExecutionReports();
+    if (value.responseStatus != 0) slot->report(value.responseStatus, limitCode());
     auto error = coworkerd::tagRpcError(
         kj::Exception(value.type, __FILE__, __LINE__, kj::str(value.detail.c_str())), value.code.c_str());
     server.lateBackendFailure(target, error, completedAt);
