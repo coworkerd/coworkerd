@@ -10058,6 +10058,46 @@ public:
         dispatcher(server, peerForwarder, factory, headerTable),
         durable(durable) {}
 
+  kj::Promise<OpenEvent> openOnOwner(coworkerd::IngressAttemptOpener& opener, bool& nativeOpened,
+      ServerCore::RootPreparation preparation, std::shared_ptr<AdmissionSlot> slot, std::string target) {
+    auto grant = server.releaseBindingExecution(preparation);
+    KJ_REQUIRE(grant.has_value(), "local execution requires an owned native grant");
+    auto policy = kj::heap<LocalBindingExecutionPolicy>(server, headerTable, slot, target);
+    kj::Maybe<kj::Exception> failure;
+    try { co_await opener.open({std::move(*grant), kj::mv(policy)}); }
+    catch (const kj::Exception& error) { failure = error.clone(); }
+    server.drainExecutionReports();
+    KJ_IF_SOME(error, failure) {
+      try { co_await slot->process->rejectAfterCrash(error.clone()); }
+      catch (const kj::Exception&) {}
+      server.drainExecutionReports();
+      if (slot->durable && slot->process->preExecutionRefusal != coworkerd::PreExecutionRefusal::NONE)
+        co_return OpenEvent{nullptr, kj::READY_NOW, slot->process->preExecutionRefusal};
+      co_return co_await kj::Promise<OpenEvent>(error.clone());
+    }
+    nativeOpened = true;
+    co_return OpenEvent{nullptr, kj::READY_NOW};
+  }
+
+  kj::Promise<coworkerd::BindingPreparationOwner::SocketAdmission> prepareSocket(
+      coworkerd::ManagedWebSocketDelivery frame, coworkerd::IngressAttemptOpener& opener) {
+    using Admission = coworkerd::BindingPreparationOwner::SocketAdmission;
+    if (server.perCallForTest() || server.usesDisposableDurableStorage()) co_return Admission{false, {}};
+    bool opened = false;
+    auto localOpen = [&](ServerCore::RootPreparation preparation, std::shared_ptr<AdmissionSlot> slot) {
+      KJ_REQUIRE(slot->durable && !slot->requestLease && !slot->threadedSql);
+      auto target = slot->process->workerId + "@" + slot->process->versionId;
+      return openOnOwner(opener, opened, kj::mv(preparation), std::move(slot), std::move(target));
+    };
+    auto result = co_await prepareDurableSocket(durable, server, std::move(frame), localOpen);
+    if (result.refusal) {
+      KJ_REQUIRE(!opened, "cannot refuse a socket frame after opening it");
+      co_return Admission{false, coworkerd::managedSocketRefusal(result.refusal->code).terminalCode};
+    }
+    KJ_REQUIRE(opened, "socket event did not reach its native owner");
+    co_return Admission{true, {}};
+  }
+
   kj::Promise<rpc::EventDispatcher::Client> prepareBinding(
       std::shared_ptr<const coworkerd::SelectedIngressRequest> selected,
       coworkerd::IngressAttemptOpener& opener, coworkerd::BindingPreparationOwner::FallbackProps fallbackProps) {
@@ -10075,25 +10115,8 @@ public:
     const double rpcDeadline = selected->bindingRpc
         ? (presented > 0 ? presented : server.rootDeadline()) : 0;
     bool nativeOpened = false;
-    auto localOpen = [&](ServerCore::RootPreparation preparation, std::shared_ptr<AdmissionSlot> slot)
-        -> kj::Promise<OpenEvent> {
-      auto grant = server.releaseBindingExecution(preparation);
-      KJ_REQUIRE(grant.has_value(), "local Binding preparation requires an owned native grant");
-      auto policy = kj::heap<LocalBindingExecutionPolicy>(server, headerTable, slot, target);
-      kj::Maybe<kj::Exception> failure;
-      try { co_await opener.open({std::move(*grant), kj::mv(policy)}); }
-      catch (const kj::Exception& error) { failure = error.clone(); }
-      server.drainExecutionReports();
-      KJ_IF_SOME(error, failure) {
-        try { co_await slot->process->rejectAfterCrash(error.clone()); }
-        catch (const kj::Exception&) {}
-        server.drainExecutionReports();
-        if (slot->durable && slot->process->preExecutionRefusal != coworkerd::PreExecutionRefusal::NONE)
-          co_return OpenEvent{nullptr, kj::READY_NOW, slot->process->preExecutionRefusal};
-        co_return co_await kj::Promise<OpenEvent>(error.clone());
-      }
-      nativeOpened = true;
-      co_return OpenEvent{nullptr, kj::READY_NOW};
+    auto localOpen = [&](ServerCore::RootPreparation preparation, std::shared_ptr<AdmissionSlot> slot) {
+      return openOnOwner(opener, nativeOpened, kj::mv(preparation), std::move(slot), target);
     };
     BindingDispatch::Dispatched result;
     if (server.perCallForTest()) {
@@ -10544,6 +10567,10 @@ public:
           return rpc::ThreadedBootstrap::Client(kj::mv(owned));
         }()), rpcServer(kj::cp(bootstrap)) {}
 
+  kj::Promise<SocketAdmission> prepareSocket(
+      coworkerd::ManagedWebSocketDelivery frame, coworkerd::IngressAttemptOpener& opener) override {
+    return preparation->prepareSocket(std::move(frame), opener);
+  }
   void observeRpcFailure(const std::string& code) override { preparation->observeRpcFailure(code); }
   kj::Promise<rpc::EventDispatcher::Client> prepareBinding(
       std::shared_ptr<const coworkerd::SelectedIngressRequest> selected,

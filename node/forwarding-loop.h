@@ -1,6 +1,7 @@
 #pragma once
 
 #include "config.h"
+#include "managed-websocket-delivery.h"
 #include "member-directory.h"
 #include "native-resource-plan.h"
 #include "peer-auth.h"
@@ -31,6 +32,11 @@ v1::rpc::ThreadedBootstrap::Client newLoopBindingBootstrap(v1::rpc::SelectedIngr
     std::shared_ptr<SelectedIngressMailbox> mailbox, std::shared_ptr<NativeExecutionByteBudget> memory,
     NativeExecutionOwner& native, capnp::HttpOverCapnpFactory& factory, kj::Timer& timer, kj::TaskSet& background,
     AcceptingWebSocketReports* socketReports = nullptr);
+
+kj::Promise<DurableSocketResult> openManagedWebSocketFrame(v1::rpc::SelectedIngress::Client gateway,
+    std::shared_ptr<SelectedIngressMailbox> mailbox, std::shared_ptr<NativeExecutionByteBudget> memory,
+    NativeExecutionOwner& native, capnp::HttpOverCapnpFactory& factory, const kj::HttpHeaderTable& headers,
+    kj::Timer& timer, kj::TaskSet& background, ManagedWebSocketDelivery frame, kj::Own<ManagedWebSocketUpload> upload);
 
 // Optional peer listener & outbound peer-session configuration for
 // ForwardingLoops. When omitted, ForwardingLoops handles only public ingress.

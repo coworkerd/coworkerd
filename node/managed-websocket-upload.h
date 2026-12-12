@@ -26,6 +26,15 @@ struct ManagedWebSocketFrame {
   }
 };
 
+// Only the registry can resolve the socket to an object, facet and last
+// automatic response time. This request owns no connection or payload.
+struct ManagedWebSocketDelivery {
+  std::string id;
+  ParkedWebSocket::Owner owner;
+  uint64_t position;
+  ManagedWebSocketFrame metadata;
+};
+
 // Borrow the body only while this owner is attached to its upload. An error
 // event carries no close reason, even when the transport synthesized a close.
 class ManagedWebSocketUpload {

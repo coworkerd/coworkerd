@@ -1492,6 +1492,11 @@ interface SelectedIngress {
   peerControl @3 () -> (peer :PeerControl);
   binding @4 (ticket :UInt64, transport :IngressExecutionTransport) -> (dispatcher :EventDispatcher) $Cxx.allowCancellation;
   bindingFailure @5 (code :Text) -> ();
+  # Node-private. The ticket names a pending frame in the local registry.
+  # Only the reverse transport can accept the grant. There is no fallback
+  # HTTP capability on which to send the frame body back to CONTROL.
+  socketEvent @6 (ticket :UInt64, transport :IngressExecutionTransport)
+      -> (opened :Bool, terminalCode :Text) $Cxx.allowCancellation;
   enum Preparation {
     compatibility @0;
     native @1;

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ingress-routing.h"
+#include "managed-websocket-upload.h"
 #include "invocation-rejection.h"
 #include "native-resource-plan.h"
 #include "execution-grant-handoff.h"
@@ -90,6 +91,8 @@ struct SelectedIngressRequest {
   std::optional<WebSocketBindingObservation> bindingSocketObservation;
   std::shared_ptr<RemotePeerAttemptMailbox> peerAttempts = std::make_shared<RemotePeerAttemptMailbox>();
   std::shared_ptr<WebSocketPolicyReports> socketReports;
+  std::optional<ManagedWebSocketDelivery> socketFrame;
+  bool isInternalCall() const { return binding.has_value() || socketFrame.has_value(); }
 };
 
 inline std::shared_ptr<const SelectedIngressRequest> selectIngressRequest(
@@ -210,6 +213,13 @@ public:
   using FallbackProps = std::function<kj::Promise<Props>()>;
   virtual ~BindingPreparationOwner() noexcept(false) = default;
   virtual void observeRpcFailure(const std::string&) = 0;
+  struct SocketAdmission {
+    bool opened;
+    std::string terminalCode;
+  };
+  virtual kj::Promise<SocketAdmission> prepareSocket(ManagedWebSocketDelivery, IngressAttemptOpener&) {
+    KJ_UNIMPLEMENTED("this owner does not prepare managed socket events");
+  }
   virtual kj::Promise<v1::rpc::EventDispatcher::Client> prepareBinding(
       std::shared_ptr<const SelectedIngressRequest>, IngressAttemptOpener&, FallbackProps) = 0;
 };

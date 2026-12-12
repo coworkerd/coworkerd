@@ -165,12 +165,17 @@ struct ChildState {
 class ChildHttp final: public kj::HttpService {
 public:
   explicit ChildHttp(ChildState& state): state(state) {}
-  kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr,
+  kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr url,
       const kj::HttpHeaders&, kj::AsyncInputStream& body, Response& response) override {
     ++state.httpCalls;
     auto bytes = co_await body.readAllBytes();
     state.upload.assign(reinterpret_cast<const char*>(bytes.begin()), bytes.size());
     kj::HttpHeaders headers(*state.headers);
+    if (state.durable && url == "http://coworkerd-node/__coworkerd/durable-socket") {
+      KJ_REQUIRE(method == kj::HttpMethod::POST);
+      response.send(204, "No Content", headers, uint64_t{0});
+      co_return;
+    }
     headers.setPtr(kj::HttpHeaderId::CONTENT_TYPE, "application/octet-stream");
     auto gate = kj::newPromiseAndFulfiller<void>();
     state.httpFinished = kj::mv(gate.fulfiller);
@@ -809,11 +814,10 @@ void evictedRegistration(bool refuseFresh) {
   timer.timeoutAfter(3 * kj::SECONDS, deletes.onEmpty()).wait(io.waitScope);
 }
 
-// Reach AcceptingIngressAttempt::forward through the real Binding bootstrap,
-// after native preparation has succeeded. Exhaust only the later HTTP metadata
-// reservation, then inspect its actual native execution report before dropping
-// the service. A missing outcome or release argument at forward() must fail.
-void bindingForwardMemoryRefusal() {
+// Use the real private gateway, reverse opener, native session and HTTP bridge.
+// Binding exhausts metadata after open. Socket delivery refuses one frame
+// before opening, then sends a binary message to the chosen durable child.
+void forwardNativeHttp(bool socketEvent) {
   auto io = kj::setupAsyncIo(); auto& timer = io.provider->getTimer();
   auto memory = std::make_shared<NativeExecutionByteBudget>(64ull << 20);
   auto sockets = std::make_shared<InvocationSocketBudget>(64);
@@ -824,19 +828,22 @@ void bindingForwardMemoryRefusal() {
   auto headers = builder.build();
   auto listener = io.provider->getNetwork().parseAddress("127.0.0.1", 0).wait(io.waitScope)->listen();
   ChildState child; child.factory = &factory; child.headers = headers.get();
+  auto parent = socketEvent ? std::make_shared<DurableParentControl>() : nullptr;
+  child.durable = socketEvent;
   auto serving = serve(*listener, child, 1).eagerlyEvaluate(nullptr);
   auto destination = std::make_shared<ExecutionDestination>("ordinary", 9,
-      "127.0.0.1:" + std::to_string(listener->getPort()));
+      "127.0.0.1:" + std::to_string(listener->getPort()), parent);
   auto epoch = std::make_shared<ExecutionIncarnationPublication>(); epoch->publish("epoch");
   NativeExecutionOwner native(io.provider->getNetwork(), timer, background, 1, sockets, memory);
   auto produce = [&] {
     auto start = reports.reserve(7, 80, 9); KJ_REQUIRE(start.has_value());
     auto client = ExecutionClientState::reserve(memory, start->identity()); KJ_REQUIRE(client != nullptr);
-    const auto descriptor = "{\"invocationId\":\"grant-test\",\"rootSelection\":{},"
+    auto descriptor = "{\"invocationId\":\"grant-test\",\"rootSelection\":{},"
         "\"rootPlan\":{\"versionFingerprint\":\"revision\"},\"lease\":{\"expiresAtMonotonicMs\":" +
         std::to_string(monotonicTimeMs() + 30000) + "}}";
+    if (socketEvent) descriptor.insert(1, R"("durableSocket":{},"durableTestRoute":{"namespaceId":"ns","objectId":"object","dataEpoch":1,"shardEpoch":1,"openId":1,"definition":"hash"},)");
     ExecutionGrant grant("grant-test", 7, 80, "ordinary", 9, "hash", descriptor, false);
-    grant.ordinaryCpuHeadroom = true; grant.reportRequestLease = false;
+    grant.ordinaryCpuHeadroom = !socketEvent; grant.reportRequestLease = false;
     grant.destination = destination; grant.nodeIncarnation = epoch;
     grant.nativeStart = std::move(start); grant.clientState = std::move(client);
     grant.budgetReturn = budgets.reserve("grant-test", 7, 80, 9);
@@ -861,6 +868,24 @@ void bindingForwardMemoryRefusal() {
       co_await opener.open({produce(), kj::heap<Policy>()});
       co_return rpc::EventDispatcher::Client(nullptr);
     }
+    kj::Promise<SocketAdmission> prepareSocket(ManagedWebSocketDelivery frame, IngressAttemptOpener& opener) override {
+      KJ_REQUIRE(frame.id == "upgrade" && frame.owner.nodeEpoch == 2 && frame.owner.shardEpoch == 3);
+      KJ_REQUIRE(frame.metadata.kind == ManagedWebSocketFrame::Kind::BINARY && frame.metadata.bytes == 4);
+      ++prepared;
+      if (frame.position == 1) co_return SocketAdmission{false, "DO_CODE_UPDATED"};
+      KJ_REQUIRE(frame.position == 2);
+      class SocketPolicy final: public IngressExecutionPolicy {
+      public:
+        kj::Promise<void> watchExit() override { return kj::NEVER_DONE; }
+        kj::Promise<IngressFailureResolution> failure(IngressExecutionFailure error) override {
+          KJ_FAIL_REQUIRE("failed to deliver managed frame", error.detail.c_str());
+        }
+        void responseDone(int64_t, uint64_t) override {}
+        void lateFailure(IngressExecutionFailure, uint64_t) override { KJ_FAIL_REQUIRE("unexpected late failure"); }
+      };
+      co_await opener.open({produce(), kj::heap<SocketPolicy>()});
+      co_return SocketAdmission{true, {}};
+    }
     void observeRpcFailure(const std::string&) override { KJ_FAIL_REQUIRE("unexpected RPC failure"); }
     void observeForwardingRefusals(uint64_t) override { KJ_FAIL_REQUIRE("unexpected ingress refusal"); }
     kj::Promise<void> requestSelected(std::shared_ptr<const SelectedIngressRequest>, kj::HttpMethod,
@@ -877,9 +902,31 @@ void bindingForwardMemoryRefusal() {
   capnp::TwoPartyServer control(newSelectedIngressGateway(owner, factory, mailbox, memory, &owner));
   auto pipe = io.provider->newTwoWayPipe(); control.accept(kj::mv(pipe.ends[0]));
   capnp::TwoPartyClient connection(*pipe.ends[1]);
-  auto bootstrap = newLoopBindingBootstrap(connection.bootstrap().castAs<rpc::SelectedIngress>(),
-      mailbox, memory, native, factory, timer, background);
-  {
+  auto gateway = connection.bootstrap().castAs<rpc::SelectedIngress>();
+  if (socketEvent) {
+    DurableSocketFrameBudget budget(8);
+    auto deliver = [&](uint64_t position) {
+      auto credit = budget.tryReserve(4);
+      KJ_REQUIRE(credit.has_value());
+      auto data = kj::heapArray<kj::byte>(4);
+      memcpy(data.begin(), "a\0bc", 4);
+      auto upload = kj::heap<ManagedWebSocketUpload>(std::move(credit), kj::mv(data), true, false);
+      ManagedWebSocketDelivery frame{"upgrade", {2, 3}, position, upload->metadata()};
+      return openManagedWebSocketFrame(kj::cp(gateway), mailbox, memory, native, factory, *headers,
+          timer, background, std::move(frame), kj::mv(upload));
+    };
+    auto refused = deliver(1).wait(io.waitScope);
+    KJ_REQUIRE(!refused.delivered && refused.terminalCode == "DO_CODE_UPDATED");
+    KJ_REQUIRE(child.opens == 0 && budget.usedBytes() == 0 && mailbox->size() == 0);
+    auto result = deliver(2).wait(io.waitScope);
+    KJ_REQUIRE(result.delivered && owner.prepared == 2 && child.opens == 1 && child.httpCalls == 1);
+    KJ_REQUIRE(child.upload == std::string("a\0bc", 4), "native socket upload must retain the binary frame");
+    KJ_REQUIRE(budget.usedBytes() == 0 && mailbox->size() == 0);
+    KJ_REQUIRE(child.budgetTicket != 0 && !budgets.take());
+    parent->finish(child.budgetTicket);
+    KJ_REQUIRE(budgets.take().has_value() && !budgets.take());
+  } else {
+    auto bootstrap = newLoopBindingBootstrap(kj::mv(gateway), mailbox, memory, native, factory, timer, background);
     auto event = bootstrap.startEventRequest(); event.setCfBlobJson("fixture");
     auto dispatcher = event.send().wait(io.waitScope).getDispatcher();
     KJ_REQUIRE(owner.prepared == 1 && child.opens == 1 && child.calls == 0);
@@ -930,7 +977,8 @@ void bindingForwardMemoryRefusal() {
 
 }  // namespace
 int main(int argc, char** argv) {
-  if (argc == 2 && kj::StringPtr(argv[1]) == "binding-memory") { bindingForwardMemoryRefusal(); return 0; }
+  if (argc == 2 && kj::StringPtr(argv[1]) == "binding-memory") { forwardNativeHttp(false); return 0; }
+  if (argc == 2 && kj::StringPtr(argv[1]) == "socket-frame") { forwardNativeHttp(true); return 0; }
   if (argc == 2 && kj::StringPtr(argv[1]) == "binding-drain") { bindingDrainDuringOpen(); return 0; }
   if (argc == 2 && kj::StringPtr(argv[1]) == "durable-sql") {
     durableSqlGrant(0); durableSqlGrant(1); durableSqlGrant(2); durableSqlGrant(3); durableSqlGrant(4); durableSqlGrant(5); return 0;

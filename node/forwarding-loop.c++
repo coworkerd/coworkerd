@@ -1262,7 +1262,7 @@ public:
     KJ_REQUIRE(reserved != nullptr, "node ingress attempt client memory");
     policy = std::make_shared<IngressExecutionHttp>(kj::mv(control), factory, timer, background, std::move(reserved));
     lease = followsCaller ? watchCallerLease(timer, kj::mv(callerLease), initial) : std::make_shared<RequestLease>(timer);
-    if (selected->binding && !followsCaller) {
+    if (selected->isInternalCall() && !followsCaller) {
       std::weak_ptr<RequestLease> weak = lease;
       lease->watchCaller(policy->whenExited().then([weak] { if (auto value = weak.lock()) value->close(); },
           [weak](kj::Exception&&) { if (auto value = weak.lock()) value->close(); }));
@@ -1282,7 +1282,7 @@ public:
       release = {};
       // End this candidate's owner-local lease even for an uncertain open,
       // without publishing a release of the shared ingress root lease.
-      if (!selected->binding) lease->abandonAt(timer.now());
+      if (!selected->isInternalCall()) lease->abandonAt(timer.now());
       if (opened.sqlClientDisconnected) opened.sqlClientDisconnected();
       if (opened.httpEvents.requestFinished) opened.httpEvents.requestFinished();
       opened = OpenEvent{nullptr, kj::READY_NOW};
@@ -1493,7 +1493,7 @@ public:
     auto service = policy->wrapNative(factory.capnpToKj(http.getHttp()).attach(kj::mv(http)), opened, lease)
         .attach(std::move(bindingMetadata));
     co_return co_await relayExecutionHttp(background, kj::mv(service), std::move(opened), lease, timer,
-        method, selected->binding ? kj::str(url) : kj::str("http://", selected->host.c_str(), url),
+        method, selected->isInternalCall() ? kj::str(url) : kj::str("http://", selected->host.c_str(), url),
         headers.clone(), body, response, std::move(hooks));
   }
   kj::Promise<capnp::Capability::Client> rpcTarget(kj::Own<kj::PromiseFulfiller<void>> done) {
@@ -1831,6 +1831,17 @@ public:
     KJ_REQUIRE(bindingOwner != nullptr && context.getParams().getCode().size() <= 128);
     bindingOwner->observeRpcFailure(context.getParams().getCode().cStr());
     return kj::READY_NOW;
+  }
+  kj::Promise<void> socketEvent(SocketEventContext context) override {
+    KJ_REQUIRE(bindingOwner != nullptr && context.getParams().hasTransport(), "socket event requires both owners");
+    auto selected = mailbox->take(context.getParams().getTicket());
+    KJ_REQUIRE(selected != nullptr && selected->socketFrame.has_value() && !selected->binding && !selected->http &&
+        selected->grantReturn.has_value() && selected->grantReturn->isWaiting(), "missing or cancelled socket event");
+    ControlIngressAttemptOpener opener(context.getParams().getTransport(), selected, factory, memory, false);
+    auto decision = co_await bindingOwner->prepareSocket(*selected->socketFrame, opener);
+    auto result = context.getResults();
+    result.setOpened(decision.opened);
+    result.setTerminalCode(decision.terminalCode.c_str());
   }
   kj::Promise<void> binding(BindingContext context) override {
     KJ_REQUIRE(bindingOwner != nullptr && context.getParams().hasTransport(), "Binding preparation requires its owners");
@@ -2450,6 +2461,41 @@ std::array<kj::OwnFd, 2> ownerChannel() {
 }
 
 }  // namespace
+
+kj::Promise<DurableSocketResult> openManagedWebSocketFrame(v1::rpc::SelectedIngress::Client gateway,
+    std::shared_ptr<SelectedIngressMailbox> mailbox, std::shared_ptr<NativeExecutionByteBudget> memory,
+    NativeExecutionOwner& native, capnp::HttpOverCapnpFactory& factory, const kj::HttpHeaderTable& headers,
+    kj::Timer& timer, kj::TaskSet& background, ManagedWebSocketDelivery frame, kj::Own<ManagedWebSocketUpload> upload) {
+  // Reserve before publishing. Only fixed metadata and the socket id cross
+  // the mailbox. The frame and its byte credit remain here during admission.
+  if (frame.id.empty() || frame.id.size() > 65536) co_return DurableSocketResult{};
+  auto credit = std::make_unique<NativeExecutionByteCredit>(memory, NativeExecutionBytes::BINDING,
+      4096 + frame.id.size());
+  auto receiver = ExecutionGrantHandoff::reserve(memory);
+  auto reservation = IngressExecutionHttp::tryReserve(memory);
+  if (!credit->isAcquired() || !receiver || !reservation) co_return DurableSocketResult{};
+  auto selected = std::make_shared<SelectedIngressRequest>();
+  selected->memory = std::move(credit);
+  selected->socketFrame = std::move(frame);
+  selected->grantReturn = receiver->sender();
+  auto attempt = std::make_shared<AcceptingIngressAttempt>(selected, native, factory, timer, background,
+      memory, std::move(reservation));
+  KJ_DEFER(attempt->releaseRequest());
+  const auto ticket = mailbox->put(selected);
+  KJ_DEFER(mailbox->cancel(ticket));
+  auto request = gateway.socketEventRequest();
+  request.setTicket(ticket);
+  request.setTransport(kj::heap<AcceptingIngressTransport>(attempt));
+  auto reply = co_await request.send();
+  KJ_REQUIRE(reply.getOpened() == attempt->hasAccepted(), "inconsistent managed socket grant");
+  if (!reply.getOpened()) {
+    auto code = reply.getTerminalCode();
+    co_return managedSocketRefusal(std::string_view(code.begin(), code.size()));
+  }
+  v1::rpc::EventDispatcher::Client dispatcher(kj::heap<BindingHttpDispatcher>(attempt, factory));
+  auto http = dispatcher.getHttpServiceRequest().send();
+  co_return co_await deliverManagedWebSocketFrame(http.getHttp(), factory, headers, kj::mv(upload));
+}
 
 v1::rpc::ThreadedBootstrap::Client newLoopBindingBootstrap(v1::rpc::SelectedIngress::Client gateway,
     std::shared_ptr<SelectedIngressMailbox> mailbox, std::shared_ptr<NativeExecutionByteBudget> memory,
