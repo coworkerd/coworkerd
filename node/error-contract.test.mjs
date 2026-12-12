@@ -4,6 +4,7 @@ import test from 'node:test';
 
 const read = (path) => readFileSync(new URL(path, import.meta.url), 'utf8');
 const node = read('./main.c++');
+const assets = read('./asset-layer.h');
 const placement = read('./placement-contract.h');
 const guide = read('../docs/guide/errors.md');
 
@@ -120,6 +121,13 @@ function workerResponses() {
   evidence(orderCheck, /if \(orderSequence != expected\)[\s\S]*lastRejection = "Binding arrival out of order:/);
   for (const [, status, code] of node.matchAll(/sendText\(response, (\d{3}), "[^"]+",\s*rejectionJson\("([A-Z_]+)"/g)) {
     add(status, code, code === uncertain ? 'Result uncertain' : 'Not executed');
+  }
+
+  const [, assetCode] = evidence(assets, /\\"code\\":\\"([A-Z_]+)\\"/);
+  for (const reason of ['manifest', 'read']) {
+    const [, status] = evidence(assets,
+      new RegExp(`sendText\\(response, (\\d{3}), "[^"]+",\\s*unavailableJson\\(${reason}\\.reason`));
+    add(status, assetCode);
   }
 
   if (node.includes('std::optional<std::string> confirmPreparation')) {
