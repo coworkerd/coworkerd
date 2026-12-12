@@ -30,11 +30,11 @@ kj::Promise<DurableTailReply> answerDurableTail(DurableLog& log, DurableTailAsk 
   if (!answer.refusal.empty()) co_return refuse(std::move(answer.refusal));
   if (!holdsDestination()) co_return notHeld();
   DurableTailReply reply;
-  if (answer.holderStaging != nullptr) {
+  if (answer.staging != nullptr) {
     reply.outbound = log.tryReservePeerTailReply();
     if (reply.outbound.get() == nullptr)
       co_return refuse("full: a disk-backed peer tail reply is still in the transport");
-    reply.staging = std::move(answer.holderStaging);
+    reply.staging = std::move(answer.staging);
   }
   {
     std::vector<std::string> encoded;

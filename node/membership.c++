@@ -139,6 +139,9 @@ public:
   const MembershipView& view() const override { return state; }
 
   void onLease(std::function<void(uint64_t epoch, bool lost)> callback) override { leaseCallback = std::move(callback); }
+  void dependsOnLoop(std::string name, std::function<double()> silentMs) override {
+    neededLoop = {std::move(name), std::move(silentMs)};
+  }
 
   std::shared_ptr<NodeLease> lease() override { return nodeLease; }
 
@@ -355,6 +358,10 @@ private:
   std::map<std::pair<std::string, uint64_t>, MemberRecord> addresses;
   std::shared_ptr<NodeLease> nodeLease;
   std::function<void(uint64_t epoch, bool lost)> leaseCallback;
+  struct NeededLoop {
+    std::string name;
+    std::function<double()> silentMs;
+  } neededLoop;
   kj::TaskSet tasks{*this};
 
   void taskFailed(kj::Exception&& error) override { failed("background", error); }
@@ -893,6 +900,13 @@ private:
       // After stop(), or once the id is another process's, nothing is written; the promise stays pending (it is joined
       // with the Server's other loops).
       if (stopping || state.identityTaken) co_await kj::Promise<void>(kj::NEVER_DONE);
+      if (neededLoopIsSilent()) {
+        const auto since = monotonicTimeMs();
+        noteHeartbeat("withheld", "silentMs", neededLoop.silentMs());
+        do co_await timer.afterDelay(EXPIRY_CHECK_MS * kj::MILLISECONDS); while (neededLoopIsSilent());
+        if (stopping || state.identityTaken) co_await kj::Promise<void>(kj::NEVER_DONE);
+        noteHeartbeat("resumed", "withheldMs", monotonicTimeMs() - since);
+      }
       // Woken late (a stalled loop): the heartbeat goes out for the latest slot that has come, not for one whose own
       // interval is already over.
       while (next + interval <= timer.now()) next += interval;
@@ -924,6 +938,15 @@ private:
       // first time of the cadence still ahead.
       do next += interval; while (next <= timer.now());
     }
+  }
+
+  bool neededLoopIsSilent() const {
+    return neededLoop.silentMs && neededLoop.silentMs() > config.heartbeatIntervalMs;
+  }
+  void noteHeartbeat(const char* event, const char* what, double ms) const {
+    std::cout << "[membership] {\"event\":\"heartbeat-" << event << "\",\"nodeId\":" << quote(serverId) << ",\"epoch\":\""
+              << epoch << "\",\"loop\":" << quote(neededLoop.name) << ",\"" << what << "\":" << uint64_t(ms)
+              << ",\"observedAtUnixMs\":" << nowUnixMs() << "}" << std::endl;
   }
 
   // One heartbeat of the cadence, on its own (a failure is the store's answer or the interval running out).

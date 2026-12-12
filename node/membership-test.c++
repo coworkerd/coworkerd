@@ -115,6 +115,7 @@ public:
 
   // Optional hook invoked on GET for a specific key; returning non-zero overrides the HTTP status, or hold() blocks.
   std::function<kj::Promise<std::optional<uint>>(const std::string& key)> onGet;
+  std::function<void(const std::string& key)> onPut;
   // Invoked before a DELETE takes effect.
   std::function<void(const std::string& key)> onDelete;
   std::map<std::string, StoredObject> objects;
@@ -176,6 +177,7 @@ public:
       });
       if (ifNoneMatch && objects.contains(key)) co_return co_await send(412, "Precondition Failed", "");
       put(key, body);
+      if (onPut) onPut(key);
       co_return co_await send(200, "OK", "", objects.at(key).etag);
     }
 
@@ -386,6 +388,62 @@ void testLeaseClosedBeforeRemoval() {
   for (auto verdict : atRemoval) KJ_REQUIRE(verdict == LeaseTracker::Verdict::EXPIRED, "a confirmation was still possible");
 }
 
+// While a loop that the node cannot do without stands still, the node sends no heartbeat and takes no new epoch, so that
+// others can take over what it owns. Two lines name the loop.
+void testHeartbeatWithheld() {
+  auto io = kj::setupAsyncIo();
+  auto& timer = io.provider->getTimer();
+  auto headerTable = kj::HttpHeaderTable::Builder().build();
+  MockS3 store(io, *headerTable);
+  auto config = testMembershipConfig("127.0.0.1:19501");
+  config.ttlSeconds = 2;
+  auto membership = newMembership(config, "node-1", "127.0.0.1:19501", {}, io.provider->getNetwork(), timer,
+      *headerTable, store.storeConfig());
+  size_t heartbeats = 0;
+  store.onPut = [&](const std::string& key) {
+    if (key == memberHeartbeatKey("node-1", 1) || key == memberHeartbeatKey("node-1", 2)) ++heartbeats;
+  };
+  double silentMs = 0;
+  membership->dependsOnLoop("the test's loop", [&]() { return silentMs; });
+  std::ostringstream lines;
+  auto* const output = std::cout.rdbuf(lines.rdbuf());
+  KJ_DEFER(std::cout.rdbuf(output));
+  const auto said = [&](const std::string& event) {
+    const auto text = lines.str(), line = "{\"event\":\"heartbeat-" + event + "\",\"nodeId\":\"node-1\",\"epoch\":\"1\"" +
+        ",\"loop\":\"the test's loop\"";
+    size_t count = 0;
+    for (size_t at = 0; (at = text.find(line, at)) != std::string::npos; ++at) ++count;
+    return count;
+  };
+  const auto pause = [&](uint32_t ms) { timer.afterDelay(ms * kj::MILLISECONDS).wait(io.waitScope); };
+  membership->start().wait(io.waitScope);
+  auto loop = membership->run().eagerlyEvaluate([](kj::Exception&&) {});
+  silentMs = 500;  // not longer than one interval
+  pumpUntil(io, [&] { return heartbeats >= 3; }, 10000, "heartbeats");
+
+  // Shorter than the lease: the epoch goes on.
+  silentMs = 501;
+  pumpUntil(io, [&] { return said("withheld") == 1; }, 5000, "the first heartbeat withheld");
+  const auto before = heartbeats;
+  pause(700);
+  KJ_REQUIRE(heartbeats == before && said("resumed") == 0);
+  silentMs = 0;
+  pumpUntil(io, [&] { return heartbeats >= before + 2; }, 5000, "heartbeats again");
+  KJ_REQUIRE(said("withheld") == 1 && said("resumed") == 1 && membership->view().epoch == "1" &&
+      !membership->view().selfExpired);
+
+  // Longer: the epoch ends, and the next one waits for the loop.
+  silentMs = 60000;
+  pumpUntil(io, [&] { return membership->view().selfExpired; }, 10000, "the end of the lease");
+  const auto last = heartbeats;
+  pause(1500);
+  KJ_REQUIRE(heartbeats == last && membership->view().selfExpired && membership->view().epoch == "1" && said("withheld") == 2);
+  silentMs = 0;
+  pumpUntil(io, [&] { return membership->view().epoch == "2" && !membership->view().selfExpired; }, 10000, "a new epoch");
+  KJ_REQUIRE(said("withheld") == 2 && said("resumed") == 2);
+  membership->stop().wait(io.waitScope);
+}
+
 // Two threads judge at the same time. Whoever reads the clock first must also be judged first: otherwise the second
 // reading looks like a clock that went back, and a healthy epoch is closed for good.
 void testLeaseJudgedByTwoThreads() {
@@ -433,6 +491,7 @@ int main(int argc, char** argv) {
     else if (label == "lease-ended-event") testLeaseEndedEvent();
     else if (label == "lease-closed-before-removal") testLeaseClosedBeforeRemoval();
     else if (label == "lease-judged-by-two-threads") testLeaseJudgedByTwoThreads();
+    else if (label == "heartbeat-withheld") testHeartbeatWithheld();
     else KJ_FAIL_REQUIRE("unknown membership test case", argv[1]);
   } catch (const kj::Exception& error) {
     std::cerr << error.getDescription().cStr() << '\n';

@@ -16,12 +16,14 @@ using DurableTailRpcContext = capnp::CallContext<v1::rpc::PeerServer::FetchDurab
     v1::rpc::PeerServer::FetchDurableTailResults>;
 
 // What a node holds of another node's log, as the answer to a peer carries it.
-struct DurableTailReply {
+struct DurableTailRecords {
   std::string refusal;
   std::string records;  // encoded, each behind its length
   uint64_t firstSeq = 0, lastSeq = 0, droppedTo = 0;
   uint32_t count = 0;
   bool more = false;
+};
+struct DurableTailReply: DurableTailRecords {
   // Both are reservations for a page that was read from the disk: one is held until the records are in the message, the
   // other until the message has left.
   std::shared_ptr<void> staging;
