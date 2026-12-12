@@ -12,10 +12,12 @@
   lines and at the state endpoint. With `COWORKERD_EVENT_LOOP_TRACE` the log writes a second file, `<path>.durable-log`.
   Part of [#436](https://github.com/coworkerd/coworkerd/issues/436).
 
-- Opt-in forwarding loops now own eligible ordinary HTTP execution connections and
-  upload/response streams. Admission and placement decisions remain on CONTROL;
-  WebSocket upgrades and other compatibility paths keep their existing owner.
-  The default loop setting is unchanged. Part of [#95](https://github.com/coworkerd/coworkerd/issues/95).
+- Forwarding loops now own eligible ordinary HTTP execution connections and
+  upload and response streams. Admission and placement decisions remain on
+  CONTROL, as do WebSocket upgrades and other compatibility paths. The node
+  starts one forwarding loop per available logical CPU, up to 16, accounting for
+  Linux cgroup v2 quotas. Set `COWORKERD_FORWARDING_LOOPS_FOR_TEST=0` to use
+  CONTROL ingress. Part of [#439](https://github.com/coworkerd/coworkerd/issues/439).
 
 - Administrators can attach an outbound Worker and per-call parameters to a tenant. Ordinary and
   Durable Object global fetches use that policy, with closed failures, customer resource accounting

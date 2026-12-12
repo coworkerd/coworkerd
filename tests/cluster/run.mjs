@@ -130,6 +130,11 @@ const webSocketAdmissionOptions = {
   configureNode: () => ({ processPool: { count: 1 } }),
 };
 
+// Exact descriptor floors need a known loop count before the node starts.
+const exactDescriptorForwardingEnvironment = () => ({
+  COWORKERD_FORWARDING_LOOPS_FOR_TEST: process.env.COWORKERD_CLUSTER_DEFAULT_FORWARDING_LOOPS ?? '0',
+});
+
 function defaultSuites() {
   const regularCases = { 'ingress-placement-default': ingressPlacementDefault, ...cases };
   const placementCases = {
@@ -554,7 +559,7 @@ function defaultSuites() {
       options: {
         singleNode: true,
         configureNode: () => ({ ...configureLocalHttpRelay(), drainTimeoutMs: 15000 }),
-        ...(forwarding && { nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: '1' }) }),
+        nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: forwarding ? '1' : '0' }),
       },
     })),
     { selected: [['ingress-placement-hop-limit', ingressPlacementHopLimit]], options: {
@@ -565,6 +570,7 @@ function defaultSuites() {
         return { ulimits: { nofile: { soft: limit, hard: limit } } };
       },
       nodeEnvironment: () => ({
+        ...exactDescriptorForwardingEnvironment(),
         COWORKERD_NODE_CPU_PERMILLE_FOR_TEST: '0',
       }),
       configureNode: node => ({
@@ -593,6 +599,7 @@ function defaultSuites() {
       options: {
         singleNode: true,
         ...(resource === 'memory' && { platformFixture: () => [], daemonSampleFixture: true }),
+        nodeEnvironment: exactDescriptorForwardingEnvironment,
         nodeComposeResources: (_node, environment) => {
           const loops = Number(environment.COWORKERD_FORWARDING_LOOPS_FOR_TEST ?? 0);
           const limit = (resource === 'memory' ? 775 : 771) + forwardingFixedDescriptors(loops);

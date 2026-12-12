@@ -106,18 +106,20 @@ kj::OwnFd bindListenerSocket(const ListenerAddress& address, bool reusePort, boo
   return socket;
 }
 
-uint16_t selectEphemeralPort(const ListenerAddress& first, std::map<uint16_t, kj::OwnFd>& reservations) {
-  // A temporary socket without SO_REUSEPORT asks the kernel to choose a port.
-  // Keep it bound until the reservation succeeds, then bind the real listeners.
-  std::vector<kj::OwnFd> probes;
+std::pair<kj::OwnFd, uint16_t> bindEphemeralListener(const ListenerAddress& first,
+    std::map<uint16_t, kj::OwnFd>& reservations, bool forwarding) {
+  // Keep each rejected socket bound so the kernel picks a different port on
+  // the next attempt. The successful socket stays bound and becomes the first
+  // listener once the port reservation is held.
+  std::vector<kj::OwnFd> rejected;
   for (unsigned attempt = 0; attempt < 8; ++attempt) {
-    auto probe = bindListenerSocket(first, false);
+    auto socket = bindListenerSocket(first, forwarding, !forwarding);
     auto bound = first;
-    KJ_SYSCALL(getsockname(probe, reinterpret_cast<sockaddr*>(&bound.address), &bound.length));
+    KJ_SYSCALL(getsockname(socket, reinterpret_cast<sockaddr*>(&bound.address), &bound.length));
     const auto port = bound.port();
     KJ_REQUIRE(port != 0, "the kernel did not assign a TCP listen port");
-    if (tryHoldPort(reservations, port)) return port;
-    probes.push_back(kj::mv(probe));
+    if (tryHoldPort(reservations, port)) return {kj::mv(socket), port};
+    rejected.push_back(kj::mv(socket));
   }
   KJ_FAIL_REQUIRE("could not reserve a kernel-assigned TCP listen port");
 }
@@ -133,10 +135,13 @@ BoundListeners listenSockets(kj::ArrayPtr<const kj::NetworkAddress::UnixListenAd
   const ListenerAddress first(resolved[0]);
   BoundListeners listeners;
   listeners.sockets.resize(count);
+  kj::OwnFd initial;
   if (first.isTcp()) {
     listeners.port = first.port();
     if (listeners.port == 0) {
-      listeners.port = selectEphemeralPort(first, reservations);
+      auto [socket, port] = bindEphemeralListener(first, reservations, forwarding);
+      initial = kj::mv(socket);
+      listeners.port = port;
     } else {
       holdPort(reservations, listeners.port);
     }
@@ -144,7 +149,7 @@ BoundListeners listenSockets(kj::ArrayPtr<const kj::NetworkAddress::UnixListenAd
   for (const auto& endpoint : resolved) {
     ListenerAddress address(endpoint);
     address.setPort(listeners.port);
-    auto initial = bindListenerSocket(address, forwarding && address.isTcp(), !forwarding);
+    if (initial.get() < 0) initial = bindListenerSocket(address, forwarding && address.isTcp(), !forwarding);
     KJ_SYSCALL(::listen(initial, SOMAXCONN));
     listeners.sockets.front().push_back(kj::mv(initial));
     for (unsigned i = 1; i < count; ++i) {
@@ -1790,7 +1795,7 @@ public:
   ForwardingService(v1::rpc::SelectedIngress::Client gateway, capnp::HttpOverCapnpFactory& factory,
       const IngressRoutingPublication& routing, std::shared_ptr<SelectedIngressMailbox> mailbox,
       std::shared_ptr<InvocationSocketBudget> sockets, std::shared_ptr<NativeExecutionByteBudget> memory,
-      const std::atomic<bool>& draining, std::atomic<uint64_t>& refusals, kj::HttpHeaderId loopHeader, unsigned loop,
+      const std::atomic<bool>& draining, std::atomic<uint64_t>& refusals, kj::Maybe<kj::HttpHeaderId> loopHeader, unsigned loop,
       bool preparesNative, NativeExecutionOwner& native, kj::Timer& timer, kj::TaskSet& background,
       const kj::HttpHeaderTable& errorHeaders, PeerSessionPool* peerSessions = nullptr,
       std::atomic<uint64_t>* peerSent = nullptr, std::atomic<uint64_t>* peerReceived = nullptr)
@@ -1812,7 +1817,7 @@ public:
 
   kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
       kj::AsyncInputStream& body, Response& response) override {
-    // Every forwarding-loop response carries its owner ID for affinity tests.
+    // Explicit forwarding fixtures can inspect the owner ID for connection-affinity checks.
     LoopResponse traced(response, loopHeader, loopId);
     if (std::string_view(url.cStr(), url.size()).starts_with("/__coworkerd/")) {
       co_return co_await owner->request(method, url, headers, body, traced);
@@ -1932,25 +1937,31 @@ public:
 private:
   class LoopResponse final: public Response {
   public:
-    LoopResponse(Response& downstream, kj::HttpHeaderId header, kj::StringPtr loop)
+    LoopResponse(Response& downstream, kj::Maybe<kj::HttpHeaderId> header, kj::StringPtr loop)
         : downstream(downstream), header(header), loop(loop) {}
 
     kj::Own<kj::AsyncOutputStream> send(uint status, kj::StringPtr text, const kj::HttpHeaders& headers,
         kj::Maybe<uint64_t> size) override {
-      auto tagged = headers.cloneShallow();
-      tagged.setPtr(header, loop);
-      return downstream.send(status, text, tagged, size);
+      KJ_IF_SOME(id, header) {
+        auto tagged = headers.cloneShallow();
+        tagged.setPtr(id, loop);
+        return downstream.send(status, text, tagged, size);
+      }
+      return downstream.send(status, text, headers, size);
     }
 
     kj::Own<kj::WebSocket> acceptWebSocket(const kj::HttpHeaders& headers) override {
-      auto tagged = headers.cloneShallow();
-      tagged.setPtr(header, loop);
-      return downstream.acceptWebSocket(tagged);
+      KJ_IF_SOME(id, header) {
+        auto tagged = headers.cloneShallow();
+        tagged.setPtr(id, loop);
+        return downstream.acceptWebSocket(tagged);
+      }
+      return downstream.acceptWebSocket(headers);
     }
 
   private:
     Response& downstream;
-    kj::HttpHeaderId header;
+    kj::Maybe<kj::HttpHeaderId> header;
     kj::StringPtr loop;
   };
 
@@ -1963,7 +1974,7 @@ private:
   kj::Own<kj::HttpService> owner;
   const std::atomic<bool>& draining;
   std::atomic<uint64_t>& refusals;
-  kj::HttpHeaderId loopHeader;
+  kj::Maybe<kj::HttpHeaderId> loopHeader;
   kj::String loopId;
   const bool preparesNative;
   NativeExecutionOwner& native;
@@ -2218,7 +2229,7 @@ public:
       const std::atomic<bool>& draining, std::shared_ptr<InvocationSocketBudget> sockets,
       std::shared_ptr<NativeExecutionByteBudget> memory, const IngressRoutingPublication& routing,
       std::shared_ptr<SelectedIngressMailbox> mailbox, bool preparesNative, unsigned loopCount,
-      std::string bindingAddress, std::optional<PeerInit> peerInit = std::nullopt) {
+      std::string bindingAddress, std::optional<PeerInit> peerInit, bool exposeOwnerForTest) {
     auto exit = kj::newPromiseAndCrossThreadFulfiller<void>();
     auto drained = kj::newPromiseAndCrossThreadFulfiller<void>();
     exited = kj::mv(exit.promise);
@@ -2226,7 +2237,7 @@ public:
     auto handoff = std::make_unique<Handoff>(Handoff{
         std::move(listeners), kj::mv(channel), std::move(peerInit), {}, kj::mv(exit.fulfiller), kj::mv(drained.fulfiller)});
     auto ready = handoff->started.get_future();
-    thread = std::thread([this, handoff = std::move(handoff), bindingAddress = std::move(bindingAddress), id, keepalive, preparesNative, loopCount, &draining, &routing, sockets = std::move(sockets), memory = std::move(memory), mailbox = std::move(mailbox)] {
+    thread = std::thread([this, handoff = std::move(handoff), bindingAddress = std::move(bindingAddress), id, keepalive, preparesNative, loopCount, exposeOwnerForTest, &draining, &routing, sockets = std::move(sockets), memory = std::move(memory), mailbox = std::move(mailbox)] {
       ForwardingLogCallback logCallback;
       bool startedServing = false;
       try {
@@ -2245,7 +2256,8 @@ public:
         auto control = io.lowLevelProvider->wrapSocketFd(kj::mv(handoff->channel));
         capnp::ByteStreamFactory bytes;
         kj::HttpHeaderTable::Builder builder;
-        auto loopHeader = builder.add("X-Coworkerd-Forwarding-Loop");
+        kj::Maybe<kj::HttpHeaderId> loopHeader;
+        if (exposeOwnerForTest) loopHeader = builder.add("X-Coworkerd-Forwarding-Loop");
         capnp::HttpOverCapnpFactory factory(bytes, builder, capnp::HttpOverCapnpFactory::LEVEL_2);
         auto ownedHeaders = std::make_shared<kj::Own<const kj::HttpHeaderTable>>(builder.build());
         std::shared_ptr<const kj::HttpHeaderTable> headers(ownedHeaders, ownedHeaders->get());
@@ -2375,7 +2387,7 @@ ForwardingLoops::ForwardingLoops(kj::LowLevelAsyncIoProvider& provider, Selected
     std::unique_ptr<NodeListenPlan> plan, unsigned count, ServerConfig::TcpKeepalive keepalive,
     std::shared_ptr<InvocationSocketBudget> sockets, std::shared_ptr<NativeExecutionByteBudget> memory,
     BindingPreparationOwner* bindingOwner, std::vector<std::string> bindingAddresses,
-    std::optional<ForwardingPeerConfig> peerConfig)
+    std::optional<ForwardingPeerConfig> peerConfig, bool exposeOwnerForTest)
     : gateway(gateway), mailbox(std::make_shared<SelectedIngressMailbox>()),
       owner(newSelectedIngressGateway(gateway, factory, mailbox, memory, bindingOwner,
           peerConfig ? std::move(peerConfig->createPeerControl) : std::function<v1::rpc::PeerControl::Client()>{})),
@@ -2407,7 +2419,7 @@ ForwardingLoops::ForwardingLoops(kj::LowLevelAsyncIoProvider& provider, Selected
     loops.push_back(std::make_unique<Loop>(
         kj::mv(listeners.sockets[i]), kj::mv(channel[1]), i, keepalive, draining, sockets, memory,
         routing, mailbox, gateway.usesNativeIngressPreparation(), count,
-        bindingAddresses.empty() ? std::string() : std::move(bindingAddresses[i]), std::move(init)));
+        bindingAddresses.empty() ? std::string() : std::move(bindingAddresses[i]), std::move(init), exposeOwnerForTest));
   }
 }
 

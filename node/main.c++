@@ -16,6 +16,7 @@
 #include "trial-verdict.h"
 #include "placement-contract.h"
 #include "node-cpu.h"
+#include "cpu-capacity.h"
 #include "reasons.h"
 #include "event-loop-trace.h"
 #include "background-value.h"
@@ -13529,8 +13530,18 @@ std::string configurationJson(const Launch& launch, const ServerConfig& c, const
 // SIGTERM and SIGINT (main() sets this before run()).
 coworkerd::ShutdownSignals* shutdownSignals = nullptr;
 
+const std::string& fillDefaultPeerListenAddress(ServerConfig& config) {
+  if (config.peerListenAddress.empty()) config.peerListenAddress = "127.0.0.1:0";
+  return config.peerListenAddress;
+}
+
+constexpr auto NODE_FORWARDING_LOOPS_OVERRIDE = "COWORKERD_FORWARDING_LOOPS_FOR_TEST";
+
 unsigned nodeForwardingLoopCount() {
-  return environmentUnsigned("COWORKERD_FORWARDING_LOOPS_FOR_TEST", 0, coworkerd::MAX_NODE_FORWARDING_LOOPS);
+  const auto configured = environmentUnsigned(
+      NODE_FORWARDING_LOOPS_OVERRIDE, UINT64_MAX, coworkerd::MAX_NODE_FORWARDING_LOOPS);
+  if (configured != UINT64_MAX) return configured;
+  return std::min(coworkerd::availableProcessCpus(), coworkerd::MAX_NODE_FORWARDING_LOOPS);
 }
 
 int run(Launch launch) {
@@ -13566,12 +13577,9 @@ int run(Launch launch) {
     tokenSource = "environment";
   }
   clockOffsetMsForTest = serverConfig.clockOffsetMsForTest;
-  if (serverConfig.peerListenAddress.empty()) {
-    serverConfig.peerListenAddress = "127.0.0.1:0";
-  }
   const auto forwardingCount = nodeForwardingLoopCount();
   auto listenPlan = std::make_unique<coworkerd::NodeListenPlan>(
-      io, launch.listenAddress, serverConfig.peerListenAddress);
+      io, launch.listenAddress, fillDefaultPeerListenAddress(serverConfig));
   applyProcessPoolEnvironment(serverConfig);
   applyNodeDescriptorLimit(serverConfig, forwardingCount, listenPlan->extraDescriptors(forwardingCount));
   listenPlan->reserveConfiguredPorts();
@@ -14133,7 +14141,8 @@ int run(Launch launch) {
     forwarding = std::make_unique<coworkerd::ForwardingLoops>(*io.lowLevelProvider, gateway,
         httpOverCapnpFactory, desiredState->ingressRoutingPublication(),
         std::move(listenPlan), forwardingCount, server.placementConfig().ingressKeepalive, invocationSockets,
-        runtime.invocationMemoryBudget(), &bindingRpc, bindingLoopAddresses, std::move(peerConfig));
+        runtime.invocationMemoryBudget(), &bindingRpc, bindingLoopAddresses, std::move(peerConfig),
+        std::getenv(NODE_FORWARDING_LOOPS_OVERRIDE) != nullptr);
     peerForwarder.setExtraMessageCounts([&forwarding]() {
       return forwarding ? std::pair{forwarding->peerMessagesSent(), forwarding->peerMessagesReceived()}
                         : std::pair<uint64_t, uint64_t>{0, 0};
@@ -14219,7 +14228,7 @@ int runSelfCheck(const std::vector<std::string>& args) {
   try {
     launch = serveLaunch(options, false);
     const auto forwardingCount = nodeForwardingLoopCount();
-    coworkerd::NodeListenPlan listeners(io, launch->listenAddress, launch->config.peerListenAddress);
+    coworkerd::NodeListenPlan listeners(io, launch->listenAddress, fillDefaultPeerListenAddress(launch->config));
     applyProcessPoolEnvironment(launch->config);
     applyNodeDescriptorLimit(launch->config, forwardingCount, listeners.extraDescriptors(forwardingCount));
     report("configuration", true, ",\"configFile\":\"" + jsonEscape(launch->configFile.string()) + "\",\"nodeId\":\"" +
