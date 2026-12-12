@@ -3099,6 +3099,9 @@ async function threadedSqlDeadline(cluster) {
       assert.ok(opens.some(open => sessionKey(open) === warmedSession), 'the D1 writer uses the warmed session');
       return opens;
     });
+    // Queue during both writes, with the same stagger as the earlier deadline
+    // probe. The reads' own wall limits include their time in the queue.
+    await delay(2500);
     const queued = Promise.all([sql(databases[0], read), callD1(d1Reader)]);
     void queued.catch(() => {});
     const pendingOpenBytes = await eventually('both writing sessions retain their next read Open', async () => {
