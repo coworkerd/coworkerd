@@ -629,7 +629,7 @@ of a 90,672-byte WAL took 0.250 ms.
   sharing the same 256 MiB aggregate payload budget with current epochs and potentially causing new appends to
   be refused as full. `durableLog.buffer.bytes`, `limitBytes`, `refusals` and `owners` expose the retained bytes
   and source epochs. A peer also refuses as full what arrives faster than its log takes it: past 1,024 calls or
-  8 MiB from one node, or 4,096 calls from all, that its log has not seen yet. A drop is counted and never refused,
+  8 MiB from one node, or 4,096 calls from all, that its log has not answered yet. A drop is counted and never refused,
   because an owner sends its drops first when it opens a stream again. The memory state shows them as
   `callsFromPeers`. This bound covers payload, not the per-record and per-stream metadata reported in memory state.
   Old writers can also erase `snapshotShardEpoch` from a later manifest, invalidating a recovery cut; finish
