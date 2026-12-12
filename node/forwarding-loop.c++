@@ -2469,10 +2469,16 @@ std::array<kj::OwnFd, 2> ownerChannel() {
 kj::Promise<DurableSocketResult> openManagedWebSocketFrame(v1::rpc::SelectedIngress::Client gateway,
     std::shared_ptr<SelectedIngressMailbox> mailbox, std::shared_ptr<NativeExecutionByteBudget> memory,
     NativeExecutionOwner& native, capnp::HttpOverCapnpFactory& factory, const kj::HttpHeaderTable& headers,
-    kj::Timer& timer, kj::TaskSet& background, ManagedWebSocketDelivery frame, kj::Own<ManagedWebSocketUpload> upload) {
+    kj::Timer& timer, kj::TaskSet& background, std::string id, ParkedWebSocket::Owner owner,
+    ManagedSocketInput::Frame input) {
   // Reserve before publishing. Only fixed metadata and the socket id cross
   // the mailbox. The frame and its byte credit remain here during admission.
-  if (frame.id.empty() || frame.id.size() > 65536) co_return DurableSocketResult{};
+  using Action = ManagedSocketInput::Action;
+  KJ_REQUIRE((input.action == Action::FORWARD || input.action == Action::WAKE) &&
+      input.position != 0 && input.delivery.has_value(), "socket input has no pending delivery");
+  if (id.empty() || id.size() > 65536) co_return DurableSocketResult{};
+  auto upload = kj::mv(input.delivery->upload);
+  ManagedWebSocketDelivery frame{std::move(id), owner, input.position, upload->metadata()};
   auto credit = std::make_unique<NativeExecutionByteCredit>(memory, NativeExecutionBytes::BINDING,
       4096 + frame.id.size());
   auto receiver = ExecutionGrantHandoff::reserve(memory);
@@ -2627,7 +2633,8 @@ public:
       const std::atomic<bool>& draining, std::shared_ptr<InvocationSocketBudget> sockets,
       std::shared_ptr<NativeExecutionByteBudget> memory, const IngressRoutingPublication& routing,
       std::shared_ptr<SelectedIngressMailbox> mailbox, bool preparesNative, unsigned loopCount,
-      std::string bindingAddress, std::optional<PeerInit> peerInit = std::nullopt) {
+      std::string bindingAddress, std::optional<PeerInit> peerInit,
+      std::shared_ptr<DurableSocketFrameBudget> socketFrames) {
     auto exit = kj::newPromiseAndCrossThreadFulfiller<void>();
     auto drained = kj::newPromiseAndCrossThreadFulfiller<void>();
     exited = kj::mv(exit.promise);
@@ -2635,7 +2642,9 @@ public:
     auto handoff = std::make_unique<Handoff>(Handoff{
         std::move(listeners), kj::mv(channel), std::move(peerInit), {}, kj::mv(exit.fulfiller), kj::mv(drained.fulfiller)});
     auto ready = handoff->started.get_future();
-    thread = std::thread([this, handoff = std::move(handoff), bindingAddress = std::move(bindingAddress), id, keepalive, preparesNative, loopCount, &draining, &routing, sockets = std::move(sockets), memory = std::move(memory), mailbox = std::move(mailbox)] {
+    thread = std::thread([this, handoff = std::move(handoff), bindingAddress = std::move(bindingAddress),
+        id, keepalive, preparesNative, loopCount, &draining, &routing, sockets = std::move(sockets),
+        memory = std::move(memory), mailbox = std::move(mailbox), socketFrames = std::move(socketFrames)] {
       ForwardingLogCallback logCallback;
       bool startedServing = false;
       try {
@@ -2662,7 +2671,8 @@ public:
           void taskFailed(kj::Exception&&) override { KJ_LOG(ERROR, "ingress execution task failed"); }
         } errors;
         kj::TaskSet deletes(errors);
-        NativeExecutionOwner native(io.provider->getNetwork(), timer, deletes, id + 1, sockets, memory, loopCount);
+        NativeExecutionOwner native(io.provider->getNetwork(), timer, deletes, id + 1, sockets, memory, loopCount,
+            socketFrames);
         capnp::TwoPartyClient client(*control);
         auto selectedGateway = client.bootstrap().castAs<v1::rpc::SelectedIngress>();
 
@@ -2786,7 +2796,7 @@ ForwardingLoops::ForwardingLoops(kj::LowLevelAsyncIoProvider& provider, Selected
     std::unique_ptr<NodeListenPlan> plan, unsigned count, ServerConfig::TcpKeepalive keepalive,
     std::shared_ptr<InvocationSocketBudget> sockets, std::shared_ptr<NativeExecutionByteBudget> memory,
     BindingPreparationOwner* bindingOwner, std::vector<std::string> bindingAddresses,
-    std::optional<ForwardingPeerConfig> peerConfig)
+    std::optional<ForwardingPeerConfig> peerConfig, std::shared_ptr<DurableSocketFrameBudget> socketFrames)
     : gateway(gateway), mailbox(std::make_shared<SelectedIngressMailbox>()),
       owner(newSelectedIngressGateway(gateway, factory, mailbox, memory, bindingOwner,
           peerConfig ? std::move(peerConfig->createPeerControl) : std::function<v1::rpc::PeerControl::Client()>{})),
@@ -2818,7 +2828,7 @@ ForwardingLoops::ForwardingLoops(kj::LowLevelAsyncIoProvider& provider, Selected
     loops.push_back(std::make_unique<Loop>(
         kj::mv(listeners.sockets[i]), kj::mv(channel[1]), i, keepalive, draining, sockets, memory,
         routing, mailbox, gateway.usesNativeIngressPreparation(), count,
-        bindingAddresses.empty() ? std::string() : std::move(bindingAddresses[i]), std::move(init)));
+        bindingAddresses.empty() ? std::string() : std::move(bindingAddresses[i]), std::move(init), socketFrames));
   }
 }
 

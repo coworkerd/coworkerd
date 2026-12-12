@@ -919,7 +919,8 @@ void forwardNativeHttp(bool socketEvent, bool cancelUpload = false) {
   auto destination = std::make_shared<ExecutionDestination>("ordinary", 9,
       "127.0.0.1:" + std::to_string(listener->getPort()), parent);
   auto epoch = std::make_shared<ExecutionIncarnationPublication>(); epoch->publish("epoch");
-  NativeExecutionOwner native(io.provider->getNetwork(), timer, background, 1, sockets, memory);
+  auto frames = std::make_shared<DurableSocketFrameBudget>(8);
+  NativeExecutionOwner native(io.provider->getNetwork(), timer, background, 1, sockets, memory, 2, frames);
   auto produce = [&] {
     auto start = reports.reserve(7, 80, 9); KJ_REQUIRE(start.has_value());
     auto client = ExecutionClientState::reserve(memory, start->identity()); KJ_REQUIRE(client != nullptr);
@@ -1001,7 +1002,22 @@ void forwardNativeHttp(bool socketEvent, bool cancelUpload = false) {
   capnp::TwoPartyClient connection(*pipe.ends[1]);
   auto gateway = connection.bootstrap().castAs<rpc::SelectedIngress>();
   if (socketEvent) {
-    DurableSocketFrameBudget budget(8);
+    auto& budget = native.socketFrameBudget();
+    {
+      // Keep the reservation after the other decoder and its loop retire.
+      auto held = std::async(std::launch::async, [sockets, memory, frames] {
+        auto io = kj::setupAsyncIo();
+        Errors errors;
+        kj::TaskSet deletes(errors);
+        NativeExecutionOwner other(io.provider->getNetwork(), io.provider->getTimer(), deletes,
+            2, sockets, memory, 2, frames);
+        return other.socketFrameBudget().tryReserve(4);
+      }).get();
+      KJ_REQUIRE(held.has_value() && frames->usedBytes() == 8 && !budget.tryReserve(1).has_value() &&
+          frames->refusals() == 1, "two decoder owners must share the registry frame limit");
+      KJ_REQUIRE(budget.tryReserve(0).has_value(), "terminal delivery must fit a full budget");
+    }
+    KJ_REQUIRE(budget.usedBytes() == 0 && frames->usedBytes() == 0);
     auto client = kj::newWebSocketPipe();
     WebSocketWriter writer;
     ManagedSocketInput input(kj::heap<ManagedSocketInputPolicy>(ParkedWebSocket::Owner{2, 3},
@@ -1011,10 +1027,8 @@ void forwardNativeHttp(bool socketEvent, bool cancelUpload = false) {
       memcpy(data.begin(), "a\0bc", 4);
       auto selected = co_await input.process(kj::mv(data), writer, *client.ends[0], budget);
       KJ_REQUIRE(selected.action == ManagedSocketInput::Action::FORWARD && selected.position == position);
-      auto upload = kj::mv(selected.delivery->upload);
-      ManagedWebSocketDelivery frame{"upgrade", {2, 3}, selected.position, upload->metadata()};
       co_return co_await openManagedWebSocketFrame(kj::cp(gateway), mailbox, memory, native, factory, *headers,
-          timer, background, std::move(frame), kj::mv(upload));
+          timer, background, "upgrade", {2, 3}, kj::mv(selected));
     };
     auto refused = deliver(1).wait(io.waitScope);
     KJ_REQUIRE(!refused.delivered && refused.terminalCode == "DO_CODE_UPDATED");

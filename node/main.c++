@@ -689,7 +689,7 @@ public:
   };
   WebSocketRegistry(uint32_t ingressLimit, bool limitedByDescriptors, uint64_t frameLimit,
       std::shared_ptr<coworkerd::NativeExecutionByteBudget> frameMemory)
-      : ingressLimit(ingressLimit), limitedByDescriptors(limitedByDescriptors), frames(frameLimit),
+      : ingressLimit(ingressLimit), limitedByDescriptors(limitedByDescriptors), frames(std::make_shared<coworkerd::DurableSocketFrameBudget>(frameLimit)),
         frameMemory(std::move(frameMemory)) {}
   uint32_t limit() const { return ingressLimit; }
   uint32_t inUse() const { return ingressInUse; }
@@ -697,7 +697,7 @@ public:
     return limitedByDescriptors ? "node descriptors" : "the node's ingress WebSocket capacity is full";
   }
   void noteRefusal(const std::string& tenant) { ++refusedByTenant[tenant]; }
-  coworkerd::DurableSocketFrameBudget& frameBudget() { return frames; }
+  const std::shared_ptr<coworkerd::DurableSocketFrameBudget>& frameBudget() const { return frames; }
   void accountReceive(kj::WebSocket& socket) {
     // A legacy endpoint may decline this hook. Its home delivery still
     // reserves against the configured frame budget before dispatch.
@@ -973,9 +973,9 @@ public:
         ",\"handoffProofs\":" + counts(handoffOutcomes) +
         ",\"handoffDispositions\":" + counts(handoffDispositions) +
         ",\"socketWakes\":" + std::to_string(socketWakes) +
-        ",\"homeFrames\":{\"limitBytes\":" + std::to_string(frames.limitBytes()) +
-        ",\"reservedBytes\":" + std::to_string(frames.usedBytes()) +
-        ",\"refused\":" + std::to_string(frames.refusals()) + "}}";
+        ",\"homeFrames\":{\"limitBytes\":" + std::to_string(frames->limitBytes()) +
+        ",\"reservedBytes\":" + std::to_string(frames->usedBytes()) +
+        ",\"refused\":" + std::to_string(frames->refusals()) + "}}";
   }
 
 private:
@@ -1027,7 +1027,7 @@ private:
   struct Totals { std::map<std::string, uint64_t> codes, causes; uint64_t toWorker = 0, toClient = 0; };
   const uint32_t ingressLimit;
   const bool limitedByDescriptors;
-  coworkerd::DurableSocketFrameBudget frames;
+  const std::shared_ptr<coworkerd::DurableSocketFrameBudget> frames;
   const std::shared_ptr<coworkerd::NativeExecutionByteBudget> frameMemory;
   uint32_t ingressInUse = 0;
   std::set<Relay*> relays;
@@ -5538,7 +5538,7 @@ private:
         continue;
       }
       KJ_REQUIRE(action.action != Action::BACKPRESSURE, "socket already has a frame in progress");
-      auto prepared = coworkerd::prepareSocketUpload(registry.frameBudget(), kj::mv(message),
+      auto prepared = coworkerd::prepareSocketUpload(*registry.frameBudget(), kj::mv(message),
           disconnected, transportError, refusal);
       if (auto& rejected = prepared.refusal) {
         syntheticClose = SyntheticClose::DELIVERING;
@@ -14425,7 +14425,8 @@ int run(Launch launch) {
     forwarding = std::make_unique<coworkerd::ForwardingLoops>(*io.lowLevelProvider, gateway,
         httpOverCapnpFactory, desiredState->ingressRoutingPublication(),
         std::move(listenPlan), forwardingCount, server.placementConfig().ingressKeepalive, invocationSockets,
-        runtime.invocationMemoryBudget(), &bindingRpc, bindingLoopAddresses, std::move(peerConfig));
+        runtime.invocationMemoryBudget(), &bindingRpc, bindingLoopAddresses, std::move(peerConfig),
+        server.webSockets().frameBudget());
     peerForwarder.setExtraMessageCounts([&forwarding]() {
       return forwarding ? std::pair{forwarding->peerMessagesSent(), forwarding->peerMessagesReceived()}
                         : std::pair<uint64_t, uint64_t>{0, 0};
