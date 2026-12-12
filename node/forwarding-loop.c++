@@ -716,10 +716,14 @@ private:
   bool finishedControl = false;
 };
 
+using CreateManagedOwner = std::function<v1::rpc::ManagedSocketOutput::Client(
+    std::weak_ptr<ManagedSocketWriteOwner::Endpoint>)>;
+
 HttpRelayHooks acceptingIngressHooks(IngressExecutionHttp& policy, const OpenEvent& opened,
     const std::shared_ptr<WebSocketPolicyReports>& reports, const kj::HttpHeaders& requestHeaders,
     kj::HttpService::Response& response, kj::Timer& timer, kj::TaskSet& background,
-    const std::shared_ptr<NativeExecutionByteBudget>& memory, AcceptingWebSocketReports* socketReports);
+    const std::shared_ptr<NativeExecutionByteBudget>& memory, AcceptingWebSocketReports* socketReports,
+    CreateManagedOwner createOwner = {});
 
 class LoopPeerWebSocketService final: public kj::HttpService {
 public:
@@ -1288,6 +1292,11 @@ public:
       : ManagedSocketWriteOwner(std::move(slot), std::move(endpoint)), route(kj::mv(route)),
         memory(std::move(memory)), native(native), factory(factory), timer(timer), background(background) {}
 
+  ~BindingSocketOwner() noexcept(false) {
+    if (auto live = endpoint.lock(); live && live->released.get() && live->released->isWaiting()) {
+      live->released->fulfill();
+    }
+  }
   kj::Promise<void> pump(PumpContext context) override {
     auto live = endpoint.lock();
     KJ_REQUIRE(live != nullptr && live->socket.get() != nullptr && slot->active() &&
@@ -1302,6 +1311,7 @@ private:
     ParkedWebSocket::Owner owner{params.getNodeEpoch(), params.getShardEpoch()};
     ManagedSocketInput input(params.getPolicy());
     ManagedWebSocketReader reader;
+    if (live.pendingClient) reader.adopt(std::move(live.pendingClient));
     bool broken = false;
     co_await input.pump(reader, *live.writer, live.socket, budget, broken, [&] {
       return live.writer->hasClosed() ? ManagedSocketInput::ReadMode::CLOSE_ONLY : ManagedSocketInput::ReadMode::OPEN;
@@ -2397,15 +2407,29 @@ class AcceptingIngressWebSocket final: public std::enable_shared_from_this<Accep
       }
       return kj::READY_NOW;
     }
+    kj::Promise<void> commitHandoff(CommitHandoffContext context) override {
+      auto socket = owner.lock();
+      if (!socket || !socket->transport || !socket->adopted || socket->retiring) return kj::READY_NOW;
+      auto params = context.getParams();
+      auto reads = socket->transport->commitHandoff(params.getOffer(),
+          {params.getToWorker(), params.getToClient()}, true);
+      if (!reads) return kj::READY_NOW;
+      socket->adopted->pendingClient = std::move(reads->fromClient);
+      socket->retiring = std::move(reads->fromWorker);
+      auto results = context.getResults();
+      results.setOwner(socket->createOwner(socket->adopted));
+      results.setCommitted(true);
+      return kj::READY_NOW;
+    }
   private:
     std::weak_ptr<AcceptingIngressWebSocket> owner;
   };
 public:
   AcceptingIngressWebSocket(Control::Client control, std::shared_ptr<Reports> reports, kj::Timer& timer,
       kj::TaskSet& background, std::shared_ptr<NativeExecutionByteBudget> memory,
-      AcceptingWebSocketReports* socketReports)
+      AcceptingWebSocketReports* socketReports, CreateManagedOwner createOwner)
       : control(kj::mv(control)), reports(std::move(reports)), timer(timer), background(background),
-        memory(std::move(memory)), socketReports(socketReports) {}
+        memory(std::move(memory)), socketReports(socketReports), createOwner(std::move(createOwner)) {}
 
   kj::Promise<void> run(kj::HttpService::Response& response, kj::HttpHeaders headers, kj::Own<kj::WebSocket> worker,
       const std::function<void(int64_t)>& completed) {
@@ -2434,13 +2458,25 @@ public:
     auto invocation = std::string(opened.getInvocationId().cStr());
     KJ_REQUIRE(!invocation.empty(), "accepting WebSocket commit has no invocation");
     kj::Own<kj::WebSocket> client;
-    KJ_DEFER(settle());
+    kj::Maybe<kj::Promise<void>> released;
+    KJ_DEFER(if (adopted) { adopted->detach(); adopted.reset(); });
+    KJ_DEFER(if (!settledOrdinary) settle(); retiring.reset());
     if (socketReports) socketReports->open(invocation, reports);
-    KJ_DEFER(if (socketReports) socketReports->close(invocation));
+    bool observing = socketReports != nullptr;
+    KJ_DEFER(if (observing) socketReports->close(invocation));
     client = response.acceptWebSocket(publicHeaders);
     if (completed) completed((timer.now() - kj::origin<kj::TimePoint>()) / kj::NANOSECONDS);
     const bool execution = opened.getExecution();
-    transport = std::make_unique<OrdinaryWebSocketTransport>(timer, *client, *worker, execution, !execution,
+    auto& gateway = *client;
+    if (opened.getHandoffAllowed() && createOwner) {
+      KJ_REQUIRE(handoffNonce.has_value() && validWebSocketHandoffNonce(*handoffNonce));
+      adopted = std::make_shared<ManagedSocketWriteOwner::Endpoint>();
+      adopted->socket = kj::mv(client);
+      auto lifetime = kj::newPromiseAndFulfiller<void>();
+      adopted->released = kj::mv(lifetime.fulfiller);
+      released = kj::mv(lifetime.promise);
+    }
+    transport = std::make_unique<OrdinaryWebSocketTransport>(timer, gateway, *worker, execution, !execution,
         OrdinaryWebSocketTransport::Hooks{.message = [this](WebSocketFrameObservation event) { publish(event); },
           .lookupLimit = [this]() -> kj::Promise<std::string> {
             const auto reply = co_await control.webSocketLimitRequest().send();
@@ -2451,6 +2487,22 @@ public:
     if (workerSettled) transport->innerSettled(workerFailed);
     if (closeCause) transport->goAway(*closeCause);
     co_await transport->run();
+    if (!retiring) co_return;
+    // The old bridge can now release its invocation. Finish its pending
+    // read instead of starting another receive on the same Worker leg.
+    auto proof = kj::str(WEBSOCKET_HANDOFF_PREFIX.data(), kj::arrayPtr(handoffNonce->data(), handoffNonce->size()));
+    try {
+      co_await timer.timeoutAfter(2 * kj::SECONDS, kj::joinPromisesFailFast(kj::arr(
+          worker->close(1000, proof), retiring->wait(*worker))));
+    } catch (const kj::Exception&) {}
+    if (observing) {
+      socketReports->close(invocation);
+      observing = false;
+    }
+    settle();
+    retiring.reset();
+    worker = nullptr;
+    co_await kj::mv(KJ_ASSERT_NONNULL(released));
   }
 
   void settled(bool failed) {
@@ -2497,6 +2549,7 @@ private:
     std::copy_n(value.begin(), std::min(value.size(), N - 1), into.begin());
   }
   void settle() {
+    settledOrdinary = true;
     Reports::Terminal terminal{timer.now(), true};
     if (transport) {
       const auto& state = transport->state();
@@ -2509,6 +2562,11 @@ private:
       copyField(terminal.reason, transport->closeReason());
       transport.reset();
     }
+    if (retiring) {
+      terminal.abandoned = false;
+      terminal.code = 1000;
+      copyField(terminal.cause, "handoff");
+    }
     if (reports->close(terminal)) notify();
   }
 
@@ -2519,6 +2577,10 @@ private:
   std::unique_ptr<OrdinaryWebSocketTransport> transport;
   std::shared_ptr<NativeExecutionByteBudget> memory;
   AcceptingWebSocketReports* socketReports;
+  CreateManagedOwner createOwner;
+  std::shared_ptr<ManagedSocketWriteOwner::Endpoint> adopted;
+  std::unique_ptr<WebSocketReadSlot> retiring;
+  bool settledOrdinary = false;
   std::optional<std::string> closeCause;
   bool sending = false, reportFailed = false, workerSettled = false, workerFailed = false;
 };
@@ -2526,12 +2588,13 @@ private:
 HttpRelayHooks acceptingIngressHooks(IngressExecutionHttp& policy, const OpenEvent& opened,
     const std::shared_ptr<WebSocketPolicyReports>& reports, const kj::HttpHeaders& requestHeaders,
     kj::HttpService::Response& response, kj::Timer& timer, kj::TaskSet& background,
-    const std::shared_ptr<NativeExecutionByteBudget>& memory, AcceptingWebSocketReports* socketReports) {
+    const std::shared_ptr<NativeExecutionByteBudget>& memory, AcceptingWebSocketReports* socketReports,
+    CreateManagedOwner createOwner) {
   auto hooks = policy.hooks();
   if (requestHeaders.isWebSocket()) {
     KJ_REQUIRE(reports != nullptr, "native preparation has no WebSocket observation window");
     auto socket = std::make_shared<AcceptingIngressWebSocket>(policy.socketControl(), reports, timer, background,
-        memory, socketReports);
+        memory, socketReports, std::move(createOwner));
     hooks.webSocket = [socket, &response, completed = opened.responseCompleted](kj::HttpHeaders headers,
         kj::Own<kj::WebSocket> worker) {
       return socket->run(response, kj::mv(headers), kj::mv(worker), completed);
@@ -2679,7 +2742,10 @@ public:
       auto http = opened.dispatcher.getHttpServiceRequest().send();
       auto service = policy->wrapNative(factory.capnpToKj(http.getHttp()).attach(kj::mv(http)), opened, lease);
       auto hooks = acceptingIngressHooks(*policy, opened, selected->socketReports, headers, traced, timer, background,
-          memory, &socketReports);
+          memory, &socketReports, [this, attempts = selected->attempts](auto endpoint) {
+        return newBindingSocketOwner(attempts->socketOutput(), std::move(endpoint),
+            {kj::cp(gateway), mailbox, errorHeaders}, memory, native, factory, timer, background);
+      });
       // The enclosing scope releases the request at response completion or
       // cancellation; backend lease/budget exports can outlive that response.
       co_return co_await relayExecutionHttp(background, kj::mv(service), std::move(opened), lease, timer,

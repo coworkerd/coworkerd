@@ -1410,6 +1410,10 @@ interface IngressExecutionControl {
     # later registry decision must name this exact offer and watermark.
     prepareHandoff @2 (offer :UInt64) -> (ready :Bool, toWorker :UInt64, toClient :UInt64) $Cxx.allowCancellation;
     cancelHandoff @3 (offer :UInt64) -> ();
+    # Commit is irreversible. A dropped reply releases the new capability
+    # and its public socket instead of resuming the old pair of pumps.
+    commitHandoff @4 (offer :UInt64, toWorker :UInt64, toClient :UInt64)
+        -> (committed :Bool, owner :ManagedSocketOutput);
   }
   enum RpcEvent {
     started @0;

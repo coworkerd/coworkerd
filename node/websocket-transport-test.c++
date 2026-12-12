@@ -353,6 +353,23 @@ void relayHandoffPause(kj::WaitScope& wait) {
         {.preserveHandoffReads = true});
     auto running = relay.run();
     KJ_REQUIRE(!running.poll(wait));
+    auto paused = relay.prepareHandoff(17);
+    KJ_REQUIRE(paused.has_value() && paused->wait(wait) == WebSocketHandoffWatermark{});
+    worker.ends[1]->send("late reply"_kj).wait(wait);
+    KJ_REQUIRE(!running.poll(wait));
+    KJ_REQUIRE(!relay.commitHandoff(17, {}, true).has_value(),
+        "retiring the Worker would discard a reply received after preparation");
+    KJ_REQUIRE(relay.cancelHandoff(17));
+    KJ_REQUIRE(client.ends[0]->receive().wait(wait).get<kj::String>() == "late reply");
+    KJ_REQUIRE(!running.poll(wait) && relay.state().toClient == 1);
+  }
+  {
+    kj::TimerImpl timer(kj::origin<kj::TimePoint>());
+    auto client = kj::newWebSocketPipe(), worker = kj::newWebSocketPipe();
+    OrdinaryWebSocketTransport relay(timer, *client.ends[1], *worker.ends[0], true, false,
+        {.preserveHandoffReads = true});
+    auto running = relay.run();
+    KJ_REQUIRE(!running.poll(wait));
     client.ends[0]->send("before pause"_kj).wait(wait);
     auto paused = relay.prepareHandoff(1);
     KJ_REQUIRE(paused.has_value() && !paused->poll(wait), "the prior write must drain before the offer is ready");

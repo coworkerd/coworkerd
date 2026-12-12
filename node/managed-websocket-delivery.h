@@ -107,10 +107,13 @@ public:
     kj::Own<kj::WebSocket> socket;
     std::optional<WebSocketWriter> writer{std::in_place};
     kj::Canceler operations;
+    std::unique_ptr<WebSocketReadSlot> pendingClient;
+    kj::Own<kj::PromiseFulfiller<void>> released;
     bool started = false;
 
     void detach() {
       operations.cancel(KJ_EXCEPTION(DISCONNECTED, "managed WebSocket detached"));
+      pendingClient.reset();
       writer.reset();
       socket = nullptr;
     }

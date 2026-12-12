@@ -5,6 +5,7 @@
 #include "execution-http.h"
 #include "ingress-execution-http.h"
 #include "forwarding-loop.h"
+#include "ordinary-websocket-transport.h"
 #include "execution-grant-handoff.h"
 #include "durable-parent-control.h"
 #include "rpc-error.h"
@@ -1158,6 +1159,22 @@ void forwardNativeHttp(bool socketEvent, bool cancelUpload = false) {
       auto live = std::make_shared<ManagedSocketWriteOwner::Endpoint>();
       auto channel = kj::newWebSocketPipe();
       live->socket = kj::mv(channel.ends[0]);
+      auto worker = kj::newWebSocketPipe();
+      {
+        OrdinaryWebSocketTransport bridge(timer, *live->socket, *worker.ends[0], true, false,
+            {.preserveHandoffReads = true});
+        auto pumping = bridge.run();
+        KJ_REQUIRE(!pumping.poll(io.waitScope));
+        auto paused = bridge.prepareHandoff(7);
+        KJ_REQUIRE(paused.has_value() && paused->wait(io.waitScope) == WebSocketHandoffWatermark{});
+        // This frame was already decoded before registry approval. The new
+        // pump must consume it before starting a fresh receive.
+        timer.timeoutAfter(3 * kj::SECONDS, channel.ends[1]->send(kj::StringPtr("tick"))).wait(io.waitScope);
+        auto transferred = bridge.commitHandoff(7, {}, true);
+        KJ_REQUIRE(transferred.has_value() && !bridge.commitHandoff(7, {}, true).has_value());
+        live->pendingClient = std::move(transferred->fromClient);
+        pumping.wait(io.waitScope);
+      }
       capnp::TwoPartyServer accepting(newBindingSocketOwner(slot, live, {kj::cp(gateway), mailbox, *headers},
           memory, native, factory, timer, background));
       auto link = io.provider->newTwoWayPipe();
@@ -1179,9 +1196,12 @@ void forwardNativeHttp(bool socketEvent, bool cancelUpload = false) {
         return request.send();
       };
       auto running = start();
-      timer.timeoutAfter(3 * kj::SECONDS, channel.ends[1]->send(kj::StringPtr("tick"))).wait(io.waitScope);
-      auto answer = timer.timeoutAfter(3 * kj::SECONDS, channel.ends[1]->receive()).wait(io.waitScope);
+      auto first = channel.ends[1]->receive();
+      KJ_REQUIRE(first.poll(io.waitScope), "managed pump did not consume the retained client frame");
+      auto answer = first.wait(io.waitScope);
       KJ_REQUIRE(answer.get<kj::String>() == "tock");
+      auto duplicate = channel.ends[1]->receive();
+      KJ_REQUIRE(!duplicate.poll(io.waitScope), "the retained client frame was delivered twice");
       auto replay = start();
       KJ_REQUIRE(replay.poll(io.waitScope), "a second input pump must fail before reading");
       KJ_REQUIRE(kj::runCatchingExceptions([&] { replay.wait(io.waitScope); }) != kj::none);

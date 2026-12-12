@@ -84,6 +84,7 @@ public:
     }
     return KJ_ASSERT_NONNULL(reading).addBranch();
   }
+  bool messagePending() const { return message != kj::none; }
   bool terminalPending() const {
     if (failure != kj::none) return true;
     KJ_IF_SOME(value, message) { return value.is<kj::WebSocket::Close>(); }

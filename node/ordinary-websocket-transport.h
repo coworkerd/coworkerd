@@ -123,12 +123,16 @@ public:
 
   // The replacement owner consumes these slots on the same event loop. This
   // is called only once registry approval names this offer and exact watermark.
-  std::optional<HandoffReads> commitHandoff(uint64_t token, WebSocketHandoffWatermark approved) {
+  std::optional<HandoffReads> commitHandoff(uint64_t token, WebSocketHandoffWatermark approved,
+      bool retireWorker = false) {
     if (!handoff || !handoff->offer || token != handoff->lastToken || !handoff->offer->bothPaused()) return {};
     if (handoff->reads.terminalPending()) {
       fenceHandoff();
       return {};
     }
+    // A managed replacement keeps only the client. A Worker frame decoded
+    // after preparation must drain on this bridge before we can retire it.
+    if (retireWorker && handoff->reads.fromWorker->messagePending()) return {};
     if (handoffWatermark() != approved) return {};
     auto reads = std::move(handoff->reads);
     handoff->committed = true;
