@@ -63,6 +63,7 @@ public:
       std::string_view) {
     KJ_FAIL_REQUIRE("this preparation has no accepting WebSocket owner");
   }
+  virtual void declineWebSocket() { KJ_FAIL_REQUIRE("this preparation has no WebSocket reservation"); }
   virtual void webSocketProgress(WebSocketPolicyReports::Progress) {
     KJ_FAIL_REQUIRE("this preparation has no WebSocket reports");
   }

@@ -12073,6 +12073,10 @@ public:
     socket = std::move(registration);
     return opened;
   }
+  void declineWebSocket() override {
+    // Only the public ingress owns a place. Peer execution has no place.
+    if (life) life->socket.reset();
+  }
   void webSocketProgress(coworkerd::WebSocketPolicyReports::Progress progress) override {
     KJ_REQUIRE(socket != nullptr);
     socket->consume(progress);
@@ -12201,6 +12205,7 @@ public:
     socket = std::move(registration);
     return opened;
   }
+  void declineWebSocket() override { life->socket.reset(); }
   void webSocketProgress(coworkerd::WebSocketPolicyReports::Progress progress) override {
     KJ_REQUIRE(socket != nullptr);
     socket->consume(progress);

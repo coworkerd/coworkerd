@@ -1401,6 +1401,8 @@ interface IngressExecutionControl {
   # Cumulative inbound messages and the observation time of the last one.
   webSocketProgress @8 (through :UInt64, observedAtNanos :Int64, closed :Bool) -> ();
   webSocketLimit @9 () -> (code :Text);
+  # Ordinary HTTP headers rule out a 101 even if the body keeps streaming.
+  declineWebSocket @10 () -> ();
   interface AcceptingWebSocket {
     goAway @0 (cause :Text) -> ();
     # A read-only probe. Registry acknowledgment and owner transfer are separate;

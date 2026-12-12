@@ -21,7 +21,7 @@ struct State {
   uint64_t wall = 0;
   bool holdFailure = false;
   unsigned upgrades = 0, upgradeFinishes = 0;
-  unsigned socketCommits = 0;
+  unsigned socketCommits = 0, socketDeclines = 0;
   std::shared_ptr<const ExecutionClientState> clientState;
   std::shared_ptr<BindingUpgradeControl> upgrade;
   std::shared_ptr<NativeExecutionByteBudget> chargedMemory;
@@ -74,6 +74,7 @@ public:
     ++state.socketCommits;
     return {"socket-invocation", handoffNonce == ACCEPTING_HANDOFF_NONCE};
   }
+  void declineWebSocket() override { state.check(); ++state.socketDeclines; }
   std::string webSocketLimit() override {
     state.check();
     KJ_REQUIRE(state.socketCommits == 1);
@@ -175,7 +176,10 @@ void run(unsigned mode) {
       }
       pumpUntil([&] { return state.watchEnded == 1; });
       KJ_REQUIRE(kj::runCatchingExceptions([&] { late(8123).wait(io.waitScope); }) != kj::none);
-      KJ_REQUIRE(state.late == 0 && done().wait(io.waitScope).getAccepted());
+      rpc.declineWebSocketRequest().send().wait(io.waitScope);
+      KJ_REQUIRE(state.socketDeclines == 1 && state.completed == 0);
+      KJ_REQUIRE(kj::runCatchingExceptions([&] { rpc.declineWebSocketRequest().send().wait(io.waitScope); }) != kj::none);
+      KJ_REQUIRE(state.socketDeclines == 1 && state.late == 0 && done().wait(io.waitScope).getAccepted());
       KJ_REQUIRE(!done().wait(io.waitScope).getAccepted() && state.completed == 1 && state.at == 1234567);
       KJ_REQUIRE(kj::runCatchingExceptions([&] { late(8124).wait(io.waitScope); }) != kj::none);
       KJ_REQUIRE(late(8123).wait(io.waitScope).getAccepted() && !late(8123).wait(io.waitScope).getAccepted());
@@ -416,6 +420,8 @@ void nativeUpgradeResponse(bool accept, const char* handoffNonce = ACCEPTING_HAN
     const auto opened = bounded(open.send()).wait(io.waitScope);
     KJ_REQUIRE(opened.getInvocationId() == "socket-invocation" &&
         opened.getHandoffAllowed() == (std::string_view(handoffNonce) == ACCEPTING_HANDOFF_NONCE));
+    KJ_REQUIRE(kj::runCatchingExceptions([&] { rpc.declineWebSocketRequest().send().wait(io.waitScope); }) != kj::none);
+    KJ_REQUIRE(state.socketDeclines == 0);
     state.limitCode = "CPU_LIMIT_EXCEEDED";
     auto limit = bounded(rpc.webSocketLimitRequest().send()).wait(io.waitScope);
     KJ_REQUIRE(limit.getCode() == "CPU_LIMIT_EXCEEDED" && state.socketCommits == 1);

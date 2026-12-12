@@ -361,7 +361,8 @@ public:
     return kj::READY_NOW;
   }
   kj::Promise<void> handoffUpgrade(HandoffUpgradeContext context) override {
-    KJ_REQUIRE(!failed && !completed && !upgradeHandedOff && !socketOpened && context.getParams().hasHttp(),
+    KJ_REQUIRE(!failed && !completed && !upgradeHandedOff && !socketOpened && !socketDeclined &&
+        context.getParams().hasHttp(),
         "execution cannot hand off HTTP ownership twice");
     if (context.getParams().hasOutput()) policy->bindSocketOutput(context.getParams().getOutput());
     auto service = policy->handoffUpgrade(factory.capnpToKj(
@@ -379,7 +380,8 @@ public:
     auto input = context.getParams();
     const auto protocol = input.getProtocol();
     const auto nonce = input.getHandoffNonce();
-    KJ_REQUIRE(!failed && !completed && !upgradeHandedOff && !socketOpened && input.hasOwner() && protocol.size() <= 1024,
+    KJ_REQUIRE(!failed && !completed && !upgradeHandedOff && !socketOpened && !socketDeclined &&
+        input.hasOwner() && protocol.size() <= 1024,
         "invalid accepting WebSocket commit");
     const std::string_view handoffNonce(nonce.begin(), nonce.size());
     KJ_REQUIRE(handoffNonce.empty() || validWebSocketHandoffNonce(handoffNonce), "invalid WebSocket handoff nonce");
@@ -389,6 +391,13 @@ public:
     result.setInvocationId(opened.invocation.c_str());
     result.setHandoffAllowed(opened.handoffAllowed);
     result.setExecution(opened.execution);
+    return kj::READY_NOW;
+  }
+  kj::Promise<void> declineWebSocket(DeclineWebSocketContext) override {
+    KJ_REQUIRE(!completed && !upgradeHandedOff && !socketOpened && !socketDeclined,
+        "WebSocket upgrade already decided");
+    policy->declineWebSocket();
+    socketDeclined = true;
     return kj::READY_NOW;
   }
   kj::Promise<void> webSocketProgress(WebSocketProgressContext context) override {
@@ -464,7 +473,7 @@ private:
   kj::Own<IngressExecutionPolicy> policy;
   capnp::HttpOverCapnpFactory& factory;
   bool watchStarted = false, failed = false, completed = false, lateReported = false, upgradeHandedOff = false,
-       socketOpened = false;
+       socketOpened = false, socketDeclined = false;
   uint64_t completedAt = 0;
 };
 
@@ -2506,6 +2515,12 @@ public:
       : control(kj::mv(control)), reports(std::move(reports)), timer(timer), background(background),
         memory(std::move(memory)), socketReports(socketReports), createOwner(std::move(createOwner)) {}
 
+  void decline() {
+    // The reservation belongs to CONTROL. Do not wait for the HTTP body or
+    // end the request lease when only the upgrade decision is final.
+    background.add(control.declineWebSocketRequest().send().ignoreResult());
+  }
+
   kj::Promise<void> run(kj::HttpService::Response& response, kj::HttpHeaders headers, kj::Own<kj::WebSocket> worker,
       const std::function<void(int64_t)>& completed) {
     auto publicHeaders = headers.cloneShallow();
@@ -2722,6 +2737,7 @@ HttpRelayHooks acceptingIngressHooks(IngressExecutionHttp& policy, const OpenEve
     KJ_REQUIRE(reports != nullptr, "native preparation has no WebSocket observation window");
     auto socket = std::make_shared<AcceptingIngressWebSocket>(policy.socketControl(), reports, timer, background,
         memory, socketReports, std::move(createOwner));
+    hooks.headers = [socket](unsigned int) { socket->decline(); };
     hooks.webSocket = [socket, &response, completed = opened.responseCompleted](kj::HttpHeaders headers,
         kj::Own<kj::WebSocket> worker) {
       return socket->run(response, kj::mv(headers), kj::mv(worker), completed);
