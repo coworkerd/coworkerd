@@ -241,6 +241,72 @@ public:
     uint64_t successfulConnections = 0;
     uint64_t disconnects = 0;
   };
+  using MetricsSnapshot = std::map<std::string, PeerMetrics>;
+
+  // Loop-local writer publishes immutable snapshots of PeerSessionPool::metrics()
+  // whenever session state or counters change; cross-thread readers (such as
+  // GET /__coworkerd/state on CONTROL) read the latest snapshot without waiting
+  // on the owning loop.
+  class MetricsPublication final {
+  public:
+    void publish(MetricsSnapshot snapshot) {
+      auto next = std::make_shared<const MetricsSnapshot>(std::move(snapshot));
+      std::lock_guard lock(mutex);
+      current = std::move(next);
+    }
+
+    std::shared_ptr<const MetricsSnapshot> snapshot() const {
+      std::lock_guard lock(mutex);
+      return current;
+    }
+
+  private:
+    mutable std::mutex mutex;
+    std::shared_ptr<const MetricsSnapshot> current;
+  };
+
+  struct AggregatedPeerMetrics {
+    uint64_t connected = 0;
+    uint64_t connecting = 0;
+    uint64_t connectAttempts = 0;
+    uint64_t successfulConnections = 0;
+    uint64_t disconnects = 0;
+  };
+
+  static std::map<std::string, AggregatedPeerMetrics> aggregateMetrics(
+      const std::vector<std::shared_ptr<MetricsPublication>>& publications) {
+    std::map<std::string, AggregatedPeerMetrics> totals;
+    for (const auto& publication : publications) {
+      if (!publication) continue;
+      auto snap = publication->snapshot();
+      if (!snap) continue;
+      for (const auto& [serverId, item] : *snap) {
+        auto& total = totals[serverId];
+        if (item.connected) ++total.connected;
+        if (item.connecting) ++total.connecting;
+        total.connectAttempts += item.connectAttempts;
+        total.successfulConnections += item.successfulConnections;
+        total.disconnects += item.disconnects;
+      }
+    }
+    return totals;
+  }
+
+  static std::string aggregatedMetricsJson(const std::map<std::string, AggregatedPeerMetrics>& totals) {
+    std::ostringstream out;
+    out << '{';
+    size_t index = 0;
+    for (const auto& [serverId, item] : totals) {
+      if (index++ > 0) out << ',';
+      out << '"' << jsonEscape(serverId) << "\":{\"connected\":" << item.connected
+          << ",\"connecting\":" << item.connecting
+          << ",\"connectAttempts\":" << item.connectAttempts
+          << ",\"successfulConnections\":" << item.successfulConnections
+          << ",\"disconnects\":" << item.disconnects << '}';
+    }
+    out << '}';
+    return out.str();
+  }
 
   PeerSessionPool(
       kj::Network& network,
@@ -251,7 +317,8 @@ public:
       std::shared_ptr<InvocationSocketBudget> sockets,
       std::string purpose,
       PeerCapabilities advertisedCapabilities,
-      unsigned maxConcurrentConnects = 4)
+      unsigned maxConcurrentConnects = 4,
+      std::shared_ptr<MetricsPublication> publishedMetrics = nullptr)
       : network(network),
         timer(timer),
         headerTable(headerTable),
@@ -264,6 +331,7 @@ public:
         peerClock(timer),
         peerConnects(timer, maxConcurrentConnects),
         cleanupTasks(cleanupErrors),
+        publishedMetrics(std::move(publishedMetrics)),
         wakeState(std::make_shared<WakeState>()) {
     observerId = directory.addObserver([wake = wakeState]() {
       kj::Maybe<kj::Own<kj::CrossThreadPromiseFulfiller<void>>> notify;
@@ -288,6 +356,14 @@ public:
     }
     directoryWatch = kj::READY_NOW;
     cleanupTasks.clear();
+    if (publishedMetrics != nullptr && !peerStates.empty()) {
+      for (auto& [_, state] : peerStates) {
+        state.connection = kj::none;
+        state.connecting = kj::none;
+        state.connectingSettled = false;
+      }
+      publishMetrics();
+    }
   }
 
   KJ_DISALLOW_COPY_AND_MOVE(PeerSessionPool);
@@ -300,6 +376,7 @@ public:
     const auto* view = directoryReader.get();
     if (view == nullptr) return;
     const auto signingGen = authClient.currentSigningGeneration();
+    bool changed = false;
     for (auto& [targetServerId, state] : peerStates) {
       const auto* current = view->member(targetServerId);
       const std::string latestIdentity = current ? current->memberIdentity() : std::string();
@@ -311,8 +388,10 @@ public:
         ++state.generation;
         state.memberIdentity = latestIdentity;
         state.signingGeneration = signingGen;
+        changed = true;
       }
     }
+    if (changed) publishMetrics();
   }
 
   kj::Promise<kj::Rc<PeerSession>> getSession(
@@ -337,9 +416,11 @@ public:
       state.memberIdentity = memberIdentity;
       state.signingGeneration = signingGen;
     }
+    bool clearedConnection = false;
     KJ_IF_SOME(connection, state.connection) {
       if (!state.stale && !connection->isDisconnected()) return connection.addRef();
       state.connection = kj::none;
+      clearedConnection = true;
     }
     state.stale = false;
     if (state.connectingSettled) {
@@ -347,6 +428,7 @@ public:
       state.connectingSettled = false;
     }
     KJ_IF_SOME(connecting, state.connecting) {
+      if (clearedConnection) publishMetrics();
       return connecting.addBranch();
     }
 
@@ -375,6 +457,7 @@ public:
             if (found != peerStates.end() && found->second.generation == generation) {
               found->second.connectingSettled = true;
               scheduleSettledCleanup(targetServerId, generation);
+              publishMetrics();
             }
             session->markDisconnected();
             kj::throwRecoverableException(KJ_EXCEPTION(DISCONNECTED,
@@ -384,6 +467,7 @@ public:
           found->second.connectingSettled = true;
           ++found->second.successfulConnections;
           scheduleSettledCleanup(targetServerId, generation);
+          publishMetrics();
           session->watchDisconnect(peerClock, [this, targetServerId, generation]() {
             auto entry = peerStates.find(targetServerId);
             if (entry == peerStates.end()) return;
@@ -397,6 +481,7 @@ public:
               // getSession() callers ignore it and next-turn cleanup drops it.
               scheduleSettledCleanup(targetServerId, generation);
             }
+            publishMetrics();
           });
           return kj::mv(session);
         }).catch_([this, targetServerId, generation](kj::Exception&& error)
@@ -405,10 +490,12 @@ public:
           if (found != peerStates.end() && found->second.generation == generation) {
             found->second.connectingSettled = true;
             scheduleSettledCleanup(targetServerId, generation);
+            publishMetrics();
           }
           return kj::mv(error);
         }).fork();
     state.connecting = kj::mv(connected);
+    publishMetrics();
     return KJ_ASSERT_NONNULL(state.connecting).addBranch();
   }
 
@@ -425,6 +512,7 @@ public:
       }
       ++found->second.generation;
     }
+    publishMetrics();
   }
 
   std::map<std::string, PeerMetrics> metrics() const {
@@ -519,6 +607,10 @@ private:
         std::move(addressText), std::move(memberIdentity), generation));
   }
 
+  void publishMetrics() const {
+    if (publishedMetrics != nullptr) publishedMetrics->publish(metrics());
+  }
+
   kj::Network& network;
   kj::Timer& timer;
   const kj::HttpHeaderTable& headerTable;
@@ -534,6 +626,7 @@ private:
   std::map<std::string, PeerState> peerStates;
   CleanupErrorHandler cleanupErrors;
   kj::TaskSet cleanupTasks;
+  std::shared_ptr<MetricsPublication> publishedMetrics;
   std::shared_ptr<WakeState> wakeState;
   uint64_t observerId = 0;
   kj::Promise<void> directoryWatch = kj::READY_NOW;
