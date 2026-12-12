@@ -5817,8 +5817,8 @@ std::string headerValue(const kj::HttpHeaders& headers, std::string_view name) {
 }
 
 // The response of an ingress root on the node that executes it -- this node's ingress or another's --, when the request
-// asks for a WebSocket. When the Worker accepts it (101), the response's WebSocket toward the ingress and one end of a
-// pipe, whose other end goes back toward workerd, become the connection's relay on this node (WebSocketRelay): the
+// asks for a WebSocket. When the Worker accepts it (101), the response's WebSocket toward the ingress and the socket
+// toward workerd become the connection's relay on this node (WebSocketRelay): the
 // connection holds its call tree's lease, renewed at each message toward the Worker, and gives its admission slot back
 // at once -- between two messages it is not executing --; a limit that ends the request closes it with 1011 and the
 // limit's code. Otherwise it is an HTTP response like TrackingHttpResponse's.
@@ -5865,7 +5865,7 @@ WebSocketUpgradeDecision resolveWebSocketUpgrade(AdmissionSlot& slot, const kj::
   return decision;
 }
 
-class ExecutionResponse final: public kj::HttpService::Response {
+class ExecutionResponse final: public capnp::HttpOverCapnpFactory::WebSocketReceiver {
 public:
   ExecutionResponse(Response& inner, std::shared_ptr<AdmissionSlot> slot, std::optional<double> localIngressAt)
       : inner(inner), slot(std::move(slot)), localIngressAt(localIngressAt), startedAt(monotonicTimeMs()) {
@@ -5885,6 +5885,23 @@ public:
     return body;
   }
   kj::Own<kj::WebSocket> acceptWebSocket(const kj::HttpHeaders& headers) override {
+    auto pipe = kj::newWebSocketPipe();
+    startWebSocket(headers, kj::mv(pipe.ends[1]));
+    return kj::mv(pipe.ends[0]);
+  }
+  bool retainsWebSocket(const kj::HttpHeaders& headers) override {
+    // A colocated ordinary relay can adopt the native response's socket on
+    // this owner. Managed markers still take the existing handoff path.
+    return localIngressAt.has_value() && slot->root && !slot->durable &&
+        headerValue(headers, MANAGED_SOCKET_HEADER).empty();
+  }
+  void takeWebSocket(const kj::HttpHeaders& headers, kj::Own<kj::WebSocket> worker) override {
+    startWebSocket(headers, kj::mv(worker));
+    phaseTiming("websocket-native-retained", startedAt, slot->process);
+  }
+
+private:
+  void startWebSocket(const kj::HttpHeaders& headers, kj::Own<kj::WebSocket> worker) {
     pathMark(slot->timing, "workerd-headers");
     slot->decide(true);
     auto& server = *slot->server;
@@ -5920,9 +5937,8 @@ public:
         rememberHandoff(std::move(state));
         slot->report(101, "");
         slot->finish();
-        auto pipe = kj::newWebSocketPipe();
-        running = retireOrdinaryLeg(kj::mv(pipe.ends[1])).fork();
-        return kj::mv(pipe.ends[0]);
+        running = retireOrdinaryLeg(kj::mv(worker)).fork();
+        return;
       }
       if (home.canAcceptLocalHandoff()) {
         handoff.awaitingHome = kj::Promise<std::string>(std::string(home.managedId()));
@@ -5959,9 +5975,8 @@ public:
     };
     hooks.propagateAbruptClose = true;
     slot->report(101, "");
-    auto pipe = kj::newWebSocketPipe();
     relay = kj::heap<WebSocketRelay>(server.webSockets(), server.clock(), WebSocketRegistry::Role::EXECUTION, std::move(identity),
-        kj::mv(ingress), kj::mv(pipe.ends[1]), std::move(hooks));
+        kj::mv(ingress), kj::mv(worker), std::move(hooks));
     relay->setPlace(process->processId, process->generation);
     if ((localIngressAt || forwardedRoot()) && (handoff.awaitingHome != kj::none || handoff.peer)) {
       relay->awaitLocalHandoff();
@@ -6008,8 +6023,9 @@ public:
         }
       }
     }
-    return kj::mv(pipe.ends[0]);
   }
+
+public:
   bool hasStarted() const { return started; }
   uint status() const { return sentStatus; }
   bool upgraded() const { return running != kj::none; }
