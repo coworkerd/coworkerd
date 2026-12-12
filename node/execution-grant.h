@@ -26,6 +26,9 @@ struct ExecutionGrant {
   std::string descriptor;
   bool threadedSql;
   bool ordinaryCpuHeadroom = false;
+  // Binding transports own a local lease, but may not end their parent's
+  // CONTROL request lease when their response or RPC session finishes.
+  bool reportRequestLease = true;
   std::shared_ptr<const ExecutionDestination> destination;
   std::shared_ptr<const ExecutionIncarnationPublication> nodeIncarnation;
   // Ordinary grants reserve this return before any transport can open.

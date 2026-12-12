@@ -4,6 +4,7 @@
 #include "execution-http.h"
 #include "rpc-error.h"
 #include <chrono>
+#include <map>
 
 namespace coworkerd {
 
@@ -16,7 +17,8 @@ public:
   class Reservation {
     friend class IngressExecutionHttp;
     explicit Reservation(std::shared_ptr<NativeExecutionByteBudget> memory)
-        : credit(std::move(memory), NativeExecutionBytes::INGRESS, CLIENT_BYTES) {}
+        : budget(memory), credit(std::move(memory), NativeExecutionBytes::INGRESS, CLIENT_BYTES) {}
+    std::shared_ptr<NativeExecutionByteBudget> budget;
     NativeExecutionByteCredit credit;
   };
   static std::unique_ptr<Reservation> tryReserve(std::shared_ptr<NativeExecutionByteBudget> memory) {
@@ -43,6 +45,58 @@ public:
     return kj::mv(ready).exclusiveJoin(exit.addBranch());
   }
 
+  kj::Promise<void> whenExited() { return exit.addBranch(); }
+  kj::Promise<kj::Own<kj::HttpService>> handoffUpgrade(kj::Own<kj::HttpService> native) {
+    KJ_REQUIRE(!wrapped && !classified && !completed, "execution HTTP ownership already consumed");
+    wrapped = true;
+    auto request = control.handoffUpgradeRequest();
+    request.setHttp(factory.kjToCapnp(kj::mv(native)));
+    auto reply = co_await request.send();
+    KJ_REQUIRE(reply.hasHttp(), "upgrade handoff did not return its HTTP service");
+    co_return factory.capnpToKj(reply.getHttp());
+  }
+  void withdrawUpgrade() {
+    if (std::exchange(upgradeWithdrawn, true)) return;
+    background.add(control.withdrawUpgradeRequest().send().ignoreResult()
+        .catch_([](kj::Exception&&) {}).attach(shared_from_this()));
+  }
+  kj::Promise<void> startRpc() {
+    auto request = control.rpcEventRequest();
+    request.setEvent(v1::rpc::IngressExecutionControl::RpcEvent::STARTED);
+    return request.send().ignoreResult();
+  }
+  void rpcEvent(v1::rpc::IngressExecutionControl::RpcEvent event, const std::string& code = {}) {
+    using Event = v1::rpc::IngressExecutionControl::RpcEvent;
+    if (event == Event::CALL || event == Event::RELEASED || event == Event::FAILED) {
+      KJ_REQUIRE(!rpcReleased, "RPC observation after release");
+      if (event == Event::CALL) {
+        KJ_REQUIRE(rpcCalls != UINT64_MAX, "RPC call counter overflow");
+        ++rpcCalls;
+      } else if (event == Event::RELEASED) rpcReleased = true;
+      else {
+        auto found = code.size() <= 128 ? rpcFailures.find(code) : rpcFailures.end();
+        if (found == rpcFailures.end() && code.size() <= 128) {
+          // Retain this charge through the acknowledgement, including the map,
+          // encoded request and CONTROL's transient copy of the code.
+          auto credit = std::make_unique<NativeExecutionByteCredit>(memory->budget,
+              NativeExecutionBytes::BINDING, 512 + code.size());
+          if (credit->isAcquired())
+            found = rpcFailures.emplace(code, FailureCount{0, std::move(credit)}).first;
+        }
+        // Observation cannot replace the call's original error. This scalar
+        // and its one fixed wire entry fit the policy's existing reservation.
+        auto& count = found == rpcFailures.end() ? rpcPlainFailures : found->second.count;
+        if (count != UINT64_MAX) ++count;
+      }
+      if (!rpcReporting && !rpcReportFailed) {
+        rpcReporting = true;
+        background.add(flushRpcCalls().attach(shared_from_this()));
+      }
+      return;
+    }
+    KJ_FAIL_REQUIRE("unexpected RPC observation");
+  }
+
   // An open refusal is interpreted by CONTROL, never turned into a retry here.
   kj::Promise<IngressFailureResolution> openingFailure(const kj::Exception& error) {
     return classify(true, 0, error);
@@ -60,7 +114,8 @@ public:
     // refusal response must not be reported as headers produced by workerd,
     // and waiting for CONTROL must not retain an already-finished native call.
     if (opened.httpEvents.requestFinished) {
-      service = kj::heap<ExecutionHttpService>(kj::mv(service), std::move(opened.httpEvents), std::move(lease));
+      service = kj::heap<ExecutionHttpService>(kj::mv(service), std::move(opened.httpEvents), timer, std::move(lease),
+          std::move(opened.sqlClientDisconnected));
       opened.httpEvents = {};
     }
     return wrap(kj::mv(service));
@@ -88,12 +143,39 @@ public:
       request.setType(failureType(error.getType()));
       request.setCode(rpcFailureCode(error).c_str());
       request.setDetail(boundedDetail(error)); request.setCompletedAtUnixMs(at);
+      request.setResponseStatus(self->lateResponseStatus);
       self->background.add(request.send().ignoreResult().attach(self));
     };
     return result;
   }
 
 private:
+  // Calls accumulate on this owner while one update waits for CONTROL. The
+  // final release follows that acknowledgement and carries the complete count.
+  kj::Promise<void> flushRpcCalls() {
+    using Event = v1::rpc::IngressExecutionControl::RpcEvent;
+    KJ_DEFER(rpcReporting = false);
+    KJ_ON_SCOPE_FAILURE(rpcReportFailed = true);
+    for (;;) {
+      const auto count = rpcCalls;
+      const bool released = rpcReleased;
+      auto failures = std::exchange(rpcFailures, {});
+      const auto plainFailures = std::exchange(rpcPlainFailures, 0);
+      auto request = control.rpcEventRequest();
+      request.setEvent(released ? Event::RELEASED : Event::CALL);
+      request.setCalls(count);
+      auto encoded = request.initFailures(failures.size() + (plainFailures != 0));
+      size_t index = 0;
+      for (const auto& [code, failure]: failures) {
+        encoded[index].setCode(code.c_str()); encoded[index].setCount(failure.count); ++index;
+      }
+      if (plainFailures != 0) {
+        encoded[index].setCode("EXECUTION_FAILED"); encoded[index].setCount(plainFailures);
+      }
+      co_await request.send();
+      if (released || (count == rpcCalls && !rpcReleased && rpcFailures.empty() && rpcPlainFailures == 0)) co_return;
+    }
+  }
   class Service final: public kj::HttpService {
   public:
     Service(std::shared_ptr<IngressExecutionHttp> owner, kj::Own<kj::HttpService> inner)
@@ -110,7 +192,10 @@ private:
       auto& error = KJ_ASSERT_NONNULL(failure);
       // After a complete response the relay reports this as a late result;
       // neither failure classification nor a second response is permitted.
-      if (owner->completed) co_return co_await kj::Promise<void>(error.clone());
+      if (owner->completed) {
+        owner->lateResponseStatus = tracked.status;
+        co_return co_await kj::Promise<void>(error.clone());
+      }
       auto resolution = co_await owner->classify(false, tracked.status, error);
       if (resolution.refusal.get() != nullptr && tracked.status == 0 && !owner->completed) {
         co_return co_await resolution.refusal->request(method, url, headers, body, tracked);
@@ -181,7 +266,16 @@ private:
   kj::TaskSet& background;
   kj::ForkedPromise<void> exit;
   uint64_t completedAt = 0;
-  bool openingWatched = false, wrapped = false, classified = false, completed = false;
+  uint16_t lateResponseStatus = 0;
+  uint64_t rpcCalls = 0;
+  uint64_t rpcPlainFailures = 0;
+  struct FailureCount {
+    uint64_t count;
+    std::unique_ptr<NativeExecutionByteCredit> credit;
+  };
+  std::map<std::string, FailureCount> rpcFailures;
+  bool rpcReleased = false, rpcReporting = false, rpcReportFailed = false;
+  bool openingWatched = false, wrapped = false, classified = false, completed = false, upgradeWithdrawn = false;
 };
 
 }  // namespace coworkerd

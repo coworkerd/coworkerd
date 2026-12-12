@@ -18,6 +18,9 @@ struct OpenEvent {
   std::function<void(int64_t)> responseCompleted;
   std::function<void(int64_t)> requestReleased;
   ExecutionHttpCallbacks httpEvents;
+  // Owner-local SQL cancellation. The HTTP service consumes this and calls it
+  // only when its request fails/cancels, preserving the existing upload rule.
+  std::function<void()> sqlClientDisconnected;
 };
 
 }  // namespace coworkerd

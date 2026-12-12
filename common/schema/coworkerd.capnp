@@ -1375,7 +1375,20 @@ interface IngressExecutionControl {
   failure @1 (opening :Bool, responseStatus :UInt16, type :FailureType, detail :Text, code :Text)
       -> (http :HttpService);
   responseDone @2 (observedAtNanos :Int64, completedAtUnixMs :UInt64) -> (accepted :Bool);
-  lateFailure @3 (type :FailureType, detail :Text, completedAtUnixMs :UInt64, code :Text) -> (accepted :Bool);
+  lateFailure @3 (type :FailureType, detail :Text, completedAtUnixMs :UInt64, code :Text,
+      responseStatus :UInt16) -> (accepted :Bool);
+  rpcEvent @4 (event :RpcEvent, code :Text, calls :UInt64, failures :List(RpcFailureCount)) -> ();
+  struct RpcFailureCount { code @0 :Text; count @1 :UInt64; }
+  # Temporary Binding upgrade adapter; #438 removes it when the socket
+  # registry moves. Reuses the prepared native HTTP capability, never opens.
+  handoffUpgrade @5 (http :HttpService) -> (http :HttpService);
+  withdrawUpgrade @6 () -> ();
+  enum RpcEvent {
+    started @0;
+    call @1;
+    released @2;
+    failed @3;
+  }
   enum FailureType {
     failed @0;
     overloaded @1;
@@ -1387,7 +1400,13 @@ interface IngressExecutionControl {
 # Private accepting-owner callback. CONTROL retains candidate policy and waits
 # for native acceptance; the grant itself travels in the bounded local mailbox.
 interface IngressExecutionTransport {
-  openAttempt @0 (ticket :UInt64, control :IngressExecutionControl) -> () $Cxx.allowCancellation;
+  # Same-process monotonic deadline; initialize the mirror before any native
+  # open can register a pre-abandonment cancellation wait.
+  openAttempt @0 (ticket :UInt64, control :IngressExecutionControl, callerLease :CallerLease,
+      callerClosing :Bool, callerAbandoned :Bool, callerDeadlineNanos :Int64) -> () $Cxx.allowCancellation;
+  # Only an existing remote/compatibility adapter consumes these capabilities.
+  # A local grant leaves props entirely on the accepting owner.
+  fallbackProps @2 () -> (props :AnyPointer);
   openPeerAttempt @1 (ticket :UInt64, control :IngressExecutionControl) -> () $Cxx.allowCancellation;
 }
 
@@ -1453,6 +1472,8 @@ interface SelectedIngress {
   # does no execution work and does not export a policy.
   prepare @2 (ticket :UInt64, transport :IngressExecutionTransport) -> (result :Preparation, http :HttpService, control :IngressExecutionControl) $Cxx.allowCancellation;
   peerControl @3 () -> (peer :PeerControl);
+  binding @4 (ticket :UInt64, transport :IngressExecutionTransport) -> (dispatcher :EventDispatcher) $Cxx.allowCancellation;
+  bindingFailure @5 (code :Text) -> ();
   enum Preparation {
     compatibility @0;
     native @1;

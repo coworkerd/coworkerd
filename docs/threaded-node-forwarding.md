@@ -392,6 +392,53 @@ loops 2 lowered CONTROL from 234 to 104 microseconds/request, while total node C
 234 to 302. At one client, total node CPU rose from 364 to 587 and throughput fell. These
 are local ARM64 observations, not release thresholds or the final four-vCPU gate.
 
+### Step 3: local Binding transport
+
+Each receiving loop now exposes its own private Binding endpoint. The kernel selects
+that endpoint using the `nodeOwner` of the session that delivered the governing event.
+A retained object's later event can select a different endpoint. Work without a governing
+event, including an object timer, uses CONTROL. A single configured address preserves the
+previous route. The address selects transport only: CONTROL still validates the process
+generation, invocation, parent, tree, pins and deadline before issuing any grant.
+
+Local Service Binding HTTP/JS RPC, object stubs and D1 Bindings use the same owned execution
+grant as ordinary HTTP ingress. CONTROL allocates the child and decides placement and
+retry; the receiving loop opens the native target and owns its props, capabilities and
+response. Remote targets retain their CONTROL adapter pending the peer transport step.
+Child completion does not finish the parent's lease. Retained RPC capabilities hold their
+native session until release and revoke with that lease.
+
+Object admission and `DurableLogPort::ObjectHold` stay on CONTROL;
+`DurableLog::ObjectHold` stays on the log's loop. In the reservation turn,
+CONTROL marks the hold sent before handing out the grant. The reserved terminal report
+ends it with `neverSent()` only when transport positively proves no Open was submitted;
+otherwise it uses `finish()`. Submission wins over a contradictory non-send fact. Neither
+a late report after file open/close nor an abandoned grant can strand the next object open.
+The receiving owner retains a Durable admission receipt even if its HTTP caller disappears;
+CONTROL cannot finish that admission before the receipt, refusal or terminal fact arrives.
+
+The generation's parent-channel writer remains on CONTROL. A synchronized, prepaid queue
+carries SQL cancellation frames and budget returns, with full endpoint identity including
+node owner. Pre-ACK cancellation stays on the native RPC connection; post-ACK cancellation
+uses the parent channel. A lost reply cannot return a possibly submitted budget ticket.
+When the parent returns the budget before the ACK, cancellation metadata remains until
+both have settled. No KJ capability or callback crosses this queue.
+
+Binding upgrades are discovered after native preparation. Until #438 moves the socket
+registry, only a GET upgrade transfers the already prepared HTTP capability back to the
+CONTROL admission/socket service. A single atomic ownership transition includes admission,
+lease and object hold, with later withdrawal routed to the winning owner. It issues no
+second debit or native Open. An upgrade answered without 101 retains its ordinary status,
+body and completion. Public root upgrades still take the earlier CONTROL compatibility path.
+
+Component barriers cover unused grants, an ended parent, registration held across drain,
+cancellation against completion, retained SQL receipts, parent return before ACK and
+process/shard loss before and after ticket take. The real two-loop Binding fixtures inspect
+native receipts, rather than inferring ownership from the ingress header alone. The upgrade
+fixture starts an upgrade inside an ordinary HTTP parent so the new handoff is exercised.
+The kernel and product changes do not enable the forwarding-loop default or satisfy the
+remaining whole-node performance gates by themselves.
+
 ### Remaining steps after the HTTP PR
 
 The [maintainer's updated order](https://github.com/coworkerd/coworkerd/issues/95#issuecomment-7611704888)
@@ -400,7 +447,7 @@ HTTP review does not shorten it.
 
 | Step | Work still to implement and verify |
 |---|---|
-| 3 — Binding and peer invocation | Owner-local Binding listeners, child and database invocation bridges, native selector/session ownership, ordered lease and credit exchanges and peer-generation fences. Preserve nested admission, version pins, outbound-policy/tenant checks, HTTP/JS RPC/retained handles, live FIN and early reset, rotation, peer pause, uncertain results without replay, and exact debit/refund across reordered completion/drain/cancellation. |
+| 3 — Binding and peer invocation | Complete the final acceptance of the local Binding transport above and move peer-session transport/credit ownership with peer-generation fences. Preserve nested admission, version pins, outbound-policy/tenant checks, HTTP/JS RPC/retained handles, live FIN and early reset, rotation, peer pause, uncertain results without replay, and exact debit/refund across reordered completion/drain/cancellation. |
 | 4 — durability and WebSocket | Move object/home, storage and replication transport ownership while preserving the per-object durable protocol. Move ordinary WebSocket native/client sockets, ordered frames/close timers and completion reports together with the socket that becomes a local or peer DO handoff. Keep registry and policy authority on CONTROL; preserve admission at 101, per-message lease/log budgets, retained frames and writes, abrupt close, drain/limits, hibernation/adoption, alarms, owner retirement/restart, stale ACKs/answers, shard movement, crash order and acknowledged-write readback. |
 | 5 — default and cleanup | Keep the default off until performance, race and fault gates pass. Quantify whole-node CPU and latency overhead, several-Worker saturation and worker-thread limits, descriptors/memory and idle-session bounds, peer distribution, fairness and CONTROL/disk stalls. Validate one/two/four loops with the packaged kernel and instrumented node dependencies; then choose the Linux effective-CPU default and remove temporary compatibility adapters. |
 

@@ -1,4 +1,7 @@
 #include "durable-log.h"
+#include "binding-rpc.h"
+#include "execution-grant-handoff.h"
+#include "native-start-reports.h"
 #include "durable-log-port.h"
 #include "event-loop-trace.h"
 #include "alarm-schedule.h"
@@ -3805,8 +3808,17 @@ struct DurableLogChannelTest {
     KJ_DEFER({ std::error_code ignored; std::filesystem::remove_all(temp, ignored); });
     auto io = kj::setupAsyncIo();
     kj::TimerImpl clock(kj::origin<kj::TimePoint>());
+    kj::HttpHeaderTable::Builder builder;
+    auto ifNoneMatch = builder.add("If-None-Match");
+    auto table = builder.build();
+    HeldStore remote(*table, ifNoneMatch);
+    auto listener = io.provider->getNetwork().parseAddress("127.0.0.1", 0).wait(io.waitScope)->listen();
+    kj::HttpServer server(io.provider->getTimer(), *table, remote);
+    auto listening = server.listenHttp(*listener).eagerlyEvaluate(nullptr);
     ObjectStoreConfig store;
-    store.backend = "directory"; store.directory = temp; store.endpoint = "unused";
+    store.bucket = "b";
+    store.endpoint = "http://127.0.0.1:" + std::to_string(listener->getPort());
+    store.accessKey = "test-only"; store.secretKey = "test-only";
     MembershipView membership;
     DurableLog log({"node", "instance", temp, {}}, store, io.provider->getNetwork(), clock,
         *io.lowLevelProvider, membership, {});
@@ -4085,6 +4097,150 @@ struct DurableLogChannelTest {
       KJ_REQUIRE(three.object.dispatchPending == 1);
       other.neverSent();
       KJ_REQUIRE(untouched(three.object));
+    }
+    { // The production bind wrapper settles the dispatch hold even while a
+      // capability returned by that bind retains its native report source.
+      namespace rpc = v1::rpc;
+      const auto one = subject();
+      auto held = send(one, 7);
+      open(one.object, "d0-7");
+      auto memory = std::make_shared<NativeExecutionByteBudget>(1 << 20);
+      NativeStartReports reports(memory);
+      auto sender = reports.reserve(1, 1, 7);
+      KJ_REQUIRE(sender.has_value());
+      auto source = std::move(*sender).activate();
+      source->submitted(); source->admitted();
+      class Value final: public rpc::JsRpcTarget::Server {
+      public:
+        explicit Value(std::shared_ptr<NativeStartReports::Source> source): source(std::move(source)) {}
+        kj::Promise<void> call(CallContext context) override {
+          context.getResults().getResult().setAs<capnp::Text>("retained");
+          return kj::READY_NOW;
+        }
+      private:
+        std::shared_ptr<NativeStartReports::Source> source;
+      };
+      class Target final: public rpc::JsRpcTarget::Server {
+      public:
+        explicit Target(std::shared_ptr<NativeStartReports::Source> source): source(std::move(source)) {}
+        kj::Promise<void> call(CallContext context) override {
+          context.getResults().getResult().setAs<rpc::JsRpcTarget>(kj::heap<Value>(std::move(source)));
+          return kj::READY_NOW;
+        }
+      private:
+        std::shared_ptr<NativeStartReports::Source> source;
+      };
+      rpc::JsRpcTarget::Client bound = kj::heap<binding_rpc::RpcDescriptorTarget>(
+          rpc::JsRpcTarget::Client(kj::heap<Target>(source)), [source] {
+        source->httpResponseStarted(); source->httpRequestFinished();
+      });
+      source.reset();
+      auto request = bound.callRequest();
+      request.setMethodName(binding_rpc::JS_RPC_BIND_METHOD);
+      request.getOperation().setGetProperty();
+      rpc::JsRpcTarget::Client retained = request.send().wait(io.waitScope).getResult().getAs<rpc::JsRpcTarget>();
+      bound = nullptr;
+      auto update = reports.take();
+      KJ_REQUIRE(update.has_value() && !update->terminal && update->report.admitted &&
+          update->report.httpEvents.requestFinished, "bind must settle before the retained capability ends");
+      if (update->report.settlesDispatchHold(update->terminal)) held.finish();
+      KJ_REQUIRE(one.object.holders.empty(), "a returned RPC capability must not retain the object's dispatch hold");
+      KJ_REQUIRE(reports.size() == 1 && !reports.take().has_value(), "the retained capability still owns its session");
+
+      // Run the full recovery path, including its real fallback hook. The
+      // retained RPC capability must not force a reset of unrelated objects.
+      unsigned fallbacks = 0;
+      log.hooks.closeObjects = [&](std::string) -> kj::Promise<void> { ++fallbacks; co_return; };
+      KJ_DEFER(log.hooks.closeObjects = {});
+      membership.heldEpochs.insert("1");
+      log.store->put(shardEpochKey(ns, one.object.shard, 1), shardEpochJson(
+          {ns, "node", "first", "instance", "nonce", "", one.object.shard, 1, 1, 1, 1})).wait(io.waitScope);
+      auto recovering = log.rebuild(one.object.objectName, "retained RPC capability fixture", false);
+      KJ_REQUIRE(!recovering.poll(io.waitScope));
+      close(one.object, "d0-7");
+      clock.advanceTo(clock.now() + 10 * kj::MILLISECONDS);
+      io.provider->getTimer().timeoutAfter(5 * kj::SECONDS, kj::mv(recovering)).wait(io.waitScope);
+      KJ_REQUIRE(one.object.state == DurableLog::ObjectState::LOCAL && fallbacks == 0,
+          "targeted recovery must finish without resetting the other durable processes");
+      KJ_REQUIRE(retained.callRequest().send().wait(io.waitScope).getResult().getAs<capnp::Text>() == "retained");
+      retained = nullptr;
+      io.waitScope.poll();
+      auto end = reports.take();
+      KJ_REQUIRE(end.has_value() && end->terminal && reports.size() == 0);
+      held.finish(); // A later terminal record cannot finish a second hold.
+      KJ_REQUIRE(one.object.holders.empty());
+    }
+    { // The real grant/report queues can cross loops; the raw object hold cannot.
+      // Delay consumption until after open+close, or process/shard loss on either
+      // side of ticket take. A new process must then be able to open the object.
+      for (unsigned mode = 0; mode < 5; ++mode) {
+        const auto one = subject();
+        const uint64_t generation = 20 + mode;
+        attach(generation);
+        const auto channel = "d0-" + std::to_string(generation);
+        auto held = send(one, generation);
+        auto memory = std::make_shared<NativeExecutionByteBudget>(1 << 20);
+        NativeStartReports reports(memory);
+        auto source = reports.reserve(1, 1, generation);
+        auto receiver = ExecutionGrantHandoff::reserve(memory);
+        KJ_REQUIRE(source.has_value() && receiver.has_value());
+        ExecutionGrant grant("object-call", 1, 1, "d0", generation, "definition", "{}", false);
+        grant.nativeStart = std::move(source);
+        KJ_REQUIRE(receiver->sender().publish(std::move(grant)) == ExecutionGrantHandoff::Published::ACCEPTED);
+        const bool taken = mode == 0 || mode == 2 || mode == 4;
+        std::promise<void> reached, release;
+        auto released = release.get_future();
+        std::thread transport([receiver = std::move(*receiver), taken, &reached,
+            released = std::move(released)]() mutable {
+          if (taken) {
+            auto delivery = receiver.take();
+            KJ_REQUIRE(delivery.has_value());
+            auto report = std::move(*delivery->grant.nativeStart).activate();
+            report->submitted();
+            reached.set_value(); released.wait();
+          } else {
+            reached.set_value(); released.wait();
+            receiver.cancel();
+          }
+        });
+        reached.get_future().wait();
+        if (mode == 0) {
+          open(one.object, channel);
+          close(one.object, channel);
+        } else if (mode <= 2) {
+          log.channelEnded(log.channels.at(channel), "held grant process loss");
+          log.closeChannel(channel); // Reaped, not merely EOF.
+          children.erase(channel);
+        } else {
+          log.fenceOwner(ns, one.identity.shard, 1, "held grant shard loss", false);
+        }
+        release.set_value(); transport.join();
+        auto end = reports.take();
+        KJ_REQUIRE(end.has_value() && end->terminal && end->report.provesNeverSent() == !taken);
+        if (end->report.provesNeverSent()) held.neverSent(); else held.finish();
+        KJ_REQUIRE(reports.size() == 0 && one.object.holders.empty());
+        if (mode == 0) {
+          KJ_REQUIRE(one.object.dispatchPending == 0,
+              "late terminal report must not wait for a second file open");
+          log.closeChannel(channel);
+          children.erase(channel);
+        } else if (mode >= 3) {
+          // The fenced generation is reaped before this node takes the shard again.
+          log.closeChannel(channel);
+          children.erase(channel);
+          one.object.shardEpoch = 2;
+          one.object.state = DurableLog::ObjectState::LOCAL;
+          one.object.cacheOpen = false;
+        }
+        Subject next = one;
+        next.identity.shardEpoch = next.object.shardEpoch;
+        auto replacement = send(next, 8);
+        open(next.object, "d0-8");
+        close(next.object, "d0-8");
+        replacement.finish();
+        KJ_REQUIRE(next.object.dispatchPending == 0 && next.object.holders.empty(),
+            "grant loss must not strand the next process's object");
+      }
     }
     { // A refusal registers nothing. "Not ready" is said only of what can pass: the caller may start again.
       const auto one = subject();
@@ -4488,7 +4644,10 @@ struct DurableLogChannelTest {
     DurableLogPort port(DurableLog::Settings{"node", "instance", temp, {}}, config, io.provider->getTimer(), membership,
         std::shared_ptr<NodeLease>(), DurableLog::Hooks{});
     uint32_t rootChanges = 0;
-    port.listen({.rootChanged = [&] { ++rootChanges; }});
+    auto epochTwoWritten = kj::newPromiseAndFulfiller<void>();
+    port.listen({.epochWritten = [&](uint64_t epoch) {
+      if (epoch == 2) epochTwoWritten.fulfiller->fulfill();
+    }, .rootChanged = [&] { ++rootChanges; }});
     store.objects[DO_ROOT_FORMAT_KEY] = DO_ROOT_FORMAT_BYTES;
     port.guardRoot({.status = 200, .bytes = DO_ROOT_FORMAT_BYTES});
     duringLog(port, [](DurableLog& log) {
@@ -4574,7 +4733,23 @@ struct DurableLogChannelTest {
       start(ns).wait(io.waitScope);
       refused(ns, "destination namespace is already in the catalog");
     }
+    // Hold the write-drain boundary: rejecting the old seed only proves the
+    // new epoch was registered, not that its log descriptor has been opened.
+    onLog(port, [](DurableLog& log) {
+      KJ_REQUIRE(!log.logWriting && log.pendingLogAppends.empty() && !log.logFlushRequested);
+      log.logWriting = true;
+    });
+    KJ_DEFER(onLog(port, [](DurableLog& log) { log.logWriting = false; log.driveLogWrites(); }));
     during(late, [&] { port.setNodeEpoch(2); });
+    onLog(port, [](DurableLog& log) {
+      KJ_REQUIRE(log.registeredEpoch == 2 && log.nodeEpoch == 1 && log.epochChanging);
+      log.logWriting = false;
+      log.driveLogWrites();
+    });
+    io.provider->getTimer().timeoutAfter(10 * kj::SECONDS, kj::mv(epochTwoWritten.promise)).wait(io.waitScope);
+    onLog(port, [](DurableLog& log) {
+      KJ_REQUIRE(log.nodeEpoch == 2 && log.registeredEpoch == 2 && !log.epochChanging);
+    });
     owner.nodeEpoch = 2;
     for (char name : {'7', '8'}) {
       // Another format of the store: nothing of this node's is published there, and the node is told once.

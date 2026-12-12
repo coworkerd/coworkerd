@@ -14,6 +14,7 @@ struct NativeStartReport {
   bool submitted = false;
   bool admitted = false;
   bool hasOutcomes = false;
+  bool neverSent = false;
   RequestLeaseEvents leaseEvents;
   ExecutionHttpEvents httpEvents;
   NativeOpenSnapshot outcomes;
@@ -26,6 +27,22 @@ struct NativeStartReport {
   std::array<char, REFUSAL_TEXT_BYTES> refusalText{};
   uint16_t refusalSize = 0;
   kj::StringPtr refusalMessage() const { return kj::StringPtr(refusalText.data(), refusalSize); }
+  // After admission the process owns the open object. A retained RPC result
+  // keeps its session alive, but must not keep a dispatch hold after bind ends.
+  bool settlesDispatchHold(bool terminal) const {
+    return terminal || (admitted && httpEvents.requestFinished);
+  }
+  // Consult only on the terminal snapshot, once no producer can submit later.
+  // Submission wins over every other fact. Registration can end uncertain
+  // before Open; only the transport's explicit non-send proof settles that case.
+  bool provesNeverSent() const {
+    if (submitted) return false;
+    if (neverSent) return true;
+    if (!hasOutcomes) return true;  // The reserved grant was abandoned unused.
+    for (size_t i = 0; i < outcomes.openCount; ++i)
+      if (outcomes.opens[i].outcome != NativeOpenAttempt::Outcome::NOT_SENT) return false;
+    return true;
+  }
 };
 
 // Reports native submission/acceptance/receipts, HTTP admission lifecycle and
@@ -48,6 +65,11 @@ public:
     bool submitted() {
       if (report.submitted) return false;
       report.submitted = true;
+      return queue->publish(id, ++revision, report);
+    }
+    bool neverSubmitted() {
+      if (report.neverSent) return false;
+      report.neverSent = true;
       return queue->publish(id, ++revision, report);
     }
     bool admitted() {
