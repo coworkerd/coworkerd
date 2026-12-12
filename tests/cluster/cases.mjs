@@ -3102,8 +3102,11 @@ async function threadedSqlColdRegistration(cluster) {
   const tenant = await cluster.tenant('sql-cold-registration');
   const { databases } = await createDatabaseHomes(cluster, tenant, new Map([[owner, 1]]), { candidates: [owner] });
   const [db] = databases.get(owner);
+  const peerAddress = await cluster.compose(['port', owner, '8934']);
+  assert.match(peerAddress, /^127\.0\.0\.1:\d+$/);
+  const ownerControl = `http://${peerAddress}`;
   const path = `/__coworkerd/databases/${tenant.name}/${db.name}/query`;
-  const query = sql => request(cluster.urls[owner], path, {
+  const query = sql => request(ownerControl, path, {
     method: 'POST', token: cluster.management, body: { sql }, timeout: 35000,
   });
   const read = 'SELECT 17 AS value';
@@ -3133,7 +3136,7 @@ async function threadedSqlColdRegistration(cluster) {
     })));
   const longQuery = 'WITH RECURSIVE r(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM r WHERE n < 1000000000)' +
     ' SELECT sum(n) FROM r';
-  const blocker = fetch(cluster.urls[owner] + path, {
+  const blocker = fetch(ownerControl + path, {
     method: 'POST',
     headers: {
       authorization: `Bearer ${cluster.management}`,
@@ -6642,7 +6645,7 @@ export const durableGatedCases = {
     nodeEnvironment: () => ({ COWORKERD_NATIVE_SHARED_TRACE_FOR_TEST: '1' }),
   },
   'threaded-sql-cold-registration': {
-    test: threadedSqlColdRegistration, nodes: ['node-1'], holdPeerAcks: false,
+    test: threadedSqlColdRegistration, nodes: ['node-1'], holdPeerAcks: false, publishPeerPorts: true,
     configureNode: node => ({ durableObjects: { processes: node === 'node-1' ? 1 : 0, peers: 0 } }),
     nodeComposeResources: { cpus: 2 },
     nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: '1' }),
