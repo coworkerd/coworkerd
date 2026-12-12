@@ -22,10 +22,10 @@
 #include <cstring>
 #include <fcntl.h>
 #include <future>
-#include <netdb.h>
 #include <netinet/tcp.h>
 #include <pthread.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <thread>
 
 namespace coworkerd {
@@ -41,89 +41,136 @@ public:
   }
 };
 
-struct BoundListeners {
-  std::vector<kj::OwnFd> sockets;
-  uint16_t port;
+struct ListenerAddress {
+  explicit ListenerAddress(const kj::NetworkAddress::UnixListenAddress& resolved)
+      : length(resolved.bytes.size()), wildcard(resolved.wildcard) {
+    KJ_REQUIRE(length >= sizeof(sa_family_t) && length <= sizeof(address), "invalid resolved listener address");
+    std::memcpy(&address, resolved.bytes.begin(), length);
+  }
+
+  bool isTcp() const { return address.ss_family == AF_INET || address.ss_family == AF_INET6; }
+  uint16_t port() const {
+    if (address.ss_family == AF_INET) return ntohs(reinterpret_cast<const sockaddr_in&>(address).sin_port);
+    if (address.ss_family == AF_INET6) return ntohs(reinterpret_cast<const sockaddr_in6&>(address).sin6_port);
+    return 0;
+  }
+  void setPort(uint16_t value) {
+    if (address.ss_family == AF_INET) reinterpret_cast<sockaddr_in&>(address).sin_port = htons(value);
+    if (address.ss_family == AF_INET6) reinterpret_cast<sockaddr_in6&>(address).sin6_port = htons(value);
+  }
+
+  sockaddr_storage address{};
+  socklen_t length;
+  bool wildcard;
 };
 
-BoundListeners listenSockets(const std::string& address, unsigned count, bool allowHostname = false) {
-  KJ_REQUIRE(count > 0);
-  const auto separator = address.rfind(':');
-  KJ_REQUIRE(separator != std::string::npos, "forwarding loops require a TCP host and port", address.c_str());
-  auto host = address.substr(0, separator);
-  if (host.starts_with('[') && host.ends_with(']')) host = host.substr(1, host.size() - 2);
-  if (host == "*") host = "::";
-  addrinfo hints{};
-  hints.ai_family = AF_UNSPEC;
-  hints.ai_socktype = SOCK_STREAM;
-  hints.ai_flags = AI_NUMERICSERV | (allowHostname ? 0 : AI_NUMERICHOST);
-  addrinfo* resolved = nullptr;
-  const int error = getaddrinfo(host.c_str(), address.c_str() + separator + 1, &hints, &resolved);
-  KJ_REQUIRE(error == 0,
-      allowHostname ? "forwarding loops require a resolvable TCP host and numeric port"
-                    : "forwarding loops require a numeric TCP host and port",
-      address.c_str(), gai_strerror(error));
-  KJ_DEFER(freeaddrinfo(resolved));
-  const addrinfo* chosen = nullptr;
-  sockaddr_storage bound{};
-  socklen_t length = 0;
-  std::vector<kj::OwnFd> listeners;
-  for (const addrinfo* candidate = resolved; candidate != nullptr; candidate = candidate->ai_next) {
-    if (candidate->ai_addrlen > sizeof(bound)) continue;
-    int fd;
+bool tryHoldPort(std::map<uint16_t, kj::OwnFd>& reservations, uint16_t port) {
 #ifdef __linux__
-    fd = socket(candidate->ai_family, SOCK_STREAM | SOCK_CLOEXEC, 0);
-#else
-    fd = socket(candidate->ai_family, SOCK_STREAM, 0);
-#endif
-    if (fd < 0) continue;
-    kj::OwnFd listener(fd);
-#ifdef __APPLE__
-    KJ_SYSCALL(fcntl(fd, F_SETFD, FD_CLOEXEC));
-#endif
-    const int enabled = 1;
-    KJ_SYSCALL(setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &enabled, sizeof(enabled)));
-#ifdef __linux__
-    KJ_SYSCALL(setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &enabled, sizeof(enabled)));
-#endif
-    if (bind(fd, candidate->ai_addr, candidate->ai_addrlen) != 0) {
-      if (candidate->ai_next != nullptr) continue;
-      KJ_FAIL_SYSCALL("bind", errno, address.c_str());
+  if (!reservations.contains(port)) {
+    KJ_IF_SOME(socket, tryReserveListenerPort(port)) {
+      reservations.emplace(port, kj::mv(socket));
+    } else {
+      return false;
     }
-    KJ_SYSCALL(listen(fd, SOMAXCONN));
-    length = sizeof(bound);
-    KJ_SYSCALL(getsockname(fd, reinterpret_cast<sockaddr*>(&bound), &length));
-    chosen = candidate;
-    listeners.push_back(kj::mv(listener));
-    break;
   }
-  KJ_REQUIRE(chosen != nullptr && !listeners.empty(), "failed to bind forwarding listener", address.c_str());
-  auto* socketAddress = reinterpret_cast<sockaddr*>(&bound);
-  for (unsigned i = 1; i < count; ++i) {
-    int fd;
-#ifdef __APPLE__
-    KJ_SYSCALL(fd = fcntl(listeners.front().get(), F_DUPFD_CLOEXEC, 0));
-    listeners.emplace_back(fd);
-    continue;
 #endif
+  return true;
+}
+
+void holdPort(std::map<uint16_t, kj::OwnFd>& reservations, uint16_t port) {
+  KJ_REQUIRE(tryHoldPort(reservations, port), "TCP listen port reserved by another coworkerd node", port);
+}
+
+kj::OwnFd bindListenerSocket(const ListenerAddress& address, bool reusePort, bool noDelay = false) {
 #ifdef __linux__
-    KJ_SYSCALL(fd = socket(chosen->ai_family, SOCK_STREAM | SOCK_CLOEXEC, 0));
+  auto socket = KJ_SYSCALL_FD(::socket(address.address.ss_family, SOCK_STREAM | SOCK_CLOEXEC, 0));
 #else
-    KJ_SYSCALL(fd = socket(chosen->ai_family, SOCK_STREAM, 0));
+  auto socket = KJ_SYSCALL_FD(::socket(address.address.ss_family, SOCK_STREAM, 0));
+  KJ_SYSCALL(fcntl(socket, F_SETFD, FD_CLOEXEC));
 #endif
-    kj::OwnFd listener(fd);
-    const int enabled = 1;
-    KJ_SYSCALL(setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &enabled, sizeof(enabled)));
-#ifdef __linux__
-    KJ_SYSCALL(setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &enabled, sizeof(enabled)));
-#endif
-    KJ_SYSCALL(bind(fd, socketAddress, length), address.c_str());
-    KJ_SYSCALL(listen(fd, SOMAXCONN));
-    listeners.push_back(kj::mv(listener));
+  const int enabled = 1;
+  KJ_SYSCALL(setsockopt(socket, SOL_SOCKET, SO_REUSEADDR, &enabled, sizeof(enabled)));
+  if (noDelay && address.isTcp()) {
+    KJ_SYSCALL(setsockopt(socket, IPPROTO_TCP, TCP_NODELAY, &enabled, sizeof(enabled)));
   }
-  const auto port = bound.ss_family == AF_INET ? reinterpret_cast<const sockaddr_in&>(bound).sin_port
-                                               : reinterpret_cast<const sockaddr_in6&>(bound).sin6_port;
-  return {kj::mv(listeners), ntohs(port)};
+#ifdef __linux__
+  if (reusePort) {
+    KJ_SYSCALL(setsockopt(socket, SOL_SOCKET, SO_REUSEPORT, &enabled, sizeof(enabled)));
+  }
+#endif
+  if (address.wildcard && address.address.ss_family == AF_INET6) {
+    const int disabled = 0;
+    KJ_SYSCALL(setsockopt(socket, IPPROTO_IPV6, IPV6_V6ONLY, &disabled, sizeof(disabled)));
+  }
+  KJ_SYSCALL(bind(socket, reinterpret_cast<const sockaddr*>(&address.address), address.length), address.port());
+  return socket;
+}
+
+uint16_t selectEphemeralPort(const ListenerAddress& first, std::map<uint16_t, kj::OwnFd>& reservations) {
+  // A temporary socket without SO_REUSEPORT asks the kernel to choose a port.
+  // Keep it bound until the reservation succeeds, then bind the real listeners.
+  std::vector<kj::OwnFd> probes;
+  for (unsigned attempt = 0; attempt < 8; ++attempt) {
+    auto probe = bindListenerSocket(first, false);
+    auto bound = first;
+    KJ_SYSCALL(getsockname(probe, reinterpret_cast<sockaddr*>(&bound.address), &bound.length));
+    const auto port = bound.port();
+    KJ_REQUIRE(port != 0, "the kernel did not assign a TCP listen port");
+    if (tryHoldPort(reservations, port)) return port;
+    probes.push_back(kj::mv(probe));
+  }
+  KJ_FAIL_REQUIRE("could not reserve a kernel-assigned TCP listen port");
+}
+
+struct BoundListeners {
+  std::vector<std::vector<kj::OwnFd>> sockets;
+  uint16_t port = 0;
+};
+
+BoundListeners listenSockets(kj::ArrayPtr<const kj::NetworkAddress::UnixListenAddress> resolved,
+    unsigned count, std::map<uint16_t, kj::OwnFd>& reservations, bool forwarding = true) {
+  KJ_REQUIRE(count > 0 && resolved.size() > 0);
+  const ListenerAddress first(resolved[0]);
+  BoundListeners listeners;
+  listeners.sockets.resize(count);
+  if (first.isTcp()) {
+    listeners.port = first.port();
+    if (listeners.port == 0) {
+      listeners.port = selectEphemeralPort(first, reservations);
+    } else {
+      holdPort(reservations, listeners.port);
+    }
+  }
+  for (const auto& endpoint : resolved) {
+    ListenerAddress address(endpoint);
+    address.setPort(listeners.port);
+    auto initial = bindListenerSocket(address, forwarding && address.isTcp(), !forwarding);
+    KJ_SYSCALL(::listen(initial, SOMAXCONN));
+    listeners.sockets.front().push_back(kj::mv(initial));
+    for (unsigned i = 1; i < count; ++i) {
+#ifdef __linux__
+      if (address.isTcp()) {
+        auto socket = bindListenerSocket(address, true);
+        KJ_SYSCALL(::listen(socket, SOMAXCONN));
+        listeners.sockets[i].push_back(kj::mv(socket));
+        continue;
+      }
+#endif
+      // A Unix socket cannot be bound more than once. macOS also shares its
+      // TCP listener among owners instead of opening a reuse-port group.
+      auto duplicate = KJ_SYSCALL_FD(fcntl(listeners.sockets.front().back(), F_DUPFD_CLOEXEC, 0));
+      listeners.sockets[i].push_back(kj::mv(duplicate));
+    }
+  }
+  return listeners;
+}
+
+kj::Own<kj::ConnectionReceiver> wrapListeners(kj::LowLevelAsyncIoProvider& provider,
+    std::vector<kj::OwnFd> sockets) {
+  if (sockets.size() == 1) return provider.wrapListenSocketFd(kj::mv(sockets.front()));
+  auto receivers = kj::heapArrayBuilder<kj::Own<kj::ConnectionReceiver>>(sockets.size());
+  for (auto& socket : sockets) receivers.add(provider.wrapListenSocketFd(kj::mv(socket)));
+  return kj::newAggregateConnectionReceiver(receivers.finish());
 }
 
 class FairConnectionReceiver final: public kj::ConnectionReceiver {
@@ -2333,10 +2380,83 @@ kj::Own<kj::ConnectionReceiver> newInvocationListener(kj::Own<kj::ConnectionRece
   return kj::heap<FairConnectionReceiver>(kj::mv(listener), keepalive, timer, std::move(sockets), kind);
 }
 
+#ifdef __linux__
+kj::Maybe<kj::OwnFd> tryReserveListenerPort(uint16_t port) {
+  KJ_REQUIRE(port != 0, "a TCP listener reservation needs an assigned port");
+  auto socket = KJ_SYSCALL_FD(::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0));
+  sockaddr_un address{};
+  address.sun_family = AF_UNIX;
+  const auto name = kj::str("coworkerd-listen-", port);
+  std::memcpy(address.sun_path + 1, name.begin(), name.size());
+  const auto length = offsetof(sockaddr_un, sun_path) + 1 + name.size();
+  if (::bind(socket, reinterpret_cast<const sockaddr*>(&address), length) != 0) {
+    const int error = errno;
+    if (error == EADDRINUSE) return kj::none;
+    KJ_FAIL_SYSCALL("bind TCP listen port reservation", error, port);
+  }
+  return socket;
+}
+#endif
+
+NodeListenPlan::NodeListenPlan(kj::AsyncIoContext& io, const std::string& ingressAddress,
+    const std::string& peerAddress) {
+  auto& network = io.provider->getNetwork();
+  ingress = network.parseAddress(ingressAddress.c_str()).wait(io.waitScope);
+  ingressAddresses = ingress->getUnixListenAddresses();
+  KJ_REQUIRE(ingressAddresses.size() > 0, "no ingress listener addresses", ingressAddress.c_str());
+  if (!peerAddress.empty()) {
+    peer = network.parseAddress(peerAddress.c_str()).wait(io.waitScope);
+    peerAddresses = peer->getUnixListenAddresses();
+    KJ_REQUIRE(peerAddresses.size() > 0, "no peer listener addresses", peerAddress.c_str());
+  }
+}
+
+void NodeListenPlan::reserveConfiguredPorts() {
+#ifdef __linux__
+  for (const auto* addresses : {&ingressAddresses, &peerAddresses}) {
+    for (const auto& endpoint : *addresses) {
+      if (const auto port = ListenerAddress(endpoint).port()) holdPort(reservations, port);
+    }
+  }
+#endif
+}
+
+uint64_t NodeListenPlan::extraDescriptors(unsigned forwardingLoops) const {
+  uint64_t extra = 0;
+  for (const auto* addresses : {&ingressAddresses, &peerAddresses}) {
+    if (addresses->size() == 0) continue;
+    extra += (addresses->size() - 1) * uint64_t(std::max(forwardingLoops, 1u));
+#ifdef __linux__
+    if (ListenerAddress((*addresses)[0]).isTcp()) ++extra;
+#endif
+  }
+  return extra;
+}
+
+kj::Own<kj::ConnectionReceiver> NodeListenPlan::listenOnControl(kj::LowLevelAsyncIoProvider& provider,
+    kj::NetworkAddress& address, kj::ArrayPtr<const kj::NetworkAddress::UnixListenAddress> resolved) {
+#ifdef __linux__
+  const ListenerAddress first(resolved[0]);
+  if (first.isTcp() && first.port() == 0) {
+    auto listener = listenSockets(resolved, 1, reservations, false);
+    return wrapListeners(provider, std::move(listener.sockets.front()));
+  }
+#endif
+  return address.listen();
+}
+
+kj::Own<kj::ConnectionReceiver> NodeListenPlan::listenIngressOnControl(kj::LowLevelAsyncIoProvider& provider) {
+  return listenOnControl(provider, *ingress, ingressAddresses.asPtr());
+}
+
+kj::Own<kj::ConnectionReceiver> NodeListenPlan::listenPeerOnControl(kj::LowLevelAsyncIoProvider& provider) {
+  return listenOnControl(provider, *peer, peerAddresses.asPtr());
+}
+
 class ForwardingLoops::Loop {
 public:
   struct PeerInit {
-    kj::OwnFd peerSocket;
+    std::vector<kj::OwnFd> peerSockets;
     const MemberDirectoryPublication* memberDirectory = nullptr;
     const PeerAuth* peerAuth = nullptr;
     std::shared_ptr<PeerInboundSessionBudget> inboundBudget;
@@ -2347,7 +2467,7 @@ public:
     PeerCapabilities advertisedCapabilities = 0;
   };
 
-  Loop(kj::OwnFd socket, kj::OwnFd channel, unsigned id, ServerConfig::TcpKeepalive keepalive,
+  Loop(std::vector<kj::OwnFd> listeners, kj::OwnFd channel, unsigned id, ServerConfig::TcpKeepalive keepalive,
       const std::atomic<bool>& draining, std::shared_ptr<InvocationSocketBudget> sockets,
       std::shared_ptr<NativeExecutionByteBudget> memory, const IngressRoutingPublication& routing,
       std::shared_ptr<SelectedIngressMailbox> mailbox, bool preparesNative, unsigned loopCount,
@@ -2357,7 +2477,7 @@ public:
     exited = kj::mv(exit.promise);
     drainedConnection = kj::mv(drained.promise);
     auto handoff = std::make_unique<Handoff>(Handoff{
-        kj::mv(socket), kj::mv(channel), std::move(peerInit), {}, kj::mv(exit.fulfiller), kj::mv(drained.fulfiller)});
+        std::move(listeners), kj::mv(channel), std::move(peerInit), {}, kj::mv(exit.fulfiller), kj::mv(drained.fulfiller)});
     auto ready = handoff->started.get_future();
     thread = std::thread([this, handoff = std::move(handoff), bindingAddress = std::move(bindingAddress), id, keepalive, preparesNative, loopCount, &draining, &routing, sockets = std::move(sockets), memory = std::move(memory), mailbox = std::move(mailbox)] {
       ForwardingLogCallback logCallback;
@@ -2373,7 +2493,7 @@ public:
         configureNodeEventLoop(io.waitScope);
         auto& timer = io.provider->getTimer();
         auto listener = newInvocationListener(
-            io.lowLevelProvider->wrapListenSocketFd(kj::mv(handoff->socket)), keepalive, timer,
+            wrapListeners(*io.lowLevelProvider, std::move(handoff->listeners)), keepalive, timer,
             sockets, InvocationSocket::INGRESS);
         auto control = io.lowLevelProvider->wrapSocketFd(kj::mv(handoff->channel));
         capnp::ByteStreamFactory bytes;
@@ -2418,7 +2538,7 @@ public:
               sockets, memory, std::move(init.inboundBudget), std::move(init.purposeRouter),
               std::move(init.peerInvocationMailbox), std::move(init.peerObjectMailbox), timer, background, *peerHttpServer,
               peerSent, peerReceived, peerIngressRefusals, peerBindingRefusals});
-          peerListener = io.lowLevelProvider->wrapListenSocketFd(kj::mv(init.peerSocket));
+          peerListener = wrapListeners(*io.lowLevelProvider, std::move(init.peerSockets));
         }
 
         ForwardingService service(kj::mv(selectedGateway), factory,
@@ -2495,7 +2615,8 @@ private:
     kj::Own<kj::CrossThreadPromiseFulfiller<void>> close, drain, stop;
   };
   struct Handoff {
-    kj::OwnFd socket, channel;
+    std::vector<kj::OwnFd> listeners;
+    kj::OwnFd channel;
     std::optional<PeerInit> peerInit;
     std::promise<Commands> started;
     kj::Own<kj::CrossThreadPromiseFulfiller<void>> exit, drained;
@@ -2506,20 +2627,21 @@ private:
 
 ForwardingLoops::ForwardingLoops(kj::LowLevelAsyncIoProvider& provider, SelectedIngressOwner& gateway,
     capnp::HttpOverCapnpFactory& factory, const IngressRoutingPublication& routing,
-    const std::string& address, unsigned count, ServerConfig::TcpKeepalive keepalive,
+    std::unique_ptr<NodeListenPlan> plan, unsigned count, ServerConfig::TcpKeepalive keepalive,
     std::shared_ptr<InvocationSocketBudget> sockets, std::shared_ptr<NativeExecutionByteBudget> memory,
     BindingPreparationOwner* bindingOwner, std::vector<std::string> bindingAddresses,
     std::optional<ForwardingPeerConfig> peerConfig)
     : gateway(gateway), mailbox(std::make_shared<SelectedIngressMailbox>()),
       owner(newSelectedIngressGateway(gateway, factory, mailbox, memory, bindingOwner,
-          peerConfig ? std::move(peerConfig->createPeerControl) : std::function<v1::rpc::PeerControl::Client()>{})) {
+          peerConfig ? std::move(peerConfig->createPeerControl) : std::function<v1::rpc::PeerControl::Client()>{})),
+      listenPlan(std::move(plan)) {
   KJ_REQUIRE(bindingAddresses.empty() || (bindingOwner != nullptr && bindingAddresses.size() == count),
       "each forwarding owner requires one Binding address and a CONTROL preparation owner");
-  auto listeners = listenSockets(address, count);
+  auto listeners = listenSockets(listenPlan->ingressAddresses, count, listenPlan->reservations);
   boundPort = listeners.port;
   std::optional<BoundListeners> peerListeners;
   if (peerConfig.has_value()) {
-    peerListeners = listenSockets(peerConfig->peerListenAddress, count, /*allowHostname=*/true);
+    peerListeners = listenSockets(listenPlan->peerAddresses, count, listenPlan->reservations);
     boundPeerPort = peerListeners->port;
   }
   for (unsigned i = 0; i < count; ++i) {
