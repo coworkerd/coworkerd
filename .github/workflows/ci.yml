@@ -212,6 +212,9 @@ jobs:
           kernel=$(python3 scripts/fetch-kernel.py --arch linux-x86_64)
           printf 'TEST_WORKERD=%s/workerd\n' "$kernel" >> "$GITHUB_ENV"
       - *build-daemons
+      # The cluster's database fixture; the build above leaves it to the unit tests' target.
+      - name: Build the cluster's platform fixture
+        run: cmake --build build --target coworkerd-platform-test
       - name: Pack cluster test inputs
         run: |
           tar -cf "$RUNNER_TEMP/cluster-inputs.tar" \
