@@ -1391,6 +1391,9 @@ interface IngressExecutionControl {
   webSocketLimit @9 () -> (code :Text);
   interface AcceptingWebSocket {
     goAway @0 (cause :Text) -> ();
+    # A read-only probe. Registry acknowledgment and owner transfer are separate;
+    # the transport is free to advance after returning this observation.
+    handoffWatermark @1 () -> (ready :Bool, toWorker :UInt64, toClient :UInt64);
   }
   enum RpcEvent {
     started @0;

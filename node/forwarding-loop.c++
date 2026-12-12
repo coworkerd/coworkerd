@@ -1826,6 +1826,17 @@ class AcceptingIngressWebSocket final: public std::enable_shared_from_this<Accep
       if (auto socket = owner.lock()) socket->goAway(context.getParams().getCause().cStr());
       return kj::READY_NOW;
     }
+    kj::Promise<void> handoffWatermark(HandoffWatermarkContext context) override {
+      if (auto socket = owner.lock(); socket && socket->transport) {
+        if (auto position = socket->transport->handoffWatermark()) {
+          auto result = context.getResults();
+          result.setReady(true);
+          result.setToWorker(position->toWorker);
+          result.setToClient(position->toClient);
+        }
+      }
+      return kj::READY_NOW;
+    }
   private:
     std::weak_ptr<AcceptingIngressWebSocket> owner;
   };

@@ -5121,12 +5121,15 @@ public:
   kj::Promise<void> onHandoffProgress() { return handoffProgress.wait(); }
   void notifyHandoffProgress() { handoffProgress.notify(); }
   bool readyForLocalHandoff(const WebSocketRelay* previous = nullptr) {
-    if (!canAcceptLocalHandoff() || managedWrites != 0) return false;
+    if (!canAcceptLocalHandoff()) return false;
     // Both node relays observe the same ordered application messages. The
     // ordinary end is a native pass-through, so a count gap is still in flight.
     const auto position = managed->handoffPosition(managedOwner, durableGeneration);
-    return position && *position == (previous ? previous->toWorker : 0) &&
-        toClient == (previous ? previous->toClient : 0) && (!previous || previous->bridgeWrites == 0);
+    if (!position) return false;
+    const auto original = previous
+        ? previous->handoffProgress.atBoundary({previous->toWorker, previous->toClient})
+        : std::optional(coworkerd::WebSocketHandoffWatermark{});
+    return coworkerd::matchingWebSocketHandoff(original, handoffProgress.atBoundary({*position, toClient}));
   }
   void awaitLocalHandoff() {
     KJ_REQUIRE(!ordinaryTransport, "handoff must be selected before ordinary transport starts");
@@ -5143,8 +5146,9 @@ public:
     return handoffLegsOpen() && tenant == home.tenant;
   }
   bool readyForPeerHandoff(const WebSocketRelay& binding) const {
-    return handoffLegsOpen() && binding.handoffLegsOpen() && bridgeWrites == 0 && binding.bridgeWrites == 0 &&
-        toWorker == binding.toWorker && toClient == binding.toClient;
+    return handoffLegsOpen() && binding.handoffLegsOpen() && coworkerd::matchingWebSocketHandoff(
+        handoffProgress.atBoundary({toWorker, toClient}),
+        binding.handoffProgress.atBoundary({binding.toWorker, binding.toClient}));
   }
   kj::Own<WebSocketRelay> splicePeerHandoff(OriginalLegs& original, OriginalLegs& binding,
       const std::string& home, bool local) {
@@ -5221,10 +5225,10 @@ public:
     return managedInput;
   }
   kj::Promise<void> managedSend(kj::WebSocket::Message message) {
-    ++managedWrites;
+    handoffProgress.beganWrite();
     auto writing = kj::defer([this] {
-      if (--managedWrites == 0) parkWriteTimeout = kj::none;
-      notifyHandoffProgress();
+      handoffProgress.finishedWrite();
+      if (!handoffProgress.writePending()) parkWriteTimeout = kj::none;
     });
     KJ_IF_SOME(close, message.tryGet<kj::WebSocket::Close>()) {
       return managedCommands.wrap(closeFrom(false, close.code,
@@ -5247,7 +5251,7 @@ public:
   bool canPark(const coworkerd::DurableLog::ObjectIdentity& object, uint64_t generation, uint64_t position) {
     if (!managed || closing || !belongsTo(object) ||
         !managed->canParkOpen(managedOwner, generation, position)) return false;
-    if (managedWrites == 0) return true;
+    if (!handoffProgress.writePending()) return true;
     if (parkWriteTimeout == kj::none) {
       parkWriteTimeout = timer.afterDelay(5 * kj::SECONDS).then([this] {
         if (closing) return;
@@ -5554,8 +5558,8 @@ private:
       }
       ++(towardWorker ? toWorker : toClient);
       if (towardWorker && hooks.message) hooks.message({toWorker, timer.now()});
-      ++bridgeWrites;
-      auto written = kj::defer([this]() { --bridgeWrites; notifyHandoffProgress(); });
+      handoffProgress.beganWrite();
+      KJ_DEFER(handoffProgress.finishedWrite());
       bool sent = true;
       try {
         if (handoffRead) {
@@ -5605,6 +5609,7 @@ private:
   kj::Promise<void> sideFailed(bool innerSide) {
     if ((innerSide ? innerBroken : outerBroken)) co_return;
     (innerSide ? innerBroken : outerBroken) = true;
+    handoffProgress.fence();
     if (innerSide && role == WebSocketRegistry::Role::EXECUTION && !outerBroken && !outerWriter.hasClosed()) {
       auto code = co_await failureCode(true);
       if (code == "RESULT_UNCERTAIN" && outerClosed && firstCode != 1006) {
@@ -5659,7 +5664,7 @@ private:
   void beginClosing() {
     if (closing) return;
     closing = true;
-    notifyHandoffProgress();
+    handoffProgress.fence();
     grace = timer.afterDelay(CLOSE_GRACE_MS * kj::MILLISECONDS).then([this]() -> kj::Promise<void> {
       if (cause.empty()) cause = "grace";
       auto answer = [this](Writer& writer, kj::WebSocket& socket, bool broken) -> kj::Promise<void> {
@@ -5774,8 +5779,6 @@ private:
   std::optional<PeerSocketHandoffOffer> peerHandoffOffer;
   kj::PromiseFulfillerPair<void> attached = kj::newPromiseAndFulfiller<void>();
   std::string managedDefinition;
-  uint64_t managedWrites = 0;
-  uint32_t bridgeWrites = 0;
   kj::Maybe<kj::Promise<void>> parkWriteTimeout;
   kj::Canceler managedCommands;
   struct Errors final: public kj::TaskSet::ErrorHandler { void taskFailed(kj::Exception&&) override {} } errors;

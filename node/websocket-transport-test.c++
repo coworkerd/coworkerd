@@ -219,6 +219,72 @@ void relayClose(kj::WaitScope& wait) {
   KJ_REQUIRE(transport.state().closeGraceExpired && transport.state().cause == "grace");
 }
 
+void relayHandoffTerminal(kj::WaitScope& wait) {
+  enum class Terminal { CLIENT_CLOSE, PROCESS_END, NODE_DRAIN };
+  for (auto terminal: {Terminal::CLIENT_CLOSE, Terminal::PROCESS_END, Terminal::NODE_DRAIN}) {
+    kj::TimerImpl timer(kj::origin<kj::TimePoint>());
+    auto client = kj::newWebSocketPipe(), worker = kj::newWebSocketPipe();
+    OrdinaryWebSocketTransport transport(timer, *client.ends[1], *worker.ends[0], true, false, {});
+    auto running = transport.run();
+    const WebSocketHandoffWatermark empty{}, delivered{1, 0};
+    KJ_REQUIRE(!running.poll(wait) && transport.handoffWatermark() == empty);
+    client.ends[0]->send("in-flight"_kj).wait(wait);
+    KJ_REQUIRE(!running.poll(wait) && transport.state().toWorker == 1 &&
+        !matchingWebSocketHandoff(transport.handoffWatermark(), delivered),
+        "matching counts must not hand off while a write is in flight");
+
+    kj::Promise<void> clientClose = nullptr;
+    switch (terminal) {
+      case Terminal::CLIENT_CLOSE:
+        clientClose = client.ends[0]->close(1000, "client close").eagerlyEvaluate(nullptr);
+        KJ_REQUIRE(!clientClose.poll(wait), "the close follows the pending write");
+        break;
+      case Terminal::PROCESS_END:
+        transport.innerSettled(true);
+        break;
+      case Terminal::NODE_DRAIN: {
+        transport.goAway("drain");
+        auto closed = client.ends[0]->receive().wait(wait);
+        KJ_REQUIRE(closed.get<kj::WebSocket::Close>().code == 1001);
+        break;
+      }
+    }
+
+    KJ_REQUIRE(worker.ends[1]->receive().wait(wait).get<kj::String>() == "in-flight");
+    KJ_REQUIRE(!running.poll(wait) && !transport.handoffWatermark().has_value(),
+        "settling the last write must not reopen a terminal handoff");
+
+    switch (terminal) {
+      case Terminal::CLIENT_CLOSE: {
+        auto closed = worker.ends[1]->receive().wait(wait);
+        KJ_REQUIRE(closed.get<kj::WebSocket::Close>().code == 1000);
+        clientClose.wait(wait);
+        auto answered = worker.ends[1]->close(1000, "client close");
+        KJ_REQUIRE(client.ends[0]->receive().wait(wait).get<kj::WebSocket::Close>().code == 1000);
+        answered.wait(wait);
+        break;
+      }
+      case Terminal::PROCESS_END: {
+        worker.ends[1]->abort();
+        auto closed = client.ends[0]->receive().wait(wait);
+        KJ_REQUIRE(closed.get<kj::WebSocket::Close>().code == 1011);
+        client.ends[0]->close(1011, "worker ended").wait(wait);
+        break;
+      }
+      case Terminal::NODE_DRAIN: {
+        KJ_REQUIRE(worker.ends[1]->receive().wait(wait).get<kj::WebSocket::Close>().code == 1001);
+        auto answeredClient = client.ends[0]->close(1001, "drain");
+        auto answeredWorker = worker.ends[1]->close(1001, "drain");
+        answeredClient.wait(wait);
+        answeredWorker.wait(wait);
+        break;
+      }
+    }
+    running.wait(wait);
+    KJ_REQUIRE(!transport.handoffWatermark().has_value() && transport.state().toWorker == 1);
+  }
+}
+
 void relayCoalescedObservation(kj::WaitScope& wait) {
   kj::TimerImpl timer(kj::origin<kj::TimePoint>());
   auto client = kj::newWebSocketPipe(), worker = kj::newWebSocketPipe();
@@ -467,6 +533,7 @@ int main(int argc, char** argv) {
   else if (mode == "detach") detach(io.waitScope);
   else if (mode == "relay-duplex") relayDuplex(io.waitScope);
   else if (mode == "relay-close") relayClose(io.waitScope);
+  else if (mode == "relay-handoff-terminal") relayHandoffTerminal(io.waitScope);
   else if (mode == "relay-coalesced-observation") relayCoalescedObservation(io.waitScope);
   else if (mode == "relay-receive-budget") {
     relayReceiveBudget(io);

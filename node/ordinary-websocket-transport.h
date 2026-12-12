@@ -2,6 +2,7 @@
 
 #include "websocket-transport.h"
 #include "websocket-policy-reports.h"
+#include "websocket-handoff-progress.h"
 #include <functional>
 #include <kj/timer.h>
 
@@ -73,9 +74,14 @@ public:
   }
   void innerSettled(bool failed) {
     progress.innerFailed = failed;
+    if (failed) handoffProgress.fence();
     if (innerDoneFulfiller->isWaiting()) innerDoneFulfiller->fulfill();
   }
   const State& state() const { return progress; }
+  std::optional<WebSocketHandoffWatermark> handoffWatermark() const {
+    if (!started) return {};
+    return handoffProgress.atBoundary({progress.toWorker, progress.toClient});
+  }
   uint16_t closeCode() const {
     auto code = progress.direction == "client" && progress.outerClosed ? progress.firstCode : outerWriter.hasClosed() ? outerWriter.sentCode() : 1006;
     return code == 0 ? 1006 : code;
@@ -111,6 +117,8 @@ private:
         co_return;
       }
       ++(towardWorker ? progress.toWorker : progress.toClient);
+      handoffProgress.beganWrite();
+      KJ_DEFER(handoffProgress.finishedWrite());
       if (towardWorker && hooks.message) hooks.message({progress.toWorker, timer.now()});
       bool sent = true;
       try { co_await to.send(destination, kj::mv(message)); }
@@ -123,6 +131,7 @@ private:
   kj::Promise<void> closeFrom(bool towardWorker, uint16_t code, std::string reason) {
     if (progress.direction.empty()) { progress.direction = towardWorker ? "client" : "worker"; progress.firstCode = code; progress.firstReason = reason; }
     (towardWorker ? progress.outerClosed : progress.innerClosed) = true;
+    handoffProgress.fence();
     if (!towardWorker && execution && code == 1013 && reason == OVERLOAD_REASON) {
       auto limit = co_await failureCode(false);
       if (!limit.empty()) { code = 1011; reason = limit; progress.cause = "limit"; progress.failure = limit; }
@@ -139,6 +148,7 @@ private:
   kj::Promise<void> sideFailed(bool innerSide) {
     if ((innerSide ? progress.innerBroken : progress.outerBroken)) co_return;
     (innerSide ? progress.innerBroken : progress.outerBroken) = true;
+    handoffProgress.fence();
     if (innerSide && execution && !progress.outerBroken && !outerWriter.hasClosed()) {
       auto code = co_await failureCode(true);
       if (code == "RESULT_UNCERTAIN" && progress.outerClosed && progress.firstCode != 1006) {
@@ -202,6 +212,7 @@ private:
   void beginClosing() {
     if (progress.closing) return;
     progress.closing = true;
+    handoffProgress.fence();
     grace = timer.afterDelay(CLOSE_GRACE_MS * kj::MILLISECONDS).then([this]() -> kj::Promise<void> {
       if (progress.cause.empty()) progress.cause = "grace";
       auto answer = [this](Writer& writer, kj::WebSocket& socket, bool broken) -> kj::Promise<void> {
@@ -224,6 +235,7 @@ private:
   const bool execution, forwarded;
   Hooks hooks;
   State progress;
+  WebSocketHandoffProgress handoffProgress;
   Writer outerWriter;
   Writer innerWriter;
   static kj::ForkedPromise<void> fulfilledBy(kj::Own<kj::PromiseFulfiller<void>>& fulfiller) {
