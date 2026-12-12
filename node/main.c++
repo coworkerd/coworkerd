@@ -5013,8 +5013,10 @@ public:
     // Only held during the irreversible RPC. Sends arriving while the owner
     // changes must wait for the decision before selecting a writer.
     struct Switch {
+      explicit Switch(kj::PromiseFulfillerPair<void> gate)
+          : resume(kj::mv(gate.fulfiller)), ready(gate.promise.fork()) {}
       kj::Own<kj::PromiseFulfiller<void>> resume;
-      kj::ForkedPromise<void> ready = fulfilledBy(resume);
+      kj::ForkedPromise<void> ready;
       ~Switch() noexcept(false) { resume->fulfill(); }
     };
     std::optional<Switch> switching;
@@ -5227,7 +5229,7 @@ public:
     if (!canAcceptLocalHandoff() || alsoIngress || managedInput->switching) return {};
     const auto at = managed->handoffPosition(managedOwner, durableGeneration);
     if (!at || !coworkerd::matchingWebSocketHandoff(position, handoffProgress.atBoundary({*at, toClient}))) return {};
-    managedInput->switching.emplace();
+    managedInput->switching.emplace(kj::newPromiseAndFulfiller<void>());
     return managedInput;
   }
   void commitIngress(WebSocketRegistry::Relay& previous, double handshakeMs,
