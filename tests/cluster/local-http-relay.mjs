@@ -215,7 +215,7 @@ async function withLocalHttpRelay(cluster, run) {
 
 export async function localHttpRelay(cluster, { acceptingNative = false } = {}) {
   await withLocalHttpRelay(cluster, async ({ node, tenant, url, probe, control }) => {
-    acceptingNative ||= Number(cluster.nodeEnvironment?.(node)?.COWORKERD_FORWARDING_LOOPS_FOR_TEST ?? 0) > 0;
+    acceptingNative ||= (await cluster.forwardingLoopCount(node)) > 0;
     const initialPaths = (await cluster.state(node)).httpForwarder;
     assert.ok(initialPaths, 'node state exposes HTTP forwarder paths');
     const deadline = AbortSignal.any([cluster.signal, AbortSignal.timeout(25000)]);
