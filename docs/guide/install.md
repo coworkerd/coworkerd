@@ -685,16 +685,57 @@ Some settings have no field in the file and are set only this way: `COWORKERD_LE
 the limits on a package's assets, `COWORKERD_ASSET_MAX_COUNT` (`20000`), `COWORKERD_ASSET_MAX_FILE_BYTES` (25 MiB) and `COWORKERD_ASSET_MAX_TOTAL_BYTES` (100 MiB); and the log buffers `COWORKERD_LOG_BUFFER_BYTES` and `COWORKERD_WORKERD_LOG_BUFFER_BYTES` (4 MiB each).
 Names ending in `_FOR_TEST` are for tests only.
 
-On Linux, a node reserves each ingress and peer TCP port in its network namespace until it exits.
-Two nodes in the same network namespace must use different ports, even when their bind addresses differ.
-This applies to IPv4 and IPv6, including wildcard addresses.
-
 **The image's entry point script** writes a configuration file from environment variables (to `config.json` in the stack directory `COWORKERD_STACK_DIR`, by default `/var/lib/coworkerd`) and then starts: `COWORKERD_NODE_ID` and
 `COWORKERD_STORAGE_ENDPOINT` (these two are required), `COWORKERD_STORAGE_BUCKET`, `COWORKERD_STORAGE_REGION`,
 `COWORKERD_STORAGE_CREDENTIALS_FILE` (by default `server.json`, the node's own identity, in the secrets directory), `COWORKERD_SECRETS_KEY_FILE` (by default `secrets-key.json` there; the node does not start without it),
 `COWORKERD_PEER_KEY_FILE` (by default `cluster-key.json` there, used when present), `COWORKERD_PEER_ADDRESS`, `COWORKERD_LISTEN_ADDRESS`, `COWORKERD_PEER_LISTEN_ADDRESS`,
 `COWORKERD_PROCESS_COUNT`, `COWORKERD_STACK_DIR`, and `COWORKERD_CONTROL_ADDRESS` (the control plane's address, written into `egress.clusterAddresses`, default `apiserver:8940`);
 with `COWORKERD_CONFIG=<file>` set, that file is used directly. Both ways give the same configuration. The secrets directory is `COWORKERD_SECRETS_DIR` (default `/var/lib/coworkerd-secrets`); either way the management token, `COWORKERD_MANAGEMENT_TOKEN` or else the secrets directory's `management-token`, reaches the node through its environment, so it takes precedence over a file's `management.token`.
+
+### Forwarding loops
+
+In 0.6.4, a node runs one forwarding loop per available logical CPU by default, up to 16 loops.
+Each loop has its own thread. On Linux the node counts the CPUs in its affinity mask at
+startup and applies the tightest visible cgroup v2 `cpu.max` quota on its cgroup or any parent
+cgroup. It rounds a fractional CPU up and always runs at least one loop. With eight CPUs in the mask
+and a quota of `150000 100000` it starts two loops. With 32 CPUs and no quota it starts 16.
+On macOS the node uses the logical CPU count reported by the system, with the same limit of 16.
+The loops share those CPUs with the Worker processes.
+Changing `processPool.count` changes the number of ordinary Worker processes independently.
+
+Leave `COWORKERD_FORWARDING_LOOPS_FOR_TEST` unset to use the default. If an old test setup sets it to
+`0`, remove that setting before upgrading. Once the old ingress path is removed, a count of zero
+prevents startup. The error message names the setting.
+
+On Linux, a node reserves each ingress and peer TCP port in its network namespace until it exits.
+Two nodes in the same network namespace must use different ports, even when their bind addresses differ.
+This applies to IPv4 and IPv6, including wildcard addresses.
+
+Linux distributes new TCP connections among the forwarding loops with `SO_REUSEPORT`. The same loop
+handles every request on a keep-alive connection. If many long-lived connections gather on one loop,
+the node leaves them there and continues to let the kernel distribute new connections. The loop yields
+after each ingress accept so established connections can make progress. A proxy that sends all traffic
+over one persistent connection uses only one ingress loop.
+
+The accepting loop serves static assets for public HTTP, Service Bindings and `ASSETS`.
+Public asset responses count as in-flight ingress up to the ingress drain deadline.
+
+To inspect forwarding on a particular node, read `GET /__coworkerd/state` with the management token
+([section 8](#8-management-endpoints-and-the-token)). On Linux, set `pid` to the value of `server.pid`
+and run this in the node's PID namespace to count the running forwarding threads.
+
+```sh
+grep -hE '^cow-ingress-[0-9]+$' /proc/"$pid"/task/*/comm | wc -l
+```
+
+| Field | What to look for |
+| --- | --- |
+| `executions[].openAttempts[].nodeOwner` | When present, the node thread that opened the session to the Worker process. `1` is `cow-ingress-0`, `2` is `cow-ingress-1`, and so on. `0` is the control loop. The separate `owner` identifies the execution owner inside the process. |
+| `peerInbound` | `pendingHandshakes` counts against `maxPendingHandshakes`. Pending handshakes and `activeSessions` together count against `maxTotalSessions` across all loops. A rising `refused` means a new handshake hit one of these limits. |
+| `peerInbound.nativeGrants`, `peerInbound.legacyFallbacks` | The first counts incoming calls granted to a forwarding loop. The second counts preparations returned to the control loop for relay or execution. Both record decisions before a call completes. |
+| `processes.invocationDescriptors` | `peerInbound` and `peerOutbound` count descriptors by direction. `peerFromReserve` is the part covered by `peerSessionReserve`. The rest reduces the common budget shown as `remaining`. |
+| `peerConnections` | These counters cover the control loop's outgoing sessions by peer node ID. A forwarding loop can open its own session without increasing `successfulConnections` here. |
+| `durableLog.peerSessions` | The durable log dials its own sessions. For a peer node ID, check `connected`, `connecting`, `connectAttempts`, `successfulConnections`, `disconnects` and `tailFailures` when investigating replication or recovery. |
 
 ### Waiting-call admission
 
@@ -951,6 +992,7 @@ these ports either (section 11).
 | `GET /__coworkerd/state` | State: `nodeId`, members (`membership`), the object store (`storage`: its create-if-absent measurement, the clock check and `appliedTenantsRevision`, the tenant index revision it serves), tenants (`tenants`), per-tenant usage (`usage`), processes (including the quarantine shards, per-tenant suspects and durable admission counts), deployment, version (`version`), effective configuration (`configuration`), the Durable Object shards it holds, its takeovers, releases and refusals and its owner cache (`durableShards`), the objects' log -- the confirmation latency, what is not confirmed and not sealed, the segments and uploads, the peers, the rebuilds, this machine's files, the alarms it has to fire, the namespaces it holds objects of and what each tenant's objects hold (`durableLog`) --, counters; on both the ingress and the peer port | Needed |
 | `state.host` | First-touch diagnostics: whether enabled/available, completed and skipped rounds, total MiB, counts of chunks at least 20/100 ms, the maximum chunk's wall and system CPU, last stall time, last result/error and balloon features | Needed |
 | `state.memory.daemon` | Daemon RSS/PSS/anonymous/swap and `anonHugeBytes` (Linux smaps; macOS RSS), glibc allocator in-use/free/mmap bytes, and retained container entries/payload bytes (including the log drainer's tenant buffers); unavailable measurements are `null` | Needed |
+| `state.peerConnections`, `state.forwardingPeerConnections` | Outbound peer sessions per peer: the control loop's session state and counters (`peerConnections`), and the forwarding loops' per-peer totals (`forwardingPeerConnections`: counts of `connected` and `connecting` loops, `connectAttempts`, `successfulConnections` and `disconnects`, published by each loop without blocking it) | Needed |
 | `GET /__coworkerd/logs?worker=<tenant>/<worker>` | A Worker's recent log lines on this node, what `/v1`'s logs gather (on both the ingress and the peer port) | Needed |
 | `GET /__coworkerd/deployment`, `/placement?workers=`, `/process-placement?workers=` | The deployment view, placement | Needed |
 | `POST /__coworkerd/drain`, `GET /__coworkerd/drain` | Start exiting (like SIGTERM), see the drain's progress | Needed |
@@ -966,6 +1008,13 @@ A development node whose configuration says `management.allowWithoutToken: true`
 Changing the token: edit `.env` (or the environment file), then start the nodes and the control plane again one by one with the new value -- each daemon reads the token from its environment only when it starts; the internal tool uses the new token. While a node's token differs from the control plane's, the control plane's trial loads, state and log reads to that node are refused with 401 -- a trial load then moves on to another node, and a deployment fails, with `503 TRIAL_UNAVAILABLE` naming `HTTP 401: the node requires the management token`, only when no node takes it --, so do not leave them apart for long. Changing the admin credential likewise: edit it and restart the control plane; tenant credentials are replaced through `cowctl credential` (issue a new one, revoke the old one), without restarts.
 
 ## 9. Upgrades and draining
+
+**From 0.6.3 to 0.6.4, upgrade the cluster as a whole.** Drain and stop all old nodes before starting
+any 0.6.4 node. The durable log now uses its own peer sessions. A node that logs
+`inter-node-generation-mismatch` at startup waits for incompatible members to leave or their heartbeats
+to expire. Leave the membership records in the bucket. On a running node, check
+`membership.interNodeGeneration` and `membership.generationMismatches` in the state endpoint.
+See [inter-node compatibility](../cluster-state.md#3-membership).
 
 **From 0.6.2 to 0.6.3.** 0.6.3 reads and writes the same bucket format markers as 0.6.2. Remove the retired
 `memoryWatermarkEnabled`, `placement.loadBandForTest` and `COWORKERD_MEMORY_WATERMARK_ENABLED` settings

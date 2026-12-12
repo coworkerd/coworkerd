@@ -12,29 +12,34 @@
 namespace coworkerd {
 
 // Capture both publications in one control-loop turn. The view owns only the
-// data for selection. Live tenant availability and dispatch stay with their owners.
+// routing and tenant data for the accepting loop. Live execution authority
+// stays with the control owner.
 class IngressRoutingView {
 public:
   IngressRoutingView(const DeploymentState& deployment, const TenantView* tenants)
-      : IngressRoutingView(deployment.routingView(), tenants ? tenants->hostOwners() : nullptr) {}
+      : IngressRoutingView(deployment.routingView(), tenants ? tenants->ingressView() : TenantView::IngressView{}) {}
   IngressRoutingView(std::shared_ptr<const DeploymentState::RoutingView> routes,
-      std::shared_ptr<const TenantView::HostOwners> owners)
-      : routes(std::move(routes)), owners(std::move(owners)) {}
+      TenantView::IngressView tenants)
+      : routes(std::move(routes)), tenants(std::move(tenants)) {}
   friend bool operator==(const IngressRoutingView&, const IngressRoutingView&) = default;
 
   DeploymentState::Selection select(const std::string& rawHost, const std::string& path) const {
     const auto host = requestHost(rawHost);
     const std::string* owner = nullptr;
-    if (owners) {
-      auto found = owners->find(host);
-      if (found != owners->end()) owner = &found->second;
+    if (tenants.owners) {
+      auto found = tenants.owners->find(host);
+      if (found != tenants.owners->end()) owner = &found->second;
     }
     return routes->select(host, path, owner);
   }
 
+  bool mayServeAssets(const std::string& workerId) const {
+    return !tenants.available || tenants.available->contains(tenantOf(workerId));
+  }
+
 private:
   std::shared_ptr<const DeploymentState::RoutingView> routes;
-  std::shared_ptr<const TenantView::HostOwners> owners;
+  TenantView::IngressView tenants;
 };
 
 // One control-loop writer publishes a complete view. Each reader belongs to

@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- With forwarding loops enabled, the accepting loop serves static assets for public
+  ingress, Service Bindings and `ASSETS`. A node-wide package owner loads verified
+  indexes and bytes. A drain counts local asset responses and cuts them at its
+  ingress deadline. [#461](https://github.com/coworkerd/coworkerd/issues/461)
+
+- `GET /__coworkerd/state` now includes `forwardingPeerConnections` next to `peerConnections`,
+  reporting the forwarding loops' outbound peer sessions summed per peer (`connected`, `connecting`,
+  `connectAttempts`, `successfulConnections`, `disconnects`). Each loop publishes its pool snapshot
+  on state changes so reads do not block any forwarding loop; `peerConnections` continues to count
+   only the control loop's own sessions. [#480](https://github.com/coworkerd/coworkerd/issues/480)
+
 - `cowctl deploy` no longer copies the adapter's dependencies when staging a
   Wrangler build on filesystems without file clones (such as Linux ext4); it
   hard-links them instead and falls back to copying where hard links are
@@ -30,10 +41,12 @@
   lines and at the state endpoint. With `COWORKERD_EVENT_LOOP_TRACE` the log writes a second file, `<path>.durable-log`.
   Part of [#436](https://github.com/coworkerd/coworkerd/issues/436).
 
-- Opt-in forwarding loops now own eligible ordinary HTTP execution connections and
-  upload/response streams. Admission and placement decisions remain on CONTROL;
-  WebSocket upgrades and other compatibility paths keep their existing owner.
-  The default loop setting is unchanged. Part of [#95](https://github.com/coworkerd/coworkerd/issues/95).
+- Forwarding loops now own eligible ordinary HTTP execution connections and
+  upload and response streams. Admission and placement decisions remain on
+  CONTROL, as do WebSocket upgrades and other compatibility paths. The node
+  starts one forwarding loop per available logical CPU, up to 16, accounting for
+  Linux cgroup v2 quotas. Set `COWORKERD_FORWARDING_LOOPS_FOR_TEST=0` to use
+  CONTROL ingress. Part of [#439](https://github.com/coworkerd/coworkerd/issues/439).
 
 - Remote Service Binding HTTP and JS RPC, Durable Object and D1 calls use forwarding
   loop sessions for transport. CONTROL still owns placement, admission and completion.
@@ -42,6 +55,10 @@
   revoke the capability without incrementing the sending node's
   `jsRpc.failures.LEASE_EXPIRED` counter.
   [#462](https://github.com/coworkerd/coworkerd/issues/462)
+
+- A call that needs a new native session to a busy Durable Object home can wait
+  for registration up to its own invocation deadline.
+  [#489](https://github.com/coworkerd/coworkerd/issues/489)
 
 - Administrators can attach an outbound Worker and per-call parameters to a tenant. Ordinary and
   Durable Object global fetches use that policy, with closed failures, customer resource accounting
