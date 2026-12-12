@@ -1485,7 +1485,9 @@ interface PeerControl {
 interface ManagedSocketInput {
   select @0 (text :Bool, revision :UInt64, matched :Bool)
       -> (action :Action, position :UInt64, revision :UInt64, configured :Bool, value :Data);
-  answered @1 (position :UInt64) -> (accepted :Bool);
+  # A canceled write releases the pending position without advancing the
+  # last successful response time. The terminal event must still be admitted.
+  answered @1 (position :UInt64, canceled :Bool) -> (accepted :Bool);
   enum Action {
     refuse @0;
     refresh @1;

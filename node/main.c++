@@ -5094,8 +5094,15 @@ public:
           return state && state->relay ? &*state->relay->managed : nullptr;
         },
         [] { return wallTimeMsForTest(); },
-        [input]() {
-          if (auto state = input.lock(); state && state->relay) state->relay->notifyHandoffProgress();
+        [input](bool written) {
+          if (auto state = input.lock(); state && state->relay) {
+            // Publish the count before waking anyone waiting for matching
+            // handoff positions. A failed write cannot complete a handoff.
+            auto& relay = *state->relay;
+            if (written) ++relay.toClient;
+            else relay.handoffProgress.fence();
+            relay.notifyHandoffProgress();
+          }
         });
   }
 
@@ -5495,7 +5502,8 @@ private:
   }
 
   kj::Promise<void> pumpManaged() {
-    using Action = ManagedSocket::Frame::Action;
+    using Action = coworkerd::ManagedSocketInput::Action;
+    coworkerd::ManagedSocketInput input(inputPolicy());
     co_await timer.timeoutAfter(10 * kj::SECONDS, kj::mv(attached.promise));
     while (!closing || (innerClosed && !outerClosed)) {
       const bool onOriginalLeg = !managedInput->reader.committed();
@@ -5520,26 +5528,12 @@ private:
       }
       if (onOriginalLeg && managedInput->reader.committed()) continue;
       if (closing && !message.is<kj::WebSocket::Close>()) continue;
-      std::optional<std::string_view> text;
-      KJ_IF_SOME(value, message.tryGet<kj::String>()) text.emplace(value.begin(), value.size());
-      const auto action = managed->receive(managedOwner, text);
+      auto action = co_await input.process(kj::mv(message), outerWriter, *outer, *registry.frameBudget(),
+          disconnected, transportError, refusal, &managedInput->reader);
       if (action.action == Action::REFUSE) co_return;
-      if (action.action == Action::ANSWER) {
-        message = kj::String();
-        try {
-          co_await outerWriter.send(*outer, kj::str(kj::arrayPtr(action.answer.data(), action.answer.size())));
-        } catch (const kj::Exception&) {
-          if (!managedInput->reader.aborted()) throw;
-        }
-        managed->answered(managedOwner, action.position, wallTimeMsForTest());
-        notifyHandoffProgress();
-        if (managedInput->reader.aborted()) continue;
-        ++toClient;
-        continue;
-      }
-      KJ_REQUIRE(action.action != Action::BACKPRESSURE, "socket already has a frame in progress");
-      auto prepared = coworkerd::prepareSocketUpload(*registry.frameBudget(), kj::mv(message),
-          disconnected, transportError, refusal);
+      // An aborted reader still owes the home its terminal disconnect.
+      if (action.action == Action::ANSWER) continue;
+      auto& prepared = *action.delivery;
       if (auto& rejected = prepared.refusal) {
         syntheticClose = SyntheticClose::DELIVERING;
         nodeClose(rejected->code, rejected->reason, rejected->cause);

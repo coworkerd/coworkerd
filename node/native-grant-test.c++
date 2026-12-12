@@ -825,9 +825,16 @@ void socketInput() {
   ParkedWebSocket::Home home{"upgrade", 4};
   ParkedWebSocket socket(authority, home);
   auto* live = &socket;
-  unsigned progressed = 0;
-  capnp::TwoPartyServer control(kj::heap<ManagedSocketInputPolicy>(authority, [&] { return live; },
-      [] { return uint64_t{17}; }, [&] { ++progressed; }));
+  unsigned progressed = 0, sentReplies = 0;
+  uint64_t now = 17;
+  auto makePolicy = [&] {
+    return kj::heap<ManagedSocketInputPolicy>(authority, [&] { return live; },
+        [&] { return now; }, [&](bool written) {
+          ++progressed;
+          if (written) ++sentReplies;
+        });
+  };
+  capnp::TwoPartyServer control(makePolicy());
   auto pipe = io.provider->newTwoWayPipe();
   control.accept(kj::mv(pipe.ends[0]));
   capnp::TwoPartyClient connection(*pipe.ends[1]);
@@ -890,10 +897,42 @@ void socketInput() {
   KJ_REQUIRE(socket.beginDelivery(authority, 5) && socket.complete(authority, 5));
   KJ_REQUIRE(socket.configure(authority, home, std::pair{std::string(), std::string()}));
   kj::WebSocket::Message empty = kj::str("");
+  now = 23;
+  {
+    auto closing = kj::newWebSocketPipe();
+    WebSocketWriter closed;
+    auto sent = closed.close(*closing.ends[0], 1000, "done").eagerlyEvaluate(nullptr);
+    auto canceled = input.process(kj::str(""), closed, *closing.ends[0], budget).wait(io.waitScope);
+    KJ_REQUIRE(canceled.position == 6 && progressed == 3 && sentReplies == 2);
+    KJ_REQUIRE(socket.autoResponseTime() == 17 && socket.handoffPosition(authority, 4) == 6,
+        "a canceled answer must release its position without recording a successful write");
+    KJ_REQUIRE(closing.ends[1]->receive().wait(io.waitScope).is<kj::WebSocket::Close>());
+    sent.wait(io.waitScope);
+  }
+  {
+    ManagedSocketInput local(makePolicy());
+    ManagedWebSocketReader reader;
+    auto link = kj::newWebSocketPipe();
+    WebSocketWriter replyWriter;
+    auto pending = local.process(kj::str(""), replyWriter, *link.ends[0], budget,
+        false, false, std::nullopt, &reader).eagerlyEvaluate(nullptr);
+    KJ_REQUIRE(!pending.poll(io.waitScope) && !socket.handoffPosition(authority, 4));
+    reader.stop();
+    link.ends[1]->abort();
+    auto canceled = pending.wait(io.waitScope);
+    KJ_REQUIRE(canceled.position == 7 && progressed == 4 && sentReplies == 2 &&
+        socket.autoResponseTime() == 17 && !input.answered(7).wait(io.waitScope));
+    auto terminal = local.process(kj::WebSocket::Close{1006, kj::str("lost")}, replyWriter,
+        *link.ends[0], budget, true, false, std::nullopt, &reader).wait(io.waitScope);
+    KJ_REQUIRE(terminal.action == Action::FORWARD && terminal.position == 8 &&
+        terminal.delivery->upload->metadata().closeCode == 1006 && !terminal.delivery->upload->metadata().wasClean,
+        "a detached writer must still admit the terminal disconnect");
+    KJ_REQUIRE(socket.beginDelivery(authority, 8) && socket.complete(authority, 8));
+  }
   auto blank = input.select(empty).wait(io.waitScope);
-  KJ_REQUIRE(blank.action == Action::ANSWER && blank.position == 6 && blank.answer.empty());
+  KJ_REQUIRE(blank.action == Action::ANSWER && blank.position == 9 && blank.answer.empty());
   socket.fence(authority);
-  KJ_REQUIRE(!input.answered(6).wait(io.waitScope) && progressed == 2);
+  KJ_REQUIRE(!input.answered(9).wait(io.waitScope) && progressed == 4);
   KJ_REQUIRE(input.select(text).wait(io.waitScope).action == Action::REFUSE);
   live = nullptr;
   KJ_REQUIRE(input.select(text).wait(io.waitScope).action == Action::REFUSE);
@@ -1021,7 +1060,7 @@ void forwardNativeHttp(bool socketEvent, bool cancelUpload = false) {
     auto client = kj::newWebSocketPipe();
     WebSocketWriter writer;
     ManagedSocketInput input(kj::heap<ManagedSocketInputPolicy>(ParkedWebSocket::Owner{2, 3},
-        [&] { return &owner.socket; }, [] { return uint64_t{17}; }, [] {}));
+        [&] { return &owner.socket; }, [] { return uint64_t{17}; }, [](bool) {}));
     auto deliver = [&](uint64_t position) -> kj::Promise<DurableSocketResult> {
       auto data = kj::heapArray<kj::byte>(4);
       memcpy(data.begin(), "a\0bc", 4);

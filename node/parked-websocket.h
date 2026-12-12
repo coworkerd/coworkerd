@@ -203,9 +203,9 @@ public:
     return {home ? Action::FORWARD : Action::WAKE, position, {}};
   }
 
-  bool answered(Owner expected, uint64_t position, uint64_t unixMs) {
+  bool answered(Owner expected, uint64_t position, std::optional<uint64_t> unixMs) {
     if (expected != owner || pendingAnswer != position || closed) return false;
-    snapshot.autoResponseTime = unixMs;
+    if (unixMs) snapshot.autoResponseTime = unixMs;
     pendingAnswer.reset();
     return true;
   }
