@@ -287,6 +287,8 @@ add_test(NAME node-durable-sql-grant COMMAND coworkerd-native-grant-test durable
 set_tests_properties(node-durable-sql-grant PROPERTIES TIMEOUT 30)
 add_test(NAME node-durable-grant-owner COMMAND coworkerd-native-grant-test durable)
 set_tests_properties(node-durable-grant-owner PROPERTIES TIMEOUT 30)
+add_test(NAME node-durable-registration-deadline COMMAND coworkerd-native-grant-test durable-registration-deadline)
+set_tests_properties(node-durable-registration-deadline PROPERTIES TIMEOUT 30)
 add_test(NAME node-binding-open-drain COMMAND coworkerd-native-grant-test binding-drain)
 add_test(NAME node-binding-forward-memory-refusal COMMAND coworkerd-native-grant-test binding-memory)
 set_tests_properties(node-binding-open-drain PROPERTIES TIMEOUT 30)
