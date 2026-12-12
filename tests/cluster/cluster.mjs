@@ -304,7 +304,6 @@ export class Cluster {
         restart: 'no',
         environment: {
           ...(extraService && { COWORKERD_NODE_ID: node }),
-          COWORKERD_FORWARDING_HEADER_FOR_TEST: '1',
           ...nodeEnvironment, ...(!this.useComposeNodeConfig && { COWORKERD_CONFIG: target }),
         },
         volumes: [

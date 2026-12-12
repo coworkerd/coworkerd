@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- The `ingress` count in node state and drain records now includes requests waiting for
+  the control loop. Forwarding loops log the cleaned text of errors on one line.
+  Management requests receive HTTP 503 when the node's shared 1 MiB allowance for
+  their request headers is exhausted. [#439](https://github.com/coworkerd/coworkerd/issues/439)
+
 - Finished ordinary HTTP operations release their execution-report records even while
   background work retains the request lease. Process-exit handling consumes pending
   execution reports after confirming the exit.
