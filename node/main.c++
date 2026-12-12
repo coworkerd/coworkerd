@@ -11946,8 +11946,7 @@ public:
     kj::HttpHeaders headers(headerTable);
     for (const auto& [name, value]: selected->http->headers) headers.addPtrPtr(name.c_str(), value.c_str());
     if (headers.isWebSocket() && (!selected->socketReports || !selection.version->bindings.empty() ||
-        selection.version->hasDurableObjects() ||
-        (server.placementConfig().ingressPlacement && !server.placementConfig().hasPlacement(selection.version->workerId)))) {
+        selection.version->hasDurableObjects())) {
       co_return std::nullopt;
     }
     auto life = std::make_shared<PreparedIngressLifetime>(server);
@@ -12152,7 +12151,7 @@ private:
       auto tracked = kj::heap<TrackingHttpResponse>(response);
       auto exchange = owner.forwarder.forward({std::move(dispatcher), kj::READY_NOW}, method,
           kj::str("http://", host.c_str(), url), headers.clone(), body, *tracked, life->lease,
-          life->timing, target, {}).exclusiveJoin(owner.server.ingressCutoff());
+          life->timing, target, std::move(life->socket)).exclusiveJoin(owner.server.ingressCutoff());
       return exchange.catch_([this, ptr = tracked.get()](kj::Exception&& error) {
         return owner.requestFailure(*ptr, kj::mv(error));
       }).attach(kj::mv(tracked), kj::defer([life = life] { life->end(); }));
@@ -12216,14 +12215,17 @@ private:
     if (server.placementConfig().ingressPlacement && !server.placementConfig().hasPlacement(selection.version->workerId)) {
       KJ_REQUIRE(opener != nullptr);
       auto allocation = server.allocateRoot(selection.pins, deadline);
+      allocation.webSocketUpgrade = upgrade;
       allocation.requestLease = life->lease; allocation.timing = life->timing;
+      if (life->socket) life->socket->treeId = allocation.treeId;
       pathMark(life->timing, "allocate-root");
       bool proxy = false, nativeOpened = false, peerOpened = false;
       auto open = [&](ServerCore::RootPreparation preparation, std::shared_ptr<AdmissionSlot> slot)
           -> kj::Promise<OpenEvent> {
         auto grant = server.releaseIngressExecution(preparation);
         if (!grant) co_return server.startExecutionPreparation(kj::mv(preparation));
-        auto policy = kj::heap<LocalIngressExecutionPolicy>(server, headerTable, slot, life, selection.version->key());
+        auto policy = kj::heap<LocalIngressExecutionPolicy>(server, headerTable, slot, life, selection.version->key(),
+            selected->socketReports);
         life->nativeLeaseReports = true;
         kj::Maybe<kj::Exception> failure;
         try { co_await opener->open({std::move(*grant), kj::mv(policy)}); }
@@ -12240,7 +12242,9 @@ private:
         co_return OpenEvent{nullptr, kj::READY_NOW};
       };
       std::function<kj::Promise<InvocationAttempt>(std::string, RemoteInvocationData)> remoteOpen;
-      if (opener->supportsPeerAttempts()) {
+      // A peer upgrade still owns its legacy peer relay. Retain the existing
+      // peer open path until both upgraded legs can be transferred together.
+      if (!upgrade && opener->supportsPeerAttempts()) {
         remoteOpen = [&](std::string targetServerId, RemoteInvocationData invocation)
             -> kj::Promise<InvocationAttempt> {
           const auto& config = server.placementConfig();
@@ -12337,11 +12341,17 @@ private:
           KJ_UNREACHABLE;
         };
       }
-      auto dispatcher = co_await peerForwarder.place(selection.version, allocation, &proxy, nullptr, open, remoteOpen);
+      std::string placedOn;
+      auto dispatcher = co_await peerForwarder.place(selection.version, allocation, &proxy,
+          upgrade ? &placedOn : nullptr, open, remoteOpen);
       if (nativeOpened || peerOpened) {
         KJ_REQUIRE(!nativeOpened || !proxy);
         server.recordHttpForward(true);
         co_return coworkerd::PreparedIngressResult(coworkerd::PreparedIngressOpened{});
+      }
+      if (life->socket) {
+        life->socket->forwarded = proxy;
+        life->socket->executingNodeId = std::move(placedOn);
       }
       co_return coworkerd::PreparedIngressResult(coworkerd::PreparedIngressHttp{
           kj::heap<PreparedPlacedHttp>(*this, std::move(dispatcher), life, selected->host,

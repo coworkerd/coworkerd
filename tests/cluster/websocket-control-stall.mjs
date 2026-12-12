@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import { get } from 'node:http';
 import { setTimeout as delay } from 'node:timers/promises';
-import { eventually } from './cluster.mjs';
+import { eventually, request } from './cluster.mjs';
 
 export async function websocketControlStall(cluster, expectProgress) {
   const [node] = cluster.nodes;
@@ -128,5 +128,54 @@ export async function websocketControlStall(cluster, expectProgress) {
     await run('touch', releaseFile).catch(() => {});
     if (socket.readyState === WebSocket.OPEN) socket.close();
     if (pause) await pause.catch(() => {});
+  }
+}
+
+export async function websocketPlacedPeerFallback(cluster) {
+  const [ingress, home] = cluster.nodes;
+  const tenant = await cluster.tenant('websocket-placed-fallback');
+  const rank = (worker, node) => createHash('sha256').update(`${tenant.name}/${worker}\0${node}`).digest().readBigUInt64BE();
+  let worker;
+  for (let i = 0; ; ++i) {
+    worker = `echo-${i}`;
+    if (cluster.nodes.every(node => node === home || rank(worker, home) > rank(worker, node))) break;
+  }
+  await cluster.deploy(tenant, worker, `export default { fetch(request) {
+    if (request.headers.get('upgrade') !== 'websocket') return new Response(request.cf.nodeId);
+    const [client, server] = Object.values(new WebSocketPair());
+    server.accept();
+    server.addEventListener('message', event => server.send(request.cf.nodeId + ':' + event.data));
+    return new Response(null, {status: 101, webSocket: client});
+  } };`, { wrangler: { compatibility_flags: ['web_socket_auto_reply_to_close'] } });
+  const path = `/${tenant.name}/${worker}`;
+  await eventually('ordinary placement finds the peer home', async () => {
+    assert.deepEqual(await request(cluster.urls[ingress], path), {status: 200, text: home});
+  });
+
+  const url = new URL(path, cluster.urls[ingress]);
+  url.protocol = 'ws:';
+  const socket = new WebSocket(url);
+  const signal = AbortSignal.any([cluster.signal, AbortSignal.timeout(25_000)]);
+  const check = count => eventually(`forwarded WebSocket places reach ${count}`, async () => {
+    const [front, back] = await Promise.all([cluster.state(ingress), cluster.state(home)]);
+    assert.equal(front.placement.proxyingIngress, count);
+    assert.equal(front.webSockets.inUse, count);
+    assert.equal(front.webSockets.ingress.open, count);
+    assert.equal(front.webSockets.execution.open, 0);
+    assert.equal(back.webSockets.execution.open, count);
+    assert.equal(back.webSockets.inUse, 0);
+  });
+  try {
+    await once(socket, 'open', {signal});
+    await check(1);
+    const message = once(socket, 'message', {signal});
+    socket.send('placed');
+    assert.equal((await message)[0].data, `${home}:placed`);
+    const close = once(socket, 'close', {signal});
+    socket.close(1000, 'done');
+    assert.equal((await close)[0].code, 1000);
+    await check(0);
+  } finally {
+    if (socket.readyState === WebSocket.OPEN) socket.close();
   }
 }

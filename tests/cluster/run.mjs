@@ -49,7 +49,7 @@ import { startedLimitOutcome } from './started-limit-outcome.mjs';
 import { acceptingNativeHttp } from './accepting-native-http.mjs';
 import { acceptingNativeExit } from './accepting-native-exit.mjs';
 import { acceptingControlStall } from './accepting-control-stall.mjs';
-import { websocketControlStall } from './websocket-control-stall.mjs';
+import { websocketControlStall, websocketPlacedPeerFallback } from './websocket-control-stall.mjs';
 import { configureLocalHttpRelay, forwardingLoopHttpDrain, localHttpRelay } from './local-http-relay.mjs';
 import { forwardedChildWaitUntil, forwardingLoopWebSocket } from './forwarding-loop.mjs';
 import { syscallRegression } from './syscall-cases.mjs';
@@ -275,12 +275,22 @@ function defaultSuites() {
       nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: '0',
         COWORKERD_TEST_CONTROL_GATE: '/tmp/control-gate' }),
     } },
-    { selected: [['websocket-accepting-control-stall', cluster => websocketControlStall(cluster, true)]], options: {
-      singleNode: true, platformFixture: () => [],
-      configureNode: () => ({ ingressPlacement: false, loadCheck: false, quarantineProcesses: 0,
-        processPool: { count: 1 }, durableObjects: { processes: 0 } }),
-      nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: '2',
-        COWORKERD_TEST_CONTROL_GATE: '/tmp/control-gate' }),
+    ...[false, true].map(ingressPlacement => ({
+      selected: [[ingressPlacement ? 'websocket-accepting-placed-control-stall' : 'websocket-accepting-control-stall',
+        cluster => websocketControlStall(cluster, true)]],
+      options: {
+        singleNode: true, platformFixture: () => [],
+        configureNode: () => ({ ingressPlacement, loadCheck: false, quarantineProcesses: 0,
+          processPool: { count: 1 }, durableObjects: { processes: 0 } }),
+        nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: '2',
+          COWORKERD_TEST_CONTROL_GATE: '/tmp/control-gate' }),
+      },
+    })),
+    { selected: [['websocket-placed-peer-fallback', websocketPlacedPeerFallback]], options: {
+      delayRecoveryPeers: true, platformFixture: () => [],
+      configureNode: node => ({ processPool: { count: 1 }, durableObjects: { processes: 0, peers: 0 },
+        ...(node === 'node-1' && { ingressPlacement: true, placement: { homeProbability: 1 } }) }),
+      nodeEnvironment: node => node === 'node-1' ? { COWORKERD_FORWARDING_LOOPS_FOR_TEST: '2' } : {},
     } },
     { selected: [['accepting-placement-exit', acceptingNativeExit]], options: {
       singleNode: true,
