@@ -1823,7 +1823,9 @@ public:
     auto found = socketReports.find(id);
     if (found == socketReports.end()) return false;
     return leases.applyPublishedSocketEnd(id, found->second.generation,
-        *found->second.source, monotonicTimeMs());
+        *found->second.source, monotonicTimeMs(), [&](uint64_t through) {
+      advanceSocketLogEvent(id, found->second.generation, through);
+    });
   }
   void applySocketBindingObservation(const std::string& id, const coworkerd::WebSocketBindingObservation& observation) {
     auto found = socketReports.find(id);
@@ -11982,6 +11984,8 @@ private:
       phaseTiming("websocket-workerd-grace-expired", startedAt, slot->process);
       settlementObserved = true;
     }
+    // Destruction can take the terminal before consume() runs.
+    server.applyPublishedSocketEnd(invocation);
     server.unregisterSocketReports(invocation);
     if (committed) {
       server.webSockets().closed(*this, ended, {}, true);

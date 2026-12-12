@@ -187,10 +187,14 @@ private:
   }
 
 public:
+  template <typename AdvanceLog>
   bool applyPublishedSocketEnd(const std::string& id, InvocationLeaseGeneration generation,
-      const WebSocketPolicyReports& reports, double now) {
+      const WebSocketPolicyReports& reports, double now, AdvanceLog&& advanceLog) {
     auto* end = reports.publishedEnd();
     if (!end) return false;
+    // The terminal count includes frames whose notification is still queued.
+    // Apply their last refill while held, without renewing a closing lease.
+    receiveSocketProgress(id, generation, end->toWorker, 0, [&] { advanceLog(end->toWorker); });
     releaseSocket(id, generation, end->observedAt, now, end->abandoned);
     return true;
   }

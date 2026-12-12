@@ -2438,6 +2438,34 @@ void invocationLeaseLifecycle() {
     leases.expire(32'000);
   }
 
+  // CONTROL first sees the last message and the clean close together when
+  // the call caused by the message arrives. Only that message can refill.
+  {
+    const auto generation = leases.add("last-frame", make());
+    leases.holdBudget("last-frame", generation);
+    leases.holdSocket("last-frame", generation, 130, std::make_shared<RequestLease>(timer));
+    auto& budget = leases.find("last-frame")->budget;
+    for (int i = 0; i < 4; ++i) KJ_REQUIRE(budget.debit(false) == BudgetDebit::charged);
+    auto reports = WebSocketPolicyReports::reserve(std::make_shared<NativeExecutionByteBudget>(4096));
+    KJ_REQUIRE(reports->publish({1, timer.now()}));
+    KJ_REQUIRE(reports->close({timer.now(), false, 1000, 1}));
+    unsigned events = 0;
+    auto advance = [&](uint64_t through) {
+      KJ_REQUIRE(through == 1);
+      ++events;
+    };
+    KJ_REQUIRE(leases.applyPublishedSocketEnd("last-frame", generation, *reports, 1000, advance));
+    KJ_REQUIRE(budget.debit(false) == BudgetDebit::charged);
+    KJ_REQUIRE(!reports->publish({2, timer.now()}));
+    KJ_REQUIRE(leases.applyPublishedSocketEnd("last-frame", generation, *reports, 1001, advance));
+    KJ_REQUIRE(leases.receiveSocketProgress("last-frame", generation, 2, 32000, [] {
+      KJ_FAIL_REQUIRE("a closed socket cannot start another event");
+    }) == SocketMessage::STALE);
+    KJ_REQUIRE(events == 1 && budget.remaining == 3);
+    leases.releaseBudget("last-frame", generation, 1002);
+    leases.expire(32000);
+  }
+
   // The accepting owner can finish while CONTROL is stalled. The terminal
   // observation carries the original time, including when its drain is over.
   for (const auto delay: {20 * kj::SECONDS, 31 * kj::SECONDS}) {
@@ -2448,11 +2476,13 @@ void invocationLeaseLifecycle() {
     const auto endedAt = timer.now();
     auto reports = WebSocketPolicyReports::reserve(std::make_shared<NativeExecutionByteBudget>(4096));
     KJ_REQUIRE(reports->publish({1, endedAt}));
-    KJ_REQUIRE(!leases.applyPublishedSocketEnd("delayed-socket", generation, *reports, 1000));
-    KJ_REQUIRE(reports->close({endedAt, true}));
+    auto alreadyApplied = [](uint64_t) { KJ_FAIL_REQUIRE("a frame must not refill twice"); };
+    KJ_REQUIRE(!leases.applyPublishedSocketEnd("delayed-socket", generation, *reports, 1000, alreadyApplied));
+    KJ_REQUIRE(leases.receiveSocketProgress("delayed-socket", generation, 1, 130, [] {}) == SocketMessage::ACCEPTED);
+    KJ_REQUIRE(reports->close({endedAt, true, 1006, 1}));
     timer.advanceTo(endedAt + delay);
     const auto now = 1000.0 + delay / kj::MILLISECONDS;
-    KJ_REQUIRE(leases.applyPublishedSocketEnd("delayed-socket", generation, *reports, now));
+    KJ_REQUIRE(leases.applyPublishedSocketEnd("delayed-socket", generation, *reports, now, alreadyApplied));
     auto* state = leases.find("delayed-socket");
     KJ_REQUIRE(!state->held && state->socketDraining && state->live(now) == (delay < REQUEST_DRAIN_LIMIT));
     KJ_REQUIRE(leases.receiveSocketProgress("delayed-socket", generation, 1, now + 30000, [] {
