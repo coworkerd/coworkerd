@@ -10,6 +10,7 @@ export async function heldSocketClose(cluster) {
     export default class extends WorkerEntrypoint {
       fetch(request) {
         console.log('binding-stream-started');
+        const invocationId = request.cf.invocationId;
         const producer = new AbortController();
         return new Response(new ReadableStream({
           async start(controller) {
@@ -18,8 +19,12 @@ export async function heldSocketClose(cluster) {
             catch (error) {if (!producer.signal.aborted) throw error;}
             if (!producer.signal.aborted) controller.close();
           },
-          cancel() {producer.abort(); console.log('binding-stream-canceled');},
-        }), {headers: {'x-child-invocation': request.cf.invocationId}});
+          cancel() {
+            const callbackAtUnixMs = Date.now();
+            producer.abort();
+            console.log('binding-stream-canceled ' + JSON.stringify({invocationId, callbackAtUnixMs}));
+          },
+        }), {headers: {'x-child-invocation': invocationId}});
       }
     }
   `);
@@ -28,6 +33,7 @@ export async function heldSocketClose(cluster) {
     export class Target extends DurableObject {
       fetch(request) {
         console.log('durable-stream-started');
+        const invocationId = request.cf.invocationId;
         const producer = new AbortController();
         return new Response(new ReadableStream({
           async start(controller) {
@@ -36,8 +42,12 @@ export async function heldSocketClose(cluster) {
             catch (error) {if (!producer.signal.aborted) throw error;}
             if (!producer.signal.aborted) controller.close();
           },
-          cancel() {producer.abort(); console.log('durable-stream-canceled');},
-        }), {headers: {'x-child-invocation': request.cf.invocationId}});
+          cancel() {
+            const callbackAtUnixMs = Date.now();
+            producer.abort();
+            console.log('durable-stream-canceled ' + JSON.stringify({invocationId, callbackAtUnixMs}));
+          },
+        }), {headers: {'x-child-invocation': invocationId}});
       }
     }
     export default {fetch(request, env) {
@@ -111,6 +121,7 @@ export async function heldSocketClose(cluster) {
     await closed;
     console.log('Held socket close phase: closed');
   }
+  const closedAtUnixMs = Date.now();
   const closedAt = performance.now();
   let remaining;
   try {
@@ -129,12 +140,26 @@ export async function heldSocketClose(cluster) {
   }
   const countersReturnedMs = performance.now() - closedAt;
   const lines = async worker => (await cluster.api(`${tenant.path}/workers/${worker}/logs`, {token: tenant.token})).lines;
-  await eventually('the Binding response body was canceled', async () => {
-    assert.match(JSON.stringify(await lines('service')), /binding-stream-canceled/);
-  }, {timeout: 5000});
-  await eventually('the Durable Object response body was canceled', async () => {
-    assert.match(JSON.stringify(await lines('caller')), /durable-stream-canceled/);
-  }, {timeout: 5000});
+  const waitForCancellationLog = async (worker, invocationId, description, marker) => {
+    let lastPoll;
+    try {
+      await eventually(description, async () => {
+        lastPoll = {startedAtUnixMs: Date.now()};
+        const recent = await lines(worker);
+        lastPoll.finishedAtUnixMs = Date.now();
+        assert.match(JSON.stringify(recent), marker);
+      }, {timeout: 5000});
+    } catch (error) {
+      // The runner copies the Worker log on failure. Match its callback timestamp
+      // to this invocation and compare it with the final logs API query.
+      console.log('Held socket cancellation observation ' + JSON.stringify({
+        worker, invocationId, closedAtUnixMs, countersReturnedMs, lastPoll,
+      }));
+      throw error;
+    }
+  };
+  await waitForCancellationLog('service', ready.children[0], 'the Binding response body was canceled', /binding-stream-canceled/);
+  await waitForCancellationLog('caller', ready.children[1], 'the Durable Object response body was canceled', /durable-stream-canceled/);
   console.log(`Held socket close returned counters in ${countersReturnedMs.toFixed(1)} ms; ` +
     `calls ${JSON.stringify(ready)}`);
 }
