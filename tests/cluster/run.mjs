@@ -378,7 +378,12 @@ function defaultSuites() {
       singleNode: true,
       configureNode: () => ({ idleEvictMs: 2500, placement: { idleMs: 500 }, quarantineProcesses: 0, processPool: { ordinaryCopyLingerMs: 100 } }),
     } },
-    { selected: [['stateless-streaming-buffers', statelessStreamingBuffers]], options: { singleNode: true } },
+    { selected: [['stateless-streaming-buffers', statelessStreamingBuffers]], options: {
+      singleNode: true,
+      // Count only the sessions exercised by this streaming fixture. A load
+      // check can retain an independent CONTROL session beside the loop sessions.
+      configureNode: () => ({ loadCheck: false }),
+    } },
     ...Object.entries(leaseCases).map(([name, test]) => ({
       selected: [[name, test]], options: {
         configureNode: requestLeaseNode,
