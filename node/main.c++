@@ -11937,7 +11937,7 @@ public:
   }
   coworkerd::OpenedAcceptingWebSocket openWebSocket(kj::StringPtr protocol,
       rpc::IngressExecutionControl::AcceptingWebSocket::Client owner, std::string_view handoffNonce) override {
-    KJ_REQUIRE(socketReports && life->socket && life->socket->forwarded && socket == nullptr,
+    KJ_REQUIRE(socketReports != nullptr && life->socket != nullptr && life->socket->forwarded && socket == nullptr,
         "peer ingress has no reserved WebSocket preparation");
     auto registration = std::make_unique<AcceptingSocketRegistration>(server, nullptr, life, socketReports);
     auto opened = registration->open(protocol, kj::mv(owner), handoffNonce);
