@@ -621,7 +621,7 @@ export async function parkedWebSocketHomePeerProof(cluster, forwarded = false, p
     // The home can still be releasing its warm-up attempt after the ordinary call completes.
     assert.equal(durable.processes.nativeExecutionMemory.attemptBytes, 0);
     return { open: ordinary.openContexts, completed: ordinary.contextsCompleted,
-      homeBytes: durable.processes.nativeExecutionMemory.attemptBytes };
+      homeBytes: durable.processes.nativeExecutionMemory.attemptBytes, inbound: durable.peerInbound };
   });
 
   async function runUpgrade(path, duringUpgrade, closeFromHome, abortClient = false) {
@@ -660,6 +660,9 @@ export async function parkedWebSocketHomePeerProof(cluster, forwarded = false, p
         assert.equal(exec.webSockets.execution.open, 0);
         assert.equal(durable.webSockets.execution.open, 0);
       });
+    } catch (error) {
+      console.error(`Parked WebSocket scenario ${path} failed (ingress ${ingress}, execution ${execution}, home ${home})`);
+      throw error;
     } finally {
       socket.terminate();
     }
@@ -718,6 +721,37 @@ export async function parkedWebSocketHomePeerProof(cluster, forwarded = false, p
         assert.equal(durable.processes.nativeExecutionMemory.attemptBytes, warmed.homeBytes, details);
         return current;
       });
+      if (process.env.COWORKERD_CLUSTER_DEFAULT_FORWARDING_LOOPS !== '0') {
+        const inbound = (await cluster.state(home)).peerInbound;
+        assert.ok(inbound.nativeGrants > warmed.inbound.nativeGrants, 'the object home granted a loop execution');
+        assert.equal(inbound.legacyFallbacks, warmed.inbound.legacyFallbacks);
+        // Keep the object home running. Only the node which used to relay
+        // the two sockets on CONTROL is paused for this round trip.
+        const gate = (...args) => cluster.compose(['exec', '-T', execution, ...args]);
+        await gate('mkdir', '-p', '/tmp/control-gate');
+        await gate('rm', '-f', '/tmp/control-gate/state', '/tmp/control-gate/release');
+        const pause = fetch(cluster.urls[execution] + '/__coworkerd/test-control-pause', {
+          method: 'POST', headers: { authorization: 'Bearer ' + cluster.management }, signal: cluster.signal,
+        });
+        void pause.catch(() => {});
+        try {
+          await eventually('execution CONTROL is paused after the handoff', async () => {
+            assert.equal(await gate('cat', '/tmp/control-gate/state'), 'paused');
+          }, { timeout: 5000, interval: 25 });
+          await echo('while execution CONTROL is paused').catch(error => {
+            if (cluster.signal.aborted || error.name !== 'AbortError') throw error;
+            throw new Error('the parked peer socket still depends on execution CONTROL', { cause: error });
+          });
+          assert.equal(await gate('cat', '/tmp/control-gate/state'), 'paused');
+        } finally {
+          await gate('touch', '/tmp/control-gate/release');
+          const resumed = await pause;
+          assert.equal(resumed.status, 200);
+          assert.equal(await resumed.text(), 'resumed\n');
+        }
+        const exec = await cluster.state(execution);
+        assert.equal(exec.webSockets.handoffDispositions['loop-peer-spliced'], 1);
+      }
       const rotation = await request(cluster.urls[execution], '/__coworkerd/rotate?process=' + ordinary.processId,
         { method: 'POST', token: cluster.management });
       assert.equal(rotation.status, 200);
@@ -807,7 +841,10 @@ export async function parkedWebSocketHomePeerProof(cluster, forwarded = false, p
     });
     await writeFile(ackGate, '');
     await runUpgrade('superseded-peer-session', async () => {
-      const before = (await cluster.state(execution)).peerConnections[home].successfulConnections;
+      // The execution node's CONTROL pool does not own forwarding-loop sessions.
+      // Observe authentication at the destination for either implementation.
+      const accepted = async () => (await cluster.state(home)).peerAuth.accepted[keys[1]] ?? 0;
+      const before = await accepted();
       await rotateKey('promote');
       await eventually('execution signs new peer sessions with the second key', async () => {
         const state = await cluster.state(execution);
@@ -828,7 +865,7 @@ export async function parkedWebSocketHomePeerProof(cluster, forwarded = false, p
       } finally {
         probe.terminate();
       }
-      assert.ok((await cluster.state(execution)).peerConnections[home].successfulConnections > before,
+      assert.ok(await accepted() > before,
         'an unrelated call has opened a new authenticated peer session');
       await rm(ackGate);
       await eventually('the original session delivers a now-fenced home receipt', async () => {
@@ -1027,7 +1064,7 @@ export async function parkedWebSocketBusyHandoff(cluster, route, { holdMs = 0, p
     await rm(writeGate);
     await eventually('the quiet connection commits after the first window', async () => {
       const state = await cluster.state(execution);
-      assert.equal(state.webSockets.handoffDispositions[committed], 1);
+      assert.equal(state.webSockets.handoffDispositions[committed], 1, JSON.stringify(state.webSockets.handoffDispositions));
       assert.equal(state.webSockets.handoffDispositions[deferred], 1);
       assert.equal(state.webSockets.handoffDispositions[peer ? 'peer-leg-busy' : 'local-leg-busy'] ?? 0, 0);
     });

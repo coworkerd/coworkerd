@@ -1397,7 +1397,7 @@ interface IngressExecutionControl {
   # Worker 101 metadata and a close command capability reach CONTROL.
   # A private handoff nonce only enables preparation for this invocation.
   openWebSocket @7 (protocol :Text, owner :AcceptingWebSocket, handoffNonce :Text)
-      -> (invocationId :Text, handoffAllowed :Bool, execution :Bool = true);
+      -> (invocationId :Text, handoffAllowed :Bool, execution :Bool = true, waitForPeerPump :Bool);
   # Cumulative inbound messages and the observation time of the last one.
   webSocketProgress @8 (through :UInt64, observedAtNanos :Int64, closed :Bool) -> ();
   webSocketLimit @9 () -> (code :Text);
@@ -1416,6 +1416,10 @@ interface IngressExecutionControl {
     # and its public socket instead of resuming the old pair of pumps.
     commitHandoff @4 (offer :UInt64, toWorker :UInt64, toClient :UInt64)
         -> (committed :Bool, owner :ManagedSocketOutput);
+    # Subscribe after canceling an unmatched offer. A write that drained
+    # before this request arrived also satisfies the wait.
+    awaitChange @5 (hasPosition :Bool, toWorker :UInt64, toClient :UInt64)
+        -> (active :Bool) $Cxx.allowCancellation;
   }
   enum RpcEvent {
     started @0;
@@ -1441,8 +1445,10 @@ interface IngressExecutionTransport {
   # Only an existing remote/compatibility adapter consumes these capabilities.
   # A local grant leaves props entirely on the accepting owner.
   fallbackProps @2 () -> (props :AnyPointer);
+  # The receipt stays a capability. The matching nonce and the session
+  # observation travel in the single-use attempt mailbox.
   openPeerAttempt @1 (ticket :UInt64, control :IngressExecutionControl, callerLease :CallerLease,
-      callerClosing :Bool, callerAbandoned :Bool, callerDeadlineNanos :Int64) -> () $Cxx.allowCancellation;
+      callerClosing :Bool, callerAbandoned :Bool, callerDeadlineNanos :Int64, receipt :PeerSocketHandoff) -> () $Cxx.allowCancellation;
   # Acknowledge the shard decision before waiting for the peer to use the
   # dispatcher. No object event is submitted just because its peer open arrived.
   awaitObjectDispatch @3 () -> () $Cxx.allowCancellation;
@@ -1494,7 +1500,8 @@ interface PeerControl {
           control :PeerExecutionControl, socketControl :IngressExecutionControl) $Cxx.allowCancellation;
   preparePeerObject @6 (invocation :ObjectInvocation, ticket :UInt64,
       transport :IngressExecutionTransport, receivedAtMonotonicMs :Float64,
-      callerClosing :Bool, callerAbandoned :Bool, callerDeadlineNanos :Int64)
+      callerClosing :Bool, callerAbandoned :Bool, callerDeadlineNanos :Int64,
+      authenticated :Bool, capabilities :UInt64)
       -> (result :InvocationOpenResult) $Cxx.allowCancellation;
   enum PeerPreparationOutcome {
     rejected @0;

@@ -51,6 +51,77 @@ private:
   kj::Own<kj::PromiseFulfiller<void>> gate, startedWrite;
 };
 
+void peerSplice(kj::AsyncIoContext& io) {
+  using End = WebSocketPeerSplice::End;
+  auto& wait = io.waitScope;
+  auto& timer = io.provider->getTimer();
+  constexpr auto guard = 3 * kj::SECONDS;
+  WebSocketPeerSplice splice;
+  auto client = kj::newWebSocketPipe();
+  WebSocketReadSlot pending;
+  WebSocketWriter writer;
+  auto before = pending.wait(*client.ends[0]);
+  client.ends[1]->send("held"_kj).wait(wait);
+  before.wait(wait);
+  auto run = splice.run(End::CLIENT, timer, guard, *client.ends[0], pending, writer).eagerlyEvaluate(nullptr);
+  auto second = client.ends[1]->send("next"_kj);
+  std::promise<void> release;
+  auto peer = std::async(std::launch::async, [&, ready = release.get_future()] {
+    auto local = kj::setupAsyncIo();
+    auto& clock = local.provider->getTimer();
+    auto& loop = local.waitScope;
+    auto home = kj::newWebSocketPipe();
+    WebSocketWriter out;
+    WebSocketReadSlot retained;
+    auto before = retained.wait(*home.ends[0]);
+    home.ends[1]->send("reverse"_kj).wait(loop);
+    before.wait(loop);
+    auto running = splice.run(End::HOME, clock, guard, *home.ends[0], retained, out).eagerlyEvaluate(nullptr);
+    // Drive the loop without reading the first client message.
+    auto barrier = home.ends[1]->send("barrier"_kj);
+    clock.timeoutAfter(guard, kj::mv(barrier)).wait(loop);
+    KJ_REQUIRE((ready.wait_for(std::chrono::seconds(3)) == std::future_status::ready));
+    for (auto expected: {"held", "next"}) {
+      auto frame = clock.timeoutAfter(guard, home.ends[1]->receive()).wait(loop);
+      KJ_REQUIRE(frame.get<kj::String>() == expected);
+    }
+    auto close = clock.timeoutAfter(guard, home.ends[1]->receive()).wait(loop);
+    KJ_REQUIRE(close.get<kj::WebSocket::Close>().code == 1000);
+    clock.timeoutAfter(guard, home.ends[1]->close(1000, "ack")).wait(loop);
+    clock.timeoutAfter(guard, kj::mv(running)).wait(loop);
+  });
+  auto reverse = timer.timeoutAfter(guard, client.ends[1]->receive()).wait(wait);
+  KJ_REQUIRE(reverse.get<kj::String>() == "reverse");
+  KJ_REQUIRE(!second.poll(wait), "reverse traffic must not release the blocked client write");
+  release.set_value();
+  auto barrier = timer.timeoutAfter(guard, client.ends[1]->receive()).wait(wait);
+  KJ_REQUIRE(barrier.get<kj::String>() == "barrier");
+  timer.timeoutAfter(guard, kj::mv(second)).wait(wait);
+  timer.timeoutAfter(guard, client.ends[1]->close(1000, "done")).wait(wait);
+  auto ack = timer.timeoutAfter(guard, client.ends[1]->receive()).wait(wait);
+  KJ_REQUIRE(ack.get<kj::WebSocket::Close>().reason == "ack");
+  timer.timeoutAfter(guard, kj::mv(run)).wait(wait);
+  peer.get();
+  auto first = splice.firstClose();
+  KJ_REQUIRE(first.has_value() && first->source == End::CLIENT && first->code == 1000 && first->reason == "done");
+  KJ_REQUIRE(splice.toHomeCount() == 2 && splice.toClientCount() == 2);
+
+  // A retained close cannot hang if the destination never starts its read.
+  kj::TimerImpl fake(kj::origin<kj::TimePoint>());
+  WebSocketPeerSplice stalled;
+  auto socket = kj::newWebSocketPipe();
+  WebSocketReadSlot slot;
+  WebSocketWriter output;
+  auto held = stalled.run(End::HOME, fake, guard, *socket.ends[0], slot, output);
+  socket.ends[1]->close(1001, "going away").wait(wait);
+  KJ_REQUIRE(!held.poll(wait));
+  fake.advanceTo(fake.now() + guard);
+  KJ_REQUIRE(held.poll(wait));
+  KJ_REQUIRE(kj::runCatchingExceptions([&] { held.wait(wait); }) != kj::none);
+  auto lost = stalled.firstClose();
+  KJ_REQUIRE(lost.has_value() && lost->source == End::HOME && lost->code == 1001 && lost->reason == "going away");
+}
+
 void peerTransfer(kj::AsyncIoContext& io) {
   auto& wait = io.waitScope;
   auto& timer = io.provider->getTimer();
@@ -413,6 +484,31 @@ void relayHandoffTerminal(kj::WaitScope& wait) {
 void relayHandoffPause(kj::WaitScope& wait) {
   {
     kj::TimerImpl timer(kj::origin<kj::TimePoint>());
+    auto client = kj::newWebSocketPipe(), home = kj::newWebSocketPipe();
+    OrdinaryWebSocketTransport relay(timer, *client.ends[1], *home.ends[0], false, true,
+        {.preserveHandoffReads = true});
+    auto running = relay.run();
+    KJ_REQUIRE(!running.poll(wait));
+    auto paused = relay.prepareHandoff(1);
+    KJ_REQUIRE(paused.has_value() && paused->wait(wait) == WebSocketHandoffWatermark{});
+    client.ends[0]->send("last Binding write"_kj).wait(wait);
+    KJ_REQUIRE(!running.poll(wait));
+    KJ_REQUIRE(!relay.commitHandoff(1, {}, OrdinaryWebSocketTransport::Retire::CLIENT));
+    KJ_REQUIRE(relay.cancelHandoff(1));
+    KJ_REQUIRE(home.ends[1]->receive().wait(wait).get<kj::String>() == "last Binding write");
+    const WebSocketHandoffWatermark position{1, 0};
+    auto second = relay.prepareHandoff(2);
+    KJ_REQUIRE(second.has_value() && second->wait(wait) == position);
+    home.ends[1]->send("first direct reply"_kj).wait(wait);
+    KJ_REQUIRE(!running.poll(wait));
+    auto reads = relay.commitHandoff(2, position, OrdinaryWebSocketTransport::Retire::CLIENT);
+    KJ_REQUIRE(reads.has_value());
+    running.wait(wait);
+    reads->fromWorker->wait(*home.ends[0]).wait(wait);
+    KJ_REQUIRE(reads->fromWorker->take().get<kj::String>() == "first direct reply");
+  }
+  {
+    kj::TimerImpl timer(kj::origin<kj::TimePoint>());
     auto client = kj::newWebSocketPipe(), worker = kj::newWebSocketPipe();
     OrdinaryWebSocketTransport relay(timer, *client.ends[1], *worker.ends[0], true, false,
         {.preserveHandoffReads = true});
@@ -422,7 +518,7 @@ void relayHandoffPause(kj::WaitScope& wait) {
     KJ_REQUIRE(paused.has_value() && paused->wait(wait) == WebSocketHandoffWatermark{});
     worker.ends[1]->send("late reply"_kj).wait(wait);
     KJ_REQUIRE(!running.poll(wait));
-    KJ_REQUIRE(!relay.commitHandoff(17, {}, true).has_value(),
+    KJ_REQUIRE(!relay.commitHandoff(17, {}, coworkerd::OrdinaryWebSocketTransport::Retire::WORKER).has_value(),
         "retiring the Worker would discard a reply received after preparation");
     KJ_REQUIRE(relay.cancelHandoff(17));
     KJ_REQUIRE(client.ends[0]->receive().wait(wait).get<kj::String>() == "late reply");
@@ -454,8 +550,11 @@ void relayHandoffPause(kj::WaitScope& wait) {
     KJ_REQUIRE(heldClientRead.wait(wait).get<kj::String>() == "worker after pause");
     KJ_REQUIRE(!relay.prepareHandoff(1).has_value());
 
-    auto timed = relay.prepareHandoff(2);
     const WebSocketHandoffWatermark second{2, 1};
+    KJ_REQUIRE(relay.awaitHandoffChange(first).poll(wait), "a delayed subscription sees the completed write");
+    auto changed = relay.awaitHandoffChange(second);
+    KJ_REQUIRE(!changed.poll(wait), "an idle transport cannot trigger a retry");
+    auto timed = relay.prepareHandoff(2);
     KJ_REQUIRE(timed.has_value() && timed->wait(wait) == second);
     auto afterTimeout = worker.ends[1]->send("expired offer"_kj);
     auto receiving = client.ends[0]->receive();
@@ -464,6 +563,20 @@ void relayHandoffPause(kj::WaitScope& wait) {
     timer.advanceTo(timer.now() + kj::MILLISECONDS);
     KJ_REQUIRE(receiving.wait(wait).get<kj::String>() == "expired offer");
     afterTimeout.wait(wait);
+    KJ_REQUIRE(changed.poll(wait), "resumed output wakes the waiting peer");
+    const WebSocketHandoffWatermark idle{2, 2};
+    auto expired = relay.prepareHandoff(3);
+    KJ_REQUIRE(expired.has_value() && expired->wait(wait) == idle);
+    timer.advanceTo(timer.now() + WEBSOCKET_HANDOFF_OFFER_LIFETIME);
+    KJ_REQUIRE(!running.poll(wait) && !relay.commitHandoff(3, idle, coworkerd::OrdinaryWebSocketTransport::Retire::WORKER));
+    KJ_REQUIRE(!relay.awaitHandoffChange(idle).poll(wait), "an expired offer does not advance the stream");
+    auto retry = relay.prepareHandoff(4);
+    KJ_REQUIRE(retry.has_value() && retry->wait(wait) == idle, "retry does not need another client frame");
+    KJ_REQUIRE(relay.cancelHandoff(4));
+    auto closing = relay.awaitHandoffChange(relay.handoffWatermark());
+    KJ_REQUIRE(!closing.poll(wait));
+    relay.goAway("drain");
+    KJ_REQUIRE(closing.poll(wait) && !relay.canRetryHandoff(), "drain must end the wait");
     KJ_REQUIRE(!relay.cancelHandoff(2));
   }
   {
@@ -825,7 +938,7 @@ int main(int argc, char** argv) {
   KJ_REQUIRE(argc == 2);
   auto io = kj::setupAsyncIo();
   const std::string mode = argv[1];
-  if (mode == "peer-transfer") peerTransfer(io);
+  if (mode == "peer-transfer") { peerTransfer(io); peerSplice(io); }
   else if (mode == "writer") writer(io.waitScope);
   else if (mode == "managed-handoff-read") managedHandoffRead(io.waitScope);
   else if (mode == "handoff-read") handoffRead(io.waitScope);

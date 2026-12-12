@@ -5,7 +5,7 @@ import { get } from 'node:http';
 import { setTimeout as delay } from 'node:timers/promises';
 import { eventually, request } from './cluster.mjs';
 
-export async function websocketControlStall(cluster, expectProgress, viaService = false) {
+export async function websocketControlStall(cluster, expectProgress, route = 'direct') {
   const [node] = cluster.nodes;
   const tenant = await cluster.tenant('websocket-control-stall');
   const echo = `export default { fetch(request) {
@@ -16,13 +16,17 @@ export async function websocketControlStall(cluster, expectProgress, viaService 
     server.send('ready');
     return new Response(null, {status: 101, webSocket: client});
   } };`;
-  if (viaService) {
+  const withAssets = route === 'assets';
+  if (route === 'service') {
     await cluster.deploy(tenant, 'child', echo);
     await cluster.deploy(tenant, 'echo', `export default {
       fetch(request, env) { return env.CHILD.fetch(request); }
     };`, {wrangler: {services: [{binding: 'CHILD', service: 'child'}]}});
   } else {
-    await cluster.deploy(tenant, 'echo', echo);
+    await cluster.deploy(tenant, 'echo', echo, withAssets ? {
+      wrangler: { assets: { directory: './assets' } },
+      files: { [`assets/${tenant.name}/echo/public.txt`]: 'static response' },
+    } : {});
   }
 
   const run = (...args) => cluster.compose(['exec', '-T', node, ...args]);
@@ -42,12 +46,14 @@ export async function websocketControlStall(cluster, expectProgress, viaService 
     }, {timeout: 5000});
   }
   if (expectProgress) {
+    // A matching asset must answer the upgrade before the echo Worker can accept it.
+    const path = withAssets ? 'public.txt' : 'decline';
     const declined = await new Promise((resolve, reject) => {
       const options = {signal, headers: {
         connection: 'Upgrade', upgrade: 'websocket', 'Sec-WebSocket-Version': '13',
         'Sec-WebSocket-Key': randomBytes(16).toString('base64'),
       }};
-      const request = get(new URL(`${url.pathname}/decline`, url), options, response => {
+      const request = get(new URL(`${url.pathname}/${path}`, url), options, response => {
         let body = '';
         response.setEncoding('utf8');
         response.on('data', data => { body += data; });
@@ -55,9 +61,11 @@ export async function websocketControlStall(cluster, expectProgress, viaService 
         response.once('end', () => resolve({status: response.statusCode, body}));
       });
       request.once('error', reject);
-      request.once('upgrade', (_, unexpected) => { unexpected.destroy(); reject(new Error('decline upgraded')); });
+      request.once('upgrade', (_, unexpected) => { unexpected.destroy(); reject(new Error(`unexpected upgrade for ${path}`)); });
     });
-    assert.deepEqual(declined, {status: 403, body: 'upgrade declined'});
+    assert.deepEqual(declined, withAssets
+      ? {status: 200, body: 'static response'}
+      : {status: 403, body: 'upgrade declined'});
     await allPlacesReturned();
   }
 

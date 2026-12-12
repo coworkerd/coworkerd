@@ -50,10 +50,17 @@
 
 - Forwarding loops now own eligible ordinary HTTP execution connections and
   upload and response streams. Admission and placement decisions remain on
-  CONTROL, as do WebSocket upgrades and other compatibility paths. The node
+  CONTROL, along with requests that use compatibility paths. The node
   starts one forwarding loop per available logical CPU, up to 16, accounting for
   Linux cgroup v2 quotas. Set `COWORKERD_FORWARDING_LOOPS_FOR_TEST=0` to use
   CONTROL ingress. Part of [#439](https://github.com/coworkerd/coworkerd/issues/439).
+
+- Forwarding loops now carry frames for eligible WebSocket upgrades, including
+  connections handed off to a Durable Object on another node. After handoff,
+  traffic can continue while the execution node's control loop is busy. Managed
+  messages still wait for a decision on the object's home control loop.
+  [#438](https://github.com/coworkerd/coworkerd/issues/438) ·
+  [#494](https://github.com/coworkerd/coworkerd/issues/494)
 
 - Remote Service Binding HTTP and JS RPC, Durable Object and D1 calls use forwarding
   loop sessions for transport. CONTROL still owns placement, admission and completion.

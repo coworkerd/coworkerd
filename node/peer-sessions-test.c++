@@ -614,6 +614,9 @@ void testKeyRetirement() {
   auto s1 = pool.getSession("node-b", peerAddr, peerAddr + "#1", 3000).wait(io.waitScope);
   s1->client().keepAliveRequest().send().wait(io.waitScope);
   KJ_REQUIRE(s1->getSigningGeneration() == 1);
+  coworkerd::RemoteSocketOffer offer("0123456789abcdef0123456789abcdef");
+  KJ_REQUIRE(!offer.current(1));
+  KJ_REQUIRE(offer.bind(s1->handoffSigningGeneration()) && offer.current(1));
 
   // Rotate sender's signing key to k1 (also add k1 back on receiver so k1 is accepted).
   keyFile.writeKeys({{"k1", KEY1_SECRET}, {"k2", KEY2_SECRET}});
@@ -621,10 +624,14 @@ void testKeyRetirement() {
   senderKeyFile.writeKeys({{"k1", KEY1_SECRET}, {"k2", KEY2_SECRET}});
   KJ_REQUIRE(poolAuth.checkReload());
   KJ_REQUIRE(poolAuth.signingGeneration() == 2);
+  KJ_REQUIRE(!offer.current(poolAuth.signingGeneration()));
 
   auto s2 = pool.getSession("node-b", peerAddr, peerAddr + "#1", 3000).wait(io.waitScope);
   KJ_REQUIRE(s2.get() != s1.get() && s2->getSigningGeneration() == 2,
       "session pool must not reuse session signed with an older key");
+  KJ_REQUIRE(!offer.current(1) && !offer.current(2) && !offer.bind(s2->handoffSigningGeneration()));
+  coworkerd::RemoteSocketOffer replacement("abcdef0123456789abcdef0123456789");
+  KJ_REQUIRE(replacement.bind(s2->handoffSigningGeneration()) && replacement.current(2));
   // Old in-flight session handle remains usable until its own calls finish.
   s1->client().keepAliveRequest().send().wait(io.waitScope);
   s2->client().keepAliveRequest().send().wait(io.waitScope);
@@ -730,6 +737,8 @@ void testPeerReplacement() {
 
   // Step 1: Pool 2 opens a session to OldPeer#1 and starts an in-flight openInvocation (pauses at rpcGate).
   auto session2Old = pool2.getSession("node-b", oldAddr, oldAddr + "#1", 5000).wait(io.waitScope);
+  const auto oldHandoff = session2Old->handoffSigningGeneration();
+  KJ_REQUIRE(!oldHandoff.expired());
   auto invReq = session2Old->client().openInvocationRequest();
   invReq.initInvocation().setWorkerId("t/w");
   auto inFlightSend = invReq.send();
@@ -765,6 +774,7 @@ void testPeerReplacement() {
     auto session1New = pool1.getSession("node-b", newAddr, newAddr + "#2", 5000).wait(io.waitScope);
     auto session2New = pool2.getSession("node-b", newAddr, newAddr + "#2", 5000).wait(io.waitScope);
     KJ_REQUIRE(session2New.get() != session2Old.get(), "pool 2 must replace old session after epoch change");
+    KJ_REQUIRE(oldHandoff.expired() && !session2New->handoffSigningGeneration().expired());
     session1New->client().keepAliveRequest().send().wait(io.waitScope);
     session2New->client().keepAliveRequest().send().wait(io.waitScope);
     KJ_REQUIRE(newHooks->keepAlives.load() == 2, "both loops must talk to NewPeer#2", newHooks->keepAlives.load());
@@ -1038,9 +1048,13 @@ void testLossAndAvoidance() {
   sessA->client().keepAliveRequest().send().wait(io.waitScope);
   sessB->client().keepAliveRequest().send().wait(io.waitScope);
 
+  const auto handoffA = sessA->handoffSigningGeneration();
+  const auto handoffB = sessB->handoffSigningGeneration();
+  KJ_REQUIRE(!handoffA.expired() && !handoffB.expired());
   // Kill Loop A's session #1. Loop A observes disconnect; Loop B stays healthy and unaffected!
   killSession1->fulfill();
   timer.afterDelay(50 * kj::MILLISECONDS).wait(io.waitScope);
+  KJ_REQUIRE(handoffA.expired() && !handoffB.expired());
   KJ_REQUIRE(sessA->isDisconnected() && loopA.metrics()["node-b"].disconnects == 1,
       "Loop A session must detect disconnect");
   KJ_REQUIRE(!sessB->isDisconnected() && loopB.metrics()["node-b"].disconnects == 0,
