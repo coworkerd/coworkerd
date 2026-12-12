@@ -85,6 +85,14 @@ struct InvocationSocketBudget {
     std::lock_guard lock(mutex);
     return usedLocked(acceptedFromReserveLocked(), peerFromReserveLocked()) > limit;
   }
+  // Leave room to answer overload and management requests even when all
+  // execution descriptors are busy. Bound public accepts separately so a
+  // peer session or a Binding stream cannot stop the public listener.
+  bool pauseIngressAccept() const {
+    std::lock_guard lock(mutex);
+    const auto ingress = counts[static_cast<uint8_t>(InvocationSocket::INGRESS)];
+    return ingress > limit && ingress - limit >= acceptedStreamReserve + INGRESS_REFUSAL_DESCRIPTORS;
+  }
   // Publish the wait in the same critical section as the descriptor check.
   // Once CONTROL starts draining, new arrivals can only receive a refusal and
   // must not keep the pre-drain count alive.

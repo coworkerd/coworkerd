@@ -141,6 +141,22 @@ void metadataOwnership() {
     auto url = kj::str("/ready?query=value");
     headers.setPtr(kj::HttpHeaderId::HOST, host);
     headers.setPtr(fixture, value);
+    SelectedIngressMailbox mailbox;
+    {
+      // Fill the node-wide control allowance with a handful of large headers.
+      // Ordinary ingress credits must remain available throughout.
+      const auto large = kj::str(kj::repeat('a', 120 * 1024));
+      kj::HttpHeaders management(*table);
+      management.setPtr(fixture, large);
+      std::vector<std::unique_ptr<NativeExecutionByteCredit>> held;
+      for (unsigned i = 0; i < 8; ++i) {
+        held.emplace_back(new NativeExecutionByteCredit(mailbox.reserveControlHeaders("/__coworkerd/state", management)));
+        KJ_REQUIRE(held.back()->isAcquired());
+      }
+      KJ_REQUIRE(!mailbox.reserveControlHeaders("/__coworkerd/state", management).isAcquired());
+      KJ_REQUIRE(memory->snapshot() == NativeExecutionByteBudget::Totals{});
+    }
+    KJ_REQUIRE(mailbox.reserveControlHeaders("/__coworkerd/drain", headers).isAcquired());
     auto tiny = std::make_shared<NativeExecutionByteBudget>(4096);
     KJ_REQUIRE(!selectIngressRequest(reader, tiny, kj::HttpMethod::POST, url, headers));
     KJ_REQUIRE(tiny->snapshot() == NativeExecutionByteBudget::Totals{});
@@ -756,6 +772,15 @@ void stalledControl(unsigned count, bool descriptors = false) {
   IngressRoutingPublication::Reader reader(routing);
   KJ_REQUIRE(reader.get()->select("localhost", "/plain").kind == DeploymentState::Selection::Kind::SELECTED);
   auto sockets = std::make_shared<InvocationSocketBudget>(descriptors ? 0 : 64, 0);
+  if (descriptors) {
+    for (unsigned i = 0; i < INGRESS_REFUSAL_DESCRIPTORS; ++i) {
+      KJ_REQUIRE(!sockets->pauseIngressAccept());
+      KJ_REQUIRE(sockets->open(InvocationSocket::INGRESS));
+    }
+    KJ_REQUIRE(sockets->pauseIngressAccept(), "bound partial headers before CONTROL runs");
+    for (unsigned i = 0; i < INGRESS_REFUSAL_DESCRIPTORS; ++i) sockets->close(InvocationSocket::INGRESS);
+    KJ_REQUIRE(!sockets->pauseIngressAccept());
+  }
   auto memory = std::make_shared<NativeExecutionByteBudget>(12288);
   ForwardingLoops loops(*io.lowLevelProvider, owner, factory, routing,
       std::make_unique<coworkerd::NodeListenPlan>(io, "127.0.0.1:0"), count, {}, sockets, memory);

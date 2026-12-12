@@ -246,6 +246,11 @@ private:
   auto acceptWithRetry(Accept accept) -> decltype(accept()) {
     for (;;) {
       try {
+        // One outstanding accept per loop may race the shared check.
+        static_assert(OTHER_ACCEPTED_STREAM_DESCRIPTORS + OTHER_PEER_SESSION_DESCRIPTORS +
+            INGRESS_REFUSAL_DESCRIPTORS + MAX_NODE_FORWARDING_LOOPS < OTHER_INGRESS_DESCRIPTORS);
+        while (kind == InvocationSocket::INGRESS && sockets->pauseIngressAccept())
+          co_await timer.afterDelay(25 * kj::MILLISECONDS);
         co_return co_await accept();
       } catch (const kj::Exception& error) {
         if (!descriptorLimitError(error)) throw;
@@ -1858,6 +1863,9 @@ public:
     if (loopHeader) annotation.emplace(response, *loopHeader, loopId);
     Response& traced = annotation ? static_cast<Response&>(*annotation) : response;
     if (std::string_view(url.cStr(), url.size()).starts_with("/__coworkerd/")) {
+      auto credit = mailbox->reserveControlHeaders(url, headers);
+      if (!credit.isAcquired())
+        co_return co_await traced.sendError(503, "Service Unavailable", errorHeaders);
       co_return co_await owner->request(method, url, headers, body, traced);
     }
     IngressWait wait(sockets);
@@ -1971,7 +1979,12 @@ public:
 
   kj::Promise<void> connect(kj::StringPtr host, const kj::HttpHeaders& headers, kj::AsyncIoStream& connection,
       ConnectResponse& response, kj::HttpConnectSettings settings) override {
-    return owner->connect(host, headers, connection, response, settings);
+    auto credit = mailbox->reserveControlHeaders(host, headers);
+    if (!credit.isAcquired()) {
+      response.reject(503, "Service Unavailable", kj::HttpHeaders(errorHeaders), uint64_t(0));
+      co_return;
+    }
+    co_await owner->connect(host, headers, connection, response, settings);
   }
 
 private:

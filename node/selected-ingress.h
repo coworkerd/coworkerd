@@ -168,6 +168,16 @@ inline std::shared_ptr<const SelectedIngressRequest> selectIngressRequest(
 // cancellation removes its weak entry without retaining its version or credit.
 class SelectedIngressMailbox {
 public:
+  // Management requests and CONNECT use the private CONTROL service without
+  // a route selection. Keep their headers bounded even when CONTROL stalls,
+  // independently of tenant pressure so state and drain remain reachable.
+  NativeExecutionByteCredit reserveControlHeaders(kj::StringPtr target, const kj::HttpHeaders& headers) const {
+    uint64_t bytes = 4096 + target.size();
+    headers.forEach([&](kj::StringPtr name, kj::StringPtr value) {
+      bytes += name.size() + value.size() + 256;
+    });
+    return {controlMemory, NativeExecutionBytes::INGRESS, bytes};
+  }
   uint64_t put(const std::shared_ptr<const SelectedIngressRequest>& request) {
     std::lock_guard lock(mutex);
     KJ_REQUIRE(next != UINT64_MAX, "selected ingress ticket exhausted");
@@ -189,6 +199,9 @@ private:
   mutable std::mutex mutex;
   uint64_t next = 0;
   std::map<uint64_t, std::weak_ptr<const SelectedIngressRequest>> pending;
+  // One MiB per node across all listeners, including the management URLs.
+  const std::shared_ptr<NativeExecutionByteBudget> controlMemory =
+      std::make_shared<NativeExecutionByteBudget>(1u << 20);
 };
 
 // Created, held and destroyed on CONTROL. Only grant values go through the
