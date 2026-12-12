@@ -183,7 +183,7 @@ private:
     kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
         kj::AsyncInputStream& body, Response& response) override {
       KJ_REQUIRE(!used, "execution HTTP service already consumed"); used = true;
-      TrackedResponse tracked(response);
+      NativeExecutionResponse tracked(response, method == kj::HttpMethod::GET && headers.isWebSocket());
       kj::Maybe<kj::Exception> failure;
       try {
         co_await inner->request(method, url, headers, body, tracked).exclusiveJoin(owner->exit.addBranch());
@@ -203,22 +203,6 @@ private:
       co_return co_await kj::Promise<void>(error.clone());
     }
   private:
-    class TrackedResponse final: public Response {
-    public:
-      explicit TrackedResponse(Response& response): response(response) {}
-      kj::Own<kj::AsyncOutputStream> send(uint code, kj::StringPtr text, const kj::HttpHeaders& headers,
-          kj::Maybe<uint64_t> size) override {
-        KJ_REQUIRE(status == 0 && code >= 100 && code <= 599, "invalid execution response");
-        status = code;
-        return response.send(code, text, headers, size);
-      }
-      kj::Own<kj::WebSocket> acceptWebSocket(const kj::HttpHeaders&) override {
-        KJ_FAIL_REQUIRE("ordinary execution policy cannot upgrade");
-      }
-      uint16_t status = 0;
-    private:
-      Response& response;
-    };
     std::shared_ptr<IngressExecutionHttp> owner;
     kj::Own<kj::HttpService> inner;
     bool used = false;
