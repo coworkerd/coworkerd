@@ -643,7 +643,7 @@ void runHttp(unsigned mode, const std::string& code = "OUTBOUND_UNAVAILABLE") {
         KJ_REQUIRE(kj::runCatchingExceptions([&] { relay.wait(io.waitScope); }) != kj::none);
         KJ_REQUIRE(http.responses == 1 && http.status == 200 && http.bytes == "abc" && http.closed == 1);
         KJ_REQUIRE(state.failures == 1 && state.failure->responseStatus == 200 && state.completed == 0);
-        KJ_REQUIRE(state.outcome && state.outcome->first == 200 && state.outcome->second == state.limitCode,
+        KJ_REQUIRE(state.outcome.has_value() && state.outcome->first == 200 && state.outcome->second == state.limitCode,
             "the first outcome must retain the started status and CONTROL's process limit code");
       } else {
         timer.timeoutAfter(3 * kj::SECONDS, kj::mv(relay)).wait(io.waitScope);
@@ -663,7 +663,7 @@ void runHttp(unsigned mode, const std::string& code = "OUTBOUND_UNAVAILABLE") {
         KJ_REQUIRE(state.late == (mode == 3 ? 1 : 0));
         if (mode == 3) {
           KJ_REQUIRE(state.failure->code == code && state.failure->responseStatus == 200);
-          KJ_REQUIRE(state.outcome && state.outcome->first == 200 && state.outcome->second == state.limitCode,
+          KJ_REQUIRE(state.outcome.has_value() && state.outcome->first == 200 && state.outcome->second == state.limitCode,
               "late failure carries the completed response status to CONTROL for classification");
         }
         if (mode == 0 || mode == 3) { KJ_REQUIRE(state.failures == 0); }
