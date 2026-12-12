@@ -1783,7 +1783,10 @@ public:
       coworkerd::WebSocketFrameObservation frame, bool coalesced = false) {
     const auto delay = kj::max(timer.now() - frame.observedAt, 0 * kj::NANOSECONDS);
     const auto deadline = monotonicTimeMs() - (delay / kj::NANOSECONDS) / 1'000'000.0 + leaseConfig.ttlMs;
-    auto startLogEvent = [&] { nextLogEvent(invocationId); };
+    auto startLogEvent = [&] {
+      if (coalesced) advanceSocketLogEvent(invocationId, generation, frame.sequence);
+      else nextLogEvent(invocationId);
+    };
     const auto result = coalesced
         ? leases.receiveSocketProgress(invocationId, generation, frame.sequence, deadline, startLogEvent)
         : leases.receiveSocketMessage(invocationId, generation, frame.sequence, deadline, startLogEvent);
@@ -1809,6 +1812,24 @@ public:
     if (found != socketReports.end() && found->second.source == observation.source.get()) {
       receiveSocketMessage(id, found->second.generation, observation.through, true);
     }
+  }
+
+  void observeSocketLogEvents(const std::string& id) {
+    auto found = socketReports.find(id);
+    if (found == socketReports.end()) return;
+    const auto& report = found->second;
+    const auto* lease = leases.find(id);
+    if (lease == nullptr || lease->generation != report.generation || !lease->held || lease->requestLease->isClosed()) return;
+    // Source HTTP uses a different connection from Binding and progress RPCs.
+    // Advance only the log cursor here. The next Binding must still see the
+    // budget refill at the point where it was queued by the accepting loop.
+    advanceSocketLogEvent(id, report.generation, report.source->snapshot().latest.sequence);
+  }
+  void advanceSocketLogEvent(const std::string& id, InvocationLeaseGeneration generation, uint64_t through) {
+    auto found = socketReports.find(id);
+    if (found == socketReports.end() || generation != found->second.generation || through <= found->second.logThrough) return;
+    found->second.logThrough = through;
+    nextLogEvent(id);
   }
 
   // ---- A Worker's log lines: 256 KB an event ----
@@ -4519,6 +4540,7 @@ private:
   struct SocketReportSource {
     const coworkerd::WebSocketPolicyReports* source;
     InvocationLeaseGeneration generation;
+    uint64_t logThrough = 0;
   };
   std::map<std::string, SocketReportSource> socketReports;
   coworkerd::ExecutionBudgetReturns executionBudgetReturns{runtime.invocationMemoryBudget()};
@@ -10861,6 +10883,7 @@ private:
     }
     auto entries = coworkerd::json::field(json, "lines");
     KJ_REQUIRE(entries.isArray(), "a log post holds {workerId, versionId, invocationId, lines}");
+    if (!invocationId.empty()) server.observeSocketLogEvents(invocationId);
     std::string lines;
     uint64_t kept = 0, cut = 0;
     ServerCore::LogBudget own;

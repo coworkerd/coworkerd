@@ -435,7 +435,7 @@ void webSocketBindingRefill() {
       auto selected = mailbox.take(context.getParams().getTicket());
       ++queued;
       co_await gate.addBranch();
-      KJ_REQUIRE(selected && selected->bindingSocketObservation);
+      KJ_REQUIRE(selected != nullptr && selected->bindingSocketObservation.has_value());
       const auto& observation = *selected->bindingSocketObservation;
       KJ_REQUIRE(observation.source.get() == &reports);
       seen.push_back(observation.through.sequence);
@@ -481,7 +481,7 @@ void webSocketBindingRefill() {
   NativeExecutionOwner native(io.provider->getNetwork(), timer, background, 1, sockets, memory);
   auto mailbox = std::make_shared<SelectedIngressMailbox>();
   auto reports = WebSocketPolicyReports::reserve(memory);
-  KJ_REQUIRE(reports);
+  KJ_REQUIRE(reports != nullptr);
   AcceptingWebSocketReports socketReports;
   socketReports.open(invocation, reports);
   auto release = kj::newPromiseAndFulfiller<void>();

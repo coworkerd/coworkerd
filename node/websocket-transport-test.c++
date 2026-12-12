@@ -255,7 +255,7 @@ void relayCoalescedObservation(kj::WaitScope& wait) {
   auto closed = reports->snapshot();
   KJ_REQUIRE(closed.closed && closed.latest.sequence == latest.latest.sequence);
   const auto terminal = reports->takeTerminal();
-  KJ_REQUIRE(terminal && !terminal->abandoned && !reports->takeTerminal());
+  KJ_REQUIRE(terminal.has_value() && !terminal->abandoned && !reports->takeTerminal());
   reports.reset();
   KJ_REQUIRE(budget->snapshot() == NativeExecutionByteBudget::Totals{});
 }
