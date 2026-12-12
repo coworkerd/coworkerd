@@ -23,6 +23,7 @@
 #include <capnp/message.h>
 #include <kj/async-io.h>
 #include <kj/timer.h>
+#include <barrier>
 #include <poll.h>
 #include <sys/socket.h>
 #ifdef __linux__
@@ -540,6 +541,38 @@ struct DurableLogChannelTest {
     KJ_REQUIRE(!durableSocketRefusal(123, true).has_value());
     KJ_REQUIRE(durableSocketRefusal(124, true)->code == 1002);
     KJ_REQUIRE(durableSocketRefusal(0, false)->code == 1013);
+
+    DurableSocketFrameBudget shared(8);
+    std::barrier phase(3);
+    auto reserve = [&](bool& admitted) {
+      phase.arrive_and_wait();
+      auto reservation = shared.tryReserve(4);
+      admitted = reservation.has_value();
+      phase.arrive_and_wait();
+      phase.arrive_and_wait(); // Retain the winner until the reader observes the full budget.
+    };
+    bool first = false, second = false;
+    std::thread firstLoop(reserve, std::ref(first)), secondLoop(reserve, std::ref(second));
+    phase.arrive_and_wait();
+    phase.arrive_and_wait();
+    const auto heldBytes = shared.usedBytes(), refused = shared.refusals();
+    phase.arrive_and_wait();
+    firstLoop.join();
+    secondLoop.join();
+    KJ_REQUIRE(first != second && heldBytes == 8 && refused == 1 && shared.usedBytes() == 0,
+        "independent loops must share the same frame budget");
+
+    auto surviving = [] {
+      DurableSocketFrameBudget registry(8);
+      return registry.tryReserve(4);
+    }();
+    KJ_REQUIRE(surviving.has_value());
+    std::thread newOwner([credit = std::move(*surviving)] {
+      // Destroy the retained credit on this owner after the registry has ended.
+      (void)credit;
+    });
+    surviving.reset();
+    newOwner.join();
   }
 
   static void webSocketUploadBudget() {

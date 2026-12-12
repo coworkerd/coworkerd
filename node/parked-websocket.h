@@ -1,7 +1,9 @@
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -29,44 +31,57 @@ constexpr std::optional<DurableSocketRefusal> durableSocketRefusal(
   return std::nullopt;
 }
 
-// Shared by all home deliveries on the node's event loop. Charge the received
-// payload and room for its copy in HTTP-over-Cap'n Proto.
+// One budget for all home deliveries on this node. A reservation owns the
+// charge through an upload or a transport handoff, including across loops.
 class DurableSocketFrameBudget {
+  struct State {
+    explicit State(uint64_t limit): limit(limit) {}
+    const uint64_t limit;
+    std::atomic<uint64_t> used{0}, refused{0};
+  };
+
 public:
   class Reservation {
   public:
-    Reservation(Reservation&& other) noexcept
-        : budget(std::exchange(other.budget, nullptr)), bytes(other.bytes) {}
-    ~Reservation() { if (budget) budget->used -= bytes; }
+    Reservation(Reservation&&) noexcept = default;
+    ~Reservation() {
+      if (state) state->used.fetch_sub(bytes, std::memory_order_relaxed);
+    }
 
   private:
     friend class DurableSocketFrameBudget;
-    Reservation(DurableSocketFrameBudget& budget, uint64_t bytes): budget(&budget), bytes(bytes) {}
+    Reservation(std::shared_ptr<State> state, uint64_t bytes): state(std::move(state)), bytes(bytes) {}
 
-    DurableSocketFrameBudget* budget;
+    std::shared_ptr<State> state;
     uint64_t bytes;
   };
 
-  explicit DurableSocketFrameBudget(uint64_t limit): limit(limit) {}
+  explicit DurableSocketFrameBudget(uint64_t limit): state(std::make_shared<State>(limit)) {}
+  DurableSocketFrameBudget(const DurableSocketFrameBudget&) = delete;
+  DurableSocketFrameBudget& operator=(const DurableSocketFrameBudget&) = delete;
 
   std::optional<Reservation> tryReserve(uint64_t payloadBytes) {
-    if (payloadBytes > (limit - used) / 2) {
-      ++refused;
-      return std::nullopt;
+    auto used = state->used.load(std::memory_order_relaxed);
+    for (;;) {
+      // Charge the received payload and room for its HTTP-over-Cap'n Proto
+      // copy. Check the available space before multiplication.
+      if (payloadBytes > (state->limit - used) / 2) {
+        state->refused.fetch_add(1, std::memory_order_relaxed);
+        return std::nullopt;
+      }
+      const auto bytes = payloadBytes * 2;
+      if (state->used.compare_exchange_weak(used, used + bytes, std::memory_order_relaxed)) {
+        return Reservation(state, bytes);
+      }
     }
-    const auto bytes = payloadBytes * 2;
-    used += bytes;
-    return Reservation(*this, bytes);
   }
 
-  uint64_t limitBytes() const { return limit; }
-  uint64_t usedBytes() const { return used; }
-  uint64_t refusals() const { return refused; }
+  uint64_t limitBytes() const { return state->limit; }
+  uint64_t usedBytes() const { return state->used.load(std::memory_order_relaxed); }
+  uint64_t refusals() const { return state->refused.load(std::memory_order_relaxed); }
 
 private:
-  const uint64_t limit;
-  uint64_t used = 0;
-  uint64_t refused = 0;
+  const std::shared_ptr<State> state;
 };
 
 // Each relay owns this state on the node's event loop. The transport continues
