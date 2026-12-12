@@ -31,6 +31,7 @@ export const sessionLossOptions = {
 
 export async function sessionLossOutcomes(cluster) {
   const [node] = cluster.nodes;
+  const loops = await cluster.forwardingLoopCount(node);
   const tenant = await cluster.tenant(tenantName);
   await cluster.deploy(tenant, 'worker', `
     import { DurableObject } from 'cloudflare:workers';
@@ -132,7 +133,6 @@ export async function sessionLossOutcomes(cluster) {
     });
     // Receiving loops own separate sessions to this same process. Losing the
     // process must preserve the outcome of every call, on every such session.
-    const loops = Number(cluster.nodeEnvironment?.(node)?.COWORKERD_FORWARDING_LOOPS_FOR_TEST ?? 0);
     const sessions = new Map();
     for (const row of captured) {
       const {nodeOwner, owner, session, ownerIncarnation} = row.open;

@@ -130,11 +130,6 @@ const webSocketAdmissionOptions = {
   configureNode: () => ({ processPool: { count: 1 } }),
 };
 
-// Exact descriptor floors need a known loop count before the node starts.
-const exactDescriptorForwardingEnvironment = () => ({
-  COWORKERD_FORWARDING_LOOPS_FOR_TEST: process.env.COWORKERD_CLUSTER_DEFAULT_FORWARDING_LOOPS ?? '0',
-});
-
 function defaultSuites() {
   const regularCases = { 'ingress-placement-default': ingressPlacementDefault, ...cases };
   const placementCases = {
@@ -566,11 +561,12 @@ function defaultSuites() {
       fourNodes: true,
       budgetLifetime: placementHoldBudget,
       nodeComposeResources: (_node, environment) => {
-        const limit = placementHopDescriptorLimit(Number(environment.COWORKERD_FORWARDING_LOOPS_FOR_TEST ?? 0));
-        return { ulimits: { nofile: { soft: limit, hard: limit } } };
+        // A one-CPU quota gives the product default a predictable fixed cost.
+        const override = environment.COWORKERD_FORWARDING_LOOPS_FOR_TEST;
+        const limit = placementHopDescriptorLimit(Number(override ?? 1));
+        return { ...(override === undefined && { cpus: 1 }), ulimits: { nofile: { soft: limit, hard: limit } } };
       },
       nodeEnvironment: () => ({
-        ...exactDescriptorForwardingEnvironment(),
         COWORKERD_NODE_CPU_PERMILLE_FOR_TEST: '0',
       }),
       configureNode: node => ({
@@ -599,11 +595,11 @@ function defaultSuites() {
       options: {
         singleNode: true,
         ...(resource === 'memory' && { platformFixture: () => [], daemonSampleFixture: true }),
-        nodeEnvironment: exactDescriptorForwardingEnvironment,
         nodeComposeResources: (_node, environment) => {
-          const loops = Number(environment.COWORKERD_FORWARDING_LOOPS_FOR_TEST ?? 0);
+          const override = environment.COWORKERD_FORWARDING_LOOPS_FOR_TEST;
+          const loops = Number(override ?? 1);
           const limit = (resource === 'memory' ? 775 : 771) + forwardingFixedDescriptors(loops);
-          return { ulimits: { nofile: { soft: limit, hard: limit } } };
+          return { ...(override === undefined && { cpus: 1 }), ulimits: { nofile: { soft: limit, hard: limit } } };
         },
         // Allow a spare ordinary invocation and three places for the memory case, without idle preconnects.
         configureNode: () => ({

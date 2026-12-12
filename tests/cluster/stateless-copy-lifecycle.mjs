@@ -53,18 +53,20 @@ export async function statelessColdWait(cluster) {
     let calls = 0;
     export default { fetch() { return new Response(String(++calls)); } };
   `);
-  const loops = Number(cluster.nodeEnvironment?.(node)?.COWORKERD_FORWARDING_LOOPS_FOR_TEST ?? 0);
-  const clients = Array.from({ length: 3 }, () => pinnedIngress(cluster.urls[node], loops));
+  const loops = await cluster.forwardingLoopCount(node);
+  const diagnosticLoops = cluster.nodeEnvironment?.(node)?.COWORKERD_FORWARDING_LOOPS_FOR_TEST === undefined
+    ? undefined : loops;
+  const clients = Array.from({ length: 3 }, () => pinnedIngress(cluster.urls[node], diagnosticLoops));
   try {
-    // A missing route needs no Worker load. Observe each TCP connection's ingress
-    // owner before the cold-load gate can keep a call from returning headers.
+    // Establish each TCP connection without warming the Worker.
     for (const client of clients) await client.request('/missing-cold-owner-probe/worker');
     const gate = join(cluster.ordinaryJoinGate, 'hold.load');
     await writeFile(gate, '');
     const path = '/' + workerId;
-    const ingressOwners = [];
+    const callers = [];
+    const ingressOwners = new Map();
     const call = async (client = clients[0], signal = AbortSignal.timeout(20000)) => {
-      ingressOwners.push(client.owner);
+      callers.push(client);
       const { status, text } = await client.request(path, { signal });
       return { status, text };
     };
@@ -92,9 +94,12 @@ export async function statelessColdWait(cluster) {
         const opens = current.attempts.map((row, index) => {
           assert.equal(row.openAttempts?.length, 1, details);
           assert.equal(row.openAttempts[0].outcome, 'prepared', details);
-          assert.equal(row.openAttempts[0].nodeOwner, ingressOwners[index],
-            'each native receipt belongs to the ingress owner of its pinned call: ' + details);
-          return row.openAttempts[0];
+          const [open] = row.openAttempts;
+          const client = callers[index];
+          const known = client.owner ?? ingressOwners.get(client);
+          if (known !== undefined) assert.equal(open.nodeOwner, known, 'receipts retain the pinned owner: ' + details);
+          ingressOwners.set(client, open.nodeOwner);
+          return open;
         });
         const [firstOpen] = opens;
         const sessions = new Map();
@@ -145,6 +150,11 @@ export async function statelessColdWait(cluster) {
       assert.deepEqual(replies.map(reply => reply.status), [200, 200]);
       assert.deepEqual(replies.map(reply => reply.text).sort(), ['1', '2']);
       assert.deepEqual(await call(), { status: 200, text: '3' });
+      await eventually('the next receipt retains the first connection owner', async () => {
+        const { attempts } = await snapshot();
+        assert.equal(attempts.length, 4);
+        assert.equal(attempts.at(-1).openAttempts[0].nodeOwner, ingressOwners.get(clients[0]));
+      });
       const { owner } = initial.attempts[0].openAttempts[0];
       const sessions = [...new Map(remaining.attempts.map(row => {
         const {nodeOwner, session} = row.openAttempts[0];
@@ -526,7 +536,7 @@ export async function statelessStreamingBuffers(cluster) {
     assert.ok(lifecycle.residentWorkers.some(copy => copy.workerId === workerId));
   }, { timeout: 4000, interval: 40 });
   const node = cluster.nodes[0];
-  const loops = Number(cluster.nodeEnvironment?.(node)?.COWORKERD_FORWARDING_LOOPS_FOR_TEST ?? 0);
+  const loops = await cluster.forwardingLoopCount(node);
   const count = Math.max(2, loops + 1); // At least two calls must share a dialing owner.
   const before = (await cluster.state(node)).executions.reduce((max, row) => Math.max(max, row.sequence), 0);
   const expected = Buffer.alloc(512 * 1024, 0x61);

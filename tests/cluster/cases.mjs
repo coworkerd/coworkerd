@@ -275,14 +275,14 @@ async function webSocketAdmission(cluster, { handshakesOnly = false } = {}) {
     };
     const [soft, hard] = await descriptorLimits(otherNode, otherState);
     const { count, quarantineProcesses } = otherState.processes.configuration;
-    const fixedDescriptors = (member, state) => {
+    const fixedDescriptors = async (member, state) => {
       const { count, quarantineProcesses, durableProcesses } = state.processes.configuration;
-      const loops = Number(cluster.nodeEnvironment?.(member)?.COWORKERD_FORWARDING_LOOPS_FOR_TEST ?? 0);
+      const loops = await cluster.forwardingLoopCount(member);
       const forwarding = forwardingFixedDescriptors(loops);
       // A durable generation owns both ends of its cross-owner parent wake pipe.
       return 512 + 128 * (count + quarantineProcesses + 1 + durableProcesses) + 2 * durableProcesses + forwarding;
     };
-    const fixed = fixedDescriptors(otherNode, otherState);
+    const fixed = await fixedDescriptors(otherNode, otherState);
     assert.equal(otherState.webSockets.limitPerNode, Math.floor((hard - fixed - count - quarantineProcesses) / 2));
     const defaultSoft = Math.max(1024, fixed + count + quarantineProcesses + 2 * otherState.webSockets.limitPerNode);
     assert.equal(soft, defaultSoft, 'the default raises the soft limit for the descriptor-backed ceiling');
@@ -1442,7 +1442,9 @@ async function durableIdleSharedReopen(cluster) {
       match => match[1]);
   };
 
-  const loops = Number(cluster.nodeEnvironment?.(node)?.COWORKERD_FORWARDING_LOOPS_FOR_TEST ?? 0);
+  const loops = await cluster.forwardingLoopCount(node);
+  const diagnosticLoops = cluster.nodeEnvironment?.(node)?.COWORKERD_FORWARDING_LOOPS_FOR_TEST === undefined
+    ? undefined : loops;
   const ownerCount = loops || 1;
   const sessions = new Map();
   const clients = new Map();
@@ -1463,7 +1465,7 @@ async function durableIdleSharedReopen(cluster) {
       const row = fresh[0];
       observed.add(row.invocationId);
       const open = row.openAttempts[0];
-      assert.equal(open.nodeOwner, owner, 'native receipt matches this connection\'s ingress owner');
+      if (owner !== undefined) assert.equal(open.nodeOwner, owner, 'native receipt matches the diagnostic owner');
       assert.ok(Number.isInteger(open.nodeOwner) &&
         (loops ? open.nodeOwner >= 1 && open.nodeOwner <= loops : open.nodeOwner === 0));
       const previous = sessions.get(open.nodeOwner);
@@ -1471,10 +1473,11 @@ async function durableIdleSharedReopen(cluster) {
         assert.equal(row.processGeneration, previous.processGeneration);
         assert.deepEqual([open.owner, open.ownerIncarnation, open.session, open.sequence],
           [previous.owner, previous.ownerIncarnation, previous.session, previous.sequence + 1]);
+        if (reopened) assert.equal(clients.get(open.nodeOwner), client, 'the same socket retained its receiving owner');
       } else {
         assert.equal(reopened, false, 'every receiving owner must be warm before retirement');
         assert.equal(open.sequence, 1);
-        clients.set(owner, client);
+        clients.set(open.nodeOwner, client);
       }
       sessions.set(open.nodeOwner, {...open, processGeneration: row.processGeneration});
       assert.deepEqual(await registrations(), Array.from({ length: sessions.size },
@@ -1485,7 +1488,7 @@ async function durableIdleSharedReopen(cluster) {
     // Keep one connection for every configured owner across retirement. A
     // bounded sampling failure must not silently qualify a single-owner run.
     for (let index = 0; index < 64 && sessions.size < ownerCount; ++index) {
-      const client = pinnedIngress(cluster.urls[node], loops);
+      const client = pinnedIngress(cluster.urls[node], diagnosticLoops);
       openedClients.push(client);
       await observeCall(client);
     }
@@ -1537,6 +1540,7 @@ async function durableIdleSharedReopen(cluster) {
 
 async function durableHomeReuse(cluster, placeWaiter = false) {
   const [owner] = cluster.nodes;
+  const loops = await cluster.forwardingLoopCount(owner);
   const cpuMax = (await cluster.compose(['exec', '-T', owner, 'cat', '/sys/fs/cgroup/cpu.max'])).trim();
   const [quota, period] = cpuMax.split(/\s+/).map(Number);
   assert.ok(quota > 0 && period > 0 && quota === 2 * period, `two-CPU limit is active: ${cpuMax}`);
@@ -1709,7 +1713,7 @@ async function durableHomeReuse(cluster, placeWaiter = false) {
       await unlink(settling);
       if (replacementStarted !== undefined) console.log(JSON.stringify({
         event: 'durable-home-reuse-gate-time', placeWaiter,
-        forwardingLoops: Number(cluster.nodeEnvironment?.(owner)?.COWORKERD_FORWARDING_LOOPS_FOR_TEST ?? 0),
+        forwardingLoops: loops,
         replacementToUnlinkMs: performance.now() - replacementStarted,
       }));
     }
@@ -1727,7 +1731,6 @@ async function durableHomeReuse(cluster, placeWaiter = false) {
       // independently from successful native receipts, not the socket counter.
       const sessions = new Map();
       const homes = new Set();
-      const loops = Number(cluster.nodeEnvironment?.(owner)?.COWORKERD_FORWARDING_LOOPS_FOR_TEST ?? 0);
       for (const tenant of [second, third]) {
         const rows = executions.filter(row => row.kind === 'durable' &&
           row.target === `${tenant.name}/worker@v1` && row.dispatched);
@@ -1874,6 +1877,7 @@ async function durableResponseCredit(cluster) {
 
 async function durableProcessSelectionRefusal(cluster) {
   const [owner] = cluster.nodes;
+  const loops = await cluster.forwardingLoopCount(owner);
   const tenant = await cluster.tenant('durable-selection-refusal');
   const { databases } = await createDatabaseHomes(cluster, tenant, new Map([[owner, 1]]));
   const [db] = databases.get(owner);
@@ -1961,7 +1965,6 @@ async function durableProcessSelectionRefusal(cluster) {
     assertDurableResourceAdmission(snapshot);
     const { processes } = snapshot;
     const memory = processes.nativeExecutionMemory;
-    const loops = Number(cluster.nodeEnvironment?.(owner)?.COWORKERD_FORWARDING_LOOPS_FOR_TEST ?? 0);
     assert.equal(memory.durableAttemptRecordBytes, 4096);
     assert.ok(Number.isSafeInteger(memory.mailboxAttemptRecordBytes) && memory.mailboxAttemptRecordBytes > 0);
     // A retained receiving HTTP service also keeps its prepaid native reports,
