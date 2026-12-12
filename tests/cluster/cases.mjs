@@ -9,6 +9,7 @@ import { createConnection } from 'node:net';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { assertStatus, eventually, json, request } from './cluster.mjs';
+import { forwardingFixedDescriptors } from './descriptor-budget.mjs';
 import { trialLoadLimits, versionUploadLimits, versionActivationConcurrency } from './version-upload-limits.mjs';
 import { nodeModuleVerdicts } from './node-module-verdicts.mjs';
 import { nodeModuleGuide } from './node-module-guide.mjs';
@@ -277,9 +278,7 @@ async function webSocketAdmission(cluster, { handshakesOnly = false } = {}) {
     const fixedDescriptors = (member, state) => {
       const { count, quarantineProcesses, durableProcesses } = state.processes.configuration;
       const loops = Number(cluster.nodeEnvironment?.(member)?.COWORKERD_FORWARDING_LOOPS_FOR_TEST ?? 0);
-      assert.ok(Number.isInteger(loops) && loops >= 0 && loops <= 16);
-      // Extra listeners, both ends of CONTROL channels, and event-loop/wake FDs.
-      const forwarding = loops === 0 ? 0 : 2 * (loops - 1) + 2 * loops + loops + 4 * loops;
+      const forwarding = forwardingFixedDescriptors(loops);
       // A durable generation owns both ends of its cross-owner parent wake pipe.
       return 512 + 128 * (count + quarantineProcesses + 1 + durableProcesses) + 2 * durableProcesses + forwarding;
     };

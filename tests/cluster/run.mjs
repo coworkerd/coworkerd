@@ -415,7 +415,12 @@ function defaultSuites() {
       singleNode: true,
       configureNode: () => ({ idleEvictMs: 2500, placement: { idleMs: 500 }, quarantineProcesses: 0, processPool: { ordinaryCopyLingerMs: 100 } }),
     } },
-    { selected: [['stateless-streaming-buffers', statelessStreamingBuffers]], options: { singleNode: true } },
+    { selected: [['stateless-streaming-buffers', statelessStreamingBuffers]], options: {
+      singleNode: true,
+      // Count only the sessions exercised by this streaming fixture. A load
+      // check can retain an independent CONTROL session beside the loop sessions.
+      configureNode: () => ({ loadCheck: false }),
+    } },
     ...Object.entries(leaseCases).map(([name, test]) => ({
       selected: [[name, test]], options: {
         configureNode: requestLeaseNode,
@@ -547,9 +552,10 @@ function defaultSuites() {
     { selected: [['ingress-placement-hop-limit', ingressPlacementHopLimit]], options: {
       fourNodes: true,
       budgetLifetime: placementHoldBudget,
-      nodeComposeResources: { ulimits: { nofile: {
-        soft: placementHopDescriptorLimit, hard: placementHopDescriptorLimit,
-      } } },
+      nodeComposeResources: (_node, environment) => {
+        const limit = placementHopDescriptorLimit(Number(environment.COWORKERD_FORWARDING_LOOPS_FOR_TEST ?? 0));
+        return { ulimits: { nofile: { soft: limit, hard: limit } } };
+      },
       nodeEnvironment: () => ({
         COWORKERD_NODE_CPU_PERMILLE_FOR_TEST: '0',
       }),
