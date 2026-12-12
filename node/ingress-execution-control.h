@@ -54,6 +54,9 @@ public:
   virtual kj::Own<kj::HttpService> handoffUpgrade(kj::Own<kj::HttpService>) {
     KJ_FAIL_REQUIRE("this preparation does not support an upgrade handoff");
   }
+  virtual void bindSocketOutput(v1::rpc::ManagedSocketOutput::Client) {
+    KJ_FAIL_REQUIRE("this preparation has no managed socket output");
+  }
   virtual void withdrawUpgrade() { KJ_FAIL_REQUIRE("this preparation has no upgrade handoff"); }
   virtual kj::Maybe<kj::Function<void()>> upgradeResponseComplete() { return kj::none; }
   virtual OpenedAcceptingWebSocket openWebSocket(kj::StringPtr, v1::rpc::IngressExecutionControl::AcceptingWebSocket::Client,

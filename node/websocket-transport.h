@@ -148,13 +148,21 @@ private:
 // The relay owns the transport through completion of each queued write.
 class WebSocketWriter {
 public:
+  class Output {
+  public:
+    virtual ~Output() noexcept(false) = default;
+    virtual kj::Promise<void> write(kj::WebSocket::Message message) = 0;
+  };
+  void setOutput(kj::Own<Output> owner) { output = kj::mv(owner); }
+  void clearOutput() { output = nullptr; }
   WebSocketWriter(): last(kj::Promise<void>(kj::READY_NOW).fork()), closed(false), closeCode(0) {}
   // The queue owns a pending write even if the RPC waiting for it is canceled.
   // Keep its handoff guard on the write itself through backpressure.
   template <typename... Guards>
   kj::Promise<void> send(kj::WebSocket& socket, kj::WebSocket::Message message, Guards&&... guards) {
     if (closed) return kj::READY_NOW;
-    return enqueue([&socket, message = kj::mv(message)]() mutable -> kj::Promise<void> {
+    return enqueue([this, &socket, message = kj::mv(message)]() mutable -> kj::Promise<void> {
+      if (output.get()) return output->write(kj::mv(message));
       KJ_SWITCH_ONEOF(message) {
         KJ_CASE_ONEOF(text, kj::String) { return socket.send(text).attach(kj::mv(text)); }
         KJ_CASE_ONEOF(bytes, kj::Array<kj::byte>) { return socket.send(bytes).attach(kj::mv(bytes)); }
@@ -168,7 +176,8 @@ public:
     closed = true;
     closeCode = code;
     closeReason = reason;
-    return enqueue([&socket, code, reason = kj::str(kj::arrayPtr(reason.data(), reason.size()))]() mutable {
+    return enqueue([this, &socket, code, reason = kj::str(kj::arrayPtr(reason.data(), reason.size()))]() mutable {
+      if (output.get()) return output->write(kj::WebSocket::Close{code, kj::mv(reason)});
       return socket.close(code, reason).attach(kj::mv(reason));
     });
   }
@@ -183,6 +192,7 @@ private:
     last = next.fork();
     return last.addBranch();
   }
+  kj::Own<Output> output;
   kj::ForkedPromise<void> last;
   bool closed;
   uint16_t closeCode;

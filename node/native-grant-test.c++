@@ -824,14 +824,21 @@ void socketOutput(kj::WaitScope& wait) {
   capnp::MallocMessageBuilder arena;
   auto command = arena.initRoot<rpc::ThreadedSocketFrame>();
   auto channel = kj::newWebSocketPipe();
+  auto previous = kj::newWebSocketPipe();
+  auto slot = std::make_shared<ManagedSocketWriteSlot>();
+  auto endpoint = std::make_shared<ManagedSocketWriteOwner::Endpoint>();
+  endpoint->socket = kj::mv(channel.ends[0]);
+  rpc::ManagedSocketOutput::Client owner(kj::heap<ManagedSocketWriteOwner>(slot, endpoint));
   WebSocketWriter writer;
+  writer.setOutput(kj::heap<ManagedSocketOutput>(slot, kj::cp(owner)));
+  auto oldRead = previous.ends[1]->receive();
   for (bool text: {true, false}) {
     auto payload = kj::heapArray<kj::byte>(300);
     for (size_t i = 0; i < payload.size(); ++i) payload[i] = i % 119;
     if (text) command.setText(kj::str(payload.asChars()));
     else command.setBinary(payload);
     auto output = copyManagedSocketOutput(command.asReader(), memory);
-    auto pending = writer.send(*channel.ends[0], kj::mv(KJ_ASSERT_NONNULL(output)));
+    auto pending = writer.send(*previous.ends[0], kj::mv(KJ_ASSERT_NONNULL(output)));
     KJ_REQUIRE(!pending.poll(wait));
     KJ_REQUIRE(memory->snapshot() != idle && copyManagedSocketOutput(command.asReader(), memory) == kj::none,
         "a pending managed write must hold node credit until the client reads");
@@ -854,15 +861,52 @@ void socketOutput(kj::WaitScope& wait) {
   command.setText("queued");
   {
     auto output = copyManagedSocketOutput(command.asReader(), memory);
-    auto pending = writer.send(*channel.ends[0], kj::mv(KJ_ASSERT_NONNULL(output)));
+    auto pending = writer.send(*previous.ends[0], kj::mv(KJ_ASSERT_NONNULL(output)));
     KJ_REQUIRE(!pending.poll(wait));
   }
   KJ_REQUIRE(memory->snapshot() != idle, "canceling a waiter released a queued frame");
-  auto closed = writer.close(*channel.ends[0], 1000, "done");
+  auto closed = writer.close(*previous.ends[0], 1000, "done");
   KJ_REQUIRE(channel.ends[1]->receive().wait(wait).get<kj::String>() == "queued");
   KJ_REQUIRE(channel.ends[1]->receive().wait(wait).get<kj::WebSocket::Close>().code == 1000);
   closed.wait(wait);
   KJ_REQUIRE(memory->snapshot() == idle);
+  KJ_REQUIRE(!oldRead.poll(wait), "managed output bypassed the accepting owner");
+
+  // A duplicate command cannot claim the next write, even when the same
+  // invocation still has a live socket.
+  auto old = slot->put(kj::str("discarded"));
+  slot->discard(old);
+  auto current = slot->put(kj::str("retained"));
+  auto stale = owner.writeRequest();
+  stale.setTicket(old);
+  KJ_REQUIRE(kj::runCatchingExceptions([&] { stale.send().wait(wait); }) != kj::none);
+  KJ_REQUIRE(slot->take(current).get<kj::String>() == "retained");
+
+  // Detachment cancels an in-flight write and releases its memory. A late
+  // command cannot redirect itself to the socket installed by handoff.
+  auto blocked = kj::newWebSocketPipe();
+  auto target = std::make_shared<ManagedSocketWriteOwner::Endpoint>();
+  target->socket = kj::mv(blocked.ends[0]);
+  rpc::ManagedSocketOutput::Client remote(kj::heap<ManagedSocketWriteOwner>(slot, target));
+  ManagedSocketOutput pendingOutput(slot, kj::cp(remote));
+  auto bytes = kj::heapArray<kj::byte>(300);
+  command.setBinary(bytes);
+  auto frame = copyManagedSocketOutput(command.asReader(), memory);
+  auto pending = pendingOutput.write(kj::mv(KJ_ASSERT_NONNULL(frame)));
+  KJ_REQUIRE(!pending.poll(wait) && memory->snapshot() != idle);
+  target->detach();
+  KJ_REQUIRE(kj::runCatchingExceptions([&] { pending.wait(wait); }) != kj::none);
+  KJ_REQUIRE(memory->snapshot() == idle, "detached managed write retained credit");
+  target.reset();
+  auto late = pendingOutput.write(kj::str("late"));
+  KJ_REQUIRE(kj::runCatchingExceptions([&] { late.wait(wait); }) != kj::none);
+
+  WebSocketWriter adopted;
+  adopted.setOutput(kj::heap<ManagedSocketOutput>(slot, kj::mv(remote)));
+  adopted.clearOutput();
+  auto sent = adopted.send(*previous.ends[0], kj::str("new leg"));
+  KJ_REQUIRE(oldRead.wait(wait).get<kj::String>() == "new leg");
+  sent.wait(wait);
 }
 
 void socketInput() {

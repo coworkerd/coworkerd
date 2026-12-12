@@ -357,6 +357,7 @@ public:
   kj::Promise<void> handoffUpgrade(HandoffUpgradeContext context) override {
     KJ_REQUIRE(!failed && !completed && !upgradeHandedOff && !socketOpened && context.getParams().hasHttp(),
         "execution cannot hand off HTTP ownership twice");
+    if (context.getParams().hasOutput()) policy->bindSocketOutput(context.getParams().getOutput());
     auto service = policy->handoffUpgrade(factory.capnpToKj(
         context.getParams().getHttp(), {}, policy->upgradeResponseComplete()));
     upgradeHandedOff = true;
@@ -1279,6 +1280,23 @@ private:
   const bool ownsCallerLease;
 };
 
+class BindingSocketResponse final: public kj::HttpService::Response {
+public:
+  explicit BindingSocketResponse(Response& downstream): downstream(downstream) {}
+  kj::Own<kj::AsyncOutputStream> send(uint status, kj::StringPtr text, const kj::HttpHeaders& headers,
+      kj::Maybe<uint64_t> size) override {
+    return downstream.send(status, text, headers, size);
+  }
+  kj::Own<kj::WebSocket> acceptWebSocket(const kj::HttpHeaders& headers) override {
+    KJ_REQUIRE(!endpoint->socket.get());
+    endpoint->socket = downstream.acceptWebSocket(headers);
+    return kj::attachRef(*endpoint->socket, kj::defer([state = endpoint] { state->detach(); }));
+  }
+  std::shared_ptr<ManagedSocketWriteOwner::Endpoint> endpoint = std::make_shared<ManagedSocketWriteOwner::Endpoint>();
+private:
+  Response& downstream;
+};
+
 class AcceptingIngressAttempt final: public std::enable_shared_from_this<AcceptingIngressAttempt> {
 public:
   AcceptingIngressAttempt(std::shared_ptr<const SelectedIngressRequest> selected,
@@ -1613,12 +1631,14 @@ public:
       KJ_DEFER(releaseRequest());
       // #438 replaces this compatibility round trip with its socket owner.
       // The native event is already open: pass its HTTP capability exactly once.
+      BindingSocketResponse downstream(response);
       auto compatibility = co_await policy->handoffUpgrade(
-          factory.capnpToKj(http.getHttp()).attach(kj::mv(http)));
+          factory.capnpToKj(http.getHttp()).attach(kj::mv(http)),
+          kj::heap<ManagedSocketWriteOwner>(selected->attempts->socketOutput(), downstream.endpoint));
       KJ_REQUIRE(clientState != nullptr && clientState->controlOwnsHttp(), "upgrade has no CONTROL ownership");
       release = {}; opened.httpEvents = {}; opened.responseCompleted = {};
       opened.sqlClientDisconnected = {};
-      co_return co_await compatibility->request(method, url, headers, body, response);
+      co_return co_await compatibility->request(method, url, headers, body, downstream);
     }
     auto hooks = policy->hooks();
     if (bindingUpgrade) {

@@ -4,6 +4,7 @@
 #include "coworkerd.capnp.h"
 #include <cstring>
 #include <functional>
+#include <mutex>
 #include "managed-websocket-upload.h"
 #include "websocket-transport.h"
 #include "object-response.h"
@@ -37,6 +38,84 @@ inline kj::Maybe<kj::WebSocket::Message> copyManagedSocketOutput(
   }
   return kj::none;
 }
+
+// Only the owned payload moves across loops. The source is either the copy
+// above, a bounded automatic reply, or a close. No borrowed arena or socket
+// crosses with it. The serial writer waits for each command before the next.
+class ManagedSocketWriteSlot {
+public:
+  uint64_t put(kj::WebSocket::Message message) {
+    std::lock_guard lock(mutex);
+    KJ_REQUIRE(!frame && last != UINT64_MAX, "overlapping managed socket writes");
+    frame.emplace(kj::mv(message));
+    return ++last;
+  }
+  kj::WebSocket::Message take(uint64_t ticket) {
+    std::lock_guard lock(mutex);
+    KJ_REQUIRE(frame.has_value() && ticket == last, "stale managed socket write");
+    auto value = kj::mv(*frame);
+    frame.reset();
+    return value;
+  }
+  void discard(uint64_t ticket) {
+    std::lock_guard lock(mutex);
+    if (ticket == last) frame.reset();
+  }
+private:
+  std::mutex mutex;
+  uint64_t last = 0;
+  std::optional<kj::WebSocket::Message> frame;
+};
+
+class ManagedSocketOutput final: public WebSocketWriter::Output {
+public:
+  ManagedSocketOutput(std::shared_ptr<ManagedSocketWriteSlot> slot, v1::rpc::ManagedSocketOutput::Client owner)
+      : slot(std::move(slot)), owner(kj::mv(owner)) {}
+  kj::Promise<void> write(kj::WebSocket::Message message) override {
+    const auto ticket = slot->put(kj::mv(message));
+    KJ_DEFER(slot->discard(ticket));
+    auto request = owner.writeRequest();
+    request.setTicket(ticket);
+    co_await request.send();
+  }
+private:
+  std::shared_ptr<ManagedSocketWriteSlot> slot;
+  v1::rpc::ManagedSocketOutput::Client owner;
+};
+
+// The response owns this endpoint. A late command cannot retain the HTTP
+// request or select a replacement socket by invocation ID.
+class ManagedSocketWriteOwner final: public v1::rpc::ManagedSocketOutput::Server {
+public:
+  struct Endpoint {
+    kj::Own<kj::WebSocket> socket;
+    kj::Canceler writes;
+
+    void detach() {
+      writes.cancel(KJ_EXCEPTION(DISCONNECTED, "managed WebSocket detached"));
+      socket = nullptr;
+    }
+  };
+  ManagedSocketWriteOwner(std::shared_ptr<ManagedSocketWriteSlot> slot, std::weak_ptr<Endpoint> endpoint)
+      : slot(std::move(slot)), endpoint(std::move(endpoint)) {}
+  kj::Promise<void> write(WriteContext context) override {
+    auto message = slot->take(context.getParams().getTicket());
+    auto live = endpoint.lock();
+    if (!live || !live->socket.get()) return KJ_EXCEPTION(DISCONNECTED, "managed WebSocket is no longer attached");
+    auto& socket = *live->socket;
+    KJ_SWITCH_ONEOF(message) {
+      KJ_CASE_ONEOF(text, kj::String) { return live->writes.wrap(socket.send(text).attach(kj::mv(text))); }
+      KJ_CASE_ONEOF(bytes, kj::Array<kj::byte>) { return live->writes.wrap(socket.send(bytes).attach(kj::mv(bytes))); }
+      KJ_CASE_ONEOF(close, kj::WebSocket::Close) {
+        return live->writes.wrap(socket.close(close.code, close.reason).attach(kj::mv(close.reason)));
+      }
+    }
+    KJ_UNREACHABLE;
+  }
+private:
+  std::shared_ptr<ManagedSocketWriteSlot> slot;
+  std::weak_ptr<Endpoint> endpoint;
+};
 
 // The registry stays on CONTROL. Resolve a weak reference to the original
 // relay on each call, never a fresh registry lookup with a reused id.

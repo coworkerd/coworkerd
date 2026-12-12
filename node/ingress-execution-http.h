@@ -47,10 +47,12 @@ public:
 
   kj::Promise<void> whenExited() { return exit.addBranch(); }
   v1::rpc::IngressExecutionControl::Client socketControl() { return kj::cp(control); }
-  kj::Promise<kj::Own<kj::HttpService>> handoffUpgrade(kj::Own<kj::HttpService> native) {
+  kj::Promise<kj::Own<kj::HttpService>> handoffUpgrade(kj::Own<kj::HttpService> native,
+      v1::rpc::ManagedSocketOutput::Client output) {
     KJ_REQUIRE(!wrapped && !classified && !completed, "execution HTTP ownership already consumed");
     wrapped = true;
     auto request = control.handoffUpgradeRequest();
+    request.setOutput(kj::mv(output));
     request.setHttp(factory.kjToCapnp(kj::mv(native)));
     auto reply = co_await request.send();
     KJ_REQUIRE(reply.hasHttp(), "upgrade handoff did not return its HTTP service");

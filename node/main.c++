@@ -581,6 +581,7 @@ struct AdmissionSlot {
   std::optional<ObjectActivity> objectActivity;
   std::string durableDefinition;
   std::optional<SocketHandoffParent> socketHandoffParent;
+  kj::Own<coworkerd::WebSocketWriter::Output> socketOutput;
   std::optional<PeerSocketHandoffOffer> peerSocketHandoff;
   std::function<void(uint status, const std::string& code)> outcome;
   // Only the platform runtime receives this receipt. A tenant response cannot
@@ -5156,6 +5157,10 @@ public:
     managedInput->attachmentPipe = kj::mv(inner);
     return managedInput;
   }
+  void setManagedOutput(kj::Own<coworkerd::WebSocketWriter::Output> output) {
+    KJ_REQUIRE(managedInput != nullptr && !started);
+    outerWriter.setOutput(kj::mv(output));
+  }
   void watchHandoffOffer(std::string offer) {
     if (offer.empty()) return;
     managedInput->local = std::make_unique<ManagedInput::LocalHandoff>();
@@ -5256,6 +5261,9 @@ public:
       std::unique_ptr<HandoffRead> nextClientRead = {}, WebSocketRelay* previous = nullptr) {
     auto& local = *managedInput->local;
     KJ_ASSERT(readyForLocalHandoff(previous) && !alsoIngress);
+    // Both directions are drained. Retire the Binding writer before installing
+    // the public socket so no subsequent frame can reach the previous leg.
+    outerWriter.clearOutput();
     managedInput->reader.adopt(std::move(nextClientRead));
     local.forwarded = !ingressAt.has_value();
     // Current managed delivery events report their own limits. The opening
@@ -6094,6 +6102,7 @@ private:
     if (nodeTransport) {
       managedInput = relay->useNodeTransport(std::strtoull(server.epoch().c_str(), nullptr, 10),
           server.socketDispatch(), slot->durableDefinition, *decision.managedFacet);
+      relay->setManagedOutput(kj::mv(slot->socketOutput));
       relay->watchHandoffOffer(std::exchange(handoffOffer, {}));
       relay->watchPeerHandoffOffer(std::exchange(slot->peerSocketHandoff, std::nullopt));
     }
@@ -10020,8 +10029,13 @@ private:
 class LocalBindingExecutionPolicy final: public coworkerd::IngressExecutionPolicy {
 public:
   LocalBindingExecutionPolicy(ServerCore& server, const kj::HttpHeaderTable& headers,
-      std::shared_ptr<AdmissionSlot> slot, std::string target)
-      : server(server), headers(headers), slot(std::move(slot)), target(std::move(target)) {}
+      std::shared_ptr<AdmissionSlot> slot, std::string target,
+      std::shared_ptr<coworkerd::IngressAttemptMailbox> attempts = {})
+      : server(server), headers(headers), slot(std::move(slot)), target(std::move(target)), attempts(std::move(attempts)) {}
+  void bindSocketOutput(rpc::ManagedSocketOutput::Client output) override {
+    KJ_REQUIRE(attempts != nullptr && slot->durable && !slot->socketOutput.get());
+    slot->socketOutput = kj::heap<coworkerd::ManagedSocketOutput>(attempts->socketOutput(), kj::mv(output));
+  }
   ~LocalBindingExecutionPolicy() noexcept(false) {
     if (rpcStarted && !rpcReleased) server.observeRpcReleased();
   }
@@ -10138,6 +10152,7 @@ private:
   bool rpcStarted = false, rpcReleased = false;
   uint64_t rpcCallsReported = 0;
   std::shared_ptr<coworkerd::BindingUpgradeControl> upgrade;
+  std::shared_ptr<coworkerd::IngressAttemptMailbox> attempts;
 };
 
 // A remote Binding owns no native admission slot on the caller's node.
@@ -10220,10 +10235,11 @@ public:
         durable(durable) {}
 
   kj::Promise<OpenEvent> openOnOwner(coworkerd::IngressAttemptOpener& opener, bool& nativeOpened,
-      ServerCore::RootPreparation preparation, std::shared_ptr<AdmissionSlot> slot, std::string target) {
+      ServerCore::RootPreparation preparation, std::shared_ptr<AdmissionSlot> slot, std::string target,
+      std::shared_ptr<coworkerd::IngressAttemptMailbox> attempts = {}) {
     auto grant = server.releaseBindingExecution(preparation);
     KJ_REQUIRE(grant.has_value(), "local execution requires an owned native grant");
-    auto policy = kj::heap<LocalBindingExecutionPolicy>(server, headerTable, slot, target);
+    auto policy = kj::heap<LocalBindingExecutionPolicy>(server, headerTable, slot, target, std::move(attempts));
     kj::Maybe<kj::Exception> failure;
     try { co_await opener.open({std::move(*grant), kj::mv(policy)}); }
     catch (const kj::Exception& error) { failure = error.clone(); }
@@ -10280,7 +10296,7 @@ public:
         ? (presented > 0 ? presented : server.rootDeadline()) : 0;
     bool nativeOpened = false;
     auto localOpen = [&](ServerCore::RootPreparation preparation, std::shared_ptr<AdmissionSlot> slot) {
-      return openOnOwner(opener, nativeOpened, kj::mv(preparation), std::move(slot), target);
+      return openOnOwner(opener, nativeOpened, kj::mv(preparation), std::move(slot), target, selected->attempts);
     };
     auto openPeer = [&](std::string node, coworkerd::RemotePeerAttempt attempt,
         std::shared_ptr<coworkerd::RequestLease> caller) -> kj::Promise<InvocationAttempt> {
@@ -13714,7 +13730,7 @@ public:
         server.observePeerLegacyFallback();
         co_return server.startExecutionPreparation(kj::mv(preparation));
       }
-      auto policy = kj::heap<LocalBindingExecutionPolicy>(server, headerTable, slot, slot->process->workerId);
+      auto policy = kj::heap<LocalBindingExecutionPolicy>(server, headerTable, slot, slot->process->workerId, selected->attempts);
       kj::Maybe<kj::Exception> failure;
       try { co_await opener->open({std::move(*grant), kj::mv(policy)}); }
       catch (const kj::Exception& error) { failure = error.clone(); }

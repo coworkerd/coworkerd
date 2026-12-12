@@ -1391,7 +1391,7 @@ interface IngressExecutionControl {
   struct RpcFailureCount { code @0 :Text; count @1 :UInt64; }
   # Temporary Binding upgrade adapter; #438 removes it when the socket
   # registry moves. Reuses the prepared native HTTP capability, never opens.
-  handoffUpgrade @5 (http :HttpService) -> (http :HttpService);
+  handoffUpgrade @5 (http :HttpService, output :ManagedSocketOutput) -> (http :HttpService);
   withdrawUpgrade @6 () -> ();
   # The accepting owner retains the native and client sockets. Only the
   # Worker 101 metadata and a close command capability reach CONTROL.
@@ -1496,6 +1496,12 @@ interface PeerControl {
     legacy @2;
     capacity @3;
   }
+}
+
+# Private to this upgrade. The ticket moves one already charged output
+# buffer to the accepting owner. Acknowledgement follows the socket write.
+interface ManagedSocketOutput {
+  write @0 (ticket :UInt64) -> ();
 }
 
 # Private to a single managed socket. Compare text on the decoder owner.

@@ -70,6 +70,11 @@ inline std::string ingressPath(const std::string& url) { return url.substr(0, ur
 // selected request's ingress credit covers this fixed-size mailbox.
 class IngressAttemptMailbox {
 public:
+  std::shared_ptr<ManagedSocketWriteSlot> socketOutput() {
+    std::lock_guard lock(mutex);
+    if (!output) output = std::make_shared<ManagedSocketWriteSlot>();
+    return output;
+  }
   uint64_t put(ExecutionGrantHandoff::Receiver receiver) {
     std::lock_guard lock(mutex);
     KJ_REQUIRE(!pending && next != UINT64_MAX, "overlapping ingress placement attempts");
@@ -97,6 +102,7 @@ private:
   std::mutex mutex;
   uint64_t next = 0;
   std::optional<ExecutionGrantHandoff::Receiver> pending;
+  std::shared_ptr<ManagedSocketWriteSlot> output;
 };
 
 // The credit is acquired before retaining a version and survives owner handoff.
