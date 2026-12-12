@@ -303,11 +303,15 @@ function defaultSuites() {
       nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: '0',
         COWORKERD_TEST_CONTROL_GATE: '/tmp/control-gate' }),
     } },
-    ...[false, true].map(ingressPlacement => ({
-      selected: [[ingressPlacement ? 'websocket-accepting-placed-control-stall' : 'websocket-accepting-control-stall',
-        cluster => websocketControlStall(cluster, true)]],
+    ...[
+      ['websocket-accepting-control-stall', false],
+      ['websocket-accepting-placed-control-stall', true],
+      ['websocket-service-control-stall', true, true],
+    ].map(([name, ingressPlacement, viaService]) => ({
+      selected: [[name, cluster => websocketControlStall(cluster, true, viaService)]],
       options: {
         singleNode: true, platformFixture: () => [],
+        ...(viaService && { nodeComposeResources: { cpus: 2 } }),
         configureNode: () => ({ ingressPlacement, loadCheck: false, quarantineProcesses: 0,
           processPool: { count: 1 }, durableObjects: { processes: 0 } }),
         nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: '2',
@@ -318,8 +322,9 @@ function defaultSuites() {
       ['websocket-placed-peer-fallback'],
       ['websocket-accepting-peer-control-stall', 'ingress'],
       ['websocket-executing-peer-control-stall', 'home'],
-    ].map(([name, pauseAt]) => ({
-      selected: [[name, cluster => websocketPlacedPeerFallback(cluster, pauseAt)]],
+      ['websocket-service-peer-control-stall', 'home', true],
+    ].map(([name, pauseAt, withService]) => ({
+      selected: [[name, cluster => websocketPlacedPeerFallback(cluster, pauseAt, withService)]],
       options: {
         delayRecoveryPeers: true, platformFixture: () => [],
         ...(pauseAt && { nodeComposeResources: { cpus: 2 } }),

@@ -7874,8 +7874,7 @@ kj::Promise<RemoteInvocationAdmission> admitRemoteInvocation(
     server.rejectVersionUnavailable(unavailable);
     co_return reject(server.refusal("VERSION_UNAVAILABLE", unavailable, 409));
   }
-  if (!handleRelayHere && invocation.webSocketUpgrade &&
-      (!version->bindings.empty() || version->hasDurableObjects())) {
+  if (!handleRelayHere && invocation.webSocketUpgrade && version->hasDurableObjects()) {
     co_return RemoteInvocationAdmission{RemoteInvocationAdmission::Outcome::NEEDS_RELAY,
         std::nullopt, std::move(version)};
   }
@@ -11810,8 +11809,9 @@ public:
       co_return std::nullopt;
     kj::HttpHeaders headers(headerTable);
     for (const auto& [name, value]: selected->http->headers) headers.addPtrPtr(name.c_str(), value.c_str());
-    if (headers.isWebSocket() && (!selected->socketReports || !selection.version->bindings.empty() ||
-        selection.version->hasDurableObjects())) {
+    // Service Binding upgrades have their own receiving-loop transport.
+    // Only a direct Durable Object call can offer this root a managed socket.
+    if (headers.isWebSocket() && (!selected->socketReports || selection.version->hasDurableObjects())) {
       co_return std::nullopt;
     }
     auto life = std::make_shared<PreparedIngressLifetime>(server);

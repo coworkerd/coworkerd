@@ -5,17 +5,25 @@ import { get } from 'node:http';
 import { setTimeout as delay } from 'node:timers/promises';
 import { eventually, request } from './cluster.mjs';
 
-export async function websocketControlStall(cluster, expectProgress) {
+export async function websocketControlStall(cluster, expectProgress, viaService = false) {
   const [node] = cluster.nodes;
   const tenant = await cluster.tenant('websocket-control-stall');
-  await cluster.deploy(tenant, 'echo', `export default { fetch(request) {
+  const echo = `export default { fetch(request) {
     if (new URL(request.url).pathname.endsWith('/decline')) return new Response('upgrade declined', {status: 403});
     const [client, server] = Object.values(new WebSocketPair());
     server.accept();
     server.addEventListener('message', event => server.send(event.data));
     server.send('ready');
     return new Response(null, {status: 101, webSocket: client});
-  } };`);
+  } };`;
+  if (viaService) {
+    await cluster.deploy(tenant, 'child', echo);
+    await cluster.deploy(tenant, 'echo', `export default {
+      fetch(request, env) { return env.CHILD.fetch(request); }
+    };`, {wrangler: {services: [{binding: 'CHILD', service: 'child'}]}});
+  } else {
+    await cluster.deploy(tenant, 'echo', echo);
+  }
 
   const run = (...args) => cluster.compose(['exec', '-T', node, ...args]);
   const stateFile = '/tmp/control-gate/state';
@@ -136,7 +144,7 @@ export async function websocketControlStall(cluster, expectProgress) {
   }
 }
 
-export async function websocketPlacedPeerFallback(cluster, pauseAt) {
+export async function websocketPlacedPeerFallback(cluster, pauseAt, withService = false) {
   const [ingress, home] = cluster.nodes;
   const tenant = await cluster.tenant('websocket-placed-fallback');
   const rank = (worker, node) => createHash('sha256').update(`${tenant.name}/${worker}\0${node}`).digest().readBigUInt64BE();
@@ -145,13 +153,19 @@ export async function websocketPlacedPeerFallback(cluster, pauseAt) {
     worker = `echo-${i}`;
     if (cluster.nodes.every(node => node === home || rank(worker, home) > rank(worker, node))) break;
   }
-  await cluster.deploy(tenant, worker, `export default { fetch(request) {
+  const wrangler = { compatibility_flags: ['web_socket_auto_reply_to_close'] };
+  if (withService) {
+    await cluster.deploy(tenant, 'label', `export default { fetch() { return new Response('bound:'); } };`);
+    wrangler.services = [{binding: 'LABEL', service: 'label'}];
+  }
+  await cluster.deploy(tenant, worker, `export default { async fetch(request, env) {
     if (request.headers.get('upgrade') !== 'websocket') return new Response(request.cf.nodeId);
+    const label = env.LABEL ? await (await env.LABEL.fetch('https://label.test/')).text() : '';
     const [client, server] = Object.values(new WebSocketPair());
     server.accept();
-    server.addEventListener('message', event => server.send(request.cf.nodeId + ':' + event.data));
+    server.addEventListener('message', event => server.send(label + request.cf.nodeId + ':' + event.data));
     return new Response(null, {status: 101, webSocket: client});
-  } };`, { wrangler: { compatibility_flags: ['web_socket_auto_reply_to_close'] } });
+  } };`, { wrangler });
   const path = `/${tenant.name}/${worker}`;
   await eventually('ordinary placement finds the peer home', async () => {
     assert.deepEqual(await request(cluster.urls[ingress], path), {status: 200, text: home});
@@ -198,7 +212,7 @@ export async function websocketPlacedPeerFallback(cluster, pauseAt) {
       if (!pauseAt || signal.aborted) throw error;
       throw new Error(`peer WebSocket still depends on paused ${pauseAt} CONTROL`, {cause: error});
     });
-    assert.equal(echo.data, `${home}:placed`);
+    assert.equal(echo.data, `${withService ? 'bound:' : ''}${home}:placed`);
     if (pause) {
       assert.equal(await gate('cat', stateFile), 'paused');
       await gate('touch', releaseFile);
