@@ -44,6 +44,17 @@ inline kj::Maybe<kj::WebSocket::Message> copyManagedSocketOutput(
 // crosses with it. The serial writer waits for each command before the next.
 class ManagedSocketWriteSlot {
 public:
+  // CONTROL publishes the decision before returning 101. An ordinary
+  // upgrade on the same HTTP path must keep its existing adapter pump.
+  void activate() {
+    std::lock_guard lock(mutex);
+    KJ_REQUIRE(!managed, "managed socket already activated");
+    managed = true;
+  }
+  bool active() {
+    std::lock_guard lock(mutex);
+    return managed;
+  }
   uint64_t put(kj::WebSocket::Message message) {
     std::lock_guard lock(mutex);
     KJ_REQUIRE(!frame && last != UINT64_MAX, "overlapping managed socket writes");
@@ -63,6 +74,7 @@ public:
   }
 private:
   std::mutex mutex;
+  bool managed = false;
   uint64_t last = 0;
   std::optional<kj::WebSocket::Message> frame;
 };
@@ -71,6 +83,10 @@ class ManagedSocketOutput final: public WebSocketWriter::Output {
 public:
   ManagedSocketOutput(std::shared_ptr<ManagedSocketWriteSlot> slot, v1::rpc::ManagedSocketOutput::Client owner)
       : slot(std::move(slot)), owner(kj::mv(owner)) {}
+  v1::rpc::ManagedSocketOutput::Client activate() {
+    slot->activate();
+    return kj::cp(owner);
+  }
   kj::Promise<void> write(kj::WebSocket::Message message) override {
     const auto ticket = slot->put(kj::mv(message));
     KJ_DEFER(slot->discard(ticket));
@@ -85,14 +101,17 @@ private:
 
 // The response owns this endpoint. A late command cannot retain the HTTP
 // request or select a replacement socket by invocation ID.
-class ManagedSocketWriteOwner final: public v1::rpc::ManagedSocketOutput::Server {
+class ManagedSocketWriteOwner: public v1::rpc::ManagedSocketOutput::Server {
 public:
   struct Endpoint {
     kj::Own<kj::WebSocket> socket;
-    kj::Canceler writes;
+    std::optional<WebSocketWriter> writer{std::in_place};
+    kj::Canceler operations;
+    bool started = false;
 
     void detach() {
-      writes.cancel(KJ_EXCEPTION(DISCONNECTED, "managed WebSocket detached"));
+      operations.cancel(KJ_EXCEPTION(DISCONNECTED, "managed WebSocket detached"));
+      writer.reset();
       socket = nullptr;
     }
   };
@@ -102,17 +121,14 @@ public:
     auto message = slot->take(context.getParams().getTicket());
     auto live = endpoint.lock();
     if (!live || !live->socket.get()) return KJ_EXCEPTION(DISCONNECTED, "managed WebSocket is no longer attached");
-    auto& socket = *live->socket;
-    KJ_SWITCH_ONEOF(message) {
-      KJ_CASE_ONEOF(text, kj::String) { return live->writes.wrap(socket.send(text).attach(kj::mv(text))); }
-      KJ_CASE_ONEOF(bytes, kj::Array<kj::byte>) { return live->writes.wrap(socket.send(bytes).attach(kj::mv(bytes))); }
-      KJ_CASE_ONEOF(close, kj::WebSocket::Close) {
-        return live->writes.wrap(socket.close(close.code, close.reason).attach(kj::mv(close.reason)));
-      }
+    // Automatic answers share this queue with Worker and node commands.
+    KJ_IF_SOME(close, message.tryGet<kj::WebSocket::Close>()) {
+      return live->operations.wrap(live->writer->close(*live->socket, close.code,
+          std::string(close.reason.begin(), close.reason.size())));
     }
-    KJ_UNREACHABLE;
+    return live->operations.wrap(live->writer->send(*live->socket, kj::mv(message)));
   }
-private:
+protected:
   std::shared_ptr<ManagedSocketWriteSlot> slot;
   std::weak_ptr<Endpoint> endpoint;
 };

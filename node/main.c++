@@ -581,7 +581,7 @@ struct AdmissionSlot {
   std::optional<ObjectActivity> objectActivity;
   std::string durableDefinition;
   std::optional<SocketHandoffParent> socketHandoffParent;
-  kj::Own<coworkerd::WebSocketWriter::Output> socketOutput;
+  kj::Own<coworkerd::ManagedSocketOutput> socketOutput;
   std::optional<PeerSocketHandoffOffer> peerSocketHandoff;
   std::function<void(uint status, const std::string& code)> outcome;
   // Only the platform runtime receives this receipt. A tenant response cannot
@@ -5008,6 +5008,8 @@ public:
     };
     bool peerHttpReleased = false;
     coworkerd::ManagedWebSocketReader reader;
+    kj::Maybe<rpc::ManagedSocketOutput::Client> binding;
+    kj::Canceler bindingPump;
     // CONTROL-only. Invalidate before canceling any pending read in the destructor.
     WebSocketRelay* relay = nullptr;
     std::unique_ptr<LocalHandoff> local;
@@ -5091,13 +5093,14 @@ public:
   }
   // Issued only for this transport. A delayed request cannot select a
   // similarly named socket after the managed relay has been retired.
-  kj::Own<coworkerd::ManagedSocketInputPolicy> inputPolicy() {
+  kj::Own<coworkerd::ManagedSocketInputPolicy> inputPolicy(bool originalBinding = false) {
     KJ_REQUIRE(managed.has_value() && managedInput != nullptr);
     std::weak_ptr<ManagedInput> input = managedInput;
     return kj::heap<coworkerd::ManagedSocketInputPolicy>(managedOwner,
-        [input]() -> ManagedSocket* {
+        [input, originalBinding]() -> ManagedSocket* {
           auto state = input.lock();
-          return state && state->relay ? &*state->relay->managed : nullptr;
+          if (!state || !state->relay || (originalBinding && state->reader.committed())) return nullptr;
+          return &*state->relay->managed;
         },
         [] { return wallTimeMsForTest(); },
         [input](bool written) {
@@ -5114,12 +5117,20 @@ public:
 
   using SocketDelivery = coworkerd::BindingPreparationOwner::SocketDelivery;
   kj::Own<SocketDelivery> holdDelivery(const coworkerd::ManagedWebSocketDelivery& frame) {
+    if (frame.wake) registry.recordSocketWake();
+    if (frame.refusal) {
+      syntheticClose = SyntheticClose::DELIVERING;
+      nodeClose(frame.refusal->code, frame.refusal->reason, frame.refusal->cause);
+    }
+    if (frame.metadata.kind == coworkerd::ManagedWebSocketFrame::Kind::TEXT ||
+        frame.metadata.kind == coworkerd::ManagedWebSocketFrame::Kind::BINARY) ++toWorker;
     return kj::heap<SocketDelivery>([input = std::weak_ptr<ManagedInput>(managedInput),
         owner = frame.owner, position = frame.position](DurableSocketResult result) {
       auto state = input.lock();
       if (!state || !state->relay) return;
       auto& relay = *state->relay;
       if (!relay.managed->complete(owner, position)) return;
+      if (relay.syntheticClose == SyntheticClose::DELIVERING) relay.syntheticClose = SyntheticClose::SETTLED;
       if (!result.delivered) relay.refuseDelivery(result);
       relay.notifyHandoffProgress();
     });
@@ -5265,6 +5276,7 @@ public:
     // the public socket so no subsequent frame can reach the previous leg.
     outerWriter.clearOutput();
     managedInput->reader.adopt(std::move(nextClientRead));
+    managedInput->bindingPump.cancel(KJ_EXCEPTION(DISCONNECTED, "managed Binding handed off"));
     local.forwarded = !ingressAt.has_value();
     // Current managed delivery events report their own limits. The opening
     // attempt has no further authority over this socket.
@@ -5523,8 +5535,45 @@ private:
 
   kj::Promise<void> pumpManaged() {
     using Input = coworkerd::ManagedSocketInput;
-    Input input(inputPolicy());
     co_await timer.timeoutAfter(10 * kj::SECONDS, kj::mv(attached.promise));
+    KJ_IF_SOME(binding, managedInput->binding) {
+      if (!managedInput->reader.committed()) {
+        auto request = binding.pumpRequest();
+        request.setId(identity.invocationId.c_str());
+        request.setNodeEpoch(managedOwner.nodeEpoch);
+        request.setShardEpoch(managedOwner.shardEpoch);
+        request.setPolicy(inputPolicy(true));
+        try {
+          auto result = co_await managedInput->bindingPump.wrap(request.send());
+          // A completed command can race the commit on this event loop.
+          if (!managedInput->reader.committed()) {
+            using End = rpc::ManagedSocketOutput::End;
+            if (result.getEnd() == End::DISCONNECTED) {
+              outerBroken = true;
+              direction = "client";
+              cause = "ingress-lost";
+            } else if (result.getEnd() == End::CLOSED && syntheticClose == SyntheticClose::NONE) {
+              auto reason = result.getReason().asChars();
+              KJ_REQUIRE(reason.size() <= coworkerd::WEBSOCKET_CLOSE_REASON_BYTES);
+              std::string text(reason.begin(), reason.size());
+              co_await closeFrom(true, result.getCode(), text);
+              co_await outerWriter.close(*outer, result.getCode(), text);
+            } else if (result.getEnd() == End::REFUSED && !closing) {
+              refuseDelivery({});
+            }
+            co_return;
+          }
+        } catch (const kj::Exception&) {
+          if (!managedInput->reader.committed()) {
+            // The owning request vanished. Deliver the synthetic disconnect
+            // through the local policy without touching the old HTTP pipe.
+            managedInput->reader.abortOriginal();
+          }
+        }
+      }
+      managedInput->binding = kj::none;
+    }
+    Input input(inputPolicy());
     co_await input.pump(managedInput->reader, outerWriter, outer, *registry.frameBudget(), outerBroken,
         [this] {
           if (!closing) return Input::ReadMode::OPEN;
@@ -6042,6 +6091,10 @@ private:
       handoffHeader = kj::str(SOCKET_HANDOFF_PREFIX.data(), handoffOffer.c_str());
     }
     if (handoffHeader.size() != 0) publicHeaders.addPtrPtr(MANAGED_SOCKET_HEADER, handoffHeader);
+    kj::Maybe<rpc::ManagedSocketOutput::Client> bindingInput;
+    if (nodeTransport && slot->socketOutput.get()) {
+      bindingInput = slot->socketOutput->activate();
+    }
     auto ingress = inner.acceptWebSocket(publicHeaders);
     process->setWebSocketUpgraded(true);
     started = true;
@@ -6102,6 +6155,7 @@ private:
     if (nodeTransport) {
       managedInput = relay->useNodeTransport(std::strtoull(server.epoch().c_str(), nullptr, 10),
           server.socketDispatch(), slot->durableDefinition, *decision.managedFacet);
+      managedInput->binding = kj::mv(bindingInput);
       relay->setManagedOutput(kj::mv(slot->socketOutput));
       relay->watchHandoffOffer(std::exchange(handoffOffer, {}));
       relay->watchPeerHandoffOffer(std::exchange(slot->peerSocketHandoff, std::nullopt));

@@ -28,6 +28,16 @@
 namespace coworkerd {
 
 class NativeExecutionOwner;
+struct BindingFrameRoute {
+  v1::rpc::SelectedIngress::Client gateway;
+  std::shared_ptr<SelectedIngressMailbox> mailbox;
+  const kj::HttpHeaderTable& headers;
+};
+v1::rpc::ManagedSocketOutput::Client newBindingSocketOwner(std::shared_ptr<ManagedSocketWriteSlot> slot,
+    std::weak_ptr<ManagedSocketWriteOwner::Endpoint> endpoint, BindingFrameRoute route,
+    std::shared_ptr<NativeExecutionByteBudget> memory, NativeExecutionOwner& native,
+    capnp::HttpOverCapnpFactory& factory, kj::Timer& timer, kj::TaskSet& background);
+
 v1::rpc::ThreadedBootstrap::Client newLoopBindingBootstrap(v1::rpc::SelectedIngress::Client gateway,
     std::shared_ptr<SelectedIngressMailbox> mailbox, std::shared_ptr<NativeExecutionByteBudget> memory,
     NativeExecutionOwner& native, capnp::HttpOverCapnpFactory& factory, kj::Timer& timer, kj::TaskSet& background,

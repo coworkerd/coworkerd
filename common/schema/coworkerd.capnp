@@ -1502,6 +1502,17 @@ interface PeerControl {
 # buffer to the accepting owner. Acknowledgement follows the socket write.
 interface ManagedSocketOutput {
   write @0 (ticket :UInt64) -> ();
+
+  # Run once on the Binding decoder owner. Only the terminal disposition and
+  # a bounded clean close reason come back. Messages go to the native grant.
+  pump @1 (id :Text, nodeEpoch :UInt64, shardEpoch :UInt64, policy :ManagedSocketInput)
+      -> (end :End, code :UInt16, reason :Data) $Cxx.allowCancellation;
+  enum End {
+    stopped @0;
+    closed @1;
+    disconnected @2;
+    refused @3;
+  }
 }
 
 # Private to a single managed socket. Compare text on the decoder owner.

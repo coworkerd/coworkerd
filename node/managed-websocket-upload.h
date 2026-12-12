@@ -33,6 +33,8 @@ struct ManagedWebSocketDelivery {
   ParkedWebSocket::Owner owner;
   uint64_t position;
   ManagedWebSocketFrame metadata;
+  bool wake = false;
+  std::optional<DurableSocketRefusal> refusal = std::nullopt;  // Only static reason and cause strings.
 };
 
 // Borrow the body only while this owner is attached to its upload. An error

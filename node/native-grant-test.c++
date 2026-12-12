@@ -1151,6 +1151,46 @@ void forwardNativeHttp(bool socketEvent, bool cancelUpload = false) {
       KJ_REQUIRE(budget.tryReserve(0).has_value(), "terminal delivery must fit a full budget");
     }
     KJ_REQUIRE(budget.usedBytes() == 0 && frames->usedBytes() == 0);
+    {
+      // Exercise the actual reverse pump command. Once a Binding retires,
+      // neither a replay nor a late policy answer may consume another frame.
+      auto slot = std::make_shared<ManagedSocketWriteSlot>();
+      auto live = std::make_shared<ManagedSocketWriteOwner::Endpoint>();
+      auto channel = kj::newWebSocketPipe();
+      live->socket = kj::mv(channel.ends[0]);
+      capnp::TwoPartyServer accepting(newBindingSocketOwner(slot, live, {kj::cp(gateway), mailbox, *headers},
+          memory, native, factory, timer, background));
+      auto link = io.provider->newTwoWayPipe();
+      accepting.accept(kj::mv(link.ends[0]));
+      capnp::TwoPartyClient commands(*link.ends[1]);
+      ManagedSocketOutput output(slot, commands.bootstrap().castAs<rpc::ManagedSocketOutput>());
+      KJ_REQUIRE(!slot->active());
+      auto remote = output.activate();
+      KJ_REQUIRE(slot->active());
+      ParkedWebSocket socket({2, 3}, {"upgrade", 4});
+      KJ_REQUIRE(socket.configure({2, 3}, {"upgrade", 4}, std::pair{std::string("tick"), std::string("tock")}));
+      auto start = [&] {
+        auto request = remote.pumpRequest();
+        request.setId("upgrade");
+        request.setNodeEpoch(2);
+        request.setShardEpoch(3);
+        request.setPolicy(kj::heap<ManagedSocketInputPolicy>(ParkedWebSocket::Owner{2, 3},
+            [&] { return &socket; }, [] { return uint64_t{31}; }, [](bool) {}));
+        return request.send();
+      };
+      auto running = start();
+      timer.timeoutAfter(3 * kj::SECONDS, channel.ends[1]->send(kj::StringPtr("tick"))).wait(io.waitScope);
+      auto answer = timer.timeoutAfter(3 * kj::SECONDS, channel.ends[1]->receive()).wait(io.waitScope);
+      KJ_REQUIRE(answer.get<kj::String>() == "tock");
+      auto replay = start();
+      KJ_REQUIRE(replay.poll(io.waitScope), "a second input pump must fail before reading");
+      KJ_REQUIRE(kj::runCatchingExceptions([&] { replay.wait(io.waitScope); }) != kj::none);
+      KJ_REQUIRE(!running.poll(io.waitScope) && socket.autoResponseTime() == 31);
+      live->detach();
+      KJ_REQUIRE(kj::runCatchingExceptions([&] { running.wait(io.waitScope); }) != kj::none);
+      KJ_REQUIRE(kj::runCatchingExceptions([&] { start().wait(io.waitScope); }) != kj::none);
+      KJ_REQUIRE(owner.prepared == 0 && socket.handoffPosition({2, 3}, 4) == 1 && budget.usedBytes() == 0);
+    }
     auto client = kj::newWebSocketPipe();
     WebSocketWriter writer;
     capnp::TwoPartyServer registry(kj::heap<ManagedSocketInputPolicy>(ParkedWebSocket::Owner{2, 3},
