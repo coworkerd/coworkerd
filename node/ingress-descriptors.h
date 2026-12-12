@@ -18,7 +18,11 @@ inline constexpr uint64_t OTHER_INGRESS_DESCRIPTORS = 256;
 // storage and files.
 inline constexpr uint64_t OTHER_ACCEPTED_STREAM_DESCRIPTORS = 32;
 inline constexpr uint64_t OTHER_PEER_SESSION_DESCRIPTORS = 64;
-static_assert(OTHER_ACCEPTED_STREAM_DESCRIPTORS + OTHER_PEER_SESSION_DESCRIPTORS < OTHER_INGRESS_DESCRIPTORS);
+// The public listener may accept this many extra streams for refusals and
+// management, plus one already outstanding accept per forwarding loop.
+inline constexpr uint64_t INGRESS_REFUSAL_DESCRIPTORS = 16;
+static_assert(OTHER_ACCEPTED_STREAM_DESCRIPTORS + OTHER_PEER_SESSION_DESCRIPTORS +
+    INGRESS_REFUSAL_DESCRIPTORS < OTHER_INGRESS_DESCRIPTORS);
 inline constexpr uint64_t DESCRIPTORS_PER_WEBSOCKET = 2;
 
 // The inputs are effective OS limits. UINT64_MAX represents unlimited. The pool has already been validated.
