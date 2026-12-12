@@ -389,7 +389,7 @@ public:
       std::lock_guard lock(packageStatus->mutex);
       snapshot = packageStatus->snapshot;
     }
-    KJ_ASSERT(snapshot, "package I/O owner did not publish its initial status");
+    KJ_ASSERT(snapshot != nullptr, "package I/O owner did not publish its initial status");
     result += *snapshot;
     return result + ",\"outOfBandDefinitions\":" + std::to_string(outOfBandDefinitions) +
         ",\"definitionFetchFailures\":" + std::to_string(definitionFetchFailures) + "}";

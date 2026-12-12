@@ -40,7 +40,7 @@ public:
     return true;
   }
   void handoffAsset() {
-    KJ_ASSERT(budget && servingAsset);
+    KJ_ASSERT(budget != nullptr && servingAsset);
     decision = budget->handoffIngressAsset();
     servingAsset = false;
     if (decision != InvocationSocketBudget::IngressDecision::WAITING) budget.reset();
