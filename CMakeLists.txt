@@ -39,7 +39,7 @@ else()
     set(capnp_http_patches capnp-http-retain-websocket.diff)
   endif()
 endif()
-foreach(patch IN ITEMS kj-http-abort.diff kj-peer-half-close.diff kj-tsan-refcount.diff
+foreach(patch IN ITEMS kj-http-abort.diff kj-peer-half-close.diff kj-tsan-refcount.diff kj-unix-listen-addresses.diff
     capnp-rpc-result-lifetime.diff ${capnp_http_patches})
   set(patch_file "${CMAKE_CURRENT_SOURCE_DIR}/patches/${patch}")
   execute_process(COMMAND "${GIT_EXECUTABLE}" apply --reverse --check "${patch_file}"
@@ -484,6 +484,10 @@ endfunction()
 add_forwarding_loop_case(one 1)
 add_forwarding_loop_case(two 2)
 add_forwarding_loop_case(four 4)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_test(NAME node-forwarding-loop-port-reservation COMMAND coworkerd-forwarding-loop-test port-reservation)
+  set_tests_properties(node-forwarding-loop-port-reservation PROPERTIES TIMEOUT 10)
+endif()
 add_executable(coworkerd-peer-sessions-test EXCLUDE_FROM_ALL
   node/peer-sessions-test.c++ node/forwarding-loop.c++ node/native-execution-transport.c++ node/peer-auth.c++ node/tenants.c++)
 target_link_libraries(coworkerd-peer-sessions-test PRIVATE common)
@@ -615,6 +619,10 @@ if(NOT COWORKERD_TEST_WORKERD_PATH STREQUAL "")
     if(NOT EXISTS "${COWORKERD_TEST_THREADED_PATH}")
       message(FATAL_ERROR "The threaded test kernel does not exist: ${COWORKERD_TEST_THREADED_PATH}")
     endif()
+    add_test(NAME node-forwarding-listener-startup COMMAND "${COWORKERD_TEST_NODE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/node/forwarding-listener-startup.test.mjs" "$<TARGET_FILE:coworkerd>"
+      "${COWORKERD_TEST_THREADED_PATH}")
+    set_tests_properties(node-forwarding-listener-startup PROPERTIES TIMEOUT 40)
     add_test(NAME node-child-memory COMMAND "${COWORKERD_TEST_NODE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/node/node-child-memory.test.mjs" "$<TARGET_FILE:coworkerd>"
       "${COWORKERD_TEST_THREADED_PATH}")

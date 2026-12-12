@@ -18,6 +18,7 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -44,7 +45,6 @@ v1::rpc::ThreadedBootstrap::Client newLoopBindingBootstrap(v1::rpc::SelectedIngr
 // Optional peer listener & outbound peer-session configuration for
 // ForwardingLoops. When omitted, ForwardingLoops handles only public ingress.
 struct ForwardingPeerConfig {
-  std::string peerListenAddress;
   const MemberDirectoryPublication* memberDirectory = nullptr;
   const PeerAuth* peerAuth = nullptr;
   std::shared_ptr<PeerInboundSessionBudget> inboundBudget;
@@ -65,13 +65,36 @@ kj::Own<kj::ConnectionReceiver> newInvocationListener(kj::Own<kj::ConnectionRece
     std::optional<ServerConfig::TcpKeepalive> keepalive, kj::Timer& timer,
     std::shared_ptr<InvocationSocketBudget> sockets, InvocationSocket kind);
 
+#ifdef __linux__
+kj::Maybe<kj::OwnFd> tryReserveListenerPort(uint16_t port);
+#endif
+
+// Resolve each endpoint once, with the same parser for CONTROL and forwarding.
+// The plan holds the Linux reservations until both kinds of listener have closed.
+class NodeListenPlan {
+public:
+  NodeListenPlan(kj::AsyncIoContext& io, const std::string& ingressAddress, const std::string& peerAddress = {});
+  void reserveConfiguredPorts();
+  uint64_t extraDescriptors(unsigned forwardingLoops) const;
+  kj::Own<kj::ConnectionReceiver> listenIngressOnControl(kj::LowLevelAsyncIoProvider& provider);
+  kj::Own<kj::ConnectionReceiver> listenPeerOnControl(kj::LowLevelAsyncIoProvider& provider);
+
+private:
+  friend class ForwardingLoops;
+  kj::Own<kj::ConnectionReceiver> listenOnControl(kj::LowLevelAsyncIoProvider& provider,
+      kj::NetworkAddress& address, kj::ArrayPtr<const kj::NetworkAddress::UnixListenAddress> resolved);
+  kj::Own<kj::NetworkAddress> ingress, peer;
+  kj::Array<kj::NetworkAddress::UnixListenAddress> ingressAddresses, peerAddresses;
+  std::map<uint16_t, kj::OwnFd> reservations;
+};
+
 // The control loop owns the Gateway capability. Each forwarding thread takes
 // its listener and one end of a private control channel before accepting.
 class ForwardingLoops {
 public:
   ForwardingLoops(kj::LowLevelAsyncIoProvider& provider, SelectedIngressOwner& gateway,
       capnp::HttpOverCapnpFactory& factory, const IngressRoutingPublication& routing,
-      const std::string& address, unsigned count, ServerConfig::TcpKeepalive keepalive,
+      std::unique_ptr<NodeListenPlan> listenPlan, unsigned count, ServerConfig::TcpKeepalive keepalive,
       std::shared_ptr<InvocationSocketBudget> sockets,
       std::shared_ptr<NativeExecutionByteBudget> memory, BindingPreparationOwner* bindingOwner = nullptr,
       std::vector<std::string> bindingAddresses = {},
@@ -99,6 +122,7 @@ private:
   uint16_t boundPort = 0;
   uint16_t boundPeerPort = 0;
   std::atomic<bool> draining{false};
+  std::unique_ptr<NodeListenPlan> listenPlan;
   std::vector<std::unique_ptr<Loop>> loops;
 };
 

@@ -756,7 +756,7 @@ void stalledControl(unsigned count, bool descriptors = false) {
   auto sockets = std::make_shared<InvocationSocketBudget>(descriptors ? 0 : 64, 0);
   auto memory = std::make_shared<NativeExecutionByteBudget>(12288);
   ForwardingLoops loops(*io.lowLevelProvider, owner, factory, routing,
-      "127.0.0.1:0", count, {}, sockets, memory);
+      std::make_unique<coworkerd::NodeListenPlan>(io, "127.0.0.1:0"), count, {}, sockets, memory);
   auto running = loops.run(io.provider->getTimer()).eagerlyEvaluate(nullptr);
   std::promise<unsigned> refused;
   auto seen = refused.get_future();
@@ -878,7 +878,7 @@ void test(unsigned count) {
   owner.deployment = &deployment; owner.tenants = &tenants;
   auto memory = std::make_shared<coworkerd::NativeExecutionByteBudget>(1024 * 1024);
   coworkerd::ForwardingLoops forwarding(*io.lowLevelProvider, owner, factory, routing,
-      "127.0.0.1:0", count, {}, sockets, memory);
+      std::make_unique<coworkerd::NodeListenPlan>(io, "127.0.0.1:0"), count, {}, sockets, memory);
   KJ_REQUIRE(forwarding.port() != 0);
   auto address = network.parseAddress("127.0.0.1", forwarding.port()).wait(io.waitScope);
   auto loopFailure = forwarding.run(timer).eagerlyEvaluate(nullptr);
@@ -1174,7 +1174,8 @@ void test(unsigned count) {
       co_return std::nullopt;
     };
     auto stopping = std::make_unique<coworkerd::ForwardingLoops>(*io.lowLevelProvider, owner, factory,
-        routing, "127.0.0.1:0", count, coworkerd::ServerConfig::TcpKeepalive{}, sockets, memory);
+        routing, std::make_unique<coworkerd::NodeListenPlan>(io, "127.0.0.1:0"),
+        count, coworkerd::ServerConfig::TcpKeepalive{}, sockets, memory);
     auto endpoint = network.parseAddress("127.0.0.1", stopping->port()).wait(io.waitScope);
     auto socket = endpoint->connect().wait(io.waitScope);
     auto client = kj::newHttpClient(*table, *socket);
@@ -1191,6 +1192,21 @@ void test(unsigned count) {
 
 int main(int argc, char** argv) {
   KJ_REQUIRE(argc == 2);
+#ifdef __linux__
+  if (kj::StringPtr(argv[1]) == "port-reservation") {
+    auto io = kj::setupAsyncIo();
+    auto address = io.provider->getNetwork().parseAddress("127.0.0.1:0").wait(io.waitScope);
+    auto listener = address->listen();
+    auto port = static_cast<uint16_t>(listener->getPort());
+    {
+      auto reservation = coworkerd::tryReserveListenerPort(port);
+      KJ_REQUIRE(reservation != kj::none, "first reservation should succeed");
+      KJ_REQUIRE(coworkerd::tryReserveListenerPort(port) == kj::none, "second reservation should fail");
+    }
+    KJ_REQUIRE(coworkerd::tryReserveListenerPort(port) != kj::none, "closing the reservation should release the port");
+    return 0;
+  }
+#endif
   if (kj::StringPtr(argv[1]) == "binding") { bindingPreparationRpc(); return 0; }
   if (kj::StringPtr(argv[1]) == "prepare") { preparationRpc(); return 0; }
   const auto count = kj::StringPtr(argv[1]).parseAs<unsigned>();

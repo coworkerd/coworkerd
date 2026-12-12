@@ -9,6 +9,7 @@ import { join, resolve } from 'node:path';
 import { cases, durableGatedCases, fatalAttribution, webSocketCases, webSocketAdmissionAccounting,
   webSocketLocalPlacement } from './cases.mjs';
 import { Cluster } from './cluster.mjs';
+import { forwardingFixedDescriptors } from './descriptor-budget.mjs';
 import { configureControlPlaneAddresses, controlPlaneAddresses } from './control-plane-addresses.mjs';
 import { configureNodeStateSummary, nodeStateSummary } from './node-state-summary.mjs';
 import { configureEgressLimits, egressLimits } from './egress-limits.mjs';
@@ -600,8 +601,11 @@ function defaultSuites() {
       options: {
         singleNode: true,
         ...(resource === 'memory' && { platformFixture: () => [], daemonSampleFixture: true }),
-        nodeComposeResources: { ulimits: { nofile: resource === 'memory' ?
-          { soft: 775, hard: 775 } : { soft: 771, hard: 771 } } },
+        nodeComposeResources: (_node, environment) => {
+          const loops = Number(environment.COWORKERD_FORWARDING_LOOPS_FOR_TEST ?? 0);
+          const limit = (resource === 'memory' ? 775 : 771) + forwardingFixedDescriptors(loops);
+          return { ulimits: { nofile: { soft: limit, hard: limit } } };
+        },
         // Allow a spare ordinary invocation and three places for the memory case, without idle preconnects.
         configureNode: () => ({
           quarantineProcesses: 0, processPool: { count: 1 }, durableObjects: { processes: 0 },
