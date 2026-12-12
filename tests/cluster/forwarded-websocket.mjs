@@ -164,8 +164,16 @@ export async function forwardedWebSocket(cluster) {
 
     const lost = await open();
     await checkRelays(1);
-    const peer = (await cluster.state(ingress)).peerConnections[execution];
-    assert.equal(peer.connected, true);
+    // Forwarding loops publish per-peer totals. With loops disabled the
+    // control loop owns the session and publishes a boolean instead.
+    const threaded = (await cluster.forwardingLoopCount(ingress)) > 0;
+    const peerState = async () => {
+      const state = await cluster.state(ingress);
+      return (threaded ? state.forwardingPeerConnections : state.peerConnections)[execution];
+    };
+    const peer = await peerState();
+    if (threaded) assert.ok(peer.connected > 0);
+    else assert.equal(peer.connected, true);
     const lostClose = next(lost, 'close');
     // Drop the transport while both nodes remain available for management reads.
     await cluster.compose(['stop', '-t', '1', 'recovery-relay']);
@@ -174,8 +182,8 @@ export async function forwardedWebSocket(cluster) {
       await checkRelays(0, 1006);
       console.log('Peer transport loss returned 1006 and released both relays');
       await eventually('ingress recorded the peer transport disconnect', async () => {
-        const ended = (await cluster.state(ingress)).peerConnections[execution];
-        assert.equal(ended.connected, false);
+        const ended = await peerState();
+        assert.equal(ended.connected, threaded ? 0 : false);
         assert.ok(ended.disconnects > peer.disconnects);
       });
     } finally {

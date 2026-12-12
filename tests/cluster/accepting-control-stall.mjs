@@ -5,17 +5,44 @@ import { eventually } from './cluster.mjs';
 
 // Freeze only CONTROL, after a real ordinary native execution has returned
 // headers. The host still drives upload/response bytes over real HTTP sockets.
-export async function acceptingControlStall(cluster, loops) {
+export async function acceptingControlStall(cluster, loops, bindingUpgrade = false) {
   const [node] = cluster.nodes;
-  const tenant = await cluster.tenant('control-stall');
+  const tenant = await cluster.tenant(bindingUpgrade ? 'binding-upgrade-stall' : 'control-stall');
   const worker = `${tenant.name}/echo`;
-  await cluster.deploy(tenant, 'echo', `export default { fetch(request) {
+  if (bindingUpgrade) {
+    await cluster.deploy(tenant, 'child', `export default { fetch() {
+      const [client, server] = Object.values(new WebSocketPair());
+      server.accept();
+      server.addEventListener('message', event => server.send(event.data));
+      return new Response(null, {status: 101, webSocket: client});
+    } };`);
+  }
+  await cluster.deploy(tenant, 'echo', `export default { async fetch(request, env) {
+    ${bindingUpgrade ? `
+    const child = await env.CHILD.fetch('https://socket.test/upgraded', { headers: { Upgrade: 'websocket' } });
+    if (child.status !== 101) return child;
+    const socket = child.webSocket;
+    socket.accept();
+    const echoed = new Promise((resolve, reject) => {
+      socket.addEventListener('message', event => resolve(event.data), {once: true});
+      socket.addEventListener('error', () => reject(new Error('Binding socket failed')), {once: true});
+    });
+    void echoed.catch(() => {});
+    ` : ''}
     return new Response(new ReadableStream({ async start(controller) {
       controller.enqueue(new TextEncoder().encode('ready\\n'));
-      controller.enqueue(new TextEncoder().encode(await request.text()));
-      controller.close();
+      try {
+        const text = await request.text();
+        ${bindingUpgrade ? 'socket.send(text);' : ''}
+        controller.enqueue(new TextEncoder().encode(${bindingUpgrade ? 'await echoed' : 'text'}));
+        controller.close();
+      } catch (error) {
+        controller.error(error);
+      } finally {
+        ${bindingUpgrade ? "socket.close(1000, 'done');" : ''}
+      }
     } }));
-  } };`);
+  } };`, bindingUpgrade ? {wrangler: {services: [{binding: 'CHILD', service: 'child'}]}} : {});
   const command = (...args) => cluster.compose(['exec', '-T', node, ...args]);
   await command('mkdir', '-p', '/tmp/control-gate');
   await command('rm', '-f', '/tmp/control-gate/state', '/tmp/control-gate/release');
@@ -50,6 +77,11 @@ export async function acceptingControlStall(cluster, loops) {
       assert.equal(rows.length, 1);
       assert.equal(rows[0].openAttempts?.length, 1);
       assert.equal(rows[0].openAttempts[0].outcome, 'prepared');
+      if (bindingUpgrade) {
+        const child = state.executions.find(row => row.parentInvocationId === rows[0].invocationId);
+        assert.equal(child?.dispatched, true);
+        assert.equal(child.openAttempts?.[0]?.nodeOwner, rows[0].openAttempts[0].nodeOwner);
+      }
       return rows[0];
     });
     if (loops > 0) {
@@ -74,7 +106,8 @@ export async function acceptingControlStall(cluster, loops) {
       let timer;
       try {
         await Promise.race([completed, new Promise((_, reject) => {
-          timer = setTimeout(() => reject(new Error('HTTP still depends on paused CONTROL')), 5000);
+          timer = setTimeout(() => reject(new Error(bindingUpgrade
+            ? 'Binding WebSocket still depends on paused CONTROL' : 'HTTP still depends on paused CONTROL')), 5000);
         })]);
       } finally { clearTimeout(timer); }
       assert.equal(bytes, 'ready\nfirst-last');
@@ -97,7 +130,9 @@ export async function acceptingControlStall(cluster, loops) {
       assert.equal(state.drain.inFlightNow.ingress, 0);
       assert.equal(state.placement.inFlight.roots, 0);
       const rows = state.executions.filter(row => row.treeId === accepted.treeId);
-      assert.equal(rows.length, 1); assert.equal(rows[0].httpStatus, 200);
+      assert.equal(rows.length, bindingUpgrade ? 2 : 1);
+      assert.equal(rows.find(row => row.kind === 'ingress')?.httpStatus, 200);
+      if (bindingUpgrade) assert.equal(rows.find(row => row.parentInvocationId === accepted.invocationId)?.httpStatus, 101);
     });
   } finally {
     await command('touch', '/tmp/control-gate/release').catch(() => {});

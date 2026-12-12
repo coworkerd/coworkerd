@@ -46,10 +46,13 @@ public:
   }
 
   kj::Promise<void> whenExited() { return exit.addBranch(); }
-  kj::Promise<kj::Own<kj::HttpService>> handoffUpgrade(kj::Own<kj::HttpService> native) {
+  v1::rpc::IngressExecutionControl::Client socketControl() { return kj::cp(control); }
+  kj::Promise<kj::Own<kj::HttpService>> handoffUpgrade(kj::Own<kj::HttpService> native,
+      v1::rpc::ManagedSocketOutput::Client output) {
     KJ_REQUIRE(!wrapped && !classified && !completed, "execution HTTP ownership already consumed");
     wrapped = true;
     auto request = control.handoffUpgradeRequest();
+    request.setOutput(kj::mv(output));
     request.setHttp(factory.kjToCapnp(kj::mv(native)));
     auto reply = co_await request.send();
     KJ_REQUIRE(reply.hasHttp(), "upgrade handoff did not return its HTTP service");
@@ -183,13 +186,14 @@ private:
     kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
         kj::AsyncInputStream& body, Response& response) override {
       KJ_REQUIRE(!used, "execution HTTP service already consumed"); used = true;
-      TrackedResponse tracked(response);
+      NativeExecutionResponse tracked(response, method == kj::HttpMethod::GET && headers.isWebSocket());
       kj::Maybe<kj::Exception> failure;
       try {
         co_await inner->request(method, url, headers, body, tracked).exclusiveJoin(owner->exit.addBranch());
         co_return;
       } catch (const kj::Exception& error) { failure = error.clone(); }
       auto& error = KJ_ASSERT_NONNULL(failure);
+      if (tracked.status == 101) co_return co_await kj::Promise<void>(error.clone());
       // After a complete response the relay reports this as a late result;
       // neither failure classification nor a second response is permitted.
       if (owner->completed) {
@@ -203,22 +207,6 @@ private:
       co_return co_await kj::Promise<void>(error.clone());
     }
   private:
-    class TrackedResponse final: public Response {
-    public:
-      explicit TrackedResponse(Response& response): response(response) {}
-      kj::Own<kj::AsyncOutputStream> send(uint code, kj::StringPtr text, const kj::HttpHeaders& headers,
-          kj::Maybe<uint64_t> size) override {
-        KJ_REQUIRE(status == 0 && code >= 100 && code <= 599, "invalid execution response");
-        status = code;
-        return response.send(code, text, headers, size);
-      }
-      kj::Own<kj::WebSocket> acceptWebSocket(const kj::HttpHeaders&) override {
-        KJ_FAIL_REQUIRE("ordinary execution policy cannot upgrade");
-      }
-      uint16_t status = 0;
-    private:
-      Response& response;
-    };
     std::shared_ptr<IngressExecutionHttp> owner;
     kj::Own<kj::HttpService> inner;
     bool used = false;
