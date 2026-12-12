@@ -158,7 +158,7 @@ struct ChildState {
   capnp::HttpOverCapnpFactory* factory = nullptr;
   const kj::HttpHeaderTable* headers = nullptr;
   std::string upload;
-  kj::Own<kj::PromiseFulfiller<void>> httpFinished;
+  kj::Own<kj::PromiseFulfiller<void>> httpFinished, socketArrived;
   unsigned httpCalls = 0;
   std::shared_ptr<native::BulkTransport> bulk;
 };
@@ -173,6 +173,10 @@ public:
     kj::HttpHeaders headers(*state.headers);
     if (state.durable && url == "http://coworkerd-node/__coworkerd/durable-socket") {
       KJ_REQUIRE(method == kj::HttpMethod::POST);
+      auto responseGate = kj::newPromiseAndFulfiller<void>();
+      state.httpFinished = kj::mv(responseGate.fulfiller);
+      state.socketArrived->fulfill();
+      co_await responseGate.promise;
       response.send(204, "No Content", headers, uint64_t{0});
       co_return;
     }
@@ -817,7 +821,7 @@ void evictedRegistration(bool refuseFresh) {
 // Use the real private gateway, reverse opener, native session and HTTP bridge.
 // Binding exhausts metadata after open. Socket delivery refuses one frame
 // before opening, then sends a binary message to the chosen durable child.
-void forwardNativeHttp(bool socketEvent) {
+void forwardNativeHttp(bool socketEvent, bool cancelUpload = false) {
   auto io = kj::setupAsyncIo(); auto& timer = io.provider->getTimer();
   auto memory = std::make_shared<NativeExecutionByteBudget>(64ull << 20);
   auto sockets = std::make_shared<InvocationSocketBudget>(64);
@@ -884,7 +888,11 @@ void forwardNativeHttp(bool socketEvent) {
         void lateFailure(IngressExecutionFailure, uint64_t) override { KJ_FAIL_REQUIRE("unexpected late failure"); }
       };
       co_await opener.open({produce(), kj::heap<SocketPolicy>()});
-      co_return SocketAdmission{true, {}};
+      co_return SocketAdmission{true, {}, kj::heap<SocketDelivery>([this](DurableSocketResult result) {
+        ++completed;
+        delivered = result.delivered;
+        if (settled.get()) settled->fulfill();
+      })};
     }
     void observeRpcFailure(const std::string&) override { KJ_FAIL_REQUIRE("unexpected RPC failure"); }
     void observeForwardingRefusals(uint64_t) override { KJ_FAIL_REQUIRE("unexpected ingress refusal"); }
@@ -894,7 +902,9 @@ void forwardNativeHttp(bool socketEvent) {
     }
     kj::Promise<void> request(kj::HttpMethod, kj::StringPtr, const kj::HttpHeaders&,
         kj::AsyncInputStream&, Response&) override { KJ_FAIL_REQUIRE("unexpected root request"); }
-    unsigned prepared = 0;
+    kj::Own<kj::PromiseFulfiller<void>> settled;
+    unsigned prepared = 0, completed = 0;
+    bool delivered = false;
   private:
     std::function<ExecutionGrant()> produce;
   } owner(produce);
@@ -918,8 +928,25 @@ void forwardNativeHttp(bool socketEvent) {
     auto refused = deliver(1).wait(io.waitScope);
     KJ_REQUIRE(!refused.delivered && refused.terminalCode == "DO_CODE_UPDATED");
     KJ_REQUIRE(child.opens == 0 && budget.usedBytes() == 0 && mailbox->size() == 0);
-    auto result = deliver(2).wait(io.waitScope);
-    KJ_REQUIRE(result.delivered && owner.prepared == 2 && child.opens == 1 && child.httpCalls == 1);
+    auto arrived = kj::newPromiseAndFulfiller<void>();
+    child.socketArrived = kj::mv(arrived.fulfiller);
+    auto settled = kj::newPromiseAndFulfiller<void>();
+    owner.settled = kj::mv(settled.fulfiller);
+    {
+      auto pending = deliver(2).eagerlyEvaluate(nullptr);
+      timer.timeoutAfter(3 * kj::SECONDS, kj::mv(arrived.promise)).wait(io.waitScope);
+      KJ_REQUIRE(owner.completed == 0, "a frame awaiting its native response still blocks handoff");
+      if (!cancelUpload) {
+        child.httpFinished->fulfill();
+        auto result = kj::mv(pending).wait(io.waitScope);
+        KJ_REQUIRE(result.delivered && owner.completed == 1 && owner.delivered,
+            "registry must settle before the next frame");
+      }
+    }
+    timer.timeoutAfter(3 * kj::SECONDS, kj::mv(settled.promise)).wait(io.waitScope);
+    if (cancelUpload && child.httpFinished->isWaiting()) child.httpFinished->fulfill();
+    KJ_REQUIRE(owner.completed == 1 && owner.delivered == !cancelUpload, "settle exactly once on release");
+    KJ_REQUIRE(owner.prepared == 2 && child.opens == 1 && child.httpCalls == 1);
     KJ_REQUIRE(child.upload == std::string("a\0bc", 4), "native socket upload must retain the binary frame");
     KJ_REQUIRE(budget.usedBytes() == 0 && mailbox->size() == 0);
     KJ_REQUIRE(child.budgetTicket != 0 && !budgets.take());
@@ -978,7 +1005,9 @@ void forwardNativeHttp(bool socketEvent) {
 }  // namespace
 int main(int argc, char** argv) {
   if (argc == 2 && kj::StringPtr(argv[1]) == "binding-memory") { forwardNativeHttp(false); return 0; }
-  if (argc == 2 && kj::StringPtr(argv[1]) == "socket-frame") { forwardNativeHttp(true); return 0; }
+  if (argc == 2 && kj::StringPtr(argv[1]) == "socket-frame") {
+    forwardNativeHttp(true); forwardNativeHttp(true, true); return 0;
+  }
   if (argc == 2 && kj::StringPtr(argv[1]) == "binding-drain") { bindingDrainDuringOpen(); return 0; }
   if (argc == 2 && kj::StringPtr(argv[1]) == "durable-sql") {
     durableSqlGrant(0); durableSqlGrant(1); durableSqlGrant(2); durableSqlGrant(3); durableSqlGrant(4); durableSqlGrant(5); return 0;

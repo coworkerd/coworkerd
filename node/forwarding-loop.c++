@@ -1842,6 +1842,10 @@ public:
     auto result = context.getResults();
     result.setOpened(decision.opened);
     result.setTerminalCode(decision.terminalCode.c_str());
+    if (decision.opened) {
+      KJ_REQUIRE(decision.delivery.get() != nullptr, "socket grant has no completion");
+      result.setDelivery(kj::mv(decision.delivery));
+    }
   }
   kj::Promise<void> binding(BindingContext context) override {
     KJ_REQUIRE(bindingOwner != nullptr && context.getParams().hasTransport(), "Binding preparation requires its owners");
@@ -2494,7 +2498,12 @@ kj::Promise<DurableSocketResult> openManagedWebSocketFrame(v1::rpc::SelectedIngr
   }
   v1::rpc::EventDispatcher::Client dispatcher(kj::heap<BindingHttpDispatcher>(attempt, factory));
   auto http = dispatcher.getHttpServiceRequest().send();
-  co_return co_await deliverManagedWebSocketFrame(http.getHttp(), factory, headers, kj::mv(upload));
+  auto outcome = co_await deliverManagedWebSocketFrame(http.getHttp(), factory, headers, kj::mv(upload));
+  auto finish = reply.getDelivery().finishRequest();
+  finish.setDelivered(outcome.delivered);
+  finish.setTerminalCode(outcome.terminalCode.c_str());
+  co_await finish.send();
+  co_return outcome;
 }
 
 v1::rpc::ThreadedBootstrap::Client newLoopBindingBootstrap(v1::rpc::SelectedIngress::Client gateway,

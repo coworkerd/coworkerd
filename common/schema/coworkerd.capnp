@@ -1496,7 +1496,12 @@ interface SelectedIngress {
   # Only the reverse transport can accept the grant. There is no fallback
   # HTTP capability on which to send the frame body back to CONTROL.
   socketEvent @6 (ticket :UInt64, transport :IngressExecutionTransport)
-      -> (opened :Bool, terminalCode :Text) $Cxx.allowCancellation;
+      -> (opened :Bool, terminalCode :Text, delivery :SocketDelivery) $Cxx.allowCancellation;
+  # Each opened frame has one completion on CONTROL. The upload owner waits
+  # for settlement before issuing another frame. Dropping it cancels delivery.
+  interface SocketDelivery {
+    finish @0 (delivered :Bool, terminalCode :Text) -> ();
+  }
   enum Preparation {
     compatibility @0;
     native @1;

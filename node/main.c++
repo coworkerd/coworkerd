@@ -5002,7 +5002,8 @@ public:
     };
     bool peerHttpReleased = false;
     coworkerd::ManagedWebSocketReader reader;
-    WebSocketRelay* committedRelay = nullptr;
+    // CONTROL-only. Invalidate before canceling any pending read in the destructor.
+    WebSocketRelay* relay = nullptr;
     std::unique_ptr<LocalHandoff> local;
     std::optional<kj::PromiseFulfillerPair<void>> peerHttp;
     std::string handoffOffer;
@@ -5034,8 +5035,8 @@ public:
     notifyHandoffProgress();
     if (managedInput) {
       // The HTTP request can retain ManagedInput past the socket lifetime.
+      managedInput->relay = nullptr;
       managedInput->reader.stop();
-      managedInput->committedRelay = nullptr;
     }
     managedCommands.cancel("the node closed the socket");
     if (managedInput && !managedInput->handoffOffer.empty()) {
@@ -5082,6 +5083,18 @@ public:
     return DurableSocketEvent{durableObject, {identity.invocationId, frame.position, managedFacet,
         managed->autoResponseTime(), frame.metadata}};
   }
+  using SocketDelivery = coworkerd::BindingPreparationOwner::SocketDelivery;
+  kj::Own<SocketDelivery> holdDelivery(const coworkerd::ManagedWebSocketDelivery& frame) {
+    return kj::heap<SocketDelivery>([input = std::weak_ptr<ManagedInput>(managedInput),
+        owner = frame.owner, position = frame.position](DurableSocketResult result) {
+      auto state = input.lock();
+      if (!state || !state->relay) return;
+      auto& relay = *state->relay;
+      if (!relay.managed->complete(owner, position)) return;
+      if (!result.delivered) relay.refuseDelivery(result);
+      relay.notifyHandoffProgress();
+    });
+  }
   const char* managedRoute() const override {
     if (managedInput && managedInput->peerHttpReleased) return "peer-transport";
     if (!managedInput || !managedInput->reader.committed()) return "managed";
@@ -5111,6 +5124,7 @@ public:
     innerBroken = true;
     innerWriter.reset();
     managedInput = std::make_shared<ManagedInput>();
+    managedInput->relay = this;
     managedInput->attachmentPipe = kj::mv(inner);
     return managedInput;
   }
@@ -5224,7 +5238,6 @@ public:
     // fragment reservations move with that socket when the relay takes it.
     if (!ingressAt) registry.accountReceive(*client);
     outer = kj::heap<DetachableWebSocket>(kj::mv(client));
-    managedInput->committedRelay = this;
     if (ingressAt) {
       identity.ingressHandshakeMs = monotonicTimeMs() - *ingressAt;
       if (previous) registry.transferLocalIngress(*previous, *this);
@@ -5459,7 +5472,12 @@ private:
     co_await outerWriter.send(*outer, kj::mv(message));
   }
 
-  // One direction: toward the Worker reads `outer` and writes `inner`, toward the client the other way round.
+  void refuseDelivery(const DurableSocketResult& result) {
+    if (!closing && result.terminalCode == "DO_CODE_UPDATED") goAway("definition-changed");
+    else if (!closing && socketLimitCode(result.terminalCode)) actorReset(result.terminalCode);
+    if (!closing) nodeClose(1013, "Durable Object socket wake refused", "wake-refused");
+  }
+
   kj::Promise<void> pumpManaged() {
     using Action = ManagedSocket::Frame::Action;
     co_await timer.timeoutAfter(10 * kj::SECONDS, kj::mv(attached.promise));
@@ -5536,9 +5554,7 @@ private:
       if (syntheticClose != SyntheticClose::NONE) co_return;
       if (managedInput->reader.aborted() && !closingFrame) continue;
       if (!result.delivered) {
-        if (!closing && result.terminalCode == "DO_CODE_UPDATED") goAway("definition-changed");
-        else if (!closing && socketLimitCode(result.terminalCode)) actorReset(result.terminalCode);
-        if (!closing) nodeClose(1013, "Durable Object socket wake refused", "wake-refused");
+        refuseDelivery(result);
         co_await end.addBranch();
         co_return;
       }
@@ -6182,7 +6198,7 @@ private:
     handoffHomeForRetirement = state;
     auto closed = state->local->closed.addBranch();
     keepManagedSocket(kj::mv(closed), [state = std::move(state)] {
-      if (state->committedRelay != nullptr) state->committedRelay->detachCommittedClient();
+      if (state->relay && state->reader.committed()) state->relay->detachCommittedClient();
     });
     noteHandoff(localIngressAt ? "local-committed" : "forwarded-committed");
   }
@@ -9492,10 +9508,13 @@ kj::Promise<coworkerd::AlarmResult> fireDurableAlarm(DurableDispatch& durable, S
 // particular it cannot retain the decoder buffer or release its byte credit.
 kj::Promise<DurableDispatch::LocalEventResult> prepareDurableSocket(
     DurableDispatch& durable, ServerCore& server, coworkerd::ManagedWebSocketDelivery frame,
-    BindingDispatch::LocalOpen open) {
+    BindingDispatch::LocalOpen open, kj::Own<WebSocketRelay::SocketDelivery>* completion = nullptr) {
   auto event = [&]() -> std::optional<DurableSocketEvent> {
     auto* relay = dynamic_cast<WebSocketRelay*>(server.webSockets().managedSocket(frame.id));
-    return relay ? relay->beginDelivery(frame) : std::nullopt;
+    if (!relay) return std::nullopt;
+    auto claimed = relay->beginDelivery(frame);
+    if (claimed && completion) *completion = relay->holdDelivery(frame);
+    return claimed;
   }();
   if (!event)
     co_return DurableDispatch::LocalEventResult{server.refusal("DO_UNAVAILABLE", "the socket frame is no longer pending", 409)};
@@ -10089,13 +10108,16 @@ public:
       auto target = slot->process->workerId + "@" + slot->process->versionId;
       return openOnOwner(opener, opened, kj::mv(preparation), std::move(slot), std::move(target));
     };
-    auto result = co_await prepareDurableSocket(durable, server, std::move(frame), localOpen);
+    kj::Own<WebSocketRelay::SocketDelivery> delivery;
+    auto result = co_await prepareDurableSocket(durable, server, std::move(frame), localOpen, &delivery);
     if (result.refusal) {
       KJ_REQUIRE(!opened, "cannot refuse a socket frame after opening it");
-      co_return Admission{false, coworkerd::managedSocketRefusal(result.refusal->code).terminalCode};
+      auto refusal = coworkerd::managedSocketRefusal(result.refusal->code);
+      if (delivery.get()) delivery->complete(refusal);
+      co_return Admission{false, std::move(refusal.terminalCode)};
     }
     KJ_REQUIRE(opened, "socket event did not reach its native owner");
-    co_return Admission{true, {}};
+    co_return Admission{true, {}, kj::mv(delivery)};
   }
 
   kj::Promise<rpc::EventDispatcher::Client> prepareBinding(

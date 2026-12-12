@@ -1,7 +1,7 @@
 #pragma once
 
 #include "ingress-routing.h"
-#include "managed-websocket-upload.h"
+#include "managed-websocket-delivery.h"
 #include "invocation-rejection.h"
 #include "native-resource-plan.h"
 #include "execution-grant-handoff.h"
@@ -213,9 +213,33 @@ public:
   using FallbackProps = std::function<kj::Promise<Props>()>;
   virtual ~BindingPreparationOwner() noexcept(false) = default;
   virtual void observeRpcFailure(const std::string&) = 0;
+  // This capability owns a particular registry claim on CONTROL. It never
+  // looks up a replacement socket by name when a late reply arrives.
+  class SocketDelivery final: public v1::rpc::SelectedIngress::SocketDelivery::Server {
+  public:
+    explicit SocketDelivery(std::function<void(DurableSocketResult)> settle): settle(std::move(settle)) {}
+    ~SocketDelivery() noexcept(false) {
+      if (settle) settle({});
+    }
+    void complete(DurableSocketResult outcome) {
+      KJ_REQUIRE(static_cast<bool>(settle), "socket delivery already settled");
+      auto callback = std::exchange(settle, {});
+      callback(std::move(outcome));
+    }
+    kj::Promise<void> finish(FinishContext context) override {
+      auto params = context.getParams();
+      auto code = params.getTerminalCode();
+      complete(params.getDelivered() ? DurableSocketResult{true, {}} :
+          managedSocketRefusal(std::string_view(code.begin(), code.size())));
+      return kj::READY_NOW;
+    }
+  private:
+    std::function<void(DurableSocketResult)> settle;
+  };
   struct SocketAdmission {
     bool opened;
     std::string terminalCode;
+    kj::Own<SocketDelivery> delivery;
   };
   virtual kj::Promise<SocketAdmission> prepareSocket(ManagedWebSocketDelivery, IngressAttemptOpener&) {
     KJ_UNIMPLEMENTED("this owner does not prepare managed socket events");
