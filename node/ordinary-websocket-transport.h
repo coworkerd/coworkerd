@@ -62,7 +62,7 @@ public:
     co_await kj::joinPromises(kj::arr(pump(true), pump(false))).exclusiveJoin(end.addBranch());
   }
   void goAway(const std::string& why) {
-    if (progress.closing) return;
+    if (progress.closing || (handoff && handoff->committed)) return;
     nodeClose(1001, why == "drain" ? "the node is draining" : why == "owner-expired" ? "the node no longer owns this object"
         : why == "definition-changed" ? "the Durable Object definition changed"
         : why == "facet-deleted" ? "the Durable Object facet was deleted"
@@ -132,7 +132,7 @@ public:
     if (handoffWatermark() != approved) return {};
     auto reads = std::move(handoff->reads);
     handoff->committed = true;
-    cancelHandoff(token);
+    fenceHandoff();
     finish();
     return reads;
   }

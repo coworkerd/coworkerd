@@ -385,6 +385,11 @@ void relayHandoffPause(kj::WaitScope& wait) {
     KJ_REQUIRE(!relay.commitHandoff(8, initial).has_value() && !relay.commitHandoff(9, stale).has_value());
     auto transferred = relay.commitHandoff(9, initial);
     KJ_REQUIRE(transferred.has_value() && !relay.commitHandoff(9, initial).has_value());
+    // A drain command already in transit can reach the old owner before
+    // run() unwinds. Both pending reads now belong to the replacement.
+    relay.goAway("drain");
+    KJ_REQUIRE(!relay.state().closing, "a drain must not close transferred sockets");
+    KJ_REQUIRE(!relay.handoffWatermark(), "a committed transport must retire its watermark immediately");
     running.wait(wait);
     KJ_REQUIRE(!relay.prepareHandoff(10).has_value());
     KJ_REQUIRE(!oldClientRead.poll(wait) && !oldWorkerRead.poll(wait));
