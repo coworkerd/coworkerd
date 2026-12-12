@@ -134,10 +134,11 @@ void relayDuplex(kj::WaitScope& wait) {
   unsigned messages = 0;
   auto observedAt = timer.now();
   OrdinaryWebSocketTransport transport(timer, *client.ends[1], *worker.ends[0], true, false,
-      {.message = [&](WebSocketFrameObservation frame) {
+      {.message = [&](WebSocketFrameObservation frame) -> kj::Maybe<kj::Promise<void>> {
         ++messages;
         KJ_REQUIRE(frame.sequence == messages);
         observedAt = frame.observedAt;
+        return kj::none;
       }, .propagateAbruptClose = true});
   auto running = transport.run();
   KJ_REQUIRE(!running.poll(wait));
@@ -217,6 +218,74 @@ void relayClose(kj::WaitScope& wait) {
   KJ_REQUIRE(transport.state().closeGraceExpired && transport.state().cause == "grace");
 }
 
+void relayObservationBackpressure(kj::WaitScope& wait) {
+  kj::TimerImpl timer(kj::origin<kj::TimePoint>());
+  auto client = kj::newWebSocketPipe(), worker = kj::newWebSocketPipe();
+  using Reports = WebSocketPolicyReports;
+  KJ_REQUIRE(Reports::reserve(std::make_shared<NativeExecutionByteBudget>(0)) == nullptr);
+  auto budget = std::make_shared<NativeExecutionByteBudget>(4096);
+  auto reports = Reports::reserve(budget);
+  KJ_REQUIRE(reports != nullptr);
+  auto room = kj::newPromiseAndFulfiller<void>();
+  uint64_t lastObservation = 0;
+  OrdinaryWebSocketTransport transport(timer, *client.ends[1], *worker.ends[0], true, false,
+      {.message = [&](WebSocketFrameObservation frame) -> kj::Maybe<kj::Promise<void>> {
+        lastObservation = frame.sequence;
+        const auto published = reports->publish(frame);
+        if (published == Reports::Publish::FULL) {
+          return room.promise.then([reports, frame] { KJ_REQUIRE(reports->publish(frame) == Reports::Publish::ACCEPTED); });
+        }
+        KJ_REQUIRE(published == Reports::Publish::ACCEPTED);
+        return kj::none;
+      }});
+  auto running = transport.run();
+  for (size_t i = 0; i < Reports::FRAME_CAPACITY; ++i) {
+    client.ends[0]->send("queued"_kj).wait(wait);
+    KJ_REQUIRE(worker.ends[1]->receive().wait(wait).get<kj::String>() == "queued");
+  }
+  client.ends[0]->send("held"_kj).wait(wait);
+  auto towardWorker = worker.ends[1]->receive();
+  auto nextMessage = client.ends[0]->send("after"_kj);
+  KJ_REQUIRE(!towardWorker.poll(wait) && !nextMessage.poll(wait) && lastObservation == Reports::FRAME_CAPACITY + 1);
+
+  auto reply = worker.ends[1]->send("independent"_kj);
+  auto towardClient = client.ends[0]->receive().wait(wait);
+  reply.wait(wait);
+  KJ_REQUIRE(towardClient.get<kj::String>() == "independent" && lastObservation == Reports::FRAME_CAPACITY + 1,
+      "policy backpressure must only hold the inbound frame");
+
+  const auto drained = reports->take();
+  KJ_REQUIRE(drained.size == Reports::FRAME_CAPACITY && !drained.terminal);
+  for (size_t i = 0; i < drained.size; ++i) KJ_REQUIRE(drained.frames[i].sequence == i + 1);
+  room.fulfiller->fulfill();
+  KJ_REQUIRE(towardWorker.wait(wait).get<kj::String>() == "held");
+  nextMessage.wait(wait);
+  KJ_REQUIRE(worker.ends[1]->receive().wait(wait).get<kj::String>() == "after" &&
+      lastObservation == Reports::FRAME_CAPACITY + 2);
+  auto closing = client.ends[0]->close(1000, "done");
+  KJ_REQUIRE(worker.ends[1]->receive().wait(wait).get<kj::WebSocket::Close>().code == 1000);
+  closing.wait(wait);
+  auto acknowledged = worker.ends[1]->close(1000, "done");
+  KJ_REQUIRE(client.ends[0]->receive().wait(wait).get<kj::WebSocket::Close>().code == 1000);
+  acknowledged.wait(wait);
+  running.wait(wait);
+  const auto remaining = reports->take();
+  KJ_REQUIRE(remaining.size == 2 && remaining.frames[0].sequence == Reports::FRAME_CAPACITY + 1 &&
+      remaining.frames[1].sequence == Reports::FRAME_CAPACITY + 2);
+
+  for (size_t i = 0; i < Reports::FRAME_CAPACITY; ++i) {
+    KJ_REQUIRE(reports->publish({lastObservation + i + 1, timer.now()}) == Reports::Publish::ACCEPTED);
+  }
+  KJ_REQUIRE(reports->close({timer.now(), false}) && !reports->close({timer.now(), true}));
+  KJ_REQUIRE(reports->publish({lastObservation + Reports::FRAME_CAPACITY + 1, timer.now()}) == Reports::Publish::CLOSED);
+  const auto closed = reports->take();
+  KJ_REQUIRE(closed.size == Reports::FRAME_CAPACITY && closed.terminal && !closed.terminal->abandoned);
+  const auto empty = reports->take();
+  KJ_REQUIRE(empty.size == 0 && !empty.terminal);
+  reports.reset();
+  KJ_REQUIRE(budget->snapshot() == NativeExecutionByteBudget::Totals{});
+}
+
 void relayFailure(kj::WaitScope& wait) {
   for (bool limit: {false, true}) {
     kj::TimerImpl timer(kj::origin<kj::TimePoint>());
@@ -265,6 +334,7 @@ int main(int argc, char** argv) {
   else if (mode == "detach") detach(io.waitScope);
   else if (mode == "relay-duplex") relayDuplex(io.waitScope);
   else if (mode == "relay-close") relayClose(io.waitScope);
+  else if (mode == "relay-observation-backpressure") relayObservationBackpressure(io.waitScope);
   else if (mode == "relay-failure") relayFailure(io.waitScope);
   else KJ_FAIL_REQUIRE("unknown case", mode.c_str());
 }

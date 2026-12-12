@@ -1,15 +1,11 @@
 #pragma once
 
 #include "websocket-transport.h"
+#include "websocket-policy-reports.h"
 #include <functional>
 #include <kj/timer.h>
 
 namespace coworkerd {
-
-struct WebSocketFrameObservation {
-  uint64_t sequence;
-  kj::TimePoint observedAt;
-};
 
 // One event loop owns the sockets and this session. The caller keeps both
 // sockets alive until the session and its run promise are destroyed. Frame pumps, ordered writers and
@@ -23,7 +19,9 @@ public:
   static constexpr uint32_t CLOSE_GRACE_MS = 2000;
   static constexpr const char* OVERLOAD_REASON = "Service overloaded; retry later.";
   struct Hooks {
-    std::function<void(WebSocketFrameObservation)> message;
+    // A pending report holds this one inbound frame. Forward immediately
+    // after publishing when the receiving owner has space for observations.
+    std::function<kj::Maybe<kj::Promise<void>>(WebSocketFrameObservation)> message;
     std::function<std::string()> limitCode;
     bool propagateAbruptClose = false;
   };
@@ -83,7 +81,19 @@ private:
         co_return;
       }
       ++(towardWorker ? progress.toWorker : progress.toClient);
-      if (towardWorker && hooks.message) hooks.message({progress.toWorker, timer.now()});
+      if (towardWorker && hooks.message) {
+        bool published = true;
+        try {
+          KJ_IF_SOME(space, hooks.message({progress.toWorker, timer.now()})) {
+            co_await kj::mv(space);
+            if (progress.closing) co_return;
+          }
+        } catch (const kj::Exception&) { published = false; }
+        if (!published) {
+          if (!progress.closing) nodeClose(1011, "RESULT_UNCERTAIN", "policy-lost");
+          co_return;
+        }
+      }
       bool sent = true;
       try { co_await to.send(destination, kj::mv(message)); }
       catch (const kj::Exception&) { sent = false; }
