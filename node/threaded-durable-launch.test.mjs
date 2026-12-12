@@ -2977,6 +2977,10 @@ fixtureRun: try {
         // Foreground completion can precede return of the session attempt's credit.
         const before = await waitForAdmission(socketPath, 0, 0,
           { running: 0, retainedAttemptBytes: 0 });
+        const sessionsBefore = await durableSessionCount(port, token, processInfo);
+        assert.equal(before.nativeSocketReservedDescriptors, sessionsBefore);
+        const bytesPerSession = before.nativeSocketReservedBytes / sessionsBefore;
+        assert.ok(Number.isSafeInteger(bytesPerSession) && bytesPerSession > 0);
         let caller;
         const aborted = new Promise((resolve, reject) => {
           caller = get(`http://127.0.0.1:${port}/first?hold&cancelable`, response => {
@@ -3001,8 +3005,16 @@ fixtureRun: try {
         assert.equal((await aborted).code, 'ECONNRESET');
         const drained = await waitForAdmission(socketPath, 0, 0,
           { running: 0, retainedAttemptBytes: 0 });
-        for (const field of ['reservedBytes', 'reservedDescriptors', 'residentRoots',
-          'actorResets', 'isolateResets']) assert.equal(drained[field], before[field], field);
+        // A fresh TCP connection can warm a different receiving owner's
+        // native session. Subtract only the sessions proved by the receipts.
+        const sessionsAfter = await durableSessionCount(port, token, processInfo);
+        assert.equal(drained.nativeSocketReservedDescriptors, sessionsAfter);
+        const extraSessions = sessionsAfter - sessionsBefore;
+        assert.equal(drained.nativeSocketReservedBytes, before.nativeSocketReservedBytes + extraSessions * bytesPerSession);
+        assert.equal(drained.reservedBytes, before.reservedBytes + extraSessions * bytesPerSession);
+        assert.equal(drained.reservedDescriptors, before.reservedDescriptors + extraSessions);
+        for (const field of ['residentRoots', 'actorResets', 'isolateResets'])
+          assert.equal(drained[field], before[field], field);
         console.log(JSON.stringify({event: 'http-cancellation-settled', attempt: attempt + 1, before, drained}));
         assert.equal(await request('/first?aborts'), attempt + 1);
         assert.deepEqual(await request('/first'), initial);
