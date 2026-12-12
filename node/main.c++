@@ -14003,10 +14003,7 @@ int run(Launch launch) {
   SourceService source(server, *io.lowLevelProvider, timer, *headerTable);
   server.addStateSection("tenantLogPosts", [&source]() { return source.logJson(); });
   kj::HttpServer bindingServer(timer, *headerTable, bindingRpc);
-  kj::HttpServer peerServer(timer, *headerTable, [&](kj::AsyncIoStream& connection) -> kj::Own<kj::HttpService> {
-    return kj::heap<coworkerd::SqlHttpCancellation>(
-        seedPeer, connection, coworkerd::SqlHttpCancellation::Route::PEER);
-  });
+  kj::HttpServer peerServer(timer, *headerTable, peerRpc);
   kj::HttpServer sourceServer(timer, *headerTable, source, {.callbacks = source});
   kj::HttpServer egressServer(timer, *headerTable, egress);
 
