@@ -3839,7 +3839,8 @@ void assetPackageCapacity() {
   auto asset = [] {
     return AssetRead{{}, reasons::detail(reasons::ASSETS_UNAVAILABLE, decltype(owner)::CAPACITY_REASON)};
   };
-  auto active = owner.request<std::string>([](int&) { return kj::Promise<std::string>(kj::NEVER_DONE); }, code);
+  auto active = owner.request<std::string>(PackageRequest::CODE,
+      [](int&) { return kj::Promise<std::string>(kj::NEVER_DONE); }, code);
   auto blocked = kj::newPromiseAndCrossThreadFulfiller<void>();
   owner.update([&release, ready = kj::mv(blocked.fulfiller)](int&) {
     ready->fulfill();
@@ -3849,23 +3850,28 @@ void assetPackageCapacity() {
   KJ_DEFER(if (!released) release.count_down());
   timer.timeoutAfter(2 * kj::SECONDS, kj::mv(blocked.promise)).wait(io.waitScope);
   active = kj::NEVER_DONE;  // Owner already started it.
-  for (size_t i = 1; i < 64; ++i) {
-    auto queued = owner.request<std::string>([](int&) { return std::string(); }, code);
-    KJ_REQUIRE(!queued.poll(io.waitScope), "a slot below the bound must be accepted", i);
+  for (size_t i = 1; i < 48; ++i) {
+    auto queued = owner.request<AssetRead>(PackageRequest::ASSET, [](int&) { return AssetRead{}; }, asset);
+    KJ_REQUIRE(!queued.poll(io.waitScope), "assets can fill the shared slots up to 48 total requests", i);
     // Dropping the caller does not yet remove the entry from the stalled owner.
   }
-  auto refusedAsset = owner.request<AssetRead>([](int&) { return AssetRead{}; }, asset);
-  auto refusedCode = owner.request<std::string>([](int&) { return std::string(); }, code);
-  KJ_REQUIRE(refusedAsset.poll(io.waitScope) && refusedCode.poll(io.waitScope),
-      "the 65th pending request must be refused without waiting for the owner");
-  KJ_REQUIRE(refusedAsset.wait(io.waitScope).reason == asset().reason && refusedCode.wait(io.waitScope) == code());
+  auto refusedAsset = owner.request<AssetRead>(PackageRequest::ASSET, [](int&) { return AssetRead{}; }, asset);
+  KJ_REQUIRE(refusedAsset.poll(io.waitScope), "at 48 pending requests an asset cannot take a reserved code slot");
+  KJ_REQUIRE(refusedAsset.wait(io.waitScope).reason == asset().reason);
+  for (size_t i = 48; i < 64; ++i) {
+    auto queued = owner.request<std::string>(PackageRequest::CODE, [](int&) { return std::string(); }, code);
+    KJ_REQUIRE(!queued.poll(io.waitScope), "code can use all sixteen reserved slots", i);
+  }
+  auto refusedCode = owner.request<std::string>(PackageRequest::CODE, [](int&) { return std::string(); }, code);
+  KJ_REQUIRE(refusedCode.poll(io.waitScope), "at 64 pending requests code must be refused without waiting");
+  KJ_REQUIRE(refusedCode.wait(io.waitScope) == code());
 
   auto flushed = kj::newPromiseAndCrossThreadFulfiller<void>();
   owner.update([done = kj::mv(flushed.fulfiller)](int&) { done->fulfill(); });
   released = true;
   release.count_down();
   timer.timeoutAfter(2 * kj::SECONDS, kj::mv(flushed.promise)).wait(io.waitScope);
-  auto recovered = owner.request<std::string>([](int&) { return std::string("recovered"); }, code);
+  auto recovered = owner.request<std::string>(PackageRequest::CODE, [](int&) { return std::string("recovered"); }, code);
   KJ_REQUIRE(timer.timeoutAfter(2 * kj::SECONDS, kj::mv(recovered)).wait(io.waitScope) == "recovered",
       "discarding canceled mailbox entries returns their slots");
 }

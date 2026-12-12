@@ -466,7 +466,10 @@ I/O, so an asset wait or disk read does not hold up an accepting loop.
 The owner admits at most 64 queued or active requests across asset and code
 reads. This is four slots per loop at the maximum of 16 and bounds the
 work retained during an owner stall, including entries whose callers have
-gone away. Further requests receive `ASSET_UNAVAILABLE` or `CODE_UNAVAILABLE`.
+gone away. Asset reads are refused with `ASSET_UNAVAILABLE` at 48 pending
+requests. Code preparation and source can use the remaining 16 slots, so
+a burst of asset reads leaves room to prepare Workers, and receive
+`CODE_UNAVAILABLE` at 64 pending requests.
 Owner initialization must succeed before the node serves. A failed owner
 ends the node just as a failed forwarding loop does. The state endpoint
 exposes the package owner's object-store client counters at

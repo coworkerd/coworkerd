@@ -142,11 +142,11 @@ public:
   }
   std::string bundlesJson() const override { return "{\"backend\":\"file\"}"; }
   kj::Promise<AssetIndexRead> readAssetIndex(std::string hash, double) override {
-    return packageIo.request<AssetIndexRead>([hash = std::move(hash)](FilePackages& packages) { return packages.index(hash); },
+    return packageIo.request<AssetIndexRead>(PackageRequest::ASSET, [hash = std::move(hash)](FilePackages& packages) { return packages.index(hash); },
         [] { return AssetIndexRead{nullptr, reasons::detail(reasons::ASSETS_UNAVAILABLE, decltype(packageIo)::CAPACITY_REASON)}; });
   }
   kj::Promise<AssetRead> readAssetBytes(std::string hash, double) override {
-    return packageIo.request<AssetRead>([hash = std::move(hash)](FilePackages& packages) { return packages.read(hash); },
+    return packageIo.request<AssetRead>(PackageRequest::ASSET, [hash = std::move(hash)](FilePackages& packages) { return packages.read(hash); },
         [] { return AssetRead{{}, reasons::detail(reasons::ASSETS_UNAVAILABLE, decltype(packageIo)::CAPACITY_REASON)}; });
   }
   std::string json(bool full) const override;

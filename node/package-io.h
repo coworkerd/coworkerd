@@ -12,6 +12,8 @@
 
 namespace coworkerd {
 
+enum class PackageRequest { ASSET, CODE };
+
 // The package backend owns its cache, network client and promises on one
 // thread. The sender can drop its result without waiting for a disk operation
 // or cancelling a manifest load shared with other callers.
@@ -61,10 +63,11 @@ class PackageIo final {
   };
 
 public:
-  // Four request slots per loop at the maximum of 16. Code and asset
-  // reads share the node's slots, so a stalled owner cannot retain an unbounded
-  // number of mailbox entries or active reads.
+  // Four request slots per loop at the maximum of 16, with sixteen slots
+  // reserved for code preparation and source. Both limits use the total queue
+  // and active count, so asset traffic cannot starve code when the owner stalls.
   static constexpr size_t MAX_PENDING_REQUESTS = 64;
+  static constexpr size_t MAX_PENDING_FOR_ASSETS = MAX_PENDING_REQUESTS - 16;
   static constexpr auto CAPACITY_REASON = "package I/O capacity reached";
 
   template <typename Factory>
@@ -112,10 +115,11 @@ public:
   kj::Promise<void> watch() { return kj::mv(exited); }
 
   template <typename T, typename Function, typename Refuse>
-  kj::Promise<T> request(Function function, Refuse refuse) {
+  kj::Promise<T> request(PackageRequest kind, Function function, Refuse refuse) {
+    const auto limit = kind == PackageRequest::ASSET ? MAX_PENDING_FOR_ASSETS : MAX_PENDING_REQUESTS;
     auto count = pending.load(std::memory_order_relaxed);
     do {
-      if (count >= MAX_PENDING_REQUESTS) return refuse();
+      if (count >= limit) return refuse();
     } while (!pending.compare_exchange_weak(count, count + 1, std::memory_order_relaxed));
     Credit credit(pending);
     auto answer = kj::newPromiseAndCrossThreadFulfiller<T>();

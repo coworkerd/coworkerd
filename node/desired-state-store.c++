@@ -356,7 +356,7 @@ public:
   kj::Promise<std::string> ensureCode(const VersionDefinition& version, double remainingMs) override {
     if (version.format == "v1") return cache.ensure(version.contentHash, remainingMs);
     const auto delay = static_cast<int64_t>(std::clamp(remainingMs, 0.0, 86400000.0) * 1000) * kj::MICROSECONDS;
-    return packageIo.request<std::string>([hash = version.contentHash, deadline = monotonicTimeMs() + remainingMs]
+    return packageIo.request<std::string>(PackageRequest::CODE, [hash = version.contentHash, deadline = monotonicTimeMs() + remainingMs]
         (ObjectPackageCache& packages) { return packages.ensureCode(hash, deadline - monotonicTimeMs()); },
         [] { return reasons::detail(reasons::CODE_UNAVAILABLE, decltype(packageIo)::CAPACITY_REASON); })
         .exclusiveJoin(timer.afterDelay(delay).then([] {
@@ -365,19 +365,19 @@ public:
   }
   kj::Promise<std::string> source(const VersionDefinition& version) override {
     if (version.format == "v1") return cache.source(version.contentHash);
-    return packageIo.request<std::string>([hash = version.contentHash]
+    return packageIo.request<std::string>(PackageRequest::CODE, [hash = version.contentHash]
         (ObjectPackageCache& packages) { return packages.source(hash); }, [] {
       auto reason = reasons::detail(reasons::CODE_UNAVAILABLE, decltype(packageIo)::CAPACITY_REASON);
       return kj::Promise<std::string>(KJ_EXCEPTION(OVERLOADED, reason.c_str()));
     });
   }
   kj::Promise<AssetIndexRead> readAssetIndex(std::string hash, double deadline) override {
-    return packageIo.request<AssetIndexRead>([hash = std::move(hash), deadline]
+    return packageIo.request<AssetIndexRead>(PackageRequest::ASSET, [hash = std::move(hash), deadline]
         (ObjectPackageCache& packages) { return packages.assets(hash, deadline - monotonicTimeMs()); },
         [] { return AssetIndexRead{nullptr, reasons::detail(reasons::ASSETS_UNAVAILABLE, decltype(packageIo)::CAPACITY_REASON)}; });
   }
   kj::Promise<AssetRead> readAssetBytes(std::string hash, double deadline) override {
-    return packageIo.request<AssetRead>([hash = std::move(hash), deadline]
+    return packageIo.request<AssetRead>(PackageRequest::ASSET, [hash = std::move(hash), deadline]
         (ObjectPackageCache& packages) { return packages.assetBytes(hash, deadline - monotonicTimeMs()); },
         [] { return AssetRead{{}, reasons::detail(reasons::ASSETS_UNAVAILABLE, decltype(packageIo)::CAPACITY_REASON)}; });
   }
