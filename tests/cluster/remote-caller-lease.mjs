@@ -28,38 +28,15 @@ export async function remoteCallerLease(cluster, kind, loops) {
     const [quota, period] = cpuMax.trim().split(/\s+/).map(Number);
     assert.equal(quota / period, 2, `${node} must run under the two-CPU limit: ${cpuMax}`);
   }
-  const candidates = Array.from({ length: 64 }, (_, i) => `${tenant.name}/target-${i}`);
-  const homes = json(await request(cluster.urls[caller],
-    '/__coworkerd/placement?workers=' + candidates.join(','), { token: cluster.management }), 200, 'target homes');
-  const service = homes.find(row => row.home === target)?.workerId.split('/')[1];
-  assert.ok(service, `a Service Binding target has home ${target}`);
-  await cluster.deploy(tenant, service, `
-    import { DurableObject } from 'cloudflare:workers';
-    export class Calls extends DurableObject {
-      async fetch(request) {
-        if (request.method === 'PUT') {
-          await this.ctx.storage.put(new URL(request.url).searchParams.get('sequence'), true);
-          return new Response(null, { status: 204 });
-        }
-        return Response.json(Array.from((await this.ctx.storage.list()).keys()));
-      }
+  // API registration precedes the membership update on each execution node.
+  await eventually('both nodes see the full set of durable owners', async () => {
+    for (const node of [caller, target]) {
+      const { membership } = await cluster.state(node);
+      const active = membership.members.filter(m => m.state === 'active' && m.durableProcesses > 0);
+      assert.deepEqual(active.map(m => m.nodeId).sort(), cluster.nodes);
     }
-    export default { async fetch(request, env) {
-      const url = new URL(request.url);
-      const ledger = env.CALLS.getByName(url.searchParams.get('ledger'));
-      if (url.pathname.endsWith('/calls')) return ledger.fetch('https://records.test/');
-      const sequence = Number(url.searchParams.get('sequence'));
-      const recorded = await ledger.fetch('https://records.test/?sequence=' + sequence, { method: 'PUT' });
-      if (recorded.status !== 204) throw new Error('target-side marker: ' + recorded.status);
-      return Response.json({ sequence, nodeId: request.cf.nodeId });
-    } };
-  `, { wrangler: {
-    durable_objects: { bindings: [{ name: 'CALLS', class_name: 'Calls' }] },
-    migrations: [{ tag: 'v1', new_sqlite_classes: ['Calls'] }],
-  } });
-  const serviceNamespace = () => cluster.api(`${tenant.path}/workers/${service}/namespaces/Calls`, { token: tenant.token });
-  const serviceNs = await serviceNamespace();
-  const serviceLedger = objectOn(cluster.nodes, serviceNs.namespaceId, serviceNs.shards, target);
+  });
+  const binding = kind === 'service' ? await deployRemoteService(cluster, tenant, caller, target) : null;
   await cluster.deploy(tenant, 'caller', `
     import { DurableObject } from 'cloudflare:workers';
     export class Records extends DurableObject {
@@ -129,7 +106,7 @@ export async function remoteCallerLease(cluster, kind, loops) {
     compatibility_flags: ['enable_request_signal'],
     durable_objects: { bindings: [{ name: 'RECORDS', class_name: 'Records' }] },
     migrations: [{ tag: 'v1', new_sqlite_classes: ['Records'] }],
-    services: [{ binding: 'TARGET', service }],
+    ...(binding && { services: [{ binding: 'TARGET', service: binding.service }] }),
   } });
   const base = cluster.urls[caller], path = `/${tenant.name}/caller`;
   await eventually('caller is ready on its ingress node', async () => {
@@ -139,7 +116,7 @@ export async function remoteCallerLease(cluster, kind, loops) {
   const { namespaceId, shards } = await namespace();
   const ledger = objectOn(cluster.nodes, namespaceId, shards, caller);
   const object = objectOn(cluster.nodes, namespaceId, shards, target);
-  const query = '?' + new URLSearchParams({ ledger: ledger.name, object: object.name, serviceLedger: serviceLedger.name });
+  const query = '?' + new URLSearchParams({ ledger: ledger.name, object: object.name, ...(binding && { serviceLedger: binding.serviceLedger.name }) });
   const markers = () => request(base, path + '/markers' + query).then(r => json(r, 200, 'local markers'));
   assert.deepEqual(await markers(), {});
   const checkOwners = async () => {
@@ -228,6 +205,7 @@ export async function remoteCallerLease(cluster, kind, loops) {
       const calls = json(await request(base, path + '/object' + query), 200, 'remote object calls');
       assert.deepEqual(Object.keys(calls).sort(), Array.from({ length: 33 }, (_, i) => 'call-' + i).sort());
     } else {
+      const { service, serviceLedger, serviceNamespace } = binding;
       const calls = json(await request(cluster.urls[target], `/${tenant.name}/${service}/calls?ledger=${serviceLedger.name}`),
         200, 'service target-side calls');
       assert.deepEqual(calls.sort((a, b) => Number(a) - Number(b)), Array.from({ length: 33 }, (_, i) => String(i)));
@@ -240,4 +218,40 @@ export async function remoteCallerLease(cluster, kind, loops) {
   } finally {
     await cluster.command('docker', ['stop', '-t', '1', client], { cleanup: true });
   }
+}
+
+async function deployRemoteService(cluster, tenant, caller, target) {
+  const candidates = Array.from({ length: 64 }, (_, i) => `${tenant.name}/target-${i}`);
+  const homes = json(await request(cluster.urls[caller],
+    '/__coworkerd/placement?workers=' + candidates.join(','), { token: cluster.management }), 200, 'target homes');
+  const service = homes.find(row => row.home === target)?.workerId.split('/')[1];
+  assert.ok(service, `a Service Binding target has home ${target}`);
+  await cluster.deploy(tenant, service, `
+    import { DurableObject } from 'cloudflare:workers';
+    export class Calls extends DurableObject {
+      async fetch(request) {
+        if (request.method === 'PUT') {
+          await this.ctx.storage.put(new URL(request.url).searchParams.get('sequence'), true);
+          return new Response(null, { status: 204 });
+        }
+        return Response.json(Array.from((await this.ctx.storage.list()).keys()));
+      }
+    }
+    export default { async fetch(request, env) {
+      const url = new URL(request.url);
+      const ledger = env.CALLS.getByName(url.searchParams.get('ledger'));
+      if (url.pathname.endsWith('/calls')) return ledger.fetch('https://records.test/');
+      const sequence = Number(url.searchParams.get('sequence'));
+      const recorded = await ledger.fetch('https://records.test/?sequence=' + sequence, { method: 'PUT' });
+      if (recorded.status !== 204) throw new Error('target-side marker: ' + recorded.status);
+      return Response.json({ sequence, nodeId: request.cf.nodeId });
+    } };
+  `, { wrangler: {
+    durable_objects: { bindings: [{ name: 'CALLS', class_name: 'Calls' }] },
+    migrations: [{ tag: 'v1', new_sqlite_classes: ['Calls'] }],
+  } });
+  const serviceNamespace = () => cluster.api(`${tenant.path}/workers/${service}/namespaces/Calls`, { token: tenant.token });
+  const serviceNs = await serviceNamespace();
+  const serviceLedger = objectOn(cluster.nodes, serviceNs.namespaceId, serviceNs.shards, target);
+  return { service, serviceLedger, serviceNamespace };
 }
