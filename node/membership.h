@@ -3,6 +3,7 @@
 #include "peer-capabilities.h"
 #include "execution-incarnation.h"
 #include "member-directory.h"
+#include "inter-node-generation.h"
 
 #include "config.h"
 #include "object-state.h"
@@ -40,6 +41,7 @@ struct Member {
   uint32_t durableProcesses = 1;
   std::string instance = {};
   PeerCapabilities peerCapabilities = 0;
+  uint32_t interNodeGeneration = 0;
 };
 
 // The lease of this process's membership epochs (objectStore), judged synchronously next to every confirmation of a
@@ -161,6 +163,10 @@ struct MemberTable {
 // All access takes place on the Server's KJ event loop. Request handling only
 // reads this local view; it never waits for the authority.
 struct MembershipView: MemberTable {
+  uint32_t interNodeGeneration = INTER_NODE_GENERATION;
+  // Informational after registration: this first admission guard does not
+  // change peer/placement selection or pretend to support a rolling upgrade.
+  std::map<std::string, Member> generationMismatches;
   std::string backend;
   std::string epoch;
   std::string leaseStatus = "starting";

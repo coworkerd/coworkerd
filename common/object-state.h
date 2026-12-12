@@ -165,6 +165,8 @@ struct MemberRecord {
   uint64_t epoch = 0, startedAtUnixMs = 0, writtenAtUnixMs = 0;
   uint32_t durableProcesses = 1;
   PeerCapabilities peerCapabilities = 0;
+  // Missing in older records means generation 0, never the reader's generation.
+  uint32_t interNodeGeneration = 0;
 };
 std::string memberRecordJson(const MemberRecord& record);
 // The record in `bytes`, or none when they are not one (the reason in `error`).
