@@ -164,6 +164,22 @@ export async function ingressPlacementHopLimit(cluster) {
     }), { headers: { 'x-execution-node': request.cf.nodeId } });
   } };`, { wrangler: { compatibility_flags: ['enable_request_signal'] } });
   const readBudget = async node => (await cluster.state(node)).processes.invocationDescriptors;
+  // Deployment trials use CONTROL even with load checks disabled. Their idle
+  // native session can overlap a new accepting-loop session, leaving only one
+  // credit for the two upstreams. Establish the empty three-credit budget before
+  // occupying it; never retry a failed held request or increase the allowance.
+  const afterDeploy = Object.fromEntries(await Promise.all(cluster.nodes.map(async node =>
+    [node, await readBudget(node)])));
+  console.log(`Descriptor budgets after deployment: ${JSON.stringify(afterDeploy)}`);
+  await eventually('deployment sessions return the complete three-credit budget', async () => {
+    for (const node of cluster.nodes) {
+      const budget = await readBudget(node);
+      assert.equal(budget.limit, placementHopSocketAllowance, node);
+      assert.equal(budget.native, 0, `${node}: deployment native sessions have retired`);
+      assert.equal(budget.egressUpstream, 0, node);
+      assert.equal(budget.remaining, placementHopSocketAllowance, node);
+    }
+  }, { timeout: 10_000, interval: 40 });
   const held = new AbortController();
   const signal = AbortSignal.any([cluster.signal, held.signal, AbortSignal.timeout(60_000)]);
   try {
@@ -171,7 +187,8 @@ export async function ingressPlacementHopLimit(cluster) {
       const { limit } = await readBudget(node);
       assert.equal(limit, placementHopSocketAllowance, `${node} has the configured shared descriptor allowance`);
       const response = await fetch(`${cluster.urls[node]}/${placementHoldWorker}`, { signal });
-      assert.equal(response.status, 200);
+      assert.equal(response.status, 200,
+        response.status === 200 ? undefined : `${node}: ${await response.text()}`);
       assert.equal(response.headers.get('x-execution-node'), node);
       const budget = await readBudget(node);
       assert.equal(budget.native, placementHopNativeSessions);
