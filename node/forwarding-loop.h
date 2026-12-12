@@ -31,6 +31,13 @@ v1::rpc::ThreadedBootstrap::Client newLoopBindingBootstrap(v1::rpc::SelectedIngr
     std::shared_ptr<SelectedIngressMailbox> mailbox, std::shared_ptr<NativeExecutionByteBudget> memory,
     NativeExecutionOwner& native, capnp::HttpOverCapnpFactory& factory, kj::Timer& timer, kj::TaskSet& background);
 
+std::unique_ptr<IngressAttemptOpener> newControlIngressAttemptOpener(
+    v1::rpc::IngressExecutionTransport::Client transport,
+    std::shared_ptr<const SelectedIngressRequest> selected, capnp::HttpOverCapnpFactory& factory,
+    std::shared_ptr<NativeExecutionByteBudget> memory, bool ownsCallerLease = false);
+
+using ObjectCallerLeaseFactory = kj::Own<CallerLeaseServer>(*)(kj::Timer&, std::shared_ptr<RequestLease>);
+
 // Optional peer listener & outbound peer-session configuration for
 // ForwardingLoops. When omitted, ForwardingLoops handles only public ingress.
 struct ForwardingPeerConfig {
@@ -39,6 +46,8 @@ struct ForwardingPeerConfig {
   std::shared_ptr<PeerInboundSessionBudget> inboundBudget;
   std::shared_ptr<PeerPurposeRouter> purposeRouter;
   std::shared_ptr<PeerInvocationMailbox> peerInvocationMailbox;
+  std::shared_ptr<SelectedIngressMailbox> peerObjectMailbox;
+  ObjectCallerLeaseFactory newObjectCallerLease = nullptr;
   std::function<v1::rpc::PeerControl::Client()> createPeerControl;
   PeerCapabilities advertisedCapabilities = 0;
 };
@@ -81,7 +90,7 @@ public:
       std::shared_ptr<InvocationSocketBudget> sockets,
       std::shared_ptr<NativeExecutionByteBudget> memory, BindingPreparationOwner* bindingOwner = nullptr,
       std::vector<std::string> bindingAddresses = {},
-      std::optional<ForwardingPeerConfig> peerConfig = std::nullopt);
+      std::optional<ForwardingPeerConfig> peerConfig = std::nullopt, bool traceOwnerForTest = false);
   ~ForwardingLoops() noexcept(false);
   KJ_DISALLOW_COPY_AND_MOVE(ForwardingLoops);
 
@@ -96,8 +105,8 @@ public:
 
 private:
   class Loop;
-  void collectRefusals();
-  kj::Promise<void> observeRefusals(kj::Timer& timer);
+  void collectReports();
+  kj::Promise<void> observeReports(kj::Timer& timer);
   SelectedIngressOwner& gateway;
   std::shared_ptr<SelectedIngressMailbox> mailbox;
   capnp::TwoPartyServer owner;

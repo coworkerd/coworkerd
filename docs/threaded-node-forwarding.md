@@ -402,9 +402,26 @@ generation, invocation, parent, tree, pins and deadline before issuing any grant
 Local Service Binding HTTP/JS RPC, object stubs and D1 Bindings use the same owned execution
 grant as ordinary HTTP ingress. CONTROL allocates the child and decides placement and
 retry; the receiving loop opens the native target and owns its props, capabilities and
-response. Remote targets retain their CONTROL adapter pending the peer transport step.
-Child completion does not finish the parent's lease. Retained RPC capabilities hold their
-native session until release and revoke with that lease.
+response. For remote Service Binding, object and D1 calls, the Binding loop opens the
+CONTROL-selected candidate on its own peer session. The peer's accepting loop consumes
+the CONTROL grant and carries the response on that session. An object's open first
+acknowledges the shard decision, then waits for the peer to use the dispatcher before
+submitting the native event. CONTROL keeps the shard, placement and admission decisions.
+An addressed node that no longer holds the shard returns the existing refusal. If an
+object's open reply is lost before the dispatcher is used, the node returns
+`PEER_UNAVAILABLE` and can refresh the shard route once. A lost ordinary invocation
+open or a transport failure after the object dispatcher is used leaves the result uncertain.
+
+Native capability props, additional relays, socket handoff offers and preparations
+without a transferable grant use the CONTROL adapter. Alarm invocations use it at both
+ends because the Binding handoff does not carry the alarm's scheduled time, retry count
+or facet. When a shard probe finds a restarted owner before its new epoch is published
+in membership, a stale-directory refusal before send allows CONTROL to dial the probed
+address and let the receiver check the epoch. The fallback makes no second native
+submission. The wire caller lease carries the state and time remaining at send. Each
+loop initializes its local mirror before it can wait for execution. Child completion
+leaves the parent lease in force. Retained RPC capabilities hold their session until
+release and revoke with that lease.
 
 Object admission and `DurableLogPort::ObjectHold` stay on CONTROL;
 `DurableLog::ObjectHold` stays on the log's loop. In the reservation turn,

@@ -76,7 +76,7 @@ async function waitForReadiness(node, port) {
 async function assertOccupant(port, address) {
   const response = await get(port, '/__coworkerd/state', address);
   assert.equal(response.status, 200);
-  assert.match(response.headers.get('x-coworkerd-forwarding-loop'), /^[01]$/);
+  assert.equal(response.headers.get('x-coworkerd-forwarding-loop'), null);
   const state = await response.json();
   assert.equal(state.nodeId, 'listener-owner');
 }
@@ -110,6 +110,7 @@ try {
   for (let connection = 0; connection < 8; ++connection) await assertOccupant(ingress);
   const response = await get(ingress, '/');
   assert.equal(response.status, 200);
+  assert.equal(response.headers.get('x-coworkerd-forwarding-loop'), null);
   assert.match(await response.text(), /^Hello from Coworkerd/);
 } finally {
   await Promise.all(children.map(async ({ child, closed }) => {
