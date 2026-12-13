@@ -193,13 +193,13 @@ constexpr Term oldTerm{1, 1}, term{1, 2};
 constexpr uint32_t pageSize = 512;
 using Pages = std::map<uint32_t, std::string>;
 
-std::string frame(uint32_t number, char value, uint32_t count = 0) {
+std::string frame(uint32_t number, char value, uint32_t count = 0, uint32_t size = pageSize) {
   std::string result(24, '\0');
   for (int i = 0; i < 4; ++i) {
     result[3 - i] = static_cast<char>(number >> (8 * i));
     result[7 - i] = static_cast<char>(count >> (8 * i));
   }
-  return result + std::string(pageSize, value);
+  return result + std::string(size, value);
 }
 
 constexpr uint64_t checksumFlag = uint64_t{1} << 63;
@@ -220,6 +220,7 @@ struct Image {
   Pages pages;
 
   void apply(Pages& dbPages) const {
+    if (!dbPages.empty() && dbPages.begin()->second.size() != header.pageSize) dbPages.clear();
     for (const auto& [number, page] : pages) dbPages[number] = page;
     dbPages.erase(dbPages.upper_bound(header.pageCount), dbPages.end());
     KJ_REQUIRE(checksum(dbPages) == post, "wrong post-apply checksum");
@@ -302,7 +303,7 @@ struct Files {
       image.pages[number] = data;
     });
     std::string token = std::to_string(images.size() + 1);
-    token.resize(64 + image.pages.size() * pageSize, '.');
+    token.resize(64 + image.pages.size() * header.pageSize, '.');
     images.emplace(token, std::move(image));
     return token;
   }
@@ -312,13 +313,14 @@ struct History {
   std::vector<Pages> states{{}};
   std::vector<Commit> commits;
 
-  void add(Term writer, uint32_t page, char value, uint32_t count) {
+  void add(Term writer, uint32_t page, char value, uint32_t count, uint32_t size = pageSize) {
     auto pages = states.back();
-    pages[page] = std::string(pageSize, value);
+    if (!pages.empty() && pages.begin()->second.size() != size) pages.clear();
+    pages[page] = std::string(size, value);
     pages.erase(pages.upper_bound(count), pages.end());
     auto position = states.size();
     commits.push_back({db, 7, writer, position, position == 1 ? 0 : checksum(states.back()), checksum(pages),
-        {1000 + static_cast<int64_t>(position), pageSize, frame(page, value, count)}});
+        {1000 + static_cast<int64_t>(position), size, frame(page, value, count, size)}});
     states.push_back(std::move(pages));
   }
 
@@ -438,7 +440,7 @@ struct Source final: UploadSource {
     const auto last = history.commits.back();
     auto pages = history.states.back();
     if (corrupt) pages.at(1)[0] ^= 1;
-    consume({0, 0, pageSize, uint32_t(pages.size()), 1, last.number, snapshotPre, last.payload.unixMs},
+    consume({0, 0, last.payload.pageSize, uint32_t(pages.size()), 1, last.number, snapshotPre, last.payload.unixMs},
         [&](const ltx::Page& emit) {
       if (onSnapshot) onSnapshot();
       for (auto& [number, bytes] : pages) emit(number, bytes);
@@ -1775,6 +1777,57 @@ void firstImage(kj::WaitScope& wait) {
   KJ_REQUIRE(!g.image(merged).header.preChecksum && g.image(merged).pages == g.source.history.states.at(2));
 }
 
+void changingPageSize(kj::WaitScope& wait) {
+  Fixture f;
+  auto& h = f.source.history;
+  h.add(term, 1, 'a', 1);
+  h.add(term, 2, 'b', 2);
+  h.add(term, 2, 'd', 2, 1024);
+  auto& change = h.commits.back();
+  change.payload.frames = frame(1, 'c', 0, 1024) + change.payload.frames;
+  h.states.back()[1] = std::string(1024, 'c');
+  change.postChecksum = checksum(h.states.back());
+  change.payload.alarmDueUnixMs = 300;
+  h.add(term, 1, 'e', 2, 1024);
+  h.add(term, 1, 'f', 1);
+  File left{File::SMALL_LOG, 1, 2, term}, middle{File::SMALL_LOG, 3, 4, term};
+  File right{File::SMALL_LOG, 5, 5, term}, all{File::MERGED_LOG, 1, 5, term};
+  auto send = [&] { f.uploader.upload({db, {File::SMALL_LOG, 1, 5, term}}, {}).wait(wait); };
+
+  // Commit 4 supplies page 1 again. Its presence must not hide a missing
+  // page in commit 3, even if the claimed checksums are unchanged.
+  auto original = h.commits[2].payload.frames;
+  h.commits[2].payload.frames.erase(0, 24 + 1024);
+  rejects(send);
+  h.commits[2].payload.frames = original;
+  ++h.commits[2].preChecksum;
+  rejects(send);
+  --h.commits[2].preChecksum;
+  KJ_REQUIRE(!f.store.creates && f.source.hints.empty());
+  send();
+  const std::vector<File> expected{left, middle, right};
+  KJ_REQUIRE(f.source.publishedFiles == expected && f.read().through == 5);
+  KJ_REQUIRE(f.source.hints.size() == 1 && f.source.hints[0].commit == 3);
+  KJ_REQUIRE(f.image(middle).header.pageSize == 1024 && f.image(middle).pages == h.states[4]);
+  KJ_REQUIRE(f.image(middle).header.preChecksum == checksum(h.states[2]));
+  KJ_REQUIRE(f.image(right).header.pageSize == 512 && f.image(right).pages == h.states[5]);
+
+  auto merge = [&] { f.uploader.upload({db, all}, expected).wait(wait); };
+  auto& input = f.codec.files.images.at(f.source.cache.at(name(middle)));
+  auto absent = input.pages.extract(1);
+  rejects(merge);
+  input.pages.insert(std::move(absent));
+  input.header.pageSize = 512;
+  rejects(merge);
+  input.header.pageSize = 1024;
+  KJ_REQUIRE(!f.store.begins);
+  f.source.evictLog({db, middle});
+  merge();
+  KJ_REQUIRE(f.image(all).header.pageSize == 512 && f.image(all).header.timestampMs == 1005);
+  KJ_REQUIRE(!f.image(all).header.preChecksum && f.image(all).post == checksum(h.states[5]));
+  KJ_REQUIRE(f.image(all).pages == h.states[5] && f.read().through == 5);
+}
+
 void snapshotAlarm(kj::WaitScope& wait) {
   // A snapshot can reach the size threshold while the timer for the
   // next small log is still running. It must not bypass the hint.
@@ -2078,6 +2131,7 @@ int main() {
   auto io = kj::setupAsyncIo();
   snapshotBeforeFirstLog(io.waitScope);
   firstImage(io.waitScope);
+  changingPageSize(io.waitScope);
   transport(io);
   packing(io.waitScope);
   orderedCreates(io.waitScope);

@@ -45,20 +45,30 @@ struct Log {
     header.pageCount = pageCount;
   }
 
-  void append(const FileKey& target, const Commit& commit) {
+  void requireImage() const {
+    KJ_REQUIRE(header.pageSize, "missing image page size");
+    const auto lock = 1 + 0x40000000u / header.pageSize;
+    const auto count = header.pageCount;
+    KJ_REQUIRE(!pages.contains(0) && !pages.contains(lock) &&
+        pages.size() == count - (count >= lock), "incomplete log image");
+  }
+
+  bool append(const FileKey& target, const Commit& commit) {
     const auto& payload = commit.payload;
     KJ_REQUIRE(commit.database == target.database && commit.term == target.file.term,
         "commit belongs to another database or term");
     KJ_REQUIRE(commit.number <= target.file.end, "commit beyond requested range");
+    const bool resized = header.pageSize && payload.pageSize != header.pageSize;
     if (header.last == 0) {
       KJ_REQUIRE(commit.number == target.file.start, "missing first commit");
       header.first = commit.number;
       header.preChecksum = commit.preChecksum;
-      header.pageSize = payload.pageSize;
     } else {
       KJ_REQUIRE(header.last < commit.number && commit.number - header.last == 1 &&
-          commit.preChecksum == post && payload.pageSize == header.pageSize, "broken commit chain");
+          commit.preChecksum == post, "broken commit chain");
     }
+    if (resized) pages.clear();
+    header.pageSize = payload.pageSize;
     const auto size = header.pageSize;
     KJ_REQUIRE(size >= 512 && size <= 65536 && (size & (size - 1)) == 0, "invalid SQLite page size");
     const auto stride = 24 + size;
@@ -76,6 +86,9 @@ struct Log {
     header.timestampMs = payload.unixMs;
     header.last = commit.number;
     post = commit.postChecksum;
+    // Check this commit now. A later rewrite cannot fill a missing page.
+    if (resized || commit.number == 1) requireImage();
+    return resized;
   }
 
   void emit(const ltx::Page& sink) const {
@@ -382,11 +395,8 @@ struct Uploader::State {
     // A file starting at 1 is a full image even under a log name. The
     // ordered map already drops truncated pages and coalesces rewrites.
     if (log.header.first == 1) {
-      KJ_REQUIRE(log.header.preChecksum == 0 && log.header.pageSize, "invalid first log header");
-      const auto lock = 1 + 0x40000000u / log.header.pageSize;
-      const auto count = log.header.pageCount;
-      KJ_REQUIRE(!log.pages.contains(0) && !log.pages.contains(lock) &&
-          log.pages.size() == count - (count >= lock), "incomplete first log image");
+      KJ_REQUIRE(log.header.preChecksum == 0, "invalid first log header");
+      log.requireImage();
     }
     auto format = codec.outputFormat();
     log.header.version = format.version;
@@ -427,13 +437,15 @@ struct Uploader::State {
     co_await ensureHints(std::move(hints));
   }
 
-  std::optional<std::string> pack(const FileKey& file, std::vector<AlarmHint>& hints) {
+  std::optional<std::string> pack(const FileKey& file, std::vector<AlarmHint>& hints,
+      std::vector<uint64_t>& boundaries) {
     Log log;
     source.commits(file, [&](const Commit& commit) {
-      log.append(file, commit);
+      if (log.append(file, commit) && commit.number != file.file.start) boundaries.push_back(commit.number);
       if (commit.number > plan.through) addHint(hints, commit);
     });
     KJ_REQUIRE(log.header.last == file.file.end, "missing last commit");
+    if (!boundaries.empty()) return std::nullopt;
     std::optional<std::string> bytes(std::in_place);
     encode(log, [&](std::string_view chunk) {
       if (!bytes) return;
@@ -494,7 +506,22 @@ struct Uploader::State {
     // Compression and page reuse make the encoded size non-monotone. Split
     // an oversized range only between whole commits, in prefix order.
     std::vector<AlarmHint> hints;
-    auto bytes = pack(file, hints);
+    std::vector<uint64_t> boundaries;
+    auto bytes = pack(file, hints, boundaries);
+    if (!boundaries.empty()) {
+      // Each size run is packed independently. Apply the encoded byte
+      // limit within that run and confirm each prefix before its suffix.
+      hints.clear();
+      for (auto start : boundaries) {
+        FileKey run = file;
+        run.file.end = start - 1;
+        co_await small(std::move(run));
+        if (paused || deleted) co_return;
+        file.file.start = start;
+      }
+      co_await small(std::move(file));
+      co_return;
+    }
     if (!bytes) {
       const auto start = file.file.start, end = file.file.end;
       KJ_REQUIRE(start < end, "one commit exceeds conditional PUT limit");
@@ -542,20 +569,36 @@ struct Uploader::State {
           file.term <= term && file.end > through && file.end <= target.end &&
           file.start <= through + 1 && (through != target.start - 1 || file.start == target.start),
           "invalid merge span");
+      uint32_t size = 0, lastPage = 0;
       auto meta = co_await input({db, file}, [&](uint32_t page, std::string_view bytes) {
+        // The codec streams pages before returning the header. Reset on
+        // the first new-width page and verify that width against the header.
+        if (!size) {
+          KJ_REQUIRE(bytes.size() >= 512 && bytes.size() <= 65536, "invalid merge page size");
+          size = bytes.size();
+          if (log.header.pageSize && size != log.header.pageSize) log.pages.clear();
+        }
+        KJ_REQUIRE(page > lastPage && bytes.size() == size && page != 1 + 0x40000000u / size,
+            "invalid merge page");
+        lastPage = page;
         log.pages[page] = bytes;
       });
       const auto& h = meta.header;
-      KJ_REQUIRE(h.first == file.start && h.last == file.end &&
-          (!log.header.pageSize || log.header.pageSize == h.pageSize), "merge header mismatch");
+      KJ_REQUIRE(h.first == file.start && h.last == file.end && h.pageSize >= 512 &&
+          h.pageSize <= 65536 && (h.pageSize & (h.pageSize - 1)) == 0 &&
+          (!size || size == h.pageSize) && lastPage <= h.pageCount, "merge header mismatch");
+      bool resized = log.header.pageSize && h.pageSize != log.header.pageSize;
+      if (resized && !size) log.pages.clear();
       if (file.start == through + 1) {
         KJ_REQUIRE(h.preChecksum == source.chainChecksum(db, through), "bad merge pre-checksum");
       }
       KJ_REQUIRE(meta.trailer.postChecksum == source.chainChecksum(db, file.end), "bad merge post-checksum");
       if (!log.header.first) log.header = h;
+      log.header.pageSize = h.pageSize;
       log.header.last = h.last;
       log.header.timestampMs = h.timestampMs;
       log.truncate(h.pageCount);
+      if (resized || file.start == 1) log.requireImage();
       log.post = meta.trailer.postChecksum;
       through = file.end;
     }
