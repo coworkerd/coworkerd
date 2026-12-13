@@ -200,6 +200,7 @@ void reseal(std::string& file, const Images& images) {
   std::string logical = file.substr(4, offset - 4);
   for (const auto& [n, bytes] : images) {
     logical += file.substr(offset, 10);
+    logical += bytes;
     uint32_t length = 0;
     for (unsigned char b : file.substr(offset + 6, 4)) length = (length << 8) | b;
     offset += 10 + length;
@@ -247,6 +248,8 @@ void corruptions(const fs::path& samples) {
   bad[meta.index.back().offset + 3] = 1;
   refuses(Error::ORDER, [&] { decode(bad); });
   bad = file;
+  reseal(bad, snapshot.pages);
+  check(bad == file);
   bad[bad.size() - 9] ^= 1;
   reseal(bad, snapshot.pages);
   refuses(Error::DATABASE_CHECKSUM, [&] { decode(bad); });
