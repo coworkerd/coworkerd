@@ -2,16 +2,42 @@ import assert from 'node:assert/strict';
 import { readdir } from 'node:fs/promises';
 import { withBarriers } from './barriers.mjs';
 
-function fixtureProcesses(cluster) {
-  return new Map([...cluster.nodes, 'apiserver', 'storage'].map(node => [node, {
-    // Complete even during cancellation, so restoration runs after the stop.
-    stop: mode => cluster.compose(mode === 'pause' ? ['pause', node] : ['kill', '-s', 'SIGKILL', node],
-      { cleanup: true }),
-    restore(mode) {
-      if (mode === 'kill' && node === 'storage') return cluster.startStorage();
-      return cluster.compose([mode === 'pause' ? 'unpause' : 'start', node], { cleanup: true });
+// Resolve once in the case's Compose project. A successful Compose command
+// alone does not prove that a service was actually unpaused.
+function fixtureProcess(cluster, node) {
+  let id;
+  const docker = args => cluster.command('docker', args, { cleanup: true });
+  async function state(container) {
+    const format = '{{index .Config.Labels "com.docker.compose.project"}} ' +
+      '{{index .Config.Labels "com.docker.compose.service"}} {{.State.Status}} {{.State.Running}} {{.State.Paused}}';
+    const [project, service, ...status] = (await docker(['inspect', '--format', format, container])).split(' ');
+    assert.equal(project, cluster.project, 'wrong fixture project');
+    assert.equal(service, node, 'wrong fixture service');
+    return status.join(' ');
+  }
+  return {
+    async stop(mode) {
+      const selected = await cluster.compose(['ps', '-a', '-q', node], { cleanup: true });
+      assert.match(selected, /^[0-9a-f]{64}$/, 'expected one fixture container');
+      assert.equal(await state(selected), 'running true false', 'fixture must start running');
+      id = selected; // Keep this identity even if the command loses its response.
+      await docker(mode === 'pause' ? ['pause', id] : ['kill', '-s', 'SIGKILL', id]);
+      assert.equal(await state(id), mode === 'pause' ? 'paused true true' : 'exited false false',
+        'fixture did not stop');
     },
-  }]));
+    async restore(mode) {
+      if (!id) return;
+      if (await state(id) !== 'running true false') {
+        await docker([mode === 'pause' ? 'unpause' : 'start', id]);
+        assert.equal(await state(id), 'running true false', 'fixture did not resume');
+      }
+      id = undefined;
+    },
+  };
+}
+
+export function fixtureProcesses(cluster) {
+  return new Map([...cluster.nodes, 'apiserver', 'storage'].map(node => [node, fixtureProcess(cluster, node)]));
 }
 
 // One isolated project per fault case. Append after the existing projects so

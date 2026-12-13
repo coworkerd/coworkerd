@@ -35,7 +35,9 @@ await request;
 - After `gate.reached`, use `await gate.stop()` to pause the step's service or
   `await gate.stop('kill')` to terminate it. Use `await gate.restore()` to unpause
   or start it. Only the project's nodes, apiserver and storage have process
-  controls. `gate.release()` resumes the operation independently.
+  controls. The runner checks the project and service labels, keeps the
+  original container ID and verifies that the container is running and
+  unpaused after restoration. `gate.release()` resumes the operation independently.
 - `await barriers.listPage(step, orderedNames, size)` holds a page after
   selecting it. On the next request, obtain a fresh listing after the returned
   `nextAfter`. A null cursor ends the scan.
