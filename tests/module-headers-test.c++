@@ -1,3 +1,4 @@
+#include "peer-messages.capnp.h"
 #include "common/state/keys.h"
 #include "node/data/keys.h"
 #include "node/data/ltx.h"
