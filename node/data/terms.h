@@ -10,6 +10,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 // docs/durable-data-format.md §§4.1, 6.1–6.5, 11 and docs/bucket-format.md §§9, 11.
@@ -79,6 +80,24 @@ std::optional<Member> successor(std::span<const std::string> shardOrder,
 // would break quorum triggers immediate replacement. Keep dispensable silent
 // partners. Re-admit a returning partner only after a full stable interval.
 enum class PartnerChange { KEEP, REPLACE, READMIT };
+struct PartnerPolicy {
+  std::optional<uint32_t> partners, confirmations;
+};
+struct PartnerView {
+  std::vector<Member> members;  // bucket snapshot in shard order
+  std::vector<Connection> links;
+  bool writesPending;
+  uint64_t membershipLossMs;
+  PartnerPolicy policy = {};
+};
+struct PartnerPlan {
+  PartnerChange change;
+  std::vector<std::string> partners;
+  uint32_t confirmations;
+};
+// Use the returned list and count together. Each returning node must
+// qualify independently, including when another node caused a change.
+PartnerPlan planPartners(const TermRecord&, const PartnerView&);
 PartnerChange partnerChange(const TermRecord&, std::span<const Member> bucketMembersInShardOrder,
     std::span<const Connection>, bool writesPending, uint64_t membershipLossMs,
     std::optional<uint32_t> configuredPartners = {});
@@ -119,7 +138,14 @@ public:
   // with the same record, including its nonce, even after WAITING.
   virtual kj::Promise<bool> createTerm(TermRecord) = 0;
   virtual kj::Promise<Start> createStart(Shard, uint64_t term, Start) = 0;
-  virtual kj::Promise<bool> released(Shard, uint64_t term) = 0;
+  // Reads return nullopt only for a confirmed absence. A malformed
+  // known record or an uncertain read must reject the promise.
+  virtual kj::Promise<std::optional<Start>> start(Shard, uint64_t term) = 0;
+  virtual kj::Promise<std::optional<Release>> release(Shard, uint64_t term) = 0;
+  // Local, synchronous and shared by simultaneous attempts. Fence all
+  // outstanding attempts before starting a release or losing the lease.
+  // Keep the fence through an uncertain release. Check it again at use.
+  virtual bool fenced(const TermRecord&) const = 0;
   // A retirement record is the only evidence that substitutes for a
   // missing answer. Count that recorded partner once with no databases.
   // Membership loss alone never supplies such evidence (§6.3).
@@ -132,18 +158,28 @@ public:
   // when the successor is itself on the recorded list. Count a partner
   // once, only after the sink has durably handled all pages from that
   // recorded partner for this shard and old term. Return distinct node ids.
+  // Retired partners already count. Finish once the threshold is reached
+  // even if some other peer never answers.
   virtual kj::Promise<std::vector<std::string>> finish(TermRecord old, TermRecord successor,
-      DatabaseSink markDue) = 0;
+      DatabaseSink markDue, std::vector<std::string> retired) = 0;
 };
 // An adapter for a paged partner log or peer. A transport that cannot
 // obtain a page this round returns nullopt so other partners can answer.
 // Cursors are bound to this partner and pair of terms by the transport.
 class PagedTermPartners: public TermPartners {
 public:
+  // Bind placedOn to the shard count in the verified registration.
+  using Placement = std::function<bool(const Object&, const Shard&)>;
+  explicit PagedTermPartners(Placement placedOn): placedOn(std::move(placedOn)) {}
   kj::Promise<std::vector<std::string>> finish(TermRecord old, TermRecord successor,
-      DatabaseSink markDue) final;
+      DatabaseSink markDue, std::vector<std::string> retired) final;
   virtual kj::Promise<std::optional<PartnerPage>> finishPage(
       std::string nodeId, Shard, Term previous, Term successor, std::string cursor) = 0;
+
+private:
+  Placement placedOn;
+  kj::Promise<bool> finishOne(const std::string& id, const Shard&, Term previous, Term next,
+      const DatabaseSink& markDue);
 };
 class OwnerDrain {
 public:
@@ -167,9 +203,10 @@ public:
 // uploadedSoleTerm, after recoverSoleHolder returned REOPEN (§6.4).
 kj::Promise<Takeover> takeOver(TermStore&, TermPartners&, TermRecord next,
     std::vector<Member> bucketMembers, DatabaseSink markDue,
-    std::optional<uint64_t> uploadedSoleTerm = {});
+    std::optional<uint64_t> uploadedSoleTerm = {}, PartnerPolicy policy = {});
 // Stop confirmations, finish uploads, create precisely old+1, then OPEN.
 // No release is written. Losing either create means the owner steps back.
-kj::Promise<Takeover> changePartners(TermStore&, OwnerDrain&, TermRecord old, TermRecord next);
+kj::Promise<Takeover> changePartners(TermStore&, OwnerDrain&, TermRecord old, TermRecord next,
+    PartnerView view);
 
 }  // namespace coworkerd::data
