@@ -33,7 +33,8 @@ jobs:
     if: github.repository == 'coworkerd/coworkerd' && github.ref == 'refs/heads/main'
     name: Build and test ${{ matrix.kernel-arch }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 150
+    # The cluster suite alone takes about two and a quarter hours on either runner.
+    timeout-minutes: 240
     strategy:
       fail-fast: false
       matrix:
