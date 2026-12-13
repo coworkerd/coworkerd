@@ -216,6 +216,10 @@ struct Fake final: PartnerIO, TestCodec {
       s.uploadedThrough = c.number - 1;
       s.uploadedChecksum = c.preChecksum;
     }
+    if (c.number == s.uploadedThrough) {
+      KJ_REQUIRE(!s.uploadedChecksum || *s.uploadedChecksum == c.postChecksum);
+      s.uploadedChecksum = c.postChecksum;
+    }
     if (c.number > s.uploadedThrough) {
       if (s.lastRetained <= s.uploadedThrough) s.firstReceiptMs = now;
       else s.firstReceiptMs = std::min(s.firstReceiptMs, now);
@@ -321,7 +325,7 @@ struct Fake final: PartnerIO, TestCodec {
       bucket.emplace_back(key, std::move(bytes));
   }
 
-  kj::Promise<void> trim(PartnerPosition pos, bool owner, uint64_t now) override {
+  kj::Promise<PartnerRecovery> trim(PartnerPosition pos, bool owner, uint64_t now) override {
     co_await evidence.pass();
     KJ_REQUIRE(!failEvidence, "failed to remember");
     auto n = pos.through;
@@ -340,6 +344,7 @@ struct Fake final: PartnerIO, TestCodec {
     }
     durable.erase(durable.lower_bound({index, 0}), durable.upper_bound({index, n}));
     refresh(s);
+    co_return s;
   }
 
   kj::Promise<PartnerPage> uploadedFor(Shard shard, Term term, std::string cursor, uint32_t limit) override {
@@ -907,6 +912,75 @@ void databaseSlots(kj::WaitScope& wait) {
   log.uploaded({db, shard.number, fresh.term, 1}, 13).wait(wait);
   refused(fresh.send(log, 14, 1).wait(wait), PartnerReply::INVALID);
   KJ_REQUIRE(io.appends == 2);
+}
+
+void delayedChecksum(kj::WaitScope& wait) {
+  for (bool stopBeforeTrim : {false, true}) {
+    Fake io;
+    {
+      PartnerLog log("peer", io, 30000, io.limit, io);
+      io.flush.hold = true;
+      auto one = Record{1}.send(log);
+      log.uploaded({db, shard.number, old, 1}, 1).wait(wait);
+      KJ_REQUIRE(!io.streams.front().uploadedChecksum);
+      io.evidence.hold = stopBeforeTrim;
+      io.flush.release();
+      if (stopBeforeTrim) {
+        KJ_REQUIRE(!one.poll(wait) && io.durable.size() == 1);
+      } else {
+        confirmed(one.wait(wait), 1);
+      }
+    }
+    io.evidence.release();
+    PartnerLog restarted("peer", io, 30000, io.limit, io);
+    restarted.tick(5).wait(wait);
+    KJ_REQUIRE(io.durable.empty() && io.streams.front().uploadedChecksum == Record{1}.post);
+    Record wrong{2};
+    ++wrong.pre;
+    refused(wrong.send(restarted).wait(wait), PartnerReply::INVALID);
+    confirmed(Record{2}.send(restarted).wait(wait), 2);
+    restarted.leavePermanently().wait(wait);
+    KJ_REQUIRE(io.bucket.size() == 1 && io.bucket.front().first.file.start == 2);
+  }
+}
+
+void overlappingProofs(kj::WaitScope& wait) {
+  Fake io;
+  PartnerLog log("peer", io, 30000, io.limit, io);
+  confirmed(Record{1}.send(log).wait(wait), 1);
+  Record two{2}, three{3};
+  two.proven = three.proven = true;
+  io.evidence.hold = true;
+  auto a = two.send(log);
+  KJ_REQUIRE(!a.poll(wait) && io.evidence.waiting.size() == 1);
+  auto upload = log.tick(90000);
+  KJ_REQUIRE(!upload.poll(wait));
+  auto b = three.send(log);
+  KJ_REQUIRE(!b.poll(wait) && io.attempts.empty() && io.durable.size() == 3);
+  io.evidence.release();
+  upload.wait(wait);
+  confirmed(a.wait(wait), 3);
+  confirmed(b.wait(wait), 3);
+  KJ_REQUIRE(io.durable.empty() && io.bucket.size() == 1);
+  KJ_REQUIRE(io.bucket.front().first.file.start == 3 && io.bucket.front().first.file.end == 3);
+  KJ_REQUIRE(io.streams.front().uploadedChecksum == three.post);
+}
+
+void sizeChange(kj::WaitScope& wait) {
+  Fake io;
+  PartnerLog log("peer", io, 30000, io.limit, io);
+  Record two{2};
+  two.wirePageSize = 1024;
+  two.frames = frame(1, 1, 'B') + std::string(512, 'B');
+  confirmed(Record{1}.send(log).wait(wait), 1);
+  confirmed(two.send(log).wait(wait), 2);
+  log.leavePermanently().wait(wait);
+  KJ_REQUIRE(io.bucket.size() == 2 && io.durable.empty());
+  for (auto& [key, bytes] : io.bucket) {
+    auto data = io.read(bytes.size(), [&](uint64_t off, uint64_t len) { return bytes.substr(off, len); },
+        [](uint32_t, std::string_view) {});
+    KJ_REQUIRE(key.file.start == key.file.end && data.header.pageSize == 512 * key.file.start);
+  }
 }
 
 void boundedTransfers(kj::WaitScope& wait) {
@@ -1882,6 +1956,9 @@ int main() {
   retainedRepeat(wait);
   noticeAcrossBatches(wait);
   databaseSlots(wait);
+  delayedChecksum(wait);
+  overlappingProofs(wait);
+  sizeChange(wait);
   boundedTransfers(wait);
   ambiguousCreate(wait);
   noticeDuringHint(wait);

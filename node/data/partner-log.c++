@@ -117,6 +117,25 @@ struct Stream {
   uint64_t notified = 0;
   std::optional<uint64_t> uploadedChecksum;
 
+  // The boundary and its checksum refer to the same commit. A delayed
+  // completion can supply missing evidence but cannot rewind either.
+  void covered(uint64_t n, std::optional<uint64_t> checksum) {
+    if (n < bucket) return;
+    if (n == bucket) {
+      if (!checksum) return;
+      KJ_REQUIRE(!uploadedChecksum || *uploadedChecksum == *checksum, "broken partner chain");
+    }
+    bucket = n;
+    uploadedChecksum = checksum;
+    through = std::max(through, n);
+  }
+
+  void observe(const PartnerRecovery& row) {
+    covered(row.uploadedThrough, row.uploadedChecksum);
+    notified = std::max(notified, row.notifiedThrough);
+    through = std::max(through, row.durable.through);
+  }
+
   PartnerReply reply(const StreamId& id, uint64_t number) const {
     if (number > through) return {PartnerReply::PENDING, {}};
     return {PartnerReply::FLUSHED, id.position(through)};
@@ -178,13 +197,7 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
           recovery->uploadedThrough <= pos.through);
     }
     auto& entry = *streams.try_emplace(std::move(key)).first;
-    auto& stream = entry.second;
-    if (recovery) {
-      stream.bucket = recovery->uploadedThrough;
-      stream.notified = recovery->notifiedThrough;
-      stream.through = recovery->durable.through;
-      stream.uploadedChecksum = recovery->uploadedChecksum;
-    }
+    if (recovery) entry.second.observe(*recovery);
     return entry;
   }
 
@@ -385,9 +398,10 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
     }
     stream.through = std::max(stream.through, n);
     if (n <= stream.bucket) {
+      stream.covered(n, commit.postChecksum);
       co_await cover(id, stream, stream.bucket, false, true);
     } else if (prefixInBucket && n - 1 > stream.bucket) {
-      stream.bucket = n - 1;
+      stream.covered(n - 1, commit.preChecksum);
       co_await cover(id, stream, stream.bucket, false, true);
     }
     if (io.diskFull()) relievePressure();
@@ -408,17 +422,12 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
 
   kj::Promise<void> trim(const StreamId& id, Stream& stream, uint64_t n, bool owner, uint64_t now) {
     KJ_DEFER(stream.trimming.reset(); release(id, stream));
-    co_await io.trim(id.position(n), owner, now);
-    if (owner) stream.notified = n;
-    stream.bucket = std::max(stream.bucket, n);
-    stream.through = std::max(stream.through, stream.bucket);
+    auto row = co_await io.trim(id.position(n), owner, now);
+    auto& pos = row.durable;
+    KJ_REQUIRE(pos.database == id.database && pos.shard == id.shard && pos.term == id.term);
+    KJ_REQUIRE(row.uploadedThrough >= n && (!owner || row.notifiedThrough >= n));
+    stream.observe(row);
     discardThrough(stream, stream.bucket);
-    if (owner && stream.uploading) {
-      // A suspended batch may resume on the other side of this notice.
-      auto boundary = io.lookup(id.position(0));
-      KJ_REQUIRE(boundary.has_value() && boundary->uploadedThrough >= stream.bucket);
-      stream.uploadedChecksum = boundary->uploadedChecksum;
-    }
   }
 
   kj::Promise<void> uploaded(PartnerPosition pos, uint64_t now) {
@@ -475,7 +484,8 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
       for (auto n = stream.bucket; n < stream.target && batch.size() < PAGE;) {
         auto c = read(id, ++n);
         auto size = c.payload.frames.size();
-        if (!batch.empty() && (raw >= limits.stagingBytes || size > limits.stagingBytes - raw)) break;
+        if (!batch.empty() && (c.payload.pageSize != batch.front().payload.pageSize ||
+            raw >= limits.stagingBytes || size > limits.stagingBytes - raw)) break;
         KJ_REQUIRE(!post || *post == c.preChecksum, "broken partner chain");
         post = c.postChecksum;
         raw += size;
@@ -505,7 +515,7 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
         }
         co_await io.createSmallLog(key, std::move(*encoded));
         co_await cover(id, stream, last, false);
-        if (stream.bucket == last) stream.uploadedChecksum = range.back().postChecksum;
+        stream.covered(last, range.back().postChecksum);
         rest = rest.subspan(range.size());
       }
     }

@@ -27,7 +27,8 @@ struct PartnerRecovery {
   uint64_t uploadedThrough, notifiedThrough;
   // Include covered frames left by a crash. Zero denotes an empty journal.
   uint64_t firstRetained = 0, lastRetained = 0;
-  // Post-checksum of uploadedThrough, if observed before reclaiming it.
+  // Post-checksum of uploadedThrough, including a boundary record that
+  // reached disk after its notice, even before a second trim.
   std::optional<uint64_t> uploadedChecksum = std::nullopt;
   // First outstanding receipt and last advancing notice on this clock.
   // An unknown receipt time after restart makes the range immediately due.
@@ -80,7 +81,9 @@ public:
   // alive through the flush. Preserve the database and any certified
   // uploaded prefix with the record so restart cannot invent a hole.
   // Record the first outstanding receipt, without postponing it on later
-  // writes. On rejection the disk outcome can be unknown. Subsequent
+  // writes. Persist a proof and its pre-checksum together. If a write
+  // lands at the covered boundary, persist its post-checksum there too.
+  // On rejection the disk outcome can be unknown. Subsequent
   // lookup and recover must see any durable write, including a lost reply.
   virtual kj::Promise<void> appendAndFlush(const Commit&, bool prefixInBucket, uint64_t nowMs) = 0;
   virtual kj::Promise<void> fenceAndFlush(Shard, Term) = 0;
@@ -120,7 +123,8 @@ public:
   // either prefix or revive a retired entry. Never trim across a gap.
   // Remember the boundary checksum when known. An advancing notice
   // records nowMs. Repeating a trim must reclaim even late covered frames.
-  virtual kj::Promise<void> trim(PartnerPosition, bool ownerNotice, uint64_t nowMs) = 0;
+  // Return a consistent position/checksum pair after applying the trim.
+  virtual kj::Promise<PartnerRecovery> trim(PartnerPosition, bool ownerNotice, uint64_t nowMs) = 0;
   // Page all databases held OR uploaded, including untrimmed records.
   // Self-upload preserves this evidence. Keep it across restart and repeat
   // finish requests (even from a newer successor) until an owner notice
@@ -150,7 +154,7 @@ class PartnerLog {
 public:
   // Split small logs only at commit boundaries, applying singleRequestBytes
   // to the complete LTX output. The caller supplies the store's configured
-  // single-request limit (default 68 MiB, §12). Both sides use the same codec.
+  // single-request limit. Both sides use the same codec.
   PartnerLog(std::string nodeId, PartnerIO&, uint64_t uploadIntervalMs, uint64_t singleRequestBytes,
       const ltx::Codec&, PartnerLimits = {});
   ~PartnerLog();
