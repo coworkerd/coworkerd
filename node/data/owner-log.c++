@@ -305,8 +305,14 @@ struct OwnerLog::State final : kj::TaskSet::ErrorHandler {
   };
   using Sends = std::map<uint64_t, Attempt>;
   struct Partner {
-    uint64_t durable, sent;
+    uint64_t durable, sent, notified = 0;
+    std::optional<uint64_t> refused;
     Sends sends, retries;
+
+    void retire(uint64_t through) {
+      sends.erase(sends.begin(), sends.upper_bound(through));
+      retries.erase(retries.begin(), retries.upper_bound(through));
+    }
 
     explicit Partner(uint64_t through): durable(through), sent(through) {}
   };
@@ -325,7 +331,7 @@ struct OwnerLog::State final : kj::TaskSet::ErrorHandler {
 
   // Each prefix is cumulative. The tail includes confirmed entries until
   // the uploader verifies them. A pending flush is never uploadable.
-  uint64_t bucket, confirmed, local, notified;
+  uint64_t bucket, confirmed, local;
   bool facetReady, registering = false;
   bool retryScheduled = false;
   bool diskFailed = false;
@@ -338,7 +344,7 @@ struct OwnerLog::State final : kj::TaskSet::ErrorHandler {
       : db(std::move(database)), shard(r.shard.number), term{WRITE_GENERATION, r.number}, record(std::move(r)),
         sums(sums), io(io), node(node), limits(bound), cache(recover(recovered, std::move(sidecar), io, sums)),
         checksum(recovered.checksum), bucket(recovered.through), confirmed(bucket), local(bucket),
-        notified(0), facetReady(db.number == 0) {
+        facetReady(db.number == 0) {
     if (term.number == 0 || record.shard.namespaceId != db.object.namespaceId ||
         record.confirmations > record.partners.size() ||
         (record.confirmations == 0) != record.partners.empty()) {
@@ -366,18 +372,28 @@ struct OwnerLog::State final : kj::TaskSet::ErrorHandler {
 
   bool active() const { return io.openAndLeased(record); }
 
-  void notify() {
-    if (bucket <= notified || !active()) return;
-    notified = bucket;
-    for (auto& [name, peer] : partners) {
-      if (active()) io.uploaded(name, db, term, notified);
+  void notify(const std::string& name, Partner& peer, bool repeat = false) {
+    if (!bucket || (!repeat && bucket <= peer.notified) || !active()) return;
+    try {
+      io.uploaded(name, db, term, bucket);
+      peer.notified = bucket;
+    } catch (...) {
+      // Failure to notify one partner must not prevent the others from
+      // getting either the notice or their next records.
+      peer.notified = 0;
+      scheduleRetry();
     }
+  }
+
+  void notify() {
+    for (auto& [name, peer] : partners) notify(name, peer);
   }
 
   void scheduleRetry() {
     if (retryScheduled || !active()) return;
-    // One timer per stream, even if every client has gone away. Do not
-    // keep accumulating transport operations on a stalled connection.
+    // Expect an ordinary local partner flush and reply within a second.
+    // A slower round trip can overlap one retry. The timer alone does
+    // not cancel either attempt. One timer serves the whole stream.
     constexpr uint64_t retryMs = 1000;
     auto now = io.monotonicMs();
     if (now == UINT64_MAX) return;
@@ -391,11 +407,10 @@ struct OwnerLog::State final : kj::TaskSet::ErrorHandler {
         return;
       }
       for (auto& [name, peer] : partners) {
+        notify(name, peer);
+        peer.refused.reset();
         peer.sent = std::max(peer.durable, bucket);
-        // Retire only covered sends. Both the original transfer and a
-        // retry after disconnect may take longer than the retry interval.
-        peer.sends.erase(peer.sends.begin(), peer.sends.upper_bound(peer.sent));
-        peer.retries.erase(peer.retries.begin(), peer.retries.upper_bound(peer.sent));
+        peer.retire(peer.sent);
         if (peer.sent < local) send(name, peer, peer.retries);
       }
     }));
@@ -433,21 +448,28 @@ struct OwnerLog::State final : kj::TaskSet::ErrorHandler {
     advance(prefix);
   }
 
-  void send(const std::string& name, Partner& peer, Sends& operations) {
+  void send(const std::string& name, Partner& peer, Sends& operations, bool resume = false) {
     peer.sent = std::max(peer.sent, bucket);
     while (peer.sent < local && active()) {
       auto commit = at(++peer.sent).commit;
-      auto& flight = operations[peer.sent];
-      if (flight.running) continue;
-      flight.running = true;
-      // The client can time out and a verified upload can trim the tail
-      // while the transport still borrows the original bytes.
+      auto* flight = &operations[peer.sent];
+      if (flight->running) {
+        if (!resume) continue;
+        // A fresh position can come from a new connection while both
+        // old attempts are stalled. Keep the slow retry alive and replace
+        // only the original. Repeated positions are coalesced by resume().
+        flight = &peer.sends[peer.sent];
+        flight->operation = nullptr;
+      }
+      flight->running = true;
+      // The transport borrows the immutable bytes until completion or
+      // cancellation. Cancel covered operations before returning capacity.
       // Evidence changes between attempts, the commit itself never does.
       auto sending = kj::evalNow([&]() { return io.send(name, *commit, commit->number - 1 == bucket); });
       auto attempt = sending.attach(std::move(commit)).catch_([](kj::Exception&&) {
         // A disconnect contributes no vote. Retry from the durable prefix.
       });
-      flight.operation = attempt.then([&flight]() { flight.running = false; }).eagerlyEvaluate(nullptr);
+      flight->operation = attempt.then([flight]() { flight->running = false; }).eagerlyEvaluate(nullptr);
     }
     if (peer.sent > std::max(peer.durable, bucket)) scheduleRetry();
   }
@@ -575,11 +597,15 @@ void OwnerLog::uploaded(const FileKey& key) {
       f.end <= s.bucket || f.end > s.local || f.start > s.bucket + 1 || !s.active()) return;
   s.advance(f.end, true);
   if (s.confirmed < f.end) return;
-  s.node.covered(key);
+  for (auto& [name, peer] : s.partners) {
+    peer.retire(f.end);
+    peer.refused.reset();
+  }
   while (s.bucket < f.end) {
     s.tail.pop_front();
     ++s.bucket;
   }
+  s.node.covered(key);
   s.notify();
 }
 
@@ -588,13 +614,16 @@ void OwnerLog::resume(std::string name, rpc::Position::Reader pos) {
   auto it = s.partners.find(name);
   auto through = pos.getCommit();
   if (it == s.partners.end() || !matches(pos, s.db, s.shard, s.term) ||
-      through > s.local || !s.active()) return;
+      !s.facetReady || through > s.local || !s.active()) return;
   auto& peer = it->second;
-  // A refusal directs this retry only. It cannot vote or cancel an earlier
-  // transfer that may still be flushing at the partner.
-  if (through < s.notified) s.io.uploaded(name, s.db, s.term, s.notified);
-  peer.sent = std::max({through, s.bucket, peer.durable});
-  s.send(name, peer, peer.retries);
+  // A refusal only locates a gap. Coalesce identical or older reports
+  // until progress, new bucket evidence or the next retry interval.
+  auto cursor = std::max({through, s.bucket, peer.durable});
+  if (peer.refused && cursor <= *peer.refused) return;
+  peer.refused = cursor;
+  if (through < s.bucket) s.notify(name, peer, true);
+  peer.sent = cursor;
+  s.send(name, peer, peer.retries, true);
 }
 
 std::vector<Commit> OwnerLog::unuploaded(uint64_t after, uint32_t limit) const {
