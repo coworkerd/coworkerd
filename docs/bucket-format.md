@@ -319,9 +319,11 @@ Deleting a class, a database or a tenant uses one flow:
 
 1. A manifest revision marks it as being deleted. From this revision on it takes no request.
 2. `namespaces/<namespace id>.deleted` is created, and a change-list entry names it.
-3. Nodes that see it stop serving and let their shards go. Before a node creates a term for a shard it confirms
-   that the namespace is registered and has no deleted mark, and it confirms again after the create and does not
-   open the term when the mark is there; so once the mark exists no new term is opened.
+3. Nodes that see the mark stop serving and let their shards go. A candidate checks the registration and mark
+   before and after creating a term. A delayed `open` can land after the mark. The record alone grants no
+   authority. After resolving `open`, even on retry, the candidate must again find the same registration and
+   no mark. A missing or mismatched registration, a deletion mark or an inconclusive read prevents acquisition.
+   A mark ordered after this last check applies to the node as an existing owner.
 4. The control plane removes everything below `do/<namespace id>/` and abandons unfinished multipart uploads
    there.
 5. A manifest revision removes the entry. The name can be used again and the quota is returned.
