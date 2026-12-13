@@ -449,7 +449,8 @@ void claimBeforeNotification(kj::WaitScope& wait) {
     auto revision = stage == BEFORE_MANIFEST ? 2 : 1;
     auto tenant = expect(routed.wait(wait), "app", revision);
     if (stage == AFTER_CLAIM)
-      check(tenant == original && s.calls["read:app"] == 2, "repeated a verified concurrent load");
+      check(tenant == original && s.calls["read:app"] == 3 && s.calls["code:app"] == 1,
+          "claim probe repeated a verified content load");
     check(tenant->verified.size() == 1, "new claim lost on joining a load");
     auto calls = s.total;
     check(expect(f.route("site.test", "/"), "app", revision) == tenant && s.total == calls,
@@ -713,6 +714,7 @@ void publication(kj::WaitScope& wait) {
 }
 
 void registrations(kj::WaitScope& wait) {
+  Errors errors;
   Fixture f(wait);
   auto& s = f.store;
   const std::string cls(64, 'a'), db(64, 'b'), restoring(64, 'c');
@@ -1069,7 +1071,10 @@ void claimSchedules(kj::WaitScope& wait) {
       expect(f.route("site.test", "/"), "app");
       auto calls = s.total;
       expect(f.route("site.test", "/"), "app");
-      check(s.total == calls && s.calls["read:app"] == 1 + 2 * warm, "owner not installed exactly once");
+      auto arrival = std::ranges::find(events, CLAIM);
+      bool probing = warm && start < arrival && arrival < std::ranges::find(events, REPLY);
+      check(s.total == calls && s.calls["read:app"] == 1u + 2u * warm + probing &&
+          s.calls["code:app"] == 1u + warm, "owner not installed exactly once");
       ++tested;
     } while (std::next_permutation(events.begin(), events.end()));
     check(tested == 8, "incomplete claim schedules");
@@ -1398,6 +1403,26 @@ void rejectedInputs(kj::WaitScope& wait) {
   expect(f.get("a"), "a");
 }
 
+void pendingFormerClaimant(kj::WaitScope& wait) {
+  Fixture f(wait);
+  auto& s = f.store;
+  s.route("a", "site.test", "/");
+  s.route("b", "*", "/b");
+  s.put("a").hostnames["site.test"] = "first";
+  s.claim("a", "site.test", "first");
+  f.start();
+  auto stalled = s.delay("code:a");
+  auto loading = f.catalog.byId("a");
+  check(!loading.poll(wait), "former claimant content did not stall");
+  s.put("a", 2).hostnames.clear();
+  auto path = f.catalog.route("site.test", "/b");
+  check(path.poll(wait), "released hostname waited for unrelated in-flight code");
+  expect(path.wait(wait), "b");
+  stalled->fulfill();
+  check(expect(loading.wait(wait), "a", 2)->verified.empty(), "old in-flight proof survived release");
+  expect(f.route("site.test", "/b"), "b");
+}
+
 }  // namespace
 
 int main() {
@@ -1419,6 +1444,8 @@ int main() {
   lateChanges(wait);
   schedules(wait);
   claimSchedules(wait);
+  pendingFormerClaimant(wait);
+
   invalidatedResources(wait);
   brokenResident(wait);
   rejectedInputs(wait);

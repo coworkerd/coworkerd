@@ -537,12 +537,8 @@ struct TenantCatalog::State {
     load.claim = claim;
     Name id{Name::ID, claim->tenantId};
     Demand paid{true};
-    // Share a concurrent verified load. An older lookup can still have
-    // observed an unclaimed host or a manifest preceding this pair.
-    if (pending.contains(id)) {
-      auto joined = co_await lookup(id, false, 0, claim, &paid);
-      if (auto tenant = std::get_if<Tenant>(&joined); tenant && current(*claim)) co_return joined;
-    }
+    // Check the pair before waiting for an in-flight ID load. That
+    // load may still be fetching a former claimant's unrelated code.
     auto manifest = co_await source.read(id.value);
     if (!manifest) co_return LookupError::NOT_FOUND;
     if (manifest->tenantId != id.value || !manifest->revision) co_return LookupError::STORAGE_UNAVAILABLE;
@@ -551,8 +547,16 @@ struct TenantCatalog::State {
     withdrawReleased(*manifest);
     // A former claimant's code and namespace registrations are unrelated
     // to the path tenant and must not obstruct a proven unowned fallback.
-    if (!ownsHostname(*claim, *manifest)) co_return LookupError::NOT_FOUND;
+    if (!ownsHostname(*claim, *manifest)) {
+      if (auto it = pending.find(id); it != pending.end()) it->second->invalidate(manifest->revision);
+      co_return LookupError::NOT_FOUND;
+    }
+    bool joined = pending.contains(id);
     auto result = co_await lookup(id, false, 0, claim, &paid, std::move(manifest));
+    // A joined ID load may have read its claims before this one existed.
+    // Its result is reusable only with the exact, still-current proof.
+    if (joined && std::holds_alternative<Tenant>(result) && !current(*claim))
+      result = co_await lookup(id, false, 0, claim, &paid);
     if (std::holds_alternative<Tenant>(result) && !current(*claim)) co_return LookupError::NOT_FOUND;
     co_return result;
   }
