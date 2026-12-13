@@ -237,6 +237,16 @@ Claims need no cleanup.
   tenant or credential objects. The mark takes effect immediately. Physical cleanup converges after the
   last outstanding write arrives.
 
+Each record is a JSON object. Its `tenantId` must match the id in its key. Times are unsigned 64-bit Unix
+milliseconds in decimal strings so readers lose no precision. They do not decide which writer won.
+
+| Record | Required field | Value |
+| --- | --- | --- |
+| Both | `format` | JSON number `1` (record version) |
+| Both | `tenantId` | String, one label as in section 8 |
+| Registration | `createdUnixMs` | Time of the reservation |
+| Deleted mark | `deletedUnixMs` | Time of the permanent mark |
+
 ## 7. How nodes learn of changes
 
 ### 7.1 The change list
