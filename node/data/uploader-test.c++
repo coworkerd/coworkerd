@@ -851,6 +851,18 @@ void overlapRetry(kj::WaitScope& wait) {
 }
 
 void pruningHandoff(kj::WaitScope& wait) {
+  Fixture immediate;
+  immediate.store.objects[name(snapshot)] = "base";
+  immediate.uploader.firstOpen({}, ReadPlan{snapshot, {}, {}, {}, {}, 2});
+  unsigned checked = 0;
+  immediate.store.onPrune = [&](const auto& ctx, const auto&, const auto&) {
+    KJ_REQUIRE(!ctx.retentionMs && ctx.progress &&
+        ctx.progress->versions.at(name(snapshot))->etag == immediate.store.etag);
+    ++checked;
+  };
+  immediate.uploader.tick(4096, 2, 0).wait(wait);
+  KJ_REQUIRE(checked == 1);
+
   auto p = policy;
   p.retentionMs = 1234;
   Fixture f(p);

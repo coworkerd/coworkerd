@@ -567,7 +567,7 @@ struct Uploader::State {
               (carry.ownCut && carry.ownCut->file == *file))) carry.ownCut = ref;
           if (file->kind != File::SNAPSHOT && file->kind != File::MERGED_LOG) continue;
           carry.replacements.push_back(ref);
-          if (policy.retentionMs && item.lastModifiedUnixMs && item.pageDateUnixMs && !item.etag.empty())
+          if (item.lastModifiedUnixMs && (!policy.retentionMs || item.pageDateUnixMs) && !item.etag.empty())
             progress.versions.emplace(item.key, item);
         }
         planner->add(names);
