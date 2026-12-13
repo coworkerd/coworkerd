@@ -154,8 +154,10 @@ struct Store final: ClaimStore, ClaimDirectory {
     co_await step("page");
     starts.push_back(after);
     if (!pages.empty()) {
-      auto page = token.empty() ? 0 : std::stoul(token);
-      co_return pages.at(page);
+      auto index = starts.size() - 1;
+      check(index < pages.size(), "requested another page after a repeated cursor");
+      check(index == 0 ? token.empty() : token == pages[index - 1].nextToken, "wrong continuation");
+      co_return pages[index];
     }
     ObjectListingPage page;
     for (auto& [n, c]: b.claims) {
@@ -336,6 +338,28 @@ void lookup(kj::WaitScope& wait) {
   verify(b, wait);
   b.tenants.erase("b");
   verify(b, wait);
+}
+
+void repeatedCursor(kj::WaitScope& wait) {
+  Bucket b;
+  b.claims.emplace(1, Claim{host, "b", "winner", 1});
+  b.tenants.at("b").hostnames[host] = {"winner", 1};
+  Store reader(b);
+  reader.pages.resize(3);
+  reader.pages[0].nextToken = "A";
+  reader.pages[1].nextToken = "B";
+  reader.pages[2].nextToken = "A";
+  reader.pages[2].objects.push_back({key(HostnameKey{host, 1})});
+  storageError([&] { addHostname(reader, "a", host).wait(wait); });
+  check(reader.starts.size() == 3 && reader.reads.empty() && reader.draws == 0 &&
+      b.tenants.at("a").revision == 1 && b.staged.empty() && !b.hint && b.announced.empty(),
+      "accepted partial results from a cyclic listing");
+
+  reader.starts.clear();
+  reader.pages[2].nextToken.clear();
+  auto owner = resolveHostname(reader, host).wait(wait);
+  check(owner && owner->number == "winner" && reader.starts.size() == 3,
+      "a new scan did not process the final page");
 }
 
 void lifecycle(kj::WaitScope& wait) {
@@ -710,6 +734,7 @@ int main() {
   kj::WaitScope wait(loop);
   codec();
   lookup(wait);
+  repeatedCursor(wait);
   lifecycle(wait);
   interruptions(wait);
   restart(wait);

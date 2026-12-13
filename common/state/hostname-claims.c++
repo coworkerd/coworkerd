@@ -134,8 +134,10 @@ kj::Promise<std::optional<Claim>> largestClaim(ClaimDirectory& directory, std::s
     }
   }
   uint64_t highest = base ? base->sequence : 0;
+  ListingProgress progress;
   do {
     auto page = co_await directory.listPage(prefix, after, token);
+    progress.advance(page.nextToken);
     for (auto& item: page.objects) {
       auto parsed = parseKey(item.key);
       auto name = parsed ? std::get_if<HostnameKey>(&*parsed) : nullptr;
@@ -143,7 +145,6 @@ kj::Promise<std::optional<Claim>> largestClaim(ClaimDirectory& directory, std::s
         highest = std::max(highest, *name->sequence);
     }
     after.clear();
-    requireStorage(page.nextToken.empty() || page.nextToken != token, "hostname listing did not advance");
     token = kj::mv(page.nextToken);
   } while (!token.empty());
   if (!highest || (base && highest == base->sequence)) co_return base;
