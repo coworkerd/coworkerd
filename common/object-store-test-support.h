@@ -36,12 +36,18 @@ public:
     const auto& item = it->second;
     if (std::exchange(failNextPrecondition, false) || etag != item.etag)
       failStorage("412 PreconditionFailed");
-    requireStorage(size && offset <= item.bytes.size() && size <= item.bytes.size() - offset, "invalid test range");
+    requireStorage(size && size <= 64 * 1024 * 1024 && offset <= item.bytes.size() && size <= item.bytes.size() - offset, "invalid test range");
     co_return ObjectResponse{206, item.bytes.substr(offset, size), nowUnixMs, item.modified, item.etag};
   }
 
   kj::Promise<std::string> beginMultipart(std::string key) {
-    auto id = std::to_string(++nextId);
+    // The marker must remain usable even after the upload it named is
+    // gone. Encode initiation time then sequence in the opaque test id.
+    auto ordered = [](uint64_t value) {
+      auto digits = std::to_string(value);
+      return std::string(20 - digits.size(), '0') + digits;
+    };
+    auto id = ordered(nowUnixMs) + ordered(++nextId);
     uploads.emplace(Identity{std::move(key), id}, Upload{nowUnixMs, {}});
     co_return id;
   }
@@ -58,7 +64,7 @@ public:
     if (beforeComplete) co_await beforeComplete(key, id);
     // A discard may have won while the test held this completion.
     const auto& upload = find(key, id);
-    requireStorage(!etags.empty(), "no test parts selected");
+    requireStorage(!etags.empty() && etags.size() <= 10000, "invalid test part count");
     std::string bytes;
     for (size_t i = 0; i < etags.size(); ++i) {
       auto part = upload.parts.find(i + 1);

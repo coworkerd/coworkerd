@@ -40,6 +40,7 @@ struct Seen {
 class FakeStore final: private kj::TaskSet::ErrorHandler {
 public:
   enum class Act {
+    NO_LENGTH,     // HEAD without a Content-Length
     SCRIPTED,      // Return reply, including its optional HTTP headers
     ANSWER,        // 200 (a GET: the key as its body)
     NOT_FOUND,     // 404
@@ -205,6 +206,9 @@ private:
       seen.push_back(request);
       const auto act = decide ? decide(request) : Act::ANSWER;
       switch (act) {
+        case Act::NO_LENGTH:
+          co_await write(*stream, "HTTP/1.1 200 OK\r\nETag: \"v\"\r\nConnection: close\r\n\r\n");
+          co_return;
         case Act::SCRIPTED:
           co_await respond(*stream, request, reply.status, reply.body, false, reply.headers);
           break;
@@ -945,8 +949,11 @@ void individualOperations() {
   unknown([&] { within(io, store.createOnce(name, "retry")); });
   KJ_REQUIRE(fake.seen.size() == 5);
 
-  fake.reply = {404};
+  fake.decide = [](const Seen& s) {
+    return s.method == "HEAD" ? FakeStore::Act::NOT_FOUND : FakeStore::Act::LISTING;
+  };
   KJ_REQUIRE(!within(io, store.headObject(name)));
+  fake.decide = [](const Seen&) { return FakeStore::Act::SCRIPTED; };
   fake.reply = {403};
   KJ_REQUIRE(fails(io, store.headObject(name)));
   fake.reply = {200, "abcde"};
@@ -1024,7 +1031,7 @@ void individualOperations() {
   within(io, store.removeListed(prefix, prefix + "future/a+b c%2F"));
   KJ_REQUIRE(fake.seen.back().method == "DELETE" && fake.seen.back().target == "/coworkerd/do/test/future/a%2Bb%20c%252F");
   auto before = fake.seen.size();
-  for (auto bad : {"do/test/../other", "do/test/./other", "do/test/", "do/test/nested/../bad", "do/test2/file"}) {
+  for (auto bad : {"do/test/../other", "do/test/./other", "do/test/nested/../bad", "do/test2/file"}) {
     KJ_REQUIRE(kj::runCatchingExceptions([&] { within(io, store.removeListed(prefix, bad)); }) != kj::none);
   }
   KJ_REQUIRE(fake.seen.size() == before);
@@ -1035,6 +1042,230 @@ void individualOperations() {
   KJ_REQUIRE(fails(io, store.completeMultipart(name, id, {tag})));
   KJ_REQUIRE(fails(io, store.abortMultipart(name, id)));
   KJ_REQUIRE(fake.seen.size() == before + 5);
+}
+
+void transferAnswers() {
+  auto io = kj::setupAsyncIo();
+  auto& network = io.provider->getNetwork();
+  auto& timer = io.provider->getTimer();
+  using Act = FakeStore::Act;
+  FakeStore fake(io);
+  ObjectStore store(fake.config(), network, timer);
+  const std::string prefix = "do/test/", name = prefix + "file", id = "1", tag = "\"part\"";
+  auto scripted = [](const Seen&) { return Act::SCRIPTED; };
+  auto uncertain = [&](auto promise) {
+    auto before = fake.seen.size();
+    auto error = kj::runCatchingExceptions([&] { within(io, kj::mv(promise)); });
+    KJ_REQUIRE(isWriteOutcomeUnknown(KJ_REQUIRE_NONNULL(error)) && fake.seen.size() == before + 1);
+  };
+  auto invalid = [&](auto promise) {
+    auto before = fake.seen.size();
+    KJ_REQUIRE(kj::runCatchingExceptions([&] { within(io, kj::mv(promise)); }) != kj::none);
+    KJ_REQUIRE(fake.seen.size() == before);
+  };
+  fake.decide = scripted;
+  fake.reply = {200, "<Error><Code>InternalError</Code></Error>", "ETag: \"part\"\r\n"};
+  uncertain(store.createOnce(name, "x"));
+  uncertain(store.uploadPart(name, id, 1, "x"));
+  for (auto malformed : {"<Key>do/test/file</Key><ETag>x</ETag></CompleteMultipartUploadResult>",
+           "<CompleteMultipartUploadResult><Key>do/test/file</Key><ETag>x</ETag>",
+           "<CompleteMultipartUploadResult><Key>do/test/file</Key><ETag>x</ETag></CompleteMultipartUploadResult>x",
+           "<CompleteMultipartUploadResult><Key>do/test/file</Key><ETag></ETag></CompleteMultipartUploadResult>"}) {
+    fake.reply = {200, malformed};
+    uncertain(store.completeMultipart(name, id, {tag}));
+  }
+  for (auto malformed : {"<Key>do/test/file</Key>", "<UploadId>1</UploadId>",
+           "<Key>do/test/wrong</Key><UploadId>1</UploadId>"}) {
+    fake.reply = {200, std::string("<InitiateMultipartUploadResult>") + malformed + "</InitiateMultipartUploadResult>"};
+    uncertain(store.beginMultipart(name));
+  }
+  fake.reply = {200};
+  uncertain(store.uploadPart(name, id, 1, "x"));
+  invalid(store.uploadPart(name, id, 0, "x"));
+  invalid(store.uploadPart(name, id, 10001, "x"));
+  invalid(store.completeMultipart(name, id, {}));
+  invalid(store.completeMultipart(name, id, std::vector<std::string>(10001, tag)));
+  fake.reply = {200, "", "ETag: \"part\"\r\n"};
+  KJ_REQUIRE(within(io, store.uploadPart(name, id, 10000, "x")) == tag);
+
+  fake.decide = [](const Seen&) { return Act::DROP; };
+  uncertain(store.beginMultipart(name));
+  uncertain(store.uploadPart(name, id, 1, "x"));
+  uncertain(store.completeMultipart(name, id, {tag}));
+  uncertain(store.abortMultipart(name, id));
+  uncertain(store.removeListed(prefix, name));
+
+  auto refused = fake.config();
+  {
+    auto temporary = network.parseAddress("127.0.0.1", 0).wait(io.waitScope)->listen();
+    refused.endpoint = "http://127.0.0.1:" + std::to_string(temporary->getPort());
+  }
+  ObjectStore offline(refused, network, timer);
+  auto beforeDispatch = [&](auto promise) {
+    auto error = kj::runCatchingExceptions([&] { within(io, kj::mv(promise)); });
+    KJ_REQUIRE(!isWriteOutcomeUnknown(KJ_REQUIRE_NONNULL(error)));
+  };
+  beforeDispatch(offline.createOnce(name, "x"));
+  beforeDispatch(offline.beginMultipart(name));
+  beforeDispatch(offline.uploadPart(name, id, 1, "x"));
+  beforeDispatch(offline.completeMultipart(name, id, {tag}));
+  beforeDispatch(offline.abortMultipart(name, id));
+
+  fake.decide = scripted;
+  fake.reply = {404, "<Error><Code>NoSuchBucket</Code></Error>"};
+  KJ_REQUIRE(fails(io, store.removeListed(prefix, name)));
+  KJ_REQUIRE(fails(io, store.headObject(name)));
+  KJ_REQUIRE(fake.seen.back().method == "GET" && fake.seen.back().target.contains("max-keys=1&prefix=do%2Ftest%2Ffile"));
+  fake.reply = {404, "<Error><Code>NoSuchKey</Code></Error>"};
+  within(io, store.removeListed(prefix, name));
+  fake.reply = {204};
+  for (auto suffix : {"", "/", "/future//file/"}) {
+    within(io, store.removeListed(prefix, prefix + suffix));
+    KJ_REQUIRE(fake.seen.back().target == "/coworkerd/" + prefix + suffix);
+  }
+  KJ_REQUIRE(within(io, store.abortMultipart(prefix + "future/a+b c%2F", id)));
+  KJ_REQUIRE(fake.seen.back().target == "/coworkerd/do/test/future/a%2Bb%20c%252F?uploadId=1");
+  invalid(store.abortMultipart(prefix + "../bad", id));
+
+  fake.decide = [](const Seen&) { return Act::NO_LENGTH; };
+  KJ_REQUIRE(fails(io, store.headObject(name)));
+  fake.decide = scripted;
+  fake.reply = {200, "abc", "ETag: W/\"weak\"\r\n"};
+  KJ_REQUIRE(fails(io, store.headObject(name)));
+  KJ_REQUIRE(fake.seen.back().method == "HEAD" && fake.seen.back().target.starts_with("/coworkerd/do/test/file?"));
+  invalid(store.getRange(name, 0, 0, tag));
+  invalid(store.getRange(name, UINT64_MAX, 1, tag));
+  invalid(store.getRange(name, 0, 64 * 1024 * 1024 + 1, tag));
+  invalid(store.getRange(name, 0, 1, "W/\"weak\""));
+  fake.reply = {412};
+  KJ_REQUIRE(fails(io, store.getRange(name, 0, 64 * 1024 * 1024, tag)));
+  KJ_REQUIRE(fake.seen.back().range == "bytes=0-67108863");
+  auto start = fake.seen.size();
+  fake.decide = [&](const Seen&) { return fake.seen.size() == start + 1 ? Act::DROP : Act::SCRIPTED; };
+  fake.reply = {206, "b", "Content-Range: bytes 1-1/3\r\nETag: \"part\"\r\n"};
+  KJ_REQUIRE(within(io, store.getRange(name, 1, 1, tag)).bytes == "b");
+  KJ_REQUIRE(fake.seen.size() == start + 2);
+  for (size_t i = start; i < fake.seen.size(); ++i) {
+    const auto& request = fake.seen[i];
+    KJ_REQUIRE(request.method == "GET" && request.target.starts_with("/coworkerd/do/test/file?") &&
+        request.range == "bytes=1-1" && request.ifMatch == tag);
+  }
+}
+
+void transferTimeout() {
+  auto io = kj::setupAsyncIo();
+  const auto start = kj::origin<kj::TimePoint>();
+  kj::TimerImpl timer(start);
+  FakeStore fake(io);
+  auto config = fake.config();
+  config.createTimeoutMs = 150;
+  ObjectStore store(config, io.provider->getNetwork(), timer);
+  const std::string name = "do/test/late";
+  fake.decide = [&](const Seen&) {
+    return fake.seen.size() == 1 ? FakeStore::Act::HOLD : FakeStore::Act::SCRIPTED;
+  };
+  auto first = store.createOnce(name, "first").eagerlyEvaluate(nullptr);
+  for (unsigned i = 0; i < 1000 && !fake.holding(); ++i) pause(io, 1);
+  KJ_REQUIRE(fake.holding() == 1 && !first.poll(io.waitScope));
+  fake.reply = {409};
+  KJ_REQUIRE(within(io, store.createOnce(name, "second")).status == 409);
+  timer.advanceTo(start + config.createTimeoutMs * kj::MILLISECONDS);
+  auto error = kj::runCatchingExceptions([&] { first.wait(io.waitScope); });
+  KJ_REQUIRE(isWriteOutcomeUnknown(KJ_REQUIRE_NONNULL(error)));
+  fake.release();
+  fake.reply = {200, "first", "ETag: \"first\"\r\n"};
+  auto head = within(io, store.headObject(name));
+  KJ_REQUIRE(head.has_value() && head->size == 5 && fake.count("PUT") == 2);
+  KJ_REQUIRE(fake.seen[0].conditional && fake.seen[1].conditional && fake.seen[0].key() == fake.seen[1].key());
+  // Durable Data §8 places the ordinary partner-record bound at about 64 MiB.
+  fake.reply = {200};
+  constexpr size_t bytes = 64 * 1024 * 1024;
+  KJ_REQUIRE(within(io, store.createOnce("do/test/record", std::string(bytes, 'r')), 30000).created);
+  KJ_REQUIRE(fake.count("PUT") == 3 && fake.seen.back().conditional && fake.seen.back().body.size() == bytes);
+}
+
+void transferPages() {
+  auto io = kj::setupAsyncIo();
+  FakeStore fake(io);
+  ObjectStore store(fake.config(), io.provider->getNetwork(), io.provider->getTimer());
+  const std::string prefix = "do/test/";
+  fake.decide = [](const Seen&) { return FakeStore::Act::SCRIPTED; };
+  auto page = [&](std::string body) {
+    fake.reply = {200, "<?xml version=\"1.0\"?>\n<ListMultipartUploadsResult xmlns=\"s3\">" + body +
+        "</ListMultipartUploadsResult>", "Date: Sun, 01 Mar 2026 12:35:00 GMT\r\n"};
+  };
+  auto entry = [&](std::string key, std::string id) {
+    return "<Upload ><Key>" + prefix + key + "</Key><UploadId>" + id +
+        "</UploadId><Initiated>2026-03-01T12:34:00.123Z</Initiated></Upload>";
+  };
+  auto more = [&](std::string key, std::string id) {
+    return "<IsTruncated>true</IsTruncated><NextKeyMarker>" + prefix + key +
+        "</NextKeyMarker><NextUploadIdMarker>" + id + "</NextUploadIdMarker>";
+  };
+  const std::string end = "<IsTruncated>false</IsTruncated>";
+  page(entry("future/a+b c%2F", "x") + end);
+  auto result = within(io, store.listMultipartPage(prefix));
+  KJ_REQUIRE(result.uploads.size() == 1 && result.uploads.front().key == prefix + "future/a+b c%2F");
+  KJ_REQUIRE(result.dateUnixMs == isoTimeUnixMs("2026-03-01T12:35:00Z"));
+  KJ_REQUIRE(result.uploads[0].initiatedUnixMs == isoTimeUnixMs("2026-03-01T12:34:00.123Z"));
+  auto& request = fake.seen.back();
+  KJ_REQUIRE(request.method == "GET" && request.target.starts_with("/coworkerd?") &&
+      request.target.contains("&prefix=do%2Ftest%2F&uploads=") && !request.target.contains("marker="));
+  fake.reply = {204};
+  KJ_REQUIRE(within(io, store.abortMultipart(result.uploads[0].key, result.uploads[0].uploadId)));
+  for (auto body : {entry("a", "1") + end, entry("a", "1") + more("a", "1"), entry("b", "2") + more("b", "2"),
+           entry("c", "3") + more("c", ""), entry("c", "3") + "<IsTruncated>true</IsTruncated>",
+           entry("c", "3") + entry("b", "4") + end, entry("c", "3") + entry("c", "3") + end,
+           "<Upload><Key>do/test/c</Key></Upload>" + end, "<Upload/>" + end,
+           entry("c", "3") + more("c", "4"), "<Upload><Key>do/test/file</Key>" + end}) {
+    page(body);
+    KJ_REQUIRE(fails(io, store.listMultipartPage(prefix, prefix + "b", "2")));
+  }
+  std::string entries;
+  for (unsigned i = 1; i <= 1000; ++i) entries += entry("b", std::to_string(i));
+  page(entries + end);
+  KJ_REQUIRE(within(io, store.listMultipartPage(prefix)).uploads.size() == 1000);
+  page(entries + entry("b", "1001") + end);
+  KJ_REQUIRE(fails(io, store.listMultipartPage(prefix)));
+}
+
+void transferOrders() {
+  auto io = kj::setupAsyncIo();
+  auto& wait = io.waitScope;
+  test::TransferStore store;
+  const std::string prefix = "do/db/", key = prefix + "a";
+  std::string cursor;
+  for (unsigned i = 1; i <= 10; ++i) {
+    store.nowUnixMs = i;
+    auto id = store.beginMultipart(key).wait(wait);
+    auto page = store.listMultipartPage(prefix, cursor.empty() ? "" : key, cursor).wait(wait);
+    KJ_REQUIRE(page.uploads.size() == 1 && page.uploads[0].uploadId == id && page.uploads[0].initiatedUnixMs == i);
+    cursor = id;
+  }
+  store.pageSize = 10;
+  auto page = store.listMultipartPage(prefix).wait(wait);
+  KJ_REQUIRE(page.uploads.size() == 10);
+  for (size_t i = 0; i < 10; ++i) { KJ_REQUIRE(page.uploads[i].initiatedUnixMs == i + 1); }
+  for (bool discard : {true, false}) {
+    auto id = store.beginMultipart(key).wait(wait);
+    auto tag = store.uploadPart(key, id, 1, "data").wait(wait);
+    auto gate = kj::newPromiseAndFulfiller<void>();
+    store.beforeComplete = [&](std::string, std::string) -> kj::Promise<void> { co_await kj::mv(gate.promise); };
+    // The store continues its work independently after the client stops waiting.
+    auto server = store.completeMultipart(key, id, {tag}).fork();
+    {
+      auto client = server.addBranch().eagerlyEvaluate(nullptr);
+      KJ_REQUIRE(!client.poll(wait));
+    }
+    if (discard) { KJ_REQUIRE(store.abortMultipart(key, id).wait(wait)); }
+    gate.fulfiller->fulfill();
+    if (discard) {
+      KJ_REQUIRE(fails(io, server.addBranch()) && !store.headObject(key).wait(wait));
+    } else {
+      server.addBranch().wait(wait);
+      KJ_REQUIRE(store.headObject(key).wait(wait)->size == 4);
+    }
+  }
 }
 
 void transferDouble() {
@@ -2064,6 +2295,10 @@ int main(int argc, char** argv) {
     else if (label == "create-failure") {
       createFailure();
       individualOperations();
+      transferAnswers();
+      transferPages();
+      transferOrders();
+      transferTimeout();
       transferDouble();
     }
     else if (label == "limits") limits();

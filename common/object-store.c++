@@ -16,6 +16,7 @@
 #include <ctime>
 #include <fstream>
 #include <random>
+#include <set>
 #include <sstream>
 
 namespace coworkerd {
@@ -178,6 +179,104 @@ std::string element(std::string_view xml, std::string_view name) {
   if (end == std::string_view::npos) return {};
   return unescapeXml(xml.substr(start + open.size(), end - start - open.size()));
 }
+// Multipart replies have a single result element. Walk balanced elements
+// instead of searching for success fragments. Return scalar fields only
+// at their specified depth, so a nested Key cannot confirm another upload.
+std::string_view trimXml(std::string_view value) {
+  constexpr auto space = " \n\r\t";
+  const auto first = value.find_first_not_of(space);
+  if (first == value.npos) return {};
+  return value.substr(first, value.find_last_not_of(space) - first + 1);
+}
+
+template <typename Visit>
+void readResult(std::string_view xml, std::string_view root, Visit visit) {
+  xml = trimXml(xml);
+  if (xml.starts_with("<?xml ")) {
+    auto end = xml.find("?>");
+    requireStorage(end != xml.npos, "incomplete XML declaration");
+    xml = trimXml(xml.substr(end + 2));
+  }
+  std::vector<std::string_view> path;
+  bool done = false;
+  while (!xml.empty()) {
+    auto start = xml.find('<');
+    auto end = xml.find('>', start);
+    requireStorage(!done && end != xml.npos, "invalid object store result");
+    auto text = xml.substr(0, start);
+    auto tag = trimXml(xml.substr(start + 1, end - start - 1));
+    xml.remove_prefix(end + 1);
+    if (tag.starts_with('/')) {
+      tag.remove_prefix(1);
+      requireStorage(!path.empty() && tag == path.back(), "mismatched result element");
+      path.pop_back();
+      if (path.empty()) {
+        requireStorage(trimXml(text).empty(), "unexpected result text");
+        done = true;
+        xml = trimXml(xml);
+      } else {
+        visit(path.size(), path.back(), tag, text);
+      }
+    } else {
+      requireStorage(trimXml(text).empty(), "unexpected object store result text");
+      bool empty = tag.ends_with('/');
+      if (empty) tag = trimXml(tag.substr(0, tag.size() - 1));
+      auto name = tag.substr(0, tag.find_first_of(" \t\r\n"));
+      auto attrs = trimXml(tag.substr(name.size()));
+      requireStorage(!name.empty() && std::all_of(name.begin(), name.end(), [](unsigned char c) {
+        return std::isalnum(c) || c == '-' || c == '_';
+      }) && name != "Error" && (path.empty() ? name == root && !empty : name != root),
+          "unexpected result element");
+      // The S3 result may carry its default namespace.
+      if (!attrs.empty()) {
+        requireStorage(attrs.starts_with("xmlns=") && attrs.size() >= 8 &&
+            (attrs[6] == '"' || attrs[6] == '\'') && attrs.find(attrs[6], 7) == attrs.size() - 1 &&
+            !attrs.contains('<'), "unexpected result attributes");
+      }
+      if (name == "Upload") requireStorage(path.size() == 1, "nested upload");
+      if (empty) visit(path.size(), path.back(), name, std::string_view{});
+      else path.push_back(name);
+    }
+  }
+  requireStorage(done, "incomplete object store result");
+}
+
+void takeField(std::string& field, std::string_view text) {
+  requireStorage(field.empty() && !text.empty(), "duplicate or empty result field");
+  field = unescapeXml(text);
+}
+
+std::string uploadResult(const ObjectResponse& response, std::string_view root,
+    const std::string& key, std::string_view field) {
+  std::string found, value;
+  try {
+    readResult(response.bytes, root, [&](size_t depth, auto, auto name, auto text) {
+      if (depth != 1) return;
+      if (name == "Key") takeField(found, text);
+      if (name == field) takeField(value, text);
+    });
+    requireStorage(found == key && !trimXml(value).empty(), "missing multipart result fields");
+  } catch (kj::Exception& error) {
+    markWriteOutcomeUnknown(error);
+    throw;
+  }
+  return value;
+}
+
+// Preserve empty segments and literal percent escapes. In particular the
+// exact slash-terminated prefix can itself be a zero-byte directory marker.
+std::string listedSuffix(std::string_view rest) {
+  std::string result;
+  for (;;) {
+    auto slash = rest.find('/');
+    auto part = rest.substr(0, slash);
+    KJ_REQUIRE(part != "." && part != "..", "invalid listed path component");
+    result += '/' + encode(std::string(part));
+    if (slash == std::string_view::npos) return result;
+    rest.remove_prefix(slash + 1);
+  }
+}
+
 // An error answer's code (<Error><Code>NoSuchBucket</Code>...): what a diagnostic may name, never the rest of it
 // (a signature mismatch echoes the canonical request, with the access key's id).
 std::string errorCode(const std::string& body) {
@@ -218,6 +317,16 @@ kj::StringPtr requestFailureCategory(const kj::Exception& error) {
 
 bool transientStoreStatus(unsigned status) {
   return status == 500 || status == 502 || status == 503 || status == 504;
+}
+
+[[noreturn]] void mutationFailure(const char* prefix, const ObjectResponse& response) {
+  try {
+    failHttp(prefix, response);
+  } catch (kj::Exception& error) {
+    if (transientStoreStatus(response.status) || (response.status >= 200 && response.status < 300))
+      markWriteOutcomeUnknown(error);
+    throw;
+  }
 }
 
 bool retryableWrite503(const ObjectResponse& response) {
@@ -474,7 +583,12 @@ kj::Promise<ObjectResponse> ObjectStore::send(Call call, kj::Maybe<kj::TimePoint
       if (error.getType() != kj::Exception::Type::OVERLOADED) ++statistics.failures;
       if (expired(timer, deadline) && lastTransient && error.getDetail(S3_HTTP_DETAIL) == kj::none)
         co_return std::move(*lastTransient);
-      if (!read || retriedTransport || expired(timer, deadline)) kj::throwFatalException(sanitized(error));
+      if (!read || retriedTransport || expired(timer, deadline)) {
+        auto clean = sanitized(error);
+        if ((!call.query.empty() || !call.encodedSuffix.empty()) && error.getDetail(S3_WRITE_STARTED_DETAIL) != kj::none)
+          markWriteOutcomeUnknown(clean);
+        kj::throwFatalException(kj::mv(clean));
+      }
       retriedTransport = true;
       fresh = true;
       ++statistics.retries;
@@ -775,9 +889,10 @@ kj::Promise<ObjectResponse> ObjectStore::exchange(const Call& call, kj::Maybe<kj
     failure = kj::getCaughtExceptionAsKj();
   }
   KJ_IF_SOME(error, failure) {
-    // Connection setup failed before this block. Once a PUT has been sent, a lost answer
+    // Connection setup failed before this block. Once a mutation has been sent, a lost answer
     // can hide an applied write; an explicit non-transient refusal cannot.
-    if (write && (result.status == 0 || result.status == 200 || transientStoreStatus(result.status))) {
+    if ((write || method == kj::HttpMethod::DELETE) &&
+        (result.status == 0 || (result.status >= 200 && result.status < 300) || transientStoreStatus(result.status))) {
       error.setDetail(S3_WRITE_STARTED_DETAIL, kj::heapArray<kj::byte>(0));
     }
     // A connection can fail partway through the response body. Keep the status already received.
@@ -824,7 +939,14 @@ kj::Promise<std::optional<ListedObject>> ObjectStore::headObject(std::string key
   Call call{kj::HttpMethod::HEAD, key, ""};
   call.headLength = &length;
   auto response = co_await send(std::move(call));
-  if (response.status == 404) co_return std::nullopt;
+  if (response.status == 404) {
+    // HEAD has no error body. A missing bucket gives the same status.
+    // Only a successful exact-prefix listing can establish absence.
+    auto page = co_await listPage(key, 1);
+    requireStorage(page.objects.empty() ? page.nextToken.empty() : page.objects.front().key != key,
+        "object appeared during metadata lookup");
+    co_return std::nullopt;
+  }
   if (response.status != 200) failHttp("object HEAD failed: ", response);
   requireStorage(length.has_value() && strongETag(response.etag), "missing object size or strong ETag");
   co_return ListedObject{std::move(key), response.lastModifiedUnixMs, std::move(response.etag),
@@ -861,14 +983,9 @@ kj::Promise<CreateResult> ObjectStore::createOnce(std::string key, std::string b
     if (cause.getDetail(S3_WRITE_STARTED_DETAIL) != kj::none) markWriteOutcomeUnknown(error);
     kj::throwFatalException(kj::mv(error));
   }
-  if (response.status != 200 && response.status != 409 && response.status != 412) {
-    try {
-      failHttp("object create failed: ", response);
-    } catch (kj::Exception& error) {
-      if (transientStoreStatus(response.status)) markWriteOutcomeUnknown(error);
-      throw;
-    }
-  }
+  if ((response.status == 200 && !trimXml(response.bytes).empty()) ||
+      (response.status != 200 && response.status != 409 && response.status != 412))
+    mutationFailure("object create failed: ", response);
   co_return CreateResult{response.status == 200, response.status, response.dateUnixMs};
 }
 
@@ -876,11 +993,8 @@ kj::Promise<std::string> ObjectStore::beginMultipart(std::string key) {
   KJ_REQUIRE(settings.backend == "s3" && stateKey(key, false), "expected S3 state key");
   Call call{kj::HttpMethod::POST, key, "", true, {{"uploads", ""}}};
   auto response = co_await send(std::move(call));
-  if (response.status != 200) failHttp("multipart initiation failed: ", response);
-  auto id = element(response.bytes, "UploadId");
-  requireStorage(!id.empty() && element(response.bytes, "Key") == key &&
-      response.bytes.find("</InitiateMultipartUploadResult>") != std::string::npos, "invalid upload id response");
-  co_return id;
+  if (response.status != 200) mutationFailure("multipart initiation failed: ", response);
+  co_return uploadResult(response, "InitiateMultipartUploadResult", key, "UploadId");
 }
 
 kj::Promise<std::string> ObjectStore::uploadPart(
@@ -890,8 +1004,8 @@ kj::Promise<std::string> ObjectStore::uploadPart(
   Call call{kj::HttpMethod::PUT, std::move(key), std::move(bytes), true,
       {{"partNumber", std::to_string(number)}, {"uploadId", std::move(uploadId)}}};
   auto response = co_await send(std::move(call));
-  if (response.status != 200) failHttp("multipart part failed: ", response);
-  requireStorage(strongETag(response.etag), "missing part ETag");
+  if (response.status != 200 || !trimXml(response.bytes).empty() || !strongETag(response.etag))
+    mutationFailure("multipart part failed: ", response);
   co_return std::move(response.etag);
 }
 
@@ -913,32 +1027,37 @@ kj::Promise<void> ObjectStore::completeMultipart(
   }
   xml += "</CompleteMultipartUpload>";
   Call call{kj::HttpMethod::POST, key, std::move(xml), true, {{"uploadId", std::move(uploadId)}}};
-  try {
-    auto response = co_await send(std::move(call));
-    // S3 can send 200 before finalizing, followed by an XML error.
-    if (response.status != 200 || response.bytes.find("<Error") != std::string::npos ||
-        response.bytes.find("</CompleteMultipartUploadResult>") == std::string::npos ||
-        element(response.bytes, "Key") != key || element(response.bytes, "ETag").empty())
-      failHttp("multipart completion failed: ", response);
-  } catch (kj::Exception& error) {
-    markWriteOutcomeUnknown(error);
-    throw;
-  }
+  auto response = co_await send(std::move(call));
+  if (response.status != 200) mutationFailure("multipart completion failed: ", response);
+  // S3 can send 200 before finalizing, followed by an XML error.
+  uploadResult(response, "CompleteMultipartUploadResult", key, "ETag");
 }
 
 kj::Promise<bool> ObjectStore::abortMultipart(std::string key, std::string uploadId) {
-  KJ_REQUIRE(settings.backend == "s3" && stateKey(key, false) && !uploadId.empty(), "expected S3 upload");
+  KJ_REQUIRE(settings.backend == "s3" && !uploadId.empty(), "expected S3 upload");
+  std::string suffix;
+  if (!stateKey(key, false)) {
+    // Purge can receive a future name from multipart discovery. Validate
+    // its state directory, then encode the remainder just like a listed DELETE.
+    auto slash = key.find('/', key.find('/') + 1);
+    KJ_REQUIRE(key.starts_with("do/") && slash != key.npos && stateKey(key.substr(0, slash), false),
+        "invalid multipart data directory");
+    suffix = listedSuffix(std::string_view(key).substr(slash + 1));
+    key.resize(slash);
+  }
   Call call{kj::HttpMethod::DELETE, std::move(key), "", true, {{"uploadId", std::move(uploadId)}}};
+  call.encodedSuffix = std::move(suffix);
   auto response = co_await send(std::move(call));
   if (response.status == 404 && errorCode(response.bytes) == "NoSuchUpload") co_return false;
-  if (response.status != 204) failHttp("multipart abort failed: ", response);
+  if (response.status != 204) mutationFailure("multipart abort failed: ", response);
   co_return true;
 }
 
 kj::Promise<MultipartPage> ObjectStore::listMultipartPage(
     std::string prefix, std::string keyMarker, std::string uploadIdMarker) {
   KJ_REQUIRE(settings.backend == "s3" && stateKey(prefix, true), "expected S3 state prefix");
-  KJ_REQUIRE(keyMarker.empty() == uploadIdMarker.empty(), "multipart listing requires both markers");
+  KJ_REQUIRE(keyMarker.empty() == uploadIdMarker.empty() && (keyMarker.empty() || keyMarker.starts_with(prefix)),
+      "multipart listing requires both markers within the prefix");
   Call call{kj::HttpMethod::GET, "", "", true, {{"uploads", ""}, {"prefix", prefix}}};
   if (!keyMarker.empty()) {
     call.query.emplace_back("key-marker", keyMarker);
@@ -946,28 +1065,46 @@ kj::Promise<MultipartPage> ObjectStore::listMultipartPage(
   }
   auto response = co_await send(std::move(call));
   if (response.status != 200) failHttp("multipart listing failed: ", response);
-  std::string_view xml(response.bytes);
-  requireStorage(xml.find("<ListMultipartUploadsResult") != std::string_view::npos &&
-      xml.find("</ListMultipartUploadsResult>") != std::string_view::npos, "invalid multipart listing");
   MultipartPage page{};
   page.dateUnixMs = response.dateUnixMs;
-  auto truncated = element(xml, "IsTruncated");
+  MultipartUpload item{};
+  std::string truncated, initiated;
+  std::set<std::string> ids;
+  readResult(response.bytes, "ListMultipartUploadsResult", [&](size_t depth, auto parent, auto name, auto text) {
+    if (depth == 2 && parent == "Upload") {
+      if (name == "Key") takeField(item.key, text);
+      if (name == "UploadId") takeField(item.uploadId, text);
+      if (name == "Initiated") takeField(initiated, text);
+    } else if (depth == 1) {
+      if (name == "IsTruncated") takeField(truncated, text);
+      if (name == "NextKeyMarker") page.nextKey = unescapeXml(text);
+      if (name == "NextUploadIdMarker") page.nextUploadId = unescapeXml(text);
+      if (name != "Upload") return;
+      item.initiatedUnixMs = isoTimeUnixMs(initiated);
+      requireStorage(page.uploads.size() < 1000 && item.key.starts_with(prefix) && item.key >= keyMarker &&
+          !item.uploadId.empty() && item.initiatedUnixMs &&
+          (item.key != keyMarker || item.uploadId != uploadIdMarker), "invalid multipart entry");
+      if (!page.uploads.empty()) {
+        const auto& last = page.uploads.back();
+        requireStorage(last.key < item.key ||
+            (last.key == item.key && last.initiatedUnixMs <= item.initiatedUnixMs), "unordered multipart entry");
+        if (last.key != item.key) ids.clear();
+      }
+      requireStorage(ids.insert(item.uploadId).second, "duplicate multipart upload");
+      page.uploads.push_back(std::move(item));
+      item = {};
+      initiated.clear();
+    }
+  });
   requireStorage(truncated == "true" || truncated == "false", "incomplete multipart listing");
   if (truncated == "true") {
-    page.nextKey = element(xml, "NextKeyMarker");
-    page.nextUploadId = element(xml, "NextUploadIdMarker");
     requireStorage(page.nextKey.starts_with(prefix) && !page.nextUploadId.empty() &&
-        (page.nextKey != keyMarker || page.nextUploadId != uploadIdMarker), "invalid multipart continuation");
-  }
-  for (size_t at = xml.find("<Upload>"); at != std::string_view::npos; at = xml.find("<Upload>", at)) {
-    auto end = xml.find("</Upload>", at);
-    requireStorage(end != std::string_view::npos && page.uploads.size() < 1000, "invalid multipart page");
-    auto item = xml.substr(at, end - at);
-    MultipartUpload entry{element(item, "Key"), element(item, "UploadId"), isoTimeUnixMs(element(item, "Initiated"))};
-    requireStorage(entry.key.starts_with(prefix) && !entry.uploadId.empty() && entry.initiatedUnixMs,
-        "invalid multipart entry");
-    page.uploads.push_back(std::move(entry));
-    at = end;
+        page.nextKey >= keyMarker && (page.nextKey != keyMarker || page.nextUploadId != uploadIdMarker) &&
+        !page.uploads.empty() && page.nextKey == page.uploads.back().key &&
+        page.nextUploadId == page.uploads.back().uploadId, "invalid multipart continuation");
+  } else {
+    page.nextKey.clear();
+    page.nextUploadId.clear();
   }
   co_return page;
 }
@@ -1217,24 +1354,14 @@ kj::Promise<ObjectResponse> ObjectStore::remove(std::string key) {
 
 kj::Promise<void> ObjectStore::removeListed(std::string prefix, std::string listedKey) {
   KJ_REQUIRE(settings.backend == "s3" && prefix.starts_with("do/") && prefix.ends_with('/') &&
-      stateKey(prefix, true) && listedKey.starts_with(prefix) && listedKey.size() > prefix.size(),
-      "expected a listed key in a data directory");
-  // Sign the same encoded path sent on the wire, preserving separators.
-  // Neither the original key nor the ordinary validation rules are changed.
-  std::string_view rest(listedKey);
-  rest.remove_prefix(prefix.size());
+      stateKey(prefix, true) && listedKey.starts_with(prefix), "expected a listed key in a data directory");
+  const auto suffix = std::string_view(listedKey).substr(prefix.size());
   prefix.pop_back();
   Call call{kj::HttpMethod::DELETE, std::move(prefix), ""};
-  for (;;) {
-    auto slash = rest.find('/');
-    auto part = rest.substr(0, slash);
-    KJ_REQUIRE(part != "." && part != "..", "invalid listed path component");
-    call.encodedSuffix += '/' + encode(std::string(part));
-    if (slash == std::string_view::npos) break;
-    rest.remove_prefix(slash + 1);
-  }
+  call.encodedSuffix = listedSuffix(suffix);
   auto response = co_await send(std::move(call));
-  if (response.status != 204 && response.status != 200 && response.status != 404)
-    failHttp("listed object DELETE failed: ", response);
+  if (response.status == 404 && errorCode(response.bytes) == "NoSuchKey") co_return;
+  if ((response.status != 204 && response.status != 200) || !trimXml(response.bytes).empty())
+    mutationFailure("listed object DELETE failed: ", response);
 }
 }  // namespace coworkerd
