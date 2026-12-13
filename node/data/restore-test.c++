@@ -141,7 +141,7 @@ struct Store final: RestoreSource {
     page.nextToken = std::move(token);
     for (const auto& entry : files) {
       auto f = entry.file;
-      page.objects.push_back({key(FileKey{database, f}), entry.lastModifiedUnixMs, "\"v1\""});
+      page.objects.push_back({key(FileKey{database, f}), entry.lastModifiedUnixMs, "v1"});
       metadata[fileName(f)] = {int64_t(f.end * 10), f.start - 1, f.end};
     }
     std::ranges::sort(page.objects, {}, &ListedObject::key);
@@ -222,6 +222,89 @@ void requests(kj::WaitScope& wait) {
   check(!broken.lookup(wait, 20), "pre-apply checksum on an exact join");
 }
 
+// One old upload can arrive anywhere during a takeover. The successor's
+// writes follow its cut, its merge follows the writes, and pruning can
+// remove either small file first after the merge has aged.
+void writerOrders(kj::WaitScope& wait) {
+  const ListedFile cut{{File::CUT, 2, 2, {1, 2}}, 3, 0};
+  const ListedFile fresh{{File::SMALL_LOG, 2, 2, {1, 2}}, 4, 0};
+  const ListedFile combined{{File::MERGED_LOG, 1, 3, {1, 2}}, 5, 0};
+  enum Event { LATE, CUT, WRITE, MERGE, EXPIRE, PRUNE_FIRST, PRUNE_SECOND };
+  std::array events{LATE, CUT, WRITE, MERGE, EXPIRE, PRUNE_FIRST, PRUNE_SECOND};
+  size_t histories = 0;
+  do {
+    auto before = [&](Event a, Event b) {
+      return std::ranges::find(events, a) < std::ranges::find(events, b);
+    };
+    if (!before(CUT, WRITE) || !before(WRITE, MERGE) || !before(MERGE, EXPIRE) ||
+        !before(EXPIRE, PRUNE_FIRST) || !before(EXPIRE, PRUNE_SECOND)) continue;
+    ++histories;
+    std::set<Event> seen;
+    for (auto event : events) {
+      seen.insert(event);
+      std::vector<ListedFile> files;
+      if (!seen.contains(PRUNE_FIRST)) files.push_back(first);
+      if (seen.contains(LATE)) files.push_back(second);
+      if (seen.contains(CUT)) files.push_back(cut);
+      if (seen.contains(WRITE) && !seen.contains(PRUNE_SECOND)) files.push_back(fresh);
+      if (seen.contains(MERGE)) files.push_back(combined);
+      Store store;
+      for (int scan = 0; scan < 2; ++scan) store.page(files, seen.contains(EXPIRE) ? 105 : 104);
+      store.metadata[fileName(fresh.file)] = {25, 1, 202};
+      for (int time : {9, 10, 11, 19, 20, 21, 24, 25, 26, 29, 30, 31}) {
+        std::optional<Bookmark> expected;
+        if (!seen.contains(EXPIRE)) {
+          if (time >= 10) expected = Bookmark{database, 1, 1};
+          if (time >= 20 && seen.contains(LATE) && !seen.contains(CUT)) expected = Bookmark{database, 2, 2};
+          if (time >= 25 && seen.contains(WRITE)) expected = Bookmark{database, 2, 202};
+        }
+        if (time >= 30 && seen.contains(MERGE)) expected = Bookmark{database, 3, 3};
+        auto result = store.lookup(wait, time);
+        check(bool(result) == bool(expected) && (!result || result->resolved == *expected),
+            "wrong endpoint across takeover, late upload or pruning");
+        if (expected) {
+          auto direct = store.lookup(wait, *expected);
+          check(direct && direct->resolved == *expected, "bookmark and timestamp disagree");
+        }
+      }
+    }
+  } while (std::next_permutation(events.begin(), events.end()));
+  check(histories == 14, "missed a writer order");
+}
+
+void boundaries(kj::WaitScope& wait) {
+  const ListedFile fence{{File::SNAPSHOT, 1, 1, {1, 2}}, 3, 0};
+  Store store;
+  for (int i = 0; i < 2; ++i) store.page({first, second, fence}, 10);
+  store.metadata[fileName(fence.file)].unixMs = 30;
+  auto early = store.lookup(wait, 20);
+  check(early && early->resolved.through == 1, "later snapshot excludes old branch before time filtering");
+  check(!store.lookup(wait, Bookmark{database, 2, 2}), "bookmark on the excluded branch");
+
+  Store overlap;
+  const ListedFile tail{{File::MERGED_LOG, 2, 4, {1, 2}}, 100, 0};
+  for (int i = 0; i < 2; ++i) overlap.page({older, tail}, 105);
+  overlap.metadata.at(fileName(tail.file)).preChecksum = 999;
+  auto joined = overlap.lookup(wait, 40);
+  check(joined && joined->resolved.through == 4, "overlap does not require an exact pre-checksum");
+  check(!overlap.lookup(wait, Bookmark{database, 2, 2}), "no bookmark inside a merged file");
+
+  Store missing;
+  for (int i = 0; i < 2; ++i) missing.page({second}, 100);
+  check(!missing.lookup(wait, 20) && missing.next == 2 && missing.inspected.empty(),
+      "stable gap must fail before reading data");
+  Store absent;
+  for (int i = 0; i < 2; ++i) absent.page({}, 100);
+  check(!absent.lookup(wait, 20) && absent.next == 2, "empty history needs two scans");
+
+  Store changed;
+  changed.page({first}, 10);
+  changed.pages.back().objects[0].lastModifiedUnixMs = 2;
+  changed.page({first}, 11);
+  changed.page({first}, 12);
+  check(changed.lookup(wait, 10).has_value(), "recheck changed modification time");
+}
+
 void scans(kj::WaitScope& wait) {
   const ListedFile cut{{File::CUT, 2, 2, {1, 2}}, 3, 0};
   Store store;
@@ -236,10 +319,19 @@ void scans(kj::WaitScope& wait) {
 
   Store changed;
   changed.page({first}, 10);
-  changed.pages.back().objects[0].etag = "\"old\"";
+  changed.pages.back().objects[0].etag = "old";
   changed.page({first}, 11);
   changed.page({first}, 12);
   check(changed.lookup(wait, 10).has_value(), "recheck changed validator");
+
+  for (auto bad : {"", "W/\"weak\"", "a\"b"}) {
+    Store invalid;
+    for (int i = 0; i < 2; ++i) {
+      invalid.page({first}, 10);
+      invalid.pages.back().objects[0].etag = bad;
+    }
+    check(!invalid.lookup(wait, 10) && invalid.inspected.empty(), "invalid range validator");
+  }
 
   Store cyclic;
   cyclic.page({}, 10, "a");
@@ -263,4 +355,6 @@ int main() {
   retention(wait);
   requests(wait);
   scans(wait);
+  writerOrders(wait);
+  boundaries(wait);
 }

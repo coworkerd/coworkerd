@@ -92,8 +92,10 @@ kj::Promise<std::optional<RestoreRequest>> resolve(RestoreSource& source, const 
     const auto& file = item.file;
     auto name = fileName(file);
     if (expired.contains(name) || (bookmark && file.end > bookmark->through)) continue;
-    const auto& tag = objects.at(name)->etag;
-    if (!ObjectStore::strongETag(tag)) co_return std::nullopt;
+    // listPage strips the quotes. A range request requires them.
+    const auto& listed = objects.at(name)->etag;
+    auto tag = '"' + listed + '"';
+    if (listed.empty() || !ObjectStore::strongETag(tag)) co_return std::nullopt;
     FileKey key{database, file};
     auto end = co_await source.inspect(std::move(key), tag);
     if (target && end.unixMs > *target) continue;
