@@ -44,9 +44,13 @@ test('starts storage without dependencies, verifies running state, and waits for
     },
   };
 
+  let fakeNow = 0;
   const result = await startStoppedStorage(runner, {
+    readyTimeoutMs: 500,
+    pollIntervalMs: 250,
     warn: message => warnings.push(message),
-    sleep: async () => {},
+    now: () => fakeNow,
+    sleep: async ms => { fakeNow += ms; },
   });
 
   assert.equal(result.containerId, 'cid-storage-1');
@@ -87,9 +91,13 @@ test('retries once via docker start and logs Compose output when storage stays s
     },
   };
 
+  let fakeNow = 0;
   const result = await startStoppedStorage(runner, {
+    readyTimeoutMs: 500,
+    pollIntervalMs: 250,
     warn: message => warnings.push(message),
-    sleep: async () => {},
+    now: () => fakeNow,
+    sleep: async ms => { fakeNow += ms; },
   });
 
   assert.equal(result.retried, true);
@@ -134,9 +142,13 @@ test('detects a container exiting mid-startup during readiness polling and recov
     },
   };
 
+  let fakeNow = 0;
   const result = await startStoppedStorage(runner, {
+    readyTimeoutMs: 500,
+    pollIntervalMs: 250,
     warn: message => warnings.push(message),
-    sleep: async () => {},
+    now: () => fakeNow,
+    sleep: async ms => { fakeNow += ms; },
   });
 
   assert.equal(result.retried, true);
