@@ -187,7 +187,10 @@ public:
   void uploaded(const FileKey&);
   // An order refusal requests a resend after this database/term position.
   // It is neither a cumulative confirmation nor an upload notice.
-  void resume(std::string partner, rpc::Position::Reader);
+  // Only a new authenticated connection can retire the old transport.
+  // Repeated refusals on the same connection preserve in-flight sends.
+  enum class ResumeReason { REFUSAL, RECONNECTED };
+  void resume(std::string partner, rpc::Position::Reader, ResumeReason = ResumeReason::REFUSAL);
   // At most limit consecutive records strictly after the cursor, skipping
   // already uploaded history. Never expose an unregistered facet.
   std::vector<Commit> unuploaded(uint64_t after, uint32_t limit) const;

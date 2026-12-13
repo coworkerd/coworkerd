@@ -479,7 +479,7 @@ struct OwnerLog::State final : kj::TaskSet::ErrorHandler {
         peer.refused.reset();
         peer.sent = std::max(peer.durable, bucket);
         peer.retire(peer.sent);
-        if (!draining && peer.sent < local) send(name, peer, peer.retries);
+        if (!draining && peer.sent < local) send(name, peer, peer.retries, true);
       }
     }));
   }
@@ -516,19 +516,18 @@ struct OwnerLog::State final : kj::TaskSet::ErrorHandler {
     advance(prefix);
   }
 
-  void send(const std::string& name, Partner& peer, Sends& operations, bool resume = false) {
+  void send(const std::string& name, Partner& peer, Sends& operations, bool timer = false) {
     peer.sent = std::max(peer.sent, bucket);
     while (peer.sent < local && active()) {
       auto commit = at(++peer.sent).commit;
       auto* flight = &operations[peer.sent];
       if (flight->running) {
-        // Both old attempts may be stalled on a dead connection. Keep
-        // the retry alive and replace only the original. A fresh position
-        // does this immediately. Otherwise back off so even a transfer
-        // that takes multiple ticks can finish on the new connection.
-        if (!resume && ++flight->ticks < flight->refresh) continue;
+        // A refusal never cancels a healthy transfer or advances its
+        // timer. If both attempts stall, back off between replacements
+        // of the original while leaving the retry alive.
+        if (!timer || ++flight->ticks < flight->refresh) continue;
         flight->ticks = 0;
-        if (!resume) flight->refresh += std::min(flight->refresh, UINT64_MAX - flight->refresh);
+        flight->refresh += std::min(flight->refresh, UINT64_MAX - flight->refresh);
         flight = &peer.sends[peer.sent];
         flight->operation = nullptr;
       }
@@ -720,7 +719,7 @@ void OwnerLog::uploaded(const FileKey& key) {
   s.notify();
 }
 
-void OwnerLog::resume(std::string name, rpc::Position::Reader pos) {
+void OwnerLog::resume(std::string name, rpc::Position::Reader pos, ResumeReason reason) {
   auto& s = *state;
   auto it = s.partners.find(name);
   auto through = pos.getCommit();
@@ -730,11 +729,16 @@ void OwnerLog::resume(std::string name, rpc::Position::Reader pos) {
   // A refusal only locates a gap. Coalesce identical or older reports
   // until progress, new bucket evidence or the next retry interval.
   auto cursor = std::max({through, s.bucket, peer.durable});
-  if (peer.refused && cursor <= *peer.refused) return;
+  if (reason == ResumeReason::RECONNECTED) {
+    peer.retire(UINT64_MAX);
+    peer.refused.reset();
+  } else if (peer.refused && cursor <= *peer.refused) {
+    return;
+  }
   if (cursor < s.local) peer.refused = cursor;
   if (through < s.bucket) s.notify(name, peer, true);
   peer.sent = cursor;
-  s.send(name, peer, peer.retries, true);
+  s.send(name, peer, peer.retries);
 }
 
 std::vector<Commit> OwnerLog::unuploaded(uint64_t after, uint32_t limit) const {

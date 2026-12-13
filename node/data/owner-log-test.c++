@@ -39,6 +39,8 @@ const Checksums sums;
 
 const Database root{{std::string(64, 'a'), std::string(64, 'b')}, 0};
 const Database facet{root.object, 8};
+constexpr uint32_t testShard = 0xbbbbbbbbbbbbbbbbull % 1024;
+static_assert(testShard == 955);
 constexpr Term first{1, 17}, nextTerm{1, 18};
 constexpr uint32_t pageSize = 512;
 constexpr uint64_t frameSize = 24 + pageSize;
@@ -50,7 +52,7 @@ constexpr auto no = Confirmation::NOT_CONFIRMED;
 
 TermRecord record(unsigned nodes = 4, Term term = first) {
   TermRecord r{};
-  r.shard = {root.object.namespaceId, 7};
+  r.shard = {root.object.namespaceId, testShard};
   r.number = term.number;
   r.owner = {"owner", 3};
   r.partners = {"p", "q", "r", "s", "t"};
@@ -95,7 +97,7 @@ uint64_t checksum(std::string_view contents) {
 }
 
 void position(OwnerLog& log, std::string peer, uint64_t through, Database db, Term term,
-    uint32_t shard, bool refused) {
+    uint32_t shard, bool refused, OwnerLog::ResumeReason reason = OwnerLog::ResumeReason::REFUSAL) {
   capnp::MallocMessageBuilder message;
   auto p = message.initRoot<rpc::Position>();
   auto s = p.initShard();
@@ -107,17 +109,17 @@ void position(OwnerLog& log, std::string peer, uint64_t through, Database db, Te
   d.setObjectId(db.object.objectId.c_str());
   d.setNumber(db.number);
   p.setCommit(through);
-  if (refused) log.resume(std::move(peer), p.asReader());
+  if (refused) log.resume(std::move(peer), p.asReader(), reason);
   else log.confirm(std::move(peer), p.asReader());
 }
 
 void ack(OwnerLog& log, std::string peer, uint64_t through, Database db = root,
-    Term term = first, uint32_t shard = 7) {
+    Term term = first, uint32_t shard = testShard) {
   position(log, std::move(peer), through, db, term, shard, false);
 }
 
 void resume(OwnerLog& log, std::string peer, uint64_t through, Database db = root,
-    Term term = first, uint32_t shard = 7) {
+    Term term = first, uint32_t shard = testShard) {
   position(log, std::move(peer), through, db, term, shard, true);
 }
 
@@ -164,7 +166,7 @@ struct Disk : OwnerIO {
   }
   bool openAndLeased(const TermRecord& r) const override {
     return open && lease && r.owner.nodeEpoch == membershipEpoch &&
-        r.shard.namespaceId == root.object.namespaceId && r.shard.number == 7;
+        r.shard.namespaceId == root.object.namespaceId && r.shard.number == testShard;
   }
   std::string oldPage(uint64_t through, uint32_t page) override {
     readAt.push_back(through);
@@ -259,7 +261,7 @@ void framesAndRecovery(kj::WaitScope& wait) {
   auto c = append(log, transaction({{3, 'c'}, {2, 'V'}}, 3, 789));
   KJ_REQUIRE(disk.local.size() == 3 && disk.reads == std::vector<uint32_t>({1, 2, 3}));
   KJ_REQUIRE(disk.readAt == std::vector<uint64_t>({42, 42, 42}));
-  KJ_REQUIRE(same(disk.local[0], {facet, 7, first, 43, checksum("abc"), checksum("ayz"), overwrite}));
+  KJ_REQUIRE(same(disk.local[0], {facet, testShard, first, 43, checksum("abc"), checksum("ayz"), overwrite}));
   KJ_REQUIRE(disk.local[1].number == 44 && disk.local[1].payload.unixMs == 456);
   KJ_REQUIRE(disk.local[1].preChecksum == checksum("ayz") && disk.local[1].postChecksum == checksum("w"));
   KJ_REQUIRE(disk.local[2].preChecksum == checksum("w") && disk.local[2].postChecksum == checksum("wVc"));
@@ -458,7 +460,7 @@ void recoverAlarm(kj::WaitScope& wait) {
   KJ_REQUIRE(!disk.budget->reserve(facet, nextTerm, 1));
   AlarmHint hint{{stored.database.object.namespaceId, stored.shard}, stored.database.object.objectId,
       stored.term, stored.number, stored.payload.alarmDueUnixMs.value()};
-  const AlarmHint expected{{root.object.namespaceId, 7}, root.object.objectId, first, 1, 23456};
+  const AlarmHint expected{{root.object.namespaceId, testShard}, root.object.objectId, first, 1, 23456};
   KJ_REQUIRE(hint == expected);
   disk.budget->covered(file(root, first, 1));
   KJ_REQUIRE(bool(disk.budget->reserve(facet, nextTerm, recordSize)));
@@ -958,6 +960,10 @@ void noticeFailure(kj::WaitScope& wait) {
   KJ_REQUIRE(disk.notices.at("q") == std::vector<uint64_t>({9, 10}));
 }
 
+void reconnect(OwnerLog& log, std::string peer, uint64_t through) {
+  position(log, std::move(peer), through, root, first, testShard, true, OwnerLog::ResumeReason::RECONNECTED);
+}
+
 void retryPressure(kj::WaitScope& wait) {
   Disk disk;
   auto log = makeLog(disk, record(2), root, 0, defaultPendingLimits(5000));
@@ -983,10 +989,10 @@ void retryPressure(kj::WaitScope& wait) {
   stalled.advance(1010);
   wait.poll();
   KJ_REQUIRE(stalled.sends.size() == 2);
-  resume(another, "p", 0);
+  reconnect(another, "p", 0);
   wait.poll();
   KJ_REQUIRE(stalled.sends.size() == 3 && !stalled.sends.front()->isWaiting());
-  KJ_REQUIRE(stalled.sends[1]->isWaiting() && stalled.sends[2]->isWaiting());
+  KJ_REQUIRE(!stalled.sends[1]->isWaiting() && stalled.sends[2]->isWaiting());
   stalled.sends[2]->fulfill();
   wait.poll();
   resume(another, "p", 0);
@@ -996,7 +1002,7 @@ void retryPressure(kj::WaitScope& wait) {
   ack(another, "p", 1);
   KJ_REQUIRE(reply.wait(wait) == yes);
 
-  // If the reconnect repeated an already coalesced gap position, the
+  // If no reconnect event accompanies a repeated refusal, the
   // timer still has to escape two stuck promises without another report.
   Disk repeated;
   repeated.holdSends = true;
@@ -1015,6 +1021,40 @@ void retryPressure(kj::WaitScope& wait) {
   wait.poll();
   ack(recovered, "p", 1);
   KJ_REQUIRE(later.wait(wait) == yes);
+}
+
+void reconnectAndRefuse(kj::WaitScope& wait) {
+  Disk disk;
+  disk.holdSends = true;
+  auto log = makeLog(disk, record(2), root, 0, defaultPendingLimits(5000));
+  auto a = append(log, writePage(), 5000);
+  disk.land(0, wait);
+  disk.advance(1010);
+  wait.poll();
+  KJ_REQUIRE(disk.sends.size() == 2);
+  reconnect(log, "p", 0);
+  wait.poll();
+  KJ_REQUIRE(disk.sends.size() == 3 && disk.sends[2]->isWaiting());
+
+  // Delivery of 2 repeatedly returns a gap at 0. Neither those replies
+  // nor the next timer may interrupt the 1.5 s transfer of 1.
+  auto b = append(log, writePage('b'), 5000);
+  disk.land(1, wait);
+  resume(log, "p", 0);
+  disk.advance(2010);
+  wait.poll();
+  resume(log, "p", 0);
+  wait.poll();
+  KJ_REQUIRE(disk.sends[2]->isWaiting() && !a.poll(wait) && !b.poll(wait));
+  disk.advance(2510);
+  disk.sends[2]->fulfill();
+  wait.poll();
+  ack(log, "p", 1);
+  KJ_REQUIRE(a.wait(wait) == yes && !b.poll(wait));
+  disk.sends.back()->fulfill();
+  wait.poll();
+  ack(log, "p", 2);
+  KJ_REQUIRE(b.wait(wait) == yes);
 }
 
 void cancelCovered(kj::WaitScope& wait) {
@@ -1771,6 +1811,7 @@ int main() {
   facetMismatch(wait);
   noticeFailure(wait);
   retryPressure(wait);
+  reconnectAndRefuse(wait);
   cancelCovered(wait);
   nodeBudget(wait);
   nodeRecovery();
