@@ -24,7 +24,9 @@ namespace coworkerd::catalog {
 struct LoadedTenant {
   state::Manifest manifest;
   std::vector<state::Claim> verified;
-  std::vector<state::CodeObject> content;
+  // Non-null in every published view, including an empty closure. A
+  // withdrawn hostname proof does not require copying code or assets.
+  std::shared_ptr<const std::vector<state::CodeObject>> content;
 };
 using Tenant = std::shared_ptr<const LoadedTenant>;
 enum class LookupError { NOT_FOUND, MISS_LIMIT, CACHE_FULL, STORAGE_UNAVAILABLE };
@@ -65,6 +67,9 @@ public:
   // publication and execution. Return STORAGE_UNAVAILABLE without caching
   // a miss. Dependencies::resolve pairs outbound versions per request.
   virtual kj::Promise<std::vector<state::CodeObject>> content(const state::Manifest&) = 0;
+  // Bind the decoded definition to its tenant, Worker and version label.
+  // The storage adapter uses state::matchesDefinition for this check.
+  virtual bool matchesDefinition(const state::Manifest&, const state::CodeObject&) const = 0;
   // A claimed host has exactly one candidate, even on a route miss.
   // Otherwise compare the path tenant and default under the injected rule.
   // An equal match goes to the system tenant default. Return an empty

@@ -64,15 +64,27 @@ Changes claimed(std::string host, uint64_t through = 1) {
 
 struct Fake final: CatalogSource, ContentGraph {
   std::map<std::string, std::vector<CodeKey>> children;
+  std::map<std::string, std::pair<std::string, std::string>> identities;
   mutable std::vector<std::string> candidates;
 
   std::vector<CodeKey> references(const Manifest& manifest) const override {
     std::vector<CodeKey> result;
     for (auto& [worker, detail] : manifest.workers) {
-      for (auto& [label, version] : detail.versions)
+      for (auto& [label, version] : detail.versions) {
         result.push_back({manifest.tenantId, CodeKey::DEFINITION, version.definitionHash});
+      }
     }
     return result;
+  }
+
+  bool matchesDefinition(const Manifest& manifest, const CodeObject& object) const override {
+    auto identity = identities.find(object.key.hash);
+    if (identity == identities.end() || manifest.tenantId != object.key.tenantId) return false;
+    auto& [worker, label] = identity->second;
+    auto it = manifest.workers.find(worker);
+    if (it == manifest.workers.end()) return false;
+    auto version = it->second.versions.find(label);
+    return version != it->second.versions.end() && version->second.definitionHash == object.key.hash;
   }
 
   std::vector<CodeKey> references(const CodeObject& object) const override {
@@ -187,6 +199,9 @@ struct Fake final: CatalogSource, ContentGraph {
   }
 
   kj::Promise<std::optional<Manifest>> read(std::string id) override {
+    KJ_REQUIRE(!errors.contains("registration-read:" + id), "unreadable tenant registration");
+    KJ_REQUIRE(!errors.contains("unknown-format:" + id) && !errors.contains("unknown-feature:" + id),
+        "unsupported data");
     std::optional<Manifest> result;
     if (tenants.contains(id) && !deleted.contains(id)) {
       auto& versions = tenants.at(id);
@@ -323,6 +338,18 @@ void readRaces(kj::WaitScope& wait) {
     late.status = "deleting";
   };
   expect(f.get("reuse"), "reuse", 11);
+  // The candidate can also disappear entirely between LIST and GET.
+  s.put("pruned", 5);
+  s.afterList = [&](uint64_t after) {
+    if (after || !s.tenants.at("pruned").contains(5)) return;
+    s.put("pruned", 6);
+    s.put("pruned", 7);
+    s.tenants.at("pruned").erase(5);
+  };
+  s.listings.clear();
+  expect(f.get("pruned"), "pruned", 7);
+  check(s.listings.size() == 3 && s.listings[1] == s.listings[0] && s.listings[2].second == 7,
+      "did not restart after missing listed successor");
   for (std::string id : {"purging", "empty"}) {
     if (id == "purging") {
       s.put(id);
@@ -466,8 +493,10 @@ void hostChanges(kj::WaitScope& wait) {
   expect(f.route("site.test", "/"), "second");
   gate->fulfill();
   rejects(kj::mv(changedHost), wait);
-  check(expect(f.get("app"), "app")->verified.empty() && held->verified.size() == 1,
+  auto withoutProof = expect(f.get("app"), "app");
+  check(withoutProof->verified.empty() && held->verified.size() == 1,
       "old proof survived invalidation or an active snapshot was modified");
+  check(held->content && held->content == withoutProof->content, "invalidation copied the content closure");
   s.errors.clear();
   f.refresh(claimed("site.test"));
   expect(f.route("site.test", "/"), "second");
@@ -562,6 +591,7 @@ void missingVersion(kj::WaitScope& wait) {
   Errors errors;
   s.route("a", "*", "/a");
   auto& original = s.tenants.at("a").at(1).workers.at("worker");
+  s.identities[sha256Hex("good")] = {"worker", "stable"};
   original.versions["stable"] = {sha256Hex("good"), 1};
   original.active = ManifestPointer{"stable", sha256Hex("good"), {}};
   s.objects["a"] = {{{"a", CodeKey::DEFINITION, sha256Hex("good")}, "good"}};
@@ -570,6 +600,7 @@ void missingVersion(kj::WaitScope& wait) {
 
   auto& worker = s.put("a", 2).workers.at("worker");
   for (std::string label : {"new", "canary"}) {
+    s.identities[sha256Hex(label)] = {"worker", label};
     worker.versions[label] = {sha256Hex(label), 2};
     s.objects["a"].push_back({{"a", CodeKey::DEFINITION, sha256Hex(label)}, label});
     s.children[label] = {{"a", CodeKey::PACKAGE, sha256Hex("shared")}};
@@ -616,6 +647,7 @@ void publication(kj::WaitScope& wait) {
 
   auto& worker = s.put("a").workers["app"];
   std::string hash = sha256Hex("definition");
+  s.identities[hash] = {"app", "v"};
   worker.versions["v"] = {hash, 1};
   worker.active = ManifestPointer{"v", hash, {}};
   s.errors.insert("code:a");
@@ -655,7 +687,7 @@ void publication(kj::WaitScope& wait) {
   error(f.get("a"), LookupError::STORAGE_UNAVAILABLE);
   s.children["package"].back().tenantId = "a";
   auto old = expect(f.get("a"), "a");
-  check(old->content.size() == 4, "verified bytes missing");
+  check(old->content->size() == 4, "verified bytes missing");
 
   s.put("a", 2);
   s.errors.insert("code:a");
@@ -1234,6 +1266,138 @@ void releaseBeforeContent(kj::WaitScope& wait) {
   }
 }
 
+void invalidatedResources(kj::WaitScope& wait) {
+  for (bool database : {true, false}) {
+    Fixture f(wait);
+    auto& s = f.store;
+    auto& m = s.put("a");
+    auto& worker = m.workers["app"];
+    auto hash = sha256Hex("definition");
+    s.identities[hash] = {"app", "v"};
+    worker.versions["v"] = {hash, 1};
+    worker.active = ManifestPointer{"v", hash, {}};
+    const std::string ns(64, 'b');
+    if (database) m.databases["db"] = {{ns, 1, "active", 1}, std::nullopt};
+    else worker.namespaces["Class"] = {ns, 1, "active", 1};
+    s.registrations[ns] = {ns, "a", database ? NamespaceRegistration::DATABASE : NamespaceRegistration::CLASS, 1, 1};
+    s.objects["a"] = {{{"a", CodeKey::DEFINITION, hash}, "definition"}};
+    f.start();
+    Errors errors;
+    auto held = expect(f.get("a"), "a");
+    f.catalog.pin(held);
+    s.errors.insert("registration:" + ns);
+    rejects(f.catalog.refresh(changed("a", 1)), wait);
+    check(expect(f.get("a"), "a") == held && errors.messages.empty(), "uncertain registration revoked a view");
+    s.errors.clear();
+    auto registration = s.registrations.extract(ns);
+    rejects(f.catalog.refresh(changed("a", 1)), wait);
+    error(f.get("a"), LookupError::STORAGE_UNAVAILABLE);
+    check(errors.messages.find("a/app@v") != std::string::npos, "absent registration did not name version");
+    errors.messages.clear();
+    s.registrations.insert(std::move(registration));
+    f.refresh(changed("a", 1));
+    s.registrations.at(ns).tenantId = "other";
+    rejects(f.catalog.refresh(changed("a", 1)), wait);
+    error(f.get("a"), LookupError::STORAGE_UNAVAILABLE);
+    check(errors.messages.find("a/app@v") != std::string::npos, "bad registration did not name version");
+    s.registrations.at(ns).tenantId = "a";
+    f.refresh(changed("a", 1));
+    expect(f.get("a"), "a");
+    auto& next = s.put("a", 2);
+    if (database) next.databases.at("db").status = "deleting";
+    else next.workers.at("app").namespaces.clear();
+    s.registrations.erase(ns);
+    s.errors.insert("code:a");
+    // Delay the first read on a named deletion. A timer can also see the
+    // removal before the entry arrives, then fail to fetch replacement code.
+    auto gate = s.delay(database ? "read:a" : "code:a");
+    s.now = 200;
+    auto deleting = database ? f.catalog.refresh({{{writer, 3}}, {Change{{{"a", 2}}, {ns}, {}}}, false})
+                             : f.catalog.recheckDue();
+    check(!deleting.poll(wait), "deleting view not delayed");
+    error(f.get("a"), LookupError::STORAGE_UNAVAILABLE);
+    gate->fulfill();
+    rejects(kj::mv(deleting), wait);
+    error(f.get("a"), LookupError::STORAGE_UNAVAILABLE);
+    check(held->manifest.revision == 1 && f.catalog.applied().at(writer) == 2,
+        "changed in-flight view or advanced failed deletion");
+    s.errors.clear();
+    f.refresh(changed("a", 2, 3));
+    expect(f.get("a"), "a", 2);
+    f.catalog.unpin("a");
+  }
+}
+
+void brokenResident(kj::WaitScope& wait) {
+  Fixture f(wait);
+  auto& s = f.store;
+  Errors errors;
+  s.route("a", "site.test", "/");
+  auto& m = s.put("a");
+  m.hostnames["site.test"] = "new";
+  s.claim("a", "site.test");
+  auto hash = sha256Hex("definition");
+  auto& worker = m.workers["worker"];
+  s.identities[hash] = {"worker", "v"};
+  worker.versions["v"] = {hash, 1};
+  worker.active = ManifestPointer{"v", hash, {}};
+  s.children["definition"] = {{"a", CodeKey::PACKAGE, sha256Hex("package")}};
+  s.children["package"] = {{"a", CodeKey::MODULE, sha256Hex("module")}};
+  s.objects["a"] = {{{"a", CodeKey::DEFINITION, hash}, "definition"},
+      {{"a", CodeKey::PACKAGE, sha256Hex("package")}, "package"},
+      {{"a", CodeKey::MODULE, sha256Hex("module")}, "module"}};
+  f.start();
+  auto held = expect(f.route("site.test", "/"), "a");
+  s.now = 200;
+  auto module = s.objects["a"].back();
+  s.objects["a"].pop_back();
+  rejects(f.catalog.recheckDue(), wait);
+  check(errors.messages.find("a/worker@v") != std::string::npos, "missing active version was silent");
+  error(f.get("a"), LookupError::STORAGE_UNAVAILABLE);
+  error(f.route("site.test", "/"), LookupError::STORAGE_UNAVAILABLE);
+  check(held->content->size() == 3, "active request lost immutable bytes");
+  s.objects["a"].push_back(module);
+  f.catalog.recheckDue().wait(wait);
+  expect(f.route("site.test", "/"), "a");
+  s.objects["a"].back().bytes = "broken";
+  s.put("a", 2);
+  rejects(f.catalog.refresh(changed("a", 2)), wait);
+  error(f.get("a"), LookupError::STORAGE_UNAVAILABLE);
+}
+
+void rejectedInputs(kj::WaitScope& wait) {
+  Fixture f(wait);
+  auto& s = f.store;
+  f.start();
+  Errors errors;
+  auto& worker = s.put("a").workers["worker"];
+  auto hash = sha256Hex("definition");
+  worker.active = ManifestPointer{"v", hash, {}};
+  error(f.get("a"), LookupError::STORAGE_UNAVAILABLE);
+  s.identities[hash] = {"worker", "v"};
+  worker.versions["v"] = {hash, 1};
+  s.objects["a"] = {{{"a", CodeKey::DEFINITION, hash}, "definition"}};
+  worker.active->definitionHash = sha256Hex("wrong");
+  error(f.get("a"), LookupError::STORAGE_UNAVAILABLE);
+  worker.active->definitionHash = hash;
+  s.objects["a"].push_back(s.objects["a"].front());
+  error(f.get("a"), LookupError::STORAGE_UNAVAILABLE);
+  s.objects["a"].back() = {{"a", CodeKey::MODULE, sha256Hex("extra")}, "extra"};
+  error(f.get("a"), LookupError::STORAGE_UNAVAILABLE);
+  s.objects["a"].pop_back();
+  s.identities[hash] = {"wrong", "v"};
+  error(f.get("a"), LookupError::STORAGE_UNAVAILABLE);
+  s.identities[hash] = {"worker", "wrong"};
+  error(f.get("a"), LookupError::STORAGE_UNAVAILABLE);
+  s.identities[hash] = {"worker", "v"};
+  for (auto reason : {"registration-read:a", "unknown-format:a", "unknown-feature:a"}) {
+    s.errors.insert(reason);
+    error(f.get("a"), LookupError::STORAGE_UNAVAILABLE);
+    s.errors.clear();
+  }
+  expect(f.get("a"), "a");
+}
+
 }  // namespace
 
 int main() {
@@ -1255,6 +1419,10 @@ int main() {
   lateChanges(wait);
   schedules(wait);
   claimSchedules(wait);
+  invalidatedResources(wait);
+  brokenResident(wait);
+  rejectedInputs(wait);
+
   delayedProofs(wait);
   publicationDuringMiss(wait);
   releaseBeforeContent(wait);

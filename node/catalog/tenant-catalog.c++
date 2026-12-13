@@ -126,6 +126,7 @@ struct TenantCatalog::State {
     Tenant tenant;
     uint64_t checked, pins;
     std::list<std::string>::iterator position;
+    bool unavailable = false;
   };
   std::list<std::string> lru;
   std::map<std::string, Resident> residents;
@@ -141,14 +142,10 @@ struct TenantCatalog::State {
     return it != owners.end() && sameClaim(it->second, claim);
   }
 
-  // Invalidation only removes index entries. Do not copy the contents of
-  // every affected tenant just to deliver a change notification.
   Tenant view(Resident& item) {
     auto invalid = [&](const Claim& proof) { return !current(proof); };
     if (std::ranges::any_of(item.tenant->verified, invalid)) {
-      // All published instances originate as mutable LoadedTenant objects.
-      auto next = item.tenant.use_count() == 1 ? std::const_pointer_cast<LoadedTenant>(item.tenant)
-                                              : std::make_shared<LoadedTenant>(*item.tenant);
+      auto next = std::make_shared<LoadedTenant>(*item.tenant);
       std::erase_if(next->verified, invalid);
       item.tenant = std::move(next);
     }
@@ -165,6 +162,31 @@ struct TenantCatalog::State {
       auto it = owners.find(claim.hostname);
       if (it != owners.end() && sameClaim(it->second, claim)) owners.erase(it);
     }
+  }
+
+  // A confirmed failure invalidates a resident for new requests. Retain
+  // ownership pins and existing request snapshots until their owners release
+  // them. Only a successful publication makes this resident selectable again.
+  void withdraw(Resident& item) {
+    forgetClaims(item);
+    item.unavailable = true;
+  }
+
+  void invalidRegistration(const Manifest& manifest, const Binding& binding) {
+    auto& id = manifest.tenantId;
+    auto& ns = binding.entry.id;
+    KJ_LOG(ERROR, "invalid namespace registration", id.c_str(), ns.c_str());
+    for (auto& [worker, detail] : manifest.workers) {
+      if (binding.kind == NamespaceRegistration::CLASS &&
+          !std::ranges::any_of(detail.namespaces, [&](auto& pair) { return pair.second.id == ns; })) continue;
+      for (auto& [label, version] : detail.versions) {
+        auto name = id + "/" + worker + "@" + label;
+        KJ_LOG(ERROR, "version withheld for invalid registration", name.c_str(), ns.c_str());
+      }
+    }
+    auto it = residents.find(id);
+    if (it != residents.end() && std::ranges::any_of(activeNamespaces(it->second.tenant->manifest),
+            [&](const Binding& b) { return b.entry.id == ns; })) withdraw(it->second);
   }
 
   void remove(const std::string& id) {
@@ -208,6 +230,7 @@ struct TenantCatalog::State {
         }
       }
     }
+    it->second.unavailable = false;
     it->second.tenant = std::move(tenant);
     it->second.checked = source.monotonicMs();
     return view(it->second);
@@ -258,6 +281,7 @@ struct TenantCatalog::State {
       if (name.kind == Name::ID) {
         if (!validTenantId(name.value)) co_return LookupError::NOT_FOUND;
         if (auto it = residents.find(name.value); it != residents.end()) {
+          if (it->second.unavailable) co_return LookupError::STORAGE_UNAVAILABLE;
           if (!claim || current(*claim)) co_return view(it->second);
           minimum = it->second.tenant->manifest.revision;
         }
@@ -348,6 +372,15 @@ struct TenantCatalog::State {
   void withdrawReleased(const Manifest& manifest) {
     auto it = residents.find(manifest.tenantId);
     if (it == residents.end() || manifest.revision < it->second.tenant->manifest.revision) return;
+    // A periodic read can learn of a removed or deleting binding even
+    // before the namespace deletion entry reaches this node (§9).
+    auto active = activeNamespaces(manifest);
+    for (auto& old : activeNamespaces(it->second.tenant->manifest)) {
+      if (std::ranges::none_of(active, [&](const Binding& b) { return b.entry.id == old.entry.id; })) {
+        withdraw(it->second);
+        return;
+      }
+    }
     for (auto& proof : it->second.tenant->verified) {
       if (current(proof) && !ownsHostname(proof, manifest)) {
         owners.erase(proof.hostname);
@@ -358,11 +391,23 @@ struct TenantCatalog::State {
 
   // The graph decodes the direct references of each verified object. Walk
   // only tenant-local keys, including every leaf and shared static asset.
-  bool complete(const LoadedTenant& next) const {
+  bool complete(const LoadedTenant& next) {
     auto& id = next.manifest.tenantId;
     using ObjectId = std::pair<CodeKey::Kind, std::string_view>;
+    // If an already selected definition or one of its descendants is
+    // missing, an earlier view referencing the same key is unsafe too.
+    auto unavailable = [&](const CodeKey& key) {
+      auto it = residents.find(id);
+      if (it != residents.end() && std::ranges::any_of(*it->second.tenant->content,
+              [&](auto& object) { return object.key == key; })) withdraw(it->second);
+    };
+    for (auto& [name, worker] : next.manifest.workers) {
+      if (!worker.active) continue;
+      auto it = worker.versions.find(worker.active->versionId);
+      if (it == worker.versions.end() || it->second.definitionHash != worker.active->definitionHash) return false;
+    }
     std::map<ObjectId, const CodeObject*> objects;
-    for (auto& object : next.content) {
+    for (auto& object : *next.content) {
       auto& key = object.key;
       if (!objects.emplace(ObjectId{key.kind, key.hash}, &object).second) return false;
     }
@@ -374,15 +419,23 @@ struct TenantCatalog::State {
     auto verify = [&](auto& self, const CodeKey& key) -> Check {
       if (key.tenantId != id) return Check::INVALID;
       auto it = objects.find({key.kind, key.hash});
-      if (it == objects.end()) return Check::MISSING;
+      if (it == objects.end()) {
+        unavailable(key);
+        return Check::MISSING;
+      }
       auto [entry, first] = checked.try_emplace(it->first, Check::INVALID);
       if (!first) return entry->second;
       auto& object = *it->second;
-      if (object.key.tenantId != id || sha256Hex(object.bytes) != key.hash) return Check::INVALID;
+      if (object.key.tenantId != id || sha256Hex(object.bytes) != key.hash) {
+        unavailable(key);
+        return Check::INVALID;
+      }
       // A bad local object invalidates this branch. Keep checking other
       // roots for known missing keys. Source I/O failures never reach here.
       std::vector<CodeKey> children;
       try {
+        if (key.kind == CodeKey::DEFINITION && !source.matchesDefinition(next.manifest, object))
+          return Check::INVALID;
         children = graph.references(object);
       } catch (const kj::Exception&) {
         return Check::INVALID;
@@ -464,9 +517,13 @@ struct TenantCatalog::State {
       load.namespaces.insert(entry.id);
       auto live = co_await source.registration(entry.id);
       if (!live || live->namespaceId != entry.id || live->tenantId != id || live->kind != kind ||
-          live->shards != entry.shards) co_return LookupError::STORAGE_UNAVAILABLE;
+          live->shards != entry.shards) {
+        invalidRegistration(next->manifest, {entry, kind});
+        co_return LookupError::STORAGE_UNAVAILABLE;
+      }
     }
-    next->content = co_await source.content(next->manifest);
+    auto objects = co_await source.content(next->manifest);
+    next->content = std::make_shared<const std::vector<CodeObject>>(std::move(objects));
     if (!complete(*next)) co_return LookupError::STORAGE_UNAVAILABLE;
     co_return Tenant(std::move(next));
   }
@@ -616,8 +673,10 @@ struct TenantCatalog::State {
     if (!claims.empty() || !deleted.empty()) {
       for (auto& [id, item] : residents) {
         if (!deleted.empty() && std::ranges::any_of(activeNamespaces(item.tenant->manifest),
-                [&](const Binding& binding) { return deleted.contains(binding.entry.id); }))
+                [&](const Binding& binding) { return deleted.contains(binding.entry.id); })) {
+          withdraw(item);
           targets.try_emplace(id, 0);
+        }
         for (auto& host : claims) {
           if (item.tenant->manifest.hostnames.contains(host)) targets.try_emplace(id, 0);
         }
@@ -702,7 +761,8 @@ kj::Promise<void> TenantCatalog::recheckDue() {
   auto now = state->source.monotonicMs();
   std::map<std::string, uint64_t> targets;
   for (auto& [id, item] : state->residents) {
-    if (now - item.checked >= state->limits.recheckMs && !state->pending.contains({Name::ID, id}))
+    if ((item.unavailable || now - item.checked >= state->limits.recheckMs) &&
+        !state->pending.contains({Name::ID, id}))
       targets.emplace(id, item.tenant->manifest.revision);
   }
   co_await state->reload(targets);
@@ -712,7 +772,7 @@ state::Cursor TenantCatalog::applied() const { return state->cursor; }
 
 void TenantCatalog::pin(const Tenant& tenant) {
   auto it = state->residents.find(tenant->manifest.tenantId);
-  KJ_REQUIRE(it != state->residents.end(), "cannot pin an evicted or deleted tenant");
+  KJ_REQUIRE(it != state->residents.end() && !it->second.unavailable, "tenant unavailable for pinning");
   auto& item = it->second;
   if (++item.pins == 1 && item.position != state->lru.end()) {
     state->lru.erase(item.position);
