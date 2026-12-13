@@ -18,10 +18,11 @@ not part of the fixed format.
 ## 2. What the store must do
 
 Unchanged from 0.6: create-if-absent that holds under concurrency, a read after a write returns that write,
-listings with modification times and the store's own time, and overwriting small objects where no winner needs
-deciding. Nothing in this document needs a conditional overwrite, a conditional delete, an append or versioning.
-On a store whose create-if-absent does not hold, a cluster has one writer of desired state, as today. What
-object data needs in addition is in durable-data-format.md.
+listings in byte order that can start after a given name, with modification times and the store's own time, and
+overwriting small objects where no winner needs deciding. Nothing in this document needs a conditional
+overwrite, a conditional delete, an append or versioning. On a store whose create-if-absent does not hold, a
+cluster has one writer of desired state, as today. What object data needs in addition is in
+durable-data-format.md.
 
 ## 3. Principles
 
@@ -120,7 +121,8 @@ manifest revision:
 
 1. Before: upload the code and the version definitions the revision refers to; create the registrations of new
    namespaces (created once). Confirm that every hash the revision refers to exists below this tenant's own
-   directory.
+   directory; an object that no earlier revision refers to and that is older than half the sweep's age by the
+   store's clock is uploaded again first, so that the sweep does not take it away under the commit.
 2. Commit: create revision "last plus one" only if absent. If another writer was first, read again, compute
    again, try again. The create of the next revision is the commit: a change takes effect as a whole or not at
    all. After a create that succeeded, the writer confirms that the revision before it is still the object it
@@ -139,7 +141,7 @@ What an interrupted change leaves behind is harmless:
 | Interrupted after | Left behind | Who removes it |
 | --- | --- | --- |
 | Code or definitions uploaded | Objects no revision refers to | The sweep, when old enough |
-| A namespace registered | A registration nobody refers to, with no data below it | The sweep, when old enough |
+| A namespace registered | A registration nobody refers to, with no data below it | The sweep, when old enough, by the flow of section 9 |
 | The revision committed, a claim not yet created | A listed hostname without its claim; it is not routed | The tenant's next write completes or removes it |
 | The revision committed, no change-list entry | Nodes do not know yet | The caller's retry; the nodes' periodic recheck |
 | A late create below the kept revisions | A revision no reader takes | The next pruning |
@@ -169,12 +171,16 @@ last:
    refuse: the hostname is taken.
 2. Commit a manifest revision that lists the hostname with a new random claim number.
 3. Create claim k + 1 with this tenant's id and that number, only if absent. Created: the hostname is this
-   tenant's. Another writer was first: commit a revision without the entry and answer that the hostname is taken.
+   tenant's. Exists already with this tenant's id and this number: someone completed the entry (rule 5), and the
+   hostname is this tenant's just the same. Another writer was first: commit a revision without the entry and
+   answer that the hostname is taken.
 4. To give a hostname up, commit a revision that no longer lists it. Nothing is deleted.
 5. A claim number that was removed from a manifest is never listed again; every add uses a new number. Within a
    tenant an entry is added or removed, never renumbered in place. An entry whose claim does not exist yet (a
    writer stopped between 2 and 3) is completed with the listed number when the hostname has no other owner, and
    removed otherwise.
+6. A manifest lists a hostname at most once, and adding a hostname the tenant already holds changes nothing. The
+   default hostname itself cannot be claimed.
 
 Why this is enough: a tenant becomes the owner at the create of step 3, the step the store decides, and its
 manifest lists the pair before that. Another writer may create the next claim only after it read this claim and
@@ -186,10 +192,13 @@ changes.
 
 - Creating a tenant starts with creating `tenant-ids/<id>` only if absent. If it exists: with a deleted mark the
   id was used and the request is refused; without one the tenant exists, and a caller that gave the id itself
-  gets "already exists", so a lost answer can be sent again.
-- Deleting a tenant: a revision marks it as being deleted and it stops serving; each of its namespaces is
-  deleted (section 9); its credentials are removed; `tenant-ids/<id>.deleted` is created; its directory is
-  removed. The registration and the mark stay. Each step can be repeated after an interruption.
+  gets "already exists", so a lost answer can be sent again. A registration with neither a mark nor a manifest
+  is a create that stopped half-way: the next create with that id goes on and writes revision 1, and whoever
+  creates revision 1 is the creator.
+- Deleting a tenant: a revision marks it as being deleted and it stops serving (a tenant without a manifest has
+  nothing to mark); each of its namespaces is deleted (section 9); its credentials are removed;
+  `tenant-ids/<id>.deleted` is created; its directory is removed. The registration and the mark stay. Each step
+  can be repeated after an interruption.
 
 ## 7. How nodes learn of changes
 
@@ -200,11 +209,16 @@ namespaces that were deleted and the hostnames that gained a claim. Each writer 
 that starts takes a new `<writer>` value.
 
 - A node follows every writer's sequence by name and finds new writers by listing `cluster/changes/` from time
-  to time. For a tenant it has loaded it reads the new revision; others it ignores.
+  to time. For a tenant it has loaded it reads the new revision; others it ignores. A writer found by that
+  listing is read from its first kept entry, and the listing also shows a node when entries it waited for are
+  gone.
 - A node that fell behind entries already removed rechecks every tenant it has loaded and continues from the
   newest entries. A node that starts does not read history.
-- Before it loads a tenant for the first time a node notes how far it has read, so that a change made during
-  the load is not missed.
+- A tenant that is being loaded for the first time counts as loaded: an entry that names it during the load
+  makes the node read its latest revision again when the load ends, so a change made during the load is not
+  missed.
+- An entry that names a hostname makes a node forget what it had checked or cached for that hostname, whether
+  that was an owner or none.
 - Every loaded tenant is rechecked periodically, so a lost entry delays a change and never keeps it away.
 - A node reports how far it has read; "the deployment is active on every node" is read from that.
 
@@ -215,9 +229,11 @@ part of the fixed format.
 
 A node holds the tenants it serves, not all tenants.
 
-- Finding the tenant of a request: on the default hostname the first path segment is the tenant id; on any other
-  hostname the claim decides (section 5). Then the node reads that tenant's manifest, definitions and code. The
-  result is cached; so is "not found", with an expiry. The cache is bounded.
+- Finding the tenant of a request: the request's hostname is first put into the form of section 4 (lowercase,
+  without a port or a trailing dot), and one that does not fit has no owner. On the default hostname the first
+  path segment is the tenant id; on any other hostname the claim decides (section 5). Then the node reads that
+  tenant's manifest, definitions and code. The result is cached; so is "not found", with an expiry. The cache is
+  bounded.
 - A tenant whose objects the node owns is not evicted.
 - Reads caused by names that do not exist are bounded per node: beyond the bound the node answers without
   reading the store.
@@ -252,20 +268,24 @@ ids. The hash of a version definition covers "tenant id / Worker name".
 
 A namespace is the home of one Durable Object class or one database. `namespaces/<namespace id>` is created
 before the manifest revision that first refers to it and never changes: namespace id, tenant id, kind (class or
-database), number of shards, creation time. Names are in the manifest, because they can change.
+database), number of shards, creation time. Names are in the manifest, because they can change. A manifest names
+only namespaces whose registration carries its own tenant's id: the control plane checks that when it commits,
+and a node when it confirms the registration (step 3 below). The source of a restore is a database of the same
+tenant.
 
 Deleting a class, a database or a tenant uses one flow:
 
 1. A manifest revision marks it as being deleted. From this revision on it takes no request.
 2. `namespaces/<namespace id>.deleted` is created, and a change-list entry names it.
 3. Nodes that see it stop serving and let their shards go. Before a node creates a term for a shard it confirms
-   that the namespace is registered and has no deleted mark, and it confirms again after the create; so once the
-   mark exists there is no new owner.
+   that the namespace is registered and has no deleted mark, and it confirms again after the create and does not
+   open the term when the mark is there; so once the mark exists no new term is opened.
 4. The control plane removes everything below `do/<namespace id>/` and abandons unfinished multipart uploads
    there.
 5. A manifest revision removes the entry. The name can be used again and the quota is returned.
-6. The registration and the mark are kept for a time; before they are removed, late objects are removed once
-   more.
+6. The registration and the mark are kept for a time, longer than a node can go on without seeing the mark (its
+   recheck period, a partner's wait before it uploads, and its lease); before they are removed, late objects are
+   removed once more.
 
 Restoring a database to a point in time writes into a new namespace. The control plane draws the id, creates the
 registration and commits a manifest revision that holds the target's entry marked as restoring; only then is
@@ -280,7 +300,7 @@ times, so offering it later changes no object.
 
 - One key is one object `credentials/<tenant id>/<key id>`: scope, the hash of the secret part, a description,
   creation and expiry times. The secret itself is not stored. A token carries the tenant id and the key id, so
-  one read verifies it.
+  verifying it reads the key's object and looks for its revoked mark, and lists nothing.
 - Revoking creates `<key id>.revoked`; the key's object is not changed.
 - Only the control plane reads and writes below `credentials/`; a node's identity has no access to it. The
   administrator's credentials stay in configuration.
@@ -297,28 +317,31 @@ times, so offering it later changes no object.
 - A node records the cluster id in its data directory when it first joins and compares it at every start; it
   also writes it into its membership record, and peers compare it when they connect. A mismatch stops the node.
   This guards against a wrong bucket and against local database files of another cluster.
-- Every program checks the marker at start and periodically while it runs, and stops when the marker is
-  absent, changed, of a format it does not know, or when one of the markers of 0.6 (`cluster/format/1`,
-  `cluster/format/do-root-1`) appears.
+- Every program checks the marker at start and periodically while it runs, and stops when the marker is absent,
+  changed, of a format it does not know, or when one of the markers of 0.6 (`cluster/format/1`,
+  `cluster/format/do-root-1`) appears. In the same rounds it reads the registered features and stops on a
+  must-understand feature it does not know.
 - A feature is one object `cluster/features/<feature>`, created once, of one of two kinds: may-ignore or
   must-understand. A member states in its membership record which features it knows; a feature is registered
   only when every member knows it. The control plane and the internal tool are members in this sense. A new
-  field appears only after its feature is registered.
+  field is written only after its feature has been registered for longer than one such round, so that every
+  running member has read it.
 - Reserved for later features, both must-understand: a namespace's registration naming another bucket for its
   data, and a jurisdiction.
 
 ## 12. What nodes write about themselves
 
-Membership records, heartbeats, drain marks, suspicion records, status summaries and usage are written by
-nodes and kept for a limited time. They are not part of the fixed format; when their form changes, readers
-accept both forms for the retention time (at most 31 days, for usage). Three rules hold:
+Membership records, heartbeats, drain and restart marks, suspicion records, status summaries, alarm locators and
+usage are written by nodes and kept for a limited time. They are not part of the fixed format; when their form
+changes, readers accept both forms for the retention time (at most 31 days, for usage). Three rules hold:
 
 1. Each object is bounded and does not grow without limit with the number of tenants.
 2. A node that leaves for good, or that an operator declares lost, gets `cluster/retired-nodes/<node id>`,
-   created once: the node id, the time, the reason and who asked. A retired id cannot register again, and a
-   member with a retired id is ignored. Only after that record exists are the node's membership record and its
-   `nodes/<node id>/durable-usage` removed; this order makes a late delete harmless. Hourly usage objects stay
-   for their retention time.
+   created once: the node id, the time, the reason and who asked. A retired id cannot register again, a member
+   with a retired id is ignored, and a node that finds its own id retired stops for good. Only after that record
+   exists are the node's membership record and its `nodes/<node id>/durable-usage` removed; this order makes a
+   late delete harmless. Hourly usage objects stay for their retention time. A node that leaves for good has
+   uploaded what it holds for other owners before its record is created (durable-data-format.md, section 6.4).
 3. A tenant id, a namespace id and a node id in these objects are the identifiers of sections 8 and 9.
 
 ## 13. What is policy
