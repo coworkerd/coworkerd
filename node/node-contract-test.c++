@@ -2398,6 +2398,27 @@ void invocationLeaseLifecycle() {
   leases.cancelUpgrade("upgrade", withdrawn);
   KJ_REQUIRE(!leases.find("upgrade") && !caller->isClosed());
 
+  // A committed handoff can leave the HTTP caller open for the lifetime
+  // of the object's socket. The ordinary Worker's pins must not follow it.
+  auto ordinary = make(caller);
+  ordinary.webSocketUpgrade = true;
+  ordinary.pins = std::make_shared<const VersionPins>();
+  std::weak_ptr<const VersionPins> ordinaryPins = ordinary.pins;
+  const auto handedOff = leases.add("handoff", std::move(ordinary));
+  leases.holdBudget("handoff", handedOff);
+  KJ_REQUIRE(!leases.releaseBudget("handoff", handedOff, 110) && !ordinaryPins.expired());
+  leases.cancelUpgrade("handoff", handedOff);
+  KJ_REQUIRE(ordinaryPins.expired() && !caller->isClosed());
+
+  auto timed = make();
+  timed.webSocketUpgrade = true;
+  const auto timedUpgrade = leases.add("timed", std::move(timed));
+  leases.holdBudget("timed", timedUpgrade);
+  KJ_REQUIRE(!leases.releaseBudget("timed", timedUpgrade, 99));
+  leases.cancelUpgrade("timed", timedUpgrade);
+  KJ_REQUIRE(leases.find("timed") && !leases.find("timed")->webSocketUpgrade);
+  KJ_REQUIRE(leases.expire(100) == 1 && !leases.find("timed"));
+
   const auto heldFirst = upgrade();
   auto draining = std::make_shared<RequestLease>(timer);
   leases.holdSocket("upgrade", heldFirst, 130, draining);
@@ -2407,6 +2428,13 @@ void invocationLeaseLifecycle() {
   KJ_REQUIRE(!leases.releaseBudget("upgrade", heldFirst, 121) && !leases.find("upgrade") && draining->isClosed(),
       "a socket drain must not reopen the wait for a 101");
 
+  const auto abandoned = upgrade();
+  KJ_REQUIRE(!leases.releaseBudget("upgrade", abandoned, 110));
+  caller->close();
+  leases.cancelUpgrade("upgrade", abandoned);
+  KJ_REQUIRE(!leases.find("upgrade"));
+
+  caller = std::make_shared<RequestLease>(timer);
   const auto expiredUpgrade = upgrade();
   const auto closing = leases.add("closing", make(caller));
   leases.holdBudget("closing", closing);

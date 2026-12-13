@@ -6141,6 +6141,7 @@ public:
       uint status, kj::StringPtr statusText, const kj::HttpHeaders& headers,
       kj::Maybe<uint64_t> expectedBodySize = kj::none) override {
     pathMark(slot->timing, "workerd-headers");
+    slot->pendingUpgrade = nullptr;
     slot->decide(true);
     auto body = inner.send(status, statusText, headers, expectedBodySize);
     started = true;
@@ -6260,6 +6261,7 @@ private:
       relay->watchPeerHandoffOffer(std::exchange(slot->peerSocketHandoff, std::nullopt));
     }
     if (!nodeTransport) server.holdLease(invocation, leaseGeneration);
+    slot->pendingUpgrade = nullptr;
     // Between two messages the connection is not executing: the node's admission count and the process's calls in flight
     // leave it; its request context stays open in workerd until the connection ends.
     slot->finish();
@@ -6362,6 +6364,8 @@ private:
     noteHandoff(localIngressAt ? "local-committed" : "forwarded-committed");
   }
   void noteHandoff(std::string_view disposition) {
+    // Both local and forwarded sockets can outlive the ordinary invocation.
+    slot->pendingUpgrade = nullptr;
     // Once its response bridge is retired, normal request-lease drain rules
     // apply to legitimate background work in the former ordinary invocation.
     slot->process->setWebSocketUpgraded(false);

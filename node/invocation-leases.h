@@ -118,6 +118,8 @@ public:
   // Returns whether this completion removed an expired lease. A Worker
   // proxying a 101 can finish before its forwarding loop registers the socket.
   // The token and the upgrade decision arrive on independent channels.
+  // A queued child arriving in between still spends the live parent's
+  // remaining budget, just as it would immediately before the return.
   bool releaseBudget(const std::string& id, InvocationLeaseGeneration generation, double now) {
     auto lease = current(id, generation);
     if (lease == leases.end() || !lease->second.budgetHeld) return false;
