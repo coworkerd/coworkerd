@@ -62,7 +62,7 @@ std::string_view bytes(Append part) {
 
 struct Partial {
   Metadata meta;
-  uint64_t total;
+  uint64_t total, lastPiece;
   std::string frames;
 };
 
@@ -129,6 +129,8 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
   uint64_t interval, limit;
   const ltx::Codec& codec;
   PartnerLimits limits;
+  uint64_t reservedBytes = 0;
+  uint32_t partialCount = 0;
   std::map<StreamId, Stream> streams;
   std::set<Fence> closing;
   std::map<Fence, kj::ForkedPromise<void>> finishing;
@@ -185,6 +187,31 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
     return load(std::move(key), recovery ? &*recovery : nullptr);
   }
 
+  void discard(Stream& stream, uint64_t n) {
+    auto it = stream.parts.find(n);
+    if (it == stream.parts.end()) return;
+    reservedBytes -= it->second.total;
+    --partialCount;
+    stream.parts.erase(it);
+  }
+
+  void discardThrough(Stream& stream, uint64_t n) {
+    while (!stream.parts.empty() && stream.parts.begin()->first <= n)
+      discard(stream, stream.parts.begin()->first);
+  }
+
+  void expire(uint64_t now) {
+    if (!partialCount) return;
+    for (auto it = streams.begin(); it != streams.end();) {
+      auto& [id, stream] = *it++;
+      for (auto p = stream.parts.begin(); p != stream.parts.end();) {
+        auto& [n, part] = *p++;
+        if (now >= part.lastPiece && now - part.lastPiece >= limits.assemblyIdleMs) discard(stream, n);
+      }
+      release(id, stream);
+    }
+  }
+
   void release(const StreamId& id, Stream& stream) {
     if (!stream.parts.empty() || !stream.writing.empty() || stream.uploading || stream.trimming || stream.users)
       return;
@@ -232,6 +259,13 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
     auto& [id, stream] = lookup(std::move(key));
     ++stream.users;
     KJ_DEFER(--stream.users; release(id, stream));
+    discardThrough(stream, stream.through);
+    // A multi-piece retry cannot change a durable position. Retain no
+    // payload and return that position only on the final piece.
+    if (n <= stream.through && chunk.size() != total) {
+      if (offset + chunk.size() == total) return stream.reply(id, n);
+      return PartnerReply{PartnerReply::PENDING, {}};
+    }
     auto meta = metadata(part);
     // An outstanding write is not a durable position. A later piece of
     // an admitted transaction must still match the original proof bit.
@@ -239,9 +273,13 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
       return PartnerReply{PartnerReply::OUT_OF_ORDER, {}, id.position(stream.through)};
     std::string assembled;
     if (offset == 0) {
-      stream.parts.erase(n);
+      discard(stream, n);
       if (chunk.size() != total) {
-        stream.parts.emplace(n, Partial{meta, total, std::string(chunk)});
+        if (partialCount >= limits.assemblyCount || total > limits.assemblyBytes - reservedBytes)
+          return PartnerReply{PartnerReply::FULL, {}};
+        stream.parts.emplace(n, Partial{meta, total, now, std::string(chunk)});
+        reservedBytes += total;
+        ++partialCount;
         return PartnerReply{PartnerReply::PENDING, {}};
       }
     } else {
@@ -249,9 +287,10 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
       if (it == stream.parts.end() || it->second.meta != meta ||
           it->second.total != total || it->second.frames.size() != offset) return invalid;
       it->second.frames.append(chunk);
+      it->second.lastPiece = now;
       if (it->second.frames.size() < total) return PartnerReply{PartnerReply::PENDING, {}};
       assembled = std::move(it->second.frames);
-      stream.parts.erase(it);
+      discard(stream, n);
       chunk = assembled;
     }
 
@@ -307,6 +346,7 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
       co_return PartnerReply{PartnerReply::FULL, {}};
     }
     stream.through = std::max(stream.through, n);
+    discardThrough(stream, stream.through);
     if (n <= stream.bucket) {
       co_await cover(id, stream, stream.bucket, false, true);
     } else if (prefixInBucket && n - 1 > stream.bucket) {
@@ -335,6 +375,7 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
     if (owner) stream.notified = n;
     stream.bucket = std::max(stream.bucket, n);
     stream.through = std::max(stream.through, stream.bucket);
+    discardThrough(stream, stream.through);
   }
 
   kj::Promise<void> uploaded(PartnerPosition pos, uint64_t now) {
@@ -515,7 +556,7 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
     for (auto it = streams.begin(); it != streams.end();) {
       auto& [id, stream] = *it++;
       if (scope && fence(id.scope(), id.term) != *scope) continue;
-      stream.parts.clear();
+      discardThrough(stream, UINT64_MAX);
       for (auto& [n, write] : stream.writing) writes.add(write.reply.addBranch());
       release(id, stream);
     }
@@ -566,6 +607,7 @@ kj::Promise<void> PartnerLog::uploaded(PartnerPosition pos, uint64_t nowMs) {
 }
 
 kj::Promise<void> PartnerLog::tick(uint64_t nowMs) {
+  state->expire(nowMs);
   if (state->stopping) return state->leavePermanently();
   return state->canceler.wrap(state->drain({}, nowMs, state->io.diskFull()));
 }

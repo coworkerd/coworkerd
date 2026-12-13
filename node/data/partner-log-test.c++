@@ -45,6 +45,7 @@ struct Record {
   uint64_t pre = number == 1 ? 0 : checksumBit | (number - 1);
   uint64_t post = checksumBit | number;
   bool proven = number == 1;
+  uint32_t wirePageSize = pageSize;
 
   kj::Promise<PartnerReply> send(PartnerLog& log, uint64_t now = 0,
       uint64_t offset = 0, uint64_t length = UINT64_MAX, uint64_t total = 0,
@@ -64,7 +65,7 @@ struct Record {
     part.setUnixMs(time);
     part.setPreChecksum(pre);
     part.setPostChecksum(post);
-    part.setPageSize(pageSize);
+    part.setPageSize(wirePageSize);
     part.setPrefixInBucket(proven);
     part.setOffset(wireOffset.value_or(offset));
     part.setTotalBytes(total ? total : frames.size());
@@ -142,6 +143,8 @@ struct Fake final: PartnerIO, TestCodec {
   bool failHint = false, omitReplay = false;
   std::vector<AlarmHint> hints;
   bool loseFlushReply = false;
+  bool unknownExistence = false, loseCreateReply = false;
+  std::optional<std::pair<FileKey, std::string>> delayedCreate;
   bool failFlush = false, failCreate = false, failEvidence = false, failFence = false;
   bool full = false, lookupFails = false, expireDuringReplay = false;
   mutable bool live = true;
@@ -309,7 +312,9 @@ struct Fake final: PartnerIO, TestCodec {
     }));
     attempts.push_back(key);
     co_await create.pass();
-    KJ_REQUIRE(!failCreate && failingDatabase != key.database.number, "create timed out");
+    if (loseCreateReply) delayedCreate.emplace(key, bytes);
+    KJ_REQUIRE(!failCreate && !loseCreateReply && failingDatabase != key.database.number, "create timed out");
+    KJ_REQUIRE(!unknownExistence, "unresolved existence");
     if (std::none_of(bucket.begin(), bucket.end(), [&](auto& entry) { return key == entry.first; }))
       bucket.emplace_back(key, std::move(bytes));
   }
@@ -709,6 +714,74 @@ void compressedBatch(kj::WaitScope& wait) {
   KJ_REQUIRE(file.start == 1 && file.end == 2);
 }
 
+void boundedTransfers(kj::WaitScope& wait) {
+  Fake io;
+  PartnerLimits limits;
+  limits.assemblyBytes = 2 * Record{1}.frames.size();
+  limits.assemblyCount = 3;
+  limits.assemblyIdleMs = 40;
+  PartnerLog log("peer", io, 30000, io.limit, io, limits);
+  Record first{1}, second{1, facet}, third{1, {db.object, 33}};
+  refused(first.send(log, 1, 0, 20).wait(wait), PartnerReply::PENDING);
+  refused(second.send(log, 2, 0, 10).wait(wait), PartnerReply::PENDING);
+  refused(third.send(log, 3, 0, 1).wait(wait), PartnerReply::FULL);
+  log.uploaded({db, shard.number, old, 1}, 4).wait(wait);
+  refused(first.send(log, 5, 0, 20).wait(wait), PartnerReply::PENDING);
+  refused(third.send(log, 6, 0, 10).wait(wait), PartnerReply::PENDING);
+  log.tick(41).wait(wait);
+  refused(second.send(log, 41, 10, 5).wait(wait), PartnerReply::PENDING);
+  log.tick(46).wait(wait);
+  refused(third.send(log, 46, 10).wait(wait), PartnerReply::INVALID);
+  confirmed(second.send(log, 46, 15).wait(wait), 1, facet);
+  confirmed(first.send(log, 46, 20).wait(wait), 1);
+  KJ_REQUIRE(io.appends == 1);
+  for (uint32_t i = 1; i <= 1000; ++i) {
+    Record r{1, {db.object, i + 50}};
+    refused(r.send(log, 50, 0, 30).wait(wait), PartnerReply::PENDING);
+    log.uploaded({r.database, shard.number, old, 1}, 51).wait(wait);
+  }
+  KJ_REQUIRE(io.appends == 1 && io.durable.size() == 1);
+
+  Fake byCount;
+  limits.assemblyCount = 1;
+  PartnerLog one("peer", byCount, 30000, byCount.limit, byCount, limits);
+  refused(first.send(one, 0, 0, 1).wait(wait), PartnerReply::PENDING);
+  refused(second.send(one, 0, 0, 1).wait(wait), PartnerReply::FULL);
+  one.tick(40).wait(wait);
+  refused(second.send(one, 40, 0, 1).wait(wait), PartnerReply::PENDING);
+}
+
+void ambiguousCreate(kj::WaitScope& wait) {
+  Fake io;
+  PartnerLog log("peer", io, 30000, io.limit, io);
+  confirmed(Record{1}.send(log).wait(wait), 1);
+  io.loseCreateReply = true;
+  fails(log.tick(90000), wait, "create timed out");
+  KJ_REQUIRE(io.delayedCreate.has_value() && io.bucket.empty() && io.durable.size() == 1);
+  io.loseCreateReply = false;
+  io.bucket.push_back(std::move(*io.delayedCreate));
+  io.unknownExistence = true;
+  fails(log.tick(90001), wait, "unresolved existence");
+  KJ_REQUIRE(io.durable.size() == 1 && io.bucket.size() == 1);
+  io.unknownExistence = false;
+  log.tick(90002).wait(wait);
+  KJ_REQUIRE(io.durable.empty() && io.bucket.size() == 1 && io.attempts.size() == 3);
+  for (auto& key : io.attempts) KJ_REQUIRE(key == io.bucket.front().first);
+}
+
+void noticeDuringHint(kj::WaitScope& wait) {
+  Fake io;
+  PartnerLog log("peer", io, 30000, io.limit, io);
+  confirmed(Record{1}.send(log).wait(wait), 1);
+  io.hint.hold = true;
+  auto tick = log.tick(90000);
+  KJ_REQUIRE(!tick.poll(wait) && io.attempts.empty());
+  log.uploaded({db, shard.number, old, 1}, 90001).wait(wait);
+  io.hint.release();
+  tick.wait(wait);
+  KJ_REQUIRE(io.attempts.empty() && io.durable.empty());
+}
+
 void failures(kj::WaitScope& wait) {
   Fake io;
   {
@@ -923,6 +996,14 @@ void firstLogChecks(kj::WaitScope& wait) {
   Fake io;
   PartnerLog log("peer", io, 30000, io.limit, io);
   Record first{1};
+  for (uint32_t size : {0u, 256u, 768u, 131072u}) {
+    first.wirePageSize = size;
+    refused(first.send(log).wait(wait), PartnerReply::INVALID);
+  }
+  first.wirePageSize = pageSize;
+  first.frames = frame(0x40000000u / pageSize + 1, 1, 'x');
+  refused(first.send(log).wait(wait), PartnerReply::INVALID);
+  first.frames = frame(1, 1, 'a');
   first.pre = checksumBit;
   refused(first.send(log).wait(wait), PartnerReply::INVALID);
   first.pre = 0;
@@ -1168,7 +1249,9 @@ void recordLimits(kj::WaitScope& wait) {
   Fake io;
   Record first{1};
   io.recordLimit = first.frames.size() + io.overhead - 1;
-  PartnerLog log("peer", io, 30000, io.limit, io);
+  PartnerLimits limits;
+  limits.assemblyBytes = UINT64_MAX;
+  PartnerLog log("peer", io, 30000, io.limit, io, limits);
   refused(first.send(log).wait(wait), PartnerReply::INVALID);
   refused(first.send(log, 0, 0, 10).wait(wait), PartnerReply::INVALID);
   KJ_REQUIRE(io.appends == 0 && io.lookups == 0);
@@ -1520,6 +1603,9 @@ int main() {
   checksumAcrossSplits(wait);
   indexedDrains(wait);
   compressedBatch(wait);
+  boundedTransfers(wait);
+  ambiguousCreate(wait);
+  noticeDuringHint(wait);
   failures(wait);
   noticesAndSilence(wait);
   limitsAndPressure(wait);

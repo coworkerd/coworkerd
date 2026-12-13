@@ -5,10 +5,10 @@
 #include <kj/async.h>
 
 #include <cstdint>
-#include <utility>
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 // docs/durable-data-format.md §§4.1, 5, 6.3–6.5, 8, 11. Store raw
@@ -37,7 +37,10 @@ struct PartnerLimits {
   // Independent of the format and of the store request size. Interrupted
   // imports share the first two limits. Busy databases share a WAL batch
   // up to stagingBytes per upload, with a larger single commit staged alone.
+  // Charge each incomplete transfer's entire declared size before
+  // copying its first piece. Release on coverage, close or idle timeout.
   uint64_t assemblyBytes = 128u << 20;
+  uint64_t assemblyIdleMs = 90000;
   uint32_t assemblyCount = 1024;
   uint64_t stagingBytes = 8u << 20;
 };
@@ -151,6 +154,7 @@ public:
   kj::Promise<PartnerReply> append(rpc::Append::Reader part, uint64_t nowMs);
   // Includes a verified initial bucket prefix for a stream starting mid-history.
   kj::Promise<void> uploaded(PartnerPosition, uint64_t nowMs);
+  // Reclaim abandoned partial transfers after assemblyIdleMs.
   // Three intervals without notice (90 s by default) trigger an upload.
   // Another append cannot postpone it. Retry failures without losing data.
   kj::Promise<void> tick(uint64_t nowMs);
