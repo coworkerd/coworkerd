@@ -104,7 +104,10 @@ needs a fan-out level.
    revisions are pruned, and a number below the kept ones can be created again by a writer that was late
    (section 6.1). Only a revision that is still the latest after it was read is certain to be the one committed
    under its number.
-2. A tenant with a deleted mark has no state, whatever its directory still holds.
+2. A tenant with a deleted mark has no state, whatever its directory still holds. A reader looks for the mark
+   after the listing that ended its read of rule 1 as well: the mark is created before the tenant's directory is
+   removed (section 6.3), so a listing that found nothing because the directory was going is followed by a look
+   that finds the mark.
 3. A hostname belongs to a tenant when both hold: the claim with the largest sequence names that tenant and a
    claim number, and that tenant's current manifest lists the hostname with the same claim number. Otherwise the
    hostname has no owner. A node decides ownership from the claim, never from a manifest's listing alone. A
@@ -145,8 +148,9 @@ manifest revision:
    the change is confirmed. With two or more, the writer was late and its number lies below the revisions that
    are kept, or so much happened since that its revision is history already. It cannot tell which, so it does
    not go on to step 3 and answers with a conflict; the caller reads again. It does not delete what it created:
-   no reader takes it, because a reader takes only a revision that nothing follows after it was read (section
-   5); the next pruning removes it; and a writer that deleted here could remove a revision others have built on.
+   no reader takes it from then on, because a reader takes only a revision that nothing follows after it was
+   read (section 5); the next pruning removes it; and a writer that deleted here could remove a revision others
+   have built on.
 3. After: look again for every object and registration that the revision the change was computed from does not
    refer to. An object that is missing is uploaded again. A registration that carries a deleted mark by now is
    given up: the next revision removes its entry, and the request is answered as failed. Then create the claims
@@ -177,17 +181,19 @@ computed from the latest revision of its time; a late create can succeed only be
 two or more names after its own.
 
 The sweep is where this section rests on time. It removes an object below a tenant's directory when the latest
-revision does not refer to it and it is older than the sweep's age by the store's clock; it looks at both again
-immediately before each delete and sends each delete once. A registration that no revision refers to, with
-nothing below it and that old, gets its deleted mark the same way. Two things protect a change. Its commit
-follows the look of step 1 within half that age, so nothing it newly refers to grows old enough before the
-commit; and the second look of step 3 finds a delete that arrived in between. What remains: the sweep's delete
-follows its own last look by as long as the store and the network take, so it can arrive after the writer's
-second look whenever that last look was made before the writer uploaded the object again, or while a writer
-stood still for longer than half the age; and a writer can stop before its second look. Then a version names an
-object that is gone, or a namespace that was just added carries a deleted mark. Nodes report such a version by
-name and do not run it, and open no term below such a namespace; the sweep reports both in its next round;
-deploying again, or adding the class or database again, repairs it.
+revision does not refer to it and it is older than the sweep's age by the store's clock; immediately before each
+delete it looks at both again, the age first and the latest revision last, and it sends the delete only when
+little time has passed on its own clock since the first of those looks (otherwise it starts that object again);
+it sends each delete once. A registration that no revision refers to, with nothing below it and that old, gets
+its deleted mark the same way. Two things protect a change. Its commit follows the look of step 1 within half
+that age, so nothing it newly refers to grows old enough before the commit; and the second look of step 3 finds
+a delete that arrived in between. What remains: the sweep's delete follows its two looks by as long as the store
+and the network take, so it can arrive after the writer's second look when the writer uploaded the object again
+after the sweep's look at its age and committed after the sweep's look at the revision, or while a writer stood
+still for longer than half the age; and a writer can stop before its second look. Then a version names an object
+that is gone, or a namespace that was just added carries a deleted mark. Nodes report such a version by name and
+do not run it, and open no term below such a namespace; the sweep reports both in its next round; deploying
+again, or adding the class or database again, repairs it.
 
 A program that rewrites whole objects (the control plane, the internal tool) refuses to write when the bucket
 has a registered feature it does not know, because it would drop that feature's fields. In objects that are
