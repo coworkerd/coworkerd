@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <map>
 #include <stdexcept>
 
 namespace coworkerd::state {
@@ -68,6 +69,7 @@ std::string text(Json::Reader object, const char* name) {
 // The JSON decoder accepts literal control characters inside strings and
 // numbers ending in a decimal point. Exclude both, including in ignored fields.
 bool validTokens(std::string_view bytes) {
+  if (bytes.find('\0') != bytes.npos) return false;
   bool quoted = false;
   for (size_t i = 0; i < bytes.size(); ++i) {
     auto c = bytes[i];
@@ -116,7 +118,7 @@ kj::Promise<bool> legacy(MarkerStore& store) {
   co_return co_await store.exists(Marker::LEGACY_ROOT);
 }
 
-// Retain only the requested registration, never the whole listing. A failed
+// Retain only requested registrations, never the whole listing. A failed
 // transport read rejects the promise, distinct from a confirmed absence.
 struct Lookup {
   std::string name;
@@ -124,7 +126,7 @@ struct Lookup {
 };
 kj::Promise<Error> readRound(MarkerStore& store, uint64_t supportedFormat,
     std::optional<Bucket> previous, Access access, const MemberFeatures& local,
-    Lookup* lookup = nullptr) {
+    Lookup* lookup = nullptr, std::map<std::string, Feature>* unmatched = nullptr) {
   auto bucket = co_await store.read();
   if (co_await legacy(store)) co_return BucketError::LEGACY_MARKER;
   if (!bucket) co_return BucketError::MISSING;
@@ -139,8 +141,16 @@ kj::Promise<Error> readRound(MarkerStore& store, uint64_t supportedFormat,
     if (feature.format != supportedFormat) error = BucketError::FORMAT;
     else error = checkFeatures(registryAccess, {&feature, 1}, local);
     if (lookup && feature.name == lookup->name) lookup->found = feature;
+    if (unmatched && !error) {
+      auto it = unmatched->find(feature.name);
+      if (it != unmatched->end()) {
+        error = checkFeatures(Access::HASHED_OBJECT, {&it->second, 1}, local, {&feature, 1});
+        unmatched->erase(it);
+      }
+    }
   });
   if (error) co_return error;
+  if (unmatched && !unmatched->empty()) co_return BucketError::FEATURE_NOT_READY;
   // The reader must not pin A after listing B. The adapter also binds
   // dispatch to the expected bucket, including while a PUT is outstanding.
   auto current = co_await store.read();
@@ -198,13 +208,17 @@ std::optional<Feature> decodeFeature(std::string_view bytes) {
   });
 }
 
-Error checkFeatures(Access access, std::span<const Feature> registered, const MemberFeatures& local) {
-  for (auto& feature: registered) {
+Error checkFeatures(Access access, std::span<const Feature> features, const MemberFeatures& local,
+    std::span<const Feature> registrations) {
+  for (auto& feature: features) {
     if (!validFeature(feature)) return BucketError::FORMAT;
     if (access == Access::READ && feature.kind == Feature::MAY_IGNORE) continue;
     if (!local.known.contains(feature.name)) return BucketError::UNKNOWN_FEATURE;
     if (access == Access::HASHED_OBJECT && feature.kind != Feature::MUST_UNDERSTAND) {
       return BucketError::OPTIONAL_HASH_FIELD;
+    }
+    if (access == Access::HASHED_OBJECT && std::ranges::find(registrations, feature) == registrations.end()) {
+      return BucketError::FEATURE_NOT_READY;
     }
   }
   return std::nullopt;
@@ -247,7 +261,8 @@ kj::Promise<bool> prepareRegistration(NodeDirectory& directory, NodeRegistration
 kj::Promise<bool> registrationActive(NodeDirectory& directory, NodeRegistration registration) {
   if (directory.boundNodeId() != registration.nodeId || !directory.recorded(registration)) co_return false;
   if ((co_await directory.newest(registration.nodeId)) != registration) co_return false;
-  co_return !(co_await directory.retired(registration.nodeId));
+  if (co_await directory.retired(registration.nodeId)) co_return false;
+  co_return directory.activateIfCurrent(registration);
 }
 
 kj::Promise<Error> initialize(MarkerStore& store, Bucket proposal) {
@@ -274,11 +289,31 @@ kj::Promise<Error> checkBucket(MarkerStore& store, uint64_t supportedFormat,
   co_return co_await readRound(store, supportedFormat, kj::mv(previous), access, local);
 }
 
-kj::Promise<Error> registerFeature(MarkerStore& store, Feature feature, std::vector<MemberFeatures> members) {
-  if (!canRegister(feature, members)) co_return BucketError::MEMBER_NOT_READY;
-  // The internal tool is the writer. It checks existing registrations once.
-  // All members must support the proposal. No node need have joined yet.
-  auto& tool = *std::ranges::find(members, MemberFeatures::TOOL, &MemberFeatures::role);
+kj::Promise<Error> checkHashedObject(MarkerStore& store, Bucket expected,
+    MemberFeatures local, std::vector<Feature> extensions) {
+  std::map<std::string, Feature> unmatched;
+  for (auto& extension: extensions) {
+    auto [it, inserted] = unmatched.emplace(extension.name, extension);
+    if (!inserted && it->second != extension) co_return BucketError::FORMAT;
+  }
+  co_return co_await readRound(store, expected.format, expected, Access::READ, local, nullptr, &unmatched);
+}
+
+kj::Promise<Error> admitMember(MarkerStore& store, MemberAdmission& admission,
+    Bucket expected, MemberFeatures local) {
+  if (!sameCluster(expected, local) || local.memberId.empty()) co_return BucketError::WRONG_CLUSTER;
+  if (!admission.heldFor(store, expected, local)) co_return BucketError::MEMBER_NOT_READY;
+  auto access = local.role == MemberFeatures::NODE ? Access::READ : Access::REWRITE;
+  if (auto error = co_await checkBucket(store, expected.format, expected, access, local)) co_return error;
+  if (!admission.heldFor(store, expected, local)) co_return BucketError::MEMBER_NOT_READY;
+  co_await admission.publish(kj::mv(expected), kj::mv(local));
+  co_return std::nullopt;
+}
+
+kj::Promise<Error> registerFeature(MarkerStore& store, Feature feature, MemberFeatures tool,
+    std::vector<MemberFeatures> members) {
+  if (tool.role != MemberFeatures::TOOL || std::ranges::find(members, tool) == members.end() ||
+      !canRegister(feature, members)) co_return BucketError::MEMBER_NOT_READY;
   Bucket expected{feature.format, tool.clusterId};
   Lookup lookup{feature.name};
   if (auto error = co_await readRound(store, feature.format, expected, Access::REWRITE, tool, &lookup)) {
@@ -293,19 +328,24 @@ kj::Promise<Error> registerFeature(MarkerStore& store, Feature feature, std::vec
 
 kj::Promise<Error> checkFeatureWrite(MarkerStore& store, Bucket expected, MemberFeatures local,
     Access destination, Feature field, std::optional<FeatureObservation> evidence, uint64_t roundMs,
-    FeatureClock monotonicMs) {
+    FeatureClock monotonicMs, FeatureRule rule) {
   if (destination == Access::READ) co_return BucketError::FEATURE_NOT_READY;
-  if (auto error = checkFeatures(destination, {&field, 1}, local)) co_return error;
   Lookup lookup{field.name};
   if (auto error = co_await readRound(store, expected.format, expected, Access::REWRITE, local, &lookup)) {
     co_return error;
   }
+  if (!lookup.found) co_return BucketError::FEATURE_NOT_READY;
+  if (auto error = checkFeatures(destination, {&field, 1}, local, {&*lookup.found, 1})) co_return error;
   if (!evidence || evidence->bucket != expected || evidence->feature != field ||
       lookup.found != field || !monotonicMs || !*monotonicMs || evidence->clock != monotonicMs) {
     co_return BucketError::FEATURE_NOT_READY;
   }
   auto now = (*monotonicMs)();
   if (now < evidence->observedMs || now - evidence->observedMs <= roundMs) {
+    co_return BucketError::FEATURE_NOT_READY;
+  }
+  if (rule.requirement == FeatureRule::EVERY_MEMBER &&
+      (!rule.observedByAll || !rule.observedByAll(expected, field))) {
     co_return BucketError::FEATURE_NOT_READY;
   }
   co_return std::nullopt;

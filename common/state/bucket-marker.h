@@ -53,10 +53,11 @@ std::optional<Bucket> decodeBucket(std::string_view);
 std::string encodeFeature(const Feature&);
 std::optional<Feature> decodeFeature(std::string_view);
 
-// For READ and REWRITE pass the registry. For HASHED_OBJECT pass just the
-// extensions used by the object. Each must be required and understood.
-// Check the bucket separately, even for an object with no extensions.
-std::optional<BucketError> checkFeatures(Access, std::span<const Feature>, const MemberFeatures& local);
+// For READ and REWRITE pass the registry. For HASHED_OBJECT pass the
+// extensions used by the object and their actual registrations. Local
+// capability alone cannot authorize an extension. See checkHashedObject.
+std::optional<BucketError> checkFeatures(Access, std::span<const Feature>, const MemberFeatures& local,
+    std::span<const Feature> registrations = {});
 bool canRegister(const Feature&, std::span<const MemberFeatures> members);
 bool sameCluster(const Bucket&, const MemberFeatures& peer);
 
@@ -78,6 +79,10 @@ public:
   // Atomically bind if unbound and append evidence only for the bound id.
   // Return false on a competing binding. Resolve true only after the flush.
   virtual kj::Promise<bool> bindAndFlush(NodeRegistration) = 0;
+  // Under exclusive directory ownership, atomically reject replacement or
+  // retirement and activate only this registration. A successor must fence
+  // this owner before publishing. Check that fence before each later use.
+  virtual bool activateIfCurrent(const NodeRegistration&) = 0;
 };
 // At startup refuse a different id, a retired id or a newest registration
 // absent locally. Storage errors stop startup. Durably record each proposed
@@ -85,8 +90,8 @@ public:
 // Moving the directory is safe. This check cannot detect every disk rollback.
 kj::Promise<bool> prepareRegistration(NodeDirectory&, NodeRegistration);
 
-// After publication and before using the epoch, check that this registration
-// is still the newest and the node has not been retired.
+// After publication verify the newest registration and retirement, then
+// activate at the directory fence. The result is not a lease.
 kj::Promise<bool> registrationActive(NodeDirectory&, NodeRegistration);
 
 // All calls in an operation target one fixed bucket. Never retarget a live
@@ -126,13 +131,33 @@ public:
 // and before every term create. A new field may be written only after its
 // feature has been registered for longer than one complete check round.
 kj::Promise<std::optional<BucketError>> initialize(MarkerStore&, Bucket);
-// HASHED_OBJECT here checks the bucket as a reader. Check the actual fields
-// with checkFeatures(HASHED_OBJECT, extensions, local) as well.
-// First join may leave local.clusterId empty. Advertise the checked id from
-// localClusterId() with the member's role and known features on success.
+// HASHED_OBJECT here checks only bucket compatibility. For an actual
+// object use checkHashedObject below. First join may leave local.clusterId
+// empty. Use the checked id from localClusterId() in admitMember.
 kj::Promise<std::optional<BucketError>> checkBucket(MarkerStore&, uint64_t supportedFormat,
     std::optional<Bucket> previous, Access, MemberFeatures local);
-kj::Promise<std::optional<BucketError>> registerFeature(MarkerStore&, Feature, std::vector<MemberFeatures>);
+// Check all extensions against the exact registrations in this bucket
+// in one scan. An unchanged object needs no extensions.
+kj::Promise<std::optional<BucketError>> checkHashedObject(MarkerStore&, Bucket expected,
+    MemberFeatures local, std::vector<Feature> extensions);
+
+// One admission holds the same exclusion as feature registration. Loss of
+// the exclusion permanently invalidates this attempt. Publish rechecks the
+// binding at dispatch and holds exclusion through settlement, even after
+// cancellation or process exit. A node prepares its directory first.
+class MemberAdmission {
+public:
+  virtual ~MemberAdmission() = default;
+  virtual bool heldFor(const MarkerStore&, const Bucket&, const MemberFeatures&) const = 0;
+  virtual kj::Promise<void> publish(Bucket, MemberFeatures) = 0;
+};
+// All joins and capability changes, including rollbacks, use this check.
+// A prior startup check does not suffice.
+kj::Promise<std::optional<BucketError>> admitMember(MarkerStore&, MemberAdmission&,
+    Bucket expected, MemberFeatures local);
+// Supply the actual writing program and the complete advertised roster.
+kj::Promise<std::optional<BucketError>> registerFeature(MarkerStore&, Feature,
+    MemberFeatures writer, std::vector<MemberFeatures>);
 
 // A completed read of this immutable registration supplies a conservative
 // lower bound on its age. Discard the observation on a clock domain change.
@@ -145,10 +170,16 @@ struct FeatureObservation {
   uint64_t observedMs;
   FeatureClock clock;
 };
+// A feature definition requiring observation by all members supplies a
+// check for that exact registration in addition to the time condition.
+struct FeatureRule {
+  enum Requirement { INTERVAL, EVERY_MEMBER } requirement;
+  std::function<bool(const Bucket&, const Feature&)> observedByAll;
+};
 // Repeat the whole-object check and require the exact field registration
 // both in this round and in the evidence from the same monotonic clock.
 kj::Promise<std::optional<BucketError>> checkFeatureWrite(MarkerStore&, Bucket expected,
     MemberFeatures local, Access destination, Feature field, std::optional<FeatureObservation> evidence,
-    uint64_t roundMs, FeatureClock monotonicMs);
+    uint64_t roundMs, FeatureClock monotonicMs, FeatureRule rule);
 
 }  // namespace coworkerd::state
