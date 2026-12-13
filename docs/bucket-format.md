@@ -153,10 +153,15 @@ manifest revision:
    No reader takes it as current (section 5). The next pruning removes it.
 3. After: look again for every object and registration that the revision the change was computed from does not
    refer to. An object that is missing is uploaded again. Require a matching live registration for each new
-   namespace. On a missing, mismatched or marked registration, remove only that mapping in a further revision
-   and fail the request. An uncertain read cannot prove absence or success. Then create the claims
+   namespace. A missing, mismatched or marked registration fails the request. In a corrective revision,
+   remove only the mapping that still names that id. Recheck the id and deletion state on every attempt.
+   If the entry is being deleted, leave it to section 9. Only step 5 there releases its name and quota
+   after the purge. An uncertain read cannot prove absence or success. On success create the claims
    of hostnames this revision added (section 6.2); write `current`; append a change-list entry. Only then is the
    request answered as done.
+
+After an uncertain outcome the caller reads the current tenant state again before deciding how to proceed.
+It never repeats the uncertain edit automatically.
 
 What an interrupted change leaves behind, and who deals with it:
 
