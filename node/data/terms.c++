@@ -218,7 +218,11 @@ Quorum quorum(uint32_t members, std::optional<uint32_t> partners, std::optional<
   require(members > 0);
   require(!partners || *partners >= std::min(members - 1, 3u));
   auto count = std::min(members - 1, partners.value_or(3));
-  Quorum result{count, confirmations.value_or(count / 2 + count % 2)};
+  auto minimum = count / 2 + count % 2;
+  Quorum result{count, confirmations.value_or(minimum)};
+  // Only new proposals use this policy. Decoding and recovery honor the
+  // threshold recorded by the writer, even if it was lower.
+  require(result.confirmations >= minimum);
   validate(result);
   return result;
 }
@@ -241,12 +245,16 @@ bool up(const Connection& link) {
 std::vector<std::string> choosePartners(std::span<const Member> members, std::string_view owner,
     std::span<const Connection> links, uint32_t count) {
   std::vector<std::string> result;
+  auto at = std::ranges::find(members, owner, &Member::nodeId);
+  if (at == members.end()) return result;
   Ids seen;
-  for (auto& member : members) {
-    if (result.size() == count) break;
-    if (member.nodeId == owner || !seen.insert(member.nodeId).second) continue;
-    auto link = std::ranges::find(links, member.nodeId, &Connection::nodeId);
-    if (link == links.end() || up(*link)) result.push_back(member.nodeId);
+  auto it = at;
+  while (result.size() < count) {
+    if (++it == members.end()) it = members.begin();
+    if (it == at) break;
+    if (it->nodeId == owner || !seen.insert(it->nodeId).second) continue;
+    auto link = std::ranges::find(links, it->nodeId, &Connection::nodeId);
+    if (link == links.end() || up(*link)) result.push_back(it->nodeId);
   }
   return result;
 }

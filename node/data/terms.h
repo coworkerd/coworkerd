@@ -56,7 +56,8 @@ std::optional<Start> decodeStart(std::string_view, uint64_t format);
 std::optional<Release> decodeRelease(std::string_view, uint64_t format);
 
 // 1, 2, 3, 4+ members give 0/0, 1/1, 2/1, 3/2. With P partners the
-// default is ceil(P/2) confirmations, including a larger configured P.
+// minimum for a new term is ceil(P/2), including a larger configured P.
+// A recorded term keeps its original count regardless of this policy.
 // Recovery needs P-C+1 distinct partners when P > 0. At P == 0 there
 // are no partners to ask and only the holder can supply a release.
 Quorum quorum(uint32_t members, std::optional<uint32_t> partners = {},
@@ -67,6 +68,8 @@ struct Connection {
   bool reachable, announcedStop;
   uint64_t unchangedMs;  // connection state, independent of individual commits
 };
+// Start immediately after the owner and wrap once. A released owner
+// still listed in the bucket has its ordinary position in this order.
 std::vector<std::string> choosePartners(std::span<const Member> bucketMembersInShardOrder,
     std::string_view owner, std::span<const Connection>, uint32_t count);
 

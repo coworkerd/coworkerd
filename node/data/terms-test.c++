@@ -98,7 +98,7 @@ void policy() {
   invalid([] { quorum(3, 2, 0); });
   std::vector<Connection> links{{"b", false, false, 101}, {"c", true, true, 0}};
   check(choosePartners(members, "a", links, 3) == Strings{"d", "e"}, "exclude unreachable and departing");
-  check(choosePartners(members, "b", {}, 2) == Strings{"a", "c"}, "fixed order");
+  check(choosePartners(members, "b", {}, 2) == Strings{"c", "d"}, "after the owner");
   Strings order{"e", "a", "c", "b", "d"};
   check(successor(order, "c", members) == B && successor(order, "d", members) == E &&
       successor(order, "a", std::vector{D, E}) == D && !successor(order, "d", std::vector{D}), "successor");
@@ -307,7 +307,7 @@ void walk(kj::WaitScope& wait) {
   auto one = proposal(A, {"b", "c"});
   auto two = proposal(B, {"a"}, &one);
   auto three = proposal(C, {}, &two);
-  auto four = proposal(D, {"a", "b", "c"}, &three);
+  auto four = proposal(D, {"e", "a", "b"}, &three);
   for (bool released : {false, true}) {
     Bucket bucket;
     Client client(bucket);
@@ -558,6 +558,43 @@ void membership(kj::WaitScope& wait) {
       "recomputed an existing proposal");
 }
 
+void freshPolicy(kj::WaitScope& wait) {
+  for (uint32_t count = 1; count <= 9; ++count) {
+    auto minimum = (count + 1) / 2;
+    for (uint32_t confirmations = 0; confirmations <= count; ++confirmations) {
+      if (confirmations < minimum) invalid([&] { quorum(count + 1, count, confirmations); });
+      else check(quorum(count + 1, count, confirmations).confirmations == confirmations, "raised confirmation count");
+    }
+  }
+  check(choosePartners(members, "d", {}, 3) == Strings{"e", "a", "b"}, "wrap once");
+  check(choosePartners(members, "d", std::vector<Connection>{{"e", false, false, 100}}, 7) ==
+      Strings{"a", "b", "c"}, "skip unreachable and stop after one lap");
+  auto old = proposal(A, {"b", "c", "d"});
+  old.confirmations = 1;
+  check(decodeTerm(encodeTerm(old, FORMAT), FORMAT) == old, "reader raised a recorded threshold");
+  auto next = proposal(B, {"c", "d", "e"}, &old);
+  Bucket released;
+  released.seed(old);
+  released.releases.insert(1);
+  Client client(released);
+  Replies replies;
+  check(takeOver(client, replies, proposal(B, {"a", "c", "d"}, &old), members, {}).wait(wait).status ==
+      Takeover::INELIGIBLE, "selected from the start before wrapping");
+  check(takeOver(client, replies, next, members, {}).wait(wait).status == Takeover::OPEN, "released owner order");
+
+  Bucket existing;
+  existing.seed(old);
+  Client retry(existing);
+  check(takeOver(retry, replies, old, members, {}, {}, {4, 3}).wait(wait).status == Takeover::OPEN,
+      "retry revalidated an old count");
+  replies.ids = {"b", "c"};
+  auto result = takeOver(retry, replies, next, {B, C, D, E}, {}).wait(wait);
+  check(result.status == Takeover::WAITING && result.required == 3 && result.received == 2,
+      "recovery raised recorded confirmations");
+  replies.ids.push_back("d");
+  check(takeOver(retry, replies, next, {B}, {}).wait(wait).status == Takeover::OPEN, "recovery after third answer");
+}
+
 void recoveryProof(kj::WaitScope& wait) {
   auto one = proposal(A, {"b", "c"});
   auto two = proposal(D, {"e"}, &one);
@@ -644,6 +681,25 @@ void delayed(kj::WaitScope& wait) {
     gate.fulfiller->fulfill();
     check(task.wait(wait).status == Takeover::NAMESPACE_GONE && bucket.starts.at(2) == Start::OPEN,
         "late OPEN after deletion granted authority");
+  }
+
+  for (bool changing : {false, true}) {
+    // The first two registration checks succeeded on retry. Delete the
+    // namespace as the caller is reading back the winning OPEN.
+    Bucket bucket;
+    bucket.seed(old);
+    auto change = proposal(A, {"d"}, &old);
+    change.nonce[0] = 'e';
+    bucket.seed(changing ? change : next);
+    auto gate = kj::newPromiseAndFulfiller<void>();
+    Pause retry(bucket, gate, "start?2");
+    auto task = changing ? changePartners(retry, retry, old, change, replacement())
+                         : takeOver(retry, replies, next, {D, E}, {});
+    check(!task.poll(wait) && retry.paused && retry.checks == 2, "expected durable start read");
+    bucket.live = false;
+    gate.fulfiller->fulfill();
+    check(task.wait(wait).status == Takeover::NAMESPACE_GONE && retry.checks == 3,
+        "reused OPEN after namespace deletion");
   }
 
   for (bool local : {false, true}) {
@@ -1017,6 +1073,7 @@ int main() {
     numericTokens();
     plans();
     membership(wait);
+    freshPolicy(wait);
     recoveryProof(wait);
     delayed(wait);
     sufficient(wait);
