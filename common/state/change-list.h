@@ -33,6 +33,9 @@ struct Changes {
   // entryKeys[i] names the exact source of entries[i]. A writer's
   // upper bound in through cannot identify what another writer changed.
   std::vector<ChangeKey> entryKeys{};
+  // Only a complete discovery authorizes retirement. An engaged empty
+  // map means no writers remain. These heads are never acknowledgements.
+  std::optional<Cursor> observedHeads{};
 };
 
 struct ChangeWindow {
