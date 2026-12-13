@@ -121,7 +121,7 @@ The owner keeps a local copy of each uploaded small log until the next merge or 
 
 ## 5. Deleting
 
-- **Create only.** Every file is created only if absent; an upload in parts cannot be, and section 8 says why that is enough. One name has one content; doing the work again gives logically the same content. A small log is created by the owner or by a partner that holds that range, and the later one finds it existing. Merged logs, snapshots and cut markers are created by the owner only.
+- **Create only.** Every file is created only if absent, including at completion of an upload in parts (section 8). One name has one logical content (4.3). The owner and a partner can create the same small log. Only the owner creates merged logs, snapshots and cut markers.
 - **Replacement first, then confirm, then delete.** Before a file is deleted, the file that covers it exists in the bucket (for a cut marker outside the chain, the node's own cut marker); then the node confirms in the bucket that its term is still the shard's latest; only then it deletes.
 - **Never delete a file of a higher term or a file that is not recognised.**
 - **Retention.** In a namespace with a retention period, covered files are kept that long before they are deleted (section 10). A cut marker outside the chain is not a covered file: no read needs it, a restore to a point in time included.
@@ -219,8 +219,15 @@ Local database files are a cache, evicted by idle time and size once all their c
 
 - Snapshots and logs are LTX files of one pinned version, byte for byte as its specification says. The pin, the specification's text and a set of reference files are in the repository as test cases, and files are read both ways with the reference implementation.
 - A file is a header (format version, flags, page size, number of pages, first and last commit number, time, pre-apply checksum), the pages (ascending by page number, one version per page, each compressed on its own), a page index and a trailer (post-apply checksum, file checksum).
-- A snapshot is an LTX file that starts at commit 1 and holds every page of the database except SQLite's lock page, which LTX leaves out. A large snapshot is still one object; a multipart upload is only the means. Completing it is not conditional: such files are written by the term's owner only and carry the term in their name. A large merged log is uploaded the same way. An upload in parts whose outcome is unknown is looked up by name, and its unfinished parts are discarded, before it is repeated. It is repeated once the discard was answered, as done or as an upload the store no longer knows, and a look by name after that answer finds no object. Should a completion of the earlier attempt take effect after all, it puts the same commits under the same name (4.3), and a reader in the middle of the object is refused by `If-Match` and starts again.
+- A snapshot is an LTX file that starts at commit 1 and holds every page of the database except SQLite's lock page, which LTX leaves out. A large snapshot or merged log is one object. The owner completes a multipart upload with `If-None-Match: *`. A replay or a competing completion cannot replace an existing object (section 12).
+- After an uncertain completion or conflict the owner looks up the exact name. A conflict alone proves nothing. If the object is absent the owner discards the unfinished upload. It starts another only after the store confirms the discard or says it no longer knows the upload, and a fresh lookup still finds no object. Readers pin each range with `If-Match` and restart the file if the validator changes.
 - Every log carries the database checksums before and after it. They are computed in one place, by the owner, and travel with the records, so a partner packs the same small log without having the database. A database's first file starts at commit 1, and its pre-apply checksum is what the pinned specification prescribes for a file that starts there; this document adds no value of its own, and a reference file holds the case. The header's time is the wall-clock time of the file's last commit.
+- If the lookup after a conflict or a lost completion reply finds the exact file, that lookup establishes
+  publication under section 4.1. The owner stops trying to complete its upload and, while its lease permits,
+  requests a discard of the parts for that key and upload id alone. Success or `NoSuchUpload` settles only
+  that id. Confirmation does not depend on the discard reply. After an interruption or lost reply, the expiry
+  scan lists unfinished uploads and discards only those it verifies are abandoned. Cleanup never deletes the
+  file or restarts the upload.
 - Between owner and partners, commits stay SQLite frames with the term, the commit number, the commit time and both checksums; they become LTX at upload.
 - The term is in the name only; the LTX header is not changed.
 - The format puts no bound on the size of a commit. The bound of about 64 MiB is on the record between owner and partner and can be raised without a format change.
@@ -293,7 +300,8 @@ The four properties of [cluster state](cluster-state.md), section 1, and for thi
 - A listing made after a create returned contains that object.
 - Create-if-absent holds for a single request as large as the largest record between owner and partner.
 - A ranged read with `If-Match` is refused once the object changed.
-- A listing returns names in byte order and can start after a given name.
+- A listing returns names in byte order and can start after a given name. A repeated continuation token within a scan is a storage failure. Stop at the repeat, including a cycle across empty pages. For unfinished uploads compare the pair of key and upload id.
+- Completing an upload under an existing name is refused, including with a different upload id. The bytes, ETag and `LastModified` stay unchanged. A store that changes only the timestamp preserves the bytes but can shorten retention or make an expired restore point available again. It fails storage acceptance.
 - A multipart upload that was discarded cannot be completed afterwards, and unfinished uploads can be listed by prefix.
 
 The storage check reports each of them once the acceptance additions of 0.7 are in.
