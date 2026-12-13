@@ -136,25 +136,47 @@ void sidecars() {
   const auto& sums = checksums();
   check(sums.databaseChecksum(512, {}) == FLAG);
   auto before = snapshot.trailer.postChecksum;
-  check(matches(full, 2, before));
+  check(matches(full, 2, before, supply(snapshot.pages)));
+  check(!matches(full, 2, before));
   check(sums.databaseChecksum(512, full.checksums) == before);
   auto changed = sums.pageChecksum(2, literals());
   check(sums.replacePage(before, full.checksums[1], changed) == logFile.trailer.postChecksum);
   auto one = sums.replacePage(before, full.checksums[1], 0);
   check(one == sums.replacePage(0, 0, full.checksums[0]));
   check(sums.replacePage(one, full.checksums[0], 0) == FLAG);
-  check(matches(rebuild({snapshot.pages.front()}), 1, one));
+  Images shortened{snapshot.pages.front()};
+  check(matches(rebuild(shortened), 1, one, supply(shortened)));
 
   auto stale = full, truncated = full, unflagged = full;
   stale.checksums[1] = changed;
   truncated.checksums.pop_back();
   unflagged.checksums[1] &= ~FLAG;
   for (auto cache : {Sidecar{}, stale, truncated, unflagged}) {
-    check(!matches(cache, 2, before));
+    check(!matches(cache, 2, before, supply(snapshot.pages)));
     cache = rebuild(snapshot.pages);
-    check(matches(cache, 2, before) && cache.checksums == full.checksums);
+    check(matches(cache, 2, before, supply(snapshot.pages)) && cache.checksums == full.checksums);
   }
-  check(!matches(full, 1, before) && !matches({0, {}}, 0, FLAG));
+  check(!matches(full, 1, before, supply(snapshot.pages)) && !matches({0, {}}, 0, FLAG, supply({})));
+  check(!matches(full, 2, before ^ 1, supply(snapshot.pages)));
+
+  // A crash saves the position after the swap but leaves the old cache.
+  auto images = [](std::string_view data) {
+    Images result;
+    for (char c : data) result.emplace_back(result.size() + 1, std::string(512, c));
+    return result;
+  };
+  auto saved = rebuild(images("HAB"));
+  auto current = images("HBA");
+  auto verified = rebuild(current);
+  auto aggregate = databaseChecksum(512, verified.checksums);
+  check(aggregate == databaseChecksum(512, saved.checksums));
+  check(!matches(saved, 3, aggregate, supply(current)));
+  auto replacement = pageChecksum(2, std::string(512, 'C'));
+  check(replacePage(aggregate, saved.checksums[1], replacement) == 0xab57edddcefbb222);
+  auto recovered = buildSidecar(512, 3, supply(current));
+  check(matches(recovered, 3, aggregate, supply(current)));
+  auto updated = replacePage(aggregate, recovered.checksums[1], replacement);
+  check(updated == 0x86a80eeefdc88111 && updated == databaseChecksum(512, rebuild(images("HCA")).checksums));
   refuses(Error::ORDER, [&] { buildSidecar(512, 3, supply(snapshot.pages)); });
   refuses(Error::PAGE, [&] { buildSidecar(512, 1, supply({{1, "short"}})); });
 

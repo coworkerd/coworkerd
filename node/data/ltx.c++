@@ -239,27 +239,37 @@ uint64_t databaseChecksum(uint32_t pageSize, std::span<const uint64_t> byPage) {
   return result;
 }
 
-bool matches(const Sidecar& cache, uint32_t count, uint64_t checksum) {
-  if (!validSize(cache.pageSize) || cache.checksums.size() != count) return false;
-  auto skip = lockPage(cache.pageSize) - 1;
-  for (size_t i = 0; i < count; ++i) {
-    if (i != skip && !(cache.checksums[i] & FLAG)) return false;
-  }
-  return databaseChecksum(cache.pageSize, cache.checksums) == checksum;
-}
-
-Sidecar buildSidecar(uint32_t size, uint32_t count, const Pages& pages) {
+namespace {
+void scanSidecar(uint32_t size, uint32_t count, const Pages& pages, auto slot) {
   if (!validSize(size)) throw Error::HEADER;
   PageOrder order{size, count, true};
-  Sidecar result{size, {}};
   pages([&](uint32_t n, std::string_view page) {
     order.accept(n);
     if (page.size() != size) throw Error::PAGE;
-    if (n == lockPage(size) + 1) result.checksums.push_back(0);
-    result.checksums.push_back(pageChecksum(n, page));
+    if (n == lockPage(size) + 1) slot(0);
+    slot(pageChecksum(n, page));
   });
   order.finish();
-  if (count == lockPage(size)) result.checksums.push_back(0);
+  if (count == lockPage(size)) slot(0);
+}
+}  // namespace
+
+bool matches(const Sidecar& cache, uint32_t count, uint64_t checksum, const Pages& verifiedPages) {
+  if (!verifiedPages || !validSize(cache.pageSize) || cache.checksums.size() != count) return false;
+  if (databaseChecksum(cache.pageSize, cache.checksums) != checksum) return false;
+  // XOR cannot distinguish a permutation of page images. Check every slot
+  // against this position without materializing a second checksum vector.
+  size_t i = 0;
+  bool same = true;
+  scanSidecar(cache.pageSize, count, verifiedPages, [&](uint64_t value) {
+    if (cache.checksums.at(i++) != value) same = false;
+  });
+  return same;
+}
+
+Sidecar buildSidecar(uint32_t size, uint32_t count, const Pages& pages) {
+  Sidecar result{size, {}};
+  scanSidecar(size, count, pages, [&](uint64_t value) { result.checksums.push_back(value); });
   return result;
 }
 

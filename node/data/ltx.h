@@ -84,13 +84,14 @@ public:
 const Codec& codec();
 const Checksums& checksums();
 
-// The sidecar is a cache. Check its size and aggregate against the chain,
-// rebuilding missing or stale entries from pages (including after truncation).
+// A cache and the verified database can have the same aggregate even after
+// a page swap. Supply pages pinned to the verified recovery position. With
+// no such evidence matches declines reuse. Rebuild from that position.
 struct Sidecar {
   uint32_t pageSize;
   std::vector<uint64_t> checksums;  // page n at n-1, lock page excluded from the aggregate
 };
-bool matches(const Sidecar&, uint32_t pageCount, uint64_t checksum);
+bool matches(const Sidecar&, uint32_t pageCount, uint64_t checksum, const Pages& verifiedPages = {});
 Sidecar buildSidecar(uint32_t pageSize, uint32_t pageCount, const Pages&);
 
 }  // namespace coworkerd::data::ltx
