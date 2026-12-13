@@ -1,0 +1,95 @@
+#pragma once
+
+#include "partner-log.h"
+
+#include <functional>
+#include <memory>
+#include <utility>
+
+namespace coworkerd::data {
+
+// docs/durable-data-format.md §§4.1, 4.3, 8. One sender per open term.
+// The connection can be shared. Each OwnerIO::send gets a fresh sink,
+// including retries at the same position on a still-live connection.
+class AppendSender final: private kj::TaskSet::ErrorHandler {
+public:
+  struct Peer {
+    Member member;
+    rpc::DataPeer::Client client;
+  };
+  struct Hooks {
+    std::function<kj::Promise<Peer>(std::string)> connect;
+    // Original owner lease, term and authenticated peer epoch.
+    std::function<bool(const TermRecord&, const Member&)> current;
+    // Called from an independent task. OwnerLog::resume can cancel
+    // the send which returned this reply.
+    std::function<void(std::string, rpc::Position::Reader)> confirm, resume;
+  };
+
+  AppendSender(TermRecord owner, std::string clusterId, Hooks);
+  // OwnerLog retains the immutable commit for this call and recomputes
+  // prefixInBucket for the next call, including simultaneous retries.
+  kj::Promise<void> send(std::string partner, const Commit&, bool prefixInBucket);
+
+private:
+  TermRecord owner;
+  std::string clusterId;
+  Hooks hooks;
+  kj::TaskSet deliveries{*this};
+  void taskFailed(kj::Exception&&) override;
+};
+
+class PartnerAttempt;
+
+// One receiver per authenticated DataPeer connection. Call open from
+// openDataLog and disconnect on session loss. A sink owns one input,
+// independent of the position and of every other sink on the connection.
+class AppendReceiver {
+  struct Input {
+    std::function<kj::Promise<PartnerReply>(rpc::Append::Reader, uint64_t)> append;
+    std::function<void()> abandon;
+  };
+  struct Backend {
+    std::function<Input()> begin;
+    std::function<kj::Promise<void>(PartnerPosition, uint64_t)> uploaded;
+  };
+
+public:
+  struct Hooks {
+    // Check the authenticated member, cluster and destination epoch at
+    // open, then the original session, position and lease at delivery.
+    std::function<bool(rpc::Sender::Reader)> accepts;
+    std::function<bool(const PartnerPosition&)> current;
+    std::function<uint64_t()> nowMs;
+  };
+
+  // The partner log outlives its receivers. Only standalone tests supply
+  // a substitute for PartnerAttempt. Never use the connection as its id.
+  template <typename Attempt = PartnerAttempt, typename Log>
+  static AppendReceiver bind(Log& log, Hooks hooks) {
+    return AppendReceiver(std::move(hooks), {
+      [&log] {
+        auto attempt = std::make_shared<Attempt>();
+        return Input{
+          [&log, attempt](rpc::Append::Reader part, uint64_t now) {
+            return log.append(part, now, attempt.get());
+          },
+          [attempt] { attempt->abandon(); }
+        };
+      },
+      [&log](PartnerPosition pos, uint64_t now) { return log.uploaded(std::move(pos), now); }
+    });
+  }
+
+  KJ_DISALLOW_COPY_AND_MOVE(AppendReceiver);
+  rpc::DataLogSink::Client open(rpc::Sender::Reader);
+  void disconnect();
+
+private:
+  struct Connection;
+  struct Sink;
+  std::shared_ptr<Connection> connection;
+  AppendReceiver(Hooks, Backend);
+};
+
+}  // namespace coworkerd::data
