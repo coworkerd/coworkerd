@@ -33,7 +33,8 @@ do/<namespace>/
   shards/<shard>/alarms/<object>/<generation>-<term>-<commit>-<due>    an alarm hint of the object (section 11)
   objects/<object>/facets/<db>             registry of the object's databases: one entry per facet database,
                                            created once. Content: the parent database's number and the facet's name
-  objects/<object>/facets/<db>.deleted     this database was deleted; its number is not used again
+  objects/<object>/facets/<db>.delete-<generation>-<term>    this term's request to delete the facet
+  objects/<object>/facets/<db>.deleted     permanent decision to delete this database number
   objects/<object>/<db>/
       snapshot/<end>-<generation>-<term>.ltx          the whole database up to commit <end>
       log/1/<start>-<end>-<generation>-<term>.ltx     a merged log
@@ -44,7 +45,7 @@ do/<namespace>/
 ```
 
 - A namespace id is assigned at random, does not change when a class is renamed, and is never used again after the namespace is deleted.
-- A facet database's number is assigned by the owner and lies above every number the object's registry ever held, deleted ones included. Its registry entry is created, only if absent, before the database's first commit leaves the owner. Deleting a facet database creates its `.deleted` mark first and removes its directory after that; a directory whose number carries the mark is rubbish, whatever it holds. The mark's presence alone decides; its body carries the format number and nothing a reader depends on.
+- A facet database's number is assigned by the owner and lies above every number the object's registry ever held, deleted ones included. Its registry entry is created, only if absent, before the database's first commit leaves the owner. The registry entry and a permanent `.deleted` mark stay for the life of the namespace. The deletion request and the mark each carry only the format number in their body.
 - A database is one SQLite database. An object has one of its own, number 0, which has no registry entry; an object that uses facets has one more per facet. Every database has its own directory and its own commit numbers. A database number is assigned when the database is created and never reused: a facet deleted and created again under the same name gets a new number.
 - Commit numbers start at 1 and grow by 1 per commit, without gaps. Where a name needs the position before a database's first commit, it says commit 0 (section 11).
 - Numbers in names are fixed-width lowercase hexadecimal: commit numbers, terms and times (milliseconds) 16 digits, generation and database number 8 digits. Sorting by name is sorting by position, and a listing can start from a position. The shard number is decimal without padding, as in 0.6.
@@ -53,6 +54,13 @@ do/<namespace>/
 - The generation is reserved for moving a namespace between clusters and is 1 in 0.7. "A higher term" below always means: compare the generation first, then the term.
 - There is no manifest, no directory per node, and no file that holds data of two databases.
 - Open until the fill test of the layout reports: whether the four sub-directories of a database become name prefixes in one directory. The names are frozen after that.
+
+### 2.1 Deleting a facet
+
+1. The owner stops admitting work on that number and settles work already admitted. It creates its term's deletion request, confirms its presence, **then** checks that its term is still the shard's latest. Only then, under its lease, may it create `.deleted`. Only a confirmed `.deleted` allows a successful reply, reuse of the name or removal of the directory. A lost reply followed by a failed or empty probe leaves the outcome unknown and the number closed to writes.
+2. Before choosing its first cut on a facet, a successor lists that number's deletion requests, checks `.deleted` and, if unmarked, reads the directory. A cut of a higher term than the request, or a higher-term snapshot that covers that cut, excludes the request. The owner may remove that exact request after the term and lease checks of section 5. If any request remains unexcluded, the successor completes deletion by step 1 under **its own** term instead of opening the facet.
+3. Once the owner sends its cut it keeps that choice through retries (6.5). The cut excludes even an older request that arrives after the listing. A request whose writer passed step 1's term check was already visible before a successor took over. That successor therefore sees the request or the permanent mark. Neither eviction nor a change of partners reopens a number with an unresolved deletion.
+4. The permanent mark always wins. Cleanup removes everything under that number's database prefix, including the prefix object itself and late arrivals on later passes. It leaves the registry and permanent mark in place. Using the same parent and name again starts an empty database with a fresh, higher number.
 
 ## 3. Reading a database
 
@@ -119,19 +127,19 @@ The owner keeps a local copy of each uploaded small log until the next merge or 
 
 ## 5. Deleting
 
-- **Create only.** Every file is created only if absent; an upload in parts cannot be, and section 8 says why that is enough. One name has one content; doing the work again gives logically the same content. A small log is created by the owner or by a partner that holds that range, and the later one finds it existing. Merged logs, snapshots and cut markers are created by the owner only.
+- **Create only.** Every file is created only if absent, including at completion of an upload in parts (section 8). One name has one logical content (4.3). The owner and a partner can create the same small log. Only the owner creates merged logs, snapshots and cut markers.
 - **Replacement first, then confirm, then delete.** Before a file is deleted, the file that covers it exists in the bucket (for a cut marker outside the chain, the node's own cut marker); then the node confirms in the bucket that its term is still the shard's latest; only then it deletes.
 - **Never delete a file of a higher term or a file that is not recognised.**
-- **Retention.** In a namespace with a retention period, covered files are kept that long before they are deleted (section 10). A cut marker outside the chain is not a covered file: no read needs it, a restore to a point in time included.
+- **Retention.** A file stays until a replacement that counts under section 3 covers its whole range and has reached the retention age (section 10). A cut proved outside the chain needs no retention. A missing predecessor alone does not prove that a lower cut is outside the chain after a late create.
 
 | File | May be deleted when |
 | --- | --- |
 | Small log | A merged log or snapshot covering it is in the bucket |
 | Merged log | A snapshot covering it is in the bucket |
-| Older snapshot | A newer snapshot is in the bucket |
+| Older snapshot | A snapshot with a strictly greater end is in the bucket |
 | Cut marker | A snapshot covering it is in the bucket, or it is outside the chain (section 3, rule 4) |
 
-Whether a file may be deleted is decided from the database's own directory alone; whether the node is still the one to delete it is the term check of the second rule, made on the shard. The one exception is a facet database that was deleted (section 2), whose mark decides for its whole directory.
+The directory decides which files may be removed. The shard's latest term decides who may remove them. Only a permanent facet mark (2.1) allows removal of the whole directory.
 
 ## 6. Ownership
 
@@ -217,7 +225,8 @@ Local database files are a cache, evicted by idle time and size once all their c
 
 - Snapshots and logs are LTX files of one pinned version, byte for byte as its specification says. The pin, the specification's text and a set of reference files are in the repository as test cases, and files are read both ways with the reference implementation.
 - A file is a header (format version, flags, page size, number of pages, first and last commit number, time, pre-apply checksum), the pages (ascending by page number, one version per page, each compressed on its own), a page index and a trailer (post-apply checksum, file checksum).
-- A snapshot is an LTX file that starts at commit 1 and holds every page of the database except SQLite's lock page, which LTX leaves out. A large snapshot is still one object; a multipart upload is only the means. Completing it is not conditional: such files are written by the term's owner only and carry the term in their name. A large merged log is uploaded the same way. An upload in parts whose outcome is unknown is looked up by name, and its unfinished parts are discarded, before it is repeated. It is repeated once the discard was answered, as done or as an upload the store no longer knows, and a look by name after that answer finds no object. Should a completion of the earlier attempt take effect after all, it puts the same commits under the same name (4.3), and a reader in the middle of the object is refused by `If-Match` and starts again.
+- A snapshot is an LTX file that starts at commit 1 and holds every page of the database except SQLite's lock page, which LTX leaves out. A large snapshot or merged log is one object. The owner completes a multipart upload with `If-None-Match: *`. A replay or a competing completion cannot replace an existing object (section 12).
+- After an uncertain completion or conflict the owner looks up the exact name. A conflict alone proves nothing. If the object is absent the owner discards the unfinished upload. It starts another only after the store confirms the discard or says it no longer knows the upload, and a fresh lookup still finds no object. Readers pin each range with `If-Match` and restart the file if the validator changes.
 - Every log carries the database checksums before and after it. They are computed in one place, by the owner, and travel with the records, so a partner packs the same small log without having the database. A database's first file starts at commit 1, and its pre-apply checksum is what the pinned specification prescribes for a file that starts there; this document adds no value of its own, and a reference file holds the case. The header's time is the wall-clock time of the file's last commit.
 - Between owner and partners, commits stay SQLite frames with the term, the commit number, the commit time and both checksums; they become LTX at upload.
 - The term is in the name only; the LTX header is not changed.
@@ -268,7 +277,9 @@ Local files; the protocol and the tail log between owner and partners, which onl
 
 - Emptying an object (`deleteAll`) is an ordinary write; a small snapshot remains.
 - Deleting a whole namespace (an application, a D1 database, a class): the control plane marks it deleted in the desired state; nodes stop serving it and let go; the control plane deletes `do/<namespace>/` by prefix. Ids are not reused, so a late file is rubbish, never new data. The control plane does not wait for the nodes: a node that finds the mark writes nothing more below the namespace, a term check that does not find the node's own term fails like one that finds a newer term, and what still arrives late is removed again before the registration goes (bucket-format.md, section 9).
-- Retention is a policy per namespace: covered files are kept for the period. The period of a covered file is counted from the modification time the store gives the file that covers it, compared with the store's own time in a listing; a node's clock is not used. A store that stamps an upload in parts with its beginning still stamps it after the commits of the files it covers. Default: none for ordinary objects, 7 days for D1.
+- Retention is per namespace, by default none for ordinary objects and seven days for D1. For both pruning and restore, the period starts at the earliest `LastModified` among the **present** files that qualify under section 5, even if a different file is chosen for replay. Compare that time with the store's `Date` on the page listing that replacement. A multipart timestamp can be the start of the upload. A later merge or snapshot does not restart the period.
+- At expiry the file ceases to be kept. For a fixed period on the same history, removing the oldest cover first cannot make it kept again. A merge or snapshot can itself go only when a snapshot covering its whole range has already aged through the period. That snapshot covers the original file too. The same rule applies at each subsequent removal.
+- Missing or inconsistent clock evidence cannot authorize removal. A changed validator or modification time invalidates the saved evidence. Recheck the exact name in a fresh listing before using it again. Restore cannot offer a point whose retention it cannot establish.
 - Restore to a point in time takes the newest snapshot before the target and the logs before it. The points that can be restored are the ends of the kept logs, about every 30 seconds while small logs are kept. A restore uses a covered file only while its retention period lasts and treats it as deleted after that, whether or not the directory still lists it: files whose period has passed are removed one by one, in no promised order. A restore reads the directory as it stood at one moment (section 3). A file of a replaced owner that arrived after its successor listed the directory, and before the successor's cut marker did, counts in that state, so the copy can hold a commit that the source excludes from then on. Such a commit was never confirmed and its request was never answered; the source is not changed by the copy. A restore writes into a new namespace (bucket-format.md, section 9). A bookmark is a database, a commit number and the checksum at that position.
 
 ## 11. Alarms
@@ -291,7 +302,8 @@ The four properties of [cluster state](cluster-state.md), section 1, and for thi
 - A listing made after a create returned contains that object.
 - Create-if-absent holds for a single request as large as the largest record between owner and partner.
 - A ranged read with `If-Match` is refused once the object changed.
-- A listing returns names in byte order and can start after a given name.
+- A listing returns names in byte order and can start after a given name. A repeated continuation token within a scan is a storage failure. Stop at the repeat, including a cycle across empty pages. For unfinished uploads compare the pair of key and upload id.
+- Completing an upload under an existing name is refused, including with a different upload id. The bytes, ETag and `LastModified` stay unchanged. A store that changes only the timestamp preserves the bytes but can shorten retention or make an expired restore point available again. It fails storage acceptance.
 - A multipart upload that was discarded cannot be completed afterwards, and unfinished uploads can be listed by prefix.
 
 The storage check reports each of them once the acceptance additions of 0.7 are in.
