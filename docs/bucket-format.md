@@ -75,12 +75,11 @@ lowercase hexadecimal. Every object is JSON with a `format` number unless stated
 The other parts of a name have a fixed form as well: a `<tenant id>` as in section 8; a `<hostname>` in
 lowercase, at most 253 characters, of at least two labels of letters, digits and hyphens that neither start nor
 end with a hyphen, each of at most 63 characters; a `<node id>` of up to 255 letters, digits, hyphens,
-underscores and dots; a `<namespace id>` of 64 and a `<key id>` of 16 lowercase hexadecimal digits; a `<writer>`
-of 16 lowercase hexadecimal digits, drawn at random when the writer starts; a `<feature>` of 1 to 63 lowercase
-letters, digits and hyphens; a cleanup name of the due time in milliseconds, 20 decimal digits wide, a hyphen
-and 12 lowercase hexadecimal digits. Every number in a name is below 2^64. A name that does not fit is not
-recognised.
-The node ids `.` and `..` are excluded.
+underscores and dots, excluding `.` and `..`; a `<namespace id>` of 64 and a `<key id>` of 16 lowercase
+hexadecimal digits; a `<writer>` of 16 lowercase hexadecimal digits, drawn at random when the writer starts;
+a `<feature>` of 1 to 63 lowercase letters, digits and hyphens; a cleanup name of the due time in milliseconds,
+20 decimal digits wide, a hyphen and 12 lowercase hexadecimal digits. Every number in a name is below 2^64.
+A name that does not fit is not recognised.
 
 Four kinds of objects are not below a tenant's directory:
 
@@ -192,10 +191,12 @@ removes its directory (section 6.3).
 Before marking an orphan registration of a live tenant, the sweep observes the registration, reads the
 tenant's current revision and waits for a later revision. This settles the slot in which the id could first
 appear. Without that evidence the sweep defers removal, so a quiet tenant can retain empty registrations.
-It then checks that the registration is older than the sweep age by the store's clock, its data prefix is empty
-and no retained revision refers to it, in that order. If too much time passes on its monotonic clock it repeats
-the checks. It sends the mark once and follows section 9. The sweep reports references to missing, mismatched
-or marked registrations and to missing content. Nodes name affected versions and do not run them.
+For a deleted tenant, its permanent deletion mark substitutes for the later revision, even if no manifest remains.
+In both cases the sweep checks, in order, that the registration is older than the sweep age by the store's
+clock, that its data prefix is empty and that no retained revision refers to it. If too much time passes on
+its monotonic clock it repeats the checks. It sends the mark once and follows section 9. The sweep reports
+references to missing, mismatched or marked registrations and to missing content. Nodes name affected
+versions and do not run them.
 
 A program that rewrites whole objects (the control plane, the internal tool) refuses to write when the bucket
 has a registered feature it does not know, because it would drop that feature's fields. In objects that are

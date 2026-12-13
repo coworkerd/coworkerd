@@ -137,14 +137,9 @@ public:
   // the exact bytes from dispatch. Resolve an uncertain create by reading
   // back all bytes or resending those bytes. Absence cannot exclude a late
   // create. Never change ids or rerun Edit on an unresolved attempt.
-  // After a successful create or read-back (even of different bytes),
-  // list strictly after the attempted revision, including revision 1,
-  // to the end or the second successor. Then check the permanent tenant
-  // deletion mark. If present, fail without further publication.
-  // Two successors mean LateRevision (outcome uncertain): do not rerun
-  // Edit, delete the revision or proceed to step 3. With at most one
-  // successor, our bytes confirm the edit. Only then do different bytes
-  // prove a conflict that allows recomputation against a fresh read.
+  // For every revision including 1, list strictly after it to the end or
+  // the second revision found. Zero or one confirms. Two means LateRevision:
+  // reread, never delete or proceed to step 3. It may already be history.
   //
   // Record confirmation before step 3. Resume only unfinished work in this
   // process. Recheck every added object and registration. Re-upload missing
@@ -163,13 +158,14 @@ public:
   // Administrative pages only. Filter deleted registrations. Restore hints
   // from facts. Return the next continuation, empty at the end.
   kj::Promise<std::string> repair(std::string tenantId, std::string continuation, uint32_t limit);
-  // Report missing objects by version and invalid registration references
-  // each round. Report old unreferenced content without deleting it (§6.1).
-  // For an orphan registration of a live tenant first observe revision
-  // advancement after finding it. Then check age (strictly older than
-  // sweepAgeMs), empty data prefix and no retained reference, in order.
+  // Report versions with missing objects by name and references to marked
+  // registrations each round. For every candidate re-read store age first
+  // (strictly older than sweepAgeMs), then sample liveness last. Delete code
+  // only outside the latest revision's closure. Mark a registration only
+  // with an empty data prefix and no retained reference, then follow §9.
   // Measure from the start of the age check using monotonicMs. If outside
-  // sweepWindowMs restart this candidate. Send the mark once and follow §9.
+  // sweepWindowMs restart this candidate. Send once. A late delete can
+  // still race step 3, hence the reports even for previously checked keys.
   kj::Promise<std::string> sweep(std::string tenantId, std::string continuation, uint32_t limit);
 
 private:
