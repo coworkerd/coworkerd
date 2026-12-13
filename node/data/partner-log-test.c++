@@ -18,6 +18,7 @@ const Term old{1, 3}, successor{1, 5};
 const Database db{{shard.namespaceId, std::string(64, 'b')}, 0};
 const Database facet{db.object, 12};
 constexpr uint32_t pageSize = 512;
+constexpr uint64_t checksumBit = uint64_t{1} << 63;
 
 void put32(std::string& bytes, uint32_t value) {
   for (int shift = 24; shift >= 0; shift -= 8) bytes.push_back(char(value >> shift));
@@ -37,9 +38,11 @@ struct Record {
   Database database = db;
   Term term = old;
   uint32_t shardNumber = shard.number;
-  std::string frames = frame(uint32_t(number % 4 + 1), 4, char(number));
+  std::string frames = frame(uint32_t((number - 1) % 4 + 1),
+      uint32_t(std::min<uint64_t>(number, 4)), char(number));
   int64_t time = int64_t(number + 100);
-  uint64_t pre = number + 10, post = number + 11;
+  uint64_t pre = number == 1 ? 0 : checksumBit | (number - 1);
+  uint64_t post = checksumBit | number;
   bool proven = number == 1;
 
   kj::Promise<PartnerReply> send(PartnerLog& log, uint64_t now = 0,
@@ -89,21 +92,29 @@ struct Gate {
 // A test codec makes the page sequence, complete byte count and header
 // arguments observable without choosing the production encoding.
 struct TestCodec: ltx::Codec {
-  ltx::Format outputFormat() const override { return {71, 19}; }
+  ltx::Format outputFormat() const override { return {3, 0}; }
 
   using Fields = std::array<uint64_t, 12>;
   ltx::Trailer write(const ltx::Header& h, uint64_t post, const ltx::Pages& pages,
       const ltx::Chunk& emit) const override {
     KJ_REQUIRE(h.version == outputFormat().version && h.flags == outputFormat().flags);
+    KJ_REQUIRE(h.first == 1 ? h.preChecksum == 0 : (h.preChecksum & checksumBit) != 0);
+    KJ_REQUIRE((post & checksumBit) != 0);
     Fields fields{h.pageSize, h.pageCount, h.first, h.last, h.preChecksum, uint64_t(h.timestampMs)};
     emit({reinterpret_cast<const char*>(fields.data()), sizeof(fields)});
-    uint32_t previous = 0;
+    uint32_t previous = 0, count = 0;
+    auto lockPage = 0x40000000u / h.pageSize + 1;
     pages([&](uint32_t page, std::string_view bytes) {
       KJ_REQUIRE(bytes.size() == h.pageSize && page > previous && page <= h.pageCount);
+      KJ_REQUIRE(page != lockPage);
+      ++count;
       previous = page;
       emit({reinterpret_cast<const char*>(&page), sizeof(page)});
       emit(bytes);
     });
+    if (h.first == 1) {
+      KJ_REQUIRE(count == h.pageCount - (h.pageCount >= lockPage));
+    }
     emit({reinterpret_cast<const char*>(&post), sizeof(post)});
     return {post, 0};
   }
@@ -389,6 +400,7 @@ void closeAndRetry(kj::WaitScope& wait) {
     auto retry = log.finish(shard, old, successor, {}, 20);
     refused(Record{1, {db.object, 13}}.send(log, 0, 100).wait(wait), PartnerReply::TERM_OVER);
     KJ_REQUIRE(!finish.poll(wait) && !retry.poll(wait) && io.attempts.empty());
+    KJ_REQUIRE(io.fence.waiting.empty());
     io.flush.release();
     confirmed(first.wait(wait), 1);
     KJ_REQUIRE(!finish.poll(wait) && !io.fenced(shard, old));
@@ -713,13 +725,42 @@ void maximumCommit(kj::WaitScope& wait) {
   KJ_REQUIRE(io.durable.empty() && io.bucket.back().first.file.start == UINT64_MAX);
 }
 
+void firstLogChecks(kj::WaitScope& wait) {
+  Fake io;
+  PartnerLog log("peer", io, 30000, io.limit, io);
+  Record first{1};
+  first.pre = checksumBit;
+  refused(first.send(log).wait(wait), PartnerReply::INVALID);
+  first.pre = 0;
+  first.post = 1;
+  refused(first.send(log).wait(wait), PartnerReply::INVALID);
+  first.post = checksumBit | 1;
+  first.frames = frame(2, 2, 'b');
+  refused(first.send(log).wait(wait), PartnerReply::INVALID);
+  KJ_REQUIRE(io.appends == 0);
+  first.frames = frame(2, 0, 'b') + frame(1, 2, 'a');
+  confirmed(first.send(log).wait(wait), 1);
+  Record second{2};
+  second.pre = 0;
+  refused(second.send(log).wait(wait), PartnerReply::INVALID);
+  log.tick(90000).wait(wait);
+  KJ_REQUIRE(io.appends == 1 && io.bucket.size() == 1);
+  auto& bytes = io.bucket.front().second;
+  std::map<uint32_t, std::string> pages;
+  auto result = io.read(bytes.size(), [&](uint64_t off, uint64_t len) { return bytes.substr(off, len); },
+      [&](uint32_t n, std::string_view image) { pages[n] = image; });
+  KJ_REQUIRE(result.header.first == 1 && result.header.last == 1 && result.header.preChecksum == 0);
+  KJ_REQUIRE(result.trailer.postChecksum == first.post && result.header.pageCount == 2);
+  KJ_REQUIRE(pages.at(1) == std::string(pageSize, 'a') && pages.at(2) == std::string(pageSize, 'b'));
+}
+
 void packedPages(kj::WaitScope& wait) {
   Fake io;
   PartnerLog log("peer", io, 30000, io.limit, io);
   Record first{1}, second{2}, third{3};
-  first.frames = frame(4, 0, 'd') + frame(2, 0, 'b') + frame(1, 4, 'a');
-  second.frames = frame(2, 2, 'B');
-  third.frames = frame(3, 4, 'c');
+  first.frames = frame(4, 0, 'd') + frame(2, 0, 'b') + frame(3, 0, 'z') + frame(1, 4, 'a');
+  second.frames = frame(2, 0, 'x') + frame(2, 2, 'B');
+  third.frames = frame(3, 3, 'c');
   confirmed(first.send(log).wait(wait), 1);
   confirmed(second.send(log).wait(wait), 2);
   confirmed(third.send(log).wait(wait), 3);
@@ -731,9 +772,9 @@ void packedPages(kj::WaitScope& wait) {
   std::map<uint32_t, std::string> pages;
   auto data = io.read(bytes.size(), [&](uint64_t off, uint64_t len) { return bytes.substr(off, len); },
       [&](uint32_t n, std::string_view bytes) { pages[n] = bytes; });
-  KJ_REQUIRE(data.header.pageSize == pageSize && data.header.pageCount == 4);
+  KJ_REQUIRE(data.header.pageSize == pageSize && data.header.pageCount == 3);
   KJ_REQUIRE(data.header.first == first.number && data.header.last == third.number);
-  KJ_REQUIRE(data.header.preChecksum == first.pre && data.trailer.postChecksum == third.post);
+  KJ_REQUIRE(data.header.preChecksum == 0 && data.trailer.postChecksum == third.post);
   KJ_REQUIRE(data.header.timestampMs == third.time && pages.size() == 3);
   KJ_REQUIRE(pages.at(1) == std::string(pageSize, 'a') && pages.at(2) == std::string(pageSize, 'B'));
   KJ_REQUIRE(pages.at(3) == std::string(pageSize, 'c'));
@@ -743,7 +784,7 @@ void packedPages(kj::WaitScope& wait) {
 void damagedReplay(kj::WaitScope& wait) {
   Fake io;
   io.stream({db, shard.number, old, 0});
-  io.durable.push_back({db, shard.number, old, 2, 1, 2, {123, pageSize, frame(1, 1, 'x')}});
+  io.durable.push_back({db, shard.number, old, 2, checksumBit | 1, checksumBit | 2, {123, pageSize, frame(1, 1, 'x')}});
   PartnerLog log("peer", io, 30000, io.limit, io);
   gap(Record{3}.send(log).wait(wait), 0);
   fails(log.tick(90000), wait, "cannot upload across");
@@ -875,7 +916,7 @@ void manyStreams(kj::WaitScope& wait) {
   for (uint32_t i = 0; i < 9; ++i) {
     Database other{db.object, 20 + i};
     io.stream({other, shard.number, old, 0});
-    io.durable.push_back({other, shard.number, old, 1, 1, 2, {123, pageSize, frame(1, 1, 'x')}});
+    io.durable.push_back({other, shard.number, old, 1, 0, checksumBit | 1, {123, pageSize, frame(1, 1, 'x')}});
   }
   PartnerLog log("peer", io, 30000, io.limit, io);
   KJ_REQUIRE(io.recoveryPages == 0);
@@ -1288,6 +1329,7 @@ int main() {
   noticeDuringCreate(wait);
   lateCompletion(wait);
   maximumCommit(wait);
+  firstLogChecks(wait);
   packedPages(wait);
   damagedReplay(wait);
   missingSuffix(wait);

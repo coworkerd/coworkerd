@@ -262,6 +262,17 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
 
     auto changes = decode(size, chunk);
     if (!changes) return invalid;
+    // A range starting at commit one must stand alone, even if stored
+    // under a small-log name. decode() already excluded the lock page.
+    constexpr uint64_t checksumBit = uint64_t{1} << 63;
+    if (!(meta.post & checksumBit)) return invalid;
+    if (n == 1) {
+      auto count = changes->count;
+      auto lockPage = 0x40000000u / size + 1;
+      if (meta.pre != 0 || changes->pages.size() != count - (count >= lockPage)) return invalid;
+    } else if (!(meta.pre & checksumBit)) {
+      return invalid;
+    }
     auto matches = [&](const Commit& old) {
       return old.payload.unixMs == meta.time && old.preChecksum == meta.pre &&
           old.postChecksum == meta.post && old.payload.pageSize == size &&
