@@ -100,6 +100,7 @@ struct Gate {
 // A test codec makes the page sequence, complete byte count and header
 // arguments observable without choosing the production encoding.
 struct TestCodec: ltx::Codec {
+  bool uniformRuns = false;
   ltx::Format outputFormat() const override { return {3, 0}; }
 
   using Fields = std::array<uint64_t, 12>;
@@ -118,7 +119,13 @@ struct TestCodec: ltx::Codec {
       ++count;
       previous = page;
       emit({reinterpret_cast<const char*>(&page), sizeof(page)});
-      emit(bytes);
+      if (uniformRuns) {
+        // A whole uniform page is a single run of known length.
+        KJ_REQUIRE(std::all_of(bytes.begin(), bytes.end(), [&](char c) { return c == bytes.front(); }));
+        emit(bytes.substr(0, 1));
+      } else {
+        emit(bytes);
+      }
     });
     if (h.first == 1) {
       KJ_REQUIRE(count == h.pageCount - (h.pageCount >= lockPage));
@@ -134,10 +141,13 @@ struct TestCodec: ltx::Codec {
     std::memcpy(&post, range(size - sizeof(post), sizeof(post)).data(), sizeof(post));
     auto format = outputFormat();
     ltx::Header h{format.version, format.flags, uint32_t(f[0]), uint32_t(f[1]), f[2], f[3], f[4], int64_t(f[5])};
-    for (size_t off = sizeof(f); off < size - sizeof(post); off += sizeof(uint32_t) + h.pageSize) {
+    auto encodedSize = uniformRuns ? 1u : h.pageSize;
+    for (size_t off = sizeof(f); off < size - sizeof(post); off += sizeof(uint32_t) + encodedSize) {
       uint32_t n;
       std::memcpy(&n, range(off, sizeof(n)).data(), sizeof(n));
-      page(n, range(off + sizeof(n), h.pageSize));
+      auto image = range(off + sizeof(n), encodedSize);
+      if (uniformRuns) image.resize(h.pageSize, image.front());
+      page(n, image);
     }
     return {h, {}, {post, 0}};
   }
@@ -769,6 +779,25 @@ void indexedDrains(kj::WaitScope& wait) {
 
 void compressedBatch(kj::WaitScope& wait) {
   Fake io;
+  io.uniformRuns = true;
+  io.limit = 114;
+  PartnerLog log("peer", io, 30000, io.limit, io);
+  confirmed(Record{1}.send(log).wait(wait), 1);
+  confirmed(Record{2}.send(log).wait(wait), 2);
+  log.tick(90000).wait(wait);
+  KJ_REQUIRE(io.bucket.size() == 1 && io.bucket.front().second.size() == 114);
+  auto& bytes = io.bucket.front().second;
+  unsigned count = 0;
+  auto data = io.read(bytes.size(), [&](uint64_t off, uint64_t len) { return bytes.substr(off, len); },
+      [&](uint32_t n, std::string_view image) {
+    KJ_REQUIRE(n == count + 1 && image == std::string(pageSize, char(n)));
+    ++count;
+  });
+  KJ_REQUIRE(count == 2 && data.header.first == 1 && data.header.last == 2);
+}
+
+void replacedPage(kj::WaitScope& wait) {
+  Fake io;
   io.limit = 620;
   PartnerLog log("peer", io, 30000, io.limit, io);
   Record second{2};
@@ -1341,6 +1370,25 @@ void firstLogChecks(kj::WaitScope& wait) {
   KJ_REQUIRE(pages.at(1) == std::string(pageSize, 'a') && pages.at(2) == std::string(pageSize, 'b'));
 }
 
+// Bit-at-a-time CRC-64/ISO over the page number and image. Reconstruct
+// the sample database independently of the checksums echoed by the fake.
+uint64_t sampleChecksum(const std::map<uint32_t, std::string>& images) {
+  uint64_t combined = checksumBit;
+  for (auto& [n, image] : images) {
+    std::string input;
+    put32(input, n);
+    input += image;
+    uint64_t crc = UINT64_MAX;
+    for (unsigned char b : input) {
+      crc ^= b;
+      for (unsigned bit = 0; bit < 8; ++bit)
+        crc = (crc >> 1) ^ ((crc & 1) ? 0xd800000000000000ull : 0);
+    }
+    combined = checksumBit | (combined ^ ~crc);
+  }
+  return combined;
+}
+
 // Independently generated superfly/ltx v0.5.2 vectors from #590. These
 // check what reaches the codec. File parsing belongs to integration.
 void referenceInputs(kj::WaitScope& wait) {
@@ -1354,6 +1402,11 @@ void referenceInputs(kj::WaitScope& wait) {
   confirmed(first.send(log).wait(wait), 1);
   log.tick(90000).wait(wait);
 
+  auto& initial = io.bucket.front().second;
+  std::map<uint32_t, std::string> images;
+  auto snapshot = io.read(initial.size(), [&](uint64_t off, uint64_t len) { return initial.substr(off, len); },
+      [&](uint32_t n, std::string_view image) { images[n] = image; });
+  KJ_REQUIRE(snapshot.header.preChecksum == 0 && snapshot.trailer.postChecksum == sampleChecksum(images));
   Record second{2}, third{3};
   second.pre = second.post = third.pre = first.post;
   second.frames = frame(2, 2, 'B');
@@ -1370,11 +1423,13 @@ void referenceInputs(kj::WaitScope& wait) {
   auto sample = io.read(bytes.size(), [&](uint64_t off, uint64_t len) { return bytes.substr(off, len); },
       [&](uint32_t n, std::string_view image) {
     KJ_REQUIRE(n == 2 && image == third.frames.substr(24));
+    images[n] = image;
     ++count;
   });
   KJ_REQUIRE(count == 1 && sample.header.first == 2 && sample.header.last == 3);
   KJ_REQUIRE(sample.header.preChecksum == 0xad2dffe333333333ull);
   KJ_REQUIRE(sample.trailer.postChecksum == 0xdaae75b17a6d5ba6ull);
+  KJ_REQUIRE(sample.trailer.postChecksum == sampleChecksum(images));
 
   Record boundary{7, facet};
   boundary.wirePageSize = 65536;
@@ -1983,6 +2038,7 @@ int main() {
   isolatedSettlement(wait);
   indexedDrains(wait);
   compressedBatch(wait);
+  replacedPage(wait);
   overlappingAttempts(wait);
   abandonedAttempt(wait);
   retainedRepeat(wait);

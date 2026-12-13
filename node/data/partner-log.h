@@ -42,9 +42,15 @@ struct PartnerLimits {
   // At most two incomplete attempts per database across all terms.
   // Charge each incomplete transfer's entire declared size before
   // copying its first piece. Release on coverage, close or idle timeout.
+  // For example two concurrent imports near 64 MiB can consume nearly
+  // all 128 MiB. Small interrupted transfers can hit the count limit
+  // first. A lost connection frees its slots when the sinks disappear.
   uint64_t assemblyBytes = 128u << 20;
   uint64_t assemblyIdleMs = 90000;
   uint32_t assemblyCount = 1024;
+  // A busy database with 32 small writes will start a new batch on
+  // write 33. Imports of 5 MiB each will stage one commit at a time.
+  // Halve oversized encoded ranges until a single request fits.
   uint64_t stagingBytes = 8u << 20;
 };
 struct PartnerActivity {
