@@ -1479,8 +1479,20 @@ void transferDouble() {
   auto kept = store.headObject(key).wait(wait);
   KJ_REQUIRE(kept.has_value() && kept->etag == done->etag && kept->lastModifiedUnixMs == done->lastModifiedUnixMs);
   KJ_REQUIRE(store.getRange(key, 0, kept->size, kept->etag).wait(wait).bytes == "firstsecond");
-  KJ_REQUIRE(store.abortMultipart(key, rival).wait(wait));
+  // The client has not discarded anything on its own. Discard only
+  // the losing ID after the exact probe, leaving a newer upload alone.
   auto c = store.beginMultipart(key).wait(wait);
+  auto loser = store.listMultipartPage(key).wait(wait);
+  KJ_REQUIRE(loser.uploads.size() == 1 && loser.uploads[0].key == key &&
+      loser.uploads[0].uploadId == rival && loser.nextUploadId == rival);
+  KJ_REQUIRE(store.abortMultipart(key, rival).wait(wait));
+  auto survivor = store.listMultipartPage(key).wait(wait);
+  KJ_REQUIRE(survivor.uploads.size() == 1 && survivor.uploads[0].uploadId == c &&
+      survivor.nextKey.empty());
+  auto after = store.headObject(key).wait(wait);
+  KJ_REQUIRE(after.has_value() && after->etag == kept->etag &&
+      after->lastModifiedUnixMs == kept->lastModifiedUnixMs && after->size == kept->size);
+  KJ_REQUIRE(store.getRange(key, 0, after->size, after->etag).wait(wait).bytes == "firstsecond");
   store.loseAbortReply.insert(c);
   auto lostAbort = kj::runCatchingExceptions([&] { store.abortMultipart(key, c).wait(wait); });
   KJ_REQUIRE(isWriteOutcomeUnknown(KJ_REQUIRE_NONNULL(lostAbort)));
