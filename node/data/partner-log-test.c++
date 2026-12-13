@@ -1000,6 +1000,10 @@ void firstLogChecks(kj::WaitScope& wait) {
     first.wirePageSize = size;
     refused(first.send(log).wait(wait), PartnerReply::INVALID);
   }
+  Record jump{7};
+  jump.proven = true;
+  jump.pre = 0;
+  refused(jump.send(log).wait(wait), PartnerReply::INVALID);
   first.wirePageSize = pageSize;
   first.frames = frame(0x40000000u / pageSize + 1, 1, 'x');
   refused(first.send(log).wait(wait), PartnerReply::INVALID);
@@ -1027,6 +1031,67 @@ void firstLogChecks(kj::WaitScope& wait) {
   KJ_REQUIRE(result.header.first == 1 && result.header.last == 1 && result.header.preChecksum == 0);
   KJ_REQUIRE(result.trailer.postChecksum == first.post && result.header.pageCount == 2);
   KJ_REQUIRE(pages.at(1) == std::string(pageSize, 'a') && pages.at(2) == std::string(pageSize, 'b'));
+}
+
+// Independently generated superfly/ltx v0.5.2 vectors from #590. These
+// check what reaches the codec. File parsing belongs to integration.
+void referenceInputs(kj::WaitScope& wait) {
+  Fake io;
+  io.limit = 140000;
+  PartnerLog log("peer", io, 30000, io.limit, io);
+  Record first{1};
+  first.frames = frame(2, 0, 'B') + frame(1, 2, 'A');
+  first.time = 1700000000123;
+  first.post = 0xad2dffe333333333ull;
+  confirmed(first.send(log).wait(wait), 1);
+  log.tick(90000).wait(wait);
+
+  Record second{2}, third{3};
+  second.pre = second.post = third.pre = first.post;
+  second.frames = frame(2, 2, 'B');
+  third.time = 1700000001123;
+  third.post = 0xdaae75b17a6d5ba6ull;
+  third.frames = frame(2, 2, 0);
+  for (size_t i = 0; i < pageSize; ++i) third.frames[24 + i] = char((i * i) >> 3);
+  confirmed(second.send(log).wait(wait), 2);
+  confirmed(third.send(log).wait(wait), 3);
+  log.tick(90000).wait(wait);
+  KJ_REQUIRE(io.bucket.size() == 2);
+  auto& bytes = io.bucket.back().second;
+  unsigned count = 0;
+  auto sample = io.read(bytes.size(), [&](uint64_t off, uint64_t len) { return bytes.substr(off, len); },
+      [&](uint32_t n, std::string_view image) {
+    KJ_REQUIRE(n == 2 && image == third.frames.substr(24));
+    ++count;
+  });
+  KJ_REQUIRE(count == 1 && sample.header.first == 2 && sample.header.last == 3);
+  KJ_REQUIRE(sample.header.preChecksum == 0xad2dffe333333333ull);
+  KJ_REQUIRE(sample.trailer.postChecksum == 0xdaae75b17a6d5ba6ull);
+
+  Record boundary{7, facet};
+  boundary.wirePageSize = 65536;
+  boundary.proven = true;
+  boundary.pre = 0xfa5e2a4dfdf12cb0ull;
+  boundary.post = 0x951761a9bf74c5caull;
+  boundary.time = 1700000007123;
+  boundary.frames.clear();
+  for (uint32_t n : {16384u, 16386u}) {
+    put32(boundary.frames, n);
+    put32(boundary.frames, n == 16384 ? 0 : n);
+    boundary.frames.append(16, 0);
+    boundary.frames.append(65536, n == 16384 ? 'L' : 'R');
+  }
+  confirmed(boundary.send(log).wait(wait), 7, facet);
+  log.tick(90000).wait(wait);
+  auto& file = io.bucket.back().second;
+  std::vector<uint32_t> pages;
+  auto lock = io.read(file.size(), [&](uint64_t off, uint64_t len) { return file.substr(off, len); },
+      [&](uint32_t n, std::string_view image) {
+    pages.push_back(n);
+    KJ_REQUIRE(image == std::string(65536, n == 16384 ? 'L' : 'R'));
+  });
+  KJ_REQUIRE(pages.size() == 2 && pages.front() == 16384 && pages.back() == 16386);
+  KJ_REQUIRE(lock.header.preChecksum == boundary.pre && lock.trailer.postChecksum == boundary.post);
 }
 
 void packedPages(kj::WaitScope& wait) {
@@ -1616,6 +1681,7 @@ int main() {
   lateCompletion(wait);
   maximumCommit(wait);
   firstLogChecks(wait);
+  referenceInputs(wait);
   packedPages(wait);
   damagedReplay(wait);
   missingSuffix(wait);
