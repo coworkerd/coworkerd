@@ -282,7 +282,7 @@ struct OwnerLog::State final : kj::TaskSet::ErrorHandler {
     bool covers(const PendingAdmission& issuer, uint64_t bytes) const override {
       auto log = dynamic_cast<const OwnerLog*>(&issuer);
       return log && owner.lock() == log->state->ledger && bytes <= charge->bytes &&
-          log->state->active() && !log->state->diskFailed;
+          log->state->active() && !log->state->diskFailed && !log->state->registrationError;
     }
     void consume(uint64_t number) {
       upload->commit(number);
@@ -332,7 +332,9 @@ struct OwnerLog::State final : kj::TaskSet::ErrorHandler {
   // Each prefix is cumulative. The tail includes confirmed entries until
   // the uploader verifies them. A pending flush is never uploadable.
   uint64_t bucket, confirmed, local;
+  uint64_t flushed;
   bool facetReady, registering = false;
+  std::optional<kj::Exception> registrationError;
   bool retryScheduled = false;
   bool diskFailed = false;
   std::deque<Entry> tail;
@@ -344,7 +346,7 @@ struct OwnerLog::State final : kj::TaskSet::ErrorHandler {
       : db(std::move(database)), shard(r.shard.number), term{WRITE_GENERATION, r.number}, record(std::move(r)),
         sums(sums), io(io), node(node), limits(bound), cache(recover(recovered, std::move(sidecar), io, sums)),
         checksum(recovered.checksum), bucket(recovered.through), confirmed(bucket), local(bucket),
-        facetReady(db.number == 0) {
+        flushed(bucket), facetReady(db.number == 0) {
     if (term.number == 0 || record.shard.namespaceId != db.object.namespaceId ||
         record.confirmations > record.partners.size() ||
         (record.confirmations == 0) != record.partners.empty()) {
@@ -416,7 +418,7 @@ struct OwnerLog::State final : kj::TaskSet::ErrorHandler {
     }));
   }
 
-  void advance(uint64_t through, bool fromBucket = false) {
+  void advance(uint64_t through) {
     auto previous = confirmed;
     while (confirmed < through) {
       auto& entry = at(confirmed + 1);
@@ -429,7 +431,7 @@ struct OwnerLog::State final : kj::TaskSet::ErrorHandler {
       ledger->release(entry.charge);
       entry.reply = nullptr;
     }
-    if (confirmed > previous && !fromBucket) node.confirmed(db, term, confirmed);
+    if (confirmed > previous) node.confirmed(db, term, confirmed);
   }
 
   void acknowledge(Partner& peer, uint64_t through) {
@@ -476,7 +478,11 @@ struct OwnerLog::State final : kj::TaskSet::ErrorHandler {
 
   void landed(uint64_t number) {
     at(number).flushed = true;
-    if (number != local + 1) return;
+    if (number != flushed + 1) return;
+    do { ++flushed; } while (flushed < last() && at(flushed + 1).flushed);
+    // The registry gates external visibility. Without partners the
+    // local flush itself is sufficient evidence for the client.
+    if (partners.empty()) advance(flushed);
     expose();
   }
 
@@ -484,7 +490,7 @@ struct OwnerLog::State final : kj::TaskSet::ErrorHandler {
     // This prefix feeds both peer sends and the uploader. Hold all later
     // flushes behind the first until the adapter proves the facet entry.
     if (!facetReady) {
-      if (registering || !active()) return;
+      if (registering || registrationError || !active()) return;
       registering = true;
       auto registration = kj::evalNow([this]() { return io.ensureFacet(db, term); });
       tasks.add(registration.then([this]() {
@@ -492,17 +498,22 @@ struct OwnerLog::State final : kj::TaskSet::ErrorHandler {
         if (!active()) return;
         facetReady = true;
         expose();
-      }, [this](kj::Exception&&) {
+      }, [this](kj::Exception&& error) {
         registering = false;
-        scheduleRetry();
+        if (error.getType() == kj::Exception::Type::DISCONNECTED) {
+          scheduleRetry();
+          return;
+        }
+        registrationError.emplace(kj::mv(error));
+        for (auto& entry : tail) {
+          if (entry.reply) entry.reply->reject(registrationError->clone());
+        }
       }));
       return;
     }
 
-    do { ++local; } while (local < last() && at(local + 1).flushed);
-    if (partners.empty()) {
-      advance(local);
-    } else {
+    local = flushed;
+    if (!partners.empty()) {
       // A stream opened mid-history starts with the verified recovered
       // bucket prefix. Give partners evidence before sending its suffix.
       notify();
@@ -525,7 +536,7 @@ Pending OwnerLog::pending() const {
 
 Admission OwnerLog::reserve(uint64_t bytes) {
   auto& s = *state;
-  if (!s.active() || s.diskFailed) return Refusal::TERM_INACTIVE;
+  if (!s.active() || s.diskFailed || s.registrationError) return Refusal::TERM_INACTIVE;
   auto now = s.io.monotonicMs();
   auto p = s.ledger->pending(now);
   if (p.bytes >= s.limits.bytes || bytes > s.limits.bytes - p.bytes) return Refusal::PENDING_BYTES;
@@ -595,8 +606,14 @@ void OwnerLog::uploaded(const FileKey& key) {
   // durable before the file. A gap or an expired lease proves no prefix.
   if (key.database != s.db || f.term != s.term || !dataRange(f) ||
       f.end <= s.bucket || f.end > s.local || f.start > s.bucket + 1 || !s.active()) return;
-  s.advance(f.end, true);
-  if (s.confirmed < f.end) return;
+  // The store answered in the live epoch. Expiry between individual
+  // client replies cannot undo that coverage or confirm another request.
+  s.advance(f.end);
+  while (s.confirmed < f.end) {
+    auto& entry = s.at(++s.confirmed);
+    entry.reply->fulfill(Confirmation::NOT_CONFIRMED);
+    s.ledger->release(entry.charge);
+  }
   for (auto& [name, peer] : s.partners) {
     peer.retire(f.end);
     peer.refused.reset();
@@ -628,6 +645,7 @@ void OwnerLog::resume(std::string name, rpc::Position::Reader pos) {
 
 std::vector<Commit> OwnerLog::unuploaded(uint64_t after, uint32_t limit) const {
   auto& s = *state;
+  if (s.registrationError) kj::throwRecoverableException(s.registrationError->clone());
   std::vector<Commit> result;
   auto cursor = std::max(s.bucket, after);
   if (cursor >= s.local) return result;

@@ -144,6 +144,7 @@ struct Disk final : OwnerIO {
   bool lease = true;
   mutable uint64_t membershipEpoch = 3;
   mutable bool expireOnRead = false;
+  mutable unsigned readsToExpiry = 0;
   std::unique_ptr<NodeUploadBudget> budget = makeNodeUploadBudget(UINT64_MAX);
   std::map<std::string, std::vector<bool>> proof;
   std::string recovered;
@@ -212,7 +213,7 @@ struct Disk final : OwnerIO {
   }
 
   uint64_t monotonicMs() const override {
-    if (std::exchange(expireOnRead, false)) ++membershipEpoch;
+    if (std::exchange(expireOnRead, false) || (readsToExpiry && !--readsToExpiry)) ++membershipEpoch;
     return now;
   }
 
@@ -637,6 +638,42 @@ void nodeRecovery() {
   KJ_REQUIRE(!smaller->reserve(facet, first, 9));
 }
 
+void coverageExpiresBetweenReplies(kj::WaitScope& wait) {
+  Disk disk;
+  disk.budget = makeNodeUploadBudget(2 * recordSize);
+  auto log = makeLog(disk, record(2));
+  auto a = append(log, writePage());
+  auto b = append(log, writePage('b'));
+  disk.land(0, wait);
+  disk.land(1, wait);
+  disk.readsToExpiry = 2;
+  log.uploaded(file(root, first, 2));
+  KJ_REQUIRE(a.wait(wait) == yes && b.wait(wait) == no && disk.notices.empty());
+  KJ_REQUIRE(log.pending().count == 0 && log.unuploaded(0, 2).empty());
+  auto other = disk.budget->reserve(facet, nextTerm, 2 * recordSize);
+  KJ_REQUIRE(bool(other));
+  log.uploaded(file(root, first, 2));
+  KJ_REQUIRE(!disk.budget->reserve(facet, nextTerm, 1));
+}
+
+void facetMismatch(kj::WaitScope& wait) {
+  Disk disk;
+  disk.holdRegistration = true;
+  auto log = makeLog(disk, record(2), facet);
+  auto a = append(log, writePage(), 5000);
+  disk.land(0, wait);
+  disk.registrations.front()->reject(KJ_EXCEPTION(FAILED, "registry mismatch"));
+  wait.poll();
+  KJ_REQUIRE(a.poll(wait));
+  auto failure = kj::runCatchingExceptions([&]() { (void)a.wait(wait); });
+  KJ_REQUIRE(failure != nullptr);
+  auto uploadError = kj::runCatchingExceptions([&]() { (void)log.unuploaded(0, 1); });
+  KJ_REQUIRE(uploadError != nullptr);
+  disk.advance(3010);
+  wait.poll();
+  KJ_REQUIRE(!canAdmit(log, 1) && disk.registrations.size() == 1 && disk.sent.empty());
+}
+
 void noticeFailure(kj::WaitScope& wait) {
   Disk disk;
   disk.failNotice = true;
@@ -866,9 +903,10 @@ void lastLeaseCheck(kj::WaitScope& wait) {
     if (source == 0) disk.land(0, wait);
     if (source == 1) ack(log, "p", 1);
     if (source == 2) log.uploaded(file(root, first, 1));
-    KJ_REQUIRE(disk.membershipEpoch == 4 && !reply.poll(wait) && disk.notices.empty());
+    KJ_REQUIRE(disk.membershipEpoch == 4 && disk.notices.empty());
+    if (source != 2) { KJ_REQUIRE(!reply.poll(wait)); }
     disk.advance(100);
-    KJ_REQUIRE(reply.wait(wait) == no && log.pending().count == 1);
+    KJ_REQUIRE(reply.wait(wait) == no && log.pending().count == (source == 2 ? 0 : 1));
   }
 }
 
@@ -1013,12 +1051,15 @@ void facetRegistration(kj::WaitScope& wait) {
 
   Disk solo;
   solo.holdRegistration = true;
-  auto single = makeLog(solo, record(1), facet);
+  auto single = makeLog(solo, record(1), facet, 9);
   auto reply = append(single, writePage());
   solo.land(0, wait);
-  KJ_REQUIRE(single.unuploaded(0, 3).empty() && !reply.poll(wait));
+  KJ_REQUIRE(reply.wait(wait) == yes && single.unuploaded(0, 3).empty());
+  solo.advance(200);
+  KJ_REQUIRE(single.unuploaded(0, 3).empty() && solo.sent.empty());
   solo.registrations.at(0)->fulfill();
-  KJ_REQUIRE(reply.wait(wait) == yes && single.unuploaded(0, 3).size() == 1);
+  wait.poll();
+  KJ_REQUIRE(single.unuploaded(0, 3).at(0).number == 10);
 }
 
 void independentFacets(kj::WaitScope& wait) {
@@ -1307,6 +1348,8 @@ void limitsAndTimeouts(kj::WaitScope& wait) {
 int main() {
   kj::EventLoop loop;
   kj::WaitScope wait(loop);
+  coverageExpiresBetweenReplies(wait);
+  facetMismatch(wait);
   noticeFailure(wait);
   retryPressure(wait);
   cancelCovered(wait);
