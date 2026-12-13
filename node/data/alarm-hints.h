@@ -1,16 +1,15 @@
 #pragma once
 
 #include "keys.h"
+#include "object-store.h"
 
 #include <kj/async.h>
 
 #include <cstdint>
+#include <memory>
 #include <optional>
+#include <string>
 #include <vector>
-
-namespace coworkerd {
-class ObjectStore;
-}
 
 // docs/durable-data-format.md §§2, 4.1, 6.3 steps 5–6, 11. The database decides
 // whether an alarm fires. A stale hint can only cause an extra wake-up.
@@ -20,27 +19,51 @@ class ObjectStore;
 // grants ownership. Check the term before publishing or dispatching.
 namespace coworkerd::data {
 
-// After OPEN the fake records each database visited and supplies the actual
-// alarm, including cancellation and a commit immediately before takeover.
+// Fakes delay one create or delete across a term change. Each name is
+// immutable. Its body carries only the format number. A create that finds
+// its exact name already present succeeds. Never overwrite another hint.
+class HintStore {
+public:
+  virtual ~HintStore() = default;
+  virtual kj::Promise<void> createOnce(AlarmHint) = 0;
+  virtual kj::Promise<ObjectListingPage> list(Shard, std::string continuation) = 0;
+  virtual kj::Promise<bool> latest(Shard, Term) = 0;
+  virtual kj::Promise<void> remove(AlarmHint) = 0;
+};
+
+// The store outlives the adapter. Supply state::formatOnlyBody for the
+// supported format, as for facet deletion. No alarm data lives in the body.
+std::unique_ptr<HintStore> makeHintStore(ObjectStore&, std::string formatBody);
+
+struct AlarmState {
+  uint64_t commit;  // last commit both read and in the bucket at this position
+  std::optional<uint64_t> dueUnixMs;  // zero means due now, nullopt means unset
+};
 class AlarmSource {
 public:
   virtual ~AlarmSource() = default;
-  // Resolve the namespace before opening. An unavailable database fails
-  // the promise and leaves its hint for retry. Recheck ownership on return.
-  virtual kj::Promise<std::optional<int64_t>> readAlarm(Database) = 0;
-  virtual bool stillOwner(const Shard&, Term) = 0;
+  // Open only database zero after OPEN. The database decides whether to
+  // fire. A failed read leaves all hints for retry. Fakes can race a clear
+  // with a late hint. Recheck authority after every await.
+  virtual kj::Promise<AlarmState> readAlarm(Object, Term) = 0;
+  virtual bool stillOwner(const Shard&, Term) const = 0;
+  virtual bool cutAnswered(const Object&, Term) const = 0;
 };
 
-// The full database number identifies the alarm, including for facets.
-// Zero is due immediately. Only nullopt removes the hint. Keep this
-// distinction through publication, discovery and dispatch. The legacy
-// root-only path clears or rejects zero and cannot carry these hints.
-kj::Promise<void> publishHint(ObjectStore&, AlarmSource&, Shard, Database, Term, std::optional<int64_t> unixMs);
-// Before OPEN, durably write atUnixMs = 0 for each database in this page.
-// Bound concurrent writes. Replays may overwrite later hints. Preserve
-// separate alarms for different facets of the same object.
-// Never open databases here. After OPEN, normal alarm processing reads the
-// actual alarm and rewrites or removes the hint.
-kj::Promise<void> markDue(ObjectStore&, Shard, std::vector<Database> page);
+// Before uploading a log, await the owner's exact hints or the partner's
+// due-now hint at the last commit uploaded (§4.1). No facet can set an alarm.
+kj::Promise<void> publishHint(HintStore&, AlarmHint);
+// Before OPEN write under the successor's term, commit 0, due 0 for each
+// object's own database in the page. Skip facets. Never open a database.
+kj::Promise<void> markDue(HintStore&, Shard, Term successor, std::vector<Database> page);
+// Ignore unknown names. Across pages wake on the earliest due time among
+// all hints of an object, independently of the ordering of their positions.
+kj::Promise<void> wakeDue(HintStore&, AlarmSource&, Shard, Term, uint64_t nowUnixMs);
+// Only after the cut for database zero is answered. At the owner's term and
+// last commit read from the bucket, first ensure the exact hint if set,
+// then confirm latest in the bucket, then delete only OTHER hints at or
+// below that position. Leave later positions alone. Check the lease before
+// every mutation. A hint at another position with equal time cannot stand in.
+kj::Promise<void> reconcileHints(HintStore&, AlarmSource&, Shard, Object, Term, AlarmState);
 
 }  // namespace coworkerd::data

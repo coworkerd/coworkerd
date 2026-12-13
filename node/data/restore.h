@@ -9,6 +9,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <variant>
 
 // docs/durable-data-format.md §10 and docs/bucket-format.md §§6.1, 8–9.
 // Restore only at kept file ends. The last commit's wall time selects files,
@@ -18,6 +19,11 @@ namespace coworkerd::data {
 struct Bookmark {
   Database database;
   uint64_t through, checksum;
+};
+struct RestoreRequest {
+  std::string sourceNamespaceId;
+  std::variant<int64_t, Bookmark> requested;  // Unix milliseconds or bookmark
+  Bookmark resolved;
 };
 struct KeptFile {
   File file;
@@ -30,21 +36,27 @@ struct KeptFile {
 std::optional<Bookmark> restorePoint(const Database&, std::span<const KeptFile> page, int64_t targetUnixMs,
     std::optional<Bookmark> best);
 
+// Require two successive complete listings with identical names. Exclude
+// covered files once retention expires, even when they are still listed.
 // Fake a lost answer at every step. Require source and target in the
 // same tenant. Register a random target and commit the restoring entry
-// before writing any data. A retry recovers
-// that same id for the same source and intent. Reject a different intent
+// before writing any data. A retry recovers its id and resolved position
+// for the same source and request. Reject a different intent
 // and recheck the reservation before activation. Never serve an entry marked as
 // restoring. Only after replay and verification reach the bookmark may
 // activate remove that mark in a later revision. Abandon via normal deletion.
 class RestoreIO {
 public:
   virtual ~RestoreIO() = default;
-  virtual kj::Promise<Database> reserve(std::string tenantId, std::string name, Bookmark) = 0;
+  struct Reservation {
+    Database target;
+    Bookmark resolved;
+  };
+  virtual kj::Promise<Reservation> reserve(std::string tenantId, std::string name, RestoreRequest) = 0;
   virtual kj::Promise<void> copy(Bookmark, Database target) = 0;
   virtual kj::Promise<void> activate(Database target) = 0;
 };
 
-kj::Promise<Database> restore(RestoreIO&, std::string tenantId, std::string name, Bookmark);
+kj::Promise<Database> restore(RestoreIO&, std::string tenantId, std::string name, RestoreRequest);
 
 }  // namespace coworkerd::data

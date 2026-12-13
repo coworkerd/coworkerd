@@ -18,6 +18,7 @@ struct Credential {
   std::string tenantId, keyId, scope, secretHash, description;
   uint64_t createdUnixMs, expiresUnixMs;
 };
+// cwk_<tenant id>_<key id>_<secret> with 64 lowercase hex digits for the secret (§10).
 struct Token {
   std::string tenantId, keyId, secret;
 };

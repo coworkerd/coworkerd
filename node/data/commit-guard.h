@@ -15,10 +15,15 @@ namespace coworkerd::data {
 struct PendingLimits {
   uint64_t bytes, count, ageMs;
 };
+// Per database. Defaults are 128 MiB of whole records, 1,024 records and
+// confirmTimeoutMs. Large writes behind slow flushes hit bytes, tiny writes
+// behind one stall hit count, and a single missing reply can hit age.
+PendingLimits defaultPendingLimits(uint64_t confirmTimeoutMs);
 struct Pending {
   uint64_t bytes, count, oldestAgeMs;
 };
-enum class Refusal { QUOTA, OBJECT_SIZE, RECORD_SIZE, PENDING_BYTES, PENDING_COUNT, PENDING_AGE, TERM_INACTIVE };
+enum class Refusal { QUOTA, OBJECT_SIZE, RECORD_SIZE, PENDING_BYTES, PENDING_COUNT, PENDING_AGE,
+                     NODE_UNUPLOADED_BYTES, TERM_INACTIVE };
 
 // The owner alone accounts for pending work. Include concurrent reservations
 // in the atomic limit check. A ticket carries no commit number. Destroying an
@@ -72,6 +77,8 @@ struct ReservedCommit {
   std::unique_ptr<GrowthHold> growth;
   Ticket pending;
 };
+// The single PendingAdmission::reserve obtains both the per-database
+// allowance and node upload headroom. Never debit the node again here.
 // Reserve both resources or return neither. Pass pending to the owner only
 // once SQLite commits. Refusal, cancellation and rollback release both.
 std::variant<ReservedCommit, Refusal> reserveCommit(const Database&, const ProposedCommit&,

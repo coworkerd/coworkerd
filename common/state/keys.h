@@ -54,11 +54,6 @@ struct HourlyUsageKey {
   std::string nodeId, hour;
   bool operator==(const HourlyUsageKey&) const = default;
 };
-struct LegacySegmentKey {
-  std::string nodeId;
-  uint64_t epoch, segment;
-  bool operator==(const LegacySegmentKey&) const = default;
-};
 struct DurableUsageKey {
   std::string nodeId;
   bool operator==(const DurableUsageKey&) const = default;
@@ -97,7 +92,7 @@ struct NamespaceKey {
 };
 
 using Key = std::variant<Marker, FeatureKey, ChangeKey, CleanupKey, RetiredNodeKey, DurableUsageKey,
-    MemberKey, ControlPlaneKey, ProbeKey, HourlyUsageKey, LegacySegmentKey,
+    MemberKey, ControlPlaneKey, ProbeKey, HourlyUsageKey,
     TenantIdKey, HostnameKey, ManifestKey, CodeKey, CredentialKey, NamespaceKey>;
 std::string key(const Key&);
 std::optional<Key> parseKey(std::string_view);
@@ -119,8 +114,6 @@ std::string controlPlanePrefix();
 std::string nodesPrefix();
 std::string nodePrefix(const std::string& nodeId);
 std::string usagePrefix(const std::string& nodeId);
-std::string legacyLogPrefix(const std::string& nodeId);
-std::string legacyEpochPrefix(const std::string& nodeId, uint64_t epoch);
 std::string tenantIdsPrefix();
 std::string hostnamePrefix(const std::string& hostname);
 std::string tenantsPrefix();

@@ -47,8 +47,12 @@ struct CreatedRevision {
 struct Publication {
   Revision revision;
   state::ChangeKey changeKey;
-  std::optional<std::string> baseEtag;  // absent only for revision one
-  std::optional<std::string> createdEtag;
+  std::string bytes;  // exact create body, including revision.manifest.computation
+  // Relative to the base revision, including reused objects not uploaded
+  // by this request. Own the bytes and ids needed for step 3 across awaits.
+  std::vector<state::CodeObject> addedContent;
+  std::vector<state::NamespaceRegistration> addedRegistrations;
+  bool confirmed = false;
 };
 struct LateRevision {
   state::ManifestKey key;  // conflict requiring a fresh read, outcome uncertain
@@ -69,6 +73,7 @@ public:
   // Refuse incompatible rewrites and multiple writers without reliable
   // conditional creation. Fakes may change features between attempts.
   virtual kj::Promise<void> checkWriter() = 0;
+  virtual state::ComputationId randomComputation() = 0;
   virtual kj::Promise<bool> registered(std::string tenantId) = 0;
   virtual kj::Promise<bool> deleted(std::string tenantId) = 0;
   virtual kj::Promise<std::optional<uint64_t>> current(std::string tenantId) = 0;
@@ -82,6 +87,12 @@ public:
   // Missing age metadata fails fetch. On refresh, upload must put the same
   // verified bytes even if the hash already exists.
   virtual uint64_t sweepAgeMs() const = 0;
+  // Read the store age of this exact key, including new registrations.
+  // Only absence gives nullopt. Missing clock evidence fails the operation.
+  virtual kj::Promise<std::optional<uint64_t>> ageMs(state::Key) = 0;
+  // Bound elapsed local time during the sweep, never the age of an object.
+  virtual uint64_t monotonicMs() const = 0;
+  virtual uint64_t sweepWindowMs() const = 0;
   virtual kj::Promise<void> upload(state::CodeObject) = 0;
   virtual kj::Promise<std::optional<StoredCode>> fetch(state::CodeKey) = 0;
   // Validate quotas and return the complete deterministic encoding, writer
@@ -90,9 +101,16 @@ public:
   virtual kj::Promise<CreatedRevision> createRevision(state::ManifestKey, std::string bytes) = 0;
   virtual kj::Promise<void> publishCurrent(state::ManifestKey) = 0;
   virtual kj::Promise<MaintenancePage> scan(std::string tenantId, std::string continuation, uint32_t limit) = 0;
-  // Walk this tenant's full content closure across every retained revision,
-  // including the current one. An uncertain check fails the promise.
-  virtual kj::Promise<bool> stillReferenced(state::Key) = 0;
+  // Separate liveness tests. Resolve the latest manifest by §5 and walk
+  // its complete content graph. Check registrations across all retained
+  // revisions and check the data prefix separately. Fail on uncertainty.
+  virtual kj::Promise<bool> latestReferences(state::CodeKey) = 0;
+  virtual kj::Promise<bool> retainedReferences(std::string namespaceId) = 0;
+  virtual kj::Promise<bool> dataEmpty(std::string namespaceId) = 0;
+  virtual void reportMissing(std::string tenantId, std::string worker, std::string version,
+      state::CodeKey missing) = 0;
+  virtual void reportDeleted(std::string tenantId, std::string namespaceId) = 0;
+  // Exactly one DELETE, including on a lost answer. No adapter retries.
   virtual kj::Promise<void> remove(state::Key) = 0;
 };
 
@@ -101,28 +119,35 @@ public:
   TenantStore(TenantStorage&, state::NamespaceStore&, state::ClaimStore&, state::ChangeStore&,
       state::ChangeKey nextChange, state::ManifestLimits, const state::ContentGraph&);
   ~TenantStore();
-  // Check registration and deletion. List after current in one request and
-  // take the largest revision, including the hint if it exists. With no
-  // hint or a missing target list the tenant's entire manifest directory.
-  // Never stop on a gap. Only definite absence yields nullopt.
+  // Check registration and deletion. Read the hinted revision, then list
+  // all names after it. Read the largest successor and repeat until the
+  // listing after a read finds none. With a missing hint or target list
+  // from the start. Never stop at a gap. Check the deleted mark again
+  // after the final listing, even if empty. Only a proven miss is absent.
   kj::Promise<std::optional<state::Manifest>> read(std::string tenantId);
 
-  // Register namespaces and check the tenant id on every registration.
-  // Verify the full code closure under the tenant. Before committing,
-  // re-upload each object that no earlier revision references and whose
-  // store age exceeds half the sweep age. Revalidate on a new proposal.
-  // Store the exact proposal in attempt before creating the next revision.
-  // The caller retains this context for one logical edit across awaits and
-  // retries. Compare all bytes on read-back. Absence cannot rule out a late
-  // create: retry only that identity. Only a proven different winner permits
-  // rerunning Edit and revalidating. After creation confirm the predecessor
-  // still has baseEtag. For revision one confirm it is the directory maximum.
-  // Failed confirmation returns LateRevision. The caller rereads. Never
-  // delete the proposal or publish claims, current or changes on this path.
-  // A successor may already depend on it. On success finish those steps
-  // without reapplying the mutation.
-  // With lost context after restart, repair facts under a new writer id.
-  // The change list cannot deduplicate an arbitrary edit across restarts.
+  // Check every namespace's tenant and verify the full content graph.
+  // Compare with the base revision. Before dispatch, refresh newly referenced
+  // objects older than half the sweep age and replace equally old new
+  // registrations with fresh random ids throughout the proposal (§6.1).
+  // Revalidate preparation if half the age elapses before dispatch.
+  //
+  // Draw 128 fresh bits per computation, including after a proven conflict.
+  // The caller retains attempt for one logical edit across awaits. Preserve
+  // the exact bytes from dispatch. Resolve an uncertain create by reading
+  // back all bytes or resending those bytes. Absence cannot exclude a late
+  // create. Never change ids or rerun Edit on an unresolved attempt.
+  // For every revision including 1, list strictly after it to the end or
+  // the second revision found. Zero or one confirms. Two means LateRevision:
+  // reread, never delete or proceed to step 3. It may already be history.
+  //
+  // Record confirmation before step 3. Resume only unfinished work in this
+  // process. Recheck every added object and registration. Re-upload missing
+  // bytes. For a newly marked registration, remove just that id by a fresh
+  // revision preserving concurrent changes and fail the request. Otherwise
+  // complete claims, current and change entry before reporting success.
+  // Across restart the next write repairs claims and nodes recheck state.
+  // The change list cannot deduplicate arbitrary edits.
   kj::Promise<CommitResult> commit(std::string tenantId, Edit, std::optional<Publication>& attempt);
   kj::Promise<TenantPage> list(std::string continuation, uint32_t limit);
   // Keep at least the latest two. Remove all older revisions, including
@@ -132,12 +157,15 @@ public:
   kj::Promise<void> prune(std::string tenantId, uint64_t keep);
   // Administrative pages only. Filter deleted registrations. Restore hints
   // from facts. Return the next continuation, empty at the end.
-  // For staged code and orphan registrations, age and a fresh reference
-  // check alone cannot exclude concurrent reuse. Defer physical removal
-  // without proof that all writers, including delayed creates, are excluded
-  // through completion of the delete. A timeout gives no such proof.
-  // Reclaim registrations through the namespace deletion flow (§9).
   kj::Promise<std::string> repair(std::string tenantId, std::string continuation, uint32_t limit);
+  // Report versions with missing objects by name and references to marked
+  // registrations each round. For every candidate re-read store age first
+  // (strictly older than sweepAgeMs), then sample liveness last. Delete code
+  // only outside the latest revision's closure. Mark a registration only
+  // with an empty data prefix and no retained reference, then follow §9.
+  // Measure from the start of the age check using monotonicMs. If outside
+  // sweepWindowMs restart this candidate. Send once. A late delete can
+  // still race step 3, hence the reports even for previously checked keys.
   kj::Promise<std::string> sweep(std::string tenantId, std::string continuation, uint32_t limit);
 
 private:

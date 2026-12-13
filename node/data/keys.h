@@ -53,11 +53,24 @@ struct OwnerHint {
   bool operator==(const OwnerHint&) const = default;
 };
 
-// The existing /0 name is the object's root hint (§2).
+// Immutable hints name only database zero (§11). A commit of zero precedes
+// the first commit. A due time of zero means wake immediately.
 struct AlarmHint {
   Shard shard;
   std::string objectId;
+  Term term;
+  uint64_t commit, dueUnixMs;
   bool operator==(const AlarmHint&) const = default;
+};
+
+// The existing discovery locator is a clue, outside the fixed format (§11).
+struct AlarmLocator {
+  std::string nodeId;
+  uint64_t memberEpoch;
+  Shard shard;
+  uint64_t shardEpoch;
+  std::string presence;
+  bool operator==(const AlarmLocator&) const = default;
 };
 
 struct FacetKey {
@@ -73,6 +86,7 @@ struct File {
   Kind kind;
   uint64_t start, end;
   Term term;
+  std::optional<Term> previousCut = std::nullopt;  // CUT only, absent encodes the zero pair
   bool operator==(const File&) const = default;
 };
 
@@ -86,6 +100,10 @@ std::string namespacePrefix(std::string_view namespaceId);
 std::string shardsPrefix(std::string_view namespaceId);
 std::string epochsPrefix(const Shard& shard);
 std::string alarmsPrefix(const Shard& shard);
+std::string alarmsPrefix(const Shard& shard, std::string_view objectId);
+std::string alarmWakePrefix();
+std::string alarmWakePrefix(const std::string& nodeId);
+std::string alarmWakePrefix(const std::string& nodeId, uint64_t memberEpoch, const Shard&, uint64_t shardEpoch);
 std::string objectsPrefix(std::string_view namespaceId);
 std::string facetsPrefix(const Object& object);
 std::string databasePrefix(const Database& database);
@@ -94,9 +112,10 @@ std::string filePrefix(const Database& database, File::Kind kind);
 std::string key(const EpochKey&);
 std::string key(const OwnerHint&);
 std::string key(const AlarmHint&);
+std::string key(const AlarmLocator&);
 std::string key(const FacetKey&);
 std::string key(const FileKey&);
-using Key = std::variant<EpochKey, OwnerHint, AlarmHint, FacetKey, FileKey>;
+using Key = std::variant<EpochKey, OwnerHint, AlarmHint, AlarmLocator, FacetKey, FileKey>;
 std::optional<Key> parseKey(std::string_view key);
 
 // Relative to databasePrefix(). The caller selects covering logs, then

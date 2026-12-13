@@ -41,25 +41,34 @@ class CatalogSource {
 public:
   virtual ~CatalogSource() = default;
   virtual uint64_t monotonicMs() const = 0;
-  // Probe upward by exact key for immutable hostname claims only. Recheck
-  // the largest claim's tenant and random number in the current manifest.
-  // For either operation only a proved miss returns nullopt. Fail uncertain reads.
+  // List all pages after the hinted claim and take the maximum including
+  // that claim. With no usable hint list from the start. Skip current.
+  // Check the winning tenant and random number in its latest manifest.
+  // Both reads return nullopt only on a proved miss. Fail uncertain reads.
   virtual kj::Promise<std::optional<state::Claim>> latest(std::string hostname) = 0;
-  // Check registration and deletion. List names after current in one request,
-  // taking the maximum including the hinted revision. If the hint or its
-  // target is missing, list this tenant's manifest directory from the start.
-  // A gap can precede retained history. Never stop at a missing number.
+  // Check registration and deletion. Read the hinted revision, then list
+  // to the end after it. Read the largest successor and repeat until the
+  // listing after a read finds none. Restart from a full directory listing
+  // for a missing hint or target. Check deletion again after the final
+  // listing, even an empty one (§5). Never stop at a gap.
   virtual kj::Promise<std::optional<state::Manifest>> read(std::string tenantId) = 0;
   // For each active namespace check the live registration's tenant before
   // publication. Return nullopt for an absent or deleted registration.
+  // Never open a term there or serve a restoring or deleting entry.
   virtual kj::Promise<std::optional<state::NamespaceRegistration>> registration(std::string namespaceId) = 0;
   // Only this tenant's definition, package, module and asset closure.
-  // Verify hash and completeness before publication. Dependencies::resolve
-  // pairs outbound versions separately for each request.
+  // Omit only confirmed absent objects. Continue across independent roots
+  // and branches. Trace each missing key (including a missing ancestor) to
+  // every affected tenant/Worker/version and report each by name (§6.1).
+  // Uncertain I/O, timeout or a partial read fails the promise. Verify hashes
+  // and decode before publication. Missing or corrupt content prevents
+  // publication and execution. Return STORAGE_UNAVAILABLE without caching
+  // a miss. Dependencies::resolve pairs outbound versions per request.
   virtual kj::Promise<std::vector<state::CodeObject>> content(const state::Manifest&) = 0;
   // A claimed host has exactly one candidate, even on a route miss.
   // Otherwise compare the path tenant and default under the injected rule.
-  // Return an empty pointer on no match. Arrival order confers no priority.
+  // An equal match goes to the system tenant default. Return an empty
+  // pointer on no match. Arrival order confers no priority (§7.2).
   virtual Tenant selectRoute(std::string_view hostname, std::string_view path,
       std::span<const Tenant> candidates) const = 0;
 };

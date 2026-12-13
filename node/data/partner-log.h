@@ -33,9 +33,10 @@ struct PartnerReply {
   // Only FLUSHED carries a cumulative position. LEASE_EXPIRED maps to
   // AppendResult.refused with no cumulative position. It neither leaves
   // an acknowledgement pending nor durably closes the owner's term.
-  enum Status { PENDING, FLUSHED, TERM_OVER, FULL, INVALID, LEASE_EXPIRED };
+  enum Status { PENDING, FLUSHED, TERM_OVER, FULL, INVALID, LEASE_EXPIRED, OUT_OF_ORDER };
   Status status;
   std::optional<PartnerPosition> cumulative;
+  std::optional<PartnerPosition> resumeFrom = std::nullopt;  // only OUT_OF_ORDER, not an ACK
 };
 
 class PartnerIO {
@@ -54,23 +55,28 @@ public:
   // A later epoch cannot authorize an old reply.
   virtual bool membershipValid() const = 0;
   // Commit owns the assembled WAL bytes and metadata. The caller keeps it
-  // alive through the flush. Success leaves durable evidence of the database
-  // and the numbers held, even beyond a hole. The records themselves suffice.
-  virtual kj::Promise<void> appendAndFlush(const Commit&) = 0;
+  // alive through the flush. Preserve the database and any certified
+  // uploaded prefix with the record so restart cannot invent a hole.
+  virtual kj::Promise<void> appendAndFlush(const Commit&, bool prefixInBucket) = 0;
   virtual kj::Promise<void> fenceAndFlush(Shard, Term) = 0;
   virtual bool fenced(const Shard&, Term) const = 0;
   // Cold append and notice paths look up one stream by database, shard and
   // full term. Ignore through. Match the durable view returned by recover,
-  // including trim-only streams, records beyond gaps and both prefixes.
+  // including trim-only streams, retained records and both prefixes.
   // Only confirmed absence returns nullopt. A failed read must fail the call.
   virtual std::optional<PartnerRecovery> lookup(const PartnerPosition&) const = 0;
   // Page the background scan. Replay only the requested stream.
-  // Replay every retained record, including records beyond the contiguous
-  // prefix. A prefix starting above one requires proof of earlier coverage.
-  // If only commit 2 survives restart, report its database. Neither the
-  // cumulative acknowledgement nor the uploaded prefix can skip commit 1.
+  // The position covers durable records and proven bucket coverage. A
+  // retained suffix starts above one only with proof of the prior prefix.
+  // The flag proves coverage through n-1 for this database and term. It is
+  // not an owner notice and alone neither adds nor retires a held database.
   virtual RecoveryPage recover(std::string cursor, uint32_t limit) const = 0;
   virtual void replay(const PartnerPosition&, const std::function<void(const Commit&)>&) = 0;
+  // Before each self-upload of database zero create a due-now hint under
+  // the records' term and the last commit of the outgoing log. Await its
+  // presence for each split range, even if no alarm is known. Skip facets (§11).
+  virtual kj::Promise<void> ensureHint(AlarmHint) = 0;
+  // Create logs in order, only after prior coverage is known.
   // One conditional request. Resolve only on success or proven existence.
   // A conflict alone is insufficient. A failed upload leaves records intact.
   virtual kj::Promise<void> createSmallLog(FileKey, std::string ltx) = 0;
@@ -93,6 +99,13 @@ public:
   PartnerLog(std::string nodeId, PartnerIO&, uint64_t uploadIntervalMs, uint64_t singleRequestBytes,
       const ltx::Codec&);
   ~PartnerLog();
+  // Per database and term accept the next record, or a higher one with
+  // prefixInBucket proving everything below it uploaded. Require the same
+  // metadata on every piece. A repeat at or below position changes nothing.
+  // Reject any other gap without retaining the record and return the
+  // current durable position (possibly zero) via resumeFrom. An in-flight
+  // flush is no proof. Reject or wait and recheck. A failed flush must
+  // never strand an accepted successor without prefixInBucket evidence.
   // Check membership on receipt. In 64-bit arithmetic require offset <=
   // totalBytes and chunk <= totalBytes - offset. Limit a piece to 4 MiB.
   // Check acceptsRecord before copying any bytes, allocating a record or

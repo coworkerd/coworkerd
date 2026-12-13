@@ -59,7 +59,7 @@ int main() {
   roundTrip(ProbeKey{node, ProbeKey::NODE, "check-910-7"}, "nodes/node.2/check-910-7");
   roundTrip(DurableUsageKey{node}, "nodes/node.2/durable-usage");
   roundTrip(HourlyUsageKey{node, "2024-02-29T23"}, "nodes/node.2/usage/2024-02-29T23");
-  roundTrip(LegacySegmentKey{node, 3, 9}, "nodes/node.2/wal/" + epoch + "/00000000000000000009");
+  check(!parseKey("nodes/node.2/wal/" + epoch + "/00000000000000000009"), "obsolete segment");
   check(!parseKey("nodes/node.2/usage"), "hourly usage is separate");
   roundTrip(TenantIdKey{"app-2", false}, "tenant-ids/app-2");
   roundTrip(TenantIdKey{"app-2", true}, "tenant-ids/app-2.deleted");
@@ -89,8 +89,6 @@ int main() {
   prefix(nodesPrefix(), "nodes/");
   prefix(nodePrefix(node), "nodes/node.2/");
   prefix(usagePrefix(node), "nodes/node.2/usage/");
-  prefix(legacyLogPrefix(node), "nodes/node.2/wal/");
-  prefix(legacyEpochPrefix(node, 3), "nodes/node.2/wal/" + epoch + "/");
   prefix(tenantIdsPrefix(), "tenant-ids/");
   prefix(hostnamePrefix("app.example"), "hostnames/app.example/");
   prefix(tenantsPrefix(), "tenants/");

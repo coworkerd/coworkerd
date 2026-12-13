@@ -49,6 +49,11 @@ struct Append {
   frames @5 :Data;
   offset @6 :UInt64;
   totalBytes @7 :UInt64;
+  # True on the first record of the term and whenever the owner knows all
+  # earlier commits are in the bucket. Recompute per send, same on all pieces.
+  # Only a prefix through n-1 for this database and term. This does not
+  # replace the uploaded notice that retires a held database.
+  prefixInBucket @8 :Bool;
 }
 
 struct AppendResult {
@@ -56,6 +61,8 @@ struct AppendResult {
     pending @0 :Void;
     confirmed @1 :Position;  # cumulative through this commit, inclusive
     refused @2 :Text;
+    # Out of order. Resend after this durable position (possibly 0). Never an ACK.
+    resumeFrom @3 :Position;
   }
 }
 

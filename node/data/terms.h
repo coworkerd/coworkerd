@@ -35,6 +35,8 @@ struct TermRecord {
   uint32_t confirmations;
 };
 enum class Start { OPEN, VOID };
+// The owner gave up this term and uploaded everything it held of it.
+// A successor can skip this term's partner round (§§6.1, 6.3).
 struct Release {
   Shard shard;
   uint64_t number;
@@ -47,9 +49,12 @@ std::optional<TermRecord> decodeTerm(std::string_view);
 std::optional<Start> decodeStart(std::string_view);
 std::optional<Release> decodeRelease(std::string_view);
 
-// 1, 2, 3, 4+ members give 0/0, 1/1, 2/1, 3/2. An explicit override
-// carries both counts. Recovery needs P-C+1 distinct partners when P > 0.
-Quorum quorum(uint32_t members, std::optional<Quorum> configured);
+// 1, 2, 3, 4+ members give 0/0, 1/1, 2/1, 3/2. With P partners the
+// default is ceil(P/2) confirmations, including a larger configured P.
+// Recovery needs P-C+1 distinct partners when P > 0. At P == 0 there
+// are no partners to ask and only the holder can supply a release.
+Quorum quorum(uint32_t members, std::optional<uint32_t> partners,
+    std::optional<uint32_t> confirmations);
 uint32_t answersNeeded(Quorum);
 struct Connection {
   std::string nodeId;
@@ -81,7 +86,8 @@ struct PartnerPage {
 };
 // Await the sink before fetching the next page. Retain only the cursor,
 // partner identities and counts between calls. Replaying a page is safe.
-using DatabaseSink = std::function<kj::Promise<void>(Shard, std::vector<Database>)>;
+// Supply the successor's term for its pre-OPEN hints, not the records' term.
+using DatabaseSink = std::function<kj::Promise<void>(Shard, Term successor, std::vector<Database>)>;
 struct Takeover {
   enum Status { OPEN, WAITING, SUPERSEDED, INELIGIBLE, NAMESPACE_GONE };
   Status status;
@@ -130,7 +136,10 @@ public:
 // The highest term alone invites a successor by release or membership
 // loss. Keep planned restarts protected until their deadline. Walk back
 // creating VOID until OPEN. Unless released, wait for its partners' uploads.
-// Pass every page to markDue before creating OPEN. A failed hint write
+// With no partners, wait for the returning holder's release through the
+// bucket or its retirement. Zero partner answers never suffice by themselves.
+// Pass every page to markDue before creating OPEN. For database zero use
+// the successor's term, commit 0 and due time 0. Skip facets. A failed hint write
 // cannot count as success. Open no databases. Losing OPEN to VOID fences
 // the successor.
 kj::Promise<Takeover> takeOver(TermStore&, TermPartners&, TermRecord next,

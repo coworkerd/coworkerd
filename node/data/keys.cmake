@@ -1,6 +1,8 @@
 target_sources(coworkerd-node PRIVATE node/data/keys.c++)
 
-add_executable(coworkerd-data-keys-test EXCLUDE_FROM_ALL node/data/keys-test.c++ node/data/keys.c++)
+# Compare placement with the running node for a fixed set of object ids.
+add_executable(coworkerd-data-keys-test EXCLUDE_FROM_ALL node/data/keys-test.c++ node/data/keys.c++
+  node/durable-shards.c++)
 target_link_libraries(coworkerd-data-keys-test PRIVATE common)
 add_test(NAME data-keys COMMAND coworkerd-data-keys-test)
 add_dependencies(check coworkerd-data-keys-test)

@@ -108,9 +108,6 @@ std::string build(const HourlyUsageKey& usage) {
   require(validHour(usage.hour));
   return usagePrefix(usage.nodeId) + usage.hour;
 }
-std::string build(const LegacySegmentKey& log) {
-  return number(legacyEpochPrefix(log.nodeId, log.epoch), log.segment);
-}
 std::string build(const TenantIdKey& tenant) {
   require(validTenantId(tenant.tenantId));
   return tenantIdsPrefix() + tenant.tenantId + (tenant.deleted ? ".deleted" : "");
@@ -187,10 +184,6 @@ std::string nodePrefix(const std::string& nodeId) {
   return nodesPrefix() + nodeId + '/';
 }
 std::string usagePrefix(const std::string& nodeId) { return nodePrefix(nodeId) + "usage/"; }
-std::string legacyLogPrefix(const std::string& nodeId) { return nodePrefix(nodeId) + "wal/"; }
-std::string legacyEpochPrefix(const std::string& nodeId, uint64_t epoch) {
-  return number(legacyLogPrefix(nodeId), epoch) + '/';
-}
 std::string tenantIdsPrefix() { return "tenant-ids/"; }
 std::string tenantsPrefix() { return "tenants/"; }
 std::string namespacesPrefix() { return "namespaces/"; }
@@ -286,10 +279,6 @@ std::optional<Key> parseKey(View name) {
     if (name == "durable-usage") return DurableUsageKey{node};
     if (consume(name, "usage/")) {
       if (validHour(std::string(name))) return HourlyUsageKey{node, std::string(name)};
-    } else if (consume(name, "wal/")) {
-      auto epoch = decimal(component(name));
-      auto segment = decimal(name);
-      if (epoch && *epoch && segment && *segment) return LegacySegmentKey{node, *epoch, *segment};
     } else if (validProbe(ProbeKey::NODE, name)) {
       return ProbeKey{node, ProbeKey::NODE, std::string(name)};
     }

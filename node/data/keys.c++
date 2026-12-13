@@ -1,5 +1,6 @@
 #include "keys.h"
 #include "state/keys.h"
+#include "support.h"
 
 #include <charconv>
 #include <format>
@@ -28,6 +29,15 @@ bool readHex(View text, T& value) {
   if (!lowerHex(text, 2 * sizeof(T))) return false;
   auto result = std::from_chars(text.data(), text.data() + text.size(), value, 16);
   return result.ec == std::errc{};
+}
+
+template <class T>
+bool readDecimal(View digits, T& value, size_t width = 0) {
+  if (digits.empty() || (width && digits.size() != width)) return false;
+  if (!width && digits.size() > 1 && digits.front() == '0') return false;
+  auto end = digits.data() + digits.size();
+  auto result = std::from_chars(digits.data(), end, value);
+  return result.ec == std::errc{} && result.ptr == end;
 }
 
 bool consume(View& text, View prefix) {
@@ -69,8 +79,11 @@ View directory(File::Kind kind) {
   throw std::invalid_argument("unknown durable file kind");
 }
 
+bool valid(Term term) { return term.generation && term.number; }
+
 bool valid(const File& file) {
-  return file.start && file.start <= file.end && file.term.generation && file.term.number &&
+  return file.start && file.start <= file.end && valid(file.term) &&
+      (!file.previousCut || (file.kind == File::CUT && valid(*file.previousCut) && *file.previousCut < file.term)) &&
       (file.kind != File::SNAPSHOT || file.start == 1) &&
       (file.kind != File::CUT || file.start == file.end);
 }
@@ -87,6 +100,20 @@ std::string shardsPrefix(View ns) { return namespacePrefix(ns) + "shards/"; }
 std::string objectsPrefix(View ns) { return namespacePrefix(ns) + "objects/"; }
 std::string epochsPrefix(const Shard& shard) { return shardPrefix(shard) + "epochs/"; }
 std::string alarmsPrefix(const Shard& shard) { return shardPrefix(shard) + "alarms/"; }
+std::string alarmsPrefix(const Shard& shard, View objectId) {
+  return alarmsPrefix(shard) + id(objectId) + '/';
+}
+std::string alarmWakePrefix() { return "alarm-wake/by-owner/"; }
+std::string alarmWakePrefix(const std::string& nodeId) {
+  require(nodeIdName(nodeId));
+  return alarmWakePrefix() + nodeId + '/';
+}
+std::string alarmWakePrefix(const std::string& nodeId, uint64_t memberEpoch, const Shard& shard,
+    uint64_t shardEpoch) {
+  require(memberEpoch && shardEpoch);
+  return alarmWakePrefix(nodeId) + std::format("{:020}/{}/{}/{:020}/",
+      memberEpoch, id(shard.namespaceId), shard.number, shardEpoch);
+}
 std::string facetsPrefix(const Object& object) { return objectPrefix(object) + "facets/"; }
 std::string databasePrefix(const Database& db) {
   return objectPrefix(db.object) + std::format("{:08x}/", db.number);
@@ -109,8 +136,14 @@ std::string key(const EpochKey& epoch) {
 std::string key(const OwnerHint& hint) { return shardPrefix(hint.shard) + "owner"; }
 
 std::string key(const AlarmHint& hint) {
-  // The existing alarm hint names the object's root with the literal suffix /0.
-  return alarmsPrefix(hint.shard) + id(hint.objectId) + "/0";
+  require(valid(hint.term));
+  return alarmsPrefix(hint.shard, hint.objectId) + std::format("{:08x}-{:016x}-{:016x}-{:016x}",
+      hint.term.generation, hint.term.number, hint.commit, hint.dueUnixMs);
+}
+
+std::string key(const AlarmLocator& locator) {
+  require(lowerHex(locator.presence, 32));
+  return alarmWakePrefix(locator.nodeId, locator.memberEpoch, locator.shard, locator.shardEpoch) + locator.presence;
 }
 
 std::string key(const FacetKey& facet) {
@@ -127,7 +160,12 @@ std::string fileName(const File& file) {
   if (file.kind == File::MERGED_LOG || file.kind == File::SMALL_LOG)
     name += std::format("{:016x}-", file.start);
   name += std::format("{:016x}-{:08x}-{:016x}", file.end, file.term.generation, file.term.number);
-  if (file.kind != File::CUT) name += ".ltx";
+  if (file.kind == File::CUT) {
+    auto previous = file.previousCut.value_or(Term{});
+    name += std::format("-{:08x}-{:016x}", previous.generation, previous.number);
+  } else {
+    name += ".ltx";
+  }
   return name;
 }
 
@@ -140,9 +178,14 @@ std::optional<File> parseFileName(View name) {
     if ((kind == File::MERGED_LOG || kind == File::SMALL_LOG) && !readHex(take(name, '-'), file.start))
       return std::nullopt;
     if (!readHex(take(name, '-'), file.end) || !readHex(take(name, '-'), file.term.generation) ||
-        !readHex(name, file.term.number)) return std::nullopt;
+        !readHex(kind == File::CUT ? take(name, '-') : name, file.term.number)) return std::nullopt;
     if (kind == File::SNAPSHOT) file.start = 1;
-    if (kind == File::CUT) file.start = file.end;
+    if (kind == File::CUT) {
+      file.start = file.end;
+      Term previous;
+      if (!readHex(take(name, '-'), previous.generation) || !readHex(name, previous.number)) return std::nullopt;
+      if (previous != Term{}) file.previousCut = previous;
+    }
     if (valid(file)) return file;
     return std::nullopt;
   }
@@ -150,20 +193,33 @@ std::optional<File> parseFileName(View name) {
 }
 
 std::optional<Key> parseKey(View name) {
+  if (consume(name, alarmWakePrefix())) {
+    AlarmLocator locator{};
+    locator.nodeId = take(name);
+    if (!nodeIdName(locator.nodeId) || !readDecimal(take(name), locator.memberEpoch, 20) || !locator.memberEpoch)
+      return std::nullopt;
+    locator.shard.namespaceId = take(name);
+    if (!lowerHex(locator.shard.namespaceId, 64) || !readDecimal(take(name), locator.shard.number) ||
+        !readDecimal(take(name), locator.shardEpoch, 20) || !locator.shardEpoch || !lowerHex(name, 32))
+      return std::nullopt;
+    locator.presence = name;
+    return locator;
+  }
   if (!consume(name, "do/")) return std::nullopt;
   auto ns = take(name);
   if (!lowerHex(ns, 64)) return std::nullopt;
   if (consume(name, "shards/")) {
-    auto digits = take(name);
-    if (digits.empty() || (digits.size() > 1 && digits.front() == '0')) return std::nullopt;
     Shard shard{std::string(ns), 0};
-    auto end = digits.data() + digits.size();
-    auto result = std::from_chars(digits.data(), end, shard.number);
-    if (result.ec != std::errc{} || result.ptr != end) return std::nullopt;
+    if (!readDecimal(take(name), shard.number)) return std::nullopt;
     if (name == "owner") return OwnerHint{shard};
     if (consume(name, "alarms/")) {
-      if (!strip(name, "/0") || !lowerHex(name, 64)) return std::nullopt;
-      return AlarmHint{shard, std::string(name)};
+      auto object = take(name);
+      if (!lowerHex(object, 64)) return std::nullopt;
+      AlarmHint hint{shard, std::string(object), {}, 0, 0};
+      if (!readHex(take(name, '-'), hint.term.generation) || !readHex(take(name, '-'), hint.term.number) ||
+          !valid(hint.term) || !readHex(take(name, '-'), hint.commit) || !readHex(name, hint.dueUnixMs))
+        return std::nullopt;
+      return hint;
     }
     if (!consume(name, "epochs/")) return std::nullopt;
     EpochKey epoch{shard, 0, EpochKey::TERM};

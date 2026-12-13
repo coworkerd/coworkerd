@@ -67,6 +67,7 @@ int main() {
     capnp::FlatArrayMessageReader reader(wire);
     auto part = reader.getRoot<rpc::Append>();
     checkPosition(part.getPosition());
+    KJ_REQUIRE(!part.getPrefixInBucket());
     KJ_REQUIRE(part.getOffset() == 0 && part.getTotalBytes() == 0 && !part.hasFrames());
   }
   // A wire round trip can exercise sizes beyond today's admission limit.
@@ -87,6 +88,7 @@ int main() {
     part.setPreChecksum(UINT64_MAX);
     part.setPostChecksum(UINT64_MAX - 1);
     part.setPageSize(4096);
+    part.setPrefixInBucket(true);
     part.setOffset(4 << 20);
     part.setTotalBytes((4 << 20) + 3);
     auto bytes = part.initFrames(3);
@@ -96,6 +98,7 @@ int main() {
   }, [](auto call) {
     auto part = call.getPart();
     checkPosition(part.getPosition());
+    KJ_REQUIRE(part.getPrefixInBucket());
     KJ_REQUIRE(part.getUnixMs() == 1'000'000'000'000 && part.getPageSize() == 4096);
     KJ_REQUIRE(part.getPreChecksum() == UINT64_MAX && part.getPostChecksum() == UINT64_MAX - 1);
     KJ_REQUIRE(part.getOffset() == (4 << 20) && part.getTotalBytes() == (4 << 20) + 3);
@@ -109,6 +112,11 @@ int main() {
   }, [](auto reply) { checkPosition(reply.getResult().getConfirmed()); });
   roundTrip<rpc::AppendResult>([](auto result) { result.setRefused("full"); },
       [](auto result) { KJ_REQUIRE(result.isRefused() && result.getRefused() == "full"); });
+  roundTrip<rpc::AppendResult>([](auto result) { setPosition(result.initResumeFrom()); },
+      [](auto result) {
+        KJ_REQUIRE(result.isResumeFrom() && !result.isConfirmed());
+        checkPosition(result.getResumeFrom());
+      });
   roundTrip<rpc::DataLogSink::UploadedParams>(
       [](auto call) { setPosition(call.initThrough()); }, [](auto call) { checkPosition(call.getThrough()); });
 

@@ -10,6 +10,8 @@
 
 // docs/durable-data-format.md §§3, 8, 9.1. Stream one file at a time.
 // A snapshot covers [1, last] and includes every page except the lock page.
+// At commit 1 use the pinned specification's initial pre-apply checksum,
+// verified against a reference file. The format adds no sentinel.
 // The term lives in the key. The header time is the last commit's wall time.
 namespace coworkerd::data::ltx {
 

@@ -33,11 +33,22 @@ public:
   // Publish the deadline in membership. It protects shard ownership only.
   virtual kj::Promise<void> markRestart(Member, uint64_t backByUnixMs) = 0;
   virtual kj::Promise<bool> releaseIfHighest(Release) = 0;
+  // On return, consult the bucket even if no peer can be reached.
+  virtual kj::Promise<std::optional<TermRecord>> latest(Shard) = 0;
+  virtual kj::Promise<void> releasePrevious(Release) = 0;
   virtual kj::Promise<void> uploadPartnerRecords() = 0;
   virtual kj::Promise<void> retire(Member) = 0;
 };
 
-// A restart never releases. For a long absence stop confirmation and upload
+// On return as the sole holder, upload the retained log under its original
+// term in order, including hints first. If a later term exists write the
+// old term's release only after that upload. Otherwise return REOPEN so
+// the holder itself takes a new term, without inviting another successor.
+// Never release on behalf of a different holder or after retirement.
+enum class ReturnAction { RELEASED, REOPEN };
+kj::Promise<ReturnAction> recoverSoleHolder(LeavingIO&, TermRecord previous);
+
+// Starting a restart does not release. For a long absence stop confirmation and upload
 // everything before writing a release on the highest term of each shard.
 // Permanent departure also drains all records held for other owners before
 // retirement. Temporary maintenance leaves the membership id reusable.

@@ -46,6 +46,8 @@ public:
   virtual std::string randomId() = 0;
   virtual kj::Promise<bool> registerOnce(NamespaceRegistration) = 0;
   virtual kj::Promise<void> markDeleting(NamespaceRegistration) = 0;
+  // One conditional request. The sweep must repeat its checks before
+  // another attempt, including after an uncertain reply (§6.1).
   virtual kj::Promise<void> markDeletedOnce(NamespaceDeletion) = 0;
   virtual kj::Promise<void> announceDeletion(NamespaceRegistration) = 0;
   // Local reaction to deletion. The control plane does not wait for nodes.

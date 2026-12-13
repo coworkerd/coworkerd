@@ -25,6 +25,8 @@ struct WaitingShard {
   std::vector<std::string> missing;
 };
 std::optional<WaitingShard> waiting(const TermRecord& previous, const Takeover&);
+// DO_SHARD_WAITING, HTTP 503. No execution took place. A retry is safe.
+// Include a sole holder whose release is still awaited in missing (§6.3).
 std::string waitingError(const WaitingShard&);
 std::string waitingStatus(const WaitingShard&);
 

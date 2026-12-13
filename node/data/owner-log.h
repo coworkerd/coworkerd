@@ -10,6 +10,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -26,6 +27,10 @@ struct CommitFrames {
   int64_t unixMs;
   uint32_t pageSize;
   std::string frames;
+  // Only a commit setting an alarm on database zero has a due time.
+  // The caller rejects alarm metadata on facets before SQLite commits.
+  // Zero is due now. Persist it for upload even after a restart (§11).
+  std::optional<uint64_t> alarmDueUnixMs = std::nullopt;
 };
 struct Commit {
   Database database;
@@ -41,6 +46,34 @@ struct RecoveredDatabase {
   uint64_t through, checksum;
   uint32_t pageSize, pageCount;
 };
+
+// The owner log implements this account. Inject one per node into every
+// database, including facets. Default limit 4 GiB. Ordinary traffic reaches
+// it when confirmed writes outpace uploads during a store slowdown or outage.
+// Tests share a small budget across streams, roll back and race coverage
+// with confirmation. Charge whole records including framing and metadata.
+class NodeUploadHold {
+public:
+  virtual ~NodeUploadHold() = default;
+  // Before consumption destruction returns just this reservation. At
+  // commit transfer it once to the node under (database, term, number).
+  virtual void commit(uint64_t number) = 0;
+};
+class NodeUploadBudget {
+public:
+  virtual ~NodeUploadBudget() = default;
+  // Atomically account for pending reservations as well as confirmed bytes.
+  // A null hold means NODE_UNUPLOADED_BYTES. Refuse before SQLite commits.
+  virtual std::unique_ptr<NodeUploadHold> reserve(Database, Term, uint64_t bytes) = 0;
+  // Convert pending to confirmed without charging again. A bucket answer
+  // may come first and settles the covered range directly. Ignore repeats.
+  virtual void confirmed(const Database&, Term, uint64_t through) = 0;
+  virtual void covered(const FileKey&) = 0;
+  // Reattach each still-outstanding record once before reopening admission.
+  // Duplicate recovery of an existing charge must match without rebilling.
+  virtual void recover(const Database&, Term, uint64_t number, uint64_t bytes, bool confirmed) = 0;
+};
+std::unique_ptr<NodeUploadBudget> makeNodeUploadBudget(uint64_t limitBytes);
 
 enum class Confirmation { CONFIRMED, NOT_CONFIRMED };
 
@@ -59,7 +92,9 @@ public:
   // no commits through send, retransmission or unuploaded. The owner
   // initiates deletion separately through Uploader::deleteFacet (§§2, 5).
   virtual kj::Promise<void> ensureFacet(Database, Term) = 0;
-  virtual kj::Promise<void> send(std::string partner, const Commit&) = 0;
+  // Recompute for each send, including retries. The first record in the
+  // term and every record with a known uploaded prefix carry this flag.
+  virtual kj::Promise<void> send(std::string partner, const Commit&, bool prefixInBucket) = 0;
   virtual void uploaded(std::string partner, const Database&, Term, uint64_t through) = 0;
   virtual uint64_t monotonicMs() const = 0;
   virtual kj::Promise<void> waitUntil(uint64_t monotonicDeadlineMs) = 0;
@@ -69,7 +104,6 @@ public:
   virtual bool openAndLeased(const TermRecord&) const = 0;
   // Retain the preimage at through until checksum processing is complete.
   virtual std::string oldPage(uint64_t through, uint32_t page) = 0;
-  virtual bool hintsDurable(const Database&, Term, uint64_t through) const = 0;
 };
 
 class OwnerLog final: public PendingAdmission {
@@ -78,10 +112,14 @@ public:
   // recovery. Rebuild a missing or stale cache from oldPage, excluding the
   // lock page. Remove truncated pages from the old checksum before dropping
   // their entries. Apply each changed page's last image once.
+  // Node accounting outlives logs and outstanding tickets. A consumed
+  // charge survives timeout and teardown. Hand off the tail and its
+  // charges to recovery until exact upload coverage settles them.
   OwnerLog(Database, TermRecord, RecoveredDatabase, ltx::Sidecar, PendingLimits, OwnerIO&,
-      const ltx::Checksums&);
+      const ltx::Checksums&, NodeUploadBudget&);
   ~OwnerLog();
   Pending pending() const;
+  // Reserve both limits or neither. Rollback releases both exactly once.
   Admission reserve(uint64_t recordBytes) override;
   // Allocate the next number once, update checksums, persist, then send.
   // A facet's registry entry must exist before its first commit leaves the
@@ -92,15 +130,18 @@ public:
   // Consume this log's live ticket exactly once at commit, before awaiting.
   kj::Promise<Confirmation> append(Ticket, CommitFrames, uint64_t deadlineMs);
   void confirm(std::string partner, rpc::Position::Reader);
-  // Coverage confirms the write. Notify partners only through the prefix
-  // whose required alarm hints have also reached the bucket (§11), in
-  // either order. Hints gate only the notice that permits partner trim.
-  // They never gate client confirmation. Ignore stale terms and positions
-  // beyond this database's real prefix, including delayed notifications.
-  void uploaded(const Database&, Term, uint64_t through);
-  void hintsPublished(const Database&, Term, uint64_t through);
-  void resume(std::string partner, Term, uint64_t through);
-  std::vector<Commit> unuploaded() const;
+  // A store answer for the right database and term while this epoch is
+  // still leased confirms only the file's actual contiguous range. Reject
+  // gaps, future positions and late answers from expired epochs. Settle
+  // each charge once and notify partners only through this bucket prefix.
+  // The uploader has already made any required hints durable (§11).
+  void uploaded(const FileKey&);
+  // An order refusal requests a resend after this database/term position.
+  // It is neither a cumulative confirmation nor an upload notice.
+  void resume(std::string partner, rpc::Position::Reader);
+  // At most limit consecutive records strictly after the cursor, skipping
+  // already uploaded history. Never expose an unregistered facet.
+  std::vector<Commit> unuploaded(uint64_t after, uint32_t limit) const;
 
 private:
   struct State;

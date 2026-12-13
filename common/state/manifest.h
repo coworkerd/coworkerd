@@ -5,6 +5,7 @@
 #include "code-package.h"
 #include "tenant-manifest.h"
 
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -12,6 +13,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <variant>
 #include <vector>
 
 // docs/bucket-format.md §§4–6, 8–11. A revision is the unit of publication.
@@ -38,12 +40,35 @@ struct Worker {
   std::map<std::string, SealedSecret> secrets;
   std::map<std::string, ManifestNamespace> namespaces;
 };
+// docs/bucket-format.md §§6.1, 9–10 and docs/durable-data-format.md §10.
+// A bookmark identifies a database in the source namespace. Keep both the
+// original time or bookmark and the actual file end chosen for that request.
+struct RestorePosition {
+  std::string objectId;
+  uint32_t database;
+  uint64_t through, checksum;
+};
+struct RestoreIntent {
+  std::string sourceNamespaceId;
+  std::variant<int64_t, RestorePosition> requested;  // Unix milliseconds or bookmark
+  RestorePosition resolved;
+};
+struct DatabaseEntry: ManifestNamespace {
+  std::optional<RestoreIntent> restore;  // required exactly while restoring
+  bool operator==(const DatabaseEntry&) const;  // compare the restore intent too
+};
+struct ManifestQuotas: TenantQuotas {
+  uint64_t secretBytes = 2 * 1024 * 1024;  // independent of the secrets count
+  bool operator==(const ManifestQuotas&) const;
+};
+using ComputationId = std::array<uint8_t, 16>;
 struct Manifest {
   std::string tenantId, status;
   std::optional<std::string> note;
   uint64_t revision, generation, createdAtUnixMs, updatedAtUnixMs;
   std::string writer;  // same 16 lowercase hex digits as ChangeKey::writer (§7.1)
-  TenantQuotas quotas;  // secrets is a total byte budget in this format
+  ComputationId computation;  // fresh per computation, stable across retries of its bytes
+  ManifestQuotas quotas;
   WorkerLimits defaultLimits;
   std::optional<TenantOutbound> outbound;
   bool privateNetwork;
@@ -52,7 +77,7 @@ struct Manifest {
   std::map<std::string, Worker> workers;
   // A restoring entry reserves its registered random namespace before
   // the first copy. Nodes serve it only after a later revision activates it.
-  std::map<std::string, ManifestNamespace> databases;
+  std::map<std::string, DatabaseEntry> databases;
 };
 // Keep the largest recognized revision across all listing pages for this
 // tenant. Gaps below retained history are normal. Ignore current and any
@@ -60,9 +85,10 @@ struct Manifest {
 std::optional<uint64_t> latestManifestRevision(std::string_view tenantId, std::span<const ListedObject> page);
 
 struct ManifestLimits {
-  uint64_t encodedBytes, secretBytes, versions, routes;
+  uint64_t encodedBytes, versions, routes;  // default encoded limit 8 MiB
 };
-enum class ManifestError { TOO_LARGE, SECRETS, VERSIONS, ROUTES, IDENTITY, MISSING_CONTENT };
+// Enforce quotas.secrets and quotas.secretBytes independently (§10).
+enum class ManifestError { TOO_LARGE, SECRETS, SECRET_BYTES, VERSIONS, ROUTES, IDENTITY, MISSING_CONTENT };
 std::optional<ManifestError> validate(const Manifest&, ManifestLimits,
     const std::function<bool(const CodeKey&)>& existsBelowTenant);
 std::string encodeManifest(const Manifest&, ManifestLimits);

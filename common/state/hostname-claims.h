@@ -30,7 +30,10 @@ public:
   // Compare the canonical hostname to the configured host. The system
   // tenant id has no role in that comparison.
   virtual bool isDefaultHostname(std::string_view hostname) const = 0;
-  // Claims persist. Probe upward from the hint for present ownership.
+  // List to the end after the hinted claim, including that claim in the
+  // maximum. If the hint or its target is missing, list the full directory.
+  // Ignore current and all non-sequences. Never probe successive numbers.
+  // Immutable claims need no second listing after reading the winner (§5).
   virtual kj::Promise<std::optional<Claim>> largest(std::string hostname) = 0;
   // After a lost reply read exactly k+1 and compare tenant and random number.
   // Absence can race a late create. Keep this attempt on the same sequence.
