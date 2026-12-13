@@ -171,6 +171,12 @@ int main() {
   roundTrip(FileKey{facet, small}, db + "log/0/000000000000000a-" + tail);
   roundTrip(FileKey{facet, merged}, db + "log/1/0000000000000001-" + tail);
   roundTrip(FileKey{root, snapshot}, obj + "00000000/snapshot/" + tail);
+  const auto firstCut = obj + "00000000/cut/0000000000000001-00000002-0000000000000001";
+  roundTrip(FileKey{root, {File::CUT, 1, 1, {2, 1}}}, firstCut + "-00000000-0000000000000000");
+  invalid(FileKey{root, {File::CUT, 1, 1, {2, 1}, term}});
+  check(!parseKey(firstCut + "-00000001-00000000000000af"), "first cut names a predecessor");
+  roundTrip(FileKey{root, {File::CUT, 2, 2, {2, 1}, term}},
+      obj + "00000000/cut/0000000000000002-00000002-0000000000000001-00000001-00000000000000af");
   const auto cutBase = obj + "00000000/cut/0000000000000011-00000002-0000000000000001";
   roundTrip(FileKey{root, cut}, cutBase + "-00000001-00000000000000af");
   roundTrip(FileKey{root, {File::CUT, 17, 17, {2, 1}}}, cutBase + "-00000000-0000000000000000");
