@@ -93,6 +93,31 @@ All names are built and parsed in one module (`common/state/keys`). Until the fo
 they may still change there, for example if the fill test shows that a flat directory with millions of entries
 needs a fan-out level.
 
+### 4.1 Tenant manifests and content
+
+These JSON objects have numeric `format` 1 for this encoding. A 64-bit integer in a manifest is a decimal
+string without padding. A sequence in a key still has 20 digits. A 32-bit integer is a JSON number. Maps
+are objects ordered by name, routes are sorted by host then path, and a missing optional value is written
+as `null`. Each field occurs once.
+
+| Record | Fields |
+| --- | --- |
+| Manifest | `format`, `tenantId`, `revision`, `writer` (16 lowercase hex digits), `computation` (32 lowercase hex digits), `generation`, `createdAtUnixMs`, `updatedAtUnixMs`, `status`, optional `note`, `quotas`, `defaultLimits`, optional `outbound`, `privateNetwork`, optional `deletion` progress object, `hostnames`, `workers`, `databases` |
+| Quotas (64-bit) | `workers`, `versionsPerWorker`, `packageBytes`, `assetFiles`, `assetBytes`, `secrets`, `secretBytes`, `hostnames`, `logLinesPerSecond`, `logBufferBytes`, `maxWorkerCpuMs`, `maxWorkerMemoryMiB`, `durableObjectNamespaces`, `durableObjectBytes` |
+| Limits (32-bit) and outbound | Limits have `cpuMs`, `memoryMiB`, `subrequests`, `d1Queries`. Outbound has `worker`, `entrypoint`, `params` (an object) |
+| Hostname by name | `number` (nonempty string without NUL), `sequence` (positive 64-bit), including pending attempts |
+| Worker by name | Optional `active` (`versionId`, `definitionHash`, `limits`), `versions` by label (`definitionHash`, `uploadedRevision`), `routes` (list of `host`, `pathPrefix`), `secrets` by name, `namespaces` by class |
+| Sealed secret | `keyFingerprint` (first 12 hex digits of SHA-256 of `coworkerd-secrets-key` followed by the key), `nonce`, `ciphertext`, `setAtUnixMs`. AES-256-GCM authenticates `tenantId/worker/name`. The 12-byte nonce and the ciphertext with its 16-byte tag are base64 strings |
+| Class or database by name | `id`, `createdRevision`, `status`, `shards` (32-bit). A database also has `restore`, non-null exactly while restoring |
+| Restore | `sourceNamespaceId`, `requested` (signed Unix milliseconds or a bookmark), `resolved` (position). Both positions have `objectId`, `database` (32-bit), `through`, `checksum` |
+| Definition | `format`, `workerId` (tenant id and Worker name joined by a slash), `versionId`, `compatibilityDate`, `compatibilityFlags`, `mainModule`, `package` (directory hash), `bindings`, `variables`, `assets`, `assetsNotFoundHandling`, `assetsRunWorkerFirst`, `assetsRunWorkerFirstRules`, `secrets` (names), `durableObjects`, `declaredClasses`, `deletedClasses`, `renamedClasses`, optional 32-bit `subrequestLimit` |
+| Definition lists | Bindings have `name`, `workerId`, `entrypoint`, `assets`. Variables have `name`, `type`, `value`. Durable Object bindings have `binding`, `className`, `database`. Renames have `from`, `to` in migration order. Other lists sort by name or value |
+| Package | `format`, `directory` with `modules` sorted by `name` (`bytes`, `name`, `sha256`, `type`) and, when present, `assets` sorted by `path` (`bytes`, `contentType`, `path`, `sha256`). Byte counts are JSON numbers. A single file also uses a package |
+
+Definitions and directories are hashed as stored, in compact JSON. Modules and static files are raw bytes.
+The sealed byte quota counts nonce, ciphertext and tag before base64. The complete manifest limit counts
+every encoded byte, including JSON quoting and base64 expansion.
+
 ## 5. Reading
 
 1. A tenant's state is the manifest with the largest revision in the tenant's manifest directory. `current` is a
