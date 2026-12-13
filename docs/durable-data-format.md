@@ -217,6 +217,12 @@ A successor looks at the shard's highest term only, and acts in two cases only: 
 
 No data is moved and no node directory is cleared; the successor does not fetch logs from partners and needs no database beforehand. If any step stops half-way, the next successor repeats it from step 1 with a newer term, and nothing already written is wrong. A partner answers a repeated request from what it remembers, and no database leaves that list before the owner's notice covers it or a later term of the shard is open (4.1); a successor that stops after step 6 has left its hints in the bucket for the next owner. Asking one term's partners is enough: a term that is open means that every commit confirmed before it is in the bucket.
 
+At capacity a partner may decline a new `finish` request without giving the successor an answer.
+It still accepts retries of pending requests. Accepting a request immediately closes append
+admission for that shard and term. If persistence fails, keep admission closed and retry pending
+refusals in bounded batches even if the successor stops asking. Only a crash before persistence
+can erase this decision. Persist the refusal and finish uploading before sending the first page.
+
 A shard without enough answers does not write; its existing data is unaffected. The node's state shows which shard waits for whom, requests get an error of their own, and a person can declare a node lost for good so that the successor stops waiting for it. That declaration can lose confirmed commits that existed only on that node, so it is a person's decision and it is recorded. The record is `cluster/retired-nodes/<node id>` (bucket-format.md, section 12). A successor counts a retired partner as an answer that names nothing, and a retired node that still runs stops for good when it reads its own record.
 
 | Cluster | Partners / answers awaited | One partner lost | Owner lost | Owner and one partner lost together |
@@ -279,6 +285,12 @@ the same verified database position, or rebuild from those pages. If that image 
 discard the cache and recover the image first.
 
 ## 8. File contents
+
+Each file uses one SQLite page size. If the size changes, the first commit at the new size
+must supply every page of the resulting database except the SQLite lock page. Split small logs
+at this boundary. Replay and merging discard all pages of the old size. A file that changes
+the page size but lacks any required page fails verification, even if the checksums match.
+Commit numbering continues and the checksum checks in section 3 still apply.
 
 - Snapshots and logs are LTX files of one pinned version, byte for byte as its specification says. The pin, the specification's text and a set of reference files are in the repository as test cases, and files are read both ways with the reference implementation.
 - A file is a header (format version, flags, page size, number of pages, first and last commit number, time, pre-apply checksum), the pages (ascending by page number, one version per page, each compressed on its own), a page index and a trailer (post-apply checksum, file checksum).
