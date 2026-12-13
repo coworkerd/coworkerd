@@ -100,7 +100,7 @@ struct Gate {
 // A test codec makes the page sequence, complete byte count and header
 // arguments observable without choosing the production encoding.
 struct TestCodec: ltx::Codec {
-  bool uniformRuns = false;
+  bool uniformRuns = false, extraByte = false;
   ltx::Format outputFormat() const override { return {3, 0}; }
 
   using Fields = std::array<uint64_t, 12>;
@@ -131,6 +131,7 @@ struct TestCodec: ltx::Codec {
       KJ_REQUIRE(count == h.pageCount - (h.pageCount >= lockPage));
     }
     emit({reinterpret_cast<const char*>(&post), sizeof(post)});
+    if (extraByte) emit("x");
     return {post, 0};
   }
 
@@ -1020,6 +1021,38 @@ void databaseSlots(kj::WaitScope& wait) {
   log.uploaded({db, shard.number, fresh.term, 1}, 13).wait(wait);
   refused(fresh.send(log, 14, 1).wait(wait), PartnerReply::INVALID);
   KJ_REQUIRE(io.appends == 2);
+}
+
+void encoderChange(kj::WaitScope& wait) {
+  Fake io;
+  io.recordLimit = 617;
+  io.limit = 620;
+  {
+    PartnerLog original("peer", io, 30000, io.limit, io);
+    confirmed(Record{1}.send(original).wait(wait), 1);
+  }
+  TestCodec larger;
+  larger.extraByte = true;
+  {
+    PartnerLog restarted("peer", io, 30000, io.limit, larger);
+    fails(restarted.finish(shard, old, successor, {}, 1), wait, "single partner commit");
+    KJ_REQUIRE(io.fenced(shard, old) && io.attempts.empty() && io.durable.size() == 1);
+    KJ_REQUIRE(io.streams.front().uploadedThrough == 0 && io.hints.empty());
+  }
+  {
+    PartnerLog retry("peer", io, 30000, io.limit, larger);
+    refused(Record{2}.send(retry).wait(wait), PartnerReply::TERM_OVER);
+    fails(retry.finish(shard, old, Term{1, 7}, {}, 1), wait, "single partner commit");
+    fails(retry.leavePermanently(), wait, "single partner commit");
+    KJ_REQUIRE(io.fenced(shard, old) && io.closed && io.durable.size() == 1);
+    KJ_REQUIRE(io.streams.front().uploadedThrough == 0 && io.bucket.empty());
+  }
+  PartnerLog compatible("peer", io, 30000, io.limit, io);
+  refused(Record{1}.send(compatible).wait(wait), PartnerReply::ADMISSION_CLOSED);
+  auto page = compatible.finish(shard, old, Term{1, 8}, {}, 1).wait(wait);
+  KJ_REQUIRE(page.databases == std::vector<Database>{db} && io.fenced(shard, old));
+  compatible.leavePermanently().wait(wait);
+  KJ_REQUIRE(io.bucket.size() == 1 && io.bucket.front().second.size() == 620 && io.durable.empty());
 }
 
 void delayedChecksum(kj::WaitScope& wait) {
@@ -2094,6 +2127,7 @@ int main() {
   retainedRepeat(wait);
   noticeAcrossBatches(wait);
   databaseSlots(wait);
+  encoderChange(wait);
   delayedChecksum(wait);
   overlappingProofs(wait);
   sizeChange(wait);
