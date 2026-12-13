@@ -60,9 +60,14 @@ std::string_view bytes(Append part) {
   return {reinterpret_cast<const char*>(data.begin()), data.size()};
 }
 
+// An original import and its retry share the same two slots even
+// across changes of term. Keep only databases with live reservations.
+using Slots = std::map<std::tuple<std::string, std::string, uint32_t>, unsigned>;
+
 struct Partial {
   Metadata meta;
   uint64_t number, total, lastPiece;
+  Slots::iterator slots;
   std::string frames;
 };
 
@@ -129,6 +134,7 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
   uint64_t interval, limit;
   const ltx::Codec& codec;
   PartnerLimits limits;
+  Slots slots;
   uint64_t reservedBytes = 0;
   uint32_t partialCount = 0;
   std::map<StreamId, Stream> streams;
@@ -187,12 +193,17 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
     return load(std::move(key), recovery ? &*recovery : nullptr);
   }
 
+  void refund(Slots::iterator slot, uint64_t total) {
+    reservedBytes -= total;
+    --partialCount;
+    if (--slot->second == 0) slots.erase(slot);
+  }
+
   void discard(Stream& stream, PartnerAttempt* attempt) {
     auto it = stream.parts.find(attempt);
     if (it == stream.parts.end()) return;
     attempt->release = nullptr;
-    reservedBytes -= it->second.total;
-    --partialCount;
+    refund(it->second.slots, it->second.total);
     stream.parts.erase(it);
   }
 
@@ -288,6 +299,13 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
       if (chunk.size() != total) {
         if (partialCount >= limits.assemblyCount || total > limits.assemblyBytes - reservedBytes)
           return PartnerReply{PartnerReply::FULL, {}};
+        auto& db = id.database;
+        auto slot = slots.try_emplace({db.object.namespaceId, db.object.objectId, db.number}, 0).first;
+        if (slot->second >= 2) return PartnerReply{PartnerReply::FULL, {}};
+        ++slot->second;
+        ++partialCount;
+        reservedBytes += total;
+        KJ_DEFER(if (!keep) refund(slot, total));
         attempt->release = [this, owner = std::weak_ptr(epoch), key = id, attempt] {
           if (owner.expired()) return;
           auto it = streams.find(key);
@@ -295,10 +313,8 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
           discard(it->second, attempt);
           release(it->first, it->second);
         };
-        stream.parts.emplace(attempt, Partial{meta, n, total, now, std::string(chunk)});
+        stream.parts.emplace(attempt, Partial{meta, n, total, now, slot, std::string(chunk)});
         keep = true;
-        reservedBytes += total;
-        ++partialCount;
         return PartnerReply{PartnerReply::PENDING, {}};
       }
     } else {
@@ -600,6 +616,13 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
 
   kj::Promise<void> leavePermanently() {
     stopping = true;
+    if (partialCount) {
+      for (auto it = streams.begin(); it != streams.end();) {
+        auto& [id, stream] = *it++;
+        discardThrough(stream, UINT64_MAX);
+        release(id, stream);
+      }
+    }
     if (leaving) return leaving->addBranch();
     return run(leaving.emplace(nullptr), [this] { return stopAndDrain(); });
   }

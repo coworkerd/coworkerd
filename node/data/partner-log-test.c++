@@ -867,6 +867,48 @@ void noticeAcrossBatches(kj::WaitScope& wait) {
   KJ_REQUIRE(io.durable.empty() && io.attempts.size() == 2 && io.attempts.back().file.start == 3);
 }
 
+void databaseSlots(kj::WaitScope& wait) {
+  Fake io;
+  PartnerLimits limits;
+  limits.assemblyBytes = 3 * Record{1}.frames.size() + 1;
+  PartnerLog log("peer", io, 30000, io.limit, io, limits);
+  Record original{1}, retry{1}, otherTerm{1, db, successor}, otherDatabase{1, facet};
+  Record extra{1, {{shard.namespaceId, std::string(64, 'c')}, 0}};
+  refused(original.send(log, 0, 0, 1).wait(wait), PartnerReply::PENDING);
+  refused(retry.send(log, 1, 0, 1).wait(wait), PartnerReply::PENDING);
+  refused(otherTerm.send(log, 2, 0, 1).wait(wait), PartnerReply::FULL);
+  refused(otherDatabase.send(log, 3, 0, 1).wait(wait), PartnerReply::PENDING);
+  // Only one shared byte remains. The first piece fits, the record does not.
+  refused(extra.send(log, 4, 0, 1).wait(wait), PartnerReply::FULL);
+  retry.sending->abandon();
+  retry.sending->abandon();
+  otherTerm.sending.reset();
+  refused(otherTerm.send(log, 5, 0, 1).wait(wait), PartnerReply::PENDING);
+  refused(retry.send(log, 6, 1).wait(wait), PartnerReply::INVALID);
+  Record third{1, db, Term{2, 1}};
+  otherDatabase.sending.reset();
+  refused(third.send(log, 7, 0, 1).wait(wait), PartnerReply::FULL);
+  io.flush.hold = true;
+  auto writing = original.send(log, 8, 1);
+  KJ_REQUIRE(!writing.poll(wait) && io.appends == 1);
+  // Complete assembly frees the slot immediately. Losing the capability
+  // does not cancel a write already submitted to disk.
+  original.sending.reset();
+  third.sending.reset();
+  refused(third.send(log, 9, 0, 1).wait(wait), PartnerReply::PENDING);
+  io.flush.release();
+  confirmed(writing.wait(wait), 1);
+  auto close = log.finish(shard, successor, Term{1, 6}, {}, 1);
+  refused(otherTerm.send(log, 10, 1).wait(wait), PartnerReply::TERM_OVER);
+  Record fresh{1, db, Term{2, 2}};
+  refused(fresh.send(log, 11, 0, 1).wait(wait), PartnerReply::PENDING);
+  close.wait(wait);
+  confirmed(third.send(log, 12, 1).wait(wait), 1, db, third.term);
+  log.uploaded({db, shard.number, fresh.term, 1}, 13).wait(wait);
+  refused(fresh.send(log, 14, 1).wait(wait), PartnerReply::INVALID);
+  KJ_REQUIRE(io.appends == 2);
+}
+
 void boundedTransfers(kj::WaitScope& wait) {
   Fake io;
   PartnerLimits limits;
@@ -1839,6 +1881,7 @@ int main() {
   abandonedAttempt(wait);
   retainedRepeat(wait);
   noticeAcrossBatches(wait);
+  databaseSlots(wait);
   boundedTransfers(wait);
   ambiguousCreate(wait);
   noticeDuringHint(wait);

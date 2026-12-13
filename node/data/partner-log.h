@@ -38,6 +38,7 @@ struct PartnerLimits {
   // Independent of the format and of the store request size. Interrupted
   // imports share the byte and count limits. Each upload stages at most
   // 32 commits and stagingBytes of WAL, or one larger commit on its own.
+  // At most two incomplete attempts per database across all terms.
   // Charge each incomplete transfer's entire declared size before
   // copying its first piece. Release on coverage, close or idle timeout.
   uint64_t assemblyBytes = 128u << 20;
