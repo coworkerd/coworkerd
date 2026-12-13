@@ -90,9 +90,8 @@ public:
   // Read the store age of this exact key, including new registrations.
   // Only absence gives nullopt. Missing clock evidence fails the operation.
   virtual kj::Promise<std::optional<uint64_t>> ageMs(state::Key) = 0;
-  // Bound elapsed local time during the sweep, never the age of an object.
+  // Bound elapsed local time during preparation, never the age of an object.
   virtual uint64_t monotonicMs() const = 0;
-  virtual uint64_t sweepWindowMs() const = 0;
   virtual kj::Promise<void> upload(state::CodeObject) = 0;
   virtual kj::Promise<std::optional<StoredCode>> fetch(state::CodeKey) = 0;
   // Validate quotas and return the complete deterministic encoding, writer
@@ -100,6 +99,14 @@ public:
   virtual std::string encode(const state::Manifest&, state::ManifestLimits) const = 0;
   virtual kj::Promise<CreatedRevision> createRevision(state::ManifestKey, std::string bytes) = 0;
   virtual kj::Promise<void> publishCurrent(state::ManifestKey) = 0;
+};
+
+// T8M adds these operations to the store reads used by T8. The request
+// path needs no maintenance implementation or reporting callbacks.
+class TenantMaintenanceStorage {
+public:
+  virtual ~TenantMaintenanceStorage() = default;
+  virtual uint64_t sweepWindowMs() const = 0;
   virtual kj::Promise<MaintenancePage> scan(std::string tenantId, std::string continuation, uint32_t limit) = 0;
   // Separate liveness tests. Resolve the latest manifest by §5 and walk
   // its complete content graph. Check registrations across all retained
@@ -110,8 +117,13 @@ public:
   virtual void reportMissing(std::string tenantId, std::string worker, std::string version,
       state::CodeKey missing) = 0;
   virtual void reportDeleted(std::string tenantId, std::string namespaceId) = 0;
-  // Exactly one DELETE, including on a lost answer. No adapter retries.
-  virtual kj::Promise<void> remove(state::Key) = 0;
+  // The object exists but is old and outside the latest content graph.
+  // Pass its tenant, kind and digest together, with the observed store age.
+  // Reporting never schedules a delete, even when a report is retried.
+  virtual void reportUnreferenced(state::CodeKey key, uint64_t ageMs) = 0;
+  // Only a numbered manifest revision can be pruned. No content DELETE
+  // or removal of current. One request, including on a lost answer.
+  virtual kj::Promise<void> removeRevision(std::string tenantId, uint64_t revision) = 0;
 };
 
 class TenantStore {
@@ -150,6 +162,19 @@ public:
   // The change list cannot deduplicate arbitrary edits.
   kj::Promise<CommitResult> commit(std::string tenantId, Edit, std::optional<Publication>& attempt);
   kj::Promise<TenantPage> list(std::string continuation, uint32_t limit);
+
+private:
+  struct State;
+  std::unique_ptr<State> state;
+};
+
+// Implemented in tenant-maintenance.c++ (T8M) with its own private state.
+// Neither module needs to link the other in order to test its operations.
+class TenantMaintenance {
+public:
+  TenantMaintenance(TenantStorage&, TenantMaintenanceStorage&, state::NamespaceStore&,
+      const state::ContentGraph&);
+  ~TenantMaintenance();
   // Keep at least the latest two. Remove all older revisions, including
   // late creates below the retained range, one at a time in ascending order.
   // Confirm the preceding one is gone before the next delete. No unordered
@@ -158,14 +183,13 @@ public:
   // Administrative pages only. Filter deleted registrations. Restore hints
   // from facts. Return the next continuation, empty at the end.
   kj::Promise<std::string> repair(std::string tenantId, std::string continuation, uint32_t limit);
-  // Report versions with missing objects by name and references to marked
-  // registrations each round. For every candidate re-read store age first
-  // (strictly older than sweepAgeMs), then sample liveness last. Delete code
-  // only outside the latest revision's closure. Mark a registration only
-  // with an empty data prefix and no retained reference, then follow §9.
+  // Report missing objects by version and invalid registration references
+  // each round. Report old unreferenced content without deleting it (§6.1).
+  // For an orphan registration of a live tenant first observe revision
+  // advancement after finding it. Then check age (strictly older than
+  // sweepAgeMs), empty data prefix and no retained reference, in order.
   // Measure from the start of the age check using monotonicMs. If outside
-  // sweepWindowMs restart this candidate. Send once. A late delete can
-  // still race step 3, hence the reports even for previously checked keys.
+  // sweepWindowMs restart this candidate. Send the mark once and follow §9.
   kj::Promise<std::string> sweep(std::string tenantId, std::string continuation, uint32_t limit);
 
 private:
