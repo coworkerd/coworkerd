@@ -29,6 +29,11 @@ struct Database {
   bool operator==(const Database&) const = default;
 };
 
+// Use this generation for new 0.7 writes. Preserve the full term when
+// formatting a supplied name, including later generations in listings.
+inline constexpr uint32_t WRITE_GENERATION = 1;
+uint32_t shardOf(std::string_view objectId, uint32_t shardCount);
+
 struct Term {
   uint32_t generation;
   uint64_t number;
@@ -48,6 +53,7 @@ struct OwnerHint {
   bool operator==(const OwnerHint&) const = default;
 };
 
+// The existing /0 name is the object's root hint (§2).
 struct AlarmHint {
   Shard shard;
   std::string objectId;

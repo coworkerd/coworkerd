@@ -12,8 +12,8 @@
 #include <optional>
 #include <span>
 
-// docs/durable-data-format.md §§3, 6.3, 6.5, 7. Open only for a request,
-// an alarm or repair of a partner's hints. Check cluster identity first.
+// docs/durable-data-format.md §§3, 6.3, 6.5, 7, 11. After OPEN, only a
+// request or an alarm opens a database. Check cluster identity first.
 namespace coworkerd::data {
 
 enum class Handoff { RELEASED, SAME_PROCESS, PROCESS_RESTART, MACHINE_RESTART, TAKEOVER };
@@ -29,6 +29,7 @@ struct LocalPosition {
 class LocalDatabase {
 public:
   virtual ~LocalDatabase() = default;
+  virtual bool openAndLeased(Term) const = 0;
   virtual std::optional<LocalPosition> recorded() = 0;
   virtual bool truncateAndVerify(LocalPosition) = 0;
   virtual void reset() = 0;
@@ -37,11 +38,13 @@ public:
   virtual void serve() = 0;
 };
 
-// Verify the chain before serving. Create a cut at the next commit unless
-// released or changed by the same process. A restart still requires a cut.
+// Share a first open between concurrent callers. Recheck authority after
+// waits and before creating the cut or serving. Verify the chain and
+// create a cut at the next commit unless released or changed by the same
+// process. A restart still requires a cut.
 // A corrupt chain or rejected cut must leave the database unavailable.
-// List all pages once. Deliver the same listing and verified plan to the
-// uploader before serving. The callback copies what it needs to retain.
+// Page through the directory once. Give the uploader only the outstanding
+// log window and verified plan before serving. It copies what it retains.
 using FirstOpen = std::function<void(std::span<const ListedObject>, const ReadPlan&)>;
 kj::Promise<LocalPosition> openDatabase(ObjectStore&, LocalDatabase&, Database, Term, Handoff,
     const ReadRules&, const ltx::Codec&, FirstOpen);

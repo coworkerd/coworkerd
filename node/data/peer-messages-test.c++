@@ -1,4 +1,5 @@
 #include "peer-messages.capnp.h"
+#include "keys.h"
 
 #include <capnp/message.h>
 #include <capnp/serialize.h>
@@ -34,7 +35,7 @@ void checkSender(rpc::Sender::Reader sender) {
 void setTerm(rpc::ShardTerm::Builder shard, uint64_t number) {
   shard.setNamespaceId("namespace");
   shard.setShard(7);
-  shard.setGeneration(1);
+  shard.setGeneration(coworkerd::data::WRITE_GENERATION);
   shard.setTerm(number);
 }
 void checkTerm(rpc::ShardTerm::Reader shard, uint64_t number) {
@@ -56,6 +57,26 @@ void checkPosition(rpc::Position::Reader position) {
 }  // namespace
 
 int main() {
+  // Write just the original position pointer, with no data words at all.
+  // A newer reader supplies wire defaults for fields outside that struct.
+  {
+    capnp::MallocMessageBuilder message;
+    auto old = message.initRoot<capnp::AnyPointer>().initAsAnyStruct(0, 1);
+    setPosition(old.getPointerSection()[0].initAs<rpc::Position>());
+    auto wire = capnp::messageToFlatArray(message);
+    capnp::FlatArrayMessageReader reader(wire);
+    auto part = reader.getRoot<rpc::Append>();
+    checkPosition(part.getPosition());
+    KJ_REQUIRE(part.getOffset() == 0 && part.getTotalBytes() == 0 && !part.hasFrames());
+  }
+  // A wire round trip can exercise sizes beyond today's admission limit.
+  roundTrip<rpc::Append>([](auto part) {
+    part.setOffset(uint64_t{1} << 32);
+    part.setTotalBytes((uint64_t{1} << 32) + 1);
+  }, [](auto part) {
+    KJ_REQUIRE(part.getOffset() == (uint64_t{1} << 32) && part.getTotalBytes() == (uint64_t{1} << 32) + 1);
+  });
+
   roundTrip<rpc::DataPeer::OpenDataLogParams>(
       [](auto call) { identify(call.initOwner()); }, [](auto call) { checkSender(call.getOwner()); });
 

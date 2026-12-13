@@ -14,9 +14,13 @@
 // Permanent loss may sacrifice confirmed data and needs an operator decision.
 namespace coworkerd::data {
 
+// Check object placement here using shardOf and the shard count from the
+// namespace registration (1,024 for 0.7). The key codec checks syntax only.
+bool placedOn(const Object&, const Shard&, uint32_t shardCount);
+
 struct WaitingShard {
   Shard shard;
-  uint64_t term;
+  uint64_t candidate, lastOpen;
   uint32_t required, received;
   std::vector<std::string> missing;
 };

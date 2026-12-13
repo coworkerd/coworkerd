@@ -24,12 +24,18 @@ struct KeptFile {
   int64_t unixMs;
   uint64_t postChecksum;
 };
-std::optional<Bookmark> restorePoint(const Database&, std::span<const KeptFile>, int64_t targetUnixMs);
+// Fold one page of eligible file ends at a time. The caller resolves the
+// retained chain including later boundaries first. Never cross a gap or
+// interpolate inside a file. Carry only the best eligible end so far.
+std::optional<Bookmark> restorePoint(const Database&, std::span<const KeptFile> page, int64_t targetUnixMs,
+    std::optional<Bookmark> best);
 
 // Fake a lost answer at every step. reserve registers a random target and
 // commits the restoring entry before any data is written. A retry recovers
-// that same id from the manifest. Publish the completed target only after
-// replay and verification have reached the requested bookmark.
+// that same id for the same source and intent. Reject a different intent
+// and recheck the reservation before activation. Never serve an entry marked as
+// restoring. Only after replay and verification reach the bookmark may
+// activate remove that mark in a later revision. Abandon via normal deletion.
 class RestoreIO {
 public:
   virtual ~RestoreIO() = default;

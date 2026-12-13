@@ -27,7 +27,11 @@ class ClaimStore {
 public:
   virtual ~ClaimStore() = default;
   virtual std::string randomNumber() = 0;
+  // Claims persist. Probe upward from the hint for present ownership.
   virtual kj::Promise<std::optional<Claim>> largest(std::string hostname) = 0;
+  // After a lost reply read exactly k+1 and compare tenant and random number.
+  // Absence can race a late create. Keep this attempt on the same sequence.
+  virtual kj::Promise<std::optional<Claim>> readClaim(std::string hostname, uint64_t sequence) = 0;
   virtual kj::Promise<std::optional<Manifest>> current(std::string tenantId) = 0;
   // Conditional manifest edits apply to this pair only. Fakes may interleave
   // a removal, another writer's add or a lost create reply at each await.
@@ -41,6 +45,8 @@ public:
 // A lost race removes only our own pair. A successful claim publishes a
 // change even if a reader already saw the revision. Repair an interrupted
 // add with its original number only while still listed and unclaimed.
+// A historical success does not establish present ownership. Recheck largest
+// and its pair. Never roll back current or remove a replacement pair.
 kj::Promise<ClaimResult> addHostname(ClaimStore&, std::string tenantId, std::string hostname);
 kj::Promise<ClaimResult> repairHostname(ClaimStore&, std::string tenantId, std::string hostname);
 kj::Promise<ClaimResult> releaseHostname(ClaimStore&, Claim);

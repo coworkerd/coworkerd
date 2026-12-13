@@ -1,6 +1,7 @@
 #pragma once
 
 #include "keys.h"
+#include "object-store.h"
 #include "code-package.h"
 #include "tenant-manifest.h"
 
@@ -41,7 +42,7 @@ struct Manifest {
   std::string tenantId, status;
   std::optional<std::string> note;
   uint64_t revision, generation, createdAtUnixMs, updatedAtUnixMs;
-  WriterIdentity writer;
+  std::string writer;  // same 16 lowercase hex digits as ChangeKey::writer (§7.1)
   TenantQuotas quotas;  // secrets is a total byte budget in this format
   WorkerLimits defaultLimits;
   std::optional<TenantOutbound> outbound;
@@ -49,9 +50,15 @@ struct Manifest {
   std::string deletion;
   std::map<std::string, std::string> hostnames;  // hostname -> random claim number
   std::map<std::string, Worker> workers;
-  // A restoring entry reserves its random namespace before the first copy.
+  // A restoring entry reserves its registered random namespace before
+  // the first copy. Nodes serve it only after a later revision activates it.
   std::map<std::string, ManifestNamespace> databases;
 };
+// Keep the largest recognized revision across all listing pages for this
+// tenant. Gaps below retained history are normal. Ignore current and any
+// unrelated names. An empty page alone cannot establish absence (§§5, 6.1).
+std::optional<uint64_t> latestManifestRevision(std::string_view tenantId, std::span<const ListedObject> page);
+
 struct ManifestLimits {
   uint64_t encodedBytes, secretBytes, versions, routes;
 };

@@ -1,7 +1,6 @@
 #pragma once
 
 #include "keys.h"
-#include "terms.h"
 
 #include <kj/async.h>
 
@@ -13,22 +12,32 @@ namespace coworkerd {
 class ObjectStore;
 }
 
-// docs/durable-data-format.md §§2, 6.3 step 6, 11. The database decides
+// docs/durable-data-format.md §§2, 4.1, 6.3 steps 5–6, 11. The database decides
 // whether an alarm fires. A stale hint can only cause an extra wake-up.
+// Resolve cold tenants by registration (docs/bucket-format.md §§7.2, 9).
 namespace coworkerd::data {
 
-// The fake opener records each database visited and supplies the actual
+// After OPEN the fake records each database visited and supplies the actual
 // alarm, including cancellation and a commit immediately before takeover.
 class AlarmSource {
 public:
   virtual ~AlarmSource() = default;
+  // Resolve the namespace before opening. An unavailable database fails
+  // the promise and leaves its hint for retry. Recheck ownership on return.
   virtual kj::Promise<std::optional<int64_t>> readAlarm(Database) = 0;
   virtual bool stillOwner(const Shard&, Term) = 0;
 };
 
-kj::Promise<void> publishHint(ObjectStore&, AlarmSource&, AlarmHint, Term, std::optional<int64_t> unixMs);
-// Deduplicate databases across partners and pages. Reopen each once and
-// reconcile its object's hint before normal lazy service resumes.
-kj::Promise<void> repairHints(ObjectStore&, AlarmSource&, Shard, Term, std::vector<PartnerAnswer>);
+// The full database number identifies the alarm, including for facets.
+// Zero is due immediately. Only nullopt removes the hint. Keep this
+// distinction through publication, discovery and dispatch. The legacy
+// root-only path clears or rejects zero and cannot carry these hints.
+kj::Promise<void> publishHint(ObjectStore&, AlarmSource&, Shard, Database, Term, std::optional<int64_t> unixMs);
+// Before OPEN, durably write atUnixMs = 0 for each database in this page.
+// Bound concurrent writes. Replays may overwrite later hints. Preserve
+// separate alarms for different facets of the same object.
+// Never open databases here. After OPEN, normal alarm processing reads the
+// actual alarm and rewrites or removes the hint.
+kj::Promise<void> markDue(ObjectStore&, Shard, std::vector<Database> page);
 
 }  // namespace coworkerd::data

@@ -1,5 +1,7 @@
 #include "keys.h"
 
+#include <algorithm>
+#include <array>
 #include <stdexcept>
 
 namespace {
@@ -24,10 +26,48 @@ void invalid(const T& value) {
   }
   throw std::runtime_error("built an invalid key");
 }
+void logOrders() {
+  // All logs cover position 10. The first two have equal priority.
+  const std::array files{
+    File{File::SMALL_LOG, 10, 14, {WRITE_GENERATION, 1}},
+    File{File::MERGED_LOG, 1, 14, {WRITE_GENERATION, 1}},
+    File{File::SMALL_LOG, 10, 15, {WRITE_GENERATION, 1}},
+    File{File::MERGED_LOG, 1, 11, {WRITE_GENERATION, 2}},
+    File{File::SMALL_LOG, 10, 10, {2, 1}},
+  };
+  const std::array rank{0, 0, 1, 2, 3};
+  std::array order{0, 1, 2, 3, 4};
+  do {
+    auto best = order.front();
+    for (auto i : order) {
+      for (auto j : order)
+        check(preferLog(files[i], files[j]) == (rank[i] > rank[j]), "incorrect log preference");
+      if (preferLog(files[i], files[best])) best = i;
+    }
+    check(files[best] == files.back(), "listing order changed the winner");
+  } while (std::next_permutation(order.begin(), order.end()));
+}
+
+void invalidPlacement(const std::string& id, uint32_t count) {
+  try {
+    shardOf(id, count);
+  } catch (const std::invalid_argument&) {
+    return;
+  }
+  throw std::runtime_error("accepted invalid placement");
+}
 }  // namespace
 
 int main() {
-  const std::string ns(64, 'a'), object(64, 'b');
+  logOrders();
+  const std::string ns(64, 'a'), object = "fffffffffffffc11" + std::string(48, 'b');
+  static_assert(WRITE_GENERATION == 1);
+  check(shardOf(object, 1024) == 17, "alarm placement");
+  check(shardOf(std::string(64, 'f'), 101) == UINT64_MAX % 101, "full leading 64 bits");
+  check(shardOf(object, 1) == 0, "one shard");
+  invalidPlacement(object, 0);
+  invalidPlacement(object.substr(1), 1024);
+  invalidPlacement(object.substr(0, 63) + "x", 1024);
   const Shard shard{ns, 17};
   const Database root{{ns, object}, 0}, facet{{ns, object}, 26};
   const auto prefix = "do/" + ns + "/";
@@ -44,9 +84,21 @@ int main() {
   roundTrip(FacetKey{facet, false}, obj + "facets/0000001a");
   roundTrip(FacetKey{facet, true}, obj + "facets/0000001a.deleted");
   const auto db = obj + "0000001a/";
-  const File small{File::SMALL_LOG, 10, 16, {1, 175}};
-  const File merged{File::MERGED_LOG, 1, 16, {1, 175}};
-  const File snapshot{File::SNAPSHOT, 1, 16, {1, 175}};
+  check(namespacePrefix(ns) == prefix, "namespace prefix");
+  check(shardsPrefix(ns) == prefix + "shards/", "shards prefix");
+  check(epochsPrefix(shard) == base + "epochs/", "epochs prefix");
+  check(alarmsPrefix(shard) == base + "alarms/", "alarms prefix");
+  check(objectsPrefix(ns) == prefix + "objects/", "objects prefix");
+  check(facetsPrefix(facet.object) == obj + "facets/", "facets prefix");
+  check(databasePrefix(facet) == db, "database prefix");
+  check(filePrefix(facet, File::SMALL_LOG) == db + "log/0/", "small prefix");
+  check(filePrefix(facet, File::MERGED_LOG) == db + "log/1/", "merged prefix");
+  check(filePrefix(facet, File::SNAPSHOT) == db + "snapshot/", "snapshot prefix");
+  check(filePrefix(facet, File::CUT) == db + "cut/", "cut prefix");
+  const Term term{WRITE_GENERATION, 175};
+  const File small{File::SMALL_LOG, 10, 16, term};
+  const File merged{File::MERGED_LOG, 1, 16, term};
+  const File snapshot{File::SNAPSHOT, 1, 16, term};
   const File cut{File::CUT, 17, 17, {2, 1}};
   const std::string tail = "0000000000000010-00000001-00000000000000af.ltx";
   roundTrip(FileKey{facet, small}, db + "log/0/000000000000000a-" + tail);
@@ -67,6 +119,18 @@ int main() {
       check(!parseFileName(changed), "accepted " + changed);
     }
     check(!parseFileName(name + ".tmp"), "accepted extension");
+    auto zero = name;
+    auto pos = name.rfind('-');
+    zero.replace(pos - 8, 8, "00000000");
+    check(!parseFileName(zero), "zero generation");
+    zero = name;
+    zero.replace(pos + 1, 16, "0000000000000000");
+    check(!parseFileName(zero), "zero term");
+    auto bad = file;
+    bad.term.generation = 0;
+    invalid(FileKey{root, bad});
+    bad.term = {WRITE_GENERATION, 0};
+    invalid(FileKey{root, bad});
   }
   for (auto bad : {epoch + ".deleted", epoch + ".start.released", base + "epochs/0000000000000000",
            base + "epochs/00000000000000AF", base + "alarms/" + object + "/1", base + "owner/",
@@ -78,6 +142,9 @@ int main() {
            std::string("do/../shards/0/owner"), "x" + epoch})
     check(!parseKey(bad), "accepted " + bad);
 
+  check(!parseKey("do/" + ns.substr(1) + "G/shards/17/owner"), "namespace character");
+  check(!parseKey(base + "alarms/" + object.substr(1) + "g/0"), "object character");
+  check(!parseKey(prefix + "objects/" + object.substr(1) + "G/00000001/snapshot/" + tail), "object id");
   invalid(FacetKey{root, false});
   invalid(OwnerHint{{"a/b", 0}});
   invalid(AlarmHint{shard, std::string(64, 'A')});

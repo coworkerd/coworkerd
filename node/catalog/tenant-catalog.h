@@ -15,7 +15,7 @@
 #include <variant>
 #include <vector>
 
-// docs/bucket-format.md §§5, 7.1–7.2. Load by claim or the first path
+// docs/bucket-format.md §§5, 6.1–6.2, 7.1–7.2, 13. Load by claim or the first path
 // segment. For an unclaimed hostname consult only the path tenant and
 // default. Keep default resident and pin tenants while owning their objects.
 namespace coworkerd::catalog {
@@ -33,18 +33,21 @@ struct CatalogLimits {
   uint64_t missesPerWindow, windowMs, recheckMs;
 };
 
-// Fake by-name reads, delayed revisions, absent objects, a clock and a
+// Fake tenant-scoped reads, delayed revisions, absent objects, a clock and a
 // disconnected store. A miss over budget does no I/O. Store errors must
 // not become negative cache entries. Already loaded tenants keep serving.
 class CatalogSource {
 public:
   virtual ~CatalogSource() = default;
   virtual uint64_t monotonicMs() const = 0;
-  // Both reads probe upward by exact key from a hint. No request-time
-  // listing. read also checks registration and deletion. Only a proved miss
-  // returns nullopt. An uncertain read (including missing pruned history)
-  // fails the promise. Recheck the latest claim's exact pair in the manifest.
+  // Probe upward by exact key for immutable hostname claims only. Recheck
+  // the largest claim's tenant and random number in the current manifest.
+  // For either operation only a proved miss returns nullopt. Fail uncertain reads.
   virtual kj::Promise<std::optional<state::Claim>> latest(std::string hostname) = 0;
+  // Check registration and deletion. List names after current in one request,
+  // taking the maximum including the hinted revision. If the hint or its
+  // target is missing, list this tenant's manifest directory from the start.
+  // A gap can precede retained history. Never stop at a missing number.
   virtual kj::Promise<std::optional<state::Manifest>> read(std::string tenantId) = 0;
   // Only this tenant's definition, package, module and asset closure.
   // Verify hash and completeness before publication. Dependencies::resolve

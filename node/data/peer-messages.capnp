@@ -43,11 +43,12 @@ struct Append {
   postChecksum @3 :UInt64;
   pageSize @4 :UInt32;
   # One commit, raw SQLite WAL frames including their frame headers. Large
-  # records use consecutive chunks with identical metadata. The final piece
-  # ends at totalBytes. Never acknowledge a partial or unflushed record.
+  # records use consecutive pieces of at most 4 MiB with identical metadata.
+  # Assemble up to the configured record limit (about 64 MiB in §8). The
+  # last piece ends at totalBytes. Never confirm a partial or unflushed record.
   frames @5 :Data;
-  offset @6 :UInt32;
-  totalBytes @7 :UInt32;
+  offset @6 :UInt64;
+  totalBytes @7 :UInt64;
 }
 
 struct AppendResult {
@@ -74,7 +75,7 @@ struct FinishTerm {
 struct Finished {
   previous @0 :ShardTerm;
   # The partner has durably stopped accepting this term and uploaded its
-  # records. The successor needs all pages for alarm repair (§11).
+  # records. Each page names databases held or uploaded for hints before OPEN (§11).
   databases @1 :List(Database);
   next @2 :Data;  # empty after the last page
 }

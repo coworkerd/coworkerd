@@ -25,6 +25,10 @@ struct PartnerRecovery {
   PartnerPosition durable;
   uint64_t uploadedThrough, notifiedThrough;
 };
+struct RecoveryPage {
+  std::vector<PartnerRecovery> positions;
+  std::string next;  // empty at end
+};
 struct PartnerReply {
   enum Status { PENDING, FLUSHED, TERM_OVER, FULL, INVALID };
   Status status;
@@ -37,22 +41,32 @@ public:
   // Observe changes on append and tick. A fake can suspend a group flush
   // or drop all unsynced bytes. Never acknowledge a failed flush.
   virtual bool diskFull() const = 0;
+  // Commit owns the assembled WAL bytes and metadata. The caller keeps it
+  // alive through the flush. Success leaves durable evidence of the database
+  // and the numbers held, even beyond a hole. The records themselves suffice.
   virtual kj::Promise<void> appendAndFlush(const Commit&) = 0;
   virtual kj::Promise<void> fenceAndFlush(Shard, Term) = 0;
   virtual bool fenced(const Shard&, Term) const = 0;
   // Recover all streams including ones with gaps or only a durable trim.
   // Replay every retained record, including records beyond the contiguous
-  // prefix. A first append above one requires evidence of the earlier prefix.
-  virtual std::vector<PartnerRecovery> recover() const = 0;
+  // prefix. A prefix starting above one requires proof of earlier coverage.
+  // If only commit 2 survives restart, report its database. Neither the
+  // cumulative acknowledgement nor the uploaded prefix can skip commit 1.
+  virtual RecoveryPage recover(std::string cursor, uint32_t limit) const = 0;
   virtual void replay(const PartnerPosition&, const std::function<void(const Commit&)>&) = 0;
   // One conditional request. Resolve only on success or proven existence.
   // A conflict alone is insufficient. A failed upload leaves records intact.
   virtual kj::Promise<void> createSmallLog(FileKey, std::string ltx) = 0;
-  // Persist coverage before reclaiming frames. Only an owner notice proves
-  // alarm hints durable. Keep the affected database in finish replies after
-  // self-upload until that notice covers it or a later term is open.
+  // Persist only proven contiguous bucket coverage before reclaiming frames.
+  // A notice may also advance notifiedThrough. Stale notices cannot regress
+  // either prefix or revive a retired entry. Never trim across a gap.
   virtual kj::Promise<void> trim(PartnerPosition, bool ownerNotice) = 0;
-  virtual kj::Promise<PartnerAnswer> uploadedFor(Shard, Term, std::string cursor, uint32_t limit) = 0;
+  // Page all databases held OR uploaded, including untrimmed records.
+  // Self-upload preserves this evidence. Keep it across restart and repeat
+  // finish requests (even from a newer successor) until an owner notice
+  // covers every affected number or a later term of this shard is OPEN.
+  // Use a stable cursor so retiring an earlier entry cannot skip a later one.
+  virtual kj::Promise<PartnerPage> uploadedFor(Shard, Term, std::string cursor, uint32_t limit) = 0;
 };
 
 class PartnerLog {
@@ -71,8 +85,10 @@ public:
   // Another append cannot postpone it. Retry failures without losing data.
   kj::Promise<void> tick(uint64_t nowMs);
   // Stop admission, account for in-flight appends, persist the fence and
-  // finish uploads before the first page. Support restart and a new successor.
-  kj::Promise<PartnerAnswer> finish(Shard, Term previous, Term successor, std::string cursor, uint32_t limit);
+  // verify every held range was uploaded before answering any page.
+  // Failure does not complete the term. A successor request alone is no
+  // evidence of OPEN. Support restart and a new successor.
+  kj::Promise<PartnerPage> finish(Shard, Term previous, Term successor, std::string cursor, uint32_t limit);
 
 private:
   struct State;

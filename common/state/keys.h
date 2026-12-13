@@ -30,6 +30,35 @@ struct RetiredNodeKey {
   std::string nodeId;
   bool operator==(const RetiredNodeKey&) const = default;
 };
+// Existing member and node records (§12). These names also occur during
+// upgrades and maintenance. The 0.7 data writer never emits a node WAL.
+struct MemberKey {
+  enum Kind { REGISTRATION, HEARTBEAT, DRAINING, SUSPECTS, SUMMARY };
+  std::string nodeId;
+  uint64_t epoch;
+  Kind kind;
+  bool operator==(const MemberKey&) const = default;
+};
+struct ControlPlaneKey {
+  std::string id;
+  bool operator==(const ControlPlaneKey&) const = default;
+};
+struct ProbeKey {
+  enum Area { MEMBER, NODE };
+  std::string nodeId;
+  Area area;
+  std::string stamp;
+  bool operator==(const ProbeKey&) const = default;
+};
+struct HourlyUsageKey {
+  std::string nodeId, hour;
+  bool operator==(const HourlyUsageKey&) const = default;
+};
+struct LegacySegmentKey {
+  std::string nodeId;
+  uint64_t epoch, segment;
+  bool operator==(const LegacySegmentKey&) const = default;
+};
 struct DurableUsageKey {
   std::string nodeId;
   bool operator==(const DurableUsageKey&) const = default;
@@ -68,6 +97,7 @@ struct NamespaceKey {
 };
 
 using Key = std::variant<Marker, FeatureKey, ChangeKey, CleanupKey, RetiredNodeKey, DurableUsageKey,
+    MemberKey, ControlPlaneKey, ProbeKey, HourlyUsageKey, LegacySegmentKey,
     TenantIdKey, HostnameKey, ManifestKey, CodeKey, CredentialKey, NamespaceKey>;
 std::string key(const Key&);
 std::optional<Key> parseKey(std::string_view);
@@ -81,6 +111,16 @@ std::string writerPrefix(const std::string& writer);
 std::optional<std::string> parseWriterPrefix(std::string_view prefix);
 std::string cleanupPrefix();
 std::string retiredNodesPrefix();
+std::string membersPrefix();
+std::string memberPrefix(const std::string& nodeId);
+std::string memberEpochsPrefix(const std::string& nodeId);
+std::string memberProbePrefix(const std::string& nodeId);
+std::string controlPlanePrefix();
+std::string nodesPrefix();
+std::string nodePrefix(const std::string& nodeId);
+std::string usagePrefix(const std::string& nodeId);
+std::string legacyLogPrefix(const std::string& nodeId);
+std::string legacyEpochPrefix(const std::string& nodeId, uint64_t epoch);
 std::string tenantIdsPrefix();
 std::string hostnamePrefix(const std::string& hostname);
 std::string tenantsPrefix();

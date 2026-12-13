@@ -166,12 +166,16 @@ ObjectCreateFailure describeObjectCreateFailure(const kj::Exception& error);
 // Credentials are never included in diagnostics. This client deliberately uses
 // only path addressing and signed, single-chunk payloads, without an AWS SDK.
 // Keys: content by hash under bundles/, definitions/, modules/ and packages/ (lower-case hexadecimal paths), and
-// the cluster's state under members/, cluster/, tenants/, nodes/, do/ and alarm-wake/by-owner/
+// the cluster's state under members/, cluster/, tenants/, tenant-ids/, hostnames/, credentials/,
+// namespaces/, nodes/, do/ and alarm-wake/by-owner/
 // (and check/, `coworkerd check`'s probes): '/'-separated segments of letters,
 // digits, '.', '_' and '-', none of them "." or "..". Only the S3 backend keeps state: create, list and remove
 // refuse the directory backend.
 class ObjectStore {
 public:
+  // These validate transport paths only. The format decides which names exist.
+  static bool stateKey(const std::string& key, bool prefix);
+  static bool safeKey(const std::string& key);
   ObjectStore(ObjectStoreConfig config, kj::Network& network, kj::Timer& timer);
   // Its kept connections and their sweeps hold `this`; one instance serves the thread that made it. Every promise it
   // returns (a request's coroutine frame) must be done or destroyed before the ObjectStore is: the frame uses its

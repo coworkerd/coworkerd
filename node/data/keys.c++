@@ -76,6 +76,12 @@ bool valid(const File& file) {
 }
 }  // namespace
 
+uint32_t shardOf(View objectId, uint32_t shardCount) {
+  uint64_t high = 0;
+  require(shardCount && lowerHex(objectId, 64) && readHex(objectId.substr(0, 16), high));
+  return static_cast<uint32_t>(high % shardCount);
+}
+
 std::string namespacePrefix(View ns) { return state::dataPrefix(ns); }
 std::string shardsPrefix(View ns) { return namespacePrefix(ns) + "shards/"; }
 std::string objectsPrefix(View ns) { return namespacePrefix(ns) + "objects/"; }

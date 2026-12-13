@@ -25,11 +25,22 @@ struct UploadPolicy {
 };
 struct UploadState {
   uint64_t databaseBytes, smallCount, smallBytes, selectedLogBytes;
+  uint64_t mergedCount, mergedBytes;  // log/1/ still beyond the snapshot
   uint64_t sinceUploadMs, idleMs;
   bool dirty, mergeOrSnapshotActive;
 };
 enum class UploadAction { NONE, SMALL_LOG, MERGE, SNAPSHOT };
 UploadAction nextUpload(const UploadPolicy&, const UploadState&);
+
+struct MultipartCandidate {
+  FileKey key;
+  std::string id;
+  uint64_t initiatedUnixMs;
+};
+struct MultipartCandidates {
+  std::vector<MultipartCandidate> uploads;
+  std::string nextKeyMarker, nextUploadIdMarker;
+};
 
 class UploadSource {
 public:
@@ -48,6 +59,9 @@ public:
   virtual bool leaseValid(Term) const = 0;
   virtual kj::Promise<bool> latest(Term) = 0;
   virtual void published(const FileKey&) = 0;
+  virtual std::optional<uint64_t> retentionStartUnixMs(const Covered&) const = 0;
+  // Require positive evidence of expiry and inactivity for this exact id.
+  virtual bool abandoned(const MultipartCandidate&) const = 0;
 };
 
 // One operation per call. The ObjectStore adapter must not replay mutations
@@ -65,25 +79,42 @@ public:
   virtual kj::Promise<std::string> part(FileKey, std::string id, uint32_t number, std::string bytes) = 0;
   virtual kj::Promise<void> complete(FileKey, std::string id, std::vector<std::string> etags) = 0;
   virtual kj::Promise<bool> abort(FileKey, std::string id) = 0;  // false only for NoSuchUpload
+  virtual kj::Promise<MultipartCandidates> multipart(Database, std::string keyMarker,
+      std::string uploadIdMarker) = 0;
   virtual kj::Promise<void> remove(FileKey) = 0;
 };
+
+// The ObjectStore outlives the adapter and its operations.
+std::unique_ptr<UploadStore> makeUploadStore(ObjectStore&);
 
 // One instance per database and owner term. A 409 or unknown write outcome
 // requires a probe by name. If completion is uncertain and the key is absent,
 // abort before retrying. On NoSuchUpload probe again for a late completion.
 // Every range uses the original ETag. Verify both merge endpoints and the
 // snapshot checksum against the chain before making the object visible.
+// Compute the latter independently with Checksums from the same transaction
+// as the snapshot pages. A trailer echoing the supplied checksum proves nothing.
 class Uploader {
 public:
-  Uploader(Database, Term, UploadPolicy, UploadStore&, UploadSource&, const ltx::Codec&, const ReadRules&);
+  Uploader(Database, Term, UploadPolicy, UploadStore&, UploadSource&, const ltx::Codec&,
+      const ReadRules&, const ltx::Checksums&);
   ~Uploader();
-  // Reuse the opener's paged listing and plan. Serialize merge and snapshot.
+  // Reuse the opener's uncovered logs and plan. Serialize merge and snapshot.
   // Include late partner files by listing again after snapshot publication.
   void firstOpen(std::span<const ListedObject>, const ReadPlan&);
+  // Use the monotonic clock, the last write and the maintained log window.
+  // A second merge combines accumulated merged logs within log/1/.
+  kj::Promise<void> tick(uint64_t databaseBytes, uint64_t committedThrough,
+      uint64_t lastWriteMonotonicMs);
   kj::Promise<void> upload(FileKey, std::vector<File> inputs);
+  // List candidates by page. Before each abort check that the upload is
+  // abandoned and the lease still holds. Probe after NoSuchUpload.
+  kj::Promise<void> expire();
   // Retention elapsed, replacement present, latest term freshly confirmed,
   // then delete. Never remove a higher-term or unrecognized file.
-  kj::Promise<void> prune(std::vector<Covered>);
+  // A nonzero retention period requires a reliable start time. Zero needs
+  // none. Recheck lease before each deletion. Await before reusing carry.
+  kj::Promise<void> prune(std::vector<ListedObject> page, CoverageState& carry);
 
 private:
   struct State;
