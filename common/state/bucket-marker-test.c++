@@ -85,18 +85,14 @@ struct Store final: MarkerStore {
   bool unrelated = false, loseReply = false, dropRequest = false, offline = false, failFeatures = false;
   int creates = 0, registrations = 0, saves = 0, reads = 0, listings = 0;
   std::function<void()> afterCreate, duringListing;
-  std::optional<kj::Promise<void>> holdCreate;
+  std::function<kj::Promise<void>()> holdCreate;
 
   kj::Promise<bool> clusterEmpty() override {
     return !marker && registry.empty() && old.empty() && !unrelated;
   }
   kj::Promise<bool> createOnce(Bucket value) override {
     ++creates;
-    if (holdCreate) {
-      auto gate = kj::mv(*holdCreate);
-      holdCreate.reset();
-      co_await kj::mv(gate);
-    }
+    if (holdCreate) co_await holdCreate();
     bool won = !marker && !dropRequest;
     if (won) marker = value;
     if (afterCreate) afterCreate();
@@ -161,9 +157,10 @@ void setup(kj::WaitScope& wait) {
   // Both have already seen an empty prefix when the second request wins.
   Store pending;
   auto gate = kj::newPromiseAndFulfiller<void>();
-  pending.holdCreate.emplace(kj::mv(gate.promise));
+  pending.holdCreate = [&] { return kj::mv(gate.promise); };
   auto slow = initialize(pending, a);
   check(!slow.poll(wait) && pending.creates == 1, "first setup was not suspended at create");
+  pending.holdCreate = nullptr;
   check(!initialize(pending, b).wait(wait), "second setup could not win");
   gate.fulfiller->fulfill();
   check(slow.wait(wait) == BucketError::NONEMPTY && pending.marker == b, "late setup overwrote winner");
@@ -213,7 +210,7 @@ struct Directory final: NodeDirectory {
   std::vector<NodeRegistration> flushed;
   std::optional<NodeRegistration> latest;
   bool isRetired = false, failed = false;
-  std::optional<kj::Promise<void>> holdFlush;
+  std::function<kj::Promise<void>()> holdFlush;
 
   std::optional<std::string> boundNodeId() const override { return bound; }
   bool recorded(const NodeRegistration& r) const override {
@@ -225,7 +222,7 @@ struct Directory final: NodeDirectory {
   }
   kj::Promise<bool> retired(std::string id) override { return isRetired; }
   kj::Promise<void> bindAndFlush(NodeRegistration r) override {
-    if (holdFlush) co_await kj::mv(*holdFlush);
+    if (holdFlush) co_await holdFlush();
     bound = r.nodeId;
     flushed.push_back(r);
   }
@@ -235,12 +232,12 @@ void directory(kj::WaitScope& wait) {
   Directory d;
   const NodeRegistration one{"node", "first", 1}, two{"node", "second", 2}, three{"node", "third", 3};
   auto gate = kj::newPromiseAndFulfiller<void>();
-  d.holdFlush.emplace(kj::mv(gate.promise));
+  d.holdFlush = [&] { return kj::mv(gate.promise); };
   auto prepared = prepareRegistration(d, one);
   check(!prepared.poll(wait) && d.flushed.empty(), "registration allowed before flush");
   gate.fulfiller->fulfill();
   check(prepared.wait(wait) && d.recorded(one) && d.bound == one.nodeId, "first binding was not durable");
-  d.holdFlush.reset();
+  d.holdFlush = nullptr;
   d.latest = one;
   check(!prepareRegistration(d, {"other", "second", 2}).wait(wait), "reassigned bound directory");
   check(!prepareRegistration(d, {"node", "other", 1}).wait(wait), "changed active instance at same epoch");
