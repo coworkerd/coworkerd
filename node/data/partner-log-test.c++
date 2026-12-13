@@ -223,7 +223,10 @@ struct Fake final: PartnerIO, TestCodec {
     auto& s = stream({c.database, c.shard, c.term, 0});
     auto index = size_t(&s - streams.data());
     auto scope = std::get<0>(key(s.durable));
-    if (proof && c.number - 1 > s.uploadedThrough) {
+    if (proof && c.number - 1 >= s.uploadedThrough) {
+      if (c.number - 1 == s.uploadedThrough) {
+        KJ_REQUIRE(!s.uploadedChecksum || *s.uploadedChecksum == c.preChecksum);
+      }
       s.uploadedThrough = c.number - 1;
       s.uploadedChecksum = c.preChecksum;
     }
@@ -829,7 +832,7 @@ void indexedDrains(kj::WaitScope& wait) {
 void compressedBatch(kj::WaitScope& wait) {
   Fake io;
   io.uniformRuns = true;
-  io.limit = 114;
+  io.limit = io.recordLimit = 617;
   PartnerLog log("peer", io, 30000, io.limit, io);
   confirmed(Record{1}.send(log).wait(wait), 1);
   confirmed(Record{2}.send(log).wait(wait), 2);
@@ -1083,6 +1086,58 @@ void delayedChecksum(kj::WaitScope& wait) {
     restarted.leavePermanently().wait(wait);
     KJ_REQUIRE(io.bucket.size() == 1 && io.bucket.front().first.file.start == 2);
   }
+}
+
+void pendingPredecessor(kj::WaitScope& wait) {
+  Fake io;
+  PartnerLog log("peer", io, 30000, io.limit, io);
+  io.flush.hold = true;
+  auto first = Record{1}.send(log);
+  log.uploaded({db, shard.number, old, 1}, 1).wait(wait);
+  Record wrong{2};
+  ++wrong.pre;
+  refused(wrong.send(log).wait(wait), PartnerReply::INVALID);
+  wrong.proven = true;
+  refused(wrong.send(log).wait(wait), PartnerReply::INVALID);
+  KJ_REQUIRE(io.appends == 1 && io.attempts.empty());
+  io.flush.release();
+  confirmed(first.wait(wait), 1);
+}
+
+void learnedDuringHint(kj::WaitScope& wait) {
+  Fake io;
+  PartnerLog log("peer", io, 30000, io.limit, io);
+  log.uploaded({db, shard.number, old, 1}, 0).wait(wait);
+  Record wrong{2};
+  ++wrong.pre;
+  confirmed(wrong.send(log).wait(wait), 2);
+  io.hint.hold = true;
+  auto pending = log.tick(90000);
+  KJ_REQUIRE(!pending.poll(wait) && io.attempts.empty());
+  // The disk learns the boundary before any completion reaches the log.
+  Record first{1};
+  io.save({db, shard.number, old, 1, first.pre, first.post, {first.time, pageSize, first.frames}});
+  io.hint.release();
+  fails(kj::mv(pending), wait, "broken partner chain");
+  KJ_REQUIRE(io.attempts.empty() && io.streams.front().uploadedThrough == 1);
+  fails(log.finish(shard, old, successor, {}, 1), wait, "broken partner chain");
+  KJ_REQUIRE(io.durable.size() == 1 && io.durable.begin()->second.number == 2);
+}
+
+void proofAtBoundary(kj::WaitScope& wait) {
+  Fake io;
+  Record next{2};
+  next.proven = true;
+  {
+    PartnerLog log("peer", io, 30000, io.limit, io);
+    log.uploaded({db, shard.number, old, 1}, 0).wait(wait);
+    KJ_REQUIRE(!io.streams.front().uploadedChecksum);
+    confirmed(next.send(log).wait(wait), 2);
+  }
+  KJ_REQUIRE(io.streams.front().uploadedChecksum == next.pre);
+  PartnerLog recovered("peer", io, 30000, io.limit, io);
+  recovered.leavePermanently().wait(wait);
+  KJ_REQUIRE(io.bucket.size() == 1 && io.bucket.front().first.file.start == 2);
 }
 
 void overlappingProofs(kj::WaitScope& wait) {
@@ -2129,6 +2184,9 @@ int main() {
   databaseSlots(wait);
   encoderChange(wait);
   delayedChecksum(wait);
+  pendingPredecessor(wait);
+  learnedDuringHint(wait);
+  proofAtBoundary(wait);
   overlappingProofs(wait);
   sizeChange(wait);
   boundedTransfers(wait);

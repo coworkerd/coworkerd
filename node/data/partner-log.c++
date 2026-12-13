@@ -373,6 +373,10 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
       if (n > stream.bucket && !matches(read(id, n))) return invalid;
       return stream.reply(id, n);
     }
+    // An owner notice can advance the position while its predecessor
+    // is still being flushed. Its checksum is already known locally.
+    auto prior = stream.writing.find(n - 1);
+    if (prior != stream.writing.end() && prior->second.commit.postChecksum != meta.pre) return invalid;
     if (n - 1 == stream.through) {
       auto previous = stream.uploadedChecksum;
       if (stream.through > stream.bucket) previous = read(id, stream.through).postChecksum;
@@ -402,9 +406,10 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
     if (n <= stream.bucket) {
       stream.covered(n, commit.postChecksum);
       co_await cover(id, stream, stream.bucket, false, true);
-    } else if (prefixInBucket && n - 1 > stream.bucket) {
+    } else if (prefixInBucket && n - 1 >= stream.bucket) {
+      bool advanced = n - 1 > stream.bucket;
       stream.covered(n - 1, commit.preChecksum);
-      co_await cover(id, stream, stream.bucket, false, true);
+      if (advanced) co_await cover(id, stream, stream.bucket, false, true);
     }
     if (io.diskFull()) relievePressure();
     co_return stream.reply(id, n);
@@ -513,8 +518,16 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
         FileKey key{id.database, {File::SMALL_LOG, first, last, id.term}};
         if (id.database.number == 0) {
           co_await io.ensureHint({id.scope(), id.database.object.objectId, id.term, last, 0});
+          // A covered predecessor can reach disk during the hint, even
+          // without a successful flush reply. Check again at publication.
+          auto row = io.lookup(id.position(0));
+          KJ_REQUIRE(row.has_value());
+          stream.observe(*row);
           if (first <= stream.bucket) continue;
         }
+        KJ_REQUIRE(first - 1 == stream.bucket &&
+            (!stream.uploadedChecksum || *stream.uploadedChecksum == range.front().preChecksum),
+            "broken partner chain");
         co_await io.createSmallLog(key, std::move(*encoded));
         co_await cover(id, stream, last, false);
         stream.covered(last, range.back().postChecksum);
