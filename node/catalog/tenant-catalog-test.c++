@@ -1,5 +1,8 @@
 #include "tenant-catalog.h"
 
+#include "dependencies.h"
+#include "namespace-owner.h"
+
 #include "support.h"
 
 #include <kj/debug.h>
@@ -10,11 +13,18 @@
 #include <map>
 #include <set>
 #include <stdexcept>
+#include <type_traits>
 
 namespace {
 using namespace coworkerd;
 using namespace coworkerd::catalog;
 using namespace coworkerd::state;
+
+// These consumers can use lookup and pinning without the concrete catalog.
+static_assert(std::is_abstract_v<TenantAccess>);
+static_assert(std::is_constructible_v<Dependencies, TenantAccess&>);
+static_assert(std::is_invocable_r_v<kj::Promise<OwnerLookup>, decltype(&namespaceOwner),
+    NamespaceReader&, TenantAccess&, std::string>);
 
 void check(bool ok, const std::string& message) {
   if (!ok) throw std::runtime_error(message);
@@ -474,16 +484,17 @@ void capacity(kj::WaitScope& wait) {
   Fixture f(wait, {3, 1, 10, 100, 100, 200});
   for (auto id : {"a", "b", "c", "d"}) f.store.put(id);
   f.start();
-  auto first = expect(f.get("a"), "a");
+  TenantAccess& access = f.catalog;
+  auto first = expect(access.byId("a").wait(wait), "a");
   auto held = expect(f.get("b"), "b");
   expect(f.get("a"), "a");
   auto c = expect(f.get("c"), "c");
   check(f.catalog.loadedIds() == std::vector<std::string>{"a", "c", "default"}, "LRU did not evict b");
   check(held->manifest.tenantId == "b", "request lost evicted snapshot");
-  f.catalog.pin(first);
-  f.catalog.pin(first);
-  f.catalog.pin(c);
-  f.catalog.unpin("a");
+  access.pin(first);
+  access.pin(first);
+  access.pin(c);
+  access.unpin("a");
   f.catalog.evict();
   auto before = f.store.total;
   error(f.get("d"), LookupError::CACHE_FULL);
@@ -493,10 +504,10 @@ void capacity(kj::WaitScope& wait) {
   f.catalog.evict();
   expect(f.get("a"), "a", 2);
   check(first->manifest.revision == 1, "refresh changed held revision");
-  f.catalog.unpin("a");
+  access.unpin("a");
   expect(f.get("d"), "d");
   check(f.catalog.loadedIds() == std::vector<std::string>{"c", "d", "default"}, "last release kept a pinned");
-  f.catalog.unpin("c");
+  access.unpin("c");
   f.catalog.evict();
   f.catalog.evict();
   f.catalog.evict();
