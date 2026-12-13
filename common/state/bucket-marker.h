@@ -12,6 +12,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <variant>
 #include <vector>
 
 // docs/bucket-format.md §§5–6, 11 and docs/durable-data-format.md §9.4.
@@ -156,6 +157,8 @@ public:
 kj::Promise<std::optional<BucketError>> admitMember(MarkerStore&, MemberAdmission&,
     Bucket expected, MemberFeatures local);
 // Supply the actual writing program and the complete advertised roster.
+// Exactly one entry must identify the caller by cluster, role and member id.
+// Check its advertised capabilities separately.
 kj::Promise<std::optional<BucketError>> registerFeature(MarkerStore&, Feature,
     MemberFeatures writer, std::vector<MemberFeatures>);
 
@@ -164,11 +167,18 @@ kj::Promise<std::optional<BucketError>> registerFeature(MarkerStore&, Feature,
 // Retain the clock identity with the sample. A new clock, even one
 // reporting the same value, starts another observation interval.
 using FeatureClock = std::shared_ptr<const std::function<uint64_t()>>;
-struct FeatureObservation {
-  Bucket bucket;
-  Feature feature;
-  uint64_t observedMs;
-  FeatureClock clock;
+class FeatureObservation {
+public:
+  // Read through the last page and recheck the marker before sampling.
+  static kj::Promise<std::variant<FeatureObservation, BucketError>> read(
+      MarkerStore&, Bucket expected, MemberFeatures local, Feature, FeatureClock);
+  const Bucket bucket;
+  const Feature feature;
+  const uint64_t observedMs;
+  const FeatureClock clock;
+
+private:
+  FeatureObservation(Bucket bucket, Feature feature, FeatureClock clock);
 };
 // A feature definition requiring observation by all members supplies a
 // check for that exact registration in addition to the time condition.

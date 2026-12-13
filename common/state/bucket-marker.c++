@@ -312,8 +312,18 @@ kj::Promise<Error> admitMember(MarkerStore& store, MemberAdmission& admission,
 
 kj::Promise<Error> registerFeature(MarkerStore& store, Feature feature, MemberFeatures tool,
     std::vector<MemberFeatures> members) {
-  if (tool.role != MemberFeatures::TOOL || std::ranges::find(members, tool) == members.end() ||
-      !canRegister(feature, members)) co_return BucketError::MEMBER_NOT_READY;
+  if (tool.role != MemberFeatures::TOOL || !canRegister(feature, members)) {
+    co_return BucketError::MEMBER_NOT_READY;
+  }
+  const MemberFeatures* issuer = nullptr;
+  for (auto& member: members) {
+    if (member.role != tool.role || member.clusterId != tool.clusterId || member.memberId != tool.memberId) {
+      continue;
+    }
+    if (issuer) co_return BucketError::MEMBER_NOT_READY;
+    issuer = &member;
+  }
+  if (!issuer || issuer->known != tool.known) co_return BucketError::MEMBER_NOT_READY;
   Bucket expected{feature.format, tool.clusterId};
   Lookup lookup{feature.name};
   if (auto error = co_await readRound(store, feature.format, expected, Access::REWRITE, tool, &lookup)) {
@@ -324,6 +334,20 @@ kj::Promise<Error> registerFeature(MarkerStore& store, Feature feature, MemberFe
     co_return std::nullopt;
   }
   co_return co_await store.registerOnce(kj::mv(expected), kj::mv(feature), kj::mv(members));
+}
+
+FeatureObservation::FeatureObservation(Bucket bucket, Feature feature, FeatureClock clock)
+    : bucket(kj::mv(bucket)), feature(kj::mv(feature)), observedMs((*clock)()), clock(kj::mv(clock)) {}
+
+kj::Promise<std::variant<FeatureObservation, BucketError>> FeatureObservation::read(
+    MarkerStore& store, Bucket expected, MemberFeatures local, Feature field, FeatureClock clock) {
+  if (!clock || !*clock) co_return BucketError::FEATURE_NOT_READY;
+  Lookup lookup{field.name};
+  if (auto error = co_await readRound(store, expected.format, expected, Access::READ, local, &lookup)) {
+    co_return *error;
+  }
+  if (lookup.found != field) co_return BucketError::FEATURE_NOT_READY;
+  co_return FeatureObservation(kj::mv(expected), kj::mv(field), kj::mv(clock));
 }
 
 kj::Promise<Error> checkFeatureWrite(MarkerStore& store, Bucket expected, MemberFeatures local,

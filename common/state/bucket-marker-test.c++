@@ -110,7 +110,7 @@ struct Store final: MarkerStore {
   size_t pageSize = 1, pages = 0;
   int creates = 0, dispatches = 0, registrations = 0, saves = 0, reads = 0, listings = 0;
   std::function<void()> afterCreate, duringListing, beforeDispatch;
-  std::function<kj::Promise<void>()> holdCreate;
+  std::function<kj::Promise<void>()> holdCreate, holdAfterFirstPage;
 
   bool admitUnrelated() {
     if (!outstanding.empty()) return false;
@@ -165,8 +165,8 @@ struct Store final: MarkerStore {
     for (size_t i = 0; i < registry.size(); ++i) {
       if (i % pageSize == 0) ++pages;
       visit(registry[i]);
+      if (i + 1 == pageSize && holdAfterFirstPage) co_await holdAfterFirstPage();
     }
-    return kj::READY_NOW;
   }
 
   // The exclusion belongs to the store, never to a waiting caller. Even
@@ -674,16 +674,6 @@ void registration(kj::WaitScope& wait) {
   partial.back().known.erase(optional.name);
   check(registerFeature(s, required, partial.back(), partial).wait(wait) == BucketError::UNKNOWN_FEATURE &&
       s.registrations == 0, "internal writer lacks an existing optional feature");
-  MemberFeatures secondTool{"another-tool", a.clusterId, {required.name}, MemberFeatures::TOOL};
-  s.members.push_back(secondTool);
-  check(registerFeature(s, required, secondTool, s.members).wait(wait) == BucketError::UNKNOWN_FEATURE &&
-      !s.dispatches, "borrowed the first tool's capabilities");
-  secondTool.known.insert(optional.name);
-  check(registerFeature(s, required, secondTool, s.members).wait(wait) == BucketError::MEMBER_NOT_READY &&
-      !s.dispatches, "writer did not match its advertised capabilities");
-  check(registerFeature(s, required, writer, s.members).wait(wait) == BucketError::MEMBER_NOT_READY &&
-      !s.dispatches, "node acted as registering tool");
-  s.members = ready;
   s.registry.clear();
   check(!registerFeature(s, required, ready.back(), ready).wait(wait) &&
       !registerFeature(s, required, ready.back(), ready).wait(wait) &&
@@ -692,6 +682,56 @@ void registration(kj::WaitScope& wait) {
   Feature downgrade{required.name, Feature::MAY_IGNORE, a.format};
   check(registerFeature(s, downgrade, ready.back(), ready).wait(wait) == BucketError::CHANGED && s.registrations == 1 &&
       s.registry.front() == required, "required feature downgraded");
+}
+
+void issuers(kj::WaitScope& wait) {
+  const auto& first = ready.back();
+  MemberFeatures second{"another-tool", a.clusterId, {required.name}, MemberFeatures::TOOL};
+  auto both = ready;
+  both.push_back(second);
+  // The two programs know the proposed feature. Only the first can
+  // rewrite objects with the already registered optional feature.
+  for (bool reverse: {false, true}) {
+    if (reverse) std::ranges::reverse(both);
+    Store s;
+    s.marker = a;
+    s.members = both;
+    s.registry = {optional};
+    check(registerFeature(s, required, second, both).wait(wait) == BucketError::UNKNOWN_FEATURE &&
+        !s.dispatches, "borrowed the first tool's capabilities");
+    check(!registerFeature(s, required, first, both).wait(wait) && s.registrations == 1,
+        "capable tool depended on roster order");
+  }
+  auto refuse = [&](MemberFeatures actual, std::vector<MemberFeatures> roster, const char* message) {
+    Store s;
+    s.marker = a;
+    s.registry = {optional};
+    s.members = roster;
+    check(registerFeature(s, required, actual, roster).wait(wait) == BucketError::MEMBER_NOT_READY &&
+        !s.dispatches && !s.listings, message);
+  };
+  refuse(writer, ready, "node acted as registering tool");
+  auto missing = ready;
+  missing.back() = second;
+  refuse(first, missing, "missing issuer");
+  auto foreign = first;
+  foreign.clusterId = b.clusterId;
+  refuse(foreign, ready, "foreign issuer");
+  auto duplicate = ready;
+  duplicate.push_back(first);
+  refuse(first, duplicate, "identical duplicate issuer");
+  duplicate.back().known.erase(optional.name);
+  refuse(first, duplicate, "conflicting duplicate issuer");
+  std::ranges::reverse(duplicate);
+  refuse(first, duplicate, "issuer conflict depended on roster order");
+  auto stale = ready;
+  stale.back().known.erase(optional.name);
+  refuse(first, stale, "writer did not match its advertised capabilities");
+  Store sameId;
+  sameId.marker = a;
+  sameId.members.front().memberId = first.memberId;
+  check(!registerFeature(sameId, required, first, sameId.members).wait(wait),
+      "node with same name counted as another tool");
 }
 
 void upgrade(kj::WaitScope& wait) {
@@ -749,31 +789,54 @@ void timing(kj::WaitScope& wait) {
   auto write = [&](std::optional<FeatureObservation> evidence, MemberFeatures local = writer) {
     return checkFeatureWrite(s, a, local, Access::REWRITE, required, evidence, 50, clock, interval).wait(wait);
   };
-  const FeatureObservation seen{a, required, 100, clock};
+  auto sample = [&](Bucket bucket, Feature feature, uint64_t at, FeatureClock timer) {
+    Store observed;
+    observed.marker = bucket;
+    observed.registry = {feature};
+    auto member = writer;
+    member.clusterId = bucket.clusterId;
+    auto saved = now;
+    now = at;
+    auto result = FeatureObservation::read(observed, bucket, member, feature, timer).wait(wait);
+    now = saved;
+    return std::get<FeatureObservation>(result);
+  };
+  auto seen = sample(a, required, 100, clock);
+  auto observationError = [&](Feature field, FeatureClock timer) {
+    auto result = FeatureObservation::read(s, a, writer, field, timer).wait(wait);
+    if (auto error = std::get_if<BucketError>(&result)) return Error(*error);
+    return Error{};
+  };
+  check(observationError(required, clock) == BucketError::FEATURE_NOT_READY,
+      "timer started without registration");
   check(write(seen) == BucketError::FEATURE_NOT_READY, "absent feature enabled");
   s.registry = {optional};
   check(write(seen) == BucketError::FEATURE_NOT_READY, "nonempty unrelated registry admitted");
   auto hash = [&](Feature field) {
     return checkFeatureWrite(s, a, writer, Access::HASHED_OBJECT, field,
-        FeatureObservation{a, field, 100, clock}, 50, clock, interval).wait(wait);
+        sample(a, field, 100, clock), 50, clock, interval).wait(wait);
   };
   check(hash(optional) == BucketError::OPTIONAL_HASH_FIELD, "wrote known optional field in hash");
   s.registry = {required};
+  check(observationError(required, {}) == BucketError::FEATURE_NOT_READY,
+      "observation accepted no clock");
   check(!hash(required), "refused required hash extension after one round");
   Feature wrongKind{required.name, Feature::MAY_IGNORE, a.format};
-  check(write(FeatureObservation{a, wrongKind, 100, clock}) == BucketError::FEATURE_NOT_READY,
+  check(write(sample(a, wrongKind, 100, clock)) == BucketError::FEATURE_NOT_READY,
       "used evidence of another kind");
   s.registry = {wrongKind};
+  check(observationError(required, clock) == BucketError::FEATURE_NOT_READY,
+      "timer started on mismatched registration");
   check(write(seen) == BucketError::FEATURE_NOT_READY, "wrong current kind authorized a rewrite");
   check(hash(required) == BucketError::FEATURE_NOT_READY, "wrong current kind authorized a hash field");
   s.registry = {required};
   check(checkFeatureWrite(s, a, writer, Access::REWRITE, required, seen, 50, {}, interval).wait(wait) ==
       BucketError::FEATURE_NOT_READY, "missing clock enabled a field");
-  check(write(FeatureObservation{a, required, 100, makeClock()}) == BucketError::FEATURE_NOT_READY,
+  check(write(sample(a, required, 100, makeClock())) == BucketError::FEATURE_NOT_READY,
       "evidence from a different clock enabled a field");
   check(write({}) == BucketError::FEATURE_NOT_READY, "missing observation enabled a field");
-  check(write(FeatureObservation{b, required, 100, clock}) == BucketError::FEATURE_NOT_READY &&
-      write(FeatureObservation{a, optional, 100, clock}) == BucketError::FEATURE_NOT_READY,
+  check(write(sample(b, required, 100, clock)) == BucketError::FEATURE_NOT_READY &&
+      write(sample(a, optional, 100, clock)) == BucketError::FEATURE_NOT_READY,
       "foreign registration used as evidence");
   check(write(seen, reader) == BucketError::UNKNOWN_FEATURE, "incapable writer admitted");
   for (now = 99; now <= 150; ++now) {
@@ -782,27 +845,40 @@ void timing(kj::WaitScope& wait) {
   // This writer can pass the time boundary even while another capable
   // member has yet to poll. Elapsed time supplies no poll acknowledgement.
   auto gate = kj::newPromiseAndFulfiller<void>();
-  auto poll = gate.promise.then([&] { return checkBucket(s, a.format, a, Access::READ, ready[1]); });
-  check(!poll.poll(wait), "member poll did not pause");
-  check(!write(seen) && !poll.poll(wait), "field still refused just beyond one round");
+  int samples = 0;
+  auto otherClock = std::make_shared<const std::function<uint64_t()>>([&] { ++samples; return now; });
+  s.registry.push_back({"z-later", Feature::MAY_IGNORE, a.format});
+  auto capable = writer;
+  capable.known.insert("z-later");
+  s.holdAfterFirstPage = [&] { return kj::mv(gate.promise); };
+  auto pagesBefore = s.pages;
+  now = 149;
+  auto poll = FeatureObservation::read(s, a, ready[1], required, otherClock);
+  check(!poll.poll(wait) && s.pages == pagesBefore + 1 && samples == 0,
+      "partial listing counted as observation");
+  s.holdAfterFirstPage = nullptr;
+  now = 151;
+  check(!write(seen, capable) && !poll.poll(wait) && !samples, "field still refused just beyond one round");
   bool acknowledged = false;
   FeatureRule all{FeatureRule::EVERY_MEMBER, [&](const Bucket& bucket, const Feature& feature) {
     return bucket == a && feature == required && acknowledged;
   }};
   auto strict = [&](FeatureRule rule) {
-    return checkFeatureWrite(s, a, writer, Access::REWRITE, required, seen, 50, clock, rule).wait(wait);
+    return checkFeatureWrite(s, a, capable, Access::REWRITE, required, seen, 50, clock, rule).wait(wait);
   };
   check(strict({FeatureRule::EVERY_MEMBER, {}}) == BucketError::FEATURE_NOT_READY,
       "missing acknowledgement check enabled field");
   check(strict(all) == BucketError::FEATURE_NOT_READY, "time alone certified a pending poll");
   gate.fulfiller->fulfill();
-  check(!poll.wait(wait), "late member could not poll");
-  acknowledged = true;
+  auto completed = std::get<FeatureObservation>(poll.wait(wait));
+  check(completed.observedMs == 151 && samples == 1, "did not time from completed listing");
+  acknowledged = completed.bucket == a && completed.feature == required;
   check(!strict(all), "did not honor completed observation");
   now = 150;
   check(strict(all) == BucketError::FEATURE_NOT_READY, "acknowledgement bypassed time");
   ++now;
-  const FeatureObservation fresh{a, required, now, clock};
+  s.registry = {required};
+  auto fresh = std::get<FeatureObservation>(FeatureObservation::read(s, a, writer, required, clock).wait(wait));
   now += 50;
   check(write(fresh) == BucketError::FEATURE_NOT_READY, "fresh observation inherited elapsed time");
   ++now;
@@ -811,11 +887,13 @@ void timing(kj::WaitScope& wait) {
   check(write(fresh) == BucketError::FEATURE_NOT_READY, "aged evidence bypassed recheck");
   s.registry = {required};
   now = UINT64_MAX;
-  check(write(FeatureObservation{a, required, now - 10, clock}) == BucketError::FEATURE_NOT_READY,
+  check(write(sample(a, required, now - 10, clock)) == BucketError::FEATURE_NOT_READY,
       "wrapped deadline enabled field");
   s.registry.push_back({"later", Feature::MAY_IGNORE, a.format});
   check(write(seen) == BucketError::UNKNOWN_FEATURE, "write bypassed other unknown registrations");
   s.marker = b;
+  check(observationError(required, clock) == BucketError::CHANGED,
+      "observed foreign marker");
   check(write(seen) == BucketError::CHANGED, "write reused stale marker");
 }
 
@@ -900,6 +978,7 @@ int main() {
   directory(wait);
   directoryRaces(wait);
   registration(wait);
+  issuers(wait);
   registrationRaces(wait);
   admissions(wait);
   pages(wait);
