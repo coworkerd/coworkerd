@@ -99,8 +99,8 @@ struct Client {
 struct Exclusion final: integration::SetupExclusion<Client> {
   explicit Exclusion(Objects& bucket): bucket(bucket) {}
   Objects& bucket;
-  bool held = true;
-  bool heldFor(const Client& client) const override { return held && &bucket == &client.objects; }
+  bool held = true, drained = true;
+  bool heldFor(const Client& client) const override { return held && drained && &bucket == &client.objects; }
 };
 
 // The isolated test can link before the object store supplies ListingProgress.
@@ -240,6 +240,10 @@ void exclusiveSetup(kj::WaitScope& wait) {
   expect(!client.lists && client.writes.empty(), "unreserved setup reached storage");
 
   SetupStore store(client, exclusion);
+  exclusion.drained = false;
+  fails(integration::setup(store, tool), wait);
+  expect(!client.lists && client.writes.empty(), "setup listed before old writes drained");
+  exclusion.drained = true;
   client.pauseListing = true;
   auto start = integration::setup(store, tool);
   expect(!start.poll(wait) && client.pending.get(), "did not suspend the dispatch check");
@@ -247,21 +251,42 @@ void exclusiveSetup(kj::WaitScope& wait) {
   client.pending->fulfill();
   fails(kj::mv(start), wait);
   expect(client.writes.empty() && objects.empty(), "created after exclusion was lost");
+}
 
-  // The fixture still owns the bucket after the caller goes away. A
-  // missing marker at that point does not settle the outstanding write.
-  exclusion.held = true;
-  client.delayDelivery = true;
+// The fixture owns both clients and the ability to admit other writers.
+// A cancelled call and a negative read leave dispatched writes pending.
+void cancelledSetup(kj::WaitScope& wait) {
+  Objects objects;
+  Client a{objects}, b{objects};
+  Exclusion exclusion(objects);
+  SetupStore firstWriter(a, exclusion), secondWriter(b, exclusion), reader(a);
+  auto admitWriter = [&] {
+    if (exclusion.held && (a.delayed || b.delayed)) return false;
+    exclusion.held = false;
+    return objects.emplace("cluster/unrelated", "new writer").second;
+  };
+  auto deliver = [&](Client& client) {
+    expect(client.delayed.has_value(), "no pending create");
+    objects.emplace("cluster/bucket", *client.delayed);
+    client.delayed.reset();
+  };
+
+  a.delayDelivery = b.delayDelivery = true;
   {
-    auto cancelled = integration::setup(store, tool);
-    expect(!cancelled.poll(wait) && client.delayed.has_value(), "create was not in flight");
+    auto one = integration::setup(firstWriter, tool);
+    auto two = integration::setup(secondWriter, rival);
+    expect(!one.poll(wait) && !two.poll(wait) && a.delayed && b.delayed, "creates were not in flight");
   }
   expect(integration::check(reader, Access::READ, node).wait(wait) == BucketError::MISSING,
       "absent marker after cancellation was accepted");
-  expect(exclusion.heldFor(client) && objects.empty(), "caller released the bucket");
-  objects.emplace("cluster/bucket", *client.delayed);
+  expect(!admitWriter() && objects.empty(), "negative read admitted an unrelated writer");
+  deliver(a);
   expect(!integration::check(reader, Access::REWRITE, tool).wait(wait), "late create was not confirmed");
-  expect(client.writes.size() == 1, "replayed a delayed create");
+  expect(!admitWriter() && objects.size() == 1, "one settlement released the other attempt");
+  deliver(b);
+  expect(admitWriter() && objects.contains("cluster/unrelated"), "writer still blocked after settlement");
+  expect(!integration::check(reader, Access::READ, node).wait(wait), "late loser replaced the winner");
+  expect(a.writes.size() == 1 && b.writes.size() == 1, "replayed a delayed create");
 }
 
 void lateChanges(kj::WaitScope& wait) {
@@ -488,6 +513,7 @@ int main() {
   refuse(wait);
   writeErrors(wait);
   exclusiveSetup(wait);
+  cancelledSetup(wait);
   lateChanges(wait);
   cancelVisitor(wait);
   streamFeatures(wait);
