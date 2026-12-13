@@ -19,13 +19,13 @@ void expect(bool condition, const char* message) {
   if (!condition) throw std::runtime_error(message);
 }
 
-TermRecord record(uint64_t number, std::string owner, NodeIds partners) {
-  return {shard, number, {std::move(owner), 42}, "instance", "nonce", "timeout", 50, {}, number - 1,
-      std::move(partners), 1};
+TermRecord candidate() {
+  return {shard, 7, {"self", 42}, "instance", std::string(32, 'a'), "timeout",
+      50, Member{"prior", 12}, 6, {"new"}, 1};
 }
 
 enum class Fault {
-  NONE, REFUSE_LAST, STALL, WRONG_TERM, WRONG_SHARD, WRONG_GENERATION, STUCK, MISPLACED, WRONG_NODE
+  NONE, REFUSE_LAST, STALL, WRONG_TERM, WRONG_SHARD, WRONG_GENERATION, STUCK, MISPLACED, WRONG_NODE, NO_EPOCH
 };
 
 struct Trace {
@@ -42,6 +42,7 @@ public:
   explicit Peer(Trace& trace): trace(trace) {}
 
   kj::Promise<void> finishTerm(FinishTermContext context) override {
+    ++trace.calls;
     auto sender = context.getParams().getSender();
     KJ_REQUIRE(sender.getNodeId() == "self" && sender.getNodeEpoch() == 42 &&
         sender.getInstance() == "instance" && sender.getClusterId() == "cluster" &&
@@ -56,7 +57,6 @@ public:
     auto cursor = request.getCursor().asChars();
     bool last = cursor.size() != 0;
     KJ_REQUIRE(!last || std::string(cursor.begin(), cursor.size()) == token);
-    ++trace.calls;
     if (trace.fault == Fault::STALL) return kj::NEVER_DONE;
     auto result = context.getResults().initResult();
     if (last && trace.fault == Fault::REFUSE_LAST) {
@@ -92,12 +92,12 @@ struct Case {
       trace.connections.push_back(id);
       if (id == "absent") return KJ_EXCEPTION(DISCONNECTED, "connection failed");
       if (trace.fault == Fault::WRONG_NODE) id = "another";
-      return FinishPeer{{id, 93}, kj::heap<Peer>(trace)};
+      return FinishPeer{{id, trace.fault == Fault::NO_EPOCH ? 0u : 93u}, kj::heap<Peer>(trace)};
     }
   };
 
   PartnerRound round() {
-    return PartnerRound(record(7, "self", {"new"}), "cluster", 1024, timer, 2 * kj::SECONDS, hooks);
+    return PartnerRound(candidate(), "cluster", 1024, timer, 2 * kj::SECONDS, hooks);
   }
 };
 
@@ -143,10 +143,25 @@ void unavailable(kj::WaitScope& wait) {
   expect(pending.poll(wait) && !pending.wait(wait), "stalled peer blocked the next answer");
   test.trace.fault = Fault::NONE;
   expect(round.finishPage("peer", shard, from, to, {}).wait(wait).has_value(), "could not start again");
+
+  Case stalled;
+  stalled.hooks.connect = [](std::string) -> kj::Promise<FinishPeer> { return kj::NEVER_DONE; };
+  auto dialing = stalled.round();
+  auto dial = dialing.finishPage("peer", shard, from, to, {});
+  expect(!dial.poll(wait), "unconnected partner answered");
+  stalled.timer.advanceTo(stalled.timer.now() + 2 * kj::SECONDS);
+  expect(dial.poll(wait) && !dial.wait(wait), "stalled dial blocked the next partner");
 }
 
 void invalidPages(kj::WaitScope& wait) {
-  for (auto fault : {Fault::WRONG_NODE, Fault::WRONG_TERM, Fault::WRONG_GENERATION, Fault::WRONG_SHARD,
+  for (auto fault : {Fault::WRONG_NODE, Fault::NO_EPOCH}) {
+    Case test;
+    test.trace.fault = fault;
+    auto round = test.round();
+    reject(round.finishPage("peer", shard, from, to, {}), wait);
+    expect(test.trace.calls == 0, "sent finish on an unrelated partner session");
+  }
+  for (auto fault : {Fault::WRONG_TERM, Fault::WRONG_GENERATION, Fault::WRONG_SHARD,
             Fault::MISPLACED, Fault::STUCK}) {
     Case test;
     test.trace.fault = fault;
@@ -172,6 +187,9 @@ void invalidPages(kj::WaitScope& wait) {
   Case test;
   auto round = test.round();
   reject(round.finishPage("peer", shard, to, to, {}), wait);
+  reject(round.finishPage("peer", shard, {1, 0}, to, {}), wait);
+  reject(round.finishPage("peer", shard, {0, 4}, to, {}), wait);
+  reject(round.finishPage("peer", shard, from, {2, 7}, {}), wait);
   reject(round.finishPage("peer", {shard.namespaceId, 4}, from, to, {}), wait);
   expect(test.trace.connections.empty(), "contacted a peer for an ineligible term");
 }
