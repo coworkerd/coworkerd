@@ -55,7 +55,7 @@ struct Publication {
   bool confirmed = false;
 };
 struct LateRevision {
-  state::ManifestKey key;  // conflict requiring a fresh read, outcome uncertain
+  state::ManifestKey key;  // outcome uncertain, never recompute this edit
 };
 using CommitResult = std::variant<state::Manifest, LateRevision>;
 struct MaintenanceEntry {
@@ -143,12 +143,17 @@ public:
   // objects older than half the sweep age and replace equally old new
   // registrations with fresh random ids throughout the proposal (§6.1).
   // Revalidate preparation if half the age elapses before dispatch.
+  // Each new namespace id belongs to one proposed revision. Read the base
+  // before registering it. If a different base still requires introduction,
+  // allocate a fresh id even when the previous registration is young.
   //
   // Draw 128 fresh bits per computation, including after a proven conflict.
   // The caller retains attempt for one logical edit across awaits. Preserve
   // the exact bytes from dispatch. Resolve an uncertain create by reading
-  // back all bytes or resending those bytes. Absence cannot exclude a late
-  // create. Never change ids or rerun Edit on an unresolved attempt.
+  // back all bytes or resending those bytes. If a retry finds the revision
+  // taken, read it back. The first create may have succeeded. Absence or an
+  // inconclusive read leaves the attempt unresolved. Never change ids or
+  // rerun Edit on an unresolved attempt.
   // After a successful create or read-back (even of different bytes),
   // list strictly after the attempted revision, including revision 1,
   // to the end or the second successor. Then check the permanent tenant
@@ -160,9 +165,11 @@ public:
   //
   // Record confirmation before step 3. Resume only unfinished work in this
   // process. Recheck every added object and registration. Re-upload missing
-  // bytes. For a newly marked registration, remove just that id by a fresh
-  // revision preserving concurrent changes and fail the request. Otherwise
-  // complete claims, current and change entry before reporting success.
+  // bytes. For a missing, mismatched or marked registration, remove only the
+  // mapping still naming that id in a fresh revision, preserve concurrent
+  // changes and fail the request. An uncertain read permits neither removal
+  // nor success. After verification, finish the claims, update current and
+  // append the change entry before reporting success.
   // Across restart the next write repairs claims and nodes recheck state.
   // The change list cannot deduplicate arbitrary edits.
   kj::Promise<CommitResult> commit(std::string tenantId, Edit, std::optional<Publication>& attempt);
@@ -190,9 +197,11 @@ public:
   kj::Promise<std::string> repair(std::string tenantId, std::string continuation, uint32_t limit);
   // Report missing objects by version and invalid registration references
   // each round. Report old unreferenced content without deleting it (§6.1).
-  // After observing an orphan registration require a later revision or
-  // the tenant's permanent deletion mark. In both cases check age (older than
-  // sweepAgeMs), empty data prefix and no retained reference, in order.
+  // Observe the orphan registration first, then read the tenant's current
+  // revision. Wait for a revision strictly later than that reading. A
+  // permanent tenant deletion mark substitutes for this advancement even
+  // without a manifest. In both cases check age (older than sweepAgeMs),
+  // empty data prefix and no retained reference, in order.
   // Measure from the start of the age check using monotonicMs. If outside
   // sweepWindowMs restart this candidate. Send the mark once and follow §9.
   kj::Promise<std::string> sweep(std::string tenantId, std::string continuation, uint32_t limit);
