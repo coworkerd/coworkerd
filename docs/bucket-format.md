@@ -69,6 +69,14 @@ A `<revision>` and a `<sequence>` are decimal numbers 20 digits wide, starting a
 order (object data uses hexadecimal widths of its own). A `<hash>` is the SHA-256 of the object's bytes in
 lowercase hexadecimal. Every object is JSON with a `format` number unless stated otherwise.
 
+The other parts of a name have a fixed form as well: a `<tenant id>` as in section 8; a `<hostname>` in
+lowercase, at most 253 characters, of at least two labels of letters, digits and hyphens that neither start nor
+end with a hyphen; a `<node id>` of up to 255 letters, digits, hyphens, underscores and dots; a `<namespace id>`
+of 64 and a `<key id>` of 16 lowercase hexadecimal digits; a `<writer>` of 16 lowercase hexadecimal digits,
+drawn at random when the writer starts; a `<feature>` of 1 to 63 lowercase letters, digits and hyphens; a
+cleanup name of the due time in milliseconds, 20 decimal digits wide, a hyphen and 12 lowercase hexadecimal
+digits. A name that does not fit is not recognised.
+
 Four kinds of objects are not below a tenant's directory:
 
 - Hostname claims: a request arrives with a hostname before any tenant is known.
@@ -238,6 +246,12 @@ Deleting a class, a database or a tenant uses one flow:
 5. A manifest revision removes the entry. The name can be used again and the quota is returned.
 6. The registration and the mark are kept for a time; before they are removed, late objects are removed once
    more.
+
+Restoring a database to a point in time writes into a new namespace. The control plane draws the id, creates the
+registration and commits a manifest revision that holds the target's entry marked as restoring; only then is
+data written below the new namespace. A repeated request finds that entry and goes on with the same id. Nodes do
+not serve an entry marked as restoring; a later revision removes the mark when the copy is complete, and a
+restore that is given up is removed by the flow above.
 
 0.7.0 purges at once. A waiting time before step 4 is policy and is not offered in 0.7.0; the marks carry their
 times, so offering it later changes no object.

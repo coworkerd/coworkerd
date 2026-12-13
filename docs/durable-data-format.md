@@ -75,7 +75,7 @@ These seven rules are the whole meaning of the format. Who wrote a file, when, a
 - The number of partners follows the size of the cluster: none for 1 node, 1 for 2, 2 for 3, 3 for 4 and more; it can be configured higher. With 3 partners the owner waits for 2 answers, with 1 or 2 partners for 1; without partners the owner confirms after its own flush.
 - The partners and the confirmation count are written in the term file and do not change within a term. They are computed from the membership in the bucket at the moment the term is created, not from what a node happens to see. Changing them means opening a new term (6.1).
 - Commits waiting for confirmation are bounded (bytes, count and time). At the bound, new writes are refused before they commit. Ordinary traffic reaches this bound when partners acknowledge more slowly than commits arrive for that long, or cannot be reached at all.
-- Uploading is not on this path. Once an upload is in the bucket, the owner tells the partners "uploaded up to here" and they drop that part. A commit that is in the bucket is confirmed, whoever put it there.
+- Uploading is not on this path. Once an upload is in the bucket, the owner tells the partners "uploaded up to here" and they drop that part. A commit that is in the bucket is confirmed, whoever put it there. Before the notice covers a commit that set an alarm, the owner has written the alarm hint (section 11). A partner remembers which databases it holds or uploaded commits of in a term until the notice covers them or a later term of the shard is open.
 - A partner that does not get this notice for 3 upload intervals (90 seconds) uploads what it holds itself: under the name the records' term gives, created only if absent, and "exists already" counts as success. A partner whose disk is full takes no more records and uploads at once. Partners never merge, never write snapshots and never delete from the bucket.
 - When a request writes several databases of one object (facets), each database is confirmed on its own. If the request fails, some of them may have been written and others not. Data that must succeed or fail together belongs in one transaction of one database.
 
@@ -129,7 +129,7 @@ Whether a file may be deleted is decided from the database's own directory alone
 
 ### 6.1 Terms
 
-- A namespace has 1,024 shards; an object belongs to a shard by its id. A shard has one owner at a time.
+- A namespace has a fixed number of shards, written in its registration (1,024 in 0.7); an object belongs to a shard by its id. A shard has one owner at a time.
 - Becoming the owner means creating the shard's next term file: list the existing terms, create "the largest plus one". The create succeeds only if the file is absent, so the bucket decides.
 - Every data file carries its term in its name.
 - The term file holds the term's partners (node ids) and its confirmation count. A successor reads it and knows exactly whom to ask and how many answers it needs.
@@ -149,11 +149,11 @@ A successor looks at the shard's highest term only, and acts in two cases only: 
 2. It looks for the last opened term. Going back from the term before its own, it tries to create "void" for each: created -- that term is void for good, its partners need not be asked, go on; already void -- go on; already open -- stop at this term.
 3. It tells that term's partners (the list in its term file): the term is over, take no more writes for it, upload what you hold now and answer when done. A partner records "no more" on disk before it answers. If the term has a release marker, this step and the next are skipped.
 4. It waits for enough answers: enough that at least one of the answering partners holds every confirmed commit, which is "partners - confirmations + 1", both numbers from that term's file. A successor that is itself one of the partners counts itself. Without enough answers the shard does not start writing.
-5. With enough answers it creates "open" for its own term. If that create finds "void", a newer successor has replaced it, and it steps back.
-6. A partner's answer names the databases it uploaded for. The successor opens those once and restores their alarm hints (section 11).
+5. A partner's answer names the databases it holds or uploaded commits of. With enough answers the successor writes, for each of them, an alarm hint that is due at once (section 11). It opens none of them now and keeps no list.
+6. Then it creates "open" for its own term. If that create finds "void", a newer successor has replaced it, and it steps back.
 7. After that every database is opened when a request or an alarm needs it: list its directory, read from the bucket, write a cut marker first (6.5), then serve.
 
-No data is moved and no node directory is cleared; the successor does not fetch logs from partners and needs no database beforehand. If any step stops half-way, the next successor repeats it from step 1 with a newer term, and nothing already written is wrong. Asking one term's partners is enough: a term that is open means that every commit confirmed before it is in the bucket.
+No data is moved and no node directory is cleared; the successor does not fetch logs from partners and needs no database beforehand. If any step stops half-way, the next successor repeats it from step 1 with a newer term, and nothing already written is wrong. A partner answers a repeated request with the same databases, and a successor that stops after step 6 has left its hints in the bucket for the next owner. Asking one term's partners is enough: a term that is open means that every commit confirmed before it is in the bucket.
 
 A shard without enough answers does not write; its existing data is unaffected. The node's state shows which shard waits for whom, requests get an error of their own, and a person can declare a node lost for good so that the successor stops waiting for it. That declaration can lose confirmed commits that existed only on that node, so it is a person's decision and it is recorded.
 
@@ -197,7 +197,7 @@ Local database files are a cache, evicted by idle time and size once all their c
 
 - Snapshots and logs are LTX files of one pinned version, byte for byte as its specification says. The pin, the specification's text and a set of reference files are in the repository as test cases, and files are read both ways with the reference implementation.
 - A file is a header (format version, flags, page size, number of pages, first and last commit number, time, pre-apply checksum), the pages (ascending by page number, one version per page, each compressed on its own), a page index and a trailer (post-apply checksum, file checksum).
-- A snapshot is an LTX file that starts at commit 1 and holds every page. A large snapshot is still one object; a multipart upload is only the means. Completing it is not conditional: such files are written by the term's owner only and carry the term in their name.
+- A snapshot is an LTX file that starts at commit 1 and holds every page of the database except SQLite's lock page, which LTX leaves out. A large snapshot is still one object; a multipart upload is only the means. Completing it is not conditional: such files are written by the term's owner only and carry the term in their name.
 - Every log carries the database checksums before and after it. They are computed in one place, by the owner, and travel with the records, so a partner packs the same small log without having the database. The header's time is the wall-clock time of the file's last commit.
 - Between owner and partners, commits stay SQLite frames with the term, the commit number, the commit time and both checksums; they become LTX at upload.
 - The term is in the name only; the LTX header is not changed.
@@ -253,7 +253,9 @@ Local files; the protocol and the tail log between owner and partners, which onl
 
 ## 11. Alarms
 
-Unchanged: the alarm's time is in the object's own database, and a hint per object under the shard tells a successor which cold databases to wake. The hint is a clue; the database decides. A successor opens the databases its partners uploaded for (6.3, step 6), which closes the case of an alarm set just before the owner was lost.
+The alarm's time is in the object's own database, and a hint per object under the shard tells an owner which cold databases to wake, as in 0.6. The hint is a clue; the database decides: a hint that is due makes the owner open the database, which fires the alarm or not and rewrites or removes the hint.
+
+Two rules close the case of an alarm set just before the owner was lost. The owner writes the hint of a commit that set an alarm before it tells the partners that the commit is uploaded (4.1), so such a database is either still named in a partner's answer or has its hint in the bucket. And a successor writes a hint that is due at once for every database its partners' answers name before it opens its term (6.3, step 5), so the work is not lost with a successor that stops right after opening.
 
 ## 12. What the store must do
 
