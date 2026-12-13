@@ -8,7 +8,10 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <memory>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <utility>
@@ -63,27 +66,39 @@ namespace restore_detail {
 // sooner with split uploads and duplicate writes by partners.
 inline constexpr std::size_t MAX_RESTORE_NAMES = 65'536;
 
-using CoverFiles = std::vector<Covered>(const ReadRules&, std::span<const ListedFile>, Term, std::vector<File>);
+struct RetentionFilter {
+  std::set<std::string> unavailable, replayOnly;
+};
+using CoverFiles = std::function<RetentionFilter(std::span<const ListedFile>, Term, std::vector<File>)>;
 
-// Seed the full sweep, including eligible replacements not used for replay.
-// Leave capacity enforcement to the collection owned by the read rules.
-template <class Coverage>
-std::vector<Covered> coverFiles(const ReadRules& rules, std::span<const ListedFile> files,
-    Term latest, std::vector<File> cuts) {
+// Supply the full sweep, including replacements outside the replay plan.
+// The shared read rules age each contributor against its own listing page.
+template <class Coverage, class Rules>
+RetentionFilter coverFiles(const Rules& rules, std::span<const ListedFile> files,
+    Term latest, std::vector<File> cuts, uint64_t retentionMs) {
   Coverage coverage;
+  coverage.retentionMs = retentionMs;
   coverage.cutChain = std::move(cuts);
   for (const auto& item : files) {
     if (item.file.kind == File::SNAPSHOT || item.file.kind == File::MERGED_LOG)
       coverage.replacements.push_back(item);
   }
-  return rules.coveredFiles(files, latest, coverage);
+  RetentionFilter filter;
+  for (const auto& item : rules.coveredFiles(files, latest, coverage)) {
+    using Age = decltype(item.range);
+    if (item.range != Age::KEPT || item.endpoint == Age::UNKNOWN)
+      filter.unavailable.insert(fileName(item.obsolete));
+    else if (item.endpoint == Age::EXPIRED)
+      filter.replayOnly.insert(fileName(item.obsolete));
+  }
+  return filter;
 }
 
 bool sameListing(std::span<const ListedObject>, std::span<const ListedObject>);
 void appendPage(std::vector<ListedObject>&, ObjectListingPage&, std::string_view prefix);
-kj::Promise<std::optional<RestoreRequest>> resolve(RestoreSource&, const ReadRules&, Database,
-    std::variant<int64_t, Bookmark>, uint64_t retentionMs, std::vector<ListedObject>,
-    CoverFiles&);
+kj::Promise<std::optional<RestoreRequest>> resolve(RestoreSource&, std::unique_ptr<ReadPlanner> directory,
+    std::unique_ptr<ReadPlanner> retained, Database, std::variant<int64_t, Bookmark>,
+    std::vector<ListedObject>, CoverFiles);
 }  // namespace restore_detail
 
 // Require two successive complete listings with identical names. Exclude
@@ -94,8 +109,8 @@ kj::Promise<std::optional<RestoreRequest>> resolve(RestoreSource&, const ReadRul
 // The caller owns the lookup deadline. Each scan has its own progress
 // guard, including on empty pages. Ordinary traffic reaches the listing
 // bound when one database fills the store's maximum number of pages.
-template <class Progress = ListingProgress, class Coverage = CoverageState>
-kj::Promise<std::optional<RestoreRequest>> selectRestore(RestoreSource& source, const ReadRules& rules,
+template <class Progress = ListingProgress, class Coverage = CoverageState, class Rules = ReadRules>
+kj::Promise<std::optional<RestoreRequest>> selectRestore(RestoreSource& source, const Rules& rules,
     Database database, std::variant<int64_t, Bookmark> requested, uint64_t retentionMs) {
   if (auto point = std::get_if<Bookmark>(&requested); point && point->database != database)
     co_return std::nullopt;
@@ -114,8 +129,11 @@ kj::Promise<std::optional<RestoreRequest>> selectRestore(RestoreSource& source, 
     } while (!token.empty());
     if (previous && restore_detail::sameListing(*previous, current)) {
       previous.reset();
-      co_return co_await restore_detail::resolve(source, rules, std::move(database), std::move(requested),
-          retentionMs, std::move(current), restore_detail::coverFiles<Coverage>);
+      co_return co_await restore_detail::resolve(source, rules.newPlanner(), rules.newPlanner(),
+          std::move(database), std::move(requested), std::move(current),
+          [&rules, retentionMs](std::span<const ListedFile> files, Term latest, std::vector<File> cuts) {
+        return restore_detail::coverFiles<Coverage>(rules, files, latest, std::move(cuts), retentionMs);
+      });
     }
     previous = std::move(current);
   }

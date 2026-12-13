@@ -91,7 +91,8 @@ struct Planner final: ReadPlanner {
       for (const auto& log : logs) {
         if (log.end <= plan.through) continue;
         if (log.start - 1 > plan.through) later = &log;
-        else if (!choice || preferLog(log, *choice)) choice = &log;
+        else if (!choice || preferLog(log, *choice) ||
+            (log.term == choice->term && log.end == choice->end && log.start > choice->start)) choice = &log;
       }
       if (!choice) {
         if (later) return ReadFailure{ReadFailure::GAP, plan.through, *later};
@@ -103,29 +104,52 @@ struct Planner final: ReadPlanner {
   }
 };
 
-struct Covers: CoverageState {
+struct Covers {
+  std::vector<File> cutChain;
   std::deque<ListedFile> replacements;
+  std::optional<uint64_t> retentionMs;
 };
 
-struct Rules final: ReadRules {
-  std::unique_ptr<ReadPlanner> newPlanner() const override { return std::make_unique<Planner>(); }
-  std::optional<ReadFailure> verify(const ReadPlan&,
-      const std::function<Verification(const File&)>&) const override {
-    throw std::runtime_error("selection must not apply pages to a database");
-  }
-  std::vector<Covered> coveredFiles(std::span<const ListedFile> files, Term, CoverageState& state) const override {
-    const auto& covers = static_cast<Covers&>(state).replacements;
-    std::vector<Covered> result;
+struct Rules {
+  std::unique_ptr<ReadPlanner> newPlanner() const { return std::make_unique<Planner>(); }
+  enum class Age { KEPT, EXPIRED, UNKNOWN };
+  struct Decision {
+    File obsolete;
+    Age range, endpoint;
+  };
+
+  // Independent model for these short histories. Check every position
+  // rather than indexing intervals as the real directory reader does.
+  std::vector<Decision> coveredFiles(std::span<const ListedFile> files, Term, const Covers& state) const {
+    check(state.retentionMs.has_value(), "missing retention period");
+    std::vector<Decision> result;
     for (const auto& item : files) {
       const auto& f = item.file;
-      const ListedFile* first = nullptr;
-      for (const auto& cover : covers) {
-        const auto& c = cover.file;
-        if (c.kind == File::MERGED_LOG && f.kind != File::SMALL_LOG) continue;
-        if (c.start > f.start || c.end < f.end || (f.kind == File::SNAPSHOT && f.end == c.end)) continue;
-        if (!first || cover.lastModifiedUnixMs < first->lastModifiedUnixMs) first = &cover;
+      auto age = [&](uint64_t position) {
+        auto answer = Age::KEPT;
+        for (const auto& cover : state.replacements) {
+          const auto& c = cover.file;
+          if (c.kind == File::MERGED_LOG && f.kind != File::SMALL_LOG) continue;
+          if (c.start > position || c.end < position || (f.kind == File::SNAPSHOT && f.end == c.end)) continue;
+          auto start = cover.lastModifiedUnixMs;
+          auto now = cover.pageDateUnixMs;
+          if (!start || now < start) answer = Age::UNKNOWN;
+          else if (now - start >= *state.retentionMs) return Age::EXPIRED;
+        }
+        return answer;
+      };
+      auto endpoint = age(f.end);
+      if (endpoint == Age::KEPT) continue;
+      auto range = endpoint;
+      if (f.kind == File::SMALL_LOG) {
+        for (auto pos = f.start; pos < f.end; ++pos) {
+          if (age(pos) != Age::EXPIRED) {
+            range = Age::KEPT;
+            break;
+          }
+        }
       }
-      if (first) result.push_back({f, *first});
+      result.push_back({f, range, endpoint});
     }
     return result;
   }
@@ -196,6 +220,41 @@ void retention(kj::WaitScope& wait) {
   auto partial = merge;
   partial.file.start = 2;
   check(visible(110, {partial}), "a partial cover cannot expire a log");
+}
+
+void latePartnerLog(kj::WaitScope& wait) {
+  const ListedFile left{{File::MERGED_LOG, 1, 64, {1, 1}}, 10, 0};
+  const ListedFile right{{File::MERGED_LOG, 65, 128, {1, 1}}, 20, 0};
+  const ListedFile single{{File::SMALL_LOG, 65, 65, {1, 1}}, 3, 0};
+  const ListedFile late{{File::SMALL_LOG, 64, 65, {1, 1}}, 121, 0};
+  auto lookup = [&](std::vector<ListedFile> small, uint64_t firstPage, uint64_t lastPage, bool available) {
+    Store store;
+    small.push_back(left);
+    for (int i = 0; i < 2; ++i) {
+      store.page(small, firstPage, "next");
+      store.page({right}, lastPage);
+    }
+    auto point = store.lookup(wait, 650);
+    Bookmark exact{database, 65, 65};
+    auto direct = store.lookup(wait, exact);
+    check(point && point->resolved == (available ? exact : Bookmark{database, 64, 64}),
+        "a late partner log must not restore an expired timestamp endpoint");
+    check(available ? direct && direct->resolved == exact : !direct,
+        "a late partner log must not revive an expired bookmark");
+  };
+  lookup({single}, 119, 119, true);
+  lookup({single}, 120, 120, false);
+  lookup({}, 120, 120, false);
+  lookup({late}, 121, 121, false);
+
+  auto split = late;
+  split.lastModifiedUnixMs = 4;
+  lookup({split}, 109, 120, false);
+  lookup({split}, 110, 119, true);
+
+  // An expired small-log end must not hide a retained merge at the same end.
+  const ListedFile sameEnd{{File::MERGED_LOG, 1, 65, {1, 1}}, 15, 0};
+  lookup({split, sameEnd}, 109, 120, true);
 }
 
 void requests(kj::WaitScope& wait) {
@@ -397,6 +456,7 @@ int main() {
   kj::EventLoop loop;
   kj::WaitScope wait(loop);
   pageOrders();
+  latePartnerLog(wait);
   retention(wait);
   requests(wait);
   scanLimit();

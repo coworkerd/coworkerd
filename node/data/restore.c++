@@ -44,12 +44,11 @@ void appendPage(std::vector<ListedObject>& entries, ObjectListingPage& page, std
   }
 }
 
-kj::Promise<std::optional<RestoreRequest>> resolve(RestoreSource& source, const ReadRules& rules,
-    Database database, std::variant<int64_t, Bookmark> requested, uint64_t retentionMs,
-    std::vector<ListedObject> entries, CoverFiles& covers) {
+kj::Promise<std::optional<RestoreRequest>> resolve(RestoreSource& source, std::unique_ptr<ReadPlanner> directory,
+    std::unique_ptr<ReadPlanner> retained, Database database, std::variant<int64_t, Bookmark> requested,
+    std::vector<ListedObject> entries, CoverFiles covers) {
   // Resolve all lines before applying a time or position bound. A later
   // snapshot or cut can exclude history that predates the request.
-  auto directory = rules.newPlanner();
   for (const auto& entry : entries) {
     std::string_view name = entry.key;
     directory->add({&name, 1});
@@ -72,25 +71,15 @@ kj::Promise<std::optional<RestoreRequest>> resolve(RestoreSource& source, const 
     files.push_back({*file, entry.lastModifiedUnixMs, entry.pageDateUnixMs});
   }
 
-  // The earliest full cover, even when absent from the replay plan,
-  // starts the period. Missing evidence cannot establish a kept end.
-  std::set<std::string> expired;
-  for (const auto& pair : covers(rules, files, latest, std::move(plan->cutChain))) {
-    const auto& cover = pair.replacement;
-    auto start = cover.lastModifiedUnixMs;
-    auto now = cover.pageDateUnixMs;
-    if (!start || now < start || now - start >= retentionMs)
-      expired.insert(fileName(pair.obsolete));
-  }
-
+  const auto filter = covers(files, latest, std::move(plan->cutChain));
   auto bookmark = std::get_if<Bookmark>(&requested);
   auto target = std::get_if<int64_t>(&requested);
-  auto retained = rules.newPlanner();
+  uint64_t lastEligible = 0;
   std::map<std::string, RestoreSource::End> ends;
   for (const auto& item : files) {
     const auto& file = item.file;
     auto name = fileName(file);
-    if (expired.contains(name) || (bookmark && file.end > bookmark->through)) continue;
+    if (filter.unavailable.contains(name) || (bookmark && file.end > bookmark->through)) continue;
     // listPage strips the quotes. A range request requires them.
     const auto& listed = objects.at(name)->etag;
     auto tag = '"' + listed + '"';
@@ -98,9 +87,19 @@ kj::Promise<std::optional<RestoreRequest>> resolve(RestoreSource& source, const 
     FileKey key{database, file};
     auto end = co_await source.inspect(std::move(key), tag);
     if (target && end.unixMs > *target) continue;
+    if (!filter.replayOnly.contains(name)) lastEligible = std::max(lastEligible, file.end);
+    ends.emplace(std::move(name), end);
+  }
+  if (!lastEligible) co_return std::nullopt;
+
+  // A retained small log can bridge a gap on the way to a later end.
+  // It cannot supply an expired last position, even when a different
+  // file (for example a retained merge) offers that same position.
+  for (const auto& item : files) {
+    auto name = fileName(item.file);
+    if (!ends.contains(name) || (filter.replayOnly.contains(name) && item.file.end >= lastEligible)) continue;
     std::string_view relative = name;
     retained->add({&relative, 1});
-    ends.emplace(std::move(name), end);
   }
 
   // Cuts already excluded the old branch. Including their positions in
