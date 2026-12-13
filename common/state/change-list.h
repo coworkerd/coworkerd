@@ -127,13 +127,19 @@ public:
 
   // For a first load outside the catalog's own load fence. Stage from a
   // captured cursor, discarding the result if a refresh raced this read.
-  // The caller publishes only the final staged result. Share one load per id.
-  using Stage = std::function<kj::Promise<void>(Cursor)>;
+  // Only publish the final result, before acknowledging the batch.
+  // Share one load per id. A null revision means proved absence.
+  struct Staged {
+    std::optional<uint64_t> revision;
+    std::function<void()> publish;
+  };
+  using Stage = std::function<kj::Promise<Staged>(Cursor)>;
   kj::Promise<void> load(std::string tenantId, Stage);
 
 private:
   struct Loading {
     bool dirty = false;
+    uint64_t floor = 0;
     kj::Own<kj::PromiseFulfiller<void>> done;
   };
   ChangeStore& store;
@@ -141,6 +147,7 @@ private:
   Refresh refresh;
   std::optional<Changes> batch;
   std::map<std::string, Loading> loading;
+  ChangeWindow known;
   std::string lastWriter;
   bool polling = false;
 };

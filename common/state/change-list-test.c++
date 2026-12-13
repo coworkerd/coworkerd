@@ -11,6 +11,7 @@
 namespace {
 using namespace coworkerd;
 using namespace coworkerd::state;
+using Staged = ChangeReader::Staged;
 
 const std::string a(16, 'a'), b(16, 'b'), ns(64, 'c');
 
@@ -133,7 +134,7 @@ void codec() {
       "noncanonical change");
   check(decodeChange(bytes.substr(0, bytes.size() - 1) + R"(,"future":false})") == original,
       "unknown field rejected");
-  for (auto bad : {"", "{}", "[]", "null", "{\"format\":1}", "{\"format\":1}\0"})
+  for (auto bad : {"", "{}", "[]", "null", "{\"format\":1}"})
     check(!decodeChange(bad), "accepted incomplete change");
   auto replace = [&](std::string from, std::string to) {
     auto invalid = bytes;
@@ -285,12 +286,15 @@ void loadRace(kj::WaitScope& wait) {
   ChangeReader reader(store, startAtHeads(store).wait(wait), std::ref(catalog));
   auto gate = kj::newPromiseAndFulfiller<void>();
   std::vector<Cursor> captures;
-  uint64_t staged = 0;
-  auto load = reader.load("hot", [&](Cursor before) -> kj::Promise<void> {
+  std::vector<uint64_t> published;
+  auto load = reader.load("hot", [&](Cursor before) -> kj::Promise<Staged> {
     captures.push_back(before);
     auto captured = catalog.direct("hot");
     if (captures.size() == 1) co_await gate.promise;
-    staged = captured;
+    co_return Staged{captured, [&, captured] {
+      published.push_back(captured);
+      catalog.loaded["hot"] = captured;
+    }};
   });
   check(!load.poll(wait) && captures == std::vector{Cursor{{a, 1}}}, "positions captured after first read");
   catalog.facts["hot"] = 2;
@@ -305,9 +309,9 @@ void loadRace(kj::WaitScope& wait) {
   gate.fulfiller->fulfill();
   load.wait(wait);
   poll.wait(wait);
-  check(staged == 2 && captures.size() == 2 && catalog.reads == std::vector<std::string>{"hot", "hot"},
+  check(published == std::vector<uint64_t>{2} && captures.size() == 2 &&
+      catalog.reads == std::vector<std::string>{"hot", "hot"},
       "late first read escaped or cold tenant fetched");
-  catalog.loaded["hot"] = staged;
   check(reader.applied() == Cursor{{a, 1}, {b, 1}} && !reader.pending(), "load progress not released");
 
   bucket.put({a, 2}, edit(1));
@@ -318,6 +322,73 @@ void loadRace(kj::WaitScope& wait) {
   reader.poll(1, false, false).wait(wait);
   check(reader.applied() == Cursor{{a, 2}, {b, 2}} && bucket.pages == pages &&
       catalog.loaded.at("hot") == 2 && catalog.reads.size() == 2, "unfair named reads or stale publication");
+}
+
+void stale(kj::WaitScope& wait) {
+  Bucket bucket;
+  PagedChangeStore store(bucket, 1);
+  Catalog catalog;
+  ChangeReader reader(store, {}, std::ref(catalog));
+  auto gate = kj::newPromiseAndFulfiller<void>();
+  bool published = false;
+  unsigned reads = 0;
+  auto load = reader.load("hot", [&](Cursor) -> kj::Promise<Staged> {
+    if (++reads == 1) co_await gate.promise;
+    co_return Staged{1, [&] { published = true; }};
+  });
+  check(!load.poll(wait), "load completed before its reply");
+  bucket.put({a, 1}, edit(4));
+  bucket.put({b, 1}, edit(2));
+  auto poll = reader.poll(2, true, false);
+  check(!poll.poll(wait), "applied before in-flight revision check");
+  gate.fulfiller->fulfill();
+  rejects([&] { load.wait(wait); }, "published a stale reread");
+  rejects([&] { poll.wait(wait); }, "failed load acknowledged");
+  check(!published && reader.applied().empty() && reader.pending(), "failed read lost work");
+  reader.poll(2, false, false).wait(wait);
+  check(reader.applied() == Cursor{{a, 1}, {b, 1}}, "retry failed after cancelled load");
+}
+
+void claimDuringLoad(kj::WaitScope& wait) {
+  Bucket bucket;
+  PagedChangeStore store(bucket, 1);
+  Catalog catalog;
+  ChangeReader reader(store, {}, std::ref(catalog));
+  auto gate = kj::newPromiseAndFulfiller<void>();
+  unsigned reads = 0, published = 0;
+  auto load = reader.load("hot", [&](Cursor) -> kj::Promise<Staged> {
+    auto version = ++reads;
+    if (version == 1) co_await gate.promise;
+    co_return Staged{1, [&, version] { published = version; }};
+  });
+  check(!load.poll(wait), "load completed before claim");
+  bucket.put({a, 1}, {{}, {}, {"host.example"}});
+  auto poll = reader.poll(1, true, false);
+  check(!poll.poll(wait), "claim at unchanged revision missed an in-flight load");
+  gate.fulfiller->fulfill();
+  load.wait(wait);
+  poll.wait(wait);
+  check(published == 2, "claim-only change used stale proof");
+}
+
+void deferred(kj::WaitScope& wait) {
+  Bucket bucket;
+  PagedChangeStore store(bucket, 1);
+  Catalog catalog;
+  ChangeReader reader(store, {}, std::ref(catalog));
+  bucket.put({a, 1}, edit(1));
+  bucket.put({b, 5}, edit(5));
+  reader.poll(1, true, false).wait(wait);
+  check(reader.applied() == Cursor{{a, 1}}, "unread writer reported");
+  auto pages = bucket.pages;
+  reader.poll(1, false, false).wait(wait);
+  check(reader.applied() == Cursor{{a, 1}, {b, 5}} && bucket.pages == pages,
+      "deferred writer forgotten before the next discovery");
+  bucket.objects.clear();
+  auto previous = catalog.rechecks;
+  reader.poll(1, true, false).wait(wait);
+  reader.poll(1, true, false).wait(wait);
+  check(catalog.rechecks == previous + 1, "missing writer did not trigger exactly one recheck");
 }
 
 void recover(kj::WaitScope& wait) {
@@ -349,7 +420,7 @@ void recover(kj::WaitScope& wait) {
   check(catalog.rechecks == 2 && catalog.loaded == catalog.facts && reader.applied().at(a) == 7,
       "prune between listing and named read hid the gap");
   catalog.facts["other"] = 4;
-  reader.poll(1, true, true).wait(wait);
+  reader.poll(1, false, true).wait(wait);
   check(catalog.rechecks == 3 && catalog.loaded == catalog.facts && reader.applied().at(a) == 7,
       "loss of every hint bypassed periodic recheck or regressed progress");
 
@@ -383,6 +454,9 @@ int main() {
     orders(wait);
     loadRace(wait);
     recover(wait);
+    stale(wait);
+    deferred(wait);
+    claimDuringLoad(wait);
     std::cout << "change list passed, including 360 delivery orders\n";
   } catch (const std::exception& e) {
     std::cerr << e.what() << '\n';

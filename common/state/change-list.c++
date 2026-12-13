@@ -34,11 +34,13 @@ std::string array(const std::vector<std::string>& strings) {
 }
 
 std::string string(Json::Reader value) {
+  KJ_REQUIRE(value.isString());
   auto text = value.getString();
   return {text.begin(), text.size()};
 }
 
 std::vector<std::string> strings(Json::Reader value) {
+  KJ_REQUIRE(value.isArray());
   std::vector<std::string> result;
   for (auto entry : value.getArray()) result.push_back(string(entry));
   return result;
@@ -70,14 +72,18 @@ std::optional<Change> decodeChange(std::string_view bytes) {
     auto root = message.initRoot<Json>();
     capnp::JsonCodec().decodeRaw(kj::arrayPtr(bytes.data(), bytes.size()), root);
     auto object = root.asReader();
+    if (!object.isObject()) return std::nullopt;
     std::set<std::string> names;
     for (auto field : object.getObject()) {
       auto name = field.getName();
       if (!names.emplace(name.begin(), name.size()).second) return std::nullopt;
     }
-    if (json::field(object, "format").getNumber() != 1) return std::nullopt;
+    auto format = json::field(object, "format");
+    auto revisions = json::field(object, "revisions");
+    if (!format.isNumber() || format.getNumber() != 1 || !revisions.isObject()) return std::nullopt;
     Change result;
-    for (auto item : json::field(object, "revisions").getObject()) {
+    for (auto item : revisions.getObject()) {
+      if (!item.getValue().isString()) return std::nullopt;
       auto id = item.getName();
       auto digits = item.getValue().getString();
       uint64_t revision;
@@ -210,11 +216,18 @@ namespace {
 // Record the recovery boundary *before* asking the catalog to recheck.
 // A concurrent append after that boundary is still the next named read.
 kj::Promise<Changes> follow(ChangeStore& store, Cursor cursor, uint32_t limit,
-    bool discover, std::string& lastWriter) {
+    bool discover, ChangeWindow& window, std::string& lastWriter) {
   KJ_REQUIRE(limit > 0, "empty change batch limit");
   Changes result{std::move(cursor), {}, false};
-  ChangeWindow window;
-  if (discover) window = co_await store.discover();
+  if (discover) {
+    auto fresh = co_await store.discover();
+    // If an entire writer disappeared, a missing final entry leaves no
+    // successor to expose the gap. Recheck on that transition as well.
+    for (auto& [writer, head] : window.heads) {
+      if (!fresh.heads.contains(writer)) result.recheckLoaded = true;
+    }
+    window = std::move(fresh);
+  }
 
   // A newly discovered writer's first - 1 is a read offset only. It
   // must not appear in reported progress if the batch ends before it.
@@ -262,23 +275,29 @@ kj::Promise<Changes> follow(ChangeStore& store, Cursor cursor, uint32_t limit,
 }  // namespace
 
 kj::Promise<Changes> advance(ChangeStore& store, Cursor cursor, uint32_t maxEntries) {
+  ChangeWindow window;
+  window.heads = cursor;
   std::string last;
-  co_return co_await follow(store, std::move(cursor), maxEntries, true, last);
+  co_return co_await follow(store, std::move(cursor), maxEntries, true, window, last);
 }
 
 ChangeReader::ChangeReader(ChangeStore& store, Cursor start, Refresh refresh)
-    : store(store), cursor(std::move(start)), refresh(std::move(refresh)) {}
+    : store(store), cursor(std::move(start)), refresh(std::move(refresh)), known{{}, cursor} {}
 
 kj::Promise<void> ChangeReader::load(std::string tenantId, Stage stage) {
   auto [it, inserted] = loading.try_emplace(tenantId);
   KJ_REQUIRE(inserted, "share the pending tenant load");
   KJ_DEFER(loading.erase(it));
   auto& load = it->second;
-  do {
+  for (;;) {
     load.dirty = false;
     auto before = cursor;
-    co_await stage(std::move(before));
-  } while (load.dirty);
+    auto staged = co_await stage(std::move(before));
+    if (load.dirty) continue;
+    KJ_REQUIRE(!staged.revision || *staged.revision >= load.floor, "stale tenant read");
+    staged.publish();
+    break;
+  }
   if (load.done) load.done->fulfill();
 }
 
@@ -288,12 +307,28 @@ kj::Promise<void> ChangeReader::poll(uint32_t maxEntries, bool discover, bool re
   KJ_DEFER(polling = false);
   // Keep the actual batch until application succeeds. Its entries can
   // disappear from the bucket during a failed refresh or cancellation.
-  if (!batch) batch = co_await follow(store, cursor, maxEntries, discover, lastWriter);
+  if (!batch) {
+    // Keep deferred writers across short batches, including the ordinary
+    // named-read ticks before the next discovery. A failed read leaves the
+    // previous discovery intact so a lost writer still forces a recheck.
+    auto window = known;
+    batch = co_await follow(store, cursor, maxEntries, discover, window, lastWriter);
+    known = std::move(window);
+  }
   batch->recheckLoaded |= recheck;
   std::vector<kj::Promise<void>> waits;
   for (auto& [id, load] : loading) {
-    if (batch->recheckLoaded || std::ranges::any_of(batch->entries,
-        [&](auto& change) { return change.revisions.contains(id); })) {
+    bool affected = batch->recheckLoaded;
+    for (auto& change : batch->entries) {
+      if (auto revision = change.revisions.find(id); revision != change.revisions.end()) {
+        load.floor = std::max(load.floor, revision->second);
+        affected = true;
+      }
+      // A first read may still be computing its hostname and namespace
+      // dependencies. There is no published manifest to consult yet.
+      if (!change.claimedHostnames.empty() || !change.deletedNamespaces.empty()) affected = true;
+    }
+    if (affected) {
       load.dirty = true;
       auto pair = kj::newPromiseAndFulfiller<void>();
       load.done = kj::mv(pair.fulfiller);
