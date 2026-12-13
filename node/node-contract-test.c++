@@ -2366,9 +2366,80 @@ void invocationLeaseLifecycle() {
   KJ_REQUIRE(leases.expiryCount() == 0 && leases.find("live")->childDeadline(110, 30) == 140);
   KJ_REQUIRE(!leases.releaseBudget("live", live, 110) && !leases.find("live"));
   KJ_REQUIRE(!caller->isClosed(), "dropping the record detaches its watch while the caller is still live");
+  // A Worker passing on another socket can finish its event before the
+  // forwarding loop registers the 101 on CONTROL.
+  auto upgrade = [&] {
+    auto state = make(caller);
+    state.webSocketUpgrade = true;
+    const auto generation = leases.add("upgrade", std::move(state));
+    leases.holdBudget("upgrade", generation);
+    return generation;
+  };
+  const auto earlyReturn = upgrade();
+  KJ_REQUIRE(!leases.releaseBudget("upgrade", earlyReturn, 110));
+  auto accepted = std::make_shared<RequestLease>(timer);
+  leases.holdSocket("upgrade", earlyReturn, 130, accepted);
+  auto* registered = leases.find("upgrade");
+  KJ_REQUIRE(registered != nullptr && registered->held && !registered->budgetHeld &&
+      registered->requestLease == accepted, "returning the event budget must not lose a pending upgrade");
+  leases.releaseSocket("upgrade", earlyReturn, timer.now(), 120);
+  KJ_REQUIRE(accepted->isClosed() && !leases.find("upgrade") && !caller->isClosed());
+
+  const auto declined = upgrade();
+  leases.cancelUpgrade("upgrade", declined);
+  auto* pending = leases.find("upgrade");
+  KJ_REQUIRE(pending != nullptr && pending->budgetHeld && !pending->webSocketUpgrade);
+  KJ_REQUIRE(!leases.releaseBudget("upgrade", declined, 110) && !leases.find("upgrade"));
+
+  const auto withdrawn = upgrade();
+  KJ_REQUIRE(!leases.releaseBudget("upgrade", withdrawn, 110));
+  leases.cancelUpgrade("upgrade", declined);
+  KJ_REQUIRE(leases.find("upgrade") != nullptr, "a stale decline must not cancel the next upgrade");
+  leases.cancelUpgrade("upgrade", withdrawn);
+  KJ_REQUIRE(!leases.find("upgrade") && !caller->isClosed());
+
+  // A committed handoff can leave the HTTP caller open for the lifetime
+  // of the object's socket. The ordinary Worker's pins must not follow it.
+  auto ordinary = make(caller);
+  ordinary.webSocketUpgrade = true;
+  ordinary.pins = std::make_shared<const VersionPins>();
+  std::weak_ptr<const VersionPins> ordinaryPins = ordinary.pins;
+  const auto handedOff = leases.add("handoff", std::move(ordinary));
+  leases.holdBudget("handoff", handedOff);
+  KJ_REQUIRE(!leases.releaseBudget("handoff", handedOff, 110) && !ordinaryPins.expired());
+  leases.cancelUpgrade("handoff", handedOff);
+  KJ_REQUIRE(ordinaryPins.expired() && !caller->isClosed());
+
+  auto timed = make();
+  timed.webSocketUpgrade = true;
+  const auto timedUpgrade = leases.add("timed", std::move(timed));
+  leases.holdBudget("timed", timedUpgrade);
+  KJ_REQUIRE(!leases.releaseBudget("timed", timedUpgrade, 99));
+  leases.cancelUpgrade("timed", timedUpgrade);
+  KJ_REQUIRE(leases.find("timed") && !leases.find("timed")->webSocketUpgrade);
+  KJ_REQUIRE(leases.expire(100) == 1 && !leases.find("timed"));
+
+  const auto heldFirst = upgrade();
+  auto draining = std::make_shared<RequestLease>(timer);
+  leases.holdSocket("upgrade", heldFirst, 130, draining);
+  leases.cancelUpgrade("upgrade", heldFirst);
+  KJ_REQUIRE(leases.find("upgrade") != nullptr && leases.find("upgrade")->held);
+  leases.releaseSocket("upgrade", heldFirst, timer.now(), 120);
+  KJ_REQUIRE(!leases.releaseBudget("upgrade", heldFirst, 121) && !leases.find("upgrade") && draining->isClosed(),
+      "a socket drain must not reopen the wait for a 101");
+
+  const auto abandoned = upgrade();
+  KJ_REQUIRE(!leases.releaseBudget("upgrade", abandoned, 110));
+  caller->close();
+  leases.cancelUpgrade("upgrade", abandoned);
+  KJ_REQUIRE(!leases.find("upgrade"));
+
+  caller = std::make_shared<RequestLease>(timer);
+  const auto expiredUpgrade = upgrade();
   const auto closing = leases.add("closing", make(caller));
   leases.holdBudget("closing", closing);
   caller->close();
+  KJ_REQUIRE(leases.releaseBudget("upgrade", expiredUpgrade, 110) && !leases.find("upgrade"));
   KJ_REQUIRE(leases.releaseBudget("closing", closing, 110) && !leases.find("closing"));
 
   auto http = std::make_shared<RequestLease>(timer);

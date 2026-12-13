@@ -22,6 +22,7 @@ struct State {
   bool holdFailure = false;
   unsigned upgrades = 0, upgradeFinishes = 0;
   unsigned socketCommits = 0, socketDeclines = 0;
+  bool peerHandoff = false;
   std::shared_ptr<const ExecutionClientState> clientState;
   std::shared_ptr<BindingUpgradeControl> upgrade;
   std::shared_ptr<NativeExecutionByteBudget> chargedMemory;
@@ -72,7 +73,8 @@ public:
       std::string_view handoffNonce) override {
     state.check();
     ++state.socketCommits;
-    return {"socket-invocation", handoffNonce == ACCEPTING_HANDOFF_NONCE};
+    const bool matched = handoffNonce == ACCEPTING_HANDOFF_NONCE;
+    return {"socket-invocation", matched, true, matched && state.peerHandoff};
   }
   void declineWebSocket() override { state.check(); ++state.socketDeclines; }
   std::string webSocketLimit() override {
@@ -331,7 +333,7 @@ public:
   std::string detail;
 };
 
-void nativeUpgradeResponse(bool accept, const char* handoffNonce = ACCEPTING_HANDOFF_NONCE) {
+void nativeUpgradeResponse(bool accept, const char* handoffNonce = ACCEPTING_HANDOFF_NONCE, bool peer = false) {
   class Commands final: public Rpc::AcceptingWebSocket::Server {
   public:
     kj::Promise<void> goAway(GoAwayContext) override { return kj::READY_NOW; }
@@ -380,6 +382,7 @@ void nativeUpgradeResponse(bool accept, const char* handoffNonce = ACCEPTING_HAN
   auto headers = builder.build();
   auto memory = std::make_shared<NativeExecutionByteBudget>(INGRESS_CONTROL_BYTES + IngressExecutionHttp::CLIENT_BYTES);
   State state;
+  state.peerHandoff = peer;
   auto control = newIngressExecutionControl(kj::heap<Policy>(state, *headers), factory, memory);
   KJ_REQUIRE(control.has_value());
   capnp::TwoPartyServer server(kj::mv(*control));
@@ -420,6 +423,7 @@ void nativeUpgradeResponse(bool accept, const char* handoffNonce = ACCEPTING_HAN
     const auto opened = bounded(open.send()).wait(io.waitScope);
     KJ_REQUIRE(opened.getInvocationId() == "socket-invocation" &&
         opened.getHandoffAllowed() == (std::string_view(handoffNonce) == ACCEPTING_HANDOFF_NONCE));
+    KJ_REQUIRE(opened.getWaitForPeerPump() == (peer && opened.getHandoffAllowed()));
     KJ_REQUIRE(kj::runCatchingExceptions([&] { rpc.declineWebSocketRequest().send().wait(io.waitScope); }) != kj::none);
     KJ_REQUIRE(state.socketDeclines == 0);
     state.limitCode = "CPU_LIMIT_EXCEEDED";
@@ -936,7 +940,8 @@ int main(int argc, char** argv) {
   }
   if (argc > 1 && kj::StringPtr(argv[1]) == "native-upgrade-response") {
     nativeUpgradeResponse(true);
-    nativeUpgradeResponse(true, "ffffffffffffffffffffffffffffffff");
+    nativeUpgradeResponse(true, ACCEPTING_HANDOFF_NONCE, true);
+    nativeUpgradeResponse(true, "ffffffffffffffffffffffffffffffff", true);
     nativeUpgradeResponse(false);
     return 0;
   }

@@ -34,6 +34,7 @@ struct OpenedAcceptingWebSocket {
   std::string invocation;
   bool handoffAllowed = false;
   bool execution = true;
+  bool waitForPeerPump = false;
 };
 
 // Implemented and destroyed only on CONTROL. Transport owners hold its private
@@ -42,6 +43,7 @@ class IngressExecutionPolicy {
 public:
   virtual ~IngressExecutionPolicy() noexcept(false) = default;
   virtual kj::Promise<void> watchExit() = 0;
+  virtual std::optional<v1::rpc::PeerSocketHandoff::Client> takePeerReceipt() { return {}; }
   virtual v1::rpc::CallerLease::Client callerLease() { return nullptr; }
   virtual CallerLeaseSnapshot callerLeaseSnapshot() { return {}; }
   // The returned service emits a platform refusal, not a retry of execution.

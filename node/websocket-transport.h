@@ -3,6 +3,8 @@
 #include "native-resource-plan.h"
 #include <kj/async.h>
 #include <kj/compat/http.h>
+#include <kj/timer.h>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -209,11 +211,27 @@ private:
 class WebSocketFrameTransfer final {
   using Signal = kj::Own<kj::CrossThreadPromiseFulfiller<void>>;
 public:
-  kj::Promise<void> from(kj::WebSocket& source, WebSocketReadSlot& pending) {
-    return watch(sourceStop, [this, &source, &pending] { return readFrames(source, pending); });
+  using OnClose = std::function<void(const kj::WebSocket::Close&)>;
+  kj::Promise<void> from(kj::WebSocket& source, WebSocketReadSlot& pending, OnClose onClose = {}) {
+    return watch(sourceStop, [this, &source, &pending, onClose = std::move(onClose)] {
+      return readFrames(source, pending, onClose);
+    });
   }
   kj::Promise<void> to(kj::WebSocket& destination, WebSocketWriter& writer) {
-    return watch(destinationStop, [this, &destination, &writer] { return writeFrames(destination, writer); });
+    return consume([&destination, &writer](kj::WebSocket::Message message) {
+      KJ_IF_SOME(close, message.tryGet<kj::WebSocket::Close>()) {
+        return writer.close(destination, close.code, std::string(close.reason.begin(), close.reason.size()));
+      }
+      return writer.send(destination, kj::mv(message));
+    });
+  }
+  uint64_t delivered() {
+    std::lock_guard lock(mutex);
+    return count;
+  }
+  using Write = std::function<kj::Promise<void>(kj::WebSocket::Message)>;
+  kj::Promise<void> consume(Write write) {
+    return watch(destinationStop, [this, write = std::move(write)] { return writeFrames(write); });
   }
   void stop() {
     Signal a, b;
@@ -246,11 +264,13 @@ private:
     co_await start().exclusiveJoin(kj::mv(end.promise));
     finished = true;
   }
-  kj::Promise<void> readFrames(kj::WebSocket& source, WebSocketReadSlot& pending) {
+  kj::Promise<void> readFrames(kj::WebSocket& source, WebSocketReadSlot& pending,
+      const OnClose& onClose) {
     for (;;) {
       co_await pending.wait(source);
       auto message = pending.take();
       const bool closing = message.is<kj::WebSocket::Close>();
+      if (closing && onClose) onClose(message.get<kj::WebSocket::Close>());
       auto done = kj::newPromiseAndCrossThreadFulfiller<void>();
       Signal wake;
       {
@@ -265,19 +285,18 @@ private:
       if (closing) co_return;
     }
   }
-  kj::Promise<void> writeFrames(kj::WebSocket& destination, WebSocketWriter& writer) {
+  kj::Promise<void> writeFrames(const Write& write) {
     for (;;) {
       auto message = co_await receive();
       const bool closing = message.is<kj::WebSocket::Close>();
-      KJ_IF_SOME(close, message.tryGet<kj::WebSocket::Close>()) {
-        co_await writer.close(destination, close.code, std::string(close.reason.begin(), close.reason.size()));
-      } else {
-        co_await writer.send(destination, kj::mv(message));
-      }
+      co_await write(kj::mv(message));
       Signal done;
       {
         std::lock_guard lock(mutex);
         if (stopped) co_return;
+        // Close-log statistics only, never a handoff position. A concurrent
+        // stop can omit a write and a closed writer can discard a frame.
+        if (!closing) ++count;
         done = kj::mv(written);
       }
       done->fulfill();
@@ -304,8 +323,57 @@ private:
   }
   std::mutex mutex;
   std::optional<kj::WebSocket::Message> frame;
+  uint64_t count = 0;
   Signal reader, written, sourceStop, destinationStop;
   bool stopped = false;
+};
+
+// A committed remote handoff has two socket owners. Each supplies its own
+// pending read and serial writer. Neither socket nor timer leaves its loop.
+class WebSocketPeerSplice final {
+public:
+  enum class End { CLIENT, HOME };
+  struct Close {
+    End source;
+    uint16_t code;
+    std::string reason;
+  };
+  std::optional<Close> firstClose() {
+    std::lock_guard lock(closeMutex);
+    return first;
+  }
+  uint64_t toHomeCount() { return toHome.delivered(); }
+  uint64_t toClientCount() { return toClient.delivered(); }
+  kj::Promise<void> run(End end, kj::Timer& timer, kj::Duration grace, kj::WebSocket& socket,
+      WebSocketReadSlot& pending, WebSocketWriter& writer) {
+    auto& outbound = end == End::CLIENT ? toHome : toClient;
+    auto& inbound = end == End::CLIENT ? toClient : toHome;
+    bool completed = false;
+    KJ_DEFER(if (!completed) stop());
+    // Start the grace when a close is decoded, even if its write is stuck
+    // behind a slow reader. The opposite close can still flow independently.
+    auto close = kj::newPromiseAndFulfiller<void>();
+    auto deadline = close.promise.then([&timer, grace] { return timer.afterDelay(grace); })
+        .then([] { KJ_FAIL_REQUIRE("WebSocket peer close grace expired"); });
+    auto pumps = kj::joinPromisesFailFast(kj::arr(
+        outbound.from(socket, pending, [this, end, &close](const kj::WebSocket::Close& frame) {
+          {
+            std::lock_guard lock(closeMutex);
+            if (!first) first = Close{end, frame.code, std::string(frame.reason.begin(), frame.reason.size())};
+          }
+          close.fulfiller->fulfill();
+        }), inbound.to(socket, writer)));
+    co_await pumps.exclusiveJoin(kj::mv(deadline));
+    completed = true;
+  }
+  void stop() {
+    toHome.stop();
+    toClient.stop();
+  }
+private:
+  std::mutex closeMutex;
+  std::optional<Close> first;
+  WebSocketFrameTransfer toHome, toClient;
 };
 
 }  // namespace coworkerd

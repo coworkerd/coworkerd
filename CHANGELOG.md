@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## 0.6.4 (2026-12-13)
+
+In 0.6.4 a node spreads requests, Worker calls and WebSocket traffic across its CPU cores: it starts one
+forwarding loop for each CPU it may use, at most 16, and the control loop keeps admission and placement.
+Tenant egress policy moves to outbound Workers, and control planes and nodes publish their addresses and
+state through the object store. Upgrade the cluster as a whole. See the
+[0.6.4 release notes](docs/releases/0.6.4.md).
+
 - WebSocket control frames larger than 125 bytes now close the connection with
   code 1002. If the node cannot reserve memory for a frame, it closes with
   1013. The forwarding loop rejects upgrade responses with a
@@ -50,12 +58,19 @@
 
 - Forwarding loops accept ingress and peer connections and own eligible ordinary
   HTTP execution connections, uploads and responses. Admission and placement
-  decisions remain on CONTROL, as do WebSocket upgrades and other compatibility
+  decisions remain on CONTROL, along with requests that use compatibility
   paths. The node starts one forwarding loop per available logical CPU, up to
   16, accounting for Linux cgroup v2 quotas. The old CONTROL ingress and peer
   listeners are removed, and setting
   `COWORKERD_FORWARDING_LOOPS_FOR_TEST=0` causes a startup configuration error.
   [#439](https://github.com/coworkerd/coworkerd/issues/439)
+
+- Forwarding loops now carry frames for eligible WebSocket upgrades, including
+  connections handed off to a Durable Object on another node. After handoff,
+  traffic can continue while the execution node's control loop is busy. Managed
+  messages still wait for a decision on the object's home control loop.
+  [#438](https://github.com/coworkerd/coworkerd/issues/438) ·
+  [#494](https://github.com/coworkerd/coworkerd/issues/494)
 
 - Remote Service Binding HTTP and JS RPC, Durable Object and D1 calls use forwarding
   loop sessions for transport. CONTROL still owns placement, admission and completion.
