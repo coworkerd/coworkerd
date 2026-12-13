@@ -1397,18 +1397,27 @@ struct RegistryDisk final : Disk {
     std::string name;
     bool operator==(const Binding&) const = default;
   };
-  using Registry = std::map<uint32_t, Binding>;
+  struct Registry {
+    std::map<uint32_t, Binding> entries;
+    std::set<uint32_t> deleted, unexcludedRequests;
+  };
   Registry& registry;
   Binding wanted{3, "child"};
   bool loseAnswer = false;
 
   explicit RegistryDisk(Registry& store): registry(store) {}
 
+  bool live(const Database& db) const {
+    auto it = registry.entries.find(db.number);
+    return db.object == facet.object && it != registry.entries.end() && it->second == wanted &&
+        !registry.deleted.contains(db.number) && !registry.unexcludedRequests.contains(db.number);
+  }
+
   kj::Promise<void> ensureFacet(Database db, Term term) override {
     return Disk::ensureFacet(db, term).then([this, db]() -> kj::Promise<void> {
-      auto [entry, inserted] = registry.try_emplace(db.number, wanted);
+      registry.entries.try_emplace(db.number, wanted);
       if (std::exchange(loseAnswer, false)) return KJ_EXCEPTION(DISCONNECTED, "lost create response");
-      if (entry->second != wanted) return KJ_EXCEPTION(FAILED, "registry conflict");
+      if (!live(db)) return KJ_EXCEPTION(FAILED, "registry conflict");
       return kj::READY_NOW;
     });
   }
@@ -1423,18 +1432,18 @@ void competingCreate(kj::WaitScope& wait) {
       disk.holdRegistration = disk.loseAnswer = true;
       auto log = makeLog(disk, record(1), facet);
       auto reply = append(log, writePage(), 5000);
-      if (beforeFlush) registry.emplace(facet.number, competing);
+      if (beforeFlush) registry.entries.emplace(facet.number, competing);
       disk.land(0, wait);
-      if (!beforeFlush) registry.emplace(facet.number, competing);
+      if (!beforeFlush) registry.entries.emplace(facet.number, competing);
       disk.registrations.at(0)->fulfill();
       wait.poll();
-      KJ_REQUIRE(registry.at(facet.number) == competing);
+      KJ_REQUIRE(registry.entries.at(facet.number) == competing);
       KJ_REQUIRE(!reply.poll(wait) && log.unuploaded(0, 1).empty());
       disk.advance(1010);
       wait.poll();
       disk.registrations.at(1)->fulfill();
       wait.poll();
-      KJ_REQUIRE(registry.at(facet.number) == competing && disk.sent.empty());
+      KJ_REQUIRE(registry.entries.at(facet.number) == competing && disk.sent.empty());
       if (competing == disk.wanted) {
         KJ_REQUIRE(reply.wait(wait) == yes && log.unuploaded(0, 1).size() == 1);
       } else {
@@ -1453,10 +1462,33 @@ void competingCreate(kj::WaitScope& wait) {
     auto reply = append(old, writePage());
     prior.land(0, wait);
     KJ_REQUIRE(!reply.poll(wait) && old.unuploaded(0, 1).empty());
-    KJ_REQUIRE(registry.at(facet.number) == prior.wanted);
+    KJ_REQUIRE(registry.entries.at(facet.number) == prior.wanted);
   }
   // The first create landed but the process lost its reply. The opener
   // checks the binding and covers the old local record before the new term.
+  for (bool marked : {false, true}) {
+    auto after = registry;
+    Database replacement{facet.object, 9};
+    if (marked) {
+      after.deleted.insert(facet.number);
+      after.entries.emplace(replacement.number, prior.wanted);
+    } else {
+      after.unexcludedRequests.insert(facet.number);
+    }
+    RegistryDisk blocked(after);
+    blocked.local = prior.local;
+    auto error = kj::runCatchingExceptions([&]() { blocked.ensureFacet(facet, first).wait(wait); });
+    KJ_REQUIRE(error != nullptr && !blocked.live(facet));
+    KJ_REQUIRE(after.entries.at(facet.number) == prior.wanted);
+    if (marked) {
+      RegistryDisk fresh(after);
+      auto created = makeLog(fresh, record(1, nextTerm), replacement);
+      auto reply = append(created, writePage('x'));
+      fresh.land(0, wait);
+      KJ_REQUIRE(reply.wait(wait) == yes && fresh.live(replacement));
+      KJ_REQUIRE(fresh.local.at(0).number == 1 && fresh.local.at(0).preChecksum == 0);
+    }
+  }
   RegistryDisk restart(registry);
   restart.local = prior.local;
   restart.ensureFacet(facet, first).wait(wait);
@@ -1465,14 +1497,14 @@ void competingCreate(kj::WaitScope& wait) {
   restart.local.clear();
   restart.recovered = "a";
   restart.holdRegistration = true;
-  auto reopened = makeLog(restart, record(1, nextTerm), facet, 1, limits, node.get(), true);
+  auto reopened = makeLog(restart, record(1, nextTerm), facet, 1, limits, node.get(), restart.live(facet));
   auto reply = append(reopened, writePage('b'));
   restart.land(0, wait);
   restart.advance(500);
   KJ_REQUIRE(reply.wait(wait) == yes && reopened.unuploaded(0, 1).empty());
   restart.registrations.back()->fulfill();
   wait.poll();
-  KJ_REQUIRE(reopened.unuploaded(0, 1).at(0).number == 2 && registry.size() == 1);
+  KJ_REQUIRE(reopened.unuploaded(0, 1).at(0).number == 2 && registry.entries.size() == 1);
 }
 
 void registrationProof(kj::WaitScope& wait) {

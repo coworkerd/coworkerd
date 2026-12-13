@@ -45,7 +45,9 @@ struct Commit {
 struct RecoveredDatabase {
   uint64_t through, checksum;
   uint32_t pageSize, pageCount;
-  // The opener verified this exact live facet number, parent and name.
+  // The opener verified this exact live facet number, parent and name,
+  // checked the permanent deletion mark and resolved deletion requests.
+  // A matching registry entry survives deletion and alone proves nothing.
   // History alone cannot attest the binding. External visibility still
   // waits for ensureFacet(), even with this evidence.
   bool facetBindingVerified = false;
@@ -123,7 +125,8 @@ public:
   virtual kj::Promise<void> flush(const Commit&) = 0;
   // Skip database zero. The adapter assigns the facet number and retains
   // its parent number and name. It creates the entry only if absent and
-  // checks the exact entry on retry. Until registration succeeds, expose
+  // checks the exact entry and live status on retry, including .deleted
+  // and unexcluded deletion requests. Until registration succeeds, expose
   // no commits through send, retransmission or unuploaded. The owner
   // initiates deletion separately through Uploader::deleteFacet (§§2, 5).
   // DISCONNECTED denotes an uncertain create to recheck on retry. A
