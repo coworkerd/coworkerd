@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <string>
 #include <variant>
 
 // docs/durable-data-format.md §§4.1, 4.3, 8. Refuse while SQLite can roll
@@ -83,5 +84,48 @@ struct ReservedCommit {
 // once SQLite commits. Refusal, cancellation and rollback release both.
 std::variant<ReservedCommit, Refusal> reserveCommit(const Database&, const ProposedCommit&,
     GrowthBudget&, PendingAdmission&);
+
+struct GrowthLimits {
+  // Ordinary traffic reaches objectBytes when one long-lived object
+  // accumulates a customer's full event history (0 means unlimited).
+  uint64_t objectBytes = 10ull << 30;
+  // Ordinary traffic reaches recordLimit when one bulk transaction changes
+  // enough pages to fill a peer record (including framing and metadata),
+  // even if the database hardly grows.
+  uint64_t recordLimit = 67104768;
+};
+
+// Shared local growth and quota account across an object's databases (root and
+// facets) and a tenant's objects on this node. Object limits use exact local
+// database sizes plus concurrent holds; tenant quotas add this node's exact
+// local usage and holds to the last published remote-node estimate.
+class GrowthAccount final: public GrowthBudget {
+public:
+  explicit GrowthAccount(GrowthLimits limits = {});
+  ~GrowthAccount() override;
+  GrowthAccount(const GrowthAccount&) = delete;
+  GrowthAccount& operator=(const GrowthAccount&) = delete;
+
+  void bindNamespace(std::string namespaceId, std::string tenant);
+  // Ordinary traffic reaches quotaBytes when many individually small databases
+  // of a tenant grow together (0 means unlimited).
+  void setTenantQuota(std::string tenant, uint64_t quotaBytes);
+  void setRemoteTenantBytes(std::string tenant, uint64_t estimatedRemoteBytes);
+  void setDatabaseBytes(const Database&, uint64_t bytes);
+  void removeDatabase(const Database&);
+
+  uint64_t databaseBytes(const Database&) const;
+  uint64_t objectBytes(const Object&) const;
+  uint64_t reservedObjectBytes(const Object&) const;
+  uint64_t localTenantBytes(const std::string& tenant) const;
+  uint64_t reservedTenantBytes(const std::string& tenant) const;
+
+  CommitBudget available(const Database&) const override;
+  std::variant<std::unique_ptr<GrowthHold>, Refusal> hold(const Database&, uint64_t growth) override;
+
+private:
+  struct State;
+  std::shared_ptr<State> state;
+};
 
 }  // namespace coworkerd::data
