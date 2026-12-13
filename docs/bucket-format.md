@@ -122,8 +122,12 @@ needs a fan-out level.
    module checks its hash.
 6. A reader that meets a `format` number it does not know, or a registered must-understand feature it does not
    know, stops (section 11). Unknown fields are ignored by programs that only read.
-7. A prefix below `do/` without a registration is garbage and is removed by a sweep that runs rarely and only
-   touches what is old enough.
+7. The periodic sweep of unregistered namespaces lists both objects and unfinished multipart uploads
+   under `do/`, including prefixes visible only in the upload listing. It checks each item's age using
+   its own listing page's store time and its modification or upload initiation time. Only after the
+   minimum sweep age and a fresh check that the exact namespace has no registration may it remove
+   that key or abort that key and upload id. Uncertain evidence defers the operation. Subsequent
+   sweeps catch late initiations and completions even after the final purge in section 9.
 
 ## 6. Writing
 
@@ -160,8 +164,12 @@ manifest revision:
    or success. On success create the claims of hostnames this revision added (section 6.2), write `current`
    and append a change-list entry. Only then is the request answered as done.
 
-After an uncertain outcome the caller reads the current tenant state again before deciding how to proceed.
-It never repeats the uncertain edit automatically.
+Only a definite loss permits recomputation against a fresh read. After a lost reply, check the
+attempted revision's position and the permanent deletion mark before acting on different bytes.
+With the mark absent, different bytes prove a loss only with at most one successor. Two or more
+successors after a successful or unresolved create mean a conflict with an unknown outcome.
+Uncertainty takes precedence over conflict for retries. A failed confirmation read preserves any
+uncertainty about the write. The caller reads the current state again without replaying the edit.
 
 What an interrupted change leaves behind, and who deals with it:
 
@@ -231,12 +239,17 @@ Claims need no cleanup.
 ### 6.3 Tenants
 
 - Creating a tenant starts with creating `tenant-ids/<id>` only if absent. If it exists: with a deleted mark the
-  id was used and the request is refused; without one the tenant exists, and a caller that gave the id itself
-  gets "already exists", so a lost answer can be sent again. A registration with neither a mark nor a manifest
-  is a create that stopped half-way: the next create with that id goes on and writes revision 1, and whoever
+  request fails. A generated id never adopts an existing registration. Only a definite collision permits
+  another draw within a bounded request. If a generated registration loses its reply, a read can prove
+  existence but cannot identify the creator. Report an unknown outcome and stop drawing ids.
+- A caller that supplies the id gets "already exists" for a live tenant. With a registration but neither
+  a manifest nor a deletion mark, the caller may complete the interrupted create. Require a confirmed
+  registration before attempting revision 1. A conflict with a create still in flight is insufficient. Whoever
   creates revision 1 is the creator.
-- Deleting a tenant: a revision marks it as being deleted and it stops serving (a tenant without a manifest has
-  nothing to mark); each of its namespaces is deleted (section 9); its credentials are removed;
+- To delete a tenant, a revision marks it as deleting and it stops serving. For a registration without a
+  manifest, deletion competes for revision 1 with an empty tenant already marked as deleting. If a creator
+  wins, deletion marks the latest revision instead. The control plane deletes each namespace (section 9)
+  and then removes the tenant's credentials.
   `tenant-ids/<id>.deleted` is created; its directory is removed. The registration and the mark stay. Each step
   can be repeated after an interruption. Deletion revisits permanently marked ids and removes any late
   tenant or credential objects. The mark takes effect immediately. Physical cleanup converges after the
@@ -338,6 +351,13 @@ and the point in time or the bookmark) and the position that resolved to. A repe
 same finds that entry and goes on with the same id; one that asks for something else under that name is refused
 while the entry is there. Nodes do not serve an entry marked as restoring; a later revision removes the mark
 when the copy is complete, and a restore that is given up is removed by the flow above.
+
+A restore reservation fixes the target and resolved source bookmark. Source pruning continues.
+After a lost reply check for a committed activation or a complete, verified copy. If copying still needs
+source data, resume only at the recorded bookmark. If that history is unavailable, fail the copy and
+leave the target unserved. Never resolve the timestamp again or switch targets. A verified copy may
+finish activation after expiry, subject to the live reservation and deletion checks. Abandonment uses
+the same deletion flow.
 
 0.7.0 purges at once. A waiting time before step 4 is policy and is not offered in 0.7.0; the marks carry their
 times, so offering it later changes no object.

@@ -89,6 +89,14 @@ The rules are applied to one state of the directory, and a listing in pages is n
 - The number of partners follows the size of the cluster: none for 1 node, 1 for 2, 2 for 3, 3 for 4 and more; it can be configured higher. The owner waits for the answers of half the partners, rounded up: 2 of 3, 1 of 1 or 2; without partners the owner confirms after its own flush.
 - These figures are defaults. In 0.7.0 the confirmation floor applies only to fresh proposals. The partner count is limited by the eligible set. With P selected partners the default and minimum are both ⌈P/2⌉. An independent override must be between that minimum and the number selected, inclusive. With no partners only zero is valid. If the override falls outside this range, refuse the fresh proposal before stopping confirmations, draining the old term or creating a new one. Never adjust the override silently. If fewer partners remain than the explicit count requires, writes that need a new term wait for repair or reconfiguration. Readers always use the count recorded in the term file, even when it is below that minimum. The term file fixes both the partner list and the count. The owner computes them from bucket membership when creating the term, with the exception for unreachable partners in 6.3. Changing either requires a new term (6.1).
 - For a new facet, the owner must verify that the registry binds the database number to the exact parent and name before confirming the first write, even without partners (section 2). Creating a facet therefore waits for the bucket. On reopening a facet, resolve deletion first (2.1). A matching registry entry survives deletion and alone cannot prove the number is live. For a live facet without partners, prior proof of that binding permits local confirmation after flush while a repeat lookup is pending. Sends and uploads still require the registration check.
+- The partner bounds retained appends by both bytes and count across all databases and terms.
+  The same limits cover partial assemblies and complete records waiting for disk, including
+  single-piece records. Reserve before copying. On assembly, release the per-database slot
+  and transfer the shared count and byte charges to the pending write without a gap. Charge
+  a shared payload once and bound its waiters. Release each charge once when the memory
+  is no longer needed. Losing a sink does not release a pending write's charge. At capacity refuse
+  new work before retaining it. Ordinary traffic reaches this bound when the disk stalls
+  while several databases keep sending commits.
 - Commits waiting for confirmation are bounded (bytes, count and time). At the bound, new writes are refused before they commit. Ordinary traffic reaches this bound when partners acknowledge more slowly than commits arrive for that long, or cannot be reached at all.
 - Commits that are confirmed but not yet in the bucket are bounded per node as well (bytes). At the bound, new writes are refused before they commit. Ordinary traffic reaches this bound only while the bucket cannot be reached, or takes uploads more slowly than commits arrive, for that long.
 - A failed or interrupted flush keeps its byte charge until recovery can account for it. First settle the old writes or ensure they can no longer reach disk. For each database, term and commit number, a surviving record keeps one charge for its actual size until covered by the bucket or durably discarded under the following rule. Without coverage, release the charge only once and only on proof that the record is absent and was never confirmed, sent or uploaded. Uncertainty keeps the charge. A late callback cannot release a later reservation.
@@ -308,6 +316,11 @@ Local files; the protocol and the tail log between owner and partners, which onl
 
 ### 9.4 Versions, features and the order of an upgrade
 
+- Each attempt to send a record in pieces needs a fresh sink. A sender that can reuse one
+  for a retry is incompatible. Apply the inter-node generation rule in [cluster state](cluster-state.md),
+  section 3, before admitting that combination. Never infer a new attempt from matching bytes
+  or an offset. Refuse a second start on a used sink. Once an attempt ends, discard late pieces
+  and require a new sink even on the same connection.
 - For every commit still owed to the bucket, the owner or partner must be able to encode it
   alone as a small log within one conditional request (sections 8 and 12), including after
   restart. An unchanged peer record limit does not guarantee this. Before changing encoders or
@@ -372,6 +385,11 @@ A shard that nobody asks for still needs an owner while it has alarms pending. A
 
 The four properties of [cluster state](cluster-state.md), section 1, and for this format:
 
+- Through the configured HTTP endpoint, including any intermediaries, a listed key must
+  address exactly the same object or multipart upload. Preserve empty segments, literal
+  `.` and `..` segments and percent signs. On the wire, `%2E` addresses a literal dot and
+  `%252E` addresses the literal text `%2E`. Neither may alias a neighbouring key. An endpoint
+  that normalizes or decodes the path twice fails storage acceptance.
 - A listing made after a create returned contains that object.
 - Create-if-absent holds for a single request as large as the largest record between owner and partner.
 - A ranged read with `If-Match` is refused once the object changed.
