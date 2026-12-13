@@ -88,10 +88,12 @@ class Wire final: public kj::HttpService {
 public:
   kj::HttpHeaderTable::Builder builder;
   kj::HttpHeaderId absent = builder.add("If-None-Match");
+  kj::HttpHeaderId etag = builder.add("ETag");
   kj::Own<kj::HttpHeaderTable> table = builder.build();
   uint status = 200;
   std::string reply;
   std::string path, body, condition;
+  size_t storedSize = 0;
   kj::HttpMethod verb{};
   unsigned requests = 0;
 
@@ -102,8 +104,11 @@ public:
     path = url.cStr();
     condition = headers.get(absent).orDefault("").cStr();
     body = (co_await input.readAllText()).cStr();
+    if (method == kj::HttpMethod::PUT) storedSize = body.size();
     kj::HttpHeaders out(*table);
-    auto stream = response.send(status, "test", out, reply.size());
+    out.setPtr(etag, "\"version\"");
+    auto stream = response.send(status == 404 && method == kj::HttpMethod::GET ? 200 : status,
+        "test", out, method == kj::HttpMethod::HEAD && status == 200 ? storedSize : reply.size());
     if (method != kj::HttpMethod::HEAD && !reply.empty())
       co_await stream->write(kj::arrayPtr(reply.data(), reply.size()).asBytes());
   }
@@ -133,13 +138,26 @@ void transport(kj::AsyncIoContext& io) {
   rejects([&] { adapter->facetDeleted({root, true}).wait(wait); });
   wire.status = 200;
   wire.reply.clear();
+  const FacetIntentKey intent{facet, {2, 3}};
+  rejects([&] { adapter->markFacetIntent({root, {2, 3}}).wait(wait); });
+  KJ_REQUIRE(adapter->markFacetIntent(intent).wait(wait).created);
+  KJ_REQUIRE(wire.condition == "*" && wire.path == "/coworkerd/" + key(intent) && wire.body == formatBody);
+  KJ_REQUIRE(adapter->facetIntentPresent(intent).wait(wait));
+  KJ_REQUIRE(wire.verb == HttpMethod::HEAD && wire.path.starts_with("/coworkerd/" + key(intent)));
   KJ_REQUIRE(adapter->markFacetDeleted(mark).wait(wait).created);
   KJ_REQUIRE(wire.condition == "*" && wire.path == "/coworkerd/" + key(mark) && wire.body == formatBody);
   KJ_REQUIRE(adapter->facetDeleted(mark).wait(wait));
-  KJ_REQUIRE(wire.verb == HttpMethod::HEAD && wire.path.starts_with("/coworkerd/" + key(mark) + "?"));
+  KJ_REQUIRE(wire.verb == HttpMethod::HEAD && wire.path.starts_with("/coworkerd/" + key(mark)));
   wire.status = 404;
+  wire.reply = "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>";
   KJ_REQUIRE(!adapter->facetDeleted(mark).wait(wait));
+  KJ_REQUIRE(!adapter->facetIntentPresent(intent).wait(wait));
+  wire.reply.clear();
   wire.status = 204;
+  adapter->removeFacetIntent(intent).wait(wait);
+  KJ_REQUIRE(wire.verb == HttpMethod::DELETE && wire.path == "/coworkerd/" + key(intent));
+  adapter->removeFacetObject(facet, prefix).wait(wait);
+  KJ_REQUIRE(wire.verb == HttpMethod::DELETE && wire.path == "/coworkerd/" + prefix);
   adapter->removeFacetObject(facet, prefix + "future/a+b c%2F").wait(wait);
   KJ_REQUIRE(wire.verb == HttpMethod::DELETE && wire.path == "/coworkerd/" + prefix + "future/a%2Bb%20c%252F");
   wire.status = 503;
@@ -437,11 +455,16 @@ struct Store final: UploadStore {
   std::map<std::string, std::string> objects, uploads;
   std::function<void()> onProbe, onBegin, afterPart, onRead;
   unsigned lists = 0, reads = 0, creates = 0, begins = 0, completes = 0, aborts = 0;
-  enum Race { NONE, CONFLICT, LOST_CREATE, LOST_COMPLETE, LATE, MISSING, NO_SUCH, LOST_ABORT } race = NONE;
+  enum Race { NONE, CONFLICT, LOST_CREATE, LOST_COMPLETE, LATE, MISSING, NO_SUCH,
+      LOST_ABORT, OLD_FIRST, NEW_FIRST, CONFLICT_ABSENT } race = NONE;
+  std::string lateBody;
+  kj::Promise<void>* beforeLoser = nullptr;
+  unsigned cycleScan = 0, scan = 0, cyclicPages = 0, multipartCycle = 0;
   std::string etag = "\"one\"";
   uint64_t modified = 1000000000, date = 1000000000, headDate = 1000000000;
   std::function<void(const PruningContext&, const std::vector<coworkerd::ListedObject>&,
       const CoverageState&)> onPrune;
+  std::map<std::string, std::pair<uint64_t, uint64_t>> clocks;
   bool interrupted = false;
   unsigned forbidden = 0;
   std::vector<std::string> finalTags;
@@ -462,15 +485,25 @@ struct Store final: UploadStore {
     kj::throwFatalException(kj::mv(error));
   }
   coworkerd::ListedObject metadata(const std::string& name) const {
+    auto it = clocks.find(name);
+    if (it != clocks.end()) return {name, it->second.first, etag, objects.at(name).size(), it->second.second};
     return {name, modified, etag, objects.at(name).size(), date};
   }
   kj::Promise<coworkerd::ObjectListingPage> list(Database database, std::string token) override {
     KJ_REQUIRE(database == listed);
-    if (token.empty() && beginListing) beginListing();
+    if (token.empty()) {
+      ++scan;
+      if (beginListing) beginListing();
+    }
     ++lists;
     auto item = objects.upper_bound(token);
     coworkerd::ObjectListingPage page;
     page.dateUnixMs = date;
+    if (cycleScan == scan) {
+      KJ_REQUIRE(++cyclicPages < 5);
+      page.nextToken = cyclicPages % 2 ? "A" : "B";
+      co_return page;
+    }
     if (item != objects.end()) {
       page.objects.push_back(metadata(item->first));
       if (std::next(item) != objects.end()) page.nextToken = item->first;
@@ -523,6 +556,13 @@ struct Store final: UploadStore {
     if (hold) co_await kj::mv(*std::exchange(hold, nullptr));
     co_return std::to_string(number);
   }
+  bool finish(FileKey file, const std::string& bytes, const std::string& version, uint64_t when) {
+    if (!objects.emplace(key(file), bytes).second) return false;
+    etag = version;
+    modified = when;
+    if (changed) changed();
+    return true;
+  }
   kj::Promise<void> complete(FileKey file, std::string id, std::vector<std::string> tags) override {
     mutate("complete");
     KJ_REQUIRE(!tags.empty());
@@ -530,9 +570,23 @@ struct Store final: UploadStore {
     ++completes;
     if (completes == 1 && (race == LATE || race == MISSING || race == NO_SUCH || race == LOST_ABORT))
       uncertain();
-    objects[key(file)] = uploads.at(id);
+    if (race == CONFLICT_ABSENT) coworkerd::failConflict("completion in flight");
+    if (completes == 1 && (race == OLD_FIRST || race == NEW_FIRST)) {
+      lateBody = uploads.at(id);
+      uncertain();
+    }
+    if (race == OLD_FIRST) {
+      KJ_REQUIRE(finish(file, lateBody, "old", 1000000000));
+      if (beforeLoser) co_await kj::mv(*std::exchange(beforeLoser, nullptr));
+    }
+    auto bytes = std::move(uploads.at(id));
     uploads.erase(id);
-    if (changed) changed();
+    if (!finish(file, bytes, race == NEW_FIRST ? "new" : etag,
+        race == NEW_FIRST ? 1000050000 : modified)) coworkerd::failConflict("already created");
+    if (race == NEW_FIRST) {
+      if (beforeLoser) co_await kj::mv(*std::exchange(beforeLoser, nullptr));
+      KJ_REQUIRE(!finish(file, lateBody, "old", 1000000000));
+    }
     if (race == LOST_COMPLETE) uncertain();
     if (holdReply) co_await kj::mv(*std::exchange(holdReply, nullptr));
     co_return;
@@ -553,6 +607,12 @@ struct Store final: UploadStore {
   std::vector<MultipartCandidate> abandoned;
   kj::Promise<MultipartCandidates> multipart(Database, std::string key, std::string id) override {
     MultipartCandidates result;
+    if (multipartCycle) {
+      KJ_REQUIRE(multipartCycle < 5);
+      result.nextKeyMarker = databasePrefix(listed) + "upload";
+      result.nextUploadIdMarker = multipartCycle++ % 2 ? "id-a" : "id-b";
+      co_return result;
+    }
     size_t i = key.empty() ? 0 : std::stoul(key);
     if (i) { KJ_REQUIRE(id == "cursor"); }
     if (i < abandoned.size()) result.uploads.push_back(abandoned[i]);
@@ -562,7 +622,10 @@ struct Store final: UploadStore {
     }
     co_return result;
   }
-  bool markPresent = false;
+  kj::Promise<coworkerd::CreateResult> markFacetIntent(FacetIntentKey) override { KJ_UNREACHABLE; }
+  kj::Promise<bool> facetIntentPresent(FacetIntentKey) override { KJ_UNREACHABLE; }
+  kj::Promise<void> removeFacetIntent(FacetIntentKey) override { KJ_UNREACHABLE; }
+  bool markPresent = false, failIntent = false;
   Database listed = db;
   kj::Promise<coworkerd::CreateResult> markFacetDeleted(FacetKey) override { KJ_UNREACHABLE; }
   kj::Promise<bool> facetDeleted(FacetKey) override { KJ_UNREACHABLE; }
@@ -793,6 +856,7 @@ void pruningHandoff(kj::WaitScope& wait) {
     auto item = store.metadata(name(file));
     item.lastModifiedUnixMs = 100 + file.start;
     item.pageDateUnixMs = 500 + file.end;
+    store.clocks[item.key] = {item.lastModifiedUnixMs, item.pageDateUnixMs};
     listing.push_back(item);
   }
   f.uploader.firstOpen(listing, selected);
@@ -800,24 +864,38 @@ void pruningHandoff(kj::WaitScope& wait) {
   KJ_REQUIRE(!store.lists);
   // Both partner creates arrive after the opener's listing.
   store.objects[name(left)] = store.objects[name(right)] = "partner";
+  // A retained merge was not selected for replay. It still has the
+  // earliest store time and must reach pruning on the first victim page.
+  const File older{File::MERGED_LOG, 3, 3, term};
+  store.objects[name(older)] = "old";
+  store.clocks[name(older)] = {10, 321};
   unsigned partners = 0;
   store.onPrune = [&](const auto& ctx, const auto& page, const auto& carry) {
     KJ_REQUIRE(ctx.retentionMs == p.retentionMs && &ctx.source == &f.source && &ctx.rules == &f.rules);
     KJ_REQUIRE(carry.cutChain == selected.cutChain && carry.ownCut && carry.ownCut->file == own);
     KJ_REQUIRE(carry.ownCut->lastModifiedUnixMs == 103 && carry.ownCut->pageDateUnixMs == 503);
     KJ_REQUIRE(carry.snapshot.has_value() && carry.snapshot->file == base && carry.snapshot->pageDateUnixMs == 501);
-    KJ_REQUIRE(page.size() == 1 && page[0].pageDateUnixMs == store.date);
+    KJ_REQUIRE(page.size() == 1 && page[0].pageDateUnixMs == store.metadata(page[0].key).pageDateUnixMs);
+    KJ_REQUIRE(ctx.progress && carry.replacements.size() == 4 && ctx.progress->versions.size() == 4);
+    auto find = [&](File file) {
+      auto it = std::find_if(carry.replacements.begin(), carry.replacements.end(),
+          [&](const auto& entry) { return entry.file == file; });
+      KJ_REQUIRE(it != carry.replacements.end());
+      return *it;
+    };
+    KJ_REQUIRE(find(older).lastModifiedUnixMs == 10 && find(older).pageDateUnixMs == 321 &&
+        ctx.progress->versions.at(name(older))->etag == store.etag);
     if (page[0].key == name(left) || page[0].key == name(right)) {
       auto expected = page[0].key == name(left) ? a : b;
-      KJ_REQUIRE(carry.merged.has_value() && carry.merged->file == expected);
-      KJ_REQUIRE(carry.merged->lastModifiedUnixMs == 100 + expected.start);
-      KJ_REQUIRE(carry.merged->pageDateUnixMs == 500 + expected.end);
+      auto cover = find(expected);
+      KJ_REQUIRE(cover.lastModifiedUnixMs == 100 + expected.start);
+      KJ_REQUIRE(cover.pageDateUnixMs == 500 + expected.end);
       ++partners;
     }
   };
   f.uploader.tick(4096, 4, 0).wait(wait);
   f.uploader.tick(4096, 4, 0).wait(wait);
-  KJ_REQUIRE(partners == 2 && store.lists == store.objects.size());
+  KJ_REQUIRE(partners == 2 && store.lists == 2 * store.objects.size());
 
   Fixture g(p);
   prepare(g, wait);
@@ -924,6 +1002,81 @@ void uncertainCompletion(kj::WaitScope& wait) {
   f.store.afterPart = [&] { f.source.leased = false; };
   rejects([&] { f.uploader.upload({db, merged}, {first, second}).wait(wait); });
   KJ_REQUIRE(f.store.forbidden == 0 && f.store.completes == 0 && f.source.publishedFiles.size() == 2);
+}
+
+void competingCompletions(kj::WaitScope& wait) {
+  for (auto race : {Store::OLD_FIRST, Store::NEW_FIRST}) {
+    auto p = policy;
+    p.retentionMs = 50000;
+    Fixture f(p);
+    prepare(f, wait);
+    auto& store = f.store;
+    store.race = race;
+    store.date = 1000050000;
+    auto gate = kj::newPromiseAndFulfiller<void>();
+    store.beforeLoser = &gate.promise;
+    auto upload = f.uploader.upload({db, merged}, {first, second}).eagerlyEvaluate(nullptr);
+    KJ_REQUIRE(!upload.poll(wait) && !store.beforeLoser && f.source.publishedFiles.size() == 2);
+    std::optional<coworkerd::ListedObject> observed;
+    coworkerd::ListingProgress listing;
+    std::string token;
+    do {
+      auto page = store.list(db, token).wait(wait);
+      listing.advance(page.nextToken);
+      for (const auto& item : page.objects) if (item.key == name(merged)) observed = item;
+      token = std::move(page.nextToken);
+    } while (!token.empty());
+    KJ_REQUIRE(observed.has_value());
+    const bool expired = observed->pageDateUnixMs - observed->lastModifiedUnixMs >= p.retentionMs;
+    KJ_REQUIRE(expired == (race == Store::OLD_FIRST));
+    auto bytes = store.objects.at(name(merged));
+    gate.fulfiller->fulfill();
+    upload.wait(wait);
+    auto item = store.metadata(name(merged));
+    KJ_REQUIRE(store.begins == 2 && store.aborts == 1 && store.completes == 2 && observed);
+    KJ_REQUIRE(item.etag == observed->etag && item.lastModifiedUnixMs == observed->lastModifiedUnixMs &&
+        store.objects.at(name(merged)) == bytes && f.source.publishedFiles.back() == merged && f.read().through == 2);
+    KJ_REQUIRE(item.etag == (race == Store::OLD_FIRST ? "old" : "new"));
+  }
+  for (bool failedLookup : {false, true}) {
+    Fixture f;
+    f.source.history.add(term, 1, 'x', 1);
+    const File image{File::SNAPSHOT, 1, 1, term};
+    f.store.race = Store::CONFLICT_ABSENT;
+    f.store.onProbe = [&] {
+      if (failedLookup && f.store.completes) coworkerd::failStorage("no answer after conflict");
+    };
+    rejects([&] { f.uploader.upload({db, image}, {}).wait(wait); });
+    KJ_REQUIRE(f.source.publishedFiles.empty() && !f.source.uploadedThrough && f.store.objects.empty());
+    KJ_REQUIRE(f.store.completes == (failedLookup ? 1 : 2) && f.store.aborts == (failedLookup ? 0 : 2));
+  }
+}
+
+void cursorCycles(kj::WaitScope& wait) {
+  for (unsigned cycle : {1, 2, 3}) {
+    Fixture f;
+    auto& store = f.store;
+    store.cycleScan = cycle;
+    f.uploader.firstOpen({}, {});
+    auto error = kj::runCatchingExceptions([&] {
+      if (cycle == 3) {
+        store.multipartCycle = 1;
+        f.uploader.expire().wait(wait);
+      } else {
+        f.uploader.tick(0, 0, 0).wait(wait);
+      }
+    });
+    KJ_REQUIRE(coworkerd::isStorageFailure(KJ_REQUIRE_NONNULL(error)));
+    if (cycle == 3) {
+      KJ_REQUIRE(store.multipartCycle == 4 && !store.aborts);
+    } else {
+      KJ_REQUIRE(store.cyclicPages == 3);
+      store.cycleScan = 0;
+      auto before = store.scan;
+      f.uploader.tick(0, 0, 0).wait(wait);
+      KJ_REQUIRE(store.scan == before + 2);
+    }
+  }
 }
 
 void scheduling(kj::WaitScope& wait) {
@@ -1173,28 +1326,39 @@ void selectedBytes(kj::WaitScope& wait) {
 
 void lateReplies(kj::WaitScope& wait) {
   const Database facet{db.object, 12};
-  for (auto kind : {File::SMALL_LOG, File::SNAPSHOT}) {
-    Fixture f;
-    auto& store = f.store;
-    f.source.assigned = store.listed = facet;
-    f.source.history.add(term, 1, 'a', 1);
-    f.source.history.commits.front().database = facet;
-    Uploader uploader(facet, term, policy, store, f.source, f.codec, f.rules, f.sums);
-    FileKey target{facet, {kind, 1, 1, term}};
-    auto gate = kj::newPromiseAndFulfiller<void>();
-    store.holdReply = &gate.promise;
-    auto sending = uploader.upload(target, {}).eagerlyEvaluate(nullptr);
-    KJ_REQUIRE(!sending.poll(wait) && store.objects.contains(key(target)));
-    uploader.deleteFacet().wait(wait);
-    KJ_REQUIRE(store.markPresent && store.objects.empty());
-    auto lists = store.lists;
-    gate.fulfiller->fulfill();
-    sending.wait(wait);
-    KJ_REQUIRE(f.source.publishedFiles.empty() && f.source.cache.empty() && store.lists == lists,
-        kind == File::SNAPSHOT);
-    store.objects[key(target)] = "late";
-    uploader.deleteFacet().wait(wait);
-    KJ_REQUIRE(store.objects.empty() && store.markPresent);
+  for (bool uncertain : {false, true}) {
+    for (auto kind : {File::SMALL_LOG, File::SNAPSHOT}) {
+      Fixture f;
+      auto& store = f.store;
+      f.source.assigned = store.listed = facet;
+      f.source.history.add(term, 1, 'a', 1);
+      f.source.history.commits.front().database = facet;
+      Uploader uploader(facet, term, policy, store, f.source, f.codec, f.rules, f.sums);
+      FileKey target{facet, {kind, 1, 1, term}};
+      auto gate = kj::newPromiseAndFulfiller<void>();
+      store.holdReply = &gate.promise;
+      auto sending = uploader.upload(target, {}).eagerlyEvaluate(nullptr);
+      KJ_REQUIRE(!sending.poll(wait) && store.objects.contains(key(target)));
+      store.failIntent = uncertain;
+      if (uncertain) {
+        auto error = kj::runCatchingExceptions([&] { uploader.deleteFacet().wait(wait); });
+        KJ_REQUIRE(coworkerd::isWriteOutcomeUnknown(KJ_REQUIRE_NONNULL(error)));
+        KJ_REQUIRE(!store.markPresent && store.objects.contains(key(target)));
+      } else {
+        uploader.deleteFacet().wait(wait);
+        KJ_REQUIRE(store.markPresent && store.objects.empty());
+      }
+      auto lists = store.lists;
+      gate.fulfiller->fulfill();
+      sending.wait(wait);
+      KJ_REQUIRE(f.source.publishedFiles.empty() && f.source.cache.empty() && store.lists == lists,
+          kind == File::SNAPSHOT);
+      rejects([&] { uploader.upload(target, {}).wait(wait); });
+      store.failIntent = false;
+      store.objects[key(target)] = "late";
+      uploader.deleteFacet().wait(wait);
+      KJ_REQUIRE(store.objects.empty() && store.markPresent);
+    }
   }
 }
 
@@ -1502,7 +1666,7 @@ void pagedGap(kj::WaitScope& wait) {
     auto upload = [&] { f.uploader.upload({db, base}, {}).wait(wait); };
     if (repaired) upload();
     else rejects(upload);
-    KJ_REQUIRE(scans == 2 && store.begins == 1 && store.objects.contains(name(base)));
+    KJ_REQUIRE(scans == (repaired ? 3 : 2) && store.begins == 1 && store.objects.contains(name(base)));
   }
 }
 
@@ -1612,7 +1776,7 @@ void histories(kj::WaitScope& wait) {
 namespace coworkerd::data {
 kj::Promise<void> pruneUploads(PruningContext s, std::vector<ListedObject> page, CoverageState& carry) {
   auto& store = static_cast<::Store&>(s.store);
-  KJ_REQUIRE(!s.deleted && s.db == store.listed && s.term == store.source.owner && page.size() <= 1000);
+  KJ_REQUIRE(!s.paused && !s.deleted && s.db == store.listed && s.term == store.source.owner && page.size() <= 1000);
   if (store.onPrune) store.onPrune(s, page, carry);
   if (s.retentionMs) co_return;
   for (auto& item : page) {
@@ -1629,6 +1793,8 @@ kj::Promise<void> pruneUploads(PruningContext s, std::vector<ListedObject> page,
 kj::Promise<void> removeFacet(PruningContext s) {
   auto& store = static_cast<::Store&>(s.store);
   KJ_REQUIRE(s.db == store.listed && s.db.number != 0);
+  s.paused = true;
+  if (store.failIntent) ::Store::uncertain();
   store.markPresent = s.deleted = true;
   store.objects.clear();
   co_return;
@@ -1648,6 +1814,8 @@ int main() {
   compaction(io.waitScope);
   snapshots(io.waitScope);
   uncertainCompletion(io.waitScope);
+  competingCompletions(io.waitScope);
+  cursorCycles(io.waitScope);
   scheduling(io.waitScope);
   selectedBytes(io.waitScope);
   ownerAndLease(io.waitScope);
