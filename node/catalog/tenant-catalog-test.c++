@@ -1210,23 +1210,27 @@ void delayedProofs(kj::WaitScope& wait) {
 
   // A newer owner can finish before an older load publishes. Deliberately
   // reuse the random number across tenants to check tenant identity.
-  Fixture g(wait);
-  auto& t = g.store;
-  for (auto id : {"a", "b"}) {
-    t.route(id, "site.test", "/");
-    t.put(id).hostnames["site.test"] = "same";
+  for (bool evictWinner : {false, true}) {
+    Fixture g(wait);
+    auto& t = g.store;
+    for (auto id : {"a", "b"}) {
+      t.route(id, "site.test", "/");
+      t.put(id).hostnames["site.test"] = "same";
+    }
+    t.claim("a", "site.test", "same");
+    g.start();
+    auto delayed = t.delay("code:a");
+    auto old = g.catalog.byId("a");
+    check(!old.poll(wait), "content was not suspended");
+    t.put("a", 2).hostnames.clear();
+    t.claim("b", "site.test", "same");
+    auto current = expect(g.get("b"), "b");
+    if (evictWinner) g.catalog.evict();
+    delayed->fulfill();
+    check(std::get<Tenant>(old.wait(wait))->verified.empty(), "stale owner published");
+    auto winner = expect(g.route("site.test", "/"), "b");
+    if (!evictWinner) check(winner == current, "older proof replaced the winner");
   }
-  t.claim("a", "site.test", "same");
-  g.start();
-  auto delayed = t.delay("code:a");
-  auto old = g.catalog.byId("a");
-  check(!old.poll(wait), "content was not suspended");
-  t.put("a", 2).hostnames.clear();
-  t.claim("b", "site.test", "same");
-  auto current = expect(g.get("b"), "b");
-  delayed->fulfill();
-  check(std::get<Tenant>(old.wait(wait))->verified.empty(), "stale owner published");
-  check(expect(g.route("site.test", "/"), "b") == current, "older proof replaced the winner");
 }
 
 void publicationDuringMiss(kj::WaitScope& wait) {
