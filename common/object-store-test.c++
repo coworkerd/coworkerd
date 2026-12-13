@@ -1355,6 +1355,50 @@ void transferPages() {
   checkMultipartQuery(fake.seen.back(), "prefix=do%2F" + ns + "%2F&uploads=");
   fake.reply = {204};
   KJ_REQUIRE(within(io, store.abortMultipart(result.uploads[0].key, result.uploads[0].uploadId)));
+  for (auto [raw, wire] : std::vector<std::pair<std::string, std::string>>{
+           {"./key", "%2E/key"}, {"../key", "%2E%2E/key"}, {"a//.././", "a//%2E%2E/%2E/"},
+           {"%2E/%2E%2E", "%252E/%252E%252E"}, {"a/..", "a/%2E%2E"}, {".", "%2E"}}) {
+    auto requested = "/coworkerd/" + prefix + wire;
+    auto neighbor = "/coworkerd/" + prefix + "key";
+    auto literal = "/coworkerd/" + prefix + "%252E/key";
+    std::set<std::string> untouched{neighbor, literal, neighbor + "?uploadId=part",
+        literal + "?uploadId=part", requested + "?uploadId=other"};
+    auto stored = untouched;
+    stored.insert(requested);
+    stored.insert(requested + "?uploadId=part");
+    fake.decide = [&](const Seen& request) {
+      if (request.method == "DELETE") fake.reply = {stored.erase(request.target) ? 204u : 404u};
+      return FakeStore::Act::SCRIPTED;
+    };
+    page(entry(raw, "part") + end);
+    auto listed = within(io, store.listMultipartPage(prefix));
+    KJ_REQUIRE(listed.uploads.size() == 1 && listed.uploads.front().key == prefix + raw);
+    auto& upload = listed.uploads.front();
+    KJ_REQUIRE(within(io, store.abortMultipart(upload.key, upload.uploadId)));
+    KJ_REQUIRE(fake.seen.back().target == "/coworkerd/" + prefix + wire + "?uploadId=part");
+    KJ_REQUIRE(stored.contains(requested));
+    fake.reply = {200, "<ListBucketResult><Contents><Key>" + upload.key +
+        "</Key><LastModified>2026-03-01T12:34:00Z</LastModified><Size>1</Size></Contents><IsTruncated>false</IsTruncated></ListBucketResult>"};
+    auto objects = within(io, store.listPage(prefix));
+    KJ_REQUIRE(objects.objects.size() == 1 && objects.objects.front().key == upload.key);
+    within(io, store.removeListed(prefix, objects.objects.front().key));
+    KJ_REQUIRE(fake.seen.back().target == requested && stored == untouched);
+    fake.decide = [](const Seen&) { return FakeStore::Act::SCRIPTED; };
+  }
+  page(entry("outside/../x", "part") + end);
+  KJ_REQUIRE(fails(io, store.listMultipartPage(prefix + "chosen/")));
+  const auto calls = fake.seen.size();
+  auto invalid = [&](auto promise) {
+    KJ_REQUIRE(kj::runCatchingExceptions([&] { within(io, kj::mv(promise)); }) != kj::none);
+  };
+  for (auto part : {"./", "../"}) {
+    auto path = prefix + part;
+    invalid(store.removeListed(prefix + "chosen/", path + "key"));
+    invalid(store.removeListed(path, path + "key"));
+    invalid(store.remove(path + "key"));
+    invalid(store.abortMultipart("members/" + std::string(part) + "key", "part"));
+  }
+  KJ_REQUIRE(fake.seen.size() == calls);
   for (auto body : {entry("a", "1") + end, entry("a", "1") + more("a", "1"), entry("b", "2") + more("b", "2"),
            entry("c", "3") + more("c", ""), entry("c", "3") + "<IsTruncated>true</IsTruncated>",
            entry("c", "3") + entry("b", "4") + end, entry("c", "3") + entry("c", "3") + end,

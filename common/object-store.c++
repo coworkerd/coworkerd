@@ -294,8 +294,12 @@ std::string listedSuffix(std::string_view rest) {
   for (;;) {
     auto slash = rest.find('/');
     auto part = rest.substr(0, slash);
-    KJ_REQUIRE(part != "." && part != "..", "invalid listed path component");
-    result += '/' + encode(std::string(part));
+    // Only the suffix of an already listed key uses this path. Keep
+    // dot segments distinct from navigation and from literal "%2E".
+    result.push_back('/');
+    if (part == ".") result += "%2E";
+    else if (part == "..") result += "%2E%2E";
+    else result += encode(std::string(part));
     if (slash == std::string_view::npos) return result;
     rest.remove_prefix(slash + 1);
   }
