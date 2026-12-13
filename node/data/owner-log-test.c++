@@ -580,7 +580,7 @@ void nodeBudget(kj::WaitScope& wait) {
 }
 
 void nodeRecovery() {
-  auto node = makeNodeUploadBudget(4ull << 30);
+  auto node = makeNodeUploadBudget();
   auto all = node->reserve(root, first, 4ull << 30);
   KJ_REQUIRE(bool(all) && !node->reserve(facet, first, 1));
   all->commit(1);
@@ -654,6 +654,63 @@ void uploadPages(kj::WaitScope& wait) {
   KJ_REQUIRE(child.local.empty() && other.pending().count == 0);
 }
 
+void snapshotBeforeFirstLog(kj::WaitScope& wait) {
+  for (bool expire : {false, true}) {
+    Disk disk;
+    disk.holdSends = true;
+    disk.budget = makeNodeUploadBudget(3 * recordSize);
+    auto log = makeLog(disk, record(2));
+    auto a = append(log, writePage());
+    auto alarm = writePage('b');
+    alarm.alarmDueUnixMs = 87654;
+    auto b = append(log, alarm);
+    disk.land(0, wait);
+    disk.land(1, wait);
+
+    // Fake the uploader at its two I/O boundaries. Its read transaction
+    // fixes the snapshot end before the next write. No log has gone up.
+    auto page = log.unuploaded(1, 1);
+    const auto& commit = page.at(0);
+    KJ_REQUIRE(same(commit, disk.local[1]) && commit.payload.alarmDueUnixMs == 87654);
+    const FileKey snapshot{commit.database, {File::SNAPSHOT, 1, commit.number, commit.term}};
+    auto hint = kj::newPromiseAndFulfiller<void>();
+    auto store = kj::newPromiseAndFulfiller<void>();
+    bool writing = false;
+    auto publication = hint.promise.then([&]() {
+      writing = true;
+      return kj::mv(store.promise);
+    }).then([&]() { log.uploaded(snapshot); }).eagerlyEvaluate(nullptr);
+
+    auto c = append(log, writePage('c'));
+    disk.land(2, wait);
+    auto held = [&]() {
+      KJ_REQUIRE(!a.poll(wait) && !b.poll(wait) && !c.poll(wait));
+      KJ_REQUIRE(disk.notices.empty() && log.pending().count == 3 && !canAdmit(log, 1));
+    };
+    held();
+    KJ_REQUIRE(!writing);
+    hint.fulfiller->fulfill();
+    wait.poll();
+    held();
+    KJ_REQUIRE(writing);
+    if (expire) ++disk.membershipEpoch;
+    store.fulfiller->fulfill();
+    publication.wait(wait);
+    if (expire) {
+      held();
+      KJ_REQUIRE(!disk.budget->reserve(facet, first, 1));
+      disk.advance(100);
+      KJ_REQUIRE(a.wait(wait) == no && b.wait(wait) == no && c.wait(wait) == no);
+    } else {
+      KJ_REQUIRE(a.wait(wait) == yes && b.wait(wait) == yes && !c.poll(wait));
+      KJ_REQUIRE(disk.notices.at("p") == std::vector<uint64_t>{2});
+      KJ_REQUIRE(canAdmit(log, 2 * recordSize) && !canAdmit(log, 2 * recordSize + 1));
+      auto rest = log.unuploaded(0, 3);
+      KJ_REQUIRE(rest.size() == 1 && same(rest.front(), disk.local[2]));
+    }
+  }
+}
+
 void refusalAndProof(kj::WaitScope& wait) {
   Disk disk;
   disk.holdSends = true;
@@ -691,7 +748,6 @@ void refusalAndProof(kj::WaitScope& wait) {
   ack(log, "p", 14);
   KJ_REQUIRE(b.wait(wait) == yes);
 }
-
 
 void lastLeaseCheck(kj::WaitScope& wait) {
   for (int source = 0; source < 3; ++source) {
@@ -1149,6 +1205,7 @@ int main() {
   nodeBudget(wait);
   nodeRecovery();
   uploadPages(wait);
+  snapshotBeforeFirstLog(wait);
   refusalAndProof(wait);
   facetRegistration(wait);
   independentFacets(wait);

@@ -73,7 +73,7 @@ public:
   // Duplicate recovery of an existing charge must match without rebilling.
   virtual void recover(const Database&, Term, uint64_t number, uint64_t bytes, bool confirmed) = 0;
 };
-std::unique_ptr<NodeUploadBudget> makeNodeUploadBudget(uint64_t limitBytes);
+std::unique_ptr<NodeUploadBudget> makeNodeUploadBudget(uint64_t limitBytes = 4ull << 30);
 
 enum class Confirmation { CONFIRMED, NOT_CONFIRMED };
 
