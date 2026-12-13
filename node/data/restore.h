@@ -1,6 +1,7 @@
 #pragma once
 
 #include "keys.h"
+#include "object-store.h"
 #include "read-rules.h"
 
 #include <kj/async.h>
@@ -10,6 +11,9 @@
 #include <span>
 #include <string>
 #include <variant>
+#include <vector>
+
+namespace coworkerd { class ListingProgress; }
 
 // docs/durable-data-format.md §10 and docs/bucket-format.md §§6.1, 8–9.
 // Restore only at kept file ends. The last commit's wall time selects files,
@@ -19,6 +23,7 @@ namespace coworkerd::data {
 struct Bookmark {
   Database database;
   uint64_t through, checksum;
+  bool operator==(const Bookmark&) const = default;
 };
 struct RestoreRequest {
   std::string sourceNamespaceId;
@@ -36,11 +41,64 @@ struct KeptFile {
 std::optional<Bookmark> restorePoint(const Database&, std::span<const KeptFile> page, int64_t targetUnixMs,
     std::optional<Bookmark> best);
 
+// One source database per lookup. List the whole prefix without a delimiter.
+// Read and validate the LTX metadata against the file name with ranges pinned
+// to the listed ETag. A changed validator or missing file fails the lookup.
+class RestoreSource {
+public:
+  virtual ~RestoreSource() = default;
+  virtual kj::Promise<ObjectListingPage> list(std::string prefix, std::string continuation) = 0;
+  struct End {
+    int64_t unixMs;
+    uint64_t preChecksum, postChecksum;
+  };
+  virtual kj::Promise<End> inspect(FileKey, std::string etag) = 0;
+};
+
+namespace restore_detail {
+bool sameListing(std::span<const ListedObject>, std::span<const ListedObject>);
+void appendPage(std::vector<ListedObject>&, ObjectListingPage&, std::string_view prefix);
+kj::Promise<std::optional<RestoreRequest>> resolve(RestoreSource&, const ReadRules&, Database,
+    std::variant<int64_t, Bookmark>, uint64_t retentionMs, std::vector<ListedObject>,
+    CoverageState&, std::vector<ListedFile>& replacements);
+}  // namespace restore_detail
+
 // Require two successive complete listings with identical names. Exclude
 // covered files once retention expires, even when they are still listed.
 // A copy can include an unconfirmed commit that arrived before a successor's
 // cut and is excluded from the source by that cut later (§10). The copy
 // describes the observed state and never changes the source.
+// The caller owns the lookup deadline. Each scan has its own progress
+// guard, including on empty pages. Ordinary traffic reaches the listing
+// bound when one database fills the store's maximum number of pages.
+template <class Progress = ListingProgress, class Coverage = CoverageState>
+kj::Promise<std::optional<RestoreRequest>> selectRestore(RestoreSource& source, const ReadRules& rules,
+    Database database, std::variant<int64_t, Bookmark> requested, uint64_t retentionMs) {
+  if (auto point = std::get_if<Bookmark>(&requested); point && point->database != database)
+    co_return std::nullopt;
+
+  auto prefix = databasePrefix(database);
+  std::optional<std::vector<ListedObject>> previous;
+  for (;;) {
+    Progress progress;
+    std::vector<ListedObject> current;
+    std::string token;
+    do {
+      auto page = co_await source.list(prefix, token);
+      progress.advance(page.nextToken);
+      restore_detail::appendPage(current, page, prefix);
+      token = std::move(page.nextToken);
+    } while (!token.empty());
+    if (previous && restore_detail::sameListing(*previous, current)) {
+      previous.reset();
+      Coverage coverage;
+      co_return co_await restore_detail::resolve(source, rules, std::move(database), std::move(requested),
+          retentionMs, std::move(current), coverage, coverage.replacements);
+    }
+    previous = std::move(current);
+  }
+}
+
 // Fake a lost answer at every step. Require source and target in the
 // same tenant. Register a random target and commit the restoring entry
 // before writing any data. A retry recovers its id and resolved position
