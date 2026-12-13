@@ -117,11 +117,13 @@ Within a term, a commit number has one content. Once a commit has left the owner
 
 For a commit it still holds, the partner acknowledges a repeat at the same position only if the commit time, page size, final page count, last images of the changed pages and both database checksums agree. It refuses a conflict and keeps the original. For a prefix already in the bucket it can report the durable position without reconstructing discarded records.
 
-When a record travels in pieces, the partner groups them by position and sending attempt. Each retry starts at offset zero on a separate logical stream, even if the checksums and first piece match. Only consecutive pieces of that attempt can complete it. The owner determines the uploaded prefix (4.1) afresh for each attempt and keeps the indication fixed on all its pieces.
+When a record travels in pieces, the partner groups them by position and sending attempt. Each attempt uses a fresh `DataLogSink`, even on the same connection. Each retry starts at offset zero, even if the checksums and first piece match. Only consecutive pieces on that sink can complete the record. The owner determines the uploaded prefix (4.1) afresh for each attempt and keeps the indication fixed on all its pieces.
 
 A partner holds at most two unfinished attempts per database across all terms. Ordinary traffic reaches this bound when a large record is sent again after a timeout. Before copying the first piece, the partner reserves one slot and charges the record's full declared length against its shared byte budget for assembly. If either limit would be exceeded, it refuses the new attempt and leaves the others intact.
 
-The attempt ends on complete assembly, refusal, cancellation, disconnection or idle timeout. It also ends when the partner learns that the bucket covers the position or closes admission for the term. The partner releases the slot and byte charge exactly once and discards late pieces. Assembly alone never acknowledges a write (4.1).
+The owner releases the sink of an attempt it abandons. When the partner sees that release it ends just that attempt. Losing a connection ends all unfinished attempts on that connection.
+
+An attempt also ends on complete assembly, refusal or idle timeout, or when the partner learns that the bucket covers the position or closes admission for the term. The partner returns each slot and byte charge exactly once and discards late pieces. Assembly alone never acknowledges a write (4.1). Losing the sink never cancels a write already handed to disk.
 
 When not enough partners answer, the request fails, the commit stays in the owner's database, the owner keeps resending, and later commits take the following numbers with their answers held back as well. When the partners return, or the owner has changed partners (6.1, 6.3), the confirmations arrive and work goes on. The owner does not roll back and does not rebuild the object.
 
