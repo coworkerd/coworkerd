@@ -134,7 +134,9 @@ public:
   // still leased confirms only the file's actual contiguous range. Reject
   // gaps, future positions and late answers from expired epochs. Settle
   // each charge once and notify partners only through this bucket prefix.
-  // The uploader has already made any required hints durable (§11).
+  // Before a small log, merged log or snapshot first covers a commit
+  // setting an alarm, the uploader makes its hint durable in the bucket
+  // (§11). This includes a snapshot covering a still unlogged commit.
   void uploaded(const FileKey&);
   // An order refusal requests a resend after this database/term position.
   // It is neither a cumulative confirmation nor an upload notice.
