@@ -1,0 +1,173 @@
+#pragma once
+
+#include "owner-log.h"
+#include "read-rules.h"
+#include "object-store.h"
+
+#include <kj/async.h>
+
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <vector>
+
+// docs/durable-data-format.md §§2, 4, 5, 6.5, 8, 10–12. Defaults are a
+// 30 s upload interval, 64 small logs or 32 MiB for a merge, and a snapshot
+// at max(database bytes, 4 MiB) of logs selected by the reader. Idle
+// delay defaults to five minutes. Retention defaults to zero or 7 days for D1.
+namespace coworkerd::data {
+
+struct UploadPolicy {
+  uint64_t intervalMs, mergeCount, mergeBytes, snapshotFloorBytes, idleMs, retentionMs;
+  uint64_t singleRequestBytes;  // encoded small log, split only between commits
+};
+struct UploadState {
+  uint64_t databaseBytes, smallCount, smallBytes, selectedLogBytes;
+  uint64_t mergedCount, mergedBytes;  // log/1/ still beyond the snapshot
+  uint64_t sinceUploadMs, idleMs;
+  bool dirty, mergeOrSnapshotActive;
+};
+enum class UploadAction { NONE, SMALL_LOG, MERGE, SNAPSHOT };
+UploadAction nextUpload(const UploadPolicy&, const UploadState&);
+
+struct MultipartCandidate {
+  FileKey key;
+  std::string id;
+  uint64_t initiatedUnixMs;
+};
+struct MultipartCandidates {
+  std::vector<MultipartCandidate> uploads;
+  std::string nextKeyMarker, nextUploadIdMarker;
+};
+
+class UploadSource {
+public:
+  virtual ~UploadSource() = default;
+  virtual uint64_t monotonicMs() const = 0;
+  // Confirm the opening cut and all commits preceding the proposed small
+  // log. No database file write or prune until the cut is answered (§6.5).
+  // An answered earlier cut suffices only for this process with unbroken
+  // ownership across partner changes. Restart and release both require a new cut.
+  virtual bool cutAnswered(const Database&, Term) const = 0;
+  virtual bool prefixInBucket(const Database&, Term, uint64_t through) const = 0;
+  virtual kj::Promise<void> ensureHint(AlarmHint) = 0;
+  virtual void commits(const FileKey&, const std::function<void(const Commit&)>&) = 0;
+  // Budget pressure evicts local logs before databases. Fetch misses from
+  // the bucket. Cache eviction cannot invalidate the unmerged file list.
+  virtual std::optional<std::string> localLog(const FileKey&) = 0;
+  virtual void cacheLog(const FileKey&, std::string bytes) = 0;
+  virtual void evictLog(const FileKey&) = 0;
+  virtual uint64_t chainChecksum(const Database&, uint64_t position) = 0;
+  // Page count and commit position are fixed by a single read transaction.
+  virtual void snapshot(const Database&, const std::function<void(const ltx::Header&, const ltx::Pages&)>&) = 0;
+  // Judge the owner's epoch on its lease clock. Stop mutations on learning
+  // of namespace deletion. A missing term fails latest just like replacement.
+  virtual bool leaseValid(Term) const = 0;
+  virtual kj::Promise<bool> latest(Term) = 0;
+  // Deliver exact coverage only on the store's answer under a live epoch.
+  // A late completion cannot confirm commits for a replaced owner.
+  virtual void published(const FileKey&) = 0;
+  // Require positive evidence of expiry and inactivity for this exact id.
+  virtual bool abandoned(const MultipartCandidate&) const = 0;
+};
+
+// One operation per call. The ObjectStore adapter must not replay mutations
+// internally. Check the lease immediately before each one, including retries.
+// Fakes can race a conditional create, lose completion, deliver it late, or
+// change an ETag between ranges. Check expiry policy for abandoned uploads.
+class UploadStore {
+public:
+  virtual ~UploadStore() = default;
+  virtual kj::Promise<ObjectListingPage> list(Database, std::string continuation) = 0;
+  virtual kj::Promise<std::optional<ListedObject>> probe(FileKey) = 0;  // HEAD for initial size and ETag
+  // For positive retention only, if no usable listing evidence was carried.
+  // Use listPage(key, 1) and require exact key equality. Keep that page's
+  // store time and the listed modification time. Do not use HEAD for age.
+  // A prefix collision or missing clock cannot authorize deletion. Fail I/O
+  // errors and share a lookup among files covered by the same replacement.
+  virtual kj::Promise<std::optional<ListedObject>> replacement(FileKey) = 0;
+  virtual kj::Promise<std::string> range(FileKey, uint64_t offset, uint64_t size, std::string etag) = 0;
+  virtual kj::Promise<CreateResult> createSmallLog(FileKey, std::string bytes) = 0;
+  virtual kj::Promise<std::string> begin(FileKey) = 0;
+  virtual kj::Promise<std::string> part(FileKey, std::string id, uint32_t number, std::string bytes) = 0;
+  virtual kj::Promise<void> complete(FileKey, std::string id, std::vector<std::string> etags) = 0;
+  virtual kj::Promise<bool> abort(FileKey, std::string id) = 0;  // false only for NoSuchUpload
+  virtual kj::Promise<MultipartCandidates> multipart(Database, std::string keyMarker,
+      std::string uploadIdMarker) = 0;
+  virtual kj::Promise<void> remove(FileKey) = 0;
+
+  // Facets only. Both operations require FacetKey{database, true} with a
+  // nonzero number. The body carries just the format number. Presence
+  // alone decides. Create only if absent. Probe that exact immutable mark
+  // after a conflict or lost reply. Only a definite absence returns false.
+  virtual kj::Promise<CreateResult> markFacetDeleted(FacetKey) = 0;
+  virtual kj::Promise<bool> facetDeleted(FacetKey) = 0;
+  // One full listed key under this nonzero database's exact slash-terminated
+  // databasePrefix. Reject any other path. Preserve the key verbatim, even
+  // when it cannot be parsed as a FileKey. Never remove registry entries.
+  virtual kj::Promise<void> removeFacetObject(Database, std::string listedKey) = 0;
+};
+
+// The ObjectStore outlives the adapter and its operations. Supply the same
+// state::formatOnlyBody as the alarm adapter for immutable deletion marks.
+std::unique_ptr<UploadStore> makeUploadStore(ObjectStore&, std::string formatBody);
+
+// One instance per database and owner term. A 409 or unknown write outcome
+// requires a probe by name. If completion is uncertain and the key is absent,
+// await abort (success or NoSuchUpload), then probe again. Only absence
+// after that answer permits another attempt under the same name for the
+// same logical commits. A still later completion is harmless. Every range
+// uses the original ETag. Restart the whole read on If-Match failure.
+// Verify both merge endpoints and the snapshot checksum against the
+// chain before making the object visible.
+// Compute the latter independently with Checksums from the same transaction
+// as the snapshot pages. A trailer echoing the supplied checksum proves nothing.
+class Uploader {
+public:
+  Uploader(Database, Term, UploadPolicy, UploadStore&, UploadSource&, const ltx::Codec&,
+      const ReadRules&, const ltx::Checksums&);
+  ~Uploader();
+  // Reuse the opener's uncovered logs and plan. Serialize merge and snapshot.
+  // Include late partner files by listing again after snapshot publication.
+  void firstOpen(std::span<const ListedObject>, const ReadPlan&);
+  // Use the monotonic clock, the last write and the maintained log window.
+  // A second merge combines accumulated merged logs within log/1/.
+  kj::Promise<void> tick(uint64_t databaseBytes, uint64_t committedThrough,
+      uint64_t lastWriteMonotonicMs);
+  // Publish small logs in commit order, awaiting each create or proof of
+  // earlier coverage. Before each log await ensureHint for every alarm it
+  // sets (database zero only), with that commit's term, number and due time.
+  // A failed hint blocks publication of that log and its successors.
+  kj::Promise<void> upload(FileKey, std::vector<File> inputs);
+  // List candidates by page. Before each abort check that the upload is
+  // abandoned and the lease still holds. Probe after NoSuchUpload.
+  kj::Promise<void> expire();
+  // Retention elapsed, replacement present, latest term freshly confirmed,
+  // then delete. Never remove a higher-term or unrecognized file.
+  // For positive retention compare the covering file's modification time
+  // with the store time on its listing page. Parse each known key into
+  // ListedFile. Keep the replacement's own timestamps across pages in
+  // CoverageState, even when its page is gone. Defer without both. Off-chain
+  // cuts alone bypass retention once our cut is present (§§5, 6.5, 10).
+  // Recheck lease before each deletion. Await before reusing carry.
+  kj::Promise<void> prune(std::vector<ListedObject> page, CoverageState& carry);
+
+  // The owner requests deletion of this instance's assigned facet. Reject
+  // database zero before I/O. Confirm the .deleted mark before any cleanup.
+  // Missing or uncertain evidence stops the sweep. Unlike ordinary pruning,
+  // the mark covers the entire directory, including unknown and late names.
+  // List without a delimiter, one page at a time. Confirm the latest term
+  // after the mark and before deletion. Check the lease immediately before
+  // every mutation, including the mark and retries. Preserve the mark and
+  // registration so a repeat can sweep late arrivals under the same number.
+  kj::Promise<void> deleteFacet();
+
+private:
+  struct State;
+  std::unique_ptr<State> state;
+};
+
+}  // namespace coworkerd::data

@@ -1,0 +1,172 @@
+#include "keys.h"
+#include "object-store.h"
+
+#include <stdexcept>
+
+namespace {
+using namespace coworkerd::state;
+using coworkerd::ObjectStore;
+
+void check(bool ok, const std::string& context) {
+  if (!ok) throw std::runtime_error(context);
+}
+
+void roundTrip(const Key& value, const std::string& expected) {
+  check(key(value) == expected, "wrong key for " + expected);
+  check(ObjectStore::stateKey(expected, false) && ObjectStore::safeKey(expected), "store rejected " + expected);
+  check(parseKey(expected) == value, "wrong parse for " + expected);
+  check(!parseKey(expected + "/"), "accepted extra slash");
+}
+
+void prefix(const std::string& actual, const std::string& expected) {
+  check(actual == expected, "wrong prefix for " + expected);
+  check(ObjectStore::stateKey(actual, true), "store rejected prefix " + actual);
+}
+
+void invalid(const Key& value) {
+  try {
+    key(value);
+  } catch (const std::invalid_argument&) {
+    return;
+  }
+  throw std::runtime_error("built an invalid key");
+}
+}  // namespace
+
+int main() {
+  const std::string digest(64, 'a'), id(16, 'b');
+  roundTrip(Marker::BUCKET, "cluster/bucket");
+  roundTrip(Marker::LEGACY_CLUSTER, "cluster/format/1");
+  roundTrip(Marker::LEGACY_ROOT, "cluster/format/do-root-1");
+  const std::string writer = "0123456789abcdef";
+  roundTrip(FeatureKey{"test-feature-2"}, "cluster/features/test-feature-2");
+  roundTrip(FeatureKey{"a"}, "cluster/features/a");
+  roundTrip(FeatureKey{std::string(63, 'a')}, "cluster/features/" + std::string(63, 'a'));
+  roundTrip(ChangeKey{writer, 10}, "cluster/changes/0123456789abcdef/00000000000000000010");
+  roundTrip(ChangeKey{id, UINT64_MAX}, "cluster/changes/bbbbbbbbbbbbbbbb/18446744073709551615");
+  roundTrip(CleanupKey{13, "aaaaaaaaaaaa"}, "cluster/cleanup/00000000000000000013-aaaaaaaaaaaa");
+  roundTrip(RetiredNodeKey{"node.2"}, "cluster/retired-nodes/node.2");
+  const std::string node = "node.2", epoch = "00000000000000000003";
+  roundTrip(MemberKey{node, 3, MemberKey::REGISTRATION}, "members/node.2/epochs/" + epoch);
+  roundTrip(MemberKey{node, 3, MemberKey::HEARTBEAT}, "members/node.2/" + epoch);
+  roundTrip(MemberKey{node, 3, MemberKey::DRAINING}, "members/node.2/" + epoch + ".draining");
+  roundTrip(MemberKey{node, 3, MemberKey::SUSPECTS}, "members/node.2/" + epoch + ".suspects");
+  roundTrip(MemberKey{node, 3, MemberKey::SUMMARY}, "members/node.2/" + epoch + ".summary");
+  roundTrip(MemberKey{"control-plane-a", 3, MemberKey::HEARTBEAT}, "members/control-plane-a/" + epoch);
+  roundTrip(ControlPlaneKey{"a_1"}, "members/control-plane-a_1");
+  roundTrip(ProbeKey{node, ProbeKey::MEMBER, "abcd01234567-0"}, "members/node.2/probe/abcd01234567-0");
+  roundTrip(ProbeKey{node, ProbeKey::MEMBER, "check-910-7"}, "members/node.2/probe/check-910-7");
+  roundTrip(ProbeKey{node, ProbeKey::NODE, "check-910-7"}, "nodes/node.2/check-910-7");
+  roundTrip(DurableUsageKey{node}, "nodes/node.2/durable-usage");
+  roundTrip(HourlyUsageKey{node, "2024-02-29T23"}, "nodes/node.2/usage/2024-02-29T23");
+  check(!parseKey("nodes/node.2/wal/" + epoch + "/00000000000000000009"), "obsolete segment");
+  check(!parseKey("nodes/node.2/usage"), "hourly usage is separate");
+  roundTrip(TenantIdKey{"app-2", false}, "tenant-ids/app-2");
+  roundTrip(TenantIdKey{"app-2", true}, "tenant-ids/app-2.deleted");
+  roundTrip(HostnameKey{"app.example", 9}, "hostnames/app.example/00000000000000000009");
+  roundTrip(HostnameKey{"app.example", std::nullopt}, "hostnames/app.example/current");
+  roundTrip(ManifestKey{"default", 1}, "tenants/default/manifest/00000000000000000001");
+  roundTrip(ManifestKey{"default", std::nullopt}, "tenants/default/current");
+  roundTrip(CodeKey{"app", CodeKey::DEFINITION, digest}, "tenants/app/definitions/" + digest);
+  roundTrip(CodeKey{"app", CodeKey::PACKAGE, digest}, "tenants/app/packages/" + digest);
+  roundTrip(CodeKey{"app", CodeKey::MODULE, digest}, "tenants/app/modules/" + digest);
+  roundTrip(CredentialKey{"app", id, false}, "credentials/app/" + id);
+  roundTrip(CredentialKey{"app", id, true}, "credentials/app/" + id + ".revoked");
+  roundTrip(NamespaceKey{digest, false}, "namespaces/" + digest);
+  roundTrip(NamespaceKey{digest, true}, "namespaces/" + digest + ".deleted");
+
+  prefix(clusterPrefix(), "cluster/");
+  prefix(featuresPrefix(), "cluster/features/");
+  prefix(changesPrefix(), "cluster/changes/");
+  prefix(writerPrefix(writer), "cluster/changes/0123456789abcdef/");
+  prefix(cleanupPrefix(), "cluster/cleanup/");
+  prefix(retiredNodesPrefix(), "cluster/retired-nodes/");
+  prefix(membersPrefix(), "members/");
+  prefix(memberPrefix(node), "members/node.2/");
+  prefix(memberEpochsPrefix(node), "members/node.2/epochs/");
+  prefix(memberProbePrefix(node), "members/node.2/probe/");
+  prefix(controlPlanePrefix(), "members/control-plane-");
+  prefix(nodesPrefix(), "nodes/");
+  prefix(nodePrefix(node), "nodes/node.2/");
+  prefix(usagePrefix(node), "nodes/node.2/usage/");
+  prefix(tenantIdsPrefix(), "tenant-ids/");
+  prefix(hostnamePrefix("app.example"), "hostnames/app.example/");
+  prefix(tenantsPrefix(), "tenants/");
+  prefix(tenantPrefix("app"), "tenants/app/");
+  prefix(manifestsPrefix("app"), "tenants/app/manifest/");
+  prefix(codePrefix("app", CodeKey::DEFINITION), "tenants/app/definitions/");
+  prefix(codePrefix("app", CodeKey::PACKAGE), "tenants/app/packages/");
+  prefix(codePrefix("app", CodeKey::MODULE), "tenants/app/modules/");
+  prefix(credentialsPrefix("app"), "credentials/app/");
+  prefix(namespacesPrefix(), "namespaces/");
+  prefix(dataPrefix(digest), "do/" + digest + "/");
+  check(ObjectStore::stateKey(dataPrefix(digest) + "shards/1/owner", false) &&
+      ObjectStore::safeKey(dataPrefix(digest) + "shards/1/owner"), "store rejected data key");
+  for (auto bad : {"tenant-ids/", "hostnames/a/../b", "credentials//name", "namespaces/.", "tenants-ids/x"})
+    check(!ObjectStore::stateKey(bad, false) && !ObjectStore::safeKey(bad), bad);
+  check(parseDataPrefix(dataPrefix(digest)) == digest, "namespace listing");
+  check(!parseDataPrefix("do/../") && !parseDataPrefix("do/" + digest), "bad namespace prefix");
+  check(key(ChangeKey{writer, 9}) < key(ChangeKey{writer, 10}), "sequence order");
+  check(key(ManifestKey{"app", 99}) < key(ManifestKey{"app", 100}), "revision order");
+  check(parseTenantPrefix(tenantPrefix("a-1")) == "a-1", "tenant prefix");
+  check(parseWriterPrefix(writerPrefix(writer)) == writer, "writer prefix");
+  check(!parseWriterPrefix("cluster/changes/a/b/") && !parseTenantPrefix("tenants/a"), "bad prefix");
+  check(validTenantId("0") && validTenantId(std::string(63, 'a')), "length boundaries");
+  check(!validTenantId(std::string(64, 'a')), "long id");
+  for (auto bad : {"", "App", "-a", "a-", "a.b", "../a", "a/b", "a_b"}) {
+    check(!validTenantId(bad), "invalid tenant id");
+    invalid(TenantIdKey{bad, true});
+    check(!parseKey("tenants/" + std::string(bad) + "/current"), "malformed tenant");
+  }
+  for (auto bad : {"cluster/bucket/1", "cluster/features/..", "cluster/retired-nodes/.",
+           "cluster/changes/0123456789abcdef/18446744073709551616", "cluster/changes//00000000000000000001",
+           "cluster/changes/0123456789abcdef/00000000000000000000", "cluster/cleanup/00000000000000000013-AAAAAAAAAAAA",
+           "tenant-ids/app.deleted.deleted", "hostnames/a.example/1", "hostnames/A.example/current",
+           "hostnames/../00000000000000000001", "tenants/app/manifest/current", "tenants/app/manifest/1",
+           "tenants/app/manifest/0000000000000000000a", "tenants/app/modules/1", "credentials/app/1.revoked",
+           "namespaces/.deleted", "cluster/tenants/current", "cluster/credentials/current"})
+    check(!parseKey(bad), bad);
+  const std::string label(63, 'a'), longNode(255, 'N');
+  const std::string host = label + "." + label + "." + label + "." + std::string(61, 'a');
+  roundTrip(HostnameKey{host, 1}, "hostnames/" + host + "/00000000000000000001");
+  roundTrip(HostnameKey{"a.b", 1}, "hostnames/a.b/00000000000000000001");
+  roundTrip(RetiredNodeKey{longNode}, "cluster/retired-nodes/" + longNode);
+  roundTrip(DurableUsageKey{"1"}, "nodes/1/durable-usage");
+  for (auto bad : {host + "x", label + "a.net", std::string("a"), std::string("a.-b"), std::string("x..y")}) {
+    invalid(HostnameKey{bad, 1});
+    check(!parseKey("hostnames/" + bad + "/current"), "invalid hostname");
+  }
+  for (auto bad : {longNode + "x", std::string(""), std::string("n?")}) {
+    invalid(DurableUsageKey{bad});
+    check(!parseKey("members/" + bad + "/" + epoch), "invalid member");
+    check(!parseKey("cluster/retired-nodes/" + bad), "invalid retirement");
+  }
+  for (auto bad : {"cluster/features/App", "cluster/features/a.b", "cluster/features/a_b",
+           "cluster/changes/0123456789abcdeF/00000000000000000001", "cluster/changes/app/00000000000000000001",
+           "cluster/cleanup/00000000000000000013-aaaaaaaaaaaz", "members/a/epochs/00000000000000000000",
+           "members/a/00000000000000000003.unknown", "members/a/epochs/00000000000000000003.summary",
+           "members/control-plane-..", "members/a/probe/unknown", "nodes/a/check-1-x",
+           "nodes/a/usage/2025-02-29T23", "nodes/a/usage/2024-03-01T24", "nodes/a/wal/1/2"})
+    check(!parseKey(bad), bad);
+  const auto badDigest = digest.substr(1) + "G";
+  check(!parseKey("namespaces/" + badDigest), "namespace character");
+  check(!parseKey("tenants/app/modules/" + badDigest), "hash character");
+  check(!parseKey("credentials/app/" + id.substr(1) + "G"), "key id character");
+  check(!parseKey("cluster/features/" + std::string(64, 'a')), "feature too long");
+  check(!parseKey("tenants/app/bundles/" + digest), "old bundle");
+  check(!parseKey("credentials/app/" + id + ".revoked.revoked"), "double revocation suffix");
+  check(!parseKey("namespaces/" + digest + ".unknown"), "unknown namespace suffix");
+  invalid(ChangeKey{writer, 0});
+  invalid(ChangeKey{"writer_a", 1});
+  invalid(FeatureKey{"test.feature"});
+  invalid(MemberKey{node, 0, MemberKey::REGISTRATION});
+  invalid(HourlyUsageKey{node, "2024-02-30T00"});
+  invalid(ProbeKey{node, ProbeKey::NODE, "unknown"});
+  invalid(ManifestKey{"app", 0});
+  invalid(HostnameKey{"app.example", 0});
+  invalid(HostnameKey{"*", 1});
+  invalid(RetiredNodeKey{".."});
+  invalid(CodeKey{"app", CodeKey::MODULE, std::string(64, 'A')});
+  invalid(CredentialKey{"app", "id/part", false});
+  invalid(NamespaceKey{"", false});
+}

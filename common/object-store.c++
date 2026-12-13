@@ -106,10 +106,14 @@ kj::Promise<T> within(kj::Timer& timer, kj::Maybe<kj::TimePoint> deadline, uint3
         return wrapped;
       });
 }
-// A key of the cluster's state; a listing's prefix may end with '/' or in the middle of a segment.
-bool stateKey(const std::string& key, bool prefix) {
-  if (!key.starts_with("members/") && !key.starts_with("check/") && !key.starts_with("cluster/") && !key.starts_with("tenants/") &&
-      !key.starts_with("nodes/") && !key.starts_with("do/") && !key.starts_with("alarm-wake/by-owner/"))
+}  // namespace
+
+// A listing prefix may end with '/' or in the middle of a segment.
+bool ObjectStore::stateKey(const std::string& key, bool prefix) {
+  if (!key.starts_with("members/") && !key.starts_with("check/") && !key.starts_with("cluster/") &&
+      !key.starts_with("tenants/") && !key.starts_with("tenant-ids/") && !key.starts_with("hostnames/") &&
+      !key.starts_with("credentials/") && !key.starts_with("namespaces/") && !key.starts_with("nodes/") &&
+      !key.starts_with("do/") && !key.starts_with("alarm-wake/by-owner/"))
     return false;
   const std::string_view rest(key);
   size_t start = 0;
@@ -126,10 +130,11 @@ bool stateKey(const std::string& key, bool prefix) {
     start = end + 1;
   }
 }
-bool safeKey(const std::string& key) {
+bool ObjectStore::safeKey(const std::string& key) {
   return key.empty() || contentKey(key) || stateKey(key, false);
 }
 
+namespace {
 // The text of the first <name>...</name> in `xml`, its entities replaced; "" when there is none.
 std::string unescapeXml(std::string_view text) {
   std::string result;

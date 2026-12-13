@@ -142,6 +142,16 @@ struct ObjectListingPage {
   uint64_t dateUnixMs = 0;
 };
 
+struct MultipartUpload {
+  std::string key, uploadId;
+  uint64_t initiatedUnixMs;
+};
+struct MultipartPage {
+  std::vector<MultipartUpload> uploads;
+  std::string nextKey, nextUploadId;
+  uint64_t dateUnixMs;
+};
+
 // A create-if-absent write: created, or the key existed already (the store kept the bytes it had).
 struct CreateResult {
   bool created = false;
@@ -166,12 +176,16 @@ ObjectCreateFailure describeObjectCreateFailure(const kj::Exception& error);
 // Credentials are never included in diagnostics. This client deliberately uses
 // only path addressing and signed, single-chunk payloads, without an AWS SDK.
 // Keys: content by hash under bundles/, definitions/, modules/ and packages/ (lower-case hexadecimal paths), and
-// the cluster's state under members/, cluster/, tenants/, nodes/, do/ and alarm-wake/by-owner/
+// the cluster's state under members/, cluster/, tenants/, tenant-ids/, hostnames/, credentials/,
+// namespaces/, nodes/, do/ and alarm-wake/by-owner/
 // (and check/, `coworkerd check`'s probes): '/'-separated segments of letters,
 // digits, '.', '_' and '-', none of them "." or "..". Only the S3 backend keeps state: create, list and remove
 // refuse the directory backend.
 class ObjectStore {
 public:
+  // These validate transport paths only. The format decides which names exist.
+  static bool stateKey(const std::string& key, bool prefix);
+  static bool safeKey(const std::string& key);
   ObjectStore(ObjectStoreConfig config, kj::Network& network, kj::Timer& timer);
   // Its kept connections and their sweeps hold `this`; one instance serves the thread that made it. Every promise it
   // returns (a request's coroutine frame) must be done or destroyed before the ObjectStore is: the frame uses its
@@ -181,6 +195,23 @@ public:
   kj::Promise<bool> exists(std::string key);
   // S3 object length from one HEAD; nullopt for 404. No body or listing is read.
   kj::Promise<std::optional<uint64_t>> headSize(std::string key);
+  // HEAD returns the quoted ETag for getRange(). Every range checks the
+  // requested interval, response length and validator, including on retry.
+  kj::Promise<std::optional<ListedObject>> headObject(std::string key);
+  kj::Promise<ObjectResponse> getRange(std::string key, uint64_t offset, uint64_t size, std::string etag);
+
+  // Single-attempt state writes. The caller must renew its lease check
+  // before each mutation. createOnce preserves 409 (in flight) and 412
+  // (present). After an ambiguous completion probe the key before aborting.
+  kj::Promise<CreateResult> createOnce(std::string key, std::string bytes);
+  kj::Promise<std::string> beginMultipart(std::string key);
+  kj::Promise<std::string> uploadPart(std::string key, std::string uploadId, uint32_t number, std::string bytes);
+  kj::Promise<void> completeMultipart(std::string key, std::string uploadId, std::vector<std::string> etags);
+  // false for NoSuchUpload (a competing completion may have won).
+  kj::Promise<bool> abortMultipart(std::string key, std::string uploadId);
+  kj::Promise<MultipartPage> listMultipartPage(std::string prefix,
+      std::string keyMarker = {}, std::string uploadIdMarker = {});
+
   // An overwrite, on the lane's connections. Only a PUT whose code-object key is the SHA-256 of its bytes can be
   // resent after a 503.
   kj::Promise<ObjectResponse> put(std::string key, std::string bytes, ObjectStoreLane lane = ObjectStoreLane::SHARED);
@@ -206,6 +237,9 @@ public:
   // DELETE. A key that does not exist is removed as well (S3 answers 204 either way).
   // A DELETE is sent once because the key may be recreated after an ambiguous response.
   kj::Promise<ObjectResponse> remove(std::string key);
+  // A directory sweep may encounter future file names outside the normal
+  // key alphabet. Delete exactly one listed name below a validated prefix.
+  kj::Promise<void> removeListed(std::string prefix, std::string listedKey);
   // Also used by the independent authentication probe (bucket creation and
   // unsigned requests). Normal callers use the operations above.
   kj::Promise<ObjectResponse> request(kj::HttpMethod method, std::string key,
@@ -230,6 +264,9 @@ private:
     std::string payloadSha256;
     ObjectStoreLane lane = ObjectStoreLane::SHARED;
     std::string ifNoneMatchTag;
+    std::string ifMatchTag;
+    uint64_t rangeStart = 0, rangeEnd = 0;
+    std::string encodedSuffix;  // only for removeListed
   };
   // A kept-alive connection: only its stream. Each request makes an HTTP client on it and destroys it after the whole
   // answer, so that no client reads the connection while it is idle (bytes the store sends unasked stay in the socket,
@@ -255,6 +292,7 @@ private:
   kj::HttpHeaderId hashHeader;
   kj::HttpHeaderId authorizationHeader;
   kj::HttpHeaderId ifNoneMatchHeader;
+  kj::HttpHeaderId ifMatchHeader;
   kj::HttpHeaderId etagHeader;
   kj::HttpHeaderId lastModifiedHeader;
   // After `table`: the kept clients read their answers' headers with it.

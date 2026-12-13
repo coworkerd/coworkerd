@@ -1,0 +1,108 @@
+#pragma once
+
+#include "keys.h"
+
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string_view>
+#include <variant>
+#include <vector>
+
+// docs/durable-data-format.md §§3, 5. Pure decisions on one database.
+// Tests permute listings and supply verification results by file, including
+// corrupt files, missing positions, overlapping ranges and late old terms.
+namespace coworkerd::data {
+
+struct Excluded {
+  File file;
+  File boundary;  // cut at start or snapshot after end, strictly higher term
+};
+struct ReadPlan {
+  std::optional<File> snapshot;
+  std::vector<File> logs;
+  // In descending term order, beginning with the highest. Follow
+  // previousCut until the zero pair or a missing (pruned) predecessor.
+  std::vector<File> cutChain, outsideChain;
+  std::vector<Excluded> excluded;
+  uint64_t through;  // 0 for an empty database
+};
+struct ReadFailure {
+  enum Reason { GAP, DUPLICATE_CUT, INVALID_FILE, PRE_CHECKSUM, POST_CHECKSUM };
+  Reason reason;
+  uint64_t through;
+  File file;
+};
+struct Verification {
+  bool valid;
+  uint64_t preChecksum, postChecksum, actualAfterApply;
+};
+
+// Feed one complete scan in pages. Borrow names for add() only. Skip
+// unknown names. Accept pages in directory order, including log names
+// before snapshots. Resolve from the selected snapshot onward including
+// overlapping logs. Only the linked cuts draw lines.
+// Two distinct cuts of one term fail even outside the chain. Apply §3's
+// higher-term lines before choosing the largest eligible snapshot and the
+// preferred covering log. Keep only planning state, never raw listing pages.
+// Ordinary traffic reaches N names when a database has that many logs not
+// covered by a snapshot. The snapshot policy in §4.2 bounds this window.
+//
+// On GAP start a fresh planner and list from the beginning. Report a gap
+// only if the fresh scan also shows one (§3 rule 6). A reader without a
+// term requires identical names on two complete non-overlapping scans.
+// It uses a covered file only during retention, even if still listed (§10).
+class ReadPlanner {
+public:
+  virtual ~ReadPlanner() = default;
+  virtual void add(std::span<const std::string_view> relativeNames) = 0;
+  virtual std::variant<ReadPlan, ReadFailure> finish() = 0;
+};
+std::unique_ptr<ReadPlanner> newPlanner();
+// Check the file itself, then pre only on exact joins, then post on every
+// apply (including a log applied from its middle).
+std::optional<ReadFailure> verify(const ReadPlan&, const std::function<Verification(const File&)>&);
+
+// Structural eligibility only. The caller still checks retention, lease and
+// latest term after publishing the replacement and before removing the file.
+// Keep both timestamps from the page that actually listed the replacement.
+// Never substitute the obsolete file's page time or the node wall clock.
+struct ListedFile {
+  File file;
+  uint64_t lastModifiedUnixMs, pageDateUnixMs;
+};
+struct Covered {
+  File obsolete;
+  ListedFile replacement;
+  // Off-chain cuts may go as soon as our own cut is present. All other
+  // cuts require a covering snapshot and the normal retention checks.
+  bool outsideChain = false;
+};
+// Work on one page per call. Seed the scan with the selected snapshot
+// and advance a covering merged range in start order alongside small logs.
+// Keep no past pages. Emit at most one replacement per input name and
+// leave a file alone when coverage is uncertain.
+struct CoverageState {
+  std::optional<ListedFile> snapshot, merged;
+  // Seed from the verified plan after our cut is present. An incomplete
+  // scan can never establish that a cut is outside the chain.
+  std::vector<File> cutChain;
+  std::optional<ListedFile> ownCut;
+};
+std::vector<Covered> coveredFiles(std::span<const ListedFile> page, Term owner, CoverageState&);
+
+// Supply a directory model to opening and compaction tests independently of
+// the file codec. No I/O or LTX implementation is required by this interface.
+class ReadRules {
+public:
+  virtual ~ReadRules() = default;
+  virtual std::unique_ptr<ReadPlanner> newPlanner() const = 0;
+  virtual std::optional<ReadFailure> verify(const ReadPlan&,
+      const std::function<Verification(const File&)>&) const = 0;
+  virtual std::vector<Covered> coveredFiles(std::span<const ListedFile> page, Term,
+      CoverageState&) const = 0;
+};
+
+}  // namespace coworkerd::data

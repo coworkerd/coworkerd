@@ -1,0 +1,120 @@
+#pragma once
+
+#include "keys.h"
+#include "object-store.h"
+#include "code-package.h"
+#include "tenant-manifest.h"
+
+#include <array>
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <variant>
+#include <vector>
+
+// docs/bucket-format.md §§4–6, 8–11. A revision is the unit of publication.
+// Readers may ignore optional fields. Rewriters must understand every active
+// feature. Unknown formats and unknown fields in hashed objects fail closed.
+namespace coworkerd::state {
+
+struct SealedSecret {
+  std::string keyFingerprint;
+  ManifestSecret value;
+};
+struct SecretIdentity {
+  std::string tenantId, worker, name;
+};
+// Tests supply a key ring with multiple fingerprints and swap any one part
+// of the identity. Selection and authenticated opening must both succeed.
+SealedSecret seal(const SecretsKey&, const SecretIdentity&, std::string_view plaintext, uint64_t nowUnixMs);
+std::optional<std::string> open(std::span<const SecretsKey>, const SecretIdentity&, const SealedSecret&);
+
+struct Worker {
+  std::optional<ManifestPointer> active;
+  std::map<std::string, ManifestVersion> versions;
+  std::vector<ManifestRoute> routes;
+  std::map<std::string, SealedSecret> secrets;
+  std::map<std::string, ManifestNamespace> namespaces;
+};
+// docs/bucket-format.md §§6.1, 9–10 and docs/durable-data-format.md §10.
+// A bookmark identifies a database in the source namespace. Keep both the
+// original time or bookmark and the actual file end chosen for that request.
+struct RestorePosition {
+  std::string objectId;
+  uint32_t database;
+  uint64_t through, checksum;
+};
+struct RestoreIntent {
+  std::string sourceNamespaceId;
+  std::variant<int64_t, RestorePosition> requested;  // Unix milliseconds or bookmark
+  RestorePosition resolved;
+};
+struct DatabaseEntry: ManifestNamespace {
+  std::optional<RestoreIntent> restore;  // required exactly while restoring
+  bool operator==(const DatabaseEntry&) const;  // compare the restore intent too
+};
+struct ManifestQuotas: TenantQuotas {
+  uint64_t secretBytes = 2 * 1024 * 1024;  // independent of the secrets count
+  bool operator==(const ManifestQuotas&) const;
+};
+using ComputationId = std::array<uint8_t, 16>;
+struct Manifest {
+  std::string tenantId, status;
+  std::optional<std::string> note;
+  uint64_t revision, generation, createdAtUnixMs, updatedAtUnixMs;
+  std::string writer;  // same 16 lowercase hex digits as ChangeKey::writer (§7.1)
+  ComputationId computation;  // fresh per computation, stable across retries of its bytes
+  ManifestQuotas quotas;
+  WorkerLimits defaultLimits;
+  std::optional<TenantOutbound> outbound;
+  bool privateNetwork;
+  std::string deletion;
+  std::map<std::string, std::string> hostnames;  // hostname -> random claim number
+  std::map<std::string, Worker> workers;
+  // A restoring entry reserves its registered random namespace before
+  // the first copy. Nodes serve it only after a later revision activates it.
+  std::map<std::string, DatabaseEntry> databases;
+};
+// Keep the largest recognized revision across all listing pages for this
+// tenant. Gaps below retained history are normal. Ignore current and any
+// unrelated names. An empty page alone cannot establish absence (§§5, 6.1).
+std::optional<uint64_t> latestManifestRevision(std::string_view tenantId, std::span<const ListedObject> page);
+
+struct ManifestLimits {
+  uint64_t encodedBytes, versions, routes;  // default encoded limit 8 MiB
+};
+// Enforce quotas.secrets and quotas.secretBytes independently (§10).
+enum class ManifestError { TOO_LARGE, SECRETS, SECRET_BYTES, VERSIONS, ROUTES, IDENTITY, MISSING_CONTENT };
+std::optional<ManifestError> validate(const Manifest&, ManifestLimits,
+    const std::function<bool(const CodeKey&)>& existsBelowTenant);
+std::string encodeManifest(const Manifest&, ManifestLimits);
+Manifest decodeManifest(std::string_view bytes, std::string_view tenantId, uint64_t revision);
+
+// A definition includes tenant id and Worker name in the hashed bytes.
+// Single-file code uses a one-module package. Static files share the module
+// directory. Fakes can substitute missing, corrupt and foreign-tenant bytes.
+struct CodeObject {
+  CodeKey key;
+  std::string bytes;
+};
+CodeObject definition(std::string tenantId, std::string worker, const VersionDefinition&);
+CodeObject package(std::string tenantId, const PackageContents&);
+CodeObject module(std::string tenantId, std::string bytes);
+bool verifyContent(const CodeObject&);
+
+// The caller walks these direct references from definitions through packages
+// to modules and static assets. Reject invalid identities, foreign keys and
+// hash mismatches. A leaf still requires verification and returns no children.
+// Tests substitute a small graph and corrupt individual objects.
+class ContentGraph {
+public:
+  virtual ~ContentGraph() = default;
+  virtual std::vector<CodeKey> references(const Manifest&) const = 0;
+  virtual std::vector<CodeKey> references(const CodeObject&) const = 0;
+};
+
+}  // namespace coworkerd::state
