@@ -264,7 +264,7 @@ void histories(kj::WaitScope& wait) {
   auto& s = f.store;
   s.put("unrelated");
   s.put("app", 8);
-  s.put("app", 9).hostnames["site.test"] = "new";
+  s.put("app", 9).hostnames["site.test"] = {"new", 3};
   s.put("app", 1).writer = "0000000000000003";
   s.put("app", 2).writer = "0000000000000002";  // recreated below the retained pair
   s.tenants.at("app").at(9).workers["worker"].routes.push_back({"site.test", "/"});
@@ -378,7 +378,7 @@ void routing(kj::WaitScope& wait) {
   s.route("app", "*", "/app");
   s.route("app", "*", "/app/specific");
   s.route("app", "site.test", "/custom");
-  s.tenants.at("app").at(1).hostnames["site.test"] = "new";
+  s.tenants.at("app").at(1).hostnames["site.test"] = {"new", 2};
   s.tenants.at("app").at(1).outbound = TenantOutbound{"provider/policy", "dispatch"};
   s.errors.insert("read:provider");
   s.route("ab", "*", "/ab");
@@ -433,14 +433,14 @@ void claimBeforeNotification(kj::WaitScope& wait) {
     auto& s = f.store;
     s.route("app", "site.test", "/");
     s.route("default", "*", "/");
-    if (stage != BEFORE_MANIFEST) s.put("app").hostnames["site.test"] = "new";
+    if (stage != BEFORE_MANIFEST) s.put("app").hostnames["site.test"] = {"new", 1};
     if (stage == AFTER_CLAIM) s.claim("app", "site.test");
     f.start();
     auto gate = s.delay(stage == BEFORE_MANIFEST ? "read:app" :
         stage == BEFORE_CLAIM ? "claim:site.test" : "code:app");
     auto first = f.catalog.byId("app");
     check(!first.poll(wait), "expected older lookup to be suspended");
-    if (stage == BEFORE_MANIFEST) s.put("app", 2).hostnames["site.test"] = "new";
+    if (stage == BEFORE_MANIFEST) s.put("app", 2).hostnames["site.test"] = {"new", 1};
     if (stage != AFTER_CLAIM) s.claim("app", "site.test");
     auto routed = f.catalog.route("site.test", "/");
     check(!routed.poll(wait), "route did not join the tenant load");
@@ -458,14 +458,58 @@ void claimBeforeNotification(kj::WaitScope& wait) {
   }
 }
 
+void claimSlots(kj::WaitScope& wait) {
+  Fixture f(wait);
+  auto& s = f.store;
+  s.route("default", "*", "/fallback");
+  s.route("app", "site.test", "/");
+  s.put("app").hostnames["site.test"] = {"pending", 1};
+  s.claim("app", "site.test", "winner");
+  f.start();
+  // A zero slot is malformed, so neither read may cache a miss.
+  auto& claim = s.claims.at("site.test").at(1);
+  claim.sequence = 0;
+  claim.tenantId = "absent";
+  error(f.route("site.test", "/fallback"), LookupError::STORAGE_UNAVAILABLE);
+  check(!s.calls["read:absent"], "followed an invalid claim");
+  claim.tenantId = "app";
+  error(f.get("app"), LookupError::STORAGE_UNAVAILABLE);
+  claim.sequence = 1;
+  auto& pair = s.tenants.at("app").at(1).hostnames.at("site.test");
+  pair.sequence = 0;
+  error(f.route("site.test", "/fallback"), LookupError::STORAGE_UNAVAILABLE);
+  error(f.get("app"), LookupError::STORAGE_UNAVAILABLE);
+  pair.sequence = 1;
+  // A competing attempt by this same tenant won the intended slot.
+  expect(f.route("site.test", "/fallback"), "default");
+  check(expect(f.get("app"), "app")->verified.empty(), "sequence substituted for the random number");
+
+  s.put("app", 2).hostnames["site.test"] = {"fresh", 2};
+  s.put("app", 3).note = "unrelated update";
+  f.refresh(changed("app", 3));
+  expect(f.route("site.test", "/fallback"), "default");
+  s.claim("app", "site.test", "fresh");
+  f.refresh(claimed("site.test"));
+  auto current = expect(f.route("site.test", "/"), "app", 3);
+  check(current->verified.size() == 1 && current->verified.front().number == "fresh" &&
+      current->verified.front().sequence == 2, "did not verify the replacement pair");
+
+  // Even a stale pair with a copied number must not borrow another slot.
+  s.put("app", 4).hostnames["site.test"] = {"fresh", 1};
+  f.refresh(changed("app", 4, 3));
+  expect(f.route("site.test", "/fallback"), "default");
+  check(expect(f.get("app"), "app", 4)->verified.empty() && current->verified.size() == 1,
+      "old slot retained authority or invalidated a held request");
+}
+
 void hostChanges(kj::WaitScope& wait) {
   Fixture f(wait);
   auto& s = f.store;
   s.route("app", "*", "/app");
   s.route("app", "site.test", "/");
   s.route("second", "site.test", "/");
-  s.put("app").hostnames = {{"site.test", "old"}, {"base.test", "impossible"}};
-  s.put("second").hostnames["site.test"] = "new";
+  s.put("app").hostnames = {{"site.test", {"old", 1}}, {"base.test", {"impossible", 1}}};
+  s.put("second").hostnames["site.test"] = {"new", 2};
   s.claim("app", "site.test", "old");
   s.claim("app", "base.test", "impossible");
   f.start();
@@ -904,7 +948,7 @@ void lateChanges(kj::WaitScope& wait) {
   auto& s = f.store;
   s.route("app", "*", "/app");
   s.route("holder", "site.test", "/");
-  s.put("holder").hostnames["site.test"] = "new";
+  s.put("holder").hostnames["site.test"] = {"new", 1};
   f.start();
   auto gate = s.delay("code:app");
   auto request = f.catalog.route("site.test", "/app");
@@ -1031,7 +1075,7 @@ void claimSchedules(kj::WaitScope& wait) {
       Fixture f(wait);
       auto& s = f.store;
       s.route("app", "site.test", "/");
-      s.tenants.at("app").at(1).hostnames["site.test"] = "new";
+      s.tenants.at("app").at(1).hostnames["site.test"] = {"new", 1};
       f.start();
       if (warm) expect(f.get("app"), "app");
       kj::Own<kj::PromiseFulfiller<void>> late;
@@ -1096,7 +1140,7 @@ void coldBounds(kj::WaitScope& wait) {
   auto& s = f.store;
   f.start();
   s.route("one", "site.test", "/");
-  s.put("one").hostnames["site.test"] = "new";
+  s.put("one").hostnames["site.test"] = {"new", 1};
   s.claim("one", "site.test");
   expect(f.route("site.test", "/"), "one");
   auto before = s.total;
@@ -1201,7 +1245,7 @@ void delayedProofs(kj::WaitScope& wait) {
   auto& s = f.store;
   s.route("a", "site.test", "/");
   s.route("default", "*", "/");
-  s.put("a").hostnames["site.test"] = "old";
+  s.put("a").hostnames["site.test"] = {"old", 1};
   f.start();
   auto late = s.delay("read:a");
   auto a = f.catalog.byId("a");
@@ -1219,7 +1263,7 @@ void delayedProofs(kj::WaitScope& wait) {
     auto& t = g.store;
     for (auto id : {"a", "b"}) {
       t.route(id, "site.test", "/");
-      t.put(id).hostnames["site.test"] = "same";
+      t.put(id).hostnames["site.test"] = {"same", id == std::string_view("a") ? 1u : 2u};
     }
     t.claim("a", "site.test", "same");
     g.start();
@@ -1243,7 +1287,7 @@ void publicationDuringMiss(kj::WaitScope& wait) {
     auto& s = f.store;
     s.route("a", "*", "/a");
     s.route("b", "site.test", "/");
-    s.put("b").hostnames["site.test"] = "new";
+    s.put("b").hostnames["site.test"] = {"new", 1};
     f.start();
     auto late = s.delay(duringFallback ? "code:a" : "claim:site.test");
     auto request = f.catalog.route("site.test", "/a");
@@ -1263,7 +1307,7 @@ void releaseBeforeContent(kj::WaitScope& wait) {
     auto& s = f.store;
     s.route("a", "site.test", "/");
     s.route("b", "*", "/b");
-    s.put("a").hostnames["site.test"] = "new";
+    s.put("a").hostnames["site.test"] = {"new", 1};
     s.claim("a", "site.test");
     f.start();
     Tenant held;
@@ -1347,7 +1391,7 @@ void brokenResident(kj::WaitScope& wait) {
   Errors errors;
   s.route("a", "site.test", "/");
   auto& m = s.put("a");
-  m.hostnames["site.test"] = "new";
+  m.hostnames["site.test"] = {"new", 1};
   s.claim("a", "site.test");
   auto hash = sha256Hex("definition");
   auto& worker = m.workers["worker"];
@@ -1416,7 +1460,7 @@ void pendingFormerClaimant(kj::WaitScope& wait) {
   auto& s = f.store;
   s.route("a", "site.test", "/");
   s.route("b", "*", "/b");
-  s.put("a").hostnames["site.test"] = "first";
+  s.put("a").hostnames["site.test"] = {"first", 1};
   s.claim("a", "site.test", "first");
   f.start();
   auto stalled = s.delay("code:a");
@@ -1431,6 +1475,28 @@ void pendingFormerClaimant(kj::WaitScope& wait) {
   expect(f.route("site.test", "/b"), "b");
 }
 
+void joinClaimSlot(kj::WaitScope& wait) {
+  Fixture f(wait);
+  auto& s = f.store;
+  s.route("app", "site.test", "/");
+  s.put("app").hostnames["site.test"] = {"same", 1};
+  s.claim("app", "site.test", "same");
+  f.start();
+  auto stalled = s.delay("code:app");
+  auto first = f.catalog.byId("app");
+  check(!first.poll(wait), "old slot did not suspend");
+  // A copied number cannot make a proof from a different slot reusable.
+  s.put("app", 2).hostnames["site.test"] = {"same", 2};
+  s.claim("app", "site.test", "same");
+  auto request = f.catalog.route("site.test", "/");
+  check(!request.poll(wait), "new slot did not join pending content");
+  stalled->fulfill();
+  auto prior = expect(first.wait(wait), "app");
+  auto current = expect(request.wait(wait), "app", 2);
+  check(prior->verified.at(0).sequence == 1 && current->verified.at(0).sequence == 2 &&
+      expect(f.route("site.test", "/"), "app", 2) == current, "reused an old slot");
+}
+
 }  // namespace
 
 int main() {
@@ -1439,6 +1505,7 @@ int main() {
   histories(wait);
   readRaces(wait);
   routing(wait);
+  claimSlots(wait);
   hostChanges(wait);
   claimBeforeNotification(wait);
   misses(wait);
@@ -1452,6 +1519,8 @@ int main() {
   lateChanges(wait);
   schedules(wait);
   claimSchedules(wait);
+  joinClaimSlot(wait);
+
   pendingFormerClaimant(wait);
 
   invalidatedResources(wait);

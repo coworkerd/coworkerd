@@ -364,7 +364,8 @@ struct TenantCatalog::State {
 
   bool ownsHostname(const Claim& claim, const Manifest& manifest) const {
     auto pair = manifest.hostnames.find(claim.hostname);
-    return claim.tenantId == manifest.tenantId && pair != manifest.hostnames.end() && pair->second == claim.number;
+    return claim.tenantId == manifest.tenantId && pair != manifest.hostnames.end() &&
+        pair->second.number == claim.number && pair->second.sequence == claim.sequence;
   }
 
   // A successful manifest read can revoke existing authority even if
@@ -488,7 +489,8 @@ struct TenantCatalog::State {
       withdrawReleased(*manifest);
       next->verified.clear();
       bool confirm = false;
-      for (auto& [host, number] : manifest->hostnames) {
+      for (auto& [host, pair] : manifest->hostnames) {
+        if (!pair.sequence) co_return LookupError::STORAGE_UNAVAILABLE;
         if (host == defaultHost) continue;
         bool supplied = load.claim && load.claim->hostname == host;
         load.checking[host] = 0;
@@ -548,6 +550,9 @@ struct TenantCatalog::State {
     withdrawReleased(*manifest);
     // A former claimant's code and namespace registrations are unrelated
     // to the path tenant and must not obstruct a proven unowned fallback.
+    auto pair = manifest->hostnames.find(host);
+    if (pair != manifest->hostnames.end() && !pair->second.sequence)
+      co_return LookupError::STORAGE_UNAVAILABLE;
     if (!ownsHostname(*claim, *manifest)) {
       if (auto it = pending.find(id); it != pending.end()) it->second->invalidate(manifest->revision);
       co_return LookupError::NOT_FOUND;
