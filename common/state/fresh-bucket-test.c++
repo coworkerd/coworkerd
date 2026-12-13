@@ -13,7 +13,13 @@ void expect(bool ok, const char* reason) {
   if (!ok) throw std::runtime_error(reason);
 }
 
+#ifdef COWORKERD_TEST_REAL_MARKER
+const auto first = newBucket(integration::FORMAT).clusterId, other = newBucket(integration::FORMAT).clusterId;
+Feature feature(std::string name, Feature::Kind kind) { return {name, kind, integration::FORMAT}; }
+#else
 const std::string first(32, 'a'), other(32, 'b');
+Feature feature(std::string name, Feature::Kind kind) { return {name, kind}; }
+#endif
 const MemberFeatures tool{"tool", first, {}};
 const MemberFeatures node{"node", first, {}};
 const MemberFeatures rival{"tool", other, {}};
@@ -22,14 +28,14 @@ using Objects = std::map<std::string, std::string>;
 struct Client {
   Objects& objects;
   std::vector<std::string> writes;
-  bool pauseCreate = false, dropReply = false, failRead = false;
+  bool pauseCreate = false, dropReply = false, failRead = false, loseAnswer = false;
   kj::Own<kj::PromiseFulfiller<void>> pending;
 
   kj::Promise<bool> hasAny(std::string prefix) {
     expect(prefix == "cluster/", "setup must list the entire cluster prefix");
     return std::ranges::any_of(objects, [&](const auto& item) { return item.first.starts_with(prefix); });
   }
-  kj::Promise<CreateResult> create(std::string name, std::string bytes) {
+  kj::Promise<CreateResult> createOnce(std::string name, std::string bytes) {
     if (pauseCreate) {
       auto gate = kj::newPromiseAndFulfiller<void>();
       pending = kj::mv(gate.fulfiller);
@@ -38,6 +44,7 @@ struct Client {
     writes.push_back(name);
     bool created = objects.emplace(name, bytes).second;
     if (created && dropReply) co_await kj::NEVER_DONE;
+    if (created && loseAnswer) failStorage("lost conditional create answer");
     co_return CreateResult{created};
   }
   kj::Promise<ObjectResponse> get(std::string name) {
@@ -72,6 +79,24 @@ void fails(kj::Promise<T> request, kj::WaitScope& wait) {
   }
   throw std::runtime_error("invalid or unavailable state was accepted");
 }
+
+#ifdef COWORKERD_TEST_REAL_MARKER
+void lostAnswer(kj::WaitScope& wait) {
+  Objects objects;
+  auto proposal = newBucket(integration::FORMAT);
+  MemberFeatures writer{"tool", proposal.clusterId, {}, MemberFeatures::TOOL};
+  Client client{objects};
+  client.loseAnswer = true;
+  SetupStore store(client);
+  expect(!integration::setup(store, writer).wait(wait), "could not reconcile the lost create answer");
+  expect(client.writes.size() == 1 && objects.size() == 1 &&
+      decodeBucket(objects.at("cluster/bucket")) == proposal, "retried or changed the proposal");
+  Client restarted{objects};
+  SetupStore reader(restarted);
+  expect(!integration::check(reader, Access::REWRITE, writer).wait(wait), "could not check the original proposal");
+  expect(restarted.writes.empty(), "recovery sent a second create");
+}
+#endif
 
 void fresh(kj::WaitScope& wait) {
   Objects objects;
@@ -124,7 +149,7 @@ void refuse(kj::WaitScope& wait) {
   store.rememberClusterId(other);
   expect(integration::setup(store, tool).wait(wait) == BucketError::WRONG_CLUSTER, "ignored a pinned id");
   expect(client.writes.empty(), "unbound setup wrote a marker");
-  fails(store.registerOnce({"later", Feature::MAY_IGNORE}), wait);
+  fails(store.registerOnce(feature("later", Feature::MAY_IGNORE)), wait);
 }
 
 void lateChanges(kj::WaitScope& wait) {
@@ -136,7 +161,7 @@ void lateChanges(kj::WaitScope& wait) {
     auto start = integration::setup(store, tool);
     expect(!start.poll(wait) && client.pending.get(), "did not pause between list and create");
     bool optional = std::string_view(name).starts_with("cluster/features/");
-    objects[name] = optional ? encodeFeature({"optional", Feature::MAY_IGNORE}) : "legacy";
+    objects[name] = optional ? encodeFeature(feature("optional", Feature::MAY_IGNORE)) : "legacy";
     client.pending->fulfill();
     expect(start.wait(wait).has_value(), "setup skipped the final writer check");
     expect(integration::check(store, Access::REWRITE, tool).wait(wait).has_value(), "retry ignored a late change");
@@ -148,8 +173,8 @@ void lateChanges(kj::WaitScope& wait) {
   Client client{objects};
   SetupStore store(client);
   expect(!integration::setup(store, tool).wait(wait), "failed to prepare feature check");
-  objects["cluster/features/optional"] = encodeFeature({"optional", Feature::MAY_IGNORE});
-  objects["cluster/features/required"] = encodeFeature({"required", Feature::MUST_UNDERSTAND});
+  objects["cluster/features/optional"] = encodeFeature(feature("optional", Feature::MAY_IGNORE));
+  objects["cluster/features/required"] = encodeFeature(feature("required", Feature::MUST_UNDERSTAND));
   expect(integration::check(store, Access::READ, node).wait(wait) == BucketError::UNKNOWN_FEATURE,
       "required feature on the next page was missed");
   MemberFeatures capable{"node", first, {"required", "optional"}};
@@ -215,6 +240,9 @@ void races(kj::WaitScope& wait) {
 int main() {
   kj::EventLoop loop;
   kj::WaitScope wait(loop);
+#ifdef COWORKERD_TEST_REAL_MARKER
+  lostAnswer(wait);
+#endif
   fresh(wait);
   refuse(wait);
   lateChanges(wait);

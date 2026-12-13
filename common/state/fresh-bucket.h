@@ -13,8 +13,8 @@ namespace coworkerd::state::integration {
 // this value in setup and both readers together. Never upgrade one in place.
 inline constexpr uint64_t FORMAT = 0x70000001;
 
-// Draw newBucket(FORMAT) once per empty bucket. Keep the id outside the store in
-// MemberFeatures::clusterId to setup, every member and every later check.
+// Draw newBucket(FORMAT) once per empty bucket. Keep the id outside the
+// store and pass it in MemberFeatures::clusterId to setup and every check.
 // After a lost setup reply, use check with REWRITE and that same id. Never
 // retry by adopting the id found in a bucket or by setting it up again.
 kj::Promise<std::optional<BucketError>> setup(MarkerStore&, MemberFeatures);
@@ -32,7 +32,8 @@ public:
     co_return !(co_await objects.hasAny(clusterPrefix()));
   }
   kj::Promise<bool> createOnce(Bucket bucket) override {
-    auto result = co_await objects.create(key(Marker::BUCKET), encodeBucket(bucket));
+    // The marker reader resolves a lost answer. Do not replay the PUT.
+    auto result = co_await objects.createOnce(key(Marker::BUCKET), encodeBucket(bucket));
     co_return result.created;
   }
   kj::Promise<std::optional<Bucket>> read() override {

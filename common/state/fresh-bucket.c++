@@ -24,7 +24,4 @@ kj::Promise<std::optional<BucketError>> setup(MarkerStore& store, MemberFeatures
   co_return co_await check(store, Access::REWRITE, std::move(local));
 }
 
-// Compile the same adapter for the tool as for the test store.
-template class SetupStore<ObjectStore>;
-
 }  // namespace coworkerd::state::integration
