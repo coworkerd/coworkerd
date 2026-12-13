@@ -142,14 +142,14 @@ struct TenantCatalog::State {
     return it != owners.end() && sameClaim(it->second, claim);
   }
 
-  Tenant view(Resident& item) {
+  Tenant view(Resident& item, bool requested = true) {
     auto invalid = [&](const Claim& proof) { return !current(proof); };
     if (std::ranges::any_of(item.tenant->verified, invalid)) {
       auto next = std::make_shared<LoadedTenant>(*item.tenant);
       std::erase_if(next->verified, invalid);
       item.tenant = std::move(next);
     }
-    touch(item);
+    if (requested) touch(item);
     return item.tenant;
   }
 
@@ -203,7 +203,7 @@ struct TenantCatalog::State {
     return true;
   }
 
-  Lookup publish(const std::string& id, Tenant tenant) {
+  Lookup publish(const std::string& id, Tenant tenant, bool requested) {
     auto it = residents.find(id);
     if (it == residents.end()) {
       if (residents.size() >= limits.maxTenants && !evictOne()) return LookupError::CACHE_FULL;
@@ -233,7 +233,7 @@ struct TenantCatalog::State {
     it->second.unavailable = false;
     it->second.tenant = std::move(tenant);
     it->second.checked = source.monotonicMs();
-    return view(it->second);
+    return view(it->second, requested);
   }
 
   // Register each read before asking the source. A refresh can then fence
@@ -357,7 +357,7 @@ struct TenantCatalog::State {
       misses.remember(name, source.monotonicMs(), limits);
     } else if (name.kind == Name::ID && std::holds_alternative<Tenant>(result)) {
       misses.erase(name);
-      result = publish(name.value, std::get<Tenant>(result));
+      result = publish(name.value, std::get<Tenant>(result), !load.refreshOnly);
     }
     co_return result;
   }
@@ -374,9 +374,10 @@ struct TenantCatalog::State {
     if (it == residents.end() || manifest.revision < it->second.tenant->manifest.revision) return;
     // A periodic read can learn of a removed or deleting binding even
     // before the namespace deletion entry reaches this node (§9).
-    auto active = activeNamespaces(manifest);
+    std::set<std::string_view> active;
+    for (auto& binding : activeNamespaces(manifest)) active.insert(binding.entry.id);
     for (auto& old : activeNamespaces(it->second.tenant->manifest)) {
-      if (std::ranges::none_of(active, [&](const Binding& b) { return b.entry.id == old.entry.id; })) {
+      if (!active.contains(old.entry.id)) {
         withdraw(it->second);
         return;
       }

@@ -553,6 +553,10 @@ void capacity(kj::WaitScope& wait) {
   auto first = expect(access.byId("a").wait(wait), "a");
   auto held = expect(f.get("b"), "b");
   expect(f.get("a"), "a");
+  // A background recheck is not a request. It must not make the last
+  // (alphabetically) rechecked tenant the most recently used one.
+  f.store.now = 200;
+  f.catalog.recheckDue().wait(wait);
   auto c = expect(f.get("c"), "c");
   check(f.catalog.loadedIds() == std::vector<std::string>{"a", "c", "default"}, "LRU did not evict b");
   check(held->manifest.tenantId == "b", "request lost evicted snapshot");
