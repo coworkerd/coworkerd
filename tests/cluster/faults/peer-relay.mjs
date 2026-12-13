@@ -1,6 +1,7 @@
 // Only the disposable project's advertised peer ports pass through this service.
 // A peer can already have a channel open when the case closes the link.
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { lookup } from 'node:dns/promises';
 import { createServer as httpServer } from 'node:http';
 import { createConnection, createServer } from 'node:net';
@@ -13,6 +14,8 @@ export function peerPort(node) {
 }
 
 export class PeerRelay {
+  #instance = randomUUID();
+  #pair;
   #channels = new Set();
   #attempt = 0;
   #blocked = new Map();
@@ -32,6 +35,11 @@ export class PeerRelay {
     return () => this.#channels.delete(channel);
   }
 
+  status() {
+    return { ...this.#pair, instance: this.#instance, attempt: this.#attempt,
+      state: this.#blocked.size ? 'isolated' : 'connected' };
+  }
+
   // A previous lookup or recovery command can finish after a newer change,
   // including the final restore. Never roll the fixture back for it.
   change(left, right, state, attempt, addresses) {
@@ -48,26 +56,29 @@ export class PeerRelay {
       this.#blocked.clear();
       this.#dropped = {};
     }
+    this.#pair = { left, right };
     this.#attempt = attempt;
     for (const channel of this.#channels) this.#reject(channel);
-    return { left, right, state, attempt, atMs: performance.now(), previousDrops };
+    return { ...this.status(), atMs: performance.now(), previousDrops };
   }
+}
+
+export function forwardPeer(relay, client, node, connect = createConnection) {
+  const remove = relay.accept(client.remoteAddress, node, () => client.destroy());
+  if (!remove) return;
+  const peer = connect(8934, node + '-peer');
+  client.on('error', () => client.destroy());
+  peer.on('error', () => peer.destroy());
+  client.on('close', () => { remove(); peer.destroy(); });
+  peer.on('close', () => client.destroy());
+  client.pipe(peer).pipe(client);
 }
 
 const control = 'http://127.0.0.1:18000';
 function serve() {
   const relay = new PeerRelay();
   for (const node of nodes) {
-    createServer(client => {
-      const remove = relay.accept(client.remoteAddress, node, () => client.destroy());
-      if (!remove) return;
-      const peer = createConnection(8934, node + '-peer');
-      client.on('error', () => client.destroy());
-      peer.on('error', () => peer.destroy());
-      client.on('close', () => { remove(); peer.destroy(); });
-      peer.on('close', () => client.destroy());
-      client.pipe(peer).pipe(client);
-    }).listen(peerPort(node), '0.0.0.0');
+    createServer(client => forwardPeer(relay, client, node)).listen(peerPort(node), '0.0.0.0');
   }
   // Compose exec inside this service is the only controller. Restoring needs
   // neither a working DNS lookup nor a running member.
@@ -75,6 +86,7 @@ function serve() {
     try {
       const [, left, right, state, number] = request.url.split('/');
       assert.ok(request.method === 'POST' && nodes.includes(left) && nodes.includes(right));
+      if (state === 'status') return response.end(JSON.stringify(relay.status()));
       const addresses = state === 'isolated' ? await Promise.all([left, right].map(async node =>
         (await lookup(node + '-peer', { family: 4 })).address)) : [];
       response.end(JSON.stringify(relay.change(left, right, state, Number(number), addresses)));

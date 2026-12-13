@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import { createConnection, createServer } from 'node:net';
 import test from 'node:test';
 import { peerLink, peerLinkOptions } from './peer-link.mjs';
-import { PeerRelay } from './peer-relay.mjs';
+import { forwardPeer, PeerRelay } from './peer-relay.mjs';
 
 const nodes = ['node-1', 'node-2', 'node-3', 'node-4'];
 const [left, right, third, fourth] = nodes;
@@ -30,7 +32,7 @@ test('close established channels and reject new ones only between the chosen mem
 });
 
 function fixture() {
-  const relay = new PeerRelay();
+  let relay = new PeerRelay();
   const observations = [];
   const counts = new Map(nodes.map(node => [node, 0]));
   const controller = new AbortController();
@@ -49,8 +51,9 @@ function fixture() {
       counts.set(nodeId, tick);
       const membership = {
         backend: 'objectStore', epoch: '1', instance: nodeId, leaseStatus: 'active', selfExpired: false,
+        listIntervalMs: 200, heartbeatIntervalMs: 200, memberChanges: 4,
         lists: 2 * tick, listFailures: 0, listConnected: true,
-        heartbeatsWritten: tick, heartbeatFailures: 0, heartbeatConnected: true,
+        heartbeatsWritten: 3 * tick, heartbeatFailures: 0, heartbeatConnected: true,
         members: nodes.map(peer => ({
           nodeId: peer, epoch: '1', state: 'active', address: peerLinkOptions().configureNode(peer).advertisedAddress,
           heartbeatUnixMs: tick * 1000,
@@ -62,11 +65,13 @@ function fixture() {
       assert.deepEqual(args.slice(0, 5), ['exec', '-T', 'peer-link', 'node', '/peer-relay.mjs']);
       if (controller.signal.aborted) assert.equal(options.cleanup, true);
       const [a, b, state, attempt] = args.slice(5);
+      if (state === 'status') return JSON.stringify(relay.status());
       return JSON.stringify(relay.change(a, b, state, Number(attempt), addresses));
     },
   };
   return {
-    cluster, relay, observations,
+    cluster, relay, observations, barriers,
+    restart() { relay = new PeerRelay(); },
     async run(fn) {
       try {
         return await fn(await peerLink(cluster, barriers, left, right));
@@ -121,6 +126,10 @@ for (const node of [left, right]) {
     ['lost reads', row => { row.membership.listConnected = false; }, /bucket read/],
     ['lost writes', row => { row.membership.heartbeatConnected = false; }, /bucket write/],
     ['transient outage', row => { row.membership.listFailures++; }, /failed read/],
+    ['transient write failure', row => { row.membership.heartbeatFailures++; }, /failed write/],
+    ['self-expiry', row => { row.membership.selfExpired = true; }, /true !== false/],
+    ['changed instance', row => { row.membership.instance += '-new'; }, /restarted/],
+    ['wrong peer address', row => { for (const m of row.membership.members) m.address = 'direct'; }, /bypassing/],
     ['expired membership', row => { row.membership.leaseStatus = 'expired'; }, /lease/],
     ['missing peer', row => { row.membership.members = []; }, /lost node/],
     ['new peer epoch', row => { for (const m of row.membership.members) m.epoch = 'new'; }, /different epoch/],
@@ -148,7 +157,7 @@ test('a lost change reply still restores both directions', async () => {
   const compose = f.cluster.compose;
   f.cluster.compose = async (args, options) => {
     const result = await compose(args, options);
-    if (!options.cleanup) throw new Error('lost reply');
+    if (args[7] === 'isolated') throw new Error('lost reply');
     return result;
   };
   await assert.rejects(f.run(link => link.isolate()), /lost reply/);
@@ -224,4 +233,237 @@ test('a new change invalidates evidence still arriving for the previous change',
     await assert.rejects(isolate, /superseded/);
     assert.ok(!f.observations.some(row => row.position.endsWith('/isolated/end')));
   });
+});
+
+test('sample identities are distinct and no sample starts while recovery is in flight', async () => {
+  const f = fixture();
+  await f.run(async link => {
+    await link.sample();
+    await link.isolate();
+    await link.sample();
+    await link.sample();
+    const compose = f.cluster.compose;
+    const pending = Promise.withResolvers();
+    const deliver = Promise.withResolvers();
+    f.cluster.compose = async (args, options) => {
+      if (args[7] === 'connected' && !options.cleanup) {
+        pending.resolve();
+        await deliver.promise;
+      }
+      return compose(args, options);
+    };
+    const recovery = link.recover();
+    await pending.promise;
+    await assert.rejects(link.sample(), /not acknowledged/);
+    deliver.resolve();
+    await recovery;
+  });
+  const attempts = f.observations.filter(row => row.node === left && row.operation === 'bucket-read' &&
+    row.position === right + '/sample/end').map(row => row.attempt);
+  assert.deepEqual(attempts, [1, 2, 3]);
+});
+
+for (const [field, inFlight] of [['heartbeatsWritten', 2], ['lists', 1]]) {
+  test('late pre-cut ' + field + ' completions cannot prove post-cut access', async () => {
+    const f = fixture();
+    await f.run(async link => {
+      const original = f.cluster.state;
+      const baseline = new Map();
+      let polls = 0;
+      f.cluster.state = async node => {
+        const row = await original(node);
+        if (f.relay.status().state === 'isolated') {
+          if (node === left) polls++;
+          if (!baseline.has(node)) baseline.set(node, row.membership[field]);
+          if (polls === 2) row.membership[field] = baseline.get(node) + inFlight;
+          if (polls === 3) throw new Error('no new operations');
+        }
+        return row;
+      };
+      await assert.rejects(link.isolate(), /no new operations/);
+      assert.ok(!f.observations.some(row => row.position.endsWith('/isolated/end')));
+    });
+  });
+}
+
+test('removing and adding the peer in the same epoch during a hold invalidates the evidence', async () => {
+  const f = fixture();
+  const state = f.cluster.state;
+  let changes = 0;
+  f.cluster.state = async id => {
+    const row = await state(id);
+    if (id === right) row.membership.memberChanges += changes;
+    return row;
+  };
+  f.barriers.reach = async () => { changes += 2; };
+  await assert.rejects(f.run(link => link.isolate()), /membership changed/);
+});
+
+test('matching new epochs on both sides cannot establish continuity', async () => {
+  const f = fixture();
+  await f.run(async link => {
+    const original = f.cluster.state;
+    f.cluster.state = async node => {
+      const row = await original(node);
+      row.membership.epoch = '2';
+      for (const m of row.membership.members) m.epoch = '2';
+      return row;
+    };
+    await assert.rejects(link.sample(), /changed epoch/);
+  });
+});
+
+test('a relay restart invalidates isolation evidence and the following recovery', async () => {
+  const f = fixture();
+  await f.run(async link => {
+    await link.isolate();
+    f.restart();
+    await assert.rejects(link.sample(), /relay restarted/);
+    await assert.rejects(link.recover(), /relay restarted/);
+  });
+});
+
+test('a change applied outside this sample invalidates the evidence even on the same relay', async () => {
+  const f = fixture();
+  await f.run(async link => {
+    await link.isolate();
+    f.relay.change(left, right, 'connected', 2);
+    await assert.rejects(link.sample(), /relay attempt changed/);
+  });
+});
+
+test('the API server can see both members before their first mutual listing', async () => {
+  const f = fixture();
+  const state = f.cluster.state;
+  let early = true;
+  f.cluster.state = async node => {
+    const row = await state(node);
+    if (early && node === left) {
+      row.membership.members = [];
+      early = false;
+    }
+    return row;
+  };
+  await f.run(async link => assert.equal(link.initial.length, 2));
+  assert.equal(early, false);
+});
+
+for (const delivered of [false, true]) {
+  test('retry cleanup after ' + (delivered ? 'a lost reply' : 'a lost command'), async () => {
+    const f = fixture();
+    const compose = f.cluster.compose;
+    let delayed;
+    let cleanups = 0;
+    f.cluster.compose = async (args, options) => {
+      if (options.cleanup && ++cleanups === 1) {
+        const result = delivered && await compose(args, options);
+        delayed = () => result || compose(args, options);
+        throw new Error('transient restore failure');
+      }
+      return compose(args, options);
+    };
+    await f.run(link => link.isolate());
+    assert.equal(cleanups, 2);
+    if (delivered) assert.equal(JSON.parse(delayed()).attempt, 2);
+    else await assert.rejects(delayed(), /stale/);
+    assert.equal(f.relay.status().attempt, 3);
+    assert.ok(f.relay.accept('first', right, () => {}));
+    assert.ok(f.relay.accept('second', left, () => {}));
+  });
+}
+
+test('a late sample at 31 seconds fails even if both members advanced', async t => {
+  let now = 0;
+  t.mock.method(performance, 'now', () => now);
+  const f = fixture();
+  await f.run(async link => {
+    const compose = f.cluster.compose;
+    f.cluster.compose = async (args, options) => {
+      if (args[7] === 'status') now += 31000;
+      return compose(args, options);
+    };
+    await assert.rejects(link.sample(), /timed out/);
+  });
+});
+
+test('allow a configured 40-second LIST interval to complete two new listings', async t => {
+  let now = 0;
+  t.mock.method(performance, 'now', () => now);
+  const f = fixture();
+  const state = f.cluster.state;
+  f.cluster.state = async id => {
+    const row = await state(id);
+    row.membership.listIntervalMs = 40000;
+    if (id === left) now += 40000;
+    return row;
+  };
+  await f.run(async link => assert.equal(link.initial.length, 2));
+});
+
+test('forward real sockets to both peer listeners while the other pair stays connected', async t => {
+  const relay = new PeerRelay();
+  const paths = [[left, right], [right, left], [third, fourth], [fourth, third]];
+  const channels = [];
+  for (const [from, to] of paths) {
+    const host = from === left || from === third ? '127.0.0.1' : '::1';
+    const echo = createServer(socket => socket.pipe(socket));
+    t.after(() => echo.close());
+    echo.listen(0, host);
+    await once(echo, 'listening');
+    const listener = createServer(client => forwardPeer(relay, client, to, (port, name) => {
+      assert.equal(port, 8934);
+      assert.equal(name, to + '-peer');
+      return createConnection(echo.address().port, host);
+    }));
+    t.after(() => listener.close());
+    listener.listen(0, host);
+    await once(listener, 'listening');
+    const socket = createConnection(listener.address().port, host);
+    t.after(() => socket.destroy());
+    await once(socket, 'connect');
+    const ping = async () => {
+      const reply = once(socket, 'data');
+      socket.write(from);
+      assert.equal((await reply)[0].toString(), from);
+    };
+    await ping();
+    channels.push({ socket, ping });
+  }
+  const cut = channels.slice(0, 2).map(({ socket }) => once(socket, 'close'));
+  relay.change(left, right, 'isolated', 1, ['127.0.0.1', '::1']);
+  await Promise.all(cut);
+  for (const { ping } of channels.slice(2)) await ping();
+});
+
+test('leaving during a held cut waits for the delayed restore', async () => {
+  const f = fixture();
+  const reached = Promise.withResolvers();
+  const restoring = Promise.withResolvers();
+  const deliver = Promise.withResolvers();
+  const compose = f.cluster.compose;
+  f.barriers.reach = async () => {
+    reached.resolve();
+    await once(f.barriers.signal, 'abort');
+  };
+  f.cluster.compose = async (args, options) => {
+    if (options.cleanup) {
+      restoring.resolve();
+      await deliver.promise;
+    }
+    return compose(args, options);
+  };
+  let interrupted;
+  let done = false;
+  const run = f.run(async link => {
+    interrupted = assert.rejects(link.isolate(), /superseded/);
+    await reached.promise;
+  }).finally(() => { done = true; });
+  await restoring.promise;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(done, false);
+  assert.equal(f.relay.status().state, 'isolated');
+  deliver.resolve();
+  await run;
+  await interrupted;
+  assert.equal(f.relay.status().state, 'connected');
 });

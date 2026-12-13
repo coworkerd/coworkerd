@@ -11,40 +11,46 @@ export function peerLinkOptions() {
   };
 }
 
-// Each member uses its own store client. Count successful LISTs and heartbeat
-// PUTs, not attempts or the control plane's view. A LIST can have completed
-// before the node publishes its table, so also wait for a newer heartbeat of
-// the other member in that table.
-async function probe(cluster, node, peer) {
+async function probe(cluster, node, peer, discovering) {
   const { nodeId, membership: m } = await cluster.state(node);
   assert.equal(nodeId, node, 'wrong probe source');
   assert.equal(m.backend, 'objectStore');
   assert.equal(m.leaseStatus, 'active', node + ' lease');
   assert.equal(m.selfExpired, false);
-  assert.ok(m.epoch && m.instance);
+  assert.ok(m.epoch && m.instance && Number.isSafeInteger(m.memberChanges));
   assert.equal(m.listConnected, true, node + ' bucket read');
   assert.equal(m.heartbeatConnected, true, node + ' bucket write');
   const other = m.members.find(member => member.nodeId === peer);
-  assert.equal(other?.state, 'active', node + ' lost ' + peer);
-  assert.equal(other.address, 'peer-link:' + peerPort(peer), 'peer is bypassing the fixture');
+  if (other || !discovering) {
+    assert.equal(other?.state, 'active', node + ' lost ' + peer);
+    assert.equal(other.address, 'peer-link:' + peerPort(peer), 'peer is bypassing the fixture');
+  }
   return {
     node, peer, epoch: m.epoch, instance: m.instance,
-    read: { lists: m.lists, failures: m.listFailures, connected: m.listConnected },
-    write: { puts: m.heartbeatsWritten, failures: m.heartbeatFailures, connected: m.heartbeatConnected },
-    refresh: { epoch: other.epoch, heartbeatUnixMs: other.heartbeatUnixMs },
+    listMs: m.listIntervalMs, heartbeatMs: m.heartbeatIntervalMs,
+    read: { lists: m.lists, failures: m.listFailures },
+    write: { puts: m.heartbeatsWritten, failures: m.heartbeatFailures },
+    refresh: other && { epoch: other.epoch, heartbeatUnixMs: other.heartbeatUnixMs, changes: m.memberChanges },
   };
 }
 
 function checkContinuity(current, previous) {
   assert.equal(current.epoch, previous.epoch, current.node + ' changed epoch');
   assert.equal(current.instance, previous.instance, current.node + ' restarted');
+  // The fixture has a fixed membership after discovery. logMemberChanges
+  // counts removal and re-addition even when both snapshots look identical.
+  assert.equal(current.refresh.changes, previous.refresh.changes, current.node + ' membership changed');
   for (const field of ['read', 'write']) {
     assert.equal(current[field].failures, previous[field].failures, current.node + ' failed ' + field);
   }
 }
 
 function advanced(current, previous) {
-  return current.read.lists > previous.read.lists && current.write.puts > previous.write.puts &&
+  // membership.c++ runs LISTs serially and has at most two heartbeat PUTs
+  // in flight. Even if all old replies arrive, at least one success of each
+  // kind must be for work issued after the first observation. Wait also for
+  // publication of a newer heartbeat from the other member in the table.
+  return current.read.lists - previous.read.lists >= 2 && current.write.puts - previous.write.puts >= 3 &&
     current.refresh.heartbeatUnixMs > previous.refresh.heartbeatUnixMs;
 }
 
@@ -54,15 +60,32 @@ function advanced(current, previous) {
 export async function peerLink(cluster, barriers, left, right) {
   assert.ok(left !== right && cluster.nodes.includes(left) && cluster.nodes.includes(right), 'invalid peer pair');
   let attempt = 0;
-  let last;
+  let samples = 0;
   let closed = false;
+  let last;
+  let acknowledged;
 
-  async function read(number) {
+  async function command(state, number, cleanup = false) {
+    return JSON.parse(await cluster.compose([
+      'exec', '-T', 'peer-link', 'node', '/peer-relay.mjs', left, right, state, String(number),
+    ], { cleanup }));
+  }
+
+  function verifyRelay(result, state, number) {
+    assert.equal(number, attempt, 'superseded peer transition');
+    assert.equal(result.instance, acknowledged.instance, 'peer relay restarted');
+    assert.equal(result.attempt, number, 'peer relay attempt changed');
+    assert.equal(result.state, state, 'peer relay state changed');
+    if (number) assert.deepEqual([result.left, result.right], [left, right]);
+  }
+
+  async function read(number, discovering = false) {
     barriers.signal.throwIfAborted();
-    const pair = await Promise.all([probe(cluster, left, right), probe(cluster, right, left)]);
+    const pair = await Promise.all([probe(cluster, left, right, discovering), probe(cluster, right, left, discovering)]);
     assert.equal(number, attempt, 'superseded peer transition');
     assert.notEqual(pair[0].instance, pair[1].instance, 'shared membership instance');
     for (const [i, row] of pair.entries()) {
+      if (!row.refresh) continue;
       assert.equal(row.refresh.epoch, pair[1 - i].epoch, row.node + ' sees a different epoch');
       if (last) checkContinuity(row, last[i]);
     }
@@ -71,56 +94,77 @@ export async function peerLink(cluster, barriers, left, right) {
 
   function record(pair, phase, number) {
     for (const row of pair) {
-      const position = row.peer + '/' + phase;
       for (const [operation, detail] of [
         ['bucket-read', row.read], ['bucket-write', row.write], ['membership-refresh', row.refresh],
       ]) {
-        barriers.observe(barriers.step(row.node, operation, position, number), { epoch: row.epoch, ...detail });
+        const step = barriers.step(row.node, operation, row.peer + '/' + phase, number);
+        barriers.observe(step, { localEpoch: row.epoch, ...detail });
       }
     }
   }
 
-  async function sample(phase, number) {
+  async function sample(phase, number, observation) {
     assert.ok(!closed, 'peer fixture closed');
-    const before = await read(number);
-    record(before, phase + '/begin', number || 1);
-    const deadline = performance.now() + 30000;
+    assert.equal(acknowledged.attempt, number, 'peer transition not acknowledged');
+    const started = performance.now();
+    let before = await read(number, !last);
+    // Budget for discovery and for enough full cycles to exclude old replies.
+    const waitMs = Math.max(30000, ...before.map(row => 4 * row.heartbeatMs + 3 * row.listMs));
+    const interval = Math.max(100, ...before.map(row => Math.max(row.listMs, row.heartbeatMs) / 2));
+    const inTime = () => assert.ok(performance.now() - started <= waitMs, 'peer evidence timed out');
+    while (before.some(row => !row.refresh)) {
+      inTime();
+      await delay(interval, undefined, { signal: barriers.signal });
+      before = await read(number, true);
+    }
+    record(before, phase + '/begin', observation);
     for (;;) {
       const after = await read(number);
-      const progress = after.map((row, i) => {
-        checkContinuity(row, before[i]);
-        return advanced(row, before[i]);
-      });
-      if (progress.every(Boolean)) {
-        record(after, phase + '/end', number || 1);
+      for (const [i, row] of after.entries()) checkContinuity(row, before[i]);
+      inTime();
+      if (after.every((row, i) => advanced(row, before[i]))) {
+        // An unchanged relay instance and monotonic command number rule out
+        // a restart, a flap and a replacement command during this sample.
+        verifyRelay(await command('status', number), acknowledged.state, number);
+        inTime();
+        record(after, phase + '/end', observation);
         last = after;
         return structuredClone(after);
       }
-      assert.ok(performance.now() < deadline, 'no fresh bucket and membership evidence from ' +
-        after.filter((_, i) => !progress[i]).map(row => row.node).join(', '));
-      await delay(100, undefined, { signal: barriers.signal });
+      await delay(interval, undefined, { signal: barriers.signal });
     }
   }
 
-  async function change(state, cleanup = false) {
+  async function change(state) {
     assert.ok(!closed, 'peer fixture closed');
-    closed = cleanup;
     const number = ++attempt;
-    if (!cleanup) record(await read(number), 'before-' + state, number);
-    const result = JSON.parse(await cluster.compose([
-      'exec', '-T', 'peer-link', 'node', '/peer-relay.mjs', left, right, state, String(number),
-    ], { cleanup }));
-    assert.equal(number, attempt, 'superseded peer transition');
-    assert.deepEqual([result.left, result.right, result.state, result.attempt], [left, right, state, number]);
+    record(await read(number), 'before-' + state, number);
+    const result = await command(state, number);
+    verifyRelay(result, state, number);
+    acknowledged = result;
     const step = barriers.step(left, 'peer-link', right + '/' + state, number);
-    if (cleanup) return barriers.observe(step, result);
     await barriers.reach(step, result);
     assert.equal(number, attempt, 'superseded peer transition');
-    return { ...result, evidence: await sample(state, number) };
+    return { ...result, evidence: await sample(state, number, number) };
   }
 
-  barriers.onCleanup(() => change('connected', true));
-  const initial = await sample('initial', attempt);
+  async function restore() {
+    const number = ++attempt;
+    const result = await command('connected', number, true);
+    assert.deepEqual([result.left, result.right, result.state, result.attempt], [left, right, 'connected', number]);
+    barriers.observe(barriers.step(left, 'peer-link', right + '/connected', number), result);
+  }
+
+  acknowledged = await command('status', 0);
+  assert.ok(acknowledged.instance);
+  verifyRelay(acknowledged, 'connected', 0);
+  barriers.onCleanup(async () => {
+    closed = true;
+    // A lost restore reply is indistinguishable from a command that never
+    // arrived. Retry once with a higher number to fence the late command.
+    try { await restore(); } catch { await restore(); }
+  });
+  const initial = await sample('initial', 0, 1);
   return { initial, isolate: () => change('isolated'), recover: () => change('connected'),
-    sample: () => sample('sample', attempt) };
+    sample: () => sample('sample', attempt, ++samples) };
 }
