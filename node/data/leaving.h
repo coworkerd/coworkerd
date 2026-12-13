@@ -6,7 +6,9 @@
 #include <kj/async.h>
 
 #include <cstdint>
+#include <map>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -54,5 +56,75 @@ kj::Promise<ReturnAction> recoverSoleHolder(LeavingIO&, TermRecord previous);
 // retirement. Temporary maintenance leaves the membership id reusable.
 kj::Promise<void> leave(LeavingIO&, StopPlan);
 bool restartProtected(uint64_t nowUnixMs, uint64_t backByUnixMs);
+
+// Default planned-restart protection window (5 minutes). Ordinary traffic
+// reaches this bound when requests continue during an upgrade that stalls for
+// five minutes.
+inline constexpr uint64_t DEFAULT_RESTART_WINDOW_MS = 5ull * 60 * 1000;
+
+// Identity- and retirement-checked overload of recoverSoleHolder. Refuses
+// immediately without uploading or releasing if the returning member is not
+// the sole holder of `previous` or has already been retired.
+kj::Promise<ReturnAction> recoverSoleHolder(LeavingIO&, TermRecord previous,
+    Member returningMember, bool retired);
+
+// Durable boundary for permanent node departure (§6.4, docs/bucket-format.md §12).
+// Closes partner append admission durably across restarts, settles admitted
+// appends, uploads all held partner and owned records, releases owned shards,
+// and only then writes the permanent retirement record. Admission stays closed
+// across restarts and lost retirement replies.
+class PermanentDepartureIO: public LeavingIO {
+public:
+  virtual kj::Promise<void> closePartnerAdmissionDurably() = 0;
+  virtual bool partnerAdmissionClosed() const = 0;
+  virtual kj::Promise<void> settleAdmittedAppends() = 0;
+};
+kj::Promise<void> leavePermanently(PermanentDepartureIO&, StopPlan);
+
+// Tracks per-peer connection state independently of individual commit timings
+// (§§6.3, 6.4).
+// - Ordinary traffic reaches the silence bound (`membershipLossMs`) when a
+//   failed peer link leaves a write waiting beyond that window and its upload
+//   is delayed.
+// - Ordinary traffic reaches the readmission stability bound (`membershipLossMs`)
+//   when a restarted partner stays connected through the next full observation
+//   window.
+class PartnerTracker {
+public:
+  void onReachability(const std::string& nodeId, bool reachable, uint64_t nowMonotonicMs);
+  void onStoppingNotice(const std::string& nodeId, rpc::Stopping::Reader notice,
+      uint64_t nowMonotonicMs);
+  // Recording a new commit or write activity must NOT reset connection timers.
+  void noteCommitPending(uint64_t nowMonotonicMs);
+
+  std::vector<Connection> snapshot(uint64_t nowMonotonicMs) const;
+  PartnerChange evaluate(const TermRecord& currentTerm,
+      std::span<const Member> bucketMembersInShardOrder,
+      bool writesPending, uint64_t nowMonotonicMs, uint64_t membershipLossMs,
+      std::optional<uint32_t> configuredPartners = std::nullopt) const;
+
+private:
+  struct PeerState {
+    bool reachable = true;
+    bool announcedStop = false;
+    uint64_t unchangedSinceMs = 0;
+  };
+  std::map<std::string, PeerState> peers;
+};
+
+// Keep ownership continuously across a partner change (§6.1): stop old
+// confirmations, upload everything held of `old`, create precisely `old+1`,
+// and open it immediately without writing a release marker. Stepping back on
+// replacement or VOID leaves the shard cleanly. Because the same process kept
+// the shard uninterrupted, no second cut marker is required for databases that
+// already have an answered cut in this process.
+struct PartnerSwitchResult {
+  enum Status { OPEN, SUPERSEDED };
+  Status status = SUPERSEDED;
+  bool wroteRelease = false;
+  bool requiresNewCut = false;
+};
+kj::Promise<PartnerSwitchResult> switchPartnersWithoutRelease(TermStore&, OwnerDrain&,
+    TermRecord oldTerm, TermRecord nextTerm);
 
 }  // namespace coworkerd::data
