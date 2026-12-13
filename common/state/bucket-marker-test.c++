@@ -232,6 +232,9 @@ struct Directory final: NodeDirectory {
 
 void directory(kj::WaitScope& wait) {
   Directory d;
+  check(!prepareRegistration(d, {"node", "", 1}).wait(wait) &&
+      !prepareRegistration(d, {"node", "first", 0}).wait(wait) &&
+      !prepareRegistration(d, {"bad/id", "first", 1}).wait(wait) && !d.bound, "incomplete registration admitted");
   const NodeRegistration one{"node", "first", 1}, two{"node", "second", 2}, three{"node", "third", 3};
   auto gate = kj::newPromiseAndFulfiller<void>();
   d.holdFlush = [&] { return kj::mv(gate.promise); };
@@ -243,8 +246,6 @@ void directory(kj::WaitScope& wait) {
   d.latest = one;
   check(!prepareRegistration(d, {"other", "second", 2}).wait(wait) && d.bound == one.nodeId,
       "reassigned bound directory");
-  check(!prepareRegistration(d, {"node", "", 2}).wait(wait) &&
-      !prepareRegistration(d, {"node", "first", 0}).wait(wait), "incomplete registration admitted");
   check(!prepareRegistration(d, {"node", "other", 1}).wait(wait), "changed active instance at same epoch");
   d.failed = true;
   fails([&] { prepareRegistration(d, two).wait(wait); }, "started without registration evidence");
