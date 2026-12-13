@@ -1041,6 +1041,117 @@ void claimSchedules(kj::WaitScope& wait) {
     check(tested == 8, "incomplete claim schedules");
   }
 }
+void coldBounds(kj::WaitScope& wait) {
+  for (auto available : {false, true}) {
+    Fixture f(wait);
+    if (available) f.store.errors.insert("read:default");
+    else f.store.tenants.erase("default");
+    rejects(f.catalog.start({}), wait);
+    check(f.catalog.loadedIds().empty(), "started without default");
+  }
+  Fixture f(wait, {2, 1, 10, 1, 10, 0});
+  auto& s = f.store;
+  f.start();
+  s.route("one", "site.test", "/");
+  s.put("one").hostnames["site.test"] = "new";
+  s.claim("one", "site.test");
+  expect(f.route("site.test", "/"), "one");
+  auto before = s.total;
+  error(f.get("new"), LookupError::MISS_LIMIT);
+  check(s.total == before, "one route spent more than its reservation");
+  s.now += 10;
+  s.route("two", "*", "/two");
+  expect(f.route("empty.test", "/two"), "two");
+  s.now += 10;
+  error(f.get("lost"), LookupError::NOT_FOUND);
+  s.now += 10;
+  error(f.route("empty.test", "/"), LookupError::NOT_FOUND);
+  check(s.calls["claim:empty.test"] == 2, "host miss survived expiry");
+  before = s.total;
+  f.catalog.recheckDue().wait(wait);
+  check(s.total > before, "zero recheck interval did not recheck");
+  Fixture none(wait, {2, 0, 0, 0, 1, 1});
+  none.start();
+  before = none.store.total;
+  error(none.get("a"), LookupError::MISS_LIMIT);
+  error(none.route("h.test", "/a"), LookupError::MISS_LIMIT);
+  check(none.store.total == before, "zero miss allowance read storage");
+
+  Fixture fifo(wait, {2, 2, 20, 50, 100, 100});
+  fifo.start();
+  error(fifo.route("old.test", "/"), LookupError::NOT_FOUND);
+  error(fifo.get("a"), LookupError::NOT_FOUND);
+  error(fifo.get("b"), LookupError::NOT_FOUND);
+  error(fifo.route("old.test", "/"), LookupError::NOT_FOUND);
+  error(fifo.get("a"), LookupError::NOT_FOUND);
+  check(fifo.store.calls["claim:old.test"] == 2 && fifo.store.calls["read:a"] == 2,
+      "host and id misses did not share FIFO capacity");
+  fifo.store.now = 19;
+  error(fifo.route("old.test", "/"), LookupError::NOT_FOUND);
+  check(fifo.store.calls["claim:old.test"] == 2, "host miss expired early");
+  fifo.store.now = 20;
+  error(fifo.route("old.test", "/"), LookupError::NOT_FOUND);
+  check(fifo.store.calls["claim:old.test"] == 3, "host hit extended its TTL");
+}
+
+void pendingBounds(kj::WaitScope& wait) {
+  Fixture f(wait, {2, 0, 0, 10, 10, 100});
+  auto& s = f.store;
+  f.start();
+  for (auto id : {"a", "b", "c"}) s.put(id);
+  auto gate = s.delay("code:a");
+  std::optional<kj::Promise<Lookup>> a(f.catalog.byId("a"));
+  check(!a->poll(wait), "first load did not stall");
+  s.now = 10;
+  auto gateB = s.delay("code:b");
+  auto b = f.catalog.byId("b");
+  check(!b.poll(wait), "second load did not stall");
+  s.now = 20;
+  auto calls = s.total;
+  error(f.get("c"), LookupError::CACHE_FULL);
+  check(s.total == calls, "new window bypassed pending load capacity");
+  a.reset();
+  check(!gate->isWaiting(), "last waiter left a pending load alive");
+  expect(f.get("c"), "c");
+  gateB->fulfill();
+  expect(b.wait(wait), "b");
+  auto first = s.delay("claim:first.test");
+  auto second = s.delay("claim:second.test");
+  auto x = f.catalog.route("first.test", "/");
+  auto y = f.catalog.route("second.test", "/");
+  auto same = f.catalog.route("first.test", "/");
+  check(!x.poll(wait) && !y.poll(wait) && !same.poll(wait), "claim waiters did not share");
+  s.now = 30;
+  calls = s.total;
+  error(f.route("third.test", "/"), LookupError::CACHE_FULL);
+  check(s.total == calls && s.calls["claim:first.test"] == 1, "unbounded hostname work");
+  first->fulfill();
+  second->fulfill();
+  for (auto request : {&x, &y, &same}) error(request->wait(wait), LookupError::NOT_FOUND);
+}
+
+void failedRechecks(kj::WaitScope& wait) {
+  for (bool gap : {false, true}) {
+    Fixture f(wait);
+    auto& s = f.store;
+    f.start();
+    for (auto id : {"a", "z"}) {
+      s.put(id);
+      expect(f.get(id), id);
+    }
+    s.now = 200;
+    s.put("z", 2);
+    s.errors.insert("read:a");
+    auto late = s.delay("read:z");
+    auto checkAll = gap ? f.catalog.refresh({{{writer, 12}}, {}, true}) : f.catalog.recheckDue();
+    check(!checkAll.poll(wait), "first error canceled a later recheck");
+    late->fulfill();
+    rejects(kj::mv(checkAll), wait);
+    expect(f.get("z"), "z", 2);
+    check(f.catalog.applied().at(writer) == 1, "failed recheck advanced cursor");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1062,4 +1173,8 @@ int main() {
   lateChanges(wait);
   schedules(wait);
   claimSchedules(wait);
+  coldBounds(wait);
+  pendingBounds(wait);
+  failedRechecks(wait);
+
 }

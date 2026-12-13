@@ -194,9 +194,22 @@ struct TenantCatalog::State {
     }
   };
   std::map<Name, std::shared_ptr<Load>> pending;
+  size_t activeIds = 0;
+
+  void finish(const Name& name) {
+    if (name.kind == Name::ID) --activeIds;
+    pending.erase(name);
+  }
+
+  // One reservation follows the request from its host lookup to the named
+  // tenant and, for an unowned host, to the path candidate. A follower
+  // starting independent work after a shared miss needs its own reservation.
+  struct Demand {
+    bool admitted = false;
+  };
 
   kj::Promise<Lookup> lookup(Name name, bool refresh = false, uint64_t minimum = 0,
-      std::optional<Claim> claim = {}) {
+      std::optional<Claim> claim = {}, Demand* demand = nullptr) {
     auto now = source.monotonicMs();
     if (!refresh) {
       if (name.kind == Name::ID) {
@@ -226,13 +239,18 @@ struct TenantCatalog::State {
         if (name.kind == Name::ID && !residents.contains(name.value) &&
             residents.size() >= limits.maxTenants && lru.empty())
           co_return LookupError::CACHE_FULL;
-        if (!misses.admit(now, limits)) co_return LookupError::MISS_LIMIT;
+        if (name.kind == Name::ID && activeIds >= limits.maxTenants) co_return LookupError::CACHE_FULL;
+        if (!demand || !demand->admitted) {
+          if (!misses.admit(now, limits)) co_return LookupError::MISS_LIMIT;
+          if (demand) demand->admitted = true;
+        }
       }
       load = std::make_shared<Load>();
       load->minimum = minimum;
       load->refreshOnly = refresh && residents.contains(name.value);
       load->claim = std::move(claim);
       pending.emplace(name, load);
+      if (name.kind == Name::ID) ++activeIds;
       // Install the fork before invoking even a synchronously replying source.
       load->result = kj::evalLater([this, name, slot = load.get()] { return run(name, *slot); }).fork();
     }
@@ -240,7 +258,7 @@ struct TenantCatalog::State {
     KJ_DEFER({
       if (--load->waiters == 0) {
         auto it = pending.find(name);
-        if (it != pending.end() && it->second == load) pending.erase(it);
+        if (it != pending.end() && it->second == load) finish(name);
       }
     });
     co_return co_await load->result.addBranch();
@@ -268,7 +286,7 @@ struct TenantCatalog::State {
     } while (load.retry);
 
     // No suspension between checking the fence and installing the result.
-    pending.erase(name);
+    finish(name);
     if (load.refreshOnly && !residents.contains(name.value)) co_return result;
     if (failed(result, LookupError::NOT_FOUND)) {
       if (name.kind == Name::ID) remove(name.value);
@@ -382,12 +400,13 @@ struct TenantCatalog::State {
     if (!claim) co_return LookupError::NOT_FOUND;
     if (claim->hostname != host || !validTenantId(claim->tenantId)) co_return LookupError::STORAGE_UNAVAILABLE;
     Name id{Name::ID, claim->tenantId};
+    Demand paid{true};
     // An in-flight id load may have read the manifest or checked the
     // hostname before this claim existed. Share a verified result. Otherwise
     // read once after the claim before treating the pair as absent.
     bool joined = pending.contains(id);
     for (;;) {
-      auto result = co_await lookup(id, false, 0, claim);
+      auto result = co_await lookup(id, false, 0, claim, &paid);
       if (auto tenant = std::get_if<Tenant>(&result)) {
         for (auto& verified : (*tenant)->verified) {
           if (verified.hostname == host && verified.number == claim->number) co_return result;
@@ -410,34 +429,54 @@ struct TenantCatalog::State {
   // A claim may arrive after a host miss but before the path tenant is
   // ready. Keep this fence only for the duration of the decision, even
   // when negative caching is disabled or the miss is evicted.
-  std::multimap<std::string, bool> deciding;
+  struct Decision {
+    uint64_t generation = 0;
+    size_t waiters = 0;
+  };
+  std::map<std::string, Decision> deciding;
+
+  void changedHost(const std::string& host) {
+    if (auto it = deciding.find(host); it != deciding.end()) ++it->second.generation;
+  }
 
   kj::Promise<Lookup> route(std::string host, std::string path) {
-    if (host == defaultHost || !hostnameValid(host)) co_return co_await fallback(host, path);
-    auto watch = deciding.emplace(host, false);
-    KJ_DEFER(deciding.erase(watch));
+    Demand demand;
+    if (host == defaultHost || !hostnameValid(host)) co_return co_await fallback(host, path, demand);
+    if (auto it = owners.find(host); it != owners.end()) {
+      auto& item = residents.at(it->second);
+      touch(item);
+      co_return select(host, path, {&item.tenant, 1});
+    }
+    auto watch = deciding.find(host);
+    if (watch == deciding.end()) {
+      if (deciding.size() >= limits.maxTenants) co_return LookupError::CACHE_FULL;
+      watch = deciding.try_emplace(host).first;
+    }
+    ++watch->second.waiters;
+    KJ_DEFER(if (--watch->second.waiters == 0) deciding.erase(watch));
     for (;;) {
-      watch->second = false;
-      auto owner = co_await lookup({Name::HOST, host});
+      auto before = watch->second.generation;
+      auto owner = co_await lookup({Name::HOST, host}, false, 0, {}, &demand);
       if (auto tenant = std::get_if<Tenant>(&owner)) co_return select(host, path, {tenant, 1});
       if (!failed(owner, LookupError::NOT_FOUND)) co_return owner;
-      auto result = co_await fallback(host, path);
-      if (!watch->second && !owners.contains(host)) co_return result;
+      if (before != watch->second.generation) continue;
+      auto result = co_await fallback(host, path, demand);
+      if (before == watch->second.generation && !owners.contains(host)) co_return result;
     }
   }
 
-  kj::Promise<Lookup> fallback(const std::string& host, const std::string& path) {
+  kj::Promise<Lookup> fallback(const std::string& host, const std::string& path, Demand& demand) {
     // Give the route rule both candidates together. It decides precedence.
     std::vector<Tenant> candidates;
     if (path.starts_with('/')) {
       auto id = path.substr(1, path.find('/', 1) - 1);
       if (id != DEFAULT_TENANT && validTenantId(id)) {
-        auto result = co_await lookup({Name::ID, id});
+        auto result = co_await lookup({Name::ID, id}, false, 0, {}, &demand);
         if (auto tenant = std::get_if<Tenant>(&result)) candidates.push_back(*tenant);
         else if (!failed(result, LookupError::NOT_FOUND)) co_return result;
       }
     }
-    auto system = co_await lookup({Name::ID, DEFAULT_TENANT});
+    auto system = co_await lookup({Name::ID, DEFAULT_TENANT}, false, 0, {}, &demand);
     if (!std::holds_alternative<Tenant>(system)) co_return system;
     candidates.push_back(std::get<Tenant>(system));
     co_return select(host, path, candidates);
@@ -452,11 +491,12 @@ struct TenantCatalog::State {
         revision = std::max(revision, it->second.tenant->manifest.revision);
       reads.push_back(lookup({Name::ID, id}, true, revision));
     }
+    bool ok = true;
     for (auto& read : reads) {
       auto result = co_await read;
-      KJ_REQUIRE(std::holds_alternative<Tenant>(result) || failed(result, LookupError::NOT_FOUND),
-          "tenant recheck failed");
+      if (!std::holds_alternative<Tenant>(result) && !failed(result, LookupError::NOT_FOUND)) ok = false;
     }
+    KJ_REQUIRE(ok, "tenant recheck failed");
   }
 
   kj::Promise<void> refresh(Changes changes) {
@@ -464,7 +504,7 @@ struct TenantCatalog::State {
     std::set<std::string> claims, deleted;
     if (changes.recheckLoaded) {
       misses.clear();
-      for (auto& [host, dirty] : deciding) dirty = true;
+      for (auto& [host, decision] : deciding) ++decision.generation;
       for (auto& [id, item] : residents) targets[id] = 0;
     }
     for (auto& entry : changes.entries) {
@@ -478,8 +518,7 @@ struct TenantCatalog::State {
         misses.erase({Name::HOST, host});
         owners.erase(host);
         claims.insert(host);
-        auto [first, last] = deciding.equal_range(host);
-        for (auto it = first; it != last; ++it) it->second = true;
+        changedHost(host);
       }
     }
     for (auto& [name, load] : pending) {
