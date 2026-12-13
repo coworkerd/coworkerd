@@ -29,6 +29,7 @@ std::string encodeDeletion(const TenantDeletion&);
 std::optional<TenantDeletion> decodeTenantDeletion(std::string_view);
 
 enum class Creation { CREATED, ALREADY_EXISTS, DELETED, INVALID_ID };
+enum class InitialState { ACTIVE, DELETING };
 struct CreatedTenant {
   std::string tenantId;
   Creation result;
@@ -55,23 +56,34 @@ public:
   // Conditional creates return false on collision. Only a failure marked
   // with markWriteOutcomeUnknown calls for read-back. Other errors propagate.
   virtual kj::Promise<bool> registerOnce(TenantRegistration) = 0;
-  virtual kj::Promise<bool> registered(std::string tenantId) = 0;
-  virtual kj::Promise<bool> deleted(std::string tenantId) = 0;
+  // Only confirmed absence returns nullopt. Reject malformed bodies.
+  // registered() and deleted() verify the returned record against its key.
+  virtual kj::Promise<std::optional<TenantRegistration>> registration(std::string tenantId) = 0;
+  virtual kj::Promise<std::optional<TenantDeletion>> deletion(std::string tenantId) = 0;
+  kj::Promise<bool> registered(std::string tenantId);
+  kj::Promise<bool> deleted(std::string tenantId);
   // Count distinct revisions strictly above after, through all pages or
   // until two are seen. Zero starts before all retained revisions.
   virtual kj::Promise<unsigned> successors(std::string tenantId, uint64_t after) = 0;
   // One conditional create, no publication. Keep the exact proposal
   // (including writer and computation) for read-back within this request.
-  virtual kj::Promise<bool> initialManifest(std::string tenantId) = 0;
+  // Both states compete for the same slot. DELETING is an empty tenant
+  // that cannot serve or accept new namespaces, even before the mark.
+  virtual kj::Promise<bool> initialManifest(std::string tenantId, InitialState) = 0;
   // True for our bytes, false for another writer's, nullopt for absence.
   virtual kj::Promise<std::optional<bool>> readInitialManifest(std::string tenantId) = 0;
   // Only after confirmation. Complete claims, current and the change entry.
   virtual kj::Promise<void> publish(ManifestKey) = 0;
-  // Commit markTenantDeleting against the latest revision, if present.
+  // Commit markTenantDeleting against the latest revision. Recompute on
+  // contention. Only return once deletion is effective.
   virtual kj::Promise<void> markDeleting(std::string tenantId) = 0;
   // Run §9 for every class and database, including restores. Resume from
   // the remaining mappings on retry. Do not delete hostname claims.
   virtual kj::Promise<void> deleteNamespaces(std::string tenantId) = 0;
+  // For a permanently marked tenant, inspect registrations by tenant id
+  // without relying on its manifest. Resume §9 at step 2 for marks, data
+  // and unfinished uploads. Empty unmarked orphans still follow §6.1.
+  virtual kj::Promise<void> revisitNamespaces(std::string tenantId) = 0;
   virtual kj::Promise<void> removeCredentials(std::string tenantId) = 0;
   virtual kj::Promise<void> markDeletedOnce(TenantDeletion) = 0;
   virtual kj::Promise<void> removeDirectory(std::string tenantId) = 0;
@@ -80,16 +92,19 @@ public:
 };
 
 // For a successful conditional create or a matching read-back. A mark
-// returns false. Two successors fail with isWriteOutcomeUnknown, never a
-// retryable write conflict. Neither outcome publishes anything.
+// returns false. Two successors signal both isWriteConflict (read again)
+// and isWriteOutcomeUnknown (do not recompute). Neither publishes anything.
 kj::Promise<bool> publishTenantRevision(TenantRegistry&, ManifestKey);
 kj::Promise<CreatedTenant> createTenant(TenantRegistry&, std::optional<std::string> requestedId,
     uint64_t nowUnixMs);
-// Mark deleting if a manifest exists. Finish namespaces, remove credentials,
-// persist the deleted mark and purge the directory. Each step tolerates retries.
+// On a bare registration compete for revision one in the deleting state.
+// Finish namespaces, remove credentials, persist the mark and purge the
+// directory. Each step tolerates retries. Times are request timestamps.
 kj::Promise<void> deleteTenant(TenantRegistry&, std::string tenantId, uint64_t nowUnixMs);
 // Return the next page token. Start again at the beginning on every pass,
-// including after a restart. An empty token ends only this pass.
-kj::Promise<std::string> revisitDeletedTenants(TenantRegistry&, std::string continuation, uint32_t limit);
+// including after a restart. An empty token ends only this pass. The
+// adapter checks each cursor against one ListingProgress per scan before
+// returning the page. Use the object store's usual page size by default.
+kj::Promise<std::string> revisitDeletedTenants(TenantRegistry&, std::string continuation, uint32_t limit = 1000);
 
 }  // namespace coworkerd::state

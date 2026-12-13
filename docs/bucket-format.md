@@ -225,27 +225,30 @@ Claims need no cleanup.
 
 ### 6.3 Tenants
 
+The registration and deleted mark are JSON objects. The id in the body must match the key. Times are
+unsigned 64-bit Unix milliseconds in decimal strings. They record the start of the request that wrote
+the record, so they need not be in commit order and never decide which writer won.
+
+| Record | Required field | Value |
+| --- | --- | --- |
+| Both | `format` | JSON integer token `1` (record version) |
+| Both | `tenantId` | String, one label as in section 8 |
+| Registration | `createdUnixMs` | Start of the request that reserved the id |
+| Deleted mark | `deletedUnixMs` | Start of the request that wrote the permanent mark |
+
 - Creating a tenant starts with creating `tenant-ids/<id>` only if absent. If it exists: with a deleted mark the
   id was used and the request is refused; without one the tenant exists, and a caller that gave the id itself
   gets "already exists", so a lost answer can be sent again. A registration with neither a mark nor a manifest
   is a create that stopped half-way: the next create with that id goes on and writes revision 1, and whoever
   creates revision 1 is the creator.
-- Deleting a tenant: a revision marks it as being deleted and it stops serving (a tenant without a manifest has
-  nothing to mark); each of its namespaces is deleted (section 9); its credentials are removed;
+- To delete a tenant, a revision marks it as deleting and it stops serving. For a registration without a
+  manifest, deletion competes for revision 1 with an empty tenant already marked as deleting. If a creator
+  wins, deletion marks the latest revision instead. The control plane deletes each namespace (section 9)
+  and then removes the tenant's credentials.
   `tenant-ids/<id>.deleted` is created; its directory is removed. The registration and the mark stay. Each step
   can be repeated after an interruption. Deletion revisits permanently marked ids and removes any late
   tenant or credential objects. The mark takes effect immediately. Physical cleanup converges after the
   last outstanding write arrives.
-
-Each record is a JSON object. Its `tenantId` must match the id in its key. Times are unsigned 64-bit Unix
-milliseconds in decimal strings so readers lose no precision. They do not decide which writer won.
-
-| Record | Required field | Value |
-| --- | --- | --- |
-| Both | `format` | JSON number `1` (record version) |
-| Both | `tenantId` | String, one label as in section 8 |
-| Registration | `createdUnixMs` | Time of the reservation |
-| Deleted mark | `deletedUnixMs` | Time of the permanent mark |
 
 ## 7. How nodes learn of changes
 

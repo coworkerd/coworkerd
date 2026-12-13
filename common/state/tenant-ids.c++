@@ -21,58 +21,178 @@ std::string encode(const std::string& id, const char* field, uint64_t time) {
       ",\"" + field + "\":\"" + std::to_string(time) + "\"}";
 }
 
+// The wire format is an integer token. JsonValue rounds numbers to double
+// and accepts a NUL as end of input. Keep the tokens intact and use the
+// shared codec only for escaped strings. Skip optional containers with an
+// explicit stack so their depth does not consume the C++ call stack.
+class RecordReader {
+  std::string_view rest;
+
+  void whitespace() {
+    auto n = rest.find_first_not_of(" \t\n\r");
+    rest.remove_prefix(n == rest.npos ? rest.size() : n);
+  }
+  bool take(char c) {
+    if (!rest.starts_with(c)) return false;
+    rest.remove_prefix(1);
+    return true;
+  }
+  bool digits() {
+    if (rest.empty()) return false;
+    auto n = rest.find_first_not_of("0123456789");
+    rest.remove_prefix(n == rest.npos ? rest.size() : n);
+    return n != 0;
+  }
+  bool number() {
+    take('-');
+    if (!take('0') && !digits()) return false;
+    if (take('.') && !digits()) return false;
+    if (take('e') || take('E')) {
+      if (!take('+')) take('-');
+      if (!digits()) return false;
+    }
+    return true;
+  }
+  bool text(std::string& out) {
+    auto input = rest;
+    if (!take('"')) return false;
+    bool escaped = false;
+    while (!rest.empty()) {
+      if (take('"')) {
+        auto length = input.size() - rest.size();
+        if (!escaped) {
+          out = input.substr(1, length - 2);
+        } else {
+          capnp::MallocMessageBuilder message;
+          auto root = message.initRoot<json::Json>();
+          capnp::JsonCodec().decodeRaw(kj::arrayPtr(input.data(), length), root);
+          auto decoded = root.getString();
+          out.assign(decoded.begin(), decoded.size());
+        }
+        return true;
+      }
+      if (take('\\')) {
+        escaped = true;
+        if (rest.empty()) return false;
+      }
+      if (static_cast<unsigned char>(rest.front()) < 0x20) return false;
+      rest.remove_prefix(1);
+    }
+    return false;
+  }
+  bool skipValue() {
+    std::vector<char> ends;
+    std::string ignored;
+    for (;;) {
+      whitespace();
+      if (rest.starts_with('{') || rest.starts_with('[')) {
+        auto end = rest.front() == '{' ? '}' : ']';
+        rest.remove_prefix(1);
+        whitespace();
+        if (!take(end)) {
+          ends.push_back(end);
+          if (end == '}' && !member(ignored)) return false;
+          continue;
+        }
+      } else if (rest.starts_with('"')) {
+        if (!text(ignored)) return false;
+      } else if (rest.starts_with("null") || rest.starts_with("true")) {
+        rest.remove_prefix(4);
+      } else if (rest.starts_with("false")) {
+        rest.remove_prefix(5);
+      } else if (!number()) {
+        return false;
+      }
+      whitespace();
+      while (!ends.empty() && take(ends.back())) {
+        ends.pop_back();
+        whitespace();
+      }
+      if (ends.empty()) return true;
+      if (!take(',')) return false;
+      if (ends.back() == '}' && !member(ignored)) return false;
+    }
+  }
+  bool member(std::string& name) {
+    whitespace();
+    if (!text(name)) return false;
+    whitespace();
+    if (!take(':')) return false;
+    whitespace();
+    return true;
+  }
+
+public:
+  explicit RecordReader(std::string_view bytes): rest(bytes) {}
+
+  template <typename Record>
+  std::optional<Record> read(std::string_view field) {
+    if (rest.find('\0') != rest.npos || kj::encodeUtf16(kj::arrayPtr(rest.data(), rest.size())).hadErrors)
+      return std::nullopt;
+    whitespace();
+    if (!take('{')) return std::nullopt;
+    bool version = false;
+    std::optional<uint64_t> time;
+    std::string id, name;
+    do {
+      if (!member(name)) return std::nullopt;
+      if (name == "format") {
+        if (version || !take('1')) return std::nullopt;
+        version = true;
+      } else if (name == "tenantId") {
+        if (!id.empty() || !text(id) || !validTenantId(id)) return std::nullopt;
+      } else if (name == field) {
+        std::string digits;
+        if (time || !text(digits)) return std::nullopt;
+        uint64_t n;
+        auto end = digits.data() + digits.size();
+        auto result = std::from_chars(digits.data(), end, n);
+        if (result.ec != std::errc{} || result.ptr != end) return std::nullopt;
+        time = n;
+      } else if (!skipValue()) {
+        return std::nullopt;
+      }
+      whitespace();
+    } while (take(','));
+    if (!take('}') || !version || id.empty() || !time) return std::nullopt;
+    whitespace();
+    if (!rest.empty()) return std::nullopt;
+    return Record{std::move(id), *time};
+  }
+};
+
 template <typename Record>
 std::optional<Record> decode(std::string_view bytes, const char* field) {
-  capnp::MallocMessageBuilder message;
-  auto root = message.initRoot<json::Json>();
   try {
-    capnp::JsonCodec().decodeRaw(kj::arrayPtr(bytes.data(), bytes.size()), root);
+    return RecordReader(bytes).read<Record>(field);
   } catch (const kj::Exception&) {
     return std::nullopt;
   }
-  if (!root.isObject()) return std::nullopt;
-  bool version = false;
-  std::optional<uint64_t> time;
-  std::string id;
-  for (auto entry: root.asReader().getObject()) {
-    auto name = entry.getName();
-    auto value = entry.getValue();
-    if (name == "format") {
-      if (version || !value.isNumber() || value.getNumber() != 1) return std::nullopt;
-      version = true;
-    } else if (name == "tenantId") {
-      if (!id.empty() || !value.isString()) return std::nullopt;
-      auto text = value.getString();
-      id.assign(text.begin(), text.size());
-      if (!validTenantId(id)) return std::nullopt;
-    } else if (name == field) {
-      if (time || !value.isString()) return std::nullopt;
-      auto text = value.getString();
-      uint64_t n;
-      auto result = std::from_chars(text.begin(), text.end(), n);
-      if (result.ec != std::errc{} || result.ptr != text.end()) return std::nullopt;
-      time = n;
-    }
-  }
-  if (!version || id.empty() || !time) return std::nullopt;
-  return Record{std::move(id), *time};
 }
 
 bool ordinaryTenant(const std::string& id) {
   return validTenantId(id) && id != "default";
 }
 
-kj::Promise<bool> reserve(TenantRegistry& store, const std::string& id, uint64_t now) {
+kj::Promise<bool> reserve(TenantRegistry& store, const std::string& id, uint64_t now, bool generated) {
   std::optional<kj::Exception> lost;
   try {
-    co_return co_await store.registerOnce(TenantRegistration{id, now});
+    if (co_await store.registerOnce(TenantRegistration{id, now})) co_return true;
   } catch (const kj::Exception& error) {
     if (!isWriteOutcomeUnknown(error)) throw;
     lost.emplace(error.clone());
   }
-  // A miss cannot rule out a request still in flight. Never write a
-  // manifest until the reservation is known to exist.
-  if (!(co_await store.registered(id))) kj::throwFatalException(kj::mv(*lost));
+  // A 409 can be another create still in flight. A positive read proves
+  // existence, but cannot tell who reserved a generated id after reply loss.
+  bool present;
+  try {
+    present = co_await store.registered(id);
+  } catch (kj::Exception& error) {
+    if (lost) markWriteOutcomeUnknown(error);
+    throw;
+  }
+  if (lost && (generated || !present)) kj::throwFatalException(kj::mv(*lost));
+  requireStorage(present, "unconfirmed tenant registration");
   co_return false;
 }
 
@@ -82,14 +202,12 @@ kj::Promise<bool> confirmed(TenantRegistry& store, const ManifestKey& key) {
   if (count >= 2) {
     // The slot could already have been pruned and reused. A normal
     // conflict would invite recomputing an edit that may have committed.
-    auto error = KJ_EXCEPTION(FAILED, "uncertain tenant revision");
-    markWriteOutcomeUnknown(error);
-    kj::throwFatalException(kj::mv(error));
+    failConflict("uncertain tenant revision");
   }
   co_return true;
 }
 
-kj::Promise<Creation> createFirst(TenantRegistry& store, const std::string& id) {
+kj::Promise<Creation> createFirst(TenantRegistry& store, const std::string& id, InitialState state) {
   if (co_await store.deleted(id)) co_return Creation::DELETED;
   // Revision one may be missing after pruning. Only an empty sequence
   // with no permanent mark represents an incomplete registration.
@@ -101,27 +219,32 @@ kj::Promise<Creation> createFirst(TenantRegistry& store, const std::string& id) 
   std::optional<kj::Exception> lost;
   bool created = false;
   try {
-    created = co_await store.initialManifest(id);
+    created = co_await store.initialManifest(id, state);
   } catch (const kj::Exception& error) {
     if (!isWriteOutcomeUnknown(error)) throw;
     lost.emplace(error.clone());
   }
   if (!created) {
-    auto ours = co_await store.readInitialManifest(id);
-    if (!ours) {
-      // A definite loser can still observe a live tenant whose first
-      // revision has already been pruned. A lost reply stays uncertain.
-      auto remaining = co_await store.successors(id, 0);
-      if (co_await store.deleted(id)) co_return Creation::DELETED;
-      if (lost) kj::throwFatalException(kj::mv(*lost));
-      requireStorage(remaining, "missing competing tenant revision");
-      co_return Creation::ALREADY_EXISTS;
-    }
-    if (!lost || !*ours) {
-      // A different read-back below pruned history cannot tell us whether
-      // our original create took effect. Confirm its position as well.
-      bool gone = lost ? !(co_await confirmed(store, first)) : co_await store.deleted(id);
-      co_return gone ? Creation::DELETED : Creation::ALREADY_EXISTS;
+    try {
+      auto ours = co_await store.readInitialManifest(id);
+      if (!ours) {
+        // A definite loser can still observe a live tenant whose first
+        // revision has already been pruned. A lost reply stays uncertain.
+        auto remaining = co_await store.successors(id, 0);
+        if (co_await store.deleted(id)) co_return Creation::DELETED;
+        if (lost) kj::throwFatalException(kj::mv(*lost));
+        requireStorage(remaining, "missing competing tenant revision");
+        co_return Creation::ALREADY_EXISTS;
+      }
+      if (!lost || !*ours) {
+        // A different read-back below pruned history cannot tell us whether
+        // our original create took effect. Confirm its position as well.
+        bool gone = lost ? !(co_await confirmed(store, first)) : co_await store.deleted(id);
+        co_return gone ? Creation::DELETED : Creation::ALREADY_EXISTS;
+      }
+    } catch (kj::Exception& error) {
+      if (lost) markWriteOutcomeUnknown(error);
+      throw;
     }
   }
   if (!(co_await publishTenantRevision(store, first))) co_return Creation::DELETED;
@@ -129,6 +252,7 @@ kj::Promise<Creation> createFirst(TenantRegistry& store, const std::string& id) 
 }
 
 kj::Promise<void> purge(TenantRegistry& store, const std::string& id) {
+  co_await store.revisitNamespaces(id);
   co_await store.removeCredentials(id);
   co_await store.removeDirectory(id);
 }
@@ -153,26 +277,49 @@ std::string TenantRegistry::randomId() {
   return kj::encodeHex(kj::arrayPtr(bytes, sizeof(bytes))).cStr();
 }
 
+kj::Promise<bool> TenantRegistry::registered(std::string id) {
+  auto record = co_await registration(id);
+  requireStorage(!record || record->tenantId == id, "tenant registration key mismatch");
+  co_return record.has_value();
+}
+
+kj::Promise<bool> TenantRegistry::deleted(std::string id) {
+  auto mark = co_await deletion(id);
+  requireStorage(!mark || mark->tenantId == id, "tenant deletion key mismatch");
+  co_return mark.has_value();
+}
+
 kj::Promise<bool> publishTenantRevision(TenantRegistry& store, ManifestKey key) {
   KJ_REQUIRE(validTenantId(key.tenantId) && key.revision && *key.revision, "invalid tenant revision");
-  if (!(co_await confirmed(store, key))) co_return false;
-  co_await store.publish(std::move(key));
+  try {
+    if (!(co_await confirmed(store, key))) co_return false;
+    co_await store.publish(std::move(key));
+  } catch (kj::Exception& error) {
+    // Preserve the storage or conflict detail. The caller must read
+    // again before deciding what happened to the conditional create.
+    markWriteOutcomeUnknown(error);
+    throw;
+  }
   co_return true;
 }
 
 kj::Promise<CreatedTenant> createTenant(TenantRegistry& store, std::optional<std::string> requestedId,
     uint64_t nowUnixMs) {
-  for (;;) {
+  // Ordinary traffic reaches this bound if the random source repeats
+  // occupied ids four times in a row. Stop on the first ambiguity.
+  constexpr unsigned maxDraws = 4;
+  for (unsigned draw = 0; draw < maxDraws; ++draw) {
     auto id = requestedId ? *requestedId : store.randomId();
     if (!ordinaryTenant(id)) co_return CreatedTenant{id, Creation::INVALID_ID};
-    bool reserved = co_await reserve(store, id, nowUnixMs);
+    bool reserved = co_await reserve(store, id, nowUnixMs, !requestedId);
     // A generated collision must not adopt another caller's unfinished
     // reservation. An explicit request can finish it.
     if (!reserved && !requestedId) continue;
-    auto result = co_await createFirst(store, id);
+    auto result = co_await createFirst(store, id, InitialState::ACTIVE);
     if (!requestedId && result == Creation::ALREADY_EXISTS) continue;
     co_return CreatedTenant{id, result};
   }
+  failConflict("generated tenant ids already reserved");
 }
 
 void markTenantDeleting(Manifest& manifest) {
@@ -187,10 +334,18 @@ kj::Promise<void> deleteTenant(TenantRegistry& store, std::string id, uint64_t n
     co_return;
   }
   if (!(co_await store.registered(id))) co_return;
-  co_await store.markDeleting(id);
+  // An empty namespace scan is safe only after closing the first slot.
+  // If creation won, stop the live tenant on its latest revision instead.
+  auto first = co_await createFirst(store, id, InitialState::DELETING);
+  if (first == Creation::DELETED) {
+    co_await purge(store, id);
+    co_return;
+  }
+  if (first == Creation::ALREADY_EXISTS) co_await store.markDeleting(id);
   co_await store.deleteNamespaces(id);
   co_await store.removeCredentials(id);
   co_await store.markDeletedOnce(TenantDeletion{id, nowUnixMs});
+  requireStorage(co_await store.deleted(id), "unconfirmed permanent tenant mark");
   co_await store.removeDirectory(id);
 }
 
