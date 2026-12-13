@@ -591,6 +591,10 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
       cursor.erase(0, prefix.size());
     }
     auto key = fence(shard, term);
+    // Never evict a refusal, even if settling a write or persisting
+    // the fence failed. Apply backpressure before taking a new request.
+    if (!closing.contains(key) && closing.size() >= limits.pendingFences && !io.fenced(shard, term))
+      KJ_FAIL_REQUIRE("too many pending term refusals");
     auto [it, inserted] = finishing.try_emplace(key, nullptr);
     if (inserted) {
       closing.insert(key);

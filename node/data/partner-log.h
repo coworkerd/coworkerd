@@ -52,6 +52,10 @@ struct PartnerLimits {
   // write 33. Imports of 5 MiB each will stage one commit at a time.
   // Halve oversized encoded ranges until a single request fits.
   uint64_t stagingBytes = 8u << 20;
+  // A disk outage during concurrent takeovers can leave many decisions
+  // awaiting persistence. Refuse new finish requests before acceptance
+  // at this bound. Existing decisions always admit a retry.
+  uint32_t pendingFences = 128;
 };
 struct PartnerActivity {
   uint64_t liveStreams, pendingFences, settlementVisits;

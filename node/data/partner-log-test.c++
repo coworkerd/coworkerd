@@ -722,6 +722,54 @@ void checksumAcrossSplits(kj::WaitScope& wait) {
   }
 }
 
+void boundedFences(kj::WaitScope& wait) {
+  Fake io;
+  PartnerLimits limits;
+  limits.pendingFences = 2;
+  PartnerLog log("peer", io, 30000, io.limit, io, limits);
+  io.flush.hold = io.failFlush = true;
+  auto first = Record{1}.send(log);
+  auto failed = log.finish(shard, old, successor, {}, 1);
+  io.flush.release();
+  fails(kj::mv(first), wait, "failed flush");
+  fails(kj::mv(failed), wait, "failed flush");
+  io.failFlush = false;
+  io.failFence = true;
+  fails(log.finish(shard, successor, Term{1, 6}, {}, 1), wait, "failed fence");
+  for (uint64_t n = 7; n < 135; ++n) {
+    fails(log.finish(shard, Term{1, n}, Term{1, n + 1}, {}, 1), wait, "pending term refusals");
+    KJ_REQUIRE(log.activity().pendingFences == 2);
+  }
+  refused(Record{1}.send(log).wait(wait), PartnerReply::TERM_OVER);
+  refused(Record{1, db, successor}.send(log).wait(wait), PartnerReply::TERM_OVER);
+  io.failFence = false;
+  log.finish(shard, old, successor, {}, 1).wait(wait);
+  KJ_REQUIRE(log.activity().pendingFences == 1);
+  log.finish(shard, Term{1, 7}, Term{1, 8}, {}, 1).wait(wait);
+  log.finish(shard, successor, Term{1, 6}, {}, 1).wait(wait);
+  KJ_REQUIRE(log.activity().pendingFences == 0 && io.fences.size() == 3);
+  refused(Record{1}.send(log).wait(wait), PartnerReply::TERM_OVER);
+}
+
+void targetAmongLiveStreams(kj::WaitScope& wait) {
+  Fake io;
+  PartnerLog log("peer", io, 30000, io.limit, io);
+  io.flush.hold = true;
+  auto before = Record{1, facet, old, 1}.send(log);
+  auto selected = Record{1}.send(log);
+  auto after = Record{1, facet, old, 99}.send(log);
+  auto page = log.finish(shard, old, successor, {}, 1);
+  KJ_REQUIRE(!page.poll(wait) && !io.fenced(shard, old));
+  io.flush.waiting.at(1)->fulfill();
+  confirmed(selected.wait(wait), 1);
+  KJ_REQUIRE(page.wait(wait).databases == std::vector<Database>{db});
+  KJ_REQUIRE(!before.poll(wait) && !after.poll(wait));
+  KJ_REQUIRE(log.activity().settlementVisits == 2);
+  io.flush.release();
+  confirmed(before.wait(wait), 1, facet);
+  confirmed(after.wait(wait), 1, facet);
+}
+
 void isolatedSettlement(kj::WaitScope& wait) {
   for (uint32_t count : {32u, 128u}) {
     Fake io;
@@ -2035,6 +2083,8 @@ int main() {
   reclaimAfterCrash(wait);
   brokenStreamOnFirstPage(wait);
   checksumAcrossSplits(wait);
+  boundedFences(wait);
+  targetAmongLiveStreams(wait);
   isolatedSettlement(wait);
   indexedDrains(wait);
   compressedBatch(wait);
