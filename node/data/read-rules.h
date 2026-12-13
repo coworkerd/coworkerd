@@ -82,6 +82,17 @@ struct Covered {
   // cuts require a covering snapshot and the normal retention checks.
   bool outsideChain = false;
 };
+
+// Scratch space for coveredFiles. The first call indexes covers by end,
+// then advances merges in start order as small logs arrive. Ordinary
+// traffic adds an entry per retained merge or snapshot in this database.
+struct CoverageCursor {
+  std::map<uint64_t, ListedFile> snapshots, merges;
+  std::vector<std::size_t> mergeOrder;
+  std::size_t next = 0;
+  bool valid = false;
+};
+
 // One state per complete scan. Before visiting victims in directory
 // order, supply the counting cut chain and all listed snapshots and
 // merged logs, including those not chosen for replay. Keep no raw pages.
@@ -95,17 +106,7 @@ struct CoverageState {
   std::vector<File> cutChain;
   std::optional<ListedFile> ownCut;
   std::vector<ListedFile> replacements;
-
-  // Scratch space for coveredFiles. The first call indexes covers by end,
-  // then advances merges in start order as small logs arrive. Ordinary
-  // traffic adds an entry per retained merge or snapshot in this database.
-  struct Cursor {
-    std::map<uint64_t, ListedFile> snapshots, merges;
-    std::vector<std::size_t> mergeOrder;
-    std::size_t next = 0;
-    bool valid = false;
-  };
-  std::optional<Cursor> cursor;
+  std::optional<CoverageCursor> cursor;
 };
 // Emit at most one replacement per input file. Pick the earliest
 // LastModified among full covers that count under §3. A zero time needs
