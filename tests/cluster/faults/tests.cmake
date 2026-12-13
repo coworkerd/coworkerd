@@ -1,0 +1,6 @@
+file(GLOB fault_tests CONFIGURE_DEPENDS LIST_DIRECTORIES false "${CMAKE_CURRENT_LIST_DIR}/*.test.mjs")
+foreach(test IN LISTS fault_tests)
+  get_filename_component(name "${test}" NAME_WLE)
+  string(REGEX REPLACE "\\.test$" "" name "${name}")
+  add_test(NAME "cluster-fault-${name}" COMMAND "${COWORKERD_TEST_NODE}" --test "${test}")
+endforeach()
