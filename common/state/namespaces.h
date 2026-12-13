@@ -53,7 +53,7 @@ kj::Promise<bool> createNamespaceTerm(NamespaceReader&, std::string namespaceId,
 
 class NamespaceStore: public NamespaceReader {
 public:
-  virtual std::string randomId();
+  virtual std::string randomId() = 0;
   virtual kj::Promise<bool> registerOnce(NamespaceRegistration) = 0;
   // Commit deleting for this exact id, retaining its name and quota.
   // Refuse an absent mapping. Only the orphan sweep may mark an unbound id.
@@ -69,8 +69,8 @@ public:
   // Conditional on the id, including on conflict. An absent id is success.
   virtual kj::Promise<void> removeFromManifest(NamespaceRegistration) = 0;
   virtual kj::Promise<void> removeRecords(std::string namespaceId) = 0;
-  // Simple stores timestamp at creation. A transport with delayed requests
-  // must also use the store's modification time (NamespaceBucket below).
+  // Simple stores timestamp at creation. Transports with delayed requests
+  // use the store's modification time (NamespaceBucket below).
   virtual kj::Promise<bool> oldMark(NamespaceDeletion mark, uint64_t nowUnixMs, uint64_t keepMs) {
     co_return nowUnixMs > mark.deletedUnixMs && nowUnixMs - mark.deletedUnixMs > keepMs &&
         (co_await deleted(mark.namespaceId));
@@ -129,6 +129,8 @@ private:
   std::optional<uint64_t> observed;
 };
 
+std::string randomNamespaceId();
+
 // Instantiate with ObjectStore or an in-memory transport with the same
 // operations. Manifest commits, change notification and local shutdown are
 // supplied by the caller. No transport implementation is needed to test T5.
@@ -136,13 +138,14 @@ template <typename Transport>
 class NamespaceBucket: public NamespaceStore {
 public:
   explicit NamespaceBucket(Transport& bucket): bucket(bucket) {}
+  std::string randomId() override { return randomNamespaceId(); }
 
   kj::Promise<std::optional<NamespaceRegistration>> registration(std::string id) override {
     auto response = co_await bucket.get(key(NamespaceKey{id, false}));
     if (response.status == 404) co_return std::nullopt;
     KJ_REQUIRE(response.status == 200, "namespace registration read failed");
     auto record = decodeNamespaceRegistration(response.bytes);
-    KJ_REQUIRE(record && record->namespaceId == id, "bad namespace registration");
+    KJ_REQUIRE(record.has_value() && record->namespaceId == id, "bad namespace registration");
     co_return record;
   }
 

@@ -159,6 +159,7 @@ struct Bucket {
 struct State {
   Bucket bucket;
   std::string mapping = id;
+  Registration expected = original;
   bool deleting = false, serving = true, announced = false;
   uint64_t revision = 7;
   bool permanent = false, retained = false;
@@ -188,13 +189,13 @@ struct Store final: NamespaceBucket<Bucket>, OrphanChecks {
     if (beforeMark) co_await beforeMark();
   }
   kj::Promise<void> announceDeletion(Registration r) override {
-    check(b.records.contains(markKey) && r == original, "announcement before mark");
+    check(b.records.contains(markKey) && r == s.expected, "announcement before mark");
     s.announced = true;
     b.event("announce");
     co_return;
   }
   kj::Promise<void> stopServing(Registration r) override {
-    check(s.announced && r == original, "stop without announcement");
+    check(s.announced && r == s.expected, "stop without announcement");
     s.serving = false;
     b.event("stop");
     if (beforePurge) co_await beforePurge();
@@ -232,6 +233,8 @@ void registration(kj::WaitScope& wait) {
   State s;
   auto& b = s.bucket;
   Store store(s);
+  auto random = store.NamespaceBucket<Bucket>::randomId();
+  check(!dataPrefix(random).empty() && random != store.NamespaceBucket<Bucket>::randomId(), "random namespace id");
   auto publish = [&](uint64_t base, Registration r) -> kj::Promise<bool> {
     check(store.draws.empty() && r.namespaceId == fresh && r.tenantId == "tenant" && r.shards == 1024 &&
         r.kind == Registration::DATABASE && r.createdUnixMs == 100, "wrong target");
@@ -258,7 +261,16 @@ void registration(kj::WaitScope& wait) {
   b.records[dbKey] = encodeRegistration(foreign);
   fails([&] { restore(fresh); }, "restored from another tenant");
   b.records[dbKey] = encodeRegistration(*result);
+  b.records[key(NamespaceKey{fresh, true})] = encodeDeletion({fresh, 9});
+  fails([&] { restore(fresh); }, "restored from a marked source");
+  b.records.erase(key(NamespaceKey{fresh, true}));
   check(restore(fresh).has_value(), "restore target not registered");
+  s.permanent = true;
+  store.draws = {fresh};
+  fails([&] { introduceNamespace(store, store, "tenant", original.kind, 1024, 100, publish).wait(wait); },
+      "introduced a namespace after tenant deletion");
+  check(store.draws.size() == 1, "allocated an id for a deleted tenant");
+  s.permanent = false;
   check(!namespaceActive(store, id, "other").wait(wait), "foreign node confirmation");
   auto old = original;
   old.tenantId = "foreign";
@@ -289,6 +301,35 @@ void registration(kj::WaitScope& wait) {
           [&](auto, auto) -> kj::Promise<bool> { committed = true; co_return true; }).wait(wait);
     }, "committed a mismatched registration");
     check(!committed, "invalid publication sent");
+  }
+}
+
+void recreation(kj::WaitScope& wait) {
+  for (auto kind: {Registration::CLASS, Registration::DATABASE}) {
+    State s;
+    Store store(s);
+    s.expected.kind = kind;
+    auto& b = s.bucket;
+    b.records[registrationKey] = encodeRegistration(s.expected);
+    std::map<std::string, std::string> names{{"original", id}};
+    auto handle = names.extract("original");
+    handle.key() = "renamed";
+    names.insert(std::move(handle));
+    check(namespaceActive(store, names.at("renamed"), "tenant").wait(wait) &&
+        store.registration(id).wait(wait) == s.expected, "rename lost immutable identity");
+    deleteNamespace(store, s.expected, 100).wait(wait);
+    check(s.mapping.empty(), "deletion held quota after purge");
+    auto replacement = introduceNamespace(store, store, "tenant", kind, 1024, 101,
+        [&](uint64_t base, Registration r) -> kj::Promise<bool> {
+          if (s.revision != base || !s.mapping.empty()) co_return false;
+          names["renamed"] = s.mapping = r.namespaceId;
+          co_return true;
+        }).wait(wait);
+    check(replacement && replacement->namespaceId == fresh, "reused deleted id");
+    b.now = 161;
+    sweepNamespace(store, deletion, 161, keep).wait(wait);
+    check(s.mapping == fresh && namespaceActive(store, names.at("renamed"), "tenant").wait(wait),
+        "sweep removed replacement under same name");
   }
 }
 
@@ -560,7 +601,7 @@ void pausedIntroduction(kj::WaitScope& wait) {
       b.objects.insert(prefix + "confirmed log");
       check(!run() && !b.sent && b.objects.size() == 2, "delayed mark purged live data");
     } else {
-      check(!s.mapping.size(), "lost revision introduced an id");
+      check(s.mapping.empty(), "lost revision introduced an id");
       b.conflict = true;
       fails([&] { run(); }, "unanswered orphan mark replayed");
       b.conflict = false;
@@ -575,13 +616,21 @@ void pausedIntroduction(kj::WaitScope& wait) {
 }
 }  // namespace
 
-int main() {
+int main() try {
   kj::EventLoop loop;
   kj::WaitScope wait(loop);
   codecs();
   registration(wait);
+  recreation(wait);
   orphanRules(wait);
   pausedIntroduction(wait);
   deletionOrder(wait);
   schedules(wait);
+  return 0;
+} catch (const kj::Exception& e) {
+  std::cerr << e.getDescription().cStr() << '\n';
+  return 1;
+} catch (const std::exception& e) {
+  std::cerr << e.what() << '\n';
+  return 1;
 }

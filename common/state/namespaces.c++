@@ -9,6 +9,7 @@
 #include <cmath>
 #include <limits>
 #include <set>
+#include <stdexcept>
 
 namespace coworkerd::state {
 namespace {
@@ -132,7 +133,7 @@ kj::Promise<bool> createNamespaceTerm(NamespaceReader& reader, std::string id, s
   co_return co_await namespaceActive(reader, id, tenant);
 }
 
-std::string NamespaceStore::randomId() { return newNamespaceId(); }
+std::string randomNamespaceId() { return newNamespaceId(); }
 
 kj::Promise<Registration> createNamespace(NamespaceStore& store, std::string tenant,
     Registration::Kind kind, uint32_t shards, uint64_t nowUnixMs) {
