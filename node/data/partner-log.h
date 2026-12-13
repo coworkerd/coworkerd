@@ -5,6 +5,7 @@
 #include <kj/async.h>
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -27,16 +28,16 @@ struct PartnerRecovery {
   // Include covered frames left by a crash. Zero denotes an empty journal.
   uint64_t firstRetained = 0, lastRetained = 0;
   // Post-checksum of uploadedThrough, if observed before reclaiming it.
-  std::optional<uint64_t> uploadedChecksum;
+  std::optional<uint64_t> uploadedChecksum = std::nullopt;
   // First outstanding receipt and last advancing notice on this clock.
   // An unknown receipt time after restart makes the range immediately due.
-  std::optional<uint64_t> firstReceiptMs, lastNoticeMs;
+  std::optional<uint64_t> firstReceiptMs = std::nullopt, lastNoticeMs = std::nullopt;
 };
 using PartnerScope = std::pair<Shard, Term>;
 struct PartnerLimits {
   // Independent of the format and of the store request size. Interrupted
-  // imports share the first two limits. Busy databases share a WAL batch
-  // up to stagingBytes per upload, with a larger single commit staged alone.
+  // imports share the byte and count limits. Each upload stages at most
+  // 32 commits and stagingBytes of WAL, or one larger commit on its own.
   // Charge each incomplete transfer's entire declared size before
   // copying its first piece. Release on coverage, close or idle timeout.
   uint64_t assemblyBytes = 128u << 20;
@@ -127,6 +128,23 @@ public:
   virtual kj::Promise<PartnerPage> uploadedFor(Shard, Term, std::string cursor, uint32_t limit) = 0;
 };
 
+// Bind one of these to a sending attempt (for example one DataLogSink
+// capability). Keep it alive for its callbacks. Never share it with a
+// retry, even if the first pieces match. Destruction abandons a partial.
+class PartnerAttempt {
+public:
+  PartnerAttempt() = default;
+  PartnerAttempt(const PartnerAttempt&) = delete;
+  PartnerAttempt& operator=(const PartnerAttempt&) = delete;
+  ~PartnerAttempt();
+  void abandon();
+
+private:
+  friend class PartnerLog;
+  bool started = false;
+  std::function<void()> release;
+};
+
 class PartnerLog {
 public:
   // Split small logs only at commit boundaries, applying singleRequestBytes
@@ -151,7 +169,10 @@ public:
   // independently. If transport queues the result, recheck at send too.
   // Verify each complete commit fits a conditional create before flush.
   // A full disk refuses new records and starts upload at once.
-  kj::Promise<PartnerReply> append(rpc::Append::Reader part, uint64_t nowMs);
+  // A null attempt accepts only whole, single-piece records. A known
+  // durable position can answer a retry without storing another partial.
+  kj::Promise<PartnerReply> append(rpc::Append::Reader part, uint64_t nowMs,
+      PartnerAttempt* attempt = nullptr);
   // Includes a verified initial bucket prefix for a stream starting mid-history.
   kj::Promise<void> uploaded(PartnerPosition, uint64_t nowMs);
   // Reclaim abandoned partial transfers after assemblyIdleMs.

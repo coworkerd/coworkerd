@@ -46,10 +46,11 @@ struct Record {
   uint64_t post = checksumBit | number;
   bool proven = number == 1;
   uint32_t wirePageSize = pageSize;
+  mutable std::shared_ptr<PartnerAttempt> sending = nullptr;
 
   kj::Promise<PartnerReply> send(PartnerLog& log, uint64_t now = 0,
       uint64_t offset = 0, uint64_t length = UINT64_MAX, uint64_t total = 0,
-      std::optional<uint64_t> wireOffset = {}) const {
+      std::optional<uint64_t> wireOffset = {}, bool anonymous = false) const {
     Message message;
     auto part = message.initRoot<rpc::Append>();
     auto pos = part.initPosition();
@@ -71,7 +72,12 @@ struct Record {
     part.setTotalBytes(total ? total : frames.size());
     auto chunk = std::string_view(frames).substr(offset, length);
     part.setFrames(kj::arrayPtr(reinterpret_cast<const kj::byte*>(chunk.data()), chunk.size()));
-    return log.append(part, now);  // The caller's message dies before any asynchronous read.
+    PartnerAttempt* attempt = nullptr;
+    if (!anonymous && (offset || chunk.size() != part.getTotalBytes())) {
+      if (!offset && !sending) sending = std::make_shared<PartnerAttempt>();
+      attempt = sending.get();
+    }
+    return log.append(part, now, attempt);  // The message dies before any asynchronous read.
   }
 };
 
@@ -168,10 +174,6 @@ struct Fake final: PartnerIO, TestCodec {
   std::vector<std::pair<Shard, Term>> fences;
   std::vector<std::pair<FileKey, std::string>> bucket;
   std::vector<FileKey> attempts;
-
-  static bool same(const auto& a, const auto& b) {
-    return a.database == b.database && a.shard == b.shard && a.term == b.term;
-  }
 
   static Key key(const PartnerPosition& pos) {
     return {{pos.database.object.namespaceId, pos.shard, pos.term},
@@ -385,11 +387,15 @@ void chunksAndRetries(kj::WaitScope& wait) {
   first.frames = frame(1, 0, 'a') + frame(2, 0, 'b') + frame(1, 2, 'c');
   refused(first.send(log, 0, 0, 100).wait(wait), PartnerReply::PENDING);
   refused(first.send(log, 0, 101).wait(wait), PartnerReply::INVALID);
+  first.sending.reset();
+  refused(first.send(log, 0, 0, 100).wait(wait), PartnerReply::PENDING);
   auto wrong = first;
   ++wrong.post;
   refused(wrong.send(log, 0, 100).wait(wait), PartnerReply::INVALID);
   KJ_REQUIRE(io.appends == 0);
   io.flush.hold = true;
+  first.sending.reset();
+  refused(first.send(log, 0, 0, 100).wait(wait), PartnerReply::PENDING);
   auto pending = first.send(log, 0, 100);
   auto retry = first;
   retry.frames = frame(1, 0, 'c') + frame(2, 2, 'b');
@@ -714,6 +720,78 @@ void compressedBatch(kj::WaitScope& wait) {
   KJ_REQUIRE(file.start == 1 && file.end == 2);
 }
 
+void overlappingAttempts(kj::WaitScope& wait) {
+  constexpr uint64_t piece = 24 + pageSize;
+  for (bool common : {false, true}) {
+    for (bool cancel : {false, true}) {
+      Fake io;
+      PartnerLog log("peer", io, 30000, io.limit, io);
+      confirmed(Record{1}.send(log).wait(wait), 1);
+      Record a{2}, b{2};
+      auto first = common ? frame(3, 0, 'c') : std::string();
+      auto count = common ? 3u : 2u;
+      a.frames = first + frame(1, 0, 'a') + frame(2, count, 'b');
+      b.frames = first + frame(2, 0, 'b') + frame(1, count, 'a');
+      refused(a.send(log, 1, 0, piece, 0, {}, true).wait(wait), PartnerReply::INVALID);
+      refused(a.send(log, 1, 0, piece).wait(wait), PartnerReply::PENDING);
+      refused(b.send(log, 2, 0, piece).wait(wait), PartnerReply::PENDING);
+      if (common) {
+        refused(b.send(log, 3, piece, piece).wait(wait), PartnerReply::PENDING);
+        refused(a.send(log, 4, piece, piece).wait(wait), PartnerReply::PENDING);
+      }
+      io.flush.hold = true;
+      auto offset = a.frames.size() - piece;
+      if (cancel) {
+        a.sending->abandon();
+        refused(a.send(log, 5, offset).wait(wait), PartnerReply::INVALID);
+        refused(a.send(log, 6, 0, piece).wait(wait), PartnerReply::INVALID);
+        KJ_REQUIRE(io.appends == 1);
+      }
+      std::optional<kj::Promise<PartnerReply>> original;
+      if (!cancel) original.emplace(a.send(log, 7, offset));
+      auto retry = b.send(log, 8, offset);
+      KJ_REQUIRE(!retry.poll(wait) && io.appends == 2 && io.unsynced.size() == 1);
+      KJ_REQUIRE(io.unsynced.begin()->second.payload.frames == (cancel ? b.frames : a.frames));
+      io.flush.release();
+      if (original) confirmed(original->wait(wait), 2);
+      confirmed(retry.wait(wait), 2);
+      KJ_REQUIRE(io.durable.size() == 2);
+      log.tick(90008).wait(wait);
+      auto& file = io.bucket.front().second;
+      std::map<uint32_t, std::string> pages;
+      io.read(file.size(), [&](uint64_t off, uint64_t len) { return file.substr(off, len); },
+          [&](uint32_t n, std::string_view image) { pages[n] = image; });
+      KJ_REQUIRE(pages.size() == count && pages.at(1) == std::string(pageSize, 'a'));
+      KJ_REQUIRE(pages.at(2) == std::string(pageSize, 'b'));
+      if (common) { KJ_REQUIRE(pages.at(3) == std::string(pageSize, 'c')); }
+    }
+  }
+}
+
+void abandonedAttempt(kj::WaitScope& wait) {
+  Fake io;
+  PartnerLimits limits;
+  limits.assemblyCount = 1;
+  PartnerLog log("peer", io, 30000, io.limit, io, limits);
+  Record first{1};
+  refused(first.send(log, 0, 0, 40).wait(wait), PartnerReply::PENDING);
+  auto wrong = first;
+  wrong.database = facet;
+  refused(wrong.send(log, 1, 40).wait(wait), PartnerReply::INVALID);
+  refused(first.send(log, 2, 40).wait(wait), PartnerReply::INVALID);
+  first.sending.reset();
+  refused(first.send(log, 3, 0, 40).wait(wait), PartnerReply::PENDING);
+  first.sending.reset();  // The connection released its capability.
+  refused(first.send(log, 4, 0, 40).wait(wait), PartnerReply::PENDING);
+  log.tick(90004).wait(wait);
+  refused(first.send(log, 90005, 0, 40).wait(wait), PartnerReply::INVALID);
+  refused(first.send(log, 90006, 40).wait(wait), PartnerReply::INVALID);
+  first.sending.reset();
+  refused(first.send(log, 90007, 0, 40).wait(wait), PartnerReply::PENDING);
+  confirmed(first.send(log, 90008, 40).wait(wait), 1);
+  KJ_REQUIRE(io.appends == 1);
+}
+
 void boundedTransfers(kj::WaitScope& wait) {
   Fake io;
   PartnerLimits limits;
@@ -726,18 +804,23 @@ void boundedTransfers(kj::WaitScope& wait) {
   refused(second.send(log, 2, 0, 10).wait(wait), PartnerReply::PENDING);
   refused(third.send(log, 3, 0, 1).wait(wait), PartnerReply::FULL);
   log.uploaded({db, shard.number, old, 1}, 4).wait(wait);
-  refused(first.send(log, 5, 0, 20).wait(wait), PartnerReply::PENDING);
+  refused(first.send(log, 5, 20).wait(wait), PartnerReply::INVALID);
+  first.sending.reset();
+  confirmed(first.send(log, 5, 0, 20).wait(wait), 1);
+  third.sending.reset();
   refused(third.send(log, 6, 0, 10).wait(wait), PartnerReply::PENDING);
   log.tick(41).wait(wait);
   refused(second.send(log, 41, 10, 5).wait(wait), PartnerReply::PENDING);
   log.tick(46).wait(wait);
   refused(third.send(log, 46, 10).wait(wait), PartnerReply::INVALID);
   confirmed(second.send(log, 46, 15).wait(wait), 1, facet);
-  confirmed(first.send(log, 46, 20).wait(wait), 1);
+  refused(first.send(log, 46, 20).wait(wait), PartnerReply::INVALID);
   KJ_REQUIRE(io.appends == 1);
+  std::vector<std::shared_ptr<PartnerAttempt>> held;
   for (uint32_t i = 1; i <= 1000; ++i) {
     Record r{1, {db.object, i + 50}};
     refused(r.send(log, 50, 0, 30).wait(wait), PartnerReply::PENDING);
+    held.push_back(r.sending);
     log.uploaded({r.database, shard.number, old, 1}, 51).wait(wait);
   }
   KJ_REQUIRE(io.appends == 1 && io.durable.size() == 1);
@@ -745,9 +828,12 @@ void boundedTransfers(kj::WaitScope& wait) {
   Fake byCount;
   limits.assemblyCount = 1;
   PartnerLog one("peer", byCount, 30000, byCount.limit, byCount, limits);
+  first.sending.reset();
+  second.sending.reset();
   refused(first.send(one, 0, 0, 1).wait(wait), PartnerReply::PENDING);
   refused(second.send(one, 0, 0, 1).wait(wait), PartnerReply::FULL);
   one.tick(40).wait(wait);
+  second.sending.reset();
   refused(second.send(one, 40, 0, 1).wait(wait), PartnerReply::PENDING);
 }
 
@@ -1284,6 +1370,7 @@ void largeChunks(kj::WaitScope& wait) {
   while (large.frames.size() < chunk) large.frames += frame(1, 0, 'a');
   large.frames += frame(1, 1, 'x');
   refused(large.send(log, 0, 0, chunk + 1).wait(wait), PartnerReply::INVALID);
+  large.sending.reset();
   refused(large.send(log, 0, 0, chunk).wait(wait), PartnerReply::PENDING);
   KJ_REQUIRE(io.appends == 0);
   confirmed(large.send(log, 0, chunk).wait(wait), 1);
@@ -1427,6 +1514,8 @@ void provenPrefix(kj::WaitScope& wait) {
     auto changed = jump;
     changed.proven = false;
     refused(changed.send(log, 2, 50).wait(wait), PartnerReply::INVALID);
+    jump.sending.reset();
+    refused(jump.send(log, 2, 0, 50).wait(wait), PartnerReply::PENDING);
     confirmed(jump.send(log, 2, 50).wait(wait), 7);
     KJ_REQUIRE(io.durable.size() == 1 && io.streams.front().uploadedThrough == 6);
     KJ_REQUIRE(io.durable.begin()->second.number == 7);
@@ -1668,6 +1757,8 @@ int main() {
   checksumAcrossSplits(wait);
   indexedDrains(wait);
   compressedBatch(wait);
+  overlappingAttempts(wait);
+  abandonedAttempt(wait);
   boundedTransfers(wait);
   ambiguousCreate(wait);
   noticeDuringHint(wait);

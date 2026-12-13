@@ -62,7 +62,7 @@ std::string_view bytes(Append part) {
 
 struct Partial {
   Metadata meta;
-  uint64_t total, lastPiece;
+  uint64_t number, total, lastPiece;
   std::string frames;
 };
 
@@ -101,7 +101,7 @@ struct Writing {
 };
 
 struct Stream {
-  std::map<uint64_t, Partial> parts;
+  std::map<PartnerAttempt*, Partial> parts;
   std::map<uint64_t, Writing> writing;
   std::optional<kj::ForkedPromise<void>> uploading;
   std::optional<kj::ForkedPromise<void>> trimming;
@@ -187,17 +187,20 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
     return load(std::move(key), recovery ? &*recovery : nullptr);
   }
 
-  void discard(Stream& stream, uint64_t n) {
-    auto it = stream.parts.find(n);
+  void discard(Stream& stream, PartnerAttempt* attempt) {
+    auto it = stream.parts.find(attempt);
     if (it == stream.parts.end()) return;
+    attempt->release = nullptr;
     reservedBytes -= it->second.total;
     --partialCount;
     stream.parts.erase(it);
   }
 
   void discardThrough(Stream& stream, uint64_t n) {
-    while (!stream.parts.empty() && stream.parts.begin()->first <= n)
-      discard(stream, stream.parts.begin()->first);
+    for (auto it = stream.parts.begin(); it != stream.parts.end();) {
+      auto& [attempt, part] = *it++;
+      if (part.number <= n) discard(stream, attempt);
+    }
   }
 
   void expire(uint64_t now) {
@@ -205,8 +208,8 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
     for (auto it = streams.begin(); it != streams.end();) {
       auto& [id, stream] = *it++;
       for (auto p = stream.parts.begin(); p != stream.parts.end();) {
-        auto& [n, part] = *p++;
-        if (now >= part.lastPiece && now - part.lastPiece >= limits.assemblyIdleMs) discard(stream, n);
+        auto& [attempt, part] = *p++;
+        if (now >= part.lastPiece && now - part.lastPiece >= limits.assemblyIdleMs) discard(stream, attempt);
       }
       release(id, stream);
     }
@@ -231,7 +234,9 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
     return result;
   }
 
-  kj::Promise<PartnerReply> append(Append part, uint64_t now) {
+  kj::Promise<PartnerReply> append(Append part, uint64_t now, PartnerAttempt* attempt) {
+    bool keep = false;
+    KJ_DEFER(if (attempt && !keep) attempt->abandon());
     if (stopping || io.admissionClosed()) return PartnerReply{PartnerReply::ADMISSION_CLOSED, {}};
     auto p = part.getPosition();
     auto n = p.getCommit();
@@ -256,15 +261,20 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
       return PartnerReply{PartnerReply::FULL, {}};
     }
 
+    if (attempt) {
+      if (offset == 0 && attempt->started) return invalid;
+      if (offset != 0 && !attempt->release) return invalid;
+      attempt->started = true;
+    } else if (chunk.size() != total) {
+      return invalid;
+    }
     auto& [id, stream] = lookup(std::move(key));
     ++stream.users;
     KJ_DEFER(--stream.users; release(id, stream));
     discardThrough(stream, stream.through);
-    // A multi-piece retry cannot change a durable position. Retain no
-    // payload and return that position only on the final piece.
     if (n <= stream.through && chunk.size() != total) {
-      if (offset + chunk.size() == total) return stream.reply(id, n);
-      return PartnerReply{PartnerReply::PENDING, {}};
+      if (offset != 0) return invalid;  // Covered while an older send was incomplete.
+      return stream.reply(id, n);
     }
     auto meta = metadata(part);
     // An outstanding write is not a durable position. A later piece of
@@ -273,24 +283,34 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
       return PartnerReply{PartnerReply::OUT_OF_ORDER, {}, id.position(stream.through)};
     std::string assembled;
     if (offset == 0) {
-      discard(stream, n);
       if (chunk.size() != total) {
         if (partialCount >= limits.assemblyCount || total > limits.assemblyBytes - reservedBytes)
           return PartnerReply{PartnerReply::FULL, {}};
-        stream.parts.emplace(n, Partial{meta, total, now, std::string(chunk)});
+        attempt->release = [this, owner = std::weak_ptr(epoch), key = id, attempt] {
+          if (owner.expired()) return;
+          auto it = streams.find(key);
+          if (it == streams.end()) return;
+          discard(it->second, attempt);
+          release(it->first, it->second);
+        };
+        stream.parts.emplace(attempt, Partial{meta, n, total, now, std::string(chunk)});
+        keep = true;
         reservedBytes += total;
         ++partialCount;
         return PartnerReply{PartnerReply::PENDING, {}};
       }
     } else {
-      auto it = stream.parts.find(n);
-      if (it == stream.parts.end() || it->second.meta != meta ||
+      auto it = stream.parts.find(attempt);
+      if (it == stream.parts.end() || it->second.number != n || it->second.meta != meta ||
           it->second.total != total || it->second.frames.size() != offset) return invalid;
       it->second.frames.append(chunk);
       it->second.lastPiece = now;
-      if (it->second.frames.size() < total) return PartnerReply{PartnerReply::PENDING, {}};
+      if (it->second.frames.size() < total) {
+        keep = true;
+        return PartnerReply{PartnerReply::PENDING, {}};
+      }
       assembled = std::move(it->second.frames);
-      discard(stream, n);
+      discard(stream, attempt);
       chunk = assembled;
     }
 
@@ -585,15 +605,25 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
   }
 };
 
+PartnerAttempt::~PartnerAttempt() { abandon(); }
+
+void PartnerAttempt::abandon() {
+  started = true;
+  if (auto remove = std::exchange(release, {})) remove();
+}
+
 PartnerLog::PartnerLog(std::string nodeId, PartnerIO& io, uint64_t interval, uint64_t limit,
     const ltx::Codec& codec, PartnerLimits limits)
     : state(std::make_unique<State>(std::move(nodeId), io, interval, limit, codec, limits)) {}
 PartnerLog::~PartnerLog() = default;
 
-kj::Promise<PartnerReply> PartnerLog::append(Append part, uint64_t nowMs) {
-  if (!state->io.membershipValid()) return PartnerReply{PartnerReply::LEASE_EXPIRED, {}};
+kj::Promise<PartnerReply> PartnerLog::append(Append part, uint64_t nowMs, PartnerAttempt* attempt) {
+  if (!state->io.membershipValid()) {
+    if (attempt) attempt->abandon();
+    return PartnerReply{PartnerReply::LEASE_EXPIRED, {}};
+  }
   // Check at the consumer end of each branch, never on the shared flush.
-  return kj::evalNow([&] { return state->append(part, nowMs); }).then(
+  return kj::evalNow([&] { return state->append(part, nowMs, attempt); }).then(
       [epoch = std::weak_ptr(state->epoch)](PartnerReply reply) {
     auto current = epoch.lock();
     if (reply.cumulative && (!current || !current->io.membershipValid()))
