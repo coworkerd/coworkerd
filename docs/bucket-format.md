@@ -203,6 +203,14 @@ A claim is `hostnames/<hostname>/<sequence>` holding the tenant id and a random 
 each hostname with its random claim number and the intended sequence. It preserves both across unrelated
 edits so that another writer can resume the attempt. The manifest comes first and the claim last.
 
+The hostname and sequence come from the key. The claim body has these JSON fields.
+
+| Field | Value |
+| --- | --- |
+| `format` | Number 1 for this claim encoding |
+| `tenantId` | The tenant id string of section 8 |
+| `number` | A nonempty string carrying the random claim number, identical to the one in the manifest |
+
 1. To add a hostname, read the claim with the largest sequence k, then the manifest of the tenant it names (in
    this order). If that manifest lists the hostname with that claim's number and the tenant is another one,
    refuse: the hostname is taken.

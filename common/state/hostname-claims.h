@@ -22,6 +22,19 @@ std::string encodeClaim(const Claim&);
 std::optional<Claim> decodeClaim(const HostnameKey&, std::string_view);
 bool ownsHostname(const Claim& latest, const Manifest& current);
 
+// Shared by readers and by ClaimStore::largest. A missing hint or claim
+// is nullopt. Corrupt facts and failed requests reject the promise.
+// startAfter applies only to the first page. Continue even past empty pages.
+class ClaimDirectory {
+public:
+  virtual ~ClaimDirectory() = default;
+  virtual kj::Promise<std::optional<uint64_t>> hint(std::string hostname) = 0;
+  virtual kj::Promise<ObjectListingPage> listPage(std::string prefix, std::string startAfter,
+      std::string token) = 0;
+  virtual kj::Promise<std::optional<Claim>> readClaim(std::string hostname, uint64_t sequence) = 0;
+};
+kj::Promise<std::optional<Claim>> largestClaim(ClaimDirectory&, std::string hostname);
+
 enum class ClaimResult { CLAIMED, TAKEN, RELEASED, PENDING };
 class ClaimStore {
 public:
@@ -46,6 +59,10 @@ public:
   virtual kj::Promise<bool> createOnce(Claim) = 0;
   virtual kj::Promise<void> publishHints(Claim) = 0;
 };
+
+// A verified claim may be reused while its pair is still present. Invalidate
+// a miss on the post-claim change even if the manifest revision is unchanged.
+kj::Promise<std::optional<Claim>> resolveHostname(ClaimStore&, std::string hostname);
 
 // Reject the default hostname. Read largest then its manifest. Adding a
 // name already held by the tenant changes nothing. Otherwise list a single
