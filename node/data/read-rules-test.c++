@@ -64,6 +64,8 @@ void choices() {
 
   auto plan = read({image(2), small(3, 5), merge(1, 5), image(2, t2), merge(3, 5, t2), small(3, 5, t2)});
   check(plan.snapshot == image(2, t2) && plan.logs == std::vector{merge(3, 5, t2)}, "equal histories");
+  check(fileName(plan.logs.front()) ==
+      "log/1/0000000000000003-0000000000000005-00000001-0000000000000002.ltx", "exact merge name");
   check(read({merge(1, 2), small(1, 4)}).logs == std::vector{small(1, 4)}, "level before greater end");
   // Match the start across levels, even when the overlap is a merge.
   for (auto overlap : {small(1, 5), merge(1, 5)}) {
@@ -151,7 +153,7 @@ void lines() {
 
 void checksums() {
   const auto base = image(2), middle = merge(2, 4), tail = small(5, 5);
-  // The exact join takes priority over the longer log.
+  // The shorter log has the higher term.
   auto plan = read({tail, middle, base, small(3, 3, t2)});
   const auto join = small(3, 3, t2);
   std::vector<Verification> evidence{{true, 0, 20, 20}, {true, 20, 30, 30},
@@ -194,6 +196,7 @@ void coverage() {
   CoverageState state{ListedFile{snapshot, 0, 0}, ListedFile{merged, 33, 44}, {own, first},
       ListedFile{own, 55, 66}};
   const ListedFile replacements[]{{snapshot, 11, 22}, {merged, 33, 44}};
+  state.replacements = {replacements[0], replacements[1]};
   check(coveredFiles(replacements, t2, state).empty(), "cover removed itself");
   const ListedFile page[]{{old, 1, 999}, {image(4), 1, 999}, {small(2, 3), 2, 999},
       {merge(1, 4), 3, 999}, {own, 4, 999}, {small(5, 8, t2), 5, 999}, {merge(6, 7, t2), 6, 999},
@@ -225,7 +228,7 @@ void coverage() {
   const ListedFile lateMerge[]{{small(1, 1), 1, 2}, {merge(1, 3), 5, 6}};
   cursor = {{}, {}, {cut(2, t2, t1), first}, {}, {lateMerge[1]}};
   check(coveredFiles(lateMerge, t2, cursor).empty(), "excluded merge crossed a cut");
-  cursor = {ListedFile{image(1, t2), 7, 8}, ListedFile{merge(1, 3), 5, 6}, {}, {}};
+  cursor = {{}, {}, {}, {}, {{image(1, t2), 7, 8}, {merge(1, 3), 5, 6}}};
   const ListedFile beyond[]{{small(2, 2, t2), 8, 9}};
   check(coveredFiles(beyond, t2, cursor).empty(), "excluded merge crossed a snapshot");
 
@@ -577,9 +580,9 @@ struct Model {
     // Compare the whole deletion set with the writer's table before
     // choosing any one deletion. The two file kinds sort separately.
     CoverageState state{};
-    if (has(combined)) state.merged = ListedFile{combined, 1, 2};
-    if (has(full)) state.snapshot = ListedFile{full, 1, 2};
-    else if (has(early)) state.snapshot = ListedFile{early, 1, 2};
+    for (auto file : {combined, early, full}) {
+      if (has(file)) state.replacements.push_back({file, 1, 2});
+    }
     std::vector<ListedFile> page;
     for (const auto& entry : bucket) page.push_back({*parseFileName(entry.first), 1, 2});
     auto covered = coveredFiles(page, t1, state);
@@ -733,6 +736,11 @@ void delayedSnapshotCut() {
   auto result = coveredFiles(page, t5, state);
   check(result.size() == 1 && result.front().outsideChain && result.front().replacement.file == fifth,
       "impossible predecessor kept behind a missing link");
+  const ListedFile earlier[]{{cut(1, t3), 1, 2}, {cut(1, t4), 1, 2}};
+  CoverageState tight{{}, {}, {fifth}, ListedFile{fifth}};
+  auto outside = coveredFiles(earlier, t5, tight);
+  check(outside.size() == 1 && outside.front().obsolete == earlier[0].file &&
+      outside.front().outsideChain, "no space for missing predecessor");
 }
 
 void singlePublication() {
@@ -742,6 +750,19 @@ void singlePublication() {
   auto result = coveredFiles(page, t2, state);
   check(result.size() == 3 && result.front().replacement.file == current.file &&
       result.front().replacement.lastModifiedUnixMs == 6, "single publication trusted an excluded merge");
+  CoverageState both{current, page[1]};
+  both.retentionMs = 7;
+  bool rejected = false;
+  try {
+    coveredFiles(page, t2, both);
+  } catch (const std::invalid_argument&) {
+    rejected = true;
+  }
+  check(rejected, "two publication slots bypassed an earlier snapshot");
+  both.replacements = {current, page[1], page[2]};
+  result = coveredFiles(page, t2, both);
+  check(!result.empty() && result.front().replacement.file == current.file &&
+      result.front().range == Retention::KEPT, "early deletion using an excluded merge");
 }
 
 void boundedHistory() {

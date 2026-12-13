@@ -138,8 +138,9 @@ struct CoverageCursor {
 // order, supply the counting cut chain and all listed snapshots and
 // merged logs, including those not chosen for replay. Keep no raw pages.
 // Fill replacements across pages before the first call. For a single
-// publication without a full scan, snapshot or merged supplies that
-// replacement. Reset cursor before changing evidence, term or period.
+// publication without a full scan, supply only snapshot or only merged.
+// Supplying both without replacements throws invalid_argument. Reset
+// cursor before changing evidence, term or period.
 struct CoverageState {
   std::optional<ListedFile> snapshot, merged;
   // Seed from the verified plan after our cut is present. An incomplete

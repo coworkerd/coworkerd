@@ -168,8 +168,12 @@ bool outside(const CoverageState& state, const File& file, Term owner) {
   const auto& chain = state.cutChain;
   if (!state.ownCut || chain.empty() || state.ownCut->file != chain.front() ||
       chain.front().term > owner || file.term >= chain.front().term) return false;
-  if (chain.back().previousCut && file.term <= *chain.back().previousCut &&
-      file.start < chain.back().start) return false;
+  auto missing = chain.back().previousCut;
+  if (missing && file.term <= *missing && file.start < chain.back().start) {
+    // A cut below the missing term needs a position for that term
+    // strictly between its own start and the last known start.
+    if (file.term == *missing || chain.back().start - file.start >= 2) return false;
+  }
   auto it = std::lower_bound(chain.begin(), chain.end(), file.term,
       [](const File& cut, Term term) { return cut.term > term; });
   return it == chain.end() || it->term != file.term;
@@ -364,6 +368,8 @@ std::vector<Covered> coveredFiles(std::span<const ListedFile> page, Term owner, 
     if (state.replacements.empty()) {
       // A single publication can also supply the cover directly. Keep
       // both clocks together when its exact name is on this page.
+      if (state.snapshot && state.merged)
+        throw std::invalid_argument("multiple publications require a complete replacement scan");
       for (auto slot : {&state.snapshot, &state.merged}) {
         if (!*slot) continue;
         for (const auto& item : page) {
