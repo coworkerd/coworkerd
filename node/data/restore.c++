@@ -22,44 +22,40 @@ std::optional<Bookmark> restorePoint(const Database& database, std::span<const K
 
 namespace restore_detail {
 
-kj::Promise<void> Capture::append(RestoreSource::Page page) {
-  if (page.empty()) co_return;
-  if (page.size() > PAGE_SIZE) throw std::length_error("oversized restore batch");
-  co_await storage->append(std::move(page));
+kj::Promise<void> Capture::flush() {
+  if (pending.empty()) co_return;
+  lastSize = pending.size();
+  co_await storage->append(std::exchange(pending, {}));
   ++pages;
 }
 
 kj::Promise<RestoreSource::Page> Capture::read(std::size_t index) const {
   auto page = co_await storage->read(index);
-  if (page.empty() || page.size() > PAGE_SIZE) throw std::runtime_error("invalid restore scratch page");
+  auto expected = index + 1 == pages ? lastSize : PAGE_SIZE;
+  if (page.size() != expected) throw std::runtime_error("incomplete restore scratch page");
   co_return page;
 }
 
 kj::Promise<bool> sameListing(const Capture& a, const Capture& b) {
   // Compare every name, including unknown ones. Page boundaries and store
   // dates may advance. The second complete scan supplies the evidence.
-  std::size_t next = 0, offset = 0;
-  RestoreSource::Page previous;
+  if (a.pages != b.pages || a.lastSize != b.lastSize) co_return false;
   for (std::size_t i = 0; i < b.pages; ++i) {
-    auto page = co_await b.read(i);
-    for (const auto& row : page) {
-      if (offset == previous.size()) {
-        if (next == a.pages) co_return false;
-        previous = co_await a.read(next++);
-        offset = 0;
-      }
-      const auto& x = previous[offset++].object;
-      const auto& y = row.object;
+    auto previous = co_await a.read(i);
+    auto current = co_await b.read(i);
+    for (std::size_t j = 0; j < current.size(); ++j) {
+      const auto& x = previous[j].object;
+      const auto& y = current[j].object;
       if (x.key != y.key || x.etag != y.etag || x.lastModifiedUnixMs != y.lastModifiedUnixMs) co_return false;
     }
   }
-  co_return next == a.pages && offset == previous.size();
+  co_return true;
 }
 
 kj::Promise<void> appendPage(Capture& capture, ObjectListingPage& page, std::string_view prefix,
     std::string& last) {
   if (!page.commonPrefixes.empty()) throw std::runtime_error("incomplete restore directory");
-  RestoreSource::Page batch;
+  auto& batch = capture.pending;
   for (auto& item : page.objects) {
     if (!item.key.starts_with(prefix)) throw std::runtime_error("restore listing outside database");
     item.key.erase(0, prefix.size());
@@ -68,12 +64,8 @@ kj::Promise<void> appendPage(Capture& capture, ObjectListingPage& page, std::str
     last = item.key;
     item.pageDateUnixMs = page.dateUnixMs;
     batch.push_back({std::move(item), parseFileName(last)});
-    if (batch.size() == PAGE_SIZE) {
-      co_await capture.append(std::move(batch));
-      batch.clear();
-    }
+    if (batch.size() == PAGE_SIZE) co_await capture.flush();
   }
-  co_await capture.append(std::move(batch));
 }
 
 // The skeleton planner accepts the two groups in one pass. The shared
@@ -144,7 +136,6 @@ kj::Promise<std::optional<RestoreRequest>> resolve(RestoreSource& source, std::u
       files.push_back({*row.file, row.object.lastModifiedUnixMs, row.object.pageDateUnixMs});
       rows.push_back(&row);
     }
-    RestoreSource::Page kept;
     for (std::size_t start = 0; start < files.size();) {
       // A wide page can span too many competing merges. Retry a smaller
       // query over the same evidence. A single-file overflow fails closed.
@@ -167,11 +158,12 @@ kj::Promise<std::optional<RestoreRequest>> resolve(RestoreSource& source, std::u
         if (target && row.end.unixMs > *target) continue;
         row.replayOnly = filter->replayOnly.contains(name);
         if (!row.replayOnly) lastEligible = std::max(lastEligible, file.end);
-        kept.push_back(std::move(row));
+        candidates.pending.push_back(std::move(row));
+        if (candidates.pending.size() == PAGE_SIZE) co_await candidates.flush();
       }
     }
-    co_await candidates.append(std::move(kept));
   }
+  co_await candidates.flush();
   if (!lastEligible) co_return std::nullopt;
   listing.storage.reset();
 

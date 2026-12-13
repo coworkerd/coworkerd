@@ -88,8 +88,11 @@ inline constexpr std::size_t PAGE_SIZE = 1000;
 
 struct Capture {
   std::unique_ptr<RestoreSource::Scratch> storage;
-  std::size_t pages = 0;
-  kj::Promise<void> append(RestoreSource::Page page);
+  // Repack across source page boundaries. All scratch pages except
+  // the last are full, so two counts suffice to detect a short read.
+  std::size_t pages = 0, lastSize = 0;
+  RestoreSource::Page pending;
+  kj::Promise<void> flush();
   kj::Promise<RestoreSource::Page> read(std::size_t index) const;
 };
 
@@ -189,6 +192,7 @@ kj::Promise<std::optional<RestoreRequest>> selectRestore(RestoreSource& source, 
       co_await restore_detail::appendPage(current, page, prefix, last);
       token = std::move(page.nextToken);
     } while (!token.empty());
+    co_await current.flush();
     if (previous && (co_await restore_detail::sameListing(*previous, current))) {
       previous.reset();
       co_return co_await restore_detail::resolve(source, rules.newPlanner(), rules.newPlanner(),

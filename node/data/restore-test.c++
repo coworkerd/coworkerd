@@ -177,7 +177,7 @@ struct Store final: RestoreSource {
   // Model the adapter's private storage in memory. Count page sizes and
   // live captures independently of the source's listing responses.
   size_t live = 0, peak = 0, largest = 0;
-  bool failRead = false;
+  bool failRead = false, truncate = false;
   struct Memory final: Scratch {
     Store& store;
     std::vector<Page> pages;
@@ -193,7 +193,9 @@ struct Store final: RestoreSource {
     }
     kj::Promise<Page> read(size_t index) override {
       if (store.failRead) throw std::runtime_error("scratch unavailable");
-      return Page(pages.at(index));
+      auto page = pages.at(index);
+      if (store.truncate && page.size() > 1) page.pop_back();
+      return page;
     }
   };
   std::unique_ptr<Scratch> newScratch() override { return std::make_unique<Memory>(*this); }
@@ -502,15 +504,19 @@ void largeHistory(kj::WaitScope& wait) {
   }
 }
 
-void scratchFailure(kj::WaitScope& wait) {
+void scratchFailure(kj::WaitScope& wait, bool truncate) {
+  // Both captures lose the same suffix. Comparing only the rows
+  // returned by scratch would accept the partial history through 1.
   Store store;
-  store.page({first}, 1);
-  store.page({first}, 2);
-  store.failRead = true;
+  store.page({first, second}, 10);
+  store.page({first, second}, 11);
+  store.truncate = truncate;
+  store.failRead = !truncate;
+  auto expected = truncate ? "incomplete restore scratch page" : "scratch unavailable";
   try {
     store.lookup(wait, 10);
   } catch (const kj::Exception& e) {
-    check(std::string_view(e.getDescription().cStr()).find("scratch unavailable") != std::string_view::npos &&
+    check(std::string_view(e.getDescription().cStr()).find(expected) != std::string_view::npos &&
         store.live == 0 && store.inspected.empty(), "partial lookup after failed scratch read");
     return;
   }
@@ -631,7 +637,8 @@ int main() {
   retention(wait);
   requests(wait);
   narrowQuery(wait);
-  scratchFailure(wait);
+  scratchFailure(wait, false);
+  scratchFailure(wait, true);
   largeHistory(wait);
   scans(wait);
   writerOrders(wait);
