@@ -106,13 +106,13 @@ struct Objects {
 struct Store: BucketCredentials<Objects> {
   explicit Store(Objects& objects): BucketCredentials(objects) {}
   Token next = synthetic('a');
-  bool live = true, uncertain = false;
+  bool live = true, deleted = false, uncertain = false;
   std::vector<std::string> status;
   Token generate(std::string) override { return next; }
   kj::Promise<bool> active(std::string id) override {
     status.push_back(id);
     if (uncertain) failStorage("tenant unavailable");
-    return live && id == TENANT;
+    return live && !deleted && id == TENANT;
   }
 };
 
@@ -141,6 +141,8 @@ void codecs() {
       read->expiresUnixMs == UINT64_MAX && encodeCredential(*read) == bytes, "key round trip");
   check(decodeCredential(replace(bytes, "{", "{\"extra\":[1],")).has_value(), "optional field");
   check(!decodeCredential(replace(bytes, "\"format\":1", "\"format\":2")), "unknown credential format");
+  // Both orders matter. A first-field reader would accept the valid scope first.
+  check(!decodeCredential(replace(bytes, "}", ",\"scope\":\"admin\"}")), "duplicate scope after valid scope");
   for (auto bad : {replace(bytes, "{", "{\"scope\":\"ignored\","), replace(bytes, SCOPE, "admin"),
           replace(bytes, "secretHash", "absent"), replace(bytes, key.secretHash, "bad"),
           replace(bytes, "description", "absent"), replace(bytes, "createdUnixMs", "other"),
@@ -151,6 +153,7 @@ void codecs() {
     check(!decodeCredential(bad), "bad credential decoded");
   }
   auto revoked = encodeRevocation(mark(token, UINT64_MAX));
+  check(!decodeRevocation(replace(revoked, "}", ",\"revokedUnixMs\":\"1\"}")), "duplicate revocation time");
   auto decoded = decodeRevocation(revoked);
   check(decoded && decoded->revokedUnixMs == UINT64_MAX && encodeRevocation(*decoded) == revoked,
       "mark round trip");
@@ -367,12 +370,11 @@ void lateCreates(kj::WaitScope& wait) {
       check(!requests.back().poll(wait) && objects.writes.size() == requests.size(), "create did not suspend");
     }
     bool delivered[2]{};
-    bool deleted = false;
     for (int step : steps) {
       if (step < 2) {
         release[step]->fulfill();
         auto finish = [&] { return requests[step].wait(wait); };
-        if (store.live) check(finish().keyId == tokens[step].keyId, "wrong delayed result");
+        if (store.live && !store.deleted) check(finish().keyId == tokens[step].keyId, "wrong delayed result");
         else rejected(finish);
         delivered[step] = true;
       } else if (step == 2) {
@@ -380,14 +382,15 @@ void lateCreates(kj::WaitScope& wait) {
       } else if (step == 3) {
         removeCredentials(store, TENANT, 1).wait(wait);
       } else {
-        deleted = true;
+        store.deleted = true;
+        store.live = true;  // A late active manifest cannot undo the permanent mark.
       }
       for (int i : {0, 1}) {
-        check(verify(store, tokens[i], SCOPE, 2).wait(wait).has_value() == (store.live && delivered[i]),
+        check(verify(store, tokens[i], SCOPE, 2).wait(wait).has_value() == (store.live && !store.deleted && delivered[i]),
             "late create served a closed tenant");
       }
     }
-    check(deleted, "missing deletion mark");
+    check(store.deleted, "missing deletion mark");
     removeCredentials(store, TENANT, 1).wait(wait);
     check(objects.bytes.empty(), "late create survived the next purge");
   } while (std::next_permutation(steps.begin(), steps.end()));
@@ -457,8 +460,8 @@ int main() {
     pages(wait);
     lateCreates(wait);
     orders(wait);
-  } catch (const kj::Exception& error) {
-    std::fprintf(stderr, "credential test exception: %s\n", error.getDescription().cStr());
+  } catch (const kj::Exception&) {
+    std::fprintf(stderr, "unexpected credential exception\n");
     return 1;
   } catch (const std::exception& error) {
     std::fprintf(stderr, "%s\n", error.what());
