@@ -15,6 +15,9 @@ class ObjectStore;
 // docs/durable-data-format.md §§2, 4.1, 6.3 steps 5–6, 11. The database decides
 // whether an alarm fires. A stale hint can only cause an extra wake-up.
 // Resolve cold tenants by registration (docs/bucket-format.md §§7.2, 9).
+// Maintain an alarm-wake/by-owner/ locator for each shard with hints.
+// Its successor can discover work without a request. A locator never
+// grants ownership. Check the term before publishing or dispatching.
 namespace coworkerd::data {
 
 // After OPEN the fake records each database visited and supplies the actual

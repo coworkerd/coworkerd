@@ -36,7 +36,8 @@ class RetirementStore {
 public:
   virtual ~RetirementStore() = default;
   // Simulate retries, a late member and interrupted cleanup. The immutable
-  // record wins even if the member is still listed. Preserve hourly usage.
+  // record wins even if the member is still listed. The retired node stops
+  // permanently when it sees its own record. Preserve hourly usage.
   virtual kj::Promise<Retirement> createOnce(Retirement) = 0;
   virtual kj::Promise<bool> retired(std::string nodeId) = 0;
   virtual kj::Promise<void> removeMembership(std::string nodeId) = 0;

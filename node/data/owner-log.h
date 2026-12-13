@@ -13,7 +13,7 @@
 #include <string>
 #include <vector>
 
-// docs/durable-data-format.md §§4.1, 4.3, 6.1, 8. One stream per database.
+// docs/durable-data-format.md §§2, 4.1, 4.3, 6.1, 6.5, 8, 11. One stream per database.
 // Admission precedes SQLite commit. After admission, a timeout changes the
 // client's result only. Resend the same pages and checksums under that number.
 namespace coworkerd::data {
@@ -53,11 +53,19 @@ public:
   // The complete recoverable record, including framing and metadata.
   virtual uint64_t recordBytes(const CommitFrames&) const = 0;
   virtual kj::Promise<void> flush(const Commit&) = 0;
+  // Skip database zero. The adapter assigns the facet number and retains
+  // its parent number and name. It creates the entry only if absent and
+  // checks the exact entry on retry. It marks deletion before removing
+  // files. Until registration succeeds, expose no commits from this facet
+  // through send, retransmission or unuploaded, including later commits.
+  virtual kj::Promise<void> ensureFacet(Database, Term) = 0;
   virtual kj::Promise<void> send(std::string partner, const Commit&) = 0;
   virtual void uploaded(std::string partner, const Database&, Term, uint64_t through) = 0;
   virtual uint64_t monotonicMs() const = 0;
   virtual kj::Promise<void> waitUntil(uint64_t monotonicDeadlineMs) = 0;
-  // Recheck on every asynchronous resumption before sending or confirming.
+  // Recheck on every asynchronous resumption and immediately before a
+  // confirmation, including one from bucket coverage. Judge the owner's
+  // own membership epoch on its lease clock (docs/cluster-state.md §3).
   virtual bool openAndLeased(const TermRecord&) const = 0;
   // Retain the preimage at through until checksum processing is complete.
   virtual std::string oldPage(uint64_t through, uint32_t page) = 0;
@@ -76,6 +84,8 @@ public:
   Pending pending() const;
   Admission reserve(uint64_t recordBytes) override;
   // Allocate the next number once, update checksums, persist, then send.
+  // A facet's registry entry must exist before its first commit leaves the
+  // owner (§2). Its number exceeds all prior numbers, including deleted ones.
   // With no partners a local flush suffices. Otherwise count only distinct
   // term partners' cumulative confirmations or a verified bucket prefix.
   // Cancelling a request cannot cancel retransmission of a sent commit.

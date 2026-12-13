@@ -27,7 +27,7 @@ struct TermRecord {
   Shard shard;
   uint64_t number;
   Member owner;
-  std::string instance, nonce, reason;
+  std::string instance, nonce, reason;  // fresh nonce per create, preserved on read-back
   uint64_t acquiredAtUnixMs;
   std::optional<Member> previousOwner;
   uint64_t previousTerm;
@@ -59,6 +59,11 @@ struct Connection {
 std::vector<std::string> choosePartners(std::span<const Member> bucketMembersInShardOrder,
     std::string_view owner, std::span<const Connection>, uint32_t count);
 
+// First member after the lost owner in shard order. A protected restart
+// still counts as present. A retired node is never a member.
+std::optional<Member> successor(std::span<const std::string> shardOrder,
+    std::string_view lostOwner, std::span<const Member> bucketMembers);
+
 // With writes pending and too few confirmations, replace missing partners
 // after silence exceeds the membership loss bound. An announced stop that
 // would break quorum triggers immediate replacement. Keep dispensable silent
@@ -87,7 +92,9 @@ struct Takeover {
 
 // The store fake schedules late creates and races. Creation is conditional.
 // createStart returns the actual winner. Check the bucket marker and features
-// at term creation, and active registration on both sides of the create.
+// at term creation, and active registration for the expected tenant on
+// both sides of the create. A deletion mark precludes OPEN. Resolve a
+// lost create reply by comparing the exact proposal, including its nonce.
 class TermStore {
 public:
   virtual ~TermStore() = default;
@@ -98,8 +105,9 @@ public:
   virtual kj::Promise<bool> createTerm(TermRecord) = 0;
   virtual kj::Promise<Start> createStart(Shard, uint64_t term, Start) = 0;
   virtual kj::Promise<bool> released(Shard, uint64_t term) = 0;
-  // Only an explicit declaration of permanent loss can waive a missing
-  // recovery answer. Membership loss alone never supplies such evidence.
+  // A retirement record is the only evidence that substitutes for a
+  // missing answer. Count that recorded partner once with no databases.
+  // Membership loss alone never supplies such evidence (§6.3).
   virtual kj::Promise<bool> declaredLost(std::string nodeId) = 0;
 };
 class TermPartners {

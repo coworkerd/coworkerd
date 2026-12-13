@@ -30,8 +30,9 @@ struct KeptFile {
 std::optional<Bookmark> restorePoint(const Database&, std::span<const KeptFile> page, int64_t targetUnixMs,
     std::optional<Bookmark> best);
 
-// Fake a lost answer at every step. reserve registers a random target and
-// commits the restoring entry before any data is written. A retry recovers
+// Fake a lost answer at every step. Require source and target in the
+// same tenant. Register a random target and commit the restoring entry
+// before writing any data. A retry recovers
 // that same id for the same source and intent. Reject a different intent
 // and recheck the reservation before activation. Never serve an entry marked as
 // restoring. Only after replay and verification reach the bookmark may

@@ -36,9 +36,10 @@ public:
   virtual kj::Promise<std::optional<NamespaceRegistration>> registration(std::string namespaceId) = 0;
   virtual kj::Promise<bool> deleted(std::string namespaceId) = 0;
 };
-// Require a registration and no mark both before and after each term create.
+// Require a matching tenant registration and no mark both before and after
+// each term create. The second check must succeed before OPEN.
 // A fake can insert a deletion between the checks and prevent activation.
-kj::Promise<bool> namespaceActive(NamespaceReader&, std::string namespaceId);
+kj::Promise<bool> namespaceActive(NamespaceReader&, std::string namespaceId, std::string tenantId);
 
 class NamespaceStore: public NamespaceReader {
 public:
@@ -47,6 +48,7 @@ public:
   virtual kj::Promise<void> markDeleting(NamespaceRegistration) = 0;
   virtual kj::Promise<void> markDeletedOnce(NamespaceDeletion) = 0;
   virtual kj::Promise<void> announceDeletion(NamespaceRegistration) = 0;
+  // Local reaction to deletion. The control plane does not wait for nodes.
   virtual kj::Promise<void> stopServing(NamespaceRegistration) = 0;
   virtual kj::Promise<void> purgeData(std::string namespaceId) = 0;
   virtual kj::Promise<void> abortUploads(std::string namespaceId) = 0;
@@ -56,10 +58,11 @@ public:
 
 kj::Promise<NamespaceRegistration> createNamespace(NamespaceStore&, std::string tenantId,
     NamespaceRegistration::Kind, uint32_t shards, uint64_t nowUnixMs);
-// Mark in the manifest, mark and announce deletion, stop and release, purge
-// all pages and unfinished uploads at once, then return the name and quota.
-// Test late uploads and interrupted retries. Repeat the purge after retention
-// before removing the registration and mark.
+// Mark any manifest entry, mark and announce deletion, then purge data and
+// unfinished uploads before returning the name and quota. Use this same
+// flow for orphan registrations. Keep records longer than the node recheck,
+// partner upload wait and lease allow unseen activity. Purge late arrivals
+// again, then remove registration before the mark.
 kj::Promise<void> deleteNamespace(NamespaceStore&, NamespaceRegistration, uint64_t nowUnixMs);
 kj::Promise<void> sweepNamespace(NamespaceStore&, NamespaceDeletion, uint64_t nowUnixMs, uint64_t keepMs);
 

@@ -37,12 +37,16 @@ public:
   virtual kj::Promise<bool> createOnce(ChangeKey, Change) = 0;
   virtual kj::Promise<std::optional<Change>> read(ChangeKey) = 0;
   virtual kj::Promise<Cursor> heads() = 0;
+  // Discover new writers and expired prefixes in the background. Read a
+  // newly discovered writer from its first retained entry, inclusively.
+  virtual kj::Promise<Cursor> firstKept() = 0;
 };
 
 kj::Promise<void> appendChange(ChangeStore&, ChangeKey, Change);
 // Start at the heads without replay. Capture the cursor before the first
-// read of a tenant. On a gap, recheck all loaded tenants and resume at the
-// new heads. A periodic recheck also covers a missing last entry.
+// read of a tenant. Count in-flight loads as loaded. On a gap, recheck
+// all loaded tenants and resume at the new heads. A periodic recheck also
+// covers a missing last entry. Invalidate both hostname hits and misses.
 kj::Promise<Cursor> startAtHeads(ChangeStore&);
 kj::Promise<Changes> advance(ChangeStore&, Cursor, uint32_t maxEntries);
 

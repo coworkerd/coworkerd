@@ -30,12 +30,17 @@ struct StopPlan {
 class LeavingIO: public OwnerDrain {
 public:
   virtual kj::Promise<void> notify(Member owner, rpc::Stopping::Reader notice) = 0;
+  // Publish the deadline in membership. It protects shard ownership only.
   virtual kj::Promise<void> markRestart(Member, uint64_t backByUnixMs) = 0;
   virtual kj::Promise<bool> releaseIfHighest(Release) = 0;
+  virtual kj::Promise<void> uploadPartnerRecords() = 0;
+  virtual kj::Promise<void> retire(Member) = 0;
 };
 
 // A restart never releases. For a long absence stop confirmation and upload
 // everything before writing a release on the highest term of each shard.
+// Permanent departure also drains all records held for other owners before
+// retirement. Temporary maintenance leaves the membership id reusable.
 kj::Promise<void> leave(LeavingIO&, StopPlan);
 bool restartProtected(uint64_t nowUnixMs, uint64_t backByUnixMs);
 

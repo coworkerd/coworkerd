@@ -41,13 +41,26 @@ public:
   // Observe changes on append and tick. A fake can suspend a group flush
   // or drop all unsynced bytes. Never acknowledge a failed flush.
   virtual bool diskFull() const = 0;
+  // Charge totalBytes of WAL plus framing and metadata against the configured
+  // record limit, with overflow checked. Use the owner's accounting rules,
+  // independently injectable without linking the owner or commit guard.
+  // Borrow the reader for this call only. No allocation based on totalBytes.
+  virtual bool acceptsRecord(rpc::Append::Reader part) const = 0;
+  // This partner's membership epoch, judged on its lease clock at the call
+  // (docs/cluster-state.md §3). A later epoch cannot authorize an old reply.
+  virtual bool membershipValid() const = 0;
   // Commit owns the assembled WAL bytes and metadata. The caller keeps it
   // alive through the flush. Success leaves durable evidence of the database
   // and the numbers held, even beyond a hole. The records themselves suffice.
   virtual kj::Promise<void> appendAndFlush(const Commit&) = 0;
   virtual kj::Promise<void> fenceAndFlush(Shard, Term) = 0;
   virtual bool fenced(const Shard&, Term) const = 0;
-  // Recover all streams including ones with gaps or only a durable trim.
+  // Cold append and notice paths look up one stream by database, shard and
+  // full term. Ignore through. Match the durable view returned by recover,
+  // including trim-only streams, records beyond gaps and both prefixes.
+  // Only confirmed absence returns nullopt. A failed read must fail the call.
+  virtual std::optional<PartnerRecovery> lookup(const PartnerPosition&) const = 0;
+  // Page the background scan. Replay only the requested stream.
   // Replay every retained record, including records beyond the contiguous
   // prefix. A prefix starting above one requires proof of earlier coverage.
   // If only commit 2 survives restart, report its database. Neither the
@@ -76,8 +89,13 @@ public:
   PartnerLog(std::string nodeId, PartnerIO&, uint64_t uploadIntervalMs, uint64_t singleRequestBytes,
       const ltx::Codec&);
   ~PartnerLog();
-  // Copy borrowed chunks before returning. Confirm a contiguous prefix only
-  // after flush. A full disk refuses new records and starts upload at once.
+  // Check membership on receipt. In 64-bit arithmetic require offset <=
+  // totalBytes and chunk <= totalBytes - offset. Limit a piece to 4 MiB.
+  // Check acceptsRecord before copying any bytes, allocating a record or
+  // retaining assembly state. singleRequestBytes only limits encoded logs.
+  // Copy accepted bytes before returning. After flush check membership
+  // again immediately before every cumulative reply, with no intervening
+  // await. A full disk refuses new records and starts upload at once.
   kj::Promise<PartnerReply> append(rpc::Append::Reader part, uint64_t nowMs);
   // Includes a verified initial bucket prefix for a stream starting mid-history.
   kj::Promise<void> uploaded(PartnerPosition, uint64_t nowMs);

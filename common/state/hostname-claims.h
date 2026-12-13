@@ -27,6 +27,9 @@ class ClaimStore {
 public:
   virtual ~ClaimStore() = default;
   virtual std::string randomNumber() = 0;
+  // Compare the canonical hostname to the configured host. The system
+  // tenant id has no role in that comparison.
+  virtual bool isDefaultHostname(std::string_view hostname) const = 0;
   // Claims persist. Probe upward from the hint for present ownership.
   virtual kj::Promise<std::optional<Claim>> largest(std::string hostname) = 0;
   // After a lost reply read exactly k+1 and compare tenant and random number.
@@ -41,7 +44,10 @@ public:
   virtual kj::Promise<void> publishHints(Claim) = 0;
 };
 
-// Read largest then its manifest, list a fresh pair, then create k+1.
+// Reject the default hostname. Read largest then its manifest. Adding a
+// name already held by the tenant changes nothing. Otherwise list a single
+// fresh pair and create k+1. An existing claim with that exact tenant and
+// number also succeeds. The same tenant with another number is a conflict.
 // A lost race removes only our own pair. A successful claim publishes a
 // change even if a reader already saw the revision. Repair an interrupted
 // add with its original number only while still listed and unclaimed.

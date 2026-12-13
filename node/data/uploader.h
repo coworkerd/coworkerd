@@ -14,7 +14,7 @@
 #include <string>
 #include <vector>
 
-// docs/durable-data-format.md §§4.2, 4.4, 5, 8, 10, 12. Defaults are a
+// docs/durable-data-format.md §§4.2, 4.4, 5, 6.5, 8, 10, 12. Defaults are a
 // 30 s upload interval, 64 small logs or 32 MiB for a merge, and a snapshot
 // at max(database bytes, 4 MiB) of logs selected by the reader.
 namespace coworkerd::data {
@@ -56,6 +56,8 @@ public:
   virtual uint64_t chainChecksum(const Database&, uint64_t position) = 0;
   // Page count and commit position are fixed by a single read transaction.
   virtual void snapshot(const Database&, const std::function<void(const ltx::Header&, const ltx::Pages&)>&) = 0;
+  // Judge the owner's epoch on its lease clock. Stop mutations on learning
+  // of namespace deletion. A missing term fails latest just like replacement.
   virtual bool leaseValid(Term) const = 0;
   virtual kj::Promise<bool> latest(Term) = 0;
   virtual void published(const FileKey&) = 0;

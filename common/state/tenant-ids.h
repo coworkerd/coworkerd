@@ -34,15 +34,19 @@ struct CreatedTenant {
 };
 
 // In-memory fakes schedule conditional creates independently of replies,
-// replay requests after loss, or interrupt any deletion step. An existing
-// caller-supplied id is reported without replacing an existing manifest.
+// replay requests after loss, or interrupt any deletion step. A caller may
+// finish a live registration that lacks a manifest. Only the conditional
+// creator of revision one wins. Other callers observe ALREADY_EXISTS.
 class TenantRegistry {
 public:
   virtual ~TenantRegistry() = default;
   virtual std::string randomId() = 0;
   virtual kj::Promise<bool> registerOnce(TenantRegistration) = 0;
   virtual kj::Promise<bool> deleted(std::string tenantId) = 0;
-  virtual kj::Promise<void> initialManifest(std::string tenantId) = 0;
+  // Return true only for the creator. Check the latest manifest even when
+  // revision one is missing after pruning. A lost answer requires reading
+  // the facts again. Never replace a manifest or reuse a deleted id.
+  virtual kj::Promise<bool> initialManifest(std::string tenantId) = 0;
   virtual kj::Promise<void> markDeleting(std::string tenantId) = 0;
   virtual kj::Promise<void> deleteNamespaces(std::string tenantId) = 0;
   virtual kj::Promise<void> removeCredentials(std::string tenantId) = 0;
@@ -52,8 +56,8 @@ public:
 
 kj::Promise<CreatedTenant> createTenant(TenantRegistry&, std::optional<std::string> requestedId,
     uint64_t nowUnixMs);
-// Mark deleting, finish namespaces, remove credentials, persist the deleted
-// mark, then purge the tenant directory. Each step tolerates retries.
+// Mark deleting if a manifest exists. Finish namespaces, remove credentials,
+// persist the deleted mark and purge the directory. Each step tolerates retries.
 kj::Promise<void> deleteTenant(TenantRegistry&, std::string tenantId, uint64_t nowUnixMs);
 
 }  // namespace coworkerd::state

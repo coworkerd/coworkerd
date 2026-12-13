@@ -12,7 +12,7 @@
 #include <optional>
 #include <span>
 
-// docs/durable-data-format.md §§3, 6.3, 6.5, 7, 11. After OPEN, only a
+// docs/durable-data-format.md §§2–3, 5, 6.3, 6.5, 7, 11. After OPEN, only a
 // request or an alarm opens a database. Check cluster identity first.
 namespace coworkerd::data {
 
@@ -38,6 +38,8 @@ public:
   virtual void serve() = 0;
 };
 
+// A facet deletion mark overrides its whole directory (§2). Never reopen
+// the old number, even if a late upload recreated part of the directory.
 // Share a first open between concurrent callers. Recheck authority after
 // waits and before creating the cut or serving. Verify the chain and
 // create a cut at the next commit unless released or changed by the same

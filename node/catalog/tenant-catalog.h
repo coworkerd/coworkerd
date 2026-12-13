@@ -3,6 +3,7 @@
 #include "state/change-list.h"
 #include "state/hostname-claims.h"
 #include "state/manifest.h"
+#include "state/namespaces.h"
 
 #include <kj/async.h>
 
@@ -49,6 +50,9 @@ public:
   // target is missing, list this tenant's manifest directory from the start.
   // A gap can precede retained history. Never stop at a missing number.
   virtual kj::Promise<std::optional<state::Manifest>> read(std::string tenantId) = 0;
+  // For each active namespace check the live registration's tenant before
+  // publication. Return nullopt for an absent or deleted registration.
+  virtual kj::Promise<std::optional<state::NamespaceRegistration>> registration(std::string namespaceId) = 0;
   // Only this tenant's definition, package, module and asset closure.
   // Verify hash and completeness before publication. Dependencies::resolve
   // pairs outbound versions separately for each request.
@@ -68,9 +72,13 @@ public:
   // Share concurrent loads. Never publish a stale result over a newer
   // revision or a deletion. Request references survive refresh and eviction.
   kj::Promise<Lookup> byId(std::string tenantId);
+  // Lowercase the hostname and strip port and trailing dot before lookup.
+  // An invalid name has no owner. Never construct a claim key for it.
   kj::Promise<Lookup> route(std::string hostname, std::string path);
-  // Record cursor before first load. Apply intervening changes, invalidate
-  // new claims even at the same manifest revision and recheck after gaps.
+  // Record the cursor before first load. Treat an in-flight load as loaded
+  // and reread its latest revision if named during loading. Invalidate both
+  // positive and negative hostname results even at the same manifest revision.
+  // Recheck all loaded tenants after gaps.
   // Periodic rechecks cover a lost entry without loading unrelated tenants.
   kj::Promise<void> refresh(state::Changes);
   kj::Promise<void> recheckDue();

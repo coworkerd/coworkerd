@@ -60,7 +60,9 @@ public:
 
 // Fakes switch buckets, introduce either legacy marker and race setup.
 // Refuse setup on any cluster entry. Pin the id to the data directory at
-// first join. Check at startup, periodically and before each term create.
+// first join. Read features alongside the marker at startup, periodically
+// and before every term create. A new field may be written only after its
+// feature has been registered for longer than one complete check round.
 kj::Promise<std::optional<BucketError>> initialize(MarkerStore&, Bucket);
 kj::Promise<std::optional<BucketError>> checkBucket(MarkerStore&, uint64_t supportedFormat,
     std::optional<Bucket> previous, Access, MemberFeatures local);
