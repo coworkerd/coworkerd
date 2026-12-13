@@ -115,6 +115,13 @@ export async function localWebSocketClose(cluster) {
 
   for (const scenario of ['worker-first', 'client-first']) {
     await withSocket(scenario, async (socket, open, closed) => {
+      await eventually('exactly one relay owns this WebSocket', async () => {
+        const owners = (await rows('[phase-time]')).filter(row =>
+          row.invocationId === open.invocationId &&
+          ['websocket-native-retained', 'websocket-accepting-open'].includes(row.stage));
+        assert.equal(owners.length, 1);
+        assert.equal(owners[0].stage, 'websocket-accepting-open');
+      });
       if (scenario === 'worker-first') socket.send('close');
       else socket.close(1000, scenario);
       assert.deepEqual(await closed, [1000, scenario]);

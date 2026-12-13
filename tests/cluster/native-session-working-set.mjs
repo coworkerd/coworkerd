@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { eventually } from './cluster.mjs';
 
-// More than the former 32-session cap, one process and the setting disabled.
+// More than the former 32-session cap, with one process and one forwarding loop.
 // Cold publication is allowed to settle first; repeated warm requests must not
 // reconnect the most recently used copies while keeping older idle copies.
 export async function nativeSessionWorkingSet(cluster) {
@@ -37,5 +37,5 @@ export async function nativeSessionWorkingSet(cluster) {
   const final = await registrations();
   assert.equal(final, initial, 'warm working set must retain sessions beyond 32 copies');
   console.log(JSON.stringify({workers:names.length, warmRequests:80, registrationsAfterPublication:afterPublication, registrationsBefore:initial,
-    registrationsAfter:final, generations:before, loops:0}));
+    registrationsAfter:final, generations:before, loops:1}));
 }

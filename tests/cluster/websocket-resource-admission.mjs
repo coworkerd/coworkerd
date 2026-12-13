@@ -28,7 +28,7 @@ async function sampleDaemon(cluster, node, bytes) {
 
 export async function webSocketResourceAdmission(cluster, resource) {
   const [node] = cluster.nodes;
-  const forwarding = (await cluster.forwardingLoopCount(node)) > 0;
+  const loops = await cluster.forwardingLoopCount(node);
   const tenant = await cluster.tenant('socket-resource');
   const path = `/${tenant.name}/worker`;
   await cluster.deploy(tenant, 'worker', `export default { fetch(request) {
@@ -43,6 +43,7 @@ export async function webSocketResourceAdmission(cluster, resource) {
   url.protocol = 'ws:';
   const sockets = new Set();
   let warmed;
+  let opened = 0;
 
   function upgrade() {
     return new Promise((resolve, reject) => {
@@ -50,7 +51,10 @@ export async function webSocketResourceAdmission(cluster, resource) {
       sockets.add(socket);
       socket.on('error', reject);
       socket.once('close', () => sockets.delete(socket));
-      socket.once('open', () => resolve({ socket }));
+      socket.once('open', () => {
+        ++opened;
+        resolve({ socket });
+      });
       socket.once('unexpected-response', async (_request, response) => {
         try {
           let body = '';
@@ -71,16 +75,23 @@ export async function webSocketResourceAdmission(cluster, resource) {
       assert.equal(state.webSockets.inUse, count);
       assert.equal(state.webSockets.ingress.open, count);
       const descriptors = state.processes.invocationDescriptors;
-      const warmNative = warmed.processes.invocationDescriptors.native;
-      // Ordinary HTTP uses the receiving loop. Upgrades continue through
-      // CONTROL, which can share the HTTP session only in CONTROL mode.
-      const openNative = warmNative + Number(forwarding);
-      if (count > 0) {
-        assert.equal(descriptors.native, openNative, 'one native session per active dispatch owner');
-      } else {
-        // Each dispatch owner's idle session may be retained or released.
-        assert.ok(descriptors.native <= openNative, 'closing the WebSocket does not allocate another native session');
+      // HTTP and upgrades share a native session on the same receiving
+      // loop. A different loop may retain its own idle session.
+      const owners = new Set();
+      let upgrades = 0;
+      for (const row of state.executions) {
+        if (row.target !== `${tenant.name}/worker@v1`) continue;
+        for (const attempt of row.openAttempts ?? []) {
+          if (attempt.outcome !== 'prepared') continue;
+          const owner = attempt.nodeOwner;
+          assert.ok(Number.isInteger(owner) && (loops ? owner >= 1 && owner <= loops : owner === 0));
+          owners.add(owner);
+          if (row.httpStatus === 101) ++upgrades;
+        }
       }
+      assert.equal(upgrades, opened, 'each successful upgrade has a native receipt');
+      assert.ok(descriptors.native >= count && descriptors.native <= owners.size,
+        `${descriptors.native} native sessions for ${count} live socket(s) and owners ${[...owners]}`);
       assert.ok(descriptors.ingress >= count);
       const ingressBytes = state.processes.nativeExecutionMemory.ingressBytes;
       const initialBytes = warmed.processes.nativeExecutionMemory.ingressBytes;

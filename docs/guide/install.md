@@ -704,8 +704,8 @@ The loops share those CPUs with the Worker processes.
 Changing `processPool.count` changes the number of ordinary Worker processes independently.
 
 Leave `COWORKERD_FORWARDING_LOOPS_FOR_TEST` unset to use the default. If an old test setup sets it to
-`0`, remove that setting before upgrading. Once the old ingress path is removed, a count of zero
-prevents startup. The error message names the setting.
+`0`, remove that setting before upgrading. A count of zero is a startup configuration error that
+names the setting.
 
 On Linux, a node reserves each ingress and peer TCP port in its network namespace until it exits.
 Two nodes in the same network namespace must use different ports, even when their bind addresses differ.
@@ -734,7 +734,7 @@ grep -hE '^cow-ingress-[0-9]+$' /proc/"$pid"/task/*/comm | wc -l
 | `peerInbound` | `pendingHandshakes` counts against `maxPendingHandshakes`. Pending handshakes and `activeSessions` together count against `maxTotalSessions` across all loops. A rising `refused` means a new handshake hit one of these limits. |
 | `peerInbound.nativeGrants`, `peerInbound.legacyFallbacks` | The first counts incoming calls granted to a forwarding loop. The second counts preparations returned to the control loop for relay or execution. Both record decisions before a call completes. |
 | `processes.invocationDescriptors` | `peerInbound` and `peerOutbound` count descriptors by direction. `peerFromReserve` is the part covered by `peerSessionReserve`. The rest reduces the common budget shown as `remaining`. |
-| `peerConnections` | These counters cover the control loop's outgoing sessions by peer node ID. A forwarding loop can open its own session without increasing `successfulConnections` here. |
+| `forwardingPeerConnections` | Outgoing sessions from forwarding loops by peer node ID, including counts of connected and connecting loops, connection attempts, successful connections and disconnects. Control-loop outgoing sessions are reported separately in `peerConnections`. |
 | `durableLog.peerSessions` | The durable log dials its own sessions. For a peer node ID, check `connected`, `connecting`, `connectAttempts`, `successfulConnections`, `disconnects` and `tailFailures` when investigating replication or recovery. |
 
 ### Waiting-call admission
