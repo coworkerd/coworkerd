@@ -35,6 +35,8 @@ int main() {
   roundTrip(ChangeKey{"writer_b", UINT64_MAX}, "cluster/changes/writer_b/18446744073709551615");
   roundTrip(CleanupKey{13, "aaaaaaaaaaaa"}, "cluster/cleanup/00000000000000000013-aaaaaaaaaaaa");
   roundTrip(RetiredNodeKey{"node.2"}, "cluster/retired-nodes/node.2");
+  roundTrip(DurableUsageKey{"node.2"}, "nodes/node.2/durable-usage");
+  check(!parseKey("nodes/node.2/usage"), "hourly usage is separate");
   roundTrip(TenantIdKey{"app-2", false}, "tenant-ids/app-2");
   roundTrip(TenantIdKey{"app-2", true}, "tenant-ids/app-2.deleted");
   roundTrip(HostnameKey{"app.example", 9}, "hostnames/app.example/00000000000000000009");
@@ -49,6 +51,9 @@ int main() {
   roundTrip(NamespaceKey{digest, false}, "namespaces/" + digest);
   roundTrip(NamespaceKey{digest, true}, "namespaces/" + digest + ".deleted");
 
+  check(dataPrefix(digest) == "do/" + digest + "/", "namespace purge prefix");
+  check(parseDataPrefix(dataPrefix(digest)) == digest, "namespace listing");
+  check(!parseDataPrefix("do/../") && !parseDataPrefix("do/" + digest), "bad namespace prefix");
   check(key(ChangeKey{"a", 9}) < key(ChangeKey{"a", 10}), "sequence order");
   check(key(ManifestKey{"app", 99}) < key(ManifestKey{"app", 100}), "revision order");
   check(parseTenantPrefix(tenantPrefix("a-1")) == "a-1", "tenant prefix");

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "commit-guard.h"
 #include "keys.h"
 #include "ltx.h"
 #include "terms.h"
@@ -17,12 +18,6 @@
 // client's result only. Resend the same pages and checksums under that number.
 namespace coworkerd::data {
 
-struct PendingLimits {
-  uint64_t bytes, count, ageMs;
-};
-struct Pending {
-  uint64_t bytes, count, oldestAgeMs;
-};
 struct CommitFrames {
   int64_t unixMs;
   uint32_t pageSize;
@@ -58,6 +53,7 @@ public:
   // Allocate the next number once, update checksums, persist, then send.
   // With no partners a local flush suffices. Otherwise count only distinct
   // term partners' cumulative confirmations or a verified bucket prefix.
+  // Cancelling a request cannot cancel retransmission of a sent commit.
   kj::Promise<Confirmation> append(CommitFrames, uint64_t deadlineMs);
   void confirm(std::string partner, rpc::Position::Reader);
   void uploaded(Term, uint64_t through);

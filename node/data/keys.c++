@@ -1,4 +1,5 @@
 #include "keys.h"
+#include "state/keys.h"
 
 #include <charconv>
 #include <format>
@@ -75,7 +76,7 @@ bool valid(const File& file) {
 }
 }  // namespace
 
-std::string namespacePrefix(View ns) { return "do/" + id(ns) + '/'; }
+std::string namespacePrefix(View ns) { return state::dataPrefix(ns); }
 std::string shardsPrefix(View ns) { return namespacePrefix(ns) + "shards/"; }
 std::string objectsPrefix(View ns) { return namespacePrefix(ns) + "objects/"; }
 std::string epochsPrefix(const Shard& shard) { return shardPrefix(shard) + "epochs/"; }

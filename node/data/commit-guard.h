@@ -1,7 +1,5 @@
 #pragma once
 
-#include "owner-log.h"
-
 #include <cstdint>
 #include <optional>
 
@@ -9,6 +7,13 @@
 // commits. None of these refusals may leave a write or consume a number.
 // A timeout after acceptance is a distinct, possibly written outcome.
 namespace coworkerd::data {
+
+struct PendingLimits {
+  uint64_t bytes, count, ageMs;
+};
+struct Pending {
+  uint64_t bytes, count, oldestAgeMs;
+};
 
 struct CommitBudget {
   uint64_t tenantBytesFree, objectBytesFree, recordLimit;

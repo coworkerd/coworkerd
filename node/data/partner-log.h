@@ -40,12 +40,16 @@ public:
   virtual std::vector<PartnerPosition> recover() const = 0;
   virtual void replay(const Database&, Term, const std::function<void(rpc::Append::Reader)>&) = 0;
   virtual kj::Promise<void> createSmallLog(FileKey, std::string ltx) = 0;
+  // Remember affected databases across a restart so a repeated finish
+  // can repair alarms even after trimming the local frames.
+  virtual kj::Promise<void> rememberUpload(Shard, Term, Database) = 0;
+  virtual std::vector<Database> uploadedFor(const Shard&, Term) const = 0;
   virtual void trim(const PartnerPosition&) = 0;
 };
 
 class PartnerLog {
 public:
-  PartnerLog(PartnerIO&, uint64_t uploadIntervalMs);
+  PartnerLog(std::string nodeId, PartnerIO&, uint64_t uploadIntervalMs);
   ~PartnerLog();
   // Copy borrowed chunks before returning. Confirm a contiguous prefix only
   // after flush. A full disk refuses new records and starts upload at once.

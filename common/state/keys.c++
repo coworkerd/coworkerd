@@ -53,6 +53,10 @@ std::string build(const RetiredNodeKey& retired) {
   require(nodeIdName(retired.nodeId));
   return retiredNodesPrefix() + retired.nodeId;
 }
+std::string build(const DurableUsageKey& usage) {
+  require(nodeIdName(usage.nodeId));
+  return "nodes/" + usage.nodeId + "/durable-usage";
+}
 std::string build(const TenantIdKey& tenant) {
   require(validTenantId(tenant.tenantId));
   return tenantIdsPrefix() + tenant.tenantId + (tenant.deleted ? ".deleted" : "");
@@ -119,6 +123,15 @@ std::string tenantIdsPrefix() { return "tenant-ids/"; }
 std::string tenantsPrefix() { return "tenants/"; }
 std::string namespacesPrefix() { return "namespaces/"; }
 
+std::string dataPrefix(View namespaceId) {
+  require(hex(namespaceId, 64));
+  return "do/" + std::string(namespaceId) + '/';
+}
+std::optional<std::string> parseDataPrefix(View prefix) {
+  if (consume(prefix, "do/") && strip(prefix, "/") && hex(prefix, 64)) return std::string(prefix);
+  return std::nullopt;
+}
+
 std::string writerPrefix(const std::string& writer) {
   require(segment(writer));
   return changesPrefix() + writer + '/';
@@ -171,10 +184,14 @@ std::optional<Key> parseKey(View name) {
     if (segment(writer) && seq && *seq) return ChangeKey{writer, *seq};
   } else if (consume(name, cleanupPrefix())) {
     auto due = decimal(name.substr(0, REVISION_DIGITS));
-    if (due && name.size() == REVISION_DIGITS + 13 && name[REVISION_DIGITS] == '-' && hex(name.substr(REVISION_DIGITS + 1), 12))
-      return CleanupKey{*due, std::string(name.substr(REVISION_DIGITS + 1))};
+    if (due) {
+      name.remove_prefix(REVISION_DIGITS);
+      if (consume(name, "-") && hex(name, 12)) return CleanupKey{*due, std::string(name)};
+    }
   } else if (consume(name, retiredNodesPrefix())) {
     if (nodeIdName(std::string(name))) return RetiredNodeKey{std::string(name)};
+  } else if (consume(name, "nodes/")) {
+    if (strip(name, "/durable-usage") && nodeIdName(std::string(name))) return DurableUsageKey{std::string(name)};
   } else if (consume(name, tenantIdsPrefix())) {
     bool deleted = strip(name, ".deleted");
     if (validTenantId(name)) return TenantIdKey{std::string(name), deleted};

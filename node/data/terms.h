@@ -68,7 +68,8 @@ PartnerChange partnerChange(const TermRecord&, std::span<const Member> bucketMem
 
 struct PartnerAnswer {
   std::string nodeId;
-  uint64_t term;
+  Shard shard;
+  Term term;
   std::vector<Database> uploaded;
 };
 struct Takeover {
@@ -91,6 +92,9 @@ public:
   virtual kj::Promise<bool> createTerm(TermRecord) = 0;
   virtual kj::Promise<Start> createStart(Shard, uint64_t term, Start) = 0;
   virtual kj::Promise<bool> released(Shard, uint64_t term) = 0;
+  // Only an explicit declaration of permanent loss can waive a missing
+  // recovery answer. Membership loss alone never supplies such evidence.
+  virtual kj::Promise<bool> declaredLost(std::string nodeId) = 0;
 };
 class TermPartners {
 public:
@@ -106,9 +110,10 @@ public:
   virtual kj::Promise<void> uploadAll(TermRecord) = 0;
 };
 
-// Only the highest term can invite a successor by release or membership
-// loss. Walk backwards creating VOID until OPEN, skip a released term's
-// partners, otherwise wait for their uploads. Losing OPEN to VOID fences us.
+// The highest term alone invites a successor by release or membership
+// loss. Keep planned restarts protected until their deadline. Walk back
+// creating VOID until OPEN. Unless released, wait for its partners' uploads.
+// Losing OPEN to VOID fences the successor.
 kj::Promise<Takeover> takeOver(TermStore&, TermPartners&, TermRecord next,
     std::vector<Member> bucketMembers);
 // Stop confirmations, finish uploads, create precisely old+1, then OPEN.

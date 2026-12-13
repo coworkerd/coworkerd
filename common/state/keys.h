@@ -30,6 +30,10 @@ struct RetiredNodeKey {
   std::string nodeId;
   bool operator==(const RetiredNodeKey&) const = default;
 };
+struct DurableUsageKey {
+  std::string nodeId;
+  bool operator==(const DurableUsageKey&) const = default;
+};
 struct TenantIdKey {
   std::string tenantId;
   bool deleted;
@@ -63,8 +67,8 @@ struct NamespaceKey {
   bool operator==(const NamespaceKey&) const = default;
 };
 
-using Key = std::variant<Marker, FeatureKey, ChangeKey, CleanupKey, RetiredNodeKey, TenantIdKey,
-    HostnameKey, ManifestKey, CodeKey, CredentialKey, NamespaceKey>;
+using Key = std::variant<Marker, FeatureKey, ChangeKey, CleanupKey, RetiredNodeKey, DurableUsageKey,
+    TenantIdKey, HostnameKey, ManifestKey, CodeKey, CredentialKey, NamespaceKey>;
 std::string key(const Key&);
 std::optional<Key> parseKey(std::string_view);
 
@@ -86,5 +90,8 @@ std::string manifestsPrefix(const std::string& tenantId);
 std::string codePrefix(const std::string& tenantId, CodeKey::Kind kind);
 std::string credentialsPrefix(const std::string& tenantId);
 std::string namespacesPrefix();
+// Shared by namespace purge in the control plane and data keys on the node.
+std::string dataPrefix(std::string_view namespaceId);
+std::optional<std::string> parseDataPrefix(std::string_view prefix);
 
 }  // namespace coworkerd::state
