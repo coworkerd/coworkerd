@@ -139,10 +139,12 @@ Restore compares names, validators and modification times across two successive 
 replacement's own page clock (section 10).
 
 For pruning or restore, check a batch of files against all relevant replacements across pages.
-Keep every snapshot boundary. Only small logs need merged logs as replacements. A direct check
-of one publication cannot stand in for a scan of several. If a batch needs too much evidence,
-split it and repeat over the same listing. If a single file's evidence or the required plan still
-exceeds the limit, report a resource failure. The same applies if temporary storage runs out.
+Keep every snapshot boundary. Only small logs use merges as replacements for deletion.
+For restore, also keep merges spanning a queried end as defined in section 10, even for
+batches containing only snapshots or merges. Checking one publication cannot replace the scan.
+If a batch needs too much evidence, split it and repeat over the same listing. If a single
+file's evidence or the required plan still exceeds the limit, report a resource failure.
+The same applies if temporary storage runs out.
 Neither failure establishes a gap, permits a partial result or authorizes deletion.
 
 ### 4.3 A commit that left the owner is never withdrawn
@@ -339,7 +341,18 @@ Local files; the protocol and the tail log between owner and partners, which onl
 - A replacement proves expiry over its range when the store's `Date` on the page listing it is at least the retention period after its own `LastModified`. Test each replacement separately. Never combine timestamps from different pages. A small log expires as a file only when these ranges together cover it in full.
 - For a fixed history and period, removing a replacement cannot restart the clock. A merge or snapshot may itself go only once an eligible snapshot covering it has aged through the period. That snapshot preserves the proof for each position covered by the removed file.
 - Missing or inconsistent clock evidence cannot authorize removal. A changed validator or modification time invalidates the saved evidence. Recheck the exact name in a fresh listing before using it again. Restore cannot offer a point whose retention it cannot establish.
-- For both timestamp and bookmark requests, a small log can supply its end as a restore point only while that position is unexpired under the small-log rule. An earlier position may still require keeping the file in the bucket. A retained merge or snapshot can supply its own end independently. For example, once merges [1,64] and [65,128] have aged, a late small log [64,65] cannot restore point 65. If only the second merge has aged, that log still cannot supply 65, but position 64 can prevent its deletion.
+- For timestamp and bookmark requests, check the whole directory before restricting it to
+  the target. A restore point `p` expires when a merged log or snapshot that counts under
+  section 3 reaches the retention age and spans `p` with `start ≤ p < end`. No file arriving
+  later can offer that point again. A range starting after `p` cannot expire it. A retained
+  merge or snapshot can offer its own end unless that point has expired.
+- A small log also loses its end as a restore point when an aged replacement covers that
+  position and ends there. The replacement can still offer that same end. For example, if
+  only the merge [65,128] has aged, [64,65] may still be needed for 64. Neither that small
+  log nor a late snapshot or merge through 65 can offer 65. The merge still offers 128.
+- Loss of a restore point alone leaves the file eligible for replay. Deletion still follows
+  section 5. Retiring a merge requires a covering snapshot, and retiring a snapshot requires
+  a snapshot with a strictly greater end.
 - Restore to a point in time takes the newest snapshot before the target and the logs before it. Select only eligible file ends, about every 30 seconds while small logs are kept. Never interpolate within a file. A restore treats a fully expired file as deleted even if it is still listed. Files may be removed in any order once eligible. A restore reads the directory as it stood at one moment (section 3). A file of a replaced owner that arrived after its successor listed the directory, and before the successor's cut marker did, counts in that state, so the copy can hold a commit that the source excludes from then on. Such a commit was never confirmed and its request was never answered; the source is not changed by the copy. A restore writes into a new namespace (bucket-format.md, section 9). A bookmark is a database, a commit number and the checksum at that position.
 
 ## 11. Alarms
