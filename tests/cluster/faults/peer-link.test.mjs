@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { createConnection, createServer } from 'node:net';
 import test from 'node:test';
+import timers from 'node:timers/promises';
 import { peerLink, peerLinkOptions } from './peer-link.mjs';
 import { forwardPeer, PeerRelay } from './peer-relay.mjs';
 
@@ -52,7 +53,7 @@ function fixture() {
       const membership = {
         backend: 'objectStore', epoch: '1', instance: nodeId, leaseStatus: 'active', selfExpired: false,
         listIntervalMs: 200, heartbeatIntervalMs: 200, memberChanges: 4,
-        lists: 2 * tick, listFailures: 0, listConnected: true,
+        lists: 3 * tick, listFailures: 0, listConnected: true,
         heartbeatsWritten: 3 * tick, heartbeatFailures: 0, heartbeatConnected: true,
         members: nodes.map(peer => ({
           nodeId: peer, epoch: '1', state: 'active', address: peerLinkOptions().configureNode(peer).advertisedAddress,
@@ -348,29 +349,58 @@ test('the API server can see both members before their first mutual listing', as
   assert.equal(early, false);
 });
 
-for (const delivered of [false, true]) {
-  test('retry cleanup after ' + (delivered ? 'a lost reply' : 'a lost command'), async () => {
-    const f = fixture();
-    const compose = f.cluster.compose;
-    let delayed;
-    let cleanups = 0;
-    f.cluster.compose = async (args, options) => {
-      if (options.cleanup && ++cleanups === 1) {
-        const result = delivered && await compose(args, options);
-        delayed = () => result || compose(args, options);
-        throw new Error('transient restore failure');
-      }
-      return compose(args, options);
-    };
-    await f.run(link => link.isolate());
-    assert.equal(cleanups, 2);
-    if (delivered) assert.equal(JSON.parse(delayed()).attempt, 2);
-    else await assert.rejects(delayed(), /stale/);
-    assert.equal(f.relay.status().attempt, 3);
-    assert.ok(f.relay.accept('first', right, () => {}));
-    assert.ok(f.relay.accept('second', left, () => {}));
+test('retry a lost cleanup command and fence it on late delivery', async () => {
+  const f = fixture();
+  const compose = f.cluster.compose;
+  let delayed;
+  f.cluster.compose = async (args, options) => {
+    if (options.cleanup && !delayed) {
+      delayed = () => compose(args, options);
+      throw new Error('transient restore failure');
+    }
+    return compose(args, options);
+  };
+  await f.run(link => link.isolate());
+  await assert.rejects(delayed(), /stale/);
+  assert.equal(f.relay.status().attempt, 3);
+  assert.ok(f.relay.accept('first', right, () => {}));
+  assert.ok(f.relay.accept('second', left, () => {}));
+});
+
+test('deliver the original restore reply after its retry has completed', async t => {
+  const f = fixture();
+  const compose = f.cluster.compose;
+  const timeout = Promise.withResolvers();
+  const deliver = Promise.withResolvers();
+  let original;
+  t.mock.method(timers, 'setTimeout', () => original ? new Promise(() => {}) : timeout.promise);
+  f.cluster.compose = async (args, options) => {
+    if (!options.cleanup || original) return compose(args, options);
+    assert.equal(options.timeout, 30000);
+    const reply = await compose(args, options);
+    original = deliver.promise.then(() => reply);
+    timeout.resolve();
+    return original;
+  };
+  await f.run(link => link.isolate());
+  assert.equal(f.relay.status().attempt, 3);
+  deliver.resolve();
+  await original;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(f.observations.filter(row => row.operation === 'peer-link').map(row => row.attempt), [1, 3]);
+});
+
+test('cleanup reads the applied attempt after another controller advances the relay', async () => {
+  const f = fixture();
+  await f.run(async link => {
+    await link.isolate();
+    f.relay.change(left, right, 'connected', 2);
+    f.relay.change(left, right, 'isolated', 3, addresses);
   });
-}
+  assert.equal(f.relay.status().attempt, 4);
+  assert.ok(f.relay.accept('first', right, () => {}));
+  assert.ok(f.relay.accept('second', left, () => {}));
+});
 
 test('a late sample at 31 seconds fails even if both members advanced', async t => {
   let now = 0;
@@ -386,18 +416,70 @@ test('a late sample at 31 seconds fails even if both members advanced', async t 
   });
 });
 
-test('allow a configured 40-second LIST interval to complete two new listings', async t => {
+test('reserve the last poll for serial 40-second LISTs after discovery', async t => {
   let now = 0;
   t.mock.method(performance, 'now', () => now);
   const f = fixture();
   const state = f.cluster.state;
+  const sleep = timers.setTimeout;
+  t.mock.method(timers, 'setTimeout', async (ms, ...args) => {
+    if (ms === 30000) return sleep(ms, ...args);
+    assert.equal(ms, 20000);
+    now += ms;
+  });
   f.cluster.state = async id => {
     const row = await state(id);
-    row.membership.listIntervalMs = 40000;
-    if (id === left) now += 40000;
+    const m = row.membership;
+    m.listIntervalMs = 40000;
+    m.heartbeatIntervalMs = 1000;
+    m.lists = [39900, 80200, 120500, 160800].filter(time => time <= now).length;
+    if (!m.lists) m.members = [];
     return row;
   };
-  await f.run(async link => assert.equal(link.initial.length, 2));
+  await f.run(async link => {
+    assert.equal(link.initial.length, 2);
+    assert.equal(now, 180000);
+  });
+});
+
+test('wait for a third member before freezing either global change counter', async () => {
+  const f = fixture();
+  const state = f.cluster.state;
+  let listings = 0;
+  f.cluster.state = async id => {
+    const row = await state(id);
+    if (id === left && ++listings === 1) {
+      row.membership.members = row.membership.members.filter(m => m.nodeId !== third);
+      row.membership.memberChanges--;
+    }
+    return row;
+  };
+  await f.run(async link => assert.equal(link.initial[0].refresh.changes, 4));
+  assert.equal(listings, 3);
+});
+
+test('a late LIST can publish an old heartbeat while the next LIST stalls on its GET', async () => {
+  const f = fixture();
+  await f.run(async link => {
+    const state = f.cluster.state;
+    const baseline = new Map();
+    f.cluster.state = async id => {
+      const row = await state(id);
+      if (f.relay.status().state === 'isolated') {
+        const m = row.membership;
+        if (!baseline.has(id)) baseline.set(id, m.lists);
+        const step = (m.lists - baseline.get(id)) / 3;
+        // First a pre-cut LIST, then a new LIST counted before publication.
+        // Repeat the stalled observation before delivering its failed GET.
+        m.lists = baseline.get(id) + Math.min(step, 2);
+        for (const member of m.members) member.heartbeatUnixMs -= Math.max(0, step - 1) * 1000;
+        if (step === 4) m.listFailures++;
+      }
+      return row;
+    };
+    await assert.rejects(link.isolate(), /failed read/);
+    assert.ok(!f.observations.some(row => row.position.endsWith('/isolated/end')));
+  });
 });
 
 test('forward real sockets to both peer listeners while the other pair stays connected', async t => {

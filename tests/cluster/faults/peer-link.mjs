@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
-import { setTimeout as delay } from 'node:timers/promises';
+import timers from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { peerPort } from './peer-relay.mjs';
+
+const cleanupCommandMs = 30000;
 
 export function peerLinkOptions() {
   return {
@@ -25,8 +27,11 @@ async function probe(cluster, node, peer, discovering) {
     assert.equal(other?.state, 'active', node + ' lost ' + peer);
     assert.equal(other.address, 'peer-link:' + peerPort(peer), 'peer is bypassing the fixture');
   }
+  // Registration can still be propagating after the control plane sees all
+  // nodes. Freeze the global change count only after this view is complete.
+  const discovered = cluster.nodes.every(id => m.members.some(member => member.nodeId === id));
   return {
-    node, peer, epoch: m.epoch, instance: m.instance,
+    node, peer, discovered, epoch: m.epoch, instance: m.instance,
     listMs: m.listIntervalMs, heartbeatMs: m.heartbeatIntervalMs,
     read: { lists: m.lists, failures: m.listFailures },
     write: { puts: m.heartbeatsWritten, failures: m.heartbeatFailures },
@@ -46,11 +51,11 @@ function checkContinuity(current, previous) {
 }
 
 function advanced(current, previous) {
-  // membership.c++ runs LISTs serially and has at most two heartbeat PUTs
-  // in flight. Even if all old replies arrive, at least one success of each
-  // kind must be for work issued after the first observation. Wait also for
-  // publication of a newer heartbeat from the other member in the table.
-  return current.read.lists - previous.read.lists >= 2 && current.write.puts - previous.write.puts >= 3 &&
+  // LISTs are serial. The first completion may predate the cut at issue
+  // time. The second counts before the heartbeat GET and table swap. Only
+  // the third proves the second published (failures invalidate the sample).
+  // At most two heartbeat PUTs can have been issued before the baseline.
+  return current.read.lists - previous.read.lists >= 3 && current.write.puts - previous.write.puts >= 3 &&
     current.refresh.heartbeatUnixMs > previous.refresh.heartbeatUnixMs;
 }
 
@@ -68,7 +73,7 @@ export async function peerLink(cluster, barriers, left, right) {
   async function command(state, number, cleanup = false) {
     return JSON.parse(await cluster.compose([
       'exec', '-T', 'peer-link', 'node', '/peer-relay.mjs', left, right, state, String(number),
-    ], { cleanup }));
+    ], { cleanup, timeout: cleanup ? cleanupCommandMs : undefined }));
   }
 
   function verifyRelay(result, state, number) {
@@ -108,13 +113,14 @@ export async function peerLink(cluster, barriers, left, right) {
     assert.equal(acknowledged.attempt, number, 'peer transition not acknowledged');
     const started = performance.now();
     let before = await read(number, !last);
-    // Budget for discovery and for enough full cycles to exclude old replies.
-    const waitMs = Math.max(30000, ...before.map(row => 4 * row.heartbeatMs + 3 * row.listMs));
+    // This is an evidence deadline, independent of the owner's connection
+    // clock. Allow discovery, three LISTs and polling lag at both ends.
     const interval = Math.max(100, ...before.map(row => Math.max(row.listMs, row.heartbeatMs) / 2));
+    const waitMs = Math.max(30000, ...before.map(row => 4 * (row.heartbeatMs + row.listMs) + 2 * interval));
     const inTime = () => assert.ok(performance.now() - started <= waitMs, 'peer evidence timed out');
-    while (before.some(row => !row.refresh)) {
+    while (!last && before.some(row => !row.discovered)) {
       inTime();
-      await delay(interval, undefined, { signal: barriers.signal });
+      await timers.setTimeout(interval, undefined, { signal: barriers.signal });
       before = await read(number, true);
     }
     record(before, phase + '/begin', observation);
@@ -131,7 +137,7 @@ export async function peerLink(cluster, barriers, left, right) {
         last = after;
         return structuredClone(after);
       }
-      await delay(interval, undefined, { signal: barriers.signal });
+      await timers.setTimeout(interval, undefined, { signal: barriers.signal });
     }
   }
 
@@ -148,9 +154,22 @@ export async function peerLink(cluster, barriers, left, right) {
     return { ...result, evidence: await sample(state, number, number) };
   }
 
+  // Fit two restore attempts and a status read inside the shared cleanup
+  // deadline. Keep a delayed response on the original promise.
+  async function cleanupCommand(state, number) {
+    const timer = new AbortController();
+    try {
+      const deadline = timers.setTimeout(cleanupCommandMs, undefined, { signal: timer.signal })
+        .then(() => { throw new Error('peer cleanup command timed out'); });
+      return await Promise.race([command(state, number, true), deadline]);
+    } finally {
+      timer.abort();
+    }
+  }
+
   async function restore() {
     const number = ++attempt;
-    const result = await command('connected', number, true);
+    const result = await cleanupCommand('connected', number);
     assert.deepEqual([result.left, result.right, result.state, result.attempt], [left, right, 'connected', number]);
     barriers.observe(barriers.step(left, 'peer-link', right + '/connected', number), result);
   }
@@ -162,7 +181,15 @@ export async function peerLink(cluster, barriers, left, right) {
     closed = true;
     // A lost restore reply is indistinguishable from a command that never
     // arrived. Retry once with a higher number to fence the late command.
-    try { await restore(); } catch { await restore(); }
+    try {
+      await restore();
+    } catch {
+      // A competing controller can be several changes ahead. Even if the
+      // status read fails, still try to restore after a lost first command.
+      const current = await cleanupCommand('status', attempt).catch(() => null);
+      if (current) attempt = Math.max(attempt, current.attempt);
+      await restore();
+    }
   });
   const initial = await sample('initial', 0, 1);
   return { initial, isolate: () => change('isolated'), recover: () => change('connected'),
