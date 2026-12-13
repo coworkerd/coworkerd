@@ -67,6 +67,9 @@ struct Connection {
   std::string nodeId;
   bool reachable, announcedStop;
   uint64_t unchangedMs;  // connection state, independent of individual commits
+  // True only with positive evidence this is a new candidate. A known
+  // return (or uncertain history) must pass the stable interval.
+  bool newToShard = false;
 };
 // Start immediately after the owner and wrap once. A released owner
 // still listed in the bucket has its ordinary position in this order.
@@ -127,8 +130,9 @@ struct Takeover {
 // The store fake schedules late creates and races. Creation is conditional.
 // createStart returns the actual winner. Check the bucket marker and features
 // at term creation, and active registration for the expected tenant on
-// both sides of the create. A deletion mark precludes OPEN. Resolve a
-// lost create reply by comparing the exact proposal, including its nonce.
+// both sides of the create. A late OPEN can land after deletion but
+// grants nothing. Stop serving on observing a mark after acquisition.
+// Resolve a lost create reply against the exact proposal, including its nonce.
 class TermStore {
 public:
   virtual ~TermStore() = default;
@@ -136,6 +140,13 @@ public:
   virtual kj::Promise<void> checkMarker() = 0;
   virtual kj::Promise<std::optional<TermRecord>> latest(Shard) = 0;
   virtual kj::Promise<std::optional<TermRecord>> previous(Shard, uint64_t before) = 0;
+  // Refresh the bucket snapshot here, just before dispatch
+  // of a fresh create. Compare the full ordered list and epochs, including
+  // protected restarts and excluding retired ids. Fail on uncertainty.
+  virtual kj::Promise<bool> membershipCurrent(Shard, std::span<const Member> expected) = 0;
+  // Dispatch immediately after the validation above. If dispatch is
+  // deferred, repeat that validation for a fresh proposal before sending
+  // and check the original lease and process identity again.
   // Only true for this exact proposal. On a lost reply read the actual
   // bytes at the same key. An uncertain result fails the call. Retry
   // with the same record, including its nonce, even after WAITING.
@@ -147,7 +158,9 @@ public:
   virtual kj::Promise<std::optional<Release>> release(Shard, uint64_t term) = 0;
   // Local, synchronous and shared by simultaneous attempts. Fence all
   // outstanding attempts before starting a release or losing the lease.
-  // Keep the fence through an uncertain release. Check it again at use.
+  // Also fence a superseded process identity and each term for which
+  // stopConfirming ran. Keep the fence through an uncertain release.
+  // Check it again at use.
   virtual bool fenced(const TermRecord&) const = 0;
   // A retirement record is the only evidence that substitutes for a
   // missing answer. Count that recorded partner once with no databases.
@@ -157,14 +170,13 @@ public:
 class TermPartners {
 public:
   virtual ~TermPartners() = default;
-  // Simulate partial, repeated and delayed replies, including local recovery
-  // when the successor is itself on the recorded list. Count a partner
-  // once, only after the sink has durably handled all pages from that
-  // recorded partner for this shard and old term. Return distinct node ids.
-  // Retired partners already count. Finish once the threshold is reached
-  // even if some other peer never answers.
-  virtual kj::Promise<std::vector<std::string>> finish(TermRecord old, TermRecord successor,
-      DatabaseSink markDue, std::vector<std::string> retired) = 0;
+  // Include local recovery when the successor is a recorded partner.
+  // Report each partner as soon as its upload and all hint pages
+  // have completed. Finish on exhaustion. A quorum can cancel the
+  // round early. Never invoke either callback after cancellation.
+  using Answer = std::function<void(const std::string&)>;
+  virtual kj::Promise<void> finish(TermRecord old, TermRecord successor,
+      DatabaseSink markDue, Answer answer) = 0;
 };
 // An adapter for a paged partner log or peer. A transport that cannot
 // obtain a page this round returns nullopt so other partners can answer.
@@ -174,8 +186,8 @@ public:
   // Bind placedOn to the shard count in the verified registration.
   using Placement = std::function<bool(const Object&, const Shard&)>;
   explicit PagedTermPartners(Placement placedOn): placedOn(std::move(placedOn)) {}
-  kj::Promise<std::vector<std::string>> finish(TermRecord old, TermRecord successor,
-      DatabaseSink markDue, std::vector<std::string> retired) final;
+  kj::Promise<void> finish(TermRecord old, TermRecord successor,
+      DatabaseSink markDue, Answer answer) final;
   virtual kj::Promise<std::optional<PartnerPage>> finishPage(
       std::string nodeId, Shard, Term previous, Term successor, std::string cursor) = 0;
 
@@ -187,6 +199,8 @@ private:
 class OwnerDrain {
 public:
   virtual ~OwnerDrain() = default;
+  // Synchronously fence outstanding acquisitions of this old term in
+  // TermStore::fenced before returning. Do not fence the new proposal.
   virtual void stopConfirming(const TermRecord&) = 0;
   virtual kj::Promise<void> uploadAll(TermRecord) = 0;
 };

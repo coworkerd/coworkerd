@@ -184,7 +184,9 @@ std::optional<TermRecord> decodeTerm(std::string_view bytes, uint64_t format) {
         stringValue(json::field(obj, "reason")), number(obj, "acquiredAtUnixMs", MAX_EXACT),
         {}, 0, {}, static_cast<uint32_t>(number(obj, "confirmations", UINT32_MAX))};
     auto previous = json::field(obj, "previous");
-    if (!previous.isNull()) {
+    if (previous.isNull()) {
+      for (auto field : obj.getObject()) require(field.getName() != "previous");
+    } else {
       checkObject(previous);
       record.previousTerm = epoch(previous, "epoch");
       record.previousOwner = member(previous);
@@ -277,7 +279,7 @@ PartnerPlan plan(const TermRecord& term, std::span<const Member> members, std::s
     bool writesPending, uint64_t lossMs, PartnerPolicy policy) {
   Ids current(term.partners.begin(), term.partners.end());
   Ids unavailable;
-  size_t expired = 0;
+  size_t expired = 0, retained = 0;
   bool announced = false;
   for (auto& id : current) {
     auto link = std::ranges::find(links, id, &Connection::nodeId);
@@ -285,9 +287,10 @@ PartnerPlan plan(const TermRecord& term, std::span<const Member> members, std::s
     if (!dropped && (link == links.end() || up(*link))) continue;
     unavailable.insert(id);
     if (link != links.end() && link->announcedStop) announced = true;
-    // Keep the connection timer across a membership change. Absence
-    // alone cannot prove how long this owner has been unable to reach it.
-    if (link != links.end() && !up(*link) && link->unchangedMs > lossMs) ++expired;
+    if (!dropped) ++retained;
+    // A membership drop may have removed the connection timer itself.
+    // While a timer is available, use its actual duration.
+    if (link == links.end() ? dropped : !up(*link) && link->unchangedMs > lossMs) ++expired;
   }
   bool replace = current.size() - unavailable.size() < term.confirmations &&
       (announced || (writesPending && current.size() - expired < term.confirmations));
@@ -297,8 +300,8 @@ PartnerPlan plan(const TermRecord& term, std::span<const Member> members, std::s
 
   // A new list must retain dispensable silent partners. Reserve their
   // slots even when a returning node ranks ahead of them.
-  if (!replace && unavailable.size() >= count) return keep;
-  size_t spare = replace ? count : count - unavailable.size();
+  if (!replace && retained >= count) return keep;
+  size_t spare = replace ? count : count - retained;
   std::vector<std::string> selected;
   for (auto& id : choosePartners(members, term.owner.nodeId, {}, UINT32_MAX)) {
     if (unavailable.contains(id)) {
@@ -308,13 +311,15 @@ PartnerPlan plan(const TermRecord& term, std::span<const Member> members, std::s
     if (!spare) continue;
     if (!current.contains(id)) {
       auto link = std::ranges::find(links, id, &Connection::nodeId);
-      if (link == links.end() || !up(*link) || link->unchangedMs < lossMs) continue;
+      if (link == links.end() || !up(*link)) continue;
+      // A first arrival can immediately fill a replacement slot. A
+      // join alone does not rebalance a healthy shard (§13).
+      if (link->newToShard ? !replace : link->unchangedMs < lossMs) continue;
     }
     selected.push_back(id);
     --spare;
   }
   if (!replace) {
-    for (auto& id : unavailable) if (!present(members, id)) return keep;
     if (std::ranges::all_of(selected, [&](auto& id) { return current.contains(id); })) return keep;
   }
   auto q = quorum(selected.size() + 1, policy.partners, policy.confirmations);
@@ -366,26 +371,16 @@ kj::Promise<bool> PagedTermPartners::finishOne(const std::string& id, const Shar
   }
 }
 
-kj::Promise<std::vector<std::string>> PagedTermPartners::finish(TermRecord old, TermRecord successor,
-    DatabaseSink markDue, std::vector<std::string> retired) {
-  auto needed = answersNeeded({static_cast<uint32_t>(old.partners.size()), old.confirmations});
-  std::vector<std::string> answered;
-  if (retired.size() >= needed) co_return answered;
-  auto enough = kj::newPromiseAndFulfiller<void>();
+kj::Promise<void> PagedTermPartners::finish(TermRecord old, TermRecord successor,
+    DatabaseSink markDue, Answer answer) {
   kj::Vector<kj::Promise<void>> requests;
   for (auto& id : old.partners) {
-    if (std::ranges::find(retired, id) != retired.end()) continue;
     requests.add(finishOne(id, old.shard, {WRITE_GENERATION, old.number},
-        {WRITE_GENERATION, successor.number}, markDue).then([&, id](bool complete) {
-      if (!complete) return;
-      answered.push_back(id);
-      if (answered.size() + retired.size() == needed) enough.fulfiller->fulfill();
+        {WRITE_GENERATION, successor.number}, markDue).then([&answer, id](bool complete) {
+      if (complete) answer(id);
     }));
   }
-  // All partial replies produce WAITING. A quorum cancels the unfinished
-  // requests. Only completed sinks can have contributed to that quorum.
-  co_await kj::joinPromisesFailFast(requests.releaseAsArray()).exclusiveJoin(kj::mv(enough.promise));
-  co_return answered;
+  co_await kj::joinPromisesFailFast(requests.releaseAsArray());
 }
 
 namespace {
@@ -401,9 +396,13 @@ kj::Promise<bool> released(TermStore& store, const TermRecord& term) {
   co_return true;
 }
 
-kj::Promise<std::optional<Takeover::Status>> claim(TermStore& store, const TermRecord& next) {
+kj::Promise<std::optional<Takeover::Status>> claim(TermStore& store, const TermRecord& next,
+    std::span<const Member> members, bool retry) {
   co_await store.checkMarker();
   if (!(co_await store.active(next.shard))) co_return Takeover::NAMESPACE_GONE;
+  // The earlier eligibility check may predate a slow marker check or
+  // drain. No intervening await between the fresh snapshot and dispatch.
+  if (!retry && !(co_await store.membershipCurrent(next.shard, members))) co_return Takeover::INELIGIBLE;
   if (store.fenced(next) || !(co_await store.createTerm(next))) co_return Takeover::SUPERSEDED;
   if (!(co_await store.active(next.shard))) co_return Takeover::NAMESPACE_GONE;
   co_return std::nullopt;
@@ -438,17 +437,24 @@ kj::Promise<void> recover(TermStore& store, TermPartners& partners, const TermRe
   }
 
   result.required = answersNeeded({static_cast<uint32_t>(old.partners.size()), old.confirmations});
-  std::vector<std::string> retired;
-  for (auto& id : old.partners) if (co_await store.declaredLost(id)) retired.push_back(id);
-  Ids answered(retired.begin(), retired.end());
-  if (answered.size() < result.required) {
-    auto replies = co_await partners.finish(old, next, std::move(markDue), std::move(retired));
-    answered.insert(replies.begin(), replies.end());
-  }
+  // A peer and the store can each answer for the same id. Race their
+  // evidence together so neither a stalled peer nor a stalled retirement
+  // read can block a sufficient set from the other sources.
+  Ids pending(old.partners.begin(), old.partners.end());
+  auto enough = kj::newPromiseAndFulfiller<void>();
+  auto answer = [&](const std::string& id) {
+    if (!pending.erase(id)) return;
+    if (++result.received == result.required) enough.fulfiller->fulfill();
+  };
+  kj::Vector<kj::Promise<void>> requests;
   for (auto& id : old.partners) {
-    if (answered.contains(id)) ++result.received;
-    else result.waitingFor.push_back(id);
+    requests.add(store.declaredLost(id).then([&answer, id](bool retired) {
+      if (retired) answer(id);
+    }));
   }
+  requests.add(partners.finish(old, next, std::move(markDue), answer));
+  co_await kj::joinPromisesFailFast(requests.releaseAsArray()).exclusiveJoin(kj::mv(enough.promise));
+  for (auto& id : old.partners) if (pending.contains(id)) result.waitingFor.push_back(id);
 }
 
 // A delayed OPEN can land after deletion. It conveys no authority unless
@@ -503,14 +509,14 @@ kj::Promise<Takeover> takeOver(TermStore& store, TermPartners& partners, TermRec
         next.partners != choosePartners(members, next.owner.nodeId, {}, q.partners)) co_return result;
   }
 
-  if (auto failure = co_await claim(store, next)) {
+  if (auto failure = co_await claim(store, next, members, retry)) {
     result.status = *failure;
     co_return result;
   }
-  if (retry) {
-    if (auto start = co_await store.start(next.shard, next.number)) {
-      co_return co_await finishClaim(store, next, std::move(result), start);
-    }
+  // Another attempt can open the identical term between latest() and
+  // our conditional create, even on an apparent first attempt.
+  if (auto start = co_await store.start(next.shard, next.number)) {
+    co_return co_await finishClaim(store, next, std::move(result), start);
   }
   if (auto old = co_await lastOpened(store, next)) {
     co_await recover(store, partners, next, *old, std::move(markDue), uploadedSoleTerm, result);
@@ -551,15 +557,15 @@ kj::Promise<Takeover> changePartners(TermStore& store, OwnerDrain& owner, TermRe
     }
     if (expected.partners != next.partners || expected.confirmations != next.confirmations) co_return result;
     owner.stopConfirming(old);
+    KJ_REQUIRE(store.fenced(old), "stopping confirmation must fence old acquisitions");
     co_await owner.uploadAll(old);
     if ((co_await store.latest(old.shard)) != old || (co_await released(store, old))) co_return result;
   }
-  if (auto failure = co_await claim(store, next)) {
+  if (auto failure = co_await claim(store, next, view.members, retry)) {
     result.status = *failure;
     co_return result;
   }
-  std::optional<Start> start;
-  if (retry) start = co_await store.start(next.shard, next.number);
+  auto start = co_await store.start(next.shard, next.number);
   co_return co_await finishClaim(store, next, std::move(result), start);
 }
 

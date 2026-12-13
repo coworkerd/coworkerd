@@ -164,6 +164,8 @@ All listed fields are required where shown. The first term omits `previous`. Bot
 
 Ordinary traffic produces at most two levels of nesting. Reaching the nesting bound would require an extension. The 32-bit count would require more than four billion partners, and even a million term or membership changes per second would take over 580,000 years to exhaust a 64-bit epoch. The timestamp bound is more than 280,000 years from the Unix epoch. The format number changes only on a format change. Node id and nonce lengths are fixed when constructing identities, independent of traffic.
 
+For a fresh proposal the confirmation count can be raised from half of the partners rounded up, up to the whole list. Choose partners starting just after the proposed owner in the shard's fixed order and wrap once. Changing only the confirmation count requires the same drain and new term as changing partners. A reader uses the recorded count and list even if current policy would choose differently.
+
 ### 6.2 Who takes over
 
 Every shard has a fixed order of nodes. The first is the owner; the next ones are its partners (4.1) and its successors. A term's list is what its term file says. When the owner is lost, the first node after it in the shard's order that the membership still lists starts the takeover by itself, without waiting for a request.
