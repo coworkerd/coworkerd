@@ -160,13 +160,15 @@ void transport(kj::AsyncIoContext& io) {
   KJ_REQUIRE(wire.verb == HttpMethod::DELETE && wire.path == "/coworkerd/" + prefix);
   adapter->removeFacetObject(facet, prefix + "future/a+b c%2F").wait(wait);
   KJ_REQUIRE(wire.verb == HttpMethod::DELETE && wire.path == "/coworkerd/" + prefix + "future/a%2Bb%20c%252F");
+  adapter->removeFacetObject(facet, prefix + "a//.././%2E").wait(wait);
+  KJ_REQUIRE(wire.verb == HttpMethod::DELETE && wire.path == "/coworkerd/" + prefix + "a//%2E%2E/%2E/%252E");
   wire.status = 503;
   wire.reply = "<Error><Code>SlowDown</Code></Error>";
   auto prior = wire.requests;
   rejects([&] { adapter->removeFacetObject(facet, prefix + "unknown").wait(wait); });
   KJ_REQUIRE(wire.requests == prior + 1);
   auto count = wire.requests;
-  for (auto bad : {prefix + "../other", databasePrefix(Database{facet.object, 13}) + "x", key(mark), databasePrefix(root) + "x", prefix + "./other"})
+  for (auto bad : {databasePrefix(Database{facet.object, 13}) + "x", key(mark), databasePrefix(root) + "x"})
     rejects([&] { adapter->removeFacetObject(facet, bad).wait(wait); });
   rejects([&] { adapter->removeFacetObject(root, databasePrefix(root) + "x").wait(wait); });
   KJ_REQUIRE(wire.requests == count);

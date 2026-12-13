@@ -480,7 +480,7 @@ struct Uploader::State {
       if (it == outstanding.end() || it->second.id != id || it->second.discarding) co_return;
       it->second.discarding = true;
     }
-    checkLease();
+    if (!source.leaseValid(term)) co_return;
     co_await store.abort(file, id);
     settled(name, id);
   }
@@ -496,10 +496,7 @@ struct Uploader::State {
       auto old = pending(name);
       if (auto item = co_await store.probe(file)) {
         requireStorage(item->key == key(file), "unexpected multipart lookup key");
-        if (old) {
-          checkLease();
-          discards.tasks.add(discardPublished(file, name, *old));
-        }
+        if (old) discards.tasks.add(discardPublished(file, name, *old));
         co_return item->size;
       }
       if (old) {
