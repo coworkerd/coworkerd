@@ -155,10 +155,10 @@ manifest revision:
    refer to. An object that is missing is uploaded again. Require a matching live registration for each new
    namespace. A missing, mismatched or marked registration fails the request. In a corrective revision,
    remove only the mapping that still names that id. Recheck the id and deletion state on every attempt.
-   If the entry is being deleted, leave it to section 9. Only step 5 there releases its name and quota
-   after the purge. An uncertain read cannot prove absence or success. On success create the claims
-   of hostnames this revision added (section 6.2); write `current`; append a change-list entry. Only then is the
-   request answered as done.
+   If deletion is underway, the writer can report failure immediately and leaves the entry to section 9.
+   Only step 5 there releases the name and quota after the purge. An uncertain read cannot prove absence
+   or success. On success create the claims of hostnames this revision added (section 6.2), write `current`
+   and append a change-list entry. Only then is the request answered as done.
 
 After an uncertain outcome the caller reads the current tenant state again before deciding how to proceed.
 It never repeats the uncertain edit automatically.
@@ -360,8 +360,10 @@ times, so offering it later changes no object.
 ## 11. The marker, the cluster id, features
 
 - `cluster/bucket` is created once when a cluster's bucket is set up: the format number and a random cluster
-  id. The same marker covers object data. Setting up refuses a bucket that already holds anything below
-  `cluster/`.
+  id. The same marker covers object data. Setup requires an empty `cluster/` prefix up to the winning
+  create. Before listing the entire prefix, the operator excludes other writers and drains their outstanding
+  writes. Only initializers competing to create this marker may race. Keep the exclusion until their writes
+  settle, even after cancellation or a lost reply. If isolation cannot be assured, refuse setup.
 - A node records the cluster id in its data directory when it first joins and compares it at every start; it
   also writes it into its membership record, and peers compare it when they connect. A mismatch stops the node.
   This guards against a wrong bucket and against local database files of another cluster.
@@ -378,12 +380,18 @@ times, so offering it later changes no object.
 - Every program checks the marker at start and periodically while it runs, and stops when the marker is absent,
   changed, of a format it does not know, or when one of the markers of 0.6 (`cluster/format/1`,
   `cluster/format/do-root-1`) appears. In the same rounds it reads the registered features and stops on a
-  must-understand feature it does not know.
+  must-understand feature it does not know. For a valid marker compare the format number and cluster id.
+  Changes to unknown fields alone leave the identity unchanged.
 - A feature is one object `cluster/features/<feature>`, created once, of one of two kinds: may-ignore or
-  must-understand. A member states in its membership record which features it knows; a feature is registered
-  only when every member knows it. The control plane and the internal tool are members in this sense. A new
-  field is written only after its feature has been registered for longer than one such round, so that every
-  running member has read it.
+  must-understand. Members list the features they know in their membership records. Registration requires
+  a complete membership check including the control plane and internal tool, even before the first node
+  joins. Every member must support the feature. Exclude membership and capability changes, including
+  rollbacks, from the final check through settlement of the create, even if its caller goes away.
+  If the operator cannot maintain that exclusion, the tool refuses registration.
+- Before writing a new field the writer rechecks the marker and feature. Strictly more than one configured
+  marker check interval must have elapsed on its monotonic clock since it observed that exact registration
+  in this bucket. If it loses the evidence it starts timing again from a fresh observation. Elapsed time
+  gives members time to refresh but does not prove that each has polled.
 - Reserved for later features, both must-understand: a namespace's registration naming another bucket for its
   data, and a jurisdiction.
 
