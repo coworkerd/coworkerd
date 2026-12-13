@@ -8,6 +8,7 @@
 #include <cstring>
 #include <map>
 #include <set>
+#include <tuple>
 
 namespace {
 using namespace coworkerd::data;
@@ -140,8 +141,11 @@ struct Fake final: PartnerIO, TestCodec {
   bool closed = false, failDeparture = false, failAdmissionRead = false;
   bool failHint = false, omitReplay = false;
   std::vector<AlarmHint> hints;
+  bool loseFlushReply = false;
   bool failFlush = false, failCreate = false, failEvidence = false, failFence = false;
-  bool full = false, live = true, expireDuringReplay = false, lookupFails = false;
+  bool full = false, lookupFails = false, expireDuringReplay = false;
+  mutable bool live = true;
+  std::optional<uint32_t> missingDatabase;
   std::optional<uint32_t> failingDatabase;
   static constexpr uint64_t overhead = 81;
   uint64_t recordLimit = UINT64_MAX;
@@ -149,7 +153,14 @@ struct Fake final: PartnerIO, TestCodec {
   uint64_t limit = 4096;
   unsigned appends = 0;
   std::map<unsigned, Commit> unsynced;
-  std::vector<Commit> durable;
+  using Scope = std::tuple<std::string, uint32_t, Term>;
+  using Key = std::tuple<Scope, std::string, uint32_t>;
+  std::map<Key, size_t> rows;
+  std::map<std::pair<size_t, uint64_t>, Commit> durable;
+  std::set<size_t> active;
+  std::map<Scope, std::set<size_t>> pending, roster;
+  mutable size_t scanVisits = 0;
+  uint32_t pageSizeLimit = 2;
   std::vector<PartnerRecovery> streams;
   std::vector<std::pair<Shard, Term>> fences;
   std::vector<std::pair<FileKey, std::string>> bucket;
@@ -159,11 +170,54 @@ struct Fake final: PartnerIO, TestCodec {
     return a.database == b.database && a.shard == b.shard && a.term == b.term;
   }
 
+  static Key key(const PartnerPosition& pos) {
+    return {{pos.database.object.namespaceId, pos.shard, pos.term},
+        pos.database.object.objectId, pos.database.number};
+  }
+
   PartnerRecovery& stream(PartnerPosition pos) {
-    for (auto& s : streams) if (same(s.durable, pos)) return s;
-    pos.through = 0;
-    streams.push_back({pos, 0, 0});
-    return streams.back();
+    auto [it, inserted] = rows.emplace(key(pos), streams.size());
+    if (inserted) streams.push_back({pos, 0, 0});
+    return streams.at(it->second);
+  }
+
+  void refresh(PartnerRecovery& s) {
+    auto& pos = s.durable;
+    auto index = size_t(&s - streams.data());
+    auto scope = std::get<0>(key(pos));
+    auto start = durable.lower_bound({index, 0});
+    auto end = durable.upper_bound({index, UINT64_MAX});
+    s.firstRetained = s.lastRetained = 0;
+    if (start == end) {
+      active.erase(index);
+      pending[scope].erase(index);
+    } else {
+      s.firstRetained = start->second.number;
+      s.lastRetained = std::prev(end)->second.number;
+      active.insert(index);
+      pending[scope].insert(index);
+    }
+    pos.through = std::max(pos.through, s.uploadedThrough);
+    while (pos.through < UINT64_MAX && durable.contains({index, pos.through + 1})) ++pos.through;
+    if (s.lastRetained <= s.uploadedThrough) s.firstReceiptMs.reset();
+    if (s.notifiedThrough >= std::max(s.uploadedThrough, s.lastRetained)) roster[scope].erase(index);
+  }
+
+  void save(Commit c, bool proof = false, std::optional<uint64_t> now = {}) {
+    auto& s = stream({c.database, c.shard, c.term, 0});
+    auto index = size_t(&s - streams.data());
+    auto scope = std::get<0>(key(s.durable));
+    if (proof && c.number - 1 > s.uploadedThrough) {
+      s.uploadedThrough = c.number - 1;
+      s.uploadedChecksum = c.preChecksum;
+    }
+    if (c.number > s.uploadedThrough) {
+      if (s.lastRetained <= s.uploadedThrough) s.firstReceiptMs = now;
+      else s.firstReceiptMs = std::min(s.firstReceiptMs, now);
+    }
+    if (c.number > s.notifiedThrough) roster[scope].insert(index);
+    KJ_REQUIRE(durable.emplace(std::pair{index, c.number}, std::move(c)).second);
+    refresh(s);
   }
 
   bool diskFull() const override { return full; }
@@ -172,15 +226,14 @@ struct Fake final: PartnerIO, TestCodec {
     return recordLimit >= overhead && part.getTotalBytes() <= recordLimit - overhead;
   }
 
-  kj::Promise<void> appendAndFlush(const Commit& whole, bool prefixInBucket) override {
+  kj::Promise<void> appendAndFlush(const Commit& whole, bool prefixInBucket, uint64_t now) override {
     auto ticket = ++appends;
     unsynced.emplace(ticket, whole);
     KJ_DEFER(unsynced.erase(ticket));
     co_await flush.pass();
     KJ_REQUIRE(!failFlush, "failed flush");
-    auto& s = stream({whole.database, whole.shard, whole.term, 0});
-    if (prefixInBucket) s.uploadedThrough = std::max(s.uploadedThrough, whole.number - 1);
-    durable.push_back(std::move(unsynced.at(ticket)));
+    save(std::move(unsynced.at(ticket)), prefixInBucket, now);
+    KJ_REQUIRE(!loseFlushReply, "lost flush reply");
   }
 
   kj::Promise<void> fenceAndFlush(Shard s, Term t) override {
@@ -202,36 +255,40 @@ struct Fake final: PartnerIO, TestCodec {
     return closed;
   }
 
-  PartnerRecovery recovered(PartnerRecovery s) const {
-    auto& n = s.durable.through;
-    n = s.uploadedThrough;
-    while (n != UINT64_MAX && std::any_of(durable.begin(), durable.end(),
-        [&](auto& c) { return same(s.durable, c) && c.number == n + 1; })) ++n;
-    return s;
-  }
-
-  std::optional<PartnerRecovery> lookup(const PartnerPosition& key) const override {
+  std::optional<PartnerRecovery> lookup(const PartnerPosition& pos) const override {
     ++lookups;
     KJ_REQUIRE(!lookupFails);
-    for (auto& s : streams) if (same(s.durable, key)) return recovered(s);
-    return {};
+    auto it = rows.find(key(pos));
+    if (it == rows.end()) return {};
+    return streams.at(it->second);
   }
 
   mutable size_t recoveryPages = 0;
-  RecoveryPage recover(std::string cursor, uint32_t limit) const override {
+  RecoveryPage recover(const std::optional<PartnerScope>& scope, std::string cursor,
+      uint32_t limit) const override {
     ++recoveryPages;
-    auto start = cursor.empty() ? 0 : std::stoull(cursor);
-    auto end = std::min<size_t>(start + std::min(limit, 2u), streams.size());
-    std::vector<PartnerRecovery> result(streams.begin() + start, streams.begin() + end);
-    for (auto& s : result) s = recovered(s);
-    return {std::move(result), end == streams.size() ? "" : std::to_string(end)};
+    auto entries = &active;
+    if (scope) {
+      auto it = pending.find({scope->first.namespaceId, scope->first.number, scope->second});
+      if (it == pending.end()) return {};
+      entries = &it->second;
+    }
+    auto it = cursor.empty() ? entries->begin() : entries->lower_bound(std::stoull(cursor));
+    RecoveryPage result;
+    for (; it != entries->end() && result.positions.size() < std::min(limit, pageSizeLimit); ++it) {
+      ++scanVisits;
+      result.positions.push_back(streams.at(*it));
+    }
+    if (it != entries->end()) result.next = std::to_string(*it);
+    return result;
   }
 
-  void replay(const PartnerPosition& pos, const std::function<void(const Commit&)>& visit) override {
+  Commit readCommit(const PartnerPosition& pos) const override {
     ++replays;
-    if (omitReplay) return;
-    for (auto& c : durable) if (same(pos, c)) visit(c);
+    auto it = durable.find({rows.at(key(pos)), pos.through});
+    KJ_REQUIRE(!omitReplay && missingDatabase != pos.database.number && it != durable.end(), "incomplete partner replay");
     if (expireDuringReplay) live = false;
+    return it->second;
   }
 
   kj::Promise<void> ensureHint(AlarmHint value) override {
@@ -257,31 +314,35 @@ struct Fake final: PartnerIO, TestCodec {
       bucket.emplace_back(key, std::move(bytes));
   }
 
-  kj::Promise<void> trim(PartnerPosition pos, bool owner) override {
+  kj::Promise<void> trim(PartnerPosition pos, bool owner, uint64_t now) override {
     co_await evidence.pass();
     KJ_REQUIRE(!failEvidence, "failed to remember");
+    auto n = pos.through;
+    pos.through = 0;
     auto& s = stream(pos);
-    s.uploadedThrough = std::max(s.uploadedThrough, pos.through);
-    if (owner) s.notifiedThrough = std::max(s.notifiedThrough, pos.through);
-    std::erase_if(durable, [&](auto& c) { return same(pos, c) && c.number <= pos.through; });
+    auto index = size_t(&s - streams.data());
+    if (n > s.uploadedThrough) {
+      s.uploadedThrough = n;
+      auto it = durable.find({index, n});
+      s.uploadedChecksum.reset();
+      if (it != durable.end()) s.uploadedChecksum = it->second.postChecksum;
+    }
+    if (owner && n > s.notifiedThrough) {
+      s.notifiedThrough = n;
+      s.lastNoticeMs = now;
+    }
+    durable.erase(durable.lower_bound({index, 0}), durable.upper_bound({index, n}));
+    refresh(s);
   }
 
   kj::Promise<PartnerPage> uploadedFor(Shard shard, Term term, std::string cursor, uint32_t limit) override {
     KJ_REQUIRE(fenced(shard, term));
     PartnerPage result{"", shard, term, {}, {}};
-    for (size_t i = cursor.empty() ? 0 : std::stoull(cursor); i < streams.size(); ++i) {
-      auto& s = streams[i];
-      auto& p = s.durable;
-      if (p.term != term || p.shard != shard.number || p.database.object.namespaceId != shard.namespaceId)
-        continue;
-      if (s.uploadedThrough <= s.notifiedThrough && std::none_of(durable.begin(), durable.end(),
-          [&](auto& c) { return same(p, c) && c.number > s.notifiedThrough; })) continue;
-      if (result.databases.size() == limit) {
-        result.next = std::to_string(i);
-        break;
-      }
-      result.databases.push_back(p.database);
-    }
+    auto& ids = roster[{shard.namespaceId, shard.number, term}];
+    auto it = cursor.empty() ? ids.begin() : ids.lower_bound(std::stoull(cursor));
+    for (; it != ids.end() && result.databases.size() < limit; ++it)
+      result.databases.push_back(streams.at(*it).durable.database);
+    if (it != ids.end()) result.next = std::to_string(*it);
     return result;
   }
 };
@@ -361,7 +422,7 @@ void flushAndRecover(kj::WaitScope& wait) {
     io.failFlush = true;
     io.flush.waiting.at(0)->fulfill();
     fails(kj::mv(first), wait, "failed flush");
-    KJ_REQUIRE(io.durable.size() == 1 && io.durable.front().database == facet);
+    KJ_REQUIRE(io.durable.size() == 1 && io.durable.begin()->second.database == facet);
     gap(Record{2}.send(log).wait(wait), 0);
   }
   io.failFlush = false;
@@ -522,6 +583,132 @@ void restartDuringDeparture(kj::WaitScope& wait) {
   KJ_REQUIRE(io.bucket.size() == 1 && io.bucket.front().first.file.end == 1);
 }
 
+void uncertainFlush(kj::WaitScope& wait) {
+  for (bool depart : {false, true}) {
+    Fake io;
+    PartnerLog log("peer", io, 30000, io.limit, io);
+    confirmed(Record{1}.send(log).wait(wait), 1);
+    io.loseFlushReply = true;
+    fails(Record{2}.send(log), wait, "lost flush reply");
+    KJ_REQUIRE(io.durable.size() == 2);
+    if (depart) log.leavePermanently().wait(wait);
+    else KJ_REQUIRE(log.finish(shard, old, successor, {}, 1).wait(wait).databases == std::vector<Database>{db});
+    KJ_REQUIRE(io.durable.empty() && io.bucket.size() == 1);
+    auto& file = io.bucket.front().first.file;
+    KJ_REQUIRE(file.start == 1 && file.end == 2);
+  }
+}
+
+void reclaimAfterCrash(kj::WaitScope& wait) {
+  Fake io;
+  {
+    PartnerLog log("peer", io, 30000, io.limit, io);
+    io.flush.hold = true;
+    auto first = Record{1}.send(log);
+    log.uploaded({db, shard.number, old, 1}, 5).wait(wait);
+    io.evidence.hold = true;
+    io.flush.release();
+    KJ_REQUIRE(!first.poll(wait) && io.durable.size() == 1 && io.streams.front().notifiedThrough == 1);
+  }
+  io.evidence.release();
+  io.full = true;
+  PartnerLog recovered("peer", io, 30000, io.limit, io);
+  recovered.tick(10).wait(wait);
+  KJ_REQUIRE(io.durable.empty() && io.attempts.empty() && io.appends == 1);
+  refused(Record{2}.send(recovered).wait(wait), PartnerReply::FULL);
+  KJ_REQUIRE(recovered.finish(shard, old, successor, {}, 1).wait(wait).databases.empty());
+}
+
+void brokenStreamOnFirstPage(kj::WaitScope& wait) {
+  Fake io;
+  io.pageSizeLimit = 32;
+  PartnerLog log("peer", io, 30000, io.limit, io);
+  for (uint32_t i = 0; i < 33; ++i) {
+    Database other{db.object, i};
+    confirmed(Record{1, other}.send(log).wait(wait), 1, other);
+  }
+  io.missingDatabase = 0;
+  fails(log.tick(90000), wait, "incomplete partner replay");
+  KJ_REQUIRE(io.recoveryPages == 2 && io.bucket.size() == 32 && io.durable.size() == 1);
+  KJ_REQUIRE(io.durable.begin()->second.database == db);
+  io.missingDatabase.reset();
+  log.tick(90001).wait(wait);
+  KJ_REQUIRE(io.bucket.size() == 33 && io.durable.empty());
+}
+
+void checksumAcrossSplits(kj::WaitScope& wait) {
+  for (auto limit : {800u, 4096u}) {
+    Fake io;
+    io.limit = limit;
+    Record second{2};
+    second.pre = checksumBit | 99;
+    {
+      PartnerLog log("peer", io, 30000, io.limit, io);
+      confirmed(Record{1}.send(log).wait(wait), 1);
+      refused(second.send(log).wait(wait), PartnerReply::INVALID);
+      KJ_REQUIRE(io.appends == 1);
+      log.tick(90000).wait(wait);
+    }
+    PartnerLog recovered("peer", io, 30000, io.limit, io);
+    refused(second.send(recovered).wait(wait), PartnerReply::INVALID);
+    confirmed(Record{2}.send(recovered).wait(wait), 2);
+    recovered.tick(90000).wait(wait);
+    auto& bytes = io.bucket.at(1).second;
+    auto result = io.read(bytes.size(), [&](uint64_t off, uint64_t len) { return bytes.substr(off, len); },
+        [](uint32_t, std::string_view) {});
+    KJ_REQUIRE(result.header.first == 2 && result.header.preChecksum == Record{1}.post);
+    KJ_REQUIRE(result.trailer.postChecksum == second.post);
+
+    // A damaged journal can also present a mismatch after a staging boundary.
+    Fake damaged;
+    PartnerLimits policy;
+    policy.stagingBytes = 536;
+    PartnerLog replay("peer", damaged, 30000, limit, damaged, policy);
+    confirmed(Record{1}.send(replay).wait(wait), 1);
+    damaged.save({db, shard.number, old, 2, second.pre, second.post, {second.time, pageSize, second.frames}});
+    fails(replay.tick(90000), wait, "broken partner chain");
+    KJ_REQUIRE(damaged.bucket.size() == 1 && damaged.durable.size() == 1);
+  }
+}
+
+void indexedDrains(kj::WaitScope& wait) {
+  for (uint64_t count : {32u, 256u}) {
+    Fake io;
+    io.limit = 800;
+    PartnerLog log("peer", io, 30000, io.limit, io);
+    for (uint64_t i = 1; i <= count; ++i) {
+      confirmed(Record{i}.send(log).wait(wait), i);
+      Term previous{2, i};
+      KJ_REQUIRE(log.finish(shard, previous, Term{2, i + 1}, {}, 1).wait(wait).databases.empty());
+      refused(Record{1, db, previous}.send(log).wait(wait), PartnerReply::TERM_OVER);
+      Record unrelated{1, facet, successor, uint32_t(i + 10)};
+      confirmed(unrelated.send(log).wait(wait), 1, facet, successor);
+    }
+    KJ_REQUIRE(io.scanVisits == 0);
+    io.replays = 0;
+    auto page = log.finish(shard, old, successor, {}, 1).wait(wait);
+    KJ_REQUIRE(page.databases == std::vector<Database>{db});
+    KJ_REQUIRE(io.scanVisits == 1 && io.replays == count);
+    KJ_REQUIRE(io.bucket.size() == count && io.durable.size() == count);
+    KJ_REQUIRE(log.finish(shard, old, Term{1, 9}, {}, 1).wait(wait).databases == page.databases);
+    KJ_REQUIRE(io.scanVisits == 1 && io.replays == count);
+  }
+}
+
+void compressedBatch(kj::WaitScope& wait) {
+  Fake io;
+  io.limit = 620;
+  PartnerLog log("peer", io, 30000, io.limit, io);
+  Record second{2};
+  second.frames = frame(1, 1, 'z');
+  confirmed(Record{1}.send(log).wait(wait), 1);
+  confirmed(second.send(log).wait(wait), 2);
+  log.tick(90000).wait(wait);
+  KJ_REQUIRE(io.bucket.size() == 1 && io.bucket.front().second.size() == 620);
+  auto& file = io.bucket.front().first.file;
+  KJ_REQUIRE(file.start == 1 && file.end == 2);
+}
+
 void failures(kj::WaitScope& wait) {
   Fake io;
   {
@@ -592,12 +779,19 @@ void limitsAndPressure(kj::WaitScope& wait) {
   confirmed(Record{2}.send(log).wait(wait), 2);
   confirmed(Record{3}.send(log).wait(wait), 3);
 
-  {
+  for (auto request : {617u, 619u, 620u}) {
     Fake small;
-    PartnerLog limited("peer", small, 30000, 1, small);
-    confirmed(Record{1}.send(limited).wait(wait), 1);
-    fails(limited.tick(90000), wait, "single partner commit");
-    KJ_REQUIRE(small.attempts.empty() && small.durable.size() == 1);
+    small.recordLimit = 617;
+    small.limit = request;
+    PartnerLog limited("peer", small, 30000, request, small);
+    if (request < 620) {
+      refused(Record{1}.send(limited).wait(wait), PartnerReply::INVALID);
+      KJ_REQUIRE(small.appends == 0 && small.durable.empty());
+    } else {
+      confirmed(Record{1}.send(limited).wait(wait), 1);
+      limited.leavePermanently().wait(wait);
+      KJ_REQUIRE(small.bucket.size() == 1 && small.bucket.front().second.size() == 620);
+    }
   }
   io.create.hold = io.full = true;
   auto refusedWrite = Record{4}.send(log, 1);
@@ -784,7 +978,7 @@ void packedPages(kj::WaitScope& wait) {
 void damagedReplay(kj::WaitScope& wait) {
   Fake io;
   io.stream({db, shard.number, old, 0});
-  io.durable.push_back({db, shard.number, old, 2, checksumBit | 1, checksumBit | 2, {123, pageSize, frame(1, 1, 'x')}});
+  io.save({db, shard.number, old, 2, checksumBit | 1, checksumBit | 2, {123, pageSize, frame(1, 1, 'x')}});
   PartnerLog log("peer", io, 30000, io.limit, io);
   gap(Record{3}.send(log).wait(wait), 0);
   fails(log.tick(90000), wait, "cannot upload across");
@@ -916,7 +1110,7 @@ void manyStreams(kj::WaitScope& wait) {
   for (uint32_t i = 0; i < 9; ++i) {
     Database other{db.object, 20 + i};
     io.stream({other, shard.number, old, 0});
-    io.durable.push_back({other, shard.number, old, 1, 0, checksumBit | 1, {123, pageSize, frame(1, 1, 'x')}});
+    io.save({other, shard.number, old, 1, 0, checksumBit | 1, {123, pageSize, frame(1, 1, 'x')}});
   }
   PartnerLog log("peer", io, 30000, io.limit, io);
   KJ_REQUIRE(io.recoveryPages == 0);
@@ -947,7 +1141,7 @@ void largeChunks(kj::WaitScope& wait) {
   refused(large.send(log, 0, 0, chunk).wait(wait), PartnerReply::PENDING);
   KJ_REQUIRE(io.appends == 0);
   confirmed(large.send(log, 0, chunk).wait(wait), 1);
-  KJ_REQUIRE(io.durable.front().payload.frames == large.frames);
+  KJ_REQUIRE(io.durable.begin()->second.payload.frames == large.frames);
   log.tick(90000).wait(wait);
   KJ_REQUIRE(io.bucket.size() == 1 && io.bucket.front().second.size() < io.limit);
 }
@@ -956,9 +1150,9 @@ void coldPaths(kj::WaitScope& wait) {
   for (uint32_t count : {0u, 1000u}) {
     Fake io;
     for (uint32_t i = 0; i < count; ++i)
-      io.streams.push_back({{{db.object, i + 20}, shard.number, old, 5}, 5, 1});
-    io.streams.push_back({{db, shard.number, old, 10}, 10, 7});
-    io.streams.push_back({{facet, shard.number, old, 5}, 5, 3});
+      io.stream({{db.object, i + 20}, shard.number, old, 5}).uploadedThrough = 5;
+    io.stream({db, shard.number, old, 10}).uploadedThrough = 10;
+    io.stream({facet, shard.number, old, 5}).uploadedThrough = 5;
     PartnerLog log("peer", io, 30000, io.limit, io);
     confirmed(Record{11}.send(log).wait(wait), 11);
     log.uploaded({facet, shard.number, old, 5}, 0).wait(wait);
@@ -1087,7 +1281,7 @@ void provenPrefix(kj::WaitScope& wait) {
     refused(changed.send(log, 2, 50).wait(wait), PartnerReply::INVALID);
     confirmed(jump.send(log, 2, 50).wait(wait), 7);
     KJ_REQUIRE(io.durable.size() == 1 && io.streams.front().uploadedThrough == 6);
-    KJ_REQUIRE(io.durable.front().number == 7);
+    KJ_REQUIRE(io.durable.begin()->second.number == 7);
     confirmed(Record{4}.send(log).wait(wait), 7);
     KJ_REQUIRE(io.appends == 2);
   }
@@ -1166,7 +1360,7 @@ void proofDurability(kj::WaitScope& wait) {
     KJ_REQUIRE(io.streams.front().uploadedThrough == 8 && io.streams.front().notifiedThrough == 0);
     io.flush.waiting.at(0)->fulfill();
     confirmed(late.wait(wait), 9);
-    KJ_REQUIRE(io.durable.size() == 1 && io.durable.front().number == 9);
+    KJ_REQUIRE(io.durable.size() == 1 && io.durable.begin()->second.number == 9);
   }
   io.flush.hold = false;
   PartnerLog log("peer", io, 30000, io.limit, io);
@@ -1226,7 +1420,7 @@ void schedules(kj::WaitScope& wait) {
       for (auto n : synced) {
         if (noticed && n == 1) continue;
         KJ_REQUIRE(std::any_of(io.durable.begin(), io.durable.end(), [&](auto& message) {
-          return message.number == n;
+          return message.second.number == n;
         }));
       }
       return last;
@@ -1320,6 +1514,12 @@ int main() {
   permanentDeparture(wait);
   departureFailures(wait);
   restartDuringDeparture(wait);
+  uncertainFlush(wait);
+  reclaimAfterCrash(wait);
+  brokenStreamOnFirstPage(wait);
+  checksumAcrossSplits(wait);
+  indexedDrains(wait);
+  compressedBatch(wait);
   failures(wait);
   noticesAndSilence(wait);
   limitsAndPressure(wait);

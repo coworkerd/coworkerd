@@ -5,7 +5,7 @@
 #include <kj/async.h>
 
 #include <cstdint>
-#include <functional>
+#include <utility>
 #include <memory>
 #include <optional>
 #include <string>
@@ -24,6 +24,22 @@ struct PartnerPosition {
 struct PartnerRecovery {
   PartnerPosition durable;
   uint64_t uploadedThrough, notifiedThrough;
+  // Include covered frames left by a crash. Zero denotes an empty journal.
+  uint64_t firstRetained = 0, lastRetained = 0;
+  // Post-checksum of uploadedThrough, if observed before reclaiming it.
+  std::optional<uint64_t> uploadedChecksum;
+  // First outstanding receipt and last advancing notice on this clock.
+  // An unknown receipt time after restart makes the range immediately due.
+  std::optional<uint64_t> firstReceiptMs, lastNoticeMs;
+};
+using PartnerScope = std::pair<Shard, Term>;
+struct PartnerLimits {
+  // Independent of the format and of the store request size. Interrupted
+  // imports share the first two limits. Busy databases share a WAL batch
+  // up to stagingBytes per upload, with a larger single commit staged alone.
+  uint64_t assemblyBytes = 128u << 20;
+  uint32_t assemblyCount = 1024;
+  uint64_t stagingBytes = 8u << 20;
 };
 struct RecoveryPage {
   std::vector<PartnerRecovery> positions;
@@ -58,7 +74,10 @@ public:
   // Commit owns the assembled WAL bytes and metadata. The caller keeps it
   // alive through the flush. Preserve the database and any certified
   // uploaded prefix with the record so restart cannot invent a hole.
-  virtual kj::Promise<void> appendAndFlush(const Commit&, bool prefixInBucket) = 0;
+  // Record the first outstanding receipt, without postponing it on later
+  // writes. On rejection the disk outcome can be unknown. Subsequent
+  // lookup and recover must see any durable write, including a lost reply.
+  virtual kj::Promise<void> appendAndFlush(const Commit&, bool prefixInBucket, uint64_t nowMs) = 0;
   virtual kj::Promise<void> fenceAndFlush(Shard, Term) = 0;
   virtual bool fenced(const Shard&, Term) const = 0;
   // Permanent, node-wide and idempotent. Resolve only after the decision
@@ -77,8 +96,12 @@ public:
   // retained suffix starts above one only with proof of the prior prefix.
   // The flag proves coverage through n-1 for this database and term. It is
   // not an owner notice and alone neither adds nor retires a held database.
-  virtual RecoveryPage recover(std::string cursor, uint32_t limit) const = 0;
-  virtual void replay(const PartnerPosition&, const std::function<void(const Commit&)>&) = 0;
+  // Index by scope when supplied. Enumerate only streams still holding
+  // frames, including covered ones. Read one exact commit by position
+  // without walking its predecessors. Missing or unreadable frames fail.
+  virtual RecoveryPage recover(const std::optional<PartnerScope>& scope,
+      std::string cursor, uint32_t limit) const = 0;
+  virtual Commit readCommit(const PartnerPosition&) const = 0;
   // Before each self-upload of database zero create a due-now hint under
   // the records' term and the last commit of the outgoing log. Await its
   // presence for each split range, even if no alarm is known. Skip facets (§11).
@@ -90,7 +113,9 @@ public:
   // Persist only proven contiguous bucket coverage before reclaiming frames.
   // A notice may also advance notifiedThrough. Stale notices cannot regress
   // either prefix or revive a retired entry. Never trim across a gap.
-  virtual kj::Promise<void> trim(PartnerPosition, bool ownerNotice) = 0;
+  // Remember the boundary checksum when known. An advancing notice
+  // records nowMs. Repeating a trim must reclaim even late covered frames.
+  virtual kj::Promise<void> trim(PartnerPosition, bool ownerNotice, uint64_t nowMs) = 0;
   // Page all databases held OR uploaded, including untrimmed records.
   // Self-upload preserves this evidence. Keep it across restart and repeat
   // finish requests (even from a newer successor) until an owner notice
@@ -104,7 +129,7 @@ public:
   // Split small logs only at commit boundaries, applying singleRequestBytes
   // to the complete LTX output. Both partners and owners use the same codec.
   PartnerLog(std::string nodeId, PartnerIO&, uint64_t uploadIntervalMs, uint64_t singleRequestBytes,
-      const ltx::Codec&);
+      const ltx::Codec&, PartnerLimits = {});
   ~PartnerLog();
   // Per database and term accept the next record, or a higher one with
   // prefixInBucket proving everything below it uploaded. Require the same
@@ -121,6 +146,7 @@ public:
   // before delivering each acknowledgement, with no intervening await.
   // Check every group member, duplicate sharing a flush and durable replay
   // independently. If transport queues the result, recheck at send too.
+  // Verify each complete commit fits a conditional create before flush.
   // A full disk refuses new records and starts upload at once.
   kj::Promise<PartnerReply> append(rpc::Append::Reader part, uint64_t nowMs);
   // Includes a verified initial bucket prefix for a stream starting mid-history.
