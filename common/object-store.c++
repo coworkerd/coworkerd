@@ -136,13 +136,14 @@ bool ObjectStore::safeKey(const std::string& key) {
 }
 
 namespace {
-// The text of the first <name>...</name> in `xml`, its entities replaced; "" when there is none.
+// Never leave part of a reference in a key. Leading zeroes in a valid
+// numeric reference do not change the code point or impose a digit limit.
 std::string unescapeXml(std::string_view text) {
   std::string result;
   for (size_t i = 0; i < text.size(); ++i) {
     if (text[i] != '&') { result += text[i]; continue; }
     const auto end = text.find(';', i);
-    if (end == std::string_view::npos || end - i > 10) { result += text[i]; continue; }
+    requireStorage(end != text.npos, "unfinished XML reference");
     const auto entity = text.substr(i + 1, end - i - 1);
     uint32_t code = 0;
     if (entity == "amp") code = '&';
@@ -151,13 +152,15 @@ std::string unescapeXml(std::string_view text) {
     else if (entity == "quot") code = '"';
     else if (entity == "apos") code = '\'';
     else if (entity.size() > 1 && entity[0] == '#') {
-      const bool hexadecimal = entity[1] == 'x' || entity[1] == 'X';
-      const std::string digits(entity.substr(hexadecimal ? 2 : 1));
-      char* stop = nullptr;
-      const auto parsed = std::strtoul(digits.c_str(), &stop, hexadecimal ? 16 : 10);
-      if (!digits.empty() && stop && *stop == 0 && parsed > 0 && parsed < 0x110000) code = static_cast<uint32_t>(parsed);
+      const bool hex = entity[1] == 'x';
+      auto digits = entity.substr(hex ? 2 : 1);
+      auto parsed = std::from_chars(digits.data(), digits.data() + digits.size(), code, hex ? 16 : 10);
+      requireStorage(parsed.ec == std::errc{} && parsed.ptr == digits.data() + digits.size(),
+          "invalid XML character reference");
     }
-    if (code == 0) { result += text[i]; continue; }
+    requireStorage(code == 9 || code == 10 || code == 13 || (code >= 0x20 && code <= 0xd7ff) ||
+        (code >= 0xe000 && code <= 0xfffd) || (code >= 0x10000 && code <= 0x10ffff),
+        "invalid XML character");
     if (code < 0x80) result += static_cast<char>(code);
     else if (code < 0x800) { result += static_cast<char>(0xc0 | (code >> 6)); result += static_cast<char>(0x80 | (code & 0x3f)); }
     else if (code < 0x10000) {
@@ -177,9 +180,9 @@ std::string element(std::string_view xml, std::string_view name) {
   if (start == std::string_view::npos) return {};
   const auto end = xml.find(close, start + open.size());
   if (end == std::string_view::npos) return {};
-  return unescapeXml(xml.substr(start + open.size(), end - start - open.size()));
+  return std::string(xml.substr(start + open.size(), end - start - open.size()));
 }
-// Multipart replies have a single result element. Walk balanced elements
+// Listings and multipart replies have a single result element. Walk balanced elements
 // instead of searching for success fragments. Return scalar fields only
 // at their specified depth, so a nested Key cannot confirm another upload.
 std::string_view trimXml(std::string_view value) {
@@ -197,6 +200,12 @@ void readResult(std::string_view xml, std::string_view root, Visit visit) {
     requireStorage(end != xml.npos, "incomplete XML declaration");
     xml = trimXml(xml.substr(end + 2));
   }
+  auto scalar = [](std::string_view tag) {
+    return tag == "Key" || tag == "ETag" || tag == "UploadId" || tag == "Initiated" ||
+        tag == "IsTruncated" || tag == "NextKeyMarker" || tag == "NextUploadIdMarker" ||
+        tag == "LastModified" || tag == "Size" || tag == "Prefix" || tag == "KeyCount" ||
+        tag == "NextContinuationToken" || tag == "EncodingType";
+  };
   std::vector<std::string_view> path;
   bool done = false;
   while (!xml.empty()) {
@@ -233,7 +242,11 @@ void readResult(std::string_view xml, std::string_view root, Visit visit) {
             (attrs[6] == '"' || attrs[6] == '\'') && attrs.find(attrs[6], 7) == attrs.size() - 1 &&
             !attrs.contains('<'), "unexpected result attributes");
       }
-      if (name == "Upload") requireStorage(path.size() == 1, "nested upload");
+      requireStorage(path.empty() || !scalar(path.back()), "child inside a scalar result");
+      if (name == "Upload" || name == "Contents" || name == "CommonPrefixes" || name == "IsTruncated" ||
+          name == "NextContinuationToken" || name == "NextKeyMarker" || name == "NextUploadIdMarker")
+        requireStorage(path.size() == 1, "nested listing entry");
+      requireStorage(name != "EncodingType", "unexpected encoded names");
       if (empty) visit(path.size(), path.back(), name, std::string_view{});
       else path.push_back(name);
     }
@@ -1119,8 +1132,8 @@ kj::Promise<MultipartPage> ObjectStore::listMultipartPage(
       if (name == "Initiated") takeField(initiated, text);
     } else if (depth == 1) {
       if (name == "IsTruncated") takeField(truncated, text);
-      if (name == "NextKeyMarker") page.nextKey = unescapeXml(text);
-      if (name == "NextUploadIdMarker") page.nextUploadId = unescapeXml(text);
+      if (name == "NextKeyMarker" && !text.empty()) takeField(page.nextKey, text);
+      if (name == "NextUploadIdMarker" && !text.empty()) takeField(page.nextUploadId, text);
       if (name != "Upload") return;
       item.initiatedUnixMs = isoTimeUnixMs(initiated);
       requireStorage(page.uploads.size() < 1000 && item.key.starts_with(prefix) && item.key >= keyMarker &&
@@ -1273,65 +1286,22 @@ kj::Promise<CreateResult> ObjectStore::create(std::string key, std::string bytes
 }
 
 kj::Promise<bool> ObjectStore::hasAny(std::string prefix) {
-  KJ_REQUIRE(settings.backend == "s3", "the object directory backend keeps no cluster state");
-  KJ_REQUIRE(!prefix.empty() && stateKey(prefix, true), "an existence listing needs an explicit valid prefix");
-  Call call{kj::HttpMethod::GET, "", "", true,
-      {{"list-type", "2"}, {"max-keys", "1"}, {"prefix", prefix}}};
-  const auto response = co_await send(std::move(call));
-  if (response.status != 200) failHttp("object existence listing failed: ", response);
-  const std::string_view xml(response.bytes);
-  requireStorage(xml.find("<ListBucketResult") != std::string_view::npos, "object listing answer is not a listing");
-  const auto contents = xml.find("<Contents>");
-  if (contents != std::string_view::npos) {
-    const auto end = xml.find("</Contents>", contents);
-    requireStorage(end != std::string_view::npos, "object listing answer is cut short");
-    const auto key = element(xml.substr(contents, end - contents), "Key");
-    requireStorage(!key.empty() && key.starts_with(prefix), "object listing entry is outside its prefix");
-    co_return true;
-  }
-  requireStorage(element(xml, "IsTruncated") == "false", "empty existence listing is incomplete");
-  co_return false;
+  auto page = co_await listPage(std::move(prefix), 1);
+  requireStorage(!page.objects.empty() || page.nextToken.empty(), "empty existence listing is incomplete");
+  co_return !page.objects.empty();
 }
 
 kj::Promise<ObjectListing> ObjectStore::list(std::string prefix, uint32_t maxKeys) {
-  KJ_REQUIRE(settings.backend == "s3", "the object directory backend keeps no cluster state");
-  KJ_REQUIRE(stateKey(prefix, true), "invalid object prefix");
-  KJ_REQUIRE(maxKeys >= 1 && maxKeys <= 1000, "a listing page holds 1 to 1000 keys");
   ObjectListing listing;
   ListingProgress progress;
   std::string token;
-  while (true) {
-    Call call{kj::HttpMethod::GET, "", "", true,
-        {{"list-type", "2"}, {"max-keys", std::to_string(maxKeys)}, {"prefix", prefix}}};
-    if (!token.empty()) call.query.emplace_back("continuation-token", token);
-    auto response = co_await send(std::move(call));
-    if (response.status != 200) failHttp("object listing failed: ", response);
-    const std::string_view xml(response.bytes);
-    requireStorage(xml.find("<ListBucketResult") != std::string_view::npos, "object listing answer is not a listing");
-    if (++listing.pages == 1) listing.dateUnixMs = response.dateUnixMs;
-    for (size_t at = xml.find("<Contents>"); at != std::string_view::npos; at = xml.find("<Contents>", at)) {
-      const auto end = xml.find("</Contents>", at);
-      requireStorage(end != std::string_view::npos, "object listing answer is cut short");
-      const auto block = xml.substr(at, end - at);
-      ListedObject object;
-      object.key = element(block, "Key");
-      object.lastModifiedUnixMs = isoTimeUnixMs(element(block, "LastModified"));
-      object.etag = element(block, "ETag");
-      if (object.etag.size() >= 2 && object.etag.front() == '"' && object.etag.back() == '"')
-        object.etag = object.etag.substr(1, object.etag.size() - 2);
-      const auto size = element(block, "Size");
-      object.size = size.empty() ? 0 : std::strtoull(size.c_str(), nullptr, 10);
-      object.pageDateUnixMs = response.dateUnixMs;
-      requireStorage(object.key.starts_with(prefix) && object.lastModifiedUnixMs > 0,
-          "object listing entry without a key under the prefix or a LastModified");
-      listing.objects.push_back(std::move(object));
-      at = end;
-    }
-    if (element(xml, "IsTruncated") != "true") break;
-    token = element(xml, "NextContinuationToken");
-    requireStorage(!token.empty(), "object listing is truncated without a continuation token");
-    progress.advance(token);
-  }
+  do {
+    auto page = co_await listPage(prefix, maxKeys, token);
+    progress.advance(page.nextToken);
+    if (++listing.pages == 1) listing.dateUnixMs = page.dateUnixMs;
+    for (auto& object : page.objects) listing.objects.push_back(std::move(object));
+    token = std::move(page.nextToken);
+  } while (!token.empty());
   co_return listing;
 }
 
@@ -1350,39 +1320,56 @@ kj::Promise<ObjectListingPage> ObjectStore::listPage(std::string prefix, uint32_
   if (!delimiter.empty()) call.query.emplace_back("delimiter", delimiter);
   auto response = co_await send(std::move(call));
   if (response.status != 200) failHttp("object page listing failed: ", response);
-  const std::string_view xml(response.bytes);
-  requireStorage(xml.find("<ListBucketResult") != std::string_view::npos, "object page answer is not a listing");
-  ObjectListingPage page;page.dateUnixMs = response.dateUnixMs;
-  for (size_t at = xml.find("<Contents>"); at != std::string_view::npos; at = xml.find("<Contents>", at)) {
-    const auto end = xml.find("</Contents>", at);
-    requireStorage(end != std::string_view::npos, "object page is cut short");
-    const auto block = xml.substr(at, end - at);
-    ListedObject object;
-    object.key = element(block, "Key");object.lastModifiedUnixMs = isoTimeUnixMs(element(block, "LastModified"));
-    object.etag = element(block, "ETag");
-    if (object.etag.size() >= 2 && object.etag.front() == '"' && object.etag.back() == '"')
-      object.etag = object.etag.substr(1, object.etag.size() - 2);
-    const auto size = element(block, "Size");object.size = size.empty() ? 0 : std::strtoull(size.c_str(), nullptr, 10);
-    object.pageDateUnixMs = response.dateUnixMs;
-    requireStorage(object.key.starts_with(prefix) && object.key > startAfter && object.lastModifiedUnixMs > 0,
-        "object page entry is outside its requested range or has no modification time");
-    page.objects.push_back(std::move(object));at = end;
-  }
-  for (size_t at = xml.find("<CommonPrefixes>"); at != std::string_view::npos; at = xml.find("<CommonPrefixes>", at)) {
-    const auto end = xml.find("</CommonPrefixes>", at);
-    requireStorage(end != std::string_view::npos, "object page prefix is cut short");
-    auto group = element(xml.substr(at, end - at), "Prefix");
-    requireStorage(!delimiter.empty() && group.starts_with(prefix) && group > startAfter && group.ends_with(delimiter),
-        "object page group is outside its prefix");
-    page.commonPrefixes.push_back(std::move(group));at = end;
-  }
-  const auto truncated = element(xml, "IsTruncated");
+  ObjectListingPage page{};
+  page.dateUnixMs = response.dateUnixMs;
+  ListedObject item{};
+  std::string modified, size, group, truncated, count;
+  auto number = [](const std::string& value) {
+    uint64_t result;
+    auto parsed = std::from_chars(value.data(), value.data() + value.size(), result);
+    requireStorage(parsed.ec == std::errc{} && parsed.ptr == value.data() + value.size(),
+        "invalid object listing number");
+    return result;
+  };
+  readResult(response.bytes, "ListBucketResult", [&](size_t depth, auto parent, auto name, auto text) {
+    if (depth == 2 && parent == "Contents") {
+      if (name == "Key") takeField(item.key, text);
+      if (name == "LastModified") takeField(modified, text);
+      if (name == "ETag") takeField(item.etag, text);
+      if (name == "Size") takeField(size, text);
+    } else if (depth == 2 && parent == "CommonPrefixes" && name == "Prefix") {
+      takeField(group, text);
+    } else if (depth == 1) {
+      if (name == "IsTruncated") takeField(truncated, text);
+      if (name == "KeyCount") takeField(count, text);
+      if (name == "NextContinuationToken" && !text.empty()) takeField(page.nextToken, text);
+      if (name == "Contents") {
+        item.lastModifiedUnixMs = isoTimeUnixMs(modified);
+        item.pageDateUnixMs = page.dateUnixMs;
+        if (!size.empty()) item.size = number(size);
+        if (item.etag.size() >= 2 && item.etag.front() == '"' && item.etag.back() == '"')
+          item.etag = item.etag.substr(1, item.etag.size() - 2);
+        requireStorage(trimXml(text).empty() && item.key.starts_with(prefix) && item.key > startAfter &&
+            item.lastModifiedUnixMs && (page.objects.empty() || page.objects.back().key < item.key),
+            "invalid or unordered object page entry");
+        page.objects.push_back(std::move(item));
+        item = {};
+        size.clear();
+        modified.clear();
+      } else if (name == "CommonPrefixes") {
+        requireStorage(trimXml(text).empty() && !delimiter.empty() && group.starts_with(prefix) &&
+            group > startAfter && group.ends_with(delimiter), "object page group is outside its prefix");
+        page.commonPrefixes.push_back(std::move(group));
+        group.clear();
+      }
+      requireStorage(page.objects.size() + page.commonPrefixes.size() <= maxKeys, "object page exceeds its key limit");
+    }
+  });
+  requireStorage(count.empty() || number(count) == page.objects.size() + page.commonPrefixes.size(),
+      "inconsistent object count");
   requireStorage(truncated == "true" || truncated == "false", "object page has no completeness flag");
-  if (truncated == "true") {
-    page.nextToken = element(xml, "NextContinuationToken");
-    requireStorage(!page.nextToken.empty() && page.nextToken != token, "object page has no advancing continuation token");
-  }
-  requireStorage(page.objects.size() + page.commonPrefixes.size() <= maxKeys, "object page exceeds its key limit");
+  requireStorage(truncated == "true" ? !page.nextToken.empty() && page.nextToken != token : page.nextToken.empty(),
+      "invalid object continuation");
   co_return page;
 }
 
