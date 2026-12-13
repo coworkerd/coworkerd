@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
-import { spawn, execFileSync } from 'node:child_process';
+import { spawn, execFile } from 'node:child_process';
 import { once } from 'node:events';
+import { promisify } from 'node:util';
 import test from 'node:test';
 import { setImmediate as turn } from 'node:timers/promises';
 import { withBarriers } from './barriers.mjs';
@@ -155,10 +156,13 @@ test('pause, resume and restart the selected child at each reported boundary', a
           const original = child;
           await gate.stop(mode);
           if (mode === 'pause') {
-            const queued = report('queued');
-            // A stopped process cannot service the queued IPC message.
-            const state = execFileSync('ps', ['-o', 'stat=', '-p', String(child.pid)], { encoding: 'utf8' });
-            assert.match(state.trim(), /^T/);
+            let replied = false;
+            const queued = report('queued').then(value => { replied = true; return value; });
+            // Keep the parent free to receive IPC while checking the child.
+            const { stdout } = await promisify(execFile)('ps', ['-o', 'stat=', '-p', String(child.pid)]);
+            assert.match(stdout.trim(), /^T/);
+            await turn();
+            assert.equal(replied, false);
             await gate.restore();
             assert.equal(await queued, 'queued');
           } else {
@@ -437,4 +441,20 @@ test('a full trace fails the case without blocking teardown', async () => {
   }, { processes, maxEvents: 5 }), /exceeded 5 events/);
   assert.ok(restored);
   assert.equal(trace.events.length, 5);
+});
+
+test('trace exhaustion before dispatch neither stops nor restores a live child', async () => {
+  const calls = [];
+  const processes = new Map([['a', {
+    stop() { calls.push('stop'); },
+    restore() { calls.push('restore'); },
+  }]]);
+  await assert.rejects(withBarriers('before-stop', async b => {
+    const step = b.step('a', 'write', 1, 1);
+    const gate = b.hold(step);
+    b.reach(step);
+    await gate.reached;
+    await gate.stop('kill');
+  }, { processes, maxEvents: 2 }), /exceeded 2 events/);
+  assert.deepEqual(calls, []);
 });

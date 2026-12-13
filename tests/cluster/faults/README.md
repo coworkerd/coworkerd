@@ -9,7 +9,7 @@ Keep setup inside the case since listing cases loads their modules.
 Helpers use plain `.mjs`. CTest runs each `*.test.mjs` here as `cluster-fault-<name>`.
 
 Use the same barriers object in all helpers for the case. A standalone test can
-use `withBarriers(name, async barriers => { ... }, { signal, processes, timeoutMs, maxEvents })` from
+use `withBarriers(name, async barriers => { ... }, { signal, processes, timeoutMs, cleanupTimeoutMs, maxEvents })` from
 `./barriers.mjs`. The third argument is optional. A process map associates each
 fixture node name with `stop(mode, signal)` and `restore(mode)` callbacks.
 Check the signal immediately before sending the stop. Restoration runs independently of it.
@@ -69,7 +69,12 @@ them. No production code calls the fixture.
 - Set `timeoutMs` on the case export to override the five-minute deadline.
   A missing step or an intentionally longer hold reaches it. Use a positive
   integer through 2,147,483,647 ms, the range of a Node timer. The timer keeps
-  the runner alive until completion or interruption. Teardown follows.
+  the runner alive until completion or interruption.
+- Each restoration and cleanup callback has its own `cleanupTimeoutMs`
+  deadline, two minutes by default, with the same timer range. A callback
+  awaiting an unsettled request can reach it. It fails the case and the
+  remaining callbacks still run. A timeout cannot cancel an arbitrary
+  promise, so use the case signal to stop producers.
 - A case that records more than 65,536 events fails and keeps the first
   65,536 for diagnosis. A scan logging a step per file can reach this bound.
   Record pages or summaries, or set `maxEvents` to a positive safe integer
@@ -81,6 +86,7 @@ them. No production code calls the fixture.
 - A service must resolve to one original container with a full 64-digit
   lowercase hexadecimal ID and matching project and service labels. A lost
   stop response can precede the effect. Cleanup allows five seconds for
-  the effect and waits 50 ms between inspections. An unobserved stop remains unresolved
+  the effect, passing the remaining time to each inspection and waiting
+  up to 50 ms between them. An unobserved stop remains unresolved
   and fails cleanup. A killed node or API service gets a refreshed address
-  before further requests.
+  before further requests, including those made during cancellation.

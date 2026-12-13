@@ -9,10 +9,12 @@ function label(value) {
 // Keep the operation's original identity on each callback, including retries.
 // A later receipt is evidence, never an instruction to open a gate.
 export async function withBarriers(caseName, run, {
-  signal, processes = new Map(), timeoutMs = 300_000, maxEvents = 65_536,
+  signal, processes = new Map(), timeoutMs = 300_000, cleanupTimeoutMs = 120_000, maxEvents = 65_536,
 } = {}) {
   label(caseName);
-  assert.ok(Number.isInteger(timeoutMs) && timeoutMs > 0 && timeoutMs <= 2 ** 31 - 1, 'invalid case deadline');
+  for (const ms of [timeoutMs, cleanupTimeoutMs]) {
+    assert.ok(Number.isInteger(ms) && ms > 0 && ms <= 2 ** 31 - 1, 'invalid deadline');
+  }
   assert.ok(Number.isSafeInteger(maxEvents) && maxEvents > 0, 'invalid event limit');
   const gates = new Map();
   const stopped = new Map();
@@ -108,14 +110,16 @@ export async function withBarriers(caseName, run, {
         // Reserve the restore before the command. Even a failed command
         // may have stopped the fixture before losing the response.
         stopping = true;
-        const stop = Promise.resolve().then(() => {
+        const pending = { id, target, mode, started: false };
+        pending.stop = Promise.resolve().then(() => {
           controller.signal.throwIfAborted();
+          pending.started = true;
           return target.stop(mode, controller.signal);
         });
-        stopped.set(id.node, { id, target, mode, stop });
+        stopped.set(id.node, pending);
         record('stop', id, mode);
         try {
-          await stop;
+          await pending.stop;
           record('stopped', id, mode);
         } catch (error) {
           record('stop-failed', id, mode);
@@ -136,6 +140,12 @@ export async function withBarriers(caseName, run, {
     if (pending.restoring) return pending.restoring;
     const { id, mode, target } = pending;
     pending.restoring = pending.stop.catch(() => {}).then(async () => {
+      // Cancellation can win before the deferred callback starts. Restoring
+      // in that case could launch a second copy of a still-running child.
+      if (!pending.started) {
+        stopped.delete(id.node);
+        return;
+      }
       record('restore', id, mode);
       try {
         await target.restore(mode);
@@ -236,11 +246,20 @@ export async function withBarriers(caseName, run, {
     // Keep the pending object. Its restore can finish while another node
     // is being restored, in which case this joins the same promise.
     for (const pending of stopped.values()) cleanup.push(() => restore(pending));
+    // Keep Node alive even if a cleanup awaits a producer with no I/O
+    // left. One stalled callback must not consume the next one's time.
     for (const fn of cleanup.reverse()) {
+      let timer;
       try {
-        await fn();
+        const deadline = new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error(
+            `${caseName} cleanup exceeded ${cleanupTimeoutMs} ms`)), cleanupTimeoutMs);
+        });
+        await Promise.race([Promise.resolve().then(fn), deadline]);
       } catch (error) {
         errors.push(error);
+      } finally {
+        clearTimeout(timer);
       }
     }
   }

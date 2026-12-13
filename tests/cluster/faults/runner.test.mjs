@@ -55,7 +55,7 @@ test('runner lists, shards, selects, times out and closes an isolated case', asy
     return result;
   }
   const add = (name, body) => writeFile(join(cases, name + '.case.mjs'),
-    `export default {name: '${name}', timeoutMs: 100, async run(cluster, b) { ${body} }};`);
+    `export default {name: '${name}', timeoutMs: 100, cleanupTimeoutMs: 100, async run(cluster, b) { ${body} }};`);
   const before = run(0, '--list').stdout;
   await add('missing-event', `
     const first = b.step('node-1', 'write', 1, 1);
@@ -86,6 +86,19 @@ test('runner lists, shards, selects, times out and closes an isolated case', asy
   const trace = run(1, '.', 'trace-error');
   assert.match(trace.stderr, /last result/);
   assert.match(trace.stderr, /body error\ncleanup error/);
+
+  await add('stalled-cleanup', `
+    const step = b.step('node-1', 'reply', 1, 1);
+    const gate = b.hold(step);
+    const request = b.afterWrite(step, () => new Promise(() => {}));
+    b.onCleanup(() => console.log('remaining cleanup'));
+    b.onCleanup(() => request);
+    await gate.reached;
+  `);
+  const stalled = run(1, '.', 'stalled-cleanup');
+  assert.match(stalled.stderr, /stalled-cleanup exceeded 100 ms/);
+  assert.match(stalled.stderr, /stalled-cleanup cleanup exceeded 100 ms/);
+  assert.match(stalled.stdout, /remaining cleanup\nclosed running true false\n1 executed, 1 failed/);
 
   await add('fatal-attribution', '');
   assert.match(run(1, '.', 'fatal-attribution').stderr, /duplicate cluster case: fatal-attribution/);
