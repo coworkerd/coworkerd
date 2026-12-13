@@ -58,3 +58,19 @@ The C++ target builds only `lib/lz4.c` from
 [lz4/lz4 v1.10.0](https://github.com/lz4/lz4/tree/ebb370ca83af193212df4dcbadcc5d87bc0de2f0/lib).
 [The build fragment](../ltx.cmake) pins the commit and the SHA-256 of the archive.
 Include the [BSD-2-Clause notice](LZ4-LICENSE) with binary distributions.
+
+## Streaming memory
+
+Ordinary traffic reaches the 65,536-byte range size on large files and the
+65,536-byte index chunk size on long indexes. Neither bounds a file or a
+commit. An incompressible page can expand. The codec reserves at most
+65,809 compressed bytes for a 65,536-byte page, or 65,819 bytes including
+the page header and length. The latter also bounds one indexed read.
+
+Each writer keeps the encoded index and each reader retains one `Entry` per
+stored page. A sidecar has one 64-bit slot per database page, including a
+placeholder for the lock page. With 24-byte entries a 10 GiB snapshot of
+4 KiB pages needs about 60 MiB for the reader index and 20 MiB for the
+sidecar before spare capacity. Independent readers each retain their own index.
+The streaming test measures vector capacity for one and two overlapping reads.
+These figures exclude the caller's page source, destination and staged data.

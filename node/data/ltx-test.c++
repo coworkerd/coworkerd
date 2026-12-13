@@ -307,6 +307,21 @@ void corruptions(const fs::path& samples) {
   refuses(Error::FILE_CHECKSUM, [&] { decode(file + "extra"); });
 
   auto bad = file;
+  bad[10] = 1;  // 256
+  refuses(Error::HEADER, [&] { decode(bad); });
+  bad[10] = 0;
+  bad[9] = 2;  // 131072
+  refuses(Error::HEADER, [&] { decode(bad); });
+  bad = file;
+  bad[40] = char(128);  // the empty post-checksum is not the initial pre-checksum
+  refuses(Error::DATABASE_CHECKSUM, [&] { decode(bad); });
+  bad = file;
+  bad[55] = 1;
+  bad[56] = char(128);  // negative WAL size with a positive offset
+  refuses(Error::HEADER, [&] { decode(bad); });
+  flip(67, Error::HEADER);
+  flip(71, Error::HEADER);
+  bad = file;
   bad[10] = 4;  // valid page size, but the block only decodes to 512 bytes
   refuses(Error::PAGE, [&] { decode(bad); });
   bad = file;
@@ -417,6 +432,11 @@ void writerRules() {
   reject(Error::PAGE, boundary.header, post, {{16385, std::string(65536, 0)}});
   reject(Error::DATABASE_CHECKSUM, h, post ^ 1, snapshot.pages);
   reject(Error::MISSING_CHECKSUM, h, 0, snapshot.pages);
+  h.flags = 1;
+  reject(Error::FLAGS, h, post, snapshot.pages);
+  h.flags = 2;
+  reject(Error::MISSING_CHECKSUM, h, post, snapshot.pages);
+  h.flags = 0;
   h.version = 1;
   reject(Error::VERSION, h, post, snapshot.pages);
   h = logFile.header;
@@ -425,7 +445,11 @@ void writerRules() {
   h = logFile.header;
   h.pageCount = 0;
   reject(Error::DATABASE_CHECKSUM, h, post, {});
-  check(decode(encode(h, FLAG, {})).index.empty());
+  auto empty = encode(h, FLAG, {});
+  check(decode(empty).index.empty());
+  empty[empty.size() - 9] = 1;
+  reseal(empty, {});
+  refuses(Error::DATABASE_CHECKSUM, [&] { decode(empty); });
 }
 
 // Decode the stored tuples independently of the codec. Metadata::index
@@ -510,9 +534,21 @@ void streaming() {
     check(part.size() <= 65536);
     file += part;
   });
-  auto large = read(file.size(), [&](auto at, auto length) { return file.substr(at, length); }, discard);
-  check(large.index.size() == h.pageCount);
   storedIndex(file, h.pageCount);
+
+  // Interleave two live reads at the last page, when both indexes are
+  // populated. Measure retained entry capacity, excluding the input fixture.
+  ReadRange range = [&](auto at, auto length) { return file.substr(at, length); };
+  Metadata second{};
+  auto first = read(file.size(), range, [&](uint32_t n, auto) {
+    if (n == h.pageCount) second = read(file.size(), range, discard);
+  });
+  check(first.index.size() == h.pageCount && second.index.size() == h.pageCount);
+  auto one = first.index.capacity() * sizeof(Entry);
+  auto both = one + second.index.capacity() * sizeof(Entry);
+  check(both >= one + h.pageCount * sizeof(Entry));
+  std::cout << h.pageCount << " pages, retained index bytes for one and two reads "
+            << one << " " << both << '\n';
 }
 
 }  // namespace
