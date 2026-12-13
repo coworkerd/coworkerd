@@ -310,6 +310,18 @@ only namespaces whose registration carries its own tenant's id: the control plan
 and a node when it confirms the registration (step 3 below). The source of a restore is a database of the same
 tenant.
 
+Both records are JSON objects. All fields listed for a record are required.
+
+| Record | Field | Value |
+| --- | --- | --- |
+| Both | `format` | JSON number `1` for this record format |
+| Both | `namespaceId` | The 64 lowercase hexadecimal digits in the key |
+| Registration | `tenantId` | Tenant id (section 8) |
+| Registration | `kind` | `"class"` or `"database"` |
+| Registration | `shards` | Positive 32-bit unsigned JSON integer, fixed for the life of the namespace |
+| Registration | `createdUnixMs` | Creation time in Unix milliseconds, an unsigned 64-bit decimal string |
+| Deleted mark | `deletedUnixMs` | Deletion time in Unix milliseconds, an unsigned 64-bit decimal string |
+
 Deleting a class, a database or a tenant uses one flow:
 
 1. A manifest revision marks it as being deleted. From this revision on it takes no request.
