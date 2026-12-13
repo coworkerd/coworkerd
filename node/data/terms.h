@@ -142,18 +142,18 @@ public:
   virtual kj::Promise<void> checkMarker() = 0;
   virtual kj::Promise<std::optional<TermRecord>> latest(Shard) = 0;
   virtual kj::Promise<std::optional<TermRecord>> previous(Shard, uint64_t before) = 0;
-  // Refresh the bucket snapshot here, just before dispatch
-  // of a fresh create. Compare the full ordered list and epochs, including
-  // protected restarts and excluding retired ids. Fail on uncertainty.
+  // After queueing, compare the last complete bucket read immediately
+  // before a fresh dispatch. Check order and epochs, include protected
+  // restarts and exclude retired ids. Reject uncertainty before sending.
   virtual kj::Promise<bool> membershipCurrent(Shard, std::span<const Member> expected) = 0;
   enum class Creation { MATCH, CONFLICT, STALE_MEMBERSHIP };
-  // An absent key can win only with proof that the expected ordered
-  // membership and epochs hold at acceptance, including delayed writes.
-  // A pre-dispatch read alone cannot supply this proof. Reject uncertainty
-  // before sending if the adapter cannot cover the acceptance window.
-  // A present key is decided by its exact bytes, including after a lost
-  // reply. Never re-evaluate its list or count. With no expected snapshot
-  // this is a read-back only and must not recreate a purged key.
+  // Dispatch immediately. If this operation queues again, repeat the
+  // full check against expected and verify the original lease and fence
+  // before sending. A mismatch returns STALE_MEMBERSHIP without a write.
+  // A later membership change does not invalidate a dispatched winner,
+  // even if the change precedes acceptance. Compare exact bytes after a
+  // lost reply. With no expected snapshot this is a read-back only and
+  // must not recreate a purged key.
   virtual kj::Promise<Creation> createTerm(TermRecord,
       std::optional<std::span<const Member>> expected) = 0;
   virtual kj::Promise<Start> createStart(Shard, uint64_t term, Start) = 0;

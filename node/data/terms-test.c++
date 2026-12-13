@@ -169,7 +169,7 @@ struct Client: TermStore, OwnerDrain {
   Strings trace;
   bool stopped = false, drained = false;
   unsigned checks = 0, deleteAt = 0;
-  bool failUpload = false, loseReply = false, loseStartReply = false;
+  bool failUpload = false, loseReply = false, loseStartReply = false, requeue = false;
   std::string fail;
   std::set<std::string> stalledLookups;
   bool fenced(const TermRecord& term) const override {
@@ -214,11 +214,15 @@ struct Client: TermStore, OwnerDrain {
     co_return matches(expected);
   }
   kj::Promise<Creation> createTerm(TermRecord next, std::optional<std::span<const Member>> expected) override {
+    if (expected && requeue) {
+      co_await step("queue");
+      if (!(co_await membershipCurrent(next.shard, *expected))) co_return Creation::STALE_MEMBERSHIP;
+      if (fenced(next)) co_return Creation::CONFLICT;
+    }
     co_await step("term");
     check(checks && std::ranges::find(trace, "marker") != trace.end(), "unguarded create");
     if (!bucket.terms.contains(next.number)) {
       if (!expected) co_return Creation::CONFLICT;
-      if (!matches(*expected)) co_return Creation::STALE_MEMBERSHIP;
       bucket.terms.emplace(next.number, next);
       if (abandoned()) co_await kj::Promise<void>(kj::NEVER_DONE);
       if (!loseReply) co_return Creation::MATCH;
@@ -826,31 +830,67 @@ void concurrentClaims(kj::WaitScope& wait) {
   }
 }
 
-void membershipAtCreation(kj::WaitScope& wait) {
+void membershipAtDispatch(kj::WaitScope& wait) {
   Replies replies;
-  Bucket bucket;
-  bucket.currentMembers = std::vector{A};
-  auto firstGate = kj::newPromiseAndFulfiller<void>();
-  Pause first(bucket, firstGate, "term");
-  auto stale = takeOver(first, replies, proposal(A), {A}, {});
-  check(!stale.poll(wait) && first.paused, "missing delayed solo create");
-  bucket.currentMembers = std::vector{A, B, C, D};
-  auto secondGate = kj::newPromiseAndFulfiller<void>();
-  Pause second(bucket, secondGate, "term");
+  auto solo = proposal(A);
   auto full = proposal(A, {"b", "c", "d"});
   full.nonce[0] = 'f';
-  auto current = takeOver(second, replies, full, *bucket.currentMembers, {});
-  check(!current.poll(wait) && second.paused, "missing competing create");
-  firstGate.fulfiller->fulfill();
-  check(stale.wait(wait).status == Takeover::INELIGIBLE && bucket.terms.empty() && bucket.starts.empty(),
-      "stale solo proposal won after three members joined");
-  secondGate.fulfiller->fulfill();
-  check(current.wait(wait).status == Takeover::OPEN && bucket.terms.at(1) == full,
-      "fresh proposal could not win");
+  for (auto change : {"join", "epoch", "fence", "unknown"}) {
+    Bucket bucket;
+    bucket.currentMembers = std::vector{A};
+    auto gate = kj::newPromiseAndFulfiller<void>();
+    Pause client(bucket, gate, "queue");
+    client.requeue = true;
+    auto task = takeOver(client, replies, solo, {A}, {});
+    check(!task.poll(wait) && client.paused, "missing queue after first validation");
+    std::string_view kind = change;
+    if (kind == "join") bucket.currentMembers = std::vector{A, B, C, D};
+    if (kind == "epoch") bucket.currentMembers = std::vector<Member>{{"a", 2}};
+    if (kind == "fence") bucket.fenced = true;
+    if (kind == "unknown") client.fail = "membership";
+    gate.fulfiller->fulfill();
+    if (kind == "unknown") {
+      auto error = kj::runCatchingExceptions([&] { task.wait(wait); });
+      check(error != kj::none, "uncertain membership allowed dispatch");
+    } else {
+      auto expected = kind == "fence" ? Takeover::SUPERSEDED : Takeover::INELIGIBLE;
+      check(task.wait(wait).status == expected, change);
+    }
+    check(std::ranges::count(client.trace, "term") == 0 && bucket.terms.empty(), "sent after stale check");
+  }
 
+  for (bool soloWins : {false, true}) {
+    Bucket bucket;
+    bucket.currentMembers = std::vector{A};
+    auto firstGate = kj::newPromiseAndFulfiller<void>();
+    Pause first(bucket, firstGate, "term");
+    first.loseReply = true;
+    auto early = takeOver(first, replies, solo, {A}, {});
+    check(!early.poll(wait) && first.paused, "missing delayed solo create");
+    bucket.currentMembers = std::vector{A, B, C, D};
+    auto secondGate = kj::newPromiseAndFulfiller<void>();
+    Pause second(bucket, secondGate, "term");
+    auto late = takeOver(second, replies, full, *bucket.currentMembers, {});
+    check(!late.poll(wait) && second.paused, "missing competing create");
+    auto& winner = soloWins ? early : late;
+    auto& loser = soloWins ? late : early;
+    (soloWins ? firstGate : secondGate).fulfiller->fulfill();
+    check(winner.wait(wait).status == Takeover::OPEN && bucket.terms.at(1) == (soloWins ? solo : full),
+        "revalidated a dispatched winner at acceptance");
+    (soloWins ? secondGate : firstGate).fulfiller->fulfill();
+    auto& losingClient = soloWins ? second : first;
+    check(loser.wait(wait).status == Takeover::SUPERSEDED && losingClient.checks == 1 &&
+        std::ranges::count(losingClient.trace, "start?1") == 0, "create accepted different winner bytes");
+    Client retry(bucket);
+    check(takeOver(retry, replies, soloWins ? solo : full, *bucket.currentMembers, {}).wait(wait).status ==
+        Takeover::OPEN && bucket.terms.at(1) == (soloWins ? solo : full), "changed winner on retry");
+  }
+
+  Bucket bucket;
+  bucket.seed(full);
   auto retryGate = kj::newPromiseAndFulfiller<void>();
   Pause retry(bucket, retryGate, "term");
-  auto reread = takeOver(retry, replies, full, *bucket.currentMembers, {});
+  auto reread = takeOver(retry, replies, full, {A, B, C, D}, {});
   check(!reread.poll(wait) && retry.paused, "missing read-back window");
   bucket.live = false;
   bucket.terms.clear();
@@ -1513,7 +1553,7 @@ int main() {
     fewerEligiblePartners(wait);
     recoveryProof(wait);
     concurrentClaims(wait);
-    membershipAtCreation(wait);
+    membershipAtDispatch(wait);
     retryAfterChange(wait);
     delayed(wait);
     retirementRace(wait);
