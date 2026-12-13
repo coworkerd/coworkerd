@@ -5,6 +5,7 @@
 
 #include <kj/debug.h>
 
+#include <functional>
 #include <utility>
 
 namespace coworkerd {
@@ -24,7 +25,7 @@ inline constexpr uint64_t FORMAT = 0x70000001;
 kj::Promise<std::optional<BucketError>> setup(MarkerStore&, MemberFeatures);
 kj::Promise<std::optional<BucketError>> check(MarkerStore&, Access, MemberFeatures);
 
-// The fixture must isolate this exact bucket before setup starts. Allow
+// Isolate this bucket and drain prior writes before setup starts. Allow
 // only competing initializers until every outstanding PUT is settled,
 // including after cancellation or a lost answer. If that cannot be proved,
 // keep the bucket isolated and discard it. The owner lives outside all
@@ -44,7 +45,7 @@ class SetupStore final: public MarkerStore {
 public:
   // A reader has no authority to initialize a bucket.
   explicit SetupStore(Objects& objects): objects(objects) {}
-  SetupStore(Objects& objects, const SetupExclusion<Objects>& exclusion)
+  SetupStore(Objects& objects, SetupExclusion<Objects>& exclusion)
       : objects(objects), exclusion(&exclusion) {}
 
   kj::Promise<bool> clusterEmpty() override {
@@ -71,8 +72,7 @@ public:
   kj::Promise<bool> exists(Marker legacy) override {
     return objects.exists(key(legacy));
   }
-  kj::Promise<std::vector<Feature>> features() override {
-    std::vector<Feature> result;
+  kj::Promise<void> visitFeatures(std::function<void(const Feature&)> visit) override {
     Progress progress;
     std::string token;
     do {
@@ -85,13 +85,13 @@ public:
         requireStorage(response.status == 200, "cannot read registered feature");
         auto feature = decodeFeature(response.bytes);
         KJ_REQUIRE(feature.has_value() && feature->name == std::get<FeatureKey>(*parsed).name, "invalid feature record");
-        result.push_back(std::move(*feature));
+        visit(*feature);
       }
       token = std::move(page.nextToken);
     } while (!token.empty());
-    co_return result;
   }
-  kj::Promise<void> registerOnce(Feature) override {
+  kj::Promise<std::optional<BucketError>> registerOnce(
+      Bucket, Feature, std::vector<MemberFeatures>) override {
     return KJ_EXCEPTION(FAILED, "bucket setup cannot register features");
   }
   std::optional<std::string> localClusterId() override { return pinned; }

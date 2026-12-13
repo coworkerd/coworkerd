@@ -21,7 +21,7 @@ std::optional<Bucket> decodeBucket(std::string_view bytes) {
   return it->second;
 }
 std::string encodeFeature(const Feature& feature) {
-  auto bytes = std::to_string(feature.kind) + "/" + feature.name;
+  auto bytes = std::to_string(feature.format) + "/" + std::to_string(feature.kind) + "/" + feature.name;
   registry.emplace(bytes, feature);
   return bytes;
 }
@@ -48,11 +48,12 @@ kj::Promise<std::optional<BucketError>> checkBucket(MarkerStore& store, uint64_t
     co_return BucketError::WRONG_CLUSTER;
   if (co_await store.exists(Marker::LEGACY_CLUSTER)) co_return BucketError::LEGACY_MARKER;
   if (co_await store.exists(Marker::LEGACY_ROOT)) co_return BucketError::LEGACY_MARKER;
-  auto features = co_await store.features();
-  for (const auto& feature: features) {
-    if (!local.known.contains(feature.name) && (access != Access::READ || feature.kind == Feature::MUST_UNDERSTAND))
-      co_return BucketError::UNKNOWN_FEATURE;
-  }
+  bool unknown = false;
+  co_await store.visitFeatures([&](const Feature& feature) {
+    if (!local.known.contains(feature.name) && (access == Access::REWRITE || feature.kind == Feature::MUST_UNDERSTAND))
+      unknown = true;
+  });
+  if (unknown) co_return BucketError::UNKNOWN_FEATURE;
   store.rememberClusterId(marker->clusterId);
   co_return std::nullopt;
 }

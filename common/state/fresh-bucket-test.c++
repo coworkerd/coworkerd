@@ -3,7 +3,9 @@
 #include <algorithm>
 #include <functional>
 #include <map>
+#include <memory>
 #include <set>
+#include <type_traits>
 #include <stdexcept>
 
 namespace {
@@ -16,14 +18,13 @@ void expect(bool ok, const char* reason) {
 
 #ifdef COWORKERD_TEST_REAL_MARKER
 const auto first = newBucket(integration::FORMAT).clusterId, other = newBucket(integration::FORMAT).clusterId;
-Feature feature(std::string name, Feature::Kind kind) { return {name, kind, integration::FORMAT}; }
 #else
 const std::string first(32, 'a'), other(32, 'b');
-Feature feature(std::string name, Feature::Kind kind) { return {name, kind}; }
 #endif
-const MemberFeatures tool{"tool", first, {}};
+Feature feature(std::string name, Feature::Kind kind) { return {name, kind, integration::FORMAT}; }
+const MemberFeatures tool{"tool", first, {}, MemberFeatures::TOOL};
 const MemberFeatures node{"node", first, {}};
-const MemberFeatures rival{"tool", other, {}};
+const MemberFeatures rival{"tool", other, {}, MemberFeatures::TOOL};
 
 using Objects = std::map<std::string, std::string>;
 struct Client {
@@ -110,6 +111,7 @@ struct TestProgress {
   }
 };
 using SetupStore = integration::SetupStore<Client, TestProgress>;
+static_assert(!std::is_constructible_v<SetupStore, Client&, Exclusion&&>);
 
 template <typename T>
 void fails(kj::Promise<T> request, kj::WaitScope& wait) {
@@ -183,7 +185,10 @@ void fresh(kj::WaitScope& wait) {
   expect(!integration::check(store, Access::REWRITE, tool).wait(wait), "setup retry failed");
   expect(!integration::check(store, Access::READ, node).wait(wait), "late start failed");
   expect(integration::check(store, Access::READ, rival).wait(wait).has_value(), "wrong caller joined");
-  expect(client.writes.size() == 1, "retry wrote again");
+  MemberFeatures plane{"control", first, {"later"}, MemberFeatures::CONTROL_PLANE};
+  MemberFeatures admin{"tool", first, {"later"}, MemberFeatures::TOOL};
+  fails(store.registerOnce(*marker, feature("later", Feature::MAY_IGNORE), {plane, admin}), wait);
+  expect(client.writes.size() == 1 && objects.size() == 1, "retry or registration wrote again");
 
   objects.at("cluster/bucket") = encodeBucket({integration::FORMAT, other});
   Client late{objects};
@@ -223,7 +228,6 @@ void refuse(kj::WaitScope& wait) {
   store.rememberClusterId(other);
   expect(integration::setup(store, tool).wait(wait) == BucketError::WRONG_CLUSTER, "ignored a pinned id");
   expect(client.writes.empty(), "unbound setup wrote a marker");
-  fails(store.registerOnce(feature("later", Feature::MAY_IGNORE)), wait);
 }
 
 void exclusiveSetup(kj::WaitScope& wait) {
@@ -296,6 +300,10 @@ void lateChanges(kj::WaitScope& wait) {
   SetupStore store(client, exclusion);
   expect(!integration::setup(store, tool).wait(wait), "failed to prepare feature check");
   objects["cluster/features/optional"] = encodeFeature(feature("optional", Feature::MAY_IGNORE));
+  expect(!integration::check(store, Access::HASHED_OBJECT, node).wait(wait),
+      "unrelated optional feature blocked an unchanged hashed object");
+  expect(integration::check(store, Access::REWRITE, tool).wait(wait) == BucketError::UNKNOWN_FEATURE,
+      "an unknown optional feature allowed rewriting");
   objects["cluster/features/required"] = encodeFeature(feature("required", Feature::MUST_UNDERSTAND));
   expect(integration::check(store, Access::READ, node).wait(wait) == BucketError::UNKNOWN_FEATURE,
       "required feature on the next page was missed");
@@ -303,6 +311,14 @@ void lateChanges(kj::WaitScope& wait) {
       "hashed reader skipped an unknown required feature");
   MemberFeatures capable{"node", first, {"required", "optional"}};
   expect(!integration::check(store, Access::REWRITE, capable).wait(wait), "known features rejected");
+#ifdef COWORKERD_TEST_REAL_MARKER
+  // A successful bucket check alone cannot authorize fields used in a hash.
+  expect(!integration::check(store, Access::HASHED_OBJECT, capable).wait(wait), "known registry rejected");
+  auto field = feature("optional", Feature::MAY_IGNORE);
+  expect(checkFeatures(Access::HASHED_OBJECT, {&field, 1}, capable).has_value(), "accepted optional hash field");
+  field = feature("required", Feature::MUST_UNDERSTAND);
+  expect(!checkFeatures(Access::HASHED_OBJECT, {&field, 1}, capable), "rejected known required field");
+#endif
   objects["cluster/features/required"] = objects["cluster/features/optional"];
   fails(integration::check(store, Access::READ, capable), wait);
   objects["cluster/features/required"] = "broken";
@@ -310,6 +326,56 @@ void lateChanges(kj::WaitScope& wait) {
   objects["cluster/features/invalid/key"] = "unknown";
   fails(integration::check(store, Access::READ, capable), wait);
   expect(client.writes.size() == 1, "feature checks wrote to the bucket");
+}
+
+void cancelVisitor(kj::WaitScope& wait) {
+  struct Blocked: Client {
+    kj::Promise<ObjectListingPage> listPage(std::string, uint32_t, std::string) {
+      co_await pause();
+      co_return ObjectListingPage{};
+    }
+  };
+  Objects objects;
+  Blocked blocked{{objects}};
+  integration::SetupStore<Blocked, TestProgress> store(blocked);
+  auto lifetime = std::make_shared<unsigned>(0);
+  {
+    auto call = store.visitFeatures([lifetime](const Feature&) { ++*lifetime; });
+    expect(!call.poll(wait) && lifetime.use_count() > 1, "visitor did not suspend");
+  }
+  expect(lifetime.use_count() == 1 && !*lifetime, "retained the visitor after cancellation");
+}
+
+void streamFeatures(kj::WaitScope& wait) {
+  struct Registry: Client {
+    unsigned pages = 0, visited = 0;
+    bool checkOrder = true;
+    kj::Promise<ObjectListingPage> listPage(std::string prefix, uint32_t, std::string token) {
+      expect(!checkOrder || pages == visited, "retained a page instead of visiting it");
+      expect(token == (pages ? std::to_string(pages) : ""), "skipped a registry page");
+      ObjectListingPage page;
+      page.objects.push_back({prefix + "field-" + std::to_string(++pages)});
+      if (pages < 10000) page.nextToken = std::to_string(pages);
+      return page;
+    }
+    kj::Promise<ObjectResponse> get(std::string name) {
+      if (name == "cluster/bucket") return Client::get(std::move(name));
+      auto kind = pages == 10000 ? Feature::MUST_UNDERSTAND : Feature::MAY_IGNORE;
+      return ObjectResponse{200, encodeFeature(feature("field-" + std::to_string(pages), kind))};
+    }
+  };
+  Objects objects{{"cluster/bucket", encodeBucket({integration::FORMAT, first})}};
+  Registry registry{{objects}};
+  integration::SetupStore<Registry, TestProgress> store(registry);
+  store.visitFeatures([&](const Feature& f) {
+    expect(f.name == "field-" + std::to_string(++registry.visited), "feature order changed");
+  }).wait(wait);
+  expect(registry.visited == 10000, "incomplete feature scan");
+  registry.pages = 0;
+  registry.checkOrder = false;
+  expect(integration::check(store, Access::HASHED_OBJECT, node).wait(wait) == BucketError::UNKNOWN_FEATURE,
+      "last mandatory registration was ignored");
+  expect(registry.pages == 10000 && !store.localClusterId(), "pinned after an incompatible scan");
 }
 
 void featureCursors(kj::WaitScope& wait) {
@@ -423,6 +489,8 @@ int main() {
   writeErrors(wait);
   exclusiveSetup(wait);
   lateChanges(wait);
+  cancelVisitor(wait);
+  streamFeatures(wait);
   featureCursors(wait);
   races(wait);
 }
