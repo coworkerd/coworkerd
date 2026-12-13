@@ -456,7 +456,7 @@ struct Store final: UploadStore {
   std::function<void()> onProbe, onBegin, afterPart, onRead;
   unsigned lists = 0, reads = 0, creates = 0, begins = 0, completes = 0, aborts = 0;
   enum Race { NONE, CONFLICT, LOST_CREATE, LOST_COMPLETE, LATE, MISSING, NO_SUCH,
-      LOST_ABORT, OLD_FIRST, NEW_FIRST, CONFLICT_ABSENT } race = NONE;
+      LOST_ABORT, OLD_FIRST, NEW_FIRST, OTHER_FIRST, CONFLICT_ABSENT } race = NONE;
   std::string lateBody;
   kj::Promise<void>* beforeLoser = nullptr;
   unsigned cycleScan = 0, scan = 0, cyclicPages = 0, multipartCycle = 0;
@@ -471,6 +471,8 @@ struct Store final: UploadStore {
   kj::Promise<void>* hold = nullptr;
   kj::Promise<void>* holdReply = nullptr;
   std::vector<kj::Promise<void>*> abortWaits;
+  std::vector<std::pair<std::string, std::string>> discards;
+  bool loseDiscard = false, wrongName = false;
   std::function<void()> changed, beginListing;
   explicit Store(Source& source): source(source) {}
 
@@ -517,6 +519,7 @@ struct Store final: UploadStore {
       auto item = metadata(key(file));
       item.lastModifiedUnixMs -= item.lastModifiedUnixMs % 1000;
       item.pageDateUnixMs = headDate;
+      if (wrongName) item.key += "0";
       co_return item;
     }
     co_return std::nullopt;
@@ -579,10 +582,13 @@ struct Store final: UploadStore {
       KJ_REQUIRE(finish(file, lateBody, "old", 1000000000));
       if (beforeLoser) co_await kj::mv(*std::exchange(beforeLoser, nullptr));
     }
-    auto bytes = std::move(uploads.at(id));
-    uploads.erase(id);
-    if (!finish(file, bytes, race == NEW_FIRST ? "new" : etag,
+    if (race == OTHER_FIRST) {
+      KJ_REQUIRE(finish(file, uploads.at(id), "winner", 1000000123));
+      uploads.emplace("live", "unrelated");
+    }
+    if (!finish(file, uploads.at(id), race == NEW_FIRST ? "new" : etag,
         race == NEW_FIRST ? 1000050000 : modified)) coworkerd::failConflict("already created");
+    uploads.erase(id);
     if (race == NEW_FIRST) {
       if (beforeLoser) co_await kj::mv(*std::exchange(beforeLoser, nullptr));
       KJ_REQUIRE(!finish(file, lateBody, "old", 1000000000));
@@ -594,6 +600,8 @@ struct Store final: UploadStore {
   kj::Promise<bool> abort(FileKey file, std::string id) override {
     mutate("abort");
     ++aborts;
+    discards.emplace_back(key(file), id);
+    if (std::exchange(loseDiscard, false)) uncertain();
     if (aborts <= abortWaits.size()) co_await kj::mv(*abortWaits.at(aborts - 1));
     if (race == LOST_ABORT) {
       uploads.erase(id);
@@ -601,8 +609,8 @@ struct Store final: UploadStore {
       uncertain();
     }
     if (race == LATE) objects[key(file)] = uploads.at(id);
-    uploads.erase(id);
-    co_return race != LATE && race != NO_SUCH;
+    auto found = uploads.erase(id);
+    co_return found && race != LATE && race != NO_SUCH;
   }
   std::vector<MultipartCandidate> abandoned;
   kj::Promise<MultipartCandidates> multipart(Database, std::string key, std::string id) override {
@@ -986,17 +994,24 @@ void uncertainCompletion(kj::WaitScope& wait) {
     f.source.events.clear();
     f.uploader.upload({db, merged}, {first, second}).wait(wait);
     bool retry = race == Store::MISSING || race == Store::NO_SUCH;
-    KJ_REQUIRE(f.store.aborts == (race != Store::LOST_COMPLETE));
+    KJ_REQUIRE(f.store.aborts == 1);
     KJ_REQUIRE(f.store.begins == (retry ? 2 : 1));
     KJ_REQUIRE(f.source.publishedFiles.back() == merged && f.store.uploads.empty());
     const auto probe = "probe " + fileName(merged);
     std::vector<std::string> expected{probe, "begin", "part", "complete", probe};
-    if (race != Store::LOST_COMPLETE) expected.insert(expected.end(), {"abort", probe});
+    expected.emplace_back("abort");
+    if (race != Store::LOST_COMPLETE) expected.push_back(probe);
     if (retry) expected.insert(expected.end(), {"begin", "part", "complete"});
     KJ_REQUIRE(f.source.events.size() >= expected.size() &&
         std::equal(expected.begin(), expected.end(), f.source.events.begin()));
     KJ_REQUIRE(f.read().through == 2);
   }
+  Fixture wrong;
+  prepare(wrong, wait);
+  wrong.store.race = Store::LATE;
+  wrong.store.wrongName = true;
+  rejects([&] { wrong.uploader.upload({db, merged}, {first, second}).wait(wait); });
+  KJ_REQUIRE(wrong.store.aborts == 1 && wrong.store.begins == 1 && wrong.source.publishedFiles.size() == 2);
   Fixture f;
   prepare(f, wait);
   f.store.afterPart = [&] { f.source.leased = false; };
@@ -1033,7 +1048,8 @@ void competingCompletions(kj::WaitScope& wait) {
     gate.fulfiller->fulfill();
     upload.wait(wait);
     auto item = store.metadata(name(merged));
-    KJ_REQUIRE(store.begins == 2 && store.aborts == 1 && store.completes == 2 && observed);
+    KJ_REQUIRE(store.begins == 2 && store.aborts == (race == Store::OLD_FIRST ? 2 : 1) &&
+        store.completes == 2 && store.uploads.empty() && observed);
     KJ_REQUIRE(item.etag == observed->etag && item.lastModifiedUnixMs == observed->lastModifiedUnixMs &&
         store.objects.at(name(merged)) == bytes && f.source.publishedFiles.back() == merged && f.read().through == 2);
     KJ_REQUIRE(item.etag == (race == Store::OLD_FIRST ? "old" : "new"));
@@ -1049,6 +1065,61 @@ void competingCompletions(kj::WaitScope& wait) {
     rejects([&] { f.uploader.upload({db, image}, {}).wait(wait); });
     KJ_REQUIRE(f.source.publishedFiles.empty() && !f.source.uploadedThrough && f.store.objects.empty());
     KJ_REQUIRE(f.store.completes == (failedLookup ? 1 : 2) && f.store.aborts == (failedLookup ? 0 : 2));
+  }
+}
+
+void discardLoser(kj::WaitScope& wait) {
+  enum Outcome { DELAYED, LOST, INTERRUPTED, EXPIRED, WRONG_KEY };
+  for (auto outcome : {DELAYED, LOST, INTERRUPTED, EXPIRED, WRONG_KEY}) {
+    Fixture f;
+    auto& store = f.store;
+    auto& source = f.source;
+    source.history.add(term, 1, 'x', 1);
+    const File image{File::SNAPSHOT, 1, 1, term};
+    auto gate = kj::newPromiseAndFulfiller<void>();
+    store.race = Store::OTHER_FIRST;
+    store.loseDiscard = outcome == LOST;
+    if (outcome == DELAYED || outcome == INTERRUPTED) store.abortWaits = {&gate.promise};
+    store.wrongName = outcome == WRONG_KEY;
+    store.onProbe = [&] {
+      if (outcome == EXPIRED && store.completes) source.leased = false;
+    };
+    {
+      Uploader writer(db, term, policy, store, source, f.codec, f.rules, f.sums);
+      auto result = writer.upload({db, image}, {}).eagerlyEvaluate(nullptr);
+      if (outcome == EXPIRED || outcome == WRONG_KEY) {
+        rejects([&] { result.wait(wait); });
+        KJ_REQUIRE(!store.aborts && !store.forbidden && source.publishedFiles.empty() && !source.uploadedThrough);
+        continue;
+      }
+      // The exact HEAD establishes publication even if no discard answer arrives.
+      KJ_REQUIRE(result.poll(wait));
+      result.wait(wait);
+      KJ_REQUIRE(source.publishedFiles == std::vector<File>{image} && source.uploadedThrough == 1);
+      const auto probe = "probe " + fileName(image);
+      const std::vector<std::string> expected{probe, "begin", "part", "complete", probe, "abort"};
+      KJ_REQUIRE(source.events.size() >= expected.size() &&
+          std::equal(expected.begin(), expected.end(), source.events.begin()));
+      KJ_REQUIRE(store.aborts == 1 && store.uploads.contains("1") && store.uploads.at("live") == "unrelated");
+      if (outcome == DELAYED) {
+        store.abandoned = {{{db, image}, "live", 1}, {{db, image}, "1", 1}};
+        writer.expire().wait(wait);
+        KJ_REQUIRE(!store.uploads.contains("1"));
+        source.leased = false;
+        gate.fulfiller->fulfill();
+        kj::evalLater([] {}).wait(wait);
+      }
+    }
+    if (outcome != DELAYED) {
+      // No in-memory state from the interrupted writer is needed for expiry.
+      store.abandoned = {{{db, image}, "live", 1}, {{db, image}, "1", 1}};
+      f.uploader.expire().wait(wait);
+    }
+    KJ_REQUIRE(store.discards.size() == 2 && !store.forbidden);
+    for (const auto& [key, id] : store.discards) KJ_REQUIRE(key == name(image) && id == "1");
+    KJ_REQUIRE(store.begins == 1 && store.completes == 1 && store.uploads.size() == 1 &&
+        store.uploads.at("live") == "unrelated" && store.etag == "winner" && store.modified == 1000000123);
+    KJ_REQUIRE(source.publishedFiles == std::vector<File>{image} && f.read().through == 1);
   }
 }
 
@@ -1815,6 +1886,7 @@ int main() {
   snapshots(io.waitScope);
   uncertainCompletion(io.waitScope);
   competingCompletions(io.waitScope);
+  discardLoser(io.waitScope);
   cursorCycles(io.waitScope);
   scheduling(io.waitScope);
   selectedBytes(io.waitScope);

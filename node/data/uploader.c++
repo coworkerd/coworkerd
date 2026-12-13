@@ -213,11 +213,24 @@ struct Uploader::State {
   using Directory = std::map<std::string, Entry>;
   Directory files;
   ReadPlan plan{};
-  std::map<std::string, std::string> outstanding;
+  struct Upload {
+    std::string id;
+    bool discarding = false;
+  };
+  std::map<std::string, Upload> outstanding;
   uint64_t lastUpload = source.monotonicMs();
   bool compacting = false, uploading = false, paused = false, deleted = false;
 
   bool openingSweep = false;
+
+  // Publication is settled by an exact lookup. Keep the discard alive
+  // independently and cancel it before destroying the outstanding ids.
+  struct Discards final: private kj::TaskSet::ErrorHandler {
+    kj::TaskSet tasks{*this};
+    void taskFailed(kj::Exception&& error) override {
+      KJ_LOG(WARNING, "multipart discard unconfirmed, leaving it to expiry", error);
+    }
+  } discards;
 
   PruningContext context(PruningProgress* progress = nullptr) {
     return {db, term, policy.retentionMs, store, source, rules, paused, deleted, progress};
@@ -453,12 +466,23 @@ struct Uploader::State {
   // Expiry and a retry may both be waiting for the same abort. Never
   // hold an iterator across either request or erase a successor's id.
   std::optional<std::string> pending(const std::string& name) const {
-    if (auto it = outstanding.find(name); it != outstanding.end()) return it->second;
+    if (auto it = outstanding.find(name); it != outstanding.end()) return it->second.id;
     return std::nullopt;
   }
 
   void settled(const std::string& name, const std::string& id) {
     if (pending(name) == id) outstanding.erase(name);
+  }
+
+  kj::Promise<void> discardPublished(FileKey file, std::string name, std::string id) {
+    {
+      auto it = outstanding.find(name);
+      if (it == outstanding.end() || it->second.id != id || it->second.discarding) co_return;
+      it->second.discarding = true;
+    }
+    checkLease();
+    co_await store.abort(file, id);
+    settled(name, id);
   }
 
   kj::Promise<uint64_t> publish(FileKey file, const Staged& output) {
@@ -471,7 +495,11 @@ struct Uploader::State {
       // the id we saw before it so an older negative cannot justify retry.
       auto old = pending(name);
       if (auto item = co_await store.probe(file)) {
-        if (old) settled(name, *old);
+        requireStorage(item->key == key(file), "unexpected multipart lookup key");
+        if (old) {
+          checkLease();
+          discards.tasks.add(discardPublished(file, name, *old));
+        }
         co_return item->size;
       }
       if (old) {
@@ -481,12 +509,15 @@ struct Uploader::State {
         co_await store.abort(file, *old);
         auto completed = co_await store.probe(file);
         settled(name, *old);
-        if (completed) co_return completed->size;
+        if (completed) {
+          requireStorage(completed->key == key(file), "unexpected post-discard lookup key");
+          co_return completed->size;
+        }
       }
       requireStorage(attempt < 2, "multipart publication not confirmed");
       checkWrite();
       auto id = co_await store.begin(file);
-      outstanding[name] = id;
+      outstanding[name] = Upload{id};
       std::vector<std::string> tags;
       for (uint64_t offset = 0; offset < output.size(); offset += partSize) {
         auto bytes = output.read(offset, std::min(output.size() - offset, partSize));
@@ -500,7 +531,7 @@ struct Uploader::State {
         if (!isWriteOutcomeUnknown(error) && !isWriteConflict(error)) throw;
         continue;
       }
-      outstanding.erase(name);
+      settled(name, id);
       co_return output.size();
     }
   }
