@@ -1,0 +1,106 @@
+#include "partner-round.h"
+
+#include <kj/debug.h>
+
+#include <utility>
+
+namespace coworkerd::data {
+namespace {
+
+void setTerm(rpc::ShardTerm::Builder out, const Shard& shard, Term term) {
+  out.setNamespaceId(shard.namespaceId.c_str());
+  out.setShard(shard.number);
+  out.setGeneration(term.generation);
+  out.setTerm(term.number);
+}
+
+kj::Promise<PartnerPage> remotePage(FinishPeer& peer, const std::string& clusterId,
+    const TermRecord& successor, Term previous, const std::string& cursor) {
+  auto call = peer.client.finishTermRequest();
+  auto sender = call.initSender();
+  sender.setClusterId(clusterId.c_str());
+  sender.setNodeId(successor.owner.nodeId.c_str());
+  sender.setNodeEpoch(successor.owner.nodeEpoch);
+  sender.setInstance(successor.instance.c_str());
+  sender.setDestinationEpoch(peer.member.nodeEpoch);
+  auto request = call.initRequest();
+  setTerm(request.initPrevious(), successor.shard, previous);
+  setTerm(request.initSuccessor(), successor.shard, {WRITE_GENERATION, successor.number});
+  request.setCursor(kj::arrayPtr(cursor.data(), cursor.size()).asBytes());
+
+  auto response = co_await call.send();
+  auto result = response.getResult();
+  KJ_REQUIRE(result.isFinished(), "partner did not finish the term");
+  auto page = result.getFinished();
+  auto scope = page.getPrevious();
+  auto ns = scope.getNamespaceId();
+  PartnerPage answer{peer.member.nodeId, {{ns.begin(), ns.size()}, scope.getShard()},
+      {scope.getGeneration(), scope.getTerm()}, {}, {}};
+  for (auto db : page.getDatabases()) {
+    auto id = db.getObjectId();
+    answer.databases.push_back({{answer.shard.namespaceId, {id.begin(), id.size()}}, db.getNumber()});
+  }
+  auto next = page.getNext().asChars();
+  if (next.size()) answer.next.assign(next.begin(), next.size());
+  co_return answer;
+}
+
+}  // namespace
+
+PartnerRound::PartnerRound(TermRecord successor, std::string clusterId, uint32_t shardCount,
+    kj::Timer& timer, kj::Duration peerTimeout, Hooks hooks)
+    : successor(std::move(successor)), clusterId(std::move(clusterId)), shardCount(shardCount),
+      timer(timer), peerTimeout(peerTimeout), hooks(std::move(hooks)) {}
+
+kj::Promise<std::optional<PartnerPage>> PartnerRound::finishPage(
+    std::string id, Shard shard, Term previous, Term next, std::string cursor) {
+  KJ_REQUIRE(shard == successor.shard && shard.number < shardCount &&
+      previous.generation == WRITE_GENERATION && previous.number > 0 && previous < next &&
+      next.generation == WRITE_GENERATION && next.number == successor.number, "invalid finish scope");
+  auto check = [&] { KJ_REQUIRE(hooks.current(successor), "takeover no longer current"); };
+  check();
+
+  // A continuation stays on the original connection. On failure or
+  // cancellation discard it. Never send another peer the opaque cursor.
+  auto saved = std::exchange(continuation, std::nullopt);
+  std::optional<FinishPeer> peer;
+  if (!cursor.empty()) {
+    KJ_REQUIRE(saved.has_value() && saved->nodeId == id && saved->previous == previous &&
+        saved->cursor == cursor, "unrelated partner continuation");
+    peer = std::move(saved->peer);
+  } else if (id != successor.owner.nodeId) {
+    try {
+      peer.emplace(co_await timer.timeoutAfter(peerTimeout, hooks.connect(id)));
+    } catch (const kj::Exception&) {
+      co_return std::nullopt;
+    }
+    check();
+    KJ_REQUIRE(peer->member.nodeId == id && peer->member.nodeEpoch != 0, "wrong partner session");
+  }
+
+  PartnerPage page;
+  try {
+    if (peer) {
+      page = co_await timer.timeoutAfter(peerTimeout, remotePage(*peer, clusterId, successor, previous, cursor));
+    } else {
+      page = co_await hooks.local(shard, previous, next, cursor);
+    }
+  } catch (const kj::Exception&) {
+    // The partner may already have uploaded. Only a completed answer can
+    // stand in for that partner, and a retry can safely ask it again.
+    co_return std::nullopt;
+  }
+  check();
+  KJ_REQUIRE(page.nodeId == id && page.shard == shard && page.term == previous, "unrelated partner answer");
+  KJ_REQUIRE(page.next.empty() || page.next != cursor, "stalled partner continuation");
+  for (const auto& db : page.databases) {
+    KJ_REQUIRE(db.object.namespaceId == shard.namespaceId &&
+        shardOf(db.object.objectId, shardCount) == shard.number, "misplaced partner database");
+  }
+  if (!page.next.empty()) {
+    continuation.emplace(Continuation{std::move(id), page.next, previous, std::move(peer)});
+  }
+  co_return std::move(page);
+}
+
+}  // namespace coworkerd::data
