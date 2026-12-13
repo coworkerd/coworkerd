@@ -182,6 +182,13 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
   // recovered frames without a clock sample as due.
   static constexpr uint32_t PAGE = 32;
 
+  bool placed(const Database& database, uint32_t shard) const {
+    auto& object = database.object;
+    if (!validId(object.namespaceId) || !validId(object.objectId)) return false;
+    auto count = io.shardCount(object.namespaceId);
+    return count && shardOf(object.objectId, count) == shard;
+  }
+
   Commit read(const StreamId& id, uint64_t n) {
     auto c = io.readCommit(id.position(n));
     KJ_REQUIRE(c.database == id.database && c.term == id.term && c.shard == id.shard && c.number == n,
@@ -277,8 +284,7 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
         chunk.empty() || chunk.size() > (4u << 20) || total > std::string().max_size() ||
         offset > total || chunk.size() > total - offset || !io.acceptsRecord(part)) return invalid;
     auto key = identify(p);
-    if (!key.term.number || !key.term.generation || !validId(key.database.object.namespaceId) ||
-        !validId(key.database.object.objectId)) return invalid;
+    if (!key.term.number || !key.term.generation || !placed(key.database, key.shard)) return invalid;
     auto shard = key.scope();
     if (closing.contains(fence(shard, key.term)) || io.fenced(shard, key.term))
       return PartnerReply{PartnerReply::TERM_OVER, {}};
@@ -439,8 +445,9 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
   }
 
   kj::Promise<void> uploaded(PartnerPosition pos, uint64_t now) {
+    KJ_REQUIRE(placed(pos.database, pos.shard), "misplaced notice");
     auto& [id, stream] = lookup(StreamId{pos.database, pos.shard, pos.term});
-    return cover(id, stream, pos.through, true, false, now);
+    co_await cover(id, stream, pos.through, true, false, now);
   }
 
   kj::Promise<void> upload(const StreamId& id, Stream& stream) {
@@ -557,6 +564,7 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
 
   kj::Promise<void> visit(const PartnerRecovery& entry, uint64_t now, bool force) {
     auto& pos = entry.durable;
+    KJ_REQUIRE(placed(pos.database, pos.shard), "misplaced record");
     auto& [id, stream] = load({pos.database, pos.shard, pos.term}, &entry);
     ++stream.users;
     KJ_DEFER(--stream.users; release(id, stream));
@@ -608,6 +616,8 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
     auto answer = co_await io.uploadedFor(shard, term, cursor, pageLimit);
     KJ_REQUIRE(answer.next.empty() || answer.next != cursor, "stalled finish cursor");
     KJ_REQUIRE(answer.shard == shard && answer.term == term && answer.databases.size() <= pageLimit);
+    for (auto& db : answer.databases)
+      KJ_REQUIRE(db.object.namespaceId == shard.namespaceId && placed(db, shard.number), "misplaced database");
     answer.nodeId = nodeId;
     if (!answer.next.empty()) answer.next = prefix + answer.next;
     co_return answer;

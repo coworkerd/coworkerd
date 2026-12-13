@@ -16,7 +16,15 @@ using Message = capnp::MallocMessageBuilder;
 
 const Shard shard{std::string(64, 'a'), 7};
 const Term old{1, 3}, successor{1, 5};
-const Database db{{shard.namespaceId, std::string(64, 'b')}, 0};
+Object onShard(uint32_t number, char suffix = 'b') {
+  std::string id(16, '0');
+  for (int i = 15; i >= 0; --i) {
+    id[i] = "0123456789abcdef"[number & 15];
+    number >>= 4;
+  }
+  return {shard.namespaceId, id + std::string(48, suffix)};
+}
+const Database db{onShard(shard.number), 0};
 const Database facet{db.object, 12};
 constexpr uint32_t pageSize = 512;
 constexpr uint64_t checksumBit = uint64_t{1} << 63;
@@ -246,6 +254,10 @@ struct Fake final: PartnerIO, TestCodec {
   }
 
   bool diskFull() const override { return full; }
+  uint32_t shardCount(std::string_view ns) const override {
+    KJ_REQUIRE(ns == shard.namespaceId);
+    return 1024;
+  }
   bool membershipValid() const override { return live; }
   bool acceptsRecord(rpc::Append::Reader part) const override {
     return recordLimit >= overhead && part.getTotalBytes() <= recordLimit - overhead;
@@ -521,7 +533,7 @@ void closeAndRetry(kj::WaitScope& wait) {
 
 void permanentDeparture(kj::WaitScope& wait) {
   Fake io;
-  Record other{1, {{shard.namespaceId, std::string(64, 'c')}, 13}, successor, shard.number + 1};
+  Record other{1, {onShard(shard.number + 1), 13}, successor, shard.number + 1};
   Record later{2, other.database, other.term, other.shardNumber};
   {
     PartnerLog log("peer", io, 30000, io.limit, io);
@@ -798,9 +810,10 @@ void targetAmongLiveStreams(kj::WaitScope& wait) {
   Fake io;
   PartnerLog log("peer", io, 30000, io.limit, io);
   io.flush.hold = true;
-  auto before = Record{1, facet, old, 1}.send(log);
+  Database left{onShard(1), 12}, right{onShard(99), 12};
+  auto before = Record{1, left, old, 1}.send(log);
   auto selected = Record{1}.send(log);
-  auto after = Record{1, facet, old, 99}.send(log);
+  auto after = Record{1, right, old, 99}.send(log);
   auto page = log.finish(shard, old, successor, {}, 1);
   KJ_REQUIRE(!page.poll(wait) && !io.fenced(shard, old));
   io.flush.waiting.at(1)->fulfill();
@@ -809,8 +822,8 @@ void targetAmongLiveStreams(kj::WaitScope& wait) {
   KJ_REQUIRE(!before.poll(wait) && !after.poll(wait));
   KJ_REQUIRE(log.activity().settlementVisits == 2);
   io.flush.release();
-  confirmed(before.wait(wait), 1, facet);
-  confirmed(after.wait(wait), 1, facet);
+  confirmed(before.wait(wait), 1, left);
+  confirmed(after.wait(wait), 1, right);
 }
 
 void isolatedSettlement(kj::WaitScope& wait) {
@@ -824,7 +837,8 @@ void isolatedSettlement(kj::WaitScope& wait) {
     KJ_REQUIRE(log.activity().liveStreams == 0);
     io.flush.hold = true;
     for (uint32_t i = 0; i < count; ++i) {
-      auto lost = Record{1, {db.object, i + 1000}, old, i < count / 2 ? 0u : i + 20}.send(log);
+      auto otherShard = i < count / 2 ? 0u : i + 20;
+      auto lost = Record{1, {onShard(otherShard), i + 1000}, old, otherShard}.send(log);
       // Give every unrelated operation its own stream.
       KJ_REQUIRE(!lost.poll(wait));
     }
@@ -854,8 +868,9 @@ void indexedDrains(kj::WaitScope& wait) {
       Term previous{2, i};
       KJ_REQUIRE(log.finish(shard, previous, Term{2, i + 1}, {}, 1).wait(wait).databases.empty());
       refused(Record{1, db, previous}.send(log).wait(wait), PartnerReply::TERM_OVER);
-      Record unrelated{1, facet, successor, uint32_t(i + 10)};
-      confirmed(unrelated.send(log).wait(wait), 1, facet, successor);
+      Database other{onShard(i + 10), facet.number};
+      Record unrelated{1, other, successor, uint32_t(i + 10)};
+      confirmed(unrelated.send(log).wait(wait), 1, other, successor);
     }
     KJ_REQUIRE(io.scanVisits == 0);
     io.replays = 0;
@@ -1029,7 +1044,7 @@ void databaseSlots(kj::WaitScope& wait) {
   limits.assemblyBytes = 3 * Record{1}.frames.size() + 1;
   PartnerLog log("peer", io, 30000, io.limit, io, limits);
   Record original{1}, retry{1}, otherTerm{1, db, successor}, otherDatabase{1, facet};
-  Record extra{1, {{shard.namespaceId, std::string(64, 'c')}, 0}};
+  Record extra{1, {onShard(shard.number, 'c'), 0}};
   refused(original.send(log, 0, 0, 1).wait(wait), PartnerReply::PENDING);
   refused(retry.send(log, 1, 0, 1).wait(wait), PartnerReply::PENDING);
   refused(otherTerm.send(log, 2, 0, 1).wait(wait), PartnerReply::FULL);
@@ -1718,12 +1733,28 @@ void pagedRetry(kj::WaitScope& wait) {
   KJ_REQUIRE(remaining.databases == second.databases && remaining.next.empty());
 }
 
+void wrongShard(kj::WaitScope& wait) {
+  Fake io;
+  PartnerLog log("peer", io, 30000, io.limit, io);
+  auto wrong = shard.number + 1;
+  confirmed(Record{1, facet}.send(log).wait(wait), 1, facet);
+  Record misplaced{1, facet, old, wrong};
+  misplaced.frames.back() = 'x';
+  refused(misplaced.send(log).wait(wait), PartnerReply::INVALID);
+  fails(log.uploaded({facet, wrong, old, 1}, 0), wait, "misplaced notice");
+  KJ_REQUIRE(io.appends == 1 && io.durable.size() == 1);
+  io.save({facet, wrong, old, 1, misplaced.pre, misplaced.post, {0, pageSize, misplaced.frames}});
+  fails(log.tick(90000), wait, "misplaced record");
+  KJ_REQUIRE(io.bucket.size() == 1 && io.attempts.size() == 1 && io.durable.size() == 1);
+  KJ_REQUIRE(io.durable.begin()->second.shard == wrong);
+}
+
 void isolatedStreams(kj::WaitScope& wait) {
   Fake io;
   PartnerLog log("peer", io, 30000, io.limit, io);
   Shard other{shard.namespaceId, shard.number + 1};
   Term otherGeneration{old.generation + 1, old.number};
-  Record elsewhere{1, db, old, other.number};
+  Record elsewhere{1, {onShard(other.number), 0}, old, other.number};
   auto reply = elsewhere.send(log).wait(wait);
   KJ_REQUIRE(reply.cumulative.has_value() && reply.cumulative->shard == other.number);
   confirmed(Record{1, db, otherGeneration}.send(log).wait(wait), 1, db, otherGeneration);
@@ -1733,7 +1764,7 @@ void isolatedStreams(kj::WaitScope& wait) {
   KJ_REQUIRE(io.bucket.empty());
   refused(Record{11}.send(log).wait(wait), PartnerReply::TERM_OVER);
   confirmed(Record{2, db, otherGeneration}.send(log).wait(wait), 2, db, otherGeneration);
-  log.uploaded({db, other.number, old, 1}, 1).wait(wait);
+  log.uploaded({elsewhere.database, other.number, old, 1}, 1).wait(wait);
   KJ_REQUIRE(io.durable.size() == 2);
 }
 
@@ -2247,6 +2278,7 @@ int main() {
   damagedReplay(wait);
   missingSuffix(wait);
   pagedRetry(wait);
+  wrongShard(wait);
   isolatedStreams(wait);
   delayedTrim(wait);
   canceledNotice(wait);

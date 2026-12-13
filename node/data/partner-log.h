@@ -9,6 +9,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -81,6 +82,10 @@ public:
   // Observe changes on append and tick. A fake can suspend a group flush
   // or drop all unsynced bytes. Never acknowledge a failed flush.
   virtual bool diskFull() const = 0;
+  // Stable shard count from this namespace's registration (§6.1).
+  // The partner checks the placement before accepting or replaying data.
+  // Propagate a missing or unreadable registration.
+  virtual uint32_t shardCount(std::string_view namespaceId) const = 0;
   // Charge totalBytes of WAL plus framing and metadata against the configured
   // record limit, with overflow checked. Use the owner's accounting rules,
   // independently injectable without linking the owner or commit guard.
