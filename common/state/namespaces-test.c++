@@ -74,7 +74,7 @@ struct Bucket {
   std::set<std::string> objects;
   std::set<Upload> uploads;
   uint64_t now = 100, modified = 100;
-  unsigned sent = 0;
+  unsigned sent = 0, announcements = 0;
   bool conflict = false, injectNeighbor = false, emptyFirst = false, completionWins = false;
   std::vector<std::string> events;
   std::function<void(std::string)> hook;
@@ -189,6 +189,7 @@ struct Store final: NamespaceBucket<Bucket>, OrphanChecks {
     if (beforeMark) co_await beforeMark();
   }
   kj::Promise<void> announceDeletion(Registration r) override {
+    ++b.announcements;
     check(b.records.contains(markKey) && r == s.expected, "announcement before mark");
     s.announced = true;
     b.event("announce");
@@ -272,6 +273,15 @@ void registration(kj::WaitScope& wait) {
   check(store.draws.size() == 1, "allocated an id for a deleted tenant");
   s.permanent = false;
   check(!namespaceActive(store, id, "other").wait(wait), "foreign node confirmation");
+  bool sent = false;
+  b.conflict = true;
+  store.draws = {std::string(64, 'e'), std::string(64, 'f')};
+  fails([&] {
+    introduceNamespace(store, store, "tenant", original.kind, 1024, 100,
+        [&](auto, auto) -> kj::Promise<bool> { sent = true; co_return true; }).wait(wait);
+  }, "accepted unconfirmed registration");
+  check(!sent && store.draws.size() == 1, "retried an in-flight registration");
+  b.conflict = false;
   auto old = original;
   old.tenantId = "foreign";
   fails([&] { deleteNamespace(store, old, 100).wait(wait); }, "deleted foreign registration");
@@ -431,12 +441,26 @@ void deletionOrder(kj::WaitScope& wait) {
 
   State bad;
   Store adapter(bad);
+  bad.bucket.objects.insert(neighbor + "x");
+  bad.bucket.uploads.emplace(neighbor + "x", "other");
   bad.bucket.injectNeighbor = true;
   fails([&] { adapter.abortUploads(id).wait(wait); }, "accepted foreign multipart entry");
   fails([&] { adapter.purgeData(id).wait(wait); }, "accepted foreign object entry");
+  clean(bad);
   bad.bucket.conflict = true;
   fails([&] { deleteNamespace(adapter, original, 100).wait(wait); }, "purged on an in-flight mark");
-  check(!bad.announced && bad.mapping == id, "unconfirmed mark released quota");
+  check(bad.bucket.announcements == 0 && bad.mapping == id, "announced unconfirmed deletion");
+
+  // Another deleter can win between the mark lookup and conditional PUT.
+  // An existing mark is final and keeps the first creator's timestamp.
+  State competing;
+  Store writer(competing);
+  competing.bucket.hook = [&](auto event) {
+    if (event == "deleting") competing.bucket.records.emplace(markKey, encodeDeletion(deletion));
+  };
+  deleteNamespace(writer, original, 120).wait(wait);
+  check(competing.mapping.empty() && competing.bucket.records.at(markKey) == encodeDeletion(deletion),
+      "did not finish with the winning deletion timestamp");
 }
 
 // Each creator has three steps (fence and dispatch, conditional store
@@ -604,6 +628,7 @@ void pausedIntroduction(kj::WaitScope& wait) {
       check(s.mapping.empty(), "lost revision introduced an id");
       b.conflict = true;
       fails([&] { run(); }, "unanswered orphan mark replayed");
+      check(b.announcements == 0, "announced uncertain orphan mark");
       b.conflict = false;
       s.retained = true;
       check(!run() && b.sent == 1, "retried without new checks");

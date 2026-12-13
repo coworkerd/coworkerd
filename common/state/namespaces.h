@@ -156,6 +156,7 @@ public:
   kj::Promise<bool> registerOnce(NamespaceRegistration record) override {
     auto name = key(NamespaceKey{record.namespaceId, false});
     auto result = co_await bucket.createOnce(name, encodeRegistration(record));
+    KJ_REQUIRE(result.created || result.status == 412, "namespace registration unconfirmed");
     co_return result.created;
   }
 
