@@ -29,8 +29,8 @@ durable-data-format.md.
 1. No object grows with the number of tenants. One object holds one tenant, one hostname, one namespace or one
    key.
 2. A request is served by reading objects by name and, where a hint says where the latest of a sequence lies, by
-   listing the names after it (section 5). Listings of whole directories are for administration and repair, and
-   are paged.
+   listing the names after it (section 5). A reader without a usable hint lists the one directory of that
+   sequence. Other listings of whole directories are for administration and repair, and are paged.
 3. Facts are created, never changed: either a sequence of revisions (each created as "the last plus one") or a
    record created once. Order and uniqueness come from the store's create-if-absent.
 4. Identifiers are not used twice: tenant ids, namespace ids, key ids, node ids that were retired.
@@ -96,20 +96,24 @@ needs a fan-out level.
 ## 5. Reading
 
 1. A tenant's state is the manifest with the largest revision in the tenant's manifest directory. `current` is a
-   hint: a reader lists the names after the revision it gives, to the end of the listing (normally one request),
-   and takes the largest, or that revision when nothing follows it. When the hint is absent or names a revision
-   that does not exist, the reader lists the whole directory. A reader never takes a revision for the latest
-   because the next number is absent: old revisions are pruned, and a number below the kept ones can be created
-   again by a writer that was late (section 6.1).
+   hint to it. A reader reads the revision the hint gives and then lists the names after it, to the end of the
+   listing (normally one request). With nothing after it, what the reader holds is the tenant's state. Otherwise
+   it reads the largest revision listed and lists again after that one. When the hint is absent or names a
+   revision that does not exist, the reader starts from a listing of the whole directory. The listing comes
+   after the read, and a reader never takes a revision for the latest because the next number is absent: old
+   revisions are pruned, and a number below the kept ones can be created again by a writer that was late
+   (section 6.1). Only a revision that is still the latest after it was read is certain to be the one committed
+   under its number.
 2. A tenant with a deleted mark has no state, whatever its directory still holds.
 3. A hostname belongs to a tenant when both hold: the claim with the largest sequence names that tenant and a
    claim number, and that tenant's current manifest lists the hostname with the same claim number. Otherwise the
    hostname has no owner. A node decides ownership from the claim, never from a manifest's listing alone. A
    checked ownership stays valid for as long as that tenant's manifest keeps listing the pair, because ownership
-   only changes after the owner itself removed it (section 6.2). The claim with the largest sequence is found
-   the way the latest revision is: by listing the names after the sequence the hostname's `current` gives, to
-   the end of the listing, or the whole directory when that hint is absent or names a sequence that does not
-   exist, and never by reading one sequence after another from the first. The name `current` is not a sequence.
+   only changes after the owner itself removed it (section 6.2). The claim with the largest sequence is found by
+   listing the names after the sequence the hostname's `current` gives, to the end of the listing, or the whole
+   directory when that hint is absent or names a sequence that does not exist, and never by reading one sequence
+   after another from the first. Claims are never removed (section 6.2), so a claim that was read is the one
+   created under its sequence. The name `current` is not a sequence.
 4. A namespace exists when it has a registration and no deleted mark. A registration never changes.
 5. A version's identity is the hash of its definition. Whoever reads a definition, a package directory or a
    module checks its hash.
@@ -141,15 +145,15 @@ manifest revision:
    the change is confirmed. With two or more, the writer was late and its number lies below the revisions that
    are kept, or so much happened since that its revision is history already. It cannot tell which, so it does
    not go on to step 3 and answers with a conflict; the caller reads again. It does not delete what it created:
-   no reader takes a revision below the kept ones, the next pruning removes it, and a writer that deleted here
-   could remove a revision others have built on.
+   no reader takes it, because a reader takes only a revision that nothing follows after it was read (section
+   5); the next pruning removes it; and a writer that deleted here could remove a revision others have built on.
 3. After: look again for every object and registration that the revision the change was computed from does not
    refer to. An object that is missing is uploaded again. A registration that carries a deleted mark by now is
    given up: the next revision removes its entry, and the request is answered as failed. Then create the claims
    of hostnames this revision added (section 6.2); write `current`; append a change-list entry. Only then is the
    request answered as done.
 
-What an interrupted change leaves behind is harmless:
+What an interrupted change leaves behind, and who deals with it:
 
 | Interrupted after | Left behind | Who removes it |
 | --- | --- | --- |
@@ -161,7 +165,8 @@ What an interrupted change leaves behind is harmless:
 | The revision committed, an object removed by the sweep meanwhile | A version naming a missing object | The second look of step 3; where the writer did not get that far, the sweep's report and a new deployment |
 | The revision committed, the writer found two or more names after it | A change that took effect without its claims, `current` and change-list entry, answered as a conflict | The caller reads again and finds it; the tenant's next write; the nodes' periodic recheck |
 
-Several control planes meet in one place only: the next revision of the same tenant. Each writes its own
+Several control planes that change one tenant meet in one place only: that tenant's next revision. Changes of
+different tenants meet only on a hostname's next claim (section 6.2). Each control plane writes its own
 change-list sequence.
 
 Old revisions are pruned one after another from the smallest number upward, each only after the one below it is
@@ -176,12 +181,13 @@ revision does not refer to it and it is older than the sweep's age by the store'
 immediately before each delete and sends each delete once. A registration that no revision refers to, with
 nothing below it and that old, gets its deleted mark the same way. Two things protect a change. Its commit
 follows the look of step 1 within half that age, so nothing it newly refers to grows old enough before the
-commit; and the second look of step 3 finds a delete that arrived in between. What remains: a delete of the
-sweep can still be on its way when the second look is made, because it was sent before the writer uploaded the
-object again or while a writer stood still for longer than half the age; and a writer can stop before its second
-look. Then a version names an object that is gone, or a namespace that was just added carries a deleted mark.
-Nodes report such a version by name and do not run it, and open no term below such a namespace; the sweep
-reports both in its next round; deploying again, or adding the class or database again, repairs it.
+commit; and the second look of step 3 finds a delete that arrived in between. What remains: the sweep's delete
+follows its own last look by as long as the store and the network take, so it can arrive after the writer's
+second look whenever that last look was made before the writer uploaded the object again, or while a writer
+stood still for longer than half the age; and a writer can stop before its second look. Then a version names an
+object that is gone, or a namespace that was just added carries a deleted mark. Nodes report such a version by
+name and do not run it, and open no term below such a namespace; the sweep reports both in its next round;
+deploying again, or adding the class or database again, repairs it.
 
 A program that rewrites whole objects (the control plane, the internal tool) refuses to write when the bucket
 has a registered feature it does not know, because it would drop that feature's fields. In objects that are
@@ -372,9 +378,11 @@ times, so offering it later changes no object.
 
 ## 12. What nodes write about themselves
 
-Membership records, heartbeats, drain and restart marks, suspicion records, status summaries, alarm locators and
-usage are written by nodes and kept for a limited time. They are not part of the fixed format; when their form
-changes, readers accept both forms for the retention time (at most 31 days, for usage). Three rules hold:
+Heartbeats, drain and restart marks, suspicion records, status summaries, alarm locators and usage are written
+by nodes and kept for a limited time. A node's membership record is written by the node as well and stays until
+a later registration of the same node replaces it or its id is retired (rule 2 below; section 11). They are not
+part of the fixed format; when their form changes, readers accept both forms for the retention time (at most 31
+days, for usage). Three rules hold:
 
 1. Each object is bounded and does not grow without limit with the number of tenants.
 2. A node that leaves for good, or that an operator declares lost, gets `cluster/retired-nodes/<node id>`,
