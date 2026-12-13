@@ -1,5 +1,6 @@
 #pragma once
 
+#include "object-store.h"
 #include "state/keys.h"
 
 #include <kj/async.h>
@@ -8,6 +9,8 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 // docs/bucket-format.md §§4, 8, 10. Control plane only. The token names the
 // tenant and random key id. The record holds only the secret's hash.
@@ -33,20 +36,97 @@ std::optional<Revocation> decodeRevocation(std::string_view);
 std::string encodeToken(const Token&);
 std::optional<Token> decodeToken(std::string_view);
 
-// The fake records exact keys read and simulates collisions, expiry, wrong
-// scope and revocation. Never rewrite a credential to revoke it.
+// All reads distinguish confirmed absence from uncertainty (a failed
+// promise). Neither the bearer nor its secret is an argument to storage.
 class CredentialStore {
 public:
   virtual ~CredentialStore() = default;
-  virtual Token generate(std::string tenantId) = 0;
+  // Require a registration, latest active manifest and no permanent mark (§5).
+  virtual kj::Promise<bool> active(std::string tenantId) = 0;
+  virtual Token generate(std::string tenantId);
+  // Conditional create only. Only the creator may return true.
   virtual kj::Promise<bool> createOnce(Credential) = 0;
   virtual kj::Promise<std::optional<Credential>> read(state::CredentialKey) = 0;
-  virtual kj::Promise<bool> revoked(state::CredentialKey) = 0;
+  virtual kj::Promise<std::optional<Revocation>> readRevocation(state::CredentialKey) = 0;
+  virtual kj::Promise<bool> revoked(state::CredentialKey);
+  // A repeat leaves the first mark intact. A conflict alone cannot prove it exists.
   virtual kj::Promise<void> revokeOnce(Revocation) = 0;
+  virtual kj::Promise<ObjectListingPage> listPage(std::string prefix, uint32_t limit,
+      std::string continuation) = 0;
+  virtual kj::Promise<void> removeListed(std::string prefix, std::string name) = 0;
 };
+
+// Supply active() from the live tenant reader. Objects is ObjectStore in the
+// control plane. Tests exercise the same names and bytes with an in-memory store.
+template <typename Objects>
+class BucketCredentials: public CredentialStore {
+public:
+  explicit BucketCredentials(Objects& objects): objects(objects) {}
+
+  kj::Promise<bool> createOnce(Credential record) override {
+    auto name = state::key(state::CredentialKey{record.tenantId, record.keyId, false});
+    auto result = co_await objects.create(std::move(name), encodeCredential(record));
+    co_return result.created;
+  }
+  kj::Promise<std::optional<Credential>> read(state::CredentialKey key) override {
+    auto response = co_await objects.get(state::key(key));
+    if (response.status == 404) co_return std::nullopt;
+    requireStorage(response.status == 200, "credential read failed");
+    auto record = decodeCredential(response.bytes);
+    requireStorage(record.has_value(), "invalid credential record");
+    co_return record;
+  }
+  kj::Promise<std::optional<Revocation>> readRevocation(state::CredentialKey key) override {
+    auto response = co_await objects.get(state::key(key));
+    if (response.status == 404) co_return std::nullopt;
+    requireStorage(response.status == 200, "credential status read failed");
+    auto mark = decodeRevocation(response.bytes);
+    requireStorage(mark.has_value(), "invalid credential revocation");
+    co_return mark;
+  }
+  kj::Promise<void> revokeOnce(Revocation mark) override {
+    auto name = state::key(state::CredentialKey{mark.tenantId, mark.keyId, true});
+    co_await objects.create(std::move(name), encodeRevocation(mark));
+  }
+  kj::Promise<ObjectListingPage> listPage(std::string prefix, uint32_t limit, std::string continuation) override {
+    return objects.listPage(std::move(prefix), limit, std::move(continuation));
+  }
+  kj::Promise<void> removeListed(std::string prefix, std::string name) override {
+    return objects.removeListed(std::move(prefix), std::move(name));
+  }
+
+private:
+  Objects& objects;
+};
+
 kj::Promise<Token> issue(CredentialStore&, std::string tenantId, std::string scope,
     std::string description, uint64_t nowUnixMs, uint64_t expiresUnixMs);
-kj::Promise<std::optional<Credential>> verify(CredentialStore&, Token, uint64_t nowUnixMs);
+kj::Promise<std::optional<Credential>> verify(CredentialStore&, Token, std::string requiredScope,
+    uint64_t nowUnixMs);
 kj::Promise<void> revoke(CredentialStore&, Revocation);
+
+struct CredentialIdentity {
+  bool administrator;
+  std::string tenantId, keyId;
+};
+// The caller has already extracted a single Bearer value from the headers.
+kj::Promise<std::optional<CredentialIdentity>> authenticateCredential(CredentialStore&,
+    std::string_view presented, std::string_view configuredAdministrator,
+    std::string requiredScope, uint64_t nowUnixMs);
+
+struct CredentialInfo {
+  std::string keyId, scope, description;
+  uint64_t createdUnixMs, expiresUnixMs;
+  std::optional<uint64_t> revokedUnixMs;
+};
+struct CredentialPage {
+  std::vector<CredentialInfo> entries;
+  std::string continuation;  // Only an empty continuation means end of listing.
+};
+kj::Promise<CredentialPage> listCredentials(CredentialStore&, std::string tenantId,
+    uint32_t limit, std::string continuation);
+// TenantRegistry::removeCredentials calls this only after closing admission
+// for deletion. Repeat for permanently deleted tenants to catch late writes.
+kj::Promise<void> removeCredentials(CredentialStore&, std::string tenantId, uint32_t limit);
 
 }  // namespace coworkerd::control
