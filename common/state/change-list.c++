@@ -218,7 +218,7 @@ namespace {
 // A concurrent append after that boundary is still the next named read.
 kj::Promise<Changes> follow(ChangeStore& store, Cursor cursor, uint32_t limit,
     bool discover, ChangeWindow& window, std::string& lastWriter,
-    const std::map<std::string, Changes>& outstanding) {
+    const std::map<std::string, Changes>& outstanding, std::set<std::string>& gaps) {
   KJ_REQUIRE(limit > 0, "empty change batch limit");
   Changes result{std::move(cursor), {}, false};
   if (discover) {
@@ -227,7 +227,7 @@ kj::Promise<Changes> follow(ChangeStore& store, Cursor cursor, uint32_t limit,
     // successor to expose the gap. Recheck on that transition as well.
     for (auto& [writer, head] : window.heads) {
       if (!fresh.heads.contains(writer)) {
-        result.recheckLoaded = true;
+        gaps.insert(writer);
         result.through.erase(writer);
       }
     }
@@ -241,10 +241,8 @@ kj::Promise<Changes> follow(ChangeStore& store, Cursor cursor, uint32_t limit,
     if (outstanding.contains(writer)) continue;
     KJ_REQUIRE(first > 0);
     auto [it, added] = offsets.try_emplace(writer, first - 1);
-    if (added) {
-      if (first > 1) result.recheckLoaded = true;
-    } else if (it->second < first - 1) {
-      result.recheckLoaded = true;
+    if (!added && it->second < first - 1) {
+      gaps.insert(writer);
       auto head = window.heads.find(writer);
       if (head != window.heads.end() && head->second > it->second)
         result.through[writer] = it->second = head->second;
@@ -265,6 +263,7 @@ kj::Promise<Changes> follow(ChangeStore& store, Cursor cursor, uint32_t limit,
     ChangeKey next{writer, through + 1};
     auto change = co_await store.read(next);
     if (change) {
+      if (through && !result.through.contains(writer)) gaps.insert(writer);
       result.entryKeys.push_back(next);
       result.entries.push_back(std::move(*change));
       result.through[writer] = ++through;
@@ -273,10 +272,11 @@ kj::Promise<Changes> follow(ChangeStore& store, Cursor cursor, uint32_t limit,
     } else if (auto head = window.heads.find(writer); head != window.heads.end() && through < head->second) {
       // An interior hole, or pruning between LIST and GET. A later
       // sequence can also overtake an append whose reply was delayed.
-      result.recheckLoaded = true;
+      gaps.insert(writer);
       result.through[writer] = head->second;
     }
   }
+  result.recheckLoaded = !gaps.empty();
   co_return result;
 }
 }  // namespace
@@ -286,7 +286,8 @@ kj::Promise<Changes> advance(ChangeStore& store, Cursor cursor, uint32_t maxEntr
   window.heads = cursor;
   std::string last;
   const std::map<std::string, Changes> empty;
-  co_return co_await follow(store, std::move(cursor), maxEntries, true, window, last, empty);
+  std::set<std::string> gaps;
+  co_return co_await follow(store, std::move(cursor), maxEntries, true, window, last, empty, gaps);
 }
 
 ChangeReader::ChangeReader(ChangeStore& store, Cursor start, Refresh refresh)
@@ -333,14 +334,19 @@ kj::Promise<void> ChangeReader::apply(const Changes& part) {
   for (auto& wait : waits) co_await wait;
 }
 
+namespace {
+void includeEntries(Changes& result, const Changes& part) {
+  result.entries.insert(result.entries.end(), part.entries.begin(), part.entries.end());
+  result.entryKeys.insert(result.entryKeys.end(), part.entryKeys.begin(), part.entryKeys.end());
+}
+}  // namespace
+
 std::optional<Changes> ChangeReader::pending() const {
-  if (recovery) return recovery;
-  if (outstanding.empty()) return std::nullopt;
-  Changes result{{}, {}, false};
+  if (outstanding.empty() && !recheckPending) return std::nullopt;
+  Changes result{{}, {}, recheckPending};
   for (auto& [writer, part] : outstanding) {
     result.through.insert(part.through.begin(), part.through.end());
-    result.entries.insert(result.entries.end(), part.entries.begin(), part.entries.end());
-    result.entryKeys.insert(result.entryKeys.end(), part.entryKeys.begin(), part.entryKeys.end());
+    includeEntries(result, part);
   }
   return result;
 }
@@ -349,50 +355,42 @@ kj::Promise<void> ChangeReader::poll(uint32_t maxEntries, bool discover, bool re
   KJ_REQUIRE(!polling, "overlapping change polls");
   polling = true;
   KJ_DEFER(polling = false);
-  std::set<std::string> ready;
-  if (!recovery) {
-    // Retain newly discovered writers even if this batch filled up first.
-    // Do not forget a vanished writer on a failed or cancelled GET.
-    auto window = known;
-    auto batch = co_await follow(store, cursor, maxEntries, discover, window, lastWriter, outstanding);
-    known = std::move(window);
-    if (batch.recheckLoaded || recheck) {
-      // A gap or a timer asks for one complete recheck. Keep the exact
-      // recovery boundary and all outstanding invalidations until it
-      // succeeds. Retire absent writers only after this barrier.
-      batch.recheckLoaded = true;
-      for (auto& [writer, part] : outstanding) {
-        if (known.heads.contains(writer)) batch.through[writer] = part.through.at(writer);
-        batch.entries.insert(batch.entries.end(), part.entries.begin(), part.entries.end());
-        batch.entryKeys.insert(batch.entryKeys.end(), part.entryKeys.begin(), part.entryKeys.end());
-      }
-      recovery = std::move(batch);
-      outstanding.clear();
-    } else {
-      // One unacknowledged batch at most per live writer. A failed
-      // writer occupies no slots in the next bounded round of new reads.
-      for (size_t i = 0; i < batch.entries.size(); ++i) {
-        auto& at = batch.entryKeys[i];
-        auto& part = outstanding[at.writer];
-        part.through[at.writer] = at.sequence;
-        part.entries.push_back(std::move(batch.entries[i]));
-        part.entryKeys.push_back(at);
-        ready.insert(at.writer);
-      }
-      if (ready.empty()) {
-        for (auto& [writer, part] : outstanding) ready.insert(writer);
-      }
+
+  // Retain newly discovered writers even if this batch filled up first.
+  // Do not forget a vanished writer on a failed or cancelled GET.
+  auto window = known;
+  std::set<std::string> gaps, ready;
+  auto batch = co_await follow(store, cursor, maxEntries, discover, window, lastWriter, outstanding, gaps);
+  known = std::move(window);
+  // One unacknowledged batch at most per live writer. A failed
+  // writer occupies no slots in the next bounded round of new reads.
+  for (size_t i = 0; i < batch.entries.size(); ++i) {
+    auto& at = batch.entryKeys[i];
+    auto& part = outstanding[at.writer];
+    part.through[at.writer] = at.sequence;
+    part.entries.push_back(std::move(batch.entries[i]));
+    part.entryKeys.push_back(at);
+    ready.insert(at.writer);
+  }
+  for (auto& writer : gaps) {
+    auto& part = outstanding[writer];
+    part.recheckLoaded = true;
+    if (auto it = batch.through.find(writer); it != batch.through.end())
+      part.through[writer] = it->second;
+    else part.through.clear();  // retire only after a successful recheck
+    ready.erase(writer);
+  }
+  bool idle = ready.empty();
+  bool full = batch.recheckLoaded || recheck || (idle && recheckPending);
+  recheckPending |= full;
+  if (idle || recheck) {
+    for (auto& [writer, part] : outstanding) {
+      if (!part.recheckLoaded) ready.insert(writer);
     }
   }
-  if (recovery) {
-    co_await apply(*recovery);
-    cursor = std::move(recovery->through);
-    recovery.reset();
-    co_return;
-  }
 
-  // Retry only failed work. Report each success immediately, even if a
-  // sibling has failed. Rethrow the first failure after draining the rest.
+  // Report each success immediately, even if a sibling has failed.
+  // Rethrow the first failure after draining the rest.
   std::exception_ptr failure;
   for (auto& writer : ready) {
     auto& part = outstanding.at(writer);
@@ -403,6 +401,22 @@ kj::Promise<void> ChangeReader::poll(uint32_t maxEntries, bool discover, bool re
     } catch (...) {
       if (!failure) failure = std::current_exception();
     }
+  }
+  if (full) {
+    // Include only the positions that require a complete recheck. A
+    // failed recheck keeps those boundaries, without rolling back healthy
+    // writers or blocking their next independent batch.
+    Changes recovery{cursor, {}, true};
+    for (auto& [writer, part] : outstanding) {
+      if (!part.recheckLoaded) continue;
+      if (part.through.empty()) recovery.through.erase(writer);
+      else recovery.through[writer] = part.through.at(writer);
+      includeEntries(recovery, part);
+    }
+    co_await apply(recovery);
+    cursor = std::move(recovery.through);
+    std::erase_if(outstanding, [](auto& item) { return item.second.recheckLoaded; });
+    recheckPending = false;
   }
   if (failure) std::rethrow_exception(failure);
 }

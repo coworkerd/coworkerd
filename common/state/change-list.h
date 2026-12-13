@@ -153,7 +153,7 @@ private:
   Refresh refresh;
   kj::Promise<void> apply(const Changes&);
   std::map<std::string, Changes> outstanding;
-  std::optional<Changes> recovery;
+  bool recheckPending = false;
   std::map<std::string, Loading> loading;
   ChangeWindow known;
   std::string lastWriter;

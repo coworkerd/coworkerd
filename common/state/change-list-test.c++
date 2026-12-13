@@ -379,6 +379,9 @@ void deferred(kj::WaitScope& wait) {
   ChangeReader reader(store, {}, std::ref(catalog));
   bucket.put({a, 1}, edit(1));
   bucket.put({b, 5}, edit(5));
+  auto partial = advance(store, {}, 1).wait(wait);
+  check(partial.through == Cursor{{a, 1}} && partial.entryKeys == std::vector{ChangeKey{a, 1}},
+      "deferred offset exposed as progress");
   reader.poll(1, true, false).wait(wait);
   check(reader.applied() == Cursor{{a, 1}}, "unread writer reported");
   auto pages = bucket.pages;
@@ -436,6 +439,36 @@ void independent(kj::WaitScope& wait) {
     check(left == 2 && reader.applied() == Cursor{{a, 1}, {b, 2}} && !reader.pending(),
         "failed writer did not recover independently");
   }
+}
+
+void failedRecheck(kj::WaitScope& wait) {
+  Bucket bucket;
+  PagedChangeStore store(bucket, 1);
+  bucket.put({a, 4}, edit(4, "left"));
+  bucket.put({b, 1}, edit(1, "right"));
+  bool unavailable = true;
+  unsigned rechecks = 0;
+  ChangeReader reader(store, {{a, 1}}, [&](Changes batch) -> kj::Promise<void> {
+    if (batch.recheckLoaded) {
+      ++rechecks;
+      check(batch.through.at(a) == 4 && batch.through.at(b) == rechecks,
+          "recovery moved a writer's boundary");
+      KJ_REQUIRE(!unavailable, "failed recheck");
+    } else {
+      check(batch.through.size() == 1 && batch.through.contains(b), "gap acknowledged as normal work");
+    }
+    co_return;
+  });
+  rejects([&] { reader.poll(1, true, false).wait(wait); }, "hid failed recheck");
+  check(reader.applied() == Cursor{{a, 1}, {b, 1}} && reader.pending()->recheckLoaded,
+      "failed recheck lost progress or confirmed a gap");
+  bucket.put({b, 2}, edit(2, "right"));
+  reader.poll(1, false, false).wait(wait);
+  check(reader.applied() == Cursor{{a, 1}, {b, 2}} && rechecks == 1, "recovery blocked healthy writer");
+  unavailable = false;
+  reader.poll(1, false, false).wait(wait);
+  check(reader.applied() == Cursor{{a, 4}, {b, 2}} && !reader.pending() && rechecks == 2,
+      "failed recovery was not retried");
 }
 
 void recover(kj::WaitScope& wait) {
@@ -503,6 +536,7 @@ int main() {
     loadRace(wait);
     recover(wait);
     independent(wait);
+    failedRecheck(wait);
     stale(wait);
     deferred(wait);
     claimDuringLoad(wait);
