@@ -63,15 +63,19 @@ class PackageIo final {
   };
 
 public:
-  // Four request slots per loop at the maximum of 16, with sixteen slots
-  // reserved for code preparation and source. Both limits use the total queue
-  // and active count, so asset traffic cannot starve code when the owner stalls.
-  static constexpr size_t MAX_PENDING_REQUESTS = 64;
-  static constexpr size_t MAX_PENDING_FOR_ASSETS = MAX_PENDING_REQUESTS - 16;
+  // Asset reads carry bytes back and stay bounded on their own count. Code
+  // preparation and source requests belong to already-admitted invocations
+  // bounded by their call deadlines, so they are counted separately with a
+  // high fuse only: neither kind can starve the other.
+  static constexpr size_t MAX_PENDING_FOR_ASSETS = 48;
+  static constexpr size_t MAX_PENDING_FOR_CODE = 65536;
   static constexpr auto CAPACITY_REASON = "package I/O capacity reached";
 
   template <typename Factory>
-  explicit PackageIo(Factory makeBackend) {
+  explicit PackageIo(Factory makeBackend,
+      size_t maxPendingAssets = MAX_PENDING_FOR_ASSETS,
+      size_t maxPendingCode = MAX_PENDING_FOR_CODE)
+      : maxPendingAssets(maxPendingAssets), maxPendingCode(maxPendingCode) {
     std::promise<std::optional<kj::Exception>> started;
     auto ready = started.get_future();
     auto stopped = kj::newPromiseAndCrossThreadFulfiller<void>();
@@ -116,12 +120,14 @@ public:
 
   template <typename T, typename Function, typename Refuse>
   kj::Promise<T> request(PackageRequest kind, Function function, Refuse refuse) {
-    const auto limit = kind == PackageRequest::ASSET ? MAX_PENDING_FOR_ASSETS : MAX_PENDING_REQUESTS;
-    auto count = pending.load(std::memory_order_relaxed);
+    const bool isAsset = kind == PackageRequest::ASSET;
+    auto& counter = isAsset ? pendingAssets : pendingCode;
+    const auto limit = isAsset ? maxPendingAssets : maxPendingCode;
+    auto count = counter.load(std::memory_order_relaxed);
     do {
       if (count >= limit) return refuse();
-    } while (!pending.compare_exchange_weak(count, count + 1, std::memory_order_relaxed));
-    Credit credit(pending);
+    } while (!counter.compare_exchange_weak(count, count + 1, std::memory_order_relaxed));
+    Credit credit(counter);
     auto answer = kj::newPromiseAndCrossThreadFulfiller<T>();
     mailbox->post(kj::heap<Request<T, Function>>(std::move(credit), std::move(function), kj::mv(answer.fulfiller)));
     return kj::mv(answer.promise);
@@ -133,7 +139,10 @@ public:
   }
 
 private:
-  std::atomic<size_t> pending{0};
+  const size_t maxPendingAssets;
+  const size_t maxPendingCode;
+  std::atomic<size_t> pendingAssets{0};
+  std::atomic<size_t> pendingCode{0};
   kj::Promise<void> exited = kj::NEVER_DONE;
   const std::shared_ptr<Mailbox> mailbox = std::make_shared<Mailbox>();
   std::thread thread;

@@ -471,11 +471,11 @@ add_test(NAME node-ordinary-resource-admission COMMAND coworkerd-node-contract-t
 add_test(NAME node-process-rss-warning COMMAND coworkerd-node-contract-test process-rss-warning)
 add_test(NAME node-ingress-descriptor-plan COMMAND coworkerd-node-contract-test ingress-descriptor-plan)
 add_test(NAME node-runtime-root-format COMMAND coworkerd-node-contract-test runtime-root-format)
-foreach(asset_test route-target route-worker-first route-navigation resolve-html resolve-not-found package-owner package-startup package-owner-exit package-capacity)
+foreach(asset_test route-target route-worker-first route-navigation resolve-html resolve-not-found package-owner package-startup package-owner-exit package-capacity package-code-capacity)
   add_test(NAME node-asset-${asset_test} COMMAND coworkerd-node-contract-test asset-${asset_test})
 endforeach()
 set_tests_properties(node-asset-package-owner node-asset-package-startup
-  node-asset-package-owner-exit node-asset-package-capacity PROPERTIES TIMEOUT 30)
+  node-asset-package-owner-exit node-asset-package-capacity node-asset-package-code-capacity PROPERTIES TIMEOUT 30)
 add_test(NAME node-ingress-routing-view COMMAND coworkerd-node-contract-test ingress-routing-view)
 add_test(NAME node-ingress-routing-publication COMMAND coworkerd-node-contract-test ingress-routing-publication)
 add_test(NAME node-ingress-routing-store-publication COMMAND coworkerd-node-contract-test ingress-routing-store-publication)
