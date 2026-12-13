@@ -225,7 +225,7 @@ void retention(kj::WaitScope& wait) {
 
 void latePartnerLog(kj::WaitScope& wait) {
   const ListedFile left{{File::MERGED_LOG, 1, 64, {1, 1}}, 10, 0};
-  const ListedFile right{{File::MERGED_LOG, 65, 128, {1, 1}}, 20, 0};
+  ListedFile right{{File::MERGED_LOG, 65, 128, {1, 1}}, 20, 0};
   const ListedFile single{{File::SMALL_LOG, 65, 65, {1, 1}}, 3, 0};
   const ListedFile late{{File::SMALL_LOG, 64, 65, {1, 1}}, 121, 0};
   auto lookup = [&](std::vector<ListedFile> small, uint64_t firstPage, uint64_t lastPage, bool available) {
@@ -262,6 +262,10 @@ void latePartnerLog(kj::WaitScope& wait) {
   auto atZero = immediate.lookup(wait, 650, 0);
   check(atZero && atZero->resolved.through == 64 && !immediate.lookup(wait, Bookmark{database, 65, 65}, 0),
       "zero retention still selects the timed coverage query");
+
+  // [64] still needs the small log. We cannot establish the age at 65.
+  right.lastModifiedUnixMs = 0;
+  lookup({split}, 109, 119, false);
 }
 
 void replayOnly(kj::WaitScope& wait) {
@@ -392,6 +396,15 @@ void boundaries(kj::WaitScope& wait) {
   auto joined = overlap.lookup(wait, 40);
   check(joined && joined->resolved.through == 4, "overlap does not require an exact pre-checksum");
   check(!overlap.lookup(wait, Bookmark{database, 2, 2}), "no bookmark inside a merged file");
+
+  // Prefer an exact join even when an overlapping merge has the same
+  // term and end. An invalid exact checksum cannot fall back to the merge.
+  const ListedFile exactTail{{File::SMALL_LOG, 4, 4, {1, 2}}, 101, 0};
+  Store tied;
+  for (int i = 0; i < 2; ++i) tied.page({older, tail, exactTail}, 105);
+  tied.metadata.at(fileName(exactTail.file)).preChecksum = 999;
+  check(!tied.lookup(wait, 40) && !tied.lookup(wait, Bookmark{database, 4, 4}),
+      "failed exact join cannot fall back to overlap");
 
   Store missing;
   for (int i = 0; i < 2; ++i) missing.page({second}, 100);
