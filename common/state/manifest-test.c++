@@ -127,6 +127,10 @@ void restart() {
   auto recovered = decodeManifest(bytes, "org", 2);
   check(recovered.hostnames.at(hostname).number == pending.number, "claim number changed");
   check(recovered.hostnames.at(hostname).sequence == pending.sequence, "pending slot lost");
+  const auto& pair = recovered.hostnames.at(hostname);
+  check(pair == pending, "recovered pair differs");
+  check(pair != HostnamePair{pending.number, 1}, "pair equality ignored the slot");
+  check(pair != HostnamePair{"different", pending.sequence}, "pair equality ignored the number");
   const auto seq = ",\"sequence\":\"" + std::to_string(pending.sequence) + '"';
   for (auto replacement: {"", ",\"sequence\":\"0\"", ",\"sequence\":\"18446744073709551616\""}) {
     auto invalid = replace(bytes, seq, replacement);
