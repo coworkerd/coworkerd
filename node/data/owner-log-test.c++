@@ -1696,6 +1696,76 @@ void explore(kj::WaitScope& wait, Database db) {
   KJ_REQUIRE(seen.size() == 1 + 34 + 297 + 1492);
 }
 
+void admissionDuringDrain(kj::WaitScope& wait) {
+  for (bool fail : {false, true}) {
+    Disk disk;
+    auto log = makeLog(disk, record(2));
+    auto ticket = std::get<Ticket>(log.reserve(recordSize));
+    log.stopConfirming();
+    KJ_REQUIRE(!log.drained() && !ticket->covers(log, recordSize));
+    // SQLite committed under the reservation before the fence. Its
+    // callback arrives after the fence but still owes the local record.
+    auto reply = log.append(std::move(ticket), writePage(), 100);
+    KJ_REQUIRE(reply.wait(wait) == no && !log.drained() && disk.local.size() == 1);
+    if (fail) {
+      disk.flushes.front()->reject(KJ_EXCEPTION(FAILED, "disk error during drain"));
+      wait.poll();
+      auto error = kj::runCatchingExceptions([&]() { (void)log.unuploaded(0, 1); });
+      KJ_REQUIRE(error != nullptr && !log.drained());
+    } else {
+      disk.land(0, wait);
+      KJ_REQUIRE(log.unuploaded(0, 1).size() == 1);
+      log.uploaded(file(root, first, 1));
+      KJ_REQUIRE(log.drained());
+    }
+    KJ_REQUIRE(disk.sent.empty());
+  }
+}
+
+void transportOrders(kj::WaitScope& wait) {
+  // Retain whole histories here. Delivery, refusal and reconnect can
+  // leave the same durable prefix but different operations in flight.
+  std::string events = "ADFRU";
+  unsigned schedules = 0;
+  do {
+    for (const auto& db : {root, facet}) {
+      Disk disk;
+      disk.holdSends = true;
+      auto log = makeLog(disk, record(2), db);
+      auto a = append(log, writePage());
+      auto b = append(log, writePage('b'));
+      auto c = append(log, writePage('c'));
+      for (int i = 0; i < 3; ++i) disk.land(i, wait);
+      bool acknowledged = false, uploaded = false;
+      for (auto event : events) {
+        switch (event) {
+          case 'A': ack(log, "p", 2, db); acknowledged = true; break;
+          case 'D':
+            for (auto& send : disk.sends) if (send->isWaiting()) send->fulfill();
+            disk.sends.clear();
+            break;
+          case 'F': resume(log, "p", 0, db); break;
+          case 'R':
+            position(log, "p", 0, db, first, testShard, true, OwnerLog::ResumeReason::RECONNECTED);
+            break;
+          case 'U': log.uploaded(file(db, first, 1)); uploaded = true; break;
+        }
+        wait.poll();
+        KJ_REQUIRE(a.poll(wait) == (acknowledged || uploaded));
+        KJ_REQUIRE(b.poll(wait) == acknowledged && !c.poll(wait));
+        KJ_REQUIRE(log.pending().count == (acknowledged ? 1 : uploaded ? 2 : 3));
+        for (const auto& record : disk.sent.at("p")) {
+          KJ_REQUIRE(same(record, disk.local.at(record.number - 1)));
+        }
+      }
+      ack(log, "p", 3, db);
+      KJ_REQUIRE(a.wait(wait) == yes && b.wait(wait) == yes && c.wait(wait) == yes);
+      ++schedules;
+    }
+  } while (std::next_permutation(events.begin(), events.end()));
+  KJ_REQUIRE(schedules == 240);
+}
+
 void termChanges(kj::WaitScope& wait) {
   std::string order = "AAABBBT";
   int schedules = 0;
@@ -1712,13 +1782,17 @@ void termChanges(kj::WaitScope& wait) {
     }
     for (char event : order) {
       if (event == 'T') {
-        term = nextTerm;
+        // Fence the whole shard before draining either database. A
+        // deciding old acknowledgement can arrive between the uploads.
+        for (auto& log : logs) log->stopConfirming();
         for (int i = 0; i < 2; ++i) {
-          // Fence replies first, then upload the old prefix under its lease.
-          logs[i]->stopConfirming();
           if (count[i]) logs[i]->uploaded(file(db[i], first, count[i]));
+          if (!i && count[1]) ack(*logs[1], "q", count[1], facet, first);
           for (auto& reply : replies[i]) KJ_REQUIRE(reply.wait(wait) == no);
           KJ_REQUIRE(logs[i]->drained());
+        }
+        term = nextTerm;
+        for (int i = 0; i < 2; ++i) {
           replies[i].clear();
           old[i].open = false;
           prior[i] = std::move(logs[i]);
@@ -1840,6 +1914,8 @@ int main() {
   lostReplies(wait);
   uploadDuringSend(wait);
   limitsAndTimeouts(wait);
+  admissionDuringDrain(wait);
+  transportOrders(wait);
   termChanges(wait);
   explore(wait, root);
   explore(wait, facet);
