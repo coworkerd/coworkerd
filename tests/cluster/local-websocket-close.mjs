@@ -120,10 +120,7 @@ export async function localWebSocketClose(cluster) {
           row.invocationId === open.invocationId &&
           ['websocket-native-retained', 'websocket-accepting-open'].includes(row.stage));
         assert.equal(owners.length, 1);
-        const loops = process.env.COWORKERD_CLUSTER_DEFAULT_FORWARDING_LOOPS;
-        if (loops !== undefined) {
-          assert.equal(owners[0].stage, Number(loops) ? 'websocket-accepting-open' : 'websocket-native-retained');
-        }
+        assert.equal(owners[0].stage, 'websocket-accepting-open');
       });
       if (scenario === 'worker-first') socket.send('close');
       else socket.close(1000, scenario);

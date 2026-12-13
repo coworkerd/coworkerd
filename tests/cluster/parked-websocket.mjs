@@ -721,37 +721,35 @@ export async function parkedWebSocketHomePeerProof(cluster, forwarded = false, p
         assert.equal(durable.processes.nativeExecutionMemory.attemptBytes, warmed.homeBytes, details);
         return current;
       });
-      if (process.env.COWORKERD_CLUSTER_DEFAULT_FORWARDING_LOOPS !== '0') {
-        const inbound = (await cluster.state(home)).peerInbound;
-        assert.ok(inbound.nativeGrants > warmed.inbound.nativeGrants, 'the object home granted a loop execution');
-        assert.equal(inbound.legacyFallbacks, warmed.inbound.legacyFallbacks);
-        // Keep the object home running. Only the node which used to relay
-        // the two sockets on CONTROL is paused for this round trip.
-        const gate = (...args) => cluster.compose(['exec', '-T', execution, ...args]);
-        await gate('mkdir', '-p', '/tmp/control-gate');
-        await gate('rm', '-f', '/tmp/control-gate/state', '/tmp/control-gate/release');
-        const pause = fetch(cluster.urls[execution] + '/__coworkerd/test-control-pause', {
-          method: 'POST', headers: { authorization: 'Bearer ' + cluster.management }, signal: cluster.signal,
-        });
-        void pause.catch(() => {});
-        try {
-          await eventually('execution CONTROL is paused after the handoff', async () => {
-            assert.equal(await gate('cat', '/tmp/control-gate/state'), 'paused');
-          }, { timeout: 5000, interval: 25 });
-          await echo('while execution CONTROL is paused').catch(error => {
-            if (cluster.signal.aborted || error.name !== 'AbortError') throw error;
-            throw new Error('the parked peer socket still depends on execution CONTROL', { cause: error });
-          });
+      const inbound = (await cluster.state(home)).peerInbound;
+      assert.ok(inbound.nativeGrants > warmed.inbound.nativeGrants, 'the object home granted a loop execution');
+      assert.equal(inbound.legacyFallbacks, warmed.inbound.legacyFallbacks);
+      // Keep the object home running. Only the node which used to relay
+      // the two sockets on CONTROL is paused for this round trip.
+      const gate = (...args) => cluster.compose(['exec', '-T', execution, ...args]);
+      await gate('mkdir', '-p', '/tmp/control-gate');
+      await gate('rm', '-f', '/tmp/control-gate/state', '/tmp/control-gate/release');
+      const pause = fetch(cluster.urls[execution] + '/__coworkerd/test-control-pause', {
+        method: 'POST', headers: { authorization: 'Bearer ' + cluster.management }, signal: cluster.signal,
+      });
+      void pause.catch(() => {});
+      try {
+        await eventually('execution CONTROL is paused after the handoff', async () => {
           assert.equal(await gate('cat', '/tmp/control-gate/state'), 'paused');
-        } finally {
-          await gate('touch', '/tmp/control-gate/release');
-          const resumed = await pause;
-          assert.equal(resumed.status, 200);
-          assert.equal(await resumed.text(), 'resumed\n');
-        }
-        const exec = await cluster.state(execution);
-        assert.equal(exec.webSockets.handoffDispositions['loop-peer-spliced'], 1);
+        }, { timeout: 5000, interval: 25 });
+        await echo('while execution CONTROL is paused').catch(error => {
+          if (cluster.signal.aborted || error.name !== 'AbortError') throw error;
+          throw new Error('the parked peer socket still depends on execution CONTROL', { cause: error });
+        });
+        assert.equal(await gate('cat', '/tmp/control-gate/state'), 'paused');
+      } finally {
+        await gate('touch', '/tmp/control-gate/release');
+        const resumed = await pause;
+        assert.equal(resumed.status, 200);
+        assert.equal(await resumed.text(), 'resumed\n');
       }
+      const exec = await cluster.state(execution);
+      assert.equal(exec.webSockets.handoffDispositions['loop-peer-spliced'], 1);
       const rotation = await request(cluster.urls[execution], '/__coworkerd/rotate?process=' + ordinary.processId,
         { method: 'POST', token: cluster.management });
       assert.equal(rotation.status, 200);

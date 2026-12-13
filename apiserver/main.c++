@@ -1674,8 +1674,7 @@ int runControlPlane(const std::vector<std::string>& args) {
   }
   ControlService service(settings, storage, state, timer, io.provider->getNetwork(), *headerTable);
   kj::HttpServer server(timer, *headerTable, [&](kj::AsyncIoStream& connection) -> kj::Own<kj::HttpService> {
-    return kj::heap<coworkerd::SqlHttpCancellation>(
-        service, connection, coworkerd::SqlHttpCancellation::Route::CONTROL_PLANE);
+    return kj::heap<coworkerd::SqlHttpCancellation>(service, connection);
   });
   auto address = io.provider->getNetwork().parseAddress(settings.listenAddress.c_str()).wait(io.waitScope);
   auto listener = address->listen();

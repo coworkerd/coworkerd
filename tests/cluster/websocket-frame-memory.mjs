@@ -19,8 +19,7 @@ if (!kernel || extra.length || (mode && !['--default-mailbox', '--maximum-messag
 }
 const defaultMailbox = mode === '--default-mailbox';
 const maximumMessage = mode === '--maximum-message';
-const forwardingLoops = process.env.COWORKERD_CLUSTER_DEFAULT_FORWARDING_LOOPS;
-if (forwardingLoops !== undefined) assert.match(forwardingLoops, /^(0|[1-9]|1[0-6])$/);
+const forwardingLoops = 2;
 const memoryLimitBytes = maximumMessage ? 4 * 1024 * MiB : 512 * MiB;
 const messageBytes = maximumMessage ? 32 * MiB : defaultMailbox ? 3 * MiB : MiB / 2;
 const reservationBytes = defaultMailbox || maximumMessage ? 128 * MiB : 2 * MiB;
@@ -35,9 +34,9 @@ const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(420_000)]
 const cluster = new Cluster(await mkdtemp(join(tmpdir(), 'coworkerd-ws-frame-memory-')), resolve(kernel), signal, {
   singleNode: true, durableFixtureNodes: ['node-1'], controlDurableLifecycle: true,
   nodeComposeResources: { cpus: 2, mem_limit: memoryLimitBytes, memswap_limit: memoryLimitBytes },
-  nodeEnvironment: forwardingLoops === undefined ? undefined : () => ({
-    COWORKERD_FORWARDING_LOOPS_FOR_TEST: forwardingLoops,
-    ...(forwardingLoops !== '0' && { COWORKERD_FORWARDING_HEADER_FOR_TEST: '1' }),
+  nodeEnvironment: () => ({
+    COWORKERD_FORWARDING_LOOPS_FOR_TEST: String(forwardingLoops),
+    COWORKERD_FORWARDING_HEADER_FOR_TEST: '1',
   }),
   configureNode: () => ({
     processPool: { count: 1, inFlightLimit: 32 }, quarantineProcesses: 0,
@@ -131,12 +130,9 @@ try {
     socket.on('close', (code, reason) => closures.push({ socket: i, code, reason: reason.toString() }));
     const [[upgrade]] = await Promise.all([next(socket, 'upgrade'), next(socket, 'open')]);
     const loop = upgrade.headers['x-coworkerd-forwarding-loop'];
-    if (forwardingLoops === '0') assert.equal(loop, undefined);
-    else if (forwardingLoops !== undefined) {
-      assert.match(loop, /^\d+$/);
-      assert.ok(Number(loop) < Number(forwardingLoops));
-    }
-    acceptingLoops.push(loop ?? null);
+    assert.match(loop, /^\d+$/);
+    assert.ok(Number(loop) < forwardingLoops);
+    acceptingLoops.push(loop);
   }
   await writeFile(control('idle-offset-next'), '60000');
   await rename(control('idle-offset-next'), control('idle-offset-ms'));
