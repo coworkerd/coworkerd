@@ -138,6 +138,8 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
   std::map<StreamId, Stream> streams;
   std::set<Fence> closing, finished;
   std::map<Fence, kj::ForkedPromise<void>> finishing;
+  bool stopping = false;
+  std::optional<kj::ForkedPromise<void>> leaving;
   bool pressureActive = false;
   bool pressureAgain = false;
   // A queued reply may be consumed after the log was destroyed.
@@ -208,6 +210,7 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
   }
 
   kj::Promise<PartnerReply> append(Append part, uint64_t now) {
+    if (stopping || io.admissionClosed()) return PartnerReply{PartnerReply::ADMISSION_CLOSED, {}};
     auto p = part.getPosition();
     auto n = p.getCommit();
     auto size = part.getPageSize();
@@ -423,6 +426,7 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
   }
 
   void relievePressure() {
+    if (stopping) return;  // The final drain waits for every admitted write.
     if (pressureActive) {
       pressureAgain = true;
       return;
@@ -495,21 +499,38 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
     co_return answer;
   }
 
-  kj::Promise<void> close(Shard shard, Term term) {
-    KJ_DEFER(finishing.erase(fence(shard, term)));
+  kj::Promise<void> settle(std::optional<Fence> scope) {
     kj::Vector<kj::Promise<PartnerReply>> writes;
     for (auto it = streams.begin(); it != streams.end();) {
       auto& [id, stream] = *it++;
-      if (id.term != term || id.scope() != shard) continue;
+      if (scope && fence(id.scope(), id.term) != *scope) continue;
       stream.parts.clear();
       for (auto& [n, write] : stream.writing) writes.add(write.reply.addBranch());
       release(id, stream);
     }
     co_await kj::joinPromises(writes.releaseAsArray());
+  }
+
+  kj::Promise<void> close(Shard shard, Term term) {
+    KJ_DEFER(finishing.erase(fence(shard, term)));
+    co_await settle(fence(shard, term));
     if (!io.fenced(shard, term)) co_await io.fenceAndFlush(shard, term);
     co_await drain(fence(shard, term), 0, true);
     finished.insert(fence(shard, term));
     closing.erase(fence(shard, term));
+  }
+
+  kj::Promise<void> leavePermanently() {
+    stopping = true;
+    if (leaving) return leaving->addBranch();
+    return run(leaving.emplace(nullptr), [this] { return stopAndDrain(); });
+  }
+
+  kj::Promise<void> stopAndDrain() {
+    KJ_DEFER(leaving.reset());
+    if (!io.admissionClosed()) co_await io.closeAdmissionAndFlush();
+    co_await settle(std::nullopt);
+    co_await drain({}, 0, true);
   }
 };
 
@@ -535,11 +556,16 @@ kj::Promise<void> PartnerLog::uploaded(PartnerPosition pos, uint64_t nowMs) {
 }
 
 kj::Promise<void> PartnerLog::tick(uint64_t nowMs) {
+  if (state->stopping) return state->leavePermanently();
   return state->canceler.wrap(state->drain({}, nowMs, state->io.diskFull()));
 }
 
 kj::Promise<PartnerPage> PartnerLog::finish(Shard shard, Term previous, Term successor,
     std::string cursor, uint32_t limit) {
   return state->canceler.wrap(state->finish(std::move(shard), previous, successor, std::move(cursor), limit));
+}
+
+kj::Promise<void> PartnerLog::leavePermanently() {
+  return state->leavePermanently();
 }
 }  // namespace coworkerd::data

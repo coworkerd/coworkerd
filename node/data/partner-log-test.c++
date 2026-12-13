@@ -125,7 +125,8 @@ struct TestCodec: ltx::Codec {
 };
 
 struct Fake final: PartnerIO, TestCodec {
-  Gate flush, create, evidence, fence, hint;
+  Gate flush, create, evidence, fence, hint, departure;
+  bool closed = false, failDeparture = false, failAdmissionRead = false;
   bool failHint = false, omitReplay = false;
   std::vector<AlarmHint> hints;
   bool failFlush = false, failCreate = false, failEvidence = false, failFence = false;
@@ -178,6 +179,16 @@ struct Fake final: PartnerIO, TestCodec {
   }
   bool fenced(const Shard& s, Term t) const override {
     return std::find(fences.begin(), fences.end(), std::pair{s, t}) != fences.end();
+  }
+
+  kj::Promise<void> closeAdmissionAndFlush() override {
+    co_await departure.pass();
+    KJ_REQUIRE(!failDeparture, "close failed");
+    closed = true;
+  }
+  bool admissionClosed() const override {
+    KJ_REQUIRE(!failAdmissionRead, "unknown admission state");
+    return closed;
   }
 
   PartnerRecovery recovered(PartnerRecovery s) const {
@@ -400,6 +411,103 @@ void closeAndRetry(kj::WaitScope& wait) {
   KJ_REQUIRE(answer.databases.size() == 2 && answer.next.empty());
   KJ_REQUIRE(io.attempts.size() == 2);
   confirmed(Record{1, db, successor}.send(reopened).wait(wait), 1, db, successor);
+}
+
+void permanentDeparture(kj::WaitScope& wait) {
+  Fake io;
+  Record other{1, {{shard.namespaceId, std::string(64, 'c')}, 13}, successor, shard.number + 1};
+  Record later{2, other.database, other.term, other.shardNumber};
+  {
+    PartnerLog log("peer", io, 30000, io.limit, io);
+    confirmed(Record{1, facet, successor}.send(log).wait(wait), 1, facet, successor);
+    confirmed(other.send(log).wait(wait), 1, other.database, successor);
+    refused(later.send(log, 0, 0, 20).wait(wait), PartnerReply::PENDING);
+    io.flush.hold = io.departure.hold = io.create.hold = true;
+    auto first = Record{1}.send(log);
+    KJ_REQUIRE(!first.poll(wait) && io.unsynced.size() == 1);
+    auto leaving = log.leavePermanently();
+    auto retry = log.leavePermanently();
+    auto tick = log.tick(90000);
+    KJ_REQUIRE(!tick.poll(wait) && io.attempts.empty());
+    KJ_REQUIRE(!leaving.poll(wait) && !retry.poll(wait) && io.departure.waiting.size() == 1);
+    refused(other.send(log).wait(wait), PartnerReply::ADMISSION_CLOSED);
+    refused(later.send(log, 0, 20).wait(wait), PartnerReply::ADMISSION_CLOSED);
+    refused(Record{1}.send(log).wait(wait), PartnerReply::ADMISSION_CLOSED);
+    io.departure.release();
+    KJ_REQUIRE(!leaving.poll(wait) && io.admissionClosed() && io.attempts.empty());
+    refused(Record{1, facet, successor}.send(log).wait(wait), PartnerReply::ADMISSION_CLOSED);
+    refused(later.send(log).wait(wait), PartnerReply::ADMISSION_CLOSED);
+    io.flush.release();
+    confirmed(first.wait(wait), 1);
+    KJ_REQUIRE(!retry.poll(wait) && !leaving.poll(wait) && io.attempts.size() == 2);
+    KJ_REQUIRE(io.durable.size() == 3 && io.appends == 3 && io.unsynced.empty());
+    // Crash after all records reached disk, before the first page finished uploading.
+  }
+  io.create.release();
+  {
+    PartnerLog recovered("peer", io, 30000, io.limit, io);
+    refused(later.send(recovered).wait(wait), PartnerReply::ADMISSION_CLOSED);
+    refused(Record{1}.send(recovered).wait(wait), PartnerReply::ADMISSION_CLOSED);
+    io.failCreate = true;
+    fails(recovered.leavePermanently(), wait, "create timed out");
+    KJ_REQUIRE(io.durable.size() == 3 && io.bucket.empty() && io.appends == 3);
+    refused(Record{2}.send(recovered).wait(wait), PartnerReply::ADMISSION_CLOSED);
+    io.failCreate = false;
+    recovered.leavePermanently().wait(wait);
+    KJ_REQUIRE(io.bucket.size() == 3 && io.durable.empty());
+    for (auto& [key, bytes] : io.bucket) {
+      KJ_REQUIRE(key.file.start == 1 && key.file.end == 1);
+      KJ_REQUIRE(key.file.term == (key.database == db ? old : successor));
+    }
+    refused(later.send(recovered).wait(wait), PartnerReply::ADMISSION_CLOSED);
+    KJ_REQUIRE(recovered.finish(shard, old, successor, {}, 1).wait(wait).databases == std::vector<Database>{db});
+  }
+  PartnerLog again("peer", io, 30000, io.limit, io);
+  refused(Record{1, db, Term{2, 1}}.send(again).wait(wait), PartnerReply::ADMISSION_CLOSED);
+  again.leavePermanently().wait(wait);
+  KJ_REQUIRE(io.bucket.size() == 3 && io.appends == 3);
+}
+
+void departureFailures(kj::WaitScope& wait) {
+  Fake io;
+  PartnerLog log("peer", io, 30000, io.limit, io);
+  confirmed(Record{1}.send(log).wait(wait), 1);
+  io.failAdmissionRead = true;
+  fails(Record{2}.send(log), wait, "unknown admission state");
+  KJ_REQUIRE(io.appends == 1);
+  io.failAdmissionRead = false;
+  io.failDeparture = true;
+  fails(log.leavePermanently(), wait, "close failed");
+  KJ_REQUIRE(!io.admissionClosed() && io.attempts.empty());
+  refused(Record{2}.send(log).wait(wait), PartnerReply::ADMISSION_CLOSED);
+  io.failDeparture = false;
+  io.departure.hold = true;
+  { auto lost = log.leavePermanently(); }
+  wait.poll();
+  KJ_REQUIRE(io.attempts.empty() && !io.admissionClosed());
+  io.departure.release();
+  wait.poll();
+  KJ_REQUIRE(io.admissionClosed() && io.bucket.size() == 1 && io.durable.empty());
+  refused(Record{2}.send(log).wait(wait), PartnerReply::ADMISSION_CLOSED);
+}
+
+void restartDuringDeparture(kj::WaitScope& wait) {
+  Fake io;
+  {
+    PartnerLog log("peer", io, 30000, io.limit, io);
+    confirmed(Record{1}.send(log).wait(wait), 1);
+    io.flush.hold = true;
+    auto second = Record{2}.send(log);
+    auto leaving = log.leavePermanently();
+    KJ_REQUIRE(!leaving.poll(wait) && !second.poll(wait) && io.admissionClosed());
+    KJ_REQUIRE(io.unsynced.size() == 1 && io.attempts.empty());
+  }
+  KJ_REQUIRE(io.unsynced.empty() && io.durable.size() == 1);
+  io.flush.release();
+  PartnerLog recovered("peer", io, 30000, io.limit, io);
+  refused(Record{2}.send(recovered).wait(wait), PartnerReply::ADMISSION_CLOSED);
+  recovered.leavePermanently().wait(wait);
+  KJ_REQUIRE(io.bucket.size() == 1 && io.bucket.front().first.file.end == 1);
 }
 
 void failures(kj::WaitScope& wait) {
@@ -1168,6 +1276,9 @@ int main() {
   chunksAndRetries(wait);
   flushAndRecover(wait);
   closeAndRetry(wait);
+  permanentDeparture(wait);
+  departureFailures(wait);
+  restartDuringDeparture(wait);
   failures(wait);
   noticesAndSilence(wait);
   limitsAndPressure(wait);

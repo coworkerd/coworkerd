@@ -11,7 +11,7 @@
 #include <string>
 #include <vector>
 
-// docs/durable-data-format.md §§4.1, 5, 6.3, 6.5, 8, 11. Store raw
+// docs/durable-data-format.md §§4.1, 5, 6.3–6.5, 8, 11. Store raw
 // frames and pack only small logs. No merge or bucket deletion.
 namespace coworkerd::data {
 
@@ -33,7 +33,8 @@ struct PartnerReply {
   // Only FLUSHED carries a cumulative position. LEASE_EXPIRED maps to
   // AppendResult.refused with no cumulative position. It neither leaves
   // an acknowledgement pending nor durably closes the owner's term.
-  enum Status { PENDING, FLUSHED, TERM_OVER, FULL, INVALID, LEASE_EXPIRED, OUT_OF_ORDER };
+  // ADMISSION_CLOSED refuses all terms on permanent departure.
+  enum Status { PENDING, FLUSHED, TERM_OVER, FULL, INVALID, LEASE_EXPIRED, OUT_OF_ORDER, ADMISSION_CLOSED };
   Status status;
   std::optional<PartnerPosition> cumulative;
   std::optional<PartnerPosition> resumeFrom = std::nullopt;  // only OUT_OF_ORDER, not an ACK
@@ -60,12 +61,18 @@ public:
   virtual kj::Promise<void> appendAndFlush(const Commit&, bool prefixInBucket) = 0;
   virtual kj::Promise<void> fenceAndFlush(Shard, Term) = 0;
   virtual bool fenced(const Shard&, Term) const = 0;
+  // Permanent, node-wide and idempotent. Resolve only after the decision
+  // survives a restart. Already admitted writes may still finish. Return
+  // false only for a known open gate. Propagate any read error.
+  virtual kj::Promise<void> closeAdmissionAndFlush() = 0;
+  virtual bool admissionClosed() const = 0;
   // Cold append and notice paths look up one stream by database, shard and
   // full term. Ignore through. Match the durable view returned by recover,
   // including trim-only streams, retained records and both prefixes.
   // Only confirmed absence returns nullopt. A failed read must fail the call.
   virtual std::optional<PartnerRecovery> lookup(const PartnerPosition&) const = 0;
-  // Page the background scan. Replay only the requested stream.
+  // Page the background scan with a cursor stable across trim.
+  // Replay only the requested stream.
   // The position covers durable records and proven bucket coverage. A
   // retained suffix starts above one only with proof of the prior prefix.
   // The flag proves coverage through n-1 for this database and term. It is
@@ -126,6 +133,10 @@ public:
   // Failure does not complete the term. A successor request alone is no
   // evidence of OPEN. Support restart and a new successor.
   kj::Promise<PartnerPage> finish(Shard, Term previous, Term successor, std::string cursor, uint32_t limit);
+  // Permanent departure only. Immediately stop admitting all appends,
+  // persist that decision, settle admitted writes and upload every held
+  // range. Retry after failure or restart. The caller handles retirement.
+  kj::Promise<void> leavePermanently();
 
 private:
   struct State;
