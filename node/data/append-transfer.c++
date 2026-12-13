@@ -52,6 +52,7 @@ kj::Promise<void> AppendSender::send(std::string partner, const Commit& commit, 
   KJ_REQUIRE(std::find(owner.partners.begin(), owner.partners.end(), partner) != owner.partners.end(),
       "unrecorded partner");
   auto peer = co_await hooks.connect(partner);
+  KJ_REQUIRE(peer.generations.compatible(), "incompatible data log peer");
   KJ_REQUIRE(peer.member.nodeId == partner && peer.member.nodeEpoch && hooks.current(owner, peer.member),
       "wrong or expired append session");
   auto call = peer.client.openDataLogRequest();
@@ -140,7 +141,7 @@ struct AppendReceiver::Sink final: rpc::DataLogSink::Server {
   // connection-local slot or a lookup by commit number.
   std::weak_ptr<Connection> session;
   std::shared_ptr<Input> input;
-  bool busy = false;
+  bool started = false, busy = false;
 
   void close() {
     if (auto connection = session.lock(); connection && connection->active.erase(input)) {
@@ -168,6 +169,13 @@ struct AppendReceiver::Sink final: rpc::DataLogSink::Server {
     auto length = part.getFrames().size();
     auto connection = current(position);
     KJ_REQUIRE(connection != nullptr, "expired partner input");
+    // A second start invalidates this sink, even if its prefix matches.
+    // A tail cannot start a new attempt on a replacement connection.
+    if ((started && offset == 0) || (!started && offset != 0)) {
+      context.getResults().initResult().setRefused("invalid append start");
+      co_return;
+    }
+    started = true;
     auto pending = input->append(part, connection->hooks.nowMs());
     connection.reset();  // Do not keep a lost session alive across the flush.
     context.releaseParams();
@@ -208,6 +216,7 @@ AppendReceiver::AppendReceiver(Hooks hooks, Backend backend)
 
 rpc::DataLogSink::Client AppendReceiver::open(rpc::Sender::Reader sender) {
   KJ_REQUIRE(connection != nullptr && connection->hooks.accepts(sender), "unrelated data log session");
+  KJ_REQUIRE(connection->hooks.generations.compatible(), "incompatible data log peer");
   return kj::heap<Sink>(connection);
 }
 

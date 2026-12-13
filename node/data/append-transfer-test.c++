@@ -11,6 +11,7 @@ namespace {
 using namespace coworkerd::data;
 
 constexpr uint32_t pieceBytes = 4u << 20;
+constexpr AppendGenerations compatible{2, 2};
 const Shard shard{std::string(64, 'a'), 3};
 const Database db{{shard.namespaceId, "0000000000000003" + std::string(48, 'b')}, 4};
 const Term term{1, 9};
@@ -60,6 +61,7 @@ enum class Fault { NONE, REFUSE, RESUME, PENDING, COVERED, WRONG_DB, WRONG_OBJEC
 
 struct State {
   Fault fault = Fault::NONE;
+  AppendGenerations generations = compatible;
   bool live = true, hold = false, replied = false;
   unsigned opens = 0, confirms = 0, resumes = 0;
   std::function<void()> beforeDelivery, onReply;
@@ -149,7 +151,7 @@ struct Case {
   AppendSender transport{owner, "cluster", {
     [this](std::string name) -> kj::Promise<AppendSender::Peer> {
       if (state.fault == Fault::WRONG_PEER) name = "other";
-      return AppendSender::Peer{{name, state.fault == Fault::WRONG_EPOCH ? 0u : 28u}, peer};
+      return AppendSender::Peer{{name, state.fault == Fault::WRONG_EPOCH ? 0u : 28u}, peer, state.generations};
     },
     [this](const TermRecord& record, const Member& partner) {
       if (state.replied && state.beforeDelivery) std::exchange(state.beforeDelivery, {})();
@@ -278,18 +280,19 @@ struct Partner {
   bool live = true, accept = true, hold = false;
   unsigned calls = 0, released = 0, notices = 0, checks = 0;
   std::optional<PartnerReply> reply;
+  size_t diskBytes = 0;
   std::vector<std::string> records;
   std::vector<uintptr_t> inputs;
   kj::PromiseFulfillerPair<void> gate = kj::newPromiseAndFulfiller<void>();
 
-  AppendReceiver receiver() {
+  AppendReceiver receiver(AppendGenerations generations = compatible) {
     return AppendReceiver::bind<Attempt>(*this, {
       [this](rpc::Sender::Reader sender) { return accept && sender.getNodeId() == "owner"; },
       [this](const PartnerPosition& p) {
         ++checks;
         return live && p.database == db && p.shard == shard.number && p.term == term && p.through == 2;
       },
-      [] { return 27; }
+      [] { return 27; }, generations
     });
   }
 
@@ -312,7 +315,12 @@ struct Partner {
     PartnerReply answer{PartnerReply::FLUSHED, PartnerPosition{db, shard.number, term, 2}};
     if (reply) return *reply;
     if (!hold) return answer;
-    return gate.promise.then([answer] { return answer; });
+    // The disk owns the complete record independently of the input.
+    diskBytes += attempt->bytes.size();
+    return gate.promise.then([this, answer, size = attempt->bytes.size()] {
+      diskBytes -= size;
+      return answer;
+    });
   }
 
   kj::Promise<void> uploaded(PartnerPosition p, uint64_t now) {
@@ -352,6 +360,81 @@ kj::Promise<rpc::AppendResult::Which> piece(rpc::DataLogSink::Client& sink, std:
   return call.send().then([](auto reply) { return reply.getResult().which(); });
 }
 
+void generations(kj::WaitScope& wait) {
+  auto commit = record(true);
+  for (AppendGenerations pair: {AppendGenerations{}, {1, 1}, {2, 0}, {2, 1}, {1, 2}, {2, 3}}) {
+    Case test;
+    test.state.generations = pair;
+    reject(test.transport.send("peer", commit, false), wait);
+    expect(!test.state.opens, "opened a sink on an incompatible peer");
+
+    Partner log;
+    auto receiver = log.receiver(pair);
+    reject(kj::evalLater([&] { open(receiver); }), wait);
+    expect(!log.calls && !log.checks, "older sender reached append admission");
+  }
+}
+
+void secondStart(kj::WaitScope& wait) {
+  using R = rpc::AppendResult;
+  Partner log;
+  auto receiver = log.receiver();
+  auto sink = open(receiver);
+  expect(piece(sink, "312", 0).wait(wait) == R::PENDING, "missing first piece");
+  expect(piece(sink, "321", 0).wait(wait) == R::REFUSED, "restarted a used sink with an equal prefix");
+  expect(log.calls == 1 && log.released == 1, "second start reached the log or left a live attempt");
+  reject(piece(sink, "312", 1).ignoreResult(), wait);
+  auto fresh = open(receiver);
+  expect(piece(fresh, "312", 1).wait(wait) == R::REFUSED && log.calls == 1, "tail started a new sink");
+}
+
+void lossScopes(kj::WaitScope& wait) {
+  using R = rpc::AppendResult;
+  for (bool closeOne: {false, true}) {
+    Partner log;
+    auto receiver = log.receiver();
+    auto first = open(receiver), retry = open(receiver);
+    expect(piece(first, "312", 0).wait(wait) == R::PENDING &&
+        piece(retry, "321", 0).wait(wait) == R::PENDING &&
+        piece(first, "312", 1).wait(wait) == R::PENDING, "missing overlapping inputs");
+    if (closeOne) {
+      // Close the input but retain its capability to deliver a late tail.
+      expect(piece(first, "321", 0).wait(wait) == R::REFUSED && log.released == 1,
+          "closing one input affected its sibling");
+    }
+    expect(piece(retry, "321", 1).wait(wait) == R::PENDING, "lost the concurrent retry");
+    receiver.disconnect();
+    expect(log.released == 2, "connection loss retained unfinished inputs");
+    reject(piece(first, "312", 2).ignoreResult(), wait);
+    reject(piece(retry, "321", 2).ignoreResult(), wait);
+    expect(log.calls == 4 && log.records.empty(), "late tail reached the log");
+  }
+}
+
+void dropSink(kj::WaitScope& wait) {
+  using R = rpc::AppendResult;
+  Partner log;
+  auto receiver = log.receiver();
+  auto sibling = open(receiver);
+  {
+    auto dropped = open(receiver);
+    expect(piece(dropped, "312", 0).wait(wait) == R::PENDING &&
+        piece(sibling, "321", 0).wait(wait) == R::PENDING, "missing equal prefixes");
+  }
+  kj::evalLater([] {}).wait(wait);
+  expect(log.released == 1 && piece(sibling, "321", 1).wait(wait) == R::PENDING,
+      "dropping one sink did not release just its own input");
+  auto independent = log.receiver();
+  auto other = open(independent);
+  expect(piece(other, "312", 0).wait(wait) == R::PENDING, "missing independent input");
+  receiver.disconnect();
+  expect(log.released == 2, "disconnect crossed session boundaries");
+  reject(piece(sibling, "321", 2).ignoreResult(), wait);
+  expect(piece(other, "312", 1).wait(wait) == R::PENDING &&
+      piece(other, "312", 2).wait(wait) == R::CONFIRMED && log.records == std::vector<std::string>{"312"},
+      "disconnect affected another connection");
+}
+
 void interleave(kj::WaitScope& wait) {
   using R = rpc::AppendResult;
   for (bool common: {false, true}) {
@@ -383,16 +466,10 @@ void interleave(kj::WaitScope& wait) {
   }
 }
 
-void cleanup(kj::WaitScope& wait) {
+void coverage(kj::WaitScope& wait) {
   using R = rpc::AppendResult;
   Partner log;
   auto receiver = log.receiver();
-  {
-    auto abandoned = open(receiver);
-    expect(piece(abandoned, "12", 0).wait(wait) == R::PENDING, "missing partial");
-  }
-  kj::evalLater([] {}).wait(wait);
-  expect(log.released == 1, "dropping sink retained the assembly");
   auto a = open(receiver), b = open(receiver);
   piece(a, "12", 0).wait(wait);
   piece(b, "21", 0).wait(wait);
@@ -403,7 +480,7 @@ void cleanup(kj::WaitScope& wait) {
       piece(b, "21", 1).wait(wait) == R::REFUSED && log.records.empty(), "late tail after coverage");
   auto stale = open(receiver);
   reject(piece(stale, "12", 0, 5).ignoreResult(), wait);
-  expect(log.calls == 5, "forwarded an unrelated position");
+  expect(log.calls == 4, "forwarded an unrelated position");
 }
 
 void partnerReplies(kj::WaitScope& wait) {
@@ -452,6 +529,7 @@ void delayed(kj::WaitScope& wait) {
     old = nullptr;
     if (disconnect) receiver.disconnect();
     expect(log.released == unsigned(disconnect), "wrong lifetime of outstanding sink");
+    expect(log.diskBytes == 1, "lost a pending disk charge when its sink disappeared");
     log.hold = false;
     auto replacement = log.receiver();
     auto fresh = open(replacement);
@@ -460,6 +538,7 @@ void delayed(kj::WaitScope& wait) {
     log.live = disconnect;
     log.gate.fulfiller->fulfill();
     expect(pending.wait(wait) == R::REFUSED && log.released == 1, "delivered an expired flush");
+    expect(!log.diskBytes, "settled disk write still charged");
     log.live = true;
     expect(piece(fresh, "21", 1).wait(wait) == R::CONFIRMED && log.records.back() == "21",
         "old callback affected a new send");
@@ -471,12 +550,16 @@ void delayed(kj::WaitScope& wait) {
 int main() {
   kj::EventLoop loop;
   kj::WaitScope wait(loop);
+  generations(wait);
+  secondStart(wait);
+  lossScopes(wait);
+  dropSink(wait);
   overlap(wait);
   cancelFromReply(wait);
   replies(wait);
   cancelQueuedReply(wait);
   interleave(wait);
-  cleanup(wait);
+  coverage(wait);
   partnerReplies(wait);
   delayed(wait);
 }

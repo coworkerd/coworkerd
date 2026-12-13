@@ -1,12 +1,25 @@
 #pragma once
 
 #include "partner-log.h"
+#include "inter-node-generation.h"
 
 #include <functional>
 #include <memory>
 #include <utility>
 
 namespace coworkerd::data {
+
+// docs/cluster-state.md §3 and docs/durable-data-format.md §9.4.
+// Both values come from the authenticated membership view for this
+// connection, never from the append's shard generation or payload.
+struct AppendGenerations {
+  uint32_t local = INTER_NODE_GENERATION, peer = 0;
+
+  bool compatible() const {
+    // Generation 1 introduced dedicated sessions without per-send sinks.
+    return local > 1 && peer == local;
+  }
+};
 
 // docs/durable-data-format.md §§4.1, 4.3, 8. One sender per open term.
 // The connection can be shared. Each OwnerIO::send gets a fresh sink,
@@ -16,10 +29,11 @@ public:
   struct Peer {
     Member member;
     rpc::DataPeer::Client client;
+    AppendGenerations generations;
   };
   struct Hooks {
     std::function<kj::Promise<Peer>(std::string)> connect;
-    // Original owner lease, term and authenticated peer epoch.
+    // Original owner lease, term and unchanged authenticated session.
     std::function<bool(const TermRecord&, const Member&)> current;
     // Called from an independent task. OwnerLog::resume can cancel
     // the send which returned this reply.
@@ -61,6 +75,7 @@ public:
     std::function<bool(rpc::Sender::Reader)> accepts;
     std::function<bool(const PartnerPosition&)> current;
     std::function<uint64_t()> nowMs;
+    AppendGenerations generations;
   };
 
   // The partner log outlives its receivers. Only standalone tests supply
