@@ -2,15 +2,15 @@
 
 #include "keys.h"
 #include "read-rules.h"
+#include "ltx.h"
+#include "object-store.h"
 
 #include <kj/async.h>
 
 #include <cstdint>
+#include <functional>
 #include <optional>
-
-namespace coworkerd {
-class ObjectStore;
-}
+#include <span>
 
 // docs/durable-data-format.md §§3, 6.3, 6.5, 7. Open only for a request,
 // an alarm or repair of a partner's hints. Check cluster identity first.
@@ -32,7 +32,7 @@ public:
   virtual std::optional<LocalPosition> recorded() = 0;
   virtual bool truncateAndVerify(LocalPosition) = 0;
   virtual void reset() = 0;
-  virtual kj::Promise<Verification> apply(FileKey) = 0;
+  virtual kj::Promise<Verification> apply(FileKey, const ltx::Codec&) = 0;
   virtual void save(LocalPosition) = 0;
   virtual void serve() = 0;
 };
@@ -40,6 +40,10 @@ public:
 // Verify the chain before serving. Create a cut at the next commit unless
 // released or changed by the same process. A restart still requires a cut.
 // A corrupt chain or rejected cut must leave the database unavailable.
-kj::Promise<LocalPosition> openDatabase(ObjectStore&, LocalDatabase&, Database, Term, Handoff);
+// List all pages once. Deliver the same listing and verified plan to the
+// uploader before serving. The callback copies what it needs to retain.
+using FirstOpen = std::function<void(std::span<const ListedObject>, const ReadPlan&)>;
+kj::Promise<LocalPosition> openDatabase(ObjectStore&, LocalDatabase&, Database, Term, Handoff,
+    const ReadRules&, const ltx::Codec&, FirstOpen);
 
 }  // namespace coworkerd::data

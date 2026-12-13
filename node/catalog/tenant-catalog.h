@@ -9,7 +9,9 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
+#include <string_view>
 #include <variant>
 #include <vector>
 
@@ -24,7 +26,7 @@ struct LoadedTenant {
   std::vector<state::CodeObject> content;
 };
 using Tenant = std::shared_ptr<const LoadedTenant>;
-enum class LookupError { NOT_FOUND, MISS_LIMIT, STORAGE_UNAVAILABLE };
+enum class LookupError { NOT_FOUND, MISS_LIMIT, CACHE_FULL, STORAGE_UNAVAILABLE };
 using Lookup = std::variant<Tenant, LookupError>;
 struct CatalogLimits {
   uint64_t maxTenants, maxNegativeEntries, negativeTtlMs;
@@ -38,16 +40,30 @@ class CatalogSource {
 public:
   virtual ~CatalogSource() = default;
   virtual uint64_t monotonicMs() const = 0;
+  // Both reads probe upward by exact key from a hint. No request-time
+  // listing. read also checks registration and deletion. Only a proved miss
+  // returns nullopt. An uncertain read (including missing pruned history)
+  // fails the promise. Recheck the latest claim's exact pair in the manifest.
   virtual kj::Promise<std::optional<state::Claim>> latest(std::string hostname) = 0;
   virtual kj::Promise<std::optional<state::Manifest>> read(std::string tenantId) = 0;
+  // Only this tenant's definition, package, module and asset closure.
+  // Verify hash and completeness before publication. Dependencies::resolve
+  // pairs outbound versions separately for each request.
   virtual kj::Promise<std::vector<state::CodeObject>> content(const state::Manifest&) = 0;
+  // A claimed host has exactly one candidate, even on a route miss.
+  // Otherwise compare the path tenant and default under the injected rule.
+  // Return an empty pointer on no match. Arrival order confers no priority.
+  virtual Tenant selectRoute(std::string_view hostname, std::string_view path,
+      std::span<const Tenant> candidates) const = 0;
 };
 
 class TenantCatalog {
 public:
-  TenantCatalog(CatalogSource&, CatalogLimits, std::string defaultHost);
+  TenantCatalog(CatalogSource&, CatalogLimits, std::string defaultHost, const state::ContentGraph&);
   ~TenantCatalog();
   kj::Promise<void> start(state::Cursor heads);
+  // Share concurrent loads. Never publish a stale result over a newer
+  // revision or a deletion. Request references survive refresh and eviction.
   kj::Promise<Lookup> byId(std::string tenantId);
   kj::Promise<Lookup> route(std::string hostname, std::string path);
   // Record cursor before first load. Apply intervening changes, invalidate
@@ -56,6 +72,8 @@ public:
   kj::Promise<void> refresh(state::Changes);
   kj::Promise<void> recheckDue();
   state::Cursor applied() const;
+  // Pin per owned shard until the last release. If all slots are pinned,
+  // report CACHE_FULL rather than evicting a pinned tenant.
   void pin(const Tenant&);
   void unpin(std::string tenantId);
   void evict();

@@ -71,6 +71,7 @@ struct PartnerAnswer {
   Shard shard;
   Term term;
   std::vector<Database> uploaded;
+  std::string next;  // opaque continuation, empty on the last page
 };
 struct Takeover {
   enum Status { OPEN, WAITING, SUPERSEDED, INELIGIBLE, NAMESPACE_GONE };
@@ -100,7 +101,8 @@ class TermPartners {
 public:
   virtual ~TermPartners() = default;
   // Simulate partial, repeated and delayed replies, including local recovery
-  // when the successor is itself on the recorded list.
+  // when the successor is itself on the recorded list. Count a partner
+  // once, only after receiving all its pages.
   virtual kj::Promise<std::vector<PartnerAnswer>> finish(TermRecord old, TermRecord successor) = 0;
 };
 class OwnerDrain {

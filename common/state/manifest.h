@@ -73,4 +73,15 @@ CodeObject package(std::string tenantId, const PackageContents&);
 CodeObject module(std::string tenantId, std::string bytes);
 bool verifyContent(const CodeObject&);
 
+// The caller walks these direct references from definitions through packages
+// to modules and static assets. Reject invalid identities, foreign keys and
+// hash mismatches. A leaf still requires verification and returns no children.
+// Tests substitute a small graph and corrupt individual objects.
+class ContentGraph {
+public:
+  virtual ~ContentGraph() = default;
+  virtual std::vector<CodeKey> references(const Manifest&) const = 0;
+  virtual std::vector<CodeKey> references(const CodeObject&) const = 0;
+};
+
 }  // namespace coworkerd::state

@@ -31,6 +31,14 @@
 // This translation unit must link without implementations of the contracts.
 static_assert(std::is_abstract_v<coworkerd::data::TermStore>);
 static_assert(std::is_abstract_v<coworkerd::data::TermPartners>);
+static_assert(std::is_abstract_v<coworkerd::data::ltx::Codec>);
+static_assert(std::is_abstract_v<coworkerd::data::ltx::Checksums>);
+static_assert(std::is_abstract_v<coworkerd::data::ReadRules>);
+static_assert(std::is_abstract_v<coworkerd::data::UploadStore>);
+static_assert(std::is_base_of_v<coworkerd::data::PendingAdmission, coworkerd::data::OwnerLog>);
+static_assert(!std::is_copy_constructible_v<coworkerd::data::ReservedCommit>);
+static_assert(std::is_move_constructible_v<coworkerd::data::ReservedCommit>);
+static_assert(std::is_abstract_v<coworkerd::state::ContentGraph>);
 static_assert(std::is_abstract_v<coworkerd::state::ClaimStore>);
 static_assert(std::is_abstract_v<coworkerd::control::TenantStorage>);
 static_assert(std::is_abstract_v<coworkerd::catalog::CatalogSource>);

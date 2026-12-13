@@ -54,11 +54,32 @@ uint64_t pageChecksum(uint32_t number, std::string_view page);
 uint64_t databaseChecksum(uint32_t pageSize, std::span<const uint64_t> byPage);
 uint64_t replacePage(uint64_t database, uint64_t oldChecksum, uint64_t newChecksum);
 
+// Injectable counterparts for users of the format. The codec supplies the
+// pinned version and flags. A caller supplies the page size, final page
+// count, inclusive commit range, first pre-checksum and last wall time.
+struct Format {
+  uint32_t version, flags;
+};
+class Codec {
+public:
+  virtual ~Codec() = default;
+  virtual Format outputFormat() const = 0;
+  virtual Metadata read(uint64_t size, const ReadRange&, const Page&) const = 0;
+  virtual Trailer write(const Header&, uint64_t postChecksum, const Pages&, const Chunk&) const = 0;
+};
+class Checksums {
+public:
+  virtual ~Checksums() = default;
+  virtual uint64_t pageChecksum(uint32_t number, std::string_view page) const = 0;
+  virtual uint64_t databaseChecksum(uint32_t pageSize, std::span<const uint64_t> byPage) const = 0;
+  virtual uint64_t replacePage(uint64_t database, uint64_t oldChecksum, uint64_t newChecksum) const = 0;
+};
+
 // The sidecar is a cache. Check its size and aggregate against the chain,
 // rebuilding missing or stale entries from pages (including after truncation).
 struct Sidecar {
   uint32_t pageSize;
-  std::vector<uint64_t> checksums;
+  std::vector<uint64_t> checksums;  // page n at n-1, lock page excluded from the aggregate
 };
 bool matches(const Sidecar&, uint32_t pageCount, uint64_t checksum);
 Sidecar buildSidecar(uint32_t pageSize, uint32_t pageCount, const Pages&);

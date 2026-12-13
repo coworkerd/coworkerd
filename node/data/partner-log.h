@@ -1,8 +1,6 @@
 #pragma once
 
-#include "keys.h"
-#include "terms.h"
-#include "peer-messages.capnp.h"
+#include "owner-log.h"
 
 #include <kj/async.h>
 
@@ -13,14 +11,19 @@
 #include <string>
 #include <vector>
 
-// docs/durable-data-format.md §§4.1, 5, 6.3, 6.5, 8. A partner stores raw
-// frames, packs only small logs, and never merges or deletes bucket objects.
+// docs/durable-data-format.md §§4.1, 5, 6.3, 6.5, 8, 11. Store raw
+// frames and pack only small logs. No merge or bucket deletion.
 namespace coworkerd::data {
 
 struct PartnerPosition {
   Database database;
+  uint32_t shard;
   Term term;
   uint64_t through;
+};
+struct PartnerRecovery {
+  PartnerPosition durable;
+  uint64_t uploadedThrough, notifiedThrough;
 };
 struct PartnerReply {
   enum Status { PENDING, FLUSHED, TERM_OVER, FULL, INVALID };
@@ -28,38 +31,48 @@ struct PartnerReply {
   std::optional<PartnerPosition> cumulative;
 };
 
-// A fake disk can suspend a shared flush, fill up, or reopen with the same
-// fences. The store fake records create-only writes and can report an
-// existing key. Already present is success. Failures keep local records.
 class PartnerIO {
 public:
   virtual ~PartnerIO() = default;
-  virtual kj::Promise<void> appendAndFlush(rpc::Append::Reader whole) = 0;
+  // Observe changes on append and tick. A fake can suspend a group flush
+  // or drop all unsynced bytes. Never acknowledge a failed flush.
+  virtual bool diskFull() const = 0;
+  virtual kj::Promise<void> appendAndFlush(const Commit&) = 0;
   virtual kj::Promise<void> fenceAndFlush(Shard, Term) = 0;
   virtual bool fenced(const Shard&, Term) const = 0;
-  virtual std::vector<PartnerPosition> recover() const = 0;
-  virtual void replay(const Database&, Term, const std::function<void(rpc::Append::Reader)>&) = 0;
+  // Recover all streams including ones with gaps or only a durable trim.
+  // Replay every retained record, including records beyond the contiguous
+  // prefix. A first append above one requires evidence of the earlier prefix.
+  virtual std::vector<PartnerRecovery> recover() const = 0;
+  virtual void replay(const PartnerPosition&, const std::function<void(const Commit&)>&) = 0;
+  // One conditional request. Resolve only on success or proven existence.
+  // A conflict alone is insufficient. A failed upload leaves records intact.
   virtual kj::Promise<void> createSmallLog(FileKey, std::string ltx) = 0;
-  // Remember affected databases across a restart so a repeated finish
-  // can repair alarms even after trimming the local frames.
-  virtual kj::Promise<void> rememberUpload(Shard, Term, Database) = 0;
-  virtual std::vector<Database> uploadedFor(const Shard&, Term) const = 0;
-  virtual void trim(const PartnerPosition&) = 0;
+  // Persist coverage before reclaiming frames. Only an owner notice proves
+  // alarm hints durable. Keep the affected database in finish replies after
+  // self-upload until that notice covers it or a later term is open.
+  virtual kj::Promise<void> trim(PartnerPosition, bool ownerNotice) = 0;
+  virtual kj::Promise<PartnerAnswer> uploadedFor(Shard, Term, std::string cursor, uint32_t limit) = 0;
 };
 
 class PartnerLog {
 public:
-  PartnerLog(std::string nodeId, PartnerIO&, uint64_t uploadIntervalMs);
+  // Split small logs only at commit boundaries, applying singleRequestBytes
+  // to the complete LTX output. Both partners and owners use the same codec.
+  PartnerLog(std::string nodeId, PartnerIO&, uint64_t uploadIntervalMs, uint64_t singleRequestBytes,
+      const ltx::Codec&);
   ~PartnerLog();
   // Copy borrowed chunks before returning. Confirm a contiguous prefix only
   // after flush. A full disk refuses new records and starts upload at once.
   kj::Promise<PartnerReply> append(rpc::Append::Reader part, uint64_t nowMs);
-  void uploaded(const PartnerPosition&, uint64_t nowMs);
+  // Includes a verified initial bucket prefix for a stream starting mid-history.
+  kj::Promise<void> uploaded(PartnerPosition, uint64_t nowMs);
   // Three intervals without notice (90 s by default) trigger an upload.
+  // Another append cannot postpone it. Retry failures without losing data.
   kj::Promise<void> tick(uint64_t nowMs);
-  // Persist the fence before answering. Drain uploads and report the affected
-  // databases, including on retry after restart, for the successor's alarms.
-  kj::Promise<PartnerAnswer> finish(Shard, Term previous, Term successor);
+  // Stop admission, account for in-flight appends, persist the fence and
+  // finish uploads before the first page. Support restart and a new successor.
+  kj::Promise<PartnerAnswer> finish(Shard, Term previous, Term successor, std::string cursor, uint32_t limit);
 
 private:
   struct State;

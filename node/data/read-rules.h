@@ -51,4 +51,15 @@ struct Covered {
 };
 std::vector<Covered> coveredFiles(std::span<const std::string_view> relativeNames, Term owner);
 
+// Supply a directory model to opening and compaction tests independently of
+// the file codec. No I/O or LTX implementation is required by this interface.
+class ReadRules {
+public:
+  virtual ~ReadRules() = default;
+  virtual std::variant<ReadPlan, ReadFailure> resolve(std::span<const std::string_view>) const = 0;
+  virtual std::optional<ReadFailure> verify(const ReadPlan&,
+      const std::function<Verification(const File&)>&) const = 0;
+  virtual std::vector<Covered> coveredFiles(std::span<const std::string_view>, Term) const = 0;
+};
+
 }  // namespace coworkerd::data
