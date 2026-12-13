@@ -7,6 +7,10 @@
 
 #include <utility>
 
+namespace coworkerd {
+class ListingProgress;
+}
+
 namespace coworkerd::state::integration {
 
 // Only for disposable integration buckets. Discard them before replacing
@@ -23,7 +27,7 @@ kj::Promise<std::optional<BucketError>> check(MarkerStore&, Access, MemberFeatur
 // For the setup tool, with ObjectStore or an in-memory store. It can write
 // exactly one kind of object and has no node data directory. Nodes supply
 // their own MarkerStore with a durable local binding to check().
-template <typename Objects>
+template <typename Objects, typename Progress = ListingProgress>
 class SetupStore final: public MarkerStore {
 public:
   explicit SetupStore(Objects& objects): objects(objects) {}
@@ -49,9 +53,11 @@ public:
   }
   kj::Promise<std::vector<Feature>> features() override {
     std::vector<Feature> result;
+    Progress progress;
     std::string token;
     do {
       auto page = co_await objects.listPage(featuresPrefix(), 1000, std::move(token));
+      progress.advance(page.nextToken);
       for (const auto& entry: page.objects) {
         auto parsed = parseKey(entry.key);
         KJ_REQUIRE(parsed.has_value() && std::holds_alternative<FeatureKey>(*parsed), "invalid feature key");

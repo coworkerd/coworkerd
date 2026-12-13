@@ -2,12 +2,12 @@
 
 #include <algorithm>
 #include <map>
+#include <set>
 #include <stdexcept>
 
 namespace {
 using namespace coworkerd;
 using namespace coworkerd::state;
-using integration::SetupStore;
 
 void expect(bool ok, const char* reason) {
   if (!ok) throw std::runtime_error(reason);
@@ -69,6 +69,15 @@ struct Client {
     return page;
   }
 };
+
+// The isolated test can link before the object store supplies ListingProgress.
+struct TestProgress {
+  std::set<std::string> seen;
+  void advance(std::string_view next) {
+    if (!next.empty()) requireStorage(seen.emplace(next).second, "repeated continuation token");
+  }
+};
+using SetupStore = integration::SetupStore<Client, TestProgress>;
 
 template <typename T>
 void fails(kj::Promise<T> request, kj::WaitScope& wait) {
@@ -188,6 +197,56 @@ void lateChanges(kj::WaitScope& wait) {
   expect(client.writes.size() == 1, "feature checks wrote to the bucket");
 }
 
+void featureCursors(kj::WaitScope& wait) {
+  struct PagedClient: Client {
+    std::vector<std::string> requests;
+    unsigned reads = 0;
+    bool cycle = true, includeEntry = false;
+
+    kj::Promise<ObjectListingPage> listPage(std::string prefix, uint32_t, std::string token) {
+      requests.push_back(token);
+      ObjectListingPage page;
+      if (requests.size() == 1) page.nextToken = "A";
+      if (requests.size() == 2) page.nextToken = "B";
+      if (requests.size() == 3) {
+        if (cycle) page.nextToken = "A";
+        if (includeEntry) page.objects.push_back({prefix + "required"});
+      }
+      return page;
+    }
+    kj::Promise<ObjectResponse> get(std::string name) {
+      if (name.starts_with("cluster/features/")) ++reads;
+      return Client::get(std::move(name));
+    }
+  };
+
+  Objects objects{{"cluster/bucket", encodeBucket({integration::FORMAT, first})},
+      {"cluster/features/required", encodeFeature(feature("required", Feature::MUST_UNDERSTAND))}};
+  PagedClient client{{objects}};
+  integration::SetupStore<PagedClient, TestProgress> store(client);
+  const std::vector<std::string> expected{"", "A", "B"};
+  for (bool populated: {false, true}) {
+    client.includeEntry = populated;
+    client.requests.clear();
+    try {
+      integration::check(store, Access::READ, node).wait(wait);
+      throw std::runtime_error("a cyclic feature listing returned a result");
+    } catch (const kj::Exception& e) {
+      expect(isStorageFailure(e), "lost storage failure on a repeated cursor");
+    }
+    expect(client.requests == expected && client.reads == 0, "processed or followed a repeated cursor");
+    expect(!store.localClusterId(), "unfinished scan pinned an identity");
+  }
+
+  client.cycle = false;
+  client.includeEntry = true;
+  client.requests.clear();
+  expect(integration::check(store, Access::READ, node).wait(wait) == BucketError::UNKNOWN_FEATURE,
+      "retry missed the required feature on the last page");
+  expect(client.requests == expected && client.reads == 1, "retry did not start a new scan");
+  expect(!store.localClusterId() && client.writes.empty(), "failed checks changed state");
+}
+
 // A/B observe the prefix, a/b let their conditional create reach the
 // store. L discards the winner's unanswered call and verifies by reading.
 // R is a new process, starting on either side of the lost reply.
@@ -200,7 +259,7 @@ void races(kj::WaitScope& wait) {
     if (std::min(at('a'), at('b')) > std::min(at('L'), at('R'))) continue;
     Objects objects;
     Client clients[] = {{objects}, {objects}};
-    SetupStore<Client> stores[] = {SetupStore(clients[0]), SetupStore(clients[1])};
+    SetupStore stores[] = {SetupStore(clients[0]), SetupStore(clients[1])};
     const MemberFeatures members[] = {tool, rival};
     std::optional<kj::Promise<std::optional<BucketError>>> calls[2];
     for (char event: order) {
@@ -246,5 +305,6 @@ int main() {
   fresh(wait);
   refuse(wait);
   lateChanges(wait);
+  featureCursors(wait);
   races(wait);
 }
