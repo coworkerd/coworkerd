@@ -235,19 +235,30 @@ void lockSnapshots() {
 void chains(const fs::path& samples) {
   auto first = decode(load(samples / "snapshot.ltx"));
   auto second = decode(load(samples / "log.ltx"));
-  std::array files{first, second};
-  check(!checkContiguous(files) && !checkContiguous({}));
-  check(checkContiguous(std::array{second, first}) == Error::RANGE);
-  files[1].header.first = 3;
-  check(checkContiguous(files) == Error::RANGE);
-  files[1].header.first = 1;
-  check(checkContiguous(files) == Error::RANGE);
-  files[1] = second;
-  files[1].header.preChecksum ^= 1;
-  check(checkContiguous(files) == Error::DATABASE_CHECKSUM);
-  files[0].header.last = UINT64_MAX;
-  files[1].header.first = 0;
-  check(checkContiguous(files) == Error::RANGE);
+  Header h{3, 0, 512, 2, 4, 5, second.trailer.postChecksum, 1700000002123};
+  auto third = decode(encode(h, first.trailer.postChecksum, snapshot.pages));
+  std::array chain{first, second, third};
+  std::array order{0, 1, 2};
+  do {
+    std::array files{chain[order[0]], chain[order[1]], chain[order[2]]};
+    if (std::is_sorted(order.begin(), order.end())) check(!checkContiguous(files));
+    else check(checkContiguous(files) == Error::RANGE);
+  } while (std::next_permutation(order.begin(), order.end()));
+  for (size_t i : {1, 2}) {
+    auto files = chain;
+    ++files[i].header.first;
+    check(checkContiguous(files) == Error::RANGE);
+    files = chain;
+    --files[i].header.first;
+    check(checkContiguous(files) == Error::RANGE);
+    files = chain;
+    files[i].header.preChecksum ^= 1;
+    check(checkContiguous(files) == Error::DATABASE_CHECKSUM);
+  }
+  check(!checkContiguous({}));
+  first.header.last = UINT64_MAX;
+  second.header.first = 0;
+  check(checkContiguous(std::array{first, second}) == Error::RANGE);
   first.header.last = 0;
   check(checkContiguous(std::array{first}) == Error::RANGE);
 }
@@ -330,6 +341,16 @@ void corruptions(const fs::path& samples) {
   reseal(bad, snapshot.pages);
   refuses(Error::DATABASE_CHECKSUM, [&] { decode(bad); });
 
+  // An incremental log has no snapshot-sequence check to mask a repeated page.
+  auto pair = encode(logFile.header, snapshot.trailer.postChecksum, snapshot.pages);
+  auto second = decode(pair).index.back();
+  bad = pair;
+  bad[103] = 2;
+  refuses(Error::ORDER, [&] { decode(bad); });
+  bad = pair;
+  bad[second.offset + 3] = 3;
+  refuses(Error::PAGE, [&] { decode(bad); });
+
   auto log = load(samples / "log.ltx");
   bad = log;
   bad[40] &= 127;
@@ -389,6 +410,8 @@ void writerRules() {
   reject(Error::ORDER, h, post, {snapshot.pages.front()});
   reject(Error::ORDER, h, post, {snapshot.pages.back()});
   reject(Error::ORDER, logFile.header, post, {snapshot.pages.back(), snapshot.pages.front()});
+  reject(Error::ORDER, logFile.header, post, {snapshot.pages.back(), snapshot.pages.back()});
+  reject(Error::PAGE, logFile.header, post, {{3, std::string(512, 0)}});
   reject(Error::PAGE, h, post, {{1, "short"}});
   reject(Error::PAGE, h, post, {{0, std::string(512, 0)}});
   reject(Error::PAGE, boundary.header, post, {{16385, std::string(65536, 0)}});
@@ -403,6 +426,40 @@ void writerRules() {
   h.pageCount = 0;
   reject(Error::DATABASE_CHECKSUM, h, post, {});
   check(decode(encode(h, FLAG, {})).index.empty());
+}
+
+// Decode the stored tuples independently of the codec. Metadata::index
+// contains the observed block positions, which alone cannot test the bytes.
+void storedIndex(std::string_view file, uint32_t count) {
+  auto bigEndian = [&](size_t at, size_t width) {
+    uint64_t value = 0;
+    for (size_t i = 0; i < width; ++i) value = value * 256 + uint8_t(file.at(at + i));
+    return value;
+  };
+  size_t end = file.size() - 24;
+  auto size = bigEndian(end, 8);
+  check(size > 65536 && size < end);
+  size_t index = end - size;
+  size_t at = index;
+  auto uvarint = [&] {
+    uint64_t value = 0;
+    for (unsigned shift = 0; shift <= 63 && at < end; shift += 7) {
+      auto byte = uint8_t(file[at++]);
+      check(shift != 63 || byte <= 1);
+      value |= uint64_t(byte & 127) << shift;
+      if (byte < 128) return value;
+    }
+    throw std::runtime_error("invalid stored LTX varint");
+  };
+  size_t block = 100;
+  for (uint32_t n = 1; n <= count; ++n) {
+    auto length = 10 + bigEndian(block + 6, 4);
+    check(bigEndian(block, 4) == n && uvarint() == n);
+    check(uvarint() == block && uvarint() == length);
+    block += length;
+  }
+  check(block + 6 == index && bigEndian(block, 6) == 0);
+  check(uvarint() == 0 && at == end);
 }
 
 void streaming() {
@@ -455,8 +512,7 @@ void streaming() {
   });
   auto large = read(file.size(), [&](auto at, auto length) { return file.substr(at, length); }, discard);
   check(large.index.size() == h.pageCount);
-  auto last = large.index.back();
-  check(file.size() - last.offset - last.length - 6 - 24 > 65536);
+  storedIndex(file, h.pageCount);
 }
 
 }  // namespace
