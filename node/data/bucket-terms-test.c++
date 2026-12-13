@@ -1,4 +1,5 @@
 #include "bucket-terms.h"
+#include "test-listing-progress.h"
 
 #include <map>
 #include <stdexcept>
@@ -64,6 +65,7 @@ std::string name(uint64_t number, EpochKey::Kind kind = EpochKey::TERM) {
 struct Store {
   enum Mode { NORMAL, LOST, IN_FLIGHT, FAILED } mode = NORMAL;
   bool live = true, active = true, expireOnRead = false, failListing = false;
+  unsigned cycle = 0;
   unsigned writes = 0, reads = 0, lists = 0, markers = 0, checks = 0;
   std::map<std::string, std::string> bucket;
   std::function<kj::Promise<void>()> onWrite = [] { return kj::READY_NOW; };
@@ -91,7 +93,10 @@ struct Store {
     ++lists;
     KJ_REQUIRE(prefix == epochsPrefix(shard));
     ObjectListingPage page;
-    if (cursor.empty()) {
+    if (cycle) {
+      if (cycle <= 3) page.nextToken = cycle == 2 ? "B" : "A";
+      ++cycle;
+    } else if (cursor.empty()) {
       page.objects = {{name(8)}, {name(8, EpochKey::START)}};
       page.nextToken = "second";
     } else {
@@ -103,7 +108,7 @@ struct Store {
     return page;
   }
   auto terms() {
-    return BucketTerms<Store, Records>(*this, {}, shard, self, {
+    return BucketTerms<Store, Records, TestListingProgress>(*this, {}, shard, self, {
       [this] { return live; },
       [this]() -> kj::Promise<void> { ++markers; return kj::READY_NOW; },
       [this]() -> kj::Promise<bool> { ++checks; return active; },
@@ -127,6 +132,12 @@ void evidence(kj::WaitScope& wait) {
   store.bucket[name(8)] = "eight";
   expect(terms.latest(shard).wait(wait)->number == 9 && store.lists == 2 && store.reads == 1,
       "latest skipped a page or read the wrong key");
+  expect(TestListingProgress::calls == 2, "missed a term page");
+  store.cycle = 1;
+  rejected(terms.latest(shard), wait);
+  expect(store.cycle == 4, "passed a repeated term cursor");
+  store.cycle = 0;
+  expect(terms.latest(shard).wait(wait)->number == 9, "failed to restart term listing");
   expect(terms.previous(shard, 9).wait(wait)->number == 8, "wrong predecessor");
   expect(!terms.previous(shard, 1).wait(wait), "invented term zero");
   store.failListing = true;

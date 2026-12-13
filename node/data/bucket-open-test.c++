@@ -1,4 +1,5 @@
 #include "bucket-open.h"
+#include "test-listing-progress.h"
 
 #include <stdexcept>
 
@@ -83,7 +84,7 @@ struct Store {
 void listing(kj::WaitScope& wait) {
   Store store;
   Local local;
-  BucketOpenStore open(store, local, root, term, body);
+  BucketOpenStore<Store, TestListingProgress> open(store, local, root, term, body);
   auto prefix = databasePrefix(root);
   auto name = key(FileKey{root, first});
   auto invalid = prefix + "cut/0000000000000001-00000001-0000000000000008-00000001-0000000000000007";
@@ -102,8 +103,8 @@ void listing(kj::WaitScope& wait) {
   expect(item.key == name && item.lastModifiedUnixMs == 23 && item.etag == "tag" &&
       item.size == 37 && item.pageDateUnixMs == 54, "lost listing evidence");
 
-  store.page.nextToken = "same";
-  reject(open.list(root, "same"), wait);
+  expect(TestListingProgress::calls == 2, "missed a database page");
+  reject(open.list(root, "orphan"), wait);
   store.page = {};
   store.page.commonPrefixes = {prefix + "log/"};
   reject(open.list(root, ""), wait);
@@ -112,13 +113,43 @@ void listing(kj::WaitScope& wait) {
   reject(open.list(root, ""), wait);
   reject(open.list(facet, ""), wait);
   reject(open.facetDeleted({root, true}), wait);
-  expect(store.lists == 5 && !store.probes, "accessed an unrelated directory or the root registry");
+  expect(store.lists == 4 && !store.probes, "accessed an unrelated directory or the root registry");
+}
+
+void progress(kj::WaitScope& wait) {
+  Store store;
+  Local local;
+  BucketOpenStore<Store, TestListingProgress> open(store, local, root, term, body);
+  store.page.nextToken = "A";
+  open.list(root, "").wait(wait);
+  store.page.nextToken = "B";
+  open.list(root, "A").wait(wait);
+  store.page.nextToken = "A";
+  reject(open.list(root, "B"), wait);
+  reject(open.list(root, "B"), wait);
+  expect(store.lists == 3, "resumed a failed scan");
+  open.list(root, "").wait(wait);
+  reject(open.list(root, "wrong"), wait);
+  expect(store.lists == 4, "accepted another scan's cursor");
+
+  open.list(root, "").wait(wait);
+  store.reply = []() -> kj::Promise<void> { return kj::NEVER_DONE; };
+  {
+    auto pending = open.list(root, "A");
+    expect(!pending.poll(wait), "listing did not wait");
+    store.reply = [] { return kj::READY_NOW; };
+    reject(open.list(root, ""), wait);
+  }
+  store.page.nextToken.clear();
+  reject(open.list(root, "A"), wait);
+  open.list(root, "").wait(wait);
+  expect(store.lists == 7, "did not restart a cancelled listing");
 }
 
 void deletion(kj::WaitScope& wait) {
   Store store;
   Local local;
-  BucketOpenStore open(store, local, facet, term, body);
+  BucketOpenStore<Store, TestListingProgress> open(store, local, facet, term, body);
   FacetKey mark{facet, true};
   expect(!open.facetDeleted(mark).wait(wait) && store.probe == key(mark), "wrong facet mark");
   store.deleted = true;
@@ -131,7 +162,7 @@ void deletion(kj::WaitScope& wait) {
 void cuts(kj::WaitScope& wait) {
   Store store;
   Local local;
-  BucketOpenStore open(store, local, facet, term, body);
+  BucketOpenStore<Store, TestListingProgress> open(store, local, facet, term, body);
   FileKey cut{facet, linked};
   reject(open.createCutOnce(cut), wait);
   for (File bad: {File{File::SMALL_LOG, 1, 1, term}, File{File::CUT, 1, 1, {1, 7}},
@@ -171,7 +202,7 @@ void authority(kj::WaitScope& wait) {
   Store store;
   Local local;
   local.rememberCut(first);
-  BucketOpenStore open(store, local, facet, term, body);
+  BucketOpenStore<Store, TestListingProgress> open(store, local, facet, term, body);
   auto exercise = [&] {
     reject(open.list(facet, ""), wait);
     reject(open.facetDeleted({facet, true}), wait);
@@ -206,6 +237,7 @@ int main() {
   kj::EventLoop loop;
   kj::WaitScope wait(loop);
   listing(wait);
+  progress(wait);
   deletion(wait);
   cuts(wait);
   authority(wait);

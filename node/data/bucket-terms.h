@@ -8,6 +8,8 @@
 #include <algorithm>
 #include <utility>
 
+namespace coworkerd { class ListingProgress; }
+
 namespace coworkerd::data {
 
 // Bind one acquisition to its namespace, tenant mapping, cluster and local
@@ -22,7 +24,7 @@ struct TermChecks {
 // docs/durable-data-format.md §§6.1–6.5. Objects is the node's ObjectStore
 // or a controlled store. The codecs use the verified bucket format. Terms,
 // starts and releases are immutable for the life of the namespace.
-template <class Objects, class Codecs>
+template <class Objects, class Codecs, class Progress = ListingProgress>
 class BucketTerms final: public TermStore {
 public:
   BucketTerms(Objects& objects, Codecs codecs, Shard shard, Member member, TermChecks checks)
@@ -44,12 +46,13 @@ public:
 
   kj::Promise<std::optional<TermRecord>> latest(Shard scope) override {
     requireScope(scope);
+    Progress progress;
     uint64_t highest = 0;
     std::string cursor;
     do {
       auto page = co_await objects.listPage(epochsPrefix(scope), 1000, cursor);
       checkLive();
-      KJ_REQUIRE(page.nextToken.empty() || page.nextToken != cursor, "stalled term listing");
+      progress.advance(page.nextToken);
       for (auto& item : page.objects) {
         auto parsed = parseKey(item.key);
         auto epoch = parsed ? std::get_if<EpochKey>(&*parsed) : nullptr;
