@@ -22,6 +22,8 @@ async function probe(cluster, node, peer) {
   assert.equal(m.leaseStatus, 'active', node + ' lease');
   assert.equal(m.selfExpired, false);
   assert.ok(m.epoch && m.instance);
+  assert.equal(m.listConnected, true, node + ' bucket read');
+  assert.equal(m.heartbeatConnected, true, node + ' bucket write');
   const other = m.members.find(member => member.nodeId === peer);
   assert.equal(other?.state, 'active', node + ' lost ' + peer);
   assert.equal(other.address, 'peer-link:' + peerPort(peer), 'peer is bypassing the fixture');
@@ -33,13 +35,15 @@ async function probe(cluster, node, peer) {
   };
 }
 
-function checkProgress(current, previous) {
+function checkContinuity(current, previous) {
   assert.equal(current.epoch, previous.epoch, current.node + ' changed epoch');
   assert.equal(current.instance, previous.instance, current.node + ' restarted');
   for (const field of ['read', 'write']) {
-    assert.equal(current[field].connected, true, current.node + ' bucket ' + field);
     assert.equal(current[field].failures, previous[field].failures, current.node + ' failed ' + field);
   }
+}
+
+function advanced(current, previous) {
   return current.read.lists > previous.read.lists && current.write.puts > previous.write.puts &&
     current.refresh.heartbeatUnixMs > previous.refresh.heartbeatUnixMs;
 }
@@ -53,12 +57,14 @@ export async function peerLink(cluster, barriers, left, right) {
   let last;
   let closed = false;
 
-  async function read() {
+  async function read(number) {
     barriers.signal.throwIfAborted();
     const pair = await Promise.all([probe(cluster, left, right), probe(cluster, right, left)]);
+    assert.equal(number, attempt, 'superseded peer transition');
+    assert.notEqual(pair[0].instance, pair[1].instance, 'shared membership instance');
     for (const [i, row] of pair.entries()) {
       assert.equal(row.refresh.epoch, pair[1 - i].epoch, row.node + ' sees a different epoch');
-      if (last) checkProgress(row, last[i]);
+      if (last) checkContinuity(row, last[i]);
     }
     return pair;
   }
@@ -74,18 +80,21 @@ export async function peerLink(cluster, barriers, left, right) {
     }
   }
 
-  async function sample(phase = 'sample', number = attempt || 1) {
+  async function sample(phase, number) {
     assert.ok(!closed, 'peer fixture closed');
-    const before = await read();
-    record(before, phase + '/begin', number);
+    const before = await read(number);
+    record(before, phase + '/begin', number || 1);
     const deadline = performance.now() + 30000;
     for (;;) {
-      const after = await read();
-      const progress = after.map((row, i) => checkProgress(row, before[i]));
+      const after = await read(number);
+      const progress = after.map((row, i) => {
+        checkContinuity(row, before[i]);
+        return advanced(row, before[i]);
+      });
       if (progress.every(Boolean)) {
-        record(after, phase + '/end', number);
+        record(after, phase + '/end', number || 1);
         last = after;
-        return after;
+        return structuredClone(after);
       }
       assert.ok(performance.now() < deadline, 'no fresh bucket and membership evidence from ' +
         after.filter((_, i) => !progress[i]).map(row => row.node).join(', '));
@@ -97,7 +106,7 @@ export async function peerLink(cluster, barriers, left, right) {
     assert.ok(!closed, 'peer fixture closed');
     closed = cleanup;
     const number = ++attempt;
-    if (!cleanup) record(await read(), 'before-' + state, number);
+    if (!cleanup) record(await read(number), 'before-' + state, number);
     const result = JSON.parse(await cluster.compose([
       'exec', '-T', 'peer-link', 'node', '/peer-relay.mjs', left, right, state, String(number),
     ], { cleanup }));
@@ -111,6 +120,7 @@ export async function peerLink(cluster, barriers, left, right) {
   }
 
   barriers.onCleanup(() => change('connected', true));
-  const initial = await sample('initial');
-  return { initial, isolate: () => change('isolated'), recover: () => change('connected'), sample };
+  const initial = await sample('initial', attempt);
+  return { initial, isolate: () => change('isolated'), recover: () => change('connected'),
+    sample: () => sample('sample', attempt) };
 }

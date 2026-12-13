@@ -48,11 +48,11 @@ function fixture() {
       const tick = counts.get(nodeId) + 1;
       counts.set(nodeId, tick);
       const membership = {
-        backend: 'objectStore', epoch: nodeId, instance: nodeId, leaseStatus: 'active', selfExpired: false,
+        backend: 'objectStore', epoch: '1', instance: nodeId, leaseStatus: 'active', selfExpired: false,
         lists: 2 * tick, listFailures: 0, listConnected: true,
         heartbeatsWritten: tick, heartbeatFailures: 0, heartbeatConnected: true,
         members: nodes.map(peer => ({
-          nodeId: peer, epoch: peer, state: 'active', address: peerLinkOptions().configureNode(peer).advertisedAddress,
+          nodeId: peer, epoch: '1', state: 'active', address: peerLinkOptions().configureNode(peer).advertisedAddress,
           heartbeatUnixMs: tick * 1000,
         })),
       };
@@ -117,6 +117,7 @@ test('advertise only peer ports and observe independent progress before, across 
 for (const node of [left, right]) {
   for (const [condition, change, error] of [
     ['shared result', row => { row.nodeId = node === left ? right : left; }, /wrong probe/],
+    ['relabeled result', row => { row.membership.instance = node === left ? right : left; }, /shared membership/],
     ['lost reads', row => { row.membership.listConnected = false; }, /bucket read/],
     ['lost writes', row => { row.membership.heartbeatConnected = false; }, /bucket write/],
     ['transient outage', row => { row.membership.listFailures++; }, /failed read/],
@@ -199,5 +200,28 @@ test('late recovery after another isolation cannot report the link as healed', a
     await assert.rejects(recovery, /superseded/);
     assert.equal(f.relay.accept('second', left, () => {}), undefined);
     assert.ok(!f.observations.some(row => row.operation === 'peer-link' && row.attempt === 2));
+  });
+});
+
+test('a new change invalidates evidence still arriving for the previous change', async () => {
+  const f = fixture();
+  await f.run(async link => {
+    const original = f.cluster.state;
+    const started = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    let calls = 0;
+    f.cluster.state = async node => {
+      if (node === left && ++calls === 3) {
+        started.resolve();
+        await release.promise;
+      }
+      return original(node);
+    };
+    const isolate = link.isolate();
+    await started.promise;
+    await link.recover();
+    release.resolve();
+    await assert.rejects(isolate, /superseded/);
+    assert.ok(!f.observations.some(row => row.position.endsWith('/isolated/end')));
   });
 });
