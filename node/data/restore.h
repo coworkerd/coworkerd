@@ -6,6 +6,7 @@
 
 #include <kj/async.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -13,6 +14,7 @@
 #include <optional>
 #include <set>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <variant>
@@ -58,47 +60,107 @@ public:
     uint64_t preChecksum, postChecksum;
   };
   virtual kj::Promise<End> inspect(FileKey, std::string etag) = 0;
+
+  // Private scratch for one scan or its candidates, never bucket objects.
+  // The adapter owns spill I/O and releases all pages on destruction,
+  // including cancellation. Reads return exactly the page appended at
+  // that index. Storage exhaustion or an incomplete read fails the lookup.
+  struct Row {
+    ListedObject object;
+    std::optional<File> file;
+    End end{};
+    bool replayOnly = false;
+  };
+  using Page = std::vector<Row>;
+  class Scratch {
+  public:
+    virtual ~Scratch() = default;
+    virtual kj::Promise<void> append(Page) = 0;
+    virtual kj::Promise<Page> read(std::size_t index) = 0;
+  };
+  virtual std::unique_ptr<Scratch> newScratch() = 0;
 };
 
 namespace restore_detail {
-// Bound the two scans before planning. Ordinary traffic reaches this
-// bound when a database keeps about 23 days of 30-second uploads,
-// sooner with split uploads and duplicate writes by partners.
-inline constexpr std::size_t MAX_RESTORE_NAMES = 65'536;
+// Ordinary traffic reaches this bound when the store returns a full
+// 1,000-key listing page. It bounds a batch, not the captured directory.
+inline constexpr std::size_t PAGE_SIZE = 1000;
+
+struct Capture {
+  std::unique_ptr<RestoreSource::Scratch> storage;
+  std::size_t pages = 0;
+  kj::Promise<void> append(RestoreSource::Page page);
+  kj::Promise<RestoreSource::Page> read(std::size_t index) const;
+};
+
+struct PageRange {
+  std::size_t first = SIZE_MAX, past = 0;
+  void include(std::size_t page) {
+    first = std::min(first, page);
+    past = page + 1;
+  }
+};
+
+struct Evidence {
+  const Capture& listing;
+  Term latest{};
+  std::set<std::string> excluded;
+  std::vector<File> cuts;
+  PageRange snapshots, merges;
+};
 
 struct RetentionFilter {
   std::set<std::string> unavailable, replayOnly;
 };
-using CoverFiles = std::function<RetentionFilter(std::span<const ListedFile>, Term, std::vector<File>)>;
+using CoverFiles = std::function<kj::Promise<std::optional<RetentionFilter>>(std::span<const ListedFile>, const Evidence&)>;
 
-// Supply the full sweep, including replacements outside the replay plan.
-// The shared read rules age each contributor against its own listing page.
+// Use one fresh query per victim page. Merges can only cover small logs.
+// All snapshots, including earlier boundaries, participate in every query.
 template <class Coverage, class Rules>
-RetentionFilter coverFiles(const Rules& rules, std::span<const ListedFile> files,
-    Term latest, std::vector<File> cuts, uint64_t retentionMs) {
+kj::Promise<std::optional<RetentionFilter>> coverFiles(const Rules& rules, std::span<const ListedFile> files,
+    const Evidence& evidence, uint64_t retentionMs) {
   Coverage coverage;
   coverage.retentionMs = retentionMs;
-  coverage.cutChain = std::move(cuts);
-  for (const auto& item : files) {
-    if (item.file.kind == File::SNAPSHOT || item.file.kind == File::MERGED_LOG)
-      coverage.replacements.push_back(item);
+  coverage.cutChain = evidence.cuts;
+  coverage.replacements = decltype(coverage.replacements)::forPage(files);
+  auto merges = std::ranges::any_of(files, [](const ListedFile& f) { return f.file.kind == File::SMALL_LOG; });
+  for (auto kind : {File::SNAPSHOT, File::MERGED_LOG}) {
+    if (kind == File::MERGED_LOG && !merges) continue;
+    auto range = kind == File::SNAPSHOT ? evidence.snapshots : evidence.merges;
+    for (auto i = range.first; i < range.past; ++i) {
+      auto page = co_await evidence.listing.read(i);
+      for (const auto& row : page) {
+        if (!row.file || row.file->kind != kind || evidence.excluded.contains(row.object.key)) continue;
+        try {
+          coverage.replacements.push_back({*row.file, row.object.lastModifiedUnixMs, row.object.pageDateUnixMs});
+        } catch (const std::length_error&) {
+          if (files.size() == 1) throw;
+          co_return std::nullopt;
+        }
+      }
+    }
   }
   RetentionFilter filter;
-  for (const auto& item : rules.coveredFiles(files, latest, coverage)) {
-    using Age = decltype(item.range);
-    if (item.range != Age::KEPT || item.endpoint == Age::UNKNOWN)
-      filter.unavailable.insert(fileName(item.obsolete));
-    else if (item.endpoint == Age::EXPIRED)
-      filter.replayOnly.insert(fileName(item.obsolete));
+  try {
+    for (const auto& item : rules.coveredFiles(files, evidence.latest, coverage)) {
+      using Age = decltype(item.range);
+      if (item.range != Age::KEPT || item.endpoint == Age::UNKNOWN)
+        filter.unavailable.insert(fileName(item.obsolete));
+      else if (item.endpoint == Age::EXPIRED)
+        filter.replayOnly.insert(fileName(item.obsolete));
+    }
+  } catch (const std::length_error&) {
+    if (files.size() == 1) throw;
+    co_return std::nullopt;
   }
-  return filter;
+  co_return filter;
 }
 
-bool sameListing(std::span<const ListedObject>, std::span<const ListedObject>);
-void appendPage(std::vector<ListedObject>&, ObjectListingPage&, std::string_view prefix);
+kj::Promise<bool> sameListing(const Capture&, const Capture&);
+kj::Promise<void> appendPage(Capture&, ObjectListingPage&, std::string_view prefix, std::string& last);
 kj::Promise<std::optional<RestoreRequest>> resolve(RestoreSource&, std::unique_ptr<ReadPlanner> directory,
     std::unique_ptr<ReadPlanner> retained, Database, std::variant<int64_t, Bookmark>,
-    std::vector<ListedObject>, CoverFiles);
+    Capture, CoverFiles);
 }  // namespace restore_detail
 
 // Require two successive complete listings with identical names. Exclude
@@ -116,23 +178,23 @@ kj::Promise<std::optional<RestoreRequest>> selectRestore(RestoreSource& source, 
     co_return std::nullopt;
 
   auto prefix = databasePrefix(database);
-  std::optional<std::vector<ListedObject>> previous;
+  std::optional<restore_detail::Capture> previous;
   for (;;) {
     Progress progress;
-    std::vector<ListedObject> current;
-    std::string token;
+    restore_detail::Capture current{source.newScratch()};
+    std::string token, last;
     do {
       auto page = co_await source.list(prefix, token);
       progress.advance(page.nextToken);
-      restore_detail::appendPage(current, page, prefix);
+      co_await restore_detail::appendPage(current, page, prefix, last);
       token = std::move(page.nextToken);
     } while (!token.empty());
-    if (previous && restore_detail::sameListing(*previous, current)) {
+    if (previous && (co_await restore_detail::sameListing(*previous, current))) {
       previous.reset();
       co_return co_await restore_detail::resolve(source, rules.newPlanner(), rules.newPlanner(),
           std::move(database), std::move(requested), std::move(current),
-          [&rules, retentionMs](std::span<const ListedFile> files, Term latest, std::vector<File> cuts) {
-        return restore_detail::coverFiles<Coverage>(rules, files, latest, std::move(cuts), retentionMs);
+          [&rules, retentionMs](std::span<const ListedFile> files, const restore_detail::Evidence& evidence) {
+        return restore_detail::coverFiles<Coverage>(rules, files, evidence, retentionMs);
       });
     }
     previous = std::move(current);

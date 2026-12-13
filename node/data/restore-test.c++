@@ -70,17 +70,19 @@ struct Planner final: ReadPlanner {
   }
   std::variant<ReadPlan, ReadFailure> finish() override {
     ReadPlan plan{};
-    std::vector<File> logs;
+    std::vector<File> logs, boundaries;
+    for (const auto& file : files)
+      if (file.kind == File::CUT || file.kind == File::SNAPSHOT) boundaries.push_back(file);
     for (const auto& f : files) {
       if (f.kind == File::CUT) {
         plan.cutChain.push_back(f);
         continue;
       }
-      auto line = std::ranges::find_if(files, [&](const File& other) {
+      auto line = std::ranges::find_if(boundaries, [&](const File& other) {
         return other.term > f.term && ((other.kind == File::CUT && f.end >= other.start) ||
             (other.kind == File::SNAPSHOT && f.end > other.end));
       });
-      if (line != files.end()) plan.excluded.push_back({f, *line});
+      if (line != boundaries.end()) plan.excluded.push_back({f, *line});
       else if (f.kind != File::SNAPSHOT) logs.push_back(f);
       else if (!plan.snapshot || f.end > plan.snapshot->end) plan.snapshot = f;
     }
@@ -106,7 +108,9 @@ struct Planner final: ReadPlanner {
 
 struct Covers {
   std::vector<File> cutChain;
-  std::deque<ListedFile> replacements;
+  struct Replacements: std::deque<ListedFile> {
+    static Replacements forPage(std::span<const ListedFile>) { return {}; }
+  } replacements;
   std::optional<uint64_t> retentionMs;
 };
 
@@ -156,6 +160,29 @@ struct Rules {
 };
 
 struct Store final: RestoreSource {
+  // Model the adapter's private storage in memory. Count page sizes and
+  // live captures independently of the source's listing responses.
+  size_t live = 0, peak = 0, largest = 0;
+  bool failRead = false;
+  struct Memory final: Scratch {
+    Store& store;
+    std::vector<Page> pages;
+    explicit Memory(Store& store): store(store) {
+      ++store.live;
+      store.peak = std::max(store.peak, store.live);
+    }
+    ~Memory() override { --store.live; }
+    kj::Promise<void> append(Page page) override {
+      store.largest = std::max(store.largest, page.size());
+      pages.push_back(std::move(page));
+      return kj::READY_NOW;
+    }
+    kj::Promise<Page> read(size_t index) override {
+      if (store.failRead) throw std::runtime_error("scratch unavailable");
+      return Page(pages.at(index));
+    }
+  };
+  std::unique_ptr<Scratch> newScratch() override { return std::make_unique<Memory>(*this); }
   std::vector<ObjectListingPage> pages;
   std::map<std::string, End> metadata;
   std::vector<File> inspected;
@@ -422,28 +449,50 @@ void boundaries(kj::WaitScope& wait) {
   check(changed.lookup(wait, 10).has_value(), "recheck changed modification time");
 }
 
-void scanLimit() {
-  // Even unknown names participate in scan agreement. Refuse the
-  // overflowing page before adding any of its entries.
-  std::vector<ListedObject> entries;
-  ObjectListingPage page;
-  for (size_t i = 0; i < restore_detail::MAX_RESTORE_NAMES; ++i) {
-    page.objects.push_back({"prefix/" + std::to_string(100000 + i), 1, "v1"});
-    if (page.objects.size() == 1000) {
-      restore_detail::appendPage(entries, page, "prefix/");
-      page.objects.clear();
+void largeHistory(kj::WaitScope& wait) {
+  for (bool interrupted : {false, true}) {
+    Store store;
+    const uint64_t last = interrupted ? 131072 : 65536;
+    const ListedFile snapshot{{File::SNAPSHOT, 1, last, {1, 1}}, 10, 0};
+    // The page split changes between complete scans, including the
+    // final snapshot. Interrupted cleanup removed every even log.
+    for (size_t width : {997, 1000}) {
+      std::vector<ListedFile> page;
+      for (uint64_t pos = 1; pos <= last; pos += interrupted ? 2 : 1) {
+        auto kind = interrupted ? File::SMALL_LOG : File::MERGED_LOG;
+        page.push_back({{kind, pos, pos, {1, 1}}, 1, 0});
+        if (page.size() == width) {
+          store.page(page, 120, std::to_string(pos));
+          page.clear();
+        }
+      }
+      page.push_back(snapshot);
+      store.page(page, 120);
+    }
+    Bookmark expected{database, last, last};
+    for (bool direct : {false, true}) {
+      auto result = direct ? store.lookup(wait, expected) : store.lookup(wait, int64_t(last * 10));
+      check(result && result->resolved == expected, "missing snapshot over a large history");
+      check(store.inspected == std::vector{snapshot.file}, "read a fully expired log");
+      check(store.next == store.pages.size() && store.live == 0 && store.peak == 2 && store.largest == 1000,
+          "restore must release captures and bound its batches");
     }
   }
-  restore_detail::appendPage(entries, page, "prefix/");
-  check(entries.size() == restore_detail::MAX_RESTORE_NAMES, "rejected the last allowed name");
-  page.objects = {{"prefix/next", 1, "v1"}};
+}
+
+void scratchFailure(kj::WaitScope& wait) {
+  Store store;
+  store.page({first}, 1);
+  store.page({first}, 2);
+  store.failRead = true;
   try {
-    restore_detail::appendPage(entries, page, "prefix/");
-  } catch (const std::length_error&) {
-    check(entries.size() == restore_detail::MAX_RESTORE_NAMES, "partial overflowing page");
+    store.lookup(wait, 10);
+  } catch (const kj::Exception& e) {
+    check(std::string_view(e.getDescription().cStr()).find("scratch unavailable") != std::string_view::npos &&
+        store.live == 0 && store.inspected.empty(), "partial lookup after failed scratch read");
     return;
   }
-  throw std::runtime_error("accepted an oversized restore directory");
+  throw std::runtime_error("scratch failure ignored");
 }
 
 void scans(kj::WaitScope& wait) {
@@ -505,7 +554,8 @@ int main() {
   replayOnly(wait);
   retention(wait);
   requests(wait);
-  scanLimit();
+  scratchFailure(wait);
+  largeHistory(wait);
   scans(wait);
   writerOrders(wait);
   boundaries(wait);
