@@ -375,30 +375,45 @@ void publication() {
   m2.workers["site"].versions["second"] = {two.key.hash, 2};
   m2.workers["site"].active = ManifestPointer{"second", two.key.hash, {}};
 
-  // Two commit attempts and all six object arrivals. A failed attempt
-  // leaves the previous head intact. A retry sees exactly the arrived set.
+  auto conflicting = m2;
+  conflicting.workers["other"] = conflicting.workers.at("site");
+  conflicting.workers.erase("site");
+  check(matchesDefinition(m1, one) && !matchesDefinition(conflicting, one), "definition identity");
+
+  // The store changes only when one of the six immutable keys arrives.
+  // Check the codec once for each distinct store and each proposal, then
+  // replay every order of those six arrivals and the three commit attempts.
   std::array uploads{script, initial, one, asset, late, two};
-  std::array events{0, 1, 2, 3, 4, 5, 6, 7};
+  std::array proposals{&m1, &m2, &conflicting};
+  bool publishable[64][3]{};
+  for (unsigned mask = 0; mask < 64; ++mask) {
+    Store store;
+    for (unsigned i = 0; i < uploads.size(); ++i) {
+      if (mask & (1u << i)) store.put(uploads[i]);
+    }
+    for (size_t i = 0; i < proposals.size(); ++i) {
+      publishable[mask][i] = !validateContent(*proposals[i], {}, store);
+    }
+  }
+  std::array events{0, 1, 2, 3, 4, 5, 6, 7, 8};
   size_t orders = 0;
   do {
-    Store store;
     unsigned seen = 0;
     uint64_t head = 0;
     for (auto event: events) {
       if (event < 6) {
-        store.put(uploads[event]);
         seen |= 1u << event;
       } else {
-        const auto& m = event == 6 ? m1 : m2;
-        bool expected = m.revision == head + 1 && (event == 6 ? (seen & 7) == 7 : seen == 63);
-        bool canPublish = m.revision == head + 1 && !validateContent(m, {}, store);
-        check(canPublish == expected, "published without the complete tenant graph");
-        if (canPublish) head = m.revision;
+        auto revision = proposals[event - 6]->revision;
+        bool expected = revision == head + 1 && ((event == 6 && (seen & 7) == 7) || (event == 7 && seen == 63));
+        bool commit = revision == head + 1 && publishable[seen][event - 6];
+        check(commit == expected, "published without the complete tenant graph or correct identity");
+        if (commit) head = revision;
       }
     }
     ++orders;
   } while (std::next_permutation(events.begin(), events.end()));
-  check(orders == 40320, "incomplete publication schedule");
+  check(orders == 362880, "incomplete publication schedule");
 
   Store store;
   for (const auto& obj: uploads) store.put(obj);
@@ -407,10 +422,8 @@ void publication() {
   auto bad = m2;
   bad.workers["site"].active->definitionHash = one.key.hash;
   check(validateContent(bad, {}, store) == ManifestError::IDENTITY, "conflicting active hash");
-  bad = m2;
-  bad.workers["other"] = bad.workers["site"];
-  bad.workers.erase("site");
-  check(validateContent(bad, {}, store).has_value(), "wrong Worker definition");
+  refuses([&] { ManifestContentGraph().references(bad); }, "walked a dangling active pointer");
+  check(validateContent(conflicting, {}, store).has_value(), "wrong Worker definition");
   bad = m1;
   bad.workers["site"].versions = {{"other", {one.key.hash, 1}}};
   check(validateContent(bad, {}, store).has_value(), "wrong version label");

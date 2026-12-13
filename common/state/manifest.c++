@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <climits>
 #include <set>
 #include <stdexcept>
 
@@ -306,7 +307,7 @@ struct Decoder {
   void read(Value v, ComputationId& id) {
     auto s = text(v);
     require(hex(s, 2 * id.size()));
-    for (size_t i = 0; i < id.size(); ++i) id[i] = 16 * HEX.find(s[2*i]) + HEX.find(s[2*i+1]);
+    for (size_t i = 0; i < id.size(); ++i) id[i] = 16 * HEX.find(s[2 * i]) + HEX.find(s[2 * i + 1]);
   }
   void read(Value v, std::variant<int64_t, RestorePosition>& point) {
     if (v.isString()) point = decimal<int64_t>(v);
@@ -355,7 +356,8 @@ bool validSecret(const SecretIdentity& id) {
 
 size_t binarySize(const std::string& base64) {
   auto data = kj::decodeBase64(kj::arrayPtr(base64.data(), base64.size()));
-  require(!data.hadErrors && kj::encodeBase64(data.asPtr()) == base64.c_str());
+  require(!data.hadErrors && base64.find('\0') == base64.npos &&
+      kj::encodeBase64(data.asPtr()) == base64.c_str());
   return data.size();
 }
 
@@ -376,6 +378,25 @@ void checkRestore(const DatabaseEntry& db) {
   }
 }
 
+// A pointer must name its retained version. Otherwise a walk of the version
+// tables alone would miss part of the proposed graph.
+void checkVersions(const Manifest& m) {
+  std::set<std::string> definitions;
+  for (const auto& [name, w]: m.workers) {
+    require(deploymentSafeName(name));
+    if (w.active) {
+      auto version = w.versions.find(w.active->versionId);
+      require(version != w.versions.end() && version->second.definitionHash == w.active->definitionHash);
+    }
+    for (const auto& [label, version]: w.versions) {
+      require(deploymentSafeName(label) && version.uploadedRevision && version.uploadedRevision <= m.revision);
+      key(CodeKey{m.tenantId, CodeKey::DEFINITION, version.definitionHash});
+      // Distinct combinations of Worker and label cannot share a definition.
+      require(definitions.insert(version.definitionHash).second);
+    }
+  }
+}
+
 void checkIdentity(Manifest& m) {
   key(ManifestKey{m.tenantId, m.revision});
   writerPrefix(m.writer);
@@ -388,30 +409,17 @@ void checkIdentity(Manifest& m) {
     key(HostnameKey{hostname, pair.sequence});
     require(!pair.number.empty() && pair.number.find('\0') == std::string::npos);
   }
-  std::set<std::string> namespaces, definitions;
+  checkVersions(m);
+  std::set<std::string> namespaces;
   for (auto& [name, db]: m.databases) {
     require(!name.empty() && namespaces.insert(db.id).second);
     checkNamespace(db, m.revision);
     checkRestore(db);
   }
   for (auto& [name, w]: m.workers) {
-    require(deploymentSafeName(name));
-    if (w.active) {
-      auto version = w.versions.find(w.active->versionId);
-      require(version != w.versions.end() && version->second.definitionHash == w.active->definitionHash);
-    }
-    for (auto& [label, version]: w.versions) {
-      require(deploymentSafeName(label) && version.uploadedRevision && version.uploadedRevision <= m.revision);
-      key(CodeKey{m.tenantId, CodeKey::DEFINITION, version.definitionHash});
-      // The Worker and version label are both inside the definition.
-      require(definitions.insert(version.definitionHash).second);
-    }
     std::sort(w.routes.begin(), w.routes.end());
     require(std::adjacent_find(w.routes.begin(), w.routes.end()) == w.routes.end());
-    for (auto& [secret, sealed]: w.secrets) {
-      require(environmentName(secret));
-      sealedBytes(sealed);
-    }
+    for (const auto& [secret, value]: w.secrets) require(environmentName(secret));
     for (auto& [className, entry]: w.namespaces) {
       require(!className.empty() && namespaces.insert(entry.id).second && entry.status != "restoring");
       checkNamespace(entry, m.revision);
@@ -502,6 +510,9 @@ Manifest decodeManifest(std::string_view bytes, std::string_view tenantId, uint6
     decoder.read(root, result);
     require(result.tenantId == tenantId && result.revision == revision);
     checkIdentity(result);
+    for (const auto& [name, worker]: result.workers) {
+      for (const auto& [secret, value]: worker.secrets) sealedBytes(value);
+    }
     result.readOnly = decoder.unknown;
     return result;
   });
@@ -648,11 +659,10 @@ bool verifyContent(const CodeObject& o) {
 std::vector<CodeKey> ManifestContentGraph::references(const Manifest& m) const {
   std::vector<CodeKey> roots;
   require(validTenantId(m.tenantId));
+  checkVersions(m);
   for (const auto& [name, worker]: m.workers) {
     for (const auto& [label, version]: worker.versions) {
-      CodeKey root{m.tenantId, CodeKey::DEFINITION, version.definitionHash};
-      key(root);
-      roots.push_back(std::move(root));
+      roots.push_back({m.tenantId, CodeKey::DEFINITION, version.definitionHash});
     }
   }
   return roots;
@@ -680,12 +690,20 @@ std::vector<CodeKey> ManifestContentGraph::references(const CodeObject& o) const
 std::optional<ManifestError> validateContent(const Manifest& m, ManifestLimits limits, const ReadContent& fetch) {
   return validate(m, limits, [&](const CodeKey& root) {
     auto def = fetch(root);
-    if (!def || def->key != root || !matchesDefinition(m, *def)) return false;
-    auto version = readDefinition(*def);
+    if (!def || def->key != root) return false;
+    VersionDefinition version;
+    if (!valid([&] {
+      version = readDefinition(*def);
+      return matches(m, version);
+    })) return false;
     CodeKey packageKey{m.tenantId, CodeKey::PACKAGE, version.contentHash};
     auto dir = fetch(packageKey);
-    if (!dir || dir->key != packageKey || !verifyContent(*dir)) return false;
-    auto contents = readDirectory(*dir);
+    if (!dir || dir->key != packageKey) return false;
+    PackageContents contents;
+    if (!valid([&] {
+      contents = readDirectory(*dir);
+      return true;
+    })) return false;
     auto present = [&](const auto& entry) {
       CodeKey id{m.tenantId, CodeKey::MODULE, entry.sha256};
       auto leaf = fetch(id);
