@@ -45,6 +45,10 @@ struct Commit {
 struct RecoveredDatabase {
   uint64_t through, checksum;
   uint32_t pageSize, pageCount;
+  // The opener verified this exact live facet number, parent and name.
+  // History alone cannot attest the binding. External visibility still
+  // waits for ensureFacet(), even with this evidence.
+  bool facetBindingVerified = false;
 };
 
 // The owner log implements this account. Inject one per node into every
@@ -155,7 +159,8 @@ public:
   // Allocate the next number once, update checksums, persist, then send.
   // A facet's registry entry must exist before its first commit leaves the
   // owner (§2). Its number exceeds all prior numbers, including deleted ones.
-  // With no partners a local flush suffices. Otherwise count only distinct
+  // Without partners, flush suffices for the root or a verified binding.
+  // For a new facet, wait for registration. Otherwise count only distinct
   // term partners' cumulative confirmations or a verified bucket prefix.
   // Cancelling a request cannot cancel retransmission of a sent commit.
   // Consume this log's live ticket exactly once at commit, before awaiting.

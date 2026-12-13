@@ -233,9 +233,10 @@ struct Disk final : OwnerIO {
 };
 
 OwnerLog makeLog(Disk& disk, TermRecord term = record(), Database db = root,
-    uint64_t through = 0, PendingLimits bound = limits, NodeUploadBudget* node = nullptr) {
+    uint64_t through = 0, PendingLimits bound = limits, NodeUploadBudget* node = nullptr,
+    bool facetBindingVerified = false) {
   RecoveredDatabase r{through, through == 0 ? 0 : checksum(disk.recovered),
-      pageSize, uint32_t(disk.recovered.size())};
+      pageSize, uint32_t(disk.recovered.size()), facetBindingVerified};
   return OwnerLog(db, term, r, sidecar(disk.recovered), bound, disk, sums, node ? *node : *disk.budget);
 }
 
@@ -1275,7 +1276,7 @@ void facetRegistration(kj::WaitScope& wait) {
 
   Disk solo;
   solo.holdRegistration = true;
-  auto single = makeLog(solo, record(1), facet, 9);
+  auto single = makeLog(solo, record(1), facet, 9, limits, nullptr, true);
   auto reply = append(single, writePage());
   solo.land(0, wait);
   KJ_REQUIRE(reply.wait(wait) == yes && single.unuploaded(0, 3).empty());
@@ -1284,6 +1285,50 @@ void facetRegistration(kj::WaitScope& wait) {
   solo.registrations.at(0)->fulfill();
   wait.poll();
   KJ_REQUIRE(single.unuploaded(0, 3).at(0).number == 10);
+}
+
+void registrationProof(kj::WaitScope& wait) {
+  // Neither an existing position nor a cached checksum proves a binding.
+  for (uint64_t through : {0, 9}) {
+    Disk disk;
+    disk.holdRegistration = true;
+    auto log = makeLog(disk, record(1), facet, through);
+    auto a = append(log, writePage());
+    auto b = append(log, writePage('b'), 3000);
+    disk.land(1, wait);
+    disk.land(0, wait);
+    KJ_REQUIRE(!a.poll(wait) && !b.poll(wait) && log.unuploaded(0, 2).empty());
+    disk.advance(100);
+    KJ_REQUIRE(a.wait(wait) == no);
+    disk.registrations.at(0)->fulfill();
+    KJ_REQUIRE(b.wait(wait) == yes && log.unuploaded(0, 2).size() == 2);
+    KJ_REQUIRE(log.pending().count == 0);
+  }
+
+  Disk verified;
+  verified.holdRegistration = true;
+  auto paired = makeLog(verified, record(2), facet, 9, limits, nullptr, true);
+  auto write = append(paired, writePage());
+  verified.land(0, wait);
+  resume(paired, "p", 9, facet);
+  ack(paired, "p", 10, facet);
+  KJ_REQUIRE(verified.sent.empty() && !write.poll(wait) && paired.unuploaded(0, 1).empty());
+  verified.registrations.at(0)->fulfill();
+  wait.poll();
+  KJ_REQUIRE(verified.sent.at("p").front().number == 10);
+  ack(paired, "p", 10, facet);
+  KJ_REQUIRE(write.wait(wait) == yes);
+
+  Disk late;
+  late.holdRegistration = true;
+  auto fenced = makeLog(late, record(1), facet);
+  auto reply = append(fenced, writePage());
+  late.land(0, wait);
+  ++late.membershipEpoch;
+  late.registrations.front()->fulfill();
+  wait.poll();
+  late.advance(100);
+  KJ_REQUIRE(reply.wait(wait) == no && fenced.unuploaded(0, 1).empty());
 }
 
 void independentFacets(kj::WaitScope& wait) {
@@ -1585,6 +1630,7 @@ int main() {
   snapshotBeforeFirstLog(wait);
   refusalAndProof(wait);
   facetRegistration(wait);
+  registrationProof(wait);
   independentFacets(wait);
   reservations(wait);
   recoverAndValidate(wait);

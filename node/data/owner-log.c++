@@ -384,6 +384,7 @@ struct OwnerLog::State final : kj::TaskSet::ErrorHandler {
   // the uploader verifies them. A pending flush is never uploadable.
   uint64_t bucket, confirmed, local;
   uint64_t flushed;
+  const bool bindingVerified;
   bool facetReady, registering = false;
   std::optional<kj::Exception> registrationError;
   bool retryScheduled = false;
@@ -397,7 +398,8 @@ struct OwnerLog::State final : kj::TaskSet::ErrorHandler {
       : db(std::move(database)), shard(r.shard.number), term{WRITE_GENERATION, r.number}, record(std::move(r)),
         sums(sums), io(io), node(node), limits(bound), cache(recover(recovered, std::move(sidecar), io, sums)),
         checksum(recovered.checksum), bucket(recovered.through), confirmed(bucket), local(bucket),
-        flushed(bucket), facetReady(db.number == 0) {
+        flushed(bucket), bindingVerified(db.number == 0 || recovered.facetBindingVerified),
+        facetReady(db.number == 0) {
     if (term.number == 0 || record.shard.namespaceId != db.object.namespaceId ||
         record.confirmations > record.partners.size() ||
         (record.confirmations == 0) != record.partners.empty()) {
@@ -539,9 +541,9 @@ struct OwnerLog::State final : kj::TaskSet::ErrorHandler {
     entry.writing.reset();
     if (number != flushed + 1) return;
     do { ++flushed; } while (flushed < last() && !at(flushed + 1).writing);
-    // The registry gates external visibility. Without partners the
-    // local flush itself is sufficient evidence for the client.
-    if (partners.empty()) advance(flushed);
+    // With an exact binding, a single node need not await a second
+    // registry lookup to confirm locally. Publication still waits.
+    if (partners.empty() && bindingVerified) advance(flushed);
     expose();
   }
 
@@ -572,7 +574,9 @@ struct OwnerLog::State final : kj::TaskSet::ErrorHandler {
     }
 
     local = flushed;
-    if (!partners.empty() && !draining) {
+    if (partners.empty()) {
+      if (!bindingVerified) advance(local);
+    } else if (!draining) {
       // A stream opened mid-history starts with the verified recovered
       // bucket prefix. Give partners evidence before sending its suffix.
       notify();
