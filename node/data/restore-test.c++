@@ -177,7 +177,7 @@ void retention(kj::WaitScope& wait) {
   auto visible = [&](uint64_t now, std::vector<ListedFile> covers) {
     Store store;
     for (int i = 0; i < 2; ++i) {
-      store.page({first}, 101, "next");
+      store.page({first}, std::min<uint64_t>(now, 101), "next");
       store.page(covers, now);
     }
     return store.lookup(wait, 10).has_value();
@@ -190,7 +190,8 @@ void retention(kj::WaitScope& wait) {
   check(!visible(9, {merge}), "inconsistent store clock");
   auto unknown = merge;
   unknown.lastModifiedUnixMs = 0;
-  check(!visible(109, {unknown, older}), "unknown cover age");
+  // Even subtracting zero would leave this inside the period.
+  check(!visible(99, {unknown, older}), "unknown cover age");
   auto partial = merge;
   partial.file.start = 2;
   check(visible(110, {partial}), "a partial cover cannot expire a log");
@@ -210,6 +211,17 @@ void requests(kj::WaitScope& wait) {
   reused.database.object.namespaceId = std::string(64, 'c');
   check(!store.lookup(wait, reused) && store.next == 0, "foreign source after name reuse");
   check(!store.lookup(wait, Bookmark{database, 4, 4}), "unavailable bookmark");
+  auto wrongObject = exact;
+  wrongObject.database.object.objectId = std::string(64, 'd');
+  check(!store.lookup(wait, wrongObject) && store.next == 0, "wrong object in the same namespace");
+  check(!store.lookup(wait, Bookmark{database, 0, 0}), "no position before the first commit");
+
+  // A fresh lookup takes no secrets key or human-readable database name.
+  // Only the registered source and its retained history identify the point.
+  Store reopened;
+  for (int i = 0; i < 2; ++i) reopened.page({merge}, 200);
+  auto again = reopened.lookup(wait, exact);
+  check(again && again->resolved == exact, "same bookmark after old files are pruned");
 
   Store gap;
   for (int i = 0; i < 2; ++i) gap.page({second, older}, 81);
@@ -316,6 +328,14 @@ void scans(kj::WaitScope& wait) {
   auto point = store.lookup(wait, 20);
   check(point && point->resolved.through == 1 && store.inspected == std::vector{first.file},
       "late cut invalidates the old owner's log");
+
+  // The name set must stabilize even when a name has no current meaning.
+  Store unknown;
+  for (auto name : {"x", "y", "y"}) {
+    unknown.page({first}, 10);
+    unknown.pages.back().objects.push_back({databasePrefix(database) + name, 2, "v1"});
+  }
+  check(unknown.lookup(wait, 10).has_value() && unknown.next == 3, "changed name on equal-sized scans");
 
   Store changed;
   changed.page({first}, 10);
