@@ -40,6 +40,7 @@ struct ReadPlan {
   std::vector<Excluded> excluded;
   uint64_t through;  // 0 for an empty database
   std::size_t peakBufferedRecords = 0;  // compact input records retained across add() calls
+  std::size_t peakWorkingRecords = 0;  // including indexes, expansion, replay queue and output
 };
 struct ReadFailure {
   enum Reason { GAP, DUPLICATE_CUT, INVALID_FILE, PRE_CHECKSUM, POST_CHECKSUM, LIMIT };
@@ -59,8 +60,10 @@ struct Verification {
 // Two distinct cuts of one term fail even outside the chain. Apply §3's
 // higher-term lines before choosing the largest eligible snapshot and the
 // preferred covering log. Keep only planning state, never raw listing pages.
-// Consecutive equal-width logs share one input record. LIMIT refuses
-// the whole plan if retained history or the expanded result is too large.
+// Consecutive equal-width logs share one input record. For large histories
+// feed cuts and snapshots first, call beginLogs(), then feed the logs of
+// the SAME captured listing. The caller owns replayable storage. LIMIT
+// refuses the whole plan if required evidence or output is too large.
 // Never serve a partial prefix or retry a resource failure as a gap.
 //
 // On GAP start a fresh planner and list from the beginning. Report a gap
@@ -71,6 +74,7 @@ class ReadPlanner {
 public:
   virtual ~ReadPlanner() = default;
   virtual void add(std::span<const std::string_view> relativeNames) = 0;
+  virtual void beginLogs() {}  // fakes may collect both passes and resolve at finish()
   virtual std::variant<ReadPlan, ReadFailure> finish() = 0;
 };
 std::unique_ptr<ReadPlanner> newPlanner();
@@ -107,7 +111,25 @@ public:
   ReplacementFiles(std::initializer_list<ListedFile> items) {
     for (const auto& item : items) push_back(item);
   }
+  // For a bounded pass over a large listing, choose the victims before
+  // collecting the same complete evidence. Merges can only cover small
+  // logs. Keep all snapshots, including those drawing a higher-term line.
+  static ReplacementFiles forPage(std::span<const ListedFile> victims) {
+    ReplacementFiles result;
+    result.scoped = true;
+    for (const auto& item : victims) {
+      if (item.file.kind != File::SMALL_LOG) continue;
+      if (item.file.start < result.first) result.first = item.file.start;
+      if (item.file.end > result.last) result.last = item.file.end;
+    }
+    return result;
+  }
   void push_back(const ListedFile& item) {
+    if (scoped && item.file.kind == File::MERGED_LOG &&
+        (item.file.start > last || item.file.end < first)) {
+      if (item.file.term > skipped) skipped = item.file.term;
+      return;
+    }
     if (files.size() == MAX_PLANNING_RECORDS)
       throw std::length_error("too many replacement files");
     files.push_back(item);
@@ -119,9 +141,21 @@ public:
   bool empty() const { return files.empty(); }
   std::size_t size() const { return files.size(); }
   const ListedFile& operator[](std::size_t i) const { return files[i]; }
+  bool forAllFiles() const { return !scoped; }
+  void checkPage(std::span<const ListedFile> page, Term owner) const {
+    if (!scoped) return;
+    if (skipped > owner) throw std::invalid_argument("replacement above owner term");
+    for (const auto& item : page) {
+      if (item.file.kind == File::SMALL_LOG && (item.file.start < first || item.file.end > last))
+        throw std::invalid_argument("victim outside replacement query");
+    }
+  }
 
 private:
   std::vector<ListedFile> files;
+  bool scoped = false;
+  uint64_t first = UINT64_MAX, last = 0;
+  Term skipped{};
 };
 
 // Scratch space for coveredFiles. Each merge or snapshot adds at most
@@ -131,6 +165,7 @@ struct CoverageCursor {
   std::map<uint64_t, std::optional<std::size_t>> positions;
   std::vector<std::size_t> mergeOrder;
   std::size_t next = 0;
+  std::size_t peakWorkingRecords = 0;  // including all indexes, page and results
   bool valid = false;
 };
 

@@ -517,10 +517,28 @@ struct Model {
       const std::string_view page[]{name, "future"};
       planner->add(page);
     }
-    listings.insert(std::move(names));
+    const auto inserted = listings.insert(std::move(names)).second;
     auto result = planner->finish();
     check(std::holds_alternative<ReadPlan>(result), "legal publication history failed");
     auto& plan = std::get<ReadPlan>(result);
+    if (inserted) {
+      auto repeated = newPlanner();
+      for (bool logs : {false, true}) {
+        if (logs) repeated->beginLogs();
+        for (const auto& [name, body] : bucket) {
+          if (name.starts_with("log/") != logs) continue;
+          const std::string_view page[]{name, "future"};
+          repeated->add(page);
+        }
+      }
+      auto other = std::get<ReadPlan>(repeated->finish());
+      check(other.snapshot == plan.snapshot && other.logs == plan.logs && other.through == plan.through &&
+          other.cutChain == plan.cutChain && other.outsideChain == plan.outsideChain &&
+          std::is_permutation(plan.excluded.begin(), plan.excluded.end(),
+              other.excluded.begin(), other.excluded.end(), [](const Excluded& a, const Excluded& b) {
+            return a.file == b.file && a.boundary == b.boundary;
+          }), "boundary pass changed the selected history or its exclusions");
+    }
     std::string pages;
     auto error = verify(plan, [&](const File& file) {
       const auto& image = bucket.at(fileName(file));
@@ -725,6 +743,13 @@ void delayedSnapshotCut() {
   check(std::get<ReadFailure>(scan({snapshot, stalled, cut(4, t3)})).reason ==
       ReadFailure::DUPLICATE_CUT, "masked duplicate cut accepted");
 
+  // An excluded marker need not have named the new head. Once a
+  // surviving head is found, do not restart below its zero link.
+  const auto survivor = cut(1, t2);
+  auto restart = read({stalled, snapshot, survivor, first});
+  check(restart.cutChain == std::vector{survivor} &&
+      restart.outsideChain == std::vector{stalled, first}, "wrong head after excluded cut");
+
   // T5 saw T4 before the old delete landed. T3 starts too late to be
   // linked under T5 even if the missing T4 cut is recreated.
   const auto fifth = cut(2, t5, t4);
@@ -765,6 +790,170 @@ void singlePublication() {
       result.front().range == Retention::KEPT, "early deletion using an excluded merge");
 }
 
+// Two passes replay the same captured names. The first pass fixes every
+// line before deciding whether an old log can be omitted without a trace.
+void interruptedCleanup() {
+  auto add = [](ReadPlanner& planner, const File& file) {
+    auto name = fileName(file);
+    std::string_view page[]{name};
+    planner.add(page);
+  };
+  constexpr uint64_t last = 2 * MAX_PLANNING_RECORDS;
+  auto old = newPlanner(), again = newPlanner(), excluded = newPlanner();
+  std::vector<ListedFile> page;
+  size_t retired = 0, peak = 0;
+  add(*again, image(last));
+  again->beginLogs();
+  for (uint64_t i = 1; i <= last; i += 2) {
+    add(*old, small(i, i));
+    add(*again, small(i, i));
+    add(*excluded, small(i, i));
+    page.push_back({small(i, i), 1, 2});
+    if (page.size() < 1000 && i != last - 1) continue;
+    CoverageState state{};
+    state.retentionMs = 100;
+    state.replacements = ReplacementFiles::forPage(page);
+    state.replacements.push_back({image(last), 20, 120});
+    for (const auto& proof : coveredFiles(page, t1, state)) {
+      check(proof.range == Retention::EXPIRED && proof.endpoint == Retention::EXPIRED &&
+          proof.replacement.file == image(last), "odd log survived aged snapshot");
+      ++retired;
+    }
+    peak = std::max(peak, state.cursor->peakWorkingRecords);
+    page.clear();
+  }
+  check(retired == MAX_PLANNING_RECORDS && peak == 3005, "unfinished interrupted sweep");
+  add(*excluded, image(1, t2));
+  add(*excluded, image(last, t2));
+  check(std::get<ReadFailure>(excluded->finish()).reason == ReadFailure::LIMIT,
+      "summary hid exclusions behind a snapshot");
+  add(*old, image(last));
+  auto one = std::get<ReadPlan>(old->finish());
+  auto two = std::get<ReadPlan>(again->finish());
+  check(one.through == last && one.logs.empty() && two.through == last && two.logs.empty(),
+      "interrupted even-log deletion blocked takeover");
+  check(one.peakBufferedRecords == MAX_PLANNING_RECORDS && two.peakBufferedRecords == 1 &&
+      two.peakWorkingRecords == 3, "covered logs retained in log pass");
+  std::cout << "65536 odd logs plus snapshot, peak " << one.peakWorkingRecords
+            << " records in one pass, " << two.peakWorkingRecords << " in two passes, " << peak << " in coverage\n";
+
+  auto exact = newPlanner(), uncertain = newPlanner();
+  add(*exact, image(last - 2));
+  exact->beginLogs();
+  for (uint64_t i = 1; i <= last; i += 2) {
+    add(*exact, small(i, i));
+    add(*uncertain, small(i, i));
+  }
+  add(*uncertain, image(last - 2));
+  check(std::get<ReadFailure>(uncertain->finish()).reason == ReadFailure::LIMIT,
+      "summary dropped a live tail");
+  auto tail = std::get<ReadPlan>(exact->finish());
+  check(tail.logs == std::vector{small(last - 1, last - 1)} && tail.peakWorkingRecords == 6,
+      "log pass lost the exact tail or queue peak");
+
+  auto partial = newPlanner();
+  for (auto file : {image(2, t2), image(4, t2), cut(5, t3)}) add(*partial, file);
+  partial->beginLogs();
+  for (auto file : {small(1, 2), small(2, 3), merge(1, 4, t2), small(5, 6, t3)}) add(*partial, file);
+  auto plan = std::get<ReadPlan>(partial->finish());
+  check(plan.through == 6 && plan.logs == std::vector{small(5, 6, t3)} && plan.excluded.size() == 1 &&
+      plan.excluded[0].file == small(2, 3) && plan.excluded[0].boundary == image(2, t2),
+      "log pass hid an exclusion behind the selected snapshot");
+  auto invalid = [](auto f) {
+    try {
+      f();
+      return false;
+    } catch (const std::invalid_argument&) {
+      return true;
+    }
+  };
+  auto duplicate = newPlanner();
+  add(*duplicate, cut(1, t2));
+  add(*duplicate, cut(2, t2));
+  duplicate->beginLogs();
+  check(std::get<ReadFailure>(duplicate->finish()).reason == ReadFailure::DUPLICATE_CUT,
+      "lost boundary pass error");
+  auto mixed = newPlanner();
+  add(*mixed, small(1, 1));
+  check(invalid([&]() { mixed->beginLogs(); }), "log slipped into boundary pass");
+  auto twice = newPlanner();
+  twice->beginLogs();
+  check(invalid([&]() { twice->beginLogs(); }), "began another log pass");
+  check(invalid([&]() { add(*twice, image(1)); }), "late boundary accepted in log pass");
+}
+
+// A page of merged logs has only snapshot witnesses. Replay every
+// replacement for each page without ever storing the whole directory.
+void largeSweep() {
+  constexpr uint64_t n = MAX_PLANNING_RECORDS;
+  auto one = newPlanner(), two = newPlanner();
+  const auto snapshot = fileName(image(n));
+  const std::string_view last[]{snapshot};
+  two->add(last);
+  two->beginLogs();
+  auto collect = [&](std::span<const ListedFile> victims) {
+    CoverageState state{};
+    state.retentionMs = 100;
+    state.replacements = ReplacementFiles::forPage(victims);
+    for (uint64_t i = 1; i <= n; ++i) state.replacements.push_back({merge(i, i), 10, 110});
+    state.replacements.push_back({image(n), 20, 120});
+    return state;
+  };
+  size_t retired = 0, peak = 0;
+  std::vector<ListedFile> page;
+  for (uint64_t i = 1; i <= n; ++i) {
+    auto name = fileName(merge(i, i));
+    const std::string_view part[]{name};
+    one->add(part);
+    two->add(part);
+    page.push_back({merge(i, i), 10, 110});
+    if (page.size() < 1000 && i != n) continue;
+    auto state = collect(page);
+    check(state.replacements.size() == 1, "unrelated merges retained");
+    auto decisions = coveredFiles(page, t1, state);
+    for (const auto& item : decisions) {
+      check(item.range == Retention::EXPIRED && item.endpoint == Retention::EXPIRED &&
+          item.contributors.size() == 1 && item.replacement.file == image(n), "wrong paged expiry");
+    }
+    retired += decisions.size();
+    peak = std::max(peak, state.cursor->peakWorkingRecords);
+    page.clear();
+  }
+  one->add(last);
+  for (auto* planner : {one.get(), two.get()}) {
+    auto plan = std::get<ReadPlan>(planner->finish());
+    check(plan.through == n && plan.logs.empty() && plan.peakWorkingRecords == 3,
+        "merge directory failed to open from its snapshot");
+  }
+  check(retired == n && peak == 3004, "incomplete paged sweep or missing evidence peak");
+  std::cout << retired << " retired merges, peak " << peak << " records including page and indexes\n";
+
+  const ListedFile late[]{{small(64, 65), 0, 0}};
+  auto state = collect(late);
+  auto proof = coveredFiles(late, t1, state);
+  check(state.replacements.size() == 3 && proof.size() == 1 &&
+      proof[0].contributors.size() == 2 && proof[0].range == Retention::EXPIRED &&
+      proof[0].replacement.file == merge(65, 65), "lost covering merges in bounded scan");
+  auto reject = [](auto& page, auto& state) {
+    try {
+      coveredFiles(page, t1, state);
+      return false;
+    } catch (const std::invalid_argument&) {
+      return true;
+    }
+  };
+  const ListedFile other[]{{small(63, 65), 0, 0}};
+  check(reject(other, state), "out-of-scope victim used incomplete evidence");
+  auto high = collect(late);
+  high.replacements.push_back({merge(1, 10, t2), 1, 120});
+  check(reject(late, high), "skipped higher owner");
+  CoverageState scoped{ListedFile{image(100), 1, 120}};
+  scoped.retentionMs = 100;
+  scoped.replacements = ReplacementFiles::forPage(late);
+  scoped.replacements.push_back({merge(1, 60), 1, 120});
+  check(coveredFiles(late, t1, scoped).empty(), "empty scope used incidental publication");
+}
+
 void boundedHistory() {
   auto add = [](ReadPlanner& planner, const File& file) {
     auto name = fileName(file);
@@ -792,12 +981,13 @@ void boundedHistory() {
       image(UINT64_MAX - 1)});
   check(last.logs == std::vector{small(UINT64_MAX, UINT64_MAX)}, "run overflow at maximum position");
 
-  auto irregular = newPlanner(), regular = newPlanner(), retained = newPlanner();
+  auto irregular = newPlanner(), regular = newPlanner(), retained = newPlanner(), atLimit = newPlanner();
   uint64_t end = 0;
   for (uint64_t i = 1; i <= MAX_PLANNING_RECORDS; ++i) {
     const auto start = end + 1;
     end = start + i % 2;
     add(*irregular, small(start, end));
+    add(*atLimit, small(start, end));
     add(*regular, small(i, i));
     if (i <= 20'160) add(*retained, small(start, end));
     if (i == 20'160) add(*retained, image(end));
@@ -805,11 +995,15 @@ void boundedHistory() {
   auto covered = std::get<ReadPlan>(retained->finish());
   check(covered.logs.empty() && covered.peakBufferedRecords == 20'161, "wrong irregular history peak");
   std::cout << "20160 irregular covered logs, peak " << covered.peakBufferedRecords << " buffered records\n";
-  check(std::get<ReadPlan>(irregular->finish()).peakBufferedRecords == MAX_PLANNING_RECORDS,
+  check(std::get<ReadPlan>(atLimit->finish()).peakBufferedRecords == MAX_PLANNING_RECORDS,
       "input budget rejected its last record");
   add(*irregular, image(end));
   add(*regular, small(MAX_PLANNING_RECORDS + 1, MAX_PLANNING_RECORDS + 1));
-  check(std::get<ReadFailure>(irregular->finish()).reason == ReadFailure::LIMIT, "input limit ignored");
+  auto compact = std::get<ReadPlan>(irregular->finish());
+  check(compact.through == end && compact.logs.empty(), "last snapshot refused after irregular logs");
+  auto boundaries = newPlanner();
+  for (uint64_t i = 1; i <= MAX_PLANNING_RECORDS + 1; ++i) add(*boundaries, image(i));
+  check(std::get<ReadFailure>(boundaries->finish()).reason == ReadFailure::LIMIT, "input limit ignored");
   check(std::get<ReadFailure>(regular->finish()).reason == ReadFailure::LIMIT, "expansion limit ignored");
 
   auto overBudget = [](auto& page, auto& state) {
@@ -869,6 +1063,8 @@ int main() try {
   jointCoverage();
   jointModel();
   writers();
+  interruptedCleanup();
+  largeSweep();
   boundedHistory();
 } catch (const std::exception& error) {
   std::cerr << error.what() << '\n';
