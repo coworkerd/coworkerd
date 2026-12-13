@@ -77,6 +77,17 @@ struct InterruptedFlush {
 };
 using FlushCheck = std::shared_ptr<const InterruptedFlush>;
 
+class FlushRecovery {
+public:
+  virtual ~FlushRecovery() = default;
+  // Resolve only after all old I/O for this write has finished or can
+  // no longer reach disk. Cancellation of a request is insufficient.
+  virtual kj::Promise<void> settle(FlushCheck) = 0;
+  // Verify this exact database, term and position. Return the persisted
+  // whole-record size or nullopt for proven absence. Reject uncertainty.
+  virtual kj::Promise<std::optional<uint64_t>> inspect(FlushCheck) = 0;
+};
+
 class NodeUploadBudget {
 public:
   virtual ~NodeUploadBudget() = default;
@@ -90,12 +101,12 @@ public:
   // Reattach each still-outstanding record once before reopening admission.
   // Duplicate recovery of an existing charge must match without rebilling.
   virtual void recover(const Database&, Term, uint64_t number, uint64_t bytes, bool confirmed) = 0;
-  // After teardown, quiesce all old writes before probing the exact
-  // position. Only an interrupted flush that could never have left the
-  // owner yields a check. Reattach a survivor with recover(). On a proven
-  // absence return this same check. Uncertainty remains charged.
+  // Only an interrupted flush that could never have left the owner
+  // yields a check after teardown. Reconcile waits for old writes before
+  // inspecting disk. Uncertainty stays charged. The budget and recovery
+  // adapter must outlive the promise.
   virtual FlushCheck interrupted(const Database&, Term, uint64_t number) = 0;
-  virtual void discardMissing(const FlushCheck&) = 0;
+  virtual kj::Promise<void> reconcile(FlushCheck, FlushRecovery&) = 0;
 };
 std::unique_ptr<NodeUploadBudget> makeNodeUploadBudget(uint64_t limitBytes = 4ull << 30);
 

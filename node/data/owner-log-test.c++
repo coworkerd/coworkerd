@@ -524,6 +524,39 @@ void drain(kj::WaitScope& wait) {
   }
 }
 
+struct Recovery final : FlushRecovery {
+  FlushCheck expected;
+  std::vector<Disk::Gate> settling;
+  std::vector<Disk::Gate> reads;
+  std::optional<uint64_t> bytes;
+  bool quiet = false;
+
+  explicit Recovery(FlushCheck check): expected(std::move(check)) {}
+
+  kj::Promise<void> settle(FlushCheck check) override {
+    KJ_REQUIRE(check == expected);
+    if (quiet) return kj::READY_NOW;
+    auto pair = kj::newPromiseAndFulfiller<void>();
+    settling.push_back(kj::mv(pair.fulfiller));
+    return kj::mv(pair.promise);
+  }
+
+  kj::Promise<std::optional<uint64_t>> inspect(FlushCheck check) override {
+    KJ_REQUIRE(check == expected);
+    auto pair = kj::newPromiseAndFulfiller<void>();
+    reads.push_back(kj::mv(pair.fulfiller));
+    // Freeze the observed state now, even if the reply comes back late.
+    return pair.promise.then([seen = bytes]() { return seen; });
+  }
+
+  void finish(std::optional<uint64_t> finalSize, kj::WaitScope& wait) {
+    bytes = finalSize;
+    quiet = true;
+    for (auto& gate : settling) gate->fulfill();
+    wait.poll();
+  }
+};
+
 void staleAbsence(kj::WaitScope& wait) {
   auto node = makeNodeUploadBudget(recordSize);
   auto failWrite = [&]() {
@@ -536,15 +569,30 @@ void staleAbsence(kj::WaitScope& wait) {
   failWrite();
   auto old = node->interrupted(root, first, 1);
   KJ_REQUIRE(bool(old) && old->recordBytes == recordSize);
-  node->discardMissing(old);
+  Recovery disk(old);
+  disk.quiet = true;
+  auto proven = node->reconcile(old, disk).eagerlyEvaluate(nullptr);
+  auto late = node->reconcile(old, disk).eagerlyEvaluate(nullptr);
+  auto duplicate = node->reconcile(old, disk).eagerlyEvaluate(nullptr);
+  wait.poll();
+  KJ_REQUIRE(disk.reads.size() == 3);
+  disk.reads[0]->fulfill();
+  proven.wait(wait);
   failWrite();
   auto current = node->interrupted(root, first, 1);
   KJ_REQUIRE(bool(current) && current != old);
-  // A duplicate answer from the first check cannot discharge a new
-  // interrupted write even at the exact same database, term and number.
-  node->discardMissing(old);
+  // Deliver the old answer twice after a new write at the same position.
+  disk.reads[1]->fulfill();
+  late.wait(wait);
+  disk.reads[2]->fulfill();
+  duplicate.wait(wait);
   KJ_REQUIRE(!node->reserve(facet, first, 1));
-  node->discardMissing(current);
+  Recovery fresh(current);
+  fresh.quiet = true;
+  auto missing = node->reconcile(current, fresh).eagerlyEvaluate(nullptr);
+  wait.poll();
+  fresh.reads.at(0)->fulfill();
+  missing.wait(wait);
   KJ_REQUIRE(bool(node->reserve(facet, first, recordSize)));
 }
 
@@ -567,15 +615,29 @@ void interruptedFlush(kj::WaitScope& wait) {
       KJ_REQUIRE(bool(check) && check->recordBytes == recordSize && check->number == 1);
       KJ_REQUIRE(!node->interrupted(facet, first, 1) && !node->interrupted(root, nextTerm, 1));
       KJ_REQUIRE(!node->interrupted(root, first, 2));
-      if (!survived) disk.local.clear();
-      KJ_REQUIRE(!node->reserve(facet, first, 1));
-      if (disk.local.empty()) {
-        node->discardMissing(check);
-        node->discardMissing(check);
-      } else {
+      Recovery recovery(check);
+      auto uncertain = node->reconcile(check, recovery).eagerlyEvaluate(nullptr);
+      wait.poll();
+      KJ_REQUIRE(recovery.reads.empty() && !node->reserve(facet, first, 1));
+      // A queued disk write may still land after log teardown. Ensure
+      // recovery looks only after the last possible write has settled.
+      recovery.finish(survived ? std::optional<uint64_t>(recordSize) : std::nullopt, wait);
+      KJ_REQUIRE(recovery.reads.size() == 1);
+      recovery.reads[0]->reject(KJ_EXCEPTION(FAILED, "disk unavailable"));
+      auto failure = kj::runCatchingExceptions([&]() { uncertain.wait(wait); });
+      KJ_REQUIRE(failure != nullptr && !node->reserve(facet, first, 1));
+      KJ_REQUIRE(node->interrupted(root, first, 1) == check);
+      auto answer = node->reconcile(check, recovery).eagerlyEvaluate(nullptr);
+      auto repeat = node->reconcile(check, recovery).eagerlyEvaluate(nullptr);
+      wait.poll();
+      KJ_REQUIRE(recovery.reads.size() == 3);
+      recovery.reads[1]->fulfill();
+      answer.wait(wait);
+      recovery.reads[2]->fulfill();
+      repeat.wait(wait);
+      KJ_REQUIRE(!node->interrupted(root, first, 1));
+      if (survived) {
         node->recover(root, first, 1, recordSize, false);
-        node->discardMissing(check);
-        KJ_REQUIRE(!node->interrupted(root, first, 1));
         KJ_REQUIRE(!node->reserve(facet, first, 1));
         node->covered(file(root, first, 1));
       }

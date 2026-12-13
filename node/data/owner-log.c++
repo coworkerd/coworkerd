@@ -253,18 +253,30 @@ public:
     return debit.check;
   }
 
-  void discardMissing(const FlushCheck& check) override {
-    if (!check) return;
-    std::lock_guard lock(mutex);
-    auto it = accounts.find(stream(check->database, check->term));
-    if (it == accounts.end()) return;
-    auto& account = it->second;
-    auto pos = account.charges.find(check->number);
-    if (pos == account.charges.end() || pos->second.check != check ||
-        check->number <= account.confirmed) return;
-    used -= pos->second.bytes;
-    account.charges.erase(pos);
-    if (account.charges.empty()) accounts.erase(it);
+  kj::Promise<void> reconcile(FlushCheck check, FlushRecovery& disk) override {
+    if (!check) throw std::invalid_argument("missing interrupted flush");
+    return disk.settle(check).then([check, &disk]() {
+      return disk.inspect(check);
+    }).then([this, check](std::optional<uint64_t> size) {
+      // The check can race another answer or a later write at the same
+      // position. Bind either outcome to the original interruption.
+      std::lock_guard lock(mutex);
+      auto it = accounts.find(stream(check->database, check->term));
+      if (it == accounts.end()) return;
+      auto& account = it->second;
+      auto pos = account.charges.find(check->number);
+      if (pos == account.charges.end() || pos->second.check != check ||
+          check->number <= account.confirmed) return;
+      if (size) {
+        if (*size != pos->second.bytes) throw std::invalid_argument("wrong recovered record size");
+        pos->second.interrupted = false;
+        pos->second.check.reset();
+        return;
+      }
+      used -= pos->second.bytes;
+      account.charges.erase(pos);
+      if (account.charges.empty()) accounts.erase(it);
+    });
   }
 };
 
