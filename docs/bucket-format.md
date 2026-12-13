@@ -91,8 +91,12 @@ needs a fan-out level.
 
 ## 5. Reading
 
-1. A tenant's state is its manifest with the largest revision. `current` is a hint: readers start from it and
-   probe upward by name until a revision is absent.
+1. A tenant's state is the manifest with the largest revision in the tenant's manifest directory. `current` is a
+   hint: a reader lists the names after the revision it gives, in one request, and takes the largest, or that
+   revision when nothing follows it. When the hint is absent or names a revision that does not exist, the reader
+   lists the whole directory. A reader never takes a revision for the latest because the next number is absent:
+   old revisions are pruned, and a number below the kept ones can be created again by a writer that was late
+   (section 6.1).
 2. A tenant with a deleted mark has no state, whatever its directory still holds.
 3. A hostname belongs to a tenant when both hold: the claim with the largest sequence names that tenant and a
    claim number, and that tenant's current manifest lists the hostname with the same claim number. Otherwise the
@@ -118,7 +122,12 @@ manifest revision:
    namespaces (created once). Confirm that every hash the revision refers to exists below this tenant's own
    directory.
 2. Commit: create revision "last plus one" only if absent. If another writer was first, read again, compute
-   again, try again. The create is the commit: a change takes effect as a whole or not at all.
+   again, try again. The create of the next revision is the commit: a change takes effect as a whole or not at
+   all. After a create that succeeded, the writer confirms that the revision before it is still the object it
+   computed from (the same ETag; a revision carries its writer's value of section 7.1, so two writers never
+   produce equal bytes). If it is not, the writer was late and its number lies below the revisions that are
+   kept: the change did not happen. It writes neither `current` nor a change-list entry, answers with a conflict
+   and removes the object it created.
 3. After: create the claims of hostnames this revision added (section 6.2); write `current`; append a change-list
    entry. Only then is the request answered as done.
 
@@ -130,9 +139,16 @@ What an interrupted change leaves behind is harmless:
 | A namespace registered | A registration nobody refers to, with no data below it | The sweep, when old enough |
 | The revision committed, a claim not yet created | A listed hostname without its claim; it is not routed | The tenant's next write completes or removes it |
 | The revision committed, no change-list entry | Nodes do not know yet | The caller's retry; the nodes' periodic recheck |
+| A late create below the kept revisions | A revision no reader takes | The writer itself; otherwise the next pruning |
 
 Several control planes meet in one place only: the next revision of the same tenant. Each writes its own
 change-list sequence.
+
+Old revisions are pruned from the smallest number upward, without leaving one out, and never the latest two; a
+pruning also removes whatever else lies below the revisions it keeps. So what is missing is always the oldest
+part of the directory. The two rules above rest on that: the largest revision is always a real one, and a late
+create can succeed only below every kept revision, where its writer finds the revision before it gone or
+replaced.
 
 A program that rewrites whole objects (the control plane, the internal tool) refuses to write when the bucket
 has a registered feature it does not know, because it would drop that feature's fields. In objects that are
@@ -305,7 +321,8 @@ accept both forms for the retention time (at most 31 days, for usage). Three rul
 
 These can change without touching existing objects: how often a node reads the change list and rechecks its
 tenants; how long change-list entries are kept and how many changes one entry carries; how many old manifest
-revisions are kept; cache sizes and whether loaded manifests are also kept on local disk; how often the sweep
-runs and how old an unreferenced object must be; how long the registration of a deleted namespace is kept; a
-waiting time before purging; whether the id of a deleted tenant is ever released (0.7.0: never; if a later
-version offers it, the registration is removed first and the deleted mark after it); every quota and limit.
+revisions are kept, above the latest two and in the order section 6.1 gives; cache sizes and whether loaded
+manifests are also kept on local disk; how often the sweep runs and how old an unreferenced object must be; how
+long the registration of a deleted namespace is kept; a waiting time before purging; whether the id of a deleted
+tenant is ever released (0.7.0: never; if a later version offers it, the registration is removed first and the
+deleted mark after it); every quota and limit.
