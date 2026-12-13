@@ -146,13 +146,16 @@ public:
   // of a fresh create. Compare the full ordered list and epochs, including
   // protected restarts and excluding retired ids. Fail on uncertainty.
   virtual kj::Promise<bool> membershipCurrent(Shard, std::span<const Member> expected) = 0;
-  // Dispatch immediately after the validation above. If dispatch is
-  // deferred, repeat that validation for a fresh proposal before sending
-  // and check the original lease and process identity again.
-  // Only true for this exact proposal. On a lost reply read the actual
-  // bytes at the same key. An uncertain result fails the call. Retry
-  // with the same record, including its nonce, even after WAITING.
-  virtual kj::Promise<bool> createTerm(TermRecord) = 0;
+  enum class Creation { MATCH, CONFLICT, STALE_MEMBERSHIP };
+  // An absent key can win only with proof that the expected ordered
+  // membership and epochs hold at acceptance, including delayed writes.
+  // A pre-dispatch read alone cannot supply this proof. Reject uncertainty
+  // before sending if the adapter cannot cover the acceptance window.
+  // A present key is decided by its exact bytes, including after a lost
+  // reply. Never re-evaluate its list or count. With no expected snapshot
+  // this is a read-back only and must not recreate a purged key.
+  virtual kj::Promise<Creation> createTerm(TermRecord,
+      std::optional<std::span<const Member>> expected) = 0;
   virtual kj::Promise<Start> createStart(Shard, uint64_t term, Start) = 0;
   // Reads return nullopt only for a confirmed absence. A malformed
   // known record or an uncertain read must reject the promise.

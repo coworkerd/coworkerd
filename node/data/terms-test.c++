@@ -204,21 +204,31 @@ struct Client: TermStore, OwnerDrain {
     if (it == bucket.terms.begin()) co_return std::nullopt;
     co_return (--it)->second;
   }
+  bool matches(std::span<const Member> expected) const {
+    if (std::ranges::any_of(expected, [&](auto& m) { return bucket.retired.contains(m.nodeId); })) return false;
+    return !bucket.currentMembers || std::ranges::equal(expected, *bucket.currentMembers);
+  }
   kj::Promise<bool> membershipCurrent(Shard shard, std::span<const Member> expected) override {
     check(shard == SHARD, "refreshed another shard");
     co_await step("membership");
-    if (std::ranges::any_of(expected, [&](auto& m) { return bucket.retired.contains(m.nodeId); })) co_return false;
-    co_return !bucket.currentMembers || std::ranges::equal(expected, *bucket.currentMembers);
+    co_return matches(expected);
   }
-  kj::Promise<bool> createTerm(TermRecord next) override {
+  kj::Promise<Creation> createTerm(TermRecord next, std::optional<std::span<const Member>> expected) override {
     co_await step("term");
     check(checks && std::ranges::find(trace, "marker") != trace.end(), "unguarded create");
-    auto [it, created] = bucket.terms.emplace(next.number, next);
+    if (!bucket.terms.contains(next.number)) {
+      if (!expected) co_return Creation::CONFLICT;
+      if (!matches(*expected)) co_return Creation::STALE_MEMBERSHIP;
+      bucket.terms.emplace(next.number, next);
+      if (abandoned()) co_await kj::Promise<void>(kj::NEVER_DONE);
+      if (!loseReply) co_return Creation::MATCH;
+    }
     if (abandoned()) co_await kj::Promise<void>(kj::NEVER_DONE);
-    if (created && !loseReply) co_return true;
     // Read back the actual winner even if a later term has since won.
     co_await step("readBack");
-    co_return encodeTerm(it->second, FORMAT) == encodeTerm(next, FORMAT);
+    auto it = bucket.terms.find(next.number);
+    co_return it != bucket.terms.end() && encodeTerm(it->second, FORMAT) == encodeTerm(next, FORMAT)
+        ? Creation::MATCH : Creation::CONFLICT;
   }
   kj::Promise<Start> createStart(Shard shard, uint64_t n, Start start) override {
     co_await step((start == Start::OPEN ? "open" : "void") + std::to_string(n));
@@ -814,6 +824,40 @@ void concurrentClaims(kj::WaitScope& wait) {
     check(task.wait(wait).status == Takeover::SUPERSEDED && bucket.releases.empty(),
         "old acquisition survived stopConfirming");
   }
+}
+
+void membershipAtCreation(kj::WaitScope& wait) {
+  Replies replies;
+  Bucket bucket;
+  bucket.currentMembers = std::vector{A};
+  auto firstGate = kj::newPromiseAndFulfiller<void>();
+  Pause first(bucket, firstGate, "term");
+  auto stale = takeOver(first, replies, proposal(A), {A}, {});
+  check(!stale.poll(wait) && first.paused, "missing delayed solo create");
+  bucket.currentMembers = std::vector{A, B, C, D};
+  auto secondGate = kj::newPromiseAndFulfiller<void>();
+  Pause second(bucket, secondGate, "term");
+  auto full = proposal(A, {"b", "c", "d"});
+  full.nonce[0] = 'f';
+  auto current = takeOver(second, replies, full, *bucket.currentMembers, {});
+  check(!current.poll(wait) && second.paused, "missing competing create");
+  firstGate.fulfiller->fulfill();
+  check(stale.wait(wait).status == Takeover::INELIGIBLE && bucket.terms.empty() && bucket.starts.empty(),
+      "stale solo proposal won after three members joined");
+  secondGate.fulfiller->fulfill();
+  check(current.wait(wait).status == Takeover::OPEN && bucket.terms.at(1) == full,
+      "fresh proposal could not win");
+
+  auto retryGate = kj::newPromiseAndFulfiller<void>();
+  Pause retry(bucket, retryGate, "term");
+  auto reread = takeOver(retry, replies, full, *bucket.currentMembers, {});
+  check(!reread.poll(wait) && retry.paused, "missing read-back window");
+  bucket.live = false;
+  bucket.terms.clear();
+  bucket.starts.clear();
+  retryGate.fulfiller->fulfill();
+  check(reread.wait(wait).status == Takeover::SUPERSEDED && bucket.terms.empty(),
+      "read-back recreated a purged term");
 }
 
 void retryAfterChange(kj::WaitScope& wait) {
@@ -1469,6 +1513,7 @@ int main() {
     fewerEligiblePartners(wait);
     recoveryProof(wait);
     concurrentClaims(wait);
+    membershipAtCreation(wait);
     retryAfterChange(wait);
     delayed(wait);
     retirementRace(wait);

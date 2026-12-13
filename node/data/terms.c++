@@ -406,7 +406,10 @@ kj::Promise<std::optional<Takeover::Status>> claim(TermStore& store, const TermR
   // The earlier eligibility check may predate a slow marker check or
   // drain. No intervening await between the fresh snapshot and dispatch.
   if (!retry && !(co_await store.membershipCurrent(next.shard, members))) co_return Takeover::INELIGIBLE;
-  if (store.fenced(next) || !(co_await store.createTerm(next))) co_return Takeover::SUPERSEDED;
+  if (store.fenced(next)) co_return Takeover::SUPERSEDED;
+  auto created = co_await store.createTerm(next, retry ? std::nullopt : std::optional(members));
+  if (created == TermStore::Creation::STALE_MEMBERSHIP) co_return Takeover::INELIGIBLE;
+  if (created != TermStore::Creation::MATCH) co_return Takeover::SUPERSEDED;
   if (!(co_await store.active(next.shard))) co_return Takeover::NAMESPACE_GONE;
   co_return std::nullopt;
 }
