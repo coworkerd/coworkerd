@@ -22,6 +22,7 @@
 namespace coworkerd {
 
 class WebSocketPolicyReports;
+class WebSocketPeerSplice;
 class ManagedSocketWriteSlot;
 
 struct InvocationAttempt {
@@ -44,6 +45,29 @@ inline kj::Promise<InvocationAttempt> retryStaleDurablePeerOpen(kj::Promise<Invo
   co_return attempt;
 }
 
+// A distinct observation for each open. A retry must never make a delayed
+// acknowledgment from the previous session current again.
+class RemoteSocketOffer final {
+public:
+  explicit RemoteSocketOffer(std::string nonce): nonce(std::move(nonce)) {}
+  bool bind(std::weak_ptr<const uint64_t> generation) {
+    std::lock_guard lock(mutex);
+    if (session || generation.expired()) return false;
+    session.emplace(std::move(generation));
+    return true;
+  }
+  bool current(uint64_t signingGeneration) const {
+    std::lock_guard lock(mutex);
+    auto live = session ? session->lock() : nullptr;
+    return live && *live == signingGeneration;
+  }
+  const std::string nonce;
+  std::shared_ptr<WebSocketPeerSplice> splice;
+private:
+  mutable std::mutex mutex;
+  std::optional<std::weak_ptr<const uint64_t>> session;
+};
+
 struct RemotePeerObject {
   std::string namespaceId, objectId, className, database;
   std::string callerNamespaceId, callerObjectId;
@@ -52,6 +76,7 @@ struct RemotePeerObject {
   uint64_t shardEpoch;
   uint16_t hops;
   std::optional<double> sqlDeadline;
+  std::shared_ptr<RemoteSocketOffer> socketOffer;
 };
 
 // Owned cross-thread payload for one remote placement attempt executed by an

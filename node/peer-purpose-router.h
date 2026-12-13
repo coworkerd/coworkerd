@@ -7,7 +7,6 @@
 #include <kj/compat/http.h>
 #include <kj/io.h>
 
-#include <fcntl.h>
 #include <strings.h>
 
 #include <deque>
@@ -166,79 +165,6 @@ private:
   const kj::HttpHeaderTable& headerTable;
   const uint status;
   const kj::StringPtr text;
-};
-
-// The peer listener of a node whose control loop accepts the peers' connections itself (no forwarding loop does): a
-// Cap'n Proto CONNECT whose purpose has an owner (PeerPurposeRouter) goes to that owner's loop before it is answered,
-// the way the forwarding loops hand it on (forwarding-loop.c++, servePeerConnection); one whose purpose needs an owner
-// that has not registered is answered 503 (peerPurposeNeedsOwner). Everything else `serve` answers here. Made, used and
-// destroyed on the loop of `server`.
-class RoutedPeerListener final: private kj::TaskSet::ErrorHandler {
-public:
-  struct Routing {
-    std::shared_ptr<PeerPurposeRouter> router;
-    // A routed CONNECT takes a slot here, or it is refused with 503. None: no bound (tests).
-    std::shared_ptr<PeerInboundSessionBudget> budget;
-    // The routed socket is counted here as PEER_INBOUND while it lives. None: not counted (tests).
-    std::shared_ptr<InvocationSocketBudget> sockets;
-    // The table of `server`: the handed-on request's headers point into it, so it lives as long as they do.
-    std::shared_ptr<const kj::HttpHeaderTable> headerTable;
-    kj::Function<kj::Own<kj::HttpService>(kj::AsyncIoStream&)> serve;
-  };
-  RoutedPeerListener(kj::HttpServer& server, Routing routing): server(server), routing(kj::mv(routing)) {}
-  KJ_DISALLOW_COPY_AND_MOVE(RoutedPeerListener);
-
-  // Ends only with a failure of the listener.
-  kj::Promise<void> listen(kj::ConnectionReceiver& listener) {
-    for (;;) connections.add(serve(co_await listener.accept()));
-  }
-
-  // One connection, until it ends or has been handed on.
-  kj::Promise<void> serve(kj::Own<kj::AsyncIoStream> stream) {
-    std::shared_ptr<PeerSocketInbox> inbox;
-    std::unique_ptr<PeerInboundSessionBudget::Slot> slot;
-    kj::OwnFd fd;
-    kj::Maybe<kj::HttpServer::SuspendedRequest> suspended;
-    auto factory = [&](kj::HttpServer::SuspendableRequest& request) -> kj::Maybe<kj::Own<kj::HttpService>> {
-      if (request.method.is<kj::HttpConnectMethod>() && request.url == "coworkerd-peer") {
-        const auto purpose = peerHeader(request.headers, PEER_PURPOSE_HEADER);
-        auto owner = routing.router->ownerFor(purpose);
-        if (!owner && peerPurposeNeedsOwner(purpose)) {
-          return kj::heap<RejectPeerConnect>(*routing.headerTable, 503, "Service Unavailable");
-        }
-        KJ_IF_SOME(raw, stream->getFd()) {
-          if (owner) {
-            if (routing.budget && !(slot = routing.budget->tryAcquirePending())) {
-              return kj::heap<RejectPeerConnect>(*routing.headerTable, 503, "Service Unavailable");
-            }
-            int copy = -1;
-            KJ_SYSCALL(copy = fcntl(raw, F_DUPFD_CLOEXEC, 0));
-            fd = kj::OwnFd(copy);
-            inbox = std::move(owner);
-            suspended = request.suspend();
-            return kj::none;
-          }
-        }
-      }
-      return routing.serve(*stream);
-    };
-    co_await server.listenHttpCleanDrain(*stream, kj::mv(factory));
-    KJ_IF_SOME(request, suspended) {
-      std::unique_ptr<InvocationSocketCredit> credit;
-      if (routing.sockets) credit = std::make_unique<InvocationSocketCredit>(routing.sockets, InvocationSocket::PEER_INBOUND);
-      // This loop deregisters and closes its descriptor of the socket before the owner's loop registers the copy. An
-      // owner that takes nothing more drops it, and the peer dials again.
-      stream = nullptr;
-      inbox->push(PeerHandoffSocket{kj::mv(fd), std::move(credit), std::move(slot), routing.headerTable, kj::mv(request)});
-    }
-  }
-
-private:
-  void taskFailed(kj::Exception&&) override {}
-
-  kj::HttpServer& server;
-  Routing routing;
-  kj::TaskSet connections{*this};
 };
 
 }  // namespace coworkerd

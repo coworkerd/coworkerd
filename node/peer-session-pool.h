@@ -138,11 +138,17 @@ public:
         }).eagerlyEvaluate(nullptr);
   }
 
+  // Only CONTROL checks this weak observation. It never needs to retain or
+  // call the loop's RPC session to validate an outstanding handoff.
+  std::weak_ptr<const uint64_t> handoffSigningGeneration() const { return handoffs; }
+  void retireHandoffs() { handoffs.reset(); }
+
   bool isDisconnected() const { return disconnected; }
 
   bool markDisconnected() {
     if (disconnected) return false;
     disconnected = true;
+    retireHandoffs();
     return true;
   }
   // A page of a tail did not come in time: the session is not used for tails any more (DurableTailConnection).
@@ -153,6 +159,7 @@ private:
   // Destroy disconnectWatch -> peer -> rpcSystem -> stream -> connector -> address -> socketCredit.
   const uint64_t generation;
   const uint64_t signingGeneration;
+  std::shared_ptr<const uint64_t> handoffs = std::make_shared<const uint64_t>(signingGeneration);
   const double openedAt;
   const std::string memberIdentity;
   std::unique_ptr<InvocationSocketCredit> socketCredit;
@@ -381,7 +388,7 @@ public:
       const auto* current = view->member(targetServerId);
       const std::string latestIdentity = current ? current->memberIdentity() : std::string();
       if (state.memberIdentity != latestIdentity || state.signingGeneration != signingGen) {
-        state.connection = kj::none;
+        state.retireConnection();
         state.connecting = kj::none;
         state.connectingSettled = false;
         state.stale = false;
@@ -408,7 +415,7 @@ public:
     auto& state = peerStates[targetServerId];
     const auto signingGen = authClient.currentSigningGeneration();
     if (state.memberIdentity != memberIdentity || state.signingGeneration != signingGen) {
-      state.connection = kj::none;
+      state.retireConnection();
       state.connecting = kj::none;
       state.connectingSettled = false;
       state.stale = false;
@@ -419,7 +426,7 @@ public:
     bool clearedConnection = false;
     KJ_IF_SOME(connection, state.connection) {
       if (!state.stale && !connection->isDisconnected()) return connection.addRef();
-      state.connection = kj::none;
+      state.retireConnection();
       clearedConnection = true;
     }
     state.stale = false;
@@ -538,6 +545,13 @@ private:
   };
 
   struct PeerState: PeerConnectionReuse<PeerSession> {
+    // An in-flight dispatcher may still hold the old session after the pool
+    // replaces it. Let that RPC finish, but forbid a new socket transfer.
+    void retireConnection() {
+      KJ_IF_SOME(session, connection) { session->retireHandoffs(); }
+      connection = kj::none;
+    }
+
     kj::Maybe<kj::ForkedPromise<kj::Rc<PeerSession>>> connecting;
     // The attempt in `connecting` has settled. Its fork is released by the next
     // getSession(), reconcileDirectory(), or a next-turn cleanup task, never

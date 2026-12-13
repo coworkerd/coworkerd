@@ -272,7 +272,65 @@ void backendUploadDisconnect(kj::WaitScope& wait) {
   pending.wait(wait);
   KJ_REQUIRE(refusal.headers == 1 && refusal.bytes == "abc" && refusal.completed == 1 && !refusal.aborted);
 }
+void retireUpgradeDispatcher(kj::WaitScope& wait) {
+  class Dispatcher final: public coworkerd::v1::rpc::EventDispatcher::Server {
+  public:
+    explicit Dispatcher(bool& retired): retired(retired) {}
+    ~Dispatcher() { retired = true; }
+  private:
+    bool& retired;
+  };
+  class Upgrade final: public kj::HttpService {
+  public:
+    kj::Promise<void> request(kj::HttpMethod, kj::StringPtr, const kj::HttpHeaders& headers,
+        kj::AsyncInputStream&, Response& response) override {
+      auto& receiver = KJ_ASSERT_NONNULL(kj::dynamicDowncastIfAvailable<
+          capnp::HttpOverCapnpFactory::WebSocketReceiver>(response));
+      auto pipe = kj::newWebSocketPipe();
+      receiver.takeWebSocket(headers, kj::mv(pipe.ends[0]));
+      return kj::READY_NOW;
+    }
+  };
+  State state;
+  Errors errors;
+  kj::TaskSet tasks(errors);
+  kj::TimerImpl timer(kj::origin<kj::TimePoint>());
+  kj::HttpHeaderTable table;
+  Input input;
+  Response client(state);
+  {
+    bool declined = false;
+    coworkerd::OpenEvent rejected{kj::heap<Dispatcher>(declined), kj::READY_NOW};
+    coworkerd::HttpRelayHooks upgrade;
+    upgrade.webSocket = [](kj::HttpHeaders, kj::Own<kj::WebSocket>) -> kj::Promise<void> {
+      KJ_FAIL_REQUIRE("ordinary response unexpectedly upgraded");
+    };
+    coworkerd::relayExecutionHttp(tasks, kj::heap<Backend>(state, Backend::KNOWN), std::move(rejected), nullptr,
+        timer, kj::HttpMethod::GET, kj::str("http://test/"), kj::HttpHeaders(table), input, client,
+        std::move(upgrade)).wait(wait);
+    KJ_REQUIRE(declined && state.backendDestroyed == 0 && state.bytes == "abc",
+        "the ordinary response retained the dispatcher until backend settlement");
+    state.release->fulfill();
+    tasks.onEmpty().wait(wait);
+  }
+  bool retired = false, settled = false;
+  auto adopted = kj::newPromiseAndFulfiller<void>();
+  coworkerd::OpenEvent opened{kj::heap<Dispatcher>(retired), kj::READY_NOW};
+  coworkerd::HttpRelayHooks hooks;
+  hooks.webSocket = [&](kj::HttpHeaders, kj::Own<kj::WebSocket> socket) {
+    return adopted.promise.attach(kj::mv(socket));
+  };
+  hooks.webSocketSettled = [&](const kj::Exception* error) { KJ_REQUIRE(!error); settled = true; };
+  auto exchange = coworkerd::relayExecutionHttp(tasks, kj::heap<Upgrade>(), std::move(opened), nullptr,
+      timer, kj::HttpMethod::GET, kj::str("http://test/"), kj::HttpHeaders(table), input, client, std::move(hooks));
+  KJ_REQUIRE(!exchange.poll(wait) && settled);
+  KJ_REQUIRE(retired, "the adopted socket retained the ordinary dispatcher after backend settlement");
+  adopted.fulfiller->fulfill();
+  exchange.wait(wait);
+}
+
 void executionLifecycle(kj::WaitScope& wait) {
+  retireUpgradeDispatcher(wait);
   for (uint status: {200u, 503u}) for (int scenario = 0; scenario < 6; ++scenario) {
     State state;
     state.status = status;

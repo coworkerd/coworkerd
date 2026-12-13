@@ -263,9 +263,9 @@ export async function acceptingBindingUpgrade(cluster) {
 }
 
 
-// Compare the shared lease with CONTROL while preserving the kernel's separate
-// 30-second ceiling after each child's own response.
-export async function acceptingBindingTreeLease(cluster, loops = 2) {
+// Check the shared lease and the kernel's separate 30-second ceiling after each
+// child's own response.
+export async function acceptingBindingTreeLease(cluster) {
   const node = cluster.nodes[0];
   const tenant = await cluster.tenant('accepting-binding-tree-lease');
   await cluster.deploy(tenant, 'child', `
@@ -341,9 +341,9 @@ export async function acceptingBindingTreeLease(cluster, loops = 2) {
   const response = await fetch(url, { headers: { connection: 'close' },
     signal: AbortSignal.any([cluster.signal, AbortSignal.timeout(45000)]) });
   assert.equal(response.status, 200);
-  const owner = loops ? Number(response.headers.get('x-coworkerd-forwarding-loop')) + 1 : 0;
-  if (loops) assert.ok(owner === 1 || owner === 2);
-  else assert.equal(response.headers.get('x-coworkerd-forwarding-loop'), null);
+  const loop = response.headers.get('x-coworkerd-forwarding-loop');
+  assert.match(loop ?? '', /^[01]$/);
+  const owner = Number(loop) + 1;
   assert.equal(await response.text(), 'started\n["done"]');
   assert.ok(performance.now() - start >= 5000);
   const state = await cluster.state(node);
@@ -380,7 +380,7 @@ export async function acceptingBindingTreeLease(cluster, loops = 2) {
   if (wait > 0) await delay(wait, undefined, { signal: cluster.signal });
   assert.deepEqual(await markers(), ['answered', 'registered', 'within'],
     'the shared tree end cancels work that would still fit the child response ceiling');
-  console.log(JSON.stringify({ forwardingLoops: loops, insideOwnCeiling: 'completed',
+  console.log(JSON.stringify({ forwardingLoops: 2, insideOwnCeiling: 'completed',
     clientDeparture: 'within marker completed; after-tree marker absent' }));
 
 }
