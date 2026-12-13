@@ -147,8 +147,14 @@ export async function nodeStateSummary(cluster) {
     const nodeListCli = await cluster.runCowctl(['node', 'list'], { cwd: adminCliDir, token: cluster.admin });
     assert.match(nodeListCli, /unreachable at .*: object store could not be read since /);
     assert.match(nodeListCli, /last known \(summary .* old\): coworkerd /);
+    await cluster.startStorage();
+    storageStopped = false;
   } finally {
-    if (storageStopped) await cluster.compose(['start', 'storage']);
+    if (storageStopped) {
+      await cluster.startStorage({ waitForReady: false }).catch(error => {
+        console.error(`Failed to restart storage during cleanup: ${error.message}`);
+      });
+    }
   }
 
   // 4. After store recovers, reachable transitions back to true and proxy still saw zero blocked calls.
