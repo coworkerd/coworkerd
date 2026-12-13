@@ -14,7 +14,7 @@
 #include <string>
 #include <vector>
 
-// docs/durable-data-format.md §§4.2, 4.4, 5, 6.5, 8, 10, 12. Defaults are a
+// docs/durable-data-format.md §§2, 4.2, 4.4, 5, 6.5, 8, 10, 12. Defaults are a
 // 30 s upload interval, 64 small logs or 32 MiB for a merge, and a snapshot
 // at max(database bytes, 4 MiB) of logs selected by the reader.
 namespace coworkerd::data {
@@ -84,6 +84,16 @@ public:
   virtual kj::Promise<MultipartCandidates> multipart(Database, std::string keyMarker,
       std::string uploadIdMarker) = 0;
   virtual kj::Promise<void> remove(FileKey) = 0;
+
+  // Facets only. Both operations require FacetKey{database, true} with a
+  // nonzero number. Create only if absent. Probe that exact immutable mark
+  // after a conflict or lost reply. Only a definite absence returns false.
+  virtual kj::Promise<CreateResult> markFacetDeleted(FacetKey) = 0;
+  virtual kj::Promise<bool> facetDeleted(FacetKey) = 0;
+  // One full listed key under this nonzero database's exact slash-terminated
+  // databasePrefix. Reject any other path. Preserve the key verbatim, even
+  // when it cannot be parsed as a FileKey. Never remove registry entries.
+  virtual kj::Promise<void> removeFacetObject(Database, std::string listedKey) = 0;
 };
 
 // The ObjectStore outlives the adapter and its operations.
@@ -117,6 +127,16 @@ public:
   // A nonzero retention period requires a reliable start time. Zero needs
   // none. Recheck lease before each deletion. Await before reusing carry.
   kj::Promise<void> prune(std::vector<ListedObject> page, CoverageState& carry);
+
+  // The owner requests deletion of this instance's assigned facet. Reject
+  // database zero before I/O. Confirm the .deleted mark before any cleanup.
+  // Missing or uncertain evidence stops the sweep. Unlike ordinary pruning,
+  // the mark covers the entire directory, including unknown and late names.
+  // List without a delimiter, one page at a time. Confirm the latest term
+  // after the mark and before deletion. Check the lease immediately before
+  // every mutation, including the mark and retries. Preserve the mark and
+  // registration so a repeat can sweep late arrivals under the same number.
+  kj::Promise<void> deleteFacet();
 
 private:
   struct State;

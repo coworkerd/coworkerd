@@ -55,9 +55,9 @@ public:
   virtual kj::Promise<void> flush(const Commit&) = 0;
   // Skip database zero. The adapter assigns the facet number and retains
   // its parent number and name. It creates the entry only if absent and
-  // checks the exact entry on retry. It marks deletion before removing
-  // files. Until registration succeeds, expose no commits from this facet
-  // through send, retransmission or unuploaded, including later commits.
+  // checks the exact entry on retry. Until registration succeeds, expose
+  // no commits through send, retransmission or unuploaded. The owner
+  // initiates deletion separately through Uploader::deleteFacet (§§2, 5).
   virtual kj::Promise<void> ensureFacet(Database, Term) = 0;
   virtual kj::Promise<void> send(std::string partner, const Commit&) = 0;
   virtual void uploaded(std::string partner, const Database&, Term, uint64_t through) = 0;
