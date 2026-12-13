@@ -52,8 +52,7 @@ async function inspectContainer(runner, containerId) {
 // while leaving `storage` stopped. Start only the storage service without
 // dependencies, verify container state (retrying once via `docker start` with
 // full Compose output logged), and wait until its S3 port accepts connections
-// (SeaweedFS 4.48's resumed single-node master waits a randomized Raft
-// election timeout of 10-20 s without `-master.peers=none`).
+// (keeping a generous timeout for slow restarts on busy CI runners).
 export async function startStoppedStorage(runner, {
   service = 'storage',
   probeService = 'apiserver',
