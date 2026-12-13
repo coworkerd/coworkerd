@@ -177,11 +177,12 @@ kj::Promise<void> registerNew(TenantStorage& storage, NamespaceStore& store, con
       // for. A new base needs a distinct introduction even if Edit
       // returns the same registration and the old one is still young.
       co_await replaceRegistration(store, edit.manifest, entry);
-    } else if (mode == Preparation::FIRST) {
-      KJ_REQUIRE(co_await store.registerOnce(entry), "namespace id already in use");
-    } else {
+    } else if (mode != Preparation::FIRST || !(co_await store.registerOnce(entry))) {
       auto found = co_await store.registration(entry.namespaceId);
       KJ_REQUIRE(found.has_value() && matches(*found, entry), "invalid pending registration");
+      // Interrupted preparation can leave the same registration behind
+      // without ever dispatching a create. It belongs to that proposal.
+      if (mode == Preparation::FIRST) co_await replaceRegistration(store, edit.manifest, entry);
     }
     for (;;) {
       auto age = co_await storage.ageMs(NamespaceKey{entry.namespaceId, false});
@@ -282,24 +283,24 @@ bool matches(const Claim& a, const Claim& b) {
 // time afterwards, even if an intervening winner has already released.
 kj::Promise<void> prepareClaims(ClaimStore& store, const Manifest& base, Revision& edit) {
   auto additions = edit.manifest.hostnames;
-  for (auto& [host, number]: additions) {
+  for (auto& [host, pair]: additions) {
     KJ_REQUIRE(!store.isDefaultHostname(host), "default hostname cannot be claimed");
   }
-  for (auto& [host, number]: base.hostnames) {
+  for (auto& [host, pair]: base.hostnames) {
     if (auto it = additions.find(host); it != additions.end()) {
-      KJ_REQUIRE(it->second == number, "cannot replace a listed claim number");
+      KJ_REQUIRE(it->second == pair, "cannot replace a listed claim number or sequence");
       additions.erase(it);
     }
   }
   std::erase_if(edit.claims, [&](const Claim& claim) {
     auto it = base.hostnames.find(claim.hostname);
-    return claim.tenantId == base.tenantId && it != base.hostnames.end() && it->second == claim.number &&
+    return claim.tenantId == base.tenantId && it != base.hostnames.end() && it->second.number == claim.number &&
         edit.manifest.hostnames.contains(claim.hostname);
   });
   for (auto& claim: edit.claims) {
     auto it = additions.find(claim.hostname);
     KJ_REQUIRE(it != additions.end() && claim.tenantId == base.tenantId && !claim.number.empty() &&
-        claim.number == it->second, "claim does not match a new pair");
+        claim.number == it->second.number, "claim does not match a new pair");
     additions.erase(it);
     auto last = co_await store.largest(claim.hostname);
     claim.sequence = 1;
@@ -309,6 +310,7 @@ kj::Promise<void> prepareClaims(ClaimStore& store, const Manifest& base, Revisio
       KJ_REQUIRE(last->sequence != UINT64_MAX && last->number != claim.number, "invalid next claim");
       claim.sequence = last->sequence + 1;
     }
+    edit.manifest.hostnames.at(claim.hostname).sequence = claim.sequence;
   }
   KJ_REQUIRE(additions.empty(), "missing hostname claim");
 }
@@ -332,7 +334,8 @@ kj::Promise<bool> finishClaim(ClaimStore& store, const Claim& claim) {
       // next sequence. Never remove that new pair, even on a retry.
       while (!(co_await store.removePair(claim))) {
         auto current = co_await store.current(claim.tenantId);
-        if (!current || !ownsHostname(claim, *current)) break;
+        if (!current || !ownsHostname(claim, *current) ||
+            current->hostnames.at(claim.hostname).sequence != claim.sequence) break;
       }
       co_return false;
     }
@@ -447,9 +450,11 @@ kj::Promise<CommitResult> TenantStore::commit(std::string id, Edit edit, std::op
       }
     } else {
       bool reload = false;
-      for (auto& [host, number]: base.hostnames) {
-        auto claim = co_await s.claims.largest(host);
-        if (claim && claim->tenantId == id && claim->number == number) continue;
+      for (auto& [host, pair]: base.hostnames) {
+        KJ_REQUIRE(pair.sequence > 0, "missing original claim sequence");
+        auto claim = co_await s.claims.readClaim(host, pair.sequence);
+        state::Claim expected{host, id, pair.number, pair.sequence};
+        if (claim && matches(*claim, expected)) continue;
         auto result = co_await state::repairHostname(s.claims, id, host);
         KJ_REQUIRE(result != state::ClaimResult::PENDING, "unresolved hostname");
         reload = true;

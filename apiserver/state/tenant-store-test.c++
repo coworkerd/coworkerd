@@ -19,21 +19,28 @@ bool verifyContent(const CodeObject& object) {
 
 bool ownsHostname(const Claim& claim, const Manifest& m) {
   auto it = m.hostnames.find(claim.hostname);
-  return m.tenantId == claim.tenantId && it != m.hostnames.end() && it->second == claim.number;
+  return m.tenantId == claim.tenantId && it != m.hostnames.end() &&
+      it->second == HostnamePair{claim.number, claim.sequence};
 }
 
 kj::Promise<ClaimResult> repairHostname(ClaimStore& store, std::string id, std::string host) {
-  auto last = co_await store.largest(host);
   auto ours = co_await store.current(id);
   if (!ours || !ours->hostnames.contains(host)) co_return ClaimResult::RELEASED;
-  Claim c{host, id, ours->hostnames.at(host), last ? last->sequence + 1 : 1};
-  if (last) {
+  auto pair = ours->hostnames.at(host);
+  Claim c{host, id, pair.number, pair.sequence};
+  auto original = co_await store.readClaim(host, c.sequence);
+  if (original) {
+    if (ownsHostname(*original, *ours)) co_return ClaimResult::CLAIMED;
+    auto last = co_await store.largest(host);
+    KJ_REQUIRE(last.has_value(), "missing original claim");
     auto owner = co_await store.current(last->tenantId);
     if (owner && ownsHostname(*last, *owner)) {
-      if (ownsHostname(*last, *ours)) co_return ClaimResult::CLAIMED;
       co_await store.removePair(c);
       co_return ClaimResult::TAKEN;
     }
+    Claim replacement{host, id, store.randomNumber(), last->sequence + 1};
+    if (!(co_await store.replacePair(c, replacement))) co_return ClaimResult::PENDING;
+    c = std::move(replacement);
   }
   if (!(co_await store.createOnce(c))) co_return ClaimResult::PENDING;
   co_await store.publishHints(c);
@@ -93,8 +100,6 @@ struct BucketFacts {
   std::set<std::string> deletedNamespaces;
   std::map<std::string, std::map<uint64_t, Claim>> claims;
   std::map<std::string, Change> changes;
-  std::vector<std::string> reports;
-  std::vector<std::string> removed;
   uint64_t computations = 0;
 
   void seed(Manifest m) {
@@ -215,7 +220,6 @@ struct Storage final: TenantStorage {
   uint64_t sweepAgeMs() const override { return minimumAge; }
   uint64_t elapsed = 0;
   uint64_t monotonicMs() const override { return elapsed; }
-  uint64_t sweepWindowMs() const override { return 10; }
   kj::Promise<std::optional<uint64_t>> ageMs(Key k) override {
     co_await io.visit("age-" + key(k));
     KJ_REQUIRE(!missingAge, "missing age");
@@ -248,6 +252,10 @@ struct Storage final: TenantStorage {
     std::string bytes = m.writer + m.tenantId + std::to_string(m.revision) + ":" + m.note.value_or("");
     bytes.append(reinterpret_cast<const char*>(m.computation.data()), m.computation.size());
     for (auto& [name, db]: m.databases) bytes += db.id;
+    for (auto& [name, pair]: m.hostnames) {
+      KJ_REQUIRE(pair.sequence > 0, "missing claim sequence in stored bytes");
+      bytes += name + "/" + pair.number + "/" + std::to_string(pair.sequence);
+    }
     return bytes;
   }
   std::string encode(const Manifest& m, ManifestLimits limits) const override {
@@ -273,22 +281,6 @@ struct Storage final: TenantStorage {
     io.deliverLate = [&b = io.bucket, k] { b.hints[k.tenantId] = k.revision.value(); };
     co_await io.visit(key(ManifestKey{k.tenantId, {}}), true);
     io.bucket.hints[k.tenantId] = k.revision.value();
-  }
-  // Maintenance runs in a separate module. Record any attempted
-  // removal from the request path, even if the object is later restored.
-  kj::Promise<MaintenancePage> scan(std::string, std::string, uint32_t) override { KJ_UNREACHABLE; }
-  kj::Promise<bool> latestReferences(CodeKey) override { KJ_UNREACHABLE; }
-  kj::Promise<bool> retainedReferences(std::string) override { KJ_UNREACHABLE; }
-  kj::Promise<bool> dataEmpty(std::string) override { KJ_UNREACHABLE; }
-  void reportMissing(std::string id, std::string name, std::string label, CodeKey k) override {
-    io.bucket.reports.push_back(id + "/" + name + "/" + label + "/" + key(k));
-  }
-  void reportDeleted(std::string id, std::string ns) override {
-    io.bucket.reports.push_back(id + "/" + ns);
-  }
-  kj::Promise<void> remove(Key k) override {
-    co_await io.visit(key(k), true);
-    io.bucket.removed.push_back(key(k));
   }
 };
 
@@ -365,6 +357,18 @@ struct Claims final: ClaimStore {
     co_return created;
   }
   kj::Promise<bool> listPair(Claim) override { KJ_UNREACHABLE; }
+  kj::Promise<bool> replacePair(Claim expected, Claim replacement) override {
+    if (expected.hostname != replacement.hostname || expected.tenantId != replacement.tenantId ||
+        expected.number == replacement.number || replacement.sequence <= expected.sequence) co_return false;
+    co_await io.visit(manifestsPrefix(expected.tenantId), true);
+    auto& history = io.bucket.history[expected.tenantId];
+    if (history.empty() || io.bucket.deleted.contains(expected.tenantId)) co_return false;
+    auto current = history.rbegin()->second;
+    if (!ownsHostname(expected, current)) co_return false;
+    current.hostnames.at(expected.hostname) = {replacement.number, replacement.sequence};
+    ++current.revision;
+    co_return history.emplace(current.revision, current).second;
+  }
   unsigned removeConflicts = 0;
   kj::Promise<bool> removePair(Claim c) override {
     co_await io.visit(manifestsPrefix(c.tenantId), true);
@@ -373,10 +377,10 @@ struct Claims final: ClaimStore {
       co_return false;
     }
     auto& history = io.bucket.history[c.tenantId];
+    if (history.empty() || io.bucket.deleted.contains(c.tenantId)) co_return false;
     auto current = history.rbegin()->second;
-    auto it = current.hostnames.find(c.hostname);
-    if (it == current.hostnames.end() || it->second != c.number) co_return false;
-    current.hostnames.erase(it);
+    if (!ownsHostname(c, current)) co_return false;
+    current.hostnames.erase(c.hostname);
     ++current.revision;
     co_return history.emplace(current.revision, current).second;
   }
@@ -551,7 +555,7 @@ Revision deploy(const Manifest& base) {
   auto r = addVersion(base);
   r.manifest.databases["db"] = {{nsId, base.revision + 1, "active", 1}, {}};
   r.registrations.push_back({nsId, base.tenantId, NamespaceRegistration::DATABASE, 1, 9});
-  r.manifest.hostnames[host] = "request";
+  r.manifest.hostnames[host] = {"request", 0};
   r.claims.push_back({host, base.tenantId, "request", 0});
   return r;
 }
@@ -796,7 +800,7 @@ void renewOldContent(kj::WaitScope& wait) {
       }
     };
     c.commit("a", useStored).wait(wait);
-    check(b.removed.empty() && renewals == 2 && b.ages.at(key(shared)) == 201 && b.ages.at(key(definition)) == 100,
+    check(renewals == 2 && b.ages.at(key(shared)) == 201 && b.ages.at(key(definition)) == 100,
         "refresh missed conflict or renewed referenced or young content");
   }
 
@@ -844,7 +848,7 @@ void concurrentRefresh(kj::WaitScope& wait) {
   d.wait(wait);
   auto latest = first.store.read("a").wait(wait);
   check(latest && latest->workers.at("worker").versions.size() == 2 &&
-      b.content.at(key(root)) == "definition" && b.ages.at(key(root)) == 0 && b.removed.empty(),
+      b.content.at(key(root)) == "definition" && b.ages.at(key(root)) == 0,
       "concurrent refresh deleted or lost a version");
 }
 
@@ -897,6 +901,24 @@ void refreshRegistrations(kj::WaitScope& wait) {
   auto committed = std::get<Manifest>(c.store.commit("a", noEdit, attempt).wait(wait));
   check(committed.databases.at("db").id == nsId && attempt->confirmed && attempt->bytes == bytes,
       "lost an outstanding proposal after registration expiry");
+}
+
+void interruptedRegistration(kj::WaitScope& wait) {
+  BucketFacts b;
+  b.seed(initial("a"));
+  Client c(b);
+  std::optional<Publication> attempt;
+  c.io.before = [&](const Step& op) {
+    if (op.name == key(TenantIdKey{"a", true}) && b.namespaces.contains(nsId)) {
+      KJ_FAIL_REQUIRE("stopped before creating the revision");
+    }
+  };
+  fails(c.store.commit("a", deploy, attempt), wait);
+  check(!attempt && b.namespaces.contains(nsId), "wrong boundary before dispatch");
+  c.io.before = nullptr;
+  auto done = c.store.commit("a", deploy, attempt).wait(wait);
+  check(std::get<Manifest>(done).databases.at("db").id != nsId && b.namespaces.size() == 2,
+      "bound a previous registration to a different proposal");
 }
 
 void namespaceRebase(kj::WaitScope& wait) {
@@ -1144,18 +1166,18 @@ void delayedClaims(kj::WaitScope& wait) {
         successor.hostnames.clear();
         b.seed(successor);
         successor.revision = 4;
-        successor.hostnames[host] = "new";
+        successor.hostnames[host] = {"new", 2};
         b.seed(successor);
         b.claims[host][2] = {host, "a", "new", 2};
       }
     };
     auto request = c.commit("a", deploy);
     if (completedByPeer) {
-      check(request.wait(wait).hostnames.at(host) == "request" && b.claims[host].size() == 1,
+      check(request.wait(wait).hostnames.at(host) == HostnamePair{"request", 1} && b.claims[host].size() == 1,
           "rejected the same pair completed by a peer");
     } else {
       fails(kj::mv(request), wait);
-      check(b.hints.at("a") == 4 && b.history.at("a").at(4).hostnames.at(host) == "new" &&
+      check(b.hints.at("a") == 4 && b.history.at("a").at(4).hostnames.at(host) == HostnamePair{"new", 2} &&
           c.io.count(key(HostnameKey{host, {}})) == 0 && b.changes.at(key(ChangeKey{writerId, 1})).claimedHostnames.empty(),
           "historical success replaced or announced as current");
     }
@@ -1179,6 +1201,59 @@ void delayedClaims(kj::WaitScope& wait) {
       b.claims[host].at(1).number == "request", "retargeted delayed claim");
 }
 
+void claimSlots(kj::WaitScope& wait) {
+  for (bool occupied: {false, true}) {
+    BucketFacts b;
+    auto m = initial("a");
+    m.hostnames[host] = {"pending", 5};
+    b.seed(m);
+    b.seed(initial("b"));
+    b.claims[host][4] = {host, "b", "former", 4};
+    if (occupied) b.claims[host][5] = {host, "b", "released", 5};
+    Client c(b);
+    unsigned edits = 0;
+    auto result = c.commit("a", [&](const Manifest& base) {
+      if (++edits == 1) {
+        auto other = base;
+        ++other.revision;
+        other.note = "other";
+        b.seed(other);
+      }
+      return append(" edit")(base);
+    }).wait(wait);
+    auto pair = result.hostnames.at(host);
+    check(edits == 2 && result.note == "other edit" && pair.sequence == (occupied ? 6 : 5) &&
+        (pair.number != "pending") == occupied && ownsHostname(b.claims.at(host).at(pair.sequence), result) &&
+        c.io.count(key(HostnameKey{host, 5})) > 0, "lost the intended claim slot across repair or recomputation");
+    if (occupied) {
+      check(result.revision == 4 && b.history.at("a").at(2).hostnames.at(host) == pair,
+          "repair did not conditionally replace in one revision");
+    }
+    fails(c.commit("a", [](auto& base) {
+      auto invalid = Revision{base};
+      ++invalid.manifest.hostnames.at(host).sequence;
+      return invalid;
+    }), wait);
+  }
+
+  BucketFacts b;
+  auto m = initial("a");
+  m.hostnames[host] = {"old", 5};
+  b.seed(m);
+  Client c(b);
+  Claim from{host, "a", "old", 5}, to{host, "a", "next", 6};
+  for (auto changed: {Claim{host, "a", "other", 5}, Claim{host, "a", "old", 4}}) {
+    check(!c.claims.replacePair(changed, to).wait(wait) && !c.claims.removePair(changed).wait(wait),
+        "conditional edit ignored a changed pair");
+  }
+  for (auto invalid: {Claim{host, "b", "next", 6}, Claim{"other.example", "a", "next", 6},
+           Claim{host, "a", "old", 6}, Claim{host, "a", "next", 5}}) {
+    check(!c.claims.replacePair(from, invalid).wait(wait), "invalid replacement");
+  }
+  check(c.claims.replacePair(from, to).wait(wait) && !c.claims.replacePair(from, to).wait(wait) &&
+      b.history.at("a").size() == 2 && ownsHostname(to, b.history.at("a").at(2)), "not one conditional revision");
+}
+
 void delayedLoser(kj::WaitScope& wait) {
   for (unsigned conflicts: {0, 1}) {
     BucketFacts b;
@@ -1190,7 +1265,7 @@ void delayedLoser(kj::WaitScope& wait) {
       if (!op.write) return;
       if (op.name == hostnamePrefix(host)) {
         auto winner = initial("b");
-        winner.hostnames[host] = "winner";
+        winner.hostnames[host] = {"winner", 1};
         b.seed(winner);
         b.claims[host][1] = {host, "b", "winner", 1};
       }
@@ -1205,7 +1280,7 @@ void delayedLoser(kj::WaitScope& wait) {
       // B releases. A helper changes the still-pending pair and claims
       // the next sequence with a different number before removal lands.
       b.seed(initial("b", 2));
-      next.hostnames[host] = "fresh";
+      next.hostnames[host] = {"fresh", 2};
       b.seed(next);
       b.claims[host][2] = {host, "a", "fresh", 2};
     };
@@ -1238,13 +1313,14 @@ void claimRaces(kj::WaitScope& wait) {
     Client c(b);
     c.claims.loseResponse = true;
     auto result = c.commit("a", deploy).wait(wait);
-    check(result.revision == 2 && b.claims[host].at(5).number == "request" &&
+    check(result.revision == 2 && result.hostnames.at(host) == HostnamePair{"request", 5} &&
+        b.claims[host].at(5).number == "request" &&
         c.io.count(key(HostnameKey{host, {}})) == 1 &&
         b.changes.at(key(ChangeKey{writerId, 1})).claimedHostnames == std::vector<std::string>{host},
         "lost claim response");
     fails(c.commit("a", [](auto& m) {
       Revision r{m};
-      r.manifest.hostnames[host] = "replaced";
+      r.manifest.hostnames[host] = {"replaced", 5};
       return r;
     }), wait);
   }
@@ -1253,7 +1329,7 @@ void claimRaces(kj::WaitScope& wait) {
     b.seed(initial("a"));
     auto compete = [&] {
       auto other = initial("b");
-      other.hostnames[host] = "winner";
+      other.hostnames[host] = {"winner", 1};
       b.seed(other);
       b.claims[host][1] = {host, "b", "winner", 1};
     };
@@ -1291,11 +1367,11 @@ void claimRaces(kj::WaitScope& wait) {
   for (bool taken: {true, false}) {
     BucketFacts b;
     auto ours = initial("a");
-    ours.hostnames[host] = "pending";
+    ours.hostnames[host] = {"pending", 1};
     b.seed(ours);
     if (taken) {
       auto owner = initial("b");
-      owner.hostnames[host] = "winner";
+      owner.hostnames[host] = {"winner", 1};
       b.seed(owner);
       b.claims[host][1] = {host, "b", "winner", 1};
     }
@@ -1616,7 +1692,7 @@ void lateCreates(kj::WaitScope& wait) {
     }
     check(std::get<LateRevision>(outcome).key == ManifestKey{"a", 2} &&
         c.storage.starts == std::vector<uint64_t>{1, 2, 2}, "did not check the second successor page");
-    check(calls == 1 && history.contains(2) && b.removed.empty() && b.claims[host].empty() && b.changes.empty() &&
+    check(calls == 1 && history.contains(2) && b.claims[host].empty() && b.changes.empty() &&
         b.hints.at("a") == 4, "published or deleted after failed confirmation");
     if (order == REPLACED_CHILD) check(history.at(2).note == "replacement", "deleted a replacement");
     check(c.store.read("a").wait(wait)->revision == b.hints.at("a"), "late create became current");
@@ -1677,6 +1753,59 @@ void confirmationRaces(kj::WaitScope& wait) {
       b.hints.at("a") == 4 && b.changes.empty(), "missed a second page after reading back other bytes");
 }
 
+void readBackPosition(kj::WaitScope& wait) {
+  for (bool same: {true, false}) {
+    for (unsigned successors: {0, 1, 2}) {
+      BucketFacts b;
+      b.seed(initial("a"));
+      Client c(b);
+      c.storage.pageSize = 1;
+      unsigned edits = 0;
+      auto& history = b.history.at("a");
+      c.io.before = [&](const Step& op) {
+        if (!same && successors < 2 && op.write && op.name == key(ManifestKey{"a", 2})) {
+          auto winner = initial("a", 2);
+          winner.note = "winner";
+          b.seed(winner);
+        }
+      };
+      size_t boundary = 0;
+      c.storage.afterCreate = [&] {
+        if (edits != 1) return;
+        auto original = history.at(2);
+        for (unsigned i = 0; i < successors; ++i) {
+          auto next = history.rbegin()->second;
+          ++next.revision;
+          b.seed(next);
+        }
+        if (successors == 2) {
+          history.erase(1);
+          history.erase(2);
+          history.emplace(2, same ? original : initial("a", 2));
+        }
+        boundary = c.io.steps.size();
+        KJ_FAIL_REQUIRE("reply lost before read-back");
+      };
+      std::optional<Publication> attempt;
+      auto result = c.store.commit("a", [&](const Manifest& base) {
+        ++edits;
+        return append("x")(base);
+      }, attempt).wait(wait);
+      if (successors == 2) {
+        check(std::holds_alternative<LateRevision>(result) && edits == 1 &&
+            c.storage.starts == std::vector<uint64_t>{1, 2, 2} && b.changes.empty() && b.hints.at("a") == 4 &&
+            std::none_of(c.io.steps.begin() + boundary, c.io.steps.end(), [](auto& op) { return op.write; }),
+            "read-back below retained history caused another write");
+      } else {
+        auto& m = std::get<Manifest>(result);
+        check(edits == (same ? 1 : 2) && m.note == (same ? "x" : "winnerx") &&
+            m.revision == (same ? 2 : 3 + successors) && b.changes.size() == 1,
+            "failed to distinguish a retained win from a proven loss");
+      }
+    }
+  }
+}
+
 void retryAfterSuccessor(kj::WaitScope& wait) {
   BucketFacts b;
   b.seed(initial("a"));
@@ -1727,7 +1856,7 @@ void stopAtEveryOperation(kj::WaitScope& wait) {
     auto m = restarted.store.read("a").wait(wait).value();
     check(m.revision == b.history.at("a").size(), "partial write visible");
     if (m.revision == 2) {
-      check(m.databases.at("db").id == nsId && m.hostnames.at(host) == "request" &&
+      check(m.databases.at("db").id == nsId && m.hostnames.at(host) == HostnamePair{"request", 1} &&
           b.namespaces.contains(nsId) && b.content.size() == 1, "torn revision");
     }
     if (!at.write || !writer.io.deliverLate) continue;
@@ -1767,16 +1896,19 @@ int main() {
   concurrentRefresh(wait);
   resumeSecondLook(wait);
   namespaceRebase(wait);
+  interruptedRegistration(wait);
   registrationFactsAfterCommit(wait);
   conflicts(wait);
   claimRaces(wait);
   delayedClaims(wait);
   delayedLoser(wait);
+  claimSlots(wait);
   stopAtEveryOperation(wait);
   retries(wait);
   retryAfterSuccessor(wait);
   lateCreates(wait);
   confirmationRaces(wait);
+  readBackPosition(wait);
   ambiguousHistories(wait);
   interruptedPreparation(wait);
   identicalEdits(wait);
