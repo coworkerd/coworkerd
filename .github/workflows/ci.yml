@@ -18,6 +18,9 @@ env:
 jobs:
   changes:
     # A pull request that changes only documents skips the builds and the cluster and runs the document check.
+    # A pull request that changes only modules of 0.7 that nothing calls yet (and documents) runs the builds and the
+    # unit tests and skips the cluster: its own tests decide. Each cut-over pull request of 0.7 removes the
+    # directories it wires in from the "modules" case below, so that from then on they run the cluster again.
     name: Changed paths
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -34,16 +37,20 @@ jobs:
         run: |
           code=true
           if [[ "${{ github.event_name }}" == pull_request ]] &&
-             files=$(gh api "repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/files" --paginate --jq '.[].filename') &&
+             files=$(gh api "repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/files" --paginate --jq '.[] | [.filename, (.previous_filename // .filename)] | @tsv') &&
              [[ -n "$files" && $(wc -l <<< "$files") -eq "$CHANGED_FILES" ]]; then
             code=false
-            while IFS= read -r file; do
-              case "$file" in
-                # A cluster case compares this page with the product.
-                docs/guide/compat.md) code=true; break ;;
-                docs/*|*.md) ;;
-                *) code=true; break ;;
-              esac
+            # A renamed file counts under both of its names.
+            while IFS=$'\t' read -r file previous; do
+              for name in "$file" "$previous"; do
+                case "$name" in
+                  # A cluster case compares this page with the product.
+                  docs/guide/compat.md) code=true; break 2 ;;
+                  docs/*|*.md) ;;
+                  node/data/*|common/state/*|apiserver/state/*|node/catalog/*) code=modules ;;
+                  *) code=true; break 2 ;;
+                esac
+              done
             done <<< "$files"
           fi
           echo "code=$code" >> "$GITHUB_OUTPUT"
@@ -51,7 +58,7 @@ jobs:
   linux-build-and-unit-tests:
     name: Linux build and unit tests
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.code != 'false'
     runs-on: ubuntu-24.04
     timeout-minutes: 55
     env:
@@ -245,7 +252,7 @@ jobs:
   macos-build-and-unit-tests:
     name: Build and unit tests (macos-arm64)
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.code != 'false'
     runs-on: macos-26
     timeout-minutes: 55
     env:
@@ -328,6 +335,7 @@ jobs:
           test "$CHANGES_RESULT" = success
           case "$CODE" in
             true) test "$BUILD_RESULT" = success ;;
+            modules) ;;
             false) test "$DOCS_RESULT" = success ;;
             *) exit 1 ;;
           esac
@@ -339,3 +347,10 @@ jobs:
         run: |
           printf 'Linux build and unit tests: %s\nCluster integration tests: %s\n' "$UNIT_RESULT" "$CLUSTER_RESULT"
           test "$UNIT_RESULT" = success && test "$CLUSTER_RESULT" = success
+      - name: Require a successful Linux build with unit tests for modules nothing calls yet
+        if: needs.changes.outputs.code == 'modules'
+        env:
+          UNIT_RESULT: ${{ needs.linux-build-and-unit-tests.result }}
+        run: |
+          printf 'Linux build and unit tests: %s\n' "$UNIT_RESULT"
+          test "$UNIT_RESULT" = success
