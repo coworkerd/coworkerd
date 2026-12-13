@@ -38,6 +38,9 @@ std::optional<Bookmark> restorePoint(const Database&, std::span<const KeptFile> 
 
 // Require two successive complete listings with identical names. Exclude
 // covered files once retention expires, even when they are still listed.
+// A copy can include an unconfirmed commit that arrived before a successor's
+// cut and is excluded from the source by that cut later (§10). The copy
+// describes the observed state and never changes the source.
 // Fake a lost answer at every step. Require source and target in the
 // same tenant. Register a random target and commit the restoring entry
 // before writing any data. A retry recovers its id and resolved position
