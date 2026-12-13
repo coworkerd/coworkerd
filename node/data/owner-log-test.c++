@@ -1,0 +1,1169 @@
+#include "owner-log.h"
+
+#include <capnp/message.h>
+#include <kj/debug.h>
+
+#include <algorithm>
+#include <array>
+#include <deque>
+#include <map>
+#include <set>
+#include <stdexcept>
+#include <utility>
+
+namespace {
+using namespace coworkerd::data;
+
+// A small checksum algebra lets the test recompute the entire database
+// independently of the owner's incremental updates.
+struct Checksums final : ltx::Checksums {
+  uint64_t pageChecksum(uint32_t page, std::string_view bytes) const override {
+    uint64_t value = page;
+    for (unsigned char b : bytes) value = value * 131 + b;
+    return value | (uint64_t(1) << 63);
+  }
+
+  uint64_t replacePage(uint64_t db, uint64_t before, uint64_t after) const override {
+    return (db ^ before ^ after) | (uint64_t(1) << 63);
+  }
+
+  uint64_t databaseChecksum(uint32_t, std::span<const uint64_t> pages) const override {
+    uint64_t db = 0;
+    for (auto value : pages) db ^= value;
+    return pages.empty() ? 0 : db | (uint64_t(1) << 63);
+  }
+};
+const Checksums sums;
+
+const Database root{{std::string(64, 'a'), std::string(64, 'b')}, 0};
+const Database facet{root.object, 8};
+constexpr Term first{1, 17}, nextTerm{1, 18};
+constexpr uint32_t pageSize = 512;
+constexpr uint64_t frameSize = 24 + pageSize;
+constexpr uint64_t metadata = 71;
+constexpr uint64_t recordSize = frameSize + metadata;
+constexpr PendingLimits limits{1024 * 1024, 64, 1000};
+constexpr auto yes = Confirmation::CONFIRMED;
+constexpr auto no = Confirmation::NOT_CONFIRMED;
+
+TermRecord record(unsigned nodes = 4, Term term = first) {
+  TermRecord r{};
+  r.shard = {root.object.namespaceId, 7};
+  r.number = term.number;
+  r.owner = {"owner", 3};
+  r.partners = {"p", "q", "r", "s", "t"};
+  r.partners.resize(nodes - 1);
+  r.confirmations = std::array{0, 1, 1, 2, 2, 3}.at(nodes - 1);
+  return r;
+}
+
+void put32(char* p, uint32_t n) {
+  for (int i = 3; i >= 0; --i, n >>= 8) p[i] = char(n);
+}
+
+CommitFrames transaction(std::initializer_list<std::pair<uint32_t, char>> pages,
+    uint32_t count, int64_t time = 123456789) {
+  CommitFrames result{time, pageSize, {}};
+  for (auto [page, value] : pages) {
+    auto offset = result.frames.size();
+    result.frames.append(24, '\0').append(pageSize, value);
+    put32(result.frames.data() + offset, page);
+  }
+  put32(result.frames.data() + result.frames.size() - frameSize + 4, count);
+  return result;
+}
+
+CommitFrames writePage(char value = 'a') {
+  return transaction({{1, value}}, 1);
+}
+
+// Recompute from the entire expected database, independently of the WAL
+// parser, the order of updates and the incremental checksum calculation.
+ltx::Sidecar sidecar(std::string_view contents) {
+  ltx::Sidecar cache{pageSize, {}};
+  for (char c : contents) {
+    auto n = cache.checksums.size() + 1;
+    cache.checksums.push_back(sums.pageChecksum(n, std::string(pageSize, c)));
+  }
+  return cache;
+}
+
+uint64_t checksum(std::string_view contents) {
+  return sums.databaseChecksum(pageSize, sidecar(contents).checksums);
+}
+
+void position(OwnerLog& log, std::string peer, uint64_t through, Database db, Term term,
+    uint32_t shard, bool refused) {
+  capnp::MallocMessageBuilder message;
+  auto p = message.initRoot<rpc::Position>();
+  auto s = p.initShard();
+  s.setGeneration(term.generation);
+  s.setTerm(term.number);
+  s.setNamespaceId(db.object.namespaceId.c_str());
+  s.setShard(shard);
+  auto d = p.initDatabase();
+  d.setObjectId(db.object.objectId.c_str());
+  d.setNumber(db.number);
+  p.setCommit(through);
+  if (refused) log.resume(std::move(peer), p.asReader());
+  else log.confirm(std::move(peer), p.asReader());
+}
+
+void ack(OwnerLog& log, std::string peer, uint64_t through, Database db = root,
+    Term term = first, uint32_t shard = 7) {
+  position(log, std::move(peer), through, db, term, shard, false);
+}
+
+void resume(OwnerLog& log, std::string peer, uint64_t through, Database db = root,
+    Term term = first, uint32_t shard = 7) {
+  position(log, std::move(peer), through, db, term, shard, true);
+}
+
+FileKey file(const Database& db, Term term, uint64_t end, uint64_t start = 1) {
+  return {db, {File::SMALL_LOG, start, end, term}};
+}
+
+bool same(const Commit& a, const Commit& b) {
+  return a.database == b.database && a.shard == b.shard && a.term == b.term &&
+      a.number == b.number && a.preChecksum == b.preChecksum && a.postChecksum == b.postChecksum &&
+      a.payload.pageSize == b.payload.pageSize && a.payload.unixMs == b.payload.unixMs &&
+      a.payload.frames == b.payload.frames && a.payload.alarmDueUnixMs == b.payload.alarmDueUnixMs;
+}
+
+struct Disk final : OwnerIO {
+  using Gate = kj::Own<kj::PromiseFulfiller<void>>;
+  uint64_t now = 10;
+  bool holdRegistration = false;
+  std::vector<Gate> registrations;
+  bool holdSends = false;
+  bool disconnected = false;
+  bool open = true;
+  bool lease = true;
+  mutable uint64_t membershipEpoch = 3;
+  mutable bool expireOnRead = false;
+  std::unique_ptr<NodeUploadBudget> budget = makeNodeUploadBudget(UINT64_MAX);
+  std::map<std::string, std::vector<bool>> proof;
+  std::string recovered;
+  std::vector<uint64_t> readAt;
+  std::vector<uint32_t> reads;
+  std::vector<Commit> local;
+  std::vector<Gate> flushes;
+  std::map<std::string, std::vector<Commit>> sent;
+  std::vector<Gate> sends;
+  size_t completed = 0;
+  std::map<std::string, std::vector<uint64_t>> notices;
+  std::multimap<uint64_t, Gate> timers;
+
+  uint64_t recordBytes(const CommitFrames& c) const override {
+    return metadata + c.frames.size();
+  }
+  bool openAndLeased(const TermRecord& r) const override {
+    return open && lease && r.owner.nodeEpoch == membershipEpoch &&
+        r.shard.namespaceId == root.object.namespaceId && r.shard.number == 7;
+  }
+  std::string oldPage(uint64_t through, uint32_t page) override {
+    readAt.push_back(through);
+    reads.push_back(page);
+    return std::string(pageSize, recovered.at(page - 1));
+  }
+  kj::Promise<void> waitUntil(uint64_t deadline) override {
+    if (deadline <= now) return kj::READY_NOW;
+    auto pair = kj::newPromiseAndFulfiller<void>();
+    timers.emplace(deadline, kj::mv(pair.fulfiller));
+    return kj::mv(pair.promise);
+  }
+
+  kj::Promise<void> flush(const Commit& c) override {
+    local.push_back(c);
+    auto pair = kj::newPromiseAndFulfiller<void>();
+    flushes.push_back(kj::mv(pair.fulfiller));
+    return kj::mv(pair.promise);
+  }
+
+  kj::Promise<void> ensureFacet(Database db, Term term) override {
+    KJ_REQUIRE(db == facet && db == local.front().database && term == local.front().term);
+    auto pair = kj::newPromiseAndFulfiller<void>();
+    registrations.push_back(kj::mv(pair.fulfiller));
+    if (!holdRegistration) registrations.back()->fulfill();
+    return kj::mv(pair.promise);
+  }
+
+  kj::Promise<void> send(std::string peer, const Commit& c, bool prefixInBucket) override {
+    proof[peer].push_back(prefixInBucket);
+    sent[peer].push_back(c);
+    if (disconnected) return KJ_EXCEPTION(DISCONNECTED, "offline");
+    if (!holdSends) return kj::READY_NOW;
+    auto pair = kj::newPromiseAndFulfiller<void>();
+    sends.push_back(kj::mv(pair.fulfiller));
+    // Read through the borrowed reference after a racing upload trims it.
+    return pair.promise.then([this, &c, copy = c]() {
+      KJ_REQUIRE(same(c, copy));
+      ++completed;
+    });
+  }
+
+  void uploaded(std::string peer, const Database& db, Term term, uint64_t through) override {
+    KJ_REQUIRE(local.front().database == db && local.front().term == term);
+    notices[peer].push_back(through);
+  }
+
+  uint64_t monotonicMs() const override {
+    if (std::exchange(expireOnRead, false)) ++membershipEpoch;
+    return now;
+  }
+
+  void advance(uint64_t time) {
+    now = time;
+    while (!timers.empty() && timers.begin()->first <= now) {
+      auto timer = timers.extract(timers.begin());
+      timer.mapped()->fulfill();
+    }
+  }
+
+  void land(size_t index, kj::WaitScope& wait) {
+    flushes.at(index)->fulfill();
+    wait.poll();
+  }
+};
+
+OwnerLog makeLog(Disk& disk, TermRecord term = record(), Database db = root,
+    uint64_t through = 0, PendingLimits bound = limits, NodeUploadBudget* node = nullptr) {
+  RecoveredDatabase r{through, checksum(disk.recovered), pageSize, uint32_t(disk.recovered.size())};
+  return OwnerLog(db, term, r, sidecar(disk.recovered), bound, disk, sums, node ? *node : *disk.budget);
+}
+
+auto append(OwnerLog& log, CommitFrames frames, uint64_t deadline = 100) {
+  auto ticket = std::get<Ticket>(log.reserve(metadata + frames.frames.size()));
+  return log.append(std::move(ticket), std::move(frames), deadline);
+}
+
+bool canAdmit(OwnerLog& log, uint64_t bytes) {
+  return std::holds_alternative<Ticket>(log.reserve(bytes));
+}
+
+void framesAndRecovery(kj::WaitScope& wait) {
+  Disk disk;
+  disk.recovered = "abc";
+  auto log = makeLog(disk, record(1), facet, 42);
+  auto overwrite = transaction({{3, 'x'}, {2, 'y'}, {3, 'z'}}, 3, 123);
+  auto a = append(log, overwrite);
+  auto b = append(log, transaction({{2, 'Q'}, {1, 'w'}}, 1, 456));
+  auto c = append(log, transaction({{3, 'c'}, {2, 'V'}}, 3, 789));
+  KJ_REQUIRE(disk.local.size() == 3 && disk.reads.empty());
+  KJ_REQUIRE(same(disk.local[0], {facet, 7, first, 43, checksum("abc"), checksum("ayz"), overwrite}));
+  KJ_REQUIRE(disk.local[1].number == 44 && disk.local[1].payload.unixMs == 456);
+  KJ_REQUIRE(disk.local[1].preChecksum == checksum("ayz") && disk.local[1].postChecksum == checksum("w"));
+  KJ_REQUIRE(disk.local[2].preChecksum == checksum("w") && disk.local[2].postChecksum == checksum("wVc"));
+  disk.land(2, wait);
+  disk.land(0, wait);
+  KJ_REQUIRE(a.wait(wait) == yes && !b.poll(wait) && !c.poll(wait));
+  KJ_REQUIRE(log.unuploaded(0, 3).size() == 1);
+  disk.land(1, wait);
+  KJ_REQUIRE(b.wait(wait) == yes && c.wait(wait) == yes);
+  KJ_REQUIRE(log.pending().count == 0 && disk.sent.empty());
+  auto entries = log.unuploaded(0, 3);
+  KJ_REQUIRE(entries.size() == 3);
+  for (size_t i = 0; i < entries.size(); ++i) KJ_REQUIRE(same(entries[i], disk.local[i]));
+  log.uploaded(file(facet, first, 44, 43));
+  KJ_REQUIRE(log.unuploaded(0, 3).size() == 1 && log.unuploaded(0, 3)[0].number == 45);
+}
+
+void confirmations(kj::WaitScope& wait) {
+  for (unsigned nodes = 1; nodes <= 4; ++nodes) {
+    Disk disk;
+    auto log = makeLog(disk, record(nodes));
+    auto a = append(log, writePage());
+    auto b = append(log, writePage('b'));
+    disk.land(1, wait);
+    KJ_REQUIRE(disk.sent.empty() && log.unuploaded(0, 3).empty() && !a.poll(wait) && !b.poll(wait));
+    ack(log, "p", 2);
+    ack(log, "q", 2);
+    log.uploaded(file(root, first, 2));
+    disk.land(0, wait);
+    KJ_REQUIRE(disk.sent.size() == nodes - 1);
+    for (const auto& [peer, sent] : disk.sent) {
+      KJ_REQUIRE(sent.size() == 2 && same(sent[0], disk.local[0]) && same(sent[1], disk.local[1]));
+    }
+    if (nodes > 1) {
+      ack(log, "unknown", 2);
+      ack(log, "p", 2, facet);
+      ack(log, "p", 2, root, {2, first.number});
+      ack(log, "p", 2, root, {1, first.number - 1});
+      ack(log, "p", 2, root, first, 8);
+      ack(log, "p", 2, {{root.object.namespaceId, "other"}, 0});
+      ack(log, "p", 2, {{"other", root.object.objectId}, 0});
+      ack(log, "p", 3);
+      log.uploaded(file(root, nextTerm, 2));
+      log.uploaded(file(root, first, 3));
+      KJ_REQUIRE(!a.poll(wait) && !b.poll(wait));
+      ack(log, "p", 2);
+      if (nodes == 4) {
+        ack(log, "p", 2);
+        ack(log, "p", 1);
+        KJ_REQUIRE(!a.poll(wait) && !b.poll(wait));
+        ack(log, "q", 1);
+        KJ_REQUIRE(a.poll(wait) && !b.poll(wait));
+        ack(log, "r", 2);
+      }
+    }
+    KJ_REQUIRE(a.wait(wait) == yes && b.wait(wait) == yes);
+    KJ_REQUIRE(log.unuploaded(0, 3).size() == 2 && log.pending().count == 0);
+  }
+}
+
+void largerTerms(kj::WaitScope& wait) {
+  for (auto r : {record(5), record(6)}) {
+    Disk disk;
+    auto log = makeLog(disk, r);
+    auto a = append(log, writePage());
+    disk.land(0, wait);
+    for (size_t i = 0; i + 1 < r.confirmations; ++i) {
+      ack(log, r.partners[i], 1);
+      ack(log, r.partners[i], 1);
+      KJ_REQUIRE(!a.poll(wait));
+    }
+    ack(log, r.partners.back(), 1);
+    KJ_REQUIRE(a.wait(wait) == yes);
+  }
+}
+
+void lostReplies(kj::WaitScope& wait) {
+  Disk disk;
+  auto r = record(3);
+  r.confirmations = 2;  // The recorded count wins even here.
+  auto log = makeLog(disk, r);
+  disk.disconnected = true;
+  auto a = append(log, writePage(), 20);
+  disk.land(0, wait);
+  disk.advance(19);
+  KJ_REQUIRE(!a.poll(wait));
+  disk.advance(20);
+  KJ_REQUIRE(a.wait(wait) == no && log.pending().count == 1);
+  disk.disconnected = false;
+  auto b = append(log, writePage('b'));
+  disk.land(1, wait);
+  KJ_REQUIRE(disk.local[1].number == 2 && disk.local[1].preChecksum == disk.local[0].postChecksum);
+  ack(log, "p", 2);
+  KJ_REQUIRE(!b.poll(wait));
+  disk.sent.clear();
+  resume(log, "p", 0, root, nextTerm);
+  resume(log, "unknown", 0);
+  resume(log, "q", 3);
+  KJ_REQUIRE(disk.sent.empty());
+  resume(log, "q", 0);
+  wait.poll();
+  KJ_REQUIRE(disk.sent["q"].size() == 2);
+  KJ_REQUIRE(same(disk.sent["q"][0], disk.local[0]) && same(disk.sent["q"][1], disk.local[1]));
+  ack(log, "q", 1);
+  KJ_REQUIRE(log.pending().count == 1 && !b.poll(wait));
+  disk.sent.clear();
+  resume(log, "q", 1);
+  wait.poll();
+  KJ_REQUIRE(disk.sent["q"].size() == 1 && same(disk.sent["q"][0], disk.local[1]));
+  ack(log, "q", 2);
+  KJ_REQUIRE(b.wait(wait) == yes && log.pending().bytes == 0);
+}
+
+void uploadDuringSend(kj::WaitScope& wait) {
+  Disk disk;
+  auto log = makeLog(disk);
+  disk.holdSends = true;
+  { auto canceled = append(log, writePage()); }
+  auto b = append(log, writePage('b'));
+  disk.land(0, wait);
+  disk.land(1, wait);
+  KJ_REQUIRE(disk.sends.size() == 6);
+  log.uploaded(file(root, first, 2));
+  log.uploaded(file(root, first, 1));
+  log.uploaded(file(root, first, 2));
+  KJ_REQUIRE(b.wait(wait) == yes && log.unuploaded(0, 3).empty());
+  KJ_REQUIRE(log.pending().count == 0 && disk.notices.size() == 3);
+  for (auto& [peer, notices] : disk.notices) KJ_REQUIRE(notices == std::vector<uint64_t>{2});
+  for (auto& gate : disk.sends) gate->fulfill();
+  wait.poll();
+  KJ_REQUIRE(disk.completed == 6);
+  ack(log, "p", 1);
+  resume(log, "q", 0);
+  KJ_REQUIRE(disk.sent["q"].size() == 2 && log.pending().count == 0);
+}
+
+template <typename F>
+void invalid(F&& f) {
+  try {
+    f();
+  } catch (const std::invalid_argument&) {
+    return;
+  }
+  throw std::runtime_error("expected invalid input to fail");
+}
+
+void recoverAndValidate(kj::WaitScope& wait) {
+  const RecoveredDatabase r{9, checksum("ab"), pageSize, 2};
+  for (auto stale : {ltx::Sidecar{}, sidecar("a"), sidecar("ac"), ltx::Sidecar{4096, sidecar("ab").checksums}}) {
+    Disk disk;
+    disk.recovered = "ab";
+    OwnerLog log(root, record(1), r, stale, limits, disk, sums, *disk.budget);
+    auto a = append(log, writePage('z'));
+    KJ_REQUIRE(disk.reads == std::vector<uint32_t>({1, 2}));
+    KJ_REQUIRE(disk.readAt == std::vector<uint64_t>({9, 9}));
+    KJ_REQUIRE(disk.local[0].number == 10 && disk.local[0].postChecksum == checksum("z"));
+    disk.land(0, wait);
+    KJ_REQUIRE(a.wait(wait) == yes);
+  }
+
+  Disk wrong;
+  wrong.recovered = "ac";
+  bool rejected = false;
+  try {
+    OwnerLog log(root, record(), r, {}, limits, wrong, sums, *wrong.budget);
+  } catch (const std::runtime_error&) {
+    rejected = true;
+  }
+  KJ_REQUIRE(rejected && wrong.local.empty());
+  Disk cleared;
+  OwnerLog history(root, record(2), {9, 1234, pageSize, 0}, sidecar("stale"), limits, cleared, sums, *cleared.budget);
+  auto a = append(history, writePage());
+  KJ_REQUIRE(cleared.local[0].number == 10 && cleared.local[0].preChecksum == 1234);
+  cleared.land(0, wait);
+  KJ_REQUIRE(cleared.notices["p"] == std::vector<uint64_t>{9});
+  ack(history, "p", 10);
+  KJ_REQUIRE(a.wait(wait) == yes);
+
+  Disk disk;
+  auto log = makeLog(disk);
+  auto shortFrame = writePage();
+  shortFrame.frames.pop_back();
+  auto twice = writePage();
+  twice.frames += writePage('b').frames;
+  for (auto bad : {shortFrame, twice, transaction({{0, 'a'}}, 1), transaction({{1, 'a'}}, 0),
+                   transaction({{2, 'a'}}, 2), transaction({{1, 'a'}}, UINT32_MAX),
+                   transaction({{0x40000000u / pageSize + 1, 'a'}}, 1)}) {
+    invalid([&]() { auto unused = append(log, bad); });
+  }
+  KJ_REQUIRE(disk.local.empty() && log.pending().count == 0);
+  auto firstWrite = append(log, transaction({{2, 'b'}, {1, 'a'}}, 2));
+  KJ_REQUIRE(disk.local[0].number == 1 && disk.local[0].postChecksum == checksum("ab"));
+}
+
+void reservations(kj::WaitScope& wait) {
+  Disk disk, other;
+  auto log = makeLog(disk, record(), root, 0, {2 * recordSize, 2, 10});
+  auto second = makeLog(other, record(), root);
+  auto ticket = std::get<Ticket>(log.reserve(recordSize));
+  KJ_REQUIRE(ticket->covers(log, recordSize) && !ticket->covers(second, recordSize));
+  KJ_REQUIRE(!ticket->covers(log, recordSize + 1));
+  disk.advance(15);
+  KJ_REQUIRE(canAdmit(log, recordSize));
+  auto canceled = std::get<Ticket>(log.reserve(recordSize));
+  KJ_REQUIRE(log.pending().count == 2 && log.pending().bytes == 2 * recordSize);
+  KJ_REQUIRE(std::get<Refusal>(log.reserve(1)) == Refusal::PENDING_BYTES);
+  ticket.reset();
+  KJ_REQUIRE(log.pending().count == 1 && log.pending().bytes == recordSize);
+  KJ_REQUIRE(log.pending().oldestAgeMs == 0);
+  disk.advance(25);
+  KJ_REQUIRE(!canAdmit(log, 1));
+  KJ_REQUIRE(std::get<Refusal>(log.reserve(1)) == Refusal::PENDING_AGE);
+  canceled.reset();
+
+  // A raw frame fits but the whole record would exceed the reservation.
+  auto small = std::get<Ticket>(log.reserve(recordSize - 1));
+  invalid([&]() { auto unused = log.append(std::move(small), writePage(), 100); });
+  auto foreign = std::get<Ticket>(second.reserve(recordSize));
+  invalid([&]() { auto unused = log.append(std::move(foreign), writePage(), 100); });
+  KJ_REQUIRE(log.pending().count == 0 && second.pending().count == 0 && disk.local.empty());
+  Ticket stale;
+  {
+    auto prior = makeLog(other, record(4, nextTerm));
+    stale = std::get<Ticket>(prior.reserve(recordSize));
+  }
+  auto live = std::get<Ticket>(log.reserve(recordSize));
+  KJ_REQUIRE(!stale->covers(log, recordSize));
+  stale.reset();
+  KJ_REQUIRE(log.pending().count == 1 && log.pending().bytes == recordSize);
+  { auto dropped = log.append(std::move(live), writePage(), 30); }
+  invalid([&]() { auto unused = log.append(std::move(live), writePage(), 100); });
+  disk.land(0, wait);
+  disk.advance(35);
+  KJ_REQUIRE(log.pending().count == 1 && !canAdmit(log, recordSize));
+  log.uploaded(file(root, first, 1));
+  auto next = std::get<Ticket>(log.reserve(recordSize));
+  log.uploaded(file(root, first, 1));
+  ack(log, "p", 1);
+  ack(log, "q", 1);
+  KJ_REQUIRE(log.pending().bytes == recordSize && log.pending().count == 1);
+  disk.lease = false;
+  KJ_REQUIRE(!next->covers(log, recordSize));
+  KJ_REQUIRE(std::get<Refusal>(log.reserve(1)) == Refusal::TERM_INACTIVE);
+
+  auto end = makeLog(other, record(1), root, UINT64_MAX - 1);
+  auto last = std::get<Ticket>(end.reserve(recordSize));
+  KJ_REQUIRE(std::get<Refusal>(end.reserve(1)) == Refusal::PENDING_COUNT);
+  auto result = end.append(std::move(last), writePage(), 100);
+  other.land(0, wait);
+  KJ_REQUIRE(other.local[0].number == UINT64_MAX && result.wait(wait) == yes);
+  KJ_REQUIRE(!canAdmit(end, 1));
+
+  Disk full;
+  auto maximum = makeLog(full, record(), root, 0, {UINT64_MAX, 3, 100});
+  auto huge = std::get<Ticket>(maximum.reserve(UINT64_MAX - 1));
+  KJ_REQUIRE(canAdmit(maximum, 1) && !canAdmit(maximum, 2));
+}
+
+void nodeBudget(kj::WaitScope& wait) {
+  auto policy = defaultPendingLimits(5000);
+  KJ_REQUIRE(policy.bytes == (128ull << 20) && policy.count == 1024 && policy.ageMs == 5000);
+  KJ_REQUIRE(defaultPendingLimits(725).ageMs == 725);
+  auto node = makeNodeUploadBudget(2 * recordSize);
+  Disk a, b;
+  auto one = makeLog(a, record(2), root, 0, limits, node.get());
+  auto two = makeLog(b, record(2), facet, 0, limits, node.get());
+  auto held = std::get<Ticket>(one.reserve(recordSize));
+  auto rolledBack = std::get<Ticket>(two.reserve(recordSize));
+  KJ_REQUIRE(std::get<Refusal>(one.reserve(1)) == Refusal::NODE_UNUPLOADED_BYTES);
+  rolledBack.reset();
+  KJ_REQUIRE(canAdmit(two, recordSize) && !canAdmit(two, recordSize + 1));
+  auto firstReply = one.append(std::move(held), writePage(), 20);
+  auto secondReply = append(two, writePage());
+  a.land(0, wait);
+  b.land(0, wait);
+  a.advance(20);
+  KJ_REQUIRE(firstReply.wait(wait) == no && !canAdmit(two, 1));
+  ack(one, "p", 1);
+  KJ_REQUIRE(one.pending().count == 0 && !canAdmit(one, 1));
+  // Upload settles the second stream before a peer reply. Neither that
+  // reply nor a duplicate upload can return the same headroom again.
+  two.uploaded(file(facet, first, 1));
+  KJ_REQUIRE(secondReply.wait(wait) == yes && canAdmit(one, recordSize));
+  auto last = std::get<Ticket>(one.reserve(recordSize));
+  ack(two, "p", 1, facet);
+  two.uploaded(file(facet, first, 1));
+  node->covered(file(facet, first, 1));
+  node->covered(file(root, nextTerm, 1));
+  KJ_REQUIRE(!canAdmit(two, 1));
+  one.uploaded(file(root, first, 1));
+  KJ_REQUIRE(canAdmit(two, recordSize) && !canAdmit(two, recordSize + 1));
+  last.reset();
+  KJ_REQUIRE(canAdmit(one, 2 * recordSize));
+
+  // Losing the log cannot release outstanding bytes, even after timeout.
+  // Recovery reattaches the exact positions and keeps distinct terms apart.
+  Disk old;
+  Ticket abandoned;
+  {
+    auto previous = makeLog(old, record(2), root, 7, limits, node.get());
+    auto reply = append(previous, writePage());
+    abandoned = std::get<Ticket>(previous.reserve(recordSize));
+    old.land(0, wait);
+    ack(previous, "p", 8);
+    KJ_REQUIRE(reply.wait(wait) == yes);
+  }
+  KJ_REQUIRE(!canAdmit(two, 1));
+  abandoned.reset();
+  node->recover(root, first, 8, recordSize, true);
+  node->recover(root, first, 8, recordSize, true);
+  invalid([&]() { node->recover(root, first, 8, recordSize - 1, true); });
+  invalid([&]() { node->recover(root, first, 8, recordSize, false); });
+  KJ_REQUIRE(canAdmit(two, recordSize) && !canAdmit(two, recordSize + 1));
+  node->recover(root, nextTerm, 8, recordSize, false);
+  node->confirmed(root, nextTerm, 8);
+  node->confirmed(root, nextTerm, 8);
+  node->recover(root, nextTerm, 8, recordSize, true);
+  KJ_REQUIRE(!canAdmit(two, 1));
+  node->covered(file(root, first, 7));
+  node->covered({root, {File::CUT, 8, 8, first}});
+  KJ_REQUIRE(!canAdmit(two, 1));
+  node->covered(file(root, first, 8, 8));
+  node->covered(file(root, first, 8, 8));
+  KJ_REQUIRE(canAdmit(two, recordSize) && !canAdmit(two, recordSize + 1));
+  node->covered(file(root, nextTerm, 8, 8));
+  KJ_REQUIRE(canAdmit(two, 2 * recordSize));
+}
+
+void nodeRecovery() {
+  auto node = makeNodeUploadBudget(4ull << 30);
+  auto all = node->reserve(root, first, 4ull << 30);
+  KJ_REQUIRE(bool(all) && !node->reserve(facet, first, 1));
+  all->commit(1);
+  invalid([&]() { all->commit(2); });
+  all.reset();
+  KJ_REQUIRE(!node->reserve(facet, first, 1));
+  node->covered(file(root, first, 1));
+  auto another = node->reserve(root, first, 1);
+  KJ_REQUIRE(bool(another) && !node->reserve(root, first, UINT64_MAX));
+
+  auto smaller = makeNodeUploadBudget(10);
+  smaller->recover(root, first, 1, 10, true);
+  smaller->recover(root, first, 2, 4, false);
+  smaller->recover(root, first, 3, 2, false);
+  KJ_REQUIRE(!smaller->reserve(root, first, 1));
+  smaller->covered(file(root, first, 1));
+  KJ_REQUIRE(bool(smaller->reserve(facet, first, 4)));
+  KJ_REQUIRE(!smaller->reserve(facet, first, 5));
+  smaller->covered(file(root, first, 2));
+  KJ_REQUIRE(bool(smaller->reserve(facet, first, 8)));
+  KJ_REQUIRE(!smaller->reserve(facet, first, 9));
+  smaller->recover(root, first, 4, 3, false);
+  smaller->covered(file(root, first, 4, 4));
+  KJ_REQUIRE(bool(smaller->reserve(facet, first, 8)));
+  KJ_REQUIRE(!smaller->reserve(facet, first, 9));
+}
+
+void uploadPages(kj::WaitScope& wait) {
+  Disk disk;
+  auto log = makeLog(disk, record(2));
+  auto alarm = writePage('a');
+  alarm.alarmDueUnixMs = 0;
+  auto later = writePage('c');
+  later.alarmDueUnixMs = 123456;
+  auto a = append(log, alarm);
+  auto b = append(log, writePage('b'));
+  auto c = append(log, later);
+  for (int i = 0; i < 3; ++i) disk.land(i, wait);
+  KJ_REQUIRE(log.unuploaded(0, 0).empty() && log.unuploaded(UINT64_MAX, 1).empty());
+  auto page = log.unuploaded(0, 2);
+  KJ_REQUIRE(page.size() == 2 && page[0].number == 1 && page[1].number == 2);
+  KJ_REQUIRE(page[0].payload.alarmDueUnixMs == 0 && !page[1].payload.alarmDueUnixMs);
+  auto last = log.unuploaded(page.back().number, 2);
+  KJ_REQUIRE(last.size() == 1 && last.front().number == 3);
+  KJ_REQUIRE(last.front().payload.alarmDueUnixMs == 123456);
+  KJ_REQUIRE(disk.local[2].payload.alarmDueUnixMs == 123456);
+  KJ_REQUIRE(log.unuploaded(3, UINT32_MAX).empty());
+
+  // The uploader reads each alarm from the persisted commit, publishes
+  // its hint, then reports the file for which it got the store's answer.
+  log.uploaded(file(root, first, 3, 2));
+  log.uploaded(file(facet, first, 3));
+  log.uploaded(file(root, first, 4));
+  log.uploaded(file(root, first, 2, 0));
+  log.uploaded({root, {File::CUT, 1, 1, first}});
+  KJ_REQUIRE(!a.poll(wait) && disk.notices.empty() && log.pending().count == 3);
+  log.uploaded(file(root, first, 1));
+  KJ_REQUIRE(a.wait(wait) == yes && !b.poll(wait) && !c.poll(wait));
+  KJ_REQUIRE(log.unuploaded(0, 1).at(0).number == 2);
+  log.uploaded(file(root, first, 3, 3));
+  KJ_REQUIRE(!b.poll(wait) && !c.poll(wait));
+  log.uploaded(file(root, first, 2, 2));
+  log.uploaded(file(root, first, 3, 2));
+  KJ_REQUIRE(b.wait(wait) == yes && c.wait(wait) == yes);
+  KJ_REQUIRE(disk.notices["p"] == std::vector<uint64_t>({1, 2, 3}));
+  KJ_REQUIRE(log.unuploaded(0, 3).empty());
+
+  Disk child;
+  auto other = makeLog(child, record(2), facet);
+  invalid([&]() { auto denied = append(other, alarm); });
+  KJ_REQUIRE(child.local.empty() && other.pending().count == 0);
+}
+
+void refusalAndProof(kj::WaitScope& wait) {
+  Disk disk;
+  disk.holdSends = true;
+  auto log = makeLog(disk, record(2), root, 12);
+  auto a = append(log, writePage(), 5000);
+  auto b = append(log, writePage('b'), 5000);
+  disk.land(0, wait);
+  disk.land(1, wait);
+  auto& proof = disk.proof["p"];
+  KJ_REQUIRE(proof == std::vector<bool>({true, false}));
+  resume(log, "p", 12, facet);
+  resume(log, "p", 12, root, {2, first.number});
+  resume(log, "p", 12, root, first, 8);
+  KJ_REQUIRE(proof.size() == 2);
+  // The second record reached the partner while the first was flushing.
+  // Repeated refusals cannot cancel the still-useful slow retry.
+  resume(log, "p", 12);
+  resume(log, "p", 12);
+  disk.advance(1010);
+  wait.poll();
+  KJ_REQUIRE(proof.size() == 4 && disk.sends.at(2)->isWaiting());
+  KJ_REQUIRE(!proof.back() && !a.poll(wait) && !b.poll(wait));
+  for (auto& gate : disk.sends) gate->fulfill();
+  wait.poll();
+  resume(log, "p", 13);
+  KJ_REQUIRE(!a.poll(wait) && !b.poll(wait) && log.pending().count == 2);
+  KJ_REQUIRE(proof.size() == 5 && !proof.back());
+  disk.sends.back()->fulfill();
+  wait.poll();
+  log.uploaded(file(root, first, 13, 13));
+  KJ_REQUIRE(a.wait(wait) == yes && !b.poll(wait));
+  resume(log, "p", 13);
+  KJ_REQUIRE(proof.size() == 6 && proof.back());
+  KJ_REQUIRE(same(disk.sent["p"].back(), disk.local[1]));
+  ack(log, "p", 14);
+  KJ_REQUIRE(b.wait(wait) == yes);
+}
+
+
+void lastLeaseCheck(kj::WaitScope& wait) {
+  for (int source = 0; source < 3; ++source) {
+    Disk disk;
+    auto log = makeLog(disk, record(source == 0 ? 1 : 2));
+    auto reply = append(log, writePage());
+    if (source != 0) disk.land(0, wait);
+    // The deadline check races expiry. Neither the event loop's time nor
+    // the term check at entry to confirm/upload is sufficient evidence.
+    disk.expireOnRead = true;
+    if (source == 0) disk.land(0, wait);
+    if (source == 1) ack(log, "p", 1);
+    if (source == 2) log.uploaded(file(root, first, 1));
+    KJ_REQUIRE(disk.membershipEpoch == 4 && !reply.poll(wait) && disk.notices.empty());
+    disk.advance(100);
+    KJ_REQUIRE(reply.wait(wait) == no && log.pending().count == 1);
+  }
+}
+
+void slowRetry(kj::WaitScope& wait) {
+  for (uint64_t deadline : {50, 3000}) {
+    Disk disk;
+    auto log = makeLog(disk, record(2));
+    disk.disconnected = true;
+    auto reply = append(log, writePage(), deadline);
+    disk.land(0, wait);
+    disk.disconnected = false;
+    disk.holdSends = true;
+    disk.advance(50);
+    if (deadline == 50) { KJ_REQUIRE(reply.wait(wait) == no); }
+
+    // The first retry needs 1.5 seconds. Crossing another timer boundary
+    // must neither cancel it nor start an unbounded series of copies.
+    disk.advance(1010);
+    wait.poll();
+    KJ_REQUIRE(disk.sends.size() == 1);
+    disk.advance(2010);
+    wait.poll();
+    KJ_REQUIRE(disk.sends[0]->isWaiting() && disk.sends.size() == 1);
+    disk.advance(2510);
+    disk.sends[0]->fulfill();
+    wait.poll();
+    KJ_REQUIRE(disk.completed == 1 && log.pending().count == 1);
+    ack(log, "p", 1);
+    KJ_REQUIRE(log.pending().count == 0);
+    if (deadline > 2510) { KJ_REQUIRE(reply.wait(wait) == yes); }
+  }
+}
+
+void retryAndFence(kj::WaitScope& wait) {
+  Disk disk;
+  auto log = makeLog(disk, record(2));
+  disk.disconnected = true;
+  auto a = append(log, writePage(), 50);
+  disk.land(0, wait);
+  disk.advance(50);
+  KJ_REQUIRE(a.wait(wait) == no);
+  disk.disconnected = false;
+  disk.advance(1010);
+  wait.poll();
+  disk.advance(2010);
+  wait.poll();
+  auto& sent = disk.sent["p"];
+  KJ_REQUIRE(sent.size() == 3 && same(sent[0], sent[1]) && same(sent[1], sent[2]));
+  ack(log, "p", 1);
+  disk.advance(3010);
+  wait.poll();
+  KJ_REQUIRE(sent.size() == 3 && log.pending().count == 0);
+
+  for (int nodes : {1, 4}) {
+    Disk stale;
+    auto old = makeLog(stale, record(nodes));
+    stale.open = false;
+    KJ_REQUIRE(std::get<Refusal>(old.reserve(recordSize)) == Refusal::TERM_INACTIVE);
+    stale.open = true;
+    auto late = append(old, writePage());
+    stale.lease = false;
+    stale.land(0, wait);
+    resume(old, "p", 0);
+    old.uploaded(file(root, first, 1));
+    stale.advance(2000);
+    KJ_REQUIRE(late.wait(wait) == no && stale.sent.empty() && stale.notices.empty());
+  }
+
+  Disk slow;
+  slow.holdSends = true;
+  auto retries = makeLog(slow, record(2));
+  auto waiting = append(retries, writePage(), 3000);
+  slow.land(0, wait);
+  slow.advance(1010);
+  wait.poll();
+  KJ_REQUIRE(slow.sends.size() == 2);
+  slow.sends[0]->fulfill();
+  wait.poll();
+  KJ_REQUIRE(slow.completed == 1 && !waiting.poll(wait));
+  ack(retries, "p", 1);
+  KJ_REQUIRE(waiting.wait(wait) == yes);
+
+  Disk failed;
+  auto hole = makeLog(failed);
+  auto before = append(hole, writePage());
+  auto after = append(hole, writePage('b'));
+  failed.flushes[0]->reject(KJ_EXCEPTION(FAILED, "disk error"));
+  failed.land(1, wait);
+  KJ_REQUIRE(before.wait(wait) == no && !after.poll(wait) && failed.sent.empty());
+  KJ_REQUIRE(!canAdmit(hole, 1) && hole.unuploaded(0, 3).empty());
+  failed.advance(100);
+  KJ_REQUIRE(after.wait(wait) == no);
+}
+
+void facetRegistration(kj::WaitScope& wait) {
+  Disk disk;
+  disk.holdRegistration = true;
+  auto log = makeLog(disk, record(2), facet);
+  auto firstWrite = append(log, writePage(), 30);
+  auto second = append(log, writePage('b'), 5000);
+  disk.land(1, wait);
+  disk.land(0, wait);
+  KJ_REQUIRE(disk.registrations.size() == 1);
+  resume(log, "p", 0, facet);
+  log.uploaded(file(facet, first, 2));
+  ack(log, "p", 2, facet);
+  KJ_REQUIRE(log.unuploaded(0, 3).empty() && disk.sent.empty() && !second.poll(wait));
+  disk.registrations[0]->reject(KJ_EXCEPTION(DISCONNECTED, "lost create reply"));
+  wait.poll();
+  disk.advance(30);
+  KJ_REQUIRE(firstWrite.wait(wait) == no && log.pending().count == 2);
+  KJ_REQUIRE(log.unuploaded(0, 3).empty() && disk.sent.empty());
+  disk.advance(1010);
+  wait.poll();
+  KJ_REQUIRE(disk.registrations.size() == 2);
+  disk.advance(2010);
+  resume(log, "p", 0, facet);
+  wait.poll();
+  KJ_REQUIRE(disk.registrations.size() == 2 && log.unuploaded(0, 3).empty() && disk.sent.empty());
+  disk.registrations[1]->fulfill();
+  wait.poll();
+  KJ_REQUIRE(log.unuploaded(0, 3).size() == 2 && disk.sent["p"].size() == 2);
+  resume(log, "p", 0, facet);
+  KJ_REQUIRE(same(disk.sent["p"].at(2), disk.local[0]));
+  ack(log, "p", 2, facet);
+  KJ_REQUIRE(second.wait(wait) == yes && log.pending().count == 0);
+
+  for (bool changeTerm : {false, true}) {
+    Disk late;
+    late.holdRegistration = true;
+    auto old = makeLog(late, record(2), facet);
+    auto reply = append(old, writePage());
+    late.land(0, wait);
+    if (changeTerm) late.open = false;
+    else ++late.membershipEpoch;
+    late.registrations.at(0)->fulfill();
+    wait.poll();
+    resume(old, "p", 0, facet);
+    late.advance(2000);
+    KJ_REQUIRE(reply.wait(wait) == no && old.unuploaded(0, 3).empty() && late.sent.empty());
+  }
+
+  Disk solo;
+  solo.holdRegistration = true;
+  auto single = makeLog(solo, record(1), facet);
+  auto reply = append(single, writePage());
+  solo.land(0, wait);
+  KJ_REQUIRE(single.unuploaded(0, 3).empty() && !reply.poll(wait));
+  solo.registrations.at(0)->fulfill();
+  KJ_REQUIRE(reply.wait(wait) == yes && single.unuploaded(0, 3).size() == 1);
+}
+
+void independentFacets(kj::WaitScope& wait) {
+  Disk firstDisk, secondDisk;
+  auto main = makeLog(firstDisk, record(2));
+  auto child = makeLog(secondDisk, record(2), facet);
+  auto a = append(main, writePage());
+  auto b = append(child, writePage('b'));
+  firstDisk.land(0, wait);
+  secondDisk.land(0, wait);
+  KJ_REQUIRE(firstDisk.registrations.empty() && secondDisk.registrations.size() == 1);
+  ack(main, "p", 1);
+  ack(child, "p", 1, root);
+  KJ_REQUIRE(a.wait(wait) == yes && !b.poll(wait));
+  secondDisk.advance(100);
+  KJ_REQUIRE(b.wait(wait) == no && main.pending().count == 0 && child.pending().count == 1);
+  ack(child, "p", 1, facet);
+  KJ_REQUIRE(child.pending().count == 0);
+}
+
+// The two streams commute except at the term boundary. Explore every
+// reachable prefix state per stream and every outgoing transition (including
+// self-loops), then weave both commit orders across the shared boundary.
+struct Prefixes {
+  int written = 0;
+  unsigned flushed = 0;
+  std::array<int, 3> held{};
+  int bucket = 0;
+  int expired = 0;
+  auto operator<=>(const Prefixes&) const = default;
+
+  int local() const {
+    int n = 0;
+    while (flushed & (1u << n)) ++n;
+    return n;
+  }
+  int durable() const {
+    auto sorted = held;
+    std::sort(sorted.begin(), sorted.end());
+    return std::max(bucket, sorted[1]);
+  }
+};
+
+struct Event {
+  enum Kind { APPEND, FLUSH, ACK, UPLOAD, EXPIRE, RECONNECT, DELIVER, FENCE } kind;
+  int n = 0;
+  int peer = 0;
+};
+
+constexpr std::array<const char*, 3> peers{"p", "q", "r"};
+
+struct Stream {
+  kj::WaitScope& wait;
+  Database db;
+  Disk disk;
+  OwnerLog log;
+  Prefixes model;
+  std::vector<kj::Promise<Confirmation>> replies;
+  int answered = 0;
+
+  Stream(kj::WaitScope& wait, Database db): wait(wait), db(db), log(makeLog(disk, record(), db)) {
+    disk.holdSends = true;
+  }
+
+  void step(Event e) {
+    auto& m = model;
+    auto peer = peers[e.peer];
+    switch (e.kind) {
+      case Event::APPEND:
+        replies.push_back(append(log, writePage('a' + m.written), disk.now + 1));
+        ++m.written;
+        break;
+      case Event::FLUSH:
+        disk.land(e.n - 1, wait);
+        m.flushed |= 1u << (e.n - 1);
+        break;
+      case Event::ACK:
+        ack(log, peer, e.n, db);
+        m.held[e.peer] = std::max(m.held[e.peer], e.n);
+        break;
+      case Event::UPLOAD:
+        log.uploaded(file(db, first, e.n));
+        m.bucket = std::max(m.bucket, e.n);
+        break;
+      case Event::EXPIRE:
+        disk.advance(disk.now + 1);
+        m.expired = m.written;
+        break;
+      case Event::RECONNECT: {
+        auto& sent = disk.sent[peer];
+        auto offset = sent.size();
+        resume(log, peer, e.n, db);
+        wait.poll();
+        for (int n = std::max({m.held[e.peer], e.n, m.bucket}); n < m.local(); ++n) {
+          KJ_REQUIRE(offset < sent.size() && same(sent[offset], disk.local[n]));
+          ++offset;
+        }
+        KJ_REQUIRE(offset == sent.size());
+        break;
+      }
+      case Event::DELIVER:
+        // Missing completions model lost replies. Complete outstanding
+        // sends in reverse order, including those trimmed by uploads.
+        for (auto it = disk.sends.rbegin(); it != disk.sends.rend(); ++it) (*it)->fulfill();
+        disk.sends.clear();
+        break;
+      case Event::FENCE: {
+        disk.lease = false;
+        bool registered = db.number == 0 || m.local() > 0;
+        for (int n = 0; n < m.written; ++n) {
+          if (m.flushed & (1u << n)) continue;
+          disk.land(n, wait);
+          if (registered) m.flushed |= 1u << n;
+        }
+        for (auto name : peers) {
+          ack(log, name, m.local(), db);
+          resume(log, name, 0, db);
+        }
+        log.uploaded(file(db, first, m.local()));
+        break;
+      }
+    }
+    wait.poll();
+    auto covered = m.durable();
+    auto done = std::max(covered, m.expired);
+    for (int n = answered; n < m.written; ++n) {
+      KJ_REQUIRE(replies[n].poll(wait) == (n < done));
+      if (n < done) { KJ_REQUIRE(replies[n].wait(wait) == (n < covered ? yes : no)); }
+    }
+    answered = done;
+    KJ_REQUIRE(log.pending().count == m.written - covered);
+    KJ_REQUIRE(log.pending().bytes == recordSize * (m.written - covered));
+    auto tail = log.unuploaded(0, 3);
+    KJ_REQUIRE(tail.size() == m.local() - m.bucket);
+    for (size_t i = 0; i < tail.size(); ++i) KJ_REQUIRE(same(tail[i], disk.local[m.bucket + i]));
+    for (auto& [name, sent] : disk.sent) {
+      for (auto& commit : sent) {
+        KJ_REQUIRE(commit.number <= m.local() && same(commit, disk.local.at(commit.number - 1)));
+      }
+    }
+  }
+};
+
+void explore(kj::WaitScope& wait, Database db) {
+  using Path = std::vector<Event>;
+  std::deque<Path> paths(1);
+  std::set<Prefixes> seen{{}};
+  while (!paths.empty()) {
+    auto path = std::move(paths.front());
+    paths.pop_front();
+    auto visit = [&](Event e) {
+      Stream stream(wait, db);
+      for (auto previous : path) stream.step(previous);
+      stream.step(e);
+      auto state = stream.model;
+      if (e.kind != Event::FENCE && seen.insert(state).second) {
+        paths.push_back(path);
+        paths.back().push_back(e);
+      }
+      return state;
+    };
+    auto m = visit({Event::DELIVER});
+    visit({Event::FENCE});
+    if (m.written < 3) visit({Event::APPEND});
+    if (m.expired < m.written) visit({Event::EXPIRE});
+    for (int n = 1; n <= m.written; ++n) {
+      if (!(m.flushed & (1u << (n - 1)))) visit({Event::FLUSH, n});
+    }
+    for (int i = 0; i < 3; ++i) {
+      for (int n = 0; n <= m.local(); ++n) visit({Event::RECONNECT, n, i});
+      for (int n = 1; n <= m.local(); ++n) visit({Event::ACK, n, i});
+    }
+    for (int n = 1; n <= m.local(); ++n) visit({Event::UPLOAD, n});
+  }
+  // For each written count and flush mask, each of the three partners
+  // and the bucket can hold any prefix up to the contiguous local one.
+  KJ_REQUIRE(seen.size() == 1 + 34 + 297 + 1492);
+}
+
+void termChanges(kj::WaitScope& wait) {
+  std::string order = "AAABBBT";
+  int schedules = 0;
+  do {
+    std::array<Database, 2> db{root, facet};
+    std::array<Disk, 2> old, fresh;
+    std::array<std::unique_ptr<OwnerLog>, 2> logs, prior;
+    std::array<std::vector<kj::Promise<Confirmation>>, 2> replies;
+    std::array<unsigned, 2> count{};
+    auto term = first;
+    for (int i = 0; i < 2; ++i) {
+      old[i].holdSends = true;
+      logs[i].reset(new OwnerLog(makeLog(old[i], record(), db[i])));
+    }
+    for (char event : order) {
+      if (event == 'T') {
+        term = nextTerm;
+        for (int i = 0; i < 2; ++i) {
+          // Close the old prefix in the bucket before opening the new term.
+          if (count[i]) logs[i]->uploaded(file(db[i], first, count[i]));
+          for (auto& reply : replies[i]) KJ_REQUIRE(reply.wait(wait) == yes);
+          replies[i].clear();
+          old[i].open = false;
+          prior[i] = std::move(logs[i]);
+          if (count[i]) fresh[i].recovered = std::string(1, 'a' + count[i] - 1);
+          logs[i].reset(new OwnerLog(makeLog(fresh[i], record(4, term), db[i], count[i])));
+        }
+        continue;
+      }
+
+      int i = event - 'A';
+      auto& log = *logs[i];
+      auto& disk = term == first ? old[i] : fresh[i];
+      replies[i].push_back(append(log, writePage('a' + count[i])));
+      disk.land(disk.local.size() - 1, wait);
+      auto n = ++count[i];
+      const auto& c = disk.local.back();
+      KJ_REQUIRE(c.number == n && c.term == term && c.database == db[i]);
+      KJ_REQUIRE(c.preChecksum == checksum(n == 1 ? "" : std::string(1, 'a' + n - 2)));
+      ack(log, "p", n, db[i], term);
+      ack(log, "p", n, db[i], term);
+      ack(log, "q", n, db[1 - i], term);
+      if (term == nextTerm) {
+        ack(log, "q", n, db[i], first);
+        log.uploaded(file(db[i], first, n));
+        resume(log, "q", 0, db[i]);
+        for (auto& gate : old[i].sends) gate->fulfill();
+        old[i].sends.clear();
+        ack(*prior[i], "q", n, db[i], first);
+      }
+      for (auto& stream : replies) {
+        for (auto& reply : stream) KJ_REQUIRE(!reply.poll(wait));
+      }
+    }
+    for (int i = 0; i < 2; ++i) {
+      ack(*logs[i], "r", count[i], db[i], nextTerm);
+      for (auto& reply : replies[i]) KJ_REQUIRE(reply.wait(wait) == yes);
+    }
+    ++schedules;
+  } while (std::next_permutation(order.begin(), order.end()));
+  KJ_REQUIRE(schedules == 140);
+}
+
+void limitsAndTimeouts(kj::WaitScope& wait) {
+  for (auto bound : {PendingLimits{2 * recordSize, 10, 1000}, PendingLimits{10 * recordSize, 2, 1000}}) {
+    Disk disk;
+    auto log = makeLog(disk, record(2), root, 0, bound);
+    KJ_REQUIRE(canAdmit(log, recordSize) && !canAdmit(log, UINT64_MAX));
+    auto a = append(log, writePage(), 50);
+    KJ_REQUIRE(canAdmit(log, recordSize) && !canAdmit(log, UINT64_MAX));
+    if (bound.bytes == 2 * recordSize) {
+      KJ_REQUIRE(canAdmit(log, recordSize - 1) && !canAdmit(log, recordSize + 1));
+    }
+    auto b = append(log, writePage('b'), 80);
+    auto reason = bound.count == 2 ? Refusal::PENDING_COUNT : Refusal::PENDING_BYTES;
+    KJ_REQUIRE(!canAdmit(log, recordSize));
+    KJ_REQUIRE(std::get<Refusal>(log.reserve(1)) == reason);
+    KJ_REQUIRE(log.pending().count == 2 && log.pending().bytes == 2 * recordSize);
+    disk.land(0, wait);
+    disk.land(1, wait);
+    disk.advance(50);
+    KJ_REQUIRE(a.wait(wait) == no && !canAdmit(log, recordSize));
+    ack(log, "p", 1);
+    KJ_REQUIRE(canAdmit(log, recordSize) && !b.poll(wait));
+    // The deadline wins even if the timer callback has not run yet.
+    disk.now = 80;
+    ack(log, "p", 2);
+    KJ_REQUIRE(b.wait(wait) == no && log.pending().count == 0);
+  }
+
+  Disk disk;
+  auto log = makeLog(disk, record(2), root, 0, {10 * recordSize, 10, 10});
+  auto a = append(log, writePage());
+  disk.land(0, wait);
+  disk.advance(19);
+  KJ_REQUIRE(canAdmit(log, recordSize) && log.pending().oldestAgeMs == 9);
+  disk.advance(20);
+  KJ_REQUIRE(!canAdmit(log, recordSize) && log.pending().oldestAgeMs == 10);
+  disk.advance(21);
+  KJ_REQUIRE(!canAdmit(log, recordSize));
+  log.uploaded(file(root, first, 1));
+  KJ_REQUIRE(a.wait(wait) == yes && canAdmit(log, recordSize) && log.pending().oldestAgeMs == 0);
+}
+
+}  // namespace
+
+int main() {
+  kj::EventLoop loop;
+  kj::WaitScope wait(loop);
+  nodeBudget(wait);
+  nodeRecovery();
+  uploadPages(wait);
+  refusalAndProof(wait);
+  facetRegistration(wait);
+  independentFacets(wait);
+  reservations(wait);
+  recoverAndValidate(wait);
+  lastLeaseCheck(wait);
+  slowRetry(wait);
+  retryAndFence(wait);
+  framesAndRecovery(wait);
+  confirmations(wait);
+  largerTerms(wait);
+  lostReplies(wait);
+  uploadDuringSend(wait);
+  limitsAndTimeouts(wait);
+  termChanges(wait);
+  explore(wait, root);
+  explore(wait, facet);
+}

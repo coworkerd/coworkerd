@@ -1,0 +1,604 @@
+#include "owner-log.h"
+
+#include <kj/debug.h>
+
+#include <algorithm>
+#include <bit>
+#include <deque>
+#include <list>
+#include <map>
+#include <mutex>
+#include <tuple>
+#include <stdexcept>
+#include <string_view>
+#include <utility>
+
+namespace coworkerd::data {
+namespace {
+
+uint32_t bigEndian(const char* p) {
+  auto b = reinterpret_cast<const unsigned char*>(p);
+  return (uint32_t(b[0]) << 24) | (uint32_t(b[1]) << 16) | (uint32_t(b[2]) << 8) | b[3];
+}
+
+constexpr size_t FRAME_HEADER = 24;
+
+// Keep the original frames for replication. Only the last image of a page
+// that survives the final SQLite commit marker contributes to the checksum.
+struct Changes {
+  uint32_t count;
+  std::map<uint32_t, uint64_t> pages;
+};
+
+Changes changes(const CommitFrames& payload, const ltx::Sidecar& cache, const ltx::Checksums& sums) {
+  auto size = payload.pageSize;
+  if (!std::has_single_bit(size) || size < 512 || size > 65536 ||
+      (cache.pageSize != 0 && cache.pageSize != size)) {
+    throw std::invalid_argument("invalid SQLite page size");
+  }
+  const size_t stride = FRAME_HEADER + size;
+  std::string_view frames = payload.frames;
+  if (frames.empty() || frames.size() % stride != 0) {
+    throw std::invalid_argument("incomplete SQLite frames");
+  }
+
+  const auto count = bigEndian(frames.data() + frames.size() - stride + 4);
+  const auto lockPage = 0x40000000u / size + 1;
+  Changes result{count, {}};
+  while (!frames.empty()) {
+    auto frame = frames.substr(frames.size() - stride);
+    auto page = bigEndian(frame.data());
+    auto marker = bigEndian(frame.data() + 4);
+    if (page == 0 || page == lockPage || (marker != 0) != (frames.size() == payload.frames.size())) {
+      throw std::invalid_argument("expected one SQLite commit");
+    }
+    if (page <= count && !result.pages.contains(page)) {
+      result.pages[page] = sums.pageChecksum(page, frame.substr(FRAME_HEADER));
+    }
+    frames.remove_suffix(stride);
+  }
+  // Check growth before resizing. An implausible final marker must not
+  // allocate a database-sized buffer, or produce an incomplete first log.
+  for (uint64_t n = cache.checksums.size() + 1; n <= count; ++n) {
+    if (n != lockPage && !result.pages.contains(n)) {
+      throw std::invalid_argument("missing new SQLite page");
+    }
+  }
+  return result;
+}
+
+uint64_t postChecksum(const ltx::Sidecar& cache, uint64_t checksum, const Changes& delta,
+    const ltx::Checksums& sums) {
+  auto& byPage = cache.checksums;
+  for (size_t i = delta.count; i < byPage.size(); ++i) {
+    if (i != 0x40000000u / cache.pageSize) checksum = sums.replacePage(checksum, byPage[i], 0);
+  }
+  for (auto [page, value] : delta.pages) {
+    auto old = page > byPage.size() ? 0 : byPage[page - 1];
+    checksum = sums.replacePage(checksum, old, value);
+  }
+  return checksum;
+}
+
+ltx::Sidecar recover(RecoveredDatabase db, ltx::Sidecar cache, OwnerIO& io, const ltx::Checksums& sums) {
+  if (db.pageSize < 512 || db.pageSize > 65536 || !std::has_single_bit(db.pageSize)) {
+    throw std::invalid_argument("invalid recovered page size");
+  }
+  if (db.pageCount == 0) return {db.pageSize, {}};
+  if (db.through == 0) throw std::invalid_argument("non-empty database without a commit");
+
+  auto valid = [&]() {
+    return sums.databaseChecksum(db.pageSize, cache.checksums) == db.checksum;
+  };
+  if (cache.pageSize == db.pageSize && cache.checksums.size() == db.pageCount && valid()) return cache;
+
+  cache.pageSize = db.pageSize;
+  cache.checksums.assign(db.pageCount, 0);
+  for (size_t i = 0; i < db.pageCount; ++i) {
+    if (i == 0x40000000u / db.pageSize) continue;
+    auto page = io.oldPage(db.through, i + 1);
+    if (page.size() != db.pageSize) throw std::runtime_error("missing recovered database page");
+    cache.checksums[i] = sums.pageChecksum(i + 1, page);
+  }
+  if (!valid()) throw std::runtime_error("wrong recovered database checksum");
+  return cache;
+}
+
+bool matches(rpc::Position::Reader pos, const Database& db, uint32_t shard, Term term) {
+  auto s = pos.getShard();
+  auto d = pos.getDatabase();
+  auto ns = s.getNamespaceId();
+  auto id = d.getObjectId();
+  return s.getGeneration() == term.generation && s.getTerm() == term.number &&
+      s.getShard() == shard && std::string_view(ns.begin(), ns.size()) == db.object.namespaceId &&
+      d.getNumber() == db.number && std::string_view(id.begin(), id.size()) == db.object.objectId;
+}
+
+bool dataRange(const File& f) {
+  return f.start > 0 && f.start <= f.end && !f.previousCut &&
+      (f.kind == File::SMALL_LOG || f.kind == File::MERGED_LOG ||
+          (f.kind == File::SNAPSHOT && f.start == 1));
+}
+
+// One node-wide charge from admission to bucket coverage. Keep the
+// positions here, outside the log's lifetime, without retaining WAL bytes.
+class UploadBudget final : public NodeUploadBudget {
+  using Stream = std::tuple<std::string, std::string, uint32_t, Term>;
+  static Stream stream(const Database& db, Term term) {
+    return {db.object.namespaceId, db.object.objectId, db.number, term};
+  }
+  struct Account {
+    std::map<uint64_t, uint64_t> bytes;
+    uint64_t confirmed = 0;  // the suffix above this is still pending
+  };
+
+  struct Hold final : NodeUploadHold {
+    UploadBudget& node;
+    Stream id;
+    uint64_t bytes;
+    bool committed = false;
+
+    Hold(UploadBudget& node, Stream id, uint64_t bytes)
+        : node(node), id(std::move(id)), bytes(bytes) {}
+    ~Hold() {
+      if (!committed) {
+        std::lock_guard lock(node.mutex);
+        node.used -= bytes;
+      }
+    }
+    void commit(uint64_t number) override {
+      std::lock_guard lock(node.mutex);
+      if (committed || !number || !node.accounts[id].bytes.emplace(number, bytes).second) {
+        throw std::invalid_argument("duplicate upload reservation or position");
+      }
+      committed = true;
+    }
+  };
+
+  const uint64_t limit;
+  uint64_t used = 0;
+  std::mutex mutex;
+  std::map<Stream, Account> accounts;
+
+public:
+  explicit UploadBudget(uint64_t limit): limit(limit) {}
+
+  std::unique_ptr<NodeUploadHold> reserve(Database db, Term term, uint64_t bytes) override {
+    std::lock_guard lock(mutex);
+    if (used >= limit || bytes > limit - used) return nullptr;
+    auto hold = std::make_unique<Hold>(*this, stream(db, term), bytes);
+    used += bytes;
+    return hold;
+  }
+
+  void confirmed(const Database& db, Term term, uint64_t through) override {
+    std::lock_guard lock(mutex);
+    auto it = accounts.find(stream(db, term));
+    if (it == accounts.end()) return;
+    auto& account = it->second;
+    if (!account.bytes.empty() && through <= account.bytes.rbegin()->first) {
+      account.confirmed = std::max(account.confirmed, through);
+    }
+  }
+
+  void covered(const FileKey& key) override {
+    auto& f = key.file;
+    if (!dataRange(f)) return;
+    std::lock_guard lock(mutex);
+    auto it = accounts.find(stream(key.database, f.term));
+    if (it == accounts.end()) return;
+    auto& bytes = it->second.bytes;
+    for (auto pos = bytes.lower_bound(f.start); pos != bytes.end() && pos->first <= f.end;) {
+      used -= pos->second;
+      pos = bytes.erase(pos);
+    }
+    if (bytes.empty()) accounts.erase(it);
+  }
+
+  void recover(const Database& db, Term term, uint64_t number, uint64_t bytes, bool confirmed) override {
+    if (!number) throw std::invalid_argument("invalid recovered commit number");
+    std::lock_guard lock(mutex);
+    auto& account = accounts[stream(db, term)];
+    auto it = account.bytes.find(number);
+    if (it != account.bytes.end()) {
+      if (it->second != bytes || (number <= account.confirmed) != confirmed) {
+        throw std::invalid_argument("conflicting recovered upload charge");
+      }
+      return;
+    }
+    // Reopening under a smaller limit must preserve the entire debt.
+    // New reservations wait for coverage to restore headroom.
+    if (bytes > UINT64_MAX - used) throw std::overflow_error("recovered upload bytes overflow");
+    account.bytes.emplace(number, bytes);
+    if (confirmed) account.confirmed = std::max(account.confirmed, number);
+    used += bytes;
+  }
+};
+
+// A single charge moves from the guard to the waiting commit without
+// leaving the list. Reservations may be canceled or consumed out of order.
+struct Ledger {
+  struct Charge {
+    uint64_t bytes;
+    uint64_t since;
+  };
+  using Handle = std::list<Charge>::iterator;
+
+  uint64_t bytes = 0, reserved = 0;
+  std::list<Charge> charges;
+
+  Pending pending(uint64_t now) const {
+    return {bytes, charges.size(), charges.empty() ? 0 : now - charges.front().since};
+  }
+
+  Handle add(uint64_t size, uint64_t now) {
+    auto handle = charges.insert(charges.end(), {size, now});
+    bytes += size;
+    ++reserved;
+    return handle;
+  }
+
+  void release(Handle handle) {
+    bytes -= handle->bytes;
+    charges.erase(handle);
+  }
+};
+
+}  // namespace
+
+PendingLimits defaultPendingLimits(uint64_t confirmTimeoutMs) {
+  // Large batches can fill the byte limit before partners flush them.
+  // Bursts of tiny writes hit count first. A single unconfirmed commit
+  // during an outage hits age when the confirmation timeout elapses.
+  return {128ull << 20, 1024, confirmTimeoutMs};
+}
+
+std::unique_ptr<NodeUploadBudget> makeNodeUploadBudget(uint64_t limitBytes) {
+  return std::make_unique<UploadBudget>(limitBytes);
+}
+
+struct OwnerLog::State final : kj::TaskSet::ErrorHandler {
+  struct Reservation final : PendingReservation {
+    std::weak_ptr<Ledger> owner;
+    Ledger::Handle charge;
+    std::unique_ptr<NodeUploadHold> upload;
+
+    Reservation(const std::shared_ptr<Ledger>& ledger, uint64_t bytes, uint64_t now,
+        std::unique_ptr<NodeUploadHold> hold)
+        : owner(ledger), charge(ledger->add(bytes, now)), upload(std::move(hold)) {}
+    ~Reservation() {
+      if (auto ledger = owner.lock()) {
+        --ledger->reserved;
+        ledger->release(charge);
+      }
+    }
+    bool covers(const PendingAdmission& issuer, uint64_t bytes) const override {
+      auto log = dynamic_cast<const OwnerLog*>(&issuer);
+      return log && owner.lock() == log->state->ledger && bytes <= charge->bytes &&
+          log->state->active() && !log->state->diskFailed;
+    }
+    void consume(uint64_t number) {
+      upload->commit(number);
+      --owner.lock()->reserved;
+      owner.reset();
+    }
+  };
+
+  struct Entry {
+    std::shared_ptr<const Commit> commit;
+    kj::Own<kj::PromiseFulfiller<Confirmation>> reply;
+    Ledger::Handle charge;
+    uint64_t deadline;
+    bool flushed = false;
+  };
+
+  struct Attempt {
+    bool running = false;
+    kj::Promise<void> operation{nullptr};
+  };
+  using Sends = std::map<uint64_t, Attempt>;
+  struct Partner {
+    uint64_t durable, sent;
+    Sends sends, retries;
+
+    explicit Partner(uint64_t through): durable(through), sent(through) {}
+  };
+
+  Database db;
+  uint32_t shard;
+  Term term;
+  TermRecord record;
+  const ltx::Checksums& sums;
+  OwnerIO& io;
+  NodeUploadBudget& node;
+  PendingLimits limits;
+  std::shared_ptr<Ledger> ledger = std::make_shared<Ledger>();
+  ltx::Sidecar cache;
+  uint64_t checksum;
+
+  // Each prefix is cumulative. The tail includes confirmed entries until
+  // the uploader verifies them. A pending flush is never uploadable.
+  uint64_t bucket, confirmed, local, notified;
+  bool facetReady, registering = false;
+  bool retryScheduled = false;
+  bool diskFailed = false;
+  std::deque<Entry> tail;
+  std::map<std::string, Partner> partners;
+  kj::TaskSet tasks{*this};
+
+  State(Database database, TermRecord r, RecoveredDatabase recovered, ltx::Sidecar sidecar,
+      PendingLimits bound, OwnerIO& io, const ltx::Checksums& sums, NodeUploadBudget& node)
+      : db(std::move(database)), shard(r.shard.number), term{WRITE_GENERATION, r.number}, record(std::move(r)),
+        sums(sums), io(io), node(node), limits(bound), cache(recover(recovered, std::move(sidecar), io, sums)),
+        checksum(recovered.checksum), bucket(recovered.through), confirmed(bucket), local(bucket),
+        notified(0), facetReady(db.number == 0) {
+    if (term.number == 0 || record.shard.namespaceId != db.object.namespaceId ||
+        record.confirmations > record.partners.size() ||
+        (record.confirmations == 0) != record.partners.empty()) {
+      throw std::invalid_argument("invalid owner term");
+    }
+    for (auto& name : record.partners) {
+      if (name.empty() || name == record.owner.nodeId || !partners.try_emplace(name, bucket).second) {
+        throw std::invalid_argument("invalid term partner");
+      }
+    }
+  }
+
+  ~State() {
+    for (auto& entry : tail) {
+      if (entry.reply) entry.reply->fulfill(Confirmation::NOT_CONFIRMED);
+    }
+  }
+
+  Entry& at(uint64_t n) { return tail.at(n - bucket - 1); }
+  uint64_t last() const { return bucket + tail.size(); }
+
+  void taskFailed(kj::Exception&& error) override {
+    KJ_LOG(ERROR, error);
+  }
+
+  bool active() const { return io.openAndLeased(record); }
+
+  void notify() {
+    if (bucket <= notified || !active()) return;
+    notified = bucket;
+    for (auto& [name, peer] : partners) {
+      if (active()) io.uploaded(name, db, term, notified);
+    }
+  }
+
+  void scheduleRetry() {
+    if (retryScheduled || !active()) return;
+    // One timer per stream, even if every client has gone away. Do not
+    // keep accumulating transport operations on a stalled connection.
+    constexpr uint64_t retryMs = 1000;
+    auto now = io.monotonicMs();
+    if (now == UINT64_MAX) return;
+    auto wake = now + std::min(retryMs, UINT64_MAX - now);
+    retryScheduled = true;
+    tasks.add(io.waitUntil(wake).then([this]() {
+      retryScheduled = false;
+      if (!active()) return;
+      if (!facetReady) {
+        expose();
+        return;
+      }
+      for (auto& [name, peer] : partners) {
+        peer.sent = std::max(peer.durable, bucket);
+        // Retire only covered sends. Both the original transfer and a
+        // retry after disconnect may take longer than the retry interval.
+        peer.sends.erase(peer.sends.begin(), peer.sends.upper_bound(peer.sent));
+        peer.retries.erase(peer.retries.begin(), peer.retries.upper_bound(peer.sent));
+        if (peer.sent < local) send(name, peer, peer.retries);
+      }
+    }));
+  }
+
+  void advance(uint64_t through, bool fromBucket = false) {
+    auto previous = confirmed;
+    while (confirmed < through) {
+      auto& entry = at(confirmed + 1);
+      auto onTime = io.monotonicMs() < entry.deadline;
+      // Sample the owner's membership epoch on its lease clock for each
+      // individual reply, after any waits and deadline work (§6.5).
+      if (!active()) break;
+      entry.reply->fulfill(onTime ? Confirmation::CONFIRMED : Confirmation::NOT_CONFIRMED);
+      ++confirmed;
+      ledger->release(entry.charge);
+      entry.reply = nullptr;
+    }
+    if (confirmed > previous && !fromBucket) node.confirmed(db, term, confirmed);
+  }
+
+  void acknowledge(Partner& peer, uint64_t through) {
+    if (through <= peer.durable || through > peer.sent) return;
+    peer.durable = through;
+    // This partner contributes once at every position in its prefix.
+    // Once a position lacks support, no later position can have it.
+    auto prefix = confirmed;
+    while (prefix < local) {
+      auto votes = std::count_if(partners.begin(), partners.end(), [&](auto& p) {
+        return p.second.durable > prefix;
+      });
+      if (votes < record.confirmations) break;
+      ++prefix;
+    }
+    advance(prefix);
+  }
+
+  void send(const std::string& name, Partner& peer, Sends& operations) {
+    peer.sent = std::max(peer.sent, bucket);
+    while (peer.sent < local && active()) {
+      auto commit = at(++peer.sent).commit;
+      auto& flight = operations[peer.sent];
+      if (flight.running) continue;
+      flight.running = true;
+      // The client can time out and a verified upload can trim the tail
+      // while the transport still borrows the original bytes.
+      // Evidence changes between attempts, the commit itself never does.
+      auto sending = kj::evalNow([&]() { return io.send(name, *commit, commit->number - 1 == bucket); });
+      auto attempt = sending.attach(std::move(commit)).catch_([](kj::Exception&&) {
+        // A disconnect contributes no vote. Retry from the durable prefix.
+      });
+      flight.operation = attempt.then([&flight]() { flight.running = false; }).eagerlyEvaluate(nullptr);
+    }
+    if (peer.sent > std::max(peer.durable, bucket)) scheduleRetry();
+  }
+
+  void landed(uint64_t number) {
+    at(number).flushed = true;
+    if (number != local + 1) return;
+    expose();
+  }
+
+  void expose() {
+    // This prefix feeds both peer sends and the uploader. Hold all later
+    // flushes behind the first until the adapter proves the facet entry.
+    if (!facetReady) {
+      if (registering || !active()) return;
+      registering = true;
+      auto registration = kj::evalNow([this]() { return io.ensureFacet(db, term); });
+      tasks.add(registration.then([this]() {
+        registering = false;
+        if (!active()) return;
+        facetReady = true;
+        expose();
+      }, [this](kj::Exception&&) {
+        registering = false;
+        scheduleRetry();
+      }));
+      return;
+    }
+
+    do { ++local; } while (local < last() && at(local + 1).flushed);
+    if (partners.empty()) {
+      advance(local);
+    } else {
+      // A stream opened mid-history starts with the verified recovered
+      // bucket prefix. Give partners evidence before sending its suffix.
+      notify();
+      for (auto& [name, peer] : partners) send(name, peer, peer.sends);
+    }
+  }
+};
+
+OwnerLog::OwnerLog(Database database, TermRecord term, RecoveredDatabase recovered,
+    ltx::Sidecar cache, PendingLimits limits, OwnerIO& io, const ltx::Checksums& sums,
+    NodeUploadBudget& node)
+    : state(std::make_unique<State>(std::move(database), std::move(term), recovered,
+          std::move(cache), limits, io, sums, node)) {}
+
+OwnerLog::~OwnerLog() = default;
+
+Pending OwnerLog::pending() const {
+  return state->ledger->pending(state->io.monotonicMs());
+}
+
+Admission OwnerLog::reserve(uint64_t bytes) {
+  auto& s = *state;
+  if (!s.active() || s.diskFailed) return Refusal::TERM_INACTIVE;
+  auto now = s.io.monotonicMs();
+  auto p = s.ledger->pending(now);
+  if (p.bytes >= s.limits.bytes || bytes > s.limits.bytes - p.bytes) return Refusal::PENDING_BYTES;
+  if (p.count >= s.limits.count || s.ledger->reserved >= UINT64_MAX - s.last()) {
+    return Refusal::PENDING_COUNT;
+  }
+  if (p.count && p.oldestAgeMs >= s.limits.ageMs) return Refusal::PENDING_AGE;
+  auto hold = s.node.reserve(s.db, s.term, bytes);
+  if (!hold) return Refusal::NODE_UNUPLOADED_BYTES;
+  return std::make_unique<State::Reservation>(s.ledger, bytes, now, std::move(hold));
+}
+
+kj::Promise<Confirmation> OwnerLog::append(Ticket ticket, CommitFrames frames, uint64_t deadlineMs) {
+  auto& s = *state;
+  auto hold = dynamic_cast<State::Reservation*>(ticket.get());
+  if (!hold || hold->owner.lock() != s.ledger || hold->charge->bytes < s.io.recordBytes(frames)) {
+    throw std::invalid_argument("expected this owner's live reservation for the entire commit");
+  }
+  if (s.db.number != 0 && frames.alarmDueUnixMs) {
+    throw std::invalid_argument("only the root database can set an alarm");
+  }
+  auto delta = changes(frames, s.cache, s.sums);
+  auto checksum = postChecksum(s.cache, s.checksum, delta, s.sums);
+  auto n = s.last() + 1;
+  auto commit = std::make_shared<const Commit>(Commit{
+    s.db, s.shard, s.term, n, s.checksum, checksum, std::move(frames)});
+  auto reply = kj::newPromiseAndFulfiller<Confirmation>();
+  auto& cache = s.cache.checksums;
+  if (delta.count > cache.capacity()) cache.reserve(std::max<size_t>(delta.count, cache.capacity() * 2));
+  s.tail.push_back({commit, kj::mv(reply.fulfiller), hold->charge, deadlineMs});
+  try {
+    hold->consume(n);
+  } catch (...) {
+    s.tail.pop_back();
+    throw;
+  }
+  cache.resize(delta.count);
+  for (auto [page, value] : delta.pages) cache[page - 1] = value;
+  s.checksum = checksum;
+
+  // From here on, a timeout means possibly written. A client retry must
+  // be idempotent. Neither the local operation nor replication belongs to
+  // the request's promise, and the number is never reissued.
+  auto flush = kj::evalNow([&]() { return s.io.flush(*commit); });
+  s.tasks.add(flush.then([&s, n]() { s.landed(n); }, [&s, n](kj::Exception&&) {
+    // Keep the hole until recovery. No later record can pass it.
+    s.diskFailed = true;
+    s.at(n).reply->fulfill(Confirmation::NOT_CONFIRMED);
+  }));
+  if (deadlineMs <= s.io.monotonicMs()) return Confirmation::NOT_CONFIRMED;
+  return reply.promise.exclusiveJoin(s.io.waitUntil(deadlineMs).then([]() {
+    return Confirmation::NOT_CONFIRMED;
+  }));
+}
+
+void OwnerLog::confirm(std::string name, rpc::Position::Reader pos) {
+  auto& s = *state;
+  if (!matches(pos, s.db, s.shard, s.term) || !s.active()) return;
+  auto it = s.partners.find(name);
+  if (it != s.partners.end()) s.acknowledge(it->second, pos.getCommit());
+}
+
+void OwnerLog::uploaded(const FileKey& key) {
+  auto& s = *state;
+  auto& f = key.file;
+  // The caller has the store's answer and made all required alarm hints
+  // durable before the file. A gap or an expired lease proves no prefix.
+  if (key.database != s.db || f.term != s.term || !dataRange(f) ||
+      f.end <= s.bucket || f.end > s.local || f.start > s.bucket + 1 || !s.active()) return;
+  s.advance(f.end, true);
+  if (s.confirmed < f.end) return;
+  s.node.covered(key);
+  while (s.bucket < f.end) {
+    s.tail.pop_front();
+    ++s.bucket;
+  }
+  s.notify();
+}
+
+void OwnerLog::resume(std::string name, rpc::Position::Reader pos) {
+  auto& s = *state;
+  auto it = s.partners.find(name);
+  auto through = pos.getCommit();
+  if (it == s.partners.end() || !matches(pos, s.db, s.shard, s.term) ||
+      through > s.local || !s.active()) return;
+  auto& peer = it->second;
+  // A refusal directs this retry only. It cannot vote or cancel an earlier
+  // transfer that may still be flushing at the partner.
+  if (through < s.notified) s.io.uploaded(name, s.db, s.term, s.notified);
+  peer.sent = std::max({through, s.bucket, peer.durable});
+  s.send(name, peer, peer.retries);
+}
+
+std::vector<Commit> OwnerLog::unuploaded(uint64_t after, uint32_t limit) const {
+  auto& s = *state;
+  std::vector<Commit> result;
+  auto cursor = std::max(s.bucket, after);
+  if (cursor >= s.local) return result;
+  auto count = std::min<uint64_t>(limit, s.local - cursor);
+  result.reserve(count);
+  for (uint64_t i = 0; i < count; ++i) result.push_back(*s.at(++cursor).commit);
+  return result;
+}
+
+}  // namespace coworkerd::data
