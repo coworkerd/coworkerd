@@ -181,10 +181,19 @@ struct Storage final: TenantStorage {
   }
   std::vector<uint64_t> starts;
   size_t pageSize = 100;
+  std::optional<uint64_t> cycleAfter;
+  unsigned cyclePages = 0;
   kj::Promise<ObjectListingPage> listRevisions(std::string id, uint64_t after, std::string cursor) override {
     co_await io.visit(manifestsPrefix(id));
     starts.push_back(after);
     ObjectListingPage page;
+    if (cycleAfter == after) {
+      ++cyclePages;
+      KJ_REQUIRE(cyclePages <= 3, "listing did not stop within three requests");
+      page.nextToken = cyclePages == 2 ? "B" : "A";
+      if (cyclePages > 1) page.objects.push_back({key(ManifestKey{id, after + cyclePages})});
+      co_return page;
+    }
     auto& history = io.bucket.history[id];
     auto it = history.upper_bound(cursor.empty() ? after : std::stoull(cursor));
     while (it != history.end() && page.objects.size() < pageSize) {
@@ -309,18 +318,7 @@ struct Names final: NamespaceStore {
   kj::Promise<void> stopServing(NamespaceRegistration) override { KJ_UNREACHABLE; }
   kj::Promise<void> purgeData(std::string) override { KJ_UNREACHABLE; }
   kj::Promise<void> abortUploads(std::string) override { KJ_UNREACHABLE; }
-  kj::Promise<void> removeFromManifest(NamespaceRegistration entry) override {
-    co_await io.visit(manifestsPrefix(entry.tenantId), true);
-    auto& history = io.bucket.history.at(entry.tenantId);
-    auto m = history.rbegin()->second;
-    auto matches = [&](const auto& pair) { return pair.second.id == entry.namespaceId; };
-    auto count = std::erase_if(m.databases, matches);
-    for (auto& [name, worker]: m.workers) count += std::erase_if(worker.namespaces, matches);
-    if (count) {
-      ++m.revision;
-      history.emplace(m.revision, m);
-    }
-  }
+  kj::Promise<void> removeFromManifest(NamespaceRegistration) override { KJ_UNREACHABLE; }
   kj::Promise<void> removeRecords(std::string) override { KJ_UNREACHABLE; }
 };
 
@@ -528,6 +526,36 @@ void hintedReadAndDeletion(kj::WaitScope& wait) {
     if (deleted) check(!m && b.deleted.contains("a"), "missed a mark after the last list");
     else check(m && m->revision == 4 && !m->note && c.storage.starts == std::vector<uint64_t>{2, 4},
         "a pruned and reused hint hid the latest revision");
+  }
+}
+
+void listingCycles(kj::WaitScope& wait) {
+  for (bool duringConfirmation: {false, true}) {
+    BucketFacts b;
+    b.seed(initial("a"));
+    Client c(b);
+    c.storage.cycleAfter = duringConfirmation ? 2 : 1;
+    std::optional<Publication> attempt;
+    bool failed = false;
+    try {
+      if (duringConfirmation) {
+        c.store.commit("a", [](auto& base) { return Revision{base}; }, attempt).wait(wait);
+      } else {
+        c.store.read("a").wait(wait);
+      }
+    } catch (const kj::Exception& ex) {
+      failed = isStorageFailure(ex);
+    }
+    check(failed && c.storage.cyclePages == 3 && b.changes.empty() && b.hints.at("a") == 1,
+        "repeated token was consumed or was not a bounded storage failure");
+    c.storage.cycleAfter.reset();
+    if (duringConfirmation) {
+      check(attempt && !attempt->confirmed, "invalid page confirmed a revision");
+      auto done = c.store.commit("a", [](auto&) -> Revision { KJ_UNREACHABLE; }, attempt).wait(wait);
+      check(std::get<Manifest>(done).revision == 2, "a fresh scan did not recover the proposal");
+    } else {
+      check(c.store.read("a").wait(wait)->revision == 1, "failed listing leaked a cursor");
+    }
   }
 }
 
@@ -994,15 +1022,16 @@ void registrationFactsAfterCommit(kj::WaitScope& wait) {
     std::optional<Publication> attempt;
     fails(c.store.commit("a", deploy, attempt), wait);
     auto& history = b.history.at("a");
-    check(attempt && attempt->confirmed && b.claims[host].empty() && b.changes.empty(), "invalid repair order");
+    check(attempt && attempt->confirmed && b.claims[host].empty(), "invalid repair order");
     if (fault == UNREADABLE || fault == MARK_UNREADABLE) {
-      check(history.size() == 2 && history.at(2).databases.at("db").id == nsId,
+      check(history.size() == 2 && history.at(2).databases.at("db").id == nsId && b.changes.empty(),
           "uncertain read triggered a removal");
       c.io.before = nullptr;
       auto result = c.store.commit("a", [](auto&) -> Revision { KJ_UNREACHABLE; }, attempt).wait(wait);
       check(std::get<Manifest>(result).revision == 2 && b.changes.size() == 1, "failed to resume after uncertainty");
     } else {
-      check(history.size() == 3 && history.at(3).databases.empty() && history.at(3).workers.contains("worker"),
+      check(history.size() == 3 && history.at(3).databases.empty() && history.at(3).workers.contains("worker") &&
+          b.changes.size() == 1 && b.changes.begin()->second.revisions.at("a") == 3,
           "retained missing or mismatched registration");
     }
   }
@@ -1052,13 +1081,54 @@ void namespaceLostAfterCommit(kj::WaitScope& wait) {
       history.at(3).workers.contains("worker") && b.claims[host].empty(), "did not abandon the marked registration");
 }
 
+void deletionDuringRepair(kj::WaitScope& wait) {
+  enum Change { DELETING, REPLACED, OTHER_EDIT };
+  for (auto change: {DELETING, REPLACED, OTHER_EDIT}) {
+    for (bool beforeRead: {true, false}) {
+      BucketFacts b;
+      b.seed(initial("a"));
+      Client c(b);
+      auto& history = b.history.at("a");
+      auto advance = [&] {
+        auto next = history.at(2);
+        next.note = "other edit";
+        next.revision = 3;
+        auto& entry = next.databases.at("db");
+        if (change == DELETING) entry.status = "deleting";
+        if (change == REPLACED) entry.id = std::string(64, 'd');
+        b.seed(next);
+      };
+      c.storage.afterCreate = [&] {
+        if (history.rbegin()->first != 2) return;
+        b.deletedNamespaces.insert(nsId);
+        if (beforeRead) advance();
+      };
+      c.io.before = [&](const Step& op) {
+        if (!beforeRead && op.write && op.name == key(ManifestKey{"a", 3})) advance();
+      };
+      fails(c.commit("a", deploy), wait);
+      const auto& latest = history.rbegin()->second;
+      check(latest.note == "other edit" && b.claims[host].empty(), "announced an invalid edit");
+      if (change == OTHER_EDIT) {
+        check(latest.revision == 4 && latest.databases.empty() && b.changes.size() == 1,
+            "did not recompute correction on the latest base");
+      } else {
+        const auto& entry = latest.databases.at("db");
+        check(latest.revision == 3 && b.changes.empty() && (change == DELETING
+            ? entry.id == nsId && entry.status == "deleting" : entry.id == std::string(64, 'd')),
+            "released a name and quota before purge or removed a replacement namespace");
+      }
+    }
+  }
+}
+
 void interruptedNamespaceRepair(kj::WaitScope& wait) {
   BucketFacts b;
   b.seed(initial("a"));
   Client c(b);
   c.storage.afterCreate = [&] { b.deletedNamespaces.insert(nsId); };
   c.io.before = [&](const Step& op) {
-    if (op.write && op.name == manifestsPrefix("a")) KJ_FAIL_REQUIRE("repair interrupted");
+    if (op.write && op.name == key(ManifestKey{"a", 3})) KJ_FAIL_REQUIRE("repair interrupted");
   };
   auto add = [](const Manifest& base) {
     Revision r{base};
@@ -1072,7 +1142,8 @@ void interruptedNamespaceRepair(kj::WaitScope& wait) {
       "repair failed before commit");
   c.io.before = nullptr;
   fails(c.store.commit("a", [](auto&) -> Revision { KJ_UNREACHABLE; }, attempt), wait);
-  check(b.history.at("a").at(3).workers.at("w").namespaces.empty() && b.changes.empty(),
+  check(b.history.at("a").at(3).workers.at("w").namespaces.empty() &&
+      b.changes.size() == 1 && b.changes.begin()->second.revisions.at("a") == 3,
       "did not resume abandoned namespace repair");
 }
 
@@ -1883,6 +1954,7 @@ int main() {
   replacementDuringRead(wait);
   hintedReadAndDeletion(wait);
   pages(wait);
+  listingCycles(wait);
   prepares(wait);
   rejects(wait);
   firstRevision(wait);
@@ -1892,6 +1964,7 @@ int main() {
   restoreAfterCommit(wait);
   namespaceLostAfterCommit(wait);
   interruptedNamespaceRepair(wait);
+  deletionDuringRepair(wait);
   refreshRegistrations(wait);
   concurrentRefresh(wait);
   resumeSecondLook(wait);

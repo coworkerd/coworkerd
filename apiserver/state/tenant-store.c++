@@ -1,5 +1,7 @@
 #include "tenant-store.h"
 
+#include "object-store.h"
+
 #include <kj/debug.h>
 
 #include <algorithm>
@@ -25,9 +27,11 @@ kj::Promise<std::optional<StoredManifest>> fact(TenantStorage& storage, const st
 // ignore current and names that do not belong to this manifest directory.
 template <typename Visit>
 kj::Promise<void> revisions(TenantStorage& storage, const std::string& id, uint64_t after, Visit visit) {
+  ListingProgress progress;
   std::string cursor;
   do {
     auto page = co_await storage.listRevisions(id, after, cursor);
+    progress.advance(page.nextToken);
     for (auto& object: page.objects) {
       auto parsed = parseKey(object.key);
       if (!parsed) continue;
@@ -35,7 +39,6 @@ kj::Promise<void> revisions(TenantStorage& storage, const std::string& id, uint6
       if (key && key->tenantId == id && key->revision && *key->revision > after &&
           !visit(*key->revision)) co_return;
     }
-    KJ_REQUIRE(page.nextToken.empty() || page.nextToken != cursor, "manifest listing did not advance");
     cursor = std::move(page.nextToken);
   } while (!cursor.empty());
 }
@@ -261,18 +264,32 @@ kj::Promise<void> recheckContent(TenantStorage& storage, const Publication& prop
   }
 }
 
-kj::Promise<void> recheckNamespaces(NamespaceStore& store, const Publication& proposal) {
-  bool abandoned = false;
+kj::Promise<std::set<std::string>> invalidRegistrations(NamespaceStore& store, const Publication& proposal) {
+  std::set<std::string> invalid;
   for (auto& entry: proposal.addedRegistrations) {
     auto found = co_await store.registration(entry.namespaceId);
     // A failed read propagates. Only a definite miss, mismatch or
     // permanent mark warrants withdrawing this exact id.
     if (!found || !matches(*found, entry) || (co_await store.deleted(entry.namespaceId))) {
-      co_await store.removeFromManifest(entry);
-      abandoned = true;
+      invalid.insert(entry.namespaceId);
     }
   }
-  KJ_REQUIRE(!abandoned, "new namespace unavailable after commit");
+  co_return invalid;
+}
+
+// This is a conditional edit of the latest revision, including after a
+// conflict. Releasing a deleting mapping belongs to §9 step 5, after purge.
+Revision withdrawInvalid(const Manifest& base, const std::set<std::string>& invalid) {
+  KJ_REQUIRE(base.status != "deleting", "tenant deletion underway");
+  Revision repair{base};
+  auto remove = [&](const auto& mapping) {
+    const auto& entry = mapping.second;
+    return invalid.contains(entry.id) && entry.status != "deleting";
+  };
+  auto count = std::erase_if(repair.manifest.databases, remove);
+  for (auto& [name, worker]: repair.manifest.workers) count += std::erase_if(worker.namespaces, remove);
+  KJ_REQUIRE(count > 0, "invalid mapping replaced or awaiting purge");
+  return repair;
 }
 
 bool matches(const Claim& a, const Claim& b) {
@@ -359,6 +376,9 @@ struct TenantStore::State {
   state::ManifestLimits limits;
   const state::ContentGraph& graph;
 
+  kj::Promise<std::optional<LateRevision>> write(const std::string& id, Edit edit,
+      std::optional<Publication>& attempt, bool reconcileClaims);
+
   kj::Promise<void> publish(const state::Manifest& manifest, state::Change& change, state::ChangeKey& position) {
     state::ManifestKey hint{manifest.tenantId, manifest.revision};
     auto current = co_await storage.current(manifest.tenantId);
@@ -398,8 +418,9 @@ kj::Promise<std::optional<state::Manifest>> TenantStore::read(std::string id) {
   co_return std::move(head->manifest);
 }
 
-kj::Promise<CommitResult> TenantStore::commit(std::string id, Edit edit, std::optional<Publication>& attempt) {
-  auto& s = *state;
+kj::Promise<std::optional<LateRevision>> TenantStore::State::write(const std::string& id, Edit edit,
+    std::optional<Publication>& attempt, bool reconcileClaims) {
+  auto& s = *this;
   auto preparation = Preparation::FIRST;
   KJ_REQUIRE(state::validTenantId(id), "invalid tenant id");
   for (;;) {
@@ -451,6 +472,7 @@ kj::Promise<CommitResult> TenantStore::commit(std::string id, Edit edit, std::op
     } else {
       bool reload = false;
       for (auto& [host, pair]: base.hostnames) {
+        if (!reconcileClaims) break;
         KJ_REQUIRE(pair.sequence > 0, "missing original claim sequence");
         auto claim = co_await s.claims.readClaim(host, pair.sequence);
         state::Claim expected{host, id, pair.number, pair.sequence};
@@ -508,12 +530,29 @@ kj::Promise<CommitResult> TenantStore::commit(std::string id, Edit edit, std::op
     preparation = Preparation::RECOMPUTED;
   }
 
+  co_return std::nullopt;
+}
+
+kj::Promise<CommitResult> TenantStore::commit(std::string id, Edit edit, std::optional<Publication>& attempt) {
+  auto& s = *state;
+  if (auto late = co_await s.write(id, std::move(edit), attempt, true)) co_return *late;
+
   auto& proposal = attempt->revision;
   auto& change = proposal.change;
   auto& position = attempt->changeKey;
   if (!position.sequence) {
     co_await recheckContent(s.storage, *attempt);
-    co_await recheckNamespaces(s.namespaces, *attempt);
+    auto invalid = co_await invalidRegistrations(s.namespaces, *attempt);
+    if (!invalid.empty()) {
+      // The failed edit cannot claim its hostnames. Only announce the
+      // corrective revision, never an intermediate state with a bad id.
+      std::optional<Publication> repair;
+      auto remove = [&](const state::Manifest& base) { return withdrawInvalid(base, invalid); };
+      auto late = co_await s.write(id, remove, repair, false);
+      KJ_REQUIRE(!late, "uncertain namespace correction");
+      co_await s.publish(repair->revision.manifest, repair->revision.change, repair->changeKey);
+      KJ_FAIL_REQUIRE("new namespace unavailable after commit");
+    }
     change.claimedHostnames.clear();
     for (auto& claim: proposal.claims) {
       if (co_await finishClaim(s.claims, claim)) change.claimedHostnames.push_back(claim.hostname);
@@ -530,7 +569,11 @@ kj::Promise<CommitResult> TenantStore::commit(std::string id, Edit edit, std::op
 
 kj::Promise<TenantPage> TenantStore::list(std::string continuation, uint32_t limit) {
   KJ_REQUIRE(limit > 0, "empty page size");
+  // The caller owns the scan across administrative page requests.
+  ListingProgress progress;
+  if (!continuation.empty()) progress.advance(continuation);
   auto page = co_await state->storage.list(continuation, limit);
+  progress.advance(page.continuation);
   KJ_REQUIRE(page.tenantIds.size() <= limit, "oversized tenant page");
   TenantPage result{{}, std::move(page.continuation)};
   for (auto& id: page.tenantIds) {
