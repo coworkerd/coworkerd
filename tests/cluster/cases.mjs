@@ -6380,6 +6380,11 @@ async function threadedSocketRetirement(cluster) {
     await writeFile(control('hold-socket-park'), '');
     await advance(150000);
     assert.equal(ordinary.readyState, Socket.OPEN, 'the ordinary socket remains open until the managed socket is parked');
+    // Sample the settled baseline before `mutate`: its outgoing reply holds
+    // transient sender and write-window credit until downstream write
+    // completion, which can still appear in the 100 ms admission publication
+    // right after the client receives the frame.
+    const baseline = await activity();
     assert.deepEqual(JSON.parse(await send(ordinary, 'mutate')), Array(4).fill('InvalidStateError'),
       'an ordinary handler cannot change the managed transport after the snapshot');
     const opens = snapshot => snapshot.executions.filter(row =>
@@ -6388,7 +6393,6 @@ async function threadedSocketRetirement(cluster) {
     const beforeOpen = await cluster.state(owner.nodeId);
     const currentOpens = async () => opens(await cluster.state(owner.nodeId));
     const sessions = new Set(opens(beforeOpen).flatMap(row => (row.openAttempts ?? []).map(open => open.session)));
-    const baseline = await activity();
     const sessionBytes = baseline.nativeSocketReservedBytes / baseline.nativeSocketReservedDescriptors;
     assert.ok(Number.isSafeInteger(sessionBytes) && sessionBytes > 0);
     const textWireBytes = length => 8 * Math.ceil((length + 1) / 8);
