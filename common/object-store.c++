@@ -1061,7 +1061,15 @@ kj::Promise<void> ObjectStore::completeMultipart(
   }
   xml += "</CompleteMultipartUpload>";
   Call call{kj::HttpMethod::POST, key, std::move(xml), true, {{"uploadId", std::move(uploadId)}}};
+  call.ifNoneMatch = true;
   auto response = co_await send(std::move(call));
+  if (response.status == 409 || response.status == 412) {
+    // Neither answer confirms this upload. The caller must probe the key.
+    auto error = storageFailure(kj::Exception::Type::FAILED, kj::str("multipart create conflict"));
+    error.setDetail(WRITE_CONFLICT_DETAIL, kj::heapArray<kj::byte>(0));
+    setHttpFailure(error, response.status, errorCode(response.bytes));
+    kj::throwFatalException(kj::mv(error));
+  }
   if (response.status != 200) mutationFailure("multipart completion failed: ", response);
   // S3 can send 200 before finalizing, followed by an XML error.
   uploadResult(response, "CompleteMultipartUploadResult", key, "ETag");

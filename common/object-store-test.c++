@@ -999,7 +999,7 @@ void individualOperations() {
   fake.reply = {200, "<CompleteMultipartUploadResult><Key>do/test/file</Key>"
       "<ETag>final</ETag></CompleteMultipartUploadResult>"};
   within(io, store.completeMultipart(name, id, {tag, "\"second\""}));
-  KJ_REQUIRE(fake.seen.back().method == "POST" &&
+  KJ_REQUIRE(fake.seen.back().method == "POST" && fake.seen.back().conditional &&
       fake.seen.back().target == "/coworkerd/do/test/file?uploadId=a%2Fb%2B%26");
   KJ_REQUIRE(fake.seen.back().body == "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber>"
       "<ETag>\"a&amp;b\"</ETag></Part><Part><PartNumber>2</PartNumber><ETag>\"second\"</ETag>"
@@ -1019,6 +1019,15 @@ void individualOperations() {
 
   fake.reply = {200, "  <Error><Code>InternalError</Code></Error>"};
   unknown([&] { within(io, store.completeMultipart(name, id, {tag})); });
+  for (unsigned status : {409, 412}) {
+    fake.reply = {status};
+    auto before = fake.seen.size();
+    auto conflict = kj::runCatchingExceptions([&] { within(io, store.completeMultipart(name, id, {tag})); });
+    auto& error = KJ_REQUIRE_NONNULL(conflict);
+    KJ_REQUIRE(isWriteConflict(error) && !isWriteOutcomeUnknown(error));
+    KJ_REQUIRE(describeObjectCreateFailure(error).status == status);
+    KJ_REQUIRE(fake.seen.size() == before + 1 && fake.seen.back().conditional);
+  }
   fake.reply = {404, "<Error><Code>NoSuchUpload</Code></Error>"};
   KJ_REQUIRE(!within(io, store.abortMultipart(name, id)));
   fake.reply = {404, "<Error><Code>NoSuchBucket</Code></Error>"};
@@ -1315,16 +1324,17 @@ void transferDouble() {
   auto& wait = io.waitScope;
   test::TransferStore store;
   const std::string key = "do/db/object", neighbor = "do/db2/object";
-  store.replace(key, "abcdef");
-  auto first = store.headObject(key).wait(wait);
+  const std::string ranged = "do/db/range";
+  store.replace(ranged, "abcdef");
+  auto first = store.headObject(ranged).wait(wait);
   KJ_REQUIRE(first.has_value() && first->size == 6);
-  KJ_REQUIRE(store.getRange(key, 0, 3, first->etag).wait(wait).bytes == "abc");
-  store.replace(key, "ABCDEF");
-  KJ_REQUIRE(fails(io, store.getRange(key, 3, 3, first->etag)));
-  auto current = store.headObject(key).wait(wait);
+  KJ_REQUIRE(store.getRange(ranged, 0, 3, first->etag).wait(wait).bytes == "abc");
+  store.replace(ranged, "ABCDEF");
+  KJ_REQUIRE(fails(io, store.getRange(ranged, 3, 3, first->etag)));
+  auto current = store.headObject(ranged).wait(wait);
   store.failNextPrecondition = true;
-  KJ_REQUIRE(fails(io, store.getRange(key, 3, 3, current->etag)));
-  KJ_REQUIRE(store.getRange(key, 3, 3, current->etag).wait(wait).bytes == "DEF");
+  KJ_REQUIRE(fails(io, store.getRange(ranged, 3, 3, current->etag)));
+  KJ_REQUIRE(store.getRange(ranged, 3, 3, current->etag).wait(wait).bytes == "DEF");
 
   auto a = store.beginMultipart(key).wait(wait);
   auto b = store.beginMultipart(key).wait(wait);
@@ -1354,6 +1364,19 @@ void transferDouble() {
   auto done = store.headObject(key).wait(wait);
   KJ_REQUIRE(done->size == 11 && store.getRange(key, 0, done->size, done->etag).wait(wait).bytes == "firstsecond");
   KJ_REQUIRE(!store.abortMultipart(key, a).wait(wait));
+  store.beforeComplete = {};  // The first completion consumed the one-shot gate.
+  // An unanswered completion that already won cannot be replayed to
+  // change the bytes, validator or timestamp. A second ID cannot either.
+  ++store.nowUnixMs;
+  KJ_REQUIRE(fails(io, store.completeMultipart(key, a, {one, two})));
+  auto rival = store.beginMultipart(key).wait(wait);
+  auto rivalTag = store.uploadPart(key, rival, 1, "different").wait(wait);
+  auto conflict = kj::runCatchingExceptions([&] { store.completeMultipart(key, rival, {rivalTag}).wait(wait); });
+  KJ_REQUIRE(isWriteConflict(KJ_REQUIRE_NONNULL(conflict)));
+  auto kept = store.headObject(key).wait(wait);
+  KJ_REQUIRE(kept.has_value() && kept->etag == done->etag && kept->lastModifiedUnixMs == done->lastModifiedUnixMs);
+  KJ_REQUIRE(store.getRange(key, 0, kept->size, kept->etag).wait(wait).bytes == "firstsecond");
+  KJ_REQUIRE(store.abortMultipart(key, rival).wait(wait));
   auto c = store.beginMultipart(key).wait(wait);
   store.loseAbortReply.insert(c);
   auto lostAbort = kj::runCatchingExceptions([&] { store.abortMultipart(key, c).wait(wait); });

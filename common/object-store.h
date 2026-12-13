@@ -225,6 +225,9 @@ public:
   kj::Promise<CreateResult> createOnce(std::string key, std::string bytes);
   kj::Promise<std::string> beginMultipart(std::string key);
   kj::Promise<std::string> uploadPart(std::string key, std::string uploadId, uint32_t number, std::string bytes);
+  // Conditional creation only. On isWriteConflict (409 or 412), probe
+  // the final key before treating the file as present. A lost response
+  // carries isWriteOutcomeUnknown instead.
   kj::Promise<void> completeMultipart(std::string key, std::string uploadId, std::vector<std::string> etags);
   // false for NoSuchUpload (a competing completion may have won).
   kj::Promise<bool> abortMultipart(std::string key, std::string uploadId);

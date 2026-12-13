@@ -71,6 +71,7 @@ public:
       requireStorage(part != upload.parts.end() && part->second.etag == etags[i], "invalid test part");
       bytes += part->second.bytes;
     }
+    if (objects.contains(key)) failConflict("conditional multipart create lost");
     replace(key, std::move(bytes));
     uploads.erase({key, id});
     if (loseCompletionReply.erase(id)) lost();
