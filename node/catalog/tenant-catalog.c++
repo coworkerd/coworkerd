@@ -381,13 +381,23 @@ struct TenantCatalog::State {
     auto claim = co_await source.latest(host);
     if (!claim) co_return LookupError::NOT_FOUND;
     if (claim->hostname != host || !validTenantId(claim->tenantId)) co_return LookupError::STORAGE_UNAVAILABLE;
-    // A new claim can complete a pending pair without a new revision.
-    // Join a concurrent refresh, or use this exact claim when loading by id.
-    auto result = co_await lookup({Name::ID, claim->tenantId}, false, 0, claim);
-    if (auto tenant = std::get_if<Tenant>(&result)) {
-      if (!ownsHostname(*claim, (*tenant)->manifest)) co_return LookupError::NOT_FOUND;
+    Name id{Name::ID, claim->tenantId};
+    // An in-flight id load may have read the manifest or checked the
+    // hostname before this claim existed. Share a verified result. Otherwise
+    // read once after the claim before treating the pair as absent.
+    bool joined = pending.contains(id);
+    for (;;) {
+      auto result = co_await lookup(id, false, 0, claim);
+      if (auto tenant = std::get_if<Tenant>(&result)) {
+        for (auto& verified : (*tenant)->verified) {
+          if (verified.hostname == host && verified.number == claim->number) co_return result;
+        }
+      } else if (!failed(result, LookupError::NOT_FOUND)) {
+        co_return result;
+      }
+      if (!joined) co_return LookupError::NOT_FOUND;
+      joined = false;
     }
-    co_return result;
   }
 
   Lookup select(const std::string& host, const std::string& path, std::span<const Tenant> candidates) {

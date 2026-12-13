@@ -395,6 +395,39 @@ void routing(kj::WaitScope& wait) {
       !s.calls["read:provider"] && !s.calls["code:provider"], "catalog resolved or discarded the outbound policy");
 }
 
+// The request can see a new claim before the change list announces it.
+// A concurrent id lookup may already hold an older manifest or claim.
+void claimBeforeNotification(kj::WaitScope& wait) {
+  enum Stage { BEFORE_MANIFEST, BEFORE_CLAIM, AFTER_CLAIM };
+  for (auto stage : {BEFORE_MANIFEST, BEFORE_CLAIM, AFTER_CLAIM}) {
+    Fixture f(wait);
+    auto& s = f.store;
+    s.route("app", "site.test", "/");
+    s.route("default", "*", "/");
+    if (stage != BEFORE_MANIFEST) s.put("app").hostnames["site.test"] = "new";
+    if (stage == AFTER_CLAIM) s.claim("app", "site.test");
+    f.start();
+    auto gate = s.delay(stage == BEFORE_MANIFEST ? "read:app" :
+        stage == BEFORE_CLAIM ? "claim:site.test" : "code:app");
+    auto first = f.catalog.byId("app");
+    check(!first.poll(wait), "expected older lookup to be suspended");
+    if (stage == BEFORE_MANIFEST) s.put("app", 2).hostnames["site.test"] = "new";
+    if (stage != AFTER_CLAIM) s.claim("app", "site.test");
+    auto routed = f.catalog.route("site.test", "/");
+    check(!routed.poll(wait), "route did not join the tenant load");
+    gate->fulfill();
+    auto original = expect(first.wait(wait), "app");
+    auto revision = stage == BEFORE_MANIFEST ? 2 : 1;
+    auto tenant = expect(routed.wait(wait), "app", revision);
+    if (stage == AFTER_CLAIM)
+      check(tenant == original && s.calls["read:app"] == 1, "repeated a verified concurrent load");
+    check(tenant->verified.size() == 1, "new claim lost on joining a load");
+    auto calls = s.total;
+    check(expect(f.route("site.test", "/"), "app", revision) == tenant && s.total == calls,
+        "claim seen before its notification was not cached");
+  }
+}
+
 void hostChanges(kj::WaitScope& wait) {
   Fixture f(wait);
   auto& s = f.store;
@@ -1017,6 +1050,7 @@ int main() {
   readRaces(wait);
   routing(wait);
   hostChanges(wait);
+  claimBeforeNotification(wait);
   misses(wait);
   capacity(wait);
   publication(wait);
