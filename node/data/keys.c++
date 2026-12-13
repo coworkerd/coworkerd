@@ -83,7 +83,8 @@ bool valid(Term term) { return term.generation && term.number; }
 
 bool valid(const File& file) {
   return file.start && file.start <= file.end && valid(file.term) &&
-      (!file.previousCut || (file.kind == File::CUT && valid(*file.previousCut) && *file.previousCut < file.term)) &&
+      (!file.previousCut || (file.kind == File::CUT && file.start > 1 &&
+          valid(*file.previousCut) && *file.previousCut < file.term)) &&
       (file.kind != File::SNAPSHOT || file.start == 1) &&
       (file.kind != File::CUT || file.start == file.end);
 }
