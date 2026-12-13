@@ -814,3 +814,12 @@ if(COWORKERD_NATIVE_TEST_LOG AND COWORKERD_NATIVE_TEST_RECEIPT)
 else()
   message(STATUS "Native kernel test omitted (no log/receipt): native-error-contract")
 endif()
+
+# A module adds its sources to common, coworkerd-control or coworkerd-node. Its
+# fragment registers its own CTest cases and adds their executables to check.
+file(GLOB module_fragments CONFIGURE_DEPENDS LIST_DIRECTORIES false
+  "node/data/*.cmake" "common/state/*.cmake" "apiserver/state/*.cmake" "node/catalog/*.cmake")
+list(SORT module_fragments)
+foreach(fragment IN LISTS module_fragments)
+  include("${fragment}")
+endforeach()
