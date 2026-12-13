@@ -4,7 +4,6 @@
 #include <array>
 #include <chrono>
 #include <iostream>
-#include <iterator>
 #include <map>
 #include <set>
 #include <stdexcept>
@@ -119,7 +118,7 @@ void lines() {
   check(plan.excluded.size() == 2 && plan.excluded[0].file == image(6, t2) &&
       plan.excluded[0].boundary == third && plan.excluded[1].file == small(1, 3) &&
       plan.excluded[1].boundary == second, "wrong higher cut or crossing range");
-  auto earlier = read({image(1, t2), image(8, t2), small(1, 3)});
+  auto earlier = read({image(8, t2), image(1, t2), small(1, 3)});
   check(earlier.snapshot == image(8, t2) && earlier.excluded.size() == 1 &&
       earlier.excluded.front().file == small(1, 3) && earlier.excluded.front().boundary == image(1, t2),
       "missing non-selected snapshot boundary");
@@ -255,8 +254,8 @@ void retention() {
       replay.excluded.front().file == late.file, "late snapshot chosen for replay");
   CoverageState state{newest, other, replay.cutChain, ListedFile{head}};
   const ListedFile mergePage[]{mergeAB, other}, snapshotPage[]{late, early, newest};
-  state.replacements.insert(state.replacements.end(), std::begin(mergePage), std::end(mergePage));
-  state.replacements.insert(state.replacements.end(), std::begin(snapshotPage), std::end(snapshotPage));
+  for (const auto& entry : mergePage) state.replacements.push_back(entry);
+  for (const auto& entry : snapshotPage) state.replacements.push_back(entry);
   auto candidates = coveredFiles(logs, t3, state);
   check(candidates.size() == 3, "missing retained cover");
   for (size_t i = 0; i < 3; ++i) {
@@ -588,6 +587,75 @@ void singlePublication() {
       result.front().replacement.lastModifiedUnixMs == 6, "single publication trusted an excluded merge");
 }
 
+void boundedHistory() {
+  auto add = [](ReadPlanner& planner, const File& file) {
+    auto name = fileName(file);
+    const std::string_view page[]{name};
+    planner.add(page);
+  };
+  for (uint64_t count : {1'000u, 20'160u, 131'072u}) {
+    auto planner = newPlanner();
+    for (uint64_t i = 1; i <= count; ++i) add(*planner, small(i, i));
+    add(*planner, image(count));  // last in directory order
+    auto plan = std::get<ReadPlan>(planner->finish());
+    check(plan.through == count && plan.logs.empty() && plan.peakBufferedRecords == 2,
+        "snapshot-covered run retained individual logs");
+    std::cout << count << " covered logs, peak " << plan.peakBufferedRecords << " buffered records\n";
+  }
+
+  // A snapshot and a cut may each cross a run. Preserve exact names on
+  // both sides, including the first log applied from the middle.
+  auto split = read({cut(7, t2), small(1, 2), small(3, 4), small(5, 6), small(7, 8),
+      small(9, 10), image(3)});
+  check(split.logs == std::vector{small(3, 4), small(5, 6)} && split.excluded.size() == 2 &&
+      split.excluded[0].file == small(7, 8) && split.excluded[1].file == small(9, 10),
+      "run crossed an exclusion or lost an overlap");
+  auto last = read({small(UINT64_MAX - 1, UINT64_MAX - 1), small(UINT64_MAX, UINT64_MAX),
+      image(UINT64_MAX - 1)});
+  check(last.logs == std::vector{small(UINT64_MAX, UINT64_MAX)}, "run overflow at maximum position");
+
+  auto irregular = newPlanner(), regular = newPlanner();
+  uint64_t end = 0;
+  for (uint64_t i = 1; i <= MAX_PLANNING_RECORDS; ++i) {
+    const auto start = end + 1;
+    end = start + i % 2;
+    add(*irregular, small(start, end));
+    add(*regular, small(i, i));
+  }
+  check(std::get<ReadPlan>(irregular->finish()).peakBufferedRecords == MAX_PLANNING_RECORDS,
+      "input budget rejected its last record");
+  add(*irregular, image(end));
+  add(*regular, small(MAX_PLANNING_RECORDS + 1, MAX_PLANNING_RECORDS + 1));
+  check(std::get<ReadFailure>(irregular->finish()).reason == ReadFailure::LIMIT, "input limit ignored");
+  check(std::get<ReadFailure>(regular->finish()).reason == ReadFailure::LIMIT, "expansion limit ignored");
+
+  auto overBudget = [](auto& page, auto& state) {
+    try {
+      coveredFiles(page, t1, state);
+      return false;
+    } catch (const std::length_error&) {
+      return true;
+    }
+  };
+  CoverageState oversized{};
+  std::vector<ListedFile> page(MAX_PLANNING_RECORDS + 1);
+  check(overBudget(page, oversized), "coverage page budget ignored");
+  page.clear();
+  oversized.cutChain.resize(MAX_PLANNING_RECORDS + 1);
+  check(overBudget(page, oversized), "cut index budget ignored");
+
+  CoverageState state{};
+  for (uint64_t i = 1; i <= MAX_PLANNING_RECORDS; ++i)
+    state.replacements.push_back({image(i), i, i});
+  check(state.replacements.size() == MAX_PLANNING_RECORDS, "lost coverage evidence");
+  try {
+    state.replacements.push_back({image(MAX_PLANNING_RECORDS + 1), 1, 2});
+  } catch (const std::length_error&) {
+    return;
+  }
+  check(false, "coverage evidence exceeded the scan budget");
+}
+
 void writers() {
   auto start = std::chrono::steady_clock::now();
   Model model;
@@ -609,6 +677,7 @@ int main() try {
   retention();
   coverOrders();
   writers();
+  boundedHistory();
 } catch (const std::exception& error) {
   std::cerr << error.what() << '\n';
   return 1;

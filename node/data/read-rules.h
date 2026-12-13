@@ -5,10 +5,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <initializer_list>
 #include <map>
 #include <memory>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string_view>
 #include <variant>
 #include <vector>
@@ -17,6 +19,13 @@
 // Tests permute listings and supply verification results by file, including
 // corrupt files, missing positions, overlapping ranges and late old terms.
 namespace coworkerd::data {
+
+// Per database scan, bound compact input records, expanded log and
+// exclusion records, and replacement evidence separately. Ordinary traffic
+// reaches this bound after about 22.8 days at one irregular upload per
+// 30 seconds without cleanup, sooner with splits or partner duplicates.
+// Seven days at that cadence gives 20,160 logs before splits.
+inline constexpr std::size_t MAX_PLANNING_RECORDS = 65'536;
 
 struct Excluded {
   File file;
@@ -30,9 +39,10 @@ struct ReadPlan {
   std::vector<File> cutChain, outsideChain;
   std::vector<Excluded> excluded;
   uint64_t through;  // 0 for an empty database
+  std::size_t peakBufferedRecords = 0;  // compact input records retained across add() calls
 };
 struct ReadFailure {
-  enum Reason { GAP, DUPLICATE_CUT, INVALID_FILE, PRE_CHECKSUM, POST_CHECKSUM };
+  enum Reason { GAP, DUPLICATE_CUT, INVALID_FILE, PRE_CHECKSUM, POST_CHECKSUM, LIMIT };
   Reason reason;
   uint64_t through;
   File file;
@@ -49,8 +59,9 @@ struct Verification {
 // Two distinct cuts of one term fail even outside the chain. Apply §3's
 // higher-term lines before choosing the largest eligible snapshot and the
 // preferred covering log. Keep only planning state, never raw listing pages.
-// Ordinary traffic reaches N names when a database has that many logs not
-// covered by a snapshot. The snapshot policy in §4.2 bounds this window.
+// Consecutive equal-width logs share one input record. LIMIT refuses
+// the whole plan if retained history or the expanded result is too large.
+// Never serve a partial prefix or retry a resource failure as a gap.
 //
 // On GAP start a fresh planner and list from the beginning. Report a gap
 // only if the fresh scan also shows one (§3 rule 6). A reader without a
@@ -83,6 +94,31 @@ struct Covered {
   bool outsideChain = false;
 };
 
+// Bound evidence while the caller collects it, before building the
+// index. Discard the sweep on length_error, including for a restore.
+class ReplacementFiles {
+public:
+  ReplacementFiles() = default;
+  ReplacementFiles(std::initializer_list<ListedFile> items) {
+    for (const auto& item : items) push_back(item);
+  }
+  void push_back(const ListedFile& item) {
+    if (files.size() == MAX_PLANNING_RECORDS)
+      throw std::length_error("too many replacement files");
+    files.push_back(item);
+  }
+  auto begin() { return files.begin(); }
+  auto end() { return files.end(); }
+  auto begin() const { return files.begin(); }
+  auto end() const { return files.end(); }
+  bool empty() const { return files.empty(); }
+  std::size_t size() const { return files.size(); }
+  const ListedFile& operator[](std::size_t i) const { return files[i]; }
+
+private:
+  std::vector<ListedFile> files;
+};
+
 // Scratch space for coveredFiles. The first call indexes covers by end,
 // then advances merges in start order as small logs arrive. Ordinary
 // traffic adds an entry per retained merge or snapshot in this database.
@@ -105,7 +141,7 @@ struct CoverageState {
   // scan can never establish that a cut is outside the chain.
   std::vector<File> cutChain;
   std::optional<ListedFile> ownCut;
-  std::vector<ListedFile> replacements;
+  ReplacementFiles replacements;
   std::optional<CoverageCursor> cursor;
 };
 // Emit at most one replacement per input file. Pick the earliest

@@ -46,40 +46,88 @@ std::optional<ReadFailure> extend(ReadPlan& plan, std::vector<File>& logs) {
   return std::nullopt;
 }
 
+// Directory order puts logs before snapshots. A run preserves the exact
+// names of adjacent, equal-width logs until the snapshot is known. Only
+// the tail needed for replay or exclusion reports has to be expanded.
+struct Run {
+  File first;
+  uint64_t last;
+  const File* boundary = nullptr;  // assigned after sorting
+
+  bool append(const File& file) {
+    if (file.kind != File::SMALL_LOG && file.kind != File::MERGED_LOG) return false;
+    if (file.kind != first.kind || file.term != first.term || last != file.start - 1 ||
+        file.end - file.start != first.end - first.start) return false;
+    last = file.end;
+    return true;
+  }
+
+  bool expand(ReadPlan& plan, std::vector<File>& logs) const {
+    auto through = plan.snapshot ? plan.snapshot->end : 0;
+    if (boundary) through = std::min(through, limit(*boundary));
+    if (last <= through) return true;
+    auto file = first;
+    const auto width = file.end - file.start + 1;
+    if (file.end <= through) {
+      // last > through guarantees this step ends within the run.
+      auto skip = ((through - file.end) / width + 1) * width;
+      file.start += skip;
+      file.end += skip;
+    }
+    for (;;) {
+      if (logs.size() + plan.excluded.size() >= MAX_PLANNING_RECORDS) return false;
+      if (boundary && file.end > limit(*boundary)) plan.excluded.push_back({file, *boundary});
+      else logs.push_back(file);
+      if (file.end == last) return true;
+      file.start += width;
+      file.end += width;
+    }
+  }
+};
+
 class Planner final: public ReadPlanner {
 public:
   void add(std::span<const std::string_view> names) override {
+    if (overflow) return;
     for (auto name : names) {
-      if (auto file = parseFileName(name)) files.push_back(*file);
+      auto file = parseFileName(name);
+      if (!file) continue;
+      if (!runs.empty() && runs.back().append(*file)) continue;
+      if (runs.size() == MAX_PLANNING_RECORDS) {
+        overflow = *file;
+        return;
+      }
+      runs.push_back({*file, file->end});
     }
   }
 
   std::variant<ReadPlan, ReadFailure> finish() override {
+    if (overflow) return ReadFailure{ReadFailure::LIMIT, 0, *overflow};
     // Every predecessor has a lower term. A single descending pass can
     // follow the links, even when an unlinked marker lands between pages.
-    std::sort(files.begin(), files.end(), [](const File& a, const File& b) { return a.term > b.term; });
+    std::sort(runs.begin(), runs.end(), [](const Run& a, const Run& b) { return a.first.term > b.first.term; });
     ReadPlan plan{};
-    std::optional<File> boundary;
-    std::vector<File> logs;
-    for (auto first = files.begin(); first != files.end();) {
+    plan.peakBufferedRecords = runs.size();
+    const File* boundary = nullptr;
+    for (auto first = runs.begin(); first != runs.end();) {
       auto next = first;
-      std::optional<File> cut;
+      const File* cut = nullptr;
       auto below = boundary;
       auto draw = [&](const File& file) {
-        if (!below || limit(file) < limit(*below)) below = file;
+        if (!below || limit(file) < limit(*below)) below = &file;
       };
-      for (; next != files.end() && next->term == first->term; ++next) {
-        const auto& file = *next;
+      for (; next != runs.end() && next->first.term == first->first.term; ++next) {
+        const auto& file = next->first;
         if (file.kind == File::CUT) {
           if (cut && *cut != file) return ReadFailure{ReadFailure::DUPLICATE_CUT, 0, file};
-          cut = file;
+          cut = &file;
+        } else if (file.kind != File::SNAPSHOT) {
+          next->boundary = boundary;
         } else if (boundary && file.end > limit(*boundary)) {
           plan.excluded.push_back({file, *boundary});
-        } else if (file.kind == File::SNAPSHOT) {
+        } else {
           if (!plan.snapshot || file.end > plan.snapshot->end) plan.snapshot = file;
           draw(file);
-        } else {
-          logs.push_back(file);
         }
       }
       if (cut) {
@@ -97,12 +145,18 @@ public:
       boundary = below;  // No line applies to a file in its own term.
       first = next;
     }
+    std::vector<File> logs;
+    for (const auto& run : runs) {
+      if (run.first.kind == File::SNAPSHOT || run.first.kind == File::CUT) continue;
+      if (!run.expand(plan, logs)) return ReadFailure{ReadFailure::LIMIT, 0, run.first};
+    }
     if (auto failure = extend(plan, logs)) return *failure;
     return plan;
   }
 
 private:
-  std::vector<File> files;
+  std::vector<Run> runs;
+  std::optional<File> overflow;
 };
 
 // A missing link ends a read, but a delayed create can restore that
@@ -230,6 +284,8 @@ std::optional<ReadFailure> verify(const ReadPlan& plan,
 }
 
 std::vector<Covered> coveredFiles(std::span<const ListedFile> page, Term owner, CoverageState& state) {
+  if (state.cutChain.size() > MAX_PLANNING_RECORDS || page.size() > MAX_PLANNING_RECORDS)
+    throw std::length_error("coverage page or chain exceeds planning budget");
   if (!state.cursor) {
     if (state.replacements.empty()) {
       // A single publication can also supply the cover directly. Keep
