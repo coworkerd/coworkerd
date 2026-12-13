@@ -792,6 +792,56 @@ void abandonedAttempt(kj::WaitScope& wait) {
   KJ_REQUIRE(io.appends == 1);
 }
 
+void retainedRepeat(kj::WaitScope& wait) {
+  Fake io;
+  PartnerLog log("peer", io, 30000, io.limit, io);
+  Record initial{1};
+  initial.frames = frame(1, 0, 'a') + frame(2, 2, 'b');
+  confirmed(initial.send(log).wait(wait), 1);
+  for (int field = 0; field < 6; ++field) {
+    auto retry = initial;
+    retry.frames = frame(2, 0, 'b') + frame(1, 2, 'a');
+    retry.proven = false;
+    if (field == 1) ++retry.time;
+    if (field == 2) ++retry.post;
+    if (field == 3) retry.frames.back() = 'x';
+    if (field == 4) retry.frames = frame(2, 0, 'b') + frame(1, 1, 'a');
+    if (field == 5) retry.pre = checksumBit;
+    refused(retry.send(log, 1, 0, 536).wait(wait), PartnerReply::PENDING);
+    auto done = retry.send(log, 2, 536).wait(wait);
+    if (field == 0) confirmed(done, 1);
+    else refused(done, PartnerReply::INVALID);
+  }
+  KJ_REQUIRE(io.appends == 1 && io.durable.begin()->second.payload.frames == initial.frames);
+  Record second{2};
+  confirmed(second.send(log).wait(wait), 2);
+  ++second.pre;
+  refused(second.send(log, 3, 0, 100).wait(wait), PartnerReply::PENDING);
+  refused(second.send(log, 4, 100).wait(wait), PartnerReply::INVALID);
+  log.uploaded({db, shard.number, old, 2}, 5).wait(wait);
+  second.sending.reset();
+  confirmed(second.send(log, 6, 0, 100).wait(wait), 2);
+  KJ_REQUIRE(io.appends == 2 && io.durable.empty());
+}
+
+void noticeAcrossBatches(kj::WaitScope& wait) {
+  Fake io;
+  PartnerLimits limits;
+  limits.stagingBytes = 536;
+  PartnerLog log("peer", io, 30000, io.limit, io, limits);
+  confirmed(Record{1}.send(log).wait(wait), 1);
+  log.tick(90000).wait(wait);
+  confirmed(Record{2}.send(log, 90001).wait(wait), 2);
+  confirmed(Record{3}.send(log, 90002).wait(wait), 3);
+  io.hint.hold = true;
+  auto pending = log.tick(180001);
+  KJ_REQUIRE(!pending.poll(wait) && io.attempts.size() == 1);
+  log.uploaded({db, shard.number, old, 2}, 180002).wait(wait);
+  io.hint.release();
+  pending.wait(wait);
+  KJ_REQUIRE(io.durable.empty() && io.attempts.size() == 2 && io.attempts.back().file.start == 3);
+}
+
 void boundedTransfers(kj::WaitScope& wait) {
   Fake io;
   PartnerLimits limits;
@@ -1759,6 +1809,8 @@ int main() {
   compressedBatch(wait);
   overlappingAttempts(wait);
   abandonedAttempt(wait);
+  retainedRepeat(wait);
+  noticeAcrossBatches(wait);
   boundedTransfers(wait);
   ambiguousCreate(wait);
   noticeDuringHint(wait);

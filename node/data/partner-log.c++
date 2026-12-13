@@ -271,8 +271,10 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
     auto& [id, stream] = lookup(std::move(key));
     ++stream.users;
     KJ_DEFER(--stream.users; release(id, stream));
-    discardThrough(stream, stream.through);
-    if (n <= stream.through && chunk.size() != total) {
+    discardThrough(stream, stream.bucket);
+    // A held record must still match the whole logical retry. Only
+    // covered positions may be answered without retaining the payload.
+    if (n <= stream.bucket) {
       if (offset != 0) return invalid;  // Covered while an older send was incomplete.
       return stream.reply(id, n);
     }
@@ -366,7 +368,6 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
       co_return PartnerReply{PartnerReply::FULL, {}};
     }
     stream.through = std::max(stream.through, n);
-    discardThrough(stream, stream.through);
     if (n <= stream.bucket) {
       co_await cover(id, stream, stream.bucket, false, true);
     } else if (prefixInBucket && n - 1 > stream.bucket) {
@@ -395,7 +396,13 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
     if (owner) stream.notified = n;
     stream.bucket = std::max(stream.bucket, n);
     stream.through = std::max(stream.through, stream.bucket);
-    discardThrough(stream, stream.through);
+    discardThrough(stream, stream.bucket);
+    if (owner && stream.uploading) {
+      // A suspended batch may resume on the other side of this notice.
+      auto boundary = io.lookup(id.position(0));
+      KJ_REQUIRE(boundary.has_value() && boundary->uploadedThrough >= stream.bucket);
+      stream.uploadedChecksum = boundary->uploadedChecksum;
+    }
   }
 
   kj::Promise<void> uploaded(PartnerPosition pos, uint64_t now) {
