@@ -115,6 +115,8 @@ The rules are applied to one state of the directory, and a listing in pages is n
 
 Within a term, a commit number has one content. Once a commit has left the owner -- sent to a partner or uploaded -- the owner neither withdraws it nor reuses its number. "One content" is logical: the same pages and the same checksums; two files holding it need not be equal byte for byte.
 
+When a record travels in pieces, the partner groups them by commit position and by sending attempt. Each retry has a distinct identity and starts at offset zero, even if the metadata and first piece match. The partner accepts only consecutive pieces from that attempt and discards late pieces after abandoning it. At the start of each attempt the owner determines whether it knows all preceding commits of this database to be in the bucket (4.1) and repeats the same answer on every piece.
+
 When not enough partners answer, the request fails, the commit stays in the owner's database, the owner keeps resending, and later commits take the following numbers with their answers held back as well. When the partners return, or the owner has changed partners (6.1, 6.3), the confirmations arrive and work goes on. The owner does not roll back and does not rebuild the object.
 
 The reason: a partner cannot tell "the owner is gone" from "I cannot hear the owner", and uploads on its own when the notice stays away. If the owner withdrew and rewrote a commit, the bucket could hold two contents under one term and number, one of them already answered as successful.
