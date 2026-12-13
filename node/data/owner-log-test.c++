@@ -27,10 +27,12 @@ struct Checksums final : ltx::Checksums {
     return (db ^ before ^ after) | (uint64_t(1) << 63);
   }
 
-  uint64_t databaseChecksum(uint32_t, std::span<const uint64_t> pages) const override {
+  uint64_t databaseChecksum(uint32_t size, std::span<const uint64_t> pages) const override {
     uint64_t db = 0;
-    for (auto value : pages) db ^= value;
-    return pages.empty() ? 0 : db | (uint64_t(1) << 63);
+    for (size_t i = 0; i < pages.size(); ++i) {
+      if (i != 0x40000000u / size) db ^= pages[i];
+    }
+    return db | (uint64_t(1) << 63);
   }
 };
 const Checksums sums;
@@ -228,7 +230,8 @@ struct Disk final : OwnerIO {
 
 OwnerLog makeLog(Disk& disk, TermRecord term = record(), Database db = root,
     uint64_t through = 0, PendingLimits bound = limits, NodeUploadBudget* node = nullptr) {
-  RecoveredDatabase r{through, checksum(disk.recovered), pageSize, uint32_t(disk.recovered.size())};
+  RecoveredDatabase r{through, through == 0 ? 0 : checksum(disk.recovered),
+      pageSize, uint32_t(disk.recovered.size())};
   return OwnerLog(db, term, r, sidecar(disk.recovered), bound, disk, sums, node ? *node : *disk.budget);
 }
 
@@ -420,10 +423,21 @@ void recoverAndValidate(kj::WaitScope& wait) {
     rejected = true;
   }
   KJ_REQUIRE(rejected && wrong.local.empty());
+  // The initial pre-checksum is zero. A verified post-checksum of zero
+  // pages has the checksum flag set, even if the cache is also empty.
+  constexpr uint64_t emptyPost = uint64_t(1) << 63;
+  KJ_REQUIRE(checksum("") == emptyPost);
   Disk cleared;
-  OwnerLog history(root, record(2), {9, 1234, pageSize, 0}, sidecar("stale"), limits, cleared, sums, *cleared.budget);
+  for (auto bad : {RecoveredDatabase{0, emptyPost, pageSize, 0},
+                   RecoveredDatabase{9, 0, pageSize, 0},
+                   RecoveredDatabase{9, emptyPost + 1, pageSize, 0}}) {
+    invalid([&]() { OwnerLog log(root, record(2), bad, {}, limits, cleared, sums, *cleared.budget); });
+  }
+  OwnerLog history(root, record(2), {9, emptyPost, pageSize, 0}, sidecar("stale"),
+      limits, cleared, sums, *cleared.budget);
   auto a = append(history, writePage());
-  KJ_REQUIRE(cleared.local[0].number == 10 && cleared.local[0].preChecksum == 1234);
+  KJ_REQUIRE(cleared.local[0].number == 10 && cleared.local[0].preChecksum == emptyPost);
+  KJ_REQUIRE(cleared.local[0].postChecksum == checksum("a") && cleared.reads.empty());
   cleared.land(0, wait);
   KJ_REQUIRE(cleared.notices["p"] == std::vector<uint64_t>{9});
   ack(history, "p", 10);
@@ -442,7 +456,8 @@ void recoverAndValidate(kj::WaitScope& wait) {
   }
   KJ_REQUIRE(disk.local.empty() && log.pending().count == 0);
   auto firstWrite = append(log, transaction({{2, 'b'}, {1, 'a'}}, 2));
-  KJ_REQUIRE(disk.local[0].number == 1 && disk.local[0].postChecksum == checksum("ab"));
+  KJ_REQUIRE(disk.local[0].number == 1 && disk.local[0].preChecksum == 0);
+  KJ_REQUIRE(disk.local[0].postChecksum == checksum("ab"));
 }
 
 void reservations(kj::WaitScope& wait) {
@@ -1131,7 +1146,7 @@ void termChanges(kj::WaitScope& wait) {
       auto n = ++count[i];
       const auto& c = disk.local.back();
       KJ_REQUIRE(c.number == n && c.term == term && c.database == db[i]);
-      KJ_REQUIRE(c.preChecksum == checksum(n == 1 ? "" : std::string(1, 'a' + n - 2)));
+      KJ_REQUIRE(c.preChecksum == (n == 1 ? 0 : checksum(std::string(1, 'a' + n - 2))));
       ack(log, "p", n, db[i], term);
       ack(log, "p", n, db[i], term);
       ack(log, "q", n, db[1 - i], term);

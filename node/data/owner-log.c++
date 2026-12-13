@@ -84,7 +84,13 @@ ltx::Sidecar recover(RecoveredDatabase db, ltx::Sidecar cache, OwnerIO& io, cons
   if (db.pageSize < 512 || db.pageSize > 65536 || !std::has_single_bit(db.pageSize)) {
     throw std::invalid_argument("invalid recovered page size");
   }
-  if (db.pageCount == 0) return {db.pageSize, {}};
+  if (db.pageCount == 0) {
+    // The first LTX file starts at 1 with a zero pre-checksum. Clearing
+    // an existing database leaves a post-checksum and its position.
+    auto expected = db.through == 0 ? 0 : sums.databaseChecksum(db.pageSize, {});
+    if (db.checksum != expected) throw std::invalid_argument("wrong empty database checksum");
+    return {db.pageSize, {}};
+  }
   if (db.through == 0) throw std::invalid_argument("non-empty database without a commit");
 
   auto valid = [&]() {
