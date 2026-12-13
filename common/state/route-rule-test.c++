@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <iostream>
 #include <stdexcept>
 #include <vector>
 
@@ -64,6 +65,11 @@ void writers() {
   check(!checkRoutes(RouteWriter::TOOL, system, HOST, {}, false), "internal system write");
   system.workers["two"].routes = {{"*", "/"}};
   check(checkRoutes(RouteWriter::TOOL, system, HOST, {}) == DUPLICATE_ROUTE, "duplicate within tenant");
+  a.workers["one"].routes = {{"*", "/a"}};
+  a.workers["two"].routes = {{"*", "/a"}};
+  check(checkRoutes(RouteWriter::API, a, HOST, {}) == DUPLICATE_ROUTE, "per-tenant slot");
+  a.workers["two"].routes = {{"*", "/ab"}};
+  check(checkRoutes(RouteWriter::TOOL, a, HOST, {}) == WRONG_PREFIX, "ordinary tool replacement");
   a.status = "deleting";
   check(!activeRoute(a, {"*", "/a"}, HOST, {}, true), "deleting tenant");
   for (auto path : {"", "/", "//a", "/-a", "/a-", "/A", "/a.b", "a/b", "/a%2Fb"})
@@ -90,8 +96,20 @@ void selection() {
     check(selectRoute(HOST, "/a/x", views, HOST, false) == RouteMatch{"default", "tie"}, "disabled path");
   }
   const std::array justA{RouteCandidate{a, {}}};
+  check(selectRoute(HOST, "/a/x", justA, HOST) == RouteMatch{"a", "exact"}, "exact in a tenant");
+  check(selectRoute(HOST, "/a/xy", justA, HOST) == RouteMatch{"a", "short"}, "whole prefix");
+  check(!selectRoute(HOST, "/a", justA, HOST, false), "disabled ordinary selection");
+  check(selectRoute(HOST, "/a", justA, HOST) == RouteMatch{"a", "short"}, "bare first segment");
+  a.workers["deep"].routes = {{"*", "/a/x/y/"}};
+  check(selectRoute(HOST, "/a/x/y/z", candidates, HOST) == RouteMatch{"a", "deep"},
+      "longer wildcard beats shorter exact host");
+  check(selectRoute(HOST, "/a/x/y", candidates, HOST) == RouteMatch{"a", "exact"},
+      "trailing slash in prefix");
+  const std::array both{RouteCandidate{a, {}}, RouteCandidate{ab, {}}};
+  check(selectRoute(HOST, "/ab/x", both, HOST) == RouteMatch{"ab", "other"}, "distinct tenant ids");
   check(!selectRoute(CUSTOM, "/ab", justA, HOST), "unrelated tenant");
   check(selectRoute(CUSTOM, "/a/x", justA, HOST) == RouteMatch{"a", "nested"}, "longest on unclaimed host");
+  check(!selectRoute("bad/name", "/a", candidates, HOST), "invalid request host");
   const std::array justSystem{RouteCandidate{system, {}}};
   check(selectRoute(CUSTOM, "/missing", justSystem, HOST) == RouteMatch{"default", "fallback"}, "absent tenant");
   check(!selectRoute(CUSTOM, "/missing", {}, HOST), "empty catalog");
@@ -101,12 +119,83 @@ void selection() {
   check(!selectRoute(CUSTOM, "/a", held, HOST), "claimed miss cannot reach system");
   ab.workers["held"].routes = {{CUSTOM, "/a"}};
   check(selectRoute(CUSTOM, "/a", held, HOST, false) == RouteMatch{"ab", "held"}, "holder alone");
+  const std::array justHolder{RouteCandidate{ab, claims}};
+  check(selectRoute(CUSTOM, "/a", justHolder, HOST) == RouteMatch{"ab", "held"}, "cold holder");
+  check(selectRoute(CUSTOM, "/ab", held, HOST) == RouteMatch{"ab", "other"}, "holder wildcard");
+  check(!selectRoute(CUSTOM, "/missing", justHolder, HOST), "no matching route");
+  const std::array newer{Claim{CUSTOM, "other", "next", 4}};
+  const std::array stale{RouteCandidate{ab, claims}, RouteCandidate{system, newer}};
+  ab.workers["held"].routes.push_back({CUSTOM, "/ab"});
+  check(selectRoute(CUSTOM, "/ab", stale, HOST) == RouteMatch{"ab", "other"},
+      "a stale exact route must not beat the path route");
+  const std::array swapped{stale[1], stale[0]};
+  check(selectRoute(CUSTOM, "/ab", swapped, HOST) == RouteMatch{"ab", "other"}, "latest across candidates");
   ab.hostnames.clear();
   check(selectRoute(CUSTOM, "/a", held, HOST) == RouteMatch{"default", "fallback"}, "removed claim");
+}
+// A release precedes a new manifest pair and then its claim. Both
+// publication of a route and completion of the old read can occur at any
+// step. Inspect the decision after every event, including while pending.
+void interleavings() {
+  enum Event { RELEASE, READD, CLAIM, PUBLISH, LATE_READ };
+  std::array order{RELEASE, READD, CLAIM, PUBLISH, LATE_READ};
+  size_t tested = 0;
+  do {
+    if (std::ranges::find(order, RELEASE) > std::ranges::find(order, READD) ||
+        std::ranges::find(order, READD) > std::ranges::find(order, CLAIM)) continue;
+    ++tested;
+    auto a = tenant("a"), system = tenant("default");
+    system.workers["fallback"].routes = {{"*", "/"}};
+    const Claim old{CUSTOM, "a", "old", 1};
+    std::vector<Claim> reads{old};
+    a.hostnames[CUSTOM] = {"old", 1};
+    const ManifestRoute route{CUSTOM, "/a"};
+    bool owns = true, published = false;
+    for (auto event : order) {
+      switch (event) {
+        case RELEASE:
+          a.hostnames.clear();
+          owns = false;
+          break;
+        case READD:
+          a.hostnames[CUSTOM] = {"new", 2};
+          break;
+        case CLAIM:
+          reads.push_back({CUSTOM, "a", "new", 2});
+          owns = true;
+          break;
+        case PUBLISH:
+          a.workers["app"].routes = {route};
+          published = true;
+          break;
+        case LATE_READ:
+          reads.push_back(old);
+          break;
+      }
+      for (auto writer : {RouteWriter::API, RouteWriter::TOOL}) {
+        check(!checkRoute(writer, a, route, HOST, reads) == owns, "claim at write time");
+      }
+      check(activeRoute(a, route, HOST, reads) == owns, "claim at installation");
+      std::optional<RouteMatch> expected;
+      if (!owns) expected = RouteMatch{"default", "fallback"};
+      else if (published) expected = RouteMatch{"a", "app"};
+      const std::array views{RouteCandidate{a, reads}, RouteCandidate{system, {}}};
+      auto permitted = std::span(views).first(owns ? 1 : 2);
+      check(selectRoute(CUSTOM, "/a", permitted, HOST) == expected, "permitted candidates");
+      check(selectRoute(CUSTOM, "/a", views, HOST) == expected, "late read or claimed miss");
+    }
+  } while (std::next_permutation(order.begin(), order.end()));
+  check(tested == 20, "all legal orders");
 }
 }  // namespace
 
 int main() {
-  writers();
-  selection();
+  try {
+    writers();
+    selection();
+    interleavings();
+  } catch (const std::exception& e) {
+    std::cerr << "route rule failed: " << e.what() << '\n';
+    return 1;
+  }
 }
