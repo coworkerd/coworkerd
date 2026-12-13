@@ -301,6 +301,7 @@ struct OwnerLog::State final : kj::TaskSet::ErrorHandler {
 
   struct Attempt {
     bool running = false;
+    uint64_t ticks = 0, refresh = 2;
     kj::Promise<void> operation{nullptr};
   };
   using Sends = std::map<uint64_t, Attempt>;
@@ -394,8 +395,8 @@ struct OwnerLog::State final : kj::TaskSet::ErrorHandler {
   void scheduleRetry() {
     if (retryScheduled || !active()) return;
     // Expect an ordinary local partner flush and reply within a second.
-    // A slower round trip can overlap one retry. The timer alone does
-    // not cancel either attempt. One timer serves the whole stream.
+    // A slower round trip can overlap one retry. Keep that retry alive
+    // even across multiple ticks. One timer serves the whole stream.
     constexpr uint64_t retryMs = 1000;
     auto now = io.monotonicMs();
     if (now == UINT64_MAX) return;
@@ -456,13 +457,18 @@ struct OwnerLog::State final : kj::TaskSet::ErrorHandler {
       auto commit = at(++peer.sent).commit;
       auto* flight = &operations[peer.sent];
       if (flight->running) {
-        if (!resume) continue;
-        // A fresh position can come from a new connection while both
-        // old attempts are stalled. Keep the slow retry alive and replace
-        // only the original. Repeated positions are coalesced by resume().
+        // Both old attempts may be stalled on a dead connection. Keep
+        // the retry alive and replace only the original. A fresh position
+        // does this immediately. Otherwise back off so even a transfer
+        // that takes multiple ticks can finish on the new connection.
+        if (!resume && ++flight->ticks < flight->refresh) continue;
+        flight->ticks = 0;
+        if (!resume) flight->refresh += std::min(flight->refresh, UINT64_MAX - flight->refresh);
         flight = &peer.sends[peer.sent];
         flight->operation = nullptr;
       }
+      flight->ticks = 0;
+      flight->refresh = 2;
       flight->running = true;
       // The transport borrows the immutable bytes until completion or
       // cancellation. Cancel covered operations before returning capacity.
@@ -637,7 +643,7 @@ void OwnerLog::resume(std::string name, rpc::Position::Reader pos) {
   // until progress, new bucket evidence or the next retry interval.
   auto cursor = std::max({through, s.bucket, peer.durable});
   if (peer.refused && cursor <= *peer.refused) return;
-  peer.refused = cursor;
+  if (cursor < s.local) peer.refused = cursor;
   if (through < s.bucket) s.notify(name, peer, true);
   peer.sent = cursor;
   s.send(name, peer, peer.retries, true);

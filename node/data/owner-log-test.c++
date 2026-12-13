@@ -804,6 +804,26 @@ void retryPressure(kj::WaitScope& wait) {
   KJ_REQUIRE(!reply.poll(wait) && same(stalled.sent["p"].back(), stalled.local.front()));
   ack(another, "p", 1);
   KJ_REQUIRE(reply.wait(wait) == yes);
+
+  // If the reconnect repeated an already coalesced gap position, the
+  // timer still has to escape two stuck promises without another report.
+  Disk repeated;
+  repeated.holdSends = true;
+  auto recovered = makeLog(repeated, record(2));
+  auto later = append(recovered, writePage(), 10000);
+  repeated.land(0, wait);
+  resume(recovered, "p", 0);
+  resume(recovered, "p", 0);
+  for (auto now : {1010, 2010, 3010, 4010, 5010}) {
+    repeated.advance(now);
+    wait.poll();
+  }
+  KJ_REQUIRE(repeated.sends.size() == 3 && repeated.sends.at(1)->isWaiting());
+  KJ_REQUIRE(repeated.sends.back()->isWaiting() && !repeated.sends.front()->isWaiting());
+  repeated.sends.back()->fulfill();
+  wait.poll();
+  ack(recovered, "p", 1);
+  KJ_REQUIRE(later.wait(wait) == yes);
 }
 
 void cancelCovered(kj::WaitScope& wait) {
