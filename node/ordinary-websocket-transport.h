@@ -103,6 +103,15 @@ public:
     if (!started) return {};
     return handoffProgress.atBoundary({progress.toWorker, progress.toClient});
   }
+  bool canRetryHandoff() const {
+    return handoff && !handoffProgress.isFenced() && !handoff->committed;
+  }
+  kj::Promise<void> awaitHandoffChange(std::optional<WebSocketHandoffWatermark> previous) {
+    auto now = handoffWatermark();
+    if (!canRetryHandoff() || (now && now != previous)) return kj::READY_NOW;
+    return handoffProgress.wait();
+  }
+
   struct HandoffReads {
     std::unique_ptr<WebSocketReadSlot> fromClient = std::make_unique<WebSocketReadSlot>();
     std::unique_ptr<WebSocketReadSlot> fromWorker = std::make_unique<WebSocketReadSlot>();
@@ -146,18 +155,20 @@ public:
     return true;
   }
 
+  enum class Retire { NEITHER, WORKER, CLIENT };
   // The replacement owner consumes these slots on the same event loop. This
   // is called only once registry approval names this offer and exact watermark.
   std::optional<HandoffReads> commitHandoff(uint64_t token, WebSocketHandoffWatermark approved,
-      bool retireWorker = false) {
+      Retire retire = Retire::NEITHER) {
     if (!handoff || !handoff->offer || token != handoff->lastToken || !handoff->offer->bothPaused()) return {};
     if (handoff->reads.terminalPending()) {
       fenceHandoff();
       return {};
     }
-    // A managed replacement keeps only the client. A Worker frame decoded
-    // after preparation must drain on this bridge before we can retire it.
-    if (retireWorker && handoff->reads.fromWorker->messagePending()) return {};
+    // A frame decoded on the retiring leg must drain on the old bridge.
+    // The opposite leg transfers its pending read, even if already decoded.
+    if ((retire == Retire::WORKER && handoff->reads.fromWorker->messagePending()) ||
+        (retire == Retire::CLIENT && handoff->reads.fromClient->messagePending())) return {};
     if (handoffWatermark() != approved) return {};
     auto reads = std::move(handoff->reads);
     handoff->committed = true;

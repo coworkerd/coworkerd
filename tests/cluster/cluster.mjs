@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { seccompAuditSince } from './seccomp-audit.mjs';
 import { removeFixtureImage } from './image-cleanup.mjs';
+import { startStoppedStorage } from './storage-restart.mjs';
 
 const exec = promisify(execFile);
 const root = fileURLToPath(new URL('../../', import.meta.url));
@@ -120,16 +121,21 @@ export class Cluster {
     this.apiserverMembership = apiserverMembership;
   }
 
-  async command(program, args, { cwd = this.directory, token, env, cleanup = false, timeout = 60000,
+  async commandWithOutput(program, args, { cwd = this.directory, token, env, cleanup = false, timeout = 60000,
     maxBuffer = 4 * 1024 * 1024 } = {}) {
     try {
-      return (await exec(program, args, {
+      const { stdout, stderr } = await exec(program, args, {
         cwd, env: { ...this.env, ...env, ...(token && { COWCTL_TOKEN: token }) },
         timeout, signal: cleanup ? undefined : this.signal, maxBuffer,
-      })).stdout.trim();
+      });
+      return { stdout: stdout.trim(), stderr: stderr.trim() };
     } catch (error) {
       throw new Error(`${program} ${args.join(' ')} failed (${error.signal ?? error.code})\n${error.stderr ?? ''}${error.stdout ?? ''}`);
     }
+  }
+
+  async command(program, args, options) {
+    return (await this.commandWithOutput(program, args, options)).stdout;
   }
 
   composeArgs(args) {
@@ -143,8 +149,19 @@ export class Cluster {
     ];
   }
 
+  composeWithOutput(args, options) {
+    return this.commandWithOutput('docker', this.composeArgs(args), options);
+  }
+
   compose(args, options) {
     return this.command('docker', this.composeArgs(args), options);
+  }
+
+  startStorage(options = {}) {
+    return startStoppedStorage({
+      compose: (args, opts) => this.composeWithOutput(args, opts),
+      command: (program, args, opts) => this.commandWithOutput(program, args, opts),
+    }, options);
   }
 
   async prepareImage() {

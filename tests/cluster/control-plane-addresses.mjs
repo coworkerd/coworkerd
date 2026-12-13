@@ -81,8 +81,14 @@ export async function controlPlaneAddresses(cluster) {
     }, { timeout: 20000, interval: 500 });
 
     await probeAll('while store is unavailable');
+    await cluster.startStorage();
+    storageStopped = false;
   } finally {
-    if (storageStopped) await cluster.compose(['start', 'storage']);
+    if (storageStopped) {
+      await cluster.startStorage({ waitForReady: false }).catch(error => {
+        console.error(`Failed to restart storage during cleanup: ${error.message}`);
+      });
+    }
   }
 
   await eventually('all nodes resume listing the store', async () => {
