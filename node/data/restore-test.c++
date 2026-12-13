@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <deque>
 #include <map>
 #include <set>
 #include <stdexcept>
@@ -103,7 +104,7 @@ struct Planner final: ReadPlanner {
 };
 
 struct Covers: CoverageState {
-  std::vector<ListedFile> replacements;
+  std::deque<ListedFile> replacements;
 };
 
 struct Rules final: ReadRules {
@@ -317,6 +318,30 @@ void boundaries(kj::WaitScope& wait) {
   check(changed.lookup(wait, 10).has_value(), "recheck changed modification time");
 }
 
+void scanLimit() {
+  // Even unknown names participate in scan agreement. Refuse the
+  // overflowing page before adding any of its entries.
+  std::vector<ListedObject> entries;
+  ObjectListingPage page;
+  for (size_t i = 0; i < restore_detail::MAX_RESTORE_NAMES; ++i) {
+    page.objects.push_back({"prefix/" + std::to_string(100000 + i), 1, "v1"});
+    if (page.objects.size() == 1000) {
+      restore_detail::appendPage(entries, page, "prefix/");
+      page.objects.clear();
+    }
+  }
+  restore_detail::appendPage(entries, page, "prefix/");
+  check(entries.size() == restore_detail::MAX_RESTORE_NAMES, "rejected the last allowed name");
+  page.objects = {{"prefix/next", 1, "v1"}};
+  try {
+    restore_detail::appendPage(entries, page, "prefix/");
+  } catch (const std::length_error&) {
+    check(entries.size() == restore_detail::MAX_RESTORE_NAMES, "partial overflowing page");
+    return;
+  }
+  throw std::runtime_error("accepted an oversized restore directory");
+}
+
 void scans(kj::WaitScope& wait) {
   const ListedFile cut{{File::CUT, 2, 2, {1, 2}}, 3, 0};
   Store store;
@@ -374,6 +399,7 @@ int main() {
   pageOrders();
   retention(wait);
   requests(wait);
+  scanLimit();
   scans(wait);
   writerOrders(wait);
   boundaries(wait);

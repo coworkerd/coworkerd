@@ -6,10 +6,12 @@
 
 #include <kj/async.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <span>
 #include <string>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -56,11 +58,32 @@ public:
 };
 
 namespace restore_detail {
+// Bound the two scans before planning. Ordinary traffic reaches this
+// bound when a database keeps about 23 days of 30-second uploads,
+// sooner with split uploads and duplicate writes by partners.
+inline constexpr std::size_t MAX_RESTORE_NAMES = 65'536;
+
+using CoverFiles = std::vector<Covered>(const ReadRules&, std::span<const ListedFile>, Term, std::vector<File>);
+
+// Seed the full sweep, including eligible replacements not used for replay.
+// Leave capacity enforcement to the collection owned by the read rules.
+template <class Coverage>
+std::vector<Covered> coverFiles(const ReadRules& rules, std::span<const ListedFile> files,
+    Term latest, std::vector<File> cuts) {
+  Coverage coverage;
+  coverage.cutChain = std::move(cuts);
+  for (const auto& item : files) {
+    if (item.file.kind == File::SNAPSHOT || item.file.kind == File::MERGED_LOG)
+      coverage.replacements.push_back(item);
+  }
+  return rules.coveredFiles(files, latest, coverage);
+}
+
 bool sameListing(std::span<const ListedObject>, std::span<const ListedObject>);
 void appendPage(std::vector<ListedObject>&, ObjectListingPage&, std::string_view prefix);
 kj::Promise<std::optional<RestoreRequest>> resolve(RestoreSource&, const ReadRules&, Database,
     std::variant<int64_t, Bookmark>, uint64_t retentionMs, std::vector<ListedObject>,
-    CoverageState&, std::vector<ListedFile>& replacements);
+    CoverFiles&);
 }  // namespace restore_detail
 
 // Require two successive complete listings with identical names. Exclude
@@ -91,9 +114,8 @@ kj::Promise<std::optional<RestoreRequest>> selectRestore(RestoreSource& source, 
     } while (!token.empty());
     if (previous && restore_detail::sameListing(*previous, current)) {
       previous.reset();
-      Coverage coverage;
       co_return co_await restore_detail::resolve(source, rules, std::move(database), std::move(requested),
-          retentionMs, std::move(current), coverage, coverage.replacements);
+          retentionMs, std::move(current), restore_detail::coverFiles<Coverage>);
     }
     previous = std::move(current);
   }

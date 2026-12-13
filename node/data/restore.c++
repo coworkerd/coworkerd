@@ -32,6 +32,8 @@ bool sameListing(std::span<const ListedObject> a, std::span<const ListedObject> 
 
 void appendPage(std::vector<ListedObject>& entries, ObjectListingPage& page, std::string_view prefix) {
   if (!page.commonPrefixes.empty()) throw std::runtime_error("incomplete restore directory");
+  if (page.objects.size() > MAX_RESTORE_NAMES - entries.size())
+    throw std::length_error("too many names in restore directory");
   for (auto& item : page.objects) {
     if (!item.key.starts_with(prefix)) throw std::runtime_error("restore listing outside database");
     item.key.erase(0, prefix.size());
@@ -44,7 +46,7 @@ void appendPage(std::vector<ListedObject>& entries, ObjectListingPage& page, std
 
 kj::Promise<std::optional<RestoreRequest>> resolve(RestoreSource& source, const ReadRules& rules,
     Database database, std::variant<int64_t, Bookmark> requested, uint64_t retentionMs,
-    std::vector<ListedObject> entries, CoverageState& coverage, std::vector<ListedFile>& replacements) {
+    std::vector<ListedObject> entries, CoverFiles& covers) {
   // Resolve all lines before applying a time or position bound. A later
   // snapshot or cut can exclude history that predates the request.
   auto directory = rules.newPlanner();
@@ -56,7 +58,6 @@ kj::Promise<std::optional<RestoreRequest>> resolve(RestoreSource& source, const 
   auto plan = std::get_if<ReadPlan>(&result);
   if (!plan) co_return std::nullopt;
 
-  coverage.cutChain = plan->cutChain;
   std::set<std::string> excluded;
   for (const auto& item : plan->excluded) excluded.insert(fileName(item.file));
   Term latest{};
@@ -69,14 +70,12 @@ kj::Promise<std::optional<RestoreRequest>> resolve(RestoreSource& source, const 
     if (file->kind == File::CUT || excluded.contains(entry.key)) continue;
     objects.emplace(entry.key, &entry);
     files.push_back({*file, entry.lastModifiedUnixMs, entry.pageDateUnixMs});
-    if (file->kind == File::SNAPSHOT || file->kind == File::MERGED_LOG)
-      replacements.push_back(files.back());
   }
 
   // The earliest full cover, even when absent from the replay plan,
   // starts the period. Missing evidence cannot establish a kept end.
   std::set<std::string> expired;
-  for (const auto& pair : rules.coveredFiles(files, latest, coverage)) {
+  for (const auto& pair : covers(rules, files, latest, std::move(plan->cutChain))) {
     const auto& cover = pair.replacement;
     auto start = cover.lastModifiedUnixMs;
     auto now = cover.pageDateUnixMs;
