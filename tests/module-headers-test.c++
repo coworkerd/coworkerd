@@ -1,9 +1,18 @@
-#include "peer-messages.capnp.h"
 #include "common/state/keys.h"
+#include "node/data/alarm-hints.h"
+#include "node/data/commit-guard.h"
 #include "node/data/keys.h"
+#include "node/data/lazy-open.h"
+#include "node/data/leaving.h"
 #include "node/data/ltx.h"
+#include "node/data/owner-log.h"
+#include "node/data/partner-log.h"
 #include "node/data/read-rules.h"
+#include "node/data/restore.h"
+#include "node/data/shard-state.h"
 #include "node/data/terms.h"
+#include "node/data/uploader.h"
+#include "peer-messages.capnp.h"
 
 #include <type_traits>
 

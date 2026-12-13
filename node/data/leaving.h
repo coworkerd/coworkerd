@@ -1,0 +1,42 @@
+#pragma once
+
+#include "terms.h"
+#include "peer-messages.capnp.h"
+
+#include <kj/async.h>
+
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <vector>
+
+// docs/durable-data-format.md §§6.1, 6.3–6.5. A planned restart keeps
+// ownership until its deadline (five minutes by default). Return with new
+// terms, partner uploads and cuts. After expiry use the ordinary loss rules.
+namespace coworkerd::data {
+
+enum class StopReason { RESTART, MAINTENANCE, PERMANENT };
+struct StopPlan {
+  Member member;
+  StopReason reason;
+  std::optional<uint64_t> backByUnixMs;
+  std::vector<TermRecord> owned;
+  std::vector<Member> ownersToNotify;
+};
+
+// Fakes record ordering and advance the clock across expiry. Notify every
+// owner before stopping as a partner. Only an owner short of confirmations
+// changes partners immediately. A crash without notice follows silence rules.
+class LeavingIO: public OwnerDrain {
+public:
+  virtual kj::Promise<void> notify(Member owner, rpc::Stopping::Reader notice) = 0;
+  virtual kj::Promise<void> markRestart(Member, uint64_t backByUnixMs) = 0;
+  virtual kj::Promise<bool> releaseIfHighest(Release) = 0;
+};
+
+// A restart never releases. For a long absence stop confirmation and upload
+// everything before writing a release on the highest term of each shard.
+kj::Promise<void> leave(LeavingIO&, StopPlan);
+bool restartProtected(uint64_t nowUnixMs, uint64_t backByUnixMs);
+
+}  // namespace coworkerd::data
