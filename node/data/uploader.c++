@@ -272,6 +272,13 @@ struct Uploader::State {
     bool discarding = false;
   };
   std::map<std::string, Upload> outstanding;
+  // One conditional PUT at a time. Retain at most singleRequestBytes
+  // until its exact name is confirmed or a snapshot covers the range.
+  struct SmallPut {
+    FileKey file;
+    std::string bytes;
+  };
+  std::optional<SmallPut> pendingSmall;
   uint64_t lastUpload = source.monotonicMs();
   bool compacting = false, uploading = false, paused = false, deleted = false;
 
@@ -360,6 +367,7 @@ struct Uploader::State {
     if (!plan.snapshot || file.file.end > plan.snapshot->end || file.file.kind == File::SNAPSHOT)
       files[name] = {size};
     KJ_REQUIRE(select(files), "publication left a gap");
+    if (pendingSmall && plan.through >= pendingSmall->file.file.end) pendingSmall.reset();
     source.published(file);
   }
 
@@ -428,7 +436,50 @@ struct Uploader::State {
     return bytes;
   }
 
+  kj::Promise<void> sendSmall(bool retry) {
+    const auto file = pendingSmall->file;
+    std::optional<ListedObject> present;
+    if (retry) present = co_await store.probe(file);
+    if (!pendingSmall || paused || deleted) co_return;
+    uint64_t size = pendingSmall->bytes.size();
+    if (!present) {
+      KJ_REQUIRE(source.prefixInBucket(db, term, file.file.start - 1), "preceding log not confirmed");
+      checkWrite();
+      CreateResult result;
+      try {
+        result = co_await store.createSmallLog(file, pendingSmall->bytes);
+      } catch (const kj::Exception& error) {
+        if (!isWriteOutcomeUnknown(error)) throw;
+      }
+      if (!result.created) {
+        // A 409 is not proof that either create took effect.
+        present = co_await store.probe(file);
+        requireStorage(present.has_value(), "conditional upload not yet confirmed");
+      }
+    }
+    if (present) {
+      requireStorage(present->key == key(file), "unexpected conditional upload name");
+      size = present->size;
+    }
+    // A concurrent snapshot can retire the range before this reply.
+    if (!pendingSmall || paused || deleted) co_return;
+    checkLease();
+    auto bytes = std::move(pendingSmall->bytes);
+    pendingSmall.reset();
+    source.cacheLog(file, std::move(bytes));
+    remember(file, size);
+    lastUpload = source.monotonicMs();
+  }
+
   kj::Promise<void> small(FileKey file) {
+    if (pendingSmall && plan.through >= pendingSmall->file.file.end) pendingSmall.reset();
+    if (pendingSmall && file.file.end > plan.through) {
+      // A later tick may include more commits. Settle the previous PUT
+      // without repacking it before selecting the new suffix.
+      KJ_REQUIRE(file.file.end >= pendingSmall->file.file.end, "shorter than unresolved small log");
+      co_await sendSmall(true);
+      if (paused || deleted) co_return;
+    }
     // The owner can discard confirmed commits. A retry of a split range
     // may overlap the prefix, even when all of it has already landed.
     if (file.file.end <= plan.through) co_return;
@@ -449,27 +500,10 @@ struct Uploader::State {
     }
     KJ_REQUIRE(source.prefixInBucket(db, term, file.file.start - 1), "preceding log not confirmed");
     co_await ensureHints(std::move(hints));
+    if (file.file.end <= plan.through) co_return;
     checkWrite();
-    CreateResult result;
-    try {
-      result = co_await store.createSmallLog(file, *bytes);
-    } catch (const kj::Exception& error) {
-      if (!isWriteOutcomeUnknown(error)) throw;
-    }
-    uint64_t size = bytes->size();
-    if (!result.created) {
-      // A partner can win with different bytes for the same logical file.
-      // In particular a 409 is not proof that either create took effect.
-      auto item = co_await store.probe(file);
-      requireStorage(item.has_value(), "conditional upload not yet confirmed");
-      size = item->size;
-    }
-    // The object may already have been swept while the answer was in flight.
-    if (paused || deleted) co_return;
-    checkLease();
-    if (!plan.snapshot || file.file.end > plan.snapshot->end) source.cacheLog(file, std::move(*bytes));
-    remember(file, size);
-    lastUpload = source.monotonicMs();
+    pendingSmall.emplace(std::move(file), std::move(*bytes));
+    co_await sendSmall(false);
   }
 
   kj::Promise<ltx::Metadata> input(FileKey file, ltx::Page page) {

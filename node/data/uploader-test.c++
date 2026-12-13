@@ -461,6 +461,7 @@ struct Store final: UploadStore {
   enum Race { NONE, CONFLICT, LOST_CREATE, LOST_COMPLETE, LATE, MISSING, NO_SUCH,
       LOST_ABORT, OLD_FIRST, NEW_FIRST, OTHER_FIRST, CONFLICT_ABSENT } race = NONE;
   std::string lateBody;
+  std::function<void(const File&, const std::string&)> onCreate;
   kj::Promise<void>* beforeLoser = nullptr;
   unsigned pageSizeLimit = 1;
   unsigned cycleScan = 0, scan = 0, cyclicPages = 0, multipartCycle = 0;
@@ -542,6 +543,7 @@ struct Store final: UploadStore {
   kj::Promise<coworkerd::CreateResult> createSmallLog(FileKey file, std::string bytes) override {
     mutate("create");
     ++creates;
+    if (onCreate) onCreate(file.file, bytes);
     if (race == CONFLICT) co_return coworkerd::CreateResult{false, 409};
     auto inserted = objects.emplace(key(file), std::move(bytes)).second;
     if (changed) changed();
@@ -840,6 +842,60 @@ void prepare(Fixture& f, kj::WaitScope& wait) {
   f.uploader.upload({db, first}, {}).wait(wait);
   f.uploader.upload({db, second}, {}).wait(wait);
   KJ_REQUIRE(f.source.cache.size() == 2 && f.read().through == 2);
+}
+
+void pendingSmallLog(kj::WaitScope& wait) {
+  // Encoding the same commits twice yields different fake tokens.
+  // A wider tick must replay the original token before the new suffix.
+  for (bool late : {false, true}) {
+    Fixture f;
+    auto& store = f.store;
+    auto& h = f.source.history;
+    h.add(term, 1, 'a', 1);
+    h.commits.back().payload.alarmDueUnixMs = 17;
+    std::vector<std::pair<File, std::string>> puts;
+    store.onCreate = [&](const File& file, const std::string& bytes) {
+      puts.emplace_back(file, bytes);
+      if (puts.size() == 1) Store::uncertain();
+    };
+    rejects([&] { f.uploader.upload({db, first}, {}).wait(wait); });
+    KJ_REQUIRE(puts.size() == 1 && store.objects.empty() && !f.source.uploadedThrough);
+    h.add(term, 2, 'b', 2);
+    f.source.now = policy.intervalMs;
+    auto retry = [&] { f.uploader.tick(4096, 2, f.source.now).wait(wait); };
+    if (late) {
+      store.objects[name(first)] = puts.front().second;
+      store.wrongName = true;
+      rejects(retry);
+      KJ_REQUIRE(puts.size() == 1 && !f.source.uploadedThrough);
+      store.wrongName = false;
+    } else {
+      store.onProbe = [&] { f.source.leased = false; };
+      rejects(retry);
+      KJ_REQUIRE(puts.size() == 1 && !store.forbidden);
+      store.onProbe = {};
+      f.source.leased = true;
+    }
+    retry();
+    KJ_REQUIRE(puts.size() == (late ? 2 : 3) && puts.back().first == second);
+    KJ_REQUIRE(puts.front().first == first && (late || puts[0] == puts[1]));
+    KJ_REQUIRE(f.source.hints.size() == 1 && f.source.uploadedThrough == 2 && f.read().through == 2);
+  }
+
+  Fixture f;
+  prepare(f, wait);
+  auto& h = f.source.history;
+  h.add(term, 1, 'c', 2);
+  const File third{File::SMALL_LOG, 3, 3, term}, full{File::SNAPSHOT, 1, 3, term};
+  auto gate = kj::newPromiseAndFulfiller<void>();
+  f.store.holdReply = &gate.promise;
+  auto sending = f.uploader.upload({db, third}, {}).eagerlyEvaluate(nullptr);
+  KJ_REQUIRE(!sending.poll(wait));
+  f.uploader.upload({db, full}, {}).wait(wait);
+  gate.fulfiller->fulfill();
+  sending.wait(wait);
+  KJ_REQUIRE(f.source.publishedFiles.size() == 3 && f.source.publishedFiles.back() == full);
+  KJ_REQUIRE(f.source.cache.empty() && f.store.objects.size() == 1 && f.read().through == 3);
 }
 
 void overlapRetry(kj::WaitScope& wait) {
@@ -1991,6 +2047,7 @@ int main() {
   transport(io);
   packing(io.waitScope);
   orderedCreates(io.waitScope);
+  pendingSmallLog(io.waitScope);
   overlapRetry(io.waitScope);
   pruningHandoff(io.waitScope);
   mergeAfterSnapshot(io.waitScope);
