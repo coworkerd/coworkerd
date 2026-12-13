@@ -134,8 +134,13 @@ class UploadBudget final : public NodeUploadBudget {
   static Stream stream(const Database& db, Term term) {
     return {db.object.namespaceId, db.object.objectId, db.number, term};
   }
+  struct Debit {
+    uint64_t bytes;
+    bool interrupted = false;
+    FlushCheck check = nullptr;
+  };
   struct Account {
-    std::map<uint64_t, uint64_t> bytes;
+    std::map<uint64_t, Debit> charges;
     uint64_t confirmed = 0;  // the suffix above this is still pending
   };
 
@@ -143,22 +148,33 @@ class UploadBudget final : public NodeUploadBudget {
     UploadBudget& node;
     Stream id;
     uint64_t bytes;
-    bool committed = false;
+    uint64_t number = 0;
+    bool landed = false;
 
     Hold(UploadBudget& node, Stream id, uint64_t bytes)
         : node(node), id(std::move(id)), bytes(bytes) {}
     ~Hold() {
-      if (!committed) {
-        std::lock_guard lock(node.mutex);
+      if (landed) return;
+      std::lock_guard lock(node.mutex);
+      if (!number) {
         node.used -= bytes;
+      } else if (auto it = node.accounts.find(id); it != node.accounts.end()) {
+        auto pos = it->second.charges.find(number);
+        if (pos != it->second.charges.end()) pos->second.interrupted = true;
       }
     }
-    void commit(uint64_t number) override {
+    void commit(uint64_t n, std::optional<uint64_t> recordBytes) override {
+      auto actual = recordBytes.value_or(bytes);
       std::lock_guard lock(node.mutex);
-      if (committed || !number || !node.accounts[id].bytes.emplace(number, bytes).second) {
-        throw std::invalid_argument("duplicate upload reservation or position");
+      if (number || !n || actual > bytes || !node.accounts[id].charges.emplace(n, Debit{actual}).second) {
+        throw std::invalid_argument("invalid upload reservation or position");
       }
-      committed = true;
+      node.used -= bytes - actual;
+      number = n;
+    }
+    void flushed() override {
+      if (!number) throw std::invalid_argument("uncommitted hold");
+      landed = true;
     }
   };
 
@@ -183,7 +199,7 @@ public:
     auto it = accounts.find(stream(db, term));
     if (it == accounts.end()) return;
     auto& account = it->second;
-    if (!account.bytes.empty() && through <= account.bytes.rbegin()->first) {
+    if (!account.charges.empty() && through <= account.charges.rbegin()->first) {
       account.confirmed = std::max(account.confirmed, through);
     }
   }
@@ -194,9 +210,9 @@ public:
     std::lock_guard lock(mutex);
     auto it = accounts.find(stream(key.database, f.term));
     if (it == accounts.end()) return;
-    auto& bytes = it->second.bytes;
+    auto& bytes = it->second.charges;
     for (auto pos = bytes.lower_bound(f.start); pos != bytes.end() && pos->first <= f.end;) {
-      used -= pos->second;
+      used -= pos->second.bytes;
       pos = bytes.erase(pos);
     }
     if (bytes.empty()) accounts.erase(it);
@@ -206,19 +222,49 @@ public:
     if (!number) throw std::invalid_argument("invalid recovered commit number");
     std::lock_guard lock(mutex);
     auto& account = accounts[stream(db, term)];
-    auto it = account.bytes.find(number);
-    if (it != account.bytes.end()) {
-      if (it->second != bytes || (number <= account.confirmed) != confirmed) {
+    auto it = account.charges.find(number);
+    if (it != account.charges.end()) {
+      if (it->second.bytes != bytes || (number <= account.confirmed) != confirmed) {
         throw std::invalid_argument("conflicting recovered upload charge");
       }
+      it->second.interrupted = false;
+      it->second.check.reset();
       return;
     }
     // Reopening under a smaller limit must preserve the entire debt.
     // New reservations wait for coverage to restore headroom.
     if (bytes > UINT64_MAX - used) throw std::overflow_error("recovered upload bytes overflow");
-    account.bytes.emplace(number, bytes);
+    account.charges.emplace(number, Debit{bytes});
     if (confirmed) account.confirmed = std::max(account.confirmed, number);
     used += bytes;
+  }
+
+  FlushCheck interrupted(const Database& db, Term term, uint64_t number) override {
+    std::lock_guard lock(mutex);
+    auto it = accounts.find(stream(db, term));
+    if (it == accounts.end() || number <= it->second.confirmed) return nullptr;
+    auto& charges = it->second.charges;
+    auto pos = charges.find(number);
+    if (pos == charges.end() || !pos->second.interrupted) return nullptr;
+    auto& debit = pos->second;
+    if (!debit.check) {
+      debit.check = std::make_shared<const InterruptedFlush>(db, term, number, debit.bytes);
+    }
+    return debit.check;
+  }
+
+  void discardMissing(const FlushCheck& check) override {
+    if (!check) return;
+    std::lock_guard lock(mutex);
+    auto it = accounts.find(stream(check->database, check->term));
+    if (it == accounts.end()) return;
+    auto& account = it->second;
+    auto pos = account.charges.find(check->number);
+    if (pos == account.charges.end() || pos->second.check != check ||
+        check->number <= account.confirmed) return;
+    used -= pos->second.bytes;
+    account.charges.erase(pos);
+    if (account.charges.empty()) accounts.erase(it);
   }
 };
 
@@ -284,10 +330,14 @@ struct OwnerLog::State final : kj::TaskSet::ErrorHandler {
       return log && owner.lock() == log->state->ledger && bytes <= charge->bytes &&
           log->state->active() && !log->state->diskFailed && !log->state->registrationError;
     }
-    void consume(uint64_t number) {
-      upload->commit(number);
-      --owner.lock()->reserved;
+    std::unique_ptr<NodeUploadHold> consume(uint64_t number, uint64_t actual) {
+      upload->commit(number, actual);
+      auto ledger = owner.lock();
+      ledger->bytes -= charge->bytes - actual;
+      charge->bytes = actual;
+      --ledger->reserved;
       owner.reset();
+      return std::move(upload);
     }
   };
 
@@ -296,7 +346,7 @@ struct OwnerLog::State final : kj::TaskSet::ErrorHandler {
     kj::Own<kj::PromiseFulfiller<Confirmation>> reply;
     Ledger::Handle charge;
     uint64_t deadline;
-    bool flushed = false;
+    std::unique_ptr<NodeUploadHold> writing;
   };
 
   struct Attempt {
@@ -337,7 +387,7 @@ struct OwnerLog::State final : kj::TaskSet::ErrorHandler {
   bool facetReady, registering = false;
   std::optional<kj::Exception> registrationError;
   bool retryScheduled = false;
-  bool diskFailed = false;
+  bool diskFailed = false, draining = false;
   std::deque<Entry> tail;
   std::map<std::string, Partner> partners;
   kj::TaskSet tasks{*this};
@@ -373,10 +423,11 @@ struct OwnerLog::State final : kj::TaskSet::ErrorHandler {
     KJ_LOG(ERROR, error);
   }
 
-  bool active() const { return io.openAndLeased(record); }
+  bool leased() const { return io.openAndLeased(record); }
+  bool active() const { return !draining && leased(); }
 
   void notify(const std::string& name, Partner& peer, bool repeat = false) {
-    if (!bucket || (!repeat && bucket <= peer.notified) || !active()) return;
+    if (!bucket || (!repeat && bucket <= peer.notified) || !leased()) return;
     try {
       io.uploaded(name, db, term, bucket);
       peer.notified = bucket;
@@ -393,7 +444,7 @@ struct OwnerLog::State final : kj::TaskSet::ErrorHandler {
   }
 
   void scheduleRetry() {
-    if (retryScheduled || !active()) return;
+    if (retryScheduled || !leased()) return;
     // Expect an ordinary local partner flush and reply within a second.
     // A slower round trip can overlap one retry. Keep that retry alive
     // even across multiple ticks. One timer serves the whole stream.
@@ -404,7 +455,7 @@ struct OwnerLog::State final : kj::TaskSet::ErrorHandler {
     retryScheduled = true;
     tasks.add(io.waitUntil(wake).then([this]() {
       retryScheduled = false;
-      if (!active()) return;
+      if (!leased()) return;
       if (!facetReady) {
         expose();
         return;
@@ -414,7 +465,7 @@ struct OwnerLog::State final : kj::TaskSet::ErrorHandler {
         peer.refused.reset();
         peer.sent = std::max(peer.durable, bucket);
         peer.retire(peer.sent);
-        if (peer.sent < local) send(name, peer, peer.retries);
+        if (!draining && peer.sent < local) send(name, peer, peer.retries);
       }
     }));
   }
@@ -483,9 +534,11 @@ struct OwnerLog::State final : kj::TaskSet::ErrorHandler {
   }
 
   void landed(uint64_t number) {
-    at(number).flushed = true;
+    auto& entry = at(number);
+    entry.writing->flushed();
+    entry.writing.reset();
     if (number != flushed + 1) return;
-    do { ++flushed; } while (flushed < last() && at(flushed + 1).flushed);
+    do { ++flushed; } while (flushed < last() && !at(flushed + 1).writing);
     // The registry gates external visibility. Without partners the
     // local flush itself is sufficient evidence for the client.
     if (partners.empty()) advance(flushed);
@@ -496,12 +549,12 @@ struct OwnerLog::State final : kj::TaskSet::ErrorHandler {
     // This prefix feeds both peer sends and the uploader. Hold all later
     // flushes behind the first until the adapter proves the facet entry.
     if (!facetReady) {
-      if (registering || registrationError || !active()) return;
+      if (registering || registrationError || !leased()) return;
       registering = true;
       auto registration = kj::evalNow([this]() { return io.ensureFacet(db, term); });
       tasks.add(registration.then([this]() {
         registering = false;
-        if (!active()) return;
+        if (!leased()) return;
         facetReady = true;
         expose();
       }, [this](kj::Exception&& error) {
@@ -519,7 +572,7 @@ struct OwnerLog::State final : kj::TaskSet::ErrorHandler {
     }
 
     local = flushed;
-    if (!partners.empty()) {
+    if (!partners.empty() && !draining) {
       // A stream opened mid-history starts with the verified recovered
       // bucket prefix. Give partners evidence before sending its suffix.
       notify();
@@ -540,6 +593,24 @@ Pending OwnerLog::pending() const {
   return state->ledger->pending(state->io.monotonicMs());
 }
 
+void OwnerLog::stopConfirming() {
+  auto& s = *state;
+  if (s.draining) return;
+  s.draining = true;
+  for (auto& [name, peer] : s.partners) peer.retire(UINT64_MAX);
+  for (auto& entry : s.tail) {
+    if (entry.reply) {
+      entry.reply->fulfill(Confirmation::NOT_CONFIRMED);
+      entry.reply = nullptr;
+    }
+  }
+}
+
+bool OwnerLog::drained() const {
+  auto& s = *state;
+  return s.draining && s.tail.empty() && !s.ledger->reserved && s.leased();
+}
+
 Admission OwnerLog::reserve(uint64_t bytes) {
   auto& s = *state;
   if (!s.active() || s.diskFailed || s.registrationError) return Refusal::TERM_INACTIVE;
@@ -558,7 +629,8 @@ Admission OwnerLog::reserve(uint64_t bytes) {
 kj::Promise<Confirmation> OwnerLog::append(Ticket ticket, CommitFrames frames, uint64_t deadlineMs) {
   auto& s = *state;
   auto hold = dynamic_cast<State::Reservation*>(ticket.get());
-  if (!hold || hold->owner.lock() != s.ledger || hold->charge->bytes < s.io.recordBytes(frames)) {
+  auto actual = s.io.recordBytes(frames);
+  if (!hold || hold->owner.lock() != s.ledger || hold->charge->bytes < actual) {
     throw std::invalid_argument("expected this owner's live reservation for the entire commit");
   }
   if (s.db.number != 0 && frames.alarmDueUnixMs) {
@@ -572,9 +644,9 @@ kj::Promise<Confirmation> OwnerLog::append(Ticket ticket, CommitFrames frames, u
   auto reply = kj::newPromiseAndFulfiller<Confirmation>();
   auto& cache = s.cache.checksums;
   if (delta.count > cache.capacity()) cache.reserve(std::max<size_t>(delta.count, cache.capacity() * 2));
-  s.tail.push_back({commit, kj::mv(reply.fulfiller), hold->charge, deadlineMs});
+  s.tail.push_back({commit, kj::mv(reply.fulfiller), hold->charge, deadlineMs, nullptr});
   try {
-    hold->consume(n);
+    s.tail.back().writing = hold->consume(n, actual);
   } catch (...) {
     s.tail.pop_back();
     throw;
@@ -590,9 +662,9 @@ kj::Promise<Confirmation> OwnerLog::append(Ticket ticket, CommitFrames frames, u
   s.tasks.add(flush.then([&s, n]() { s.landed(n); }, [&s, n](kj::Exception&&) {
     // Keep the hole until recovery. No later record can pass it.
     s.diskFailed = true;
-    s.at(n).reply->fulfill(Confirmation::NOT_CONFIRMED);
+    if (auto& reply = s.at(n).reply) reply->fulfill(Confirmation::NOT_CONFIRMED);
   }));
-  if (deadlineMs <= s.io.monotonicMs()) return Confirmation::NOT_CONFIRMED;
+  if (s.draining || deadlineMs <= s.io.monotonicMs()) return Confirmation::NOT_CONFIRMED;
   return reply.promise.exclusiveJoin(s.io.waitUntil(deadlineMs).then([]() {
     return Confirmation::NOT_CONFIRMED;
   }));
@@ -611,13 +683,13 @@ void OwnerLog::uploaded(const FileKey& key) {
   // The caller has the store's answer and made all required alarm hints
   // durable before the file. A gap or an expired lease proves no prefix.
   if (key.database != s.db || f.term != s.term || !dataRange(f) ||
-      f.end <= s.bucket || f.end > s.local || f.start > s.bucket + 1 || !s.active()) return;
+      f.end <= s.bucket || f.end > s.local || f.start > s.bucket + 1 || !s.leased()) return;
   // The store answered in the live epoch. Expiry between individual
   // client replies cannot undo that coverage or confirm another request.
   s.advance(f.end);
   while (s.confirmed < f.end) {
     auto& entry = s.at(++s.confirmed);
-    entry.reply->fulfill(Confirmation::NOT_CONFIRMED);
+    if (entry.reply) entry.reply->fulfill(Confirmation::NOT_CONFIRMED);
     s.ledger->release(entry.charge);
   }
   for (auto& [name, peer] : s.partners) {
@@ -651,6 +723,7 @@ void OwnerLog::resume(std::string name, rpc::Position::Reader pos) {
 
 std::vector<Commit> OwnerLog::unuploaded(uint64_t after, uint32_t limit) const {
   auto& s = *state;
+  if (s.draining && s.diskFailed) throw std::runtime_error("cannot drain a failed local flush");
   if (s.registrationError) kj::throwRecoverableException(s.registrationError->clone());
   std::vector<Commit> result;
   auto cursor = std::max(s.bucket, after);

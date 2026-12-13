@@ -463,6 +463,134 @@ void recoverAlarm(kj::WaitScope& wait) {
   KJ_REQUIRE(bool(disk.budget->reserve(facet, nextTerm, recordSize)));
 }
 
+void exactAllowance(kj::WaitScope& wait) {
+  Disk disk;
+  disk.budget = makeNodeUploadBudget(2 * recordSize);
+  {
+    auto log = makeLog(disk, record(2), root, 0, {2 * recordSize, 3, 5000});
+    auto ticket = std::get<Ticket>(log.reserve(2 * recordSize));
+    auto a = log.append(std::move(ticket), writePage(), 100);
+    KJ_REQUIRE(log.pending().bytes == recordSize && canAdmit(log, recordSize));
+    disk.land(0, wait);
+    ack(log, "p", 1);
+    KJ_REQUIRE(a.wait(wait) == yes && !canAdmit(log, recordSize + 1));
+  }
+  disk.budget->recover(root, first, 1, recordSize, true);
+  KJ_REQUIRE(bool(disk.budget->reserve(facet, first, recordSize)));
+
+  Disk reverse;
+  auto log = makeLog(reverse, record(2));
+  auto ticket = std::get<Ticket>(log.reserve(2 * recordSize));
+  reverse.advance(15);
+  auto second = std::get<Ticket>(log.reserve(recordSize));
+  auto a = log.append(std::move(second), writePage('a'), 100);
+  auto b = log.append(std::move(ticket), writePage('b'), 100);
+  reverse.land(1, wait);
+  reverse.land(0, wait);
+  KJ_REQUIRE(log.pending().bytes == 2 * recordSize && log.pending().oldestAgeMs == 5);
+  ack(log, "p", 1);
+  KJ_REQUIRE(a.wait(wait) == yes && !b.poll(wait) && log.pending().oldestAgeMs == 5);
+  log.uploaded({root, {File::MERGED_LOG, 1, 2, first}});
+  KJ_REQUIRE(b.wait(wait) == yes && log.unuploaded(0, 2).empty());
+}
+
+void drain(kj::WaitScope& wait) {
+  for (bool expire : {false, true}) {
+    Disk disk;
+    disk.holdRegistration = true;
+    disk.budget = makeNodeUploadBudget(2 * recordSize);
+    auto log = makeLog(disk, record(2), facet);
+    auto a = append(log, writePage());
+    auto b = append(log, writePage('b'));
+    disk.land(0, wait);
+    log.stopConfirming();
+    log.stopConfirming();
+    KJ_REQUIRE(a.wait(wait) == no && b.wait(wait) == no && !canAdmit(log, 1));
+    KJ_REQUIRE(!log.drained() && log.unuploaded(0, 1).empty());
+    disk.land(1, wait);
+    disk.registrations.at(0)->fulfill();
+    wait.poll();
+    auto page = log.unuploaded(0, 2);
+    KJ_REQUIRE(page.size() == 2 && same(page[1], disk.local[1]));
+    resume(log, "p", 0, facet);
+    ack(log, "p", 2, facet);
+    KJ_REQUIRE(disk.sent.empty() && !log.drained() && log.pending().count == 2);
+    if (expire) ++disk.membershipEpoch;
+    log.uploaded(file(facet, first, 2));
+    KJ_REQUIRE(log.drained() == !expire);
+    KJ_REQUIRE(bool(disk.budget->reserve(root, nextTerm, 2 * recordSize)) == !expire);
+    KJ_REQUIRE(log.unuploaded(0, 2).empty() == !expire);
+  }
+}
+
+void staleAbsence(kj::WaitScope& wait) {
+  auto node = makeNodeUploadBudget(recordSize);
+  auto failWrite = [&]() {
+    Disk disk;
+    auto log = makeLog(disk, record(2), root, 0, limits, node.get());
+    auto reply = append(log, writePage());
+    disk.flushes.front()->reject(KJ_EXCEPTION(FAILED, "not written"));
+    KJ_REQUIRE(reply.wait(wait) == no);
+  };
+  failWrite();
+  auto old = node->interrupted(root, first, 1);
+  KJ_REQUIRE(bool(old) && old->recordBytes == recordSize);
+  node->discardMissing(old);
+  failWrite();
+  auto current = node->interrupted(root, first, 1);
+  KJ_REQUIRE(bool(current) && current != old);
+  // A duplicate answer from the first check cannot discharge a new
+  // interrupted write even at the exact same database, term and number.
+  node->discardMissing(old);
+  KJ_REQUIRE(!node->reserve(facet, first, 1));
+  node->discardMissing(current);
+  KJ_REQUIRE(bool(node->reserve(facet, first, recordSize)));
+}
+
+void interruptedFlush(kj::WaitScope& wait) {
+  for (bool fail : {false, true}) {
+    for (bool survived : {false, true}) {
+      Disk disk;
+      auto node = makeNodeUploadBudget(recordSize);
+      {
+        auto log = makeLog(disk, record(2), root, 0, limits, node.get());
+        auto reply = append(log, writePage());
+        if (fail) {
+          disk.flushes.at(0)->reject(KJ_EXCEPTION(FAILED, "flush failed"));
+          KJ_REQUIRE(reply.wait(wait) == no);
+        }
+        KJ_REQUIRE(!node->interrupted(root, first, 1) && !node->reserve(facet, first, 1));
+      }
+      KJ_REQUIRE(!disk.flushes.at(0)->isWaiting());
+      auto check = node->interrupted(root, first, 1);
+      KJ_REQUIRE(bool(check) && check->recordBytes == recordSize && check->number == 1);
+      KJ_REQUIRE(!node->interrupted(facet, first, 1) && !node->interrupted(root, nextTerm, 1));
+      KJ_REQUIRE(!node->interrupted(root, first, 2));
+      if (!survived) disk.local.clear();
+      KJ_REQUIRE(!node->reserve(facet, first, 1));
+      if (disk.local.empty()) {
+        node->discardMissing(check);
+        node->discardMissing(check);
+      } else {
+        node->recover(root, first, 1, recordSize, false);
+        node->discardMissing(check);
+        KJ_REQUIRE(!node->interrupted(root, first, 1));
+        KJ_REQUIRE(!node->reserve(facet, first, 1));
+        node->covered(file(root, first, 1));
+      }
+      auto other = node->reserve(facet, nextTerm, recordSize);
+      KJ_REQUIRE(bool(other) && !node->reserve(root, first, 1));
+    }
+  }
+  Disk disk;
+  {
+    auto log = makeLog(disk, record(2));
+    auto reply = append(log, writePage());
+    disk.land(0, wait);
+  }
+  KJ_REQUIRE(!disk.budget->interrupted(root, first, 1));
+}
+
 void concurrentCapacity() {
   auto budget = makeNodeUploadBudget();
   std::array<Disk, 32> disks;
@@ -1353,9 +1481,11 @@ void termChanges(kj::WaitScope& wait) {
       if (event == 'T') {
         term = nextTerm;
         for (int i = 0; i < 2; ++i) {
-          // Close the old prefix in the bucket before opening the new term.
+          // Fence replies first, then upload the old prefix under its lease.
+          logs[i]->stopConfirming();
           if (count[i]) logs[i]->uploaded(file(db[i], first, count[i]));
-          for (auto& reply : replies[i]) KJ_REQUIRE(reply.wait(wait) == yes);
+          for (auto& reply : replies[i]) KJ_REQUIRE(reply.wait(wait) == no);
+          KJ_REQUIRE(logs[i]->drained());
           replies[i].clear();
           old[i].open = false;
           prior[i] = std::move(logs[i]);
@@ -1461,6 +1591,10 @@ int main() {
   lockPageRecovery(wait);
   recoverAlarm(wait);
   concurrentCapacity();
+  exactAllowance(wait);
+  interruptedFlush(wait);
+  staleAbsence(wait);
+  drain(wait);
   lastLeaseCheck(wait);
   slowRetry(wait);
   retryAndFence(wait);

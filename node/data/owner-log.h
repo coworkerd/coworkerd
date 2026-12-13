@@ -49,7 +49,8 @@ struct RecoveredDatabase {
 
 // The owner log implements this account. Inject one per node into every
 // database, including facets. Default limit 4 GiB. Ordinary traffic reaches
-// it when confirmed writes outpace uploads during a store slowdown or outage.
+// this bound when writes outpace uploads during a slowdown or outage.
+// Concurrent reservations also consume headroom, even on a healthy store.
 // Tests share a small budget across streams, roll back and race coverage
 // with confirmation. Charge whole records including framing and metadata.
 class NodeUploadHold {
@@ -57,8 +58,21 @@ public:
   virtual ~NodeUploadHold() = default;
   // Before consumption destruction returns just this reservation. At
   // commit transfer it once to the node under (database, term, number).
-  virtual void commit(uint64_t number) = 0;
+  // Return any excess allowance at transfer. Keep the hold until flush
+  // completion, then mark it flushed before dropping it. Destruction
+  // before a flush answer hands an uncertain write to recovery.
+  virtual void commit(uint64_t number, std::optional<uint64_t> recordBytes = std::nullopt) = 0;
+  virtual void flushed() = 0;
 };
+// A recovery check identifies one specific interrupted flush. A later
+// write at the same position cannot be settled by an older check.
+struct InterruptedFlush {
+  Database database;
+  Term term;
+  uint64_t number, recordBytes;
+};
+using FlushCheck = std::shared_ptr<const InterruptedFlush>;
+
 class NodeUploadBudget {
 public:
   virtual ~NodeUploadBudget() = default;
@@ -72,6 +86,12 @@ public:
   // Reattach each still-outstanding record once before reopening admission.
   // Duplicate recovery of an existing charge must match without rebilling.
   virtual void recover(const Database&, Term, uint64_t number, uint64_t bytes, bool confirmed) = 0;
+  // After teardown, quiesce all old writes before probing the exact
+  // position. Only an interrupted flush that could never have left the
+  // owner yields a check. Reattach a survivor with recover(). On a proven
+  // absence return this same check. Uncertainty remains charged.
+  virtual FlushCheck interrupted(const Database&, Term, uint64_t number) = 0;
+  virtual void discardMissing(const FlushCheck&) = 0;
 };
 std::unique_ptr<NodeUploadBudget> makeNodeUploadBudget(uint64_t limitBytes = 4ull << 30);
 
@@ -91,7 +111,11 @@ public:
   // checks the exact entry on retry. Until registration succeeds, expose
   // no commits through send, retransmission or unuploaded. The owner
   // initiates deletion separately through Uploader::deleteFacet (§§2, 5).
+  // DISCONNECTED denotes an uncertain create to recheck on retry. A
+  // permanent mismatch or read failure rejects waiting requests and
+  // surfaces on unuploaded(), including during a drain.
   virtual kj::Promise<void> ensureFacet(Database, Term) = 0;
+  // Cancellation ends the borrow, including any subordinate transfers.
   // Recompute for each send, including retries. The first record in the
   // term and every record with a known uploaded prefix carry this flag.
   virtual kj::Promise<void> send(std::string partner, const Commit&, bool prefixInBucket) = 0;
@@ -101,6 +125,8 @@ public:
   // Recheck on every asynchronous resumption and immediately before a
   // confirmation, including one from bucket coverage. Judge the owner's
   // own membership epoch on its lease clock (docs/cluster-state.md §3).
+  // Remain true while the same owner drains its open term under a live
+  // lease. stopConfirming() separately fences client replies and sends.
   virtual bool openAndLeased(const TermRecord&) const = 0;
   // Retain the preimage at through until checksum processing is complete.
   virtual std::string oldPage(uint64_t through, uint32_t page) = 0;
@@ -108,8 +134,8 @@ public:
 
 class OwnerLog final: public PendingAdmission {
 public:
-  // Before accepting a write, verify page size, count and aggregate against
-  // recovery. Rebuild a missing or stale cache from oldPage, excluding the
+  // An aggregate cannot verify individual slots. On recovery initialize
+  // every checksum slot from the verified oldPage preimage, excluding the
   // lock page. Remove truncated pages from the old checksum before dropping
   // their entries. Apply each changed page's last image once.
   // Node accounting outlives logs and outstanding tickets. A consumed
@@ -119,6 +145,11 @@ public:
       const ltx::Checksums&, NodeUploadBudget&);
   ~OwnerLog();
   Pending pending() const;
+  // Before changing partners (§6.1), fence replies and admission, then
+  // finish registration and upload the tail while still leased. An empty
+  // upload page alone is insufficient while a local flush is in flight.
+  void stopConfirming();
+  bool drained() const;
   // Reserve both limits or neither. Rollback releases both exactly once.
   Admission reserve(uint64_t recordBytes) override;
   // Allocate the next number once, update checksums, persist, then send.
