@@ -113,6 +113,17 @@ bool outside(const CoverageState& state, const File& file, Term owner) {
   return true;
 }
 
+// A late merge can span a takeover line even when the small log
+// below that line still counts. Its range alone cannot replace the log.
+bool counts(const File& file, const CoverageState& state) {
+  if (state.snapshot && state.snapshot->file.term > file.term && file.end > state.snapshot->file.end)
+    return false;
+  for (const auto& cut : state.cutChain) {
+    if (cut.term > file.term && file.end >= cut.start) return false;
+  }
+  return true;
+}
+
 bool covers(const std::optional<ListedFile>& cover, File::Kind kind, const File& file, Term owner) {
   return cover && cover->file.kind == kind && cover->file.term <= owner &&
       cover->file.start <= file.start && cover->file.end >= file.end;
@@ -151,15 +162,29 @@ std::optional<ReadFailure> verify(const ReadPlan& plan,
 std::vector<Covered> coveredFiles(std::span<const ListedFile> page, Term owner, CoverageState& state) {
   // The caller seeds the selected snapshot and advances selected merges
   // alongside log/0/. Refresh evidence only for the very same name.
+  // A listing can also supply merges in start order on this page.
   for (const auto& item : page) {
     for (auto slot : {&state.snapshot, &state.merged, &state.ownCut}) {
       if (*slot && (*slot)->file == item.file) *slot = item;
     }
   }
+  if (state.merged && (state.merged->file.term > owner || !counts(state.merged->file, state)))
+    state.merged.reset();
+  auto next = page.begin();
+  auto advance = [&](uint64_t start) {
+    for (; next != page.end(); ++next) {
+      const auto& file = next->file;
+      if (file.kind != File::MERGED_LOG) continue;
+      if (file.start > start) break;
+      if (file.term <= owner && (!state.merged || file.end > state.merged->file.end) && counts(file, state))
+        state.merged = *next;
+    }
+  };
   std::vector<Covered> result;
   for (const auto& item : page) {
     const auto& file = item.file;
     if (file.term > owner) continue;
+    if (file.kind == File::SMALL_LOG) advance(file.start);
     if (file.kind == File::CUT && outside(state, file, owner)) {
       result.push_back({file, *state.ownCut, true});
     } else if (covers(state.snapshot, File::SNAPSHOT, file, owner) &&
@@ -169,6 +194,7 @@ std::vector<Covered> coveredFiles(std::span<const ListedFile> page, Term owner, 
       result.push_back({file, *state.merged});
     }
   }
+  advance(UINT64_MAX);
   return result;
 }
 

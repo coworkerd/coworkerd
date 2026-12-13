@@ -124,7 +124,7 @@ void checksums() {
   // The exact join takes priority over the longer log.
   auto plan = read({tail, middle, base, small(3, 3, t2)});
   const auto join = small(3, 3, t2);
-  std::vector<Verification> evidence{{true, 17, 20, 20}, {true, 20, 30, 30},
+  std::vector<Verification> evidence{{true, 0, 20, 20}, {true, 20, 30, 30},
       {true, 10, 40, 40}, {true, 40, 50, 50}};
   std::vector<File> applied;
   auto run = [&] {
@@ -152,8 +152,8 @@ void checksums() {
   fails(3, ReadFailure::PRE_CHECKSUM, 4, tail);
   evidence[0].actualAfterApply = 19;
   fails(0, ReadFailure::POST_CHECKSUM, 0, base);
-  check(!verify(read({small(1, 1)}), [](auto&) { return Verification{true, 17, 1, 1}; }),
-      "invented initial checksum");
+  check(!verify(read({small(1, 1)}), [](auto&) { return Verification{true, 0, 1, 1}; }),
+      "first log has no preceding file");
 }
 
 void coverage() {
@@ -178,6 +178,24 @@ void coverage() {
   }
   check(coveredFiles(page, t1, state).empty(), "used a higher-term replacement");
 
+  // The merge cursor can be fed beside the small logs or carried across pages.
+  CoverageState cursor{};
+  const ListedFile mix[]{{small(1, 1), 1, 2}, {small(3, 4), 2, 3},
+      {merge(1, 2), 7, 9}, {merge(3, 5), 10, 13}};
+  pairs = coveredFiles(mix, t1, cursor);
+  check(pairs.size() == 2 && pairs[0].replacement.file == merge(1, 2) &&
+      pairs[1].replacement.file == merge(3, 5), "wrong merge cursor");
+  const ListedFile nextPage[]{{small(5, 5), 18, 19}};
+  pairs = coveredFiles(nextPage, t1, cursor);
+  check(pairs.size() == 1 && pairs[0].replacement.lastModifiedUnixMs == 10 &&
+      pairs[0].replacement.pageDateUnixMs == 13, "merge clock lost across pages");
+  const ListedFile lateMerge[]{{small(1, 1), 1, 2}, {merge(1, 3), 5, 6}};
+  cursor = {{}, {}, {cut(2, t2, t1), first}, {}};
+  check(coveredFiles(lateMerge, t2, cursor).empty(), "excluded merge crossed a cut");
+  cursor = {ListedFile{image(1, t2), 7, 8}, ListedFile{merge(1, 3), 5, 6}, {}, {}};
+  const ListedFile beyond[]{{small(2, 2, t2), 8, 9}};
+  check(coveredFiles(beyond, t2, cursor).empty(), "excluded merge crossed a snapshot");
+
   for (bool late : {true, false}) {
     const auto before = cut(late ? 1 : 3, t1), skipped = cut(late ? 1 : 2, t2);
     const auto head = cut(late ? 2 : 4, t3, t1);
@@ -201,6 +219,226 @@ void coverage() {
   }
 }
 
+// Each commit writes one distinct page. The fake store keeps the writer's
+// complete image at the file's end. Applying a log copies only its changed
+// pages, so a stale branch or skipped position changes the replayed bytes.
+using Bucket = std::map<std::string, std::string>;
+
+uint64_t checksum(std::string_view pages) {
+  uint64_t value = 0;
+  for (char page : pages) value = value * 256 + page;
+  return value;
+}
+
+struct Model {
+  std::set<std::vector<std::string>> listings;
+  std::set<Bucket> visited;
+
+  void replay(const Bucket& bucket, const std::string& expected) {
+    auto planner = newPlanner();
+    std::vector<std::string> names;
+    for (auto& [name, body] : bucket) {
+      names.push_back(name);
+      const std::string_view page[]{name, "future"};
+      planner->add(page);
+    }
+    listings.insert(std::move(names));
+    auto result = planner->finish();
+    check(std::holds_alternative<ReadPlan>(result), "legal publication history failed");
+    auto& plan = std::get<ReadPlan>(result);
+    std::string pages;
+    auto error = verify(plan, [&](const File& file) {
+      const auto& image = bucket.at(fileName(file));
+      auto before = image.substr(0, file.start - 1);
+      pages.replace(before.size(), std::string::npos, image, before.size());
+      return Verification{true, checksum(before), checksum(image), checksum(pages)};
+    });
+    check(!error && pages == expected && plan.through == expected.size(), "writer and replay disagree");
+  }
+
+  // Freeze a takeover at every reachable compaction state. One owner
+  // request, one partner holding AB and one already authorized deletion
+  // may arrive in any order relative to the successor's first write.
+  void takeover(Bucket bucket, const std::string& prefix, const File& pending, std::optional<File> remove) {
+    auto previous = !prefix.empty() && bucket.contains(fileName(cut(1, t1))) ? std::optional(t1) : std::nullopt;
+    auto start = prefix.size() + 1;
+    bucket[fileName(cut(start, t2, previous))] = {};
+    replay(bucket, prefix);
+    std::array order{0, 1, 2, 3};
+    do {
+      auto directory = bucket;
+      auto visible = prefix;
+      for (int action : order) {
+        switch (action) {
+          case 0: directory.emplace(fileName(pending), std::string("AB", pending.end)); break;
+          case 1: directory.emplace(fileName(small(1, 2)), "AB"); break;
+          case 2: if (remove) directory.erase(fileName(*remove)); break;
+          case 3:
+            visible += 'C';
+            directory.emplace(fileName(small(start, start, t2)), visible);
+            break;
+        }
+        replay(directory, visible);
+      }
+    } while (std::next_permutation(order.begin(), order.end()));
+  }
+
+  // Two local commits. Explore every enabled create and delete, including
+  // recreation by a partner. Revisiting a directory enables the same moves.
+  void compact(const Bucket& bucket, const std::string& visible) {
+    if (!visited.insert(bucket).second) return;
+    replay(bucket, visible);
+    auto has = [&](File file) { return bucket.contains(fileName(file)); };
+    auto first = small(1, 1), second = small(2, 2), both = small(1, 2);
+    auto combined = merge(1, 2), early = image(1), full = image(2), marker = cut(1, t1);
+    std::vector<File> writes{first, both, full};
+    if (!has(full)) writes.push_back(early);
+    if (!visible.empty()) writes.push_back(second);
+    if (has(first) && has(second)) writes.push_back(combined);
+
+    std::vector<File> deletes;
+    for (auto file : {first, second, both, combined, early, marker}) {
+      if (!has(file)) continue;
+      if (has(full) || (has(early) && (file == first || file == marker)) ||
+          (has(combined) && file.kind == File::SMALL_LOG)) deletes.push_back(file);
+    }
+    // Compare the whole deletion set with the writer's table before
+    // choosing any one deletion. The two file kinds sort separately.
+    CoverageState state{};
+    if (has(full)) state.snapshot = ListedFile{full, 1, 2};
+    else if (has(early)) state.snapshot = ListedFile{early, 1, 2};
+    std::vector<ListedFile> page;
+    for (const auto& entry : bucket) page.push_back({*parseFileName(entry.first), 1, 2});
+    auto covered = coveredFiles(page, t1, state);
+    check(covered.size() == deletes.size(), "wrong number of deletable files");
+    for (auto file : deletes) {
+      check(std::ranges::count(covered, file, &Covered::obsolete) == 1, "wrong deletion set");
+    }
+
+    // Break a reachable listing deliberately. Losing the only prefix
+    // leaves the second log stranded. A second cut always fails the read.
+    if (has(first) && has(second) && !has(both) && !has(combined) && !has(early) && !has(full)) {
+      std::vector<File> damaged;
+      for (const auto& entry : page) {
+        if (entry.file != first) damaged.push_back(entry.file);
+      }
+      auto failure = std::get<ReadFailure>(scan(damaged));
+      check(failure.reason == ReadFailure::GAP && failure.through == 0 && failure.file == second,
+          "lost prefix did not stop replay");
+    }
+    if (has(marker)) {
+      std::vector<File> files{cut(2, t1)};
+      for (const auto& entry : page) files.push_back(entry.file);
+      check(std::get<ReadFailure>(scan(files)).reason == ReadFailure::DUPLICATE_CUT,
+          "ambiguous writer history");
+    }
+
+    for (auto file : writes) {
+      if (has(file)) continue;
+      auto next = bucket;
+      auto pages = std::string("AB", file.end);
+      next.emplace(fileName(file), pages);
+      compact(next, pages.size() > visible.size() ? pages : visible);
+    }
+    for (auto file : deletes) {
+      auto next = bucket;
+      next.erase(fileName(file));
+      compact(next, visible);
+    }
+    for (auto write : writes) {
+      if (deletes.empty()) takeover(bucket, visible, write, {});
+      for (auto remove : deletes) takeover(bucket, visible, write, remove);
+    }
+
+    // Also open two successors over each compaction state. The partner
+    // may still deliver AB before, between or after either owner's cuts.
+    State s;
+    s.bucket = bucket;
+    s.visible = visible;
+    if (has(marker)) s.owners[0].sent = marker;
+    s.owners[0].mayUpload = true;
+    handoffs(s);
+  }
+
+  struct Owner {
+    std::string prefix;
+    std::optional<File> sent;
+    bool mayUpload = false, repeated = false;
+  };
+  struct State {
+    Bucket bucket;
+    std::array<Owner, 3> owners;
+    std::string visible;
+    unsigned current = 0, serving = 0;
+  };
+
+  // Each successor has one commit. A new process lists before it sends
+  // its fixed cut. It may be replaced before the create arrives. A change
+  // of partners by the same process first uploads all its records.
+  void handoffs(const State& s) {
+    replay(s.bucket, s.visible);
+    for (unsigned i = 0; i <= s.current; ++i) {
+      auto& writer = s.owners[i];
+      if (writer.sent && !s.bucket.contains(fileName(*writer.sent))) {
+        auto next = s;
+        next.bucket.emplace(fileName(*writer.sent), "");
+        if (i == s.current) next.owners[i].mayUpload = true;
+        if (i > s.serving) {
+          next.serving = i;
+          next.visible = writer.prefix;
+        }
+        handoffs(next);
+      } else if (writer.sent && i && !writer.repeated) {
+        // Lost answer: repeat the exact create, even after other arrivals.
+        auto next = s;
+        next.owners[i].repeated = true;
+        next.bucket.emplace(fileName(*writer.sent), "");
+        handoffs(next);
+      }
+      if (!writer.mayUpload) continue;
+      auto pos = writer.prefix.size() + 1;
+      auto pages = i == 0 ? std::string("AB") : writer.prefix + char('B' + i);
+      auto name = fileName(small(pos, pages.size(), {1, i + 1}));
+      if (!s.bucket.contains(name)) {
+        auto next = s;
+        next.bucket.emplace(name, pages);
+        if (i == s.serving) next.visible = pages;
+        handoffs(next);
+      }
+    }
+    if (s.current == 2) return;
+    auto next = s;
+    auto i = ++next.current;
+    auto& owner = next.owners[i];
+    owner.prefix = s.visible;
+    auto last = s.current == 0 ? 2 : s.owners[s.current].prefix.size() + 1;
+    if (s.serving == s.current && s.visible.size() == last) {
+      next.serving = i;
+      owner.mayUpload = true;
+      handoffs(next);
+      owner.mayUpload = false;
+      next.serving = s.serving;
+    }
+    std::optional<Term> previous;
+    for (unsigned j = 0; j < i; ++j) {
+      auto& prior = s.owners[j].sent;
+      if (prior && prior->start <= s.visible.size() && s.bucket.contains(fileName(*prior)))
+        previous = prior->term;
+    }
+    owner.sent = cut(s.visible.size() + 1, {1, i + 1}, previous);
+    handoffs(next);
+  }
+};
+
+void writers() {
+  auto start = std::chrono::steady_clock::now();
+  Model model;
+  model.compact({{fileName(cut(1, t1)), ""}}, "");
+  auto elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - start);
+  check(model.listings.size() == 2208, "writer enumeration changed");
+  std::cout << model.listings.size() << " distinct listings in " << elapsed.count() << " s\n";
+}
+
 }  // namespace
 
 int main() try {
@@ -208,6 +446,7 @@ int main() try {
   lines();
   checksums();
   coverage();
+  writers();
 } catch (const std::exception& error) {
   std::cerr << error.what() << '\n';
   return 1;
