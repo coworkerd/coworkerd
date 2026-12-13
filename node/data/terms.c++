@@ -276,7 +276,7 @@ std::optional<Member> successor(std::span<const std::string> order, std::string_
 
 namespace {
 PartnerPlan plan(const TermRecord& term, std::span<const Member> members, std::span<const Connection> links,
-    bool writesPending, uint64_t lossMs, PartnerPolicy policy) {
+    bool writesPending, uint64_t lossMs, PartnerPolicy policy, bool draining = false) {
   Ids current(term.partners.begin(), term.partners.end());
   Ids unavailable;
   size_t expired = 0, retained = 0;
@@ -300,8 +300,9 @@ PartnerPlan plan(const TermRecord& term, std::span<const Member> members, std::s
 
   // A new list must retain dispensable silent partners. Reserve their
   // slots even when a returning node ranks ahead of them.
-  if (!replace && retained >= count) return keep;
-  size_t spare = replace ? count : count - retained;
+  if (!replace && !draining && retained >= count) return keep;
+  size_t spare = replace ? count : count - std::min<size_t>(count, retained);
+  bool returning = false;
   std::vector<std::string> selected;
   for (auto& id : choosePartners(members, term.owner.nodeId, {}, UINT32_MAX)) {
     if (unavailable.contains(id)) {
@@ -312,18 +313,20 @@ PartnerPlan plan(const TermRecord& term, std::span<const Member> members, std::s
     if (!current.contains(id)) {
       auto link = std::ranges::find(links, id, &Connection::nodeId);
       if (link == links.end() || !up(*link)) continue;
-      // A first arrival can immediately fill a replacement slot. A
-      // join alone does not rebalance a healthy shard (§13).
-      if (link->newToShard ? !replace : link->unchangedMs < lossMs) continue;
+      // First arrivals are eligible when another event causes a new
+      // term. A join alone does not rebalance a healthy shard (§13).
+      if (!link->newToShard) {
+        if (link->unchangedMs < lossMs) continue;
+        returning = true;
+      }
     }
     selected.push_back(id);
     --spare;
   }
-  if (!replace) {
-    if (std::ranges::all_of(selected, [&](auto& id) { return current.contains(id); })) return keep;
-  }
+  if (!replace && !returning && !draining) return keep;
   auto q = quorum(selected.size() + 1, policy.partners, policy.confirmations);
-  return {replace ? PartnerChange::REPLACE : PartnerChange::READMIT, std::move(selected), q.confirmations};
+  auto action = replace ? PartnerChange::REPLACE : returning ? PartnerChange::READMIT : PartnerChange::RESUME;
+  return {action, std::move(selected), q.confirmations};
 }
 
 bool eligible(const TermRecord& next, std::span<const Member> members) {
@@ -336,8 +339,8 @@ bool eligible(const TermRecord& next, std::span<const Member> members) {
 }
 }  // namespace
 
-PartnerPlan planPartners(const TermRecord& term, const PartnerView& view) {
-  return plan(term, view.members, view.links, view.writesPending, view.membershipLossMs, view.policy);
+PartnerPlan planPartners(const TermRecord& term, const PartnerView& view, bool draining) {
+  return plan(term, view.members, view.links, view.writesPending, view.membershipLossMs, view.policy, draining);
 }
 
 PartnerChange partnerChange(const TermRecord& term, std::span<const Member> members,
@@ -377,7 +380,7 @@ kj::Promise<void> PagedTermPartners::finish(TermRecord old, TermRecord successor
   for (auto& id : old.partners) {
     requests.add(finishOne(id, old.shard, {WRITE_GENERATION, old.number},
         {WRITE_GENERATION, successor.number}, markDue).then([&answer, id](bool complete) {
-      if (complete) answer(id);
+      answer(id, complete);
     }));
   }
   co_await kj::joinPromisesFailFast(requests.releaseAsArray());
@@ -431,8 +434,9 @@ kj::Promise<void> recover(TermStore& store, TermPartners& partners, const TermRe
     if (uploadedSoleTerm == old.number && follows(next, old) &&
         old.owner.nodeId == next.owner.nodeId && old.owner.nodeEpoch < next.owner.nodeEpoch) co_return;
     result.required = 1;
-    if (co_await store.declaredLost(old.owner.nodeId)) ++result.received;
-    else result.waitingFor.push_back(old.owner.nodeId);
+    if (!(co_await store.declaredLost(old.owner.nodeId))) result.waitingFor.push_back(old.owner.nodeId);
+    else if (next.owner.nodeId == old.owner.nodeId) result.status = Takeover::SUPERSEDED;
+    else ++result.received;
     co_return;
   }
 
@@ -441,19 +445,36 @@ kj::Promise<void> recover(TermStore& store, TermPartners& partners, const TermRe
   // evidence together so neither a stalled peer nor a stalled retirement
   // read can block a sufficient set from the other sources.
   Ids pending(old.partners.begin(), old.partners.end());
-  auto enough = kj::newPromiseAndFulfiller<void>();
-  auto answer = [&](const std::string& id) {
-    if (!pending.erase(id)) return;
-    if (++result.received == result.required) enough.fulfiller->fulfill();
+  Ids peers = pending, lookups = pending;
+  auto done = kj::newPromiseAndFulfiller<void>();
+  auto report = [&](const std::string& id, bool complete, bool retirement) {
+    if (retirement && complete && id == next.owner.nodeId) {
+      result.status = Takeover::SUPERSEDED;
+    } else if (complete && pending.erase(id)) {
+      ++result.received;
+      // Both sources are now redundant, even below the threshold.
+      peers.erase(id);
+      lookups.erase(id);
+    } else {
+      (retirement ? lookups : peers).erase(id);
+    }
+    if (result.status == Takeover::SUPERSEDED || result.received >= result.required ||
+        (peers.empty() && lookups.empty())) {
+      if (done.fulfiller->isWaiting()) done.fulfiller->fulfill();
+    }
   };
   kj::Vector<kj::Promise<void>> requests;
   for (auto& id : old.partners) {
-    requests.add(store.declaredLost(id).then([&answer, id](bool retired) {
-      if (retired) answer(id);
+    requests.add(store.declaredLost(id).then([&report, id](bool retired) {
+      report(id, retired, true);
     }));
   }
-  requests.add(partners.finish(old, next, std::move(markDue), answer));
-  co_await kj::joinPromisesFailFast(requests.releaseAsArray()).exclusiveJoin(kj::mv(enough.promise));
+  auto answer = [&](const std::string& id, bool complete) { report(id, complete, false); };
+  requests.add(partners.finish(old, next, std::move(markDue), answer).then([&] {
+    for (auto& id : old.partners) answer(id, false);
+  }));
+  co_await kj::joinPromisesFailFast(requests.releaseAsArray()).exclusiveJoin(kj::mv(done.promise));
+  if (result.status == Takeover::SUPERSEDED) co_return;
   for (auto& id : old.partners) if (pending.contains(id)) result.waitingFor.push_back(id);
 }
 
@@ -520,6 +541,7 @@ kj::Promise<Takeover> takeOver(TermStore& store, TermPartners& partners, TermRec
   }
   if (auto old = co_await lastOpened(store, next)) {
     co_await recover(store, partners, next, *old, std::move(markDue), uploadedSoleTerm, result);
+    if (result.status == Takeover::SUPERSEDED) co_return result;
   }
   if (next.previousTerm && !(co_await store.active(next.shard))) {
     result.status = Takeover::NAMESPACE_GONE;
@@ -546,7 +568,8 @@ kj::Promise<Takeover> changePartners(TermStore& store, OwnerDrain& owner, TermRe
   if (retry) {
     if (co_await released(store, next)) co_return result;
   } else {
-    auto expected = planPartners(old, view);
+    bool resume = owner.draining(old);
+    auto expected = planPartners(old, view, resume);
     if (expected.change == PartnerChange::KEEP) {
       // A deliberate change of the confirmation policy alone also needs
       // a new term. Never copy a stale list across a membership change.
@@ -556,8 +579,8 @@ kj::Promise<Takeover> changePartners(TermStore& store, OwnerDrain& owner, TermRe
       expected.confirmations = q.confirmations;
     }
     if (expected.partners != next.partners || expected.confirmations != next.confirmations) co_return result;
-    owner.stopConfirming(old);
-    KJ_REQUIRE(store.fenced(old), "stopping confirmation must fence old acquisitions");
+    if (!resume) owner.stopConfirming(old);
+    KJ_REQUIRE(owner.draining(old) && store.fenced(old), "stopping confirmation must fence old acquisitions");
     co_await owner.uploadAll(old);
     if ((co_await store.latest(old.shard)) != old || (co_await released(store, old))) co_return result;
   }

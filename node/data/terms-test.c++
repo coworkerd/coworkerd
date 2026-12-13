@@ -173,7 +173,7 @@ struct Client: TermStore, OwnerDrain {
   std::string fail;
   std::set<std::string> stalledLookups;
   bool fenced(const TermRecord& term) const override {
-    return bucket.fenced || bucket.stoppedTerms.contains(term.number) ||
+    return bucket.fenced || bucket.retired.contains(term.owner.nodeId) || bucket.stoppedTerms.contains(term.number) ||
         (bucket.owner && *bucket.owner != term.owner) || (bucket.instance && *bucket.instance != term.instance);
   }
   explicit Client(Bucket& bucket): bucket(bucket) {}
@@ -207,6 +207,7 @@ struct Client: TermStore, OwnerDrain {
   kj::Promise<bool> membershipCurrent(Shard shard, std::span<const Member> expected) override {
     check(shard == SHARD, "refreshed another shard");
     co_await step("membership");
+    if (std::ranges::any_of(expected, [&](auto& m) { return bucket.retired.contains(m.nodeId); })) co_return false;
     co_return !bucket.currentMembers || std::ranges::equal(expected, *bucket.currentMembers);
   }
   kj::Promise<bool> createTerm(TermRecord next) override {
@@ -249,13 +250,16 @@ struct Client: TermStore, OwnerDrain {
     if (stalledLookups.contains(id)) co_await kj::Promise<void>(kj::NEVER_DONE);
     co_return bucket.retired.contains(id);
   }
+  bool draining(const TermRecord& old) const override {
+    return bucket.stoppedTerms.contains(old.number) && bucket.terms.at(old.number) == old;
+  }
   void stopConfirming(const TermRecord& old) override {
     bucket.stoppedTerms.insert(old.number);
     trace.push_back("stop");
     stopped = true;
   }
-  kj::Promise<void> uploadAll(TermRecord) override {
-    check(stopped, "upload before stopping confirmations");
+  kj::Promise<void> uploadAll(TermRecord old) override {
+    check(draining(old), "upload before stopping confirmations");
     co_await step("upload");
     KJ_REQUIRE(!failUpload, "upload failed");
     drained = true;
@@ -269,7 +273,7 @@ struct Replies: TermPartners {
   kj::Promise<void> finish(TermRecord old, TermRecord, DatabaseSink, Answer answer) override {
     asked.push_back(old.number);
     if (stalled) co_await kj::Promise<void>(kj::NEVER_DONE);
-    for (auto& id : ids) answer(id);
+    for (auto& id : ids) answer(id, true);
   }
 };
 
@@ -544,6 +548,11 @@ void plans() {
   auto vacancy = planPartners(old, {{A, B, D, E}, {{"b", true, false, 100}, {"d", true, false, 200}}, false, 100});
   check(vacancy.change == PartnerChange::READMIT && vacancy.partners == Strings{"b", "d"},
       "absent partner blocked a stable return");
+
+  auto mixed = planPartners(proposal(A, {"d"}), {{A, B, C, D},
+      {{"b", true, false, 100}, {"c", true, false, 1, true}, {"d", true, false, 100}}, false, 100});
+  check(mixed.change == PartnerChange::READMIT && mixed.partners == Strings{"b", "c", "d"} &&
+      mixed.confirmations == 2, "first arrival missing when stable return triggered change");
 
   auto lost = proposal(A, {"b", "c", "d"});
   PartnerView fresh{members, {{"b", false, false, 101}, {"c", false, false, 101},
@@ -935,11 +944,12 @@ void delayed(kj::WaitScope& wait) {
 
 struct Slow: PagedTermPartners {
   Slow(): PagedTermPartners(placed) {}
-  Strings stalled;
+  Strings stalled, missing;
   unsigned cycling = 0;
   kj::Promise<std::optional<PartnerPage>> finishPage(
       std::string id, Shard shard, Term previous, Term, std::string cursor) override {
     if (std::ranges::find(stalled, id) != stalled.end()) co_await kj::Promise<void>(kj::NEVER_DONE);
+    if (std::ranges::find(missing, id) != missing.end()) co_return std::nullopt;
     std::string next;
     if (id == "d") {
       check(++cycling < 8, "cyclic cursor made unbounded progress");
@@ -951,7 +961,7 @@ struct Slow: PagedTermPartners {
 
 void retirementRace(kj::WaitScope& wait) {
   auto old = proposal(A, {"b", "c", "d"});
-  auto next = proposal(B, {}, &old);
+  auto next = proposal(E, {}, &old);
   for (unsigned retired = 0; retired <= 2; ++retired) {
     Bucket bucket;
     bucket.seed(old);
@@ -967,7 +977,7 @@ void retirementRace(kj::WaitScope& wait) {
     }
     client.stalledLookups.insert("d");
     partners.stalled = retired == 2;
-    auto task = takeOver(client, partners, next, {B}, {});
+    auto task = takeOver(client, partners, next, {E}, {});
     check(task.poll(wait) && task.wait(wait).status == Takeover::OPEN, "blocked on a retirement lookup");
   }
   Bucket bucket;
@@ -976,9 +986,77 @@ void retirementRace(kj::WaitScope& wait) {
   Client client(bucket);
   Replies partners;
   partners.ids = {"b"};
-  auto result = takeOver(client, partners, next, {B}, {}).wait(wait);
+  auto result = takeOver(client, partners, next, {E}, {}).wait(wait);
   check(result.status == Takeover::WAITING && result.received == 1 && result.waitingFor == Strings{"c", "d"},
       "retirement and answer counted twice");
+}
+
+void partialEvidence(kj::WaitScope& wait) {
+  auto old = proposal(A, {"b", "c", "d"});
+  auto next = proposal(E, {}, &old);
+  for (bool peerStalls : {false, true}) {
+    Bucket bucket;
+    bucket.seed(old);
+    Client client(bucket);
+    Slow partners;
+    partners.missing = {"c", "d"};
+    // C and D return no pages. Only the redundant proof for B hangs.
+    if (peerStalls) {
+      bucket.retired.insert("b");
+      partners.stalled = {"b"};
+    } else {
+      client.stalledLookups.insert("b");
+    }
+    auto sink = [](Shard, Term, std::vector<Database>) -> kj::Promise<void> { return kj::READY_NOW; };
+    auto task = takeOver(client, partners, next, {E}, sink);
+    check(task.poll(wait), "redundant proof blocked WAITING");
+    auto outcome = task.wait(wait);
+    check(outcome.status == Takeover::WAITING && outcome.received == 1 &&
+        outcome.waitingFor == Strings{"c", "d"} && !bucket.starts.contains(2), "wrong missing peers");
+  }
+}
+
+void retiredSuccessor(kj::WaitScope& wait) {
+  auto old = proposal(A, {"b", "c", "d"});
+  auto next = proposal(B, {}, &old);
+  Replies replies;
+  replies.ids = {"c"};
+  Bucket bucket;
+  bucket.seed(old);
+  bucket.retired.insert("b");
+  Client client(bucket);
+  check(takeOver(client, replies, next, {B}, {}).wait(wait).status == Takeover::INELIGIBLE &&
+      !bucket.terms.contains(2), "retired successor created a term");
+  check(takeOver(client, replies, proposal(E, {"b"}, &old), {E, B}, {}).wait(wait).status ==
+      Takeover::INELIGIBLE && !bucket.terms.contains(2), "retired partner in a fresh list");
+
+  Bucket concurrent;
+  concurrent.seed(old);
+  auto gate = kj::newPromiseAndFulfiller<void>();
+  Pause late(concurrent, gate, "retired?b");
+  auto task = takeOver(late, replies, next, {B}, {});
+  check(!task.poll(wait) && late.paused, "local retirement read did not stall");
+  concurrent.retired.insert("b");
+  gate.fulfiller->fulfill();
+  auto result = task.wait(wait);
+  check(result.status == Takeover::SUPERSEDED && result.received == 1 &&
+      !concurrent.starts.contains(2) && late.fenced(next), "counted our own retirement");
+  check(takeOver(late, replies, next, {B}, {}).wait(wait).status == Takeover::INELIGIBLE,
+      "retired node retried its recorded term");
+
+  auto sole = proposal(A);
+  Bucket single;
+  single.seed(sole);
+  auto blocked = kj::newPromiseAndFulfiller<void>();
+  Pause returned(single, blocked, "retired?a");
+  Member back{"a", 2};
+  auto reopen = takeOver(returned, replies, proposal(back, {}, &sole), {back}, {});
+  check(!reopen.poll(wait) && returned.paused, "missing holder retirement read");
+  single.retired.insert("a");
+  blocked.fulfiller->fulfill();
+  auto denied = reopen.wait(wait);
+  check(denied.status == Takeover::SUPERSEDED && !denied.received && !single.starts.contains(2),
+      "sole holder counted its own retirement");
 }
 
 void sufficient(kj::WaitScope& wait) {
@@ -1049,6 +1127,40 @@ void subsets(kj::WaitScope& wait) {
       if (result.status == Takeover::OPEN) intersection(old, replies.ids);
     }
   }
+}
+
+void interruptedDrain(kj::WaitScope& wait) {
+  auto old = proposal(A, {"b"});
+  auto next = proposal(A, {}, &old);
+  next.nonce[0] = 'e';
+  Bucket bucket;
+  bucket.seed(old);
+  auto gate = kj::newPromiseAndFulfiller<void>();
+  Pause first(bucket, gate, "upload");
+  PartnerView lost{{A}, {}, true, 100};
+  auto task = changePartners(first, first, old, next, lost);
+  check(!task.poll(wait) && first.paused && first.draining(old), "drain not shared");
+  Member back{"b", B.nodeEpoch + 1};
+  bucket.currentMembers = std::vector{A, back};
+  gate.fulfiller->fulfill();
+  check(task.wait(wait).status == Takeover::INELIGIBLE && first.fenced(old) &&
+      !bucket.terms.contains(2), "obsolete partner change survived upload");
+
+  Client resumed(bucket);
+  PartnerView current{*bucket.currentMembers, {{"b", true, false, 100}}, false, 100};
+  check(planPartners(old, current).change == PartnerChange::KEEP, "original cause still present");
+  auto plan = planPartners(old, current, resumed.draining(old));
+  check(plan.change == PartnerChange::RESUME && plan.partners == Strings{"b"} && plan.confirmations == 1,
+      "no way to finish interrupted drain");
+  auto fresh = proposal(A, plan.partners, &old);
+  fresh.nonce[0] = 'f';
+  resumed.failUpload = true;
+  auto error = kj::runCatchingExceptions([&] { changePartners(resumed, resumed, old, fresh, current).wait(wait); });
+  check(error != kj::none && !bucket.terms.contains(2) && resumed.fenced(old), "resume skipped upload");
+  resumed.failUpload = false;
+  check(changePartners(resumed, resumed, old, fresh, current).wait(wait).status == Takeover::OPEN &&
+      bucket.terms.at(2) == fresh && resumed.fenced(old) && !resumed.fenced(fresh) && resumed.drained &&
+      !resumed.stopped && bucket.releases.empty(), "did not complete interrupted drain");
 }
 
 void drainIdentity(kj::WaitScope& wait) {
@@ -1161,7 +1273,7 @@ struct Scheduled: Client, TermPartners {
     answered = old.number;
     votes = {old.partners.front(), old.partners.back()};
     co_await sink(SHARD, {1, next.number}, {});
-    for (auto& id : votes) answer(id);
+    for (auto& id : votes) answer(id, true);
   }
 
   void verifyOpen(uint64_t n) override {
@@ -1209,11 +1321,16 @@ struct Race {
           co_await c.step("sink");
           c.hinted = target.number;
         };
-        // One fixed order, independent of each proposal. As successive
-        // owners are lost their ids disappear from the front of the list.
+        // A disappears before lane 0 (or releases while listed), B
+        // before lane 1, C before lane 2. No proposal chooses its view.
         const std::vector<Member> order{A, B, C, D, E, {"f", 6}, {"g", 7}};
-        auto first = std::ranges::find(order, next.owner);
-        auto snapshot = scenario.changing ? members : std::vector<Member>(first, order.end());
+        auto absent = scenario.released && i == 0 ? 0 : i + 1;
+        auto snapshot = scenario.changing ? members : std::vector<Member>(order.begin() + absent, order.end());
+        if (!scenario.changing) {
+          Strings ids{"a", "b", "c", "d", "e", "f", "g"};
+          check(successor(ids, next.previousOwner->nodeId, snapshot) == next.owner,
+              "candidate skipped a live successor");
+        }
         lanes[i].task.emplace(takeOver(c, c, next, std::move(snapshot), sink));
       }
       poll(i);
@@ -1355,8 +1472,11 @@ int main() {
     retryAfterChange(wait);
     delayed(wait);
     retirementRace(wait);
+    partialEvidence(wait);
+    retiredSuccessor(wait);
     sufficient(wait);
     subsets(wait);
+    interruptedDrain(wait);
     drainIdentity(wait);
     schedules(wait);
   } catch (const std::exception& error) {

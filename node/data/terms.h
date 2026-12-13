@@ -85,7 +85,7 @@ std::optional<Member> successor(std::span<const std::string> shardOrder,
 // after silence exceeds the membership loss bound. An announced stop that
 // would break quorum triggers immediate replacement. Keep dispensable silent
 // partners. Re-admit a returning partner only after a full stable interval.
-enum class PartnerChange { KEEP, REPLACE, READMIT };
+enum class PartnerChange { KEEP, REPLACE, READMIT, RESUME };
 struct PartnerPolicy {
   std::optional<uint32_t> partners, confirmations;
 };
@@ -103,7 +103,9 @@ struct PartnerPlan {
 };
 // Use the returned list and count together. Each returning node must
 // qualify independently, including when another node caused a change.
-PartnerPlan planPartners(const TermRecord&, const PartnerView&);
+// An interrupted drain still needs a new term even if the original
+// reason disappeared. Use only the shared draining state of that owner.
+PartnerPlan planPartners(const TermRecord&, const PartnerView&, bool draining = false);
 PartnerChange partnerChange(const TermRecord&, std::span<const Member> bucketMembersInShardOrder,
     std::span<const Connection>, bool writesPending, uint64_t membershipLossMs,
     std::optional<uint32_t> configuredPartners = {});
@@ -160,21 +162,23 @@ public:
   // outstanding attempts before starting a release or losing the lease.
   // Also fence a superseded process identity and each term for which
   // stopConfirming ran. Keep the fence through an uncertain release.
+  // Observing our own retirement permanently fences every term.
   // Check it again at use.
   virtual bool fenced(const TermRecord&) const = 0;
   // A retirement record is the only evidence that substitutes for a
   // missing answer. Count that recorded partner once with no databases.
   // Membership loss alone never supplies such evidence (§6.3).
+  // On observing local retirement stop the node before replying (§12).
   virtual kj::Promise<bool> declaredLost(std::string nodeId) = 0;
 };
 class TermPartners {
 public:
   virtual ~TermPartners() = default;
   // Include local recovery when the successor is a recorded partner.
-  // Report each partner as soon as its upload and all hint pages
-  // have completed. Finish on exhaustion. A quorum can cancel the
-  // round early. Never invoke either callback after cancellation.
-  using Answer = std::function<void(const std::string&)>;
+  // Report each peer as soon as it finishes. True requires upload and
+  // all hint pages. False or exhaustion without a reply means no answer
+  // this round. Cancellation ends both callbacks immediately.
+  using Answer = std::function<void(const std::string&, bool complete)>;
   virtual kj::Promise<void> finish(TermRecord old, TermRecord successor,
       DatabaseSink markDue, Answer answer) = 0;
 };
@@ -199,9 +203,14 @@ private:
 class OwnerDrain {
 public:
   virtual ~OwnerDrain() = default;
+  // Local state shared for this exact owner, instance, shard and term.
+  // Remember an interrupted drain even if upload or validation failed.
+  // Lease loss, retirement and release are never a drain.
+  virtual bool draining(const TermRecord&) const = 0;
   // Synchronously fence outstanding acquisitions of this old term in
   // TermStore::fenced before returning. Do not fence the new proposal.
   virtual void stopConfirming(const TermRecord&) = 0;
+  // Safe to repeat. A resumed drain always waits for a full upload.
   virtual kj::Promise<void> uploadAll(TermRecord) = 0;
 };
 
