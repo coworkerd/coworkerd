@@ -4,6 +4,7 @@
 #include <array>
 #include <chrono>
 #include <iostream>
+#include <iterator>
 #include <map>
 #include <set>
 #include <stdexcept>
@@ -217,6 +218,105 @@ void coverage() {
     carry.ownCut.reset();
     check(one(skipped).empty(), "no own cut");
   }
+}
+
+// Compare day 8 with day 9 using each cover's own page clock. Neither
+// the largest end nor the term preferred for replay decides the age.
+void retention() {
+  const auto first = cut(1, t1), second = cut(2, t2, t1), head = cut(3, t3, t2);
+  const ListedFile late{image(2), 1, 30}, mergeAB{merge(1, 2, t2), 2, 9};
+  const ListedFile early{image(3, t3), 4, 10}, newest{image(8, t3), 7, 12};
+  const ListedFile logs[]{{small(1, 1), 3, 50}, {small(2, 2, t2), 4, 50},
+      {small(3, 3, t3), 5, 50}};
+  // A T1 snapshot through 2 arrived after T2 opened at 2. It cannot
+  // replace the T2 log, even if supplied as the only apparent cover.
+  CoverageState invalid{late, {}, {second, first}, ListedFile{second}};
+  check(coveredFiles(logs, t2, invalid).empty(), "excluded snapshot crossed a cut");
+
+  const ListedFile other{merge(1, 2, t3), 5, 12};
+  auto replay = read({first, second, head, mergeAB.file, other.file, late.file, early.file, newest.file});
+  check(replay.snapshot == newest.file && replay.logs.empty() && replay.excluded.size() == 1 &&
+      replay.excluded.front().file == late.file, "late snapshot chosen for replay");
+  CoverageState state{newest, other, replay.cutChain, ListedFile{head}};
+  const ListedFile mergePage[]{mergeAB, other}, snapshotPage[]{late, early, newest};
+  state.replacements.insert(state.replacements.end(), std::begin(mergePage), std::end(mergePage));
+  state.replacements.insert(state.replacements.end(), std::begin(snapshotPage), std::end(snapshotPage));
+  auto candidates = coveredFiles(logs, t3, state);
+  check(candidates.size() == 3, "missing retained cover");
+  for (size_t i = 0; i < 3; ++i) {
+    auto& found = candidates[i].replacement;
+    auto& want = i == 2 ? early : mergeAB;
+    check(found.file == want.file && found.lastModifiedUnixMs == want.lastModifiedUnixMs &&
+        found.pageDateUnixMs == want.pageDateUnixMs, "replay preference restarted retention");
+  }
+  // Removing the older merge first requires a snapshot which itself
+  // covers the small log and has aged long enough. The caller checks age.
+  const ListedFile older[]{mergeAB, early};
+  auto retire = coveredFiles(older, t3, state);
+  check(retire.size() == 2 && retire[0].replacement.file == early.file &&
+      retire[0].replacement.pageDateUnixMs - retire[0].replacement.lastModifiedUnixMs == 6 &&
+      retire[1].replacement.file == newest.file, "wrong transitive replacement");
+  auto aged = early;
+  ++aged.pageDateUnixMs;
+  CoverageState after{{}, {}, {head, second, first}, ListedFile{head}, {other, aged, newest}};
+  auto stillExpired = coveredFiles(logs, t3, after);
+  check(stillExpired.size() == 3 && stillExpired[0].replacement.file == aged.file &&
+      stillExpired[0].replacement.pageDateUnixMs - stillExpired[0].replacement.lastModifiedUnixMs == 7,
+      "removing the earliest cover revived expired history");
+
+  CoverageState undated{{}, {}, replay.cutChain, ListedFile{head}, {newest, {mergeAB.file, 0, 0}}};
+  auto deferred = coveredFiles(logs, t3, undated);
+  check(deferred.size() == 3 && deferred[0].replacement.file == mergeAB.file &&
+      !deferred[0].replacement.lastModifiedUnixMs && !deferred[0].replacement.pageDateUnixMs,
+      "unresolved clock hidden by a known cover");
+
+  auto initial = read({head, early.file});
+  CoverageState incomplete{{}, {}, initial.cutChain, ListedFile{head}};
+  check(coveredFiles({}, t3, incomplete).empty(), "empty prune page");
+  const ListedFile arrived[]{{first, 1, 3}, {second, 2, 3}};
+  check(coveredFiles(arrived, t3, incomplete).empty(), "late suffix of missing predecessor pruned");
+  CoverageState broken{{}, {}, {head, first}, ListedFile{head}};
+  check(coveredFiles(arrived, t3, broken).empty(), "disconnected chain proved a cut outside");
+  check(read({first, second, head, early.file}).cutChain == replay.cutChain, "restored predecessor chain");
+  CoverageState protectedByImage{early, {}, initial.cutChain, ListedFile{head}};
+  auto linked = coveredFiles(arrived, t3, protectedByImage);
+  check(linked.size() == 2 && !linked[0].outsideChain && !linked[1].outsideChain &&
+      linked[0].replacement.file == early.file, "missing predecessor bypassed retention");
+
+  // An earlier snapshot in the same higher term draws a tighter line
+  // than the selected one. A merge excluded by it cannot start the clock.
+  CoverageState fenced{{}, {}, {}, {}, {{image(1, t2), 9, 10}, {image(8, t2), 8, 11},
+      {merge(1, 3), 2, 10}, {image(2), 1, 9}}};
+  auto qualified = coveredFiles(logs, t2, fenced);
+  check(qualified.size() == 2 && qualified[0].replacement.file == image(8, t2) &&
+      qualified[1].replacement.file == image(8, t2), "ignored non-selected snapshot line");
+}
+
+// Check the indexed lookup against a direct search. Each victim is its own
+// page, and the complete set of covers arrives in every possible order.
+void coverOrders() {
+  const std::array covers{ListedFile{merge(1, 3), 2, 20}, ListedFile{merge(1, 4), 4, 21},
+      ListedFile{merge(2, 3), 1, 22}, ListedFile{merge(3, 5), 3, 23},
+      ListedFile{image(4), 6, 24}, ListedFile{image(6), 5, 25}};
+  std::array order{0, 1, 2, 3, 4, 5};
+  do {
+    CoverageState state{};
+    for (auto i : order) state.replacements.push_back(covers[i]);
+    for (uint64_t start = 1; start <= 6; ++start) {
+      for (uint64_t end = start; end <= 7; ++end) {
+        const ListedFile page[]{{small(start, end), 1, 999}};
+        const ListedFile* best = nullptr;
+        for (const auto& item : covers) {
+          if (item.file.start <= start && item.file.end >= end &&
+              (!best || item.lastModifiedUnixMs < best->lastModifiedUnixMs)) best = &item;
+        }
+        auto result = coveredFiles(page, t1, state);
+        check(best ? result.size() == 1 && result[0].replacement.file == best->file &&
+            result[0].replacement.pageDateUnixMs == best->pageDateUnixMs : result.empty(),
+            "wrong earliest full cover across pages");
+      }
+    }
+  } while (std::next_permutation(order.begin(), order.end()));
 }
 
 // Each commit writes one distinct page. The fake store keeps the writer's
@@ -446,6 +546,8 @@ int main() try {
   lines();
   checksums();
   coverage();
+  retention();
+  coverOrders();
   writers();
 } catch (const std::exception& error) {
   std::cerr << error.what() << '\n';

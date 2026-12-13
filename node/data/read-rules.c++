@@ -1,6 +1,7 @@
 #include "read-rules.h"
 
 #include <algorithm>
+#include <iterator>
 #include <queue>
 #include <tuple>
 
@@ -99,34 +100,97 @@ private:
   std::vector<File> files;
 };
 
-// A prune page may postdate the verified plan. Do not classify a
-// conflicting name or a previously missing predecessor as an orphan.
+// A missing link ends a read, but a delayed create can restore that
+// entire suffix before a prune page arrives. Only gaps above it prove
+// non-membership. Validate the chain once and search by descending term.
 bool outside(const CoverageState& state, const File& file, Term owner) {
-  if (!state.ownCut || state.cutChain.empty() || state.ownCut->file != state.cutChain.front() ||
-      state.ownCut->file.term > owner || file.term >= state.ownCut->file.term) return false;
+  const auto& chain = state.cutChain;
+  if (!state.ownCut || chain.empty() || state.ownCut->file != chain.front() ||
+      chain.front().term > owner || file.term >= chain.front().term) return false;
+  if (chain.back().previousCut && file.term <= *chain.back().previousCut) return false;
+  auto it = std::lower_bound(chain.begin(), chain.end(), file.term,
+      [](const File& cut, Term term) { return cut.term > term; });
+  return it == chain.end() || it->term != file.term;
+}
+
+// Once two covers have started, a longer one with an earlier timestamp
+// wins every future query that the other could win. Keep the remaining
+// ends in order of increasing LastModified. A missing timestamp sorts
+// first so the caller must obtain evidence before using that cover.
+using Covers = std::map<uint64_t, ListedFile>;
+void insertCover(Covers& covers, const ListedFile& item) {
+  auto end = item.file.end;
+  auto it = covers.lower_bound(end);
+  if (it != covers.end()) {
+    if (it->second.lastModifiedUnixMs <= item.lastModifiedUnixMs) return;
+    if (it->first == end) it = covers.erase(it);
+  }
+  while (it != covers.begin() && std::prev(it)->second.lastModifiedUnixMs >= item.lastModifiedUnixMs)
+    it = covers.erase(std::prev(it));
+  covers.emplace_hint(it, end, item);
+}
+
+void prepare(CoverageState& state, Term owner) {
+  auto& cursor = state.cursor.emplace();
+  std::map<Term, uint64_t> limits;
   const File* higher = nullptr;
   for (const auto& cut : state.cutChain) {
-    if (cut.kind != File::CUT || cut.term == file.term || cut.previousCut == file.term) return false;
-    if (higher && (higher->previousCut != cut.term || higher->term <= cut.term)) return false;
+    if (cut.kind != File::CUT || cut.term > owner ||
+        (higher && (higher->previousCut != cut.term || higher->term <= cut.term))) return;
+    limits.emplace(cut.term, limit(cut));
     higher = &cut;
   }
-  return true;
-}
 
-// A late merge can span a takeover line even when the small log
-// below that line still counts. Its range alone cannot replace the log.
-bool counts(const File& file, const CoverageState& state) {
-  if (state.snapshot && state.snapshot->file.term > file.term && file.end > state.snapshot->file.end)
-    return false;
-  for (const auto& cut : state.cutChain) {
-    if (cut.term > file.term && file.end >= cut.start) return false;
+  // A snapshot that did not win replay can still fence lower terms.
+  // At each term keep the strictest line at or above it. upper_bound()
+  // then gives only lines from strictly higher terms.
+  for (const auto& item : state.replacements) {
+    const auto& file = item.file;
+    if (file.term > owner) return;
+    if (file.kind == File::SNAPSHOT) {
+      auto [it, inserted] = limits.emplace(file.term, file.end);
+      if (!inserted) it->second = std::min(it->second, file.end);
+    }
   }
-  return true;
+  uint64_t through = UINT64_MAX;
+  for (auto it = limits.rbegin(); it != limits.rend(); ++it) {
+    through = std::min(through, it->second);
+    it->second = through;
+  }
+
+  // All snapshots start at 1. Sweep eligible merges by start without
+  // discarding the caller's evidence for rechecks across pages.
+  for (size_t i = 0; i < state.replacements.size(); ++i) {
+    const auto& item = state.replacements[i];
+    const auto& file = item.file;
+    auto line = limits.upper_bound(file.term);
+    if (line != limits.end() && file.end > line->second) continue;
+    if (file.kind == File::SNAPSHOT) insertCover(cursor.snapshots, item);
+    if (file.kind == File::MERGED_LOG) cursor.mergeOrder.push_back(i);
+  }
+  std::sort(cursor.mergeOrder.begin(), cursor.mergeOrder.end(), [&](size_t a, size_t b) {
+    return state.replacements[a].file.start < state.replacements[b].file.start;
+  });
+  cursor.valid = true;
 }
 
-bool covers(const std::optional<ListedFile>& cover, File::Kind kind, const File& file, Term owner) {
-  return cover && cover->file.kind == kind && cover->file.term <= owner &&
-      cover->file.start <= file.start && cover->file.end >= file.end;
+const ListedFile* earliestCover(CoverageState& state, const File& file) {
+  auto& cursor = *state.cursor;
+  auto snapshot = file.kind == File::SNAPSHOT ? cursor.snapshots.upper_bound(file.end)
+                                            : cursor.snapshots.lower_bound(file.end);
+  auto best = snapshot == cursor.snapshots.end() ? nullptr : &snapshot->second;
+  if (file.kind == File::SMALL_LOG) {
+    while (cursor.next < cursor.mergeOrder.size()) {
+      const auto& candidate = state.replacements[cursor.mergeOrder[cursor.next]];
+      if (candidate.file.start > file.start) break;
+      insertCover(cursor.merges, candidate);
+      ++cursor.next;
+    }
+    auto merge = cursor.merges.lower_bound(file.end);
+    if (merge != cursor.merges.end() && merge->second.file.start <= file.start &&
+        (!best || merge->second.lastModifiedUnixMs < best->lastModifiedUnixMs)) best = &merge->second;
+  }
+  return best;
 }
 
 }  // namespace
@@ -160,41 +224,34 @@ std::optional<ReadFailure> verify(const ReadPlan& plan,
 }
 
 std::vector<Covered> coveredFiles(std::span<const ListedFile> page, Term owner, CoverageState& state) {
-  // The caller seeds the selected snapshot and advances selected merges
-  // alongside log/0/. Refresh evidence only for the very same name.
-  // A listing can also supply merges in start order on this page.
-  for (const auto& item : page) {
-    for (auto slot : {&state.snapshot, &state.merged, &state.ownCut}) {
-      if (*slot && (*slot)->file == item.file) *slot = item;
+  if (!state.cursor) {
+    if (state.replacements.empty()) {
+      // A single publication can also supply the cover directly. Keep
+      // both clocks together when its exact name is on this page.
+      for (auto slot : {&state.snapshot, &state.merged}) {
+        if (!*slot) continue;
+        for (const auto& item : page) {
+          if (item.file == (*slot)->file) *slot = item;
+        }
+        state.replacements.push_back(**slot);
+      }
+      for (const auto& item : page) {
+        if (item.file.kind == File::MERGED_LOG) state.replacements.push_back(item);
+      }
     }
+    prepare(state, owner);
   }
-  if (state.merged && (state.merged->file.term > owner || !counts(state.merged->file, state)))
-    state.merged.reset();
-  auto next = page.begin();
-  auto advance = [&](uint64_t start) {
-    for (; next != page.end(); ++next) {
-      const auto& file = next->file;
-      if (file.kind != File::MERGED_LOG) continue;
-      if (file.start > start) break;
-      if (file.term <= owner && (!state.merged || file.end > state.merged->file.end) && counts(file, state))
-        state.merged = *next;
-    }
-  };
   std::vector<Covered> result;
+  if (!state.cursor->valid) return result;
   for (const auto& item : page) {
     const auto& file = item.file;
     if (file.term > owner) continue;
-    if (file.kind == File::SMALL_LOG) advance(file.start);
     if (file.kind == File::CUT && outside(state, file, owner)) {
       result.push_back({file, *state.ownCut, true});
-    } else if (covers(state.snapshot, File::SNAPSHOT, file, owner) &&
-        (file.kind != File::SNAPSHOT || state.snapshot->file.end > file.end)) {
-      result.push_back({file, *state.snapshot});
-    } else if (file.kind == File::SMALL_LOG && covers(state.merged, File::MERGED_LOG, file, owner)) {
-      result.push_back({file, *state.merged});
+    } else if (auto cover = earliestCover(state, file); cover && cover->file.term <= owner) {
+      result.push_back({file, *cover});
     }
   }
-  advance(UINT64_MAX);
   return result;
 }
 
