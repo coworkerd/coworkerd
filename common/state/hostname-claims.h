@@ -1,0 +1,48 @@
+#pragma once
+
+#include "manifest.h"
+
+#include <kj/async.h>
+
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <string_view>
+
+// docs/bucket-format.md §§5, 6.1–6.2, 7.1. Only the last claim and its named
+// tenant's current manifest can establish ownership. A removed number is
+// never listed again. Giving up a name removes just the manifest entry.
+namespace coworkerd::state {
+
+struct Claim {
+  std::string hostname, tenantId, number;
+  uint64_t sequence;
+};
+std::string encodeClaim(const Claim&);
+std::optional<Claim> decodeClaim(const HostnameKey&, std::string_view);
+bool ownsHostname(const Claim& latest, const Manifest& current);
+
+enum class ClaimResult { CLAIMED, TAKEN, RELEASED, PENDING };
+class ClaimStore {
+public:
+  virtual ~ClaimStore() = default;
+  virtual std::string randomNumber() = 0;
+  virtual kj::Promise<std::optional<Claim>> largest(std::string hostname) = 0;
+  virtual kj::Promise<std::optional<Manifest>> current(std::string tenantId) = 0;
+  // Conditional manifest edits apply to this pair only. Fakes may interleave
+  // a removal, another writer's add or a lost create reply at each await.
+  virtual kj::Promise<bool> listPair(Claim) = 0;
+  virtual kj::Promise<bool> removePair(Claim) = 0;
+  virtual kj::Promise<bool> createOnce(Claim) = 0;
+  virtual kj::Promise<void> publishHints(Claim) = 0;
+};
+
+// Read largest then its manifest, list a fresh pair, then create k+1.
+// A lost race removes only our own pair. A successful claim publishes a
+// change even if a reader already saw the revision. Repair an interrupted
+// add with its original number only while still listed and unclaimed.
+kj::Promise<ClaimResult> addHostname(ClaimStore&, std::string tenantId, std::string hostname);
+kj::Promise<ClaimResult> repairHostname(ClaimStore&, std::string tenantId, std::string hostname);
+kj::Promise<ClaimResult> releaseHostname(ClaimStore&, Claim);
+
+}  // namespace coworkerd::state

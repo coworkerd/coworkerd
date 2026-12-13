@@ -1,0 +1,76 @@
+#pragma once
+
+#include "keys.h"
+#include "code-package.h"
+#include "tenant-manifest.h"
+
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+// docs/bucket-format.md §§4–6, 8–11. A revision is the unit of publication.
+// Readers may ignore optional fields. Rewriters must understand every active
+// feature. Unknown formats and unknown fields in hashed objects fail closed.
+namespace coworkerd::state {
+
+struct SealedSecret {
+  std::string keyFingerprint;
+  ManifestSecret value;
+};
+struct SecretIdentity {
+  std::string tenantId, worker, name;
+};
+// Tests supply a key ring with multiple fingerprints and swap any one part
+// of the identity. Selection and authenticated opening must both succeed.
+SealedSecret seal(const SecretsKey&, const SecretIdentity&, std::string_view plaintext, uint64_t nowUnixMs);
+std::optional<std::string> open(std::span<const SecretsKey>, const SecretIdentity&, const SealedSecret&);
+
+struct Worker {
+  std::optional<ManifestPointer> active;
+  std::map<std::string, ManifestVersion> versions;
+  std::vector<ManifestRoute> routes;
+  std::map<std::string, SealedSecret> secrets;
+  std::map<std::string, ManifestNamespace> namespaces;
+};
+struct Manifest {
+  std::string tenantId, status;
+  std::optional<std::string> note;
+  uint64_t revision, generation, createdAtUnixMs, updatedAtUnixMs;
+  WriterIdentity writer;
+  TenantQuotas quotas;  // secrets is a total byte budget in this format
+  WorkerLimits defaultLimits;
+  std::optional<TenantOutbound> outbound;
+  bool privateNetwork;
+  std::string deletion;
+  std::map<std::string, std::string> hostnames;  // hostname -> random claim number
+  std::map<std::string, Worker> workers;
+  // A restoring entry reserves its random namespace before the first copy.
+  std::map<std::string, ManifestNamespace> databases;
+};
+struct ManifestLimits {
+  uint64_t encodedBytes, secretBytes, versions, routes;
+};
+enum class ManifestError { TOO_LARGE, SECRETS, VERSIONS, ROUTES, IDENTITY, MISSING_CONTENT };
+std::optional<ManifestError> validate(const Manifest&, ManifestLimits,
+    const std::function<bool(const CodeKey&)>& existsBelowTenant);
+std::string encodeManifest(const Manifest&, ManifestLimits);
+Manifest decodeManifest(std::string_view bytes, std::string_view tenantId, uint64_t revision);
+
+// A definition includes tenant id and Worker name in the hashed bytes.
+// Single-file code uses a one-module package. Static files share the module
+// directory. Fakes can substitute missing, corrupt and foreign-tenant bytes.
+struct CodeObject {
+  CodeKey key;
+  std::string bytes;
+};
+CodeObject definition(std::string tenantId, std::string worker, const VersionDefinition&);
+CodeObject package(std::string tenantId, const PackageContents&);
+CodeObject module(std::string tenantId, std::string bytes);
+bool verifyContent(const CodeObject&);
+
+}  // namespace coworkerd::state

@@ -1,0 +1,66 @@
+#pragma once
+
+#include "keys.h"
+
+#include <kj/async.h>
+
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <string_view>
+
+// docs/bucket-format.md §§5, 6.1, 8–9 and docs/durable-data-format.md §10.
+// Register a fresh random id before a manifest can refer to it, also on
+// restore. A class rename changes only the manifest. Never reuse an id.
+namespace coworkerd::state {
+
+struct NamespaceRegistration {
+  enum Kind { CLASS, DATABASE };
+  std::string namespaceId, tenantId;
+  Kind kind;
+  uint32_t shards;
+  uint64_t createdUnixMs;
+};
+struct NamespaceDeletion {
+  std::string namespaceId;
+  uint64_t deletedUnixMs;
+};
+std::string encodeRegistration(const NamespaceRegistration&);
+std::optional<NamespaceRegistration> decodeNamespaceRegistration(std::string_view);
+std::string encodeDeletion(const NamespaceDeletion&);
+std::optional<NamespaceDeletion> decodeNamespaceDeletion(std::string_view);
+
+class NamespaceReader {
+public:
+  virtual ~NamespaceReader() = default;
+  virtual kj::Promise<std::optional<NamespaceRegistration>> registration(std::string namespaceId) = 0;
+  virtual kj::Promise<bool> deleted(std::string namespaceId) = 0;
+};
+// Require a registration and no mark both before and after each term create.
+// A fake can insert a deletion between the checks and prevent activation.
+kj::Promise<bool> namespaceActive(NamespaceReader&, std::string namespaceId);
+
+class NamespaceStore: public NamespaceReader {
+public:
+  virtual std::string randomId() = 0;
+  virtual kj::Promise<bool> registerOnce(NamespaceRegistration) = 0;
+  virtual kj::Promise<void> markDeleting(NamespaceRegistration) = 0;
+  virtual kj::Promise<void> markDeletedOnce(NamespaceDeletion) = 0;
+  virtual kj::Promise<void> announceDeletion(NamespaceRegistration) = 0;
+  virtual kj::Promise<void> stopServing(NamespaceRegistration) = 0;
+  virtual kj::Promise<void> purgeData(std::string namespaceId) = 0;
+  virtual kj::Promise<void> abortUploads(std::string namespaceId) = 0;
+  virtual kj::Promise<void> removeFromManifest(NamespaceRegistration) = 0;
+  virtual kj::Promise<void> removeRecords(std::string namespaceId) = 0;
+};
+
+kj::Promise<NamespaceRegistration> createNamespace(NamespaceStore&, std::string tenantId,
+    NamespaceRegistration::Kind, uint32_t shards, uint64_t nowUnixMs);
+// Mark in the manifest, mark and announce deletion, stop and release, purge
+// all pages and unfinished uploads at once, then return the name and quota.
+// Test late uploads and interrupted retries. Repeat the purge after retention
+// before removing the registration and mark.
+kj::Promise<void> deleteNamespace(NamespaceStore&, NamespaceRegistration, uint64_t nowUnixMs);
+kj::Promise<void> sweepNamespace(NamespaceStore&, NamespaceDeletion, uint64_t nowUnixMs, uint64_t keepMs);
+
+}  // namespace coworkerd::state
