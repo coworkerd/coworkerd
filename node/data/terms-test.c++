@@ -534,7 +534,10 @@ void numericTokens() {
 
 void plans() {
   auto old = proposal(A, {"c", "d"});
-  auto view = PartnerView{{A, B, C, D}, {{"b", true, false, 100}, {"c", false, false, 110}}, true, 100};
+  // The caller supplies one loss interval. A membership listing may
+  // discover a change later but adds no time to either comparison.
+  constexpr uint64_t ttl = 80, grace = 20;
+  auto view = PartnerView{{A, B, C, D}, {{"b", true, false, 100}, {"c", false, false, 110}}, true, ttl + grace};
   auto p = planPartners(old, view);
   check(p.change == PartnerChange::READMIT && p.partners == Strings{"b", "c", "d"} && p.confirmations == 2,
       "stable return beside dispensable silent partner");
@@ -643,6 +646,49 @@ void freshPolicy(kj::WaitScope& wait) {
       "recovery raised recorded confirmations");
   replies.ids.push_back("d");
   check(takeOver(retry, replies, next, {B}, {}).wait(wait).status == Takeover::OPEN, "recovery after third answer");
+}
+
+void fewerEligiblePartners(kj::WaitScope& wait) {
+  auto old = proposal(A, {"b", "c", "d"});
+  check(quorum(4, {}, 2).confirmations == 2 && quorum(1, {}, 0).confirmations == 0, "independent count");
+  for (bool one : {false, true}) {
+    // The bucket still lists all five members. The old three partners
+    // went silent. The eligible set now contains at most E.
+    PartnerView view{members, {{"b", false, false, 101}, {"c", false, false, 101},
+        {"d", false, false, 101}, {"e", one, false, 100}}, true, 100, {{}, 2}};
+    auto next = proposal(A, one ? Strings{"e"} : Strings{}, &old);
+    next.nonce[0] = 'e';
+    Bucket bucket;
+    bucket.seed(old);
+    Client owner(bucket);
+    auto error = kj::runCatchingExceptions([&] { changePartners(owner, owner, old, next, view).wait(wait); });
+    check(error != kj::none && !owner.stopped && !owner.fenced(old) && !owner.drained &&
+        std::ranges::count(owner.trace, "term") == 0 && bucket.terms.size() == 1,
+        "out-of-range override stopped the current term");
+
+    Bucket empty;
+    Client claimant(empty);
+    Replies partners;
+    auto snapshot = one ? std::vector{A, E} : std::vector{A};
+    auto initial = proposal(A, next.partners);
+    auto rejected = kj::runCatchingExceptions([&] {
+      takeOver(claimant, partners, initial, snapshot, {}, {}, view.policy).wait(wait);
+    });
+    check(rejected != kj::none && std::ranges::count(claimant.trace, "term") == 0 && empty.terms.empty(),
+        "out-of-range override reached the store");
+
+    view.policy.confirmations.reset();
+    auto plan = planPartners(old, view);
+    check(plan.change == PartnerChange::REPLACE && plan.partners == next.partners &&
+        plan.confirmations == (one ? 1u : 0u), "default based on the full membership");
+    check(changePartners(owner, owner, old, next, view).wait(wait).status == Takeover::OPEN &&
+        bucket.terms.at(2) == next, "default after eligibility changed");
+    view.policy.confirmations = 2;
+    view.members = {A};
+    check(changePartners(owner, owner, old, next, view).wait(wait).status == Takeover::OPEN &&
+        bucket.terms.at(2) == next && std::ranges::count(owner.trace, "stop") == 1,
+        "retried a recorded change using a new override");
+  }
 }
 
 void recoveryProof(kj::WaitScope& wait) {
@@ -1303,6 +1349,7 @@ int main() {
     plans();
     membership(wait);
     freshPolicy(wait);
+    fewerEligiblePartners(wait);
     recoveryProof(wait);
     concurrentClaims(wait);
     retryAfterChange(wait);
