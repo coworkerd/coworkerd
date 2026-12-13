@@ -54,11 +54,11 @@ public:
       auto page = co_await objects.listPage(featuresPrefix(), 1000, std::move(token));
       for (const auto& entry: page.objects) {
         auto parsed = parseKey(entry.key);
-        KJ_REQUIRE(parsed && std::holds_alternative<FeatureKey>(*parsed), "invalid feature key");
+        KJ_REQUIRE(parsed.has_value() && std::holds_alternative<FeatureKey>(*parsed), "invalid feature key");
         auto response = co_await objects.get(entry.key);
         requireStorage(response.status == 200, "cannot read registered feature");
         auto feature = decodeFeature(response.bytes);
-        KJ_REQUIRE(feature && feature->name == std::get<FeatureKey>(*parsed).name, "invalid feature record");
+        KJ_REQUIRE(feature.has_value() && feature->name == std::get<FeatureKey>(*parsed).name, "invalid feature record");
         result.push_back(std::move(*feature));
       }
       token = std::move(page.nextToken);

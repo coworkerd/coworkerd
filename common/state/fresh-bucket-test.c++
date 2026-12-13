@@ -43,7 +43,7 @@ struct Client {
     }
     writes.push_back(name);
     bool created = objects.emplace(name, bytes).second;
-    if (created && dropReply) co_await kj::NEVER_DONE;
+    if (created && dropReply) co_await kj::Promise<void>(kj::NEVER_DONE);
     if (created && loseAnswer) failStorage("lost conditional create answer");
     co_return CreateResult{created};
   }
