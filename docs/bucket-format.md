@@ -405,16 +405,24 @@ times, so offering it later changes no object.
   Changes to unknown fields alone leave the identity unchanged.
 - A feature is one object `cluster/features/<feature>`, created once, of one of two kinds: may-ignore or
   must-understand. Members list the features they know in their membership records. Registration requires
-  a complete membership check including the control plane and internal tool, even before the first node
-  joins. Every member must support the feature. Exclude membership and capability changes, including
-  rollbacks, from the final check through settlement of the create, even if its caller or process exits.
-  If the operator cannot maintain that exclusion, the tool refuses registration.
-- Before writing a new field the writer rechecks the marker and feature. Strictly more than one configured
-  marker check interval must have elapsed on its monotonic clock since it observed that exact registration
-  in this bucket. If it loses the evidence it starts timing again from a fresh observation. Elapsed time
-  gives members time to refresh but does not prove that each has polled. If safety requires every member
-  to have observed the registration before the first write, the feature definition states that additional
-  condition and the writer must satisfy it.
+  a complete membership check including the control plane and every participating internal tool,
+  even before the first node joins. Every member must support the new feature. Identify the issuing
+  tool by its cluster id, tool role and member id, regardless of list order. Exactly one record must
+  identify it. Its advertised capabilities must match the issuing program, which must itself
+  understand every registered feature (section 6.1).
+- Exclude membership and capability changes, including rollbacks, from the final check through
+  settlement of the create, even if its caller or process exits. A member joining or changing
+  capabilities holds the same exclusion from a fresh marker and feature check through publication
+  of its membership. An earlier startup check cannot authorize admission. Refuse either operation
+  without this guarantee.
+- For the first write of a new field, one checking round means one configured marker check interval.
+  The writer waits strictly longer than that interval on the same monotonic clock from observing the
+  exact registration in this bucket. If it loses the evidence it starts timing again from a fresh
+  observation. It rechecks the marker and registration before writing.
+- A successful check requires the marker and the complete feature listing from the same bucket.
+  A stalled poll supplies no such evidence and does not extend another writer’s interval. A feature
+  requiring all members to have observed the registration states that condition in its definition.
+  Its writer must satisfy both requirements.
 - Reserved for later features, both must-understand: a namespace's registration naming another bucket for its
   data, and a jurisdiction.
 

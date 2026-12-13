@@ -230,6 +230,9 @@ The table shows the default numbers of 4.1. In a 2-node cluster that lost the pa
 
 **Nodes that cannot reach each other but both reach the bucket.** The membership drops neither. For unannounced silence the owner changes partners only when a write awaits confirmation and too few partners remain to confirm it after excluding those silent for longer than the membership loss interval. An announced stop that breaks quorum triggers the change immediately, even when idle (6.4). The owner follows 6.1 and selects reachable partners in the order of 6.2, possibly none. While confirmations can still be collected, a silent partner stays in the list. Successors keep to the two cases above. A returning partner rejoins in a new term after a full interval of stable reachability, measured separately for each returning node.
 
+If bucket coverage settles the last waiting write before the decision, silence alone does not
+start a drain. A partner returning after the owner has fenced the old term cannot reopen it.
+
 For both timers the interval is `1000 × membership.ttlSeconds + membership.livenessGraceMs` milliseconds (cluster-state.md, section 3). Measure continuous silence or reachability on the owner's monotonic clock. A flap restarts the timer. The next membership listing affects when a missing member is discovered and adds no time to either interval. A peer timer alone never authorizes takeover.
 
 ### 6.4 Restart and leaving
@@ -330,7 +333,14 @@ Local files; the protocol and the tail log between owner and partners, which onl
   record. A partner cannot answer `finish` until it has proof of publication.
 - Every LTX file has a format version and flags in its header. The features a bucket uses are registered beside its marker, one object each (bucket-format.md, section 11).
 - A feature is of one of two kinds: a node that does not know it can work as before, or must stop. A node checks at start and does not start on an unknown feature of the second kind. Every member states the features it knows in its membership record; whoever registers a new feature first checks that all members know it; a node reads the registered features again whenever it creates a term.
-- A new format comes in two steps: first a version that can read it; when the whole cluster runs that, the feature is registered, and writing starts once it has been registered for longer than one checking round (bucket-format.md, section 11). A rollback may change support until the final registration check begins. While the create is unresolved keep membership and feature support fixed. Once registered, the feature precludes rollback to a version that cannot read it.
+- Install readers throughout the cluster before registering a feature. The writer follows
+  [the first-write rule](bucket-format.md#11-the-marker-the-cluster-id-features). It rechecks the
+  marker and registration and waits strictly more than one configured check interval on its
+  monotonic clock from observing that registration. Waiting for every member to observe it
+  is an additional requirement only when the feature specifies it.
+  A rollback may change support until the final registration check begins. While the create is
+  unresolved keep membership and feature support fixed. Once registered, the feature precludes
+  rollback to a version that cannot read it.
 - Code that reads an older format stays. Old files are not rewritten: active databases move on with merges and snapshots, cold ones stay readable as they are.
 
 ### 9.5 What can be added later, and how
