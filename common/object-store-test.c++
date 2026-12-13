@@ -3,6 +3,7 @@
 #include "object-state.h"
 #include "object-store.h"
 #include "object-store-test-support.h"
+#include "state/keys.h"
 
 #include <kj/debug.h>
 
@@ -1039,15 +1040,18 @@ void individualOperations() {
   KJ_REQUIRE(fake.seen.back().method == "DELETE" &&
       fake.seen.back().target == "/coworkerd/do/test/file?uploadId=a%2Fb%2B%26");
 
-  within(io, store.removeListed(prefix, prefix + "future/a+b c%2F"));
-  KJ_REQUIRE(fake.seen.back().method == "DELETE" && fake.seen.back().target == "/coworkerd/do/test/future/a%2Bb%20c%252F");
+  auto directory = state::dataPrefix(std::string(64, 'a')) + "objects/one/";
+  within(io, store.removeListed(directory, directory + "future/a+b c%2F"));
+  KJ_REQUIRE(fake.seen.back().method == "DELETE" &&
+      fake.seen.back().target == "/coworkerd/" + directory + "future/a%2Bb%20c%252F");
   auto before = fake.seen.size();
-  for (auto bad : {"do/test/../other", "do/test/./other", "do/test/nested/../bad", "do/test2/file"}) {
-    KJ_REQUIRE(kj::runCatchingExceptions([&] { within(io, store.removeListed(prefix, bad)); }) != kj::none);
+  for (auto bad : {directory.substr(0, directory.size() - 1) + "2/file", prefix + "file",
+           state::dataPrefix(std::string(64, 'b')) + "objects/one/file"}) {
+    KJ_REQUIRE(kj::runCatchingExceptions([&] { within(io, store.removeListed(directory, bad)); }) != kj::none);
   }
   KJ_REQUIRE(fake.seen.size() == before);
   fake.reply = {503, "<Error><Code>SlowDown</Code></Error>"};
-  KJ_REQUIRE(fails(io, store.removeListed(prefix, name)));
+  KJ_REQUIRE(fails(io, store.removeListed(directory, directory + "file")));
   KJ_REQUIRE(fails(io, store.beginMultipart(name)));
   KJ_REQUIRE(fails(io, store.uploadPart(name, id, 1, "data")));
   KJ_REQUIRE(fails(io, store.completeMultipart(name, id, {tag})));
@@ -1075,6 +1079,7 @@ void transferAnswers() {
     KJ_REQUIRE(fake.seen.size() == before);
   };
   fake.decide = scripted;
+  const auto directory = state::dataPrefix(std::string(64, 'a'));
   fake.reply = {200, "<Error><Code>InternalError</Code></Error>", "ETag: \"part\"\r\n"};
   uncertain(store.createOnce(name, "x"));
   uncertain(store.uploadPart(name, id, 1, "x"));
@@ -1107,7 +1112,7 @@ void transferAnswers() {
   uncertain(store.uploadPart(name, id, 1, "x"));
   uncertain(store.completeMultipart(name, id, {tag}));
   uncertain(store.abortMultipart(name, id));
-  uncertain(store.removeListed(prefix, name));
+  uncertain(store.removeListed(directory, directory + "file"));
 
   auto refused = fake.config();
   {
@@ -1127,19 +1132,22 @@ void transferAnswers() {
 
   fake.decide = scripted;
   fake.reply = {404, "<Error><Code>NoSuchBucket</Code></Error>"};
-  KJ_REQUIRE(fails(io, store.removeListed(prefix, name)));
+  KJ_REQUIRE(fails(io, store.removeListed(directory, directory + "file")));
   KJ_REQUIRE(fails(io, store.headObject(name)));
   KJ_REQUIRE(fake.seen.back().method == "GET" && fake.seen.back().target.contains("max-keys=1&prefix=do%2Ftest%2Ffile"));
   fake.reply = {404, "<Error><Code>NoSuchKey</Code></Error>"};
-  within(io, store.removeListed(prefix, name));
+  within(io, store.removeListed(directory, directory + "file"));
   fake.reply = {204};
   for (auto suffix : {"", "/", "/future//file/"}) {
-    within(io, store.removeListed(prefix, prefix + suffix));
-    KJ_REQUIRE(fake.seen.back().target == "/coworkerd/" + prefix + suffix);
+    within(io, store.removeListed(directory, directory + suffix));
+    KJ_REQUIRE(fake.seen.back().target == "/coworkerd/" + directory + suffix);
   }
-  KJ_REQUIRE(within(io, store.abortMultipart(prefix + "future/a+b c%2F", id)));
-  KJ_REQUIRE(fake.seen.back().target == "/coworkerd/do/test/future/a%2Bb%20c%252F?uploadId=1");
-  invalid(store.abortMultipart(prefix + "../bad", id));
+  KJ_REQUIRE(within(io, store.abortMultipart(directory + "future/a+b c%2F", id)));
+  KJ_REQUIRE(fake.seen.back().target == "/coworkerd/" + directory + "future/a%2Bb%20c%252F?uploadId=1");
+  for (auto malformed : {prefix, std::string("do/") + std::string(64, 'G') + "/", std::string("members/node/")}) {
+    invalid(store.abortMultipart(malformed + "bad key", id));
+    invalid(store.removeListed(malformed, malformed + "bad key"));
+  }
 
   fake.decide = [](const Seen&) { return Act::NO_LENGTH; };
   KJ_REQUIRE(fails(io, store.headObject(name)));
@@ -1323,7 +1331,8 @@ void transferPages() {
   auto io = kj::setupAsyncIo();
   FakeStore fake(io);
   ObjectStore store(fake.config(), io.provider->getNetwork(), io.provider->getTimer());
-  const std::string prefix = "do/test/";
+  const std::string ns(64, 'a');
+  const auto prefix = state::dataPrefix(ns);
   fake.decide = [](const Seen&) { return FakeStore::Act::SCRIPTED; };
   auto page = [&](std::string body) {
     fake.reply = {200, "<?xml version=\"1.0\"?>\n<ListMultipartUploadsResult xmlns=\"s3\">" + body +
@@ -1343,14 +1352,14 @@ void transferPages() {
   KJ_REQUIRE(result.uploads.size() == 1 && result.uploads.front().key == prefix + "future/a+b c%2F");
   KJ_REQUIRE(result.dateUnixMs == isoTimeUnixMs("2026-03-01T12:35:00Z"));
   KJ_REQUIRE(result.uploads[0].initiatedUnixMs == isoTimeUnixMs("2026-03-01T12:34:00.123Z"));
-  checkMultipartQuery(fake.seen.back(), "prefix=do%2Ftest%2F&uploads=");
+  checkMultipartQuery(fake.seen.back(), "prefix=do%2F" + ns + "%2F&uploads=");
   fake.reply = {204};
   KJ_REQUIRE(within(io, store.abortMultipart(result.uploads[0].key, result.uploads[0].uploadId)));
   for (auto body : {entry("a", "1") + end, entry("a", "1") + more("a", "1"), entry("b", "2") + more("b", "2"),
            entry("c", "3") + more("c", ""), entry("c", "3") + "<IsTruncated>true</IsTruncated>",
            entry("c", "3") + entry("b", "4") + end, entry("c", "3") + entry("c", "3") + end,
-           "<Upload><Key>do/test/c</Key></Upload>" + end, "<Upload/>" + end,
-           entry("c", "3") + more("c", "4"), "<Upload><Key>do/test/file</Key>" + end}) {
+           "<Upload><Key>" + prefix + "c</Key></Upload>" + end, "<Upload/>" + end,
+           entry("c", "3") + more("c", "4"), "<Upload><Key>" + prefix + "file</Key>" + end}) {
     page(body);
     KJ_REQUIRE(fails(io, store.listMultipartPage(prefix, prefix + "b", "2")));
   }
@@ -1358,6 +1367,9 @@ void transferPages() {
   auto escaped = within(io, store.listMultipartPage(prefix));
   KJ_REQUIRE(escaped.uploads.size() == 1 && escaped.uploads[0].key == prefix + "a.ltx" &&
       escaped.uploads[0].uploadId == "x");
+  fake.reply = {204};
+  KJ_REQUIRE(within(io, store.abortMultipart(escaped.uploads[0].key, escaped.uploads[0].uploadId)));
+  KJ_REQUIRE(fake.seen.back().target == "/coworkerd/" + prefix + "a.ltx?uploadId=x");
   for (auto bad : {"&#xD800;", "&#0;", "&#1114112;", "&#123X;", "&#99999999999999999;", "&unknown;",
            "&amp", "<Nested/>x"}) {
     page(entry(bad, "x") + end);

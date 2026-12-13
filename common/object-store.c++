@@ -1,4 +1,5 @@
 #include "object-store.h"
+#include "state/keys.h"
 
 #include <kj/debug.h>
 #include <openssl/hmac.h>
@@ -274,6 +275,16 @@ std::string uploadResult(const ObjectResponse& response, std::string_view root,
     throw;
   }
   return value;
+}
+
+// The key codec decides which two leading segments identify a data
+// namespace. The rest of a listed name can be opaque to this client.
+size_t listedNamespace(std::string_view key) {
+  auto first = key.find('/');
+  auto last = first == key.npos ? key.npos : key.find('/', first + 1);
+  KJ_REQUIRE(last != key.npos && state::parseDataPrefix(key.substr(0, last + 1)).has_value(),
+      "invalid listed data namespace");
+  return last;
 }
 
 // Preserve empty segments and literal percent escapes. In particular the
@@ -1094,9 +1105,7 @@ kj::Promise<bool> ObjectStore::abortMultipart(std::string key, std::string uploa
   if (!stateKey(key, false)) {
     // Purge can receive a future name from multipart discovery. Validate
     // its state directory, then encode the remainder just like a listed DELETE.
-    auto slash = key.find('/', key.find('/') + 1);
-    KJ_REQUIRE(key.starts_with("do/") && slash != key.npos && stateKey(key.substr(0, slash), false),
-        "invalid multipart data directory");
+    auto slash = listedNamespace(key);
     suffix = listedSuffix(std::string_view(key).substr(slash + 1));
     key.resize(slash);
   }
@@ -1383,8 +1392,9 @@ kj::Promise<ObjectResponse> ObjectStore::remove(std::string key) {
 }
 
 kj::Promise<void> ObjectStore::removeListed(std::string prefix, std::string listedKey) {
-  KJ_REQUIRE(settings.backend == "s3" && prefix.starts_with("do/") && prefix.ends_with('/') &&
-      stateKey(prefix, true) && listedKey.starts_with(prefix), "expected a listed key in a data directory");
+  KJ_REQUIRE(settings.backend == "s3" && prefix.ends_with('/') && stateKey(prefix, true) &&
+      listedKey.starts_with(prefix), "expected a listed key in a data directory");
+  listedNamespace(prefix);
   const auto suffix = std::string_view(listedKey).substr(prefix.size());
   prefix.pop_back();
   Call call{kj::HttpMethod::DELETE, std::move(prefix), ""};
