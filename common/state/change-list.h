@@ -126,7 +126,10 @@ public:
   KJ_DISALLOW_COPY_AND_MOVE(ChangeReader);
   kj::Promise<void> poll(uint32_t maxEntries, bool discover, bool recheck);
   const Cursor& applied() const { return cursor; }
-  const std::optional<Changes>& pending() const { return batch; }
+  // After a partial failure the successful writers are already visible.
+  // Retry failed writers on idle or full recheck ticks. New work for a
+  // healthy writer does not wait behind those retries.
+  std::optional<Changes> pending() const;
 
   // For a first load outside the catalog's own load fence. Stage from a
   // captured cursor, discarding the result if a refresh raced this read.
@@ -148,7 +151,9 @@ private:
   ChangeStore& store;
   Cursor cursor;
   Refresh refresh;
-  std::optional<Changes> batch;
+  kj::Promise<void> apply(const Changes&);
+  std::map<std::string, Changes> outstanding;
+  std::optional<Changes> recovery;
   std::map<std::string, Loading> loading;
   ChangeWindow known;
   std::string lastWriter;

@@ -226,7 +226,8 @@ void pages(kj::WaitScope& wait) {
   bucket.put({b, 7}, edit(8));
   bucket.put({b, 8}, edit(9));
   auto late = advance(store, {}, 1).wait(wait);
-  check(late.entries == std::vector{edit(8)} && late.through.at(b) == 7 && late.recheckLoaded,
+  check(late.entries == std::vector{edit(8)} && late.entryKeys == std::vector{ChangeKey{b, 7}} &&
+      late.through.at(b) == 7 && late.recheckLoaded,
       "late writer skipped first kept entry");
   bucket.objects.clear();
   bucket.put({a, UINT64_MAX}, edit(10));
@@ -338,7 +339,7 @@ void stale(kj::WaitScope& wait) {
   });
   check(!load.poll(wait), "load completed before its reply");
   bucket.put({a, 1}, edit(4));
-  bucket.put({b, 1}, edit(2));
+  bucket.put({a, 2}, edit(2));
   auto poll = reader.poll(2, true, false);
   check(!poll.poll(wait), "applied before in-flight revision check");
   gate.fulfiller->fulfill();
@@ -346,7 +347,7 @@ void stale(kj::WaitScope& wait) {
   rejects([&] { poll.wait(wait); }, "failed load acknowledged");
   check(!published && reader.applied().empty() && reader.pending(), "failed read lost work");
   reader.poll(2, false, false).wait(wait);
-  check(reader.applied() == Cursor{{a, 1}, {b, 1}}, "retry failed after cancelled load");
+  check(reader.applied() == Cursor{{a, 2}}, "retry failed after cancelled load");
 }
 
 void claimDuringLoad(kj::WaitScope& wait) {
@@ -388,7 +389,53 @@ void deferred(kj::WaitScope& wait) {
   auto previous = catalog.rechecks;
   reader.poll(1, true, false).wait(wait);
   reader.poll(1, true, false).wait(wait);
+  check(reader.applied().empty(), "vanished writer history accumulated");
   check(catalog.rechecks == previous + 1, "missing writer did not trigger exactly one recheck");
+}
+
+void independent(kj::WaitScope& wait) {
+  for (unsigned limit : {1u, 2u}) {
+    Bucket bucket;
+    PagedChangeStore store(bucket, 1);
+    bucket.put({a, 1}, edit(2, "left"));
+    bucket.put({b, 1}, edit(3, "right"));
+    auto mixed = advance(store, {}, 2).wait(wait);
+    check(mixed.entryKeys == std::vector{ChangeKey{a, 1}, ChangeKey{b, 1}} &&
+        mixed.entries == std::vector{edit(2, "left"), edit(3, "right")}, "wrong mixed attribution");
+    bool failLeft = true;
+    unsigned left = 0, right = 0;
+    auto refresh = [&](Changes batch) -> kj::Promise<void> {
+      check(!batch.recheckLoaded && batch.entries.size() == 1 && batch.entryKeys.size() == 1,
+          "ordinary refresh coupled writers");
+      auto& at = batch.entryKeys.front();
+      check(batch.through == Cursor{{at.writer, at.sequence}}, "borrowed another writer's progress");
+      if (at.writer == a) {
+        ++left;
+        check(batch.entries.front() == edit(2, "left"), "lost failed work");
+        KJ_REQUIRE(!failLeft, "left unavailable");
+      } else {
+        ++right;
+        check(at.writer == b && at.sequence == right && batch.entries.front() == edit(2 + right, "right"),
+            "rotated writer has the wrong key or body");
+      }
+      co_return;
+    };
+    ChangeReader reader(store, {}, refresh);
+    rejects([&] { reader.poll(limit, true, false).wait(wait); }, "hid failed writer");
+    check(right == limit - 1, "healthy writer blocked in mixed batch");
+    if (limit == 1) reader.poll(1, false, false).wait(wait);
+    check(reader.applied() == Cursor{{b, 1}} && reader.pending()->through == Cursor{{a, 1}},
+        "failed writer lost or healthy writer unacknowledged");
+    bucket.put({b, 2}, edit(4, "right"));
+    reader.poll(1, true, false).wait(wait);
+    check(left == 1 && right == 2 && reader.applied() == Cursor{{b, 2}} &&
+        reader.pending()->entryKeys == std::vector{ChangeKey{a, 1}}, "healthy writer retried its sibling");
+    failLeft = false;
+    bucket.objects.erase(key(ChangeKey{a, 1}));
+    reader.poll(1, false, false).wait(wait);
+    check(left == 2 && reader.applied() == Cursor{{a, 1}, {b, 2}} && !reader.pending(),
+        "failed writer did not recover independently");
+  }
 }
 
 void recover(kj::WaitScope& wait) {
@@ -435,6 +482,7 @@ void recover(kj::WaitScope& wait) {
   reader.poll(1, false, false).wait(wait);
   check(catalog.loaded == catalog.facts && reader.applied().at(a) == 8 && !reader.pending(),
       "did not retry pending work after loss");
+  bucket.put({a, 9}, edit(7));
   bucket.unreadable = true;
   rejects([&] { reader.poll(1, true, false).wait(wait); }, "read error became absence");
   bucket.unreadable = false;
@@ -454,6 +502,7 @@ int main() {
     orders(wait);
     loadRace(wait);
     recover(wait);
+    independent(wait);
     stale(wait);
     deferred(wait);
     claimDuringLoad(wait);
