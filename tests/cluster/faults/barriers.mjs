@@ -55,8 +55,8 @@ export async function withBarriers(caseName, run, { signal, processes = new Map(
       close(reason) {
         if (state === 'released') return;
         record(state === 'armed' ? 'cancel' : 'unblock', id);
+        if (state === 'armed') arrival.reject(reason);
         state = 'released';
-        arrival.reject(reason);
         departure.resolve();
       },
     };
@@ -154,17 +154,29 @@ export async function withBarriers(caseName, run, { signal, processes = new Map(
     for (const gate of gates.values()) gate?.close(controller.signal.reason);
   }
 
+  // A case may be awaiting a reply from the very process it stopped.
+  // Cancellation must start restoration even if that request never settles.
+  const interrupted = Promise.withResolvers();
+  function interrupt() {
+    close();
+    interrupted.reject(signal.reason);
+  }
+
   const errors = [];
   let result;
   try {
     signal?.throwIfAborted();
-    signal?.addEventListener('abort', close, { once: true });
-    result = await run(barriers);
+    signal?.addEventListener('abort', interrupt, { once: true });
+    const body = Promise.resolve().then(() => {
+      signal?.throwIfAborted();
+      return run(barriers);
+    });
+    result = await Promise.race([body, interrupted.promise]);
     signal?.throwIfAborted();
   } catch (error) {
     errors.push(error);
   } finally {
-    signal?.removeEventListener('abort', close);
+    signal?.removeEventListener('abort', interrupt);
     close();
     for (const { id } of stopped.values()) cleanup.push(() => restore(id));
     for (const fn of cleanup.reverse()) {
