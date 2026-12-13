@@ -311,6 +311,21 @@ void latePartnerLog(kj::WaitScope& wait) {
   lookup({split}, 109, 119, false);
 }
 
+void adjacentRange(kj::WaitScope& wait) {
+  // Even an aged successor starting at 66 leaves the end at 65 intact.
+  const ListedFile next{{File::MERGED_LOG, 66, 128, {1, 1}}, 20, 0};
+  for (auto type : {File::MERGED_LOG, File::SNAPSHOT}) {
+    const ListedFile prefix{{type, 1, 65, {1, 1}}, 1, 0};
+    Store store;
+    for (int i = 0; i < 2; ++i) store.page({prefix, next}, 120);
+    Bookmark exact{database, 65, 65};
+    auto point = store.lookup(wait, 650);
+    auto direct = store.lookup(wait, exact);
+    check(point && direct && point->resolved == exact && direct->resolved == exact,
+        "an adjacent range cannot expire the preceding endpoint");
+  }
+}
+
 void replayOnly(kj::WaitScope& wait) {
   // The small log still supplies position 1. Its end has aged out under
   // [2,4], which is too late for a lookup at 3. The merge [3,3] is kept.
@@ -633,6 +648,7 @@ int main() {
   kj::WaitScope wait(loop);
   pageOrders();
   latePartnerLog(wait);
+  adjacentRange(wait);
   replayOnly(wait);
   retention(wait);
   requests(wait);

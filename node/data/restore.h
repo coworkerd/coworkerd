@@ -117,8 +117,8 @@ struct RetentionFilter {
 };
 using CoverFiles = std::function<kj::Promise<std::optional<RetentionFilter>>(std::span<const ListedFile>, const Evidence&)>;
 
-// Use one fresh query per victim page. Merges can only cover small logs.
-// All snapshots, including earlier boundaries, participate in every query.
+// Give each scoped query the complete replacement stream. Only the
+// shared reader decides which ranges can affect the requested endpoints.
 template <class Coverage, class Rules>
 kj::Promise<std::optional<RetentionFilter>> coverFiles(const Rules& rules, std::span<const ListedFile> files,
     const Evidence& evidence, uint64_t retentionMs) {
@@ -126,9 +126,7 @@ kj::Promise<std::optional<RetentionFilter>> coverFiles(const Rules& rules, std::
   coverage.retentionMs = retentionMs;
   coverage.cutChain = evidence.cuts;
   coverage.replacements = decltype(coverage.replacements)::forPage(files);
-  auto merges = std::ranges::any_of(files, [](const ListedFile& f) { return f.file.kind == File::SMALL_LOG; });
   for (auto kind : {File::SNAPSHOT, File::MERGED_LOG}) {
-    if (kind == File::MERGED_LOG && !merges) continue;
     auto range = kind == File::SNAPSHOT ? evidence.snapshots : evidence.merges;
     for (auto i = range.first; i < range.past; ++i) {
       auto page = co_await evidence.listing.read(i);
