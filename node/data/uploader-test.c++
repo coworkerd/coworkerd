@@ -231,11 +231,12 @@ struct Image {
 // the newest snapshot and the winning log at each successive position.
 ReadPlan plan(std::span<const std::string_view> names, ReadFailure* gap = nullptr) {
   ReadPlan result{};
-  std::vector<File> all, logs;
+  std::vector<File> all, logs, boundaries;
   for (auto name : names) if (auto file = parseFileName(name)) all.push_back(*file);
   std::map<Term, File> cuts;
   for (const auto& file : all) {
     if (file.kind == File::CUT) { KJ_REQUIRE(cuts.emplace(file.term, file).second); }
+    if (file.kind == File::CUT || file.kind == File::SNAPSHOT) boundaries.push_back(file);
   }
   while (!cuts.empty()) {
     auto cut = std::prev(cuts.end());
@@ -251,12 +252,12 @@ ReadPlan plan(std::span<const std::string_view> names, ReadFailure* gap = nullpt
   for (auto& [writer, cut] : cuts) result.outsideChain.push_back(cut);
   for (const auto& file : all) {
     if (file.kind == File::CUT) continue;
-    auto boundary = std::find_if(all.begin(), all.end(), [&](const File& other) {
+    auto boundary = std::find_if(boundaries.begin(), boundaries.end(), [&](const File& other) {
       if (other.kind == File::CUT && cuts.contains(other.term)) return false;
       return other.term > file.term && ((other.kind == File::CUT && file.end >= other.start) ||
           (other.kind == File::SNAPSHOT && file.end > other.end));
     });
-    if (boundary != all.end()) {
+    if (boundary != boundaries.end()) {
       result.excluded.push_back({file, *boundary});
     } else if (file.kind == File::SNAPSHOT) {
       if (!result.snapshot || file.end > result.through) {
@@ -461,6 +462,7 @@ struct Store final: UploadStore {
       LOST_ABORT, OLD_FIRST, NEW_FIRST, OTHER_FIRST, CONFLICT_ABSENT } race = NONE;
   std::string lateBody;
   kj::Promise<void>* beforeLoser = nullptr;
+  unsigned pageSizeLimit = 1;
   unsigned cycleScan = 0, scan = 0, cyclicPages = 0, multipartCycle = 0;
   std::string etag = "\"one\"";
   uint64_t modified = 1000000000, date = 1000000000, headDate = 1000000000;
@@ -508,10 +510,11 @@ struct Store final: UploadStore {
       page.nextToken = cyclicPages % 2 ? "A" : "B";
       co_return page;
     }
-    if (item != objects.end()) {
+    while (item != objects.end() && page.objects.size() < pageSizeLimit) {
       page.objects.push_back(metadata(item->first));
-      if (std::next(item) != objects.end()) page.nextToken = item->first;
+      ++item;
     }
+    if (item != objects.end()) page.nextToken = page.objects.back().key;
     co_return page;
   }
   kj::Promise<std::optional<coworkerd::ListedObject>> probe(FileKey file) override {
@@ -650,11 +653,20 @@ struct Store final: UploadStore {
 
 struct Planner final: ReadPlanner {
   std::vector<std::string> names;
+  bool logs = false;
+  void beginLogs() override {
+    KJ_REQUIRE(!logs);
+    logs = true;
+  }
   void add(std::span<const std::string_view> page) override {
     KJ_REQUIRE(page.size() <= 1000);
-    for (auto name : page) names.emplace_back(name);
+    for (auto name : page) {
+      KJ_REQUIRE(name.starts_with("log/") == logs);
+      names.emplace_back(name);
+    }
   }
   std::variant<ReadPlan, ReadFailure> finish() override {
+    KJ_REQUIRE(logs);
     std::vector<std::string_view> refs(names.begin(), names.end());
     ReadFailure gap{};
     auto result = plan(refs, &gap);
@@ -850,6 +862,84 @@ void overlapRetry(kj::WaitScope& wait) {
   KJ_REQUIRE(f.store.creates == 2 && f.source.publishedFiles.back() == second && f.read().through == 2);
 }
 
+void interruptedSweep(kj::WaitScope& wait) {
+  auto p = policy;
+  p.retentionMs = 1;
+  Fixture f(p);
+  auto& store = f.store;
+  store.pageSizeLimit = 1000;
+  // Interrupted cleanup left many disjoint merges. The two small logs
+  // fit on one remote page, but their joint query would span every merge.
+  constexpr auto end = 2 * MAX_PLANNING_RECORDS + 1;
+  const File last{File::SMALL_LOG, end, end, term}, base{File::SNAPSHOT, 1, end, term};
+  for (uint64_t i = 1; i <= end; i += 2) store.objects[name({File::MERGED_LOG, i, i, term})] = "merge";
+  for (auto file : {first, last, base}) store.objects[name(file)] = "data";
+  store.objects[databasePrefix(db) + "future"] = "unknown";
+  auto count = store.objects.size() - 1;
+  size_t seen = 0, partners = 0;
+  store.onPrune = [&](const auto& ctx, const auto& page, const auto& carry) {
+    if (!seen) store.objects[name(second)] = "late";
+    KJ_REQUIRE(!carry.replacements.forAllFiles() && carry.replacements.size() <= 2);
+    KJ_REQUIRE(ctx.progress && ctx.progress->versions.size() == carry.replacements.size());
+    KJ_REQUIRE(carry.snapshot.has_value() && carry.snapshot->file == base && !carry.cursor);
+    for (auto& item : page) {
+      KJ_REQUIRE(item.key != name(second) && item.key != databasePrefix(db) + "future");
+      ++seen;
+      if (item.key != name(first) && item.key != name(last)) continue;
+      auto pos = item.key == name(first) ? 1u : end;
+      File expected{File::MERGED_LOG, pos, pos, term};
+      KJ_REQUIRE(carry.replacements.size() == 2 && carry.replacements[0].file == expected);
+      ++partners;
+    }
+  };
+  f.uploader.firstOpen({}, ReadPlan{base, {}, {}, {}, {}, end});
+  f.uploader.tick(4096, end, 0).wait(wait);
+  KJ_REQUIRE(seen == count && partners == 2 && store.scan == 1);
+}
+
+void wideProofs(kj::WaitScope& wait) {
+  auto p = policy;
+  p.retentionMs = 1;
+  Fixture f(p);
+  auto& store = f.store;
+  store.pageSizeLimit = 1000;
+  constexpr File base{File::SNAPSHOT, 1, 600, term};
+  store.objects[name(base)] = "base";
+  for (uint64_t i = 1; i <= 600; ++i) {
+    store.objects[name({File::MERGED_LOG, i, i, term})] = "merge";
+    if (i <= 200) store.objects[name({File::SMALL_LOG, i, 600, term})] = "wide";
+  }
+  size_t seen = 0;
+  store.onPrune = [&](const auto&, const auto& page, const auto&) {
+    size_t positions = 0;
+    for (const auto& entry : page) {
+      const auto file = std::get<FileKey>(*parseKey(entry.key)).file;
+      positions += file.kind == File::SMALL_LOG ? file.end - file.start + 1 : 1;
+    }
+    KJ_REQUIRE(positions <= MAX_PLANNING_RECORDS);
+    seen += page.size();
+  };
+  f.uploader.firstOpen({}, ReadPlan{base, {}, {}, {}, {}, 600});
+  f.uploader.tick(4096, 600, 0).wait(wait);
+  KJ_REQUIRE(seen == store.objects.size() && store.scan == 1);
+}
+
+void mergeAfterSnapshot(kj::WaitScope& wait) {
+  Fixture f;
+  prepare(f, wait);
+  f.uploader.upload({db, snapshot}, {}).wait(wait);
+  const File third{File::SMALL_LOG, 3, 3, term}, fourth{File::SMALL_LOG, 4, 4, term};
+  const File tail{File::MERGED_LOG, 3, 4, term};
+  f.source.history.add(term, 1, 'c', 2);
+  f.source.history.add(term, 2, 'd', 2);
+  for (auto file : {third, fourth}) f.uploader.upload({db, file}, {}).wait(wait);
+  f.store.onPrune = [&](const auto&, const auto&, const auto& carry) {
+    KJ_REQUIRE(!carry.snapshot && carry.merged && carry.merged->file == tail);
+  };
+  f.uploader.upload({db, tail}, {third, fourth}).wait(wait);
+  KJ_REQUIRE(f.read().through == 4 && f.store.objects.size() == 2);
+}
+
 void pruningHandoff(kj::WaitScope& wait) {
   Fixture immediate;
   immediate.store.objects[name(snapshot)] = "base";
@@ -897,7 +987,11 @@ void pruningHandoff(kj::WaitScope& wait) {
     KJ_REQUIRE(carry.cutChain == selected.cutChain && carry.ownCut && carry.ownCut->file == own);
     KJ_REQUIRE(carry.ownCut->lastModifiedUnixMs == 103 && carry.ownCut->pageDateUnixMs == 503);
     KJ_REQUIRE(carry.snapshot.has_value() && carry.snapshot->file == base && carry.snapshot->pageDateUnixMs == 501);
-    KJ_REQUIRE(page.size() == 1 && page[0].pageDateUnixMs == store.metadata(page[0].key).pageDateUnixMs);
+    KJ_REQUIRE(!carry.replacements.forAllFiles());
+    for (const auto& item : page) {
+      KJ_REQUIRE(item.pageDateUnixMs == store.metadata(item.key).pageDateUnixMs);
+      KJ_REQUIRE(item.size == store.objects.at(item.key).size() && item.etag == store.etag);
+    }
     KJ_REQUIRE(ctx.progress && carry.replacements.size() == 4 && ctx.progress->versions.size() == 4);
     auto find = [&](File file) {
       auto it = std::find_if(carry.replacements.begin(), carry.replacements.end(),
@@ -907,8 +1001,9 @@ void pruningHandoff(kj::WaitScope& wait) {
     };
     KJ_REQUIRE(find(older).lastModifiedUnixMs == 10 && find(older).pageDateUnixMs == 321 &&
         ctx.progress->versions.at(name(older))->etag == store.etag);
-    if (page[0].key == name(left) || page[0].key == name(right)) {
-      auto expected = page[0].key == name(left) ? a : b;
+    for (const auto& item : page) {
+      if (item.key != name(left) && item.key != name(right)) continue;
+      auto expected = item.key == name(left) ? a : b;
       auto cover = find(expected);
       KJ_REQUIRE(cover.lastModifiedUnixMs == 100 + expected.start);
       KJ_REQUIRE(cover.pageDateUnixMs == 500 + expected.end);
@@ -917,7 +1012,7 @@ void pruningHandoff(kj::WaitScope& wait) {
   };
   f.uploader.tick(4096, 4, 0).wait(wait);
   f.uploader.tick(4096, 4, 0).wait(wait);
-  KJ_REQUIRE(partners == 2 && store.lists == 2 * store.objects.size());
+  KJ_REQUIRE(partners == 2 && store.lists == store.objects.size() && store.scan == 1);
 
   Fixture g(p);
   prepare(g, wait);
@@ -1142,6 +1237,7 @@ void cursorCycles(kj::WaitScope& wait) {
     Fixture f;
     auto& store = f.store;
     store.cycleScan = cycle;
+    if (cycle == 2) store.objects[name(second)] = "gap";
     f.uploader.firstOpen({}, {});
     auto error = kj::runCatchingExceptions([&] {
       if (cycle == 3) {
@@ -1157,9 +1253,10 @@ void cursorCycles(kj::WaitScope& wait) {
     } else {
       KJ_REQUIRE(store.cyclicPages == 3);
       store.cycleScan = 0;
+      store.objects.clear();
       auto before = store.scan;
       f.uploader.tick(0, 0, 0).wait(wait);
-      KJ_REQUIRE(store.scan == before + 2);
+      KJ_REQUIRE(store.scan == before + 1);
     }
   }
 }
@@ -1751,7 +1848,7 @@ void pagedGap(kj::WaitScope& wait) {
     auto upload = [&] { f.uploader.upload({db, base}, {}).wait(wait); };
     if (repaired) upload();
     else rejects(upload);
-    KJ_REQUIRE(scans == (repaired ? 3 : 2) && store.begins == 1 && store.objects.contains(name(base)));
+    KJ_REQUIRE(scans == 2 && store.begins == 1 && store.objects.contains(name(base)));
   }
 }
 
@@ -1896,6 +1993,9 @@ int main() {
   orderedCreates(io.waitScope);
   overlapRetry(io.waitScope);
   pruningHandoff(io.waitScope);
+  mergeAfterSnapshot(io.waitScope);
+  interruptedSweep(io.waitScope);
+  wideProofs(io.waitScope);
   compaction(io.waitScope);
   snapshots(io.waitScope);
   uncertainCompletion(io.waitScope);
