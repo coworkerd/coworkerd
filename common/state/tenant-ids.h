@@ -51,7 +51,9 @@ void markTenantDeleting(Manifest&);
 class TenantRegistry {
 public:
   virtual ~TenantRegistry() = default;
-  virtual std::string randomId() = 0;
+  virtual std::string randomId();
+  // Conditional creates return false on collision. Only a failure marked
+  // with markWriteOutcomeUnknown calls for read-back. Other errors propagate.
   virtual kj::Promise<bool> registerOnce(TenantRegistration) = 0;
   virtual kj::Promise<bool> registered(std::string tenantId) = 0;
   virtual kj::Promise<bool> deleted(std::string tenantId) = 0;
@@ -78,7 +80,8 @@ public:
 };
 
 // For a successful conditional create or a matching read-back. A mark
-// returns false, an uncertain position fails. Neither publishes anything.
+// returns false. Two successors fail with isWriteOutcomeUnknown, never a
+// retryable write conflict. Neither outcome publishes anything.
 kj::Promise<bool> publishTenantRevision(TenantRegistry&, ManifestKey);
 kj::Promise<CreatedTenant> createTenant(TenantRegistry&, std::optional<std::string> requestedId,
     uint64_t nowUnixMs);

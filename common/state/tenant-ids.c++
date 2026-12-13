@@ -6,6 +6,8 @@
 
 #include <capnp/message.h>
 #include <kj/debug.h>
+#include <kj/encoding.h>
+#include <openssl/rand.h>
 
 #include <charconv>
 #include <stdexcept>
@@ -77,7 +79,13 @@ kj::Promise<bool> reserve(TenantRegistry& store, const std::string& id, uint64_t
 kj::Promise<bool> confirmed(TenantRegistry& store, const ManifestKey& key) {
   auto count = co_await store.successors(key.tenantId, *key.revision);
   if (co_await store.deleted(key.tenantId)) co_return false;
-  if (count >= 2) failConflict("uncertain tenant revision");
+  if (count >= 2) {
+    // The slot could already have been pruned and reused. A normal
+    // conflict would invite recomputing an edit that may have committed.
+    auto error = KJ_EXCEPTION(FAILED, "uncertain tenant revision");
+    markWriteOutcomeUnknown(error);
+    kj::throwFatalException(kj::mv(error));
+  }
   co_return true;
 }
 
@@ -139,6 +147,12 @@ std::optional<TenantDeletion> decodeTenantDeletion(std::string_view bytes) {
   return decode<TenantDeletion>(bytes, "deletedUnixMs");
 }
 
+std::string TenantRegistry::randomId() {
+  kj::byte bytes[16];
+  KJ_REQUIRE(RAND_bytes(bytes, sizeof(bytes)) == 1, "cannot draw a tenant id");
+  return kj::encodeHex(kj::arrayPtr(bytes, sizeof(bytes))).cStr();
+}
+
 kj::Promise<bool> publishTenantRevision(TenantRegistry& store, ManifestKey key) {
   KJ_REQUIRE(validTenantId(key.tenantId) && key.revision && *key.revision, "invalid tenant revision");
   if (!(co_await confirmed(store, key))) co_return false;
@@ -156,7 +170,7 @@ kj::Promise<CreatedTenant> createTenant(TenantRegistry& store, std::optional<std
     // reservation. An explicit request can finish it.
     if (!reserved && !requestedId) continue;
     auto result = co_await createFirst(store, id);
-    if (!requestedId && result != Creation::CREATED) continue;
+    if (!requestedId && result == Creation::ALREADY_EXISTS) continue;
     co_return CreatedTenant{id, result};
   }
 }

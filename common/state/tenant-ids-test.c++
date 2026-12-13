@@ -35,6 +35,18 @@ void fails(kj::Promise<T> promise, kj::WaitScope& wait) {
   throw std::runtime_error("expected operation to fail");
 }
 
+template <typename T>
+void uncertain(kj::Promise<T> promise, kj::WaitScope& wait) {
+  try {
+    promise.wait(wait);
+  } catch (const kj::Exception& error) {
+    check(coworkerd::isWriteOutcomeUnknown(error) && !coworkerd::isWriteConflict(error),
+        "ambiguous revision reported as a definite loss");
+    return;
+  }
+  throw std::runtime_error("expected an unknown write outcome");
+}
+
 void records() {
   auto start = encodeRegistration(TenantRegistration{"a-1", UINT64_MAX});
   auto end = encodeDeletion(TenantDeletion{"a-1", 0});
@@ -73,6 +85,7 @@ struct Row {
   uint64_t registered = 0, deleted = 0;
   std::map<uint64_t, int> revisions;
   bool credentials = false, content = false, hint = false;
+  std::string note;
   int visible() const {
     return deleted || revisions.empty() ? 0 : revisions.rbegin()->second;
   }
@@ -107,6 +120,7 @@ struct Store final: TenantRegistry {
   kj::Own<kj::PromiseFulfiller<void>> pending;
   std::string observations;
   explicit Store(Bucket& bucket, int writer = 1): bucket(bucket), writer(writer) {}
+  ~Store() noexcept override = default;
 
   kj::Promise<void> visit(Op op) {
     trace.push_back(op);
@@ -170,7 +184,9 @@ struct Store final: TenantRegistry {
     bool created = write(Op::CREATE, [this, id] {
       auto& row = bucket.rows[id];
       check(row.registered, "manifest before registration");
-      return row.revisions.emplace(1, writer).second;
+      bool won = row.revisions.emplace(1, writer).second;
+      if (won) row.note = "same display note";
+      return won;
     });
     observations += created;
     co_return created;
@@ -238,6 +254,7 @@ struct Store final: TenantRegistry {
       auto& row = bucket.rows[id];
       check(row.deleted, "directory removed before mark");
       row.revisions.clear();
+      row.note.clear();
       row.content = row.hint = false;
       bucket.manifest.reset();
       return true;
@@ -268,6 +285,9 @@ void sweep(Store& store, kj::WaitScope& wait) {
 void creation(kj::WaitScope& wait) {
   Bucket b;
   Store a(b), other(b, 2);
+  auto generated = a.TenantRegistry::randomId();
+  check(validTenantId(generated) && generated != "default" && generated != a.TenantRegistry::randomId(),
+      "generated id");
   for (std::string id: std::vector<std::string>{"", "default", "A", "-x", "x-", "a.b", "a/b", "a_b",
            std::string(64, 'a')}) {
     check(createTenant(a, id, 10).wait(wait).result == Creation::INVALID_ID, "accepted invalid id");
@@ -292,7 +312,17 @@ void creation(kj::WaitScope& wait) {
   deleteTenant(a, "unknown", 17).wait(wait);
   check(!b.rows["unknown"].deleted, "burned unused id");
   deleteTenant(a, "half", 18).wait(wait);
+  other.trace.clear();
   check(createTenant(other, "half", 19).wait(wait).result == Creation::DELETED, "deleted incomplete id");
+  check(!std::ranges::count(other.trace, Op::LIST), "read the directory of a permanently marked id");
+
+  for (auto refused: {Op::RESERVE, Op::CREATE}) {
+    Bucket facts;
+    Store request(facts);
+    request.before = [&](Op op) { if (op == refused) coworkerd::failStorage("unsent"); };
+    fails(createTenant(request, "t", 1), wait);
+    check(request.trace.back() == refused, "read back a request never sent");
+  }
 
   for (auto op: {Op::RESERVE, Op::CREATE}) {
     Bucket facts;
@@ -305,18 +335,33 @@ void creation(kj::WaitScope& wait) {
     check(createTenant(request, "t", 2).wait(wait).result == Creation::ALREADY_EXISTS &&
         facts.rows["t"].registered == 1 && facts.changes == 1, "retry claimed an existing tenant");
   }
-  for (bool pruned: {false, true}) {
+  enum class ReadBack { COMPETITOR, SAME, REUSED, MARKED, DEFINITE_LOSS };
+  for (auto reply: {ReadBack::COMPETITOR, ReadBack::SAME, ReadBack::REUSED, ReadBack::MARKED,
+           ReadBack::DEFINITE_LOSS}) {
     Bucket facts;
     Store request(facts);
-    request.lose = Op::CREATE;
+    auto& row = facts.rows["t"];
+    if (reply != ReadBack::DEFINITE_LOSS) request.lose = Op::CREATE;
     request.before = [&](Op op) {
-      if (op == Op::CREATE) facts.rows["t"].revisions[1] = 2;
-      if (op == Op::READ && pruned) facts.rows["t"].revisions = {{1, 3}, {4, 2}, {5, 2}};
+      if (op == Op::CREATE && (reply == ReadBack::COMPETITOR || reply == ReadBack::DEFINITE_LOSS))
+        row.revisions[1] = 2;
+      if (op == Op::READ && reply != ReadBack::COMPETITOR) {
+        row.revisions.emplace(2, 2);
+        row.revisions.emplace(3, 2);
+        if (reply == ReadBack::REUSED || reply == ReadBack::MARKED) {
+          row.revisions.erase(1);
+          row.revisions.emplace(1, 3);
+        }
+        if (reply == ReadBack::MARKED) row.deleted = 9;
+      }
     };
     auto result = createTenant(request, "t", 1);
-    if (pruned) fails(kj::mv(result), wait);
+    if (reply == ReadBack::REUSED || reply == ReadBack::SAME) uncertain(kj::mv(result), wait);
+    else if (reply == ReadBack::MARKED)
+      check(result.wait(wait).result == Creation::DELETED, "uncertainty hid a permanent mark");
     else check(result.wait(wait).result == Creation::ALREADY_EXISTS, "adopted competing bytes");
-    check(facts.changes == 0, "published a different writer's proposal");
+    check(std::ranges::count(request.trace, Op::CREATE) == 1 && std::ranges::count(request.trace, Op::READ) == 1 &&
+        facts.changes == 0 && facts.claims.empty() && !row.hint, "recomputed or published disputed revision");
   }
 }
 
@@ -329,7 +374,7 @@ void deletion(kj::WaitScope& wait) {
     b.claims = {"old", "current"};
     auto& m = b.manifest.emplace();
     m.tenantId = "app";
-    m.hostnames["example.test"] = {};
+    m.hostnames.try_emplace("example.test");
     m.workers["one"].namespaces["class"].id = "class-a";
     m.workers["two"].namespaces["class"].id = "class-b";
     m.databases["database"].id = "db";
@@ -356,6 +401,14 @@ void deletion(kj::WaitScope& wait) {
 }
 
 void publication(kj::WaitScope& wait) {
+  {
+    Bucket b;
+    Store a(b);
+    fails(publishTenantRevision(a, {"app", {}}), wait);
+    fails(publishTenantRevision(a, {"app", 0}), wait);
+    fails(publishTenantRevision(a, {"../app", 2}), wait);
+    check(a.trace.empty(), "invalid revision reached storage");
+  }
   for (int successors: {0, 1, 2}) {
     Bucket b;
     Store a(b);
@@ -363,7 +416,7 @@ void publication(kj::WaitScope& wait) {
     row = {1, 0, {{2, 1}}};
     for (int i = 0; i < successors; ++i) row.revisions[3 + i] = 2;
     auto result = publishTenantRevision(a, {"app", 2});
-    if (successors == 2) fails(kj::mv(result), wait);
+    if (successors == 2) uncertain(kj::mv(result), wait);
     else check(result.wait(wait), "rejected retained revision");
     check(b.changes == (successors < 2) && row.hint == (successors < 2), "published uncertain revision");
   }
@@ -395,6 +448,22 @@ void publication(kj::WaitScope& wait) {
     check(createTenant(a, "app", 1).wait(wait).result == Creation::DELETED && b.changes == 0,
         "missed deletion during first revision confirmation");
   }
+  for (bool exists: {true, false}) {
+    Bucket b;
+    Store a(b);
+    if (exists) b.rows["app"] = {1, 0, {{1, 2}}};
+    a.after = [&](Op op) { if (op == Op::LIST) b.rows["app"].deleted = 3; };
+    check(createTenant(a, "app", 2).wait(wait).result == Creation::DELETED &&
+        !std::ranges::count(a.trace, Op::CREATE), "missed deletion at end of read");
+  }
+  {
+    Bucket b;
+    Store a(b);
+    a.draws = {"app", "fallback"};
+    a.after = [&](Op op) { if (op == Op::CREATE) b.rows["app"].deleted = 3; };
+    check(createTenant(a, {}, 1).wait(wait).result == Creation::DELETED && a.drawn == 1 &&
+        !b.changes, "retried a marked change under another id");
+  }
 }
 
 void maintenance(kj::WaitScope& wait) {
@@ -419,6 +488,8 @@ void maintenance(kj::WaitScope& wait) {
   check(row.registered == 1 && row.deleted == 3 && row.clean() && b.rows["a"].clean() && b.rows["z"].clean() &&
       b.rows["app2"].credentials && b.rows["app2"].visible() == 2, "paged late cleanup");
   check(b.claims.size() == 1, "purge deleted a claim");
+  restart.page = [](std::string, uint32_t) { return DeletedTenantPage{{}, "more"}; };
+  check(revisitDeletedTenants(restart, "", 1).wait(wait) == "more", "ended on a filtered page");
   fails(revisitDeletedTenants(restart, "", 0), wait);
   restart.page = [](std::string, uint32_t) { return DeletedTenantPage{{}, "same"}; };
   fails(revisitDeletedTenants(restart, "same", 1), wait);
@@ -432,6 +503,158 @@ void maintenance(kj::WaitScope& wait) {
   check(b.rows["app2"].credentials, "unmarked credentials removed");
 }
 
+
+// Explore the actual coroutines one store operation at a time. Replay a
+// prefix to fork it. Two prefixes with the same bucket, suspended calls and
+// answers have identical continuations, including outstanding late writes.
+enum class Mode { SUPPLIED, GENERATED, RESERVED, SHARED_NOTE };
+
+kj::Promise<void> creator(Store& store, std::string id, Mode mode, bool retry) {
+  for (int attempt = 0; attempt <= retry; ++attempt) {
+    std::optional<std::string> request = id;
+    if (mode == Mode::GENERATED && !attempt) {
+      request.reset();
+      store.draws = {id, store.writer == 1 ? "a" : "b"};
+    }
+    auto result = co_await createTenant(store, request, store.writer + attempt * 2);
+    id = result.tenantId;
+    auto& row = store.bucket.rows[id];
+    if (mode == Mode::RESERVED) {
+      check(result.result == Creation::INVALID_ID && store.trace.empty(), "reserved tenant reached store");
+    } else if (result.result == Creation::CREATED) {
+      check(!attempt && row.registered && (row.deleted || row.revisions.at(1) == store.writer),
+          "wrong creator or successful retry");
+    } else if (result.result == Creation::ALREADY_EXISTS) {
+      check(row.registered && !row.revisions.empty() && !row.deleted, "false already exists");
+    } else {
+      check(result.result == Creation::DELETED && row.deleted, "false permanent refusal");
+    }
+    store.observations += static_cast<char>(result.result);
+  }
+}
+
+kj::Promise<void> erase(Store& store, std::string id) {
+  try {
+    co_await deleteTenant(store, id, 7);
+    check(id != "default", "deleted reserved id");
+  } catch (const kj::Exception&) {
+    if (id != "default") throw;
+  }
+}
+
+struct Schedules {
+  Mode mode;
+  std::optional<Op> delayed;
+  std::unordered_set<std::string> visited;
+  size_t finished = 0;
+
+  void explore(kj::WaitScope& wait, std::string prefix = {}) {
+    Bucket b;
+    const std::string id = mode == Mode::RESERVED ? "default" : "t";
+    Store stopped(b, 4);
+    if (delayed) {
+      stopped.delay = delayed;
+      if (*delayed == Op::RESERVE || *delayed == Op::CREATE) {
+        fails(createTenant(stopped, id, 4), wait);
+        check(b.rows[id].clean() && !b.changes, "unanswered create published");
+      } else {
+        b.rows[id] = {4, 0, {{1, 4}}, true, true, true};
+        fails(deleteTenant(stopped, id, 5), wait);
+      }
+      check(bool(stopped.late), "did not capture delayed request");
+    }
+    Store a(b, 1), second(b, 2), d(b, 3);
+    std::array<Store*, 3> actors{&a, &second, &d};
+    for (auto actor: actors) actor->paused = true;
+    std::array<kj::Promise<void>, 3> jobs{
+      creator(a, id, mode, true), creator(second, mode == Mode::SHARED_NOTE ? "u" : id, mode, false), erase(d, id)
+    };
+    std::array<bool, 3> done{};
+    std::map<std::string, int> winners;
+    for (size_t step = 0;; ++step) {
+      for (size_t i = 0; i < jobs.size(); ++i) {
+        if (!done[i] && jobs[i].poll(wait)) {
+          jobs[i].wait(wait);
+          done[i] = true;
+        }
+      }
+      for (auto& [name, row]: b.rows) {
+        check(row.registered || (!row.deleted && row.clean()), "unregistered state");
+        if (row.deleted) {
+          check(!row.visible(), "marked tenant visible");
+        } else if (row.visible()) {
+          auto [it, fresh] = winners.emplace(name, row.visible());
+          check(fresh || it->second == row.visible(), "changed creator");
+        }
+      }
+      if (step == prefix.size()) break;
+      auto actor = prefix[step];
+      if (actor == 'L') std::exchange(stopped.late, {})();
+      else actors[actor - '0']->resume();
+    }
+
+    // Small fixture ids are letters. All counters and operation codes
+    // below fit in a byte, with '/' separating variable-length fields.
+    std::string state;
+    for (auto& [name, row]: b.rows) {
+      state += name;
+      state += row.registered;
+      state += row.deleted;
+      state += row.hint;
+      state += row.credentials;
+      state += row.content;
+      for (auto [revision, owner]: row.revisions) {
+        state += revision;
+        state += owner;
+      }
+      state += '/';
+    }
+    for (size_t i = 0; i < actors.size(); ++i) {
+      auto actor = actors[i];
+      state += done[i];
+      state += actor->drawn;
+      for (auto op: actor->trace) state += static_cast<char>(op);
+      state += '/';
+      state += actor->observations;
+      state += '/';
+    }
+    state += bool(stopped.late);
+    state += b.changes;
+    for (auto& claim: b.claims) state += claim;
+    if (!visited.insert(std::move(state)).second) return;
+
+    if (stopped.late) explore(wait, prefix + 'L');
+    for (size_t i = 0; i < actors.size(); ++i) {
+      if (!done[i]) explore(wait, prefix + static_cast<char>('0' + i));
+    }
+    if (stopped.late || !std::ranges::all_of(done, [](bool value) { return value; })) return;
+    ++finished;
+    Store restart(b);
+    sweep(restart, wait);
+    for (auto& [name, row]: b.rows) {
+      if (row.deleted) check(row.clean() && row.registered, "residue after restart");
+      else if (mode == Mode::RESERVED) check(row.clean() && !row.registered, "reserved id allocated");
+      else check(row.visible() && row.registered, "unresolved registration");
+    }
+    if (mode == Mode::SHARED_NOTE) {
+      check(b.rows["u"].visible() == 2 && b.rows["u"].note == "same display note", "shared note affected neighbour");
+      if (!b.rows[id].deleted) check(b.rows[id].note == b.rows["u"].note, "distinct ids need distinct notes");
+    }
+  }
+};
+
+void schedules(kj::WaitScope& wait) {
+  for (auto mode: {Mode::SUPPLIED, Mode::GENERATED, Mode::RESERVED, Mode::SHARED_NOTE}) {
+    Schedules runs{mode, {}};
+    runs.explore(wait);
+    check(runs.finished > (mode == Mode::RESERVED ? 0 : 1), "missing schedules");
+  }
+  for (auto op: {Op::RESERVE, Op::CREATE, Op::STOP, Op::CREDENTIALS, Op::DELETE, Op::DIRECTORY}) {
+    Schedules runs{Mode::SUPPLIED, op};
+    runs.explore(wait);
+    check(runs.finished > 0, "missing late delivery");
+  }
+}
 }  // namespace
 
 int main() {
@@ -442,4 +665,5 @@ int main() {
   deletion(wait);
   publication(wait);
   maintenance(wait);
+  schedules(wait);
 }
