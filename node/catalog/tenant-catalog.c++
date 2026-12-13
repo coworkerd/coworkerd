@@ -129,7 +129,32 @@ struct TenantCatalog::State {
   };
   std::list<std::string> lru;
   std::map<std::string, Resident> residents;
-  std::map<std::string, std::string> owners;  // only verified, resident pairs
+  std::map<std::string, Claim> owners;  // only verified, resident pairs
+
+  static bool sameClaim(const Claim& a, const Claim& b) {
+    return a.sequence == b.sequence && a.tenantId == b.tenantId &&
+        a.number == b.number && a.hostname == b.hostname;
+  }
+
+  bool current(const Claim& claim) const {
+    auto it = owners.find(claim.hostname);
+    return it != owners.end() && sameClaim(it->second, claim);
+  }
+
+  // Invalidation only removes index entries. Do not copy the contents of
+  // every affected tenant just to deliver a change notification.
+  Tenant view(Resident& item) {
+    auto invalid = [&](const Claim& proof) { return !current(proof); };
+    if (std::ranges::any_of(item.tenant->verified, invalid)) {
+      // All published instances originate as mutable LoadedTenant objects.
+      auto next = item.tenant.use_count() == 1 ? std::const_pointer_cast<LoadedTenant>(item.tenant)
+                                              : std::make_shared<LoadedTenant>(*item.tenant);
+      std::erase_if(next->verified, invalid);
+      item.tenant = std::move(next);
+    }
+    touch(item);
+    return item.tenant;
+  }
 
   void touch(Resident& item) {
     if (item.position != lru.end()) lru.splice(lru.end(), lru, item.position);
@@ -138,7 +163,7 @@ struct TenantCatalog::State {
   void forgetClaims(const Resident& item) {
     for (auto& claim : item.tenant->verified) {
       auto it = owners.find(claim.hostname);
-      if (it != owners.end() && it->second == claim.tenantId) owners.erase(it);
+      if (it != owners.end() && sameClaim(it->second, claim)) owners.erase(it);
     }
   }
 
@@ -166,12 +191,26 @@ struct TenantCatalog::State {
       forgetClaims(it->second);
     }
     for (auto& claim : tenant->verified) {
+      auto old = owners.find(claim.hostname);
+      if (old != owners.end() && old->second.sequence > claim.sequence) continue;
       misses.erase({Name::HOST, claim.hostname});
-      owners[claim.hostname] = id;
+      changedHost(claim.hostname);
+      owners[claim.hostname] = claim;
+      // Fence old observations even if this new owner is evicted before
+      // the other load resumes. A waiting miss may predate the claim.
+      for (auto& [name, load] : pending) {
+        if (name.kind == Name::HOST) {
+          if (name.value == claim.hostname && (!load->claim || load->claim->sequence < claim.sequence))
+            load->invalidate(0);
+        } else if (auto checked = load->checking.find(claim.hostname);
+            checked != load->checking.end() && checked->second < claim.sequence) {
+          load->invalidate(0);
+        }
+      }
     }
-    it->second.tenant = tenant;
+    it->second.tenant = std::move(tenant);
     it->second.checked = source.monotonicMs();
-    return tenant;
+    return view(it->second);
   }
 
   // Register each read before asking the source. A refresh can then fence
@@ -182,7 +221,9 @@ struct TenantCatalog::State {
     unsigned waiters = 0;
     bool retry = false, refreshOnly = false;
     std::optional<Claim> claim;
-    std::set<std::string> checking, namespaces;
+    std::optional<Manifest> prefetched;
+    std::map<std::string, uint64_t> checking;
+    std::set<std::string> namespaces;
     kj::Own<kj::PromiseFulfiller<void>> changed;
     kj::ForkedPromise<Lookup> result = nullptr;
 
@@ -190,6 +231,7 @@ struct TenantCatalog::State {
       minimum = std::max(minimum, revision);
       retry = true;
       claim.reset();
+      prefetched.reset();
       if (changed && changed->isWaiting()) changed->fulfill();
     }
   };
@@ -209,22 +251,18 @@ struct TenantCatalog::State {
   };
 
   kj::Promise<Lookup> lookup(Name name, bool refresh = false, uint64_t minimum = 0,
-      std::optional<Claim> claim = {}, Demand* demand = nullptr) {
+      std::optional<Claim> claim = {}, Demand* demand = nullptr,
+      std::optional<Manifest> prefetched = {}) {
     auto now = source.monotonicMs();
     if (!refresh) {
       if (name.kind == Name::ID) {
         if (!validTenantId(name.value)) co_return LookupError::NOT_FOUND;
         if (auto it = residents.find(name.value); it != residents.end()) {
-          if (!claim || owners.contains(claim->hostname)) {
-            touch(it->second);
-            co_return it->second.tenant;
-          }
+          if (!claim || current(*claim)) co_return view(it->second);
           minimum = it->second.tenant->manifest.revision;
         }
       } else if (auto it = owners.find(name.value); it != owners.end()) {
-        auto& item = residents.at(it->second);
-        touch(item);
-        co_return item.tenant;
+        co_return view(residents.at(it->second.tenantId));
       }
       if (!claim && misses.contains(name, now, limits)) co_return LookupError::NOT_FOUND;
     }
@@ -249,6 +287,7 @@ struct TenantCatalog::State {
       load->minimum = minimum;
       load->refreshOnly = refresh && residents.contains(name.value);
       load->claim = std::move(claim);
+      load->prefetched = std::move(prefetched);
       pending.emplace(name, load);
       if (name.kind == Name::ID) ++activeIds;
       // Install the fork before invoking even a synchronously replying source.
@@ -270,11 +309,12 @@ struct TenantCatalog::State {
       load.retry = false;
       load.checking.clear();
       load.namespaces.clear();
-      if (load.claim) load.checking.insert(load.claim->hostname);
+      if (name.kind == Name::HOST) load.claim.reset();
+      if (load.claim) load.checking[load.claim->hostname] = load.claim->sequence;
       auto signal = kj::newPromiseAndFulfiller<void>();
       load.changed = kj::mv(signal.fulfiller);
       try {
-        auto read = name.kind == Name::ID ? readTenant(name.value, load) : readOwner(name.value);
+        auto read = name.kind == Name::ID ? readTenant(name.value, load) : readOwner(name.value, load);
         result = co_await read.exclusiveJoin(signal.promise.then([]() -> Lookup {
           return LookupError::STORAGE_UNAVAILABLE;
         }));
@@ -301,6 +341,19 @@ struct TenantCatalog::State {
   bool ownsHostname(const Claim& claim, const Manifest& manifest) const {
     auto pair = manifest.hostnames.find(claim.hostname);
     return claim.tenantId == manifest.tenantId && pair != manifest.hostnames.end() && pair->second == claim.number;
+  }
+
+  // A successful manifest read can revoke existing authority even if
+  // obtaining the replacement code or a registration subsequently fails.
+  void withdrawReleased(const Manifest& manifest) {
+    auto it = residents.find(manifest.tenantId);
+    if (it == residents.end() || manifest.revision < it->second.tenant->manifest.revision) return;
+    for (auto& proof : it->second.tenant->verified) {
+      if (current(proof) && !ownsHostname(proof, manifest)) {
+        owners.erase(proof.hostname);
+        changedHost(proof.hostname);
+      }
+    }
   }
 
   // The graph decodes the direct references of each verified object. Walk
@@ -368,22 +421,45 @@ struct TenantCatalog::State {
     // The source lists after each candidate read until there is no
     // successor, then rechecks deletion even if the directory was empty.
     // Only a proved absence returns nullopt. An uncertain read must fail.
-    auto manifest = co_await source.read(id);
-    if (!manifest) co_return LookupError::NOT_FOUND;
-    if (manifest->tenantId != id || !manifest->revision || manifest->revision < load.minimum)
-      co_return LookupError::STORAGE_UNAVAILABLE;
-    if (manifest->status == "deleting") co_return LookupError::NOT_FOUND;
-    if (manifest->status != "active") co_return LookupError::STORAGE_UNAVAILABLE;
-
+    auto manifest = std::move(load.prefetched);
+    load.prefetched.reset();
+    if (!manifest) manifest = co_await source.read(id);
     auto next = std::make_shared<LoadedTenant>();
-    next->manifest = std::move(*manifest);
-    for (auto& [host, number] : next->manifest.hostnames) {
-      if (host == defaultHost) continue;
-      load.checking.insert(host);
-      auto claim = load.claim && load.claim->hostname == host ? load.claim : co_await source.latest(host);
-      if (claim && claim->hostname == host && ownsHostname(*claim, next->manifest))
-        next->verified.push_back(std::move(*claim));
+    for (;;) {
+      if (!manifest) co_return LookupError::NOT_FOUND;
+      if (manifest->tenantId != id || !manifest->revision || manifest->revision < load.minimum)
+        co_return LookupError::STORAGE_UNAVAILABLE;
+      if (manifest->status == "deleting") co_return LookupError::NOT_FOUND;
+      if (manifest->status != "active") co_return LookupError::STORAGE_UNAVAILABLE;
+      withdrawReleased(*manifest);
+      next->verified.clear();
+      bool confirm = false;
+      for (auto& [host, number] : manifest->hostnames) {
+        if (host == defaultHost) continue;
+        bool supplied = load.claim && load.claim->hostname == host;
+        load.checking[host] = 0;
+        auto claim = supplied ? load.claim : co_await source.latest(host);
+        if (!claim) continue;
+        if (claim->hostname != host || !claim->sequence || !validTenantId(claim->tenantId))
+          co_return LookupError::STORAGE_UNAVAILABLE;
+        load.checking[host] = claim->sequence;
+        if (ownsHostname(*claim, *manifest)) {
+          confirm |= !supplied;
+          next->verified.push_back(std::move(*claim));
+        }
+      }
+      // For an id load the first manifest is only a list of candidates.
+      // Re-read it after the claims, once for all matching hosts. A delayed
+      // create cannot make an already removed pair into a verified proof.
+      if (!confirm) break;
+      auto latest = co_await source.read(id);
+      if (!latest) co_return LookupError::NOT_FOUND;
+      if (latest->tenantId != id || latest->revision < manifest->revision)
+        co_return LookupError::STORAGE_UNAVAILABLE;
+      if (latest->revision == manifest->revision && latest->computation == manifest->computation) break;
+      manifest = std::move(latest);
     }
+    next->manifest = std::move(*manifest);
     for (auto [entry, kind] : activeNamespaces(next->manifest)) {
       load.namespaces.insert(entry.id);
       auto live = co_await source.registration(entry.id);
@@ -395,28 +471,33 @@ struct TenantCatalog::State {
     co_return Tenant(std::move(next));
   }
 
-  kj::Promise<Lookup> readOwner(const std::string& host) {
+  kj::Promise<Lookup> readOwner(const std::string& host, Load& load) {
+    if (auto it = owners.find(host); it != owners.end()) co_return view(residents.at(it->second.tenantId));
     auto claim = co_await source.latest(host);
     if (!claim) co_return LookupError::NOT_FOUND;
-    if (claim->hostname != host || !validTenantId(claim->tenantId)) co_return LookupError::STORAGE_UNAVAILABLE;
+    if (claim->hostname != host || !claim->sequence || !validTenantId(claim->tenantId))
+      co_return LookupError::STORAGE_UNAVAILABLE;
+    load.claim = claim;
     Name id{Name::ID, claim->tenantId};
     Demand paid{true};
-    // An in-flight id load may have read the manifest or checked the
-    // hostname before this claim existed. Share a verified result. Otherwise
-    // read once after the claim before treating the pair as absent.
-    bool joined = pending.contains(id);
-    for (;;) {
-      auto result = co_await lookup(id, false, 0, claim, &paid);
-      if (auto tenant = std::get_if<Tenant>(&result)) {
-        for (auto& verified : (*tenant)->verified) {
-          if (verified.hostname == host && verified.number == claim->number) co_return result;
-        }
-      } else if (!failed(result, LookupError::NOT_FOUND)) {
-        co_return result;
-      }
-      if (!joined) co_return LookupError::NOT_FOUND;
-      joined = false;
+    // Share a concurrent verified load. An older lookup can still have
+    // observed an unclaimed host or a manifest preceding this pair.
+    if (pending.contains(id)) {
+      auto joined = co_await lookup(id, false, 0, claim, &paid);
+      if (auto tenant = std::get_if<Tenant>(&joined); tenant && current(*claim)) co_return joined;
     }
+    auto manifest = co_await source.read(id.value);
+    if (!manifest) co_return LookupError::NOT_FOUND;
+    if (manifest->tenantId != id.value || !manifest->revision) co_return LookupError::STORAGE_UNAVAILABLE;
+    if (manifest->status == "deleting") co_return LookupError::NOT_FOUND;
+    if (manifest->status != "active") co_return LookupError::STORAGE_UNAVAILABLE;
+    withdrawReleased(*manifest);
+    // A former claimant's code and namespace registrations are unrelated
+    // to the path tenant and must not obstruct a proven unowned fallback.
+    if (!ownsHostname(*claim, *manifest)) co_return LookupError::NOT_FOUND;
+    auto result = co_await lookup(id, false, 0, claim, &paid, std::move(manifest));
+    if (std::holds_alternative<Tenant>(result) && !current(*claim)) co_return LookupError::NOT_FOUND;
+    co_return result;
   }
 
   Lookup select(const std::string& host, const std::string& path, std::span<const Tenant> candidates) {
@@ -443,9 +524,8 @@ struct TenantCatalog::State {
     Demand demand;
     if (host == defaultHost || !hostnameValid(host)) co_return co_await fallback(host, path, demand);
     if (auto it = owners.find(host); it != owners.end()) {
-      auto& item = residents.at(it->second);
-      touch(item);
-      co_return select(host, path, {&item.tenant, 1});
+      auto owner = view(residents.at(it->second.tenantId));
+      co_return select(host, path, {&owner, 1});
     }
     auto watch = deciding.find(host);
     if (watch == deciding.end()) {
@@ -523,7 +603,10 @@ struct TenantCatalog::State {
     }
     for (auto& [name, load] : pending) {
       if (name.kind == Name::HOST) {
-        if (changes.recheckLoaded || claims.contains(name.value)) load->invalidate(0);
+        if (changes.recheckLoaded || claims.contains(name.value) ||
+            (load->claim && std::ranges::any_of(changes.entries, [&](auto& entry) {
+              return entry.revisions.contains(load->claim->tenantId);
+            }))) load->invalidate(0);
       } else if (changes.recheckLoaded || (load->claim && claims.contains(load->claim->hostname)) ||
           std::ranges::any_of(claims, [&](auto& host) { return load->checking.contains(host); }) ||
           std::ranges::any_of(deleted, [&](auto& id) { return load->namespaces.contains(id); })) {
@@ -537,14 +620,6 @@ struct TenantCatalog::State {
           targets.try_emplace(id, 0);
         for (auto& host : claims) {
           if (item.tenant->manifest.hostnames.contains(host)) targets.try_emplace(id, 0);
-        }
-        // Drop the proof before any I/O, even if reloading later fails.
-        // Requests already holding this revision retain their own snapshot.
-        auto invalid = [&](const Claim& claim) { return claims.contains(claim.hostname); };
-        if (std::ranges::any_of(item.tenant->verified, invalid)) {
-          auto next = std::make_shared<LoadedTenant>(*item.tenant);
-          std::erase_if(next->verified, invalid);
-          item.tenant = std::move(next);
         }
       }
     }

@@ -265,7 +265,9 @@ void histories(kj::WaitScope& wait) {
     auto after = hint == 5 ? 0 : hint;
     Listings expected{{manifestsPrefix("app"), after}};
     if (after != 9) expected.emplace_back(manifestsPrefix("app"), 9);
+    auto confirm = expected;
     expected.emplace_back(hostnamePrefix("site.test"), 0);
+    expected.insert(expected.end(), confirm.begin(), confirm.end());
     check(s.listings == expected, "missing post-read listing or wrong tenant scope");
     f.catalog.evict();
   }
@@ -420,7 +422,7 @@ void claimBeforeNotification(kj::WaitScope& wait) {
     auto revision = stage == BEFORE_MANIFEST ? 2 : 1;
     auto tenant = expect(routed.wait(wait), "app", revision);
     if (stage == AFTER_CLAIM)
-      check(tenant == original && s.calls["read:app"] == 1, "repeated a verified concurrent load");
+      check(tenant == original && s.calls["read:app"] == 2, "repeated a verified concurrent load");
     check(tenant->verified.size() == 1, "new claim lost on joining a load");
     auto calls = s.total;
     check(expect(f.route("site.test", "/"), "app", revision) == tenant && s.total == calls,
@@ -1035,7 +1037,7 @@ void claimSchedules(kj::WaitScope& wait) {
       expect(f.route("site.test", "/"), "app");
       auto calls = s.total;
       expect(f.route("site.test", "/"), "app");
-      check(s.total == calls && s.calls["read:app"] == 1 + warm, "owner not installed exactly once");
+      check(s.total == calls && s.calls["read:app"] == 1 + 2 * warm, "owner not installed exactly once");
       ++tested;
     } while (std::next_permutation(events.begin(), events.end()));
     check(tested == 8, "incomplete claim schedules");
@@ -1152,6 +1154,86 @@ void failedRechecks(kj::WaitScope& wait) {
   }
 }
 
+void delayedProofs(kj::WaitScope& wait) {
+  // A late create cannot authorize the pair the reader held before it.
+  Fixture f(wait);
+  auto& s = f.store;
+  s.route("a", "site.test", "/");
+  s.route("default", "*", "/");
+  s.put("a").hostnames["site.test"] = "old";
+  f.start();
+  auto late = s.delay("read:a");
+  auto a = f.catalog.byId("a");
+  check(!a.poll(wait), "manifest was not suspended");
+  s.put("a", 2).hostnames.clear();
+  s.claim("a", "site.test", "old");
+  late->fulfill();
+  check(expect(a.wait(wait), "a", 2)->verified.empty(), "authorized a removed pending pair");
+  expect(f.route("site.test", "/"), "default");
+
+  // A newer owner can finish before an older load publishes. Deliberately
+  // reuse the random number across tenants to check tenant identity.
+  Fixture g(wait);
+  auto& t = g.store;
+  for (auto id : {"a", "b"}) {
+    t.route(id, "site.test", "/");
+    t.put(id).hostnames["site.test"] = "same";
+  }
+  t.claim("a", "site.test", "same");
+  g.start();
+  auto delayed = t.delay("code:a");
+  auto old = g.catalog.byId("a");
+  check(!old.poll(wait), "content was not suspended");
+  t.put("a", 2).hostnames.clear();
+  t.claim("b", "site.test", "same");
+  auto current = expect(g.get("b"), "b");
+  delayed->fulfill();
+  check(std::get<Tenant>(old.wait(wait))->verified.empty(), "stale owner published");
+  check(expect(g.route("site.test", "/"), "b") == current, "older proof replaced the winner");
+}
+
+void publicationDuringMiss(kj::WaitScope& wait) {
+  for (bool duringFallback : {false, true}) {
+    Fixture f(wait, {2, 8, 100, 20, 1000, 200});
+    auto& s = f.store;
+    s.route("a", "*", "/a");
+    s.route("b", "site.test", "/");
+    s.put("b").hostnames["site.test"] = "new";
+    f.start();
+    auto late = s.delay(duringFallback ? "code:a" : "claim:site.test");
+    auto request = f.catalog.route("site.test", "/a");
+    check(!request.poll(wait), "miss did not suspend");
+    s.claim("b", "site.test");
+    expect(f.get("b"), "b");
+    late->fulfill();
+    expect(request.wait(wait), "b");
+    f.catalog.evict();
+    expect(f.route("site.test", "/a"), "b");
+  }
+}
+
+void releaseBeforeContent(kj::WaitScope& wait) {
+  for (bool warm : {true, false}) {
+    Fixture f(wait);
+    auto& s = f.store;
+    s.route("a", "site.test", "/");
+    s.route("b", "*", "/b");
+    s.put("a").hostnames["site.test"] = "new";
+    s.claim("a", "site.test");
+    f.start();
+    Tenant held;
+    if (warm) held = expect(f.route("site.test", "/b"), "a");
+    s.put("a", 2).hostnames.clear();
+    s.errors.insert("code:a");
+    if (warm) rejects(f.catalog.refresh(changed("a", 2)), wait);
+    auto before = s.calls["code:a"];
+    expect(f.route("site.test", "/b"), "b");
+    check(s.calls["code:a"] == before, "former holder required content");
+    if (held) check(held->verified.size() == 1 && expect(f.get("a"), "a")->verified.empty(),
+        "withdrawal changed the old request or left the proof usable");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1173,6 +1255,10 @@ int main() {
   lateChanges(wait);
   schedules(wait);
   claimSchedules(wait);
+  delayedProofs(wait);
+  publicationDuringMiss(wait);
+  releaseBeforeContent(wait);
+
   coldBounds(wait);
   pendingBounds(wait);
   failedRechecks(wait);
