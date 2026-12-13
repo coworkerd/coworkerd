@@ -200,7 +200,8 @@ function defaultSuites() {
       ['accepting-binding-upgrade', acceptingBindingUpgrade]], options: {
       singleNode: true, holdPeerAcks: false,
       configureNode: () => ({ ingressPlacement: false, placement: { subcalls: 'local' },
-        processPool: { count: 1 }, durableObjects: { processes: 1, peers: 0 } }),
+        // Keep the service child resident while the upgrade case exercises the object modes.
+        processPool: { count: 1, ordinaryCopyLingerMs: 60_000 }, durableObjects: { processes: 1, peers: 0 } }),
       nodeEnvironment: () => affinityEnvironment(2),
     } },
     {
