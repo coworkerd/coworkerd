@@ -109,7 +109,21 @@ struct Planner final: ReadPlanner {
 struct Covers {
   std::vector<File> cutChain;
   struct Replacements: std::deque<ListedFile> {
-    static Replacements forPage(std::span<const ListedFile>) { return {}; }
+    uint64_t first = UINT64_MAX, last = 0;
+    static Replacements forPage(std::span<const ListedFile> files) {
+      Replacements result;
+      for (const auto& item : files) {
+        if (item.file.kind != File::SMALL_LOG) continue;
+        result.first = std::min(result.first, item.file.start);
+        result.last = std::max(result.last, item.file.end);
+      }
+      return result;
+    }
+    void push_back(ListedFile item) {
+      if (item.file.kind == File::MERGED_LOG && (item.file.start > last || item.file.end < first)) return;
+      if (size() == 65536) throw std::length_error("replacement budget");
+      std::deque<ListedFile>::push_back(item);
+    }
   } replacements;
   std::optional<uint64_t> retentionMs;
 };
@@ -450,13 +464,21 @@ void boundaries(kj::WaitScope& wait) {
 }
 
 void largeHistory(kj::WaitScope& wait) {
-  for (bool interrupted : {false, true}) {
+  enum History { ADJACENT, INTERRUPTED, DISTANT };
+  for (auto history : {ADJACENT, INTERRUPTED, DISTANT}) {
+    bool interrupted = history == INTERRUPTED;
     Store store;
     const uint64_t last = interrupted ? 131072 : 65536;
     const ListedFile snapshot{{File::SNAPSHOT, 1, last, {1, 1}}, 10, 0};
     // The page split changes between complete scans, including the
     // final snapshot. Interrupted cleanup removed every even log.
     for (size_t width : {997, 1000}) {
+      // Together these two victims span all 65,536 merges plus a
+      // snapshot. Each alone needs just one merge and the snapshot.
+      if (history == DISTANT) {
+        const ListedFile far{{File::SMALL_LOG, last, last, {1, 1}}, 1, 0};
+        store.page({first, far}, 120, "merges");
+      }
       std::vector<ListedFile> page;
       for (uint64_t pos = 1; pos <= last; pos += interrupted ? 2 : 1) {
         auto kind = interrupted ? File::SMALL_LOG : File::MERGED_LOG;
@@ -495,7 +517,61 @@ void scratchFailure(kj::WaitScope& wait) {
   throw std::runtime_error("scratch failure ignored");
 }
 
+// Force the contributor limit independently of the input evidence budget.
+struct TightRules {
+  Rules rules;
+  size_t limit;
+  mutable size_t overflows = 0;
+  auto newPlanner() const { return rules.newPlanner(); }
+  template <class State>
+  auto coveredFiles(std::span<const ListedFile> files, Term term, State& state) const {
+    if (files.size() > limit) {
+      ++overflows;
+      throw std::length_error("contributor budget");
+    }
+    return rules.coveredFiles(files, term, state);
+  }
+};
+
+void narrowQuery(kj::WaitScope& wait) {
+  Store store;
+  for (int i = 0; i < 2; ++i) store.page({first, second, merge}, 110);
+  TightRules rules{{}, 1};
+  auto lookup = [&] {
+    store.next = 0;
+    store.inspected.clear();
+    return selectRestore<Guard, Covers>(store, rules, database, 20, 100).wait(wait);
+  };
+  auto point = lookup();
+  check(point && point->resolved.through == 2 && rules.overflows == 2 &&
+      store.inspected == std::vector{merge.file}, "narrow the query without losing the replacement");
+  rules.limit = 0;
+  try {
+    lookup();
+  } catch (const kj::Exception& e) {
+    check(std::string_view(e.getDescription().cStr()).find("contributor budget") != std::string_view::npos &&
+        store.live == 0 && store.inspected.empty(), "query must stop on an indivisible resource failure");
+    return;
+  }
+  throw std::runtime_error("single-file overflow ignored");
+}
+
 void scans(kj::WaitScope& wait) {
+  Store shorter;
+  shorter.page({first}, 10, "more");
+  shorter.page({second}, 11);
+  shorter.page({first}, 12);
+  shorter.page({first}, 13);
+  auto end = shorter.lookup(wait, 20);
+  check(end && end->resolved.through == 1 && shorter.next == 4,
+      "a shorter scan cannot agree with a prefix of the previous one");
+
+  Store clock;
+  clock.page({first, merge}, 109);
+  clock.page({first}, 109, "last");
+  clock.page({merge}, 110);
+  check(!clock.lookup(wait, 10), "use the replacement clock from the second complete scan");
+
   const ListedFile cut{{File::CUT, 2, 2, {1, 2}}, 3, 0};
   Store store;
   store.page({first}, 10, "a");
@@ -554,6 +630,7 @@ int main() {
   replayOnly(wait);
   retention(wait);
   requests(wait);
+  narrowQuery(wait);
   scratchFailure(wait);
   largeHistory(wait);
   scans(wait);
