@@ -26,7 +26,7 @@ Four things keep the format stable:
 ```
 do/<namespace>/
   shards/<shard>/epochs/<term>             ownership: whoever creates the next term owns the shard.
-                                           Content: this term's partners and its confirmation count
+                                           Content: this term's owner, its partners and its confirmation count
   shards/<shard>/epochs/<term>.start       this term was opened, or voided; created once (6.1)
   shards/<shard>/epochs/<term>.released    the owner of this term let the shard go
   shards/<shard>/owner                     a hint to the latest term and its owner; overwritten; never decides
@@ -42,6 +42,7 @@ do/<namespace>/
 ```
 
 - A namespace id is assigned at random, does not change when a class is renamed, and is never used again after the namespace is deleted.
+- A facet database's number is assigned by the owner and lies above every number the object's registry ever held, deleted ones included. Its registry entry is created, only if absent, before the database's first commit leaves the owner. Deleting a facet database creates its `.deleted` mark first and removes its directory after that; a directory whose number carries the mark is rubbish, whatever it holds.
 - A database is one SQLite database. An object has one of its own, number 0, which has no registry entry; an object that uses facets has one more per facet. Every database has its own directory and its own commit numbers. A database number is assigned when the database is created and never reused: a facet deleted and created again under the same name gets a new number.
 - Commit numbers start at 1 and grow by 1 per commit, without gaps.
 - Numbers in names are fixed-width lowercase hexadecimal: commit numbers and terms 16 digits, generation and database number 8 digits. Sorting by name is sorting by position, and a listing can start from a position. The shard number is decimal without padding, as in 0.6.
@@ -75,15 +76,15 @@ These seven rules are the whole meaning of the format. Who wrote a file, when, a
 - The number of partners follows the size of the cluster: none for 1 node, 1 for 2, 2 for 3, 3 for 4 and more; it can be configured higher. With 3 partners the owner waits for 2 answers, with 1 or 2 partners for 1; without partners the owner confirms after its own flush.
 - The partners and the confirmation count are written in the term file and do not change within a term. They are computed from the membership in the bucket at the moment the term is created, not from what a node happens to see. Changing them means opening a new term (6.1).
 - Commits waiting for confirmation are bounded (bytes, count and time). At the bound, new writes are refused before they commit. Ordinary traffic reaches this bound when partners acknowledge more slowly than commits arrive for that long, or cannot be reached at all.
-- Uploading is not on this path. Once an upload is in the bucket, the owner tells the partners "uploaded up to here" and they drop that part. A commit that is in the bucket is confirmed, whoever put it there.
-- A partner that does not get this notice for 3 upload intervals (90 seconds) uploads what it holds itself: under the name the records' term gives, created only if absent, and "exists already" counts as success. A partner whose disk is full takes no more records and uploads at once. Partners never merge, never write snapshots and never delete from the bucket.
+- Uploading is not on this path. Once an upload is in the bucket, the owner tells the partners "uploaded up to here" and they drop that part. A commit that is in the bucket is confirmed, whoever put it there. Before the notice covers a commit that set an alarm, the owner has written the alarm hint (section 11). A partner remembers which databases it holds or uploaded commits of in a term until the notice covers them or a later term of the shard is open.
+- A partner that does not get this notice for 3 upload intervals (90 seconds) uploads what it holds itself: in small logs that each fit one request, under the name the records' term gives, created only if absent, and "exists already" counts as success. A partner whose disk is full takes no more records and uploads at once. Partners never merge, never write snapshots and never delete from the bucket.
 - When a request writes several databases of one object (facets), each database is confirmed on its own. If the request fails, some of them may have been written and others not. Data that must succeed or fail together belongs in one transaction of one database.
 
 ### 4.2 Upload, merge, snapshot
 
 | Rule | When | What |
 | --- | --- | --- |
-| Upload | Every 30 seconds | For every database written in that time, the new commits become one small log. Databases not written get none |
+| Upload | Every 30 seconds | For every database written in that time, the new commits become one small log, or several when they do not fit one request. Databases not written get none |
 | Merge | A database has 64 small logs or 32 MiB of them | The owner builds one merged log from its local copies, uploads it, then deletes those small logs |
 | Snapshot | The logs not covered by a snapshot reach max(database size, 4 MiB) | A new snapshot is uploaded, then the snapshots and logs it covers are deleted |
 
@@ -111,7 +112,7 @@ The owner keeps a local copy of each uploaded small log until the next merge or 
 
 ## 5. Deleting
 
-- **Create only.** Every file is created only if absent. One name has one content; doing the work again gives logically the same content. A small log is created by the owner or by a partner that holds that range, and the later one finds it existing. Merged logs, snapshots and cut markers are created by the owner only.
+- **Create only.** Every file is created only if absent; an upload in parts cannot be, and section 8 says why that is enough. One name has one content; doing the work again gives logically the same content. A small log is created by the owner or by a partner that holds that range, and the later one finds it existing. Merged logs, snapshots and cut markers are created by the owner only.
 - **Replacement first, then confirm, then delete.** Before a file is deleted, the file that covers it exists in the bucket; then the node confirms in the bucket that its term is still the shard's latest; only then it deletes.
 - **Never delete a file of a higher term or a file that is not recognised.**
 - **Retention.** In a namespace with a retention period, covered files are kept that long before they are deleted (section 10).
@@ -123,23 +124,25 @@ The owner keeps a local copy of each uploaded small log until the next merge or 
 | Older snapshot | A newer snapshot is in the bucket |
 | Cut marker | A snapshot covering it is in the bucket |
 
-Whether a file may be deleted is decided from the database's own directory alone.
+Whether a file may be deleted is decided from the database's own directory alone; the one exception is a facet database that was deleted (section 2), whose mark decides for its whole directory.
 
 ## 6. Ownership
 
 ### 6.1 Terms
 
-- A namespace has 1,024 shards; an object belongs to a shard by its id. A shard has one owner at a time.
+- A namespace has a fixed number of shards, written in its registration (1,024 in 0.7); an object belongs to a shard by its id. A shard has one owner at a time.
 - Becoming the owner means creating the shard's next term file: list the existing terms, create "the largest plus one". The create succeeds only if the file is absent, so the bucket decides.
+- Before a node creates a term it confirms that the namespace is registered and not marked deleted, and it confirms again after the create; a node that then finds the mark does not open the term (bucket-format.md, section 9).
 - Every data file carries its term in its name.
-- The term file holds the term's partners (node ids) and its confirmation count. A successor reads it and knows exactly whom to ask and how many answers it needs.
+- The term file holds the term's owner (its node id, its membership epoch and a value drawn for this create, so that two creators never write equal bytes), the term's partners (node ids) and its confirmation count. A successor reads it and knows whose loss lets it act, whom to ask and how many answers it needs.
 - Every term has a start record, created once, saying "open" or "void". An owner creates "open" only after it has the answers of the last opened term (6.3) and that term's content is in the bucket. Before that it sends nothing to partners and confirms no write.
 - An owner that changes its own partners or the confirmation count keeps the shard, so it writes no release marker. In this order: it stops confirming writes under the old term; it uploads everything it holds of that term; it creates the new term file (which must be the old term plus one, otherwise it has been replaced and steps back); it creates "open" for the new term at once. The bucket never shows "released, and no newer term" for a shard whose owner keeps it, so no successor can read a partner change as an invitation.
 - A release marker has one meaning: the node gives the shard up and the next node in the order may take it (6.4). It is written only on a shard's highest term.
+- Term files, start records and release markers are not deleted in 0.7. A shard that is in use gains a term with each takeover, each return from a restart and each change of partners; a rolling upgrade of a two-node cluster adds about three terms to each of its active shards, a few hundred bytes each. Removing old ones is not a policy that can simply be switched on: the creator of a term would first have to confirm its place after the create, as the writer of a manifest revision does (bucket-format.md, section 6.1).
 
 ### 6.2 Who takes over
 
-Every shard has a fixed order of nodes. The first is the owner; the next ones are its partners (4.1) and its successors. A term's list is what its term file says. When the owner is lost, the first partner in the order starts the takeover by itself, without waiting for a request.
+Every shard has a fixed order of nodes. The first is the owner; the next ones are its partners (4.1) and its successors. A term's list is what its term file says. When the owner is lost, the first node after it in the shard's order that the membership still lists starts the takeover by itself, without waiting for a request.
 
 ### 6.3 After the owner is lost
 
@@ -149,13 +152,13 @@ A successor looks at the shard's highest term only, and acts in two cases only: 
 2. It looks for the last opened term. Going back from the term before its own, it tries to create "void" for each: created -- that term is void for good, its partners need not be asked, go on; already void -- go on; already open -- stop at this term.
 3. It tells that term's partners (the list in its term file): the term is over, take no more writes for it, upload what you hold now and answer when done. A partner records "no more" on disk before it answers. If the term has a release marker, this step and the next are skipped.
 4. It waits for enough answers: enough that at least one of the answering partners holds every confirmed commit, which is "partners - confirmations + 1", both numbers from that term's file. A successor that is itself one of the partners counts itself. Without enough answers the shard does not start writing.
-5. With enough answers it creates "open" for its own term. If that create finds "void", a newer successor has replaced it, and it steps back.
-6. A partner's answer names the databases it uploaded for. The successor opens those once and restores their alarm hints (section 11).
+5. A partner's answer names the databases it holds or uploaded commits of. With enough answers the successor writes, for each of them, an alarm hint that is due at once (section 11). It opens none of them now and keeps no list.
+6. Then it creates "open" for its own term. If that create finds "void", a newer successor has replaced it, and it steps back.
 7. After that every database is opened when a request or an alarm needs it: list its directory, read from the bucket, write a cut marker first (6.5), then serve.
 
-No data is moved and no node directory is cleared; the successor does not fetch logs from partners and needs no database beforehand. If any step stops half-way, the next successor repeats it from step 1 with a newer term, and nothing already written is wrong. Asking one term's partners is enough: a term that is open means that every commit confirmed before it is in the bucket.
+No data is moved and no node directory is cleared; the successor does not fetch logs from partners and needs no database beforehand. If any step stops half-way, the next successor repeats it from step 1 with a newer term, and nothing already written is wrong. A partner answers a repeated request with the same databases, and a successor that stops after step 6 has left its hints in the bucket for the next owner. Asking one term's partners is enough: a term that is open means that every commit confirmed before it is in the bucket.
 
-A shard without enough answers does not write; its existing data is unaffected. The node's state shows which shard waits for whom, requests get an error of their own, and a person can declare a node lost for good so that the successor stops waiting for it. That declaration can lose confirmed commits that existed only on that node, so it is a person's decision and it is recorded.
+A shard without enough answers does not write; its existing data is unaffected. The node's state shows which shard waits for whom, requests get an error of their own, and a person can declare a node lost for good so that the successor stops waiting for it. That declaration can lose confirmed commits that existed only on that node, so it is a person's decision and it is recorded. The record is `cluster/retired-nodes/<node id>` (bucket-format.md, section 12). A successor counts a retired partner as an answer that names nothing, and a retired node that still runs stops for good when it reads its own record.
 
 | Cluster | Partners / answers awaited | One partner lost | Owner lost | Owner and one partner lost together |
 | --- | --- | --- | --- | --- |
@@ -172,8 +175,8 @@ In a 2-node cluster that lost the partner, confirmed writes are on one disk unti
 
 | Case | What happens |
 | --- | --- |
-| Restart, upgrade | The node does not let go. It leaves a mark "restarting, back by ..." (default 5 minutes); until then nobody takes its shards. Back, it takes its shards with new terms, has the partners upload what they hold, and uses its local database files where they match the bucket |
-| Long maintenance, leaving for good | The node lets go: it uploads its logs, then writes release markers. Successors take over directly, without asking partners and without cut markers |
+| Restart, upgrade | The node does not let go. It leaves a mark "restarting, back by ..." (default 5 minutes) in its membership record. For the ownership of shards a node with that mark counts as a member until the time has passed, so the first case of 6.3 does not arise and until then nobody takes its shards. Back, it takes its shards with new terms, has the partners upload what they hold, and uses its local database files where they match the bucket |
+| Long maintenance, leaving for good | The node lets go: it uploads its logs, then writes release markers. Successors take over directly, without asking partners and without cut markers. A node that leaves for good also uploads what it holds as a partner before the record of 6.3 is created for it, so counting it as an answer loses nothing |
 | A partner about to restart or leave | It tells the owners whose partner it is before it stops. An owner that cannot collect its confirmations without it changes partners at once (6.1) instead of waiting for the silence time; an owner that still can does nothing. Back and reachable for that time, it is added again by one more term. A process that ends without telling falls under the silence rule |
 | Not back in time | As in 6.3 |
 
@@ -183,7 +186,7 @@ Not letting go on restart means that the node's databases are unavailable for th
 
 An owner can stall as a whole (a frozen virtual machine) and wake without knowing that it was replaced, with uploads, merges or deletions half done. Three rules keep this safe:
 
-- One number has one content (4.3). Partners told by the successor take no more writes of the old term and remember that across their own restarts, so the old owner cannot collect confirmations; it cannot switch to other partners either, since the list is in the term file. It checks its lease before every write to and delete from the bucket.
+- One number has one content (4.3). Partners told by the successor take no more writes of the old term and remember that across their own restarts, so the old owner cannot collect confirmations; it cannot switch to other partners either, since the list is in the term file. An owner confirms a write, and a partner acknowledges a record, only while its own membership epoch has not expired by its lease clock (cluster-state.md, section 3); the owner makes the same check before every write to and delete from the bucket.
 - Replacement first, then confirm the term in the bucket, then delete (section 5). What the old owner can still delete is only what the new owner already saw replaced when it took over.
 - On reading, the higher term decides (section 3, rule 4). A late file of the old owner or of a partner either has the content of the new owner's history (a harmless duplicate) or reaches beyond the new term's line (does not count).
 
@@ -197,7 +200,7 @@ Local database files are a cache, evicted by idle time and size once all their c
 
 - Snapshots and logs are LTX files of one pinned version, byte for byte as its specification says. The pin, the specification's text and a set of reference files are in the repository as test cases, and files are read both ways with the reference implementation.
 - A file is a header (format version, flags, page size, number of pages, first and last commit number, time, pre-apply checksum), the pages (ascending by page number, one version per page, each compressed on its own), a page index and a trailer (post-apply checksum, file checksum).
-- A snapshot is an LTX file that starts at commit 1 and holds every page. A large snapshot is still one object; a multipart upload is only the means. Completing it is not conditional: such files are written by the term's owner only and carry the term in their name.
+- A snapshot is an LTX file that starts at commit 1 and holds every page of the database except SQLite's lock page, which LTX leaves out. A large snapshot is still one object; a multipart upload is only the means. Completing it is not conditional: such files are written by the term's owner only and carry the term in their name. A large merged log is uploaded the same way. An upload in parts whose outcome is unknown is looked up by name, and its unfinished parts are discarded, before it is repeated.
 - Every log carries the database checksums before and after it. They are computed in one place, by the owner, and travel with the records, so a partner packs the same small log without having the database. The header's time is the wall-clock time of the file's last commit.
 - Between owner and partners, commits stay SQLite frames with the term, the commit number, the commit time and both checksums; they become LTX at upload.
 - The term is in the name only; the LTX header is not changed.
@@ -214,7 +217,7 @@ Changing any of these needs a migration, so they are fixed now:
 - How names are written (section 2).
 - The file contents: the pinned LTX version, holding SQLite pages.
 - The reading rules (section 3) and the deleting rules (section 5).
-- The content of the term file (partners, confirmation count), the start record, the registry of an object's databases.
+- The content of the term file (owner, partners, confirmation count), the start record, the registry of an object's databases.
 
 ### 9.2 Policy
 
@@ -226,9 +229,9 @@ Local files; the protocol and the tail log between owner and partners, which onl
 
 ### 9.4 Versions, features and the order of an upgrade
 
-- Every LTX file has a format version and flags in its header. The bucket's marker registers the features the bucket uses.
-- A feature is of one of two kinds: a node that does not know it can work as before, or must stop. A node checks at start and does not start on an unknown feature of the second kind. Every member states the features it knows in its membership record; whoever registers a new feature first checks that all members know it; a node reads the marker again whenever it creates a term.
-- A new format comes in two steps: first a version that can read it; when the whole cluster runs that, writing is switched on and registered in the marker. Before that switch a rollback is free; after it, not to a version that cannot read.
+- Every LTX file has a format version and flags in its header. The features a bucket uses are registered beside its marker, one object each (bucket-format.md, section 11).
+- A feature is of one of two kinds: a node that does not know it can work as before, or must stop. A node checks at start and does not start on an unknown feature of the second kind. Every member states the features it knows in its membership record; whoever registers a new feature first checks that all members know it; a node reads the registered features again whenever it creates a term.
+- A new format comes in two steps: first a version that can read it; when the whole cluster runs that, writing is switched on by registering the feature. Before that switch a rollback is free; after it, not to a version that cannot read.
 - Code that reads an older format stays. Old files are not rewritten: active databases move on with merges and snapshots, cold ones stay readable as they are.
 
 ### 9.5 What can be added later, and how
@@ -242,18 +245,22 @@ Local files; the protocol and the tail log between owner and partners, which onl
 | Restoring single pages of a large database | The page index is in every file | Untouched |
 | Read replicas | Other nodes pull logs in name order | Untouched |
 | Another compression | A header flag and a feature of the "must know" kind | Untouched, old files stay readable |
-| Another shard count | Data paths have no shard in them; the new shards' terms start above the old maximum; alarm hints are rebuilt | Untouched |
+| Another shard count | A feature of the "must know" kind; data paths have no shard in them; alarm hints are rebuilt | Untouched |
 
 ## 10. Deleting namespaces, retention, restore to a point in time
 
 - Emptying an object (`deleteAll`) is an ordinary write; a small snapshot remains.
-- Deleting a whole namespace (an application, a D1 database, a class): the control plane marks it deleted in the desired state; nodes stop serving it and let go; the control plane deletes `do/<namespace>/` by prefix. Ids are not reused, so a late file is rubbish, never new data.
+- Deleting a whole namespace (an application, a D1 database, a class): the control plane marks it deleted in the desired state; nodes stop serving it and let go; the control plane deletes `do/<namespace>/` by prefix. Ids are not reused, so a late file is rubbish, never new data. The control plane does not wait for the nodes: a node that finds the mark writes nothing more below the namespace, a term check that does not find the node's own term fails like one that finds a newer term, and what still arrives late is removed again before the registration goes (bucket-format.md, section 9).
 - Retention is a policy per namespace: covered files are kept for the period. Default: none for ordinary objects, 7 days for D1.
-- Restore to a point in time takes the newest snapshot before the target and the logs before it. The points that can be restored are the ends of the kept logs, about every 30 seconds while small logs are kept. A restore creates a new database. A bookmark is a database, a commit number and the checksum at that position.
+- Restore to a point in time takes the newest snapshot before the target and the logs before it. The points that can be restored are the ends of the kept logs, about every 30 seconds while small logs are kept. A restore writes into a new namespace (bucket-format.md, section 9). A bookmark is a database, a commit number and the checksum at that position.
 
 ## 11. Alarms
 
-Unchanged: the alarm's time is in the object's own database, and a hint per object under the shard tells a successor which cold databases to wake. The hint is a clue; the database decides. A successor opens the databases its partners uploaded for (6.3, step 6), which closes the case of an alarm set just before the owner was lost.
+The alarm's time is in the object's own database, and a hint per object under the shard tells an owner which cold databases to wake, as in 0.6. The hint is a clue; the database decides: a hint that is due makes the owner open the database, which fires the alarm or not and rewrites or removes the hint.
+
+Two rules close the case of an alarm set just before the owner was lost. The owner writes the hint of a commit that set an alarm before it tells the partners that the commit is uploaded (4.1), so such a database is either still named in a partner's answer or has its hint in the bucket. And a successor writes a hint that is due at once for every database its partners' answers name before it opens its term (6.3, step 5), so the work is not lost with a successor that stops right after opening.
+
+A shard that nobody asks for still needs an owner while it has alarms pending. As in 0.6, an owner keeps a locator below its own node id for each of its shards that has hints (`alarm-wake/by-owner/<node id>/...`), and when the membership drops a node, the first node after it in each such shard's order takes the shard without waiting for a request. The locator is a clue as well: it confers no ownership, and its form is not part of the fixed format.
 
 ## 12. What the store must do
 
@@ -262,6 +269,7 @@ The four properties of [cluster state](cluster-state.md), section 1, and for thi
 - A listing made after a create returned contains that object.
 - Create-if-absent holds for a single request as large as the largest record between owner and partner.
 - A ranged read with `If-Match` is refused once the object changed.
+- A listing returns names in byte order and can start after a given name.
 - A multipart upload that was discarded cannot be completed afterwards, and unfinished uploads can be listed by prefix.
 
 The storage check reports each of them once the acceptance additions of 0.7 are in.
