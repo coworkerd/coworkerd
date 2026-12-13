@@ -88,6 +88,10 @@ a build job of their own has uploaded the daemons; they do not wait for the unit
 A pull request that changes only documents (`docs/` and `*.md`; `docs/guide/compat.md` counts as code, because a
 cluster case compares it with the product) runs a document check instead of the builds and the cluster, and the
 required check passes on that.
+A pull request that changes only modules of 0.7 that nothing calls yet (files below `node/data/`, `common/state/`,
+`apiserver/state/` and `node/catalog/`, with or without documents) runs the builds and the unit tests and skips the
+cluster; the required check passes on the Linux build and unit tests. A cut-over pull request of 0.7 ends this for the
+directories it wires in.
 **`Build and unit tests (macos-arm64)`** reports the macOS job independently.
 Both runners build the daemons with `scripts/build.sh` and run the `check` target. The Ubuntu runner also builds the
 Linux launcher. Build dependencies come from Ubuntu or the macOS runner image, with the pinned Cap'n Proto source
