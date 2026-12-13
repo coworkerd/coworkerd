@@ -16,7 +16,7 @@ using namespace coworkerd::data;
 
 // A small checksum algebra lets the test recompute the entire database
 // independently of the owner's incremental updates.
-struct Checksums final : ltx::Checksums {
+struct Checksums : ltx::Checksums {
   uint64_t pageChecksum(uint32_t page, std::string_view bytes) const override {
     uint64_t value = page;
     for (unsigned char b : bytes) value = value * 131 + b;
@@ -147,6 +147,7 @@ struct Disk final : OwnerIO {
   mutable unsigned readsToExpiry = 0;
   std::unique_ptr<NodeUploadBudget> budget = makeNodeUploadBudget(UINT64_MAX);
   std::map<std::string, std::vector<bool>> proof;
+  uint32_t readSize = pageSize;
   std::string recovered;
   std::vector<uint64_t> readAt;
   std::vector<uint32_t> reads;
@@ -168,7 +169,7 @@ struct Disk final : OwnerIO {
   std::string oldPage(uint64_t through, uint32_t page) override {
     readAt.push_back(through);
     reads.push_back(page);
-    return std::string(pageSize, recovered.at(page - 1));
+    return std::string(readSize, recovered.at(page - 1));
   }
   kj::Promise<void> waitUntil(uint64_t deadline) override {
     if (deadline <= now) return kj::READY_NOW;
@@ -402,6 +403,81 @@ void invalid(F&& f) {
     return;
   }
   throw std::runtime_error("expected invalid input to fail");
+}
+
+void lockPageRecovery(kj::WaitScope& wait) {
+  // Use a wide page so crossing SQLite's fixed lock byte only needs
+  // 16,386 checksum slots. Generate pages on demand, without a GiB image.
+  constexpr uint32_t size = 65536, lock = 0x40000000u / size + 1;
+  struct WidePages final : Checksums {
+    uint64_t pageChecksum(uint32_t page, std::string_view bytes) const override {
+      KJ_REQUIRE(bytes.size() == 65536);
+      return Checksums::pageChecksum(page, bytes.substr(0, 8));
+    }
+  } wide;
+  Disk disk;
+  disk.readSize = size;
+  disk.recovered.assign(lock + 1, 'x');
+  std::vector<uint64_t> values(lock + 1, 0);
+  std::string old(size, 'x');
+  for (uint32_t n = 1; n <= lock + 1; ++n) {
+    if (n != lock) values[n - 1] = wide.pageChecksum(n, old);
+  }
+  RecoveredDatabase recovered{7, wide.databaseChecksum(size, values), size, lock + 1};
+  OwnerLog log(root, record(1), recovered, {}, limits, disk, wide, *disk.budget);
+  KJ_REQUIRE(disk.reads.size() == lock && disk.reads.back() == lock + 1);
+  KJ_REQUIRE(std::find(disk.reads.begin(), disk.reads.end(), lock) == disk.reads.end());
+  CommitFrames truncate{123, size, std::string(24, '\0') + std::string(size, 'z')};
+  put32(truncate.frames.data(), 1);
+  put32(truncate.frames.data() + 4, lock - 1);
+  auto reply = append(log, std::move(truncate));
+  values.resize(lock - 1);
+  values.front() = wide.pageChecksum(1, std::string(size, 'z'));
+  KJ_REQUIRE(disk.local.at(0).postChecksum == wide.databaseChecksum(size, values));
+  disk.land(0, wait);
+  KJ_REQUIRE(reply.wait(wait) == yes);
+}
+
+void recoverAlarm(kj::WaitScope& wait) {
+  Disk disk;
+  disk.budget = makeNodeUploadBudget(recordSize);
+  {
+    auto log = makeLog(disk, record(2));
+    auto frames = writePage();
+    frames.alarmDueUnixMs = 23456;
+    auto reply = append(log, frames);
+    disk.land(0, wait);
+    disk.advance(100);
+    KJ_REQUIRE(reply.wait(wait) == no);
+  }
+  // Recovery sees only the locally persisted record. Reattach its charge
+  // and reconstruct the immutable hint before reporting coverage.
+  auto& stored = disk.local.at(0);
+  disk.budget->recover(stored.database, stored.term, stored.number, disk.recordBytes(stored.payload), false);
+  KJ_REQUIRE(!disk.budget->reserve(facet, nextTerm, 1));
+  AlarmHint hint{{stored.database.object.namespaceId, stored.shard}, stored.database.object.objectId,
+      stored.term, stored.number, stored.payload.alarmDueUnixMs.value()};
+  const AlarmHint expected{{root.object.namespaceId, 7}, root.object.objectId, first, 1, 23456};
+  KJ_REQUIRE(hint == expected);
+  disk.budget->covered(file(root, first, 1));
+  KJ_REQUIRE(bool(disk.budget->reserve(facet, nextTerm, recordSize)));
+}
+
+void concurrentCapacity() {
+  auto budget = makeNodeUploadBudget();
+  std::array<Disk, 32> disks;
+  std::vector<std::unique_ptr<OwnerLog>> logs;
+  std::vector<Ticket> tickets;
+  auto policy = defaultPendingLimits(5000);
+  for (uint32_t i = 0; i < disks.size(); ++i) {
+    logs.emplace_back(new OwnerLog(makeLog(disks[i], record(), {root.object, i}, 0, policy, budget.get())));
+    tickets.push_back(std::get<Ticket>(logs.back()->reserve(policy.bytes)));
+  }
+  Disk another;
+  auto blocked = makeLog(another, record(), {root.object, 32}, 0, policy, budget.get());
+  KJ_REQUIRE(std::get<Refusal>(blocked.reserve(1)) == Refusal::NODE_UNUPLOADED_BYTES);
+  tickets.pop_back();
+  KJ_REQUIRE(canAdmit(blocked, policy.bytes));
 }
 
 void recoverAndValidate(kj::WaitScope& wait) {
@@ -1362,6 +1438,9 @@ int main() {
   independentFacets(wait);
   reservations(wait);
   recoverAndValidate(wait);
+  lockPageRecovery(wait);
+  recoverAlarm(wait);
+  concurrentCapacity();
   lastLeaseCheck(wait);
   slowRetry(wait);
   retryAndFence(wait);
