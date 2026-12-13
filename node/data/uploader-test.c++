@@ -655,7 +655,7 @@ struct Store final: UploadStore {
 
 struct Planner final: ReadPlanner {
   std::vector<std::string> names;
-  bool logs = false;
+  bool logs = false, limit = false;
   void beginLogs() override {
     KJ_REQUIRE(!logs);
     logs = true;
@@ -669,6 +669,7 @@ struct Planner final: ReadPlanner {
   }
   std::variant<ReadPlan, ReadFailure> finish() override {
     KJ_REQUIRE(logs);
+    if (limit) return ReadFailure{ReadFailure::LIMIT, 0, {}};
     std::vector<std::string_view> refs(names.begin(), names.end());
     ReadFailure gap{};
     auto result = plan(refs, &gap);
@@ -678,8 +679,11 @@ struct Planner final: ReadPlanner {
 };
 
 struct Rules final: ReadRules {
+  bool limit = false;
   std::unique_ptr<ReadPlanner> newPlanner() const override {
-    return std::make_unique<Planner>();
+    auto planner = std::make_unique<Planner>();
+    planner->limit = limit;
+    return planner;
   }
   std::optional<ReadFailure> verify(const ReadPlan&,
       const std::function<Verification(const File&)>&) const override {
@@ -951,6 +955,36 @@ void interruptedSweep(kj::WaitScope& wait) {
   f.uploader.firstOpen({}, ReadPlan{base, {}, {}, {}, {}, end});
   f.uploader.tick(4096, end, 0).wait(wait);
   KJ_REQUIRE(seen == count && partners == 2 && store.scan == 1);
+}
+
+void planningLimit(kj::WaitScope& wait) {
+  Fixture f;
+  auto& store = f.store;
+  store.pageSizeLimit = 1000;
+  constexpr auto end = MAX_PLANNING_RECORDS + 1001;
+  const File base{File::SNAPSHOT, 1, end, term};
+  store.objects[name(base)] = "base";
+  // Page one could be retired. One victim on page two intersects
+  // every remaining merge even after narrowing to that file alone.
+  for (uint64_t i = 1; i <= 1000; ++i) store.objects[name({File::SMALL_LOG, i, i, term})] = "old";
+  store.objects[name({File::SMALL_LOG, 1001, end, term})] = "wide";
+  for (uint64_t i = 1001; i <= end; ++i) store.objects[name({File::MERGED_LOG, i, i, term})] = "merge";
+  size_t attempts = 0;
+  store.onPrune = [&](const auto&, const auto&, const auto&) { ++attempts; };
+  f.uploader.firstOpen({}, ReadPlan{base, {}, {}, {}, {}, end});
+  auto count = store.objects.size();
+  for (bool limit : {true, false}) {
+    f.rules.limit = limit;
+    auto before = store.scan;
+    auto failure = kj::runCatchingExceptions([&] { f.uploader.tick(4096, end, 0).wait(wait); });
+    auto& error = KJ_REQUIRE_NONNULL(failure);
+    KJ_REQUIRE(error.getType() == kj::Exception::Type::OVERLOADED && coworkerd::isStorageFailure(error));
+    KJ_REQUIRE(store.scan == before + 1 && !attempts && store.objects.size() == count);
+  }
+  store.objects.clear();
+  store.objects[name(base)] = "base";
+  f.uploader.tick(4096, end, 0).wait(wait);
+  KJ_REQUIRE(store.scan == 3 && attempts == 1);
 }
 
 void wideProofs(kj::WaitScope& wait) {
@@ -2053,6 +2087,7 @@ int main() {
   mergeAfterSnapshot(io.waitScope);
   interruptedSweep(io.waitScope);
   wideProofs(io.waitScope);
+  planningLimit(io.waitScope);
   compaction(io.waitScope);
   snapshots(io.waitScope);
   uncertainCompletion(io.waitScope);

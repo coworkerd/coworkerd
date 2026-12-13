@@ -194,6 +194,10 @@ private:
   uint64_t length = 0;
 };
 
+void requireCapacity(bool ok, const char* detail) {
+  if (!ok) kj::throwFatalException(storageFailure(kj::Exception::Type::OVERLOADED, kj::str(detail)));
+}
+
 // Anonymous scratch for repeatable passes over one bucket scan. Store
 // only recognized names, sizes and their original validators and clocks.
 // The record representation never leaves this process or this sweep.
@@ -218,29 +222,31 @@ public:
     }
   };
 
-  Capture() { requireStorage(file != nullptr, "cannot stage upload listing"); }
+  Capture() { requireCapacity(file != nullptr, "cannot stage upload listing"); }
 
   void append(const File& name, const ListedObject& item) {
     Record record{{name, item.lastModifiedUnixMs, item.pageDateUnixMs}, item.size, item.etag.size()};
-    requireStorage(std::fwrite(&record, sizeof(record), 1, file.get()) == 1 &&
+    requireCapacity(std::fwrite(&record, sizeof(record), 1, file.get()) == 1 &&
         std::fwrite(item.etag.data(), 1, item.etag.size(), file.get()) == item.etag.size(),
         "cannot stage upload entry");
     ++count;
   }
 
+  size_t size() const { return count; }
+
   void rewind() {
-    requireStorage(::fseeko(file.get(), 0, SEEK_SET) == 0, "cannot rewind upload listing");
+    requireCapacity(::fseeko(file.get(), 0, SEEK_SET) == 0, "cannot rewind upload listing");
     position = 0;
   }
 
   bool next(Item& item) {
     if (position == count) return false;
     Record record;
-    requireStorage(std::fread(&record, sizeof(record), 1, file.get()) == 1, "short upload entry");
+    requireCapacity(std::fread(&record, sizeof(record), 1, file.get()) == 1, "short upload entry");
     item.ref = record.ref;
     item.size = record.size;
     item.etag.resize(record.tagBytes);
-    requireStorage(std::fread(item.etag.data(), 1, record.tagBytes, file.get()) == record.tagBytes,
+    requireCapacity(std::fread(item.etag.data(), 1, record.tagBytes, file.get()) == record.tagBytes,
         "short upload validator");
     ++position;
     return true;
@@ -347,6 +353,7 @@ struct Uploader::State {
     }
     auto result = planner->finish();
     if (auto failure = std::get_if<ReadFailure>(&result)) {
+      requireCapacity(failure->reason != ReadFailure::LIMIT, "upload plan exceeds record limit");
       KJ_REQUIRE(failure->reason == ReadFailure::GAP, "invalid upload directory");
       return false;
     }
@@ -633,12 +640,12 @@ struct Uploader::State {
   // logs on this page. Split before any DELETE if the range is too wide
   // or its proofs could exceed the planner's contributor limit.
   kj::Promise<void> prunePage(std::span<const Capture::Item> page, Capture& covers,
-      const CoverageState& boundaries, PruningProgress& progress, const std::string& prefix) {
+      const CoverageState& boundaries, PruningProgress* progress, const std::string& prefix) {
     while (!page.empty()) {
       checkWrite();
       auto count = page.size();
       CoverageState carry = boundaries;
-      decltype(progress.versions) versions;
+      decltype(progress->versions) versions;
       for (;;) {
         std::vector<ListedFile> victims;
         for (const auto& item : page.first(count)) victims.push_back(item.ref);
@@ -652,13 +659,13 @@ struct Uploader::State {
           try {
             carry.replacements.push_back(cover.ref);
           } catch (const std::length_error&) {
-            if (count == 1) throw;
+            requireCapacity(count > 1, "single upload proof exceeds replacement limit");
             fits = false;
             break;
           }
-          if (before == carry.replacements.size()) continue;
+          if (!progress || before == carry.replacements.size()) continue;
           auto item = cover.object(prefix);
-          if (auto it = progress.versions.find(item.key); it != progress.versions.end())
+          if (auto it = progress->versions.find(item.key); it != progress->versions.end())
             versions.insert(*it);
           else if (item.lastModifiedUnixMs && (!policy.retentionMs || item.pageDateUnixMs) && !item.etag.empty())
             versions.emplace(item.key, std::move(item));
@@ -678,12 +685,31 @@ struct Uploader::State {
         if (fits) break;
         count /= 2;
       }
-      progress.versions = std::move(versions);
-      std::vector<ListedObject> objects;
-      for (const auto& victim : page.first(count)) objects.push_back(victim.object(prefix));
-      co_await pruneUploads(context(&progress), std::move(objects), carry);
+      if (progress) {
+        progress->versions = std::move(versions);
+        std::vector<ListedObject> objects;
+        for (const auto& victim : page.first(count)) objects.push_back(victim.object(prefix));
+        co_await pruneUploads(context(progress), std::move(objects), carry);
+      }
       page = page.subspan(count);
     }
+  }
+
+  // A null progress requests a capacity check only. If even one file
+  // cannot fit, fail the whole scan before submitting the first DELETE.
+  kj::Promise<void> visitPages(Capture& captured, Capture& covers, const CoverageState& boundaries,
+      PruningProgress* progress, const std::string& prefix) {
+    captured.rewind();
+    std::vector<Capture::Item> victims;
+    Capture::Item item;
+    while (captured.next(item)) {
+      victims.push_back(std::move(item));
+      if (victims.size() == 1000) {
+        co_await prunePage(victims, covers, boundaries, progress, prefix);
+        victims.clear();
+      }
+    }
+    if (!victims.empty()) co_await prunePage(victims, covers, boundaries, progress, prefix);
   }
 
   // Capture once per attempt. Resolve cuts and snapshots first, replay
@@ -731,6 +757,7 @@ struct Uploader::State {
       }
       auto result = planner->finish();
       if (auto failure = std::get_if<ReadFailure>(&result)) {
+        requireCapacity(failure->reason != ReadFailure::LIMIT, "upload plan exceeds record limit");
         requireStorage(attempt == 0 && failure->reason == ReadFailure::GAP, "invalid upload directory");
         continue;
       }
@@ -751,17 +778,12 @@ struct Uploader::State {
         }
         files = std::move(directory);
       }
+      // Smaller directories always fit a single victim. Larger ones
+      // must also admit every narrowed query before any page is applied.
+      if (covers.size() > MAX_PLANNING_RECORDS)
+        co_await visitPages(captured, covers, boundaries, nullptr, prefix);
       PruningProgress progress;
-      captured.rewind();
-      std::vector<Capture::Item> victims;
-      while (captured.next(item)) {
-        victims.push_back(std::move(item));
-        if (victims.size() == 1000) {
-          co_await prunePage(victims, covers, boundaries, progress, prefix);
-          victims.clear();
-        }
-      }
-      if (!victims.empty()) co_await prunePage(victims, covers, boundaries, progress, prefix);
+      co_await visitPages(captured, covers, boundaries, &progress, prefix);
       openingSweep = false;
       co_return;
     }
