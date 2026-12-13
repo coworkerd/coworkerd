@@ -153,6 +153,25 @@ void writeErrors(kj::WaitScope& wait) {
 }
 
 #ifdef COWORKERD_TEST_REAL_MARKER
+void hashedExtensions(kj::WaitScope& wait) {
+  Bucket expected{integration::FORMAT, first};
+  MemberFeatures capable{"node", first, {"optional", "required"}};
+  auto optional = feature("optional", Feature::MAY_IGNORE);
+  auto required = feature("required", Feature::MUST_UNDERSTAND);
+  Objects objects{{"cluster/bucket", encodeBucket(expected)},
+      {"cluster/features/optional", encodeFeature(optional)}};
+  Client client{objects};
+  SetupStore store(client);
+  expect(!checkHashedObject(store, expected, node, {}).wait(wait), "unrelated optional field blocked a read");
+  expect(checkHashedObject(store, expected, capable, {optional}).wait(wait) == BucketError::OPTIONAL_HASH_FIELD,
+      "accepted an optional hash field");
+  expect(checkHashedObject(store, expected, capable, {required}).wait(wait) == BucketError::FEATURE_NOT_READY,
+      "local knowledge authorized an unregistered hash field");
+  objects["cluster/features/required"] = encodeFeature(required);
+  expect(!checkHashedObject(store, expected, capable, {required}).wait(wait), "missed registration on page two");
+  expect(client.writes.empty(), "checking a hash wrote to the bucket");
+}
+
 void lostAnswer(kj::WaitScope& wait) {
   Objects objects;
   auto proposal = newBucket(integration::FORMAT);
@@ -336,14 +355,6 @@ void lateChanges(kj::WaitScope& wait) {
       "hashed reader skipped an unknown required feature");
   MemberFeatures capable{"node", first, {"required", "optional"}};
   expect(!integration::check(store, Access::REWRITE, capable).wait(wait), "known features rejected");
-#ifdef COWORKERD_TEST_REAL_MARKER
-  // A successful bucket check alone cannot authorize fields used in a hash.
-  expect(!integration::check(store, Access::HASHED_OBJECT, capable).wait(wait), "known registry rejected");
-  auto field = feature("optional", Feature::MAY_IGNORE);
-  expect(checkFeatures(Access::HASHED_OBJECT, {&field, 1}, capable).has_value(), "accepted optional hash field");
-  field = feature("required", Feature::MUST_UNDERSTAND);
-  expect(!checkFeatures(Access::HASHED_OBJECT, {&field, 1}, capable), "rejected known required field");
-#endif
   objects["cluster/features/required"] = objects["cluster/features/optional"];
   fails(integration::check(store, Access::READ, capable), wait);
   objects["cluster/features/required"] = "broken";
@@ -508,6 +519,7 @@ int main() {
   kj::WaitScope wait(loop);
 #ifdef COWORKERD_TEST_REAL_MARKER
   lostAnswer(wait);
+  hashedExtensions(wait);
 #endif
   fresh(wait);
   refuse(wait);
