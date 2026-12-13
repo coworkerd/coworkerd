@@ -160,6 +160,7 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
   std::map<StreamId, Stream> streams;
   uint64_t settlementVisits = 0;
   std::set<Fence> closing;
+  std::optional<Fence> lastRetry;
   std::map<Fence, kj::ForkedPromise<void>> finishing;
   bool stopping = false;
   std::optional<kj::ForkedPromise<void>> leaving;
@@ -603,6 +604,16 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
       KJ_REQUIRE(cursor.starts_with(prefix) && cursor.size() > prefix.size(), "wrong finish cursor");
       cursor.erase(0, prefix.size());
     }
+    co_await requestClose(shard, term);
+    auto answer = co_await io.uploadedFor(shard, term, cursor, pageLimit);
+    KJ_REQUIRE(answer.next.empty() || answer.next != cursor, "stalled finish cursor");
+    KJ_REQUIRE(answer.shard == shard && answer.term == term && answer.databases.size() <= pageLimit);
+    answer.nodeId = nodeId;
+    if (!answer.next.empty()) answer.next = prefix + answer.next;
+    co_return answer;
+  }
+
+  kj::Promise<void> requestClose(const Shard& shard, Term term) {
     auto key = fence(shard, term);
     // Never evict a refusal, even if settling a write or persisting
     // the fence failed. Apply backpressure before taking a new request.
@@ -611,16 +622,33 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
     auto [it, inserted] = finishing.try_emplace(key, nullptr);
     if (inserted) {
       closing.insert(key);
-      co_await run(it->second, [&] { return close(shard, term); });
-    } else {
-      co_await it->second.addBranch();
+      return run(it->second, [&] { return close(shard, term); });
     }
-    auto answer = co_await io.uploadedFor(shard, term, cursor, pageLimit);
-    KJ_REQUIRE(answer.next.empty() || answer.next != cursor, "stalled finish cursor");
-    KJ_REQUIRE(answer.shard == shard && answer.term == term && answer.databases.size() <= pageLimit);
-    answer.nodeId = nodeId;
-    if (!answer.next.empty()) answer.next = prefix + answer.next;
-    co_return answer;
+    return it->second.addBranch();
+  }
+
+  kj::Promise<void> tick(uint64_t now) {
+    // The successor can finish with other partners and never ask again.
+    // Rotate through stalled decisions so one failing term cannot consume
+    // every tick. Snapshot the keys before starting work that may erase them.
+    kj::Vector<kj::Promise<void>> jobs;
+    if (!closing.empty()) {
+      auto it = lastRetry ? closing.upper_bound(*lastRetry) : closing.begin();
+      std::vector<Fence> batch;
+      auto count = std::min<size_t>(16, closing.size());
+      for (size_t i = 0; i < count; ++i) {
+        if (it == closing.end()) it = closing.begin();
+        batch.push_back(*it++);
+      }
+      lastRetry = batch.back();
+      for (auto& key : batch) {
+        if (finishing.contains(key)) continue;
+        auto& [ns, number, term] = key;
+        jobs.add(requestClose({ns, number}, term));
+      }
+    }
+    jobs.add(drain({}, now, io.diskFull()));
+    co_await kj::joinPromises(jobs.releaseAsArray());
   }
 
   kj::Promise<void> settle(std::optional<Fence> scope) {
@@ -710,7 +738,7 @@ kj::Promise<void> PartnerLog::uploaded(PartnerPosition pos, uint64_t nowMs) {
 kj::Promise<void> PartnerLog::tick(uint64_t nowMs) {
   state->expire(nowMs);
   if (state->stopping) return state->leavePermanently();
-  return state->canceler.wrap(state->drain({}, nowMs, state->io.diskFull()));
+  return state->canceler.wrap(state->tick(nowMs));
 }
 
 kj::Promise<PartnerPage> PartnerLog::finish(Shard shard, Term previous, Term successor,

@@ -196,7 +196,9 @@ public:
       PartnerAttempt* attempt = nullptr);
   // Includes a verified initial bucket prefix for a stream starting mid-history.
   kj::Promise<void> uploaded(PartnerPosition, uint64_t nowMs);
-  // Reclaim abandoned partial transfers after assemblyIdleMs.
+  // Retry at most 16 pending term refusals per tick, even if the
+  // successor has already opened with other partners. Reclaim abandoned
+  // partial transfers after assemblyIdleMs.
   // Three intervals without notice (90 s by default) trigger an upload.
   // Another append cannot postpone it. Retry failures without losing data.
   kj::Promise<void> tick(uint64_t nowMs);

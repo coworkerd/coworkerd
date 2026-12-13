@@ -160,6 +160,8 @@ struct Fake final: PartnerIO, TestCodec {
   bool failHint = false, omitReplay = false;
   std::vector<AlarmHint> hints;
   bool loseFlushReply = false;
+  unsigned fenceCalls = 0;
+  std::optional<Term> stalledFence;
   bool unknownExistence = false, loseCreateReply = false;
   std::optional<std::pair<FileKey, std::string>> delayedCreate;
   bool failFlush = false, failCreate = false, failEvidence = false, failFence = false;
@@ -260,8 +262,9 @@ struct Fake final: PartnerIO, TestCodec {
   }
 
   kj::Promise<void> fenceAndFlush(Shard s, Term t) override {
+    ++fenceCalls;
     co_await fence.pass();
-    KJ_REQUIRE(!failFence, "failed fence");
+    KJ_REQUIRE(!failFence && stalledFence != t, "failed fence");
     fences.emplace_back(s, t);
   }
   bool fenced(const Shard& s, Term t) const override {
@@ -753,6 +756,42 @@ void boundedFences(kj::WaitScope& wait) {
   log.finish(shard, successor, Term{1, 6}, {}, 1).wait(wait);
   KJ_REQUIRE(log.activity().pendingFences == 0 && io.fences.size() == 3);
   refused(Record{1}.send(log).wait(wait), PartnerReply::TERM_OVER);
+}
+
+void autonomousFences(kj::WaitScope& wait) {
+  Fake io;
+  PartnerLog log("peer", io, 30000, io.limit, io);
+  io.failFence = true;
+  for (uint64_t n = 1; n <= 128; ++n) {
+    fails(log.finish(shard, Term{1, n}, Term{1, n + 1}, {}, 1), wait, "failed fence");
+  }
+  Term next{1, 129}, later{1, 130};
+  fails(log.finish(shard, next, later, {}, 1), wait, "pending term refusals");
+  KJ_REQUIRE(io.fenceCalls == 128 && log.activity().pendingFences == 128);
+  io.failFence = false;
+  io.stalledFence = Term{1, 1};
+  io.fence.hold = true;
+  auto retry = log.tick(1);
+  KJ_REQUIRE(!retry.poll(wait) && io.fenceCalls == 144);
+  refused(Record{1, db, old}.send(log).wait(wait), PartnerReply::TERM_OVER);
+  io.fence.release();
+  fails(kj::mv(retry), wait, "failed fence");
+  KJ_REQUIRE(log.activity().pendingFences == 113);
+  log.finish(shard, next, later, {}, 1).wait(wait);
+  // No original successor retries. A broken first term does not starve
+  // the rest, and no tick issues more than its bounded share of retries.
+  for (unsigned i = 2; i <= 8; ++i) {
+    auto before = io.fenceCalls;
+    log.tick(i).wait(wait);
+    KJ_REQUIRE(io.fenceCalls == before + 16);
+  }
+  KJ_REQUIRE(log.activity().pendingFences == 1 && io.fenced(shard, Term{1, 128}));
+  io.stalledFence.reset();
+  log.tick(9).wait(wait);
+  KJ_REQUIRE(log.activity().pendingFences == 0 && io.fences.size() == 129);
+  PartnerLog recovered("peer", io, 30000, io.limit, io);
+  for (uint64_t n = 1; n <= 129; ++n)
+    refused(Record{1, db, Term{1, n}}.send(recovered).wait(wait), PartnerReply::TERM_OVER);
 }
 
 void targetAmongLiveStreams(kj::WaitScope& wait) {
@@ -2172,6 +2211,7 @@ int main() {
   brokenStreamOnFirstPage(wait);
   checksumAcrossSplits(wait);
   boundedFences(wait);
+  autonomousFences(wait);
   targetAmongLiveStreams(wait);
   isolatedSettlement(wait);
   indexedDrains(wait);
