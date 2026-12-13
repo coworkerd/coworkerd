@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## 0.6.4 (2026-12-13)
+
+In 0.6.4 a node spreads requests, Worker calls and WebSocket traffic across its CPU cores: it starts one
+forwarding loop for each CPU it may use, at most 16, and the control loop keeps admission and placement.
+Tenant egress policy moves to outbound Workers, and control planes and nodes publish their addresses and
+state through the object store. Upgrade the cluster as a whole. See the
+[0.6.4 release notes](docs/releases/0.6.4.md).
+
 - WebSocket control frames larger than 125 bytes now close the connection with
   code 1002. If the node cannot reserve memory for a frame, it closes with
   1013. The forwarding loop rejects upgrade responses with a
