@@ -16,7 +16,9 @@ const Claim* latest(std::string_view host, std::span<const Claim> claims) {
 }
 
 bool matches(const Manifest& tenant, const Claim& claim) {
-  if (claim.tenantId != tenant.tenantId || claim.number.empty() || claim.sequence == 0) return false;
+  if (tenant.status != "active" || claim.tenantId != tenant.tenantId || !validTenantId(claim.tenantId) ||
+      !hostnameValid(claim.hostname) || claim.number.empty() || claim.number.contains('\0') ||
+      claim.sequence == 0) return false;
   auto it = tenant.hostnames.find(claim.hostname);
   return it != tenant.hostnames.end() && it->second.number == claim.number &&
       it->second.sequence == claim.sequence;
@@ -47,7 +49,7 @@ std::optional<RouteError> checkRoute(RouteWriter writer, const Manifest& tenant,
     if (!pathRouting || pathTenant(route.pathPrefix) != tenant.tenantId) return RouteError::WRONG_PREFIX;
   } else {
     auto claim = latest(route.host, verified);
-    if (!hostnameValid(route.host) || !claim || !matches(tenant, *claim)) return RouteError::UNCLAIMED_HOST;
+    if (!claim || !matches(tenant, *claim)) return RouteError::UNCLAIMED_HOST;
   }
   return std::nullopt;
 }
@@ -78,7 +80,7 @@ std::optional<RouteMatch> selectRoute(std::string_view host, std::string_view pa
   // Decide ownership before looking for any matching prefix. A miss on
   // a claimed host must never fall through to the system tenant.
   const Claim* claim = nullptr;
-  if (host != defaultHost && hostnameValid(std::string(host))) {
+  if (host != defaultHost) {
     for (const auto& candidate : candidates) {
       auto found = latest(host, candidate.verified);
       if (found && (!claim || found->sequence > claim->sequence)) claim = found;
@@ -87,7 +89,7 @@ std::optional<RouteMatch> selectRoute(std::string_view host, std::string_view pa
   const Manifest* holder = nullptr;
   if (claim) {
     for (const auto& candidate : candidates) {
-      if (candidate.manifest.status == "active" && matches(candidate.manifest, *claim)) holder = &candidate.manifest;
+      if (matches(candidate.manifest, *claim)) holder = &candidate.manifest;
     }
   }
   const auto current = claim ? std::span(claim, 1) : std::span<const Claim>();

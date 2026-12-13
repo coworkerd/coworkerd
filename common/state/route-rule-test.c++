@@ -34,6 +34,7 @@ void writers() {
     std::optional<RouteError> error;
   };
   using enum RouteError;
+  size_t index = 0;
   for (const auto& row : std::vector<Row>{
       {{"*", "/a"}, true, {}, {}},
       {{HOST, "/a/nested"}, true, {}, {}},
@@ -53,10 +54,13 @@ void writers() {
       {{"*", "a"}, true, {}, INVALID_ROUTE},
       {{"bad/name", "/"}, true, {}, INVALID_ROUTE},
   }) {
+    const auto context = " row " + std::to_string(++index) + " " + row.route.host + row.route.pathPrefix;
     for (auto writer : {RouteWriter::API, RouteWriter::TOOL}) {
-      check(checkRoute(writer, a, row.route, HOST, row.claims, row.enabled) == row.error, "write rule");
+      if (checkRoute(writer, a, row.route, HOST, row.claims, row.enabled) != row.error)
+        throw std::runtime_error((writer == RouteWriter::API ? "API" : "tool") + context);
     }
-    check(activeRoute(a, row.route, HOST, row.claims, row.enabled) == !row.error, "installation rule");
+    if (activeRoute(a, row.route, HOST, row.claims, row.enabled) != !row.error)
+      throw std::runtime_error("installation" + context);
   }
   auto system = tenant("default");
   check(checkRoutes(RouteWriter::API, system, HOST, {}) == RESERVED_TENANT, "empty system write");
@@ -76,6 +80,31 @@ void writers() {
     check(!pathTenant(path), "invalid tenant segment");
   check(!pathTenant("/" + std::string(64, 'a')), "oversized tenant");
   check(pathTenant("/ab/x") == "ab" && pathTenant("/a") == "a", "whole segment");
+}
+
+// A pair that agrees byte for byte still needs to be a valid, live claim.
+void invalidClaims() {
+  auto system = tenant("default");
+  system.workers["fallback"].routes = {{"*", "/"}};
+  struct Row {
+    Claim claim;
+    std::string status = "active";
+  };
+  for (const auto& [claim, status] : std::vector<Row>{
+      {{CUSTOM, "a", "", 1}}, {{CUSTOM, "a", "one", 0}},
+      {{CUSTOM, "a", std::string("x\0y", 3), 1}}, {{CUSTOM, "A", "one", 1}},
+      {{"bad.host.", "a", "one", 1}}, {{CUSTOM, "a", "one", 1}, "deleting"}}) {
+    auto m = tenant(claim.tenantId);
+    m.status = status;
+    m.hostnames[claim.hostname] = {claim.number, claim.sequence};
+    m.workers["app"].routes = {{claim.hostname, "/"}};
+    const std::array claims{claim};
+    for (auto writer : {RouteWriter::API, RouteWriter::TOOL})
+      check(checkRoutes(writer, m, HOST, claims) == RouteError::UNCLAIMED_HOST, "invalid pair");
+    const std::array views{RouteCandidate{m, claims}, RouteCandidate{system, {}}};
+    check(selectRoute(claim.hostname, "/", views, HOST) == RouteMatch{"default", "fallback"},
+        "invalid pair cannot suppress system routes");
+  }
 }
 
 void selection() {
@@ -133,6 +162,7 @@ void selection() {
   ab.hostnames.clear();
   check(selectRoute(CUSTOM, "/a", held, HOST) == RouteMatch{"default", "fallback"}, "removed claim");
 }
+
 // A release precedes a new manifest pair and then its claim. Both
 // publication of a route and completion of the old read can occur at any
 // step. Inspect the decision after every event, including while pending.
@@ -192,6 +222,7 @@ void interleavings() {
 int main() {
   try {
     writers();
+    invalidClaims();
     selection();
     interleavings();
   } catch (const std::exception& e) {
