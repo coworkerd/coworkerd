@@ -126,7 +126,7 @@ struct TestCodec: ltx::Codec {
 
 struct Fake final: PartnerIO, TestCodec {
   Gate flush, create, evidence, fence, hint;
-  bool failHint = false;
+  bool failHint = false, omitReplay = false;
   std::vector<AlarmHint> hints;
   bool failFlush = false, failCreate = false, failEvidence = false, failFence = false;
   bool full = false, live = true, expireDuringReplay = false, lookupFails = false;
@@ -207,6 +207,7 @@ struct Fake final: PartnerIO, TestCodec {
 
   void replay(const PartnerPosition& pos, const std::function<void(const Commit&)>& visit) override {
     ++replays;
+    if (omitReplay) return;
     for (auto& c : durable) if (same(pos, c)) visit(c);
     if (expireDuringReplay) live = false;
   }
@@ -644,6 +645,24 @@ void damagedReplay(kj::WaitScope& wait) {
   auto answer = log.finish(shard, old, successor, {}, 1).wait(wait);
   KJ_REQUIRE(answer.databases == std::vector<Database>{db} && io.bucket.size() == 1);
   KJ_REQUIRE(io.bucket.front().first.file.start == 2 && io.streams.front().notifiedThrough == 1);
+}
+
+// A disk position alone cannot authorize a successful takeover when
+// the corresponding unuploaded suffix is missing from replay.
+void missingSuffix(kj::WaitScope& wait) {
+  Fake io;
+  {
+    PartnerLog log("peer", io, 30000, io.limit, io);
+    confirmed(Record{1}.send(log).wait(wait), 1);
+  }
+  io.omitReplay = true;
+  PartnerLog recovered("peer", io, 30000, io.limit, io);
+  fails(Record{2}.send(recovered), wait, "incomplete partner replay");
+  fails(recovered.finish(shard, old, successor, {}, 1), wait, "incomplete partner replay");
+  KJ_REQUIRE(io.appends == 1 && io.durable.size() == 1 && io.attempts.empty());
+  io.omitReplay = false;
+  auto answer = recovered.finish(shard, old, successor, {}, 1).wait(wait);
+  KJ_REQUIRE(answer.databases == std::vector<Database>{db} && io.bucket.size() == 1);
 }
 
 void pagedRetry(kj::WaitScope& wait) {
@@ -1160,6 +1179,7 @@ int main() {
   maximumCommit(wait);
   packedPages(wait);
   damagedReplay(wait);
+  missingSuffix(wait);
   pagedRetry(wait);
   isolatedStreams(wait);
   delayedTrim(wait);

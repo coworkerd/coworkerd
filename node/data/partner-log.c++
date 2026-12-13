@@ -171,13 +171,13 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
       KJ_REQUIRE(pos.database == key.database && pos.term == key.term && pos.shard == key.shard);
       stream.bucket = recovery->uploadedThrough;
       stream.notified = recovery->notifiedThrough;
-      stream.through = pos.through;
       KJ_REQUIRE(stream.notified <= stream.bucket);
       io.replay(pos, [&](const Commit& c) {
         KJ_REQUIRE(c.database == pos.database && c.term == pos.term && c.shard == pos.shard && c.number);
         if (c.number > stream.bucket) stream.flushed.emplace(c.number, c.payload.frames.size());
       });
       stream.advance();
+      KJ_REQUIRE(stream.through == pos.through, "incomplete partner replay");
     }
     return *streams.emplace(std::move(key), std::move(stream)).first;
   }
