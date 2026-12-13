@@ -573,6 +573,8 @@ struct AdmissionSlot {
   std::string ingressNodeId;
   // Presence means a peer ingress root. Older ingress nodes leave the hint false.
   std::optional<bool> peerIngressUpgrade;
+  // The upgrade decision can outlive the process's request-finished report.
+  kj::Own<void> pendingUpgrade;
   // A request to a Durable Object (DurableDispatch): its response may become a WebSocket connection too, and its outcome
   // -- the response's status, or the code of a failure before it -- goes to `outcome` once.
   bool durable = false;
@@ -1649,9 +1651,18 @@ public:
         !parent->live(monotonicTimeMs())) return std::nullopt;
     return SocketHandoffParent{allocation.parentInvocationId, parent->generation};
   }
-  void markSocketHandoffParent(const std::string& invocation, InvocationLeaseGeneration generation) {
+  void markSocketHandoffParent(AdmissionSlot& slot) {
+    const auto& invocation = slot.process->invocationId;
+    const auto generation = slot.leaseGeneration;
     auto* lease = leases.find(invocation);
-    if (lease != nullptr && lease->generation == generation) lease->webSocketUpgrade = true;
+    if (!lease || lease->generation != generation || lease->webSocketUpgrade) return;
+    // A preparation can disappear without an explicit decline. Tie the
+    // undecided record to its owner, independently of admission credit.
+    slot.pendingUpgrade = kj::heap(kj::defer(
+        [this, lifetime = std::weak_ptr<int>(executionLifetime), invocation, generation] {
+      if (!lifetime.expired()) leases.cancelUpgrade(invocation, generation);
+    }));
+    lease->webSocketUpgrade = true;
   }
   bool liveSocketHandoffParent(const SocketHandoffParent& parent) {
     auto* lease = leases.find(parent.invocationId);
@@ -6130,6 +6141,7 @@ public:
       uint status, kj::StringPtr statusText, const kj::HttpHeaders& headers,
       kj::Maybe<uint64_t> expectedBodySize = kj::none) override {
     pathMark(slot->timing, "workerd-headers");
+    slot->pendingUpgrade = nullptr;
     slot->decide(true);
     auto body = inner.send(status, statusText, headers, expectedBodySize);
     started = true;
@@ -6249,6 +6261,7 @@ private:
       relay->watchPeerHandoffOffer(std::exchange(slot->peerSocketHandoff, std::nullopt));
     }
     if (!nodeTransport) server.holdLease(invocation, leaseGeneration);
+    slot->pendingUpgrade = nullptr;
     // Between two messages the connection is not executing: the node's admission count and the process's calls in flight
     // leave it; its request context stays open in workerd until the connection ends.
     slot->finish();
@@ -6351,6 +6364,8 @@ private:
     noteHandoff(localIngressAt ? "local-committed" : "forwarded-committed");
   }
   void noteHandoff(std::string_view disposition) {
+    // Both local and forwarded sockets can outlive the ordinary invocation.
+    slot->pendingUpgrade = nullptr;
     // Once its response bridge is retired, normal request-lease drain rules
     // apply to legitimate background work in the former ordinary invocation.
     slot->process->setWebSocketUpgraded(false);
@@ -6607,12 +6622,12 @@ public:
             slot->durable ? "durableWebSocket" : "peerIngress");
       }
     }
-    if (upgrade && slot->root && !slot->durable && slot->server != nullptr && slot->process) {
-      slot->server->markSocketHandoffParent(slot->process->invocationId, slot->leaseGeneration);
-    }
     // An ingress root's upgrade, or one to a Durable Object, may become a WebSocket connection relayed here.
-    if (upgrade && (slot->root || slot->durable) && slot->server != nullptr)
+    if (upgrade && (slot->root || slot->durable) && slot->server != nullptr) {
+      if (slot->root && !slot->durable && slot->process) slot->server->markSocketHandoffParent(*slot);
+      KJ_DEFER(slot->pendingUpgrade = nullptr);
       co_return co_await webSocketRequest(method, url, requestHeaders, body, response);
+    }
     auto tracked = kj::heap<TrackingHttpResponse>(response, slot->timing, slot, httpEvents.responseStarted);
     auto started = monotonicTimeMs();
     std::string failure;
@@ -11896,6 +11911,7 @@ public:
     slot->process->setWebSocketUpgraded(true);
     server.holdLease(invocation, leaseGeneration);
     KJ_REQUIRE(server.holdsSocketLease(invocation, leaseGeneration), "accepting WebSocket lost its invocation lease");
+    slot->pendingUpgrade = nullptr;
     server.registerSocketReports(invocation, *reports, leaseGeneration);
     server.webSockets().opened(*this);
     registered = true;
@@ -12415,6 +12431,7 @@ public:
     return opened;
   }
   void declineWebSocket() override {
+    slot->pendingUpgrade = nullptr;
     // Only the public ingress owns a place. Peer execution has no place.
     if (life) life->socket.reset();
   }
@@ -12920,7 +12937,7 @@ private:
           -> kj::Promise<OpenEvent> {
         auto grant = server.releaseIngressExecution(preparation);
         if (!grant) co_return server.startExecutionPreparation(kj::mv(preparation));
-        if (upgrade) server.markSocketHandoffParent(slot->process->invocationId, slot->leaseGeneration);
+        if (upgrade) server.markSocketHandoffParent(*slot);
         auto policy = kj::heap<LocalIngressExecutionPolicy>(server, headerTable, slot, life, selection.version->key(),
             selected->socketReports);
         life->nativeLeaseReports = true;
@@ -13069,7 +13086,7 @@ private:
     try {
       auto grant = server.releaseIngressExecution(local.preparation);
       if (grant) {
-        if (upgrade) server.markSocketHandoffParent(local.slot->process->invocationId, local.slot->leaseGeneration);
+        if (upgrade) server.markSocketHandoffParent(*local.slot);
         life->nativeLeaseReports = true;
         auto policy = kj::heap<LocalIngressExecutionPolicy>(server, headerTable, local.slot, life, local.targetKey,
             selected->socketReports);
@@ -14450,7 +14467,7 @@ public:
         results.setOutcome(Outcome::LEGACY);
         co_return;
       }
-      if (req->webSocketUpgrade) server.markSocketHandoffParent(slot->process->invocationId, slot->leaseGeneration);
+      if (req->webSocketUpgrade) server.markSocketHandoffParent(*slot);
       auto control = rpc::PeerExecutionControl::Client(kj::heap<PeerExecutionControlServer>(
           server, headerTable, factory, slot,
           req->treeId, req->parentInvocationId, std::move(targetKey), req->ingressRoot, std::move(credit)));
