@@ -30,7 +30,10 @@ struct RecoveryPage {
   std::string next;  // empty at end
 };
 struct PartnerReply {
-  enum Status { PENDING, FLUSHED, TERM_OVER, FULL, INVALID };
+  // Only FLUSHED carries a cumulative position. LEASE_EXPIRED maps to
+  // AppendResult.refused with no cumulative position. It neither leaves
+  // an acknowledgement pending nor durably closes the owner's term.
+  enum Status { PENDING, FLUSHED, TERM_OVER, FULL, INVALID, LEASE_EXPIRED };
   Status status;
   std::optional<PartnerPosition> cumulative;
 };
@@ -46,8 +49,9 @@ public:
   // independently injectable without linking the owner or commit guard.
   // Borrow the reader for this call only. No allocation based on totalBytes.
   virtual bool acceptsRecord(rpc::Append::Reader part) const = 0;
-  // This partner's membership epoch, judged on its lease clock at the call
-  // (docs/cluster-state.md §3). A later epoch cannot authorize an old reply.
+  // Bind this interface to the partner's original membership epoch and
+  // judge it on its lease clock at each call (docs/cluster-state.md §3).
+  // A later epoch cannot authorize an old reply.
   virtual bool membershipValid() const = 0;
   // Commit owns the assembled WAL bytes and metadata. The caller keeps it
   // alive through the flush. Success leaves durable evidence of the database
@@ -93,9 +97,11 @@ public:
   // totalBytes and chunk <= totalBytes - offset. Limit a piece to 4 MiB.
   // Check acceptsRecord before copying any bytes, allocating a record or
   // retaining assembly state. singleRequestBytes only limits encoded logs.
-  // Copy accepted bytes before returning. After flush check membership
-  // again immediately before every cumulative reply, with no intervening
-  // await. A full disk refuses new records and starts upload at once.
+  // Copy accepted bytes before returning. Recheck membership immediately
+  // before delivering each acknowledgement, with no intervening await.
+  // Check every group member, duplicate sharing a flush and durable replay
+  // independently. If transport queues the result, recheck at send too.
+  // A full disk refuses new records and starts upload at once.
   kj::Promise<PartnerReply> append(rpc::Append::Reader part, uint64_t nowMs);
   // Includes a verified initial bucket prefix for a stream starting mid-history.
   kj::Promise<void> uploaded(PartnerPosition, uint64_t nowMs);
