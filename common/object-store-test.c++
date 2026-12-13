@@ -2,6 +2,7 @@
 // numbers its connections and answers, drops, holds, delays or closes each request as the case says.
 #include "object-state.h"
 #include "object-store.h"
+#include "object-store-test-support.h"
 
 #include <kj/debug.h>
 
@@ -25,7 +26,7 @@ namespace {
 
 struct Seen {
   uint32_t connection = 0;
-  std::string method, target, body;
+  std::string method, target, body, ifMatch, range;
   kj::TimePoint time = kj::origin<kj::TimePoint>();
   bool conditional = false;
   // The key: the target's path after the bucket, without the query.
@@ -39,6 +40,7 @@ struct Seen {
 class FakeStore final: private kj::TaskSet::ErrorHandler {
 public:
   enum class Act {
+    SCRIPTED,      // Return reply, including its optional HTTP headers
     ANSWER,        // 200 (a GET: the key as its body)
     NOT_FOUND,     // 404
     CONFLICT,      // 412
@@ -89,6 +91,10 @@ public:
     for (auto& fulfiller : waiting) fulfiller->fulfill();
   }
 
+  struct Reply {
+    uint status;
+    std::string body, headers;
+  } reply{200};
   std::function<Act(const Seen&)> decide;
   std::vector<Seen> seen;
   uint32_t connections = 0, closedByClient = 0;
@@ -133,9 +139,9 @@ private:
   }
 
   static kj::Promise<void> respond(kj::AsyncIoStream& stream, const Seen& request, uint status, std::string body,
-      bool close = false) {
+      bool close = false, std::string headers = {}) {
     std::string text = "HTTP/1.1 " + std::to_string(status) + " Test\r\nContent-Length: " +
-        std::to_string(body.size()) + (close ? "\r\nConnection: close" : "") + "\r\n\r\n";
+        std::to_string(body.size()) + "\r\n" + headers + (close ? "Connection: close\r\n" : "") + "\r\n";
     if (request.method != "HEAD") text += body;
     co_await write(stream, std::move(text));
   }
@@ -187,10 +193,21 @@ private:
       request.body = buffer.substr(0, length);
       buffer.erase(0, length);
       request.conditional = lower.find("\r\nif-none-match: *") != std::string::npos;
+      auto header = [&](std::string_view field) -> std::string {
+        auto at = lower.find(field);
+        if (at == std::string::npos) return {};
+        at += field.size();
+        return head.substr(at, head.find("\r\n", at) - at);
+      };
+      request.ifMatch = header("\r\nif-match: ");
+      request.range = header("\r\nrange: ");
       request.time = timer.now();
       seen.push_back(request);
       const auto act = decide ? decide(request) : Act::ANSWER;
       switch (act) {
+        case Act::SCRIPTED:
+          co_await respond(*stream, request, reply.status, reply.body, false, reply.headers);
+          break;
         case Act::ANSWER: co_await answer(*stream, request, 200, false); break;
         case Act::NOT_FOUND: co_await answer(*stream, request, 404, false); break;
         case Act::CONFLICT: co_await answer(*stream, request, 412, false); break;
@@ -896,6 +913,180 @@ void timeoutDiscard() {
     pause(io, 1);
   }
   KJ_REQUIRE(c.discardedOnError == 2 && c.reusedReadFailures == 0, c.json().c_str());
+}
+
+// Use the actual HTTP client. In particular a 200 status does not settle
+// completion, and a timed-out create must not be replayed by this client.
+void individualOperations() {
+  auto io = kj::setupAsyncIo();
+  FakeStore fake(io);
+  ObjectStore store(fake.config(), io.provider->getNetwork(), io.provider->getTimer());
+  const std::string name = "do/test/file", prefix = "do/test/";
+  auto unknown = [&](auto operation) {
+    auto before = fake.seen.size();
+    auto error = kj::runCatchingExceptions(operation);
+    KJ_REQUIRE(isWriteOutcomeUnknown(KJ_REQUIRE_NONNULL(error)));
+    KJ_REQUIRE(fake.seen.size() == before + 1);
+  };
+  fake.decide = [](const Seen&) { return FakeStore::Act::DROP; };
+  unknown([&] { within(io, store.createOnce(name, "lost")); });
+  KJ_REQUIRE(fake.seen.front().conditional && fake.seen.front().key() == name && fake.seen.front().body == "lost");
+
+  fake.decide = [](const Seen&) { return FakeStore::Act::SCRIPTED; };
+  fake.reply = {200};
+  KJ_REQUIRE(within(io, store.createOnce(name, "small")).created);
+  KJ_REQUIRE(fake.seen.back().conditional && fake.seen.back().method == "PUT" && fake.seen.back().body == "small");
+  for (unsigned status : {409, 412}) {
+    fake.reply = {status};
+    auto result = within(io, store.createOnce(name, "other"));
+    KJ_REQUIRE(!result.created && result.status == status);
+  }
+  fake.reply = {503, "<Error><Code>SlowDown</Code></Error>"};
+  unknown([&] { within(io, store.createOnce(name, "retry")); });
+  KJ_REQUIRE(fake.seen.size() == 5);
+
+  fake.reply = {404};
+  KJ_REQUIRE(!within(io, store.headObject(name)));
+  fake.reply = {403};
+  KJ_REQUIRE(fails(io, store.headObject(name)));
+  fake.reply = {200, "abcde"};
+  KJ_REQUIRE(fails(io, store.headObject(name)));
+  fake.reply.headers = "ETag: \"version\"\r\n";
+  auto head = within(io, store.headObject(name));
+  KJ_REQUIRE(head.has_value() && head->size == 5 && head->etag == "\"version\"");
+  fake.reply = {206, "ab", "Content-Range: bytes 0-1/5\r\nETag: \"version\"\r\n"};
+  KJ_REQUIRE(within(io, store.getRange(name, 0, 2, head->etag)).bytes == "ab");
+  KJ_REQUIRE(fake.seen.back().range == "bytes=0-1" && fake.seen.back().ifMatch == head->etag);
+  auto read = [&] { return store.getRange(name, 2, 3, head->etag); };
+  fake.reply = {412};
+  KJ_REQUIRE(fails(io, read()));
+  KJ_REQUIRE(fake.seen.back().range == "bytes=2-4" && fake.seen.back().ifMatch == head->etag);
+  fake.reply = {206, "cde", "Content-Range: bytes 2-4/5\r\nETag: \"changed\"\r\n"};
+  KJ_REQUIRE(fails(io, read()));
+  fake.reply = {200, "cde", "ETag: \"version\"\r\n"};
+  KJ_REQUIRE(fails(io, read()));
+  for (auto range : {"bytes 1-3/5", "bytes 2-4/4", "bytes 2-4/*"}) {
+    fake.reply = {206, "cde", std::string("Content-Range: ") + range + "\r\nETag: \"version\"\r\n"};
+    KJ_REQUIRE(fails(io, read()));
+  }
+  fake.reply = {206, "cd", "Content-Range: bytes 2-4/5\r\nETag: \"version\"\r\n"};
+  KJ_REQUIRE(fails(io, read()));
+
+  fake.reply = {200, "<InitiateMultipartUploadResult><Key>do/test/file</Key>"
+      "<UploadId>a/b+&amp;</UploadId></InitiateMultipartUploadResult>"};
+  auto id = within(io, store.beginMultipart(name));
+  KJ_REQUIRE(fake.seen.back().method == "POST" && fake.seen.back().target == "/coworkerd/do/test/file?uploads=");
+  KJ_REQUIRE(id == "a/b+&");
+  fake.reply = {200, "", "ETag: \"a&b\"\r\n"};
+  auto tag = within(io, store.uploadPart(name, id, 1, "first"));
+  KJ_REQUIRE(fake.seen.back().method == "PUT" && fake.seen.back().body == "first" && tag == "\"a&b\"");
+  KJ_REQUIRE(fake.seen.back().target == "/coworkerd/do/test/file?partNumber=1&uploadId=a%2Fb%2B%26");
+  fake.reply = {200, "<ListMultipartUploadsResult><Upload><Key>do/test/file</Key>"
+      "<UploadId>a/b+&amp;</UploadId><Initiated>2026-03-01T12:34:00Z</Initiated></Upload>"
+      "<IsTruncated>true</IsTruncated><NextKeyMarker>do/test/file</NextKeyMarker>"
+      "<NextUploadIdMarker>a/b+&amp;</NextUploadIdMarker></ListMultipartUploadsResult>"};
+  auto page = within(io, store.listMultipartPage(prefix));
+  KJ_REQUIRE(page.uploads.size() == 1 && page.uploads.front().key == name && page.uploads.front().uploadId == id);
+  KJ_REQUIRE(page.nextKey == name && page.nextUploadId == id);
+  // Finish the upload at the cursor between discovery requests.
+  fake.reply = {200, "<CompleteMultipartUploadResult><Key>do/test/file</Key>"
+      "<ETag>final</ETag></CompleteMultipartUploadResult>"};
+  within(io, store.completeMultipart(name, id, {tag, "\"second\""}));
+  KJ_REQUIRE(fake.seen.back().method == "POST" &&
+      fake.seen.back().target == "/coworkerd/do/test/file?uploadId=a%2Fb%2B%26");
+  KJ_REQUIRE(fake.seen.back().body == "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber>"
+      "<ETag>\"a&amp;b\"</ETag></Part><Part><PartNumber>2</PartNumber><ETag>\"second\"</ETag>"
+      "</Part></CompleteMultipartUpload>");
+  fake.reply = {200, "<ListMultipartUploadsResult><Upload><Key>do/test/next</Key>"
+      "<UploadId>late</UploadId><Initiated>2026-03-01T12:35:00Z</Initiated></Upload>"
+      "<IsTruncated>false</IsTruncated></ListMultipartUploadsResult>"};
+  auto last = within(io, store.listMultipartPage(prefix, page.nextKey, page.nextUploadId));
+  KJ_REQUIRE(last.nextKey.empty() && last.uploads.size() == 1 && last.uploads.front().key == "do/test/next");
+  const auto& query = fake.seen.back().target;
+  KJ_REQUIRE(query.contains("upload-id-marker=a%2Fb%2B%26") && query.contains("key-marker=do%2Ftest%2Ffile") &&
+      query.contains("prefix=do%2Ftest%2F"));
+  fake.reply = {200, "<ListMultipartUploadsResult><Upload><Key>do/test-other/next</Key>"
+      "<UploadId>late</UploadId><Initiated>2026-03-01T12:35:00Z</Initiated></Upload>"
+      "<IsTruncated>false</IsTruncated></ListMultipartUploadsResult>"};
+  KJ_REQUIRE(fails(io, store.listMultipartPage(prefix)));
+
+  fake.reply = {200, "  <Error><Code>InternalError</Code></Error>"};
+  unknown([&] { within(io, store.completeMultipart(name, id, {tag})); });
+  fake.reply = {404, "<Error><Code>NoSuchUpload</Code></Error>"};
+  KJ_REQUIRE(!within(io, store.abortMultipart(name, id)));
+  fake.reply = {404, "<Error><Code>NoSuchBucket</Code></Error>"};
+  KJ_REQUIRE(fails(io, store.abortMultipart(name, id)));
+  fake.reply = {204};
+  KJ_REQUIRE(within(io, store.abortMultipart(name, id)));
+  KJ_REQUIRE(fake.seen.back().method == "DELETE" &&
+      fake.seen.back().target == "/coworkerd/do/test/file?uploadId=a%2Fb%2B%26");
+
+  within(io, store.removeListed(prefix, prefix + "future/a+b c%2F"));
+  KJ_REQUIRE(fake.seen.back().method == "DELETE" && fake.seen.back().target == "/coworkerd/do/test/future/a%2Bb%20c%252F");
+  auto before = fake.seen.size();
+  for (auto bad : {"do/test/../other", "do/test/./other", "do/test/", "do/test/nested/../bad", "do/test2/file"}) {
+    KJ_REQUIRE(kj::runCatchingExceptions([&] { within(io, store.removeListed(prefix, bad)); }) != kj::none);
+  }
+  KJ_REQUIRE(fake.seen.size() == before);
+  fake.reply = {503, "<Error><Code>SlowDown</Code></Error>"};
+  KJ_REQUIRE(fails(io, store.removeListed(prefix, name)));
+  KJ_REQUIRE(fails(io, store.beginMultipart(name)));
+  KJ_REQUIRE(fails(io, store.uploadPart(name, id, 1, "data")));
+  KJ_REQUIRE(fails(io, store.completeMultipart(name, id, {tag})));
+  KJ_REQUIRE(fails(io, store.abortMultipart(name, id)));
+  KJ_REQUIRE(fake.seen.size() == before + 5);
+}
+
+void transferDouble() {
+  auto io = kj::setupAsyncIo();
+  auto& wait = io.waitScope;
+  test::TransferStore store;
+  const std::string key = "do/db/object", neighbor = "do/db2/object";
+  store.replace(key, "abcdef");
+  auto first = store.headObject(key).wait(wait);
+  KJ_REQUIRE(first.has_value() && first->size == 6);
+  KJ_REQUIRE(store.getRange(key, 0, 3, first->etag).wait(wait).bytes == "abc");
+  store.replace(key, "ABCDEF");
+  KJ_REQUIRE(fails(io, store.getRange(key, 3, 3, first->etag)));
+  auto current = store.headObject(key).wait(wait);
+  store.failNextPrecondition = true;
+  KJ_REQUIRE(fails(io, store.getRange(key, 3, 3, current->etag)));
+  KJ_REQUIRE(store.getRange(key, 3, 3, current->etag).wait(wait).bytes == "DEF");
+
+  auto a = store.beginMultipart(key).wait(wait);
+  auto b = store.beginMultipart(key).wait(wait);
+  store.beginMultipart(neighbor).wait(wait);
+  auto one = store.uploadPart(key, a, 1, "first").wait(wait);
+  auto two = store.uploadPart(key, a, 2, "second").wait(wait);
+  auto discarded = store.uploadPart(key, b, 1, "other").wait(wait);
+  auto gate = kj::newPromiseAndFulfiller<void>();
+  store.beforeComplete = [&](std::string, std::string id) -> kj::Promise<void> {
+    if (id == a) co_await kj::mv(gate.promise);
+  };
+  store.loseCompletionReply.insert(a);
+  auto pending = store.completeMultipart(key, a, {one, two}).eagerlyEvaluate(nullptr);
+  KJ_REQUIRE(!pending.poll(wait));
+  auto page = store.listMultipartPage("do/db/").wait(wait);
+  KJ_REQUIRE(page.uploads.size() == 1 && page.nextKey == key && page.nextUploadId == a);
+  auto last = store.listMultipartPage("do/db/", page.nextKey, page.nextUploadId).wait(wait);
+  KJ_REQUIRE(last.uploads.size() == 1 && last.uploads.front().uploadId == b && last.nextKey.empty());
+  KJ_REQUIRE(!store.abortMultipart(neighbor, b).wait(wait));
+  KJ_REQUIRE(store.abortMultipart(key, b).wait(wait));
+  KJ_REQUIRE(fails(io, store.completeMultipart(key, b, {discarded})));
+  auto remaining = store.listMultipartPage("do/db/").wait(wait);
+  KJ_REQUIRE(remaining.uploads.size() == 1 && remaining.uploads.front().uploadId == a);
+  gate.fulfiller->fulfill();
+  auto lost = kj::runCatchingExceptions([&] { pending.wait(wait); });
+  KJ_REQUIRE(isWriteOutcomeUnknown(KJ_REQUIRE_NONNULL(lost)));
+  auto done = store.headObject(key).wait(wait);
+  KJ_REQUIRE(done->size == 11 && store.getRange(key, 0, done->size, done->etag).wait(wait).bytes == "firstsecond");
+  KJ_REQUIRE(!store.abortMultipart(key, a).wait(wait));
+  auto c = store.beginMultipart(key).wait(wait);
+  store.loseAbortReply.insert(c);
+  auto lostAbort = kj::runCatchingExceptions([&] { store.abortMultipart(key, c).wait(wait); });
+  KJ_REQUIRE(isWriteOutcomeUnknown(KJ_REQUIRE_NONNULL(lostAbort)));
+  KJ_REQUIRE(!store.abortMultipart(key, c).wait(wait));
+  KJ_REQUIRE(store.listMultipartPage("do/db/").wait(wait).uploads.empty());
 }
 
 void createFailure() {
@@ -1870,7 +2061,11 @@ int main(int argc, char** argv) {
     else if (label == "legacy-budgets") legacyBudgets();
     else if (label == "delete-replacement") deleteReplacement();
     else if (label == "timeout") timeoutDiscard();
-    else if (label == "create-failure") createFailure();
+    else if (label == "create-failure") {
+      createFailure();
+      individualOperations();
+      transferDouble();
+    }
     else if (label == "limits") limits();
     else if (label == "heartbeat") heartbeat();
     else if (label == "extra-answer") extraAnswer();
