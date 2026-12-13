@@ -66,6 +66,13 @@ struct ManifestQuotas: TenantQuotas {
   bool operator==(const ManifestQuotas&) const = default;
 };
 using ComputationId = std::array<uint8_t, 16>;
+// Persist both fields in every revision (§6.2). The sequence identifies the
+// original claim slot after a restart. It never substitutes for the number.
+struct HostnamePair {
+  std::string number;
+  uint64_t sequence = 0;  // encoding requires a positive slot, even while pending
+  bool operator==(const HostnamePair&) const = default;
+};
 struct Manifest {
   std::string tenantId, status;
   std::optional<std::string> note;
@@ -77,7 +84,7 @@ struct Manifest {
   std::optional<TenantOutbound> outbound;
   bool privateNetwork;
   std::string deletion;
-  std::map<std::string, std::string> hostnames;  // hostname -> random claim number
+  std::map<std::string, HostnamePair> hostnames;
   std::map<std::string, Worker> workers;
   // A restoring entry reserves its registered random namespace before
   // the first copy. Nodes serve it only after a later revision activates it.
