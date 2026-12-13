@@ -182,6 +182,8 @@ std::string frame(uint32_t number, char value, uint32_t count = 0) {
   return result + std::string(pageSize, value);
 }
 
+constexpr uint64_t checksumFlag = uint64_t{1} << 63;
+
 uint64_t checksum(const Pages& pages) {
   uint64_t result = 0;
   for (auto& [number, bytes] : pages) {
@@ -189,7 +191,7 @@ uint64_t checksum(const Pages& pages) {
     for (unsigned char byte : bytes) sum = sum * 31 + byte;
     result ^= sum;
   }
-  return result;
+  return result | checksumFlag;
 }
 
 struct Image {
@@ -294,7 +296,7 @@ struct History {
     pages[page] = std::string(pageSize, value);
     pages.erase(pages.upper_bound(count), pages.end());
     auto position = states.size();
-    commits.push_back({db, 7, writer, position, checksum(states.back()), checksum(pages),
+    commits.push_back({db, 7, writer, position, position == 1 ? 0 : checksum(states.back()), checksum(pages),
         {1000 + static_cast<int64_t>(position), pageSize, frame(page, value, count)}});
     states.push_back(std::move(pages));
   }
@@ -305,7 +307,7 @@ struct History {
     auto apply = [&](const File& file) {
       const auto& input = image(file);
       KJ_REQUIRE(input.header.first == file.start && input.header.last == file.end);
-      if (file.start == through + 1) { KJ_REQUIRE(input.header.preChecksum == checksum(pages)); }
+      if (file.start == through + 1) { KJ_REQUIRE(input.header.preChecksum == (through ? checksum(pages) : 0)); }
       input.apply(pages);
       through = file.end;
       KJ_REQUIRE(pages == states.at(through));
@@ -322,6 +324,7 @@ struct Codec final: ltx::Codec {
   ltx::Trailer write(const ltx::Header& h, uint64_t post, const ltx::Pages& pages,
       const ltx::Chunk& chunk) const override {
     KJ_REQUIRE(h.version == 91 && h.flags == 17);
+    KJ_REQUIRE((post & checksumFlag) && (h.first == 1 || (h.preChecksum & checksumFlag)));
     if (h.pageSize == 65536) {
       unsigned count = 0;
       pages([&](uint32_t page, std::string_view) {
@@ -356,6 +359,7 @@ struct Source final: UploadSource {
   std::map<std::string, std::string> cache;
   std::vector<File> publishedFiles;
   unsigned snapshots = 0;
+  uint64_t snapshotPre = 0;
   std::function<void()> onSnapshot, afterCommits;
   bool corrupt = false, largeImage = false;
   bool cut = true, failHint = false;
@@ -395,7 +399,8 @@ struct Source final: UploadSource {
   void evictLog(const FileKey& file) override { cache.erase(key(file)); }
   uint64_t chainChecksum(const Database& database, uint64_t position) override {
     KJ_REQUIRE(database == assigned);
-    if (largeImage && position == 1) return 16384 ^ 16386;
+    if (position == 0) return 0;
+    if (largeImage && position == 1) return checksumFlag | (16384 ^ 16386);
     return checksum(history.states.at(position));
   }
   void snapshot(const Database& database,
@@ -412,7 +417,7 @@ struct Source final: UploadSource {
     const auto last = history.commits.back();
     auto pages = history.states.back();
     if (corrupt) pages.at(1)[0] ^= 1;
-    consume({0, 0, pageSize, uint32_t(pages.size()), 1, last.number, 0, last.payload.unixMs},
+    consume({0, 0, pageSize, uint32_t(pages.size()), 1, last.number, snapshotPre, last.payload.unixMs},
         [&](const ltx::Page& emit) {
       if (onSnapshot) onSnapshot();
       for (auto& [number, bytes] : pages) emit(number, bytes);
@@ -608,9 +613,9 @@ struct Sums final: ltx::Checksums {
   uint64_t databaseChecksum(uint32_t, std::span<const uint64_t> pages) const override {
     uint64_t result = 0;
     for (auto sum : pages) result ^= sum;
-    return result;
+    return result | checksumFlag;
   }
-  uint64_t replacePage(uint64_t db, uint64_t old, uint64_t next) const override { return db ^ old ^ next; }
+  uint64_t replacePage(uint64_t db, uint64_t old, uint64_t next) const override { return (db ^ old ^ next) | checksumFlag; }
 };
 
 struct Fixture {
@@ -1262,6 +1267,78 @@ void alarmHints(kj::WaitScope& wait) {
   KJ_REQUIRE(g.source.hints.empty() && !g.store.creates);
 }
 
+void snapshotBeforeFirstLog(kj::WaitScope& wait) {
+  for (bool expired : {false, true}) {
+    Fixture f;
+    auto& source = f.source;
+    auto& h = source.history;
+    h.add(term, 1, 'a', 1);
+    h.add(term, 2, 'b', 2);
+    h.commits.back().payload.alarmDueUnixMs = 456;
+    source.onSnapshot = [&] {
+      h.add(term, 1, 'c', 2);
+      h.commits.back().payload.alarmDueUnixMs = 789;
+    };
+    auto hint = kj::newPromiseAndFulfiller<void>();
+    auto reply = kj::newPromiseAndFulfiller<void>();
+    source.holdHint = &hint.promise;
+    f.store.holdReply = &reply.promise;
+    auto pending = f.uploader.upload({db, snapshot}, {}).eagerlyEvaluate(nullptr);
+    KJ_REQUIRE(!pending.poll(wait) && source.holdHint == nullptr && h.commits.size() == 3);
+    KJ_REQUIRE(!f.store.creates && !f.store.begins && f.store.objects.empty() && source.hints.empty());
+    KJ_REQUIRE(source.publishedFiles.empty() && source.uploadedThrough == 0);
+
+    hint.fulfiller->fulfill();
+    KJ_REQUIRE(!pending.poll(wait) && !f.store.holdReply && f.store.completes == 1);
+    const AlarmHint expected{{db.object.namespaceId, 7}, db.object.objectId, term, 2, 456};
+    KJ_REQUIRE(source.hints.size() == 1 && source.hints.front() == expected);
+    KJ_REQUIRE(!f.store.creates && f.store.objects.size() == 1 && f.store.objects.contains(name(snapshot)));
+    const auto& image = f.image(snapshot);
+    KJ_REQUIRE(image.header.first == 1 && image.header.last == 2 && image.header.timestampMs == 1002);
+    KJ_REQUIRE(!image.header.preChecksum && image.post == checksum(h.states[2]) && image.pages == h.states[2]);
+    KJ_REQUIRE(source.publishedFiles.empty() && source.uploadedThrough == 0 && !f.store.lists);
+
+    source.leased = !expired;
+    reply.fulfiller->fulfill();
+    if (expired) {
+      rejects([&] { pending.wait(wait); });
+      KJ_REQUIRE(source.publishedFiles.empty() && source.uploadedThrough == 0 && !f.store.lists);
+    } else {
+      pending.wait(wait);
+      KJ_REQUIRE(source.publishedFiles.size() == 1 && source.publishedFiles.front() == snapshot);
+      KJ_REQUIRE(source.uploadedThrough == 2 && f.read().through == 2);
+    }
+  }
+}
+
+void firstImage(kj::WaitScope& wait) {
+  Fixture f;
+  KJ_REQUIRE(f.source.chainChecksum(db, 0) == 0 && f.sums.databaseChecksum(pageSize, {}) == checksumFlag);
+  auto& h = f.source.history;
+  h.add(term, 1, 'a', 1);
+  auto& commit = h.commits.front();
+  commit.preChecksum = checksumFlag;
+  rejects([&] { f.uploader.upload({db, first}, {}).wait(wait); });
+  commit.preChecksum = 0;
+  commit.payload.frames = frame(2, 'a', 2);
+  rejects([&] { f.uploader.upload({db, first}, {}).wait(wait); });
+  f.source.snapshotPre = checksumFlag;
+  rejects([&] { f.uploader.upload({db, {File::SNAPSHOT, 1, 1, term}}, {}).wait(wait); });
+  KJ_REQUIRE(!f.store.creates && !f.store.begins && f.source.publishedFiles.empty());
+
+  Fixture g;
+  prepare(g, wait);
+  auto& images = g.codec.files.images;
+  // A defective input reader leaves page 1 out of the merged first image.
+  auto& pages = images.at(g.source.cache.at(name(first))).pages;
+  auto missing = pages.extract(1);
+  rejects([&] { g.uploader.upload({db, merged}, {first, second}).wait(wait); });
+  KJ_REQUIRE(!g.store.begins);
+  pages.insert(std::move(missing));
+  g.uploader.upload({db, merged}, {first, second}).wait(wait);
+  KJ_REQUIRE(!g.image(merged).header.preChecksum && g.image(merged).pages == g.source.history.states.at(2));
+}
+
 void snapshotAlarm(kj::WaitScope& wait) {
   // A snapshot can reach the size threshold while the timer for the
   // next small log is still running. It must not bypass the hint.
@@ -1463,7 +1540,7 @@ void histories(kj::WaitScope& wait) {
     auto put = [&](File file, Pages pages) {
       auto& codec = f.codec.files;
       auto header = ltx::Header{91, 17, pageSize, static_cast<uint32_t>(h.states.at(file.end).size()),
-          file.start, file.end, checksum(h.states.at(file.start - 1)), 1000 + static_cast<int64_t>(file.end)};
+          file.start, file.end, file.start == 1 ? 0 : checksum(h.states.at(file.start - 1)), 1000 + static_cast<int64_t>(file.end)};
       objects[name(file)] = codec.encode(header, checksum(h.states.at(file.end)), [&](const ltx::Page& emit) {
         for (auto& [n, bytes] : pages) emit(n, bytes);
       });
@@ -1561,6 +1638,8 @@ kj::Promise<void> removeFacet(PruningContext s) {
 int main() {
   thresholds();
   auto io = kj::setupAsyncIo();
+  snapshotBeforeFirstLog(io.waitScope);
+  firstImage(io.waitScope);
   transport(io);
   packing(io.waitScope);
   orderedCreates(io.waitScope);

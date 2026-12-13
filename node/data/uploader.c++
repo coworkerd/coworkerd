@@ -283,6 +283,15 @@ struct Uploader::State {
   }
 
   void encode(Log& log, const ltx::Chunk& chunk) const {
+    // A file starting at 1 is a full image even under a log name. The
+    // ordered map already drops truncated pages and coalesces rewrites.
+    if (log.header.first == 1) {
+      KJ_REQUIRE(log.header.preChecksum == 0 && log.header.pageSize, "invalid first log header");
+      const auto lock = 1 + 0x40000000u / log.header.pageSize;
+      const auto count = log.header.pageCount;
+      KJ_REQUIRE(!log.pages.contains(0) && !log.pages.contains(lock) &&
+          log.pages.size() == count - (count >= lock), "incomplete first log image");
+    }
     auto format = codec.outputFormat();
     log.header.version = format.version;
     log.header.flags = format.flags;
@@ -534,7 +543,7 @@ struct Uploader::State {
   void snapshot(File& target, Staged& output, SnapshotEnd mode) {
     bool read = false;
     source.snapshot(db, [&](ltx::Header h, const ltx::Pages& pages) {
-      KJ_REQUIRE(!read && h.first == 1 && h.last >= target.end &&
+      KJ_REQUIRE(!read && h.first == 1 && h.preChecksum == 0 && h.last >= target.end &&
           (mode == SnapshotEnd::AT_LEAST || h.last == target.end) && h.pageSize >= 512 &&
           h.pageSize <= 65536 && (h.pageSize & (h.pageSize - 1)) == 0, "wrong snapshot transaction");
       read = true;
