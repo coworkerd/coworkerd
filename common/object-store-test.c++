@@ -1195,6 +1195,18 @@ void listingAnswers() {
   KJ_REQUIRE(page.objects.size() == 1 && page.objects[0].key == name && page.objects[0].size == 5 &&
       page.objects[0].etag == "v" && page.objects[0].lastModifiedUnixMs % 1000 == 123);
   KJ_REQUIRE(within(io, store.hasAny(prefix)) && within(io, store.list(prefix)).objects.size() == 1);
+  // The store lists by key bytes. Insertion order can put a revision
+  // before the pointer that sorts ahead of it.
+  const std::string earlier = "<Contents><Key>do/test/current</Key>"
+      "<LastModified>2026-03-01T12:34:00.123Z</LastModified></Contents>";
+  fake.reply = {200, open + exact + earlier + close};
+  KJ_REQUIRE(fails(io, store.list(prefix)));
+  fake.reply = {200, open + exact + exact + close};
+  KJ_REQUIRE(fails(io, store.list(prefix)));
+  fake.reply = {200, open + earlier + exact + close};
+  auto ordered = within(io, store.list(prefix));
+  KJ_REQUIRE(ordered.objects.size() == 2 && ordered.objects.front().key == prefix + "current" &&
+      ordered.objects.back().key == name);
   for (auto body : {open, open + exact, open + "<KeyCount>1</KeyCount>" + close,
            open + "<Contents />" + close, open + "<Other>" + exact + "</Other>" + close,
            open + "<IsTruncated>true</IsTruncated>" + close,
