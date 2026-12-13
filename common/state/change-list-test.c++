@@ -1,0 +1,391 @@
+#include "change-list.h"
+
+#include <kj/debug.h>
+
+#include <algorithm>
+#include <iostream>
+#include <set>
+#include <stdexcept>
+#include <utility>
+
+namespace {
+using namespace coworkerd;
+using namespace coworkerd::state;
+
+const std::string a(16, 'a'), b(16, 'b'), ns(64, 'c');
+
+void check(bool ok, const char* what) {
+  if (!ok) throw std::runtime_error(what);
+}
+
+template <typename F>
+void rejects(F operation, const char* what) {
+  try {
+    operation();
+  } catch (const kj::Exception&) {
+    return;
+  } catch (const std::invalid_argument&) {
+    return;
+  }
+  throw std::runtime_error(what);
+}
+
+Change edit(uint64_t revision, std::string id = "hot") {
+  return {{{std::move(id), revision}}, {}, {}};
+}
+
+struct Bucket final: ChangeBucket {
+  struct Object {
+    std::string bytes;
+    uint64_t modified;
+  };
+  std::map<std::string, Object> objects;
+  std::vector<std::string> gets, removes;
+  std::vector<std::pair<std::string, std::string>> creates;
+  uint64_t now = 100;
+  unsigned pages = 0;
+  bool loseReply = false, delay = false, emptyFirst = false, unreadable = false;
+  std::function<void()> beforeRead;
+  std::function<void(unsigned)> onPage;
+
+  void put(ChangeKey at, Change change, uint64_t modified = 100) {
+    objects[key(at)] = {encodeChange(change), modified};
+  }
+
+  kj::Promise<bool> createOnce(std::string name, std::string bytes) override {
+    creates.emplace_back(name, bytes);
+    KJ_REQUIRE(!delay, "create still in flight");
+    bool created = objects.emplace(name, Object{bytes, now}).second;
+    KJ_REQUIRE(!loseReply, "create reply lost");
+    co_return created;
+  }
+  kj::Promise<std::optional<std::string>> read(std::string name) override {
+    gets.push_back(name);
+    if (beforeRead) std::exchange(beforeRead, {})();
+    KJ_REQUIRE(!unreadable, "read failed");
+    if (!objects.contains(name)) co_return std::nullopt;
+    co_return objects.at(name).bytes;
+  }
+  kj::Promise<ObjectListingPage> listPage(std::string prefix, uint32_t limit, std::string token) override {
+    check(prefix == changesPrefix() && limit, "wrong listing");
+    ++pages;
+    if (onPage) onPage(pages);
+    ObjectListingPage page;
+    page.dateUnixMs = now;
+    if (token.empty() && emptyFirst) {
+      page.nextToken = "empty";
+      co_return page;
+    }
+    auto it = objects.upper_bound(token == "empty" ? "" : token);
+    while (it != objects.end() && page.objects.size() < limit) {
+      page.objects.push_back({it->first, it->second.modified, {}, 0, now});
+      ++it;
+    }
+    if (it != objects.end()) page.nextToken = page.objects.back().key;
+    co_return page;
+  }
+  kj::Promise<void> remove(std::string name) override {
+    removes.push_back(name);
+    objects.erase(name);
+    return kj::READY_NOW;
+  }
+};
+
+// Neighboring catalog. Facts are independent of the change list, and
+// the same reader is used for a direct fetch and a requested refresh.
+struct Catalog {
+  Cursor facts, loaded;
+  std::map<std::string, bool> hosts;
+  std::set<std::string> stopped;
+  std::vector<std::string> reads;
+  unsigned rechecks = 0;
+  bool fail = false;
+  std::function<void()> duringRecheck;
+
+  uint64_t direct(const std::string& id) {
+    reads.push_back(id);
+    return facts.at(id);
+  }
+  kj::Promise<void> operator()(Changes changes) {
+    KJ_REQUIRE(!fail, "refresh failed");
+    if (changes.recheckLoaded) {
+      ++rechecks;
+      hosts.clear();
+      for (auto& [id, revision] : loaded) revision = direct(id);
+      if (duringRecheck) std::exchange(duringRecheck, {})();
+    }
+    for (auto& change : changes.entries) {
+      for (auto& id : change.deletedNamespaces) stopped.insert(id);
+      for (auto& host : change.claimedHostnames) hosts.erase(host);
+      for (auto& [id, revision] : change.revisions) {
+        if (loaded.contains(id) && revision > loaded.at(id)) loaded[id] = direct(id);
+      }
+    }
+    co_return;
+  }
+};
+
+void codec() {
+  Change original{{{"z", 1}, {"a", UINT64_MAX}}, {ns}, {"a.example", "b.example"}};
+  auto bytes = encodeChange(original);
+  check(decodeChange(bytes) == original, "change codec lost data");
+  check(bytes.starts_with(R"({"format":1,"revisions":{"a":"18446744073709551615","z":"1"})"),
+      "noncanonical change");
+  check(decodeChange(bytes.substr(0, bytes.size() - 1) + R"(,"future":false})") == original,
+      "unknown field rejected");
+  for (auto bad : {"", "{}", "[]", "null", "{\"format\":1}", "{\"format\":1}\0"})
+    check(!decodeChange(bad), "accepted incomplete change");
+  auto replace = [&](std::string from, std::string to) {
+    auto invalid = bytes;
+    invalid.replace(invalid.find(from), from.size(), to);
+    check(!decodeChange(invalid), "accepted invalid change field");
+  };
+  replace("\"format\":1", "\"format\":2");
+  replace("\"format\":1", "\"format\":1,\"format\":1");
+  replace("\"z\"", "\"a\"");
+  replace("\"z\"", "\"A\"");
+  replace("\"z\"", "\"z\\u0000bad\"");
+  for (auto invalid : {"1", "\"0\"", "\"01\"", "\"1a\"", "\"\"", "\"18446744073709551616\""})
+    replace("\"1\"", invalid);
+  replace(ns, "unknown");
+  replace("a.example", "A.example");
+  replace("\"a.example\"", "false");
+  replace("claimedHostnames", "omitted");
+  rejects([] { encodeChange(edit(0)); }, "wrote revision zero");
+  rejects([] { encodeChange(edit(1, "a/b")); }, "wrote invalid tenant");
+  rejects([] { encodeChange({{}, {"bad"}, {}}); }, "wrote invalid namespace");
+  rejects([] { encodeChange({{}, {}, {"bad"}}); }, "wrote invalid hostname");
+}
+
+void append(kj::WaitScope& wait) {
+  Bucket bucket;
+  PagedChangeStore store(bucket, 1);
+  ChangeWriter writer(store);
+  Change one{{{"hot", 1}}, {ns}, {"a.example"}};
+  bucket.delay = true;
+  rejects([&] { writer.append(one).wait(wait); }, "acknowledged an absent create");
+  auto sent = bucket.creates.front();
+  bucket.delay = false;
+  rejects([&] { writer.append(edit(2)).wait(wait); }, "reassigned uncertain position");
+  check(bucket.creates.size() == 1, "sent another body before resolution");
+  bucket.objects.emplace(sent.first, Bucket::Object{sent.second, 100});
+  auto first = writer.append(one).wait(wait);
+  check(bucket.creates.back() == sent && first.sequence == 1 && key(first) == sent.first,
+      "retry changed bytes or position");
+  check(sent.first == writerPrefix(first.writer) + "00000000000000000001", "wrong sequence width");
+  bucket.loseReply = true;
+  auto second = writer.append(edit(2)).wait(wait);
+  check(second.writer == first.writer && second.sequence == 2, "lost reply advanced incorrectly");
+  bucket.loseReply = false;
+  for (auto different : {edit(1), Change{one.revisions, {}, one.claimedHostnames},
+           Change{one.revisions, one.deletedNamespaces, {}}, Change{{{"hot", 2}}, {ns}, {"a.example"}}})
+    rejects([&] { appendChange(store, first, different).wait(wait); }, "accepted different content");
+  ChangeWriter restarted(store);
+  auto fresh = restarted.append(edit(3)).wait(wait);
+  check(fresh.writer != first.writer && fresh.sequence == 1, "writer identity reused after restart");
+
+  auto count = bucket.creates.size();
+  rejects([&] { writer.announceClaim("a.example", false).wait(wait); }, "announced losing claim");
+  auto claim = kj::newPromiseAndFulfiller<bool>();
+  auto held = writer.announceClaim("a.example", kj::mv(claim.promise));
+  check(!held.poll(wait) && bucket.creates.size() == count, "announced before conditional create");
+  claim.fulfiller->fulfill(true);
+  auto claimed = held.wait(wait);
+  check(claimed.sequence == 3 && store.read(claimed).wait(wait) == Change{{}, {}, {"a.example"}},
+      "confirmed claim did not produce its own entry");
+}
+
+void pages(kj::WaitScope& wait) {
+  Bucket bucket;
+  bucket.emptyFirst = true;
+  PagedChangeStore store(bucket, 1);
+  bucket.put({a, 1}, edit(1), 90);
+  bucket.put({a, 2}, edit(2), 91);
+  bucket.put({a, 3}, edit(3), 1);
+  bucket.put({b, 1}, edit(4), 92);
+  bucket.put({b, 2}, edit(5), 0);
+  bucket.put({b, 3}, edit(6), 1);
+  auto foreign = writerPrefix(a) + "unknown";
+  bucket.objects[foreign] = {"", 1};
+  auto start = startAtHeads(store).wait(wait);
+  check(start == Cursor{{a, 3}, {b, 3}} && bucket.gets.empty() && bucket.pages == 8,
+      "startup replayed history or missed a page");
+  bucket.pages = 0;
+  bucket.onPage = [&](unsigned page) { bucket.now = page >= 6 ? 102 : 100; };
+  store.prune(10).wait(wait);
+  check(bucket.removes == std::vector{key(ChangeKey{a, 1}), key(ChangeKey{b, 1})},
+      "pruning crossed a retained entry or used the wrong page clock");
+  check(store.firstKept().wait(wait) == Cursor{{a, 2}, {b, 2}} && bucket.objects.contains(foreign),
+      "pruned a name outside the expired prefixes");
+  bucket.put({a, 4}, edit(7), 1);
+  auto next = advance(store, start, 1).wait(wait);
+  check(next.entries == std::vector{edit(7)} && !next.recheckLoaded && next.through.at(a) == 4,
+      "restart did not follow by name");
+  bucket.objects.clear();
+  bucket.put({b, 7}, edit(8));
+  bucket.put({b, 8}, edit(9));
+  auto late = advance(store, {}, 1).wait(wait);
+  check(late.entries == std::vector{edit(8)} && late.through.at(b) == 7 && late.recheckLoaded,
+      "late writer skipped first kept entry");
+  bucket.objects.clear();
+  bucket.put({a, UINT64_MAX}, edit(10));
+  check(advance(store, {{a, UINT64_MAX}}, 1).wait(wait).entries.empty(), "cursor wrapped");
+}
+
+void orders(kj::WaitScope& wait) {
+  // A and B each reserve two positions. Their conditional creates may
+  // arrive in either order. Interleave two single-entry reader ticks.
+  std::string order = "1234rr";
+  unsigned count = 0;
+  do {
+    Bucket bucket;
+    PagedChangeStore store(bucket, 1);
+    Catalog catalog;
+    catalog.facts = catalog.loaded = {{"hot", 1}};
+    ChangeReader reader(store, startAtHeads(store).wait(wait), std::ref(catalog));
+    auto poll = [&] {
+      auto previous = reader.applied();
+      auto old = catalog.loaded;
+      reader.poll(1, true, false).wait(wait);
+      for (auto& [writer, through] : reader.applied()) {
+        check(through >= previous[writer] && through <= 2, "cursor moved backwards or past head");
+        if (through) {
+          check(bucket.objects.contains(key(ChangeKey{writer, through})), "acknowledged another writer");
+          auto expected = (writer == a ? 1 : 3) + through;
+          check(catalog.loaded.at("hot") >= expected, "reported before refresh");
+        }
+      }
+      check(catalog.loaded.at("hot") >= old.at("hot"), "older read replaced a newer manifest");
+    };
+    for (auto event : order) {
+      if (event == 'r') {
+        poll();
+      } else {
+        auto index = static_cast<uint64_t>(event - '1');
+        auto revision = index + 2;
+        catalog.facts["hot"] = std::max(catalog.facts.at("hot"), revision);
+        appendChange(store, {index < 2 ? a : b, index % 2 + 1}, edit(revision)).wait(wait);
+      }
+    }
+    for (int i = 0; i < 4; ++i) poll();
+    check(reader.applied() == Cursor{{a, 2}, {b, 2}} && catalog.loaded == catalog.facts,
+        "two-writer history diverged from direct reads");
+    ++count;
+  } while (std::next_permutation(order.begin(), order.end()));
+  check(count == 360, "missing delivery orders");
+}
+
+void loadRace(kj::WaitScope& wait) {
+  Bucket bucket;
+  PagedChangeStore store(bucket, 1);
+  bucket.put({a, 1}, edit(1));
+  Catalog catalog;
+  catalog.facts = {{"hot", 1}};
+  catalog.hosts = {{"miss.example", false}, {"hit.example", true}, {"untouched.example", false}};
+  ChangeReader reader(store, startAtHeads(store).wait(wait), std::ref(catalog));
+  auto gate = kj::newPromiseAndFulfiller<void>();
+  std::vector<Cursor> captures;
+  uint64_t staged = 0;
+  auto load = reader.load("hot", [&](Cursor before) -> kj::Promise<void> {
+    captures.push_back(before);
+    auto captured = catalog.direct("hot");
+    if (captures.size() == 1) co_await gate.promise;
+    staged = captured;
+  });
+  check(!load.poll(wait) && captures == std::vector{Cursor{{a, 1}}}, "positions captured after first read");
+  catalog.facts["hot"] = 2;
+  bucket.put({b, 1}, {{{"hot", 2}, {"cold", 7}}, {ns}, {"miss.example", "hit.example"}});
+  auto poll = reader.poll(2, true, false);
+  check(!poll.poll(wait) && reader.pending() && reader.pending()->through.at(b) == 1 &&
+      reader.applied() == Cursor{{a, 1}}, "loading tenant counted as applied");
+  check(catalog.stopped.contains(ns) && !catalog.hosts.contains("hit.example") &&
+      !catalog.hosts.contains("miss.example") && catalog.hosts.contains("untouched.example"),
+      "did not act on deletion or invalidate cached hit and miss");
+  rejects([&] { reader.poll(2, true, false).wait(wait); }, "overlapping poll admitted");
+  gate.fulfiller->fulfill();
+  load.wait(wait);
+  poll.wait(wait);
+  check(staged == 2 && captures.size() == 2 && catalog.reads == std::vector<std::string>{"hot", "hot"},
+      "late first read escaped or cold tenant fetched");
+  catalog.loaded["hot"] = staged;
+  check(reader.applied() == Cursor{{a, 1}, {b, 1}} && !reader.pending(), "load progress not released");
+
+  bucket.put({a, 2}, edit(1));
+  bucket.put({a, 3}, edit(2, "cold"));
+  bucket.put({b, 2}, edit(7, "cold"));
+  auto pages = bucket.pages;
+  reader.poll(1, false, false).wait(wait);
+  reader.poll(1, false, false).wait(wait);
+  check(reader.applied() == Cursor{{a, 2}, {b, 2}} && bucket.pages == pages &&
+      catalog.loaded.at("hot") == 2 && catalog.reads.size() == 2, "unfair named reads or stale publication");
+}
+
+void recover(kj::WaitScope& wait) {
+  Bucket bucket;
+  PagedChangeStore store(bucket, 1);
+  Catalog catalog;
+  catalog.facts = catalog.loaded = {{"hot", 1}, {"other", 1}};
+  ChangeReader reader(store, {{a, 1}}, std::ref(catalog));
+  bucket.put({a, 2}, edit(2), 1);
+  bucket.put({a, 3}, edit(3), 2);
+  bucket.put({a, 4}, edit(2, "other"));
+  bucket.put({a, 5}, edit(5, "cold"));
+  store.prune(10).wait(wait);
+  catalog.facts = {{"hot", 3}, {"other", 2}};
+  catalog.duringRecheck = [&] {
+    catalog.facts["hot"] = 4;
+    bucket.put({a, 6}, edit(4));
+  };
+  reader.poll(1, true, false).wait(wait);
+  check(catalog.rechecks == 1 && catalog.loaded == Cursor{{"hot", 3}, {"other", 2}} &&
+      reader.applied() == Cursor{{a, 5}}, "pruned gap skipped recheck or wrong recovery boundary");
+  reader.poll(1, false, false).wait(wait);
+  check(catalog.loaded == catalog.facts && reader.applied().at(a) == 6, "lost concurrent change");
+
+  bucket.put({a, 7}, edit(5));
+  catalog.facts["hot"] = 5;
+  bucket.beforeRead = [&] { bucket.objects.clear(); };
+  reader.poll(1, true, false).wait(wait);
+  check(catalog.rechecks == 2 && catalog.loaded == catalog.facts && reader.applied().at(a) == 7,
+      "prune between listing and named read hid the gap");
+  catalog.facts["other"] = 4;
+  reader.poll(1, true, true).wait(wait);
+  check(catalog.rechecks == 3 && catalog.loaded == catalog.facts && reader.applied().at(a) == 7,
+      "loss of every hint bypassed periodic recheck or regressed progress");
+
+  bucket.put({a, 8}, edit(6));
+  catalog.facts["hot"] = 6;
+  catalog.fail = true;
+  rejects([&] { reader.poll(1, true, false).wait(wait); }, "ignored failed refresh");
+  check(reader.pending() && reader.pending()->through.at(a) == 8 && reader.applied().at(a) == 7,
+      "failed refresh reported as applied");
+  bucket.objects.clear();
+  catalog.fail = false;
+  reader.poll(1, false, false).wait(wait);
+  check(catalog.loaded == catalog.facts && reader.applied().at(a) == 8 && !reader.pending(),
+      "did not retry pending work after loss");
+  bucket.unreadable = true;
+  rejects([&] { reader.poll(1, true, false).wait(wait); }, "read error became absence");
+  bucket.unreadable = false;
+  bucket.objects[key(ChangeKey{a, 9})] = {"{}", 1};
+  rejects([&] { reader.poll(1, true, false).wait(wait); }, "invalid entry became absence");
+  check(reader.applied().at(a) == 8, "failed read advanced cursor");
+}
+}  // namespace
+
+int main() {
+  try {
+    kj::EventLoop loop;
+    kj::WaitScope wait(loop);
+    codec();
+    append(wait);
+    pages(wait);
+    orders(wait);
+    loadRace(wait);
+    recover(wait);
+    std::cout << "change list passed, including 360 delivery orders\n";
+  } catch (const std::exception& e) {
+    std::cerr << e.what() << '\n';
+    return 1;
+  }
+}

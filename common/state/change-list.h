@@ -1,14 +1,17 @@
 #pragma once
 
 #include "keys.h"
+#include "object-store.h"
 
 #include <kj/async.h>
 
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 // docs/bucket-format.md §§4, 6.1, 7.1. Each new writer instance starts
@@ -19,6 +22,7 @@ using Cursor = std::map<std::string, uint64_t>;  // writer -> last consumed
 struct Change {
   std::map<std::string, uint64_t> revisions;
   std::vector<std::string> deletedNamespaces, claimedHostnames;
+  bool operator==(const Change&) const = default;
 };
 std::string encodeChange(const Change&);
 std::optional<Change> decodeChange(std::string_view);
@@ -26,6 +30,10 @@ struct Changes {
   Cursor through;
   std::vector<Change> entries;
   bool recheckLoaded;
+};
+
+struct ChangeWindow {
+  Cursor first, heads;  // inclusive, from the same paged walk when available
 };
 
 // A fake loses entries, adds writers while a load is pending and expires
@@ -40,14 +48,101 @@ public:
   // Discover new writers and expired prefixes in the background. Read a
   // newly discovered writer from its first retained entry, inclusively.
   virtual kj::Promise<Cursor> firstKept() = 0;
+  virtual kj::Promise<ChangeWindow> discover() {
+    auto first = co_await firstKept();
+    co_return ChangeWindow{std::move(first), co_await heads()};
+  }
 };
 
+// Flat pages in key order. A failed GET must reject, only absence gives
+// nullopt. Each create is conditional and each remove is sent once.
+class ChangeBucket {
+public:
+  virtual ~ChangeBucket() = default;
+  virtual kj::Promise<bool> createOnce(std::string name, std::string bytes) = 0;
+  virtual kj::Promise<std::optional<std::string>> read(std::string name) = 0;
+  virtual kj::Promise<ObjectListingPage> listPage(std::string prefix, uint32_t limit, std::string token) = 0;
+  virtual kj::Promise<void> remove(std::string name) = 0;
+};
+
+class PagedChangeStore final: public ChangeStore {
+public:
+  PagedChangeStore(ChangeBucket&, uint32_t pageSize);
+  kj::Promise<bool> createOnce(ChangeKey, Change) override;
+  kj::Promise<std::optional<Change>> read(ChangeKey) override;
+  kj::Promise<Cursor> heads() override;
+  kj::Promise<Cursor> firstKept() override;
+  kj::Promise<ChangeWindow> discover() override;
+  // Across all pages, stop each writer's prefix on the first unexpired
+  // entry or missing clock. Other writers still have their own prefixes.
+  kj::Promise<void> prune(uint64_t keepMs);
+
+private:
+  ChangeBucket& bucket;
+  uint32_t pageSize;
+};
+
+// Pass the first key to the tenant store. Reserve each subsequent key
+// once, together with its immutable body, before dispatch. A retry keeps
+// both. Only include hostnames whose conditional claim was confirmed.
+ChangeKey newChangeWriter();
 kj::Promise<void> appendChange(ChangeStore&, ChangeKey, Change);
+
+// A serial publisher for callers without their own publication record.
+// After uncertainty or cancellation only the original change can proceed.
+class ChangeWriter {
+public:
+  explicit ChangeWriter(ChangeStore&);
+  KJ_DISALLOW_COPY_AND_MOVE(ChangeWriter);
+  kj::Promise<ChangeKey> append(Change);
+  kj::Promise<ChangeKey> announceClaim(std::string hostname, kj::Promise<bool> confirmed);
+
+private:
+  ChangeStore& store;
+  ChangeKey next;
+  std::optional<Change> pending;
+  bool busy = false;
+};
+
 // Start at the heads without replay. Capture the cursor before the first
 // read of a tenant. Count in-flight loads as loaded. On a gap, recheck
 // all loaded tenants and resume at the new heads. A periodic recheck also
 // covers a missing last entry. Invalidate both hostname hits and misses.
 kj::Promise<Cursor> startAtHeads(ChangeStore&);
 kj::Promise<Changes> advance(ChangeStore&, Cursor, uint32_t maxEntries);
+
+// Drive one background poll at a time on the catalog's event loop.
+// Refresh has the TenantCatalog::refresh contract. It acts on namespace
+// deletions and both kinds of hostname result, reloads only resident or
+// loading tenants and rejects on incomplete application. No request lists
+// writers. The caller chooses the discovery and full recheck ticks.
+class ChangeReader {
+public:
+  using Refresh = std::function<kj::Promise<void>(Changes)>;
+  ChangeReader(ChangeStore&, Cursor start, Refresh);
+  KJ_DISALLOW_COPY_AND_MOVE(ChangeReader);
+  kj::Promise<void> poll(uint32_t maxEntries, bool discover, bool recheck);
+  const Cursor& applied() const { return cursor; }
+  const std::optional<Changes>& pending() const { return batch; }
+
+  // For a first load outside the catalog's own load fence. Stage from a
+  // captured cursor, discarding the result if a refresh raced this read.
+  // The caller publishes only the final staged result. Share one load per id.
+  using Stage = std::function<kj::Promise<void>(Cursor)>;
+  kj::Promise<void> load(std::string tenantId, Stage);
+
+private:
+  struct Loading {
+    bool dirty = false;
+    kj::Own<kj::PromiseFulfiller<void>> done;
+  };
+  ChangeStore& store;
+  Cursor cursor;
+  Refresh refresh;
+  std::optional<Changes> batch;
+  std::map<std::string, Loading> loading;
+  std::string lastWriter;
+  bool polling = false;
+};
 
 }  // namespace coworkerd::state

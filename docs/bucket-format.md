@@ -262,6 +262,16 @@ that starts takes a new `<writer>` value.
 Removing the whole change list leaves the cluster correct and only slower to notice changes, so its form is not
 part of the fixed format.
 
+The current JSON hint uses the following fields. Its version is local to the hint. The writer and sequence
+come from the key. Empty maps and arrays are present.
+
+| Field | Content |
+| --- | --- |
+| `format` | Number `1` |
+| `revisions` | Object mapping tenant ids to positive revision numbers as unpadded decimal strings below 2^64 |
+| `deletedNamespaces` | Array of namespace ids whose deleted marks were created |
+| `claimedHostnames` | Array of hostnames whose conditional claim creates were confirmed |
+
 ### 7.2 Loading on demand
 
 A node holds the tenants it serves, not all tenants.
