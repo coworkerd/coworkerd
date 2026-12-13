@@ -1,0 +1,539 @@
+#include "tenant-store.h"
+
+#include <kj/debug.h>
+
+#include <algorithm>
+#include <chrono>
+#include <map>
+#include <set>
+#include <utility>
+
+namespace coworkerd::control {
+namespace {
+using namespace state;
+
+kj::Promise<std::optional<StoredManifest>> fact(TenantStorage& storage, const std::string& id, uint64_t revision) {
+  ManifestKey key{id, revision};
+  auto value = co_await storage.read(key);
+  if (value) {
+    KJ_REQUIRE(value->manifest.tenantId == id && value->manifest.revision == revision, "manifest identity mismatch");
+  }
+  co_return value;
+}
+
+// A request lists only this sequence. Continue through empty pages and
+// ignore current and names that do not belong to this manifest directory.
+template <typename Visit>
+kj::Promise<void> revisions(TenantStorage& storage, const std::string& id, uint64_t after, Visit visit) {
+  std::string cursor;
+  do {
+    auto page = co_await storage.listRevisions(id, after, cursor);
+    for (auto& object: page.objects) {
+      auto parsed = parseKey(object.key);
+      if (!parsed) continue;
+      auto key = std::get_if<ManifestKey>(&*parsed);
+      if (key && key->tenantId == id && key->revision && *key->revision > after &&
+          !visit(*key->revision)) co_return;
+    }
+    KJ_REQUIRE(page.nextToken.empty() || page.nextToken != cursor, "manifest listing did not advance");
+    cursor = std::move(page.nextToken);
+  } while (!cursor.empty());
+}
+
+kj::Promise<std::optional<StoredManifest>> latest(TenantStorage& storage, const std::string& id) {
+  auto hint = co_await storage.current(id);
+  std::optional<StoredManifest> head;
+  if (hint && *hint) head = co_await fact(storage, id, *hint);
+  for (;;) {
+    // A listed position could be pruned and reused before the GET. Only
+    // a listing after reading the bytes establishes they were current.
+    uint64_t after = head ? head->manifest.revision : 0;
+    uint64_t largest = after;
+    co_await revisions(storage, id, after, [&](uint64_t n) {
+      largest = std::max(largest, n);
+      return true;
+    });
+    if (largest == after) co_return head;
+    head = co_await fact(storage, id, largest);
+    if (!head) {
+      if (co_await storage.deleted(id)) co_return std::nullopt;
+      KJ_FAIL_REQUIRE("listed manifest disappeared");
+    }
+  }
+}
+
+kj::Promise<bool> confirm(TenantStorage& storage, const Publication& attempt) {
+  const auto& m = attempt.revision.manifest;
+  // Both newest positions are retained. A second distinct successor
+  // makes a late create indistinguishable from a real but older commit.
+  uint64_t first = 0;
+  bool confirmed = true;
+  co_await revisions(storage, m.tenantId, m.revision, [&](uint64_t n) {
+    if (!first) first = n;
+    confirmed = n == first;
+    return confirmed;
+  });
+  // Deletion may have emptied the directory before a delayed create.
+  // No successor then exists, but the permanent mark still wins.
+  KJ_REQUIRE(!(co_await storage.deleted(m.tenantId)), "tenant deleted during confirmation");
+  co_return confirmed;
+}
+
+// A definite loss on the first PUT is a conflict. After an uncertain
+// answer, compare all bytes and rule out reuse of the original position.
+kj::Promise<std::optional<bool>> create(TenantStorage& storage, const ManifestKey& key,
+    const Publication& attempt, bool retry) {
+  std::optional<kj::Exception> lost;
+  try {
+    auto result = co_await storage.createRevision(key, attempt.bytes);
+    if (result.created || !retry) co_return result.created;
+  } catch (const kj::Exception& error) {
+    lost.emplace(error.clone());
+  }
+  auto winner = co_await fact(storage, key.tenantId, *key.revision);
+  if (!winner && lost) kj::throwFatalException(kj::mv(*lost));
+  KJ_REQUIRE(winner.has_value(), "cannot resolve manifest create");
+  if (winner->bytes == attempt.bytes) co_return true;
+  if (!(co_await confirm(storage, attempt))) co_return std::nullopt;
+  co_return false;
+}
+
+using Registration = NamespaceRegistration;
+using Namespaces = std::map<std::string, std::pair<Registration::Kind, uint32_t>>;
+
+Namespaces namespacesOf(const Manifest& manifest) {
+  Namespaces result;
+  auto add = [&](const auto& entries, Registration::Kind kind) {
+    for (auto& [name, ns]: entries) {
+      KJ_REQUIRE(result.try_emplace(ns.id, kind, ns.shards).second, "duplicate namespace");
+    }
+  };
+  add(manifest.databases, Registration::DATABASE);
+  for (auto& [name, worker]: manifest.workers) add(worker.namespaces, Registration::CLASS);
+  return result;
+}
+
+uint64_t nowUnixMs() {
+  using namespace std::chrono;
+  return duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
+}
+
+void replaceNamespace(Manifest& manifest, const std::string& oldId, const std::string& replacement) {
+  for (auto& [name, db]: manifest.databases) {
+    if (db.id == oldId) db.id = replacement;
+  }
+  for (auto& [workerName, worker]: manifest.workers) {
+    for (auto& [name, ns]: worker.namespaces) {
+      if (ns.id == oldId) ns.id = replacement;
+    }
+  }
+}
+
+bool matches(const Registration& a, const Registration& b) {
+  return a.namespaceId == b.namespaceId && a.tenantId == b.tenantId && a.kind == b.kind &&
+      a.shards == b.shards && a.createdUnixMs == b.createdUnixMs;
+}
+
+kj::Promise<void> replaceRegistration(NamespaceStore& store, Manifest& manifest, Registration& entry) {
+  Registration fresh{store.randomId(), entry.tenantId, entry.kind, entry.shards, nowUnixMs()};
+  KJ_REQUIRE(fresh.namespaceId != entry.namespaceId && (co_await store.registerOnce(fresh)),
+      "replacement namespace id already in use");
+  replaceNamespace(manifest, entry.namespaceId, fresh.namespaceId);
+  entry = std::move(fresh);
+}
+
+enum class Preparation { FIRST, RECOMPUTED, RECHECK, RETRY };
+
+kj::Promise<void> registerNew(TenantStorage& storage, NamespaceStore& store, const Manifest& base,
+    Revision& edit, Preparation mode) {
+  auto existing = namespacesOf(base);
+  auto wanted = namespacesOf(edit.manifest);
+  for (auto& [id, spec]: existing) {
+    if (auto it = wanted.find(id); it != wanted.end()) {
+      KJ_REQUIRE(it->second == spec, "cannot change namespace kind or shard count");
+      auto found = co_await store.registration(id);
+      KJ_REQUIRE(found.has_value() && found->tenantId == base.tenantId && found->namespaceId == id &&
+          found->kind == spec.first && found->shards == spec.second, "invalid existing namespace registration");
+      wanted.erase(it);
+    }
+  }
+  for (auto& [name, db]: edit.manifest.databases) {
+    if (!db.restore) continue;
+    const auto& source = db.restore->sourceNamespaceId;
+    auto found = co_await store.registration(source);
+    KJ_REQUIRE(found.has_value() && found->namespaceId == source && found->tenantId == base.tenantId &&
+        found->kind == Registration::DATABASE && source != db.id, "invalid restore source");
+  }
+  for (auto& entry: edit.registrations) {
+    auto it = wanted.find(entry.namespaceId);
+    KJ_REQUIRE(entry.tenantId == base.tenantId && it != wanted.end() &&
+        it->second.first == entry.kind && it->second.second == entry.shards, "unexpected registration");
+    wanted.erase(it);
+  }
+  KJ_REQUIRE(wanted.empty(), "missing namespace registration");
+  for (auto& entry: edit.registrations) {
+    if (mode == Preparation::RECOMPUTED) {
+      // A sweep may already have settled the slot this id was drawn
+      // for. A new base needs a distinct introduction even if Edit
+      // returns the same registration and the old one is still young.
+      co_await replaceRegistration(store, edit.manifest, entry);
+    } else if (mode == Preparation::FIRST) {
+      KJ_REQUIRE(co_await store.registerOnce(entry), "namespace id already in use");
+    } else {
+      auto found = co_await store.registration(entry.namespaceId);
+      KJ_REQUIRE(found.has_value() && matches(*found, entry), "invalid pending registration");
+    }
+    for (;;) {
+      auto age = co_await storage.ageMs(NamespaceKey{entry.namespaceId, false});
+      KJ_REQUIRE(age.has_value(), "new registration missing");
+      if (*age <= storage.sweepAgeMs() / 2) break;
+      // An earlier PUT might still publish this exact id. It is neither
+      // safe to replace it nor to treat a missing revision as a loss.
+      KJ_REQUIRE(mode != Preparation::RETRY, "uncertain create with an expired registration");
+      co_await replaceRegistration(store, edit.manifest, entry);
+    }
+    KJ_REQUIRE(!(co_await store.deleted(entry.namespaceId)), "namespace is deleted");
+  }
+}
+
+// Only the base of this computation protects content against a sweep.
+// A different retained version can also reach a shared module or asset.
+kj::Promise<std::set<std::string>> baseReferences(TenantStorage& storage, const ContentGraph& graph,
+    const Manifest& base) {
+  std::set<std::string> names;
+  auto pending = graph.references(base);
+  while (!pending.empty()) {
+    auto ref = std::move(pending.back());
+    pending.pop_back();
+    KJ_REQUIRE(ref.tenantId == base.tenantId, "foreign base reference");
+    if (!names.insert(key(ref)).second || ref.kind == CodeKey::MODULE) continue;
+    auto object = co_await storage.fetch(ref);
+    // A new deployment can replace a version whose bytes were lost.
+    if (!object) continue;
+    KJ_REQUIRE(object->content.key == ref && verifyContent(object->content), "corrupt base reference");
+    for (auto& child: graph.references(object->content)) pending.push_back(std::move(child));
+  }
+  co_return names;
+}
+
+kj::Promise<std::vector<CodeObject>> stage(TenantStorage& storage, const ContentGraph& graph,
+    const Manifest& base, const Revision& edit) {
+  const auto& id = edit.manifest.tenantId;
+  for (auto& object: edit.content) {
+    KJ_REQUIRE(object.key.tenantId == id && verifyContent(object), "invalid tenant upload");
+    key(object.key);
+  }
+  for (auto& object: edit.content) co_await storage.upload(object);
+
+  // Start from the actual manifest, including inherited versions. An
+  // upload list alone cannot establish reachability or tenant locality.
+  auto prior = co_await baseReferences(storage, graph, base);
+  std::vector<CodeObject> introduced;
+  auto pending = graph.references(edit.manifest);
+  std::set<std::string> checked;
+  while (!pending.empty()) {
+    auto ref = std::move(pending.back());
+    pending.pop_back();
+    KJ_REQUIRE(ref.tenantId == id, "foreign content reference");
+    if (!checked.insert(key(ref)).second) continue;
+    auto object = co_await storage.fetch(ref);
+    KJ_REQUIRE(object.has_value() && object->content.key == ref && verifyContent(object->content),
+        "missing or corrupt tenant content");
+    for (auto& child: graph.references(object->content)) pending.push_back(std::move(child));
+    if (prior.contains(key(ref))) continue;
+    if (object->ageMs > storage.sweepAgeMs() / 2) co_await storage.upload(object->content);
+    introduced.push_back(std::move(object->content));
+  }
+  // Keep the verified bytes of *all* new references, including already
+  // staged objects that were not part of the caller's upload list.
+  co_return introduced;
+}
+
+kj::Promise<void> recheckContent(TenantStorage& storage, const Publication& proposal) {
+  for (auto& expected: proposal.addedContent) {
+    auto found = co_await storage.fetch(expected.key);
+    if (!found) {
+      co_await storage.upload(expected);
+    } else {
+      KJ_REQUIRE(found->content.key == expected.key && verifyContent(found->content), "corrupt committed content");
+    }
+  }
+}
+
+kj::Promise<void> recheckNamespaces(NamespaceStore& store, const Publication& proposal) {
+  bool abandoned = false;
+  for (auto& entry: proposal.addedRegistrations) {
+    auto found = co_await store.registration(entry.namespaceId);
+    // A failed read propagates. Only a definite miss, mismatch or
+    // permanent mark warrants withdrawing this exact id.
+    if (!found || !matches(*found, entry) || (co_await store.deleted(entry.namespaceId))) {
+      co_await store.removeFromManifest(entry);
+      abandoned = true;
+    }
+  }
+  KJ_REQUIRE(!abandoned, "new namespace unavailable after commit");
+}
+
+bool matches(const Claim& a, const Claim& b) {
+  return a.tenantId == b.tenantId && a.hostname == b.hostname && a.number == b.number && a.sequence == b.sequence;
+}
+
+// Determine k before committing. It is unsafe to look it up for the first
+// time afterwards, even if an intervening winner has already released.
+kj::Promise<void> prepareClaims(ClaimStore& store, const Manifest& base, Revision& edit) {
+  auto additions = edit.manifest.hostnames;
+  for (auto& [host, number]: additions) {
+    KJ_REQUIRE(!store.isDefaultHostname(host), "default hostname cannot be claimed");
+  }
+  for (auto& [host, number]: base.hostnames) {
+    if (auto it = additions.find(host); it != additions.end()) {
+      KJ_REQUIRE(it->second == number, "cannot replace a listed claim number");
+      additions.erase(it);
+    }
+  }
+  std::erase_if(edit.claims, [&](const Claim& claim) {
+    auto it = base.hostnames.find(claim.hostname);
+    return claim.tenantId == base.tenantId && it != base.hostnames.end() && it->second == claim.number &&
+        edit.manifest.hostnames.contains(claim.hostname);
+  });
+  for (auto& claim: edit.claims) {
+    auto it = additions.find(claim.hostname);
+    KJ_REQUIRE(it != additions.end() && claim.tenantId == base.tenantId && !claim.number.empty() &&
+        claim.number == it->second, "claim does not match a new pair");
+    additions.erase(it);
+    auto last = co_await store.largest(claim.hostname);
+    claim.sequence = 1;
+    if (last) {
+      auto owner = co_await store.current(last->tenantId);
+      KJ_REQUIRE(!owner || !ownsHostname(*last, *owner), "hostname taken");
+      KJ_REQUIRE(last->sequence != UINT64_MAX && last->number != claim.number, "invalid next claim");
+      claim.sequence = last->sequence + 1;
+    }
+  }
+  KJ_REQUIRE(additions.empty(), "missing hostname claim");
+}
+
+kj::Promise<bool> finishClaim(ClaimStore& store, const Claim& claim) {
+  bool created = false;
+  std::optional<kj::Exception> lost;
+  try {
+    created = co_await store.createOnce(claim);
+  } catch (const kj::Exception& error) {
+    lost.emplace(error.clone());
+  }
+  if (!created) {
+    auto winner = co_await store.readClaim(claim.hostname, claim.sequence);
+    if (!winner || winner->sequence != claim.sequence || winner->hostname != claim.hostname) {
+      if (lost) kj::throwFatalException(kj::mv(*lost));
+      KJ_FAIL_REQUIRE("cannot resolve claim");
+    }
+    if (!matches(*winner, claim)) {
+      // A helper may already have installed a different number at the
+      // next sequence. Never remove that new pair, even on a retry.
+      while (!(co_await store.removePair(claim))) {
+        auto current = co_await store.current(claim.tenantId);
+        if (!current || !ownsHostname(claim, *current)) break;
+      }
+      co_return false;
+    }
+  }
+  // A historical success need no longer be the current claim.
+  auto last = co_await store.largest(claim.hostname);
+  if (!last || !matches(*last, claim)) co_return false;
+  auto owner = co_await store.current(claim.tenantId);
+  if (!owner || !ownsHostname(claim, *owner)) co_return false;
+  co_await store.publishHints(claim);
+  co_return true;
+}
+}  // namespace
+
+struct TenantStore::State {
+  TenantStorage& storage;
+  state::NamespaceStore& namespaces;
+  state::ClaimStore& claims;
+  state::ChangeStore& changes;
+  state::ChangeKey next;
+  state::ManifestLimits limits;
+  const state::ContentGraph& graph;
+
+  kj::Promise<void> publish(const state::Manifest& manifest, state::Change& change, state::ChangeKey& position) {
+    state::ManifestKey hint{manifest.tenantId, manifest.revision};
+    auto current = co_await storage.current(manifest.tenantId);
+    if (current && *current > manifest.revision) {
+      auto successor = co_await fact(storage, manifest.tenantId, *current);
+      if (successor) hint.revision = successor->manifest.revision;
+    }
+    co_await storage.publishCurrent(hint);
+    // Bind the payload and its position together, only once the final
+    // revision is known. A retry may find an even newer revision.
+    if (!position.sequence) {
+      KJ_REQUIRE(next.sequence != 0, "writer sequence exhausted");
+      change.revisions = {{manifest.tenantId, manifest.revision}};
+      position = next;
+      ++next.sequence;
+    }
+    co_await state::appendChange(changes, position, change);
+  }
+};
+
+TenantStore::TenantStore(TenantStorage& storage, state::NamespaceStore& namespaces,
+    state::ClaimStore& claims, state::ChangeStore& changes, state::ChangeKey next, state::ManifestLimits limits,
+    const state::ContentGraph& graph)
+    : state(std::make_unique<State>(storage, namespaces, claims, changes, std::move(next), limits, graph)) {
+  state::key(state->next);
+}
+TenantStore::~TenantStore() = default;
+
+kj::Promise<std::optional<state::Manifest>> TenantStore::read(std::string id) {
+  KJ_REQUIRE(state::validTenantId(id), "invalid tenant id");
+  auto& storage = state->storage;
+  if (co_await storage.deleted(id)) co_return std::nullopt;
+  if (!(co_await storage.registered(id))) co_return std::nullopt;
+  auto head = co_await latest(storage, id);
+  if (co_await storage.deleted(id)) co_return std::nullopt;
+  if (!head) co_return std::nullopt;
+  co_return std::move(head->manifest);
+}
+
+kj::Promise<CommitResult> TenantStore::commit(std::string id, Edit edit, std::optional<Publication>& attempt) {
+  auto& s = *state;
+  auto preparation = Preparation::FIRST;
+  KJ_REQUIRE(state::validTenantId(id), "invalid tenant id");
+  for (;;) {
+    co_await s.storage.checkWriter();
+    bool registered = co_await s.storage.registered(id);
+    bool deleted = co_await s.storage.deleted(id);
+    KJ_REQUIRE(registered && !deleted, "no live tenant");
+
+    bool retry = attempt.has_value();
+    if (retry) {
+      auto& m = attempt->revision.manifest;
+      KJ_REQUIRE(m.tenantId == id && m.writer == s.next.writer && attempt->changeKey.writer == s.next.writer &&
+          m.revision && !attempt->bytes.empty(), "wrong publication context");
+      if (attempt->confirmed) break;
+      state::ManifestKey key{id, m.revision};
+      auto winner = co_await fact(s.storage, id, m.revision);
+      if (winner && winner->bytes == attempt->bytes) {
+        if (!(co_await confirm(s.storage, *attempt))) co_return LateRevision{key};
+        attempt->confirmed = true;
+        break;
+      }
+      if (winner) {
+        // A different object below a pruned prefix is not proof that
+        // our original request lost. Its revision may have been reused.
+        if (!(co_await confirm(s.storage, *attempt))) co_return LateRevision{key};
+        attempt.reset();
+        preparation = Preparation::RECOMPUTED;
+        continue;
+      }
+    }
+
+    auto stored = co_await latest(s.storage, id);
+    if (co_await s.storage.deleted(id)) KJ_FAIL_REQUIRE("tenant deleted during read");
+    state::Manifest base{};
+    base.tenantId = id;
+    if (stored) base = std::move(stored->manifest);
+    std::optional<Publication> prepared;
+    if (attempt) {
+      // A miss is not a new edit. Retry the exact proposal only on its
+      // original base. A delayed PUT may have landed during the listing.
+      auto revision = attempt->revision.manifest.revision;
+      if (base.revision >= revision) {
+        if (co_await fact(s.storage, id, revision)) continue;
+        co_return LateRevision{state::ManifestKey{id, revision}};
+      }
+      if (base.revision != revision - 1) {
+        co_return LateRevision{state::ManifestKey{id, revision}};
+      }
+    } else {
+      bool reload = false;
+      for (auto& [host, number]: base.hostnames) {
+        auto claim = co_await s.claims.largest(host);
+        if (claim && claim->tenantId == id && claim->number == number) continue;
+        auto result = co_await state::repairHostname(s.claims, id, host);
+        KJ_REQUIRE(result != state::ClaimResult::PENDING, "unresolved hostname");
+        reload = true;
+      }
+      if (reload) continue;
+
+      auto proposal = edit(base);
+      auto& next = proposal.manifest;
+      KJ_REQUIRE(next.tenantId == id && base.revision != UINT64_MAX, "invalid tenant revision");
+      KJ_REQUIRE(base.status != "deleting" || next.status == "deleting", "cannot revive a deleting tenant");
+      next.revision = base.revision + 1;
+      next.writer = s.next.writer;
+      next.computation = s.storage.randomComputation();
+      co_await prepareClaims(s.claims, base, proposal);
+      prepared.emplace(Publication{std::move(proposal), {s.next.writer, 0}});
+    }
+
+    auto& pending = retry ? *attempt : *prepared;
+    auto& proposal = pending.revision;
+    state::ManifestKey key{id, proposal.manifest.revision};
+    auto age = s.storage.sweepAgeMs();
+    KJ_REQUIRE(age > 0, "invalid sweep age");
+    auto mode = retry ? Preparation::RETRY : preparation;
+    for (;;) {
+      auto start = s.storage.monotonicMs();
+      auto added = co_await stage(s.storage, s.graph, base, proposal);
+      co_await registerNew(s.storage, s.namespaces, base, proposal, mode);
+      if (!retry) {
+        pending.addedContent = std::move(added);
+        pending.addedRegistrations = proposal.registrations;
+        pending.bytes = s.storage.encode(proposal.manifest, s.limits);
+      }
+      deleted = co_await s.storage.deleted(id);
+      KJ_REQUIRE(!deleted, "tenant deleted during preparation");
+      if (s.storage.monotonicMs() - start < age / 2 + age % 2) break;
+      if (!retry) mode = Preparation::RECHECK;
+    }
+    // Only the conditional create can commit this edit. A cancellation
+    // before dispatch must not let a retry adopt someone else's bytes.
+    // A previous uncertain PUT, however, survives even failed preparation.
+    if (prepared) attempt = std::move(prepared);
+    auto created = co_await create(s.storage, key, *attempt, retry);
+    if (!created) co_return LateRevision{key};
+    if (*created) {
+      // The revision may already have successors. Never delete it here.
+      if (!(co_await confirm(s.storage, *attempt))) co_return LateRevision{key};
+      attempt->confirmed = true;
+      break;
+    }
+    attempt.reset();
+    preparation = Preparation::RECOMPUTED;
+  }
+
+  auto& proposal = attempt->revision;
+  auto& change = proposal.change;
+  auto& position = attempt->changeKey;
+  if (!position.sequence) {
+    co_await recheckContent(s.storage, *attempt);
+    co_await recheckNamespaces(s.namespaces, *attempt);
+    change.claimedHostnames.clear();
+    for (auto& claim: proposal.claims) {
+      if (co_await finishClaim(s.claims, claim)) change.claimedHostnames.push_back(claim.hostname);
+    }
+  }
+  if (change.claimedHostnames.size() != proposal.claims.size()) {
+    auto repaired = co_await read(id);
+    if (repaired) co_await s.publish(*repaired, change, position);
+    KJ_FAIL_REQUIRE("hostname taken");
+  }
+  co_await s.publish(proposal.manifest, change, position);
+  co_return proposal.manifest;
+}
+
+kj::Promise<TenantPage> TenantStore::list(std::string continuation, uint32_t limit) {
+  KJ_REQUIRE(limit > 0, "empty page size");
+  auto page = co_await state->storage.list(continuation, limit);
+  KJ_REQUIRE(page.tenantIds.size() <= limit, "oversized tenant page");
+  TenantPage result{{}, std::move(page.continuation)};
+  for (auto& id: page.tenantIds) {
+    if (state::validTenantId(id) && !(co_await state->storage.deleted(id))) {
+      result.tenantIds.push_back(std::move(id));
+    }
+  }
+  co_return result;
+}
+
+}  // namespace coworkerd::control
