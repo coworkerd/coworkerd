@@ -1,0 +1,615 @@
+#include "tenant-catalog.h"
+
+#include "support.h"
+
+#include <kj/debug.h>
+
+#include <algorithm>
+#include <list>
+#include <map>
+#include <set>
+#include <utility>
+
+namespace coworkerd::catalog {
+namespace {
+using namespace state;
+
+struct Name {
+  enum { ID, HOST } kind;
+  std::string value;
+  auto operator<=>(const Name&) const = default;
+};
+
+std::string catalogHost(std::string host) {
+  // Strip only a decimal port. Other colons leave an invalid hostname.
+  auto colon = host.find(':');
+  if (colon != std::string::npos && colon + 1 < host.size() &&
+      host.find_first_not_of("0123456789", colon + 1) == std::string::npos)
+    host.resize(colon);
+  return requestHost(host);
+}
+
+struct Binding {
+  const ManifestNamespace& entry;
+  NamespaceRegistration::Kind kind;
+};
+
+std::vector<Binding> activeNamespaces(const Manifest& manifest) {
+  std::vector<Binding> result;
+  for (auto& [workerName, worker] : manifest.workers) {
+    for (auto& [name, entry] : worker.namespaces)
+      if (entry.status == "active") result.push_back({entry, NamespaceRegistration::CLASS});
+  }
+  for (auto& [name, entry] : manifest.databases)
+    if (entry.status == "active") result.push_back({entry, NamespaceRegistration::DATABASE});
+  return result;
+}
+
+bool failed(const Lookup& result, LookupError error) {
+  auto failure = std::get_if<LookupError>(&result);
+  return failure && *failure == error;
+}
+
+// One FIFO for both kinds of miss. Reads do not extend the lifetime, even
+// when the same unpublished address is retried throughout the window.
+class Misses {
+  struct Entry {
+    Name name;
+    uint64_t at;
+  };
+  std::list<Entry> fifo;
+  std::map<Name, std::list<Entry>::iterator> entries;
+  uint64_t since = 0, used = 0;
+
+public:
+  bool contains(const Name& name, uint64_t now, const CatalogLimits& limits) {
+    while (!fifo.empty() && now - fifo.front().at >= limits.negativeTtlMs) erase(fifo.front().name);
+    return entries.contains(name);
+  }
+
+  void erase(const Name& name) {
+    if (auto found = entries.find(name); found != entries.end()) {
+      fifo.erase(found->second);
+      entries.erase(found);
+    }
+  }
+
+  void clear() {
+    entries.clear();
+    fifo.clear();
+  }
+
+  void remember(const Name& name, uint64_t now, const CatalogLimits& limits) {
+    if (!limits.maxNegativeEntries || !limits.negativeTtlMs) return;
+    erase(name);
+    if (entries.size() == limits.maxNegativeEntries) erase(fifo.front().name);
+    entries.emplace(name, fifo.insert(fifo.end(), {name, now}));
+  }
+
+  // Reserve a read before starting I/O, including reads which may fail.
+  // Cache hits and followers of an existing load cost nothing.
+  bool admit(uint64_t now, const CatalogLimits& limits) {
+    if (now - since >= limits.windowMs) {
+      since = now;
+      used = 0;
+    }
+    if (used >= limits.missesPerWindow) return false;
+    ++used;
+    return true;
+  }
+};
+}  // namespace
+
+struct TenantCatalog::State {
+  CatalogSource& source;
+  CatalogLimits limits;
+  const ContentGraph& graph;
+  std::string defaultHost;
+  State(CatalogSource& source, CatalogLimits limits, std::string defaultHost, const ContentGraph& graph)
+      : source(source), limits(limits), graph(graph), defaultHost(catalogHost(std::move(defaultHost))) {}
+
+  Cursor cursor;
+  struct Progress {
+    uint64_t through = 0;
+    unsigned pending = 0;
+    bool failed = false;
+  };
+  std::map<std::string, Progress> progress;
+  using Revisions = std::map<std::string, uint64_t>;
+  std::map<std::string, Revisions> retry;
+  Misses misses;
+
+  // maxTenants includes default and all ownership pins. The LRU contains
+  // only evictable entries. Request references own their immutable snapshots
+  // separately and never prevent removal from the catalog.
+  struct Resident {
+    Tenant tenant;
+    uint64_t checked, pins;
+    std::list<std::string>::iterator position;
+  };
+  std::list<std::string> lru;
+  std::map<std::string, Resident> residents;
+  std::map<std::string, std::string> owners;  // only verified, resident pairs
+
+  void touch(Resident& item) {
+    if (item.position != lru.end()) lru.splice(lru.end(), lru, item.position);
+  }
+
+  void forgetClaims(const Resident& item) {
+    for (auto& claim : item.tenant->verified) {
+      auto it = owners.find(claim.hostname);
+      if (it != owners.end() && it->second == claim.tenantId) owners.erase(it);
+    }
+  }
+
+  void remove(const std::string& id) {
+    auto it = residents.find(id);
+    if (it == residents.end()) return;
+    forgetClaims(it->second);
+    if (it->second.position != lru.end()) lru.erase(it->second.position);
+    residents.erase(it);
+  }
+
+  bool evictOne() {
+    if (lru.empty()) return false;
+    remove(lru.front());
+    return true;
+  }
+
+  Lookup publish(const std::string& id, Tenant tenant) {
+    auto it = residents.find(id);
+    if (it == residents.end()) {
+      if (residents.size() >= limits.maxTenants && !evictOne()) return LookupError::CACHE_FULL;
+      auto position = id == DEFAULT_TENANT ? lru.end() : lru.insert(lru.end(), id);
+      it = residents.emplace(id, Resident{nullptr, 0, 0, position}).first;
+    } else {
+      forgetClaims(it->second);
+    }
+    for (auto& claim : tenant->verified) {
+      misses.erase({Name::HOST, claim.hostname});
+      owners[claim.hostname] = id;
+    }
+    it->second.tenant = tenant;
+    it->second.checked = source.monotonicMs();
+    return tenant;
+  }
+
+  // Register each read before asking the source. A refresh can then fence
+  // an in-flight read even before its first reply identifies a revision.
+  // All waiters stay on the same fork across a retry.
+  struct Load {
+    uint64_t minimum = 0;
+    unsigned waiters = 0;
+    bool retry = false, refreshOnly = false;
+    std::optional<Claim> claim;
+    std::set<std::string> checking, namespaces;
+    kj::Own<kj::PromiseFulfiller<void>> changed;
+    kj::ForkedPromise<Lookup> result = nullptr;
+
+    void invalidate(uint64_t revision) {
+      minimum = std::max(minimum, revision);
+      retry = true;
+      claim.reset();
+      if (changed && changed->isWaiting()) changed->fulfill();
+    }
+  };
+  std::map<Name, std::shared_ptr<Load>> pending;
+
+  kj::Promise<Lookup> lookup(Name name, bool refresh = false, uint64_t minimum = 0,
+      std::optional<Claim> claim = {}) {
+    auto now = source.monotonicMs();
+    if (!refresh) {
+      if (name.kind == Name::ID) {
+        if (!validTenantId(name.value)) co_return LookupError::NOT_FOUND;
+        if (auto it = residents.find(name.value); it != residents.end()) {
+          if (!claim || owners.contains(claim->hostname)) {
+            touch(it->second);
+            co_return it->second.tenant;
+          }
+          minimum = it->second.tenant->manifest.revision;
+        }
+      } else if (auto it = owners.find(name.value); it != owners.end()) {
+        auto& item = residents.at(it->second);
+        touch(item);
+        co_return item.tenant;
+      }
+      if (!claim && misses.contains(name, now, limits)) co_return LookupError::NOT_FOUND;
+    }
+
+    std::shared_ptr<Load> load;
+    if (auto it = pending.find(name); it != pending.end()) {
+      load = it->second;
+      if (refresh) load->invalidate(minimum);
+      else load->refreshOnly = false;
+    } else {
+      if (!refresh) {
+        if (name.kind == Name::ID && !residents.contains(name.value) &&
+            residents.size() >= limits.maxTenants && lru.empty())
+          co_return LookupError::CACHE_FULL;
+        if (!misses.admit(now, limits)) co_return LookupError::MISS_LIMIT;
+      }
+      load = std::make_shared<Load>();
+      load->minimum = minimum;
+      load->refreshOnly = refresh && residents.contains(name.value);
+      load->claim = std::move(claim);
+      pending.emplace(name, load);
+      // Install the fork before invoking even a synchronously replying source.
+      load->result = kj::evalLater([this, name, slot = load.get()] { return run(name, *slot); }).fork();
+    }
+    ++load->waiters;
+    KJ_DEFER({
+      if (--load->waiters == 0) {
+        auto it = pending.find(name);
+        if (it != pending.end() && it->second == load) pending.erase(it);
+      }
+    });
+    co_return co_await load->result.addBranch();
+  }
+
+  kj::Promise<Lookup> run(Name name, Load& load) {
+    Lookup result;
+    do {
+      load.retry = false;
+      load.checking.clear();
+      load.namespaces.clear();
+      if (load.claim) load.checking.insert(load.claim->hostname);
+      auto signal = kj::newPromiseAndFulfiller<void>();
+      load.changed = kj::mv(signal.fulfiller);
+      try {
+        auto read = name.kind == Name::ID ? readTenant(name.value, load) : readOwner(name.value);
+        result = co_await read.exclusiveJoin(signal.promise.then([]() -> Lookup {
+          return LookupError::STORAGE_UNAVAILABLE;
+        }));
+      } catch (const kj::Exception&) {
+        result = LookupError::STORAGE_UNAVAILABLE;
+      } catch (const std::exception&) {
+        result = LookupError::STORAGE_UNAVAILABLE;
+      }
+    } while (load.retry);
+
+    // No suspension between checking the fence and installing the result.
+    pending.erase(name);
+    if (load.refreshOnly && !residents.contains(name.value)) co_return result;
+    if (failed(result, LookupError::NOT_FOUND)) {
+      if (name.kind == Name::ID) remove(name.value);
+      misses.remember(name, source.monotonicMs(), limits);
+    } else if (name.kind == Name::ID && std::holds_alternative<Tenant>(result)) {
+      misses.erase(name);
+      result = publish(name.value, std::get<Tenant>(result));
+    }
+    co_return result;
+  }
+
+  bool ownsHostname(const Claim& claim, const Manifest& manifest) const {
+    auto pair = manifest.hostnames.find(claim.hostname);
+    return claim.tenantId == manifest.tenantId && pair != manifest.hostnames.end() && pair->second == claim.number;
+  }
+
+  // The graph decodes the direct references of each verified object. Walk
+  // only tenant-local keys, including every leaf and shared static asset.
+  bool complete(const LoadedTenant& next) const {
+    auto& id = next.manifest.tenantId;
+    using ObjectId = std::pair<CodeKey::Kind, std::string_view>;
+    std::map<ObjectId, const CodeObject*> objects;
+    for (auto& object : next.content) {
+      auto& key = object.key;
+      if (!objects.emplace(ObjectId{key.kind, key.hash}, &object).second) return false;
+    }
+
+    // Remember failures as well as successes. Two versions may share a
+    // missing module, and both must be named without blaming other versions.
+    enum class Check { VALID, INVALID, MISSING };
+    std::map<ObjectId, Check> checked;
+    auto verify = [&](auto& self, const CodeKey& key) -> Check {
+      if (key.tenantId != id) return Check::INVALID;
+      auto it = objects.find({key.kind, key.hash});
+      if (it == objects.end()) return Check::MISSING;
+      auto [entry, first] = checked.try_emplace(it->first, Check::INVALID);
+      if (!first) return entry->second;
+      auto& object = *it->second;
+      if (object.key.tenantId != id || sha256Hex(object.bytes) != key.hash) return Check::INVALID;
+      // A bad local object invalidates this branch. Keep checking other
+      // roots for known missing keys. Source I/O failures never reach here.
+      std::vector<CodeKey> children;
+      try {
+        children = graph.references(object);
+      } catch (const kj::Exception&) {
+        return Check::INVALID;
+      } catch (const std::exception&) {
+        return Check::INVALID;
+      }
+      auto result = Check::VALID;
+      for (auto& child : children) {
+        auto childResult = self(self, child);
+        if (childResult == Check::MISSING || result == Check::VALID) result = childResult;
+      }
+      entry->second = result;
+      return result;
+    };
+
+    bool valid = true;
+    std::set<std::string> missing;
+    for (auto& root : graph.references(next.manifest)) {
+      auto result = verify(verify, root);
+      if (result != Check::VALID) valid = false;
+      if (result == Check::MISSING) missing.insert(root.hash);
+    }
+    if (!missing.empty()) {
+      for (auto& [worker, detail] : next.manifest.workers) {
+        for (auto& [label, version] : detail.versions) {
+          if (!missing.contains(version.definitionHash)) continue;
+          auto name = id + "/" + worker + "@" + label;
+          KJ_LOG(ERROR, "missing version content", name.c_str(), version.definitionHash.c_str());
+        }
+      }
+    }
+    return valid && checked.size() == objects.size();
+  }
+
+  kj::Promise<Lookup> readTenant(const std::string& id, Load& load) {
+    // The source lists after each candidate read until there is no
+    // successor, then rechecks deletion even if the directory was empty.
+    // Only a proved absence returns nullopt. An uncertain read must fail.
+    auto manifest = co_await source.read(id);
+    if (!manifest) co_return LookupError::NOT_FOUND;
+    if (manifest->tenantId != id || !manifest->revision || manifest->revision < load.minimum)
+      co_return LookupError::STORAGE_UNAVAILABLE;
+    if (manifest->status == "deleting") co_return LookupError::NOT_FOUND;
+    if (manifest->status != "active") co_return LookupError::STORAGE_UNAVAILABLE;
+
+    auto next = std::make_shared<LoadedTenant>();
+    next->manifest = std::move(*manifest);
+    for (auto& [host, number] : next->manifest.hostnames) {
+      if (host == defaultHost) continue;
+      load.checking.insert(host);
+      auto claim = load.claim && load.claim->hostname == host ? load.claim : co_await source.latest(host);
+      if (claim && claim->hostname == host && ownsHostname(*claim, next->manifest))
+        next->verified.push_back(std::move(*claim));
+    }
+    for (auto [entry, kind] : activeNamespaces(next->manifest)) {
+      load.namespaces.insert(entry.id);
+      auto live = co_await source.registration(entry.id);
+      if (!live || live->namespaceId != entry.id || live->tenantId != id || live->kind != kind ||
+          live->shards != entry.shards) co_return LookupError::STORAGE_UNAVAILABLE;
+    }
+    next->content = co_await source.content(next->manifest);
+    if (!complete(*next)) co_return LookupError::STORAGE_UNAVAILABLE;
+    co_return Tenant(std::move(next));
+  }
+
+  kj::Promise<Lookup> readOwner(const std::string& host) {
+    auto claim = co_await source.latest(host);
+    if (!claim) co_return LookupError::NOT_FOUND;
+    if (claim->hostname != host || !validTenantId(claim->tenantId)) co_return LookupError::STORAGE_UNAVAILABLE;
+    // A new claim can complete a pending pair without a new revision.
+    // Join a concurrent refresh, or use this exact claim when loading by id.
+    auto result = co_await lookup({Name::ID, claim->tenantId}, false, 0, claim);
+    if (auto tenant = std::get_if<Tenant>(&result)) {
+      if (!ownsHostname(*claim, (*tenant)->manifest)) co_return LookupError::NOT_FOUND;
+    }
+    co_return result;
+  }
+
+  Lookup select(const std::string& host, const std::string& path, std::span<const Tenant> candidates) {
+    auto chosen = source.selectRoute(host, path, candidates);
+    if (!chosen) return LookupError::NOT_FOUND;
+    KJ_REQUIRE(std::ranges::find(candidates, chosen) != candidates.end(), "route selected a non-candidate");
+    return chosen;
+  }
+
+  // A claim may arrive after a host miss but before the path tenant is
+  // ready. Keep this fence only for the duration of the decision, even
+  // when negative caching is disabled or the miss is evicted.
+  std::multimap<std::string, bool> deciding;
+
+  kj::Promise<Lookup> route(std::string host, std::string path) {
+    if (host == defaultHost || !hostnameValid(host)) co_return co_await fallback(host, path);
+    auto watch = deciding.emplace(host, false);
+    KJ_DEFER(deciding.erase(watch));
+    for (;;) {
+      watch->second = false;
+      auto owner = co_await lookup({Name::HOST, host});
+      if (auto tenant = std::get_if<Tenant>(&owner)) co_return select(host, path, {tenant, 1});
+      if (!failed(owner, LookupError::NOT_FOUND)) co_return owner;
+      auto result = co_await fallback(host, path);
+      if (!watch->second && !owners.contains(host)) co_return result;
+    }
+  }
+
+  kj::Promise<Lookup> fallback(const std::string& host, const std::string& path) {
+    // Give the route rule both candidates together. It decides precedence.
+    std::vector<Tenant> candidates;
+    if (path.starts_with('/')) {
+      auto id = path.substr(1, path.find('/', 1) - 1);
+      if (id != DEFAULT_TENANT && validTenantId(id)) {
+        auto result = co_await lookup({Name::ID, id});
+        if (auto tenant = std::get_if<Tenant>(&result)) candidates.push_back(*tenant);
+        else if (!failed(result, LookupError::NOT_FOUND)) co_return result;
+      }
+    }
+    auto system = co_await lookup({Name::ID, DEFAULT_TENANT});
+    if (!std::holds_alternative<Tenant>(system)) co_return system;
+    candidates.push_back(std::get<Tenant>(system));
+    co_return select(host, path, candidates);
+  }
+
+  // Start all affected reads before yielding. Each read is already fenced
+  // when a different writer's batch arrives, including during a gap recheck.
+  kj::Promise<void> reload(const Revisions& targets) {
+    std::vector<kj::Promise<Lookup>> reads;
+    for (auto [id, revision] : targets) {
+      if (auto it = residents.find(id); it != residents.end())
+        revision = std::max(revision, it->second.tenant->manifest.revision);
+      reads.push_back(lookup({Name::ID, id}, true, revision));
+    }
+    for (auto& read : reads) {
+      auto result = co_await read;
+      KJ_REQUIRE(std::holds_alternative<Tenant>(result) || failed(result, LookupError::NOT_FOUND),
+          "tenant recheck failed");
+    }
+  }
+
+  kj::Promise<void> refresh(Changes changes) {
+    std::map<std::string, uint64_t> targets;
+    std::set<std::string> claims, deleted;
+    if (changes.recheckLoaded) {
+      misses.clear();
+      for (auto& [host, dirty] : deciding) dirty = true;
+      for (auto& [id, item] : residents) targets[id] = 0;
+    }
+    for (auto& entry : changes.entries) {
+      deleted.insert(entry.deletedNamespaces.begin(), entry.deletedNamespaces.end());
+      for (auto& [id, revision] : entry.revisions) {
+        misses.erase({Name::ID, id});
+        if (pending.contains({Name::ID, id}) || residents.contains(id))
+          targets[id] = std::max(targets[id], revision);
+      }
+      for (auto& host : entry.claimedHostnames) {
+        misses.erase({Name::HOST, host});
+        owners.erase(host);
+        claims.insert(host);
+        auto [first, last] = deciding.equal_range(host);
+        for (auto it = first; it != last; ++it) it->second = true;
+      }
+    }
+    for (auto& [name, load] : pending) {
+      if (name.kind == Name::HOST) {
+        if (changes.recheckLoaded || claims.contains(name.value)) load->invalidate(0);
+      } else if (changes.recheckLoaded || (load->claim && claims.contains(load->claim->hostname)) ||
+          std::ranges::any_of(claims, [&](auto& host) { return load->checking.contains(host); }) ||
+          std::ranges::any_of(deleted, [&](auto& id) { return load->namespaces.contains(id); })) {
+        targets.try_emplace(name.value, 0);
+      }
+    }
+    if (!claims.empty() || !deleted.empty()) {
+      for (auto& [id, item] : residents) {
+        if (!deleted.empty() && std::ranges::any_of(activeNamespaces(item.tenant->manifest),
+                [&](const Binding& binding) { return deleted.contains(binding.entry.id); }))
+          targets.try_emplace(id, 0);
+        for (auto& host : claims) {
+          if (item.tenant->manifest.hostnames.contains(host)) targets.try_emplace(id, 0);
+        }
+        // Drop the proof before any I/O, even if reloading later fails.
+        // Requests already holding this revision retain their own snapshot.
+        auto invalid = [&](const Claim& claim) { return claims.contains(claim.hostname); };
+        if (std::ranges::any_of(item.tenant->verified, invalid)) {
+          auto next = std::make_shared<LoadedTenant>(*item.tenant);
+          std::erase_if(next->verified, invalid);
+          item.tenant = std::move(next);
+        }
+      }
+    }
+    // Changes gives only an upper cursor. A later batch need not repeat
+    // the failed entries. Carry their revision floors forward for this
+    // writer only. An unchanged position may accompany another writer.
+    std::erase_if(changes.through, [&](auto& entry) {
+      auto it = cursor.find(entry.first);
+      return it != cursor.end() && entry.second <= it->second;
+    });
+    for (auto& [writer, position] : changes.through) {
+      if (auto it = retry.find(writer); it != retry.end()) {
+        for (auto& [id, revision] : it->second) {
+          if (residents.contains(id)) targets[id] = std::max(targets[id], revision);
+        }
+      }
+    }
+    // A later batch may finish first (e.g. it touched a different tenant).
+    // Report a writer only when all of its overlapping batches succeeded.
+    for (auto& [writer, position] : changes.through) {
+      auto& item = progress[writer];
+      item.through = std::max(position, item.through);
+      ++item.pending;
+    }
+    bool applied = false;
+    KJ_DEFER({
+      for (auto& [writer, position] : changes.through) {
+        auto& item = progress.at(writer);
+        if (!applied) {
+          item.failed = true;
+          // Retain at most one floor per resident, never a history of
+          // batches. Evicted tenants read current state on the next demand.
+          auto& owed = retry[writer];
+          std::erase_if(owed, [&](auto& entry) { return !residents.contains(entry.first); });
+          for (auto& [id, revision] : targets) {
+            if (residents.contains(id)) owed[id] = std::max(owed[id], revision);
+          }
+        }
+        if (--item.pending == 0) {
+          if (!item.failed) {
+            cursor[writer] = std::max(cursor[writer], item.through);
+            retry.erase(writer);
+          }
+          progress.erase(writer);
+        }
+      }
+    });
+    co_await reload(targets);
+    applied = true;
+  }
+};
+
+TenantCatalog::TenantCatalog(CatalogSource& source, CatalogLimits limits, std::string defaultHost,
+    const state::ContentGraph& graph)
+    : state(std::make_unique<State>(source, limits, std::move(defaultHost), graph)) {
+  KJ_REQUIRE(limits.maxTenants > 0 && limits.windowMs > 0, "invalid tenant catalog limits");
+}
+
+TenantCatalog::~TenantCatalog() = default;
+
+kj::Promise<void> TenantCatalog::start(state::Cursor heads) {
+  state->cursor = std::move(heads);
+  auto result = co_await state->lookup({Name::ID, DEFAULT_TENANT}, true);
+  KJ_REQUIRE(std::holds_alternative<Tenant>(result), "cannot load the system tenant");
+}
+
+kj::Promise<Lookup> TenantCatalog::byId(std::string id) {
+  return state->lookup({Name::ID, std::move(id)});
+}
+
+kj::Promise<Lookup> TenantCatalog::route(std::string hostname, std::string path) {
+  return state->route(catalogHost(std::move(hostname)), std::move(path));
+}
+
+kj::Promise<void> TenantCatalog::refresh(state::Changes changes) {
+  return state->refresh(std::move(changes));
+}
+
+kj::Promise<void> TenantCatalog::recheckDue() {
+  auto now = state->source.monotonicMs();
+  std::map<std::string, uint64_t> targets;
+  for (auto& [id, item] : state->residents) {
+    if (now - item.checked >= state->limits.recheckMs && !state->pending.contains({Name::ID, id}))
+      targets.emplace(id, item.tenant->manifest.revision);
+  }
+  co_await state->reload(targets);
+}
+
+state::Cursor TenantCatalog::applied() const { return state->cursor; }
+
+void TenantCatalog::pin(const Tenant& tenant) {
+  auto it = state->residents.find(tenant->manifest.tenantId);
+  KJ_REQUIRE(it != state->residents.end(), "cannot pin an evicted or deleted tenant");
+  auto& item = it->second;
+  if (++item.pins == 1 && item.position != state->lru.end()) {
+    state->lru.erase(item.position);
+    item.position = state->lru.end();
+  }
+}
+
+void TenantCatalog::unpin(std::string id) {
+  auto it = state->residents.find(id);
+  if (it == state->residents.end()) return;  // deleted during ownership
+  auto& item = it->second;
+  KJ_REQUIRE(item.pins > 0, "unbalanced tenant unpin");
+  if (--item.pins == 0 && id != DEFAULT_TENANT) item.position = state->lru.insert(state->lru.end(), id);
+}
+
+void TenantCatalog::evict() { state->evictOne(); }
+
+std::vector<std::string> TenantCatalog::loadedIds() const {
+  std::vector<std::string> ids;
+  for (auto& [id, item] : state->residents) ids.push_back(id);
+  return ids;
+}
+
+}  // namespace coworkerd::catalog

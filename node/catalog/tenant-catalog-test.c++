@@ -1,0 +1,1020 @@
+#include "tenant-catalog.h"
+
+#include "support.h"
+
+#include <kj/debug.h>
+
+#include <algorithm>
+#include <array>
+#include <functional>
+#include <map>
+#include <set>
+#include <stdexcept>
+
+namespace {
+using namespace coworkerd;
+using namespace coworkerd::catalog;
+using namespace coworkerd::state;
+
+void check(bool ok, const std::string& message) {
+  if (!ok) throw std::runtime_error(message);
+}
+
+Tenant expect(const Lookup& result, const std::string& id, uint64_t revision = 1) {
+  auto value = std::get_if<Tenant>(&result);
+  check(value && *value && (*value)->manifest.tenantId == id && (*value)->manifest.revision == revision,
+      "wrong tenant or revision for " + id + "@" + std::to_string(revision));
+  return *value;
+}
+
+void error(const Lookup& result, LookupError expected) {
+  auto actual = std::get_if<LookupError>(&result);
+  check(actual && *actual == expected, "unexpected lookup outcome, expected " + std::to_string(int(expected)));
+}
+
+void rejects(kj::Promise<void> promise, kj::WaitScope& wait) {
+  try {
+    promise.wait(wait);
+  } catch (const kj::Exception&) {
+    return;
+  }
+  throw std::runtime_error("operation incorrectly reported success");
+}
+
+constexpr auto writer = "0000000000000001";
+constexpr auto otherWriter = "0000000000000002";
+
+Changes changed(std::string id, uint64_t revision, uint64_t through = 2) {
+  return {{{writer, through}}, {Change{{{id, revision}}, {}, {}}}, false};
+}
+
+Changes claimed(std::string host, uint64_t through = 1) {
+  return {{{otherWriter, through}}, {Change{{}, {}, {host}}}, false};
+}
+
+struct Fake final: CatalogSource, ContentGraph {
+  std::map<std::string, std::vector<CodeKey>> children;
+  mutable std::vector<std::string> candidates;
+
+  std::vector<CodeKey> references(const Manifest& manifest) const override {
+    std::vector<CodeKey> result;
+    for (auto& [worker, detail] : manifest.workers) {
+      for (auto& [label, version] : detail.versions)
+        result.push_back({manifest.tenantId, CodeKey::DEFINITION, version.definitionHash});
+    }
+    return result;
+  }
+
+  std::vector<CodeKey> references(const CodeObject& object) const override {
+    KJ_REQUIRE(!errors.contains("decode:" + object.bytes), "invalid object");
+    auto it = children.find(object.bytes);
+    if (it == children.end()) return {};
+    return it->second;
+  }
+
+  Tenant selectRoute(std::string_view host, std::string_view path, std::span<const Tenant> options) const override {
+    candidates.clear();
+    Tenant best;
+    size_t matched = 0;
+    for (auto& tenant : options) {
+      auto& id = tenant->manifest.tenantId;
+      candidates.push_back(id);
+      for (auto& [name, worker] : tenant->manifest.workers) {
+        for (auto& route : worker.routes) {
+          auto& prefix = route.pathPrefix;
+          if (route.host != "*" && route.host != host) continue;
+          if (!path.starts_with(prefix) || prefix.size() < matched) continue;
+          if (path.size() > prefix.size() && !prefix.ends_with('/') && path[prefix.size()] != '/') continue;
+          if (route.host != "*" && id != DEFAULT_TENANT &&
+              !std::ranges::any_of(tenant->verified, [&](auto& c) { return c.hostname == host; })) continue;
+          if (prefix.size() == matched && id != DEFAULT_TENANT) continue;
+          best = tenant;
+          matched = prefix.size();
+        }
+      }
+    }
+    return best;
+  }
+
+  uint64_t now = 0;
+  uint8_t nextComputation = 0;
+  std::map<std::string, std::map<uint64_t, Manifest>> tenants;
+  std::set<std::string> deleted;
+  std::map<std::string, NamespaceRegistration> registrations;
+  std::map<std::string, uint64_t> hints;
+  std::vector<std::pair<std::string, uint64_t>> listings;
+  std::map<std::string, std::map<uint64_t, Claim>> claims;
+  std::map<std::string, uint64_t> claimHints;
+  std::vector<std::string> claimPages, manifestReads, deletionChecks;
+  std::function<void(uint64_t)> afterRead, afterList;
+  std::map<std::string, std::vector<CodeObject>> objects;
+  std::map<std::string, unsigned> calls;
+  std::map<std::string, kj::Promise<void>> stalls;
+  std::set<std::string> errors;
+  unsigned total = 0;
+
+  Fake() { put(DEFAULT_TENANT); }
+
+  Manifest& put(std::string id, uint64_t revision = 1) {
+    auto& versions = tenants[id];
+    bool fresh = !versions.contains(revision);
+    if (fresh && !versions.empty()) versions.emplace(revision, versions.rbegin()->second);
+    auto& manifest = versions[revision];
+    if (fresh) manifest.computation.front() = ++nextComputation;
+    manifest.writer = writer;
+    manifest.tenantId = id;
+    manifest.status = "active";
+    manifest.revision = revision;
+    return manifest;
+  }
+
+  void route(std::string id, std::string host, std::string path) {
+    put(id).workers["worker"].routes.push_back({host, path});
+  }
+
+  void claim(std::string id, std::string host, std::string number = "new") {
+    auto sequence = claims[host].size() + 1;
+    claims[host][sequence] = {host, id, number, sequence};
+  }
+
+  // Each operation snapshots its reply before suspending. Releasing it
+  // after a commit really does deliver the old value (unless canceled).
+  kj::Own<kj::PromiseFulfiller<void>> delay(const std::string& key) {
+    auto gate = kj::newPromiseAndFulfiller<void>();
+    stalls.emplace(key, kj::mv(gate.promise));
+    return kj::mv(gate.fulfiller);
+  }
+
+  kj::Promise<void> step(std::string key) {
+    ++calls[key];
+    ++total;
+    if (auto stall = stalls.extract(key)) co_await kj::mv(stall.mapped());
+    KJ_REQUIRE(!errors.contains(key), "unavailable");
+  }
+
+  uint64_t monotonicMs() const override { return now; }
+
+  // The source owns the listing protocol. Model one name per page so a
+  // reader stopping at the first page or treating current as a sequence fails.
+  kj::Promise<std::optional<Claim>> latest(std::string host) override {
+    auto& history = claims[host];
+    uint64_t after = claimHints.contains(host) && history.contains(claimHints.at(host)) ? claimHints.at(host) : 0;
+    listings.emplace_back(hostnamePrefix(host), after);
+    auto largest = after;
+    auto page = [&](const std::string& name) {
+      claimPages.push_back(name);
+      auto parsed = parseKey(name);
+      auto claim = parsed ? std::get_if<HostnameKey>(&*parsed) : nullptr;
+      if (claim && claim->sequence) largest = std::max(largest, *claim->sequence);
+    };
+    for (auto it = history.upper_bound(after); it != history.end(); ++it)
+      page(key(HostnameKey{host, it->first}));
+    if (claimHints.contains(host)) page(key(HostnameKey{host, std::nullopt}));
+    std::optional<Claim> result;
+    if (largest) result = history.at(largest);
+    co_await step("claim:" + host);
+    co_return result;
+  }
+
+  kj::Promise<std::optional<Manifest>> read(std::string id) override {
+    std::optional<Manifest> result;
+    if (tenants.contains(id) && !deleted.contains(id)) {
+      auto& versions = tenants.at(id);
+      auto candidate = hints[id];
+      for (;;) {
+        if (candidate && versions.contains(candidate)) {
+          manifestReads.push_back(key(ManifestKey{id, candidate}));
+          result = versions.at(candidate);
+          if (afterRead) afterRead(candidate);
+        } else {
+          result.reset();
+          candidate = 0;
+        }
+        listings.emplace_back(manifestsPrefix(id), candidate);
+        uint64_t largest = 0;
+        for (auto it = versions.upper_bound(candidate); it != versions.end(); ++it) largest = it->first;
+        if (afterList) afterList(candidate);
+        if (!largest) break;
+        candidate = largest;
+      }
+      deletionChecks.push_back(id);
+      if (deleted.contains(id)) result.reset();
+    }
+    co_await step("read:" + id);
+    co_return result;
+  }
+
+  kj::Promise<std::optional<NamespaceRegistration>> registration(std::string id) override {
+    std::optional<NamespaceRegistration> result;
+    if (registrations.contains(id)) result = registrations.at(id);
+    co_await step("registration:" + id);
+    co_return result;
+  }
+
+  kj::Promise<std::vector<CodeObject>> content(const Manifest& manifest) override {
+    auto result = objects[manifest.tenantId];
+    co_await step("code:" + manifest.tenantId);
+    co_return result;
+  }
+};
+
+constexpr CatalogLimits standard{4, 8, 100, 100, 1000, 200};
+
+struct Fixture {
+  Fake store;
+  TenantCatalog catalog;
+  kj::WaitScope& wait;
+
+  Fixture(kj::WaitScope& wait, CatalogLimits limits = standard)
+      : catalog(store, limits, "base.test", store), wait(wait) {}
+
+  void start() { catalog.start({{writer, 1}}).wait(wait); }
+  Lookup get(std::string id) { return catalog.byId(id).wait(wait); }
+  Lookup route(std::string host, std::string path) { return catalog.route(host, path).wait(wait); }
+  void refresh(Changes batch) { catalog.refresh(std::move(batch)).wait(wait); }
+};
+
+void histories(kj::WaitScope& wait) {
+  Fixture f(wait);
+  auto& s = f.store;
+  s.put("unrelated");
+  s.put("app", 8);
+  s.put("app", 9).hostnames["site.test"] = "new";
+  s.put("app", 1).writer = "0000000000000003";
+  s.put("app", 2).writer = "0000000000000002";  // recreated below the retained pair
+  s.tenants.at("app").at(9).workers["worker"].routes.push_back({"site.test", "/"});
+  s.claim("unrelated", "site.test", "old");
+  s.claim("unrelated", "site.test", "another");
+  s.claim("app", "site.test");
+  f.start();
+  using Listings = std::vector<std::pair<std::string, uint64_t>>;
+  for (uint64_t hint : {0, 1, 2, 5, 8, 9}) {
+    s.listings.clear();
+    s.hints["app"] = hint;
+    expect(f.get("app"), "app", 9);
+    auto after = hint == 5 ? 0 : hint;
+    Listings expected{{manifestsPrefix("app"), after}};
+    if (after != 9) expected.emplace_back(manifestsPrefix("app"), 9);
+    expected.emplace_back(hostnamePrefix("site.test"), 0);
+    check(s.listings == expected, "missing post-read listing or wrong tenant scope");
+    f.catalog.evict();
+  }
+  for (uint64_t hint : {0, 1, 3, 7}) {
+    s.claimPages.clear();
+    s.listings.clear();
+    if (hint) s.claimHints["site.test"] = hint;
+    expect(f.route("site.test", "/"), "app", 9);
+    uint64_t after = hint > 3 ? 0 : hint;
+    std::vector<std::string> pages;
+    for (uint64_t n = after + 1; n <= 3; ++n) pages.push_back(key(HostnameKey{"site.test", n}));
+    if (hint) pages.push_back(key(HostnameKey{"site.test", std::nullopt}));
+    check(s.claimPages == pages &&
+        s.listings == Listings{{hostnamePrefix("site.test"), after}, {manifestsPrefix("app"), 9}},
+        "incomplete or out-of-scope claim listing");
+    if (hint != 7) f.catalog.evict();
+  }
+  check(!s.calls["read:unrelated"], "loaded an older claimant");
+  s.deleted.insert("app");
+  f.refresh(changed("app", 10));
+  error(f.get("app"), LookupError::NOT_FOUND);
+  error(f.route("site.test", "/"), LookupError::NOT_FOUND);
+}
+
+void readRaces(kj::WaitScope& wait) {
+  Fixture f(wait);
+  auto& s = f.store;
+  f.start();
+  s.manifestReads.clear();
+  s.put("racing", 1);
+  s.hints["racing"] = 1;
+  s.afterRead = [&](uint64_t revision) {
+    if (revision == 1) { s.put("racing", 2); s.put("racing", 3); }
+    if (revision == 3) s.put("racing", 4);
+  };
+  expect(f.get("racing"), "racing", 4);
+  check(s.manifestReads == std::vector<std::string>{key(ManifestKey{"racing", 1}),
+      key(ManifestKey{"racing", 3}), key(ManifestKey{"racing", 4})}, "did not read the largest successor");
+  s.afterRead = {};
+
+  // The largest number returned by the first listing is pruned and
+  // recreated before the reader sees its bytes. It has two successors.
+  s.put("reuse", 8);
+  auto original = s.put("reuse", 9).computation;
+  s.afterList = [&](uint64_t after) {
+    if (after != 0) return;
+    s.put("reuse", 10);
+    s.put("reuse", 11);
+    s.tenants.at("reuse").erase(8);
+    s.tenants.at("reuse").erase(9);
+    auto& late = s.put("reuse", 9);
+    check(late.computation != original, "late writer reused the original computation");
+    late.status = "deleting";
+  };
+  expect(f.get("reuse"), "reuse", 11);
+  for (std::string id : {"purging", "empty"}) {
+    if (id == "purging") {
+      s.put(id);
+      s.hints[id] = 1;
+    } else {
+      s.tenants.try_emplace(id);
+    }
+    s.deletionChecks.clear();
+    s.afterList = [&](uint64_t) {
+      s.deleted.insert(id);
+      s.tenants.at(id).clear();
+    };
+    error(f.get(id), LookupError::NOT_FOUND);
+    check(s.deletionChecks == std::vector<std::string>{id} && !s.calls["code:" + id],
+        "missing deletion check after final listing");
+    s.afterList = {};
+  }
+}
+
+void routing(kj::WaitScope& wait) {
+  Fixture f(wait);
+  auto& s = f.store;
+  s.route("default", "*", "/system");
+  s.route("default", "*", "/app/deep");
+  s.route("default", "*", "/app");
+  s.route("app", "*", "/app");
+  s.route("app", "*", "/app/specific");
+  s.route("app", "site.test", "/custom");
+  s.tenants.at("app").at(1).hostnames["site.test"] = "new";
+  s.tenants.at("app").at(1).outbound = TenantOutbound{"provider/policy", "dispatch"};
+  s.errors.insert("read:provider");
+  s.route("ab", "*", "/ab");
+  s.claim("app", "site.test", "old");
+  f.start();
+  check(s.total == 2 && f.catalog.loadedIds() == std::vector<std::string>{"default"}, "startup scanned tenants");
+  expect(f.route("BASE.TEST.", "/app/specific"), "app");
+  expect(f.route("base.test", "/app/a"), "default");
+  const std::vector<std::string> both{"app", "default"};
+  check(std::ranges::is_permutation(s.candidates, both), "did not compare both candidates");
+  expect(f.route("base.test", "/app/deep/1"), "default");
+  error(f.route("base.test", "/app2"), LookupError::NOT_FOUND);
+  expect(f.route("base.test", "/ab"), "ab");
+  check(s.calls["claim:base.test"] == 0, "default host used a claim");
+  error(f.route("site.test", "/custom"), LookupError::NOT_FOUND);
+  expect(f.route("site.test", "/system"), "default");
+  auto before = s.total;
+  expect(f.route("site.test", "/app/specific"), "app");
+  check(std::ranges::is_permutation(s.candidates, both), "wrong candidates on unowned host");
+  expect(f.route("site.test", "/app/1"), "default");
+  check(std::ranges::is_permutation(s.candidates, both), "tie changed the candidate set");
+  check(s.total == before, "repeated an unowned-host read");
+  s.claim("app", "site.test");
+  f.refresh(claimed("site.test"));
+  expect(f.route("site.test", "/custom"), "app");
+  before = s.total;
+  error(f.route("site.test", "/system"), LookupError::NOT_FOUND);
+  error(f.route("site.test", "/ab"), LookupError::NOT_FOUND);
+  check(s.candidates == std::vector<std::string>{"app"}, "system candidate added for owned host");
+  check(s.total == before, "fell through to path tenant on an owned host");
+
+  s.put("app", 2).hostnames.clear();
+  f.refresh(changed("app", 2));
+  error(f.route("site.test", "/custom"), LookupError::NOT_FOUND);
+  expect(f.route("site.test", "/system"), "default");
+  s.errors.insert("claim:outage.test");
+  error(f.route("outage.test", "/system"), LookupError::STORAGE_UNAVAILABLE);
+  s.errors.clear();
+  expect(f.route("outage.test", "/system"), "default");
+  check(s.calls["claim:outage.test"] == 2, "claim failure cached as unowned");
+  auto app = expect(f.get("app"), "app", 2);
+  check(app->manifest.outbound && app->manifest.outbound->worker == "provider/policy" &&
+      !s.calls["read:provider"] && !s.calls["code:provider"], "catalog resolved or discarded the outbound policy");
+}
+
+void hostChanges(kj::WaitScope& wait) {
+  Fixture f(wait);
+  auto& s = f.store;
+  s.route("app", "*", "/app");
+  s.route("app", "site.test", "/");
+  s.route("second", "site.test", "/");
+  s.put("app").hostnames = {{"site.test", "old"}, {"base.test", "impossible"}};
+  s.put("second").hostnames["site.test"] = "new";
+  s.claim("app", "site.test", "old");
+  s.claim("app", "base.test", "impossible");
+  f.start();
+
+  auto held = expect(f.route("SITE.TEST.:443", "/"), "app");
+  check(held->verified.size() == 1 && !s.calls["claim:base.test"], "allowed a claim on the default host");
+  auto before = s.total;
+  expect(f.route("SITE.TEST:443", "/"), "app");
+  expect(f.route("BASE.TEST.:80", "/app"), "app");
+  for (auto invalid : {"local", "a..test", "site.test:bad", "[::1]:80", "site.test..", "-bad.test"})
+    expect(f.route(invalid, "/app"), "app");
+  check(s.total == before, "invalid or already verified host read storage");
+
+  // Rechecking the former holder can fail. The hostname hint must still
+  // invalidate the old owner immediately, without changing a held request.
+  s.put("app", 2).hostnames.clear();
+  s.claim("second", "site.test");
+  s.errors.insert("read:app");
+  auto gate = s.delay("read:app");
+  auto changedHost = f.catalog.refresh(claimed("site.test"));
+  check(!changedHost.poll(wait), "expected a suspended owner recheck");
+  s.errors.insert("claim:site.test");
+  error(f.route("site.test", "/app"), LookupError::STORAGE_UNAVAILABLE);
+  expect(f.route("base.test", "/app"), "app");
+  s.errors.erase("claim:site.test");
+  expect(f.route("site.test", "/"), "second");
+  gate->fulfill();
+  rejects(kj::mv(changedHost), wait);
+  check(expect(f.get("app"), "app")->verified.empty() && held->verified.size() == 1,
+      "old proof survived invalidation or an active snapshot was modified");
+  s.errors.clear();
+  f.refresh(claimed("site.test"));
+  expect(f.route("site.test", "/"), "second");
+  expect(f.get("app"), "app", 2);
+}
+
+void misses(kj::WaitScope& wait) {
+  Fixture f(wait, {3, 2, 10, 4, 20, 200});
+  f.start();
+  auto& s = f.store;
+  auto absent = [&](std::string id) { error(f.get(id), LookupError::NOT_FOUND); };
+  auto initial = s.total;
+  absent("a");
+  s.now = 9;
+  absent("a");
+  check(s.total == initial + 1, "repeated miss inside TTL");
+  s.now = 10;
+  absent("a");
+  check(s.total == initial + 2, "negative did not expire at TTL");
+  absent("b");
+  absent("c");
+  auto before = s.total;
+  absent("b");
+  absent("c");
+  error(f.get("a"), LookupError::MISS_LIMIT);
+  error(f.get("d"), LookupError::MISS_LIMIT);
+  error(f.route("not.test", "/a"), LookupError::MISS_LIMIT);
+  check(s.total == before, "storage read past node miss limit");
+  s.now = 19;
+  error(f.get("d"), LookupError::MISS_LIMIT);
+  s.now = 20;
+  absent("d");
+  check(s.total == before + 1, "wrong window boundary");
+  s.put("d");
+  f.refresh(changed("d", 1));
+  expect(f.get("d"), "d");
+  s.errors.insert("read:e");
+  error(f.get("e"), LookupError::STORAGE_UNAVAILABLE);
+  s.errors.clear();
+  s.put("e");
+  expect(f.get("e"), "e");
+  check(s.calls["read:e"] == 2, "uncertainty treated as absence");
+  expect(f.get("d"), "d");
+  error(f.get("f"), LookupError::MISS_LIMIT);
+  check(s.calls["read:f"] == 0, "failed read did not consume its reservation");
+}
+
+void capacity(kj::WaitScope& wait) {
+  Fixture f(wait, {3, 1, 10, 100, 100, 200});
+  for (auto id : {"a", "b", "c", "d"}) f.store.put(id);
+  f.start();
+  auto first = expect(f.get("a"), "a");
+  auto held = expect(f.get("b"), "b");
+  expect(f.get("a"), "a");
+  auto c = expect(f.get("c"), "c");
+  check(f.catalog.loadedIds() == std::vector<std::string>{"a", "c", "default"}, "LRU did not evict b");
+  check(held->manifest.tenantId == "b", "request lost evicted snapshot");
+  f.catalog.pin(first);
+  f.catalog.pin(first);
+  f.catalog.pin(c);
+  f.catalog.unpin("a");
+  f.catalog.evict();
+  auto before = f.store.total;
+  error(f.get("d"), LookupError::CACHE_FULL);
+  check(f.store.total == before && f.catalog.loadedIds().size() == 3, "second shard lost its pin or read when full");
+  f.store.put("a", 2);
+  f.refresh(changed("a", 2));
+  f.catalog.evict();
+  expect(f.get("a"), "a", 2);
+  check(first->manifest.revision == 1, "refresh changed held revision");
+  f.catalog.unpin("a");
+  expect(f.get("d"), "d");
+  check(f.catalog.loadedIds() == std::vector<std::string>{"c", "d", "default"}, "last release kept a pinned");
+  f.catalog.unpin("c");
+  f.catalog.evict();
+  f.catalog.evict();
+  f.catalog.evict();
+  check(f.catalog.loadedIds() == std::vector<std::string>{"default"}, "default was evicted");
+}
+
+struct Errors final: kj::ExceptionCallback {
+  std::string messages;
+  void logMessage(kj::LogSeverity severity, const char*, int, int, kj::String&& text) override {
+    if (severity == kj::LogSeverity::ERROR) messages.append(text.cStr());
+  }
+};
+
+void missingVersion(kj::WaitScope& wait) {
+  Fixture f(wait);
+  auto& s = f.store;
+  Errors errors;
+  s.route("a", "*", "/a");
+  auto& original = s.tenants.at("a").at(1).workers.at("worker");
+  original.versions["stable"] = {sha256Hex("good"), 1};
+  original.active = ManifestPointer{"stable", sha256Hex("good"), {}};
+  s.objects["a"] = {{{"a", CodeKey::DEFINITION, sha256Hex("good")}, "good"}};
+  f.start();
+  auto old = expect(f.route("base.test", "/a"), "a");
+
+  auto& worker = s.put("a", 2).workers.at("worker");
+  for (std::string label : {"new", "canary"}) {
+    worker.versions[label] = {sha256Hex(label), 2};
+    s.objects["a"].push_back({{"a", CodeKey::DEFINITION, sha256Hex(label)}, label});
+    s.children[label] = {{"a", CodeKey::PACKAGE, sha256Hex("shared")}};
+  }
+  worker.active = ManifestPointer{"new", sha256Hex("new"), {}};
+  s.objects["a"].push_back({{"a", CodeKey::PACKAGE, sha256Hex("shared")}, "shared"});
+  s.children["shared"] = {{"a", CodeKey::MODULE, sha256Hex("absent")}};
+  s.errors.insert("code:a");
+  rejects(f.catalog.refresh(changed("a", 2)), wait);
+  check(errors.messages.empty(), "transport failure reported a missing version");
+  s.errors.clear();
+  s.objects["a"].back().bytes = "corrupt";
+  rejects(f.catalog.refresh(changed("a", 2)), wait);
+  check(errors.messages.empty(), "bad hash reported a missing version");
+  s.objects["a"].back().bytes = "shared";
+  s.errors.insert("decode:shared");
+  rejects(f.catalog.refresh(changed("a", 2)), wait);
+  check(errors.messages.empty(), "decode failure reported a missing version");
+  s.errors.clear();
+  // A decoder failure on an independent root must not suppress reports
+  // for the two versions with a confirmed missing module.
+  s.errors.insert("decode:good");
+  rejects(f.catalog.refresh(changed("a", 2)), wait);
+  s.errors.clear();
+  check(errors.messages.find("a/worker@new") != std::string::npos &&
+      errors.messages.find("a/worker@canary") != std::string::npos &&
+      errors.messages.find("stable") == std::string::npos, "wrong versions named for missing module");
+  check(expect(f.route("base.test", "/a"), "a") == old && f.catalog.applied().at(writer) == 1,
+      "missing module published a bad version or acknowledged its revision");
+  s.objects["a"].push_back({{"a", CodeKey::MODULE, sha256Hex("absent")}, "absent"});
+  f.refresh(changed("a", 2));
+  expect(f.route("base.test", "/a"), "a", 2);
+}
+
+void publication(kj::WaitScope& wait) {
+  Errors errors;
+  Fixture f(wait);
+  auto& s = f.store;
+  auto gate = s.delay("read:default");
+  auto start = f.catalog.start({{writer, 17}});
+  check(!start.poll(wait) && f.catalog.applied() == Cursor{{writer, 17}}, "heads recorded after first read");
+  gate->fulfill();
+  start.wait(wait);
+
+  auto& worker = s.put("a").workers["app"];
+  std::string hash = sha256Hex("definition");
+  worker.versions["v"] = {hash, 1};
+  worker.active = ManifestPointer{"v", hash, {}};
+  s.errors.insert("code:a");
+  error(f.get("a"), LookupError::STORAGE_UNAVAILABLE);
+  check(errors.messages.empty(), "incomplete read reported a missing version");
+  s.errors.clear();
+  error(f.get("a"), LookupError::STORAGE_UNAVAILABLE);
+  check(errors.messages.find("a/app@v") != std::string::npos, "missing definition not reported");
+  errors.messages.clear();
+  s.children["definition"] = {{"a", CodeKey::PACKAGE, sha256Hex("package")}};
+  s.children["package"] = {{"a", CodeKey::MODULE, sha256Hex("code")}, {"a", CodeKey::MODULE, sha256Hex("asset")}};
+  s.objects["a"] = {{{"a", CodeKey::DEFINITION, hash}, "definition"}};
+  error(f.get("a"), LookupError::STORAGE_UNAVAILABLE);
+  check(errors.messages.find("a/app@v") != std::string::npos, "missing package not reported");
+  check(s.calls["read:a"] == 3 && s.calls["code:a"] == 3, "failed cold load was cached");
+  errors.messages.clear();
+  s.objects["a"].front().bytes = "corrupt";
+  error(f.get("a"), LookupError::STORAGE_UNAVAILABLE);
+  s.objects["a"] = {{{"b", CodeKey::DEFINITION, hash}, "definition"}};
+  error(f.get("a"), LookupError::STORAGE_UNAVAILABLE);
+  check(errors.messages.empty(), "invalid definition reported missing");
+  s.objects["a"] = {{{"a", CodeKey::DEFINITION, hash}, "definition"},
+      {{"a", CodeKey::PACKAGE, sha256Hex("package")}, "package"},
+      {{"a", CodeKey::MODULE, sha256Hex("code")}, "code"}};
+  s.errors.insert("decode:code");
+  error(f.get("a"), LookupError::STORAGE_UNAVAILABLE);
+  s.errors.clear();
+  check(errors.messages.find("a/app@v") != std::string::npos, "missing sibling asset not reported");
+  s.objects["a"].push_back({{"a", CodeKey::MODULE, sha256Hex("asset")}, "asset"});
+  s.objects["a"].back().bytes = "corrupt";
+  error(f.get("a"), LookupError::STORAGE_UNAVAILABLE);
+  s.objects["a"].back().bytes = "asset";
+  s.objects["a"].back().key.tenantId = "b";
+  error(f.get("a"), LookupError::STORAGE_UNAVAILABLE);
+  s.objects["a"].back().key.tenantId = "a";
+  s.children["package"].back().tenantId = "b";
+  error(f.get("a"), LookupError::STORAGE_UNAVAILABLE);
+  s.children["package"].back().tenantId = "a";
+  auto old = expect(f.get("a"), "a");
+  check(old->content.size() == 4, "verified bytes missing");
+
+  s.put("a", 2);
+  s.errors.insert("code:a");
+  rejects(f.catalog.refresh(changed("a", 2, 18)), wait);
+  check(f.catalog.applied().at(writer) == 17 && expect(f.get("a"), "a") == old, "failed load acknowledged");
+  s.errors.clear();
+  auto code = s.delay("code:a");
+  auto updating = f.catalog.refresh(changed("a", 2, 18));
+  check(!updating.poll(wait) && f.catalog.applied().at(writer) == 17, "progress before publication");
+  s.put("a", 3);
+  f.refresh(changed("a", 3, 19));
+  code->fulfill();
+  updating.wait(wait);
+  expect(f.get("a"), "a", 3);
+  check(old->manifest.revision == 1 && f.catalog.applied().at(writer) == 19, "late reply regressed progress");
+  s.tenants.at("a").erase(3);  // stale source reply
+  rejects(f.catalog.refresh(changed("a", 3, 20)), wait);
+  expect(f.get("a"), "a", 3);
+  s.put("a", 4).status = "deleting";
+  f.refresh(changed("a", 4, 20));
+  error(f.get("a"), LookupError::NOT_FOUND);
+  check(f.catalog.loadedIds() == std::vector<std::string>{"default"}, "deleting tenant still resident");
+}
+
+void registrations(kj::WaitScope& wait) {
+  Fixture f(wait);
+  auto& s = f.store;
+  const std::string cls(64, 'a'), db(64, 'b'), restoring(64, 'c');
+  auto& manifest = s.put("app");
+  manifest.workers["worker"].namespaces["Counter"] = {cls, 1, "active", 1024};
+  manifest.databases["data"] = {{db, 1, "active", 1}, std::nullopt};
+  manifest.databases["copy"] = {{restoring, 1, "restoring", 1},
+      RestoreIntent{db, int64_t{1234}, {std::string(64, 'd'), 0, 8, 99}}};
+  f.start();
+  error(f.get("app"), LookupError::STORAGE_UNAVAILABLE);
+  s.registrations[cls] = {cls, "other", NamespaceRegistration::CLASS, 1024, 1};
+  error(f.get("app"), LookupError::STORAGE_UNAVAILABLE);
+  s.registrations[cls].tenantId = "app";
+  s.registrations[db] = {db, "other", NamespaceRegistration::DATABASE, 1, 1};
+  error(f.get("app"), LookupError::STORAGE_UNAVAILABLE);
+  s.registrations[db].tenantId = "app";
+  s.registrations[db].namespaceId = cls;
+  error(f.get("app"), LookupError::STORAGE_UNAVAILABLE);
+  s.registrations[db].namespaceId = db;
+  s.registrations[db].shards = 2;
+  error(f.get("app"), LookupError::STORAGE_UNAVAILABLE);
+  s.registrations[db].shards = 1;
+  s.registrations[db].kind = NamespaceRegistration::CLASS;
+  error(f.get("app"), LookupError::STORAGE_UNAVAILABLE);
+  s.registrations[db].kind = NamespaceRegistration::DATABASE;
+  check(!s.calls["code:app"], "continued after a bad registration");
+
+  auto gate = s.delay("registration:" + db);
+  auto first = f.catalog.byId("app");
+  check(!first.poll(wait), "database registration not checked");
+  s.registrations.erase(db);
+  s.put("app", 2).databases.at("data").status = "deleting";
+  f.refresh({{{writer, 2}}, {Change{{}, {db}, {}}}, false});
+  gate->fulfill();
+  auto held = expect(first.wait(wait), "app", 2);
+  check(held->manifest.databases.at("data").status == "deleting", "late registration reactivated database");
+  auto calls = s.total;
+  s.registrations.erase(cls);
+  s.put("app", 3).workers.at("worker").namespaces.clear();
+  f.refresh({{{writer, 3}}, {Change{{}, {cls}, {}}}, false});
+  expect(f.get("app"), "app", 3);
+  check(s.total == calls + 2 && !s.calls["registration:" + restoring] && s.calls["read:default"] == 1,
+      "checked an inactive namespace or unrelated tenant");
+}
+
+void reconciliation(kj::WaitScope& wait) {
+  Fixture f(wait);
+  auto& s = f.store;
+  f.start();
+  s.put("a");
+  auto gate = s.delay("read:a");
+  auto one = f.catalog.byId("a");
+  auto two = f.catalog.byId("a");
+  check(!one.poll(wait) && !two.poll(wait) && s.calls["read:a"] == 1, "cold reads not shared");
+  s.put("a", 2);
+  s.put("cold");
+  auto batch = changed("a", 2);
+  batch.entries.front().revisions["cold"] = 1;
+  f.refresh(batch);
+  gate->fulfill();
+  auto current = expect(one.wait(wait), "a", 2);
+  check(expect(two.wait(wait), "a", 2) == current && s.calls["read:a"] == 2, "load race not reconciled");
+  check(s.calls["read:cold"] == 0, "loaded unrelated tenant");
+  error(f.get("later"), LookupError::NOT_FOUND);
+  s.put("later");
+  s.put("a", 3);
+  auto before = s.total;
+  f.refresh({{{writer, 50}, {otherWriter, 8}}, {}, true});
+  check(s.total == before + 4 && s.calls["read:cold"] == 0, "gap did not recheck exactly the resident set");
+  check(f.catalog.applied() == Cursor{{writer, 50}, {otherWriter, 8}}, "lost a writer");
+  expect(f.get("a"), "a", 3);
+  expect(f.get("later"), "later");
+  before = s.total;
+  s.now = 199;
+  f.catalog.recheckDue().wait(wait);
+  check(s.total == before, "premature periodic read");
+  s.put("a", 4);
+  s.now = 200;
+  f.catalog.recheckDue().wait(wait);
+  check(s.total == before + 6 && s.calls["read:cold"] == 0, "wrong periodic read set");
+  expect(f.get("a"), "a", 4);
+  f.catalog.recheckDue().wait(wait);
+  check(s.total == before + 6, "periodic check not rescheduled");
+}
+void failedBatch(kj::WaitScope& wait) {
+  Fixture f(wait, {6, 8, 100, 100, 1000, 200});
+  auto& s = f.store;
+  f.catalog.start({{writer, 17}}).wait(wait);
+  for (auto id : {"a", "b", "other", "untouched"}) {
+    s.put(id);
+    expect(f.get(id), id);
+  }
+  s.put("a", 2);
+  s.errors.insert("code:a");
+  rejects(f.catalog.refresh(changed("a", 2, 18)), wait);
+  expect(f.get("a"), "a");
+  check(f.catalog.applied().at(writer) == 17, "reported failed entry");
+
+  s.put("other", 2);
+  f.refresh({{{writer, 17}, {otherWriter, 1}}, {Change{{{"other", 2}}, {}, {}}}, false});
+  expect(f.get("other"), "other", 2);
+  check(f.catalog.applied() == Cursor{{writer, 17}, {otherWriter, 1}} && s.calls["read:a"] == 2,
+      "independent writer retried another writer's failed entry");
+
+  // Changes has no lower bound. A caller can supply the next batch alone.
+  s.errors.clear();
+  s.put("b", 2);
+  f.refresh(changed("b", 2, 19));
+  check(f.catalog.applied().at(writer) == 19 && s.calls["read:a"] == 3, "writer skipped failed tenant");
+  expect(f.get("a"), "a", 2);
+  expect(f.get("b"), "b", 2);
+  f.refresh(changed("b", 2, 20));
+  check(s.calls["read:a"] == 3 && s.calls["read:untouched"] == 1 && s.calls["read:default"] == 1,
+      "recovery did not retire or rechecked unrelated tenants");
+
+  // The later batch can finish even before the earlier failure arrives.
+  s.put("a", 3);
+  s.errors.insert("code:a");
+  auto gate = s.delay("code:a");
+  auto earlier = f.catalog.refresh(changed("a", 3, 21));
+  check(!earlier.poll(wait), "expected a suspended refresh");
+  s.put("b", 3);
+  f.refresh(changed("b", 3, 22));
+  expect(f.get("b"), "b", 3);
+  gate->fulfill();
+  rejects(kj::mv(earlier), wait);
+  s.errors.clear();
+  check(f.catalog.applied().at(writer) == 20, "overlap skipped earlier failure");
+  s.tenants.at("a").erase(3);
+  rejects(f.catalog.refresh(changed("b", 3, 23)), wait);
+  check(f.catalog.applied().at(writer) == 20, "retry forgot the minimum revision");
+  s.put("a", 3);
+  f.refresh(changed("b", 3, 23));
+  expect(f.get("a"), "a", 3);
+  check(f.catalog.applied().at(writer) == 23, "failed batch never recovered");
+}
+
+void overlap(kj::WaitScope& wait) {
+  Fixture f(wait);
+  auto& s = f.store;
+  f.start();
+  s.put("a");
+  s.put("b");
+  auto gate = s.delay("read:a");
+  std::optional<kj::Promise<Lookup>> first(f.catalog.byId("a"));
+  auto second = f.catalog.byId("a");
+  check(!second.poll(wait), "second load did not join the first");
+  first.reset();
+  auto third = f.catalog.byId("a");
+  check(!third.poll(wait) && s.calls["read:a"] == 1, "canceled leader dropped the shared load");
+  gate->fulfill();
+  check(expect(second.wait(wait), "a") == expect(third.wait(wait), "a"), "shared load split after cancellation");
+  expect(f.get("b"), "b");
+  s.put("a", 2);
+  s.put("b", 2);
+  auto delayed = s.delay("code:a");
+  auto earlier = f.catalog.refresh(changed("a", 2, 2));
+  check(!earlier.poll(wait), "refresh was not delayed");
+  f.refresh(changed("b", 2, 3));
+  f.refresh({{{otherWriter, 1}}, {}, false});
+  check(f.catalog.applied() == Cursor{{writer, 1}, {otherWriter, 1}}, "cursor jumped a pending batch");
+  f.catalog.evict();
+  delayed->fulfill();
+  earlier.wait(wait);
+  check(f.catalog.applied().at(writer) == 3, "finished batch lost its progress");
+  check(f.catalog.loadedIds() == std::vector<std::string>{"b", "default"}, "refresh undid an eviction");
+
+  // Invalidate a cold read while content is outstanding and cursor history
+  // has disappeared. No surviving entry identifies the tenant.
+  auto code = s.delay("code:a");
+  auto cold = f.catalog.byId("a");
+  check(!cold.poll(wait), "cold load did not stop at content");
+  s.deleted.insert("a");
+  f.refresh({{{writer, 50}}, {}, true});
+  code->fulfill();
+  error(cold.wait(wait), LookupError::NOT_FOUND);
+  error(f.get("a"), LookupError::NOT_FOUND);
+  check(f.catalog.applied().at(writer) == 50, "gap lost its new head");
+}
+
+void lateChanges(kj::WaitScope& wait) {
+  Fixture f(wait);
+  auto& s = f.store;
+  s.route("app", "*", "/app");
+  s.route("holder", "site.test", "/");
+  s.put("holder").hostnames["site.test"] = "new";
+  f.start();
+  auto gate = s.delay("code:app");
+  auto request = f.catalog.route("site.test", "/app");
+  check(!request.poll(wait), "fallback was not pending");
+  s.claim("holder", "site.test");
+  f.refresh(claimed("site.test"));
+  gate->fulfill();
+  expect(request.wait(wait), "holder");
+  check(s.candidates == std::vector<std::string>{"holder"}, "used an obsolete fallback");
+  s.errors.insert("claim:site.test");
+  s.errors.insert("read:holder");
+  expect(f.route("site.test", "/app"), "holder");
+
+  Fixture full(wait, {2, 0, 0, 10, 10, 100});
+  full.store.put("a");
+  full.store.put("b");
+  full.start();
+  auto a = expect(full.get("a"), "a");
+  auto slow = full.store.delay("code:b");
+  auto b = full.catalog.byId("b");
+  check(!b.poll(wait), "could not pause admission");
+  full.catalog.pin(a);
+  slow->fulfill();
+  error(b.wait(wait), LookupError::CACHE_FULL);
+  check(full.catalog.loadedIds() == std::vector<std::string>{"a", "default"}, "pin lost at publication");
+  full.catalog.unpin("a");
+  expect(full.get("b"), "b");
+}
+
+// Enumerate schedules with a real suspended read. A second request can
+// join it, hit the installed result, or start after removal. The two shard
+// releases are ordered, but eviction is free to land on either side.
+void schedules(kj::WaitScope& wait) {
+  enum Event { FIRST, SECOND, EVICT, ACQUIRE, DROP_ONE, DROP_LAST, DELETE_ID, REPLY };
+  std::array events{FIRST, SECOND, EVICT, ACQUIRE, DROP_ONE, DROP_LAST, DELETE_ID, REPLY};
+  unsigned tested = 0;
+  do {
+    auto before = [&](Event a, Event b) { return std::ranges::find(events, a) < std::ranges::find(events, b); };
+    if (!before(FIRST, SECOND) || !before(FIRST, REPLY) || !before(FIRST, DELETE_ID) ||
+        !before(ACQUIRE, DROP_ONE) || !before(DROP_ONE, DROP_LAST)) continue;
+    Fixture f(wait);
+    auto& s = f.store;
+    s.put("owned");
+    s.put("a");
+    f.start();
+    auto late = s.delay("read:a");
+    std::optional<kj::Promise<Lookup>> one, two;
+    unsigned pins = 0;
+    bool deleted = false, replied = false;
+    auto contains = [&](const std::string& id) {
+      auto ids = f.catalog.loadedIds();
+      return std::ranges::find(ids, id) != ids.end();
+    };
+    for (auto event : events) {
+      auto calls = s.total;
+      switch (event) {
+        case FIRST:
+          one.emplace(f.catalog.byId("a"));
+          check(!one->poll(wait) && s.total == calls + 1, "first load did not stop at read");
+          break;
+        case SECOND:
+          two.emplace(f.catalog.byId("a"));
+          if (!deleted && !replied) {
+            check(!two->poll(wait) && s.total == calls, "second request raced the shared load");
+          } else {
+            if (deleted) error(two->wait(wait), LookupError::NOT_FOUND);
+            else expect(two->wait(wait), "a");
+            two.reset();
+          }
+          break;
+        case EVICT:
+          f.catalog.evict();
+          check(s.total == calls, "eviction read storage");
+          break;
+        case ACQUIRE: {
+          auto owned = expect(f.get("owned"), "owned");
+          f.catalog.pin(owned);
+          f.catalog.pin(owned);
+          pins = 2;
+          break;
+        }
+        case DROP_ONE:
+        case DROP_LAST:
+          f.catalog.unpin("owned");
+          --pins;
+          break;
+        case DELETE_ID: {
+          deleted = true;
+          s.deleted.insert("a");
+          auto needed = contains("a") || !replied;
+          f.refresh(changed("a", 2));
+          check(s.total == calls + needed, "deletion read outside the affected set");
+          break;
+        }
+        case REPLY:
+          late->fulfill();
+          replied = true;
+          for (auto* request : {&one, &two}) {
+            if (!*request) continue;
+            if (deleted) error((*request)->wait(wait), LookupError::NOT_FOUND);
+            else expect((*request)->wait(wait), "a");
+          }
+          break;
+      }
+      check(contains("default") && (!pins || contains("owned")), "eviction while owned");
+      check(!deleted || !contains("a"), "stale completion resurrected tenant");
+    }
+    error(f.get("a"), LookupError::NOT_FOUND);
+    ++tested;
+  } while (std::next_permutation(events.begin(), events.end()));
+  check(tested == 1680, "incomplete load schedules");
+}
+
+// A miss can finish before the claim, race it, or start after it. With a
+// preloaded pending pair, claiming the host changes no manifest revision.
+void claimSchedules(kj::WaitScope& wait) {
+  enum Event { START, JOIN, CLAIM, REPLY };
+  for (bool warm : {false, true}) {
+    std::array events{START, JOIN, CLAIM, REPLY};
+    unsigned tested = 0;
+    do {
+      auto start = std::ranges::find(events, START);
+      if (start > std::ranges::find(events, JOIN) || start > std::ranges::find(events, REPLY)) continue;
+      Fixture f(wait);
+      auto& s = f.store;
+      s.route("app", "site.test", "/");
+      s.tenants.at("app").at(1).hostnames["site.test"] = "new";
+      f.start();
+      if (warm) expect(f.get("app"), "app");
+      kj::Own<kj::PromiseFulfiller<void>> late;
+      std::optional<kj::Promise<Lookup>> one, two;
+      bool claimedAlready = false, replied = false;
+      for (auto event : events) {
+        switch (event) {
+          case START:
+            if (!claimedAlready) late = s.delay("claim:site.test");
+            one.emplace(f.catalog.route("site.test", "/"));
+            if (!claimedAlready) check(!one->poll(wait), "miss did not stop before claim");
+            break;
+          case JOIN: {
+            auto calls = s.total;
+            two.emplace(f.catalog.route("site.test", "/"));
+            if (!claimedAlready && !replied) {
+              check(!two->poll(wait) && s.total == calls, "claim reads not shared");
+            } else {
+              if (claimedAlready) expect(two->wait(wait), "app");
+              else error(two->wait(wait), LookupError::NOT_FOUND);
+              two.reset();
+            }
+            break;
+          }
+          case CLAIM:
+            s.claim("app", "site.test");
+            f.refresh(claimed("site.test"));
+            claimedAlready = true;
+            break;
+          case REPLY:
+            if (late) late->fulfill();
+            for (auto* request : {&one, &two}) {
+              if (!*request) continue;
+              if (claimedAlready) expect((*request)->wait(wait), "app");
+              else error((*request)->wait(wait), LookupError::NOT_FOUND);
+            }
+            replied = true;
+            break;
+        }
+      }
+      expect(f.route("site.test", "/"), "app");
+      auto calls = s.total;
+      expect(f.route("site.test", "/"), "app");
+      check(s.total == calls && s.calls["read:app"] == 1 + warm, "owner not installed exactly once");
+      ++tested;
+    } while (std::next_permutation(events.begin(), events.end()));
+    check(tested == 8, "incomplete claim schedules");
+  }
+}
+}  // namespace
+
+int main() {
+  kj::EventLoop loop;
+  kj::WaitScope wait(loop);
+  histories(wait);
+  readRaces(wait);
+  routing(wait);
+  hostChanges(wait);
+  misses(wait);
+  capacity(wait);
+  publication(wait);
+  missingVersion(wait);
+  registrations(wait);
+  reconciliation(wait);
+  failedBatch(wait);
+  overlap(wait);
+  lateChanges(wait);
+  schedules(wait);
+  claimSchedules(wait);
+}
