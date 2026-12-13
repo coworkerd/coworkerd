@@ -142,7 +142,9 @@ manifest revision:
 2. Commit: create revision "last plus one" only if absent. The create of the next revision commits the
    entire change. Each computation carries the writer's value of section 7.1 and a fresh random 128-bit
    value so the writer can recognise its own bytes. If the reply is lost, the writer reads the revision
-   back. Absence leaves the attempt unresolved. A retry of that create uses the same bytes.
+   back. A retry of an unresolved create uses the same bytes. If the store rejects the retry because
+   the revision exists, the writer reads it back and applies the checks below. The original create may
+   have succeeded. An absent revision or an inconclusive read leaves the attempt unresolved.
 
    After a successful create or a read-back that finds the revision, even with different bytes, the writer
    checks its position before computing anything again. It lists names strictly after the attempted revision
@@ -240,9 +242,13 @@ Claims need no cleanup.
 - Deleting a tenant: a revision marks it as being deleted and it stops serving (a tenant without a manifest has
   nothing to mark); each of its namespaces is deleted (section 9); its credentials are removed;
   `tenant-ids/<id>.deleted` is created; its directory is removed. The registration and the mark stay. Each step
-  can be repeated after an interruption. Deletion revisits permanently marked ids and removes any late
-  tenant or credential objects. The mark takes effect immediately. Physical cleanup converges after the
-  last outstanding write arrives.
+  can be repeated after an interruption. The mark takes effect immediately.
+- Deletion revisits permanently marked tenant ids and removes late tenant and credential objects. It also
+  checks namespace registrations by tenant id, even when no manifest remains. For each matching namespace
+  with a deletion mark, stored data or unfinished uploads, it resumes section 9 at step 2. The permanent
+  tenant mark replaces the manifest edits in steps 1 and 5. Unmarked registrations with no data or
+  unfinished uploads still follow the orphan checks in section 6.1. Physical cleanup converges after
+  the last outstanding write arrives.
 
 ## 7. How nodes learn of changes
 
