@@ -113,8 +113,8 @@ struct Covers {
     static Replacements forPage(std::span<const ListedFile> files) {
       Replacements result;
       for (const auto& item : files) {
-        if (item.file.kind != File::SMALL_LOG) continue;
-        result.first = std::min(result.first, item.file.start);
+        auto start = item.file.kind == File::SMALL_LOG ? item.file.start : item.file.end;
+        result.first = std::min(result.first, start);
         result.last = std::max(result.last, item.file.end);
       }
       return result;
@@ -143,12 +143,16 @@ struct Rules {
     std::vector<Decision> result;
     for (const auto& item : files) {
       const auto& f = item.file;
-      auto age = [&](uint64_t position) {
+      auto age = [&](uint64_t position, bool endpoint = false) {
         auto answer = Age::KEPT;
         for (const auto& cover : state.replacements) {
           const auto& c = cover.file;
-          if (c.kind == File::MERGED_LOG && f.kind != File::SMALL_LOG) continue;
-          if (c.start > position || c.end < position || (f.kind == File::SNAPSHOT && f.end == c.end)) continue;
+          if (c.start > position || c.end < position) continue;
+          if (f.kind != File::SMALL_LOG) {
+            if (endpoint && c.end == position) continue;
+            if (!endpoint && (c.kind == File::MERGED_LOG ||
+                (f.kind == File::SNAPSHOT && f.end == c.end))) continue;
+          }
           auto start = cover.lastModifiedUnixMs;
           auto now = cover.pageDateUnixMs;
           if (!start || now < start) answer = Age::UNKNOWN;
@@ -156,9 +160,9 @@ struct Rules {
         }
         return answer;
       };
-      auto endpoint = age(f.end);
-      if (endpoint == Age::KEPT) continue;
-      auto range = endpoint;
+      auto endpoint = age(f.end, true);
+      auto range = age(f.end);
+      if (endpoint == Age::KEPT && range == Age::KEPT) continue;
       if (f.kind == File::SMALL_LOG) {
         for (auto pos = f.start; pos < f.end; ++pos) {
           if (age(pos) != Age::EXPIRED) {
@@ -296,9 +300,10 @@ void latePartnerLog(kj::WaitScope& wait) {
   lookup({split}, 109, 120, false);
   lookup({split}, 110, 119, true);
 
-  // An expired small-log end must not hide a retained merge at the same end.
+  // A retained merge at 65 cannot reopen 65 once [65,128] reaches retention.
   const ListedFile sameEnd{{File::MERGED_LOG, 1, 65, {1, 1}}, 15, 0};
-  lookup({split, sameEnd}, 109, 120, true);
+  lookup({split, sameEnd}, 109, 119, true);
+  lookup({split, sameEnd}, 109, 120, false);
 
   Store immediate;
   for (int i = 0; i < 2; ++i) immediate.page({single, left, right}, 20);
@@ -311,24 +316,42 @@ void latePartnerLog(kj::WaitScope& wait) {
   lookup({split}, 109, 119, false);
 }
 
-void adjacentRange(kj::WaitScope& wait) {
-  // Even an aged successor starting at 66 leaves the end at 65 intact.
-  const ListedFile next{{File::MERGED_LOG, 66, 128, {1, 1}}, 20, 0};
-  for (auto type : {File::MERGED_LOG, File::SNAPSHOT}) {
-    const ListedFile prefix{{type, 1, 65, {1, 1}}, 1, 0};
+void delayedFile(kj::WaitScope& wait) {
+  const ListedFile cut{{File::CUT, 129, 129, {1, 2}}, 8, 0};
+  const ListedFile all{{File::MERGED_LOG, 1, 128, {1, 2}}, 20, 0};
+  auto lookup = [&](std::vector<ListedFile> files, uint64_t now, bool available) {
     Store store;
-    for (int i = 0; i < 2; ++i) store.page({prefix, next}, 120);
+    for (int i = 0; i < 2; ++i) store.page(files, now);
     Bookmark exact{database, 65, 65};
     auto point = store.lookup(wait, 650);
     auto direct = store.lookup(wait, exact);
-    check(point && direct && point->resolved == exact && direct->resolved == exact,
-        "an adjacent range cannot expire the preceding endpoint");
+    check(available ? point && point->resolved == exact : !point, "wrong timestamp after replacement");
+    check(available ? direct && direct->resolved == exact : !direct, "wrong bookmark after replacement");
+    Bookmark end{database, 128, 128};
+    auto latest = store.lookup(wait, end);
+    auto timed = store.lookup(wait, 1280);
+    check(latest && timed && latest->resolved == end && timed->resolved == end,
+        "the covering merge still supplies its end");
+  };
+  std::vector<ListedFile> before{cut, all, {{File::SMALL_LOG, 1, 3, {1, 1}}, 1, 0}};
+  for (uint64_t n = 4; n <= 65; ++n) before.push_back({{File::SMALL_LOG, n, n, {1, 1}}, 2, 0});
+  before.push_back({{File::SMALL_LOG, 66, 128, {1, 1}}, 3, 0});
+  lookup(before, 119, true);
+  lookup(before, 120, false);
+  lookup({cut, all}, 120, false);
+  for (auto type : {File::SNAPSHOT, File::MERGED_LOG}) {
+    const ListedFile late{{type, 1, 65, {1, 1}}, 121, 0};
+    lookup({cut, all, late}, 121, false);
+    // At 65 the covering merge needs the prefix for replay, but its
+    // start still expires 65. At 66 it no longer spans that point.
+    lookup({late, {{File::MERGED_LOG, 65, 128, {1, 1}}, 20, 0}}, 121, false);
+    lookup({late, {{File::MERGED_LOG, 66, 128, {1, 1}}, 20, 0}}, 121, true);
   }
 }
 
 void replayOnly(kj::WaitScope& wait) {
   // The small log still supplies position 1. Its end has aged out under
-  // [2,4], which is too late for a lookup at 3. The merge [3,3] is kept.
+  // [2,4]. The merge [3,3] survives but cannot supply position 3 either.
   const ListedFile bridge{{File::SMALL_LOG, 1, 2, {1, 1}}, 1, 0};
   const ListedFile covering{{File::MERGED_LOG, 2, 4, {1, 1}}, 10, 0};
   const ListedFile third{{File::MERGED_LOG, 3, 3, {1, 1}}, 5, 0};
@@ -336,17 +359,33 @@ void replayOnly(kj::WaitScope& wait) {
   for (int i = 0; i < 2; ++i) store.page({bridge, covering, third}, 110);
   check(!store.lookup(wait, 20) && !store.lookup(wait, Bookmark{database, 2, 2}),
       "an intermediate log cannot supply its expired end");
-  Bookmark exact{database, 3, 3};
-  auto point = store.lookup(wait, 30);
+  const Bookmark inside{database, 3, 3};
+  check(!store.lookup(wait, 30) && !store.lookup(wait, inside), "a merge cannot reopen an expired position");
+  Bookmark exact{database, 4, 4};
+  auto point = store.lookup(wait, 40);
   auto direct = store.lookup(wait, exact);
   check(point && direct && point->resolved == exact && direct->resolved == exact,
       "a retained intermediate log can reach a later merge");
+
+  // A covering merge that starts at 2 cannot supply position 1.
+  // With no small logs, each of these files is the only possible prefix.
+  for (auto type : {File::MERGED_LOG, File::SNAPSHOT}) {
+    const ListedFile prefix{{type, 1, 2, {1, 1}}, 111, 0};
+    Store kept;
+    for (int i = 0; i < 2; ++i) kept.page({prefix, covering}, 111);
+    check(!kept.lookup(wait, 20) && !kept.lookup(wait, Bookmark{database, 2, 2}),
+        "the prefix cannot reopen an expired position");
+    auto end = kept.lookup(wait, exact);
+    check(end && end->resolved == exact, "expiring a position must preserve the replay prefix");
+  }
 
   // Once [1] also expires the entire small log must disappear from replay.
   const ListedFile prefix{{File::MERGED_LOG, 1, 1, {1, 1}}, 10, 0};
   Store expired;
   for (int i = 0; i < 2; ++i) expired.page({bridge, prefix, covering, third}, 110);
-  check(!expired.lookup(wait, exact), "a fully expired log cannot bridge a gap");
+  check(!expired.lookup(wait, inside), "a fully expired log cannot bridge a gap");
+  auto latest = expired.lookup(wait, exact);
+  check(latest && latest->resolved == exact, "replay through the replacement prefix");
   check(std::ranges::find(expired.inspected, bridge.file) == expired.inspected.end(),
       "a fully expired log must not be read");
 }
@@ -648,7 +687,7 @@ int main() {
   kj::WaitScope wait(loop);
   pageOrders();
   latePartnerLog(wait);
-  adjacentRange(wait);
+  delayedFile(wait);
   replayOnly(wait);
   retention(wait);
   requests(wait);
