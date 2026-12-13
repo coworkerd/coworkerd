@@ -12140,7 +12140,7 @@ private:
   std::unique_ptr<AcceptingSocketRegistration> socket;
 };
 
-class GatewayService final: public coworkerd::SelectedIngressOwner, public kj::HttpServerCallbacks {
+class GatewayService final: public coworkerd::SelectedIngressOwner {
 public:
   GatewayService(
       ServerCore& server,
@@ -12151,10 +12151,6 @@ public:
       const kj::HttpHeaderTable& headerTable)
       : server(server), peerForwarder(peerForwarder), forwarder(forwarder), trials(trials), logs(logs),
         headerTable(headerTable), assets(server.assetLayer(headerTable)) {}
-
-  // A draining Server closes each connection after its response: clients stop reusing
-  // connections to it, so none is open when the ingress closes.
-  bool shouldClose() override { return server.draining(); }
 
   kj::Promise<void> request(
       kj::HttpMethod method,
@@ -14244,6 +14240,7 @@ constexpr auto NODE_FORWARDING_LOOPS_OVERRIDE = "COWORKERD_FORWARDING_LOOPS_FOR_
 unsigned nodeForwardingLoopCount() {
   const auto configured = environmentUnsigned(
       NODE_FORWARDING_LOOPS_OVERRIDE, UINT64_MAX, coworkerd::MAX_NODE_FORWARDING_LOOPS);
+  KJ_REQUIRE(configured != 0, "at least one forwarding loop is required", NODE_FORWARDING_LOOPS_OVERRIDE);
   if (configured != UINT64_MAX) return configured;
   return std::min(coworkerd::availableProcessCpus(), coworkerd::MAX_NODE_FORWARDING_LOOPS);
 }
@@ -14390,7 +14387,7 @@ int run(Launch launch) {
             << jsonEscape(launch.ignoredBindingAddress) << "\",\"ignoredSourceAddress\":\"" << jsonEscape(launch.ignoredSourceAddress)
             << "\"}" << std::endl;
   auto bindingAddresses = bindingLoopAddresses;
-  if (!bindingAddresses.empty()) bindingAddresses.insert(bindingAddresses.begin(), bindingSocketAddress);
+  bindingAddresses.insert(bindingAddresses.begin(), bindingSocketAddress);
   coworkerd::ProcessPool runtime(serverConfig.processPool,
       stackDirectory.string(), bindingSocketAddress, sourceSocketAddress, *io.provider, io.unixEventPort,
       *headerTable, suspects, serverConfig.memoryBudgetBytes, std::move(bindingAddresses));
@@ -14718,20 +14715,8 @@ int run(Launch launch) {
       });
   SourceService source(server, *io.lowLevelProvider, timer, *headerTable);
   server.addStateSection("tenantLogPosts", [&source]() { return source.logJson(); });
-  kj::HttpServer httpServer(timer, *headerTable, gateway,
-      {.callbacks = gateway, .cancelHttpOnClientDisconnect = true});
   kj::HttpServer bindingServer(timer, *headerTable, bindingRpc);
-  kj::HttpServer peerServer(timer, *headerTable, [&](kj::AsyncIoStream& connection) -> kj::Own<kj::HttpService> {
-    return kj::heap<coworkerd::SqlHttpCancellation>(
-        seedPeer, connection, coworkerd::SqlHttpCancellation::Route::PEER);
-  });
-  // Without forwarding loops the peers' sessions are accepted here; the durable log's go on to its loop. The table
-  // outlives the log's thread.
-  coworkerd::RoutedPeerListener peerListening(peerServer, {purposeRouter, inboundBudget, invocationSockets,
-      std::shared_ptr<const kj::HttpHeaderTable>(std::shared_ptr<void>(), headerTable.get()),
-      [&seedPeer](kj::AsyncIoStream& connection) -> kj::Own<kj::HttpService> {
-        return kj::heap<coworkerd::SqlHttpCancellation>(seedPeer, connection, coworkerd::SqlHttpCancellation::Route::PEER);
-      }});
+  kj::HttpServer peerServer(timer, *headerTable, peerRpc);
   kj::HttpServer sourceServer(timer, *headerTable, source, {.callbacks = source});
   kj::HttpServer egressServer(timer, *headerTable, egress);
 
@@ -14742,11 +14727,6 @@ int run(Launch launch) {
   } controlPeerErrors;
   kj::TaskSet controlPeerTasks(controlPeerErrors);
 
-  kj::Own<kj::ConnectionReceiver> httpListener;
-  if (forwardingCount == 0) {
-    httpListener = coworkerd::newInvocationListener(listenPlan->listenIngressOnControl(*io.lowLevelProvider),
-        server.placementConfig().ingressKeepalive, timer, invocationSockets, coworkerd::InvocationSocket::INGRESS);
-  }
   auto bindingAddress =
       io.provider->getNetwork().parseAddress(bindingSocketAddress.c_str()).wait(waitScope);
   auto sourceAddress =
@@ -14754,11 +14734,6 @@ int run(Launch launch) {
   auto peerAddressText = server.placementConfig().peerListenAddress;
   auto bindingListener = coworkerd::newInvocationListener(bindingAddress->listen(),
       std::nullopt, timer, invocationSockets, coworkerd::InvocationSocket::BINDING);
-  kj::Own<kj::ConnectionReceiver> peerListener;
-  if (forwardingCount == 0) {
-    peerListener = coworkerd::newInvocationListener(listenPlan->listenPeerOnControl(*io.lowLevelProvider),
-        std::nullopt, timer, invocationSockets, coworkerd::InvocationSocket::PEER_INBOUND);
-  }
   auto sourceListener = sourceAddress->listen();
   kj::Own<kj::ConnectionReceiver> egressListener;
   if (egressOn) {
@@ -14777,7 +14752,10 @@ int run(Launch launch) {
   std::unique_ptr<coworkerd::ForwardingLoops> forwarding;
   DrainController drain(server, runtime, *membership, shards, logPort, alarmSchedule, timer,
       server.placementConfig().drainAnnounceDelayMsForTest,
-      [&]() { return forwarding ? forwarding->drain() : httpServer.drain(); },
+      [&]() -> kj::Promise<void> {
+        // An identity or root fence can start draining before the listeners start.
+        return forwarding ? forwarding->drain() : kj::Promise<void>(kj::READY_NOW);
+      },
       [&]() { if (forwarding) forwarding->cutIngressAssets(); });
   // Another process holds this node's id: it writes the node's usage objects from now on, this one none (not even the
   // drain's last flush), then this one drains and exits.
@@ -14836,40 +14814,37 @@ int run(Launch launch) {
     server.onSummaryChange({});
   });
 
-  if (forwardingCount != 0) {
-    purposeRouter->setOwner(coworkerd::PEER_PURPOSE_CONTROL, controlInbox);
-    coworkerd::ForwardingPeerConfig peerConfig;
-    peerConfig.memberDirectory = &membership->memberDirectoryPublication();
-    peerConfig.peerAuth = &peerAuth;
-    peerConfig.inboundBudget = inboundBudget;
-    peerConfig.purposeRouter = purposeRouter;
-    peerConfig.peerInvocationMailbox = peerInvocationMailbox;
-    auto peerObjectMailbox = std::make_shared<coworkerd::SelectedIngressMailbox>();
-    peerConfig.peerObjectMailbox = peerObjectMailbox;
-    peerConfig.newObjectCallerLease = coworkerd::newObjectCallerLease;
-    peerConfig.advertisedCapabilities = peerCapabilities;
-    auto memoryBudget = runtime.invocationMemoryBudget();
-    peerConfig.createPeerControl = [&server, &peerForwarder, &durable, &logPort, &httpOverCapnpFactory,
-        &headerTable, &peerAuth, &seedPeer, peerInvocationMailbox, peerObjectMailbox, memoryBudget]() {
-      return rpc::PeerControl::Client(kj::heap<PeerControlServer>(
-          server, peerForwarder, durable, logPort, httpOverCapnpFactory, *headerTable,
-          peerAuth, seedPeer, peerInvocationMailbox, peerObjectMailbox, memoryBudget));
-    };
-    forwarding = std::make_unique<coworkerd::ForwardingLoops>(*io.lowLevelProvider, gateway,
-        httpOverCapnpFactory, desiredState->ingressRoutingPublication(),
-        std::move(listenPlan), forwardingCount, server.placementConfig().ingressKeepalive, invocationSockets,
-        runtime.invocationMemoryBudget(), &bindingRpc, bindingLoopAddresses, std::move(peerConfig),
-        environmentUnsigned("COWORKERD_FORWARDING_HEADER_FOR_TEST", 0, 1) == 1,
-        coworkerd::ForwardingAssetConfig{server.assetReader(), server.assetStatistics(), server.assetTtlMs()},
-        server.webSockets().frameBudget());
-    peerForwarder.setExtraMessageCounts([&forwarding]() {
-      return forwarding ? std::pair{forwarding->peerMessagesSent(), forwarding->peerMessagesReceived()}
-                        : std::pair<uint64_t, uint64_t>{0, 0};
-    });
-    server.setForwardingPeerConnections([&forwarding]() {
-      return forwarding ? forwarding->peerConnectionsJson() : std::string("{}");
-    });
-  }
+  purposeRouter->setOwner(coworkerd::PEER_PURPOSE_CONTROL, controlInbox);
+  coworkerd::ForwardingPeerConfig peerConfig;
+  peerConfig.memberDirectory = &membership->memberDirectoryPublication();
+  peerConfig.peerAuth = &peerAuth;
+  peerConfig.inboundBudget = inboundBudget;
+  peerConfig.purposeRouter = purposeRouter;
+  peerConfig.peerInvocationMailbox = peerInvocationMailbox;
+  auto peerObjectMailbox = std::make_shared<coworkerd::SelectedIngressMailbox>();
+  peerConfig.peerObjectMailbox = peerObjectMailbox;
+  peerConfig.newObjectCallerLease = coworkerd::newObjectCallerLease;
+  peerConfig.advertisedCapabilities = peerCapabilities;
+  auto memoryBudget = runtime.invocationMemoryBudget();
+  peerConfig.createPeerControl = [&server, &peerForwarder, &durable, &logPort, &httpOverCapnpFactory,
+      &headerTable, &peerAuth, &seedPeer, peerInvocationMailbox, peerObjectMailbox, memoryBudget]() {
+    return rpc::PeerControl::Client(kj::heap<PeerControlServer>(
+        server, peerForwarder, durable, logPort, httpOverCapnpFactory, *headerTable,
+        peerAuth, seedPeer, peerInvocationMailbox, peerObjectMailbox, memoryBudget));
+  };
+  forwarding = std::make_unique<coworkerd::ForwardingLoops>(*io.lowLevelProvider, gateway,
+      httpOverCapnpFactory, desiredState->ingressRoutingPublication(),
+      std::move(listenPlan), forwardingCount, server.placementConfig().ingressKeepalive, invocationSockets,
+      runtime.invocationMemoryBudget(), &bindingRpc, bindingLoopAddresses, std::move(peerConfig),
+      environmentUnsigned("COWORKERD_FORWARDING_HEADER_FOR_TEST", 0, 1) == 1,
+      coworkerd::ForwardingAssetConfig{server.assetReader(), server.assetStatistics(), server.assetTtlMs()},
+      server.webSockets().frameBudget());
+  peerForwarder.setExtraMessageCounts([&forwarding]() {
+    return std::pair{forwarding->peerMessagesSent(), forwarding->peerMessagesReceived()};
+  });
+  server.setForwardingPeerConnections([&forwarding]() {
+    return forwarding->peerConnectionsJson();
+  });
   KJ_DEFER(peerForwarder.setExtraMessageCounts({}));
   KJ_DEFER(server.setForwardingPeerConnections({}));
   std::cout << "[server] ready http=" << launch.listenAddress
@@ -14879,23 +14854,16 @@ int run(Launch launch) {
             << " egress=" << (egressOn ? "unix:" + egressSocket : std::string("off"))
             << " threadedExecutable=" << serverConfig.processPool.threadedExecutable << std::endl;
 
-  auto ingress = [&]() -> kj::Promise<void> {
-    if (forwarding) {
-      return forwarding->run(timer)
-          .exclusiveJoin(drain.started().then([&]() -> kj::Promise<void> {
-        forwarding->beginDrain();
-        return kj::NEVER_DONE;
-      })).exclusiveJoin(drain.ingressClosed().then([&]() -> kj::Promise<void> {
-        forwarding->stopAccepting();
-        return kj::NEVER_DONE;
-      }));
-    }
-    return httpServer.listenHttp(*httpListener).exclusiveJoin(drain.ingressClosed())
-        .then([&httpListener]() -> kj::Promise<void> { httpListener = nullptr; return kj::NEVER_DONE; });
-  }();
-  auto peerService = forwarding
-      ? drainControlPeerInbox(*io.lowLevelProvider, peerServer, peerRpc, *headerTable, *controlInbox, controlPeerTasks)
-      : peerListening.listen(*peerListener);
+  auto ingress = forwarding->run(timer)
+      .exclusiveJoin(drain.started().then([&]() -> kj::Promise<void> {
+    forwarding->beginDrain();
+    return kj::NEVER_DONE;
+  })).exclusiveJoin(drain.ingressClosed().then([&]() -> kj::Promise<void> {
+    forwarding->stopAccepting();
+    return kj::NEVER_DONE;
+  }));
+  auto peerService = drainControlPeerInbox(
+      *io.lowLevelProvider, peerServer, peerRpc, *headerTable, *controlInbox, controlPeerTasks);
   ingress.exclusiveJoin(bindingServer.listenHttp(*bindingListener))
       .exclusiveJoin(kj::mv(peerService))
       .exclusiveJoin(sourceServer.listenHttp(*sourceListener))

@@ -1122,7 +1122,6 @@ kj::Promise<void> drainMockHandoffInbox(kj::LowLevelAsyncIoProvider& provider, k
 void testPurposeAndBudget() {
   // Part 1: Inbound session budget & descriptor math.
   {
-    KJ_REQUIRE(coworkerd::forwardingFixedDescriptors(0) == 0);
     KJ_REQUIRE(coworkerd::forwardingFixedDescriptors(1) == 7);
     KJ_REQUIRE(coworkerd::forwardingFixedDescriptors(2) == 16);
     KJ_REQUIRE(coworkerd::PEER_INBOUND_STEADY_PER_PEER == 18);

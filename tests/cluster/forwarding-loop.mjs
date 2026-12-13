@@ -47,10 +47,9 @@ export async function forwardingLoopWebSocket(cluster) {
 
 // Forwarded Worker A has no background work of its own and calls Service B,
 // which registers a 2-second ctx.waitUntil() write. The write must still land
-// after A finishes and releases its runtime lease capability, both with
-// COWORKERD_FORWARDING_LOOPS_FOR_TEST=0 and =2.
-export async function forwardedChildWaitUntil(cluster, loops) {
-  const tenant = await cluster.tenant(`fwd-child-wait-${loops}`);
+// after A finishes and releases its runtime lease capability.
+export async function forwardedChildWaitUntil(cluster) {
+  const tenant = await cluster.tenant('fwd-child-wait');
   await cluster.deploy(tenant, 'service-b', `
     import { DurableObject } from 'cloudflare:workers';
     export class DrainMarkers extends DurableObject {
@@ -126,26 +125,21 @@ export async function forwardedChildWaitUntil(cluster, loops) {
     signal: AbortSignal.any([cluster.signal, AbortSignal.timeout(15_000)]),
   });
   assert.equal(response.status, 200);
-  if (loops > 0) {
-    const loopHeader = response.headers.get('x-coworkerd-forwarding-loop');
-    assert.match(loopHeader ?? '', new RegExp(`^[0-${loops - 1}]$`));
-  }
+  assert.match(response.headers.get('x-coworkerd-forwarding-loop') ?? '', /^[01]$/);
   const body = await response.json();
   assert.equal(body.execNode, home, `worker-a must be forwarded from ${ingress} to ${home}`);
   assert.equal(body.child, 'child-started');
-  if (loops > 0) {
-    const [homeState, ingressState] = await Promise.all([cluster.state(home), cluster.state(ingress)]);
-    assert.ok(homeState.processes.invocationDescriptors.peerInbound >= 1,
-      `${home} must hold an inbound peer session: ${JSON.stringify(homeState.processes.invocationDescriptors)}`);
-    assert.ok(homeState.peerInbound.activeSessions >= 1,
-      `${home} must report an active inbound peer session: ${JSON.stringify(homeState.peerInbound)}`);
-    assert.ok(homeState.peerInbound.nativeGrants >= 1,
-      `${home} must deliver the forwarded request grant to a loop: ${JSON.stringify(homeState.peerInbound)}`);
-    assert.equal(homeState.peerInbound.legacyFallbacks, 0,
-      `${home} must not take CONTROL LEGACY for forwarded worker-a: ${JSON.stringify(homeState.peerInbound)}`);
-    assert.ok(ingressState.processes.invocationDescriptors.peerOutbound >= 1,
-      `${ingress} must hold an outbound loop peer session: ${JSON.stringify(ingressState.processes.invocationDescriptors)}`);
-  }
+  const [homeState, ingressState] = await Promise.all([cluster.state(home), cluster.state(ingress)]);
+  assert.ok(homeState.processes.invocationDescriptors.peerInbound >= 1,
+    `${home} must hold an inbound peer session: ${JSON.stringify(homeState.processes.invocationDescriptors)}`);
+  assert.ok(homeState.peerInbound.activeSessions >= 1,
+    `${home} must report an active inbound peer session: ${JSON.stringify(homeState.peerInbound)}`);
+  assert.ok(homeState.peerInbound.nativeGrants >= 1,
+    `${home} must deliver the forwarded request grant to a loop: ${JSON.stringify(homeState.peerInbound)}`);
+  assert.equal(homeState.peerInbound.legacyFallbacks, 0,
+    `${home} must not take CONTROL LEGACY for forwarded worker-a: ${JSON.stringify(homeState.peerInbound)}`);
+  assert.ok(ingressState.processes.invocationDescriptors.peerOutbound >= 1,
+    `${ingress} must hold an outbound loop peer session: ${JSON.stringify(ingressState.processes.invocationDescriptors)}`);
 
   await eventually('service-b waitUntil write arrives after two seconds', async () => {
     const markers = json(await request(cluster.urls[ingress], `${bPath}/markers`), 200, 'read DrainMarkers');

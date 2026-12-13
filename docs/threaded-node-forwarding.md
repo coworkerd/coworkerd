@@ -4,8 +4,9 @@
 The accepting loop owns the public connection, selects the route and handles ordinary HTTP transport.
 Each loop has its own Binding endpoint and peer sessions. The control loop still decides placement and
 admission and manages membership, deployments and shard ownership. The [durable log](durable-log-loop.md#35-peers)
-has its own loop and peer sessions. [#439](https://github.com/coworkerd/coworkerd/issues/439) tracks the
-remaining work, including removal of the temporary adapters.
+has its own loop and peer sessions. [#439](https://github.com/coworkerd/coworkerd/issues/439) covers the
+forwarding loop rollout and the removal of the zero-loop ingress path. Private adapters still serve the
+compatibility paths that require the control loop.
 
 With one forwarding loop per CPU, a comparable four-vCPU node is expected to serve **1,000–1,400 one-row reads/s from one warm database**. In #94 a single forwarding thread capped this path at about 740 reads/s. Removing that shared cap exposes the database's own home as the next single-database limit. Its busiest thread took 0.631 ms CPU per read in #151, equivalent to about 1,580 reads/s at one full core. The lower estimated product range allows for CPU shared with forwarding and the ordinary process. [Database throughput study](database-throughput.md) · [Product profile](node-main-thread-profile.md#dispatch-descriptor-cpu) · [Separate home profile #195](https://github.com/coworkerd/coworkerd/issues/195)
 
@@ -292,7 +293,9 @@ The earlier #213 measurements timed apply only. The original pre-publication cod
 
 ### Dedicated ingress loops
 
-By default, the node starts one forwarding loop per available logical CPU, up to 16. On Linux the count follows process affinity and cgroup v2 CPU quotas, rounded up. During the transition, tests can select the old control path with `COWORKERD_FORWARDING_LOOPS_FOR_TEST=0` until that path is removed. Component tests exercise one, two and four forwarding loops with a port assigned to the first listener by the kernel. Each loop owns its KJ context, public HTTP server, listener and accepted client connections until close. Linux binds a reuse-port listener per thread. The macOS fallback registers duplicates of the same listening socket. Tests set `COWORKERD_FORWARDING_HEADER_FOR_TEST=1` to enable the `X-Coworkerd-Forwarding-Loop` diagnostic header for connection-affinity assertions.
+By default, the node starts one forwarding loop per available logical CPU, up to 16. On Linux the count follows process affinity and cgroup v2 CPU quotas, rounded up. Component tests exercise one, two and four forwarding loops with a port assigned to the first listener by the kernel. Each loop owns its KJ context, public HTTP server, listener and accepted client connections until close. Linux binds a reuse-port listener per thread. The macOS fallback registers duplicates of the same listening socket. Tests set `COWORKERD_FORWARDING_HEADER_FOR_TEST=1` to enable the `X-Coworkerd-Forwarding-Loop` diagnostic header for connection-affinity assertions.
+
+The management state reports the loops' outgoing peer sessions in `forwardingPeerConnections`.
 
 A private socket pair per loop adapts requests back to the control-owned Gateway. The Gateway still runs route selection, admission and the existing Worker and peer relay, including #218's local HTTP path. Each side constructs and destroys its own KJ streams and Cap’n Proto capabilities. The adapter moves public HTTP framing and client I/O onto the forwarding loop. While it is in use, dispatch still depends on control progress and streaming crosses the private channel. Native placement, generation-scoped execution connections and removal of the temporary adapter are separate steps. Drain closes every forwarding listener before draining the accepted HTTP connections, with the control loop still available to complete their requests.
 
@@ -302,10 +305,9 @@ Each forwarding thread queues complete KJ diagnostics for the control thread to 
 
 The single-loop cluster case holds a Worker's event stream at its origin while the same loop completes ordinary requests on other connections. It then starts a drain with that request already in flight, checks that a new root is refused, and releases the held response. The client receives its final event and the node records a clean drain with the ordinary process generation serving the request.
 
-The default cluster suite also runs this fixture with the default quarantine pool and dedicated forwarding off and on. Both cases require the admitted response to finish and all process generations to drain before the deadline, with no calls or processes killed. You can run either case by name. [Node drain issue #237](https://github.com/coworkerd/coworkerd/issues/237)
+The cluster suite also runs this fixture with the default quarantine pool. The admitted response must finish and all process generations must drain before the deadline, with no calls or processes killed. [Node drain issue #237](https://github.com/coworkerd/coworkerd/issues/237)
 
 ```sh
-node tests/cluster/run.mjs <kernel-directory> http-drain-default-quarantine-off
 node tests/cluster/run.mjs <kernel-directory> http-drain-default-quarantine-on
 ```
 
@@ -372,7 +374,7 @@ checks run through the same handoff.
 
 ### Step 2: ordinary HTTP transport
 
-With `COWORKERD_FORWARDING_LOOPS_FOR_TEST=1`, `2` or `4`, a selected ordinary HTTP root retains its immutable
+On a forwarding loop a selected ordinary HTTP root retains its immutable
 version/closure selection while CONTROL performs live authorization, admission, code/load
 checks and placement. For each local candidate CONTROL reserves a move-only execution
 grant and bounded return storage. A node-private, single-use ticket delivers that grant to
@@ -391,8 +393,7 @@ foreign event-loop callback.
 
 The fixture pauses CONTROL after a real native request has been accepted and its response
 has begun, but before its upload ends. With loops 1, 2 and 4 the same request finishes its
-upload and complete response while the external pause marker still says paused. The loop-0
-counterexample remains blocked until CONTROL resumes. This proves independence of that
+upload and complete response while the external pause marker still says paused. This proves independence of that
 accepted transport; it does **not** claim that a new admission or a control-dependent call
 can progress during a pause. The release executable does not enable the pause fixture.
 

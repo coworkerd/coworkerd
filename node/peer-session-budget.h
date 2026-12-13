@@ -18,12 +18,9 @@ inline constexpr uint32_t PEER_INBOUND_MAX_PER_PEER = PEER_INBOUND_STEADY_PER_PE
 inline constexpr uint32_t PEER_PENDING_HANDSHAKES_MAX = 128;
 inline constexpr uint32_t PEER_INBOUND_MINIMUM_PEERS = 4;
 
-// Extra fixed descriptors needed when forwarding loops own listeners and
-// private control channels: extra ingress/peer listeners, loop<->CONTROL
-// socketpairs, per-loop Binding listeners, and event loop / wake FDs.
-// Returns 0 when disabled.
+// Fixed descriptors for a positive loop count: extra ingress/peer listeners,
+// loop<->CONTROL socketpairs, per-loop Binding listeners and event loop / wake FDs.
 inline constexpr uint64_t forwardingFixedDescriptors(unsigned forwardingLoops) {
-  if (forwardingLoops == 0) return 0;
   const uint64_t extraListeners = 2 * uint64_t(forwardingLoops - 1);
   const uint64_t controlChannels = 2 * uint64_t(forwardingLoops);
   const uint64_t bindingListeners = forwardingLoops;
