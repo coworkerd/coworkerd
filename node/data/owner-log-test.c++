@@ -132,7 +132,7 @@ bool same(const Commit& a, const Commit& b) {
       a.payload.frames == b.payload.frames && a.payload.alarmDueUnixMs == b.payload.alarmDueUnixMs;
 }
 
-struct Disk final : OwnerIO {
+struct Disk : OwnerIO {
   using Gate = kj::Own<kj::PromiseFulfiller<void>>;
   uint64_t now = 10;
   bool holdRegistration = false;
@@ -1349,6 +1349,92 @@ void facetRegistration(kj::WaitScope& wait) {
   KJ_REQUIRE(single.unuploaded(0, 3).at(0).number == 10);
 }
 
+// Store a conditional create independently of its acknowledgement. A
+// restarted adapter must prove the same value at the same registry key.
+struct RegistryDisk final : Disk {
+  struct Binding {
+    uint32_t parent;
+    std::string name;
+    bool operator==(const Binding&) const = default;
+  };
+  using Registry = std::map<uint32_t, Binding>;
+  Registry& registry;
+  Binding wanted{3, "child"};
+  bool loseAnswer = false;
+
+  explicit RegistryDisk(Registry& store): registry(store) {}
+
+  kj::Promise<void> ensureFacet(Database db, Term term) override {
+    return Disk::ensureFacet(db, term).then([this, db]() -> kj::Promise<void> {
+      auto [entry, inserted] = registry.try_emplace(db.number, wanted);
+      if (std::exchange(loseAnswer, false)) return KJ_EXCEPTION(DISCONNECTED, "lost create response");
+      if (entry->second != wanted) return KJ_EXCEPTION(FAILED, "registry conflict");
+      return kj::READY_NOW;
+    });
+  }
+};
+
+void competingCreate(kj::WaitScope& wait) {
+  using Binding = RegistryDisk::Binding;
+  for (bool beforeFlush : {false, true}) {
+    for (Binding competing : {Binding{3, "child"}, Binding{4, "child"}, Binding{3, "other"}}) {
+      RegistryDisk::Registry registry;
+      RegistryDisk disk(registry);
+      disk.holdRegistration = disk.loseAnswer = true;
+      auto log = makeLog(disk, record(1), facet);
+      auto reply = append(log, writePage(), 5000);
+      if (beforeFlush) registry.emplace(facet.number, competing);
+      disk.land(0, wait);
+      if (!beforeFlush) registry.emplace(facet.number, competing);
+      disk.registrations.at(0)->fulfill();
+      wait.poll();
+      KJ_REQUIRE(registry.at(facet.number) == competing);
+      KJ_REQUIRE(!reply.poll(wait) && log.unuploaded(0, 1).empty());
+      disk.advance(1010);
+      wait.poll();
+      disk.registrations.at(1)->fulfill();
+      wait.poll();
+      KJ_REQUIRE(registry.at(facet.number) == competing && disk.sent.empty());
+      if (competing == disk.wanted) {
+        KJ_REQUIRE(reply.wait(wait) == yes && log.unuploaded(0, 1).size() == 1);
+      } else {
+        auto error = kj::runCatchingExceptions([&]() { (void)reply.wait(wait); });
+        KJ_REQUIRE(error != nullptr && !canAdmit(log, 1));
+      }
+    }
+  }
+
+  RegistryDisk::Registry registry;
+  RegistryDisk prior(registry);
+  prior.loseAnswer = true;
+  auto node = makeNodeUploadBudget(2 * recordSize);
+  {
+    auto old = makeLog(prior, record(1), facet, 0, limits, node.get());
+    auto reply = append(old, writePage());
+    prior.land(0, wait);
+    KJ_REQUIRE(!reply.poll(wait) && old.unuploaded(0, 1).empty());
+    KJ_REQUIRE(registry.at(facet.number) == prior.wanted);
+  }
+  // The first create landed but the process lost its reply. The opener
+  // checks the binding and covers the old local record before the new term.
+  RegistryDisk restart(registry);
+  restart.local = prior.local;
+  restart.ensureFacet(facet, first).wait(wait);
+  node->recover(facet, first, 1, recordSize, false);
+  node->covered(file(facet, first, 1));
+  restart.local.clear();
+  restart.recovered = "a";
+  restart.holdRegistration = true;
+  auto reopened = makeLog(restart, record(1, nextTerm), facet, 1, limits, node.get(), true);
+  auto reply = append(reopened, writePage('b'));
+  restart.land(0, wait);
+  restart.advance(500);
+  KJ_REQUIRE(reply.wait(wait) == yes && reopened.unuploaded(0, 1).empty());
+  restart.registrations.back()->fulfill();
+  wait.poll();
+  KJ_REQUIRE(reopened.unuploaded(0, 1).at(0).number == 2 && registry.size() == 1);
+}
+
 void registrationProof(kj::WaitScope& wait) {
   // Neither an existing position nor a cached checksum proves a binding.
   for (uint64_t through : {0, 9}) {
@@ -1693,6 +1779,7 @@ int main() {
   refusalAndProof(wait);
   facetRegistration(wait);
   registrationProof(wait);
+  competingCreate(wait);
   independentFacets(wait);
   reservations(wait);
   recoverAndValidate(wait);
