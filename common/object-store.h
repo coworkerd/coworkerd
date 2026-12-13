@@ -3,10 +3,12 @@
 #include <kj/async-io.h>
 #include <kj/compat/http.h>
 
+#include <array>
 #include <cstdint>
 #include <deque>
 #include <filesystem>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -117,6 +119,22 @@ constexpr kj::Exception::DetailTypeId WRITE_CONFLICT_DETAIL = 0x636f776b2d636f6e
 [[noreturn]] void failConflict(const std::string& description);
 bool isWriteConflict(const kj::Exception& error);
 
+// One guard per scan, retained across calls. Check each returned cursor
+// before processing its page. Seed a resumed scan with its initial nonempty
+// cursor. An empty cursor ends the scan. Discard the guard after failure.
+class ListingProgress {
+public:
+  void advance(std::string_view nextToken);
+  void advance(std::string_view nextKeyMarker, std::string_view nextUploadIdMarker);
+
+private:
+  enum Mode { START, OBJECTS, MULTIPART, CLOSED };
+  Mode mode = START;
+  std::string lastKey;
+  std::set<std::array<unsigned char, 32>> seen;
+  void remember(std::string_view value);
+};
+
 // One object of a listing, with the Date header of the page that listed it: LastModified and Date both come from
 // the store's clock, so their difference is the object's age without trusting this machine's clock.
 struct ListedObject {
@@ -195,7 +213,8 @@ public:
   kj::Promise<bool> exists(std::string key);
   // S3 object length from one HEAD; nullopt for 404. No body or listing is read.
   kj::Promise<std::optional<uint64_t>> headSize(std::string key);
-  // HEAD returns the quoted ETag for getRange(). Every range checks the
+  // HEAD returns the quoted ETag for getRange(). A 404 needs an exact-prefix
+  // listing to confirm absence. Every range checks the
   // requested interval, response length and validator, including on retry.
   kj::Promise<std::optional<ListedObject>> headObject(std::string key);
   kj::Promise<ObjectResponse> getRange(std::string key, uint64_t offset, uint64_t size, std::string etag);
@@ -266,7 +285,7 @@ private:
     std::string ifNoneMatchTag;
     std::string ifMatchTag;
     uint64_t rangeStart = 0, rangeEnd = 0;
-    std::string encodedSuffix;  // only for removeListed
+    std::string encodedSuffix;  // listed DELETE or abort
   };
   // A kept-alive connection: only its stream. Each request makes an HTTP client on it and destroys it after the whole
   // answer, so that no client reads the connection while it is idle (bytes the store sends unasked stay in the socket,

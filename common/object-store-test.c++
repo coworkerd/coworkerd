@@ -1184,6 +1184,48 @@ void transferTimeout() {
   KJ_REQUIRE(fake.count("PUT") == 3 && fake.seen.back().conditional && fake.seen.back().body.size() == bytes);
 }
 
+void listingProgress() {
+  auto failure = [](auto run) {
+    auto error = kj::runCatchingExceptions(run);
+    KJ_REQUIRE(isStorageFailure(KJ_REQUIRE_NONNULL(error)));
+  };
+  ListingProgress scan;
+  scan.advance("B");
+  scan.advance("A");
+  failure([&] { scan.advance("B"); });
+  failure([&] { scan.advance("later"); });
+  ListingProgress parts;
+  parts.advance("key", "z");
+  parts.advance("key", "a");
+  failure([&] { parts.advance("key", "z"); });
+  failure([&] { parts.advance("", ""); });
+  ListingProgress ordered;
+  ordered.advance("a", "bc");
+  ordered.advance("ab", "c");
+  ordered.advance("b", "c");
+  failure([&] { ordered.advance("a", "d"); });
+  ListingProgress incomplete;
+  failure([&] { incomplete.advance("a", ""); });
+  ListingProgress ended;
+  ended.advance("");
+  failure([&] { ended.advance("a"); });
+
+  ListingProgress limit;
+  for (unsigned i = 1; i < 100000; ++i) limit.advance(std::to_string(i));
+  failure([&] { limit.advance("100000"); });
+
+  auto io = kj::setupAsyncIo();
+  FakeStore fake(io);
+  ObjectStore store(fake.config(), io.provider->getNetwork(), io.provider->getTimer());
+  fake.decide = [&](const Seen&) {
+    const auto cursor = fake.seen.size() == 2 ? "B" : "A";
+    fake.reply = {200, std::string("<ListBucketResult><IsTruncated>true</IsTruncated>") +
+        "<NextContinuationToken>" + cursor + "</NextContinuationToken></ListBucketResult>"};
+    return FakeStore::Act::SCRIPTED;
+  };
+  KJ_REQUIRE(fails(io, store.list("do/test/")) && fake.seen.size() == 3);
+}
+
 void transferPages() {
   auto io = kj::setupAsyncIo();
   FakeStore fake(io);
@@ -2296,6 +2338,7 @@ int main(int argc, char** argv) {
       createFailure();
       individualOperations();
       transferAnswers();
+      listingProgress();
       transferPages();
       transferOrders();
       transferTimeout();

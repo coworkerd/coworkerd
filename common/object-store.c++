@@ -394,6 +394,40 @@ std::string objectSha256(const std::string& bytes) {
   return hex(digest, sizeof(digest));
 }
 
+void ListingProgress::remember(std::string_view value) {
+  // Preserve list()'s bound of 100,000 pages, including the final page.
+  // Store one fixed-size digest per continuation, never whole pages or
+  // arbitrary-length tokens. A collision fails the scan conservatively.
+  std::array<unsigned char, SHA256_DIGEST_LENGTH> digest;
+  SHA256(reinterpret_cast<const unsigned char*>(value.data()), value.size(), digest.data());
+  requireStorage(seen.size() < 99999, "object listing does not end");
+  requireStorage(seen.insert(digest).second, "object listing repeats a cursor");
+}
+
+void ListingProgress::advance(std::string_view nextToken) {
+  auto prior = std::exchange(mode, CLOSED);
+  requireStorage(prior == START || prior == OBJECTS, "invalid object listing progress");
+  if (nextToken.empty()) return;
+  remember(nextToken);
+  mode = OBJECTS;
+}
+
+void ListingProgress::advance(std::string_view nextKeyMarker, std::string_view nextUploadIdMarker) {
+  auto prior = std::exchange(mode, CLOSED);
+  requireStorage((prior == START || prior == MULTIPART) && nextKeyMarker.empty() == nextUploadIdMarker.empty(),
+      "invalid multipart listing progress");
+  if (nextKeyMarker.empty()) return;
+  requireStorage(nextKeyMarker >= lastKey, "multipart listing key moved backwards");
+  // IDs within one key follow initiation time. Their byte order is immaterial.
+  if (nextKeyMarker != lastKey) {
+    lastKey = nextKeyMarker;
+  }
+  auto marker = std::to_string(nextKeyMarker.size()) + ":" + std::string(nextKeyMarker);
+  marker += nextUploadIdMarker;
+  remember(marker);
+  mode = MULTIPART;
+}
+
 uint64_t httpDateUnixMs(std::string_view text) {
   if (text.size() < 29) return 0;
   const std::string date(text.substr(0, 29));
@@ -1256,6 +1290,7 @@ kj::Promise<ObjectListing> ObjectStore::list(std::string prefix, uint32_t maxKey
   KJ_REQUIRE(stateKey(prefix, true), "invalid object prefix");
   KJ_REQUIRE(maxKeys >= 1 && maxKeys <= 1000, "a listing page holds 1 to 1000 keys");
   ObjectListing listing;
+  ListingProgress progress;
   std::string token;
   while (true) {
     Call call{kj::HttpMethod::GET, "", "", true,
@@ -1287,7 +1322,7 @@ kj::Promise<ObjectListing> ObjectStore::list(std::string prefix, uint32_t maxKey
     if (element(xml, "IsTruncated") != "true") break;
     token = element(xml, "NextContinuationToken");
     requireStorage(!token.empty(), "object listing is truncated without a continuation token");
-    requireStorage(listing.pages < 100000, "object listing does not end");
+    progress.advance(token);
   }
   co_return listing;
 }
