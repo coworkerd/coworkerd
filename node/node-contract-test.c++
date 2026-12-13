@@ -4192,10 +4192,11 @@ void assetPackageCodeCapacity() {
     }
   }
 
-  // Verify the code fuse refuses once reached without affecting assets, and recovers when drained.
+  // Verify the code fuse refuses once reached without affecting assets, and recovers all slots when drained.
   {
     constexpr size_t CODE_FUSE = 80;
     std::latch release(1);
+    std::latch releaseRefill(1);
     PackageIo<int> owner([](kj::AsyncIoProvider&) { return 0; },
         PackageIo<int>::MAX_PENDING_FOR_ASSETS, CODE_FUSE);
     auto code = [] { return reasons::detail(reasons::CODE_UNAVAILABLE, decltype(owner)::CAPACITY_REASON); };
@@ -4208,7 +4209,9 @@ void assetPackageCodeCapacity() {
       release.wait();
     });
     bool released = false;
+    bool refillReleased = false;
     KJ_DEFER(if (!released) release.count_down());
+    KJ_DEFER(if (!refillReleased) releaseRefill.count_down());
     timer.timeoutAfter(2 * kj::SECONDS, kj::mv(blocked.promise)).wait(io.waitScope);
 
     for (size_t i = 0; i < CODE_FUSE; ++i) {
@@ -4229,9 +4232,31 @@ void assetPackageCodeCapacity() {
     release.count_down();
     timer.timeoutAfter(2 * kj::SECONDS, kj::mv(flushed.promise)).wait(io.waitScope);
     KJ_REQUIRE(timer.timeoutAfter(2 * kj::SECONDS, kj::mv(admittedAsset)).wait(io.waitScope).bytes == "asset-ok");
-    auto recovered = owner.request<std::string>(PackageRequest::CODE, [](int&) { return std::string("recovered"); }, code);
-    KJ_REQUIRE(timer.timeoutAfter(2 * kj::SECONDS, kj::mv(recovered)).wait(io.waitScope) == "recovered",
-        "draining canceled code entries restores code slots");
+
+    // Hold the owner again and refill all 80 slots to prove every drained entry returned its count.
+    auto blockedRefill = kj::newPromiseAndCrossThreadFulfiller<void>();
+    owner.update([&releaseRefill, ready = kj::mv(blockedRefill.fulfiller)](int&) {
+      ready->fulfill();
+      releaseRefill.wait();
+    });
+    timer.timeoutAfter(2 * kj::SECONDS, kj::mv(blockedRefill.promise)).wait(io.waitScope);
+    std::vector<kj::Promise<std::string>> refilled;
+    refilled.reserve(CODE_FUSE);
+    for (size_t i = 0; i < CODE_FUSE; ++i) {
+      auto queued = owner.request<std::string>(
+          PackageRequest::CODE, [i](int&) { return "refill-" + std::to_string(i); }, code);
+      KJ_REQUIRE(!queued.poll(io.waitScope), "draining canceled code entries must return all 80 slots", i);
+      refilled.push_back(kj::mv(queued));
+    }
+    auto refusedRefill = owner.request<std::string>(PackageRequest::CODE, [](int&) { return std::string(); }, code);
+    KJ_REQUIRE(refusedRefill.poll(io.waitScope), "refilling all 80 slots reaches the code fuse again");
+    KJ_REQUIRE(refusedRefill.wait(io.waitScope) == code());
+    refillReleased = true;
+    releaseRefill.count_down();
+    for (size_t i = 0; i < refilled.size(); ++i) {
+      auto value = timer.timeoutAfter(5 * kj::SECONDS, kj::mv(refilled[i])).wait(io.waitScope);
+      KJ_REQUIRE(value == "refill-" + std::to_string(i), "every refilled code request must complete", i, value.c_str());
+    }
   }
 }
 

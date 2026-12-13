@@ -64,9 +64,10 @@ class PackageIo final {
 
 public:
   // Asset reads carry bytes back and stay bounded on their own count. Code
-  // preparation and source requests belong to already-admitted invocations
-  // bounded by their call deadlines, so they are counted separately with a
-  // high fuse only: neither kind can starve the other.
+  // requests (`ensureCode`, bounded by the call's deadline, and `source`) are
+  // counted separately with a high fuse only, so neither kind's admission
+  // count can block admission of the other. Both kinds still wait on the same
+  // owner in arrival order.
   static constexpr size_t MAX_PENDING_FOR_ASSETS = 48;
   static constexpr size_t MAX_PENDING_FOR_CODE = 65536;
   static constexpr auto CAPACITY_REASON = "package I/O capacity reached";
