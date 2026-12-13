@@ -126,8 +126,11 @@ manifest revision:
    all. After a create that succeeded, the writer confirms that the revision before it is still the object it
    computed from (the same ETag; a revision carries its writer's value of section 7.1, so two writers never
    produce equal bytes). If it is not, the writer was late and its number lies below the revisions that are
-   kept: the change did not happen. It writes neither `current` nor a change-list entry, answers with a conflict
-   and removes the object it created.
+   kept, or so much happened since that its revision is history already. It cannot tell which, so it does not go
+   on to step 3 and answers with a conflict; the caller reads again. It does not delete what it created: no
+   reader takes a revision below the kept ones, the next pruning removes it, and a writer that deleted here
+   could remove a revision others have built on. The writer of revision 1 has no revision before it and confirms
+   instead that 1 is the largest revision in the directory.
 3. After: create the claims of hostnames this revision added (section 6.2); write `current`; append a change-list
    entry. Only then is the request answered as done.
 
@@ -139,12 +142,13 @@ What an interrupted change leaves behind is harmless:
 | A namespace registered | A registration nobody refers to, with no data below it | The sweep, when old enough |
 | The revision committed, a claim not yet created | A listed hostname without its claim; it is not routed | The tenant's next write completes or removes it |
 | The revision committed, no change-list entry | Nodes do not know yet | The caller's retry; the nodes' periodic recheck |
-| A late create below the kept revisions | A revision no reader takes | The writer itself; otherwise the next pruning |
+| A late create below the kept revisions | A revision no reader takes | The next pruning |
 
 Several control planes meet in one place only: the next revision of the same tenant. Each writes its own
 change-list sequence.
 
-Old revisions are pruned from the smallest number upward, without leaving one out, and never the latest two; a
+Old revisions are pruned one after another from the smallest number upward, each only after the one below it is
+gone, and never the latest two, so that the writer of the newest revision still finds the one before it. A
 pruning also removes whatever else lies below the revisions it keeps. So what is missing is always the oldest
 part of the directory. The two rules above rest on that: the largest revision is always a real one, and a late
 create can succeed only below every kept revision, where its writer finds the revision before it gone or
