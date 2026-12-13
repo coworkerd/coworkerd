@@ -46,10 +46,26 @@ class ManagedSocketWriteSlot {
 public:
   // CONTROL publishes the decision before returning 101. An ordinary
   // upgrade on the same HTTP path must keep its existing adapter pump.
-  void activate() {
+  void activate(std::shared_ptr<WebSocketPeerSplice> splice = {}) {
     std::lock_guard lock(mutex);
-    KJ_REQUIRE(!managed, "managed socket already activated");
+    KJ_REQUIRE(!managed && !(splice && peerInput), "managed socket already activated or paired");
+    peerSplice = std::move(splice);
     managed = true;
+  }
+  std::shared_ptr<WebSocketPeerSplice> getPeerSplice() {
+    std::lock_guard lock(mutex);
+    return peerSplice;
+  }
+  // Only a committed peer splice carries public input to another socket
+  // owner. The local object path continues to use its delivery policy.
+  std::shared_ptr<WebSocketFrameTransfer> preparePeerInput() {
+    std::lock_guard lock(mutex);
+    KJ_REQUIRE(!managed && !peerInput);
+    return peerInput = std::make_shared<WebSocketFrameTransfer>();
+  }
+  std::shared_ptr<WebSocketFrameTransfer> getPeerInput() {
+    std::lock_guard lock(mutex);
+    return peerInput;
   }
   bool active() {
     std::lock_guard lock(mutex);
@@ -74,6 +90,8 @@ public:
   }
 private:
   std::mutex mutex;
+  std::shared_ptr<WebSocketFrameTransfer> peerInput;
+  std::shared_ptr<WebSocketPeerSplice> peerSplice;
   bool managed = false;
   uint64_t last = 0;
   std::optional<kj::WebSocket::Message> frame;
@@ -83,8 +101,8 @@ class ManagedSocketOutput final: public WebSocketWriter::Output {
 public:
   ManagedSocketOutput(std::shared_ptr<ManagedSocketWriteSlot> slot, v1::rpc::ManagedSocketOutput::Client owner)
       : slot(std::move(slot)), owner(kj::mv(owner)) {}
-  v1::rpc::ManagedSocketOutput::Client activate() {
-    slot->activate();
+  v1::rpc::ManagedSocketOutput::Client activate(std::shared_ptr<WebSocketPeerSplice> splice = {}) {
+    slot->activate(std::move(splice));
     return kj::cp(owner);
   }
   kj::Promise<void> write(kj::WebSocket::Message message) override {
@@ -123,6 +141,10 @@ public:
     std::unique_ptr<WebSocketReadSlot> pendingClient;
     kj::Own<kj::PromiseFulfiller<void>> released;
     bool started = false;
+    kj::Own<kj::PromiseFulfiller<void>> peerPump;
+    void allowRetirement() {
+      if (peerPump.get() && peerPump->isWaiting()) peerPump->fulfill();
+    }
 
     void detach() {
       // A decoded close has no further socket I/O. Its registry decision and

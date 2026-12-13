@@ -1237,7 +1237,7 @@ void forwardNativeHttp(bool socketEvent, bool cancelUpload = false) {
       auto paused = bridge.prepareHandoff(8);
       KJ_REQUIRE(paused.has_value() && paused->wait(io.waitScope) == WebSocketHandoffWatermark{});
       channel.ends[1]->send(kj::StringPtr("retained")).wait(io.waitScope);
-      auto reads = bridge.commitHandoff(8, {}, true);
+      auto reads = bridge.commitHandoff(8, {}, coworkerd::OrdinaryWebSocketTransport::Retire::WORKER);
       KJ_REQUIRE(reads.has_value());
       live->pendingClient = std::move(reads->fromClient);
       pumping.wait(io.waitScope);
@@ -1274,8 +1274,8 @@ void forwardNativeHttp(bool socketEvent, bool cancelUpload = false) {
         // This frame was already decoded before registry approval. The new
         // pump must consume it before starting a fresh receive.
         timer.timeoutAfter(3 * kj::SECONDS, channel.ends[1]->send(kj::StringPtr("tick"))).wait(io.waitScope);
-        auto transferred = bridge.commitHandoff(7, {}, true);
-        KJ_REQUIRE(transferred.has_value() && !bridge.commitHandoff(7, {}, true).has_value());
+        auto transferred = bridge.commitHandoff(7, {}, coworkerd::OrdinaryWebSocketTransport::Retire::WORKER);
+        KJ_REQUIRE(transferred.has_value() && !bridge.commitHandoff(7, {}, coworkerd::OrdinaryWebSocketTransport::Retire::WORKER).has_value());
         live->pendingClient = std::move(transferred->fromClient);
         pumping.wait(io.waitScope);
       }
@@ -1314,6 +1314,78 @@ void forwardNativeHttp(bool socketEvent, bool cancelUpload = false) {
       KJ_REQUIRE(kj::runCatchingExceptions([&] { running.wait(io.waitScope); }) != kj::none);
       KJ_REQUIRE(kj::runCatchingExceptions([&] { start().wait(io.waitScope); }) != kj::none);
       KJ_REQUIRE(owner.prepared == 0 && socket.handoffPosition({2, 3}, 4) == 1 && budget.usedBytes() == 0);
+    }
+    {
+      // CONTROL can drop the public owner before committing the second leg.
+      // No pump will arrive, so both the retirement and lifetime waits end.
+      auto slot = std::make_shared<ManagedSocketWriteSlot>();
+      auto live = std::make_shared<ManagedSocketWriteOwner::Endpoint>();
+      auto retire = kj::newPromiseAndFulfiller<void>();
+      auto released = kj::newPromiseAndFulfiller<void>();
+      live->peerPump = kj::mv(retire.fulfiller);
+      live->released = kj::mv(released.fulfiller);
+      {
+        auto owner = newBindingSocketOwner(slot, live,
+            {kj::cp(gateway), mailbox, *headers}, memory, native, factory, timer, background);
+        KJ_REQUIRE(!retire.promise.poll(io.waitScope) && !released.promise.poll(io.waitScope));
+      }
+      KJ_REQUIRE(retire.promise.poll(io.waitScope) && released.promise.poll(io.waitScope));
+      retire.promise.wait(io.waitScope);
+      released.promise.wait(io.waitScope);
+    }
+    for (bool detach: {false, true}) {
+      // The accepting endpoint has already read one message. A remote home
+      // has its own read slot and never selects a local managed delivery.
+      auto slot = std::make_shared<ManagedSocketWriteSlot>();
+      auto live = std::make_shared<ManagedSocketWriteOwner::Endpoint>();
+      auto client = kj::newWebSocketPipe(), home = kj::newWebSocketPipe();
+      live->socket = kj::mv(client.ends[0]);
+      live->pendingClient = std::make_unique<WebSocketReadSlot>();
+      auto pending = live->pendingClient->wait(*live->socket);
+      client.ends[1]->send(kj::StringPtr("first")).wait(io.waitScope);
+      pending.wait(io.waitScope);
+      auto retire = kj::newPromiseAndFulfiller<void>();
+      live->peerPump = kj::mv(retire.fulfiller);
+      auto splice = std::make_shared<WebSocketPeerSplice>();
+      ManagedSocketOutput output(slot, newBindingSocketOwner(slot, live,
+          {kj::cp(gateway), mailbox, *headers}, memory, native, factory, timer, background));
+      // Drive all pending work at each boundary. Publishing the slot alone
+      // cannot let the old Worker close a Binding still awaiting its pump.
+      KJ_REQUIRE(!retire.promise.poll(io.waitScope));
+      auto remote = output.activate(splice);
+      KJ_REQUIRE(!retire.promise.poll(io.waitScope));
+      auto pumping = remote.pumpRequest().send();
+      KJ_REQUIRE(retire.promise.poll(io.waitScope), "peer pump must release ordinary Worker retirement");
+      retire.promise.wait(io.waitScope);
+      KJ_REQUIRE(!pumping.poll(io.waitScope));
+      WebSocketReadSlot read;
+      WebSocketWriter write;
+      auto reverse = splice->run(WebSocketPeerSplice::End::HOME, timer, 2 * kj::SECONDS,
+          *home.ends[0], read, write).eagerlyEvaluate(nullptr);
+      auto receive = [&](kj::WebSocket& socket) {
+        return timer.timeoutAfter(3 * kj::SECONDS, socket.receive()).wait(io.waitScope);
+      };
+      KJ_REQUIRE(receive(*home.ends[1]).get<kj::String>() == "first");
+      KJ_REQUIRE(kj::runCatchingExceptions([&] { remote.pumpRequest().send().wait(io.waitScope); }) != kj::none);
+      if (detach) {
+        live->detach();
+        KJ_REQUIRE(kj::runCatchingExceptions([&] { pumping.wait(io.waitScope); }) != kj::none);
+        KJ_REQUIRE(reverse.poll(io.waitScope), "losing the accepting owner must wake the idle home");
+        KJ_REQUIRE(kj::runCatchingExceptions([&] { reverse.wait(io.waitScope); }) != kj::none);
+      } else {
+        home.ends[1]->send(kj::StringPtr("reply")).wait(io.waitScope);
+        KJ_REQUIRE(receive(*client.ends[1]).get<kj::String>() == "reply");
+        client.ends[1]->close(1000, "end").wait(io.waitScope);
+        KJ_REQUIRE(receive(*home.ends[1]).get<kj::WebSocket::Close>().code == 1000);
+        home.ends[1]->close(1000, "ack").wait(io.waitScope);
+        KJ_REQUIRE(receive(*client.ends[1]).get<kj::WebSocket::Close>().reason == "ack");
+        reverse.wait(io.waitScope);
+        auto result = pumping.wait(io.waitScope);
+        KJ_REQUIRE(result.getEnd() == rpc::ManagedSocketOutput::End::CLOSED && result.getCode() == 1000 &&
+            result.getReason().asChars() == kj::StringPtr("ack").asArray());
+        live->detach();
+      }
+      KJ_REQUIRE(owner.prepared == 0 && budget.usedBytes() == 0);
     }
     {
       // Hold the actual admission reply after a clean close has crossed the

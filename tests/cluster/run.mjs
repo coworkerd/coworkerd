@@ -44,7 +44,7 @@ import { cpuLimitOptimizedLoops, memoryLimitObject, memoryLimitResizable, memory
 import { forwardedWebSocket } from './forwarded-websocket.mjs';
 import { durableWebSocketAdmission, forwardedWebSocketAdmission, webSocketResourceAdmission }
   from './websocket-resource-admission.mjs';
-import { forwardedParkedWebSocketHandoff, parkedWebSocketHomePeerProof, parkedWebSocketLifecycle, parkedWebSocketBusyHandoff }
+import { parkedWebSocketDefaultPlacement, forwardedParkedWebSocketHandoff, parkedWebSocketHomePeerProof, parkedWebSocketLifecycle, parkedWebSocketBusyHandoff }
   from './parked-websocket.mjs';
 import { acceptingBinding, acceptingDurableBinding, acceptingBindingUpgrade, acceptingBindingTreeLease } from './accepting-binding.mjs';
 import { startedLimitOutcome } from './started-limit-outcome.mjs';
@@ -308,12 +308,13 @@ function defaultSuites() {
     ...[
       ['websocket-accepting-control-stall', false],
       ['websocket-accepting-placed-control-stall', true],
-      ['websocket-service-control-stall', true, true],
-    ].map(([name, ingressPlacement, viaService]) => ({
-      selected: [[name, cluster => websocketControlStall(cluster, viaService)]],
+      ['websocket-service-control-stall', true, 'service'],
+      ['websocket-asset-control-stall', false, 'assets'],
+    ].map(([name, ingressPlacement, route]) => ({
+      selected: [[name, cluster => websocketControlStall(cluster, route)]],
       options: {
         singleNode: true, platformFixture: () => [],
-        ...(viaService && { nodeComposeResources: { cpus: 2 } }),
+        ...(route === 'service' && { nodeComposeResources: { cpus: 2 } }),
         configureNode: () => ({ ingressPlacement, loadCheck: false, quarantineProcesses: 0,
           processPool: { count: 1 }, durableObjects: { processes: 0 } }),
         nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: '2',
@@ -571,6 +572,10 @@ function defaultSuites() {
         }),
       },
     })),
+    { selected: [['websocket-parked-default-placement', parkedWebSocketDefaultPlacement]], options: {
+      configureNode: () => ({ ingressPlacement: true, processPool: { count: 1 },
+        durableObjects: { processes: 1, peers: 0 } }),
+    } },
     { selected: [['websocket-parked-lifecycle', cluster => checkNativeDurableEvents(cluster, 'socket', 4,
       parkedWebSocketLifecycle)]], options: {
       singleNode: true,
@@ -604,7 +609,8 @@ function defaultSuites() {
         configureNode: () => ({
           ingressPlacement: false, processPool: { count: 1 }, durableObjects: { processes: 1, peers: 0 },
         }),
-        nodeEnvironment: () => ({ COWORKERD_TIMING: '1' }),
+        platformFixture: () => [],
+        nodeEnvironment: () => ({ COWORKERD_TIMING: '1', COWORKERD_TEST_CONTROL_GATE: '/tmp/control-gate' }),
       },
     }] : []),
     ...(process.env.COWORKERD_TEST_SOCKET_HANDOFF_HOME_PEER === '1' ? [{
@@ -615,7 +621,8 @@ function defaultSuites() {
           ingressPlacement: node === 'node-1', placement: { homeProbability: 1 },
           processPool: { count: 1 }, durableObjects: { processes: 1, peers: 0 },
         }),
-        nodeEnvironment: () => ({ COWORKERD_TIMING: '1' }),
+        platformFixture: () => [],
+        nodeEnvironment: () => ({ COWORKERD_TIMING: '1', COWORKERD_TEST_CONTROL_GATE: '/tmp/control-gate' }),
       },
     }] : []),
     ...(process.env.COWORKERD_TEST_SOCKET_HANDOFF_HOME_PEER === '1' ? [{
