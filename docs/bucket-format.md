@@ -188,12 +188,12 @@ it sends each delete once. A registration that no revision refers to, with nothi
 its deleted mark the same way. Two things protect a change. Its commit follows the look of step 1 within half
 that age, so nothing it newly refers to grows old enough before the commit; and the second look of step 3 finds
 a delete that arrived in between. What remains: the sweep's delete follows its two looks by as long as the store
-and the network take, so it can arrive after the writer's second look when the writer uploaded the object again
-after the sweep's look at its age and committed after the sweep's look at the revision, or while a writer stood
-still for longer than half the age; and a writer can stop before its second look. Then a version names an object
-that is gone, or a namespace that was just added carries a deleted mark. Nodes report such a version by name and
-do not run it, and open no term below such a namespace; the sweep reports both in its next round; deploying
-again, or adding the class or database again, repairs it.
+and the network take, so it can arrive after a writer's second look when the object was uploaded again, by that
+writer or another, after the sweep's look at its age, and the revision that refers to it was committed after the
+sweep's look at the revision, or while a writer stood still for longer than half the age; and a writer can stop
+before its second look. Then a version names an object that is gone, or a namespace that was just added carries
+a deleted mark. Nodes report such a version by name and do not run it, and open no term below such a namespace;
+the sweep reports both in its next round; deploying again, or adding the class or database again, repairs it.
 
 A program that rewrites whole objects (the control plane, the internal tool) refuses to write when the bucket
 has a registered feature it does not know, because it would drop that feature's fields. In objects that are
