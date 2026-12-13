@@ -4,6 +4,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { pathToFileURL } from 'node:url';
+import { Cluster } from '../cluster.mjs';
+import { withBarriers } from './barriers.mjs';
 import { addFaultCases, fixtureProcesses } from './register.mjs';
 
 function fixture(service) {
@@ -12,14 +14,20 @@ function fixture(service) {
   const cluster = {
     nodes: ['node-1'], project: 'disposable', cases: [], signal: new AbortController().signal,
     id, projectLabel: 'disposable', serviceLabel: service, status: 'running true false',
+    urls: { [service]: 'http://127.0.0.1:41000' },
+    refreshUrl: Cluster.prototype.refreshUrl,
     compose(args, options) {
-      assert.equal(options.cleanup, true);
+      assert.ok(!options?.cleanup);
+      if (args[0] === 'port') {
+        assert.deepEqual(args, ['port', service, service === 'apiserver' ? '8940' : '8930']);
+        return '127.0.0.1:41001';
+      }
       assert.deepEqual(args, ['ps', '-a', '-q', service]);
       return this.id;
     },
     command(program, args, options) {
       assert.equal(program, 'docker');
-      assert.equal(options.cleanup, true);
+      if (args[0] !== 'inspect') assert.equal(options.cleanup, ['start', 'unpause'].includes(args[0]));
       assert.equal(args.at(-1), id);
       if (args[0] === 'inspect') return [this.projectLabel, this.serviceLabel, this.status].join(' ');
       calls.push(args);
@@ -111,5 +119,80 @@ for (const [mode, resume] of [['pause', 'unpause'], ['kill', 'start']]) {
     await process.restore(mode);
     assert.deepEqual(calls.at(-1), [resume, id]);
     assert.equal(cluster.status, 'running true false');
+  });
+}
+
+for (const boundary of ['ps', 'inspect']) {
+  test(`interrupt during ${boundary} prevents a late kill`, async () => {
+    const { cluster, calls } = fixture('node-1');
+    const controller = new AbortController();
+    const lookup = boundary === 'ps' ? 'compose' : 'command';
+    const original = cluster[lookup].bind(cluster);
+    const started = Promise.withResolvers();
+    const finish = Promise.withResolvers();
+    cluster[lookup] = async (...args) => {
+      const value = original(...args);
+      started.resolve();
+      await finish.promise;
+      return value;
+    };
+    const result = withBarriers('late-stop', async b => {
+      const s = b.step('node-1', 'write', 1, 1);
+      const gate = b.hold(s);
+      b.reach(s);
+      await gate.reached;
+      await gate.stop('kill');
+    }, { signal: controller.signal, processes: fixtureProcesses(cluster) });
+    await started.promise;
+    controller.abort(new Error('cancelled'));
+    finish.resolve();
+    await assert.rejects(result, /cancelled/);
+    assert.deepEqual(calls, []);
+  });
+}
+
+test('a lost pause response can precede the effect and a running observation', async () => {
+  const { cluster, calls, process } = fixture('storage');
+  cluster.lose = cluster.ignore = 'pause';
+  await assert.rejects(process.stop('pause'), /lost reply/);
+  const original = cluster.command.bind(cluster);
+  let observations = 0;
+  cluster.command = (program, args, options) => {
+    assert.ok(options.cleanup);
+    if (args[0] === 'inspect' && ++observations === 2) cluster.status = 'paused true true';
+    return original(program, args, options);
+  };
+  await process.restore('pause');
+  assert.deepEqual(calls.map(args => args[0]), ['pause', 'unpause']);
+  assert.equal(cluster.status, 'running true false');
+});
+
+test('an unaccounted kill cannot be reported as restored', async () => {
+  const { cluster } = fixture('storage');
+  cluster.lose = cluster.ignore = 'kill';
+  let trace;
+  await assert.rejects(withBarriers('unknown', async b => {
+    trace = b;
+    const s = b.step('storage', 'write', 1, 1);
+    const gate = b.hold(s);
+    b.reach(s);
+    await gate.reached;
+    await gate.stop('kill');
+  }, { processes: fixtureProcesses(cluster, 0) }), /lost reply\nunresolved kill/);
+  assert.equal(trace.events.at(-1).action, 'restore-failed');
+});
+
+for (const node of ['node-1', 'apiserver']) {
+  test(`restart refreshes the published URL for ${node}`, async t => {
+    const { cluster, process } = fixture(node);
+    const path = node === 'apiserver' ? '/v1/status' : '/__coworkerd/state';
+    t.mock.method(globalThis, 'fetch', async url => {
+      assert.equal(url, 'http://127.0.0.1:41001' + path);
+      return Response.json({});
+    });
+    await process.stop('kill');
+    await process.restore('kill');
+    if (node === 'apiserver') await Cluster.prototype.api.call(cluster, path);
+    else await Cluster.prototype.state.call(cluster, node);
   });
 }
