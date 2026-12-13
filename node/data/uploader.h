@@ -138,9 +138,12 @@ public:
   kj::Promise<void> tick(uint64_t databaseBytes, uint64_t committedThrough,
       uint64_t lastWriteMonotonicMs);
   // Publish small logs in commit order, awaiting each create or proof of
-  // earlier coverage. Before each log await ensureHint for every alarm it
-  // sets (database zero only), with that commit's term, number and due time.
-  // A failed hint blocks publication of that log and its successors.
+  // earlier coverage. Before publishing a small log, merged log or snapshot,
+  // await ensureHint for each newly covered alarm-setting commit (database
+  // zero only), with its term, number and due time. Use the snapshot read
+  // transaction's actual endpoint, including any unlogged tail. A failed
+  // hint blocks publication. Replacing published history preserves active
+  // alarms without recreating hints retired under §11.
   kj::Promise<void> upload(FileKey, std::vector<File> inputs);
   // List candidates by page. Before each abort check that the upload is
   // abandoned and the lease still holds. Probe after NoSuchUpload.

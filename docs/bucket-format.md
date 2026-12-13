@@ -80,6 +80,7 @@ of 16 lowercase hexadecimal digits, drawn at random when the writer starts; a `<
 letters, digits and hyphens; a cleanup name of the due time in milliseconds, 20 decimal digits wide, a hyphen
 and 12 lowercase hexadecimal digits. Every number in a name is below 2^64. A name that does not fit is not
 recognised.
+The node ids `.` and `..` are excluded.
 
 Four kinds of objects are not below a tenant's directory:
 
