@@ -298,6 +298,21 @@ void retireUpgradeDispatcher(kj::WaitScope& wait) {
   kj::HttpHeaderTable table;
   Input input;
   Response client(state);
+  {
+    bool declined = false;
+    coworkerd::OpenEvent rejected{kj::heap<Dispatcher>(declined), kj::READY_NOW};
+    coworkerd::HttpRelayHooks upgrade;
+    upgrade.webSocket = [](kj::HttpHeaders, kj::Own<kj::WebSocket>) -> kj::Promise<void> {
+      KJ_FAIL_REQUIRE("ordinary response unexpectedly upgraded");
+    };
+    coworkerd::relayExecutionHttp(tasks, kj::heap<Backend>(state, Backend::KNOWN), std::move(rejected), nullptr,
+        timer, kj::HttpMethod::GET, kj::str("http://test/"), kj::HttpHeaders(table), input, client,
+        std::move(upgrade)).wait(wait);
+    KJ_REQUIRE(declined && state.backendDestroyed == 0 && state.bytes == "abc",
+        "the ordinary response retained the dispatcher until backend settlement");
+    state.release->fulfill();
+    tasks.onEmpty().wait(wait);
+  }
   bool retired = false, settled = false;
   auto adopted = kj::newPromiseAndFulfiller<void>();
   coworkerd::OpenEvent opened{kj::heap<Dispatcher>(retired), kj::READY_NOW};

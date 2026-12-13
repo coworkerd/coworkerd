@@ -44,7 +44,7 @@ import { cpuLimitOptimizedLoops, memoryLimitObject, memoryLimitResizable, memory
 import { forwardedWebSocket } from './forwarded-websocket.mjs';
 import { durableWebSocketAdmission, forwardedWebSocketAdmission, webSocketResourceAdmission }
   from './websocket-resource-admission.mjs';
-import { forwardedParkedWebSocketHandoff, parkedWebSocketHomePeerProof, parkedWebSocketLifecycle, parkedWebSocketBusyHandoff }
+import { parkedWebSocketDefaultPlacement, forwardedParkedWebSocketHandoff, parkedWebSocketHomePeerProof, parkedWebSocketLifecycle, parkedWebSocketBusyHandoff }
   from './parked-websocket.mjs';
 import { acceptingBinding, acceptingDurableBinding, acceptingBindingUpgrade, acceptingBindingTreeLease } from './accepting-binding.mjs';
 import { startedLimitOutcome } from './started-limit-outcome.mjs';
@@ -572,6 +572,10 @@ function defaultSuites() {
         }),
       },
     })),
+    { selected: [['websocket-parked-default-placement', parkedWebSocketDefaultPlacement]], options: {
+      configureNode: () => ({ ingressPlacement: true, processPool: { count: 1 },
+        durableObjects: { processes: 1, peers: 0 } }),
+    } },
     { selected: [['websocket-parked-lifecycle', cluster => checkNativeDurableEvents(cluster, 'socket', 4,
       parkedWebSocketLifecycle)]], options: {
       singleNode: true,

@@ -1933,7 +1933,7 @@ public:
     lease.reset();
   }
   kj::Promise<void> forward(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
-      kj::AsyncInputStream& body, kj::HttpService::Response& response) {
+      kj::AsyncInputStream& body, kj::HttpService::Response& response, CreateManagedOwner createOwner = {}) {
     KJ_REQUIRE(accepted && !consumed, "no accepted ingress execution or already consumed"); consumed = true;
     std::shared_ptr<NativeExecutionByteCredit> bindingMetadata;
     std::optional<BindingMemoryRefused> memoryFailure;
@@ -2023,7 +2023,7 @@ public:
       };
     } else {
       hooks = acceptingIngressHooks(*policy, opened, selected->socketReports, headers, response, timer, background,
-          memory, socketReports);
+          memory, socketReports, std::move(createOwner));
     }
     auto service = policy->wrapNative(factory.capnpToKj(http.getHttp()).attach(kj::mv(http)), opened, lease)
         .attach(std::move(bindingMetadata));
@@ -2856,7 +2856,7 @@ public:
             co_return reply.getCode().cStr();
           },
           .propagateAbruptClose = true, .receiveBudget = memory, .budgetWorkerReceive = true,
-          .preserveHandoffReads = opened.getHandoffAllowed()});
+          .preserveHandoffReads = adopted != nullptr});
     startup.notify();
     if (workerSettled) transport->innerSettled(workerFailed);
     if (closeCause) transport->goAway(*closeCause);
@@ -3061,6 +3061,7 @@ public:
   kj::Promise<void> handleApplicationError(kj::Exception error,
       kj::Maybe<kj::HttpService::Response&> response) override {
     KJ_IF_SOME(out, response) {
+      KJ_LOG(ERROR, "Coworkerd execution failed", error.getDescription());
       return out.sendError(500, "Coworkerd execution failed", errorHeaders);
     }
     return kj::mv(error);
@@ -3147,7 +3148,7 @@ public:
       if (reply.getResult() == Result::OPENED_NATIVE) {
         KJ_REQUIRE(attempt->hasAccepted() && !reply.hasHttp() && !reply.hasControl() && !receiver->take());
         receiver.reset();
-        co_return co_await attempt->forward(method, url, headers, body, traced);
+        co_return co_await attempt->forward(method, url, headers, body, traced, socketOwnerFor(*selected));
       }
       KJ_REQUIRE(!attempt->hasAccepted(), "prepared result discarded an accepted execution");
       if (reply.getResult() == Result::COMPATIBILITY || reply.getResult() == Result::PREPARED_HTTP) {
@@ -3203,10 +3204,7 @@ public:
       auto http = opened.dispatcher.getHttpServiceRequest().send();
       auto service = policy->wrapNative(factory.capnpToKj(http.getHttp()).attach(kj::mv(http)), opened, lease);
       auto hooks = acceptingIngressHooks(*policy, opened, selected->socketReports, headers, traced, timer, background,
-          memory, &socketReports, [this, attempts = selected->attempts](auto endpoint) {
-        return newBindingSocketOwner(attempts->socketOutput(), std::move(endpoint),
-            {kj::cp(gateway), mailbox, errorHeaders}, memory, native, factory, timer, background);
-      });
+          memory, &socketReports, socketOwnerFor(*selected));
       // The enclosing scope releases the request at response completion or
       // cancellation; backend lease/budget exports can outlive that response.
       co_return co_await relayExecutionHttp(background, kj::mv(service), std::move(opened), lease, timer,
@@ -3230,6 +3228,16 @@ public:
   }
 
 private:
+  // Both prepared local placement and direct execution can retire the Worker
+  // bridge. The public socket stays on this accepting loop in either case.
+  CreateManagedOwner socketOwnerFor(const SelectedIngressRequest& selected) {
+    if (!selected.socketReports) return {};
+    return [this, attempts = selected.attempts](auto endpoint) {
+      return newBindingSocketOwner(attempts->socketOutput(), std::move(endpoint),
+          {kj::cp(gateway), mailbox, errorHeaders}, memory, native, factory, timer, background);
+    };
+  }
+
   class LoopResponse final: public Response {
   public:
     LoopResponse(Response& downstream, std::optional<kj::HttpHeaderId> header, kj::StringPtr loop)

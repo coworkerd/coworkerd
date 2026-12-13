@@ -20,8 +20,9 @@ struct HttpRelayHooks {
 
 class HttpRelayExchange final: public capnp::HttpOverCapnpFactory::WebSocketReceiver {
 public:
-  HttpRelayExchange(kj::HttpService::Response& client, kj::HttpMethod method, HttpRelayHooks hooks)
-      : client(client), method(method), hooks(std::move(hooks)) {
+  HttpRelayExchange(kj::HttpService::Response& client, kj::HttpMethod method, HttpRelayHooks hooks,
+      kj::Own<void> upgradeDispatcher = {})
+      : client(client), method(method), hooks(std::move(hooks)), upgradeDispatcher(kj::mv(upgradeDispatcher)) {
     auto signal = kj::newPromiseAndFulfiller<void>();
     done = kj::mv(signal.promise);
     doneFulfiller = kj::mv(signal.fulfiller);
@@ -35,7 +36,11 @@ public:
   bool backendSettled() const { return isSettled; }
   bool upgraded() const { return socketTaken; }
   bool supportsWebSocket() const { return bool(hooks.webSocket); }
-  kj::Promise<void> releaseBackend() { return kj::mv(backend); }
+  kj::Promise<void> releaseBackend() {
+    // A declined upgrade must not pin the dispatcher during waitUntil.
+    upgradeDispatcher = nullptr;
+    return kj::mv(backend);
+  }
 
   kj::Own<kj::AsyncOutputStream> send(unsigned int status, kj::StringPtr text, const kj::HttpHeaders& headers,
       kj::Maybe<uint64_t> expectedBodySize = kj::none) override {
@@ -106,6 +111,7 @@ private:
   void settled(kj::Maybe<kj::Exception> failure) {
     isSettled = true;
     if (socketTaken) {
+      upgradeDispatcher = nullptr;  // A handed-off socket can outlive the backend.
       if (hooks.webSocketSettled) {
         KJ_IF_SOME(error, failure) { hooks.webSocketSettled(&error); }
         else { hooks.webSocketSettled(nullptr); }
@@ -137,6 +143,7 @@ private:
   kj::HttpService::Response& client;
   kj::HttpMethod method;
   HttpRelayHooks hooks;
+  kj::Own<void> upgradeDispatcher;
   kj::Promise<void> done = nullptr;
   kj::Own<kj::PromiseFulfiller<void>> doneFulfiller;
   kj::Own<kj::AsyncOutputStream> clientBody;
@@ -150,8 +157,8 @@ private:
 
 inline kj::Promise<void> relayHttp(kj::TaskSet& background, kj::Own<kj::HttpService> service,
     kj::HttpMethod method, kj::String url, kj::HttpHeaders headers, kj::AsyncInputStream& input,
-    kj::HttpService::Response& response, HttpRelayHooks hooks) {
-  auto exchange = kj::heap<HttpRelayExchange>(response, method, std::move(hooks));
+    kj::HttpService::Response& response, HttpRelayHooks hooks, kj::Own<void> upgradeDispatcher = {}) {
+  auto exchange = kj::heap<HttpRelayExchange>(response, method, std::move(hooks), kj::mv(upgradeDispatcher));
   auto& ref = *exchange;
   auto body = kj::newOneWayPipe(input.tryGetLength());
   auto ownHeaders = kj::heap(kj::mv(headers));

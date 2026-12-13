@@ -5,6 +5,7 @@ import { readFile, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { text } from 'node:stream/consumers';
+import { setTimeout as delay } from 'node:timers/promises';
 import { waitForDurableMembership } from './cases.mjs';
 import { eventually, json, request } from './cluster.mjs';
 
@@ -907,6 +908,74 @@ export async function parkedWebSocketHomePeerProof(cluster, forwarded = false, p
   }
 }
 
+async function deployParkedWorker(cluster, tenant, execution) {
+  const rank = (key, node) => createHash('sha256').update(`${key}\0${node}`).digest().readBigUInt64BE();
+  const placedOn = (key, owner) => cluster.nodes.every(node => node === owner || rank(key, owner) > rank(key, node));
+  const worker = Array.from({ length: 128 }, (_, n) => 'socket-' + n)
+    .find(name => placedOn(`${tenant.name}/${name}`, execution));
+  assert.ok(worker);
+  await cluster.deploy(tenant, worker, parkedWorker.replace("getByName('same-object')",
+    "getByName(new URL(request.url).searchParams.get('name'))"), parkedWorkerOptions);
+  const { namespaceId, shards } = await cluster.api(`${tenant.path}/workers/${worker}/namespaces/Receiver`,
+    { token: tenant.token });
+  return home => {
+    const object = Array.from({ length: 128 }, (_, n) => 'object-' + n).find(name => {
+      const id = createHash('sha256').update(Buffer.from(namespaceId, 'hex')).update('name').update(name).digest();
+      return placedOn(`${namespaceId}/${id.readBigUInt64BE() % BigInt(shards)}`, home);
+    });
+    assert.ok(object);
+    const url = new URL(`/${tenant.name}/${worker}/`, cluster.urls[cluster.nodes[0]]);
+    url.searchParams.set('name', object);
+    return url;
+  };
+}
+
+export async function parkedWebSocketDefaultPlacement(cluster) {
+  const { WebSocket } = createRequire(new URL('../../cli/package.json', import.meta.url))('ws');
+  const [ingress, peer] = cluster.nodes;
+  const tenant = await cluster.tenant('parked-default');
+  await waitForDurableMembership(cluster);
+  const endpoint = await deployParkedWorker(cluster, tenant, ingress);
+  for (const home of [ingress, peer]) {
+    const local = home === ingress;
+    const disposition = local ? 'local-committed' : 'home-peer-committed';
+    const url = endpoint(home);
+    await setParkedHomeHold(url, true, cluster.signal);
+    await setParkedHomeHold(url, false, cluster.signal);
+    const before = (await cluster.state(ingress)).webSockets;
+    url.protocol = 'ws:';
+    const socket = new WebSocket(url, { handshakeTimeout: 10000, perMessageDeflate: false });
+    socket.on('error', () => {});
+    const next = event => once(socket, event, { signal: connectionSignal(cluster) });
+    try {
+      await next('open');
+      // Leave the socket idle. A missed commit must not depend on a client frame to retry.
+      await eventually('default placement reaches ' + disposition, async () => {
+        const state = (await cluster.state(ingress)).webSockets;
+        assert.equal(state.handoffDispositions[disposition], 1, JSON.stringify(state.handoffDispositions));
+      }, { timeout: 5000, interval: 50 });
+      await delay(150, undefined, { signal: cluster.signal });
+      const state = (await cluster.state(ingress)).webSockets;
+      const offers = state.handoffPrepareAttempts - before.handoffPrepareAttempts;
+      assert.ok(offers >= 1 && offers <= 4, disposition + ' prepare attempts: ' + offers);
+      assert.equal(state.ingress.open, 1);
+      assert.equal((await cluster.state(home)).webSockets.execution.open, 1);
+      const message = next('message');
+      socket.send(disposition);
+      assert.equal(JSON.parse((await message)[0].toString()).data, disposition);
+      const closed = next('close');
+      socket.close(1000, 'done');
+      assert.equal((await closed)[0], 1000);
+    } finally {
+      socket.terminate();
+    }
+    await eventually('both WebSocket places are returned', async () => {
+      assert.equal((await cluster.state(ingress)).webSockets.inUse, 0);
+      assert.equal((await cluster.state(home)).webSockets.execution.open, 0);
+    });
+  }
+}
+
 // Hold a real relay write across the first offer window, with both original
 // proofs matched. The relay itself releases the proof when its write is held;
 // the host observes a marker without racing a Docker log query against expiry.
@@ -919,22 +988,8 @@ export async function parkedWebSocketBusyHandoff(cluster, route, { holdMs = 0, p
   const peer = execution !== home;
   const tenant = await cluster.tenant('busy-' + route);
   if (cluster.nodes.length > 1) await waitForDurableMembership(cluster);
-  const rank = (key, node) => createHash('sha256').update(`${key}\0${node}`).digest().readBigUInt64BE();
-  const placedOn = (key, owner) => cluster.nodes.every(node => node === owner || rank(key, owner) > rank(key, node));
-  const worker = Array.from({ length: 128 }, (_, n) => 'socket-' + n)
-    .find(name => placedOn(`${tenant.name}/${name}`, execution));
-  assert.ok(worker);
-  await cluster.deploy(tenant, worker, parkedWorker.replace("getByName('same-object')",
-    "getByName(new URL(request.url).searchParams.get('name'))"), parkedWorkerOptions);
-  const { namespaceId, shards } = await cluster.api(`${tenant.path}/workers/${worker}/namespaces/Receiver`,
-    { token: tenant.token });
-  const object = Array.from({ length: 128 }, (_, n) => 'object-' + n).find(name => {
-    const id = createHash('sha256').update(Buffer.from(namespaceId, 'hex')).update('name').update(name).digest();
-    return placedOn(`${namespaceId}/${id.readBigUInt64BE() % BigInt(shards)}`, home);
-  });
-  assert.ok(object);
-  const url = new URL(`/${tenant.name}/${worker}/`, cluster.urls[ingress]);
-  url.searchParams.set('name', object);
+  const endpoint = await deployParkedWorker(cluster, tenant, execution);
+  const url = endpoint(home);
   url.searchParams.set('hold', '1');
   url.searchParams.set('observe-close', '1');
   await setParkedHomeHold(url, true, cluster.signal);

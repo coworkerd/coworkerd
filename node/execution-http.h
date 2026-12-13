@@ -179,12 +179,13 @@ inline kj::Promise<void> relayExecutionHttp(kj::TaskSet& background,
     service = kj::heap<ExecutionHttpService>(kj::mv(service), std::move(opened.httpEvents), timer, lease,
         std::move(opened.sqlClientDisconnected));
   }
-  // The dispatcher retains the native attempt. A socket adopted by a
-  // different owner can outlive the original HTTP service indefinitely.
-  // Release its dispatcher with the backend, even while the client stays open.
-  if (hooks.webSocket) service = kj::mv(service).attach(kj::mv(opened.dispatcher));
+  // A declined upgrade releases its dispatcher at response completion,
+  // even when waitUntil keeps the backend alive. A 101 releases it when
+  // the original backend settles, independently of the adopted socket.
+  kj::Own<void> upgradeDispatcher;
+  if (hooks.webSocket) upgradeDispatcher = kj::heap(kj::mv(opened.dispatcher));
   co_await relayHttp(background, kj::mv(service).attach(kj::mv(opened.ready)), method,
-      kj::mv(url), kj::mv(headers), input, response, std::move(hooks));
+      kj::mv(url), kj::mv(headers), input, response, std::move(hooks), kj::mv(upgradeDispatcher));
 }
 
 }  // namespace coworkerd

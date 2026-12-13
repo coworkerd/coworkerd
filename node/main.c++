@@ -951,6 +951,7 @@ public:
     managedTransports.add(kj::mv(transport));
   }
   void stopManagedTransports() { managedTransports.clear(); }
+  void recordHandoffPrepare() { ++handoffPrepareAttempts; }
   void recordSocketWake() { ++socketWakes; }
   size_t openCount() const { return relays.size(); }
   size_t openCount(Role role) const {
@@ -979,6 +980,7 @@ public:
         ",\"toldToGoAway\":" + counts(goneAway) + ",\"parked\":" + std::to_string(parked) +
         ",\"handoffProofs\":" + counts(handoffOutcomes) +
         ",\"handoffDispositions\":" + counts(handoffDispositions) +
+        ",\"handoffPrepareAttempts\":" + std::to_string(handoffPrepareAttempts) +
         ",\"socketWakes\":" + std::to_string(socketWakes) +
         ",\"homeFrames\":{\"limitBytes\":" + std::to_string(frames->limitBytes()) +
         ",\"reservedBytes\":" + std::to_string(frames->usedBytes()) +
@@ -1040,7 +1042,7 @@ private:
   std::set<Relay*> relays;
   std::map<std::string, Relay*, std::less<>> managed;
   std::map<std::pair<std::string, std::string>, std::set<Relay*>> byObject;
-  uint64_t socketWakes = 0;
+  uint64_t socketWakes = 0, handoffPrepareAttempts = 0;
   std::map<std::string, uint32_t> places;
   std::array<std::map<std::string, uint64_t>, 2> open;
   std::array<uint64_t, 2> openedTotal{};
@@ -11961,6 +11963,12 @@ private:
     return registered && closeCommand == kj::none && !server.draining() &&
         server.holdsSocketLease(invocation, leaseGeneration);
   }
+  // A rejected commit can leave an idle socket at the same boundary, for
+  // example when the offer timer fired. Resume both pumps before waiting.
+  // Do not require another frame, or let a persistent refusal spin CONTROL.
+  kj::Promise<void> retryRefusedCommit() {
+    return server.clock().afterDelay(20 * kj::MILLISECONDS);
+  }
   // The first deadline marks a busy handoff. Once deferred, only progress
   // or termination can wake it. Subscribe locally before resuming a pump;
   // the accepting loop checks for a changed boundary on subscription.
@@ -12037,6 +12045,9 @@ private:
         registry.recordHandoffDisposition("peer-deferred-busy");
         deferred = true;
       }
+      // If one RPC fails, an already prepared leg resumes on its own
+      // two-second offer timer even if cancellation misses the reply.
+      registry.recordHandoffPrepare();
       auto paused = co_await kj::joinPromisesFailFast(kj::arr(pauseLeg(owner, token), pauseLeg(binding, token)));
       const bool matched = coworkerd::matchingWebSocketHandoff(paused[0], paused[1]);
       if (released && matched && current()) {
@@ -12075,7 +12086,10 @@ private:
       co_await kj::joinPromisesFailFast(kj::arr(resumeLeg(owner, token), resumeLeg(binding, token)));
       if (!current()) co_return;
       if (matched) {
-        if (released) continue;
+        if (released) {
+          co_await retryRefusedCommit();
+          continue;
+        }
         auto request = attempt->home.releaseHttpRequest();
         auto response = co_await server.clock().timeoutAfter(SOCKET_HANDOFF_OFFER_LIFETIME, request.send());
         if (!response.getAccepted()) co_return;
@@ -12116,6 +12130,7 @@ private:
         registry.recordHandoffDisposition("peer-deferred-busy");
         deferred = true;
       }
+      registry.recordHandoffPrepare();
       auto prepare = owner.prepareHandoffRequest();
       prepare.setOffer(token);
       auto paused = co_await prepare.send();
@@ -12182,14 +12197,16 @@ private:
       // The home release is a separate bounded round trip. Leave the old
       // bridge flowing during it and compare both positions again afterwards.
       const bool releaseHome = !released && matches();
-      // An expired commit may leave both positions unchanged. In that
-      // case obtain a new offer even without another application frame.
       auto changed = attempt->binding && !triedCommit
-          ? attempt->binding->onHandoffProgress() : kj::Promise<void>(kj::READY_NOW);
+          ? attempt->binding->onHandoffProgress() : kj::Promise<void>(kj::NEVER_DONE);
       auto cancel = owner.cancelHandoffRequest();
       cancel.setOffer(token);
       co_await cancel.send();
       if (!current() || !attempt->binding || !attempt->binding->handoffLegsOpen()) co_return;
+      if (triedCommit) {
+        co_await retryRefusedCommit();
+        continue;
+      }
       if (!releaseHome) {
         if (!(co_await waitForChange(kj::mv(changed), position, attempt->expiresAt, deferred))) co_return;
         continue;
@@ -12226,6 +12243,7 @@ private:
         co_await beforeDeadline(home.onHandoffProgress(), expires, deferred);
         continue;
       }
+      registry.recordHandoffPrepare();
       auto prepare = owner.prepareHandoffRequest();
       prepare.setOffer(token);
       auto paused = co_await prepare.send();
@@ -12246,7 +12264,7 @@ private:
         continue;
       }
       const coworkerd::WebSocketHandoffWatermark position{paused.getToWorker(), paused.getToClient()};
-      kj::Promise<void> changed = kj::READY_NOW;
+      kj::Maybe<kj::Promise<void>> changed;
       if (auto input = target.pauseForIngress(position)) {
         KJ_DEFER(input->switching.reset());
         auto commit = owner.commitHandoffRequest();
@@ -12280,7 +12298,11 @@ private:
       auto cancel = owner.cancelHandoffRequest();
       cancel.setOffer(token);
       co_await cancel.send();
-      if (!(co_await waitForChange(kj::mv(changed), position, expires, deferred))) co_return;
+      KJ_IF_SOME(progress, changed) {
+        if (!(co_await waitForChange(kj::mv(progress), position, expires, deferred))) co_return;
+      } else {
+        co_await retryRefusedCommit();
+      }
     }
   }
   void close(const coworkerd::WebSocketPolicyReports::Terminal& terminal) {

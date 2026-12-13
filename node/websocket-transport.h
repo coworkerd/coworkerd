@@ -294,6 +294,8 @@ private:
       {
         std::lock_guard lock(mutex);
         if (stopped) co_return;
+        // Close-log statistics only, never a handoff position. A concurrent
+        // stop can omit a write and a closed writer can discard a frame.
         if (!closing) ++count;
         done = kj::mv(written);
       }
