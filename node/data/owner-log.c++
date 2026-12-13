@@ -136,12 +136,24 @@ class UploadBudget final : public NodeUploadBudget {
   }
   struct Debit {
     uint64_t bytes;
-    bool interrupted = false;
+    bool interrupted = false, flushed = false;
     FlushCheck check = nullptr;
   };
   struct Account {
     std::map<uint64_t, Debit> charges;
-    uint64_t confirmed = 0;  // the suffix above this is still pending
+    uint64_t confirmed = 0, highWater = 0;
+    uint64_t frozenFrom = 0;
+    bool checking = false, sealed = false;
+
+    bool frozen(uint64_t n) const { return frozenFrom && n >= frozenFrom; }
+    bool unpublished(uint64_t first, uint64_t last) const {
+      if (!first || first > last || highWater != last || confirmed >= first) return false;
+      auto pos = charges.lower_bound(first);
+      for (uint64_t n = first;; ++n, ++pos) {
+        if (pos == charges.end() || pos->first != n || !pos->second.interrupted) return false;
+        if (n == last) return true;
+      }
+    }
   };
 
   struct Hold final : NodeUploadHold {
@@ -149,32 +161,42 @@ class UploadBudget final : public NodeUploadBudget {
     Stream id;
     uint64_t bytes;
     uint64_t number = 0;
-    bool landed = false;
+    bool landed = false, exposed = false;
 
     Hold(UploadBudget& node, Stream id, uint64_t bytes)
         : node(node), id(std::move(id)), bytes(bytes) {}
     ~Hold() {
-      if (landed) return;
+      if (exposed) return;
       std::lock_guard lock(node.mutex);
       if (!number) {
         node.used -= bytes;
       } else if (auto it = node.accounts.find(id); it != node.accounts.end()) {
         auto pos = it->second.charges.find(number);
-        if (pos != it->second.charges.end()) pos->second.interrupted = true;
+        if (pos != it->second.charges.end()) {
+          pos->second.interrupted = true;
+          pos->second.flushed = landed;
+        }
       }
     }
     void commit(uint64_t n, std::optional<uint64_t> recordBytes) override {
       auto actual = recordBytes.value_or(bytes);
       std::lock_guard lock(node.mutex);
-      if (number || !n || actual > bytes || !node.accounts[id].charges.emplace(n, Debit{actual}).second) {
+      auto& account = node.accounts[id];
+      if (number || !n || actual > bytes || account.frozenFrom ||
+          !account.charges.emplace(n, Debit{actual}).second) {
         throw std::invalid_argument("invalid upload reservation or position");
       }
+      account.highWater = std::max(account.highWater, n);
       node.used -= bytes - actual;
       number = n;
     }
     void flushed() override {
       if (!number) throw std::invalid_argument("uncommitted hold");
       landed = true;
+    }
+    void expose() override {
+      if (!landed) throw std::invalid_argument("unflushed commit");
+      exposed = true;
     }
   };
 
@@ -189,7 +211,9 @@ public:
   std::unique_ptr<NodeUploadHold> reserve(Database db, Term term, uint64_t bytes) override {
     std::lock_guard lock(mutex);
     if (used >= limit || bytes > limit - used) return nullptr;
-    auto hold = std::make_unique<Hold>(*this, stream(db, term), bytes);
+    auto id = stream(db, term);
+    if (auto it = accounts.find(id); it != accounts.end() && it->second.frozenFrom) return nullptr;
+    auto hold = std::make_unique<Hold>(*this, std::move(id), bytes);
     used += bytes;
     return hold;
   }
@@ -199,7 +223,7 @@ public:
     auto it = accounts.find(stream(db, term));
     if (it == accounts.end()) return;
     auto& account = it->second;
-    if (!account.charges.empty() && through <= account.charges.rbegin()->first) {
+    if (!account.frozen(through) && !account.charges.empty() && through <= account.charges.rbegin()->first) {
       account.confirmed = std::max(account.confirmed, through);
     }
   }
@@ -210,18 +234,20 @@ public:
     std::lock_guard lock(mutex);
     auto it = accounts.find(stream(key.database, f.term));
     if (it == accounts.end()) return;
+    if (it->second.frozen(f.end)) return;
     auto& bytes = it->second.charges;
     for (auto pos = bytes.lower_bound(f.start); pos != bytes.end() && pos->first <= f.end;) {
       used -= pos->second.bytes;
       pos = bytes.erase(pos);
     }
-    if (bytes.empty()) accounts.erase(it);
+    if (bytes.empty() && !it->second.frozenFrom) accounts.erase(it);
   }
 
   void recover(const Database& db, Term term, uint64_t number, uint64_t bytes, bool confirmed) override {
     if (!number) throw std::invalid_argument("invalid recovered commit number");
     std::lock_guard lock(mutex);
     auto& account = accounts[stream(db, term)];
+    if (account.frozen(number)) throw std::invalid_argument("frozen upload suffix");
     auto it = account.charges.find(number);
     if (it != account.charges.end()) {
       if (it->second.bytes != bytes || (number <= account.confirmed) != confirmed) {
@@ -235,6 +261,7 @@ public:
     // New reservations wait for coverage to restore headroom.
     if (bytes > UINT64_MAX - used) throw std::overflow_error("recovered upload bytes overflow");
     account.charges.emplace(number, Debit{bytes});
+    account.highWater = std::max(account.highWater, number);
     if (confirmed) account.confirmed = std::max(account.confirmed, number);
     used += bytes;
   }
@@ -245,7 +272,9 @@ public:
     if (it == accounts.end() || number <= it->second.confirmed) return nullptr;
     auto& charges = it->second.charges;
     auto pos = charges.find(number);
-    if (pos == charges.end() || !pos->second.interrupted) return nullptr;
+    // An individual absence must not break the evidence for a suffix.
+    if (pos == charges.end() || !pos->second.interrupted || pos->second.flushed ||
+        it->second.frozen(number) || number != it->second.highWater) return nullptr;
     auto& debit = pos->second;
     if (!debit.check) {
       debit.check = std::make_shared<const InterruptedFlush>(db, term, number, debit.bytes);
@@ -266,6 +295,7 @@ public:
       auto& account = it->second;
       auto pos = account.charges.find(check->number);
       if (pos == account.charges.end() || pos->second.check != check ||
+          account.frozen(check->number) || check->number != account.highWater ||
           check->number <= account.confirmed) return;
       if (size) {
         if (*size != pos->second.bytes) throw std::invalid_argument("wrong recovered record size");
@@ -275,8 +305,51 @@ public:
       }
       used -= pos->second.bytes;
       account.charges.erase(pos);
-      if (account.charges.empty()) accounts.erase(it);
+      if (account.charges.empty() && !account.frozenFrom) accounts.erase(it);
     });
+  }
+
+  kj::Promise<bool> discardSuffix(UnpublishedSuffix suffix, SuffixRecovery& disk) override {
+    auto id = stream(suffix.database, suffix.term);
+    // Freeze this exact range across the waits. A concurrent probe, an
+    // old disk answer or a late destructor cannot release it a second time.
+    {
+      std::lock_guard lock(mutex);
+      auto it = accounts.find(id);
+      if (it == accounts.end()) co_return false;
+      auto& account = it->second;
+      if (account.checking || (account.sealed && account.frozenFrom != suffix.first) ||
+          !account.unpublished(suffix.first, suffix.last)) co_return false;
+      account.frozenFrom = suffix.first;
+      account.checking = true;
+    }
+    auto finish = kj::defer([&]() {
+      std::lock_guard lock(mutex);
+      auto& account = accounts.at(id);
+      account.checking = false;
+      if (!account.sealed) account.frozenFrom = 0;
+    });
+
+    co_await disk.fence(suffix);
+    auto reason = co_await disk.prove(suffix);
+    if (reason != SuffixProof::PREDECESSOR_LOST &&
+        !(reason == SuffixProof::FACET_CONFLICT && suffix.database.number != 0)) co_return false;
+    {
+      std::lock_guard lock(mutex);
+      // A lost discard reply may mean the on-disk fence already exists.
+      // Keep this term closed while recovery retries the same suffix.
+      accounts.at(id).sealed = true;
+    }
+    co_await disk.invalidate(suffix);
+    if (!co_await disk.verifyPrefix(suffix)) co_return false;
+
+    std::lock_guard lock(mutex);
+    auto& charges = accounts.at(id).charges;
+    for (auto it = charges.lower_bound(suffix.first); it != charges.end();) {
+      used -= it->second.bytes;
+      it = charges.erase(it);
+    }
+    co_return true;
   }
 };
 
@@ -359,6 +432,14 @@ struct OwnerLog::State final : kj::TaskSet::ErrorHandler {
     Ledger::Handle charge;
     uint64_t deadline;
     std::unique_ptr<NodeUploadHold> writing;
+    bool landed = false;
+
+    void protect() {
+      if (writing) {
+        writing->expose();
+        writing.reset();
+      }
+    }
   };
 
   struct Attempt {
@@ -492,6 +573,7 @@ struct OwnerLog::State final : kj::TaskSet::ErrorHandler {
       // Sample the owner's membership epoch on its lease clock for each
       // individual reply, after any waits and deadline work (§6.5).
       if (!active()) break;
+      entry.protect();
       entry.reply->fulfill(onTime ? Confirmation::CONFIRMED : Confirmation::NOT_CONFIRMED);
       ++confirmed;
       ledger->release(entry.charge);
@@ -549,9 +631,9 @@ struct OwnerLog::State final : kj::TaskSet::ErrorHandler {
   void landed(uint64_t number) {
     auto& entry = at(number);
     entry.writing->flushed();
-    entry.writing.reset();
+    entry.landed = true;
     if (number != flushed + 1) return;
-    do { ++flushed; } while (flushed < last() && !at(flushed + 1).writing);
+    do { ++flushed; } while (flushed < last() && at(flushed + 1).landed);
     // With an exact binding, a single node need not await a second
     // registry lookup to confirm locally. Publication still waits.
     if (partners.empty() && bindingVerified) advance(flushed);
@@ -578,13 +660,16 @@ struct OwnerLog::State final : kj::TaskSet::ErrorHandler {
         }
         registrationError.emplace(kj::mv(error));
         for (auto& entry : tail) {
-          if (entry.reply) entry.reply->reject(registrationError->clone());
+          if (entry.reply) {
+            entry.reply->reject(KJ_EXCEPTION(FAILED, "post-commit NOT_CONFIRMED",
+                registrationError->getDescription()));
+          }
         }
       }));
       return;
     }
 
-    local = flushed;
+    while (local < flushed) at(++local).protect();
     if (partners.empty()) {
       if (!bindingVerified) advance(local);
     } else if (!draining) {

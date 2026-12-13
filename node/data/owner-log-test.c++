@@ -935,7 +935,12 @@ void facetMismatch(kj::WaitScope& wait) {
   wait.poll();
   KJ_REQUIRE(a.poll(wait));
   auto failure = kj::runCatchingExceptions([&]() { (void)a.wait(wait); });
-  KJ_REQUIRE(failure != nullptr);
+  KJ_IF_SOME(error, failure) {
+    KJ_REQUIRE(error.getDescription().contains("post-commit NOT_CONFIRMED"));
+    KJ_REQUIRE(error.getDescription().contains("registry mismatch"));
+  } else {
+    KJ_FAIL_REQUIRE("permanent registration error must surface");
+  }
   auto uploadError = kj::runCatchingExceptions([&]() { (void)log.unuploaded(0, 1); });
   KJ_REQUIRE(uploadError != nullptr);
   disk.advance(3010);
@@ -1046,6 +1051,10 @@ void reconnectAndRefuse(kj::WaitScope& wait) {
   resume(log, "p", 0);
   wait.poll();
   KJ_REQUIRE(disk.sends[2]->isWaiting() && !a.poll(wait) && !b.poll(wait));
+  auto& sent = disk.sent.at("p");
+  KJ_REQUIRE(std::count_if(sent.begin(), sent.end(), [](const Commit& c) {
+    return c.number == 1;
+  }) == 3);
   disk.advance(2510);
   disk.sends[2]->fulfill();
   wait.poll();
@@ -1267,6 +1276,143 @@ void slowRetry(kj::WaitScope& wait) {
   }
 }
 
+struct SuffixDisk final : SuffixRecovery {
+  UnpublishedSuffix expected;
+  std::set<uint64_t> local, bucket;
+  bool known = false, conflict = false, loseReply = false, valid = false;
+  bool gated = false, retired = false;
+  std::vector<Disk::Gate> gates;
+  std::string order;
+
+  explicit SuffixDisk(UnpublishedSuffix suffix): expected(suffix) {}
+  kj::Promise<void> step(UnpublishedSuffix suffix, char call) {
+    KJ_REQUIRE(suffix == expected);
+    order += call;
+    if (!gated) return kj::READY_NOW;
+    auto pair = kj::newPromiseAndFulfiller<void>();
+    gates.push_back(kj::mv(pair.fulfiller));
+    return kj::mv(pair.promise);
+  }
+  kj::Promise<void> fence(UnpublishedSuffix suffix) override {
+    return step(suffix, 'F');
+  }
+  kj::Promise<SuffixProof> prove(UnpublishedSuffix suffix) override {
+    return step(suffix, 'P').then([this]() {
+      if (!known) return SuffixProof::UNKNOWN;
+      if (conflict) return SuffixProof::FACET_CONFLICT;
+      return local.contains(expected.first) || bucket.contains(expected.first)
+          ? SuffixProof::RECOVERABLE : SuffixProof::PREDECESSOR_LOST;
+    });
+  }
+  kj::Promise<void> invalidate(UnpublishedSuffix suffix) override {
+    return step(suffix, 'I').then([this]() -> kj::Promise<void> {
+      local.erase(local.lower_bound(expected.first), local.end());
+      retired = true;
+      if (std::exchange(loseReply, false)) return KJ_EXCEPTION(DISCONNECTED, "lost discard reply");
+      return kj::READY_NOW;
+    });
+  }
+  kj::Promise<bool> verifyPrefix(UnpublishedSuffix suffix) override {
+    return step(suffix, 'V').then([this]() {
+      return valid && retired && local.lower_bound(expected.first) == local.end() &&
+          (expected.first == 1 || local.contains(expected.first - 1));
+    });
+  }
+};
+
+void neverDiscardExposed(kj::WaitScope& wait) {
+  for (bool confirmed : {false, true}) {
+    Disk disk;
+    auto node = makeNodeUploadBudget(recordSize);
+    {
+      auto log = makeLog(disk, record(2), facet, 0, limits, node.get());
+      auto reply = append(log, writePage());
+      disk.land(0, wait);
+      KJ_REQUIRE(disk.sent.at("p").size() == 1);
+      if (confirmed) {
+        ack(log, "p", 1, facet);
+        KJ_REQUIRE(reply.wait(wait) == yes);
+      }
+    }
+    UnpublishedSuffix suffix{facet, first, 1, 1};
+    SuffixDisk diskCheck(suffix);
+    diskCheck.conflict = diskCheck.known = diskCheck.valid = true;
+    KJ_REQUIRE(!node->discardSuffix(suffix, diskCheck).wait(wait));
+    KJ_REQUIRE(diskCheck.order.empty() && !node->reserve(root, nextTerm, 1));
+    node->covered(file(facet, first, 1));
+    KJ_REQUIRE(bool(node->reserve(root, nextTerm, recordSize)));
+  }
+}
+
+void suffixAfterHole(kj::WaitScope& wait) {
+  for (bool keepPrefix : {false, true}) {
+    auto prefix = uint64_t(keepPrefix);
+    auto capacity = (prefix + 2) * recordSize;
+    auto node = makeNodeUploadBudget(capacity);
+    Disk failed;
+    {
+      auto hole = makeLog(failed, record(2), root, 0, limits, node.get());
+      if (keepPrefix) {
+        auto kept = append(hole, writePage('x'));
+        failed.land(0, wait);
+        ack(hole, "p", 1);
+        KJ_REQUIRE(kept.wait(wait) == yes);
+      }
+      auto a = append(hole, writePage('a'));
+      auto b = append(hole, writePage('b'));
+      failed.land(prefix + 1, wait);
+      failed.flushes[prefix]->reject(KJ_EXCEPTION(FAILED, "nothing reached disk"));
+      wait.poll();
+      KJ_REQUIRE(a.wait(wait) == no && !b.poll(wait) && failed.sent["p"].size() == prefix);
+      KJ_REQUIRE(!canAdmit(hole, 1) && hole.unuploaded(prefix, 2).empty());
+      failed.advance(100);
+      KJ_REQUIRE(b.wait(wait) == no);
+    }
+    UnpublishedSuffix suffix{root, first, prefix + 1, prefix + 2};
+    SuffixDisk disk(suffix);
+    disk.local.insert(suffix.last);
+    if (keepPrefix) disk.local.insert(1);
+    KJ_REQUIRE(!node->interrupted(root, first, suffix.first));
+    KJ_REQUIRE(!node->interrupted(root, first, suffix.last));
+    KJ_REQUIRE(!node->discardSuffix({root, first, suffix.first, suffix.first}, disk).wait(wait));
+    if (keepPrefix) {
+      KJ_REQUIRE(!node->discardSuffix({root, first, 1, 3}, disk).wait(wait));
+    }
+    KJ_REQUIRE(disk.order.empty());
+    KJ_REQUIRE(!node->discardSuffix(suffix, disk).wait(wait));
+    disk.known = true;
+    disk.bucket.insert(suffix.first);
+    KJ_REQUIRE(!node->discardSuffix(suffix, disk).wait(wait));
+    KJ_REQUIRE(disk.order == "FPFP" && !disk.retired && !node->reserve(facet, first, 1));
+    disk.bucket.clear();
+    disk.loseReply = true;
+    auto error = kj::runCatchingExceptions([&]() { (void)node->discardSuffix(suffix, disk).wait(wait); });
+    KJ_REQUIRE(error != nullptr && disk.retired && !node->reserve(facet, first, 1));
+    KJ_REQUIRE(!node->discardSuffix(suffix, disk).wait(wait));
+    KJ_REQUIRE(!node->reserve(facet, first, 1));
+    disk.valid = true;
+    disk.gated = true;
+    disk.order.clear();
+    auto pending = node->discardSuffix(suffix, disk).eagerlyEvaluate(nullptr);
+    for (size_t i = 0; i < 4; ++i) {
+      wait.poll();
+      KJ_REQUIRE(disk.gates.size() == i + 1 && !node->reserve(facet, first, 1));
+      KJ_REQUIRE(!node->discardSuffix(suffix, disk).wait(wait));
+      disk.gates[i]->fulfill();
+    }
+    KJ_REQUIRE(pending.wait(wait) && disk.order == "FPIV");
+    KJ_REQUIRE(disk.local.size() == prefix && !node->reserve(root, first, 1));
+    KJ_REQUIRE(!node->discardSuffix(suffix, disk).wait(wait));
+    auto free = node->reserve(root, nextTerm, 2 * recordSize);
+    KJ_REQUIRE(bool(free) && !node->reserve(facet, nextTerm, 1));
+    if (keepPrefix) {
+      node->recover(root, first, 1, recordSize, true);
+      node->covered(file(root, first, 1));
+      KJ_REQUIRE(bool(node->reserve(facet, nextTerm, recordSize)));
+    }
+  }
+}
+
 void retryAndFence(kj::WaitScope& wait) {
   Disk disk;
   auto log = makeLog(disk, record(2));
@@ -1422,6 +1568,38 @@ struct RegistryDisk final : Disk {
     });
   }
 };
+
+void suffixAfterConflict(kj::WaitScope& wait) {
+  RegistryDisk::Registry registry;
+  RegistryDisk disk(registry);
+  auto node = makeNodeUploadBudget(recordSize);
+  {
+    auto log = makeLog(disk, record(1), facet, 0, limits, node.get());
+    disk.loseAnswer = true;
+    auto a = append(log, writePage(), 5000);
+    registry.entries.emplace(facet.number, RegistryDisk::Binding{4, "child"});
+    disk.land(0, wait);
+    KJ_REQUIRE(!a.poll(wait) && log.unuploaded(0, 1).empty());
+    disk.advance(1010);
+    wait.poll();
+    auto error = kj::runCatchingExceptions([&]() { (void)a.wait(wait); });
+    KJ_REQUIRE(error != nullptr && disk.local.size() == 1 && disk.sent.empty());
+    KJ_REQUIRE(!node->reserve(root, first, 1));
+  }
+  UnpublishedSuffix suffix{facet, first, 1, 1};
+  SuffixDisk recovery(suffix);
+  recovery.local.insert(1);
+  KJ_REQUIRE(!node->discardSuffix(suffix, recovery).wait(wait));
+  recovery.known = true;
+  KJ_REQUIRE(!node->discardSuffix(suffix, recovery).wait(wait));
+  KJ_REQUIRE(!recovery.retired && !node->reserve(root, first, 1));
+  recovery.conflict = registry.entries.at(facet.number) != disk.wanted;
+  recovery.valid = true;
+  KJ_REQUIRE(node->discardSuffix(suffix, recovery).wait(wait));
+  KJ_REQUIRE(recovery.local.empty() && !node->reserve(facet, first, 1));
+  auto other = node->reserve(root, first, recordSize);
+  KJ_REQUIRE(bool(other) && !node->reserve(root, first, 1));
+}
 
 void competingCreate(kj::WaitScope& wait) {
   using Binding = RegistryDisk::Binding;
@@ -1940,6 +2118,9 @@ int main() {
   lastLeaseCheck(wait);
   slowRetry(wait);
   retryAndFence(wait);
+  neverDiscardExposed(wait);
+  suffixAfterHole(wait);
+  suffixAfterConflict(wait);
   framesAndRecovery(wait);
   confirmations(wait);
   largerTerms(wait);

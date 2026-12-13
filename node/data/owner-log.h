@@ -64,11 +64,13 @@ public:
   virtual ~NodeUploadHold() = default;
   // Before consumption destruction returns just this reservation. At
   // commit transfer it once to the node under (database, term, number).
-  // Return any excess allowance at transfer. Keep the hold until flush
-  // completion, then mark it flushed before dropping it. Destruction
-  // before a flush answer hands an uncertain write to recovery.
+  // Return excess allowance at transfer. A successful local flush can
+  // still be behind a hole or a missing facet registration. Keep its
+  // hold until it is irrevocable, or hand it off on teardown.
   virtual void commit(uint64_t number, std::optional<uint64_t> recordBytes = std::nullopt) = 0;
   virtual void flushed() = 0;
+  // Call before any confirmation, send or uploader access.
+  virtual void expose() = 0;
 };
 // A recovery check identifies one specific interrupted flush. A later
 // write at the same position cannot be settled by an older check.
@@ -90,6 +92,30 @@ public:
   virtual kj::Promise<std::optional<uint64_t>> inspect(FlushCheck) = 0;
 };
 
+struct UnpublishedSuffix {
+  Database database;
+  Term term;
+  uint64_t first, last;  // inclusive, including a missing predecessor
+  bool operator==(const UnpublishedSuffix&) const = default;
+};
+enum class SuffixProof { UNKNOWN, RECOVERABLE, PREDECESSOR_LOST, FACET_CONFLICT };
+
+class SuffixRecovery {
+public:
+  virtual ~SuffixRecovery() = default;
+  // Stop this stream and settle or fence all writes, sends and uploads.
+  virtual kj::Promise<void> fence(UnpublishedSuffix) = 0;
+  // Check all recoverable history, including bucket coverage. A local
+  // miss, a lost create reply or a timeout is never proof of permanent loss.
+  virtual kj::Promise<SuffixProof> prove(UnpublishedSuffix) = 0;
+  // Durably invalidate exactly this suffix, preserving the valid prefix
+  // and forbidding number reuse in this term across restart. Idempotent.
+  virtual kj::Promise<void> invalidate(UnpublishedSuffix) = 0;
+  // Verify the recovered image excludes these changes, includes the valid
+  // prefix and cannot resurrect the invalidated suffix after restart.
+  virtual kj::Promise<bool> verifyPrefix(UnpublishedSuffix) = 0;
+};
+
 class NodeUploadBudget {
 public:
   virtual ~NodeUploadBudget() = default;
@@ -109,6 +135,10 @@ public:
   // adapter must outlive the promise.
   virtual FlushCheck interrupted(const Database&, Term, uint64_t number) = 0;
   virtual kj::Promise<void> reconcile(FlushCheck, FlushRecovery&) = 0;
+  // Use after teardown for a blocked suffix, before recovering individual
+  // charges. Never discard a prefix or a record exposed to another node,
+  // the uploader or a successful caller. A false result releases nothing.
+  virtual kj::Promise<bool> discardSuffix(UnpublishedSuffix, SuffixRecovery&) = 0;
 };
 std::unique_ptr<NodeUploadBudget> makeNodeUploadBudget(uint64_t limitBytes = 4ull << 30);
 
@@ -130,8 +160,8 @@ public:
   // no commits through send, retransmission or unuploaded. The owner
   // initiates deletion separately through Uploader::deleteFacet (§§2, 5).
   // DISCONNECTED denotes an uncertain create to recheck on retry. A
-  // permanent mismatch or read failure rejects waiting requests and
-  // surfaces on unuploaded(), including during a drain.
+  // permanent mismatch or read failure rejects waiting requests as
+  // post-commit NOT_CONFIRMED and surfaces on unuploaded(), even in drain.
   virtual kj::Promise<void> ensureFacet(Database, Term) = 0;
   // Cancellation ends the borrow, including any subordinate transfers.
   // Recompute for each send, including retries. The first record in the
@@ -158,7 +188,7 @@ public:
   // their entries. Apply each changed page's last image once.
   // Node accounting outlives logs and outstanding tickets. A consumed
   // charge survives timeout and teardown. Hand off the tail and its
-  // charges to recovery until exact upload coverage settles them.
+  // charges to recovery until coverage or verified local retirement.
   OwnerLog(Database, TermRecord, RecoveredDatabase, ltx::Sidecar, PendingLimits, OwnerIO&,
       const ltx::Checksums&, NodeUploadBudget&);
   ~OwnerLog();
