@@ -137,24 +137,25 @@ manifest revision:
    namespaces (created once). Confirm that every hash the revision refers to exists below this tenant's own
    directory; an object that the revision the change is computed from does not refer to, and that is older than
    half the sweep's age by the store's clock, is uploaded again first, and a registration the writer created
-   that long ago is left alone and another one is created, so that the sweep does not take either away under the
-   commit.
+   that long ago is left alone and another one is created. Repeat preparation if half that age elapses before
+   the first create request. A new namespace id belongs to one proposed revision. Read the base before
+   registering it and allocate a new id if a different base requires a new introduction.
 2. Commit: create revision "last plus one" only if absent. If another writer was first, read again, compute
    again, try again. The create of the next revision is the commit: a change takes effect as a whole or not at
    all. Every computed revision carries its writer's value of section 7.1 and a value drawn at random for that
    computation (128 bits), so no two computations produce equal bytes: a writer whose create was not answered
    reads the revision back and knows its own, and repeats a create only with the same bytes. After its create
    took effect, the writer lists the names after its own revision, to the end of the listing or until it has
-   seen a second name. With at most one name there, its revision is the latest or the one before the latest, and
-   the change is confirmed. With two or more, the writer was late and its number lies below the revisions that
-   are kept, or so much happened since that its revision is history already. It cannot tell which, so it does
-   not go on to step 3 and answers with a conflict; the caller reads again. It does not delete what it created:
-   no reader takes it from then on, because a reader takes only a revision that nothing follows after it was
-   read (section 5); the next pruning removes it; and a writer that deleted here could remove a revision others
-   have built on.
+   seen a second name. After this listing the writer checks for the tenant's permanent deleted mark, including
+   on recovery of a lost reply. If present, the request fails and the writer publishes nothing further for this
+   change. With the mark absent and at most one name there, the change is confirmed. With two or more,
+   the writer cannot tell a late create below the kept revisions from a change that is already history.
+   It skips step 3 and reports a conflict. The caller reads again. The writer leaves its revision in place.
+   No reader takes it as current (section 5). The next pruning removes it.
 3. After: look again for every object and registration that the revision the change was computed from does not
-   refer to. An object that is missing is uploaded again. A registration that carries a deleted mark by now is
-   given up: the next revision removes its entry, and the request is answered as failed. Then create the claims
+   refer to. An object that is missing is uploaded again. Require a matching live registration for each new
+   namespace. On a missing, mismatched or marked registration, remove only that mapping in a further revision
+   and fail the request. An uncertain read cannot prove absence or success. Then create the claims
    of hostnames this revision added (section 6.2); write `current`; append a change-list entry. Only then is the
    request answered as done.
 
@@ -162,12 +163,12 @@ What an interrupted change leaves behind, and who deals with it:
 
 | Interrupted after | Left behind | Who removes it |
 | --- | --- | --- |
-| Code or definitions uploaded | Objects no revision refers to | The sweep, when old enough |
+| Code or definitions uploaded | Unreferenced content | The sweep reports it when old enough and leaves it in place |
 | A namespace registered | A registration nobody refers to, with no data below it | The sweep, when old enough, by the flow of section 9 |
 | The revision committed, a claim not yet created | A listed hostname without its claim; it is not routed | The tenant's next write completes or removes it |
 | The revision committed, no change-list entry | Nodes do not know yet | The caller's retry; the nodes' periodic recheck |
 | A late create below the kept revisions | A revision no reader takes | The next pruning |
-| The revision committed, an object removed by the sweep meanwhile | A version naming a missing object | The second look of step 3; where the writer did not get that far, the sweep's report and a new deployment |
+| The revision committed, a new registration missing, mismatched or marked | An unusable namespace | Step 3 removes the entry. The next sweep reports any remaining reference |
 | The revision committed, the writer found two or more names after it | A change that took effect without its claims, `current` and change-list entry, answered as a conflict | The caller reads again and finds it; the tenant's next write; the nodes' periodic recheck |
 
 Several control planes that change one tenant meet in one place only: that tenant's next revision. Changes of
@@ -181,20 +182,17 @@ and the one before it are never removed, so each of those two numbers was create
 computed from the latest revision of its time; a late create can succeed only below both, where its writer finds
 two or more names after its own.
 
-The sweep is where this section rests on time. It removes an object below a tenant's directory when the latest
-revision does not refer to it and it is older than the sweep's age by the store's clock; immediately before each
-delete it looks at both again, the age first and the latest revision last, and it sends the delete only when
-little time has passed on its own clock since the first of those looks (otherwise it starts that object again);
-it sends each delete once. A registration that no revision refers to, with nothing below it and that old, gets
-its deleted mark the same way. Two things protect a change. Its commit follows the look of step 1 within half
-that age, so nothing it newly refers to grows old enough before the commit; and the second look of step 3 finds
-a delete that arrived in between. What remains: the sweep's delete follows its two looks by as long as the store
-and the network take, so it can arrive after a writer's second look when the object was uploaded again, by that
-writer or another, after the sweep's look at its age, and the revision that refers to it was committed after the
-sweep's look at the revision, or while a writer stood still for longer than half the age; and a writer can stop
-before its second look. Then a version names an object that is gone, or a namespace that was just added carries
-a deleted mark. Nodes report such a version by name and do not run it, and open no term below such a namespace;
-the sweep reports both in its next round; deploying again, or adding the class or database again, repairs it.
+In 0.7.0 the sweep reports old code, definitions, packages and assets that the latest revision does not
+reference. It never deletes these content objects. They continue to occupy storage. Deleting a tenant still
+removes its directory (section 6.3).
+
+Before marking an orphan registration of a live tenant, the sweep observes the registration, reads the
+tenant's current revision and waits for a later revision. This settles the slot in which the id could first
+appear. Without that evidence the sweep defers removal, so a quiet tenant can retain empty registrations.
+It then checks that the registration is older than the sweep age by the store's clock, its data prefix is empty
+and no retained revision refers to it, in that order. If too much time passes on its monotonic clock it repeats
+the checks. It sends the mark once and follows section 9. The sweep reports references to missing, mismatched
+or marked registrations and to missing content. Nodes name affected versions and do not run them.
 
 A program that rewrites whole objects (the control plane, the internal tool) refuses to write when the bucket
 has a registered feature it does not know, because it would drop that feature's fields. In objects that are
@@ -203,30 +201,28 @@ addressed by hash, every new field is must-understand.
 ### 6.2 Hostnames
 
 A claim is `hostnames/<hostname>/<sequence>` holding the tenant id and a random claim number. A manifest lists
-each of its hostnames with the claim number. Unlike every other fact, the manifest comes first and the claim
-last:
+each hostname with its random claim number and the intended sequence. It preserves both across unrelated
+edits so that another writer can resume the attempt. The manifest comes first and the claim last.
 
 1. To add a hostname, read the claim with the largest sequence k, then the manifest of the tenant it names (in
    this order). If that manifest lists the hostname with that claim's number and the tenant is another one,
    refuse: the hostname is taken.
-2. Commit a manifest revision that lists the hostname with a new random claim number.
-3. Create claim k + 1 with this tenant's id and that number, only if absent. Created: the hostname is this
-   tenant's. Exists already with this tenant's id and this number: someone completed the entry (rule 5), and the
-   hostname is this tenant's just the same. Another writer was first: commit a revision without the entry and
-   answer that the hostname is taken.
+2. Commit a manifest revision that lists the hostname with a new random claim number and sequence k + 1.
+3. Create claim k + 1 with this tenant's id and that number, only if absent. A retry uses that same sequence
+   and number. An existing claim there with both the same tenant id and number counts as success. If another
+   claim won, remove the pair in a new revision only while it still carries the losing number, and answer
+   that the hostname is taken. Recheck that condition on each recomputation.
 4. To give a hostname up, commit a revision that no longer lists it. Nothing is deleted.
-5. A claim number that was removed from a manifest is never listed again; every add uses a new number. Within a
-   tenant an entry is added or removed, never renumbered in place. An entry whose claim does not exist yet (a
-   writer stopped between 2 and 3) is completed with the listed number when the hostname has no other owner, and
-   removed otherwise.
+5. A helper reads the claim at the sequence in the manifest. If absent it retries the same create. If the
+   claim matches, it keeps the pair. Only a different claim there permits a new attempt. The helper repeats
+   step 1 and, before step 3, replaces the pending pair in a new revision with a fresh random number and the
+   new sequence. If another tenant owns the hostname, it removes only the pending pair. It checks the exact
+   pair again on each revision conflict. A removed number is never listed again.
 6. A manifest lists a hostname at most once, and adding a hostname the tenant already holds changes nothing. The
    default hostname itself cannot be claimed.
 
-Why this is enough: a tenant becomes the owner at the create of step 3, the step the store decides, and its
-manifest lists the pair before that. Another writer may create the next claim only after it read this claim and
-then found the pair unlisted, which can only be after the owner removed it; a removed number does not come back.
-No time rule is involved, and claims need no cleanup. A hostname gains one small object each time its owner
-changes.
+Ownership follows section 5, rule 3. A delayed claim whose pair has been removed grants no ownership.
+Claims need no cleanup.
 
 ### 6.3 Tenants
 
@@ -238,7 +234,9 @@ changes.
 - Deleting a tenant: a revision marks it as being deleted and it stops serving (a tenant without a manifest has
   nothing to mark); each of its namespaces is deleted (section 9); its credentials are removed;
   `tenant-ids/<id>.deleted` is created; its directory is removed. The registration and the mark stay. Each step
-  can be repeated after an interruption.
+  can be repeated after an interruption. Deletion revisits permanently marked ids and removes any late
+  tenant or credential objects. The mark takes effect immediately. Physical cleanup converges after the
+  last outstanding write arrives.
 
 ## 7. How nodes learn of changes
 
@@ -396,8 +394,11 @@ days, for usage). Three rules hold:
    created once: the node id, the time, the reason and who asked. A retired id cannot register again, a member
    with a retired id is ignored, and a node that finds its own id retired stops for good. Only after that record
    exists are the node's membership record and its `nodes/<node id>/durable-usage` removed; this order makes a
-   late delete harmless. Hourly usage objects stay for their retention time. A node that leaves for good has
-   uploaded what it holds for other owners before its record is created (durable-data-format.md, section 6.4).
+   late delete harmless. Hourly usage objects stay for their retention time. Before permanent departure the
+   node closes partner append admission across restarts, settles admitted appends and uploads all it holds
+   before retirement (durable-data-format.md, section 6.4). An operator can retire an unreachable node only
+   after preventing further activity under that id and waiting out its membership leases (section 6.4
+   of the same document). A node checks retirement after registration and before using a new epoch.
 3. A tenant id, a namespace id and a node id in these objects are the identifiers of sections 8 and 9.
 
 ## 13. What is policy
