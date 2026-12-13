@@ -65,12 +65,31 @@ void choices() {
   auto plan = read({image(2), small(3, 5), merge(1, 5), image(2, t2), merge(3, 5, t2), small(3, 5, t2)});
   check(plan.snapshot == image(2, t2) && plan.logs == std::vector{merge(3, 5, t2)}, "equal histories");
   check(read({merge(1, 2), small(1, 4)}).logs == std::vector{small(1, 4)}, "level before greater end");
-  auto tied = read({image(2), small(1, 5), small(3, 5)});
-  check(tied.logs == std::vector{small(3, 5)}, "same-kind tie missed exact join");
-  auto pre = verify(tied, [](const File& file) {
-    return Verification{true, 0, file.end, file.end};
-  });
-  check(pre && pre->reason == ReadFailure::PRE_CHECKSUM, "tie skipped the exact join check");
+  // Match the start across levels, even when the overlap is a merge.
+  for (auto overlap : {small(1, 5), merge(1, 5)}) {
+    for (auto exact : {small(3, 5), merge(3, 5)}) {
+      std::array<File, 3> files{image(2), overlap, exact};
+      std::array order{0, 1, 2};
+      do {
+        auto tied = read({files[order[0]], files[order[1]], files[order[2]]});
+        check(tied.logs == std::vector{exact}, "tie missed exact join");
+        std::vector<File> applied;
+        auto pre = verify(tied, [&](const File& file) {
+          applied.push_back(file);
+          return Verification{true, 0, file.end, file.end};
+        });
+        check(pre && pre->reason == ReadFailure::PRE_CHECKSUM && pre->file == exact &&
+            pre->through == 2 && applied == std::vector{image(2), exact},
+            "tie skipped the exact pre-check or fell back after failure");
+      } while (std::next_permutation(order.begin(), order.end()));
+    }
+  }
+  check(read({image(2), small(3, 5), merge(1, 5, t2)}).logs == std::vector{merge(1, 5, t2)},
+      "exact join outranked higher term");
+  check(read({image(2), small(3, 5), merge(1, 6)}).logs == std::vector{merge(1, 6)},
+      "exact join outranked greater end");
+  check(read({image(2), small(3, 5), merge(3, 5)}).logs == std::vector{merge(3, 5)},
+      "exact tie did not reuse merge");
   auto gap = std::get<ReadFailure>(scan({image(2), small(4, 4)}));
   check(gap.reason == ReadFailure::GAP && gap.through == 2, "gap beyond snapshot");
   auto max = read({image(UINT64_MAX - 1), small(UINT64_MAX, UINT64_MAX)});
@@ -614,14 +633,19 @@ void boundedHistory() {
       image(UINT64_MAX - 1)});
   check(last.logs == std::vector{small(UINT64_MAX, UINT64_MAX)}, "run overflow at maximum position");
 
-  auto irregular = newPlanner(), regular = newPlanner();
+  auto irregular = newPlanner(), regular = newPlanner(), retained = newPlanner();
   uint64_t end = 0;
   for (uint64_t i = 1; i <= MAX_PLANNING_RECORDS; ++i) {
     const auto start = end + 1;
     end = start + i % 2;
     add(*irregular, small(start, end));
     add(*regular, small(i, i));
+    if (i <= 20'160) add(*retained, small(start, end));
+    if (i == 20'160) add(*retained, image(end));
   }
+  auto covered = std::get<ReadPlan>(retained->finish());
+  check(covered.logs.empty() && covered.peakBufferedRecords == 20'161, "wrong irregular history peak");
+  std::cout << "20160 irregular covered logs, peak " << covered.peakBufferedRecords << " buffered records\n";
   check(std::get<ReadPlan>(irregular->finish()).peakBufferedRecords == MAX_PLANNING_RECORDS,
       "input budget rejected its last record");
   add(*irregular, image(end));

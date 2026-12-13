@@ -15,10 +15,10 @@ uint64_t limit(const File& boundary) {
 
 bool lowerPriority(const File& a, const File& b) {
   if (a.term != b.term || a.end != b.end) return preferLog(b, a);
-  // Local tie choices for equal histories. Prefer a merge to avoid
-  // repeating compaction, then the latest start for an exact join.
-  if (a.kind != b.kind) return a.kind == File::SMALL_LOG;
-  return a.start < b.start;
+  // For equal terms and ends, the latest available start gives an
+  // exact join whenever one exists. Level only breaks a remaining tie.
+  if (a.start != b.start) return a.start < b.start;
+  return a.kind == File::SMALL_LOG && b.kind == File::MERGED_LOG;
 }
 
 // Consume starts once. Even after preferring a short log of a higher
