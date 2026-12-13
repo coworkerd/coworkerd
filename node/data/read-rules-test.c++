@@ -750,6 +750,14 @@ void delayedSnapshotCut() {
   check(restart.cutChain == std::vector{survivor} &&
       restart.outsideChain == std::vector{stalled, first}, "wrong head after excluded cut");
 
+  // The cut at 4 names T1, but the snapshot through 2 excludes that
+  // cut. T2 survives independently and its zero link leaves T1 outside.
+  const auto high = cut(4, t3, t1), head = cut(2, t2), later = image(2, t4);
+  auto surviving = read({first, high, head, later});
+  check(surviving.cutChain == std::vector{head} &&
+      surviving.outsideChain == std::vector{high, first} && surviving.through == 2,
+      "followed an excluded head or opened a second chain");
+
   // T5 saw T4 before the old delete landed. T3 starts too late to be
   // linked under T5 even if the missing T4 cut is recreated.
   const auto fifth = cut(2, t5, t4);
