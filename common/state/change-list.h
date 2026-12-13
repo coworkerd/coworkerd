@@ -30,6 +30,9 @@ struct Changes {
   Cursor through;
   std::vector<Change> entries;
   bool recheckLoaded;
+  // entryKeys[i] names the exact source of entries[i]. A writer's
+  // upper bound in through cannot identify what another writer changed.
+  std::vector<ChangeKey> entryKeys{};
 };
 
 struct ChangeWindow {
