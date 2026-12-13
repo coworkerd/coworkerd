@@ -87,7 +87,14 @@ The rules are applied to one state of the directory, and a listing in pages is n
 - The owner sends it to the shard's partner nodes. The record carries the term, the commit number, the commit's wall-clock time and the database checksum before and after it.
 - A partner writes the record to its own disk and answers only after it is flushed (several records may share one flush). The answer is cumulative: "I hold everything up to this number". When enough partners have answered, the commit is confirmed and the request is answered. A partner has a position for each database in a term: the number up to which it holds the records or was told that they are in the bucket. It takes a record only when it is the next one after that position, or when it lies beyond it and says that everything of the database before it is in the bucket. A database's first record in a term says so, and a later one does when the owner knows every commit before it to be uploaded; the partner then counts everything before such a record as uploaded. A record at or below the position is a repeat and changes nothing. Any other record the partner does not keep: it says where it stands, and the owner sends from there. So what a partner has still to upload of a database in a term has no gaps, and what lies before it was in the bucket when it was sent.
 - The number of partners follows the size of the cluster: none for 1 node, 1 for 2, 2 for 3, 3 for 4 and more; it can be configured higher. The owner waits for the answers of half the partners, rounded up: 2 of 3, 1 of 1 or 2; without partners the owner confirms after its own flush.
-- These figures are defaults. In 0.7.0 the confirmation floor applies only to fresh proposals. The partner count is limited by the eligible set. With P selected partners the default and minimum are both ⌈P/2⌉. An independent override must be between that minimum and the number selected, inclusive. With no partners only zero is valid. If the override falls outside this range, refuse the fresh proposal before stopping confirmations, draining the old term or creating a new one. Never adjust the override silently. If fewer partners remain than the explicit count requires, writes that need a new term wait for repair or reconfiguration. Readers always use the count recorded in the term file, even when it is below that minimum. The term file fixes both the partner list and the count. The owner computes them from bucket membership when creating the term, with the exception for unreachable partners in 6.3. Changing either requires a new term (6.1).
+- These figures are defaults. In 0.7.0 the confirmation floor applies only to fresh proposals. The partner count is limited by the eligible set. With P selected partners the default and minimum are both ⌈P/2⌉. An independent override must be between that minimum and the number selected, inclusive. With no partners only zero is valid. If the override falls outside this range, refuse the fresh proposal before stopping confirmations, draining the old term or creating a new one. Never adjust the override silently. If fewer partners remain than the explicit count requires, writes that need a new term wait for repair or reconfiguration. Readers always use the count recorded in the term file, even when it is below that minimum. The term file fixes both the partner list and the count. Changing either requires a new term (6.1).
+- Immediately before sending a fresh term create, after any queueing, the owner checks the
+  proposal against its last complete bucket membership read in shard order. Compare member
+  ids and epochs, including protected restarts and excluding retired ids. Apply section 6.3
+  to unreachable partners. On uncertainty or mismatch do not send. A winning term keeps
+  its recorded partners and count even if nodes joined between dispatch and acceptance.
+  After a lost reply read back the exact proposal, including its nonce. Never recreate a
+  removed term on read-back. Section 6.1 still governs taking authority.
 - For a new facet, the owner must verify that the registry binds the database number to the exact parent and name before confirming the first write, even without partners (section 2). Creating a facet therefore waits for the bucket. On reopening a facet, resolve deletion first (2.1). A matching registry entry survives deletion and alone cannot prove the number is live. For a live facet without partners, prior proof of that binding permits local confirmation after flush while a repeat lookup is pending. Sends and uploads still require the registration check.
 - The partner bounds retained appends by both bytes and count across all databases and terms.
   The same limits cover partial assemblies and complete records waiting for disk, including
@@ -240,6 +247,26 @@ If bucket coverage settles the last waiting write before the decision, silence a
 start a drain. A partner returning after the owner has fenced the old term cannot reopen it.
 
 For both timers the interval is `1000 × membership.ttlSeconds + membership.livenessGraceMs` milliseconds (cluster-state.md, section 3). Measure continuous silence or reachability on the owner's monotonic clock. A flap restarts the timer. The next membership listing affects when a missing member is discovered and adds no time to either interval. A peer timer alone never authorizes takeover.
+
+**Filling missing partner slots.** Compare the open term's partner count with the default
+for the current membership (one per other member, up to three). On taking authority use
+the latest complete view even if it changed during creation. Check again on each complete
+membership refresh and when partner eligibility changes. Ordinary traffic reaches this condition when
+the first node opens databases before the others join.
+
+When short, seek partners even on an idle shard. As soon as a valid plan adds partners,
+stop confirmations in that same decision, before another local-only confirmation. Follow
+section 6.1 immediately, uploading the old term and opening the next without releasing
+ownership. A reachable newcomer can fill a slot. A returning partner still needs
+its full stable interval. There is no extra timer. Discovery, eligibility and completing
+the upload and new term can still take time. A full term does not change merely because
+another node joins.
+
+From detection, node state lets an operator identify affected databases by namespace and
+shard without opening them. Show the open term, recorded and default counts, whether local
+flush alone can confirm, and what blocks the change. Keep this visible through partial
+increases and failed drains until the open term meets the default or a complete membership
+read lowers the default enough.
 
 ### 6.4 Restart and leaving
 
@@ -423,4 +450,4 @@ The storage check reports each of them once the acceptance additions of 0.7 are 
 
 ## 13. Not in 0.7
 
-Reading 0.6 data; a strict mode that refuses writes when copies are missing; a second merge level, two buckets, an aggregation tier; restoring single pages; rebalancing after nodes are added; read replicas; atomic writes across the databases of one object.
+Reading 0.6 data; a strict mode that refuses writes when copies are missing; a second merge level, two buckets, an aggregation tier; restoring single pages; moving ownership to rebalance after nodes are added (filling missing partner slots is covered in 6.3); read replicas; atomic writes across the databases of one object.
