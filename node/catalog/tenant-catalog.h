@@ -73,14 +73,24 @@ public:
       std::span<const Tenant> candidates) const = 0;
 };
 
-class TenantCatalog {
+// Namespace ownership and outbound resolution need only lookup and pins.
+// Their tests can substitute these operations without linking the catalog.
+class TenantAccess {
+public:
+  virtual ~TenantAccess() = default;
+  virtual kj::Promise<Lookup> byId(std::string tenantId) = 0;
+  virtual void pin(const Tenant&) = 0;
+  virtual void unpin(std::string tenantId) = 0;
+};
+
+class TenantCatalog: public TenantAccess {
 public:
   TenantCatalog(CatalogSource&, CatalogLimits, std::string defaultHost, const state::ContentGraph&);
-  ~TenantCatalog();
+  ~TenantCatalog() override;
   kj::Promise<void> start(state::Cursor heads);
   // Share concurrent loads. Never publish a stale result over a newer
   // revision or a deletion. Request references survive refresh and eviction.
-  kj::Promise<Lookup> byId(std::string tenantId);
+  kj::Promise<Lookup> byId(std::string tenantId) override;
   // Lowercase the hostname and strip port and trailing dot before lookup.
   // An invalid name has no owner. Never construct a claim key for it.
   kj::Promise<Lookup> route(std::string hostname, std::string path);
@@ -94,8 +104,8 @@ public:
   state::Cursor applied() const;
   // Pin per owned shard until the last release. If all slots are pinned,
   // report CACHE_FULL rather than evicting a pinned tenant.
-  void pin(const Tenant&);
-  void unpin(std::string tenantId);
+  void pin(const Tenant&) override;
+  void unpin(std::string tenantId) override;
   void evict();
   std::vector<std::string> loadedIds() const;
 
