@@ -180,12 +180,46 @@ uint32_t readPageHeader(Input& in, Crc& crc) {
   return page;
 }
 
+// LZ4_decompress_safe can produce a full page for a zero match offset.
+// Even a valid file checksum cannot detect that case on a zero page.
+// Walk the sequence boundaries only. The library still decodes the data.
+void checkMatchOffsets(std::string_view block) {
+  auto byte = [&]() -> unsigned char {
+    if (block.empty()) throw Error::PAGE;
+    auto b = block.front();
+    block.remove_prefix(1);
+    return b;
+  };
+  auto length = [&](size_t nibble) {
+    if (nibble == 15) {
+      unsigned char extra;
+      do {
+        extra = byte();
+        nibble += extra;
+      } while (extra == 255);
+    }
+    return nibble;
+  };
+  while (!block.empty()) {
+    auto token = byte();
+    auto literals = length(token >> 4);
+    if (literals > block.size()) throw Error::PAGE;
+    block.remove_prefix(literals);
+    if (block.empty()) return;  // final literals
+    auto low = byte();
+    auto high = byte();
+    if (!low && !high) throw Error::PAGE;
+    length(token & 15);
+  }
+}
+
 std::string readBlock(Input& in, uint32_t size, Crc& crc) {
   auto bytes = in.take(LENGTH_SIZE, Error::PAGE);
   crc.add(bytes);
   auto length = number(bytes);
   if (!length || length > uint64_t(LZ4_compressBound(size))) throw Error::PAGE;
   auto block = in.take(length, Error::PAGE);
+  checkMatchOffsets(block);
   std::string page(size, 0);
   if (LZ4_decompress_safe(block.data(), page.data(), int(length), int(size)) != int(size)) {
     throw Error::PAGE;

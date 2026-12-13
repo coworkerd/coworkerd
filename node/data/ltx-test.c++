@@ -313,6 +313,16 @@ void corruptions(const fs::path& samples) {
   expected[0] ^= 1;
   check(wrong == expected);
 
+  // LZ4 can still return all zeros with this forbidden zero match offset.
+  std::string zeros(512, 0);
+  Header h{3, 0, 512, 1, 1, 1, 0, 0};
+  auto zeroFile = encode(h, pageChecksum(1, zeros), {{1, zeros}});
+  auto zeroEntry = decode(zeroFile).index.front();
+  check(zeroFile.at(112) == 1 && zeroFile.at(113) == 0);
+  zeroFile[112] = 0;
+  refuses(Error::PAGE, [&] { decode(zeroFile); });
+  refuses(Error::PAGE, [&] { readPage(h, zeroEntry, source(zeroFile), discard); });
+
   auto entry = meta.index.front();
   auto rejectEntry = [&](Entry e) {
     refuses(Error::INDEX, [&] { readPage(meta.header, e, source(file), discard); });
