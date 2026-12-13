@@ -1044,7 +1044,7 @@ export async function parkedWebSocketBusyHandoff(cluster, route, { holdMs = 0, p
         (state.webSockets.handoffDispositions[peer ? 'peer-leg-busy' : 'local-leg-busy'] ?? 0), 1);
       assert.equal(state.webSockets.handoffDispositions[committed] ?? 0, 0);
     }, { interval: 25, timeout: 8000 });
-    assert.deepEqual(await request(cluster.urls[ingress], `/${tenant.name}/${worker}/health`),
+    assert.deepEqual(await request(cluster.urls[ingress], url.pathname + 'health'),
       { status: 200, text: 'ready' }, 'an unrelated call still completes');
     if (ending) {
       const closed = next('close');
