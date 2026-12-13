@@ -284,7 +284,7 @@ void measure(CoverageState& state, size_t pageSize, size_t extra) {
   auto& cursor = *state.cursor;
   auto records = pageSize + state.cutChain.size() + state.replacements.size() +
       cursor.snapshots.size() + cursor.merges.size() + cursor.positions.size() +
-      cursor.mergeOrder.size() + extra;
+      cursor.crossing.size() + cursor.mergeOrder.size() + extra;
   cursor.peakWorkingRecords = std::max(cursor.peakWorkingRecords, records);
 }
 
@@ -299,14 +299,20 @@ void indexPositions(CoverageState& state, std::vector<size_t>& eligible, size_t 
     return std::tuple{priority(item, state.retentionMs), file.start, file.end, file.term, file.kind};
   };
   std::sort(eligible.begin(), eligible.end(), [&](size_t a, size_t b) { return key(a) > key(b); });
-  auto& positions = state.cursor->positions;
   for (auto i : eligible) {
     const auto& file = state.replacements[i].file;
-    auto after = positions.upper_bound(file.end);
-    auto resume = after == positions.begin() ? std::nullopt : std::prev(after)->second;
-    positions.erase(positions.lower_bound(file.start), after);
-    positions.emplace(file.start, i);
-    if (file.end != UINT64_MAX) positions.try_emplace(file.end + 1, resume);
+    auto record = [&](auto& positions, uint64_t last) {
+      auto after = positions.upper_bound(last);
+      auto resume = after == positions.begin() ? std::nullopt : std::prev(after)->second;
+      positions.erase(positions.lower_bound(file.start), after);
+      positions.emplace(file.start, i);
+      if (last != UINT64_MAX) positions.try_emplace(last + 1, resume);
+    };
+    if (state.replacements.needsLogRanges()) record(state.cursor->positions, file.end);
+    // A range must extend strictly past the target. Indexing [start,end)
+    // separately prevents an older, equal-end file masking such a range.
+    if (state.replacements.needsPoints() && file.start < file.end)
+      record(state.cursor->crossing, file.end - 1);
     measure(state, pageSize, eligible.size() + limits);
   }
 }
@@ -383,6 +389,13 @@ void contribute(Covered& result, const ListedFile& witness, size_t& count) {
     throw std::length_error("too many coverage contributors");
   ++count;
   result.contributors.push_back(witness);
+}
+
+const ListedFile* crossing(const CoverageState& state, uint64_t point) {
+  const auto& index = state.cursor->crossing;
+  auto after = index.upper_bound(point);
+  if (after == index.begin() || !std::prev(after)->second) return nullptr;
+  return &state.replacements[*std::prev(after)->second];
 }
 
 std::optional<Covered> smallLogCoverage(const CoverageState& state, const File& file, size_t& count) {
@@ -478,7 +491,22 @@ std::vector<Covered> coveredFiles(std::span<const ListedFile> page, Term owner, 
         result.push_back(std::move(*proof));
       }
       continue;
-    } else if (file.kind == File::CUT && outside(state, file, owner)) {
+    }
+    if (state.retentionMs && (file.kind == File::MERGED_LOG || file.kind == File::SNAPSHOT)) {
+      const auto* target = crossing(state, file.end);
+      const auto* physical = earliestCover(state, file);
+      if (!target && !physical) continue;
+      Covered proof{file, target ? *target : *physical};
+      if (target) proof.endpoint = age(*target, *state.retentionMs);
+      if (physical) {
+        proof.range = age(*physical, *state.retentionMs);
+        contribute(proof, *physical, count);
+      }
+      result.push_back(std::move(proof));
+      measure(state, page.size(), result.size() + count);
+      continue;
+    }
+    if (file.kind == File::CUT && outside(state, file, owner)) {
       result.push_back({file, *state.ownCut, true});
     } else if (auto cover = earliestCover(state, file); cover && cover->file.term <= owner) {
       result.push_back({file, *cover});

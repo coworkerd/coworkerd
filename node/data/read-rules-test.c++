@@ -419,7 +419,7 @@ void jointCoverage() {
       {merge(UINT64_MAX, UINT64_MAX), 2, 102}});
   check(max.range == EXPIRED && max.contributors.size() == 2, "last position overflow");
   check(decide(late, {left, {right.file, 20, 20}}, {}, 0).range == EXPIRED, "zero retention");
-  check(decide(merge(64, 65), {left, right}).endpoint == KEPT, "merges retired a merge");
+  check(decide(merge(64, 65), {left, right}).range == KEPT, "merges retired a merge");
   check(decide(image(65), {{image(65, t2), 10, 110}}).endpoint == KEPT, "same-end snapshot retired");
   auto prior = decide(image(65), {{image(66), 10, 109}, {image(90), 20, 120}});
   check(prior.range == EXPIRED && prior.contributors.size() == 1 &&
@@ -449,6 +449,75 @@ void jointCoverage() {
     return;
   }
   check(false, "invalid chain treated as a retained point");
+}
+
+// A delayed snapshot or merge can become part of a later replay. It
+// cannot make an expired point available again. The extending merge alone
+// never authorizes deleting either kind of file.
+void delayedEndpoints() {
+  using enum Retention;
+  const auto head = cut(129, t2);
+  auto checkEnd = [&](File late, ReplacementFiles replacements) {
+    const ListedFile victim[]{{late, 121, 121}};
+    std::vector<ListedFile> all(replacements.begin(), replacements.end());
+    all.push_back(victim[0]);
+    auto query = [&](std::span<const ListedFile> page, bool scoped) {
+      CoverageState state{{}, {}, {head}};
+      state.retentionMs = 100;
+      if (scoped) state.replacements = ReplacementFiles::forPage(page);
+      for (const auto& evidence : all) state.replacements.push_back(evidence);
+      for (const auto& decision : coveredFiles(page, t2, state)) {
+        if (decision.obsolete == late) return decision;
+      }
+      return Covered{late, {}};
+    };
+    auto full = query(all, false), single = query(victim, true);
+    check(full.endpoint == single.endpoint && full.range == single.range &&
+        full.replacement.file == single.replacement.file &&
+        std::ranges::equal(full.contributors, single.contributors, {}, &ListedFile::file, &ListedFile::file),
+        "scoped and complete endpoint queries disagree");
+    return single;
+  };
+  const ListedFile aged{merge(1, 128, t2), 20, 120};
+  for (auto late : {image(65), merge(1, 65)}) {
+    auto before = checkEnd(late, {{aged.file, 20, 119}});
+    check(before.range == KEPT && before.endpoint == KEPT, "premature loss of delayed point");
+    auto proof = checkEnd(late, {aged});
+    check(proof.endpoint == EXPIRED, "late snapshot or merge reopened expired point");
+    check(proof.range == KEPT && proof.contributors.empty(), "endpoint authorized physical removal");
+    check(checkEnd(late, {{merge(65, 128, t2), 20, 120}}).endpoint == EXPIRED,
+        "omitted replacement starting at endpoint");
+    check(checkEnd(late, {{merge(66, 128, t2), 20, 120}}).endpoint == KEPT,
+        "replacement starting after endpoint");
+    check(checkEnd(late, {{merge(1, 65, t2), 1, 200}}).endpoint == KEPT,
+        "equal-end merge expired a point");
+    check(checkEnd(late, {{merge(1, 65, t2), 1, 200}, aged}).endpoint == EXPIRED,
+        "older equal-end merge masked a spanning merge");
+    check(checkEnd(late, {{image(128, t2), 20, 120}}).endpoint == EXPIRED,
+        "spanning snapshot missed a point");
+    check(checkEnd(late, {{merge(1, 130), 1, 200}}).endpoint == KEPT,
+        "excluded replacement expired a point");
+    check(checkEnd(late, {{aged.file, 20, 0}}).endpoint == UNKNOWN, "missing endpoint clock");
+    auto separate = checkEnd(late, {{image(128, t2), 50, 120}, aged});
+    check(separate.range == KEPT && separate.endpoint == EXPIRED &&
+        separate.contributors.size() == 1 && separate.contributors[0].file == image(128, t2),
+        "aged endpoint replaced physical snapshot evidence");
+    check(read({late, head, aged.file}).through == 128, "late file changed the live history");
+  }
+  check(checkEnd(aged.file, {{image(65), 1, 200}}).endpoint == KEPT,
+      "lost final replay point");
+  const ListedFile page[]{{image(65), 121, 121}};
+  CoverageState state{};
+  state.retentionMs = 100;
+  state.replacements = ReplacementFiles::forPage(page);
+  state.replacements.push_back(aged);
+  const ListedFile outside[]{{merge(1, 66), 121, 121}};
+  try {
+    coveredFiles(outside, t2, state);
+  } catch (const std::invalid_argument&) {
+    return;
+  }
+  check(false, "point outside scoped endpoint evidence accepted");
 }
 
 // Independent oracle over six positions. Each of four replacements can be
@@ -920,7 +989,8 @@ void largeSweep() {
     check(state.replacements.size() == 1, "unrelated merges retained");
     auto decisions = coveredFiles(page, t1, state);
     for (const auto& item : decisions) {
-      check(item.range == Retention::EXPIRED && item.endpoint == Retention::EXPIRED &&
+      check(item.range == Retention::EXPIRED &&
+          item.endpoint == (item.obsolete.end < n ? Retention::EXPIRED : Retention::KEPT) &&
           item.contributors.size() == 1 && item.replacement.file == image(n), "wrong paged expiry");
     }
     retired += decisions.size();
@@ -1069,6 +1139,7 @@ int main() try {
   retention();
   coverOrders();
   jointCoverage();
+  delayedEndpoints();
   jointModel();
   writers();
   interruptedCleanup();

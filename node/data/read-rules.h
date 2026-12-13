@@ -91,6 +91,8 @@ struct ListedFile {
 enum class Retention { KEPT, EXPIRED, UNKNOWN };
 struct Covered {
   File obsolete;
+  // In timed queries prefer the endpoint witness here when it differs
+  // from the physical replacement. Pruning must use contributors below.
   ListedFile replacement;
   // Off-chain cuts may go as soon as our own cut is present. All other
   // cuts require a covering snapshot and the normal retention checks.
@@ -100,7 +102,9 @@ struct Covered {
   // KEPT endpoint can supply a restore point. UNKNOWN needs fresh evidence.
   Retention range = Retention::KEPT;
   Retention endpoint = Retention::KEPT;
-  std::vector<ListedFile> contributors;  // includes replacement, the endpoint witness
+  // Only physical replacements. An endpoint-only witness can rule out
+  // a restore point without authorizing deletion, even with no contributors.
+  std::vector<ListedFile> contributors;
 };
 
 // Bound evidence while the caller collects it, before building the
@@ -112,21 +116,22 @@ public:
     for (const auto& item : items) push_back(item);
   }
   // For a bounded pass over a large listing, choose the victims before
-  // collecting the same complete evidence. Merges can only cover small
-  // logs. Keep all snapshots, including those drawing a higher-term line.
+  // collecting the same complete evidence. A merge can also cross the
+  // end of another merge or snapshot. Keep all snapshot boundaries.
   static ReplacementFiles forPage(std::span<const ListedFile> victims) {
     ReplacementFiles result;
     result.scoped = true;
     for (const auto& item : victims) {
-      if (item.file.kind != File::SMALL_LOG) continue;
-      if (item.file.start < result.first) result.first = item.file.start;
-      if (item.file.end > result.last) result.last = item.file.end;
+      const auto& file = item.file;
+      if (file.kind == File::SMALL_LOG) result.logs.include(file.start, file.end);
+      else if (file.kind != File::CUT) result.points.include(file.end, file.end);
     }
     return result;
   }
   void push_back(const ListedFile& item) {
     if (scoped && item.file.kind == File::MERGED_LOG &&
-        (item.file.start > last || item.file.end < first)) {
+        !logs.intersects(item.file.start, item.file.end) &&
+        !points.intersects(item.file.start, item.file.end - 1)) {
       if (item.file.term > skipped) skipped = item.file.term;
       return;
     }
@@ -142,11 +147,16 @@ public:
   std::size_t size() const { return files.size(); }
   const ListedFile& operator[](std::size_t i) const { return files[i]; }
   bool forAllFiles() const { return !scoped; }
+  bool needsLogRanges() const { return !scoped || logs.last != 0; }
+  bool needsPoints() const { return !scoped || points.last != 0; }
   void checkPage(std::span<const ListedFile> page, Term owner) const {
     if (!scoped) return;
     if (skipped > owner) throw std::invalid_argument("replacement above owner term");
     for (const auto& item : page) {
-      if (item.file.kind == File::SMALL_LOG && (item.file.start < first || item.file.end > last))
+      const auto& file = item.file;
+      if (file.kind == File::CUT) continue;
+      if (file.kind == File::SMALL_LOG ? !logs.contains(file.start, file.end)
+                                       : !points.contains(file.end, file.end))
         throw std::invalid_argument("victim outside replacement query");
     }
   }
@@ -154,15 +164,27 @@ public:
 private:
   std::vector<ListedFile> files;
   bool scoped = false;
-  uint64_t first = UINT64_MAX, last = 0;
+  struct Range {
+    uint64_t first = UINT64_MAX, last = 0;
+    void include(uint64_t start, uint64_t end) {
+      if (start < first) first = start;
+      if (end > last) last = end;
+    }
+    bool intersects(uint64_t start, uint64_t end) const {
+      return start <= end && start <= last && end >= first;
+    }
+    bool contains(uint64_t start, uint64_t end) const {
+      return start >= first && end <= last;
+    }
+  } logs, points;
   Term skipped{};
 };
 
 // Scratch space for coveredFiles. Each merge or snapshot adds at most
-// two boundaries to the timed index. A null index starts a gap.
+// two boundaries per timed index. A null index starts a gap.
 struct CoverageCursor {
   std::map<uint64_t, ListedFile> snapshots, merges;
-  std::map<uint64_t, std::optional<std::size_t>> positions;
+  std::map<uint64_t, std::optional<std::size_t>> positions, crossing;
   std::vector<std::size_t> mergeOrder;
   std::size_t next = 0;
   std::size_t peakWorkingRecords = 0;  // including all indexes, page and results
@@ -187,9 +209,11 @@ struct CoverageState {
   std::optional<uint64_t> retentionMs;
 };
 // Set retentionMs (including zero) for pruning and restore. For small
-// logs combine qualifying ranges per position. An omitted file has no
-// endpoint witness and is kept. A call returns at most MAX_PLANNING_RECORDS
-// contributor entries in total. Discard the operation on length_error
+// logs combine qualifying ranges per position, including equal ends.
+// For a merge or snapshot only a replacement extending strictly past
+// its end expires that point. An omitted file is kept. A call returns
+// at most MAX_PLANNING_RECORDS contributor entries in total. Discard
+// the operation on length_error
 // or invalid_argument (inconsistent cut links or a superseded owner).
 // With retentionMs unset, report only the earliest single full cover
 // for structural queries, without an age decision.
