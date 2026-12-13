@@ -712,6 +712,37 @@ void checksumAcrossSplits(kj::WaitScope& wait) {
   }
 }
 
+void isolatedSettlement(kj::WaitScope& wait) {
+  for (uint32_t count : {32u, 128u}) {
+    Fake io;
+    PartnerLog log("peer", io, 30000, io.limit, io);
+    for (uint32_t i = 0; i < count; ++i) {
+      Database d{db.object, i + 1};
+      confirmed(Record{1, d}.send(log).wait(wait), 1, d);
+    }
+    KJ_REQUIRE(log.activity().liveStreams == 0);
+    io.flush.hold = true;
+    for (uint32_t i = 0; i < count; ++i) {
+      auto lost = Record{1, {db.object, i + 1000}, old, i < count / 2 ? 0u : i + 20}.send(log);
+      // Give every unrelated operation its own stream.
+      KJ_REQUIRE(!lost.poll(wait));
+    }
+    KJ_REQUIRE(log.activity().liveStreams == count);
+    std::string cursor;
+    for (uint32_t i = 0; i < count; ++i) {
+      auto page = log.finish(shard, old, successor, cursor, 1).wait(wait);
+      KJ_REQUIRE(page.databases.size() == 1 && page.databases.front().number == i + 1);
+      cursor = page.next;
+    }
+    auto activity = log.activity();
+    KJ_REQUIRE(cursor.empty() && activity.liveStreams == count && activity.pendingFences == 0);
+    KJ_REQUIRE(activity.settlementVisits <= 1 && io.scanVisits == count && io.unsynced.size() == count);
+    io.flush.release();
+    wait.poll();
+    KJ_REQUIRE(log.activity().liveStreams == 0 && io.durable.size() == count);
+  }
+}
+
 void indexedDrains(kj::WaitScope& wait) {
   for (uint64_t count : {32u, 256u}) {
     Fake io;
@@ -1949,6 +1980,7 @@ int main() {
   reclaimAfterCrash(wait);
   brokenStreamOnFirstPage(wait);
   checksumAcrossSplits(wait);
+  isolatedSettlement(wait);
   indexedDrains(wait);
   compressedBatch(wait);
   overlappingAttempts(wait);

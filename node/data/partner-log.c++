@@ -22,7 +22,8 @@ struct StreamId {
   Term term;
 
   auto fields() const {
-    return std::tie(database.object.namespaceId, database.object.objectId, database.number, shard, term);
+    // Keep all live streams of a shard term adjacent for settlement.
+    return std::tie(database.object.namespaceId, shard, term, database.object.objectId, database.number);
   }
   bool operator<(const StreamId& other) const { return fields() < other.fields(); }
 
@@ -157,6 +158,7 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
   uint64_t reservedBytes = 0;
   uint32_t partialCount = 0;
   std::map<StreamId, Stream> streams;
+  uint64_t settlementVisits = 0;
   std::set<Fence> closing;
   std::map<Fence, kj::ForkedPromise<void>> finishing;
   bool stopping = false;
@@ -606,9 +608,15 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
 
   kj::Promise<void> settle(std::optional<Fence> scope) {
     kj::Vector<kj::Promise<PartnerReply>> writes;
-    for (auto it = streams.begin(); it != streams.end();) {
+    auto it = streams.begin();
+    if (scope) {
+      auto& [ns, shard, term] = *scope;
+      it = streams.lower_bound(StreamId{{{ns, ""}, 0}, shard, term});
+    }
+    while (it != streams.end()) {
       auto& [id, stream] = *it++;
-      if (scope && fence(id.scope(), id.term) != *scope) continue;
+      ++settlementVisits;
+      if (scope && fence(id.scope(), id.term) != *scope) break;
       discardThrough(stream, UINT64_MAX);
       for (auto& [n, write] : stream.writing) writes.add(write.reply.addBranch());
       release(id, stream);
@@ -618,8 +626,10 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
 
   kj::Promise<void> close(Shard shard, Term term) {
     KJ_DEFER(finishing.erase(fence(shard, term)));
-    co_await settle(fence(shard, term));
-    if (!io.fenced(shard, term)) co_await io.fenceAndFlush(shard, term);
+    if (!io.fenced(shard, term)) {
+      co_await settle(fence(shard, term));
+      co_await io.fenceAndFlush(shard, term);
+    }
     closing.erase(fence(shard, term));
     co_await drain(PartnerScope{shard, term}, 0, true);
   }
@@ -656,6 +666,10 @@ PartnerLog::PartnerLog(std::string nodeId, PartnerIO& io, uint64_t interval, uin
     const ltx::Codec& codec, PartnerLimits limits)
     : state(std::make_unique<State>(std::move(nodeId), io, interval, limit, codec, limits)) {}
 PartnerLog::~PartnerLog() = default;
+
+PartnerActivity PartnerLog::activity() const {
+  return {state->streams.size(), state->closing.size(), state->settlementVisits};
+}
 
 kj::Promise<PartnerReply> PartnerLog::append(Append part, uint64_t nowMs, PartnerAttempt* attempt) {
   if (!state->io.membershipValid()) {

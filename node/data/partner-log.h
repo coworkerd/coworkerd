@@ -47,6 +47,9 @@ struct PartnerLimits {
   uint32_t assemblyCount = 1024;
   uint64_t stagingBytes = 8u << 20;
 };
+struct PartnerActivity {
+  uint64_t liveStreams, pendingFences, settlementVisits;
+};
 struct RecoveryPage {
   std::vector<PartnerRecovery> positions;
   std::string next;  // empty at end
@@ -158,6 +161,8 @@ public:
   PartnerLog(std::string nodeId, PartnerIO&, uint64_t uploadIntervalMs, uint64_t singleRequestBytes,
       const ltx::Codec&, PartnerLimits = {});
   ~PartnerLog();
+  // Current occupancy and lifetime stream visits while settling appends.
+  PartnerActivity activity() const;
   // Per database and term accept the next record, or a higher one with
   // prefixInBucket proving everything below it uploaded. Require the same
   // metadata on every piece. A repeat at or below position changes nothing.
