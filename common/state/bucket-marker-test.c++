@@ -201,7 +201,7 @@ void identity(kj::WaitScope& wait) {
   Store joining;
   joining.marker = a;
   joining.duringListing = [&] { joining.pin = b.clusterId; };
-  check(checkBucket(joining, a.format, a, Access::READ, reader).wait(wait) == BucketError::WRONG_CLUSTER &&
+  check(checkBucket(joining, a.format, std::nullopt, Access::READ, reader).wait(wait) == BucketError::WRONG_CLUSTER &&
       joining.saves == 0, "concurrent first join lost its pin");
 }
 
@@ -209,7 +209,7 @@ struct Directory final: NodeDirectory {
   std::optional<std::string> bound;
   std::vector<NodeRegistration> flushed;
   std::optional<NodeRegistration> latest;
-  bool isRetired = false, failed = false;
+  bool isRetired = false, failed = false, flushFailed = false;
   std::function<kj::Promise<void>()> holdFlush;
 
   std::optional<std::string> boundNodeId() const override { return bound; }
@@ -218,11 +218,13 @@ struct Directory final: NodeDirectory {
   }
   kj::Promise<std::optional<NodeRegistration>> newest(std::string id) override {
     KJ_REQUIRE(!failed, "cannot prove latest registration");
+    if (latest && latest->nodeId != id) return std::optional<NodeRegistration>{};
     return latest;
   }
   kj::Promise<bool> retired(std::string id) override { return isRetired; }
   kj::Promise<void> bindAndFlush(NodeRegistration r) override {
     if (holdFlush) co_await holdFlush();
+    KJ_REQUIRE(!flushFailed, "cannot persist registration");
     bound = r.nodeId;
     flushed.push_back(r);
   }
@@ -239,11 +241,17 @@ void directory(kj::WaitScope& wait) {
   check(prepared.wait(wait) && d.recorded(one) && d.bound == one.nodeId, "first binding was not durable");
   d.holdFlush = nullptr;
   d.latest = one;
-  check(!prepareRegistration(d, {"other", "second", 2}).wait(wait), "reassigned bound directory");
+  check(!prepareRegistration(d, {"other", "second", 2}).wait(wait) && d.bound == one.nodeId,
+      "reassigned bound directory");
+  check(!prepareRegistration(d, {"node", "", 2}).wait(wait) &&
+      !prepareRegistration(d, {"node", "first", 0}).wait(wait), "incomplete registration admitted");
   check(!prepareRegistration(d, {"node", "other", 1}).wait(wait), "changed active instance at same epoch");
   d.failed = true;
   fails([&] { prepareRegistration(d, two).wait(wait); }, "started without registration evidence");
   d.failed = false;
+  d.flushFailed = true;
+  fails([&] { prepareRegistration(d, two).wait(wait); }, "published after failed flush");
+  d.flushFailed = false;
   d.isRetired = true;
   check(!prepareRegistration(d, two).wait(wait) && d.flushed.size() == 1, "retired id came back");
   d.isRetired = false;
@@ -331,6 +339,8 @@ void timing(kj::WaitScope& wait) {
   const FeatureObservation seen{a, required, 100};
   check(write(seen) == BucketError::FEATURE_NOT_READY, "absent feature enabled");
   s.registry = {required};
+  check(checkFeatureWrite(s, a, writer, required, seen, 50, {}).wait(wait) == BucketError::FEATURE_NOT_READY,
+      "missing clock enabled a field");
   check(write({}) == BucketError::FEATURE_NOT_READY, "missing observation enabled a field");
   check(write(FeatureObservation{b, required, 100}) == BucketError::FEATURE_NOT_READY &&
       write(FeatureObservation{a, optional, 100}) == BucketError::FEATURE_NOT_READY,
