@@ -92,14 +92,19 @@ The rules are applied to one state of the directory, and a listing in pages is n
 - Commits waiting for confirmation are bounded (bytes, count and time). At the bound, new writes are refused before they commit. Ordinary traffic reaches this bound when partners acknowledge more slowly than commits arrive for that long, or cannot be reached at all.
 - Commits that are confirmed but not yet in the bucket are bounded per node as well (bytes). At the bound, new writes are refused before they commit. Ordinary traffic reaches this bound only while the bucket cannot be reached, or takes uploads more slowly than commits arrive, for that long.
 - A failed or interrupted flush keeps its byte charge until recovery can account for it. First settle the old writes or ensure they can no longer reach disk. For each database, term and commit number, a surviving record keeps one charge for its actual size until covered by the bucket or durably discarded under the following rule. Without coverage, release the charge only once and only on proof that the record is absent and was never confirmed, sent or uploaded. Uncertainty keeps the charge. A late callback cannot release a later reservation.
-- A local suffix can become impossible to publish if a required predecessor is proven lost from
-  the recoverable history or a different immutable facet binding won the number. Stop the old
-  stream and settle or fence all its writes, sends and uploads. Discard the suffix only with
-  proof for every affected commit that it was never confirmed, sent or uploaded. Preserve the
-  valid prefix. Make the discard survive restart and exclude those changes from the recovered
-  image before returning each charge once. A missing local copy of an uploaded predecessor,
-  a timeout or an uncertain result gives no such proof. Never reuse the numbers in that term.
-  The caller still sees a post-commit failure (4.3).
+- Local flushes may run concurrently and reach disk out of order. A suffix can become impossible
+  to publish if a required predecessor is proven lost from the recoverable history or a different
+  immutable facet binding won the number. Stop the old stream and settle or fence all its writes,
+  sends and uploads. Discard the suffix only with proof for every affected commit that it was
+  never confirmed, sent to a partner or uploaded. Preserve the valid prefix. Make the discard
+  survive restart and exclude those changes from the recovered image before returning each
+  charge once. A missing local copy of an uploaded predecessor, a timeout or an uncertain result
+  gives no such proof. Never reuse the numbers in that term. The caller still sees a post-commit
+  failure (4.3).
+  Resume writes to that database only in a later open term, at the number immediately after the
+  recovered prefix. An owner keeping the shard follows the term change in 6.1, uploading the
+  preserved prefix before opening the next term. If another binding won, its number belongs to
+  that binding alone. Creating the intended facet requires a fresh database number (section 2).
 - Uploading is not on this path. Once an upload is in the bucket, the owner tells the partners "uploaded up to here" and they drop that part. An owner that has the store's answer for a file holding a commit, while its epoch has not expired (6.5), counts that commit as confirmed as well. A file that reaches the bucket after its owner was replaced confirms nothing: the commits a successor's listing reaches when it opens the database are the history it continues, and its cut marker decides about a file that arrives after that (6.5). Before a commit that sets an alarm first reaches the bucket in any file, its hint is in the bucket (section 11). A partner uploading on its own first writes a hint due at once for each object whose own database it uploads commits of. A partner remembers which databases it holds or uploaded commits of in a term until the notice covers them or a later term of the shard is open.
 - A partner that does not get this notice for 3 upload intervals (90 seconds) uploads what it holds itself: in small logs that each fit one request, under the name the records' term gives, created only if absent, and "exists already" counts as success. A partner whose disk is full takes no more records and uploads at once. Partners never merge, never write snapshots and never delete from the bucket.
 - The logs of a database go up in order, whoever uploads them: a log is created only after the create of the one before it has succeeded, or after the uploader was told that everything before it is in the bucket. So the bucket never holds a commit of a term without the commits before it, and an upload that stopped half-way leaves no gap for a reader to meet (section 3, rule 6).
