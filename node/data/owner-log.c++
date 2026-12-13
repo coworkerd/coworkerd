@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <bit>
 #include <deque>
+#include <iterator>
 #include <list>
 #include <map>
 #include <mutex>
@@ -243,24 +244,32 @@ public:
     if (bytes.empty() && !it->second.frozenFrom) accounts.erase(it);
   }
 
-  void recover(const Database& db, Term term, uint64_t number, uint64_t bytes, bool confirmed) override {
-    if (!number) throw std::invalid_argument("invalid recovered commit number");
+  void recover(const Database& db, Term term, uint64_t number, uint64_t bytes, bool confirmed,
+      RecoveryExposure exposure) override {
+    bool never = exposure == RecoveryExposure::NEVER_EXPOSED;
+    if (!number || (never && confirmed)) throw std::invalid_argument("invalid recovered position");
     std::lock_guard lock(mutex);
     auto& account = accounts[stream(db, term)];
-    if (account.frozen(number)) throw std::invalid_argument("frozen upload suffix");
+    if (account.frozen(number) || (never && number <= account.confirmed)) {
+      throw std::invalid_argument("incompatible recovered position");
+    }
     auto it = account.charges.find(number);
     if (it != account.charges.end()) {
-      if (it->second.bytes != bytes || (number <= account.confirmed) != confirmed) {
+      if (it->second.bytes != bytes || (number <= account.confirmed) != confirmed ||
+          (never && !it->second.interrupted)) {
         throw std::invalid_argument("conflicting recovered upload charge");
       }
-      it->second.interrupted = false;
+      it->second.interrupted = never;
+      it->second.flushed = never;
       it->second.check.reset();
       return;
     }
     // Reopening under a smaller limit must preserve the entire debt.
     // New reservations wait for coverage to restore headroom.
     if (bytes > UINT64_MAX - used) throw std::overflow_error("recovered upload bytes overflow");
-    account.charges.emplace(number, Debit{bytes});
+    // These imports require whole-suffix recovery. A single missing
+    // on-disk record cannot independently release a reconstructed charge.
+    account.charges.emplace(number, Debit{bytes, never, never});
     account.highWater = std::max(account.highWater, number);
     if (confirmed) account.confirmed = std::max(account.confirmed, number);
     used += bytes;
@@ -274,6 +283,7 @@ public:
     auto pos = charges.find(number);
     // An individual absence must not break the evidence for a suffix.
     if (pos == charges.end() || !pos->second.interrupted || pos->second.flushed ||
+        (pos != charges.begin() && std::prev(pos)->second.interrupted) ||
         it->second.frozen(number) || number != it->second.highWater) return nullptr;
     auto& debit = pos->second;
     if (!debit.check) {
@@ -569,11 +579,11 @@ struct OwnerLog::State final : kj::TaskSet::ErrorHandler {
     auto previous = confirmed;
     while (confirmed < through) {
       auto& entry = at(confirmed + 1);
+      entry.protect();
       auto onTime = io.monotonicMs() < entry.deadline;
       // Sample the owner's membership epoch on its lease clock for each
       // individual reply, after any waits and deadline work (§6.5).
       if (!active()) break;
-      entry.protect();
       entry.reply->fulfill(onTime ? Confirmation::CONFIRMED : Confirmation::NOT_CONFIRMED);
       ++confirmed;
       ledger->release(entry.charge);

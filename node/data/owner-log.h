@@ -116,6 +116,8 @@ public:
   virtual kj::Promise<bool> verifyPrefix(UnpublishedSuffix) = 0;
 };
 
+enum class RecoveryExposure { UNKNOWN, NEVER_EXPOSED };
+
 class NodeUploadBudget {
 public:
   virtual ~NodeUploadBudget() = default;
@@ -128,7 +130,13 @@ public:
   virtual void covered(const FileKey&) = 0;
   // Reattach each still-outstanding record once before reopening admission.
   // Duplicate recovery of an existing charge must match without rebilling.
-  virtual void recover(const Database&, Term, uint64_t number, uint64_t bytes, bool confirmed) = 0;
+  // After process restart, use NEVER_EXPOSED only with durable evidence
+  // that this exact position was never confirmed, sent or uploaded. Restore
+  // all charges (even a missing predecessor) before checking the suffix.
+  // Missing replies alone are UNKNOWN. A durable discard still prohibits
+  // reopening the old term even after all its charges have gone.
+  virtual void recover(const Database&, Term, uint64_t number, uint64_t bytes, bool confirmed,
+      RecoveryExposure = RecoveryExposure::UNKNOWN) = 0;
   // Only an interrupted flush that could never have left the owner
   // yields a check after teardown. Reconcile waits for old writes before
   // inspecting disk. Uncertainty stays charged. The budget and recovery
