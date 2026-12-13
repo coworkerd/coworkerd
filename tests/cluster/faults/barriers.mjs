@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { deserialize, serialize } from 'node:v8';
 
 function label(value) {
   assert.ok(typeof value === 'string' && value.length > 0, 'expected a non-empty string');
@@ -7,15 +8,21 @@ function label(value) {
 
 // Keep the operation's original identity on each callback, including retries.
 // A later receipt is evidence, never an instruction to open a gate.
-export async function withBarriers(caseName, run, { signal, processes = new Map() } = {}) {
+export async function withBarriers(caseName, run, {
+  signal, processes = new Map(), timeoutMs = 300_000, maxEvents = 65_536,
+} = {}) {
   label(caseName);
+  assert.ok(Number.isInteger(timeoutMs) && timeoutMs > 0 && timeoutMs <= 2 ** 31 - 1, 'invalid case deadline');
+  assert.ok(Number.isSafeInteger(maxEvents) && maxEvents > 0, 'invalid event limit');
   const gates = new Map();
   const stopped = new Map();
   const cleanup = [];
   const events = [];
   const clients = [];
   const controller = new AbortController();
+  const interrupted = Promise.withResolvers();
   let closing = false;
+  let overflow;
 
   function step(node, operation, position, attempt) {
     if (!Number.isSafeInteger(position) || position < 0) label(position);
@@ -29,9 +36,23 @@ export async function withBarriers(caseName, run, { signal, processes = new Map(
   }
 
   function record(action, id, detail) {
-    const entry = { sequence: events.length + 1, action, step: id, detail: structuredClone(detail) };
+    // Capture once before numbering. A getter can itself record evidence.
+    // Serialization copies the bytes even for a view backed by shared memory.
+    const bytes = serialize(detail);
+    if (events.length >= maxEvents) {
+      // Never let a full trace prevent release or restoration.
+      overflow ??= new Error(`${caseName} exceeded ${maxEvents} events`);
+      if (!closing) interrupt(overflow);
+      return;
+    }
+    const entry = { sequence: events.length + 1, action, step: id, bytes };
     events.push(entry);
+    if (action === 'client') clients.push(entry);
     return entry;
+  }
+
+  function snapshot({ sequence, action, step, bytes }) {
+    return { sequence, action, step, detail: deserialize(Buffer.from(bytes)) };
   }
 
   function hold(event) {
@@ -44,16 +65,23 @@ export async function withBarriers(caseName, run, { signal, processes = new Map(
     // An assertion may exit the case before it starts waiting for arrival.
     arrival.promise.catch(() => {});
     let state = 'armed';
+    let stopping = false;
     const gate = {
-      arrive(detail) {
+      arrive(entry) {
         if (state === 'armed') {
           state = 'reached';
-          arrival.resolve(structuredClone(detail));
+          arrival.resolve(snapshot(entry).detail);
         }
         return departure.promise;
       },
+      fail(error) {
+        if (state !== 'armed') return;
+        state = 'failed';
+        arrival.reject(error);
+        departure.resolve();
+      },
       close(reason) {
-        if (state === 'released') return;
+        if (state === 'released' || state === 'failed') return;
         record(state === 'armed' ? 'cancel' : 'unblock', id);
         if (state === 'armed') arrival.reject(reason);
         state = 'released';
@@ -66,6 +94,7 @@ export async function withBarriers(caseName, run, { signal, processes = new Map(
       reached: arrival.promise,
       release() {
         assert.equal(state, 'reached', 'release requires a reached hold');
+        assert.ok(!stopping, 'stop in progress');
         state = 'released';
         record('release', id);
         departure.resolve();
@@ -78,9 +107,12 @@ export async function withBarriers(caseName, run, { signal, processes = new Map(
         assert.ok(!stopped.has(id.node), 'process already stopped');
         // Reserve the restore before the command. Even a failed command
         // may have stopped the fixture before losing the response.
-        const stop = Promise.resolve().then(() => target.stop(mode));
-        const pending = { id, target, mode, stop };
-        stopped.set(id.node, pending);
+        stopping = true;
+        const stop = Promise.resolve().then(() => {
+          controller.signal.throwIfAborted();
+          return target.stop(mode, controller.signal);
+        });
+        stopped.set(id.node, { id, target, mode, stop });
         record('stop', id, mode);
         try {
           await stop;
@@ -88,25 +120,30 @@ export async function withBarriers(caseName, run, { signal, processes = new Map(
         } catch (error) {
           record('stop-failed', id, mode);
           throw error;
+        } finally {
+          stopping = false;
         }
       },
-      restore: () => restore(id),
+      restore() {
+        const pending = stopped.get(id.node);
+        if (pending?.id !== id) return Promise.reject(new Error('process not stopped by this gate'));
+        return restore(pending);
+      },
     };
   }
 
-  async function restore(id) {
-    const pending = stopped.get(id.node);
-    assert.equal(pending?.id, id, 'process not stopped by this gate');
+  function restore(pending) {
     if (pending.restoring) return pending.restoring;
+    const { id, mode, target } = pending;
     pending.restoring = pending.stop.catch(() => {}).then(async () => {
-      record('restore', id, pending.mode);
+      record('restore', id, mode);
       try {
-        await pending.target.restore(pending.mode);
-        record('restored', id, pending.mode);
+        await target.restore(mode);
+        record('restored', id, mode);
         stopped.delete(id.node);
       } catch (error) {
         pending.restoring = undefined;
-        record('restore-failed', id, pending.mode);
+        record('restore-failed', id, mode);
         throw error;
       }
     });
@@ -116,18 +153,34 @@ export async function withBarriers(caseName, run, { signal, processes = new Map(
   async function reach(event, detail) {
     const id = identity(event);
     const key = JSON.stringify(id);
-    record('reach', id, detail);
+    const entry = record('reach', id, detail);
+    if (!entry || closing) return;
     if (!gates.has(key)) gates.set(key, null); // A hold cannot be installed retroactively.
-    await gates.get(key)?.arrive(detail);
+    await gates.get(key)?.arrive(entry);
+  }
+
+  async function writeAndWait(event, write) {
+    const id = identity(event);
+    controller.signal.throwIfAborted();
+    try {
+      const result = await write();
+      await reach(id, result);
+      return result;
+    } catch (error) {
+      gates.get(JSON.stringify(id))?.fail(error);
+      record('write-failed', id, error?.message);
+      throw error;
+    }
   }
 
   const barriers = {
     step, hold, reach,
     signal: controller.signal,
     observe(event, detail) { record('observe', identity(event), detail); },
-    clientResult(event, detail) { clients.push(record('client', identity(event), detail)); },
-    get events() { return structuredClone(events); },
-    get clientResults() { return structuredClone(clients); },
+    clientResult(event, detail) { record('client', identity(event), detail); },
+    get events() { return events.map(snapshot); },
+    get clientResults() { return clients.map(snapshot); },
+    eventsSince(sequence) { return events.slice(sequence).map(snapshot); },
     onCleanup(fn) {
       assert.ok(!closing, 'case is closing');
       cleanup.push(fn);
@@ -140,45 +193,49 @@ export async function withBarriers(caseName, run, { signal, processes = new Map(
       await reach(event, page);
       return page;
     },
-    async afterWrite(event, write) {
-      const result = await write();
-      await reach(event, result);
-      return result;
+    afterWrite(event, write) {
+      const request = writeAndWait(event, write);
+      // The controller can be awaiting gate.reached when both sides reject.
+      request.catch(() => {});
+      return request;
     },
   };
 
-  function close() {
+  function close(reason) {
     if (closing) return;
     closing = true;
-    controller.abort(signal?.reason);
+    controller.abort(reason);
     for (const gate of gates.values()) gate?.close(controller.signal.reason);
   }
 
-  // A case may be awaiting a reply from the very process it stopped.
-  // Cancellation must start restoration even if that request never settles.
-  const interrupted = Promise.withResolvers();
-  function interrupt() {
-    close();
-    interrupted.reject(signal.reason);
+  function interrupt(reason) {
+    close(reason);
+    interrupted.reject(reason);
   }
 
+  // A promise alone cannot keep the runner alive while a step is missing.
+  const timer = setTimeout(() => interrupt(new Error(`${caseName} exceeded ${timeoutMs} ms`)), timeoutMs);
+  const abort = () => interrupt(signal.reason);
   const errors = [];
   let result;
   try {
     signal?.throwIfAborted();
-    signal?.addEventListener('abort', interrupt, { once: true });
+    signal?.addEventListener('abort', abort, { once: true });
     const body = Promise.resolve().then(() => {
-      signal?.throwIfAborted();
+      controller.signal.throwIfAborted();
       return run(barriers);
     });
     result = await Promise.race([body, interrupted.promise]);
-    signal?.throwIfAborted();
+    controller.signal.throwIfAborted();
   } catch (error) {
     errors.push(error);
   } finally {
-    signal?.removeEventListener('abort', interrupt);
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', abort);
     close();
-    for (const { id } of stopped.values()) cleanup.push(() => restore(id));
+    // Keep the pending object. Its restore can finish while another node
+    // is being restored, in which case this joins the same promise.
+    for (const pending of stopped.values()) cleanup.push(() => restore(pending));
     for (const fn of cleanup.reverse()) {
       try {
         await fn();
@@ -187,7 +244,8 @@ export async function withBarriers(caseName, run, { signal, processes = new Map(
       }
     }
   }
+  if (overflow && !errors.includes(overflow)) errors.push(overflow);
   if (errors.length === 1) throw errors[0];
-  if (errors.length) throw new AggregateError(errors, 'fault case and cleanup failures');
+  if (errors.length) throw new AggregateError(errors, errors.map(error => error?.message ?? String(error)).join('\n'));
   return result;
 }

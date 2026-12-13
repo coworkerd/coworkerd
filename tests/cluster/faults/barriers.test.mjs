@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, execFileSync } from 'node:child_process';
 import { once } from 'node:events';
 import test from 'node:test';
 import { setImmediate as turn } from 'node:timers/promises';
@@ -117,7 +117,7 @@ test('write takes effect before its reply and client evidence is independent', a
     assert.equal(b.events[1].detail.code, 201);
     const failed = b.step('owner', 'reply', 'db-1', 2);
     await assert.rejects(b.afterWrite(failed, async () => { throw new Error('refused'); }), /refused/);
-    assert.equal(b.events.length, 5);
+    assert.deepEqual(b.eventsSince(5).map(e => e.action), ['write-failed']);
   });
 });
 
@@ -154,7 +154,16 @@ test('pause, resume and restart the selected child at each reported boundary', a
           await gate.reached;
           const original = child;
           await gate.stop(mode);
-          await gate.restore();
+          if (mode === 'pause') {
+            const queued = report('queued');
+            // A stopped process cannot service the queued IPC message.
+            const state = execFileSync('ps', ['-o', 'stat=', '-p', String(child.pid)], { encoding: 'utf8' });
+            assert.match(state.trim(), /^T/);
+            await gate.restore();
+            assert.equal(await queued, 'queued');
+          } else {
+            await gate.restore();
+          }
           assert.equal(original === child, mode === 'pause');
           gate.release();
           await pending;
@@ -209,14 +218,15 @@ test('cancellation wakes a pending controller and cleanup errors preserve the or
     b.onCleanup(() => { cleaned = true; });
     b.onCleanup(() => { throw new Error('cleanup'); });
     await b.hold(b.step('a', 'write', 1, 1)).reached;
-  }, { signal: controller.signal });
+  }, { signal: controller.signal, timeoutMs: 500 });
   await turn();
   controller.abort(new Error('interrupt'));
-  assert.equal(signal.aborted, true);
+  const wokeOnAbort = signal.aborted;
   await assert.rejects(result, error => {
     assert.deepEqual(error.errors.map(e => e.message), ['interrupt', 'cleanup']);
     return true;
   });
+  assert.ok(wokeOnAbort);
   assert.equal(cleaned, true);
 });
 
@@ -259,7 +269,9 @@ test('only the gate that stopped a process can restore it', async () => {
     await Promise.all([one.reached, two.reached, outside.reached]);
     await assert.rejects(outside.stop(), /unknown fixture process/);
     await assert.rejects(one.stop('invalid'), /unknown stop mode/);
-    await one.stop();
+    const stopping = one.stop();
+    assert.throws(() => one.release(), /stop in progress/);
+    await stopping;
     await assert.rejects(two.stop(), /already stopped/);
     await Promise.all([one.restore(), one.restore()]);
     await two.stop('kill');
@@ -269,4 +281,160 @@ test('only the gate that stopped a process can restore it', async () => {
     await Promise.all(pending);
   }, { processes });
   assert.deepEqual(calls, ['pause', 'restore pause', 'kill', 'restore kill']);
+});
+
+test('release in reverse order and keep a duplicate arrival held with its attempt', async () => {
+  await withBarriers('duplicates', async b => {
+    const one = b.step('a', 'create', 1, 1);
+    const two = b.step('a', 'create', 1, 2);
+    const first = b.hold(one);
+    const second = b.hold(two);
+    const results = [];
+    const arrive = (s, n) => b.reach(s, n).then(() => results.push(n));
+    const pending = [arrive(one, 1), arrive(two, 2), arrive(one, 3)];
+    assert.equal(await first.reached, 1);
+    assert.equal(await second.reached, 2);
+    second.release();
+    await turn();
+    assert.deepEqual(results, [2]);
+    first.release();
+    await Promise.all(pending);
+    assert.deepEqual(results, [2, 1, 3]);
+  });
+});
+
+test('a mutable write event is validated and captured before dispatch', async () => {
+  await withBarriers('mutable', async b => {
+    const original = b.step('a', 'create', 1, 1);
+    let writes = 0;
+    const write = async () => ++writes;
+    await assert.rejects(b.afterWrite({ ...original, case: 'wrong' }, write), /wrong case/);
+    assert.equal(writes, 0);
+    const event = { ...original };
+    const one = b.hold(original);
+    const two = b.hold({ ...original, attempt: 2 });
+    const first = b.afterWrite(event, write);
+    event.attempt = 2;
+    await turn();
+    assert.deepEqual(b.events.filter(e => e.action === 'reach').map(e => e.step.attempt), [1]);
+    assert.equal(await one.reached, 1);
+    one.release();
+    assert.equal(await first, 1);
+    const second = b.afterWrite(event, write);
+    assert.equal(await two.reached, 2);
+    two.release();
+    assert.equal(await second, 2);
+  });
+});
+
+for (const logClient of [true, false]) {
+  test(`write failure wakes the controller and tears down (client handles error: ${logClient})`, async () => {
+    let restored = false;
+    const processes = new Map([['a', { stop() {}, restore() { restored = true; } }]]);
+    let trace;
+    await assert.rejects(withBarriers('lost', async b => {
+      trace = b;
+      const start = b.step('a', 'before', 1, 1);
+      const paused = b.hold(start);
+      b.reach(start);
+      await paused.reached;
+      await paused.stop();
+      const s = b.step('a', 'reply', 1, 1);
+      const gate = b.hold(s);
+      const request = b.afterWrite(s, async () => { throw new Error('store failed'); });
+      if (logClient) request.catch(error => b.clientResult(s, error.message));
+      await gate.reached;
+      assert.fail('failed write reached the reply hold');
+    }, { processes, timeoutMs: 500 }), /store failed/);
+    await turn();
+    assert.ok(restored);
+    assert.deepEqual(trace.clientResults.map(e => e.detail), logClient ? ['store failed'] : []);
+    assert.deepEqual(trace.events.filter(e => e.action === 'reach').map(e => e.step.operation), ['before']);
+  });
+}
+
+test('a completed case restores a stopped process and releases outstanding operations', async () => {
+  const actions = [];
+  const processes = new Map([['a', { stop() { actions.push('stop'); }, restore() { actions.push('restore'); } }]]);
+  let pending;
+  await withBarriers('done', async b => {
+    const s = b.step('a', 'write', 1, 1);
+    const gate = b.hold(s);
+    pending = b.reach(s);
+    await gate.reached;
+    await gate.stop();
+  }, { processes });
+  await pending;
+  assert.deepEqual(actions, ['stop', 'restore']);
+  await assert.rejects(withBarriers('already-aborted', () => assert.fail('started after abort'),
+    { signal: AbortSignal.abort(new Error('already aborted')) }), /already aborted/);
+});
+
+test('interruption joins a concurrent restore that finishes while another is pending', async () => {
+  const controller = new AbortController();
+  const a = Promise.withResolvers();
+  const b = Promise.withResolvers();
+  const calls = [];
+  const processes = new Map([['a', a], ['b', b]].map(([node, wait]) => [node, {
+    stop() {}, restore() { calls.push(node); return wait.promise; },
+  }]));
+  const result = withBarriers('overlap', async barriers => {
+    const gates = [];
+    for (const node of ['a', 'b']) {
+      const step = barriers.step(node, 'write', 1, 1);
+      const gate = barriers.hold(step);
+      barriers.reach(step);
+      await gate.reached;
+      await gate.stop();
+      gates.push(gate);
+    }
+    const restoring = gates[0].restore();
+    await turn();
+    controller.abort(new Error('interrupted'));
+    await turn();
+    a.resolve();
+    await restoring;
+    b.resolve();
+  }, { processes, signal: controller.signal });
+  await assert.rejects(result, error => error === controller.signal.reason);
+  assert.deepEqual(calls, ['a', 'b']);
+});
+
+test('capture getters once and isolate shared bytes from all readers', async () => {
+  await withBarriers('capture', async b => {
+    const step = b.step('a', 'write', 1, 1);
+    const bytes = new Uint8Array(new SharedArrayBuffer(1));
+    bytes[0] = 7;
+    const detail = { get value() { b.clientResult(step, 'nested'); return bytes; } };
+    b.observe(step, detail);
+    const gate = b.hold(step);
+    const pending = b.reach(step, detail);
+    const receipt = await gate.reached;
+    gate.release();
+    await pending;
+    bytes[0] = 8;
+    receipt.value[0] = 9;
+    assert.deepEqual(b.events.map(e => e.sequence), [1, 2, 3, 4, 5, 6]);
+    assert.deepEqual(b.clientResults.map(e => e.sequence), [1, 4]);
+    b.events[1].detail.value[0] = 10;
+    assert.equal(b.events[1].detail.value[0], 7);
+    assert.equal(b.eventsSince(4)[0].detail.value[0], 7);
+  });
+});
+
+test('a full trace fails the case without blocking teardown', async () => {
+  let trace;
+  let restored = false;
+  const processes = new Map([['a', { stop() {}, restore() { restored = true; } }]]);
+  await assert.rejects(withBarriers('full', async b => {
+    trace = b;
+    const s = b.step('a', 'write', 1, 1);
+    const gate = b.hold(s);
+    b.reach(s);
+    await gate.reached;
+    await gate.stop();
+    for (let i = 0; i < 10; ++i) b.observe(s, i);
+  }, { processes, maxEvents: 5 }), /exceeded 5 events/);
+  assert.ok(restored);
+  assert.equal(trace.events.length, 5);
 });
