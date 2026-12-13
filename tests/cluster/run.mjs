@@ -9,6 +9,7 @@ import { join, resolve } from 'node:path';
 import { cases, durableGatedCases, fatalAttribution, webSocketCases, webSocketAdmissionAccounting,
   webSocketLocalPlacement } from './cases.mjs';
 import { Cluster } from './cluster.mjs';
+import { addFaultCases } from './faults/register.mjs';
 import { forwardingFixedDescriptors } from './descriptor-budget.mjs';
 import { configureControlPlaneAddresses, controlPlaneAddresses } from './control-plane-addresses.mjs';
 import { configureNodeStateSummary, nodeStateSummary } from './node-state-summary.mjs';
@@ -711,6 +712,7 @@ async function main(args) {
   process.env.COWORKERD_TEST_SOCKET_HANDOFF_PEER_LATE ??= '1';
   process.env.COWORKERD_TEST_SOCKET_HANDOFF_HOME_PEER ??= '1';
   let suites = defaultSuites();
+  await addFaultCases(suites);
   const names = suites.flatMap(({ selected }) => selected.map(([name]) => name));
   const help = [
     'Usage: node tests/cluster/run.mjs <kernel-directory> [case-name | --shard INDEX/COUNT]',
