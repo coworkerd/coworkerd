@@ -43,9 +43,9 @@ for (const order of [[1, 2], [2, 1]]) {
 test('only a matching arrival opens the controller side of a hold', async () => {
   await withBarriers('match', async b => {
     const s = b.step('a', 'write', 1, 2);
+    await assert.rejects(b.reach({ ...s, case: 'other' }), /wrong case/);
     const gate = b.hold(s);
     assert.throws(() => b.hold(s), /already armed/);
-    await assert.rejects(b.reach({ ...s, case: 'other' }), /wrong case/);
     b.observe(s, 'started');
     b.clientResult(s, 'timeout');
     let arrived = false;
