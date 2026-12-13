@@ -1,0 +1,222 @@
+#include "fresh-bucket.h"
+
+#include <algorithm>
+#include <map>
+#include <stdexcept>
+
+namespace {
+using namespace coworkerd;
+using namespace coworkerd::state;
+using integration::SetupStore;
+
+void expect(bool ok, const char* reason) {
+  if (!ok) throw std::runtime_error(reason);
+}
+
+const std::string first(32, 'a'), other(32, 'b');
+const MemberFeatures tool{"tool", first, {}};
+const MemberFeatures node{"node", first, {}};
+const MemberFeatures rival{"tool", other, {}};
+
+using Objects = std::map<std::string, std::string>;
+struct Client {
+  Objects& objects;
+  std::vector<std::string> writes;
+  bool pauseCreate = false, dropReply = false, failRead = false;
+  kj::Own<kj::PromiseFulfiller<void>> pending;
+
+  kj::Promise<bool> hasAny(std::string prefix) {
+    expect(prefix == "cluster/", "setup must list the entire cluster prefix");
+    return std::ranges::any_of(objects, [&](const auto& item) { return item.first.starts_with(prefix); });
+  }
+  kj::Promise<CreateResult> create(std::string name, std::string bytes) {
+    if (pauseCreate) {
+      auto gate = kj::newPromiseAndFulfiller<void>();
+      pending = kj::mv(gate.fulfiller);
+      co_await gate.promise;
+    }
+    writes.push_back(name);
+    bool created = objects.emplace(name, bytes).second;
+    if (created && dropReply) co_await kj::NEVER_DONE;
+    co_return CreateResult{created};
+  }
+  kj::Promise<ObjectResponse> get(std::string name) {
+    if (failRead) return ObjectResponse{503, {}};
+    auto it = objects.find(name);
+    if (it == objects.end()) return ObjectResponse{404, {}};
+    return ObjectResponse{200, it->second};
+  }
+  kj::Promise<bool> exists(std::string name) { return objects.contains(name); }
+  kj::Promise<ObjectListingPage> listPage(std::string prefix, uint32_t, std::string token) {
+    expect(prefix == "cluster/features/", "wrong registry prefix");
+    ObjectListingPage page;
+    for (const auto& [name, bytes]: objects) {
+      if (name.starts_with(prefix) && name > token) {
+        if (!page.objects.empty()) {
+          page.nextToken = page.objects.back().key;
+          break;
+        }
+        page.objects.push_back({name});
+      }
+    }
+    return page;
+  }
+};
+
+template <typename T>
+void fails(kj::Promise<T> request, kj::WaitScope& wait) {
+  try {
+    request.wait(wait);
+  } catch (const kj::Exception&) {
+    return;
+  }
+  throw std::runtime_error("invalid or unavailable state was accepted");
+}
+
+void fresh(kj::WaitScope& wait) {
+  Objects objects;
+  Client client{objects};
+  SetupStore store(client);
+  expect(!integration::setup(store, tool).wait(wait), "fresh setup failed");
+  expect(client.writes == std::vector<std::string>{"cluster/bucket"} && objects.size() == 1,
+      "setup wrote a legacy marker or another object");
+  auto marker = decodeBucket(objects.at("cluster/bucket"));
+  expect(marker && marker->format == integration::FORMAT && marker->clusterId == first, "wrong winning marker");
+  expect(integration::setup(store, tool).wait(wait) == BucketError::NONEMPTY, "a new setup adopted an old marker");
+  expect(!integration::check(store, Access::REWRITE, tool).wait(wait), "setup retry failed");
+  expect(!integration::check(store, Access::READ, node).wait(wait), "late start failed");
+  expect(integration::check(store, Access::READ, rival).wait(wait).has_value(), "wrong caller joined");
+  expect(client.writes.size() == 1, "retry wrote again");
+
+  objects.at("cluster/bucket") = encodeBucket({integration::FORMAT, other});
+  Client late{objects};
+  SetupStore reader(late);
+  expect(integration::check(reader, Access::READ, node).wait(wait).has_value(), "fresh reader adopted another id");
+  objects.at("cluster/bucket") = encodeBucket({integration::FORMAT + 1, first});
+  expect(integration::check(reader, Access::READ, node).wait(wait).has_value(), "reader accepted another format");
+  objects.at("cluster/bucket") = "broken";
+  fails(integration::check(reader, Access::READ, node), wait);
+  objects.clear();
+  late.failRead = true;
+  fails(integration::check(reader, Access::READ, node), wait);
+  late.failRead = false;
+  expect(integration::check(reader, Access::READ, node).wait(wait) == BucketError::MISSING, "absent marker");
+  expect(late.writes.empty(), "reader repaired a marker");
+}
+
+void refuse(kj::WaitScope& wait) {
+  for (auto name: {"cluster/format/1", "cluster/format/do-root-1", "cluster/unrelated", "cluster/bucket"}) {
+    Objects objects{{name, "existing"}};
+    Client client{objects};
+    SetupStore store(client);
+    auto before = objects;
+    expect(integration::setup(store, tool).wait(wait) == BucketError::NONEMPTY, "nonempty cluster accepted");
+    expect(objects == before && client.writes.empty(), "nonempty cluster touched");
+  }
+  Objects empty;
+  Client client{empty};
+  SetupStore store(client);
+  for (auto id: {std::string(), std::string(31, '1'), std::string(32, 'G')}) {
+    MemberFeatures missing{"tool", id, {}};
+    expect(integration::setup(store, missing).wait(wait).has_value(), "unbound setup");
+    expect(integration::check(store, Access::READ, missing).wait(wait).has_value(), "unbound start");
+  }
+  store.rememberClusterId(other);
+  expect(integration::setup(store, tool).wait(wait) == BucketError::WRONG_CLUSTER, "ignored a pinned id");
+  expect(client.writes.empty(), "unbound setup wrote a marker");
+  fails(store.registerOnce({"later", Feature::MAY_IGNORE}), wait);
+}
+
+void lateChanges(kj::WaitScope& wait) {
+  for (auto name: {"cluster/format/1", "cluster/format/do-root-1", "cluster/features/optional"}) {
+    Objects objects;
+    Client client{objects};
+    SetupStore store(client);
+    client.pauseCreate = true;
+    auto start = integration::setup(store, tool);
+    expect(!start.poll(wait) && client.pending.get(), "did not pause between list and create");
+    bool optional = std::string_view(name).starts_with("cluster/features/");
+    objects[name] = optional ? encodeFeature({"optional", Feature::MAY_IGNORE}) : "legacy";
+    client.pending->fulfill();
+    expect(start.wait(wait).has_value(), "setup skipped the final writer check");
+    expect(integration::check(store, Access::REWRITE, tool).wait(wait).has_value(), "retry ignored a late change");
+    expect(integration::check(store, Access::READ, node).wait(wait).has_value() == !optional, "legacy or optional");
+    expect(integration::check(store, Access::HASHED_OBJECT, node).wait(wait).has_value(), "unsafe hash reader");
+  }
+
+  Objects objects;
+  Client client{objects};
+  SetupStore store(client);
+  expect(!integration::setup(store, tool).wait(wait), "failed to prepare feature check");
+  objects["cluster/features/optional"] = encodeFeature({"optional", Feature::MAY_IGNORE});
+  objects["cluster/features/required"] = encodeFeature({"required", Feature::MUST_UNDERSTAND});
+  expect(integration::check(store, Access::READ, node).wait(wait) == BucketError::UNKNOWN_FEATURE,
+      "required feature on the next page was missed");
+  MemberFeatures capable{"node", first, {"required", "optional"}};
+  expect(!integration::check(store, Access::REWRITE, capable).wait(wait), "known features rejected");
+  objects["cluster/features/required"] = objects["cluster/features/optional"];
+  fails(integration::check(store, Access::READ, capable), wait);
+  objects["cluster/features/required"] = "broken";
+  fails(integration::check(store, Access::READ, capable), wait);
+  objects["cluster/features/invalid/key"] = "unknown";
+  fails(integration::check(store, Access::READ, capable), wait);
+  expect(client.writes.size() == 1, "feature checks wrote to the bucket");
+}
+
+// A/B observe the prefix, a/b let their conditional create reach the
+// store. L discards the winner's unanswered call and verifies by reading.
+// R is a new process, starting on either side of the lost reply.
+void races(kj::WaitScope& wait) {
+  std::string order = "ABLRab";
+  do {
+    auto at = [&](char event) { return order.find(event); };
+    if (at('A') > at('a') || at('B') > at('b')) continue;
+    auto winner = at('a') < at('b') ? 0 : 1;
+    if (std::min(at('a'), at('b')) > std::min(at('L'), at('R'))) continue;
+    Objects objects;
+    Client clients[] = {{objects}, {objects}};
+    SetupStore<Client> stores[] = {SetupStore(clients[0]), SetupStore(clients[1])};
+    const MemberFeatures members[] = {tool, rival};
+    std::optional<kj::Promise<std::optional<BucketError>>> calls[2];
+    for (char event: order) {
+      if (event == 'A' || event == 'B') {
+        auto i = event - 'A';
+        clients[i].pauseCreate = true;
+        clients[i].dropReply = i == winner;
+        calls[i].emplace(integration::setup(stores[i], members[i]));
+        expect(calls[i]->poll(wait) == !objects.empty(), "wrong pre-create result");
+      } else if (event == 'a' || event == 'b') {
+        auto i = event - 'a';
+        if (clients[i].pending.get()) clients[i].pending->fulfill();
+        if (i == winner) {
+          expect(!calls[i]->poll(wait) && objects.size() == 1, "winner did not lose its reply");
+        } else {
+          expect(calls[i]->wait(wait).has_value(), "loser adopted the winner");
+        }
+      } else {
+        if (event == 'L') calls[winner].reset();
+        Client fresh{objects};
+        SetupStore reader(fresh);
+        auto access = event == 'L' ? Access::REWRITE : Access::READ;
+        expect(!integration::check(reader, access, members[winner]).wait(wait), "winner could not restart");
+        expect(integration::check(reader, access, members[1 - winner]).wait(wait).has_value(), "wrong id restarted");
+        expect(fresh.writes.empty(), "late reader tried to write");
+      }
+    }
+    expect(objects.size() == 1 && objects.contains("cluster/bucket"), "mixed marker writes");
+    for (const auto& client: clients) {
+      expect(client.writes.size() <= 1, "repeated setup write");
+      for (const auto& name: client.writes) expect(name == "cluster/bucket", "unexpected setup key");
+    }
+  } while (std::next_permutation(order.begin(), order.end()));
+}
+}  // namespace
+
+int main() {
+  kj::EventLoop loop;
+  kj::WaitScope wait(loop);
+  fresh(wait);
+  refuse(wait);
+  lateChanges(wait);
+  races(wait);
+}
