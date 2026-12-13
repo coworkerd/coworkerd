@@ -1174,6 +1174,45 @@ void transferAnswers() {
   }
 }
 
+void errorAnswers() {
+  auto io = kj::setupAsyncIo();
+  FakeStore fake(io);
+  auto config = fake.config();
+  config.retryInitialBackoffMs = 1;
+  ObjectStore store(config, io.provider->getNetwork(), io.provider->getTimer());
+  using Act = FakeStore::Act;
+  fake.decide = [](const Seen&) { return Act::SCRIPTED; };
+  const auto prefix = state::dataPrefix(std::string(64, 'a')), name = prefix + "file";
+  fake.reply = {404, "<?xml version=\"1.0\"?><Error xmlns=\"s3\"><Code>NoSuchUploa&#100;</Code>"
+      "<Message>Gone &amp; forgotten</Message></Error>"};
+  KJ_REQUIRE(!within(io, store.abortMultipart(name, "A")));
+  fake.reply = {404, "<Error><Code>NoSuchKe&#x79;</Code></Error>"};
+  within(io, store.removeListed(prefix, name));
+  for (auto body : {"<Error><Code>NoSuchUploa&#100</Code></Error>",
+           "<Error><Code>NoSuchUploa&#xD800;</Code></Error>",
+           "<Other><Code>NoSuchUpload</Code></Other>",
+           "<Error><Message><Code>NoSuchUpload</Code></Message></Error>",
+           "<Error><Code>NoSuchUpload</Code><Code>NoSuchKey</Code></Error>",
+           "<Error><Code><Other/>NoSuchUpload</Code></Error>",
+           "<Error><Code>NoSuchUpload</Code><Message>&bad;</Message></Error>",
+           "<Error><Code>NoSuchUpload</Code>", "<Error><Code>NoSuchUpload</Code></Error>extra",
+           "< Error><Code>NoSuchUpload</Code></Error>"}) {
+    fake.reply = {404, body};
+    KJ_REQUIRE(objectErrorCode(body).empty() && fails(io, store.abortMultipart(name, "A")));
+  }
+  const std::string bytes = "test writer", key = "modules/" + objectSha256(bytes);
+  for (auto code : {"SlowDo&#119;n", "ServiceUnavaila&#x62;le", "SlowDown&#0;"}) {
+    fake.reply = {503, "<Error><Code>" + std::string(code) + "</Code></Error>"};
+    unsigned attempts = 0;
+    fake.decide = [&](const Seen&) { return ++attempts == 1 ? Act::SCRIPTED : Act::ANSWER; };
+    if (std::string_view(code) == "SlowDown&#0;") {
+      KJ_REQUIRE(fails(io, store.put(key, bytes)) && attempts == 1);
+    } else {
+      KJ_REQUIRE(within(io, store.put(key, bytes)).status == 200 && attempts == 2);
+    }
+  }
+}
+
 void listingAnswers() {
   auto io = kj::setupAsyncIo();
   FakeStore fake(io);
@@ -1216,6 +1255,24 @@ void listingAnswers() {
     fake.reply = {200, body};
     KJ_REQUIRE(fails(io, store.headObject(name)));
   }
+  // A competing completion lands after the 404. A response whose range
+  // excludes the key cannot establish absence, even with zero results.
+  for (auto echo : {"<Prefix>do/test/file</Prefix><StartAfter>do/test/file</StartAfter>",
+           "<Prefix>do/test/other</Prefix>", "<Prefix/>",
+           "<Prefix>do/test/file</Prefix><Prefix>do/test/file</Prefix>",
+           "<StartAfter><Other/></StartAfter>", "<StartAfter/><StartAfter/>",
+           "<ContinuationToken>elsewhere</ContinuationToken>", "<Delimiter>/</Delimiter>",
+           "<MaxKeys>0</MaxKeys>"}) {
+    fake.reply = {200, open + echo + "<KeyCount>0</KeyCount>" + close};
+    KJ_REQUIRE(fails(io, store.headObject(name)), echo);
+  }
+  fake.reply = {200, open + "<Prefix>do/test/</Prefix><StartAfter>do/test/fil&#101;</StartAfter>"
+      "<MaxKeys>1</MaxKeys>" + close};
+  KJ_REQUIRE(within(io, store.listPage(prefix, 1, "", "", name)).objects.empty());
+  KJ_REQUIRE(fails(io, store.listPage(prefix, 1, "", "", prefix + "before")));
+  fake.reply = {200, open + "<Prefix>do/test/</Prefix><ContinuationToken>a&amp;b</ContinuationToken>" + close};
+  KJ_REQUIRE(within(io, store.listPage(prefix, 1, "a&b")).objects.empty());
+  KJ_REQUIRE(fails(io, store.listPage(prefix, 1, "a+b")));
   fake.reply = {200, open + "<KeyCount>0</KeyCount>" + close};
   KJ_REQUIRE(!within(io, store.headObject(name)));
   fake.reply = {200, open + "<CommonPrefixes ><Prefix>do/test/sub/</Prefix></CommonPrefixes>" + close};
@@ -1419,6 +1476,34 @@ void transferPages() {
     page(body);
     KJ_REQUIRE(fails(io, store.listMultipartPage(prefix, prefix + "b", "2")));
   }
+  for (auto body : {"<CommonPrefixes><Prefix>" + prefix + "a/</Prefix></CommonPrefixes>"
+           "<CommonPrefixes><Prefix>" + prefix + "b/</Prefix></CommonPrefixes>" + end,
+           entry("a", "1") + "<CommonPrefixes/>" + end, "<Delimiter>/</Delimiter>" + end,
+           "<Prefix>do/elsewhere/</Prefix>" + end, "<KeyMarker>something</KeyMarker>" + end,
+           "<UploadIdMarker>id</UploadIdMarker>" + end}) {
+    page(body);
+    KJ_REQUIRE(fails(io, store.listMultipartPage(prefix)));
+  }
+  page("<Prefix>" + prefix + "</Prefix><KeyMarker>" + prefix +
+      "a</KeyMarker><UploadIdMarker>x&amp;y</UploadIdMarker>" + end);
+  KJ_REQUIRE(within(io, store.listMultipartPage(prefix, prefix + "a", "x&y")).uploads.empty());
+  KJ_REQUIRE(fails(io, store.listMultipartPage(prefix, prefix + "a", "x+y")));
+  // A literal CRLF and a reference to LF identify the first upload.
+  // References to CR and LF identify a different upload at the same key.
+  fake.reply = {200, "<InitiateMultipartUploadResult><Key>" + prefix +
+      "file</Key><UploadId>a&#10;b</UploadId></InitiateMultipartUploadResult>"};
+  auto firstId = within(io, store.beginMultipart(prefix + "file"));
+  page(entry("file", "a\r\nb") + entry("file", "a&#13;&#10;b") + entry("file", "a&#13;b") +
+      more("file", "a&#13;b"));
+  auto ids = within(io, store.listMultipartPage(prefix));
+  KJ_REQUIRE(ids.uploads.size() == 3 && ids.uploads[0].uploadId == firstId && firstId == "a\nb");
+  KJ_REQUIRE(ids.uploads[1].uploadId == "a\r\nb" && ids.uploads[2].uploadId == "a\rb" &&
+      ids.nextUploadId == "a\rb");
+  fake.reply = {204};
+  KJ_REQUIRE(within(io, store.abortMultipart(ids.uploads[0].key, ids.uploads[0].uploadId)));
+  KJ_REQUIRE(fake.seen.back().target == "/coworkerd/" + prefix + "file?uploadId=a%0Ab");
+  page(entry("file", "a\rb") + more("file", "a&#10;b"));
+  KJ_REQUIRE(within(io, store.listMultipartPage(prefix)).nextUploadId == firstId);
   page(entry("a.lt&#000000000120;", "&#x00000000078;") + end);
   auto escaped = within(io, store.listMultipartPage(prefix));
   KJ_REQUIRE(escaped.uploads.size() == 1 && escaped.uploads[0].key == prefix + "a.ltx" &&
@@ -2536,6 +2621,7 @@ int main(int argc, char** argv) {
       transferPages();
       transferOrders();
       listingAnswers();
+      errorAnswers();
       transferTimeout();
       transferDouble();
     }

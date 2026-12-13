@@ -142,7 +142,19 @@ namespace {
 std::string unescapeXml(std::string_view text) {
   std::string result;
   for (size_t i = 0; i < text.size(); ++i) {
-    if (text[i] != '&') { result += text[i]; continue; }
+    // XML 1.0 §2.11 normalizes source line endings before expanding
+    // references. In particular, &#13; must still denote a carriage return.
+    if (text[i] == '\r') {
+      if (i + 1 < text.size() && text[i + 1] == '\n') ++i;
+      result += '\n';
+      continue;
+    }
+    if (text[i] != '&') {
+      requireStorage(static_cast<unsigned char>(text[i]) >= 0x20 || text[i] == '\n' || text[i] == '\t',
+          "invalid literal XML character");
+      result += text[i];
+      continue;
+    }
     const auto end = text.find(';', i);
     requireStorage(end != text.npos, "unfinished XML reference");
     const auto entity = text.substr(i + 1, end - i - 1);
@@ -175,14 +187,7 @@ std::string unescapeXml(std::string_view text) {
   }
   return result;
 }
-std::string element(std::string_view xml, std::string_view name) {
-  const auto open = "<" + std::string(name) + ">", close = "</" + std::string(name) + ">";
-  const auto start = xml.find(open);
-  if (start == std::string_view::npos) return {};
-  const auto end = xml.find(close, start + open.size());
-  if (end == std::string_view::npos) return {};
-  return std::string(xml.substr(start + open.size(), end - start - open.size()));
-}
+
 // Listings and multipart replies have a single result element. Walk balanced elements
 // instead of searching for success fragments. Return scalar fields only
 // at their specified depth, so a nested Key cannot confirm another upload.
@@ -205,7 +210,9 @@ void readResult(std::string_view xml, std::string_view root, Visit visit) {
     return tag == "Key" || tag == "ETag" || tag == "UploadId" || tag == "Initiated" ||
         tag == "IsTruncated" || tag == "NextKeyMarker" || tag == "NextUploadIdMarker" ||
         tag == "LastModified" || tag == "Size" || tag == "Prefix" || tag == "KeyCount" ||
-        tag == "NextContinuationToken" || tag == "EncodingType";
+        tag == "NextContinuationToken" || tag == "EncodingType" || tag == "Code" ||
+        tag == "StartAfter" || tag == "ContinuationToken" || tag == "Delimiter" ||
+        tag == "KeyMarker" || tag == "UploadIdMarker" || tag == "MaxKeys";
   };
   std::vector<std::string_view> path;
   bool done = false;
@@ -214,7 +221,9 @@ void readResult(std::string_view xml, std::string_view root, Visit visit) {
     auto end = xml.find('>', start);
     requireStorage(!done && end != xml.npos, "invalid object store result");
     auto text = xml.substr(0, start);
-    auto tag = trimXml(xml.substr(start + 1, end - start - 1));
+    auto tag = xml.substr(start + 1, end - start - 1);
+    requireStorage(!tag.empty() && tag.find_first_not_of(" \t\r\n") == 0, "invalid result tag");
+    tag = trimXml(tag);
     xml.remove_prefix(end + 1);
     if (tag.starts_with('/')) {
       tag.remove_prefix(1);
@@ -235,7 +244,7 @@ void readResult(std::string_view xml, std::string_view root, Visit visit) {
       auto attrs = trimXml(tag.substr(name.size()));
       requireStorage(!name.empty() && std::all_of(name.begin(), name.end(), [](unsigned char c) {
         return std::isalnum(c) || c == '-' || c == '_';
-      }) && name != "Error" && (path.empty() ? name == root && !empty : name != root),
+      }) && (path.empty() ? name == root && !empty : name != root && name != "Error"),
           "unexpected result element");
       // The S3 result may carry its default namespace.
       if (!attrs.empty()) {
@@ -259,6 +268,17 @@ void takeField(std::string& field, std::string_view text) {
   requireStorage(field.empty() && !text.empty(), "duplicate or empty result field");
   field = unescapeXml(text);
 }
+
+// Some stores omit request echoes. If supplied, each must identify
+// the exact requested range, even on an empty last page.
+struct ListingEchoes {
+  std::set<std::string_view> seen;
+
+  void check(std::string_view field, std::string_view text, std::string_view expected) {
+    requireStorage(seen.insert(field).second && unescapeXml(text) == expected,
+        "listing contradicts requested range");
+  }
+};
 
 std::string uploadResult(const ObjectResponse& response, std::string_view root,
     const std::string& key, std::string_view field) {
@@ -308,7 +328,19 @@ std::string listedSuffix(std::string_view rest) {
 // An error answer's code (<Error><Code>NoSuchBucket</Code>...): what a diagnostic may name, never the rest of it
 // (a signature mismatch echoes the canonical request, with the access key's id).
 std::string errorCode(const std::string& body) {
-  auto code = element(body, "Code");
+  std::string code;
+  try {
+    readResult(body, "Error", [&](size_t depth, auto, auto name, auto text) {
+      if (name == "Code") {
+        requireStorage(depth == 1, "misplaced error code");
+        takeField(code, text);
+      } else {
+        unescapeXml(text);  // Malformed error answers cannot settle an operation.
+      }
+    });
+  } catch (const kj::Exception&) {
+    return {};
+  }
   if (code.size() > 64 || !std::all_of(code.begin(), code.end(), [](unsigned char c) { return std::isalnum(c); })) return {};
   return code;
 }
@@ -1138,6 +1170,7 @@ kj::Promise<MultipartPage> ObjectStore::listMultipartPage(
   MultipartUpload item{};
   std::string truncated, initiated;
   std::set<std::string> ids;
+  ListingEchoes echoes;
   readResult(response.bytes, "ListMultipartUploadsResult", [&](size_t depth, auto parent, auto name, auto text) {
     if (depth == 2 && parent == "Upload") {
       if (name == "Key") takeField(item.key, text);
@@ -1145,6 +1178,11 @@ kj::Promise<MultipartPage> ObjectStore::listMultipartPage(
       if (name == "Initiated") takeField(initiated, text);
     } else if (depth == 1) {
       if (name == "IsTruncated") takeField(truncated, text);
+      requireStorage(name != "CommonPrefixes", "grouped multipart listing without a delimiter");
+      if (name == "Prefix") echoes.check(name, text, prefix);
+      if (name == "Delimiter") echoes.check(name, text, "");
+      if (name == "KeyMarker") echoes.check(name, text, keyMarker);
+      if (name == "UploadIdMarker") echoes.check(name, text, uploadIdMarker);
       if (name == "NextKeyMarker" && !text.empty()) takeField(page.nextKey, text);
       if (name == "NextUploadIdMarker" && !text.empty()) takeField(page.nextUploadId, text);
       if (name != "Upload") return;
@@ -1336,7 +1374,8 @@ kj::Promise<ObjectListingPage> ObjectStore::listPage(std::string prefix, uint32_
   ObjectListingPage page{};
   page.dateUnixMs = response.dateUnixMs;
   ListedObject item{};
-  std::string modified, size, group, truncated, count;
+  std::string modified, size, group, truncated, count, limit;
+  ListingEchoes echoes;
   auto number = [](const std::string& value) {
     uint64_t result;
     auto parsed = std::from_chars(value.data(), value.data() + value.size(), result);
@@ -1354,6 +1393,11 @@ kj::Promise<ObjectListingPage> ObjectStore::listPage(std::string prefix, uint32_
       takeField(group, text);
     } else if (depth == 1) {
       if (name == "IsTruncated") takeField(truncated, text);
+      if (name == "Prefix") echoes.check(name, text, prefix);
+      if (name == "StartAfter") echoes.check(name, text, startAfter);
+      if (name == "ContinuationToken") echoes.check(name, text, token);
+      if (name == "Delimiter") echoes.check(name, text, delimiter);
+      if (name == "MaxKeys") takeField(limit, text);
       if (name == "KeyCount") takeField(count, text);
       if (name == "NextContinuationToken" && !text.empty()) takeField(page.nextToken, text);
       if (name == "Contents") {
@@ -1378,6 +1422,7 @@ kj::Promise<ObjectListingPage> ObjectStore::listPage(std::string prefix, uint32_
       requireStorage(page.objects.size() + page.commonPrefixes.size() <= maxKeys, "object page exceeds its key limit");
     }
   });
+  requireStorage(limit.empty() || number(limit) == maxKeys, "inconsistent object page limit");
   requireStorage(count.empty() || number(count) == page.objects.size() + page.commonPrefixes.size(),
       "inconsistent object count");
   requireStorage(truncated == "true" || truncated == "false", "object page has no completeness flag");
