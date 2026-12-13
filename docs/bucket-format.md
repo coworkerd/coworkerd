@@ -360,10 +360,11 @@ times, so offering it later changes no object.
 ## 11. The marker, the cluster id, features
 
 - `cluster/bucket` is created once when a cluster's bucket is set up: the format number and a random cluster
-  id. The same marker covers object data. Setup requires an empty `cluster/` prefix up to the winning
-  create. Before listing the entire prefix, the operator excludes other writers and drains their outstanding
-  writes. Only initializers competing to create this marker may race. Keep the exclusion until their writes
-  settle, even after cancellation or a lost reply. If isolation cannot be assured, refuse setup.
+  id. The same marker covers object data. The operator reserves a fresh bucket for setup, excludes other
+  writers and drains their outstanding writes before listing the entire `cluster/` prefix. The prefix must
+  stay empty until the winning create. Only initializers competing to create this marker may race.
+  Keep the reservation until all their writes settle, even after cancellation, a lost reply or process
+  failure. Refuse setup without that guarantee.
 - A node records the cluster id in its data directory when it first joins and compares it at every start; it
   also writes it into its membership record, and peers compare it when they connect. A mismatch stops the node.
   This guards against a wrong bucket and against local database files of another cluster.
@@ -386,12 +387,14 @@ times, so offering it later changes no object.
   must-understand. Members list the features they know in their membership records. Registration requires
   a complete membership check including the control plane and internal tool, even before the first node
   joins. Every member must support the feature. Exclude membership and capability changes, including
-  rollbacks, from the final check through settlement of the create, even if its caller goes away.
+  rollbacks, from the final check through settlement of the create, even if its caller or process exits.
   If the operator cannot maintain that exclusion, the tool refuses registration.
 - Before writing a new field the writer rechecks the marker and feature. Strictly more than one configured
   marker check interval must have elapsed on its monotonic clock since it observed that exact registration
   in this bucket. If it loses the evidence it starts timing again from a fresh observation. Elapsed time
-  gives members time to refresh but does not prove that each has polled.
+  gives members time to refresh but does not prove that each has polled. If safety requires every member
+  to have observed the registration before the first write, the feature definition states that additional
+  condition and the writer must satisfy it.
 - Reserved for later features, both must-understand: a namespace's registration naming another bucket for its
   data, and a jurisdiction.
 
