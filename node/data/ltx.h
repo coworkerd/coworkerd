@@ -10,8 +10,8 @@
 
 // docs/durable-data-format.md §§3, 8, 9.1. Stream one file at a time.
 // A snapshot covers [1, last] and includes every page except the lock page.
-// At commit 1 use the pinned specification's initial pre-apply checksum,
-// verified against a reference file. The format adds no sentinel.
+// v0.5.2 requires a zero pre-checksum at commit 1. A database emptied
+// by a commit instead has a post-checksum of 1 << 63.
 // The term lives in the key. The header time is the last commit's wall time.
 namespace coworkerd::data::ltx {
 
@@ -43,8 +43,10 @@ using Chunk = std::function<void(std::string_view)>;
 using Page = std::function<void(uint32_t number, std::string_view bytes)>;
 using Pages = std::function<void(const Page&)>;
 
-// A reader reports Error on unsupported versions/flags, malformed pages or
-// index, missing checksums or a bad trailer. Stage output until verification.
+// Format failures throw Error. PAGE_ENCODING identifies legacy LZ4 frames.
+// A range can return fewer bytes than requested but must make progress.
+// Stage output until the whole read or write succeeds. readPage checks just
+// one entry from a verified index and needs the same immutable byte source.
 // Writers emit pages in ascending order, once each, with deterministic header
 // fields. Reference files and independent readers check both directions.
 Metadata read(uint64_t size, const ReadRange&, const Page&);
@@ -54,6 +56,7 @@ std::optional<Error> checkContiguous(std::span<const Metadata> files);
 
 uint64_t pageChecksum(uint32_t number, std::string_view page);
 uint64_t databaseChecksum(uint32_t pageSize, std::span<const uint64_t> byPage);
+// Use zero for the absent image when adding or dropping a page.
 uint64_t replacePage(uint64_t database, uint64_t oldChecksum, uint64_t newChecksum);
 
 // Injectable counterparts for users of the format. The codec supplies the
@@ -76,6 +79,10 @@ public:
   virtual uint64_t databaseChecksum(uint32_t pageSize, std::span<const uint64_t> byPage) const = 0;
   virtual uint64_t replacePage(uint64_t database, uint64_t oldChecksum, uint64_t newChecksum) const = 0;
 };
+
+// Stateless implementations of the injectable interfaces, valid for the process.
+const Codec& codec();
+const Checksums& checksums();
 
 // The sidecar is a cache. Check its size and aggregate against the chain,
 // rebuilding missing or stale entries from pages (including after truncation).
