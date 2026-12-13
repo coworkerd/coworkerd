@@ -8,6 +8,9 @@
 #include "common/state/namespaces.h"
 #include "common/state/route-rule.h"
 #include "common/state/tenant-ids.h"
+#include "node/catalog/dependencies.h"
+#include "node/catalog/namespace-owner.h"
+#include "node/catalog/tenant-catalog.h"
 #include "node/data/alarm-hints.h"
 #include "node/data/commit-guard.h"
 #include "node/data/keys.h"
@@ -28,5 +31,8 @@
 // This translation unit must link without implementations of the contracts.
 static_assert(std::is_abstract_v<coworkerd::data::TermStore>);
 static_assert(std::is_abstract_v<coworkerd::data::TermPartners>);
+static_assert(std::is_abstract_v<coworkerd::state::ClaimStore>);
+static_assert(std::is_abstract_v<coworkerd::control::TenantStorage>);
+static_assert(std::is_abstract_v<coworkerd::catalog::CatalogSource>);
 
 int main() {}
