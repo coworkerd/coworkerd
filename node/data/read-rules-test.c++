@@ -353,6 +353,144 @@ void coverOrders() {
   } while (std::next_permutation(order.begin(), order.end()));
 }
 
+// The physical file can still be needed for its prefix after its end has
+// ceased to be a restore point. Both callers use the same listing evidence.
+void jointCoverage() {
+  using enum Retention;
+  auto decide = [](const File& victim, ReplacementFiles replacements,
+                    std::vector<File> cuts = {}, uint64_t period = 100) {
+    CoverageState state{{}, {}, std::move(cuts), {}, std::move(replacements)};
+    state.retentionMs = period;
+    const ListedFile page[]{{victim, 1, 999}};
+    auto proofs = coveredFiles(page, t3, state);
+    check(proofs.size() <= 1, "duplicate coverage result");
+    return proofs.empty() ? Covered{victim, {}} : proofs.front();
+  };
+  const auto late = small(64, 65);
+  auto left = ListedFile{merge(1, 64), 10, 110};
+  auto right = ListedFile{merge(65, 128), 20, 120};
+  for (auto [a, b] : {std::pair{119, 119}, {120, 120}, {121, 121}, {109, 120}, {110, 119}}) {
+    left.pageDateUnixMs = a;
+    right.pageDateUnixMs = b;
+    for (bool reverse : {false, true}) {
+      auto evidence = reverse ? ReplacementFiles{right, left} : ReplacementFiles{left, right};
+      auto proof = decide(late, evidence);
+      check(proof.range == (a >= 110 && b >= 120 ? EXPIRED : KEPT), "incorrect joint expiry");
+      check(proof.endpoint == (b >= 120 ? EXPIRED : KEPT) && proof.replacement.file == right.file,
+          "late log revived its expired endpoint");
+      check(proof.contributors.size() == 2 && proof.contributors[0].file == left.file &&
+          proof.contributors[0].pageDateUnixMs == left.pageDateUnixMs &&
+          proof.contributors[1].file == right.file &&
+          proof.contributors[1].pageDateUnixMs == right.pageDateUnixMs, "mixed contributor clocks");
+      check(decide(small(65, 65), evidence).range == proof.endpoint, "expiry depended on batching");
+    }
+  }
+  right.pageDateUnixMs = 120;
+  auto gap = decide(small(63, 65), {{merge(1, 63), 10, 110}, right});
+  check(gap.range == KEPT && gap.endpoint == EXPIRED, "one-position hole allowed deletion");
+  check(decide(late, {right}).range == KEPT, "missing first position");
+  check(decide(late, {left}).endpoint == KEPT, "missing last position");
+  auto excluded = decide(late, {left, right}, {cut(100, t2)});
+  check(excluded.endpoint == KEPT && excluded.contributors.empty(), "excluded merge supplied end");
+  auto fenced = decide(late, {left, right, {image(100, t2), 30, 120}});
+  check(fenced.range == KEPT && fenced.endpoint == KEPT, "excluded merge beat a young snapshot");
+  auto overlap = decide(small(63, 66), {{merge(1, 65), 10, 110}, right});
+  check(overlap.range == EXPIRED && overlap.contributors.size() == 2, "overlap failed to join");
+  auto replaced = decide(late, {{image(64), 30, 130}, right});
+  check(replaced.range == EXPIRED && replaced.contributors.size() == 2 &&
+      replaced.contributors.front().file == image(64), "snapshot lost the expired prefix");
+  for (auto bad : {ListedFile{left.file, 0, 110}, ListedFile{left.file, 10, 0},
+                   ListedFile{left.file, 10, 9}}) {
+    auto unknown = decide(late, {bad, right});
+    check(unknown.range == UNKNOWN && unknown.endpoint == EXPIRED, "untrusted prefix clock");
+    auto last = decide(small(64, 64), {bad, {image(99), 30, 120}});
+    check(last.endpoint == UNKNOWN && last.range == UNKNOWN, "unproven end was offered");
+    check(decide(small(64, 64), {bad, {image(99), 30, 130}}).range == EXPIRED,
+        "independent expiry proof ignored");
+  }
+  auto nested = decide(small(1, 9), {{merge(1, 9), 20, 120}, {merge(2, 8), 10, 110},
+      {merge(3, 7), 5, 105}});
+  check(nested.range == EXPIRED && nested.contributors.size() == 3 &&
+      nested.replacement.file == merge(1, 9), "lost or repeated nested proof");
+  auto max = decide(small(UINT64_MAX - 1, UINT64_MAX), {{image(UINT64_MAX - 1), 1, 101},
+      {merge(UINT64_MAX, UINT64_MAX), 2, 102}});
+  check(max.range == EXPIRED && max.contributors.size() == 2, "last position overflow");
+  check(decide(late, {left, {right.file, 20, 20}}, {}, 0).range == EXPIRED, "zero retention");
+  check(decide(merge(64, 65), {left, right}).endpoint == KEPT, "merges retired a merge");
+  check(decide(image(65), {{image(65, t2), 10, 110}}).endpoint == KEPT, "same-end snapshot retired");
+  auto prior = decide(image(65), {{image(66), 10, 109}, {image(90), 20, 120}});
+  check(prior.range == EXPIRED && prior.contributors.size() == 1 &&
+      prior.replacement.file == image(90), "aged snapshot hidden by an early listing");
+  auto before = decide(merge(64, 65), {{image(65), 10, 109}});
+  check(before.range == KEPT && before.endpoint == KEPT, "early snapshot retired merge");
+  auto current = cut(100, t3, t1);
+  CoverageState sweep{{}, {}, {current, cut(1, t1)}, ListedFile{current}, {left, right}};
+  sweep.retentionMs = 100;
+  const ListedFile cuts[]{{cut(2, t2), 0, 0}};
+  const ListedFile logs[]{{late, 0, 0}};
+  auto off = coveredFiles(cuts, t3, sweep);
+  check(off.size() == 1 && off.front().outsideChain && off.front().range == EXPIRED &&
+      off.front().contributors.front().file == current, "outside cut waited for age");
+  check(coveredFiles(logs, t3, sweep).empty(), "ignored higher cut on next page");
+  sweep.cutChain.clear();
+  sweep.cursor.reset();
+  check(coveredFiles(logs, t3, sweep).front().range == EXPIRED, "reset retained old boundaries");
+  sweep.replacements.begin()->pageDateUnixMs = 109;
+  sweep.cursor.reset();
+  check(coveredFiles(logs, t3, sweep).front().range == KEPT, "stale contributor after refresh");
+  sweep.cutChain = {current, cut(1, t2)};
+  sweep.cursor.reset();
+  try {
+    coveredFiles(logs, t3, sweep);
+  } catch (const std::invalid_argument&) {
+    return;
+  }
+  check(false, "invalid chain treated as a retained point");
+}
+
+// Independent oracle over six positions. Each of four replacements can be
+// absent, young, expired or undated. Query each interval on its own page.
+void jointModel() {
+  using enum Retention;
+  const std::array candidates{image(2), merge(2, 3), merge(4, 5), merge(3, 6)};
+  for (unsigned mask = 0; mask < 256; ++mask) {
+    CoverageState state{};
+    state.retentionMs = 100;
+    for (size_t i = 0; i < candidates.size(); ++i) {
+      unsigned clock = (mask >> (2 * i)) & 3;
+      if (clock) state.replacements.push_back({candidates[i], 10, clock == 1 ? 109u : clock == 2 ? 110u : 0u});
+    }
+    for (uint64_t start = 1; start <= 6; ++start) {
+      auto range = EXPIRED;
+      for (auto end = start; end <= 6; ++end) {
+        auto endpoint = KEPT;
+        for (const auto& item : state.replacements) {
+          if (item.file.start > end || item.file.end < end) continue;
+          if (item.pageDateUnixMs == 110) endpoint = EXPIRED;
+          if (!item.pageDateUnixMs && endpoint != EXPIRED) endpoint = UNKNOWN;
+        }
+        if (endpoint == KEPT) range = KEPT;
+        if (endpoint == UNKNOWN && range != KEPT) range = UNKNOWN;
+        const ListedFile page[]{{small(start, end), 1, 999}};
+        auto proofs = coveredFiles(page, t1, state);
+        if (proofs.empty()) {
+          check(endpoint == KEPT && range == KEPT, "joint model missed an endpoint");
+          continue;
+        }
+        auto& proof = proofs.front();
+        check(proof.range == range && proof.endpoint == endpoint, "joint model disagreed");
+        if (range == EXPIRED) {
+          for (auto position = start; position <= end; ++position) {
+            check(std::any_of(proof.contributors.begin(), proof.contributors.end(), [&](const auto& item) {
+              return item.pageDateUnixMs == 110 && item.file.start <= position && item.file.end >= position;
+            }), "proof missed an expired position");
+          }
+        }
+      }
+    }
+  }
+}
+
 // Each commit writes one distinct page. The fake store keeps the writer's
 // complete image at the file's end. Applying a log copies only its changed
 // pages, so a stale branch or skipped position changes the replayed bytes.
@@ -672,6 +810,13 @@ void boundedHistory() {
   for (uint64_t i = 1; i <= MAX_PLANNING_RECORDS; ++i)
     state.replacements.push_back({image(i), i, i});
   check(state.replacements.size() == MAX_PLANNING_RECORDS, "lost coverage evidence");
+  state.retentionMs = 0;
+  page.push_back({small(1, MAX_PLANNING_RECORDS), 1, 2});
+  auto exact = coveredFiles(page, t1, state);
+  check(exact.size() == 1 && exact.front().contributors.size() == MAX_PLANNING_RECORDS,
+      "last contributor slot refused");
+  page.push_back({small(2, 2), 1, 2});
+  check(overBudget(page, state), "contributor budget ignored across victims");
   try {
     state.replacements.push_back({image(MAX_PLANNING_RECORDS + 1), 1, 2});
   } catch (const std::length_error&) {
@@ -700,6 +845,8 @@ int main() try {
   coverage();
   retention();
   coverOrders();
+  jointCoverage();
+  jointModel();
   writers();
   boundedHistory();
 } catch (const std::exception& error) {

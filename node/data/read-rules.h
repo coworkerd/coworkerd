@@ -78,20 +78,25 @@ std::unique_ptr<ReadPlanner> newPlanner();
 // apply (including a log applied from its middle).
 std::optional<ReadFailure> verify(const ReadPlan&, const std::function<Verification(const File&)>&);
 
-// Structural eligibility only. The caller still checks retention, lease and
-// latest term after publishing the replacement and before removing the file.
 // Keep both timestamps from the page that actually listed the replacement.
 // Never substitute the obsolete file's page time or the node wall clock.
 struct ListedFile {
   File file;
   uint64_t lastModifiedUnixMs, pageDateUnixMs;
 };
+enum class Retention { KEPT, EXPIRED, UNKNOWN };
 struct Covered {
   File obsolete;
   ListedFile replacement;
   // Off-chain cuts may go as soon as our own cut is present. All other
   // cuts require a covering snapshot and the normal retention checks.
   bool outsideChain = false;
+  // With retentionMs set, only an EXPIRED range can be pruned, after
+  // rechecking every contributor, the latest term and the lease. Only a
+  // KEPT endpoint can supply a restore point. UNKNOWN needs fresh evidence.
+  Retention range = Retention::KEPT;
+  Retention endpoint = Retention::KEPT;
+  std::vector<ListedFile> contributors;  // includes replacement, the endpoint witness
 };
 
 // Bound evidence while the caller collects it, before building the
@@ -119,11 +124,11 @@ private:
   std::vector<ListedFile> files;
 };
 
-// Scratch space for coveredFiles. The first call indexes covers by end,
-// then advances merges in start order as small logs arrive. Ordinary
-// traffic adds an entry per retained merge or snapshot in this database.
+// Scratch space for coveredFiles. Each merge or snapshot adds at most
+// two boundaries to the timed index. A null index starts a gap.
 struct CoverageCursor {
   std::map<uint64_t, ListedFile> snapshots, merges;
+  std::map<uint64_t, std::optional<std::size_t>> positions;
   std::vector<std::size_t> mergeOrder;
   std::size_t next = 0;
   bool valid = false;
@@ -134,7 +139,7 @@ struct CoverageCursor {
 // merged logs, including those not chosen for replay. Keep no raw pages.
 // Fill replacements across pages before the first call. For a single
 // publication without a full scan, snapshot or merged supplies that
-// replacement. The caller still establishes age before deleting.
+// replacement. Reset cursor before changing evidence, term or period.
 struct CoverageState {
   std::optional<ListedFile> snapshot, merged;
   // Seed from the verified plan after our cut is present. An incomplete
@@ -143,10 +148,15 @@ struct CoverageState {
   std::optional<ListedFile> ownCut;
   ReplacementFiles replacements;
   std::optional<CoverageCursor> cursor;
+  std::optional<uint64_t> retentionMs;
 };
-// Emit at most one replacement per input file. Pick the earliest
-// LastModified among full covers that count under §3. A zero time needs
-// exact evidence from the caller and cannot establish retention by itself.
+// Set retentionMs (including zero) for pruning and restore. For small
+// logs combine qualifying ranges per position. An omitted file has no
+// endpoint witness and is kept. A call returns at most MAX_PLANNING_RECORDS
+// contributor entries in total. Discard the operation on length_error
+// or invalid_argument (inconsistent cut links or a superseded owner).
+// With retentionMs unset, report only the earliest single full cover
+// for structural queries, without an age decision.
 std::vector<Covered> coveredFiles(std::span<const ListedFile> page, Term owner, CoverageState&);
 
 // Supply a directory model to opening and compaction tests independently of

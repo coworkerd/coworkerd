@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <iterator>
 #include <queue>
+#include <set>
+#include <tuple>
 
 namespace coworkerd::data {
 namespace {
@@ -173,21 +175,57 @@ bool outside(const CoverageState& state, const File& file, Term owner) {
   return it == chain.end() || it->term != file.term;
 }
 
-// Once two covers have started, a longer one with an earlier timestamp
-// wins every future query that the other could win. Keep the remaining
-// ends in order of increasing LastModified. A missing timestamp sorts
-// first so the caller must obtain evidence before using that cover.
+Retention age(const ListedFile& item, uint64_t period) {
+  const auto start = item.lastModifiedUnixMs, now = item.pageDateUnixMs;
+  if (!start || now < start) return Retention::UNKNOWN;
+  return now - start >= period ? Retention::EXPIRED : Retention::KEPT;
+}
+
+// A proof of expiry stands even when another listing page was too early
+// to prove it. Without such a proof, an unknown clock prevents restore.
+// Within each class use the earliest LastModified, independent of replay.
+auto priority(const ListedFile& item, std::optional<uint64_t> period) {
+  auto status = period ? age(item, *period) : Retention::EXPIRED;
+  return std::pair{status == Retention::EXPIRED ? 0 : status == Retention::UNKNOWN ? 1 : 2,
+      item.lastModifiedUnixMs};
+}
+
+// Once two covers have started, a longer one with better evidence wins
+// every future query that the other could win. Keep only undominated ends.
 using Covers = std::map<uint64_t, ListedFile>;
-void insertCover(Covers& covers, const ListedFile& item) {
+void insertCover(Covers& covers, const ListedFile& item, std::optional<uint64_t> period = {}) {
   auto end = item.file.end;
   auto it = covers.lower_bound(end);
+  const auto rank = priority(item, period);
   if (it != covers.end()) {
-    if (it->second.lastModifiedUnixMs <= item.lastModifiedUnixMs) return;
+    if (priority(it->second, period) <= rank) return;
     if (it->first == end) it = covers.erase(it);
   }
-  while (it != covers.begin() && std::prev(it)->second.lastModifiedUnixMs >= item.lastModifiedUnixMs)
+  while (it != covers.begin() && priority(std::prev(it)->second, period) >= rank)
     it = covers.erase(std::prev(it));
   covers.emplace_hint(it, end, item);
+}
+
+// Write the least preferred intervals first. Each better witness replaces
+// the boundaries inside its range and restores the previous choice just
+// beyond it. Each write adds at most two boundaries, so at most 2n can
+// be erased over the whole pass, even for deeply nested ranges.
+void indexPositions(CoverageState& state, std::vector<size_t>& eligible) {
+  auto key = [&](size_t i) {
+    const auto& item = state.replacements[i];
+    const auto& file = item.file;
+    return std::tuple{priority(item, state.retentionMs), file.start, file.end, file.term, file.kind};
+  };
+  std::sort(eligible.begin(), eligible.end(), [&](size_t a, size_t b) { return key(a) > key(b); });
+  auto& positions = state.cursor->positions;
+  for (auto i : eligible) {
+    const auto& file = state.replacements[i].file;
+    auto after = positions.upper_bound(file.end);
+    auto resume = after == positions.begin() ? std::nullopt : std::prev(after)->second;
+    positions.erase(positions.lower_bound(file.start), after);
+    positions.emplace(file.start, i);
+    if (file.end != UINT64_MAX) positions.try_emplace(file.end + 1, resume);
+  }
 }
 
 void prepare(CoverageState& state, Term owner) {
@@ -218,16 +256,19 @@ void prepare(CoverageState& state, Term owner) {
     it->second = through;
   }
 
-  // All snapshots start at 1. Sweep eligible merges by start without
-  // discarding the caller's evidence for rechecks across pages.
+  // All snapshots start at 1. Keep the caller's evidence for rechecks.
+  std::vector<size_t> eligible;
   for (size_t i = 0; i < state.replacements.size(); ++i) {
     const auto& item = state.replacements[i];
     const auto& file = item.file;
     auto line = limits.upper_bound(file.term);
     if (line != limits.end() && file.end > line->second) continue;
-    if (file.kind == File::SNAPSHOT) insertCover(cursor.snapshots, item);
-    if (file.kind == File::MERGED_LOG) cursor.mergeOrder.push_back(i);
+    if (file.kind != File::MERGED_LOG && file.kind != File::SNAPSHOT) continue;
+    if (file.kind == File::SNAPSHOT) insertCover(cursor.snapshots, item, state.retentionMs);
+    if (state.retentionMs) eligible.push_back(i);
+    else if (file.kind == File::MERGED_LOG) cursor.mergeOrder.push_back(i);
   }
+  if (state.retentionMs) indexPositions(state, eligible);
   std::sort(cursor.mergeOrder.begin(), cursor.mergeOrder.end(), [&](size_t a, size_t b) {
     return state.replacements[a].file.start < state.replacements[b].file.start;
   });
@@ -251,6 +292,39 @@ const ListedFile* earliestCover(CoverageState& state, const File& file) {
         (!best || merge->second.lastModifiedUnixMs < best->lastModifiedUnixMs)) best = &merge->second;
   }
   return best;
+}
+
+void contribute(Covered& result, const ListedFile& witness, size_t& count) {
+  if (count == MAX_PLANNING_RECORDS)
+    throw std::length_error("too many coverage contributors");
+  ++count;
+  result.contributors.push_back(witness);
+}
+
+std::optional<Covered> smallLogCoverage(const CoverageState& state, const File& file, size_t& count) {
+  const auto& positions = state.cursor->positions;
+  auto end = positions.upper_bound(file.end);
+  if (end == positions.begin() || !std::prev(end)->second) return std::nullopt;
+  Covered result{file, state.replacements[*std::prev(end)->second]};
+  result.endpoint = age(result.replacement, *state.retentionMs);
+  result.range = Retention::EXPIRED;
+  // One witness can win on both sides of a nested, older interval.
+  std::set<size_t> seen;
+  auto it = positions.upper_bound(file.start);
+  if (it == positions.begin()) result.range = Retention::KEPT;
+  else --it;
+  for (; it != end; ++it) {
+    if (!it->second) {
+      result.range = Retention::KEPT;
+      continue;
+    }
+    if (!seen.insert(*it->second).second) continue;
+    const auto& witness = state.replacements[*it->second];
+    contribute(result, witness, count);
+    auto status = age(witness, *state.retentionMs);
+    if (status == Retention::KEPT || result.range == Retention::EXPIRED) result.range = status;
+  }
+  return result;
 }
 
 }  // namespace
@@ -301,15 +375,28 @@ std::vector<Covered> coveredFiles(std::span<const ListedFile> page, Term owner, 
     prepare(state, owner);
   }
   std::vector<Covered> result;
-  if (!state.cursor->valid) return result;
+  if (!state.cursor->valid) {
+    // An empty timed result would let restore offer an unverified end.
+    if (state.retentionMs) throw std::invalid_argument("invalid coverage chain or owner");
+    return result;
+  }
+  size_t count = 0;
   for (const auto& item : page) {
     const auto& file = item.file;
     if (file.term > owner) continue;
-    if (file.kind == File::CUT && outside(state, file, owner)) {
+    if (state.retentionMs && file.kind == File::SMALL_LOG) {
+      if (auto proof = smallLogCoverage(state, file, count)) result.push_back(std::move(*proof));
+      continue;
+    } else if (file.kind == File::CUT && outside(state, file, owner)) {
       result.push_back({file, *state.ownCut, true});
     } else if (auto cover = earliestCover(state, file); cover && cover->file.term <= owner) {
       result.push_back({file, *cover});
-    }
+    } else continue;
+    if (!state.retentionMs) continue;
+    auto& proof = result.back();
+    proof.range = proof.endpoint = proof.outsideChain ? Retention::EXPIRED
+                                                     : age(proof.replacement, *state.retentionMs);
+    contribute(proof, proof.replacement, count);
   }
   return result;
 }
