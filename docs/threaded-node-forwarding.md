@@ -486,13 +486,13 @@ The accepting loop routes and writes public ingress, Service Binding and
 maintains the verified manifest cache and shares its immutable indexes across
 loops. That owner also runs package/code prefetch, module reads and cache disk
 I/O, so an asset wait or disk read does not hold up an accepting loop.
-The owner admits at most 64 queued or active requests across asset and code
-reads. This is four slots per loop at the maximum of 16 and bounds the
-work retained during an owner stall, including entries whose callers have
-gone away. Asset reads are refused with `ASSET_UNAVAILABLE` at 48 pending
-requests. Code preparation and source can use the remaining 16 slots, so
-a burst of asset reads leaves room to prepare Workers, and receive
-`CODE_UNAVAILABLE` at 64 pending requests.
+The owner counts queued or active asset reads and code requests separately,
+so neither kind can starve the other during a burst or an owner stall
+(including entries whose callers have gone away). Asset reads carry bytes back
+and are refused with `ASSETS_UNAVAILABLE` at 48 pending requests. Code
+preparation and source requests belong to already-admitted invocations bounded
+by their call deadlines, so they wait under their own high fuse (65,536
+pending requests) before receiving `CODE_UNAVAILABLE`.
 Owner initialization must succeed before the node serves. A failed owner
 ends the node just as a failed forwarding loop does. The state endpoint
 exposes the package owner's object-store client counters at
