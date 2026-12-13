@@ -185,8 +185,10 @@ computed from the latest revision of its time; a late create can succeed only be
 two or more names after its own.
 
 In 0.7.0 the sweep reports old code, definitions, packages and assets that the latest revision does not
-reference. It never deletes these content objects. They continue to occupy storage. Deleting a tenant still
-removes its directory (section 6.3).
+reference. It never deletes these content objects. They continue to occupy storage. A later version that
+lets the sweep delete content objects that no revision references must first register this rule as a
+must-understand feature for every writer (section 11). Deleting a tenant still removes its directory
+(section 6.3).
 
 Before marking an orphan registration of a live tenant, the sweep observes the registration, reads the
 tenant's current revision and waits for a later revision. This settles the slot in which the id could first
@@ -414,3 +416,7 @@ manifests are also kept on local disk; how often the sweep runs and how old an u
 long the registration of a deleted namespace is kept; a waiting time before purging; whether the id of a deleted
 tenant is ever released (0.7.0: never; if a later version offers it, the registration is removed first and the
 deleted mark after it); every quota and limit.
+
+For unreferenced content, the sweep interval and age threshold govern reporting. No policy value enables
+deletion. A delayed delete can arrive after a writer references the object again, so the rule requires a
+must-understand feature for every writer (sections 6.1 and 11).
