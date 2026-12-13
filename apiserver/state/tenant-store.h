@@ -55,7 +55,9 @@ struct Publication {
   bool confirmed = false;
 };
 struct LateRevision {
-  state::ManifestKey key;  // outcome uncertain, never recompute this edit
+  // Outcome uncertain. The caller must read the current tenant state
+  // again before deciding how to proceed. Never recompute this edit.
+  state::ManifestKey key;
 };
 using CommitResult = std::variant<state::Manifest, LateRevision>;
 struct MaintenanceEntry {
@@ -158,18 +160,22 @@ public:
   // list strictly after the attempted revision, including revision 1,
   // to the end or the second successor. Then check the permanent tenant
   // deletion mark. If present, fail without further publication.
-  // Two successors mean LateRevision (outcome uncertain). Do not rerun
-  // Edit, delete the revision or proceed to step 3. With at most one
-  // successor, our bytes confirm the edit. Only then do different bytes
-  // prove a conflict that allows recomputation against a fresh read.
+  // Two successors mean LateRevision (outcome uncertain). The caller
+  // must read the current state again. Do not rerun Edit, delete the
+  // revision or proceed to step 3. With at most one successor, our bytes
+  // confirm the edit. Only then do different bytes prove a conflict that
+  // allows recomputation against a fresh read.
   //
   // Record confirmation before step 3. Resume only unfinished work in this
   // process. Recheck every added object and registration. Re-upload missing
   // bytes. For a missing, mismatched or marked registration, remove only the
-  // mapping still naming that id in a fresh revision, preserve concurrent
-  // changes and fail the request. An uncertain read permits neither removal
-  // nor success. After verification, finish the claims, update current and
-  // append the change entry before reporting success.
+  // mapping still naming that id in a fresh revision and fail the request.
+  // Recheck the id and deletion state on each attempt. Preserve concurrent
+  // changes. If deletion is underway, leave the mapping to §9 step 5,
+  // which releases the name and quota after purge. An uncertain read
+  // permits neither removal nor success. After verification, finish the
+  // claims, update current and append the change entry before reporting
+  // success.
   // Across restart the next write repairs claims and nodes recheck state.
   // The change list cannot deduplicate arbitrary edits.
   kj::Promise<CommitResult> commit(std::string tenantId, Edit, std::optional<Publication>& attempt);
