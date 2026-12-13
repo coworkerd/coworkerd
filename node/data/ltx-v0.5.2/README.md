@@ -50,7 +50,7 @@ encoders may choose different lengths and therefore different file checksums.
 
 ```sh
 cmake --build build --target coworkerd-data-ltx-test
-ctest --test-dir build -R '^data-ltx$' --no-tests=error --output-on-failure
+ctest --test-dir build -R '^data-ltx(-lock)?$' --no-tests=error --output-on-failure
 "$tmp/verify-ltx" verify build/ltx-output/*.ltx
 ```
 

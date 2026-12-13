@@ -198,6 +198,40 @@ void sidecars() {
   check(databaseChecksum(65536, pages) == (FLAG | 5));
 }
 
+// Stream a full snapshot ending on the lock page, then one just beyond it.
+// Keep a single input page and the compressed file, never a GiB of images.
+void lockSnapshots() {
+  constexpr uint32_t lock = 16385;
+  std::string zeros(65536, 0);
+  for (uint32_t count : {lock, lock + 1}) {
+    Header h{3, 0, 65536, count, 1, 7, 0, 0};
+    Pages pages = [&](const Page& send) {
+      for (uint32_t n = 1; n <= count; ++n) if (n != lock) send(n, zeros);
+    };
+    auto cache = buildSidecar(h.pageSize, count, pages);
+    check(cache.checksums.size() == count && cache.checksums[lock - 1] == 0);
+    check(cache.checksums[lock - 2] == pageChecksum(lock - 1, zeros));
+    if (count > lock) check(cache.checksums[lock] == pageChecksum(lock + 1, zeros));
+
+    // The Go sample starts just past the hole. Remove its last zero page
+    // for the first case, independently of the sidecar and the writer.
+    auto post = boundary.header.preChecksum;
+    if (count == lock) post = FLAG | (post ^ pageChecksum(lock + 1, zeros));
+    check(databaseChecksum(h.pageSize, cache.checksums) == post);
+    std::string file;
+    auto trailer = write(h, post, pages, [&](auto chunk) { file += chunk; });
+    uint32_t next = 1;
+    auto meta = read(file.size(), [&](auto at, auto length) { return file.substr(at, length); },
+        [&](uint32_t n, auto page) {
+      if (next == lock) ++next;
+      check(n == next++ && page == zeros);
+    });
+    check(next == (count == lock ? lock : count + 1));
+    check(meta.index.size() == count - 1 && meta.header.pageCount == count);
+    check(meta.trailer.postChecksum == post && meta.trailer.fileChecksum == trailer.fileChecksum);
+  }
+}
+
 void chains(const fs::path& samples) {
   auto first = decode(load(samples / "snapshot.ltx"));
   auto second = decode(load(samples / "log.ltx"));
@@ -429,6 +463,10 @@ void streaming() {
 
 int main(int argc, char** argv) {
   try {
+    if (argc == 2 && std::string_view(argv[1]) == "lock") {
+      lockSnapshots();
+      return 0;
+    }
     check(argc == 3);
     interop(argv[1], argv[2]);
     sidecars();

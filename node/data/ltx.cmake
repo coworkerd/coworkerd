@@ -16,4 +16,5 @@ add_executable(coworkerd-data-ltx-test EXCLUDE_FROM_ALL node/data/ltx-test.c++)
 target_link_libraries(coworkerd-data-ltx-test PRIVATE coworkerd-ltx)
 add_test(NAME data-ltx COMMAND coworkerd-data-ltx-test
   "${CMAKE_CURRENT_LIST_DIR}/ltx-v0.5.2" "${CMAKE_CURRENT_BINARY_DIR}/ltx-output")
+add_test(NAME data-ltx-lock COMMAND coworkerd-data-ltx-test lock)
 add_dependencies(check coworkerd-data-ltx-test)
