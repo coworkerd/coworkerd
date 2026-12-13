@@ -227,6 +227,12 @@ A cut marker on the chain stays until a snapshot covers it, and then for the ret
 
 Local database files are a cache, evicted by idle time and size once all their changes are in the bucket. After a process restart the node reuses them: it keeps a position record per database (term, commit number, database checksum), cuts off what the database file holds beyond the recorded position, and continues with the logs after it; a database that does not match is rebuilt from the bucket. After a machine restart or a power loss everything is restored from the bucket. Nothing local is part of the format.
 
+The per-page checksum cache (sidecar) can lag the position record. Page count and the database
+checksum alone cannot prove it is current. Swapping two page images can preserve their aggregate
+checksum. Before using cached checksums after recovery, verify each slot against the pages held at
+the same verified database position, or rebuild from those pages. If that image is unavailable,
+discard the cache and recover the image first.
+
 ## 8. File contents
 
 - Snapshots and logs are LTX files of one pinned version, byte for byte as its specification says. The pin, the specification's text and a set of reference files are in the repository as test cases, and files are read both ways with the reference implementation.
@@ -268,6 +274,13 @@ Local files; the protocol and the tail log between owner and partners, which onl
 
 ### 9.4 Versions, features and the order of an upgrade
 
+- Until an owner or partner knows that a commit is in the bucket, it must be able to encode that
+  commit alone as a small log within one conditional request (sections 8 and 12), including after
+  restart. An unchanged peer record limit does not guarantee this. Before changing encoders or
+  request limits, establish this for all outstanding records and all writes admitted through
+  the switch, including flushes still in flight. Otherwise stop admission, settle those writes
+  and upload them before switching. If recovery cannot produce a fitting encoding, keep the
+  record. A partner cannot answer `finish` until it has proof of publication.
 - Every LTX file has a format version and flags in its header. The features a bucket uses are registered beside its marker, one object each (bucket-format.md, section 11).
 - A feature is of one of two kinds: a node that does not know it can work as before, or must stop. A node checks at start and does not start on an unknown feature of the second kind. Every member states the features it knows in its membership record; whoever registers a new feature first checks that all members know it; a node reads the registered features again whenever it creates a term.
 - A new format comes in two steps: first a version that can read it; when the whole cluster runs that, the feature is registered, and writing starts once it has been registered for longer than one checking round (bucket-format.md, section 11). A rollback may change support until the final registration check begins. While the create is unresolved keep membership and feature support fixed. Once registered, the feature precludes rollback to a version that cannot read it.
