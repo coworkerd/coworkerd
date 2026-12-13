@@ -1,0 +1,767 @@
+#include "uploader.h"
+#include "upload-pruning.h"
+
+#include <kj/debug.h>
+
+#include <algorithm>
+#include <cstdio>
+#include <map>
+
+namespace coworkerd::data {
+
+UploadAction nextUpload(const UploadPolicy& policy, const UploadState& state) {
+  // A long-running snapshot does not pause uploads of subsequent commits.
+  if (state.dirty && state.sinceUploadMs >= policy.intervalMs) return UploadAction::SMALL_LOG;
+  if (state.mergeOrSnapshotActive) return UploadAction::NONE;
+  if (state.selectedLogBytes &&
+      state.selectedLogBytes >= std::max(state.databaseBytes, policy.snapshotFloorBytes))
+    return UploadAction::SNAPSHOT;
+  if (state.smallCount && (state.smallCount >= policy.mergeCount || state.smallBytes >= policy.mergeBytes ||
+      (!state.dirty && state.idleMs >= policy.idleMs)))
+    return UploadAction::MERGE;
+  if (state.mergedCount > 1 && (state.mergedCount >= policy.mergeCount ||
+      state.mergedBytes >= policy.mergeBytes || (!state.dirty && state.idleMs >= policy.idleMs)))
+    return UploadAction::MERGE;
+  return UploadAction::NONE;
+}
+
+namespace {
+
+uint32_t bigEndian(const char* p) {
+  auto bytes = reinterpret_cast<const unsigned char*>(p);
+  return uint32_t(bytes[0]) << 24 | uint32_t(bytes[1]) << 16 | uint32_t(bytes[2]) << 8 | bytes[3];
+}
+
+// The owner has validated WAL salts and rolling checksums. A Commit carries
+// only the frames (no WAL header), including exactly one final commit frame.
+struct Log {
+  ltx::Header header{};
+  uint64_t post = 0;
+  std::map<uint32_t, std::string> pages;
+
+  void truncate(uint32_t pageCount) {
+    pages.erase(pages.upper_bound(pageCount), pages.end());
+    header.pageCount = pageCount;
+  }
+
+  void append(const FileKey& target, const Commit& commit) {
+    const auto& payload = commit.payload;
+    KJ_REQUIRE(commit.database == target.database && commit.term == target.file.term,
+        "commit belongs to another database or term");
+    KJ_REQUIRE(commit.number <= target.file.end, "commit beyond requested range");
+    if (header.last == 0) {
+      KJ_REQUIRE(commit.number == target.file.start, "missing first commit");
+      header.first = commit.number;
+      header.preChecksum = commit.preChecksum;
+      header.pageSize = payload.pageSize;
+    } else {
+      KJ_REQUIRE(header.last < commit.number && commit.number - header.last == 1 &&
+          commit.preChecksum == post && payload.pageSize == header.pageSize, "broken commit chain");
+    }
+    const auto size = header.pageSize;
+    KJ_REQUIRE(size >= 512 && size <= 65536 && (size & (size - 1)) == 0, "invalid SQLite page size");
+    const auto stride = 24 + size;
+    std::string_view frames(payload.frames);
+    KJ_REQUIRE(!frames.empty() && frames.size() % stride == 0, "incomplete SQLite frames");
+    while (!frames.empty()) {
+      auto number = bigEndian(frames.data());
+      auto count = bigEndian(frames.data() + 4);
+      KJ_REQUIRE(number != 0 && number != 1 + 0x40000000u / size, "invalid SQLite page");
+      KJ_REQUIRE((count != 0) == (frames.size() == stride), "invalid commit boundary");
+      pages[number] = frames.substr(24, size);
+      if (count) truncate(count);
+      frames.remove_prefix(stride);
+    }
+    header.timestampMs = payload.unixMs;
+    header.last = commit.number;
+    post = commit.postChecksum;
+  }
+
+  void emit(const ltx::Page& sink) const {
+    for (const auto& [number, bytes] : pages) sink(number, bytes);
+  }
+};
+
+class StoreAdapter final: public UploadStore {
+public:
+  StoreAdapter(ObjectStore& store, std::string body): store(store), formatBody(std::move(body)) {
+    KJ_REQUIRE(!formatBody.empty(), "missing bucket format body");
+  }
+
+  kj::Promise<ObjectListingPage> list(Database db, std::string token) override {
+    return store.listPage(databasePrefix(db), 1000, std::move(token));
+  }
+  kj::Promise<std::optional<ListedObject>> probe(FileKey file) override {
+    return store.headObject(key(file));
+  }
+  kj::Promise<std::optional<ListedObject>> replacement(FileKey file) override {
+    auto name = key(file);
+    auto page = co_await store.listPage(name, 1);
+    if (page.objects.empty() || page.objects.front().key != name) co_return std::nullopt;
+    co_return std::move(page.objects.front());
+  }
+  kj::Promise<std::string> range(FileKey file, uint64_t offset, uint64_t size, std::string etag) override {
+    auto response = co_await store.getRange(key(file), offset, size, std::move(etag));
+    co_return std::move(response.bytes);
+  }
+  kj::Promise<CreateResult> createSmallLog(FileKey file, std::string bytes) override {
+    return store.createOnce(key(file), std::move(bytes));
+  }
+  kj::Promise<std::string> begin(FileKey file) override {
+    return store.beginMultipart(key(file));
+  }
+  kj::Promise<std::string> part(FileKey file, std::string id, uint32_t number, std::string bytes) override {
+    return store.uploadPart(key(file), std::move(id), number, std::move(bytes));
+  }
+  kj::Promise<void> complete(FileKey file, std::string id, std::vector<std::string> tags) override {
+    return store.completeMultipart(key(file), std::move(id), std::move(tags));
+  }
+  kj::Promise<bool> abort(FileKey file, std::string id) override {
+    return store.abortMultipart(key(file), std::move(id));
+  }
+  kj::Promise<MultipartCandidates> multipart(Database db, std::string keyMarker, std::string idMarker) override {
+    auto page = co_await store.listMultipartPage(databasePrefix(db), std::move(keyMarker), std::move(idMarker));
+    MultipartCandidates result{{}, std::move(page.nextKey), std::move(page.nextUploadId)};
+    for (auto& item : page.uploads) {
+      auto parsed = parseKey(item.key);
+      if (!parsed) continue;
+      auto file = std::get_if<FileKey>(&*parsed);
+      if (file && file->database == db)
+        result.uploads.push_back({*file, std::move(item.uploadId), item.initiatedUnixMs});
+    }
+    co_return result;
+  }
+  kj::Promise<void> remove(FileKey file) override {
+    co_await store.remove(key(file));
+  }
+  kj::Promise<CreateResult> markFacetDeleted(FacetKey mark) override {
+    KJ_REQUIRE(mark.deleted && mark.database.number, "expected facet deletion mark");
+    return store.createOnce(key(mark), formatBody);
+  }
+  kj::Promise<bool> facetDeleted(FacetKey mark) override {
+    KJ_REQUIRE(mark.deleted && mark.database.number, "expected facet deletion mark");
+    return store.exists(key(mark));
+  }
+  kj::Promise<void> removeFacetObject(Database db, std::string listedKey) override {
+    auto prefix = databasePrefix(db);
+    KJ_REQUIRE(db.number && listedKey.starts_with(prefix) && listedKey.size() > prefix.size(),
+        "object outside deleted facet");
+    co_await store.removeListed(std::move(prefix), std::move(listedKey));
+  }
+private:
+  ObjectStore& store;
+  std::string formatBody;
+};
+
+// Bridge the synchronous LTX callbacks and asynchronous store requests.
+// Keep a verified image alive after the kernel transaction closes. Only
+// one transfer buffer is needed, even when the file needs many parts.
+class Staged {
+public:
+  Staged(): file(std::tmpfile(), std::fclose) {
+    requireStorage(file != nullptr, "cannot stage LTX file");
+  }
+
+  void append(std::string_view chunk) {
+    requireStorage(std::fwrite(chunk.data(), 1, chunk.size(), file.get()) == chunk.size(),
+        "failed to stage LTX file");
+    length += chunk.size();
+  }
+
+  std::string read(uint64_t offset, uint64_t count) const {
+    requireStorage(offset <= length && count <= length - offset &&
+        ::fseeko(file.get(), offset, SEEK_SET) == 0, "invalid staged LTX range");
+    std::string result(count, '\0');
+    requireStorage(std::fread(result.data(), 1, count, file.get()) == count,
+        "failed to read staged LTX range");
+    return result;
+  }
+
+  uint64_t size() const { return length; }
+
+private:
+  std::unique_ptr<std::FILE, decltype(&std::fclose)> file;
+  uint64_t length = 0;
+};
+
+}  // namespace
+
+struct Uploader::State {
+  Database db;
+  Term term;
+  UploadPolicy policy;
+  UploadStore& store;
+  UploadSource& source;
+  const ltx::Codec& codec;
+  const ReadRules& rules;
+  const ltx::Checksums& checksums;
+
+  // Names and selection survive local eviction. Keep subsequent publications
+  // made while a snapshot's paged listing is in progress.
+  struct Entry {
+    uint64_t size = 0, modified = 0, date = 0;
+  };
+  using Directory = std::map<std::string, Entry>;
+  Directory files;
+  ReadPlan plan{};
+  std::map<std::string, std::string> outstanding;
+  uint64_t lastUpload = source.monotonicMs();
+  bool compacting = false, uploading = false, deleted = false;
+
+  bool openingSweep = false;
+
+  PruningContext context() {
+    return {db, term, policy.retentionMs, store, source, rules, deleted};
+  }
+
+  ListedFile listed(const File& file) const {
+    auto it = files.find(fileName(file));
+    if (it == files.end()) return {file};
+    return {file, it->second.modified, it->second.date};
+  }
+
+  CoverageState coverage() const {
+    CoverageState carry{{}, {}, plan.cutChain};
+    if (!plan.cutChain.empty()) carry.ownCut = listed(plan.cutChain.front());
+    if (plan.snapshot) carry.snapshot = listed(*plan.snapshot);
+    return carry;
+  }
+
+  void checkLease() const {
+    KJ_REQUIRE(source.leaseValid(term), "upload lease lost");
+  }
+
+  void checkWrite() const {
+    KJ_REQUIRE(!deleted, "facet has been deleted");
+    KJ_REQUIRE(source.cutAnswered(db, term), "opening cut not confirmed");
+    checkLease();
+  }
+
+  void index(Directory& directory, const ListedObject& item) const {
+    auto prefix = databasePrefix(db);
+    if (!item.key.starts_with(prefix)) return;
+    auto relative = item.key.substr(prefix.size());
+    auto file = parseFileName(relative);
+    if (!file || (plan.snapshot && file->end <= plan.snapshot->end && *file != *plan.snapshot)) return;
+    directory[relative] = {item.size, item.lastModifiedUnixMs, item.pageDateUnixMs};
+  }
+
+  bool select(const Directory& directory) {
+    auto planner = rules.newPlanner();
+    std::vector<std::string_view> page;
+    for (auto& [name, size] : directory) {
+      page.push_back(name);
+      if (page.size() == 1000) {
+        planner->add(page);
+        page.clear();
+      }
+    }
+    if (!page.empty()) planner->add(page);
+    auto result = planner->finish();
+    if (auto failure = std::get_if<ReadFailure>(&result)) {
+      KJ_REQUIRE(failure->reason == ReadFailure::GAP, "invalid upload directory");
+      return false;
+    }
+    plan = std::get<ReadPlan>(std::move(result));
+    return true;
+  }
+
+  void remember(const FileKey& file, uint64_t size) {
+    auto name = fileName(file.file);
+    if (file.file.kind == File::SNAPSHOT) {
+      std::erase_if(files, [&](const auto& entry) {
+        auto old = *parseFileName(entry.first);
+        if (old.end > file.file.end) return false;
+        if (old.kind == File::SMALL_LOG) source.evictLog({db, old});
+        return true;
+      });
+    }
+    if (!plan.snapshot || file.file.end > plan.snapshot->end || file.file.kind == File::SNAPSHOT)
+      files[name] = {size};
+    KJ_REQUIRE(select(files), "publication left a gap");
+    source.published(file);
+  }
+
+  void encode(Log& log, const ltx::Chunk& chunk) const {
+    auto format = codec.outputFormat();
+    log.header.version = format.version;
+    log.header.flags = format.flags;
+    auto trailer = codec.write(log.header, log.post,
+        [&](const ltx::Page& sink) { log.emit(sink); }, chunk);
+    KJ_REQUIRE(trailer.postChecksum == log.post, "encoded log checksum mismatch");
+  }
+
+  void addHint(std::vector<AlarmHint>& hints, const Commit& commit) const {
+    if (auto due = commit.payload.alarmDueUnixMs) {
+      KJ_REQUIRE(db.number == 0, "facet cannot set an alarm");
+      hints.push_back({{db.object.namespaceId, commit.shard}, db.object.objectId, commit.term, commit.number, *due});
+    }
+  }
+
+  kj::Promise<void> ensureHints(std::vector<AlarmHint> hints) {
+    for (auto& hint : hints) {
+      checkWrite();
+      co_await source.ensureHint(std::move(hint));
+    }
+  }
+
+  // Only first publication needs the original alarm metadata. An owner
+  // replacing history may no longer have its records, and the hint for an
+  // earlier position may already have been retired under section 11.
+  kj::Promise<void> ensureTailHints(uint64_t end) {
+    if (db.number != 0 || end <= plan.through) co_return;
+    auto through = plan.through;
+    std::vector<AlarmHint> hints;
+    source.commits({db, {File::SMALL_LOG, through + 1, end, term}}, [&](const Commit& commit) {
+      KJ_REQUIRE(commit.database == db && commit.term == term && commit.number <= end &&
+          commit.number == through + 1, "invalid publication tail");
+      through = commit.number;
+      addHint(hints, commit);
+    });
+    KJ_REQUIRE(through == end, "incomplete publication tail");
+    co_await ensureHints(std::move(hints));
+  }
+
+  std::optional<std::string> pack(const FileKey& file, std::vector<AlarmHint>& hints) {
+    Log log;
+    source.commits(file, [&](const Commit& commit) {
+      log.append(file, commit);
+      if (commit.number > plan.through) addHint(hints, commit);
+    });
+    KJ_REQUIRE(log.header.last == file.file.end, "missing last commit");
+    std::optional<std::string> bytes(std::in_place);
+    encode(log, [&](std::string_view chunk) {
+      if (!bytes) return;
+      if (chunk.size() > policy.singleRequestBytes - bytes->size()) bytes.reset();
+      else bytes->append(chunk);
+    });
+    return bytes;
+  }
+
+  kj::Promise<void> small(FileKey file) {
+    // The owner can discard confirmed commits. A retry of a split range
+    // may overlap the prefix, even when all of it has already landed.
+    if (file.file.end <= plan.through) co_return;
+    file.file.start = std::max(file.file.start, plan.through + 1);
+    // Compression and page reuse make the encoded size non-monotone. Split
+    // an oversized range only between whole commits, in prefix order.
+    std::vector<AlarmHint> hints;
+    auto bytes = pack(file, hints);
+    if (!bytes) {
+      const auto start = file.file.start, end = file.file.end;
+      KJ_REQUIRE(start < end, "one commit exceeds conditional PUT limit");
+      FileKey left = file;
+      left.file.end = start + (end - start) / 2;
+      file.file.start = left.file.end + 1;
+      co_await small(std::move(left));
+      if (!deleted) co_await small(std::move(file));
+      co_return;
+    }
+    KJ_REQUIRE(source.prefixInBucket(db, term, file.file.start - 1), "preceding log not confirmed");
+    co_await ensureHints(std::move(hints));
+    checkWrite();
+    CreateResult result;
+    try {
+      result = co_await store.createSmallLog(file, *bytes);
+    } catch (const kj::Exception& error) {
+      if (!isWriteOutcomeUnknown(error)) throw;
+    }
+    uint64_t size = bytes->size();
+    if (!result.created) {
+      // A partner can win with different bytes for the same logical file.
+      // In particular a 409 is not proof that either create took effect.
+      auto item = co_await store.probe(file);
+      requireStorage(item.has_value(), "conditional upload not yet confirmed");
+      size = item->size;
+    }
+    // The object may already have been swept while the answer was in flight.
+    if (deleted) co_return;
+    checkLease();
+    if (!plan.snapshot || file.file.end > plan.snapshot->end) source.cacheLog(file, std::move(*bytes));
+    remember(file, size);
+    lastUpload = source.monotonicMs();
+  }
+
+  kj::Promise<ltx::Metadata> input(FileKey file, ltx::Page page) {
+    if (auto bytes = source.localLog(file)) {
+      co_return codec.read(bytes->size(), [&](uint64_t offset, uint64_t count) {
+        return bytes->substr(offset, count);
+      }, page);
+    }
+    auto item = co_await store.probe(file);
+    requireStorage(item.has_value() && item->size > 0 && ObjectStore::strongETag(item->etag),
+        "missing or unpinnable merge input");
+    Staged staged;
+    while (staged.size() < item->size) {
+      const auto count = std::min<uint64_t>(item->size - staged.size(), 1024 * 1024);
+      auto chunk = co_await store.range(file, staged.size(), count, item->etag);
+      requireStorage(chunk.size() == count, "short merge input range");
+      staged.append(chunk);
+    }
+    co_return codec.read(staged.size(), [&](uint64_t offset, uint64_t count) {
+      return staged.read(offset, count);
+    }, page);
+  }
+
+  kj::Promise<void> merge(File target, std::vector<File> inputs, Staged& output) {
+    Log log;
+    auto through = target.start - 1;
+    for (const auto& file : inputs) {
+      KJ_REQUIRE((file.kind == File::SMALL_LOG || file.kind == File::MERGED_LOG) &&
+          file.term <= term && file.end > through && file.end <= target.end &&
+          file.start <= through + 1 && (through != target.start - 1 || file.start == target.start),
+          "invalid merge span");
+      auto meta = co_await input({db, file}, [&](uint32_t page, std::string_view bytes) {
+        log.pages[page] = bytes;
+      });
+      const auto& h = meta.header;
+      KJ_REQUIRE(h.first == file.start && h.last == file.end &&
+          (!log.header.pageSize || log.header.pageSize == h.pageSize), "merge header mismatch");
+      if (file.start == through + 1) {
+        KJ_REQUIRE(h.preChecksum == source.chainChecksum(db, through), "bad merge pre-checksum");
+      }
+      KJ_REQUIRE(meta.trailer.postChecksum == source.chainChecksum(db, file.end), "bad merge post-checksum");
+      if (!log.header.first) log.header = h;
+      log.header.last = h.last;
+      log.header.timestampMs = h.timestampMs;
+      log.truncate(h.pageCount);
+      log.post = meta.trailer.postChecksum;
+      through = file.end;
+    }
+    KJ_REQUIRE(through == target.end, "incomplete merge");
+    encode(log, [&](std::string_view bytes) { output.append(bytes); });
+  }
+
+  // Expiry and a retry may both be waiting for the same abort. Never
+  // hold an iterator across either request or erase a successor's id.
+  std::optional<std::string> pending(const std::string& name) const {
+    if (auto it = outstanding.find(name); it != outstanding.end()) return it->second;
+    return std::nullopt;
+  }
+
+  void settled(const std::string& name, const std::string& id) {
+    if (pending(name) == id) outstanding.erase(name);
+  }
+
+  kj::Promise<uint64_t> publish(FileKey file, const Staged& output) {
+    // Preserve the upload id across cancellation and failed probes. A new
+    // attempt must settle the old one before starting another upload.
+    auto name = fileName(file.file);
+    const auto partSize = std::max<uint64_t>(8 * 1024 * 1024, (output.size() + 9999) / 10000);
+    for (unsigned attempt = 0;; ++attempt) {
+      // An expiry sweep can finish while this lookup is in flight. Keep
+      // the id we saw before it so an older negative cannot justify retry.
+      auto old = pending(name);
+      if (auto item = co_await store.probe(file)) {
+        if (old) settled(name, *old);
+        co_return item->size;
+      }
+      if (old) {
+        checkLease();
+        // Both an acknowledged discard and NoSuchUpload require a fresh
+        // lookup. A lost abort answer leaves this exact id outstanding.
+        co_await store.abort(file, *old);
+        auto completed = co_await store.probe(file);
+        settled(name, *old);
+        if (completed) co_return completed->size;
+      }
+      requireStorage(attempt < 2, "multipart publication not confirmed");
+      checkWrite();
+      auto id = co_await store.begin(file);
+      outstanding[name] = id;
+      std::vector<std::string> tags;
+      for (uint64_t offset = 0; offset < output.size(); offset += partSize) {
+        auto bytes = output.read(offset, std::min(output.size() - offset, partSize));
+        checkWrite();
+        tags.push_back(co_await store.part(file, id, tags.size() + 1, std::move(bytes)));
+      }
+      checkWrite();
+      try {
+        co_await store.complete(file, id, std::move(tags));
+      } catch (const kj::Exception& error) {
+        if (!isWriteOutcomeUnknown(error)) throw;
+        continue;
+      }
+      outstanding.erase(name);
+      co_return output.size();
+    }
+  }
+
+  enum class SnapshotEnd { EXACT, AT_LEAST };
+  kj::Promise<void> compact(Uploader&, FileKey, std::vector<File>, SnapshotEnd);
+
+  // firstOpen() is synchronous and receives only the uncovered window.
+  // The first maintenance tick can await a full sweep, including partner
+  // files and cuts that arrived after the opener passed their names.
+  kj::Promise<void> sweepOpening(Uploader& uploader) {
+    checkWrite();
+    compacting = true;
+    KJ_DEFER(compacting = false);
+    auto carry = coverage();
+    std::vector<ListedFile> merges;
+    for (const auto& file : plan.logs)
+      if (file.kind == File::MERGED_LOG) merges.push_back(listed(file));
+    std::sort(merges.begin(), merges.end(),
+        [](const auto& a, const auto& b) { return a.file.start < b.file.start; });
+    auto next = merges.begin();
+    std::string token;
+    do {
+      auto page = co_await store.list(db, token);
+      if (deleted) co_return;
+      std::vector<ListedObject> batch;
+      for (auto& item : page.objects) {
+        auto parsed = parseKey(item.key);
+        auto key = parsed ? std::get_if<FileKey>(&*parsed) : nullptr;
+        if (key && key->database == db && key->file.kind == File::SMALL_LOG) {
+          while (next != merges.end() && next->file.start <= key->file.start) {
+            if (!carry.merged || next->file.end > carry.merged->file.end) {
+              if (!batch.empty()) co_await uploader.prune(std::move(batch), carry);
+              batch.clear();
+              carry.merged = *next;
+            }
+            ++next;
+          }
+        }
+        batch.push_back(std::move(item));
+      }
+      if (!batch.empty()) co_await uploader.prune(std::move(batch), carry);
+      requireStorage(page.nextToken.empty() || page.nextToken != token, "listing did not advance");
+      token = std::move(page.nextToken);
+    } while (!token.empty());
+    openingSweep = false;
+  }
+
+  void snapshot(File& target, Staged& output, SnapshotEnd mode) {
+    bool read = false;
+    source.snapshot(db, [&](ltx::Header h, const ltx::Pages& pages) {
+      KJ_REQUIRE(!read && h.first == 1 && h.last >= target.end &&
+          (mode == SnapshotEnd::AT_LEAST || h.last == target.end) && h.pageSize >= 512 &&
+          h.pageSize <= 65536 && (h.pageSize & (h.pageSize - 1)) == 0, "wrong snapshot transaction");
+      read = true;
+      // tick() may have awaited a log while the kernel committed more
+      // writes. Freeze the key, checksum and hint boundary together here.
+      target.end = h.last;
+      auto format = codec.outputFormat();
+      h.version = format.version;
+      h.flags = format.flags;
+      const auto expected = source.chainChecksum(db, h.last);
+      const auto lock = 1 + 0x40000000u / h.pageSize;
+      std::vector<uint64_t> sums;
+      auto trailer = codec.write(h, expected, [&](const ltx::Page& sink) {
+        pages([&](uint32_t number, std::string_view bytes) {
+          if (number == lock) return;
+          if (sums.size() + 1 == lock) sums.push_back(0);
+          KJ_REQUIRE(number == sums.size() + 1 && number <= h.pageCount && bytes.size() == h.pageSize,
+              "incomplete snapshot page sequence");
+          sums.push_back(checksums.pageChecksum(number, bytes));
+          sink(number, bytes);
+        });
+      }, [&](std::string_view bytes) { output.append(bytes); });
+      if (sums.size() + 1 == lock && h.pageCount == lock) sums.push_back(0);
+      KJ_REQUIRE(sums.size() == h.pageCount && checksums.databaseChecksum(h.pageSize, sums) == expected &&
+          trailer.postChecksum == expected, "snapshot does not match the chain");
+    });
+    KJ_REQUIRE(read, "snapshot transaction missing");
+  }
+
+  UploadState measure(uint64_t databaseBytes, uint64_t committed, uint64_t written) const {
+    auto now = source.monotonicMs();
+    UploadState st{};
+    st.databaseBytes = databaseBytes;
+    st.sinceUploadMs = now - std::min(now, lastUpload);
+    st.idleMs = now - std::min(now, written);
+    st.dirty = committed > plan.through;
+    st.mergeOrSnapshotActive = compacting;
+    auto add = [](uint64_t& total, uint64_t value) { total += std::min(UINT64_MAX - total, value); };
+    for (auto& file : plan.logs) {
+      auto size = files.at(fileName(file)).size;
+      add(st.selectedLogBytes, size);
+      if (file.kind == File::SMALL_LOG) {
+        ++st.smallCount;
+        add(st.smallBytes, size);
+      } else {
+        ++st.mergedCount;
+        add(st.mergedBytes, size);
+      }
+    }
+    return st;
+  }
+};
+
+std::unique_ptr<UploadStore> makeUploadStore(ObjectStore& store, std::string formatBody) {
+  return std::make_unique<StoreAdapter>(store, std::move(formatBody));
+}
+
+Uploader::Uploader(Database db, Term term, UploadPolicy policy, UploadStore& store,
+    UploadSource& source, const ltx::Codec& codec, const ReadRules& rules, const ltx::Checksums& checksums)
+    : state(new State{std::move(db), term, policy, store, source, codec, rules, checksums}) {}
+Uploader::~Uploader() = default;
+
+void Uploader::firstOpen(std::span<const ListedObject> logs, const ReadPlan& plan) {
+  auto& s = *state;
+  s.plan = plan;
+  s.openingSweep = true;
+  s.files.clear();
+  for (const auto& item : logs) s.index(s.files, item);
+  for (const auto& cut : plan.cutChain) s.files.try_emplace(fileName(cut));
+  if (plan.snapshot) s.files.try_emplace(fileName(*plan.snapshot));
+  for (const auto& log : plan.logs) {
+    KJ_REQUIRE(s.files.contains(fileName(log)), "missing selected log metadata");
+  }
+}
+
+kj::Promise<void> Uploader::expire() {
+  auto& s = *state;
+  std::string keyMarker, idMarker;
+  do {
+    auto page = co_await s.store.multipart(s.db, keyMarker, idMarker);
+    for (const auto& candidate : page.uploads) {
+      const auto& file = candidate.key.file;
+      if (candidate.key.database != s.db || file.term > s.term ||
+          (file.kind != File::MERGED_LOG && file.kind != File::SNAPSHOT) ||
+          candidate.id.empty() || !s.source.abandoned(candidate)) continue;
+      auto name = fileName(file);
+      if (s.compacting && s.pending(name) == candidate.id) continue;
+      s.checkLease();
+      bool aborted = co_await s.store.abort(candidate.key, candidate.id);
+      if (!aborted) co_await s.store.probe(candidate.key);
+      s.settled(name, candidate.id);
+    }
+    requireStorage(page.nextKeyMarker.empty() || page.nextKeyMarker != keyMarker ||
+        page.nextUploadIdMarker != idMarker, "multipart cursor did not advance");
+    keyMarker = std::move(page.nextKeyMarker);
+    idMarker = std::move(page.nextUploadIdMarker);
+  } while (!keyMarker.empty());
+}
+
+kj::Promise<void> Uploader::deleteFacet() {
+  return removeFacet(state->context());
+}
+
+kj::Promise<void> Uploader::prune(std::vector<ListedObject> page, CoverageState& carry) {
+  return pruneUploads(state->context(), std::move(page), carry);
+}
+
+kj::Promise<void> Uploader::upload(FileKey file, std::vector<File> inputs) {
+  auto& s = *state;
+  KJ_REQUIRE(file.database == s.db && file.file.term == s.term && file.file.kind != File::CUT,
+      "wrong database, term or upload kind");
+  key(file);  // Validate the identity and range before consuming any input.
+  if (file.file.kind == File::SMALL_LOG) {
+    s.checkWrite();
+    KJ_REQUIRE(!s.uploading && inputs.empty() && file.file.start - 1 <= s.plan.through, "out of order upload");
+    s.uploading = true;
+    KJ_DEFER(s.uploading = false);
+    co_await s.small(std::move(file));
+    co_return;
+  }
+  co_await s.compact(*this, std::move(file), std::move(inputs), State::SnapshotEnd::EXACT);
+}
+
+kj::Promise<void> Uploader::State::compact(
+    Uploader& uploader, FileKey file, std::vector<File> inputs, SnapshotEnd mode) {
+  checkWrite();
+  KJ_REQUIRE(!compacting, "compaction already running");
+  compacting = true;
+  KJ_DEFER(compacting = false);
+  Staged output;
+  if (file.file.kind == File::SNAPSHOT) {
+    KJ_REQUIRE(inputs.empty(), "snapshot does not take log inputs");
+    snapshot(file.file, output, mode);
+  } else {
+    KJ_REQUIRE(file.file.start - 1 <= plan.through, "merge would leave a gap");
+    co_await merge(file.file, inputs, output);
+  }
+  co_await ensureTailHints(file.file.end);
+  auto size = co_await publish(file, output);
+  if (deleted) co_return;
+  checkLease();
+  auto selected = coverage();
+  remember(file, size);
+  if (file.file.kind == File::SNAPSHOT) {
+    for (unsigned attempt = 0;; ++attempt) {
+      auto carry = selected;
+      carry.snapshot = ListedFile{file.file};
+      State::Directory listed;
+      std::string token;
+      do {
+        auto page = co_await store.list(db, token);
+        if (deleted) co_return;
+        for (const auto& item : page.objects) index(listed, item);
+        co_await uploader.prune(std::move(page.objects), carry);
+        requireStorage(page.nextToken.empty() || page.nextToken != token, "listing did not advance");
+        token = std::move(page.nextToken);
+      } while (!token.empty());
+      // A concurrent upload may have landed behind the listing cursor.
+      // Discard the scan (not these local publications) on a first gap.
+      listed.insert(files.begin(), files.end());
+      if (select(listed)) {
+        files = std::move(listed);
+        openingSweep = false;
+        break;
+      }
+      requireStorage(attempt == 0, "gap after fresh upload listing");
+    }
+  } else {
+    auto carry = std::move(selected);
+    carry.merged = listed(file.file);
+    // Retention controls bucket deletion only. A retained small log can tie
+    // its merge on term and end, but must never trigger that same merge again.
+    std::vector<Entry> metadata;
+    for (const auto& old : inputs) {
+      if (old.kind != File::SMALL_LOG || old.start < file.file.start) continue;
+      // merge() already verified the upper bound and term for every input.
+      auto node = files.extract(fileName(old));
+      metadata.push_back(node.empty() ? Entry{} : node.mapped());
+      source.evictLog({db, old});
+    }
+    KJ_REQUIRE(select(files), "removed an uncovered log");
+    std::vector<ListedObject> page;
+    auto it = metadata.begin();
+    for (const auto& old : inputs) {
+      if (old.kind != File::SMALL_LOG || old.start < file.file.start) continue;
+      page.push_back({key(FileKey{db, old}), it->modified, {}, it->size, it->date});
+      ++it;
+      if (page.size() == 1000) {
+        co_await uploader.prune(std::move(page), carry);
+        page.clear();
+      }
+    }
+    if (!page.empty()) co_await uploader.prune(std::move(page), carry);
+  }
+}
+
+kj::Promise<void> Uploader::tick(uint64_t databaseBytes, uint64_t committed, uint64_t written) {
+  auto& s = *state;
+  auto st = s.measure(databaseBytes, committed, written);
+  if (nextUpload(s.policy, st) == UploadAction::SMALL_LOG) {
+    if (s.uploading) co_return;
+    FileKey key{s.db, {File::SMALL_LOG, s.plan.through + 1, committed, s.term}};
+    co_await upload(std::move(key), {});
+    st = s.measure(databaseBytes, committed, written);
+  }
+  if (s.openingSweep && !s.compacting && !s.deleted && nextUpload(s.policy, st) != UploadAction::SNAPSHOT) {
+    co_await s.sweepOpening(*this);
+    st = s.measure(databaseBytes, committed, written);
+  }
+  if (s.deleted) co_return;
+  auto action = nextUpload(s.policy, st);
+  if (action == UploadAction::SNAPSHOT) {
+    FileKey target{s.db, {File::SNAPSHOT, 1, std::max(committed, s.plan.through), s.term}};
+    co_await s.compact(*this, std::move(target), {}, State::SnapshotEnd::AT_LEAST);
+  } else if (action == UploadAction::MERGE) {
+    auto inputs = s.plan.logs;
+    // Ordinary merges compact the small suffix. Recombine level 1 only
+    // when it accumulates, or when finishing an idle database.
+    if ((st.dirty || st.idleMs < s.policy.idleMs) && st.smallCount &&
+        (st.mergedCount < 2 || (st.mergedCount < s.policy.mergeCount && st.mergedBytes < s.policy.mergeBytes))) {
+      auto firstSmall = std::find_if(inputs.begin(), inputs.end(),
+          [](const File& file) { return file.kind == File::SMALL_LOG; });
+      inputs.erase(inputs.begin(), firstSmall);
+    }
+    FileKey target{s.db, {File::MERGED_LOG, inputs.front().start, inputs.back().end, s.term}};
+    co_await upload(std::move(target), std::move(inputs));
+  }
+}
+
+}  // namespace coworkerd::data
