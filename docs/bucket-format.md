@@ -140,18 +140,21 @@ manifest revision:
    that long ago is left alone and another one is created. Repeat preparation if half that age elapses before
    the first create request. A new namespace id belongs to one proposed revision. Read the base before
    registering it and allocate a new id if a different base requires a new introduction.
-2. Commit: create revision "last plus one" only if absent. If another writer was first, read again, compute
-   again, try again. The create of the next revision is the commit: a change takes effect as a whole or not at
-   all. Every computed revision carries its writer's value of section 7.1 and a value drawn at random for that
-   computation (128 bits), so no two computations produce equal bytes: a writer whose create was not answered
-   reads the revision back and knows its own, and repeats a create only with the same bytes. After its create
-   took effect, the writer lists the names after its own revision, to the end of the listing or until it has
-   seen a second name. After this listing the writer checks for the tenant's permanent deleted mark, including
-   on recovery of a lost reply. If present, the request fails and the writer publishes nothing further for this
-   change. With the mark absent and at most one name there, the change is confirmed. With two or more,
-   the writer cannot tell a late create below the kept revisions from a change that is already history.
-   It skips step 3 and reports a conflict. The caller reads again. The writer leaves its revision in place.
-   No reader takes it as current (section 5). The next pruning removes it.
+2. Commit: create revision "last plus one" only if absent. The create of the next revision commits the
+   entire change. Each computation carries the writer's value of section 7.1 and a fresh random 128-bit
+   value so the writer can recognise its own bytes. If the reply is lost, the writer reads the revision
+   back. Absence leaves the attempt unresolved. A retry of that create uses the same bytes.
+
+   After a successful create or a read-back that finds the revision, even with different bytes, the writer
+   checks its position before computing anything again. It lists names strictly after the attempted revision
+   to the end or until it sees a second name. It then checks for the tenant's permanent deleted mark.
+   If present, the request fails and the writer publishes nothing further for this change.
+
+   With two or more successors, the original revision may already have been pruned and its number reused.
+   The writer reports the outcome as uncertain, leaves the revision in place and neither recomputes the
+   change nor proceeds to step 3. With at most one successor, a successful create or matching bytes confirm
+   the change. Only in that retained range do different bytes prove another writer won. On a proven conflict
+   the writer reads the latest revision and computes again.
 3. After: look again for every object and registration that the revision the change was computed from does not
    refer to. An object that is missing is uploaded again. Require a matching live registration for each new
    namespace. On a missing, mismatched or marked registration, remove only that mapping in a further revision
@@ -169,7 +172,7 @@ What an interrupted change leaves behind, and who deals with it:
 | The revision committed, no change-list entry | Nodes do not know yet | The caller's retry; the nodes' periodic recheck |
 | A late create below the kept revisions | A revision no reader takes | The next pruning |
 | The revision committed, a new registration missing, mismatched or marked | An unusable namespace | Step 3 removes the entry. The next sweep reports any remaining reference |
-| The revision committed, the writer found two or more names after it | A change that took effect without its claims, `current` and change-list entry, answered as a conflict | The caller reads again and finds it; the tenant's next write; the nodes' periodic recheck |
+| The writer found two or more names after the attempted revision | Uncertain outcome, possibly a committed change without claims, `current` or a change-list entry | The caller checks the current state. The tenant's next write and the nodes' periodic recheck repair omissions |
 
 Several control planes that change one tenant meet in one place only: that tenant's next revision. Changes of
 different tenants meet only on a hostname's next claim (section 6.2). Each control plane writes its own
