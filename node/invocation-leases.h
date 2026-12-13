@@ -115,8 +115,11 @@ public:
     lease->second.budgetHeld = true;
   }
 
-  // Returns whether this completion removed an expired lease. A live caller
-  // watch is detached when its native event releases the budget.
+  // Returns whether this completion removed an expired lease. A Worker
+  // proxying a 101 can finish before its forwarding loop registers the socket.
+  // The token and the upgrade decision arrive on independent channels.
+  // A queued child arriving in between still spends the live parent's
+  // remaining budget, just as it would immediately before the return.
   bool releaseBudget(const std::string& id, InvocationLeaseGeneration generation, double now) {
     auto lease = current(id, generation);
     if (lease == leases.end() || !lease->second.budgetHeld) return false;
@@ -124,9 +127,21 @@ public:
     state.budgetHeld = false;
     const bool expired = !state.live(now);
     if (state.held || (!state.requestLease && !expired)) return false;
+    if (state.webSocketUpgrade && !state.socketDraining && !expired) return false;
     if (state.socketDraining) state.requestLease->close();
     leases.erase(lease);
     return expired;
+  }
+
+  // A decline or an abandoned preparation ends the wait for a 101. If
+  // waitUntil still owns the budget, its return does the normal HTTP cleanup.
+  void cancelUpgrade(const std::string& id, InvocationLeaseGeneration generation) {
+    auto lease = current(id, generation);
+    if (lease == leases.end()) return;
+    auto& state = lease->second;
+    if (!state.webSocketUpgrade || state.held || state.socketDraining) return;
+    state.webSocketUpgrade = false;
+    if (state.requestLease && !state.budgetHeld) leases.erase(lease);
   }
 
   void holdSocket(const std::string& id, InvocationLeaseGeneration generation, double deadline,
