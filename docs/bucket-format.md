@@ -380,6 +380,20 @@ times, so offering it later changes no object.
 - Reserved for later features, both must-understand: a namespace's registration naming another bucket for its
   data, and a jurisdiction.
 
+Both objects are JSON. The marker and every feature use the same format number.
+
+| Object | Field | Value |
+| --- | --- | --- |
+| Both | `format` | The bucket format number as an unsigned decimal integer |
+| `cluster/bucket` | `clusterId` | 16 random bytes written as 32 lowercase hexadecimal digits |
+| `cluster/features/<feature>` | `name` | The feature name from the key, in the form of section 4 |
+| `cluster/features/<feature>` | `kind` | `may-ignore` or `must-understand` |
+
+Install readers first. After registration, a writer can count from the time it first confirmed that exact
+registration in this bucket, using its monotonic clock. Without that evidence it waits. The first new field
+must wait until strictly more than one check round has elapsed. A required feature rules out rolling back to
+a reader that lacks it. Readers keep reading earlier files (durable-data-format.md, section 9.4).
+
 ## 12. What nodes write about themselves
 
 Heartbeats, drain and restart marks, suspicion records, status summaries, alarm locators and usage are written
