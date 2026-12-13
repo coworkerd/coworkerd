@@ -231,6 +231,7 @@ kj::Promise<Changes> follow(ChangeStore& store, Cursor cursor, uint32_t limit,
         result.through.erase(writer);
       }
     }
+    result.observedHeads = fresh.heads;
     window = std::move(fresh);
   }
 
@@ -310,7 +311,7 @@ kj::Promise<void> ChangeReader::load(std::string tenantId, Stage stage) {
   if (load.done) load.done->fulfill();
 }
 
-kj::Promise<void> ChangeReader::apply(const Changes& part) {
+kj::Promise<void> ChangeReader::apply(Changes part) {
   std::vector<kj::Promise<void>> waits;
   for (auto& [id, load] : loading) {
     bool affected = part.recheckLoaded;
@@ -330,7 +331,7 @@ kj::Promise<void> ChangeReader::apply(const Changes& part) {
       waits.push_back(kj::mv(pair.promise));
     }
   }
-  if (part.recheckLoaded || !part.entries.empty()) co_await refresh(part);
+  if (part.recheckLoaded || !part.entries.empty()) co_await refresh(std::move(part));
   for (auto& wait : waits) co_await wait;
 }
 
@@ -344,6 +345,7 @@ void includeEntries(Changes& result, const Changes& part) {
 std::optional<Changes> ChangeReader::pending() const {
   if (outstanding.empty() && !recheckPending) return std::nullopt;
   Changes result{{}, {}, recheckPending};
+  if (recheckHasDiscovery) result.observedHeads = known.heads;
   for (auto& [writer, part] : outstanding) {
     result.through.insert(part.through.begin(), part.through.end());
     includeEntries(result, part);
@@ -377,12 +379,12 @@ kj::Promise<void> ChangeReader::poll(uint32_t maxEntries, bool discover, bool re
     part.recheckLoaded = true;
     if (auto it = batch.through.find(writer); it != batch.through.end())
       part.through[writer] = it->second;
-    else part.through.clear();  // retire only after a successful recheck
     ready.erase(writer);
   }
   bool idle = ready.empty();
   bool full = batch.recheckLoaded || recheck || (idle && recheckPending);
   recheckPending |= full;
+  if (recheckPending && batch.observedHeads) recheckHasDiscovery = true;
   if (idle || recheck) {
     for (auto& [writer, part] : outstanding) {
       if (!part.recheckLoaded) ready.insert(writer);
@@ -395,7 +397,9 @@ kj::Promise<void> ChangeReader::poll(uint32_t maxEntries, bool discover, bool re
   for (auto& writer : ready) {
     auto& part = outstanding.at(writer);
     try {
-      co_await apply(part);
+      auto delivery = part;
+      if (!recheckPending) delivery.observedHeads = batch.observedHeads;
+      co_await apply(std::move(delivery));
       cursor[writer] = part.through.at(writer);
       outstanding.erase(writer);
     } catch (...) {
@@ -407,16 +411,22 @@ kj::Promise<void> ChangeReader::poll(uint32_t maxEntries, bool discover, bool re
     // failed recheck keeps those boundaries, without rolling back healthy
     // writers or blocking their next independent batch.
     Changes recovery{cursor, {}, true};
+    // A timer alone knows nothing about writer membership. If a failed
+    // recheck had a listing, a retry uses the latest complete one. In
+    // particular a reappearing writer keeps its old position, never its
+    // newly observed (and possibly unread) head.
+    if (recheckHasDiscovery) recovery.observedHeads = known.heads;
     for (auto& [writer, part] : outstanding) {
       if (!part.recheckLoaded) continue;
-      if (part.through.empty()) recovery.through.erase(writer);
-      else recovery.through[writer] = part.through.at(writer);
+      if (recovery.observedHeads && !recovery.observedHeads->contains(writer))
+        recovery.through.erase(writer);
+      else if (!part.through.empty()) recovery.through[writer] = part.through.at(writer);
       includeEntries(recovery, part);
     }
     co_await apply(recovery);
     cursor = std::move(recovery.through);
     std::erase_if(outstanding, [](auto& item) { return item.second.recheckLoaded; });
-    recheckPending = false;
+    recheckPending = recheckHasDiscovery = false;
   }
   if (failure) std::rethrow_exception(failure);
 }

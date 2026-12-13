@@ -122,6 +122,9 @@ kj::Promise<Changes> advance(ChangeStore&, Cursor, uint32_t maxEntries);
 // deletions and both kinds of hostname result, reloads only resident or
 // loading tenants and rejects on incomplete application. No request lists
 // writers. The caller chooses the discovery and full recheck ticks.
+// When a recheck is due, only that refresh carries the writer set.
+// A failed recheck keeps its discovery until a newer complete walk.
+// Never retire writers from through or an absent observedHeads.
 class ChangeReader {
 public:
   using Refresh = std::function<kj::Promise<void>(Changes)>;
@@ -154,9 +157,9 @@ private:
   ChangeStore& store;
   Cursor cursor;
   Refresh refresh;
-  kj::Promise<void> apply(const Changes&);
+  kj::Promise<void> apply(Changes);
   std::map<std::string, Changes> outstanding;
-  bool recheckPending = false;
+  bool recheckPending = false, recheckHasDiscovery = false;
   std::map<std::string, Loading> loading;
   ChangeWindow known;
   std::string lastWriter;

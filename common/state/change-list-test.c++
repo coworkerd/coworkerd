@@ -380,6 +380,7 @@ void deferred(kj::WaitScope& wait) {
   bucket.put({a, 1}, edit(1));
   bucket.put({b, 5}, edit(5));
   auto partial = advance(store, {}, 1).wait(wait);
+  check(partial.observedHeads == Cursor{{a, 1}, {b, 5}}, "advance omitted deferred writer from listing");
   check(partial.through == Cursor{{a, 1}} && partial.entryKeys == std::vector{ChangeKey{a, 1}},
       "deferred offset exposed as progress");
   reader.poll(1, true, false).wait(wait);
@@ -471,6 +472,63 @@ void failedRecheck(kj::WaitScope& wait) {
       "failed recovery was not retried");
 }
 
+void membership(kj::WaitScope& wait) {
+  Bucket bucket;
+  PagedChangeStore store(bucket, 1);
+  const std::string c(16, 'c'), d(16, 'd');
+  bucket.put({a, 1}, edit(1, "left"));
+  bucket.put({b, 1}, edit(1));
+  std::vector<Changes> calls;
+  ChangeReader reader(store, {{b, 1}}, [&](Changes change) -> kj::Promise<void> {
+    calls.push_back(change);
+    KJ_REQUIRE(!change.through.contains(a), "left unavailable");
+    co_return;
+  });
+  rejects([&] { reader.poll(1, true, false).wait(wait); }, "failed first entry confirmed");
+  check(calls.size() == 1 && calls[0].observedHeads == Cursor{{a, 1}, {b, 1}},
+      "ordinary discovery lost membership");
+  bucket.objects.erase(key(ChangeKey{b, 1}));
+  bucket.put({b, 4}, edit(4));
+  bucket.put({c, 1}, edit(1, "right"));
+  bucket.put({d, 1}, edit(1, "deferred"));
+  reader.poll(1, true, false).wait(wait);
+  check(calls.size() == 3 && !calls[1].observedHeads && calls[2].recheckLoaded &&
+      calls[2].observedHeads == Cursor{{a, 1}, {b, 4}, {c, 1}, {d, 1}} &&
+      calls[2].through == Cursor{{b, 4}, {c, 1}}, "writer set confused with progress");
+  check(reader.applied() == calls[2].through && reader.pending()->through == Cursor{{a, 1}},
+      "failed or deferred writer credited at recovery");
+}
+
+void rediscovery(kj::WaitScope& wait) {
+  Bucket bucket;
+  PagedChangeStore store(bucket, 1);
+  auto absent = advance(store, {{a, 1}}, 1).wait(wait);
+  check(absent.observedHeads && absent.observedHeads->empty() && absent.recheckLoaded,
+      "empty discovery did not authorize retirement");
+  std::vector<Changes> calls;
+  ChangeReader reader(store, {{a, 1}}, [&](Changes batch) -> kj::Promise<void> {
+    calls.push_back(batch);
+    KJ_REQUIRE(calls.size() > 2, "recheck unavailable");
+    co_return;
+  });
+  rejects([&] { reader.poll(1, true, false).wait(wait); }, "failed retirement confirmed");
+  rejects([&] { reader.poll(1, false, false).wait(wait); }, "failed retry confirmed");
+  for (auto& call : calls) {
+    check(call.recheckLoaded && call.observedHeads == Cursor{} && call.through.empty(),
+        "retry lost the complete empty discovery");
+  }
+  check(reader.applied() == Cursor{{a, 1}}, "retired before successful recheck");
+  bucket.put({a, 2}, edit(2));
+  reader.poll(1, true, false).wait(wait);
+  check(calls.back().observedHeads == Cursor{{a, 2}} && calls.back().through == Cursor{{a, 1}} &&
+      reader.applied() == Cursor{{a, 1}}, "stale retirement or unread head after rediscovery");
+  reader.poll(1, false, false).wait(wait);
+  check(calls.back().entryKeys == std::vector{ChangeKey{a, 2}} && !calls.back().observedHeads,
+      "reappearing writer skipped its next entry");
+  reader.poll(1, false, true).wait(wait);
+  check(calls.back().recheckLoaded && !calls.back().observedHeads, "timer invented a discovery");
+}
+
 void recover(kj::WaitScope& wait) {
   Bucket bucket;
   PagedChangeStore store(bucket, 1);
@@ -537,6 +595,8 @@ int main() {
     recover(wait);
     independent(wait);
     failedRecheck(wait);
+    membership(wait);
+    rediscovery(wait);
     stale(wait);
     deferred(wait);
     claimDuringLoad(wait);
