@@ -1,0 +1,29 @@
+#pragma once
+
+#include "lazy-open.h"
+#include "owner-log.h"
+
+#include <stdexcept>
+
+namespace coworkerd::data {
+
+// O8 has verified the history and the corresponding SQLite image. Preserve
+// its position when handing the image to O5, including after a truncation.
+// Use the configured SQLite page size for a database with no files yet.
+inline RecoveredDatabase recoverPosition(const LocalPosition& position, uint32_t pageSize,
+    uint32_t pageCount, const ltx::Checksums& sums) {
+  if (position.through == 0) {
+    if (pageCount != 0 || position.checksum != 0) {
+      throw std::invalid_argument("inconsistent position before the first commit");
+    }
+    return {0, 0, pageSize, 0};
+  }
+  // The first LTX file starts with pre-checksum zero. An empty image
+  // reached by a commit has the checksum of the empty page set instead.
+  if (pageCount == 0 && position.checksum != sums.databaseChecksum(pageSize, {})) {
+    throw std::invalid_argument("invalid checksum for a cleared database");
+  }
+  return {position.through, position.checksum, pageSize, pageCount};
+}
+
+}  // namespace coworkerd::data
