@@ -148,7 +148,8 @@ private:
 class PartnerLog {
 public:
   // Split small logs only at commit boundaries, applying singleRequestBytes
-  // to the complete LTX output. Both partners and owners use the same codec.
+  // to the complete LTX output. The caller supplies the store's configured
+  // single-request limit (default 68 MiB, §12). Both sides use the same codec.
   PartnerLog(std::string nodeId, PartnerIO&, uint64_t uploadIntervalMs, uint64_t singleRequestBytes,
       const ltx::Codec&, PartnerLimits = {});
   ~PartnerLog();
@@ -181,7 +182,8 @@ public:
   kj::Promise<void> tick(uint64_t nowMs);
   // Stop admission, account for in-flight appends, persist the fence and
   // verify every held range was uploaded before answering any page.
-  // Failure does not complete the term. A successor request alone is no
+  // Before the fence is durable a crash may forget this request. A lost
+  // answer never reopens a durable fence. A successor request alone is no
   // evidence of OPEN. Support restart and a new successor.
   kj::Promise<PartnerPage> finish(Shard, Term previous, Term successor, std::string cursor, uint32_t limit);
   // Permanent departure only. Immediately stop admitting all appends,

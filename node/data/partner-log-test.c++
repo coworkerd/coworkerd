@@ -594,6 +594,31 @@ void restartDuringDeparture(kj::WaitScope& wait) {
   KJ_REQUIRE(io.bucket.size() == 1 && io.bucket.front().first.file.end == 1);
 }
 
+void restartAroundFence(kj::WaitScope& wait) {
+  for (bool durable : {false, true}) {
+    Fake io;
+    {
+      PartnerLog log("peer", io, 30000, io.limit, io);
+      confirmed(Record{1}.send(log).wait(wait), 1);
+      io.fence.hold = !durable;
+      io.create.hold = true;
+      auto answer = log.finish(shard, old, successor, {}, 1);
+      refused(Record{2}.send(log).wait(wait), PartnerReply::TERM_OVER);
+      KJ_REQUIRE(!answer.poll(wait) && io.fenced(shard, old) == durable);
+    }
+    io.fence.release();
+    io.create.release();
+    PartnerLog recovered("peer", io, 30000, io.limit, io);
+    auto second = Record{2}.send(recovered).wait(wait);
+    if (durable) refused(second, PartnerReply::TERM_OVER);
+    else confirmed(second, 2);
+    auto page = recovered.finish(shard, old, successor, {}, 1).wait(wait);
+    KJ_REQUIRE(page.databases == std::vector<Database>{db});
+    KJ_REQUIRE(io.fenced(shard, old) && io.bucket.size() == 1 && io.durable.empty());
+    KJ_REQUIRE(io.bucket.front().first.file.end == (durable ? 1u : 2u));
+  }
+}
+
 void uncertainFlush(kj::WaitScope& wait) {
   for (bool depart : {false, true}) {
     Fake io;
@@ -1462,7 +1487,9 @@ void recordLimits(kj::WaitScope& wait) {
   // A high word must not alias the low 32 bits. Pick a multiple of
   // the frame stride so the declared total is otherwise well formed.
   uint64_t high = uint64_t(24 + pageSize) << 32;
+  first.sending.reset();
   refused(first.send(log, 0, 0, 20, high + first.frames.size()).wait(wait), PartnerReply::INVALID);
+  first.sending.reset();
   refused(first.send(log, 0, 0, 20, first.frames.size(), high).wait(wait), PartnerReply::INVALID);
   KJ_REQUIRE(io.appends == 0);
   confirmed(first.send(log).wait(wait), 1);
@@ -1801,6 +1828,7 @@ int main() {
   permanentDeparture(wait);
   departureFailures(wait);
   restartDuringDeparture(wait);
+  restartAroundFence(wait);
   uncertainFlush(wait);
   reclaimAfterCrash(wait);
   brokenStreamOnFirstPage(wait);
