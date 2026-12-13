@@ -159,6 +159,10 @@ void sidecars() {
   refuses(Error::PAGE, [&] { buildSidecar(512, 1, supply({{1, "short"}})); });
 
   // The large log changes just the two neighbours of the lock page.
+  // With the same zero image the page CRC is affine in the page number.
+  // There are an odd number of non-lock pages and (1 xor ... xor 16384)
+  // xor 16386 == 2, so one page also checks the full Go pre-checksum.
+  check(boundary.header.preChecksum == pageChecksum(2, std::string(65536, 0)));
   uint64_t post = boundary.header.preChecksum;
   std::string zero(65536, 0);
   for (const auto& [n, bytes] : boundary.pages) {
@@ -195,7 +199,7 @@ void chains(const fs::path& samples) {
 // Recompute the file CRC after changing only a reference post-checksum,
 // so the reader must distinguish a sound file from a wrong database.
 void reseal(std::string& file, const Images& images) {
-  auto metaSize = file.size();
+  auto fileSize = file.size();
   size_t offset = 100;
   std::string logical = file.substr(4, offset - 4);
   for (const auto& [n, bytes] : images) {
@@ -205,9 +209,9 @@ void reseal(std::string& file, const Images& images) {
     for (unsigned char b : file.substr(offset + 6, 4)) length = (length << 8) | b;
     offset += 10 + length;
   }
-  logical += file.substr(offset, metaSize - offset - 8);
+  logical += file.substr(offset, fileSize - offset - 8);
   auto crc = pageChecksum(0x4c545831, logical);  // big-endian "LTX1" + remaining logical bytes
-  for (size_t i = 0; i < 8; ++i) file[metaSize - 1 - i] = static_cast<char>(crc >> (8 * i));
+  for (size_t i = 0; i < 8; ++i) file[fileSize - 1 - i] = static_cast<char>(crc >> (8 * i));
 }
 
 void corruptions(const fs::path& samples) {
@@ -236,6 +240,22 @@ void corruptions(const fs::path& samples) {
   refuses(Error::FILE_CHECKSUM, [&] { decode(file + "extra"); });
 
   auto bad = file;
+  bad[10] = 4;  // valid page size, but the block only decodes to 512 bytes
+  refuses(Error::PAGE, [&] { decode(bad); });
+  bad = file;
+  bad[103] = 0;  // page zero with nonzero flags cannot end the page stream
+  refuses(Error::PAGE, [&] { decode(bad); });
+  bad = file;
+  bad[106] = 1;
+  refuses(Error::PAGE, [&] {
+    // The declared block is larger than the maximum encoding of one page.
+    // The source must never be asked to fetch its payload.
+    read(UINT64_MAX, [&](uint64_t at, uint64_t) {
+      check(at == 0);
+      return bad.substr(0, 110);
+    }, discard);
+  });
+  bad = file;
   bad[7] = 2;
   refuses(Error::MISSING_CHECKSUM, [&] { decode(bad); });
   bad = file;
@@ -353,6 +373,24 @@ void streaming() {
     if (n == 1) check(consumed < file.size());
   });
   check(count == 4 && result.header.timestampMs == -123 && result.header.last == UINT64_MAX);
+
+  // Make the index alone larger than a range. Only one input page is live.
+  h = {3, 0, 512, 14000, 2, 2, FLAG, 0};
+  page.assign(512, 'a');
+  post = FLAG;
+  for (uint32_t n = 1; n <= h.pageCount; ++n) post = replacePage(post, 0, pageChecksum(n, page));
+  h.preChecksum = post;
+  file.clear();
+  write(h, post, [&](const Page& send) {
+    for (uint32_t n = 1; n <= h.pageCount; ++n) send(n, page);
+  }, [&](auto part) {
+    check(part.size() <= 65536);
+    file += part;
+  });
+  auto large = read(file.size(), [&](auto at, auto length) { return file.substr(at, length); }, discard);
+  check(large.index.size() == h.pageCount);
+  auto last = large.index.back();
+  check(file.size() - last.offset - last.length - 6 - 24 > 65536);
 }
 
 }  // namespace
