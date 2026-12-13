@@ -234,16 +234,21 @@ PartnerChange partnerChange(const TermRecord& term, std::span<const Member> memb
   Ids current(term.partners.begin(), term.partners.end());
   size_t unavailable = 0;
   size_t expired = 0;
+  bool announced = false;
   for (auto& id : current) {
     auto link = std::ranges::find(links, id, &Connection::nodeId);
     bool dropped = !present(members, id);
     if (!dropped && (link == links.end() || up(*link))) continue;
     ++unavailable;
-    if ((link != links.end() && link->announcedStop) || (writesPending && (dropped || link->unchangedMs > lossMs))) ++expired;
+    if (link != links.end() && link->announcedStop) announced = true;
+    if (dropped || link->unchangedMs > lossMs) ++expired;
   }
-  // A short interruption cannot tip an otherwise sufficient set over
-  // the threshold. A planned stop can do so even on an idle shard.
-  if (current.size() - expired < term.confirmations) return PartnerChange::REPLACE;
+  // A planned stop that breaks quorum takes effect even on an idle
+  // shard. An unannounced interruption must outlast the loss interval.
+  if (current.size() - unavailable < term.confirmations &&
+      (announced || (writesPending && current.size() - expired < term.confirmations))) {
+    return PartnerChange::REPLACE;
+  }
   if (unavailable || members.empty()) return PartnerChange::KEEP;
 
   // A previously excluded, higher-ranked partner can displace a spare.
@@ -341,9 +346,7 @@ kj::Promise<void> recover(TermStore& store, TermPartners& partners, const TermRe
 // A wait may have spanned namespace deletion or another takeover. Do not
 // publish stale waiting status or return authority for a replaced term.
 kj::Promise<Takeover> finishClaim(TermStore& store, const TermRecord& next, Takeover result) {
-  if (!(co_await store.active(next.shard))) {
-    result.status = Takeover::NAMESPACE_GONE;
-  } else if (result.received < result.required) {
+  if (result.received < result.required) {
     result.status = Takeover::WAITING;
   } else {
     auto winner = co_await store.createStart(next.shard, next.number, Start::OPEN);
@@ -386,6 +389,11 @@ kj::Promise<Takeover> takeOver(TermStore& store, TermPartners& partners, TermRec
   }
   if (auto old = co_await lastOpened(store, next)) {
     co_await recover(store, partners, next, *old, std::move(markDue), uploadedSoleTerm, result);
+  }
+  if (next.previousTerm && !(co_await store.active(next.shard))) {
+    result.status = Takeover::NAMESPACE_GONE;
+    result.waitingFor.clear();
+    co_return result;
   }
   co_return co_await finishClaim(store, next, std::move(result));
 }
