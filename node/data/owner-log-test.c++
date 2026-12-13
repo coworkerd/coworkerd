@@ -252,7 +252,8 @@ void framesAndRecovery(kj::WaitScope& wait) {
   auto a = append(log, overwrite);
   auto b = append(log, transaction({{2, 'Q'}, {1, 'w'}}, 1, 456));
   auto c = append(log, transaction({{3, 'c'}, {2, 'V'}}, 3, 789));
-  KJ_REQUIRE(disk.local.size() == 3 && disk.reads.empty());
+  KJ_REQUIRE(disk.local.size() == 3 && disk.reads == std::vector<uint32_t>({1, 2, 3}));
+  KJ_REQUIRE(disk.readAt == std::vector<uint64_t>({42, 42, 42}));
   KJ_REQUIRE(same(disk.local[0], {facet, 7, first, 43, checksum("abc"), checksum("ayz"), overwrite}));
   KJ_REQUIRE(disk.local[1].number == 44 && disk.local[1].payload.unixMs == 456);
   KJ_REQUIRE(disk.local[1].preChecksum == checksum("ayz") && disk.local[1].postChecksum == checksum("w"));
@@ -413,6 +414,17 @@ void recoverAndValidate(kj::WaitScope& wait) {
     disk.land(0, wait);
     KJ_REQUIRE(a.wait(wait) == yes);
   }
+
+  // XOR cannot distinguish a permutation of cached page checksums.
+  Disk swapped;
+  swapped.recovered = "ab";
+  auto cache = sidecar("ab");
+  std::swap(cache.checksums[0], cache.checksums[1]);
+  OwnerLog verified(root, record(1), r, std::move(cache), limits, swapped, sums, *swapped.budget);
+  auto reply = append(verified, transaction({{1, 'z'}}, 2));
+  KJ_REQUIRE(swapped.local[0].postChecksum == checksum("zb"));
+  swapped.land(0, wait);
+  KJ_REQUIRE(reply.wait(wait) == yes);
 
   Disk wrong;
   wrong.recovered = "ac";

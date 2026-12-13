@@ -93,11 +93,10 @@ ltx::Sidecar recover(RecoveredDatabase db, ltx::Sidecar cache, OwnerIO& io, cons
   }
   if (db.through == 0) throw std::invalid_argument("non-empty database without a commit");
 
-  auto valid = [&]() {
-    return sums.databaseChecksum(db.pageSize, cache.checksums) == db.checksum;
-  };
-  if (cache.pageSize == db.pageSize && cache.checksums.size() == db.pageCount && valid()) return cache;
-
+  // The aggregate is an XOR. Swapping two cached entries preserves it
+  // but corrupts a subsequent overwrite. The sidecar has no authenticated
+  // binding to the recovered position, so establish each slot once from
+  // the verified preimage, then update only touched slots on each append.
   cache.pageSize = db.pageSize;
   cache.checksums.assign(db.pageCount, 0);
   for (size_t i = 0; i < db.pageCount; ++i) {
@@ -106,7 +105,9 @@ ltx::Sidecar recover(RecoveredDatabase db, ltx::Sidecar cache, OwnerIO& io, cons
     if (page.size() != db.pageSize) throw std::runtime_error("missing recovered database page");
     cache.checksums[i] = sums.pageChecksum(i + 1, page);
   }
-  if (!valid()) throw std::runtime_error("wrong recovered database checksum");
+  if (sums.databaseChecksum(db.pageSize, cache.checksums) != db.checksum) {
+    throw std::runtime_error("wrong recovered database checksum");
+  }
   return cache;
 }
 
