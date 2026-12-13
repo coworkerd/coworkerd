@@ -293,7 +293,7 @@ kj::Promise<Error> registerFeature(MarkerStore& store, Feature feature, std::vec
 
 kj::Promise<Error> checkFeatureWrite(MarkerStore& store, Bucket expected, MemberFeatures local,
     Access destination, Feature field, std::optional<FeatureObservation> evidence, uint64_t roundMs,
-    std::function<uint64_t()> monotonicMs) {
+    FeatureClock monotonicMs) {
   if (destination == Access::READ) co_return BucketError::FEATURE_NOT_READY;
   if (auto error = checkFeatures(destination, {&field, 1}, local)) co_return error;
   Lookup lookup{field.name};
@@ -301,10 +301,10 @@ kj::Promise<Error> checkFeatureWrite(MarkerStore& store, Bucket expected, Member
     co_return error;
   }
   if (!evidence || evidence->bucket != expected || evidence->feature != field ||
-      lookup.found != field || !monotonicMs) {
+      lookup.found != field || !monotonicMs || !*monotonicMs || evidence->clock != monotonicMs) {
     co_return BucketError::FEATURE_NOT_READY;
   }
-  auto now = monotonicMs();
+  auto now = (*monotonicMs)();
   if (now < evidence->observedMs || now - evidence->observedMs <= roundMs) {
     co_return BucketError::FEATURE_NOT_READY;
   }

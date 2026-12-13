@@ -99,12 +99,25 @@ struct Store final: MarkerStore {
   bool reject = false, failOld = false, failPin = false, deferRegistration = false;
   std::vector<MemberFeatures> members = ready;
   std::optional<Feature> pending;
+  bool complete = true, isolated = true, deferSetup = false;
+  std::vector<Bucket> outstanding;
   size_t pageSize = 1, pages = 0;
   int creates = 0, dispatches = 0, registrations = 0, saves = 0, reads = 0, listings = 0;
   std::function<void()> afterCreate, duringListing, beforeDispatch;
   std::function<kj::Promise<void>()> holdCreate;
 
+  bool admitUnrelated() {
+    if (!outstanding.empty()) return false;
+    isolated = false;
+    unrelated = true;
+    return true;
+  }
+  void settleSetup() {
+    if (!marker) marker = outstanding.back();
+    outstanding.pop_back();
+  }
   kj::Promise<bool> clusterEmpty() override {
+    KJ_REQUIRE(isolated, "no setup exclusion");
     return !marker && registry.empty() && old.empty() && !unrelated;
   }
   kj::Promise<bool> createOnce(Bucket value) override {
@@ -113,6 +126,10 @@ struct Store final: MarkerStore {
     // Model a dedicated bucket. The last prefix check and dispatch are
     // inside the exclusion of non-setup writers, including legacy writers.
     if (!(co_await clusterEmpty())) co_return false;
+    if (deferSetup) {
+      outstanding.push_back(value);
+      co_await kj::Promise<void>(kj::NEVER_DONE);
+    }
     bool won = !dropRequest && !reject;
     if (won) marker = value;
     if (afterCreate) afterCreate();
@@ -161,7 +178,7 @@ struct Store final: MarkerStore {
     ++dispatches;
     if (beforeDispatch) beforeDispatch();
     if (marker != expected) co_return BucketError::CHANGED;
-    if (members != snapshot || pending) co_return BucketError::MEMBER_NOT_READY;
+    if (!complete || !isolated || members != snapshot || pending) co_return BucketError::MEMBER_NOT_READY;
     auto it = std::ranges::find(registry, feature.name, &Feature::name);
     if (it != registry.end()) {
       if (*it != feature) co_return BucketError::CHANGED;
@@ -239,6 +256,25 @@ void setup(kj::WaitScope& wait) {
   check(slow.wait(wait) == BucketError::NONEMPTY && pending.marker == b, "late setup overwrote winner");
 }
 
+void cancelledSetup(kj::WaitScope& wait) {
+  Store s;
+  s.isolated = false;
+  fails([&] { initialize(s, a).wait(wait); }, "setup attempted without isolation");
+  check(!s.creates, "unisolated setup sent a create");
+  s.isolated = true;
+  s.deferSetup = true;
+  {
+    auto first = initialize(s, a);
+    auto second = initialize(s, b);
+    check(!first.poll(wait) && !second.poll(wait) && s.outstanding.size() == 2, "creates not in flight");
+  }
+  check(!s.read().wait(wait) && !s.admitUnrelated(), "negative read released cancelled setup");
+  s.settleSetup();
+  check(s.read().wait(wait) == b && !s.admitUnrelated(), "early winner released setup");
+  s.settleSetup();
+  check(s.admitUnrelated() && s.marker == b && s.creates == 2, "setup did not settle both creates");
+}
+
 void identity(kj::WaitScope& wait) {
   Store s;
   auto start = [&] { return checkBucket(s, a.format, std::nullopt, Access::READ, {"node", "", {}}).wait(wait); };
@@ -258,6 +294,10 @@ void identity(kj::WaitScope& wait) {
   fails([&] { start(); }, "incomplete registry admitted");
   s.failFeatures = false;
   check(!s.pin && !start() && s.pin == a.clusterId && !running() && s.saves == 1, "first join did not pin once");
+  for (auto value: {"1", "2"}) {
+    s.marker = decodeBucket("{\"note\":" + std::string(value) + "," + encodeBucket(a).substr(1));
+    check(!running() && s.pin == a.clusterId, "unknown field changed identity");
+  }
   s.offline = true;
   fails([&] { running(); }, "transient failure reported as absence");
   s.offline = false;
@@ -405,7 +445,9 @@ void registrationRaces(kj::WaitScope& wait) {
   rollback.front().known.clear();
   auto join = ready;
   join.push_back({"new", a.clusterId, {}});
-  for (auto changed: {rollback, join}) {
+  auto departure = ready;
+  departure.erase(departure.begin());
+  for (auto changed: {rollback, join, departure}) {
     s.duringListing = [&] { s.replaceMembers(changed); };
     check(registerFeature(s, required, ready).wait(wait) == BucketError::MEMBER_NOT_READY &&
         s.registrations == 0, "registered with stale support");
@@ -429,7 +471,8 @@ void registrationRaces(kj::WaitScope& wait) {
     auto delayed = registerFeature(s, required, ready);
     check(!delayed.poll(wait) && s.pending == required, "registration did not dispatch");
   }
-  check(!s.replaceMembers(rollback) && !s.replaceMembers(join), "cancellation released exclusion");
+  check(s.registry.empty() && !s.replaceMembers(rollback) && !s.replaceMembers(join) &&
+      !s.replaceMembers(departure), "cancellation released exclusion");
   s.deliver();
   check(s.registry == std::vector{required} && !registerFeature(s, required, ready).wait(wait) &&
       s.registrations == 1, "uncertain registration did not converge");
@@ -468,6 +511,14 @@ void registration(kj::WaitScope& wait) {
   Store fresh;
   fresh.marker = a;
   fresh.members = noNodes;
+  fresh.complete = false;
+  check(registerFeature(fresh, required, noNodes).wait(wait) == BucketError::MEMBER_NOT_READY &&
+      fresh.registry.empty(), "missing roster treated as zero nodes");
+  fresh.complete = true;
+  fresh.isolated = false;
+  check(registerFeature(fresh, required, noNodes).wait(wait) == BucketError::MEMBER_NOT_READY &&
+      fresh.registry.empty(), "registered without exclusion");
+  fresh.isolated = true;
   check(!registerFeature(fresh, required, noNodes).wait(wait), "required a node before first join");
   for (auto role: {MemberFeatures::CONTROL_PLANE, MemberFeatures::TOOL}) {
     auto missing = ready;
@@ -525,39 +576,58 @@ void timing(kj::WaitScope& wait) {
   Store s;
   s.marker = a;
   uint64_t now = 151;
+  auto makeClock = [&] { return std::make_shared<const std::function<uint64_t()>>([&] { return now; }); };
+  auto clock = makeClock();
   auto write = [&](std::optional<FeatureObservation> evidence, MemberFeatures local = writer) {
-    return checkFeatureWrite(s, a, local, Access::REWRITE, required, evidence, 50, [&] { return now; }).wait(wait);
+    return checkFeatureWrite(s, a, local, Access::REWRITE, required, evidence, 50, clock).wait(wait);
   };
-  const FeatureObservation seen{a, required, 100};
+  const FeatureObservation seen{a, required, 100, clock};
   check(write(seen) == BucketError::FEATURE_NOT_READY, "absent feature enabled");
   s.registry = {optional};
   check(write(seen) == BucketError::FEATURE_NOT_READY, "nonempty unrelated registry admitted");
   auto hash = [&](Feature field) {
     return checkFeatureWrite(s, a, writer, Access::HASHED_OBJECT, field,
-        FeatureObservation{a, field, 100}, 50, [&] { return now; }).wait(wait);
+        FeatureObservation{a, field, 100, clock}, 50, clock).wait(wait);
   };
   check(hash(optional) == BucketError::OPTIONAL_HASH_FIELD, "wrote known optional field in hash");
   s.registry = {required};
   check(!hash(required), "refused required hash extension after one round");
   Feature wrongKind{required.name, Feature::MAY_IGNORE, a.format};
-  check(write(FeatureObservation{a, wrongKind, 100}) == BucketError::FEATURE_NOT_READY,
+  check(write(FeatureObservation{a, wrongKind, 100, clock}) == BucketError::FEATURE_NOT_READY,
       "used evidence of another kind");
   s.registry = {wrongKind};
   check(hash(required) == BucketError::FEATURE_NOT_READY, "wrong current kind authorized a hash field");
   s.registry = {required};
   check(checkFeatureWrite(s, a, writer, Access::REWRITE, required, seen, 50, {}).wait(wait) == BucketError::FEATURE_NOT_READY,
       "missing clock enabled a field");
+  check(write(FeatureObservation{a, required, 100, makeClock()}) == BucketError::FEATURE_NOT_READY,
+      "evidence from a different clock enabled a field");
   check(write({}) == BucketError::FEATURE_NOT_READY, "missing observation enabled a field");
-  check(write(FeatureObservation{b, required, 100}) == BucketError::FEATURE_NOT_READY &&
-      write(FeatureObservation{a, optional, 100}) == BucketError::FEATURE_NOT_READY,
+  check(write(FeatureObservation{b, required, 100, clock}) == BucketError::FEATURE_NOT_READY &&
+      write(FeatureObservation{a, optional, 100, clock}) == BucketError::FEATURE_NOT_READY,
       "foreign registration used as evidence");
   check(write(seen, reader) == BucketError::UNKNOWN_FEATURE, "incapable writer admitted");
   for (now = 99; now <= 150; ++now) {
     check(write(seen) == BucketError::FEATURE_NOT_READY, "field written at or before one round");
   }
-  check(!write(seen), "field still refused just beyond one round");
+  // This writer can pass the time boundary even while another capable
+  // member has yet to poll. Elapsed time supplies no poll acknowledgement.
+  auto gate = kj::newPromiseAndFulfiller<void>();
+  auto poll = gate.promise.then([&] { return checkBucket(s, a.format, a, Access::READ, ready[1]); });
+  check(!poll.poll(wait), "member poll did not pause");
+  check(!write(seen) && !poll.poll(wait), "field still refused just beyond one round");
+  gate.fulfiller->fulfill();
+  check(!poll.wait(wait), "late member could not poll");
+  const FeatureObservation fresh{a, required, now, clock};
+  now += 50;
+  check(write(fresh) == BucketError::FEATURE_NOT_READY, "fresh observation inherited elapsed time");
+  ++now;
+  check(!write(fresh), "fresh observation never enabled");
+  s.registry.clear();
+  check(write(fresh) == BucketError::FEATURE_NOT_READY, "aged evidence bypassed recheck");
+  s.registry = {required};
   now = UINT64_MAX;
-  check(write(FeatureObservation{a, required, now - 10}) == BucketError::FEATURE_NOT_READY,
+  check(write(FeatureObservation{a, required, now - 10, clock}) == BucketError::FEATURE_NOT_READY,
       "wrapped deadline enabled field");
   s.registry.push_back({"later", Feature::MAY_IGNORE, a.format});
   check(write(seen) == BucketError::UNKNOWN_FEATURE, "write bypassed other unknown registrations");
@@ -635,6 +705,7 @@ int main() {
   kj::WaitScope wait(loop);
   codecs();
   setup(wait);
+  cancelledSetup(wait);
   identity(wait);
   directory(wait);
   directoryRaces(wait);

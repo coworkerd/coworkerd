@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <set>
 #include <span>
@@ -135,15 +136,19 @@ kj::Promise<std::optional<BucketError>> registerFeature(MarkerStore&, Feature, s
 
 // A completed read of this immutable registration supplies a conservative
 // lower bound on its age. Discard the observation on a clock domain change.
+// Retain the clock identity with the sample. A new clock, even one
+// reporting the same value, starts another observation interval.
+using FeatureClock = std::shared_ptr<const std::function<uint64_t()>>;
 struct FeatureObservation {
   Bucket bucket;
   Feature feature;
   uint64_t observedMs;
+  FeatureClock clock;
 };
 // Repeat the whole-object check and require the exact field registration
 // both in this round and in the evidence from the same monotonic clock.
 kj::Promise<std::optional<BucketError>> checkFeatureWrite(MarkerStore&, Bucket expected,
     MemberFeatures local, Access destination, Feature field, std::optional<FeatureObservation> evidence,
-    uint64_t roundMs, std::function<uint64_t()> monotonicMs);
+    uint64_t roundMs, FeatureClock monotonicMs);
 
 }  // namespace coworkerd::state
