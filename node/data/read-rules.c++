@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <iterator>
 #include <queue>
-#include <tuple>
 
 namespace coworkerd::data {
 namespace {
@@ -16,8 +15,10 @@ uint64_t limit(const File& boundary) {
 
 bool lowerPriority(const File& a, const File& b) {
   if (a.term != b.term || a.end != b.end) return preferLog(b, a);
-  // Equal history. Pick the merge so the uploader does not merge it again.
-  return std::tie(a.kind, a.start) > std::tie(b.kind, b.start);
+  // Local tie choices for equal histories. Prefer a merge to avoid
+  // repeating compaction, then the latest start for an exact join.
+  if (a.kind != b.kind) return a.kind == File::SMALL_LOG;
+  return a.start < b.start;
 }
 
 // Consume starts once. Even after preferring a short log of a higher
@@ -82,7 +83,11 @@ public:
         }
       }
       if (cut) {
-        if (plan.cutChain.empty() || plan.cutChain.back().previousCut == cut->term) {
+        if (boundary && cut->start > limit(*boundary)) {
+          // A late cut beyond a higher snapshot cannot demand a prefix
+          // that the snapshot already ruled out. Still reject duplicates.
+          plan.outsideChain.push_back(*cut);
+        } else if (plan.cutChain.empty() || plan.cutChain.back().previousCut == cut->term) {
           plan.cutChain.push_back(*cut);
           draw(*cut);
         } else {
@@ -101,13 +106,14 @@ private:
 };
 
 // A missing link ends a read, but a delayed create can restore that
-// entire suffix before a prune page arrives. Only gaps above it prove
-// non-membership. Validate the chain once and search by descending term.
+// entire suffix before a prune page arrives. Predecessor starts must
+// strictly decrease, even across a missing link (§6.5).
 bool outside(const CoverageState& state, const File& file, Term owner) {
   const auto& chain = state.cutChain;
   if (!state.ownCut || chain.empty() || state.ownCut->file != chain.front() ||
       chain.front().term > owner || file.term >= chain.front().term) return false;
-  if (chain.back().previousCut && file.term <= *chain.back().previousCut) return false;
+  if (chain.back().previousCut && file.term <= *chain.back().previousCut &&
+      file.start < chain.back().start) return false;
   auto it = std::lower_bound(chain.begin(), chain.end(), file.term,
       [](const File& cut, Term term) { return cut.term > term; });
   return it == chain.end() || it->term != file.term;
@@ -234,9 +240,6 @@ std::vector<Covered> coveredFiles(std::span<const ListedFile> page, Term owner, 
           if (item.file == (*slot)->file) *slot = item;
         }
         state.replacements.push_back(**slot);
-      }
-      for (const auto& item : page) {
-        if (item.file.kind == File::MERGED_LOG) state.replacements.push_back(item);
       }
     }
     prepare(state, owner);

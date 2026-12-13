@@ -65,8 +65,15 @@ void choices() {
 
   auto plan = read({image(2), small(3, 5), merge(1, 5), image(2, t2), merge(3, 5, t2), small(3, 5, t2)});
   check(plan.snapshot == image(2, t2) && plan.logs == std::vector{merge(3, 5, t2)}, "equal histories");
-  check(fileName(plan.logs.front()) ==
-      "log/1/0000000000000003-0000000000000005-00000001-0000000000000002.ltx", "selected merge name");
+  check(read({merge(1, 2), small(1, 4)}).logs == std::vector{small(1, 4)}, "level before greater end");
+  auto tied = read({image(2), small(1, 5), small(3, 5)});
+  check(tied.logs == std::vector{small(3, 5)}, "same-kind tie missed exact join");
+  auto pre = verify(tied, [](const File& file) {
+    return Verification{true, 0, file.end, file.end};
+  });
+  check(pre && pre->reason == ReadFailure::PRE_CHECKSUM, "tie skipped the exact join check");
+  auto gap = std::get<ReadFailure>(scan({image(2), small(4, 4)}));
+  check(gap.reason == ReadFailure::GAP && gap.through == 2, "gap beyond snapshot");
   auto max = read({image(UINT64_MAX - 1), small(UINT64_MAX, UINT64_MAX)});
   check(max.through == UINT64_MAX && max.logs.size() == 1, "last representable commit");
   check(read({image(UINT64_MAX, t2), image(UINT64_MAX)}).excluded.empty(), "snapshot line overflow");
@@ -112,6 +119,10 @@ void lines() {
   check(plan.excluded.size() == 2 && plan.excluded[0].file == image(6, t2) &&
       plan.excluded[0].boundary == third && plan.excluded[1].file == small(1, 3) &&
       plan.excluded[1].boundary == second, "wrong higher cut or crossing range");
+  auto earlier = read({image(1, t2), image(8, t2), small(1, 3)});
+  check(earlier.snapshot == image(8, t2) && earlier.excluded.size() == 1 &&
+      earlier.excluded.front().file == small(1, 3) && earlier.excluded.front().boundary == image(1, t2),
+      "missing non-selected snapshot boundary");
   auto snapshot = image(2, t2);
   plan = read({image(9), small(1, 2), small(5, 8), snapshot, small(3, 4, t2)});
   check(plan.snapshot == snapshot && plan.through == 4 && plan.excluded.size() == 2,
@@ -143,7 +154,9 @@ void checksums() {
   check(!run() && applied == std::vector{base, join, middle, tail}, "middle apply or verification order");
   evidence[1].preChecksum = 19;
   fails(1, ReadFailure::PRE_CHECKSUM, 2, join);
-  evidence[1].valid = false;
+  evidence[1] = {true, 20, 30, 99};
+  fails(1, ReadFailure::POST_CHECKSUM, 2, join);
+  evidence[1] = {false, 20, 30, 30};
   fails(1, ReadFailure::INVALID_FILE, 2, join);
   evidence[1] = {true, 20, 30, 30};
   evidence[2].actualAfterApply = 99;
@@ -183,6 +196,7 @@ void coverage() {
   CoverageState cursor{};
   const ListedFile mix[]{{small(1, 1), 1, 2}, {small(3, 4), 2, 3},
       {merge(1, 2), 7, 9}, {merge(3, 5), 10, 13}};
+  cursor.replacements = {mix[2], mix[3]};
   pairs = coveredFiles(mix, t1, cursor);
   check(pairs.size() == 2 && pairs[0].replacement.file == merge(1, 2) &&
       pairs[1].replacement.file == merge(3, 5), "wrong merge cursor");
@@ -191,7 +205,7 @@ void coverage() {
   check(pairs.size() == 1 && pairs[0].replacement.lastModifiedUnixMs == 10 &&
       pairs[0].replacement.pageDateUnixMs == 13, "merge clock lost across pages");
   const ListedFile lateMerge[]{{small(1, 1), 1, 2}, {merge(1, 3), 5, 6}};
-  cursor = {{}, {}, {cut(2, t2, t1), first}, {}};
+  cursor = {{}, {}, {cut(2, t2, t1), first}, {}, {lateMerge[1]}};
   check(coveredFiles(lateMerge, t2, cursor).empty(), "excluded merge crossed a cut");
   cursor = {ListedFile{image(1, t2), 7, 8}, ListedFile{merge(1, 3), 5, 6}, {}, {}};
   const ListedFile beyond[]{{small(2, 2, t2), 8, 9}};
@@ -215,6 +229,8 @@ void coverage() {
     carry.cutChain.clear();
     check(one(skipped).empty(), "incomplete chain");
     carry.cutChain = {head, before};
+    carry.ownCut = ListedFile{before, 10, 20};
+    check(one(skipped).empty(), "predecessor used as own cut");
     carry.ownCut.reset();
     check(one(skipped).empty(), "no own cut");
   }
@@ -405,6 +421,7 @@ struct Model {
     // Compare the whole deletion set with the writer's table before
     // choosing any one deletion. The two file kinds sort separately.
     CoverageState state{};
+    if (has(combined)) state.merged = ListedFile{combined, 1, 2};
     if (has(full)) state.snapshot = ListedFile{full, 1, 2};
     else if (has(early)) state.snapshot = ListedFile{early, 1, 2};
     std::vector<ListedFile> page;
@@ -530,6 +547,47 @@ struct Model {
   }
 };
 
+void delayedSnapshotCut() {
+  const Term t4{1, 4}, t5{1, 5};
+  const auto first = cut(1, t1), delayed = cut(1, t2), log = small(1, 2);
+  check(read({first}).through == 0, "second owner did not start empty");
+  auto prior = read({first, log});
+  auto stalled = cut(prior.through + 1, t3, prior.cutChain.front().term);
+  check(stalled.start == 3 && read({first, delayed, log}).through == 0, "wrong stalled opening");
+  const auto fourth = cut(1, t4), snapshot = image(1, t4);
+  auto plan = read({first, delayed, log, fourth, small(1, 1, t4), snapshot});
+  check(plan.snapshot == snapshot && plan.through == 1, "fourth owner's history");
+  // T4 retires all three visible cuts. T3's create arrives afterwards.
+  for (int pass = 0; pass < 2; ++pass) {
+    auto after = read({stalled, log, snapshot});
+    check(after.snapshot == snapshot && after.through == 1 && after.cutChain.empty(),
+        "late cut beyond higher snapshot demanded lost history");
+  }
+  check(std::get<ReadFailure>(scan({snapshot, stalled, cut(4, t3)})).reason ==
+      ReadFailure::DUPLICATE_CUT, "masked duplicate cut accepted");
+
+  // T5 saw T4 before the old delete landed. T3 starts too late to be
+  // linked under T5 even if the missing T4 cut is recreated.
+  const auto fifth = cut(2, t5, t4);
+  plan = read({snapshot, stalled, fifth});
+  check(plan.cutChain == std::vector{fifth} && plan.outsideChain == std::vector{stalled},
+      "stalled cut found in successor chain");
+  CoverageState state{ListedFile{snapshot, 1, 2}, {}, plan.cutChain, ListedFile{fifth}};
+  const ListedFile page[]{{stalled, 1, 2}};
+  auto result = coveredFiles(page, t5, state);
+  check(result.size() == 1 && result.front().outsideChain && result.front().replacement.file == fifth,
+      "impossible predecessor kept behind a missing link");
+}
+
+void singlePublication() {
+  const ListedFile current{image(8, t2), 6, 9};
+  const ListedFile page[]{{small(2, 2, t2), 1, 9}, {merge(1, 3), 1, 9}, {image(1, t2), 4, 9}};
+  CoverageState state{current};
+  auto result = coveredFiles(page, t2, state);
+  check(result.size() == 3 && result.front().replacement.file == current.file &&
+      result.front().replacement.lastModifiedUnixMs == 6, "single publication trusted an excluded merge");
+}
+
 void writers() {
   auto start = std::chrono::steady_clock::now();
   Model model;
@@ -542,6 +600,8 @@ void writers() {
 }  // namespace
 
 int main() try {
+  delayedSnapshotCut();
+  singlePublication();
   choices();
   lines();
   checksums();
