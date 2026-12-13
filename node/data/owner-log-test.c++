@@ -1453,13 +1453,27 @@ void restartSuffix(kj::WaitScope& wait) {
     KJ_REQUIRE(bool(free) && !node->reserve(facet, first, 1));
   }
   node->covered(file(root, first, 1));
+  // Even a cold opener with an empty budget must respect the durable
+  // fence. The prior process and all of its charges may already be gone.
+  Disk cold;
+  cold.recovered = "a";
+  RecoveredDatabase image{1, checksum("a"), pageSize, 1};
+  if (disk.retired) image.lastDiscardedTerm = disk.expected.term;
+  for (auto stale : {first, Term{first.generation, first.number - 1}}) {
+    invalid([&]() {
+      OwnerLog closed(root, record(2, stale), image, {}, limits, cold, sums, *cold.budget);
+    });
+  }
   Disk recovered;
   recovered.recovered = "a";
-  auto log = makeLog(recovered, record(2, nextTerm), root, 1, limits, node.get());
+  recovered.open = false;
+  OwnerLog log(root, record(2, nextTerm), image, {}, limits, recovered, sums, *node);
+  KJ_REQUIRE(std::get<Refusal>(log.reserve(recordSize)) == Refusal::TERM_INACTIVE);
+  recovered.open = true;
   auto reply = append(log, writePage('z'));
   recovered.land(0, wait);
   auto& commit = recovered.local.at(0);
-  KJ_REQUIRE(commit.number == 2 && commit.preChecksum == checksum("a") &&
+  KJ_REQUIRE(commit.number == 2 && commit.term == nextTerm && commit.preChecksum == checksum("a") &&
       commit.postChecksum == checksum("z"));
   node->covered(file(root, first, 3, 2));
   node->confirmed(root, first, 3);
@@ -1683,6 +1697,17 @@ void suffixAfterConflict(kj::WaitScope& wait) {
   KJ_REQUIRE(recovery.local.empty() && !node->reserve(facet, first, 1));
   auto other = node->reserve(root, first, recordSize);
   KJ_REQUIRE(bool(other) && !node->reserve(root, first, 1));
+  other.reset();
+  // A change of term does not transfer the winner's number to the loser.
+  const RegistryDisk::Binding winner{4, "child"};
+  RegistryDisk fresh(registry);
+  Database replacement{facet.object, registry.entries.rbegin()->first + 1};
+  auto log = makeLog(fresh, record(1, nextTerm), replacement, 0, limits, node.get());
+  auto reply = append(log, writePage('z'));
+  fresh.land(0, wait);
+  KJ_REQUIRE(reply.wait(wait) == yes && fresh.live(replacement));
+  KJ_REQUIRE(registry.entries.at(facet.number) == winner && !fresh.live(facet));
+  KJ_REQUIRE(fresh.local.at(0).number == 1 && fresh.local.at(0).preChecksum == 0);
 }
 
 void competingCreate(kj::WaitScope& wait) {

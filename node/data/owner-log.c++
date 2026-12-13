@@ -81,7 +81,11 @@ uint64_t postChecksum(const ltx::Sidecar& cache, uint64_t checksum, const Change
   return checksum;
 }
 
-ltx::Sidecar recover(RecoveredDatabase db, ltx::Sidecar cache, OwnerIO& io, const ltx::Checksums& sums) {
+ltx::Sidecar recover(const RecoveredDatabase& db, Term term, ltx::Sidecar cache,
+    OwnerIO& io, const ltx::Checksums& sums) {
+  if (db.lastDiscardedTerm && term <= *db.lastDiscardedTerm) {
+    throw std::invalid_argument("discarded suffix requires a later term");
+  }
   if (db.pageSize < 512 || db.pageSize > 65536 || !std::has_single_bit(db.pageSize)) {
     throw std::invalid_argument("invalid recovered page size");
   }
@@ -499,7 +503,8 @@ struct OwnerLog::State final : kj::TaskSet::ErrorHandler {
   State(Database database, TermRecord r, RecoveredDatabase recovered, ltx::Sidecar sidecar,
       PendingLimits bound, OwnerIO& io, const ltx::Checksums& sums, NodeUploadBudget& node)
       : db(std::move(database)), shard(r.shard.number), term{WRITE_GENERATION, r.number}, record(std::move(r)),
-        sums(sums), io(io), node(node), limits(bound), cache(recover(recovered, std::move(sidecar), io, sums)),
+        sums(sums), io(io), node(node), limits(bound),
+        cache(recover(recovered, term, std::move(sidecar), io, sums)),
         checksum(recovered.checksum), bucket(recovered.through), confirmed(bucket), local(bucket),
         flushed(bucket), bindingVerified(db.number == 0 || recovered.facetBindingVerified),
         facetReady(db.number == 0) {

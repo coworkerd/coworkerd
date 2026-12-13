@@ -51,6 +51,11 @@ struct RecoveredDatabase {
   // History alone cannot attest the binding. External visibility still
   // waits for ensureFacet(), even with this evidence.
   bool facetBindingVerified = false;
+  // Restore this durable fence even if no upload debt remains. Resume
+  // only in a later open term at through + 1. An owner retaining the
+  // shard uploads the preserved prefix before opening that term (§6.1).
+  // After a registry conflict, the losing binding needs a fresh number.
+  std::optional<Term> lastDiscardedTerm = std::nullopt;
 };
 
 // The owner log implements this account. Inject one per node into every
