@@ -738,6 +738,7 @@ void checksumAcrossSplits(kj::WaitScope& wait) {
     damaged.save({db, shard.number, old, 2, second.pre, second.post, {second.time, pageSize, second.frames}});
     fails(replay.tick(90000), wait, "broken partner chain");
     KJ_REQUIRE(damaged.bucket.size() == 1 && damaged.durable.size() == 1);
+    KJ_REQUIRE(damaged.hints.size() == 1 && damaged.hints.front().commit == 1);
   }
 }
 
@@ -1150,7 +1151,9 @@ void pendingPredecessor(kj::WaitScope& wait) {
   log.uploaded({db, shard.number, old, 1}, 1).wait(wait);
   Record wrong{2};
   ++wrong.pre;
-  refused(wrong.send(log).wait(wait), PartnerReply::INVALID);
+  auto rejected = wrong.send(log);
+  KJ_REQUIRE(rejected.poll(wait) && io.appends == 1);
+  refused(rejected.wait(wait), PartnerReply::INVALID);
   wrong.proven = true;
   refused(wrong.send(log).wait(wait), PartnerReply::INVALID);
   KJ_REQUIRE(io.appends == 1 && io.attempts.empty());
