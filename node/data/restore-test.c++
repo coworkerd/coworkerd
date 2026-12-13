@@ -184,11 +184,12 @@ struct Store final: RestoreSource {
     inspected.push_back(key.file);
     return metadata.at(fileName(key.file));
   }
-  std::optional<RestoreRequest> lookup(kj::WaitScope& wait, std::variant<int64_t, Bookmark> request) {
+  std::optional<RestoreRequest> lookup(kj::WaitScope& wait, std::variant<int64_t, Bookmark> request,
+      uint64_t retentionMs = 100) {
     Rules rules;
     next = 0;
     inspected.clear();
-    return selectRestore<Guard, Covers>(*this, rules, database, std::move(request), 100).wait(wait);
+    return selectRestore<Guard, Covers>(*this, rules, database, std::move(request), retentionMs).wait(wait);
   }
 };
 
@@ -255,6 +256,37 @@ void latePartnerLog(kj::WaitScope& wait) {
   // An expired small-log end must not hide a retained merge at the same end.
   const ListedFile sameEnd{{File::MERGED_LOG, 1, 65, {1, 1}}, 15, 0};
   lookup({split, sameEnd}, 109, 120, true);
+
+  Store immediate;
+  for (int i = 0; i < 2; ++i) immediate.page({single, left, right}, 20);
+  auto atZero = immediate.lookup(wait, 650, 0);
+  check(atZero && atZero->resolved.through == 64 && !immediate.lookup(wait, Bookmark{database, 65, 65}, 0),
+      "zero retention still selects the timed coverage query");
+}
+
+void replayOnly(kj::WaitScope& wait) {
+  // The small log still supplies position 1. Its end has aged out under
+  // [2,4], which is too late for a lookup at 3. The merge [3,3] is kept.
+  const ListedFile bridge{{File::SMALL_LOG, 1, 2, {1, 1}}, 1, 0};
+  const ListedFile covering{{File::MERGED_LOG, 2, 4, {1, 1}}, 10, 0};
+  const ListedFile third{{File::MERGED_LOG, 3, 3, {1, 1}}, 5, 0};
+  Store store;
+  for (int i = 0; i < 2; ++i) store.page({bridge, covering, third}, 110);
+  check(!store.lookup(wait, 20) && !store.lookup(wait, Bookmark{database, 2, 2}),
+      "an intermediate log cannot supply its expired end");
+  Bookmark exact{database, 3, 3};
+  auto point = store.lookup(wait, 30);
+  auto direct = store.lookup(wait, exact);
+  check(point && direct && point->resolved == exact && direct->resolved == exact,
+      "a retained intermediate log can reach a later merge");
+
+  // Once [1] also expires the entire small log must disappear from replay.
+  const ListedFile prefix{{File::MERGED_LOG, 1, 1, {1, 1}}, 10, 0};
+  Store expired;
+  for (int i = 0; i < 2; ++i) expired.page({bridge, prefix, covering, third}, 110);
+  check(!expired.lookup(wait, exact), "a fully expired log cannot bridge a gap");
+  check(std::ranges::find(expired.inspected, bridge.file) == expired.inspected.end(),
+      "a fully expired log must not be read");
 }
 
 void requests(kj::WaitScope& wait) {
@@ -457,6 +489,7 @@ int main() {
   kj::WaitScope wait(loop);
   pageOrders();
   latePartnerLog(wait);
+  replayOnly(wait);
   retention(wait);
   requests(wait);
   scanLimit();
