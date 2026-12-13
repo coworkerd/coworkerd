@@ -19,6 +19,7 @@ namespace coworkerd::data {
 struct Member {
   std::string nodeId;
   uint64_t nodeEpoch;
+  bool operator==(const Member&) const = default;
 };
 struct Quorum {
   uint32_t partners, confirmations;
@@ -33,6 +34,7 @@ struct TermRecord {
   uint64_t previousTerm;
   std::vector<std::string> partners;
   uint32_t confirmations;
+  bool operator==(const TermRecord&) const = default;
 };
 enum class Start { OPEN, VOID };
 // The owner gave up this term and uploaded everything it held of it.
@@ -42,19 +44,22 @@ struct Release {
   uint64_t number;
   Member owner;
 };
-std::string encodeTerm(const TermRecord&);
-std::string encodeStart(Start);
-std::string encodeRelease(const Release&);
-std::optional<TermRecord> decodeTerm(std::string_view);
-std::optional<Start> decodeStart(std::string_view);
-std::optional<Release> decodeRelease(std::string_view);
+// The caller provides the supported bucket format. Encoders throw
+// invalid_argument for invalid records. Decoders reject unknown formats,
+// skip additional fields and return nullopt for invalid records.
+std::string encodeTerm(const TermRecord&, uint64_t format);
+std::string encodeStart(Start, uint64_t format);
+std::string encodeRelease(const Release&, uint64_t format);
+std::optional<TermRecord> decodeTerm(std::string_view, uint64_t format);
+std::optional<Start> decodeStart(std::string_view, uint64_t format);
+std::optional<Release> decodeRelease(std::string_view, uint64_t format);
 
 // 1, 2, 3, 4+ members give 0/0, 1/1, 2/1, 3/2. With P partners the
 // default is ceil(P/2) confirmations, including a larger configured P.
 // Recovery needs P-C+1 distinct partners when P > 0. At P == 0 there
 // are no partners to ask and only the holder can supply a release.
-Quorum quorum(uint32_t members, std::optional<uint32_t> partners,
-    std::optional<uint32_t> confirmations);
+Quorum quorum(uint32_t members, std::optional<uint32_t> partners = {},
+    std::optional<uint32_t> confirmations = {});
 uint32_t answersNeeded(Quorum);
 struct Connection {
   std::string nodeId;
@@ -75,7 +80,8 @@ std::optional<Member> successor(std::span<const std::string> shardOrder,
 // partners. Re-admit a returning partner only after a full stable interval.
 enum class PartnerChange { KEEP, REPLACE, READMIT };
 PartnerChange partnerChange(const TermRecord&, std::span<const Member> bucketMembersInShardOrder,
-    std::span<const Connection>, bool writesPending, uint64_t membershipLossMs);
+    std::span<const Connection>, bool writesPending, uint64_t membershipLossMs,
+    std::optional<uint32_t> configuredPartners = {});
 
 struct PartnerPage {
   std::string nodeId;
@@ -108,6 +114,9 @@ public:
   virtual kj::Promise<void> checkMarker() = 0;
   virtual kj::Promise<std::optional<TermRecord>> latest(Shard) = 0;
   virtual kj::Promise<std::optional<TermRecord>> previous(Shard, uint64_t before) = 0;
+  // Only true for this exact proposal. On a lost reply read the actual
+  // bytes at the same key. An uncertain result fails the call. Retry
+  // with the same record, including its nonce, even after WAITING.
   virtual kj::Promise<bool> createTerm(TermRecord) = 0;
   virtual kj::Promise<Start> createStart(Shard, uint64_t term, Start) = 0;
   virtual kj::Promise<bool> released(Shard, uint64_t term) = 0;
@@ -126,6 +135,16 @@ public:
   virtual kj::Promise<std::vector<std::string>> finish(TermRecord old, TermRecord successor,
       DatabaseSink markDue) = 0;
 };
+// An adapter for a paged partner log or peer. A transport that cannot
+// obtain a page this round returns nullopt so other partners can answer.
+// Cursors are bound to this partner and pair of terms by the transport.
+class PagedTermPartners: public TermPartners {
+public:
+  kj::Promise<std::vector<std::string>> finish(TermRecord old, TermRecord successor,
+      DatabaseSink markDue) final;
+  virtual kj::Promise<std::optional<PartnerPage>> finishPage(
+      std::string nodeId, Shard, Term previous, Term successor, std::string cursor) = 0;
+};
 class OwnerDrain {
 public:
   virtual ~OwnerDrain() = default;
@@ -142,8 +161,13 @@ public:
 // the successor's term, commit 0 and due time 0. Skip facets. A failed hint write
 // cannot count as success. Open no databases. Losing OPEN to VOID fences
 // the successor.
+// The caller selects the candidate with successor(), supplies membership
+// including protected restarts but excluding retired ids, and checks the
+// live lease at each store mutation. Only the returning owner supplies
+// uploadedSoleTerm, after recoverSoleHolder returned REOPEN (§6.4).
 kj::Promise<Takeover> takeOver(TermStore&, TermPartners&, TermRecord next,
-    std::vector<Member> bucketMembers, DatabaseSink markDue);
+    std::vector<Member> bucketMembers, DatabaseSink markDue,
+    std::optional<uint64_t> uploadedSoleTerm = {});
 // Stop confirmations, finish uploads, create precisely old+1, then OPEN.
 // No release is written. Losing either create means the owner steps back.
 kj::Promise<Takeover> changePartners(TermStore&, OwnerDrain&, TermRecord old, TermRecord next);

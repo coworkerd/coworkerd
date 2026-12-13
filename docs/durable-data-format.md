@@ -147,6 +147,21 @@ Whether a file may be deleted is decided from the database's own directory alone
 - A release marker has one meaning: the term's owner gave the term up, everything it held of it is in the bucket, and the next owner goes on without asking that term's partners. A node writes it on a shard's highest term when it lets the shard go (6.4), and on a term of its own without partners when it comes back and finds a later one (6.3, step 4).
 - Term files, start records and release markers are not deleted in 0.7. A shard that is in use gains a term with each takeover, each return from a restart and each change of partners; a rolling upgrade of a two-node cluster adds about three terms to each of its active shards, a few hundred bytes each. Removing old ones is not a policy that can simply be switched on: the creator of a term would first have to confirm its place after the create, as the writer of a manifest revision does (bucket-format.md, section 6.1).
 
+The three records are JSON objects. Readers ignore added fields and reject an unsupported format. The shard, term and owner in a release must match the term it releases. A retry of a term create uses the original bytes, including the nonce.
+
+| Record | Fields | Meaning |
+| --- | --- | --- |
+| All three | `format` | Positive integer matching the bucket marker |
+| Term and release | `namespaceId`, `shard`, `epoch` | Namespace id, unsigned 32-bit shard number and term number matching the key |
+| Term and release | `nodeId`, `nodeEpoch` | Owner's node id and membership epoch |
+| Term | `instance`, `nonce` | Nonempty membership instance string and 16 random bytes as 32 lowercase hexadecimal digits, freshly drawn for this proposal |
+| Term | `acquiredAtUnixMs`, `reason` | Nonnegative integer milliseconds since the Unix epoch and a string recording why the term was taken |
+| Term after the first | `previous` | Object with `epoch`, `nodeId` and `nodeEpoch` of the immediately preceding term, even if void |
+| Term | `partners`, `confirmations` | Array of distinct node ids in shard order excluding the owner, and an unsigned 32-bit count from 1 to the array length (0 for an empty array) |
+| Start | `start` | String `"open"` or `"void"` |
+
+Both `epoch` and `nodeEpoch` are positive unsigned 64-bit integers written as decimal strings without leading zeros. Other numbers in these bodies are JSON integers below 2^53 for exact representation. Ordinary traffic cannot reach this bound on timestamps for more than 280,000 years. The format number changes only on a format change.
+
 ### 6.2 Who takes over
 
 Every shard has a fixed order of nodes. The first is the owner; the next ones are its partners (4.1) and its successors. A term's list is what its term file says. When the owner is lost, the first node after it in the shard's order that the membership still lists starts the takeover by itself, without waiting for a request.
