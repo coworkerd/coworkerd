@@ -113,7 +113,7 @@ The rules are applied to one state of the directory, and a listing in pages is n
 | Merge | A database has 64 small logs or 32 MiB of them | The owner builds one merged log from its local copies, uploads it, then deletes those small logs |
 | Snapshot | The logs not covered by a snapshot reach max(database size, 4 MiB) | A new snapshot is uploaded, then the snapshots and logs it covers are deleted |
 
-- "Logs not covered by a snapshot" are the bytes of logs a reader needs besides the snapshot. This threshold triggers a snapshot. Even with no logs to replay, a listing can include retained history and late files. Readers bound planning memory separately. On exhaustion they report a resource failure without serving a partial history, reporting a gap or authorizing deletion from incomplete evidence.
+- The snapshot threshold counts the bytes of logs needed for replay. Retained history and late files can still fill a directory when replay needs no logs.
 - A sender retrying a small log's conditional PUT keeps the same range, name and bytes. Even in one term, the owner may upload 64 and 65 separately while a partner's first PUT of [64,65] is still in flight. That log can arrive after merges [1,64] and [65,128]. Section 10 applies even then. It also applies to a late log from an earlier term if the log survives the cuts and snapshots in section 3.
 - Only the owner merges and writes snapshots, and one database does one of the two at a time, so file boundaries normally line up. The reading rules do not depend on that.
 - The owner keeps each database's unmerged small logs in memory. It lists a database's directory at two moments only: when it first opens the database after a takeover or a restart, and after every snapshot -- the latter to delete everything the snapshot covers, small logs uploaded by partners included.
@@ -121,6 +121,24 @@ The rules are applied to one state of the directory, and a listing in pages is n
 - The snapshot rule bounds the total upload: when a snapshot is written, at least as many bytes of logs as the database is large were uploaded since the last one.
 - Idle databases are finished: some time after a database's last write, the owner merges its remaining small logs or writes a snapshot, so that a cold database is one or two files in the bucket.
 - A large, busy database whose merged logs pile up merges them once more inside `log/1/`. Listings are paged.
+
+**Planning a large directory.** A directory can have more than 65,536 names. In 0.7 the planner
+applies a working limit of 65,536 records separately to compact input, expanded logs plus
+exclusions, replacement candidates per query and contributors per result batch. Ordinary traffic
+reaches the input bound after about 23 days of one irregular log every 30 seconds without cleanup.
+
+The caller owns the listing and any temporary storage. The planner does no I/O. For a large
+directory the caller can feed cuts and snapshots first, then logs from the same complete listing.
+Restore compares names, validators and modification times across two successive complete listings
+(section 3). Page boundaries may differ. On agreement it uses the second listing, preserving each
+replacement's own page clock (section 10).
+
+For pruning or restore, check a batch of files against all relevant replacements across pages.
+Keep every snapshot boundary. Only small logs need merged logs as replacements. A direct check
+of one publication cannot stand in for a scan of several. If a batch needs too much evidence,
+split it and repeat over the same listing. If a single file's evidence or the required plan still
+exceeds the limit, report a resource failure. The same applies if temporary storage runs out.
+Neither failure establishes a gap, permits a partial result or authorizes deletion.
 
 ### 4.3 A commit that left the owner is never withdrawn
 
