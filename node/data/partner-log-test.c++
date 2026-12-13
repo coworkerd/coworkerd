@@ -933,6 +933,35 @@ void provenPrefix(kj::WaitScope& wait) {
   KJ_REQUIRE(file.start == 7 && file.end == 8 && file.term == old);
 }
 
+void firstRecordAfterRestart(kj::WaitScope& wait) {
+  Fake io;
+  {
+    PartnerLog log("peer", io, 30000, io.limit, io);
+    for (auto& database : {db, facet}) {
+      Record first{7, database};
+      first.proven = true;
+      confirmed(first.send(log).wait(wait), 7, database);
+    }
+  }
+
+  PartnerLog log("peer", io, 30000, io.limit, io);
+  for (auto& database : {db, facet}) {
+    confirmed(Record{7, database}.send(log).wait(wait), 7, database);
+    auto pos = io.lookup({database, shard.number, old, 0});
+    KJ_REQUIRE(pos.has_value() && pos->durable.through == 7 && pos->uploadedThrough == 6 && pos->notifiedThrough == 0);
+  }
+  KJ_REQUIRE(io.appends == 2);
+  io.flush.hold = true;
+  auto first = Record{8}.send(log);
+  auto second = Record{8, facet}.send(log);
+  KJ_REQUIRE(!first.poll(wait) && !second.poll(wait) && io.unsynced.size() == 2);
+  io.live = false;
+  io.flush.release();
+  refused(first.wait(wait), PartnerReply::LEASE_EXPIRED);
+  refused(second.wait(wait), PartnerReply::LEASE_EXPIRED);
+  KJ_REQUIRE(io.durable.size() == 4);
+}
+
 void proofDurability(kj::WaitScope& wait) {
   Fake io;
   Record jump{9};
@@ -1145,6 +1174,7 @@ int main() {
   replayLease(wait);
   admitInOrder(wait);
   provenPrefix(wait);
+  firstRecordAfterRestart(wait);
   proofDurability(wait);
   hintsBeforeLogs(wait);
   schedules(wait);
