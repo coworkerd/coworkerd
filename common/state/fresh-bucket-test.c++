@@ -1,6 +1,7 @@
 #include "fresh-bucket.h"
 
 #include <algorithm>
+#include <functional>
 #include <map>
 #include <set>
 #include <stdexcept>
@@ -29,25 +30,49 @@ struct Client {
   Objects& objects;
   std::vector<std::string> writes;
   bool pauseCreate = false, dropReply = false, failRead = false, loseAnswer = false;
+  unsigned lists = 0, markerReads = 0;
+  bool pauseListing = false, delayDelivery = false;
+  std::optional<std::string> rejectedWinner, delayed;
+  std::function<void()> afterCreate;
   kj::Own<kj::PromiseFulfiller<void>> pending;
+
+  kj::Promise<void> pause() {
+    auto gate = kj::newPromiseAndFulfiller<void>();
+    pending = kj::mv(gate.fulfiller);
+    co_await gate.promise;
+  }
 
   kj::Promise<bool> hasAny(std::string prefix) {
     expect(prefix == "cluster/", "setup must list the entire cluster prefix");
-    return std::ranges::any_of(objects, [&](const auto& item) { return item.first.starts_with(prefix); });
+    if (++lists == 2 && pauseListing) co_await pause();
+    co_return std::ranges::any_of(objects, [&](const auto& item) { return item.first.starts_with(prefix); });
   }
   kj::Promise<CreateResult> createOnce(std::string name, std::string bytes) {
-    if (pauseCreate) {
-      auto gate = kj::newPromiseAndFulfiller<void>();
-      pending = kj::mv(gate.fulfiller);
-      co_await gate.promise;
-    }
+    if (pauseCreate) co_await pause();
     writes.push_back(name);
+    if (delayDelivery) {
+      delayed = bytes;
+      co_await kj::Promise<void>(kj::NEVER_DONE);
+    }
+    if (rejectedWinner) {
+      objects.emplace(name, *rejectedWinner);
+      failStorage("conditional PUT rejected");
+    }
     bool created = objects.emplace(name, bytes).second;
+    if (created && afterCreate) afterCreate();
     if (created && dropReply) co_await kj::Promise<void>(kj::NEVER_DONE);
-    if (created && loseAnswer) failStorage("lost conditional create answer");
+    if (created && loseAnswer) {
+      try {
+        failStorage("lost conditional create answer");
+      } catch (kj::Exception& error) {
+        markWriteOutcomeUnknown(error);
+        throw;
+      }
+    }
     co_return CreateResult{created};
   }
   kj::Promise<ObjectResponse> get(std::string name) {
+    if (name == "cluster/bucket") ++markerReads;
     if (failRead) return ObjectResponse{503, {}};
     auto it = objects.find(name);
     if (it == objects.end()) return ObjectResponse{404, {}};
@@ -70,6 +95,13 @@ struct Client {
   }
 };
 
+struct Exclusion final: integration::SetupExclusion<Client> {
+  explicit Exclusion(Objects& bucket): bucket(bucket) {}
+  Objects& bucket;
+  bool held = true;
+  bool heldFor(const Client& client) const override { return held && &bucket == &client.objects; }
+};
+
 // The isolated test can link before the object store supplies ListingProgress.
 struct TestProgress {
   std::set<std::string> seen;
@@ -89,6 +121,35 @@ void fails(kj::Promise<T> request, kj::WaitScope& wait) {
   throw std::runtime_error("invalid or unavailable state was accepted");
 }
 
+void writeErrors(kj::WaitScope& wait) {
+  for (const auto& id: {first, other}) {
+    Objects objects;
+    Client client{objects};
+    Exclusion exclusion(objects);
+    SetupStore store(client, exclusion);
+    client.rejectedWinner = encodeBucket({integration::FORMAT, id});
+    try {
+      integration::setup(store, tool).wait(wait);
+      throw std::runtime_error("a rejected PUT was mistaken for a lost answer");
+    } catch (const kj::Exception& error) {
+      expect(isStorageFailure(error) && !isWriteOutcomeUnknown(error), "changed definite storage failure");
+    }
+    expect(client.writes.size() == 1 && !client.markerReads && !store.localClusterId(),
+        "reconciled a definite failure against a concurrent winner");
+  }
+  Objects objects;
+  Client client{objects};
+  Exclusion exclusion(objects);
+  SetupStore store(client, exclusion);
+  client.loseAnswer = true;
+  try {
+    store.createOnce({integration::FORMAT, first}).wait(wait);
+    throw std::runtime_error("the store hid a lost answer");
+  } catch (const kj::Exception& error) {
+    expect(isStorageFailure(error) && isWriteOutcomeUnknown(error), "stripped the lost-answer detail");
+  }
+}
+
 #ifdef COWORKERD_TEST_REAL_MARKER
 void lostAnswer(kj::WaitScope& wait) {
   Objects objects;
@@ -96,7 +157,8 @@ void lostAnswer(kj::WaitScope& wait) {
   MemberFeatures writer{"tool", proposal.clusterId, {}, MemberFeatures::TOOL};
   Client client{objects};
   client.loseAnswer = true;
-  SetupStore store(client);
+  Exclusion exclusion(objects);
+  SetupStore store(client, exclusion);
   expect(!integration::setup(store, writer).wait(wait), "could not reconcile the lost create answer");
   expect(client.writes.size() == 1 && objects.size() == 1 &&
       decodeBucket(objects.at("cluster/bucket")) == proposal, "retried or changed the proposal");
@@ -110,7 +172,8 @@ void lostAnswer(kj::WaitScope& wait) {
 void fresh(kj::WaitScope& wait) {
   Objects objects;
   Client client{objects};
-  SetupStore store(client);
+  Exclusion exclusion(objects);
+  SetupStore store(client, exclusion);
   expect(!integration::setup(store, tool).wait(wait), "fresh setup failed");
   expect(client.writes == std::vector<std::string>{"cluster/bucket"} && objects.size() == 1,
       "setup wrote a legacy marker or another object");
@@ -142,14 +205,16 @@ void refuse(kj::WaitScope& wait) {
   for (auto name: {"cluster/format/1", "cluster/format/do-root-1", "cluster/unrelated", "cluster/bucket"}) {
     Objects objects{{name, "existing"}};
     Client client{objects};
-    SetupStore store(client);
+    Exclusion exclusion(objects);
+    SetupStore store(client, exclusion);
     auto before = objects;
     expect(integration::setup(store, tool).wait(wait) == BucketError::NONEMPTY, "nonempty cluster accepted");
     expect(objects == before && client.writes.empty(), "nonempty cluster touched");
   }
   Objects empty;
   Client client{empty};
-  SetupStore store(client);
+  Exclusion exclusion(empty);
+  SetupStore store(client, exclusion);
   for (auto id: {std::string(), std::string(31, '1'), std::string(32, 'G')}) {
     MemberFeatures missing{"tool", id, {}};
     expect(integration::setup(store, missing).wait(wait).has_value(), "unbound setup");
@@ -161,31 +226,81 @@ void refuse(kj::WaitScope& wait) {
   fails(store.registerOnce(feature("later", Feature::MAY_IGNORE)), wait);
 }
 
+void exclusiveSetup(kj::WaitScope& wait) {
+  Objects objects, another;
+  Client client{objects};
+  Exclusion exclusion(objects), wrong(another);
+  SetupStore reader(client), misdirected(client, wrong);
+  fails(integration::setup(reader, tool), wait);
+  fails(integration::setup(misdirected, tool), wait);
+  expect(!client.lists && client.writes.empty(), "unreserved setup reached storage");
+
+  SetupStore store(client, exclusion);
+  client.pauseListing = true;
+  auto start = integration::setup(store, tool);
+  expect(!start.poll(wait) && client.pending.get(), "did not suspend the dispatch check");
+  exclusion.held = false;
+  client.pending->fulfill();
+  fails(kj::mv(start), wait);
+  expect(client.writes.empty() && objects.empty(), "created after exclusion was lost");
+
+  // The fixture still owns the bucket after the caller goes away. A
+  // missing marker at that point does not settle the outstanding write.
+  exclusion.held = true;
+  client.delayDelivery = true;
+  {
+    auto cancelled = integration::setup(store, tool);
+    expect(!cancelled.poll(wait) && client.delayed.has_value(), "create was not in flight");
+  }
+  expect(integration::check(reader, Access::READ, node).wait(wait) == BucketError::MISSING,
+      "absent marker after cancellation was accepted");
+  expect(exclusion.heldFor(client) && objects.empty(), "caller released the bucket");
+  objects.emplace("cluster/bucket", *client.delayed);
+  expect(!integration::check(reader, Access::REWRITE, tool).wait(wait), "late create was not confirmed");
+  expect(client.writes.size() == 1, "replayed a delayed create");
+}
+
 void lateChanges(kj::WaitScope& wait) {
+  for (auto name: {"cluster/format/1", "cluster/format/do-root-1", "cluster/features/optional", "cluster/unrelated"}) {
+    Objects objects;
+    Client client{objects};
+    Exclusion exclusion(objects);
+    SetupStore store(client, exclusion);
+    client.pauseListing = true;
+    auto start = integration::setup(store, tool);
+    expect(!start.poll(wait) && client.pending.get(), "did not suspend createOnce");
+    objects[name] = "intervening entry";
+    client.pending->fulfill();
+    expect(start.wait(wait) == BucketError::NONEMPTY, "late cluster entry was ignored");
+    expect(client.writes.empty() && objects.size() == 1 && objects.contains(name), "created beside another entry");
+  }
+
+  // A change observed after the PUT must still fail the writer check.
   for (auto name: {"cluster/format/1", "cluster/format/do-root-1", "cluster/features/optional"}) {
     Objects objects;
     Client client{objects};
-    SetupStore store(client);
-    client.pauseCreate = true;
-    auto start = integration::setup(store, tool);
-    expect(!start.poll(wait) && client.pending.get(), "did not pause between list and create");
+    Exclusion exclusion(objects);
+    SetupStore store(client, exclusion);
     bool optional = std::string_view(name).starts_with("cluster/features/");
-    objects[name] = optional ? encodeFeature(feature("optional", Feature::MAY_IGNORE)) : "legacy";
-    client.pending->fulfill();
-    expect(start.wait(wait).has_value(), "setup skipped the final writer check");
+    client.afterCreate = [&] {
+      objects[name] = optional ? encodeFeature(feature("optional", Feature::MAY_IGNORE)) : "legacy";
+    };
+    expect(integration::setup(store, tool).wait(wait).has_value(), "skipped the final setup check");
     expect(integration::check(store, Access::REWRITE, tool).wait(wait).has_value(), "retry ignored a late change");
     expect(integration::check(store, Access::READ, node).wait(wait).has_value() == !optional, "legacy or optional");
-    expect(integration::check(store, Access::HASHED_OBJECT, node).wait(wait).has_value(), "unsafe hash reader");
   }
 
   Objects objects;
   Client client{objects};
-  SetupStore store(client);
+  Exclusion exclusion(objects);
+  SetupStore store(client, exclusion);
   expect(!integration::setup(store, tool).wait(wait), "failed to prepare feature check");
   objects["cluster/features/optional"] = encodeFeature(feature("optional", Feature::MAY_IGNORE));
   objects["cluster/features/required"] = encodeFeature(feature("required", Feature::MUST_UNDERSTAND));
   expect(integration::check(store, Access::READ, node).wait(wait) == BucketError::UNKNOWN_FEATURE,
       "required feature on the next page was missed");
+  expect(integration::check(store, Access::HASHED_OBJECT, node).wait(wait) == BucketError::UNKNOWN_FEATURE,
+      "hashed reader skipped an unknown required feature");
   MemberFeatures capable{"node", first, {"required", "optional"}};
   expect(!integration::check(store, Access::REWRITE, capable).wait(wait), "known features rejected");
   objects["cluster/features/required"] = objects["cluster/features/optional"];
@@ -259,7 +374,8 @@ void races(kj::WaitScope& wait) {
     if (std::min(at('a'), at('b')) > std::min(at('L'), at('R'))) continue;
     Objects objects;
     Client clients[] = {{objects}, {objects}};
-    SetupStore stores[] = {SetupStore(clients[0]), SetupStore(clients[1])};
+    Exclusion exclusion(objects);
+    SetupStore stores[] = {SetupStore(clients[0], exclusion), SetupStore(clients[1], exclusion)};
     const MemberFeatures members[] = {tool, rival};
     std::optional<kj::Promise<std::optional<BucketError>>> calls[2];
     for (char event: order) {
@@ -304,6 +420,8 @@ int main() {
 #endif
   fresh(wait);
   refuse(wait);
+  writeErrors(wait);
+  exclusiveSetup(wait);
   lateChanges(wait);
   featureCursors(wait);
   races(wait);

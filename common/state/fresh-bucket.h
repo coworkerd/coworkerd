@@ -24,19 +24,39 @@ inline constexpr uint64_t FORMAT = 0x70000001;
 kj::Promise<std::optional<BucketError>> setup(MarkerStore&, MemberFeatures);
 kj::Promise<std::optional<BucketError>> check(MarkerStore&, Access, MemberFeatures);
 
+// The fixture must isolate this exact bucket before setup starts. Allow
+// only competing initializers until every outstanding PUT is settled,
+// including after cancellation or a lost answer. If that cannot be proved,
+// keep the bucket isolated and discard it. The owner lives outside all
+// setup calls. No LIST plus conditional PUT can lock a whole prefix.
+template <typename Objects>
+class SetupExclusion {
+public:
+  virtual ~SetupExclusion() = default;
+  virtual bool heldFor(const Objects&) const = 0;
+};
+
 // For the setup tool, with ObjectStore or an in-memory store. It can write
 // exactly one kind of object and has no node data directory. Nodes supply
 // their own MarkerStore with a durable local binding to check().
 template <typename Objects, typename Progress = ListingProgress>
 class SetupStore final: public MarkerStore {
 public:
+  // A reader has no authority to initialize a bucket.
   explicit SetupStore(Objects& objects): objects(objects) {}
+  SetupStore(Objects& objects, const SetupExclusion<Objects>& exclusion)
+      : objects(objects), exclusion(&exclusion) {}
 
   kj::Promise<bool> clusterEmpty() override {
+    requireExclusion();
     co_return !(co_await objects.hasAny(clusterPrefix()));
   }
   kj::Promise<bool> createOnce(Bucket bucket) override {
-    // The marker reader resolves a lost answer. Do not replay the PUT.
+    // Recheck at dispatch in case another entry appeared while suspended.
+    // Only external isolation protects the interval through completion.
+    if (!(co_await clusterEmpty())) co_return false;
+    requireExclusion();
+    // Preserve the transport's write-outcome detail for the marker reader.
     auto result = co_await objects.createOnce(key(Marker::BUCKET), encodeBucket(bucket));
     co_return result.created;
   }
@@ -82,7 +102,12 @@ public:
 
 private:
   Objects& objects;
+  const SetupExclusion<Objects>* exclusion = nullptr;
   std::optional<std::string> pinned;
+
+  void requireExclusion() const {
+    requireStorage(exclusion && exclusion->heldFor(objects), "bucket setup requires exclusive access");
+  }
 };
 
 }  // namespace coworkerd::state::integration
