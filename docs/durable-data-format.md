@@ -111,7 +111,7 @@ count intact even if it precedes acceptance. Fill any missing slots under 6.3.
   while several databases keep sending commits.
 - Commits waiting for confirmation are bounded (bytes, count and time). At the bound, new writes are refused before they commit. Ordinary traffic reaches this bound when partners acknowledge more slowly than commits arrive for that long, or cannot be reached at all.
 - Commits that are confirmed but not yet in the bucket are bounded per node as well (bytes). At the bound, new writes are refused before they commit. Ordinary traffic reaches this bound only while the bucket cannot be reached, or takes uploads more slowly than commits arrive, for that long.
-- A failed or interrupted flush keeps its byte charge until recovery can account for it. First settle the old writes or ensure they can no longer reach disk. For each database, term and commit number, a surviving record keeps one charge for its actual size until covered by the bucket or durably discarded under the following rule. Without coverage, release the charge only once and only on proof that the record is absent and was never confirmed, sent or uploaded. Uncertainty keeps the charge. A late callback cannot release a later reservation.
+- A failed or interrupted flush keeps its byte charge until recovery can account for it. First settle the old writes or ensure they can no longer reach disk. Charge each surviving record once for its actual size until the bucket covers it, the owner durably invalidates an unpublished suffix or permanent deletion ends the obligation as described below. Uncertainty keeps the charge. A late callback cannot release a later reservation.
 - Local flushes may run concurrently and reach disk out of order. A suffix can become impossible
   to publish if a required predecessor is proven lost from the recoverable history or a different
   immutable facet binding won the number. Stop the old stream and settle or fence all its writes,
@@ -136,12 +136,25 @@ count intact even if it precedes acceptance. Fill any missing slots under 6.3.
   resolve the update before relying on earlier proof that the record stayed local.
   A permanent deletion mark rules out a live binding for that exact facet number.
   The old owner may still retire a missing, unexposed suffix under these same checks
-  when the entire preceding prefix was already covered and has no outstanding charge.
-  The mark alone proves neither coverage nor non-exposure. The number stays deleted.
+  with independent proof that the bucket covered the entire preceding prefix.
+  Verified publication by a partner settles any remaining charges for that prefix
+  once, even if the owner missed the reply and cleanup has removed the files.
+  Neither a partner's flush acknowledgement nor deletion proves publication.
+  Only the unpublished suffix is invalidated. The facet number stays deleted.
   For a live database, resume writes only in a later open term, at the number immediately after the
   recovered prefix. An owner keeping the shard follows the term change in 6.1, uploading the
   preserved prefix before opening the next term. If another binding won, its number belongs to
   that binding alone. Creating the intended facet requires a fresh database number (section 2).
+- Permanent deletion can settle the owner's outstanding charges even when exposure is
+  uncertain. Close admission, settle or fence writes, sends and uploads, and wait for
+  all users of the record bytes to release them. Verify the permanent mark for that
+  exact facet number (2.1) or deletion of its namespace (10), which covers the root
+  and all facets. Persist the settlement for this database, term and last position,
+  keeping the term closed and preserving evidence of possible exposure. Only then
+  release the remaining charges once. On a lost reply keep the stream closed and
+  the charges in place until the same decision is verified, including after restart.
+  This settles accounts only. It grants no confirmation, upload notice or takeover
+  vote and never invalidates an exposed write.
 - Uploading is not on this path. Once an upload is in the bucket, the owner tells the partners "uploaded up to here" and they drop that part. An owner that has the store's answer for a file holding a commit, while its epoch has not expired (6.5), counts that commit as confirmed as well. A file that reaches the bucket after its owner was replaced confirms nothing: the commits a successor's listing reaches when it opens the database are the history it continues, and its cut marker decides about a file that arrives after that (6.5). Before a commit that sets an alarm first reaches the bucket in any file, its hint is in the bucket (section 11). A partner uploading on its own first writes a hint due at once for each object whose own database it uploads commits of. A partner remembers which databases it holds or uploaded commits of in a term until the notice covers them or a later term of the shard is open.
 - A partner that does not get this notice for 3 upload intervals (90 seconds) uploads what it holds itself: in small logs that each fit one request, under the name the records' term gives, created only if absent, and "exists already" counts as success. A partner whose disk is full takes no more records and uploads at once. Partners never merge, never write snapshots and never delete from the bucket.
 - The logs of a database go up in order, whoever uploads them: a log is created only after the create of the one before it has succeeded, or after the uploader was told that everything before it is in the bucket. So the bucket never holds a commit of a term without the commits before it, and an upload that stopped half-way leaves no gap for a reader to meet (section 3, rule 6).
@@ -357,6 +370,26 @@ read lowers the default enough.
 | A partner about to restart or leave | It tells the owners whose partner it is before it stops. An owner that cannot collect its confirmations without it changes partners at once (6.1) instead of waiting for the silence time; an owner that still can does nothing. After that time of stable reachability it can fill a vacancy in a new term. A process that ends without telling falls under the silence rule |
 | Not back in time | As in 6.3 |
 
+Apply each stop notice to its sender. If enough partners remain when it arrives,
+a later loss of another connection follows the silence rule in 6.3. For that
+decision exclude the stopping partner at once and each silent partner only after
+its own interval. A duplicate notice cannot start a change. A fresh notice that
+leaves too few reachable partners to confirm triggers the change at once, even when idle.
+
+Before giving up shards, stop confirmations and new acquisitions, then settle or
+fence outstanding changes of ownership and partners. Include every term that gained
+authority before the fence, even if it opened after departure began. Process that
+stable set in pages. Check each release against the highest term. If a term changed
+or a reply was lost, establish what still needs draining and releasing before proceeding.
+Every permanent departure follows the order below, including after a restart.
+
+Only the returning, unretired holder of the original node id and data directory
+can answer for its own open, unreleased term without partners (6.3, step 4).
+Verify the identity and term on every path. Recheck the current lease before each write.
+An unopened proposal cannot stand in for the last open term. If a successor wins
+during return, the old holder completes its upload and release under the old term.
+Only a new open term that still passes 6.1 grants authority to write.
+
 The upload and handover duties in sections 4 and 6 apply while the namespace exists.
 Once deletion is proven under section 10, settle the records locally even during
 recovery. Departure need not wait for removal of the registration.
@@ -425,8 +458,11 @@ Commit numbering continues and the checksum checks in section 3 still apply.
   prove a complete single-commit LTX file fits the conditional request limit, even with
   no partners. Use its encoded size or a safe upper bound for every permitted encoder,
   including the header, pages, index and trailer. Both limits admit equality. A missing
-  or overflowing bound cannot establish a fit. The check uses the same encoding and
-  request limits as the uploaders (9.4, 12).
+  or overflowing bound cannot establish a fit. A peer byte count alone proves no
+  encoded bound. Even an empty page set needs the file overhead. If the size is
+  missing, derive a safe bound from the proposed write or refuse it before commit.
+  Admission and both uploaders use the same effective conditional request limit
+  (9.4, 12). Changing the peer limit alone leaves that limit unchanged.
 
 ## 9. How the format stays stable
 
@@ -458,8 +494,8 @@ Local files; the protocol and the tail log between owner and partners, which onl
   and require a new sink even on the same connection.
 - For every commit still owed to the bucket, the owner or partner must be able to encode it
   alone as a small log within one conditional request (sections 8 and 12), including after
-  restart. An unchanged peer record limit does not guarantee this. Before changing encoders or
-  request limits, establish this for all outstanding records and all writes admitted through
+  restart. An unchanged peer record limit does not guarantee this. Before changing encoders, peer
+  limits or request limits, establish this for all outstanding records and all writes admitted through
   the switch, including flushes still in flight. Otherwise stop admission, settle those writes
   and upload them before switching. If recovery cannot produce a fitting encoding, keep the
   record. A partner cannot answer `finish` until it has proof of publication. Confirmed
