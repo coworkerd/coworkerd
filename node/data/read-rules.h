@@ -134,6 +134,8 @@ struct ListedFile {
   uint64_t lastModifiedUnixMs, pageDateUnixMs;
 
   Retention age(uint64_t period) const {
+    // Zero retention skips the wait. The caller must still confirm the witness.
+    if (!period) return Retention::EXPIRED;
     if (!lastModifiedUnixMs || pageDateUnixMs < lastModifiedUnixMs) return Retention::UNKNOWN;
     return pageDateUnixMs - lastModifiedUnixMs >= period ? Retention::EXPIRED : Retention::KEPT;
   }

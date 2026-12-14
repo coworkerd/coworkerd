@@ -867,6 +867,40 @@ void singlePublication() {
       result.front().range == Retention::KEPT, "early deletion using an excluded merge");
 }
 
+void clocklessPublication() {
+  using enum Retention;
+  const ListedFile page[]{{small(64, 65), 10, 500}};
+  for (auto file : {merge(1, 128), image(128)}) {
+    const ListedFile reversed{file, 10, 9};
+    check(reversed.age(0) == EXPIRED && reversed.age(1) == UNKNOWN,
+        "clock validation depended on the wrong retention period");
+    for (uint64_t period : {0u, 100u}) {
+      CoverageState carry{};
+      carry.retentionMs = period;
+      auto& slot = file.kind == File::MERGED_LOG ? carry.merged : carry.snapshot;
+      slot = ListedFile{file};  // The newly published object has no listing page yet.
+      auto proof = coveredFiles(page, t1, carry);
+      auto expected = period ? UNKNOWN : EXPIRED;
+      check(proof.size() == 1 && proof[0].obsolete == page[0].file &&
+          proof[0].range == expected && proof[0].endpoint == expected &&
+          proof[0].replacement.file == file && proof[0].contributors.size() == 1,
+          "wrong age or missing witness for a direct publication");
+      const auto& witness = proof[0].contributors.front();
+      check(witness.file == file && !witness.lastModifiedUnixMs && !witness.pageDateUnixMs &&
+          witness.age(period) == expected, "publication borrowed the victim's clock");
+    }
+  }
+  CoverageState partial{};
+  partial.retentionMs = 0;
+  partial.merged = ListedFile{merge(65, 128)};
+  auto tail = coveredFiles(page, t1, partial);
+  check(tail.size() == 1 && tail[0].range == KEPT && tail[0].endpoint == EXPIRED,
+      "zero retention bypassed a hole in physical coverage");
+  partial.cutChain = {cut(100, t2)};
+  partial.cursor.reset();
+  check(coveredFiles(page, t2, partial).empty(), "zero retention bypassed a higher cut");
+}
+
 // Two passes replay the same captured names. The first pass fixes every
 // line before deciding whether an old log can be omitted without a trace.
 void interruptedCleanup() {
@@ -1683,6 +1717,7 @@ void writers() {
 int main() try {
   delayedSnapshotCut();
   singlePublication();
+  clocklessPublication();
   choices();
   lines();
   checksums();
