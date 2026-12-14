@@ -100,9 +100,17 @@ public:
   virtual CommitBudget available(const Database&) const = 0;
   virtual std::variant<std::unique_ptr<GrowthHold>, Refusal> hold(const Database&, uint64_t growth) = 0;
   // Publishes a reduced final database size on commit (shrink/reset) while
-  // retaining the previous charge on rollback. Default returns a no-op hold
-  // for fakes that only model positive growth.
-  virtual std::unique_ptr<GrowthHold> holdFinalBytes(const Database&, uint64_t finalBytes);
+  // retaining the previous charge on rollback. Returns Refusal::OBJECT_SIZE if
+  // the object was absorbed into cold balance and requires restore/retry first.
+  // Default returns a no-op hold for fakes that only model positive growth.
+  virtual std::variant<std::unique_ptr<GrowthHold>, Refusal> holdFinalBytes(
+      const Database&, uint64_t finalBytes);
+};
+// Pins a verified object in memory so background cold-object absorption cannot
+// fold or drop it between available() and reserveCommit().
+class VerificationPin {
+public:
+  virtual ~VerificationPin() = default;
 };
 struct ReservedCommit {
   std::unique_ptr<GrowthHold> growth;
@@ -147,6 +155,8 @@ public:
     size_t trackedObjects = 0;
     uint64_t databaseTableTouches = 0;
     uint64_t evictedDatabaseTableTouches = 0;
+    uint64_t objectTableTouches = 0;
+    uint64_t namespaceIndexTouches = 0;
   };
 
   explicit GrowthAccount(GrowthLimits limits = {});
@@ -157,6 +167,10 @@ public:
   // Installs a namespace -> tenant binding in O(1) expected time without
   // touching unrelated databases (immutable once bound per bucket-format §9).
   void bindNamespace(std::string namespaceId, std::string tenant);
+  // Settles and removes a deleted namespace under bucket-format §9 (resident,
+  // evicted, and absorbed cold bytes for that namespace only, leaving sibling
+  // namespaces of the same tenant intact). Throws if active holds remain.
+  void removeNamespace(const std::string& namespaceId);
   // Ordinary traffic reaches quotaBytes when many individually small databases
   // of a tenant grow together (0 means unlimited).
   void setTenantQuota(std::string tenant, uint64_t quotaBytes);
@@ -174,36 +188,46 @@ public:
   // that database's exact prior evicted charge once without touching siblings.
   void reopenEvictedDatabase(const Database&, uint64_t bytes);
   // Folds completely idle evicted objects of `tenant` (zero resident databases
-  // and zero active growth/shrink holds) out of per-object/per-database tables
-  // into the tenant's dedicated `absorbedCold` baseline (separate from remote
-  // estimates) so tables remain bounded. While `absorbedCold > 0`, any object
-  // not currently verified in memory is blocked from positive growth until its
-  // complete live database set is restored via `restoreAbsorbedObject` or
-  // `loadVerifiedObject` (ruling 32).
+  // and zero active growth/shrink/verification pins) out of per-object/per-database
+  // tables into per-namespace and per-tenant `absorbedCold` balances (separate
+  // from remote estimates) with bounded per-namespace identity summaries and a
+  // monotonic `coldVersion` that survives cleanup.
   void absorbIdleColdObjects(const std::string& tenant);
+  // Monotonic per-namespace cold-absorption version surviving cleanup (0 if unbound).
+  // Capture before reading a cold object's bucket image and pass to restoreAbsorbedObject().
+  uint64_t coldVersion(const std::string& namespaceId) const;
   // Restores a cold object whose databases were previously absorbed into the
-  // tenant's `absorbedCold` baseline back into verified per-object/per-database
-  // tracking (moving those exact bytes from `absorbedCold` into `evicted` once;
-  // idempotent once verified).
-  void restoreAbsorbedObject(const Object& object,
-      const std::vector<std::pair<uint32_t, uint64_t>>& absorbedDatabases);
+  // namespace's `absorbedCold` balance back into verified per-object/per-database
+  // tracking. Validates against `expectedColdVersion` (surviving cleanup) and
+  // the namespace's bounded absorbed identity summary. Returns false without
+  // mutating balances if the version is stale or the object is not absorbed.
+  [[nodiscard]] bool restoreAbsorbedObject(const Object& object,
+      const std::vector<std::pair<uint32_t, uint64_t>>& absorbedDatabases,
+      uint64_t expectedColdVersion);
   // Installs a verified complete live database set for an object that was NOT
-  // part of this node's `absorbedCold` baseline (e.g., a brand-new empty object
-  // or a cold shard taken over from another node), without debiting `absorbedCold`.
+  // part of this node's absorbed cold balance (e.g., a brand-new empty object
+  // or a cold shard taken over from another node, including after registering
+  // a single root database on takeover), without debiting `absorbedCold`.
   void loadVerifiedObject(const Object& object,
       const std::vector<std::pair<uint32_t, uint64_t>>& liveDatabases);
+  // Pins a verified (or non-absorbed) object so absorbIdleColdObjects() cannot
+  // absorb it between available() and reserveCommit(). Returns nullptr if the
+  // object's namespace has absorbed cold bytes and the object is unverified.
+  std::unique_ptr<VerificationPin> pinVerifiedObject(const Object& object);
 
   uint64_t databaseBytes(const Database&) const;
   uint64_t objectBytes(const Object&) const;
   uint64_t reservedObjectBytes(const Object&) const;
   uint64_t localTenantBytes(const std::string& tenant) const;
   uint64_t absorbedColdTenantBytes(const std::string& tenant) const;
+  uint64_t absorbedColdNamespaceBytes(const std::string& namespaceId) const;
   uint64_t reservedTenantBytes(const std::string& tenant) const;
   Stats stats() const;
 
   CommitBudget available(const Database&) const override;
   std::variant<std::unique_ptr<GrowthHold>, Refusal> hold(const Database&, uint64_t growth) override;
-  std::unique_ptr<GrowthHold> holdFinalBytes(const Database&, uint64_t finalBytes) override;
+  std::variant<std::unique_ptr<GrowthHold>, Refusal> holdFinalBytes(
+      const Database&, uint64_t finalBytes) override;
 
 private:
   struct State;
