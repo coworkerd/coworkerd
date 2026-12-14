@@ -2723,6 +2723,34 @@ void trimFailureAfterFlush(kj::WaitScope& wait) {
   KJ_REQUIRE(io.appends == 2 && io.bucket.size() == 2 && io.durable.empty() && !io.settlements);
 }
 
+void lostDiscardAfterFlush(kj::WaitScope& wait) {
+  Fake io;
+  PartnerLimits limits;
+  limits.assemblyCount = 1;
+  PartnerLog log("peer", io, 30000, io.limit, io, limits);
+  Record seventh{7};
+  seventh.proven = true;
+  io.evidence.hold = true;
+  auto write = seventh.send(log);
+  KJ_REQUIRE(!write.poll(wait) && io.durable.size() == 1 && io.unsynced.empty());
+  io.status = PartnerNamespace::MARKED_DELETED;
+  io.loseDiscardReply = true;
+  fails(log.tick(1), wait, "lost discard reply");
+  KJ_REQUIRE(io.rows.empty() && io.discardRequests == 1 && io.discards == 1);
+  io.evidence.release();
+  fails(kj::mv(write), wait, "unsettled deleted write");
+  KJ_REQUIRE(!io.settlements && !log.activity().retainedAppends && !log.activity().retainedBytes);
+  KJ_REQUIRE(log.activity().liveStreams == 1);
+  auto object = onShard(tenantB.number);
+  object.namespaceId = tenantB.namespaceId;
+  Database other{object, 7};
+  confirmed(Record{1, other, old, tenantB.number}.send(log, 2).wait(wait), 1, other);
+  io.loseDiscardReply = false;
+  log.tick(3).wait(wait);
+  KJ_REQUIRE(io.discardRequests == 2 && io.discards == 1 && !log.activity().liveStreams);
+  KJ_REQUIRE(io.durable.size() == 1 && io.bucket.empty());
+}
+
 void liveWorker(kj::WaitScope& wait) {
   for (bool erase : {false, true}) {
     Fake io;
@@ -3551,6 +3579,7 @@ int main() {
   fullBeforeDeletionTick(wait);
   unresolvedWorker(wait);
   trimFailureAfterFlush(wait);
+  lostDiscardAfterFlush(wait);
   liveWorker(wait);
   reuseAfterBarrier(wait);
   pressureBeforeLookup(wait);
