@@ -1380,7 +1380,8 @@ struct SuffixDisk final : SuffixRecovery {
   std::map<uint64_t, Commit> wal;
   std::optional<UnpublishedSuffix> retired;
   bool known = false, conflict = false, loseReply = false, valid = false;
-  bool liveFacet = false;
+  bool liveFacet = false, alreadyCovered = false;
+  std::optional<FacetKey> permanentMark;
   bool gated = false;
   std::vector<Disk::Gate> gates;
   std::string order;
@@ -1407,6 +1408,7 @@ struct SuffixDisk final : SuffixRecovery {
   }
   kj::Promise<PrefixEvidence> retainedPrefix(UnpublishedSuffix suffix) override {
     return step(suffix, 'B').then([this]() -> PrefixEvidence {
+      if (permanentMark) return {false, liveFacet, permanentMark, alreadyCovered};
       for (uint64_t n = 1; n < expected.first; ++n) {
         if (!local.contains(n) && !bucket.contains(n)) return {false, false};
       }
@@ -1426,7 +1428,8 @@ struct SuffixDisk final : SuffixRecovery {
   kj::Promise<bool> verifyPrefix(UnpublishedSuffix suffix) override {
     return step(suffix, 'V').then([this]() {
       return valid && retired && local.lower_bound(expected.first) == local.end() &&
-          (expected.first == 1 || local.contains(expected.first - 1));
+          (expected.first == 1 || local.contains(expected.first - 1) ||
+              (permanentMark && alreadyCovered));
     });
   }
 };
@@ -1948,6 +1951,9 @@ void recoveredPublication(kj::WaitScope& wait) {
     owner.land(1, wait);
     owner.land(0, wait);
     KJ_REQUIRE(!a.poll(wait) && !b.poll(wait) && owner.sent.empty());
+    Publisher early(disk, journal, binding);
+    KJ_REQUIRE(!early.upload(*owner.budget, journal.at(1).position).wait(wait));
+    KJ_REQUIRE(early.order.empty());
   }
   auto node = makeNodeUploadBudget(2 * recordSize);
   replay(*node, journal);
@@ -2087,6 +2093,65 @@ void suffixAfterConflict(kj::WaitScope& wait) {
   KJ_REQUIRE(reply.wait(wait) == yes && fresh.live(replacement));
   KJ_REQUIRE(registry.entries.at(facet.number) == winner && !fresh.live(facet));
   KJ_REQUIRE(fresh.local.at(0).number == 1 && fresh.local.at(0).preChecksum == 0);
+}
+
+void deletedAfterTakeover(kj::WaitScope& wait) {
+  RegistryDisk::Registry registry;
+  RegistryDisk old(registry);
+  registry.entries.emplace(facet.number, old.wanted);
+  auto node = makeNodeUploadBudget(recordSize);
+  {
+    auto log = makeLog(old, record(2), facet, 0, limits, node.get(), old.live(facet));
+    auto a = append(log, writePage());
+    old.land(0, wait);
+    log.uploaded(file(facet, first, 1));
+    KJ_REQUIRE(a.wait(wait) == yes && old.notices.at("p").back() == 1);
+    auto b = append(log, writePage('b'));
+    old.flushes.at(1)->reject(KJ_EXCEPTION(FAILED, "missing tail"));
+    KJ_REQUIRE(b.wait(wait) == no && old.sent.at("p").size() == 1);
+    old.lease = false;
+  }
+  auto check = node->interrupted(facet, first, 2);
+  KJ_REQUIRE(bool(check));
+  SuffixDisk disk({facet, first, 2, 2});
+  disk.known = disk.valid = true;
+  disk.local.insert(1);
+  // A successor requests deletion. Neither the request, a negative
+  // lookup nor loss of files in a sweep proves permanent deletion.
+  registry.unexcludedRequests.insert(8);
+  KJ_REQUIRE(!node->discardSuffix(disk.expected, disk).wait(wait));
+  disk.local.clear();
+  KJ_REQUIRE(!node->discardSuffix(disk.expected, disk).wait(wait));
+  disk.alreadyCovered = old.notices.at("p").back() == 1;
+  Database replacement{facet.object, 9};
+  disk.permanentMark = FacetKey{replacement, true};
+  KJ_REQUIRE(!node->discardSuffix(disk.expected, disk).wait(wait));
+  disk.permanentMark = FacetKey{facet, false};
+  KJ_REQUIRE(!node->discardSuffix(disk.expected, disk).wait(wait));
+  registry.deleted.insert(8);
+  registry.entries.emplace(9, old.wanted);
+  disk.permanentMark = FacetKey{facet, registry.deleted.contains(8)};
+  disk.alreadyCovered = false;
+  KJ_REQUIRE(!node->discardSuffix(disk.expected, disk).wait(wait));
+  KJ_REQUIRE(!disk.retired && !node->reserve(root, nextTerm, 1));
+  disk.alreadyCovered = true;
+  // A contrary local debt cannot be cleared by a permanent mark.
+  auto disputed = makeNodeUploadBudget(2 * recordSize);
+  disputed->recover(facet, first, 1, recordSize, true);
+  disputed->recover(facet, first, 2, recordSize, false, RecoveryExposure::NEVER_EXPOSED);
+  KJ_REQUIRE(!disputed->discardSuffix(disk.expected, disk).wait(wait));
+  KJ_REQUIRE(!disk.retired && !disputed->reserve(root, first, 1));
+  Recovery probe(check);
+  probe.quiet = true;
+  auto retire = node->reconcile(check, probe, disk).eagerlyEvaluate(nullptr);
+  wait.poll();
+  probe.reads.at(0)->fulfill();
+  retire.wait(wait);
+  KJ_REQUIRE(disk.retired == disk.expected && !node->reserve(facet, first, 1));
+  KJ_REQUIRE(!node->discardSuffix(disk.expected, disk).wait(wait));
+  KJ_REQUIRE(!old.live(facet) && old.live(replacement));
+  auto free = node->reserve(replacement, nextTerm, recordSize);
+  KJ_REQUIRE(bool(free) && !node->reserve(root, nextTerm, 1));
 }
 
 void deleteWhileLeased(kj::WaitScope& wait) {
@@ -2641,6 +2706,7 @@ int main() {
   refusalAndProof(wait);
   facetRegistration(wait);
   registrationProof(wait);
+  deletedAfterTakeover(wait);
   deleteWhileLeased(wait);
   competingCreate(wait);
   independentFacets(wait);

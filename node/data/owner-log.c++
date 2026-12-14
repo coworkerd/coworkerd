@@ -299,7 +299,8 @@ public:
       if (!pending()) co_return false;
     }
     auto proof = co_await publisher.publishable(record);
-    if (!proof.recoverable || (record.database.number && !proof.liveFacetBinding)) co_return false;
+    if (!proof.recoverable || proof.permanentMark ||
+        (record.database.number && !proof.liveFacetBinding)) co_return false;
     {
       std::lock_guard lock(mutex);
       auto* debit = pending();
@@ -395,11 +396,20 @@ private:
     if (reason != SuffixProof::PREDECESSOR_LOST &&
         !(reason == SuffixProof::FACET_CONFLICT && suffix.database.number != 0)) co_return false;
     auto prefix = co_await disk.retainedPrefix(suffix);
-    if (!prefix.recoverable) co_return false;
-    if (suffix.database.number && suffix.first > 1 &&
-        (!prefix.liveFacetBinding || reason == SuffixProof::FACET_CONFLICT)) co_return false;
+    if (prefix.permanentMark) {
+      auto& mark = *prefix.permanentMark;
+      if (!suffix.database.number || !mark.deleted || mark.database != suffix.database ||
+          prefix.liveFacetBinding || !prefix.alreadyCovered) co_return false;
+    } else {
+      if (!prefix.recoverable) co_return false;
+      if (suffix.database.number && suffix.first > 1 &&
+          (!prefix.liveFacetBinding || reason == SuffixProof::FACET_CONFLICT)) co_return false;
+    }
     {
       std::lock_guard lock(mutex);
+      // A permanent mark cannot stand in for coverage of any earlier
+      // outstanding charge. Only the proven missing tail can be retired.
+      if (prefix.permanentMark && accounts.at(id).charges.begin()->first != suffix.first) co_return false;
       // A lost discard reply may mean the on-disk fence already exists.
       // Keep this term closed while recovery retries the same suffix.
       accounts.at(id).sealed = true;

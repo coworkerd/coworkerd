@@ -100,6 +100,12 @@ struct PrefixEvidence {
   // Required for a nonempty retained facet prefix. Verify the exact
   // immutable number, parent and name and resolve deletion under §2.
   bool liveFacetBinding;
+  // An exact permanent mark ends publication for this number. An old
+  // owner can still retire an unpublished missing tail if the retained
+  // prefix was already covered before cleanup. An unresolved request
+  // or a missing directory is not evidence of either fact.
+  std::optional<FacetKey> permanentMark = std::nullopt;
+  bool alreadyCovered = false;
 };
 
 class SuffixRecovery {
@@ -119,7 +125,8 @@ public:
   // Repeating invalidation of that same range must be idempotent.
   virtual kj::Promise<void> invalidate(UnpublishedSuffix) = 0;
   // Verify the recovered image excludes these changes, includes the valid
-  // prefix and cannot resurrect the invalidated suffix after restart.
+  // prefix and cannot resurrect the invalidated suffix after restart. A
+  // permanently deleted facet must stay closed without replaying its files.
   virtual kj::Promise<bool> verifyPrefix(UnpublishedSuffix) = 0;
 };
 
