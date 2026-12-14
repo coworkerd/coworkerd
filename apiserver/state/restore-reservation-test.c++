@@ -297,6 +297,8 @@ void receipts(kj::WaitScope& wait) {
   refuses(c.reserve(), wait, "operation still belongs to Y");
   b.abandon("other");
   refuses(c.reserve(request, binding.reservation), wait, "continued old copy after release");
+  check(!b.latest().databases.contains("copy") && b.names.draws.size() == 2 && b.selections == 2,
+      "a stale continuation created a fresh reservation");
   auto fresh = c.reserve().wait(wait);
   auto again = c.reserve().wait(wait);
   check(!fresh.active && fresh.reservation.target == again.reservation.target &&
