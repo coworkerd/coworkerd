@@ -34,8 +34,10 @@ test('outbound tenant records persist, validate and expose only authorized confi
     }
     if (url.searchParams.has('list-type')) {
       const prefix = url.searchParams.get('prefix');
-      const entries = [...objects].filter(([key]) => key.startsWith(prefix)).map(([key, value]) =>
-        `<Contents><Key>${key}</Key><Size>${value.length}</Size><LastModified>${new Date().toISOString()}</LastModified></Contents>`).join('');
+      const entries = [...objects].filter(([key]) => key.startsWith(prefix))
+        .sort(([a], [b]) => Buffer.compare(Buffer.from(a), Buffer.from(b)))
+        .map(([key, value]) =>
+          `<Contents><Key>${key}</Key><Size>${value.length}</Size><LastModified>${new Date().toISOString()}</LastModified></Contents>`).join('');
       return reply(response, 200, `<ListBucketResult><IsTruncated>false</IsTruncated>${entries}</ListBucketResult>`);
     }
     if (request.method === 'PUT') {
