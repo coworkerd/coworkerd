@@ -1049,6 +1049,37 @@ void oneDiscoverySlot(kj::WaitScope& wait) {
   }
 }
 
+void discoveryAfterDurableTrim(kj::WaitScope& wait) {
+  Fake io;
+  io.pageSizeLimit = 1;
+  io.closed = true;
+  io.fences = {{shard, old}, {tenantB, old}};
+  auto object = onShard(tenantB.number);
+  object.namespaceId = tenantB.namespaceId;
+  Database first{object, 0}, second{object, 1};
+  for (auto& r : {Record{1}, Record{1, first, old, tenantB.number}, Record{1, second, old, tenantB.number}})
+    io.save({r.database, r.shardNumber, old, 1, 0, r.post, {100, pageSize, r.frames}});
+  PartnerLimits limits;
+  limits.pendingScopes = 1;
+  PartnerLog log("peer", io, 30000, io.limit, io, limits);
+  io.create.hold = true;
+  auto leaving = log.leavePermanently();
+  KJ_REQUIRE(!leaving.poll(wait) && io.create.waiting.size() == 1 && io.attempts.front().database == db);
+  io.trimReply.hold = true;
+  auto notice = log.uploaded({first, tenantB.number, old, 1}, 1);
+  KJ_REQUIRE(!notice.poll(wait) && io.durable.size() == 2);
+  io.trimReply.hold = io.create.hold = false;
+  log.tick(2).wait(wait);
+  wait.poll();
+  KJ_REQUIRE(io.bucket.size() == 1 && io.bucket.front().first.database == second);
+  KJ_REQUIRE(io.scopedVisits == 1 && !notice.poll(wait) && !leaving.poll(wait));
+  io.trimReply.release();
+  notice.wait(wait);
+  io.create.release();
+  leaving.wait(wait);
+  KJ_REQUIRE(io.durable.empty() && io.bucket.size() == 2);
+}
+
 void resumeBeyondFirstBatch(kj::WaitScope& wait) {
   Fake io;
   io.pageSizeLimit = 3;
@@ -3335,6 +3366,7 @@ int main() {
   retryLostHintDuringDeparture(wait);
   restartedScopedRetry(wait);
   oneDiscoverySlot(wait);
+  discoveryAfterDurableTrim(wait);
   resumeBeyondFirstBatch(wait);
   boundedScopes(wait);
   canceledFinish(wait);

@@ -974,7 +974,12 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
     while (it != streams.end()) {
       auto& [id, stream] = *it++;
       if (id.term != term || id.scope() != shard) break;
-      if (stream.uploading || stream.trimming || stream.discarding) return true;
+      if (stream.uploading || stream.trimming || stream.discarding) {
+        // A durable trim may have removed this row from the scoped
+        // journal even though its reply is still in flight.
+        auto row = io.lookup(id.position(0));
+        if (row && row->firstRetained) return true;
+      }
     }
     return false;
   }
