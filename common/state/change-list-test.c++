@@ -49,7 +49,7 @@ struct Bucket final: ChangeBucket {
   unsigned pages = 0;
   bool loseReply = false, delay = false, emptyFirst = false, unreadable = false;
   std::string badRead;
-  bool failList = false, failDelete = false, stallCreate = false;
+  bool failList = false, failDelete = false, stallCreate = false, refuse = false;
   std::function<void()> beforeRead;
   kj::Promise<void>* delayedDelete = nullptr;
   std::function<void(unsigned)> onPage;
@@ -62,9 +62,13 @@ struct Bucket final: ChangeBucket {
   kj::Promise<bool> createOnce(std::string name, std::string bytes) override {
     creates.emplace_back(name, bytes);
     if (stallCreate) co_await kj::Promise<void>(kj::NEVER_DONE);
-    if (delay) failStorage("create still in flight");
-    bool created = objects.emplace(name, Object{bytes, now}).second;
-    KJ_REQUIRE(!loseReply, "create reply lost");
+    if (refuse) failStorage("connection refused before dispatch");
+    bool created = !delay && objects.emplace(name, Object{bytes, now}).second;
+    if (delay || loseReply) {
+      auto error = storageFailure(kj::Exception::Type::FAILED, kj::str("no create reply"));
+      markWriteOutcomeUnknown(error);
+      kj::throwFatalException(kj::mv(error));
+    }
     co_return created;
   }
   kj::Promise<std::optional<std::string>> read(std::string name) override {
@@ -174,6 +178,37 @@ void codec() {
   rejects([] { encodeChange(edit(1, "a/b")); }, "wrote invalid tenant");
   rejects([] { encodeChange({{}, {"bad"}, {}}); }, "wrote invalid namespace");
   rejects([] { encodeChange({{}, {}, {"bad"}}); }, "wrote invalid hostname");
+}
+
+void dispatchOutcomes(kj::WaitScope& wait) {
+  Bucket bucket;
+  PagedChangeStore store(bucket, 1);
+  ChangeWriter writer(store);
+  auto expectFailure = [&](bool uncertain) {
+    auto reads = bucket.gets.size();
+    try {
+      if (bucket.creates.empty()) writer.append(edit(1)).wait(wait);
+      else writer.retryPending().wait(wait);
+    } catch (const kj::Exception& error) {
+      check(isStorageFailure(error) && isWriteOutcomeUnknown(error) == uncertain,
+          "confused refusal with an uncertain append");
+      check(bucket.gets.size() == reads + 1 && bucket.objects.empty(), "did not check missing append");
+      return;
+    }
+    check(false, "unconfirmed publication reported success");
+  };
+  bucket.refuse = true;
+  expectFailure(false);
+  bucket.unreadable = true;
+  expectFailure(false);
+  bucket.unreadable = bucket.refuse = false;
+  bucket.delay = true;
+  expectFailure(true);
+  bucket.delay = false;
+  bucket.refuse = true;
+  expectFailure(true);
+  bucket.refuse = false;
+  check(writer.retryPending().wait(wait).sequence == 1, "changed position on refused dispatch");
 }
 
 void append(kj::WaitScope& wait) {
@@ -437,6 +472,33 @@ void churn(kj::WaitScope& wait) {
   }
 }
 
+void olderPolicy(kj::WaitScope& wait, const std::string& bytes) {
+  Bucket bucket;
+  PagedChangeStore store(bucket, 1);
+  Catalog catalog;
+  catalog.facts = {{"left", 2}, {"right", 2}};
+  catalog.loaded = {{"left", 1}, {"right", 1}};
+  ChangeReader reader(store, {{a, 1}, {b, 1}}, [&](Changes batch) -> kj::Promise<void> {
+    if (batch.recheckLoaded) {
+      check(batch.entries.empty() && batch.through == Cursor{{a, 2}, {b, 2}},
+          "consumed an unsupported body or lost its recovery boundary");
+    } else {
+      check(batch.entryKeys == std::vector{ChangeKey{a, 2}} ||
+          batch.entryKeys == std::vector{ChangeKey{b, 3}}, "published unsupported hint as a change");
+    }
+    co_await catalog(std::move(batch));
+  });
+  bucket.put({a, 2}, edit(2, "left"));
+  bucket.objects[key(ChangeKey{b, 2})] = {bytes, bucket.now};
+  reader.poll(2, false, true).wait(wait);
+  check(reader.applied() == Cursor{{a, 2}, {b, 2}} && catalog.loaded == catalog.facts &&
+      catalog.rechecks == 1 && !reader.pending(), "old size policy blocked a healthy writer or timer");
+  catalog.facts["right"] = 3;
+  bucket.put({b, 3}, edit(3, "right"));
+  reader.poll(2, false, false).wait(wait);
+  check(reader.applied().at(b) == 3 && catalog.loaded == catalog.facts, "could not resume oversized hint");
+}
+
 void bounds(kj::WaitScope& wait) {
   Bucket bucket;
   rejects([&] { PagedChangeStore invalid(bucket, 0); }, "accepted zero page size");
@@ -451,6 +513,7 @@ void bounds(kj::WaitScope& wait) {
   auto at = encoded.find("\"revisions\":{") + std::string_view("\"revisions\":{").size();
   encoded.insert(at, R"("extra":"1",)");
   check(!decodeChange(encoded), "accepted excess entries");
+  olderPolicy(wait, encoded);
   large.claimedHostnames = {"site.example"};
   rejects([&] { encodeChange(large); }, "counted collections separately");
   large.claimedHostnames.clear();
@@ -459,6 +522,7 @@ void bounds(kj::WaitScope& wait) {
   check(bucket.creates.empty(), "oversized deployment reached the bucket");
   auto padded = encodeChange(edit(1)) + std::string(MAX_CHANGE_BYTES, ' ');
   check(!decodeChange(padded), "accepted oversize JSON");
+  olderPolicy(wait, padded);
 
   Cursor heads;
   for (unsigned i = 1; i <= 40; ++i) {
@@ -1074,6 +1138,7 @@ int main() {
     kj::EventLoop loop;
     kj::WaitScope wait(loop);
     codec();
+    dispatchOutcomes(wait);
     append(wait);
     publicationOrder(wait);
     blockedSibling(wait);

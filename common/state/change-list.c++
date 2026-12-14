@@ -79,7 +79,12 @@ std::string encodeChange(const Change& change) {
 
 namespace {
 std::optional<Change> decode(std::string_view bytes, bool& unsupported) {
-  if (bytes.size() > MAX_CHANGE_BYTES) return std::nullopt;
+  // Section 13 permits changing policy without rewriting retained
+  // objects. A hint outside this reader's limits needs a fact recheck.
+  if (bytes.size() > MAX_CHANGE_BYTES) {
+    unsupported = true;
+    return std::nullopt;
+  }
   try {
     capnp::MallocMessageBuilder message;
     auto root = message.initRoot<Json>();
@@ -106,9 +111,11 @@ std::optional<Change> decode(std::string_view bytes, bool& unsupported) {
     auto deleted = json::field(object, "deletedNamespaces");
     auto claimed = json::field(object, "claimedHostnames");
     // Bound the aggregate before copying any of these collections.
-    if (!deleted.isArray() || !claimed.isArray() ||
-        revisions.getObject().size() + deleted.getArray().size() + claimed.getArray().size() > MAX_CHANGE_ITEMS)
+    if (!deleted.isArray() || !claimed.isArray()) return std::nullopt;
+    if (revisions.getObject().size() + deleted.getArray().size() + claimed.getArray().size() > MAX_CHANGE_ITEMS) {
+      unsupported = true;
       return std::nullopt;
+    }
     Change result;
     for (auto item : revisions.getObject()) {
       if (!item.getValue().isString()) return std::nullopt;
@@ -248,18 +255,26 @@ kj::Promise<void> appendChange(ChangeStore& store, ChangeKey at, Change change) 
   auto& writer = store.dispatched[at.writer];
   if (at.sequence > writer.high) {
     KJ_REQUIRE(at.sequence - writer.high == 1, "change dispatched out of order");
-    writer.unresolved.emplace(at.sequence, digest);
+    writer.unresolved[at.sequence].digest = digest;
     writer.high = at.sequence;
   }
   std::optional<kj::Exception> lost;
   if (auto it = writer.unresolved.find(at.sequence); it != writer.unresolved.end()) {
-    KJ_REQUIRE(it->second == digest, "changed bytes on retry");
+    KJ_REQUIRE(it->second.digest == digest, "changed bytes on retry");
+    // Cancellation at the await can leave an attempt in flight. A
+    // later connection refusal cannot resolve that earlier attempt.
+    ++it->second.possiblySent;
     try {
       if (co_await store.createOnce(at, change)) {
         writer.unresolved.erase(at.sequence);
         co_return;
       }
     } catch (kj::Exception& error) {
+      if (!isWriteOutcomeUnknown(error)) {
+        auto pending = writer.unresolved.find(at.sequence);
+        if (pending != writer.unresolved.end() && --pending->second.possiblySent != 0)
+          markWriteOutcomeUnknown(error);
+      }
       lost.emplace(kj::mv(error));
     }
   }
@@ -268,13 +283,14 @@ kj::Promise<void> appendChange(ChangeStore& store, ChangeKey at, Change change) 
   try {
     found = co_await store.lookup(at);
   } catch (kj::Exception& error) {
-    markWriteOutcomeUnknown(error);
+    if (!lost || isWriteOutcomeUnknown(*lost)) markWriteOutcomeUnknown(error);
     throw;
   }
   if (!found.change && !found.unsupported) {
-    if (!lost) lost.emplace(storageFailure(kj::Exception::Type::FAILED, kj::str("change append unresolved")));
-    markWriteOutcomeUnknown(*lost);
-    kj::throwFatalException(kj::mv(*lost));
+    if (lost) kj::throwFatalException(kj::mv(*lost));
+    auto unresolved = storageFailure(kj::Exception::Type::FAILED, kj::str("change append unresolved"));
+    markWriteOutcomeUnknown(unresolved);
+    kj::throwFatalException(kj::mv(unresolved));
   }
   KJ_REQUIRE(found.change == change && (!found.bytes || *found.bytes == bytes),
       "change position has different content");

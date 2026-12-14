@@ -56,7 +56,8 @@ public:
   virtual kj::Promise<bool> createOnce(ChangeKey, Change) = 0;
   virtual kj::Promise<std::optional<Change>> read(ChangeKey) = 0;
   // Typed fakes can use read(). A bucket supplies the original bytes
-  // for exact read-back and distinguishes an unknown hint from absence.
+  // for exact read-back. Unknown versions and sizes outside the local
+  // policy need gap recovery, independently of missing or failed GETs.
   struct Hint {
     std::optional<Change> change;
     bool unsupported = false;
@@ -86,7 +87,11 @@ private:
   // Only locally publishing writers, never the writers seen in a listing.
   struct Publications {
     uint64_t high = 0;
-    std::map<uint64_t, std::string> unresolved;
+    struct Attempt {
+      std::string digest;
+      size_t possiblySent = 0;
+    };
+    std::map<uint64_t, Attempt> unresolved;
   };
   std::map<std::string, Publications> dispatched;
   ChangeWindow previous;
@@ -137,6 +142,7 @@ kj::Promise<void> appendChange(ChangeStore&, ChangeKey, Change);
 // A serial publisher for callers without their own publication record.
 // Each append is a new publication, even if its body repeats. Resolve a
 // prior uncertain position first. Only retryPending resumes the same call.
+// After UINT64_MAX create a new writer. Sequence zero is never published.
 class ChangeWriter {
 public:
   explicit ChangeWriter(ChangeStore&);
