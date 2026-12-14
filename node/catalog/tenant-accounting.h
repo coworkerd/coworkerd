@@ -52,19 +52,23 @@ public:
   // operation, not a requirement for conditional overwrite in the bucket.
   // False or a failed promise leaves delivery uncertain.
   virtual kj::Promise<bool> replace(HourlyRow row) = 0;
-  // Return the current durable first retained hour for any node, including
-  // departed nodes, at writer startup and after the final history page.
-  // Empty proves no seal. Fail the read or startup on uncertainty.
+  // At startup only, supply the bound preloaded under the writer fence.
+  // Fail startup on uncertainty. An empty string proves no marker exists.
   virtual std::string sealedBefore(const std::string& node) const = 0;
+  // List all retention markers again after paging, including for departed
+  // nodes. Return the greatest confirmed hour, empty for a complete listing
+  // without a marker, or nullopt on uncertainty.
+  virtual kj::Promise<std::optional<std::string>> readBound(std::string node) = 0;
   // Synchronous notification for each nonzero charge rejected by retention,
   // including deltas from logs(). The default writes a node diagnostic.
   // An override must log without reentering the ledger or retaining references.
   virtual void outsideRetention(const UsageId&, const std::string& firstRetainedHour) noexcept;
-  // Fence older puts including cancelled ones. Before returning true,
-  // persist the monotonic cutoff under the writer fence and reject all
-  // future older puts, even after restart or a change in retention.
-  // Publish the cutoff to readers before either representation is removed.
-  virtual bool sealBefore(const std::string& node, const std::string& cutoff) = 0;
+  // Under the writer fence, refresh the bound and publish and verify any
+  // required advance before deletion. Fence older puts including cancelled
+  // ones across restart. Return the confirmed hour (possibly later than
+  // requested) or nullopt on uncertainty. An empty request still needs a read.
+  virtual kj::Promise<std::optional<std::string>> sealBefore(
+      std::string node, std::string cutoff) = 0;
 };
 
 // No membership filter. Incomplete reads produce no authoritative total.
@@ -106,7 +110,7 @@ public:
   uint32_t retentionHours() const { return keepMs / 3600000; }
   // Advance the ledger cutoff and establish the writer fence before
   // starting any listing. On failure retry before reading page one.
-  std::optional<UsageSweep> beginSweep(uint64_t nowMs);
+  kj::Promise<std::optional<UsageSweep>> beginSweep(uint64_t nowMs);
   void charge(std::string tenant, std::string hour, UsageCounts delta);
   // Assign consecutive numbers from 1 at sampling time, across epochs.
   // On a gap, retain the reply at the sampler and retry it in order.

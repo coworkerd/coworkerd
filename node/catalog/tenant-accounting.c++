@@ -44,7 +44,8 @@ using Selection = std::map<UsageId, Latest>;
 
 // Restart and historical queries must agree even if a listing repeats a row
 // or returns the legacy object last. Retain only the queried tenant's rows.
-kj::Promise<std::optional<Selection>> selectUsage(AccountingSource& source, UsageQuery query) {
+kj::Promise<std::optional<Selection>> selectUsage(
+    AccountingSource& source, UsageQuery query, std::string* writerCutoff = nullptr) {
   checkTenant(query.tenant);
   if (query.node) state::nodePrefix(*query.node);
   usageHourStartMs(query.firstHour);
@@ -89,16 +90,20 @@ kj::Promise<std::optional<Selection>> selectUsage(AccountingSource& source, Usag
   // hour between reading its legacy value and looking up its replacement.
   // Both forms expire at that seal, independent of physical deletion order.
   // UsageId sorts by node first, so one lookup covers all its hours.
-  std::string owner, cutoff;
-  for (auto it = selected.begin(); it != selected.end();) {
-    const auto& id = it->first;
-    if (owner != id.node) {
-      owner = id.node;
-      cutoff = source.sealedBefore(owner);
-      if (!cutoff.empty()) state::key(state::HourlyUsageKey{owner, cutoff});
+  // Check an explicit owner even on an empty page. A sweep may have
+  // deleted the last row while the writer was reading its baseline.
+  auto it = selected.begin();
+  while (query.node || it != selected.end()) {
+    const auto owner = query.node ? *query.node : it->first.node;
+    auto bound = co_await source.readBound(owner);
+    if (!bound) co_return std::nullopt;
+    if (!bound->empty()) state::key(state::HourlyUsageKey{owner, *bound});
+    if (writerCutoff) *writerCutoff = std::max(*writerCutoff, *bound);
+    while (it != selected.end() && it->first.node == owner) {
+      if (it->first.hour < *bound) it = selected.erase(it);
+      else ++it;
     }
-    if (id.hour < cutoff) it = selected.erase(it);
-    else ++it;
+    if (query.node) break;
   }
 
   // A replacement or a strictly newer observation can resolve a tie
@@ -119,10 +124,14 @@ kj::Promise<std::optional<UsageCounts>> historicalUsage(AccountingSource& source
   co_return total;
 }
 
-std::optional<UsageSweep> TenantAccounting::beginSweep(uint64_t nowMs) {
+kj::Promise<std::optional<UsageSweep>> TenantAccounting::beginSweep(uint64_t nowMs) {
   if (nowMs > keepMs) cutoff = std::max(cutoff, usageHour(nowMs - keepMs));
-  if (!cutoff.empty() && !source.sealBefore(node, cutoff)) return std::nullopt;
-  return UsageSweep(node, cutoff);
+  auto confirmed = co_await source.sealBefore(node, cutoff);
+  // A newer sweep or seed may have advanced the ledger during the listing.
+  if (!confirmed || *confirmed < cutoff) co_return std::nullopt;
+  if (!confirmed->empty()) state::key(state::HourlyUsageKey{node, *confirmed});
+  cutoff = *confirmed;
+  co_return UsageSweep(node, cutoff);
 }
 
 std::optional<UsageListing> UsageSweep::expiredUsage(const std::optional<UsageListing>& page) const {
@@ -212,7 +221,7 @@ kj::Promise<bool> TenantAccounting::flush(UsageId id) {
     });
     if (!entry.sending) {
       UsageQuery query{id.tenant, id.hour, id.hour, node};
-      auto previous = co_await selectUsage(source, std::move(query));
+      auto previous = co_await selectUsage(source, std::move(query), &cutoff);
       if (id.hour < cutoff) co_return true;
       if (!previous) co_return false;
       auto& base = (*previous)[id];
