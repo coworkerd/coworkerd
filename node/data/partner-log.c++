@@ -471,8 +471,6 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
     ++stream.users;
     KJ_DEFER(--stream.users; release(id, stream));
     discardThrough(stream, stream.bucket);
-    // Never reuse a position while the previous worker can still write.
-    if (!stream.workerCharges.empty()) return PartnerReply{PartnerReply::FULL, {}};
     // A held record must still match the whole logical retry. Only
     // covered positions may be answered without retaining the payload.
     if (n <= stream.bucket) {
@@ -484,6 +482,8 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
     // an admitted transaction must still match the original proof bit.
     if (offset == 0 && n - 1 > stream.through && !meta.prefixInBucket)
       return PartnerReply{PartnerReply::OUT_OF_ORDER, {}, id.position(stream.through)};
+    // Never reuse a position while the previous worker can still write.
+    if (!stream.workerCharges.empty()) return PartnerReply{PartnerReply::FULL, {}};
     std::optional<Charge> charge;
     std::string assembled;
     if (offset == 0) {
@@ -585,7 +585,7 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
 
   kj::Promise<PartnerReply> admitted(const StreamId& id, Stream& stream, uint64_t n, uint64_t now,
       bool prefixInBucket) {
-    bool unsettled = false;
+    bool unsettled = false, appendFailed = false;
     KJ_DEFER(
       if ((unsettled && !stream.deleted) || stream.needsDiscard)
         stream.workerCharges.emplace(n, std::move(stream.writing.at(n).charge));
@@ -594,14 +594,14 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
     PartnerReply reply{PartnerReply::INVALID, {}};
     std::exception_ptr failure;
     try {
-      reply = co_await stream.pendingWrites.wrap(flush(id, stream, n, now, prefixInBucket));
+      reply = co_await stream.pendingWrites.wrap(flush(id, stream, n, now, prefixInBucket, appendFailed));
     } catch (...) {
       failure = std::current_exception();
     }
     // A failed lookup or a stalled disk barrier must not lose a full
     // disk observation. Defer the scan before any cleanup can suspend.
-    if (reply.status == PartnerReply::FULL || (!failure && io.diskFull())) relievePressure();
-    if (!stream.deleted && (failure || reply.status == PartnerReply::FULL)) {
+    if (reply.status == PartnerReply::FULL || (!appendFailed && io.diskFull())) relievePressure();
+    if (!stream.deleted && appendFailed) {
       unsettled = true;
       if (!live(id.database.object.namespaceId)) {
         co_await discardDeleted(id.position(0));
@@ -623,11 +623,14 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
   }
 
   kj::Promise<PartnerReply> flush(const StreamId& id, Stream& stream, uint64_t n, uint64_t now,
-      bool prefixInBucket) {
+      bool prefixInBucket, bool& appendFailed) {
     auto& commit = stream.writing.at(n).commit;
     try {
       co_await io.appendAndFlush(commit, prefixInBucket, now);
     } catch (...) {
+      // A later failure to trim a proven prefix cannot leave an append
+      // worker. Only a rejection from the disk write needs its barrier.
+      appendFailed = true;
       if (!io.diskFull()) throw;
       co_return PartnerReply{PartnerReply::FULL, {}};
     }

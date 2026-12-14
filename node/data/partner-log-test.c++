@@ -2590,6 +2590,27 @@ void unresolvedWorker(kj::WaitScope& wait) {
   }
 }
 
+void trimFailureAfterFlush(kj::WaitScope& wait) {
+  Fake io;
+  PartnerLimits limits;
+  limits.assemblyCount = 1;
+  PartnerLog log("peer", io, 30000, io.limit, io, limits);
+  Record seventh{7};
+  seventh.proven = true;
+  io.failEvidence = io.failSettlement = true;
+  fails(seventh.send(log), wait, "failed to remember");
+  KJ_REQUIRE(io.settlements == 0 && io.durable.size() == 1 && !log.activity().retainedAppends);
+  KJ_REQUIRE(io.streams.front().uploadedThrough == 6 && io.streams.front().durable.through == 7);
+  auto object = onShard(tenantB.number);
+  object.namespaceId = tenantB.namespaceId;
+  Database other{object, 0};
+  confirmed(Record{1, other, old, tenantB.number}.send(log).wait(wait), 1, other);
+  io.failEvidence = false;
+  confirmed(seventh.send(log).wait(wait), 7);
+  log.leavePermanently().wait(wait);
+  KJ_REQUIRE(io.appends == 2 && io.bucket.size() == 2 && io.durable.empty() && !io.settlements);
+}
+
 void liveWorker(kj::WaitScope& wait) {
   for (bool erase : {false, true}) {
     Fake io;
@@ -2645,6 +2666,7 @@ void reuseAfterBarrier(kj::WaitScope& wait) {
   // Free capacity in the shared budget cannot authorize reuse of a
   // position whose previous worker has not been fenced yet.
   refused(Record{1}.send(log).wait(wait), PartnerReply::FULL);
+  gap(Record{2}.send(log).wait(wait), 0);
   KJ_REQUIRE(io.appends == 1 && log.activity().retainedAppends == 1);
   io.workerGate.release();
   wait.poll();
@@ -3413,6 +3435,7 @@ int main() {
   deletionDuringPublication(wait);
   fullBeforeDeletionTick(wait);
   unresolvedWorker(wait);
+  trimFailureAfterFlush(wait);
   liveWorker(wait);
   reuseAfterBarrier(wait);
   pressureBeforeLookup(wait);
