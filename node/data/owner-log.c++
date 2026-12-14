@@ -141,7 +141,9 @@ class UploadBudget final : public NodeUploadBudget {
   }
   struct Debit {
     uint64_t bytes;
-    bool interrupted = false, flushed = false;
+    // An inspected survivor can still be proven never published. Disk
+    // inspection ends the interruption without changing that evidence.
+    bool neverExposed = false, interrupted = false;
     FlushCheck check = nullptr;
   };
   struct Account {
@@ -155,7 +157,7 @@ class UploadBudget final : public NodeUploadBudget {
       if (!first || first > last || highWater != last || confirmed >= first) return false;
       auto pos = charges.lower_bound(first);
       for (uint64_t n = first;; ++n, ++pos) {
-        if (pos == charges.end() || pos->first != n || !pos->second.interrupted) return false;
+        if (pos == charges.end() || pos->first != n || !pos->second.neverExposed) return false;
         if (n == last) return true;
       }
     }
@@ -178,8 +180,8 @@ class UploadBudget final : public NodeUploadBudget {
       } else if (auto it = node.accounts.find(id); it != node.accounts.end()) {
         auto pos = it->second.charges.find(number);
         if (pos != it->second.charges.end()) {
-          pos->second.interrupted = true;
-          pos->second.flushed = landed;
+          pos->second.neverExposed = true;
+          pos->second.interrupted = !landed;
         }
       }
     }
@@ -260,11 +262,11 @@ public:
     auto it = account.charges.find(number);
     if (it != account.charges.end()) {
       if (it->second.bytes != bytes || (number <= account.confirmed) != confirmed ||
-          (never && !it->second.interrupted)) {
+          (never && !it->second.neverExposed)) {
         throw std::invalid_argument("conflicting recovered upload charge");
       }
-      it->second.interrupted = never;
-      it->second.flushed = never;
+      it->second.neverExposed = never;
+      it->second.interrupted = false;
       it->second.check.reset();
       return;
     }
@@ -273,7 +275,7 @@ public:
     if (bytes > UINT64_MAX - used) throw std::overflow_error("recovered upload bytes overflow");
     // These imports require whole-suffix recovery. A single missing
     // on-disk record cannot independently release a reconstructed charge.
-    account.charges.emplace(number, Debit{bytes, never, never});
+    account.charges.emplace(number, Debit{bytes, never});
     account.highWater = std::max(account.highWater, number);
     if (confirmed) account.confirmed = std::max(account.confirmed, number);
     used += bytes;
@@ -286,8 +288,8 @@ public:
     auto& charges = it->second.charges;
     auto pos = charges.find(number);
     // An individual absence must not break the evidence for a suffix.
-    if (pos == charges.end() || !pos->second.interrupted || pos->second.flushed ||
-        (pos != charges.begin() && std::prev(pos)->second.interrupted) ||
+    if (pos == charges.end() || !pos->second.interrupted ||
+        (pos != charges.begin() && std::prev(pos)->second.neverExposed) ||
         it->second.frozen(number) || number != it->second.highWater) return nullptr;
     auto& debit = pos->second;
     if (!debit.check) {
@@ -298,32 +300,32 @@ public:
 
   kj::Promise<void> reconcile(FlushCheck check, FlushRecovery& disk) override {
     if (!check) throw std::invalid_argument("missing interrupted flush");
-    return disk.settle(check).then([check, &disk]() {
-      return disk.inspect(check);
-    }).then([this, check](std::optional<uint64_t> size) {
-      // The check can race another answer or a later write at the same
-      // position. Bind either outcome to the original interruption.
-      std::lock_guard lock(mutex);
-      auto it = accounts.find(stream(check->database, check->term));
-      if (it == accounts.end()) return;
-      auto& account = it->second;
-      auto pos = account.charges.find(check->number);
-      if (pos == account.charges.end() || pos->second.check != check ||
-          account.frozen(check->number) || check->number != account.highWater ||
-          check->number <= account.confirmed) return;
-      if (size) {
-        if (*size != pos->second.bytes) throw std::invalid_argument("wrong recovered record size");
-        pos->second.interrupted = false;
-        pos->second.check.reset();
-        return;
-      }
-      used -= pos->second.bytes;
-      account.charges.erase(pos);
-      if (account.charges.empty() && !account.frozenFrom) accounts.erase(it);
-    });
+    co_await disk.settle(check);
+    auto size = co_await disk.inspect(check);
+    if (!size) {
+      UnpublishedSuffix missing{check->database, check->term, check->number, check->number};
+      co_await discard(missing, disk, check);
+      co_return;
+    }
+    std::lock_guard lock(mutex);
+    auto it = accounts.find(stream(check->database, check->term));
+    if (it == accounts.end()) co_return;
+    auto& account = it->second;
+    auto pos = account.charges.find(check->number);
+    if (pos == account.charges.end() || pos->second.check != check ||
+        account.frozen(check->number) || check->number != account.highWater ||
+        check->number <= account.confirmed) co_return;
+    if (*size != pos->second.bytes) throw std::invalid_argument("wrong recovered record size");
+    pos->second.interrupted = false;
+    pos->second.check.reset();
   }
 
   kj::Promise<bool> discardSuffix(UnpublishedSuffix suffix, SuffixRecovery& disk) override {
+    return discard(std::move(suffix), disk, nullptr);
+  }
+
+private:
+  kj::Promise<bool> discard(UnpublishedSuffix suffix, SuffixRecovery& disk, FlushCheck check) {
     auto id = stream(suffix.database, suffix.term);
     // Freeze this exact range across the waits. A concurrent probe, an
     // old disk answer or a late destructor cannot release it a second time.
@@ -334,6 +336,7 @@ public:
       auto& account = it->second;
       if (account.checking || (account.sealed && account.frozenFrom != suffix.first) ||
           !account.unpublished(suffix.first, suffix.last)) co_return false;
+      if (check && account.charges.at(suffix.first).check != check) co_return false;
       account.frozenFrom = suffix.first;
       account.checking = true;
     }
@@ -348,6 +351,7 @@ public:
     auto reason = co_await disk.prove(suffix);
     if (reason != SuffixProof::PREDECESSOR_LOST &&
         !(reason == SuffixProof::FACET_CONFLICT && suffix.database.number != 0)) co_return false;
+    if (!co_await disk.prefixRecoverable(suffix)) co_return false;
     {
       std::lock_guard lock(mutex);
       // A lost discard reply may mean the on-disk fence already exists.
