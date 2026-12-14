@@ -6,6 +6,8 @@
 #include <algorithm>
 #include <cstdio>
 #include <map>
+#include <set>
+#include <tuple>
 #include <type_traits>
 
 namespace coworkerd::data {
@@ -350,11 +352,11 @@ struct Uploader::State {
 
   bool select(const Directory& directory) {
     auto planner = rules.newPlanner();
-    std::vector<std::string_view> page;
-    for (bool logs : {false, true}) {
-      if (logs) planner->beginLogs();
+    enum class Pass { BOUNDARIES, LOGS, ALL };
+    auto feed = [&](Pass pass) {
+      std::vector<std::string_view> page;
       for (const auto& [name, entry] : directory) {
-        if (name.starts_with("log/") != logs) continue;
+        if (pass != Pass::ALL && name.starts_with("log/") != (pass == Pass::LOGS)) continue;
         page.push_back(name);
         if (page.size() == 1000) {
           planner->add(page);
@@ -362,8 +364,11 @@ struct Uploader::State {
         }
       }
       if (!page.empty()) planner->add(page);
-      page.clear();
-    }
+    };
+    feed(Pass::BOUNDARIES);
+    planner->beginLogs();
+    feed(Pass::LOGS);
+    while (planner->repeat()) feed(Pass::ALL);
     auto result = planner->finish();
     if (auto failure = std::get_if<ReadFailure>(&result)) {
       requireCapacity(failure->reason != ReadFailure::LIMIT, "upload plan exceeds record limit");
@@ -684,37 +689,56 @@ struct Uploader::State {
   // or its proofs could exceed the planner's contributor limit.
   kj::Promise<void> prunePage(std::span<const Capture::Item> page, Capture& covers,
       const CoverageState& boundaries, PruningProgress* progress, const std::string& prefix) {
-    auto replay = [&](ReplacementFiles& selected) {
-      decltype(progress->versions) versions;
-      covers.rewind();
+    auto replay = [&](CoverageState& carry, std::span<const ListedFile> victims) {
+      carry.retentionMs = policy.retentionMs;
+      auto& selected = carry.replacements;
+      selected = ReplacementFiles::forPage(victims);
       Capture::Item cover;
-      while (covers.next(cover)) {
-        // Only restore needs merges crossing another merge's or a
-        // snapshot's endpoint. Still pass any superseding term through.
-        if (cover.ref.file.kind == File::MERGED_LOG && !selected.needsLogRanges() &&
-            cover.ref.file.term <= term) continue;
-        auto before = selected.size();
-        selected.push_back(cover.ref);
-        if (!progress || before == selected.size()) continue;
+      do {
+        covers.rewind();
+        while (covers.next(cover)) {
+          // Only restore needs merges crossing another merge's or a
+          // snapshot's endpoint. Still pass any superseding term through.
+          if (cover.ref.file.kind == File::MERGED_LOG && !selected.needsLogRanges() &&
+              cover.ref.file.term <= term) continue;
+          selected.push_back(cover.ref);
+        }
+      } while (carry.repeat(victims, term));
+      if (!progress) return;
+
+      // A repeated pass can change the selected identity without
+      // changing the count. Bind versions only after selection finishes.
+      auto identity = [](const File& file) {
+        return std::tuple{file.kind, file.term, file.start, file.end};
+      };
+      std::set<decltype(identity(cover.ref.file))> wanted;
+      decltype(progress->versions) versions;
+      for (const auto& ref : selected) {
+        auto it = progress->versions.find(prefix + fileName(ref.file));
+        if (it != progress->versions.end()) versions.insert(*it);
+        else wanted.insert(identity(ref.file));
+      }
+      covers.rewind();
+      while (!wanted.empty() && covers.next(cover)) {
+        if (!wanted.erase(identity(cover.ref.file))) continue;
         auto item = cover.object(prefix);
-        if (auto it = progress->versions.find(item.key); it != progress->versions.end())
-          versions.insert(*it);
-        else if (item.lastModifiedUnixMs && (!policy.retentionMs || item.pageDateUnixMs) && !item.etag.empty())
+        if (item.lastModifiedUnixMs && (!policy.retentionMs || item.pageDateUnixMs) && !item.etag.empty())
           versions.emplace(item.key, std::move(item));
       }
-      if (progress) progress->versions = std::move(versions);
+      requireStorage(wanted.empty(), "replacement missing from captured listing");
+      progress->versions = std::move(versions);
     };
     while (!page.empty()) {
       checkWrite();
       auto count = page.size();
-      CoverageState carry = boundaries;
+      CoverageState carry;
       bool wide = false;
       for (;;) {
+        carry = boundaries;
         std::vector<ListedFile> victims;
         for (const auto& item : page.first(count)) victims.push_back(item.ref);
-        carry.replacements = ReplacementFiles::forPage(victims);
         try {
-          replay(carry.replacements);
+          replay(carry, victims);
         } catch (const std::length_error&) {
           if (count > 1) {
             count /= 2;
@@ -723,7 +747,7 @@ struct Uploader::State {
           const auto& file = victims.front().file;
           requireCapacity(file.kind == File::SMALL_LOG && file.start < file.end,
               "upload evidence exceeds single-position capacity");
-          carry.replacements = {};
+          carry = {};
           wide = true;
           break;
         }
@@ -806,14 +830,18 @@ struct Uploader::State {
         token = std::move(page.nextToken);
       } while (!token.empty());
       planner->beginLogs();
-      captured.rewind();
       Capture::Item item;
-      while (captured.next(item)) {
-        if (item.ref.file.kind == File::CUT || item.ref.file.kind == File::SNAPSHOT) continue;
-        auto name = fileName(item.ref.file);
-        std::string_view relative = name;
-        planner->add({&relative, 1});
-      }
+      auto feed = [&](bool logsOnly) {
+        captured.rewind();
+        while (captured.next(item)) {
+          if (logsOnly && (item.ref.file.kind == File::CUT || item.ref.file.kind == File::SNAPSHOT)) continue;
+          auto name = fileName(item.ref.file);
+          std::string_view relative = name;
+          planner->add({&relative, 1});
+        }
+      };
+      feed(true);
+      while (planner->repeat()) feed(false);
       auto result = planner->finish();
       if (auto failure = std::get_if<ReadFailure>(&result)) {
         requireCapacity(failure->reason != ReadFailure::LIMIT, "upload plan exceeds record limit");
@@ -824,8 +852,13 @@ struct Uploader::State {
       boundaries.cutChain = std::move(observed.cutChain);
       if (boundaries.ownCut && (boundaries.cutChain.empty() ||
           boundaries.ownCut->file != boundaries.cutChain.front())) boundaries.ownCut.reset();
+      PruningProgress progress;
       covers.rewind();
       while (covers.next(item)) {
+        // A page-scoped reduction can discard a snapshot that still
+        // fences an earlier term. Save its line from the full stream.
+        progress.noteBoundary(item.ref.file);
+        requireCapacity(progress.snapshotEnds.size() <= MAX_PLANNING_RECORDS, "too many snapshot terms");
         if (item.ref.file == observed.snapshot) boundaries.snapshot = item.ref;
       }
       if (afterSnapshot) {
@@ -841,7 +874,6 @@ struct Uploader::State {
       // must also admit every narrowed query before any page is applied.
       if (covers.size() > MAX_PLANNING_RECORDS)
         co_await visitPages(captured, covers, boundaries, nullptr, prefix);
-      PruningProgress progress;
       co_await visitPages(captured, covers, boundaries, &progress, prefix);
       openingSweep = false;
       co_return;

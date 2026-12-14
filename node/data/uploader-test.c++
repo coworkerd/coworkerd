@@ -251,13 +251,17 @@ ReadPlan plan(std::span<const std::string_view> names, ReadFailure* gap = nullpt
     cuts.erase(cut);
   }
   for (auto& [writer, cut] : cuts) result.outsideChain.push_back(cut);
+  Term highest{};
+  for (const auto& file : boundaries) highest = std::max(highest, file.term);
   for (const auto& file : all) {
     if (file.kind == File::CUT) continue;
-    auto boundary = std::find_if(boundaries.begin(), boundaries.end(), [&](const File& other) {
+    auto excludes = [&](const File& other) {
       if (other.kind == File::CUT && cuts.contains(other.term)) return false;
       return other.term > file.term && ((other.kind == File::CUT && file.end >= other.start) ||
           (other.kind == File::SNAPSHOT && file.end > other.end));
-    });
+    };
+    auto boundary = file.term >= highest ? boundaries.end() :
+        std::find_if(boundaries.begin(), boundaries.end(), excludes);
     if (boundary != boundaries.end()) {
       result.excluded.push_back({file, *boundary});
     } else if (file.kind == File::SNAPSHOT) {
@@ -658,7 +662,9 @@ struct Store final: UploadStore {
 
 struct Planner final: ReadPlanner {
   std::vector<std::string> names;
-  bool logs = false, limit = false;
+  bool logs = false, limit = false, replaying = false;
+  unsigned passes = 0;
+  std::vector<std::string> repeated;
   void beginLogs() override {
     KJ_REQUIRE(!logs);
     logs = true;
@@ -666,12 +672,28 @@ struct Planner final: ReadPlanner {
   void add(std::span<const std::string_view> page) override {
     KJ_REQUIRE(page.size() <= 1000);
     for (auto name : page) {
-      KJ_REQUIRE(name.starts_with("log/") == logs);
-      names.emplace_back(name);
+      if (replaying) repeated.emplace_back(name);
+      else {
+        KJ_REQUIRE(name.starts_with("log/") == logs);
+        names.emplace_back(name);
+      }
     }
   }
-  std::variant<ReadPlan, ReadFailure> finish() override {
+  bool repeat() override {
     KJ_REQUIRE(logs);
+    if (replaying) {
+      auto expected = names;
+      std::sort(expected.begin(), expected.end());
+      std::sort(repeated.begin(), repeated.end());
+      KJ_REQUIRE(repeated == expected);
+      repeated.clear();
+    }
+    replaying = passes != 0;
+    if (replaying) --passes;
+    return replaying;
+  }
+  std::variant<ReadPlan, ReadFailure> finish() override {
+    KJ_REQUIRE(logs && !passes && !replaying);
     if (limit) return ReadFailure{ReadFailure::LIMIT, 0, {}};
     std::vector<std::string_view> refs(names.begin(), names.end());
     ReadFailure gap{};
@@ -683,9 +705,11 @@ struct Planner final: ReadPlanner {
 
 struct Rules final: ReadRules {
   bool limit = false;
+  unsigned passes = 0;
   std::unique_ptr<ReadPlanner> newPlanner() const override {
     auto planner = std::make_unique<Planner>();
     planner->limit = limit;
+    planner->passes = passes;
     return planner;
   }
   std::optional<ReadFailure> verify(const ReadPlan&,
@@ -960,6 +984,38 @@ void interruptedSweep(kj::WaitScope& wait) {
   KJ_REQUIRE(seen == count && partners == 2 && store.scan == 1);
 }
 
+void manySnapshots(kj::WaitScope& wait) {
+  auto p = policy;
+  p.retentionMs = 1000;
+  Fixture f(p);
+  f.rules.passes = 2;
+  auto& store = f.store;
+  store.pageSizeLimit = 1000;
+  constexpr auto end = MAX_PLANNING_RECORDS + 1;
+  const File oldest{File::SNAPSHOT, 1, end / 2, term}, newest{File::SNAPSHOT, 1, end, term};
+  store.objects[name(first)] = "old";
+  for (uint64_t i = 1; i <= end; ++i) store.objects[name({File::SNAPSHOT, 1, i, term})] = "image";
+  // The only expired replacement of [1,1] is neither the first
+  // snapshot in listing order nor the last one used for replay.
+  store.clocks[name(oldest)] = {store.date - p.retentionMs, store.date};
+  size_t visited = 0;
+  store.onPrune = [&](const auto& ctx, const auto& page, const auto& carry) {
+    KJ_REQUIRE(ctx.progress && carry.replacements.size() <= MAX_PLANNING_RECORDS);
+    if (!visited) {
+      KJ_REQUIRE(page.front().key == name(first) && carry.snapshot && carry.snapshot->file == newest);
+      KJ_REQUIRE(ctx.progress->snapshotEnds.at(term) == 1);
+      auto& entry = ctx.progress->versions.at(name(oldest));
+      KJ_REQUIRE(entry.has_value() && entry->etag == store.etag &&
+          entry->lastModifiedUnixMs == store.date - p.retentionMs && entry->pageDateUnixMs == store.date);
+      store.objects.erase(name(oldest));
+    }
+    visited += page.size();
+  };
+  f.uploader.firstOpen({}, ReadPlan{newest, {}, {}, {}, {}, end});
+  f.uploader.tick(4096, end, 0).wait(wait);
+  KJ_REQUIRE(visited == end + 1 && store.scan == 1);
+}
+
 void planningLimit(kj::WaitScope& wait) {
   Fixture f;
   auto& store = f.store;
@@ -977,14 +1033,27 @@ void planningLimit(kj::WaitScope& wait) {
   store.onPrune = [&](const auto&, const auto&, const auto&) { ++attempts; };
   f.uploader.firstOpen({}, ReadPlan{base, {}, {}, {}, {}, end});
   auto count = store.objects.size();
-  for (bool limit : {true, false}) {
-    f.rules.limit = limit;
-    auto before = store.scan;
-    auto failure = kj::runCatchingExceptions([&] { f.uploader.tick(4096, end, 0).wait(wait); });
-    auto& error = KJ_REQUIRE_NONNULL(failure);
-    KJ_REQUIRE(error.getType() == kj::Exception::Type::OVERLOADED && coworkerd::isStorageFailure(error));
-    KJ_REQUIRE(store.scan == before + 1 && !attempts && store.objects.size() == count);
-  }
+  f.rules.limit = true;
+  auto failure = kj::runCatchingExceptions([&] { f.uploader.tick(4096, end, 0).wait(wait); });
+  auto& error = KJ_REQUIRE_NONNULL(failure);
+  KJ_REQUIRE(error.getType() == kj::Exception::Type::OVERLOADED && coworkerd::isStorageFailure(error));
+  KJ_REQUIRE(store.scan == 1 && !attempts && store.objects.size() == count);
+  // The point alone cannot be subdivided. Replaying the same evidence
+  // reduces the crossing merges to their distinct effects on this page.
+  f.rules.limit = false;
+  bool reduced = false;
+  store.onPrune = [&](const auto&, const auto& page, const auto& carry) {
+    if (page.front().key == name(point)) {
+      // 999 distinct ends on this page, one crossing merge and one snapshot.
+      KJ_REQUIRE(carry.collectionPeak() >= MAX_PLANNING_RECORDS && carry.replacements.size() == 1001,
+          carry.collectionPeak(), carry.replacements.size());
+      reduced = true;
+    }
+  };
+  f.uploader.tick(4096, end, 0).wait(wait);
+  KJ_REQUIRE(store.scan == 2 && reduced);
+  store.onPrune = [&](const auto&, const auto&, const auto&) { ++attempts; };
+  f.uploader.firstOpen({}, ReadPlan{base, {}, {}, {}, {}, end});
   // The same number of disjoint merges can be checked in passes.
   // Both capacity checking and deletion must use one captured listing.
   store.objects.clear();
@@ -1002,8 +1071,9 @@ void planningLimit(kj::WaitScope& wait) {
       File witness{File::MERGED_LOG, pos, pos, term};
       store.objects.erase(name(witness));
       ListedFile slice{{File::SMALL_LOG, pos, pos, term}};
-      auto selected = ReplacementFiles::forPage({&slice, 1});
-      replay(selected);
+      auto carry = boundaries;
+      replay(carry, {&slice, 1});
+      const auto& selected = carry.replacements;
       KJ_REQUIRE(selected.size() == 2 && selected[0].file == witness && selected[1].file == base);
       if (ctx.progress) {
         auto& versions = ctx.progress->versions;
@@ -1061,6 +1131,7 @@ void wideProofs(kj::WaitScope& wait) {
 
 void mergeAfterSnapshot(kj::WaitScope& wait) {
   Fixture f;
+  f.rules.passes = 2;
   prepare(f, wait);
   f.uploader.upload({db, snapshot}, {}).wait(wait);
   const File third{File::SMALL_LOG, 3, 3, term}, fourth{File::SMALL_LOG, 4, 4, term};
@@ -1107,6 +1178,7 @@ void pruningHandoff(kj::WaitScope& wait) {
     listing.push_back(item);
   }
   f.uploader.firstOpen(listing, selected);
+  f.rules.passes = 2;
   listing.clear();
   KJ_REQUIRE(!store.lists);
   // Both partner creates arrive after the opener's listing.
@@ -2218,6 +2290,7 @@ int main() {
   pruningHandoff(io.waitScope);
   mergeAfterSnapshot(io.waitScope);
   interruptedSweep(io.waitScope);
+  manySnapshots(io.waitScope);
   wideProofs(io.waitScope);
   physicalCovers(io.waitScope);
   planningLimit(io.waitScope);
