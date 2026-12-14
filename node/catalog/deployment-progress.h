@@ -66,12 +66,19 @@ public:
   // Use current for each new admission. The adapter owns the live slot.
   // Already admitted requests keep a snapshot across changes and eviction.
   Tenant current(const std::string& tenant) const;
+  // Once the manifest arrives, register its dependencies BEFORE starting
+  // claim or namespace checks. Omit only for a dependency-free candidate.
+  // Never reuse results checked before registration.
+  bool track(const RefreshTicket&, const state::Manifest&);
   // Pass a verified result, or null on failure. Only an active installation
   // returns true. Publication and bookkeeping cannot yield or call out.
   // A newer same-tenant deletion is terminal even on a superseded read.
   // For a permanent deletion mark call evict directly. Retry a failed
   // load, including one with stale dependencies, with a fresh begin.
-  bool finish(const RefreshTicket&, Tenant candidate);
+  // Recheck a contested name independently. Pass any immutable winning
+  // records for losing manifest pairs in winners. Even another notification
+  // cannot make a pair that lost its exact sequence slot become the owner.
+  bool finish(const RefreshTicket&, Tenant candidate, std::span<const state::Claim> winners = {});
   void evict(const std::string& tenant);
 
   // Capture before a read. A revision of the local cursor, including
@@ -91,11 +98,16 @@ public:
   // (including summary) but must not mutate this adapter. False leaves
   // the cursor in place. Retry from through() while other writers continue.
   // Before advancing, forget checked claims and fence returning candidates
-  // by their dependencies. Gaps require a full recheck.
+  // by their dependencies. Gaps require a full recheck. For namespace
+  // deletions supply an idempotent, nonthrowing release hook. It runs
+  // even when cache invalidation stalls and must synchronously
+  // cancel grants and start shard release, without waiting or reentering.
+  // Admissions must reject non-active class and database bindings.
   std::optional<std::vector<RefreshTicket>> apply(
       uint64_t version, const std::optional<state::Changes>& complete,
       const std::optional<state::Cursor>& observedHeads = std::nullopt,
-      const std::function<bool(const state::Changes&)>& invalidate = {});
+      const std::function<bool(const state::Changes&)>& invalidate = {},
+      const std::function<void(const std::string&)>& release = {});
 
   bool trialReady(const std::string& tenant, uint64_t revision) const;
   uint64_t planVersion() const { return plan; }
@@ -112,16 +124,24 @@ public:
       size_t maxPending, size_t remainingBytes, const LoadedStats& stats) const;
 
 private:
-  struct ChangedKeys {
-    std::set<std::string> hosts, namespaces;
-    bool affects(const LoadedTenant&) const;
+  struct HostCheck {
+    state::HostnamePair pair;
+    bool stale = false, lost = false;
+  };
+  struct Dependencies {
+    std::map<std::string, HostCheck> hosts;
+    std::set<std::string> namespaces;
+    bool registered = false;
+    void observe(const state::Claim&, const std::string& tenant);
+    bool accepts(const LoadedTenant&) const;
   };
   struct Entry {
     Tenant serving;
-    ChangedKeys changed;  // only while the current read is outstanding
+    Dependencies checks;
     uint64_t installed = 0, required = 0, ticket = 0;
     bool pending = true;
   };
+  void publishClaims(const LoadedTenant&);
   std::map<std::string, Entry> loaded;
   state::Cursor positions;
   uint64_t lastTicket = 0, plan = 0, batch = 0;

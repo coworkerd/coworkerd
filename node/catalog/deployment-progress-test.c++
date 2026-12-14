@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <iostream>
+#include <set>
 #include <stdexcept>
 
 namespace {
@@ -44,6 +45,10 @@ struct FakeCatalog : DeploymentProgress {
 
   bool deliver(const RefreshTicket& ticket, std::optional<uint64_t> revision) {
     return finish(ticket, revision ? stage(ticket.tenant, *revision) : nullptr);
+  }
+  bool install(const std::string& tenant, Tenant view) {
+    auto read = begin(tenant);
+    return track(read, view->manifest) && finish(read, view);
   }
   void drop(const std::string& tenant) { evict(tenant); }
   uint64_t serving(const std::string& tenant) const {
@@ -159,28 +164,30 @@ void reverify() {
   auto pending = node.stage("a", 9);
   pending->manifest.hostnames[host] = {number, 1};
   pending->manifest.hostnames["alt.example.org"] = {number, 2};
-  check(node.finish(node.begin("a"), pending), "pending claim");
+  check(node.install("a", pending), "pending claim");
   auto plan = node.planVersion();
   auto claimed = std::make_shared<LoadedTenant>(*pending);
   claimed->verified.push_back({host, "a", number, 1});
-  check(node.finish(node.begin("a"), claimed) && node.planVersion() != plan &&
+  check(node.install("a", claimed) && node.planVersion() != plan &&
       node.current("a")->verified.size() == 1 && node.through() == state::Cursor{{A, 1}},
       "verified hostname did not invalidate plan at the same revision");
   plan = node.planVersion();
   auto same = std::make_shared<LoadedTenant>(*claimed);
-  check(node.finish(node.begin("a"), same) && node.planVersion() == plan,
+  check(node.install("a", same) && node.planVersion() == plan,
       "identical verified claims invalidated a plan");
   auto alternate = std::make_shared<LoadedTenant>(*pending);
   alternate->verified.push_back({"alt.example.org", "a", number, 2});
-  check(node.finish(node.begin("a"), alternate) && node.planVersion() != plan,
+  check(node.install("a", alternate) && node.planVersion() != plan,
       "changed hostname with unchanged claim count");
   plan = node.planVersion();
-  check(node.finish(node.begin("a"), pending) && node.planVersion() != plan &&
+  check(node.install("a", pending) && node.planVersion() != plan &&
       node.current("a")->verified.empty(), "lost hostname did not invalidate plan");
 }
 
 // Gap tests without an external answer cache still fence tenant reads.
 bool emptyCache(const Changes&) { return true; }
+
+void noShards(const std::string&) {}
 
 void invalidations() {
   for (bool hostname : {true, false}) {
@@ -192,6 +199,10 @@ void invalidations() {
     const std::string hit = hostname ? "hit.example.org" : std::string(64, 'a');
     const std::string miss = hostname ? "miss.example.org" : std::string(64, 'b');
     (hostname ? entry.claimedHostnames : entry.deletedNamespaces) = {hit, miss};
+    auto stale = node.stage("loading", 9);
+    if (hostname) stale->manifest.hostnames[miss] = {std::string(32, 'a'), 1};
+    else stale->manifest.workers["w"].namespaces["objects"].id = hit;
+    check(node.track(old, stale->manifest), "register lookup before verification");
     std::map<std::string, bool> answers{{hit, true}, {miss, false}, {"other", true}};
     bool paused = true;
     auto invalidate = [&](const Changes& changes) {
@@ -209,44 +220,161 @@ void invalidations() {
     };
     auto captured = node.batchVersion();
     auto plan = node.planVersion();
-    check(!node.apply(captured, page) && !node.apply(captured, page, {}, invalidate) &&
+    check(!node.apply(captured, page) && !node.apply(captured, page, {}, invalidate, noShards) &&
         node.batchVersion() == captured && node.planVersion() == plan &&
         !confirmed(A, 2) && confirmed(A, 1), "advanced before invalidation");
     check(node.apply(captured, change(B, 1, "cold", 7)).value().empty() &&
         confirmed(B, 1) && !confirmed(A, 2), "stalled an independent writer");
     paused = false;
-    check(!node.apply(captured, page, {}, invalidate) && answers.at(hit) && !answers.at(miss),
+    check(!node.apply(captured, page, {}, invalidate, noShards) && answers.at(hit) && !answers.at(miss),
         "stale batch changed the cache");
-    auto reads = node.apply(node.batchVersion(), page, {}, invalidate).value();
+    auto reads = node.apply(node.batchVersion(), page, {}, invalidate, noShards).value();
     check(!answers.contains(hit) && !answers.contains(miss) && answers.at("other") &&
         confirmed(A, 2) && confirmed(B, 1) && node.planVersion() != plan, "stale cached answer");
-    auto stale = node.stage("loading", 9);
-    if (hostname) stale->manifest.hostnames[miss] = {std::string(32, 'a'), 1};
-    else stale->manifest.workers["w"].namespaces["objects"].id = hit;
     check(reads.empty() && !node.finish(old, stale) &&
         !node.serving("loading") && !report(node).loadedTenants, "stale first load accepted");
-    check(node.deliver(node.begin("loading"), 9) &&
-        node.serving("loading") == 9, "fresh read inherited invalidations");
+    auto retry = node.begin("loading");
+    auto fresh = node.stage("loading", 9);
+    if (hostname) fresh->manifest.hostnames = stale->manifest.hostnames;
+    check(node.track(retry, fresh->manifest), "register fresh read");
+    if (hostname) fresh->verified.push_back({miss, "loading", std::string(32, 'a'), 1});
+    check(node.finish(retry, fresh) && node.serving("loading") == 9 &&
+        (!hostname || node.current("loading")->verified.at(0).hostname == miss),
+        "fresh read inherited invalidations");
+  }
+}
+
+void contested() {
+  const std::string host = "race.example.org", own = "stable.example.org", number(32, 'a');
+  FakeCatalog node;
+  auto a = node.stage("a", 1);
+  a->manifest.hostnames[host] = {number, 1};
+  a->manifest.hostnames[own] = {number, 1};
+  a->verified.push_back({own, "a", number, 1});
+  auto ticket = node.begin("a");
+  check(node.track(ticket, a->manifest), "track contested pair");
+  // A stops after writing its manifest. B wins the exact slot and keeps
+  // reclaiming it while A verifies its unrelated route and loads content.
+  std::array winners{state::Claim{host, "b", std::string(32, 'b'), 1}};
+  for (uint64_t i = 1; i <= 100; ++i) {
+    auto page = change(B, i, "b", i);
+    page.entries.back().claimedHostnames.push_back(host);
+    check(node.apply(node.batchVersion(), page, {}, emptyCache).value().empty(), "replaced loser");
+  }
+  check(node.finish(ticket, a, winners) && node.current("a") &&
+      node.current("a")->verified.size() == 1 &&
+      node.current("a")->verified.front().hostname == own && node.trialReady("a", 1),
+      "losing pair blocked an independent route");
+
+  // Winning a lower slot does not settle a still-pending later sequence.
+  auto later = node.stage("a", 2);
+  later->manifest.hostnames[host] = {number, 101};
+  auto pending = node.begin("a");
+  check(node.track(pending, later->manifest), "track pending pair");
+  auto page = change(B, 101, "b", 101);
+  page.entries.back().claimedHostnames.push_back(host);
+  check(node.apply(node.batchVersion(), page, {}, emptyCache).value().empty() &&
+      !node.finish(pending, later, winners) && node.serving("a") == 1,
+      "earlier winner cleared a later invalidation");
+}
+
+void delayedOwners() {
+  const std::string host = "race.example.org", other = "stable.example.org", number(32, 'a');
+  enum Order { IDLE, DELAYED, EVICTED };
+  for (auto order : {IDLE, DELAYED, EVICTED}) {
+    FakeCatalog node;
+    auto a = node.stage("a", 1);
+    for (auto& name : {host, other}) {
+      a->manifest.hostnames[name] = {number, 1};
+      a->verified.push_back({name, "a", number, 1});
+    }
+    auto old = node.begin("a");
+    check(node.track(old, a->manifest), "track older owner");
+    if (order == IDLE) check(node.finish(old, a), "install idle owner");
+    auto b = node.stage("b", 2);
+    b->manifest.hostnames[host] = {std::string(32, 'b'), 2};
+    b->verified.push_back({host, "b", std::string(32, 'b'), 2});
+    check(node.install("b", b), "publish new owner before poll");
+    if (order == EVICTED) node.drop("b");
+    if (order != IDLE) {
+      check(node.finish(old, a) && node.current("a")->verified.size() == 1,
+          "delayed reply restored superseded ownership");
+    }
+    if (order == EVICTED) check(node.install("b", b), "reinstall winner");
+    check(node.current("b")->verified.size() == 1 && node.current("a")->verified.size() == 1 &&
+        node.current("a")->verified.front().hostname == other && a->verified.size() == 2,
+        "two slots verify the same hostname before poll");
+    check(node.install("a", a) && node.current("a")->verified.size() == 1 &&
+        node.current("b")->verified.size() == 1, "older reply displaced newer resident");
+  }
+}
+
+void namespaceDeletion() {
+  const std::string id(64, 'a'), live(64, 'b');
+  for (bool worker : {false, true}) {
+    FakeCatalog node;
+    auto a = node.stage("a", 3);
+    if (worker) a->manifest.workers["w"].namespaces["objects"].id = id;
+    else a->manifest.databases["db"].id = id;
+    a->manifest.databases["keep"].id = live;
+    auto status = [&](Tenant view) {
+      return worker ? view->manifest.workers.at("w").namespaces.at("objects").status :
+          view->manifest.databases.at("db").status;
+    };
+    check(node.install("a", a), "install namespace");
+    auto held = node.current("a");
+    Changes page{};
+    page.through[B] = 1;
+    page.entries.emplace_back().deletedNamespaces.push_back(id);
+    check(!node.apply(0, page, {}, emptyCache) && node.current("a") == held &&
+        node.through().empty(), "acknowledged deletion without release hook");
+    std::set<std::string> releasing;
+    auto release = [&](const std::string& ns) { releasing.insert(ns); };
+    if (worker) {
+      auto plan = node.planVersion();
+      check(!node.apply(0, page, {}, [](const Changes&) { return false; }, release) &&
+          status(node.current("a")) == "deleting" && node.planVersion() != plan &&
+          releasing.contains(id) && node.through().empty() && node.batchVersion() == 0,
+          "stalled cache delayed release or advanced the writer");
+    }
+    check(node.apply(0, page, {}, emptyCache, release).value().empty() &&
+        releasing == std::set<std::string>{id} &&
+        status(node.current("a")) == "deleting" && status(held) == "active" &&
+        node.current("a")->manifest.databases.at("keep").status == "active" &&
+        report(node).took({B, 1}, "a"), "deleted namespace still admits work");
   }
 }
 
 void independentLoads() {
   FakeCatalog node;
   auto first = node.begin("a");
+  auto waiting = node.begin("waiting");
   auto candidate = node.stage("a", 9);
   candidate->manifest.hostnames["app.example.org"] = {std::string(32, 'a'), 1};
   candidate->manifest.databases["db"].id = std::string(64, 'a');
   auto db = node.begin("db");
   auto stale = node.stage("db", 1);
   stale->manifest.databases["old"].id = std::string(64, 'b');
+  check(node.track(first, candidate->manifest) && node.track(db, stale->manifest),
+      "register dependencies");
   for (uint64_t i = 1; i <= 100; ++i) {
     auto page = change(B, i, "b", i);
     auto& entry = page.entries.back();
     entry.claimedHostnames.push_back("new" + std::to_string(i) + ".example.org");
-    entry.deletedNamespaces.push_back(std::string(64, i == 1 ? 'b' : 'c'));
-    check(node.apply(node.batchVersion(), page, {}, emptyCache).value().empty(),
+    entry.deletedNamespaces.push_back(i == 1 ? std::string(64, 'b') :
+        std::string(64 - std::to_string(i).size(), 'c') + std::to_string(i));
+    check(node.apply(node.batchVersion(), page, {}, emptyCache, noShards).value().empty(),
         "unrelated changes replaced an unfinished read");
   }
+  auto late = node.stage("waiting", 1);
+  late->manifest.hostnames["new1.example.org"] = {std::string(32, 'a'), 1};
+  check(node.track(waiting, late->manifest) && node.finish(waiting, late),
+      "change before registration invalidated a fresh check");
+  auto replaced = node.begin("waiting");
+  auto replacement = node.begin("waiting");
+  check(!node.track(replaced, late->manifest) && !node.finish(replacement, late),
+      "superseded ticket registered dependencies or unregistered claim accepted");
+  check(!node.track(db, stale->manifest), "double registration cleared deletion");
   check(node.finish(first, candidate) && node.serving("a") == 9,
       "unrelated changes starved first load");
   check(!node.finish(db, stale) && !node.serving("db"),
@@ -261,7 +389,7 @@ void transfer() {
     a->manifest.hostnames[name] = {number, 1};
     a->verified.push_back({name, "a", number, 1});
   }
-  check(node.finish(node.begin("a"), a), "install first owner");
+  check(node.install("a", a), "install first owner");
   auto admitted = node.current("a");
   auto plan = node.planVersion();
   node.begin("b");
@@ -288,9 +416,10 @@ void transfer() {
   b->manifest.hostnames[host] = {std::string(32, 'b'), 2};
   b->verified.push_back({host, "b", std::string(32, 'b'), 2});
   check(reads.size() == 1 && reads.front().tenant == "b" &&
-      node.finish(reads.front(), b) && node.current("b")->verified.size() == 1 &&
+      node.track(reads.front(), b->manifest) && node.finish(reads.front(), b) && node.current("b")->verified.size() == 1 &&
       node.current("a") == live, "transfer failed to isolate new owner");
   auto old = node.begin("b");
+  check(node.track(old, b->manifest), "register before delayed verification");
   page.entries.clear();
   page.entries.emplace_back().claimedHostnames.push_back(host);
   page.through[B] = 2;
@@ -299,7 +428,7 @@ void transfer() {
       !report(node).took({B, 2}, "b"), "refresh restored invalidated claim");
   auto retry = node.begin("b");
   auto fresh = std::make_shared<LoadedTenant>(*b);
-  check(node.finish(retry, fresh) && node.current("b")->verified.size() == 1 &&
+  check(node.track(retry, fresh->manifest) && node.finish(retry, fresh) && node.current("b")->verified.size() == 1 &&
       report(node).took({B, 2}, "b"), "fresh read could not reverify claim");
   page.recheckLoaded = true;
   page.entries.clear();
@@ -620,6 +749,9 @@ void orders() {
 int main() {
   try {
     handoff();
+    contested();
+    delayedOwners();
+    namespaceDeletion();
     deletion();
     reverify();
     independentLoads();

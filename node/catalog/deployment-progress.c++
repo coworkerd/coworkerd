@@ -17,6 +17,37 @@ bool sameClaim(const state::Claim& a, const state::Claim& b) {
   return std::tie(a.hostname, a.tenantId, a.number, a.sequence) ==
       std::tie(b.hostname, b.tenantId, b.number, b.sequence);
 }
+
+template <typename Manifest, typename Visit>
+void visitBindings(Manifest& manifest, Visit visit) {
+  for (auto& [name, worker] : manifest.workers) {
+    for (auto& [binding, ns] : worker.namespaces) visit(ns);
+  }
+  for (auto& [name, db] : manifest.databases) visit(db);
+}
+
+// Keep admitted views immutable. Copy only if this slot actually changes.
+template <typename Predicate>
+void forgetClaims(Tenant& slot, Predicate forget) {
+  if (!slot || !std::any_of(slot->verified.begin(), slot->verified.end(), forget)) return;
+  auto next = std::make_shared<LoadedTenant>(*slot);
+  std::erase_if(next->verified, forget);
+  slot = std::move(next);
+}
+
+bool fenceNamespaces(Tenant& slot, const std::set<std::string>& deleted) {
+  if (!slot || deleted.empty()) return false;
+  auto affected = [&](const auto& ns) { return ns.status == "active" && deleted.contains(ns.id); };
+  bool found = false;
+  visitBindings(slot->manifest, [&](const auto& ns) { found = found || affected(ns); });
+  if (!found) return false;
+  auto next = std::make_shared<LoadedTenant>(*slot);
+  visitBindings(next->manifest, [&](auto& ns) {
+    if (affected(ns)) ns.status = "deleting";
+  });
+  slot = std::move(next);
+  return true;
+}
 }  // namespace
 
 DeploymentProgress::DeploymentProgress(state::Cursor heads): positions(std::move(heads)) {}
@@ -24,7 +55,7 @@ DeploymentProgress::DeploymentProgress(state::Cursor heads): positions(std::move
 RefreshTicket DeploymentProgress::begin(const std::string& tenant) {
   auto& entry = loaded[tenant];
   entry.pending = true;
-  entry.changed = {};
+  entry.checks = {};
   entry.ticket = ++lastTicket;
   return {tenant, entry.ticket};
 }
@@ -34,28 +65,74 @@ Tenant DeploymentProgress::current(const std::string& tenant) const {
   return it == loaded.end() ? nullptr : it->second.serving;
 }
 
-bool DeploymentProgress::ChangedKeys::affects(const LoadedTenant& view) const {
-  if (hosts.empty() && namespaces.empty()) return false;
-  // A manifest hostname can depend on a checked miss as well as a hit.
-  for (const auto& [host, pair] : view.manifest.hostnames) {
-    if (hosts.contains(host)) return true;
-  }
-  for (const auto& claim : view.verified) {
-    if (hosts.contains(claim.hostname)) return true;
-  }
-  if (namespaces.empty()) return false;
-  for (const auto& [name, worker] : view.manifest.workers) {
-    for (const auto& [binding, ns] : worker.namespaces) {
-      if (namespaces.contains(ns.id)) return true;
+bool DeploymentProgress::track(const RefreshTicket& read, const state::Manifest& manifest) {
+  auto it = loaded.find(read.tenant);
+  if (it == loaded.end() || !read.serial || it->second.ticket != read.serial ||
+      manifest.tenantId != read.tenant || it->second.checks.registered) return false;
+  auto& checks = it->second.checks;
+  checks.registered = true;
+  for (const auto& [host, pair] : manifest.hostnames) checks.hosts.emplace(host, HostCheck{pair});
+  // Snapshot stronger evidence now. A resident may be evicted during I/O.
+  if (!checks.hosts.empty()) {
+    for (const auto& [id, other] : loaded) {
+      if (!other.serving) continue;
+      for (const auto& claim : other.serving->verified) checks.observe(claim, read.tenant);
     }
   }
-  for (const auto& [name, db] : view.manifest.databases) {
-    if (namespaces.contains(db.id)) return true;
-  }
-  return false;
+  visitBindings(manifest, [&](const auto& ns) {
+    if (ns.status == "active") checks.namespaces.insert(ns.id);
+  });
+  return true;
 }
 
-bool DeploymentProgress::finish(const RefreshTicket& read, Tenant candidate) {
+void DeploymentProgress::Dependencies::observe(const state::Claim& winner, const std::string& tenant) {
+  auto it = hosts.find(winner.hostname);
+  if (it == hosts.end()) return;
+  const auto& pair = it->second.pair;
+  if (winner.sequence > pair.sequence || (winner.sequence == pair.sequence &&
+      (winner.tenantId != tenant || winner.number != pair.number))) {
+    it->second.lost = true;
+  }
+}
+
+bool DeploymentProgress::Dependencies::accepts(const LoadedTenant& view) const {
+  for (const auto& [host, pair] : view.manifest.hostnames) {
+    auto it = hosts.find(host);
+    if (it == hosts.end() || it->second.pair != pair ||
+        (it->second.stale && !it->second.lost)) return false;
+  }
+  for (const auto& claim : view.verified) {
+    auto it = view.manifest.hostnames.find(claim.hostname);
+    if (it == view.manifest.hostnames.end() || claim.tenantId != view.manifest.tenantId ||
+        claim.sequence != it->second.sequence || claim.number != it->second.number) return false;
+  }
+  bool valid = true;
+  visitBindings(view.manifest, [&](const auto& ns) {
+    if (ns.status == "active" && !namespaces.contains(ns.id)) valid = false;
+  });
+  return valid;
+}
+
+// Change entries may lag both reads. Keep proof of loss in each outstanding
+// check even if the winning slot is evicted before that check returns.
+void DeploymentProgress::publishClaims(const LoadedTenant& view) {
+  if (view.verified.empty()) return;
+  std::map<std::string, uint64_t> published;
+  for (const auto& claim : view.verified) published.emplace(claim.hostname, claim.sequence);
+  for (auto& [tenant, entry] : loaded) {
+    if (tenant == view.manifest.tenantId) continue;
+    forgetClaims(entry.serving, [&](const state::Claim& old) {
+      auto it = published.find(old.hostname);
+      return it != published.end() && it->second > old.sequence;
+    });
+    if (!entry.checks.hosts.empty()) {
+      for (const auto& claim : view.verified) entry.checks.observe(claim, tenant);
+    }
+  }
+}
+
+bool DeploymentProgress::finish(const RefreshTicket& read, Tenant candidate,
+    std::span<const state::Claim> winners) {
   auto it = loaded.find(read.tenant);
   if (it == loaded.end() || read.serial == 0) return false;
   auto& entry = it->second;
@@ -69,14 +146,19 @@ bool DeploymentProgress::finish(const RefreshTicket& read, Tenant candidate) {
   }
   if (entry.ticket != read.serial) return false;
   entry.ticket = 0;
-  auto changed = std::exchange(entry.changed, {});
+  auto checks = std::exchange(entry.checks, {});
+  for (const auto& winner : winners) checks.observe(winner, read.tenant);
   if (!revision || candidate->manifest.tenantId != read.tenant || candidate->manifest.status != "active" ||
-      revision < entry.required || revision < entry.installed || changed.affects(*candidate)) {
+      revision < entry.required || revision < entry.installed || !checks.accepts(*candidate)) {
     // A failed first load leaves nothing in the catalog. A failed refresh
     // must still block confirmation for the version that remains installed.
     if (entry.installed == 0) loaded.erase(it);
     return false;
   }
+  forgetClaims(candidate, [&](const state::Claim& claim) {
+    return checks.hosts.at(claim.hostname).lost;
+  });
+  publishClaims(*candidate);
   // Keep the displaced reference alive until bookkeeping is complete.
   auto& serving = entry.serving;
   serving.swap(candidate);
@@ -101,7 +183,8 @@ void DeploymentProgress::evict(const std::string& tenant) {
 std::optional<std::vector<RefreshTicket>> DeploymentProgress::apply(
     uint64_t version, const std::optional<state::Changes>& complete,
     const std::optional<state::Cursor>& observedHeads,
-    const std::function<bool(const state::Changes&)>& invalidate) {
+    const std::function<bool(const state::Changes&)>& invalidate,
+    const std::function<void(const std::string&)>& release) {
   if (!complete || version != batch) return std::nullopt;
   for (const auto& [writer, sequence] : complete->through) {
     auto previous = positions.find(writer);
@@ -111,31 +194,43 @@ std::optional<std::vector<RefreshTicket>> DeploymentProgress::apply(
   // Coalesce multiple writers' changes to the same resident tenant.
   // A gap also invalidates first loads that have not returned yet.
   std::map<std::string, uint64_t> refresh;
-  ChangedKeys keys;
+  std::set<std::string> hosts, namespaces;
   for (const auto& change : complete->entries) {
-    keys.hosts.insert(change.claimedHostnames.begin(), change.claimedHostnames.end());
-    keys.namespaces.insert(change.deletedNamespaces.begin(), change.deletedNamespaces.end());
+    hosts.insert(change.claimedHostnames.begin(), change.claimedHostnames.end());
+    namespaces.insert(change.deletedNamespaces.begin(), change.deletedNamespaces.end());
   }
-  if (complete->recheckLoaded || !keys.hosts.empty() || !keys.namespaces.empty()) {
-    if (!invalidate || !invalidate(*complete)) return std::nullopt;
+  if (complete->recheckLoaded || !hosts.empty() || !namespaces.empty()) {
+    if (!namespaces.empty() && !release) return std::nullopt;
+    bool ready = invalidate && invalidate(*complete);
+    // Observed deletion is terminal even while external cache invalidation
+    // stalls. Release is idempotent on retry. Keep this writer unconfirmed.
+    bool fenced = false;
+    if (!namespaces.empty()) {
+      for (auto& [id, entry] : loaded) {
+        if (fenceNamespaces(entry.serving, namespaces)) fenced = true;
+        for (const auto& ns : namespaces) entry.checks.namespaces.erase(ns);
+      }
+      for (const auto& ns : namespaces) release(ns);
+    }
+    if (!ready) {
+      if (fenced) localChange();
+      return std::nullopt;
+    }
     auto forget = [&](const state::Claim& claim) {
-      return complete->recheckLoaded || keys.hosts.contains(claim.hostname);
+      return complete->recheckLoaded || hosts.contains(claim.hostname);
     };
     for (auto& [id, entry] : loaded) {
       // Clear checked ownership even for an idle tenant whose own
       // change has not arrived. Preserve previously admitted snapshots.
       auto& slot = entry.serving;
-      if (slot && std::any_of(slot->verified.begin(), slot->verified.end(), forget)) {
-        auto next = std::make_shared<LoadedTenant>(*slot);
-        std::erase_if(next->verified, forget);
-        slot = std::move(next);
-      }
+      forgetClaims(slot, forget);
       if (complete->recheckLoaded) {
         refresh.emplace(id, entry.required);
       } else if (entry.ticket) {
-        // Only the returning view can tell us which keys it used.
-        entry.changed.hosts.insert(keys.hosts.begin(), keys.hosts.end());
-        entry.changed.namespaces.insert(keys.namespaces.begin(), keys.namespaces.end());
+        // Invalidation can only mark or remove registered dependencies.
+        for (auto& [host, check] : entry.checks.hosts) {
+          if (hosts.contains(host)) check.stale = true;
+        }
       }
     }
     localChange();
