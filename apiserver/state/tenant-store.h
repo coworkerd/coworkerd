@@ -27,6 +27,9 @@ struct TenantPage {
 struct Revision {
   state::Manifest manifest;
   std::vector<state::CodeObject> content;
+  // For each new mapping, use a distinct, syntactically valid placeholder
+  // id here and in the manifest. TenantStore draws the actual id and
+  // records the creation time. Do not register a placeholder.
   std::vector<state::NamespaceRegistration> registrations;
   std::vector<state::Claim> claims;
   state::Change change;
@@ -43,6 +46,11 @@ struct StoredManifest {
 struct CreatedRevision {
   bool created;
   std::string etag;
+  // A bare false can follow a lost PUT reply and a read-back of
+  // different bytes. Set only for a direct rejection because the key
+  // exists, with no earlier unresolved PUT in that call. Never set both
+  // flags. Even a direct rejection cannot settle a pending retry.
+  bool definitelyRejected = false;
 };
 struct Publication {
   Revision revision;
@@ -53,6 +61,10 @@ struct Publication {
   std::vector<state::CodeObject> addedContent;
   std::vector<state::NamespaceRegistration> addedRegistrations;
   bool confirmed = false;
+  // In process only. Keep the correction's own proposal and publication
+  // position across interruptions without replacing the original attempt.
+  struct Correction;
+  std::shared_ptr<Correction> correction;
 };
 struct LateRevision {
   // Outcome uncertain. The caller must read the current tenant state
@@ -71,6 +83,14 @@ struct MaintenancePage {
 
 class TenantStorage {
 public:
+  // current() and read() each get the full configured manifest read
+  // budget (default 8 MiB) per object. An exact fit is valid. Only if
+  // that object exceeds the limit, stop and attach this detail with
+  // an empty payload. Never forward it from another operation or attach
+  // it to transport or decoding failures. This says nothing about which
+  // revision is latest, or whether a conditional create succeeded.
+  static constexpr kj::Exception::DetailTypeId OVERSIZED_CANDIDATE_DETAIL = 0x636f776b2d63616eull;
+
   virtual ~TenantStorage() = default;
   // Refuse incompatible rewrites and multiple writers without reliable
   // conditional creation. Fakes may change features between attempts.
@@ -149,6 +169,10 @@ public:
   // before registering it. If a different base still requires introduction,
   // allocate a fresh id even when the previous registration is young.
   //
+  // An Edit may mark namespaces deleting, but never release them or
+  // announce their deletion. Only a new restore needs a live source.
+  // Preserve an existing reservation's intent and destination.
+  //
   // Draw 128 fresh bits per computation, including after a proven conflict.
   // The caller retains attempt for one logical edit across awaits. Preserve
   // the exact bytes from dispatch. Resolve an uncertain create by reading
@@ -179,6 +203,12 @@ public:
   // Across restart the next write repairs claims and nodes recheck state.
   // The change list cannot deduplicate arbitrary edits.
   kj::Promise<CommitResult> commit(std::string tenantId, Edit, std::optional<Publication>& attempt);
+  // For NamespaceStore::removeFromManifest only after §9 step 4 has
+  // purged data and aborted unfinished uploads. The caller owns that
+  // proof. A deletion mark alone is insufficient. Release just this id
+  // while still deleting. Keep attempt for retries of this release only.
+  kj::Promise<CommitResult> removeAfterPurge(state::NamespaceRegistration completed,
+      std::optional<Publication>& attempt);
   kj::Promise<TenantPage> list(std::string continuation, uint32_t limit);
 
 private:
