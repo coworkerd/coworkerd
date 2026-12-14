@@ -57,6 +57,7 @@ struct Store final: MarkerStore, NamespaceReader {
   bool pause = false, lose = false;
   std::string changeAt, pauseToken;
   std::optional<uint32_t> outerLimit;
+  uint32_t lastLimit = 0;
 
   using Upload = std::pair<std::string, std::string>;
   std::map<Upload, MultipartPage> uploads;
@@ -90,6 +91,7 @@ struct Store final: MarkerStore, NamespaceReader {
   }
   kj::Promise<ObjectListingPage> listPage(std::string prefix, uint32_t limit, std::string token) {
     check(ObjectStore::stateKey(prefix, true), "bad listing prefix");
+    lastLimit = limit;
     lists.emplace_back(prefix, token);
     check(lists.size() <= 32, "scan failed to stop");
     if (pause || (!pauseToken.empty() && token == pauseToken)) co_await kj::Promise<void>(kj::NEVER_DONE);
@@ -327,6 +329,81 @@ void credentialBoundary(kj::WaitScope& wait) {
       "restart skipped a late or unrecognized credential object");
   check(s.data.at(sibling) == preserved && control::verify(restarted.credentials(), other, "tenant:aa", 6)
       .wait(wait).has_value(), "restart affected the sibling key");
+}
+
+void credentialPages(kj::WaitScope& wait) {
+  Store s;
+  Registry r(s);
+  s.data[registrationKey] = encodeRegistration(TenantRegistration{"a", 1});
+  s.latest = Manifest{};
+  s.latest->tenantId = "a";
+  s.latest->status = "active";
+  auto& keys = r.credentials();
+  auto token = control::issue(keys, "a", "tenant:a", "listed", 2, 0).wait(wait);
+  control::revoke(keys, {"a", token.keyId, 3}).wait(wait);
+  auto prefix = credentialsPrefix("a");
+  auto name = key(CredentialKey{"a", token.keyId, false});
+  s.page(prefix, "", "A");
+  s.page(prefix, "A", "B");
+  s.page(prefix, "B", "A", {name});
+  s.tenantReads.clear();
+  s.reads.clear();
+
+  control::CredentialScan scan(keys, "a");
+  auto first = scan.next(7).wait(wait);
+  check(first.entries.empty() && first.continuation == "A" && s.lastLimit == 7, "lost an empty page");
+  control::CredentialScan resumed(keys, "a", first.continuation);
+  for (auto* cursor: {&scan, &resumed}) {
+    check(cursor->next(2).wait(wait).continuation == "B" && s.lastLimit == 2, "wrong resume position");
+    fails(wait, cursor->next(1));
+    fails(wait, cursor->next(1), false);
+  }
+  check(s.lists.size() == 5 && s.tenantReads == std::vector<std::string>(3, "a") && s.reads.empty(),
+      "consumed a repeated credential page or reused a failed scan");
+
+  s.page(prefix, "B", "", {name});
+  control::CredentialScan retry(keys, "a", "A");
+  check(retry.next(1).wait(wait).continuation == "B", "failed scan leaked cursor history");
+
+  // The same opaque cursor can name another tenant's independent page.
+  s.data[key(TenantIdKey{"aa", false})] = encodeRegistration(TenantRegistration{"aa", 1});
+  s.latest->tenantId = "aa";
+  s.page(credentialsPrefix("aa"), "B", "");
+  control::CredentialScan sibling(keys, "aa", "B");
+  auto empty = sibling.next(1).wait(wait);
+  check(empty.entries.empty() && empty.continuation.empty() && s.tenantReads.back() == "aa",
+      "credential scan crossed the tenant boundary");
+
+  s.latest->tenantId = "a";
+  auto last = retry.next(1).wait(wait);
+  check(last.continuation.empty() && last.entries.size() == 1 && last.entries[0].keyId == token.keyId &&
+      last.entries[0].revokedUnixMs == 3, "wrong credential or status after restart");
+  fails(wait, retry.next(1), false);
+  check(s.lists.size() == 8, "restarted a completed scan");
+}
+
+void interruptedCredentialScan(kj::WaitScope& wait) {
+  Store s;
+  Registry r(s);
+  auto prefix = credentialsPrefix("a");
+  s.page(prefix, "", "A");
+  control::CredentialScan cancelled(r.credentials(), "a");
+  s.pause = true;
+  {
+    auto pending = cancelled.next(1);
+    check(!pending.poll(wait), "expected a suspended credential listing");
+    s.pause = false;
+    fails(wait, cancelled.next(1), false);
+  }
+  fails(wait, cancelled.next(1), false);
+  check(s.lists.size() == 1, "overlapped or continued a cancelled scan");
+
+  control::CredentialScan interrupted(r.credentials(), "a");
+  s.unavailable = true;
+  fails(wait, interrupted.next(1));
+  s.unavailable = false;
+  fails(wait, interrupted.next(1), false);
+  check(s.lists.size() == 2 && s.tenantReads.size() == 1, "advanced after an uncertain tenant check");
 }
 
 void restart(kj::WaitScope& wait) {
@@ -589,6 +666,8 @@ int main() {
   revisions(wait);
   credentials(wait);
   credentialBoundary(wait);
+  credentialPages(wait);
+  interruptedCredentialScan(wait);
   restart(wait);
   cycles(wait);
   failures(wait);

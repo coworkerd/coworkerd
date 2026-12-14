@@ -7,11 +7,39 @@
 
 #include <kj/debug.h>
 
+#include <optional>
 #include <utility>
 
 namespace coworkerd::control {
 
 class TenantStore;
+
+// Keep one scan per management listing, including empty intermediate pages.
+// The scan and its store must outlive each outstanding next() call.
+class CredentialScan {
+public:
+  CredentialScan(CredentialStore& store, std::string tenantId, std::string start = {})
+      : store(store), tenantId(std::move(tenantId)), nextToken(std::move(start)) {
+    if (!nextToken->empty()) progress.advance(*nextToken);
+  }
+  KJ_DISALLOW_COPY_AND_MOVE(CredentialScan);
+
+  kj::Promise<CredentialPage> next(uint32_t limit) & {
+    KJ_REQUIRE(nextToken.has_value(), "credential scan busy or finished");
+    // Only a validated, nonfinal page permits another request. Failure
+    // or cancellation discards the scan, even if the cursor already moved.
+    auto input = std::exchange(nextToken, std::nullopt);
+    auto page = co_await listCredentials(store, tenantId, limit, std::move(*input), progress);
+    if (!page.continuation.empty()) nextToken = page.continuation;
+    co_return page;
+  }
+
+private:
+  CredentialStore& store;
+  const std::string tenantId;
+  std::optional<std::string> nextToken;
+  ListingProgress progress;
+};
 
 // One request or maintenance worker per adapter. All stores must
 // target the same fixed bucket verified at startup. Reader supplies
