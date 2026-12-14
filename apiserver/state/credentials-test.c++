@@ -309,7 +309,8 @@ void evidence(kj::WaitScope& wait) {
     objects.bytes[name(a)] = encodeCredential(record(wrong, 0));
     check(!verifyA(), "trusted the token instead of both stored ids");
     rejected([&] { revoke(store, mark(a)).wait(wait); });
-    rejected([&] { listCredentials(store, TENANT, 2, {}).wait(wait); });
+    ListingProgress progress;
+    rejected([&] { listCredentials(store, TENANT, 2, {}, progress).wait(wait); });
     objects.bytes = original;
     objects.bytes[name(a, true)] = encodeRevocation(mark(wrong));
     rejected(verifyA);
@@ -380,7 +381,8 @@ void deletionDuringListing(kj::WaitScope& wait) {
     }
   };
   auto error = kj::runCatchingExceptions([&] {
-    listCredentials(store, TENANT, 2, {}).wait(wait);
+    ListingProgress progress;
+    listCredentials(store, TENANT, 2, {}, progress).wait(wait);
   });
   check(!store.live && objects.bytes.empty() && error != kj::none && isWriteConflict(KJ_REQUIRE_NONNULL(error)),
       "listed a revoked key as live across deletion");
@@ -436,10 +438,11 @@ void pages(kj::WaitScope& wait) {
   objects.bytes[prefix + "unknown"] = "unrecognised";
   for (auto key : {a, b}) objects.bytes[name(key)] = encodeCredential(record(key));
   revoke(store, mark(a)).wait(wait);
+  ListingProgress progress;
   std::string cursor;
   std::vector<CredentialInfo> entries;
   do {
-    auto page = listCredentials(store, TENANT, 1, cursor).wait(wait);
+    auto page = listCredentials(store, TENANT, 1, cursor, progress).wait(wait);
     check(page.entries.size() <= 1 && objects.lists.back() == prefix, "wrong page");
     entries.insert(entries.end(), page.entries.begin(), page.entries.end());
     cursor = std::move(page.continuation);
@@ -449,7 +452,9 @@ void pages(kj::WaitScope& wait) {
       entries[0].expiresUnixMs == 10 && entries[0].revokedUnixMs == 3 &&
       entries[1].keyId == b.keyId && !entries[1].revokedUnixMs, "page across separate marks");
   auto purge = [&] { removeCredentials(store, TENANT, 1).wait(wait); };
-  rejected([&] { listCredentials(store, TENANT, 0, {}).wait(wait); });
+  ListingProgress empty;
+  rejected([&] { listCredentials(store, TENANT, 0, {}, empty).wait(wait); });
+  store.live = false;
   for (auto bad : {name(other), prefix + "z/../x", prefix + "z//x", prefix + "z%25"}) {
     // The first key is legal. A bad second key must prevent even the first DELETE.
     objects.badLastKey = bad;
@@ -473,6 +478,59 @@ void pages(kj::WaitScope& wait) {
   objects.removed.clear();
   purge();
   check(objects.removed.empty() && objects.bytes == foreign, "incomplete or cross-tenant cleanup");
+}
+
+void repeatedCursor(kj::WaitScope& wait) {
+  struct Cycle: Store {
+    using Store::Store;
+    unsigned calls = 0;
+    bool empty = false;
+    kj::Promise<ObjectListingPage> listPage(std::string, uint32_t, std::string cursor) override {
+      static const std::array<std::string, 4> cursors{"", "A", "B", "A"};
+      check(calls < 3 && cursor == cursors[calls], "continued a cyclic listing");
+      ObjectListingPage result;
+      if (!empty) result.objects.push_back(ListedObject{name(synthetic('a' + calls))});
+      result.nextToken = cursors[++calls];
+      return result;
+    }
+  };
+  for (bool empty : {true, false}) {
+    for (bool purge : {true, false}) {
+      Objects objects;
+      Cycle store(objects);
+      store.empty = empty;
+      store.live = !purge;
+      for (auto id : {'a', 'b', 'c'}) {
+        auto token = synthetic(id);
+        objects.bytes[name(token)] = encodeCredential(record(token));
+      }
+      std::string cursor;
+      auto failure = kj::runCatchingExceptions([&] {
+        if (purge) {
+          removeCredentials(store, TENANT, 1).wait(wait);
+        } else {
+          ListingProgress progress;
+          do {
+            auto page = listCredentials(store, TENANT, 1, cursor, progress).wait(wait);
+            cursor = std::move(page.continuation);
+          } while (!cursor.empty());
+        }
+      });
+      check(failure != kj::none && isStorageFailure(KJ_REQUIRE_NONNULL(failure)) && store.calls == 3,
+          "repeated credential cursor must fail on page three");
+      if (!purge) {
+        check(cursor == "B" && store.status.size() == 2, "advanced past a repeated credential cursor");
+      }
+      if (empty) {
+        check(objects.removed.empty() && objects.reads.empty(), "processed an empty listing page");
+      } else if (purge) {
+        check(objects.removed == std::vector{name(synthetic('a')), name(synthetic('b'))} &&
+            objects.bytes.contains(name(synthetic('c'))), "deleted from a repeated page");
+      } else {
+        check(objects.reads.size() == 4, "processed a repeated credential page");
+      }
+    }
+  }
 }
 
 void lateCreates(kj::WaitScope& wait) {
@@ -590,6 +648,7 @@ int main() {
     encodedSize(wait);
     supplementaryText(wait);
     pages(wait);
+    repeatedCursor(wait);
     lateCreates(wait);
     orders(wait);
   } catch (const kj::Exception&) {
