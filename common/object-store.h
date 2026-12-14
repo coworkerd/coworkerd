@@ -124,10 +124,17 @@ bool isWriteConflict(const kj::Exception& error);
 // cursor. An empty cursor ends the scan. Discard the guard after failure.
 class ListingProgress {
 public:
+  // Bulk readers retain all objects and cap a walk at 100,000 pages.
+  // Incremental readers discard each page. Keep one digest per token
+  // throughout the walk, even after the bulk limit.
+  enum class Scope { BULK, INCREMENTAL };
+  ListingProgress() = default;
+  explicit ListingProgress(Scope scope): scope(scope) {}
   void advance(std::string_view nextToken);
   void advance(std::string_view nextKeyMarker, std::string_view nextUploadIdMarker);
 
 private:
+  Scope scope = Scope::BULK;
   enum Mode { START, OBJECTS, MULTIPART, CLOSED };
   Mode mode = START;
   std::string lastKey;

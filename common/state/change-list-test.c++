@@ -54,6 +54,7 @@ struct Bucket final: ChangeBucket {
   kj::Promise<void>* delayedDelete = nullptr;
   std::function<void(unsigned)> onPage;
   bool cycle = false, expiredOnRepeat = false;
+  bool longHistory = false, repeatAtEnd = false;
 
   void put(ChangeKey at, Change change, uint64_t modified = 100) {
     objects[key(at)] = {encodeChange(change), modified};
@@ -85,6 +86,19 @@ struct Bucket final: ChangeBucket {
     if (onPage) onPage(pages);
     ObjectListingPage page;
     page.dateUnixMs = now;
+    if (longHistory) {
+      // Generate a retained prefix without keeping 100,000 bodies.
+      check(limit == 1 && pages <= 100001 && token == (pages == 1 ? "" : std::to_string(pages - 1)),
+          "lost a page of the long writer history");
+      if (pages <= 100000) {
+        page.objects.push_back({key(ChangeKey{a, pages}), now, {}, 0, now});
+        page.nextToken = std::to_string(pages);
+      } else {
+        page.objects.push_back({key(ChangeKey{b, 1}), 1, {}, 0, now});
+        if (repeatAtEnd) page.nextToken = "1";
+      }
+      co_return page;
+    }
     if (cycle) {
       check(pages <= 3, "read past a repeated continuation");
       check(token == (pages == 1 ? "" : pages == 2 ? "A" : "B"), "lost continuation");
@@ -566,6 +580,40 @@ void bounds(kj::WaitScope& wait) {
     check(retried.size() == i, "unbounded retry work");
   }
   check(behind.applied() == heads, "retry rotation lost a writer");
+}
+
+void longScan(kj::WaitScope& wait) {
+  Bucket bucket;
+  bucket.longHistory = true;
+  bucket.put({b, 1}, edit(2), 1);
+  PagedChangeStore store(bucket, 1, 25000);
+  Cursor heads{{a, 100000}, {b, 1}};
+  check(startAtHeads(store).wait(wait) == heads && bucket.gets.empty(), "startup lost the late writer");
+
+  bucket.pages = 0;
+  Catalog catalog;
+  ChangeReader reader(store, {{a, 100000}}, std::ref(catalog));
+  for (unsigned i = 1; i <= 4; ++i) {
+    reader.poll(1, true, false).wait(wait);
+    check(bucket.pages == i * 25000 && reader.applied() == Cursor{{a, 100000}},
+        "partial long discovery published a position");
+  }
+  reader.poll(1, true, false).wait(wait);
+  check(reader.applied() == heads && bucket.pages == 100001, "discovery stopped at the bulk limit");
+
+  bucket.pages = 0;
+  bucket.repeatAtEnd = true;
+  bool failed = false;
+  try {
+    store.prune(10).wait(wait);
+  } catch (const kj::Exception& error) {
+    failed = isStorageFailure(error);
+  }
+  check(failed && bucket.pages == 100001 && bucket.removes.empty(), "forgot an early continuation");
+  bucket.pages = 0;
+  bucket.repeatAtEnd = false;
+  store.prune(10).wait(wait);
+  check(bucket.removes == std::vector{key(ChangeKey{b, 1})}, "pruning stopped at the bulk limit");
 }
 
 void repeatedContinuation(kj::WaitScope& wait) {
@@ -1150,6 +1198,7 @@ int main() {
     bounds(wait);
     pages(wait);
     repeatedContinuation(wait);
+    longScan(wait);
     orders(wait);
     loadRace(wait);
     recover(wait);

@@ -146,7 +146,7 @@ std::optional<Change> decodeChange(std::string_view bytes) {
 }
 
 struct PagedChangeStore::Scan {
-  ListingProgress progress;
+  ListingProgress progress{ListingProgress::Scope::INCREMENTAL};
   ChangeWindow window;
   std::string token;
 };
@@ -217,7 +217,7 @@ kj::Promise<Cursor> PagedChangeStore::firstKept() {
 }
 
 kj::Promise<void> PagedChangeStore::prune(uint64_t keepMs) {
-  ListingProgress progress;
+  ListingProgress progress{ListingProgress::Scope::INCREMENTAL};
   std::string token, retained;
   do {
     auto page = co_await bucket.listPage(changesPrefix(), pageSize, token);
