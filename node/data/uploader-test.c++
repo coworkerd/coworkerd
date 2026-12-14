@@ -1015,6 +1015,23 @@ void planningLimit(kj::WaitScope& wait) {
   KJ_REQUIRE(store.scan == 3 && attempts && replays == 2);
 }
 
+void physicalCovers(kj::WaitScope& wait) {
+  // A merge over an old merge's endpoint can retire a restore point,
+  // but cannot retire the object. Do not spend the page budget on it.
+  Fixture f;
+  const File spanning{File::MERGED_LOG, 1, 4, term}, base{File::SNAPSHOT, 1, 4, term};
+  for (auto file : {merged, spanning, base}) f.store.objects[name(file)] = "file";
+  unsigned pages = 0;
+  f.store.onPrune = [&](const auto& ctx, const auto& page, const auto& carry) {
+    ++pages;
+    KJ_REQUIRE(page.size() == 3 && carry.replacements.size() == 1 && carry.replacements[0].file == base);
+    KJ_REQUIRE(ctx.progress && ctx.progress->versions.size() == 1 && ctx.progress->versions.contains(name(base)));
+  };
+  f.uploader.firstOpen({}, ReadPlan{base, {}, {}, {}, {}, 4});
+  f.uploader.tick(4096, 4, 0).wait(wait);
+  KJ_REQUIRE(pages == 1);
+}
+
 void wideProofs(kj::WaitScope& wait) {
   auto p = policy;
   p.retentionMs = 1;
@@ -2202,6 +2219,7 @@ int main() {
   mergeAfterSnapshot(io.waitScope);
   interruptedSweep(io.waitScope);
   wideProofs(io.waitScope);
+  physicalCovers(io.waitScope);
   planningLimit(io.waitScope);
   compaction(io.waitScope);
   snapshots(io.waitScope);

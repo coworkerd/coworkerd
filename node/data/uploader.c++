@@ -689,6 +689,10 @@ struct Uploader::State {
       covers.rewind();
       Capture::Item cover;
       while (covers.next(cover)) {
+        // Only restore needs merges crossing another merge's or a
+        // snapshot's endpoint. Still pass any superseding term through.
+        if (cover.ref.file.kind == File::MERGED_LOG && !selected.needsLogRanges() &&
+            cover.ref.file.term <= term) continue;
         auto before = selected.size();
         selected.push_back(cover.ref);
         if (!progress || before == selected.size()) continue;
