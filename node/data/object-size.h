@@ -152,8 +152,12 @@ struct ObjectSizeHooks {
   // Use the shared first-open decision without starting SQLite. Resolve
   // deletion before the cut. Reject missing, pending or uncertain evidence.
   std::function<kj::Promise<DatabaseSize>(Database, Term)> cold;
-  // Atomically install both values, preserving all outstanding holds.
-  std::function<void(const Object&, std::string_view tenant, std::map<uint32_t, DatabaseCharge>)> install;
+  // Snapshot the namespace's cold ledger before any bucket reads. For an
+  // absorbed object use this same version in restoreAbsorbedObject. Never
+  // retry an uncertain restore as a new load. Preserve outstanding holds.
+  std::function<uint64_t(const std::string&)> coldVersion;
+  std::function<void(const Object&, std::string_view tenant, uint64_t version,
+      std::map<uint32_t, DatabaseCharge>)> install;
   // Replace one preallocated pair in the same turn as commit or prefix
   // advancement. Never add the committed growth a second time. Return
   // false if the slot is absent. Like the lease check this must not throw.
@@ -190,6 +194,19 @@ public:
   // non-growing writes independently. No bucket access in this path.
   bool prepared(const Database& db) const {
     return db.object == state->object && state->installed.contains(db.number) && state->current();
+  }
+
+  // Hold through available() and reserveCommit() in one synchronous
+  // turn. Absorption can race the interval after prepare() completes.
+  template <class Account>
+  auto pinGrowth(Account& account, const Database& db) {
+    KJ_REQUIRE(prepared(db), "growth before complete accounting");
+    auto pin = account.pinVerifiedObject(db.object);
+    if (!pin) {
+      invalidate();
+      KJ_FAIL_REQUIRE("cold object requires revalidation");
+    }
+    return pin;
   }
 
   // A reservation or rollback already updated the live ledger.
@@ -260,6 +277,7 @@ private:
   static kj::Promise<void> scan(std::shared_ptr<State> s) {
     KJ_DEFER(s->busy = false);
     s->checkScan();
+    const auto version = s->hooks.coldVersion(s->object.namespaceId);
     auto facets = co_await s->hooks.facets(s->object);
     s->checkScan();
     std::set<uint32_t> numbers{0};
@@ -294,7 +312,8 @@ private:
       add(size);
     }
     s->checkScan();
-    s->hooks.install(s->object, s->tenant, std::move(charges));
+    KJ_REQUIRE(s->hooks.coldVersion(s->object.namespaceId) == version, "cold ledger changed during scan");
+    s->hooks.install(s->object, s->tenant, version, std::move(charges));
     s->installed.swap(numbers);
   }
 };

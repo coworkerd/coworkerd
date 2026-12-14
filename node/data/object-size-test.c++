@@ -41,7 +41,7 @@ struct Fixture {
   std::function<kj::Promise<void>()> answer = [] { return kj::READY_NOW; };
   std::function<void(DatabaseSize&)> alter = [](DatabaseSize&) {};
   std::map<uint32_t, DatabaseCharge> committed;
-  uint64_t held = 0;
+  uint64_t held = 0, version = 7;
 
   kj::Promise<ObjectListingPage> listPage(std::string prefix, uint32_t, std::string cursor) {
     expect(prefix == facetsPrefix(object), "scanned another object");
@@ -80,10 +80,16 @@ struct Fixture {
         alter(result);
         co_return result;
       },
-      [this](const Object& id, std::string_view tenant, std::map<uint32_t, DatabaseCharge> sizes) {
+      [this](const std::string& ns) {
+        expect(ns == object.namespaceId, "unrelated cold version");
+        return version;
+      },
+      [this](const Object& id, std::string_view tenant, uint64_t captured,
+          std::map<uint32_t, DatabaseCharge> sizes) {
+        ++installs;
+        expect(captured == version, "wrong cold version");
         expect(id == object && tenant == "tenant", "wrong account");
         committed.swap(sizes);
-        ++installs;
       },
       [this](const Database& db, DatabaseCharge charge) {
         auto slot = committed.find(db.number);
@@ -239,6 +245,39 @@ void invalidated(kj::WaitScope& wait) {
   gate.fulfiller->fulfill();
   rejected([&] { stale.wait(wait); });
   expect(f.installs == 1 && !f.sizes.prepared(hot), "transferred charge reinstalled");
+}
+
+void versioned(kj::WaitScope& wait) {
+  Fixture f;
+  auto gate = kj::newPromiseAndFulfiller<void>();
+  f.answer = [&] { return kj::mv(gate.promise); };
+  auto stale = f.sizes.prepare();
+  expect(!stale.poll(wait), "no cold read");
+  ++f.version;  // No local notification of the transfer yet.
+  gate.fulfiller->fulfill();
+  rejected([&] { stale.wait(wait); });
+  expect(!f.installs && !f.sizes.prepared(root), "stale cold transfer");
+  f.answer = [] { return kj::READY_NOW; };
+  f.sizes.prepare().wait(wait);
+  struct Account {
+    std::shared_ptr<int> pin = std::make_shared<int>();
+    unsigned calls = 0;
+    std::shared_ptr<int> pinVerifiedObject(const Object& id) {
+      ++calls;
+      expect(id == object, "pinned another object");
+      return pin;
+    }
+  } account;
+  rejected([&] { f.sizes.pinGrowth(account, fresh); });
+  expect(!account.calls, "pinned an unverified database");
+  {
+    auto loan = f.sizes.pinGrowth(account, hot);
+    expect(account.pin.use_count() == 2 && f.reserve(hot, 7 * page), "released pin before reservation");
+  }
+  expect(account.pin.use_count() == 1, "kept idle object pinned");
+  account.pin.reset();
+  rejected([&] { f.sizes.pinGrowth(account, root); });
+  expect(!f.sizes.prepared(hot), "used absorbed balance");
 }
 
 void deletion(kj::WaitScope& wait) {
@@ -470,6 +509,7 @@ int main() {
   pendingAndCancelled(wait);
   superseded(wait);
   invalidated(wait);
+  versioned(wait);
   deletion(wait);
   incomplete(wait);
   shrink(wait);
