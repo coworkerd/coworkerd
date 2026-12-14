@@ -1,0 +1,7 @@
+target_sources(coworkerd-node PRIVATE node/data/terms.c++)
+
+add_executable(coworkerd-data-terms-test EXCLUDE_FROM_ALL
+  node/data/terms-test.c++ node/data/terms.c++ node/data/keys.c++)
+target_link_libraries(coworkerd-data-terms-test PRIVATE common)
+add_test(NAME data-terms COMMAND coworkerd-data-terms-test)
+add_dependencies(check coworkerd-data-terms-test)

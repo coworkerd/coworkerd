@@ -79,6 +79,14 @@ struct FacetKey {
   bool operator==(const FacetKey&) const = default;
 };
 
+// Immutable term-scoped deletion request. Distinct from the permanent
+// FacetKey{database, true}, which closes the number for all successors.
+struct FacetIntentKey {
+  Database database;
+  Term term;
+  bool operator==(const FacetIntentKey&) const = default;
+};
+
 // The inclusive range of an LTX file. A snapshot starts at 1. A cut is a
 // boundary only and uses start == end so that no increment can overflow.
 struct File {
@@ -106,6 +114,7 @@ std::string alarmWakePrefix(const std::string& nodeId);
 std::string alarmWakePrefix(const std::string& nodeId, uint64_t memberEpoch, const Shard&, uint64_t shardEpoch);
 std::string objectsPrefix(std::string_view namespaceId);
 std::string facetsPrefix(const Object& object);
+std::string facetIntentPrefix(const Database&);
 std::string databasePrefix(const Database& database);
 std::string filePrefix(const Database& database, File::Kind kind);
 
@@ -114,8 +123,9 @@ std::string key(const OwnerHint&);
 std::string key(const AlarmHint&);
 std::string key(const AlarmLocator&);
 std::string key(const FacetKey&);
+std::string key(const FacetIntentKey&);
 std::string key(const FileKey&);
-using Key = std::variant<EpochKey, OwnerHint, AlarmHint, AlarmLocator, FacetKey, FileKey>;
+using Key = std::variant<EpochKey, OwnerHint, AlarmHint, AlarmLocator, FacetKey, FileKey, FacetIntentKey>;
 std::optional<Key> parseKey(std::string_view key);
 
 // Relative to databasePrefix(). The caller selects covering logs, then

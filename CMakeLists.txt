@@ -530,7 +530,7 @@ foreach(case nonce-replay key-retirement peer-replacement loss-and-avoidance pur
 endforeach()
 add_executable(coworkerd-loop-mailbox-test EXCLUDE_FROM_ALL node/loop-mailbox-test.c++)
 target_link_libraries(coworkerd-loop-mailbox-test PRIVATE common)
-foreach(case order turns closed signal value question question-closed second-asker ended object in-flight)
+foreach(case order turns closed signal value question question-closed second-asker ended object in-flight caller-lease)
   add_test(NAME node-loop-mailbox-${case} COMMAND coworkerd-loop-mailbox-test ${case})
   set_tests_properties(node-loop-mailbox-${case} PROPERTIES TIMEOUT 10)
 endforeach()
@@ -788,6 +788,7 @@ foreach(case export import migrations project-config wrangler-environment deploy
   add_test(NAME cli-${case} COMMAND "${COWORKERD_TEST_NODE}" --test "${CMAKE_CURRENT_SOURCE_DIR}/cli/test/${case}.test.mjs")
 endforeach()
 add_test(NAME node-error-contract COMMAND "${COWORKERD_TEST_NODE}" --test "${CMAKE_CURRENT_SOURCE_DIR}/node/error-contract.test.mjs")
+include(tests/cluster/faults/tests.cmake)
 add_test(NAME accepting-http-cpu-profile COMMAND "${COWORKERD_TEST_NODE}" --test
   "${CMAKE_CURRENT_SOURCE_DIR}/tests/cluster/main-thread-profile/accepting-perf.test.mjs")
 add_test(NAME node-compact-invocation-json COMMAND coworkerd-node-contract-test compact-invocation-json)

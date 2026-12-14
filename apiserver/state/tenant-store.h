@@ -27,6 +27,9 @@ struct TenantPage {
 struct Revision {
   state::Manifest manifest;
   std::vector<state::CodeObject> content;
+  // For each new mapping, use a distinct, syntactically valid placeholder
+  // id here and in the manifest. TenantStore draws the actual id and
+  // records the creation time. Do not register a placeholder.
   std::vector<state::NamespaceRegistration> registrations;
   std::vector<state::Claim> claims;
   state::Change change;
@@ -43,6 +46,11 @@ struct StoredManifest {
 struct CreatedRevision {
   bool created;
   std::string etag;
+  // A bare false can follow a lost PUT reply and a read-back of
+  // different bytes. Set only for a direct rejection because the key
+  // exists, with no earlier unresolved PUT in that call. Never set both
+  // flags. Even a direct rejection cannot settle a pending retry.
+  bool definitelyRejected = false;
 };
 struct Publication {
   Revision revision;
@@ -53,9 +61,15 @@ struct Publication {
   std::vector<state::CodeObject> addedContent;
   std::vector<state::NamespaceRegistration> addedRegistrations;
   bool confirmed = false;
+  // In process only. Keep the correction's own proposal and publication
+  // position across interruptions without replacing the original attempt.
+  struct Correction;
+  std::shared_ptr<Correction> correction;
 };
 struct LateRevision {
-  state::ManifestKey key;  // conflict requiring a fresh read, outcome uncertain
+  // Outcome uncertain. The caller must read the current tenant state
+  // again before deciding how to proceed. Never recompute this edit.
+  state::ManifestKey key;
 };
 using CommitResult = std::variant<state::Manifest, LateRevision>;
 struct MaintenanceEntry {
@@ -69,6 +83,14 @@ struct MaintenancePage {
 
 class TenantStorage {
 public:
+  // current() and read() each get the full configured manifest read
+  // budget (default 8 MiB) per object. An exact fit is valid. Only if
+  // that object exceeds the limit, stop and attach this detail with
+  // an empty payload. Never forward it from another operation or attach
+  // it to transport or decoding failures. This says nothing about which
+  // revision is latest, or whether a conditional create succeeded.
+  static constexpr kj::Exception::DetailTypeId OVERSIZED_CANDIDATE_DETAIL = 0x636f776b2d63616eull;
+
   virtual ~TenantStorage() = default;
   // Refuse incompatible rewrites and multiple writers without reliable
   // conditional creation. Fakes may change features between attempts.
@@ -90,9 +112,8 @@ public:
   // Read the store age of this exact key, including new registrations.
   // Only absence gives nullopt. Missing clock evidence fails the operation.
   virtual kj::Promise<std::optional<uint64_t>> ageMs(state::Key) = 0;
-  // Bound elapsed local time during the sweep, never the age of an object.
+  // Bound elapsed local time during preparation, never the age of an object.
   virtual uint64_t monotonicMs() const = 0;
-  virtual uint64_t sweepWindowMs() const = 0;
   virtual kj::Promise<void> upload(state::CodeObject) = 0;
   virtual kj::Promise<std::optional<StoredCode>> fetch(state::CodeKey) = 0;
   // Validate quotas and return the complete deterministic encoding, writer
@@ -100,6 +121,14 @@ public:
   virtual std::string encode(const state::Manifest&, state::ManifestLimits) const = 0;
   virtual kj::Promise<CreatedRevision> createRevision(state::ManifestKey, std::string bytes) = 0;
   virtual kj::Promise<void> publishCurrent(state::ManifestKey) = 0;
+};
+
+// T8M adds these operations to the store reads used by T8. The request
+// path needs no maintenance implementation or reporting callbacks.
+class TenantMaintenanceStorage {
+public:
+  virtual ~TenantMaintenanceStorage() = default;
+  virtual uint64_t sweepWindowMs() const = 0;
   virtual kj::Promise<MaintenancePage> scan(std::string tenantId, std::string continuation, uint32_t limit) = 0;
   // Separate liveness tests. Resolve the latest manifest by §5 and walk
   // its complete content graph. Check registrations across all retained
@@ -110,8 +139,13 @@ public:
   virtual void reportMissing(std::string tenantId, std::string worker, std::string version,
       state::CodeKey missing) = 0;
   virtual void reportDeleted(std::string tenantId, std::string namespaceId) = 0;
-  // Exactly one DELETE, including on a lost answer. No adapter retries.
-  virtual kj::Promise<void> remove(state::Key) = 0;
+  // The object exists but is old and outside the latest content graph.
+  // Pass its tenant, kind and digest together, with the observed store age.
+  // Reporting never schedules a delete, even when a report is retried.
+  virtual void reportUnreferenced(state::CodeKey key, uint64_t ageMs) = 0;
+  // Only a numbered manifest revision can be pruned. No content DELETE
+  // or removal of current. One request, including on a lost answer.
+  virtual kj::Promise<void> removeRevision(std::string tenantId, uint64_t revision) = 0;
 };
 
 class TenantStore {
@@ -131,25 +165,64 @@ public:
   // objects older than half the sweep age and replace equally old new
   // registrations with fresh random ids throughout the proposal (§6.1).
   // Revalidate preparation if half the age elapses before dispatch.
+  // Each new namespace id belongs to one proposed revision. Read the base
+  // before registering it. If a different base still requires introduction,
+  // allocate a fresh id even when the previous registration is young.
+  //
+  // An Edit may mark namespaces deleting, but never release them or
+  // announce their deletion. Only a new restore needs a live source.
+  // Preserve an existing reservation's intent and destination.
   //
   // Draw 128 fresh bits per computation, including after a proven conflict.
   // The caller retains attempt for one logical edit across awaits. Preserve
   // the exact bytes from dispatch. Resolve an uncertain create by reading
-  // back all bytes or resending those bytes. Absence cannot exclude a late
-  // create. Never change ids or rerun Edit on an unresolved attempt.
-  // For every revision including 1, list strictly after it to the end or
-  // the second revision found. Zero or one confirms. Two means LateRevision:
-  // reread, never delete or proceed to step 3. It may already be history.
+  // back all bytes or resending those bytes. If a retry finds the revision
+  // taken, read it back. The first create may have succeeded. Absence or an
+  // inconclusive read leaves the attempt unresolved. Never change ids or
+  // rerun Edit on an unresolved attempt.
+  // After a successful create or read-back (even of different bytes),
+  // list strictly after the attempted revision, including revision 1,
+  // to the end or the second successor. Then check the permanent tenant
+  // deletion mark. If present, fail without further publication.
+  // Two successors mean LateRevision (outcome uncertain). The caller
+  // must read the current state again. Do not rerun Edit, delete the
+  // revision or proceed to step 3. With at most one successor, our bytes
+  // confirm the edit. Only then do different bytes prove a conflict that
+  // allows recomputation against a fresh read.
   //
   // Record confirmation before step 3. Resume only unfinished work in this
   // process. Recheck every added object and registration. Re-upload missing
-  // bytes. For a newly marked registration, remove just that id by a fresh
-  // revision preserving concurrent changes and fail the request. Otherwise
-  // complete claims, current and change entry before reporting success.
+  // bytes. For a missing, mismatched or marked registration, remove only the
+  // mapping still naming that id in a fresh revision and fail the request.
+  // Recheck the id and deletion state on each attempt. Preserve concurrent
+  // changes. If deletion is underway, leave the mapping to §9 step 5,
+  // which releases the name and quota after purge. An uncertain read
+  // permits neither removal nor success. After verification, finish the
+  // claims, update current and append the change entry before reporting
+  // success.
   // Across restart the next write repairs claims and nodes recheck state.
   // The change list cannot deduplicate arbitrary edits.
   kj::Promise<CommitResult> commit(std::string tenantId, Edit, std::optional<Publication>& attempt);
+  // For NamespaceStore::removeFromManifest only after §9 step 4 has
+  // purged data and aborted unfinished uploads. The caller owns that
+  // proof. A deletion mark alone is insufficient. Release just this id
+  // while still deleting. Keep attempt for retries of this release only.
+  kj::Promise<CommitResult> removeAfterPurge(state::NamespaceRegistration completed,
+      std::optional<Publication>& attempt);
   kj::Promise<TenantPage> list(std::string continuation, uint32_t limit);
+
+private:
+  struct State;
+  std::unique_ptr<State> state;
+};
+
+// Implemented in tenant-maintenance.c++ (T8M) with its own private state.
+// Neither module needs to link the other in order to test its operations.
+class TenantMaintenance {
+public:
+  TenantMaintenance(TenantStorage&, TenantMaintenanceStorage&, state::NamespaceStore&,
+      const state::ContentGraph&);
+  ~TenantMaintenance();
   // Keep at least the latest two. Remove all older revisions, including
   // late creates below the retained range, one at a time in ascending order.
   // Confirm the preceding one is gone before the next delete. No unordered
@@ -158,14 +231,15 @@ public:
   // Administrative pages only. Filter deleted registrations. Restore hints
   // from facts. Return the next continuation, empty at the end.
   kj::Promise<std::string> repair(std::string tenantId, std::string continuation, uint32_t limit);
-  // Report versions with missing objects by name and references to marked
-  // registrations each round. For every candidate re-read store age first
-  // (strictly older than sweepAgeMs), then sample liveness last. Delete code
-  // only outside the latest revision's closure. Mark a registration only
-  // with an empty data prefix and no retained reference, then follow §9.
+  // Report missing objects by version and invalid registration references
+  // each round. Report old unreferenced content without deleting it (§6.1).
+  // Observe the orphan registration first, then read the tenant's current
+  // revision. Wait for a revision strictly later than that reading. A
+  // permanent tenant deletion mark substitutes for this advancement even
+  // without a manifest. In both cases check age (older than sweepAgeMs),
+  // empty data prefix and no retained reference, in order.
   // Measure from the start of the age check using monotonicMs. If outside
-  // sweepWindowMs restart this candidate. Send once. A late delete can
-  // still race step 3, hence the reports even for previously checked keys.
+  // sweepWindowMs restart this candidate. Send the mark once and follow §9.
   kj::Promise<std::string> sweep(std::string tenantId, std::string continuation, uint32_t limit);
 
 private:
