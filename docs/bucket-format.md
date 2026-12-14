@@ -134,13 +134,16 @@ Creation and upload revisions are positive and no later than the manifest revisi
 to a different source namespace. Its resolved commit is positive. Both timestamp and bookmark
 requests resolve to a position carrying the ordered image digest defined in
 [the durable data format](durable-data-format.md#10-deleting-namespaces-retention-restore-to-a-point-in-time),
-section 10. A requested bookmark must match the resolved object, database, commit, checksum
-and image digest exactly.
+section 10. Both a requested bookmark and the resolved position identify a committed
+image. Their database checksum has bit 63 set, even for an empty image
+(durable-data-format.md, sections 7 and 8). Check this on read and write. A requested
+bookmark must match the resolved object, database, commit, checksum and image digest exactly.
 
 The destination namespace is the database entry's `id`. The source namespace for
 both positions is `sourceNamespaceId`. The client supplies `operationId` as 16 to 128
 ASCII letters, digits or hyphens, as in the [restore API](control-plane-api.md).
-Compare it byte for byte within the tenant.
+Compare ids byte for byte. On read and write, require each operation id to
+be unique across all reservations and receipts in the tenant.
 While restoring, `restore` holds the object and `restoreReceipt` is `null`.
 Activation moves it unchanged to `restoreReceipt` in the same revision that
 sets the entry active and `restore` to `null`. An ordinary database and a deleting database have both
@@ -195,8 +198,10 @@ the write limit falls. Both budgets default to 8 MiB.
    report the size failure. Apply the same test to each later candidate. An unreadable
    latest revision never permits using an older one.
    Once the final listing and deletion check establish an oversized live head,
-   withdraw the resident view from new requests and fence older loads. A failed
-   read or incomplete listing alone leaves a verified resident in service (7.2).
+   stop serving that revision and older ones to new requests and fence their loads.
+   If the check for revision 5 finishes after a verified revision 6 has been installed,
+   keep 6 and still prevent an earlier load of 4 from installing. A failed read or
+   incomplete listing alone leaves a verified resident in service (7.2).
 
 2. A tenant with a deleted mark has no state, whatever its directory still holds. A reader looks for the mark
    after the listing that ended its read of rule 1 as well: the mark is created before the tenant's directory is
@@ -274,7 +279,8 @@ that attempt lost. Pruning the winning revision before a diagnostic read cannot
 change the result. Check for permanent deletion. This proven loss needs no
 successor count. If an earlier create remains unresolved, even a definite
 rejection of its retry still requires the successor count and deletion check
-in step 2.
+in step 2. A read-back with different bytes after a lost reply cannot by
+itself turn that attempt into a definite loss.
 With the mark absent, different bytes prove a loss only with at most one successor. Two or more
 successors after a successful or unresolved create mean a conflict with an unknown outcome.
 Uncertainty takes precedence over conflict for retries. A failed confirmation read preserves any
@@ -403,9 +409,10 @@ the record, so they need not be in commit order and never decide which writer wo
   unfinished uploads still follow the orphan checks in section 6.1. Physical cleanup converges after
   the last outstanding write arrives. After the registration is gone, the sweep in section 5
   rule 7 also finds an unfinished upload first seen after step 6 of section 9.
-- The system tenant `default` cannot be deleted, even by the internal tool. No permanent
-  tenant deletion mark is written for it. The tool can remove its individual namespaces
-  under section 9. Their cleanup does not require a tenant deletion mark.
+- The system tenant `default` stays active. Even the internal tool cannot commit a
+  `deleting` revision or write a permanent deletion mark for it. The tool can
+  remove individual namespaces under section 9. Their cleanup does not require
+  a tenant deletion mark.
 
 ## 7. How nodes learn of changes
 
@@ -444,7 +451,10 @@ Thus once a node sees a later position, it can recover any gap before it from cu
   deletion, invalidate the affected answers and prevent older loads from installing
   them again. This also applies to entries without a tenant revision. Only the
   affected writer's progress waits. No cold tenant needs to load.
-  Running requests may finish. No separate applied position is needed.
+  Running requests may finish. The position reports local invalidation. It does
+  not certify or wait for completion of shard release. On observing deletion,
+  stop serving and relinquish the shards under section 9. No separate applied
+  position is needed.
 - Every loaded tenant is rechecked periodically, so a lost entry delays a change and never keeps it away.
 - A node reports the position processed for each writer and any pending tenant
   refreshes. Deployment confirmation uses both.
@@ -745,6 +755,9 @@ Keep both forms readable for the full period, including the entire UTC
 hour containing the cutoff. Expire only earlier hours. At 12:30 UTC with
 a 744-hour period, keep the whole hour starting at 12:00 UTC 31 days earlier.
 Including the current hour, continuous traffic can span 745 UTC hours.
+An hour expires when its end is at or before the cutoff. Apply one cutoff
+to both forms across a sweep's pages. A delayed deletion must never erase
+a charge accepted after a restart or a change of the retention period.
 
 Before seeding a replacement, exclude earlier writers of that node's hour and
 settle every outstanding write or fence it so it cannot land. A timeout, a restart
@@ -757,7 +770,11 @@ totals in order, ensuring that no older write can land after the final total.
 Without proof report that tenant's baseline as incomplete and do not seed it.
 The first absolute row includes the proven baseline and replaces only that
 tenant's share.
-For that tenant, node and hour use the highest replacement revision regardless of page order.
+
+Reconcile across all pages before adding counts to a history total. For each
+tenant, node and hour use the highest replacement revision regardless of page
+order. Suppose a legacy hour contains 5 for X and 4 for Y. Later revisions
+replace X with 6 and then 7. Every page order gives 7 for X and 4 for Y.
 
 For each node, hour and tenant, count identical legacy observations at the
 same `updatedAtUnixMs` once. If counts disagree at the latest timestamp and

@@ -301,9 +301,11 @@ applies also to a returning sole holder. A pending deletion request or an empty
 directory cannot discharge the obligation. A new facet with the same name has a
 different number. Settlement alone proves neither publication nor a vote.
 After a restart each holder verifies the exact mark and its own durable settlement
-through the last admitted position of that database and term. The stream stays
-closed and evidence of possible exposure survives. If that proof is incomplete,
-finish settlement before answering or releasing.
+through the last admitted position of that database and term. Establish the
+admitted position independently of the settlement being checked. A record
+settling through 4 cannot prove that 5 was never admitted. Keep the stream
+closed and preserve evidence of possible exposure. Withhold the answer or
+release until the bound is known and settlement covers it.
 The usual refusal, term, release and lease checks still apply. Deletion of a
 whole namespace follows section 10.
 
@@ -641,6 +643,10 @@ Local files; the protocol and the tail log between owner and partners, which onl
 - Retention is per namespace, by default none for ordinary objects and seven days for D1. Pruning and restore use the same evidence, including files outside the replay plan. For each position the period starts at the earliest `LastModified` among present replacements allowed by section 5 for that position. A multipart timestamp can be the start of the upload.
 - A replacement proves expiry over its range when the store's `Date` on the page listing it is at least the retention period after its own `LastModified`. Test each replacement separately. Never combine timestamps from different pages. When several replacements prove the same expiry at a position, use the one with the earliest `LastModified` among them. An earlier timestamp without sufficient age on its own page cannot displace that proof. A small log expires as a file only when these ranges together cover it in full.
 - For a fixed history and period, removing a replacement cannot restart the clock. A merge or snapshot may itself go only once an eligible snapshot covering it has aged through the period. That snapshot preserves the proof for each position covered by the removed file.
+- A late multipart completion cannot reset an existing file's coverage time.
+  Completion is conditional (sections 8 and 12). The original timestamp cannot
+  be reconstructed from a replacement timestamp. A store that changes it on
+  collision fails acceptance. A reader cannot use that change to revive a point.
 - Missing or inconsistent clock evidence cannot authorize removal. A changed validator or modification time invalidates the saved evidence. Recheck the exact name in a fresh listing before using it again. Restore cannot offer a point whose retention it cannot establish.
 - For timestamp and bookmark requests, check the whole directory before restricting it to
   the target. A restore point `p` expires when a merged log or snapshot that counts under
@@ -706,8 +712,9 @@ partners, confirm a locator for this owner, membership epoch, namespace, shard a
 under `alarm-wake/by-owner/<node id>/...`. The candidate checks its lease, the winning
 term and the live namespace. It may publish this clue before it may serve. Resolve a
 lost reply by confirming the exact name. Keep the locator even with no hints. The
-first alarm can be confirmed on disk before its hint reaches the bucket. This costs
-a locator for every opened term, even on idle shards.
+locator therefore exists before partners can confirm the first alarm in the
+term. The alarm can be confirmed on disk before its own hint reaches the bucket.
+This costs a locator for every opened term, even on idle shards.
 
 On loss or release, the eligible successor (6.2–6.4) follows the locator without waiting
 for a request. Revisit lost and released owners in pages, including after restart. Process
