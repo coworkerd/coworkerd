@@ -245,9 +245,11 @@ public:
   // Retry up to 16 pending term refusals and up to 16 unfinished
   // scoped uploads per tick in separate rotations, even if the
   // successor has already opened with other partners. During departure,
-  // keep retrying fences independently of the final drain. Only the
-  // leavePermanently result establishes completion. Reclaim abandoned
-  // partial transfers after assemblyIdleMs.
+  // keep retrying fences independently of the final drain. Also inspect
+  // up to 16 retained stream positions per tick for durable refusals
+  // without an in-memory retry key after restart. Resume discovery at
+  // the next position. Only leavePermanently establishes completion.
+  // Reclaim abandoned partial transfers after assemblyIdleMs.
   // Three intervals without notice (90 s by default) trigger an upload.
   // Another append cannot postpone it. Retry failures without losing data.
   kj::Promise<void> tick(uint64_t nowMs);

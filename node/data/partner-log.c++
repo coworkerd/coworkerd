@@ -240,6 +240,7 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
   size_t pendingDiscards = 0;
   std::set<Fence> closing, unfinished;
   std::optional<Fence> lastRetry, lastUploadRetry;
+  std::string departureCursor;
   std::map<Fence, kj::ForkedPromise<void>> finishing;
   std::map<Fence, kj::ForkedPromise<void>> completing;
   bool stopping = false;
@@ -941,23 +942,24 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
     // A restarted departure has no in-memory retry keys. A fence and
     // retained frames are the durable work list. Look past a stalled
     // departure page without reading WAL or staging another global drain.
-    std::string cursor;
-    unsigned started = 0;
-    do {
-      auto page = io.recover({}, cursor, PAGE);
-      KJ_REQUIRE(page.positions.size() <= PAGE && (page.next.empty() || page.next != cursor));
+    size_t remaining = 16;
+    while (remaining && unfinished.size() < limits.pendingScopes) {
+      auto limit = uint32_t(std::min(remaining, limits.pendingScopes - unfinished.size()));
+      auto page = io.recover({}, departureCursor, limit);
+      KJ_REQUIRE(page.positions.size() <= limit && (page.next.empty() || page.next != departureCursor));
       for (auto& entry : page.positions) {
-        if (unfinished.size() >= limits.pendingScopes || started == 16) return;
         auto& pos = entry.durable;
         Shard shard{pos.database.object.namespaceId, pos.shard};
         auto key = fence(shard, pos.term);
-        if (!unfinished.contains(key) && io.fenced(shard, pos.term)) {
+        if (!unfinished.contains(key) && io.fenced(shard, pos.term))
           tasks.add(requestFinish(shard, pos.term));
-          ++started;
-        }
       }
-      cursor = std::move(page.next);
-    } while (!cursor.empty());
+      // Save the exact continuation even if this batch had no fences.
+      // Limit the metadata work per tick as well as the active drains.
+      departureCursor = std::move(page.next);
+      remaining -= page.positions.size();
+      if (departureCursor.empty() || page.positions.empty()) return;
+    }
   }
 
   void retryUploads() {

@@ -896,7 +896,7 @@ void departureFences(kj::WaitScope& wait) {
     }
   }
   // A's scoped retry also visits the record held by the departure scan.
-  KJ_REQUIRE(io.fences.size() == 129 && io.scopedVisits == 1 && io.attempts.size() == 1);
+  KJ_REQUIRE(io.fences.size() == 129 && io.scanVisits == 10 && io.scopedVisits == 1 && io.attempts.size() == 1);
   io.create.release();
   leaving.wait(wait);
   KJ_REQUIRE(io.durable.empty() && io.bucket.size() == 1);
@@ -1004,6 +1004,36 @@ void restartedScopedRetry(kj::WaitScope& wait) {
   io.create.release();
   leaving.wait(wait);
   KJ_REQUIRE(io.bucket.size() == 2 && io.durable.empty());
+}
+
+void resumeBeyondFirstBatch(kj::WaitScope& wait) {
+  Fake io;
+  io.pageSizeLimit = 3;
+  io.closed = true;
+  for (unsigned i = 1; i <= 16; ++i) {
+    Record a{1, {db.object, i}};
+    io.save({a.database, shard.number, old, 1, 0, a.post, {100, pageSize, a.frames}});
+  }
+  auto object = onShard(tenantB.number);
+  object.namespaceId = tenantB.namespaceId;
+  Record b{1, {object, 0}, old, tenantB.number};
+  io.save({b.database, tenantB.number, old, 1, 0, b.post, {100, pageSize, b.frames}});
+  io.fences.emplace_back(tenantB, old);
+  PartnerLog log("peer", io, 30000, io.limit, io);
+  io.create.hold = true;
+  auto leaving = log.leavePermanently();
+  KJ_REQUIRE(!leaving.poll(wait) && io.create.waiting.size() == 3);
+  auto visits = io.scanVisits;
+  io.create.hold = false;
+  log.tick(1).wait(wait);
+  KJ_REQUIRE(io.scanVisits == visits + 16 && io.scopedVisits == 0 && io.replays == 3);
+  log.tick(2).wait(wait);
+  wait.poll();
+  KJ_REQUIRE(io.scopedVisits == 1 && io.bucket.size() == 1 && io.bucket.front().first.database == b.database);
+  KJ_REQUIRE(!leaving.poll(wait) && io.fenceCalls == 0 && io.replays == 4);
+  io.create.release();
+  leaving.wait(wait);
+  KJ_REQUIRE(io.bucket.size() == 17 && io.durable.empty());
 }
 
 void boundedScopes(kj::WaitScope& wait) {
@@ -3162,6 +3192,7 @@ int main() {
   departureFences(wait);
   retryLostHintDuringDeparture(wait);
   restartedScopedRetry(wait);
+  resumeBeyondFirstBatch(wait);
   boundedScopes(wait);
   canceledFinish(wait);
   boundedRecovery(wait);
