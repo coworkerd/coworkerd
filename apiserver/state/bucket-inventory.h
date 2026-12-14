@@ -73,25 +73,33 @@ public:
     UsagePage result;
     if (!batch.deferred.empty()) result.continuation = batch.selected.rbegin()->first;
     progress.advance(result.continuation);
+    // One exact reread can resolve several tenants. Preserve unresolved
+    // conflicts until we know which hours survived the last reread.
     for (auto& [name, hour]: batch.selected) {
-      if (expired(hour.key.nodeId, hour.key.hour)) continue;
-      // One exact reread can resolve several tenants. Its counts still
-      // need independent proof of the acknowledged legacy baseline.
-      std::optional<NodeUsageHour> exact;
-      if (std::any_of(hour.tenants.begin(), hour.tenants.end(), [](const auto& entry) {
+      if (std::none_of(hour.tenants.begin(), hour.tenants.end(), [](const auto& entry) {
         return entry.second.conflict && !entry.second.revision;
-      })) {
-        exact = co_await storage.exactUsage(hour.key);
-        if (expired(hour.key.nodeId, hour.key.hour)) continue;
-      }
-      NodeUsageHour resolved{hour.key.nodeId, hour.key.hour, 0, {}};
+      })) continue;
+      auto exact = co_await storage.exactUsage(hour.key);
+      if (!exact || exact->nodeId != hour.key.nodeId || exact->hour != hour.key.hour) continue;
       for (auto& [tenant, best]: hour.tenants) {
-        if (best.conflict) {
-          requireStorage(!best.revision && exact && exact->nodeId == hour.key.nodeId &&
-              exact->hour == hour.key.hour && exact->tenants.contains(tenant), "unresolved usage tie");
-          best.counts = exact->tenants.at(tenant);
+        if (!best.conflict || best.revision) continue;
+        auto found = exact->tenants.find(tenant);
+        if (found != exact->tenants.end()) {
+          best.counts = found->second;
           best.time = exact->updatedAtUnixMs;
+          best.conflict = false;
         }
+      }
+    }
+
+    // A sweep can seal an earlier hour during any page or exact read.
+    // Check the durable bound after the last await, including for departed
+    // nodes. An unknown bound must fail the page before any counts escape.
+    for (const auto& [name, hour]: batch.selected) {
+      if (expired(hour.key.nodeId, hour.key.hour)) continue;
+      NodeUsageHour resolved{hour.key.nodeId, hour.key.hour, 0, {}};
+      for (const auto& [tenant, best]: hour.tenants) {
+        requireStorage(!best.conflict, "unresolved usage tie");
         requireStorage(best.revision || storage.confirmsLegacy(hour.key, tenant, best.counts),
             "unproven usage baseline");
         resolved.updatedAtUnixMs = std::max(resolved.updatedAtUnixMs, best.time);
@@ -99,8 +107,6 @@ public:
       }
       result.hours.push_back(std::move(resolved));
     }
-    // An exact read for a later node-hour may have crossed a sweep.
-    std::erase_if(result.hours, [&](const auto& h) { return expired(h.nodeId, h.hour); });
     co_return result;
   }
 

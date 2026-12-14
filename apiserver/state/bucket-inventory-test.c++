@@ -1,6 +1,7 @@
 #include "bucket-inventory.h"
 
 #include <array>
+#include <functional>
 #include <map>
 #include <stdexcept>
 
@@ -55,7 +56,8 @@ struct Store {
   std::optional<std::string> expected;
   std::optional<NodeUsageHour> exact;
   std::vector<HourlyUsageKey> rereads;
-  std::string sealed, sealOnPage, sealOnRead;
+  std::string sealed, sealOnRead;
+  std::function<void()> beforeNextPage, beforeBound;
   std::string unproven;
   std::map<std::string, CodeObject> objects;
   std::vector<std::string> reads, visits, work;
@@ -83,15 +85,16 @@ struct Store {
     visits.push_back(token);
     check(visits.size() < 50, "unbounded usage pass");
     if (!hours.contains(token)) co_return std::nullopt;
-    if (!token.empty() && !sealOnPage.empty()) sealed = sealOnPage;
+    if (!token.empty() && beforeNextPage) beforeNextPage();
     co_return hours.at(token);
   }
   std::string sealedBefore(const std::string& node) {
+    if (beforeBound) beforeBound();
     return node == "departed" ? sealed : std::string{};
   }
   kj::Promise<std::optional<NodeUsageHour>> exactUsage(HourlyUsageKey key) {
+    if (key.hour == sealOnRead) sealed = sealOnRead;
     rereads.push_back(std::move(key));
-    if (!sealOnRead.empty()) sealed = sealOnRead;
     co_return exact;
   }
   bool confirmsLegacy(const HourlyUsageKey&, const std::string& id, const UsageCounts&) {
@@ -210,6 +213,7 @@ void usage(kj::WaitScope& wait) {
   };
   std::array<RawUsage, 3> raw{{{{old}, {}, {}}, {{}, {lower}, {}}, {{}, {higher}, {}}}};
   std::array order{0, 1, 2};
+  s.sealed = h;
   do {
     for (bool gap: {false, true}) {
       s.hours.clear();
@@ -227,6 +231,25 @@ void usage(kj::WaitScope& wait) {
     }
   } while (std::next_permutation(order.begin(), order.end()));
 
+  // The first page returned X=6. A sweep seals the hour and removes
+  // X=7 before the second page. Neither X=6 nor legacy Y=4 may escape.
+  s.hours = {{"", {{old}, {lower}, "A"}}, {"A", {{}, {higher}, ""}}};
+  s.beforeNextPage = [&] {
+    s.sealed = next;
+    s.hours.at("A").rows.clear();
+  };
+  read();
+  check(s.visits == std::vector<std::string>{"", "A"} && s.hours.at("A").rows.empty() &&
+      !delivered, "published an expired partial hour");
+  s.beforeNextPage = {};
+  s.beforeBound = [&] {
+    check(s.visits.size() == 2, "checked retention before the last page");
+    failStorage("retention unavailable");
+  };
+  read({}, true);
+  s.beforeBound = {};
+  s.sealed = h;
+
   s.hours = {{"", {{old}, {}, "A"}}, {"A", {{old}, {}, ""}}};
   read();
   check(sums == Totals{{"x", 5}, {"y", 4}} && s.rereads.empty(), "identical legacy observations");
@@ -243,7 +266,13 @@ void usage(kj::WaitScope& wait) {
     read("y");
     check(s.rereads.empty() && sums == Totals{{"y", 4}}, "sibling required another tenant's proof");
     s.unproven.clear();
+    s.exact->nodeId = "other";
+    read({}, true);
+    s.exact->nodeId = old.nodeId;
     s.exact->hour = next;
+    read({}, true);
+    s.exact->hour = h;
+    s.exact->tenants.erase("x");
     read({}, true);
     s.exact.reset();
     read({}, true);
@@ -287,11 +316,11 @@ void usage(kj::WaitScope& wait) {
   auto kept = old;
   kept.hour = next;
   s.hours = {{"", {{old}, {}, "A"}}, {"A", {{kept}, {}, ""}}};
-  s.sealOnPage = next;
+  s.beforeNextPage = [&] { s.sealed = next; };
   read();
   check(delivered == 1 && sums.at("x") == 5, "missed seal or dropped cutoff hour");
   s.sealed.clear();
-  s.sealOnPage.clear();
+  s.beforeNextPage = {};
   auto tied = kept;
   tied.tenants.at("x").requests = 13;
   s.hours["A"].next = "B";
@@ -300,6 +329,20 @@ void usage(kj::WaitScope& wait) {
   s.exact = tied;
   read();
   check(delivered == 1 && sums.at("x") == 13, "published earlier hour across seal during reread");
+
+  // The first tie has no matching reread. Only the second reread moves
+  // the bound past it. Until then we cannot judge the earlier conflict.
+  auto stale = old;
+  stale.tenants.at("x").requests = 8;
+  s.sealed = h;
+  s.hours[""].next = "stale";
+  s.hours["stale"] = {{stale}, {}, "A"};
+  s.beforeBound = [&] {
+    check(s.rereads.size() == 2, "checked retention before the final reread");
+  };
+  read();
+  check(s.rereads == std::vector<HourlyUsageKey>{{"departed", h}, {"departed", next}} &&
+      delivered == 1 && sums == Totals{{"x", 13}, {"y", 4}}, "rejected a tie in an expired hour");
 }
 
 void usageBudget(kj::WaitScope& wait) {
