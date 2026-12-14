@@ -209,8 +209,8 @@ public:
   // After process restart, use NEVER_EXPOSED only with durable evidence
   // that this exact position was never confirmed, sent or uploaded. Restore
   // all charges (even a missing predecessor) before checking the suffix.
-  // During that check only an identical, outstanding prefix charge can
-  // reattach. A concurrent coverage answer may already have settled it.
+  // During the check and after sealing, only an identical, outstanding
+  // prefix charge can reattach. Coverage may already have settled it.
   // Missing replies alone are UNKNOWN. An ordinary reattachment leaves
   // existing evidence unchanged. Import records with possible prior
   // exposure as UNKNOWN. Restore the discard fence after all charges go.

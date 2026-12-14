@@ -303,8 +303,10 @@ public:
       return;
     }
     // An existing prefix charge may be reattached during a suffix check.
-    // Never import a new one there or revive a concurrently covered one.
-    if (account.checking()) throw std::invalid_argument("new charge during recovery");
+    // Coverage may have settled it before we acquired the lock, even
+    // if the operation has since finished. A sealed stream stays closed
+    // to fresh imports while matching outstanding charges can reattach.
+    if (account.closed()) throw std::invalid_argument("new charge on a closed stream");
     // Reopening under a smaller limit must preserve the entire debt.
     // New reservations wait for coverage to restore headroom.
     if (bytes > UINT64_MAX - used) throw std::overflow_error("recovered upload bytes overflow");

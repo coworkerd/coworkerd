@@ -1484,7 +1484,12 @@ void coveredWhileChecking(kj::WaitScope& wait) {
   invalid([&]() { node->recover(root, first, 1, recordSize, true); });
   disk.gated = false;
   disk.gates.at(0)->fulfill();
-  KJ_REQUIRE(result.wait(wait) && bool(node->reserve(facet, first, recordSize)));
+  KJ_REQUIRE(result.wait(wait));
+  // A reattachment that started before coverage may acquire the budget
+  // lock only after suffix verification has completed.
+  invalid([&]() { node->recover(root, first, 1, recordSize, true); });
+  auto suffix = node->reserve(facet, first, recordSize);
+  KJ_REQUIRE(bool(suffix) && !node->reserve(facet, first, 1));
 }
 
 void locateBoundary(kj::WaitScope& wait) {
