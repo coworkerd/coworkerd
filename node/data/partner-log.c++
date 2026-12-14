@@ -65,10 +65,35 @@ std::string_view bytes(Append part) {
 // across changes of term. Keep only databases with live reservations.
 using Slots = std::map<std::tuple<std::string, std::string, uint32_t>, unsigned>;
 
+struct Budget {
+  uint32_t count = 0;
+  uint64_t bytes = 0;
+};
+
+// Move with the payload, including when ownership passes from a sink
+// to a disk task. The budget outlives the streams and their tasks.
+struct Charge {
+  Budget* budget;
+  uint64_t bytes;
+
+  Charge(Budget& b, uint64_t size): budget(&b), bytes(size) {
+    ++budget->count;
+    budget->bytes += bytes;
+  }
+  Charge(Charge&& other) noexcept: budget(std::exchange(other.budget, nullptr)), bytes(other.bytes) {}
+  ~Charge() {
+    if (budget) {
+      --budget->count;
+      budget->bytes -= bytes;
+    }
+  }
+};
+
 struct Partial {
   Metadata meta;
   uint64_t number, total, lastPiece;
   Slots::iterator slots;
+  Charge charge;
   std::string frames;
 };
 
@@ -102,8 +127,10 @@ std::optional<Changes> decode(uint32_t pageSize, std::string_view frames) {
 }
 
 struct Writing {
+  Charge charge;
   Commit commit;
   kj::ForkedPromise<PartnerReply> reply;
+  std::shared_ptr<uint32_t> waiters;
 };
 
 struct Stream {
@@ -155,8 +182,7 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
   const ltx::Codec& codec;
   PartnerLimits limits;
   Slots slots;
-  uint64_t reservedBytes = 0;
-  uint32_t partialCount = 0;
+  Budget retained;
   std::map<StreamId, Stream> streams;
   uint64_t settlementVisits = 0;
   std::set<Fence> closing;
@@ -216,9 +242,11 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
     return load(std::move(key), recovery ? &*recovery : nullptr);
   }
 
-  void refund(Slots::iterator slot, uint64_t total) {
-    reservedBytes -= total;
-    --partialCount;
+  bool full(uint64_t total) const {
+    return retained.count >= limits.assemblyCount || total > limits.assemblyBytes - retained.bytes;
+  }
+
+  void releaseSlot(Slots::iterator slot) {
     if (--slot->second == 0) slots.erase(slot);
   }
 
@@ -226,7 +254,7 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
     auto it = stream.parts.find(attempt);
     if (it == stream.parts.end()) return;
     attempt->release = nullptr;
-    refund(it->second.slots, it->second.total);
+    releaseSlot(it->second.slots);
     stream.parts.erase(it);
   }
 
@@ -238,7 +266,7 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
   }
 
   void expire(uint64_t now) {
-    if (!partialCount) return;
+    if (slots.empty()) return;
     for (auto it = streams.begin(); it != streams.end();) {
       auto& [id, stream] = *it++;
       for (auto p = stream.parts.begin(); p != stream.parts.end();) {
@@ -316,18 +344,17 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
     // an admitted transaction must still match the original proof bit.
     if (offset == 0 && n - 1 > stream.through && !meta.prefixInBucket)
       return PartnerReply{PartnerReply::OUT_OF_ORDER, {}, id.position(stream.through)};
+    std::optional<Charge> charge;
     std::string assembled;
     if (offset == 0) {
       if (chunk.size() != total) {
-        if (partialCount >= limits.assemblyCount || total > limits.assemblyBytes - reservedBytes)
-          return PartnerReply{PartnerReply::FULL, {}};
+        if (full(total)) return PartnerReply{PartnerReply::FULL, {}};
         auto& db = id.database;
         auto slot = slots.try_emplace({db.object.namespaceId, db.object.objectId, db.number}, 0).first;
         if (slot->second >= 2) return PartnerReply{PartnerReply::FULL, {}};
         ++slot->second;
-        ++partialCount;
-        reservedBytes += total;
-        KJ_DEFER(if (!keep) refund(slot, total));
+        KJ_DEFER(if (!keep) releaseSlot(slot));
+        charge.emplace(retained, total);
         attempt->release = [this, owner = std::weak_ptr(epoch), key = id, attempt] {
           if (owner.expired()) return;
           auto it = streams.find(key);
@@ -335,7 +362,8 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
           discard(it->second, attempt);
           release(it->first, it->second);
         };
-        stream.parts.emplace(attempt, Partial{meta, n, total, now, slot, std::string(chunk)});
+        stream.parts.emplace(attempt, Partial{meta, n, total, now, slot,
+            std::move(*charge), std::string(chunk)});
         keep = true;
         return PartnerReply{PartnerReply::PENDING, {}};
       }
@@ -349,6 +377,7 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
         keep = true;
         return PartnerReply{PartnerReply::PENDING, {}};
       }
+      charge.emplace(std::move(it->second.charge));
       assembled = std::move(it->second.frames);
       discard(stream, attempt);
       chunk = assembled;
@@ -374,7 +403,11 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
     };
     if (auto it = stream.writing.find(n); it != stream.writing.end()) {
       if (!matches(it->second.commit)) return invalid;
-      return it->second.reply.addBranch();
+      auto& write = it->second;
+      if (!write.waiters) write.waiters = std::make_shared<uint32_t>(0);
+      if (*write.waiters >= limits.duplicateWaiters) return PartnerReply{PartnerReply::FULL, {}};
+      ++*write.waiters;
+      return write.reply.addBranch().attach(kj::defer([count = write.waiters] { --*count; }));
     }
     if (n <= stream.through) {
       if (n > stream.bucket && !matches(read(id, n))) return invalid;
@@ -389,12 +422,17 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
       if (stream.through > stream.bucket) previous = read(id, stream.through).postChecksum;
       if (previous && *previous != meta.pre) return invalid;
     }
-    if (assembled.empty()) assembled = chunk;
+    if (!charge) {
+      if (full(total)) return PartnerReply{PartnerReply::FULL, {}};
+      charge.emplace(retained, total);
+      assembled = chunk;
+    }
     Commit commit{id.database, id.shard, id.term, n, meta.pre, meta.post, {meta.time, size, std::move(assembled)}};
     // WAL bytes and encoded bytes are independent. Measure without
     // retaining a second copy of the encoded file while awaiting disk.
     if (!encode({&commit, 1}, false)) return invalid;
-    auto& entry = stream.writing.emplace(n, Writing{std::move(commit), nullptr}).first->second;
+    auto& entry = stream.writing.emplace(n, Writing{std::move(*charge),
+        std::move(commit), nullptr, nullptr}).first->second;
     return run(entry.reply, [&] { return flush(id, stream, n, now, meta.prefixInBucket); });
   }
 
@@ -694,7 +732,7 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
 
   kj::Promise<void> leavePermanently() {
     stopping = true;
-    if (partialCount) {
+    if (!slots.empty()) {
       for (auto it = streams.begin(); it != streams.end();) {
         auto& [id, stream] = *it++;
         discardThrough(stream, UINT64_MAX);
@@ -726,7 +764,8 @@ PartnerLog::PartnerLog(std::string nodeId, PartnerIO& io, uint64_t interval, uin
 PartnerLog::~PartnerLog() = default;
 
 PartnerActivity PartnerLog::activity() const {
-  return {state->streams.size(), state->closing.size(), state->settlementVisits};
+  return {state->streams.size(), state->closing.size(), state->settlementVisits,
+      state->retained.count, state->retained.bytes};
 }
 
 kj::Promise<PartnerReply> PartnerLog::append(Append part, uint64_t nowMs, PartnerAttempt* attempt) {

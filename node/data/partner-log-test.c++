@@ -1114,6 +1114,63 @@ void databaseSlots(kj::WaitScope& wait) {
   KJ_REQUIRE(io.appends == 2);
 }
 
+void stalledDiskBudget(kj::WaitScope& wait) {
+  for (bool byCount : {false, true}) {
+    Fake io;
+    PartnerLimits limits;
+    limits.duplicateWaiters = 1;
+    Record first{1}, second{1, facet}, third{1, {db.object, 77}};
+    auto bytes = first.frames.size();
+    if (byCount) limits.assemblyCount = 1;
+    else limits.assemblyBytes = bytes;
+    PartnerLog log("peer", io, 30000, io.limit, io, limits);
+    auto charged = [&](unsigned count) {
+      auto usage = log.activity();
+      KJ_REQUIRE(usage.retainedAppends == count && usage.retainedBytes == bytes * count);
+    };
+    io.flush.hold = true;
+    refused(first.send(log, 0, 0, 1).wait(wait), PartnerReply::PENDING);
+    charged(1);
+    auto held = first.send(log, 0, 1);
+    KJ_REQUIRE(!held.poll(wait));
+    charged(1);
+    first.sending.reset();
+    charged(1);
+    auto full = second.send(log);
+    KJ_REQUIRE(full.poll(wait));
+    refused(full.wait(wait), PartnerReply::FULL);
+    {
+      auto lost = first.send(log);
+      KJ_REQUIRE(!lost.poll(wait));
+    }
+    auto duplicate = first.send(log);
+    KJ_REQUIRE(!duplicate.poll(wait));
+    auto excess = first.send(log);
+    KJ_REQUIRE(excess.poll(wait));
+    refused(excess.wait(wait), PartnerReply::FULL);
+    KJ_REQUIRE(io.appends == 1);
+    charged(1);
+    io.flush.release();
+    confirmed(held.wait(wait), 1);
+    confirmed(duplicate.wait(wait), 1);
+    charged(0);
+
+    io.flush.hold = true;
+    auto single = second.send(log);
+    KJ_REQUIRE(!single.poll(wait));
+    charged(1);
+    refused(third.send(log, 0, 0, 1).wait(wait), PartnerReply::FULL);
+    io.failFlush = true;
+    io.flush.release();
+    fails(kj::mv(single), wait, "failed flush");
+    charged(0);
+    io.failFlush = false;
+    confirmed(third.send(log).wait(wait), 1, third.database);
+    charged(0);
+    KJ_REQUIRE(io.appends == 3 && io.durable.size() == 2);
+  }
+}
+
 void encoderChange(kj::WaitScope& wait) {
   Fake io;
   io.recordLimit = 617;
@@ -2294,6 +2351,7 @@ int main() {
   retainedRepeat(wait);
   noticeAcrossBatches(wait);
   databaseSlots(wait);
+  stalledDiskBudget(wait);
   encoderChange(wait);
   delayedChecksum(wait);
   pendingPredecessor(wait);

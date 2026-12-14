@@ -37,18 +37,23 @@ struct PartnerRecovery {
 };
 using PartnerScope = std::pair<Shard, Term>;
 struct PartnerLimits {
-  // Independent of the format and of the store request size. Interrupted
-  // imports share the byte and count limits. Each upload stages at most
+  // Independent of the format and of the store request size. Incomplete
+  // assemblies and complete writes waiting on the disk share both limits.
+  // Each upload stages at most
   // 32 commits and stagingBytes of WAL, or one larger commit on its own.
   // At most two incomplete attempts per database across all terms.
-  // Charge each incomplete transfer's entire declared size before
-  // copying its first piece. Release on coverage, close or idle timeout.
+  // Charge each transfer's entire declared size before copying. Release
+  // partials on coverage, close or idle timeout. Completed writes keep
+  // their charge through flush even if the sender disconnects.
   // For example two concurrent imports near 64 MiB can consume nearly
   // all 128 MiB. Small interrupted transfers can hit the count limit
   // first. A lost connection frees its slots when the sinks disappear.
   uint64_t assemblyBytes = 128u << 20;
   uint64_t assemblyIdleMs = 90000;
   uint32_t assemblyCount = 1024;
+  // A delayed group flush can outlive several sender timeouts. Bound
+  // the extra replies sharing each write, separately from its one payload.
+  uint32_t duplicateWaiters = 16;
   // A busy database with 32 small writes will start a new batch on
   // write 33. Imports of 5 MiB each will stage one commit at a time.
   // Halve oversized encoded ranges until a single request fits.
@@ -60,6 +65,7 @@ struct PartnerLimits {
 };
 struct PartnerActivity {
   uint64_t liveStreams, pendingFences, settlementVisits;
+  uint64_t retainedAppends, retainedBytes;
 };
 struct RecoveryPage {
   std::vector<PartnerRecovery> positions;
