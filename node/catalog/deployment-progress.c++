@@ -60,9 +60,45 @@ RefreshTicket DeploymentProgress::begin(const std::string& tenant) {
   return {tenant, entry.ticket};
 }
 
-Tenant DeploymentProgress::current(const std::string& tenant) const {
+bool DeploymentProgress::Entry::expired(const std::string& host, uint64_t nowMs) const {
+  if (!firstGap) return false;
+  auto it = deadlines.find(host);
+  return it == deadlines.end() || nowMs >= it->second;
+}
+
+Tenant DeploymentProgress::current(const std::string& tenant, uint64_t nowMs) const {
   auto it = loaded.find(tenant);
-  return it == loaded.end() ? nullptr : it->second.serving;
+  if (it == loaded.end()) return nullptr;
+  auto view = it->second.serving;
+  if (it->second.firstGap) {
+    forgetClaims(view, [&](const state::Claim& claim) {
+      return it->second.expired(claim.hostname, nowMs);
+    });
+  }
+  return view;
+}
+
+std::optional<Lookup> DeploymentProgress::hostname(const std::string& name, uint64_t nowMs) const {
+  for (const auto& [id, entry] : loaded) {
+    if (!entry.serving) continue;
+    for (const auto& claim : entry.serving->verified) {
+      if (claim.hostname != name) continue;
+      if (entry.expired(name, nowMs)) return LookupError::STORAGE_UNAVAILABLE;
+      return current(id, nowMs);
+    }
+  }
+  return std::nullopt;
+}
+
+void DeploymentProgress::releaseRecovered() {
+  if (barriers.empty()) return;
+  std::optional<uint64_t> oldest;
+  for (const auto& [id, entry] : loaded) {
+    if (entry.firstGap && (!oldest || entry.firstGap < *oldest)) oldest = entry.firstGap;
+  }
+  std::erase_if(barriers, [&](const auto& row) {
+    return !oldest || row.second.batch < *oldest || !positions.contains(row.first);
+  });
 }
 
 bool DeploymentProgress::track(const RefreshTicket& read, const state::Manifest& manifest) {
@@ -132,7 +168,7 @@ void DeploymentProgress::publishClaims(const LoadedTenant& view) {
 }
 
 bool DeploymentProgress::finish(const RefreshTicket& read, Tenant candidate,
-    std::span<const state::Claim> winners) {
+    std::span<const state::Claim> winners, const Deadlines& recheckAt) {
   auto it = loaded.find(read.tenant);
   if (it == loaded.end() || read.serial == 0) return false;
   auto& entry = it->second;
@@ -153,20 +189,29 @@ bool DeploymentProgress::finish(const RefreshTicket& read, Tenant candidate,
     // A failed first load leaves nothing in the catalog. A failed refresh
     // must still block confirmation for the version that remains installed.
     if (entry.installed == 0) loaded.erase(it);
+    releaseRecovered();
     return false;
   }
   forgetClaims(candidate, [&](const state::Claim& claim) {
     return checks.hosts.at(claim.hostname).lost;
   });
+  Deadlines deadlines;
+  for (const auto& claim : candidate->verified) {
+    auto due = recheckAt.find(claim.hostname);
+    if (due != recheckAt.end()) deadlines.insert(*due);
+  }
   publishClaims(*candidate);
   // Keep the displaced reference alive until bookkeeping is complete.
   auto& serving = entry.serving;
   serving.swap(candidate);
   // After the swap candidate holds the previous view. A pending claim
   // can be completed by another writer without a new tenant revision.
-  if (entry.installed != revision || !candidate ||
+  if (entry.installed != revision || !candidate || (entry.firstGap && !serving->verified.empty()) ||
       !std::equal(serving->verified.begin(), serving->verified.end(),
           candidate->verified.begin(), candidate->verified.end(), sameClaim)) localChange();
+  entry.deadlines = std::move(deadlines);
+  entry.firstGap = 0;
+  releaseRecovered();
   entry.installed = revision;
   entry.pending = false;
   return true;
@@ -177,7 +222,8 @@ void DeploymentProgress::evict(const std::string& tenant) {
   if (it == loaded.end()) return;
   if (it->second.installed != 0) localChange();
   // Detach the entry before releasing its serving snapshot.
-  loaded.extract(it);
+  auto removed = loaded.extract(it);
+  releaseRecovered();
 }
 
 std::optional<std::vector<RefreshTicket>> DeploymentProgress::apply(
@@ -212,26 +258,34 @@ std::optional<std::vector<RefreshTicket>> DeploymentProgress::apply(
       }
       for (const auto& ns : namespaces) release(ns);
     }
-    if (!ready) {
-      if (fenced) localChange();
-      return std::nullopt;
-    }
-    auto forget = [&](const state::Claim& claim) {
-      return complete->recheckLoaded || hosts.contains(claim.hostname);
-    };
     for (auto& [id, entry] : loaded) {
-      // Clear checked ownership even for an idle tenant whose own
-      // change has not arrived. Preserve previously admitted snapshots.
+      if (!ready && !complete->recheckLoaded && !entry.firstGap) continue;
+      // A gap alone is not contrary evidence. Explicit names, even in
+      // the same delivery, do end the binding immediately.
       auto& slot = entry.serving;
+      auto forget = [&](const state::Claim& claim) { return hosts.contains(claim.hostname); };
+      auto before = slot;
       forgetClaims(slot, forget);
+      if (slot != before) fenced = true;
       if (complete->recheckLoaded) {
+        if (!entry.firstGap) entry.firstGap = batch + 1;
         refresh.emplace(id, entry.required);
+        if (!ready) {
+          // No recovery tickets can be returned yet. Fence old replies at
+          // detection, even when the external cache needs a retry.
+          entry.ticket = 0;
+          entry.checks = {};
+          entry.pending = true;
+        }
       } else if (entry.ticket) {
-        // Invalidation can only mark or remove registered dependencies.
         for (auto& [host, check] : entry.checks.hosts) {
           if (hosts.contains(host)) check.stale = true;
         }
       }
+    }
+    if (!ready) {
+      if (fenced || complete->recheckLoaded) localChange();
+      return std::nullopt;
     }
     localChange();
   }
@@ -257,6 +311,14 @@ std::optional<std::vector<RefreshTicket>> DeploymentProgress::apply(
         old != positions.end() && old->second == sequence) {
       positions.erase(old);
     } else {
+      // Continue reading locally, but hold this writer's public position
+      // even for cold tenants until every slot covered by the gap recovers.
+      if (complete->recheckLoaded && !loaded.empty() &&
+          (old == positions.end() || sequence > old->second)) {
+        auto [it, added] = barriers.try_emplace(writer, Barrier{batch + 1, std::nullopt});
+        if (added && old != positions.end()) it->second.previous = old->second;
+        it->second.batch = batch + 1;
+      }
       positions[writer] = sequence;
     }
   }
@@ -265,6 +327,7 @@ std::optional<std::vector<RefreshTicket>> DeploymentProgress::apply(
       return !observedHeads->contains(row.first) && !complete->through.contains(row.first);
     });
   }
+  releaseRecovered();
   ++batch;
   return reads;
 }
@@ -315,7 +378,10 @@ std::optional<ProgressSummary> DeploymentProgress::summary(
     out.pending.push_back(id);
     used += cost;
   }
-  for (const auto& [writer, sequence] : positions) {
+  for (const auto& [writer, readThrough] : positions) {
+    auto held = barriers.find(writer);
+    if (held != barriers.end() && !held->second.previous) continue;
+    auto sequence = held == barriers.end() ? readThrough : *held->second.previous;
     size_t cost = position(writer, sequence).size() + !out.through.empty();
     if (cost > limit - used) {
       out.writersCut = true;

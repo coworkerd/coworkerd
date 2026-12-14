@@ -381,6 +381,126 @@ void independentLoads() {
       "forgot earlier database deletion");
 }
 
+void gapDuringOutage() {
+  FakeCatalog node({{A, 1}});
+  const std::string host = "app.example.org", other = "alt.example.org", number(32, 'a');
+  auto a = node.stage("a", 7);
+  for (const auto& name : {host, other}) {
+    a->manifest.hostnames[name] = {number, 1};
+    a->verified.push_back({name, "a", number, 1});
+  }
+  auto first = node.begin("a");
+  check(node.track(first, a->manifest) && node.finish(first, a, {}, {{host, 10}, {other, 12}}),
+      "install before gap");
+  auto held = node.current("a");
+  auto owns = [&](const std::string& name, uint64_t now) {
+    auto answer = node.hostname(name, now);
+    return answer && std::holds_alternative<Tenant>(*answer) &&
+        std::get<Tenant>(*answer)->manifest.tenantId == "a";
+  };
+  auto unavailable = [&](const std::string& name, uint64_t now) {
+    return node.hostname(name, now) == Lookup{LookupError::STORAGE_UNAVAILABLE};
+  };
+  auto old = node.begin("a");
+  check(node.track(old, a->manifest), "pre-gap load");
+  Changes gap{};
+  gap.recheckLoaded = true;
+  gap.through[A] = 3;
+  bool cachedMiss = true;
+  auto invalidate = [&](const Changes& page) {
+    if (page.recheckLoaded) cachedMiss = false;
+    return true;
+  };
+  auto read = node.apply(0, gap, {}, invalidate).value().at(0);
+  check(!cachedMiss && owns(host, 8) && !node.finish(old, a) &&
+      !report(node).took({A, 3}, "cold"), "gap detection or pre-gap reply");
+  check(!node.deliver(read, std::nullopt) && owns(host, 9) &&
+      node.current("a", 9)->verified.size() == 2, "early withdrawal on failure");
+  check(node.apply(node.batchVersion(), change(B, 1, "cold", 1)).value().empty() &&
+      report(node).took({B, 1}, "cold") && report(node).took({A, 1}, "cold") &&
+      !report(node).took({A, 3}, "cold"), "gap blocked B or reported A early");
+  check(node.apply(node.batchVersion(), change(A, 4, "cold", 5)).value().empty() &&
+      node.through().at(A) == 4 && report(node).through.at(A) == 1, "same writer crossed a pending gap");
+  auto retry = node.begin("a");
+  check(!node.deliver(retry, std::nullopt) && unavailable(host, 10) && owns(other, 10) &&
+      node.current("a", 10)->verified.size() == 1 && node.current("a", 10)->verified[0].hostname == other &&
+      held->verified.size() == 2 && !node.trialReady("a", 7), "extended or shared deadline");
+  // A second gap cannot reset the original deadline or expose A3.
+  gap.through[A] = 5;
+  auto second = node.apply(node.batchVersion(), gap, {}, invalidate).value().at(0);
+  check(unavailable(host, 11) && unavailable(other, 12) && node.serving("a") == 7 &&
+      report(node).through.at(A) == 1, "repeat gap reset deadlines or published progress");
+  auto beforeRecovery = node.planVersion();
+  check(node.track(second, a->manifest) && node.finish(second, a, {}, {{host, 15}, {other, 16}}) &&
+      node.planVersion() != beforeRecovery && owns(host, 12) &&
+      report(node).took({A, 5}, "a") && node.trialReady("a", 7),
+      "successful check did not restore service and progress");
+  check(owns(host, 15), "ordinary cache policy changed outside a gap");
+
+  gap.through[A] = 6;
+  gap.entries.emplace_back().claimedHostnames.push_back(host);
+  auto pending = node.apply(node.batchVersion(), gap, {}, invalidate).value().at(0);
+  check(!node.hostname(host, 15) && owns(other, 15), "explicit change ignored in gap");
+  Changes explicitChange{};
+  explicitChange.through[B] = 2;
+  explicitChange.entries.emplace_back().claimedHostnames.push_back(other);
+  check(!node.apply(node.batchVersion(), explicitChange, {}, [](const Changes&) { return false; }) &&
+      !node.hostname(other, 15) && !report(node).took({B, 2}, "cold"),
+      "stalled cache preserved a contradicted owner during recovery");
+  check(node.apply(node.batchVersion(), explicitChange, {}, emptyCache).value().empty() &&
+      !node.hostname(other, 15) && !node.deliver(pending, std::nullopt) &&
+      held->verified.size() == 2, "contrary evidence did not end ownership");
+}
+
+void overlappingGaps() {
+  FakeCatalog node;
+  check(node.deliver(node.begin("a"), 1), "warm for first gap");
+  Changes gap{};
+  gap.recheckLoaded = true;
+  gap.through[A] = 1;
+  auto old = node.apply(0, gap, {}, emptyCache).value().at(0);
+  check(node.deliver(node.begin("b"), 1), "load between gaps");
+  gap.through = {{B, 1}};
+  auto reads = node.apply(1, gap, {}, emptyCache).value();
+  check(!node.deliver(old, 2) && report(node).through.empty(), "late recovery released a gap");
+  check(node.deliver(reads.at(0), 2) && !node.deliver(reads.at(1), std::nullopt) &&
+      report(node).through == state::Cursor{{A, 1}}, "unrelated later load held earlier gap");
+  node.drop("b");
+  check(report(node).took({B, 1}, "cold"), "eviction did not release gap");
+
+  node.begin("loading");
+  gap.through = {{A, 2}};
+  auto next = node.apply(node.batchVersion(), gap, {}, emptyCache).value();
+  check(node.deliver(next.at(0), 2) && !report(node).took({A, 2}, "cold") &&
+      !node.deliver(next.at(1), std::nullopt) && report(node).took({A, 2}, "cold"),
+      "abandoned first load held gap");
+}
+
+void stalledGap() {
+  FakeCatalog node;
+  const std::string host = "pending.example.org", number(32, 'a');
+  auto a = node.stage("a", 7);
+  a->manifest.hostnames[host] = {number, 1};
+  a->verified.push_back({host, "a", number, 1});
+  auto first = node.begin("a");
+  check(node.track(first, a->manifest) && node.finish(first, a, {}, {{host, 10}}), "install owner");
+  auto old = node.begin("a");
+  check(node.track(old, a->manifest), "pre-gap track");
+  Changes gap{};
+  gap.recheckLoaded = true;
+  gap.through[A] = 2;
+  bool miss = true;
+  check(!node.apply(0, gap, {}, [&](const Changes&) { miss = false; return false; }) &&
+      !miss && !node.finish(old, a) && node.through().empty() &&
+      node.hostname(host, 10) == Lookup{LookupError::STORAGE_UNAVAILABLE},
+      "stalled gap let old check extend grace");
+  check(node.apply(0, change(B, 1, "cold", 1)).value().empty() && report(node).took({B, 1}, "cold"),
+      "stalled gap blocked independent writer");
+  auto retry = node.apply(node.batchVersion(), gap, {}, emptyCache).value().at(0);
+  check(node.track(retry, a->manifest) && node.finish(retry, a) && report(node).took({A, 2}, "a"),
+      "retry after stalled invalidation");
+}
+
 void transfer() {
   FakeCatalog node;
   const std::string host = "app.example.org", other = "alt.example.org", number(32, 'a');
@@ -434,7 +554,8 @@ void transfer() {
   page.entries.clear();
   check(node.apply(2, page, {}, emptyCache).value().size() == 2 &&
       node.current("a")->verified.empty() && node.current("b")->verified.empty() &&
-      live->verified.size() == 1, "gap retained checked claim");
+      node.hostname(host, 0) == Lookup{LookupError::STORAGE_UNAVAILABLE} &&
+      live->verified.size() == 1, "missing deadline granted grace");
 }
 
 void deliveries() {
@@ -685,16 +806,18 @@ void orders() {
     auto old = east.begin("a");
     check(west.deliver(west.begin("b"), 1), "warm west");
     bool resident = true, pending = true, original = true, restarted = false, gap = false;
-    bool installed = false;
+    bool installed = false, gapPending = false;
     for (auto event : events) {
       switch (event) {
         case LOAD:
           check(east.deliver(east.begin("a"), 7), "fresh load");
+          gapPending = false;
           resident = installed = true;
           pending = false;
           original = false;
           break;
         case EVICT:
+          gapPending = false;
           east.drop("a");
           resident = installed = pending = original = false;
           break;
@@ -713,6 +836,7 @@ void orders() {
           page.through[A] = 3;
           check(east.apply(east.batchVersion(), page, {}, emptyCache).value().size() == size_t(resident), "east gap");
           check(west.apply(west.batchVersion(), page, {}, emptyCache).value().size() == 1, "west gap");
+          gapPending = resident;
           gap = true;
           pending = resident;
           original = false;
@@ -721,6 +845,7 @@ void orders() {
         case FAILURE:
           if (resident) {
             check(!east.deliver(east.begin("a"), std::nullopt), "failure");
+            if (!installed) gapPending = false;
             pending = resident = installed;
             original = false;
           }
@@ -739,7 +864,7 @@ void orders() {
       check(w.took({B, 1}, "a") == restarted, "west new writer");
       check(e.took({A, 1}, "a") == !pending, "east old writer");
       check(w.took({A, 1}, "b") == !gap, "west old writer");
-      check(e.took({A, 3}, "b") == gap && w.took({A, 3}, "a") == gap, "gap cursor");
+      check(e.took({A, 3}, "b") == (gap && !gapPending) && !w.took({A, 3}, "a"), "gap cursor");
     }
   } while (std::next_permutation(events.begin(), events.end()));
   check(count == 720, "complete schedules");
@@ -755,6 +880,9 @@ int main() {
     deletion();
     reverify();
     independentLoads();
+    gapDuringOutage();
+    overlappingGaps();
+    stalledGap();
     transfer();
     invalidations();
     deliveries();

@@ -61,11 +61,16 @@ struct RefreshTicket {
 class DeploymentProgress {
 public:
   explicit DeploymentProgress(state::Cursor heads = {});
+  // Local read cursor. Only summary() reports positions to other nodes.
   const state::Cursor& through() const { return positions; }
   RefreshTicket begin(const std::string& tenant);
-  // Use current for each new admission. The adapter owns the live slot.
+  // By-id admissions keep the tenant but cannot reuse unchecked bindings.
   // Already admitted requests keep a snapshot across changes and eviction.
-  Tenant current(const std::string& tenant) const;
+  Tenant current(const std::string& tenant, uint64_t nowMs = UINT64_MAX) const;
+  // Use before every hostname admission, including cached routes. Supply a
+  // canonical name and monotonic time. Nullopt requires ordinary resolution,
+  // never a cached miss. STORAGE_UNAVAILABLE forbids fallback to a path.
+  std::optional<Lookup> hostname(const std::string& name, uint64_t nowMs) const;
   // Once the manifest arrives, register its dependencies BEFORE starting
   // claim or namespace checks. Omit only for a dependency-free candidate.
   // Never reuse results checked before registration.
@@ -78,7 +83,12 @@ public:
   // Recheck a contested name independently. Pass any immutable winning
   // records for losing manifest pairs in winners. Even another notification
   // cannot make a pair that lost its exact sequence slot become the owner.
-  bool finish(const RefreshTicket&, Tenant candidate, std::span<const state::Claim> winners = {});
+  // Provide each verified binding's next scheduled monotonic recheck time.
+  // An omitted deadline gives no grace during a gap. Only a successful
+  // verification can replace the deadlines.
+  using Deadlines = std::map<std::string, uint64_t>;
+  bool finish(const RefreshTicket&, Tenant candidate, std::span<const state::Claim> winners = {},
+      const Deadlines& recheckAt = {});
   void evict(const std::string& tenant);
 
   // Capture before a read. A revision of the local cursor, including
@@ -93,12 +103,13 @@ public:
   // establishes a new position for it by reading changes.
   // Deliver each writer separately when invalidation may stall. For
   // claims, namespace deletions and gaps, invalidate must synchronously
-  // forget affected answers (including misses) and fence cache fills
-  // outside this adapter. The hook may inspect the pre-apply state
+  // drop cached misses at gap detection, forget explicitly invalidated
+  // names and fence older cache fills even if further work stalls. Use
+  // hostname() for retained owners. The hook may inspect the pre-apply state
   // (including summary) but must not mutate this adapter. False leaves
   // the cursor in place. Retry from through() while other writers continue.
-  // Before advancing, forget checked claims and fence returning candidates
-  // by their dependencies. Gaps require a full recheck. For namespace
+  // Gaps require a full recheck before reporting the captured positions.
+  // Explicit claim changes still revoke ownership immediately. For namespace
   // deletions supply an idempotent, nonthrowing release hook. It runs
   // even when cache invalidation stalls and must synchronously
   // cancel grants and start shard release, without waiting or reentering.
@@ -138,9 +149,20 @@ private:
   struct Entry {
     Tenant serving;
     Dependencies checks;
+    Deadlines deadlines;
+    uint64_t firstGap = 0;
+    bool expired(const std::string& host, uint64_t nowMs) const;
     uint64_t installed = 0, required = 0, ticket = 0;
     bool pending = true;
   };
+  // A later gap may also cover tenants loaded after an earlier one.
+  // One barrier per writer, one oldest outstanding gap per live slot.
+  struct Barrier {
+    uint64_t batch;
+    std::optional<uint64_t> previous;
+  };
+  std::map<std::string, Barrier> barriers;
+  void releaseRecovered();
   void publishClaims(const LoadedTenant&);
   std::map<std::string, Entry> loaded;
   state::Cursor positions;
