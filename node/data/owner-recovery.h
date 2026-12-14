@@ -8,11 +8,12 @@
 
 #include <functional>
 #include <memory>
-#include <span>
-#include <variant>
 #include <utility>
+#include <variant>
 
 namespace coworkerd::data {
+
+class VerifiedHistory;
 
 // Local evidence for one immutable (database, term) stream. Coverage is
 // independent of confirmation, possible exposure and terminal settlement.
@@ -37,7 +38,7 @@ public:
   void published(const FileKey&);
   // Seed a later term from the selected and verified snapshot/log chain
   // at its cut. Neither the cut alone nor a local position proves coverage.
-  void inherit(const FileKey& cut, std::span<const FileKey> accepted);
+  void inherit(const FileKey& cut, const VerifiedHistory&);
   void settle(uint64_t through, DeletionBasis);
 
   // For SuffixRecovery::retainedPrefix after fencing. Even if no file

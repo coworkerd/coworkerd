@@ -1,5 +1,7 @@
 #include "owner-recovery.h"
 
+#include "bucket-history.h"
+
 #include <algorithm>
 #include <charconv>
 
@@ -77,21 +79,19 @@ void RecoveryJournal::published(const FileKey& accepted) {
   save(evidence);
 }
 
-void RecoveryJournal::inherit(const FileKey& cut, std::span<const FileKey> accepted) {
+void RecoveryJournal::inherit(const FileKey& cut, const VerifiedHistory& history) {
   (void)key(cut);
   KJ_REQUIRE(cut.database == database && cut.file.term == term && cut.file.kind == File::CUT);
-  uint64_t through = 0;
-  for (auto& entry: accepted) {
-    (void)key(entry);
-    auto& file = entry.file;
-    KJ_REQUIRE(entry.database == database && file.term < term && file.kind != File::CUT &&
-        file.start - 1 <= through && file.end > through, "incomplete earlier publication");
-    through = file.end;
-  }
-  KJ_REQUIRE(through == cut.file.start - 1, "publication does not meet the cut");
+  const auto& plan = history.plan();
+  KJ_REQUIRE(history.database() == database && !plan.cutChain.empty() &&
+      plan.cutChain.front() == cut.file, "different database or cut");
+  KJ_REQUIRE(plan.through == cut.file.start - 1, "publication does not meet the cut");
+  auto earlier = [&](const File& file) { return file.term < term; };
+  KJ_REQUIRE((!plan.snapshot || earlier(*plan.snapshot)) &&
+      std::ranges::all_of(plan.logs, earlier), "not an earlier publication");
   auto evidence = read();
   KJ_REQUIRE(!evidence.settled);
-  evidence.published = std::max(evidence.published, through);
+  evidence.published = std::max(evidence.published, plan.through);
   save(evidence);
 }
 

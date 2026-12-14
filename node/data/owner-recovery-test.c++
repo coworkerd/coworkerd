@@ -1,5 +1,7 @@
 #include "owner-recovery.h"
 
+#include "bucket-history.h"
+
 #include <cstdlib>
 #include <filesystem>
 #include <stdexcept>
@@ -177,23 +179,49 @@ void lateBorrow(kj::WaitScope& wait) {
 void laterTerm(const kj::Directory& dir) {
   Database db{facet.object, 10};
   FileKey cut{db, {File::CUT, 10, 10, term}};
-  FileKey logs[] = {{db, {File::SNAPSHOT, 1, 7, {1, 4}}},
-                    {db, {File::SMALL_LOG, 7, 9, {1, 6}}}};
+  File snapshot{File::SNAPSHOT, 1, 7, {1, 4}};
+  File log{File::SMALL_LOG, 7, 9, {1, 6}};
+  File late{File::SMALL_LOG, 9, 11, {1, 6}};
+  auto recover = [&](Database scope, std::vector<File> files) {
+    std::vector<ListedObject> capture;
+    for (const auto& file: files) {
+      capture.push_back({key(FileKey{scope, file}), 20, "\"etag\"", 64, 30});
+    }
+    std::ranges::sort(capture, {}, &ListedObject::key);
+    return VerifiedHistory::resolve(scope, capture, [&](const FileKey& id, const ListedObject&) {
+      expect(id.file != late, "late file at the cut was replayed");
+      return Verification{true, id.file.start - 1, id.file.end, id.file.end};
+    });
+  };
   RecoveryJournal journal(dir, db, term);
-  reject([&] { journal.inherit(cut, {}); });
-  reject([&] { journal.inherit(cut, std::span(logs).first(1)); });
-  logs[1].file.start = 9;
-  reject([&] { journal.inherit(cut, logs); });
-  logs[1].file.start = 7;
-  logs[1].database = root;
-  reject([&] { journal.inherit(cut, logs); });
-  logs[1].database = db;
-  logs[1].file.term = term;
-  reject([&] { journal.inherit(cut, logs); });
-  logs[1].file.term = {1, 6};
-  journal.inherit(cut, logs);
+  auto rejectPlan = [&](auto result) {
+    auto& history = std::get<VerifiedHistory>(result);
+    reject([&] { journal.inherit(cut, history); });
+    expect(!journal.read().published, "accepted unrelated history");
+  };
+  auto gap = [&](std::vector<File> files) {
+    expect(std::get<ReadFailure>(recover(db, std::move(files))).reason == ReadFailure::GAP,
+        "missing publication at cut");
+  };
+  gap({cut.file});
+  gap({cut.file, snapshot});
+  gap({cut.file, snapshot, {File::SMALL_LOG, 9, 9, {1, 6}}});
+  rejectPlan(recover(root, {cut.file, snapshot, log}));
+  rejectPlan(recover(db, {snapshot, log}));
+  auto wrong = cut.file;
+  wrong.previousCut = Term{1, 3};
+  rejectPlan(recover(db, {wrong, snapshot, log}));
+  rejectPlan(recover(db, {cut.file, snapshot, log, {File::SMALL_LOG, 10, 10, term}}));
+  auto future = log;
+  future.term = term;
+  rejectPlan(recover(db, {cut.file, snapshot, future}));
+  auto history = std::get<VerifiedHistory>(recover(db, {cut.file, snapshot, log, late}));
+  expect(history.plan().excluded.size() == 1 && history.plan().excluded.front().file == late &&
+      history.checksum() == 9, "wrong prefix at cut");
+  journal.inherit(cut, history);
+  expect(journal.read().published == 9, "credited a position across the cut");
   journal.published({db, {File::SMALL_LOG, 10, 10, term}});
-  journal.inherit(cut, logs);
+  journal.inherit(cut, history);
   expect(journal.read().published == 10, "later term lost its published prefix");
 }
 
