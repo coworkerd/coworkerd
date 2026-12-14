@@ -263,7 +263,9 @@ struct RuntimeSeed {
   state::RestoreIntent intent;
   bool operator==(const RuntimeSeed&) const = default;
 };
-kj::Promise<bool> allowRuntimeSeed(state::NamespaceReader&, RuntimeSeed,
+// After the namespace reads, use the storage source's section 5 read.
+// An uncertain read fails the promise. Never fall back to the resident.
+kj::Promise<bool> allowRuntimeSeed(state::NamespaceReader&, CatalogSource&, RuntimeSeed,
     std::optional<RuntimeSeed> registered, std::function<Tenant()> currentReservation);
 
 }  // namespace coworkerd::catalog

@@ -372,6 +372,45 @@ struct Access final : TenantAccess {
   void unpin(std::string id) override { --held.at(id); }
 };
 
+struct Store final : CatalogSource {
+  uint64_t now = 0;
+  std::map<std::string, Tenant> registrations;
+  std::vector<std::string> reads;
+  std::function<kj::Promise<void>()> paused;
+  bool offline = false;
+  uint64_t monotonicMs() const override { return now; }
+  kj::Promise<std::optional<state::Claim>> latest(std::string) override {
+    throw std::runtime_error("unexpected hostname read");
+  }
+  kj::Promise<std::optional<state::Manifest>> read(std::string id) override {
+    reads.push_back(id);
+    KJ_REQUIRE(!offline, "offline");
+    auto found = registrations.find(id);
+    if (found == registrations.end()) co_return std::nullopt;
+    auto snapshot = found->second;
+    if (paused) co_await std::exchange(paused, {})();
+    co_return snapshot->manifest;
+  }
+  std::optional<state::NamespaceRegistration> record;
+  kj::Promise<std::optional<state::NamespaceRegistration>> registration(std::string id) override {
+    check(record && record->namespaceId == id, "unexpected registration read");
+    return record;
+  }
+  kj::Promise<std::vector<state::CodeObject>> content(const state::Manifest& m) override {
+    return std::vector<state::CodeObject>(*registrations.at(m.tenantId)->content);
+  }
+  bool matchesDefinition(const state::Manifest& m, const state::CodeObject& o) const override {
+    return state::matchesDefinition(m, o);
+  }
+  Tenant selectRoute(std::string_view host, std::string_view path, std::span<const Tenant> options) const override {
+    std::vector<state::RouteCandidate> candidates;
+    for (auto& t : options) candidates.push_back({t->manifest, t->verified});
+    auto hit = state::selectRoute(host, path, candidates, "entry.example");
+    if (hit) for (auto& t : options) if (hit->tenantId == t->manifest.tenantId) return t;
+    return {};
+  }
+};
+
 void trialInputs(kj::WaitScope& wait, const Tenant& old, const Tenant& next) {
   RuntimeConsumers runtime;
   auto ticket = runtime.publish(old, {}).front();
@@ -855,15 +894,17 @@ void ownership(kj::WaitScope& wait) {
       {durableObjectIdFromName(source, DATABASE_OBJECT_NAME), 0, 12, 7, std::string(64, 'a')}};
   db.restore = intent;
   RuntimeSeed seed{"a", "data", db.id, "restore-operation", intent};
+  Store store;
+  store.registrations["a"] = t;
   Tenant latest = t;
   auto currentReservation = [&] { return latest; };
-  check(!allowRuntimeSeed(reader, seed, {}, currentReservation).wait(wait), "unregistered seed");
+  check(!allowRuntimeSeed(reader, store, seed, {}, currentReservation).wait(wait), "unregistered seed");
   auto wrong = seed;
   wrong.operation = "another-operation";
-  check(!allowRuntimeSeed(reader, seed, wrong, currentReservation).wait(wait), "unrelated restore");
-  check(allowRuntimeSeed(reader, seed, seed, currentReservation).wait(wait), "registered seed refused");
+  check(!allowRuntimeSeed(reader, store, seed, wrong, currentReservation).wait(wait), "unrelated restore");
+  check(allowRuntimeSeed(reader, store, seed, seed, currentReservation).wait(wait), "registered seed refused");
   reader.marked = true;
-  check(!allowRuntimeSeed(reader, seed, seed, currentReservation).wait(wait), "deleted seed");
+  check(!allowRuntimeSeed(reader, store, seed, seed, currentReservation).wait(wait), "deleted seed");
   reader.marked = false;
   for (bool activate : {false, true}) {
     for (unsigned step = 1; step <= 4; ++step) {
@@ -873,9 +914,9 @@ void ownership(kj::WaitScope& wait) {
         if (reader.reads == step) return kj::mv(gate.promise);
         return kj::READY_NOW;
       };
-      auto first = allowRuntimeSeed(reader, seed, seed, currentReservation);
+      auto first = allowRuntimeSeed(reader, store, seed, seed, currentReservation);
       check(!first.poll(wait), "restore read not paused");
-      check(allowRuntimeSeed(reader, seed, seed, currentReservation).wait(wait), "second retry refused");
+      check(allowRuntimeSeed(reader, store, seed, seed, currentReservation).wait(wait), "second retry refused");
       auto next = view("a", 2);
       if (activate) next->manifest.databases["data"].id = db.id;
       latest = next;
@@ -885,6 +926,35 @@ void ownership(kj::WaitScope& wait) {
       reader.pause = {};
     }
   }
+  // Another writer commits activation but loses its reply before the
+  // change is announced. Neither the resident nor the registration moves.
+  auto gate = kj::newPromiseAndFulfiller<void>();
+  reader.reads = 0;
+  reader.pause = [&]() -> kj::Promise<void> {
+    if (reader.reads == 1) return kj::mv(gate.promise);
+    return kj::READY_NOW;
+  };
+  store.reads.clear();
+  auto stale = allowRuntimeSeed(reader, store, seed, seed, currentReservation);
+  check(!stale.poll(wait) && store.reads.empty(), "seed checked before registration");
+  auto activated = view("a", 2);
+  activated->manifest.databases["data"].id = db.id;
+  store.registrations["a"] = activated;
+  gate.fulfiller->fulfill();
+  check(!stale.wait(wait) && latest == t, "unannounced activation allowed seed");
+  reader.pause = {};
+  check(store.reads == std::vector<std::string>{"a"}, "missing fresh reservation read");
+  store.registrations.erase("a");
+  check(!allowRuntimeSeed(reader, store, seed, seed, currentReservation).wait(wait), "absent reservation allowed seed");
+  store.registrations["a"] = t;
+  auto last = kj::newPromiseAndFulfiller<void>();
+  store.paused = [&] { return kj::mv(last.promise); };
+  auto invalidated = allowRuntimeSeed(reader, store, seed, seed, currentReservation);
+  check(!invalidated.poll(wait), "seed skipped fresh read");
+  latest = activated;
+  last.fulfiller->fulfill();
+  check(!invalidated.wait(wait), "seed ignored local activation during final read");
+  latest = t;
   owner = {t, reader.record, DATABASE_WORKER_NAME, "data"};
   auto sql = [&](auto) -> kj::Promise<OwnerLookup> { return OwnerLookup{owner}; };
   auto attempts = creates;
@@ -903,45 +973,6 @@ void ownership(kj::WaitScope& wait) {
   check(absent(runtimeOwner(db.id, 344, sql, other).wait(wait)),
       "foreign SQL root");
 }
-
-struct Store final : CatalogSource {
-  uint64_t now = 0;
-  std::map<std::string, Tenant> registrations;
-  std::vector<std::string> reads;
-  std::function<kj::Promise<void>()> paused;
-  bool offline = false;
-  uint64_t monotonicMs() const override { return now; }
-  kj::Promise<std::optional<state::Claim>> latest(std::string) override {
-    throw std::runtime_error("unexpected hostname read");
-  }
-  kj::Promise<std::optional<state::Manifest>> read(std::string id) override {
-    reads.push_back(id);
-    KJ_REQUIRE(!offline, "offline");
-    auto found = registrations.find(id);
-    if (found == registrations.end()) co_return std::nullopt;
-    auto snapshot = found->second;
-    if (paused) co_await std::exchange(paused, {})();
-    co_return snapshot->manifest;
-  }
-  std::optional<state::NamespaceRegistration> record;
-  kj::Promise<std::optional<state::NamespaceRegistration>> registration(std::string id) override {
-    check(record && record->namespaceId == id, "unexpected registration read");
-    return record;
-  }
-  kj::Promise<std::vector<state::CodeObject>> content(const state::Manifest& m) override {
-    return std::vector<state::CodeObject>(*registrations.at(m.tenantId)->content);
-  }
-  bool matchesDefinition(const state::Manifest& m, const state::CodeObject& o) const override {
-    return state::matchesDefinition(m, o);
-  }
-  Tenant selectRoute(std::string_view host, std::string_view path, std::span<const Tenant> options) const override {
-    std::vector<state::RouteCandidate> candidates;
-    for (auto& t : options) candidates.push_back({t->manifest, t->verified});
-    auto hit = state::selectRoute(host, path, candidates, "entry.example");
-    if (hit) for (auto& t : options) if (hit->tenantId == t->manifest.tenantId) return t;
-    return {};
-  }
-};
 
 void ownedReloads(kj::WaitScope& wait) {
   Store store;

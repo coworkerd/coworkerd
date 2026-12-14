@@ -446,19 +446,21 @@ kj::Promise<std::unique_ptr<RuntimeOwnership>> acquireRuntimeTerm(state::Namespa
   co_return std::move(grant);
 }
 
-kj::Promise<bool> allowRuntimeSeed(state::NamespaceReader& reader, RuntimeSeed request,
+kj::Promise<bool> allowRuntimeSeed(state::NamespaceReader& reader, CatalogSource& store,
+    RuntimeSeed request,
     std::optional<RuntimeSeed> registered, std::function<Tenant()> currentReservation) {
   if (!registered || *registered != request || request.operation.empty() ||
       request.intent.sourceNamespaceId == request.destination) co_return false;
-  auto reservation = [&]() -> std::optional<uint32_t> {
-    auto snapshot = currentReservation();
-    if (!snapshot) return {};
-    const auto& m = snapshot->manifest;
+  auto reservedShards = [&](const state::Manifest& m) -> std::optional<uint32_t> {
     if (m.status != "active" || m.tenantId != request.tenant) return {};
     auto it = m.databases.find(request.database);
     if (it == m.databases.end() || it->second.id != request.destination ||
         it->second.status != "restoring" || it->second.restore != request.intent) return {};
     return it->second.shards;
+  };
+  auto reservation = [&]() -> std::optional<uint32_t> {
+    auto snapshot = currentReservation();
+    return snapshot ? reservedShards(snapshot->manifest) : std::nullopt;
   };
   auto shards = reservation();
   if (!shards) co_return false;
@@ -467,7 +469,10 @@ kj::Promise<bool> allowRuntimeSeed(state::NamespaceReader& reader, RuntimeSeed r
       live->shards != *shards || live->tenantId != request.tenant ||
       live->namespaceId != request.destination) co_return false;
   if (!(co_await reader.confirm(request.destination, request.tenant, {}, live))) co_return false;
-  // Another retry may already have installed the activation receipt.
+  // A peer can commit activation without announcing it. Then recheck
+  // local invalidation as well, since the storage read itself can yield.
+  auto fresh = co_await store.read(request.tenant);
+  if (!fresh || reservedShards(*fresh) != shards) co_return false;
   co_return reservation() == shards;
 }
 
