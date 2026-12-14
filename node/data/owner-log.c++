@@ -143,7 +143,7 @@ class UploadBudget final : public NodeUploadBudget {
     uint64_t bytes;
     // An inspected survivor can still be proven never published. Disk
     // inspection ends the interruption without changing that evidence.
-    bool neverExposed = false, interrupted = false;
+    bool neverExposed = false, interrupted = false, recovered = false;
     FlushCheck check = nullptr;
   };
   struct Account {
@@ -265,7 +265,7 @@ public:
           (never && !it->second.neverExposed)) {
         throw std::invalid_argument("conflicting recovered upload charge");
       }
-      if (exposure == RecoveryExposure::EXPOSED) it->second.neverExposed = false;
+      it->second.recovered = true;
       it->second.interrupted = false;
       it->second.check.reset();
       return;
@@ -275,10 +275,42 @@ public:
     if (bytes > UINT64_MAX - used) throw std::overflow_error("recovered upload bytes overflow");
     // These imports require whole-suffix recovery. A single missing
     // on-disk record cannot independently release a reconstructed charge.
-    account.charges.emplace(number, Debit{bytes, never});
+    account.charges.emplace(number, Debit{.bytes = bytes, .neverExposed = never, .recovered = true});
     account.highWater = std::max(account.highWater, number);
     if (confirmed) account.confirmed = std::max(account.confirmed, number);
     used += bytes;
+  }
+
+  kj::Promise<bool> prepareExposure(UploadRecord record, RecoveryPublisher& publisher) override {
+    auto id = stream(record.database, record.term);
+    auto pending = [&]() -> Debit* {
+      auto it = accounts.find(id);
+      if (it == accounts.end()) return nullptr;
+      auto& account = it->second;
+      if (account.checking || account.frozen(record.number) ||
+          (account.sealed && account.charges.contains(account.highWater))) return nullptr;
+      auto pos = account.charges.find(record.number);
+      if (pos == account.charges.end() || pos->second.bytes != record.recordBytes ||
+          !pos->second.recovered || pos->second.interrupted) return nullptr;
+      return &pos->second;
+    };
+    {
+      std::lock_guard lock(mutex);
+      if (!pending()) co_return false;
+    }
+    auto proof = co_await publisher.publishable(record);
+    if (!proof.recoverable || (record.database.number && !proof.liveFacetBinding)) co_return false;
+    {
+      std::lock_guard lock(mutex);
+      auto* debit = pending();
+      if (!debit) co_return false;
+      // A lost persistence reply is ambiguous. Block retirement once the
+      // operation can reach disk, but do not authorize publication yet.
+      debit->neverExposed = false;
+    }
+    co_await publisher.persistExposure(record);
+    std::lock_guard lock(mutex);
+    co_return pending() != nullptr;
   }
 
   FlushCheck interrupted(const Database& db, Term term, uint64_t number) override {
@@ -299,7 +331,7 @@ public:
       return debit.check;
     }
     if (!debit.check) {
-      debit.check = std::make_shared<const InterruptedFlush>(db, term, number, debit.bytes);
+      debit.check = std::make_shared<const UploadRecord>(db, term, number, debit.bytes);
     }
     return debit.check;
   }
@@ -326,6 +358,7 @@ public:
       throw std::runtime_error("interrupted flush still charged, retry verification");
     }
     if (*size != pos->second.bytes) throw std::invalid_argument("wrong recovered record size");
+    pos->second.recovered = true;
     pos->second.interrupted = false;
     pos->second.check.reset();
   }

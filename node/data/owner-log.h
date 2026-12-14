@@ -79,12 +79,13 @@ public:
 };
 // A recovery check identifies one specific interrupted flush. A later
 // write at the same position cannot be settled by an older check.
-struct InterruptedFlush {
+struct UploadRecord {
   Database database;
   Term term;
   uint64_t number, recordBytes;
+  bool operator==(const UploadRecord&) const = default;
 };
-using FlushCheck = std::shared_ptr<const InterruptedFlush>;
+using FlushCheck = std::shared_ptr<const UploadRecord>;
 
 struct UnpublishedSuffix {
   Database database;
@@ -133,7 +134,19 @@ public:
   virtual kj::Promise<std::optional<uint64_t>> inspect(FlushCheck) = 0;
 };
 
-enum class RecoveryExposure { UNKNOWN, NEVER_EXPOSED, EXPOSED };
+enum class RecoveryExposure { UNKNOWN, NEVER_EXPOSED };
+
+class RecoveryPublisher {
+public:
+  virtual ~RecoveryPublisher() = default;
+  // Verify this exact surviving record and the publishable prefix through
+  // it, including the live facet binding. Serialize with deletion through
+  // the handoff. The proof step must neither mark nor release bytes.
+  virtual kj::Promise<PrefixEvidence> publishable(UploadRecord) = 0;
+  // Record possible exposure durably before lending any bytes. Repeating
+  // this for the same record is safe, including after a lost reply.
+  virtual kj::Promise<void> persistExposure(UploadRecord) = 0;
+};
 
 class NodeUploadBudget {
 public:
@@ -151,11 +164,15 @@ public:
   // that this exact position was never confirmed, sent or uploaded. Restore
   // all charges (even a missing predecessor) before checking the suffix.
   // Missing replies alone are UNKNOWN. An ordinary reattachment leaves
-  // existing evidence unchanged. Before sending or publishing a survivor,
-  // persist possible exposure and reattach it as EXPOSED. That transition
-  // is irreversible. Restore the discard fence even after all charges go.
+  // existing evidence unchanged. Import records with possible prior
+  // exposure as UNKNOWN. Restore the discard fence after all charges go.
   virtual void recover(const Database&, Term, uint64_t number, uint64_t bytes, bool confirmed,
       RecoveryExposure = RecoveryExposure::UNKNOWN) = 0;
+  // Await true before sending or uploading a recovered record. Verify
+  // publication eligibility before recording exposure. A failed proof
+  // leaves the evidence unchanged. A failed persistence call gives no
+  // permission to send. Keep the record and retry under the same identity.
+  virtual kj::Promise<bool> prepareExposure(UploadRecord, RecoveryPublisher&) = 0;
   // Only an interrupted flush that could never have left the owner
   // yields a check after teardown. Reconcile waits for old writes before
   // inspecting disk. A survivor retains its exposure evidence. A proven

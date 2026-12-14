@@ -1547,31 +1547,39 @@ void suffixAfterHole(kj::WaitScope& wait) {
   }
 }
 
+// The journal survives independently of the WAL, including intents
+// for flushes whose records never reached disk.
+struct Receipt {
+  UploadRecord position;
+  bool exposed = false, confirmed = false;
+};
+struct JournalDisk final : Disk {
+  SuffixDisk& disk;
+  std::map<uint64_t, Receipt>& journal;
+  JournalDisk(SuffixDisk& disk, std::map<uint64_t, Receipt>& journal)
+      : disk(disk), journal(journal) {}
+  kj::Promise<void> flush(const Commit& c) override {
+    journal.emplace(c.number, Receipt{{c.database, c.term, c.number, recordBytes(c.payload)}});
+    return Disk::flush(c).then([this, c]() {
+      disk.wal.emplace(c.number, c);
+      disk.local.insert(c.number);
+    });
+  }
+  kj::Promise<void> send(std::string peer, const Commit& c, bool proof) override {
+    journal.at(c.number).exposed = true;
+    return Disk::send(std::move(peer), c, proof);
+  }
+};
+
+void replay(NodeUploadBudget& node, const std::map<uint64_t, Receipt>& journal) {
+  for (auto& [number, row] : journal) {
+    auto& p = row.position;
+    auto evidence = row.exposed ? RecoveryExposure::UNKNOWN : RecoveryExposure::NEVER_EXPOSED;
+    node.recover(p.database, p.term, number, p.recordBytes, row.confirmed, evidence);
+  }
+}
+
 void restartSuffix(kj::WaitScope& wait) {
-  // This fake has an intent journal distinct from the WAL. In this
-  // two-node schedule there is no uploader and a send always precedes
-  // confirmation. Persist the exposure before lending any bytes.
-  struct Receipt {
-    InterruptedFlush position;
-    bool exposed = false, confirmed = false;
-  };
-  struct JournalDisk final : Disk {
-    SuffixDisk& disk;
-    std::map<uint64_t, Receipt>& journal;
-    JournalDisk(SuffixDisk& disk, std::map<uint64_t, Receipt>& journal)
-        : disk(disk), journal(journal) {}
-    kj::Promise<void> flush(const Commit& c) override {
-      journal.emplace(c.number, Receipt{{c.database, c.term, c.number, recordBytes(c.payload)}});
-      return Disk::flush(c).then([this, c]() {
-        disk.wal.emplace(c.number, c);
-        disk.local.insert(c.number);
-      });
-    }
-    kj::Promise<void> send(std::string peer, const Commit& c, bool proof) override {
-      journal.at(c.number).exposed = true;
-      return Disk::send(std::move(peer), c, proof);
-    }
-  };
   UnpublishedSuffix suffix{root, first, 2, 3};
   SuffixDisk disk(suffix);
   std::map<uint64_t, Receipt> journal;
@@ -1595,12 +1603,8 @@ void restartSuffix(kj::WaitScope& wait) {
   disk.known = disk.loseReply = true;
   auto restart = [&]() {
     auto node = makeNodeUploadBudget(capacity);
-    for (auto& [number, row] : journal) {
-      auto& p = row.position;
-      auto evidence = row.exposed ? RecoveryExposure::UNKNOWN : RecoveryExposure::NEVER_EXPOSED;
-      node->recover(p.database, p.term, number, p.recordBytes, row.confirmed, evidence);
-      node->recover(p.database, p.term, number, p.recordBytes, row.confirmed, evidence);
-    }
+    replay(*node, journal);
+    replay(*node, journal);
     KJ_REQUIRE(!node->interrupted(root, first, 3) && !node->reserve(facet, first, 1));
     return node;
   };
@@ -1844,8 +1848,8 @@ struct RegistryDisk final : Disk {
 };
 
 void inspectedConflict(kj::WaitScope& wait) {
-  enum Reattach { NONE, ORDINARY, ATTESTED, SENT };
-  for (auto reattach : {NONE, ORDINARY, ATTESTED, SENT}) {
+  enum Reattach { NONE, ORDINARY, ATTESTED };
+  for (auto reattach : {NONE, ORDINARY, ATTESTED}) {
     auto node = makeNodeUploadBudget(recordSize);
     RegistryDisk::Registry registry;
     RegistryDisk old(registry);
@@ -1873,13 +1877,6 @@ void inspectedConflict(kj::WaitScope& wait) {
     if (reattach == ATTESTED) {
       node->recover(facet, first, 1, recordSize, false, RecoveryExposure::NEVER_EXPOSED);
     }
-    if (reattach == SENT) {
-      node->recover(facet, first, 1, recordSize, false, RecoveryExposure::EXPOSED);
-      node->recover(facet, first, 1, recordSize, false);
-      invalid([&]() {
-        node->recover(facet, first, 1, recordSize, false, RecoveryExposure::NEVER_EXPOSED);
-      });
-    }
     stale.reads.at(0)->fulfill();
     late.wait(wait);
     KJ_REQUIRE(!staleRetire.invalidated && !node->reserve(root, first, 1));
@@ -1890,23 +1887,104 @@ void inspectedConflict(kj::WaitScope& wait) {
     KJ_REQUIRE(registry.entries.empty());
     registry.entries.emplace(facet.number, RegistryDisk::Binding{4, "child"});
     disk.conflict = registry.entries.at(facet.number) != old.wanted;
-    if (reattach == SENT) {
-      KJ_REQUIRE(!node->discardSuffix(disk.expected, disk).wait(wait));
-      KJ_REQUIRE(!disk.retired && !node->reserve(root, first, 1));
-      continue;
-    }
     KJ_REQUIRE(node->discardSuffix(disk.expected, disk).wait(wait));
     KJ_REQUIRE(disk.local.empty() && bool(node->reserve(root, first, recordSize)));
   }
 }
 
+struct Publisher final : RecoveryPublisher {
+  SuffixDisk& disk;
+  std::map<uint64_t, Receipt>& journal;
+  RegistryDisk& binding;
+  std::string order;
+  bool loseReply = false, delay = false;
+  std::vector<Disk::Gate> durable;
+
+  Publisher(SuffixDisk& disk, std::map<uint64_t, Receipt>& journal, RegistryDisk& binding)
+      : disk(disk), journal(journal), binding(binding) {}
+
+  kj::Promise<PrefixEvidence> publishable(UploadRecord record) override {
+    KJ_REQUIRE(journal.at(record.number).position == record);
+    order += 'P';
+    bool complete = disk.wal.contains(record.number);
+    for (uint64_t n = 1; n < record.number; ++n) {
+      if (!disk.bucket.contains(n)) complete = false;
+    }
+    return PrefixEvidence{complete, binding.live(record.database)};
+  }
+
+  kj::Promise<void> persistExposure(UploadRecord record) override {
+    order += 'E';
+    journal.at(record.number).exposed = true;
+    if (std::exchange(loseReply, false)) return KJ_EXCEPTION(DISCONNECTED, "lost journal reply");
+    if (!delay) return kj::READY_NOW;
+    auto pair = kj::newPromiseAndFulfiller<void>();
+    durable.push_back(kj::mv(pair.fulfiller));
+    return kj::mv(pair.promise);
+  }
+
+  kj::Promise<bool> upload(NodeUploadBudget& node, UploadRecord record) {
+    if (!co_await node.prepareExposure(record, *this)) co_return false;
+    KJ_REQUIRE(journal.at(record.number).exposed && binding.live(record.database));
+    KJ_REQUIRE(disk.wal.at(record.number).term == record.term);
+    order += 'U';
+    disk.bucket.insert(record.number);
+    node.covered(file(record.database, record.term, record.number, record.number));
+    co_return true;
+  }
+};
+
+void recoveredPublication(kj::WaitScope& wait) {
+  RegistryDisk::Registry registry;
+  RegistryDisk binding(registry);
+  SuffixDisk disk({facet, first, 1, 2});
+  std::map<uint64_t, Receipt> journal;
+  {
+    JournalDisk owner(disk, journal);
+    owner.holdRegistration = true;
+    auto log = makeLog(owner, record(2), facet);
+    auto a = append(log, writePage());
+    auto b = append(log, writePage('b'));
+    owner.land(1, wait);
+    owner.land(0, wait);
+    KJ_REQUIRE(!a.poll(wait) && !b.poll(wait) && owner.sent.empty());
+  }
+  auto node = makeNodeUploadBudget(2 * recordSize);
+  replay(*node, journal);
+  Publisher publisher(disk, journal, binding);
+  auto a = journal.at(1).position, b = journal.at(2).position;
+  auto wrong = a;
+  ++wrong.recordBytes;
+  KJ_REQUIRE(!publisher.upload(*node, wrong).wait(wait) && publisher.order.empty());
+  registry.entries.emplace(8, binding.wanted);
+  KJ_REQUIRE(!publisher.upload(*node, b).wait(wait));
+  registry.unexcludedRequests.insert(8);
+  KJ_REQUIRE(!publisher.upload(*node, a).wait(wait));
+  KJ_REQUIRE(publisher.order == "PP" && !journal.at(1).exposed && !journal.at(2).exposed);
+  registry.unexcludedRequests.clear();
+  KJ_REQUIRE(publisher.upload(*node, a).wait(wait));
+  KJ_REQUIRE(publisher.order == "PPPEU" && journal.at(1).exposed);
+  publisher.delay = true;
+  auto publish = publisher.upload(*node, b).eagerlyEvaluate(nullptr);
+  wait.poll();
+  KJ_REQUIRE(publisher.order == "PPPEUPE" && !publish.poll(wait));
+  // A competing store answer covers 2 while the journal reply is late.
+  node->covered(file(facet, first, 2, 2));
+  publisher.durable.at(0)->fulfill();
+  KJ_REQUIRE(!publish.wait(wait) && publisher.order == "PPPEUPE");
+  KJ_REQUIRE(bool(node->reserve(root, first, 2 * recordSize)));
+}
+
 void retainFacetPrefix(kj::WaitScope& wait) {
   for (bool won : {false, true}) {
     RegistryDisk::Registry registry;
-    RegistryDisk owner(registry);
-    owner.holdRegistration = true;
+    RegistryDisk binding(registry);
     auto node = makeNodeUploadBudget(2 * recordSize);
+    SuffixDisk recovery({facet, first, 2, 2});
+    std::map<uint64_t, Receipt> journal;
     {
+      JournalDisk owner(recovery, journal);
+      owner.holdRegistration = true;
       auto log = makeLog(owner, record(1), facet, 0, limits, node.get());
       auto a = append(log, writePage());
       auto b = append(log, writePage('b'));
@@ -1915,15 +1993,19 @@ void retainFacetPrefix(kj::WaitScope& wait) {
       KJ_REQUIRE(b.wait(wait) == no && !a.poll(wait) && log.unuploaded(0, 2).empty());
     }
     node->recover(facet, first, 1, recordSize, false);
-    SuffixDisk recovery({facet, first, 2, 2});
+    Publisher publisher(recovery, journal, binding);
+    auto survivor = journal.at(1).position;
+    KJ_REQUIRE(!publisher.upload(*node, survivor).wait(wait));
+    KJ_REQUIRE(publisher.order == "P" && !journal.at(1).exposed);
     recovery.known = true;
-    recovery.local.insert(1);
     KJ_REQUIRE(!node->discardSuffix(recovery.expected, recovery).wait(wait));
     KJ_REQUIRE(!recovery.retired && !node->reserve(root, first, 1));
-    registry.entries.emplace(8, won ? owner.wanted : RegistryDisk::Binding{4, "child"});
-    recovery.liveFacet = owner.live(facet);
-    recovery.conflict = registry.entries.at(8) != owner.wanted;
+    registry.entries.emplace(8, won ? binding.wanted : RegistryDisk::Binding{4, "child"});
+    recovery.liveFacet = binding.live(facet);
+    recovery.conflict = registry.entries.at(8) != binding.wanted;
     if (!won) {
+      KJ_REQUIRE(!publisher.upload(*node, survivor).wait(wait));
+      KJ_REQUIRE(publisher.order == "PP" && !journal.at(1).exposed);
       KJ_REQUIRE(!node->discardSuffix(recovery.expected, recovery).wait(wait));
       // Contradictory evidence must not leave a prefix under the winner.
       recovery.liveFacet = true;
@@ -1933,13 +2015,9 @@ void retainFacetPrefix(kj::WaitScope& wait) {
     }
     KJ_REQUIRE(!node->discardSuffix(recovery.expected, recovery).wait(wait));
     KJ_REQUIRE(recovery.retired == recovery.expected && !node->reserve(root, first, 1));
-    // The pending operation survives the loss of the live ledger. In
-    // this schedule the unresolved registration prevented all exposure.
+    // Reopen from the durable intents, with no old owner or request vector.
     node = makeNodeUploadBudget(2 * recordSize);
-    for (auto& c : owner.local) {
-      node->recover(c.database, c.term, c.number, owner.recordBytes(c.payload), false,
-          RecoveryExposure::NEVER_EXPOSED);
-    }
+    replay(*node, journal);
     KJ_REQUIRE(!node->reserve(root, first, 1));
     recovery.valid = true;
     KJ_REQUIRE(node->discardSuffix(*recovery.retired, recovery).wait(wait));
@@ -1949,7 +2027,21 @@ void retainFacetPrefix(kj::WaitScope& wait) {
       auto available = node->reserve(root, first, won ? recordSize : 2 * recordSize);
       KJ_REQUIRE(bool(available) && !node->reserve(root, first, 1));
     }
-    if (won) node->covered(file(facet, first, 1));
+    if (won) {
+      publisher.order.clear();
+      publisher.loseReply = true;
+      auto lost = kj::runCatchingExceptions([&]() { (void)publisher.upload(*node, survivor).wait(wait); });
+      KJ_REQUIRE(lost != nullptr && publisher.order == "PE" && journal.at(1).exposed);
+      invalid([&]() {
+        node->recover(facet, first, 1, recordSize, false, RecoveryExposure::NEVER_EXPOSED);
+      });
+      publisher.delay = true;
+      auto retry = publisher.upload(*node, survivor).eagerlyEvaluate(nullptr);
+      wait.poll();
+      KJ_REQUIRE(publisher.order == "PEPE" && !retry.poll(wait) && recovery.bucket.empty());
+      publisher.durable.at(0)->fulfill();
+      KJ_REQUIRE(retry.wait(wait) && publisher.order == "PEPEU" && recovery.bucket.contains(1));
+    }
     KJ_REQUIRE(bool(node->reserve(root, first, 2 * recordSize)));
   }
 }
@@ -2567,6 +2659,7 @@ int main() {
   locateBoundary(wait);
   inspectedConflict(wait);
   retainFacetPrefix(wait);
+  recoveredPublication(wait);
   retryVerification(wait);
   neverDiscardExposed(wait);
   suffixAfterHole(wait);
