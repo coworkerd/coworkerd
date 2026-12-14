@@ -437,7 +437,19 @@ void trialInputs(kj::WaitScope& wait, const Tenant& old, const Tenant& next) {
   Access catalog;
   auto placement = PendingPlacement::admit(catalog, std::get<RuntimeRequest>(std::move(*result)));
   check(placement && catalog.held["a"] == 1 && catalog.held["b"] == 1, "missing trial placement pin");
-  check(placement->requiredMiB(64, 1024) == 256, "trial placed with published limit");
+  auto required = placement->requiredMiB(64, 1024);
+  check(required == 256, "trial placed with published limit");
+  GenerationGate slot(5000);
+  uint32_t running = generationCap(64, runtime.maxNamedMemoryMiB(), 1024);
+  auto checkSlot = [&](uint64_t now, bool rotating) {
+    return slot.check(now, 500, required, {&running, 1}, placement->nextCap(runtime, 64, 1024), rotating);
+  };
+  check(running == 128 && checkSlot(0, false) == Placement::REQUEST_ROTATION,
+      "trial did not request covering generation");
+  check(checkSlot(1, true) == Placement::WAIT, "trial used undersized generation");
+  running = placement->nextCap(runtime, 64, 1024);
+  check(running == 256 && checkSlot(2, false) == Placement::COVERED &&
+      placement->nextCap(runtime, 64, 192) == 192, "trial generation did not cover demand");
   const auto& request = placement->request();
   auto open = [](const auto& key, const auto&) { return key.name; };
   auto bound = runtime.bind(request, {}, open);
@@ -722,6 +734,7 @@ void placement() {
     auto held = PendingPlacement::admit(catalog, RuntimeRequest(runtime, {a, "app"}, {a, b}));
     check(catalog.held["a"] == 1 && catalog.held["b"] == 1, "missing placement pin");
     const uint32_t small[] = {128};
+    check(held->nextCap(runtime, 64, 256) == 64, "ordinary request raised next cap");
     auto needed = held->requiredMiB(64, 256);
     check(needed == 256 && generationCap(64, 384, 256) == 256 &&
         generationCap(0, 0, 256) == 256 && generationCap(128, 64, 0) == 128, "sandbox cap");

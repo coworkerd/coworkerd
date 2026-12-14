@@ -26,6 +26,7 @@ struct RuntimeRoute {
   std::string worker;
   // Forwarded calls retain the complete table from the sending revision.
   SharedVersionPins forwarded = {};
+  bool prospective = false;
 };
 using RouteLookup = std::function<kj::Promise<Lookup>(std::string, std::string)>;
 using RuntimeSelection = std::variant<RuntimeRoute, LookupError>;
@@ -54,6 +55,8 @@ public:
 
 private:
   friend class RuntimeConsumers;
+  friend class PendingPlacement;
+  bool prospective;
   Revision sourceIndex, policyIndex;
   SharedVersionPins locks;
   RequestTenants pair;
@@ -182,6 +185,7 @@ kj::Promise<std::optional<std::variant<RuntimeRequest, Refusal>>> prepareRuntime
   if (!trial.current(runtime)) co_return std::nullopt;
   // The live revision index has the same key and different inputs.
   RuntimeConsumers isolated;
+  trial.proposed.prospective = true;
   auto result = co_await prepareRuntimeRequest<Refusal>(isolated, trial.proposed, std::move(prepare));
   // A writer may have stopped before announcing a commit. A resident hit
   // cannot establish the latest revision. Check section 5 after the wait,
@@ -235,6 +239,9 @@ public:
   static std::unique_ptr<PendingPlacement> admit(TenantAccess&, RuntimeRequest);
   const RuntimeRequest& request() const { return prepared; }
   uint32_t requiredMiB(uint32_t nodeMiB, uint32_t sandboxMiB) const;
+  // Use both when requesting a rotation and at spawn while this placement
+  // is pending. Only a trial adds private demand to the published maximum.
+  uint32_t nextCap(const RuntimeConsumers&, uint32_t nodeMiB, uint32_t sandboxMiB) const;
 
 private:
   PendingPlacement(TenantAccess&, RuntimeRequest);

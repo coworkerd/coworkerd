@@ -56,7 +56,8 @@ bool sameRevision(const Tenant& a, const Tenant& b) {
 
 RuntimeRequest::RuntimeRequest(const RuntimeConsumers& runtime, RuntimeRoute selected,
     RequestTenants resolved, Revision selectedIndex)
-    : locks(std::move(selected.forwarded)), pair(std::move(resolved)), name(std::move(selected.worker)) {
+    : prospective(selected.prospective), locks(std::move(selected.forwarded)),
+      pair(std::move(resolved)), name(std::move(selected.worker)) {
   KJ_REQUIRE(pair.source != nullptr && pair.source == selected.source, "source changed during resolution");
   const auto& source = pair.source->manifest;
   if (locks) {
@@ -381,6 +382,13 @@ uint32_t PendingPlacement::requiredMiB(uint32_t nodeMiB, uint32_t sandboxMiB) co
   if (!limit) limit = nodeMiB;
   // A sandbox ceiling bounds a named minimum. It never creates one.
   return limit ? clampMemory(limit, sandboxMiB) : 0;
+}
+
+uint32_t PendingPlacement::nextCap(const RuntimeConsumers& runtime, uint32_t nodeMiB,
+    uint32_t sandboxMiB) const {
+  auto maximum = runtime.maxNamedMemoryMiB();
+  if (prepared.prospective) maximum = std::max(maximum, requiredMiB(nodeMiB, sandboxMiB));
+  return generationCap(nodeMiB, maximum, sandboxMiB);
 }
 
 namespace {
