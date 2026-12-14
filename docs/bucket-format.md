@@ -266,12 +266,19 @@ Claims need no cleanup.
   and then removes the tenant's credentials.
   `tenant-ids/<id>.deleted` is created; its directory is removed. The registration and the mark stay. Each step
   can be repeated after an interruption. The mark takes effect immediately.
+  Before removing a mapping, finish the namespace purge through step 4 of section 9.
+  Removing credentials waits for all those mappings to be removed. A young unreferenced
+  registration or a late upload after a completed purge does not reopen this step.
 - Deletion revisits permanently marked tenant ids and removes late tenant and credential objects. It also
   checks namespace registrations by tenant id, even when no manifest remains. For each matching namespace
   with a deletion mark, stored data or unfinished uploads, it resumes section 9 at step 2. The permanent
   tenant mark replaces the manifest edits in steps 1 and 5. Unmarked registrations with no data or
   unfinished uploads still follow the orphan checks in section 6.1. Physical cleanup converges after
-  the last outstanding write arrives.
+  the last outstanding write arrives. After the registration is gone, the sweep in section 5
+  rule 7 also finds an unfinished upload first seen after step 6 of section 9.
+- The system tenant `default` cannot be deleted, even by the internal tool. No permanent
+  tenant deletion mark is written for it. The tool can remove its individual namespaces
+  under section 9. Their cleanup does not require a tenant deletion mark.
 
 ## 7. How nodes learn of changes
 
@@ -452,21 +459,27 @@ times, so offering it later changes no object.
   a complete membership check including the control plane and every participating internal tool,
   even before the first node joins. Every member must support the new feature. Identify the issuing
   tool by its cluster id, tool role and member id, regardless of list order. Exactly one record must
-  identify it. Its advertised capabilities must match the issuing program, which must itself
-  understand every registered feature (section 6.1).
+  identify it. Membership publication uses the same three fields. A node and a tool
+  with equal member ids occupy separate entries. The issuer's advertised capabilities
+  must match the issuing program, which must itself understand every registered
+  feature (section 6.1).
 - Exclude membership and capability changes, including rollbacks, from the final check through
   settlement of the create, even if its caller or process exits. A member joining or changing
   capabilities holds the same exclusion from a fresh marker and feature check through publication
   of its membership. An earlier startup check cannot authorize admission. Refuse either operation
   without this guarantee.
 - For the first write of a new field, one checking round means one configured marker check interval.
-  The writer waits strictly longer than that interval on the same monotonic clock from observing the
-  exact registration in this bucket. If it loses the evidence it starts timing again from a fresh
-  observation. It rechecks the marker and registration before writing.
+  The writer starts its own timer only after it verifies the marker and finishes reading
+  every feature page, including the exact registration in this bucket. It waits strictly
+  longer than that interval on the same monotonic clock. A different writer cannot use
+  this observation even on the same clock. Losing the evidence starts the wait again
+  from a fresh complete check. Recheck the marker and registration before writing.
 - A successful check requires the marker and the complete feature listing from the same bucket.
   A stalled poll supplies no such evidence and does not extend another writer’s interval. A feature
   requiring all members to have observed the registration states that condition in its definition.
-  Its writer must satisfy both requirements.
+  For such a feature the writer must also obtain this evidence. Otherwise the timed check
+  requires no acknowledgements. All members must support the feature before registration
+  in either case.
 - Reserved for later features, both must-understand: a namespace's registration naming another bucket for its
   data, and a jurisdiction.
 

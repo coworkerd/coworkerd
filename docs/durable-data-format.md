@@ -90,9 +90,10 @@ The rules are applied to one state of the directory, and a listing in pages is n
 - These figures are defaults. In 0.7.0 the confirmation floor applies only to fresh proposals. The partner count is limited by the eligible set. With P selected partners the default and minimum are both ⌈P/2⌉. An independent override must be between that minimum and the number selected, inclusive. With no partners only zero is valid. If the override falls outside this range, refuse the fresh proposal before stopping confirmations, draining the old term or creating a new one. Never adjust the override silently. If fewer partners remain than the explicit count requires, writes that need a new term wait for repair or reconfiguration. Readers always use the count recorded in the term file, even when it is below that minimum. The term file fixes both the partner list and the count. Changing either requires a new term (6.1).
 - Immediately before sending a fresh term create, after any queueing, the owner checks the
   proposal against its last complete bucket membership read in shard order. Compare member
-  ids and epochs, including protected restarts and excluding retired ids. Apply section 6.3
-  to unreachable partners. On uncertainty or mismatch do not send. A winning term keeps
-  its recorded partners and count even if nodes joined between dispatch and acceptance.
+  ids and epochs, including protected restarts and excluding retired ids. Recheck partner
+  eligibility at dispatch too (section 6.3). A link can fail and return during an upload
+  without changing membership. On uncertainty or mismatch do not send. A winning term
+  keeps its recorded partners and count even if nodes joined between dispatch and acceptance.
   After a lost reply read back the exact proposal, including its nonce. Never recreate a
   removed term on read-back. Section 6.1 still governs taking authority.
 - For a new facet, the owner must verify that the registry binds the database number to the exact parent and name before confirming the first write, even without partners (section 2). Creating a facet therefore waits for the bucket. On reopening a facet, resolve deletion first (2.1). A matching registry entry survives deletion and alone cannot prove the number is live. For a live facet without partners, prior proof of that binding permits local confirmation after flush while a repeat lookup is pending. Sends and uploads still require the registration check.
@@ -237,7 +238,7 @@ The directory decides which files may be removed. The shard's latest term decide
 
 ### 6.2 Who takes over
 
-Every shard has a fixed order of nodes. The first is its initial owner. When the owner is lost or releases the shard, the first remaining member after it in that order starts takeover without waiting for a request. To select partners for a new term, start just after the new owner and wrap once, skipping the owner and ineligible nodes. A released owner still in the membership takes its normal place in that order if eligible. Retries and recovery use the list and confirmation count recorded in the term.
+Every shard has a fixed order of nodes. The first is its initial owner. When the owner is lost or releases the shard, the first remaining member after it in that order starts takeover without waiting for a request. To select partners for a new term, start just after the new owner and wrap once, skipping the owner and ineligible nodes. When only filling vacancies, keep the partners specified in section 6.3 and list all selected partners in this order. A released owner still in the membership takes its normal place in that order if eligible. Retries and recovery use the list and confirmation count recorded in the term.
 
 ### 6.3 After the owner is lost
 
@@ -271,7 +272,7 @@ A shard without enough answers does not write; its existing data is unaffected. 
 
 The table shows the default numbers of 4.1. In a 2-node cluster that lost the partner, confirmed writes are on one disk until the next upload. If the owner is then lost for good, declaring it lost loses the writes after its last upload. When the partner returns, the owner uploads what it holds and opens a term with the partner; the switch pauses writes briefly.
 
-**Nodes that cannot reach each other but both reach the bucket.** The membership drops neither. For unannounced silence the owner changes partners only when a write awaits confirmation and too few partners remain to confirm it after excluding those silent for longer than the membership loss interval. An announced stop that breaks quorum triggers the change immediately, even when idle (6.4). The owner follows 6.1 and selects reachable partners in the order of 6.2, possibly none. While confirmations can still be collected, a silent partner stays in the list. Successors keep to the two cases above. A returning partner rejoins in a new term after a full interval of stable reachability, measured separately for each returning node.
+**Nodes that cannot reach each other but both reach the bucket.** The membership drops neither. For unannounced silence the owner changes partners only when a write awaits confirmation and too few partners remain to confirm it after excluding those silent for longer than the membership loss interval. An announced stop that breaks quorum triggers the change immediately, even when idle (6.4). The owner follows 6.1 and selects reachable partners in the order of 6.2, possibly none. While confirmations can still be collected, a silent partner stays in the list. Successors keep to the two cases above. A returning partner becomes eligible for an open slot after a full interval of stable reachability, measured separately for each returning node.
 
 If bucket coverage settles the last waiting write before the decision, silence alone does not
 start a drain. A partner returning after the owner has fenced the old term cannot reopen it.
@@ -284,6 +285,12 @@ the latest complete view even if it changed during creation. Check again on each
 membership refresh and when partner eligibility changes. Ordinary traffic reaches this condition when
 the first node opens databases before the others join.
 
+When the same owner only fills vacancies, keep the eligible partners it already has and
+the silent partners it must keep under the silence rule. Fill the remaining slots in the
+order of section 6.2. A newcomer cannot displace a healthy partner by ranking ahead of it.
+For example, with owner A, order A B C D E, healthy partners D and E and one vacancy,
+adding B and C gives B, D and E. A new owner selects the whole list under section 6.2.
+
 When short, seek partners even on an idle shard. As soon as a valid plan adds partners,
 stop confirmations in that same decision, before another local-only confirmation. Follow
 section 6.1 immediately, uploading the old term and opening the next without releasing
@@ -292,6 +299,12 @@ its full stable interval. When no eligible increase is possible, the shortfall a
 not block writes. There is no extra timer. Discovery, eligibility and completing
 the upload and new term can still take time. A full term does not change merely because
 another node joins.
+
+For every fresh proposal, including one resumed after an interrupted drain, use the
+actual number of selected partners for the floor and the default confirmation count
+(section 4.1). If five remain selected, both are three even if the new target is three
+partners. A returning candidate that disconnects while waiting loses its accumulated
+time. Replan before a fresh dispatch. Keep the old term fenced once the drain has begun.
 
 From detection, node state lets an operator identify affected databases by namespace and
 shard without opening them. Show the open term, recorded and default counts, whether local
@@ -305,7 +318,7 @@ read lowers the default enough.
 | --- | --- |
 | Restart, upgrade | The node does not let go. It leaves a mark "restarting, back by ..." (default 5 minutes) in its membership record. For the ownership of shards a node with that mark counts as a member until the time has passed, so the first case of 6.3 does not arise and until then nobody takes its shards. Back, it takes its shards with new terms, has the partners upload what they hold, uploads itself what its own log holds of a term that had no partners, and uses its local database files where they match the bucket |
 | Long maintenance, leaving for good | The node lets go: it uploads its logs, then writes release markers. Successors take over directly, without asking partners; they write cut markers as every owner does (6.5). Permanent departure also follows the retirement order below |
-| A partner about to restart or leave | It tells the owners whose partner it is before it stops. An owner that cannot collect its confirmations without it changes partners at once (6.1) instead of waiting for the silence time; an owner that still can does nothing. Back and reachable for that time, it is added again by one more term. A process that ends without telling falls under the silence rule |
+| A partner about to restart or leave | It tells the owners whose partner it is before it stops. An owner that cannot collect its confirmations without it changes partners at once (6.1) instead of waiting for the silence time; an owner that still can does nothing. After that time of stable reachability it can fill a vacancy in a new term. A process that ends without telling falls under the silence rule |
 | Not back in time | As in 6.3 |
 
 The upload and handover duties in sections 4 and 6 apply while the namespace exists.
@@ -412,8 +425,9 @@ Local files; the protocol and the tail log between owner and partners, which onl
 - Install readers throughout the cluster before registering a feature. The writer follows
   [the first-write rule](bucket-format.md#11-the-marker-the-cluster-id-features). It rechecks the
   marker and registration and waits strictly more than one configured check interval on its
-  monotonic clock from observing that registration. Waiting for every member to observe it
-  is an additional requirement only when the feature specifies it.
+  monotonic clock from completing its own check of the marker and the complete feature
+  listing that includes that registration. Waiting for every member to observe it is an additional
+  requirement only when the feature specifies it.
   A rollback may change support until the final registration check begins. While the create is
   unresolved keep membership and feature support fixed. Once registered, the feature precludes
   rollback to a version that cannot read it.
