@@ -992,6 +992,25 @@ compatibility window. Three rules hold:
    and its supporting evidence alone.
 3. A tenant id, a namespace id and a node id in these objects are the identifiers of sections 8 and 9.
 
+`cluster/retired-nodes/<node id>` is a JSON object. Each listed field is required exactly once; readers ignore
+unknown fields, even repeated ones.
+
+| Field | Value |
+| --- | --- |
+| `format` | The bucket format number as a decimal integer from 0 through 2^64 − 1 |
+| `nodeId` | String matching `<node id>` in the key, in the form of section 4 |
+| `unixMs` | Time of retirement in Unix milliseconds, written as a decimal string without leading zeros (except `"0"`) representing an unsigned 64-bit integer |
+| `reason` | Non-empty UTF-8 string without NUL, at most 1,024 bytes, recording why the node was retired |
+| `requestedBy` | Non-empty UTF-8 string without NUL, at most 1,024 bytes, identifying who asked for retirement |
+
+The retirement reader accepts up to 64 levels of nested objects and arrays, counting the outer object itself.
+Ordinary traffic reaches the 1,024-byte text bound when an operator supplies a long explanation or requester
+identifier, and reaches the 64-level nesting bound only when a future extension nests 63 containers inside this
+otherwise flat record. Membership cleanup lists `members/<node id>/` requesting 1,000 keys per page; assuming full 1,000-key pages
+(more pages if the store returns shorter pages), ordinary traffic reaches a second page when a long-lived node
+accumulates more than 200 membership epochs before retirement, and reaches the 100,000-page scan limit only
+after tens of millions of uncleaned epochs.
+
 ## 13. What is policy
 
 These can change without touching existing objects: how often a node reads the change list and rechecks its
