@@ -4,7 +4,6 @@
 #include <functional>
 #include <map>
 #include <memory>
-#include <set>
 #include <type_traits>
 #include <stdexcept>
 
@@ -32,7 +31,7 @@ struct Client {
   std::vector<std::string> writes;
   bool pauseCreate = false, dropReply = false, failRead = false, loseAnswer = false;
   unsigned lists = 0, markerReads = 0;
-  bool pauseListing = false, delayDelivery = false;
+  bool pauseListing = false, delayDelivery = false, missingBucket = false;
   std::optional<std::string> rejectedWinner, delayed;
   std::function<void()> afterCreate;
   kj::Own<kj::PromiseFulfiller<void>> pending;
@@ -76,7 +75,8 @@ struct Client {
     if (name == "cluster/bucket") ++markerReads;
     if (failRead) return ObjectResponse{503, {}};
     auto it = objects.find(name);
-    if (it == objects.end()) return ObjectResponse{404, {}};
+    if (missingBucket) return ObjectResponse{404, "<Error><Code>NoSuchBucket</Code></Error>"};
+    if (it == objects.end()) return ObjectResponse{404, "<Error><Code>NoSuchKey</Code></Error>"};
     return ObjectResponse{200, it->second};
   }
   kj::Promise<bool> exists(std::string name) { return objects.contains(name); }
@@ -103,14 +103,7 @@ struct Exclusion final: integration::SetupExclusion<Client> {
   bool heldFor(const Client& client) const override { return held && drained && &bucket == &client.objects; }
 };
 
-// The isolated test can link before the object store supplies ListingProgress.
-struct TestProgress {
-  std::set<std::string> seen;
-  void advance(std::string_view next) {
-    if (!next.empty()) requireStorage(seen.emplace(next).second, "repeated continuation token");
-  }
-};
-using SetupStore = integration::SetupStore<Client, TestProgress>;
+using SetupStore = integration::SetupStore<Client>;
 static_assert(!std::is_constructible_v<SetupStore, Client&, Exclusion&&>);
 
 template <typename T>
@@ -221,6 +214,14 @@ void fresh(kj::WaitScope& wait) {
   late.failRead = true;
   fails(integration::check(reader, Access::READ, node), wait);
   late.failRead = false;
+  late.missingBucket = true;
+  try {
+    integration::check(reader, Access::READ, node).wait(wait);
+    throw std::runtime_error("bucket error became a missing marker");
+  } catch (const kj::Exception& error) {
+    expect(isStorageFailure(error), "lost marker read failure");
+  }
+  late.missingBucket = false;
   expect(integration::check(reader, Access::READ, node).wait(wait) == BucketError::MISSING, "absent marker");
   expect(late.writes.empty(), "reader repaired a marker");
 }
@@ -373,7 +374,7 @@ void cancelVisitor(kj::WaitScope& wait) {
   };
   Objects objects;
   Blocked blocked{{objects}};
-  integration::SetupStore<Blocked, TestProgress> store(blocked);
+  integration::SetupStore<Blocked> store(blocked);
   auto lifetime = std::make_shared<unsigned>(0);
   {
     auto call = store.visitFeatures([lifetime](const Feature&) { ++*lifetime; });
@@ -402,7 +403,7 @@ void streamFeatures(kj::WaitScope& wait) {
   };
   Objects objects{{"cluster/bucket", encodeBucket({integration::FORMAT, first})}};
   Registry registry{{objects}};
-  integration::SetupStore<Registry, TestProgress> store(registry);
+  integration::SetupStore<Registry> store(registry);
   store.visitFeatures([&](const Feature& f) {
     expect(f.name == "field-" + std::to_string(++registry.visited), "feature order changed");
   }).wait(wait);
@@ -440,7 +441,7 @@ void featureCursors(kj::WaitScope& wait) {
   Objects objects{{"cluster/bucket", encodeBucket({integration::FORMAT, first})},
       {"cluster/features/required", encodeFeature(feature("required", Feature::MUST_UNDERSTAND))}};
   PagedClient client{{objects}};
-  integration::SetupStore<PagedClient, TestProgress> store(client);
+  integration::SetupStore<PagedClient> store(client);
   const std::vector<std::string> expected{"", "A", "B"};
   for (bool populated: {false, true}) {
     client.includeEntry = populated;

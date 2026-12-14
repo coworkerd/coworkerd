@@ -8,10 +8,6 @@
 #include <functional>
 #include <utility>
 
-namespace coworkerd {
-class ListingProgress;
-}
-
 namespace coworkerd::state::integration {
 
 // Only for disposable integration buckets. Discard them before replacing
@@ -40,7 +36,7 @@ public:
 // For the setup tool, with ObjectStore or an in-memory store. It can write
 // exactly one kind of object and has no node data directory. Nodes supply
 // their own MarkerStore with a durable local binding to check().
-template <typename Objects, typename Progress = ListingProgress>
+template <typename Objects>
 class SetupStore final: public MarkerStore {
 public:
   // A reader has no authority to initialize a bucket.
@@ -63,7 +59,7 @@ public:
   }
   kj::Promise<std::optional<Bucket>> read() override {
     auto response = co_await objects.get(key(Marker::BUCKET));
-    if (response.status == 404) co_return std::nullopt;
+    if (response.status == 404 && objectErrorCode(response.bytes) == "NoSuchKey") co_return std::nullopt;
     requireStorage(response.status == 200, "cannot read bucket marker");
     auto marker = decodeBucket(response.bytes);
     KJ_REQUIRE(marker.has_value(), "invalid bucket marker");
@@ -73,7 +69,7 @@ public:
     return objects.exists(key(legacy));
   }
   kj::Promise<void> visitFeatures(std::function<void(const Feature&)> visit) override {
-    Progress progress;
+    ListingProgress progress;
     std::string token;
     do {
       auto page = co_await objects.listPage(featuresPrefix(), 1000, std::move(token));
