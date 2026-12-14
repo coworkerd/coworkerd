@@ -157,7 +157,10 @@ kj::Promise<std::optional<Claim>> listedPair(ClaimStore& store, const std::strin
 Claim next(ClaimStore& store, const std::string& tenant, const std::string& hostname, const Head& head) {
   auto previous = head.last ? head.last->sequence : 0;
   KJ_REQUIRE(previous != UINT64_MAX, "hostname sequence exhausted");
-  Claim claim{hostname, tenant, store.randomNumber(), previous + 1};
+  // A withdrawn attempt may never reach the bucket. No history lookup
+  // can detect a replay of its number by a restarted provider.
+  auto number = objectSha256(freshClaimNumber() + store.randomNumber());
+  Claim claim{hostname, tenant, kj::mv(number), previous + 1};
   KJ_REQUIRE(valid(claim) && (!head.last || claim.number != head.last->number), "invalid new claim number");
   return claim;
 }
@@ -302,11 +305,14 @@ kj::Promise<ClaimResult> addHostname(ClaimStore& store, std::string tenantId, st
       co_await store.publishHints(*head.last);
       co_return ClaimResult::CLAIMED;
     }
-    // Our unanswered create may have lost this slot. A binding staged
-    // after the observed owner released the name is a newer request.
-    auto pending = co_await listedPair(store, tenantId, hostname);
-    if (pending && pending->sequence <= head.last->sequence)
-      co_await releaseHostname(store, *pending);
+    // A helper can replace a losing pair with another loser before our
+    // edit commits. Recheck the remaining pair after each conflict. Only
+    // positions through the observed winner are known to be occupied.
+    for (;;) {
+      auto pending = co_await listedPair(store, tenantId, hostname);
+      if (!pending || pending->sequence > head.last->sequence) break;
+      if (co_await store.removePair(*pending)) break;
+    }
     co_return ClaimResult::TAKEN;
   }
 

@@ -83,6 +83,7 @@ struct Bucket {
   std::optional<uint64_t> hint;
   std::map<std::pair<std::string, std::string>, uint64_t> staged;
   std::set<std::string> announced;
+  std::map<std::string, std::string> labels;
 
   void stage(const Claim& c) {
     auto& m = tenants.at(c.tenantId);
@@ -122,7 +123,9 @@ struct Store final: ClaimStore, ClaimDirectory {
   std::optional<Claim> late;
   std::string fail, observed;
   unsigned draws = 0, removes = 0, replacements = 0;
-  bool conflict = false, fresh = false;
+  bool conflict = false;
+  std::optional<std::string> replay;
+  std::string proposed;
   std::optional<std::string> storedBytes;
   std::vector<std::string> starts;
   std::vector<uint64_t> reads;
@@ -145,7 +148,7 @@ struct Store final: ClaimStore, ClaimDirectory {
 
   std::string randomNumber() override {
     ++draws;
-    return fresh ? freshClaimNumber() : writer + std::to_string(draws);
+    return replay.value_or(writer + std::to_string(draws));
   }
   bool isDefaultHostname(std::string_view h) const override { return h == defaultHost; }
 
@@ -211,7 +214,13 @@ struct Store final: ClaimStore, ClaimDirectory {
     co_return m;
   }
 
+  void proposal(const Claim& c) {
+    proposed = c.number;
+    b.labels.emplace(proposed, writer + std::to_string(draws));
+  }
+
   kj::Promise<bool> listPair(Claim c) override {
+    proposal(c);
     co_await step("list");
     auto it = b.tenants.find(c.tenantId);
     if (it == b.tenants.end() || it->second.status != "active" ||
@@ -233,6 +242,7 @@ struct Store final: ClaimStore, ClaimDirectory {
   }
 
   kj::Promise<bool> replacePair(Claim expected, Claim replacement) override {
+    proposal(replacement);
     co_await step("replace");
     ++replacements;
     if (!matches(expected)) co_return false;
@@ -366,7 +376,6 @@ void withdrawnNumber(kj::WaitScope& wait) {
   for (bool withdrawFirst: {false, true}) {
     Bucket b;
     Store original(b), other(b, "b");
-    original.fresh = true;
     original.loss = Loss::BEFORE_CREATE;
     check(addHostname(original, "a", host).wait(wait) == Result::PENDING, "missing delayed create");
     auto attempt = *original.late;
@@ -378,7 +387,9 @@ void withdrawnNumber(kj::WaitScope& wait) {
     check(b.tenants.at("a").hostnames.empty(), "withdrawal did not remove the attempt");
     releaseHostname(other, b.claims.at(1)).wait(wait);
     Store restarted(b);
-    restarted.fresh = true;
+    // A reset either repeats the provider's first draw or returns
+    // exactly the withdrawn number. The old create is still in flight.
+    if (withdrawFirst) restarted.replay = attempt.number;
     check(addHostname(restarted, "a", host).wait(wait) == Result::CLAIMED &&
         b.claims.at(2).number != attempt.number && !b.insert(attempt),
         "restart reused a withdrawn number");
@@ -518,7 +529,7 @@ void interruptions(kj::WaitScope& wait) {
     Store restarted(b, "restart");
     check(repairHostname(restarted, "a", host).wait(wait) == Result::CLAIMED, "restart");
     if (writer.late) check(!b.insert(*writer.late), "late create replaced the winner");
-    check(b.hint == 1 && b.claims.size() == 1 && b.claims.at(1).number == "w1" &&
+    check(b.hint == 1 && b.claims.size() == 1 && b.claims.at(1).number == writer.proposed &&
         b.announced.contains(describe(b.claims.at(1))) && restarted.draws == 0 &&
         b.tenants.at("a").revision == 2, "retry changed the original pair or lost announcement");
     verify(b, wait);
@@ -646,7 +657,18 @@ size_t explore(kj::WaitScope& wait, bool sameTenant, bool reacquire, Loss loss) 
       if (event == 'y') right.advance(wait);
       if (event == 'd') deliver(left.store, wait);
     }
-    if (!visited.insert(snapshot(b) + "|" + left.state() + "|" + right.state()).second) continue;
+    // Replaying a prefix draws fresh random bytes. Rename those values
+    // only in the visited key, using the writer and draw index. All store
+    // operations and the independent resolver compare the actual bytes.
+    auto state = snapshot(b) + "|" + left.state() + "|" + right.state();
+    for (auto& [number, label]: b.labels) {
+      size_t pos = 0;
+      while ((pos = state.find(number, pos)) != state.npos) {
+        state.replace(pos, number.size(), label);
+        pos += label.size();
+      }
+    }
+    if (!visited.insert(kj::mv(state)).second) continue;
     if (!left.result) work.push_back(path + "x");
     if (!right.result) work.push_back(path + "y");
     if (left.store.late) work.push_back(path + "d");
@@ -697,7 +719,7 @@ void restart(kj::WaitScope& wait) {
       Actor slow(b, "x", "a", Loss::AFTER_CREATE);
       slow.settle(wait);
       slow.until(wait, "create");
-      check(b.tenants.at("a").hostnames.at(host) == HostnamePair{"x1", occupied ? 1u : 2u},
+      check(b.tenants.at("a").hostnames.at(host) == HostnamePair{slow.store.proposed, occupied ? 1u : 2u},
           "lost staged position");
       if (occupied) winAndRelease();
       if (occupied && conflict) {
@@ -712,7 +734,7 @@ void restart(kj::WaitScope& wait) {
       verify(b, wait);
       auto& winner = b.claims.at(2);
       check(helper.reads.front() == (occupied ? 1 : 2) && winner.number ==
-          (occupied ? (conflict ? "y2" : "y1") : "x1"), "inferred position or reused a losing number");
+          (occupied ? helper.proposed : slow.store.proposed), "inferred position or reused a losing number");
       check(helper.replacements == (occupied ? (conflict ? 2 : 1) : 0) && helper.removes == 0,
           "replacement was not one conditional edit");
       check(slow.finish(wait) == (occupied ? Result::TAKEN : Result::CLAIMED), "wrong late create result");
@@ -729,21 +751,28 @@ void lostRace(kj::WaitScope& wait) {
     slow.settle(wait);
     slow.until(wait, "create");
     auto& m = b.tenants.at("a");
-    Store helper(b, sameNumber ? "x" : "y");
+    Store helper(b, "y");
     if (sameTenant) {
-      releaseHostname(helper, Claim{host, "a", "x1", 1}).wait(wait);
+      releaseHostname(helper, Claim{host, "a", slow.store.proposed, 1}).wait(wait);
       verify(b, wait);
     }
     std::string winner = sameTenant ? "a" : "b";
-    check(addHostname(helper, winner, host).wait(wait) == Result::CLAIMED, "winner not claimed");
+    if (sameNumber) {
+      // Deliberately inject a foreign claim with the same opaque number.
+      Claim foreign{host, winner, slow.store.proposed, 1};
+      check(helper.listPair(foreign).wait(wait) && helper.createOnce(foreign).wait(wait),
+          "failed to inject foreign claim");
+    } else {
+      check(addHostname(helper, winner, host).wait(wait) == Result::CLAIMED, "winner not claimed");
+    }
     verify(b, wait);
     if (!sameTenant) {
       helper.conflict = true;
       check(repairHostname(helper, "a", host).wait(wait) == Result::TAKEN && m.hostnames.empty() &&
           helper.removes == 2 && helper.replacements == 0, "repair ignored another owner");
     }
-    check(slow.finish(wait) == Result::TAKEN && b.tenants.at(winner).hostnames.at(host).number ==
-        (sameNumber ? "x1" : "y1"),
+    check(slow.finish(wait) == Result::TAKEN &&
+        b.tenants.at(winner).hostnames.at(host).number == helper.proposed,
         "mistook another attempt for our lost answer");
   }
   // A historical success must not announce an obsolete owner on delayed read-back.
@@ -762,7 +791,7 @@ void lostRace(kj::WaitScope& wait) {
   third.until(wait, "create");
   slow.advance(wait);
   check(third.finish(wait) == Result::CLAIMED && slow.finish(wait) == Result::TAKEN &&
-      b.claims.at(3).number == "z1" && b.hint == 3 &&
+      b.claims.at(3).number == third.store.proposed && b.hint == 3 &&
       !b.announced.contains(describe(b.claims.at(1))), "late read-back rolled back the third claim");
 }
 
@@ -785,7 +814,7 @@ void competingRepair(kj::WaitScope& wait) {
     check(gate.operation == "replace", "did not reach replacement");
     Store newer(b, "z");
     if (released) {
-      releaseHostname(newer, Claim{host, "a", "x1", 1}).wait(wait);
+      releaseHostname(newer, Claim{host, "a", slow.store.proposed, 1}).wait(wait);
     } else {
       check(repairHostname(newer, "a", host).wait(wait) == Result::CLAIMED, "concurrent repair");
     }
@@ -800,11 +829,62 @@ void competingRepair(kj::WaitScope& wait) {
     if (released) {
       check(b.tenants.at("a").hostnames.empty() && b.claims.size() == 1, "revived a released pair");
     } else {
-      check(b.tenants.at("a").hostnames.at(host) == HostnamePair{"z1", 2}, "overwrote the repair");
+      check(b.tenants.at("a").hostnames.at(host) == HostnamePair{newer.proposed, 2}, "overwrote the repair");
     }
     verify(b, wait);
   }
 }
+
+void retryDuringRepair(kj::WaitScope& wait) {
+  for (bool newer: {false, true}) {
+    Bucket b;
+    Store first(b, "first"), other(b, "other");
+    first.loss = Loss::BEFORE_CREATE;
+    check(addHostname(first, "a", host).wait(wait) == Result::PENDING, "missing X");
+    check(addHostname(other, "b", host).wait(wait) == Result::CLAIMED, "first winner");
+    releaseHostname(other, b.claims.at(1)).wait(wait);
+
+    Gate gate;
+    Store helper(b, "helper", &gate);
+    auto repair = repairHostname(helper, "a", host);
+    auto until = [&](const std::string& op) {
+      while (!repair.poll(wait) && gate.operation != op) {
+        auto next = kj::mv(gate.pending);
+        next->fulfill();
+        verify(b, wait);
+      }
+      check(gate.operation == op, "repair did not reach the expected operation");
+    };
+    until("replace");  // Y is computed for slot 2 while it is still free.
+    check(addHostname(other, "b", host).wait(wait) == Result::CLAIMED, "second winner");
+    Actor retry(b, "retry", "a");
+    retry.settle(wait);
+    retry.until(wait, "remove");  // The rejection targets X at slot 1.
+    until("create");  // Y replaces X but its create never arrives.
+    check(b.tenants.at("a").hostnames.at(host) == HostnamePair{helper.proposed, 2},
+        "replacement not committed before removal");
+
+    Store later(b, "later");
+    if (newer) {
+      releaseHostname(other, b.claims.at(2)).wait(wait);
+      check(repairHostname(later, "a", host).wait(wait) == Result::CLAIMED, "third slot");
+    }
+    check(retry.finish(wait) == Result::TAKEN, "retry did not reject the lost add");
+    if (newer) {
+      check(b.tenants.at("a").hostnames.at(host) == HostnamePair{later.proposed, 3},
+          "rejection removed a newer acquisition");
+    } else {
+      check(retry.store.removes == 2 && b.tenants.at("a").hostnames.empty(),
+          "retry left the second losing pair");
+      releaseHostname(other, b.claims.at(2)).wait(wait);
+      check(repairHostname(later, "a", host).wait(wait) == Result::RELEASED && b.claims.size() == 2,
+          "later repair acquired a rejected hostname");
+    }
+    check(!b.insert(*first.late), "original create replaced a winner");
+    verify(b, wait);
+  }
+}
+
 
 void staleRetry(kj::WaitScope& wait) {
   Bucket b;
@@ -817,7 +897,7 @@ void staleRetry(kj::WaitScope& wait) {
   releaseHostname(owner, b.claims.at(1)).wait(wait);
   check(addHostname(newer, "a", host).wait(wait) == Result::CLAIMED, "later acquisition");
   check(stale.finish(wait) == Result::TAKEN && stale.store.removes == 0 &&
-      b.tenants.at("a").hostnames.at(host) == HostnamePair{"new1", 2}, "stale rejection removed a new pair");
+      b.tenants.at("a").hostnames.at(host) == HostnamePair{newer.proposed, 2}, "stale rejection removed a new pair");
 }
 
 void lateManifest(kj::WaitScope& wait) {
@@ -839,8 +919,8 @@ void lateManifest(kj::WaitScope& wait) {
     slow.until(wait, "create");
     if (afterThird) third.advance(wait);
     check(slow.finish(wait) == Result::TAKEN, "late manifest won");
-    check(third.finish(wait) == Result::CLAIMED && b.claims.at(3).number == "z1" &&
-        b.tenants.at("a").hostnames.empty() && b.tenants.at("b").hostnames.at(host).number == "z1",
+    check(third.finish(wait) == Result::CLAIMED && b.claims.at(3).number == third.store.proposed &&
+        b.tenants.at("a").hostnames.empty() && b.tenants.at("b").hostnames.at(host).number == third.store.proposed,
         "late loser displaced third claim");
   }
 }
@@ -861,6 +941,7 @@ int main() {
   restart(wait);
   lostRace(wait);
   competingRepair(wait);
+  retryDuringRepair(wait);
   staleRetry(wait);
   lateManifest(wait);
   schedules(wait);

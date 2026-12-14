@@ -40,10 +40,10 @@ enum class ClaimResult { CLAIMED, TAKEN, RELEASED, PENDING };
 class ClaimStore {
 public:
   virtual ~ClaimStore() = default;
-  // Draw independently of every previous attempt, across writers and
-  // restarts. This includes withdrawn pairs whose creates may still arrive.
-  // A restarted counter or a seed derived from the latest slot cannot do
-  // this. Production adapters can use freshClaimNumber().
+  // Never issue a previous number, even after a restart, withdrawal or
+  // lost reply. Use freshClaimNumber() for each draw. A local counter or
+  // small pool is insufficient. The module also mixes in an independent
+  // draw to protect against a provider that restarts with its old state.
   virtual std::string randomNumber() = 0;
   // Compare the canonical hostname to the configured host. The system
   // tenant id has no role in that comparison.
