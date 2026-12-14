@@ -477,6 +477,22 @@ days, for usage). Three rules hold:
    of the same document). A node checks retirement after registration and before using a new epoch.
 3. A tenant id, a namespace id and a node id in these objects are the identifiers of sections 8 and 9.
 
+`cluster/retired-nodes/<node id>` is a JSON object. Each listed field is required once; readers ignore unknown
+fields and reject duplicate names in the object or any nested extension object.
+
+| Field | Value |
+| --- | --- |
+| `format` | Positive unsigned 64-bit JSON integer matching the bucket format number |
+| `nodeId` | String matching `<node id>` in the key, in the form of section 4 |
+| `unixMs` | Time of retirement in Unix milliseconds, written as a decimal string without leading zeros (except `"0"`) representing an unsigned 64-bit integer |
+| `reason` | Non-empty UTF-8 string without NUL, at most 1,024 bytes, recording why the node was retired |
+| `requestedBy` | Non-empty UTF-8 string without NUL, at most 1,024 bytes, identifying who asked for retirement |
+
+The retirement reader accepts up to 64 levels of nested objects and arrays, counting the outer object itself.
+Ordinary traffic reaches the 1,024-byte text bound when an operator supplies a long explanation or requester
+identifier, and reaches the 64-level nesting bound only when a future extension nests 63 containers inside this
+otherwise flat record.
+
 ## 13. What is policy
 
 These can change without touching existing objects: how often a node reads the change list and rechecks its
