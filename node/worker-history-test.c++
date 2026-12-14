@@ -243,7 +243,7 @@ void pressure() {
 }
 
 // A reference history has no segments or offsets. Exercise every order
-// of two appends (one deliberately late), rollover, a flush observation,
+// of two synchronous appends, rollover, a flush observation,
 // a query with delayed consumption and process restart. Writes are
 // synchronous on the drainer thread, so every returned append is flushed.
 void orders() {
@@ -301,7 +301,7 @@ void orders() {
     std::string pending;
     for (auto step : steps) {
       switch (step) {
-        case 0: append("a/x", "late"); break;
+        case 0: append("a/x", "another"); break;
         case 1: append("a/y", "sibling"); break;
         case 2:
           append("b/x", large);
@@ -529,8 +529,7 @@ void process() {
 // Hold the history lock as a previous drainer finishing its last write.
 // Wait for actual descriptor refusals before releasing it. The process
 // output sink must make progress while history has made none.
-void slowDisk() {
-  Directory dir;
+std::string stalledRequests(const Directory& dir) {
   fs::create_directory(dir.path());
   int fd = open(dir.path().c_str(), O_RDONLY | O_DIRECTORY);
   check(fd >= 0 && flock(fd, LOCK_EX) == 0, "hold history");
@@ -539,17 +538,22 @@ void slowDisk() {
   auto& provider = *io.lowLevelProvider;
   const auto line = tenantLineText("a/x", "v1", "log", "queued");
   std::vector<kj::Promise<std::string>> pending;
-  // Timeout after admission with only part of a large request in the
-  // socket. Both lines must be counted once, even the unseen second one.
+  // The lock prevents dequeue until both senders time out. One complete
+  // request fits in the socket. The other has an unseen second line.
+  auto& timer = provider.getTimer();
+  auto complete = timer.timeoutAfter(2 * kj::SECONDS, WorkerdOutput::appendTenantLines(
+      provider, "p0", tenantLineText("a/y", "v1", "log", "before timeout"))).eagerlyEvaluate(nullptr);
   auto large = tenantLineText("b/x", "v1", "log", std::string(1800000, 'z')) +
       tenantLineText("b/x", "v1", "log", "tail");
-  bool canceled = false;
-  try {
-    io.provider->getTimer().timeoutAfter(2 * kj::SECONDS,
-        WorkerdOutput::appendTenantLines(provider, "p0", large)).wait(io.waitScope);
-  } catch (const kj::Exception& e) { canceled = e.getType() == kj::Exception::Type::OVERLOADED; }
-  check(canceled, "delayed append not canceled");
-  for (int i = 0; i < 67; ++i) {
+  auto partial = timer.timeoutAfter(2 * kj::SECONDS,
+      WorkerdOutput::appendTenantLines(provider, "p0", large)).eagerlyEvaluate(nullptr);
+  auto timedOut = [&](kj::Promise<std::string>& request) {
+    try { request.wait(io.waitScope); }
+    catch (const kj::Exception& e) { return e.getType() == kj::Exception::Type::OVERLOADED; }
+    return false;
+  };
+  check(timedOut(complete) && timedOut(partial), "both senders timed out before dequeue");
+  for (int i = 0; i < 66; ++i) {
     pending.push_back(WorkerdOutput::appendTenantLines(provider, "p0", line).eagerlyEvaluate(nullptr));
     io.provider->getTimer().afterDelay(kj::MILLISECONDS).wait(io.waitScope);
   }
@@ -611,15 +615,36 @@ void slowDisk() {
   Reply state(WorkerdOutput::stateJson());
   check(lost.number("droppedLines") == 2 && lost.number("keptLines") == 0 && lost.number("evictedLines") == 0 &&
       json::field(json::field(state.root, "workerLogs"), "droppedLines").getNumber() == 6, "short append accounting");
+  Reply late(WorkerdOutput::workerLogs(provider, "a/y", 0, 0, 100).wait(io.waitScope));
+  check(late.messages() == std::vector<std::string>{"before timeout"} &&
+      late.number("next") == late.number("oldestSeq") &&
+      json::field(json::field(late.root, "limits"), "linesPerSecond").getNumber() == 80,
+      "complete append after sender timeout");
   Reply rows(WorkerdOutput::workerLogs(provider, "a/x", 0, 0, 100).wait(io.waitScope));
   check(rows.number("droppedLines") == 4 && rows.number("keptLines") == 63 &&
-      rows.lines().size() == 63 && rows.number("evictedLines") == 0, "backlog attribution");
+      rows.lines().size() == 62 && rows.number("evictedLines") == 0, "backlog attribution");
   const auto c = tenantLineText("c/x", "v1", "log", "rate");
   WorkerdOutput::appendTenantLines(provider, "p0", c + c + c).wait(io.waitScope);
   Reply limited(WorkerdOutput::workerLogs(provider, "c/x", 0, 0, 10).wait(io.waitScope));
   // A short batch may straddle a second boundary.
   check(limited.number("droppedLines") >= 1 && limited.number("keptLines") >= 1 &&
       limited.number("keptLines") + limited.number("droppedLines") == 3, "pressure quota not enforced");
+  return late.epoch();
+}
+
+void slowDisk() {
+  Directory dir;
+  const auto epoch = stalledRequests(dir);
+  // Restart on the same directory. The two timed-out requests occupied
+  // two of 64 slots, leaving 62 ordinary appends and four refusals.
+  WorkerLogCounters counts;
+  TenantLogs restarted(counts, {}, dir.path());
+  Reply late(restarted.query("a/y 0 0 100", 1000)), ordinary(restarted.query("a/x 0 0 100", 1000));
+  check(late.epoch() == epoch && late.messages() == std::vector<std::string>{"before timeout"} &&
+      ordinary.messages() == std::vector<std::string>(62, "queued") &&
+      late.number("keptLines") == 0 && late.number("droppedLines") == 0 && late.number("evictedLines") == 0,
+      "timed-out history after restart");
+  check(Reply(restarted.query("b/x 0 0 100", 1000)).lines().size() == 0, "partial request on restart");
 }
 }  // namespace
 
