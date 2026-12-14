@@ -1868,51 +1868,104 @@ void replayCapacity(kj::WaitScope& wait) {
   }
 }
 
-void identicalRanges(kj::WaitScope& wait, bool checkBytes) {
+void putOnePageFile(Fixture& f, File file) {
+  const auto& h = f.source.history;
+  const auto& last = h.commits.at(file.end - 1);
+  f.store.objects[name(file)] = f.codec.files.encode({91, 17, pageSize, 1, file.start, file.end,
+      h.commits.at(file.start - 1).preChecksum, last.payload.unixMs}, last.postChecksum,
+      [&](const ltx::Page& emit) { emit(1, h.states.at(file.end).at(1)); });
+}
+
+// Feed both listing orders to the reader and the opening handoff. Only
+// the winning log is corrupt in the failure case. Never try the loser.
+ReadPlan replayChoice(Fixture& f, const std::vector<coworkerd::ListedObject>& listing, File winner) {
+  auto planner = f.rules.newPlanner();
+  std::vector<std::string_view> names;
+  for (const auto& entry : listing) {
+    auto name = std::string_view(entry.key).substr(databasePrefix(db).size());
+    planner->add({&name, 1});
+    names.push_back(name);
+  }
+  auto selected = std::get<ReadPlan>(planner->finish());
+  KJ_REQUIRE(!selected.logs.empty() && selected.logs.front() == winner);
+  KJ_REQUIRE(plan(names).logs == selected.logs && f.read().logs == selected.logs);
+  std::vector<File> attempted, expected;
+  if (selected.snapshot) expected.push_back(*selected.snapshot);
+  expected.push_back(winner);
+  auto error = verify(selected, [&](const File& file) {
+    attempted.push_back(file);
+    const auto& image = f.image(file);
+    return Verification{true, image.header.preChecksum, image.post, image.post ^ (file == winner)};
+  });
+  KJ_REQUIRE(error.has_value() && error->reason == ReadFailure::POST_CHECKSUM &&
+      error->file == winner && attempted == expected);
+  return selected;
+}
+
+void identicalRanges(kj::WaitScope& wait, bool checkBytes, bool suffix) {
   auto p = policy;
   p.retentionMs = 1000;
   // Test the default count and, separately, a byte limit just above
   // the encoded size of the 63 selected one-page small logs.
   if (checkBytes) p.mergeBytes = 63 * (pageSize + 64) + 1;
   Fixture f(p);
-  const File small{File::SMALL_LOG, 1, 2, term};
-  auto& h = f.source.history;
-  for (uint64_t i = 1; i <= 65; ++i) h.add(term, 1, char(i), 1);
-  auto put = [&](File file) {
-    auto& last = h.commits[file.end - 1];
-    f.store.objects[name(file)] = f.codec.files.encode({91, 17, pageSize, 1, file.start, file.end,
-        h.commits[file.start - 1].preChecksum, last.payload.unixMs}, last.postChecksum,
-        [&](const ltx::Page& emit) { emit(1, h.states[file.end].at(1)); });
-  };
-  put(small);
-  put(merged);
-  for (uint64_t i = 3; i <= 65; ++i) put({File::SMALL_LOG, i, i, term});
-  f.source.uploadedThrough = 65;
+  // With the snapshot through 2, both [2,4] logs join in the middle.
+  const File winner = suffix ? File{File::MERGED_LOG, 2, 4, term} : merged;
+  const File small{File::SMALL_LOG, winner.start, winner.end, term};
+  auto end = winner.end + 63;
+  for (uint64_t i = 1; i <= end; ++i) f.source.history.add(term, 1, char(i), 1);
+  if (suffix) putOnePageFile(f, snapshot);
+  putOnePageFile(f, small);
+  putOnePageFile(f, winner);
+  for (uint64_t i = winner.end + 1; i <= end; ++i) putOnePageFile(f, {File::SMALL_LOG, i, i, term});
+  f.source.uploadedThrough = end;
   std::vector<coworkerd::ListedObject> listing;
   for (const auto& [path, bytes] : f.store.objects) listing.push_back(f.store.metadata(path));
   for (int pass = 0; pass < 2; ++pass) {
-    auto planner = f.rules.newPlanner();
-    std::vector<std::string_view> names;
-    for (const auto& entry : listing) {
-      auto name = std::string_view(entry.key).substr(databasePrefix(db).size());
-      planner->add({&name, 1});
-      names.push_back(name);
-    }
-    auto selected = std::get<ReadPlan>(planner->finish());
-    KJ_REQUIRE(selected.logs.size() == 64 && selected.logs.front() == merged);
-    KJ_REQUIRE(plan(names).logs == selected.logs && f.read().logs == selected.logs);
-    std::vector<File> attempted;
-    auto error = verify(selected, [&](const File& file) {
-      attempted.push_back(file);
-      const auto& image = f.image(file);
-      return Verification{true, image.header.preChecksum, image.post, image.post ^ 1};
-    });
-    KJ_REQUIRE(error.has_value() && error->reason == ReadFailure::POST_CHECKSUM &&
-        attempted == std::vector<File>{merged});
+    auto selected = replayChoice(f, listing, winner);
+    KJ_REQUIRE(selected.logs.size() == 64 && selected.through == end);
+    KJ_REQUIRE((suffix ? selected.snapshot == snapshot : !selected.snapshot));
     f.uploader.firstOpen(listing, selected);
-    f.uploader.tick(4096, 65, 0).wait(wait);
-    KJ_REQUIRE(f.store.objects.size() == 65 && !f.store.reads && !f.store.begins);
+    f.uploader.tick(4096, end, 0).wait(wait);
+    KJ_REQUIRE(f.store.objects.size() == 65u + suffix && f.store.objects.contains(name(small)) &&
+        f.store.objects.contains(name(winner)) && !f.store.reads && !f.store.begins);
     std::reverse(listing.begin(), listing.end());
+  }
+}
+
+void latestStart(kj::WaitScope& wait) {
+  const File base{File::SNAPSHOT, 1, 3, term};
+  const File earlier{File::SMALL_LOG, 2, 4, term}, later{File::SMALL_LOG, 3, 4, term};
+  const File tail{File::SMALL_LOG, 5, 5, term};
+  // Replay needs position 4. Neither start is exact. Charge the whole
+  // [3,4] even if it is larger than [2,4], and charge nothing for [2,4].
+  enum Case { BELOW, EXACT, LARGER };
+  for (auto scenario : {BELOW, EXACT, LARGER}) {
+    for (bool reverse : {false, true}) {
+      Fixture f;
+      for (uint64_t i = 1; i <= 5; ++i) f.source.history.add(term, 1, char(i), 1);
+      f.source.uploadedThrough = 5;
+      for (auto file : {base, earlier, later, tail}) putOnePageFile(f, file);
+      auto& store = f.store;
+      store.encodedSizes[name(earlier)] = scenario == LARGER ? MiB / 2 : 2 * MiB;
+      store.encodedSizes[name(later)] = scenario == LARGER ? 2 * MiB : MiB / 2;
+      store.encodedSizes[name(tail)] = 31 * MiB + (scenario == EXACT ? MiB / 2 : 0);
+      std::vector<coworkerd::ListedObject> listing;
+      for (const auto& [path, bytes] : store.objects) listing.push_back(store.metadata(path));
+      if (reverse) std::reverse(listing.begin(), listing.end());
+      auto selected = replayChoice(f, listing, later);
+      const std::vector<File> inputs{later, tail};
+      KJ_REQUIRE(selected.snapshot == base && selected.logs == inputs);
+      f.uploader.firstOpen(listing, selected);
+      f.uploader.tick(128 * MiB, 5, 0).wait(wait);
+      if (scenario == BELOW) {
+        KJ_REQUIRE(!store.begins && !store.reads && store.objects.size() == listing.size());
+      } else {
+        const File combined{File::MERGED_LOG, 3, 5, term};
+        KJ_REQUIRE(store.begins == 1 && store.readFiles == inputs && store.objects.contains(name(combined)));
+        KJ_REQUIRE(f.read().logs == std::vector<File>{combined});
+      }
+    }
   }
 }
 
@@ -3090,8 +3143,11 @@ int main() {
   delayedSnapshot(io.waitScope);
   replayCapacity(io.waitScope);
   directoryTies();
-  identicalRanges(io.waitScope, false);
-  identicalRanges(io.waitScope, true);
+  for (bool suffix : {false, true}) {
+    identicalRanges(io.waitScope, false, suffix);
+    identicalRanges(io.waitScope, true, suffix);
+  }
+  latestStart(io.waitScope);
   latePartnerPut(io.waitScope);
   idleAfterPruning(io.waitScope);
   selectedSmallLogs(io.waitScope);
