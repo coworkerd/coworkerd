@@ -95,13 +95,20 @@ struct RuntimeClosure {
   std::map<std::string, BoundWorker> workers;
   // A draining generation can keep just this part through its final output.
   std::shared_ptr<const RuntimeLogs> logs;
+  // Keep fetched pins private to this request. They never reinstall a
+  // retired label in the receiving node's manifest.
+  std::map<std::pair<state::CodeKey::Kind, std::string>, state::CodeObject> fetched;
+  std::map<std::string, VersionDefinition> locked;
+  const state::CodeObject* content(const state::CodeKey&) const;
+  const VersionDefinition& definition(const std::string& workerId) const;
 };
 
 // A trial supplies its root label. Forwarded calls can also supply exact
 // pins for members of the service binding closure. Never consult current
 // residency for a missing version on the retained revision.
 RuntimeClosure bindRuntime(Revision, std::string worker, WorkerLimits node,
-    const OpenSecret&, const VersionPins& pins = {}, std::optional<std::string> trial = {});
+    const OpenSecret&, const VersionPins& pins = {}, std::optional<std::string> trial = {},
+    const state::ReadContent& read = {});
 
 struct RuntimeExecution {
   RuntimeClosure source;
@@ -125,7 +132,8 @@ public:
   RuntimeTicket current(const std::string& id) const;
   Revision retain(const Tenant&) const;
   RuntimeExecution bind(const RuntimeRequest&, WorkerLimits node, const OpenSecret&,
-      const VersionPins& pins = {}, std::optional<std::string> trial = {}) const;
+      const VersionPins& pins = {}, std::optional<std::string> trial = {},
+      const state::ReadContent& read = {}) const;
   bool finish(const RuntimeTicket&, std::optional<std::string> error, bool retry);
   uint32_t maxNamedMemoryMiB() const;
 

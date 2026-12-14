@@ -99,12 +99,58 @@ const state::CodeObject* RuntimeRevision::content(const state::CodeKey& key) con
   return it == objects.end() ? nullptr : &tenant->content->at(it->second);
 }
 
+const state::CodeObject* RuntimeClosure::content(const state::CodeKey& key) const {
+  if (key.tenantId != revision->view()->manifest.tenantId) return nullptr;
+  auto it = fetched.find({key.kind, key.hash});
+  return it == fetched.end() ? revision->content(key) : &it->second;
+}
+
+const VersionDefinition& RuntimeClosure::definition(const std::string& workerId) const {
+  auto it = locked.find(workerId);
+  if (it != locked.end()) return it->second;
+  const auto& pin = workers.at(workerId).pin;
+  return *revision->version(workerNameOf(workerId), pin.versionId);
+}
+
+namespace {
+// Read only the missing part of the locked closure. The cutover supplies
+// a reader over prefetched bytes, never blocking the node loop on storage.
+const VersionDefinition& fetchLocked(RuntimeClosure& result, const VersionPin& pin,
+    const state::ReadContent& read) {
+  const auto& tenant = result.revision->view()->manifest.tenantId;
+  auto get = [&](state::CodeKey key) -> const state::CodeObject& {
+    if (auto known = result.content(key)) return *known;
+    KJ_REQUIRE(bool(read), "missing locked content reader");
+    auto object = read(key);
+    KJ_REQUIRE(object.has_value() && object->key == key && state::verifyContent(*object), "invalid locked content");
+    return result.fetched.emplace(std::pair{key.kind, key.hash}, std::move(*object)).first->second;
+  };
+  auto v = state::readDefinition(get({tenant, state::CodeKey::DEFINITION, pin.definitionHash}));
+  KJ_REQUIRE(v.workerId == pin.workerId && v.versionId == pin.versionId && v.contentHash == pin.contentHash,
+      "inconsistent locked definition");
+  auto package = state::readDirectory(get({tenant, state::CodeKey::PACKAGE, v.contentHash}));
+  bool main = v.mainModule.empty();
+  auto verify = [&](const auto& entry) {
+    const auto& leaf = get({tenant, state::CodeKey::MODULE, entry.sha256});
+    KJ_REQUIRE(leaf.bytes.size() == entry.bytes, "wrong locked file size");
+  };
+  for (const auto& module : package.modules) {
+    verify(module);
+    if (module.name == v.mainModule && (module.type == "esm" || module.type == "cjs")) main = true;
+  }
+  KJ_REQUIRE(main && v.assets == !package.assets.empty(), "incomplete locked package");
+  for (const auto& asset : package.assets) verify(asset);
+  return result.locked.emplace(pin.workerId, std::move(v)).first->second;
+}
+}  // namespace
+
 RuntimeClosure bindRuntime(Revision revision, std::string worker, WorkerLimits node,
-    const OpenSecret& open, const VersionPins& pins, std::optional<std::string> trial) {
+    const OpenSecret& open, const VersionPins& pins, std::optional<std::string> trial,
+    const state::ReadContent& read) {
   const auto& m = revision->view()->manifest;
   auto logs = std::make_shared<RuntimeLogs>(RuntimeLogs{
       m.tenantId, m.quotas.logLinesPerSecond, m.quotas.logBufferBytes, {}});
-  RuntimeClosure result{revision, {}, logs};
+  RuntimeClosure result{revision, {}, logs, {}, {}};
   std::vector<std::string> pending{workerFullId(m.tenantId, worker)};
   while (!pending.empty()) {
     auto id = std::move(pending.back());
@@ -118,10 +164,16 @@ RuntimeClosure bindRuntime(Revision revision, std::string worker, WorkerLimits n
     KJ_REQUIRE(isTrial || pin != pins.end() || w.active.has_value(), "inactive binding target");
     auto label = isTrial ? *trial : pin != pins.end() ? pin->second.versionId : w.active->versionId;
     auto v = revision->version(name, label);
-    KJ_REQUIRE(v != nullptr, "unknown version");
+    if (!v) {
+      KJ_REQUIRE(!isTrial && pin != pins.end() && pin->second.workerId == id, "unknown version");
+      auto known = w.versions.find(label);
+      KJ_REQUIRE(known == w.versions.end() || known->second.definitionHash == pin->second.definitionHash,
+          "inconsistent version label");
+      v = &fetchLocked(result, pin->second, read);
+    }
     VersionPin selected{id, label, v->contentHash, v->definitionHash};
     KJ_REQUIRE(pin == pins.end() || pin->second == selected, "version pin mismatch");
-    KJ_REQUIRE(revision->content({m.tenantId, state::CodeKey::PACKAGE, v->contentHash}) != nullptr,
+    KJ_REQUIRE(result.content({m.tenantId, state::CodeKey::PACKAGE, v->contentHash}) != nullptr,
         "missing package");
 
     auto limits = m.defaultLimits;
@@ -163,10 +215,11 @@ Revision RuntimeConsumers::retain(const Tenant& view) const {
 }
 
 RuntimeExecution RuntimeConsumers::bind(const RuntimeRequest& request, WorkerLimits node,
-    const OpenSecret& open, const VersionPins& pins, std::optional<std::string> trial) const {
+    const OpenSecret& open, const VersionPins& pins, std::optional<std::string> trial,
+    const state::ReadContent& read) const {
   const auto& views = request.views();
   auto source = retain(views.source);
-  RuntimeExecution result{bindRuntime(source, request.worker(), node, open, pins, std::move(trial)), {}};
+  RuntimeExecution result{bindRuntime(source, request.worker(), node, open, pins, std::move(trial), read), {}};
   if (views.outbound) {
     const auto& policy = *views.source->manifest.outbound;
     auto target = *views.outbound == views.source ? source : retain(*views.outbound);

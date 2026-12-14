@@ -223,6 +223,94 @@ void versions() {
       "old output lost quota or redaction");
 }
 
+void forwardedLabels() {
+  auto old = loaded("a", 7, 64);
+  auto next = loaded("a", 8, 128);
+  auto& w = next->manifest.workers.at("app");
+  auto objects = std::make_shared<std::vector<state::CodeObject>>(*next->content);
+  auto module = state::module("a", "export default {newer: true}");
+  auto package = state::package("a", {{{"new.js", "esm", module.key.hash, module.bytes.size()}}, {}, 0});
+  VersionDefinition def;
+  def.versionId = "next";
+  def.mainModule = "new.js";
+  def.compatibilityDate = "2026-01-01";
+  def.contentHash = package.key.hash;
+  def.secrets = {"OTHER"};
+  auto code = state::definition("a", "app", def);
+  objects->insert(objects->end(), {code, package, module});
+  next->content = objects;
+  w.versions["next"] = {code.key.hash, 8};
+  w.active = ManifestPointer{"next", code.key.hash, {}};
+  w.secrets["OTHER"] = {};
+  old->manifest.workers.at("app").secrets["OTHER"] = {};
+  auto open = [](const state::SecretIdentity& key, const auto&) { return key.name; };
+  RuntimeConsumers runtime;
+  auto seven = runtime.publish(old, {}).front()->revision;
+  auto eight = runtime.publish(next, {}).front()->revision;
+  auto trial = bindRuntime(eight, "app", {}, open, {}, "v");
+  auto active = bindRuntime(eight, "app", {}, open);
+  auto before = trial.workers.at("a/app").pin;
+  auto after = active.workers.at("a/app").pin;
+  auto verify = [&](const RuntimeClosure& call, bool newer) {
+    const auto& root = call.workers.at("a/app");
+    const auto& selected = call.definition("a/app");
+    const auto secret = newer ? "OTHER" : "SETTING";
+    check(root.pin == (newer ? after : before) && selected.versionId == (newer ? "next" : "v") &&
+        selected.mainModule == (newer ? "new.js" : "main.js") &&
+        selected.bindings.size() == (newer ? 0u : 1u) && call.workers.contains("a/child") == !newer &&
+        root.secrets.size() == 1 && root.secrets.at(secret) == secret, "wrong locked or trial definition");
+  };
+  verify(trial, false);
+  verify(active, true);
+  verify(bindRuntime(eight, "app", {}, open, {{"a/app", before}}), false);
+  unsigned reads = 0;
+  auto fetch = [&](const state::CodeKey& key) -> std::optional<state::CodeObject> {
+    ++reads;
+    for (const auto& o : *objects) if (o.key == key) return o;
+    return {};
+  };
+  VersionPins pins{{"a/app", after}};
+  auto forward = bindRuntime(seven, "app", {}, open, pins, {}, fetch);
+  verify(forward, true);
+  check(reads == 3 && forward.content(module.key) && forward.content(module.key)->bytes == module.bytes &&
+      !forward.content({"b", state::CodeKey::MODULE, module.key.hash}) &&
+      !seven->version("app", "next"), "lost or published fetched content");
+  auto removed = std::make_shared<LoadedTenant>(*next);
+  removed->manifest.revision = 9;
+  removed->manifest.workers.at("app").versions.erase("v");
+  auto remaining = std::make_shared<std::vector<state::CodeObject>>(*objects);
+  std::erase_if(*remaining, [&](const auto& o) { return o.key.hash == before.definitionHash; });
+  removed->content = remaining;
+  auto nine = runtime.publish(removed, {}).front()->revision;
+  verify(bindRuntime(nine, "app", {}, open, {{"a/app", before}}, {}, fetch), false);
+  check(reads == 4 && !nine->version("app", "v"), "retired label reinstalled or cached bytes reread");
+
+  for (auto kind : {state::CodeKey::DEFINITION, state::CodeKey::PACKAGE, state::CodeKey::MODULE}) {
+    for (bool corrupt : {false, true}) {
+      auto bad = [&](const state::CodeKey& key) {
+        auto result = fetch(key);
+        if (key.kind == kind && result) {
+          if (corrupt) result->bytes += "!";
+          else result.reset();
+        }
+        return result;
+      };
+      try {
+        bindRuntime(seven, "app", {}, open, pins, {}, bad);
+        throw std::runtime_error("missing or corrupt locked bytes accepted");
+      } catch (const kj::Exception&) {}
+    }
+  }
+  auto conflict = after;
+  conflict.versionId = "v";
+  reads = 0;
+  try {
+    bindRuntime(seven, "app", {}, open, {{"a/app", conflict}}, {}, fetch);
+    throw std::runtime_error("conflicting label accepted");
+  } catch (const kj::Exception&) {}
+  check(reads == 0, "conflicting label fetched by hash");
+}
+
 struct Access final : TenantAccess {
   std::map<std::string, int> held;
   kj::Promise<Lookup> byId(std::string) override { throw std::runtime_error("unexpected reload"); }
@@ -660,6 +748,7 @@ int main() {
   boundPair();
   changes();
   versions();
+  forwardedLabels();
   placement();
   unnamed();
   coldPolicy(wait);
