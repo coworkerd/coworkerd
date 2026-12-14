@@ -151,10 +151,14 @@ Compare ids byte for byte. On read and write, require each operation id to
 be unique across all reservations and receipts in the tenant.
 
 `operationId` is a reserved field name in every defined manifest record.
+Every object the format names inside a manifest is a defined record,
+including the `deletion` progress object whose fields are still unspecified.
 Only the Restore object carries it. Readers and writers reject it in every
 other record, including the database entry, the requested bookmark and the
-resolved position, even if its value matches the id in Restore. This rule leaves
-map keys, user-defined names and embedded application JSON unaffected.
+resolved position, even if its value matches the id in Restore. The rule
+exempts map keys, user-defined names and embedded application JSON (only
+values the application supplies and the platform stores without interpreting,
+such as `outbound.params`).
 Using the field in another record requires a new format number.
 
 Both fields below are required on every database entry.
@@ -831,6 +835,13 @@ in a hash-addressed object requires a must-understand registration even if the w
 feature by that name. An unrelated optional registration does not prevent reading an unchanged object.
 
 ## 12. What nodes write about themselves
+
+Hourly usage counts each Worker console line accepted for the tenant's
+history once. If the line never reaches disk or is evicted later, it still
+counts as kept for usage. Count the loss once as an eviction. A line
+refused by the queue or the tenant's rate check counts only as a drop.
+Recovering a retained line after restart adds no usage. The history
+itself stays on the node.
 
 In 0.7.0 the maximum retention period for both forms of hourly usage is
 744 hours (31 days). The node treats zero and any value above 744 as
