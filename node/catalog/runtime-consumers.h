@@ -278,9 +278,15 @@ struct RuntimeSeed {
   state::RestoreIntent intent;
   bool operator==(const RuntimeSeed&) const = default;
 };
-// After the namespace reads, use the storage source's section 5 read.
-// An uncertain read fails the promise. Never fall back to the resident.
-kj::Promise<bool> allowRuntimeSeed(state::NamespaceReader&, CatalogSource&, RuntimeSeed,
-    std::optional<RuntimeSeed> registered, std::function<Tenant()> currentReservation);
+// One target write, never a reusable permission to copy. The restore adapter
+// must serialize admission for this exact reservation with activation across
+// nodes. Exclude new writes and settle or fence outstanding writes before
+// publishing activation, even if a caller cancels its promise. A read alone
+// cannot provide that guarantee. A late retry checks the live receipt in
+// the restore path. True means the write completed, not that restore did.
+using FencedSeedWrite = std::function<kj::Promise<bool>(RuntimeSeed)>;
+kj::Promise<bool> tryRuntimeSeedWrite(state::NamespaceReader&, CatalogSource&, RuntimeSeed,
+    std::optional<RuntimeSeed> registered, std::function<Tenant()> currentReservation,
+    FencedSeedWrite writeIfReserved);
 
 }  // namespace coworkerd::catalog

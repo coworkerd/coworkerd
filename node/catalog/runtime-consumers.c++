@@ -454,11 +454,13 @@ kj::Promise<std::unique_ptr<RuntimeOwnership>> acquireRuntimeTerm(state::Namespa
   co_return std::move(grant);
 }
 
-kj::Promise<bool> allowRuntimeSeed(state::NamespaceReader& reader, CatalogSource& store,
+kj::Promise<bool> tryRuntimeSeedWrite(state::NamespaceReader& reader, CatalogSource& store,
     RuntimeSeed request,
-    std::optional<RuntimeSeed> registered, std::function<Tenant()> currentReservation) {
-  if (!registered || *registered != request || request.operation.empty() ||
-      request.intent.sourceNamespaceId == request.destination) co_return false;
+    std::optional<RuntimeSeed> registered, std::function<Tenant()> currentReservation,
+    FencedSeedWrite writeIfReserved) {
+  if (!writeIfReserved || !registered || *registered != request ||
+      request.operation.empty() || request.intent.sourceNamespaceId == request.destination)
+    co_return false;
   auto reservedShards = [&](const state::Manifest& m) -> std::optional<uint32_t> {
     if (m.status != "active" || m.tenantId != request.tenant) return {};
     auto it = m.databases.find(request.database);
@@ -481,7 +483,10 @@ kj::Promise<bool> allowRuntimeSeed(state::NamespaceReader& reader, CatalogSource
   // local invalidation as well, since the storage read itself can yield.
   auto fresh = co_await store.read(request.tenant);
   if (!fresh || reservedShards(*fresh) != shards) co_return false;
-  co_return reservation() == shards;
+  if (reservation() != shards) co_return false;
+  // Activation can still win after both checks. Only the restore writer
+  // can admit the write against the same fence used by the publisher.
+  co_return co_await writeIfReserved(std::move(request));
 }
 
 }  // namespace coworkerd::catalog

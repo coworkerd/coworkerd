@@ -885,7 +885,7 @@ void pausedClass(kj::WaitScope& wait) {
 void ownership(kj::WaitScope& wait) {
   Reader reader;
   Access catalog;
-  auto t = view("a");
+  auto t = view("a", 7);
   t->manifest.workers.at("app").namespaces["Renamed"] = {"ns", 1};
   NamespaceOwner owner{t, reader.record, "a/app", "Renamed"};
   auto cold = [&](std::string id) -> kj::Promise<OwnerLookup> {
@@ -956,13 +956,24 @@ void ownership(kj::WaitScope& wait) {
   store.registrations["a"] = t;
   Tenant latest = t;
   auto currentReservation = [&] { return latest; };
-  check(!allowRuntimeSeed(reader, store, seed, {}, currentReservation).wait(wait), "unregistered seed");
+  unsigned writes = 0;
+  auto attempt = [&](std::optional<RuntimeSeed> registered) {
+    return tryRuntimeSeedWrite(reader, store, seed, std::move(registered), currentReservation,
+        [&](RuntimeSeed checked) -> kj::Promise<bool> {
+      check(checked == seed, "wrong seed passed to writer");
+      ++writes;
+      return true;
+    });
+  };
+  check(!attempt({}).wait(wait), "unregistered seed");
   auto wrong = seed;
   wrong.operation = "another-operation";
-  check(!allowRuntimeSeed(reader, store, seed, wrong, currentReservation).wait(wait), "unrelated restore");
-  check(allowRuntimeSeed(reader, store, seed, seed, currentReservation).wait(wait), "registered seed refused");
+  check(!attempt(wrong).wait(wait), "unrelated restore");
+  check(!tryRuntimeSeedWrite(reader, store, seed, seed, currentReservation, {}).wait(wait),
+      "missing writer admitted");
+  check(writes == 0 && attempt(seed).wait(wait) && writes == 1, "registered seed refused");
   reader.marked = true;
-  check(!allowRuntimeSeed(reader, store, seed, seed, currentReservation).wait(wait), "deleted seed");
+  check(!attempt(seed).wait(wait), "deleted seed");
   reader.marked = false;
   for (bool activate : {false, true}) {
     for (unsigned step = 1; step <= 4; ++step) {
@@ -972,14 +983,15 @@ void ownership(kj::WaitScope& wait) {
         if (reader.reads == step) return kj::mv(gate.promise);
         return kj::READY_NOW;
       };
-      auto first = allowRuntimeSeed(reader, store, seed, seed, currentReservation);
+      auto before = writes;
+      auto first = attempt(seed);
       check(!first.poll(wait), "restore read not paused");
-      check(allowRuntimeSeed(reader, store, seed, seed, currentReservation).wait(wait), "second retry refused");
-      auto next = view("a", 2);
+      check(attempt(seed).wait(wait), "second retry refused");
+      auto next = view("a", 8);
       if (activate) next->manifest.databases["data"].id = db.id;
       latest = next;
       gate.fulfiller->fulfill();
-      check(!first.wait(wait), "late retry seeded after activation or abandonment");
+      check(!first.wait(wait) && writes == before + 1, "late retry seeded after activation or abandonment");
       latest = t;
       reader.pause = {};
     }
@@ -993,9 +1005,10 @@ void ownership(kj::WaitScope& wait) {
     return kj::READY_NOW;
   };
   store.reads.clear();
-  auto stale = allowRuntimeSeed(reader, store, seed, seed, currentReservation);
+  auto afterRetries = writes;
+  auto stale = attempt(seed);
   check(!stale.poll(wait) && store.reads.empty(), "seed checked before registration");
-  auto activated = view("a", 2);
+  auto activated = view("a", 8);
   activated->manifest.databases["data"].id = db.id;
   store.registrations["a"] = activated;
   gate.fulfiller->fulfill();
@@ -1003,16 +1016,69 @@ void ownership(kj::WaitScope& wait) {
   reader.pause = {};
   check(store.reads == std::vector<std::string>{"a"}, "missing fresh reservation read");
   store.registrations.erase("a");
-  check(!allowRuntimeSeed(reader, store, seed, seed, currentReservation).wait(wait), "absent reservation allowed seed");
+  check(!attempt(seed).wait(wait), "absent reservation allowed seed");
   store.registrations["a"] = t;
   auto last = kj::newPromiseAndFulfiller<void>();
   store.paused = [&] { return kj::mv(last.promise); };
-  auto invalidated = allowRuntimeSeed(reader, store, seed, seed, currentReservation);
+  auto invalidated = attempt(seed);
   check(!invalidated.poll(wait), "seed skipped fresh read");
   latest = activated;
   last.fulfiller->fulfill();
   check(!invalidated.wait(wait), "seed ignored local activation during final read");
   latest = t;
+
+  check(writes == afterRetries, "refused seed reached writer");
+  bool called = false;
+  try {
+    tryRuntimeSeedWrite(reader, store, seed, seed, currentReservation,
+        [&](RuntimeSeed) -> kj::Promise<bool> {
+      called = true;
+      KJ_FAIL_REQUIRE("uncertain target write");
+    }).wait(wait);
+    throw std::runtime_error("uncertain writer result lost");
+  } catch (const kj::Exception& ex) {
+    check(called && std::string(ex.getDescription().cStr()).find("uncertain target write") != std::string::npos,
+        "unexpected writer error");
+  }
+  // Fake the restore adapter's shared admission point. Pause before or
+  // after admission while a peer tries to publish a verified target.
+  for (bool admitted : {false, true}) {
+    auto resume = kj::newPromiseAndFulfiller<void>();
+    bool closed = false, writing = false, entered = false;
+    unsigned copies = 0;
+    std::optional<RuntimeSeed> receipt;
+    std::string target = "verified";
+    auto activate = [&] {
+      closed = true;
+      if (writing) return false;
+      receipt = seed;
+      store.registrations["a"] = activated;
+      target = "active user write";
+      return true;
+    };
+    auto write = [&](RuntimeSeed checked) -> kj::Promise<bool> {
+      entered = true;
+      if (!admitted) co_await resume.promise;
+      if (closed || checked != seed) co_return false;
+      writing = true;
+      if (admitted) co_await resume.promise;
+      ++copies;
+      target = "verified";
+      writing = false;
+      co_return true;
+    };
+    store.registrations["a"] = t;
+    auto pending = tryRuntimeSeedWrite(reader, store, seed, seed, currentReservation, write);
+    check(!pending.poll(wait) && entered && writing == admitted, "seed did not await writer");
+    check(activate() == !admitted, "activation passed an unsettled write");
+    resume.fulfiller->fulfill();
+    check(pending.wait(wait) == admitted && copies == unsigned(admitted), "lost seed fence result");
+    if (admitted) check(activate(), "settled write blocked activation");
+    // No announcement and no activation reply. Only the restore adapter
+    // can match the receipt. The stale resident must not cause a new copy.
+    check(!attempt(seed).wait(wait) && writes == afterRetries && latest == t &&
+        receipt == seed && target == "active user write", "retry changed active target");
+  }
   owner = {t, reader.record, DATABASE_WORKER_NAME, "data"};
   auto sql = [&](auto) -> kj::Promise<OwnerLookup> { return OwnerLookup{owner}; };
   auto attempts = creates;
