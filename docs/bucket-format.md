@@ -269,10 +269,12 @@ manifest revision:
    and append a change-list entry. Only then is the request answered as done.
 
 Only a definite loss permits recomputation against a fresh read.
-A definitive collision with no earlier unresolved attempt already proves loss.
-A diagnostic read-back then needs no successor count. Check permanent deletion
-before reporting a competing tenant. After a lost reply, check the
-attempted revision's position and the permanent deletion mark before acting on different bytes.
+If the store definitively rejects the first create because the revision exists,
+that attempt lost. Pruning the winning revision before a diagnostic read cannot
+change the result. Check for permanent deletion. This proven loss needs no
+successor count. If an earlier create remains unresolved, even a definite
+rejection of its retry still requires the successor count and deletion check
+in step 2.
 With the mark absent, different bytes prove a loss only with at most one successor. Two or more
 successors after a successful or unresolved create mean a conflict with an unknown outcome.
 Uncertainty takes precedence over conflict for retries. A failed confirmation read preserves any
@@ -349,11 +351,13 @@ The manifest comes first and the claim last.
    step 1 and, before step 3, replaces the pending pair in a new revision with a fresh random number and the
    new sequence. If another tenant owns the hostname, it removes only the pending pair. It checks the exact
    pair again on each revision conflict. A removed number is never listed again.
-6. A manifest lists a hostname at most once. Adding a hostname the tenant already holds
-   leaves the revision, claim and number unchanged. On that path verify ownership
-   and publish the hint and change announcement again before answering success,
-   even if the previous add finished both writes. A new publication takes a new
-   position under section 7.1. A retry of an outstanding publication keeps its position.
+6. A manifest lists a hostname at most once. On a repeated add, verify ownership
+   under section 5, rule 3. If the tenant already holds the hostname, keep the
+   claim, its sequence and number, and the manifest revision. Publish the hint
+   and announce the change again before answering success. This can send an
+   extra announcement even if the previous add finished both writes. A new
+   publication takes a new position under section 7.1. A retry of an outstanding
+   publication keeps its position.
    The default hostname itself cannot be claimed.
 
 Ownership follows section 5, rule 3. A delayed claim whose pair has been removed grants no ownership.
@@ -527,8 +531,12 @@ to detect a repeat.
 
 ## 9. Namespaces
 
-The namespace registration and its deletion mark require the JSON integer
-token `1` for `format`. The tokens `1.0` and `1e0` are invalid here.
+All readers, including cleanup, check the `format` field as in section 6.3.
+They reject `1.0`, `1e0` and `"1"` in either record.
+
+| Record | Required field | Value |
+| --- | --- | --- |
+| Namespace registration and deletion mark | `format` | JSON integer token `1` |
 
 A namespace is the home of one Durable Object class or one database. `namespaces/<namespace id>` is created
 before the manifest revision that first refers to it and never changes: namespace id, tenant id, kind (class or
@@ -727,9 +735,16 @@ feature by that name. An unrelated optional registration does not prevent readin
 
 ## 12. What nodes write about themselves
 
-For hourly usage, the 31-day maximum applies to retention itself in 0.7.0.
-Use 744 hours for zero or any setting above 744. Keep both forms readable for the
-retention period. Keep the UTC hour containing the cutoff. Expire only earlier hours.
+In 0.7.0 the maximum retention period for both forms of hourly usage is
+744 hours (31 days). The node treats zero and any value above 744 as
+744 hours and reports the effective period at startup. The configuration reference
+and release notes must explain that zero no longer means unlimited retention.
+Operators who need older data must export it within 31 days.
+
+Keep both forms readable for the full period, including the entire UTC
+hour containing the cutoff. Expire only earlier hours. At 12:30 UTC with
+a 744-hour period, keep the whole hour starting at 12:00 UTC 31 days earlier.
+Including the current hour, continuous traffic can span 745 UTC hours.
 
 Before seeding a replacement, exclude earlier writers of that node's hour and
 settle every outstanding write or fence it so it cannot land. A timeout, a restart
@@ -744,10 +759,11 @@ The first absolute row includes the proven baseline and replaces only that
 tenant's share.
 For that tenant, node and hour use the highest replacement revision regardless of page order.
 
-For the same node, hour and tenant, identical legacy counts at the same
-`updatedAtUnixMs` count once. If the latest timestamp ties with different counts
-and no replacement resolves that identity, read the exact hour again. Without
-an authoritative value report an incomplete result and do not seed from it.
+For each node, hour and tenant, count identical legacy observations at the
+same `updatedAtUnixMs` once. If counts disagree at the latest timestamp and
+no replacement resolves that tenant, read the authoritative hour again.
+Page order cannot break the tie. If the read cannot establish the count,
+report an incomplete result and do not seed a replacement from it.
 
 Heartbeats, drain and restart marks, suspicion records, status summaries and usage are written
 by nodes and kept for a limited time. A node's membership record is written by the node as well and stays until

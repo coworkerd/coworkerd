@@ -58,12 +58,19 @@ do/<namespace>/
 ### 2.1 Deleting a facet
 
 1. The owner stops admitting work on that number and settles work already admitted. It creates its term's deletion request, confirms its presence, **then** checks that its term is still the shard's latest. Only then, under its lease, may it create `.deleted`. Only a confirmed `.deleted` allows a successful reply, reuse of the name or removal of the directory. A lost reply followed by a failed or empty probe leaves the outcome unknown and the number closed to writes.
-2. Before choosing its first cut on a facet, a successor lists that number's deletion requests, checks `.deleted` and, if unmarked, reads the directory. A cut of a higher term than the request, or a higher-term snapshot that covers that cut, excludes the request. The owner may remove that exact request after the term and lease checks of section 5. If any request remains unexcluded, the successor completes deletion by step 1 under **its own** term instead of opening the facet.
+2. Before choosing its first cut on a facet, a successor lists that number's deletion
+   requests, checks `.deleted` and, if unmarked, reads the directory. A cut of a
+   higher term than the request, or a higher-term snapshot that covers that cut,
+   excludes the request from the decision to open the facet. Keep even an excluded
+   request until the permanent mark for that exact number is confirmed. If any
+   request remains unexcluded, the successor completes deletion by step 1 under
+   **its own** term instead of opening the facet.
 3. Once the owner sends its cut it keeps that choice through retries (6.5). The cut excludes even an older request that arrives after the listing. A request whose writer passed step 1's term check was already visible before a successor took over. That successor therefore sees the request or the permanent mark. Neither eviction nor a change of partners reopens a number with an unresolved deletion.
 4. The permanent mark always wins. Cleanup removes everything under that number's database prefix, including the prefix object itself and late arrivals on later passes. It leaves the registry and permanent mark in place. Using the same parent and name again starts an empty database with a fresh, higher number.
-   Once the exact permanent mark is confirmed, the current owner may remove
-   requests for that number from its own or earlier terms by exact name after
-   the term and lease checks in section 5. A cut is unnecessary in this case.
+   Only after confirming `.deleted` for that exact number may the current owner
+   remove a deletion request. Check the term and lease under section 5 and
+   remove only exact names for that number from the current or earlier terms.
+   Leave higher terms' requests in place. No cut is needed for this cleanup.
    Later passes catch late requests.
 
 ## 3. Reading a database
