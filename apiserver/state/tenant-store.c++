@@ -377,38 +377,50 @@ bool matches(const Claim& a, const Claim& b) {
 
 // Determine k before committing. It is unsafe to look it up for the first
 // time afterwards, even if an intervening winner has already released.
-kj::Promise<void> prepareClaims(ClaimStore& store, const Manifest& base, Revision& edit) {
-  auto additions = edit.manifest.hostnames;
-  for (auto& [host, pair]: additions) {
+kj::Promise<bool> prepareClaims(ClaimStore& store, const Manifest& base, Revision& edit) {
+  auto& pairs = edit.manifest.hostnames;
+  auto additions = pairs;
+  for (auto& [host, pair]: pairs) {
     KJ_REQUIRE(!store.isDefaultHostname(host), "default hostname cannot be claimed");
   }
-  for (auto& [host, pair]: base.hostnames) {
-    if (auto it = additions.find(host); it != additions.end()) {
-      KJ_REQUIRE(it->second == pair, "cannot replace a listed claim number or sequence");
-      additions.erase(it);
-    }
-  }
-  std::erase_if(edit.claims, [&](const Claim& claim) {
-    auto it = base.hostnames.find(claim.hostname);
-    return claim.tenantId == base.tenantId && it != base.hostnames.end() && it->second.number == claim.number &&
-        edit.manifest.hostnames.contains(claim.hostname);
-  });
   for (auto& claim: edit.claims) {
     auto it = additions.find(claim.hostname);
-    KJ_REQUIRE(it != additions.end() && claim.tenantId == base.tenantId && !claim.number.empty() &&
-        claim.number == it->second.number, "claim does not match a new pair");
-    additions.erase(it);
+    KJ_REQUIRE(it != additions.end() && claim.tenantId == base.tenantId && !claim.number.empty(),
+        "claim does not match a pair");
+    auto old = base.hostnames.find(claim.hostname);
     auto last = co_await store.largest(claim.hostname);
-    claim.sequence = 1;
-    if (last) {
-      auto owner = co_await store.current(last->tenantId);
-      KJ_REQUIRE(!owner || !ownsHostname(*last, *owner), "hostname taken");
-      KJ_REQUIRE(last->sequence != UINT64_MAX && last->number != claim.number, "invalid next claim");
-      claim.sequence = last->sequence + 1;
+    if (old != base.hostnames.end()) {
+      // An explicit add can race a successful add by the same tenant.
+      // An unrelated edit still cannot replace either field of a pair.
+      KJ_REQUIRE(it->second == old->second || (it->second.sequence == 0 && claim.sequence == 0 &&
+          claim.number == it->second.number), "invalid duplicate add");
+      KJ_REQUIRE(last.has_value() && ownsHostname(*last, base), "hostname no longer held");
+      auto owner = co_await store.current(base.tenantId);
+      KJ_REQUIRE(owner.has_value() && ownsHostname(*last, *owner), "hostname no longer held");
+      if (owner->revision != base.revision) co_return false;
+      claim = *last;
+      pairs.at(claim.hostname) = old->second;
+    } else {
+      KJ_REQUIRE(claim.number == it->second.number, "claim number mismatch");
+      claim.sequence = 1;
+      if (last) {
+        auto owner = co_await store.current(last->tenantId);
+        if (owner && ownsHostname(*last, *owner)) {
+          KJ_REQUIRE(last->tenantId == base.tenantId, "hostname taken");
+          co_return false;  // Read the winning manifest and preserve its pair.
+        }
+        KJ_REQUIRE(last->sequence != UINT64_MAX && last->number != claim.number, "invalid next claim");
+        claim.sequence = last->sequence + 1;
+      }
+      pairs.at(claim.hostname).sequence = claim.sequence;
     }
-    edit.manifest.hostnames.at(claim.hostname).sequence = claim.sequence;
+    additions.erase(it);
   }
-  KJ_REQUIRE(additions.empty(), "missing hostname claim");
+  for (auto& [host, pair]: additions) {
+    auto it = base.hostnames.find(host);
+    KJ_REQUIRE(it != base.hostnames.end() && it->second == pair, "missing or replaced claim");
+  }
+  co_return true;
 }
 
 kj::Promise<bool> finishClaim(ClaimStore& store, const Claim& claim) {
@@ -455,7 +467,7 @@ struct TenantStore::State {
   state::ManifestLimits limits;
   const state::ContentGraph& graph;
 
-  kj::Promise<std::optional<LateRevision>> write(const std::string& id, Edit edit,
+  kj::Promise<std::optional<CommitResult>> write(const std::string& id, Edit edit,
       std::optional<Publication>& attempt, bool reconcileClaims);
 
   kj::Promise<void> publish(const state::Manifest& manifest, state::Change& change, state::ChangeKey& position) {
@@ -497,7 +509,7 @@ kj::Promise<std::optional<state::Manifest>> TenantStore::read(std::string id) {
   co_return std::move(head.revision->manifest);
 }
 
-kj::Promise<std::optional<LateRevision>> TenantStore::State::write(const std::string& id, Edit edit,
+kj::Promise<std::optional<CommitResult>> TenantStore::State::write(const std::string& id, Edit edit,
     std::optional<Publication>& attempt, bool reconcileClaims) {
   auto& s = *this;
   auto preparation = Preparation::FIRST;
@@ -573,10 +585,16 @@ kj::Promise<std::optional<LateRevision>> TenantStore::State::write(const std::st
       auto& next = proposal.manifest;
       KJ_REQUIRE(next.tenantId == id && base.revision != UINT64_MAX, "invalid tenant revision");
       KJ_REQUIRE(base.status != "deleting" || next.status == "deleting", "cannot revive a deleting tenant");
+      KJ_REQUIRE(proposal.change.deletedNamespaces.empty(), "namespace deletion belongs to the purge flow");
+      if (!(co_await prepareClaims(s.claims, base, proposal))) continue;
+      if (!proposal.claims.empty() && proposal.content.empty() && proposal.registrations.empty() && next == base) {
+        // publishHints announces the verified claim as in §6.2 step 6.
+        for (auto& claim: proposal.claims) co_await s.claims.publishHints(claim);
+        co_return CommitResult{std::move(base)};
+      }
       next.revision = base.revision + 1;
       next.writer = s.next.writer;
       next.computation = s.storage.randomComputation();
-      co_await prepareClaims(s.claims, base, proposal);
       prepared.emplace(Publication{std::move(proposal), {s.next.writer, 0}});
     }
 
@@ -619,7 +637,7 @@ kj::Promise<std::optional<LateRevision>> TenantStore::State::write(const std::st
 
 kj::Promise<CommitResult> TenantStore::commit(std::string id, Edit edit, std::optional<Publication>& attempt) {
   auto& s = *state;
-  if (auto late = co_await s.write(id, std::move(edit), attempt, true)) co_return *late;
+  if (auto done = co_await s.write(id, std::move(edit), attempt, true)) co_return std::move(*done);
 
   auto& proposal = attempt->revision;
   auto& change = proposal.change;

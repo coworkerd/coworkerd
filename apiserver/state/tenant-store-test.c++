@@ -407,8 +407,10 @@ struct Claims final: ClaimStore {
     ++current.revision;
     co_return history.emplace(current.revision, current).second;
   }
+  std::vector<Claim> published;
   kj::Promise<void> publishHints(Claim c) override {
     co_await io.visit(key(HostnameKey{c.hostname, {}}), true);
+    published.push_back(c);
   }
 };
 
@@ -1574,6 +1576,48 @@ void delayedLoser(kj::WaitScope& wait) {
   }
 }
 
+void concurrentSameTenantClaim(kj::WaitScope& wait) {
+  for (bool combined: {true, false}) {
+    BucketFacts b;
+    b.seed(initial("a"));
+    Client c(b);
+    bool advanced = false;
+    c.io.before = [&](const Step& op) {
+      if (op.name != hostnamePrefix(host) || op.write || advanced) return;
+      advanced = true;
+      auto winner = initial("a", 2);
+      winner.hostnames[host] = {"winner", 1};
+      b.seed(winner);
+      b.claims[host][1] = {host, "a", "winner", 1};
+    };
+    auto result = c.commit("a", [&](const Manifest& base) {
+      Revision r{base};
+      r.manifest.hostnames[host] = {"mine", 0};
+      r.claims.push_back({host, "a", "mine", 0});
+      if (combined) r.manifest.note = "other work";
+      return r;
+    }).wait(wait);
+    check(advanced && result.revision == (combined ? 3 : 2) &&
+        result.hostnames.at(host) == HostnamePair{"winner", 1} && b.claims.at(host).size() == 1 &&
+        c.claims.published.size() == 1 && c.claims.published.front().number == "winner" &&
+        (combined ? result.note == "other work" : b.history.at("a").size() == 2),
+        "same-tenant add failed to preserve and announce the winning pair");
+  }
+}
+
+void forgedDeletion(kj::WaitScope& wait) {
+  BucketFacts b;
+  b.seed(initial("a"));
+  b.namespaces[nsId] = {nsId, "b", NamespaceRegistration::DATABASE, 1024, 1};
+  Client c(b);
+  fails(c.commit("a", [](const Manifest& base) {
+    auto r = append("note")(base);
+    r.change.deletedNamespaces.push_back(nsId);
+    return r;
+  }), wait);
+  check(b.history.at("a").size() == 1 && b.changes.empty(), "published a foreign namespace deletion");
+}
+
 void claimRaces(kj::WaitScope& wait) {
   {
     BucketFacts b;
@@ -2438,6 +2482,8 @@ int main() {
   registrationFactsAfterCommit(wait);
   retiredRegistration(wait);
   conflicts(wait);
+  concurrentSameTenantClaim(wait);
+  forgedDeletion(wait);
   claimRaces(wait);
   delayedClaims(wait);
   delayedLoser(wait);
