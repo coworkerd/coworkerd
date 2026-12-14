@@ -193,6 +193,7 @@ struct Rules {
           }
           auto start = cover.lastModifiedUnixMs;
           auto now = cover.pageDateUnixMs;
+          // Even a zero period needs a valid clock before it proves expiry.
           if (!start || now < start) answer = Age::UNKNOWN;
           else if (now - start >= *state.retentionMs) return Age::EXPIRED;
         }
@@ -202,11 +203,15 @@ struct Rules {
       auto range = age(f.end);
       if (endpoint == Age::KEPT && range == Age::KEPT) continue;
       if (f.kind == File::SMALL_LOG) {
+        // One known kept position retains the file for replay. Without
+        // one, an unknown position prevents proving either outcome.
         for (auto pos = f.start; pos < f.end; ++pos) {
-          if (age(pos) != Age::EXPIRED) {
+          auto status = age(pos);
+          if (status == Age::KEPT) {
             range = Age::KEPT;
             break;
           }
+          if (status == Age::UNKNOWN) range = Age::UNKNOWN;
         }
       }
       result.push_back({f, range, endpoint});
@@ -246,7 +251,9 @@ struct Store final: RestoreSource {
   std::vector<File> inspected;
   std::vector<File> replayed;
   size_t streams = 0;
-  std::string image = "X";  // one repeated byte per 512-byte page
+  // Image-sensitive histories enumerate every valid replay chain.
+  // Each character fills one 512-byte page.
+  std::vector<std::pair<std::vector<File>, std::string>> images;
   bool shortImage = false;
   size_t next = 0;
   void page(std::vector<ListedFile> files, uint64_t date, std::string token = {}) {
@@ -284,6 +291,12 @@ struct Store final: RestoreSource {
           "replay must use inspected validators and metadata");
       replayed.push_back(part.file);
     }
+    std::string_view image = "X";
+    if (!images.empty()) {
+      auto entry = std::ranges::find_if(images, [&](const auto& item) { return item.first == replayed; });
+      check(entry != images.end(), "unexpected replay chain");
+      image = entry->second;
+    }
     sink.begin(512, image.size());
     for (size_t i = 0; i < image.size(); ++i) {
       if (shortImage && i + 1 == image.size()) break;
@@ -296,6 +309,7 @@ struct Store final: RestoreSource {
     Rules rules;
     next = 0;
     inspected.clear();
+    replayed.clear();
     return selectRestore<Guard, Covers>(*this, rules, database, std::move(request), retentionMs).wait(wait);
   }
 };
@@ -335,6 +349,29 @@ void retention(kj::WaitScope& wait) {
   auto direct = overlap.lookup(wait, end);
   check(timed && direct && timed->resolved == end && direct->resolved == end,
       "coverage of position 1 alone cannot expire the log through 2");
+}
+
+void remergedEndpoint(kj::WaitScope& wait) {
+  // Section 10 expires point 2. Section 5 still retains [1,2] in
+  // the absence of a covering snapshot.
+  const ListedFile left{{File::MERGED_LOG, 1, 2, {1, 1}}, 1, 0};
+  const ListedFile right{{File::MERGED_LOG, 3, 4, {1, 1}}, 2, 0};
+  const ListedFile whole{{File::MERGED_LOG, 1, 4, {1, 1}}, 10, 0};
+  const Bookmark two{database, 2, 2, onePageDigest};
+  const Bookmark four{database, 4, 4, onePageDigest};
+  for (uint64_t now : {109, 110}) {
+    Store store;
+    for (int i = 0; i < 2; ++i) store.page({left, right, whole}, now);
+    for (const auto& request : std::array<std::variant<int64_t, Bookmark>, 2>{20, two}) {
+      auto result = store.lookup(wait, request);
+      check(now == 109 ? result && result->resolved == two : !result,
+          "a remerge expires the earlier endpoint at the retention boundary");
+      check(std::ranges::find(store.inspected, left.file) != store.inspected.end(),
+          "endpoint expiry alone cannot retire the earlier merge");
+    }
+    auto last = store.lookup(wait, four);
+    check(last && last->resolved == four, "the remerge still offers its own end");
+  }
 }
 
 void latePartnerLog(kj::WaitScope& wait) {
@@ -573,57 +610,91 @@ void timestampGap(kj::WaitScope& wait) {
       store.replayed == std::vector{first.file, second.file, third.file}, "replay by commit, not by time");
 }
 
+// Independent vectors for three 512-byte pages filled with H,A,B and
+// H,B,A. XOR of the LTX page checksums is the same for both images.
+constexpr uint64_t aggregate = 0x8dfd500013266fffull;
+const Bookmark original{database, 3, aggregate,
+    "ea6401b825a6b27f88f57b8db55e64068d0c4a2126a2a3182640f91ece599452"};
+const Bookmark changed{database, 3, aggregate,
+    "1a825f77c2cbdc7f060bcbe921e93f02f7cf720935a61dbcd3d7ce0cb07a967a"};
+
+void lateUnconfirmedLog(kj::WaitScope& wait) {
+  // T2 cut at 1, replaced both positions and pruned the cut. T1's
+  // delayed log then arrives. Commit 3 leaves the exchanged pages alone.
+  const ListedFile late{{File::SMALL_LOG, 1, 2, {1, 1}}, 10060, 0};
+  const ListedFile current{{File::SNAPSHOT, 1, 2, {1, 2}}, 10050, 0};
+  const ListedFile third{{File::SMALL_LOG, 3, 3, {1, 2}}, 10070, 0};
+  Store store;
+  for (int i = 0; i < 2; ++i) store.page({late, current, third}, 10000);
+  store.metadata.at(fileName(late.file)) = {10, 0, aggregate};
+  store.metadata.at(fileName(current.file)) = {30, 0, aggregate};
+  store.metadata.at(fileName(third.file)) = {20, aggregate, aggregate};
+  store.images = {{{late.file, third.file}, "HAB"}, {{current.file, third.file}, "HBA"}};
+  for (uint64_t period : {0, 100}) {
+    check(!store.lookup(wait, 25, period) && store.replayed.empty(),
+        "unknown age cannot keep the late log for replay");
+    check(std::ranges::find(store.inspected, late.file) == store.inspected.end(),
+        "do not inspect the unproven prefix");
+    auto point = store.lookup(wait, 30, period);
+    check(point && point->resolved == changed && store.replayed == std::vector{current.file, third.file},
+        "the current snapshot must still reach commit 3");
+  }
+}
+
 void imageIdentity(kj::WaitScope& wait) {
-  // Independent vectors for three 512-byte pages filled with H,A,B and
-  // H,B,A. XOR of the LTX page checksums is the same for both images.
-  constexpr uint64_t aggregate = 0x8dfd500013266fffull;
-  const Bookmark original{database, 3, aggregate,
-      "ea6401b825a6b27f88f57b8db55e64068d0c4a2126a2a3182640f91ece599452"};
-  const Bookmark changed{database, 3, aggregate,
-      "1a825f77c2cbdc7f060bcbe921e93f02f7cf720935a61dbcd3d7ce0cb07a967a"};
   const ListedFile t1{{File::SNAPSHOT, 1, 3, {1, 1}}, 1, 0};
   const ListedFile cut{{File::CUT, 2, 2, {1, 2}}, 10, 0};
   const ListedFile t2{{File::SNAPSHOT, 1, 3, {1, 2}}, 20, 0};
-  Store source;
-  auto listing = [&](std::vector<ListedFile> files, uint64_t now) {
+  const ListedFile tail{{File::SMALL_LOG, 3, 3, {1, 2}}, 130, 0};
+  auto listing = [&](Store& source, std::vector<ListedFile> files, uint64_t now) {
     source.pages.clear();
+    source.images = {{{t1.file}, "HAB"}, {{t2.file}, "HBA"}, {{merge.file, tail.file}, "HBA"}};
     for (int i = 0; i < 2; ++i) source.page(files, now);
     for (const auto& item : files)
       if (item.file.end == 3) source.metadata.at(fileName(item.file)).postChecksum = aggregate;
   };
-  source.image = "HAB";
-  listing({t1}, 5);
-  auto initial = source.lookup(wait, 30);
-  check(initial && initial->resolved == original && source.streams == 1,
-      "timestamp must bind the ordered image exactly once");
-  auto reserved = initial->resolved;
-  source.image = "HBA";
-  listing({t1, cut, t2}, 21);
+  // Only the reservation crosses this boundary. A retry must never
+  // derive a replacement digest from a fresh timestamp lookup.
+  auto reserved = [&]() {
+    Store before;
+    listing(before, {t1}, 5);
+    auto initial = before.lookup(wait, 30);
+    check(initial && initial->resolved == original && before.streams == 1 &&
+        before.replayed == std::vector{t1.file}, "timestamp must bind the ordered image exactly once");
+    auto target = database;
+    target.object.namespaceId = std::string(64, 'c');
+    return RestoreIO::Reservation{target, initial->resolved};
+  }();
+  Store source;
+  listing(source, {t1, cut, t2}, 21);
   auto replacement = source.lookup(wait, 30);
-  check(replacement && replacement->resolved == changed && source.replayed == std::vector{t2.file},
+  check(replacement && replacement->resolved == changed && source.streams == 1 &&
+      source.replayed == std::vector{t2.file},
       "higher cut changes the selected image");
-  listing({t1, t2}, 120);
-  check(!source.lookup(wait, reserved) && source.streams == 3,
+  listing(source, {t1, t2}, 120);
+  check(!source.lookup(wait, reserved.resolved) && source.streams == 2 && source.replayed == std::vector{t2.file},
       "swapped pages cannot satisfy the reserved bookmark after cut pruning");
   auto exact = source.lookup(wait, changed);
-  check(exact && exact->resolved == changed && std::get<Bookmark>(exact->requested) == changed,
+  check(exact && exact->resolved == changed && std::get<Bookmark>(exact->requested) == changed &&
+      source.streams == 3 && source.replayed == std::vector{t2.file},
       "the actual replacement bookmark must match");
 
   // Repacking into a prefix and tail changes the file set, never the image.
-  const ListedFile tail{{File::SMALL_LOG, 3, 3, {1, 2}}, 130, 0};
-  listing({merge, tail}, 131);
-  auto repacked = source.lookup(wait, changed);
-  check(repacked && repacked->resolved == changed && source.streams == 5 &&
+  listing(source, {merge, tail}, 131);
+  auto repacked = source.lookup(wait, exact->resolved);
+  check(repacked && repacked->resolved == changed && source.streams == 4 &&
       source.replayed == std::vector{merge.file, tail.file}, "equivalent repacking must preserve the digest");
   auto missing = changed;
   missing.imageSha256.clear();
-  check(!source.lookup(wait, missing) && source.next == 0, "missing bookmark image identity");
+  check(!source.lookup(wait, missing) && source.next == 0 && source.replayed.empty(),
+      "missing bookmark image identity");
   source.shortImage = true;
   try {
     source.lookup(wait, 30);
   } catch (const kj::Exception& e) {
     check(std::string_view(e.getDescription().cStr()).find("incomplete restore image") != std::string_view::npos &&
-        source.live == 0, "incomplete stream must fail and release scratch");
+        source.live == 0 && source.replayed == std::vector{merge.file, tail.file},
+        "incomplete stream must fail and release scratch");
     return;
   }
   throw std::runtime_error("accepted a truncated image");
@@ -1079,6 +1150,8 @@ int main() {
   kj::EventLoop loop;
   kj::WaitScope wait(loop);
   pageOrders();
+  lateUnconfirmedLog(wait);
+  remergedEndpoint(wait);
   latePartnerLog(wait);
   delayedFile(wait);
   replayOnly(wait);
