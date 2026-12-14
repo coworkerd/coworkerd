@@ -718,13 +718,18 @@ struct Uploader::State {
         if (it != progress->versions.end()) versions.insert(*it);
         else wanted.insert(identity(ref.file));
       }
+      // The selected terms are now bounded. Revisit every snapshot,
+      // including those dropped when choosing the physical witnesses.
+      progress->startPage(selected);
       covers.rewind();
-      while (!wanted.empty() && covers.next(cover)) {
-        if (!wanted.erase(identity(cover.ref.file))) continue;
+      while (covers.next(cover)) {
+        progress->noteBoundary(cover.ref.file);
+        if (wanted.empty() || !wanted.erase(identity(cover.ref.file))) continue;
         auto item = cover.object(prefix);
         if (item.lastModifiedUnixMs && (!policy.retentionMs || item.pageDateUnixMs) && !item.etag.empty())
           versions.emplace(item.key, std::move(item));
       }
+      progress->finishPage();
       requireStorage(wanted.empty(), "replacement missing from captured listing");
       progress->versions = std::move(versions);
     };
@@ -855,10 +860,6 @@ struct Uploader::State {
       PruningProgress progress;
       covers.rewind();
       while (covers.next(item)) {
-        // A page-scoped reduction can discard a snapshot that still
-        // fences an earlier term. Save its line from the full stream.
-        progress.noteBoundary(item.ref.file);
-        requireCapacity(progress.snapshotEnds.size() <= MAX_PLANNING_RECORDS, "too many snapshot terms");
         if (item.ref.file == observed.snapshot) boundaries.snapshot = item.ref;
       }
       if (afterSnapshot) {

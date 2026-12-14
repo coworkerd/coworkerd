@@ -252,7 +252,11 @@ ReadPlan plan(std::span<const std::string_view> names, ReadFailure* gap = nullpt
   }
   for (auto& [writer, cut] : cuts) result.outsideChain.push_back(cut);
   Term highest{};
-  for (const auto& file : boundaries) highest = std::max(highest, file.term);
+  uint64_t earliest = UINT64_MAX;
+  for (const auto& file : boundaries) {
+    highest = std::max(highest, file.term);
+    earliest = std::min(earliest, file.kind == File::CUT ? file.start - 1 : file.end);
+  }
   for (const auto& file : all) {
     if (file.kind == File::CUT) continue;
     auto excludes = [&](const File& other) {
@@ -260,12 +264,13 @@ ReadPlan plan(std::span<const std::string_view> names, ReadFailure* gap = nullpt
       return other.term > file.term && ((other.kind == File::CUT && file.end >= other.start) ||
           (other.kind == File::SNAPSHOT && file.end > other.end));
     };
-    auto boundary = file.term >= highest ? boundaries.end() :
+    auto boundary = file.term >= highest || file.end <= earliest ? boundaries.end() :
         std::find_if(boundaries.begin(), boundaries.end(), excludes);
     if (boundary != boundaries.end()) {
       result.excluded.push_back({file, *boundary});
     } else if (file.kind == File::SNAPSHOT) {
-      if (!result.snapshot || file.end > result.through) {
+      if (!result.snapshot || file.end > result.through ||
+          (file.end == result.through && file.term > result.snapshot->term)) {
         result.snapshot = file;
         result.through = file.end;
       }
@@ -743,7 +748,8 @@ struct Fixture {
   Rules rules;
   Sums sums;
   Uploader uploader;
-  explicit Fixture(UploadPolicy p = policy): uploader(db, term, p, store, source, codec, rules, sums) {}
+  explicit Fixture(UploadPolicy p = policy, Term owner = term)
+      : uploader(db, owner, p, store, source, codec, rules, sums) { source.owner = owner; }
 
   const Image& image(File file) const {
     return codec.files.images.at(store.objects.at(key(FileKey{db, file})));
@@ -984,26 +990,30 @@ void interruptedSweep(kj::WaitScope& wait) {
   KJ_REQUIRE(seen == count && partners == 2 && store.scan == 1);
 }
 
-void manySnapshots(kj::WaitScope& wait) {
+void manySnapshots(kj::WaitScope& wait, bool distinctTerms) {
   auto p = policy;
   p.retentionMs = 1000;
-  Fixture f(p);
+  constexpr auto end = MAX_PLANNING_RECORDS + 1;
+  Fixture f(p, {1, end + 1});
   f.rules.passes = 2;
   auto& store = f.store;
   store.pageSizeLimit = 1000;
-  constexpr auto end = MAX_PLANNING_RECORDS + 1;
-  const File oldest{File::SNAPSHOT, 1, end / 2, term}, newest{File::SNAPSHOT, 1, end, term};
+  auto image = [&](uint64_t i) {
+    return distinctTerms ? File{File::SNAPSHOT, 1, 1, {1, i}} : File{File::SNAPSHOT, 1, i, term};
+  };
+  const File oldest = image(distinctTerms ? 1 : end / 2), newest = image(end);
   store.objects[name(first)] = "old";
-  for (uint64_t i = 1; i <= end; ++i) store.objects[name({File::SNAPSHOT, 1, i, term})] = "image";
-  // The only expired replacement of [1,1] is neither the first
-  // snapshot in listing order nor the last one used for replay.
+  for (uint64_t i = 1; i <= end; ++i) store.objects[name(image(i))] = "image";
+  // The only expired replacement is in the middle of one term's
+  // history or in the lowest term, beyond the first term window.
   store.clocks[name(oldest)] = {store.date - p.retentionMs, store.date};
   size_t visited = 0;
   store.onPrune = [&](const auto& ctx, const auto& page, const auto& carry) {
     KJ_REQUIRE(ctx.progress && carry.replacements.size() <= MAX_PLANNING_RECORDS);
     if (!visited) {
       KJ_REQUIRE(page.front().key == name(first) && carry.snapshot && carry.snapshot->file == newest);
-      KJ_REQUIRE(ctx.progress->snapshotEnds.at(term) == 1);
+      KJ_REQUIRE(ctx.progress->snapshotEnds.size() == 1 && ctx.progress->snapshotEnds.at(oldest.term) == 1);
+      if (distinctTerms) { KJ_REQUIRE(ctx.progress->snapshotLimit(oldest.term) == 1); }
       auto& entry = ctx.progress->versions.at(name(oldest));
       KJ_REQUIRE(entry.has_value() && entry->etag == store.etag &&
           entry->lastModifiedUnixMs == store.date - p.retentionMs && entry->pageDateUnixMs == store.date);
@@ -1011,8 +1021,8 @@ void manySnapshots(kj::WaitScope& wait) {
     }
     visited += page.size();
   };
-  f.uploader.firstOpen({}, ReadPlan{newest, {}, {}, {}, {}, end});
-  f.uploader.tick(4096, end, 0).wait(wait);
+  f.uploader.firstOpen({}, ReadPlan{newest, {}, {}, {}, {}, newest.end});
+  f.uploader.tick(4096, newest.end, 0).wait(wait);
   KJ_REQUIRE(visited == end + 1 && store.scan == 1);
 }
 
@@ -2290,7 +2300,8 @@ int main() {
   pruningHandoff(io.waitScope);
   mergeAfterSnapshot(io.waitScope);
   interruptedSweep(io.waitScope);
-  manySnapshots(io.waitScope);
+  manySnapshots(io.waitScope, false);
+  manySnapshots(io.waitScope, true);
   wideProofs(io.waitScope);
   physicalCovers(io.waitScope);
   planningLimit(io.waitScope);
