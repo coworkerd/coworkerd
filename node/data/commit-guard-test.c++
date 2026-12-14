@@ -21,10 +21,16 @@
 // Inactive (0) everywhere else in the test binary.
 namespace {
 thread_local uint64_t gFailAllocCountdown = 0;
+thread_local bool gFailAllAllocs = false;
+thread_local bool gLatchFailAllOnTrigger = false;
 
 void* checkedAlloc(std::size_t size, std::size_t alignment = 0) {
+  if (gFailAllAllocs) {
+    throw std::bad_alloc();
+  }
   if (gFailAllocCountdown > 0) {
     if (--gFailAllocCountdown == 0) {
+      if (gLatchFailAllOnTrigger) gFailAllAllocs = true;
       throw std::bad_alloc();
     }
   }
@@ -39,6 +45,14 @@ void* checkedAlloc(std::size_t size, std::size_t alignment = 0) {
   if (!ptr) throw std::bad_alloc();
   return ptr;
 }
+
+struct ScopedAllocFaultReset {
+  ~ScopedAllocFaultReset() {
+    gFailAllocCountdown = 0;
+    gFailAllAllocs = false;
+    gLatchFailAllOnTrigger = false;
+  }
+};
 }  // namespace
 
 #if !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
@@ -90,13 +104,15 @@ public:
         : limits(limits), nodeUpload(nodeUpload), term(term) {}
 
     ~State() {
-      // Tear down: release any still-outstanding unconsumed reservations from the
-      // shared node upload budget so a late ticket destroyed after log replacement
-      // never releases another log's charge.
-      if (pendingBytes > 0) {
-        nodeUpload.release(pendingBytes);
-        pendingBytes = 0;
-        pendingCount = 0;
+      // Tear down: release ONLY still-outstanding UNCONSUMED reservations from
+      // the shared node upload budget. Consumed records survive teardown until
+      // exact upload coverage settles them (owner-log.h:115-117).
+      if (unconsumedBytes > 0) {
+        nodeUpload.release(unconsumedBytes);
+        pendingBytes -= unconsumedBytes;
+        pendingCount -= unconsumedCount;
+        unconsumedBytes = 0;
+        unconsumedCount = 0;
       }
     }
 
@@ -108,6 +124,8 @@ public:
     uint64_t reserveCalls = 0;
     uint64_t pendingBytes = 0;
     uint64_t pendingCount = 0;
+    uint64_t unconsumedBytes = 0;
+    uint64_t unconsumedCount = 0;
     std::vector<uint64_t> committedStartMs;
     std::vector<uint64_t> committedBytes;
     bool issueUncoveredTicket = false;
@@ -136,8 +154,12 @@ public:
       if (!locked) return;
       KJ_REQUIRE(locked->pendingBytes >= reservedBytes);
       KJ_REQUIRE(locked->pendingCount >= 1);
+      KJ_REQUIRE(locked->unconsumedBytes >= reservedBytes);
+      KJ_REQUIRE(locked->unconsumedCount >= 1);
       locked->pendingBytes -= reservedBytes;
       locked->pendingCount -= 1;
+      locked->unconsumedBytes -= reservedBytes;
+      locked->unconsumedCount -= 1;
       locked->nodeUpload.release(reservedBytes);
     }
 
@@ -189,6 +211,8 @@ public:
     if (!state->nodeUpload.reserve(recordBytes)) return Refusal::NODE_UNUPLOADED_BYTES;
     state->pendingBytes += recordBytes;
     state->pendingCount += 1;
+    state->unconsumedBytes += recordBytes;
+    state->unconsumedCount += 1;
     ticket->activate();
     return Ticket(std::move(ticket));
   }
@@ -197,6 +221,9 @@ public:
     auto* raw = dynamic_cast<FakeTicket*>(ticket.get());
     KJ_REQUIRE(raw != nullptr, "unexpected ticket implementation");
     const uint64_t charged = raw->consume(*this, recordBytes);
+    KJ_REQUIRE(state->unconsumedBytes >= charged && state->unconsumedCount >= 1);
+    state->unconsumedBytes -= charged;
+    state->unconsumedCount -= 1;
     state->committedStartMs.push_back(state->nowMs);
     state->committedBytes.push_back(charged);
   }
@@ -506,6 +533,49 @@ void testBeforeCommitAndEncodedSmallLogBounds() {
     };
     KJ_REQUIRE(!beforeCommit(raisedPeer, explicitExact).has_value());
     KJ_REQUIRE(beforeCommit(raisedPeer, explicitOneOver) == Refusal::RECORD_SIZE);
+
+    // Omitted encodedSmallLogBytes & distinctPages (both zero):
+    // Set both limits to 4,160 bytes and submit a 4,160-byte record with one
+    // incompressible 4,096-byte page. Header + trailer alone exceed 4,160 -> MUST refuse!
+    const CommitBudget tight4160{
+      .tenantBytesFree = 1ull << 30,
+      .objectBytesFree = 1ull << 30,
+      .recordLimit = 4160,
+      .encodedSmallLogLimit = 4160,
+    };
+    const ProposedCommit missingEncodedInfo{
+      .previousBytes = 0,
+      .recordBytes = 4160,
+      .pageSize = PAGE,
+      .finalPageCount = 1,
+      .encodedSmallLogBytes = 0,
+      .distinctPages = 0,
+    };
+    KJ_REQUIRE(beforeCommit(tight4160, missingEncodedInfo) == Refusal::RECORD_SIZE,
+        "4,160-byte record with omitted encoded size must be refused when encoded LTX exceeds 4,160");
+
+    // Missing pageSize (0) with both new fields zero leaves encoded bound indeterminate -> refuse.
+    const ProposedCommit missingPageSize{
+      .previousBytes = 0,
+      .recordBytes = 4160,
+      .pageSize = 0,
+      .finalPageCount = 0,
+      .encodedSmallLogBytes = 0,
+      .distinctPages = 0,
+    };
+    KJ_REQUIRE(beforeCommit(raisedPeer, missingPageSize) == Refusal::RECORD_SIZE,
+        "missing pageSize with nonzero recordBytes must be refused");
+
+    // Explicit encodedSmallLogBytes == 4160 (caller verified compressed size) fits tight4160.
+    const ProposedCommit explicitFit4160{
+      .previousBytes = 0,
+      .recordBytes = 4160,
+      .pageSize = PAGE,
+      .finalPageCount = 1,
+      .encodedSmallLogBytes = 4160,
+      .distinctPages = 1,
+    };
+    KJ_REQUIRE(!beforeCommit(tight4160, explicitFit4160).has_value());
   }
 
   // 64-bit multiplication check: pageSize * finalPageCount exceeding 4 GiB must not wrap to 32 bits.
@@ -633,25 +703,32 @@ void testLateNamespaceBindingAndO1BindIsolation() {
 
     // Install bindings for both namespaces to tenant-t (1 page total quota).
     account.bindNamespace("ns-unbound", "tenant-t");
+    account.bindNamespace("ns-unbound", "tenant-t");  // Idempotent same-tenant bind.
     account.bindNamespace("ns-bound", "tenant-t");
     auto held1 = reserveCommit(db1, grow1, account, adm1);
     KJ_REQUIRE(std::holds_alternative<ReservedCommit>(held1));
     KJ_REQUIRE(std::get<Refusal>(reserveCommit(db2, grow1, account, adm2)) == Refusal::QUOTA,
         "second object of same tenant must see outstanding hold");
 
-    // Rebinding ns-unbound to tenant-u transfers its active reservation to tenant-u in O(1),
-    // freeing tenant-t's 1 page and charging tenant-u immediately!
-    account.setTenantQuota("tenant-u", PAGE);
-    account.bindNamespace("ns-unbound", "tenant-u");
-    KJ_REQUIRE(account.reservedTenantBytes("tenant-t") == 0);
-    KJ_REQUIRE(account.reservedTenantBytes("tenant-u") == PAGE);
-    auto held2 = reserveCommit(db2, grow1, account, adm2);
-    KJ_REQUIRE(std::holds_alternative<ReservedCommit>(held2));
-    // Dropping held1 releases from tenant-u (NOT tenant-t)!
-    held1 = Refusal::QUOTA;
-    KJ_REQUIRE(account.reservedTenantBytes("tenant-u") == 0);
+    // Cross-tenant rebinding is forbidden (bucket-format §9 makes registration immutable),
+    // leaving tenant-t's binding and active hold completely intact!
+    bool rejectedCrossTenant = false;
+    try {
+      account.bindNamespace("ns-unbound", "tenant-u");
+    } catch (const std::logic_error&) {
+      rejectedCrossTenant = true;
+    }
+    KJ_REQUIRE(rejectedCrossTenant, "cross-tenant rebinding must be rejected");
+    bool rejectedEmpty = false;
+    try {
+      account.bindNamespace("ns-empty", "");
+    } catch (const std::invalid_argument&) {
+      rejectedEmpty = true;
+    }
+    KJ_REQUIRE(rejectedEmpty, "empty tenant binding must be rejected");
+
     KJ_REQUIRE(account.reservedTenantBytes("tenant-t") == PAGE);
-    held2 = Refusal::QUOTA;
+    held1 = Refusal::QUOTA;
     KJ_REQUIRE(account.reservedTenantBytes("tenant-t") == 0);
 
     // Committed bytes set before binding are accounted immediately once bound.
@@ -713,33 +790,47 @@ void testLateNamespaceBindingAndO1BindIsolation() {
 void testAllocationFailureSafety() {
 #if !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
   constexpr uint32_t PAGE = 4096;
-  const Database db = makeDb("ns-oom", "obj-oom", 0);
+  // Valid 63-character tenant ID (exceeds SSO on all standard libraries) so any
+  // unintended std::string copy during noexcept unwinding would allocate and fail!
+  const std::string LONG_TENANT = "tenant-0123456789abcdef0123456789abcdef0123456789abcdef01234567";
+  KJ_REQUIRE(LONG_TENANT.size() == 63);
+  const std::string LONG_NS(64, 'n');
+  const Database db = makeDb(LONG_NS, std::string(64, '1'), 0);
 
-  // 1. Fail every allocation step inside reserveCommit for positive growth with exact 1 page left.
+  // 1. Fail EVERY allocation step inside reserveCommit with persistent OOM latching
+  //    during unwinding (so noexcept Hold::~Hold() also runs with zero heap memory!).
   uint64_t injectedFailures = 0;
   for (uint64_t failAt = 1; failAt <= 64; ++failAt) {
     GrowthAccount account({.objectBytes = PAGE, .recordLimit = 64 * 1024});
-    account.bindNamespace("ns-oom", "tenant-oom");
-    account.setTenantQuota("tenant-oom", PAGE);
+    account.bindNamespace(LONG_NS, LONG_TENANT);
+    account.setTenantQuota(LONG_TENANT, PAGE);
     FakeNodeUpload nodeUpload(PAGE + 64);
     FakePendingAdmission admission(PendingLimits{PAGE + 64, 1, 5000}, nodeUpload);
     const ProposedCommit grow{.previousBytes = 0, .recordBytes = PAGE + 64, .pageSize = PAGE, .finalPageCount = 1};
 
     bool threwBadAlloc = false;
-    gFailAllocCountdown = failAt;
-    try {
-      auto res = reserveCommit(db, grow, account, admission);
-      gFailAllocCountdown = 0;
-      KJ_REQUIRE(std::holds_alternative<ReservedCommit>(res));
-    } catch (const std::bad_alloc&) {
-      gFailAllocCountdown = 0;
-      threwBadAlloc = true;
-      ++injectedFailures;
+    {
+      ScopedAllocFaultReset resetGuard;
+      gFailAllocCountdown = failAt;
+      gLatchFailAllOnTrigger = true;  // Keep ALL allocations failing through stack unwind!
+      try {
+        auto res = reserveCommit(db, grow, account, admission);
+        gFailAllocCountdown = 0;
+        gLatchFailAllOnTrigger = false;
+        gFailAllAllocs = false;
+        KJ_REQUIRE(std::holds_alternative<ReservedCommit>(res));
+      } catch (const std::bad_alloc&) {
+        gFailAllAllocs = false;
+        gFailAllocCountdown = 0;
+        gLatchFailAllOnTrigger = false;
+        threwBadAlloc = true;
+        ++injectedFailures;
+      }
     }
 
     // Whether thrown or dropped after success, ZERO quota or pending headroom may leak!
     KJ_REQUIRE(account.reservedObjectBytes(db.object) == 0, failAt);
-    KJ_REQUIRE(account.reservedTenantBytes("tenant-oom") == 0, failAt);
+    KJ_REQUIRE(account.reservedTenantBytes(LONG_TENANT) == 0, failAt);
     KJ_REQUIRE(admission.pending().bytes == 0 && admission.pending().count == 0, failAt);
     KJ_REQUIRE(nodeUpload.usedBytes == 0, failAt);
 
@@ -751,13 +842,68 @@ void testAllocationFailureSafety() {
   }
   KJ_REQUIRE(injectedFailures >= 4, "must exercise Hold, map node, and ticket allocations", injectedFailures);
 
-  // 2. Fail every allocation step inside reserveCommit for shrink (holdFinalBytes) and reuse.
+  // 2. Post-SQLite-commit zero-allocation guarantee (Item 15):
+  //    Commit a BRAND-NEW database (never previously in `databases`) under persistent
+  //    OOM (`gFailAllAllocs = true`). Hold::commit() MUST NOT throw, MUST retain the
+  //    durable charge, and MUST block a second writer from spending the same quota!
+  {
+    GrowthAccount account({.objectBytes = PAGE, .recordLimit = 64 * 1024});
+    account.bindNamespace(LONG_NS, LONG_TENANT);
+    account.setTenantQuota(LONG_TENANT, PAGE);
+    FakeNodeUpload nodeUpload(64 * 1024);
+    FakePendingAdmission admission(defaultPendingLimits(5000), nodeUpload);
+    const Database brandNewDb = makeDb(LONG_NS, std::string(64, '2'), 0);
+    const Database rivalDb = makeDb(LONG_NS, std::string(64, '3'), 0);
+    const ProposedCommit grow{.previousBytes = 0, .recordBytes = PAGE + 64, .pageSize = PAGE, .finalPageCount = 1};
+
+    auto res = reserveCommit(brandNewDb, grow, account, admission);
+    KJ_REQUIRE(std::holds_alternative<ReservedCommit>(res));
+    auto reserved = std::move(std::get<ReservedCommit>(res));
+
+    // SQLite has durably committed! Exhaust all heap memory BEFORE calling growth->commit().
+    {
+      ScopedAllocFaultReset resetGuard;
+      gFailAllAllocs = true;
+      reserved.growth->commit();  // Must NOT allocate or throw!
+      reserved.growth.reset();    // Must NOT allocate or throw!
+    }
+    admission.commitTicket(std::move(reserved.pending), grow.recordBytes);
+    admission.confirmAndUploadAll();
+
+    KJ_REQUIRE(account.databaseBytes(brandNewDb) == PAGE,
+        "durable commit charge must persist when memory is exhausted after SQLite commit");
+    KJ_REQUIRE(account.localTenantBytes(LONG_TENANT) == PAGE);
+    KJ_REQUIRE(account.reservedTenantBytes(LONG_TENANT) == 0);
+    KJ_REQUIRE(std::get<Refusal>(reserveCommit(rivalDb, grow, account, admission)) == Refusal::QUOTA,
+        "another writer must not be able to spend the same quota");
+  }
+
+  // 3. ShrinkHold zero-allocation commit under persistent OOM (even when shrinking an evicted DB!).
+  {
+    GrowthAccount account({.objectBytes = 4 * PAGE, .recordLimit = 64 * 1024});
+    account.bindNamespace(LONG_NS, LONG_TENANT);
+    account.setTenantQuota(LONG_TENANT, 4 * PAGE);
+    account.setDatabaseBytes(db, 2 * PAGE);
+    account.evictDatabase(db);
+    auto shrinkHold = account.holdFinalBytes(db, PAGE);
+    {
+      ScopedAllocFaultReset resetGuard;
+      gFailAllAllocs = true;
+      shrinkHold->commit();  // Must NOT allocate or throw!
+      shrinkHold.reset();
+    }
+    KJ_REQUIRE(account.databaseBytes(db) == PAGE);
+    KJ_REQUIRE(account.localTenantBytes(LONG_TENANT) == PAGE);
+    KJ_REQUIRE(account.stats().evictedDatabases == 0);
+  }
+
+  // 4. Fail every allocation step inside reserveCommit for shrink (holdFinalBytes) and reuse.
   for (const bool isShrink : {true, false}) {
     uint64_t shrinkFailures = 0;
     for (uint64_t failAt = 1; failAt <= 32; ++failAt) {
       GrowthAccount account({.objectBytes = 2 * PAGE, .recordLimit = 64 * 1024});
-      account.bindNamespace("ns-oom", "tenant-oom");
-      account.setTenantQuota("tenant-oom", 2 * PAGE);
+      account.bindNamespace(LONG_NS, LONG_TENANT);
+      account.setTenantQuota(LONG_TENANT, 2 * PAGE);
       account.setDatabaseBytes(db, 2 * PAGE);
       FakeNodeUpload nodeUpload(PAGE + 64);
       FakePendingAdmission admission(PendingLimits{PAGE + 64, 1, 5000}, nodeUpload);
@@ -768,15 +914,23 @@ void testAllocationFailureSafety() {
         .finalPageCount = isShrink ? 1u : 2u,
       };
       bool threw = false;
-      gFailAllocCountdown = failAt;
-      try {
-        auto res = reserveCommit(db, prop, account, admission);
-        gFailAllocCountdown = 0;
-        KJ_REQUIRE(std::holds_alternative<ReservedCommit>(res));
-      } catch (const std::bad_alloc&) {
-        gFailAllocCountdown = 0;
-        threw = true;
-        ++shrinkFailures;
+      {
+        ScopedAllocFaultReset resetGuard;
+        gFailAllocCountdown = failAt;
+        gLatchFailAllOnTrigger = true;
+        try {
+          auto res = reserveCommit(db, prop, account, admission);
+          gFailAllocCountdown = 0;
+          gLatchFailAllOnTrigger = false;
+          gFailAllAllocs = false;
+          KJ_REQUIRE(std::holds_alternative<ReservedCommit>(res));
+        } catch (const std::bad_alloc&) {
+          gFailAllAllocs = false;
+          gFailAllocCountdown = 0;
+          gLatchFailAllOnTrigger = false;
+          threw = true;
+          ++shrinkFailures;
+        }
       }
       KJ_REQUIRE(account.databaseBytes(db) == 2 * PAGE);
       KJ_REQUIRE(admission.pending().count == 0 && nodeUpload.usedBytes == 0);
@@ -851,7 +1005,88 @@ void testGrowthAccountLocalVsEstimatedEvictionAndLimits() {
     staleShrink.reset();
   }
 
-  // 3. Cold object eviction preserves exact tenant quota totals with bounded resident memory.
+  // 3. Evicted root must NOT be forgotten when checking object limit (Item 10):
+  //    Object has 2-page limit and 1 uploaded root page. Writer A reserves 1 facet page,
+  //    background job evicts root, Writer B attempts another facet page -> REFUSED OBJECT_SIZE!
+  {
+    GrowthAccount account({.objectBytes = 2 * PAGE, .recordLimit = 64 * 1024});
+    account.bindNamespace("ns-ev-obj", "tenant-ev-obj");
+    account.setTenantQuota("tenant-ev-obj", 10 * PAGE);
+    const Database root = makeDb("ns-ev-obj", "obj-ev", 0);
+    const Database facetA = makeDb("ns-ev-obj", "obj-ev", 1);
+    const Database facetB = makeDb("ns-ev-obj", "obj-ev", 2);
+
+    account.setDatabaseBytes(root, PAGE);
+    auto holdA = account.hold(facetA, PAGE);
+    KJ_REQUIRE(std::holds_alternative<std::unique_ptr<GrowthHold>>(holdA));
+
+    // Background job evicts root while Writer A's facet hold is active!
+    account.evictDatabase(root);
+    KJ_REQUIRE(account.databaseBytes(root) == 0);
+    KJ_REQUIRE(account.objectBytes(root.object) == PAGE, "object total must retain evicted root bytes");
+    KJ_REQUIRE(account.available(facetB).objectBytesFree == 0);
+
+    // Calling absorbIdleColdObjects must NOT drop active object's evicted root!
+    account.absorbIdleColdObjects("tenant-ev-obj");
+    KJ_REQUIRE(std::get<Refusal>(account.hold(facetB, PAGE)) == Refusal::OBJECT_SIZE,
+        "Writer B must be refused OBJECT_SIZE rather than leaving 3 pages on a 2-page object");
+
+    std::get<std::unique_ptr<GrowthHold>>(holdA)->commit();
+    KJ_REQUIRE(account.objectBytes(root.object) == 2 * PAGE);
+    KJ_REQUIRE(std::get<Refusal>(account.hold(facetB, PAGE)) == Refusal::OBJECT_SIZE);
+  }
+
+  // 4. Evicted database identity & exact once-only settlement (Item 14):
+  //    (a) Evicting a 1-page facet at 1-page tenant quota, marking it deleted, and calling
+  //        removeDatabase() must free that exact 1 page once (not leave tenant full forever).
+  //    (b) Reopening an evicted DB must settle ONLY that DB's exact prior charge without
+  //        touching sibling evicted databases in the same namespace!
+  {
+    GrowthAccount account({.objectBytes = 10 * PAGE, .recordLimit = 64 * 1024});
+    account.bindNamespace("ns-ev-del", "tenant-ev-del");
+    account.setTenantQuota("tenant-ev-del", PAGE);
+    const Database facet = makeDb("ns-ev-del", "obj-f", 1);
+    const Database other = makeDb("ns-ev-del", "obj-other", 0);
+
+    account.setDatabaseBytes(facet, PAGE);
+    account.evictDatabase(facet);
+    KJ_REQUIRE(account.available(other).tenantBytesFree == 0);
+    KJ_REQUIRE(std::get<Refusal>(account.hold(other, PAGE)) == Refusal::QUOTA);
+
+    // Deleted evicted facet settles its exact 1-page charge once!
+    account.removeDatabase(facet);
+    account.removeDatabase(facet);  // Idempotent second call!
+    KJ_REQUIRE(account.localTenantBytes("tenant-ev-del") == 0);
+    KJ_REQUIRE(account.objectBytes(facet.object) == 0);
+    KJ_REQUIRE(account.stats().evictedDatabases == 0);
+    KJ_REQUIRE(account.available(other).tenantBytesFree == PAGE);
+    KJ_REQUIRE(std::holds_alternative<std::unique_ptr<GrowthHold>>(account.hold(other, PAGE)));
+
+    // Two evicted DBs in the same namespace: reopening db1 with a LARGER size (4 pages)
+    // settles ONLY db1's exact prior 1 page, keeping db2's 2 evicted pages intact!
+    account.setTenantQuota("tenant-ev-del", 10 * PAGE);
+    const Database db1 = makeDb("ns-ev-del", "obj-1", 0);
+    const Database db2 = makeDb("ns-ev-del", "obj-2", 0);
+    account.setDatabaseBytes(db1, PAGE);
+    account.setDatabaseBytes(db2, 2 * PAGE);
+    account.evictDatabase(db1);
+    account.evictDatabase(db2);
+    KJ_REQUIRE(account.localTenantBytes("tenant-ev-del") == 3 * PAGE);
+
+    account.reopenEvictedDatabase(db1, 4 * PAGE);
+    account.reopenEvictedDatabase(db1, 4 * PAGE);  // Idempotent!
+    KJ_REQUIRE(account.databaseBytes(db1) == 4 * PAGE);
+    KJ_REQUIRE(account.localTenantBytes("tenant-ev-del") == 6 * PAGE,
+        "reopen must settle only db1's exact prior 1 page, leaving db2's 2 evicted pages intact");
+    KJ_REQUIRE(account.objectBytes(db2.object) == 2 * PAGE);
+
+    account.removeDatabase(db2);
+    KJ_REQUIRE(account.localTenantBytes("tenant-ev-del") == 4 * PAGE);
+    KJ_REQUIRE(account.stats().evictedDatabases == 0);
+  }
+
+  // 5. Cold object eviction + idle cold rollup preserves exact tenant quota totals
+  //    with strictly bounded resident AND evicted maps across 2,000 cold objects.
   {
     GrowthAccount account({.objectBytes = 10 * PAGE, .recordLimit = 64 * 1024});
     account.bindNamespace("ns-cold", "tenant-cold");
@@ -861,22 +1096,19 @@ void testGrowthAccountLocalVsEstimatedEvictionAndLimits() {
       account.setDatabaseBytes(cold, PAGE);
       account.evictDatabase(cold);
     }
+    KJ_REQUIRE(account.stats().residentDatabases == 0 && account.stats().residentObjects == 0);
+    KJ_REQUIRE(account.localTenantBytes("tenant-cold") == 2000ull * PAGE);
+
+    // Folding completely idle cold objects into the remote/bucket baseline bounds
+    // evicted maps to zero while keeping the exact 2,000-page tenant quota full!
+    account.absorbIdleColdObjects("tenant-cold");
     const auto st = account.stats();
-    KJ_REQUIRE(st.residentDatabases == 0 && st.residentObjects == 0,
-        "evicting cold databases must keep resident maps bounded");
-    KJ_REQUIRE(account.localTenantBytes("tenant-cold") == 2000ull * PAGE,
-        "evicted cold objects must preserve exact tenant quota total");
+    KJ_REQUIRE(st.residentDatabases == 0 && st.residentObjects == 0 &&
+        st.evictedDatabases == 0 && st.evictedObjects == 0,
+        "idle cold rollup must leave zero per-database or per-object entries");
     const Database another = makeDb("ns-cold", "cold-obj-next", 0);
     KJ_REQUIRE(account.available(another).tenantBytesFree == 0);
     KJ_REQUIRE(std::get<Refusal>(account.hold(another, PAGE)) == Refusal::QUOTA);
-
-    // Reopening a previously evicted cold object transfers its bytes back to resident
-    // tracking without double-counting tenant quota!
-    const Database reopened = makeDb("ns-cold", "cold-obj-0", 0);
-    account.reopenEvictedDatabase(reopened, PAGE);
-    KJ_REQUIRE(account.stats().residentDatabases == 1 && account.stats().residentObjects == 1);
-    KJ_REQUIRE(account.databaseBytes(reopened) == PAGE);
-    KJ_REQUIRE(account.localTenantBytes("tenant-cold") == 2000ull * PAGE);
   }
 
   // 4. Disabled limits (0), saturating remote (UINT64_MAX + 1 local page), and identical
@@ -1228,19 +1460,24 @@ void testExhaustiveInterleavingsDFS() {
   //                       or completes post-commit when cancelPreCommit==false)
   // Enumerate EVERY legal interleaving of independent reserve and end events!
   // Action encoding: +1..+5 = reserve op (a-1), -1..-5 = end op (-a-1).
-  // Witness trace required by review: Reserve F0 (+1), Reserve F1 (+2), Commit F1 (-2),
-  // Reserve B (+3), Commit B (-3), Commit F0 (-1).
+  // Witness 1 (original review item 6):
+  // Reserve F0 (+1), Reserve F1 (+2), Commit F1 (-2), Reserve B (+3), Commit B (-3), Commit F0 (-1).
   const std::vector<int> witnessPrefix = {1, 2, -2, 3, -3, -1};
+  // Witness 2 (re-review item 6, 2-page tenant quota):
+  // Reserve Rollback (+4), Reserve F1 (+2), Refuse B (+3), Rollback (-4),
+  // Retry B (+3), Commit B (-3), Commit F1 (-2)!
+  const std::vector<int> retryWitnessPrefix = {4, 2, 3, -4, 3, -3, -2};
   bool sawWitnessOrder = false;
+  bool sawRetryWitnessOrder = false;
   uint64_t totalSchedules = 0;
 
   for (size_t regimeIdx = 0; regimeIdx < regimes.size(); ++regimeIdx) {
     const auto& regime = regimes[regimeIdx];
     for (const bool cancelPreCommit : {true, false}) {
-      // Enumerate all legal interleavings of 5 two-step ops (reserve_i before end_i),
-      // pruning illegal/impossible ends dynamically (if reserve_i was refused, op_i has
-      // no end step — and if a rollback/cancel later frees headroom, we also verify retry!).
-      enum class OpState : uint8_t { INIT, HELD, REFUSED, DONE };
+      // Enumerate all legal interleavings of 5 actors where initial reserve,
+      // independent retry after refusal once model headroom frees, and completion
+      // are all first-class DFS events!
+      enum class OpState : uint8_t { INIT, HELD, REFUSED, RETRIED_HELD, DONE };
 
       struct DfsRunner {
         const Regime& regime;
@@ -1249,47 +1486,68 @@ void testExhaustiveInterleavingsDFS() {
         const Database& f1;
         const Database& objB;
         const std::vector<int>& witnessPrefix;
+        const std::vector<int>& retryWitnessPrefix;
         bool& sawWitnessOrder;
+        bool& sawRetryWitnessOrder;
         uint64_t& totalSchedules;
         std::vector<int> trace;
 
-        const Database& dbOf(int op) const {
-          if (op == 0 || op == 3) return f0;
-          if (op == 1 || op == 4) return f1;
-          return objB;
+        static int streamOf(int op) {
+          if (op == 0 || op == 3) return 0;  // F0
+          if (op == 1 || op == 4) return 1;  // F1
+          return 2;                          // B
         }
 
-        // Replay `trace` from fresh state to verify bounds, reopen on every refusal,
-        // and strict retry-after-rollback behavior without duplicating non-copyable handles.
+        // Exact model-derived headroom predicate for actor `op` in `states`.
+        bool canFitNext(const std::array<OpState, 5>& states, int op) const {
+          uint64_t objAUsed = 0, objBUsed = 0, tenantUsed = 0, nodeUsed = 0;
+          std::array<uint64_t, 3> streamBytes = {0, 0, 0};
+          std::array<uint64_t, 3> streamCount = {0, 0, 0};
+          for (int i = 0; i < 5; ++i) {
+            const bool commits = (i <= 2) || (i == 4 && !cancelPreCommit);
+            const bool holdsResources =
+                (states[i] == OpState::HELD) || (states[i] == OpState::RETRIED_HELD) ||
+                (states[i] == OpState::DONE && commits);
+            if (!holdsResources) continue;
+            if (i == 2) objBUsed += PAGE;
+            else objAUsed += PAGE;
+            tenantUsed += PAGE;
+            nodeUsed += RECORD;
+            const int s = streamOf(i);
+            streamBytes[s] += RECORD;
+            streamCount[s] += 1;
+          }
+          const bool isObjB = (op == 2);
+          const int s = streamOf(op);
+          if ((isObjB ? objBUsed : objAUsed) + PAGE > regime.objectLimit) return false;
+          if (tenantUsed + PAGE > regime.tenantQuota) return false;
+          if (nodeUsed + RECORD > regime.nodeUploadLimit) return false;
+          if (streamBytes[s] + RECORD > regime.pendingBytes) return false;
+          if (streamCount[s] + 1 > regime.pendingCount) return false;
+          return true;
+        }
+
         void runAndBranch(std::array<OpState, 5> states) {
-          bool allTerminal = true;
-          for (OpState s : states) {
-            if (s == OpState::INIT || s == OpState::HELD) {
-              allTerminal = false;
-              break;
-            }
-          }
-
-          if (allTerminal) {
-            ++totalSchedules;
-            if (trace.size() >= witnessPrefix.size() &&
-                std::equal(witnessPrefix.begin(), witnessPrefix.end(), trace.begin())) {
-              sawWitnessOrder = true;
-            }
-            verifyTrace(states);
-            return;
-          }
-
+          bool anyAction = false;
           for (int op = 0; op < 5; ++op) {
             if (states[op] == OpState::INIT) {
-              // Predict whether reserve succeeds or refuses in this state to branch cleanly.
+              anyAction = true;
               const bool willFit = canFitNext(states, op);
               auto nextStates = states;
               nextStates[op] = willFit ? OpState::HELD : OpState::REFUSED;
               trace.push_back(op + 1);
               runAndBranch(nextStates);
               trace.pop_back();
-            } else if (states[op] == OpState::HELD) {
+            } else if (states[op] == OpState::REFUSED && op <= 2 && canFitNext(states, op)) {
+              // Independent retry event for a refused committing actor once model headroom frees!
+              anyAction = true;
+              auto nextStates = states;
+              nextStates[op] = OpState::RETRIED_HELD;
+              trace.push_back(op + 1);
+              runAndBranch(nextStates);
+              trace.pop_back();
+            } else if (states[op] == OpState::HELD || states[op] == OpState::RETRIED_HELD) {
+              anyAction = true;
               auto nextStates = states;
               nextStates[op] = OpState::DONE;
               trace.push_back(-(op + 1));
@@ -1297,24 +1555,19 @@ void testExhaustiveInterleavingsDFS() {
               trace.pop_back();
             }
           }
-        }
 
-        bool canFitNext(const std::array<OpState, 5>& states, int op) const {
-          uint64_t objAUsed = 0, objBUsed = 0, tenantUsed = 0, nodeUsed = 0;
-          for (int i = 0; i < 5; ++i) {
-            const bool commits = (i <= 2) || (i == 4 && !cancelPreCommit);
-            const bool active = (states[i] == OpState::HELD) || (states[i] == OpState::DONE && commits);
-            if (!active) continue;
-            if (i == 2) objBUsed += PAGE;
-            else objAUsed += PAGE;
-            tenantUsed += PAGE;
-            nodeUsed += RECORD;
+          if (!anyAction) {
+            ++totalSchedules;
+            if (trace.size() >= witnessPrefix.size() &&
+                std::equal(witnessPrefix.begin(), witnessPrefix.end(), trace.begin())) {
+              sawWitnessOrder = true;
+            }
+            if (trace.size() >= retryWitnessPrefix.size() &&
+                std::equal(retryWitnessPrefix.begin(), retryWitnessPrefix.end(), trace.begin())) {
+              sawRetryWitnessOrder = true;
+            }
+            verifyTrace(states);
           }
-          const bool isObjB = (op == 2);
-          if ((isObjB ? objBUsed : objAUsed) + PAGE > regime.objectLimit) return false;
-          if (tenantUsed + PAGE > regime.tenantQuota) return false;
-          if (nodeUsed + RECORD > regime.nodeUploadLimit) return false;
-          return true;
         }
 
         void verifyTrace(const std::array<OpState, 5>& expectedTerminal) const {
@@ -1342,8 +1595,8 @@ void testExhaustiveInterleavingsDFS() {
             return admB;
           };
 
+          std::array<OpState, 5> modelState = {OpState::INIT, OpState::INIT, OpState::INIT, OpState::INIT, OpState::INIT};
           std::array<std::optional<ReservedCommit>, 5> held;
-          std::array<bool, 5> refused = {};
           uint64_t expectedCommittedPages = 0;
 
           auto checkBounds = [&]() {
@@ -1356,6 +1609,7 @@ void testExhaustiveInterleavingsDFS() {
           for (int action : trace) {
             if (action > 0) {
               const int op = action - 1;
+              const bool expectFit = canFitNext(modelState, op);
               auto& db = dbStateOf(op);
               const auto before = db.snapshot();
               const uint64_t prev = db.bytes();
@@ -1367,10 +1621,15 @@ void testExhaustiveInterleavingsDFS() {
                 .finalPageCount = nextPages,
               };
               auto decision = reserveCommit(db.id, proposed, account, admOf(op));
-              if (auto* reserved = std::get_if<ReservedCommit>(&decision)) {
-                held[op] = std::move(*reserved);
+              if (expectFit) {
+                KJ_REQUIRE(std::holds_alternative<ReservedCommit>(decision),
+                    "model-derived headroom required admission/retry to succeed");
+                held[op] = std::move(std::get<ReservedCommit>(decision));
+                modelState[op] = (modelState[op] == OpState::REFUSED) ? OpState::RETRIED_HELD : OpState::HELD;
               } else {
-                refused[op] = true;
+                KJ_REQUIRE(std::holds_alternative<Refusal>(decision),
+                    "model-derived headroom required refusal");
+                modelState[op] = OpState::REFUSED;
                 KJ_REQUIRE(db.snapshot() == before);
                 db = db.reopen();
                 KJ_REQUIRE(db.snapshot() == before);
@@ -1392,46 +1651,14 @@ void testExhaustiveInterleavingsDFS() {
                 held[op].reset();
                 ++expectedCommittedPages;
               } else {
-                // Rollback or pre-commit cancel drops both holds.
                 held[op].reset();
               }
+              modelState[op] = OpState::DONE;
             }
             checkBounds();
           }
 
-          for (int op = 0; op < 5; ++op) {
-            KJ_REQUIRE(refused[op] == (expectedTerminal[op] == OpState::REFUSED));
-          }
-
-          // Strict retry verification: if any committing op (0, 1, 2) was refused earlier
-          // AND headroom now fits after rollbacks/pre-commit-cancels, retry MUST succeed!
-          for (int op : {0, 1, 2}) {
-            if (!refused[op]) continue;
-            auto& db = dbStateOf(op);
-            const auto avail = account.available(db.id);
-            const bool pendingFits = (nodeUpload.usedBytes + RECORD <= regime.nodeUploadLimit) &&
-                (admOf(op).pending().bytes + RECORD <= regime.pendingBytes) &&
-                (admOf(op).pending().count < regime.pendingCount);
-            if (avail.objectBytesFree >= PAGE && avail.tenantBytesFree >= PAGE && pendingFits) {
-              const ProposedCommit retry{
-                .previousBytes = db.bytes(),
-                .recordBytes = RECORD,
-                .pageSize = PAGE,
-                .finalPageCount = db.live.pageCount + 1,
-              };
-              auto retryDec = reserveCommit(db.id, retry, account, admOf(op));
-              KJ_REQUIRE(std::holds_alternative<ReservedCommit>(retryDec),
-                  "retry into freed headroom after rollback/cancel must succeed");
-              auto r = std::move(std::get<ReservedCommit>(retryDec));
-              db.live.pageCount += 1;
-              db.live.commitNumber += 1;
-              *db.persisted = db.live;
-              r.growth->commit();
-              admOf(op).commitTicket(std::move(r.pending), RECORD);
-              ++expectedCommittedPages;
-              checkBounds();
-            }
-          }
+          KJ_REQUIRE(modelState == expectedTerminal);
 
           admF0.confirmAndUploadAll();
           admF1.confirmAndUploadAll();
@@ -1442,16 +1669,22 @@ void testExhaustiveInterleavingsDFS() {
           KJ_REQUIRE(account.reservedTenantBytes("tenant-x") == 0);
           KJ_REQUIRE(account.localTenantBytes("tenant-x") == expectedCommittedPages * PAGE);
           KJ_REQUIRE(dbF0.live.pageCount + dbF1.live.pageCount + dbB.live.pageCount == expectedCommittedPages);
+          KJ_REQUIRE(admF0.pending().bytes == 0 && admF0.pending().count == 0);
+          KJ_REQUIRE(admF1.pending().bytes == 0 && admF1.pending().count == 0);
+          KJ_REQUIRE(admB.pending().bytes == 0 && admB.pending().count == 0);
           KJ_REQUIRE(nodeUpload.usedBytes == 0);
         }
       };
 
-      DfsRunner runner{regime, cancelPreCommit, f0, f1, objB, witnessPrefix, sawWitnessOrder, totalSchedules, {}};
+      DfsRunner runner{regime, cancelPreCommit, f0, f1, objB, witnessPrefix, retryWitnessPrefix,
+          sawWitnessOrder, sawRetryWitnessOrder, totalSchedules, {}};
       runner.runAndBranch({OpState::INIT, OpState::INIT, OpState::INIT, OpState::INIT, OpState::INIT});
     }
   }
 
   KJ_REQUIRE(sawWitnessOrder, "exhaustive DFS must visit Reserve F0, Reserve F1, Commit F1, Reserve B, Commit B, Commit F0");
+  KJ_REQUIRE(sawRetryWitnessOrder,
+      "exhaustive DFS must visit Reserve Rollback, Reserve F1, Refuse B, Rollback, Retry B, Commit B, Commit F1");
   KJ_REQUIRE(totalSchedules > 10000, "exhaustive DFS must explore full legal schedule space", totalSchedules);
 }
 
@@ -1501,7 +1734,48 @@ void testLateCancelledDestructorAcrossLogReplacement() {
     KJ_REQUIRE(account.databaseBytes(db) == PAGE);
   }
 
-  // 2. Late decision for a cancelled request while owner stays alive: dropping immediately
+  // 2. Consumed record survives owner-log teardown until exact upload coverage settles it
+  //    (owner-log.h:115-117, Item 16): destroying oldLog must NOT free a consumed record's
+  //    capacity for a replacement log!
+  {
+    constexpr uint64_t REC = PAGE + 64;
+    FakeNodeUpload sharedNodeUpload(REC);  // Exact capacity for ONE unuploaded record.
+    GrowthAccount account({.objectBytes = 4 * PAGE, .recordLimit = 64 * 1024});
+    account.bindNamespace("ns-late", "tenant-late");
+    account.setTenantQuota("tenant-late", 4 * PAGE);
+    const ProposedCommit proposed{.previousBytes = 0, .recordBytes = REC, .pageSize = PAGE, .finalPageCount = 1};
+
+    {
+      FakePendingAdmission oldLog(defaultPendingLimits(5000), sharedNodeUpload, /*term=*/1);
+      auto dec = reserveCommit(db, proposed, account, oldLog);
+      KJ_REQUIRE(std::holds_alternative<ReservedCommit>(dec));
+      auto reserved = std::move(std::get<ReservedCommit>(dec));
+      reserved.growth->commit();
+      oldLog.commitTicket(std::move(reserved.pending), REC);
+      // Upload is delayed -> oldLog is destroyed WITHOUT confirmAndUploadAll()!
+    }
+    // Consumed charge MUST remain held in sharedNodeUpload after oldLog teardown!
+    KJ_REQUIRE(sharedNodeUpload.usedBytes == REC,
+        "tearing down a log must not release consumed unuploaded records");
+
+    FakePendingAdmission replacementLog(defaultPendingLimits(5000), sharedNodeUpload, /*term=*/2);
+    const ProposedCommit nextProp{.previousBytes = PAGE, .recordBytes = REC, .pageSize = PAGE, .finalPageCount = 2};
+    KJ_REQUIRE(std::get<Refusal>(reserveCommit(db, nextProp, account, replacementLog)) ==
+        Refusal::NODE_UNUPLOADED_BYTES,
+        "replacement log must see consumed record's capacity still held until upload settles it");
+
+    // Once exact upload coverage settles the handed-off record, replacementLog can proceed.
+    sharedNodeUpload.release(REC);
+    auto nextDec = reserveCommit(db, nextProp, account, replacementLog);
+    KJ_REQUIRE(std::holds_alternative<ReservedCommit>(nextDec));
+    auto nextRes = std::move(std::get<ReservedCommit>(nextDec));
+    nextRes.growth->commit();
+    replacementLog.commitTicket(std::move(nextRes.pending), REC);
+    replacementLog.confirmAndUploadAll();
+    KJ_REQUIRE(sharedNodeUpload.usedBytes == 0);
+  }
+
+  // 3. Late decision for a cancelled request while owner stays alive: dropping immediately
   //    releases both growth and pending reservations for the next caller.
   {
     GrowthAccount account({.objectBytes = PAGE, .recordLimit = 64 * 1024});

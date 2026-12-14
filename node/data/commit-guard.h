@@ -50,7 +50,7 @@ public:
   virtual Admission reserve(uint64_t recordBytes) = 0;
 };
 
-// Default single-request encoded small-log bound (docs/durable-data-format.md §§8, 12).
+// Default single-request encoded small-log bound (docs/durable-data-format.md §§4.1, 4.2, 8).
 // Ordinary traffic reaches this bound when recordLimit is raised and a bulk
 // commit touches enough incompressible pages that its encoded single-commit
 // LTX small log (header, compressed pages, page index, trailer) exceeds one
@@ -68,16 +68,16 @@ uint64_t maxEncodedSmallLogBytes(uint32_t pageSize, uint32_t distinctPages,
 struct CommitBudget {
   // Saturating headroom including other databases and reserved growth.
   uint64_t tenantBytesFree, objectBytesFree, recordLimit;
-  // Single-request encoded small-log limit (§§8, 12; 68 MiB default).
+  // Single-request encoded small-log limit (§§4.1, 4.2, 8; 68 MiB default).
   uint64_t encodedSmallLogLimit = DEFAULT_ENCODED_SMALL_LOG_LIMIT;
 };
 struct ProposedCommit {
   uint64_t previousBytes, recordBytes;  // whole record including framing and metadata
   uint32_t pageSize, finalPageCount;
   // Single-commit encoded LTX small-log bound in bytes (including header,
-  // compressed pages, index, and trailer). When 0 and distinctPages > 0,
-  // beforeCommit computes maxEncodedSmallLogBytes(pageSize, distinctPages, finalPageCount).
-  // When both are 0, recordBytes is checked against encodedSmallLogLimit as a lower bound.
+  // compressed pages, index, and trailer). When 0, beforeCommit computes a
+  // conservative upper bound from `distinctPages` (if > 0) or from `recordBytes`
+  // and `pageSize` (refusing if `pageSize == 0` leaves the bound indeterminate).
   uint64_t encodedSmallLogBytes = 0;
   uint32_t distinctPages = 0;
 };
@@ -123,21 +123,25 @@ struct GrowthLimits {
   uint64_t recordLimit = 67104768;
   // Ordinary traffic reaches encodedSmallLogLimit when recordLimit is raised
   // and one commit touches enough incompressible pages that its encoded
-  // single-commit small log exceeds one store request (68 MiB default, §§8, 12).
+  // single-commit small log exceeds one store request (68 MiB default, §§4.1, 4.2, 8).
   uint64_t encodedSmallLogLimit = DEFAULT_ENCODED_SMALL_LOG_LIMIT;
 };
 
 // Shared local growth and quota account across an object's databases (root and
-// facets) and a tenant's objects on this node. Object limits use exact local
-// database sizes plus concurrent holds; tenant quotas add this node's exact
-// local usage (resident and evicted cold databases) and holds to the last
-// published remote-node estimate. Growth on an unbound namespace is refused
-// until its tenant binding is installed via bindNamespace().
+// facets) and a tenant's objects on this node. Object limits include resident,
+// evicted, and reserved bytes for the object; tenant quotas add this node's
+// exact local usage (resident, evicted, and reserved) to the last published
+// remote-node estimate. Growth on an unbound namespace is refused until its
+// immutable tenant binding is installed via bindNamespace(). Accounting entries
+// are prepared before SQLite commits so Hold::commit() and Hold::~Hold() never
+// allocate.
 class GrowthAccount final: public GrowthBudget {
 public:
   struct Stats {
     size_t residentDatabases = 0;
     size_t residentObjects = 0;
+    size_t evictedDatabases = 0;
+    size_t evictedObjects = 0;
     uint64_t databaseTableTouches = 0;
   };
 
@@ -146,23 +150,28 @@ public:
   GrowthAccount(const GrowthAccount&) = delete;
   GrowthAccount& operator=(const GrowthAccount&) = delete;
 
-  // Installs or updates a namespace -> tenant binding in O(1) without scanning
-  // unrelated databases, transferring both committed (resident + evicted) and
-  // reserved bytes for this namespace.
+  // Installs a namespace -> tenant binding in O(1) expected time without
+  // touching unrelated databases (immutable once bound per bucket-format §9).
   void bindNamespace(std::string namespaceId, std::string tenant);
   // Ordinary traffic reaches quotaBytes when many individually small databases
   // of a tenant grow together (0 means unlimited).
   void setTenantQuota(std::string tenant, uint64_t quotaBytes);
   void setRemoteTenantBytes(std::string tenant, uint64_t estimatedRemoteBytes);
   void setDatabaseBytes(const Database&, uint64_t bytes);
-  // Removes a deleted database and subtracts its bytes from object and tenant totals.
+  // Removes a deleted database (resident or evicted) and settles its exact
+  // bytes from object and tenant totals exactly once.
   void removeDatabase(const Database&);
-  // Evicts a cold database from resident memory while preserving its bytes in
-  // the namespace/tenant durable totals so resident memory remains bounded (§7).
+  // Evicts a cold database from resident tracking while preserving its exact
+  // per-database charge for object-size enforcement, deletion, or reopen (§7).
   void evictDatabase(const Database&);
-  // Reopens a previously evicted cold database back into resident tracking,
-  // transferring its prior bytes out of evicted totals without double-counting.
+  // Reopens a previously evicted cold database into resident tracking, settling
+  // that database's exact prior evicted charge once without touching siblings.
   void reopenEvictedDatabase(const Database&, uint64_t bytes);
+  // Folds completely idle evicted objects of `tenant` (zero resident databases
+  // and zero active reservations) into the tenant's remote/bucket baseline so
+  // per-object and per-database tracking stays bounded while preserving exact
+  // tenant quota totals and active objects' evicted sibling charges.
+  void absorbIdleColdObjects(const std::string& tenant);
 
   uint64_t databaseBytes(const Database&) const;
   uint64_t objectBytes(const Object&) const;
