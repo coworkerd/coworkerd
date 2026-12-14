@@ -159,7 +159,8 @@ void sidecars() {
   check(!matches(full, 1, before, supply(snapshot.pages)) && !matches({0, {}}, 0, FLAG, supply({})));
   check(!matches(full, 2, before ^ 1, supply(snapshot.pages)));
 
-  // A crash saves the position after the swap but leaves the old cache.
+  // The database and its position advance from H,A,B to H,B,A. The
+  // aggregate is unchanged, even if the cache still describes H,A,B.
   auto images = [](std::string_view data) {
     Images result;
     for (char c : data) result.emplace_back(result.size() + 1, std::string(512, c));
@@ -170,13 +171,25 @@ void sidecars() {
   auto verified = rebuild(current);
   auto aggregate = databaseChecksum(512, verified.checksums);
   check(aggregate == databaseChecksum(512, saved.checksums));
-  check(!matches(saved, 3, aggregate, supply(current)));
   auto replacement = pageChecksum(2, std::string(512, 'C'));
   check(replacePage(aggregate, saved.checksums[1], replacement) == 0xab57edddcefbb222);
-  auto recovered = buildSidecar(512, 3, supply(current));
-  check(matches(recovered, 3, aggregate, supply(current)));
-  auto updated = replacePage(aggregate, recovered.checksums[1], replacement);
-  check(updated == 0x86a80eeefdc88111 && updated == databaseChecksum(512, rebuild(images("HCA")).checksums));
+  auto expected = databaseChecksum(512, rebuild(images("HCA")).checksums);
+  check(expected == 0x86a80eeefdc88111);
+
+  auto persisted = saved;
+  auto restart = [&] {
+    check(!matches(persisted, 3, aggregate));
+    check(!matches(persisted, 3, aggregate, supply(current)));
+    persisted = rebuild(current);
+    check(matches(persisted, 3, aggregate, supply(current)));
+    check(replacePage(aggregate, persisted.checksums[1], replacement) == expected);
+  };
+  restart();          // Stop after saving the position, before replacing the cache.
+  persisted = saved;  // An old write arrives after the rebuilt cache was saved.
+  restart();
+  // A matching last slot or a matching prefix is insufficient evidence.
+  check(!matches(rebuild(images("BHA")), 3, aggregate, supply(current)));
+  refuses(Error::ORDER, [&] { matches(persisted, 3, aggregate, supply(images("HB"))); });
   refuses(Error::ORDER, [&] { buildSidecar(512, 3, supply(snapshot.pages)); });
   refuses(Error::PAGE, [&] { buildSidecar(512, 1, supply({{1, "short"}})); });
 
@@ -249,7 +262,7 @@ void chains(const fs::path& samples) {
     ++files[i].header.first;
     check(checkContiguous(files) == Error::RANGE);
     files = chain;
-    --files[i].header.first;
+    ++files[i - 1].header.last;  // overlap without changing a log into a snapshot
     check(checkContiguous(files) == Error::RANGE);
     files = chain;
     files[i].header.preChecksum ^= 1;
@@ -393,6 +406,17 @@ void corruptions(const fs::path& samples) {
   refuses(Error::PAGE, [&] { decode(zeroFile); });
   refuses(Error::PAGE, [&] { readPage(h, zeroEntry, source(zeroFile), discard); });
 
+  // In the Go snapshot the first extended match has already produced
+  // enough 'A' bytes for the second offset to be 256 instead of 2.
+  bad = file;
+  check(bad.at(117) == 2 && bad.at(118) == 0);
+  bad[117] = 0;
+  bad[118] = 1;
+  verify(bad, snapshot, true);
+  bad[118] = 0;
+  refuses(Error::PAGE, [&] { decode(bad); });
+  refuses(Error::PAGE, [&] { readPage(meta.header, meta.index.front(), source(bad), discard); });
+
   auto entry = meta.index.front();
   auto rejectEntry = [&](Entry e) {
     refuses(Error::INDEX, [&] { readPage(meta.header, e, source(file), discard); });
@@ -470,6 +494,7 @@ void storedIndex(std::string_view file, uint32_t count) {
     for (unsigned shift = 0; shift <= 63 && at < end; shift += 7) {
       auto byte = uint8_t(file[at++]);
       check(shift != 63 || byte <= 1);
+      check(shift == 0 || byte != 0);  // no redundant high group
       value |= uint64_t(byte & 127) << shift;
       if (byte < 128) return value;
     }
