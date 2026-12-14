@@ -47,7 +47,15 @@ kj::Promise<RuntimeSelection> selectRuntimeRoute(std::string authority, std::str
   co_return RuntimeRoute{std::move(tenant), std::move(hit->worker)};
 }
 
-RuntimeRequest::RuntimeRequest(RuntimeRoute selected, RequestTenants resolved)
+namespace {
+bool sameRevision(const Tenant& a, const Tenant& b) {
+  return a == b || (a->manifest.tenantId == b->manifest.tenantId &&
+      a->manifest.revision == b->manifest.revision && a->manifest.computation == b->manifest.computation);
+}
+}  // namespace
+
+RuntimeRequest::RuntimeRequest(const RuntimeConsumers& runtime, RuntimeRoute selected,
+    RequestTenants resolved, Revision selectedIndex)
     : pair(std::move(resolved)), name(std::move(selected.worker)) {
   KJ_REQUIRE(pair.source != nullptr && pair.source == selected.source, "source changed during resolution");
   const auto& source = pair.source->manifest;
@@ -60,6 +68,10 @@ RuntimeRequest::RuntimeRequest(RuntimeRoute selected, RequestTenants resolved)
     KJ_REQUIRE(target->manifest.tenantId != source.tenantId || target == pair.source,
         "mixed revisions of one tenant");
   }
+  sourceIndex = selectedIndex ? std::move(selectedIndex) : runtime.retain(pair.source);
+  KJ_REQUIRE(sameRevision(sourceIndex->view(), pair.source), "wrong source index");
+  if (pair.outbound)
+    policyIndex = *pair.outbound == pair.source ? sourceIndex : runtime.retain(*pair.outbound);
 }
 
 RuntimeRevision::RuntimeRevision(Tenant snapshot): tenant(std::move(snapshot)) {
@@ -209,7 +221,7 @@ RuntimeTicket RuntimeConsumers::current(const std::string& id) const {
 
 Revision RuntimeConsumers::retain(const Tenant& view) const {
   auto found = current(view->manifest.tenantId);
-  if (found && found->revision->view() == view) return found->revision;
+  if (found && sameRevision(found->revision->view(), view)) return found->revision;
   // A prepared request may finish resolution after an eviction or refresh.
   // Never install its older view back into the resident set.
   return std::make_shared<RuntimeRevision>(view);
@@ -219,11 +231,11 @@ RuntimeExecution RuntimeConsumers::bind(const RuntimeRequest& request, WorkerLim
     const OpenSecret& open, const VersionPins& pins, std::optional<std::string> trial,
     const state::ReadContent& read) const {
   const auto& views = request.views();
-  auto source = retain(views.source);
+  auto& source = request.sourceIndex;
   RuntimeExecution result{bindRuntime(source, request.worker(), node, open, pins, std::move(trial), read), {}};
   if (views.outbound) {
     const auto& policy = *views.source->manifest.outbound;
-    auto target = *views.outbound == views.source ? source : retain(*views.outbound);
+    auto& target = request.policyIndex;
     // The policy starts its own pinned subtree. Never reuse caller pins.
     result.outbound = bindRuntime(target, workerNameOf(policy.worker), node, open);
   }
@@ -246,8 +258,10 @@ void RuntimeConsumers::refresh(std::vector<RuntimeTicket>& work, const std::stri
 std::vector<RuntimeTicket> RuntimeConsumers::publish(Tenant view, std::span<const std::string> callers) {
   const auto& m = view->manifest;
   auto old = current(m.tenantId);
-  if (old && (old->revision->view() == view || old->revision->view()->manifest.revision > m.revision))
-    return {};
+  // Catalog rechecks allocate fresh views. The immutable manifest revision
+  // determines the runtime inputs. Host proofs stay with route selection.
+  if (old && (sameRevision(old->revision->view(), view) ||
+      old->revision->view()->manifest.revision > m.revision)) return {};
   auto next = std::make_shared<RuntimeUpdate>(RuntimeUpdate{retain(view), {}});
   if (old) evict(m.tenantId);
   loaded.emplace(m.tenantId, next);

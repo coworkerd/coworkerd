@@ -30,32 +30,26 @@ using RuntimeSelection = std::variant<RuntimeRoute, LookupError>;
 kj::Promise<RuntimeSelection> selectRuntimeRoute(std::string authority, std::string path,
     std::string defaultHost, std::optional<Lookup> checked, RouteLookup lookup);
 
+class RuntimeRevision;
+class RuntimeConsumers;
+using Revision = std::shared_ptr<const RuntimeRevision>;
+
 // Construct only after successful policy resolution. Pass by value to
 // forwarding and content callbacks. A later admission gets its own pair.
 class RuntimeRequest {
 public:
-  RuntimeRequest(RuntimeRoute selected, RequestTenants resolved);
+  RuntimeRequest(const RuntimeConsumers&, RuntimeRoute selected, RequestTenants resolved,
+      Revision selectedIndex = {});
   const RequestTenants& views() const { return pair; }
   const std::string& worker() const { return name; }
   const state::Worker& definition() const { return pair.source->manifest.workers.at(name); }
 
 private:
+  friend class RuntimeConsumers;
+  Revision sourceIndex, policyIndex;
   RequestTenants pair;
   std::string name;
 };
-
-// Keep the refusal type in the outage adapter. It sees lookup errors
-// separately from a failed required policy and resolves only a match.
-template <class Refusal>
-kj::Promise<std::variant<RuntimeRequest, Refusal>> prepareRuntimeRequest(RuntimeSelection selection,
-    std::function<kj::Promise<std::variant<RequestTenants, Refusal>>(Lookup)> prepare) {
-  auto* winner = std::get_if<RuntimeRoute>(&selection);
-  Lookup result = winner ? Lookup{winner->source} : Lookup{std::get<LookupError>(selection)};
-  auto resolved = co_await prepare(std::move(result));
-  if (auto failure = std::get_if<Refusal>(&resolved)) co_return std::move(*failure);
-  co_return RuntimeRequest(std::get<RuntimeRoute>(std::move(selection)),
-      std::get<RequestTenants>(std::move(resolved)));
-}
 
 // Build one index per published revision. No cache entry is keyed by a
 // package hash alone. Identical bytes do not imply identical bindings.
@@ -74,7 +68,6 @@ private:
   uint32_t maximum = 0;
 };
 
-using Revision = std::shared_ptr<const RuntimeRevision>;
 using OpenSecret = std::function<std::optional<std::string>(
     const state::SecretIdentity&, const state::SealedSecret&)>;
 
@@ -147,6 +140,21 @@ private:
   void refresh(std::vector<RuntimeTicket>& work, const std::string& id,
       std::span<const std::string> callers);
 };
+
+// Keep the refusal type in the outage adapter. It sees lookup errors
+// separately from a failed required policy and resolves only a match.
+template <class Refusal>
+kj::Promise<std::variant<RuntimeRequest, Refusal>> prepareRuntimeRequest(
+    const RuntimeConsumers& runtime, RuntimeSelection selection,
+    std::function<kj::Promise<std::variant<RequestTenants, Refusal>>(Lookup)> prepare) {
+  auto* winner = std::get_if<RuntimeRoute>(&selection);
+  Lookup result = winner ? Lookup{winner->source} : Lookup{std::get<LookupError>(selection)};
+  auto index = winner ? runtime.retain(winner->source) : nullptr;
+  auto resolved = co_await prepare(std::move(result));
+  if (auto failure = std::get_if<Refusal>(&resolved)) co_return std::move(*failure);
+  co_return RuntimeRequest(runtime, std::get<RuntimeRoute>(std::move(selection)),
+      std::get<RequestTenants>(std::move(resolved)), std::move(index));
+}
 
 // Zero means uncapped. The pool records this value at spawn and reports
 // that same value for the rest of the generation's life.

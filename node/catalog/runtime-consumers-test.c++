@@ -4,6 +4,8 @@
 
 #include <kj/debug.h>
 
+#include <algorithm>
+#include <array>
 #include <iostream>
 #include <memory>
 #include <stdexcept>
@@ -54,6 +56,10 @@ void selection(kj::WaitScope& wait) {
   check(std::get<LookupError>(select("/runaway", Tenant(a))) == LookupError::NOT_FOUND, "owned miss");
   for (auto error : {LookupError::MISS_LIMIT, LookupError::CACHE_FULL, LookupError::STORAGE_UNAVAILABLE})
     check(std::get<LookupError>(select("/a", error)) == error, "lost check error");
+  // Manifest publication can precede creation of the new claim.
+  a->manifest.hostnames.at("owned.example") = {"third", 3};
+  check(std::get<LookupError>(select("/run", Tenant(a))) == LookupError::NOT_FOUND, "interrupted claim");
+  a->manifest.hostnames.at("owned.example") = {"second", 2};
   a->verified.push_back({"owned.example", "a", "third", 3});
   auto stale = select("/a", Tenant(a));
   auto* missed = std::get_if<LookupError>(&stale);
@@ -71,42 +77,13 @@ void selection(kj::WaitScope& wait) {
       return std::get<RuntimeRoute>(selectRuntimeRoute("entry.example", url, "entry.example", {}, lookup).wait(wait));
     };
     check(path("/a").source == system, "system tie");
+    a->manifest.workers.at("app").routes.push_back({"entry.example", "/a"});
+    check(path("/a").source == a, "exact host lost to wildcard");
+    a->manifest.workers.at("app").routes.pop_back();
     check(path("/a/sub?x").worker == "longer", "query or prefix");
     check(path("/a/subset").source == system, "partial segment");
   }
-  check(lookups == 6, "repeated selection");
-}
-
-void lifetime(kj::WaitScope& wait) {
-  auto a = view("a"), b = view("b");
-  a->manifest.outbound = TenantOutbound{"b/app", "entry"};
-  a->manifest.workers.at("app").routes = {{"*", "/a"}};
-  auto pending = kj::newPromiseAndFulfiller<Lookup>();
-  auto request = selectRuntimeRoute("entry.example", "/a", "entry.example", {},
-      [&](auto, auto) { return kj::mv(pending.promise); });
-  check(!request.poll(wait), "lookup was not awaited");
-  pending.fulfiller->fulfill(Lookup{a});
-  auto selected = std::get<RuntimeRoute>(request.wait(wait));
-  auto replacement = view("a", 2);
-  replacement->manifest.outbound = a->manifest.outbound;
-  for (auto invalid : {RequestTenants{replacement, b}, RequestTenants{a, {}}, RequestTenants{a, view("c")}}) {
-    try {
-      RuntimeRequest bad(selected, invalid);
-      throw std::runtime_error("accepted mixed or incomplete pair");
-    } catch (const kj::Exception&) {}
-  }
-  std::weak_ptr<const LoadedTenant> oldA = a, oldB = b;
-  {
-    auto callback = [prepared = RuntimeRequest(std::move(selected), {a, b})] {
-      return prepared.views().source->manifest.revision == 1 &&
-          (*prepared.views().outbound)->manifest.revision == 1 &&
-          prepared.definition().active->versionId == "v";
-    };
-    a = view("a", 2);
-    b = view("b", 3);
-    check(callback(), "delayed callback used a replacement");
-  }
-  check(oldA.expired() && oldB.expired(), "snapshots outlived last callback");
+  check(lookups == 8, "repeated selection");
 }
 
 std::shared_ptr<LoadedTenant> loaded(std::string id, uint64_t revision, uint32_t memory) {
@@ -141,13 +118,46 @@ std::shared_ptr<LoadedTenant> loaded(std::string id, uint64_t revision, uint32_t
   return t;
 }
 
+void lifetime(kj::WaitScope& wait) {
+  RuntimeConsumers runtime;
+  auto a = loaded("a", 1, 0), b = loaded("b", 1, 0);
+  a->manifest.outbound = TenantOutbound{"b/app", "entry"};
+  a->manifest.workers.at("app").routes = {{"*", "/a"}};
+  auto pending = kj::newPromiseAndFulfiller<Lookup>();
+  auto request = selectRuntimeRoute("entry.example", "/a", "entry.example", {},
+      [&](auto, auto) { return kj::mv(pending.promise); });
+  check(!request.poll(wait), "lookup was not awaited");
+  pending.fulfiller->fulfill(Lookup{a});
+  auto selected = std::get<RuntimeRoute>(request.wait(wait));
+  auto replacement = view("a", 2);
+  replacement->manifest.outbound = a->manifest.outbound;
+  for (auto invalid : {RequestTenants{replacement, b}, RequestTenants{a, {}}, RequestTenants{a, view("c")}}) {
+    try {
+      RuntimeRequest bad(runtime, selected, invalid);
+      throw std::runtime_error("accepted mixed or incomplete pair");
+    } catch (const kj::Exception&) {}
+  }
+  std::weak_ptr<const LoadedTenant> oldA = a, oldB = b;
+  {
+    auto callback = [prepared = RuntimeRequest(runtime, std::move(selected), {a, b})] {
+      return prepared.views().source->manifest.revision == 1 &&
+          (*prepared.views().outbound)->manifest.revision == 1 &&
+          prepared.definition().active->versionId == "v";
+    };
+    a = view("a", 2);
+    b = view("b", 3);
+    check(callback(), "delayed callback used a replacement");
+  }
+  check(oldA.expired() && oldB.expired(), "snapshots outlived last callback");
+}
+
 void boundPair() {
   RuntimeConsumers runtime;
   auto a = loaded("a", 1, 64), b = loaded("b", 1, 96);
   a->manifest.outbound = TenantOutbound{"b/app", "entry"};
-  RuntimeRequest prepared({a, "app"}, {a, b});
   runtime.publish(a, {});
   runtime.publish(b, {});
+  RuntimeRequest prepared(runtime, {a, "app"}, {a, b});
   runtime.publish(loaded("b", 2, 192), {});
   runtime.evict("a");
   auto execution = runtime.bind(prepared, {}, [](const state::SecretIdentity& key, const auto&) {
@@ -169,7 +179,7 @@ void policyChecks() {
     source->manifest.outbound = TenantOutbound{id + "/app", "entry"};
     runtime.publish(source, {});
     if (!same) runtime.publish(provider, {});
-    RuntimeRequest ready({source, "app"}, {source, provider});
+    RuntimeRequest ready(runtime, {source, "app"}, {source, provider});
     unsigned opens = 0;
     bool reject = false;
     auto open = [&](const state::SecretIdentity& key, const auto&) -> std::optional<std::string> {
@@ -203,13 +213,34 @@ void policyChecks() {
   RuntimeConsumers runtime;
   runtime.publish(source, {});
   runtime.publish(provider, {});
-  RuntimeRequest ready({source, "app"}, {source, provider});
+  RuntimeRequest ready(runtime, {source, "app"}, {source, provider});
   try {
     runtime.bind(ready, {}, [](const auto& key, const auto&) { return key.name; });
     throw std::runtime_error("invalid policy binding allowed dispatch");
   } catch (const kj::Exception& error) {
     check(std::string(error.getDescription().cStr()).contains("compatibility date"), "wrong policy error");
   }
+}
+
+void delayedBinds() {
+  RuntimeConsumers runtime;
+  auto a = loaded("a", 1, 128);
+  auto old = runtime.publish(a, {}).front()->revision;
+  auto retired = std::weak_ptr(old);
+  std::vector<RuntimeRequest> requests;
+  for (unsigned i = 0; i < 100; ++i)
+    requests.emplace_back(runtime, RuntimeRoute{a, "app"}, RequestTenants{a, {}});
+  runtime.publish(loaded("a", 2, 256), {});
+  old.reset();
+  std::set<const RuntimeRevision*> indexes;
+  for (auto& request : requests) {
+    auto result = runtime.bind(request, {}, [](const auto& key, const auto&) { return key.name; });
+    check(result.source.revision == retired.lock(), "delayed bind rebuilt index");
+    indexes.insert(result.source.revision.get());
+  }
+  check(indexes.size() == 1, "shared snapshot used multiple indexes");
+  requests.clear();
+  check(retired.expired(), "retired index leaked");
 }
 
 void changes() {
@@ -226,6 +257,11 @@ void changes() {
   check(runtime.current("c") == unrelated && !runtime.current("cold"), "unrelated tenant touched");
   check(runtime.maxNamedMemoryMiB() == 256, "maximum");
   auto before = runtime.current("a");
+  auto provider = runtime.current("b");
+  auto recheck = loaded("b", 1, 256);
+  check(runtime.retain(recheck) == provider->revision, "same revision rebuilt index");
+  check(runtime.publish(loaded("b", 1, 256), callers).empty() && runtime.current("b") == provider &&
+      runtime.current("a") == before && before->error == "retry" && before->retry, "identical read reset retry");
   runtime.evict("b");
   check(runtime.current("a") == before, "eviction looked like deletion");
   check(runtime.maxNamedMemoryMiB() == 256, "duplicate maximum lost");
@@ -236,6 +272,55 @@ void changes() {
   runtime.evict("a");
   runtime.evict("c");
   check(runtime.maxNamedMemoryMiB() == 0 && !runtime.finish(unrelated, {}, false), "late eviction reply");
+}
+
+void updateOrders() {
+  enum Event { REPLACE, RETARGET, EVICT, FINISH };
+  std::array order{REPLACE, RETARGET, EVICT, FINISH};
+  const std::vector<std::string> callers{"a"};
+  unsigned count = 0;
+  do {
+    ++count;
+    RuntimeConsumers runtime;
+    auto a = loaded("a", 1, 64);
+    a->manifest.outbound = TenantOutbound{"b/app", "entry"};
+    runtime.publish(loaded("b", 1, 64), {});
+    auto ticket = runtime.publish(a, {}).front();
+    bool resident = true, retargeted = false, original = true;
+    for (auto event : order) {
+      switch (event) {
+        case REPLACE: {
+          auto work = runtime.publish(loaded("b", 2, 128), callers);
+          check(work.size() == (resident && !retargeted ? 2u : 1u), "refresh followed stale attachment");
+          original = false;
+          break;
+        }
+        case RETARGET: {
+          auto newer = loaded("a", 2, 64);
+          newer->manifest.outbound = TenantOutbound{"c/app", "entry"};
+          runtime.publish(newer, {});
+          retargeted = resident = true;
+          original = false;
+          break;
+        }
+        case EVICT:
+          runtime.evict("a");
+          resident = original = false;
+          break;
+        case FINISH:
+          check(runtime.finish(ticket, "late", true) == original, "late completion changed a replacement");
+          break;
+      }
+      auto current = runtime.current("a");
+      check(bool(current) == resident, "completion restored evicted caller");
+      if (current) {
+        auto& m = current->revision->view()->manifest;
+        check(m.outbound->worker == (retargeted ? "c/app" : "b/app") &&
+            (original || (!current->retry && !current->error)), "stale callback or target");
+      }
+    }
+  } while (std::next_permutation(order.begin(), order.end()));
+  check(count == 24, "incomplete update schedules");
 }
 
 void versions() {
@@ -377,7 +462,7 @@ void unnamed() {
   auto cap = generationCap(0, runtime.maxNamedMemoryMiB(), 1024);
   auto a = loaded("a", 1, 0);
   runtime.publish(a, {});
-  auto request = PendingPlacement::admit(catalog, RuntimeRequest({a, "app"}, {a, {}}));
+  auto request = PendingPlacement::admit(catalog, RuntimeRequest(runtime, {a, "app"}, {a, {}}));
   check(request != nullptr, "resident request refused");
   GenerationGate gate(5000);
   check(cap == 128 && request->requiredMiB(0, 1024) == 0, "unset requirement became sandbox maximum");
@@ -394,11 +479,12 @@ void unnamed() {
 void placement() {
   Access catalog;
   GenerationGate gate(5000);
-  auto a = view("a"), b = view("b");
+  RuntimeConsumers runtime;
+  auto a = loaded("a", 1, 0), b = loaded("b", 1, 0);
   a->manifest.outbound = TenantOutbound{"b/app", "entry"};
   a->manifest.defaultLimits.memoryMiB = 384;
   {
-    auto held = PendingPlacement::admit(catalog, RuntimeRequest({a, "app"}, {a, b}));
+    auto held = PendingPlacement::admit(catalog, RuntimeRequest(runtime, {a, "app"}, {a, b}));
     check(catalog.held["a"] == 1 && catalog.held["b"] == 1, "missing placement pin");
     const uint32_t small[] = {128};
     auto needed = held->requiredMiB(64, 256);
@@ -414,7 +500,7 @@ void placement() {
   }
   check(!catalog.held["a"] && !catalog.held["b"], "leaked placement pin");
   a->manifest.workers.at("app").active->limits.memoryMiB = 512;
-  auto override = PendingPlacement::admit(catalog, RuntimeRequest({a, "app"}, {a, b}));
+  auto override = PendingPlacement::admit(catalog, RuntimeRequest(runtime, {a, "app"}, {a, b}));
   check(override && override->requiredMiB(64, 1024) == 512, "Worker override lost");
   for (uint32_t retry : {0u, 1u, 5000u}) {
     GenerationGate boundary(retry);
@@ -698,13 +784,14 @@ void coldPolicy(kj::WaitScope& wait) {
   auto source = std::get<Tenant>(catalog.byId("a").wait(wait));
   auto policy = std::get<Tenant>(catalog.byId("b").wait(wait));
   check(catalog.loadedIds() == std::vector<std::string>{"b", "default"}, "cold policy did not evict source");
-  RuntimeRequest ready({source, "app"}, {source, policy});
+  RuntimeConsumers runtime;
+  RuntimeRequest ready(runtime, {source, "app"}, {source, policy});
   const uint32_t running[] = {128};
   GenerationGate gate(5000);
   check(gate.check(0, 100, 128, running, 64, false) == Placement::COVERED, "expected covering slot");
   check(!PendingPlacement::admit(catalog, ready), "evicted source admitted");
   auto again = std::get<Tenant>(catalog.byId("a").wait(wait));
-  check(!PendingPlacement::admit(catalog, RuntimeRequest({again, "app"}, {again, policy})),
+  check(!PendingPlacement::admit(catalog, RuntimeRequest(runtime, {again, "app"}, {again, policy})),
       "evicted provider admitted");
   catalog.evict();
   check(catalog.loadedIds() == std::vector<std::string>{"default"}, "failed second pin leaked source");
@@ -745,10 +832,12 @@ void coldTraffic(kj::WaitScope& wait, unsigned count) {
   auto asset = std::get<RuntimeRoute>(two.wait(wait));
   check(direct.source == asset.source && direct.source->manifest.revision == 2, "missed concurrent edit");
   check(store.reads == std::vector<std::string>{"default", "a", "a"}, "unrelated read on edit");
+  RuntimeConsumers runtime;
+  runtime.publish(direct.source, {});
   unsigned resolved = 0;
   using Reply = std::variant<RequestTenants, std::string>;
   auto prepare = [&](RuntimeSelection selection) {
-    return prepareRuntimeRequest<std::string>(std::move(selection),
+    return prepareRuntimeRequest<std::string>(runtime, std::move(selection),
         [&](Lookup selected) -> kj::Promise<Reply> {
       if (std::holds_alternative<LookupError>(selected)) return Reply{std::string("route")};
       ++resolved;
@@ -759,7 +848,7 @@ void coldTraffic(kj::WaitScope& wait, unsigned count) {
       std::get<std::string>(prepare(LookupError::STORAGE_UNAVAILABLE)) == "route" && resolved == 0,
       "resolution on refusal");
   auto ready = std::get<RuntimeRequest>(prepare(direct));
-  auto refused = prepareRuntimeRequest<std::string>(direct,
+  auto refused = prepareRuntimeRequest<std::string>(runtime, direct,
       [](Lookup selected) -> kj::Promise<Reply> {
     check(std::holds_alternative<Tenant>(selected), "lost winner");
     return Reply{std::string("policy")};
@@ -800,6 +889,8 @@ int main() {
   boundPair();
   policyChecks();
   changes();
+  delayedBinds();
+  updateOrders();
   versions();
   forwardedLabels();
   placement();
