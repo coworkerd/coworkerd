@@ -56,10 +56,16 @@ bool sameRevision(const Tenant& a, const Tenant& b) {
 
 RuntimeRequest::RuntimeRequest(const RuntimeConsumers& runtime, RuntimeRoute selected,
     RequestTenants resolved, Revision selectedIndex)
-    : pair(std::move(resolved)), name(std::move(selected.worker)) {
+    : locks(std::move(selected.forwarded)), pair(std::move(resolved)), name(std::move(selected.worker)) {
   KJ_REQUIRE(pair.source != nullptr && pair.source == selected.source, "source changed during resolution");
   const auto& source = pair.source->manifest;
-  KJ_REQUIRE(source.workers.contains(name), "missing selected Worker");
+  if (locks) {
+    auto id = workerFullId(source.tenantId, name);
+    auto pin = locks->find(id);
+    KJ_REQUIRE(pin != locks->end() && pin->second.workerId == id, "missing forwarded Worker pin");
+  } else {
+    KJ_REQUIRE(source.workers.contains(name), "missing selected Worker");
+  }
   KJ_REQUIRE(source.outbound.has_value() == pair.outbound.has_value(), "incomplete policy resolution");
   if (source.outbound) {
     const auto& target = *pair.outbound;
@@ -163,6 +169,9 @@ RuntimeClosure bindRuntime(Revision revision, std::string worker, WorkerLimits n
   auto logs = std::make_shared<RuntimeLogs>(RuntimeLogs{
       m.tenantId, m.quotas.logLinesPerSecond, m.quotas.logBufferBytes, {}});
   RuntimeClosure result{revision, {}, logs, {}, {}};
+  // Missing Workers have no local overrides or secrets. Only a verified
+  // pin can supply their definition. Never insert them into the view.
+  const state::Worker absent;
   std::vector<std::string> pending{workerFullId(m.tenantId, worker)};
   while (!pending.empty()) {
     auto id = std::move(pending.back());
@@ -170,8 +179,11 @@ RuntimeClosure bindRuntime(Revision revision, std::string worker, WorkerLimits n
     if (result.workers.contains(id)) continue;
     KJ_REQUIRE(tenantOf(id) == m.tenantId, "foreign binding");
     const auto name = workerNameOf(id);
-    const auto& w = m.workers.at(name);
+    KJ_REQUIRE(result.workers.size() < MAX_DEPLOYMENT_CLOSURE, "binding closure too large");
     const auto pin = pins.find(id);
+    KJ_REQUIRE(pins.empty() || pin != pins.end(), "incomplete forwarded closure");
+    auto found = m.workers.find(name);
+    const auto& w = found == m.workers.end() ? absent : found->second;
     KJ_REQUIRE(pin != pins.end() || w.active.has_value(), "inactive binding target");
     auto label = pin != pins.end() ? pin->second.versionId : w.active->versionId;
     auto v = revision->version(name, label);
@@ -227,7 +239,7 @@ Revision RuntimeConsumers::retain(const Tenant& view) const {
 }
 
 bool RuntimeTrial::current(const RuntimeConsumers& runtime) const {
-  if (!base || !proposed.source || !sameRevision(base->view(), proposed.source)) return false;
+  if (!base || !proposed.source || proposed.forwarded || !sameRevision(base->view(), proposed.source)) return false;
   auto ticket = runtime.current(base->view()->manifest.tenantId);
   if (!ticket || ticket->revision != base) return false;
   const auto& workers = proposed.source->manifest.workers;
@@ -236,8 +248,9 @@ bool RuntimeTrial::current(const RuntimeConsumers& runtime) const {
 }
 
 RuntimeExecution RuntimeConsumers::bind(const RuntimeRequest& request, WorkerLimits node,
-    const OpenSecret& open, const VersionPins& pins,
-    const state::ReadContent& read) const {
+    const OpenSecret& open, const state::ReadContent& read) const {
+  const VersionPins empty;
+  const auto& pins = request.locks ? *request.locks : empty;
   const auto& views = request.views();
   auto& source = request.sourceIndex;
   RuntimeExecution result{bindRuntime(source, request.worker(), node, open, pins, read), {}};
@@ -360,9 +373,10 @@ PendingPlacement::PendingPlacement(TenantAccess& catalog, RuntimeRequest request
 }
 
 uint32_t PendingPlacement::requiredMiB(uint32_t nodeMiB, uint32_t sandboxMiB) const {
-  const auto& active = prepared.definition().active;
-  KJ_REQUIRE(active.has_value(), "placement requires an active Worker");
-  uint32_t limit = active->limits.memoryMiB;
+  auto worker = prepared.definition();
+  const auto* active = worker && worker->active ? &*worker->active : nullptr;
+  KJ_REQUIRE(active || prepared.forwarded(), "placement requires an active Worker or pin");
+  uint32_t limit = active ? active->limits.memoryMiB : 0;
   if (!limit) limit = prepared.views().source->manifest.defaultLimits.memoryMiB;
   if (!limit) limit = nodeMiB;
   // A sandbox ceiling bounds a named minimum. It never creates one.

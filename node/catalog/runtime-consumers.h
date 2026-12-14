@@ -24,6 +24,8 @@ std::string runtimeHostname(std::string authority);
 struct RuntimeRoute {
   Tenant source;
   std::string worker;
+  // Forwarded calls retain the complete table from the sending revision.
+  SharedVersionPins forwarded = {};
 };
 using RouteLookup = std::function<kj::Promise<Lookup>(std::string, std::string)>;
 using RuntimeSelection = std::variant<RuntimeRoute, LookupError>;
@@ -42,11 +44,18 @@ public:
       Revision selectedIndex = {});
   const RequestTenants& views() const { return pair; }
   const std::string& worker() const { return name; }
-  const state::Worker& definition() const { return pair.source->manifest.workers.at(name); }
+  // A forwarded Worker can predate its first appearance on this node.
+  const state::Worker* definition() const {
+    const auto& workers = pair.source->manifest.workers;
+    auto it = workers.find(name);
+    return it == workers.end() ? nullptr : &it->second;
+  }
+  bool forwarded() const { return bool(locks); }
 
 private:
   friend class RuntimeConsumers;
   Revision sourceIndex, policyIndex;
+  SharedVersionPins locks;
   RequestTenants pair;
   std::string name;
 };
@@ -128,7 +137,6 @@ public:
   RuntimeTicket current(const std::string& id) const;
   Revision retain(const Tenant&) const;
   RuntimeExecution bind(const RuntimeRequest&, WorkerLimits node, const OpenSecret&,
-      const VersionPins& pins = {},
       const state::ReadContent& read = {}) const;
   bool finish(const RuntimeTicket&, std::optional<std::string> error, bool retry);
   uint32_t maxNamedMemoryMiB() const;

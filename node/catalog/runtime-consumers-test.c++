@@ -142,7 +142,7 @@ void lifetime(kj::WaitScope& wait) {
     auto callback = [prepared = RuntimeRequest(runtime, std::move(selected), {a, b})] {
       return prepared.views().source->manifest.revision == 1 &&
           (*prepared.views().outbound)->manifest.revision == 1 &&
-          prepared.definition().active->versionId == "v";
+          prepared.definition()->active->versionId == "v";
     };
     a = view("a", 2);
     b = view("b", 3);
@@ -347,7 +347,7 @@ void versions() {
     check(root.limits == WorkerLimits{9, 64, 4, 20} && root.secrets.at("SETTING") == "1", "retained inputs");
     auto package = saved->content({"a", state::CodeKey::PACKAGE, root.pin.contentHash});
     check(package && !saved->content({"b", state::CodeKey::PACKAGE, root.pin.contentHash}), "foreign package");
-    VersionPins pins{{"a/app", root.pin}};
+    VersionPins pins{{"a/app", root.pin}, {"a/child", retained.workers.at("a/child").pin}};
     auto forwarded = bindRuntime(fresh, "app", {}, open, pins);
     const auto& current = forwarded.workers.at("a/app");
     check(current.pin == root.pin && current.limits.memoryMiB == 256 &&
@@ -439,6 +439,66 @@ void trialInputs(kj::WaitScope& wait, const Tenant& old, const Tenant& next) {
   }
 }
 
+void forwardedWorkers(kj::WaitScope& wait) {
+  RuntimeConsumers runtime;
+  auto old = loaded("a", 7, 128);
+  auto next = loaded("a", 8, 128);
+  auto objects = std::make_shared<std::vector<state::CodeObject>>(*next->content);
+  next->content = objects;
+  auto add = [&](std::string name, std::string child) {
+    VersionDefinition def;
+    def.versionId = "added";
+    def.mainModule = "main.js";
+    def.compatibilityDate = "2026-01-01";
+    def.contentHash = objects->at(1).key.hash;
+    if (!child.empty()) def.bindings = {{"NEXT", "a/" + child, "run"}};
+    auto code = state::definition("a", name, def);
+    objects->push_back(code);
+    auto& w = next->manifest.workers[name];
+    w.versions["added"] = {code.key.hash, 8};
+    w.active = ManifestPointer{"added", code.key.hash, {}};
+  };
+  add("app", "added");
+  add("added", "");
+  auto open = [](const auto&, const auto&) -> std::optional<std::string> {
+    throw std::runtime_error("unexpected secret");
+  };
+  auto eight = std::make_shared<RuntimeRevision>(next);
+  auto root = bindRuntime(eight, "app", {}, open);
+  auto locks = std::make_shared<VersionPins>();
+  for (const auto& [id, worker] : root.workers) locks->emplace(id, worker.pin);
+  auto seven = runtime.publish(old, {}).front()->revision;
+  auto read = [&](const state::CodeKey& key) -> std::optional<state::CodeObject> {
+    for (const auto& object : *objects) if (object.key == key) return object;
+    return {};
+  };
+  auto call = bindRuntime(seven, "app", {}, open, *locks, read);
+  check(call.workers.size() == 2 && call.definition("a/added").versionId == "added",
+      "newly introduced child unavailable");
+  using Reply = std::variant<RequestTenants, std::string>;
+  auto prepared = prepareRuntimeRequest<std::string>(runtime, RuntimeRoute{old, "added", locks},
+      [](Lookup source) -> kj::Promise<Reply> {
+    return Reply{RequestTenants{std::get<Tenant>(source), {}}};
+  }).wait(wait);
+  Access catalog;
+  auto placement = PendingPlacement::admit(catalog, std::get<RuntimeRequest>(std::move(prepared)));
+  check(placement && placement->requiredMiB(64, 1024) == 128, "missing root lost tenant limit");
+  auto forwarded = runtime.bind(placement->request(), {}, open, read);
+  const auto& added = forwarded.source.workers.at("a/added");
+  check(added.pin == locks->at("a/added") && added.limits.memoryMiB == 128 &&
+      added.secrets.empty(), "missing root not bound from pin");
+  try {
+    RuntimeRequest missing(runtime, {old, "added"}, {old, {}});
+    throw std::runtime_error("unlocked missing root accepted");
+  } catch (const kj::Exception&) {}
+  try {
+    bindRuntime(seven, "app", {}, open, {{"a/app", locks->at("a/app")}}, read);
+    throw std::runtime_error("incomplete forwarded closure accepted");
+  } catch (const kj::Exception&) {}
+  check(!old->manifest.workers.contains("added") && !seven->version("added", "added"),
+      "forwarding installed a Worker");
+}
+
 void forwardedLabels(kj::WaitScope& wait) {
   auto old = loaded("a", 7, 128);
   auto next = loaded("a", 8, 128);
@@ -481,7 +541,8 @@ void forwardedLabels(kj::WaitScope& wait) {
   };
   verify(trial, false);
   verify(active, true);
-  verify(bindRuntime(eight, "app", {}, open, {{"a/app", before}}), false);
+  VersionPins prior{{"a/app", before}, {"a/child", trial.workers.at("a/child").pin}};
+  verify(bindRuntime(eight, "app", {}, open, prior), false);
   unsigned reads = 0;
   auto fetch = [&](const state::CodeKey& key) -> std::optional<state::CodeObject> {
     ++reads;
@@ -501,7 +562,7 @@ void forwardedLabels(kj::WaitScope& wait) {
   std::erase_if(*remaining, [&](const auto& o) { return o.key.hash == before.definitionHash; });
   removed->content = remaining;
   auto nine = runtime.publish(removed, {}).front()->revision;
-  verify(bindRuntime(nine, "app", {}, open, {{"a/app", before}}, fetch), false);
+  verify(bindRuntime(nine, "app", {}, open, prior, fetch), false);
   check(reads == 4 && !nine->version("app", "v"), "retired label reinstalled or cached bytes reread");
 
   for (auto kind : {state::CodeKey::DEFINITION, state::CodeKey::PACKAGE, state::CodeKey::MODULE}) {
@@ -1033,6 +1094,7 @@ int main() {
   versions();
   placement();
   forwardedLabels(wait);
+  forwardedWorkers(wait);
   unnamed();
   coldPolicy(wait);
   ownedReloads(wait);
