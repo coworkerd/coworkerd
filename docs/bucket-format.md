@@ -367,6 +367,14 @@ can still target 8 if 7 remains the last claim. It draws a new number. If the
 old create wins, its number cannot satisfy the new manifest.
 The manifest comes first and the claim last.
 
+The hostname and sequence come from the key. The claim body has these JSON fields.
+
+| Field | Value |
+| --- | --- |
+| `format` | Number 1 for this claim encoding |
+| `tenantId` | The tenant id string of section 8 |
+| `number` | A nonempty string carrying the random claim number, identical to the one in the manifest |
+
 1. To add a hostname, read the claim with the largest sequence k, then the manifest of the tenant it names (in
    this order). Refuse if another tenant holds the hostname under section 5, rule 3.
 2. Commit a manifest revision that lists the hostname with a new random claim number and sequence k + 1.
