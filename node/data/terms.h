@@ -38,7 +38,7 @@ struct TermRecord {
   bool operator==(const TermRecord&) const = default;
 };
 enum class Start { OPEN, VOID };
-// The owner gave up this term and uploaded everything it held of it.
+// The owner gave up this term after meeting the handover obligations.
 // A successor can skip this term's partner round (§§6.1, 6.3).
 struct Release {
   Shard shard;
@@ -261,7 +261,10 @@ public:
   // Safe to repeat. Settle admitted work and publish all live records.
   // For a permanently deleted facet verify its exact mark and complete
   // durable settlement instead (§6.1). A pending request is insufficient.
-  // A resumed drain waits for the same proof.
+  // On restart verify this holder's durable settlement through the
+  // last admitted position of that database and term, with the stream
+  // closed and exposure evidence intact. Live siblings still require
+  // publication. A resumed drain waits for the same proof.
   virtual kj::Promise<void> uploadAll(TermRecord) = 0;
 };
 

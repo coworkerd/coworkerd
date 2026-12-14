@@ -419,6 +419,108 @@ bool placed(const Object& object, const Shard& shard) {
   return object.namespaceId == shard.namespaceId && shardOf(object.objectId, 1024) == shard.number;
 }
 
+// The returning holder's adapter writes the release. Rebuild it from
+// durable evidence after a lost reply. The successor sees only the bucket.
+void restartedSoleHolder(kj::WaitScope& wait) {
+  struct Position {
+    std::string holder;
+    Database database;
+    Term term;
+    uint64_t through;
+
+    bool covers(const Position& last) const {
+      return holder == last.holder && database == last.database && term == last.term && through == last.through;
+    }
+  };
+  struct Disk {
+    std::optional<Position> settlement;
+    bool closed = false, exposureRecorded = false;
+  };
+  struct Holder {
+    Disk& disk;
+    Bucket& bucket;
+    kj::Promise<void> settleAndLoseReply(Position last) {
+      disk.closed = true;
+      disk.exposureRecorded = true;
+      disk.settlement = last;
+      return KJ_EXCEPTION(FAILED, "settlement reply lost");
+    }
+    bool release(const Position& facet, const Position& root, const std::optional<FacetKey>& mark,
+        const std::optional<Position>& published) {
+      if (!mark || !mark->deleted || mark->database != facet.database) return false;
+      if (!disk.closed || !disk.exposureRecorded || !disk.settlement || !disk.settlement->covers(facet)) return false;
+      if (!published || !published->covers(root)) return false;
+      return bucket.releases.insert(facet.term.number).second;
+    }
+  };
+
+  auto old = proposal(A);
+  auto next = proposal(B, {}, &old);
+  Bucket bucket;
+  bucket.seed(old);
+  Client successor(bucket);
+  Replies replies;
+  auto acquire = [&] { return takeOver(successor, replies, next, {B}, {}).wait(wait); };
+  check(acquire().status == Takeover::WAITING, "opened without the sole holder");
+  Object object{SHARD.namespaceId, objectId('a')};
+  Position facet{A.nodeId, {object, 7}, {WRITE_GENERATION, old.number}, 9};
+  Position root{A.nodeId, {object, 0}, facet.term, 12};
+  FacetKey mark{facet.database, true};
+  Disk disk;
+  {
+    Holder first{disk, bucket};
+    auto error = kj::runCatchingExceptions([&] { first.settleAndLoseReply(facet).wait(wait); });
+    check(error != kj::none && disk.settlement && bucket.releases.empty(), "missing lost settlement reply");
+  }
+  auto blocked = [&](const std::optional<Position>& proof, const std::optional<FacetKey>& found,
+                     const std::optional<Position>& live, const char* why) {
+    Disk recovered = disk;
+    recovered.settlement = proof;
+    Holder restarted{recovered, bucket};
+    check(!restarted.release(facet, root, found, live) && bucket.releases.empty() &&
+        acquire().status == Takeover::WAITING && !bucket.starts.contains(next.number), why);
+  };
+  // Hold every other input valid for each mismatch, including the live root.
+  auto bad = facet;
+  bad.term.number++;
+  blocked(bad, mark, root, "wrong settlement term released the shard");
+  bad = facet;
+  --bad.through;
+  blocked(bad, mark, root, "short settlement released the shard");
+  bad = facet;
+  bad.term.generation++;
+  blocked(bad, mark, root, "wrong generation released the shard");
+  bad = facet;
+  bad.holder = B.nodeId;
+  blocked(bad, mark, root, "another holder supplied settlement");
+  for (auto other : {Database{object, 8}, Database{{SHARD.namespaceId, objectId('b')}, 7},
+           Database{{std::string(64, 'b'), object.objectId}, 7}}) {
+    bad = facet;
+    bad.database = other;
+    blocked(bad, mark, root, "another database supplied settlement");
+    blocked(facet, FacetKey{other, true}, root, "another database supplied the permanent mark");
+  }
+  blocked({}, mark, root, "mark alone released the shard");
+  blocked(facet, {}, root, "missing permanent mark");
+  blocked(facet, FacetKey{facet.database, false}, root, "facet registration replaced the permanent mark");
+  blocked(facet, mark, {}, "settlement discharged the live sibling");
+  bad = root;
+  --bad.through;
+  blocked(facet, mark, bad, "short live publication released the shard");
+  bad = root;
+  bad.database = facet.database;
+  blocked(facet, mark, bad, "facet publication substituted for the live root");
+  disk.closed = false;
+  blocked(facet, mark, root, "reopened stream released the shard");
+  disk.closed = true;
+  disk.exposureRecorded = false;
+  blocked(facet, mark, root, "lost exposure evidence released the shard");
+  disk.exposureRecorded = true;
+  Holder restarted{disk, bucket};
+  check(restarted.release(facet, root, mark, root) && bucket.releases.contains(old.number) &&
+      acquire().status == Takeover::OPEN && replies.asked.empty(), "complete handover did not unblock successor");
+}
+
 struct Pages: PagedTermPartners {
   Pages(): PagedTermPartners(placed) {}
   std::string invalid;
@@ -2268,6 +2370,7 @@ int main() {
     acquisition(wait);
     walk(wait);
     soleHolder(wait);
+    restartedSoleHolder(wait);
     paging(wait);
     changes(wait);
     numericTokens();
