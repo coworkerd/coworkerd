@@ -13,15 +13,31 @@
 namespace coworkerd::state {
 
 enum class RouteWriter { API, TOOL };
-enum class RouteError { RESERVED_TENANT, UNCLAIMED_HOST, WRONG_PREFIX };
+enum class RouteError { RESERVED_TENANT, UNCLAIMED_HOST, WRONG_PREFIX, INVALID_ROUTE, DUPLICATE_ROUTE };
 
-// Supply fake latest claims, including a stale pair and a pending add.
-// A manifest entry alone cannot route a request. On the default host match
-// a complete first path segment, so /app2 cannot stand in for /app.
+// Paths are the path component, without the query. Hosts are canonical
+// (bucket format §4). Supply the latest claims, never manifest entries
+// presented as claims. A late read cannot supersede a larger sequence.
 std::optional<std::string> pathTenant(std::string_view path);
 std::optional<RouteError> checkRoute(RouteWriter, const Manifest&, const ManifestRoute&,
-    std::string_view defaultHost, std::span<const Claim> verified);
+    std::string_view defaultHost, std::span<const Claim> verified, bool pathRouting = true);
+std::optional<RouteError> checkRoutes(RouteWriter, const Manifest&, std::string_view defaultHost,
+    std::span<const Claim> verified, bool pathRouting = true);
 bool activeRoute(const Manifest&, const ManifestRoute&, std::string_view defaultHost,
-    std::span<const Claim> verified);
+    std::span<const Claim> verified, bool pathRouting = true);
+
+// The catalog supplies the holder, or the path tenant and default. A
+// missing tenant contributes no candidate. Re-evaluate against the current
+// snapshot on publication or invalidation. No global route table is needed.
+struct RouteCandidate {
+  const Manifest& manifest;
+  std::span<const Claim> verified;
+};
+struct RouteMatch {
+  std::string tenantId, worker;
+  bool operator==(const RouteMatch&) const = default;
+};
+std::optional<RouteMatch> selectRoute(std::string_view host, std::string_view path,
+    std::span<const RouteCandidate> candidates, std::string_view defaultHost, bool pathRouting = true);
 
 }  // namespace coworkerd::state
