@@ -21,16 +21,24 @@ struct RequestTenants {
 };
 using ResolvedTenants = std::variant<RequestTenants, LookupError>;
 
-// Fake cold, missing or updated providers through TenantAccess. Hold one
-// request across refresh, replace an attachment and evict a consumer.
-// Only loaded dependents of the changed provider should be recomputed.
+// One event loop. TenantAccess outlives this object and its outstanding
+// calls. Keep the returned pair through the request's last use. Dispatch
+// still owns invocation roles, admission, secret opening and depth checks.
 class Dependencies {
 public:
   explicit Dependencies(TenantAccess&);
   ~Dependencies();
+  // Pass the selected source once. Only an unattached source succeeds
+  // without outbound. Here NOT_FOUND denotes an absent or invalid required
+  // policy (WORKER_INVALID at admission), never a route miss.
   kj::Promise<ResolvedTenants> resolve(Tenant source);
   std::vector<std::string> dependents(const std::string& providerId) const;
+  // After the catalog applies a change or a periodic recheck, recompute
+  // this provider's loaded dependents. Uncertain reads fail the promise.
   kj::Promise<void> refresh(std::string providerId);
+  // Drop the outgoing attachment when a caller leaves or is replaced.
+  // Provider eviction also fences its pending reads. Other loaded callers
+  // still require that provider and can reload it on demand.
   void evicted(const std::string& tenantId);
 
 private:
