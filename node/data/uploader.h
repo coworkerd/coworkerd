@@ -51,9 +51,13 @@ public:
   // log. No database file write or prune until the cut is answered (§6.5).
   // An answered earlier cut suffices only for this process with unbroken
   // ownership across partner changes. Restart and release both require a new cut.
+  // When queried about a prior term, return true only for the exact term
+  // of the cut this process remembers answering under that ownership.
   virtual bool cutAnswered(const Database&, Term) const = 0;
   virtual bool prefixInBucket(const Database&, Term, uint64_t through) const = 0;
   virtual kj::Promise<void> ensureHint(AlarmHint) = 0;
+  // Expose only a contiguous publishable prefix. A facet's records stay
+  // unavailable until its exact registration is confirmed.
   virtual void commits(const FileKey&, const std::function<void(const Commit&)>&) = 0;
   // Budget pressure evicts local logs before databases. Fetch misses from
   // the bucket. Cache eviction cannot invalidate the unmerged file list.
@@ -70,7 +74,8 @@ public:
   // of namespace deletion. A missing term fails latest just like replacement.
   virtual bool leaseValid(Term) const = 0;
   virtual kj::Promise<bool> latest(Term) = 0;
-  // Deliver exact coverage only on the store's answer under a live epoch.
+  // Deliver exact coverage only on the store's answer under a live epoch,
+  // including new contiguous files found by a completed snapshot listing.
   // A late completion cannot confirm commits for a replaced owner.
   virtual void published(const FileKey&) = 0;
   // Require positive evidence of expiry and inactivity for this exact id.
