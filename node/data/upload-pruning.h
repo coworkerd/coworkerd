@@ -2,6 +2,8 @@
 
 #include "uploader.h"
 
+#include <algorithm>
+#include <functional>
 #include <map>
 
 namespace coworkerd::data {
@@ -11,9 +13,38 @@ namespace coworkerd::data {
 struct PruningProgress {
   std::optional<bool> validChain;
   size_t cutComparisons = 0;
-  // Positive retention only. Seed from the same complete scan as the
-  // planner, keeping one version per merge or snapshot and no log pages.
-  // A disengaged value defers this exact name for the rest of this sweep.
+  // Store one line per candidate term, even if the capture contains
+  // more terms than fit in memory. A snapshot fences every candidate
+  // strictly below it, so round its term up to the next candidate.
+  std::map<Term, uint64_t> snapshotEnds;
+  uint64_t aboveLast = UINT64_MAX;
+  void startPage(const ReplacementFiles& candidates) {
+    snapshotEnds.clear();
+    aboveLast = UINT64_MAX;
+    for (const auto& ref : candidates) snapshotEnds.try_emplace(ref.file.term, UINT64_MAX);
+  }
+  void noteBoundary(const File& file) {
+    if (file.kind != File::SNAPSHOT) return;
+    auto at = snapshotEnds.lower_bound(file.term);
+    auto& end = at == snapshotEnds.end() ? aboveLast : at->second;
+    end = std::min(end, file.end);
+  }
+  void finishPage() {
+    uint64_t limit = aboveLast;
+    for (auto i = snapshotEnds.rbegin(); i != snapshotEnds.rend(); ++i) {
+      limit = std::min(limit, i->second);
+      i->second = limit;
+    }
+  }
+  uint64_t snapshotLimit(Term term) const {
+    auto at = snapshotEnds.upper_bound(term);
+    return at == snapshotEnds.end() ? aboveLast : at->second;
+  }
+
+  // Seed from the same captured scan, keeping versions for the page's
+  // witnesses. Carry forward overlapping entries, including a disengaged
+  // value deferring that name. Even at zero retention a known version
+  // change invalidates the proof.
   std::map<std::string, std::optional<ListedObject>> versions;
 };
 
@@ -31,15 +62,28 @@ struct PruningContext {
   PruningProgress* progress = nullptr;  // omit for a single independent page
 };
 
-// Pass one listing page at a time. Seed carry with the verified complete
-// plan's linked cuts, the owner's answered cut and any selected covers.
-// Keep carry only for this sweep. A new sweep must observe fresh page dates.
+// For each victim page seed a fresh carry with the same verified chain
+// and answered cut. Feed all captured merges and snapshots through
+// ReplacementFiles::forPage, including those not selected for replay.
+// A direct publication can instead supply its single cover. Require timed
+// evidence for the entire range even at zero retention. Discard progress
+// on failure or completion of this sweep.
 kj::Promise<void> pruneUploads(PruningContext, std::vector<ListedObject> page, CoverageState& carry);
+// A single small log exceeded the page budget. Replay the same captured
+// covers and their versions into each scoped query. With null progress
+// only check capacity, without probes or deletes. A logical subrange is
+// never used as an object name.
+using ReplayCovers = std::function<void(CoverageState&, std::span<const ListedFile>)>;
+kj::Promise<void> pruneWideLog(PruningContext, ListedFile, const CoverageState& boundaries, ReplayCovers);
+
 // The caller serializes opening and deletion, drains admitted work and
 // keeps unresolved requests closed across eviction and partner changes.
 kj::Promise<void> removeFacet(PruningContext);
 // Supply the verified successor cut or its covering snapshot from the
-// opener's directory scan. This operation never deletes the directory.
+// opener's directory scan. Resolve requests before choosing the first
+// cut. A boundary from this term requires an already answered cut, e.g.
+// when a request arrived after that choice. Cleanup cannot authorize a
+// cut, open the number or delete the directory.
 kj::Promise<void> removeExcludedFacetIntent(PruningContext, FacetIntentKey, File boundary);
 
 }  // namespace coworkerd::data

@@ -28,9 +28,30 @@ bool validLinks(const std::vector<File>& chain, PruningProgress& progress) {
   return true;
 }
 
-bool permitted(const Covered& pair, Term owner, const CoverageState& carry, PruningProgress& progress) {
-  const auto& old = pair.obsolete;
-  const auto& cover = pair.replacement.file;
+bool prepare(const PruningContext& s, CoverageState& carry, PruningProgress& progress) {
+  if (carry.retentionMs != s.retentionMs) {
+    carry.retentionMs = s.retentionMs;
+    carry.cursor.reset();
+  }
+  if (!progress.validChain) {
+    progress.validChain = validLinks(carry.cutChain, progress);
+    // Direct publications and unscoped callers supply the evidence
+    // here. For reduced pages the uploader already fed the full stream.
+    if (progress.snapshotEnds.empty()) {
+      progress.startPage(carry.replacements);
+      if (carry.snapshot) {
+        progress.snapshotEnds.try_emplace(carry.snapshot->file.term, UINT64_MAX);
+        progress.noteBoundary(carry.snapshot->file);
+      }
+      for (const auto& ref : carry.replacements) progress.noteBoundary(ref.file);
+      progress.finishPage();
+    }
+  }
+  return *progress.validChain;
+}
+
+bool permitted(const File& old, const File& cover, bool outsideChain,
+    Term owner, const CoverageState& carry, PruningProgress& progress) {
   const auto& chain = carry.cutChain;
   auto position = [&](Term term) {
     return std::lower_bound(chain.begin(), chain.end(), term, [&](const File& cut, Term t) {
@@ -39,7 +60,7 @@ bool permitted(const Covered& pair, Term owner, const CoverageState& carry, Prun
     });
   };
   if (old.term > owner || cover.term > owner) return false;
-  if (pair.outsideChain) {
+  if (outsideChain) {
     if (old.kind != File::CUT || cover.kind != File::CUT || old.term >= cover.term ||
         !carry.ownCut || carry.ownCut->file != cover || chain.empty() || chain.front() != cover) return false;
     // Replayed creates can restore the missing link AND its predecessors
@@ -49,13 +70,12 @@ bool permitted(const Covered& pair, Term owner, const CoverageState& carry, Prun
     auto linked = position(old.term);
     return linked == chain.end() || linked->term != old.term;
   }
-  if (cover.start > old.start || cover.end < old.end) return false;
+  if (old.kind != File::SMALL_LOG && (cover.start > old.start || cover.end < old.end)) return false;
   // The lowest higher cut also has the earliest boundary. A late file on
   // the wrong side of that line cannot replace any committed page.
   auto at = position(cover.term);
   if (at != chain.begin() && std::prev(at)->start <= cover.end) return false;
-  if (carry.snapshot && carry.snapshot->file.term > cover.term &&
-      carry.snapshot->file.end < cover.end) return false;
+  if (cover.end > progress.snapshotLimit(cover.term)) return false;
   switch (old.kind) {
     case File::SMALL_LOG:
       return cover.kind == File::MERGED_LOG || cover.kind == File::SNAPSHOT;
@@ -87,48 +107,119 @@ bool aged(const ListedObject& entry, uint64_t period) {
       entry.pageDateUnixMs - entry.lastModifiedUnixMs >= period;
 }
 
-kj::Promise<bool> confirmed(const PruningContext& s, PruningProgress& progress,
-    const Covered& pair, CoverageState& carry) {
-  FileKey replacement{s.db, pair.replacement.file};
+enum class Evidence { PRESENT, DEFER, RESELECT };
+
+kj::Promise<Evidence> confirmed(const PruningContext& s, PruningProgress& progress,
+    ListedFile witness, bool outsideChain, CoverageState& carry) {
+  FileKey replacement{s.db, witness.file};
   const auto name = key(replacement);
-  if (!s.retentionMs || pair.outsideChain) {
+  const bool clockKnown = witness.lastModifiedUnixMs && witness.pageDateUnixMs >= witness.lastModifiedUnixMs;
+  if (outsideChain || (!s.retentionMs && clockKnown)) {
     auto present = co_await s.store.probe(replacement);
-    co_return present && present->key == name;
+    if (!present || present->key != name) co_return Evidence::DEFER;
+    // Even when the period is zero a known version change invalidates
+    // the scan. A direct publication without clocks needs a LIST below.
+    auto prior = progress.versions.find(name);
+    if (prior != progress.versions.end() && (!prior->second || !sameVersion(*prior->second, *present)))
+      co_return Evidence::DEFER;
+    co_return Evidence::PRESENT;
   }
 
   auto [entry, first] = progress.versions.try_emplace(name);
   auto& version = entry->second;
+  bool changed = false;
+  auto adopt = [&] {
+    // A fresh clock can change both the age decision and the
+    // contributing intervals. Rebuild the planner's index before
+    // continuing from this victim. Ignore harmless Date advances
+    // when the same object was already old enough.
+    auto update = [&](ListedFile& ref) {
+      if (ref.file == replacement.file) {
+        ref.lastModifiedUnixMs = version->lastModifiedUnixMs;
+        ref.pageDateUnixMs = version->pageDateUnixMs;
+      }
+    };
+    changed = !clockKnown || witness.lastModifiedUnixMs != version->lastModifiedUnixMs;
+    // A reduced query discarded alternatives based on the original
+    // clocks. Only a new sweep can choose from the full set again.
+    if (changed && carry.collectionPeak()) {
+      version.reset();
+      changed = false;
+      return;
+    }
+    if (changed) {
+      carry.cursor.reset();
+      for (auto& ref : carry.replacements) update(ref);
+    }
+    for (auto slot : {&carry.snapshot, &carry.merged}) if (*slot) update(**slot);
+  };
   auto refresh = [&]() -> kj::Promise<void> {
     version.reset();
     auto item = co_await s.store.replacement(replacement);
-    if (item && item->key == name && item->lastModifiedUnixMs && item->pageDateUnixMs &&
+    if (item && item->key == name && item->lastModifiedUnixMs &&
+        item->pageDateUnixMs >= item->lastModifiedUnixMs &&
         !validator(item->etag).empty()) {
       version = std::move(item);
-      for (auto slot : {&carry.snapshot, &carry.merged}) {
-        if (*slot && (*slot)->file == replacement.file) {
-          (*slot)->lastModifiedUnixMs = version->lastModifiedUnixMs;
-          (*slot)->pageDateUnixMs = version->pageDateUnixMs;
-        }
-      }
+      adopt();
     }
   };
-  if (first) co_await refresh();
-  if (!version || !aged(*version, s.retentionMs)) co_return false;
+  if (first || (version && !aged(*version, 0))) co_await refresh();
+  else if (version && !clockKnown) adopt();
+  if (changed) co_return Evidence::RESELECT;
+  if (!version || !aged(*version, s.retentionMs)) co_return Evidence::DEFER;
   auto present = co_await s.store.probe(replacement);
   if (!present || present->key != name) {
     version.reset();
-    co_return false;
+    co_return Evidence::DEFER;
   }
-  if (!sameVersion(*version, *present)) {
+  // HEAD cannot distinguish two equal validators within one second.
+  // At the expiry edge even a 1 ms shift might matter. Require a fresh
+  // exact listing for that deletion unless the whole second is old enough.
+  const auto floor = version->lastModifiedUnixMs - version->lastModifiedUnixMs % 1000;
+  bool ambiguous = present->lastModifiedUnixMs == floor &&
+      version->pageDateUnixMs - floor - s.retentionMs < 999;
+  if (ambiguous || !sameVersion(*version, *present)) {
     // A different object cannot inherit this one's age. A second change
     // during the exact listing defers the name rather than looping.
     co_await refresh();
     if (!version || !sameVersion(*version, *present)) {
       version.reset();
-      co_return false;
+      co_return Evidence::DEFER;
     }
   }
-  co_return aged(*version, s.retentionMs);
+  if (changed) co_return Evidence::RESELECT;
+  co_return aged(*version, s.retentionMs) ? Evidence::PRESENT : Evidence::DEFER;
+}
+
+// Validate the entire proof before any I/O. Ordered intervals must extend
+// the inclusive prefix without gaps. Only small logs can combine covers.
+kj::Promise<Evidence> checkProof(const PruningContext& s, PruningProgress& progress,
+    Covered& pair, CoverageState& carry) {
+  if (pair.range == Retention::KEPT) co_return Evidence::DEFER;
+  const auto& old = pair.obsolete;
+  auto& proof = pair.contributors;
+  if (proof.empty() || (old.kind != File::SMALL_LOG && proof.size() != 1)) co_return Evidence::DEFER;
+  std::sort(proof.begin(), proof.end(), [](const auto& a, const auto& b) {
+    if (a.file.start != b.file.start) return a.file.start < b.file.start;
+    return a.file.end < b.file.end;
+  });
+  uint64_t through = old.start - 1;
+  for (const auto& witness : proof) {
+    const auto& file = witness.file;
+    if (!permitted(old, file, pair.outsideChain, s.term, carry, progress)) co_return Evidence::DEFER;
+    if (old.kind == File::SMALL_LOG) {
+      if (through < old.end && file.start > through + 1) co_return Evidence::DEFER;
+      through = std::max(through, file.end);
+    }
+  }
+  if (old.kind == File::SMALL_LOG && through < old.end) co_return Evidence::DEFER;
+  for (const auto& witness : proof) {
+    auto result = co_await confirmed(s, progress, witness, pair.outsideChain, carry);
+    if (result != Evidence::PRESENT) co_return result;
+  }
+  // An unknown range may have prompted a refresh. Only a new
+  // whole-range decision can authorize deletion, never the endpoint.
+  co_return pair.range == Retention::EXPIRED ? Evidence::PRESENT : Evidence::DEFER;
 }
 
 template <class Key, class Create, class Probe>
@@ -158,13 +249,22 @@ kj::Promise<void> removeExcludedFacetIntent(PruningContext s, FacetIntentKey int
   KJ_REQUIRE(s.db.number && s.db == intent.database && boundary.term > intent.term &&
       boundary.term <= s.term && (boundary.kind == File::CUT || boundary.kind == File::SNAPSHOT),
       "missing higher-term deletion boundary");
-  checkLease(s);
+  // The opener decides before sending its first cut. A caller cannot
+  // use a proposed cut to dispose of the request blocking that decision.
+  // A still earlier owner may already have supplied a valid boundary.
+  auto checkBoundary = [&] {
+    KJ_REQUIRE(!s.paused && !s.deleted, "facet deletion unresolved");
+    KJ_REQUIRE(boundary.term != s.term || s.source.cutAnswered(s.db, s.term),
+        "unconfirmed successor cut");
+    checkLease(s);
+  };
+  checkBoundary();
   FileKey proof{s.db, boundary};
   auto present = co_await s.store.probe(proof);
   requireStorage(present && present->key == key(proof), "facet boundary not confirmed");
   bool current = co_await s.source.latest(s.term);
   KJ_REQUIRE(current, "facet owner is no longer current");
-  checkLease(s);
+  checkBoundary();
   co_await s.store.removeFacetIntent(intent);
 }
 
@@ -185,10 +285,11 @@ kj::Promise<void> removeFacet(PruningContext s) {
   // mark are outside this exact database prefix and survive every sweep.
   const auto prefix = databasePrefix(s.db);
   std::string token;
+  ListingProgress listing;
   do {
     checkLease(s);
     auto page = co_await s.store.list(s.db, token);
-    requireStorage(page.nextToken.empty() || page.nextToken != token, "listing did not advance");
+    listing.advance(page.nextToken);
     for (auto& item : page.objects) {
       requireStorage(item.key.starts_with(prefix), "object outside deleted facet");
       bool current = co_await s.source.latest(s.term);
@@ -200,12 +301,48 @@ kj::Promise<void> removeFacet(PruningContext s) {
   } while (!token.empty());
 }
 
+kj::Promise<void> pruneWideLog(PruningContext s, ListedFile victim, const CoverageState& boundaries,
+    ReplayCovers replay) {
+  checkWrite(s);
+  KJ_REQUIRE(victim.file.kind == File::SMALL_LOG, "only small logs can combine covers");
+  CoverageState::Slices parts(victim);
+  while (!parts.page().empty()) {
+    const auto page = parts.page();
+    CoverageState carry = boundaries;
+    carry.retentionMs = s.retentionMs;
+    std::vector<Covered> proofs;
+    try {
+      replay(carry, page);
+      proofs = s.rules.coveredFiles(page, s.term, carry);
+    } catch (const std::length_error&) {
+      if (page.front().file.start == page.front().file.end)
+        kj::throwFatalException(storageFailure(kj::Exception::Type::OVERLOADED,
+            kj::str("upload evidence exceeds single-position capacity")));
+      parts.split();
+      continue;
+    }
+    if (s.progress) {
+      if (!prepare(s, carry, *s.progress) || proofs.size() != 1 ||
+          proofs.front().obsolete != page.front().file) co_return;
+      // A refreshed or missing witness defers this whole file. Never
+      // keep an earlier slice while switching to a new capture.
+      auto evidence = co_await checkProof(s, *s.progress, proofs.front(), carry);
+      if (evidence != Evidence::PRESENT) co_return;
+    }
+    parts.accept(proofs);
+  }
+  auto decision = parts.finish();
+  if (!s.progress || decision.range != Retention::EXPIRED || decision.obsolete != victim.file) co_return;
+  if (!(co_await s.source.latest(s.term))) co_return;
+  checkWrite(s);
+  co_await s.store.remove(FileKey{s.db, victim.file});
+}
+
 kj::Promise<void> pruneUploads(PruningContext s, std::vector<ListedObject> page, CoverageState& carry) {
   checkWrite(s);
   PruningProgress single;
   auto& progress = s.progress ? *s.progress : single;
-  if (!progress.validChain) progress.validChain = validLinks(carry.cutChain, progress);
-  if (!*progress.validChain) co_return;
+  if (!prepare(s, carry, progress)) co_return;
   std::vector<ListedFile> names;
   for (const auto& item : page) {
     auto parsed = parseKey(item.key);
@@ -224,16 +361,33 @@ kj::Promise<void> pruneUploads(PruningContext s, std::vector<ListedObject> page,
       }
     }
   }
-  auto candidates = s.rules.coveredFiles(names, s.term, carry);
-  KJ_REQUIRE(candidates.size() <= names.size(), "too many pruning candidates");
-
-  for (const auto& pair : candidates) {
-    if (!permitted(pair, s.term, carry, progress)) continue;
-    if (!(co_await confirmed(s, progress, pair, carry))) continue;
-    if (!(co_await s.source.latest(s.term))) co_return;
-    FileKey old{s.db, pair.obsolete};
-    checkWrite(s);
-    co_await s.store.remove(old);
+  std::span<const ListedFile> remaining = names;
+  size_t reselections = 0;
+  for (;;) {
+    auto candidates = s.rules.coveredFiles(remaining, s.term, carry);
+    KJ_REQUIRE(candidates.size() <= remaining.size(), "too many pruning candidates");
+    bool restart = false;
+    for (auto& pair : candidates) {
+      auto evidence = co_await checkProof(s, progress, pair, carry);
+      if (evidence == Evidence::DEFER) continue;
+      if (evidence == Evidence::RESELECT) {
+        // Never replay a DELETE. Retry from this victim in directory
+        // order, at most once per listed replacement under churning I/O.
+        if (++reselections > carry.replacements.size() +
+            carry.snapshot.has_value() + carry.merged.has_value()) co_return;
+        auto it = std::find_if(remaining.begin(), remaining.end(),
+            [&](auto& entry) { return entry.file == pair.obsolete; });
+        KJ_REQUIRE(it != remaining.end(), "unknown pruning candidate");
+        remaining = remaining.subspan(it - remaining.begin());
+        restart = true;
+        break;
+      }
+      if (!(co_await s.source.latest(s.term))) co_return;
+      FileKey old{s.db, pair.obsolete};
+      checkWrite(s);
+      co_await s.store.remove(old);
+    }
+    if (!restart) co_return;
   }
 }
 
