@@ -146,14 +146,21 @@ class UploadBudget final : public NodeUploadBudget {
     bool neverExposed = false, interrupted = false, recovered = false;
     FlushCheck check = nullptr;
   };
+  enum class Check { NONE, SUFFIX, DELETION };
   struct Account {
     std::map<uint64_t, Debit> charges;
     uint64_t confirmed = 0, highWater = 0;
     uint64_t frozenFrom = 0;
-    bool checking = false, sealed = false, deleted = false;
+    Check check = Check::NONE;
+    bool sealed = false, deleted = false;
 
-    bool frozen(uint64_t n) const { return deleted || (frozenFrom && n >= frozenFrom); }
-    bool closed() const { return checking || deleted || frozenFrom; }
+    bool checking() const { return check != Check::NONE; }
+    bool frozen(uint64_t n) const {
+      // During deletion even an old coverage answer must wait for the
+      // last borrow. Suffix recovery freezes only the affected range.
+      return check == Check::DELETION || deleted || (frozenFrom && n >= frozenFrom);
+    }
+    bool closed() const { return checking() || deleted || frozenFrom; }
     bool unpublished(uint64_t first, uint64_t last) const {
       if (!first || first > last || highWater != last || confirmed >= first) return false;
       auto pos = charges.lower_bound(first);
@@ -257,7 +264,7 @@ public:
     if (!number || (never && confirmed)) throw std::invalid_argument("invalid recovered position");
     std::lock_guard lock(mutex);
     auto& account = accounts[stream(db, term)];
-    if (account.checking || account.frozen(number) || (never && number <= account.confirmed)) {
+    if (account.checking() || account.frozen(number) || (never && number <= account.confirmed)) {
       throw std::invalid_argument("incompatible recovered position");
     }
     auto it = account.charges.find(number);
@@ -288,7 +295,7 @@ public:
       auto it = accounts.find(id);
       if (it == accounts.end()) return nullptr;
       auto& account = it->second;
-      if (account.checking || account.frozen(record.number) ||
+      if (account.checking() || account.frozen(record.number) ||
           (account.sealed && account.charges.contains(account.highWater))) return nullptr;
       auto pos = account.charges.find(record.number);
       if (pos == account.charges.end() || pos->second.bytes != record.recordBytes ||
@@ -329,7 +336,7 @@ public:
     if (it->second.frozen(number)) {
       // A failed final verification keeps the same charge and seal.
       // Expose just its original check for an idempotent retry.
-      if (it->second.checking || it->second.frozenFrom != number) return nullptr;
+      if (it->second.checking() || it->second.frozenFrom != number) return nullptr;
       return debit.check;
     }
     if (!debit.check) {
@@ -375,14 +382,14 @@ public:
     {
       std::lock_guard lock(mutex);
       auto it = accounts.find(id);
-      if (it == accounts.end() || it->second.checking || it->second.charges.empty()) co_return false;
+      if (it == accounts.end() || it->second.checking() || it->second.charges.empty()) co_return false;
       target.through = it->second.highWater;
-      it->second.checking = true;
+      it->second.check = Check::DELETION;
     }
     auto finish = kj::defer([&]() {
       std::lock_guard lock(mutex);
       auto it = accounts.find(id);
-      it->second.checking = false;
+      it->second.check = Check::NONE;
       if (it->second.charges.empty() && !it->second.closed()) accounts.erase(it);
     });
     co_await recovery.fence(target);
@@ -419,16 +426,16 @@ private:
       auto it = accounts.find(id);
       if (it == accounts.end()) co_return false;
       auto& account = it->second;
-      if (account.deleted || account.checking || (account.sealed && account.frozenFrom != suffix.first) ||
+      if (account.deleted || account.checking() || (account.sealed && account.frozenFrom != suffix.first) ||
           !account.unpublished(suffix.first, suffix.last)) co_return false;
       if (check && account.charges.at(suffix.first).check != check) co_return false;
       account.frozenFrom = suffix.first;
-      account.checking = true;
+      account.check = Check::SUFFIX;
     }
     auto finish = kj::defer([&]() {
       std::lock_guard lock(mutex);
       auto& account = accounts.at(id);
-      account.checking = false;
+      account.check = Check::NONE;
       if (!account.sealed) account.frozenFrom = 0;
     });
 

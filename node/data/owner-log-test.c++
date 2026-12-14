@@ -1557,15 +1557,18 @@ struct Receipt {
   bool exposed = false, confirmed = false;
 };
 struct JournalDisk final : Disk {
+  bool loseFlushReply = false;
   SuffixDisk& disk;
   std::map<uint64_t, Receipt>& journal;
   JournalDisk(SuffixDisk& disk, std::map<uint64_t, Receipt>& journal)
       : disk(disk), journal(journal) {}
   kj::Promise<void> flush(const Commit& c) override {
     journal.emplace(c.number, Receipt{{c.database, c.term, c.number, recordBytes(c.payload)}});
-    return Disk::flush(c).then([this, c]() {
+    return Disk::flush(c).then([this, c]() -> kj::Promise<void> {
       disk.wal.emplace(c.number, c);
       disk.local.insert(c.number);
+      if (loseFlushReply) return kj::NEVER_DONE;
+      return kj::READY_NOW;
     });
   }
   kj::Promise<void> send(std::string peer, const Commit& c, bool proof) override {
@@ -1928,7 +1931,8 @@ struct Publisher final : RecoveryPublisher {
 
   kj::Promise<bool> upload(NodeUploadBudget& node, UploadRecord record) {
     if (!co_await node.prepareExposure(record, *this)) co_return false;
-    KJ_REQUIRE(journal.at(record.number).exposed && binding.live(record.database));
+    KJ_REQUIRE(journal.at(record.number).exposed &&
+        (record.database.number == 0 || binding.live(record.database)));
     KJ_REQUIRE(disk.wal.at(record.number).term == record.term);
     order += 'U';
     disk.bucket.insert(record.number);
@@ -2198,26 +2202,38 @@ void coveredByPartner(kj::WaitScope& wait) {
 struct Settlement final : DeletionRecovery {
   DeletedStream expected;
   DeletionProof observed;
-  std::optional<DeletionProof> persisted;
+  struct Decision {
+    DeletedStream stream;
+    DeletionProof proof;
+    bool possiblyExposed;
+  };
+  const Receipt* evidence = nullptr;
+  std::optional<Decision> persisted;
   std::string order;
   bool loseReply = false, delay = false;
-  std::vector<Disk::Gate> gates;
+  std::vector<Disk::Gate> gates, borrows;
+  bool borrowed = false;
 
   explicit Settlement(DeletedStream expected): expected(expected) {}
   kj::Promise<void> fence(DeletedStream stream) override {
     KJ_REQUIRE(stream == expected);
     order += 'F';
-    return kj::READY_NOW;
+    if (!borrowed) return kj::READY_NOW;
+    auto pair = kj::newPromiseAndFulfiller<void>();
+    borrows.push_back(kj::mv(pair.fulfiller));
+    return pair.promise.then([this]() { borrowed = false; });
   }
   kj::Promise<DeletionProof> prove(DeletedStream stream) override {
-    KJ_REQUIRE(stream == expected && order.ends_with('F'));
+    KJ_REQUIRE(stream == expected && order.ends_with('F') && !borrowed);
     order += 'P';
-    return persisted.value_or(observed);
+    if (!persisted) return DeletionProof(observed);
+    KJ_REQUIRE(persisted->stream == stream);
+    return DeletionProof(persisted->proof);
   }
   kj::Promise<void> persist(DeletedStream stream, DeletionProof proof) override {
     KJ_REQUIRE(stream == expected && order.ends_with("FP"));
     order += 'S';
-    if (!persisted) persisted = std::move(proof);
+    if (!persisted) persisted = Decision{stream, std::move(proof), evidence && evidence->exposed};
     if (std::exchange(loseReply, false)) return KJ_EXCEPTION(DISCONNECTED, "lost settlement reply");
     if (!delay) return kj::READY_NOW;
     auto pair = kj::newPromiseAndFulfiller<void>();
@@ -2226,15 +2242,17 @@ struct Settlement final : DeletionRecovery {
   }
 };
 
-void exposedThenDeleted(kj::WaitScope& wait) {
+void exposedThenDeleted(kj::WaitScope& wait, Database db, bool namespaceDeleted) {
+  Database other = root;
+  other.object.namespaceId.assign(64, 'c');
   RegistryDisk::Registry registry;
   RegistryDisk binding(registry);
-  SuffixDisk disk({facet, first, 1, 1});
+  SuffixDisk disk({db, first, 1, 1});
   std::map<uint64_t, Receipt> journal;
   {
     JournalDisk owner(disk, journal);
-    owner.holdRegistration = true;
-    auto log = makeLog(owner, record(2), facet);
+    owner.loseFlushReply = true;
+    auto log = makeLog(owner, record(2), db);
     auto pending = append(log, writePage());
     owner.land(0, wait);
     KJ_REQUIRE(!pending.poll(wait) && owner.sent.empty());
@@ -2247,40 +2265,56 @@ void exposedThenDeleted(kj::WaitScope& wait) {
   auto& receipt = journal.at(1);
   auto error = kj::runCatchingExceptions([&]() { (void)publisher.upload(*node, receipt.position).wait(wait); });
   KJ_REQUIRE(error != nullptr && receipt.exposed && publisher.order == "PE");
-  registry.deleted.insert(8);
+  if (namespaceDeleted) registry.entries.clear();
+  else registry.deleted.insert(db.number);
   disk.wal.clear();
   disk.local.clear();
   KJ_REQUIRE(!publisher.upload(*node, receipt.position).wait(wait));
   KJ_REQUIRE(!node->discardSuffix(disk.expected, disk).wait(wait));
-  Settlement settlement({facet, first, 1});
-  settlement.observed = FacetKey{Database{facet.object, 9}, true};
-  KJ_REQUIRE(!node->settleDeleted(facet, first, settlement).wait(wait));
-  settlement.observed = FacetKey{facet, false};
-  KJ_REQUIRE(!node->settleDeleted(facet, first, settlement).wait(wait));
-  KJ_REQUIRE(!settlement.persisted && !node->reserve(root, first, 1));
-  settlement.observed = FacetKey{facet, registry.deleted.contains(8)};
-  settlement.loseReply = true;
-  auto lost = kj::runCatchingExceptions([&]() { (void)node->settleDeleted(facet, first, settlement).wait(wait); });
-  KJ_REQUIRE(lost != nullptr && settlement.persisted.has_value() && !node->reserve(root, first, 1));
+  Settlement settlement({db, first, 1});
+  settlement.observed = FacetKey{Database{db.object, 9}, true};
+  KJ_REQUIRE(!node->settleDeleted(db, first, settlement).wait(wait));
+  settlement.observed = FacetKey{db, false};
+  KJ_REQUIRE(!node->settleDeleted(db, first, settlement).wait(wait));
+  KJ_REQUIRE(!settlement.persisted && !node->reserve(other, first, 1));
+  if (namespaceDeleted) {
+    settlement.observed = NamespaceDeletion{db.object.namespaceId, NamespaceDeletion::MARK};
+  } else {
+    settlement.observed = FacetKey{db, registry.deleted.contains(db.number)};
+  }
+  settlement.evidence = &receipt;
+  settlement.borrowed = settlement.loseReply = true;
+  auto pending = node->settleDeleted(db, first, settlement).eagerlyEvaluate(nullptr);
+  wait.poll();
+  KJ_REQUIRE(!pending.poll(wait) && settlement.order.ends_with('F') && !settlement.persisted);
+  // A stale coverage callback must not release capacity while a user
+  // still borrows the record for the stream being fenced.
+  node->covered(file(db, first, 1));
+  KJ_REQUIRE(!node->reserve(other, first, 1));
+  settlement.borrows.at(0)->fulfill();
+  auto lost = kj::runCatchingExceptions([&]() { (void)pending.wait(wait); });
+  KJ_REQUIRE(lost != nullptr && settlement.persisted.has_value() && !node->reserve(other, first, 1));
   KJ_REQUIRE(receipt.exposed && !receipt.confirmed && !disk.retired && disk.bucket.empty());
+  KJ_REQUIRE(settlement.persisted->stream == settlement.expected && settlement.persisted->possiblyExposed);
   // Restore the debt and resume the durable operation. The sweep did
   // not create a store answer or erase the prior exposure evidence.
   node = makeNodeUploadBudget(recordSize);
   replay(*node, journal);
   settlement.observed = std::monostate{};
   settlement.delay = true;
-  auto resumed = node->settleDeleted(facet, first, settlement).eagerlyEvaluate(nullptr);
+  auto resumed = node->settleDeleted(db, first, settlement).eagerlyEvaluate(nullptr);
   wait.poll();
-  KJ_REQUIRE(!resumed.poll(wait) && !node->reserve(root, first, 1));
-  KJ_REQUIRE(!node->settleDeleted(facet, first, settlement).wait(wait));
+  KJ_REQUIRE(!resumed.poll(wait) && !node->reserve(other, first, 1));
+  KJ_REQUIRE(!node->settleDeleted(db, first, settlement).wait(wait));
   settlement.gates.at(0)->fulfill();
-  KJ_REQUIRE(resumed.wait(wait) && receipt.exposed && !receipt.confirmed);
-  KJ_REQUIRE(!node->reserve(facet, first, 1));
-  invalid([&]() { node->recover(facet, first, 1, recordSize, false); });
-  auto free = node->reserve(root, nextTerm, recordSize);
-  node->covered(file(facet, first, 1));
-  KJ_REQUIRE(!node->settleDeleted(facet, first, settlement).wait(wait));
-  KJ_REQUIRE(bool(free) && !node->reserve(root, nextTerm, 1) && !disk.retired && disk.bucket.empty());
+  KJ_REQUIRE(resumed.wait(wait) && receipt.exposed && !receipt.confirmed &&
+      settlement.persisted->possiblyExposed);
+  KJ_REQUIRE(!node->reserve(db, first, 1));
+  invalid([&]() { node->recover(db, first, 1, recordSize, false); });
+  auto free = node->reserve(other, nextTerm, recordSize);
+  node->covered(file(db, first, 1));
+  KJ_REQUIRE(!node->settleDeleted(db, first, settlement).wait(wait));
+  KJ_REQUIRE(bool(free) && !node->reserve(other, nextTerm, 1) && !disk.retired && disk.bucket.empty());
 }
 
 void namespaceGone(kj::WaitScope& wait) {
@@ -2886,7 +2920,9 @@ int main() {
   facetRegistration(wait);
   registrationProof(wait);
   coveredByPartner(wait);
-  exposedThenDeleted(wait);
+  exposedThenDeleted(wait, facet, false);
+  exposedThenDeleted(wait, facet, true);
+  exposedThenDeleted(wait, root, true);
   namespaceGone(wait);
   deletedAfterTakeover(wait);
   deleteWhileLeased(wait);
