@@ -887,17 +887,29 @@ query. The sum can mix observation times. It need not match the total at
 any single instant. Apply the proof, expiry, deduplication and completeness
 rules above separately for each node and UTC hour.
 
-Use the existing incomplete mark on the tenant's hourly total whenever the
-query suppresses an expired contribution. Also mark the total incomplete if
-the hour precedes the first retained hour of any node read in the query,
-even when cleanup already removed the row. The bounds read above suffice.
-No new field or coordination between nodes is needed.
+For this total, count every node whose `usage-retention/` prefix the query
+lists as a node read in the query. Include live, offline and
+retired nodes, with or without usage rows. If a retired node's only object
+is its marker, that marker still supplies its bound. Cleanup may remove a
+row only after the corresponding node's marker permits it.
+
+The incomplete mark warns that a delivered total may be smaller than the
+amount recorded. It applies only when the query delivers at least one count
+for the tenant and hour. Mark that total incomplete if the query suppresses
+an expired contribution or the hour precedes any such node's first retained
+hour, even when cleanup already removed the row. If every contribution is
+expired or absent, omit the hour entirely. Return neither a zero nor an
+incomplete mark for it. The bounds read above suffice. No new field or
+coordination between nodes is needed.
 
 Suppose A recorded 5 and B recorded 7 for the same tenant and hour. Check A
 while it retains the hour. Then A seals the hour, B seals it and the query
 checks B. The total goes from 12 to 7 to 0, yet the query returns **5 marked
 incomplete** in either page order. The same result holds if B alone sealed
 the hour before the query and A retains it throughout.
+Conversely, if the query finds A's contribution expired and B's retained,
+it returns **7 marked incomplete**. A query that finds both expired omits
+the hour.
 
 In ordinary use this affects hours at the retention boundary while cleanup
 has advanced further on some nodes than others. An older marker on a retired
