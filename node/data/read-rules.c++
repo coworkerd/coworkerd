@@ -209,7 +209,10 @@ public:
       resolveWindow();
       pass = NAMES;
     } else if (pass == NAMES) {
-      if (!boundaries.entries.empty()) higher = boundaries.entries.begin()->second.line;
+      if (boundaries.more) {
+        higher = boundaries.entries.begin()->second.line;
+        measure();  // the outgoing line and the old window are both live
+      }
       if (boundaries.advance()) {
         pass = BOUNDARIES;
       } else {

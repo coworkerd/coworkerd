@@ -1107,7 +1107,7 @@ void compactSelection() {
 void repeatedPlanning() {
   constexpr uint64_t n = MAX_PLANNING_RECORDS;
   std::vector<File> capture;
-  auto resolve = [&](bool split) {
+  auto resolve = [&](bool split, size_t windows = 0) {
     auto planner = newPlanner();
     auto feed = [&](int group) {
       for (const auto& file : capture) {
@@ -1128,6 +1128,9 @@ void repeatedPlanning() {
       check(++passes <= 6, "unbounded passes on short replay");
       feed(-1);
     }
+    // Each boundary pass has a matching name pass. These short plans
+    // need exactly one final log selection pass, even with no live tail.
+    if (windows) check(passes == 2 * windows + 1, "incorrect number of boundary and name passes");
     return planner->finish();
   };
   uint64_t end = 0;
@@ -1225,11 +1228,25 @@ void repeatedPlanning() {
 
   // Only two cuts. Partner changes advance the term without another
   // cut. The lower window inherits T2's line and predecessor link.
-  capture = {cut(1, t1), cut(2, t2, t1), image(3), small(1, n + 2)};
-  for (uint64_t i = 1; i <= n + 1; ++i) capture.push_back(image(i, Term{1, i}));
+  capture = {cut(1, t1), cut(2, t2, t1)};
+  for (uint64_t i = 1; i <= n; ++i) capture.push_back(image(i, Term{1, i}));
+  auto full = std::get<ReadPlan>(resolve(true, 1));
+  check(full.snapshot == image(n, Term{1, n}) && full.peakWorkingRecords == n + 3,
+      "last boundary slot or single-window peak");
+  capture.push_back(image(n + 1, Term{1, n + 1}));
+  auto transfer = std::get<ReadPlan>(resolve(true, 2));
+  // Before releasing the first window the planner holds the T2 cut,
+  // the winning snapshot and the outgoing line alongside all n terms.
+  check(transfer.snapshot == capture.back() && transfer.peakWorkingRecords == n + 3,
+      "unmeasured line during window transfer");
+  std::cout << "65537 snapshot terms, two boundary/name pairs, peak " << transfer.peakWorkingRecords
+            << " records during transfer\n";
+  capture.push_back(image(3));
+  capture.push_back(small(1, n + 2));
   for (bool split : {false, true}) {
-    auto many = std::get<ReadPlan>(resolve(split));
+    auto many = std::get<ReadPlan>(resolve(split, 2));
     check(many.snapshot == image(n + 1, Term{1, n + 1}) && many.logs.empty() &&
+        many.peakWorkingRecords == n + 3 &&
         many.cutChain == std::vector{cut(2, t2, t1), cut(1, t1)} && many.outsideChain.empty() &&
         many.excluded.size() == 2, "lost predecessor or replayed a log across term windows");
     for (auto& excluded : many.excluded)
@@ -1248,9 +1265,16 @@ void repeatedPlanning() {
       "term windows disagreed on identical cut and snapshot lines");
 
   capture.clear();
+  // Cut identities are part of the output, even across input windows.
+  for (uint64_t i = 1; i <= n + 1; ++i) capture.push_back(cut(i, Term{1, i}));
+  check(std::get<ReadFailure>(resolve(true)).reason == ReadFailure::LIMIT,
+      "cut output exceeded its budget");
+  capture.back() = image(n, Term{1, n});
+  auto cuts = std::get<ReadPlan>(resolve(true, 1));
+  check(cuts.cutChain.size() + cuts.outsideChain.size() == n, "last cut output slot refused");
+
   auto incomplete = newPlanner();
   for (uint64_t i = 1; i <= n + 1; ++i) {
-    capture.push_back(cut(i, Term{1, i}));
     auto name = fileName(image(2 * i));
     const std::string_view page[]{name};
     incomplete->add(page);
@@ -1268,8 +1292,6 @@ void repeatedPlanning() {
   refused = false;
   try { incomplete->repeat(); } catch (const std::invalid_argument&) { refused = true; }
   check(refused, "shorter name pass accepted");
-  check(std::get<ReadFailure>(resolve(true)).reason == ReadFailure::LIMIT,
-      "unbounded repeated boundary map");
 }
 
 void manySnapshotTerms() {
