@@ -100,6 +100,10 @@ public:
   virtual void pin(const Tenant&) = 0;
   virtual void unpin(std::string tenantId) = 0;
 
+  struct Admission {
+    std::optional<LookupError> refusal;
+  };
+
   // The catalog outlives its observers. On this event loop a withdrawal
   // invalidates local results synchronously. No I/O, catalog reentry or
   // subscription changes from the callback. Recompute afterwards (§7.2).
@@ -113,6 +117,16 @@ public:
     WithdrawalObserver& operator=(const WithdrawalObserver&) = delete;
     TenantAccess& catalog;
 
+    // A decorator can delay delivery after byId has decided admission.
+    // Pass a per-request receipt only during the synchronous call. Restore
+    // the previous scope before yielding, including on a nested call.
+    kj::Promise<Lookup> startLookup(const std::string& id, std::shared_ptr<Admission> admission) {
+      auto previous = std::move(catalog.starting);
+      KJ_DEFER(catalog.starting = std::move(previous));
+      catalog.starting = {id, std::move(admission)};
+      return catalog.byId(id);
+    }
+
   private:
     friend class TenantAccess;
     virtual void withdrawn(const std::string& tenantId) noexcept = 0;
@@ -122,6 +136,11 @@ public:
   };
 
 protected:
+  // Take the request's receipt at entry, before the first suspension.
+  std::shared_ptr<Admission> takeAdmission(std::string_view id) {
+    return starting.id == id ? std::move(starting.admission) : nullptr;
+  }
+
   void notifyWithdrawal(const std::string& id) noexcept {
     for (auto* observer : observers) observer->withdrawn(id);
   }
@@ -130,6 +149,10 @@ protected:
   }
 
 private:
+  struct {
+    std::string_view id;
+    std::shared_ptr<Admission> admission;
+  } starting;
   std::vector<WithdrawalObserver*> observers;
 };
 

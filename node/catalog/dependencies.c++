@@ -261,8 +261,8 @@ struct Dependencies::State final: TenantAccess::WithdrawalObserver {
 
   // Every request passes the catalog's withdrawal check. The catalog
   // shares cold work below that check, never a previously captured hit.
-  kj::Promise<Lookup> read(const std::string& id) {
-    return kj::evalLater([this, id] { return catalog.byId(id); })
+  kj::Promise<Lookup> read(const std::string& id, std::shared_ptr<TenantAccess::Admission> admission = {}) {
+    return kj::evalLater([this, id, admission] { return startLookup(id, admission); })
         .catch_([](kj::Exception&&) -> Lookup { return LookupError::STORAGE_UNAVAILABLE; });
   }
 
@@ -348,7 +348,11 @@ kj::Promise<ResolvedTenants> Dependencies::resolve(Tenant source) {
   }
   auto provider = state->providers.at(link->provider);
   auto ticket = ++provider->issued;
-  auto result = co_await link->waitFor(state->read(link->provider));
+  auto admission = std::make_shared<TenantAccess::Admission>();
+  auto result = co_await link->waitFor(state->read(link->provider, admission));
+  // Withdrawal can win the race with delivery, even for an already
+  // refused request. Its admission error cannot publish provider state.
+  if (admission->refusal) co_return *admission->refusal;
   if (!state->current(id, link)) co_return LookupError::STORAGE_UNAVAILABLE;
   if (auto error = state->apply(link->provider, *provider, ticket, result)) co_return *error;
   auto& target = std::get<Tenant>(result);

@@ -786,7 +786,7 @@ void sharedRead(kj::WaitScope& wait) {
 }
 
 void delayedAdmission(kj::WaitScope& wait) {
-  for (auto error : {LookupError::MISS_LIMIT, LookupError::CACHE_FULL}) {
+  auto exercise = [&](LookupError error, bool withdraw, bool overlap = false) {
     LiveCatalog f(wait, 3, 2);  // A and B consumed this window's allowance
     if (error == LookupError::CACHE_FULL) f.catalog.pin(f.b);
     auto gate = kj::newPromiseAndFulfiller<void>();
@@ -795,12 +795,36 @@ void delayedAdmission(kj::WaitScope& wait) {
     check(!pending.poll(wait) && !f.catalog.gate, "admission result not captured");
     if (error == LookupError::CACHE_FULL) f.catalog.unpin("b");
     f.store.now = 1000;
+    if (withdraw) f.get("p");
+    // Another request on the same attachment can capture P1 in the
+    // next window. Only the first request owns the admission refusal.
+    auto otherGate = kj::newPromiseAndFulfiller<void>();
+    std::optional<kj::Promise<ResolvedTenants>> other;
+    if (overlap) {
+      f.catalog.gate = &otherGate.promise;
+      other.emplace(f.deps.resolve(f.a));
+      check(!other->poll(wait) && !f.catalog.gate, "second lookup did not capture P1");
+    }
     f.store.views.erase("p");
-    f.deps.refresh("p").wait(wait);
-    gate.fulfiller->fulfill();
+    if (withdraw) {
+      f.refresh("p", 2);
+      check(pending.poll(wait) && !gate.fulfiller->isWaiting(), "withdrawal left a refused request waiting");
+    } else {
+      f.deps.refresh("p").wait(wait);
+      gate.fulfiller->fulfill();
+    }
     refused(pending.wait(wait), error);
+    if (other) {
+      check(other->poll(wait) && !otherGate.fulfiller->isWaiting(), "withdrawn P1 was still pending");
+      refused(other->wait(wait), LookupError::STORAGE_UNAVAILABLE);
+    }
     refused(f.deps.resolve(f.a).wait(wait), LookupError::NOT_FOUND);
     check(DependenciesTest::validations(f.deps, "a") == 0, "admission refusal published a policy");
+  };
+  for (auto error : {LookupError::MISS_LIMIT, LookupError::CACHE_FULL}) {
+    exercise(error, false);
+    exercise(error, true);
+    exercise(error, true, true);
   }
 }
 

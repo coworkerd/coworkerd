@@ -920,7 +920,15 @@ kj::Promise<void> TenantCatalog::start(state::Cursor heads) {
 }
 
 kj::Promise<Lookup> TenantCatalog::byId(std::string id) {
-  return state->lookup({Name::ID, std::move(id)});
+  auto admission = takeAdmission(id);
+  auto read = state->lookup({Name::ID, std::move(id)});
+  if (!admission) return read;
+  return read.then([admission = std::move(admission)](Lookup result) {
+    auto error = std::get_if<LookupError>(&result);
+    if (error && (*error == LookupError::MISS_LIMIT || *error == LookupError::CACHE_FULL))
+      admission->refusal = *error;
+    return result;
+  });
 }
 
 kj::Promise<Lookup> TenantCatalog::route(std::string hostname, std::string path) {
