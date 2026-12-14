@@ -45,6 +45,10 @@ struct Fixture final: UploadStore, UploadSource, ReadRules, FacetOpenStore {
   bool delayMarkApplication = false;
   bool paused = false, loseIntent = false, delayIntent = false, intentProbeFailed = false;
   std::set<std::string> intents;
+  // Holder state outlives both Opening and the store adapter.
+  std::set<std::string> localDecisions;
+  std::set<std::string>* decisions = &localDecisions;
+  std::function<void()> beforeRequest;
   unsigned requestPages = 0;
   bool cycleRequests = false, groupedRequests = false;
   kj::Promise<void>* holdIntent = nullptr;
@@ -134,6 +138,13 @@ struct Fixture final: UploadStore, UploadSource, ReadRules, FacetOpenStore {
     co_return;
   }
 
+  bool finishingFacetDeletion(const Database& d) const override {
+    return decisions->contains(key(FacetKey{d, true}));
+  }
+  void rememberFacetDeletion(FacetIntentKey request) override {
+    KJ_REQUIRE(request.database == database && request.term == owner && !cut);
+    decisions->insert(key(FacetKey{database, true}));
+  }
   kj::Promise<ObjectListingPage> listFacetIntents(Database d, std::string token) override {
     KJ_REQUIRE(d == database && d.number);
     ++requestPages;
@@ -151,6 +162,7 @@ struct Fixture final: UploadStore, UploadSource, ReadRules, FacetOpenStore {
   }
   kj::Promise<CreateResult> markFacetIntent(FacetIntentKey intent) override {
     KJ_REQUIRE(paused && database.number && intent.database == database && intent.term == owner);
+    if (beforeRequest) beforeRequest();
     mutate("request");
     if (holdIntent) co_await kj::mv(*std::exchange(holdIntent, nullptr));
     if (!delayIntent && !intents.insert(key(intent)).second) co_return CreateResult{false, 412};
@@ -997,59 +1009,18 @@ void facetOrders(kj::WaitScope& wait) {
     auto old = FacetIntentKey{f.database, t1};
     auto own = FacetIntentKey{f.database, t2};
     f.intents.insert(key(own));
-    auto remove = [&](File proof) { removeExcludedFacetIntent(f.context(), old, proof).wait(wait); };
-    f.events.clear();
-    rejects([&] { remove(log); });
-    rejects([&] { remove({File::CUT, 1, 1, t1}); });
-    rejects([&] { remove({File::CUT, 1, 1, t3}); });
-    auto foreign = old;
-    ++foreign.database.number;
-    rejects([&] { removeExcludedFacetIntent(f.context(), foreign, cut).wait(wait); });
-    KJ_REQUIRE(f.events.empty());
     if (compacted) {
       f.objects[f.name(image)] = "a";
       f.objects.erase(f.name(cut));
-      storageError([&] { remove(cut); });
     }
-    const auto boundary = compacted ? image : cut;
-    // Even a listed file cannot be used as a substitute for our own
-    // pre-cut decision. A concurrent pause invalidates in-flight cleanup.
-    f.cut = false;
-    rejects([&] { remove(boundary); });
-    f.cut = true;
-    f.afterLatest = [&] { f.paused = true; };
-    rejects([&] { remove(boundary); });
-    f.afterLatest = {};
-    f.paused = false;
-    f.current = false;
-    rejects([&] { remove(boundary); });
-    f.current = true;
-    f.afterLatest = [&] { f.leased = false; };
-    rejects([&] { remove(boundary); });
-    f.afterLatest = {};
-    f.leased = true;
-    KJ_REQUIRE(f.intents.size() == 2 && !f.forbidden);
-    f.events.clear();
+    // Neither the existing cut nor its covering snapshot permits
+    // removal before a permanent mark for this exact number.
     auto before = f.objects;
-    remove(boundary);
-    const std::vector<std::string> expected{"probe " + fileName(boundary), "latest", "remove request"};
-    KJ_REQUIRE(f.events == expected && !f.marked && f.objects == before &&
-        f.intents.size() == 1 && f.intents.contains(key(own)));
-  }
-
-  // T3 can see that T2 already excluded a T1 request without sending
-  // its own first cut. Cleanup itself does not open the database.
-  {
-    Fixture f;
-    f.owner = t3;
-    f.cut = false;
-    f.database.number = 9;
-    const FacetIntentKey old{f.database, t1};
-    f.intents.insert(key(old));
-    const File proof{File::CUT, 1, 1, t2};
-    f.objects[f.name(proof)] = {};
-    removeExcludedFacetIntent(f.context(), old, proof).wait(wait);
-    KJ_REQUIRE(!f.cut && !f.marked && f.intents.empty() && f.objects.contains(f.name(proof)));
+    f.events.clear();
+    removeMarkedFacetIntent(f.context(), old).wait(wait);
+    KJ_REQUIRE(f.events.size() == 1 && f.events.front() == "confirm");
+    KJ_REQUIRE(!f.marked && f.objects == before && f.intents.contains(key(old)) &&
+        f.intents.contains(key(own)) && replay(f).through == 1);
   }
 
   // In the reverse order the known earlier request has no higher cut.
@@ -1074,6 +1045,7 @@ void facetOrders(kj::WaitScope& wait) {
 struct Opening {
   Fixture& f;
   std::optional<File> sent;
+  kj::Promise<void>* holdCut = nullptr;
   unsigned sends = 0, serves = 0, writes = 0;
   kj::Promise<bool> open(bool loseCut = false) {
     f.paused = true;
@@ -1086,7 +1058,9 @@ struct Opening {
       sent = File{File::CUT, 1, 1, f.owner};
     }
     ++sends;
+    if (holdCut) co_await kj::mv(*std::exchange(holdCut, nullptr));
     f.objects.emplace(f.name(*sent), "");
+    KJ_REQUIRE(f.leaseValid(sent->term));
     if (loseCut) failStorage("lost cut reply");
     f.cut = true;
     f.paused = false;
@@ -1124,14 +1098,16 @@ void outstandingMark(kj::WaitScope& wait) {
   auto before = f.objects;
   CoverageState carry{ListedFile{snapshot}};
   auto sweep = [&] { f.prune({f.item(f.name(first))}, carry).wait(wait); };
-  rejects([&] { removeExcludedFacetIntent(f.context(), old, proposed).wait(wait); });
+  removeMarkedFacetIntent(f.context(), old).wait(wait);
   rejects(sweep);
-  KJ_REQUIRE(f.events == ordered && f.intents.contains(key(old)) && f.objects == before);
+  auto probing = ordered;
+  probing.push_back("confirm");
+  KJ_REQUIRE(f.events == probing && f.intents.contains(key(old)) && f.objects == before);
   auto own = kj::newPromiseAndFulfiller<void>();
   f.holdMark = &own.promise;
   Opening opening{f};
   auto successor = opening.open().eagerlyEvaluate(nullptr);
-  const std::vector<std::string> sealing{"request", "latest", "mark", "requests", "confirm",
+  const std::vector<std::string> sealing{"request", "latest", "mark", "confirm", "requests", "confirm",
       "directory", "request", "latest", "mark"};
   KJ_REQUIRE(!successor.poll(wait) && f.paused && !f.marked && f.events == sealing &&
       f.intents.contains(key(FacetIntentKey{f.database, t2})));
@@ -1141,6 +1117,8 @@ void outstandingMark(kj::WaitScope& wait) {
   own.fulfiller->fulfill();
   KJ_REQUIRE(!successor.wait(wait) && f.deleted && f.marked && f.objects == before);
   rejects([&] { opening.write(); });
+  removeMarkedFacetIntent(f.context(), old).wait(wait);
+  KJ_REQUIRE(!f.intents.contains(key(old)) && !f.cut);
   removeFacet(f.context()).wait(wait);
   KJ_REQUIRE(f.objects.empty());
   auto count = f.events.size();
@@ -1188,10 +1166,143 @@ void lateRequest(kj::WaitScope& wait) {
     KJ_REQUIRE(resolveFacetBeforeCut(f, f.database, t3).wait(wait) == FacetOpening::MAY_CHOOSE_CUT);
     f.paused = false;
     auto before = f.objects;
-    removeExcludedFacetIntent(f.context(), {f.database, t1}, boundary).wait(wait);
-    KJ_REQUIRE(f.intents.empty() && f.objects == before && replay(f).through == 1 &&
+    removeMarkedFacetIntent(f.context(), {f.database, t1}).wait(wait);
+    KJ_REQUIRE(f.intents.contains(key(FacetIntentKey{f.database, t1})) &&
+        f.objects == before && replay(f).through == 1 &&
         opening.writes == 1 && !f.marked);
   }
+}
+
+void markedRequestCleanup(kj::WaitScope& wait) {
+  Fixture f;
+  f.database.number = 5;
+  f.cut = false;
+  f.marked = f.paused = f.deleted = true;
+  const FacetIntentKey previous{f.database, t1}, own{f.database, t2}, higher{f.database, t3};
+  const FacetIntentKey neighbor{{db.object, 6}, t1};
+  const auto registry = key(FacetKey{f.database, false});
+  f.objects[registry] = "registered";
+  f.intents = {key(previous), key(own), key(higher), key(neighbor)};
+  auto remove = [&](const FacetIntentKey& request) { removeMarkedFacetIntent(f.context(), request).wait(wait); };
+  f.database.number = 0;
+  rejects([&] { remove({f.database, t1}); });
+  f.database = previous.database;
+  rejects([&] { remove(neighbor); });
+  rejects([&] { remove(higher); });
+  f.leased = false;
+  rejects([&] { remove(own); });
+  KJ_REQUIRE(f.events.empty());
+  f.leased = true;
+  f.probeFailed = true;
+  storageError([&] { remove(previous); });
+  f.probeFailed = false;
+  f.current = false;
+  rejects([&] { remove(own); });
+  f.current = true;
+  f.afterLatest = [&] { f.leased = false; };
+  rejects([&] { remove(previous); });
+  KJ_REQUIRE(!f.forbidden && f.intents.size() == 4);
+  f.leased = true;
+  f.afterLatest = {};
+  f.events.clear();
+  remove(previous);
+  KJ_REQUIRE(f.intents.size() == 3 && !f.intents.contains(key(previous)));
+  remove(own);
+  f.intents.insert(key(previous));  // another delayed create
+  remove(previous);
+  const std::vector<std::string> expected{"confirm", "latest", "remove request",
+      "confirm", "latest", "remove request", "confirm", "latest", "remove request"};
+  KJ_REQUIRE(f.events == expected && f.marked && f.objects.at(registry) == "registered" &&
+      f.intents.size() == 2 && f.intents.contains(key(higher)) && f.intents.contains(key(neighbor)));
+}
+
+void delayedCutAfterDeletionChoice(kj::WaitScope& wait) {
+  enum Retry { LOST, FAILED_PROBE, CANCELLED, PARTNER_CHANGE };
+  for (auto retry : {LOST, FAILED_PROBE, CANCELLED, PARTNER_CHANGE}) {
+    Fixture f;
+    f.owner = t1;
+    f.database.number = 5;
+    auto request = kj::newPromiseAndFulfiller<void>();
+    f.holdIntent = &request.promise;
+    auto t1Delete = removeFacet(f.context()).eagerlyEvaluate(nullptr);
+    KJ_REQUIRE(!t1Delete.poll(wait) && f.intents.empty());
+    f.owner = t2;
+    f.cut = false;
+    Opening secondOwner{f};
+    auto cut = kj::newPromiseAndFulfiller<void>();
+    secondOwner.holdCut = &cut.promise;
+    auto t2Open = secondOwner.open().eagerlyEvaluate(nullptr);
+    KJ_REQUIRE(!t2Open.poll(wait) && secondOwner.sends == 1 && f.objects.empty());
+    request.fulfiller->fulfill();
+    rejects([&] { t1Delete.wait(wait); });
+    KJ_REQUIRE(f.intents.contains(key(FacetIntentKey{f.database, t1})) && !f.marked);
+
+    f.owner = t3;
+    std::set<std::string> decisions;
+    f.decisions = &decisions;
+    f.beforeRequest = [&] { KJ_REQUIRE(f.finishingFacetDeletion(f.database)); };
+    Opening thirdOwner{f};
+    const auto late = key(FacetIntentKey{f.database, t3});
+    if (retry == CANCELLED) {
+      auto held = kj::newPromiseAndFulfiller<void>();
+      f.holdIntent = &held.promise;
+      auto starting = thirdOwner.open().eagerlyEvaluate(nullptr);
+      KJ_REQUIRE(!starting.poll(wait) && !f.holdIntent);
+    } else {
+      f.delayIntent = f.loseIntent = true;
+      f.intentProbeFailed = retry == FAILED_PROBE;
+      storageError([&] { thirdOwner.open().wait(wait); }, true);
+      KJ_REQUIRE(f.events.back() == "confirm request");
+    }
+    KJ_REQUIRE(!thirdOwner.sent && !f.intents.contains(late) && !f.marked);
+    cut.fulfiller->fulfill();
+    rejects([&] { t2Open.wait(wait); });
+    KJ_REQUIRE(f.objects.contains(f.name(*secondOwner.sent)) && !secondOwner.serves);
+
+    // Evict the opener and adapter. The holder still knows it chose
+    // deletion before dispatch, although the bucket shows only T1's
+    // request and the T2 cut that now excludes it.
+    Fixture next;
+    next.database = f.database;
+    next.owner = retry == PARTNER_CHANGE ? Term{1, 4} : t3;
+    next.cut = false;
+    next.decisions = &decisions;
+    next.intents = f.intents;
+    next.objects = f.objects;
+    Opening resumed{next};
+    KJ_REQUIRE(!resumed.open().wait(wait) && !resumed.sent && !resumed.sends &&
+        !resumed.serves && next.marked && next.intents.contains(key(FacetIntentKey{next.database, next.owner})));
+    rejects([&] { resumed.write(); });
+    // The original T3 PUT can still land after a partner change.
+    KJ_REQUIRE(next.intents.insert(late).second == (retry == PARTNER_CHANGE));
+    next.owner = {1, next.owner.number + 1};
+    next.decisions = &next.localDecisions;
+    Opening fourthOwner{next};
+    KJ_REQUIRE(!fourthOwner.open().wait(wait) && !fourthOwner.sent && !fourthOwner.writes);
+  }
+}
+
+void unknownRequests(kj::WaitScope& wait) {
+  for (bool pending : {true, false}) {
+    Fixture f;
+    f.database.number = 5;
+    f.cut = false;
+    const auto prefix = facetIntentPrefix(f.database);
+    f.intents = {prefix + "-old", prefix + "future"};
+    if (pending) f.intents.insert(key(FacetIntentKey{f.database, t1}));
+    Opening opening{f};
+    KJ_REQUIRE(opening.open().wait(wait) == !pending && f.marked == pending &&
+        f.intents.contains(prefix + "-old") && f.intents.contains(prefix + "future") &&
+        f.requestPages == (pending ? 3 : 2));
+    KJ_REQUIRE(opening.sends == !pending && f.intents.contains(key(FacetIntentKey{f.database, t2})) == pending);
+  }
+  Fixture wrong;
+  wrong.database.number = 5;
+  wrong.cut = false;
+  wrong.intents.insert(facetIntentPrefix({db.object, 6}) + "future");
+  Opening opening{wrong};
+  storageError([&] { opening.open().wait(wait); });
+  KJ_REQUIRE(!opening.sent && !wrong.marked);
 }
 
 void openingEvidence(kj::WaitScope& wait) {
@@ -1200,7 +1311,7 @@ void openingEvidence(kj::WaitScope& wait) {
   for (auto c : {PENDING, REQUEST_CYCLE, DIRECTORY_CYCLE, GROUPED, FOREIGN, FUTURE,
            LOOKUP_ERROR, LIST_ERROR, LOST_TERM, LOST_LEASE, LATE_LEASE, LOST_MARK, LIVE, MARKED}) {
     Fixture f;
-    f.owner = t3;
+    f.owner = {1, 4};
     f.database.number = 3;
     f.cut = false;
     f.intents.insert(key(FacetIntentKey{f.database, t1}));
@@ -1212,7 +1323,7 @@ void openingEvidence(kj::WaitScope& wait) {
     if (c == DIRECTORY_CYCLE) f.fault = Fixture::CYCLE;
     if (c == GROUPED) f.groupedRequests = true;
     if (c == FOREIGN) f.intents.insert(key(FacetIntentKey{{db.object, 4}, t1}));
-    if (c == FUTURE) f.intents.insert(key(FacetIntentKey{f.database, {1, 4}}));
+    if (c == FUTURE) f.intents.insert(key(FacetIntentKey{f.database, {1, 5}}));
     if (c == LOOKUP_ERROR) f.probeFailed = true;
     if (c == LIST_ERROR) f.fault = Fixture::LIST;
     if (c == LOST_TERM || c == LATE_LEASE || c == LIVE) {
@@ -1637,6 +1748,9 @@ int main() {
   facetOrders(io.waitScope);
   outstandingMark(io.waitScope);
   lateRequest(io.waitScope);
+  markedRequestCleanup(io.waitScope);
+  delayedCutAfterDeletionChoice(io.waitScope);
+  unknownRequests(io.waitScope);
   openingEvidence(io.waitScope);
   delayedCuts(io.waitScope);
   restoredLinks(io.waitScope);
