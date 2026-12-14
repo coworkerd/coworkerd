@@ -71,6 +71,10 @@ do/<namespace id>/...                         object data and ownership (durable
 A `<revision>` and a `<sequence>` are decimal numbers 20 digits wide, starting at 1, so that key order is numeric
 order (object data uses hexadecimal widths of its own). A `<hash>` is the SHA-256 of the object's bytes in
 lowercase hexadecimal. Every object is JSON with a `format` number unless stated otherwise.
+The objects under `tenants/<tenant id>/modules/` are raw module or asset bytes, without a wrapper.
+Definitions and package directories are JSON. Verify the digest of the bytes as stored, then
+validate their fields. Equivalent JSON escapes can give different hashes. A reader need not
+reproduce the writer's spelling and must accept either valid spelling under its own hash.
 
 The other parts of a name have a fixed form as well: a `<tenant id>` as in section 8; a `<hostname>` in
 lowercase, at most 253 characters, of at least two labels of letters, digits and hyphens that neither start nor
@@ -403,6 +407,10 @@ same finds that entry and goes on with the same id; one that asks for something 
 while the entry is there. Nodes do not serve an entry marked as restoring; a later revision removes the mark
 when the copy is complete, and a restore that is given up is removed by the flow above.
 
+A bookmark request and the resolved position in the reservation must agree on the source
+namespace, object, database number, commit and checksum. Reject a disagreement on both
+writing and reading the manifest. Only a timestamp request chooses a position by time.
+
 A restore reservation fixes the target and resolved source bookmark. Source pruning continues.
 After a lost reply check for a committed activation or a complete, verified copy. If copying still needs
 source data, resume only at the recorded bookmark. If that history is unavailable, fail the copy and
@@ -418,8 +426,13 @@ times, so offering it later changes no object.
 - One key is one object `credentials/<tenant id>/<key id>`: scope, the hash of the secret part, a description,
   creation and expiry times. The secret itself is not stored. A token is `cwk_<tenant id>_<key id>_<secret>`,
   the secret being 64 lowercase hexadecimal digits; a tenant id holds no underscore, so the parts cannot be
-  mistaken. Verifying it reads the key's object and looks for its revoked mark, and lists nothing.
+  mistaken. Verification reads only that key and its revocation mark under `credentials/`.
+  It never lists credentials. It then requires a registered, active tenant using section 5,
+  including the listing of that tenant's manifest names and the final deletion check.
+  Incomplete evidence grants no access.
 - Revoking creates `<key id>.revoked`; the key's object is not changed.
+  An administrative listing must not report a key already revoked before the listing
+  as live if tenant cleanup removes its mark during the read. Fail the listing if needed.
 - Only the control plane reads and writes below `credentials/`; a node's identity has no access to it. The
   administrator's credentials stay in configuration.
 - A Worker's secrets stay sealed inside the tenant's manifest. Each secret records the fingerprint of the key

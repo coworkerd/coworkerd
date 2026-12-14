@@ -139,6 +139,29 @@ count intact even if it precedes acceptance. Fill any missing slots under 6.3.
 - The logs of a database go up in order, whoever uploads them: a log is created only after the create of the one before it has succeeded, or after the uploader was told that everything before it is in the bucket. So the bucket never holds a commit of a term without the commits before it, and an upload that stopped half-way leaves no gap for a reader to meet (section 3, rule 6).
 - When a request writes several databases of one object (facets), each database is confirmed on its own. If the request fails, some of them may have been written and others not. Data that must succeed or fail together belongs in one transaction of one database.
 
+**Object size before growth.** Count the root and every live facet of this object, including
+closed databases. Charge final page count times page size per database, plus outstanding
+growth reservations. Resolve the namespace's tenant before admission. The object total is
+exact even when the remote part of the tenant quota is an estimate. A shrink frees space
+only on commit. A rollback releases its reservation. An exceeded quota alone does not
+prevent a write that leaves the size unchanged or reduces it.
+
+If the total is unknown when a request needs room to grow, page through this object's
+facet registry. Account for database zero even though it has no registry entry. Resolve
+facet deletion first (2.1). For each cold, live database establish the same verified
+history and answered cut as for first open (3, 6.5). Take page count and page size
+from the verified end of that history. An empty history needs proof, including its cut
+at position 1. No sibling needs a running SQLite instance. Reuse the settled cut on
+later open under continuous ownership. A late file excluded by that cut cannot change the total.
+
+Coordinate this scan with local commits, reservations, new bindings and deletions for that
+object. Include local commits still awaiting upload. Never replace a newer charge with a
+late scan result. Include a new facet before its first reservation. Drop a facet's charge
+only after its permanent mark is confirmed and its writes have settled. A change of owner,
+an unresolved cut or incomplete evidence prevents growth on that result. Prepare the total
+outside the synchronous commit check. The first growing write can therefore wait for every
+database of this object. The check needs no scan of other objects.
+
 ### 4.2 Upload, merge, snapshot
 
 | Rule | When | What |
@@ -150,7 +173,7 @@ count intact even if it precedes acceptance. Fill any missing slots under 6.3.
 - The snapshot threshold counts the bytes of logs needed for replay. Retained history and late files can still fill a directory when replay needs no logs.
 - A sender that still has the encoded small log in the same term may retry its conditional PUT with the same range, name and bytes. Even in one term, the owner may upload 64 and 65 separately while a partner's first PUT of [64,65] is still in flight. That log can arrive after merges [1,64] and [65,128]. Section 10 applies even then. It also applies to a late log from an earlier term if the log survives the cuts and snapshots in section 3.
 - Only the owner merges and writes snapshots, and one database does one of the two at a time, so file boundaries normally line up. The reading rules do not depend on that.
-- The owner keeps each database's unmerged small logs in memory. It lists a database's directory at two moments only: when it first opens the database after a takeover or a restart, and after every snapshot -- the latter to delete everything the snapshot covers, small logs uploaded by partners included.
+- The owner keeps each database's unmerged small logs in memory. It lists the directory for first access after takeover or restart, including the size check in 4.1, and again to load an image if that check left the database closed. After every snapshot it lists the directory to remove covered files, including small logs uploaded by partners.
 - A snapshot is taken inside one read transaction of the kernel, at the commit number the transaction started at; writes are not paused. Before the upload the snapshot is checked against the log chain: the database checksum it computes must equal the chain's at that position, or it is not uploaded. A merged log is checked the same way (both checksums).
 - The snapshot rule bounds the total upload: when a snapshot is written, at least as many bytes of logs as the database is large were uploaded since the last one.
 - Idle databases are finished: some time after a database's last write, the owner merges its remaining small logs or writes a snapshot, so that a cold database is one or two files in the bucket.
@@ -263,7 +286,7 @@ A successor looks at the shard's highest term only, and acts in two cases only: 
 4. It waits for enough answers: enough that every confirmed commit which is not in the bucket is held by at least one of the answering partners, which is "partners - confirmations + 1", both numbers from that term's file. A successor that is itself one of the partners counts itself. A term without partners has one holder, its owner, and nobody else can answer for it. Back, that node finds the later term in the bucket, uploads what its own log holds of the term under that term's name, and then writes the term's release marker: this is its answer, and it reaches the successor through the bucket, also while the two nodes cannot reach each other. When no later term exists, it opens the next term itself instead (6.4). A successor goes on without that marker only once the node is retired. An answer counts because a node id belongs to one data directory (bucket-format.md, section 11). Without enough answers the shard does not start writing.
 5. A partner's answer names the databases it holds or uploaded commits of. With enough answers the successor writes, for each object whose own database is among them, an alarm hint that is due at once, under its own term (section 11). It opens none of them now and keeps no list.
 6. Then it creates "open" for its own term. If that create finds "void", a newer successor has replaced it, and it steps back.
-7. After that every database is opened when a request or an alarm needs it: list its directory, read from the bucket, write a cut marker first (6.5), then serve.
+7. Open a database only when a request or an alarm needs it. Verify its history and establish its cut (6.5) before serving. The size check in 4.1 may establish a sibling's cut without opening it for service. Takeover itself scans no object's facets.
 
 No data is moved and no node directory is cleared; the successor does not fetch logs from partners and needs no database beforehand. If any step stops half-way, the next successor repeats it from step 1 with a newer term, and nothing already written is wrong. A partner answers a repeated request from what it remembers, and no database leaves that list before the owner's notice covers it or a later term of the shard is open (4.1); a successor that stops after step 6 has left its hints in the bucket for the next owner. Asking one term's partners is enough: a term that is open means that every commit confirmed before it is in the bucket.
 
@@ -339,7 +362,7 @@ An owner can stall as a whole (a frozen virtual machine) and wake without knowin
 - Replacement first, then confirm the term in the bucket, then delete (section 5). What the old owner can still delete is only what the new owner already saw replaced when it took over.
 - On reading, the higher term decides (section 3, rule 4). A late file of the old owner or of a partner either has the content of the new owner's history (a harmless duplicate) or reaches beyond the new term's line (does not count). A cut marker that arrives after a later owner listed the directory is not named by that owner's cut marker, and draws no line once that one is in the bucket.
 
-The cut marker serves the third rule: it states where a term starts on this database. An owner writes one when it first opens a database, before it serves it, and it serves only once the create was answered while its epoch had not expired. Until then it writes no file of that term to the database's directory, deletes none from it by the table of section 5, and removes no alarm hint of the object (section 11). A node that returns from a restart writes one, and so does a successor after a release marker: a file of an earlier owner can arrive late whichever way the term before ended. Only a process that already wrote one for this database and has held the shard without a break since, through changes of partners, writes no second one.
+The cut marker serves the third rule: it states where a term starts on this database. An owner writes one on first access to a database, including for the size check in 4.1, before it serves it, and it serves only once the create was answered while its epoch had not expired. Until then it writes no file of that term to the database's directory, deletes none from it by the table of section 5, and removes no alarm hint of the object (section 11). A node that returns from a restart writes one, and so does a successor after a release marker: a file of an earlier owner can arrive late whichever way the term before ended. Only a process that already wrote one for this database and has held the shard without a break since, through changes of partners, writes no second one.
 
 Before sending its first cut or admitting writes on a facet, the successor resolves deletion requests under section 2.1. A permanent mark can still be in flight when the lookup finds none. Only a higher-term cut already in the bucket or a snapshot covering that cut can exclude an older request. The successor cannot create a cut to dismiss a request it must complete. Removing a request never grants permission to serve.
 
@@ -385,6 +408,12 @@ Commit numbering continues and the checksum checks in section 3 still apply.
 - Between owner and partners, commits stay SQLite frames with the term, the commit number, the commit time and both checksums; they become LTX at upload.
 - The term is in the name only; the LTX header is not changed.
 - The format puts no bound on the size of a commit. The default limit between owner and partner is 67,104,768 bytes including framing and metadata. Before admitting a commit the owner ensures that it fits by itself in one small log after LTX encoding, including compression expansion, index and trailer. The owner and partners split larger batches only between commits. Raising the record limit requires checking the encoded bound again (section 12).
+  Before SQLite commits, check the whole peer record against its limit and independently
+  prove a complete single-commit LTX file fits the conditional request limit, even with
+  no partners. Use its encoded size or a safe upper bound for every permitted encoder,
+  including the header, pages, index and trailer. Both limits admit equality. A missing
+  or overflowing bound cannot establish a fit. The check uses the same encoding and
+  request limits as the uploaders (9.4, 12).
 
 ## 9. How the format stays stable
 
@@ -484,7 +513,12 @@ Local files; the protocol and the tail log between owner and partners, which onl
   ending at 65 cannot revive an expired point. An eligible snapshot alone supplies its
   own end. Evidence for an expired end must identify a file that actually proves expiry,
   even if a younger replacement reaches further.
-- Restore to a point in time takes the newest snapshot before the target and the logs before it. Select only eligible file ends, about every 30 seconds while small logs are kept. Never interpolate within a file. A restore treats a fully expired file as deleted even if it is still listed. Files may be removed in any order once eligible. A restore reads the directory as it stood at one moment (section 3). A file of a replaced owner that arrived after its successor listed the directory, and before the successor's cut marker did, counts in that state, so the copy can hold a commit that the source excludes from then on. Such a commit was never confirmed and its request was never answered; the source is not changed by the copy. A restore writes into a new namespace (bucket-format.md, section 9). A bookmark is a database, a commit number and the checksum at that position.
+- A bookmark identifies exactly one source namespace, object, database number, commit
+  and database checksum. Require an eligible end at that commit with that checksum.
+  If unavailable, fail the lookup. Never substitute another end or another history at
+  the same number. The reservation preserves this identity and the copy verifies it
+  before activation (bucket-format.md, section 9).
+- Restore to a point in time takes the newest snapshot before the target and the logs before it. Select only eligible file ends, about every 30 seconds while small logs are kept. Never interpolate within a file. A restore treats a fully expired file as deleted even if it is still listed. Files may be removed in any order once eligible. A restore reads the directory as it stood at one moment (section 3). A file of a replaced owner that arrived after its successor listed the directory, and before the successor's cut marker did, counts in that state, so the copy can hold a commit that the source excludes from then on. Such a commit was never confirmed and its request was never answered; the source is not changed by the copy. A restore writes into a new namespace (bucket-format.md, section 9).
 
 ## 11. Alarms
 
