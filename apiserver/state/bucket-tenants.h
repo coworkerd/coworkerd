@@ -1,5 +1,6 @@
 #pragma once
 
+#include "credentials.h"
 #include "object-store.h"
 #include "state/bucket-marker.h"
 #include "state/tenant-ids.h"
@@ -8,24 +9,26 @@
 
 #include <utility>
 
-namespace coworkerd {
-class ListingProgress;
-}
-
 namespace coworkerd::control {
 
-// One request or maintenance worker per adapter. All three stores must
-// target the same fixed bucket verified at startup. The control plane
-// supplies the manifest, credential and namespace operations separately.
-template <typename Objects, typename Progress = ListingProgress>
+class TenantStore;
+
+// One request or maintenance worker per adapter. All stores must
+// target the same fixed bucket verified at startup. Reader supplies
+// TenantStore::read, including registration and the final deletion check.
+template <typename Objects, typename Reader = TenantStore>
 class BucketTenants: public state::TenantRegistry {
 public:
   BucketTenants(Objects& objects, state::MarkerStore& markers, state::NamespaceReader& namespaces,
-      state::Bucket expected, state::MemberFeatures local)
+      Reader& reader, state::Bucket expected, state::MemberFeatures local)
       : objects(objects), markers(markers), namespaces(namespaces),
-        expected(std::move(expected)), local(std::move(local)) {
+        expected(std::move(expected)), local(std::move(local)), keys(*this, reader) {
     KJ_REQUIRE(state::sameCluster(this->expected, this->local), "unbound tenant writer");
   }
+
+  KJ_DISALLOW_COPY_AND_MOVE(BucketTenants);
+
+  CredentialStore& credentials() { return keys; }
 
   kj::Promise<bool> registerOnce(state::TenantRegistration record) final {
     co_await checkWriter();
@@ -51,7 +54,7 @@ public:
   }
 
   kj::Promise<unsigned> successors(std::string id, uint64_t after) final {
-    Progress progress;
+    ListingProgress progress;
     auto prefix = state::manifestsPrefix(id);
     std::optional<uint64_t> first;
     std::string token;
@@ -93,7 +96,45 @@ private:
   state::NamespaceReader& namespaces;
   const state::Bucket expected;
   const state::MemberFeatures local;
-  std::optional<Progress> deletions, registrations;
+  std::optional<ListingProgress> deletions, registrations;
+
+  class Credentials final: public BucketCredentials<Objects> {
+  public:
+    Credentials(BucketTenants& owner, Reader& reader)
+        : BucketCredentials<Objects>(owner.objects), owner(owner), reader(reader) {}
+
+    kj::Promise<bool> active(std::string id) override {
+      auto current = co_await reader.read(id);
+      requireStorage(!current || current->tenantId == id, "wrong tenant in credential lookup");
+      co_return current && current->status == "active";
+    }
+
+    kj::Promise<bool> createOnce(Credential record) override {
+      co_await owner.checkWriter();
+      co_return co_await BucketCredentials<Objects>::createOnce(std::move(record));
+    }
+
+    kj::Promise<void> revokeOnce(Revocation mark) override {
+      co_await owner.checkWriter();
+      co_await BucketCredentials<Objects>::revokeOnce(std::move(mark));
+    }
+
+    kj::Promise<void> removeListed(std::string prefix, std::string name) override {
+      co_await owner.checkWriter();
+      co_await BucketCredentials<Objects>::removeListed(std::move(prefix), std::move(name));
+    }
+
+  private:
+    BucketTenants& owner;
+    Reader& reader;
+  } keys;
+
+  // The tenant registry has closed admission or verified a permanent
+  // mark. Each call starts an independent credential inventory.
+  kj::Promise<void> removeCredentials(std::string id) final {
+    co_await checkWriter();
+    co_await control::removeCredentials(keys, std::move(id), 1000);
+  }
 
   kj::Promise<void> checkWriter() {
     auto error = co_await state::checkBucket(markers, expected.format, expected, state::Access::REWRITE, local);
@@ -111,7 +152,7 @@ private:
     co_return record;
   }
 
-  kj::Promise<ObjectListingPage> list(Progress& progress, std::string prefix, uint32_t limit, std::string token) {
+  kj::Promise<ObjectListingPage> list(ListingProgress& progress, std::string prefix, uint32_t limit, std::string token) {
     auto page = co_await objects.listPage(prefix, limit, std::move(token));
     progress.advance(page.nextToken);
     requireStorage(page.objects.size() <= limit && page.commonPrefixes.empty(), "invalid tenant listing page");
@@ -121,7 +162,7 @@ private:
   }
 
   using Visit = kj::Promise<std::string>(state::TenantRegistry&, std::string, uint32_t);
-  kj::Promise<void> sweep(std::optional<Progress>& progress, Visit& visit, uint32_t limit) {
+  kj::Promise<void> sweep(std::optional<ListingProgress>& progress, Visit& visit, uint32_t limit) {
     KJ_REQUIRE(!progress, "tenant scan already in progress");
     progress.emplace();
     KJ_DEFER(progress.reset());
@@ -175,7 +216,7 @@ private:
   }
 
   kj::Promise<void> sweepObjects(uint64_t minimumAge) {
-    Progress progress;
+    ListingProgress progress;
     std::string token;
     do {
       auto page = co_await list(progress, std::string(DATA_ROOT), 1000, std::move(token));
@@ -190,7 +231,7 @@ private:
   }
 
   kj::Promise<void> sweepUploads(uint64_t minimumAge) {
-    Progress progress;
+    ListingProgress progress;
     std::string key, uploadId;
     do {
       auto page = co_await objects.listMultipartPage(std::string(DATA_ROOT), std::move(key), std::move(uploadId));
@@ -213,7 +254,7 @@ private:
   kj::Promise<void> removeDirectory(std::string id) final {
     KJ_REQUIRE(id != "default", "cannot purge the system tenant");
     auto prefix = state::tenantPrefix(id);
-    Progress progress;
+    ListingProgress progress;
     std::string token;
     do {
       auto page = co_await list(progress, prefix, 1000, std::move(token));

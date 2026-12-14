@@ -1,7 +1,8 @@
 #include "bucket-tenants.h"
 
+#include "state/manifest.h"
+
 #include <map>
-#include <set>
 #include <stdexcept>
 
 namespace {
@@ -17,23 +18,11 @@ void fails(kj::WaitScope& wait, kj::Promise<T> promise, bool storage = true) {
   try {
     promise.wait(wait);
   } catch (const kj::Exception& e) {
-    check(!storage || isStorageFailure(e), "lost storage error");
+    if (storage && !isStorageFailure(e)) throw;
     return;
   }
   throw std::runtime_error("expected failure");
 }
-
-// The same adapter uses ListingProgress in the product.
-struct Progress {
-  std::set<std::pair<std::string, std::string>> uploads;
-  void advance(std::string_view key, std::string_view uploadId) {
-    requireStorage(key.empty() == uploadId.empty() && uploads.emplace(key, uploadId).second, "bad upload cursor");
-  }
-  std::set<std::string> seen;
-  void advance(std::string_view token) {
-    requireStorage(seen.emplace(token).second, "repeated token");
-  }
-};
 
 const std::string registrationKey = key(TenantIdKey{"a", false});
 const std::string mark = key(TenantIdKey{"a", true});
@@ -53,9 +42,17 @@ struct Store final: MarkerStore, NamespaceReader {
   std::map<std::string, std::string> data;
   std::map<std::string, NamespaceRegistration> records;
   std::map<std::pair<std::string, std::string>, ObjectListingPage> pages;
-  std::vector<std::string> reads, removed, namespaceReads, visits, writes, credentials;
+  std::vector<std::string> reads, removed, namespaceReads, visits, writes, tenantReads;
   std::vector<std::pair<std::string, std::string>> lists;
-  std::set<std::string> keys;
+  std::optional<Manifest> latest;
+  bool unavailable = false;
+  kj::Promise<std::optional<Manifest>> read(std::string id) {
+    tenantReads.push_back(id);
+    if (unavailable) failStorage("tenant read failed");
+    if (!data.contains(key(TenantIdKey{id, false})) || data.contains(key(TenantIdKey{id, true})))
+      co_return std::nullopt;
+    co_return latest;
+  }
   std::optional<ObjectResponse> readError, deleteReply;
   bool pause = false, lose = false;
   std::string changeAt;
@@ -97,6 +94,8 @@ struct Store final: MarkerStore, NamespaceReader {
     check(lists.size() <= 32, "scan failed to stop");
     if (pause) co_await kj::Promise<void>(kj::NEVER_DONE);
     if (changeAt == prefix) actual = newBucket(expected.format);
+    if (prefix == credentialsPrefix("a") && token.empty() && !pages.contains({prefix, token}))
+      co_return ObjectListingPage{};
     auto p = pages.at({prefix, token});
     if (holdObjects && prefix == "do/") co_await *std::exchange(holdObjects, nullptr);
     if (outerLimit && (prefix == tenantIdsPrefix() || prefix == namespacesPrefix()))
@@ -109,6 +108,9 @@ struct Store final: MarkerStore, NamespaceReader {
     if (readError) co_return *readError;
     if (data.contains(name)) co_return ObjectResponse{200, data.at(name)};
     co_return ObjectResponse{404, "<Error><Code>NoSuchKey</Code></Error>"};
+  }
+  kj::Promise<CreateResult> create(std::string name, std::string bytes) {
+    return createOnce(std::move(name), std::move(bytes));
   }
   kj::Promise<CreateResult> createOnce(std::string name, std::string bytes) {
     check(ObjectStore::stateKey(name, false), "bad PUT key");
@@ -151,15 +153,10 @@ struct Store final: MarkerStore, NamespaceReader {
   }
 };
 
-struct Registry final: control::BucketTenants<Store, Progress> {
+struct Registry final: control::BucketTenants<Store, Store> {
   Store& store;
-  explicit Registry(Store& s): BucketTenants(s, s, s, s.expected, s.local), store(s) {}
+  explicit Registry(Store& s): BucketTenants(s, s, s, s, s.expected, s.local), store(s) {}
   std::string randomId() override { return "lost"; }
-  kj::Promise<void> removeCredentials(std::string id) override {
-    store.credentials.push_back(id);
-    store.keys.erase(id);
-    return kj::READY_NOW;
-  }
   kj::Promise<void> revisitNamespace(NamespaceRegistration record) override {
     store.visits.push_back(record.namespaceId);
     return kj::READY_NOW;
@@ -219,13 +216,75 @@ void revisions(kj::WaitScope& wait) {
   fails(wait, r.successors("a", 1));
 }
 
+void credentials(kj::WaitScope& wait) {
+  Store s;
+  Registry r(s);
+  auto& keys = r.credentials();
+  s.latest = Manifest{};
+  s.latest->tenantId = "a";
+  s.latest->status = "active";
+  check(!keys.active("a").wait(wait), "unregistered tenant was active");
+  s.data[registrationKey] = encodeRegistration(TenantRegistration{"a", 1});
+  s.feature = Feature{"future", Feature::MAY_IGNORE, s.expected.format};
+  fails(wait, control::issue(keys, "a", "tenant:a", {}, 10, 0), false);
+  check(s.writes.empty(), "issued under incompatible features");
+  s.feature.reset();
+  auto token = control::issue(keys, "a", "tenant:a", {}, 10, 0).wait(wait);
+  auto authenticate = [&] {
+    return control::authenticateCredential(keys, control::encodeToken(token), {}, "tenant:a", 11);
+  };
+  auto identity = authenticate().wait(wait);
+  check(identity && !identity->administrator && identity->tenantId == "a" && identity->keyId == token.keyId,
+      "lost tenant identity");
+  check(s.tenantReads == std::vector<std::string>(5, "a") && s.lists.empty(), "non-local credential lookup");
+  s.latest->tenantId = "b";
+  fails(wait, authenticate());
+  s.latest->tenantId = "a";
+  s.latest->status = "deleting";
+  check(!authenticate().wait(wait), "accepted a closing tenant");
+  s.latest->status = "active";
+  s.data[mark] = encodeDeletion(TenantDeletion{"a", 12});
+  check(!authenticate().wait(wait), "accepted a late active manifest");
+  s.data.erase(mark);
+  s.unavailable = true;
+  fails(wait, authenticate());
+  s.unavailable = false;
+  s.actual = newBucket(s.expected.format);
+  fails(wait, control::revoke(keys, {"a", token.keyId, 13}), false);
+  check(s.writes.size() == 1, "revoked in the wrong bucket");
+  s.actual = s.expected;
+  control::revoke(keys, {"a", token.keyId, 14}).wait(wait);
+  check(!authenticate().wait(wait), "accepted revoked key");
+  s.data[mark] = encodeDeletion(TenantDeletion{"a", 15});
+  auto prefix = credentialsPrefix("a");
+  auto name = key(CredentialKey{"a", token.keyId, false});
+  s.page(tenantIdsPrefix(), "", "", {mark});
+  s.page(prefix, "", "", {name});
+  s.page(tenantPrefix("a"), "", "", {current});
+  s.changeAt = prefix;
+  fails(wait, r.sweepDeletedTenants(), false);
+  check(s.removed.empty(), "removed credentials after marker replacement");
+  s.changeAt.clear();
+  s.actual = s.expected;
+  s.deleteReply = ObjectResponse{503, {}};
+  fails(wait, r.sweepDeletedTenants());
+  check(s.removed == std::vector{name} && s.data.contains(name), "continued purge after credential failure");
+}
+
 void restart(kj::WaitScope& wait) {
   Store s;
   auto tenant = tenantPrefix("a");
   s.data[registrationKey] = encodeRegistration(TenantRegistration{"a", 1});
   s.data[mark] = encodeDeletion(TenantDeletion{"a", 2});
   s.data[neighbor] = "keep";
-  s.keys.insert("a-b");
+  auto keys = credentialsPrefix("a");
+  auto credential = key(CredentialKey{"a", std::string(16, '1'), false});
+  auto revoked = key(CredentialKey{"a", std::string(16, '1'), true});
+  auto sibling = key(CredentialKey{"a-b", std::string(16, '1'), false});
+  s.data[sibling] = "keep";
+  s.page(keys, "", "A", {credential});
+  s.page(keys, "A", "B");
+  s.page(keys, "B", "", {revoked});
   s.page(tenantIdsPrefix(), "", "A", {registrationKey});
   s.page(tenantIdsPrefix(), "A", "B");
   s.page(tenantIdsPrefix(), "B", "", {mark});
@@ -240,19 +299,21 @@ void restart(kj::WaitScope& wait) {
   for (unsigned pass = 1; pass <= 2; ++pass) {
     // A late write can recreate each object after the first purge.
     s.data[current] = s.data[module] = "late";
-    s.keys.insert("a");
+    s.data[credential] = s.data[revoked] = "late";
     if (pass == 2) s.records[ns] = {ns, "a", NamespaceRegistration::CLASS, 1, 3};
     Registry r(s);
     auto ids = r.sweepDeletedTenants(1).eagerlyEvaluate(nullptr);
     r.sweepTenantNamespaces(1).wait(wait);
     ids.wait(wait);
-    check(s.credentials.size() == pass && s.keys == std::set<std::string>{"a-b"}, "credential purge");
-    check(!s.data.contains(current) && !s.data.contains(module) && s.removed.size() == 2 * pass, "directory purge");
+    check(!s.data.contains(credential) && !s.data.contains(revoked) && s.data.at(sibling) == "keep",
+        "credential purge crossed tenant boundary or missed late keys");
+    check(!s.data.contains(current) && !s.data.contains(module) && s.removed.size() == 4 * pass, "directory purge");
     check(s.data.contains(registrationKey) && s.data.contains(mark) && s.data.at(neighbor) == "keep",
         "crossed the tenant boundary");
     check(s.namespaceReads.size() == pass && s.visits.size() == pass - 1, "late namespace not revisited");
-    check(s.lists.size() == 9 * pass, "missing or per-tenant namespace pass");
+    check(s.lists.size() == 12 * pass, "missing or per-tenant namespace pass");
   }
+  s.lists.clear();
   Registry r(s);
   s.outerLimit.reset();
   s.records[ns].tenantId = "a-b";
@@ -262,7 +323,7 @@ void restart(kj::WaitScope& wait) {
   fails(wait, r.sweepTenantNamespaces());
   s.data[mark] = encodeDeletion(TenantDeletion{"a-b", 9});
   fails(wait, r.sweepDeletedTenants());
-  check(s.credentials.size() == 2, "unverified deletion reached cleanup");
+  check(s.removed.size() == 8, "unverified deletion reached cleanup");
 }
 
 void cycles(kj::WaitScope& wait) {
@@ -284,7 +345,7 @@ void cycles(kj::WaitScope& wait) {
     s.page(tenantIdsPrefix(), "B", "", {mark});
     cycle(tenantPrefix("a"), current);
     fails(wait, r.sweepDeletedTenants());
-    check(s.lists.size() == 12 && s.removed.empty(), "removed an entry on a repeated page");
+    check(s.lists.size() == 13 && s.removed.empty(), "removed an entry on a repeated page");
     s.page(tenantPrefix("a"), "B", "", {current});
     r.sweepDeletedTenants().wait(wait);
     check(s.removed == std::vector{current}, "failed pass poisoned retry");
@@ -312,7 +373,7 @@ void failures(kj::WaitScope& wait) {
   s.feature.reset();
   s.changeAt = tenantIdsPrefix();
   fails(wait, r.sweepDeletedTenants(), false);
-  check(s.lists.size() == 1 && s.credentials.empty(), "marker not rechecked on continuation");
+  check(s.lists.size() == 1 && s.removed.empty(), "marker not rechecked on continuation");
   s.changeAt.clear();
   s.actual = s.expected;
   s.pause = true;
@@ -329,7 +390,7 @@ void failures(kj::WaitScope& wait) {
   fails(wait, r.sweepDeletedTenants());
   s.page(tenantIdsPrefix(), "", "", {key(TenantIdKey{"default", true})});
   fails(wait, r.sweepDeletedTenants());
-  check(s.credentials.empty(), "partial listing or system deletion accepted");
+  check(s.removed.empty(), "partial listing or system deletion accepted");
   s.page(tenantIdsPrefix(), "", "", {mark});
   s.changeAt = namespacesPrefix();
   s.page(namespacesPrefix(), "", "", {nsKey});
@@ -339,7 +400,7 @@ void failures(kj::WaitScope& wait) {
   s.actual = s.expected;
   s.changeAt = tenantIdsPrefix();
   fails(wait, r.sweepDeletedTenants(), false);
-  check(s.credentials.empty(), "removed credentials after losing the bucket");
+  check(s.removed.empty(), "removed credentials after losing the bucket");
   s.actual = s.expected;
   s.changeAt = tenantPrefix("a");
   fails(wait, r.sweepDeletedTenants(), false);
@@ -468,6 +529,7 @@ int main() {
   kj::WaitScope wait(loop);
   records(wait);
   revisions(wait);
+  credentials(wait);
   restart(wait);
   cycles(wait);
   failures(wait);
