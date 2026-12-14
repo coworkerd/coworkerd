@@ -48,7 +48,7 @@ void boundaries() {
 void sharedLimit() {
   struct Limits { uint64_t recordLimit, encodedSmallLogLimit; };
   struct Upload { uint64_t singleRequestBytes; };
-  struct Proposal { uint32_t pageSize; uint64_t encodedSmallLogBytes; };
+  struct Proposal { uint32_t pageSize; uint64_t encodedSmallLogBytes, recordBytes; uint32_t finalPageCount; };
   auto other = ltxBlockEncoder({3, 0}, request - 1);
   for (bool solo: {false, true}) {
     PublicationPolicy policy(owner, solo ? std::vector<CommitEncoder>{} : std::vector{other});
@@ -58,12 +58,21 @@ void sharedLimit() {
     auto partner = policy.configure(guard, upload, [](uint64_t value) { return value; });
     expect(guard.encodedSmallLogLimit == limit && upload.singleRequestBytes == limit &&
         partner == limit && guard.recordLimit == largerPeerLimit, "inconsistent publication limits");
-    Proposal proposed{4096, 1};
+    Proposal proposed{4096, 1, 4300, 1};
     ++guard.recordLimit;
     expect(policy.prepare(guard, proposed, 4120) &&
         proposed.encodedSmallLogBytes == commitPublication(4096, 4120, owner)->encodedBytes,
         "peer policy affected the bound");
-    expect(!policy.prepare(guard, proposed, 4119), "missing bound admitted");
+    expect(!policy.prepare(guard, proposed, 4119) && !proposed.encodedSmallLogBytes, "stale bound admitted");
+    proposed.recordBytes = guard.recordLimit + 1;
+    expect(!policy.prepare(guard, proposed, 4120), "peer limit ignored");
+    proposed.recordBytes = guard.recordLimit;
+    expect(policy.prepare(guard, proposed, 4120), "peer equality refused");
+    expect(!policy.prepare(guard, proposed, 18432ull * 4120), "oversize encoding admitted");
+    expect(!policy.prepare(guard, proposed, 0), "missing frames for a nonempty image");
+    proposed.finalPageCount = 0;
+    expect(policy.prepare(guard, proposed, 0) && proposed.encodedSmallLogBytes == owner.bound(4096, 0),
+        "forgot the overhead for an empty image");
     ++guard.encodedSmallLogLimit;
     expect(!policy.prepare(guard, proposed, 4120), "admitted under a different request policy");
   }
@@ -72,6 +81,75 @@ void sharedLimit() {
       PublicationPolicy policy(owner, {invalid});
     } catch (const std::invalid_argument&) { continue; }
     throw std::runtime_error("configured an unknown partner encoder");
+  }
+}
+
+void switching(kj::WaitScope& wait) {
+  enum Scenario { FIT, EXPANDS, LOWER_PEER, INCOMPLETE, ADMISSION, FLUSH, BLOCKED };
+  for (auto mode: {FIT, EXPANDS, LOWER_PEER, INCOMPLETE, ADMISSION, FLUSH, BLOCKED}) {
+    constexpr uint64_t bytes = 4300;
+    auto limit = owner.bound(4096, 1).value();
+    auto partner = ltxBlockEncoder({3, 0}, limit);
+    if (mode == EXPANDS) {
+      partner.bound = [](uint32_t size, uint64_t n) -> std::optional<uint64_t> {
+        return owner.bound(size, n).value() + 1;
+      };
+    }
+    auto peer = mode == LOWER_PEER ? bytes - 1 : bytes;
+    uint64_t revision = 1;
+    bool stopped = false, settled = false, draining = false, debt = true, installed = false;
+    auto scanned = kj::newPromiseAndFulfiller<void>();
+    auto disk = kj::newPromiseAndFulfiller<void>();
+    auto upload = kj::newPromiseAndFulfiller<void>();
+    PublicationSwitch change{
+      [&] { return revision; },
+      [&](PublicationSwitch::Check check) -> kj::Promise<bool> {
+        auto fits = check(bytes, 4096, 4120, false);
+        expect(fits == (mode != EXPANDS && mode != LOWER_PEER), "wrong encoding or peer bound");
+        co_await scanned.promise;
+        co_return mode != INCOMPLETE;
+      },
+      [&] { stopped = true; },
+      [&]() -> kj::Promise<void> {
+        expect(stopped, "settled before fencing");
+        co_await disk.promise;
+        settled = true;
+      },
+      [&]() -> kj::Promise<void> {
+        expect(settled, "drained before late flush");
+        draining = true;
+        co_await upload.promise;
+        if (mode != BLOCKED) debt = false;
+      },
+      [&] { return !debt; },
+      [&](PublicationPolicy policy, uint64_t bound) {
+        expect(bound == peer && policy.fits(peer, bytes, 4096, 4120) ==
+            (mode != EXPANDS && mode != LOWER_PEER), "installed different limits");
+        installed = true;
+      }};
+    auto pending = change.change(PublicationPolicy(owner, {partner}), peer);
+    expect(!pending.poll(wait) && !stopped && !installed, "installed during inventory");
+    if (mode == ADMISSION || mode == FLUSH || mode == BLOCKED) ++revision;
+    scanned.fulfiller->fulfill();
+    if (mode == FIT) {
+      pending.wait(wait);
+      expect(installed && !stopped, "compatible policy blocked admission");
+      continue;
+    }
+    expect(!pending.poll(wait) && stopped && !draining && !installed, "late writes bypassed fence");
+    disk.fulfiller->fulfill();
+    expect(!pending.poll(wait) && draining && !installed, "skipped old publisher");
+    upload.fulfiller->fulfill();
+    if (mode == BLOCKED) {
+      try {
+        pending.wait(wait);
+        throw std::runtime_error("lost unencodable record");
+      } catch (const kj::Exception&) {}
+      expect(!installed && debt && stopped, "changed policy with outstanding debt");
+    } else {
+      pending.wait(wait);
+      expect(installed && !debt, "did not install after drain");
+    }
   }
 }
 
@@ -106,4 +184,7 @@ int main() {
   boundaries();
   allWriters();
   sharedLimit();
+  kj::EventLoop loop;
+  kj::WaitScope wait(loop);
+  switching(wait);
 }

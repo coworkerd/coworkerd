@@ -2,8 +2,12 @@
 
 #include "ltx.h"
 
+#include <kj/async.h>
+#include <kj/debug.h>
+
 #include <algorithm>
 #include <bit>
+#include <functional>
 #include <limits>
 #include <optional>
 #include <span>
@@ -49,10 +53,10 @@ inline CommitEncoder ltxBlockEncoder(uint64_t singleRequestBytes) {
 // file header). Counting repeated and truncated pages is conservative.
 // Always include the owner, even for a solo term. No proof means refusal.
 inline std::optional<CommitPublication> commitPublication(uint32_t pageSize, uint64_t frameBytes,
-    const CommitEncoder& owner, std::span<const CommitEncoder> partners = {}) {
+    const CommitEncoder& owner, std::span<const CommitEncoder> partners = {}, bool cleared = false) {
   if (pageSize < 512 || pageSize > 65536 || !std::has_single_bit(pageSize)) return {};
   uint64_t stride = 24 + pageSize;
-  if (!frameBytes || frameBytes % stride) return {};
+  if ((!frameBytes && !cleared) || frameBytes % stride) return {};
   auto frames = frameBytes / stride;
   CommitPublication result{0, owner.singleRequestBytes};
   auto include = [&](const CommitEncoder& encoder) {
@@ -98,17 +102,62 @@ public:
   // refuse the commit, even if the guard could fall back to recordBytes.
   template <class Budget, class Proposal>
   bool prepare(const Budget& budget, Proposal& proposal, uint64_t frameBytes) const {
-    if (budget.encodedSmallLogLimit != limit) return false;
-    auto proof = commitPublication(proposal.pageSize, frameBytes, owner, partners);
-    if (!proof || proof->singleRequestBytes != limit) return false;
+    proposal.encodedSmallLogBytes = 0;
+    if (budget.encodedSmallLogLimit != limit || !proposal.recordBytes ||
+        proposal.recordBytes > budget.recordLimit) return false;
+    auto proof = commitPublication(proposal.pageSize, frameBytes, owner, partners, proposal.finalPageCount == 0);
+    if (!proof || proof->singleRequestBytes != limit || proof->encodedBytes > limit) return false;
     proposal.encodedSmallLogBytes = proof->encodedBytes;
     return true;
+  }
+
+  // For records still owed after restart, including pending reservations.
+  bool fits(uint64_t peerLimit, uint64_t recordBytes, uint32_t pageSize, uint64_t frameBytes,
+      bool cleared = false) const {
+    if (!recordBytes || recordBytes > peerLimit) return false;
+    auto proof = commitPublication(pageSize, frameBytes, owner, partners, cleared);
+    return proof && proof->encodedBytes <= limit;
   }
 
 private:
   CommitEncoder owner;
   std::vector<CommitEncoder> partners;
   uint64_t limit;
+};
+
+// One serialized switch on the admission event loop. Inventory covers both
+// owner and partner debt, including every admitted write still in flight.
+// Return false for a partial scan or unknown size. A conservative bound for
+// a whole writer version can stand in for its individual records.
+struct PublicationSwitch {
+  using Check = std::function<bool(uint64_t recordBytes, uint32_t pageSize, uint64_t frameBytes, bool cleared)>;
+  // Change this generation on admission and on every change to the set
+  // being scanned, including late disk callbacks. Never reuse a generation.
+  std::function<uint64_t()> revision;
+  std::function<kj::Promise<bool>(Check)> inventory;
+  std::function<void()> stopAdmission;
+  std::function<kj::Promise<void>()> settle;
+  std::function<kj::Promise<void>()> drain;
+  std::function<bool()> empty;
+  // Atomically replace admission and both publishers. A failed drain leaves
+  // the original policy and its outstanding records in place.
+  std::function<void(PublicationPolicy, uint64_t peerLimit)> install;
+
+  kj::Promise<void> change(PublicationPolicy next, uint64_t peerLimit) const {
+    auto before = revision();
+    bool compatible = true;
+    auto complete = co_await inventory([&](uint64_t record, uint32_t size, uint64_t frames, bool cleared) {
+      compatible = compatible && next.fits(peerLimit, record, size, frames, cleared);
+      return compatible;
+    });
+    if (!complete || !compatible || revision() != before) {
+      stopAdmission();
+      co_await settle();
+      co_await drain();
+      KJ_REQUIRE(empty(), "outstanding publication at policy change");
+    }
+    install(std::move(next), peerLimit);
+  }
 };
 
 }  // namespace coworkerd::data
