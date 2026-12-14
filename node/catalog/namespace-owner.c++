@@ -314,13 +314,14 @@ kj::Promise<bool> NamespaceDispatch::createTerm(data::Shard shard, std::string t
       noticeDeletion(shard.namespaceId);
       co_return false;
     }
+    if (!tenants.isCurrent(owner->tenant)) co_return false;
     co_return co_await create();
   };
   if (!(co_await state::createNamespaceTerm(reader, shard.namespaceId, tenantId, attempt))) co_return false;
   auto after = co_await select(shard.namespaceId, true);
   auto confirmed = std::get_if<NamespaceOwner>(&after);
   co_return confirmed && confirmed->registration == owner->registration && confirmed->owns(shard) &&
-      !revocations.isNamespaceDeleted(shard.namespaceId);
+      !revocations.isNamespaceDeleted(shard.namespaceId) && tenants.isCurrent(confirmed->tenant);
 }
 
 kj::Promise<OwnerLookup> NamespaceDispatch::adopt(data::Shard shard, data::Term term,
@@ -335,6 +336,9 @@ kj::Promise<OwnerLookup> NamespaceDispatch::adopt(data::Shard shard, data::Term 
       entry.computation != owner->tenant->manifest.computation) co_return LookupError::STORAGE_UNAVAILABLE;
   if (!term.generation || !term.number || !owner->owns(shard) || !eligible || !eligible() ||
       revocations.isRevoked(shard, term)) co_return LookupError::NOT_FOUND;
+  // A periodic refresh can replace or withdraw the selected view during
+  // the final registration GET, even without another dispatch lookup.
+  if (!tenants.isCurrent(owner->tenant)) co_return LookupError::STORAGE_UNAVAILABLE;
   if (entry.terms.empty()) {
     try {
       tenants.pin(owner->tenant);
@@ -373,7 +377,8 @@ bool NamespaceDispatch::alarm(const NamespaceOwner& owner, const data::Shard& sh
       entry.revision != owner.tenant->manifest.revision || entry.computation != owner.tenant->manifest.computation)
     return false;
   auto slot = entry.terms.find(shard.number);
-  return slot != entry.terms.end() && slot->second == term && !revocations.isRevoked(shard, term);
+  return slot != entry.terms.end() && slot->second == term && !revocations.isRevoked(shard, term) &&
+      tenants.isCurrent(owner.tenant);
 }
 
 bool NamespaceDispatch::forwarded(const NamespaceOwner& owner, const data::Shard& shard, data::Term term,

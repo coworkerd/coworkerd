@@ -119,6 +119,9 @@ struct Catalog final: TenantAccess {
     if (std::holds_alternative<Tenant>(answer)) resident = true;
     co_return answer;
   }
+  bool isCurrent(const Tenant& tenant) const override {
+    return resident && tenant && tenant == current;
+  }
   void pin(const Tenant& tenant) override {
     KJ_REQUIRE(resident && !evictAtPin && tenant->manifest.tenantId == "blue");
     ++pins;
@@ -691,6 +694,140 @@ void sharedMarkDuringRead(kj::WaitScope& wait) {
   }
 }
 
+// Exercise the real resident table with a paused class and no content.
+struct Bucket final: CatalogSource {
+  uint64_t now = 0;
+  unsigned reads = 0;
+  Gate contents;
+  uint64_t monotonicMs() const override { return now; }
+  kj::Promise<std::optional<state::Manifest>> read(std::string tenant) override {
+    ++reads;
+    check(tenant == "blue", "unexpected catalog read");
+    state::Manifest m{};
+    m.tenantId = tenant;
+    m.status = "active";
+    m.writer = "0000000000000001";
+    m.revision = now + 1;
+    m.computation[0] = m.revision;
+    m.workers["work"].namespaces["Count"] = {id, 1, now == 2 ? "deleting" : "active", 1024};
+    co_return m;
+  }
+  kj::Promise<std::optional<Registration>> registration(std::string key) override {
+    ++reads;
+    check(key == id, "unexpected namespace");
+    co_return Registration{id, "blue", Registration::CLASS, 1024, 10};
+  }
+  kj::Promise<std::vector<state::CodeObject>> content(const state::Manifest&) override {
+    ++reads;
+    co_await contents.step();
+    co_return std::vector<state::CodeObject>{};
+  }
+  kj::Promise<std::optional<state::Claim>> latest(std::string) override {
+    throw std::runtime_error("unexpected hostname lookup");
+  }
+  bool matchesDefinition(const state::Manifest& m, const state::CodeObject& o) const override {
+    return state::matchesDefinition(m, o);
+  }
+  Tenant selectRoute(std::string_view, std::string_view, std::span<const Tenant>) const override {
+    throw std::runtime_error("unexpected route lookup");
+  }
+};
+
+void catalogResidency(kj::WaitScope& wait) {
+  Bucket bucket;
+  state::ManifestContentGraph graph;
+  TenantCatalog catalog(bucket, {1, 8, 100, 10, 100, 1}, "base.test", graph);
+  const TenantAccess& access = catalog;
+  auto current = [&](const Tenant& view) {
+    auto reads = bucket.reads;
+    bool result = access.isCurrent(view);
+    check(bucket.reads == reads, "admission performed storage I/O");
+    return result;
+  };
+
+  auto first = std::get<Tenant>(catalog.byId("blue").wait(wait));
+  check(current(first) && !current({}), "only a resident view can be current");
+  catalog.evict();
+  check(!current(first), "evicted view is stale");
+
+  auto second = std::get<Tenant>(catalog.byId("blue").wait(wait));
+  check(current(second) && !current(first), "a reload cannot restore an evicted view");
+  catalog.pin(second);
+  ++bucket.now;
+  catalog.recheckDue().wait(wait);
+  auto replacement = std::get<Tenant>(catalog.byId("blue").wait(wait));
+  check(replacement->manifest.revision == 2 && current(replacement) && !current(second),
+      "a pin must not keep a replaced revision current");
+
+  // The deleting revision withdraws its predecessor before loading
+  // content. The same view still occupies the pinned slot at this point.
+  ++bucket.now;
+  bucket.contents.pauseAt = bucket.contents.calls + 1;
+  auto refresh = catalog.recheckDue();
+  check(!refresh.poll(wait) && catalog.loadedIds() == std::vector<std::string>{"blue"} &&
+      !current(replacement), "withdrawn view in a resident slot is stale");
+  bucket.contents.resume();
+  refresh.wait(wait);
+  catalog.unpin("blue");
+}
+
+void refreshDuringGrant(kj::WaitScope& wait) {
+  Fixture sample;
+  owner(sample.dispatch.adopt(shard, term, yes).wait(wait));
+  for (bool deleting : {true, false}) {
+    Fixture f;
+    f.reader.records.pauseAt = sample.reader.records.calls;
+    auto grant = f.dispatch.adopt(shard, term, yes);
+    check(!grant.poll(wait), "pause the grant's final registration read");
+    auto next = view("New", 2);
+    if (deleting) next->manifest.workers.at("work").namespaces.at("New").status = "deleting";
+    f.catalog.current = next;  // periodic catalog refresh without a dispatch lookup
+    f.reader.records.resume();
+    check(!std::holds_alternative<NamespaceOwner>(grant.wait(wait)) && !f.catalog.pins,
+        "a grant must check the installed view after its last wait");
+    if (!deleting)
+      check(owner(f.dispatch.adopt(shard, term, yes).wait(wait)).classOrDatabase == "New",
+          "a fresh grant can use the renamed class");
+  }
+  Fixture held;
+  auto a = owner(held.dispatch.adopt(shard, term, yes).wait(wait));
+  data::Shard b{id, (shard.number + 1) % 1024};
+  auto another = held.dispatch.adopt(b, term, [&] {
+    held.catalog.current = view("New", 2);
+    return true;
+  }).wait(wait);
+  check(error(another, LookupError::STORAGE_UNAVAILABLE) && held.catalog.pins == 1,
+      "check the resident after eligibility even for a second shard");
+  check(!held.dispatch.alarm(a, shard, term, object, "blue"),
+      "a replaced view cannot dispatch a held event");
+  held.dispatch.release(shard, term);
+  check(!held.catalog.pins, "a stale grant must not retain a second shard");
+}
+
+void refreshDuringTerm(kj::WaitScope& wait) {
+  Fixture sample;
+  unsigned beforeCreate = 0;
+  check(sample.dispatch.createTerm(shard, "blue", [&]() -> kj::Promise<bool> {
+    beforeCreate = sample.reader.records.calls;
+    co_return true;
+  }).wait(wait), "measure the checks around a successful term creation");
+  for (bool before : {true, false}) {
+    Fixture f;
+    f.reader.records.pauseAt = before ? beforeCreate : sample.reader.records.calls;
+    bool created = false;
+    auto acquire = f.dispatch.createTerm(shard, "blue", [&]() -> kj::Promise<bool> {
+      created = true;
+      co_return true;
+    });
+    check(!acquire.poll(wait), "hold the final registration reply on either side of create");
+    auto next = view("Count", 2);
+    next->manifest.workers.at("work").namespaces.at("Count").status = "deleting";
+    f.catalog.current = next;
+    f.reader.records.resume();
+    check(!acquire.wait(wait) && created == !before, "refresh must fence both checks around create");
+  }
+}
+
 void firstGrant(kj::WaitScope& wait) {
   for (bool deleting : {true, false}) {
     Fixture f;
@@ -915,6 +1052,9 @@ int main() {
     staleDispatchMiss(wait);
     standaloneRetirement(wait);
     sharedMarkDuringRead(wait);
+    catalogResidency(wait);
+    refreshDuringGrant(wait);
+    refreshDuringTerm(wait);
     firstGrant(wait);
     finalCatalogNotice(wait);
     residentOutage(wait);
