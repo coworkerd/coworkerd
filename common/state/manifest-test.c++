@@ -470,6 +470,22 @@ void restoreReceipts() {
   }
 }
 
+void deletionProgress() {
+  auto m = base();
+  m.status = "deleting";
+  m.deletion = R"({"operationIds":[],"step":"operationId"})";
+  m.outbound = TenantOutbound{"org/policy", "", R"({"operationId":"Restore-00000001"})"};
+  auto bytes = encodeManifest(m, {});
+  check(decodeManifest(bytes, "org", 1) == m, "reserved a value, a different field or an application key");
+  for (auto bad: {R"({"operationId":"Restore-00000001"})", R"({"step":1,"operatio\u006eId":null})"}) {
+    auto stored = replace(bytes, m.deletion, bad);
+    refuses([&] { decodeManifest(stored, "org", 1); }, "read operationId in deletion progress");
+    auto invalid = m;
+    invalid.deletion = bad;
+    refuses([&] { encodeManifest(invalid, {}); }, "wrote operationId in deletion progress");
+  }
+}
+
 void embedded() {
   auto nested = [](size_t n) {
     std::string s = "0";
@@ -1022,6 +1038,7 @@ int main() {
     restoreImage();
     restoreRoots();
     restoreReceipts();
+    deletionProgress();
     embedded();
     invalidEntries();
     secrets();

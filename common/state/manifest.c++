@@ -100,8 +100,9 @@ bool hex(std::string_view s, size_t size) {
 // data, even when it has the same spelling as a future record field.
 constexpr unsigned OBJECT_FORMAT = 1;
 struct Format {};
+enum class JsonField { DELETION, OUTBOUND_PARAMS };
 template <typename T>
-struct JsonObject { T& bytes; bool nullable; };
+struct JsonObject { T& bytes; JsonField field; };
 
 // Encoders borrow records, decoders populate them in place.
 struct Encoder;
@@ -125,7 +126,7 @@ void fields(F& f, Record<F, Manifest>& m) {
   f("defaultLimits", m.defaultLimits);
   f("outbound", m.outbound);
   f("privateNetwork", m.privateNetwork);
-  JsonObject deletion{m.deletion, true};
+  JsonObject deletion{m.deletion, JsonField::DELETION};
   f("deletion", deletion);
   f("hostnames", m.hostnames);
   f("workers", m.workers);
@@ -162,7 +163,7 @@ template <typename F>
 void fields(F& f, Record<F, TenantOutbound>& o) {
   f("worker", o.worker);
   f("entrypoint", o.entrypoint);
-  JsonObject params{o.params, false};
+  JsonObject params{o.params, JsonField::OUTBOUND_PARAMS};
   f("params", params);
 }
 
@@ -313,9 +314,14 @@ void checkJson(Value v, bool package = false) {
   }
 }
 
-std::string objectJson(Value v, bool nullable) {
-  require(v.isObject() || (nullable && v.isNull()));
+std::string objectJson(Value v, JsonField field) {
+  require(v.isObject() || (field == JsonField::DELETION && v.isNull()));
   checkJson(v);
+  // Deletion progress is a manifest record even before it has a fixed
+  // field list. Outbound parameters belong to the application.
+  if (field == JsonField::DELETION && v.isObject()) {
+    for (auto member: v.getObject()) require(member.getName() != "operationId");
+  }
   return canonicalJson(v);
 }
 
@@ -367,11 +373,11 @@ struct Encoder {
   void write(int64_t n) { write(std::to_string(n)); }
   void write(bool value) { out += value ? "true" : "false"; }
   void write(JsonObject<const std::string> v) {
-    if (v.nullable && v.bytes.empty()) out += "null";
+    if (v.field == JsonField::DELETION && v.bytes.empty()) out += "null";
     else {
       // Deletion is one level below the root, outbound.params is two.
-      auto depth = TENANT_POLICY_JSON_DEPTH - (v.nullable ? 1 : 2);
-      out += parse(v.bytes, [&](Value value) { return objectJson(value, v.nullable); }, depth);
+      auto depth = TENANT_POLICY_JSON_DEPTH - (v.field == JsonField::DELETION ? 1 : 2);
+      out += parse(v.bytes, [&](Value value) { return objectJson(value, v.field); }, depth);
     }
   }
   void write(const ComputationId& id) {
@@ -445,7 +451,7 @@ struct Decoder {
     require(n == v.getNumber());
   }
   void read(Value v, uint64_t& n) { n = decimal<uint64_t>(v); }
-  void read(Value v, JsonObject<std::string> data) { data.bytes = objectJson(v, data.nullable); }
+  void read(Value v, JsonObject<std::string> data) { data.bytes = objectJson(v, data.field); }
   void read(Value v, ComputationId& id) {
     auto s = text(v);
     require(hex(s, 2 * id.size()));
