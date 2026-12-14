@@ -176,6 +176,7 @@ RuntimeClosure bindRuntime(Revision revision, std::string worker, WorkerLimits n
     KJ_REQUIRE(result.content({m.tenantId, state::CodeKey::PACKAGE, v->contentHash}) != nullptr,
         "missing package");
 
+    validateStoredWorkerSettings(*v);
     auto limits = m.defaultLimits;
     if (w.active) {
       if (w.active->limits.cpuMs) limits.cpuMs = w.active->limits.cpuMs;

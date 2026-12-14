@@ -160,6 +160,58 @@ void boundPair() {
   check(!runtime.current("a") && runtime.current("b")->revision->view() != b, "old snapshot republished");
 }
 
+void policyChecks() {
+  for (bool same : {false, true}) {
+    RuntimeConsumers runtime;
+    auto source = loaded("routes", 1, 64);
+    auto provider = same ? source : loaded("generation", 1, 96);
+    auto id = provider->manifest.tenantId;
+    source->manifest.outbound = TenantOutbound{id + "/app", "entry"};
+    runtime.publish(source, {});
+    if (!same) runtime.publish(provider, {});
+    RuntimeRequest ready({source, "app"}, {source, provider});
+    unsigned opens = 0;
+    bool reject = false;
+    auto open = [&](const state::SecretIdentity& key, const auto&) -> std::optional<std::string> {
+      if (++opens == 2 && reject) return {};
+      return key.tenantId;
+    };
+    auto result = runtime.bind(ready, {}, open);
+    check(result.outbound && result.outbound->workers.at(id + "/app").secrets.at("SETTING") == id &&
+        (result.outbound->revision == result.source.revision) == same && opens == 2, "policy identity lost");
+    reject = true;
+    opens = 0;
+    try {
+      runtime.bind(ready, {}, open);
+      throw std::runtime_error("policy secret failure allowed dispatch");
+    } catch (const kj::Exception&) {}
+    check(opens == 2, "policy secret not authenticated on cache hit");
+  }
+
+  auto source = loaded("routes", 1, 64);
+  auto provider = loaded("generation", 1, 96);
+  source->manifest.outbound = TenantOutbound{"generation/app", "entry"};
+  auto content = std::make_shared<std::vector<state::CodeObject>>(*provider->content);
+  auto& child = content->back();
+  auto version = state::readDefinition(child);
+  version.compatibilityDate = "2025-02-30";
+  version.definitionHash.clear();
+  child = state::definition("generation", "child", version);
+  auto& w = provider->manifest.workers.at("child");
+  w.active->definitionHash = w.versions.at("v").definitionHash = child.key.hash;
+  provider->content = content;
+  RuntimeConsumers runtime;
+  runtime.publish(source, {});
+  runtime.publish(provider, {});
+  RuntimeRequest ready({source, "app"}, {source, provider});
+  try {
+    runtime.bind(ready, {}, [](const auto& key, const auto&) { return key.name; });
+    throw std::runtime_error("invalid policy binding allowed dispatch");
+  } catch (const kj::Exception& error) {
+    check(std::string(error.getDescription().cStr()).contains("compatibility date"), "wrong policy error");
+  }
+}
+
 void changes() {
   RuntimeConsumers runtime;
   auto a = loaded("a", 1, 128), b = loaded("b", 1, 256), c = loaded("c", 1, 256);
@@ -746,6 +798,7 @@ int main() {
   ownership(wait);
   acquisitionReads(wait);
   boundPair();
+  policyChecks();
   changes();
   versions();
   forwardedLabels();

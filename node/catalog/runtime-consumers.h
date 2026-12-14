@@ -110,6 +110,10 @@ RuntimeClosure bindRuntime(Revision, std::string worker, WorkerLimits node,
     const OpenSecret&, const VersionPins& pins = {}, std::optional<std::string> trial = {},
     const state::ReadContent& read = {});
 
+// #550 verifies the stored identity, attachment and declared inputs.
+// bind checks runtime settings and authenticates secrets for both trees,
+// even on cache hits. A failure aborts preparation before any dispatch.
+// Only a source without an attachment can return an empty outbound.
 struct RuntimeExecution {
   RuntimeClosure source;
   std::optional<RuntimeClosure> outbound;
