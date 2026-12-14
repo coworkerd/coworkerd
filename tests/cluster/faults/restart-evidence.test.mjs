@@ -168,9 +168,10 @@ test('the first write on a matching WAL delivers just the new frames and waits f
   other[16] ^= 1;
   assert.throws(() => check(events, { ...wal, file: other }), /WAL prefix/);
   assert.throws(() => check(events, { ...wal, endFrame: 6 }), /published frame/);
+  assert.throws(() => check(events, { ...wal, endFrame: 2, received: Buffer.alloc(0) }), /published frame/);
   const resent = Buffer.concat([frame(1), frame(2), frame(3), frame(4)]);
   const beyond = Buffer.concat([frame(3), frame(4), frame(5)]);
-  for (const received of [resent, beyond, frame(4), Buffer.concat([frame(4), frame(3)])]) {
+  for (const received of [resent, beyond, frame(3), frame(4), Buffer.concat([frame(4), frame(3)])]) {
     assert.throws(() => check(events, { ...wal, received }), /delivered frames/);
   }
   assert.throws(() => check(change(events, 'confirmed', () => [])), /expected one confirmed/);
@@ -178,6 +179,11 @@ test('the first write on a matching WAL delivers just the new frames and waits f
   assert.throws(() => check(replace('confirmed', { openId: 22n })), /confirmation open/);
   assert.throws(() => check(replace('confirmed', { request: 4n })), /confirmation request/);
   assert.throws(() => check(replace('confirmed', { number: 1n })), /confirmed commit/);
+  // Equality between two missing identifiers cannot bind the reply.
+  const missing = (field, operations) => events.map(e => operations.includes(e.step.operation)
+    ? { ...e, detail: { ...e.detail, [field]: undefined } } : e);
+  assert.throws(() => check(missing('request', ['commit', 'confirmed'])), /confirmation request/);
+  assert.throws(() => check(missing('openId', ['serve', 'commit', 'confirmed'])), /commit open/);
   for (const sequence of [1, 999]) {
     assert.throws(() => check(change(events, 'confirmed', e => ({ ...e, sequence }))), /must precede/);
   }
