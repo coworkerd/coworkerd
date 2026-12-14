@@ -89,7 +89,7 @@ struct Store {
 };
 
 std::optional<uint64_t> parseHint(std::string_view bytes) {
-  if (bytes == "1") return 1;
+  if (bytes.starts_with("1") && bytes.find_first_not_of(' ', 1) == bytes.npos) return 1;
   if (bytes == "2") return 2;
   return std::nullopt;
 }
@@ -188,6 +188,32 @@ void retained(kj::WaitScope& wait) {
   check(retained && retained->revision == 4 && retained->readOnly, "lost retained read budget or unknown field");
 }
 
+void restoreHead(kj::WaitScope& wait) {
+  auto next = decodeManifest(encoded(2), "a", 2);
+  RestorePosition point{std::string(64, 'f'), 0, 3, 41, std::string(64, 'b')};
+  next.databases["copy"] = {{std::string(64, 'd'), 1, "restoring", 1024},
+      RestoreIntent{std::string(64, 'e'), point, point}};
+  Store s;
+  auto& bytes = s.data[revision(2)] = encodeManifest(next, {});
+  s.limit = bytes.size();
+  // Three objects at the limit each get the complete read budget.
+  s.data[hint] = "1";
+  s.data[hint].resize(s.limit, ' ');
+  s.data[revision(1)] = encoded(1);
+  s.data[revision(1)].resize(s.limit, ' ');
+  s.pages = {{revision(1), "", "", {2}}, {revision(2), "", "", {}}};
+  auto confirmed = fetch(s, wait);
+  check(confirmed && *confirmed == next && s.ranges == std::vector{hint, revision(1), revision(2)},
+      "shared the read budget or lost the ordered restore image");
+
+  // The late response names the same commit and checksum but another image.
+  // It cannot authorize either the restore or fallback to the previous head.
+  bytes.replace(bytes.rfind(point.imageSha256), point.imageSha256.size(), std::string(64, 'c'));
+  s.calls = 0;
+  failure(s, wait);
+  check(s.calls == 2 && s.reads.back() == mark, "unconfirmed restore head");
+}
+
 void corrupt(kj::WaitScope& wait) {
   for (auto body: {encoded(4, "b"), encoded(5), std::string("{")}) {
     Store s;
@@ -224,6 +250,7 @@ int main() {
   successors(wait);
   oversized(wait);
   retained(wait);
+  restoreHead(wait);
   corrupt(wait);
   absence(wait);
 }

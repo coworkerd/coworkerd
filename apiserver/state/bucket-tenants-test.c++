@@ -62,6 +62,7 @@ struct Store final: MarkerStore, NamespaceReader {
   using Upload = std::pair<std::string, std::string>;
   std::map<Upload, MultipartPage> uploads;
   std::vector<Upload> cursors, aborted;
+  std::optional<Upload> rejectedBoundary;
   std::vector<std::string> dataDeletes;
   std::string failedRegistration;
   bool restoreRegistration = false;
@@ -70,6 +71,7 @@ struct Store final: MarkerStore, NamespaceReader {
   kj::Promise<MultipartPage> listMultipartPage(std::string prefix, std::string name, std::string id) {
     check(prefix == "do/" && cursors.size() < 16, "wrong or unbounded upload scan");
     cursors.emplace_back(name, id);
+    if (rejectedBoundary == cursors.back()) failStorage("multipart boundary no longer available");
     co_return uploads.at({name, id});
   }
   kj::Promise<bool> abortMultipart(std::string name, std::string id) {
@@ -638,6 +640,28 @@ void orphanChecks(kj::WaitScope& wait) {
   check(s.aborted.size() == 2 && s.aborted.back().second == "first", "reused an earlier upload check");
 }
 
+void vanishedBoundary(kj::WaitScope& wait) {
+  for (auto id: {"completed", "aborted"}) {
+    Store s;
+    Registry r(s);
+    auto name = dataPrefix(ns) + "late";
+    s.page("do/", "", "");
+    s.uploads[{}] = {{{name, id, 1}}, name, id, 100};
+    s.rejectedBoundary = Store::Upload{name, id};
+    fails(wait, r.sweepUnregisteredData(10));
+    check(s.cursors == std::vector<Store::Upload>{{}, {name, id}} &&
+        s.aborted == std::vector<Store::Upload>{{name, id}}, "retried a rejected multipart continuation");
+
+    // Only a separately scheduled pass can restart the inventory.
+    s.rejectedBoundary.reset();
+    s.uploads[{}] = {{{name, "sibling", 2}}, "", "", 110};
+    r.sweepUnregisteredData(10).wait(wait);
+    check(s.cursors.size() == 3 && s.cursors.back() == Store::Upload{} &&
+        s.aborted == std::vector<Store::Upload>{{name, id}, {name, "sibling"}},
+        "missed an upload behind a vanished boundary");
+  }
+}
+
 void orphanCursors(kj::WaitScope& wait) {
   Store s;
   Registry r(s);
@@ -673,5 +697,6 @@ int main() {
   failures(wait);
   lateCompletion(wait);
   orphanChecks(wait);
+  vanishedBoundary(wait);
   orphanCursors(wait);
 }
