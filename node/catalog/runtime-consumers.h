@@ -190,15 +190,8 @@ private:
 using ResolveOwner = std::function<kj::Promise<OwnerLookup>(std::string)>;
 kj::Promise<OwnerLookup> runtimeOwner(std::string namespaceId, uint32_t shard, ResolveOwner);
 
-class RuntimeOwnership {
-public:
-  RuntimeOwnership(TenantAccess&, NamespaceOwner);
-  const NamespaceOwner& owner() const { return selected; }
-
-private:
-  NamespaceOwner selected;
-  Residency pin;
-};
+// An ownership pins the resident by id. Only requests keep old content.
+using RuntimeOwnership = Residency;
 
 // The caller keeps the grant through shard release. The synchronous
 // installation must still check its local fence after the last await.
@@ -214,6 +207,6 @@ struct RuntimeSeed {
   bool operator==(const RuntimeSeed&) const = default;
 };
 kj::Promise<bool> allowRuntimeSeed(state::NamespaceReader&, RuntimeSeed,
-    std::optional<RuntimeSeed> registered, Tenant reservation);
+    std::optional<RuntimeSeed> registered, std::function<Tenant()> currentReservation);
 
 }  // namespace coworkerd::catalog

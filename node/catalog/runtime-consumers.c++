@@ -322,40 +322,44 @@ kj::Promise<OwnerLookup> runtimeOwner(std::string id, uint32_t shard, ResolveOwn
   co_return result;
 }
 
-RuntimeOwnership::RuntimeOwnership(TenantAccess& catalog, NamespaceOwner owner)
-    : selected(std::move(owner)), pin(catalog, selected.tenant) {}
-
 kj::Promise<std::unique_ptr<RuntimeOwnership>> acquireRuntimeTerm(state::NamespaceReader& reader,
     TenantAccess& catalog, NamespaceOwner owner, std::function<kj::Promise<bool>()> create,
     std::function<bool(const NamespaceOwner&)> current) {
   if (!activeOwner(owner)) co_return nullptr;
-  auto grant = std::make_unique<RuntimeOwnership>(catalog, std::move(owner));
-  const auto& selected = grant->owner();
-  const auto& r = selected.registration;
-  if (co_await reader.registration(r.namespaceId) != r) co_return nullptr;
-  bool confirmed = co_await state::createNamespaceTerm(reader, r.namespaceId, r.tenantId,
+  auto grant = std::make_unique<RuntimeOwnership>(catalog, owner.tenant);
+  const auto& r = owner.registration;
+  bool confirmed = co_await reader.confirm(r.namespaceId, r.tenantId,
       [&]() -> kj::Promise<bool> {
-    if (!current(selected)) return false;
+    if (!current(owner)) return false;
     return create();
-  });
-  if (!confirmed || !current(selected)) co_return nullptr;
+  }, r);
+  if (!confirmed || !current(owner)) co_return nullptr;
   co_return std::move(grant);
 }
 
 kj::Promise<bool> allowRuntimeSeed(state::NamespaceReader& reader, RuntimeSeed request,
-    std::optional<RuntimeSeed> registered, Tenant reservation) {
-  if (!reservation || !registered || *registered != request || request.operation.empty() ||
+    std::optional<RuntimeSeed> registered, std::function<Tenant()> currentReservation) {
+  if (!registered || *registered != request || request.operation.empty() ||
       request.intent.sourceNamespaceId == request.destination) co_return false;
-  const auto& m = reservation->manifest;
-  if (m.status != "active" || m.tenantId != request.tenant) co_return false;
-  auto it = m.databases.find(request.database);
-  if (it == m.databases.end() || it->second.id != request.destination ||
-      it->second.status != "restoring" || it->second.restore != request.intent) co_return false;
+  auto reservation = [&]() -> std::optional<uint32_t> {
+    auto snapshot = currentReservation();
+    if (!snapshot) return {};
+    const auto& m = snapshot->manifest;
+    if (m.status != "active" || m.tenantId != request.tenant) return {};
+    auto it = m.databases.find(request.database);
+    if (it == m.databases.end() || it->second.id != request.destination ||
+        it->second.status != "restoring" || it->second.restore != request.intent) return {};
+    return it->second.shards;
+  };
+  auto shards = reservation();
+  if (!shards) co_return false;
   auto live = co_await reader.registration(request.destination);
   if (!live || live->kind != state::NamespaceRegistration::DATABASE ||
-      live->shards != it->second.shards || live->tenantId != request.tenant ||
+      live->shards != *shards || live->tenantId != request.tenant ||
       live->namespaceId != request.destination) co_return false;
-  co_return co_await state::namespaceActive(reader, request.destination, request.tenant);
+  if (!(co_await reader.confirm(request.destination, request.tenant, {}, live))) co_return false;
+  // Another retry may already have installed the activation receipt.
+  co_return reservation() == shards;
 }
 
 }  // namespace coworkerd::catalog

@@ -309,11 +309,61 @@ void placement() {
 struct Reader final : state::NamespaceReader {
   state::NamespaceRegistration record{"ns", "a", state::NamespaceRegistration::CLASS, 1024, 1};
   bool marked = false;
-  kj::Promise<std::optional<state::NamespaceRegistration>> registration(std::string) override {
-    return std::optional{record};
+  unsigned reads = 0;
+  std::function<kj::Promise<void>()> pause;
+  kj::Promise<void> read() {
+    ++reads;
+    if (pause) co_await pause();
   }
-  kj::Promise<bool> deleted(std::string) override { return marked; }
+  kj::Promise<std::optional<state::NamespaceRegistration>> registration(std::string) override {
+    co_await read();
+    co_return record;
+  }
+  kj::Promise<bool> deleted(std::string) override {
+    co_await read();
+    co_return marked;
+  }
 };
+
+void acquisitionReads(kj::WaitScope& wait) {
+  Reader reader;
+  Access catalog;
+  auto t = view("a");
+  t->manifest.workers.at("app").namespaces["Class"] = {"ns", 1};
+  NamespaceOwner owner{t, reader.record, "a/app", "Class"};
+  auto current = [](const NamespaceOwner&) { return true; };
+  unsigned creates = 0;
+  auto create = [&]() -> kj::Promise<bool> { ++creates; return true; };
+  ++reader.record.createdUnixMs;
+  check(!acquireRuntimeTerm(reader, catalog, owner, create, current).wait(wait) && !creates,
+      "unexpected registration accepted");
+  reader.record = owner.registration;
+  for (unsigned step = 1; step <= 6; ++step) {
+    for (bool fail : {false, true}) {
+      auto gate = kj::newPromiseAndFulfiller<void>();
+      creates = reader.reads = 0;
+      reader.pause = [&]() -> kj::Promise<void> {
+        if (reader.reads == step) return kj::mv(gate.promise);
+        return kj::READY_NOW;
+      };
+      auto pending = acquireRuntimeTerm(reader, catalog, owner, create, current);
+      check(!pending.poll(wait) && catalog.held["a"] == 1, "acquisition read not paused");
+      if (fail) {
+        gate.fulfiller->reject(KJ_EXCEPTION(FAILED, "read failed"));
+        try {
+          pending.wait(wait);
+          throw std::runtime_error("read failure swallowed");
+        } catch (const kj::Exception&) {}
+      } else {
+        reader.noticeDeletion("ns");
+        gate.fulfiller->fulfill();
+        check(!pending.wait(wait), "acquisition survived deletion");
+      }
+      check(!catalog.held["a"] && creates == unsigned(step > 3), "term or pin after interrupted read");
+      reader.pause = {};
+    }
+  }
+}
 
 void ownership(kj::WaitScope& wait) {
   Reader reader;
@@ -374,14 +424,36 @@ void ownership(kj::WaitScope& wait) {
   state::RestoreIntent intent{"old", int64_t(10), {"root", 0, 12, 7, "digest"}};
   db.restore = intent;
   RuntimeSeed seed{"a", "data", "ns", "restore-operation", intent};
-  check(!allowRuntimeSeed(reader, seed, {}, t).wait(wait), "unregistered seed");
+  Tenant latest = t;
+  auto currentReservation = [&] { return latest; };
+  check(!allowRuntimeSeed(reader, seed, {}, currentReservation).wait(wait), "unregistered seed");
   auto wrong = seed;
   wrong.operation = "another-operation";
-  check(!allowRuntimeSeed(reader, seed, wrong, t).wait(wait), "unrelated restore");
-  check(allowRuntimeSeed(reader, seed, seed, t).wait(wait), "registered seed refused");
+  check(!allowRuntimeSeed(reader, seed, wrong, currentReservation).wait(wait), "unrelated restore");
+  check(allowRuntimeSeed(reader, seed, seed, currentReservation).wait(wait), "registered seed refused");
   reader.marked = true;
-  check(!allowRuntimeSeed(reader, seed, seed, t).wait(wait), "deleted seed");
+  check(!allowRuntimeSeed(reader, seed, seed, currentReservation).wait(wait), "deleted seed");
   reader.marked = false;
+  for (bool activate : {false, true}) {
+    for (unsigned step = 1; step <= 4; ++step) {
+      auto gate = kj::newPromiseAndFulfiller<void>();
+      reader.reads = 0;
+      reader.pause = [&]() -> kj::Promise<void> {
+        if (reader.reads == step) return kj::mv(gate.promise);
+        return kj::READY_NOW;
+      };
+      auto first = allowRuntimeSeed(reader, seed, seed, currentReservation);
+      check(!first.poll(wait), "restore read not paused");
+      check(allowRuntimeSeed(reader, seed, seed, currentReservation).wait(wait), "second retry refused");
+      auto next = view("a", 2);
+      if (activate) next->manifest.databases["data"].id = "ns";
+      latest = next;
+      gate.fulfiller->fulfill();
+      check(!first.wait(wait), "late retry seeded after activation or abandonment");
+      latest = t;
+      reader.pause = {};
+    }
+  }
   owner = {t, reader.record, DATABASE_WORKER_NAME, "data"};
   check(std::get<LookupError>(runtimeOwner("ns", 0, cold).wait(wait)) == LookupError::NOT_FOUND,
       "restoring target served");
@@ -409,8 +481,10 @@ struct Store final : CatalogSource {
     if (paused) co_await std::exchange(paused, {})();
     co_return snapshot->manifest;
   }
-  kj::Promise<std::optional<state::NamespaceRegistration>> registration(std::string) override {
-    throw std::runtime_error("unexpected registration read");
+  std::optional<state::NamespaceRegistration> record;
+  kj::Promise<std::optional<state::NamespaceRegistration>> registration(std::string id) override {
+    check(record && record->namespaceId == id, "unexpected registration read");
+    return record;
   }
   kj::Promise<std::vector<state::CodeObject>> content(const state::Manifest& m) override {
     return std::vector<state::CodeObject>(*registrations.at(m.tenantId)->content);
@@ -426,6 +500,39 @@ struct Store final : CatalogSource {
     return {};
   }
 };
+
+void ownedReloads(kj::WaitScope& wait) {
+  Store store;
+  Reader reader;
+  reader.record.namespaceId = std::string(64, 'a');
+  store.record = reader.record;
+  auto a = loaded("a", 1, 128);
+  a->manifest.workers.at("app").namespaces["Class"] = {reader.record.namespaceId, 1};
+  store.registrations = {{"default", loaded("default", 1, 64)}, {"a", a}};
+  state::ManifestContentGraph graph;
+  TenantCatalog catalog(store, {2, 8, 10, 4, 100, 1000}, "entry.example", graph);
+  catalog.start({{"0000000000000001", 1}}).wait(wait);
+  std::vector<std::unique_ptr<RuntimeOwnership>> grants;
+  for (unsigned shard = 0; shard < 100; ++shard) {
+    auto resident = std::get<Tenant>(catalog.byId("a").wait(wait));
+    auto previous = std::weak_ptr(resident->content);
+    auto grant = acquireRuntimeTerm(reader, catalog, {resident, reader.record, "a/app", "Class"},
+        []() -> kj::Promise<bool> { return true; }, [](const auto&) { return true; }).wait(wait);
+    check(grant != nullptr, "shard grant refused");
+    grants.push_back(std::move(grant));
+    store.now += 1000;
+    catalog.recheckDue().wait(wait);
+    check(!previous.expired(), "lost in-flight request");
+    resident.reset();
+    check(previous.expired(), "ownership retained retired content");
+  }
+  grants.resize(1);
+  catalog.evict();
+  check(catalog.loadedIds().size() == 2, "last grant lost residency");
+  grants.clear();
+  catalog.evict();
+  check(catalog.loadedIds().size() == 1, "release kept ownership pin");
+}
 
 void coldPolicy(kj::WaitScope& wait) {
   Store store;
@@ -536,11 +643,13 @@ int main() {
   coldTraffic(wait, 1);
   coldTraffic(wait, 10000);
   ownership(wait);
+  acquisitionReads(wait);
   boundPair();
   changes();
   versions();
   placement();
   unnamed();
   coldPolicy(wait);
+  ownedReloads(wait);
   std::cout << "runtime consumers passed\n";
 }
