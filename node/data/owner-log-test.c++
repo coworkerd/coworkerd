@@ -2195,6 +2195,144 @@ void coveredByPartner(kj::WaitScope& wait) {
   KJ_REQUIRE(bool(free) && !node->reserve(root, nextTerm, 1));
 }
 
+struct Settlement final : DeletionRecovery {
+  DeletedStream expected;
+  DeletionProof observed;
+  std::optional<DeletionProof> persisted;
+  std::string order;
+  bool loseReply = false, delay = false;
+  std::vector<Disk::Gate> gates;
+
+  explicit Settlement(DeletedStream expected): expected(expected) {}
+  kj::Promise<void> fence(DeletedStream stream) override {
+    KJ_REQUIRE(stream == expected);
+    order += 'F';
+    return kj::READY_NOW;
+  }
+  kj::Promise<DeletionProof> prove(DeletedStream stream) override {
+    KJ_REQUIRE(stream == expected && order.ends_with('F'));
+    order += 'P';
+    return persisted.value_or(observed);
+  }
+  kj::Promise<void> persist(DeletedStream stream, DeletionProof proof) override {
+    KJ_REQUIRE(stream == expected && order.ends_with("FP"));
+    order += 'S';
+    if (!persisted) persisted = std::move(proof);
+    if (std::exchange(loseReply, false)) return KJ_EXCEPTION(DISCONNECTED, "lost settlement reply");
+    if (!delay) return kj::READY_NOW;
+    auto pair = kj::newPromiseAndFulfiller<void>();
+    gates.push_back(kj::mv(pair.fulfiller));
+    return kj::mv(pair.promise);
+  }
+};
+
+void exposedThenDeleted(kj::WaitScope& wait) {
+  RegistryDisk::Registry registry;
+  RegistryDisk binding(registry);
+  SuffixDisk disk({facet, first, 1, 1});
+  std::map<uint64_t, Receipt> journal;
+  {
+    JournalDisk owner(disk, journal);
+    owner.holdRegistration = true;
+    auto log = makeLog(owner, record(2), facet);
+    auto pending = append(log, writePage());
+    owner.land(0, wait);
+    KJ_REQUIRE(!pending.poll(wait) && owner.sent.empty());
+  }
+  auto node = makeNodeUploadBudget(recordSize);
+  replay(*node, journal);
+  registry.entries.emplace(8, binding.wanted);
+  Publisher publisher(disk, journal, binding);
+  publisher.loseReply = true;
+  auto& receipt = journal.at(1);
+  auto error = kj::runCatchingExceptions([&]() { (void)publisher.upload(*node, receipt.position).wait(wait); });
+  KJ_REQUIRE(error != nullptr && receipt.exposed && publisher.order == "PE");
+  registry.deleted.insert(8);
+  disk.wal.clear();
+  disk.local.clear();
+  KJ_REQUIRE(!publisher.upload(*node, receipt.position).wait(wait));
+  KJ_REQUIRE(!node->discardSuffix(disk.expected, disk).wait(wait));
+  Settlement settlement({facet, first, 1});
+  settlement.observed = FacetKey{Database{facet.object, 9}, true};
+  KJ_REQUIRE(!node->settleDeleted(facet, first, settlement).wait(wait));
+  settlement.observed = FacetKey{facet, false};
+  KJ_REQUIRE(!node->settleDeleted(facet, first, settlement).wait(wait));
+  KJ_REQUIRE(!settlement.persisted && !node->reserve(root, first, 1));
+  settlement.observed = FacetKey{facet, registry.deleted.contains(8)};
+  settlement.loseReply = true;
+  auto lost = kj::runCatchingExceptions([&]() { (void)node->settleDeleted(facet, first, settlement).wait(wait); });
+  KJ_REQUIRE(lost != nullptr && settlement.persisted.has_value() && !node->reserve(root, first, 1));
+  KJ_REQUIRE(receipt.exposed && !receipt.confirmed && !disk.retired && disk.bucket.empty());
+  // Restore the debt and resume the durable operation. The sweep did
+  // not create a store answer or erase the prior exposure evidence.
+  node = makeNodeUploadBudget(recordSize);
+  replay(*node, journal);
+  settlement.observed = std::monostate{};
+  settlement.delay = true;
+  auto resumed = node->settleDeleted(facet, first, settlement).eagerlyEvaluate(nullptr);
+  wait.poll();
+  KJ_REQUIRE(!resumed.poll(wait) && !node->reserve(root, first, 1));
+  KJ_REQUIRE(!node->settleDeleted(facet, first, settlement).wait(wait));
+  settlement.gates.at(0)->fulfill();
+  KJ_REQUIRE(resumed.wait(wait) && receipt.exposed && !receipt.confirmed);
+  KJ_REQUIRE(!node->reserve(facet, first, 1));
+  invalid([&]() { node->recover(facet, first, 1, recordSize, false); });
+  auto free = node->reserve(root, nextTerm, recordSize);
+  node->covered(file(facet, first, 1));
+  KJ_REQUIRE(!node->settleDeleted(facet, first, settlement).wait(wait));
+  KJ_REQUIRE(bool(free) && !node->reserve(root, nextTerm, 1) && !disk.retired && disk.bucket.empty());
+}
+
+void namespaceGone(kj::WaitScope& wait) {
+  Database other = root;
+  other.object.namespaceId.assign(64, 'c');
+  for (auto db : {root, facet}) {
+    for (auto proof : {NamespaceDeletion::MARK, NamespaceDeletion::KNOWN_REGISTRATION_ABSENT}) {
+      auto node = makeNodeUploadBudget(2 * recordSize);
+      auto otherCharge = node->reserve(other, first, recordSize);
+      {
+        Disk disk;
+        auto log = makeLog(disk, record(2), db, 0, limits, node.get());
+        auto a = append(log, writePage());
+        disk.land(0, wait);
+        log.uploaded(file(db, first, 1));
+        KJ_REQUIRE(a.wait(wait) == yes);
+        auto b = append(log, writePage('b'));
+        disk.flushes.at(1)->reject(KJ_EXCEPTION(FAILED, "lost tail"));
+        KJ_REQUIRE(b.wait(wait) == no);
+      }
+      auto late = node->interrupted(db, first, 2);
+      KJ_REQUIRE(bool(late));
+      // The entire database prefix, registry and facet marks are gone.
+      Settlement recovery({db, first, 2});
+      KJ_REQUIRE(!node->settleDeleted(db, first, recovery).wait(wait));
+      recovery.observed = NamespaceDeletion{other.object.namespaceId, proof};
+      KJ_REQUIRE(!node->settleDeleted(db, first, recovery).wait(wait));
+      recovery.observed = NamespaceDeletion{db.object.namespaceId, NamespaceDeletion::UNKNOWN};
+      KJ_REQUIRE(!node->settleDeleted(db, first, recovery).wait(wait));
+      if (!db.number) {
+        recovery.observed = FacetKey{db, true};
+        KJ_REQUIRE(!node->settleDeleted(db, first, recovery).wait(wait));
+      }
+      KJ_REQUIRE(!recovery.persisted && !node->reserve(other, first, 1));
+      recovery.observed = NamespaceDeletion{db.object.namespaceId, proof};
+      KJ_REQUIRE(node->settleDeleted(db, first, recovery).wait(wait));
+      KJ_REQUIRE(recovery.persisted.has_value() && !node->interrupted(db, first, 2));
+      KJ_REQUIRE(!node->reserve(db, first, 1));
+      auto free = node->reserve(other, nextTerm, recordSize);
+      KJ_REQUIRE(bool(otherCharge) && bool(free) && !node->reserve(other, first, 1));
+      Recovery probe(late);
+      probe.quiet = true;
+      Retirement stale(probe);
+      auto answer = node->reconcile(late, probe, stale).eagerlyEvaluate(nullptr);
+      wait.poll();
+      probe.reads.at(0)->fulfill();
+      answer.wait(wait);
+      KJ_REQUIRE(!stale.invalidated && !node->reserve(other, first, 1));
+    }
+  }
+}
+
 void deleteWhileLeased(kj::WaitScope& wait) {
   RegistryDisk::Registry registry;
   RegistryDisk disk(registry);
@@ -2748,6 +2886,8 @@ int main() {
   facetRegistration(wait);
   registrationProof(wait);
   coveredByPartner(wait);
+  exposedThenDeleted(wait);
+  namespaceGone(wait);
   deletedAfterTakeover(wait);
   deleteWhileLeased(wait);
   competingCreate(wait);

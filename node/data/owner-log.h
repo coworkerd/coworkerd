@@ -12,6 +12,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <variant>
 #include <vector>
 
 // docs/durable-data-format.md §§2, 4.1, 4.3, 6.1, 6.5, 8, 11. One stream per database.
@@ -158,6 +159,36 @@ public:
   virtual kj::Promise<void> persistExposure(UploadRecord) = 0;
 };
 
+struct DeletedStream {
+  Database database;
+  Term term;
+  uint64_t through;
+  bool operator==(const DeletedStream&) const = default;
+};
+
+struct NamespaceDeletion {
+  std::string namespaceId;
+  // Absence requires a fresh read of the exact registration for an id
+  // known to have been registered. A cache or listing miss is UNKNOWN.
+  enum Evidence { UNKNOWN, MARK, KNOWN_REGISTRATION_ABSENT } evidence = UNKNOWN;
+};
+using DeletionProof = std::variant<std::monostate, FacetKey, NamespaceDeletion>;
+
+class DeletionRecovery {
+public:
+  virtual ~DeletionRecovery() = default;
+  // Stop admission, settle or exclude all writes, sends and uploads and
+  // end outstanding borrows. No live log may publish under this identity.
+  virtual kj::Promise<void> fence(DeletedStream) = 0;
+  // Return verified permanent evidence for this exact number or namespace.
+  // On restart an unfinished settlement can supply its persisted proof.
+  virtual kj::Promise<DeletionProof> prove(DeletedStream) = 0;
+  // Durably close the stream and settle its outstanding charges. Preserve
+  // confirmation and possible exposure history and the term fence. Replay
+  // idempotently before restoring admission, even if cleanup removed files.
+  virtual kj::Promise<void> persist(DeletedStream, DeletionProof) = 0;
+};
+
 class NodeUploadBudget {
 public:
   virtual ~NodeUploadBudget() = default;
@@ -198,6 +229,10 @@ public:
   // After a restart, reattach outstanding charges and retry this operation
   // with the exact persisted range, even for one record, before reopening.
   virtual kj::Promise<bool> discardSuffix(UnpublishedSuffix, SuffixRecovery&) = 0;
+  // Terminal accounting after verified deletion (§§2, 10). This grants
+  // no upload, confirmation, withdrawal or reuse of a number. The budget
+  // and recovery adapter must outlive the operation.
+  virtual kj::Promise<bool> settleDeleted(Database, Term, DeletionRecovery&) = 0;
 };
 std::unique_ptr<NodeUploadBudget> makeNodeUploadBudget(uint64_t limitBytes = 4ull << 30);
 

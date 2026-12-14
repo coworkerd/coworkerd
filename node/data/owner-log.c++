@@ -150,9 +150,10 @@ class UploadBudget final : public NodeUploadBudget {
     std::map<uint64_t, Debit> charges;
     uint64_t confirmed = 0, highWater = 0;
     uint64_t frozenFrom = 0;
-    bool checking = false, sealed = false;
+    bool checking = false, sealed = false, deleted = false;
 
-    bool frozen(uint64_t n) const { return frozenFrom && n >= frozenFrom; }
+    bool frozen(uint64_t n) const { return deleted || (frozenFrom && n >= frozenFrom); }
+    bool closed() const { return checking || deleted || frozenFrom; }
     bool unpublished(uint64_t first, uint64_t last) const {
       if (!first || first > last || highWater != last || confirmed >= first) return false;
       auto pos = charges.lower_bound(first);
@@ -189,7 +190,7 @@ class UploadBudget final : public NodeUploadBudget {
       auto actual = recordBytes.value_or(bytes);
       std::lock_guard lock(node.mutex);
       auto& account = node.accounts[id];
-      if (number || !n || actual > bytes || account.frozenFrom ||
+      if (number || !n || actual > bytes || account.closed() ||
           !account.charges.emplace(n, Debit{actual}).second) {
         throw std::invalid_argument("invalid upload reservation or position");
       }
@@ -219,7 +220,7 @@ public:
     std::lock_guard lock(mutex);
     if (used >= limit || bytes > limit - used) return nullptr;
     auto id = stream(db, term);
-    if (auto it = accounts.find(id); it != accounts.end() && it->second.frozenFrom) return nullptr;
+    if (auto it = accounts.find(id); it != accounts.end() && it->second.closed()) return nullptr;
     auto hold = std::make_unique<Hold>(*this, std::move(id), bytes);
     used += bytes;
     return hold;
@@ -247,7 +248,7 @@ public:
       used -= pos->second.bytes;
       pos = bytes.erase(pos);
     }
-    if (bytes.empty() && !it->second.frozenFrom) accounts.erase(it);
+    if (bytes.empty() && !it->second.closed()) accounts.erase(it);
   }
 
   void recover(const Database& db, Term term, uint64_t number, uint64_t bytes, bool confirmed,
@@ -256,7 +257,7 @@ public:
     if (!number || (never && confirmed)) throw std::invalid_argument("invalid recovered position");
     std::lock_guard lock(mutex);
     auto& account = accounts[stream(db, term)];
-    if (account.frozen(number) || (never && number <= account.confirmed)) {
+    if (account.checking || account.frozen(number) || (never && number <= account.confirmed)) {
       throw std::invalid_argument("incompatible recovered position");
     }
     auto it = account.charges.find(number);
@@ -317,7 +318,7 @@ public:
   FlushCheck interrupted(const Database& db, Term term, uint64_t number) override {
     std::lock_guard lock(mutex);
     auto it = accounts.find(stream(db, term));
-    if (it == accounts.end() || number <= it->second.confirmed) return nullptr;
+    if (it == accounts.end() || it->second.deleted || number <= it->second.confirmed) return nullptr;
     auto& charges = it->second.charges;
     auto pos = charges.find(number);
     // An individual absence must not break the evidence for a suffix.
@@ -368,6 +369,46 @@ public:
     return discard(std::move(suffix), disk, nullptr);
   }
 
+  kj::Promise<bool> settleDeleted(Database db, Term term, DeletionRecovery& recovery) override {
+    auto id = stream(db, term);
+    DeletedStream target{std::move(db), term, 0};
+    {
+      std::lock_guard lock(mutex);
+      auto it = accounts.find(id);
+      if (it == accounts.end() || it->second.checking || it->second.charges.empty()) co_return false;
+      target.through = it->second.highWater;
+      it->second.checking = true;
+    }
+    auto finish = kj::defer([&]() {
+      std::lock_guard lock(mutex);
+      auto it = accounts.find(id);
+      it->second.checking = false;
+      if (it->second.charges.empty() && !it->second.closed()) accounts.erase(it);
+    });
+    co_await recovery.fence(target);
+    auto proof = co_await recovery.prove(target);
+    if (auto mark = std::get_if<FacetKey>(&proof)) {
+      if (!target.database.number || !mark->deleted || mark->database != target.database) co_return false;
+    } else if (auto ns = std::get_if<NamespaceDeletion>(&proof)) {
+      if (ns->namespaceId != target.database.object.namespaceId ||
+          (ns->evidence != NamespaceDeletion::MARK &&
+              ns->evidence != NamespaceDeletion::KNOWN_REGISTRATION_ABSENT)) co_return false;
+    } else {
+      co_return false;
+    }
+    {
+      std::lock_guard lock(mutex);
+      // After proof, a lost persistence reply cannot reopen this term.
+      accounts.at(id).deleted = true;
+    }
+    co_await recovery.persist(target, std::move(proof));
+    std::lock_guard lock(mutex);
+    auto& charges = accounts.at(id).charges;
+    for (auto& [number, debit] : charges) used -= debit.bytes;
+    charges.clear();
+    co_return true;
+  }
+
 private:
   kj::Promise<bool> discard(UnpublishedSuffix suffix, SuffixRecovery& disk, FlushCheck check) {
     auto id = stream(suffix.database, suffix.term);
@@ -378,7 +419,7 @@ private:
       auto it = accounts.find(id);
       if (it == accounts.end()) co_return false;
       auto& account = it->second;
-      if (account.checking || (account.sealed && account.frozenFrom != suffix.first) ||
+      if (account.deleted || account.checking || (account.sealed && account.frozenFrom != suffix.first) ||
           !account.unpublished(suffix.first, suffix.last)) co_return false;
       if (check && account.charges.at(suffix.first).check != check) co_return false;
       account.frozenFrom = suffix.first;
