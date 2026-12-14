@@ -1,5 +1,6 @@
 #include "async-log.h"
 #include "tenant-line.h"
+#include "worker-history.h"
 
 #include "log-cleaning.h"
 #include "memory-observation.h"
@@ -60,7 +61,6 @@ constexpr size_t OUTPUT_QUERY_REQUEST_BYTES = 512;
 // An append request's lines (one invocation's trace is at most 256 KiB, escaped as JSON at most about four times that).
 constexpr size_t OUTPUT_APPEND_MAX_BYTES = 2 * 1024 * 1024;
 constexpr size_t OUTPUT_QUERY_READ_BYTES = 64 * 1024;
-constexpr uint32_t OUTPUT_QUERY_MAX_LINES = 10000;
 constexpr int OUTPUT_QUERY_IO_MS = 2000;
 #ifdef __linux__
 constexpr int OUTPUT_PIPE_BYTES = 256 * 1024;
@@ -87,15 +87,13 @@ struct alignas(64) OutputSlot {
   // output that looked like a tenant's line (never attributed).
   std::atomic<uint64_t> tenantLines{0}, tenantUnverified{0};
 };
-struct OutputShared {
+struct OutputShared: WorkerLogCounters {
   std::atomic<uint32_t> ready{0}, serverGone{0}, sinkOpen{0}, finished{0};
   std::atomic<uint64_t> attachments{0}, highestSlot{0}, serverGoneAtUnixMs{0}, finalDrainBytes{0};
   std::atomic<uint64_t> sinkOpenFailures{0}, sinkWriteFailures{0}, lastSinkErrno{0};
   // The sink's rotations and current size; the Workers' kept logs; queries answered and failed.
   std::atomic<uint64_t> sinkRotations{0}, sinkBytes{0}, sinkRotationFailures{0};
-  std::atomic<uint64_t> tenantWorkers{0}, tenantKeptLines{0}, tenantDroppedLines{0}, tenantTruncatedLines{0};
-  std::atomic<uint64_t> tenantEvictedLines{0}, tenantBufferBytes{0}, queries{0}, queryFailures{0};
-  std::atomic<uint64_t> tenantEntries{0}, tenantOrder{0};
+  std::atomic<uint64_t> queries{0}, queryFailures{0};
   std::array<OutputSlot, OUTPUT_SLOTS> slots;
 };
 struct AttachMessage {
@@ -161,245 +159,12 @@ void closeOtherDescriptors(int keep) {
 // Tenant lines as the node appends them: see tenant-line.h. Output of a process that starts with TENANT_PREFIX is
 // only counted.
 constexpr std::string_view TENANT_PREFIX = "[tenant-log] ";
-std::string jsonQuoted(std::string_view value) { return "\"" + jsonText(value) + "\""; }
-
-// What the drainer keeps (reader thread writes, query thread reads; one mutex, held briefly). The quota
-// is a tenant's: each tenant's lines (of all its Workers) in arrival order up to its buffer (the oldest go first),
-// all of them up to totalBufferBytes (the oldest line of any tenant goes first); per tenant and second at most its
-// lines per second, the others dropped and counted in one entry once that second is over. A tenant's own quota (its
-// record's logLinesPerSecond and logBufferBytes, set through the query channel: "!quota ...") replaces the defaults.
-// A query names a Worker: that Worker's lines and its tenant's drop entries.
-class TenantLogs {
-public:
-  TenantLogs(OutputShared& shared, const WorkerLogSettings& settings): shared(shared), settings(settings),
-      epoch(std::to_string(wallClock()) + "-" + std::to_string(getpid())) {}
-
-  void add(const std::string& processId, const TenantLine& line) {
-    const auto now = wallClock();
-    const auto worker = std::string(line.workerId);
-    const auto tenant = worker.substr(0, worker.find('/'));
-    std::lock_guard lock(mutex);
-    auto [found, created] = tenants.try_emplace(tenant);
-    if (created) shared.tenantWorkers.store(tenants.size(), std::memory_order_relaxed);
-    auto& log = found->second;
-    closeWindow(found->first, log, now);
-    const auto rate = linesPerSecond(tenant);
-    if (log.windowLines >= rate) {
-      if (!log.windowDropped) log.windowFirstDropUnixMs = now;
-      ++log.windowDropped;
-      ++log.droppedLines;
-      shared.tenantDroppedLines.fetch_add(1, std::memory_order_relaxed);
-      return;
-    }
-    ++log.windowLines;
-    const auto keep = tenantLineKeep(line, settings.maxLineBytes);
-    const auto cut = keep.bytes;
-    std::string json;
-    json.reserve(160 + cut);
-    json += "{\"seq\":" + std::to_string(++sequence) + ",\"atUnixMs\":" + std::to_string(now) + ",\"processId\":" +
-        jsonQuoted(processId) + ",\"workerId\":\"";
-    json += line.workerId;
-    json += "\",\"versionId\":\"";
-    json += line.versionId;
-    json += "\",\"level\":\"";
-    json += line.level;
-    json += "\",\"message\":\"";
-    json.append(line.message.data(), cut);
-    json += '"';
-    if (keep.truncated) {
-      json += ",\"truncated\":true,\"messageBytes\":" + std::to_string(keep.messageBytes);
-      ++log.truncatedLines;
-      shared.tenantTruncatedLines.fetch_add(1, std::memory_order_relaxed);
-    }
-    json += '}';
-    ++log.keptLines;
-    shared.tenantKeptLines.fetch_add(1, std::memory_order_relaxed);
-    push(tenant, log, sequence, now, worker, std::move(json));
-  }
-
-  // "<workerId> <after or -> <sinceUnixMs> <limit>": the answer, one JSON object. Two requests of the node itself:
-  // "!quota <tenant> <linesPerSecond> <bufferBytes>" (0 0: the defaults again) and "!usage" (each tenant's
-  // kept and dropped lines since the drainer started).
-  std::string query(std::string_view request) {
-    if (request.starts_with("!")) return command(request);
-    std::string worker, cursor, since, limit;
-    {
-      std::istringstream in{std::string(request)};
-      in >> worker >> cursor >> since >> limit;
-    }
-    uint64_t after = 0, sinceUnixMs = 0, count = 0;
-    const bool byCursor = cursor != "-";
-    const auto slash = worker.find('/');
-    if (worker.empty() || worker.size() > 320 || slash == std::string::npos || slash == 0 || slash + 1 == worker.size() ||
-        worker.find('/', slash + 1) != std::string::npos ||
-        !std::all_of(worker.begin(), worker.end(), [](char c) { return nameCharacter(c) || c == '/'; }) ||
-        (byCursor && !number(cursor, after)) || !number(since, sinceUnixMs) || !number(limit, count) || count == 0) {
-      return "{\"error\":\"invalid query\"}";
-    }
-    const auto tenant = worker.substr(0, slash);
-    count = std::min<uint64_t>(count, OUTPUT_QUERY_MAX_LINES);
-    const auto now = wallClock();
-    std::lock_guard lock(mutex);
-    std::string out = "{\"epoch\":\"" + epoch + "\",\"workerId\":" + jsonQuoted(worker) + ",\"lines\":[";
-    auto found = tenants.find(tenant);
-    uint64_t next = byCursor ? after : 0, oldest = 0;
-    bool more = false;
-    if (found != tenants.end()) {
-      auto& log = found->second;
-      closeWindow(found->first, log, now);
-      const auto& entries = log.entries;
-      // This Worker's lines and its tenant's drop entries (they belong to no Worker).
-      auto mine = [&](const Entry& e) { return e.worker.empty() || e.worker == worker; };
-      std::vector<const Entry*> chosen;
-      if (byCursor) {
-        auto first = std::upper_bound(entries.begin(), entries.end(), after, [](uint64_t value, const Entry& e) { return value < e.seq; });
-        for (auto it = first; it != entries.end(); ++it) {
-          if (it->atUnixMs < sinceUnixMs || !mine(*it)) continue;
-          if (chosen.size() == count) { more = true; break; }
-          chosen.push_back(&*it);
-        }
-      } else {
-        for (auto it = entries.rbegin(); it != entries.rend() && chosen.size() < count && it->atUnixMs >= sinceUnixMs; ++it)
-          if (mine(*it)) chosen.push_back(&*it);
-        std::reverse(chosen.begin(), chosen.end());
-      }
-      for (size_t i = 0; i < chosen.size(); ++i) { if (i) out += ','; out += chosen[i]->json; }
-      if (!chosen.empty()) next = chosen.back()->seq;
-      if (!byCursor && !entries.empty()) next = std::max(next, entries.back().seq);
-      if (!entries.empty()) oldest = entries.front().seq;
-      out += "],\"tenant\":" + jsonQuoted(tenant) + ",\"keptLines\":" + std::to_string(log.keptLines) + ",\"droppedLines\":" +
-          std::to_string(log.droppedLines) + ",\"truncatedLines\":" + std::to_string(log.truncatedLines) + ",\"evictedLines\":" +
-          std::to_string(log.evictedLines) + ",\"bufferBytes\":" + std::to_string(log.bytes);
-    } else {
-      out += "],\"tenant\":" + jsonQuoted(tenant) + ",\"keptLines\":0,\"droppedLines\":0,\"truncatedLines\":0,\"evictedLines\":0,\"bufferBytes\":0";
-    }
-    out += ",\"next\":" + std::to_string(next) + ",\"oldestSeq\":" + std::to_string(oldest) + ",\"more\":" +
-        (more ? "true" : "false") + ",\"limits\":{\"tenantBufferBytes\":" + std::to_string(bufferBytes(tenant)) +
-        ",\"totalBufferBytes\":" + std::to_string(settings.totalBufferBytes) + ",\"linesPerSecond\":" +
-        std::to_string(linesPerSecond(tenant)) + ",\"maxLineBytes\":" + std::to_string(settings.maxLineBytes) + "}}";
-    return out;
-  }
-
-private:
-  struct Entry { uint64_t seq, atUnixMs; std::string worker, json; };
-  struct Log {
-    std::deque<Entry> entries;
-    uint64_t bytes = 0;
-    uint64_t windowSecond = 0, windowLines = 0, windowDropped = 0, windowFirstDropUnixMs = 0;
-    uint64_t keptLines = 0, droppedLines = 0, truncatedLines = 0, evictedLines = 0;
-  };
-  struct Quota { uint64_t linesPerSecond = 0, bufferBytes = 0; };
-  static constexpr uint64_t ENTRY_OVERHEAD = 64;
-
-  static bool number(const std::string& text, uint64_t& out) {
-    if (text.empty() || text.size() > 19 || !std::all_of(text.begin(), text.end(), [](char c) { return c >= '0' && c <= '9'; }))
-      return false;
-    out = std::stoull(text);
-    return true;
-  }
-  uint64_t linesPerSecond(const std::string& tenant) const {
-    auto found = quotas.find(tenant);
-    return found != quotas.end() && found->second.linesPerSecond ? found->second.linesPerSecond : settings.linesPerSecond;
-  }
-  uint64_t bufferBytes(const std::string& tenant) const {
-    auto found = quotas.find(tenant);
-    return found != quotas.end() && found->second.bufferBytes ? found->second.bufferBytes : settings.tenantBufferBytes;
-  }
-  std::string command(std::string_view request) {
-    std::istringstream in{std::string(request.substr(1))};
-    std::string verb;
-    in >> verb;
-    std::lock_guard lock(mutex);
-    if (verb == "quota") {
-      std::string tenant, lines, bytes;
-      in >> tenant >> lines >> bytes;
-      Quota quota;
-      if (tenant.empty() || tenant.size() > 63 || !std::all_of(tenant.begin(), tenant.end(), nameCharacter) ||
-          !number(lines, quota.linesPerSecond) || !number(bytes, quota.bufferBytes) ||
-          (quota.bufferBytes && (quota.bufferBytes < 4096 || quota.bufferBytes > settings.totalBufferBytes)))
-        return "{\"error\":\"invalid quota\"}";
-      if (!quota.linesPerSecond && !quota.bufferBytes) quotas.erase(tenant); else quotas[tenant] = quota;
-      return "{\"ok\":true,\"tenant\":" + jsonQuoted(tenant) + ",\"linesPerSecond\":" + std::to_string(linesPerSecond(tenant)) +
-          ",\"bufferBytes\":" + std::to_string(bufferBytes(tenant)) + "}";
-    }
-    if (verb == "usage") {
-      std::string out = "{\"epoch\":\"" + epoch + "\",\"tenants\":{";
-      size_t index = 0;
-      for (const auto& [tenant, log] : tenants)
-        out += std::string(index++ ? "," : "") + jsonQuoted(tenant) + ":{\"keptLines\":" + std::to_string(log.keptLines) +
-            ",\"droppedLines\":" + std::to_string(log.droppedLines) + ",\"bufferBytes\":" + std::to_string(log.bytes) + "}";
-      return out + "}}";
-    }
-    return "{\"error\":\"invalid query\"}";
-  }
-
-  // A second that is over and dropped lines: their one entry.
-  void closeWindow(const std::string& tenant, Log& log, uint64_t now) {
-    if (log.windowSecond == now / 1000) return;
-    if (log.windowDropped) {
-      const auto at = std::min(now, log.windowSecond * 1000 + 999);
-      std::string json = "{\"seq\":" + std::to_string(++sequence) + ",\"atUnixMs\":" + std::to_string(at) + ",\"tenant\":" +
-          jsonQuoted(tenant) + ",\"dropped\":" + std::to_string(log.windowDropped) + ",\"reason\":\"rate\",\"linesPerSecond\":" +
-          std::to_string(linesPerSecond(tenant)) + ",\"firstDroppedAtUnixMs\":" + std::to_string(log.windowFirstDropUnixMs) +
-          ",\"windowStartUnixMs\":" + std::to_string(log.windowSecond * 1000) + '}';
-      push(tenant, log, sequence, at, {}, std::move(json));
-    }
-    log.windowSecond = now / 1000;
-    log.windowLines = log.windowDropped = log.windowFirstDropUnixMs = 0;
-  }
-  void push(const std::string& tenant, Log& log, uint64_t seq, uint64_t at, std::string worker, std::string json) {
-    const auto bytes = json.size() + ENTRY_OVERHEAD;
-    log.entries.push_back({seq, at, std::move(worker), std::move(json)});
-    log.bytes += bytes;
-    total += bytes;
-    ++live;
-    order.emplace_back(seq, &log);
-    const auto limit = bufferBytes(tenant);
-    while (log.bytes > limit && log.entries.size() > 1) evictFront(log);
-    while (total > settings.totalBufferBytes && !order.empty()) {
-      auto [oldest, owner] = order.front();
-      order.pop_front();
-      if (!owner->entries.empty() && owner->entries.front().seq == oldest) evictFront(*owner);
-    }
-    // A tenant's own limit leaves its evicted entries in `order`: dropped once they outnumber the rest
-    // (a tenant's kept entries are the ones from its oldest on).
-    if (order.size() > 2 * live + 4096) {
-      std::erase_if(order, [](const auto& entry) {
-        return entry.second->entries.empty() || entry.first < entry.second->entries.front().seq;
-      });
-    }
-    shared.tenantBufferBytes.store(total, std::memory_order_relaxed);
-    shared.tenantEntries.store(live, std::memory_order_relaxed);
-    shared.tenantOrder.store(order.size(), std::memory_order_relaxed);
-  }
-  void evictFront(Log& log) {
-    const auto& front = log.entries.front();
-    const auto bytes = front.json.size() + ENTRY_OVERHEAD;
-    log.entries.pop_front();
-    log.bytes -= bytes;
-    total -= bytes;
-    --live;
-    ++log.evictedLines;
-    shared.tenantEvictedLines.fetch_add(1, std::memory_order_relaxed);
-  }
-
-  OutputShared& shared;
-  const WorkerLogSettings settings;
-  const std::string epoch;
-  std::mutex mutex;
-  std::map<std::string, Log> tenants;
-  std::map<std::string, Quota> quotas;
-  // Every kept entry once, oldest first, with its tenant's log (a std::map node does not move); an
-  // entry its tenant already evicted is skipped.
-  std::deque<std::pair<uint64_t, Log*>> order;
-  uint64_t sequence = 0, total = 0, live = 0;
-};
 
 class OutputDrainer {
 public:
   OutputDrainer(OutputShared& shared, int control, std::string sinkPath, size_t budget, const WorkerLogSettings& settings)
       : shared(shared), control(control), sinkPath(std::move(sinkPath)), budget(budget), settings(settings),
-        readBuffer(OUTPUT_READ_BYTES), tenants(shared, settings) {}
+        readBuffer(OUTPUT_READ_BYTES) {}
 
   void run() {
     std::thread writer([this] { writeLoop(); });
@@ -710,7 +475,7 @@ private:
       const auto line = body.substr(at, end - at);
       at = end + 1;
       if (line.empty()) continue;
-      if (auto parsed = parseTenantLine(line)) { tenants.add(processId, *parsed); ++accepted; }
+      if (auto parsed = parseTenantLine(line)) { tenants->add(processId, *parsed, wallClock()); ++accepted; }
       else ++refused;
     }
     {
@@ -726,18 +491,20 @@ private:
   // node itself: "!quota", "!usage", "!append" with its lines); the answer is one JSON line, then the descriptor
   // closes. Neither pipe draining nor the sink waits.
   void queryLoop() {
+    tenants.emplace(shared, settings, sinkPath + ".history");
     for (;;) {
       int fd = -1;
       {
         std::unique_lock lock(queryMutex);
         queryWake.wait(lock, [&] { return !queryDescriptors.empty() || queriesDone; });
-        if (queryDescriptors.empty()) return;
+        if (queryDescriptors.empty()) break;
         fd = queryDescriptors.front();
         queryDescriptors.pop_front();
       }
       answer(fd);
       ::close(fd);
     }
+    tenants.reset();
   }
   void answer(int fd) {
     fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
@@ -779,7 +546,7 @@ private:
     }
     const auto header = std::string_view(request).substr(0, end);
     const auto text = (header.starts_with("!append ") ? append(header, std::string_view(request).substr(end + 1, whole - end - 1))
-        : tenants.query(header)) + "\n";
+        : tenants->query(header, wallClock())) + "\n";
     size_t done = 0;
     while (done < text.size()) {
       const auto n = ::write(fd, text.data() + done, text.size() - done);
@@ -974,8 +741,8 @@ private:
   uint64_t failingSinceMs = 0;
   bool sinkRegular = false;
   uint64_t sinkBytes = 0;
-  // The Workers' logs: written by the reader thread, read by the query thread.
-  TenantLogs tenants;
+  // Created and destroyed on the query thread. Recovery never delays pipe draining.
+  std::optional<TenantLogs> tenants;
   std::mutex queryMutex;
   std::condition_variable queryWake;
   std::deque<int> queryDescriptors;
@@ -1164,8 +931,8 @@ public:
   std::string memoryJson() const {
     MemoryContainers out;
     out.count("tenants", shared->tenantWorkers.load());  // Tenant metadata lives for this drainer's lifetime.
-    out.count("entries", shared->tenantEntries.load(), shared->tenantBufferBytes.load());  // Byte quotas evict oldest.
-    out.count("order", shared->tenantOrder.load());  // Compacted above 2 * live entries + 4096.
+    out.count("entries", shared->tenantEntries.load());  // The payload bytes are on disk.
+    out.count("order", shared->tenantOrder.load());
     return out.json();
   }
 
