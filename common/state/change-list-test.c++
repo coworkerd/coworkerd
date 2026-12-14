@@ -52,6 +52,7 @@ struct Bucket final: ChangeBucket {
   bool failList = false, failDelete = false, stallCreate = false, refuse = false;
   std::function<void()> beforeRead;
   kj::Promise<void>* delayedDelete = nullptr;
+  kj::Promise<void>* delayedCreate = nullptr;
   std::function<void(unsigned)> onPage;
   bool cycle = false, expiredOnRepeat = false;
   bool longHistory = false, repeatAtEnd = false;
@@ -63,7 +64,8 @@ struct Bucket final: ChangeBucket {
   kj::Promise<bool> createOnce(std::string name, std::string bytes) override {
     creates.emplace_back(name, bytes);
     if (stallCreate) co_await kj::Promise<void>(kj::NEVER_DONE);
-    if (refuse) failStorage("connection refused before dispatch");
+    if (auto gate = std::exchange(delayedCreate, nullptr)) co_await *gate;
+    else if (refuse) failStorage("connection refused before dispatch");
     bool created = !delay && objects.emplace(name, Object{bytes, now}).second;
     if (delay || loseReply) {
       auto error = storageFailure(kj::Exception::Type::FAILED, kj::str("no create reply"));
@@ -192,6 +194,45 @@ void codec() {
   rejects([] { encodeChange(edit(1, "a/b")); }, "wrote invalid tenant");
   rejects([] { encodeChange({{}, {"bad"}, {}}); }, "wrote invalid namespace");
   rejects([] { encodeChange({{}, {}, {"bad"}}); }, "wrote invalid hostname");
+}
+
+void overlappingRetries(kj::WaitScope& wait) {
+  Bucket bucket;
+  PagedChangeStore store(bucket, 1);
+  auto retry = [&] { return appendChange(store, {a, 1}, edit(1)); };
+  bucket.delay = true;
+  rejects([&] { retry().wait(wait); }, "delayed write confirmed");
+  bucket.delay = false;
+  auto gate = kj::newPromiseAndFulfiller<void>();
+  bucket.delayedCreate = &gate.promise;
+  auto first = retry();
+  check(!first.poll(wait), "missing suspended retry");
+  bucket.refuse = true;
+  auto other = retry();
+  check(!other.poll(wait) && bucket.creates.size() == 2, "overlapping retry sent a second PUT");
+  rejects([&] { appendChange(store, {a, 1}, edit(2)).wait(wait); }, "shared a different retry body");
+  gate.fulfiller->fulfill();
+  first.wait(wait);
+  store.prune(0).wait(wait);
+  check(bucket.objects.empty(), "confirmed hint still present");
+  other.wait(wait);
+  check(bucket.creates.size() == 2 && bucket.gets.size() == 1, "retry lost the confirmed result after pruning");
+
+  bucket.refuse = false;
+  auto delayed = kj::newPromiseAndFulfiller<void>();
+  bucket.delayedCreate = &delayed.promise;
+  auto second = [&] { return appendChange(store, {a, 2}, edit(2)); };
+  auto survivor = [&] {
+    auto cancelled = second();
+    check(!cancelled.poll(wait), "missing cancellable retry");
+    auto joined = second();
+    check(!joined.poll(wait), "retry did not join suspended create");
+    return joined;
+  }();
+  delayed.fulfiller->fulfill();
+  survivor.wait(wait);
+  check(bucket.creates.size() == 3 && store.read({a, 2}).wait(wait) == edit(2),
+      "cancelling first waiter lost a sibling or duplicated a create");
 }
 
 void dispatchOutcomes(kj::WaitScope& wait) {
@@ -1187,6 +1228,7 @@ int main() {
     kj::WaitScope wait(loop);
     codec();
     dispatchOutcomes(wait);
+    overlappingRetries(wait);
     append(wait);
     publicationOrder(wait);
     blockedSibling(wait);

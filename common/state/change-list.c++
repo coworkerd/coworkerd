@@ -258,22 +258,43 @@ kj::Promise<void> appendChange(ChangeStore& store, ChangeKey at, Change change) 
     writer.unresolved[at.sequence].digest = digest;
     writer.high = at.sequence;
   }
+  auto it = writer.unresolved.find(at.sequence);
+  if (it == writer.unresolved.end()) {
+    co_await store.dispatch(std::move(at), std::move(change), std::move(bytes));
+    co_return;
+  }
+  auto& attempt = it->second;
+  KJ_REQUIRE(attempt.digest == digest, "changed bytes on retry");
+  // A result belongs to the caller group. Cancellation of one waiter
+  // leaves its siblings attached. Cancelling all waiters releases the
+  // operation but preserves the uncertainty of an interrupted dispatch.
+  auto flight = attempt.active.lock();
+  if (!flight) {
+    auto task = kj::evalLater([&store, at = std::move(at), change = std::move(change),
+                                  bytes = std::move(bytes)]() mutable {
+      return store.dispatch(std::move(at), std::move(change), std::move(bytes));
+    });
+    flight = std::make_shared<kj::ForkedPromise<void>>(task.fork());
+    attempt.active = flight;
+  }
+  co_await flight->addBranch();
+}
+
+kj::Promise<void> ChangeStore::dispatch(ChangeKey at, Change change, std::string bytes) {
+  auto& writer = dispatched.at(at.writer);
   std::optional<kj::Exception> lost;
   if (auto it = writer.unresolved.find(at.sequence); it != writer.unresolved.end()) {
-    KJ_REQUIRE(it->second.digest == digest, "changed bytes on retry");
-    // Cancellation at the await can leave an attempt in flight. A
-    // later connection refusal cannot resolve that earlier attempt.
-    ++it->second.possiblySent;
+    auto& attempt = it->second;
+    bool prior = std::exchange(attempt.possiblySent, true);
     try {
-      if (co_await store.createOnce(at, change)) {
+      if (co_await createOnce(at, change)) {
         writer.unresolved.erase(at.sequence);
         co_return;
       }
     } catch (kj::Exception& error) {
       if (!isWriteOutcomeUnknown(error)) {
-        auto pending = writer.unresolved.find(at.sequence);
-        if (pending != writer.unresolved.end() && --pending->second.possiblySent != 0)
-          markWriteOutcomeUnknown(error);
+        attempt.possiblySent = prior;
+        if (prior) markWriteOutcomeUnknown(error);
       }
       lost.emplace(kj::mv(error));
     }
@@ -281,7 +302,7 @@ kj::Promise<void> appendChange(ChangeStore& store, ChangeKey at, Change change) 
   // A settled position can be verified, never reused after expiration.
   ChangeStore::Hint found;
   try {
-    found = co_await store.lookup(at);
+    found = co_await lookup(at);
   } catch (kj::Exception& error) {
     if (!lost || isWriteOutcomeUnknown(*lost)) markWriteOutcomeUnknown(error);
     throw;

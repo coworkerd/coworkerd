@@ -89,10 +89,12 @@ private:
     uint64_t high = 0;
     struct Attempt {
       std::string digest;
-      size_t possiblySent = 0;
+      bool possiblySent = false;
+      std::weak_ptr<kj::ForkedPromise<void>> active;
     };
     std::map<uint64_t, Attempt> unresolved;
   };
+  kj::Promise<void> dispatch(ChangeKey, Change, std::string bytes);
   std::map<std::string, Publications> dispatched;
   ChangeWindow previous;
   std::string lastProbe;
@@ -134,6 +136,7 @@ private:
 
 // Pass the first key to the tenant store. Reserve each subsequent key
 // once, after confirming every fact it announces, at first dispatch.
+// Concurrent retries of one position share the same dispatch and result.
 // A retry keeps the same key and exact bytes. Include only hostnames
 // whose conditional claim was confirmed.
 ChangeKey newChangeWriter();
