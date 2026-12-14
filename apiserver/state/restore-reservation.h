@@ -52,7 +52,9 @@ private:
     std::optional<Publication> publication;
     std::weak_ptr<kj::ForkedPromise<RestoreBinding>> active;
   };
-  std::map<std::pair<std::string, std::string>, Pending> pending;
+  // Only the manifest binds an operation id. After release, a different
+  // request can use it while the previous publication is still unresolved.
+  std::multimap<std::pair<std::string, std::string>, Pending> pending;
   kj::Promise<RestoreBinding> publish(Pending&, SelectRestore);
 };
 

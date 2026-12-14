@@ -10,10 +10,9 @@
 #include <utility>
 
 namespace coworkerd::state {
-// This tenant has no hostnames. Publication does not deliver notifications.
+// This tenant has no hostnames. Exercise the real change writer.
 bool ownsHostname(const Claim&, const Manifest&) { KJ_UNREACHABLE; }
 kj::Promise<ClaimResult> repairHostname(ClaimStore&, std::string, std::string) { KJ_UNREACHABLE; }
-kj::Promise<void> appendChange(ChangeStore&, ChangeKey, Change) { return kj::READY_NOW; }
 }  // namespace coworkerd::state
 
 namespace {
@@ -54,7 +53,13 @@ struct Neighbours final: ClaimStore, ChangeStore, ContentGraph {
   kj::Promise<bool> removePair(Claim) override { KJ_UNREACHABLE; }
   kj::Promise<bool> createOnce(Claim) override { KJ_UNREACHABLE; }
   kj::Promise<void> publishHints(Claim) override { KJ_UNREACHABLE; }
-  kj::Promise<bool> createOnce(ChangeKey, Change) override { KJ_UNREACHABLE; }
+  kj::Promise<void>* pauseAppend = nullptr;
+  std::vector<std::pair<ChangeKey, Change>> appends;
+  kj::Promise<bool> createOnce(ChangeKey at, Change change) override {
+    appends.emplace_back(at, change);
+    if (auto gate = std::exchange(pauseAppend, nullptr)) co_await *gate;
+    co_return true;
+  }
   kj::Promise<std::optional<Change>> read(ChangeKey) override { KJ_UNREACHABLE; }
   kj::Promise<Cursor> heads() override { KJ_UNREACHABLE; }
   kj::Promise<Cursor> firstKept() override { KJ_UNREACHABLE; }
@@ -492,6 +497,82 @@ void exactWinner(kj::WaitScope& wait) {
   }
 }
 
+void interruptions(kj::WaitScope& wait) {
+  Bucket b;
+  Client c{b};
+  for (unsigned i = 0; i < 3; ++i) {
+    auto op = request;
+    op.name += std::to_string(i);
+    op.operationId += std::to_string(i);
+    auto gate = kj::newPromiseAndFulfiller<void>();
+    c.other.pauseAppend = &gate.promise;
+    {
+      auto writing = c.reserve(op);
+      check(!writing.poll(wait) && !c.other.pauseAppend, "missed change dispatch");
+    }
+    auto before = b.latest();
+    auto done = c.reserve(op).wait(wait);
+    auto& writes = c.other.appends;
+    check(writes.size() == 2 * (i + 1) && writes[2 * i] == writes[2 * i + 1] &&
+        writes.back().first.sequence == i + 1 && writes.back().second.revisions.at("org") == before.revision,
+        "interrupted publication lost its change position or content");
+    check(done.reservation.target.object.namespaceId == before.databases.at(op.name).id &&
+        b.puts.size() == i + 1 && b.selections == i + 1, "repeated the reservation on append retry");
+  }
+
+  auto gate = kj::newPromiseAndFulfiller<void>();
+  c.other.pauseAppend = &gate.promise;
+  auto a = c.reserve();
+  check(!a.poll(wait) && !c.other.pauseAppend, "missed shared change dispatch");
+  auto sibling = c.reserve();
+  check(!sibling.poll(wait), "second caller bypassed publication");
+  a = nullptr;
+  gate.fulfiller->fulfill();
+  auto r = sibling.wait(wait);
+  check(c.other.appends.size() == 7 && b.selections == 4 && b.puts.size() == 4 &&
+      r.reservation.target.object.namespaceId == b.latest().databases.at("copy").id,
+      "cancelled a sibling or duplicated the shared publication");
+}
+
+void lateConfirmation(kj::WaitScope& wait) {
+  for (bool keep: {false, true}) {
+    Bucket b;
+    Client c{b};
+    b.afterCreate = [&] {
+      if (keep) b.prune();
+      else {
+        b.abandon("copy");
+        b.purge("copy");
+      }
+    };
+    if (keep) {
+      auto r = c.reserve().wait(wait);
+      check(!r.active && r.reservation.target.object.namespaceId == b.latest().databases.at("copy").id,
+          "late confirmation missed the current reservation");
+    } else {
+      refuses(c.reserve(), wait, "returned a purged late proposal");
+    }
+    check(!b.offline && b.latest().revision == 4 && c.other.appends.empty() &&
+        b.puts.size() == 1 && b.names.draws.size() == 1, "published or recomputed a late create");
+  }
+}
+
+void interruptedRelease(kj::WaitScope& wait) {
+  Bucket b;
+  Client c{b};
+  b.loseReply = true;
+  refuses(c.reserve(), wait, "lost reservation reply returned a binding");
+  b.offline = false;
+  b.abandon("copy");
+  auto next = request;
+  next.name = "second";
+  auto fresh = c.reserve(next).wait(wait);
+  check(fresh.reservation.target.object.namespaceId != b.names.draws.front() && b.names.draws.size() == 2,
+      "an interrupted request retained the released operation id");
+  refuses(c.reserve(), wait, "resumed another name after release");
+  check(b.puts.size() == 2, "stale retry created another destination");
+}
+
 void competingWriter(kj::WaitScope& wait) {
   for (bool sameName: {false, true}) {
     for (bool active: {false, true}) {
@@ -745,6 +826,9 @@ int main() {
   try {
     admission(wait);
     unresolved(wait);
+    interruptions(wait);
+    lateConfirmation(wait);
+    interruptedRelease(wait);
     exactWinner(wait);
     namesAndExpiry(wait);
     restart(wait);

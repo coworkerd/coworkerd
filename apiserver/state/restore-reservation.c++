@@ -7,6 +7,8 @@
 #include <kj/debug.h>
 #include <kj/encoding.h>
 
+#include <algorithm>
+
 namespace coworkerd::control {
 namespace {
 
@@ -144,15 +146,19 @@ kj::Promise<RestoreBinding> RestoreReservations::reserve(RestoreOperation op, Se
     requireSame(*expected, *existing);
   } else {
     auto key = std::pair{op.tenantId, op.operationId};
-    auto [it, inserted] = pending.try_emplace(key, Pending{op});
+    auto [first, end] = pending.equal_range(key);
+    auto it = std::find_if(first, end, [&](const auto& item) { return item.second.op == op; });
+    if (it == end) it = pending.emplace(std::move(key), Pending{op});
     auto& work = it->second;
-    KJ_REQUIRE(inserted || work.op == op, "different pending restore request");
     // The last waiter cancels the outstanding call. Keep the publication
     // only if a create or its confirmation still needs to be resolved.
     KJ_DEFER(if (work.active.expired() && !work.publication) pending.erase(it));
     auto flight = work.active.lock();
     if (!flight) {
-      flight = std::make_shared<kj::ForkedPromise<RestoreBinding>>(publish(work, std::move(select)).fork());
+      auto task = kj::evalLater([this, &work, select = std::move(select)]() mutable {
+        return publish(work, std::move(select));
+      });
+      flight = std::make_shared<kj::ForkedPromise<RestoreBinding>>(task.fork());
       work.active = flight;
     }
     existing = co_await flight->addBranch();
