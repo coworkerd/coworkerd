@@ -84,9 +84,38 @@ export function checkCold(events, database) {
   assert.deepEqual(observations(events, database).map(e => e.step.operation), [], 'cold database touched');
 }
 
+// The matching fixture keeps a nonempty WAL generation across one write.
+// Read the disposable files before the write and at the publication hook.
+// The owner receives CommitFrames without the file header. Neither the
+// file length nor the delivered count selects the last published frame.
+function checkDelivery(wal, position, serve, commit, confirmed, client) {
+  assert.ok(wal, 'missing WAL captures');
+  const { prepared, file, endFrame, received } = wal;
+  const { openId, frames } = serve.detail;
+  const write = commit.detail;
+  assert.ok(openId != null && write.openId === openId, 'commit open');
+  assert.equal(serve.detail.through, position.through, 'reopened position');
+  assert.equal(write.preChecksum, position.checksum, 'commit predecessor');
+  assert.equal(write.pageSize, position.pageSize, 'commit page size');
+  const stride = 24 + write.pageSize;
+  assert.ok(prepared.length === 32 + frames * stride, 'prepared frame count');
+  assert.deepEqual(file.subarray(0, prepared.length), prepared, 'changed WAL prefix');
+  const end = 32 + endFrame * stride;
+  assert.ok(Number.isSafeInteger(endFrame) && endFrame > frames && end <= file.length, 'published frame');
+  assert.deepEqual(received, file.subarray(prepared.length, end), 'delivered frames');
+
+  // A position save or an acknowledgment from the previous open cannot
+  // release this write's result.
+  ordered(commit, confirmed, client);
+  assert.equal(confirmed.detail.outcome, 'CONFIRMED', 'write not confirmed');
+  assert.equal(confirmed.detail.openId, openId, 'confirmation open');
+  assert.ok(write.request != null && confirmed.detail.request === write.request, 'confirmation request');
+  assert.equal(confirmed.detail.number, write.number, 'confirmed commit');
+}
+
 // The fixture captures the position and recovered local bytes separately
 // from the bucket and the node's first served view. All pages are small.
-export function checkOpen(events, owner, { database, trigger, files, published, position, local, result }) {
+export function checkOpen(events, owner, { database, trigger, files, published, position, local, result, wal }) {
   const rows = observations(events, database);
   const first = one(rows, 'first-open');
   const cut = one(rows, 'cut-answer');
@@ -146,6 +175,13 @@ export function checkOpen(events, owner, { database, trigger, files, published, 
   assert.deepEqual(replay(published.files, published), history, 'history changed across the cut');
   assert.deepEqual(serve.detail.pages, history.pages, 'first served pages');
   assert.equal(commit.detail.number, history.next, 'next commit');
+  // Only the matching, WAL-backed fixture holds this generation. A
+  // checkpointed base or a replayed suffix can start with a fresh WAL.
+  if (reuse && position.through === history.next - 1n) {
+    assert.ok(Number.isSafeInteger(position.frames) && position.frames >= 0, 'missing recorded cursor');
+    assert.equal(serve.detail.frames, position.frames, 'prepared frame count');
+    if (position.frames) checkDelivery(wal, position, serve, commit, one(rows, 'confirmed'), client);
+  }
 }
 
 export function checkForeign(events, node) {

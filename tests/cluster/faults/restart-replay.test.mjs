@@ -54,7 +54,7 @@ test('shrink discards pages, and the cut excludes the late upload but allows the
 // completions of old work can arrive, never new work from that process.
 function* orders(done = []) {
   const pending = {
-    persist: [], request: [], complete: ['request'], append: [],
+    persist: [], confirm: [], request: [], complete: ['request'], append: [],
     exit: [], reopen: ['exit'], cut: ['reopen'], upload: ['cut', 'append'], serve: ['cut'],
   };
   if (done.length === Object.keys(pending).length) yield done;
@@ -67,7 +67,7 @@ test('exhaust short WAL orders against full replay, including completions after 
   const outcomes = new Set();
   let count = 0;
   for (const order of orders()) {
-    let running = true, recorded = 1, requested, local, opened;
+    let running = true, confirmed = false, recorded = 1, requested, local, opened;
     let disk = [a, b];
     const wal = [shrink];
     const bucket = [base, shrink];
@@ -76,6 +76,11 @@ test('exhaust short WAL orders against full replay, including completions after 
         case 'persist':
           if (running) recorded = 2;
           break;
+        // A partner can publish even if its answer reaches the shipper
+        // after exit. Saving a local position does not confirm the write.
+        case 'confirm':
+          if (running) confirmed = true;
+          break;
         case 'request':
           if (running) requested = 2;
           break;
@@ -83,7 +88,7 @@ test('exhaust short WAL orders against full replay, including completions after 
           if (running) wal.push(tail);
           break;
         case 'complete':
-          if (running && requested === recorded && wal.length === 1) {
+          if (running && requested === recorded && confirmed && wal.length === 1) {
             disk = [c];
             wal.length = 0;
           }
@@ -110,7 +115,8 @@ test('exhaust short WAL orders against full replay, including completions after 
       }
     }
     const before = (x, y) => order.indexOf(x) < order.indexOf(y);
-    const backfilled = before('persist', 'complete') && before('complete', 'exit') && before('complete', 'append');
+    const backfilled = before('persist', 'complete') && before('confirm', 'complete') &&
+      before('complete', 'exit') && before('complete', 'append');
     assert.deepEqual(disk, backfilled ? [c] : [a, b], order.join(' '));
     assert.equal(recorded, before('persist', 'exit') ? 2 : 1);
     assert.equal(bucket.length, before('append', 'exit') ? 3 : 2);
@@ -121,5 +127,5 @@ test('exhaust short WAL orders against full replay, including completions after 
   assert.ok(outcomes.has('1,2,true,true'));
   assert.ok(outcomes.has('2,1,true,false'));
   assert.ok(outcomes.has('2,2,true,true'));
-  assert.equal(count, 2268);
+  assert.equal(count, 22680);
 });
