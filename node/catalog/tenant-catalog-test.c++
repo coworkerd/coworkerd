@@ -134,6 +134,7 @@ struct Fake final: CatalogSource, ContentGraph {
   std::map<std::string, unsigned> calls;
   std::map<std::string, kj::Promise<void>> stalls;
   std::set<std::string> errors;
+  std::optional<std::pair<std::string, std::string>> detailFault;
   unsigned total = 0;
 
   Fake() { put(DEFAULT_TENANT); }
@@ -173,6 +174,12 @@ struct Fake final: CatalogSource, ContentGraph {
     ++total;
     if (auto stall = stalls.extract(key)) co_await kj::mv(stall.mapped());
     KJ_REQUIRE(!errors.contains(key), "unavailable");
+    if (detailFault && detailFault->first == key) {
+      auto error = KJ_EXCEPTION(FAILED, "live manifest exceeds read budget");
+      auto& value = detailFault->second;
+      error.setDetail(OVERSIZED_HEAD_DETAIL, kj::heapArray(kj::StringPtr(value.data(), value.size()).asBytes()));
+      throw kj::mv(error);
+    }
   }
 
   uint64_t monotonicMs() const override { return now; }
@@ -204,7 +211,7 @@ struct Fake final: CatalogSource, ContentGraph {
     KJ_REQUIRE(!errors.contains("unknown-format:" + id) && !errors.contains("unknown-feature:" + id),
         "unsupported data");
     std::optional<Manifest> result;
-    bool tooLarge = false;
+    uint64_t tooLarge = 0;
     if (tenants.contains(id) && !deleted.contains(id)) {
       auto& versions = tenants.at(id);
       auto hint = key(ManifestKey{id, std::nullopt});
@@ -213,30 +220,35 @@ struct Fake final: CatalogSource, ContentGraph {
         if (candidate && versions.contains(candidate)) {
           auto name = key(ManifestKey{id, candidate});
           manifestReads.push_back(name);
-          tooLarge = sizes.contains(name) && oversized(name);
+          tooLarge = sizes.contains(name) && oversized(name) ? candidate : 0;
           if (tooLarge) result.reset();
           else result = versions.at(candidate);
           if (afterRead) afterRead(candidate);
         } else {
           result.reset();
-          tooLarge = false;
+          tooLarge = 0;
           candidate = 0;
         }
         listings.emplace_back(manifestsPrefix(id), candidate);
         uint64_t largest = 0;
         for (auto it = versions.upper_bound(candidate); it != versions.end(); ++it) largest = it->first;
         if (afterList) afterList(candidate);
+        KJ_REQUIRE(largest || !errors.contains("last-list:" + id), "incomplete listing");
         if (!largest) break;
         candidate = largest;
       }
       deletionChecks.push_back(id);
       if (deleted.contains(id)) {
         result.reset();
-        tooLarge = false;
+        tooLarge = 0;
       }
     }
     co_await step("read:" + id);
-    KJ_REQUIRE(!tooLarge, "live manifest exceeds read budget");
+    if (tooLarge) {
+      auto error = KJ_EXCEPTION(FAILED, "live manifest exceeds read budget");
+      error.setDetail(OVERSIZED_HEAD_DETAIL, kj::heapArray(kj::str(tooLarge).asBytes()));
+      throw kj::mv(error);
+    }
     co_return result;
   }
 
@@ -445,6 +457,94 @@ void readBudgets(kj::WaitScope& wait) {
   error(f.get("app"), LookupError::NOT_FOUND);
   check(s.deleted.contains("app") && s.calls["code:app"] == calls &&
       s.deletionChecks == std::vector<std::string>{"app", "app"}, "size failure masked final deletion");
+}
+
+void oversizedResident(kj::WaitScope& wait) {
+  Fixture f(wait);
+  auto& s = f.store;
+  s.put("b");
+  s.route("a", "site.test", "/");
+  s.put("a").hostnames["site.test"] = {"first", 1};
+  s.claim("a", "site.test", "first");
+  f.start();
+  auto held = expect(f.get("a"), "a");
+  f.catalog.pin(held);
+  auto unrelated = expect(f.get("b"), "b");
+  s.put("a", 2);
+  for (auto& bytes : std::vector<std::string>{"", "0", "02", "+2", "-2", " 2", "2 ", "2x",
+           std::string("2\0", 2), "18446744073709551616"}) {
+    s.detailFault.emplace("read:a", bytes);
+    rejects(f.catalog.refresh(changed("a", 2)), wait);
+    check(expect(f.get("a"), "a") == held, "malformed detail revoked the serving view");
+  }
+  s.detailFault.emplace("code:a", "2");
+  rejects(f.catalog.refresh(changed("a", 2)), wait);
+  check(expect(f.get("a"), "a") == held, "content error treated as a manifest error");
+  s.detailFault.reset();
+  s.sizes[key(ManifestKey{"a", 2})] = Fake::readBudget + 1;
+  s.errors.insert("last-list:a");
+  rejects(f.catalog.refresh(changed("a", 2)), wait);
+  check(expect(f.get("a"), "a") == held, "failed listing withdrew the serving view");
+  s.errors.clear();
+  s.errors.insert("read:a");
+  rejects(f.catalog.refresh(changed("a", 2)), wait);
+  check(expect(f.get("a"), "a") == held, "uncertain read withdrew the serving view");
+  s.errors.clear();
+  rejects(f.catalog.refresh(changed("a", 2)), wait);
+  error(f.get("a"), LookupError::STORAGE_UNAVAILABLE);
+  error(f.route("site.test", "/"), LookupError::STORAGE_UNAVAILABLE);
+  check(f.catalog.applied().at(writer) == 1 && held->manifest.revision == 1 && held->verified.size() == 1,
+      "oversized head advanced progress or changed a request snapshot");
+  s.errors.insert("read:a");
+  rejects(f.catalog.recheckDue(), wait);
+  error(f.get("a"), LookupError::STORAGE_UNAVAILABLE);
+  check(expect(f.get("b"), "b") == unrelated, "unrelated tenant lost its serving view");
+  s.errors.clear();
+  f.catalog.evict();
+  auto ids = f.catalog.loadedIds();
+  check(std::ranges::find(ids, "a") != ids.end(), "oversized head discarded an ownership pin");
+
+  s.put("a", 3);
+  f.refresh(changed("a", 3));
+  expect(f.route("site.test", "/"), "a", 3);
+  f.catalog.unpin("a");
+  // A delayed failure from a different hostname cannot revoke a newer view.
+  s.put("a", 4);
+  s.sizes[key(ManifestKey{"a", 4})] = Fake::readBudget + 1;
+  s.claim("a", "other.test");
+  auto delayed = s.delay("read:a");
+  auto stale = f.catalog.route("other.test", "/");
+  check(!stale.poll(wait), "size failure did not stall");
+  s.put("a", 5);
+  s.now = standard.recheckMs;
+  f.catalog.recheckDue().wait(wait);
+  delayed->fulfill();
+  error(stale.wait(wait), LookupError::STORAGE_UNAVAILABLE);
+  expect(f.get("a"), "a", 5);
+
+  // A separate hostname probe can discover an oversized head before
+  // the original ID load has published any resident.
+  f.catalog.evict();
+  auto content = s.delay("code:a");
+  auto old = f.catalog.byId("a");
+  check(!old.poll(wait), "old candidate did not stall");
+  s.put("a", 6);
+  s.sizes[key(ManifestKey{"a", 6})] = Fake::readBudget + 1;
+  error(f.route("site.test", "/"), LookupError::STORAGE_UNAVAILABLE);
+  content->fulfill();
+  error(old.wait(wait), LookupError::STORAGE_UNAVAILABLE);
+  s.put("a", 7);
+  expect(f.get("a"), "a", 7);
+
+  // A claim discovered on the first read still requires a fresh manifest.
+  s.afterList = [&](uint64_t candidate) {
+    if (candidate == 7) {
+      s.put("a", 8);
+      s.sizes[key(ManifestKey{"a", 8})] = Fake::readBudget + 1;
+    }
+  };
+  rejects(f.catalog.refresh(changed("a", 7, 4)), wait);
+  error(f.get("a"), LookupError::STORAGE_UNAVAILABLE);
 }
 
 void installedRoutes(kj::WaitScope& wait) {
@@ -1645,6 +1745,7 @@ int main() {
   histories(wait);
   readRaces(wait);
   readBudgets(wait);
+  oversizedResident(wait);
   installedRoutes(wait);
   routing(wait);
   claimSlots(wait);

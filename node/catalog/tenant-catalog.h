@@ -57,6 +57,10 @@ public:
   // number. Check deletion again after the final listing, even an empty
   // one (§5). A permanent mark wins over size. An oversized live head
   // fails the read. Never substitute an earlier revision.
+  // Only for that proved live head, attach its positive uint64 revision as
+  // decimal ASCII bytes without leading zeros or a terminator. An uncertain
+  // read or a size error on a hint has no such detail.
+  static constexpr kj::Exception::DetailTypeId OVERSIZED_HEAD_DETAIL = 0x636f776b2d6d737aull;
   virtual kj::Promise<std::optional<state::Manifest>> read(std::string tenantId) = 0;
   // For each active namespace check the live registration's tenant before
   // publication. Return nullopt for an absent or deleted registration.

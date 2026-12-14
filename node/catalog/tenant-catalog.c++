@@ -5,6 +5,7 @@
 #include <kj/debug.h>
 
 #include <algorithm>
+#include <charconv>
 #include <list>
 #include <map>
 #include <set>
@@ -327,6 +328,38 @@ struct TenantCatalog::State {
     co_return co_await load->result.addBranch();
   }
 
+  // Only a verified live head can invalidate older views. A delayed
+  // error for that head must not withdraw a later successful publication.
+  void oversizedHead(const std::string& id, uint64_t revision, const Load& sourceLoad) {
+    if (auto it = residents.find(id); it != residents.end()) {
+      if (it->second.tenant->manifest.revision > revision) return;
+      withdraw(it->second);
+    }
+    misses.erase({Name::ID, id});
+    for (auto& [name, other] : pending) {
+      if (other.get() == &sourceLoad) continue;
+      if (name.kind == Name::ID && name.value == id) other->invalidate(revision);
+      if (name.kind == Name::HOST && other->claim && other->claim->tenantId == id)
+        other->invalidate(0);
+    }
+  }
+
+  kj::Promise<std::optional<Manifest>> readManifest(const std::string& id, Load& load) {
+    try {
+      co_return co_await source.read(id);
+    } catch (const kj::Exception& failure) {
+      KJ_IF_SOME(bytes, failure.getDetail(CatalogSource::OVERSIZED_HEAD_DETAIL)) {
+        auto text = bytes.asChars();
+        if (text.size() == 0 || text[0] == '0') throw;
+        uint64_t revision;
+        auto parsed = std::from_chars(text.begin(), text.end(), revision);
+        if (parsed.ec == std::errc{} && parsed.ptr == text.end() && revision > 0)
+          oversizedHead(id, revision, load);
+      }
+      throw;
+    }
+  }
+
   kj::Promise<Lookup> run(Name name, Load& load) {
     Lookup result;
     do {
@@ -478,7 +511,7 @@ struct TenantCatalog::State {
     // Only a proved absence returns nullopt. An uncertain read must fail.
     auto manifest = std::move(load.prefetched);
     load.prefetched.reset();
-    if (!manifest) manifest = co_await source.read(id);
+    if (!manifest) manifest = co_await readManifest(id, load);
     auto next = std::make_shared<LoadedTenant>();
     for (;;) {
       if (!manifest) co_return LookupError::NOT_FOUND;
@@ -508,7 +541,7 @@ struct TenantCatalog::State {
       // Re-read it after the claims, once for all matching hosts. A delayed
       // create cannot make an already removed pair into a verified proof.
       if (!confirm) break;
-      auto latest = co_await source.read(id);
+      auto latest = co_await readManifest(id, load);
       if (!latest) co_return LookupError::NOT_FOUND;
       if (latest->tenantId != id || latest->revision < manifest->revision)
         co_return LookupError::STORAGE_UNAVAILABLE;
@@ -542,7 +575,7 @@ struct TenantCatalog::State {
     Demand paid{true};
     // Check the pair before waiting for an in-flight ID load. That
     // load may still be fetching a former claimant's unrelated code.
-    auto manifest = co_await source.read(id.value);
+    auto manifest = co_await readManifest(id.value, load);
     if (!manifest) co_return LookupError::NOT_FOUND;
     if (manifest->tenantId != id.value || !manifest->revision) co_return LookupError::STORAGE_UNAVAILABLE;
     if (manifest->status == "deleting") co_return LookupError::NOT_FOUND;
