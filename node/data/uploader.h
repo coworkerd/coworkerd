@@ -86,7 +86,7 @@ public:
   virtual ~UploadStore() = default;
   virtual kj::Promise<ObjectListingPage> list(Database, std::string continuation) = 0;
   virtual kj::Promise<std::optional<ListedObject>> probe(FileKey) = 0;  // HEAD for initial size and ETag
-  // For positive retention only, if no usable listing evidence was carried.
+  // Refresh missing or invalidated listing evidence even at zero retention.
   // Use listPage(key, 1) and require exact key equality. Keep that page's
   // store time and the listed modification time. Do not use HEAD for age.
   // A prefix collision or missing clock cannot authorize deletion. Fail I/O
@@ -160,10 +160,9 @@ public:
   kj::Promise<void> expire();
   // Retention elapsed, replacement present, latest term freshly confirmed,
   // then delete. Never remove a higher-term or unrecognized file.
-  // For positive retention compare the covering file's modification time
-  // with the store time on its listing page. Parse each known key into
-  // ListedFile. Keep the replacement's own timestamps across pages in
-  // CoverageState, even when its page is gone. Defer without both. Off-chain
+  // For every contributor compare its modification time with the store
+  // time on its own listing page. Keep both across pages in CoverageState,
+  // even at zero retention. Require coverage of the entire range. Off-chain
   // cuts alone bypass retention once our cut is present (§§5, 6.5, 10).
   // Recheck lease before each deletion. Await before reusing carry.
   kj::Promise<void> prune(std::vector<ListedObject> page, CoverageState& carry);
