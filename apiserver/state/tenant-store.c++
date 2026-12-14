@@ -65,40 +65,56 @@ kj::Promise<std::optional<StoredManifest>> latest(TenantStorage& storage, const 
   }
 }
 
-kj::Promise<bool> confirm(TenantStorage& storage, const Publication& attempt) {
+enum class Outcome { CONFIRMED, CONFLICT, ABSENT, LATE };
+
+// An unanswered create may have committed even if its number has since
+// been reused. Decide from the position before interpreting the bytes.
+kj::Promise<Outcome> resolve(TenantStorage& storage, const Publication& attempt, bool created) {
   const auto& m = attempt.revision.manifest;
-  // Both newest positions are retained. A second distinct successor
-  // makes a late create indistinguishable from a real but older commit.
+  std::optional<StoredManifest> winner;
   uint64_t first = 0;
-  bool confirmed = true;
-  co_await revisions(storage, m.tenantId, m.revision, [&](uint64_t n) {
-    if (!first) first = n;
-    confirmed = n == first;
-    return confirmed;
-  });
-  // Deletion may have emptied the directory before a delayed create.
-  // No successor then exists, but the permanent mark still wins.
-  KJ_REQUIRE(!(co_await storage.deleted(m.tenantId)), "tenant deleted during confirmation");
-  co_return confirmed;
+  bool retained = true;
+  bool deleted;
+  try {
+    if (!created) winner = co_await fact(storage, m.tenantId, m.revision);
+    co_await revisions(storage, m.tenantId, m.revision, [&](uint64_t n) {
+      if (!first) first = n;
+      retained = n == first;
+      return retained;
+    });
+    // A permanent mark can explain an empty directory after a late PUT.
+    deleted = co_await storage.deleted(m.tenantId);
+  } catch (kj::Exception& error) {
+    markWriteOutcomeUnknown(error);
+    throw;
+  }
+  KJ_REQUIRE(!deleted, "tenant deleted during confirmation");
+  if (!retained) co_return Outcome::LATE;
+  if (created) co_return Outcome::CONFIRMED;
+  if (!winner) co_return Outcome::ABSENT;
+  if (winner->bytes == attempt.bytes) co_return Outcome::CONFIRMED;
+  co_return Outcome::CONFLICT;
 }
 
-// A definite loss on the first PUT is a conflict. After an uncertain
-// answer, compare all bytes and rule out reuse of the original position.
-kj::Promise<std::optional<bool>> create(TenantStorage& storage, const ManifestKey& key,
+kj::Promise<Outcome> create(TenantStorage& storage, const ManifestKey& key,
     const Publication& attempt, bool retry) {
   std::optional<kj::Exception> lost;
+  bool created = false;
   try {
     auto result = co_await storage.createRevision(key, attempt.bytes);
-    if (result.created || !retry) co_return result.created;
+    created = result.created;
+    if (!created && !retry) co_return Outcome::CONFLICT;
   } catch (const kj::Exception& error) {
+    if (!retry && !isWriteOutcomeUnknown(error) && isWriteConflict(error)) co_return Outcome::CONFLICT;
     lost.emplace(error.clone());
   }
-  auto winner = co_await fact(storage, key.tenantId, *key.revision);
-  if (!winner && lost) kj::throwFatalException(kj::mv(*lost));
-  KJ_REQUIRE(winner.has_value(), "cannot resolve manifest create");
-  if (winner->bytes == attempt.bytes) co_return true;
-  if (!(co_await confirm(storage, attempt))) co_return std::nullopt;
-  co_return false;
+  auto resolved = co_await resolve(storage, attempt, created);
+  if (resolved == Outcome::ABSENT) {
+    if (!lost) lost.emplace(KJ_EXCEPTION(FAILED, "cannot resolve manifest create"));
+    markWriteOutcomeUnknown(*lost);
+    kj::throwFatalException(kj::mv(*lost));
+  }
+  co_return resolved;
 }
 
 using Registration = NamespaceRegistration;
@@ -436,16 +452,13 @@ kj::Promise<std::optional<LateRevision>> TenantStore::State::write(const std::st
           m.revision && !attempt->bytes.empty(), "wrong publication context");
       if (attempt->confirmed) break;
       state::ManifestKey key{id, m.revision};
-      auto winner = co_await fact(s.storage, id, m.revision);
-      if (winner && winner->bytes == attempt->bytes) {
-        if (!(co_await confirm(s.storage, *attempt))) co_return LateRevision{key};
+      auto outcome = co_await resolve(s.storage, *attempt, false);
+      if (outcome == Outcome::LATE) co_return LateRevision{key};
+      if (outcome == Outcome::CONFIRMED) {
         attempt->confirmed = true;
         break;
       }
-      if (winner) {
-        // A different object below a pruned prefix is not proof that
-        // our original request lost. Its revision may have been reused.
-        if (!(co_await confirm(s.storage, *attempt))) co_return LateRevision{key};
+      if (outcome == Outcome::CONFLICT) {
         attempt.reset();
         preparation = Preparation::RECOMPUTED;
         continue;
@@ -518,11 +531,9 @@ kj::Promise<std::optional<LateRevision>> TenantStore::State::write(const std::st
     // before dispatch must not let a retry adopt someone else's bytes.
     // A previous uncertain PUT, however, survives even failed preparation.
     if (prepared) attempt = std::move(prepared);
-    auto created = co_await create(s.storage, key, *attempt, retry);
-    if (!created) co_return LateRevision{key};
-    if (*created) {
-      // The revision may already have successors. Never delete it here.
-      if (!(co_await confirm(s.storage, *attempt))) co_return LateRevision{key};
+    auto outcome = co_await create(s.storage, key, *attempt, retry);
+    if (outcome == Outcome::LATE) co_return LateRevision{key};
+    if (outcome == Outcome::CONFIRMED) {
       attempt->confirmed = true;
       break;
     }

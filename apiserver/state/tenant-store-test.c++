@@ -19,7 +19,7 @@ bool verifyContent(const CodeObject& object) {
 
 bool ownsHostname(const Claim& claim, const Manifest& m) {
   auto it = m.hostnames.find(claim.hostname);
-  return m.tenantId == claim.tenantId && it != m.hostnames.end() &&
+  return m.status == "active" && m.tenantId == claim.tenantId && it != m.hostnames.end() &&
       it->second == HostnamePair{claim.number, claim.sequence};
 }
 
@@ -67,11 +67,11 @@ void check(bool ok, const std::string& reason) {
 }
 
 template <typename T>
-void fails(kj::Promise<T> request, kj::WaitScope& wait) {
+kj::Exception fails(kj::Promise<T> request, kj::WaitScope& wait) {
   try {
     request.wait(wait);
-  } catch (const kj::Exception&) {
-    return;
+  } catch (const kj::Exception& error) {
+    return error.clone();
   }
   throw std::runtime_error("request unexpectedly succeeded");
 }
@@ -191,7 +191,7 @@ struct Storage final: TenantStorage {
       ++cyclePages;
       KJ_REQUIRE(cyclePages <= 3, "listing did not stop within three requests");
       page.nextToken = cyclePages == 2 ? "B" : "A";
-      if (cyclePages > 1) page.objects.push_back({key(ManifestKey{id, after + cyclePages})});
+      if (after == 2 && cyclePages > 1) page.objects.push_back({key(ManifestKey{id, after + cyclePages})});
       co_return page;
     }
     auto& history = io.bucket.history[id];
@@ -1106,7 +1106,10 @@ void deletionDuringRepair(kj::WaitScope& wait) {
       c.io.before = [&](const Step& op) {
         if (!beforeRead && op.write && op.name == key(ManifestKey{"a", 3})) advance();
       };
-      fails(c.commit("a", deploy), wait);
+      // Deletion has purged data, but is paused before aborting the
+      // remaining multipart uploads. The mapping still consumes quota.
+      std::optional<Publication> original;
+      fails(c.store.commit("a", deploy, original), wait);
       const auto& latest = history.rbegin()->second;
       check(latest.note == "other edit" && b.claims[host].empty(), "announced an invalid edit");
       if (change == OTHER_EDIT) {
@@ -1117,6 +1120,23 @@ void deletionDuringRepair(kj::WaitScope& wait) {
         check(latest.revision == 3 && b.changes.empty() && (change == DELETING
             ? entry.id == nsId && entry.status == "deleting" : entry.id == std::string(64, 'd')),
             "released a name and quota before purge or removed a replacement namespace");
+        if (change == DELETING) {
+          // Resume the deletion actor. Only after multipart cleanup does
+          // it publish the release, followed by a new use of the name.
+          auto released = latest;
+          ++released.revision;
+          released.databases.clear();
+          b.seed(released);
+          ++released.revision;
+          auto newId = std::string(64, 'e');
+          b.namespaces[newId] = {newId, "a", NamespaceRegistration::DATABASE, 1, 20};
+          released.databases["db"] = {{newId, released.revision, "active", 1}, {}};
+          b.seed(released);
+          c.io.before = nullptr;
+          fails(c.store.commit("a", [](auto&) -> Revision { KJ_UNREACHABLE; }, original), wait);
+          check(history.rbegin()->first == 5 && history.at(5).databases.at("db").id == newId &&
+              b.changes.empty(), "repeated correction removed a new use of the name");
+        }
       }
     }
   }
@@ -1214,11 +1234,12 @@ void conflicts(kj::WaitScope& wait) {
     if (op.write) KJ_FAIL_REQUIRE("request still outstanding");
   };
   calls = 0;
-  fails(writer.commit("a", [&](auto& base) {
+  auto error = fails(writer.commit("a", [&](auto& base) {
     ++calls;
     return append("x")(base);
   }), wait);
-  check(calls == 1 && uncertain.changes.empty(), "uncertain create replayed");
+  check(isWriteOutcomeUnknown(error) && calls == 1 && uncertain.changes.empty() &&
+      writer.storage.starts == std::vector<uint64_t>{1, 2}, "unresolved create was replayed or misclassified");
 }
 
 void delayedClaims(kj::WaitScope& wait) {
@@ -1824,6 +1845,71 @@ void confirmationRaces(kj::WaitScope& wait) {
       b.hints.at("a") == 4 && b.changes.empty(), "missed a second page after reading back other bytes");
 }
 
+void uncertainConflict(kj::WaitScope& wait) {
+  for (bool markFailure: {true, false}) {
+    BucketFacts b;
+    b.seed(initial("a"));
+    Client c(b);
+    unsigned edits = 0;
+    size_t boundary = 0;
+    c.storage.afterCreate = [&] {
+      b.history.at("a").at(2).note = "other bytes";
+      boundary = c.io.steps.size();
+      KJ_FAIL_REQUIRE("lost create response");
+    };
+    c.io.before = [&](const Step& op) {
+      if (!boundary) return;
+      auto target = markFailure ? key(TenantIdKey{"a", true}) : manifestsPrefix("a");
+      if (op.name == target) KJ_FAIL_REQUIRE("position or deletion status unavailable");
+    };
+    std::optional<Publication> attempt;
+    auto error = fails(c.store.commit("a", [&](const Manifest& base) {
+      ++edits;
+      return append("x")(base);
+    }, attempt), wait);
+    check(isWriteOutcomeUnknown(error) && boundary && edits == 1 && attempt && !attempt->confirmed &&
+        b.changes.empty() && b.hints.at("a") == 1 &&
+        std::none_of(c.io.steps.begin() + boundary, c.io.steps.end(), [](auto& op) { return op.write; }),
+        "uncertain position or mark was treated as a conflict");
+  }
+}
+
+void conflictingSignals(kj::WaitScope& wait) {
+  for (bool pruned: {false, true}) {
+    BucketFacts b;
+    b.seed(initial("a"));
+    Client c(b);
+    c.storage.pageSize = 1;
+    std::optional<Publication> attempt;
+    c.storage.afterCreate = [&] {
+      if (pruned) {
+        b.seed(initial("a", 3));
+        b.seed(initial("a", 4));
+        b.history.at("a").erase(1);
+        b.history.at("a").erase(2);
+      }
+      auto error = KJ_EXCEPTION(FAILED, "ambiguous write with a conflict indication");
+      error.setDetail(WRITE_CONFLICT_DETAIL, kj::heapArray<kj::byte>(0));
+      markWriteOutcomeUnknown(error);
+      kj::throwFatalException(kj::mv(error));
+    };
+    unsigned edits = 0;
+    auto result = c.store.commit("a", [&](const Manifest& base) {
+      check(++edits == 1, "replayed a write with an unknown outcome");
+      return append("x")(base);
+    }, attempt).wait(wait);
+    if (pruned) {
+      check(std::get<LateRevision>(result).key == ManifestKey{"a", 2} &&
+          c.storage.starts == std::vector<uint64_t>{1, 2, 2} && b.changes.empty() && b.hints.at("a") == 4,
+          "missing read-back skipped position check");
+      check(c.store.read("a").wait(wait)->revision == 4, "could not reread current state");
+    } else {
+      check(std::get<Manifest>(result).note == "x" && b.changes.size() == 1 &&
+          c.io.count(key(ManifestKey{"a", 2})) == 2, "conflict took precedence over uncertainty");
+    }
+  }
+}
+
 void readBackPosition(kj::WaitScope& wait) {
   for (bool same: {true, false}) {
     for (unsigned successors: {0, 1, 2}) {
@@ -1982,6 +2068,8 @@ int main() {
   lateCreates(wait);
   confirmationRaces(wait);
   readBackPosition(wait);
+  uncertainConflict(wait);
+  conflictingSignals(wait);
   ambiguousHistories(wait);
   interruptedPreparation(wait);
   identicalEdits(wait);
