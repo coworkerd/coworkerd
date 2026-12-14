@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <optional>
 #include <span>
@@ -64,7 +65,10 @@ public:
   // Pass the catalog's live slot for this tenant and the staged result
   // (null on failure). Only finish publishes. Checking the ticket, swapping
   // the serving pointer and recording progress cannot yield or call out.
-  // On rejection the slot is unchanged. Evict in the same way.
+  // True means an active view was installed. Pass a verified deleting
+  // revision on the current ticket to evict synchronously (returns false).
+  // For a confirmed permanent mark call evict directly. A timeout or
+  // rejected candidate leaves the resident serving.
   bool finish(const RefreshTicket&, Tenant& serving, Tenant candidate);
   void evict(const std::string& tenant, Tenant& serving);
 
@@ -78,13 +82,22 @@ public:
   // with a complete writer discovery. Its values are never progress.
   // A writer absent from discovery retires unless the same delivery
   // establishes a new position for it by reading changes.
+  // Deliver each writer separately when invalidation may stall. For
+  // claims, namespace deletions and gaps, invalidate must synchronously
+  // forget affected answers (including misses) and fence cache fills
+  // outside this adapter. Do not reenter. False leaves the cursor in
+  // place. Retry from through() while other writers continue. On success
+  // apply also supersedes outstanding tenant reads before reporting.
   std::optional<std::vector<RefreshTicket>> apply(
       uint64_t version, const std::optional<state::Changes>& complete,
-      const std::optional<state::Cursor>& observedHeads = std::nullopt);
+      const std::optional<state::Cursor>& observedHeads = std::nullopt,
+      const std::function<bool(const state::Changes&)>& invalidate = {});
 
   bool trialReady(const std::string& tenant, uint64_t revision) const;
   uint64_t planVersion() const { return plan; }
-  // For a changed policy, route or binding at the same tenant revision.
+  // finish calls localChange for changed verified hostname claims even
+  // at the same revision. Call it for policy or binding changes outside
+  // the serving slot.
   void localChange() { ++plan; }
 
   // Pass the byte budget remaining after the rest of the node summary.

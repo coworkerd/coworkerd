@@ -4,12 +4,18 @@
 #include "object-state.h"
 
 #include <algorithm>
+#include <tuple>
 #include <utility>
 
 namespace coworkerd::catalog {
 namespace {
 std::string position(const std::string& writer, uint64_t sequence) {
   return json::quote(writer) + ":\"" + std::to_string(sequence) + "\"";
+}
+
+bool sameClaim(const state::Claim& a, const state::Claim& b) {
+  return std::tie(a.hostname, a.tenantId, a.number, a.sequence) ==
+      std::tie(b.hostname, b.tenantId, b.number, b.sequence);
 }
 }  // namespace
 
@@ -28,6 +34,13 @@ bool DeploymentProgress::finish(const RefreshTicket& read, Tenant& serving, Tena
   auto& entry = it->second;
   entry.ticket = 0;
   const auto revision = candidate ? candidate->manifest.revision : 0;
+  // A verified deleting revision is terminal even if a later change
+  // has raised the required revision for an active installation.
+  if (revision > entry.installed && candidate->manifest.tenantId == read.tenant &&
+      candidate->manifest.status == "deleting") {
+    evict(read.tenant, serving);
+    return false;
+  }
   if (!revision || candidate->manifest.tenantId != read.tenant || candidate->manifest.status != "active" ||
       revision < entry.required || revision < entry.installed) {
     // A failed first load leaves nothing in the catalog. A failed refresh
@@ -37,7 +50,11 @@ bool DeploymentProgress::finish(const RefreshTicket& read, Tenant& serving, Tena
   }
   // Keep the displaced reference alive until bookkeeping is complete.
   serving.swap(candidate);
-  if (entry.installed != revision) localChange();
+  // After the swap candidate holds the previous view. A pending claim
+  // can be completed by another writer without a new tenant revision.
+  if (entry.installed != revision || !candidate ||
+      !std::equal(serving->verified.begin(), serving->verified.end(),
+          candidate->verified.begin(), candidate->verified.end(), sameClaim)) localChange();
   entry.installed = revision;
   entry.pending = false;
   return true;
@@ -53,7 +70,8 @@ void DeploymentProgress::evict(const std::string& tenant, Tenant& serving) {
 
 std::optional<std::vector<RefreshTicket>> DeploymentProgress::apply(
     uint64_t version, const std::optional<state::Changes>& complete,
-    const std::optional<state::Cursor>& observedHeads) {
+    const std::optional<state::Cursor>& observedHeads,
+    const std::function<bool(const state::Changes&)>& invalidate) {
   if (!complete || version != batch) return std::nullopt;
   for (const auto& [writer, sequence] : complete->through) {
     auto previous = positions.find(writer);
@@ -63,8 +81,19 @@ std::optional<std::vector<RefreshTicket>> DeploymentProgress::apply(
   // Coalesce multiple writers' changes to the same resident tenant.
   // A gap also invalidates first loads that have not returned yet.
   std::map<std::string, uint64_t> refresh;
-  if (complete->recheckLoaded) {
-    for (const auto& [id, entry] : loaded) refresh.emplace(id, entry.required);
+  const bool affected = complete->recheckLoaded ||
+      std::any_of(complete->entries.begin(), complete->entries.end(), [](const auto& change) {
+        return !change.claimedHostnames.empty() || !change.deletedNamespaces.empty();
+      });
+  if (affected) {
+    if (!invalidate || !invalidate(*complete)) return std::nullopt;
+    // An unfinished read may depend on an answer we just invalidated.
+    // We cannot know its dependencies until it returns. Reissue only
+    // outstanding reads, except on a gap which rechecks all residents.
+    for (const auto& [id, entry] : loaded) {
+      if (complete->recheckLoaded || entry.ticket) refresh.emplace(id, entry.required);
+    }
+    localChange();
   }
   for (const auto& change : complete->entries) {
     for (const auto& [id, revision] : change.revisions) {

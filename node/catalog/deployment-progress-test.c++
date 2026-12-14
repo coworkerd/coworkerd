@@ -92,11 +92,125 @@ void handoff() {
       "older writer installed sufficient revision");
   check(node.deliver(live, 9) && node.serving("a") == 9 && report(node).took({B, 1}, "a"),
       "late reply consumed current ticket");
-  auto deleting = node.stage("a", 10);
-  deleting->manifest.status = "deleting";
-  for (auto candidate : {deleting, node.stage("b", 10), node.stage("a", 0), node.stage("a", 8)}) {
+  auto unknown = node.stage("a", 10);
+  unknown->manifest.status = "unknown";
+  for (auto candidate : {unknown, node.stage("b", 10), node.stage("a", 0), node.stage("a", 8)}) {
     check(!node.finish(node.begin("a"), node.slots["a"], candidate) && node.serving("a") == 9,
         "invalid candidate changed slot");
+  }
+}
+
+void deletion() {
+  FakeCatalog node;
+  check(node.deliver(node.begin("a"), 9), "active before deletion");
+  auto admitted = node.slots.at("a");
+  auto plan = node.planVersion();
+  auto old = node.begin("a");
+  auto ticket = node.apply(node.batchVersion(), change(B, 1, "a", 10)).value().at(0);
+  auto deleting = node.stage("a", 10);
+  deleting->manifest.status = "deleting";
+  check(!node.finish(old, node.slots["a"], deleting) && node.serving("a") == 9,
+      "superseded deletion displaced the current read");
+  check(!node.deliver(ticket, std::nullopt) && node.serving("a") == 9 &&
+      node.planVersion() == plan && !report(node).took({B, 1}, "a"), "timeout lost resident");
+  auto stale = node.stage("a", 8);
+  stale->manifest.status = "deleting";
+  check(!node.finish(node.begin("a"), node.slots["a"], stale) && node.serving("a") == 9,
+      "older deletion cleared a newer slot");
+  auto foreign = node.stage("b", 10);
+  foreign->manifest.status = "deleting";
+  check(!node.finish(node.begin("a"), node.slots["a"], foreign) && node.serving("a") == 9,
+      "another tenant evicted this slot");
+  check(node.planVersion() == plan, "rejected deletion invalidated plan");
+  auto read = node.begin("a");
+  check(!node.finish(read, node.slots["a"], deleting) && !node.serving("a") &&
+      node.planVersion() != plan && !node.trialReady("a", 9), "deleting revision still serves");
+  auto summary = report(node);
+  check(!summary.loadedTenants && summary.pending.empty() && summary.took({B, 1}, "a") &&
+      admitted->manifest.revision == 9, "deletion did not release only the catalog reference");
+  plan = node.planVersion();
+  check(!node.deliver(read, 11) && !node.finish(node.begin("a"), node.slots["a"], deleting) &&
+      !node.serving("a") && node.planVersion() == plan && !report(node).loadedTenants,
+      "retry resurrected tenant or invalidated a cold plan");
+  for (uint64_t required : {10, 11}) {
+    FakeCatalog resident;
+    check(resident.deliver(resident.begin("a"), 9), "install before change");
+    auto current = resident.apply(0, change(B, 1, "a", required)).value().at(0);
+    check(!resident.finish(current, resident.slots["a"], deleting) && !resident.serving("a"),
+        "active revision threshold overrode confirmed deletion");
+  }
+}
+
+void reverify() {
+  FakeCatalog node({{A, 1}});
+  const std::string host = "app.example.org", number(32, 'a');
+  auto pending = node.stage("a", 9);
+  pending->manifest.hostnames[host] = {number, 1};
+  pending->manifest.hostnames["alt.example.org"] = {number, 2};
+  check(node.finish(node.begin("a"), node.slots["a"], pending), "pending claim");
+  auto plan = node.planVersion();
+  auto claimed = std::make_shared<LoadedTenant>(*pending);
+  claimed->verified.push_back({host, "a", number, 1});
+  check(node.finish(node.begin("a"), node.slots["a"], claimed) && node.planVersion() != plan &&
+      node.slots["a"]->verified.size() == 1 && node.through() == state::Cursor{{A, 1}},
+      "verified hostname did not invalidate plan at the same revision");
+  plan = node.planVersion();
+  auto same = std::make_shared<LoadedTenant>(*claimed);
+  check(node.finish(node.begin("a"), node.slots["a"], same) && node.planVersion() == plan,
+      "identical verified claims invalidated a plan");
+  auto alternate = std::make_shared<LoadedTenant>(*pending);
+  alternate->verified.push_back({"alt.example.org", "a", number, 2});
+  check(node.finish(node.begin("a"), node.slots["a"], alternate) && node.planVersion() != plan,
+      "changed hostname with unchanged claim count");
+  plan = node.planVersion();
+  check(node.finish(node.begin("a"), node.slots["a"], pending) && node.planVersion() != plan &&
+      node.slots["a"]->verified.empty(), "lost hostname did not invalidate plan");
+}
+
+// Gap tests without an external answer cache still fence tenant reads.
+bool emptyCache(const Changes&) { return true; }
+
+void invalidations() {
+  for (bool hostname : {true, false}) {
+    FakeCatalog node({{A, 1}});
+    auto old = node.begin("loading");
+    Changes page{};
+    page.through[A] = 2;
+    auto& entry = page.entries.emplace_back();
+    const std::string hit = hostname ? "hit.example.org" : std::string(32, 'a');
+    const std::string miss = hostname ? "miss.example.org" : std::string(32, 'b');
+    (hostname ? entry.claimedHostnames : entry.deletedNamespaces) = {hit, miss};
+    std::map<std::string, bool> answers{{hit, true}, {miss, false}, {"other", true}};
+    bool paused = true;
+    auto invalidate = [&](const Changes& changes) {
+      check(!report(node).took({A, 2}, "cold"), "reported during invalidation");
+      if (paused) return false;
+      for (const auto& change : changes.entries) {
+        for (const auto& key : change.claimedHostnames) answers.erase(key);
+        for (const auto& key : change.deletedNamespaces) answers.erase(key);
+      }
+      return true;
+    };
+    auto confirmed = [&](const std::string& writer, uint64_t sequence) {
+      std::array members{MemberProgress{"east", false, 1, report(node)}};
+      return deploymentWait({writer, sequence}, "cold", members, true, 10, false).confirmed;
+    };
+    auto captured = node.batchVersion();
+    auto plan = node.planVersion();
+    check(!node.apply(captured, page) && !node.apply(captured, page, {}, invalidate) &&
+        node.batchVersion() == captured && node.planVersion() == plan &&
+        !confirmed(A, 2) && confirmed(A, 1), "advanced before invalidation");
+    check(node.apply(captured, change(B, 1, "cold", 7)).value().empty() &&
+        confirmed(B, 1) && !confirmed(A, 2), "stalled an independent writer");
+    paused = false;
+    check(!node.apply(captured, page, {}, invalidate) && answers.at(hit) && !answers.at(miss),
+        "stale batch changed the cache");
+    auto reads = node.apply(node.batchVersion(), page, {}, invalidate).value();
+    check(!answers.contains(hit) && !answers.contains(miss) && answers.at("other") &&
+        confirmed(A, 2) && confirmed(B, 1) && node.planVersion() != plan, "stale cached answer");
+    check(!node.deliver(old, 9) && !node.serving("loading"), "old load restored invalidated answer");
+    check(reads.size() == 1 && reads[0].tenant == "loading" && node.deliver(reads[0], 9) &&
+        node.serving("loading") == 9 && report(node).loadedTenants == 1, "wrong reread set");
   }
 }
 
@@ -145,7 +259,7 @@ void deliveries() {
   Changes gap{};
   gap.recheckLoaded = true;
   gap.through[B] = 4;
-  auto recovery = node.apply(node.batchVersion(), gap, state::Cursor{{B, 15}}).value();
+  auto recovery = node.apply(node.batchVersion(), gap, state::Cursor{{B, 15}}, emptyCache).value();
   check(recovery.size() == 1 && node.through() == state::Cursor{{B, 4}}, "discovery is not progress");
   check(!report(node).took({B, 4}, "a") && !node.trialReady("a", 9), "pending across gap");
   check(node.deliver(recovery.front(), 10) && report(node).took({B, 4}, "a"), "gap repaired");
@@ -160,7 +274,7 @@ void failedLoads() {
       one.took({A, 1}, "a"), "abandoned loads blocked resident");
   Changes gap{};
   gap.recheckLoaded = true;
-  auto reads = node.apply(node.batchVersion(), gap).value();
+  auto reads = node.apply(node.batchVersion(), gap, {}, emptyCache).value();
   check(reads.size() == 1 && reads.front().tenant == "a", "gap retried abandoned loads");
   check(node.deliver(reads.front(), 9), "recheck");
   auto plan = node.planVersion();
@@ -220,7 +334,7 @@ void overlapping() {
       !node.trialReady("a", 9), "superseded ticket accepted");
   auto gap = change(A, 1, "a", 11);
   gap.recheckLoaded = true;
-  auto reads = node.apply(node.batchVersion(), gap).value();
+  auto reads = node.apply(node.batchVersion(), gap, {}, emptyCache).value();
   check(reads.size() == 2 && reads[0].tenant == "a" && reads[1].tenant == "b",
       "gap missed resident");
   check(!node.deliver(reads[0], std::nullopt) && node.deliver(reads[1], 3), "gap outcomes");
@@ -374,8 +488,8 @@ void orders() {
           Changes page{};
           page.recheckLoaded = true;
           page.through[A] = 3;
-          check(east.apply(east.batchVersion(), page).value().size() == size_t(resident), "east gap");
-          check(west.apply(west.batchVersion(), page).value().size() == 1, "west gap");
+          check(east.apply(east.batchVersion(), page, {}, emptyCache).value().size() == size_t(resident), "east gap");
+          check(west.apply(west.batchVersion(), page, {}, emptyCache).value().size() == 1, "west gap");
           gap = true;
           pending = resident;
           original = false;
@@ -412,6 +526,9 @@ void orders() {
 int main() {
   try {
     handoff();
+    deletion();
+    reverify();
+    invalidations();
     deliveries();
     failedLoads();
     discovery();
