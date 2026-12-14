@@ -547,8 +547,9 @@ void segmentedCoverage(kj::WaitScope& wait) {
     for (const auto& file : {a, b}) {
       auto ref = f.item(f.name(file));
       carry.replacements.push_back({file, ref.lastModifiedUnixMs, ref.pageDateUnixMs});
-      if ((f.retention || c == ZERO_CHANGED) && ref.pageDateUnixMs) progress.versions.emplace(ref.key, ref);
+      if (f.retention && ref.pageDateUnixMs) progress.versions.emplace(ref.key, ref);
     }
+    if (!f.retention) f.prune({f.item(left), f.item(right)}, carry).wait(wait);
     f.offerSegments = true;
     if (c == KEPT_RANGE) f.offeredRange = Retention::KEPT;
     if (c == UNKNOWN_RANGE) f.offeredRange = Retention::UNKNOWN;
@@ -578,6 +579,33 @@ void segmentedCoverage(kj::WaitScope& wait) {
     }
     if (c == KEPT_RANGE || c == NO_PROOF) { KJ_REQUIRE(f.events.empty()); }
     if (c == NEW_ETAG || c == SAME_SECOND || c == NEW_TIME) { KJ_REQUIRE(f.lookups == 1); }
+  }
+}
+
+void zeroRetentionVersions(kj::WaitScope& wait) {
+  for (auto change : {0, 1, 2}) {
+    Fixture f;
+    auto log = f.name(first), merge = f.name(merged), snap = f.name(snapshot);
+    f.objects[log] = f.objects[merge] = f.objects[snap] = "a";
+    f.times[snap] = f.modified + 1000;
+    f.date = f.modified + 10000;
+    // Independent page, with no caller-supplied version map. The older
+    // merge witnesses the small log. A previously authorized delete of
+    // that merge can land after LIST, followed by a delayed create.
+    auto page = std::vector{f.item(log), f.item(merge), f.item(snap)};
+    CoverageState carry{};
+    carry.replacements.push_back({merged, f.modified, f.date});
+    carry.replacements.push_back({snapshot, f.times[snap], f.date});
+    if (change) {
+      f.objects.erase(merge);
+      f.objects.emplace(merge, "a");
+      if (change == 1) f.times[merge] = f.modified + 2000;
+      else f.tags[merge] = "new";
+    }
+    f.prune(std::move(page), carry).wait(wait);
+    KJ_REQUIRE(f.objects.contains(log) == (change != 0) && f.objects.contains(snap));
+    KJ_REQUIRE(!f.events.empty() && f.events.front() == "probe " + fileName(merged));
+    KJ_REQUIRE(!f.lookups);
   }
 }
 
@@ -1427,6 +1455,7 @@ int main() {
   successiveCovers(io.waitScope);
   versionChange(io.waitScope);
   segmentedCoverage(io.waitScope);
+  zeroRetentionVersions(io.waitScope);
   wideLog(io.waitScope);
   reducedEvidence(io.waitScope);
   freshPublication(io.waitScope);

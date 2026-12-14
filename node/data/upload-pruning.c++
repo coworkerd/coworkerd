@@ -114,14 +114,9 @@ kj::Promise<Evidence> confirmed(const PruningContext& s, PruningProgress& progre
   FileKey replacement{s.db, witness.file};
   const auto name = key(replacement);
   const bool clockKnown = witness.lastModifiedUnixMs && witness.pageDateUnixMs >= witness.lastModifiedUnixMs;
-  if (outsideChain || (!s.retentionMs && clockKnown)) {
+  if (outsideChain) {
     auto present = co_await s.store.probe(replacement);
     if (!present || present->key != name) co_return Evidence::DEFER;
-    // Even when the period is zero a known version change invalidates
-    // the scan. A direct publication without clocks needs a LIST below.
-    auto prior = progress.versions.find(name);
-    if (prior != progress.versions.end() && (!prior->second || !sameVersion(*prior->second, *present)))
-      co_return Evidence::DEFER;
     co_return Evidence::PRESENT;
   }
 
@@ -178,7 +173,14 @@ kj::Promise<Evidence> confirmed(const PruningContext& s, PruningProgress& progre
   const auto floor = version->lastModifiedUnixMs - version->lastModifiedUnixMs % 1000;
   bool ambiguous = present->lastModifiedUnixMs == floor &&
       version->pageDateUnixMs - floor - s.retentionMs < 999;
-  if (ambiguous || !sameVersion(*version, *present)) {
+  const bool same = sameVersion(*version, *present);
+  if (!same && !s.retentionMs) {
+    // A zero period still requires a verified replacement. Leave this
+    // name deferred for the sweep and collect its new version next time.
+    version.reset();
+    co_return Evidence::DEFER;
+  }
+  if (ambiguous || !same) {
     // A different object cannot inherit this one's age. A second change
     // during the exact listing defers the name rather than looping.
     co_await refresh();
@@ -349,7 +351,7 @@ kj::Promise<void> pruneUploads(PruningContext s, std::vector<ListedObject> page,
     auto file = parsed ? std::get_if<FileKey>(&*parsed) : nullptr;
     if (!file || file->database != s.db) continue;
     names.push_back({file->file, item.lastModifiedUnixMs, item.pageDateUnixMs});
-    if (s.retentionMs && (file->file.kind == File::SNAPSHOT || file->file.kind == File::MERGED_LOG)) {
+    if (file->file.kind == File::SNAPSHOT || file->file.kind == File::MERGED_LOG) {
       auto it = progress.versions.find(item.key);
       if (it != progress.versions.end() && it->second &&
           (it->second->lastModifiedUnixMs != item.lastModifiedUnixMs ||
