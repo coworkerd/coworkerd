@@ -54,13 +54,25 @@ struct Store final : AccountingSource {
   std::vector<std::string> tokens;
   size_t reads = 0;
   std::map<UsageId, UsageCounts> proven;
+  // The fixture has two cumulative snapshots in producer order. A receipt
+  // identifies the prefix of the charge log covered by that write. The
+  // object can be overwritten independently of the order of receipts.
+  uint64_t acknowledged = 0;
+  void applyLegacy(uint64_t sequence, UsageCounts counts) {
+    pages.resize(1);
+    pages[0].legacy = {{"own", hour, sequence, {{"routes", counts}, {"b", {13}}}}};
+  }
+  void replyLegacy(uint64_t sequence, UsageCounts counts, bool hasEvidence) {
+    if (!hasEvidence || sequence <= acknowledged) return;
+    acknowledged = sequence;
+    proven[id] = counts;
+  }
   bool confirmsLegacy(const UsageId& key, const UsageCounts& counts) const override {
     auto it = proven.find(key);
     return it != proven.end() && same(it->second, counts);
   }
   std::string sealedBefore(const std::string& node) const override {
-    check(node == "own", "wrong seal owner");
-    return sealed;
+    return node == "own" ? sealed : std::string{};
   }
   UsageListing list() const {
     UsageListing page;
@@ -251,6 +263,8 @@ void restartDuringWrite(kj::WaitScope& wait) {
   Store legacy;
   legacy.pages.resize(1);
   legacy.pages[0].legacy = {{"own", hour, 1, {{"routes", {5}}}}};
+  // Five already has proof. Only the outstanding upload blocks this seed.
+  legacy.proven[id] = {5};
   legacy.applying = true;
   {
     TenantAccounting prior(legacy, "own", start, 744);
@@ -281,23 +295,30 @@ void legacyOrders(kj::WaitScope& wait) {
         std::find(events.begin(), events.end(), REPLY7) < std::find(events.begin(), events.end(), APPLY7))
       continue;
     ++orders;
-    uint64_t landed = 0, lastReply = 0;
-    for (auto event : events) {
-      if (event == APPLY5 || event == APPLY7) landed = event == APPLY5 ? 5 : 7;
-      else lastReply = event == REPLY5 ? 5 : 7;
-    }
     for (bool proof : {false, true}) {
       Store store;
-      store.pages.resize(1);
-      store.pages[0].legacy = {{"own", hour, landed, {{"routes", {landed}}, {"b", {13}}}}};
       store.proven[sibling] = {13};
-      // Only external evidence of the cumulative seven can authorize the seed.
-      if (proof) store.proven[id] = {7};
+      uint64_t landed = 0;
+      bool replied7 = false;
+      for (auto event : events) {
+        bool first = event == APPLY5 || event == REPLY5;
+        uint64_t sequence = first ? 1 : 2;
+        UsageCounts snapshot{first ? 5u : 7u};
+        if (event == APPLY5 || event == APPLY7) {
+          store.applyLegacy(sequence, snapshot);
+          landed = snapshot.requests;
+        } else {
+          store.replyLegacy(sequence, snapshot, proof);
+          if (event == REPLY7) replied7 = true;
+          check(proof ? store.proven.at(id).requests == (replied7 ? 7u : 5u) :
+                        !store.proven.contains(id), "reply changed the wrong acknowledged prefix");
+        }
+      }
       TenantAccounting restarted(store, "own", start, 744);
       restarted.charge("routes", hour, {1});
       bool ready = proof && landed == 7;
       check(restarted.flush(id).wait(wait) == ready && store.writes == size_t(ready) &&
-          restarted.dirty().empty() == ready, lastReply == 7 ? "trusted last reply" : "trusted settled queue");
+          restarted.dirty().empty() == ready, "seed ignored acknowledged prefix");
       auto history = historicalUsage(store, query).wait(wait);
       check(ready ? history && history->requests == 8 : !history, "unproven legacy history");
       check(historicalUsage(store, other).wait(wait)->requests == 13, "lost sibling baseline");
@@ -479,6 +500,59 @@ void expirePending(kj::WaitScope& wait) {
   }
 }
 
+void historyDuringExpiry(kj::WaitScope& wait) {
+  for (bool replacementFirst : {false, true}) {
+    Store store;
+    store.pages.resize(1);
+    store.pages[0].legacy = {{"own", hour, 1, {{"routes", {5}}}}};
+    store.proven[id] = {5};
+    store.saved[id] = {id, 1, {7}};
+    TenantAccounting ledger(store, "own", start, 1);
+    check(historicalUsage(store, query).wait(wait).value().requests == 7, "missing replacement before seal");
+    auto pass = ledger.beginSweep(start + 7200000).value();
+    UsageListing both{{{"own", hour}}, {id}};
+    auto remove = pass.expiredUsage(both).value();
+    check(remove.legacy == both.legacy && remove.rows == both.rows, "missing expired representation");
+    if (replacementFirst) store.erase(remove);
+    else store.pages.clear();
+    check(historicalUsage(store, query).wait(wait).value().requests == 0, "partial deletion exposed expired usage");
+    if (replacementFirst) store.pages.clear();
+    else store.erase(remove);
+    check(historicalUsage(store, query).wait(wait).value().requests == 0, "expired hour survived deletion");
+  }
+
+  Store store;
+  store.pages.resize(1);
+  store.pages[0].legacy = {{"own", hour, 1, {{"routes", {5}}}}};
+  store.proven[id] = {5};
+  store.saved[id] = {id, 1, {7}};
+  TenantAccounting ledger(store, "own", start, 1);
+  // The first page has returned the legacy five. The next page sees
+  // neither object, even though the sweep deleted the legacy one first.
+  store.duringRead = [&] {
+    store.duringRead = [&] {
+      auto pass = ledger.beginSweep(start + 7200000).value();
+      auto remove = pass.expiredUsage(UsageListing{{{"own", hour}}, {id}}).value();
+      check(remove.legacy.size() == 1 && remove.rows.size() == 1, "missing spanning removal");
+      store.pages.clear();
+      store.erase(remove);
+    };
+  };
+  auto history = historicalUsage(store, query).wait(wait);
+  check(store.reads == 2 && history && history->requests == 0, "scan spanned deletion and returned five");
+
+  // The cutoff is per node. A departed peer and the cutoff hour remain.
+  const auto next = usageHour(start + 3600000);
+  UsageId peer{"peer", hour, "routes"}, boundary{"own", next, "routes"};
+  store.saved[peer] = {peer, 1, {11}};
+  store.saved[boundary] = {boundary, 1, {13}};
+  store.pages.resize(1);
+  store.pages[0].legacy = {{"own", hour, 1, {{"routes", {5}}}}};
+  store.proven.clear();
+  check(historicalUsage(store, {"routes", hour, next, {}}).wait(wait).value().requests == 24,
+      "expiry hid peer or cutoff hour, or required proof for expired data");
+}
+
 void sweepPages(kj::WaitScope& wait) {
   Store store;
   store.pages.resize(1);
@@ -492,11 +566,15 @@ void sweepPages(kj::WaitScope& wait) {
   {
     TenantAccounting ledger(store, "own", start, 1);
     auto pass = ledger.beginSweep(atSeven - 1).value();
-    check(pass.expiredUsage(legacy)->legacy.empty(), "lost cutoff hour");
+    check(pass.expiredUsage(legacy)->legacy.empty() &&
+        historicalUsage(store, query).wait(wait).value().requests == 7, "lost cutoff hour");
     // Advance the ledger clock while the first pass waits for page two.
     auto later = ledger.beginSweep(atSeven).value();
-    store.erase(pass.expiredUsage(store.list()).value());
-    check(historicalUsage(store, query).wait(wait)->requests == 7, "cutoff changed between pages");
+    check(historicalUsage(store, query).wait(wait).value().requests == 0,
+        "sealed history visible before physical deletion");
+    auto retained = pass.expiredUsage(store.list()).value();
+    check(retained.rows.empty(), "cutoff changed between pages");
+    store.erase(retained);
     auto remove = later.expiredUsage(legacy).value();
     check(remove.legacy == legacy.legacy, "missed expired legacy hour");
     store.pages.clear();
@@ -648,6 +726,7 @@ int main() {
     logOrder(wait);
     logsAndBounds(wait);
     expirePending(wait);
+    historyDuringExpiry(wait);
     sweepPages(wait);
     prune();
     storage();

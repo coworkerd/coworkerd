@@ -85,6 +85,22 @@ kj::Promise<std::optional<Selection>> selectUsage(AccountingSource& source, Usag
         "repeated usage continuation");
     after = std::move(page->next);
   } while (!after.empty());
+  // Read the durable cutoff after the last page. A sweep can seal an
+  // hour between reading its legacy value and looking up its replacement.
+  // Both forms expire at that seal, independent of physical deletion order.
+  // UsageId sorts by node first, so one lookup covers all its hours.
+  std::string owner, cutoff;
+  for (auto it = selected.begin(); it != selected.end();) {
+    const auto& id = it->first;
+    if (owner != id.node) {
+      owner = id.node;
+      cutoff = source.sealedBefore(owner);
+      if (!cutoff.empty()) state::key(state::HourlyUsageKey{owner, cutoff});
+    }
+    if (id.hour < cutoff) it = selected.erase(it);
+    else ++it;
+  }
+
   // A replacement or a strictly newer observation can resolve a tie
   // on a later page. Require independent proof for any remaining legacy row.
   for (const auto& [id, best] : selected) {

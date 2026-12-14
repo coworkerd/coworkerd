@@ -52,12 +52,14 @@ public:
   // operation, not a requirement for conditional overwrite in the bucket.
   // False or a failed promise leaves delivery uncertain.
   virtual kj::Promise<bool> replace(HourlyRow row) = 0;
-  // At writer handoff, restore the durable first retained hour for this
-  // node. Empty means no seal. Fail startup if the bound is uncertain.
+  // Return the current durable first retained hour for any node, including
+  // departed nodes, at writer startup and after the final history page.
+  // Empty proves no seal. Fail the read or startup on uncertainty.
   virtual std::string sealedBefore(const std::string& node) const = 0;
   // Fence older puts including cancelled ones. Before returning true,
   // persist the monotonic cutoff under the writer fence and reject all
   // future older puts, even after restart or a change in retention.
+  // Publish the cutoff to readers before either representation is removed.
   virtual bool sealBefore(const std::string& node, const std::string& cutoff) = 0;
 };
 
