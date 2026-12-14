@@ -48,13 +48,13 @@ private:
 // separately from a failed required policy and resolves only a match.
 template <class Refusal>
 kj::Promise<std::variant<RuntimeRequest, Refusal>> prepareRuntimeRequest(RuntimeSelection selection,
-    std::function<Refusal(LookupError)> refuse,
-    std::function<kj::Promise<std::variant<RequestTenants, Refusal>>(Tenant)> resolve) {
-  if (auto error = std::get_if<LookupError>(&selection)) co_return refuse(*error);
-  auto& winner = std::get<RuntimeRoute>(selection);
-  auto resolved = co_await resolve(winner.source);
+    std::function<kj::Promise<std::variant<RequestTenants, Refusal>>(Lookup)> prepare) {
+  auto* winner = std::get_if<RuntimeRoute>(&selection);
+  Lookup result = winner ? Lookup{winner->source} : Lookup{std::get<LookupError>(selection)};
+  auto resolved = co_await prepare(std::move(result));
   if (auto failure = std::get_if<Refusal>(&resolved)) co_return std::move(*failure);
-  co_return RuntimeRequest(std::move(winner), std::get<RequestTenants>(std::move(resolved)));
+  co_return RuntimeRequest(std::get<RuntimeRoute>(std::move(selection)),
+      std::get<RequestTenants>(std::move(resolved)));
 }
 
 // Build one index per published revision. No cache entry is keyed by a

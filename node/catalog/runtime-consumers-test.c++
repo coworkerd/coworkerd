@@ -430,9 +430,10 @@ void coldTraffic(kj::WaitScope& wait, unsigned count) {
   using Reply = std::variant<RequestTenants, std::string>;
   auto prepare = [&](RuntimeSelection selection) {
     return prepareRuntimeRequest<std::string>(std::move(selection),
-        [](LookupError) { return std::string("route"); }, [&](Tenant source) -> kj::Promise<Reply> {
+        [&](Lookup selected) -> kj::Promise<Reply> {
+      if (std::holds_alternative<LookupError>(selected)) return Reply{std::string("route")};
       ++resolved;
-      return Reply{RequestTenants{source, {}}};
+      return Reply{RequestTenants{std::get<Tenant>(selected), {}}};
     }).wait(wait);
   };
   check(std::get<std::string>(prepare(LookupError::NOT_FOUND)) == "route" &&
@@ -440,7 +441,8 @@ void coldTraffic(kj::WaitScope& wait, unsigned count) {
       "resolution on refusal");
   auto ready = std::get<RuntimeRequest>(prepare(direct));
   auto refused = prepareRuntimeRequest<std::string>(direct,
-      [](LookupError) { return std::string("route"); }, [](Tenant) -> kj::Promise<Reply> {
+      [](Lookup selected) -> kj::Promise<Reply> {
+    check(std::holds_alternative<Tenant>(selected), "lost winner");
     return Reply{std::string("policy")};
   }).wait(wait);
   check(std::get<std::string>(refused) == "policy", "policy failure became route miss");
