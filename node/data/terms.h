@@ -71,6 +71,11 @@ struct Connection {
   // or uncertain history needs a full stable interval. A stop, removal,
   // epoch change or disconnect ends first-arrival status across drains.
   bool newToShard = false;
+  // An old partner lost its slot (departure, new membership epoch or
+  // exclusion by a fenced replacement). Remember this by id through
+  // further disconnects until the new term. A brief flap alone does
+  // not vacate an incumbent's slot.
+  bool vacated = false;
 };
 // Start immediately after the owner and wrap once. A released owner
 // still listed in the bucket has its ordinary position in this order.
@@ -164,6 +169,11 @@ public:
   // must not recreate a purged key.
   virtual kj::Promise<Creation> createTerm(TermRecord,
       std::optional<std::span<const Member>> expected, CheckPartners checkPartners) = 0;
+  // Before sending OPEN, the adapter confirms the exact locator for
+  // the winning owner, epoch, namespace, shard and term, even when
+  // changing partners. Recheck the lease, term and live registration
+  // after waits. A locator grants no authority. VOID and read-back of
+  // a decided start need no new locator.
   virtual kj::Promise<Start> createStart(Shard, uint64_t term, Start) = 0;
   // Reads return nullopt only for a confirmed absence. A malformed
   // known record or an uncertain read must reject the promise.

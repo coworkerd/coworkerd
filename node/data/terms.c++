@@ -280,22 +280,23 @@ PartnerPlan plan(const TermRecord& term, std::span<const Member> members, std::s
   Ids current(term.partners.begin(), term.partners.end());
   Ids retained, silent;
   auto qualified = [lossMs](const Connection& link) {
-    return link.newToShard || link.unchangedMs >= lossMs;
+    return (link.newToShard && !link.vacated) || link.unchangedMs >= lossMs;
   };
   size_t expired = 0, unavailable = 0;
   bool announced = false;
   for (auto& id : current) {
     auto link = std::ranges::find(links, id, &Connection::nodeId);
     bool dropped = !present(members, id);
+    // A link flap changes the timer, not who holds the slot. Conversely,
+    // a returning id cannot regain a silent slot by disconnecting again.
+    bool incumbent = !dropped && (link == links.end() || !link->vacated);
     if (!dropped && (link == links.end() || up(*link))) {
-      // An old id can have left and returned during the drain. Test
-      // its continuous reachability again for the next term.
-      if (link == links.end() || qualified(*link)) retained.insert(id);
+      if (incumbent) retained.insert(id);
       continue;
     }
     ++unavailable;
     if (link != links.end() && link->announcedStop) announced = true;
-    if (!dropped) silent.insert(id);
+    if (incumbent) silent.insert(id);
     // A membership drop may have removed the connection timer itself.
     // While a timer is available, use its actual duration.
     if (link == links.end() ? dropped : !up(*link) && link->unchangedMs > lossMs) ++expired;
@@ -318,10 +319,12 @@ PartnerPlan plan(const TermRecord& term, std::span<const Member> members, std::s
       selected.push_back(id);
       continue;
     }
-    if (!spare || current.contains(id)) continue;
+    if (!spare) continue;
     auto link = std::ranges::find(links, id, &Connection::nodeId);
     if (link == links.end() || !up(*link) || !qualified(*link)) continue;
-    if (!link->newToShard) returning = true;
+    // A qualified id already in the term does not itself require a
+    // change. It can still take a vacancy when finishing a drain.
+    if (!current.contains(id) && !link->newToShard) returning = true;
     selected.push_back(id);
     --spare;
   }

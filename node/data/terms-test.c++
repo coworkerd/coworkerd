@@ -791,6 +791,69 @@ struct Pause: Client {
   }
 };
 
+// #536 publishes the locator inside the start-record adapter. Hold its
+// proof here so that a successor can decide VOID during the wait.
+void locatorBeforeOpen(kj::WaitScope& wait) {
+  struct LocatingStore: Pause {
+    using Pause::Pause;
+    std::optional<TermRecord> proven;
+    kj::Promise<Start> createStart(Shard shard, uint64_t n, Start intent) override {
+      if (intent == Start::OPEN) {
+        auto winner = bucket.terms.at(n);
+        co_await step("locator");
+        proven = winner;
+        if (auto decided = co_await start(shard, n)) co_return *decided;
+        KJ_REQUIRE(bucket.live && !fenced(winner) && bucket.terms.rbegin()->second == winner,
+            "lost eligibility during locator publication");
+      }
+      co_return co_await Client::createStart(shard, n, intent);
+    }
+  };
+  for (bool change : {false, true}) {
+    for (std::string_view outcome : {"open", "void", "fenced"}) {
+      Bucket bucket;
+      auto old = proposal(A, {"b"});
+      if (change) bucket.seed(old);
+      auto next = proposal(A, {}, change ? &old : nullptr);
+      next.nonce[0] = 'e';
+      auto gate = kj::newPromiseAndFulfiller<void>();
+      LocatingStore owner(bucket, gate, "locator");
+      Replies replies;
+      PartnerView view{{A}, {}, true, 100};
+      auto attempt = [&] {
+        if (change) return changePartners(owner, owner, old, next, view);
+        return takeOver(owner, replies, next, {A}, {});
+      };
+      auto task = attempt();
+      check(!task.poll(wait) && owner.paused && !owner.proven && !bucket.starts.contains(next.number) &&
+          bucket.terms.at(next.number) == next, "sent OPEN before locator proof");
+      bool race = outcome == "void";
+      if (race) {
+        auto otherGate = kj::newPromiseAndFulfiller<void>();
+        LocatingStore successor(bucket, otherGate, "unused");
+        auto later = proposal(C, {}, &next);
+        auto result = takeOver(successor, replies, later, {C}, {}).wait(wait);
+        check(result.status == (change ? Takeover::WAITING : Takeover::OPEN) &&
+            bucket.starts.at(next.number) == Start::VOID &&
+            std::ranges::count(successor.trace, "locator") == (change ? 0 : 1), "pending proof blocked VOID");
+      }
+      if (outcome == "fenced") bucket.fenced = true;
+      gate.fulfiller->fulfill();
+      if (outcome == "fenced") {
+        auto error = kj::runCatchingExceptions([&] { task.wait(wait); });
+        check(error != kj::none && owner.proven == next && !bucket.starts.contains(next.number),
+            "published OPEN after losing the lease during proof");
+        continue;
+      }
+      auto status = race ? Takeover::SUPERSEDED : Takeover::OPEN;
+      check(task.wait(wait).status == status && owner.proven == next &&
+          bucket.starts.at(next.number) == (race ? Start::VOID : Start::OPEN), "locator decided authority");
+      check(attempt().wait(wait).status == status && std::ranges::count(owner.trace, "locator") == 1,
+          "read-back repeated locator publication or changed winner");
+    }
+  }
+}
+
 void concurrentClaims(kj::WaitScope& wait) {
   auto old = proposal(A, {"b", "c"});
   auto change = proposal(A, {"d"}, &old);
@@ -1318,7 +1381,7 @@ void interruptedDrain(kj::WaitScope& wait) {
       !bucket.terms.contains(2), "obsolete partner change survived upload");
 
   Client resumed(bucket);
-  PartnerView current{*bucket.currentMembers, {{"b", true, false, 100}}, false, 100};
+  PartnerView current{*bucket.currentMembers, {{"b", true, false, 100, false, true}}, false, 100};
   check(planPartners(old, current).change == PartnerChange::KEEP, "original cause still present");
   auto plan = planPartners(old, current, resumed.draining(old));
   check(plan.change == PartnerChange::RESUME && plan.partners == Strings{"b"} && plan.confirmations == 1,
@@ -1352,7 +1415,7 @@ void returningIncumbent(kj::WaitScope& wait) {
     check(!first.poll(wait) && owner.paused && owner.fenced(old), "announced maintenance did not fence");
     bucket.currentMembers = std::vector{A};
     bucket.currentMembers = std::vector{A, back};
-    PartnerView view{*bucket.currentMembers, {{"b", true, false, age}}, false, 100};
+    PartnerView view{*bucket.currentMembers, {{"b", true, false, age, false, true}}, false, 100};
     bucket.currentView = view;
     gate.fulfiller->fulfill();
     check(first.wait(wait).status == Takeover::INELIGIBLE && !bucket.terms.contains(2),
@@ -1386,7 +1449,7 @@ void returningIncumbent(kj::WaitScope& wait) {
   auto gate = kj::newPromiseAndFulfiller<void>();
   Pause requeued(bucket, gate, "queue");
   requeued.requeue = true;
-  PartnerView view{{A, back}, {{"b", true, false, 100}}, false, 100};
+  PartnerView view{{A, back}, {{"b", true, false, 100, false, true}}, false, 100};
   auto task = changePartners(requeued, requeued, old, pair, view);
   check(!task.poll(wait) && requeued.paused, "missing resumed queue");
   view.links.front().unchangedMs = 1;
@@ -1394,6 +1457,111 @@ void returningIncumbent(kj::WaitScope& wait) {
   gate.fulfiller->fulfill();
   check(task.wait(wait).status == Takeover::INELIGIBLE && !bucket.terms.contains(2) && first.fenced(old),
       "returning incumbent flapped during queue");
+}
+
+void disconnectedReturn(kj::WaitScope& wait) {
+  auto old = proposal(A, {"b"});
+  auto solo = proposal(A, {}, &old);
+  solo.nonce[0] = 'e';
+  auto pair = proposal(A, {"b"}, &old);
+  pair.nonce[0] = 'f';
+  Bucket bucket;
+  bucket.seed(old);
+  auto gate = kj::newPromiseAndFulfiller<void>();
+  Pause first(bucket, gate, "upload");
+  PartnerView view{{A, B}, {{"b", true, true, 0}}, false, 100};
+  auto attempt = changePartners(first, first, old, solo, view);
+  check(!attempt.poll(wait) && first.paused && first.draining(old), "missing maintenance drain");
+  bucket.currentMembers = std::vector{A};
+  view.members = {A, {"b", B.nodeEpoch + 1}};
+  view.links.front() = {"b", true, false, 1, false, true};
+  bucket.currentMembers = view.members;
+  bucket.currentView = view;
+  gate.fulfiller->fulfill();
+  check(attempt.wait(wait).status == Takeover::INELIGIBLE, "stale membership dispatched");
+  Client retry(bucket);
+  check(planPartners(old, view, retry.draining(old)).partners.empty(), "premature return after maintenance");
+
+  view.links.front().newToShard = true;
+  check(planPartners(old, view, true).partners.empty(), "a new epoch erased the return history");
+  view.links.front().newToShard = false;
+
+  // A second disconnect without a notice cannot turn the same id into
+  // a silent incumbent. There are no pending writes left after upload.
+  view.links.front().reachable = false;
+  bucket.currentView = view;
+  check(planPartners(old, view, retry.draining(old)).partners.empty(), "silent return regained a slot");
+  check(changePartners(retry, retry, old, pair, view).wait(wait).status == Takeover::SUPERSEDED &&
+      !bucket.terms.contains(2) && retry.fenced(old), "admitted a disconnected return");
+  check(changePartners(retry, retry, old, solo, view).wait(wait).status == Takeover::OPEN &&
+      bucket.terms.at(2) == solo, "replacement stalled after second disconnect");
+  for (uint64_t age : {1, 99, 100}) {
+    view.links.front() = {"b", true, false, age, false, true};
+    auto result = checkPartnerGrowth(retry, retry, solo, view);
+    check(result.state == (age == 100 ? PartnerGrowth::DRAINING : PartnerGrowth::NO_INCREASE),
+        "return did not restart its full interval");
+  }
+}
+
+void maintenanceVacancy(kj::WaitScope& wait) {
+  auto old = proposal(A, {"b", "c", "d"});
+  old.confirmations = 3;
+  auto replacement = proposal(A, {"c", "d", "e"}, &old);
+  replacement.nonce[0] = 'e';
+  replacement.confirmations = 3;
+  Bucket bucket;
+  bucket.seed(old);
+  Client owner(bucket);
+  PartnerView view{members, {{"b", true, true, 0}, {"e", true, false, 1, true}}, false, 100, {{}, 3}};
+  check(changePartners(owner, owner, old, replacement, view).wait(wait).status == Takeover::OPEN,
+      "failed maintenance replacement");
+  view.links.front() = {"b", true, false, 100};
+  check(planPartners(replacement, view).change == PartnerChange::KEEP && !owner.fenced(replacement),
+      "maintenance return displaced a full list");
+  view.members.pop_back();
+  view.links.pop_back();
+  auto fill = planPartners(replacement, view);
+  check(fill.change == PartnerChange::READMIT && fill.partners == Strings{"b", "c", "d"},
+      "maintenance return did not fill a vacancy");
+  auto restored = proposal(A, fill.partners, &replacement);
+  restored.nonce[0] = 'f';
+  restored.confirmations = fill.confirmations;
+  check(changePartners(owner, owner, replacement, restored, view).wait(wait).status == Takeover::OPEN &&
+      bucket.terms.at(3) == restored, "failed to readmit after vacancy");
+
+  auto seven = members;
+  seven.push_back({"f", 6});
+  seven.push_back({"g", 7});
+  PartnerView stops{seven, {{"b", true, false, 1, true}, {"c", true, false, 1, true},
+      {"d", true, false, 1, true}, {"f", true, true, 0}, {"g", true, true, 0}}, false, 100};
+  auto plan = planPartners(proposal(A, {"e", "f", "g"}), stops);
+  check(plan.change == PartnerChange::REPLACE && plan.partners == Strings{"b", "c", "e"},
+      "higher-ranked additions displaced healthy E");
+}
+
+void continuousSlots(kj::WaitScope& wait) {
+  auto old = proposal(A, {"b", "c", "d"});
+  PartnerView view{members, {{"b", true, false, 1}, {"c", true, false, 1},
+      {"e", true, false, 100}}, false, 100};
+  for (bool reachable : {false, true}) {
+    view.links[0].reachable = view.links[1].reachable = reachable;
+    auto plan = planPartners(old, view);
+    check(plan.change == PartnerChange::KEEP && plan.partners == old.partners && plan.confirmations == 2,
+        "a brief flap manufactured vacancies");
+  }
+  auto shrink = proposal(A, {"d", "e"}, &old);
+  shrink.nonce[0] = 'e';
+  Bucket bucket;
+  bucket.seed(old);
+  Client owner(bucket);
+  check(changePartners(owner, owner, old, shrink, view).wait(wait).status == Takeover::SUPERSEDED &&
+      !owner.stopped && !bucket.terms.contains(2), "idle flap shrank a healthy term");
+  // An actual departure, unlike a link flap, can leave a vacancy even
+  // in an unrelated drain. Preserve that fact while the id is silent.
+  view.links[0].vacated = true;
+  view.links[0].reachable = false;
+  auto changed = planPartners(old, view, true);
+  check(changed.partners == Strings{"c", "d", "e"}, "retained a vacated slot as silent");
 }
 
 void fillVacancies(kj::WaitScope& wait) {
@@ -1791,6 +1959,7 @@ int main() {
     freshPolicy(wait);
     fewerEligiblePartners(wait);
     recoveryProof(wait);
+    locatorBeforeOpen(wait);
     concurrentClaims(wait);
     membershipAtDispatch(wait);
     retryAfterChange(wait);
@@ -1803,6 +1972,9 @@ int main() {
     growthEvents(wait);
     interruptedDrain(wait);
     returningIncumbent(wait);
+    disconnectedReturn(wait);
+    maintenanceVacancy(wait);
+    continuousSlots(wait);
     fillVacancies(wait);
     retainedCount(wait);
     eligibilityAtDispatch(wait);
