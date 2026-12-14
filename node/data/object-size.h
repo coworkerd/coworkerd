@@ -8,6 +8,7 @@
 #include <bit>
 #include <functional>
 #include <limits>
+#include <list>
 #include <map>
 #include <memory>
 #include <optional>
@@ -19,6 +20,14 @@
 
 namespace coworkerd::data {
 
+// The account uses currentBytes for this database and tenant usage.
+// Sibling growth must leave room for recoverableBytes, inclusive of the
+// current size. Outstanding reservations are accounted for separately.
+struct DatabaseCharge {
+  uint64_t currentBytes, recoverableBytes;
+  bool operator==(const DatabaseCharge&) const = default;
+};
+
 // Size at the end of a verified history, including any committed local
 // suffix. The cut position is zero until its exact name has been answered.
 // A cut at 1 can establish an empty history, even without a SQLite file.
@@ -27,6 +36,89 @@ struct DatabaseSize {
   Term term;
   uint64_t answeredCut, through;
   uint32_t pageSize, pageCount;
+  // Mandatory for a local suffix. An answered cut immediately after
+  // the verified end already excludes every earlier recovery point.
+  std::optional<uint64_t> recoverableBytes = std::nullopt;
+
+  std::optional<DatabaseCharge> charge() const {
+    if (!answeredCut || answeredCut - 1 > through || (!through && pageCount) ||
+        pageSize < 512 || pageSize > 65536 || !std::has_single_bit(pageSize)) return {};
+    auto bytes = uint64_t{pageSize} * pageCount;
+    auto largest = recoverableBytes.value_or(bytes);
+    if (largest < bytes) return {};
+    if (answeredCut - 1 == through && largest != bytes) return {};
+    if (answeredCut - 1 < through && !recoverableBytes) return {};
+    return DatabaseCharge{bytes, largest};
+  }
+};
+
+// One stream in commit order. Start at a verified, settled position.
+// On restart reconstruct the suffix in order before enabling growth.
+// An older, no-larger prefix can never be the maximum while the later
+// one is still possible. Keep only decreasing sizes, at most one entry
+// per outstanding owner record plus the settled base.
+class SizeHistory {
+  struct Prefix { uint64_t through, bytes; };
+  DatabaseSize size;
+  std::list<Prefix> maxima;
+  uint64_t floor;
+  bool staged = false;
+
+public:
+  explicit SizeHistory(DatabaseSize base): size(std::move(base)), floor(size.through) {
+    auto charge = size.charge();
+    KJ_REQUIRE(charge.has_value() && charge->currentBytes == charge->recoverableBytes,
+        "missing settled size");
+    maxima.push_back({floor, charge->currentBytes});
+  }
+  KJ_DISALLOW_COPY_AND_MOVE(SizeHistory);
+  const DatabaseSize& current() const { return size; }
+
+  // Allocate alongside the WAL reservation. The stream outlives this
+  // ticket. Retain it on an uncertain WAL outcome until reconciliation.
+  // Destruction before commit rolls back just this staged observation.
+  class Change {
+  public:
+    Change(SizeHistory& history, uint32_t pageSize, uint32_t pages)
+        : owner(&history), pageSize(pageSize), pages(pages) {
+      KJ_REQUIRE(pageSize >= 512 && pageSize <= 65536 && std::has_single_bit(pageSize));
+      KJ_REQUIRE(!owner->staged && owner->size.through != UINT64_MAX, "invalid size reservation");
+      pending.push_back({owner->size.through + 1, uint64_t{pageSize} * pages});
+      owner->staged = true;
+    }
+    KJ_DISALLOW_COPY_AND_MOVE(Change);
+    ~Change() noexcept { if (owner) owner->staged = false; }
+
+    void commit() noexcept {
+      if (!owner) return;
+      auto& maxima = owner->maxima;
+      auto next = pending.front();
+      while (!maxima.empty() && maxima.back().bytes <= next.bytes) maxima.pop_back();
+      maxima.splice(maxima.end(), pending);
+      owner->size.through = next.through;
+      owner->size.pageSize = pageSize;
+      owner->size.pageCount = pages;
+      owner->size.recoverableBytes = maxima.front().bytes;
+      owner->staged = false;
+      owner = nullptr;
+    }
+
+  private:
+    SizeHistory* owner;
+    uint32_t pageSize, pages;
+    std::list<Prefix> pending;
+  };
+
+  // Only the owner's cumulative recovery guarantee or a verified bucket
+  // prefix can advance this floor. No individual flush or peer reply.
+  bool confirmed(const Database& db, Term term, uint64_t through) {
+    if (db != size.database || term != size.term || through <= floor || through > size.through)
+      return false;
+    floor = through;
+    while (maxima.front().through < floor) maxima.pop_front();
+    size.recoverableBytes = maxima.front().bytes;
+    return true;
+  }
 };
 
 struct ObjectSizeHooks {
@@ -40,9 +132,12 @@ struct ObjectSizeHooks {
   // Use the shared first-open decision without starting SQLite. Resolve
   // deletion before the cut. Reject missing, pending or uncertain evidence.
   std::function<kj::Promise<DatabaseSize>(Database, Term)> cold;
-  // Atomically replace only committed sizes in the admission account.
-  // Keep outstanding growth holds there, separate from these bytes.
-  std::function<void(const Object&, std::string_view tenant, std::map<uint32_t, uint64_t>)> install;
+  // Atomically install both values, preserving all outstanding holds.
+  std::function<void(const Object&, std::string_view tenant, std::map<uint32_t, DatabaseCharge>)> install;
+  // Replace one preallocated pair in the same turn as commit or prefix
+  // advancement. Never add the committed growth a second time. Return
+  // false if the slot is absent. Like the lease check this must not throw.
+  std::function<bool(const Database&, DatabaseCharge)> update;
 };
 
 // One per object on the owner's event loop. Prepare before entering the
@@ -77,9 +172,23 @@ public:
     return db.object == state->object && state->installed.contains(db.number) && state->current();
   }
 
-  // A commit, reservation or rollback already updated the live ledger.
+  // A reservation or rollback already updated the live ledger.
   // A concurrent scan must not install an older view over that change.
   void accountingChanged() { state->stale = true; }
+
+  // Call after a SizeHistory change alongside the live guard settlement.
+  // If delivery fails, block positive growth until both sizes are known.
+  void sizeChanged(const SizeHistory& history) noexcept {
+    const auto& size = history.current();
+    if (size.database.object != state->object || size.term != state->term) return;
+    accountingChanged();
+    if (state->installed.empty()) return;
+    auto charge = size.charge();
+    if (!charge || !state->current() || !state->installed.contains(size.database.number) ||
+        !state->hooks.update || !state->hooks.update(size.database, *charge)) {
+      state->installed.clear();
+    }
+  }
 
   // Call in the same turn as publishing a new binding, before its first
   // reservation. The next prepare includes it even before registration.
@@ -135,18 +244,17 @@ private:
           "unrelated or duplicate facet");
     }
 
-    std::map<uint32_t, uint64_t> charges;
+    std::map<uint32_t, DatabaseCharge> charges;
     uint64_t total = 0;
     auto add = [&](const DatabaseSize& size) {
       KJ_REQUIRE(size.database.object == s->object && size.term == s->term,
           "size belongs to another owner or object");
-      KJ_REQUIRE(size.answeredCut && size.answeredCut - 1 <= size.through &&
-          (size.through || !size.pageCount), "unverified database boundary");
-      KJ_REQUIRE(size.pageSize >= 512 && size.pageSize <= 65536 && std::has_single_bit(size.pageSize));
-      auto bytes = uint64_t{size.pageSize} * size.pageCount;
-      KJ_REQUIRE(bytes <= std::numeric_limits<uint64_t>::max() - total, "object size overflow");
-      KJ_REQUIRE(charges.emplace(size.database.number, bytes).second, "duplicate local charge");
-      total += bytes;
+      auto charge = size.charge();
+      KJ_REQUIRE(charge.has_value(), "unverified database size or recovery bound");
+      KJ_REQUIRE(charge->recoverableBytes <= std::numeric_limits<uint64_t>::max() - total,
+          "recoverable object size overflow");
+      KJ_REQUIRE(charges.emplace(size.database.number, *charge).second, "duplicate local charge");
+      total += charge->recoverableBytes;
     };
     // A local image replaces its bucket prefix. Never add both.
     for (auto& size: s->hooks.local(s->object)) {

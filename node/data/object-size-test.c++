@@ -1,6 +1,8 @@
 #include "object-size.h"
 #include "facet-registry.h"
 
+#include <algorithm>
+#include <array>
 #include <stdexcept>
 
 namespace {
@@ -33,12 +35,12 @@ struct Fixture {
   // The listing also contains a permanently marked number. A deletion
   // request alone still needs resolution by the cold history reader.
   std::vector<FacetKey> entries{{hot, false}, {cold, false}, {{object, 3}, false}, {{object, 3}, true}};
-  std::vector<DatabaseSize> local{{root, term, 1, 2, page, 2}, {hot, term, 1, 3, page, 3}};
+  std::vector<DatabaseSize> local{{root, term, 1, 2, page, 2, 2 * page}, {hot, term, 1, 3, page, 3, 3 * page}};
   uint32_t oldPages = 1;
   std::optional<uint32_t> cutPages;
   std::function<kj::Promise<void>()> answer = [] { return kj::READY_NOW; };
   std::function<void(DatabaseSize&)> alter = [](DatabaseSize&) {};
-  std::map<uint32_t, uint64_t> committed;
+  std::map<uint32_t, DatabaseCharge> committed;
   uint64_t held = 0;
 
   kj::Promise<ObjectListingPage> listPage(std::string prefix, uint32_t, std::string cursor) {
@@ -78,24 +80,32 @@ struct Fixture {
         alter(result);
         co_return result;
       },
-      [this](const Object& id, std::string_view tenant, std::map<uint32_t, uint64_t> sizes) {
+      [this](const Object& id, std::string_view tenant, std::map<uint32_t, DatabaseCharge> sizes) {
         expect(id == object && tenant == "tenant", "wrong account");
         committed.swap(sizes);
         ++installs;
+      },
+      [this](const Database& db, DatabaseCharge charge) {
+        auto slot = committed.find(db.number);
+        if (db.object != object || slot == committed.end()) return false;
+        slot->second = charge;
+        return true;
       }
     };
   }
   ObjectSize sizes{object, term, "tenant", hooks()};
 
-  uint64_t used() const {
+  uint64_t used(const Database& target = root) const {
     uint64_t result = held;
-    for (auto& entry: committed) result += entry.second;
+    for (auto& [number, charge]: committed) {
+      result += number == target.number ? charge.currentBytes : charge.recoverableBytes;
+    }
     return result;
   }
 
   // Admission uses the completed account and existing holds synchronously.
   bool reserve(Database db, uint64_t limit) {
-    if (!sizes.prepared(db) || used() + page > limit) return false;
+    if (!sizes.prepared(db) || used(db) + page > limit) return false;
     held += page;
     sizes.accountingChanged();
     return true;
@@ -123,8 +133,8 @@ void takeover(kj::WaitScope& wait) {
     auto accepted = unsigned(first.wait(wait)) + unsigned(second.wait(wait));
     expect(accepted == (beforeCut ? 1u : 2u), "wrong growth after delayed log or duplicate reservation");
     expect(f.installs == 1 && f.used() == 8 * page && f.committed.size() == 3 &&
-        f.committed.at(0) == 2 * page && f.committed.at(1) == 3 * page &&
-        f.committed.at(2) == (beforeCut ? 2 : 1) * page, "wrong root, local suffix or cold sibling");
+        f.committed.at(0).currentBytes == 2 * page && f.committed.at(1).currentBytes == 3 * page &&
+        f.committed.at(2).currentBytes == (beforeCut ? 2 : 1) * page, "wrong root, local suffix or cold sibling");
     f.sizes.prepare().wait(wait);
     expect(f.lists == 4 && f.historyReads == 1 && !f.sizes.prepared({unrelated, 0}) &&
         !f.sizes.prepared(fresh), "synchronous admission did I/O or accepted an unknown binding");
@@ -188,6 +198,7 @@ void superseded(kj::WaitScope& wait) {
         // The local commit has not reached the bucket.
         ++f.local[1].through;
         ++f.local[1].pageCount;
+        f.local[1].recoverableBytes = f.local[1].pageCount * page;
         f.sizes.accountingChanged();
         break;
       case 1:
@@ -233,14 +244,187 @@ void deletion(kj::WaitScope& wait) {
       "did not release a settled permanent deletion");
 }
 
+// Reopen the exact surviving prefix in a new term, with neither the
+// original process's local totals nor any outstanding reservations.
+void failover(kj::WaitScope& wait, uint32_t rootPages, uint32_t facetPages) {
+  Fixture f;
+  f.entries = {{hot, false}};
+  f.local.clear();
+  Term next{term.generation, term.number + 1};
+  auto hooks = f.hooks();
+  hooks.current = [&](const Object& id, Term t, std::string_view tenant) {
+    return id == object && t == next && tenant == "tenant";
+  };
+  hooks.cold = [&](Database db, Term t) -> kj::Promise<DatabaseSize> {
+    expect(t == next && (db == root || db == hot), "recovered another object");
+    return DatabaseSize{db, t, 6, 5, page, db == root ? rootPages : facetPages};
+  };
+  ObjectSize successor(object, next, "tenant", std::move(hooks));
+  successor.prepare().wait(wait);
+  expect(successor.prepared(hot) && f.used(hot) == page * (rootPages + facetPages) &&
+      f.used(hot) <= 4 * page, "takeover exceeded the object limit");
+}
+
+void shrink(kj::WaitScope& wait) {
+  Fixture f;
+  f.entries = {{hot, false}};
+  SizeHistory history({root, term, 4, 3, page, 3});
+  f.local = {history.current(), {hot, term, 2, 1, page, 1}};
+  f.sizes.prepare().wait(wait);
+  auto publish = [&] {
+    f.local[0] = history.current();
+    f.sizes.sizeChanged(history);
+  };
+  auto blocked = [&] {
+    expect(f.sizes.prepared(hot) && !f.reserve(hot, 4 * page), "premature sibling growth");
+  };
+  blocked();
+  failover(wait, 3, 1);
+  {
+    SizeHistory::Change rollback(history, page, 2);
+    blocked();
+    rejected([&] { SizeHistory::Change concurrent(history, page, 1); });
+  }
+  expect(history.current().through == 3 && history.current().pageCount == 3, "charged rollback");
+  SizeHistory::Change shrink(history, page, 2);
+  shrink.commit();
+  publish();
+  expect(f.used(root) == 3 * page && f.used(hot) == 4 * page, "confused current and possible sizes");
+  blocked();
+  // At this point the successor may see either prefix.
+  failover(wait, 3, 1);
+  failover(wait, 2, 1);
+  expect(!history.confirmed(hot, term, 4) && !history.confirmed(root, {1, 7}, 4) &&
+      !history.confirmed(root, term, 5), "foreign or future proof");
+  f.sizes.bindingChanged();
+  f.sizes.prepare().wait(wait);
+  blocked();
+  expect(history.confirmed(root, term, 4), "missed recovery progress");
+  publish();
+  expect(!history.confirmed(root, term, 4) && !history.confirmed(root, term, 3),
+      "duplicate or regressing proof");
+  expect(f.reserve(hot, 4 * page) && !f.reserve(hot, 4 * page) && f.held == page,
+      "did not release one page exactly once");
+  failover(wait, 2, 1);
+  failover(wait, 2, 2);
+  // A missing slot forces a complete reinstall, retaining the live hold.
+  f.committed.erase(0);
+  publish();
+  expect(!f.sizes.prepared(hot), "continued after losing an account slot");
+  f.sizes.prepare().wait(wait);
+  expect(!f.reserve(hot, 4 * page) && f.held == page, "rescan overwrote a live reservation");
+}
+
+void staleDelivery(kj::WaitScope& wait) {
+  Fixture f;
+  f.sizes.prepare().wait(wait);
+  auto before = f.committed;
+  SizeHistory foreign({{unrelated, 0}, term, 4, 3, page, 1});
+  SizeHistory old({root, {1, 7}, 4, 3, page, 1});
+  f.sizes.sizeChanged(foreign);
+  f.sizes.sizeChanged(old);
+  expect(f.committed == before && f.sizes.prepared(root), "stale stream changed the live account");
+  f.live = false;
+  SizeHistory current({root, term, 4, 3, page, 1});
+  f.sizes.sizeChanged(current);
+  f.live = true;
+  expect(f.committed == before && !f.sizes.prepared(root), "updated after losing authority");
+}
+
+void intermediate(kj::WaitScope& wait) {
+  Fixture f;
+  SizeHistory history({root, term, 3, 2, page, 2});
+  f.local[0] = history.current();
+  auto gate = kj::newPromiseAndFulfiller<void>();
+  f.answer = [&] { return kj::mv(gate.promise); };
+  auto pending = f.sizes.prepare();
+  expect(!pending.poll(wait), "missing delayed size scan");
+  for (auto count: {3u, 2u}) {
+    SizeHistory::Change change(history, page, count);
+    change.commit();
+    f.local[0] = history.current();
+    f.sizes.sizeChanged(history);
+  }
+  gate.fulfiller->fulfill();
+  rejected([&] { pending.wait(wait); });
+  expect(!f.installs && !f.sizes.prepared(hot), "installed the pre-growth view");
+  f.answer = [] { return kj::READY_NOW; };
+  f.sizes.prepare().wait(wait);
+  expect(f.committed.at(0) == DatabaseCharge{2 * page, 3 * page} &&
+      !f.reserve(hot, 7 * page), "skipped a larger intermediate prefix");
+  expect(history.confirmed(root, term, 3), "missed intermediate proof");
+  f.sizes.sizeChanged(history);
+  expect(!f.reserve(hot, 7 * page), "lost the confirmed intermediate size");
+  expect(history.confirmed(root, term, 4), "missed final proof");
+  f.sizes.sizeChanged(history);
+  expect(f.reserve(hot, 7 * page), "retained impossible prefixes");
+}
+
+void differentPageSizes() {
+  // Fewer pages can still mean a larger database. Keep the old size in
+  // bytes even across two page-size changes and a reset.
+  SizeHistory history({root, term, 4, 3, 4096, 3});
+  SizeHistory::Change large(history, 16384, 1);
+  large.commit();
+  SizeHistory::Change small(history, 512, 6);
+  small.commit();
+  expect(history.current().charge() == DatabaseCharge{3072, 16384}, "compared page counts");
+  expect(history.confirmed(root, term, 4) &&
+      history.current().charge() == DatabaseCharge{3072, 16384}, "lost larger page size");
+  SizeHistory::Change reset(history, 512, 0);
+  reset.commit();
+  expect(history.confirmed(root, term, 5) &&
+      history.current().charge() == DatabaseCharge{0, 3072}, "reset credited before recovery");
+  expect(history.confirmed(root, term, 6) &&
+      history.current().charge() == DatabaseCharge{0, 0}, "did not settle reset");
+  rejected([&] { SizeHistory::Change invalid(history, 513, 1); });
+}
+
+void prefixes() {
+  // Five possible page counts at each of five positions. Compare each
+  // successive recovery floor with every prefix that can still be chosen.
+  for (unsigned sequence = 0; sequence < 3125; ++sequence) {
+    auto digits = sequence;
+    std::array<uint32_t, 5> counts;
+    for (auto& n: counts) {
+      n = digits % 5;
+      digits /= 5;
+    }
+    SizeHistory history({root, term, 2, 1, page, counts.front()});
+    for (size_t i = 1; i < counts.size(); ++i) {
+      SizeHistory::Change change(history, page, counts[i]);
+      change.commit();
+      change.commit();
+    }
+    for (size_t i = 0; i < counts.size(); ++i) {
+      if (i) expect(history.confirmed(root, term, i + 1), "lost a prefix advance");
+      auto largest = *std::max_element(counts.begin() + i, counts.end());
+      expect(history.current().through == counts.size() &&
+          history.current().charge() == DatabaseCharge{counts.back() * page, largest * page},
+          "wrong maximum at takeover");
+    }
+  }
+  rejected([&] { SizeHistory unresolved({root, term, 1, 2, page, 2, 3 * page}); });
+  rejected([&] {
+    SizeHistory end({root, term, 1, UINT64_MAX, page, 2, 2 * page});
+    SizeHistory::Change wrap(end, page, 1);
+  });
+}
+
 void incomplete(kj::WaitScope& wait) {
-  for (unsigned fault = 0; fault < 11; ++fault) {
+  for (unsigned fault = 0; fault < 14; ++fault) {
     Fixture f;
     f.oldPages = 0;
     if (fault == 0) f.tenantBound = false;
     if (fault == 1) f.listingFails = true;
     if (fault == 9) f.local[0].pageSize = 513;
     if (fault == 10) f.local.push_back(f.local[0]);
+    if (fault == 11) f.local[0].recoverableBytes.reset();
+    if (fault == 12) f.local[0].recoverableBytes = page;
+    if (fault == 13) {
+      f.local[0].answeredCut = 3;
+      f.local[0].recoverableBytes = 3 * page;
+    }
     if (fault == 2) f.answer = []() -> kj::Promise<void> { return KJ_EXCEPTION(FAILED, "unresolved deletion"); };
     f.alter = [&](DatabaseSize& size) {
       if (fault == 3) size.answeredCut = 0;
@@ -257,7 +441,7 @@ void incomplete(kj::WaitScope& wait) {
   Fixture f;
   f.oldPages = 0;
   f.sizes.prepare().wait(wait);
-  expect(f.sizes.prepared(cold) && f.committed.at(2) == 0, "cut at one did not establish an empty sibling");
+  expect(f.sizes.prepared(cold) && f.committed.at(2).currentBytes == 0, "cut at one did not establish an empty sibling");
   f.live = false;
   expect(!f.sizes.prepared(root), "continued to grow after losing ownership");
 }
@@ -272,4 +456,9 @@ int main() {
   superseded(wait);
   deletion(wait);
   incomplete(wait);
+  shrink(wait);
+  staleDelivery(wait);
+  intermediate(wait);
+  differentPageSizes();
+  prefixes();
 }
