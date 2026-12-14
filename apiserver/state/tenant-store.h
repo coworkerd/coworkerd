@@ -35,6 +35,9 @@ struct Revision {
   state::Change change;
 };
 using Edit = std::function<Revision(const state::Manifest&)>;
+// nullopt accepts the current base without any publication. Returning a
+// Revision still requests a write, even if its manifest equals the base.
+using ConditionalEdit = std::function<std::optional<Revision>(const state::Manifest&)>;
 struct StoredCode {
   state::CodeObject content;
   uint64_t ageMs;  // store clock, from the very read that supplied content
@@ -202,7 +205,7 @@ public:
   // success.
   // Across restart the next write repairs claims and nodes recheck state.
   // The change list cannot deduplicate arbitrary edits.
-  kj::Promise<CommitResult> commit(std::string tenantId, Edit, std::optional<Publication>& attempt);
+  kj::Promise<CommitResult> commit(std::string tenantId, ConditionalEdit, std::optional<Publication>& attempt);
   // For NamespaceStore::removeFromManifest only after §9 step 4 has
   // purged data and aborted unfinished uploads. The caller owns that
   // proof. A deletion mark alone is insufficient. Release just this id

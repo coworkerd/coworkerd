@@ -89,41 +89,74 @@ void requireSame(const data::RestoreIO::Reservation& expected, const RestoreBind
 
 }  // namespace
 
-kj::Promise<RestoreBinding> reserveRestore(TenantStore& store, state::NamespaceReader& reader,
-    RestoreOperation op, SelectRestore select, std::optional<data::RestoreIO::Reservation> expected) {
-  KJ_REQUIRE(tenantName(op.name) && state::validRestoreOperationId(op.operationId), "invalid restore request");
-  if (auto point = std::get_if<data::Bookmark>(&op.requested)) intent(op, *point);
-  auto base = co_await current(store, op.tenantId);
-  auto existing = lookup(base, op);
-  if (!existing) {
-    KJ_REQUIRE(!expected, "restore binding no longer exists");
+kj::Promise<RestoreBinding> RestoreReservations::publish(Pending& work, SelectRestore select) {
+  const auto& op = work.op;
+  auto& attempt = work.publication;
+  state::RestoreIntent saved;
+  if (attempt) {
+    // Only TenantStore can prove loss. Resume its exact bytes and change
+    // position, even if history has moved or the first PUT is still in flight.
+    saved = *attempt->revision.manifest.databases.at(op.name).restore;
+  } else {
+    auto base = co_await current(store, op.tenantId);
+    if (auto existing = lookup(base, op)) co_return std::move(*existing);
     admit(base, op);
     co_await checkDatabase(reader, op.source.object.namespaceId, op.tenantId);
     auto selected = co_await select(op.source, op.requested);
-    KJ_REQUIRE(selected.has_value() && selected->sourceNamespaceId == op.source.object.namespaceId &&
-        selected->requested == op.requested, "restore point unavailable");
-    auto saved = intent(op, selected->resolved);
-    std::optional<Publication> attempt;
-    auto result = co_await store.commit(op.tenantId, [&](const state::Manifest& latest) {
-      // Another writer can win while selection or registration is pending.
-      // Carry its exact binding on rebase, even if history has advanced.
-      Revision edit{latest};
-      if (lookup(latest, op)) return edit;
-      admit(latest, op);
-      // TenantStore replaces this placeholder with a fresh, registered
-      // random id on every preparation against a new base (§6.1).
-      auto slot = state::randomNamespaceId();
-      edit.manifest.databases[op.name] = {{slot, latest.revision + 1, "restoring", 1024}, saved};
-      edit.registrations.push_back({slot, op.tenantId, state::NamespaceRegistration::DATABASE, 1024, 0});
-      return edit;
-    }, attempt);
-    // A late create has no authoritative result. Never expose the proposal,
-    // including its registration, to the copy path.
-    if (auto committed = std::get_if<state::Manifest>(&result)) existing = lookup(*committed, op);
-    else existing = lookup(co_await current(store, op.tenantId), op);
-    KJ_REQUIRE(existing.has_value(), "restore reservation unconfirmed");
+    if (!selected) {
+      // A concurrent restore may have finished before source expiry.
+      auto winner = lookup(co_await current(store, op.tenantId), op);
+      KJ_REQUIRE(winner.has_value(), "restore point unavailable");
+      co_return std::move(*winner);
+    }
+    KJ_REQUIRE(selected->sourceNamespaceId == op.source.object.namespaceId &&
+        selected->requested == op.requested, "different restore request");
+    saved = intent(op, selected->resolved);
   }
-  if (expected) requireSame(*expected, *existing);
+
+  auto result = co_await store.commit(op.tenantId, [&](const state::Manifest& latest) -> std::optional<Revision> {
+    // An existing binding needs no new revision, even on a rebase.
+    if (lookup(latest, op)) return std::nullopt;
+    admit(latest, op);
+    Revision edit{latest};
+    // TenantStore draws the actual id only against this base (§6.1).
+    auto slot = state::randomNamespaceId();
+    edit.manifest.databases[op.name] = {{slot, latest.revision + 1, "restoring", 1024}, saved};
+    edit.registrations.push_back({slot, op.tenantId, state::NamespaceRegistration::DATABASE, 1024, 0});
+    return edit;
+  }, attempt);
+  attempt.reset();
+  // LateRevision permits a current-state lookup only, never another edit.
+  auto committed = std::get_if<state::Manifest>(&result);
+  auto existing = committed ? lookup(*committed, op) : lookup(co_await current(store, op.tenantId), op);
+  KJ_REQUIRE(existing.has_value(), "restore reservation unconfirmed");
+  co_return std::move(*existing);
+}
+
+kj::Promise<RestoreBinding> RestoreReservations::reserve(RestoreOperation op, SelectRestore select,
+    std::optional<data::RestoreIO::Reservation> expected) {
+  KJ_REQUIRE(apiName(op.name) && state::validRestoreOperationId(op.operationId), "invalid restore request");
+  if (auto point = std::get_if<data::Bookmark>(&op.requested)) intent(op, *point);
+  std::optional<RestoreBinding> existing;
+  if (expected) {
+    existing = lookup(co_await current(store, op.tenantId), op);
+    KJ_REQUIRE(existing.has_value(), "restore binding no longer exists");
+    requireSame(*expected, *existing);
+  } else {
+    auto key = std::pair{op.tenantId, op.operationId};
+    auto [it, inserted] = pending.try_emplace(key, Pending{op});
+    auto& work = it->second;
+    KJ_REQUIRE(inserted || work.op == op, "different pending restore request");
+    // The last waiter cancels the outstanding call. Keep the publication
+    // only if a create or its confirmation still needs to be resolved.
+    KJ_DEFER(if (work.active.expired() && !work.publication) pending.erase(it));
+    auto flight = work.active.lock();
+    if (!flight) {
+      flight = std::make_shared<kj::ForkedPromise<RestoreBinding>>(publish(work, std::move(select)).fork());
+      work.active = flight;
+    }
+    existing = co_await flight->addBranch();
+  }
   co_await checkDatabase(reader, existing->reservation.target.object.namespaceId, op.tenantId);
   // Activation, abandonment or reuse may have raced the registration check.
   auto verified = lookup(co_await current(store, op.tenantId), op);

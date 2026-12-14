@@ -78,10 +78,13 @@ struct Names final: NamespaceStore {
     return draws.back();
   }
   kj::Promise<bool> registerOnce(NamespaceRegistration r) override {
-    bool inserted = entries.emplace(r.namespaceId, r).second;
-    if (loseRegistration) lateRegistration = [this, r] { entries.emplace(r.namespaceId, r); };
-    KJ_REQUIRE(!std::exchange(loseRegistration, false), "lost registration reply");
-    co_return inserted;
+    if (std::exchange(loseRegistration, false)) {
+      lateRegistration = [this, r] {
+        check(entries.emplace(r.namespaceId, r).second, "late registration already present");
+      };
+      KJ_FAIL_REQUIRE("lost registration reply before delivery");
+    }
+    co_return entries.emplace(r.namespaceId, r).second;
   }
   kj::Promise<void> markDeleting(NamespaceRegistration) override { KJ_UNREACHABLE; }
   kj::Promise<void> markDeletedOnce(NamespaceDeletion) override { KJ_UNREACHABLE; }
@@ -100,6 +103,9 @@ struct Bucket final: TenantStorage {
   std::map<uint64_t, std::string> revisions;
   bool removed = false, loseReply = false, offline = false;
   unsigned computations = 0, selections = 0;
+  bool delayCreate = false;
+  std::vector<std::string> puts;
+  std::function<bool()> deliver;
   std::function<void()> beforeCreate, afterCreate;
   std::function<void()> late;
 
@@ -184,6 +190,11 @@ struct Bucket final: TenantStorage {
   kj::Promise<CreatedRevision> createRevision(ManifestKey k, std::string bytes) override {
     if (beforeCreate) std::exchange(beforeCreate, {})();
     auto create = [this, rev = *k.revision, bytes] { return revisions.emplace(rev, bytes).second; };
+    puts.push_back(bytes);
+    if (std::exchange(delayCreate, false)) {
+      deliver = create;
+      KJ_FAIL_REQUIRE("lost revision reply before delivery");
+    }
     late = create;
     bool won = create();
     if (afterCreate) std::exchange(afterCreate, {})();
@@ -198,14 +209,21 @@ struct Bucket final: TenantStorage {
 
 struct Client {
   Bucket& b;
+  ManifestLimits limits{};
   Neighbours other;
-  TenantStore store{b, b.names, other, other, {std::string(16, 'b'), 1}, {}, other};
+  TenantStore store{b, b.names, other, other, {std::string(16, 'b'), 1}, limits, other};
+  RestoreReservations reservations{store, b.names};
   data::Bookmark point = first;
+  std::function<void()> onSelection;
   kj::Promise<RestoreBinding> reserve(RestoreOperation op = request,
       std::optional<data::RestoreIO::Reservation> expected = {}) {
-    return reserveRestore(store, b.names, std::move(op), [this](data::Database db, RestorePoint requested)
+    return reservations.reserve(std::move(op), [this](data::Database db, RestorePoint requested)
         -> kj::Promise<std::optional<data::RestoreRequest>> {
       ++b.selections;
+      if (onSelection) {
+        std::exchange(onSelection, {})();
+        co_return std::nullopt;
+      }
       co_return data::RestoreRequest{db.object.namespaceId, requested, point};
     }, std::move(expected));
   }
@@ -343,12 +361,134 @@ void rebase(kj::WaitScope& wait) {
     refuses(writer.reserve(), wait, "exposed a candidate without a read-back");
     late.offline = false;
     auto deliver = std::move(late.late);
+    if (!win) {
+      refuses(writer.reserve(), wait, "recomputed a late revision without a binding");
+      check(late.puts.size() == 1 && late.names.draws.size() == 1, "late resolution published again");
+    }
     auto retry = writer.reserve().wait(wait);
     deliver();
     auto bound = retry.reservation.target.object.namespaceId;
     check((bound == late.names.draws.front()) == win && late.latest().databases.at("copy").id == bound &&
         writer.reserve().wait(wait).reservation.target == retry.reservation.target,
         "late create changed the committed result");
+  }
+}
+
+// The first PUT is still in flight when the read-back reports absence.
+// Deliver it immediately before or after the second PUT reaches the bucket.
+void unresolved(kj::WaitScope& wait) {
+  for (bool registration: {false, true}) {
+    for (bool originalFirst: {false, true}) {
+      Bucket b;
+      Client c{b};
+      if (registration) {
+        b.names.loseRegistration = true;
+        refuses(c.reserve(), wait, "returned a delayed registration");
+        check(b.names.draws.size() == 1 && !b.names.entries.contains(b.names.draws[0]) &&
+            b.puts.empty(), "registration already visible");
+      }
+      check(b.computations == unsigned(registration), "wrong preparation count before first PUT");
+      b.delayCreate = true;
+      refuses(c.reserve(), wait, "returned a delayed revision");
+      auto id = b.names.draws.back();
+      check(b.revisions.size() == 1 && b.puts.size() == 1 && b.names.entries.contains(id),
+          "first create already visible");
+      ++c.point.through;
+      if (originalFirst) b.beforeCreate = [&] { check(b.deliver(), "original did not win"); };
+      auto r = c.reserve().wait(wait);
+      if (!originalFirst) check(!b.deliver(), "late delivery replaced the retry");
+      check(b.puts.size() == 2, "did not resend the absent revision");
+      check(b.puts[0] == b.puts[1] && b.revisions.at(2) == b.puts[0], "changed unresolved bytes");
+      check(b.computations == 1 + registration, "recomputed unresolved revision");
+      check(b.selections == 1 + registration, "reselected unresolved point");
+      check(b.names.draws.size() == 1 + registration, "replaced pending registration");
+      check(r.reservation.target.object.namespaceId == id && r.reservation.resolved == first,
+          "returned the wrong retry binding");
+      if (registration) {
+        b.names.lateRegistration();
+        auto orphan = b.names.draws.front();
+        check(orphan != id && b.names.entries.size() == 3 && b.names.entries.at(orphan).namespaceId == orphan &&
+            b.names.entries.at(id).namespaceId == id, "lost late or selected registration");
+      }
+      auto again = c.reserve().wait(wait);
+      check(again.reservation.target == r.reservation.target && again.reservation.resolved == first &&
+          b.latest().databases.at("copy").id == id && b.puts.size() == 2 && b.selections == 1 + registration,
+          "late delivery changed the next retry");
+    }
+  }
+}
+
+void namesAndExpiry(kj::WaitScope& wait) {
+  for (auto name: {"routes", "generation"}) {
+    Bucket b;
+    auto op = request;
+    op.name = name;
+    Client writer{b};
+    auto fresh = writer.reserve(op).wait(wait);
+    auto id = fresh.reservation.target.object.namespaceId;
+    b.activate(name, id);
+    Client retry{b};
+    auto done = retry.reserve(op).wait(wait);
+    check(!fresh.active && done.active && done.reservation.target == fresh.reservation.target &&
+        b.selections == 1 && b.puts.size() == 1, "database name rejected or reselected");
+  }
+  for (bool winner: {false, true}) {
+    Bucket b;
+    Client a{b};
+    auto op = request;
+    op.requested = first;
+    auto id = std::string(64, 'e');
+    a.onSelection = [&] {
+      if (!winner) return;
+      b.names.entries[id] = {id, "org", NamespaceRegistration::DATABASE, 1024, 2};
+      b.edit([&](Manifest& m) {
+        RestorePosition p{source.object.objectId, 0, first.through, first.checksum, first.imageSha256};
+        m.databases[op.name] = {{id, m.revision, "restoring", 1024}, RestoreIntent{op.operationId, sourceId, p, p}};
+      });
+      b.activate(op.name, id);
+    };
+    if (winner) {
+      auto done = a.reserve(op).wait(wait);
+      check(done.active && done.reservation.target.object.namespaceId == id &&
+          done.reservation.resolved == first, "missed receipt during selection");
+    } else {
+      refuses(a.reserve(op), wait, "restored a missing point without a receipt");
+    }
+    check(b.selections == 1 && b.puts.empty() && b.names.draws.empty(), "expiry published a reservation");
+  }
+}
+
+void exactWinner(kj::WaitScope& wait) {
+  for (auto mode: {"exact", "releaseOnRead", "releaseOnWrite"}) {
+    Bucket b;
+    while (b.latest().revision < 8) b.edit([](Manifest&) {});
+    auto winner = b.latest();
+    winner.revision = 9;
+    auto id = std::string(64, 'e');
+    RestorePosition p{source.object.objectId, 0, first.through, first.checksum, first.imageSha256};
+    winner.databases["copy"] = {{id, 9, "restoring", 1024}, RestoreIntent{request.operationId, sourceId, int64_t{30}, p}};
+    auto bytes = encodeManifest(winner, {});
+    winner.revision = 10;
+    check(encodeManifest(winner, {}).size() == bytes.size() + 1, "wrong manifest boundary");
+    std::string_view race(mode);
+    Client c{b, race == "exact" ? ManifestLimits{bytes.size()} : ManifestLimits{}};
+    auto release = [&] { b.abandon("copy"); b.purge("copy"); };
+    b.beforeCreate = [&] {
+      b.names.entries[id] = {id, "org", NamespaceRegistration::DATABASE, 1024, 2};
+      b.revisions.emplace(9, bytes);
+      if (race == "releaseOnRead") b.names.onRead = release;
+      if (race == "releaseOnWrite") b.beforeCreate = release;
+    };
+    if (race == "releaseOnRead") {
+      refuses(c.reserve(), wait, "returned the winner after purge");
+      check(!b.latest().databases.contains("copy"), "release did not race verification");
+    } else {
+      auto result = c.reserve().wait(wait);
+      check(result.reservation.target.object.namespaceId == id && b.latest().revision == 9,
+          "published over the winning revision");
+    }
+    check(b.computations == 1 && b.puts.size() == 1 && b.names.draws.size() == 1,
+        "retried the edit after observing the winner");
   }
 }
 
@@ -473,7 +613,12 @@ void schedules(kj::WaitScope& wait) {
       }
       attempt(request, false);
       auto saved = b.latest();
-      if (delayed) delayed();
+      if (delayed) {
+        delayed();
+        if (lost & 1) {
+          for (const auto& id: b.names.draws) check(b.names.entries.contains(id), "missing late registration");
+        }
+      }
       check(saved == b.latest(), "late create replaced the winner");
       auto x = saved.databases.find("copy");
       if (x != saved.databases.end() && x->second.status != "deleting") {
@@ -551,7 +696,7 @@ void exchangePages(kj::WaitScope& wait) {
   {
     Client writer{b};
     History history;
-    refuses(reserveRestore(writer.store, b.names, request, [&](Database db, RestorePoint wanted) {
+    refuses(writer.reservations.reserve(request, [&](Database db, RestorePoint wanted) {
       return selectRestore(history, history.rules, db, wanted, 100);
     }), wait, "reported a destination after losing the write and read-back");
     check(history.streams == 1 && b.offline, "lost reply did not follow a real lookup and create");
@@ -566,7 +711,7 @@ void exchangePages(kj::WaitScope& wait) {
       changed->resolved.imageSha256 != first.imageSha256, "replacement did not exchange pages");
   later.now = 120;
   Client retry{b};
-  auto binding = reserveRestore(retry.store, b.names, request, {}).wait(wait);
+  auto binding = retry.reservations.reserve(request, {}).wait(wait);
   check(!binding.active && binding.reservation.resolved == first && b.names.draws.size() == 1 &&
       binding.reservation.target.object.namespaceId == b.names.draws.front(), "lost saved image identity");
   auto reopened = selectRestore(later, later.rules, source, binding.reservation.resolved, 100).wait(wait);
@@ -599,6 +744,9 @@ int main() {
   kj::WaitScope wait(loop);
   try {
     admission(wait);
+    unresolved(wait);
+    exactWinner(wait);
+    namesAndExpiry(wait);
     restart(wait);
     receipts(wait);
     rebase(wait);

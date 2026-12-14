@@ -4,6 +4,8 @@
 #include "../../node/data/restore.h"
 
 #include <functional>
+#include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <variant>
@@ -17,6 +19,7 @@ struct RestoreOperation {
   std::string tenantId, name, operationId;
   data::Database source;
   RestorePoint requested;
+  bool operator==(const RestoreOperation&) const = default;
 };
 using SelectRestore = std::function<kj::Promise<std::optional<data::RestoreRequest>>(
     data::Database, RestorePoint)>;
@@ -27,10 +30,30 @@ struct RestoreBinding {
   bool active;
 };
 
-// Pass expected when resuming work already tied to one destination. If the
-// name or operation has since been released, only a new request may use it.
-// The caller rechecks this binding before activation. No copy starts here.
-kj::Promise<RestoreBinding> reserveRestore(TenantStore&, state::NamespaceReader&,
-    RestoreOperation, SelectRestore, std::optional<data::RestoreIO::Reservation> expected = {});
+// Keep one of these with the tenant writer on its event loop. Only an
+// outstanding edit needs process-local state. A new writer recovers the
+// binding from the manifest, never from a proposed destination.
+class RestoreReservations {
+public:
+  RestoreReservations(TenantStore& store, state::NamespaceReader& reader): store(store), reader(reader) {}
+  RestoreReservations(const RestoreReservations&) = delete;
+
+  // Pass expected when resuming work already tied to one destination. If the
+  // name or operation has since been released, only a new request may use it.
+  // The caller rechecks this binding before activation. No copy starts here.
+  kj::Promise<RestoreBinding> reserve(RestoreOperation, SelectRestore,
+      std::optional<data::RestoreIO::Reservation> expected = {});
+
+private:
+  TenantStore& store;
+  state::NamespaceReader& reader;
+  struct Pending {
+    RestoreOperation op;
+    std::optional<Publication> publication;
+    std::weak_ptr<kj::ForkedPromise<RestoreBinding>> active;
+  };
+  std::map<std::pair<std::string, std::string>, Pending> pending;
+  kj::Promise<RestoreBinding> publish(Pending&, SelectRestore);
+};
 
 }  // namespace coworkerd::control

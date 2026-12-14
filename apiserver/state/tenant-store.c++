@@ -568,7 +568,7 @@ struct TenantStore::State {
   const state::ContentGraph& graph;
 
   // An ordinary edit, invalid ids for §6.1, or one completed purge for §9.
-  using Operation = std::variant<Edit, std::set<std::string>, state::NamespaceRegistration>;
+  using Operation = std::variant<ConditionalEdit, std::set<std::string>, state::NamespaceRegistration>;
   kj::Promise<std::optional<CommitResult>> write(const std::string& id, Operation operation,
       std::optional<Publication>& attempt);
 
@@ -668,7 +668,7 @@ kj::Promise<std::optional<CommitResult>> TenantStore::State::write(const std::st
       }
     } else {
       Revision proposal;
-      if (auto edit = std::get_if<Edit>(&operation)) {
+      if (auto edit = std::get_if<ConditionalEdit>(&operation)) {
         bool reload = false;
         for (auto& [host, pair]: base.hostnames) {
           KJ_REQUIRE(pair.sequence > 0, "missing original claim sequence");
@@ -680,7 +680,9 @@ kj::Promise<std::optional<CommitResult>> TenantStore::State::write(const std::st
           reload = true;
         }
         if (reload) continue;
-        proposal = (*edit)(base);
+        auto edited = (*edit)(base);
+        if (!edited) co_return CommitResult{std::move(base)};
+        proposal = std::move(*edited);
         checkTransition(base, proposal);
       } else if (auto invalid = std::get_if<std::set<std::string>>(&operation)) {
         proposal = withdrawInvalid(base, *invalid);
@@ -744,7 +746,7 @@ kj::Promise<std::optional<CommitResult>> TenantStore::State::write(const std::st
   co_return std::nullopt;
 }
 
-kj::Promise<CommitResult> TenantStore::commit(std::string id, Edit edit, std::optional<Publication>& attempt) {
+kj::Promise<CommitResult> TenantStore::commit(std::string id, ConditionalEdit edit, std::optional<Publication>& attempt) {
   auto& s = *state;
   if (auto done = co_await s.write(id, std::move(edit), attempt)) co_return std::move(*done);
 
