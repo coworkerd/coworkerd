@@ -34,6 +34,12 @@ async function trace(kind, { rebuild = false, prefix = false } = {}) {
       barriers.observe(broken('listing'), { ...current, scan, ranges: [[1n, 1n], [3n, 3n]] });
     }
     barriers.clientResult(broken('result'), { error: 'gap' });
+    const empty = operation => step(operation, 'empty');
+    barriers.observe(empty('first-open'), { ...current, trigger: 'request' });
+    barriers.observe(empty('cut-answer'), { ...current, start: 1n });
+    barriers.observe(empty('serve'), { ...current, source: 'empty', pages: [] });
+    barriers.observe(empty('commit'), { ...current, number: 1n });
+    barriers.clientResult(empty('result'), null);
     const database = prefix ? 'alarm' : 'root';
     const record = (operation, data) => barriers.observe(step(operation, database), { ...current, ...data });
     record('first-open', { trigger: prefix ? 'alarm' : 'request' });
@@ -42,12 +48,12 @@ async function trace(kind, { rebuild = false, prefix = false } = {}) {
       record('read', { key: 'suffix', begin: 120, end: 140 });
       record('read', { key: 'suffix', begin: 105, end: 123 });
     }
-    const cut = step('cut-answer', database);
+    const cut = step('cut-create', database);
     const gate = barriers.hold(cut);
     const answer = barriers.afterWrite(cut, async () => ({ ...current, start: prefix ? 3n : 2n }));
     await gate.reached;
     gate.release();
-    await answer;
+    record('cut-answer', await answer);
     record('serve', { source: rebuild ? 'bucket' : 'local', pages: prefix ? [c] : [a, b] });
     record('commit', { number: prefix ? 3n : 2n });
     barriers.clientResult(step('result', database), 'stored value');
@@ -95,6 +101,11 @@ test('matching image requires a cut, exact pages, next commit and no page downlo
   assert.throws(() => check(change(events, 'cut-answer', () => [])), /expected one cut-answer/);
   assert.throws(() => check(change(events, 'cut-answer', e => ({ ...e, sequence: 99 }))), /must precede/);
   assert.throws(() => check(replace('cut-answer', { start: 1n })), /cut boundary/);
+  assert.throws(() => check(events.filter(e => e.action !== 'release')), /cut reply still held/);
+  const held = events.find(e => e.step.operation === 'cut-create' && e.action === 'reach');
+  assert.throws(() => check(change(events, 'cut-answer', e => ({ ...e, sequence: held.sequence }))), /must precede/);
+  assert.throws(() => check(change(events, 'first-open', e => ({ ...e, step: { ...e.step, case: 'other' } }))),
+    /wrong restart case/);
   assert.throws(() => check(change(events, 'result', e => ({ ...e, action: 'observe' }))), /client/);
   checkCold(events, 'cold');
   assert.throws(() => checkCold(change(events, 'first-open', e => ({ ...e, step: { ...e.step, position: 'cold' } })),
@@ -141,9 +152,13 @@ test('foreign directory refuses startup before reuse', () => withBarriers('forei
   assert.throws(() => checkForeign(rows, node), /work before refusal/);
 }));
 
-test('a repeated gap must fail the request', async () => {
+test('a repeated gap fails while an empty directory starts at one', async () => {
   const events = await trace('process');
   const owner = checkRestart(events, 'shard', 'process');
+  const empty = { database: 'empty', files: [], result: null, trigger: 'request' };
+  checkOpen(events, owner, empty);
+  assert.throws(() => checkOpen(change(events, 'commit', e =>
+    ({ ...e, detail: { ...e.detail, number: 2n } })), owner, empty), /next commit/);
   const check = rows => checkBroken(rows, owner, 'broken', 'gap');
   check(events);
   assert.throws(() => check(change(events, 'result', e => ({ ...e, detail: { value: '' } }))), /error/);

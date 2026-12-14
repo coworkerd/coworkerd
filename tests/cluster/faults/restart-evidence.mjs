@@ -50,7 +50,8 @@ export function checkRestart(events, shard, kind) {
   assert.ok(old.detail.pending && upload.detail.key === old.detail.pending, 'unrelated upload');
   assert.equal(open.detail.instance, start.detail.instance);
   assert.equal(open.detail.term, term + 1n, 'intervening or stale term');
-  return { node, instance: start.detail.instance, term: open.detail.term, kind, sequence: open.sequence };
+  return { node, instance: start.detail.instance, term: open.detail.term, kind, sequence: open.sequence,
+    caseName: open.step.case };
 }
 
 // A header, index or trailer GET can verify a position without fetching
@@ -91,10 +92,20 @@ export function checkOpen(events, owner, { database, trigger, files, position, l
   const client = one(rows, 'result');
   assert.equal(client.action, 'client');
   assert.deepEqual(client.detail, result, 'client result');
+  assert.ok(rows.every(e => e.step.case === owner.caseName), 'wrong restart case');
   assert.equal(first.detail.trigger, trigger);
   assert.equal(client.step.attempt, first.step.attempt, 'unrelated client attempt');
   assert.ok(first.sequence > owner.sequence, 'opened before term');
   ordered(first, cut, serve, commit);
+  // A completed store create may still have its reply held. The service
+  // boundary follows delivery to the returning process.
+  const create = events.filter(e => e.step.case === owner.caseName && e.step.position === database &&
+    e.step.operation === 'cut-create' && e.step.node === owner.node && e.step.attempt === first.step.attempt);
+  if (create.some(e => e.action === 'hold')) {
+    const reply = create.find(e => e.action === 'release');
+    assert.ok(reply, 'cut reply still held');
+    ordered(reply, cut);
+  }
   ordered(serve, client);
   for (const { step, detail, action } of rows) {
     if (action === 'client') {
@@ -115,7 +126,8 @@ export function checkOpen(events, owner, { database, trigger, files, position, l
   const reads = rows.filter(e => e.step.operation === 'read');
   for (const read of reads) ordered(first, read, serve);
   checkReads(files, reads, reuse ? position.through : 0n);
-  assert.equal(serve.detail.source, reuse ? 'local' : 'bucket', 'wrong image source');
+  const source = files.length === 0 ? 'empty' : reuse ? 'local' : 'bucket';
+  assert.equal(serve.detail.source, source, 'wrong image source');
   assert.equal(cut.detail.start, history.next, 'cut boundary');
   assert.deepEqual(serve.detail.pages, history.pages, 'first served pages');
   assert.equal(commit.detail.number, history.next, 'next commit');
@@ -138,7 +150,7 @@ export function checkBroken(events, owner, database, error) {
   const first = one(rows, 'first-open');
   const client = one(rows, 'result');
   assert.ok(first.sequence > owner.sequence);
-  assert.ok(rows.every(e => e.step.node === owner.node && e.step.attempt === 1));
+  assert.ok(rows.every(e => e.step.case === owner.caseName && e.step.node === owner.node && e.step.attempt === 1));
   assert.equal(first.detail.trigger, 'request');
   for (const { detail, action } of rows) {
     if (action === 'client') continue;
