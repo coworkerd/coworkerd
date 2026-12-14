@@ -1047,6 +1047,34 @@ void boundedRecovery(kj::WaitScope& wait) {
   KJ_REQUIRE(log.activity().liveStreams == 0 && io.recoveryPages == 10);
 }
 
+void laterTick(kj::WaitScope& wait) {
+  for (bool full : {false, true}) {
+    for (auto page : {1u, 2u}) {
+      Fake io;
+      io.pageSizeLimit = page;
+      PartnerLog log("peer", io, 30000, io.limit, io);
+      auto object = onShard(tenantB.number);
+      object.namespaceId = tenantB.namespaceId;
+      Database other{object, 0};
+      confirmed(Record{1}.send(log, 0).wait(wait), 1);
+      confirmed(Record{1, other, old, tenantB.number}.send(log, 1).wait(wait), 1, other);
+      io.create.hold = true;
+      auto first = log.tick(90000);
+      KJ_REQUIRE(!first.poll(wait) && io.attempts.size() == 1 && io.attempts.front().database == db);
+      io.create.hold = false;
+      io.full = full;
+      auto next = log.tick(full ? 90000 : 90001);
+      KJ_REQUIRE(next.poll(wait));
+      next.wait(wait);
+      KJ_REQUIRE(io.bucket.size() == 1 && io.bucket.front().first.database == other);
+      KJ_REQUIRE(!first.poll(wait) && io.durable.size() == 1);
+      io.create.release();
+      first.wait(wait);
+      KJ_REQUIRE(io.bucket.size() == 2 && io.durable.empty() && io.attempts.size() == 2);
+    }
+  }
+}
+
 void queuedFinish(kj::WaitScope& wait) {
   for (bool notice : {false, true}) {
     Fake io;
@@ -2943,6 +2971,7 @@ int main() {
   canceledFinish(wait);
   boundedRecovery(wait);
   queuedFinish(wait);
+  laterTick(wait);
   targetAmongLiveStreams(wait);
   isolatedSettlement(wait);
   indexedDrains(wait);

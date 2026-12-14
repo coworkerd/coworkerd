@@ -231,6 +231,7 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
   Budget retained;
   UploadSlots recoveryUploads{limits.recoveryUploads}, finishUploads{limits.finishUploads};
   std::optional<kj::ForkedPromise<void>> scanning;
+  uint32_t extraScans = 0;
   std::map<StreamId, Stream> streams;
   uint64_t settlementVisits = 0;
   size_t pendingDiscards = 0;
@@ -814,7 +815,8 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
       co_await upload(id, stream, scoped);
   }
 
-  kj::Promise<void> drain(std::optional<PartnerScope> scope, uint64_t now, bool force) {
+  kj::Promise<void> drain(std::optional<PartnerScope> scope, uint64_t now, bool force,
+      bool spareOnly = false) {
     std::string cursor;
     std::exception_ptr failure;
     do {
@@ -823,6 +825,12 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
       kj::Vector<kj::Promise<void>> jobs;
       for (auto& entry : page.positions) {
         auto& pos = entry.durable;
+        if (spareOnly) {
+          if (!recoveryUploads.available) break;
+          auto it = streams.find({pos.database, pos.shard, pos.term});
+          if (it != streams.end() &&
+              (it->second.uploading || it->second.trimming || it->second.discarding)) continue;
+        }
         if (scope) {
           KJ_REQUIRE(scope->first.namespaceId == pos.database.object.namespaceId &&
               scope->first.number == pos.shard && scope->second == pos.term);
@@ -835,7 +843,7 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
         if (!failure) failure = std::current_exception();
       }
       cursor = std::move(page.next);
-    } while (!cursor.empty());
+    } while (!cursor.empty() && (!spareOnly || recoveryUploads.available));
     if (failure) std::rethrow_exception(failure);
   }
 
@@ -895,6 +903,15 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
     co_await drain({}, now, io.diskFull());
   }
 
+  kj::Promise<void> checkReady(uint64_t now) {
+    // Time and pressure can advance while an earlier page is suspended.
+    // Skip its busy rows. Bound the number of additional pages even if
+    // a trim or a deletion awaits disk before taking a publisher slot.
+    ++extraScans;
+    KJ_DEFER(--extraScans);
+    co_await drain({}, now, io.diskFull(), true);
+  }
+
   kj::Promise<void> tick(uint64_t now) {
     // The successor can finish with other partners and never ask again.
     // Rotate through stalled decisions so one failing term cannot consume
@@ -918,8 +935,10 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
     }
     // Never tie the next batch of fence retries to a departure upload.
     if (!stopping) {
-      if (scanning) jobs.add(scanning->addBranch());
-      else jobs.add(run(scanning.emplace(nullptr), [&] { return scan(now); }));
+      if (!scanning) jobs.add(run(scanning.emplace(nullptr), [&] { return scan(now); }));
+      else if (recoveryUploads.available && extraScans < limits.recoveryUploads)
+        jobs.add(checkReady(now));
+      else jobs.add(scanning->addBranch());
     } else if (!leaving) {
       tasks.add(leavePermanently());
     }
