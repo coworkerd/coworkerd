@@ -76,6 +76,10 @@ struct Connection {
   // further disconnects until the new term. A brief flap alone does
   // not vacate an incumbent's slot.
   bool vacated = false;
+  // While announcedStop is set, mark the notice as previously seen
+  // after its first decision, including on duplicate delivery. The
+  // sender stays unavailable but a later loss has its own timer.
+  bool priorNotice = false;
 };
 // Start immediately after the owner and wrap once. A released owner
 // still listed in the bucket has its ordinary position in this order.

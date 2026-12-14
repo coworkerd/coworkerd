@@ -622,6 +622,57 @@ void plans() {
   }
 }
 
+void mixedNotices(kj::WaitScope& wait) {
+  auto old = proposal(A, {"b", "c", "d"});
+  PartnerView notice{{A, B, C, D}, {{"b", true, true, 0}}, false, 100};
+  check(planPartners(old, notice).change == PartnerChange::KEEP, "B alone broke quorum");
+  for (uint64_t age : {1, 100, 101}) {
+    auto view = notice;
+    view.links.front().priorNotice = true;
+    view.links.front().unchangedMs = age + 1;
+    view.links.push_back({"c", false, false, age});
+    for (bool pending : {false, true}) {
+      view.writesPending = pending;
+      bool replace = pending && age > 100;
+      auto expected = replace ? PartnerChange::REPLACE : PartnerChange::KEEP;
+      check(planPartners(old, view).change == expected, "old stop waived C's timer");
+      auto duplicate = view;
+      duplicate.links.front().unchangedMs = 0;
+      check(planPartners(old, duplicate).change == expected, "duplicate notice changed the decision");
+      auto covered = view;
+      covered.writesPending = false;
+      check(planPartners(old, covered).change == PartnerChange::KEEP, "ignored bucket coverage");
+      auto back = view;
+      back.links.back() = {"c", true, false, 0};
+      check(planPartners(old, back).change == PartnerChange::KEEP, "C returned before the decision");
+    }
+    // Reverse the events. B's first notice now breaks quorum immediately.
+    auto reverse = view;
+    reverse.writesPending = false;
+    reverse.links.erase(reverse.links.begin());
+    check(planPartners(old, reverse).change == PartnerChange::KEEP, "C alone broke quorum");
+    reverse.links.push_back(notice.links.front());
+    auto plan = planPartners(old, reverse);
+    check(plan.change == PartnerChange::REPLACE && plan.partners == Strings{"d"},
+        "fresh stop waited for silence");
+  }
+
+  auto view = notice;
+  view.links.front().priorNotice = true;
+  view.links.push_back({"c", false, false, 100});
+  view.writesPending = true;
+  Bucket bucket;
+  bucket.seed(old);
+  Client owner(bucket);
+  auto next = proposal(A, {"d"}, &old);
+  next.nonce[0] = 'e';
+  check(changePartners(owner, owner, old, next, view).wait(wait).status == Takeover::SUPERSEDED &&
+      !owner.stopped, "prior notice drained the old term at equality");
+  view.links.back().unchangedMs++;
+  check(changePartners(owner, owner, old, next, view).wait(wait).status == Takeover::OPEN &&
+      bucket.terms.at(2) == next && owner.fenced(old), "stopping sender counted as available");
+}
+
 void membership(kj::WaitScope& wait) {
   Bucket bucket;
   Client client(bucket);
@@ -1955,6 +2006,7 @@ int main() {
     changes(wait);
     numericTokens();
     plans();
+    mixedNotices(wait);
     membership(wait);
     freshPolicy(wait);
     fewerEligiblePartners(wait);

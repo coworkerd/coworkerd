@@ -282,8 +282,8 @@ PartnerPlan plan(const TermRecord& term, std::span<const Member> members, std::s
   auto qualified = [lossMs](const Connection& link) {
     return (link.newToShard && !link.vacated) || link.unchangedMs >= lossMs;
   };
-  size_t expired = 0, unavailable = 0;
-  bool announced = false;
+  size_t excluded = 0, unavailable = 0;
+  bool freshStop = false;
   for (auto& id : current) {
     auto link = std::ranges::find(links, id, &Connection::nodeId);
     bool dropped = !present(members, id);
@@ -295,14 +295,19 @@ PartnerPlan plan(const TermRecord& term, std::span<const Member> members, std::s
       continue;
     }
     ++unavailable;
-    if (link != links.end() && link->announcedStop) announced = true;
     if (incumbent) silent.insert(id);
-    // A membership drop may have removed the connection timer itself.
-    // While a timer is available, use its actual duration.
-    if (link == links.end() ? dropped : !up(*link) && link->unchangedMs > lossMs) ++expired;
+    // Only a fresh notice can trigger an immediate change. Exclude
+    // its sender from every later count while the stop is in effect.
+    if (link != links.end() && link->announcedStop) {
+      freshStop |= !link->priorNotice;
+      ++excluded;
+    } else if (link == links.end() ? dropped : !up(*link) && link->unchangedMs > lossMs) {
+      // A membership drop may have removed the connection timer itself.
+      ++excluded;
+    }
   }
   bool replace = current.size() - unavailable < term.confirmations &&
-      (announced || (writesPending && current.size() - expired < term.confirmations));
+      (freshStop || (writesPending && current.size() - excluded < term.confirmations));
   PartnerPlan keep{PartnerChange::KEEP, term.partners, term.confirmations};
   if (members.empty()) return keep;
   auto count = quorum(members.size(), policy.partners).partners;
