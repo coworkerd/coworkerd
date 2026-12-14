@@ -88,10 +88,14 @@ struct Bucket {
   std::map<std::string, std::string> records{{registrationKey, encodeRegistration(original)}};
   std::set<std::string> objects;
   std::set<Upload> uploads;
+  std::map<std::string, std::string> starts;
+  void createStart(const std::string& name, std::string decision) {
+    if (objects.insert(name).second) starts.emplace(name, std::move(decision));
+  }
   uint64_t now = 1000, modified = 1000;
   std::map<std::string, ObjectResponse> faults;
   unsigned pageSize = 1;
-  bool emptyCycle = false;
+  bool emptyCycle = false, rejectGoneCursor = false;
   std::string scanPrefix = prefix;
   unsigned sent = 0, announcements = 0;
   enum Cycle { NONE, OBJECTS, UPLOADS } cycle = NONE;
@@ -141,6 +145,10 @@ struct Bucket {
   kj::Promise<MultipartPage> listMultipartPage(std::string root, std::string name, std::string uploadId) {
     check(root == scanPrefix, "wrong upload prefix");
     MultipartPage page{};
+    if (rejectGoneCursor && !name.empty() && !uploads.contains({name, uploadId})) {
+      event("reject continuation");
+      failStorage("multipart boundary disappeared");
+    }
     if (cycle == UPLOADS) {
       page.nextKey = prefix + "upload";
       page.nextUploadId = cursor(uploadId);
@@ -191,7 +199,8 @@ struct Bucket {
     co_return page;
   }
   kj::Promise<void> removeListed(std::string root, std::string name) {
-    check(root == prefix && objects.erase(name) == 1, "changed listed name");
+    check(name.starts_with(root) && objects.erase(name) == 1, "changed listed name");
+    starts.erase(name);
     event("remove");
     co_return;
   }
@@ -339,6 +348,39 @@ void uncertainReads(kj::WaitScope& wait) {
       b.records.size() == 2, "cleaned up after uncertain read");
 }
 
+void formatTokens(kj::WaitScope& wait) {
+  for (std::string token: {"1", "1.0", "1e0", "1.0000000000000001", R"("1")"}) {
+    for (bool mark: {false, true}) {
+      State s;
+      Store store(s);
+      auto& b = s.bucket;
+      b.now = retireAt;
+      b.objects.insert(logKey(id));
+      b.records[markKey] = encodeDeletion(deletion);
+      auto& bytes = b.records.at(mark ? markKey : registrationKey);
+      bytes = replace(bytes, R"("format":1)", R"("format":)" + token);
+      bool valid = token == "1";
+      check((mark ? decodeNamespaceDeletion(bytes).has_value() : decodeNamespaceRegistration(bytes).has_value())
+          == valid, "wrong format token accepted");
+      auto collide = [&] {
+        if (mark) store.markDeletedOnce(deletion).wait(wait);
+        else check(!store.registerOnce(original).wait(wait), "reused occupied registration");
+      };
+      auto sweep = [&] { sweepNamespace(store, deletion, retireAt, keep).wait(wait); };
+      if (valid) {
+        collide();
+        sweep();
+        check(b.objects.empty() && b.records.empty(), "literal format failed cleanup");
+      } else {
+        storageFailureOnly(collide);
+        storageFailureOnly(sweep);
+        check(!b.announcements && s.mapping == id && b.objects.contains(logKey(id)) && b.records.size() == 2,
+            "invalid format authorized cleanup");
+      }
+    }
+  }
+}
+
 void lostRegistration(kj::WaitScope& wait) {
   enum Outcome { MATCH, RETIRED, OTHER };
   for (auto outcome: {MATCH, RETIRED, OTHER}) {
@@ -397,8 +439,8 @@ void pendingNotice(kj::WaitScope& wait) {
 }
 
 void delayedOpen(kj::WaitScope& wait) {
-  enum Event { BEFORE_REPLY, BEFORE_GRANT, AFTER_GRANT };
-  for (auto when: {BEFORE_REPLY, BEFORE_GRANT, AFTER_GRANT}) {
+  enum Event { VOID_WINS, BEFORE_REPLY, BEFORE_GRANT, AFTER_GRANT };
+  for (auto when: {VOID_WINS, BEFORE_REPLY, BEFORE_GRANT, AFTER_GRANT}) {
     State s;
     auto& b = s.bucket;
     Store store(s);
@@ -410,27 +452,30 @@ void delayedOpen(kj::WaitScope& wait) {
     auto delivery = kj::newPromiseAndFulfiller<void>();
     auto open = [&]() -> kj::Promise<bool> {
       co_await kj::mv(delivery.promise);
-      b.objects.insert(start);
-      // An unanswered OPEN was resolved by reading back its start record.
-      if (!b.objects.contains(start)) co_return false;
+      b.createStart(start, "open");
+      // Lose the reply. OPEN and VOID compete for the very same key.
+      auto decision = b.starts.find(start);
+      if (decision == b.starts.end() || decision->second != "open") co_return false;
       co_return co_await namespaceActive(store, id, "tenant");
     };
     auto permission = open();
     check(!permission.poll(wait), "OPEN did not wait for delivery");
+    if (when == VOID_WINS) b.createStart(start, "void");
     if (when == BEFORE_REPLY) b.records[markKey] = encodeDeletion(deletion);
     unsigned reads = 0;
     auto gate = kj::newPromiseAndFulfiller<void>();
     b.afterRead = [&](const std::string& name) -> kj::Promise<void> {
-      if (name == registrationKey && ++reads == 2) co_await kj::mv(gate.promise);
+      if (name == registrationKey && ++reads == 2 && when != VOID_WINS) co_await kj::mv(gate.promise);
     };
     delivery.fulfiller->fulfill();
-    if (when != BEFORE_REPLY) {
+    if (when == BEFORE_GRANT || when == AFTER_GRANT) {
       check(!permission.poll(wait) && reads == 2, "no final registration read after OPEN");
       if (when == BEFORE_GRANT) store.markDeletedOnce(deletion).wait(wait);
       gate.fulfiller->fulfill();
     }
     s.serving = permission.wait(wait);
-    check(b.objects.contains(start) && s.serving == (when == AFTER_GRANT), "wrong authority after OPEN");
+    check(b.starts.at(start) == (when == VOID_WINS ? "void" : "open"), "overwrote an immutable start");
+    check((when != VOID_WINS || reads == 0) && s.serving == (when == AFTER_GRANT), "wrong authority after OPEN");
     if (s.serving) {
       deleteNamespace(store, original, 100).wait(wait);
       check(!s.serving, "deletion left the owner serving");
@@ -481,6 +526,30 @@ void permanentCleanup(kj::WaitScope& wait) {
     check(b.records.empty() && !s.deleting && std::count(b.events.begin(), b.events.end(), "release") == 0,
         "permanent tenant cleanup edited a manifest");
   }
+}
+
+void completionDuringProbe(kj::WaitScope& wait) {
+  State s;
+  Store store(s);
+  auto& b = s.bucket;
+  s.permanent = true;
+  s.mapping.clear();
+  s.revision = 0;
+  auto name = logKey(id);
+  b.uploads.emplace(name, "young");
+  bool completed = false;
+  b.hook = [&](auto event) {
+    if (!completed && (event == "list uploads" || event == "list objects")) {
+      // The first page has already been sampled. Complete before its
+      // reply, so the next listing can only see the resulting object.
+      check(b.uploads.erase({name, "young"}) == 1, "lost pending upload");
+      b.objects.insert(name);
+      completed = true;
+    }
+  };
+  check(revisitDeletedNamespace(store, "tenant", id, 100).wait(wait) && completed &&
+      b.records.contains(markKey) && b.uploads.empty() && b.objects.empty(),
+      "completion slipped between residue probes");
 }
 
 void boundedWork(kj::WaitScope& wait) {
@@ -682,6 +751,51 @@ void lateArrivals(kj::WaitScope& wait) {
   }
 }
 
+void concurrentRetirement(kj::WaitScope& wait) {
+  for (bool loseReply: {false, true}) {
+    State s;
+    auto& b = s.bucket;
+    Store first(s), second(s);
+    deleteNamespace(first, original, 100).wait(wait);
+    b.now = retireAt;
+    auto gate = kj::newPromiseAndFulfiller<void>();
+    bool held = false;
+    b.afterRead = [&](const std::string& name) -> kj::Promise<void> {
+      if (name == markKey && !held) {
+        held = true;
+        co_await kj::mv(gate.promise);
+      }
+    };
+    // A has a valid old mark response in flight. B can retire the
+    // registration before A issues its registration GET.
+    auto pending = sweepNamespace(first, deletion, retireAt, keep);
+    check(!pending.poll(wait) && held, "did not pause at old mark");
+    b.hook = [&](auto event) {
+      if (loseReply && event == "retire registration") failStorage("lost DELETE reply");
+    };
+    auto finish = [&] { sweepNamespace(second, deletion, retireAt, keep).wait(wait); };
+    if (loseReply) storageFailureOnly(finish);
+    else finish();
+    check(!b.records.contains(registrationKey) && b.records.contains(markKey) == loseReply,
+        "second sweep did not reach retirement");
+    b.hook = nullptr;
+    auto name = logKey(id);
+    b.uploads.emplace(name, "late");
+    b.objects.insert(logKey(id, 2));
+    b.events.clear();
+    gate.fulfiller->fulfill();
+    pending.wait(wait);
+    check(b.records.empty(), "did not retire the remaining mark");
+    check(b.uploads.contains({name, "late"}) && b.objects.contains(logKey(id, 2)) &&
+        std::count(b.events.begin(), b.events.end(), "list uploads") == 0 &&
+        std::count(b.events.begin(), b.events.end(), "list objects") == 0, "re-purged after retirement");
+    check(!recurring(first, wait, id, name, 63000, 63050, "late") &&
+        !recurring(first, wait, id, logKey(id, 2), 63000, 63050), "removed fresh residue");
+    check(recurring(first, wait, id, name, 63000, 63051, "late") &&
+        recurring(first, wait, id, logKey(id, 2), 63000, 63051), "missed expired residue");
+  }
+}
+
 void registration(kj::WaitScope& wait) {
   State s;
   auto& b = s.bucket;
@@ -873,6 +987,37 @@ void repeatedCursors(kj::WaitScope& wait) {
   }
 }
 
+void rejectedContinuation(kj::WaitScope& wait) {
+  for (bool completed: {false, true}) {
+    for (bool finalSweep: {false, true}) {
+      State s;
+      Store store(s);
+      auto& b = s.bucket;
+      if (finalSweep) deleteNamespace(store, original, 100).wait(wait);
+      auto name = logKey(id);
+      b.uploads = {{name, "boundary"}, {name, "survivor"}};
+      b.now = finalSweep ? retireAt : 1000;
+      b.rejectGoneCursor = true;
+      b.completionWins = completed;
+      b.events.clear();
+      auto run = [&] {
+        if (finalSweep) sweepNamespace(store, deletion, retireAt, keep).wait(wait);
+        else deleteNamespace(store, original, 100).wait(wait);
+      };
+      storageFailureOnly(run);
+      check(std::count(b.events.begin(), b.events.end(), "list uploads") == 1 &&
+          b.events.back() == "reject continuation" && b.uploads == std::set<Upload>{{name, "survivor"}} &&
+          b.objects.contains(name) == completed, "restarted or accepted an incomplete scan");
+      check(s.mapping == (finalSweep ? "" : id) && b.records.contains(registrationKey) && b.records.contains(markKey),
+          "released quota or records on continuation rejection");
+      b.completionWins = false;
+      run();  // Next scheduled pass starts before the surviving id.
+      check(b.uploads.empty() && b.objects.empty() && s.mapping.empty() && b.records.empty() == finalSweep,
+          "next scheduled scan missed the surviving upload");
+    }
+  }
+}
+
 void deletionOrder(kj::WaitScope& wait) {
   State s;
   auto& b = s.bucket;
@@ -1017,6 +1162,7 @@ void schedules(kj::WaitScope& wait) {
     State s;
     Store store(s);
     Creator a, b;
+    Registration replacement{fresh, "tenant", original.kind, 1024, 101};
     auto mark = kj::newPromiseAndFulfiller<void>();
     auto purge = kj::newPromiseAndFulfiller<void>();
     store.beforeMark = [&] { return kj::mv(mark.promise); };
@@ -1041,8 +1187,11 @@ void schedules(kj::WaitScope& wait) {
           deleting->wait(wait);
           store.beforePurge = nullptr;
           check(s.mapping.empty() && s.empty(), "purge and release");
-          s.mapping = fresh;  // same display name
-          s.bucket.objects.insert(termKey(fresh));
+          check(store.registerOnce(replacement).wait(wait), "replacement registration lost");
+          s.mapping = fresh;  // same display name, new registered id
+          check(createNamespaceTerm(store, fresh, "tenant", [&]() -> kj::Promise<bool> {
+            co_return s.bucket.objects.insert(termKey(fresh)).second;
+          }).wait(wait), "unregistered replacement term");
           break;
         case 4:
           late(s);
@@ -1051,8 +1200,10 @@ void schedules(kj::WaitScope& wait) {
           break;
       }
     }
-    check(s.mapping == fresh && s.bucket.objects.contains(termKey(fresh)) &&
-        s.bucket.records.empty(), "old creator affected replacement");
+    check(s.mapping == fresh && s.bucket.records.size() == 1 &&
+        store.registration(fresh).wait(wait) == replacement, "old creator affected replacement");
+    check(!recurring(store, wait, fresh, termKey(fresh), 63000, 63051) &&
+        s.bucket.objects.contains(termKey(fresh)), "recurring scan removed replacement");
     if (s.bucket.objects.contains(termKey(id))) {
       ++lateTerms;
       check(!recurring(store, wait, id, termKey(id), 63000, 63050) &&
@@ -1162,22 +1313,26 @@ void pausedIntroduction(kj::WaitScope& wait) {
 int main() try {
   kj::EventLoop loop;
   kj::WaitScope wait(loop);
+  formatTokens(wait);
   codecs();
   uncertainReads(wait);
   lostRegistration(wait);
   pendingNotice(wait);
   delayedOpen(wait);
   changedRegistration(wait);
+  completionDuringProbe(wait);
   permanentCleanup(wait);
   boundedWork(wait);
   publication(wait);
   restoreRetry(wait);
   fullPage(wait);
+  concurrentRetirement(wait);
   lateArrivals(wait);
   registration(wait);
   recreation(wait);
   orphanRules(wait);
   pausedIntroduction(wait);
+  rejectedContinuation(wait);
   repeatedCursors(wait);
   deletionOrder(wait);
   schedules(wait);

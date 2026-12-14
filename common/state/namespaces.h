@@ -183,15 +183,20 @@ public:
 
   kj::Promise<bool> registerOnce(NamespaceRegistration record) override {
     auto name = key(NamespaceKey{record.namespaceId, false});
+    bool collision = false;
     try {
       auto result = co_await bucket.createOnce(name, encodeRegistration(record));
-      requireStorage(result.created || result.status == 412, "namespace registration unconfirmed");
-      co_return result.created;
+      if (result.created) co_return true;
+      requireStorage(result.status == 412, "namespace registration unconfirmed");
+      collision = true;
     } catch (const kj::Exception& error) {
       if (!isWriteOutcomeUnknown(error)) throw;
     }
-    // One PUT per draw. Never recreate an id after an unanswered write.
+    // Check the existing record's key and format even on a collision.
+    // A known 412 never authorizes reuse, even if the record has retired.
     auto observed = co_await registration(record.namespaceId);
+    if (collision) co_return false;
+    // One PUT per draw. Never recreate an id after an unanswered write.
     requireStorage(observed == record, "namespace registration outcome unknown");
     co_return true;
   }
@@ -218,7 +223,9 @@ public:
   }
 
   kj::Promise<bool> hasDataOrUploads(std::string id) override {
-    co_return (co_await scanObjects(id, false)) || (co_await scanUploads(id, false));
+    // Completion moves an upload into the object listing. Probing in the
+    // opposite order could miss both sides of that transition.
+    co_return (co_await scanUploads(id, false)) || (co_await scanObjects(id, false));
   }
   kj::Promise<void> abortUploads(std::string id) override { co_await scanUploads(id, true); }
   kj::Promise<void> purgeData(std::string id) override { co_await scanObjects(id, true); }
@@ -247,6 +254,8 @@ private:
     ListingProgress progress;
     std::string afterKey, afterUpload;
     do {
+      // A rejected continuation fails this pass. The next scheduled scan
+      // starts at the beginning with a fresh guard.
       auto page = co_await bucket.listMultipartPage(prefix, afterKey, afterUpload);
       progress.advance(page.nextKey, page.nextUploadId);
       for (auto& upload: page.uploads) {

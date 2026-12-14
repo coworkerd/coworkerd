@@ -340,7 +340,8 @@ Both records are JSON objects. All fields listed for a record are required.
 
 | Record | Field | Value |
 | --- | --- | --- |
-| Both | `format` | JSON number `1` for this record format |
+| Registration | `format` | Literal JSON integer token `1` |
+| Deleted mark | `format` | Literal JSON integer token `1` |
 | Both | `namespaceId` | The 64 lowercase hexadecimal digits in the key |
 | Registration | `tenantId` | Tenant id (section 8) |
 | Registration | `kind` | `"class"` or `"database"` |

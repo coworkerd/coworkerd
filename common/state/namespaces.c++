@@ -330,13 +330,11 @@ kj::Promise<void> sweepNamespace(NamespaceStore& store, NamespaceDeletion mark, 
   if (!(co_await store.oldMark(mark, nowUnixMs, keepMs))) co_return;
   auto record = co_await store.registration(mark.namespaceId);
   if (record) {
-    // A crash may have left only the mark. Finish the manifest change too.
     KJ_REQUIRE(record->namespaceId == mark.namespaceId, "namespace registration mismatch");
     co_await finishDeletion(store, *record);
-  } else {
-    // The registration DELETE may have succeeded without a reply.
-    co_await purge(store, mark.namespaceId);
   }
+  // A concurrent sweep or a lost DELETE reply can leave the registration
+  // absent. Finish retirement only. Later arrivals need the §5 rule 7 age check.
   co_await store.removeRecords(mark.namespaceId);
 }
 
