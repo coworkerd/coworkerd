@@ -86,6 +86,7 @@ public:
     const auto prefix = epochsPrefix(shard);
     std::string token;
     std::string startAfter = ownKey;
+    std::set<std::string> seenTokens;
     while (true) {
       auto page = co_await store.listPage(prefix, 1000, token, "", startAfter);
       for (const auto& entry : page.objects) {
@@ -96,7 +97,9 @@ public:
         }
       }
       if (page.nextToken.empty()) break;
-      if (page.nextToken == token) failStorage("shard epoch listing continuation did not advance");
+      if (!seenTokens.insert(page.nextToken).second) {
+        failStorage("shard epoch listing repeated continuation token");
+      }
       token = std::move(page.nextToken);
       startAfter.clear();
     }
@@ -242,6 +245,7 @@ kj::Promise<void> wakeDue(HintStore& store, AlarmSource& source, Shard shard, Te
   // per object independently of hint position ordering.
   std::map<std::string, uint64_t> earliestDue;
   std::string continuation;
+  std::set<std::string> seenTokens;
   while (true) {
     if (!source.stillOwner(shard, term)) co_return;
     auto page = co_await store.list(shard, continuation);
@@ -257,7 +261,9 @@ kj::Promise<void> wakeDue(HintStore& store, AlarmSource& source, Shard shard, Te
     }
 
     if (page.nextToken.empty()) break;
-    if (page.nextToken == continuation) failStorage("alarm hint listing continuation did not advance");
+    if (!seenTokens.insert(page.nextToken).second) {
+      failStorage("alarm hint listing repeated continuation token");
+    }
     continuation = std::move(page.nextToken);
   }
 
@@ -310,6 +316,7 @@ kj::Promise<void> reconcileHints(HintStore& store, AlarmSource& source, Shard sh
   bool exactPresent = false;
   std::vector<AlarmHint> toDelete;
   std::string continuation;
+  std::set<std::string> seenTokens;
   while (true) {
     if (!source.stillOwner(shard, term) || !source.cutAnswered(object, term)) co_return;
     auto page = co_await store.list(shard, continuation);
@@ -330,7 +337,9 @@ kj::Promise<void> reconcileHints(HintStore& store, AlarmSource& source, Shard sh
     }
 
     if (page.nextToken.empty()) break;
-    if (page.nextToken == continuation) failStorage("alarm hint listing continuation did not advance");
+    if (!seenTokens.insert(page.nextToken).second) {
+      failStorage("alarm hint listing repeated continuation token");
+    }
     continuation = std::move(page.nextToken);
   }
 
@@ -383,6 +392,7 @@ kj::Promise<std::vector<AlarmLocator>> discoverLostOwnerLocators(LocatorStore& s
     std::function<bool(const std::string& nodeId, uint64_t memberEpoch)> isMemberAlive) {
   std::vector<AlarmLocator> candidates;
   std::string continuation;
+  std::set<std::string> seenTokens;
   while (true) {
     auto page = co_await store.listLocators(alarmWakePrefix(), continuation);
     for (const auto& entry : page.objects) {
@@ -395,7 +405,9 @@ kj::Promise<std::vector<AlarmLocator>> discoverLostOwnerLocators(LocatorStore& s
       }
     }
     if (page.nextToken.empty()) break;
-    if (page.nextToken == continuation) failStorage("alarm locator listing continuation did not advance");
+    if (!seenTokens.insert(page.nextToken).second) {
+      failStorage("alarm locator listing repeated continuation token");
+    }
     continuation = std::move(page.nextToken);
   }
   co_return candidates;

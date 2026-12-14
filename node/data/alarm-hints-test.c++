@@ -1184,6 +1184,71 @@ void testObjectStoreAdapters(kj::AsyncIoContext& io) {
   KJ_REQUIRE(!s3.objects.contains(key(loc)));
 }
 
+// Per docs/durable-data-format.md §12 (#575): a repeated continuation token
+// within a scan — including a multi-page cycle across empty pages — must stop
+// immediately with a storage failure.
+class CyclingHintStore final: public HintStore {
+public:
+  uint64_t listCalls = 0;
+
+  kj::Promise<void> createOnce(AlarmHint) override { co_return; }
+  kj::Promise<ObjectListingPage> list(Shard, std::string continuation) override {
+    ++listCalls;
+    KJ_REQUIRE(listCalls <= 4, "cycle detection failed to stop scan");
+    ObjectListingPage page;
+    if (continuation.empty()) page.nextToken = "tok-a";
+    else if (continuation == "tok-a") page.nextToken = "tok-b";
+    else page.nextToken = "tok-a";  // 2-step cycle across empty pages
+    co_return page;
+  }
+  kj::Promise<bool> latest(Shard, Term) override { co_return true; }
+  kj::Promise<void> remove(AlarmHint) override { co_return; }
+};
+
+class CyclingLocatorStore final: public LocatorStore {
+public:
+  uint64_t listCalls = 0;
+
+  kj::Promise<void> createLocator(AlarmLocator) override { co_return; }
+  kj::Promise<ObjectListingPage> listLocators(std::string, std::string continuation) override {
+    ++listCalls;
+    KJ_REQUIRE(listCalls <= 4, "cycle detection failed to stop locator scan");
+    ObjectListingPage page;
+    if (continuation.empty()) page.nextToken = "loc-a";
+    else if (continuation == "loc-a") page.nextToken = "loc-b";
+    else page.nextToken = "loc-a";
+    co_return page;
+  }
+  kj::Promise<void> removeLocator(AlarmLocator) override { co_return; }
+};
+
+void testContinuationTokenCycleDetection(kj::WaitScope& wait) {
+  const Term t1{WRITE_GENERATION, 1};
+  FakeAlarmSource source;
+  source.ownedTerm = t1;
+  source.dbs[OBJ_1] = AuthoritativeDb{.commit = 1, .alarmDueUnixMs = std::nullopt, .cutReady = true};
+
+  {
+    CyclingHintStore cyclic;
+    KJ_REQUIRE(throwsAny([&] { wakeDue(cyclic, source, SHARD_A, t1, 1000).wait(wait); }));
+    KJ_REQUIRE(cyclic.listCalls == 3);
+  }
+  {
+    CyclingHintStore cyclic;
+    KJ_REQUIRE(throwsAny([&] {
+      reconcileHints(cyclic, source, SHARD_A, Object{NS_A, OBJ_1}, t1, AlarmState{1, std::nullopt}).wait(wait);
+    }));
+    KJ_REQUIRE(cyclic.listCalls == 3);
+  }
+  {
+    CyclingLocatorStore cyclic;
+    KJ_REQUIRE(throwsAny([&] {
+      (void)discoverLostOwnerLocators(cyclic, [](const std::string&, uint64_t) { return false; }).wait(wait);
+    }));
+    KJ_REQUIRE(cyclic.listCalls == 3);
+  }
+}
+
 }  // namespace
 }  // namespace coworkerd::data
 
@@ -1199,5 +1264,6 @@ int main() {
   coworkerd::data::testExhaustiveInterleavings(wait);
   coworkerd::data::testColdTenantResolutionAndLocators(wait);
   coworkerd::data::testObjectStoreAdapters(io);
+  coworkerd::data::testContinuationTokenCycleDetection(wait);
   return 0;
 }
