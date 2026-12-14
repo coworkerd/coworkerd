@@ -531,8 +531,17 @@ kj::Promise<std::optional<LateRevision>> TenantStore::State::write(const std::st
       // original base. A delayed PUT may have landed during the listing.
       auto revision = attempt->revision.manifest.revision;
       if (base.revision >= revision) {
-        if (co_await fact(s.storage, id, revision)) continue;
-        co_return LateRevision{state::ManifestKey{id, revision}};
+        // A delayed PUT may have landed during the base read. This
+        // second read-back needs the same position and deletion checks.
+        auto outcome = co_await resolve(s.storage, *attempt, false);
+        if (outcome == Outcome::CONFIRMED) {
+          attempt->confirmed = true;
+          break;
+        }
+        if (outcome != Outcome::CONFLICT) co_return LateRevision{state::ManifestKey{id, revision}};
+        attempt.reset();
+        preparation = Preparation::RECOMPUTED;
+        continue;
       }
       if (base.revision != revision - 1) {
         co_return LateRevision{state::ManifestKey{id, revision}};

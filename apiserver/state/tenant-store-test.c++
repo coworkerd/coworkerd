@@ -579,8 +579,9 @@ void oversizedCandidates(kj::WaitScope& wait) {
     b.hints["a"] = 2;
     b.history.at("a").erase(2);
     b.history.at("a").emplace(2, initial("a", 2)).first->second.note = "oversized late create";
-    c.storage.lengths[key(ManifestKey{"a", 2})] = c.storage.readLimit + 1;
-    if (badHint) c.storage.lengths[key(ManifestKey{"a", {}})] = c.storage.readLimit + 1;
+    c.storage.readLimit = 128;
+    c.storage.lengths[key(ManifestKey{"a", 2})] = 129;
+    if (badHint) c.storage.lengths[key(ManifestKey{"a", {}})] = 129;
     c.storage.pageSize = 1;
     auto head = c.store.read("a").wait(wait);
     auto expected = badHint ? std::vector<uint64_t>{0, 0, 0, 4} : std::vector<uint64_t>{2, 2, 4};
@@ -593,7 +594,8 @@ void oversizedCandidates(kj::WaitScope& wait) {
     b.seed(initial("a", 2));
     b.hints["a"] = 1;
     Client c(b);
-    c.storage.lengths[key(ManifestKey{"a", 2})] = c.storage.readLimit + 1;
+    c.storage.readLimit = 128;
+    c.storage.lengths[key(ManifestKey{"a", 2})] = 129;
     c.io.before = [&](const Step& op) {
       if (deleted && op.name == key(TenantIdKey{"a", true}) && c.storage.starts.size() == 2) {
         b.deleted.insert("a");
@@ -2088,6 +2090,56 @@ void uncertainConflict(kj::WaitScope& wait) {
   }
 }
 
+void delayedBetweenReads(kj::WaitScope& wait) {
+  enum Delivery { LIVE, PURGED, UNAVAILABLE };
+  for (auto delivery: {LIVE, PURGED, UNAVAILABLE}) {
+    BucketFacts b;
+    b.seed(initial("a"));
+    Client c(b);
+    auto slot = key(ManifestKey{"a", 2});
+    std::optional<Publication> attempt;
+    c.io.before = [&](const Step& op) {
+      if (op.write && op.name == slot) {
+        auto error = storageFailure(kj::Exception::Type::DISCONNECTED, kj::str("delayed manifest"));
+        markWriteOutcomeUnknown(error);
+        kj::throwFatalException(kj::mv(error));
+      }
+    };
+    fails(c.store.commit("a", append("x"), attempt), wait);
+    auto late = std::move(c.io.deliverLate);
+    unsigned gets = 0;
+    c.io.before = [&](const Step& op) {
+      if (gets == 1 && late && op.name == manifestsPrefix("a")) {
+        late();
+        late = nullptr;
+      }
+      if (op.write || op.name != slot || ++gets != 3) return;
+      // First read-back missed. latest() has now read the delayed PUT.
+      if (delivery == PURGED) {
+        b.deleted.insert("a");
+        b.history.erase("a");
+        b.hints.erase("a");
+      }
+      if (delivery == UNAVAILABLE) failStorage("second read-back unavailable");
+    };
+    auto request = c.store.commit("a", [](auto&) -> Revision { KJ_UNREACHABLE; }, attempt);
+    if (delivery == LIVE) {
+      check(std::get<Manifest>(request.wait(wait)).note == "x" && b.changes.size() == 1,
+          "failed to recognize the delayed create");
+    } else {
+      auto error = fails(kj::mv(request), wait);
+      if (delivery == UNAVAILABLE) {
+        check(isStorageFailure(error) && isWriteOutcomeUnknown(error), "lost uncertainty at the second GET");
+      } else {
+        check(c.io.steps.back().name == key(TenantIdKey{"a", true}) && b.deleted.contains("a"),
+            "missed permanent deletion at second read-back");
+      }
+      check(b.changes.empty() && attempt && !attempt->confirmed, "published an unresolved retry");
+    }
+    check(gets == 3 && !late, "did not deliver the create during retry");
+  }
+}
+
 // The store can reject a first create or a retry of a request still in
 // flight. Delay the rejection until the contested revision is pruned.
 void rejectedCreates(kj::WaitScope& wait) {
@@ -2338,6 +2390,7 @@ void stopAtEveryOperation(kj::WaitScope& wait) {
 int main() {
   kj::EventLoop loop;
   kj::WaitScope wait(loop);
+  delayedBetweenReads(wait);
   rejectedCreates(wait);
   reads(wait);
   replacementDuringRead(wait);
