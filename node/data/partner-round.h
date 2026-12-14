@@ -1,5 +1,6 @@
 #pragma once
 
+#include "peer-identity.h"
 #include "terms.h"
 #include "peer-messages.capnp.h"
 
@@ -8,7 +9,7 @@
 namespace coworkerd::data {
 
 struct FinishPeer {
-  Member member;
+  PeerIdentity identity;
   rpc::DataPeer::Client client;
 };
 
@@ -28,7 +29,7 @@ public:
     std::function<kj::Promise<FinishPeer>(std::string)> connect;
   };
 
-  PartnerRound(TermRecord successor, std::string clusterId, uint32_t shardCount,
+  PartnerRound(TermRecord successor, state::Bucket expected, uint32_t shardCount,
       kj::Timer&, kj::Duration peerTimeout, Hooks);
   // Calls are sequential. An unavailable partner returns no page. A new
   // round starts from the beginning, even after a partial answer.
@@ -42,7 +43,7 @@ private:
     std::optional<FinishPeer> peer;
   };
   TermRecord successor;
-  std::string clusterId;
+  state::Bucket expected;
   uint32_t shardCount;
   kj::Timer& timer;
   kj::Duration peerTimeout;

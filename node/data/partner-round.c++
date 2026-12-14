@@ -22,7 +22,7 @@ kj::Promise<PartnerPage> remotePage(FinishPeer& peer, const std::string& cluster
   sender.setNodeId(successor.owner.nodeId.c_str());
   sender.setNodeEpoch(successor.owner.nodeEpoch);
   sender.setInstance(successor.instance.c_str());
-  sender.setDestinationEpoch(peer.member.nodeEpoch);
+  sender.setDestinationEpoch(peer.identity.epoch);
   auto request = call.initRequest();
   setTerm(request.initPrevious(), successor.shard, previous);
   setTerm(request.initSuccessor(), successor.shard, {WRITE_GENERATION, successor.number});
@@ -34,7 +34,7 @@ kj::Promise<PartnerPage> remotePage(FinishPeer& peer, const std::string& cluster
   auto page = result.getFinished();
   auto scope = page.getPrevious();
   auto ns = scope.getNamespaceId();
-  PartnerPage answer{peer.member.nodeId, {{ns.begin(), ns.size()}, scope.getShard()},
+  PartnerPage answer{peer.identity.registration.memberId, {{ns.begin(), ns.size()}, scope.getShard()},
       {scope.getGeneration(), scope.getTerm()}, {}, {}};
   for (auto db : page.getDatabases()) {
     auto id = db.getObjectId();
@@ -47,9 +47,9 @@ kj::Promise<PartnerPage> remotePage(FinishPeer& peer, const std::string& cluster
 
 }  // namespace
 
-PartnerRound::PartnerRound(TermRecord successor, std::string clusterId, uint32_t shardCount,
+PartnerRound::PartnerRound(TermRecord successor, state::Bucket expected, uint32_t shardCount,
     kj::Timer& timer, kj::Duration peerTimeout, Hooks hooks)
-    : successor(std::move(successor)), clusterId(std::move(clusterId)), shardCount(shardCount),
+    : successor(std::move(successor)), expected(std::move(expected)), shardCount(shardCount),
       timer(timer), peerTimeout(peerTimeout), hooks(std::move(hooks)) {}
 
 kj::Promise<std::optional<PartnerPage>> PartnerRound::finishPage(
@@ -75,13 +75,14 @@ kj::Promise<std::optional<PartnerPage>> PartnerRound::finishPage(
       co_return std::nullopt;
     }
     check();
-    KJ_REQUIRE(peer->member.nodeId == id && peer->member.nodeEpoch != 0, "wrong partner session");
+    KJ_REQUIRE(peer->identity.matches(expected, id), "wrong partner session");
   }
 
   PartnerPage page;
   try {
     if (peer) {
-      page = co_await timer.timeoutAfter(peerTimeout, remotePage(*peer, clusterId, successor, previous, cursor));
+      page = co_await timer.timeoutAfter(peerTimeout,
+          remotePage(*peer, expected.clusterId, successor, previous, cursor));
     } else {
       page = co_await hooks.local(shard, previous, next, cursor);
     }

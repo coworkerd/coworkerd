@@ -9,6 +9,9 @@
 
 namespace {
 using namespace coworkerd::data;
+namespace state = coworkerd::state;
+
+const state::Bucket expected{37, std::string(32, 'a')};
 
 constexpr uint32_t pieceBytes = 4u << 20;
 constexpr AppendGenerations compatible{2, 2};
@@ -57,7 +60,7 @@ Commit record(bool split, bool reverse = false) {
 
 enum class Fault { NONE, REFUSE, RESUME, PENDING, COVERED, WRONG_DB, WRONG_OBJECT, WRONG_NS,
     WRONG_SHARD, WRONG_GENERATION, WRONG_TERM, LOW, STALE, WRONG_PEER, WRONG_EPOCH, OPEN_EXPIRED,
-    HIGH_RESUME, FOREIGN_RESUME, STALE_RESUME };
+    HIGH_RESUME, FOREIGN_RESUME, STALE_RESUME, OTHER_CLUSTER, TOOL };
 
 struct State {
   Fault fault = Fault::NONE;
@@ -133,7 +136,7 @@ public:
   kj::Promise<void> openDataLog(OpenDataLogContext context) override {
     auto sender = context.getParams().getOwner();
     KJ_REQUIRE(sender.getNodeId() == "owner" && sender.getNodeEpoch() == 15 && sender.getInstance() == "instance" &&
-        sender.getDestinationEpoch() == 28 && sender.getClusterId() == "cluster");
+        sender.getDestinationEpoch() == 28 && sender.getClusterId() == expected.clusterId.c_str());
     auto id = state.opens++;
     state.received.emplace_back();
     state.flags.emplace_back();
@@ -148,10 +151,14 @@ private:
 struct Case {
   State state;
   rpc::DataPeer::Client peer = kj::heap<Peer>(state);
-  AppendSender transport{owner, "cluster", {
+  AppendSender transport{owner, expected, {
     [this](std::string name) -> kj::Promise<AppendSender::Peer> {
       if (state.fault == Fault::WRONG_PEER) name = "other";
-      return AppendSender::Peer{{name, state.fault == Fault::WRONG_EPOCH ? 0u : 28u}, peer, state.generations};
+      state::MemberFeatures registered{name, expected.clusterId, {}};
+      if (state.fault == Fault::OTHER_CLUSTER) registered.clusterId[0] = 'b';
+      if (state.fault == Fault::TOOL) registered.role = state::MemberFeatures::TOOL;
+      PeerIdentity identity{registered, state.fault == Fault::WRONG_EPOCH ? 0u : 28u};
+      return AppendSender::Peer{identity, peer, state.generations};
     },
     [this](const TermRecord& record, const Member& partner) {
       if (state.replied && state.beforeDelivery) std::exchange(state.beforeDelivery, {})();
@@ -252,6 +259,12 @@ void replies(kj::WaitScope& wait) {
     if (fault == Fault::WRONG_PEER || fault == Fault::WRONG_EPOCH) expect(!test.state.opens, "wrong session");
     if (fault == Fault::OPEN_EXPIRED) expect(test.state.order.empty(), "sent after lease loss");
   }
+  for (auto fault: {Fault::OTHER_CLUSTER, Fault::TOOL}) {
+    Case test;
+    test.state.fault = fault;
+    reject(test.transport.send("peer", commit, true), wait);
+    expect(!test.state.opens, "sent to a different cluster or role");
+  }
   Case test;
   reject(test.transport.send("other", commit, true), wait);
   ++commit.term.number;
@@ -285,9 +298,12 @@ struct Partner {
   std::vector<uintptr_t> inputs;
   kj::PromiseFulfillerPair<void> gate = kj::newPromiseAndFulfiller<void>();
 
+  PeerIdentity ownerSession{{"owner", expected.clusterId, {}}, 15};
+  unsigned accepted = 0;
   AppendReceiver receiver(AppendGenerations generations = compatible) {
     return AppendReceiver::bind<Attempt>(*this, {
-      [this](rpc::Sender::Reader sender) { return accept && sender.getNodeId() == "owner"; },
+      expected, ownerSession,
+      [this](rpc::Sender::Reader) { ++accepted; return accept; },
       [this](const PartnerPosition& p) {
         ++checks;
         return live && p.database == db && p.shard == shard.number && p.term == term && p.through == 2;
@@ -330,10 +346,13 @@ struct Partner {
   }
 };
 
-rpc::DataLogSink::Client open(AppendReceiver& receiver) {
+rpc::DataLogSink::Client open(AppendReceiver& receiver, std::string cluster = expected.clusterId,
+    const char* id = "owner", uint64_t epoch = 15) {
   capnp::MallocMessageBuilder message;
   auto sender = message.initRoot<rpc::Sender>();
-  sender.setNodeId("owner");
+  sender.setNodeId(id);
+  sender.setNodeEpoch(epoch);
+  sender.setClusterId(kj::StringPtr(cluster.data(), cluster.size()));
   return receiver.open(sender);
 }
 
@@ -483,6 +502,24 @@ void coverage(kj::WaitScope& wait) {
   expect(log.calls == 4, "forwarded an unrelated position");
 }
 
+void sessionIdentity(kj::WaitScope& wait) {
+  Partner log;
+  auto receiver = log.receiver();
+  reject(kj::evalLater([&] { open(receiver, std::string(32, 'b')); }), wait);
+  reject(kj::evalLater([&] { open(receiver, expected.clusterId + std::string("\0x", 2)); }), wait);
+  reject(kj::evalLater([&] { open(receiver, expected.clusterId, "other"); }), wait);
+  reject(kj::evalLater([&] { open(receiver, expected.clusterId, "owner", 16); }), wait);
+  for (auto invalid: {PeerIdentity{{"owner", std::string(32, 'b'), {}}, 15},
+           PeerIdentity{{"owner", expected.clusterId, {}, state::MemberFeatures::TOOL}, 15}}) {
+    log.ownerSession = invalid;
+    auto wrong = log.receiver();
+    reject(kj::evalLater([&] { open(wrong); }), wait);
+  }
+  expect(!log.accepted && !log.calls, "checked an unrelated sender against the live log");
+  open(receiver);
+  expect(log.accepted == 1, "lost the original connection identity");
+}
+
 void partnerReplies(kj::WaitScope& wait) {
   using R = rpc::AppendResult;
   Partner log;
@@ -560,6 +597,7 @@ int main() {
   cancelQueuedReply(wait);
   interleave(wait);
   coverage(wait);
+  sessionIdentity(wait);
   partnerReplies(wait);
   delayed(wait);
 }

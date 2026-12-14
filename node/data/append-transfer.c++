@@ -37,8 +37,8 @@ bool sameStream(const PartnerPosition& position, const Commit& commit) {
 
 }  // namespace
 
-AppendSender::AppendSender(TermRecord owner, std::string clusterId, Hooks hooks)
-    : owner(std::move(owner)), clusterId(std::move(clusterId)), hooks(std::move(hooks)) {}
+AppendSender::AppendSender(TermRecord owner, state::Bucket expected, Hooks hooks)
+    : owner(std::move(owner)), expected(std::move(expected)), hooks(std::move(hooks)) {}
 
 void AppendSender::taskFailed(kj::Exception&& error) {
   KJ_LOG(ERROR, error);
@@ -53,21 +53,22 @@ kj::Promise<void> AppendSender::send(std::string partner, const Commit& commit, 
       "unrecorded partner");
   auto peer = co_await hooks.connect(partner);
   KJ_REQUIRE(peer.generations.compatible(), "incompatible data log peer");
-  KJ_REQUIRE(peer.member.nodeId == partner && peer.member.nodeEpoch && hooks.current(owner, peer.member),
-      "wrong or expired append session");
+  KJ_REQUIRE(peer.identity.matches(expected, partner), "wrong append session");
+  Member member{partner, peer.identity.epoch};
+  KJ_REQUIRE(hooks.current(owner, member), "expired append session");
   auto call = peer.client.openDataLogRequest();
   auto sender = call.initOwner();
   sender.setNodeId(owner.owner.nodeId.c_str());
   sender.setNodeEpoch(owner.owner.nodeEpoch);
   sender.setInstance(owner.instance.c_str());
-  sender.setDestinationEpoch(peer.member.nodeEpoch);
-  sender.setClusterId(clusterId.c_str());
+  sender.setDestinationEpoch(member.nodeEpoch);
+  sender.setClusterId(expected.clusterId.c_str());
   auto opened = co_await call.send();
   auto sink = opened.getSink();
   auto frames = kj::arrayPtr(payload.frames.data(), payload.frames.size()).asBytes();
   size_t offset = 0;
   while (offset < frames.size()) {
-    KJ_REQUIRE(hooks.current(owner, peer.member), "expired append session");
+    KJ_REQUIRE(hooks.current(owner, member), "expired append session");
     // The wire limit applies to pieces. The owner already admitted the
     // entire record, including metadata, before SQLite committed.
     auto length = std::min<size_t>(4u << 20, frames.size() - offset);
@@ -84,7 +85,7 @@ kj::Promise<void> AppendSender::send(std::string partner, const Commit& commit, 
     part.setFrames(frames.slice(offset, offset + length));
     offset += length;
     auto response = co_await request.send();
-    KJ_REQUIRE(hooks.current(owner, peer.member), "expired append response");
+    KJ_REQUIRE(hooks.current(owner, member), "expired append response");
     auto result = response.getResult();
     if (result.isPending()) continue;
     if (result.isRefused()) co_return;
@@ -104,7 +105,7 @@ kj::Promise<void> AppendSender::send(std::string partner, const Commit& commit, 
     // A gap reply can replace this very send while a retry is still
     // running. Keep the response and callback off its cancellation path.
     auto delivered = kj::newPromiseAndFulfiller<void>();
-    deliveries.add(kj::evalLater([this, member = peer.member, partner = std::move(partner),
+    deliveries.add(kj::evalLater([this, member = std::move(member), partner = std::move(partner),
         response = kj::mv(response), done = kj::mv(delivered.fulfiller)]() mutable {
       if (!done->isWaiting()) return;
       if (done->rejectIfThrows([&] {
@@ -215,8 +216,14 @@ AppendReceiver::AppendReceiver(Hooks hooks, Backend backend)
     : connection(std::make_shared<Connection>(std::move(hooks), std::move(backend))) {}
 
 rpc::DataLogSink::Client AppendReceiver::open(rpc::Sender::Reader sender) {
-  KJ_REQUIRE(connection != nullptr && connection->hooks.accepts(sender), "unrelated data log session");
-  KJ_REQUIRE(connection->hooks.generations.compatible(), "incompatible data log peer");
+  KJ_REQUIRE(connection != nullptr, "disconnected data log session");
+  auto& hooks = connection->hooks;
+  auto id = sender.getNodeId(), cluster = sender.getClusterId();
+  KJ_REQUIRE(hooks.owner.matches(hooks.expected, {id.begin(), id.size()}) &&
+      sender.getNodeEpoch() == hooks.owner.epoch &&
+      std::string_view(cluster.begin(), cluster.size()) == hooks.expected.clusterId,
+      "unrelated data log sender");
+  KJ_REQUIRE(hooks.generations.compatible() && hooks.accepts(sender), "incompatible data log peer");
   return kj::heap<Sink>(connection);
 }
 

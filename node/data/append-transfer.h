@@ -1,5 +1,6 @@
 #pragma once
 
+#include "peer-identity.h"
 #include "partner-log.h"
 #include "inter-node-generation.h"
 
@@ -27,7 +28,7 @@ struct AppendGenerations {
 class AppendSender final: private kj::TaskSet::ErrorHandler {
 public:
   struct Peer {
-    Member member;
+    PeerIdentity identity;
     rpc::DataPeer::Client client;
     AppendGenerations generations;
   };
@@ -40,14 +41,14 @@ public:
     std::function<void(std::string, rpc::Position::Reader)> confirm, resume;
   };
 
-  AppendSender(TermRecord owner, std::string clusterId, Hooks);
+  AppendSender(TermRecord owner, state::Bucket expected, Hooks);
   // OwnerLog retains the immutable commit for this call and recomputes
   // prefixInBucket for the next call, including simultaneous retries.
   kj::Promise<void> send(std::string partner, const Commit&, bool prefixInBucket);
 
 private:
   TermRecord owner;
-  std::string clusterId;
+  state::Bucket expected;
   Hooks hooks;
   kj::TaskSet deliveries{*this};
   void taskFailed(kj::Exception&&) override;
@@ -70,8 +71,10 @@ class AppendReceiver {
 
 public:
   struct Hooks {
-    // Check the authenticated member, cluster and destination epoch at
-    // open, then the original session, position and lease at delivery.
+    state::Bucket expected;
+    PeerIdentity owner;
+    // Check the instance, destination epoch and live session at open,
+    // then the original session, position and lease at delivery.
     std::function<bool(rpc::Sender::Reader)> accepts;
     std::function<bool(const PartnerPosition&)> current;
     std::function<uint64_t()> nowMs;

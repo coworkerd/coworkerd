@@ -8,6 +8,9 @@
 
 namespace {
 using namespace coworkerd::data;
+namespace state = coworkerd::state;
+
+const state::Bucket expected{37, std::string(32, 'a')};
 using NodeIds = std::vector<std::string>;
 
 const Shard shard{std::string(64, 'a'), 3};
@@ -25,7 +28,8 @@ TermRecord candidate() {
 }
 
 enum class Fault {
-  NONE, REFUSE_LAST, STALL, WRONG_TERM, WRONG_SHARD, WRONG_GENERATION, STUCK, MISPLACED, WRONG_NODE, NO_EPOCH
+  NONE, REFUSE_LAST, STALL, WRONG_TERM, WRONG_SHARD, WRONG_GENERATION, STUCK, MISPLACED,
+  WRONG_NODE, NO_EPOCH, OTHER_CLUSTER, TOOL, EMPTY_ID
 };
 
 struct Trace {
@@ -45,7 +49,7 @@ public:
     ++trace.calls;
     auto sender = context.getParams().getSender();
     KJ_REQUIRE(sender.getNodeId() == "self" && sender.getNodeEpoch() == 42 &&
-        sender.getInstance() == "instance" && sender.getClusterId() == "cluster" &&
+        sender.getInstance() == "instance" && sender.getClusterId() == expected.clusterId.c_str() &&
         sender.getDestinationEpoch() == 93);
     auto request = context.getParams().getRequest();
     auto old = request.getPrevious(), next = request.getSuccessor();
@@ -92,12 +96,15 @@ struct Case {
       trace.connections.push_back(id);
       if (id == "absent") return KJ_EXCEPTION(DISCONNECTED, "connection failed");
       if (trace.fault == Fault::WRONG_NODE) id = "another";
-      return FinishPeer{{id, trace.fault == Fault::NO_EPOCH ? 0u : 93u}, kj::heap<Peer>(trace)};
+      state::MemberFeatures peer{id, expected.clusterId, {}};
+      if (trace.fault == Fault::OTHER_CLUSTER) peer.clusterId[0] = 'b';
+      if (trace.fault == Fault::TOOL) peer.role = state::MemberFeatures::TOOL;
+      return FinishPeer{{peer, trace.fault == Fault::NO_EPOCH ? 0u : 93u}, kj::heap<Peer>(trace)};
     }
   };
 
   PartnerRound round() {
-    return PartnerRound(candidate(), "cluster", 1024, timer, 2 * kj::SECONDS, hooks);
+    return PartnerRound(candidate(), expected, 1024, timer, 2 * kj::SECONDS, hooks);
   }
 };
 
@@ -154,11 +161,11 @@ void unavailable(kj::WaitScope& wait) {
 }
 
 void invalidPages(kj::WaitScope& wait) {
-  for (auto fault : {Fault::WRONG_NODE, Fault::NO_EPOCH}) {
+  for (auto fault : {Fault::WRONG_NODE, Fault::NO_EPOCH, Fault::OTHER_CLUSTER, Fault::TOOL, Fault::EMPTY_ID}) {
     Case test;
     test.trace.fault = fault;
     auto round = test.round();
-    reject(round.finishPage("peer", shard, from, to, {}), wait);
+    reject(round.finishPage(fault == Fault::EMPTY_ID ? "" : "peer", shard, from, to, {}), wait);
     expect(test.trace.calls == 0, "sent finish on an unrelated partner session");
   }
   for (auto fault : {Fault::WRONG_TERM, Fault::WRONG_GENERATION, Fault::WRONG_SHARD,
@@ -237,7 +244,8 @@ void lateAnswers(kj::WaitScope& wait) {
   auto pending = round.finishPage("peer", shard, from, to, {});
   expect(!pending.poll(wait), "answered before connection");
   test.trace.current = false;
-  connection.fulfiller->fulfill(FinishPeer{{"peer", 93}, kj::heap<Peer>(test.trace)});
+  PeerIdentity identity{{"peer", expected.clusterId, {}}, 93};
+  connection.fulfiller->fulfill(FinishPeer{identity, kj::heap<Peer>(test.trace)});
   reject(kj::mv(pending), wait);
   expect(test.trace.calls == 0, "sent finish after losing the candidate");
 }
