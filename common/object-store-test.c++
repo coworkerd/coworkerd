@@ -1084,6 +1084,8 @@ void transferAnswers() {
   uncertain(store.createOnce(name, "x"));
   uncertain(store.uploadPart(name, id, 1, "x"));
   for (auto malformed : {"<Key>do/test/file</Key><ETag>x</ETag></CompleteMultipartUploadResult>",
+           "<CompleteMultipartUploadResult><Bucket>other</Bucket><Key>do/test/file</Key>"
+           "<ETag>x</ETag></CompleteMultipartUploadResult>",
            "<CompleteMultipartUploadResult><Key><Other>wrong</Other>do/test/file</Key><ETag>x</ETag></CompleteMultipartUploadResult>",
            "<CompleteMultipartUploadResult><Key>do/test/file</Key><ETag><Child/>x</ETag></CompleteMultipartUploadResult>",
            "<CompleteMultipartUploadResult><Key>do/test/file</Key><ETag>x</ETag>",
@@ -1093,6 +1095,7 @@ void transferAnswers() {
     uncertain(store.completeMultipart(name, id, {tag}));
   }
   for (auto malformed : {"<Key>do/test/file</Key>", "<UploadId>1</UploadId>",
+           "<Bucket>other</Bucket><Key>do/test/file</Key><UploadId>1</UploadId>",
            "<Key>do/test/file</Key><UploadId><Child/>1</UploadId>",
            "<Key>do/test/wrong</Key><UploadId>1</UploadId>"}) {
     fake.reply = {200, std::string("<InitiateMultipartUploadResult>") + malformed + "</InitiateMultipartUploadResult>"};
@@ -1183,13 +1186,16 @@ void errorAnswers() {
   using Act = FakeStore::Act;
   fake.decide = [](const Seen&) { return Act::SCRIPTED; };
   const auto prefix = state::dataPrefix(std::string(64, 'a')), name = prefix + "file";
-  fake.reply = {404, "<?xml version=\"1.0\"?><Error xmlns=\"s3\"><Code>NoSuchUploa&#100;</Code>"
+  fake.reply = {404, "<?xml version=\"1.0\"?><Error xmlns=\"urn:test?x=1&amp;y=2\"><Code>NoSuchUploa&#100;</Code>"
       "<Message>Gone &amp; forgotten</Message></Error>"};
   KJ_REQUIRE(!within(io, store.abortMultipart(name, "A")));
   fake.reply = {404, "<Error><Code>NoSuchKe&#x79;</Code></Error>"};
   within(io, store.removeListed(prefix, name));
   for (auto body : {"<Error><Code>NoSuchUploa&#100</Code></Error>",
            "<Error><Code>NoSuchUploa&#xD800;</Code></Error>",
+           "<Error xmlns=\"&bad;\"><Code>NoSuchUploa&#100;</Code></Error>",
+           "<Error xmlns='&#xD800;'><Code>NoSuchUpload</Code></Error>",
+           "<Error><Code xmlns='&bad;'>NoSuchUpload</Code></Error>",
            "<Other><Code>NoSuchUpload</Code></Other>",
            "<Error><Message><Code>NoSuchUpload</Code></Message></Error>",
            "<Error><Code>NoSuchUpload</Code><Code>NoSuchKey</Code></Error>",
@@ -1200,15 +1206,27 @@ void errorAnswers() {
     fake.reply = {404, body};
     KJ_REQUIRE(objectErrorCode(body).empty() && fails(io, store.abortMultipart(name, "A")));
   }
-  const std::string bytes = "test writer", key = "modules/" + objectSha256(bytes);
-  for (auto code : {"SlowDo&#119;n", "ServiceUnavaila&#x62;le", "SlowDown&#0;"}) {
-    fake.reply = {503, "<Error><Code>" + std::string(code) + "</Code></Error>"};
-    unsigned attempts = 0;
-    fake.decide = [&](const Seen&) { return ++attempts == 1 ? Act::SCRIPTED : Act::ANSWER; };
-    if (std::string_view(code) == "SlowDown&#0;") {
-      KJ_REQUIRE(fails(io, store.put(key, bytes)) && attempts == 1);
-    } else {
-      KJ_REQUIRE(within(io, store.put(key, bytes)).status == 200 && attempts == 2);
+  const std::string bytes = "test writer", digest = objectSha256(bytes);
+  const auto module = state::key(state::CodeKey{"app", state::CodeKey::MODULE, digest});
+  KJ_REQUIRE(module == "tenants/app/modules/" + digest);
+  // The existing replay policy applies only to the legacy top-level
+  // digest path. A tenant PUT returns the decoded failure to its caller.
+  for (const auto& key : {"modules/" + digest, module}) {
+    for (auto [encoded, decoded] : {std::pair{"SlowDo&#119;n", "SlowDown"},
+             std::pair{"ServiceUnavaila&#x62;le", "ServiceUnavailable"}, std::pair{"SlowDown&#0;", ""}}) {
+      fake.reply = {503, "<Error><Code>" + std::string(encoded) + "</Code></Error>"};
+      auto before = fake.seen.size();
+      fake.decide = [&](const Seen&) { return fake.seen.size() == before + 1 ? Act::SCRIPTED : Act::ANSWER; };
+      if (key == module || !*decoded) {
+        auto error = kj::runCatchingExceptions([&] { within(io, store.put(key, bytes)); });
+        auto failure = describeObjectCreateFailure(KJ_REQUIRE_NONNULL(error));
+        KJ_REQUIRE(failure.status == 503 && failure.code == decoded && fake.seen.size() == before + 1);
+      } else {
+        KJ_REQUIRE(within(io, store.put(key, bytes)).status == 200 && fake.seen.size() == before + 2);
+      }
+      for (auto i = before; i < fake.seen.size(); ++i) {
+        KJ_REQUIRE(fake.seen[i].method == "PUT" && fake.seen[i].target == "/coworkerd/" + key);
+      }
     }
   }
 }
@@ -1258,6 +1276,8 @@ void listingAnswers() {
   // A competing completion lands after the 404. A response whose range
   // excludes the key cannot establish absence, even with zero results.
   for (auto echo : {"<Prefix>do/test/file</Prefix><StartAfter>do/test/file</StartAfter>",
+           "<Prefix>do/test/file</Prefix><Marker>do/test/file</Marker>",
+           "<NextMarker>do/test/file</NextMarker>", "<Marker><Other/></Marker>",
            "<Prefix>do/test/other</Prefix>", "<Prefix/>",
            "<Prefix>do/test/file</Prefix><Prefix>do/test/file</Prefix>",
            "<StartAfter><Other/></StartAfter>", "<StartAfter/><StartAfter/>",
@@ -1273,11 +1293,46 @@ void listingAnswers() {
   fake.reply = {200, open + "<Prefix>do/test/</Prefix><ContinuationToken>a&amp;b</ContinuationToken>" + close};
   KJ_REQUIRE(within(io, store.listPage(prefix, 1, "a&b")).objects.empty());
   KJ_REQUIRE(fails(io, store.listPage(prefix, 1, "a+b")));
-  fake.reply = {200, open + "<KeyCount>0</KeyCount>" + close};
+  fake.reply = {200, open + "<Marker/><KeyCount>0</KeyCount>" + close};
   KJ_REQUIRE(!within(io, store.headObject(name)));
   fake.reply = {200, open + "<CommonPrefixes ><Prefix>do/test/sub/</Prefix></CommonPrefixes>" + close};
   page = within(io, store.listPage(prefix, 1, "", "/"));
   KJ_REQUIRE(page.commonPrefixes.size() == 1 && page.commonPrefixes[0] == "do/test/sub/");
+}
+
+void listingBucket() {
+  auto io = kj::setupAsyncIo();
+  FakeStore fake(io);
+  auto config = fake.config();
+  config.bucket = "tenant-data";
+  ObjectStore store(config, io.provider->getNetwork(), io.provider->getTimer());
+  fake.decide = [](const Seen& request) {
+    return request.method == "HEAD" ? FakeStore::Act::NOT_FOUND : FakeStore::Act::SCRIPTED;
+  };
+  const std::string prefix = "do/test/", key = prefix + "file";
+  auto objects = [&](std::string name) {
+    fake.reply = {200, "<ListBucketResult>" + name + "<Prefix>" + key +
+        "</Prefix><IsTruncated>false</IsTruncated></ListBucketResult>"};
+  };
+  for (auto name : {"<Name>coworkerd</Name>", "<Name/>", "<Name>tenant-data</Name><Name>tenant-data</Name>"}) {
+    objects(name);
+    KJ_REQUIRE(fails(io, store.headObject(key)));
+  }
+  objects("<Name>tenant&#45;data</Name>");
+  KJ_REQUIRE(!within(io, store.headObject(key)));
+  KJ_REQUIRE(fake.seen.back().target.starts_with("/tenant-data?"));
+  auto uploads = [&](std::string name) {
+    fake.reply = {200, "<ListMultipartUploadsResult>" + name + "<Prefix>" + prefix +
+        "</Prefix><IsTruncated>false</IsTruncated></ListMultipartUploadsResult>"};
+  };
+  for (auto name : {"<Bucket>coworkerd</Bucket>", "<Bucket/>",
+           "<Bucket>tenant-data</Bucket><Bucket>tenant-data</Bucket>"}) {
+    uploads(name);
+    KJ_REQUIRE(fails(io, store.listMultipartPage(prefix)));
+  }
+  uploads("<Bucket>tenant&#x2d;data</Bucket>");
+  KJ_REQUIRE(within(io, store.listMultipartPage(prefix)).uploads.empty());
+  KJ_REQUIRE(fake.seen.back().target.starts_with("/tenant-data?"));
 }
 
 void transferTimeout() {
@@ -2621,6 +2676,7 @@ int main(int argc, char** argv) {
       transferPages();
       transferOrders();
       listingAnswers();
+      listingBucket();
       errorAnswers();
       transferTimeout();
       transferDouble();

@@ -212,7 +212,8 @@ void readResult(std::string_view xml, std::string_view root, Visit visit) {
         tag == "LastModified" || tag == "Size" || tag == "Prefix" || tag == "KeyCount" ||
         tag == "NextContinuationToken" || tag == "EncodingType" || tag == "Code" ||
         tag == "StartAfter" || tag == "ContinuationToken" || tag == "Delimiter" ||
-        tag == "KeyMarker" || tag == "UploadIdMarker" || tag == "MaxKeys";
+        tag == "KeyMarker" || tag == "UploadIdMarker" || tag == "MaxKeys" ||
+        tag == "Marker" || tag == "NextMarker" || tag == "Name" || tag == "Bucket";
   };
   std::vector<std::string_view> path;
   bool done = false;
@@ -251,6 +252,7 @@ void readResult(std::string_view xml, std::string_view root, Visit visit) {
         requireStorage(attrs.starts_with("xmlns=") && attrs.size() >= 8 &&
             (attrs[6] == '"' || attrs[6] == '\'') && attrs.find(attrs[6], 7) == attrs.size() - 1 &&
             !attrs.contains('<'), "unexpected result attributes");
+        unescapeXml(attrs.substr(7, attrs.size() - 8));  // Validate references inside xmlns too.
       }
       requireStorage(path.empty() || !scalar(path.back()), "child inside a scalar result");
       if (name == "Upload" || name == "Contents" || name == "CommonPrefixes" || name == "IsTruncated" ||
@@ -270,22 +272,24 @@ void takeField(std::string& field, std::string_view text) {
 }
 
 // Some stores omit request echoes. If supplied, each must identify
-// the exact requested range, even on an empty last page.
-struct ListingEchoes {
+// the requested bucket and range, even on an empty last page.
+struct ResponseEchoes {
   std::set<std::string_view> seen;
 
   void check(std::string_view field, std::string_view text, std::string_view expected) {
     requireStorage(seen.insert(field).second && unescapeXml(text) == expected,
-        "listing contradicts requested range");
+        "store response contradicts request");
   }
 };
 
 std::string uploadResult(const ObjectResponse& response, std::string_view root,
-    const std::string& key, std::string_view field) {
+    const std::string& bucket, const std::string& key, std::string_view field) {
   std::string found, value;
+  ResponseEchoes echoes;
   try {
     readResult(response.bytes, root, [&](size_t depth, auto, auto name, auto text) {
       if (depth != 1) return;
+      if (name == "Bucket") echoes.check(name, text, bucket);
       if (name == "Key") takeField(found, text);
       if (name == field) takeField(value, text);
     });
@@ -1088,7 +1092,7 @@ kj::Promise<std::string> ObjectStore::beginMultipart(std::string key) {
   Call call{kj::HttpMethod::POST, key, "", true, {{"uploads", ""}}};
   auto response = co_await send(std::move(call));
   if (response.status != 200) mutationFailure("multipart initiation failed: ", response);
-  co_return uploadResult(response, "InitiateMultipartUploadResult", key, "UploadId");
+  co_return uploadResult(response, "InitiateMultipartUploadResult", settings.bucket, key, "UploadId");
 }
 
 kj::Promise<std::string> ObjectStore::uploadPart(
@@ -1132,7 +1136,7 @@ kj::Promise<void> ObjectStore::completeMultipart(
   }
   if (response.status != 200) mutationFailure("multipart completion failed: ", response);
   // S3 can send 200 before finalizing, followed by an XML error.
-  uploadResult(response, "CompleteMultipartUploadResult", key, "ETag");
+  uploadResult(response, "CompleteMultipartUploadResult", settings.bucket, key, "ETag");
 }
 
 kj::Promise<bool> ObjectStore::abortMultipart(std::string key, std::string uploadId) {
@@ -1170,7 +1174,7 @@ kj::Promise<MultipartPage> ObjectStore::listMultipartPage(
   MultipartUpload item{};
   std::string truncated, initiated;
   std::set<std::string> ids;
-  ListingEchoes echoes;
+  ResponseEchoes echoes;
   readResult(response.bytes, "ListMultipartUploadsResult", [&](size_t depth, auto parent, auto name, auto text) {
     if (depth == 2 && parent == "Upload") {
       if (name == "Key") takeField(item.key, text);
@@ -1180,6 +1184,7 @@ kj::Promise<MultipartPage> ObjectStore::listMultipartPage(
       if (name == "IsTruncated") takeField(truncated, text);
       requireStorage(name != "CommonPrefixes", "grouped multipart listing without a delimiter");
       if (name == "Prefix") echoes.check(name, text, prefix);
+      if (name == "Bucket") echoes.check(name, text, settings.bucket);
       if (name == "Delimiter") echoes.check(name, text, "");
       if (name == "KeyMarker") echoes.check(name, text, keyMarker);
       if (name == "UploadIdMarker") echoes.check(name, text, uploadIdMarker);
@@ -1375,7 +1380,7 @@ kj::Promise<ObjectListingPage> ObjectStore::listPage(std::string prefix, uint32_
   page.dateUnixMs = response.dateUnixMs;
   ListedObject item{};
   std::string modified, size, group, truncated, count, limit;
-  ListingEchoes echoes;
+  ResponseEchoes echoes;
   auto number = [](const std::string& value) {
     uint64_t result;
     auto parsed = std::from_chars(value.data(), value.data() + value.size(), result);
@@ -1394,6 +1399,10 @@ kj::Promise<ObjectListingPage> ObjectStore::listPage(std::string prefix, uint32_
     } else if (depth == 1) {
       if (name == "IsTruncated") takeField(truncated, text);
       if (name == "Prefix") echoes.check(name, text, prefix);
+      if (name == "Name") echoes.check(name, text, settings.bucket);
+      // ListObjects V1 uses the same root. A V1 marker can exclude the
+      // exact key whose absence this V2 request was supposed to confirm.
+      if (name == "Marker" || name == "NextMarker") echoes.check(name, text, "");
       if (name == "StartAfter") echoes.check(name, text, startAfter);
       if (name == "ContinuationToken") echoes.check(name, text, token);
       if (name == "Delimiter") echoes.check(name, text, delimiter);
