@@ -3,6 +3,7 @@
 #include "dependencies.h"
 #include "namespace-owner.h"
 
+#include "state/route-rule.h"
 #include "support.h"
 
 #include <kj/debug.h>
@@ -96,26 +97,18 @@ struct Fake final: CatalogSource, ContentGraph {
 
   Tenant selectRoute(std::string_view host, std::string_view path, std::span<const Tenant> options) const override {
     candidates.clear();
-    Tenant best;
-    size_t matched = 0;
+    std::vector<RouteCandidate> views;
     for (auto& tenant : options) {
-      auto& id = tenant->manifest.tenantId;
-      candidates.push_back(id);
-      for (auto& [name, worker] : tenant->manifest.workers) {
-        for (auto& route : worker.routes) {
-          auto& prefix = route.pathPrefix;
-          if (route.host != "*" && route.host != host) continue;
-          if (!path.starts_with(prefix) || prefix.size() < matched) continue;
-          if (path.size() > prefix.size() && !prefix.ends_with('/') && path[prefix.size()] != '/') continue;
-          if (route.host != "*" && id != DEFAULT_TENANT &&
-              !std::ranges::any_of(tenant->verified, [&](auto& c) { return c.hostname == host; })) continue;
-          if (prefix.size() == matched && id != DEFAULT_TENANT) continue;
-          best = tenant;
-          matched = prefix.size();
-        }
-      }
+      candidates.push_back(tenant->manifest.tenantId);
+      views.push_back({tenant->manifest, tenant->verified});
     }
-    return best;
+    // Deployment policy gates new writes only. Use the installed route
+    // rule even when a restart or eviction forces a cold read.
+    auto match = state::selectRoute(host, path, views, "base.test");
+    if (!match) return {};
+    for (auto& tenant : options)
+      if (tenant->manifest.tenantId == match->tenantId) return tenant;
+    throw std::runtime_error("matched outside the supplied candidates");
   }
 
   uint64_t now = 0;
@@ -367,6 +360,34 @@ void readRaces(kj::WaitScope& wait) {
         "missing deletion check after final listing");
     s.afterList = {};
   }
+}
+
+void installedRoutes(kj::WaitScope& wait) {
+  Fixture f(wait);
+  auto& s = f.store;
+  s.route("default", "*", "/app");
+  s.route("default", "*", "/app/tie");
+  s.route("app", "base.test", "/app");
+  s.route("app", "*", "/app/stored/");
+  s.route("app", "*", "/app/tie");
+  auto& installed = s.tenants.at("app").at(1);
+  check(checkRoutes(RouteWriter::API, installed, "base.test", {}, false) == RouteError::WRONG_PREFIX,
+      "path write gate did not reject the same routes");
+  f.start();
+  // An exact host beats a wildcard of equal length. A longer wildcard
+  // wins before host specificity. Only an equal match goes to default.
+  expect(f.route("BASE.TEST.:443", "/app?next=/other"), "app");
+  expect(f.route("base.test", "/app/tie?x"), "default");
+  expect(f.route("other.test", "/app/stored/item"), "app");
+  expect(f.route("other.test", "/app/storedx"), "default");
+  f.catalog.evict();
+  expect(f.route("base.test", "/app/stored/?q"), "app");
+  check(s.calls["read:app"] == 2, "did not reload the installed path after eviction");
+  TenantCatalog restarted(s, standard, "base.test", s);
+  restarted.start({}).wait(wait);
+  expect(restarted.route("base.test", "/app?x").wait(wait), "app");
+  expect(restarted.route("other.test", "/app/stored/item").wait(wait), "app");
+  check(s.calls["read:app"] == 3, "restart did not read a fresh tenant view");
 }
 
 void routing(kj::WaitScope& wait) {
@@ -806,6 +827,40 @@ void registrations(kj::WaitScope& wait) {
   expect(f.get("app"), "app", 3);
   check(s.total == calls + 2 && !s.calls["registration:" + restoring] && s.calls["read:default"] == 1,
       "checked an inactive namespace or unrelated tenant");
+}
+
+void gapInvalidation(kj::WaitScope& wait) {
+  Fixture f(wait);
+  auto& s = f.store;
+  s.route("a", "owned.test", "/");
+  s.put("a").hostnames["owned.test"] = {"one", 1};
+  s.claim("a", "owned.test", "one");
+  const std::string ns(64, 'a');
+  s.put("a").databases["db"] = {{ns, 1, "active", 1}, std::nullopt};
+  s.registrations[ns] = {ns, "a", NamespaceRegistration::DATABASE, 1, 1};
+  f.start();
+  auto old = expect(f.route("owned.test", "/"), "a");
+  error(f.route("empty.test", "/"), LookupError::NOT_FOUND);
+  auto gate = s.delay("read:a");
+  auto gap = f.catalog.refresh({{{writer, 10}}, {}, true});
+  check(!gap.poll(wait), "gap did not check the resident");
+  for (std::string host : {"owned.test", "empty.test"}) {
+    s.errors.insert("claim:" + host);
+    error(f.route(host, "/"), LookupError::STORAGE_UNAVAILABLE);
+    s.errors.clear();
+  }
+  check(old->verified.size() == 1 && expect(f.get("a"), "a")->verified.empty(),
+      "gap retained a cached proof or changed a held snapshot");
+  s.errors.insert("registration:" + ns);
+  gate->fulfill();
+  rejects(kj::mv(gap), wait);
+  check(f.catalog.applied() == Cursor{{writer, 1}} && s.calls["registration:" + ns] == 2,
+      "gap skipped an active registration or acknowledged its failure");
+  s.errors.clear();
+  f.refresh({{{writer, 10}}, {}, true});
+  expect(f.route("owned.test", "/"), "a");
+  check(f.catalog.applied() == Cursor{{writer, 10}} && s.calls["registration:" + ns] == 3,
+      "recovery omitted a resident registration");
 }
 
 void reconciliation(kj::WaitScope& wait) {
@@ -1504,6 +1559,7 @@ int main() {
   kj::WaitScope wait(loop);
   histories(wait);
   readRaces(wait);
+  installedRoutes(wait);
   routing(wait);
   claimSlots(wait);
   hostChanges(wait);
@@ -1513,6 +1569,7 @@ int main() {
   publication(wait);
   missingVersion(wait);
   registrations(wait);
+  gapInvalidation(wait);
   reconciliation(wait);
   failedBatch(wait);
   overlap(wait);

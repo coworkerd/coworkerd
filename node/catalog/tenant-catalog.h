@@ -45,7 +45,8 @@ public:
   virtual uint64_t monotonicMs() const = 0;
   // List all pages after the hinted claim and take the maximum including
   // that claim. With no usable hint list from the start. Skip current.
-  // Check the winning tenant and random number in its latest manifest.
+  // Verify the winning tenant, random number and original slot against
+  // the same hostname in its latest active manifest.
   // Both reads return nullopt only on a proved miss. Fail uncertain reads.
   virtual kj::Promise<std::optional<state::Claim>> latest(std::string hostname) = 0;
   // Check registration and deletion. Read the hinted revision, then list
@@ -72,8 +73,9 @@ public:
   virtual bool matchesDefinition(const state::Manifest&, const state::CodeObject&) const = 0;
   // A claimed host has exactly one candidate, even on a route miss.
   // Otherwise compare the path tenant and default under the injected rule.
-  // An equal match goes to the system tenant default. Return an empty
-  // pointer on no match. Arrival order confers no priority (§7.2).
+  // Select installed routes even when new path writes are disabled.
+  // Match the query-free path by longest prefix, then exact host, then
+  // default on a tie. Return an empty pointer on no match (§7.2).
   virtual Tenant selectRoute(std::string_view hostname, std::string_view path,
       std::span<const Tenant> candidates) const = 0;
 };
@@ -98,6 +100,7 @@ public:
   kj::Promise<Lookup> byId(std::string tenantId) override;
   // Lowercase the hostname and strip port and trailing dot before lookup.
   // An invalid name has no owner. Never construct a claim key for it.
+  // Exclude the query before choosing tenants and matching routes.
   kj::Promise<Lookup> route(std::string hostname, std::string path);
   // Record the cursor before first load. Treat an in-flight load as loaded
   // and reread its latest revision if named during loading. Invalidate both

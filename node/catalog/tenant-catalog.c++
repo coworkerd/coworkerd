@@ -650,7 +650,10 @@ struct TenantCatalog::State {
     std::map<std::string, uint64_t> targets;
     std::set<std::string> claims, deleted;
     if (changes.recheckLoaded) {
+      // Lost or unknown entries can also have named a claimed host.
+      // Invalidate both answers before the first recheck can suspend.
       misses.clear();
+      owners.clear();
       for (auto& [host, decision] : deciding) ++decision.generation;
       for (auto& [id, item] : residents) targets[id] = 0;
     }
@@ -760,6 +763,8 @@ kj::Promise<Lookup> TenantCatalog::byId(std::string id) {
 }
 
 kj::Promise<Lookup> TenantCatalog::route(std::string hostname, std::string path) {
+  // Candidate extraction and prefix ranking must see the same path.
+  if (auto query = path.find('?'); query != std::string::npos) path.resize(query);
   return state->route(catalogHost(std::move(hostname)), std::move(path));
 }
 
