@@ -53,7 +53,7 @@ public:
   virtual kj::Promise<void> retire(Member) = 0;
 
   // Identity, retirement, and lease state of this node, checked before every
-  // bucket write or release (§§6.3 step 4, 6.5). Defaults fail closed.
+  // bucket write or release (§§6.3 step 4, 6.5). Every hook fails closed.
   virtual std::optional<Member> selfMember() const;
   virtual kj::Promise<bool> isRetired(std::string nodeId);
   virtual bool leaseValid() const;
@@ -62,16 +62,26 @@ public:
   // deadline when StopPlan::backByUnixMs is omitted (§6.4).
   virtual uint64_t currentUnixMs() const;
 
+  // Namespace activity, local reclamation of proven-deleted namespaces (§10),
+  // and pre-upload alarm hint publication (§§4.1, 6.3, 11). Every hook fails
+  // closed unless implemented.
+  virtual kj::Promise<bool> namespaceActive(std::string namespaceId);
+  virtual kj::Promise<void> reclaimDeletedNamespace(std::string namespaceId);
+  virtual kj::Promise<void> publishHintsBeforeUpload(TermRecord term);
+
   // Durable departure boundary (§§6.1, 6.4, docs/bucket-format.md §12):
   // closes partner append admission durably across restarts, settles admitted
-  // appends, excludes new shard ownership / settles in-flight partner changes,
-  // and pages post-exclusion owned terms in bounded batches. Every hook fails
-  // closed unless implemented.
+  // appends, durably excludes new shard ownership (persisting through uncertain
+  // retirement) and settles in-flight changes, and pages BOTH post-exclusion
+  // currently owned terms AND any retained unuploaded owner logs from prior
+  // crashed/superseded terms in bounded batches. Every hook fails closed.
   virtual kj::Promise<void> closePartnerAdmissionDurably();
   virtual bool partnerAdmissionClosed() const;
   virtual kj::Promise<void> settleAdmittedAppends();
   virtual kj::Promise<void> excludeNewOwnershipAndSettleChanges();
+  virtual bool ownershipExcludedDurably() const;
   virtual kj::Promise<OwnedTermPage> ownedTermsPage(std::string cursor, size_t maxTerms);
+  virtual kj::Promise<OwnedTermPage> retainedOwnerLogsPage(std::string cursor, size_t maxTerms);
 };
 
 // On return as the sole holder, upload the retained log under its original
@@ -106,11 +116,17 @@ kj::Promise<ReturnAction> recoverSoleHolder(LeavingIO&, TermRecord previous,
 // `leavePermanently(io, plan)` execute the exact same durable protocol.
 class PermanentDepartureIO: public LeavingIO {
 public:
+  kj::Promise<bool> isRetired(std::string nodeId) override = 0;
+  kj::Promise<bool> namespaceActive(std::string namespaceId) override = 0;
+  kj::Promise<void> reclaimDeletedNamespace(std::string namespaceId) override = 0;
+  kj::Promise<void> publishHintsBeforeUpload(TermRecord term) override = 0;
   kj::Promise<void> closePartnerAdmissionDurably() override = 0;
   bool partnerAdmissionClosed() const override = 0;
   kj::Promise<void> settleAdmittedAppends() override = 0;
   kj::Promise<void> excludeNewOwnershipAndSettleChanges() override = 0;
+  bool ownershipExcludedDurably() const override = 0;
   kj::Promise<OwnedTermPage> ownedTermsPage(std::string cursor, size_t maxTerms) override = 0;
+  kj::Promise<OwnedTermPage> retainedOwnerLogsPage(std::string cursor, size_t maxTerms) override = 0;
 };
 kj::Promise<void> leavePermanently(PermanentDepartureIO&, StopPlan);
 
@@ -129,13 +145,14 @@ class PartnerTracker {
 public:
   explicit PartnerTracker(uint64_t startMonotonicMs);
 
-  // Records peer reachability and optional membership epoch. Observing a new
-  // membership epoch clears any stopping notice from an earlier epoch and
-  // starts a fresh stability window even if reachability stayed true.
+  // Records peer reachability and its required positive membership epoch
+  // (`memberEpoch > 0`). Observing a new membership epoch clears any stopping
+  // notice from an earlier epoch and starts a fresh reachability stability
+  // window without resetting an uninterrupted silence timer.
   void onReachability(const std::string& nodeId, bool reachable, uint64_t nowMonotonicMs,
-      uint64_t memberEpoch = 0);
+      uint64_t memberEpoch);
   void onStoppingNotice(const std::string& nodeId, rpc::Stopping::Reader notice,
-      uint64_t nowMonotonicMs, uint64_t memberEpoch = 0);
+      uint64_t nowMonotonicMs, uint64_t memberEpoch);
   // Recording a new commit or write activity must NOT reset connection timers.
   void noteCommitPending(uint64_t nowMonotonicMs);
   // Reclaims peer state for departed nodes that are neither in current bucket
@@ -164,12 +181,16 @@ private:
     uint64_t memberEpoch = 0;
     uint64_t stopEpoch = 0;
     uint64_t unchangedSinceMs = 0;
+    uint64_t stateChangeSeq = 0;
+    uint64_t stopSeq = 0;
   };
   uint64_t trackingStartMs = 0;
+  uint64_t nextEventSeq = 1;
   std::map<std::string, PeerState> peers;
   // First-observation monotonic timestamp for partners with no connection
   // record yet, so evaluating long after boot still observes a full silence
-  // interval before requesting replacement (§6.3).
+  // interval before requesting replacement (§6.3) and an explicit unreachable
+  // observation preserves uninterrupted silence.
   mutable std::map<std::string, uint64_t> unobservedSinceMs;
 };
 
