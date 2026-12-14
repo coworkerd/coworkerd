@@ -30,7 +30,9 @@ ProgressSummary report(const DeploymentProgress& node) {
 void deliveries() {
   DeploymentProgress node({{A, 2}});
   auto before = node.batchVersion();
-  check(!node.apply(before, std::nullopt) && node.batchVersion() == before, "incomplete page");
+  check(!node.apply(before, std::nullopt) && node.batchVersion() == before &&
+      node.through() == state::Cursor{{A, 2}} && !report(node).took({A, 3}, "cold"),
+      "incomplete page cannot advance the writer");
   check(node.apply(before, change(B, 1, "cold", 8)).value().empty(), "cold read");
   check(node.planVersion() == 0 && !node.trialReady("cold", 8), "progress is not a plan");
   check(report(node).took({A, 2}, "cold") && report(node).took({B, 1}, "cold"), "independent writers");
@@ -47,7 +49,8 @@ void deliveries() {
   check(node.finish(node.begin("a"), 9), "retry");
   check(node.trialReady("a", 9) && !node.trialReady("a", 10), "tenant revision");
   auto plan = node.planVersion();
-  check(plan != 0, "installation invalidates");
+  check(plan != 0 && node.through() == state::Cursor{{A, 3}, {B, 1}},
+      "installation invalidates without changing positions");
   check(node.finish(node.begin("a"), 9) && node.planVersion() == plan, "unchanged recheck");
   auto positions = node.through();
   node.localChange();
