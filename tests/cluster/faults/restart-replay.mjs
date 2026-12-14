@@ -64,7 +64,7 @@ function expand(block, size) {
 }
 
 export function readLtx(bytes) {
-  assert.equal(bytes.toString('ascii', 0, 4), 'LTX1');
+  assert.equal(bytes.toString('latin1', 0, 4), 'LTX1');
   assert.equal(bytes.readUInt32BE(4), 0);
   const size = bytes.readUInt32BE(8);
   const count = bytes.readUInt32BE(12);
@@ -77,6 +77,7 @@ export function readLtx(bytes) {
   const after = bytes.readBigUInt64BE(bytes.length - 16);
   const parts = [bytes.subarray(0, 100)];
   const changes = new Map();
+  const blocks = [];
   let at = 100, previous = 0;
   while (bytes.readUInt32BE(at)) {
     const page = bytes.readUInt32BE(at);
@@ -87,6 +88,7 @@ export function readLtx(bytes) {
     parts.push(bytes.subarray(at, at + 10));
     at += 10;
     const image = expand(bytes.subarray(at, at + length), size);
+    blocks.push([at, at + length]);
     changes.set(page, image);
     parts.push(image);
     at += length;
@@ -97,7 +99,7 @@ export function readLtx(bytes) {
   // determines which pages this reader sees.
   parts.push(bytes.subarray(at, -8));
   assert.equal(crc(parts), bytes.readBigUInt64BE(bytes.length - 8), 'file checksum');
-  return { first, last, size, count, before, after, changes };
+  return { first, last, size, count, before, after, changes, blocks };
 }
 
 export function replay(files, cut) {

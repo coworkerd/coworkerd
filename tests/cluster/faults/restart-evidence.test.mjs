@@ -1,0 +1,153 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { withBarriers } from './barriers.mjs';
+import { checkBroken, checkCold, checkForeign, checkOpen, checkRestart } from './restart-evidence.mjs';
+import { checksum } from './restart-replay.mjs';
+
+// Controls for the observations required from the live fixture. These
+// traces exercise the assertions without claiming a daemon was restarted.
+const node = 'node-1';
+const a = Buffer.alloc(512, 'A');
+const b = Buffer.alloc(512, 'B');
+const c = Buffer.alloc(512, 'C');
+const base = { key: 'base', first: 1n, last: 1n, term: 7n, size: 512, count: 2,
+  changes: new Map([[1, a], [2, b]]), before: 0n, after: checksum([a, b]), blocks: [[110, 134], [144, 168]] };
+const suffix = { key: 'suffix', first: 2n, last: 2n, term: 7n, size: 512, count: 1,
+  changes: new Map([[1, c]]), before: base.after, after: checksum([c]), blocks: [[110, 140]] };
+const match = { database: 'root', trigger: 'request', files: [base], local: Buffer.concat([a, b]),
+  position: { term: 7n, through: 1n, checksum: base.after }, result: 'stored value' };
+const current = { instance: 'new', term: 8n };
+const old = { instance: 'old', boot: 'boot1', term: 7n, pending: 'withheld', partners: ['node-2', 'node-3'] };
+
+async function trace(kind, { rebuild = false, prefix = false } = {}) {
+  return withBarriers('restart-' + kind, async barriers => {
+    const step = (operation, position = 'shard', id = node) => barriers.step(id, operation, position, 1);
+    barriers.observe(step('owner'), old);
+    barriers.observe(step('restarting'), { ...old, at: 1, backBy: 20 });
+    barriers.observe(step('exit'), { ...old, at: 2 });
+    barriers.observe(step('start'), { instance: 'new', boot: kind === 'process' ? 'boot1' : 'boot2', at: 3 });
+    barriers.observe(step('partner-upload', 'shard', 'node-2'), { term: 7n, key: 'withheld' });
+    barriers.observe(step('term-open'), current);
+    const broken = operation => step(operation, 'broken');
+    barriers.observe(broken('first-open'), { ...current, trigger: 'request' });
+    for (const scan of [1, 2]) {
+      barriers.observe(broken('listing'), { ...current, scan, ranges: [[1n, 1n], [3n, 3n]] });
+    }
+    barriers.clientResult(broken('result'), { error: 'gap' });
+    const database = prefix ? 'alarm' : 'root';
+    const record = (operation, data) => barriers.observe(step(operation, database), { ...current, ...data });
+    record('first-open', { trigger: prefix ? 'alarm' : 'request' });
+    record('read', { key: 'base', begin: 0, end: rebuild ? 206 : 110 });
+    if (prefix) {
+      record('read', { key: 'suffix', begin: 120, end: 140 });
+      record('read', { key: 'suffix', begin: 105, end: 123 });
+    }
+    const cut = step('cut-answer', database);
+    const gate = barriers.hold(cut);
+    const answer = barriers.afterWrite(cut, async () => ({ ...current, start: prefix ? 3n : 2n }));
+    await gate.reached;
+    gate.release();
+    await answer;
+    record('serve', { source: rebuild ? 'bucket' : 'local', pages: prefix ? [c] : [a, b] });
+    record('commit', { number: prefix ? 3n : 2n });
+    barriers.clientResult(step('result', database), 'stored value');
+    return barriers.events;
+  });
+}
+
+function change(events, operation, update) {
+  return events.flatMap(e => e.step.operation === operation && ['observe', 'reach', 'client'].includes(e.action)
+    ? update(e) : e);
+}
+
+test('process restart needs a fresh owner term, the restart window and a partner upload', async () => {
+  const events = await trace('process');
+  const check = rows => checkRestart(rows, 'shard', 'process');
+  check(events);
+  const replace = (op, detail) => change(events, op, e => ({ ...e, detail: { ...e.detail, ...detail } }));
+  assert.throws(() => check(change(events, 'restarting', () => [])), /expected one restarting/);
+  assert.throws(() => check(replace('restarting', { backBy: 3 })), /outside restart mark/);
+  assert.throws(() => check(replace('start', { instance: 'old' })), /old process/);
+  assert.throws(() => check(replace('term-open', { term: 9n })), /intervening/);
+  assert.throws(() => check(replace('partner-upload', { key: 'other' })), /unrelated upload/);
+  assert.throws(() => check(change(events, 'partner-upload', e => ({ ...e, sequence: 9 }))), /must precede/);
+  assert.throws(() => check(change(events, 'partner-upload', e => ({ ...e, step: { ...e.step, node } }))), /not a partner/);
+  assert.throws(() => check(change(events, 'exit', e => [e, { ...e, step: { ...e.step, operation: 'released' } }])),
+    /release on restart/);
+});
+
+test('matching image requires a cut, exact pages, next commit and no page download', async () => {
+  const events = await trace('process');
+  const owner = checkRestart(events, 'shard', 'process');
+  const check = rows => checkOpen(rows, owner, match);
+  check(events);
+  const replace = (op, detail) => change(events, op, e => ({ ...e, detail: { ...e.detail, ...detail } }));
+  assert.throws(() => check(replace('serve', { source: 'bucket' })), /wrong image source/);
+  assert.throws(() => check(replace('first-open', { trigger: 'alarm' })), /alarm/);
+  assert.throws(() => check(change(events, 'result', e => ({ ...e, step: { ...e.step, attempt: 2 } }))), /attempt/);
+  assert.throws(() => check(replace('read', { end: 206 })), /downloaded cached/);
+  assert.throws(() => check(replace('first-open', { instance: 'old' })), /wrong process/);
+  assert.throws(() => check(replace('serve', { term: 7n })), /wrong term/);
+  assert.throws(() => check(replace('serve', { pages: [a, b, c] })), /first served pages/);
+  assert.equal(checksum([b, a]), base.after);
+  assert.throws(() => check(replace('serve', { pages: [b, a] })), /first served pages/);
+  assert.throws(() => check(replace('commit', { number: 3n })), /next commit/);
+  assert.throws(() => check(change(events, 'cut-answer', () => [])), /expected one cut-answer/);
+  assert.throws(() => check(change(events, 'cut-answer', e => ({ ...e, sequence: 99 }))), /must precede/);
+  assert.throws(() => check(replace('cut-answer', { start: 1n })), /cut boundary/);
+  assert.throws(() => check(change(events, 'result', e => ({ ...e, action: 'observe' }))), /client/);
+  checkCold(events, 'cold');
+  assert.throws(() => checkCold(change(events, 'first-open', e => ({ ...e, step: { ...e.step, position: 'cold' } })),
+    'cold'), /cold database touched/);
+});
+
+test('alarm reads only the needed suffix, including every byte across overlapping responses', async () => {
+  const events = await trace('process', { prefix: true });
+  const owner = checkRestart(events, 'shard', 'process');
+  const check = rows => checkOpen(rows, owner, { ...match, database: 'alarm', trigger: 'alarm', files: [base, suffix] });
+  check(events);
+  assert.throws(() => check(change(events, 'read', e => e.detail.begin === 120 ? [] : e)), /missing page bytes/);
+  assert.throws(() => check(change(events, 'read', e => e.detail.key === 'base' ?
+    { ...e, detail: { ...e.detail, end: 111 } } : e)), /downloaded cached/);
+});
+
+test('same number with wrong term, wrong checksum, corrupt bytes or absent position needs a rebuild', async () => {
+  const rebuilt = await trace('process', { rebuild: true });
+  const reused = await trace('process');
+  for (const change of [
+    { position: { ...match.position, term: 6n } }, { position: { ...match.position, checksum: 1n } },
+    { local: Buffer.concat([a, c]) }, { position: undefined },
+  ]) {
+    const check = rows => checkOpen(rows, checkRestart(rows, 'shard', 'process'), { ...match, ...change });
+    check(rebuilt);
+    assert.throws(() => check(reused), /missing page bytes/);
+  }
+});
+
+test('a changed boot rebuilds even an exact match', async () => {
+  const rows = await trace('host', { rebuild: true });
+  checkOpen(rows, checkRestart(rows, 'shard', 'host'), match);
+  assert.throws(() => checkRestart(rows, 'shard', 'process'), /wrong boot/);
+  const trusted = await trace('host');
+  assert.throws(() => checkOpen(trusted, checkRestart(trusted, 'shard', 'host'), match), /missing page bytes/);
+});
+
+test('foreign directory refuses startup before reuse', () => withBarriers('foreign', async barriers => {
+  const event = name => barriers.step(node, name, 'directory', 1);
+  barriers.observe(event('start'), { instance: 'new', cluster: 'one', directory: 'two' });
+  barriers.observe(event('startup-refused'), { instance: 'new', reason: 'cluster-mismatch' });
+  checkForeign(barriers.events, node);
+  const rows = change(barriers.events, 'start', e => [e, { ...e, step: event('first-open') }]);
+  assert.throws(() => checkForeign(rows, node), /work before refusal/);
+}));
+
+test('a repeated gap must fail the request', async () => {
+  const events = await trace('process');
+  const owner = checkRestart(events, 'shard', 'process');
+  const check = rows => checkBroken(rows, owner, 'broken', 'gap');
+  check(events);
+  assert.throws(() => check(change(events, 'result', e => ({ ...e, detail: { value: '' } }))), /error/);
+  assert.throws(() => check(events.filter(e => e.detail?.scan !== 1)), /fresh listing/);
+  assert.throws(() => check(change(events, 'listing', e => ({ ...e, detail: { ...e.detail, scan: 1 } }))),
+    /repeated listing/);
+});
