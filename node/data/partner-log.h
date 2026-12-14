@@ -202,7 +202,9 @@ public:
   // Includes a verified initial bucket prefix for a stream starting mid-history.
   kj::Promise<void> uploaded(PartnerPosition, uint64_t nowMs);
   // Retry at most 16 pending term refusals per tick, even if the
-  // successor has already opened with other partners. Reclaim abandoned
+  // successor has already opened with other partners. During departure,
+  // keep retrying fences independently of the final drain. Only the
+  // leavePermanently result establishes completion. Reclaim abandoned
   // partial transfers after assemblyIdleMs.
   // Three intervals without notice (90 s by default) trigger an upload.
   // Another append cannot postpone it. Retry failures without losing data.

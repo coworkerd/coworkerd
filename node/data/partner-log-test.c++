@@ -15,6 +15,7 @@ using namespace coworkerd::data;
 using Message = capnp::MallocMessageBuilder;
 
 const Shard shard{std::string(64, 'a'), 7};
+const Shard tenantB{std::string(64, 'd'), 19};
 const Term old{1, 3}, successor{1, 5};
 Object onShard(uint32_t number, char suffix = 'b') {
   std::string id(16, '0');
@@ -255,7 +256,7 @@ struct Fake final: PartnerIO, TestCodec {
 
   bool diskFull() const override { return full; }
   uint32_t shardCount(std::string_view ns) const override {
-    KJ_REQUIRE(ns == shard.namespaceId);
+    KJ_REQUIRE(ns == shard.namespaceId || ns == tenantB.namespaceId);
     return 1024;
   }
   bool membershipValid() const override { return live; }
@@ -337,7 +338,9 @@ struct Fake final: PartnerIO, TestCodec {
 
   kj::Promise<void> createSmallLog(FileKey key, std::string bytes) override {
     if (!key.database.number) {
-      AlarmHint expected{shard, key.database.object.objectId, key.file.term, key.file.end, 0};
+      auto& object = key.database.object;
+      Shard scope{object.namespaceId, shardOf(object.objectId, shardCount(object.namespaceId))};
+      AlarmHint expected{scope, object.objectId, key.file.term, key.file.end, 0};
       KJ_REQUIRE(std::find(hints.begin(), hints.end(), expected) != hints.end());
     }
     KJ_REQUIRE(key.file.kind == File::SMALL_LOG && !bytes.empty() && bytes.size() <= limit);
@@ -546,7 +549,8 @@ void permanentDeparture(kj::WaitScope& wait) {
     auto leaving = log.leavePermanently();
     auto retry = log.leavePermanently();
     auto tick = log.tick(90000);
-    KJ_REQUIRE(!tick.poll(wait) && io.attempts.empty());
+    KJ_REQUIRE(tick.poll(wait) && io.attempts.empty());
+    tick.wait(wait);
     KJ_REQUIRE(!leaving.poll(wait) && !retry.poll(wait) && io.departure.waiting.size() == 1);
     refused(other.send(log).wait(wait), PartnerReply::ADMISSION_CLOSED);
     refused(later.send(log, 0, 20).wait(wait), PartnerReply::ADMISSION_CLOSED);
@@ -805,6 +809,35 @@ void autonomousFences(kj::WaitScope& wait) {
   PartnerLog recovered("peer", io, 30000, io.limit, io);
   for (uint64_t n = 1; n <= 129; ++n)
     refused(Record{1, db, Term{1, n}}.send(recovered).wait(wait), PartnerReply::TERM_OVER);
+}
+
+void departureFences(kj::WaitScope& wait) {
+  Fake io;
+  PartnerLog log("peer", io, 30000, io.limit, io);
+  confirmed(Record{1}.send(log).wait(wait), 1);
+  io.failFence = true;
+  for (uint64_t n = 1; n <= 128; ++n)
+    fails(log.finish(shard, Term{1, n}, Term{1, n + 1}, {}, 1), wait, "failed fence");
+  io.create.hold = true;
+  auto leaving = log.leavePermanently();
+  KJ_REQUIRE(!leaving.poll(wait) && io.closed && io.attempts.size() == 1);
+  fails(log.finish(tenantB, old, successor, {}, 1), wait, "pending term refusals");
+  io.failFence = false;
+  for (unsigned i = 1; i <= 8; ++i) {
+    auto retry = log.tick(i);
+    KJ_REQUIRE(retry.poll(wait));
+    retry.wait(wait);
+    KJ_REQUIRE(log.activity().pendingFences == 128 - i * 16);
+    KJ_REQUIRE(!leaving.poll(wait) && io.attempts.size() == 1);
+    if (i == 1) {
+      auto page = log.finish(tenantB, old, successor, {}, 1).wait(wait);
+      KJ_REQUIRE(page.databases.empty() && io.fenced(tenantB, old));
+    }
+  }
+  KJ_REQUIRE(io.fences.size() == 129 && io.scanVisits == 1);
+  io.create.release();
+  leaving.wait(wait);
+  KJ_REQUIRE(io.durable.empty() && io.bucket.size() == 1);
 }
 
 void targetAmongLiveStreams(kj::WaitScope& wait) {
@@ -1769,6 +1802,10 @@ void isolatedStreams(kj::WaitScope& wait) {
   confirmed(Record{2, db, otherGeneration}.send(log).wait(wait), 2, db, otherGeneration);
   log.uploaded({elsewhere.database, other.number, old, 1}, 1).wait(wait);
   KJ_REQUIRE(io.durable.size() == 2);
+  confirmed(Record{2, elsewhere.database, old, other.number}.send(log).wait(wait), 2, elsewhere.database);
+  log.finish(other, old, successor, {}, 1).wait(wait);
+  AlarmHint expected{other, elsewhere.database.object.objectId, old, 2, 0};
+  KJ_REQUIRE(io.hints == std::vector<AlarmHint>{expected} && io.bucket.size() == 1);
 }
 
 void delayedTrim(kj::WaitScope& wait) {
@@ -2246,6 +2283,7 @@ int main() {
   checksumAcrossSplits(wait);
   boundedFences(wait);
   autonomousFences(wait);
+  departureFences(wait);
   targetAmongLiveStreams(wait);
   isolatedSettlement(wait);
   indexedDrains(wait);

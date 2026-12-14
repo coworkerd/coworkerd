@@ -613,6 +613,7 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
       cursor.erase(0, prefix.size());
     }
     co_await requestClose(shard, term);
+    co_await drain(PartnerScope{shard, term}, 0, true);
     auto answer = co_await io.uploadedFor(shard, term, cursor, pageLimit);
     KJ_REQUIRE(answer.next.empty() || answer.next != cursor, "stalled finish cursor");
     KJ_REQUIRE(answer.shard == shard && answer.term == term && answer.databases.size() <= pageLimit);
@@ -657,7 +658,10 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
         jobs.add(requestClose({ns, number}, term));
       }
     }
-    jobs.add(drain({}, now, io.diskFull()));
+    // Only a finish caller needs a forced scoped drain. Never tie the
+    // next batch of fence retries to an outstanding departure upload.
+    if (!stopping) jobs.add(drain({}, now, io.diskFull()));
+    else if (!leaving) tasks.add(leavePermanently());
     co_await kj::joinPromises(jobs.releaseAsArray());
   }
 
@@ -686,7 +690,6 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
       co_await io.fenceAndFlush(shard, term);
     }
     closing.erase(fence(shard, term));
-    co_await drain(PartnerScope{shard, term}, 0, true);
   }
 
   kj::Promise<void> leavePermanently() {
@@ -747,7 +750,6 @@ kj::Promise<void> PartnerLog::uploaded(PartnerPosition pos, uint64_t nowMs) {
 
 kj::Promise<void> PartnerLog::tick(uint64_t nowMs) {
   state->expire(nowMs);
-  if (state->stopping) return state->leavePermanently();
   return state->canceler.wrap(state->tick(nowMs));
 }
 
