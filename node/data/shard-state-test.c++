@@ -1745,10 +1745,154 @@ void testVoluntaryRetirementRestartAndDeletedSettlement(kj::WaitScope& ws) {
         "serialized deletion prevented premature dispatch");
 
     ctrl.settleAndReclaimDeletedDatabase(io, "del-2").wait(ws);
-    auto rec = ctrl.retire(store, reqD).wait(ws);
-    check(rec == reqD && io.uploaded == std::vector<std::string>{"live-1"} &&
-        (io.reclaimed == std::vector<std::string>{"del-1", "del-2"}),
-        "retirement succeeded only after both del-1 and del-2 were locally reclaimed");
+
+    // 3. Exact Item #26 race via ctrl.retire(): on an already-recovered drained
+    //    controller, another recover() pauses holding the controller lock, a
+    //    deletion callback queues behind it, and retirement starts. Retirement
+    //    MUST NOT bypass the lock or start bucket createOnce; it must prevent
+    //    new deletion callbacks, drain the queued callback, see del-queued-1,
+    //    and refuse!
+    {
+      auto loadGate = kj::newPromiseAndFulfiller<void>();
+      auto loadEntered = kj::newPromiseAndFulfiller<void>();
+      depStore.suspendNextLoad = kj::mv(loadGate.promise);
+      depStore.onLoadSuspended = kj::mv(loadEntered.fulfiller);
+      auto recTask = ctrl.recover().eagerlyEvaluate(nullptr);
+      loadEntered.promise.wait(ws);
+
+      auto queuedDel = ctrl.recordRetainedDeletedDatabase("del-queued-1").eagerlyEvaluate(nullptr);
+      auto retTask2 = ctrl.retire(store, reqD).eagerlyEvaluate(nullptr);
+      check(store.ops.empty() && store.retiredRecords.empty() &&
+          !depStore.persisted["node-d"].retirementDispatched,
+          "ctrl.retire must wait for paused recover() and queued deletion callback before createOnce");
+
+      // Any NEW deletion callback after retirement dispatch fencing begins must be rejected!
+      expectKjFailure([&] {
+        ctrl.recordRetainedDeletedDatabase("del-rejected-while-fenced").wait(ws);
+      }, "new deletion callback must be refused while retirement dispatch is fenced");
+
+      loadGate.fulfiller->fulfill();
+      recTask.wait(ws);
+      queuedDel.wait(ws);
+      expectKjFailure([&] { (void)retTask2.wait(ws); },
+          "ctrl.retire must see queued deletion callback del-queued-1 and refuse");
+      check(depStore.persisted["node-d"].retainedDeletedDatabases == std::set<std::string>{"del-queued-1"} &&
+          ctrl.state().retainedDeletedDatabases == std::set<std::string>{"del-queued-1"} &&
+          !depStore.persisted["node-d"].retirementDispatched &&
+          store.ops.empty() && store.retiredRecords.empty(),
+          "queued deletion callback prevented bucket createOnce before reclamation");
+
+      ctrl.settleAndReclaimDeletedDatabase(io, "del-queued-1").wait(ws);
+    }
+
+    // 4. Same Item #26 race via direct retireNode() AND with a second live controller!
+    {
+      VoluntaryDepartureController ctrl2("node-d", depStore);
+      ctrl2.recover().wait(ws);
+
+      auto loadGate = kj::newPromiseAndFulfiller<void>();
+      auto loadEntered = kj::newPromiseAndFulfiller<void>();
+      depStore.suspendNextLoad = kj::mv(loadGate.promise);
+      depStore.onLoadSuspended = kj::mv(loadEntered.fulfiller);
+      auto recTask = ctrl.recover().eagerlyEvaluate(nullptr);
+      loadEntered.promise.wait(ws);
+
+      auto queuedDel = ctrl.recordRetainedDeletedDatabase("del-queued-2").eagerlyEvaluate(nullptr);
+      auto retTask3 = retireNode(store, reqD, VoluntaryDepartureProof{&depStore})
+          .eagerlyEvaluate(nullptr);
+      check(store.ops.empty() && store.retiredRecords.empty() &&
+          !depStore.persisted["node-d"].retirementDispatched,
+          "direct retireNode must wait for queued deletion callback before createOnce");
+
+      // New deletion callbacks on BOTH controllers must be refused while fenced!
+      expectKjFailure([&] {
+        ctrl.recordRetainedDeletedDatabase("del-new-ctrl1").wait(ws);
+      }, "new deletion callback on ctrl1 refused while direct retireNode is fenced");
+      expectKjFailure([&] {
+        ctrl2.recordRetainedDeletedDatabase("del-new-ctrl2").wait(ws);
+      }, "new deletion callback on ctrl2 refused while direct retireNode is fenced");
+
+      loadGate.fulfiller->fulfill();
+      recTask.wait(ws);
+      queuedDel.wait(ws);
+      expectKjFailure([&] { (void)retTask3.wait(ws); },
+          "direct retireNode must drain del-queued-2 and refuse before createOnce");
+      check(depStore.persisted["node-d"].retainedDeletedDatabases == std::set<std::string>{"del-queued-2"} &&
+          !depStore.persisted["node-d"].retirementDispatched &&
+          store.ops.empty() && store.retiredRecords.empty(),
+          "direct retireNode did not start bucket createOnce before del-queued-2 reclamation");
+
+      ctrl.settleAndReclaimDeletedDatabase(io, "del-queued-2").wait(ws);
+    }
+
+    // 5. If a queued deletion callback fails to persist while retirement is waiting to
+    //    drain it, retirement MUST refuse instead of retiring over an unpersisted deletion!
+    {
+      auto loadGate = kj::newPromiseAndFulfiller<void>();
+      auto loadEntered = kj::newPromiseAndFulfiller<void>();
+      depStore.suspendNextLoad = kj::mv(loadGate.promise);
+      depStore.onLoadSuspended = kj::mv(loadEntered.fulfiller);
+      auto recTask = ctrl.recover().eagerlyEvaluate(nullptr);
+      loadEntered.promise.wait(ws);
+
+      auto queuedDel = ctrl.recordRetainedDeletedDatabase("del-fail-flush").eagerlyEvaluate(nullptr);
+      depStore.failNextUpdate = true;
+      auto retTaskFail = ctrl.retire(store, reqD).eagerlyEvaluate(nullptr);
+
+      loadGate.fulfiller->fulfill();
+      recTask.wait(ws);
+      expectStorageFailure([&] { queuedDel.wait(ws); },
+          "queued deletion callback fails when local disk flush fails");
+      expectKjFailure([&] { (void)retTaskFail.wait(ws); },
+          "retirement must refuse when a pending deletion callback failed to persist");
+      check(store.ops.empty() && store.retiredRecords.empty() &&
+          !depStore.persisted["node-d"].retirementDispatched,
+          "failed deletion callback prevented premature retirement dispatch");
+    }
+
+    // 6. Paused recover() with NO queued deletion callback: retirement waits for
+    //    recover() to release the controller lock (so stale recover() cannot
+    //    overwrite retirementDispatched), fences new deletion callbacks immediately,
+    //    and continues refusing new deletion/work callbacks while createOnce is in flight!
+    {
+      auto loadGate = kj::newPromiseAndFulfiller<void>();
+      auto loadEntered = kj::newPromiseAndFulfiller<void>();
+      depStore.suspendNextLoad = kj::mv(loadGate.promise);
+      depStore.onLoadSuspended = kj::mv(loadEntered.fulfiller);
+      auto recTask = ctrl.recover().eagerlyEvaluate(nullptr);
+      loadEntered.promise.wait(ws);
+
+      auto createGate = kj::newPromiseAndFulfiller<void>();
+      auto createEntered = kj::newPromiseAndFulfiller<void>();
+      store.suspendNextCreate = kj::mv(createGate.promise);
+      store.onCreateSuspended = kj::mv(createEntered.fulfiller);
+      auto retTaskFinal = ctrl.retire(store, reqD).eagerlyEvaluate(nullptr);
+      check(store.ops.empty() && !depStore.persisted["node-d"].retirementDispatched,
+          "retirement waits for paused recover() to release controller lock before dispatch");
+
+      expectKjFailure([&] {
+        ctrl.recordRetainedDeletedDatabase("del-while-waiting-for-recover").wait(ws);
+      }, "new deletion callback refused while retirement waits for recover()");
+
+      loadGate.fulfiller->fulfill();
+      recTask.wait(ws);
+      createEntered.promise.wait(ws);
+      check(ctrl.state().retirementDispatched && depStore.persisted["node-d"].retirementDispatched,
+          "retirementDispatched persisted and cached before createOnce completes");
+
+      expectKjFailure([&] {
+        ctrl.recordRetainedDeletedDatabase("del-during-create").wait(ws);
+      }, "new deletion callback refused while bucket createOnce is in flight");
+      expectKjFailure([&] {
+        ctrl.beginDeparture({}, {}, {"del-via-begin"}, {}).wait(ws);
+      }, "adding new departure work refused while bucket createOnce is in flight");
+
+      createGate.fulfiller->fulfill();
+      auto rec = retTaskFinal.wait(ws);
+      check(rec == reqD && io.uploaded == std::vector<std::string>{"live-1"} &&
+          (io.reclaimed == std::vector<std::string>{"del-1", "del-2", "del-queued-1", "del-queued-2"}),
+          "retirement succeeded only after all retained deleted databases were locally reclaimed");
+    }
   }
 
   // Scenario E (Item 27): Settling an admitted append MUST atomically record its
@@ -1837,11 +1981,17 @@ void testVoluntaryRetirementRestartAndDeletedSettlement(kj::WaitScope& ws) {
     check(ctrlF.state().retirementDispatched && depStore.persisted["node-f"].retirementDispatched,
         "retirementDispatched stays true in BOTH controller cache and durable store after timeout");
 
-    // Subsequent settlement saves on the SAME controller MUST NOT clear retirementDispatched!
-    ctrlF.recordRetainedDeletedDatabase("late-del-f").wait(ws);
+    // New deletion callbacks after retirement dispatch MUST be refused (Item 26),
+    // and any subsequent allowed/idempotent saves on the SAME controller MUST
+    // preserve retirementDispatched == true (Item 28)!
+    expectKjFailure([&] {
+      ctrlF.recordRetainedDeletedDatabase("late-del-f").wait(ws);
+    }, "new deletion callback must be refused after retirement dispatch timeout");
     ctrlF.settleAndReclaimDeletedDatabase(io, "late-del-f").wait(ws);
-    check(ctrlF.state().retirementDispatched && depStore.persisted["node-f"].retirementDispatched,
-        "subsequent settlement saves preserve durable retirementDispatched == true");
+    ctrlF.beginDeparture().wait(ws);
+    check(ctrlF.state().retainedDeletedDatabases.empty() &&
+        ctrlF.state().retirementDispatched && depStore.persisted["node-f"].retirementDispatched,
+        "subsequent saves preserve durable retirementDispatched == true and reject late deletions");
 
     // Restart against the STILL-ABSENT bucket record -> NodeRegistrationGate MUST refuse!
     FakeNodeDirectory dirF(store);

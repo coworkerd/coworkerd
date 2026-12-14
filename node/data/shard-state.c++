@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <deque>
 #include <exception>
 #include <set>
 #include <sstream>
@@ -678,76 +679,273 @@ std::string formatRetirementDecision(const Retirement& recorded) {
   return out.str();
 }
 
-kj::Promise<VoluntaryDepartureController::AsyncMutex::Guard>
-VoluntaryDepartureController::AsyncMutex::lock() {
-  while (locked) {
-    auto paf = kj::newPromiseAndFulfiller<void>();
-    waiters.push_back(kj::mv(paf.fulfiller));
-    co_await kj::mv(paf.promise);
-  }
-  locked = true;
-  co_return Guard(this);
-}
+struct VoluntaryDepartureController::State {
+  class AsyncMutex {
+  public:
+    struct Guard {
+      AsyncMutex* mutex = nullptr;
+      Guard() = default;
+      explicit Guard(AsyncMutex* m) : mutex(m) {}
+      Guard(Guard&& other) noexcept : mutex(other.mutex) { other.mutex = nullptr; }
+      Guard& operator=(Guard&& other) noexcept {
+        if (this != &other) {
+          release();
+          mutex = other.mutex;
+          other.mutex = nullptr;
+        }
+        return *this;
+      }
+      Guard(const Guard&) = delete;
+      Guard& operator=(const Guard&) = delete;
+      ~Guard() { release(); }
+      void release() {
+        if (mutex) {
+          auto* m = mutex;
+          mutex = nullptr;
+          m->unlock();
+        }
+      }
+    };
 
-void VoluntaryDepartureController::AsyncMutex::unlock() {
-  locked = false;
-  while (!waiters.empty()) {
-    auto next = kj::mv(waiters.front());
-    waiters.pop_front();
-    if (next->isWaiting()) {
-      next->fulfill();
-      return;
+    ~AsyncMutex() noexcept {
+      try { waiters.clear(); } catch (...) {}
+    }
+
+    kj::Promise<Guard> lock() {
+      while (locked) {
+        auto paf = kj::newPromiseAndFulfiller<void>();
+        waiters.push_back(kj::mv(paf.fulfiller));
+        co_await kj::mv(paf.promise);
+      }
+      locked = true;
+      co_return Guard(this);
+    }
+
+  private:
+    bool locked = false;
+    std::deque<kj::Own<kj::PromiseFulfiller<void>>> waiters;
+
+    void unlock() {
+      locked = false;
+      while (!waiters.empty()) {
+        auto next = kj::mv(waiters.front());
+        waiters.pop_front();
+        if (next->isWaiting()) {
+          next->fulfill();
+          return;
+        }
+      }
+    }
+  };
+
+  std::string id;
+  VoluntaryDepartureStore& localStore;
+  std::shared_ptr<VoluntaryDepartureStore::Coordination> coord;
+  AsyncMutex mutex;
+  bool loaded = false;
+  bool admissionClosedLocally = false;
+  VoluntaryDepartureState current;
+
+  State(std::string nodeId, VoluntaryDepartureStore& store,
+      std::shared_ptr<VoluntaryDepartureStore::Coordination> coordination)
+      : id(std::move(nodeId)), localStore(store), coord(std::move(coordination)) {}
+};
+
+struct VoluntaryDepartureStore::Coordination {
+  struct NodeSlot {
+    size_t activeDispatchFences = 0;
+    size_t pendingMutationCallbacks = 0;
+    uint64_t failedMutationCallbackCount = 0;
+    std::deque<kj::Own<kj::PromiseFulfiller<void>>> mutationDrainedWaiters;
+    std::vector<std::weak_ptr<VoluntaryDepartureController::State>> controllers;
+
+    ~NodeSlot() noexcept {
+      try { mutationDrainedWaiters.clear(); } catch (...) {}
+    }
+
+    void notifyMutationDrained() {
+      auto waiters = std::move(mutationDrainedWaiters);
+      mutationDrainedWaiters.clear();
+      for (auto& w : waiters) {
+        if (w->isWaiting()) w->fulfill();
+      }
+    }
+  };
+
+  std::map<std::string, NodeSlot> nodes;
+
+  bool isFenced(const std::string& nodeId) const {
+    auto it = nodes.find(nodeId);
+    return it != nodes.end() && it->second.activeDispatchFences > 0;
+  }
+
+  void pruneIfIdle(const std::string& nodeId) {
+    auto it = nodes.find(nodeId);
+    if (it == nodes.end()) return;
+    auto& slot = it->second;
+    slot.controllers.erase(std::remove_if(slot.controllers.begin(), slot.controllers.end(),
+        [](const std::weak_ptr<VoluntaryDepartureController::State>& wp) { return wp.expired(); }),
+        slot.controllers.end());
+    if (slot.controllers.empty() && slot.activeDispatchFences == 0 &&
+        slot.pendingMutationCallbacks == 0 && slot.mutationDrainedWaiters.empty()) {
+      nodes.erase(it);
     }
   }
+
+  std::vector<std::shared_ptr<VoluntaryDepartureController::State>> liveControllers(
+      const std::string& nodeId) {
+    std::vector<std::shared_ptr<VoluntaryDepartureController::State>> live;
+    auto it = nodes.find(nodeId);
+    if (it == nodes.end()) return live;
+    auto& vec = it->second.controllers;
+    std::vector<std::weak_ptr<VoluntaryDepartureController::State>> kept;
+    kept.reserve(vec.size());
+    for (auto& wp : vec) {
+      if (auto sp = wp.lock()) {
+        kept.push_back(wp);
+        live.push_back(std::move(sp));
+      }
+    }
+    vec = std::move(kept);
+    // Deterministic pointer order prevents deadlock when locking multiple controllers.
+    std::sort(live.begin(), live.end(),
+        [](const auto& a, const auto& b) { return a.get() < b.get(); });
+    live.erase(std::unique(live.begin(), live.end(),
+        [](const auto& a, const auto& b) { return a.get() == b.get(); }), live.end());
+    return live;
+  }
+
+  struct PendingMutationGuard {
+    std::shared_ptr<Coordination> coord;
+    std::string nodeId;
+    bool active = false;
+    bool completed = false;
+
+    PendingMutationGuard(std::shared_ptr<Coordination> c, std::string id, bool enabled)
+        : coord(std::move(c)), nodeId(std::move(id)), active(enabled) {
+      if (active) {
+        ++coord->nodes[nodeId].pendingMutationCallbacks;
+      }
+    }
+    PendingMutationGuard(const PendingMutationGuard&) = delete;
+    PendingMutationGuard& operator=(const PendingMutationGuard&) = delete;
+
+    void markCompleted() { completed = true; }
+
+    ~PendingMutationGuard() {
+      if (!active) return;
+      auto it = coord->nodes.find(nodeId);
+      if (it == coord->nodes.end()) return;
+      auto& slot = it->second;
+      if (!completed) ++slot.failedMutationCallbackCount;
+      if (slot.pendingMutationCallbacks > 0) --slot.pendingMutationCallbacks;
+      if (slot.pendingMutationCallbacks == 0) slot.notifyMutationDrained();
+      coord->pruneIfIdle(nodeId);
+    }
+  };
+
+  struct DispatchFenceGuard {
+    std::shared_ptr<Coordination> coord;
+    std::string nodeId;
+
+    DispatchFenceGuard(std::shared_ptr<Coordination> c, std::string id)
+        : coord(std::move(c)), nodeId(std::move(id)) {
+      ++coord->nodes[nodeId].activeDispatchFences;
+    }
+    DispatchFenceGuard(const DispatchFenceGuard&) = delete;
+    DispatchFenceGuard& operator=(const DispatchFenceGuard&) = delete;
+
+    ~DispatchFenceGuard() {
+      auto it = coord->nodes.find(nodeId);
+      if (it == coord->nodes.end()) return;
+      if (it->second.activeDispatchFences > 0) --it->second.activeDispatchFences;
+      coord->pruneIfIdle(nodeId);
+    }
+  };
+
+  static kj::Promise<void> waitForPendingCallbacksDrained(
+      std::shared_ptr<Coordination> coord, std::string nodeId) {
+    for (;;) {
+      auto it = coord->nodes.find(nodeId);
+      if (it == coord->nodes.end() || it->second.pendingMutationCallbacks == 0) co_return;
+      auto paf = kj::newPromiseAndFulfiller<void>();
+      it->second.mutationDrainedWaiters.push_back(kj::mv(paf.fulfiller));
+      co_await kj::mv(paf.promise);
+    }
+  }
+};
+
+std::shared_ptr<VoluntaryDepartureStore::Coordination> VoluntaryDepartureStore::coordination() {
+  if (!coordinationPtr) {
+    coordinationPtr = std::make_shared<Coordination>();
+  }
+  return coordinationPtr;
 }
 
 VoluntaryDepartureController::VoluntaryDepartureController(
-    std::string nodeId, VoluntaryDepartureStore& localStore)
-    : id(std::move(nodeId)), localStore(localStore) {
-  validateNodeId(id);
+    std::string nodeId, VoluntaryDepartureStore& localStore) {
+  validateNodeId(nodeId);
+  auto coord = localStore.coordination();
+  st = std::make_shared<State>(std::move(nodeId), localStore, coord);
+  coord->nodes[st->id].controllers.push_back(st);
+}
+
+VoluntaryDepartureController::~VoluntaryDepartureController() {
+  if (!st || !st->coord) return;
+  auto it = st->coord->nodes.find(st->id);
+  if (it == st->coord->nodes.end()) return;
+  auto& vec = it->second.controllers;
+  vec.erase(std::remove_if(vec.begin(), vec.end(),
+      [raw = st.get()](const std::weak_ptr<State>& wp) {
+        auto sp = wp.lock();
+        return !sp || sp.get() == raw;
+      }), vec.end());
+  st->coord->pruneIfIdle(st->id);
 }
 
 kj::Promise<void> VoluntaryDepartureController::recover() {
-  auto guard = co_await mutex.lock();
-  auto persisted = co_await localStore.load(id);
+  auto state = st;
+  auto guard = co_await state->mutex.lock();
+  auto persisted = co_await state->localStore.load(state->id);
   VoluntaryDepartureState reloaded = persisted.value_or(VoluntaryDepartureState{});
   // Monotonically preserve any closure/dispatch already active so a delayed
   // recovery can never reopen admission.
-  if (reloaded.departureActive()) admissionClosedLocally = true;
-  if (admissionClosedLocally) {
+  if (reloaded.departureActive()) state->admissionClosedLocally = true;
+  if (state->admissionClosedLocally) {
     reloaded.partnerAppendsClosed = true;
     reloaded.ownerAdmissionClosed = true;
   }
   reloaded.departureIntentPersisted =
-      reloaded.departureIntentPersisted || current.departureIntentPersisted;
+      reloaded.departureIntentPersisted || state->current.departureIntentPersisted;
   reloaded.retirementDispatched =
-      reloaded.retirementDispatched || current.retirementDispatched;
-  current = std::move(reloaded);
-  loaded = true;
+      reloaded.retirementDispatched || state->current.retirementDispatched;
+  state->current = std::move(reloaded);
+  state->loaded = true;
   co_return;
 }
 
-bool VoluntaryDepartureController::recovered() const { return loaded; }
+bool VoluntaryDepartureController::recovered() const { return st->loaded; }
 
 bool VoluntaryDepartureController::mayAcceptPartnerAppend() const {
-  return loaded && !admissionClosedLocally && !current.departureActive();
+  return st->loaded && !st->admissionClosedLocally && !st->current.departureActive();
 }
 
 bool VoluntaryDepartureController::mayOpenOrOwnShard() const {
-  return loaded && !admissionClosedLocally && !current.departureActive();
+  return st->loaded && !st->admissionClosedLocally && !st->current.departureActive();
 }
 
 bool VoluntaryDepartureController::mayConfirmLocalWrite() const {
-  return loaded && !admissionClosedLocally && !current.departureActive();
+  return st->loaded && !st->admissionClosedLocally && !st->current.departureActive();
 }
 
-const VoluntaryDepartureState& VoluntaryDepartureController::state() const { return current; }
+const VoluntaryDepartureState& VoluntaryDepartureController::state() const { return st->current; }
 
 kj::Promise<void> VoluntaryDepartureController::beginDeparture(
     std::set<std::string> unsettledAdmittedAppends,
     std::set<std::string> pendingLiveUploads,
     std::set<std::string> retainedDeletedDatabases,
     std::set<Shard, ShardLess> liveOwnedShards) {
+  auto state = st;
   for (const auto& a : unsettledAdmittedAppends) {
     requireArg(!a.empty(), "admitted append id must be non-empty");
   }
@@ -759,41 +957,74 @@ kj::Promise<void> VoluntaryDepartureController::beginDeparture(
   }
   for (const auto& shard : liveOwnedShards) validateShard(shard);
 
+  const bool addsWork = !unsettledAdmittedAppends.empty() || !pendingLiveUploads.empty() ||
+      !retainedDeletedDatabases.empty() || !liveOwnedShards.empty();
+  if (addsWork) {
+    KJ_REQUIRE(!state->coord->isFenced(state->id) && !state->current.retirementDispatched,
+        "cannot add voluntary departure work once retirement dispatch has begun",
+        state->id.c_str());
+  }
+
   // Irrevocably close local admission immediately BEFORE awaiting serialization
   // so a concurrent delayed recover() can never reopen admission.
-  admissionClosedLocally = true;
-  current.partnerAppendsClosed = true;
-  current.ownerAdmissionClosed = true;
+  state->admissionClosedLocally = true;
+  state->current.partnerAppendsClosed = true;
+  state->current.ownerAdmissionClosed = true;
 
-  auto guard = co_await mutex.lock();
-  current = co_await localStore.update(id, [&](VoluntaryDepartureState& st) {
-    st.departureIntentPersisted = true;
-    st.partnerAppendsClosed = true;
-    st.ownerAdmissionClosed = true;
-    st.unsettledAdmittedAppends.insert(
+  VoluntaryDepartureStore::Coordination::PendingMutationGuard pendingGuard(
+      state->coord, state->id, addsWork);
+  auto guard = co_await state->mutex.lock();
+  state->current = co_await state->localStore.update(state->id, [&](VoluntaryDepartureState& s) {
+    if (addsWork) {
+      KJ_REQUIRE(!s.retirementDispatched,
+          "cannot add voluntary departure work after retirement dispatch",
+          state->id.c_str());
+    }
+    s.departureIntentPersisted = true;
+    s.partnerAppendsClosed = true;
+    s.ownerAdmissionClosed = true;
+    s.unsettledAdmittedAppends.insert(
         unsettledAdmittedAppends.begin(), unsettledAdmittedAppends.end());
-    st.pendingLiveUploads.insert(pendingLiveUploads.begin(), pendingLiveUploads.end());
-    st.retainedDeletedDatabases.insert(
+    s.pendingLiveUploads.insert(pendingLiveUploads.begin(), pendingLiveUploads.end());
+    s.retainedDeletedDatabases.insert(
         retainedDeletedDatabases.begin(), retainedDeletedDatabases.end());
-    st.liveOwnedShards.insert(liveOwnedShards.begin(), liveOwnedShards.end());
+    s.liveOwnedShards.insert(liveOwnedShards.begin(), liveOwnedShards.end());
   });
-  loaded = true;
+  state->loaded = true;
+  pendingGuard.markCompleted();
   co_return;
 }
 
 kj::Promise<void> VoluntaryDepartureController::recordRetainedDeletedDatabase(std::string databaseId) {
-  requireArg(loaded, "voluntary departure state must be recovered before updating");
+  auto state = st;
+  requireArg(state->loaded, "voluntary departure state must be recovered before updating");
   requireArg(!databaseId.empty(), "retained deleted database id must be non-empty");
-  auto guard = co_await mutex.lock();
-  current = co_await localStore.update(id, [&](VoluntaryDepartureState& st) {
-    st.retainedDeletedDatabases.insert(databaseId);
+  // Prevent new deletion callbacks once retirement dispatch fencing or dispatch
+  // has begun; callbacks entered earlier are tracked and drained before dispatch.
+  KJ_REQUIRE(!state->coord->isFenced(state->id) && !state->current.retirementDispatched,
+      "cannot record retained deleted database once retirement dispatch has begun",
+      state->id.c_str(), databaseId.c_str());
+
+  VoluntaryDepartureStore::Coordination::PendingMutationGuard pendingGuard(
+      state->coord, state->id, true);
+  auto guard = co_await state->mutex.lock();
+  KJ_REQUIRE(!state->current.retirementDispatched,
+      "cannot record retained deleted database after retirement dispatch",
+      state->id.c_str(), databaseId.c_str());
+  state->current = co_await state->localStore.update(state->id, [&](VoluntaryDepartureState& s) {
+    KJ_REQUIRE(!s.retirementDispatched,
+        "cannot record retained deleted database after retirement dispatch",
+        state->id.c_str(), databaseId.c_str());
+    s.retainedDeletedDatabases.insert(databaseId);
   });
-  if (current.departureActive()) admissionClosedLocally = true;
+  if (state->current.departureActive()) state->admissionClosedLocally = true;
+  pendingGuard.markCompleted();
   co_return;
 }
 
 kj::Promise<void> VoluntaryDepartureController::settleAdmittedAppend(SettledAppend settled) {
-  requireArg(loaded, "voluntary departure state must be recovered before settling appends");
+  auto state = st;
+  requireArg(state->loaded, "voluntary departure state must be recovered before settling appends");
   requireArg(!settled.appendId.empty(), "admitted append id must be non-empty");
   if (settled.outcome == SettledAppend::Outcome::REJECTED_BEFORE_FLUSH) {
     requireArg(settled.resultingId.empty(),
@@ -803,85 +1034,89 @@ kj::Promise<void> VoluntaryDepartureController::settleAdmittedAppend(SettledAppe
         "flushed append settlement must record its resulting upload or deleted database id");
   }
 
-  auto guard = co_await mutex.lock();
-  current = co_await localStore.update(id, [&](VoluntaryDepartureState& st) {
-    requireArg(st.unsettledAdmittedAppends.contains(settled.appendId),
+  auto guard = co_await state->mutex.lock();
+  state->current = co_await state->localStore.update(state->id, [&](VoluntaryDepartureState& s) {
+    requireArg(s.unsettledAdmittedAppends.contains(settled.appendId),
         "unknown unsettled admitted append id");
-    st.unsettledAdmittedAppends.erase(settled.appendId);
+    s.unsettledAdmittedAppends.erase(settled.appendId);
     if (settled.outcome == SettledAppend::Outcome::FLUSHED_LIVE_RECORD) {
-      st.pendingLiveUploads.insert(settled.resultingId);
+      s.pendingLiveUploads.insert(settled.resultingId);
     } else if (settled.outcome == SettledAppend::Outcome::FLUSHED_DELETED_DATABASE) {
-      st.retainedDeletedDatabases.insert(settled.resultingId);
+      s.retainedDeletedDatabases.insert(settled.resultingId);
     }
   });
-  if (current.departureActive()) admissionClosedLocally = true;
+  if (state->current.departureActive()) state->admissionClosedLocally = true;
   co_return;
 }
 
 kj::Promise<void> VoluntaryDepartureController::uploadPendingLiveRecord(
     VoluntaryDepartureIO& io, std::string recordId) {
-  requireArg(loaded, "voluntary departure state must be recovered before uploading");
+  auto state = st;
+  requireArg(state->loaded, "voluntary departure state must be recovered before uploading");
   requireArg(!recordId.empty(), "live record id must be non-empty");
   // Perform external upload outside the persistence lock so concurrent local
   // deletion callbacks can persist immediately, then apply a serialized delta.
   co_await io.uploadLiveRecord(recordId);
-  auto guard = co_await mutex.lock();
-  current = co_await localStore.update(id, [&](VoluntaryDepartureState& st) {
-    st.pendingLiveUploads.erase(recordId);
+  auto guard = co_await state->mutex.lock();
+  state->current = co_await state->localStore.update(state->id, [&](VoluntaryDepartureState& s) {
+    s.pendingLiveUploads.erase(recordId);
   });
-  if (current.departureActive()) admissionClosedLocally = true;
+  if (state->current.departureActive()) state->admissionClosedLocally = true;
   co_return;
 }
 
 kj::Promise<void> VoluntaryDepartureController::settleAndReclaimDeletedDatabase(
     VoluntaryDepartureIO& io, std::string databaseId) {
-  requireArg(loaded, "voluntary departure state must be recovered before reclaiming");
+  auto state = st;
+  requireArg(state->loaded, "voluntary departure state must be recovered before reclaiming");
   requireArg(!databaseId.empty(), "deleted database id must be non-empty");
   // Permanently deleted databases are settled locally and NEVER uploaded.
   co_await io.reclaimDeletedDatabase(databaseId);
-  auto guard = co_await mutex.lock();
-  current = co_await localStore.update(id, [&](VoluntaryDepartureState& st) {
-    st.retainedDeletedDatabases.erase(databaseId);
+  auto guard = co_await state->mutex.lock();
+  state->current = co_await state->localStore.update(state->id, [&](VoluntaryDepartureState& s) {
+    s.retainedDeletedDatabases.erase(databaseId);
   });
-  if (current.departureActive()) admissionClosedLocally = true;
+  if (state->current.departureActive()) state->admissionClosedLocally = true;
   co_return;
 }
 
 kj::Promise<void> VoluntaryDepartureController::releaseOwnedShard(
     VoluntaryDepartureIO& io, const Shard& shard) {
-  requireArg(loaded, "voluntary departure state must be recovered before releasing shard");
+  auto state = st;
+  requireArg(state->loaded, "voluntary departure state must be recovered before releasing shard");
   validateShard(shard);
   co_await io.releaseOwnedShard(shard);
-  auto guard = co_await mutex.lock();
-  current = co_await localStore.update(id, [&](VoluntaryDepartureState& st) {
-    st.liveOwnedShards.erase(shard);
+  auto guard = co_await state->mutex.lock();
+  state->current = co_await state->localStore.update(state->id, [&](VoluntaryDepartureState& s) {
+    s.liveOwnedShards.erase(shard);
   });
-  if (current.departureActive()) admissionClosedLocally = true;
+  if (state->current.departureActive()) state->admissionClosedLocally = true;
   co_return;
 }
 
 kj::Promise<void> VoluntaryDepartureController::drain(VoluntaryDepartureIO& io) {
-  requireArg(loaded, "voluntary departure state must be recovered before draining");
+  auto state = st;
+  requireArg(state->loaded, "voluntary departure state must be recovered before draining");
   for (;;) {
     std::optional<std::string> nextUpload;
     std::optional<std::string> nextDeletedDb;
     std::optional<Shard> nextShard;
     {
-      auto guard = co_await mutex.lock();
-      if (auto persisted = co_await localStore.load(id)) {
-        current = std::move(*persisted);
-        if (current.departureActive()) admissionClosedLocally = true;
+      auto guard = co_await state->mutex.lock();
+      if (auto persisted = co_await state->localStore.load(state->id)) {
+        state->current = std::move(*persisted);
+        if (state->current.departureActive()) state->admissionClosedLocally = true;
       }
-      KJ_REQUIRE(current.departureIntentPersisted,
-          "voluntary drain requires persisted departure intent first", id.c_str());
-      KJ_REQUIRE(current.unsettledAdmittedAppends.empty(),
-          "voluntary drain requires settling admitted appends first", id.c_str());
-      if (!current.pendingLiveUploads.empty()) {
-        nextUpload = *current.pendingLiveUploads.begin();
-      } else if (!current.retainedDeletedDatabases.empty()) {
-        nextDeletedDb = *current.retainedDeletedDatabases.begin();
-      } else if (!current.liveOwnedShards.empty()) {
-        nextShard = *current.liveOwnedShards.begin();
+      KJ_REQUIRE(state->current.departureIntentPersisted,
+          "voluntary drain requires persisted departure intent first", state->id.c_str());
+      KJ_REQUIRE(state->current.unsettledAdmittedAppends.empty(),
+          "voluntary drain requires settling admitted appends first", state->id.c_str());
+      if (!state->current.pendingLiveUploads.empty()) {
+        nextUpload = *state->current.pendingLiveUploads.begin();
+      } else if (!state->current.retainedDeletedDatabases.empty()) {
+        nextDeletedDb = *state->current.retainedDeletedDatabases.begin();
+      } else if (!state->current.liveOwnedShards.empty()) {
+        nextShard = *state->current.liveOwnedShards.begin();
       } else {
         co_return;
       }
@@ -897,26 +1132,9 @@ kj::Promise<void> VoluntaryDepartureController::drain(VoluntaryDepartureIO& io) 
 }
 
 kj::Promise<Retirement> VoluntaryDepartureController::retire(RetirementStore& store, Retirement request) {
-  requireArg(request.nodeId == id, "retirement nodeId does not match departure controller nodeId");
-  std::optional<Retirement> recorded;
-  std::exception_ptr error;
-  try {
-    recorded = co_await retireNode(store, std::move(request), VoluntaryDepartureProof{&localStore});
-  } catch (...) {
-    error = std::current_exception();
-  }
-  // Always refresh cached state (including retirementDispatched = true after
-  // a create timeout) so no subsequent settlement save can ever see stale state.
-  {
-    auto guard = co_await mutex.lock();
-    if (auto persisted = co_await localStore.load(id)) {
-      current = std::move(*persisted);
-      loaded = true;
-      if (current.departureActive()) admissionClosedLocally = true;
-    }
-  }
-  if (error) std::rethrow_exception(error);
-  co_return std::move(*recorded);
+  auto state = st;
+  requireArg(request.nodeId == state->id, "retirement nodeId does not match departure controller nodeId");
+  co_return co_await retireNode(store, std::move(request), VoluntaryDepartureProof{&state->localStore});
 }
 
 kj::Promise<Retirement> retireNode(
@@ -977,10 +1195,44 @@ kj::Promise<Retirement> retireUnreachableNode(RetirementStore& store, NodeExclus
 kj::Promise<Retirement> retireVoluntaryNode(
     RetirementStore& store, VoluntaryDepartureStore& localStore, Retirement request) {
   validateRetirement(request);
+  // Prevent any new deletion/work callbacks immediately, drain all already-queued
+  // callbacks, and serialize with every live controller for this node before
+  // checking durable preconditions and dispatching cluster/retired-nodes/<id> (§6.4, §12).
+  auto coord = localStore.coordination();
+  VoluntaryDepartureStore::Coordination::DispatchFenceGuard dispatchFence(coord, request.nodeId);
+  const uint64_t failuresBefore = coord->nodes[request.nodeId].failedMutationCallbackCount;
+
+  std::vector<std::shared_ptr<VoluntaryDepartureController::State>> lockedControllers;
+  std::vector<VoluntaryDepartureController::State::AsyncMutex::Guard> controllerGuards;
+  for (;;) {
+    if (coord->nodes[request.nodeId].pendingMutationCallbacks > 0) {
+      co_await VoluntaryDepartureStore::Coordination::waitForPendingCallbacksDrained(
+          coord, request.nodeId);
+      continue;
+    }
+    lockedControllers = coord->liveControllers(request.nodeId);
+    controllerGuards.clear();
+    controllerGuards.reserve(lockedControllers.size());
+    for (auto& c : lockedControllers) {
+      controllerGuards.push_back(co_await c->mutex.lock());
+    }
+    if (coord->nodes[request.nodeId].pendingMutationCallbacks > 0 ||
+        coord->liveControllers(request.nodeId) != lockedControllers) {
+      controllerGuards.clear();
+      lockedControllers.clear();
+      continue;
+    }
+    break;
+  }
+
+  KJ_REQUIRE(coord->nodes[request.nodeId].failedMutationCallbackCount == failuresBefore,
+      "pending voluntary departure callback failed before retirement dispatch",
+      request.nodeId.c_str());
+
   // Atomically check every voluntary precondition against the latest serialized
   // durable state and persist retirementDispatched = true BEFORE creating
   // cluster/retired-nodes/<id> (§6.4, §12).
-  (void)co_await localStore.update(request.nodeId, [&](VoluntaryDepartureState& st) {
+  auto persisted = co_await localStore.update(request.nodeId, [&](VoluntaryDepartureState& st) {
     KJ_REQUIRE(st.departureIntentPersisted,
         "voluntary retirement requires persisted departure intent before dispatch",
         request.nodeId.c_str());
@@ -1004,6 +1256,17 @@ kj::Promise<Retirement> retireVoluntaryNode(
         request.nodeId.c_str());
     st.retirementDispatched = true;
   });
+
+  // Update every live controller's cached state before releasing controller
+  // locks and before starting bucket I/O so retirementDispatched == true is
+  // visible immediately (including across create timeouts and later saves).
+  for (auto& c : lockedControllers) {
+    c->current = persisted;
+    c->loaded = true;
+    if (c->current.departureActive()) c->admissionClosedLocally = true;
+  }
+  controllerGuards.clear();
+  lockedControllers.clear();
 
   co_return co_await RetirementStore::WriteToken::persistAndCleanup(store, std::move(request));
 }

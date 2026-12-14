@@ -7,7 +7,6 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
@@ -239,6 +238,15 @@ public:
   // durably before returning, and returns the persisted state.
   virtual kj::Promise<VoluntaryDepartureState> update(
       std::string nodeId, std::function<void(VoluntaryDepartureState&)> transform) = 0;
+
+private:
+  struct Coordination;
+  std::shared_ptr<Coordination> coordinationPtr;
+  std::shared_ptr<Coordination> coordination();
+
+  friend class VoluntaryDepartureController;
+  friend kj::Promise<Retirement> retireVoluntaryNode(
+      RetirementStore&, VoluntaryDepartureStore&, Retirement);
 };
 
 // Executes actual bucket uploads of live records, local reclamation of deleted
@@ -258,6 +266,7 @@ public:
 class VoluntaryDepartureController {
 public:
   VoluntaryDepartureController(std::string nodeId, VoluntaryDepartureStore&);
+  ~VoluntaryDepartureController();
   KJ_DISALLOW_COPY_AND_MOVE(VoluntaryDepartureController);
 
   kj::Promise<void> recover();
@@ -290,51 +299,12 @@ public:
   kj::Promise<Retirement> retire(RetirementStore&, Retirement);
 
 private:
-  class AsyncMutex {
-  public:
-    struct Guard {
-      AsyncMutex* mutex = nullptr;
-      Guard() = default;
-      explicit Guard(AsyncMutex* m) : mutex(m) {}
-      Guard(Guard&& other) noexcept : mutex(other.mutex) { other.mutex = nullptr; }
-      Guard& operator=(Guard&& other) noexcept {
-        if (this != &other) {
-          release();
-          mutex = other.mutex;
-          other.mutex = nullptr;
-        }
-        return *this;
-      }
-      Guard(const Guard&) = delete;
-      Guard& operator=(const Guard&) = delete;
-      ~Guard() { release(); }
-      void release() {
-        if (mutex) {
-          auto* m = mutex;
-          mutex = nullptr;
-          m->unlock();
-        }
-      }
-    };
+  struct State;
+  std::shared_ptr<State> st;
 
-    ~AsyncMutex() noexcept {
-      try { waiters.clear(); } catch (...) {}
-    }
-
-    kj::Promise<Guard> lock();
-
-  private:
-    bool locked = false;
-    std::deque<kj::Own<kj::PromiseFulfiller<void>>> waiters;
-    void unlock();
-  };
-
-  std::string id;
-  VoluntaryDepartureStore& localStore;
-  AsyncMutex mutex;
-  bool loaded = false;
-  bool admissionClosedLocally = false;
-  VoluntaryDepartureState current;
+  friend class VoluntaryDepartureStore;
+  friend kj::Promise<Retirement> retireVoluntaryNode(
+      RetirementStore&, VoluntaryDepartureStore&, Retirement);
 };
 
 struct UnreachableProof {
