@@ -56,6 +56,8 @@ struct Bucket final: ChangeBucket {
   std::function<void(unsigned)> onPage;
   bool cycle = false, expiredOnRepeat = false;
   bool manyWriters = false, repeatAtEnd = false, cycleInSeek = false, repeatAfterSkip = false;
+  bool reuseAfterSkip = false, resumed = false, emptySeek = false;
+  unsigned emptySeekPages = 0;
 
   void put(ChangeKey at, Change change, uint64_t modified = 100) {
     objects[key(at)] = {encodeChange(change), modified};
@@ -87,22 +89,55 @@ struct Bucket final: ChangeBucket {
         (token.empty() || after.empty()), "wrong listing");
     if (failList) failStorage("listing failed");
     ++pages;
-    if (repeatAfterSkip) check(pages <= 9, "continued past the repeated page after a seek");
+    if (repeatAfterSkip) check(pages <= 10, "continued past the repeated page after a seek");
     if (onPage) onPage(pages);
     ObjectListingPage page;
     page.dateUnixMs = now;
     if (manyWriters) {
-      // Generate distinct writer prefixes without storing their bodies.
-      check(limit == 1 && pages <= 100001 && token == (pages == 1 ? "" : std::to_string(pages - 1)),
-          "lost a page of the long writer history");
-      if (pages <= 100000) {
+      // The same opaque tokens may be issued by independent ranges.
+      check(limit == 1 && pages <= 131074, "walk exceeded writer population");
+      if (!after.empty()) {
+        check(after == key(ChangeKey{std::format("{:016x}", pages - 1), 1}),
+            "range did not continue from its last key");
+      } else if (pages > 1) {
+        check(token == std::to_string(1 + (pages - 2) % 4096), "lost a continuation");
+      }
+      if (pages <= 131073) {
         page.objects.push_back({key(ChangeKey{std::format("{:016x}", pages), 1}), now, {}, 0, now});
-        page.nextToken = std::to_string(pages);
+        page.nextToken = std::to_string(1 + (pages - 1) % 4096);
       } else {
         page.objects.push_back({key(ChangeKey{b, 1}), 1, {}, 0, now});
         if (repeatAtEnd) page.nextToken = "1";
       }
       co_return page;
+    }
+    if (emptySeek && prefix == writerPrefix(a) && (after == key(ChangeKey{a, 8}) || !token.empty())) {
+      check(token == (emptySeekPages ? std::to_string(emptySeekPages) : ""), "lost empty seek page");
+      if (emptySeekPages < 100000) {
+        page.nextToken = std::to_string(++emptySeekPages);
+        co_return page;
+      }
+      token.clear();
+      after = key(ChangeKey{a, 8});
+      emptySeek = false;
+    }
+    if ((reuseAfterSkip || repeatAfterSkip) && prefix == changesPrefix()) {
+      if (after == key(ChangeKey{a, UINT64_MAX})) {
+        resumed = true;
+        if (!repeatAfterSkip) page.objects.push_back({key(ChangeKey{b, 1}), 1, {}, 0, now});
+        page.nextToken = key(ChangeKey{a, 1});
+        co_return page;
+      }
+      if (resumed) {
+        check(token == key(ChangeKey{a, 1}), "did not use the new listing's token");
+        resumed = false;
+        if (repeatAfterSkip) {
+          page.objects.push_back({key(ChangeKey{b, 1}), 1, {}, 0, now});
+          page.nextToken = token;
+          co_return page;
+        }
+        token = key(ChangeKey{b, 1});
+      }
     }
     if (cycleInSeek && prefix == writerPrefix(a)) {
       check(pages <= 11, "tail probe continued past a cycle");
@@ -131,8 +166,6 @@ struct Bucket final: ChangeBucket {
     // The flat listing can deliberately include a foreign test name.
     if (it != objects.end() && (prefix == changesPrefix() || it->first.starts_with(prefix)))
       page.nextToken = page.objects.back().key;
-    if (repeatAfterSkip && prefix == changesPrefix() && !after.empty())
-      page.nextToken = key(ChangeKey{a, 1});
     co_return page;
   }
   kj::Promise<void> remove(std::string name) override {
@@ -706,7 +739,7 @@ void sparseScan(kj::WaitScope& wait) {
   Bucket bucket;
   for (uint64_t n = 1; n <= 8; ++n) bucket.put({a, n}, edit(n));
   bucket.put({a, UINT64_MAX}, edit(9));
-  bucket.put({b, 1}, edit(1));
+  bucket.put({b, 1}, edit(1), 1);
   PagedChangeStore store(bucket, 1, 1);
   bucket.cycleInSeek = true;
   bool failed = false;
@@ -723,8 +756,9 @@ void sparseScan(kj::WaitScope& wait) {
       "sparse writer tail search skipped an entry");
   bucket.pages = 0;
   bucket.repeatAfterSkip = true;
-  rejects([&] { store.prune(1).wait(wait); }, "lost repeat evidence when seeking past a writer");
-  check(bucket.pages == 9, "processed a repeated page after seeking");
+  rejects([&] { store.prune(1).wait(wait); }, "accepted a repeat in the new listing");
+  check(bucket.pages == 10 && bucket.removes.empty() && bucket.objects.contains(key(ChangeKey{b, 1})),
+      "deleted an expired key from a repeated page");
   bucket.repeatAfterSkip = false;
   store.prune(0).wait(wait);
   check(bucket.objects.size() == 1 && bucket.objects.contains(key(ChangeKey{a, UINT64_MAX})),
@@ -735,6 +769,39 @@ void sparseScan(kj::WaitScope& wait) {
   ListingProgress bounded{ListingProgress::Scope::INCREMENTAL};
   for (unsigned i = 0; i < 131072; ++i) bounded.advance(std::to_string(i));
   rejects([&] { bounded.advance("overflow"); }, "incremental guard has no memory bound");
+}
+
+void independentRanges(kj::WaitScope& wait) {
+  Bucket bucket;
+  for (uint64_t n = 1; n <= 8; ++n) bucket.put({a, n}, edit(n));
+  bucket.put({b, 1}, edit(1));
+  bucket.put({b, 2}, edit(2));
+  PagedChangeStore store(bucket, 1, 25000);
+  bucket.reuseAfterSkip = true;
+  check(startAtHeads(store).wait(wait) == Cursor{{a, 8}, {b, 2}},
+      "independent listing could not reuse an opaque token");
+  bucket.reuseAfterSkip = false;
+
+  // Corrupt the last digit of a real key. This sorts beyond every
+  // valid sequence and is returned even for a seek near UINT64_MAX.
+  auto overflow = key(ChangeKey{a, UINT64_MAX});
+  overflow.back() = '6';
+  bucket.objects[overflow] = {"", 1};
+  check(startAtHeads(store).wait(wait) == Cursor{{a, 8}, {b, 2}},
+      "unknown tail name blocked another writer");
+
+  auto extra = key(ChangeKey{a, 8});
+  extra.push_back('x');
+  bucket.objects[extra] = {"", 1};
+  bucket.put({a, 9}, edit(9));
+  bucket.emptySeek = true;
+  bucket.pages = 0;
+  for (unsigned i = 1; i <= 4; ++i)
+    check(!store.discoverStep().wait(wait) && bucket.pages == i * 25000,
+        "truncated tail search lost its budget or published a partial set");
+  auto window = store.discoverStep().wait(wait);
+  check(window && window->heads == Cursor{{a, 9}, {b, 2}} && bucket.emptySeekPages == 100000,
+      "empty or unknown page hid the next valid key");
 }
 
 void longScan(kj::WaitScope& wait) {
@@ -765,7 +832,26 @@ void longScan(kj::WaitScope& wait) {
 
   bucket.pages = 0;
   bucket.removes.clear();
+  bucket.objects.clear();
   bucket.manyWriters = true;
+  {
+    PagedChangeStore startup(bucket, 1);
+    auto result = startAtHeads(startup).wait(wait);
+    check(result.size() == 131074 && result.at(b) == 1 && bucket.pages == 131074,
+        "startup lost a writer beyond the digest budget");
+  }
+
+  bucket.pages = 0;
+  PagedChangeStore wide(bucket, 1, 25000);
+  for (unsigned i = 1; i <= 5; ++i)
+    check(!wide.discoverStep().wait(wait) && bucket.pages == i * 25000,
+        "published an incomplete writer range");
+  {
+    auto window = wide.discoverStep().wait(wait);
+    check(window && window->first.size() == 131074 && window->heads == window->first &&
+        window->heads.at(b) == 1 && bucket.pages == 131074, "lost writers across range boundaries");
+  }
+  bucket.pages = 0;
   bucket.repeatAtEnd = true;
   bool failed = false;
   try {
@@ -773,7 +859,7 @@ void longScan(kj::WaitScope& wait) {
   } catch (const kj::Exception& error) {
     failed = isStorageFailure(error);
   }
-  check(failed && bucket.pages == 100001 && bucket.removes.empty(), "forgot an early continuation");
+  check(failed && bucket.pages == 131074 && bucket.removes.empty(), "forgot the last range continuation");
   bucket.pages = 0;
   bucket.repeatAtEnd = false;
   store.prune(10).wait(wait);
@@ -1366,6 +1452,7 @@ int main() {
     repeatedContinuation(wait);
     movingTail(wait);
     sparseScan(wait);
+    independentRanges(wait);
     longScan(wait);
     orders(wait);
     loadRace(wait);

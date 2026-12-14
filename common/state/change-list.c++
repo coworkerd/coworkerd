@@ -146,30 +146,54 @@ std::optional<Change> decodeChange(std::string_view bytes) {
 }
 
 namespace {
+// A continuation is scoped to its own listing. Once an ordered key
+// gives us a boundary, start a new listing strictly after it. Never
+// discard token history on a page or poll boundary alone.
+struct ListingRange {
+  ListingProgress progress{ListingProgress::Scope::INCREMENTAL};
+  std::string token, after;
+  uint32_t pages = 0;
+
+  bool done() const { return token.empty() && after.empty(); }
+
+  void startAfter(std::string name) {
+    after = std::move(name);
+    token.clear();
+    progress = ListingProgress{ListingProgress::Scope::INCREMENTAL};
+    pages = 0;
+  }
+
+  kj::Promise<ObjectListingPage> next(ChangeBucket& bucket, std::string prefix, uint32_t size) {
+    auto page = co_await bucket.listPage(std::move(prefix), size, std::move(token), std::move(after));
+    progress.advance(page.nextToken);
+    token = std::move(page.nextToken);
+    after.clear();
+    if (++pages >= 4096 && !token.empty() && !page.objects.empty())
+      startAfter(page.objects.back().key);
+    co_return std::move(page);
+  }
+};
+
 // A continuation can always have a new successor if a writer keeps
 // appending. Bound each run of pages ending in the same writer. Seek
 // past its entire key range before continuing with the next writer.
 struct Walk {
-  ListingProgress progress{ListingProgress::Scope::INCREMENTAL};
-  std::string token, after, writer;
+  ListingRange range;
+  std::string writer;
   unsigned run = 0;
-
-  bool done() const { return token.empty() && after.empty(); }
+  bool searchTail = false;
 
   kj::Promise<ObjectListingPage> next(ChangeBucket& bucket, uint32_t pageSize) {
-    auto page = co_await bucket.listPage(changesPrefix(), pageSize, std::move(token), std::move(after));
-    progress.advance(page.nextToken);
-    token = std::move(page.nextToken);
-    after.clear();
-    if (!token.empty() && !page.objects.empty()) {
+    auto page = co_await range.next(bucket, changesPrefix(), pageSize);
+    if (!range.done() && !page.objects.empty()) {
       if (auto last = position(page.objects.back().key)) {
         if (writer != last->writer) {
           writer = last->writer;
           run = 0;
         }
         if (++run == 8) {
-          after = key(ChangeKey{writer, UINT64_MAX});
-          token.clear();
+          range.startAfter(key(ChangeKey{writer, UINT64_MAX}));
+          searchTail = last->sequence != UINT64_MAX;
         }
       }
     }
@@ -181,13 +205,7 @@ struct Walk {
 struct PagedChangeStore::Scan {
   Walk walk;
   ChangeWindow window;
-  // Each seek is a separate one-key listing. A truncated empty page
-  // keeps that seek's continuation and guard across discovery ticks.
-  struct Seek {
-    ListingProgress progress;
-    std::string token;
-  };
-  std::optional<Seek> seek;
+  std::optional<ListingRange> seek;
   uint64_t high = UINT64_MAX;
 };
 
@@ -219,29 +237,27 @@ kj::Promise<ChangeStore::Hint> PagedChangeStore::lookup(ChangeKey at) {
 
 kj::Promise<bool> PagedChangeStore::nextPage(Scan& scan) {
   auto& walk = scan.walk;
-  if (scan.seek) {
+  if (walk.searchTail) {
     // Find the largest observed position without enumerating the tail.
     // A nonempty answer raises the lower bound to an actual key. An
     // empty range lowers the upper bound. Even with concurrent writes
     // this takes at most 64 binary decisions, including sparse histories.
     auto& low = scan.window.heads.at(walk.writer);
     auto mid = low + (scan.high - low) / 2;
-    auto& seek = *scan.seek;
-    auto after = seek.token.empty() ? key(ChangeKey{walk.writer, mid}) : std::string{};
-    auto page = co_await bucket.listPage(writerPrefix(walk.writer), 1, std::move(seek.token), std::move(after));
-    seek.progress.advance(page.nextToken);
-    if (!page.objects.empty()) {
-      auto hit = position(page.objects.front().key);
-      requireStorage(hit && hit->writer == walk.writer && hit->sequence > mid, "invalid writer tail");
+    if (!scan.seek) scan.seek.emplace().startAfter(key(ChangeKey{walk.writer, mid}));
+    auto page = co_await scan.seek->next(bucket, writerPrefix(walk.writer), 1);
+    auto hit = page.objects.empty() ? std::nullopt : position(page.objects.front().key);
+    if (hit) {
+      requireStorage(hit->writer == walk.writer && hit->sequence > mid, "invalid writer tail");
       low = hit->sequence;
-    } else if (page.nextToken.empty()) {
+    } else if (scan.seek->done()) {
       scan.high = mid;
     } else {
-      seek.token = std::move(page.nextToken);
+      // Empty pages and unknown names do not establish an upper bound.
       co_return false;
     }
-    if (low >= scan.high) scan.seek.reset();
-    else scan.seek.emplace();
+    scan.seek.reset();
+    walk.searchTail = low < scan.high;
     co_return false;
   }
 
@@ -252,11 +268,8 @@ kj::Promise<bool> PagedChangeStore::nextPage(Scan& scan) {
       scan.window.heads[at->writer] = at->sequence;
     }
   }
-  if (!walk.after.empty() && scan.window.heads.at(walk.writer) != UINT64_MAX) {
-    scan.high = UINT64_MAX;
-    scan.seek.emplace();
-  }
-  co_return walk.done();
+  if (walk.searchTail) scan.high = UINT64_MAX;
+  co_return walk.range.done();
 }
 
 kj::Promise<ChangeWindow> PagedChangeStore::discover() {
@@ -303,7 +316,7 @@ kj::Promise<void> PagedChangeStore::prune(uint64_t keepMs) {
       // contents. It cannot reverse a delete already sent.
       co_await bucket.remove(item.key);
     }
-  } while (!walk.done());
+  } while (!walk.range.done());
 }
 
 ChangeKey newChangeWriter() {
