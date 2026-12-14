@@ -11,13 +11,14 @@
 #include <stdexcept>
 #include <vector>
 #include <sys/stat.h>
+#include <sys/resource.h>
 #include <sys/file.h>
 #include <csignal>
 #include <fcntl.h>
 #ifdef __APPLE__
 #include <libproc.h>
-#include <kj/io.h>
 #endif
+#include <kj/io.h>
 #include <unistd.h>
 
 namespace {
@@ -576,6 +577,24 @@ void slowDisk() {
     }
     io.provider->getTimer().afterDelay(10 * kj::MILLISECONDS).wait(io.waitScope);
   }
+  // This process is the sender. The drainer already has its own
+  // descriptor table and the pending requests above hold their sockets.
+  rlimit limit;
+  check(getrlimit(RLIMIT_NOFILE, &limit) == 0, "sender descriptor limit");
+  limit.rlim_cur = std::min<rlim_t>(limit.rlim_cur, 256);
+  check(setrlimit(RLIMIT_NOFILE, &limit) == 0, "limit sender descriptors");
+  std::vector<kj::OwnFd> occupied;
+  for (;;) {
+    int extra = open("/dev/null", O_RDONLY);
+    if (extra < 0) break;
+    occupied.emplace_back(extra);
+  }
+  check(errno == EMFILE, "sender still has headroom");
+  auto reduction = WorkerdOutput::tenantQuota(provider, "c", 1, 0).eagerlyEvaluate(nullptr);
+  auto obsolete = WorkerdOutput::tenantQuota(provider, "d", 1, 0).eagerlyEvaluate(nullptr);
+  provider.getTimer().afterDelay(25 * kj::MILLISECONDS).wait(io.waitScope);
+  occupied.clear();
+  auto replacement = WorkerdOutput::tenantQuota(provider, "d", 7, 0).eagerlyEvaluate(nullptr);
   flock(fd, LOCK_UN);
   close(fd);
   check(drained, "bounded backlog or stalled output sink");
@@ -583,6 +602,11 @@ void slowDisk() {
     try { promise.wait(io.waitScope); } catch (const kj::Exception&) {}
   }
   check(Reply(quota.wait(io.waitScope)).number("linesPerSecond") == 80, "queued quota");
+  check(Reply(reduction.wait(io.waitScope)).number("linesPerSecond") == 1, "pressure lost quota");
+  check(Reply(replacement.wait(io.waitScope)).number("linesPerSecond") == 7, "replacement quota");
+  obsolete.wait(io.waitScope);
+  Reply latest(WorkerdOutput::workerLogs(provider, "d/x", 0, 0, 1).wait(io.waitScope));
+  check(json::field(json::field(latest.root, "limits"), "linesPerSecond").getNumber() == 7, "stale quota retry");
   Reply lost(WorkerdOutput::workerLogs(provider, "b/x", 0, 0, 10).wait(io.waitScope));
   Reply state(WorkerdOutput::stateJson());
   check(lost.number("droppedLines") == 2 && lost.number("keptLines") == 0 && lost.number("evictedLines") == 0 &&
@@ -590,6 +614,12 @@ void slowDisk() {
   Reply rows(WorkerdOutput::workerLogs(provider, "a/x", 0, 0, 100).wait(io.waitScope));
   check(rows.number("droppedLines") == 4 && rows.number("keptLines") == 63 &&
       rows.lines().size() == 63 && rows.number("evictedLines") == 0, "backlog attribution");
+  const auto c = tenantLineText("c/x", "v1", "log", "rate");
+  WorkerdOutput::appendTenantLines(provider, "p0", c + c + c).wait(io.waitScope);
+  Reply limited(WorkerdOutput::workerLogs(provider, "c/x", 0, 0, 10).wait(io.waitScope));
+  // A short batch may straddle a second boundary.
+  check(limited.number("droppedLines") >= 1 && limited.number("keptLines") >= 1 &&
+      limited.number("keptLines") + limited.number("droppedLines") == 3, "pressure quota not enforced");
 }
 }  // namespace
 

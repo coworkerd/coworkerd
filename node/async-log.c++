@@ -971,27 +971,12 @@ public:
     return out.json();
   }
 
-  // A log query: a socket pair; the other end to the drainer with a query record (as an attach sends its pipes),
-  // then the request on this end and the answer read to its end, both without blocking (an append's lines may not
-  // fit an empty socket buffer, and the drainer reads them only once it holds its end).
-  kj::Promise<std::string> workerLogs(kj::LowLevelAsyncIoProvider& provider, std::string request) {
-    int pair[2];
-    if (control < 0 || socketpair(AF_UNIX, SOCK_STREAM, 0, pair) != 0) {
-      ++queryFailures;
-      co_return co_await kj::Promise<std::string>(KJ_EXCEPTION(DISCONNECTED, "the workerd output reader is not available"));
-    }
+  // A log query: a socket pair; hand one end to the drainer. A zero
+  // result means the request has its position in the serial queue.
+  int handoff(AttachMessage& record, int (&pair)[2]) {
+    if (control < 0) return ENOTCONN;
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair) != 0) return errno;
     for (int fd: pair) fcntl(fd, F_SETFD, FD_CLOEXEC);
-    AttachMessage record{};
-    record.magic = OUTPUT_QUERY_MAGIC;
-    record.quota = request.starts_with("!quota ");
-    if (request.starts_with("!append ")) {
-      auto body = std::string_view(request).substr(request.find('\n') + 1);
-      if (auto line = parseTenantLine(body.substr(0, body.find('\n')))) {
-        const auto tenant = line->workerId.substr(0, line->workerId.find('/'));
-        std::memcpy(record.tenant, tenant.data(), tenant.size());
-        record.lines = std::count(body.begin(), body.end(), '\n') + !body.ends_with('\n');
-      }
-    }
     iovec io{&record, sizeof record};
     union { cmsghdr align; char bytes[CMSG_SPACE(sizeof(int))]; } ancillary;
     std::memset(&ancillary, 0, sizeof ancillary);
@@ -1007,6 +992,49 @@ public:
     std::memcpy(CMSG_DATA(header), &pair[1], sizeof(int));
     ssize_t sent = -1;
     do sent = sendmsg(control, &message, OUTPUT_SEND_FLAGS); while (sent < 0 && errno == EINTR);
+    if (sent == ssize_t(sizeof record)) return 0;
+    const int error = sent < 0 ? errno : EIO;
+    ::close(pair[0]);
+    ::close(pair[1]);
+    // A partial record would desynchronize the channel: retire the drainer, as attach does.
+    if (sent > 0) closeDescriptor(control);
+    return error;
+  }
+
+  kj::Promise<std::string> workerLogs(kj::LowLevelAsyncIoProvider& provider, std::string request,
+      std::string quotaTenant = {}) {
+    AttachMessage record{};
+    record.magic = OUTPUT_QUERY_MAGIC;
+    record.quota = !quotaTenant.empty();
+    if (request.starts_with("!append ")) {
+      auto body = std::string_view(request).substr(request.find('\n') + 1);
+      if (auto line = parseTenantLine(body.substr(0, body.find('\n')))) {
+        const auto tenant = line->workerId.substr(0, line->workerId.find('/'));
+        std::memcpy(record.tenant, tenant.data(), tenant.size());
+        record.lines = std::count(body.begin(), body.end(), '\n') + !body.ends_with('\n');
+      }
+    }
+    // TenantView announces a change only once. On temporary descriptor
+    // pressure yield without holding a socket. Only the latest unsent
+    // value may retry. Once handed off, the drainer preserves that order.
+    if (record.quota) waitingQuotas.erase(quotaTenant);
+    int pair[2];
+    while (const int error = handoff(record, pair)) {
+      if (!record.quota || (error != EMFILE && error != ENFILE && error != EAGAIN &&
+          error != EWOULDBLOCK && error != ENOBUFS)) {
+        ++queryFailures;
+        co_return co_await kj::Promise<std::string>(KJ_EXCEPTION(DISCONNECTED, "the workerd output reader did not take the query"));
+      }
+      const auto ticket = ++nextTicket;
+      waitingQuotas[quotaTenant] = ticket;
+      auto current = [&] {
+        auto found = waitingQuotas.find(quotaTenant);
+        return found != waitingQuotas.end() && found->second == ticket;
+      };
+      KJ_DEFER(if (current()) waitingQuotas.erase(quotaTenant));
+      co_await provider.getTimer().afterDelay(10 * kj::MILLISECONDS);
+      if (!current()) co_return std::string("{\"ok\":false}");
+    }
 #ifdef __APPLE__
     // On Darwin, closing the only local reference while SCM_RIGHTS is
     // in flight can hang up both ends, even after a short write succeeds.
@@ -1018,13 +1046,6 @@ public:
 #else
     ::close(pair[1]);
 #endif
-    if (sent != ssize_t(sizeof record)) {
-      ::close(pair[0]);
-      ++queryFailures;
-      // A partial record would desynchronize the channel: retire the drainer, as attach does.
-      if (sent > 0) closeDescriptor(control);
-      co_return co_await kj::Promise<std::string>(KJ_EXCEPTION(DISCONNECTED, "the workerd output reader did not take the query"));
-    }
     fcntl(pair[0], F_SETFL, fcntl(pair[0], F_GETFL) | O_NONBLOCK);
     auto stream = provider.wrapSocketFd(pair[0], kj::LowLevelAsyncIoProvider::TAKE_OWNERSHIP);
     co_await stream->write(kj::arrayPtr(request.data(), request.size()).asBytes());
@@ -1036,7 +1057,8 @@ private:
   const std::string sinkPath;
   const size_t budget;
   const WorkerLogSettings settings;
-  uint64_t queryFailures = 0;
+  uint64_t queryFailures = 0, nextTicket = 0;
+  std::map<std::string, uint64_t> waitingQuotas;  // Node event loop only.
   void* mapping;
   OutputShared* shared;
   pid_t drainerPid;
@@ -1080,7 +1102,7 @@ kj::Promise<std::string> WorkerdOutput::tenantQuota(kj::LowLevelAsyncIoProvider&
     uint64_t linesPerSecond, uint64_t bufferBytes) {
   if (!active) return std::string("{\"ok\":false}");
   KJ_REQUIRE(!tenant.empty() && tenant.size() <= 63 && std::all_of(tenant.begin(), tenant.end(), nameCharacter), "invalid tenant");
-  return active->workerLogs(provider, "!quota " + tenant + ' ' + std::to_string(linesPerSecond) + ' ' + std::to_string(bufferBytes) + '\n');
+  return active->workerLogs(provider, "!quota " + tenant + ' ' + std::to_string(linesPerSecond) + ' ' + std::to_string(bufferBytes) + '\n', tenant);
 }
 kj::Promise<std::string> WorkerdOutput::tenantLines(kj::LowLevelAsyncIoProvider& provider) {
   if (!active) return std::string("{\"tenants\":{}}");
