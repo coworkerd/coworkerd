@@ -250,6 +250,25 @@ void retained(kj::WaitScope& wait) {
   expect(owned == 3 && scans == 3 && drains == 3, "retry lost retained work");
 }
 
+void wrongProof(kj::WaitScope& wait) {
+  Database root{{old.shard.namespaceId, std::string(64, '2')}, 0};
+  Term term{WRITE_GENERATION, old.number};
+  OwnerEvidence response{root, term};
+  response.published = 2;
+  Handover handover{4,
+    [&](TermRecord, size_t) -> kj::Promise<std::optional<Handover::Page>> {
+      return std::optional{Handover::Page{1, {{root, term, 2}}}};
+    },
+    [&](Database, Term) -> kj::Promise<OwnerEvidence> { return response; },
+    {}};
+  handover.verify(old).wait(wait);
+  ++response.database.number;
+  reject([&] { handover.verify(old).wait(wait); });
+  response.database = root;
+  ++response.term.generation;
+  reject([&] { handover.verify(old).wait(wait); });
+}
+
 void returning(kj::WaitScope& wait) {
   Directory dir;
   Store store;
@@ -480,6 +499,7 @@ int main() {
   leaving(wait, false);
   leaving(wait, true);
   incomplete(wait);
+  wrongProof(wait);
   protectedReturn(wait);
   retained(wait);
   returning(wait);

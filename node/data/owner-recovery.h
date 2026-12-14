@@ -19,6 +19,11 @@ class VerifiedHistory;
 // independent of confirmation, possible exposure and terminal settlement.
 enum class DeletionBasis { NONE, FACET, NAMESPACE, REGISTRATION_GONE };
 struct OwnerEvidence {
+  Database database;
+  Term term;
+  void requireStream(const Database& expected, Term epoch) const {
+    KJ_REQUIRE(database == expected && term == epoch, "different recovery evidence stream");
+  }
   bool registered = false;
   uint64_t exposed = 0, published = 0, settled = 0;
   DeletionBasis deletion = DeletionBasis::NONE;
@@ -143,7 +148,7 @@ public:
   // A proven settlement permanently closes this identity even at zero debt.
   template <class Budget>
   kj::Promise<bool> restoreDeletion(Budget& budget) {
-    auto saved = co_await hooks.load();
+    auto saved = co_await load();
     if (!saved.settled) co_return false;
     budget.recoverDeletion(Stream{db, term, saved.settled});
     KJ_REQUIRE(co_await budget.settleDeleted(db, term, *this), "incomplete deletion recovery");
@@ -165,7 +170,7 @@ public:
   kj::Promise<Proof> prove(Stream target) override {
     check(target);
     basis = DeletionBasis::NONE;
-    auto evidence = co_await hooks.load();
+    auto evidence = co_await load();
     KJ_REQUIRE(target.through >= evidence.exposed && target.through >= evidence.published,
         "incomplete settlement boundary");
     KJ_REQUIRE(!evidence.settled || evidence.settled == target.through, "different persisted settlement");
@@ -199,7 +204,7 @@ public:
           ns.evidence == std::get<Namespace>(expected).evidence);
     }
     co_await hooks.save(upper, basis);
-    auto saved = co_await hooks.load();
+    auto saved = co_await load();
     KJ_REQUIRE(saved.settled == upper && saved.deletion == basis, "settlement not durable");
   }
 
@@ -212,6 +217,12 @@ private:
   uint64_t upper = 0;
   bool stopped = false;
   DeletionBasis basis = DeletionBasis::NONE;
+
+  kj::Promise<OwnerEvidence> load() const {
+    auto state = co_await hooks.load();
+    state.requireStream(db, term);
+    co_return state;
+  }
 
   void check(const Stream& target) const {
     KJ_REQUIRE(stopped && target.database == db && target.term == term && target.through &&

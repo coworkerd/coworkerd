@@ -104,6 +104,7 @@ struct Handover {
             std::tie(previous->object.objectId, previous->number), "unordered handover index");
         previous = db;
         auto proof = co_await read(db, stream.term);
+        proof.requireStream(db, stream.term);
         KJ_REQUIRE(proof.exposed <= stream.through, "unsettled owner suffix");
         if (proof.settled) {
           // Namespace deletion has its own retirement path. Neither that

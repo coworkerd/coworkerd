@@ -64,6 +64,7 @@ struct Fixture {
   Database db;
   bool stopped = false, deleted = false, lose = false, drop = false, failStop = false;
   unsigned saves = 0, facets = 0;
+  std::optional<OwnerEvidence> redirected;
   std::function<kj::Promise<void>()> lookup = [] { return kj::READY_NOW; };
   Fixture(const kj::Directory& dir, Database db): journal(dir, db, term), db(db) {}
   Settlement bind(RecordBorrows& borrows) {
@@ -73,7 +74,7 @@ struct Fixture {
         stopped = true;
         return kj::READY_NOW;
       },
-      [&]() -> kj::Promise<OwnerEvidence> { return journal.read(); },
+      [&]() -> kj::Promise<OwnerEvidence> { return redirected ? *redirected : journal.read(); },
       [&](uint64_t upper, DeletionBasis basis) -> kj::Promise<void> {
         ++saves;
         if (!drop) journal.settle(upper, basis);
@@ -344,6 +345,16 @@ void restartFence(const kj::Directory& dir, kj::WaitScope& wait) {
   Budget empty;
   RecordBorrows loans;
   auto recovery = restarted.bind(loans);
+  // A crossed worker callback may have the right terminal position and
+  // permanent mark basis while referring to a different stream.
+  for (auto other: {RecoveryJournal(dir, Database{db.object, 16}, term),
+                    RecoveryJournal(dir, db, Term{term.generation, term.number + 1})}) {
+    other.settle(2, DeletionBasis::FACET);
+    restarted.redirected = other.read();
+    reject([&] { recovery.restoreDeletion(empty).wait(wait); });
+    expect(!empty.closed && !empty.retries, "restored a different deletion");
+  }
+  restarted.redirected.reset();
   empty.blocked = true;
   reject([&] { recovery.restoreDeletion(empty).wait(wait); });
   empty.blocked = false;

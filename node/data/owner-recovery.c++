@@ -39,9 +39,9 @@ OwnerEvidence RecoveryJournal::read() const {
     KJ_REQUIRE(!settled || (settled >= exposed && settled >= published));
     KJ_REQUIRE(basis != 1 || database.number);
     KJ_REQUIRE(basis != 3 || registered);
-    return {bool(registered), exposed, published, settled, static_cast<DeletionBasis>(basis)};
+    return {database, term, bool(registered), exposed, published, settled, static_cast<DeletionBasis>(basis)};
   }
-  return {};
+  return {database, term};
 }
 
 void RecoveryJournal::save(const OwnerEvidence& state) const {
