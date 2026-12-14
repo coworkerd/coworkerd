@@ -129,9 +129,9 @@ void lifetime(kj::WaitScope& wait) {
   check(!request.poll(wait), "lookup was not awaited");
   pending.fulfiller->fulfill(Lookup{a});
   auto selected = std::get<RuntimeRoute>(request.wait(wait));
-  auto replacement = view("a", 2);
+  auto replacement = loaded("a", 2, 0);
   replacement->manifest.outbound = a->manifest.outbound;
-  for (auto invalid : {RequestTenants{replacement, b}, RequestTenants{a, {}}, RequestTenants{a, view("c")}}) {
+  for (auto invalid : {RequestTenants{replacement, b}, RequestTenants{a, {}}, RequestTenants{a, loaded("c", 1, 0)}}) {
     try {
       RuntimeRequest bad(runtime, selected, invalid);
       throw std::runtime_error("accepted mixed or incomplete pair");
@@ -177,8 +177,12 @@ void policyChecks() {
     auto provider = same ? source : loaded("generation", 1, 96);
     auto id = provider->manifest.tenantId;
     source->manifest.outbound = TenantOutbound{id + "/app", "entry"};
-    runtime.publish(source, {});
-    if (!same) runtime.publish(provider, {});
+    // A cold same-tenant policy must share its request index even before
+    // publication. The cross-tenant case exercises two resident hits.
+    if (!same) {
+      runtime.publish(source, {});
+      runtime.publish(provider, {});
+    }
     RuntimeRequest ready(runtime, {source, "app"}, {source, provider});
     unsigned opens = 0;
     bool reject = false;
@@ -446,6 +450,20 @@ void forwardedLabels() {
     throw std::runtime_error("conflicting label accepted");
   } catch (const kj::Exception&) {}
   check(reads == 0, "conflicting label fetched by hash");
+  // A legitimately reused label can have a completely valid second definition.
+  def.versionId = "v";
+  auto reused = state::definition("a", "app", def);
+  auto locked = VersionPin{"a/app", "v", package.key.hash, reused.key.hash};
+  auto available = [&](const state::CodeKey& key) -> std::optional<state::CodeObject> {
+    if (key == reused.key) return reused;
+    return fetch(key);
+  };
+  try {
+    bindRuntime(seven, "app", {}, open, {{"a/app", locked}}, {}, available);
+    throw std::runtime_error("reused label overrode known hash");
+  } catch (const kj::Exception&) {}
+  check(bindRuntime(nine, "app", {}, open, {{"a/app", locked}}, {}, available)
+      .workers.at("a/app").pin == locked, "unknown label refused valid reused hash");
 }
 
 struct Access final : TenantAccess {
@@ -603,9 +621,13 @@ void ownership(kj::WaitScope& wait) {
   };
   auto result = runtimeOwner("ns", 0, cold).wait(wait);
   check(std::get<NamespaceOwner>(result).tenant == t, "namespace-first dispatch");
+  auto absent = [](const OwnerLookup& result) {
+    auto error = std::get_if<LookupError>(&result);
+    return error && *error == LookupError::NOT_FOUND;
+  };
   const std::string object = "6b1d5035c91891582ce47ec249b3401a4cea4af35f2f30d0e499c413691e6fc5";
   check(std::holds_alternative<NamespaceOwner>(runtimeOwner("ns", 344, cold, object).wait(wait)) &&
-      std::get<LookupError>(runtimeOwner("ns", 0, cold, object).wait(wait)) == LookupError::NOT_FOUND,
+      absent(runtimeOwner("ns", 0, cold, object).wait(wait)),
       "class object on wrong shard");
   auto outside = runtimeOwner("ns", 1024, cold).wait(wait);
   auto* refused = std::get_if<LookupError>(&outside);
@@ -693,11 +715,11 @@ void ownership(kj::WaitScope& wait) {
   owner.registration.namespaceId = db.id;
   auto sql = [&](auto) -> kj::Promise<OwnerLookup> { return OwnerLookup{owner}; };
   check(std::holds_alternative<NamespaceOwner>(runtimeOwner(db.id, 344, sql).wait(wait)), "cold SQL");
-  check(std::get<LookupError>(runtimeOwner(db.id, 0, sql).wait(wait)) == LookupError::NOT_FOUND,
+  check(absent(runtimeOwner(db.id, 0, sql).wait(wait)),
       "SQL on wrong shard");
   auto other = object;
   other.back() = '0';
-  check(std::get<LookupError>(runtimeOwner(db.id, 344, sql, other).wait(wait)) == LookupError::NOT_FOUND,
+  check(absent(runtimeOwner(db.id, 344, sql, other).wait(wait)),
       "foreign SQL root");
 }
 
