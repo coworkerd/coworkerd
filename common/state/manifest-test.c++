@@ -576,6 +576,7 @@ void content() {
   };
   malformed("main.js", R"(main.js\u0000suffix)");
   malformed(R"("assets":[)", R"("modules":[],"assets":[)");
+  malformed(R"("bytes":17)", R"("bytes":17.0)");
   malformed(R"("bytes":17)", R"("bytes":18446744073709551616)");
   auto foreign = def;
   foreign.key.tenantId = "other";
@@ -704,6 +705,10 @@ void publication() {
   auto initial = package("org", contents);
   contents.assets.push_back({"/index", asset.key.hash, "text/plain", asset.bytes.size()});
   auto late = package("org", contents);
+  // A retained directory can use another numeric spelling of format 1.
+  late.bytes = replace(late.bytes, R"("format":1)", R"("format":1.0)");
+  late.key.hash = sha256Hex(late.bytes);
+  check(verifyContent(late), "rejected numeric directory format 1.0");
   VersionDefinition v;
   v.versionId = "first";
   v.mainModule = "main.js";
@@ -767,6 +772,11 @@ void publication() {
   Store store;
   for (const auto& obj: uploads) store.put(obj);
   check(!validateContent(m2, {}, store), "retry after late writes");
+  auto edit = m2;
+  ++edit.revision;
+  ++edit.computation.front();
+  edit.note = "unrelated";
+  check(!validateContent(edit, {}, store), "unrelated edit lost the retained directory");
   struct Unavailable {};
   for (const auto& failed: uploads) {
     bool propagated = false;

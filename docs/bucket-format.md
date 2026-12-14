@@ -141,6 +141,8 @@ at most 536,870,910 bytes. The base64 encoder has a signed 32-bit length. Its ou
 text field. With a 16-byte tag and four characters per group of up to three bytes, this allows at most
 402,653,165 plaintext bytes per value before applying quotas.
 
+Each array and map must fit a single list in the JSON decoder. Writers allow at most 178,956,969
+items per array and 268,435,454 entries per map, including room for a list tag and a far pointer landing pad.
 The manifest limit counts every encoded byte, including JSON quoting and base64 expansion.
 Writers can reserve space below that limit for required edits such as marking
 a tenant for deletion. Readers need a byte budget large enough for every retained revision, even after

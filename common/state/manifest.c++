@@ -320,6 +320,18 @@ std::string objectJson(Value v, bool nullable) {
 constexpr bool fitsText(size_t bytes) { return bytes <= capnp::MAX_TEXT_SIZE; }
 static_assert(fitsText(536870910) && !fitsText(536870911));
 
+// JsonCodec decodes each array or object into one inline-composite list.
+// A fresh segment needs both the list tag and a far pointer landing pad.
+// Divide first so even a caller-supplied size_t maximum cannot wrap.
+template <typename Element>
+constexpr bool fitsCollection(size_t count) {
+  constexpr auto words = kj::maxValueForBits<capnp::SEGMENT_WORD_COUNT_BITS>();
+  return count <= (words - 2) / capnp::sizeInWords<Element>();
+}
+static_assert(fitsCollection<json::Json>(178956969) && !fitsCollection<json::Json>(178956970));
+static_assert(!fitsCollection<json::Json>(178956971));
+static_assert(fitsCollection<json::Json::Field>(268435454) && !fitsCollection<json::Json::Field>(268435455));
+
 struct OverBudget: std::length_error {
   OverBudget(): std::length_error("encoded tenant state too large") {}
 };
@@ -376,6 +388,7 @@ struct Encoder {
   }
   template <typename T>
   void write(const std::vector<T>& items) {
+    if (!fitsCollection<json::Json>(items.size())) throw OverBudget{};
     if constexpr (std::is_same_v<T, ManifestRoute>) {
       if (!std::is_sorted(items.begin(), items.end())) {
         auto sorted = items;
@@ -399,6 +412,7 @@ struct Encoder {
   }
   template <typename T>
   void write(const std::map<std::string, T>& entries) {
+    if (!fitsCollection<json::Json::Field>(entries.size())) throw OverBudget{};
     out += '{';
     for (auto& [name, value]: entries) (*this)(name, value);
     out += '}';
@@ -722,6 +736,8 @@ std::string definitionBytes(VersionDefinition& v, const std::string& tenantId, c
 }
 
 std::string packageBytes(const PackageContents& contents) {
+  if (!fitsCollection<json::Json>(contents.modules.size()) ||
+      !fitsCollection<json::Json>(contents.assets.size())) throw OverBudget{};
   // packageJson quotes C strings. Reject a suffix it would discard.
   auto intact = [](const std::string& s) { return s.find('\0') == s.npos; };
   for (auto& m: contents.modules) require(intact(m.name) && intact(m.type) && intact(m.sha256));
@@ -729,16 +745,20 @@ std::string packageBytes(const PackageContents& contents) {
   return "{\"format\":" + std::to_string(OBJECT_FORMAT) + ",\"directory\":" + packageJson(contents) + '}';
 }
 
-// The only numeric tokens in a directory are its format and file sizes.
-// The JSON reader uses doubles. Check the original integer tokens before
-// passing the decoded directory on, so e.g. 2^53 + 1 cannot become 2^53.
-void checkDirectoryNumbers(std::string_view bytes) {
+// The top-level format accepts any numeric spelling of 1. Inside the
+// directory only file sizes are numbers. Check their original integer
+// tokens before passing them on, so e.g. 2^53 + 1 cannot become 2^53.
+void checkDirectorySizes(std::string_view bytes) {
+  unsigned depth = 0;
   bool quoted = false;
   for (size_t i = 0; i < bytes.size(); ++i) {
     auto c = bytes[i];
     if (quoted && c == '\\') ++i;
     else if (c == '"') quoted = !quoted;
-    else if (!quoted && (c == '-' || (c >= '0' && c <= '9'))) {
+    else if (quoted) continue;
+    else if (c == '{' || c == '[') ++depth;
+    else if (c == '}' || c == ']') --depth;
+    else if (depth > 1 && (c == '-' || (c >= '0' && c <= '9'))) {
       auto end = bytes.find_first_of(" \t\r\n,]}", i);
       require(end != bytes.npos);
       uint64_t n;
@@ -763,7 +783,7 @@ PackageContents parseDirectory(std::string_view bytes, const AssetLimits& limits
     for (auto f: data.getObject()) {
       if (f.getName() == "assets") require(f.getValue().isArray());
     }
-    checkDirectoryNumbers(bytes);
+    checkDirectorySizes(bytes);
     auto result = readPackage(json::encodeCompact(data), limits);
     // Compare in integer space even when a limit itself rounds up as a
     // double. Subtraction also catches a wrapped aggregate.
