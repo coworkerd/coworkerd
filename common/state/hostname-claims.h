@@ -67,6 +67,9 @@ public:
   virtual kj::Promise<bool> replacePair(Claim expected, Claim replacement) = 0;
   virtual kj::Promise<bool> removePair(Claim) = 0;
   virtual kj::Promise<bool> createOnce(Claim) = 0;
+  // Each call starts a fresh publication, even for the same claim. Write
+  // the hint and announce at a new change-list position. The adapter
+  // retries an outstanding announcement at its original position (§7.1).
   virtual kj::Promise<void> publishHints(Claim) = 0;
 };
 
@@ -75,9 +78,9 @@ public:
 kj::Promise<std::optional<Claim>> resolveHostname(ClaimStore&, std::string hostname);
 
 // Reject the default hostname. Read largest then its manifest. Adding a
-// name already held by the tenant changes nothing. Otherwise list a single
-// fresh pair and create k+1. An existing claim with that exact tenant and
-// number also succeeds. The same tenant with another number is a conflict.
+// name the tenant holds repeats publication without changing its pair or
+// revision. Otherwise list a fresh pair and create k+1. An existing claim
+// with that tenant and number succeeds. A different number is a conflict.
 // A lost create removes only its own pair. A successful claim publishes a
 // change even if a reader already saw the revision. Repair first reads the
 // stored sequence. Retry an absent claim with the original number there.
