@@ -25,6 +25,6 @@ using OwnerLookup = std::variant<NamespaceOwner, LookupError>;
 // Fake a registration without a manifest reference, a rename, deletion
 // during a load and a cold tenant during an outage. Keep the selected
 // tenant revision alive for the duration of this request.
-kj::Promise<OwnerLookup> namespaceOwner(state::NamespaceReader&, TenantCatalog&, std::string namespaceId);
+kj::Promise<OwnerLookup> namespaceOwner(state::NamespaceReader&, TenantAccess&, std::string namespaceId);
 
 }  // namespace coworkerd::catalog
