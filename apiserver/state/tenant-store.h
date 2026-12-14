@@ -198,6 +198,12 @@ public:
   // Across restart the next write repairs claims and nodes recheck state.
   // The change list cannot deduplicate arbitrary edits.
   kj::Promise<CommitResult> commit(std::string tenantId, Edit, std::optional<Publication>& attempt);
+  // For NamespaceStore::removeFromManifest only after §9 step 4 has
+  // purged data and aborted unfinished uploads. The caller owns that
+  // proof. A deletion mark alone is insufficient. Release just this id
+  // while still deleting. Keep attempt for retries of this release only.
+  kj::Promise<CommitResult> removeAfterPurge(state::NamespaceRegistration completed,
+      std::optional<Publication>& attempt);
   kj::Promise<TenantPage> list(std::string continuation, uint32_t limit);
 
 private:

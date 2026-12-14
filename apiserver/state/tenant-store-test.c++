@@ -1147,13 +1147,107 @@ void restoreReservation(kj::WaitScope& wait) {
   BucketFacts b;
   auto m = reservation(b);
   auto source = m.databases.at("target").restore->sourceNamespaceId;
+  m.databases["source"] = {{source, 1, "deleting", 1024}, {}};
   b.seed(m);
   b.deletedNamespaces.insert(source);
-  b.namespaces.erase(source);
   Client c(b);
+  // Stop after the source data and outstanding uploads have been removed.
+  // The release, and all subsequent edits, must carry the target unchanged.
+  std::optional<Publication> release;
+  auto removed = std::get<Manifest>(c.store.removeAfterPurge(b.namespaces.at(source), release).wait(wait));
+  m.databases.erase("source");
+  check(removed.databases == m.databases && removed.revision == 2, "restore blocked source release");
+  b.namespaces.erase(source);
+  b.deletedNamespaces.erase(source);
+  c.io.steps.clear();
   auto noted = c.commit("a", append("unrelated")).wait(wait);
   check(noted.databases == m.databases && noted.note == "unrelated" &&
       !c.io.count(key(NamespaceKey{source, false})), "unchanged restore needed a live source");
+}
+
+void releaseAfterPurge(kj::WaitScope& wait) {
+  {
+    BucketFacts b;
+    auto m = initial("a");
+    m.databases["name"] = {{nsId, 1, "active", 1024}, {}};
+    b.seed(m);
+    b.namespaces[nsId] = {nsId, "a", NamespaceRegistration::DATABASE, 1024, 8};
+    b.deletedNamespaces.insert(nsId);
+    Client c(b);
+    std::optional<Publication> attempt;
+    fails(c.store.removeAfterPurge(b.namespaces.at(nsId), attempt), wait);
+    check(!attempt && b.history.at("a").size() == 1, "released an active mapping");
+  }
+  {
+    BucketFacts b;
+    auto m = initial("a");
+    m.databases["name"] = {{nsId, 1, "deleting", 1024}, {}};
+    b.seed(m);
+    auto reg = NamespaceRegistration{nsId, "a", NamespaceRegistration::DATABASE, 1024, 8};
+    b.namespaces[nsId] = reg;
+    b.deletedNamespaces.insert(nsId);
+    Client c(b);
+    c.io.before = [&](const Step& op) {
+      if (!op.write || op.name != key(ManifestKey{"a", 2})) return;
+      auto winner = m;
+      winner.revision = 2;
+      winner.note = "other edit";
+      winner.computation[0] = 2;
+      b.seed(winner);
+      b.namespaces.at(nsId).tenantId = "b";
+    };
+    std::optional<Publication> attempt;
+    fails(c.store.removeAfterPurge(reg, attempt), wait);
+    check(b.history.at("a").rbegin()->first == 2 && c.io.count(key(NamespaceKey{nsId, false})) == 2 &&
+        b.changes.empty(), "release did not recheck registration ownership after losing a race");
+  }
+  for (bool database: {true, false}) {
+    for (bool conflict: {true, false}) {
+      BucketFacts b;
+      auto m = initial("a");
+      auto kind = database ? NamespaceRegistration::DATABASE : NamespaceRegistration::CLASS;
+      NamespaceRegistration reg{nsId, "a", kind, 1024, 8};
+      b.namespaces[nsId] = reg;
+      auto set = [&](Manifest& m, const std::string& id, std::string status) {
+        ManifestNamespace ns{id, m.revision, status, 1024};
+        if (database) m.databases["name"] = {ns, {}};
+        else m.workers["w"].namespaces["name"] = ns;
+      };
+      set(m, nsId, "deleting");
+      b.seed(m);
+      Client c(b);
+      std::optional<Publication> attempt;
+      fails(c.store.removeAfterPurge(reg, attempt), wait);
+      b.deletedNamespaces.insert(nsId);
+      auto mismatch = reg;
+      ++mismatch.createdUnixMs;
+      fails(c.store.removeAfterPurge(mismatch, attempt), wait);
+      check(!attempt && b.history.at("a").size() == 1, "released without matching deletion evidence");
+      c.io.before = [&](const Step& op) {
+        if (!conflict || !op.write || op.name != key(ManifestKey{"a", 2})) return;
+        // Another purger finished, then a new use of the same name won.
+        auto other = initial("a", 2);
+        b.seed(other);
+        other.revision = 3;
+        other.computation[0] = 3;
+        std::string fresh(64, 'd');
+        set(other, fresh, "active");
+        b.namespaces[fresh] = {fresh, "a", kind, 1024, 12};
+        b.seed(other);
+      };
+      auto released = std::get<Manifest>(c.store.removeAfterPurge(reg, attempt).wait(wait));
+      if (conflict) {
+        auto& entry = database ? static_cast<ManifestNamespace&>(released.databases.at("name")) :
+            released.workers.at("w").namespaces.at("name");
+        check(released.revision == 3 && entry.id == std::string(64, 'd') && b.changes.empty(),
+            "release removed a new use of the same name");
+      } else {
+        check(released.revision == 2 && released.databases.empty() &&
+            (database || released.workers.at("w").namespaces.empty()) && b.changes.size() == 1,
+            "purged namespace still reserved");
+      }
+    }
+  }
 }
 
 void tenantDeletion(kj::WaitScope& wait) {
@@ -1199,6 +1293,10 @@ void tenantDeletion(kj::WaitScope& wait) {
   fails(c.commit("a", append("ordinary work")), wait);
   check(b.history.at("a").size() == 3 && b.namespaces.size() == 1 && b.content.empty() &&
       b.computations == 2, "accepted new work during tenant deletion");
+  b.deletedNamespaces.insert(nsId);
+  std::optional<Publication> attempt;
+  auto released = std::get<Manifest>(c.store.removeAfterPurge(b.namespaces.at(nsId), attempt).wait(wait));
+  check(released.status == "deleting" && released.databases.empty(), "blocked release during tenant deletion");
 }
 
 void refreshRegistrations(kj::WaitScope& wait) {
@@ -2712,6 +2810,7 @@ int main() {
   deletionDuringRepair(wait);
   guardedMappings(wait);
   restoreReservation(wait);
+  releaseAfterPurge(wait);
   tenantDeletion(wait);
   refreshRegistrations(wait);
   concurrentRefresh(wait);

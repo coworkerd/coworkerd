@@ -432,6 +432,24 @@ Revision withdrawInvalid(const Manifest& base, const std::set<std::string>& inva
   return repair;
 }
 
+// For the purge owner alone. Match by id on every fresh computation.
+// Another release may have completed and the name may already be reused.
+Revision releasePurged(const Manifest& base, const Registration& completed) {
+  Revision edit{base};
+  auto remove = [&](const auto& mapping) {
+    const auto& entry = mapping.second;
+    if (entry.id != completed.namespaceId) return false;
+    KJ_REQUIRE(entry.status == "deleting" && entry.shards == completed.shards, "namespace not deleting");
+    return true;
+  };
+  if (completed.kind == Registration::DATABASE) {
+    std::erase_if(edit.manifest.databases, remove);
+  } else {
+    for (auto& [name, worker]: edit.manifest.workers) std::erase_if(worker.namespaces, remove);
+  }
+  return edit;
+}
+
 bool matches(const Claim& a, const Claim& b) {
   return a.tenantId == b.tenantId && a.hostname == b.hostname && a.number == b.number && a.sequence == b.sequence;
 }
@@ -535,8 +553,10 @@ struct TenantStore::State {
   state::ManifestLimits limits;
   const state::ContentGraph& graph;
 
-  kj::Promise<std::optional<CommitResult>> write(const std::string& id, Edit edit,
-      std::optional<Publication>& attempt, bool reconcileClaims);
+  // An ordinary edit, invalid ids for §6.1, or one completed purge for §9.
+  using Operation = std::variant<Edit, std::set<std::string>, state::NamespaceRegistration>;
+  kj::Promise<std::optional<CommitResult>> write(const std::string& id, Operation operation,
+      std::optional<Publication>& attempt);
 
   kj::Promise<void> publish(const state::Manifest& manifest, state::Change& change, state::ChangeKey& position) {
     state::ManifestKey hint{manifest.tenantId, manifest.revision};
@@ -577,8 +597,8 @@ kj::Promise<std::optional<state::Manifest>> TenantStore::read(std::string id) {
   co_return std::move(head.revision->manifest);
 }
 
-kj::Promise<std::optional<CommitResult>> TenantStore::State::write(const std::string& id, Edit edit,
-    std::optional<Publication>& attempt, bool reconcileClaims) {
+kj::Promise<std::optional<CommitResult>> TenantStore::State::write(const std::string& id, Operation operation,
+    std::optional<Publication>& attempt) {
   auto& s = *this;
   KJ_REQUIRE(state::validTenantId(id), "invalid tenant id");
   for (;;) {
@@ -633,25 +653,35 @@ kj::Promise<std::optional<CommitResult>> TenantStore::State::write(const std::st
         co_return LateRevision{state::ManifestKey{id, revision}};
       }
     } else {
-      bool reload = false;
-      for (auto& [host, pair]: base.hostnames) {
-        if (!reconcileClaims) break;
-        KJ_REQUIRE(pair.sequence > 0, "missing original claim sequence");
-        auto claim = co_await s.claims.readClaim(host, pair.sequence);
-        state::Claim expected{host, id, pair.number, pair.sequence};
-        if (claim && matches(*claim, expected)) continue;
-        auto result = co_await state::repairHostname(s.claims, id, host);
-        KJ_REQUIRE(result != state::ClaimResult::PENDING, "unresolved hostname");
-        reload = true;
+      Revision proposal;
+      if (auto edit = std::get_if<Edit>(&operation)) {
+        bool reload = false;
+        for (auto& [host, pair]: base.hostnames) {
+          KJ_REQUIRE(pair.sequence > 0, "missing original claim sequence");
+          auto claim = co_await s.claims.readClaim(host, pair.sequence);
+          state::Claim expected{host, id, pair.number, pair.sequence};
+          if (claim && matches(*claim, expected)) continue;
+          auto result = co_await state::repairHostname(s.claims, id, host);
+          KJ_REQUIRE(result != state::ClaimResult::PENDING, "unresolved hostname");
+          reload = true;
+        }
+        if (reload) continue;
+        proposal = (*edit)(base);
+        checkTransition(base, proposal);
+      } else if (auto invalid = std::get_if<std::set<std::string>>(&operation)) {
+        proposal = withdrawInvalid(base, *invalid);
+      } else {
+        const auto& completed = std::get<state::NamespaceRegistration>(operation);
+        proposal = releasePurged(base, completed);
+        if (proposal.manifest == base) co_return CommitResult{std::move(base)};
+        auto found = co_await s.namespaces.registration(completed.namespaceId);
+        KJ_REQUIRE(found.has_value() && matches(*found, completed) &&
+            (co_await s.namespaces.deleted(completed.namespaceId)), "missing namespace deletion evidence");
       }
-      if (reload) continue;
-
-      auto proposal = edit(base);
       auto& next = proposal.manifest;
       KJ_REQUIRE(next.tenantId == id && base.revision != UINT64_MAX, "invalid tenant revision");
       KJ_REQUIRE(base.status != "deleting" || next.status == "deleting", "cannot revive a deleting tenant");
       KJ_REQUIRE(proposal.change.deletedNamespaces.empty(), "namespace deletion belongs to the purge flow");
-      if (reconcileClaims) checkTransition(base, proposal);
       if (!(co_await prepareClaims(s.claims, base, proposal))) continue;
       if (!proposal.claims.empty() && proposal.content.empty() && proposal.registrations.empty() && next == base) {
         // publishHints announces the verified claim as in §6.2 step 6.
@@ -702,7 +732,7 @@ kj::Promise<std::optional<CommitResult>> TenantStore::State::write(const std::st
 
 kj::Promise<CommitResult> TenantStore::commit(std::string id, Edit edit, std::optional<Publication>& attempt) {
   auto& s = *state;
-  if (auto done = co_await s.write(id, std::move(edit), attempt, true)) co_return std::move(*done);
+  if (auto done = co_await s.write(id, std::move(edit), attempt)) co_return std::move(*done);
 
   auto& proposal = attempt->revision;
   auto& change = proposal.change;
@@ -720,9 +750,8 @@ kj::Promise<CommitResult> TenantStore::commit(std::string id, Edit edit, std::op
     if (correction) {
       // Resume the same proposal, including publication after confirmation.
       // Never announce the intermediate state or claim its hostnames.
-      auto remove = [&](const state::Manifest& base) { return withdrawInvalid(base, correction->invalid); };
       auto& repair = correction->attempt;
-      if (auto late = co_await s.write(id, remove, repair, false)) co_return std::move(*late);
+      if (auto late = co_await s.write(id, correction->invalid, repair)) co_return std::move(*late);
       co_await s.publish(repair->revision.manifest, repair->revision.change, repair->changeKey);
       KJ_FAIL_REQUIRE("new namespace unavailable after commit");
     }
@@ -738,6 +767,14 @@ kj::Promise<CommitResult> TenantStore::commit(std::string id, Edit edit, std::op
   }
   co_await s.publish(proposal.manifest, change, position);
   co_return proposal.manifest;
+}
+
+kj::Promise<CommitResult> TenantStore::removeAfterPurge(state::NamespaceRegistration completed,
+    std::optional<Publication>& attempt) {
+  auto& s = *state;
+  if (auto done = co_await s.write(completed.tenantId, completed, attempt)) co_return std::move(*done);
+  co_await s.publish(attempt->revision.manifest, attempt->revision.change, attempt->changeKey);
+  co_return attempt->revision.manifest;
 }
 
 kj::Promise<TenantPage> TenantStore::list(std::string continuation, uint32_t limit) {
