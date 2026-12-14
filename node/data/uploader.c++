@@ -12,9 +12,7 @@
 
 namespace coworkerd::data {
 
-UploadAction nextUpload(const UploadPolicy& policy, const UploadState& state) {
-  // A long-running snapshot does not pause uploads of subsequent commits.
-  if (state.dirty && state.sinceUploadMs >= policy.intervalMs) return UploadAction::SMALL_LOG;
+static UploadAction nextCompaction(const UploadPolicy& policy, const UploadState& state) {
   if (state.mergeOrSnapshotActive) return UploadAction::NONE;
   if (state.selectedLogBytes &&
       state.selectedLogBytes >= std::max(state.databaseBytes, policy.snapshotFloorBytes))
@@ -26,6 +24,12 @@ UploadAction nextUpload(const UploadPolicy& policy, const UploadState& state) {
       state.mergedBytes >= policy.mergeBytes || (!state.dirty && state.idleMs >= policy.idleMs)))
     return UploadAction::MERGE;
   return UploadAction::NONE;
+}
+
+UploadAction nextUpload(const UploadPolicy& policy, const UploadState& state) {
+  // A long-running snapshot does not pause uploads of subsequent commits.
+  if (state.dirty && state.sinceUploadMs >= policy.intervalMs) return UploadAction::SMALL_LOG;
+  return nextCompaction(policy, state);
 }
 
 namespace {
@@ -297,6 +301,13 @@ struct Uploader::State {
     std::string bytes;
   };
   std::optional<SmallPut> pendingSmall;
+  // While DELETE is outstanding either directory may be visible. Keep
+  // the survivor bound through a lost answer until we install a fresh plan.
+  size_t postDeleteRecords = 0;
+  static size_t records(const ReadPlan& p) { return p.logs.size() + p.excluded.size(); }
+  bool canAppend() const {
+    return records(plan) < MAX_PLANNING_RECORDS && postDeleteRecords < MAX_PLANNING_RECORDS;
+  }
   uint64_t lastUpload = source.monotonicMs();
   bool compacting = false, uploading = false, paused = false, deleted = false;
 
@@ -436,19 +447,31 @@ struct Uploader::State {
     return std::get<ReadPlan>(std::move(result));
   }
 
-  // A wide partner log can hide several shorter merges. If neither
-  // names nor positions bound the expanded output, actually plan the
-  // survivors before removing a selected input. Include earlier deletes
-  // in this sweep. The planner reports LIMIT before we touch the bucket.
+  // A wide partner log can hide several shorter merges. Reserve the
+  // expanded output before issuing DELETE. If neither names nor positions
+  // leave a spare slot for a concurrent PUT, plan the survivors exactly.
   std::optional<ReadPlan> beforeRemoval(const File& file) {
-    if (file.kind != File::SMALL_LOG || files.size() <= MAX_PLANNING_RECORDS) return {};
-    auto base = plan.snapshot ? plan.snapshot->end : 0;
-    if (plan.through - base <= MAX_PLANNING_RECORDS - plan.excluded.size()) return {};
+    if (file.kind != File::SMALL_LOG) return {};
     auto it = std::lower_bound(plan.logs.begin(), plan.logs.end(), file.end,
         [](const File& log, uint64_t end) { return log.end < end; });
     if (it == plan.logs.end() || *it != file) return {};
+    if (files.size() <= MAX_PLANNING_RECORDS) {
+      postDeleteRecords = files.size() - 1;
+      return {};
+    }
+    auto base = plan.snapshot ? plan.snapshot->end : 0;
+    if (plan.through - base < MAX_PLANNING_RECORDS - plan.excluded.size()) {
+      postDeleteRecords = plan.through - base + plan.excluded.size();
+      return {};
+    }
     auto surviving = replay(files, fileName(file));
     requireStorage(surviving && surviving->through == plan.through, "pruning would leave a gap");
+    // A PUT already admitted may still be invisible to the listing.
+    if (pendingSmall && records(*surviving) == MAX_PLANNING_RECORDS) {
+      openingSweep = false;
+      requireCapacity(false, "pending upload needs the last replay record");
+    }
+    postDeleteRecords = records(*surviving);
     return surviving;
   }
 
@@ -481,6 +504,7 @@ struct Uploader::State {
       if (pendingSmall && pendingSmall->file.file.end <= through) pendingSmall.reset();
     }
     plan = std::move(next);
+    if (reason != Selection::PUBLICATION) postDeleteRecords = 0;
     return true;
   }
 
@@ -615,6 +639,7 @@ struct Uploader::State {
     checkLease();
     auto bytes = std::move(pendingSmall->bytes);
     pendingSmall.reset();
+    if (postDeleteRecords) ++postDeleteRecords;
     source.cacheLog(file, std::move(bytes));
     remember(file, size);
   }
@@ -665,6 +690,9 @@ struct Uploader::State {
     co_await ensureHints(std::move(hints));
     if (file.file.end <= plan.through) co_return;
     checkWrite();
+    // A DELETE can have reserved the last slot during a hint or an
+    // earlier part of this split upload. Check each new PUT at admission.
+    requireCapacity(canAppend(), "small upload exceeds replay record limit");
     pendingSmall.emplace(std::move(file), std::move(*bytes));
     co_await sendSmall(false);
   }
@@ -1117,6 +1145,7 @@ Uploader::~Uploader() = default;
 void Uploader::firstOpen(std::span<const ListedObject> logs, const ReadPlan& plan) {
   auto& s = *state;
   s.plan = plan;
+  s.postDeleteRecords = 0;
   s.replan = false;
   s.openingSweep = true;
   s.files.clear();
@@ -1158,6 +1187,10 @@ kj::Promise<void> Uploader::deleteFacet() {
 }
 
 kj::Promise<void> Uploader::prune(std::vector<ListedObject> page, CoverageState& carry) {
+  // A second sweep must not replace an outstanding DELETE's reservation.
+  KJ_REQUIRE(!state->compacting, "compaction already running");
+  state->compacting = true;
+  KJ_DEFER(state->compacting = false);
   if (carry.ownCut && !state->source.cutAnswered(state->db, carry.ownCut->file.term)) carry.ownCut.reset();
   co_await pruneUploads(state->context(), std::move(page), carry);
   state->afterPruning();
@@ -1214,18 +1247,20 @@ kj::Promise<void> Uploader::State::compact(
 kj::Promise<void> Uploader::tick(uint64_t databaseBytes, uint64_t committed, uint64_t written) {
   auto& s = *state;
   auto st = s.measure(databaseBytes, committed, written);
-  if (nextUpload(s.policy, st) == UploadAction::SMALL_LOG) {
+  // At capacity, shrink the published prefix before admitting more logs.
+  auto next = [&] { return s.canAppend() ? nextUpload(s.policy, st) : nextCompaction(s.policy, st); };
+  if (next() == UploadAction::SMALL_LOG) {
     if (s.uploading) co_return;
     FileKey key{s.db, {File::SMALL_LOG, s.plan.through + 1, committed, s.term}};
     co_await upload(std::move(key), {});
     st = s.measure(databaseBytes, committed, written);
   }
-  if (s.openingSweep && !s.compacting && !s.paused && !s.deleted && nextUpload(s.policy, st) != UploadAction::SNAPSHOT) {
+  if (s.openingSweep && !s.compacting && !s.paused && !s.deleted && next() != UploadAction::SNAPSHOT) {
     co_await s.sweepOpening();
     st = s.measure(databaseBytes, committed, written);
   }
   if (s.paused || s.deleted) co_return;
-  auto action = nextUpload(s.policy, st);
+  auto action = next();
   if (action == UploadAction::SNAPSHOT) {
     FileKey target{s.db, {File::SNAPSHOT, 1, std::max(committed, s.plan.through), s.term}};
     co_await s.compact(std::move(target), {}, State::SnapshotEnd::AT_LEAST);
