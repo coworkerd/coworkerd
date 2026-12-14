@@ -533,14 +533,23 @@ come from the key. Empty maps and arrays are present.
 
 A node holds the tenants it serves, not all tenants.
 
-After waiting for an outbound provider, a trial rechecks its tenant before using
-the result. Before each repair or sweep page, check the tenant again under section 5.
+An activation trial binds against one immutable proposed tenant view tied
+to the base revision. The view contains the proposed active pointer, limits,
+definition and content, even for an unpublished version. Use the supplied
+Worker limits or inherit the current ones, applying tenant and node defaults
+to unset fields. The trial follows the same resolution path as activation.
+Never install the trial view. A failed trial leaves the active pointer and
+limits unchanged ([control plane API](control-plane-api.md)).
+
+After waiting for an outbound provider, a trial rechecks its tenant under
+section 5 before using the result. Discard the trial if the base revision changed.
+Before each repair or sweep page, check the tenant again under section 5.
 Observing a deleting revision stops ordinary work even before the permanent
 mark exists. A concurrent commit after a successful check does not cancel the
-page or trial already admitted. Its writes still require their own checks. Discard
-a trial that no longer matches its input revision. The deletion flow and its
-retries continue under sections 6.3 and 9. Each further control-plane
-page costs another tenant check. Ordinary requests need no extra check.
+page or trial already admitted. Its writes still require their own checks.
+The deletion flow and its retries continue under sections 6.3 and 9.
+Each further control-plane page costs another tenant check.
+Ordinary requests need no extra check.
 
 An administrator can request repair of the system tenant's `current` hint from
 a verified latest revision. An old repair can leave a stale hint, so readers
@@ -552,9 +561,26 @@ Only the internal tool changes the system tenant's manifest.
   path segment is the tenant id; on any other hostname the claim decides (section 5). Then the node reads that
   tenant's manifest, definitions and code. The result is cached; so is "not found", with an expiry. The cache is
   bounded.
-- A tenant whose objects the node owns is not evicted.
-- Reads caused by names that do not exist are bounded per node: beyond the bound the node answers without
-  reading the store.
+- Pin a tenant in the cache while the node owns any of its shards.
+  For a live class namespace, treat the class as paused unless the
+  Worker's active version has code and declares the class. An assets-only
+  version cannot handle an alarm even if it declares the class.
+  Takeover, adoption and data recovery still proceed after the usual term,
+  registration and deletion checks (section 9 and durable-data-format.md,
+  section 6).
+  This costs one cache slot per such tenant, however many shards it owns.
+  Keep pending alarms and withhold event delivery while paused. On resume,
+  recheck the active class, namespace and term before dispatch. Never
+  acquire a shard of a deleting namespace or a restoring database.
+- Each cold lookup, including one for an existing tenant, draws on the
+  node's miss allowance. Cache hits and callers joining an existing load
+  spend none. When the allowance is exhausted, refuse the lookup before
+  reading the store or dispatching. Return HTTP 503 with `MISS_LIMIT`,
+  `retryable: true` and `dispatched: false`. Set `Retry-After` to the time
+  left in the current window rounded up to whole seconds, with a minimum
+  of 1. For example, 2,499 ms left gives 3 and an expired window gives 1.
+  The same rule applies with zero allowance. In that case each cold retry
+  is refused without a store read, and warm hits still work.
 - Only the internal tool writes the manifest of the system tenant `default`, which every node keeps loaded.
   An ordinary tenant can specify an exact hostname it holds. For the default host or the
   wildcard `*`, the first complete path segment must be its tenant id. Turning off
@@ -569,8 +595,18 @@ Only the internal tool changes the system tenant's manifest.
   or end in a slash.
   Choose the longest matching prefix, then an exact host over `*`, then the system tenant
   for an equal match. Candidate order never decides.
-- A tenant whose outbound policy is a Worker of another tenant: the node loads both, and recomputes the first
-  when the second changes.
+- When a tenant uses another tenant's Worker for its outbound policy, load
+  both. Keep the selected pair of immutable revisions through the request's
+  last use. A cache pin keeps a tenant resident. It does not prove that
+  a particular revision is current. If A changes its policy from P to Q,
+  a late lookup for the old revision of A cannot put A back among P's
+  dependents. Release any pin held solely for the obsolete lookup.
+- Recompute the affected loaded callers when a provider changes, including
+  on a periodic recheck. A withdrawn provider can still occupy a cache
+  slot. Once withdrawn, it cannot serve a new request, even one that
+  joins a lookup started earlier. If no verified replacement is
+  available, refuse the request before dispatch. Never bypass a required
+  policy by sending traffic directly.
 - While the store cannot be reached, loaded tenants keep serving and others are refused with a named error.
 
 ## 8. Identities
@@ -638,6 +674,15 @@ Deleting a class, a database or a tenant uses one flow:
    an inconclusive read prevents acquisition. The mark lookup orders the check against deletion.
    A later mark stops the owner when observed. Observing deletion cancels pending grants immediately,
    even while a final read is in flight. Check that cancellation locally at the grant.
+
+   One observer handles all namespace checks for terms and grants on the
+   node and all namespace deletion notices. When a notice, a mark read or
+   a conditional create first confirms deletion, revoke authority for every
+   shard of that namespace and release its ownership pin before returning
+   to the caller. A late, failed or conflicting read cannot undo the revocation.
+   Keep local tracking bounded as namespaces are deleted and terms released.
+   A late grant for a released term must still fail. Section 6.1 of
+   durable-data-format.md governs the records retained in the bucket.
 4. The control plane removes everything below `do/<namespace id>/` and abandons unfinished multipart uploads
    there.
 5. A manifest revision removes the entry. The name can be used again and the quota is returned.
@@ -836,12 +881,20 @@ feature by that name. An unrelated optional registration does not prevent readin
 
 ## 12. What nodes write about themselves
 
-Hourly usage counts each Worker console line accepted for the tenant's
-history once. If the line never reaches disk or is evicted later, it still
-counts as kept for usage. Count the loss once as an eviction. A line
-refused by the queue or the tenant's rate check counts only as a drop.
-Recovering a retained line after restart adds no usage. The history
-itself stays on the node.
+The node samples each tenant's count of accepted Worker console lines
+since the log drainer started. Charge each increase once to the UTC hour
+of the sample, starting from zero for each new drainer. A line
+accepted at 12:59:59 and first sampled at 13:00:01 belongs to the 13:00
+hour. A second sample with the same count adds nothing.
+
+An accepted line counts as kept even if it never reaches disk or is
+evicted later. Count the loss once as an eviction. A line refused by the
+queue or the tenant's rate check counts only as a drop.
+
+A draining node takes a final sample and writes its last counts before
+leaving. If the node stops without draining, accepted lines it has not
+yet sampled go uncounted, even if they reached disk. The history stays
+on the node. Recovering it after restart adds no usage.
 
 In 0.7.0 the maximum retention period for both forms of hourly usage is
 744 hours (31 days). The node treats zero and any value above 744 as
