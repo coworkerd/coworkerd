@@ -308,7 +308,8 @@ ReadPlan plan(std::span<const std::string_view> names, ReadFailure* gap = nullpt
       later = true;
       auto next = result.through + 1;
       if (log.start <= next && (!best || preferLog(log, *best) || (log.term == best->term &&
-          log.end == best->end && log.start == next && best->start != next))) best = log;
+          log.end == best->end && (log.start > best->start || (log.start == best->start &&
+          log.kind == File::MERGED_LOG && best->kind == File::SMALL_LOG))))) best = log;
     }
     if (!best) {
       if (later && gap) {
@@ -516,9 +517,11 @@ struct Store final: UploadStore {
   uint64_t modified = 1000000000, date = 1000000000, headDate = 1000000000;
   std::function<void(const PruningContext&, const std::vector<coworkerd::ListedObject>&,
       const CoverageState&)> onPrune;
-  std::optional<File> pruneCovered;
+  std::vector<File> readFiles;
+  bool loseDelete = false;
   std::function<void(PruningContext, ListedFile, const CoverageState&, const ReplayCovers&)> onWide;
   std::map<std::string, std::pair<uint64_t, uint64_t>> clocks;
+  std::map<std::string, uint64_t> encodedSizes;
   bool interrupted = false;
   unsigned forbidden = 0;
   std::vector<std::string> finalTags;
@@ -542,8 +545,10 @@ struct Store final: UploadStore {
   }
   coworkerd::ListedObject metadata(const std::string& name) const {
     auto it = clocks.find(name);
-    if (it != clocks.end()) return {name, it->second.first, etag, objects.at(name).size(), it->second.second};
-    return {name, modified, etag, objects.at(name).size(), date};
+    auto length = encodedSizes.find(name);
+    auto size = length == encodedSizes.end() ? objects.at(name).size() : length->second;
+    if (it != clocks.end()) return {name, it->second.first, etag, size, it->second.second};
+    return {name, modified, etag, size, date};
   }
   kj::Promise<coworkerd::ObjectListingPage> list(Database database, std::string token) override {
     KJ_REQUIRE(database == listed);
@@ -572,6 +577,9 @@ struct Store final: UploadStore {
     source.events.push_back("probe " + fileName(file.file));
     if (objects.contains(key(file))) {
       auto item = metadata(key(file));
+      // Range reads serve the fake codec's lookup token. Only LIST
+      // models a separate encoded length for scheduling tests.
+      item.size = objects.at(item.key).size();
       item.lastModifiedUnixMs -= item.lastModifiedUnixMs % 1000;
       item.pageDateUnixMs = headDate;
       if (wrongName) item.key += "0";
@@ -579,11 +587,13 @@ struct Store final: UploadStore {
     }
     co_return std::nullopt;
   }
-  kj::Promise<std::optional<coworkerd::ListedObject>> replacement(FileKey) override {
-    KJ_UNREACHABLE;
+  kj::Promise<std::optional<coworkerd::ListedObject>> replacement(FileKey file) override {
+    if (!objects.contains(key(file))) co_return std::nullopt;
+    co_return metadata(key(file));
   }
   kj::Promise<std::string> range(FileKey file, uint64_t offset, uint64_t count, std::string pin) override {
     ++reads;
+    readFiles.push_back(file.file);
     KJ_REQUIRE(pin == etag && !pin.empty(), "changed object");
     auto bytes = objects.at(key(file)).substr(offset, interrupted ? count - 1 : count);
     if (onRead) onRead();
@@ -691,6 +701,7 @@ struct Store final: UploadStore {
     mutate("delete " + fileName(file.file));
     objects.erase(key(file));
     if (changed) changed();
+    if (std::exchange(loseDelete, false)) uncertain();
     co_return;
   }
 };
@@ -742,17 +753,28 @@ struct Rules final: ReadRules {
   bool limit = false;
   unsigned passes = 0;
   std::unique_ptr<ReadPlanner> newPlanner() const override {
+#ifdef UPLOADER_REPLAY_TEST
+    return coworkerd::data::newPlanner();
+#else
     auto planner = std::make_unique<Planner>();
     planner->limit = limit;
     planner->passes = passes;
     return planner;
+#endif
   }
   std::optional<ReadFailure> verify(const ReadPlan&,
       const std::function<Verification(const File&)>&) const override {
     KJ_FAIL_REQUIRE("verification requires the opening kernel image");
   }
-  std::vector<Covered> coveredFiles(std::span<const ListedFile>, Term, CoverageState&) const override {
+  std::vector<Covered> coveredFiles(std::span<const ListedFile> page, Term owner, CoverageState& carry) const override {
+#ifdef UPLOADER_REPLAY_TEST
+    return coworkerd::data::coveredFiles(page, owner, carry);
+#else
+    (void)page;
+    (void)owner;
+    (void)carry;
     KJ_UNREACHABLE;
+#endif
   }
 };
 
@@ -788,7 +810,13 @@ struct Fixture {
     auto size = databasePrefix(db).size();
     std::vector<std::string_view> names;
     for (auto& [name, _] : store.objects) names.push_back(std::string_view(name).substr(size));
+#ifdef UPLOADER_REPLAY_TEST
+    auto engine = rules.newPlanner();
+    engine->add(names);
+    auto result = std::get<ReadPlan>(engine->finish());
+#else
     auto result = plan(names);
+#endif
     source.history.check(result, [&](const File& file) -> const Image& { return image(file); });
     return result;
   }
@@ -1245,7 +1273,8 @@ void mergeAfterSnapshot(kj::WaitScope& wait) {
   f.source.history.add(term, 2, 'd', 2);
   for (auto file : {third, fourth}) f.uploader.upload({db, file}, {}).wait(wait);
   f.store.onPrune = [&](const auto&, const auto&, const auto& carry) {
-    KJ_REQUIRE(!carry.snapshot && carry.merged && carry.merged->file == tail);
+    KJ_REQUIRE(carry.snapshot.has_value() && carry.snapshot->file == snapshot && carry.replacements.size() == 2 &&
+        carry.replacements[0].file == tail && carry.replacements[1].file == snapshot);
   };
   f.uploader.upload({db, tail}, {third, fourth}).wait(wait);
   KJ_REQUIRE(f.read().through == 4 && f.store.objects.size() == 2);
@@ -1336,9 +1365,10 @@ void pruningHandoff(kj::WaitScope& wait) {
   g.uploader.firstOpen(inputs, g.read());
   unsigned batches = 0;
   g.store.onPrune = [&](const auto&, const auto& page, const auto& carry) {
-    KJ_REQUIRE(carry.merged.has_value() && carry.merged->file == merged && !carry.merged->pageDateUnixMs);
-    KJ_REQUIRE(page.size() == 2);
-    for (size_t i = 0; i < page.size(); ++i) {
+    KJ_REQUIRE(carry.replacements.size() == 1 && carry.replacements[0].file == merged &&
+        carry.replacements[0].pageDateUnixMs == g.store.date);
+    KJ_REQUIRE(page.size() == 3 && page.back().key == name(merged));
+    for (size_t i = 0; i < inputs.size(); ++i) {
       KJ_REQUIRE(page[i].key == inputs[i].key && page[i].size == inputs[i].size);
       KJ_REQUIRE(page[i].lastModifiedUnixMs == inputs[i].lastModifiedUnixMs);
       KJ_REQUIRE(page[i].pageDateUnixMs == inputs[i].pageDateUnixMs);
@@ -1346,7 +1376,7 @@ void pruningHandoff(kj::WaitScope& wait) {
     ++batches;
   };
   g.uploader.upload({db, merged}, {first, second}).wait(wait);
-  KJ_REQUIRE(batches == 1 && g.store.lists == 0 && g.source.cache.empty());
+  KJ_REQUIRE(batches == 1 && g.store.scan == 1 && g.store.lists == 3 && g.source.cache.empty());
 }
 
 void compaction(kj::WaitScope& wait) {
@@ -1373,7 +1403,7 @@ void compaction(kj::WaitScope& wait) {
   run();
   KJ_REQUIRE(f.store.reads == reads + 1 && f.store.objects.size() == 1 && f.source.cache.empty());
   KJ_REQUIRE(f.image(merged).header.timestampMs == 1002 && f.read().through == 2);
-  KJ_REQUIRE(f.store.lists == 0);
+  KJ_REQUIRE(f.store.scan == 1 && f.store.lists == 3);
   f.source.history.add(term, 1, 'c', 2);
   auto third = File{File::SMALL_LOG, 3, 3, term};
   f.uploader.upload({db, third}, {}).wait(wait);
@@ -1655,6 +1685,73 @@ void unpublishedFacet(kj::WaitScope& wait) {
   KJ_REQUIRE(f.source.uploadedThrough == 1 && f.store.objects.contains(key(target)));
 }
 
+void coveredFacet(kj::WaitScope& wait) {
+  Fixture f;
+  const Database facet{db.object, 7};
+  f.source.assigned = f.store.listed = facet;
+  Uploader writer(facet, term, policy, f.store, f.source, f.codec, f.rules, f.sums);
+  std::vector<coworkerd::ListedObject> listing;
+  for (auto file : {first, second}) {
+    f.source.history.add(term, 1, char(file.end), 1);
+    f.source.history.commits.back().database = facet;
+    writer.upload({facet, file}, {}).wait(wait);
+    listing.push_back(f.store.metadata(key(FileKey{facet, file})));
+  }
+  Uploader reopened(facet, term, policy, f.store, f.source, f.codec, f.rules, f.sums);
+  reopened.firstOpen(listing, ReadPlan{{}, {first, second}, {}, {}, {}, 2});
+  f.source.now = policy.idleMs;
+  f.source.released = false;  // Already published records can be gone.
+  f.source.prefixConfirmed = false;
+  auto idle = [&] { reopened.tick(4096, 2, 0).wait(wait); };
+  rejects(idle);
+  rejects([&] { reopened.upload({facet, snapshot}, {}).wait(wait); });
+  KJ_REQUIRE(!f.store.begins && f.source.publishedFiles.size() == 2);
+  f.source.prefixConfirmed = true;
+  idle();
+  KJ_REQUIRE(f.store.begins == 1 && f.store.objects.contains(key(FileKey{facet, merged})));
+}
+
+void coveredRetry(kj::WaitScope& wait) {
+  Fixture f;
+  f.source.history.add(term, 1, 'a', 1);
+  auto retry = [&] { f.uploader.upload({db, first}, {}).wait(wait); };
+  retry();
+  for (uint64_t n = 2; n <= 4; ++n) {
+    f.source.history.add(term, 1, char(n), 1);
+    f.source.now = (n - 1) * policy.intervalMs - 1000;
+    retry();
+    KJ_REQUIRE(f.store.creates == n - 1);
+    f.source.now += 1000;
+    f.uploader.tick(4096, n, f.source.now).wait(wait);
+    KJ_REQUIRE(f.store.creates == n && f.source.uploadedThrough == n);
+  }
+}
+
+void listedBeforeAnswer(kj::WaitScope& wait) {
+  Fixture f;
+  f.source.history.add(term, 1, 'a', 1);
+  f.uploader.upload({db, first}, {}).wait(wait);
+  auto part = kj::newPromiseAndFulfiller<void>();
+  f.store.hold = &part.promise;
+  const File base{File::SNAPSHOT, 1, 1, term};
+  auto snap = f.uploader.upload({db, base}, {}).eagerlyEvaluate(nullptr);
+  KJ_REQUIRE(!snap.poll(wait));
+  f.source.history.add(term, 1, 'b', 1);
+  auto answer = kj::newPromiseAndFulfiller<void>();
+  f.store.holdReply = &answer.promise;
+  auto put = f.uploader.upload({db, second}, {}).eagerlyEvaluate(nullptr);
+  KJ_REQUIRE(!put.poll(wait) && f.store.objects.contains(name(second)));
+  part.fulfiller->fulfill();
+  snap.wait(wait);
+  const std::vector<File> expected{first, base, second};
+  KJ_REQUIRE(f.source.publishedFiles == expected && f.source.cache.size() == 1 &&
+      f.source.cache.at(name(second)) == f.store.objects.at(name(second)));
+  f.source.evictLog({db, second});
+  answer.fulfiller->fulfill();
+  put.wait(wait);
+  KJ_REQUIRE(f.source.publishedFiles == expected && f.source.cache.empty());
+}
+
 void retiredDuringHint(kj::WaitScope& wait) {
   Fixture f;
   auto& h = f.source.history;
@@ -1698,8 +1795,155 @@ void growingSnapshot(kj::WaitScope& wait) {
   KJ_REQUIRE(f.read().through == 2);
 }
 
+#ifdef UPLOADER_REPLAY_TEST
+void delayedSnapshot(kj::WaitScope& wait) {
+  Fixture f;
+  const File one{File::SMALL_LOG, 1, 1, oldTerm}, two{File::SMALL_LOG, 2, 2, oldTerm};
+  const File cut{File::CUT, 3, 3, term}, base{File::SNAPSHOT, 1, 1, oldTerm};
+  std::vector<coworkerd::ListedObject> listing;
+  for (auto file : {one, two}) {
+    auto& h = f.source.history;
+    h.add(oldTerm, 1, char(file.end), 1);
+    auto& c = h.commits.back();
+    f.store.objects[name(file)] = f.codec.files.encode({91, 17, pageSize, 1, file.start, file.end,
+        c.preChecksum, c.payload.unixMs}, c.postChecksum,
+        [&](const ltx::Page& emit) { emit(1, h.states.back().at(1)); });
+    listing.push_back(f.store.metadata(name(file)));
+  }
+  f.store.objects[name(cut)] = "cut";
+  f.source.uploadedThrough = 2;
+  f.uploader.firstOpen(listing, f.read());
+  f.store.objects[name(base)] = f.store.objects.at(name(one));
+  f.uploader.tick(4096, 2, 0).wait(wait);
+  KJ_REQUIRE(!f.store.objects.contains(name(one)) && f.read().snapshot == base);
+  f.source.now = policy.idleMs;
+  f.uploader.tick(4096, 2, 0).wait(wait);
+  KJ_REQUIRE(f.store.readFiles == std::vector<File>{two} && f.read().through == 2);
+}
+
+void replayCapacity(kj::WaitScope& wait) {
+  for (bool overflow : {true, false}) {
+    auto p = policy;
+    // At the exact limit, inspect the survivors before any new merge.
+    if (!overflow) p.mergeCount = MAX_PLANNING_RECORDS + 1;
+    Fixture f(p);
+    auto& store = f.store;
+    store.pageSizeLimit = 1000;
+    const File partner{File::SMALL_LOG, 1, 4, term}, other{File::MERGED_LOG, 3, 4, term};
+    for (auto file : {partner, merged, other}) store.objects[name(file)] = "file";
+    auto end = MAX_PLANNING_RECORDS + 2 + overflow;
+    for (uint64_t i = 5; i <= end; ++i) store.objects[name({File::SMALL_LOG, i, i, term})] = "x";
+    std::vector<coworkerd::ListedObject> listing;
+    for (const auto& [path, bytes] : store.objects) listing.push_back(store.metadata(path));
+    auto read = [&] {
+      auto reader = f.rules.newPlanner();
+      const auto prefix = databasePrefix(db).size();
+      for (const auto& [path, bytes] : store.objects) {
+        auto name = std::string_view(path).substr(prefix);
+        reader->add({&name, 1});
+      }
+      return std::get<ReadPlan>(reader->finish());
+    };
+    auto initial = read();
+    KJ_REQUIRE(initial.logs.front() == partner && initial.logs.size() == MAX_PLANNING_RECORDS - !overflow);
+    f.uploader.firstOpen(listing, initial);
+    auto sweep = [&] { f.uploader.tick(128 * MiB, end, 0).wait(wait); };
+    if (overflow) {
+      auto failure = kj::runCatchingExceptions(sweep);
+      auto& error = KJ_REQUIRE_NONNULL(failure);
+      KJ_REQUIRE(coworkerd::isStorageFailure(error) && error.getType() == kj::Exception::Type::OVERLOADED);
+      KJ_REQUIRE(store.objects.contains(name(partner)) && store.objects.size() == listing.size());
+      // A subsequent tick can compact the intact plan instead of
+      // retrying the same unsafe deletion before every merge.
+      bool reading = false;
+      store.onRead = [&] { reading = true; coworkerd::failStorage("stop at first input"); };
+      rejects(sweep);
+      KJ_REQUIRE(reading && store.readFiles == std::vector<File>{partner} && store.scan == 1);
+    } else {
+      sweep();
+    }
+    auto fresh = read();
+    KJ_REQUIRE(store.objects.contains(name(partner)) == overflow && fresh.through == end);
+    KJ_REQUIRE(fresh.logs.size() == MAX_PLANNING_RECORDS && fresh.logs.front() == (overflow ? partner : merged));
+  }
+}
+
+void identicalRanges(kj::WaitScope& wait, bool checkBytes) {
+  auto p = policy;
+  p.retentionMs = 1000;
+  // Test the default count and, separately, a byte limit just above
+  // the encoded size of the 63 selected one-page small logs.
+  if (checkBytes) p.mergeBytes = 63 * (pageSize + 64) + 1;
+  Fixture f(p);
+  const File small{File::SMALL_LOG, 1, 2, term};
+  auto& h = f.source.history;
+  for (uint64_t i = 1; i <= 65; ++i) h.add(term, 1, char(i), 1);
+  auto put = [&](File file) {
+    auto& last = h.commits[file.end - 1];
+    f.store.objects[name(file)] = f.codec.files.encode({91, 17, pageSize, 1, file.start, file.end,
+        h.commits[file.start - 1].preChecksum, last.payload.unixMs}, last.postChecksum,
+        [&](const ltx::Page& emit) { emit(1, h.states[file.end].at(1)); });
+  };
+  put(small);
+  put(merged);
+  for (uint64_t i = 3; i <= 65; ++i) put({File::SMALL_LOG, i, i, term});
+  f.source.uploadedThrough = 65;
+  std::vector<coworkerd::ListedObject> listing;
+  for (const auto& [path, bytes] : f.store.objects) listing.push_back(f.store.metadata(path));
+  for (int pass = 0; pass < 2; ++pass) {
+    auto planner = f.rules.newPlanner();
+    std::vector<std::string_view> names;
+    for (const auto& entry : listing) {
+      auto name = std::string_view(entry.key).substr(databasePrefix(db).size());
+      planner->add({&name, 1});
+      names.push_back(name);
+    }
+    auto selected = std::get<ReadPlan>(planner->finish());
+    KJ_REQUIRE(selected.logs.size() == 64 && selected.logs.front() == merged);
+    KJ_REQUIRE(plan(names).logs == selected.logs && f.read().logs == selected.logs);
+    std::vector<File> attempted;
+    auto error = verify(selected, [&](const File& file) {
+      attempted.push_back(file);
+      const auto& image = f.image(file);
+      return Verification{true, image.header.preChecksum, image.post, image.post ^ 1};
+    });
+    KJ_REQUIRE(error.has_value() && error->reason == ReadFailure::POST_CHECKSUM &&
+        attempted == std::vector<File>{merged});
+    f.uploader.firstOpen(listing, selected);
+    f.uploader.tick(4096, 65, 0).wait(wait);
+    KJ_REQUIRE(f.store.objects.size() == 65 && !f.store.reads && !f.store.begins);
+    std::reverse(listing.begin(), listing.end());
+  }
+}
+
+void latePartnerPut(kj::WaitScope& wait) {
+  for (bool retain : {false, true}) {
+    auto p = policy;
+    if (retain) p.retentionMs = 1000;
+    Fixture f(p);
+    auto& h = f.source.history;
+    h.add(term, 1, 'a', 1);
+    auto late = f.codec.files.encode({91, 17, pageSize, 1, 1, 1, 0, 1001}, h.commits[0].postChecksum,
+        [&](const ltx::Page& emit) { emit(1, h.states[1].at(1)); });
+    h.add(term, 1, 'b', 1);
+    const File pair{File::SMALL_LOG, 1, 2, term};
+    f.uploader.upload({db, pair}, {}).wait(wait);
+    auto item = f.store.metadata(name(pair));
+    f.uploader.firstOpen({&item, 1}, f.read());
+    f.uploader.tick(4096, 2, 0).wait(wait);
+    KJ_REQUIRE(f.store.scan == 1 && !f.store.begins);
+    // A full partner's first PUT lands after the opening sweep.
+    KJ_REQUIRE(f.store.createSmallLog({db, first}, std::move(late)).wait(wait).created);
+    f.source.now = p.idleMs;
+    f.uploader.tick(4096, 2, 0).wait(wait);
+    KJ_REQUIRE(f.store.begins == 1 && !f.source.snapshots && f.store.objects.contains(name(merged)));
+    KJ_REQUIRE(f.store.objects.contains(name(first)) == retain && f.store.objects.contains(name(pair)) == retain);
+    KJ_REQUIRE(f.read().logs == std::vector<File>{merged});
+  }
+}
+
 void idleAfterPruning(kj::WaitScope& wait) {
-  for (uint64_t start : {1u, 11u}) {
+  for (auto [start, lost] : {std::pair{1u, false}, {1u, true}, {11u, false}}) {
     Fixture f;
     auto& h = f.source.history;
     auto& store = f.store;
@@ -1717,7 +1961,7 @@ void idleAfterPruning(kj::WaitScope& wait) {
     put(b);
     if (start == 1) {
       put(late);
-      store.pruneCovered = late;
+      store.loseDelete = lost;
     } else {
       put({File::SNAPSHOT, 1, start - 1, term});
     }
@@ -1726,15 +1970,23 @@ void idleAfterPruning(kj::WaitScope& wait) {
     auto selected = f.read();
     KJ_REQUIRE(selected.logs.size() == 2 && selected.logs.front() == (start == 1 ? late : a));
     f.source.uploadedThrough = selected.through;
+    // Only the replay inputs need be handed over by the opener.
+    std::erase_if(listing, [&](const auto& entry) { return start == 1 && entry.key == name(a); });
     f.uploader.firstOpen(listing, selected);
     f.source.now = policy.idleMs;
+    if (lost) {
+      rejects([&] { f.uploader.tick(4096, selected.through, 0).wait(wait); });
+      KJ_REQUIRE(!store.objects.contains(name(late)) && !store.reads && !store.begins);
+    }
     f.uploader.tick(4096, selected.through, 0).wait(wait);
     KJ_REQUIRE(store.objects.contains(name(a)) && store.objects.contains(name(b)) &&
         !store.objects.contains(name(late)) && store.objects.contains(name(compacted)));
-    KJ_REQUIRE(store.objects.size() == (start == 1 ? 3 : 4) && store.reads == 2);
+    const std::vector<File> expected{a, b};
+    KJ_REQUIRE(store.objects.size() == (start == 1 ? 3 : 4) && store.readFiles == expected);
     KJ_REQUIRE(f.read().logs == std::vector<File>{compacted});
   }
 }
+#endif
 
 void absentOwnerCut(kj::WaitScope& wait) {
   const Term owner{1, 3};
@@ -1767,6 +2019,11 @@ void directoryTies() {
       std::vector<std::string_view> views(names.begin(), names.end());
       auto selected = plan(views);
       KJ_REQUIRE(selected.cutChain == std::vector<File>{head} && selected.logs == std::vector<File>{exact});
+#ifdef UPLOADER_REPLAY_TEST
+      auto reader = coworkerd::data::newPlanner();
+      reader->add(views);
+      KJ_REQUIRE(std::get<ReadPlan>(reader->finish()).logs == selected.logs);
+#endif
       std::reverse(names.begin(), names.end());
     }
   }
@@ -2032,9 +2289,8 @@ void selectedSmallLogs(kj::WaitScope& wait) {
             [&](const ltx::Page& emit) { emit(1, h.states.at(file.end).at(1)); });
         // Model encoded lengths in listing metadata independently of the
         // token used by the fake codec to look up the actual changed pages.
-        auto item = store.metadata(name(file));
-        item.size = size;
-        listing.push_back(std::move(item));
+        store.encodedSizes[name(file)] = size;
+        listing.push_back(store.metadata(name(file)));
       };
       const File pair{File::SMALL_LOG, 1, 2, term};
       put(pair, count ? 1024 : 31 * MiB);
@@ -2079,6 +2335,11 @@ void selectedBytes(kj::WaitScope& wait) {
       {name(first), 0, {}, 9 * MiB}, {name(overlap), 0, {}, 5 * MiB},
       {name(second), 0, {}, 4 * MiB - 1}};
   ReadPlan selected{base, {second}, {}, {}, {}, 2};
+  f.store.objects[name(base)] = "base";
+  for (const auto& entry : listing) {
+    f.store.objects[entry.key] = "log";
+    f.store.encodedSizes[entry.key] = entry.size;
+  }
   f.uploader.firstOpen(listing, selected);
   f.uploader.tick(4096, 2, 0).wait(wait);
   KJ_REQUIRE(!f.source.snapshots);
@@ -2771,6 +3032,7 @@ void histories(kj::WaitScope& wait) {
 }
 }  // namespace
 
+#ifndef UPLOADER_REPLAY_TEST
 // Link only this double at the pruning boundary. Retention, discovery of
 // replacement evidence and the deletion protocol are tested in O7P.
 namespace coworkerd::data {
@@ -2784,9 +3046,17 @@ kj::Promise<void> pruneUploads(PruningContext s, std::vector<ListedObject> page,
     auto old = parsed ? std::get_if<FileKey>(&*parsed) : nullptr;
     if (!old || old->database != s.db) continue;
     auto& file = old->file;
-    if (file == store.pruneCovered || (carry.snapshot && file.end <= carry.snapshot->file.end && file != carry.snapshot->file) ||
-        (file.kind == File::SMALL_LOG && carry.merged && file.start >= carry.merged->file.start &&
-            file.end <= carry.merged->file.end)) co_await s.store.remove(*old);
+    auto merged = [&](const ListedFile& cover) {
+      if (carry.snapshot && cover.file.term < carry.snapshot->file.term &&
+          cover.file.end > carry.snapshot->file.end) return false;
+      for (const auto& cut : carry.cutChain)
+        if (cover.file.term < cut.term && cover.file.end >= cut.start) return false;
+      return file.kind == File::SMALL_LOG && cover.file.kind == File::MERGED_LOG &&
+          file.start >= cover.file.start && file.end <= cover.file.end;
+    };
+    if ((carry.snapshot && file.end <= carry.snapshot->file.end && file != carry.snapshot->file) ||
+        (carry.merged && merged(*carry.merged)) ||
+        std::any_of(carry.replacements.begin(), carry.replacements.end(), merged)) co_await s.store.remove(*old);
   }
 }
 
@@ -2808,10 +3078,24 @@ kj::Promise<void> removeFacet(PruningContext s) {
   co_return;
 }
 }  // namespace coworkerd::data
+#endif
 
 int main() {
   thresholds();
   auto io = kj::setupAsyncIo();
+  coveredRetry(io.waitScope);
+  coveredFacet(io.waitScope);
+  listedBeforeAnswer(io.waitScope);
+#ifdef UPLOADER_REPLAY_TEST
+  delayedSnapshot(io.waitScope);
+  replayCapacity(io.waitScope);
+  directoryTies();
+  identicalRanges(io.waitScope, false);
+  identicalRanges(io.waitScope, true);
+  latePartnerPut(io.waitScope);
+  idleAfterPruning(io.waitScope);
+  selectedSmallLogs(io.waitScope);
+#else
   selectedSmallLogs(io.waitScope);
   competingCompletions(io.waitScope);
   listedProgress(io.waitScope, false);
@@ -2819,7 +3103,6 @@ int main() {
   directoryTies();
   unpublishedFacet(io.waitScope);
   absentOwnerCut(io.waitScope);
-  idleAfterPruning(io.waitScope);
   retiredDuringHint(io.waitScope);
   growingSnapshot(io.waitScope);
   recurringFlush(io.waitScope);
@@ -2868,4 +3151,5 @@ int main() {
   expiredReplies(io.waitScope);
   expire(io.waitScope);
   histories(io.waitScope);
+#endif
 }

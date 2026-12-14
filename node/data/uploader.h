@@ -54,6 +54,8 @@ public:
   // When queried about a prior term, return true only for the exact term
   // of the cut this process remembers answering under that ownership.
   virtual bool cutAnswered(const Database&, Term) const = 0;
+  // For a numbered facet also require its exact registration to have
+  // been confirmed, including on reopen with an already durable prefix.
   virtual bool prefixInBucket(const Database&, Term, uint64_t through) const = 0;
   virtual kj::Promise<void> ensureHint(AlarmHint) = 0;
   // Expose only a contiguous publishable prefix. A facet's records stay
@@ -146,7 +148,7 @@ public:
       const ReadRules&, const ltx::Checksums&);
   ~Uploader();
   // Reuse the opener's uncovered logs and plan. Serialize merge and snapshot.
-  // Include late partner files by listing again after snapshot publication.
+  // Include late partner files by listing again after a merge or snapshot.
   void firstOpen(std::span<const ListedObject>, const ReadPlan&);
   // Use the monotonic clock, the last write and the maintained log window.
   // A second merge combines accumulated merged logs within log/1/.
