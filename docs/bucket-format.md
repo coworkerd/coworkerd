@@ -121,13 +121,15 @@ needs a fan-out level.
 5. A version's identity is the hash of its definition. Whoever reads a definition, a package directory or a
    module checks its hash.
 6. A reader that meets a `format` number it does not know, or a registered must-understand feature it does not
-   know, stops (section 11). Unknown fields are ignored by programs that only read.
+   know, stops (section 11). A change-list entry has its own version and follows section 7.1.
+   Read-only clients ignore unknown fields, even when repeated.
 7. The periodic sweep of unregistered namespaces lists both objects and unfinished multipart uploads
    under `do/`, including prefixes visible only in the upload listing. It checks each item's age using
    its own listing page's store time and its modification or upload initiation time. Only after the
    minimum sweep age and a fresh check that the exact namespace has no registration may it remove
    that key or abort that key and upload id. Uncertain evidence defers the operation. Subsequent
    sweeps catch late initiations and completions even after the final purge in section 9.
+   Once the registration is gone this scan works without a tenant manifest or a namespace mark.
 
 ## 6. Writing
 
@@ -150,9 +152,10 @@ manifest revision:
    the revision exists, the writer reads it back and applies the checks below. The original create may
    have succeeded. An absent revision or an inconclusive read leaves the attempt unresolved.
 
-   After a successful create or a read-back that finds the revision, even with different bytes, the writer
-   checks its position before computing anything again. It lists names strictly after the attempted revision
-   to the end or until it sees a second name. It then checks for the tenant's permanent deleted mark.
+   After a successful create or a read-back, the writer checks the position before computing anything
+   again. This includes a read-back with different bytes or no object after a lost reply. It lists names
+   strictly after the attempted revision to the end or until it sees a second name. It then checks
+   for the tenant's permanent deleted mark.
    If present, the request fails and the writer publishes nothing further for this change.
 
    With two or more successors, the original revision may already have been pruned and its number reused.
@@ -174,7 +177,8 @@ attempted revision's position and the permanent deletion mark before acting on d
 With the mark absent, different bytes prove a loss only with at most one successor. Two or more
 successors after a successful or unresolved create mean a conflict with an unknown outcome.
 Uncertainty takes precedence over conflict for retries. A failed confirmation read preserves any
-uncertainty about the write. The caller reads the current state again without replaying the edit.
+uncertainty about the write. The writer returns the tenant id and attempted revision with an uncertain
+result, even for a generated id. The caller reads the current state again without replaying the edit.
 
 What an interrupted change leaves behind, and who deals with it:
 
@@ -250,7 +254,8 @@ Claims need no cleanup.
 - Creating a tenant starts with creating `tenant-ids/<id>` only if absent. If it exists: with a deleted mark the
   request fails. A generated id never adopts an existing registration. Only a definite collision permits
   another draw within a bounded request. If a generated registration loses its reply, a read can prove
-  existence but cannot identify the creator. Report an unknown outcome and stop drawing ids.
+  existence but cannot identify the creator. Report the attempted id and an unknown outcome and
+  stop drawing ids. Only a caller that supplies the id may resume a bare registration.
 - A caller that supplies the id gets "already exists" for a live tenant. With a registration but neither
   a manifest nor a deletion mark, the caller may complete the interrupted create. Require a confirmed
   registration before attempting revision 1. A conflict with a create still in flight is insufficient. Whoever
@@ -276,12 +281,20 @@ Claims need no cleanup.
 namespaces that were deleted and the hostnames that gained a claim. Each writer has its own sequence; a writer
 that starts takes a new `<writer>` value.
 
+A writer takes the next position only after confirming all the facts in the entry. It binds the position and
+bytes to that publication before dispatch. Only its retries use that position. Two claims of the same
+hostname at different times need distinct positions even if their announcements have identical bytes.
+Thus once a node sees a later position, it can recover any gap before it from current facts.
+
 - A node follows every writer's sequence by name and finds new writers by listing `cluster/changes/` from time
   to time. For a tenant it has loaded it reads the new revision; others it ignores. A writer found by that
   listing is read from its first kept entry, and the listing also shows a node when entries it waited for are
   gone.
-- A node that fell behind entries already removed rechecks every tenant it has loaded and continues from the
-  newest entries. A node that starts does not read history.
+- A node that finds a gap, including a previously seen unread tail that has shrunk or disappeared,
+  captures the positions to recover through. It rechecks loaded tenants and their namespaces,
+  invalidates cached hostname answers including misses and covers loads in progress before reporting
+  those positions. A failed recheck leaves progress pending. A late retry cannot move a cursor back.
+  A node that starts does not read history.
 - A tenant that is being loaded for the first time counts as loaded: an entry that names it during the load
   makes the node read its latest revision again when the load ends, so a change made during the load is not
   missed.
@@ -289,6 +302,15 @@ that starts takes a new `<writer>` value.
   that was an owner or none.
 - Every loaded tenant is rechecked periodically, so a lost entry delays a change and never keeps it away.
 - A node reports how far it has read; "the deployment is active on every node" is read from that.
+
+When the entry version is unknown, the reader discards the body and recovers that position
+as a gap. Other writers and periodic rechecks continue. A failed store read is an error and gives
+no evidence of absence. The bucket marker and must-understand features still follow section 11.
+
+Pruning uses the age of each listed entry on its own page's store clock and stops at the first retained
+entry or uncertain age for that writer. Once the position has expired, an identical late create gives
+it no new retention guarantee. An outstanding delete can remove it. A scan without evidence of expiry
+leaves a young copy in place.
 
 Removing the whole change list leaves the cluster correct and only slower to notice changes, so its form is not
 part of the fixed format.
@@ -332,6 +354,12 @@ The base knows no tenant names: a name is at most a note in the tenant's record,
 name is the platform's business. Paths, namespace registrations, credentials and usage records carry tenant
 ids. The hash of a version definition covers "tenant id / Worker name".
 
+Each new namespace id uses 256 fresh random bits. Never choose a former id deliberately. Reject an
+observed collision with a registration or deletion mark. Send the conditional registration create once
+per id. After a lost reply check the exact registration by name. Never recreate a missing registration.
+After retirement (section 9), non-reuse relies on independent draws. No permanent record remains
+to detect a repeat.
+
 ## 9. Namespaces
 
 A namespace is the home of one Durable Object class or one database. `namespaces/<namespace id>` is created
@@ -348,8 +376,11 @@ Deleting a class, a database or a tenant uses one flow:
 3. Nodes that see the mark stop serving and let their shards go. A candidate checks the registration and mark
    before and after creating a term. A delayed `open` can land after the mark. The record alone grants no
    authority. After resolving `open`, even on retry, the candidate must again find the same registration and
-   no mark. A missing or mismatched registration, a deletion mark or an inconclusive read prevents acquisition.
-   A mark ordered after this last check applies to the node as an existing owner.
+   no mark. Read the registration, check the mark, then verify the same registration still exists
+   in case both records retired during the check. Missing or mismatched registration, deletion or
+   an inconclusive read prevents acquisition. The mark lookup orders the check against deletion.
+   A later mark stops the owner when observed. Observing deletion cancels pending grants immediately,
+   even while a final read is in flight. Check that cancellation locally at the grant.
 4. The control plane removes everything below `do/<namespace id>/` and abandons unfinished multipart uploads
    there.
 5. A manifest revision removes the entry. The name can be used again and the quota is returned.
