@@ -110,9 +110,11 @@ public:
   bool recordEvents = true;
 
   bool holdCreates = false;
+  bool holdCreateReplies = false;
   std::deque<kj::Own<kj::PromiseFulfiller<void>>> heldCreates;
   bool holdDeletes = false;
   std::deque<kj::Own<kj::PromiseFulfiller<void>>> heldDeletes;
+  std::deque<std::string> heldDeleteKeys;
   std::optional<std::string> failCreateKey;
   std::optional<std::string> failRemoveKey;
   bool failAllLists = false;
@@ -152,6 +154,7 @@ public:
   }
 
   void releaseAllHeldDeletes() {
+    heldDeleteKeys.clear();
     while (!heldDeletes.empty()) {
       auto f = kj::mv(heldDeletes.front());
       heldDeletes.pop_front();
@@ -167,6 +170,18 @@ public:
     ++currentInFlightCreates;
     peakInFlightCreates = std::max(peakInFlightCreates, currentInFlightCreates);
     KJ_DEFER(--currentInFlightCreates);
+
+    if (holdCreateReplies) {
+      if (failCreateKey && *failCreateKey == k) {
+        failStorage("injected createOnce failure");
+      }
+      if (recordEvents) events.push_back({"create", k});
+      objects.try_emplace(k, FORMAT_BODY);
+      auto paf = kj::newPromiseAndFulfiller<void>();
+      heldCreates.push_back(kj::mv(paf.fulfiller));
+      co_await kj::mv(paf.promise);
+      co_return;
+    }
 
     if (holdCreates) {
       auto paf = kj::newPromiseAndFulfiller<void>();
@@ -239,6 +254,7 @@ public:
     if (onBeforeRemove) onBeforeRemove(k);
     if (holdDeletes) {
       auto paf = kj::newPromiseAndFulfiller<void>();
+      heldDeleteKeys.push_back(k);
       heldDeletes.push_back(kj::mv(paf.fulfiller));
       co_await kj::mv(paf.promise);
     }
@@ -407,6 +423,10 @@ public:
       }
     }
   }
+
+  std::shared_ptr<NamespaceRevocations> sharedRevocations() const override {
+    return revocations;
+  }
 };
 
 void testHintFormattingGenerationLeaseAndPlacement(kj::WaitScope& wait) {
@@ -570,20 +590,22 @@ void testEarliestDueAcrossPagesSplitObjectsAndColdObjects(kj::WaitScope& wait) {
   const Term t1{WRITE_GENERATION, 1};
   const Term t2{WRITE_GENERATION, 2};
 
-  // Total 7 keys across 4 pages (pageSize=2), with EVERY (term, commit) holding
-  // one unique consistent alarm time (Item 22: reschedules use strictly later commits!):
+  // Total 9 keys across 5 pages (pageSize=2), with EVERY (term, commit) holding one unique
+  // consistent alarm time AND every uploaded setter carrying §11 hint protection in the bucket:
   // Page 1: OBJ_1 (t1,1,9000), OBJ_1 (t1,2,8000)
-  // Page 2: OBJ_1 (t2,4,100) [split! earliest on later page; DB later rescheduled to 7000 at commit 5],
-  //         OBJ_2 (t1,2,200)
-  // Page 3: OBJ_2 (t2,5,9000) [split! earliest on earlier page; DB later rescheduled to 200 at commit 6],
+  // Page 2: OBJ_1 (t2,4,100) [split! earliest due on LATER page], OBJ_1 (t2,5,7000) [§11 exact hint]
+  // Page 3: OBJ_2 (t1,2,100) [split! earliest due on EARLIER page], OBJ_2 (t2,5,9000)
+  // Page 4: OBJ_2 (t2,6,600) [§11 exact hint; > 500 so ONLY earlier page triggers wake at 500!],
   //         OBJ_3 (t2,1,800)
-  // Page 4: OBJ_3 (t2,2,2000) [split! all future at t=500; DB at commit 2 with due=2000]
+  // Page 5: OBJ_3 (t2,2,2000) [§11 exact hint; split! all future at t=500]
   for (const auto& hint : {
       AlarmHint{SHARD_A, OBJ_1, t1, 1, 9000},
       AlarmHint{SHARD_A, OBJ_1, t1, 2, 8000},
       AlarmHint{SHARD_A, OBJ_1, t2, 4, 100},
-      AlarmHint{SHARD_A, OBJ_2, t1, 2, 200},
+      AlarmHint{SHARD_A, OBJ_1, t2, 5, 7000},
+      AlarmHint{SHARD_A, OBJ_2, t1, 2, 100},
       AlarmHint{SHARD_A, OBJ_2, t2, 5, 9000},
+      AlarmHint{SHARD_A, OBJ_2, t2, 6, 600},
       AlarmHint{SHARD_A, OBJ_3, t2, 1, 800},
       AlarmHint{SHARD_A, OBJ_3, t2, 2, 2000},
   }) {
@@ -594,26 +616,37 @@ void testEarliestDueAcrossPagesSplitObjectsAndColdObjects(kj::WaitScope& wait) {
   source.ownedTerm = t2;
   source.nowUnixMs = 500;
   source.dbs[OBJ_1] = AuthoritativeDb::synced(5, 7000, true, true);
-  source.dbs[OBJ_2] = AuthoritativeDb::synced(6, 200, true, true);
+  source.dbs[OBJ_2] = AuthoritativeDb::synced(6, 600, true, true);
   source.dbs[OBJ_3] = AuthoritativeDb::synced(2, 2000, true, true);
   source.dbs[OBJ_COLD] = AuthoritativeDb::synced(1, std::nullopt, true, true);
 
   wakeDue(store, source, SHARD_A, t2, 500, SHARD_COUNT).wait(wait);
 
-  KJ_REQUIRE(store.shardListCalls == 4, store.shardListCalls);
+  KJ_REQUIRE(store.shardListCalls == 5, store.shardListCalls);
   KJ_REQUIRE(source.dbs[OBJ_1].opens == 1);
   KJ_REQUIRE(source.dbs[OBJ_1].firedCount == 0, "must never fire from stale hint alone when DB rescheduled at commit 5");
   KJ_REQUIRE(source.dbs[OBJ_1].scheduledWakeUnixMs == 7000);
   const auto hints1 = store.hintsFor(SHARD_A, OBJ_1);
   KJ_REQUIRE(hints1.size() == 1 && hints1[0] == (AlarmHint{SHARD_A, OBJ_1, t2, 5, 7000}));
 
+  // OBJ_2's Page 4 hint is due at 600 (> 500), so waking at 500 proves earlier-page minDue=100
+  // was preserved across page boundaries; DB at commit 6 has due=600 so it reconciles to (t2,6,600)!
   KJ_REQUIRE(source.dbs[OBJ_2].opens == 1);
-  KJ_REQUIRE(source.dbs[OBJ_2].firedCount == 1);
-  KJ_REQUIRE(source.dbs[OBJ_2].actualFiredAtUnixMs == 500);
-  KJ_REQUIRE(store.hintsFor(SHARD_A, OBJ_2).empty());
+  KJ_REQUIRE(source.dbs[OBJ_2].firedCount == 0);
+  KJ_REQUIRE(source.dbs[OBJ_2].scheduledWakeUnixMs == 600);
+  const auto hints2 = store.hintsFor(SHARD_A, OBJ_2);
+  KJ_REQUIRE(hints2.size() == 1 && hints2[0] == (AlarmHint{SHARD_A, OBJ_2, t2, 6, 600}));
 
   KJ_REQUIRE(source.dbs[OBJ_3].opens == 0, "future-due object must stay cold across split pages");
   KJ_REQUIRE(source.dbs[OBJ_COLD].opens == 0, "unrelated object must never open");
+
+  // Advance clock to 600: OBJ_2 wakes on its exact hint (t2, 6, 600) and fires!
+  source.nowUnixMs = 600;
+  wakeDue(store, source, SHARD_A, t2, 600, SHARD_COUNT).wait(wait);
+  KJ_REQUIRE(source.dbs[OBJ_2].opens == 2 && source.dbs[OBJ_2].firedCount == 1);
+  KJ_REQUIRE(source.dbs[OBJ_2].actualFiredAtUnixMs == 600);
+  KJ_REQUIRE(store.hintsFor(SHARD_A, OBJ_2).empty());
+  KJ_REQUIRE(source.dbs[OBJ_1].opens == 1 && source.dbs[OBJ_3].opens == 0);
 
   // Advance clock to 800: OBJ_3 wakes on stale hint (t2, 1, 800), does NOT fire because DB at
   // commit 2 has due=2000, reconciles away (t2, 1, 800) keeping (t2, 2, 2000); OBJ_1 stays cold.
@@ -795,21 +828,28 @@ void testPublishHintsBeforeUploadBorrowAndReplacement(kj::WaitScope& wait) {
     const AlarmHint hint1{SHARD_A, OBJ_1, t1, 1, 1000};
     const AlarmHint hint2{SHARD_A, OBJ_1, t1, 2, 2000};
 
-    store.holdCreates = true;
+    // Persist hint 1 into the bucket FIRST, then hold its HTTP reply so reconciliation
+    // genuinely sees and removes hint 1 while the reply is in flight (Item 5)!
+    store.holdCreateReplies = true;
     auto snapPub = publishHintsBeforeUpload(store, source, SHARD_A, db0, t1, /*fileEndCommit=*/2,
         [&]() { return publishedThrough; },
         {AlarmCommit{t1, 1, 1000}, AlarmCommit{t1, 2, 2000}}, SHARD_COUNT);
     KJ_REQUIRE(!snapPub.poll(wait));
     KJ_REQUIRE(store.heldCreates.size() == 1, "must hold reply for hint 1");
+    KJ_REQUIRE(store.objects.contains(key(hint1)),
+        "hint 1 must ALREADY be visible in bucket before its reply is held");
     KJ_REQUIRE(!store.createCallsByKey.contains(key(hint2)), "hint 2 not yet started");
 
     // While hint 1's reply is held, allow partner uploads & reconciliations to run!
-    store.holdCreates = false;
-    // Partner uploads through commit 2 (partner due-now hint at 2) and owner reconciles at 2.
+    store.holdCreateReplies = false;
+    // Partner uploads through commit 2 (partner due-now hint at 2) and owner reconciles at 2:
+    // reconciliation MUST genuinely remove hint 1 and leave only exact hint 2!
     publishPartnerHint(store, SHARD_A, db0, t1, 2, SHARD_COUNT, alwaysValidLease()).wait(wait);
     publishedThrough = 2;
     source.dbs[OBJ_1] = AuthoritativeDb::synced(2, 2000);
     reconcileHints(store, source, SHARD_A, db0.object, t1, AlarmState{2, 2000, false}, SHARD_COUNT).wait(wait);
+    KJ_REQUIRE(!store.objects.contains(key(hint1)),
+        "reconciliation at commit 2 must genuinely remove visible hint 1");
     KJ_REQUIRE(store.hintsFor(SHARD_A, OBJ_1).size() == 1);
     KJ_REQUIRE(store.objects.contains(key(hint2)));
 
@@ -821,13 +861,14 @@ void testPublishHintsBeforeUploadBorrowAndReplacement(kj::WaitScope& wait) {
     KJ_REQUIRE(store.hintsFor(SHARD_A, OBJ_1).empty(), "reconciliation at cancel 3 clears all hints");
 
     const uint64_t hint2CreatesBeforeResume = store.createCallsByKey[key(hint2)];
-    // Release hint 1's held reply -> loop MUST see publishedThrough == 3 and NEVER issue a create for hint 2!
+    // Release hint 1's held reply -> loop MUST see publishedThrough == 3, NEVER create hint 2,
+    // and leave ZERO hints in the bucket (neither hint 1 nor hint 2)!
     store.releaseAllHeldCreates();
     KJ_REQUIRE(snapPub.wait(wait));
     KJ_REQUIRE(store.createCallsByKey[key(hint2)] == hint2CreatesBeforeResume,
         "must refresh publishedThrough before each create and never freshly create retired hint 2");
-    KJ_REQUIRE(!store.objects.contains(key(hint2)),
-        "retired hint 2 must NEVER be resurrected after cancellation reconciliation");
+    KJ_REQUIRE(store.hintsFor(SHARD_A, OBJ_1).empty(),
+        "neither hint 1 nor retired hint 2 may exist after resuming reply");
   }
   //    (b) Unchanged replacement & post-cancellation replacement & partial replacement:
   {
@@ -1305,40 +1346,41 @@ struct BucketUploadModel {
   FakeHintStore store;
   FakeAlarmSource ownerSource;
   std::vector<BucketDataFile> files;
+  uint64_t publishedThrough = 0;
   uint64_t partnerNotifiedThrough = 0;
 
   kj::Promise<bool> publishSmallLog(Database db, Term term, uint64_t startCommit, uint64_t endCommit,
-      uint64_t alreadyPublishedThrough, std::vector<AlarmCommit> sets,
-      std::optional<uint64_t> alarmAtEnd) {
+      std::vector<AlarmCommit> sets, std::optional<uint64_t> alarmAtEnd) {
     const bool ok = co_await publishHintsBeforeUpload(store, ownerSource, SHARD_A, db, term,
-        endCommit, [alreadyPublishedThrough]() { return alreadyPublishedThrough; },
+        endCommit, [this]() { return publishedThrough; },
         std::move(sets), SHARD_COUNT);
     if (!ok) co_return false;
     files.push_back(BucketDataFile{File::SMALL_LOG, startCommit, endCommit, term, alarmAtEnd});
+    publishedThrough = std::max(publishedThrough, endCommit);
     partnerNotifiedThrough = std::max(partnerNotifiedThrough, endCommit);
     co_return true;
   }
 
   kj::Promise<bool> publishSnapshot(Database db, Term term, uint64_t readStartCommit,
-      uint64_t alreadyPublishedThrough, std::vector<AlarmCommit> sets,
-      std::optional<uint64_t> alarmAtEnd) {
+      std::vector<AlarmCommit> sets, std::optional<uint64_t> alarmAtEnd) {
     const bool ok = co_await publishHintsBeforeUpload(store, ownerSource, SHARD_A, db, term,
-        readStartCommit, [alreadyPublishedThrough]() { return alreadyPublishedThrough; },
+        readStartCommit, [this]() { return publishedThrough; },
         std::move(sets), SHARD_COUNT);
     if (!ok) co_return false;
     files.push_back(BucketDataFile{File::SNAPSHOT, 1, readStartCommit, term, alarmAtEnd});
+    publishedThrough = std::max(publishedThrough, readStartCommit);
     partnerNotifiedThrough = std::max(partnerNotifiedThrough, readStartCommit);
     co_return true;
   }
 
   kj::Promise<bool> publishMergedLog(Database db, Term term, uint64_t startCommit, uint64_t endCommit,
-      uint64_t alreadyPublishedThrough, std::vector<AlarmCommit> sets,
-      std::optional<uint64_t> alarmAtEnd) {
+      std::vector<AlarmCommit> sets, std::optional<uint64_t> alarmAtEnd) {
     const bool ok = co_await publishHintsBeforeUpload(store, ownerSource, SHARD_A, db, term,
-        endCommit, [alreadyPublishedThrough]() { return alreadyPublishedThrough; },
+        endCommit, [this]() { return publishedThrough; },
         std::move(sets), SHARD_COUNT);
     if (!ok) co_return false;
     files.push_back(BucketDataFile{File::MERGED_LOG, startCommit, endCommit, term, alarmAtEnd});
+    publishedThrough = std::max(publishedThrough, endCommit);
     partnerNotifiedThrough = std::max(partnerNotifiedThrough, endCommit);
     co_return true;
   }
@@ -1392,14 +1434,14 @@ void testSnapshotAndMergedLogSeparateBucketModels(kj::WaitScope& wait) {
 
     m.store.failCreateKey = key(AlarmHint{SHARD_A, OBJ_1, t1, 1, 1000});
     KJ_REQUIRE(throwsStorageFailure([&] {
-      (void)m.publishSnapshot(db0, t1, 1, 0, sets, 1000).wait(wait);
+      (void)m.publishSnapshot(db0, t1, 1, sets, 1000).wait(wait);
     }));
     KJ_REQUIRE(m.files.empty(), "failed hint must block snapshot publication");
     KJ_REQUIRE(m.partnerNotifiedThrough == 0, "failed hint must block partner notification");
 
     m.store.failCreateKey.reset();
     m.store.holdCreates = true;
-    auto snapPromise = m.publishSnapshot(db0, t1, 1, 0, sets, 1000);
+    auto snapPromise = m.publishSnapshot(db0, t1, 1, sets, 1000);
     KJ_REQUIRE(!snapPromise.poll(wait));
     KJ_REQUIRE(m.files.empty());
     KJ_REQUIRE(m.partnerNotifiedThrough == 0);
@@ -1423,6 +1465,37 @@ void testSnapshotAndMergedLogSeparateBucketModels(kj::WaitScope& wait) {
     KJ_REQUIRE(successor.dbs[OBJ_1].actualFiredAtUnixMs == 1000);
   }
 
+  // 1b. Item 5: BucketUploadModel itself uses live `publishedThrough` (never frozen capture!):
+  //     pause snapshot hint-1 reply while partner upload + cancel reconciliation advance
+  //     `m.publishedThrough` -> hint 1 removed, hint 2 never created!
+  {
+    BucketUploadModel m;
+    m.store.setLatest(SHARD_A, 1);
+    m.ownerSource.ownedTerm = t1;
+    const AlarmHint hint1{SHARD_A, OBJ_1, t1, 1, 1000};
+    const AlarmHint hint2{SHARD_A, OBJ_1, t1, 2, 2000};
+
+    m.store.holdCreateReplies = true;
+    auto snapP = m.publishSnapshot(db0, t1, 2,
+        {AlarmCommit{t1, 1, 1000}, AlarmCommit{t1, 2, 2000}}, 2000);
+    KJ_REQUIRE(!snapP.poll(wait));
+    KJ_REQUIRE(m.store.objects.contains(key(hint1)), "hint 1 visible before reply held");
+
+    m.store.holdCreateReplies = false;
+    publishPartnerHint(m.store, SHARD_A, db0, t1, 3, SHARD_COUNT, alwaysValidLease()).wait(wait);
+    m.publishedThrough = 3;
+    m.ownerSource.dbs[OBJ_1] = AuthoritativeDb::synced(3, std::nullopt);
+    reconcileHints(m.store, m.ownerSource, SHARD_A, db0.object, t1,
+        AlarmState{3, std::nullopt, false}, SHARD_COUNT).wait(wait);
+    KJ_REQUIRE(m.store.hintsFor(SHARD_A, OBJ_1).empty(), "reconciliation removes visible hint 1");
+
+    m.store.releaseAllHeldCreates();
+    KJ_REQUIRE(snapP.wait(wait));
+    KJ_REQUIRE(!m.store.createCallsByKey.contains(key(hint2)),
+        "BucketUploadModel must read live publishedThrough and never create retired hint 2");
+    KJ_REQUIRE(m.store.hintsFor(SHARD_A, OBJ_1).empty());
+  }
+
   // 2. Merged-log path.
   {
     BucketUploadModel m;
@@ -1436,13 +1509,13 @@ void testSnapshotAndMergedLogSeparateBucketModels(kj::WaitScope& wait) {
 
     m.store.failCreateKey = key(AlarmHint{SHARD_A, OBJ_1, t1, 2, 4000});
     KJ_REQUIRE(throwsStorageFailure([&] {
-      (void)m.publishMergedLog(db0, t1, 1, 2, 0, sets, 4000).wait(wait);
+      (void)m.publishMergedLog(db0, t1, 1, 2, sets, 4000).wait(wait);
     }));
     KJ_REQUIRE(m.files.empty(), "failed hint must block merged-log publication");
     KJ_REQUIRE(m.partnerNotifiedThrough == 0, "failed hint must block partner notification");
 
     m.store.failCreateKey.reset();
-    KJ_REQUIRE(m.publishMergedLog(db0, t1, 1, 2, 0, sets, 4000).wait(wait));
+    KJ_REQUIRE(m.publishMergedLog(db0, t1, 1, 2, sets, 4000).wait(wait));
     KJ_REQUIRE(m.files.size() == 1 && m.files[0].kind == File::MERGED_LOG && m.files[0].endCommit == 2);
     KJ_REQUIRE(m.partnerNotifiedThrough == 2);
     KJ_REQUIRE(m.store.objects.contains(key(AlarmHint{SHARD_A, OBJ_1, t1, 1, 1000})));
@@ -1478,22 +1551,22 @@ void testCancelReconcileTakeoverAndReplacement(kj::WaitScope& wait) {
   m.ownerSource.ownedTerm = t1;
   m.ownerSource.dbs[OBJ_1] = AuthoritativeDb::synced(1, 1000);
 
-  KJ_REQUIRE(m.publishSmallLog(db0, t1, 1, 1, 0, {AlarmCommit{t1, 1, 1000}}, 1000).wait(wait));
+  KJ_REQUIRE(m.publishSmallLog(db0, t1, 1, 1, {AlarmCommit{t1, 1, 1000}}, 1000).wait(wait));
   const AlarmHint cancelledHint{SHARD_A, OBJ_1, t1, 1, 1000};
   KJ_REQUIRE(m.store.objects.contains(key(cancelledHint)));
 
-  KJ_REQUIRE(m.publishSmallLog(db0, t1, 2, 2, 1, {AlarmCommit{t1, 1, 1000}}, std::nullopt).wait(wait));
+  KJ_REQUIRE(m.publishSmallLog(db0, t1, 2, 2, {AlarmCommit{t1, 1, 1000}}, std::nullopt).wait(wait));
   reconcileHints(m.store, m.ownerSource, SHARD_A, obj1, t1, AlarmState{2, std::nullopt, false}, SHARD_COUNT).wait(wait);
   KJ_REQUIRE(!m.store.objects.contains(key(cancelledHint)));
 
   const AlarmCommit survivingSet{t1, 3, 5000};
-  KJ_REQUIRE(m.publishSmallLog(db0, t1, 3, 3, 2, {AlarmCommit{t1, 1, 1000}, survivingSet}, 5000).wait(wait));
+  KJ_REQUIRE(m.publishSmallLog(db0, t1, 3, 3, {AlarmCommit{t1, 1, 1000}, survivingSet}, 5000).wait(wait));
   const AlarmHint survivingHint{SHARD_A, OBJ_1, t1, 3, 5000};
   KJ_REQUIRE(m.store.objects.contains(key(survivingHint)));
 
   m.store.setLatest(SHARD_A, 2);
   m.ownerSource.ownedTerm = t2;
-  KJ_REQUIRE(m.publishSnapshot(db0, t2, 3, 3, {AlarmCommit{t1, 1, 1000}, survivingSet}, 5000).wait(wait));
+  KJ_REQUIRE(m.publishSnapshot(db0, t2, 3, {AlarmCommit{t1, 1, 1000}, survivingSet}, 5000).wait(wait));
 
   KJ_REQUIRE(!m.store.objects.contains(key(cancelledHint)), "replacement must never recreate cancelled hint");
   KJ_REQUIRE(m.store.objects.contains(key(survivingHint)), "surviving alarm B must remain protected");
@@ -1568,8 +1641,6 @@ void testExhaustiveInterleavings(kj::WaitScope& wait) {
                 std::map<uint64_t, std::optional<uint64_t>> term1ConfirmedCommits;
                 std::map<uint64_t, std::optional<uint64_t>> bucketUploadedCommits;
 
-                const AlarmHint supersededTerm1Takeover{SHARD_A, OBJ_1, t1, 0, 0};
-
                 auto recordSet = [&](uint64_t due) {
                   ++commit;
                   dbAlarm = due;
@@ -1607,12 +1678,19 @@ void testExhaustiveInterleavings(kj::WaitScope& wait) {
                 if (partnerMode == 0 || partnerMode == 2) remotePartnerLog = term1ConfirmedCommits;
                 if (partnerMode == 1 || partnerMode == 2) localPartnerLog = term1ConfirmedCommits;
 
+                // Term 1 is the first term (no prior opened term takeover hint `(1,0,0)`!).
+                // When ownerPublishedHint is true, term 1 published its own hints and uploaded
+                // its commits; for SET_ONLY with an in-flight delete, a partner also previously
+                // uploaded commit 1 with its due-now hint `(1,1,0)`, giving reconcileHints a
+                // real obsolete hint to delete after ensuring exact `(1,1,1000)`!
+                const AlarmHint partnerDueHintForSetOnly{SHARD_A, OBJ_1, t1, 1, 0};
                 if (ownerPublishedHint) {
-                  // Term 1 previously had its takeover hint (t1, 0, 0), published its own hints,
-                  // and uploaded term-1 commits to the bucket.
-                  store.objects[key(supersededTerm1Takeover)] = FORMAT_BODY;
                   for (const auto& h : oldOwnerHints) {
                     publishHint(store, h, SHARD_COUNT, alwaysValidLease()).wait(wait);
+                  }
+                  if (scenario == Scenario::SET_ONLY && lateDeleteAt != DelayPoint::NONE) {
+                    publishPartnerHint(store, SHARD_A, db0, t1, 1, SHARD_COUNT,
+                        alwaysValidLease()).wait(wait);
                   }
                   for (const auto& [c, due] : term1ConfirmedCommits) {
                     bucketUploadedCommits[c] = due;
@@ -1639,21 +1717,29 @@ void testExhaustiveInterleavings(kj::WaitScope& wait) {
 
                 // 2. Authorized term-1 in-flight delete issued by REAL reconcileHints under
                 //    term 1 BEFORE takeover (establishes any required exact hint and confirms
-                //    latest(t1) BEFORE putting DELETE in flight!).
+                //    latest(t1) BEFORE putting DELETE in flight!). Assert the EXACT key held:
+                //    - SET_ONLY: partner due-now hint (1, 1, 0)
+                //    - SET_THEN_RESCHEDULE / SET_THEN_CANCEL / SET_CANCEL_REUSE_SAME_TIME:
+                //      setter 1 (1, 1, 1000)!
                 FakeAlarmSource term1Source;
                 term1Source.shard = SHARD_A;
                 term1Source.ownedTerm = t1;
                 term1Source.dbs[OBJ_1] = AuthoritativeDb::synced(commit, dbAlarm, true, true);
                 kj::Maybe<kj::Promise<void>> inFlightLateDelete;
                 if (lateDeleteAt != DelayPoint::NONE) {
+                  const std::string expectedHeldKey = scenario == Scenario::SET_ONLY
+                      ? key(partnerDueHintForSetOnly)
+                      : key(AlarmHint{SHARD_A, OBJ_1, t1, 1, 1000});
                   store.holdDeletes = true;
                   inFlightLateDelete = reconcileHints(store, term1Source, SHARD_A,
                       Object{NS_A, OBJ_1}, t1, AlarmState{commit, dbAlarm, false}, SHARD_COUNT);
                   KJ_IF_SOME(p, inFlightLateDelete) {
                     KJ_REQUIRE(!p.poll(wait));
                   }
-                  KJ_REQUIRE(!store.heldDeletes.empty(),
-                      "term 1 reconcileHints must have an authorized in-flight delete queued before takeover");
+                  KJ_REQUIRE(store.heldDeletes.size() == 1 &&
+                      store.heldDeleteKeys.size() == 1 &&
+                      store.heldDeleteKeys.front() == expectedHeldKey,
+                      "reconcileHints must hold the exact real obsolete hint key for this scenario");
                   if (dbAlarm.has_value()) {
                     const AlarmHint exactT1{SHARD_A, OBJ_1, t1, commit, *dbAlarm};
                     KJ_REQUIRE(store.objects.contains(key(exactT1)),
@@ -1690,13 +1776,23 @@ void testExhaustiveInterleavings(kj::WaitScope& wait) {
                 // §6.3 step 1: Acquire term 2 FIRST before partner uploads, partner answers & markDue!
                 store.setLatest(SHARD_A, 2);
 
-                // §6.3 steps 4–5: Partner uploads its held commits into the bucket, and
-                // successor writes markDue hints strictly BEFORE EpochKey::START (OPEN).
+                // §§4.1, 6.3 steps 4–5, 11: Before uploading its held commits into the bucket,
+                // the partner FIRST writes its due-now hint `(t1, lastCommit, 0)` into the bucket;
+                // only then do its commits reach the bucket, followed by successor's markDue `(t2,0,0)`
+                // strictly BEFORE EpochKey::START (OPEN).
                 auto runPartnerAnswerAndUpload = [&](std::vector<Database> page,
                     const std::map<uint64_t, std::optional<uint64_t>>& partnerLog) {
                   KJ_REQUIRE(!store.isOpenInBucket(SHARD_A, 2), "partner upload & markDue must finish before OPEN");
-                  for (const auto& [c, due] : partnerLog) {
-                    bucketUploadedCommits[c] = due;
+                  if (!partnerLog.empty()) {
+                    const uint64_t lastPartnerCommit = partnerLog.rbegin()->first;
+                    publishPartnerHint(store, SHARD_A, db0, t1, lastPartnerCommit, SHARD_COUNT,
+                        alwaysValidLease()).wait(wait);
+                    const AlarmHint partnerDueHint{SHARD_A, OBJ_1, t1, lastPartnerCommit, 0};
+                    KJ_REQUIRE(store.objects.contains(key(partnerDueHint)),
+                        "partner must establish (t1, lastCommit, 0) hint BEFORE uploading commits (§§4.1, 11)");
+                    for (const auto& [c, due] : partnerLog) {
+                      bucketUploadedCommits[c] = due;
+                    }
                   }
                   markDue(store, SHARD_A, t2, std::move(page), SHARD_COUNT,
                       alwaysValidLease(), MARK_DUE_MAX_IN_FLIGHT).wait(wait);
@@ -2558,6 +2654,7 @@ public:
   std::map<std::string, std::string> objects;
   bool denyReadsUnderAlarmWake = true;
   uint64_t deniedReadCalls = 0;
+  uint64_t totalRequests = 0;
   uint64_t putCalls = 0;
   uint64_t headCalls = 0;
   uint64_t listCalls = 0;
@@ -2656,6 +2753,7 @@ private:
     if (sp1 == std::string::npos || sp2 == std::string::npos) co_return;
     const std::string method = reqLine.substr(0, sp1);
     const std::string target = reqLine.substr(sp1 + 1, sp2 - sp1 - 1);
+    ++totalRequests;
 
     // Parse Content-Length and If-None-Match headers.
     size_t contentLength = 0;
@@ -2892,24 +2990,47 @@ void testRealObjectStoreHintAndLocatorAdapters(kj::AsyncIoContext& io) {
 
   ObjectStore objectStore(cfg, network, timer);
 
-  // Items 4 & 15: Empty leaseValid, empty formatBody, and shardCount == 0 rejected by factories!
+  // Item 28 (can follow): compile-time proof that discoverLostOwnerLocators rejects
+  // promise-returning callbacks whose promises would otherwise be silently discarded.
+  {
+    struct VoidScheduler { void operator()(AlarmLocator) const {} };
+    struct PromiseScheduler { kj::Promise<void> operator()(AlarmLocator) const { co_return; } };
+    auto canCall = []<typename Fn>() consteval -> bool {
+      return requires(LocatorStore& ls,
+          std::function<bool(const std::string&, uint64_t)> pred, Fn fn) {
+        discoverLostOwnerLocators(ls, pred, std::move(fn));
+      };
+    };
+    static_assert(canCall.template operator()<VoidScheduler>(),
+        "void-returning synchronous takeover scheduler must be accepted");
+    static_assert(!canCall.template operator()<PromiseScheduler>(),
+        "promise-returning callback must be rejected at compile time");
+  }
+
+  // Items 3, 4 & 15: Empty leaseValid, empty formatBody, shardCount == 0, and null revocations rejected!
+  auto factoryRev = std::make_shared<NamespaceRevocations>();
   KJ_REQUIRE(throwsInvalidArgument([&] {
-    (void)makeHintStore(objectStore, "", alwaysValidLease(), SHARD_COUNT);
+    (void)makeHintStore(objectStore, "", alwaysValidLease(), SHARD_COUNT, factoryRev);
   }));
   KJ_REQUIRE(throwsInvalidArgument([&] {
-    (void)makeHintStore(objectStore, FORMAT_BODY, {}, SHARD_COUNT);
+    (void)makeHintStore(objectStore, FORMAT_BODY, {}, SHARD_COUNT, factoryRev);
   }));
   KJ_REQUIRE(throwsInvalidArgument([&] {
-    (void)makeHintStore(objectStore, FORMAT_BODY, alwaysValidLease(), 0);
+    (void)makeHintStore(objectStore, FORMAT_BODY, alwaysValidLease(), 0, factoryRev);
   }));
+  KJ_REQUIRE(throwsInvalidArgument([&] {
+    (void)makeHintStore(objectStore, FORMAT_BODY, alwaysValidLease(), SHARD_COUNT, nullptr);
+  }), "makeHintStore must require a non-null shared NamespaceRevocations");
   KJ_REQUIRE(throwsInvalidArgument([&] {
     (void)makeLocatorStore(objectStore, {});
   }));
 
-  // 1. Real ObjectHintStore over ObjectStore::createOnce (#581, Items 3, 4, 12, 14, 15, 20, 23).
+  // 1. Real ObjectHintStore over ObjectStore::createOnce (#581, Items 3, 4, 12, 14, 15, 20, 23, 26, 27).
   {
     bool leaseAlive = true;
-    auto hintStore = makeHintStore(objectStore, FORMAT_BODY, [&]() { return leaseAlive; }, SHARD_COUNT);
+    auto mainRevocations = std::make_shared<NamespaceRevocations>();
+    auto hintStore = makeHintStore(objectStore, FORMAT_BODY, [&]() { return leaseAlive; },
+        SHARD_COUNT, mainRevocations);
     const Term t2{WRITE_GENERATION, 2};
     const AlarmHint h1{SHARD_A, OBJ_1, t2, 1, 1000};
     const AlarmHint h2{SHARD_A, OBJ_1, t2, 2, 2000};
@@ -2917,12 +3038,11 @@ void testRealObjectStoreHintAndLocatorAdapters(kj::AsyncIoContext& io) {
     const AlarmHint hDropOk{SHARD_A, OBJ_1, t2, 3, 4000};
     const AlarmHint hDropMiss{SHARD_A, OBJ_1, t2, 4, 5000};
 
-    // Item 15: Direct createOnce(), remove(), and listObject() on real ObjectHintStore
-    // MUST reject a shard-0 object placed under shard 1 BEFORE issuing any HTTP request!
+    // Items 15 & 27: Direct createOnce(), remove(), and listObject() on real ObjectHintStore
+    // MUST reject a shard-0 object placed under shard 1 BEFORE issuing ANY HTTP request
+    // (including HEAD, GET, PUT, DELETE, LIST)!
     {
-      const uint64_t putsBefore = s3.putCalls;
-      const uint64_t deletesBefore = s3.deleteCalls;
-      const uint64_t listsBefore = s3.listCalls;
+      const uint64_t reqsBefore = s3.totalRequests;
       KJ_REQUIRE(throwsInvalidArgument([&] {
         hintStore->createOnce(AlarmHint{SHARD_A, OBJ_WRONG_SHARD, t2, 1, 1000}).wait(wait);
       }), "real ObjectHintStore::createOnce must reject wrong-shard object placement");
@@ -2932,8 +3052,9 @@ void testRealObjectStoreHintAndLocatorAdapters(kj::AsyncIoContext& io) {
       KJ_REQUIRE(throwsInvalidArgument([&] {
         (void)hintStore->listObject(SHARD_A, OBJ_WRONG_SHARD, "").wait(wait);
       }), "real ObjectHintStore::listObject must reject wrong-shard object placement");
-      KJ_REQUIRE(s3.putCalls == putsBefore && s3.deleteCalls == deletesBefore && s3.listCalls == listsBefore,
-          "wrong-shard placement must fail before any HTTP request");
+      KJ_REQUIRE(s3.totalRequests == reqsBefore,
+          "wrong-shard placement must fail before ANY HTTP request (including HEAD/GET)",
+          s3.totalRequests, reqsBefore);
     }
 
     // 200 -> OK; 412 -> OK; 409 + exists -> OK; 409 + absent -> storage failure without replay.
@@ -3029,12 +3150,27 @@ void testRealObjectStoreHintAndLocatorAdapters(kj::AsyncIoContext& io) {
     auto objPage = hintStore->listObject(SHARD_A, OBJ_1, "").wait(wait);
     KJ_REQUIRE(!objPage.objects.empty());
 
-    // Multi-page latest() checks over real HTTP, including Item 12:
-    // BOTH short A->B->A cycle AND first repeat after 1,200 distinct tokens alongside a higher epoch!
+    // Item 26: Candidate probe before term 2's create lands must NOT permanently revoke term 2!
+    // Probe while absent -> returns false without revoking mainRevocations; then confirm term 2
+    // create & OPEN -> latest() returns true AND a source sharing mainRevocations wakes & fires!
     KJ_REQUIRE(!hintStore->latest(SHARD_A, t2).wait(wait));
+    KJ_REQUIRE(!mainRevocations->isRevoked(SHARD_A, t2),
+        "absent-term candidate probe must not permanently revoke term 2");
     s3.objects[key(EpochKey{SHARD_A, 2, EpochKey::TERM})] = FORMAT_BODY;
     s3.objects[key(EpochKey{SHARD_A, 2, EpochKey::START})] = FORMAT_BODY;
     KJ_REQUIRE(hintStore->latest(SHARD_A, t2).wait(wait));
+    {
+      FakeAlarmSource probeSource;
+      probeSource.shard = SHARD_A;
+      probeSource.ownedTerm = t2;
+      probeSource.revocations = mainRevocations;
+      probeSource.nowUnixMs = 1500;
+      probeSource.dbs[OBJ_1] = AuthoritativeDb::synced(1, 1000, true, /*autoUploadOnFire=*/true);
+      probeSource.dbs[OBJ_2] = AuthoritativeDb::synced(1, 3000, true, true);
+      wakeDue(*hintStore, probeSource, SHARD_A, t2, 1500, SHARD_COUNT).wait(wait);
+      KJ_REQUIRE(probeSource.dbs[OBJ_1].opens == 1 && probeSource.dbs[OBJ_1].firedCount == 1,
+          "source sharing mainRevocations must wake and dispatch term 2 after delayed create lands");
+    }
 
     for (const uint64_t cycleLen : {uint64_t{2}, uint64_t{1200}}) {
       s3.latestCycleCalls = 0;
@@ -3046,41 +3182,81 @@ void testRealObjectStoreHintAndLocatorAdapters(kj::AsyncIoContext& io) {
       s3.injectLatestCycleLength = 0;
     }
 
-    // Expired lease blocks hintStore->remove() before any HTTP DELETE (Item 23)!
+    // Expired lease blocks hintStore->remove() before ANY HTTP request (Items 23 & 27)!
     {
       leaseAlive = false;
-      const uint64_t deletesBefore = s3.deleteCalls;
+      const uint64_t reqsBefore = s3.totalRequests;
       KJ_REQUIRE(throwsStorageFailure([&] { hintStore->remove(h1).wait(wait); }));
-      KJ_REQUIRE(s3.deleteCalls == deletesBefore, "expired lease must emit zero HTTP DELETEs");
+      KJ_REQUIRE(s3.totalRequests == reqsBefore, "expired lease must emit zero HTTP requests");
       leaseAlive = true;
     }
 
+    // Higher term 3 superseding term 2 DOES permanently revoke term 2 in mainRevocations!
     s3.objects[key(EpochKey{SHARD_A, 3, EpochKey::TERM})] = FORMAT_BODY;
     KJ_REQUIRE(!hintStore->latest(SHARD_A, t2).wait(wait));
+    KJ_REQUIRE(mainRevocations->isRevoked(SHARD_A, t2),
+        "observing higher term 3 must permanently revoke superseded term 2");
     KJ_REQUIRE(hintStore->latest(SHARD_A, Term{WRITE_GENERATION, 3}).wait(wait));
 
-    // Item 3 over real HTTP: paused sibling shard B inside readAlarm() while shard A
-    // observes `.deleted` -> shared NamespaceRevocations blocks shard B BEFORE dispatch
-    // (even if shard A's AlarmSource leaves respectAuthorityLoss == false!), and Scan 2
-    // does zero opens/dispatches!
+    // Acquired-authority revocation: if an already-owned term 3 vanishes from bucket during
+    // reconcileHints, reconcileHints revokes term 3 on the shared registry and notifies source!
+    {
+      const Term t3{WRITE_GENERATION, 3};
+      hintStore->createOnce(AlarmHint{SHARD_A, OBJ_2, t3, 1, 100}).wait(wait);
+      s3.objects.erase(key(EpochKey{SHARD_A, 3, EpochKey::TERM}));
+      FakeAlarmSource vanishedSrc;
+      vanishedSrc.shard = SHARD_A;
+      vanishedSrc.ownedTerm = t3;
+      vanishedSrc.revocations = mainRevocations;
+      vanishedSrc.respectAuthorityLoss = false;  // Even if callback ignores it, shared revocations revokes t3!
+      vanishedSrc.dbs[OBJ_2] = AuthoritativeDb::synced(1, std::nullopt, true, true);
+      reconcileHints(*hintStore, vanishedSrc, SHARD_A, Object{NS_A, OBJ_2}, t3,
+          AlarmState{1, std::nullopt, false}, SHARD_COUNT).wait(wait);
+      KJ_REQUIRE(mainRevocations->isRevoked(SHARD_A, t3),
+          "acquired owner losing own term during reconcileHints must revoke term 3");
+      KJ_REQUIRE(vanishedSrc.authorityLossNotifications == 1);
+    }
+
+    // Item 3 over real HTTP: TWO distinct adapters (adapterA and adapterB) + dispatch source B
+    // MUST share the same NamespaceRevocations registry (mismatched/missing registry rejected!).
+    // Pause B inside readAlarm(), call adapterA->latest() DIRECTLY to observe `.deleted` ->
+    // resuming B does NOT dispatch, AND adapterB refuses partner hint writes with zero HTTP requests!
     {
       s3.objects.clear();
-      bool delLease = true;
-      auto sharedRevocations = std::make_shared<NamespaceRevocations>();
-      auto delStore = makeHintStore(objectStore, FORMAT_BODY, [&]() { return delLease; },
-          SHARD_COUNT, sharedRevocations);
+      bool leaseA = true;
+      bool leaseB = true;
+      auto nodeRevocations = std::make_shared<NamespaceRevocations>();
+      auto adapterA = makeHintStore(objectStore, FORMAT_BODY, [&]() { return leaseA; },
+          SHARD_COUNT, nodeRevocations);
+      auto adapterB = makeHintStore(objectStore, FORMAT_BODY, [&]() { return leaseB; },
+          SHARD_COUNT, nodeRevocations);
       const Term t1{WRITE_GENERATION, 1};
       s3.objects[key(EpochKey{SHARD_A, 1, EpochKey::TERM})] = FORMAT_BODY;
       s3.objects[key(EpochKey{SHARD_A2, 1, EpochKey::TERM})] = FORMAT_BODY;
-      delStore->createOnce(AlarmHint{SHARD_A, OBJ_1, t1, 0, 0}).wait(wait);
-      delStore->createOnce(AlarmHint{SHARD_A, OBJ_2, t1, 0, 0}).wait(wait);
-      delStore->createOnce(AlarmHint{SHARD_A2, OBJ_SHARD_A2, t1, 0, 0}).wait(wait);
+      adapterA->createOnce(AlarmHint{SHARD_A, OBJ_1, t1, 0, 0}).wait(wait);
+      adapterA->createOnce(AlarmHint{SHARD_A, OBJ_2, t1, 0, 0}).wait(wait);
+      adapterB->createOnce(AlarmHint{SHARD_A2, OBJ_SHARD_A2, t1, 0, 0}).wait(wait);
+
+      // Mismatched or missing NamespaceRevocations between adapter and AlarmSource MUST fail!
+      {
+        FakeAlarmSource mismatchedSrc;
+        mismatchedSrc.shard = SHARD_A2;
+        mismatchedSrc.ownedTerm = t1;
+        mismatchedSrc.revocations = std::make_shared<NamespaceRevocations>();
+        KJ_REQUIRE(throwsInvalidArgument([&] {
+          wakeDue(*adapterB, mismatchedSrc, SHARD_A2, t1, 2000, SHARD_COUNT).wait(wait);
+        }), "wakeDue must reject AlarmSource using a different NamespaceRevocations");
+        mismatchedSrc.revocations.reset();
+        KJ_REQUIRE(throwsInvalidArgument([&] {
+          wakeDue(*adapterB, mismatchedSrc, SHARD_A2, t1, 2000, SHARD_COUNT).wait(wait);
+        }), "wakeDue must reject AlarmSource with null NamespaceRevocations against ObjectHintStore");
+      }
 
       FakeAlarmSource srcA;
       srcA.shard = SHARD_A;
       srcA.ownedTerm = t1;
-      srcA.revocations = sharedRevocations;
-      srcA.respectAuthorityLoss = false;  // Even if srcA's callback ignores it, delStore marks sharedRevocations!
+      srcA.revocations = nodeRevocations;
+      srcA.respectAuthorityLoss = false;
       srcA.nowUnixMs = 1000;
       srcA.dbs[OBJ_1] = AuthoritativeDb::synced(1, 5000);
       srcA.dbs[OBJ_2] = AuthoritativeDb::synced(1, 6000);
@@ -3088,14 +3264,12 @@ void testRealObjectStoreHintAndLocatorAdapters(kj::AsyncIoContext& io) {
       FakeAlarmSource srcB;
       srcB.shard = SHARD_A2;
       srcB.ownedTerm = t1;
-      srcB.revocations = sharedRevocations;
+      srcB.revocations = nodeRevocations;
       srcB.nowUnixMs = 2000;
       srcB.holdReadAlarm = true;
       srcB.dbs[OBJ_SHARD_A2] = AuthoritativeDb::synced(1, 1000, true, true);
 
-      // Pause sibling shard B INSIDE readAlarm() right before dispatch!
-      // Drive wakeB in a kj::TaskSet and wait deterministically on `enteredRead`
-      // so real loopback TCP LIST completes on both epoll (Linux) and kqueue (macOS).
+      // Pause sibling shard B INSIDE readAlarm() on adapterB right before dispatch!
       struct WakeErrHandler final: kj::TaskSet::ErrorHandler {
         void taskFailed(kj::Exception&& e) override { kj::throwFatalException(kj::mv(e)); }
       };
@@ -3111,40 +3285,42 @@ void testRealObjectStoreHintAndLocatorAdapters(kj::AsyncIoContext& io) {
         co_await wakeDue(st, src, SHARD_A2, t, 2000, SHARD_COUNT);
         done->fulfill();
       };
-      wakeTasks.add(runWakeB(*delStore, srcB, t1, kj::mv(wakeBDone.fulfiller)));
+      wakeTasks.add(runWakeB(*adapterB, srcB, t1, kj::mv(wakeBDone.fulfiller)));
       enteredRead.promise.wait(wait);
       KJ_REQUIRE(srcB.heldReads.size() == 1 && srcB.dbs[OBJ_SHARD_A2].firedCount == 0);
 
-      // Plant `.deleted` right before shard A's OBJ_1 latest() HEAD check.
-      s3.onBeforeHead = [&](const std::string& k) {
-        if (k == state::key(state::NamespaceKey{NS_A, true})) {
-          s3.objects[k] = FORMAT_BODY;
-        }
-      };
-      wakeDue(*delStore, srcA, SHARD_A, t1, 1000, SHARD_COUNT).wait(wait);
-      s3.onBeforeHead = nullptr;
+      // Plant `.deleted` and invoke adapterA->latest() DIRECTLY (not through wakeDue)!
+      s3.objects[state::key(state::NamespaceKey{NS_A, true})] = FORMAT_BODY;
+      KJ_REQUIRE(!adapterA->latest(SHARD_A, t1).wait(wait));
+      KJ_REQUIRE(adapterA->namespaceDeleted(NS_A) && adapterB->namespaceDeleted(NS_A) &&
+          nodeRevocations->isNamespaceDeleted(NS_A));
 
-      KJ_REQUIRE(srcA.dbs[OBJ_1].opens == 1 && srcA.dbs[OBJ_2].opens == 0);
-      KJ_REQUIRE(srcA.authorityLossNotifications == 1 && srcA.observedNamespaceDeletedLoss);
-      KJ_REQUIRE(delStore->namespaceDeleted(NS_A) && sharedRevocations->isNamespaceDeleted(NS_A));
-
-      // Resume paused sibling shard B -> MUST NOT dispatch!
+      // Resume paused sibling shard B on adapterB -> MUST NOT dispatch!
       srcB.releaseAllReads();
       wakeBDone.promise.wait(wait);
       KJ_REQUIRE(srcB.dbs[OBJ_SHARD_A2].opens == 1);
       KJ_REQUIRE(srcB.dbs[OBJ_SHARD_A2].firedCount == 0,
-          "real HTTP paused sibling shard B must NEVER dispatch after A observed .deleted");
+          "paused sibling shard B must NEVER dispatch after adapterA's direct latest() saw .deleted");
 
-      // Scan 2 when OBJ_1's alarm becomes due (t=5000): ZERO opens, ZERO dispatches!
+      // adapterB MUST also immediately refuse partner hint writes with ZERO HTTP requests!
+      const uint64_t reqsBeforePartner = s3.totalRequests;
+      KJ_REQUIRE(throwsStorageFailure([&] {
+        publishPartnerHint(*adapterB, SHARD_A2, Database{Object{NS_A, OBJ_SHARD_A2}, 0},
+            t1, 2, SHARD_COUNT, alwaysValidLease()).wait(wait);
+      }), "adapterB must refuse partner hint writes after adapterA observed .deleted");
+      KJ_REQUIRE(s3.totalRequests == reqsBeforePartner,
+          "revoked partner hint write must emit zero HTTP requests");
+
+      // Scan 2 on adapterA when OBJ_1's alarm becomes due (t=5000): ZERO opens, ZERO dispatches!
       srcA.nowUnixMs = 5000;
-      wakeDue(*delStore, srcA, SHARD_A, t1, 5000, SHARD_COUNT).wait(wait);
-      KJ_REQUIRE(srcA.dbs[OBJ_1].opens == 1, "Scan 2 must not reopen OBJ_1 after .deleted");
+      wakeDue(*adapterA, srcA, SHARD_A, t1, 5000, SHARD_COUNT).wait(wait);
+      KJ_REQUIRE(srcA.dbs[OBJ_1].opens == 0, "Scan 2 must not open OBJ_1 after .deleted");
       KJ_REQUIRE(srcA.dbs[OBJ_1].firedCount == 0, "Scan 2 must NEVER dispatch after .deleted");
       KJ_REQUIRE(srcA.dbs[OBJ_2].opens == 0);
 
-      // Also refuses further creates and removes under NS_A.
-      KJ_REQUIRE(throwsStorageFailure([&] { delStore->createOnce(AlarmHint{SHARD_A, OBJ_3, t1, 1, 100}).wait(wait); }));
-      KJ_REQUIRE(throwsStorageFailure([&] { delStore->remove(AlarmHint{SHARD_A, OBJ_1, t1, 0, 0}).wait(wait); }));
+      // Also refuses further creates and removes under NS_A on both adapters.
+      KJ_REQUIRE(throwsStorageFailure([&] { adapterA->createOnce(AlarmHint{SHARD_A, OBJ_3, t1, 1, 100}).wait(wait); }));
+      KJ_REQUIRE(throwsStorageFailure([&] { adapterB->remove(AlarmHint{SHARD_A2, OBJ_SHARD_A2, t1, 0, 0}).wait(wait); }));
     }
   }
 

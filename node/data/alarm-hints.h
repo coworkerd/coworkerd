@@ -5,6 +5,7 @@
 
 #include <kj/async.h>
 
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -15,6 +16,7 @@
 #include <set>
 #include <string>
 #include <tuple>
+#include <type_traits>
 #include <unordered_set>
 #include <vector>
 
@@ -25,6 +27,8 @@
 // Its successor can discover work without a request. A locator never
 // grants ownership. Check the term before publishing or dispatching.
 namespace coworkerd::data {
+
+class NamespaceRevocations;
 
 // Fakes delay one create or delete across a term change. Each name is
 // immutable. Its body carries only the format number. A create that finds
@@ -43,10 +47,14 @@ public:
   // Returns true once this store has observed a namespace `.deleted` mark so
   // subsequent scans stop before opening or dispatching any database (§10).
   virtual bool namespaceDeleted(const std::string& namespaceId) const;
+  // Shared revocation state backing this store when constructed over an
+  // ObjectStore adapter; operations enforce that AlarmSource shares the exact
+  // same NamespaceRevocations instance across adapters and dispatch (§10).
+  virtual std::shared_ptr<NamespaceRevocations> sharedRevocations() const;
 };
 
 // Shared namespace-deletion and lost-term authority revocation state shared
-// across all shards of a namespace (both HintStore and every shard's
+// across all adapters and shards on a node (both HintStore and every shard's
 // AlarmSource / dispatch path, §§6.5, 10, 11).
 class NamespaceRevocations {
 public:
@@ -66,11 +74,11 @@ private:
 // Uses single-attempt ObjectStore::createOnce (never replaying PUT internally),
 // enforces object shard placement (`shardCount > 0`, §2), requires a non-empty
 // `leaseValid` callback checked before every write or delete attempt (§6.5),
-// and records observed namespace deletions and lost terms in `revocations`
-// when provided so sibling shards stop before dispatching (§10).
+// and REQUIRES a non-null shared `revocations` registry so every adapter and
+// AlarmSource on the node observes `.deleted` and superseded terms (§10).
 std::unique_ptr<HintStore> makeHintStore(ObjectStore&, std::string formatBody,
     std::function<bool()> leaseValid, uint32_t shardCount,
-    std::shared_ptr<NamespaceRevocations> revocations = nullptr);
+    std::shared_ptr<NamespaceRevocations> revocations);
 
 struct AlarmState {
   uint64_t commit;  // last commit both read and in the bucket at this position
@@ -94,6 +102,10 @@ public:
   // this term is no longer latest (§10, bucket §9), so the authority shared
   // across the namespace immediately revokes subsequent scans and dispatches.
   virtual void noteAuthorityLost(const Shard&, Term, bool namespaceDeleted) = 0;
+  // Returns the node's shared revocation registry checked by this source's
+  // dispatch and ownership paths; must match HintStore::sharedRevocations()
+  // whenever the store carries a shared registry (§10).
+  virtual std::shared_ptr<NamespaceRevocations> sharedRevocations() const;
 };
 
 // Validates that an object belongs to `shard` under `shardCount` (1,024 in 0.7).
@@ -255,15 +267,28 @@ std::unique_ptr<LocatorStore> makeLocatorStore(ObjectStore&, std::function<bool(
 kj::Promise<bool> publishLocator(LocatorStore&, HintStore&, AlarmSource&, AlarmLocator,
     std::function<kj::Promise<std::optional<TermOwner>>(Shard, Term)> readTermOwner);
 
+// Type-erased implementation backing discoverLostOwnerLocators().
+kj::Promise<void> discoverLostOwnerLocatorsImpl(LocatorStore&,
+    std::function<bool(const std::string& nodeId, uint64_t memberEpoch)> shouldScanOwner,
+    std::function<void(AlarmLocator)> scheduleTakeover);
+
 // Incrementally scans lost or released owners under alarm-wake/by-owner/
 // (skipping healthy live owners via delimiter listing) and synchronously hands
 // each candidate to `scheduleTakeover` WITHOUT awaiting takeover completion,
 // so a takeover waiting on a missing partner for tenant A (§6.3) never blocks
 // discovering and scheduling tenant B's locators. Isolates per-owner listing
 // errors and scheduler exceptions; propagates the first saved error at the end.
-kj::Promise<void> discoverLostOwnerLocators(LocatorStore&,
+// Constrained to `void`-returning callbacks so old promise-returning callbacks
+// cannot have their returned promises silently discarded by std::function<void(...)>.
+template <typename ScheduleFn>
+  requires std::invocable<ScheduleFn&, AlarmLocator> &&
+           std::is_void_v<std::invoke_result_t<ScheduleFn&, AlarmLocator>>
+kj::Promise<void> discoverLostOwnerLocators(LocatorStore& store,
     std::function<bool(const std::string& nodeId, uint64_t memberEpoch)> shouldScanOwner,
-    std::function<void(AlarmLocator)> scheduleTakeover);
+    ScheduleFn&& scheduleTakeover) {
+  return discoverLostOwnerLocatorsImpl(store, std::move(shouldScanOwner),
+      std::function<void(AlarmLocator)>(std::forward<ScheduleFn>(scheduleTakeover)));
+}
 
 // Retires obsolete lower-term locators for `shard` ONLY after confirming ALL of:
 // (a) `currentTerm` is confirmed OPEN via `confirmTermOpen`,

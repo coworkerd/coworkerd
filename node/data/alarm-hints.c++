@@ -49,6 +49,15 @@ void validateLeaseCallback(const std::function<bool()>& leaseValid) {
   }
 }
 
+void requireSharedRevocations(const HintStore& store, const AlarmSource& source) {
+  if (const auto storeRev = store.sharedRevocations()) {
+    if (source.sharedRevocations().get() != storeRev.get()) {
+      throw std::invalid_argument(
+          "HintStore and AlarmSource must share the same NamespaceRevocations");
+    }
+  }
+}
+
 void validateObjectOnShard(const Shard& shard, const Object& object, uint32_t shardCount) {
   validateShardCount(shardCount);
   if (object.namespaceId != shard.namespaceId) {
@@ -148,12 +157,15 @@ public:
         formatBody(std::move(formatBody)),
         leaseValid(std::move(leaseValid)),
         shardCount(shardCount),
-        revocations(revocations ? std::move(revocations) : std::make_shared<NamespaceRevocations>()) {
+        revocations(std::move(revocations)) {
     if (this->formatBody.empty()) {
       throw std::invalid_argument("alarm hint format body must not be empty");
     }
     validateLeaseCallback(this->leaseValid);
     validateShardCount(this->shardCount);
+    if (!this->revocations) {
+      throw std::invalid_argument("makeHintStore requires a non-null shared NamespaceRevocations");
+    }
   }
 
   kj::Promise<void> createOnce(AlarmHint hint) override {
@@ -209,7 +221,10 @@ public:
     }
     const auto ownKey = key(EpochKey{shard, term.number, EpochKey::TERM});
     if (!co_await store.exists(ownKey)) {
-      revocations->revokeTerm(shard, term);
+      // An absent term on a direct candidate probe (e.g., before a delayed
+      // create lands and opens) must NOT permanently revoke that term; acquired
+      // owners revoke their authority on a negative latest() check in their own
+      // authority-bearing paths (§§6.1, 10).
       co_return false;
     }
 
@@ -252,6 +267,10 @@ public:
 
   bool namespaceDeleted(const std::string& namespaceId) const override {
     return revocations->isNamespaceDeleted(namespaceId);
+  }
+
+  std::shared_ptr<NamespaceRevocations> sharedRevocations() const override {
+    return revocations;
   }
 
 private:
@@ -356,6 +375,7 @@ kj::Promise<bool> reconcileHintsImpl(HintStore& store, AlarmSource& source, Shar
   validateShard(shard);
   validateWriteTerm(term);
   validateObjectOnShard(shard, object, shardCount);
+  requireSharedRevocations(store, source);
 
   if (store.namespaceDeleted(shard.namespaceId) || !source.stillOwner(shard, term)) {
     co_return false;
@@ -429,6 +449,9 @@ kj::Promise<bool> reconcileHintsImpl(HintStore& store, AlarmSource& source, Shar
         }
         if (!source.cutAnswered(object, term)) co_return true;
         if (!co_await store.latest(shard, term)) {
+          if (const auto rev = store.sharedRevocations()) {
+            rev->revokeTerm(shard, term);
+          }
           source.noteAuthorityLost(shard, term, store.namespaceDeleted(shard.namespaceId));
           co_return false;
         }
@@ -524,6 +547,7 @@ kj::Promise<WakeScanCursor> wakeDuePageImpl(HintStore& store, AlarmSource& sourc
   validateShard(shard);
   validateWriteTerm(term);
   validateShardCount(shardCount);
+  requireSharedRevocations(store, source);
   if (maxPages == 0) {
     throw std::invalid_argument("wakeDuePage maxPages must be positive");
   }
@@ -632,6 +656,10 @@ kj::Promise<ObjectListingPage> HintStore::listObject(Shard shard, std::string,
 
 bool HintStore::namespaceDeleted(const std::string&) const { return false; }
 
+std::shared_ptr<NamespaceRevocations> HintStore::sharedRevocations() const { return nullptr; }
+
+std::shared_ptr<NamespaceRevocations> AlarmSource::sharedRevocations() const { return nullptr; }
+
 bool objectOnShard(const Object& object, const Shard& shard, uint32_t shardCount) {
   if (object.namespaceId != shard.namespaceId || shardCount == 0) return false;
   try {
@@ -661,6 +689,7 @@ kj::Promise<void> publishHint(HintStore& store, AlarmHint hint, uint32_t shardCo
 kj::Promise<bool> publishOwnerHint(HintStore& store, const AlarmSource& source, AlarmHint hint,
     uint32_t shardCount) {
   validateWriteHint(hint, shardCount);
+  requireSharedRevocations(store, source);
   if (store.namespaceDeleted(hint.shard.namespaceId) ||
       !source.stillOwner(hint.shard, hint.term)) {
     co_return false;
@@ -690,6 +719,7 @@ kj::Promise<bool> publishHintsBeforeUpload(HintStore& store, const AlarmSource& 
   validateShard(shard);
   validateWriteTerm(ownerTerm);
   validateShardCount(shardCount);
+  requireSharedRevocations(store, source);
   if (!publishedThrough) {
     throw std::invalid_argument("publishHintsBeforeUpload requires a non-empty publishedThrough callback");
   }
@@ -803,11 +833,15 @@ kj::Promise<bool> publishLocator(LocatorStore& locStore, HintStore& hintStore,
   }
   const Term term{WRITE_GENERATION, locator.shardEpoch};
   validateWriteTerm(term);
+  requireSharedRevocations(hintStore, source);
   if (hintStore.namespaceDeleted(locator.shard.namespaceId) ||
       !source.stillOwner(locator.shard, term)) {
     co_return false;
   }
   if (!co_await hintStore.latest(locator.shard, term)) {
+    if (const auto rev = hintStore.sharedRevocations()) {
+      rev->revokeTerm(locator.shard, term);
+    }
     source.noteAuthorityLost(locator.shard, term, hintStore.namespaceDeleted(locator.shard.namespaceId));
     co_return false;
   }
@@ -827,7 +861,7 @@ kj::Promise<bool> publishLocator(LocatorStore& locStore, HintStore& hintStore,
       source.stillOwner(locator.shard, term);
 }
 
-kj::Promise<void> discoverLostOwnerLocators(LocatorStore& store,
+kj::Promise<void> discoverLostOwnerLocatorsImpl(LocatorStore& store,
     std::function<bool(const std::string& nodeId, uint64_t memberEpoch)> shouldScanOwner,
     std::function<void(AlarmLocator)> scheduleTakeover) {
   if (!shouldScanOwner || !scheduleTakeover) {
@@ -947,6 +981,7 @@ kj::Promise<void> retireObsoleteLocators(LocatorStore& locStore, HintStore& hint
     std::vector<AlarmLocator> previous) {
   validateShard(shard);
   validateWriteTerm(currentTerm);
+  requireSharedRevocations(hintStore, source);
   if (hintStore.namespaceDeleted(shard.namespaceId) || !source.stillOwner(shard, currentTerm)) {
     co_return;
   }
@@ -983,6 +1018,9 @@ kj::Promise<void> retireObsoleteLocators(LocatorStore& locStore, HintStore& hint
     co_return;
   }
   if (!co_await hintStore.latest(shard, currentTerm)) {
+    if (const auto rev = hintStore.sharedRevocations()) {
+      rev->revokeTerm(shard, currentTerm);
+    }
     source.noteAuthorityLost(shard, currentTerm, hintStore.namespaceDeleted(shard.namespaceId));
     co_return;
   }
