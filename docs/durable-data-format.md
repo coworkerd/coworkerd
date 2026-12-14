@@ -61,6 +61,10 @@ do/<namespace>/
 2. Before choosing its first cut on a facet, a successor lists that number's deletion requests, checks `.deleted` and, if unmarked, reads the directory. A cut of a higher term than the request, or a higher-term snapshot that covers that cut, excludes the request. The owner may remove that exact request after the term and lease checks of section 5. If any request remains unexcluded, the successor completes deletion by step 1 under **its own** term instead of opening the facet.
 3. Once the owner sends its cut it keeps that choice through retries (6.5). The cut excludes even an older request that arrives after the listing. A request whose writer passed step 1's term check was already visible before a successor took over. That successor therefore sees the request or the permanent mark. Neither eviction nor a change of partners reopens a number with an unresolved deletion.
 4. The permanent mark always wins. Cleanup removes everything under that number's database prefix, including the prefix object itself and late arrivals on later passes. It leaves the registry and permanent mark in place. Using the same parent and name again starts an empty database with a fresh, higher number.
+   Once the exact permanent mark is confirmed, the current owner may remove
+   requests for that number from its own or earlier terms by exact name after
+   the term and lease checks in section 5. A cut is unnecessary in this case.
+   Later passes catch late requests.
 
 ## 3. Reading a database
 
@@ -282,6 +286,10 @@ that exact number and finish durable settlement under section 4.1 instead. This
 applies also to a returning sole holder. A pending deletion request or an empty
 directory cannot discharge the obligation. A new facet with the same name has a
 different number. Settlement alone proves neither publication nor a vote.
+After a restart each holder verifies the exact mark and its own durable settlement
+through the last admitted position of that database and term. The stream stays
+closed and evidence of possible exposure survives. If that proof is incomplete,
+finish settlement before answering or releasing.
 The usual refusal, term, release and lease checks still apply. Deletion of a
 whole namespace follows section 10.
 
@@ -696,6 +704,10 @@ The four properties of [cluster state](cluster-state.md), section 1, and for thi
 - Create-if-absent holds in one request up to the largest encoded small log the owner or a partner writes. The default limit is **68 MiB (71,303,168 bytes)**. At that size the first conditional write succeeds and a second under the same name fails without changing the object.
 - A ranged read with `If-Match` is refused once the object changed.
 - A listing returns names in byte order and can start after a given name. A repeated continuation token within a scan is a storage failure. Stop at the repeat, including a cycle across empty pages. For unfinished uploads compare the pair of key and upload id.
+  A page or tick boundary keeps the same scan and token history. A new scan
+  starting at a saved continuation seeds its history with that token or pair.
+  A restart without the earlier history cannot certify the preceding pages
+  as part of a complete scan. Check each continuation before using its page.
 - A returned multipart marker pair gives the continuation in listing order. Treat
   it as opaque. Storage acceptance tests both completion and abort of the named
   upload between pages. A successful listing must enumerate every later upload

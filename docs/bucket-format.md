@@ -78,8 +78,10 @@ reproduce the writer's spelling and must accept either valid spelling under its 
 
 In embedded application JSON such as outbound parameters, a numeric literal denotes a finite
 binary64 value. A rewrite preserves that value. Use a string when additional decimal precision
-matters. This rule does not apply to format fields. A byte count, quota, sequence or other
-integer field must be exact. Reject a value that would round before checking a limit.
+matters. Compare a numeric `format` by its exact decimal value before rounding.
+A record that specifies an integer token requires that spelling (sections 6.3 and 9).
+A byte count, quota, sequence or other integer field must be exact. Reject a value that
+would round before checking a limit.
 
 The other parts of a name have a fixed form as well: a `<tenant id>` as in section 8; a `<hostname>` in
 lowercase, at most 253 characters, of at least two labels of letters, digits and hyphens that neither start nor
@@ -104,9 +106,8 @@ needs a fan-out level.
 
 ### 4.1 Tenant manifests and content
 
-These JSON objects have numeric `format` 1 for this encoding. Compare the exact decimal
-value before rounding. Here `1.0` and `1e0` equal 1, while `1.00000000000000001` does not.
-A record that requires a particular token (section 6.3) still requires that spelling.
+These JSON objects have numeric `format` 1 for this encoding. Here `1.0` and `1e0`
+equal 1, while `1.00000000000000001` does not.
 A 64-bit integer in a manifest is a decimal string without padding. A sequence in a key
 still has 20 digits. A 32-bit integer is a JSON number. Maps are objects ordered by name,
 routes are sorted by host then path, and a missing optional value is written as `null`.
@@ -179,6 +180,9 @@ the write limit falls. Both budgets default to 8 MiB.
    number. Follow a higher revision as above. If none follows and the tenant is live,
    report the size failure. Apply the same test to each later candidate. An unreadable
    latest revision never permits using an older one.
+   Once the final listing and deletion check establish an oversized live head,
+   withdraw the resident view from new requests and fence older loads. A failed
+   read or incomplete listing alone leaves a verified resident in service (7.2).
 
 2. A tenant with a deleted mark has no state, whatever its directory still holds. A reader looks for the mark
    after the listing that ended its read of rule 1 as well: the mark is created before the tenant's directory is
@@ -228,8 +232,9 @@ manifest revision:
    the revision exists, the writer reads it back and applies the checks below. The original create may
    have succeeded. An absent revision or an inconclusive read leaves the attempt unresolved.
 
-   After a successful create or a read-back, the writer checks the position before computing anything
-   again. This includes a read-back with different bytes or no object after a lost reply. It lists names
+   After a successful create or a read-back of an unresolved create, the writer
+   checks the position before computing anything again. This includes a read-back with
+   different bytes or no object after a lost reply. It lists names
    strictly after the attempted revision to the end or until it sees a second name. It then checks
    for the tenant's permanent deleted mark.
    If present, the request fails and the writer publishes nothing further for this change.
@@ -248,7 +253,10 @@ manifest revision:
    or success. On success create the claims of hostnames this revision added (section 6.2), write `current`
    and append a change-list entry. Only then is the request answered as done.
 
-Only a definite loss permits recomputation against a fresh read. After a lost reply, check the
+Only a definite loss permits recomputation against a fresh read.
+A definitive collision with no earlier unresolved attempt already proves loss.
+A diagnostic read-back then needs no successor count. Check permanent deletion
+before reporting a competing tenant. After a lost reply, check the
 attempted revision's position and the permanent deletion mark before acting on different bytes.
 With the mark absent, different bytes prove a loss only with at most one successor. Two or more
 successors after a successful or unresolved create mean a conflict with an unknown outcome.
@@ -306,6 +314,10 @@ The number is an opaque, nonempty JSON string without NUL. Compare the decoded U
 exactly, including case and any leading zeros. The positive sequence comes from the key.
 A manifest lists each hostname with its random claim number and the intended sequence.
 It preserves both across unrelated edits so another writer can resume the attempt.
+For each new attempt draw 256 independent random bits, including after restart.
+For a given tenant and hostname, never reuse a known number, even from a
+withdrawn attempt. A withdrawn pair may have left no claim. Independent draws
+protect against reuse across writers. Retrying that attempt keeps its number.
 The manifest comes first and the claim last.
 
 1. To add a hostname, read the claim with the largest sequence k, then the manifest of the tenant it names (in
@@ -321,8 +333,10 @@ The manifest comes first and the claim last.
    step 1 and, before step 3, replaces the pending pair in a new revision with a fresh random number and the
    new sequence. If another tenant owns the hostname, it removes only the pending pair. It checks the exact
    pair again on each revision conflict. A removed number is never listed again.
-6. A manifest lists a hostname at most once, and adding a hostname the tenant already holds changes nothing. The
-   default hostname itself cannot be claimed.
+6. A manifest lists a hostname at most once. Adding a hostname the tenant already holds
+   leaves the revision, claim and number unchanged. On that path verify ownership
+   and repeat hint publication and the change announcement before answering success.
+   The default hostname itself cannot be claimed.
 
 Ownership follows section 5, rule 3. A delayed claim whose pair has been removed grants no ownership.
 Claims need no cleanup.
@@ -408,11 +422,12 @@ Thus once a node sees a later position, it can recover any gap before it from cu
   deletion, invalidate the affected answers and prevent older loads from installing
   them again. This also applies to entries without a tenant revision. Only the
   affected writer's progress waits. No cold tenant needs to load.
+  Running requests may finish. No separate applied position is needed.
 - Every loaded tenant is rechecked periodically, so a lost entry delays a change and never keeps it away.
 - A node reports the position processed for each writer and any pending tenant
   refreshes. Deployment confirmation uses both.
 
-When the entry version is unknown, the reader discards the body and recovers that position
+When a change hint has an unknown entry version, discard its body and recover the position
 as a gap. Other writers and periodic rechecks continue. A failed store read is an error and gives
 no evidence of absence. The bucket marker and must-understand features still follow section 11.
 
@@ -430,9 +445,11 @@ A node holds the tenants it serves, not all tenants.
 
 After waiting for an outbound provider, a trial rechecks its tenant before using
 the result. Before each repair or sweep page, check the tenant again under section 5.
-A deleting revision stops ordinary work immediately, even before the permanent
-mark exists. Discard a trial that no longer matches its input revision. The deletion
-flow and its retries continue under sections 6.3 and 9. Each further control-plane
+Observing a deleting revision stops ordinary work even before the permanent
+mark exists. A concurrent commit after a successful check does not cancel the
+page or trial already admitted. Its writes still require their own checks. Discard
+a trial that no longer matches its input revision. The deletion flow and its
+retries continue under sections 6.3 and 9. Each further control-plane
 page costs another tenant check. Ordinary requests need no extra check.
 
 An administrator can request repair of the system tenant's `current` hint from
@@ -491,6 +508,9 @@ After retirement (section 9), non-reuse relies on independent draws. No permanen
 to detect a repeat.
 
 ## 9. Namespaces
+
+The namespace registration and its deletion mark require the JSON integer
+token `1` for `format`. The tokens `1.0` and `1e0` are invalid here.
 
 A namespace is the home of one Durable Object class or one database. `namespaces/<namespace id>` is created
 before the manifest revision that first refers to it and never changes: namespace id, tenant id, kind (class or
@@ -686,6 +706,22 @@ feature by that name. An unrelated optional registration does not prevent readin
 
 ## 12. What nodes write about themselves
 
+For hourly usage, the 31-day maximum applies to retention itself in 0.7.0.
+Use 744 hours for zero or any setting above 744. Keep both forms readable for the
+retention period. Keep the UTC hour containing the cutoff. Expire only earlier hours.
+
+Before seeding a replacement, exclude earlier writers of that node's hour and
+settle every outstanding write or fence it so it cannot land. A timeout, a restart
+or a quiet interval alone proves nothing. Without this guarantee the seed is
+incomplete. Read the legacy hour again after the fence. For each tenant the
+first absolute row includes its baseline and replaces only that tenant's share.
+For that tenant, node and hour use the highest replacement revision regardless of page order.
+
+For the same node, hour and tenant, identical legacy counts at the same
+`updatedAtUnixMs` count once. If the latest timestamp ties with different counts
+and no replacement resolves that identity, read the exact hour again. Without
+an authoritative value report an incomplete result and do not seed from it.
+
 Heartbeats, drain and restart marks, suspicion records, status summaries and usage are written
 by nodes and kept for a limited time. A node's membership record is written by the node as well and stays until
 a later registration of the same node replaces it or its id is retired (rule 2 below; section 11). They are not
@@ -705,6 +741,12 @@ compatibility window. Three rules hold:
    namespaces before retirement (durable-data-format.md, sections 6.1 and 6.4). An operator can retire an unreachable node only
    after preventing further activity under that id and waiting out its membership leases (section 6.4
    of the same document). A node checks retirement after registration and before using a new epoch.
+   Require a confirmed create of a valid record or a verified read of the exact key,
+   bucket format and node id before waiving a wait or cleaning up. Only confirmed
+   absence permits use of a new epoch. An inconclusive check blocks activation,
+   waiver and cleanup.
+   Remove only recognized membership records for that id and its exact durable
+   usage object. Leave probes, unknown names and hourly history alone.
 3. A tenant id, a namespace id and a node id in these objects are the identifiers of sections 8 and 9.
 
 ## 13. What is policy
