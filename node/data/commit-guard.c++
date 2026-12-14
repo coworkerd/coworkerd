@@ -1083,15 +1083,15 @@ struct GrowthAccount::State {
       throw;
     }
 
-    // No-throw commit.
+    // No-throw commit. Keep `coldVerified = true` on the object slot even for
+    // an empty brand-new object when `absorbedCold == 0`, so immediately
+    // following `setDatabaseBytes()` / `evictDatabase()` preserves verification
+    // (cleanup sweeps idle verified empty objects in `absorbIdleColdObjects()`).
     objIt->second.coldVerified = true;
     if (addedEvictedBytes > 0) {
       setObjectEvicted(objIt->second, saturatingAdd(objIt->second.evicted, addedEvictedBytes));
       nsIt->second.evicted = saturatingAdd(nsIt->second.evicted, addedEvictedBytes);
       tIt->second.evicted = saturatingAdd(tIt->second.evicted, addedEvictedBytes);
-    } else if (!objIt->second.hasActivity() && !namespaceHasAbsorbedColdLocked(object.namespaceId)) {
-      eraseObjectIfEmpty(objIt);
-      eraseNamespaceIfEmpty(nsIt);
     }
   }
 
@@ -1716,9 +1716,12 @@ void GrowthAccount::absorbIdleColdObjects(const std::string& tenant) {
     for (auto setIt = evSet.begin(); setIt != evSet.end(); ) {
       const Database& db = *setIt;
       const auto objIt = state->objects.find(db.object);
-      // Never fold an object that still has resident siblings or active holds/pins.
+      // Never fold an object that still has resident siblings, active holds/pins,
+      // or an incomplete (unverified) inventory: absorbing a partial takeover root
+      // before its full inventory is loaded would wedge subsequent verification.
       if (objIt != state->objects.end() &&
-          (objIt->second.committed > 0 || objIt->second.reserved > 0 || objIt->second.activeHolds > 0)) {
+          (objIt->second.committed > 0 || objIt->second.reserved > 0 ||
+           objIt->second.activeHolds > 0 || !objIt->second.coldVerified)) {
         ++setIt;
         continue;
       }
@@ -1729,9 +1732,9 @@ void GrowthAccount::absorbIdleColdObjects(const std::string& tenant) {
       setIt = evSet.erase(setIt);
     }
 
-    // Phase 2: Fold each idle evicted object ONCE into the namespace's bounded
-    // absorbed identity summary + absorbedCold balance, and sweep empty verified
-    // objects. Strictly noexcept with zero allocations.
+    // Phase 2: Fold each idle verified evicted object ONCE into the namespace's
+    // bounded absorbed identity summary + absorbedCold balance, and sweep empty
+    // verified objects. Strictly noexcept with zero allocations.
     auto& tracked = nsIt->second.trackedObjects;
     bool nsChanged = false;
     for (auto oIt = tracked.begin(); oIt != tracked.end(); ) {
@@ -1742,9 +1745,9 @@ void GrowthAccount::absorbIdleColdObjects(const std::string& tenant) {
         nsChanged = true;
         continue;
       }
-      const bool active = objIt->second.committed > 0 || objIt->second.reserved > 0 ||
-          objIt->second.activeHolds > 0;
-      if (active) {
+      const bool activeOrIncomplete = objIt->second.committed > 0 || objIt->second.reserved > 0 ||
+          objIt->second.activeHolds > 0 || !objIt->second.coldVerified;
+      if (activeOrIncomplete) {
         ++oIt;
         continue;
       }

@@ -187,8 +187,9 @@ public:
   // Reopens a previously evicted cold database into resident tracking, settling
   // that database's exact prior evicted charge once without touching siblings.
   void reopenEvictedDatabase(const Database&, uint64_t bytes);
-  // Folds completely idle evicted objects of `tenant` (zero resident databases
-  // and zero active growth/shrink/verification pins) out of per-object/per-database
+  // Folds completely idle verified evicted objects of `tenant` (complete inventory
+  // loaded, zero resident databases, and zero active growth/shrink/verification pins)
+  // out of per-object/per-database
   // tables into per-namespace and per-tenant `absorbedCold` balances (separate
   // from remote estimates) with bounded per-namespace identity summaries and a
   // monotonic `coldVersion` that survives cleanup.

@@ -828,8 +828,7 @@ void testLateNamespaceBindingAndO1BindIsolation() {
     // Items 22 & 28: absorbing tenant-b's 1 evicted DB must NOT scan tenant-a's 10,000
     // evicted DBs or per-namespace index keys!
     const Database dbBEv = makeDb("ns-b-live", "obj-b-ev", 0);
-    account.setDatabaseBytes(dbBEv, PAGE);
-    account.evictDatabase(dbBEv);
+    account.loadVerifiedObject(dbBEv.object, {{0, PAGE}});
     const auto beforeAbsorbB = account.stats();
     account.absorbIdleColdObjects("tenant-b");
     const auto afterAbsorbB = account.stats();
@@ -1059,8 +1058,7 @@ void testAllocationFailureSafety() {
         account.bindNamespace(std::string(56, 'p') + std::to_string(k), LONG_TENANT);
       }
       account.setTenantQuota(LONG_TENANT, 10 * PAGE);
-      account.setDatabaseBytes(dbBound, PAGE);
-      account.evictDatabase(dbBound);
+      account.loadVerifiedObject(dbBound.object, {{0, PAGE}});
       account.setDatabaseBytes(dbUnbound, PAGE);
       account.evictDatabase(dbUnbound);
 
@@ -1089,11 +1087,12 @@ void testAllocationFailureSafety() {
             "unbound namespace's evicted DB must survive failed-bind cleanup", failAt);
         // Bind LONG_NS2 to a DIFFERENT tenant on even failAt, or retry LONG_TENANT on odd failAt:
         // if the reverse entry leaked in tenantNamespaces[LONG_TENANT], absorbing LONG_TENANT
-        // would wrongly absorb LONG_TENANT_2's evicted DB!
+        // would wrongly absorb LONG_TENANT_2's verified evicted DB!
         if (failAt % 2 == 0) {
           const std::string OTHER_TENANT =
               "other--0123456789abcdef0123456789abcdef0123456789abcdef01234567";
           account.bindNamespace(LONG_NS2, OTHER_TENANT);
+          account.loadVerifiedObject(dbUnbound.object, {{0, PAGE}});
           account.absorbIdleColdObjects(LONG_TENANT);
           KJ_REQUIRE(account.absorbedColdTenantBytes(LONG_TENANT) == PAGE,
               "leaked reverse entry must not absorb another tenant's namespace", failAt);
@@ -1126,11 +1125,7 @@ void testAllocationFailureSafety() {
       GrowthAccount account({.objectBytes = 64 * PAGE, .recordLimit = 64 * 1024});
       account.bindNamespace(LONG_NS, LONG_TENANT);
       account.setTenantQuota(LONG_TENANT, 64 * PAGE);
-      for (uint32_t i = 0; i < FACETS; ++i) {
-        const Database fdb{multiObj, i};
-        account.setDatabaseBytes(fdb, PAGE);
-        account.evictDatabase(fdb);
-      }
+      account.loadVerifiedObject(multiObj, facets);
       account.absorbIdleColdObjects(LONG_TENANT);
       const uint64_t verBefore = account.coldVersion(LONG_NS);
       KJ_REQUIRE(account.absorbedColdTenantBytes(LONG_TENANT) == FACETS * PAGE);
@@ -1328,8 +1323,7 @@ void testGrowthAccountLocalVsEstimatedEvictionAndLimits() {
     const Database facetA = makeDb("ns-abs-obj", "obj-abs", 1);
     const Database facetB = makeDb("ns-abs-obj", "obj-abs", 2);
 
-    account.setDatabaseBytes(root, PAGE);
-    account.evictDatabase(root);
+    account.loadVerifiedObject(root.object, {{0, PAGE}});
 
     // Active shrink-to-0 / reset hold must pin the object so absorption skips it!
     // (a) Rollback leaves root evicted at 1 page; (b) Item 20 exact scenario at
@@ -1349,8 +1343,7 @@ void testGrowthAccountLocalVsEstimatedEvictionAndLimits() {
       resetAcc.setTenantQuota("tenant-rst", PAGE);
       const Database dbA = makeDb("ns-rst", "obj-a", 0);
       const Database dbB = makeDb("ns-rst", "obj-b", 0);
-      resetAcc.setDatabaseBytes(dbA, PAGE);
-      resetAcc.evictDatabase(dbA);
+      resetAcc.loadVerifiedObject(dbA.object, {{0, PAGE}});
 
       auto resetHold = std::move(std::get<std::unique_ptr<GrowthHold>>(resetAcc.holdFinalBytes(dbA, 0)));
       resetAcc.absorbIdleColdObjects("tenant-rst");
@@ -1426,8 +1419,7 @@ void testGrowthAccountLocalVsEstimatedEvictionAndLimits() {
     const Database facet = makeDb("ns-abs-t", "obj-f", 1);
     const Database other = makeDb("ns-abs-t", "obj-other", 0);
 
-    account.setDatabaseBytes(facet, PAGE);
-    account.evictDatabase(facet);
+    account.loadVerifiedObject(facet.object, {{1, PAGE}});
     account.absorbIdleColdObjects("tenant-abs-t");
     KJ_REQUIRE(account.stats().evictedDatabases == 0 && account.stats().trackedObjects == 0);
     KJ_REQUIRE(account.absorbedColdTenantBytes("tenant-abs-t") == PAGE);
@@ -1465,10 +1457,8 @@ void testGrowthAccountLocalVsEstimatedEvictionAndLimits() {
     const Database db1 = makeDb("ns-abs-t", "obj-1", 0);
     const Database db2 = makeDb("ns-abs-t", "obj-2", 0);
     const Database dbExternal = makeDb("ns-abs-t", "obj-ext", 0);
-    account.setDatabaseBytes(db1, PAGE);
-    account.setDatabaseBytes(db2, 2 * PAGE);
-    account.evictDatabase(db1);
-    account.evictDatabase(db2);
+    account.loadVerifiedObject(db1.object, {{0, PAGE}});
+    account.loadVerifiedObject(db2.object, {{0, 2 * PAGE}});
     account.absorbIdleColdObjects("tenant-abs-t");
     KJ_REQUIRE(account.absorbedColdTenantBytes("tenant-abs-t") == 3 * PAGE);
     KJ_REQUIRE(account.stats().evictedDatabases == 0 && account.stats().trackedObjects == 0);
@@ -1605,8 +1595,7 @@ void testGrowthAccountLocalVsEstimatedEvictionAndLimits() {
     const Database facet1 = makeDb("ns-item10", "obj-x", 1);
     const Database facet2 = makeDb("ns-item10", "obj-x", 2);
 
-    account.setDatabaseBytes(root, PAGE);
-    account.evictDatabase(root);
+    account.loadVerifiedObject(root.object, {{0, PAGE}});
     account.absorbIdleColdObjects("tenant-item10");
     KJ_REQUIRE(account.absorbedColdNamespaceBytes("ns-item10") == PAGE);
 
@@ -1668,10 +1657,8 @@ void testGrowthAccountLocalVsEstimatedEvictionAndLimits() {
       const Database xFacet = makeDb("ns-item14", objXId, 1);
       const Database yRoot = makeDb("ns-item14", objYId, 0);
 
-      account.setDatabaseBytes(xFacet, PAGE);
-      account.setDatabaseBytes(yRoot, PAGE);
-      account.evictDatabase(xFacet);
-      account.evictDatabase(yRoot);
+      account.loadVerifiedObject(xFacet.object, {{1, PAGE}});
+      account.loadVerifiedObject(yRoot.object, {{0, PAGE}});
       account.absorbIdleColdObjects("tenant-item14");
       KJ_REQUIRE(account.absorbedColdNamespaceBytes("ns-item14") == 2 * PAGE);
 
@@ -1763,11 +1750,9 @@ void testGrowthAccountLocalVsEstimatedEvictionAndLimits() {
     std::vector<std::pair<uint32_t, uint64_t>> allDbs;
     allDbs.reserve(TOTAL_DBS);
     for (uint32_t d = 0; d < TOTAL_DBS; ++d) {
-      const Database fdb{multiObj, d};
-      account.setDatabaseBytes(fdb, PAGE);
-      account.evictDatabase(fdb);
       allDbs.emplace_back(d, PAGE);
     }
+    account.loadVerifiedObject(multiObj, allDbs);
     account.absorbIdleColdObjects("tenant-item24");
     KJ_REQUIRE(account.stats().evictedDatabases == 0 && account.stats().trackedObjects == 0);
     KJ_REQUIRE(account.absorbedColdNamespaceBytes("ns-item24") == TOTAL_DBS * PAGE);
@@ -1808,14 +1793,10 @@ void testGrowthAccountLocalVsEstimatedEvictionAndLimits() {
     const Database b2 = makeDb("ns-purge-2", "obj-b2", 0);
     const Database bNew = makeDb("ns-purge-2", "obj-b-new", 0);
 
-    account.setDatabaseBytes(a1, PAGE);
-    account.setDatabaseBytes(a2, PAGE);
-    account.setDatabaseBytes(b1, PAGE);
-    account.setDatabaseBytes(b2, PAGE);
-    account.evictDatabase(a1);
-    account.evictDatabase(a2);
-    account.evictDatabase(b1);
-    account.evictDatabase(b2);
+    account.loadVerifiedObject(a1.object, {{0, PAGE}});
+    account.loadVerifiedObject(a2.object, {{0, PAGE}});
+    account.loadVerifiedObject(b1.object, {{0, PAGE}});
+    account.loadVerifiedObject(b2.object, {{0, PAGE}});
     account.absorbIdleColdObjects("tenant-purge");
 
     KJ_REQUIRE(account.absorbedColdNamespaceBytes("ns-purge-1") == 2 * PAGE);
@@ -1881,8 +1862,8 @@ void testGrowthAccountLocalVsEstimatedEvictionAndLimits() {
     account.bindNamespace("ns-item26", "tenant-item26");
     account.setTenantQuota("tenant-item26", PAGE);
     const Database dbRst = makeDb("ns-item26", "obj-rst", 0);
-    account.setDatabaseBytes(dbRst, PAGE);
-    account.evictDatabase(dbRst);
+    // Load the complete verified inventory BEFORE racing cleanup (Item 26).
+    account.loadVerifiedObject(dbRst.object, {{0, PAGE}});
 
     FakeNodeUpload nodeUpload(64 * 1024);
     FakePendingAdmission adm(defaultPendingLimits(5000), nodeUpload);
@@ -1893,7 +1874,7 @@ void testGrowthAccountLocalVsEstimatedEvictionAndLimits() {
       .finalPageCount = 0,
     };
 
-    // Unpinned race: cleanup absorbs dbRst between available() and holdFinalBytes() ->
+    // Unpinned race: cleanup absorbs verified dbRst between available() and holdFinalBytes() ->
     // reserveCommit() returns Refusal::OBJECT_SIZE cleanly without throwing or calling pending!
     AbsorbOnAvailableBudget racing(account, "tenant-item26");
     const auto racedDec = reserveCommit(dbRst, resetProp, racing, adm);
@@ -1922,14 +1903,59 @@ void testGrowthAccountLocalVsEstimatedEvictionAndLimits() {
     KJ_REQUIRE(account.stats().trackedObjects == 0);
   }
 
+  //    (i2) Item 30: Cleanup MUST NOT absorb an object whose inventory is incomplete
+  //         (e.g. root registered and evicted during takeover before loadVerifiedObject
+  //         finishes); otherwise both loadVerifiedObject (absorbed identity) and
+  //         restoreAbsorbedObject (larger accurate total) fail and wedge the object!
+  {
+    GrowthAccount account({.objectBytes = 3 * PAGE, .recordLimit = 64 * 1024});
+    account.bindNamespace("ns-item30", "tenant-item30");
+    account.setTenantQuota("tenant-item30", 10 * PAGE);
+    const Database root = makeDb("ns-item30", "obj-incomplete", 0);
+    const Database facet1 = makeDb("ns-item30", "obj-incomplete", 1);
+    const Database facet2 = makeDb("ns-item30", "obj-incomplete", 2);
+
+    // A registers X's 1-page root during takeover (coldVerified == false) and evicts it.
+    account.setDatabaseBytes(root, PAGE);
+    account.evictDatabase(root);
+
+    // Cleanup runs BEFORE takeover finishes loading X's complete 2-page inventory:
+    // incomplete root MUST stay tracked in evictedDatabases (never absorbed into absorbedCold).
+    account.absorbIdleColdObjects("tenant-item30");
+    KJ_REQUIRE(account.absorbedColdNamespaceBytes("ns-item30") == 0,
+        "cleanup must not absorb an object whose inventory is incomplete");
+    KJ_REQUIRE(account.stats().evictedDatabases == 1);
+    KJ_REQUIRE(account.localTenantBytes("tenant-item30") == PAGE);
+
+    // B now supplies X's accurate 2-page inventory (root + facet1): verification MUST
+    // succeed without double-counting root, and X MUST be able to grow up to its 3-page limit!
+    account.loadVerifiedObject(root.object, {{0, PAGE}, {1, PAGE}});
+    KJ_REQUIRE(account.objectBytes(root.object) == 2 * PAGE);
+    KJ_REQUIRE(account.localTenantBytes("tenant-item30") == 2 * PAGE);
+    KJ_REQUIRE(account.available(facet2).objectBytesFree == PAGE);
+
+    // Once verified and idle, subsequent cleanup absorbs the COMPLETE 2-page inventory cleanly,
+    // and restoreAbsorbedObject() restores it so X can grow to its 3-page limit!
+    account.absorbIdleColdObjects("tenant-item30");
+    KJ_REQUIRE(account.absorbedColdNamespaceBytes("ns-item30") == 2 * PAGE);
+    KJ_REQUIRE(account.stats().evictedDatabases == 0 && account.stats().trackedObjects == 0);
+    KJ_REQUIRE(account.restoreAbsorbedObject(root.object, {{0, PAGE}, {1, PAGE}},
+        account.coldVersion("ns-item30")));
+    auto holdFacet2 = account.hold(facet2, PAGE);
+    KJ_REQUIRE(std::holds_alternative<std::unique_ptr<GrowthHold>>(holdFacet2),
+        "verified object must be able to grow after incomplete-root cleanup race");
+    std::get<std::unique_ptr<GrowthHold>>(holdFacet2)->commit();
+    KJ_REQUIRE(account.objectBytes(root.object) == 3 * PAGE);
+    KJ_REQUIRE(std::get<Refusal>(account.hold(facet2, PAGE)) == Refusal::OBJECT_SIZE);
+  }
+
   //    (j) Item 29 (can follow): duplicate database numbers and overflowing verified totals
   //        are rejected with invalid_argument / overflow_error on both restore and load!
   {
     GrowthAccount account({.objectBytes = 10 * PAGE, .recordLimit = 64 * 1024});
     account.bindNamespace("ns-item29", "tenant-item29");
     const Object obj{"ns-item29", "obj-29"};
-    account.setDatabaseBytes(Database{obj, 0}, PAGE);
-    account.evictDatabase(Database{obj, 0});
+    account.loadVerifiedObject(obj, {{0, PAGE}});
     account.absorbIdleColdObjects("tenant-item29");
     const uint64_t v = account.coldVersion("ns-item29");
 
