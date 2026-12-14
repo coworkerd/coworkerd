@@ -1,5 +1,7 @@
 #include "runtime-consumers.h"
 
+#include "../data/keys.h"
+#include "../durable-shards.h"
 #include "deployment.h"
 #include "state/route-rule.h"
 
@@ -313,11 +315,27 @@ bool activeOwner(const NamespaceOwner& owner) {
 }
 }  // namespace
 
-kj::Promise<OwnerLookup> runtimeOwner(std::string id, uint32_t shard, ResolveOwner resolve) {
+kj::Promise<OwnerLookup> runtimeOwner(std::string id, uint32_t shard, ResolveOwner resolve,
+    std::optional<std::string> objectId) {
   auto result = co_await resolve(id);
   if (auto owner = std::get_if<NamespaceOwner>(&result)) {
     if (owner->registration.namespaceId != id || shard >= owner->registration.shards || !activeOwner(*owner))
       co_return LookupError::NOT_FOUND;
+    if (owner->registration.kind == state::NamespaceRegistration::DATABASE) {
+      if (id.size() != 64 || id.find_first_not_of("0123456789abcdef") != std::string::npos)
+        co_return LookupError::NOT_FOUND;
+      auto root = durableObjectIdFromName(id, DATABASE_OBJECT_NAME);
+      if (objectId && *objectId != root) co_return LookupError::NOT_FOUND;
+      objectId = std::move(root);
+    }
+    if (objectId) {
+      try {
+        if (data::shardOf(*objectId, owner->registration.shards) != shard)
+          co_return LookupError::NOT_FOUND;
+      } catch (const std::invalid_argument&) {
+        co_return LookupError::NOT_FOUND;
+      }
+    }
   }
   co_return result;
 }

@@ -377,6 +377,10 @@ void ownership(kj::WaitScope& wait) {
   };
   auto result = runtimeOwner("ns", 0, cold).wait(wait);
   check(std::get<NamespaceOwner>(result).tenant == t, "namespace-first dispatch");
+  const std::string object = "6b1d5035c91891582ce47ec249b3401a4cea4af35f2f30d0e499c413691e6fc5";
+  check(std::holds_alternative<NamespaceOwner>(runtimeOwner("ns", 344, cold, object).wait(wait)) &&
+      std::get<LookupError>(runtimeOwner("ns", 0, cold, object).wait(wait)) == LookupError::NOT_FOUND,
+      "class object on wrong shard");
   auto outside = runtimeOwner("ns", 1024, cold).wait(wait);
   auto* refused = std::get_if<LookupError>(&outside);
   check(refused && *refused == LookupError::NOT_FOUND, "shard outside registration");
@@ -459,7 +463,16 @@ void ownership(kj::WaitScope& wait) {
       "restoring target served");
   db.status = "active";
   db.restore.reset();
-  check(std::holds_alternative<NamespaceOwner>(runtimeOwner("ns", 0, cold).wait(wait)), "cold SQL");
+  db.id = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
+  owner.registration.namespaceId = db.id;
+  auto sql = [&](auto) -> kj::Promise<OwnerLookup> { return OwnerLookup{owner}; };
+  check(std::holds_alternative<NamespaceOwner>(runtimeOwner(db.id, 344, sql).wait(wait)), "cold SQL");
+  check(std::get<LookupError>(runtimeOwner(db.id, 0, sql).wait(wait)) == LookupError::NOT_FOUND,
+      "SQL on wrong shard");
+  auto other = object;
+  other.back() = '0';
+  check(std::get<LookupError>(runtimeOwner(db.id, 344, sql, other).wait(wait)) == LookupError::NOT_FOUND,
+      "foreign SQL root");
 }
 
 struct Store final : CatalogSource {

@@ -188,7 +188,10 @@ private:
 // dispatch. Errors defer work. Only a separate deletion notice can drain
 // an existing root. Durable quotas and fencing records stay in the log.
 using ResolveOwner = std::function<kj::Promise<OwnerLookup>(std::string)>;
-kj::Promise<OwnerLookup> runtimeOwner(std::string namespaceId, uint32_t shard, ResolveOwner);
+// A class takeover has no object. Object dispatch supplies its id.
+// D1 always uses the namespace's single root, including on a cold call.
+kj::Promise<OwnerLookup> runtimeOwner(std::string namespaceId, uint32_t shard, ResolveOwner,
+    std::optional<std::string> objectId = {});
 
 // An ownership pins the resident by id. Only requests keep old content.
 using RuntimeOwnership = Residency;
