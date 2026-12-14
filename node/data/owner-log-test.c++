@@ -1963,6 +1963,7 @@ struct Publisher final : RecoveryPublisher {
   RegistryDisk& binding;
   std::string order;
   bool loseReply = false, delay = false;
+  bool namespaceDeleted = false;
   std::vector<Disk::Gate> durable;
 
   Publisher(SuffixDisk& disk, std::map<uint64_t, Receipt>& journal, RegistryDisk& binding)
@@ -1971,7 +1972,7 @@ struct Publisher final : RecoveryPublisher {
   kj::Promise<PrefixEvidence> publishable(UploadRecord record) override {
     KJ_REQUIRE(journal.at(record.number).position == record);
     order += 'P';
-    bool complete = disk.wal.contains(record.number);
+    bool complete = !namespaceDeleted && disk.wal.contains(record.number);
     for (uint64_t n = 1; n < record.number; ++n) {
       if (!disk.bucket.contains(n)) complete = false;
     }
@@ -2436,12 +2437,23 @@ void exposedThenDeleted(kj::WaitScope& wait, Database db, bool namespaceDeleted)
   auto& receipt = journal.at(1);
   auto error = kj::runCatchingExceptions([&]() { (void)publisher.upload(*node, receipt.position).wait(wait); });
   KJ_REQUIRE(error != nullptr && receipt.exposed && publisher.order == "PE");
-  if (namespaceDeleted) registry.entries.clear();
-  else registry.deleted.insert(db.number);
+  if (namespaceDeleted) {
+    registry.entries.clear();
+    publisher.namespaceDeleted = true;
+  } else {
+    registry.deleted.insert(db.number);
+  }
+  // Publication would have the complete WAL. Only the new eligibility
+  // check should prevent a second handoff to the publisher.
+  KJ_REQUIRE(disk.wal.contains(1) && !publisher.upload(*node, receipt.position).wait(wait));
+  KJ_REQUIRE(publisher.order == "PEP" && disk.bucket.empty());
   disk.wal.clear();
   disk.local.clear();
-  KJ_REQUIRE(!publisher.upload(*node, receipt.position).wait(wait));
+  // Now the adapter can prove permanent loss and verify an empty image.
+  // Exposure alone must prevent even starting the discard.
+  disk.known = disk.valid = true;
   KJ_REQUIRE(!node->discardSuffix(disk.expected, disk).wait(wait));
+  KJ_REQUIRE(disk.order.empty() && !disk.retired);
   Settlement settlement({db, first, 1});
   settlement.observed = FacetKey{Database{db.object, 9}, true};
   KJ_REQUIRE(!node->settleDeleted(db, first, settlement).wait(wait));
