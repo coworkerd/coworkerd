@@ -66,7 +66,7 @@ do/<namespace>/
 
 Reading needs only a listing of the database's directory.
 
-1. **Start.** Of the snapshots that count, take one with the largest end. At equal ends, a higher term does not make one snapshot a replacement for the other (section 5). With no snapshot, start from an empty database.
+1. **Start.** Of the snapshots that count, take the one with the largest end. At equal ends take the higher term for replay and restore. Choosing it does not change retention or allow deletion of either snapshot (section 5). With no snapshot, start from an empty database.
 2. **Continue.** Find a log that covers the next position (its start is not after it and its end is at or after it) and apply it; repeat until none is found. Normally the start equals the next position. A log holds the last version of every page it changed, so applying it from the middle gives the same result.
 3. **Several candidates.** Prefer the higher term, then the log that reaches further. If term and end tie, choose a log starting at the next position when one exists, regardless of merge level. A checksum failure ends the read without falling back to an overlapping log.
 4. **The higher term decides.** Two distinct cut markers of one term fail the read, even if excluded below. Consider terms from highest to lowest. Each snapshot that counts draws a line after its end, including a snapshot not chosen for replay. A cut on the chain draws a line at its start. A lower-term file reaching a line or beyond it does not count. This applies to cuts too. A cut starting beyond a higher-term snapshot’s end cannot head the chain or imply a gap. Start with the highest remaining cut, even if the excluded cut did not name it. From that head follow only its named predecessors, stopping at zero, a missing marker or an excluded one (6.5). A cut outside that chain does not count (6.5).
@@ -93,7 +93,7 @@ count intact even if it precedes acceptance. Fill any missing slots under 6.3.
 - A commit is first written on the owner's own disk.
 - The owner sends it to the shard's partner nodes. The record carries the term, the commit number, the commit's wall-clock time and the database checksum before and after it.
 - A partner writes the record to its own disk and answers only after it is flushed (several records may share one flush). The answer is cumulative: "I hold everything up to this number". When enough partners have answered, the commit is confirmed and the request is answered. A partner has a position for each database in a term: the number up to which it holds the records or was told that they are in the bucket. It takes a record only when it is the next one after that position, or when it lies beyond it and says that everything of the database before it is in the bucket. A database's first record in a term says so, and a later one does when the owner knows every commit before it to be uploaded; the partner then counts everything before such a record as uploaded. A repeat at or below the position never advances it (4.3). Any other record the partner does not keep: it says where it stands, and the owner sends from there. So what a partner has still to upload of a database in a term has no gaps, and what lies before it was in the bucket when it was sent.
-- The number of partners follows the size of the cluster: none for 1 node, 1 for 2, 2 for 3, 3 for 4 and more; it can be configured higher. The owner waits for the answers of half the partners, rounded up: 2 of 3, 1 of 1 or 2; without partners the owner confirms after its own flush and the facet checks below.
+- The number of partners follows the size of the cluster: none for 1 node, 1 for 2, 2 for 3, 3 for 4 and more; it can be configured higher. The owner waits for the answers of half the partners, rounded up: 2 of 3, 1 of 1 or 2; without partners the owner waits for its own flush, a contiguous recoverable prefix through that commit and the facet checks below. A later flush that finishes first cannot confirm across a missing predecessor, even on the original write path.
 - These figures are defaults. In 0.7.0 the confirmation floor applies only to fresh proposals. The partner count is limited by the eligible set. With P selected partners the default and minimum are both ⌈P/2⌉. An independent override must be between that minimum and the number selected, inclusive. With no partners only zero is valid. If the override falls outside this range, refuse the fresh proposal before stopping confirmations, draining the old term or creating a new one. Never adjust the override silently. If fewer partners remain than the explicit count requires, writes that need a new term wait for repair or reconfiguration. Readers always use the count recorded in the term file, even when it is below that minimum. The term file fixes both the partner list and the count. Changing either requires a new term (6.1).
 - If the answer to a term create is lost, read back the exact proposal including its nonce.
   Never recreate a removed term on read-back. Section 6.1 still governs taking authority.
@@ -163,8 +163,11 @@ count intact even if it precedes acceptance. Fill any missing slots under 6.3.
 **Object size before growth.** Count the root and every live facet of this object, including
 closed databases. Charge final page count times page size per database, plus outstanding
 growth reservations. Resolve the namespace's tenant before admission. The object total is
-exact even when the remote part of the tenant quota is an estimate. A shrink frees space
-only on commit. A rollback releases its reservation. An exceeded quota alone does not
+exact even when the remote part of the tenant quota is an estimate. A shrink changes local size
+on commit. For growth on a sibling, count the largest size of each other database
+that can still survive takeover, including intermediate prefixes. The shrink frees
+space for siblings only when recovery can no longer return the larger size.
+A rollback releases its reservation. An exceeded quota alone does not
 prevent a write that leaves the size unchanged or reduces it.
 
 If the total is unknown when a request needs room to grow, page through this object's
@@ -561,7 +564,9 @@ Local files; the protocol and the tail log between owner and partners, which onl
   snapshot through 65 retires a merge ending at 65. The snapshot can itself supply 65
   unless another eligible aged range spans 65 and extends beyond it. A later snapshot
   ending at 65 cannot revive an expired point. An eligible snapshot alone supplies its
-  own end. Evidence for an expired end must identify a file that actually proves expiry,
+  own end. At equal ends apply the snapshot tie in section 3 before testing the
+  requested time or bookmark. Never fall back to a lower term at the same end.
+  Evidence for an expired end must identify a file that actually proves expiry,
   even if a younger replacement reaches further.
 - A bookmark identifies exactly one source namespace, object, database number, commit
   and database checksum. Require an eligible end at that commit with that checksum.
