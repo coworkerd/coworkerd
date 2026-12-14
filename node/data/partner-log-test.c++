@@ -166,7 +166,9 @@ struct TestCodec: ltx::Codec {
 
 struct Fake final: PartnerIO, TestCodec {
   Gate flush, create, evidence, fence, hint, departure, trimReply, discardGate;
-  bool copyToWorker = false;
+  Gate workerGate;
+  bool copyToWorker = false, failSettlement = false, persistWorker = false;
+  unsigned settlements = 0;
   std::optional<Commit> worker;
   bool closed = false, failDeparture = false, failAdmissionRead = false;
   bool failHint = false, omitReplay = false;
@@ -310,6 +312,17 @@ struct Fake final: PartnerIO, TestCodec {
       KJ_FAIL_REQUIRE("deleted before flush");
     save(std::move(unsynced.at(ticket)), prefixInBucket, now);
     KJ_REQUIRE(!loseFlushReply, "lost flush reply");
+  }
+
+  kj::Promise<void> settleFailedAppend(PartnerPosition pos) override {
+    ++settlements;
+    co_await workerGate.pass();
+    KJ_REQUIRE(!failSettlement, "worker barrier failed");
+    if (worker && worker->database == pos.database && worker->term == pos.term &&
+        worker->shard == pos.shard && worker->number == pos.through) {
+      if (persistWorker) save(std::move(*worker));
+      worker.reset();
+    }
   }
 
   kj::Promise<void> fenceAndFlush(Shard s, Term t) override {
@@ -2006,14 +2019,21 @@ void pressureAfterDeletion(kj::WaitScope& wait) {
   io.flush.hold = true;
   auto pending = Record{2}.send(log);
   KJ_REQUIRE(!pending.poll(wait) && log.activity().retainedAppends == 1);
+  // A full disk must trigger recovery even while the worker still owns
+  // credit. Observe the flush borrow and the start of the deletion
+  // barrier directly, independently of that longer-lived reservation.
+  io.discardGate.hold = true;
   bool scannedWhileWriting = false;
-  io.beforeScan = [&] { scannedWhileWriting |= log.activity().retainedAppends != 0; };
+  io.beforeScan = [&] { scannedWhileWriting |= !io.unsynced.empty() || io.discardRequests != 1; };
   io.status = PartnerNamespace::MARKED_DELETED;
   io.full = io.failFlush = true;
   io.flush.release();
+  KJ_REQUIRE(!pending.poll(wait) && io.recoveryPages == 1 && io.discardRequests == 1);
+  KJ_REQUIRE(!scannedWhileWriting && io.unsynced.empty() && log.activity().retainedAppends == 1);
+  io.discardGate.release();
   refused(pending.wait(wait), PartnerReply::FULL);
   wait.poll();
-  KJ_REQUIRE(!scannedWhileWriting && io.recoveryPages == 1);
+  KJ_REQUIRE(!scannedWhileWriting && io.recoveryPages == 1 && !log.activity().retainedAppends);
   KJ_REQUIRE(io.discards == 1 && io.rows.empty() && io.unsynced.empty() && io.attempts.empty());
 }
 
@@ -2507,7 +2527,7 @@ void unresolvedWorker(kj::WaitScope& wait) {
     Fake io;
     PartnerLog log("peer", io, 30000, io.limit, io);
     io.flush.hold = io.failFlush = true;
-    io.copyToWorker = deleted;
+    io.copyToWorker = true;
     auto write = Record{1}.send(log);
     KJ_REQUIRE(!write.poll(wait));
     if (deleted) io.status = PartnerNamespace::MARKED_DELETED;
@@ -2523,13 +2543,105 @@ void unresolvedWorker(kj::WaitScope& wait) {
     KJ_REQUIRE(io.closed && io.rows.empty() && io.discardRequests == 0);
     KJ_REQUIRE(log.activity().retainedAppends == 1 && log.activity().liveStreams == 1);
     if (!deleted) {
-      log.tick(2).wait(wait);
+      io.workerGate.hold = true;
+      auto retry = log.tick(2);
+      auto departure = log.leavePermanently();
+      KJ_REQUIRE(!retry.poll(wait) && !departure.poll(wait) && io.settlements == 1);
+      KJ_REQUIRE(log.activity().retainedAppends == 1 && io.worker.has_value());
+      io.workerGate.release();
+      retry.wait(wait);
+      departure.wait(wait);
       KJ_REQUIRE(log.activity().retainedAppends == 0 && !io.discardRequests);
     }
     log.leavePermanently().wait(wait);
     KJ_REQUIRE(!io.worker && io.discardRequests == unsigned(deleted) && io.bucket.empty());
     KJ_REQUIRE(!log.activity().retainedAppends && !log.activity().liveStreams);
   }
+}
+
+void liveWorker(kj::WaitScope& wait) {
+  for (bool erase : {false, true}) {
+    Fake io;
+    PartnerLimits limits;
+    limits.assemblyCount = 1;
+    PartnerLog log("peer", io, 30000, io.limit, io, limits);
+    io.copyToWorker = io.failFlush = io.workerGate.hold = true;
+    auto write = Record{1}.send(log);
+    KJ_REQUIRE(!write.poll(wait) && io.worker.has_value() && io.settlements == 1);
+    io.copyToWorker = io.failFlush = false;
+    auto object = onShard(tenantB.number);
+    object.namespaceId = tenantB.namespaceId;
+    Record other{1, {object, 7}, old, tenantB.number};
+    refused(other.send(log).wait(wait), PartnerReply::FULL);
+    KJ_REQUIRE(log.activity().retainedBytes == other.frames.size() && io.appends == 1);
+    if (erase) {
+      io.status = PartnerNamespace::MARKED_DELETED;
+      log.tick(1).wait(wait);
+      refused(write.wait(wait), PartnerReply::INVALID);
+      KJ_REQUIRE(!io.worker && io.discardRequests == 1);
+      confirmed(other.send(log).wait(wait), 1, other.database);
+      io.workerGate.release();
+      wait.poll();
+      KJ_REQUIRE(!log.activity().retainedBytes && io.durable.size() == 1);
+    } else {
+      io.failSettlement = true;
+      io.workerGate.release();
+      fails(kj::mv(write), wait, "worker barrier failed");
+      refused(other.send(log).wait(wait), PartnerReply::FULL);
+      KJ_REQUIRE(io.worker.has_value() && log.activity().retainedAppends == 1);
+      io.workerGate.hold = io.persistWorker = true;
+      io.failSettlement = false;
+      auto leaving = log.leavePermanently();
+      KJ_REQUIRE(!leaving.poll(wait) && io.settlements == 2 && io.bucket.empty());
+      io.workerGate.release();
+      leaving.wait(wait);
+      KJ_REQUIRE(!io.worker && io.bucket.size() == 1 && io.bucket.front().first.database == db);
+      KJ_REQUIRE(io.durable.empty() && !log.activity().retainedAppends);
+    }
+  }
+}
+
+void reuseAfterBarrier(kj::WaitScope& wait) {
+  Fake io;
+  PartnerLog log("peer", io, 30000, io.limit, io);
+  io.copyToWorker = io.failFlush = io.failSettlement = true;
+  fails(Record{1}.send(log), wait, "worker barrier failed");
+  io.copyToWorker = io.failFlush = io.failSettlement = false;
+  io.workerGate.hold = true;
+  { auto canceled = log.tick(1); }
+  wait.poll();
+  KJ_REQUIRE(io.settlements == 2 && io.worker.has_value());
+  // Free capacity in the shared budget cannot authorize reuse of a
+  // position whose previous worker has not been fenced yet.
+  refused(Record{1}.send(log).wait(wait), PartnerReply::FULL);
+  KJ_REQUIRE(io.appends == 1 && log.activity().retainedAppends == 1);
+  io.workerGate.release();
+  wait.poll();
+  KJ_REQUIRE(!io.worker && !log.activity().retainedAppends);
+  confirmed(Record{1}.send(log).wait(wait), 1);
+  KJ_REQUIRE(io.appends == 2 && io.durable.size() == 1);
+}
+
+void pressureBeforeLookup(kj::WaitScope& wait) {
+  Fake io;
+  PartnerLog log("peer", io, 30000, io.limit, io);
+  auto object = onShard(tenantB.number);
+  object.namespaceId = tenantB.namespaceId;
+  Database other{object, 0};
+  confirmed(Record{1, other, old, tenantB.number}.send(log, 10).wait(wait), 1, other);
+  io.flush.hold = io.failFlush = io.copyToWorker = true;
+  auto rejected = Record{1}.send(log, 11);
+  KJ_REQUIRE(!rejected.poll(wait));
+  io.uncertain = io.full = true;
+  io.flush.release();
+  fails(kj::mv(rejected), wait, "uncertain namespace");
+  io.full = false;
+  wait.poll();
+  KJ_REQUIRE(io.bucket.size() == 1 && io.bucket.front().first.database == other);
+  KJ_REQUIRE(io.worker.has_value() && log.activity().retainedAppends == 1);
+  io.uncertain = false;
+  log.tick(12).wait(wait);
+  KJ_REQUIRE(!io.worker && io.settlements == 1 && !log.activity().retainedAppends);
 }
 
 void discardedBudget(kj::WaitScope& wait) {
@@ -3269,6 +3381,9 @@ int main() {
   deletionDuringPublication(wait);
   fullBeforeDeletionTick(wait);
   unresolvedWorker(wait);
+  liveWorker(wait);
+  reuseAfterBarrier(wait);
+  pressureBeforeLookup(wait);
   discardedBudget(wait);
   flushBeforeDiscard(wait);
   deletedWorker(wait);

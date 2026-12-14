@@ -179,7 +179,8 @@ struct Stream {
   bool deleted = false, needsDiscard = false;
   // A worker may own a copy after the flush wait ends. Keep its
   // reservation, including across failed discard retries.
-  std::vector<Charge> workerCharges;
+  std::map<uint64_t, Charge> workerCharges;
+  std::optional<kj::ForkedPromise<void>> settling;
   std::optional<kj::ForkedPromise<void>> uploading;
   std::optional<kj::ForkedPromise<void>> trimming;
   std::optional<kj::ForkedPromise<void>> discarding;
@@ -358,6 +359,26 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
     return run(stream.discarding.emplace(nullptr), [&] { return retire(id, stream); });
   }
 
+  // Retry barriers left by a failed namespace read or disk operation.
+  // A registration alone proves nothing about a worker-owned copy.
+  kj::Promise<void> settleWorkers(const StreamId& id, Stream& stream) {
+    if (stream.settling) return stream.settling->addBranch();
+    return run(stream.settling.emplace(nullptr), [&] { return retryWorkers(id, stream); });
+  }
+
+  kj::Promise<void> retryWorkers(const StreamId& id, Stream& stream) {
+    KJ_DEFER(stream.settling.reset(); release(id, stream));
+    while (!stream.workerCharges.empty()) {
+      if (stream.deleted || !live(id.database.object.namespaceId)) {
+        co_await discardDeleted(id.position(0));
+        co_return;
+      }
+      auto n = stream.workerCharges.begin()->first;
+      co_await stream.pendingWrites.wrap(io.settleFailedAppend(id.position(n)));
+      stream.workerCharges.erase(n);
+    }
+  }
+
   void expire(uint64_t now, kj::Vector<kj::Promise<void>>& jobs) {
     if (!retained.count && !pendingDiscards) return;
     for (auto it = streams.begin(); it != streams.end();) {
@@ -369,10 +390,10 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
       if (stream.parts.empty() && stream.writing.empty() && stream.workerCharges.empty()) continue;
       // A deleted tenant may have only an unfinished append and no
       // journal row for the recovery scan. Return its budget on this tick.
-      bool deleted = false;
+      bool deleted = false, registered = false;
       try {
         auto status = io.namespaceState(id.database.object.namespaceId).status;
-        if (status == PartnerNamespace::REGISTERED) stream.workerCharges.clear();
+        registered = status == PartnerNamespace::REGISTERED;
         deleted = status == PartnerNamespace::MARKED_DELETED || status == PartnerNamespace::REMOVED;
       } catch (...) {
         // Keep an unverified partial until its ordinary timeout. A failed
@@ -388,13 +409,14 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
             discard(stream, attempt);
         }
       }
-      release(id, stream);
+      if (registered && !stream.workerCharges.empty()) jobs.add(settleWorkers(id, stream));
+      else release(id, stream);
     }
   }
 
   void release(const StreamId& id, Stream& stream) {
     if (!stream.parts.empty() || !stream.writing.empty() || stream.uploading ||
-        stream.trimming || stream.discarding || !stream.workerCharges.empty() || stream.users)
+        stream.trimming || stream.discarding || stream.settling || !stream.workerCharges.empty() || stream.users)
       return;
     streams.erase(id);
   }
@@ -449,6 +471,8 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
     ++stream.users;
     KJ_DEFER(--stream.users; release(id, stream));
     discardThrough(stream, stream.bucket);
+    // Never reuse a position while the previous worker can still write.
+    if (!stream.workerCharges.empty()) return PartnerReply{PartnerReply::FULL, {}};
     // A held record must still match the whole logical retry. Only
     // covered positions may be answered without retaining the payload.
     if (n <= stream.bucket) {
@@ -561,10 +585,10 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
 
   kj::Promise<PartnerReply> admitted(const StreamId& id, Stream& stream, uint64_t n, uint64_t now,
       bool prefixInBucket) {
-    bool unverified = false;
+    bool unsettled = false;
     KJ_DEFER(
-      if (unverified || stream.needsDiscard)
-        stream.workerCharges.emplace_back(std::move(stream.writing.at(n).charge));
+      if ((unsettled && !stream.deleted) || stream.needsDiscard)
+        stream.workerCharges.emplace(n, std::move(stream.writing.at(n).charge));
       stream.writing.erase(n);
       release(id, stream));
     PartnerReply reply{PartnerReply::INVALID, {}};
@@ -574,20 +598,27 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
     } catch (...) {
       failure = std::current_exception();
     }
-    // The disk may have copied even a rejected first write. Check for
-    // deletion before dropping either the settlement key or its charge,
-    // regardless of whether a tick has already discovered this stream.
+    // A failed lookup or a stalled disk barrier must not lose a full
+    // disk observation. Defer the scan before any cleanup can suspend.
+    if (reply.status == PartnerReply::FULL || (!failure && io.diskFull())) relievePressure();
     if (!stream.deleted && (failure || reply.status == PartnerReply::FULL)) {
-      // An inconclusive namespace check must leave a settlement key too.
-      unverified = true;
-      bool registered = live(id.database.object.namespaceId);
-      unverified = false;
-      if (!registered) co_await discardDeleted(id.position(0));
+      unsettled = true;
+      if (!live(id.database.object.namespaceId)) {
+        co_await discardDeleted(id.position(0));
+      } else {
+        try {
+          co_await stream.pendingWrites.wrap(io.settleFailedAppend(id.position(n)));
+        } catch (...) {
+          // Successful deletion also fences this worker and cancels
+          // its wait. Any other barrier failure retains the reservation.
+          if (!stream.deleted) throw;
+        }
+      }
+      unsettled = false;
     }
     if (stream.discarding) co_await stream.discarding->addBranch();
     KJ_REQUIRE(!stream.needsDiscard, "unsettled deleted write");
     if (failure && !stream.deleted) std::rethrow_exception(failure);
-    if (reply.status == PartnerReply::FULL || io.diskFull()) relievePressure();
     co_return reply;
   }
 
@@ -1038,15 +1069,13 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
       discardThrough(stream, UINT64_MAX);
       if (stream.discarding) {
         discards.add(stream.discarding->addBranch());
-      } else if (stream.needsDiscard || !stream.writing.empty() || !stream.workerCharges.empty()) {
-        if (stream.needsDiscard || !live(id.database.object.namespaceId)) {
-          discards.add(discardDeleted(id.position(0)));
-          continue;
-        }
-        stream.workerCharges.clear();
+      } else if (stream.needsDiscard || (!stream.writing.empty() && !live(id.database.object.namespaceId))) {
+        discards.add(discardDeleted(id.position(0)));
+        continue;
       }
       for (auto& [n, write] : stream.writing) writes.add(write.reply.addBranch());
-      release(id, stream);
+      if (!stream.discarding && !stream.workerCharges.empty()) discards.add(settleWorkers(id, stream));
+      else release(id, stream);
     }
     if (discards.size()) co_await kj::joinPromises(discards.releaseAsArray());
     co_await kj::joinPromises(writes.releaseAsArray());

@@ -141,6 +141,13 @@ public:
   // On rejection the disk outcome can be unknown. Subsequent
   // lookup and recover must see any durable write, including a lost reply.
   virtual kj::Promise<void> appendAndFlush(const Commit&, bool prefixInBucket, uint64_t nowMs) = 0;
+  // Settle a rejected append at this exact position, including worker
+  // copies. Wait for completion or fence it against later writes. Release
+  // all copies and expose any durable result to lookup and recover before
+  // returning success. Never discard a durable record. Idempotent even if
+  // the reply was lost. After a crash recover or fence outstanding work
+  // before exposing the journal. A failed barrier remains retryable.
+  virtual kj::Promise<void> settleFailedAppend(PartnerPosition) = 0;
   virtual kj::Promise<void> fenceAndFlush(Shard, Term) = 0;
   virtual bool fenced(const Shard&, Term) const = 0;
   // Permanent, node-wide and idempotent. Resolve only after the decision
