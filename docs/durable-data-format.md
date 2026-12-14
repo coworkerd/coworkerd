@@ -11,7 +11,9 @@ Ownership is kept per shard; data is kept per database. Every database has one d
 Three policies write these files (the numbers are defaults):
 
 - **Upload**: every 30 seconds, each database that was written gets one small log.
-- **Merge**: when replay selects 64 small logs or 32 MiB of them, the owner combines them into one merged log.
+- **Merge**: when replay selects at least 64 small logs or at least 32 MiB of them, the owner combines them
+  into one merged log unless a snapshot is also due. In that case publish the snapshot first and check
+  the thresholds again using only the remaining replay inputs (section 4.2).
 - **Snapshot**: when the logs a reader needs besides the snapshot reach max(database size, 4 MiB), a new snapshot is written.
 
 Four things keep the format stable:
@@ -423,6 +425,13 @@ alone does not qualify. Section 6.4 covers the protected owner's return.
 5. A partner's answer names the databases it holds or uploaded commits of. With enough answers the successor writes, for each object whose own database is among them, an alarm hint that is due at once, under its own term (section 11). It opens none of them now and keeps no list.
 6. Then it confirms its locator (section 11) and creates "open" for its own term. If that create finds "void", a newer successor has replaced it, and it steps back.
 7. Open a database only when a request or an alarm needs it. Verify its history and establish its cut (6.5) before serving. The size check in 4.1 may establish a sibling's cut without opening it for service. Takeover itself scans no object's facets.
+
+For example, a partner first receives commit 2 of a live database and
+restarts with proof that the bucket covers commit 1. A matching checksum
+for commit 1 gives no page size. Until the partner verifies that size, it must
+withhold the upload (section 8). It cannot send the first page of its
+`finish` answer while commit 2 still needs publication. If it proves the
+bucket already covers commit 2, it can settle that commit without another upload.
 
 The successor needs no database beforehand. It fetches no logs from partners and
 clears no node directory. If a step stops halfway, the next successor starts at step 1
