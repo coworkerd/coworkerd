@@ -115,9 +115,9 @@ std::set<std::string> environmentNames(const TenantOutbound& policy) {
 
 }  // namespace
 
-struct Dependencies::State {
-  explicit State(TenantAccess& catalog): catalog(catalog) {}
-  TenantAccess& catalog;
+struct Dependencies::State final: TenantAccess::WithdrawalObserver {
+  explicit State(TenantAccess& catalog): WithdrawalObserver(catalog) {}
+  using WithdrawalObserver::catalog;
 
   struct Caller {
     uint64_t revision;
@@ -141,11 +141,25 @@ struct Dependencies::State {
     uint64_t revision = 0;
     state::ComputationId computation{};
     // Starting or cancelling a recheck says nothing about the resident.
-    // Only completed observations and explicit eviction can fence a reply.
+    // A confirmed withdrawal fences even replies already captured by byId.
     uint64_t issued = 0, applied = 0, fenced = 0;
+
+    void invalidate(uint64_t through) noexcept {
+      fenced = through;
+      checked.reset();
+      for (auto& [caller, link] : callers) link->valid.reset();
+    }
   };
   std::map<std::string, std::shared_ptr<Caller>> callers;
   std::map<std::string, std::shared_ptr<Provider>> providers;
+
+  void withdrawn(const std::string& id) noexcept override {
+    if (auto it = providers.find(id); it != providers.end())
+      it->second->invalidate(it->second->issued);
+    // Local policies use the selected caller itself, without a reverse edge.
+    if (auto it = callers.find(id); it != callers.end() && it->second->provider == id)
+      it->second->valid.reset();
+  }
 
   bool current(const std::string& id, const std::shared_ptr<Caller>& link) const {
     auto it = callers.find(id);
@@ -215,10 +229,9 @@ struct Dependencies::State {
       uint64_t ticket, const Lookup& result) {
     if (ticket <= provider.fenced) return LookupError::STORAGE_UNAVAILABLE;
     if (auto error = std::get_if<LookupError>(&result)) {
-      if (*error == LookupError::NOT_FOUND || *error == LookupError::STORAGE_UNAVAILABLE) {
+      if (*error == LookupError::NOT_FOUND) {
         if (ticket < provider.applied) return LookupError::STORAGE_UNAVAILABLE;
-        provider.fenced = ticket;
-        if (*error == LookupError::NOT_FOUND) provider.checked.reset();
+        provider.invalidate(ticket);
       }
       return *error;
     }
@@ -239,8 +252,7 @@ struct Dependencies::State {
     provider.revision = m.revision;
     provider.computation = m.computation;
     if (m.status != "active") {
-      provider.fenced = ticket;
-      provider.checked.reset();
+      provider.invalidate(ticket);
       return m.status == "deleting" ? LookupError::NOT_FOUND : LookupError::STORAGE_UNAVAILABLE;
     }
     if (provider.checked.lock() != tenant) {
@@ -312,6 +324,10 @@ uint64_t Dependencies::validationCount(const std::string& id) const {
   return state->callers.at(id)->validations;
 }
 
+bool Dependencies::hasValidation(const std::string& id) const {
+  return state->callers.at(id)->valid.has_value();
+}
+
 std::vector<std::string> Dependencies::dependents(const std::string& id) const {
   std::vector<std::string> result;
   if (auto it = state->providers.find(id); it != state->providers.end()) {
@@ -334,10 +350,7 @@ kj::Promise<void> Dependencies::refresh(std::string id) {
 
 void Dependencies::evicted(const std::string& id) {
   state->detach(id);
-  if (auto it = state->providers.find(id); it != state->providers.end()) {
-    it->second->fenced = it->second->issued;
-    it->second->checked.reset();
-  }
+  state->withdrawn(id);
 }
 
 }  // namespace coworkerd::catalog

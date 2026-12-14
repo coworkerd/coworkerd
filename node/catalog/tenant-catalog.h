@@ -88,14 +88,43 @@ public:
       std::span<const Tenant> candidates) const = 0;
 };
 
-// Namespace ownership and outbound resolution need only lookup and pins.
-// Their tests can substitute these operations without linking the catalog.
+// Namespace ownership and outbound resolution can substitute these
+// operations without linking the catalog.
 class TenantAccess {
 public:
+  TenantAccess() = default;
+  TenantAccess(const TenantAccess&) = delete;
+  TenantAccess& operator=(const TenantAccess&) = delete;
   virtual ~TenantAccess() = default;
   virtual kj::Promise<Lookup> byId(std::string tenantId) = 0;
   virtual void pin(const Tenant&) = 0;
   virtual void unpin(std::string tenantId) = 0;
+
+  // The catalog outlives its observers. On this event loop a withdrawal
+  // invalidates local results synchronously. No I/O, catalog reentry or
+  // subscription changes from the callback. Recompute afterwards (§7.2).
+  class WithdrawalObserver {
+  protected:
+    explicit WithdrawalObserver(TenantAccess& catalog): catalog(catalog) {
+      catalog.observers.push_back(this);
+    }
+    ~WithdrawalObserver() { std::erase(catalog.observers, this); }
+    WithdrawalObserver(const WithdrawalObserver&) = delete;
+    WithdrawalObserver& operator=(const WithdrawalObserver&) = delete;
+    TenantAccess& catalog;
+
+  private:
+    friend class TenantAccess;
+    virtual void withdrawn(const std::string& tenantId) noexcept = 0;
+  };
+
+protected:
+  void notifyWithdrawal(const std::string& id) noexcept {
+    for (auto* observer : observers) observer->withdrawn(id);
+  }
+
+private:
+  std::vector<WithdrawalObserver*> observers;
 };
 
 class TenantCatalog: public TenantAccess {

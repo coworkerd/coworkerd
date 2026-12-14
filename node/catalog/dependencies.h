@@ -48,8 +48,10 @@ public:
   // caller never changes. TenantAccess shares cold provider loads.
   kj::Promise<ResolvedTenants> resolve(Tenant source);
   std::vector<std::string> dependents(const std::string& providerId) const;
-  // After the catalog applies a change or a periodic recheck, recompute
-  // this provider's loaded dependents. Uncertain reads fail the promise.
+  // The catalog synchronously invalidates pending reads and cached
+  // validations on withdrawal. After a change or periodic recheck, call
+  // refresh to recompute this provider's loaded dependents. Uncertain
+  // reads fail the promise without withdrawing a verified provider.
   kj::Promise<void> refresh(std::string providerId);
   // Drop the outgoing attachment when a caller leaves or is replaced.
   // Provider eviction also fences its pending reads. Other loaded callers
@@ -59,6 +61,7 @@ public:
 private:
   friend struct DependenciesTest;
   uint64_t validationCount(const std::string& caller) const;
+  bool hasValidation(const std::string& caller) const;
   struct State;
   std::unique_ptr<State> state;
 };

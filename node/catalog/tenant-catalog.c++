@@ -103,12 +103,15 @@ public:
 }  // namespace
 
 struct TenantCatalog::State {
+  TenantCatalog& catalog;
   CatalogSource& source;
   CatalogLimits limits;
   const ContentGraph& graph;
   std::string defaultHost;
-  State(CatalogSource& source, CatalogLimits limits, std::string defaultHost, const ContentGraph& graph)
-      : source(source), limits(limits), graph(graph), defaultHost(catalogHost(std::move(defaultHost))) {}
+  State(TenantCatalog& catalog, CatalogSource& source, CatalogLimits limits,
+      std::string defaultHost, const ContentGraph& graph)
+      : catalog(catalog), source(source), limits(limits), graph(graph),
+        defaultHost(catalogHost(std::move(defaultHost))) {}
 
   Cursor cursor;
   struct Progress {
@@ -172,6 +175,7 @@ struct TenantCatalog::State {
   void withdraw(Resident& item) {
     forgetClaims(item);
     item.unavailable = true;
+    catalog.notifyWithdrawal(item.tenant->manifest.tenantId);
   }
 
   void invalidRegistration(const Manifest& manifest, const Binding& binding) {
@@ -195,6 +199,7 @@ struct TenantCatalog::State {
     auto it = residents.find(id);
     if (it == residents.end()) return;
     forgetClaims(it->second);
+    catalog.notifyWithdrawal(it->first);
     if (it->second.position != lru.end()) lru.erase(it->second.position);
     residents.erase(it);
   }
@@ -900,7 +905,7 @@ struct TenantCatalog::State {
 
 TenantCatalog::TenantCatalog(CatalogSource& source, CatalogLimits limits, std::string defaultHost,
     const state::ContentGraph& graph)
-    : state(std::make_unique<State>(source, limits, std::move(defaultHost), graph)) {
+    : state(std::make_unique<State>(*this, source, limits, std::move(defaultHost), graph)) {
   KJ_REQUIRE(limits.maxTenants > 0 && limits.windowMs > 0, "invalid tenant catalog limits");
 }
 

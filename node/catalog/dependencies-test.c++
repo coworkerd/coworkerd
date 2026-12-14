@@ -15,6 +15,9 @@ struct DependenciesTest {
   static uint64_t validations(const Dependencies& deps, const std::string& caller) {
     return deps.validationCount(caller);
   }
+  static bool checked(const Dependencies& deps, const std::string& caller) {
+    return deps.hasValidation(caller);
+  }
 };
 }  // namespace coworkerd::catalog
 
@@ -87,6 +90,7 @@ Tenant policy(std::string id = "p", uint64_t revision = 1) {
 }
 
 struct Fake final: TenantAccess {
+  using TenantAccess::notifyWithdrawal;
   std::map<std::string, Lookup> results;
   std::map<std::string, size_t> calls, loads;
   std::map<std::string, Tenant> residents;
@@ -176,6 +180,8 @@ void selection(kj::WaitScope& wait) {
   auto selected = deps.resolve(self);
   check(selected.poll(wait), "a local policy waited for its own tenant");
   pair(selected.wait(wait), self, self);
+  catalog.notifyWithdrawal("a");
+  check(!DependenciesTest::checked(deps, "a"), "local policy kept a withdrawn verdict");
   local.manifest.revision++;
   local.manifest.workers.at("policy").active.reset();
   refused(deps.resolve(local.get()).wait(wait), LookupError::NOT_FOUND);
@@ -492,35 +498,136 @@ void delayed(kj::WaitScope& wait) {
   pair(deps.resolve(b).wait(wait), b, current);
 }
 
+// Exercise the real catalog's two withdrawal paths. Only storage and
+// delivery of the captured byId result are controlled by the test.
+struct Store final: CatalogSource {
+  std::map<std::string, Tenant> views{{"default", caller("default", 1, "")},
+      {"a", caller("a")}, {"b", caller("b")}, {"p", policy()}};
+  bool oversized = false;
+  uint64_t monotonicMs() const override { return 0; }
+  kj::Promise<std::optional<Claim>> latest(std::string) override { return std::optional<Claim>{}; }
+  kj::Promise<std::optional<Manifest>> read(std::string id) override {
+    if (id == "p" && oversized) {
+      auto error = KJ_EXCEPTION(FAILED, "oversized live head");
+      error.setDetail(OVERSIZED_HEAD_DETAIL, kj::heapArray(kj::str(2).asBytes()));
+      throw kj::mv(error);
+    }
+    if (!views.contains(id)) return std::optional<Manifest>{};
+    return std::optional(views.at(id)->manifest);
+  }
+  kj::Promise<std::optional<NamespaceRegistration>> registration(std::string) override {
+    return std::optional<NamespaceRegistration>{};
+  }
+  kj::Promise<std::vector<CodeObject>> content(const Manifest& manifest) override {
+    return *views.at(manifest.tenantId)->content;
+  }
+  bool matchesDefinition(const Manifest& m, const CodeObject& o) const override {
+    return state::matchesDefinition(m, o);
+  }
+  Tenant selectRoute(std::string_view, std::string_view, std::span<const Tenant>) const override {
+    return {};
+  }
+};
+
+struct DelayedCatalog final: TenantCatalog {
+  using TenantCatalog::TenantCatalog;
+  size_t lookups = 0;
+  kj::Promise<void>* gate = nullptr;
+  kj::Promise<Lookup> byId(std::string id) override {
+    ++lookups;
+    auto result = co_await TenantCatalog::byId(id);
+    if (id == "p" && gate) {
+      auto pending = kj::mv(*gate);
+      gate = nullptr;
+      co_await pending;
+    }
+    co_return result;
+  }
+};
+
 void withdrawnProvider(kj::WaitScope& wait) {
   for (bool recoverFirst : {false, true}) {
-    Fake catalog;
+    Store store;
+    ManifestContentGraph graph;
+    DelayedCatalog catalog(store, {4, 20, 100, 100, 1000, 100}, "base.test", graph);
+    catalog.start({}).wait(wait);
     Dependencies deps(catalog);
-    auto a = caller("a"), b = caller("b"), old = policy(), later = policy("p", 3);
-    catalog.results["p"] = old;
-    catalog.residents = {{"a", a}, {"b", b}};
+    auto get = [&](std::string id) { return std::get<Tenant>(catalog.byId(id).wait(wait)); };
+    auto change = [&](uint64_t revision) {
+      return catalog.refresh({{{"0000000000000001", revision}}, {Change{{{"p", revision}}, {}, {}}}, false});
+    };
+    auto a = get("a"), b = get("b"), old = get("p");
     auto held = pair(deps.resolve(a).wait(wait), a, old);
-    auto gate = catalog.delay("p");
+    auto gate = kj::newPromiseAndFulfiller<void>();
+    catalog.gate = &gate.promise;
     auto pending = deps.resolve(a);
-    check(!pending.poll(wait), "A did not capture P1");
-    // A proved oversized P2 withdraws P1 without evicting it. The earlier
-    // captured answer has not yet reached the resolver.
-    catalog.results["p"] = LookupError::STORAGE_UNAVAILABLE;
+    check(!pending.poll(wait) && !catalog.gate && DependenciesTest::checked(deps, "a"),
+        "A did not capture P1");
+    store.oversized = true;
+    auto lookups = catalog.lookups;
+    bool failed = false;
+    try {
+      change(2).wait(wait);
+    } catch (const kj::Exception&) {
+      failed = true;
+    }
+    check(failed && catalog.loadedIds().size() == 4 && catalog.lookups == lookups &&
+        !DependenciesTest::checked(deps, "a") && DependenciesTest::validations(deps, "a") == 1,
+        "in-place withdrawal must invalidate without lookup or recomputation");
     auto fresh = deps.resolve(b);
     check(fresh.poll(wait), "B waited behind an answer captured before withdrawal");
     refused(fresh.wait(wait), LookupError::STORAGE_UNAVAILABLE);
+    Tenant later;
     auto recover = [&] {
-      catalog.results["p"] = later;
+      store.oversized = false;
+      store.views["p"] = policy("p", 3);
+      change(3).wait(wait);
+      later = get("p");
+      check(later->manifest.revision == 3, "P3 did not publish");
       deps.refresh("p").wait(wait);
+      check(DependenciesTest::validations(deps, "a") == 2 &&
+          DependenciesTest::validations(deps, "b") == 1, "recovery skipped a dependent");
       pair(deps.resolve(b).wait(wait), b, later);
     };
     if (recoverFirst) recover();
-    gate->fulfill();
+    gate.fulfiller->fulfill();
     refused(pending.wait(wait), LookupError::STORAGE_UNAVAILABLE);
     if (!recoverFirst) recover();
     pair(deps.resolve(a).wait(wait), a, later);
+    store.views.erase("p");
+    change(4).wait(wait);
+    check(catalog.loadedIds().size() == 3 && !DependenciesTest::checked(deps, "a") &&
+        !DependenciesTest::checked(deps, "b"), "removing a provider kept a cached verdict");
+    refused(deps.resolve(a).wait(wait), LookupError::NOT_FOUND);
     pair(held, a, old);
   }
+}
+
+void uncertainProvider(kj::WaitScope& wait) {
+  Fake catalog;
+  Dependencies deps(catalog);
+  auto a = caller("a"), p = policy();
+  catalog.residents["a"] = a;
+  catalog.results["p"] = p;
+  pair(deps.resolve(a).wait(wait), a, p);
+  auto gate = catalog.delay("p");
+  auto pending = deps.resolve(a);
+  check(!pending.poll(wait), "verified read did not stall");
+  catalog.failures.insert("p");
+  bool failed = false;
+  try {
+    deps.refresh("p").wait(wait);
+  } catch (const kj::Exception&) {
+    failed = true;
+  }
+  check(failed && DependenciesTest::checked(deps, "a"), "inconclusive read withdrew the provider");
+  gate->fulfill();
+  pair(pending.wait(wait), a, p);
+  catalog.failures.clear();
+  catalog.notifyWithdrawal("p");
+  check(!DependenciesTest::checked(deps, "a"), "withdrawal returned before invalidation");
+  deps.refresh("p").wait(wait);
+  check(DependenciesTest::validations(deps, "a") == 2, "reloaded snapshot reused its withdrawn verdict");
 }
 
 void obsoletePin(kj::WaitScope& wait) {
@@ -720,6 +827,7 @@ int main() {
   kj::EventLoop loop;
   kj::WaitScope wait(loop);
   withdrawnProvider(wait);
+  uncertainProvider(wait);
   obsoletePin(wait);
   unchangedRecheck(wait);
   lateSelection(wait);
