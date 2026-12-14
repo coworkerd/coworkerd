@@ -153,6 +153,60 @@ void switching(kj::WaitScope& wait) {
   }
 }
 
+// A store answer removes the only scanned record while another commit
+// takes its place. A count comparison would see no change. Its late disk
+// completion must reach the old uploader before the new limit takes effect.
+void rolling(kj::WaitScope& wait) {
+  constexpr uint64_t peer = 9000;
+  auto next = ltxBlockEncoder({3, 0}, owner.bound(4096, 2).value() - 1);
+  expect(PublicationPolicy(owner).fits(peer, 8600, 4096, 8240) &&
+      !PublicationPolicy(next).fits(peer, 8600, 4096, 8240), "wrong one-byte boundary");
+  uint64_t revision = 1;
+  bool admission = true, first = true, inflight = false, late = false, installed = false;
+  auto scan = kj::newPromiseAndFulfiller<void>();
+  auto flush = kj::newPromiseAndFulfiller<void>();
+  auto answer = kj::newPromiseAndFulfiller<void>();
+  PublicationSwitch gate{
+    [&] { return revision; },
+    [&](PublicationSwitch::Check check) -> kj::Promise<bool> {
+      expect(first && check(4300, 4096, 4120, false), "wrong scanned commit");
+      co_await scan.promise;
+      co_return true;
+    },
+    [&] { admission = false; },
+    [&]() -> kj::Promise<void> {
+      co_await flush.promise;
+      expect(!admission && inflight && !first, "lost admitted write");
+      inflight = false;
+      late = true;
+      ++revision;
+    },
+    [&]() -> kj::Promise<void> {
+      expect(late && !inflight, "drained before old flush");
+      co_await answer.promise;
+      late = false;
+      ++revision;
+    },
+    [&] { return !first && !inflight && !late; },
+    [&](PublicationPolicy, uint64_t bound) {
+      expect(bound == peer && !admission && !first && !inflight && !late, "cut over before drain");
+      installed = true;
+    }};
+  auto switchOver = gate.change(PublicationPolicy(next), peer);
+  expect(!switchOver.poll(wait) && admission, "no concurrent scan");
+  inflight = true;
+  ++revision;
+  first = false;
+  ++revision;
+  scan.fulfiller->fulfill();
+  expect(!switchOver.poll(wait) && !admission && !installed, "skipped the changed inventory");
+  flush.fulfiller->fulfill();
+  expect(!switchOver.poll(wait) && late && !installed, "forgot old writer");
+  answer.fulfiller->fulfill();
+  switchOver.wait(wait);
+  expect(installed, "never changed policy");
+}
+
 void allWriters() {
   constexpr uint64_t wal = 4096 + 24;
   CommitEncoder larger{request + 1, [](uint32_t, uint64_t) -> std::optional<uint64_t> { return request + 1; }};
@@ -187,4 +241,5 @@ int main() {
   kj::EventLoop loop;
   kj::WaitScope wait(loop);
   switching(wait);
+  rolling(wait);
 }
