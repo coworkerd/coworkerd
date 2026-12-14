@@ -153,9 +153,18 @@ bool matches(const Registration& a, const Registration& b) {
       a.shards == b.shards && a.createdUnixMs == b.createdUnixMs;
 }
 
+// The mark may itself retire between reading the registration and
+// checking deletion. Its absence only helps if the same record remains.
+kj::Promise<bool> stillLive(NamespaceReader& store, const Registration& observed) {
+  if (co_await store.deleted(observed.namespaceId)) co_return false;
+  auto current = co_await store.registration(observed.namespaceId);
+  co_return current && matches(*current, observed);
+}
+
 kj::Promise<void> replaceRegistration(NamespaceStore& store, Manifest& manifest, Registration& entry) {
   Registration fresh{store.randomId(), entry.tenantId, entry.kind, entry.shards, nowUnixMs()};
-  KJ_REQUIRE(fresh.namespaceId != entry.namespaceId && (co_await store.registerOnce(fresh)),
+  KJ_REQUIRE(fresh.namespaceId != entry.namespaceId && !(co_await store.deleted(fresh.namespaceId)) &&
+      (co_await store.registerOnce(fresh)),
       "replacement namespace id already in use");
   replaceNamespace(manifest, entry.namespaceId, fresh.namespaceId);
   entry = std::move(fresh);
@@ -181,7 +190,8 @@ kj::Promise<void> registerNew(TenantStorage& storage, NamespaceStore& store, con
     const auto& source = db.restore->sourceNamespaceId;
     auto found = co_await store.registration(source);
     KJ_REQUIRE(found.has_value() && found->namespaceId == source && found->tenantId == base.tenantId &&
-        found->kind == Registration::DATABASE && source != db.id, "invalid restore source");
+        found->kind == Registration::DATABASE && source != db.id && (co_await stillLive(store, *found)),
+        "invalid restore source");
   }
   for (auto& entry: edit.registrations) {
     auto it = wanted.find(entry.namespaceId);
@@ -196,12 +206,20 @@ kj::Promise<void> registerNew(TenantStorage& storage, NamespaceStore& store, con
       // for. A new base needs a distinct introduction even if Edit
       // returns the same registration and the old one is still young.
       co_await replaceRegistration(store, edit.manifest, entry);
-    } else if (mode != Preparation::FIRST || !(co_await store.registerOnce(entry))) {
+    } else if (mode == Preparation::FIRST) {
+      // A cancelled preparation may have left the same candidate behind.
+      // It belongs to another proposal. Never issue its registration again.
+      auto previous = co_await store.registration(entry.namespaceId);
+      if (previous) {
+        KJ_REQUIRE(matches(*previous, entry), "namespace id already in use");
+        co_await replaceRegistration(store, edit.manifest, entry);
+      } else {
+        KJ_REQUIRE(!(co_await store.deleted(entry.namespaceId)) && (co_await store.registerOnce(entry)),
+            "namespace id already in use");
+      }
+    } else {
       auto found = co_await store.registration(entry.namespaceId);
       KJ_REQUIRE(found.has_value() && matches(*found, entry), "invalid pending registration");
-      // Interrupted preparation can leave the same registration behind
-      // without ever dispatching a create. It belongs to that proposal.
-      if (mode == Preparation::FIRST) co_await replaceRegistration(store, edit.manifest, entry);
     }
     for (;;) {
       auto age = co_await storage.ageMs(NamespaceKey{entry.namespaceId, false});
@@ -212,7 +230,7 @@ kj::Promise<void> registerNew(TenantStorage& storage, NamespaceStore& store, con
       KJ_REQUIRE(mode != Preparation::RETRY, "uncertain create with an expired registration");
       co_await replaceRegistration(store, edit.manifest, entry);
     }
-    KJ_REQUIRE(!(co_await store.deleted(entry.namespaceId)), "namespace is deleted");
+    KJ_REQUIRE(co_await stillLive(store, entry), "new namespace unavailable");
   }
 }
 
@@ -286,7 +304,7 @@ kj::Promise<std::set<std::string>> invalidRegistrations(NamespaceStore& store, c
     auto found = co_await store.registration(entry.namespaceId);
     // A failed read propagates. Only a definite miss, mismatch or
     // permanent mark warrants withdrawing this exact id.
-    if (!found || !matches(*found, entry) || (co_await store.deleted(entry.namespaceId))) {
+    if (!found || !matches(*found, entry) || !(co_await stillLive(store, entry))) {
       invalid.insert(entry.namespaceId);
     }
   }

@@ -581,8 +581,8 @@ Revision addVersion(const Manifest& base) {
 
 Revision deploy(const Manifest& base) {
   auto r = addVersion(base);
-  r.manifest.databases["db"] = {{nsId, base.revision + 1, "active", 1}, {}};
-  r.registrations.push_back({nsId, base.tenantId, NamespaceRegistration::DATABASE, 1, 9});
+  r.manifest.databases["db"] = {{nsId, base.revision + 1, "active", 1024}, {}};
+  r.registrations.push_back({nsId, base.tenantId, NamespaceRegistration::DATABASE, 1024, 9});
   r.manifest.hostnames[host] = {"request", 0};
   r.claims.push_back({host, base.tenantId, "request", 0});
   return r;
@@ -654,7 +654,15 @@ void rejects(kj::WaitScope& wait) {
     auto& db = r.manifest.databases.at("db");
     db.status = "restoring";
     db.restore = RestoreIntent{source, int64_t{8}, {}};
-    b.namespaces[source] = {source, "b", NamespaceRegistration::DATABASE, 1, 8};
+    b.namespaces[source] = {source, "b", NamespaceRegistration::DATABASE, 1024, 8};
+  });
+  reject([](auto& b, auto& r) {
+    auto source = std::string(64, 'd');
+    auto& db = r.manifest.databases.at("db");
+    db.status = "restoring";
+    db.restore = RestoreIntent{source, int64_t{8}, {}};
+    b.namespaces[source] = {source, "a", NamespaceRegistration::DATABASE, 1024, 8};
+    b.deletedNamespaces.insert(source);
   });
   reject([](auto&, auto& r) { r.claims.clear(); });
   reject([](auto&, auto& r) { r.claims.front().number = "other"; });
@@ -889,8 +897,8 @@ void refreshRegistrations(kj::WaitScope& wait) {
     Client c(b);
     auto edit = [&](auto& base) {
       auto r = deploy(base);
-      r.manifest.workers["w"].namespaces["class"] = {classId, 2, "active", 64};
-      r.registrations.push_back({classId, "a", NamespaceRegistration::CLASS, 64, 9});
+      r.manifest.workers["w"].namespaces["class"] = {classId, 2, "active", 1024};
+      r.registrations.push_back({classId, "a", NamespaceRegistration::CLASS, 1024, 9});
       b.ages[age] = 50;
       b.ages[key(NamespaceKey{classId, false})] = 51;
       return r;
@@ -905,7 +913,7 @@ void refreshRegistrations(kj::WaitScope& wait) {
     auto db = m.databases.at("db").id;
     auto cls = m.workers.at("w").namespaces.at("class").id;
     check((db == nsId) == !slow && cls != classId && b.namespaces.contains(nsId) && b.namespaces.contains(classId) &&
-        b.namespaces.at(cls).shards == 64 && b.namespaces.at(db).kind == NamespaceRegistration::DATABASE &&
+        b.namespaces.at(cls).shards == 1024 && b.namespaces.at(db).kind == NamespaceRegistration::DATABASE &&
         c.namespaces.allocations == (slow ? 2 : 1), "did not replace expired registrations throughout proposal");
   }
 
@@ -945,7 +953,10 @@ void interruptedRegistration(kj::WaitScope& wait) {
   check(!attempt && b.namespaces.contains(nsId), "wrong boundary before dispatch");
   c.io.before = nullptr;
   auto done = c.store.commit("a", deploy, attempt).wait(wait);
-  check(std::get<Manifest>(done).databases.at("db").id != nsId && b.namespaces.size() == 2,
+  auto writes = std::count_if(c.io.steps.begin(), c.io.steps.end(), [](const Step& op) {
+    return op.write && op.name == key(NamespaceKey{nsId, false});
+  });
+  check(writes == 1 && std::get<Manifest>(done).databases.at("db").id != nsId && b.namespaces.size() == 2,
       "bound a previous registration to a different proposal");
 }
 
@@ -992,6 +1003,37 @@ void namespaceRebase(kj::WaitScope& wait) {
         attempt->bytes == bytes && Storage::bytesOf(b.history.at("a").at(3)) == bytes,
         "retry of recomputed proposal changed namespace id or bytes");
   }
+}
+
+void retiredRegistration(kj::WaitScope& wait) {
+  for (bool fresh: {true, false}) {
+    BucketFacts b;
+    b.seed(initial("a"));
+    Client c(b);
+    auto id = fresh ? nsId : std::string(64, '1');
+    b.deletedNamespaces.insert(id);
+    if (!fresh) b.ages[key(NamespaceKey{nsId, false})] = 51;
+    fails(c.commit("a", deploy), wait);
+    check(!b.namespaces.contains(id) && b.history.at("a").size() == 1, "registered an id with a deletion mark");
+  }
+
+  BucketFacts b;
+  b.seed(initial("a"));
+  Client c(b);
+  c.storage.afterCreate = [&] {
+    if (b.history.at("a").size() != 2) return;
+    b.deletedNamespaces.insert(nsId);
+    c.io.before = [&](const Step& op) {
+      // Both records retire while the reader holds an older positive registration.
+      if (op.name == key(NamespaceKey{nsId, true})) {
+        b.namespaces.erase(nsId);
+        b.deletedNamespaces.erase(nsId);
+      }
+    };
+  };
+  fails(c.commit("a", deploy), wait);
+  check(b.history.at("a").at(3).databases.empty() && b.claims[host].empty() && b.changes.size() == 1,
+      "registration retired during mark lookup was accepted as live");
 }
 
 void registrationFactsAfterCommit(kj::WaitScope& wait) {
@@ -1129,8 +1171,8 @@ void deletionDuringRepair(kj::WaitScope& wait) {
           b.seed(released);
           ++released.revision;
           auto newId = std::string(64, 'e');
-          b.namespaces[newId] = {newId, "a", NamespaceRegistration::DATABASE, 1, 20};
-          released.databases["db"] = {{newId, released.revision, "active", 1}, {}};
+          b.namespaces[newId] = {newId, "a", NamespaceRegistration::DATABASE, 1024, 20};
+          released.databases["db"] = {{newId, released.revision, "active", 1024}, {}};
           b.seed(released);
           c.io.before = nullptr;
           fails(c.store.commit("a", [](auto&) -> Revision { KJ_UNREACHABLE; }, original), wait);
@@ -1152,8 +1194,8 @@ void interruptedNamespaceRepair(kj::WaitScope& wait) {
   };
   auto add = [](const Manifest& base) {
     Revision r{base};
-    r.manifest.workers["w"].namespaces["class"] = {nsId, 2, "active", 64};
-    r.registrations.push_back({nsId, "a", NamespaceRegistration::CLASS, 64, 9});
+    r.manifest.workers["w"].namespaces["class"] = {nsId, 2, "active", 1024};
+    r.registrations.push_back({nsId, "a", NamespaceRegistration::CLASS, 1024, 9});
     return r;
   };
   std::optional<Publication> attempt;
@@ -2057,6 +2099,7 @@ int main() {
   namespaceRebase(wait);
   interruptedRegistration(wait);
   registrationFactsAfterCommit(wait);
+  retiredRegistration(wait);
   conflicts(wait);
   claimRaces(wait);
   delayedClaims(wait);
