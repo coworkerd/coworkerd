@@ -595,13 +595,6 @@ struct Ledger {
 
 }  // namespace
 
-PendingLimits defaultPendingLimits(uint64_t confirmTimeoutMs) {
-  // Large batches can fill the byte limit before partners flush them.
-  // Bursts of tiny writes hit count first. A single unconfirmed commit
-  // during an outage hits age when the confirmation timeout elapses.
-  return {128ull << 20, 1024, confirmTimeoutMs};
-}
-
 std::unique_ptr<NodeUploadBudget> makeNodeUploadBudget(uint64_t limitBytes) {
   return std::make_unique<UploadBudget>(limitBytes);
 }
