@@ -240,6 +240,12 @@ the write limit falls. Both budgets default to 8 MiB.
    directory when that hint is absent or names a sequence that does not exist, and never by reading one sequence
    after another from the first. Claims are never removed (section 6.2), so a claim that was read is the one
    created under its sequence. The name `current` is not a sequence.
+   Observing a new claim also invalidates a cached miss for that hostname
+   immediately, even when the claim turns up while loading a tenant by id.
+   For example, a request for H is waiting for the path tenant. A load of
+   red by id finds H's first claim and pauses before confirming red's
+   manifest. Neither the waiting request nor a new request may use the
+   cached miss to dispatch. A failed confirmation cannot revive that miss.
 4. A namespace exists when it has a registration and no deleted mark. A registration never changes.
 5. A version's identity is the hash of its definition. Whoever reads a definition, a package directory or a
    module checks its hash.
@@ -827,6 +833,12 @@ a different name and a fresh destination. Refuse a late retry for the old
 name whether the id is free or held by that other request. Never return the
 other destination. Once step 5 frees the name, an identical request with a
 free id creates a new destination. Retries of that request share that destination.
+
+If `current` still names revision 9 after revision 10 commits, follow
+section 5 through revision 10 before accepting a receipt. If 10 keeps
+the same live receipt, the retry can succeed even after the source point
+expires. If 10 marks the destination deleting, the receipt in 9 cannot
+authorize success.
 
 After the namespace checks and before authorizing a copy, read the live
 manifest under section 5 and verify the same reservation again. Activation

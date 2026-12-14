@@ -102,6 +102,8 @@ Reading needs only a listing of the database's directory.
 These seven rules are the whole meaning of the format. Who wrote a file, when, and through how many merges is of no concern to a reader.
 
 The rules are applied to one state of the directory, and a listing in pages is not one moment. An owner's read is settled by its own cut marker (6.5). A reader that holds no term of the database, such as a restore or a tool, reads from a listing only when a second listing, started after the first ended, shows the same names, and lists again otherwise.
+Compare the names across the two complete listings. Page boundaries may
+differ. Restore also checks validators and modification times (section 4.2).
 
 ## 4. Writing
 
@@ -457,6 +459,11 @@ with a newer term. A partner repeats its answer from its records. A database sta
 on that list until the owner's notice covers it or a later term of the shard is open
 (4.1). A successor that stops after step 6 leaves its hints for the next owner.
 
+If publication of the same commit is proven while a partner checks its
+predecessor, a late read cannot trigger a second upload or shorten the
+time the database stays in the answer. If namespace deletion is proven
+instead, reclaim the records without a vote under section 10.
+
 Asking one term's partners suffices because section 6.1 carries the publication
 obligation for every live database through each handover. For a permanently deleted
 facet, the exact mark and durable settlement take the place of publication for that
@@ -561,6 +568,11 @@ Once deletion is proven under section 10, settle the records locally even during
 recovery. Departure need not wait for removal of the registration.
 
 A node leaving for good first closes admission to partner appends for all shards. Admission stays closed across restarts. It settles every append it already admitted, then meets section 6.1 for every live namespace, including records held for other owners. For a deleted namespace it completes local reclamation instead (section 10). Only after this work and the releases for its live shards does it create the retirement record. It keeps admission closed even if the reply is lost.
+
+When a departing partner notifies an owner, a delayed reply must not
+hold up recovery of a missing predecessor page size (section 6.3).
+The partner can start that read while the reply is pending. Retirement
+still waits for settlement.
 
 For an unreachable node the operator first prevents the node from running or restarting under that id, then waits for all its membership leases to expire (6.5). The exclusion stays in force through any uncertain outcome, until retirement is durable and startup rejects the id. Without that guarantee the successor keeps waiting. The loss of data described in 6.3 remains possible.
 
