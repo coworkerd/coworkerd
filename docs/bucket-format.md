@@ -865,11 +865,12 @@ reconciles all its pages in this order.
    observations at the same `updatedAtUnixMs` once. If counts disagree at the
    latest timestamp and no replacement resolves that tenant, read the
    authoritative hour again. Collect the proof for all remaining legacy counts.
-2. After the last page and any rereads, list the node's retention markers as
-   above and check the current bound, even if the node has left. Suppress the
-   entire hour if it precedes that bound. Keep the hour at the bound. If the
-   check fails, report an incomplete result and deliver no counts for that
-   node and hour.
+2. Start listing the node's retention markers only after the last page and
+   any rereads. Waiting until then for the reply to an earlier listing can
+   miss a marker published between pages. Check the current bound as above,
+   even if the node has left. Suppress the entire hour if it precedes that
+   bound. Keep the hour at the bound. If the check fails, report an incomplete
+   result and deliver no counts for that node and hour.
 3. For a retained hour, an unresolved tie or a legacy count without proof
    makes the result incomplete. Deliver no counts for that node and hour,
    even as unverified values. Seed no replacement from uncertain evidence.
@@ -880,6 +881,11 @@ replace X with 6 and then 7. While the hour remains in retention, the summing
 visitor receives 7 for X and 4 for Y in every page order. If a scan sees 6
 and a sweep expires the hour and deletes 7 before the next page, the final
 bound check suppresses both X and Y. A check before paging could return 6.
+
+For a tenant's hourly total, check each contributing node against its own
+bound. Suppose A recorded 5 and B recorded 7 for the same UTC hour. Before
+the query starts, B seals the hour but has yet to delete its row. If A keeps
+the hour throughout the query, the total is 5 in either listing order.
 
 The source may revisit pages or set candidates aside by node, hour and tenant.
 It must state how much it holds during reconciliation and when ordinary traffic
