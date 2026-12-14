@@ -82,20 +82,21 @@ The rules are applied to one state of the directory, and a listing in pages is n
 
 ### 4.1 The path of a commit
 
+For choosing partners, the moment of term creation is dispatch of the conditional create.
+After any queueing, immediately before sending, check the proposal against the last complete
+bucket membership read in shard order, including epochs and protected restarts and excluding
+retired ids. On a partner change also recheck reachability and each return's continuous
+interval (6.3). Refuse a mismatch or uncertainty. A later join leaves the winning list and
+count intact even if it precedes acceptance. Fill any missing slots under 6.3.
+
 - A write that will be refused is refused before it commits: over quota, object too large, commit too large. A refused request has certainly not written.
 - A commit is first written on the owner's own disk.
 - The owner sends it to the shard's partner nodes. The record carries the term, the commit number, the commit's wall-clock time and the database checksum before and after it.
 - A partner writes the record to its own disk and answers only after it is flushed (several records may share one flush). The answer is cumulative: "I hold everything up to this number". When enough partners have answered, the commit is confirmed and the request is answered. A partner has a position for each database in a term: the number up to which it holds the records or was told that they are in the bucket. It takes a record only when it is the next one after that position, or when it lies beyond it and says that everything of the database before it is in the bucket. A database's first record in a term says so, and a later one does when the owner knows every commit before it to be uploaded; the partner then counts everything before such a record as uploaded. A repeat at or below the position never advances it (4.3). Any other record the partner does not keep: it says where it stands, and the owner sends from there. So what a partner has still to upload of a database in a term has no gaps, and what lies before it was in the bucket when it was sent.
 - The number of partners follows the size of the cluster: none for 1 node, 1 for 2, 2 for 3, 3 for 4 and more; it can be configured higher. The owner waits for the answers of half the partners, rounded up: 2 of 3, 1 of 1 or 2; without partners the owner confirms after its own flush.
 - These figures are defaults. In 0.7.0 the confirmation floor applies only to fresh proposals. The partner count is limited by the eligible set. With P selected partners the default and minimum are both ⌈P/2⌉. An independent override must be between that minimum and the number selected, inclusive. With no partners only zero is valid. If the override falls outside this range, refuse the fresh proposal before stopping confirmations, draining the old term or creating a new one. Never adjust the override silently. If fewer partners remain than the explicit count requires, writes that need a new term wait for repair or reconfiguration. Readers always use the count recorded in the term file, even when it is below that minimum. The term file fixes both the partner list and the count. Changing either requires a new term (6.1).
-- Immediately before sending a fresh term create, after any queueing, the owner checks the
-  proposal against its last complete bucket membership read in shard order. Compare member
-  ids and epochs, including protected restarts and excluding retired ids. Recheck partner
-  eligibility at dispatch too (section 6.3). A link can fail and return during an upload
-  without changing membership. On uncertainty or mismatch do not send. A winning term
-  keeps its recorded partners and count even if nodes joined between dispatch and acceptance.
-  After a lost reply read back the exact proposal, including its nonce. Never recreate a
-  removed term on read-back. Section 6.1 still governs taking authority.
+- If the answer to a term create is lost, read back the exact proposal including its nonce.
+  Never recreate a removed term on read-back. Section 6.1 still governs taking authority.
 - For a new facet, the owner must verify that the registry binds the database number to the exact parent and name before confirming the first write, even without partners (section 2). Creating a facet therefore waits for the bucket. On reopening a facet, resolve deletion first (2.1). A matching registry entry survives deletion and alone cannot prove the number is live. For a live facet without partners, prior proof of that binding permits local confirmation after flush while a repeat lookup is pending. Sends and uploads still require the registration check.
   Before requesting deletion, close admission on every handle for that number and settle
   admitted work (2.1). An old handle cannot use its binding after deletion, even if the
@@ -238,7 +239,19 @@ The directory decides which files may be removed. The shard's latest term decide
 
 ### 6.2 Who takes over
 
-Every shard has a fixed order of nodes. The first is its initial owner. When the owner is lost or releases the shard, the first remaining member after it in that order starts takeover without waiting for a request. To select partners for a new term, start just after the new owner and wrap once, skipping the owner and ineligible nodes. When only filling vacancies, keep the partners specified in section 6.3 and list all selected partners in this order. A released owner still in the membership takes its normal place in that order if eligible. Retries and recovery use the list and confirmation count recorded in the term.
+Every shard has a fixed order of nodes. The first is its initial owner. When the owner is lost or releases the shard, the first remaining member after it in that order starts takeover without waiting for a request. To select partners for a new term, start just after the new owner and wrap once, skipping the owner and ineligible nodes. A released owner still in the membership takes its normal place in that order if eligible. Retries and recovery use the list and confirmation count recorded in the term.
+
+When the same owner only fills vacancies (6.3), keep healthy partners and the silent
+partners the owner must retain. Choose additions in the shard order above and record
+the whole list in that order. A returning partner needs both a vacancy and the full
+stable interval. With owner A, order A B C D E, healthy partners D and E and one vacancy,
+the arrival of B and C gives B, D and E. A new owner selects the whole list afresh.
+
+For a fresh proposal after an interrupted drain, use the actual list to compute
+the confirmation floor and default (4.1). If five partners are retained, both are three
+even when the new target is three partners. If a returning candidate loses its link
+while waiting, its interval restarts. Replan before a fresh dispatch and keep the old
+term fenced.
 
 ### 6.3 After the owner is lost
 
@@ -272,7 +285,7 @@ A shard without enough answers does not write; its existing data is unaffected. 
 
 The table shows the default numbers of 4.1. In a 2-node cluster that lost the partner, confirmed writes are on one disk until the next upload. If the owner is then lost for good, declaring it lost loses the writes after its last upload. When the partner returns, the owner uploads what it holds and opens a term with the partner; the switch pauses writes briefly.
 
-**Nodes that cannot reach each other but both reach the bucket.** The membership drops neither. For unannounced silence the owner changes partners only when a write awaits confirmation and too few partners remain to confirm it after excluding those silent for longer than the membership loss interval. An announced stop that breaks quorum triggers the change immediately, even when idle (6.4). The owner follows 6.1 and selects reachable partners in the order of 6.2, possibly none. While confirmations can still be collected, a silent partner stays in the list. Successors keep to the two cases above. A returning partner becomes eligible for an open slot after a full interval of stable reachability, measured separately for each returning node.
+**Nodes that cannot reach each other but both reach the bucket.** The membership drops neither. For unannounced silence the owner changes partners only when a write awaits confirmation and too few partners remain to confirm it after excluding those silent for longer than the membership loss interval. An announced stop that breaks quorum triggers the change immediately, even when idle (6.4). The owner follows 6.1 and selects reachable partners in the order of 6.2, possibly none. While confirmations can still be collected, a silent partner stays in the list. Successors keep to the two cases above. A returning partner rejoins in a new term after a full interval of stable reachability, measured separately for each returning node.
 
 If bucket coverage settles the last waiting write before the decision, silence alone does not
 start a drain. A partner returning after the owner has fenced the old term cannot reopen it.
@@ -285,12 +298,6 @@ the latest complete view even if it changed during creation. Check again on each
 membership refresh and when partner eligibility changes. Ordinary traffic reaches this condition when
 the first node opens databases before the others join.
 
-When the same owner only fills vacancies, keep the eligible partners it already has and
-the silent partners it must keep under the silence rule. Fill the remaining slots in the
-order of section 6.2. A newcomer cannot displace a healthy partner by ranking ahead of it.
-For example, with owner A, order A B C D E, healthy partners D and E and one vacancy,
-adding B and C gives B, D and E. A new owner selects the whole list under section 6.2.
-
 When short, seek partners even on an idle shard. As soon as a valid plan adds partners,
 stop confirmations in that same decision, before another local-only confirmation. Follow
 section 6.1 immediately, uploading the old term and opening the next without releasing
@@ -299,12 +306,6 @@ its full stable interval. When no eligible increase is possible, the shortfall a
 not block writes. There is no extra timer. Discovery, eligibility and completing
 the upload and new term can still take time. A full term does not change merely because
 another node joins.
-
-For every fresh proposal, including one resumed after an interrupted drain, use the
-actual number of selected partners for the floor and the default confirmation count
-(section 4.1). If five remain selected, both are three even if the new target is three
-partners. A returning candidate that disconnects while waiting loses its accumulated
-time. Replan before a fresh dispatch. Keep the old term fenced once the drain has begun.
 
 From detection, node state lets an operator identify affected databases by namespace and
 shard without opening them. Show the open term, recorded and default counts, whether local
