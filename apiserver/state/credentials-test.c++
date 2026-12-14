@@ -229,6 +229,54 @@ void tokens(kj::WaitScope& wait) {
       !verify(store, a, SCOPE, 11).wait(wait), "expiry boundary");
 }
 
+void missingHint(kj::WaitScope& wait) {
+  // The live reader is supplied by the control plane. Model its §5 read
+  // with no current hint, one revision and a final permanent-mark lookup.
+  struct Reader: BucketCredentials<Objects> {
+    Objects& bucket;
+    bool closeDuringRead = false;
+    explicit Reader(Objects& bucket): BucketCredentials(bucket), bucket(bucket) {}
+    kj::Promise<bool> active(std::string id) override {
+      auto registered = co_await bucket.get(state::key(state::TenantIdKey{id, false}));
+      auto hint = co_await bucket.get(state::key(state::ManifestKey{id, std::nullopt}));
+      check(registered.status == 200 && hint.status == 404, "expected registered tenant with no hint");
+      auto prefix = state::manifestsPrefix(id);
+      auto page = co_await bucket.listPage(prefix, 2, {});
+      check(page.objects.size() == 1 && page.nextToken.empty(), "expected a single revision");
+      auto revision = page.objects.front().key;
+      auto manifest = co_await bucket.get(revision);
+      auto after = co_await bucket.listPage(prefix, 2, revision);
+      check(after.objects.empty() && after.nextToken.empty(), "expected latest revision");
+      auto deleted = state::key(state::TenantIdKey{id, true});
+      if (closeDuringRead) bucket.bytes[deleted] = id;
+      auto mark = co_await bucket.get(deleted);
+      co_return manifest.bytes == "active" && mark.status == 404;
+    }
+  };
+
+  Objects objects;
+  Reader store(objects);
+  auto a = synthetic('a');
+  auto registration = state::key(state::TenantIdKey{TENANT, false});
+  auto deleted = state::key(state::TenantIdKey{TENANT, true});
+  auto hint = state::key(state::ManifestKey{TENANT, std::nullopt});
+  auto revision = state::key(state::ManifestKey{TENANT, 7});
+  auto prefix = state::manifestsPrefix(TENANT);
+  objects.bytes[name(a)] = encodeCredential(record(a));
+  objects.bytes[registration] = TENANT;
+  objects.bytes[revision] = "active";
+  for (bool closing : {false, true}) {
+    store.closeDuringRead = closing;
+    objects.reads.clear();
+    objects.lists.clear();
+    auto verified = verify(store, a, SCOPE, 2).wait(wait);
+    check(objects.lists == std::vector{prefix, prefix} &&
+        objects.reads == std::vector{name(a), name(a, true), registration, hint, revision, deleted},
+        "missing hint must list only tenant manifests after named credential reads");
+    check(verified.has_value() == !closing, "permanent mark during manifest lookup");
+  }
+}
+
 void evidence(kj::WaitScope& wait) {
   Objects objects;
   Store store(objects);
@@ -535,6 +583,7 @@ int main() {
   kj::WaitScope wait(loop);
   try {
     codecs();
+    missingHint(wait);
     tokens(wait);
     evidence(wait);
     deletionDuringListing(wait);
