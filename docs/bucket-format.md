@@ -865,12 +865,12 @@ reconciles all its pages in this order.
    observations at the same `updatedAtUnixMs` once. If counts disagree at the
    latest timestamp and no replacement resolves that tenant, read the
    authoritative hour again. Collect the proof for all remaining legacy counts.
-2. Start listing the node's retention markers only after the last page and
-   any rereads. Waiting until then for the reply to an earlier listing can
+2. Start listing the node's retention markers only after the last relevant
+   page and any rereads. Waiting until then for an earlier listing to finish can
    miss a marker published between pages. Check the current bound as above,
-   even if the node has left. Suppress the entire hour if it precedes that
-   bound. Keep the hour at the bound. If the check fails, report an incomplete
-   result and deliver no counts for that node and hour.
+   even if the node has left. Suppress this node's counts for hours before
+   its bound. Keep the hour at the bound. If the check fails, report an
+   incomplete result and deliver no counts for that node and hour.
 3. For a retained hour, an unresolved tie or a legacy count without proof
    makes the result incomplete. Deliver no counts for that node and hour,
    even as unverified values. Seed no replacement from uncertain evidence.
@@ -882,10 +882,26 @@ visitor receives 7 for X and 4 for Y in every page order. If a scan sees 6
 and a sweep expires the hour and deletes 7 before the next page, the final
 bound check suppresses both X and Y. A check before paging could return 6.
 
-For a tenant's hourly total, check each contributing node against its own
-bound. Suppose A recorded 5 and B recorded 7 for the same UTC hour. Before
-the query starts, B seals the hour but has yet to delete its row. If A keeps
-the hour throughout the query, the total is 5 in either listing order.
+For a tenant's hourly total, each node contributes as observed during the
+query. The sum can mix observation times. It need not match the total at
+any single instant. Apply the proof, expiry, deduplication and completeness
+rules above separately for each node and UTC hour.
+
+Use the existing incomplete mark on the tenant's hourly total whenever the
+query suppresses an expired contribution. Also mark the total incomplete if
+the hour precedes the first retained hour of any node read in the query,
+even when cleanup already removed the row. The bounds read above suffice.
+No new field or coordination between nodes is needed.
+
+Suppose A recorded 5 and B recorded 7 for the same tenant and hour. Check A
+while it retains the hour. Then A seals the hour, B seals it and the query
+checks B. The total goes from 12 to 7 to 0, yet the query returns **5 marked
+incomplete** in either page order. The same result holds if B alone sealed
+the hour before the query and A retains it throughout.
+
+In ordinary use this affects hours at the retention boundary while cleanup
+has advanced further on some nodes than others. An older marker on a retired
+node leaves hours at or after its bound unaffected.
 
 The source may revisit pages or set candidates aside by node, hour and tenant.
 It must state how much it holds during reconciliation and when ordinary traffic
