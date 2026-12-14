@@ -533,6 +533,13 @@ come from the key. Empty maps and arrays are present.
 
 A node holds the tenants it serves, not all tenants.
 
+A forwarded call carries the [version lock table](cluster-state.md#5-one-call-tree-sees-one-deployment-state)
+for the whole call tree. Even if the receiving manifest lacks the root
+Worker or a binding target, use its locked definition and verify its hash.
+Do not install the missing Worker in the manifest. Refuse an incomplete
+lock table, a conflicting label or an unavailable required secret before
+dispatch.
+
 An activation trial binds against one immutable proposed tenant view tied
 to the base revision. The view contains the proposed active pointer, limits,
 definition and content, even for an unpublished version. Use the supplied
@@ -574,13 +581,19 @@ Only the internal tool changes the system tenant's manifest.
   acquire a shard of a deleting namespace or a restoring database.
 - Each cold lookup, including one for an existing tenant, draws on the
   node's miss allowance. Cache hits and callers joining an existing load
-  spend none. When the allowance is exhausted, refuse the lookup before
-  reading the store or dispatching. Return HTTP 503 with `MISS_LIMIT`,
+  spend none. For example, with room in the cache and two lookups left,
+  start a load for A, join it while its read waits, then load B. B gets
+  the second lookup. Refuse a cold lookup for C in the same window.
+  An exhausted allowance prevents both store reads and dispatch.
+  For this refusal return HTTP 503 with `MISS_LIMIT`,
   `retryable: true` and `dispatched: false`. Set `Retry-After` to the time
   left in the current window rounded up to whole seconds, with a minimum
   of 1. For example, 2,499 ms left gives 3 and an expired window gives 1.
   The same rule applies with zero allowance. In that case each cold retry
   is refused without a store read, and warm hits still work.
+- With allowance left, a new tenant id that needs a slot when all slots
+  are pinned gets HTTP 503 with `CACHE_FULL`, `retryable: true` and
+  `dispatched: false` before any store read.
 - Only the internal tool writes the manifest of the system tenant `default`, which every node keeps loaded.
   An ordinary tenant can specify an exact hostname it holds. For the default host or the
   wildcard `*`, the first complete path segment must be its tenant id. Turning off
@@ -676,8 +689,14 @@ Deleting a class, a database or a tenant uses one flow:
    even while a final read is in flight. Check that cancellation locally at the grant.
 
    One observer handles all namespace checks for terms and grants on the
-   node and all namespace deletion notices. When a notice, a mark read or
-   a conditional create first confirms deletion, revoke authority for every
+   node and all namespace deletion notices. A notice, a mark read or a
+   conditional create can confirm deletion. For an id previously known to
+   be registered, a fresh exact read confirming the registration is gone
+   proves the same thing, even after the mark has gone (step 6 and
+   durable-data-format.md section 10). Absence on first lookup of an
+   unknown id, a cache miss, an incomplete listing or a failed read
+   gives no such proof.
+   On the first confirmation of deletion, revoke authority for every
    shard of that namespace and release its ownership pin before returning
    to the caller. A late, failed or conflicting read cannot undo the revocation.
    Keep local tracking bounded as namespaces are deleted and terms released.
@@ -734,6 +753,11 @@ a different name and a fresh destination. Refuse a late retry for the old
 name whether the id is free or held by that other request. Never return the
 other destination. Once step 5 frees the name, an identical request with a
 free id creates a new destination. Retries of that request share that destination.
+
+After the namespace checks and before authorizing a copy, read the live
+manifest under section 5 and verify the same reservation again. Activation
+can leave the registration intact while the node still holds an older
+revision and the change notice has yet to arrive.
 
 For a pending reservation, check first for a complete, verified copy. If copying
 still needs source data, resume only at the recorded bookmark. If that history is

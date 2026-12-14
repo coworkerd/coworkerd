@@ -224,9 +224,11 @@ database of this object. The check needs no scan of other objects.
   encoded size, even when replay uses only its suffix. For example, if
   replay selects [1,2] and 62 single-commit logs from 3 through 64, a
   late [1,1] in the same term leaves the count at 63 and adds no bytes.
-  Only delayed retries increase the number of such skipped overlaps.
-  After the next merge or snapshot, prune them when coverage and
-  retention permit (sections 5 and 10).
+  Even a first upload can arrive late. A partner with a full disk starts
+  uploading [1,1]. Other partners confirm commit 2 and the owner uploads
+  [1,2] before [1,1] arrives. Replay skips [1,1] just as it would a late
+  retry. If it arrives after the opening sweep, the next covering merge
+  or snapshot prunes it when retention permits (sections 5 and 10).
 - The snapshot threshold measures replay bytes. It places no limit on the number of names or cut and snapshot terms in the directory. Retention and late arrivals can leave many names even with an empty replay tail. Deletion follows sections 5 and 10.
 - A sender that still has the encoded small log in the same term may retry its conditional PUT with the same range, name and bytes. Even in one term, the owner may upload 64 and 65 separately while a partner's first PUT of [64,65] is still in flight. That log can arrive after merges [1,64] and [65,128]. Section 10 applies even then. It also applies to a late log from an earlier term if the log survives the cuts and snapshots in section 3.
 - Only the owner merges and writes snapshots, and one database does one of the two at a time, so file boundaries normally line up. The reading rules do not depend on that.
