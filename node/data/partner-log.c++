@@ -141,6 +141,8 @@ struct Writing {
 struct Stream {
   std::map<PartnerAttempt*, Partial> parts;
   std::map<uint64_t, Writing> writing;
+  kj::Canceler pendingWrites;
+  bool deleted = false;
   std::optional<kj::ForkedPromise<void>> uploading;
   std::optional<kj::ForkedPromise<void>> trimming;
   unsigned users = 0;
@@ -288,12 +290,30 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
     }
   }
 
+  // Only a proven, irreversible namespace deletion ends an admitted
+  // write early. Cancel local waits before returning their payload budget.
+  // The disk must fence late completions even if a reply is never consumed.
+  void retire(Stream& stream) {
+    stream.deleted = true;
+    discardThrough(stream, UINT64_MAX);
+    stream.pendingWrites.cancel("deleted namespace");
+  }
+
+  kj::Promise<void> discardDeleted(PartnerPosition pos) {
+    auto it = streams.find({pos.database, pos.shard, pos.term});
+    if (it != streams.end()) {
+      retire(it->second);
+      release(it->first, it->second);
+    }
+    co_await io.discardDeleted(pos);
+  }
+
   void expire(uint64_t now) {
-    if (slots.empty()) return;
+    if (!retained.count) return;
     for (auto it = streams.begin(); it != streams.end();) {
       auto& [id, stream] = *it++;
-      if (stream.parts.empty()) continue;
-      // A deleted tenant may have only an unfinished transfer and no
+      if (stream.parts.empty() && stream.writing.empty()) continue;
+      // A deleted tenant may have only an unfinished append and no
       // journal row for the recovery scan. Return its budget on this tick.
       bool deleted = false;
       try {
@@ -303,10 +323,14 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
         // Keep an unverified partial until its ordinary timeout. A failed
         // namespace read here must not starve other streams or fence retries.
       }
-      for (auto p = stream.parts.begin(); p != stream.parts.end();) {
-        auto& [attempt, part] = *p++;
-        if (deleted || (now >= part.lastPiece && now - part.lastPiece >= limits.assemblyIdleMs))
-          discard(stream, attempt);
+      if (deleted) {
+        retire(stream);
+      } else {
+        for (auto p = stream.parts.begin(); p != stream.parts.end();) {
+          auto& [attempt, part] = *p++;
+          if (now >= part.lastPiece && now - part.lastPiece >= limits.assemblyIdleMs)
+            discard(stream, attempt);
+        }
       }
       release(id, stream);
     }
@@ -475,7 +499,19 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
     if (!encode({&commit, 1}, false)) return invalid;
     auto& entry = stream.writing.emplace(n, Writing{std::move(*charge),
         std::move(commit), nullptr, nullptr}).first->second;
-    return run(entry.reply, [&] { return flush(id, stream, n, now, meta.prefixInBucket); });
+    return run(entry.reply, [&] { return admitted(id, stream, n, now, meta.prefixInBucket); });
+  }
+
+  kj::Promise<PartnerReply> admitted(const StreamId& id, Stream& stream, uint64_t n, uint64_t now,
+      bool prefixInBucket) {
+    ++stream.users;
+    KJ_DEFER(--stream.users; release(id, stream));
+    try {
+      co_return co_await stream.pendingWrites.wrap(flush(id, stream, n, now, prefixInBucket));
+    } catch (...) {
+      if (!stream.deleted) throw;
+      co_return PartnerReply{PartnerReply::INVALID, {}};
+    }
   }
 
   kj::Promise<PartnerReply> flush(const StreamId& id, Stream& stream, uint64_t n, uint64_t now,
@@ -517,6 +553,7 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
   kj::Promise<void> trim(const StreamId& id, Stream& stream, uint64_t n, bool owner, uint64_t now) {
     KJ_DEFER(stream.trimming.reset(); release(id, stream));
     auto row = co_await io.trim(id.position(n), owner, now);
+    if (stream.deleted) co_return;
     auto& pos = row.durable;
     KJ_REQUIRE(pos.database == id.database && pos.shard == id.shard && pos.term == id.term);
     KJ_REQUIRE(row.uploadedThrough >= n && (!owner || row.notifiedThrough >= n));
@@ -607,7 +644,7 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
         auto& ns = id.database.object.namespaceId;
         if (id.database.number == 0) {
           if (!live(ns)) {
-            co_await io.discardDeleted(id.position(0));
+            co_await discardDeleted(id.position(0));
             co_return;
           }
           co_await io.ensureHint({id.scope(), id.database.object.objectId, id.term, last, 0});
@@ -615,7 +652,7 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
         // No await between this check and the conditional create. An
         // earlier hint, trim or create may have spanned deletion.
         if (!live(ns)) {
-          co_await io.discardDeleted(id.position(0));
+          co_await discardDeleted(id.position(0));
           co_return;
         }
         if (id.database.number == 0) {
@@ -637,7 +674,7 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
         }
         co_await io.createSmallLog(key, std::move(*encoded));
         if (!live(ns)) {
-          co_await io.discardDeleted(id.position(0));
+          co_await discardDeleted(id.position(0));
           co_return;
         }
         co_await cover(id, stream, last, false);
@@ -671,7 +708,7 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
     KJ_REQUIRE(validId(ns), "invalid namespace");
     auto state = checkedNamespace(ns);
     if (state.status != PartnerNamespace::REGISTERED) {
-      co_await io.discardDeleted(pos);
+      co_await discardDeleted(pos);
       co_return;
     }
     KJ_REQUIRE(placed(pos.database, pos.shard, state.shardCount), "misplaced record");

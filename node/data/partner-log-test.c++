@@ -1926,7 +1926,9 @@ void deletionDuringPublication(kj::WaitScope& wait) {
   io.hint.hold = true;
   auto tick = log.tick(90000);
   KJ_REQUIRE(!tick.poll(wait) && io.hint.waiting.size() == 1);
+  auto queued = Record{1}.send(log);
   io.status = PartnerNamespace::MARKED_DELETED;
+  refused(queued.wait(wait), PartnerReply::INVALID);
   io.hint.release();
   tick.wait(wait);
   KJ_REQUIRE(io.hints.size() == 1 && io.attempts.empty() && io.trims == 0);
@@ -1953,19 +1955,35 @@ void deletionDuringPublication(kj::WaitScope& wait) {
   }
 
   Fake delayed;
-  PartnerLog receiving("peer", delayed, 30000, delayed.limit, delayed);
+  PartnerLimits one;
+  one.assemblyCount = 1;
+  PartnerLog receiving("peer", delayed, 30000, delayed.limit, delayed, one);
   confirmed(Record{1}.send(receiving).wait(wait), 1);
   Record second{2};
   second.proven = true;
   delayed.trimReply.hold = true;
   auto reply = second.send(receiving);
   KJ_REQUIRE(!reply.poll(wait) && delayed.durable.size() == 1);
+  KJ_REQUIRE(receiving.activity().retainedAppends == 1);
+  auto other = onShard(tenantB.number);
+  other.namespaceId = tenantB.namespaceId;
+  Record b{1, {other, 0}, old, tenantB.number};
+  refused(b.send(receiving).wait(wait), PartnerReply::FULL);
   delayed.status = PartnerNamespace::MARKED_DELETED;
   receiving.tick(1).wait(wait);
   KJ_REQUIRE(delayed.rows.empty() && delayed.discards == 1);
+  KJ_REQUIRE(receiving.activity().retainedAppends == 0 && receiving.activity().retainedBytes == 0);
+  delayed.flush.hold = true;
+  auto accepted = b.send(receiving);
+  KJ_REQUIRE(!accepted.poll(wait) && delayed.unsynced.size() == 1);
   delayed.trimReply.release();
   refused(reply.wait(wait), PartnerReply::INVALID);
+  wait.poll();
   KJ_REQUIRE(delayed.rows.empty() && delayed.hints.empty() && delayed.attempts.empty());
+  KJ_REQUIRE(receiving.activity().retainedAppends == 1 && receiving.activity().retainedBytes == b.frames.size());
+  delayed.flush.release();
+  confirmed(accepted.wait(wait), 1, b.database);
+  KJ_REQUIRE(receiving.activity().retainedAppends == 0 && receiving.activity().retainedBytes == 0);
 
   Fake late;
   PartnerLog closing("peer", late, 30000, late.limit, late);
@@ -1992,10 +2010,11 @@ void deletionBeforeHint(kj::WaitScope& wait) {
   KJ_REQUIRE(!pending.poll(wait) && log.activity().retainedAppends == 2);
   io.status = PartnerNamespace::MARKED_DELETED;
   log.tick(90000).wait(wait);
-  KJ_REQUIRE(io.discards == 1 && io.durable.empty() && log.activity().retainedAppends == 1);
+  KJ_REQUIRE(io.discards == 1 && io.durable.empty() && log.activity().retainedAppends == 0);
+  KJ_REQUIRE(io.unsynced.empty());
   refused(partial.send(log, 90001, 1).wait(wait), PartnerReply::INVALID);
   io.flush.release();
-  fails(kj::mv(pending), wait, "deleted before flush");
+  refused(pending.wait(wait), PartnerReply::INVALID);
   KJ_REQUIRE(log.activity().retainedAppends == 0 && io.rows.empty());
   KJ_REQUIRE(io.hints.empty() && io.attempts.empty() && io.trims == 0);
 

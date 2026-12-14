@@ -119,7 +119,9 @@ public:
   // A later epoch cannot authorize an old reply.
   virtual bool membershipValid() const = 0;
   // Commit owns the assembled WAL bytes and metadata. The caller keeps it
-  // alive through the flush. Preserve the database and any certified
+  // alive through the flush. On cancellation release the borrow immediately.
+  // Only confirmed namespace deletion or shutdown can cancel the disk wait.
+  // Preserve the database and any certified
   // uploaded prefix with the record so restart cannot invent a hole.
   // Record the first outstanding receipt, without postponing it on later
   // writes. Persist a proof and its pre-checksum together. If a write
