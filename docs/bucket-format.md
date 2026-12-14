@@ -172,6 +172,8 @@ Both fields below are required on every database entry.
 Activation moves the object unchanged into the receipt in the same revision
 that sets the entry active. Readers and writers reject every other combination,
 including two non-null fields. Both forms count in full against the manifest budget.
+After a restart, match a retry against the receipt in the current active
+entry, even if the restoring revision has been pruned (section 9).
 
 Worker names, version labels and service or asset binding names consist of letters, digits, hyphens,
 underscores and dots. Empty names, `.` and `..` are invalid. An active pointer names a retained label
@@ -616,6 +618,20 @@ Only the internal tool changes the system tenant's manifest.
   without a new slot. If the confirmed owner needs a slot and none is
   available or evictable, return `CACHE_FULL` before dispatch. Neither
   charge a second reservation nor refund the first.
+- A caller can join a hostname's claim read for free while it is in
+  progress. Once that read ends, a second request can reuse the
+  hostname's slot while path fallback waits. The slot alone shares no
+  result. Without a valid cache hit or a read to join, the caller must
+  reserve a new claim read.
+  For example, disable negative caching and allow one miss. A spends it
+  checking hostname H, finds no owner and waits for the path tenant.
+  B requests the same host and path. The completed miss cannot be reused,
+  so B gets `MISS_LIMIT` without a read or dispatch. With one miss to
+  spare, B reads H again and, if still unowned, joins the pending tenant
+  load. A caller joining the original claim read before it ends pays
+  nothing for that read. Starting a separate cold load for a different
+  path tenant still requires admission. If a new claim is observed,
+  discard the old fallback result and check ownership again.
 - Each admitted cold lookup, including one for an existing tenant, draws
   on the node's miss allowance. With room in the cache and two lookups left,
   start a load for A, join it while its read waits, then load B. B gets
@@ -650,10 +666,13 @@ Only the internal tool changes the system tenant's manifest.
   for an equal match. Candidate order never decides.
 - When a tenant uses another tenant's Worker for its outbound policy, load
   both. Keep the selected pair of immutable revisions through the request's
-  last use. A cache pin keeps a tenant resident. It does not prove that
-  a particular revision is current. If A changes its policy from P to Q,
-  a late lookup for the old revision of A cannot put A back among P's
-  dependents. Release any pin held solely for the obsolete lookup.
+  last use. A pin by tenant id keeps the tenant resident across revision
+  changes. Before adding a caller to a provider's dependents, check that
+  the resident caller still has the selected revision and policy.
+  For example, select revision 1 of A with provider P. Install revision 2
+  with provider Q before the lookup for revision 1 takes its pin. The pin
+  can succeed against revision 2. Discard the obsolete lookup, release any
+  pin held solely for it and leave A out of P's dependents.
 - Recompute the affected loaded callers when a provider changes, including
   on a periodic recheck. A withdrawn provider can still occupy a cache
   slot. Once withdrawn, it cannot serve a new request, even one that

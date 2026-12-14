@@ -11,7 +11,9 @@ Ownership is kept per shard; data is kept per database. Every database has one d
 Three policies write these files (the numbers are defaults):
 
 - **Upload**: every 30 seconds, each database that was written gets one small log.
-- **Merge**: when replay selects 64 small logs or 32 MiB of them, the owner combines them into one merged log.
+- **Merge**: when replay selects at least 64 small logs or at least 32 MiB of them, the owner combines them
+  into one merged log unless a snapshot is also due. In that case publish the snapshot first and check
+  the thresholds again using only the remaining replay inputs (section 4.2).
 - **Snapshot**: when the logs a reader needs besides the snapshot reach max(database size, 4 MiB), a new snapshot is written.
 
 Four things keep the format stable:
@@ -185,6 +187,9 @@ count intact even if it precedes acceptance. Fill any missing slots under 6.3.
 - Uploading is not on this path. Once an upload is in the bucket, the owner tells the partners "uploaded up to here" and they drop that part. An owner that has the store's answer for a file holding a commit, while its epoch has not expired (6.5), counts that commit as confirmed as well. A file that reaches the bucket after its owner was replaced confirms nothing: the commits a successor's listing reaches when it opens the database are the history it continues, and its cut marker decides about a file that arrives after that (6.5). Before a commit that sets an alarm first reaches the bucket in any file, its hint is in the bucket (section 11). A partner uploading on its own first writes a hint due at once for each object whose own database it uploads commits of. A partner remembers which databases it holds or uploaded commits of in a term until the notice covers them or a later term of the shard is open.
 - A partner that does not get this notice for 3 upload intervals (90 seconds) uploads what it holds itself: in small logs that each fit one request, under the name the records' term gives, created only if absent, and "exists already" counts as success. A partner whose disk is full takes no more records and uploads at once. Partners never merge, never write snapshots and never delete from the bucket.
 - The logs of a database go up in order, whoever uploads them: a log is created only after the create of the one before it has succeeded, or after the uploader was told that everything before it is in the bucket. So the bucket never holds a commit of a term without the commits before it, and an upload that stopped half-way leaves no gap for a reader to meet (section 3, rule 6).
+  A notice that the prefix is in the bucket gives no page size. A partner
+  missing that evidence after owner loss recovers it under section 6.3.
+  Ordinary writes require no extra bucket read for this check.
 - When a request writes several databases of one object (facets), each database is confirmed on its own. If the request fails, some of them may have been written and others not. Data that must succeed or fail together belongs in one transaction of one database.
 
 **Object size before growth.** Count the root and every live facet of this object, including
@@ -430,6 +435,21 @@ alone does not qualify. Section 6.4 covers the protected owner's return.
 5. A partner's answer names the databases it holds or uploaded commits of. With enough answers the successor writes, for each object whose own database is among them, an alarm hint that is due at once, under its own term (section 11). It opens none of them now and keeps no list.
 6. Then it confirms its locator (section 11) and creates "open" for its own term. If that create finds "void", a newer successor has replaced it, and it steps back.
 7. Open a database only when a request or an alarm needs it. Verify its history and establish its cut (6.5) before serving. The size check in 4.1 may establish a sibling's cut without opening it for service. Takeover itself scans no object's facets.
+
+After owner loss, a partner that can prove publication of the same record
+settles it without another upload. If an outstanding record has a predecessor
+whose page size the partner cannot verify locally, it reads that database as a
+non-owner under section 3. Obtain two successive complete listings with
+the same names. Verify the eligible chain through the exact predecessor,
+including its checksum, and take the page size from the verified image
+ending there. While that evidence is missing or conflicting, send neither
+the log PUT nor the first page of the `finish` answer.
+
+For example, the partner first receives commit 2 and restarts with proof
+only through commit 1. A matching checksum alone gives no page size.
+If the verified image at 1 has 4 KiB pages and commit 2 changes to a
+two-page image with 8 KiB pages, reject page 2 alone. Require both pages
+and all the usual checks before uploading (section 8).
 
 The successor needs no database beforehand. It fetches no logs from partners and
 clears no node directory. If a step stops halfway, the next successor starts at step 1
