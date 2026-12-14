@@ -323,7 +323,16 @@ A successor looks at the shard's highest term only, and acts in two cases only: 
 6. Then it confirms its locator (section 11) and creates "open" for its own term. If that create finds "void", a newer successor has replaced it, and it steps back.
 7. Open a database only when a request or an alarm needs it. Verify its history and establish its cut (6.5) before serving. The size check in 4.1 may establish a sibling's cut without opening it for service. Takeover itself scans no object's facets.
 
-No data is moved and no node directory is cleared; the successor does not fetch logs from partners and needs no database beforehand. If any step stops half-way, the next successor repeats it from step 1 with a newer term, and nothing already written is wrong. A partner answers a repeated request from what it remembers, and no database leaves that list before the owner's notice covers it or a later term of the shard is open (4.1); a successor that stops after step 6 has left its hints in the bucket for the next owner. Asking one term's partners is enough: a term that is open means that every commit confirmed before it is in the bucket.
+The successor needs no database beforehand. It fetches no logs from partners and
+clears no node directory. If a step stops halfway, the next successor starts at step 1
+with a newer term. A partner repeats its answer from its records. A database stays
+on that list until the owner's notice covers it or a later term of the shard is open
+(4.1). A successor that stops after step 6 leaves its hints for the next owner.
+
+Asking one term's partners suffices because section 6.1 carries the publication
+obligation for every live database through each handover. For a permanently deleted
+facet, the exact mark and durable settlement take the place of publication for that
+number alone. The loss exception for retirement is described below.
 
 At capacity a partner may decline a new `finish` request without giving the successor an answer.
 It still accepts retries of pending requests. Accepting a request immediately closes append
@@ -378,7 +387,7 @@ read lowers the default enough.
 
 | Case | What happens |
 | --- | --- |
-| Restart, upgrade | The node does not let go. It leaves a mark "restarting, back by ..." (default 5 minutes) in its membership record. For the ownership of shards a node with that mark counts as a member until the time has passed, so the first case of 6.3 does not arise and until then nobody takes its shards. Back, it takes its shards with new terms, has the partners upload what they hold, uploads itself what its own log holds of a term that had no partners, and uses its local database files where they match the bucket |
+| Restart, upgrade | The node does not let go. It leaves a mark "restarting, back by ..." (default 5 minutes) in its membership record. For the ownership of shards a node with that mark counts as a member until the time has passed, so the first case of 6.3 does not arise and until then nobody takes its shards. On return it takes its shards with new terms under section 6.3. Partners and a returning sole holder meet section 6.1 before handover. It reuses matching local images under section 7 |
 | Long maintenance, leaving for good | The node meets section 6.1, then writes release markers. Successors take over directly, without asking partners. They write cut markers as every owner does (6.5). Permanent departure also follows the retirement order below |
 | A partner about to restart or leave | It tells the owners whose partner it is before it stops. An owner that cannot collect its confirmations without it changes partners at once (6.1) instead of waiting for the silence time; an owner that still can does nothing. After that time of stable reachability it can fill a vacancy in a new term. A process that ends without telling falls under the silence rule |
 | Not back in time | As in 6.3 |
@@ -439,7 +448,10 @@ A cut on the chain stays until a covering snapshot reaches the retention age. A 
 Local database files are a cache, evicted by idle time and size once all their changes are in the bucket. After a process restart the node reuses them: it keeps a position record per database (term, commit number, database checksum), cuts off what the database file holds beyond the recorded position, and continues with the logs after it; a database that does not match is rebuilt from the bucket. After a machine restart or a power loss everything is restored from the bucket. Nothing local is part of the format.
 
 Before reusing a position or a cached image, apply any durable exclusion from section 4.1.
-Neither the image nor the next commit number may bring a discarded suffix back in its old term.
+A sole holder may discard a flushed suffix only under the proof and fencing rules
+of section 4.1. Neither the image nor the next commit number may bring it back in its old term.
+At position zero the recovered checksum is zero. An empty database after a commit
+has the LTX checksum for an empty page set (`1 << 63`).
 
 The per-page checksum cache (sidecar) can lag the position record. Page count and the database
 checksum alone cannot prove it is current. Swapping two page images can preserve their aggregate
@@ -623,7 +635,9 @@ Local files; the protocol and the tail log between owner and partners, which onl
   highest eligible end by commit number and require an unbroken replay to it under
   section 3. If filtering leaves a gap on that path, fail the lookup. For three
   successive one-commit logs timed 10, 30 and 20, a request for 20 cannot skip the
-  second log or silently select the first. A bookmark instead selects its exact end.
+  second log or silently select the first. An eligible snapshot through the third
+  commit bridges the gap. Otherwise clock differences between owners can leave
+  times that fail this check. Choose another time or use a bookmark for an exact end.
 - Restore points are about 30 seconds apart while small logs are kept. Never interpolate within a file. Treat a fully expired file as deleted even if still listed. Files may be removed in any order once eligible.
 - A restore uses one state of the directory (section 3). A replaced owner's file
   can arrive after the successor's listing and before its cut. The copy can then
@@ -682,10 +696,14 @@ The four properties of [cluster state](cluster-state.md), section 1, and for thi
 - Create-if-absent holds in one request up to the largest encoded small log the owner or a partner writes. The default limit is **68 MiB (71,303,168 bytes)**. At that size the first conditional write succeeds and a second under the same name fails without changing the object.
 - A ranged read with `If-Match` is refused once the object changed.
 - A listing returns names in byte order and can start after a given name. A repeated continuation token within a scan is a storage failure. Stop at the repeat, including a cycle across empty pages. For unfinished uploads compare the pair of key and upload id.
-- A returned multipart marker pair continues the scan even if the upload it names
-  completes or is aborted between pages. The store must still enumerate every
-  later upload that remains outstanding throughout, including another id for the
-  same key. Treat the pair as opaque.
+- A returned multipart marker pair gives the continuation in listing order. Treat
+  it as opaque. Storage acceptance tests both completion and abort of the named
+  upload between pages. A successful listing must enumerate every later upload
+  outstanding throughout the scan, including another id for the same key. An
+  omission fails acceptance. The store may explicitly reject continuation after
+  the named upload disappears. Record that error in the acceptance report. The
+  cleaner ends that pass and starts from the beginning on the next scheduled
+  pass, without retrying in between. Under churn, parts can remain longer.
 - Completing an upload under an existing name is refused, including with a different upload id. The bytes, ETag and `LastModified` stay unchanged. A store that changes only the timestamp preserves the bytes but can shorten retention or make an expired restore point available again. It fails storage acceptance.
 - A multipart upload that was discarded cannot be completed afterwards, and unfinished uploads can be listed by prefix.
 

@@ -104,10 +104,13 @@ needs a fan-out level.
 
 ### 4.1 Tenant manifests and content
 
-These JSON objects have numeric `format` 1 for this encoding. A 64-bit integer in a manifest is a decimal
-string without padding. A sequence in a key still has 20 digits. A 32-bit integer is a JSON number. Maps
-are objects ordered by name, routes are sorted by host then path, and a missing optional value is written
-as `null`. Each field occurs once.
+These JSON objects have numeric `format` 1 for this encoding. Compare the exact decimal
+value before rounding. Here `1.0` and `1e0` equal 1, while `1.00000000000000001` does not.
+A record that requires a particular token (section 6.3) still requires that spelling.
+A 64-bit integer in a manifest is a decimal string without padding. A sequence in a key
+still has 20 digits. A 32-bit integer is a JSON number. Maps are objects ordered by name,
+routes are sorted by host then path, and a missing optional value is written as `null`.
+Each field occurs once.
 
 | Record | Fields |
 | --- | --- |
@@ -169,7 +172,9 @@ the write limit falls. Both budgets default to 8 MiB.
    (section 6.1). Only a revision that is still the latest after it was read is certain to be the one committed
    under its number.
 
-   If `current` itself exceeds the read budget, discard it and list the directory. If the
+   The manifest read budget (section 4.1, default 8 MiB) applies separately to the
+   tenant's `current` and to each revision. An object exactly at the limit fits.
+   If `current` exceeds it, discard the hint and list the whole directory. If the
    revision it names exceeds the budget, stop reading its bytes and still list after its
    number. Follow a higher revision as above. If none follows and the tenant is live,
    report the size failure. Apply the same test to each later candidate. An unreadable
@@ -390,16 +395,22 @@ Thus once a node sees a later position, it can recover any gap before it from cu
   A node that starts does not read history.
 - In one delivery, a complete discovery can retire an absent writer's old cursor
   but cannot erase a position newly processed by exact read. Keep that advance
-  until a subsequent complete discovery. Carrying forward an unchanged cursor
-  supplies no such evidence. This rule needs no ordering field in the bucket.
-  Discovery alone never acknowledges an entry.
+  until a subsequent complete discovery, even when the listing finishes after
+  the read. The writer can remain visible for one extra scan.
+  Carrying forward an unchanged cursor supplies no such evidence. This rule needs
+  no ordering field in the bucket. Discovery alone never acknowledges an entry.
 - A tenant that is being loaded for the first time counts as loaded: an entry that names it during the load
   makes the node read its latest revision again when the load ends, so a change made during the load is not
   missed.
 - An entry that names a hostname makes a node forget what it had checked or cached for that hostname, whether
   that was an owner or none.
+- Before reporting the position of a claim or namespace
+  deletion, invalidate the affected answers and prevent older loads from installing
+  them again. This also applies to entries without a tenant revision. Only the
+  affected writer's progress waits. No cold tenant needs to load.
 - Every loaded tenant is rechecked periodically, so a lost entry delays a change and never keeps it away.
-- A node reports how far it has read; "the deployment is active on every node" is read from that.
+- A node reports the position processed for each writer and any pending tenant
+  refreshes. Deployment confirmation uses both.
 
 When the entry version is unknown, the reader discards the body and recovers that position
 as a gap. Other writers and periodic rechecks continue. A failed store read is an error and gives
@@ -421,11 +432,13 @@ After waiting for an outbound provider, a trial rechecks its tenant before using
 the result. Before each repair or sweep page, check the tenant again under section 5.
 A deleting revision stops ordinary work immediately, even before the permanent
 mark exists. Discard a trial that no longer matches its input revision. The deletion
-flow and its retries continue under sections 6.3 and 9.
+flow and its retries continue under sections 6.3 and 9. Each further control-plane
+page costs another tenant check. Ordinary requests need no extra check.
 
 An administrator can request repair of the system tenant's `current` hint from
 a verified latest revision. An old repair can leave a stale hint, so readers
-still follow section 5. Only the internal tool can deploy to this tenant.
+still follow section 5. This can cost an extra read. Repair writes only the hint.
+Only the internal tool changes the system tenant's manifest.
 
 - Finding the tenant of a request: the request's hostname is first put into the form of section 4 (lowercase,
   without a port or a trailing dot), and one that does not fit has no owner. On the default hostname the first
@@ -529,6 +542,9 @@ destination. After losing the activation reply, verify the same live tenant and
 destination and match the receipt exactly before returning the completed result.
 A new name binding, deletion or a different intent cannot stand in for that receipt.
 A later write to the active database does not change its receipt or require a recopy.
+Each live restored database therefore takes extra manifest space. Deleting the
+destination removes the receipt. Once deletion frees the name, a request with
+the old operation id is a new request and needs a fresh destination id.
 For a pending reservation, check first for a complete, verified copy. If copying
 still needs source data, resume only at the recorded bookmark. If that history is
 unavailable, fail the copy and leave the target unserved. Never resolve the timestamp
