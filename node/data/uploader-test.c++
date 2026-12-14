@@ -1852,6 +1852,33 @@ void changingPageSize(kj::WaitScope& wait) {
   KJ_REQUIRE(f.image(all).header.pageSize == 512 && f.image(all).header.timestampMs == 1005);
   KJ_REQUIRE(!f.image(all).header.preChecksum && f.image(all).post == checksum(h.states[5]));
   KJ_REQUIRE(f.image(all).pages == h.states[5] && f.read().through == 5);
+
+  // A partner's delayed conditional create can restore the old 512-byte
+  // log after its removal. Keep the resize and one-page update separate.
+  Fixture g;
+  g.source.history = h;
+  const File resize{File::SMALL_LOG, 3, 3, term}, update{File::SMALL_LOG, 4, 4, term};
+  const File result{File::MERGED_LOG, 1, 4, term};
+  for (auto file : {left, resize, update}) g.uploader.upload({db, file}, {}).wait(wait);
+  auto gate = kj::newPromiseAndFulfiller<void>();
+  auto duplicate = gate.promise.then([&, bytes = g.store.objects.at(name(left))]() mutable {
+    return g.store.createSmallLog({db, left}, std::move(bytes));
+  }).eagerlyEvaluate(nullptr);
+  auto combine = [&] { g.uploader.upload({db, result}, {left, resize, update}).wait(wait); };
+  auto& resized = g.codec.files.images.at(g.source.cache.at(name(resize)));
+  auto missing = resized.pages.extract(1);
+  rejects(combine);  // The update also carries page 1. It cannot repair the resize.
+  KJ_REQUIRE(!g.store.begins && !duplicate.poll(wait));
+  resized.pages.insert(std::move(missing));
+  g.source.cache.clear();
+  combine();
+  KJ_REQUIRE(!g.store.objects.contains(name(left)) && g.read().through == 4);
+  gate.fulfiller->fulfill();
+  KJ_REQUIRE(duplicate.wait(wait).created && g.image(left).header.pageSize == 512);
+  const auto& output = g.image(result);
+  KJ_REQUIRE(output.header.pageSize == 1024 && output.pages.size() == 2 && output.pages == h.states[4]);
+  auto final = g.read();
+  KJ_REQUIRE(final.logs.size() == 1 && final.logs.front() == result && final.through == 4);
 }
 
 void snapshotAlarm(kj::WaitScope& wait) {
