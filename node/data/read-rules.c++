@@ -83,7 +83,8 @@ struct Run {
 // One event and one active name per run. Advancing past a long merge
 // skips the small logs inside it without expanding them. A shorter log
 // of a higher term still leaves a longer overlap available on the next step.
-std::optional<ReadFailure> extend(ReadPlan& plan, std::vector<Run>& runs, size_t buffered) {
+std::optional<ReadFailure> extend(ReadPlan& plan, std::vector<Run>& runs, size_t buffered,
+    std::optional<uint64_t> omittedStart = {}) {
   using Event = std::pair<uint64_t, size_t>;
   std::priority_queue<Event, std::vector<Event>, std::greater<>> events;
   auto better = [&](size_t a, size_t b) {
@@ -96,7 +97,7 @@ std::optional<ReadFailure> extend(ReadPlan& plan, std::vector<Run>& runs, size_t
     plan.peakWorkingRecords = std::max(plan.peakWorkingRecords,
         buffered + events.size() + active.size() + retained(plan));
   };
-  plan.through = plan.snapshot ? plan.snapshot->end : 0;
+  const auto initial = plan.through;
   for (size_t i = 0; i < runs.size(); ++i) {
     auto& run = runs[i];
     if (run.first.kind == File::SNAPSHOT || run.first.kind == File::CUT) continue;
@@ -106,6 +107,9 @@ std::optional<ReadFailure> extend(ReadPlan& plan, std::vector<Run>& runs, size_t
   measure();
   while (plan.through < UINT64_MAX) {
     auto position = plan.through + 1;
+    // At the first position the window includes the best of the overflow.
+    // Stop before any later decision could depend on an omitted file.
+    if (plan.through != initial && omittedStart && position >= *omittedStart) break;
     while (!events.empty() && events.top().first <= position) {
       auto i = events.top().second;
       events.pop();
@@ -136,22 +140,28 @@ std::optional<ReadFailure> extend(ReadPlan& plan, std::vector<Run>& runs, size_t
 class Planner final: public ReadPlanner {
 public:
   void add(std::span<const std::string_view> names) override {
+    if (pass == COMPLETE) throw std::logic_error("completed planning pass");
+    seen += names.size();
     if (failure) return;
     for (auto name : names) {
       auto file = parseFileName(name);
       if (!file) continue;
+      if (pass != NORMAL) {
+        collect(*file);
+        if (failure) return;
+        continue;
+      }
       const File* line = nullptr;
       if (logsOnly) {
         if (file->kind == File::CUT || file->kind == File::SNAPSHOT)
           throw std::invalid_argument("boundary after log pass started");
-        auto it = std::lower_bound(lines.begin(), lines.end(), file->term,
-            [](const File& boundary, Term term) { return boundary.term > term; });
-        if (it != lines.begin()) line = &*std::prev(it);
+        line = fence(file->term);
         if (plan.snapshot && file->end <= plan.snapshot->end && (!line || file->end <= limit(*line)))
           continue;  // no replay or exclusion record needed
       }
       if (!runs.empty() && runs.back().append(*file)) continue;
       if (runs.size() == MAX_PLANNING_RECORDS) {
+        compacted = true;
         if (logsOnly || !summarize()) {
           failure = ReadFailure{ReadFailure::LIMIT, 0, *file};
           return;
@@ -171,14 +181,116 @@ public:
     runs.clear();
   }
 
+  bool repeat() override {
+    if (pass == NORMAL) {
+      if (!compacted || (failure && failure->reason != ReadFailure::LIMIT)) return false;
+      // A lossy summary may hide a needed name. Start over from the
+      // capture, keeping only cuts and the lowest snapshot of each term.
+      failure.reset();
+      auto input = plan.peakBufferedRecords;
+      auto peak = std::max(plan.peakWorkingRecords, runs.size() + lines.size() + retained(plan));
+      runs.clear();
+      lines.clear();
+      plan = {};
+      plan.peakBufferedRecords = input;
+      plan.peakWorkingRecords = std::max(peak, input);
+      logsOnly = true;
+      expected = seen;
+      seen = 0;
+      pass = BOUNDARIES;
+      return true;
+    }
+    if (failure || pass == COMPLETE) return false;
+    if (expected != seen) throw std::invalid_argument("inconsistent planning pass");
+    seen = 0;
+    if (pass == BOUNDARIES) {
+      while (!boundaries.empty()) {
+        auto file = boundaries.begin()->second;
+        boundaries.erase(boundaries.begin());
+        runs.push_back({file, file.end, nullptr});
+      }
+      failure = resolveBoundaries();
+      runs.clear();
+      // The next pass reports every actual excluded name and selects
+      // the greatest surviving image, including irregular snapshot ends.
+      plan.excluded.clear();
+      plan.snapshot.reset();
+      pass = NAMES;
+    } else if (pass == NAMES) {
+      plan.through = plan.snapshot ? plan.snapshot->end : 0;
+      pass = WINDOW;
+    } else {
+      failure = extend(plan, runs, runs.size() + lines.size(), omittedStart);
+      runs.clear();
+      if (!omittedStart || plan.through == UINT64_MAX) pass = COMPLETE;
+      omittedStart.reset();
+    }
+    return !failure && pass != COMPLETE;
+  }
+
   std::variant<ReadPlan, ReadFailure> finish() override {
-    if (!failure && !logsOnly) failure = resolveBoundaries();
     if (failure) return *failure;
+    if (pass == COMPLETE) return std::move(plan);
+    if (pass != NORMAL) throw std::logic_error("incomplete planning pass");
+    if (!logsOnly) failure = resolveBoundaries();
+    if (failure) return *failure;
+    plan.through = plan.snapshot ? plan.snapshot->end : 0;
     if (auto error = extend(plan, runs, runs.size() + lines.size())) return *error;
     return std::move(plan);
   }
 
 private:
+  const File* fence(Term term) const {
+    auto it = std::lower_bound(lines.begin(), lines.end(), term,
+        [](const File& boundary, Term term) { return boundary.term > term; });
+    return it == lines.begin() ? nullptr : &*std::prev(it);
+  }
+
+  void collect(File file) {
+    if (pass == BOUNDARIES) {
+      if (file.kind != File::SNAPSHOT && file.kind != File::CUT) return;
+      auto key = std::pair{file.term, file.kind};
+      auto it = boundaries.find(key);
+      if (it == boundaries.end()) {
+        if (boundaries.size() == MAX_PLANNING_RECORDS) {
+          failure = ReadFailure{ReadFailure::LIMIT, 0, file};
+          return;
+        }
+        boundaries.emplace(key, file);
+      } else if (file.kind == File::CUT && it->second != file) {
+        failure = ReadFailure{ReadFailure::DUPLICATE_CUT, 0, file};
+      } else if (file.end < it->second.end) it->second = file;
+      return;
+    }
+    if (file.kind == File::CUT) return;
+    auto line = fence(file.term);
+    if (line && file.end > limit(*line)) {
+      if (pass != NAMES) return;
+      if (plan.excluded.size() == MAX_PLANNING_RECORDS) {
+        failure = ReadFailure{ReadFailure::LIMIT, 0, file};
+        return;
+      }
+      plan.excluded.push_back({file, *line});
+    } else if (pass == NAMES) {
+      if (file.kind == File::SNAPSHOT && (!plan.snapshot || file.end > plan.snapshot->end))
+        plan.snapshot = file;
+    } else if (file.kind != File::SNAPSHOT && file.end > plan.through) {
+      Run candidate{file, file.end, nullptr};
+      if (runs.size() < MAX_PLANNING_RECORDS) {
+        runs.push_back(candidate);
+      } else {
+        // Keep the best candidate at through+1 in the last slot, or
+        // the earliest future start if none in the overflow can join.
+        auto position = plan.through + 1;
+        const auto& prior = runs.back().first;
+        auto a = std::max(position, file.start), b = std::max(position, prior.start);
+        if (a < b || (a == b && lowerPriority(prior, file))) std::swap(candidate, runs.back());
+        if (!omittedStart || candidate.first.start < *omittedStart) omittedStart = candidate.first.start;
+      }
+    }
+    plan.peakWorkingRecords = std::max(plan.peakWorkingRecords, runs.size() + lines.size() + retained(plan));
+  }
+
   // A final snapshot can prove an entire older term's logs redundant
   // even if interrupted deletion left arbitrary holes. Keep one maximum
   // per term. A summary that could affect replay OR an exclusion fails
@@ -258,12 +370,18 @@ private:
       boundary = below;  // No line applies to a file in its own term.
       first = next;
     }
-    plan.peakWorkingRecords = std::max(plan.peakBufferedRecords, runs.size() + lines.size() + retained(plan));
+    plan.peakWorkingRecords = std::max({plan.peakWorkingRecords, plan.peakBufferedRecords,
+        runs.size() + lines.size() + retained(plan)});
     return std::nullopt;
   }
 
   ReadPlan plan{};
   bool logsOnly = false;
+  bool compacted = false;
+  size_t expected = 0, seen = 0;
+  enum { NORMAL, BOUNDARIES, NAMES, WINDOW, COMPLETE } pass = NORMAL;
+  std::map<std::pair<Term, File::Kind>, File> boundaries;
+  std::optional<uint64_t> omittedStart;
   std::vector<Run> runs;
   std::vector<File> lines;
   std::optional<ReadFailure> failure;
@@ -287,33 +405,18 @@ bool outside(const CoverageState& state, const File& file, Term owner) {
   return it == chain.end() || it->term != file.term;
 }
 
-Retention age(const ListedFile& item, uint64_t period) {
-  const auto start = item.lastModifiedUnixMs, now = item.pageDateUnixMs;
-  if (!start || now < start) return Retention::UNKNOWN;
-  return now - start >= period ? Retention::EXPIRED : Retention::KEPT;
-}
-
-// A proof of expiry stands even when another listing page was too early
-// to prove it. Without such a proof, an unknown clock prevents restore.
-// Within each class use the earliest LastModified, independent of replay.
-auto priority(const ListedFile& item, std::optional<uint64_t> period) {
-  auto status = period ? age(item, *period) : Retention::EXPIRED;
-  return std::pair{status == Retention::EXPIRED ? 0 : status == Retention::UNKNOWN ? 1 : 2,
-      item.lastModifiedUnixMs};
-}
-
 // Once two covers have started, a longer one with better evidence wins
 // every future query that the other could win. Keep only undominated ends.
 using Covers = std::map<uint64_t, ListedFile>;
 void insertCover(Covers& covers, const ListedFile& item, std::optional<uint64_t> period = {}) {
   auto end = item.file.end;
   auto it = covers.lower_bound(end);
-  const auto rank = priority(item, period);
+  const auto rank = item.priority(period);
   if (it != covers.end()) {
-    if (priority(it->second, period) <= rank) return;
+    if (it->second.priority(period) <= rank) return;
     if (it->first == end) it = covers.erase(it);
   }
-  while (it != covers.begin() && priority(std::prev(it)->second, period) >= rank)
+  while (it != covers.begin() && std::prev(it)->second.priority(period) >= rank)
     it = covers.erase(std::prev(it));
   covers.emplace_hint(it, end, item);
 }
@@ -336,7 +439,7 @@ void indexPositions(CoverageState& state, std::vector<size_t>& eligible, size_t 
   auto key = [&](size_t i) {
     const auto& item = state.replacements[i];
     const auto& file = item.file;
-    return std::tuple{priority(item, state.retentionMs), file.start, file.end, file.term, file.kind};
+    return std::tuple{item.priority(state.retentionMs), file.start, file.end, file.term, file.kind};
   };
   std::sort(eligible.begin(), eligible.end(), [&](size_t a, size_t b) { return key(a) > key(b); });
   for (auto i : eligible) {
@@ -359,6 +462,7 @@ void indexPositions(CoverageState& state, std::vector<size_t>& eligible, size_t 
 
 void prepare(CoverageState& state, Term owner, size_t pageSize) {
   auto& cursor = state.cursor.emplace();
+  cursor.peakWorkingRecords = pageSize + state.cutChain.size() + state.collectionPeak();
   std::map<Term, uint64_t> limits;
   const File* higher = nullptr;
   for (const auto& cut : state.cutChain) {
@@ -445,7 +549,7 @@ std::optional<Covered> smallLogCoverage(const CoverageState& state, const File& 
   auto end = positions.upper_bound(file.end);
   if (end == positions.begin() || !std::prev(end)->second) return std::nullopt;
   Covered result{file, state.replacements[*std::prev(end)->second]};
-  result.endpoint = age(result.replacement, *state.retentionMs);
+  result.endpoint = result.replacement.age(*state.retentionMs);
   result.range = Retention::EXPIRED;
   // One witness can win on both sides of a nested, older interval.
   std::set<size_t> seen;
@@ -460,7 +564,7 @@ std::optional<Covered> smallLogCoverage(const CoverageState& state, const File& 
     if (!seen.insert(*it->second).second) continue;
     const auto& witness = state.replacements[*it->second];
     contribute(result, witness, count);
-    auto status = age(witness, *state.retentionMs);
+    auto status = witness.age(*state.retentionMs);
     if (status == Retention::KEPT || result.range == Retention::EXPIRED) result.range = status;
   }
   return result;
@@ -499,7 +603,7 @@ std::optional<ReadFailure> verify(const ReadPlan& plan,
 std::vector<Covered> coveredFiles(std::span<const ListedFile> page, Term owner, CoverageState& state) {
   if (state.cutChain.size() > MAX_PLANNING_RECORDS || page.size() > MAX_PLANNING_RECORDS)
     throw std::length_error("coverage page or chain exceeds planning budget");
-  state.replacements.checkPage(page, owner);
+  state.replacements.checkPage(page, owner, state.retentionMs);
   if (!state.cursor) {
     if (state.replacements.empty() && state.replacements.forAllFiles()) {
       // A single publication can also supply the cover directly. Keep
@@ -539,12 +643,15 @@ std::vector<Covered> coveredFiles(std::span<const ListedFile> page, Term owner, 
       const auto* physical = earliestCover(state, file);
       if (!target && !physical) continue;
       Covered proof{file, target ? *target : *physical};
-      if (target) proof.endpoint = age(*target, *state.retentionMs);
+      if (target) proof.endpoint = target->age(*state.retentionMs);
       if (physical) {
-        proof.range = age(*physical, *state.retentionMs);
+        proof.range = physical->age(*state.retentionMs);
         // A physically expired merge cannot itself supply its end.
         // An equal-end snapshot is evaluated separately as its own file.
-        if (proof.range == Retention::EXPIRED) proof.endpoint = Retention::EXPIRED;
+        if (proof.range == Retention::EXPIRED && proof.endpoint != Retention::EXPIRED) {
+          proof.endpoint = Retention::EXPIRED;
+          proof.replacement = *physical;
+        }
         contribute(proof, *physical, count);
       }
       result.push_back(std::move(proof));
@@ -562,7 +669,7 @@ std::vector<Covered> coveredFiles(std::span<const ListedFile> page, Term owner, 
     }
     auto& proof = result.back();
     proof.range = proof.endpoint = proof.outsideChain ? Retention::EXPIRED
-                                                     : age(proof.replacement, *state.retentionMs);
+                                                     : proof.replacement.age(*state.retentionMs);
     contribute(proof, proof.replacement, count);
     measure(state, page.size(), result.size() + count);
   }

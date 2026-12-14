@@ -2,6 +2,7 @@
 
 #include "keys.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -12,6 +13,7 @@
 #include <span>
 #include <stdexcept>
 #include <string_view>
+#include <tuple>
 #include <variant>
 #include <vector>
 
@@ -62,7 +64,8 @@ struct Verification {
 // preferred covering log. Keep only planning state, never raw listing pages.
 // Consecutive equal-width logs share one input record. For large histories
 // feed cuts and snapshots first, call beginLogs(), then feed the logs of
-// the SAME captured listing. The caller owns replayable storage. LIMIT
+// the SAME captured listing. Use repeat() below to resolve irregular
+// histories at capacity. The caller owns replayable storage. LIMIT
 // refuses the whole plan if required evidence or output is too large.
 // Never serve a partial prefix or retry a resource failure as a gap.
 //
@@ -75,6 +78,10 @@ public:
   virtual ~ReadPlanner() = default;
   virtual void add(std::span<const std::string_view> relativeNames) = 0;
   virtual void beginLogs() {}  // fakes may collect both passes and resolve at finish()
+  // Before finish(), while repeat() returns true, add the complete
+  // captured query again (all kinds, no further beginLogs()). The
+  // caller owns the capture and must abort on any incomplete pass.
+  virtual bool repeat() { return false; }
   virtual std::variant<ReadPlan, ReadFailure> finish() = 0;
 };
 std::unique_ptr<ReadPlanner> newPlanner();
@@ -84,11 +91,23 @@ std::optional<ReadFailure> verify(const ReadPlan&, const std::function<Verificat
 
 // Keep both timestamps from the page that actually listed the replacement.
 // Never substitute the obsolete file's page time or the node wall clock.
+enum class Retention { KEPT, EXPIRED, UNKNOWN };
 struct ListedFile {
   File file;
   uint64_t lastModifiedUnixMs, pageDateUnixMs;
+
+  Retention age(uint64_t period) const {
+    if (!lastModifiedUnixMs || pageDateUnixMs < lastModifiedUnixMs) return Retention::UNKNOWN;
+    return pageDateUnixMs - lastModifiedUnixMs >= period ? Retention::EXPIRED : Retention::KEPT;
+  }
+  // Independent proof of expiry wins. Otherwise an unknown clock
+  // prevents restore. Within a class prefer the earliest LastModified.
+  auto priority(std::optional<uint64_t> period) const {
+    auto status = period ? age(*period) : Retention::EXPIRED;
+    return std::pair{status == Retention::EXPIRED ? 0 : status == Retention::UNKNOWN ? 1 : 2,
+        lastModifiedUnixMs};
+  }
 };
-enum class Retention { KEPT, EXPIRED, UNKNOWN };
 struct Covered {
   File obsolete;
   // In timed queries prefer the endpoint witness here when it differs
@@ -124,6 +143,7 @@ public:
     result.scoped = true;
     for (const auto& item : victims) {
       const auto& file = item.file;
+      result.scope.include(file.kind == File::SMALL_LOG ? file.start : file.end, file.end);
       if (file.kind == File::SMALL_LOG) result.logs.include(file.start, file.end);
       else if (file.kind != File::CUT) result.points.include(file.end, file.end);
     }
@@ -136,9 +156,24 @@ public:
       if (item.file.term > skipped) skipped = item.file.term;
       return;
     }
-    if (files.size() == MAX_PLANNING_RECORDS)
-      throw std::length_error("too many replacement files");
-    files.push_back(item);
+    if (stage == SELECT) {
+      ++seen;
+      select(item);
+      return;
+    }
+    if (stage == COMPLETE) throw std::logic_error("replacement pass already complete");
+    ++expected;
+    if (files.size() == MAX_PLANNING_RECORDS) {
+      if (!scoped) throw std::length_error("too many replacement files");
+      // The caller can feed these names again. Retain every term's
+      // strictest snapshot line before discarding individual identities.
+      stage = LINES;
+      for (const auto& prior : files) boundary(prior);
+      peak = files.size() + limits.size();
+      files.clear();
+    }
+    if (stage == LINES) boundary(item);
+    else files.push_back(item);
   }
   auto begin() { return files.begin(); }
   auto end() { return files.end(); }
@@ -150,12 +185,21 @@ public:
   bool forAllFiles() const { return !scoped; }
   bool needsLogRanges() const { return !scoped || logs.last != 0; }
   bool needsPoints() const { return !scoped || points.last != 0; }
-  void checkPage(std::span<const ListedFile> page, Term owner) const {
+  void checkPage(std::span<const ListedFile> page, Term owner,
+      std::optional<uint64_t> retentionMs) const {
+    if (stage == COMPLETE && period != retentionMs)
+      throw std::invalid_argument("changed retention requires a new replacement scan");
+    if (stage == LINES || stage == SELECT)
+      throw std::length_error("replacement evidence needs a complete repeat pass");
     if (!scoped) return;
     if (skipped > owner) throw std::invalid_argument("replacement above owner term");
     for (const auto& item : page) {
       const auto& file = item.file;
-      if (file.kind == File::CUT) continue;
+      if (file.kind == File::CUT) {
+        if (stage == COMPLETE && !scope.contains(file.end, file.end))
+          throw std::invalid_argument("cut outside replacement query");
+        continue;
+      }
       if (file.kind == File::SMALL_LOG ? !logs.contains(file.start, file.end)
                                        : !points.contains(file.end, file.end))
         throw std::invalid_argument("victim outside replacement query");
@@ -177,8 +221,48 @@ private:
     bool contains(uint64_t start, uint64_t end) const {
       return start >= first && end <= last;
     }
-  } logs, points;
+  } logs, points, scope;
   Term skipped{};
+
+  friend struct CoverageState;
+  enum { COLLECT, LINES, SELECT, COMPLETE } stage = COLLECT;
+  std::size_t expected = 0, seen = 0, peak = 0;
+  std::optional<uint64_t> period;
+  std::map<Term, uint64_t> limits;
+  std::map<std::tuple<File::Kind, uint64_t, uint64_t, bool>, std::size_t> slots;
+
+  void draw(Term term, uint64_t end) {
+    auto it = limits.find(term);
+    if (it != limits.end()) it->second = std::min(it->second, end);
+    else {
+      if (limits.size() == MAX_PLANNING_RECORDS) throw std::length_error("too many coverage lines");
+      limits.emplace(term, end);
+    }
+  }
+  void boundary(const ListedFile& item) {
+    skipped = std::max(skipped, item.file.term);
+    if (item.file.kind == File::SNAPSHOT) draw(item.file.term, item.file.end);
+  }
+  void select(const ListedFile& item) {
+    const auto& file = item.file;
+    const auto line = limits.upper_bound(file.term);
+    if (line != limits.end() && file.end > line->second) return;
+    if (!scope.intersects(file.start, file.end)) return;
+    // Eligible ranges of the same kind have identical effects inside
+    // the query when both clipped edges agree. Preserve the distinction
+    // between ending at the last point and spanning it.
+    auto key = std::tuple{file.kind, std::max(file.start, scope.first),
+        std::min(file.end, scope.last), file.end > scope.last};
+    auto it = slots.find(key);
+    if (it != slots.end()) {
+      auto& best = files[it->second];
+      if (item.priority(period) < best.priority(period)) best = item;
+      return;
+    }
+    if (files.size() == MAX_PLANNING_RECORDS) throw std::length_error("too many distinct query ranges");
+    slots.emplace(key, files.size());
+    files.push_back(item);
+  }
 };
 
 // Scratch space for coveredFiles. Each merge or snapshot adds at most
@@ -198,7 +282,8 @@ struct CoverageCursor {
 // Fill replacements across pages before the first call. For a single
 // publication without a full scan, supply only snapshot or only merged.
 // Supplying both without replacements throws invalid_argument. Reset
-// cursor before changing evidence, term or period.
+// cursor before changing evidence, term or period. A reduced scan
+// needs a fresh state and a full feed after any such change.
 struct CoverageState {
   std::optional<ListedFile> snapshot, merged;
   // Seed from the verified plan after our cut is present. An incomplete
@@ -208,6 +293,37 @@ struct CoverageState {
   ReplacementFiles replacements;
   std::optional<CoverageCursor> cursor;
   std::optional<uint64_t> retentionMs;
+
+  // After forPage(), feed the complete replacement stream in a
+  // do/while (state.repeat(page, owner)) loop before coveredFiles().
+  // On overflow the first pass resolves every higher line. The next
+  // keeps one actual witness per distinct effect inside this query.
+  bool repeat(std::span<const ListedFile> page, Term owner) {
+    auto& r = replacements;
+    if (r.stage == ReplacementFiles::COLLECT || r.stage == ReplacementFiles::COMPLETE) return false;
+    if (page.size() > MAX_PLANNING_RECORDS || cutChain.size() > MAX_PLANNING_RECORDS)
+      throw std::length_error("coverage page or chain exceeds planning budget");
+    if (r.skipped > owner) throw std::invalid_argument("replacement above owner term");
+    if (r.stage == ReplacementFiles::LINES) {
+      for (const auto& cut : cutChain) r.draw(cut.term, cut.start - 1);
+      uint64_t through = UINT64_MAX;
+      for (auto it = r.limits.rbegin(); it != r.limits.rend(); ++it) {
+        through = std::min(through, it->second);
+        it->second = through;
+      }
+      r.period = retentionMs;
+      r.stage = ReplacementFiles::SELECT;
+      return true;
+    }
+    if (r.expected != r.seen || r.period != retentionMs)
+      throw std::invalid_argument("inconsistent replacement pass");
+    r.peak = std::max(r.peak, r.files.size() + r.slots.size() + r.limits.size());
+    r.slots.clear();
+    r.limits.clear();
+    r.stage = ReplacementFiles::COMPLETE;
+    return false;
+  }
+  std::size_t collectionPeak() const { return replacements.peak; }
 
   // On capacity failure first shrink the victim page. If a single
   // small log still does not fit, bisect its logical range and replay
