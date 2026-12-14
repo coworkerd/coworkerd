@@ -679,6 +679,11 @@ Only the internal tool changes the system tenant's manifest.
   joins a lookup started earlier. If no verified replacement is
   available, refuse the request before dispatch. Never bypass a required
   policy by sending traffic directly.
+  On every withdrawal, even without eviction, notify the dependency
+  resolver synchronously. Before returning, invalidate pending reads and
+  cached policy results for that provider without I/O or a call back into
+  the catalog. Recompute linked callers afterwards. An inconclusive read
+  alone does not withdraw a provider. A late reply cannot reinstate it.
 - While the store cannot be reached, loaded tenants keep serving and others are refused with a named error.
 
 ## 8. Identities
