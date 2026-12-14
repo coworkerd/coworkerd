@@ -148,6 +148,9 @@ std::string requestHost(const std::string& host);
 // the prefix stays within the tenant's path space; any other prefix is kept as it is.
 std::string defaultHostPrefix(const std::string& tenant, const std::string& pathPrefix);
 void validateDefinition(const VersionDefinition& version);
+// For definitions already verified by state::readDefinition. Check runtime
+// settings without applying the legacy tenant grammar or encoding hash.
+void validateStoredWorkerSettings(const VersionDefinition& version);
 VersionPin versionPin(const VersionDefinition& version);
 // A manifest names Workers by their names in one tenant: each Worker, Binding target and route is read as
 // <tenant>/<name>. The deployment tool's default is DEFAULT_TENANT.

@@ -45,7 +45,10 @@ public:
   // The change-list consumer calls this on the same event loop before
   // stopping the namespace. No cancellation history survives the checks.
   void noticeDeletion(std::string_view namespaceId);
-  kj::Promise<bool> confirm(std::string id, std::string tenant, std::function<kj::Promise<bool>()> create);
+  // Check an expected registration inside the same deletion watch,
+  // including the first read. No separate preflight read is needed.
+  kj::Promise<bool> confirm(std::string id, std::string tenant, std::function<kj::Promise<bool>()> create,
+      std::optional<NamespaceRegistration> expected = {});
 
 private:
   struct Pending { std::string id; bool cancelled; };
