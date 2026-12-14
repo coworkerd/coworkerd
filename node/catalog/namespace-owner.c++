@@ -1,0 +1,306 @@
+#include "namespace-owner.h"
+
+#include "../alarm-schedule.h"
+#include "../durable-shards.h"
+#include "tenancy.h"
+
+#include <kj/debug.h>
+
+#include <algorithm>
+#include <stdexcept>
+#include <utility>
+
+namespace coworkerd::catalog {
+namespace {
+using Registration = state::NamespaceRegistration;
+
+OwnerLookup binding(const Registration& record, const Tenant& tenant) {
+  if (!tenant || tenant->manifest.tenantId != record.tenantId || !tenant->manifest.revision)
+    return LookupError::STORAGE_UNAVAILABLE;
+  const auto& manifest = tenant->manifest;
+  if (manifest.status != "active") return LookupError::NOT_FOUND;
+
+  // Resolve only within this tenant. The registration is immutable, the
+  // name and active version belong to the selected manifest revision.
+  std::optional<NamespaceOwner> result;
+  for (const auto& [name, db] : manifest.databases) {
+    if (db.id != record.namespaceId) continue;
+    if (result || record.kind != Registration::DATABASE || db.shards != record.shards)
+      return LookupError::STORAGE_UNAVAILABLE;
+    if (db.status != "active" || db.restore) return LookupError::NOT_FOUND;
+    result.emplace(tenant, record, workerFullId(record.tenantId, DATABASE_WORKER_NAME), name);
+  }
+  for (const auto& [worker, value] : manifest.workers) {
+    for (const auto& [name, ns] : value.namespaces) {
+      if (ns.id != record.namespaceId) continue;
+      if (result || record.kind != Registration::CLASS || ns.shards != record.shards)
+        return LookupError::STORAGE_UNAVAILABLE;
+      if (ns.status != "active") return LookupError::NOT_FOUND;
+      auto& owner = result.emplace(tenant, record, workerFullId(record.tenantId, worker), name);
+      if (!value.active) continue;
+      const auto& pointer = *value.active;
+      auto version = value.versions.find(pointer.versionId);
+      if (version == value.versions.end() || version->second.definitionHash != pointer.definitionHash ||
+          !tenant->content) return LookupError::STORAGE_UNAVAILABLE;
+      state::CodeKey key{record.tenantId, state::CodeKey::DEFINITION, pointer.definitionHash};
+      auto at = std::find_if(tenant->content->begin(), tenant->content->end(),
+          [&](const auto& object) { return object.key == key; });
+      if (at == tenant->content->end()) return LookupError::STORAGE_UNAVAILABLE;
+      auto definition = state::readDefinition(*at);
+      if (definition.workerId != owner.worker || definition.versionId != pointer.versionId)
+        return LookupError::STORAGE_UNAVAILABLE;
+      if (definition.declares(name)) owner.version = versionPin(definition);
+    }
+  }
+  if (!result) return LookupError::NOT_FOUND;
+  return std::move(*result);
+}
+
+kj::Promise<OwnerLookup> lookup(state::NamespaceReader& reader, TenantAccess& tenants, const std::string& id) {
+  auto first = co_await reader.registration(id);
+  if (!first) {
+    if (co_await reader.deleted(id)) co_return NamespaceDeleted{};
+    co_return LookupError::NOT_FOUND;
+  }
+  if (first->namespaceId != id || !state::validTenantId(first->tenantId) || first->shards != 1024 ||
+      (first->kind != Registration::CLASS && first->kind != Registration::DATABASE))
+    co_return LookupError::STORAGE_UNAVAILABLE;
+
+  // Keep the reader's pending check alive across the cold load. A
+  // deletion notice cancels it even during the final registration GET.
+  Lookup loaded = LookupError::NOT_FOUND;
+  auto load = [&]() -> kj::Promise<bool> {
+    loaded = co_await tenants.byId(first->tenantId);
+    co_return (co_await reader.registration(id)) == first;
+  };
+  if (!(co_await reader.confirm(id, first->tenantId, load))) {
+    // confirm() also fails for a cancelled check or a mismatch. Only a
+    // mark or retirement of a known registration proves deletion (§9).
+    if ((co_await reader.deleted(id)) || !(co_await reader.registration(id))) co_return NamespaceDeleted{};
+    co_return LookupError::STORAGE_UNAVAILABLE;
+  }
+  if (auto error = std::get_if<LookupError>(&loaded)) co_return *error;
+  auto& snapshot = std::get<Tenant>(loaded);
+  if (!snapshot || snapshot->manifest.tenantId != first->tenantId) co_return LookupError::STORAGE_UNAVAILABLE;
+  // A rename or an eviction can finish while registration is checked.
+  // Select again from the catalog, never install the earlier result.
+  auto latest = co_await tenants.byId(first->tenantId);
+  if (auto error = std::get_if<LookupError>(&latest)) co_return *error;
+  auto& selected = std::get<Tenant>(latest);
+  if (!selected || selected->manifest.revision < snapshot->manifest.revision ||
+      (selected->manifest.revision == snapshot->manifest.revision &&
+          selected->manifest.computation != snapshot->manifest.computation))
+    co_return LookupError::STORAGE_UNAVAILABLE;
+  co_return binding(*first, selected);
+}
+}  // namespace
+
+kj::Promise<OwnerLookup> namespaceOwner(state::NamespaceReader& reader, TenantAccess& tenants, std::string id) {
+  try {
+    state::key(state::NamespaceKey{id, false});
+  } catch (const std::invalid_argument&) {
+    co_return LookupError::NOT_FOUND;
+  }
+  try {
+    auto result = co_await lookup(reader, tenants, id);
+    if (std::holds_alternative<NamespaceDeleted>(result)) reader.noticeDeletion(id);
+    co_return result;
+  } catch (const kj::Exception&) {
+    co_return LookupError::STORAGE_UNAVAILABLE;
+  } catch (const std::invalid_argument&) {
+    co_return LookupError::STORAGE_UNAVAILABLE;
+  }
+}
+
+AlarmNamespace alarmNamespace(const OwnerLookup& result) {
+  using Status = AlarmNamespace::Status;
+  if (auto owner = std::get_if<NamespaceOwner>(&result))
+    return {owner->active() ? Status::ACTIVE : Status::PAUSED, owner->registration.tenantId};
+  if (std::holds_alternative<NamespaceDeleted>(result)) return {Status::DELETED, {}};
+  return {Status::UNKNOWN, {}};
+}
+
+DeploymentState::NamespaceOwner NamespaceOwner::deployment() const {
+  if (database()) {
+    return {registration.tenantId, worker, DATABASE_CLASS_NAME, classOrDatabase, "active", registration.shards,
+        PlatformClassRef{"coworkerd:platform", "SqlDatabase"}};
+  }
+  return {registration.tenantId, worker, classOrDatabase, {}, active() ? "active" : "paused", registration.shards};
+}
+
+bool NamespaceOwner::owns(const data::Shard& shard) const {
+  if (shard.namespaceId != registration.namespaceId || shard.number >= registration.shards) return false;
+  if (!database()) return true;
+  auto id = durableObjectIdFromName(registration.namespaceId, DATABASE_OBJECT_NAME);
+  return data::shardOf(id, registration.shards) == shard.number;
+}
+
+bool NamespaceOwner::owns(const data::Shard& shard, const data::Object& object) const {
+  if (!owns(shard) || !data::objectOnShard(object, shard, registration.shards)) return false;
+  return !database() || object.objectId == durableObjectIdFromName(registration.namespaceId, DATABASE_OBJECT_NAME);
+}
+
+NamespaceDispatch::NamespaceDispatch(state::NamespaceReader& reader, TenantAccess& tenants,
+    data::NamespaceRevocations& revocations)
+    : reader(reader), tenants(tenants), revocations(revocations) {}
+
+NamespaceDispatch::~NamespaceDispatch() {
+  for (auto& [id, entry] : held) tenants.unpin(entry.registration.tenantId);
+}
+
+void NamespaceDispatch::noticeDeletion(const std::string& id) {
+  revocations.revokeNamespaceDeleted(id);
+  reader.noticeDeletion(id);
+  auto removed = held.extract(id);
+  if (removed) tenants.unpin(removed.mapped().registration.tenantId);
+}
+
+kj::Promise<OwnerLookup> NamespaceDispatch::resolve(std::string id) {
+  return select(std::move(id), false);
+}
+
+kj::Promise<OwnerLookup> NamespaceDispatch::select(std::string id, bool verifyRegistration) {
+  auto request = ++issued;
+  OwnerLookup result = NamespaceDeleted{};
+  if (!revocations.isNamespaceDeleted(id)) {
+    auto it = held.find(id);
+    if (verifyRegistration || it == held.end()) {
+      result = co_await namespaceOwner(reader, tenants, id);
+    } else {
+      // §7.2: continue serving loaded, pinned tenants during an outage.
+      // Copy the immutable registration, not a slot reference across I/O.
+      auto record = it->second.registration;
+      try {
+        auto loaded = co_await tenants.byId(record.tenantId);
+        if (auto error = std::get_if<LookupError>(&loaded)) result = *error;
+        else result = binding(record, std::get<Tenant>(loaded));
+      } catch (const kj::Exception&) {
+        result = LookupError::STORAGE_UNAVAILABLE;
+      } catch (const std::invalid_argument&) {
+        result = LookupError::STORAGE_UNAVAILABLE;
+      }
+    }
+  }
+  if (std::holds_alternative<NamespaceDeleted>(result) || revocations.isNamespaceDeleted(id)) {
+    noticeDeletion(id);
+    co_return NamespaceDeleted{};
+  }
+  if (auto it = held.find(id); it != held.end()) {
+    auto& entry = it->second;
+    if (request <= entry.invalidatedThrough) co_return LookupError::STORAGE_UNAVAILABLE;
+    auto owner = std::get_if<NamespaceOwner>(&result);
+    if (!owner) {
+      // A deleting revision or miss has no owner to compare revisions
+      // with. Require a fresh lookup before admitting another event.
+      entry.invalidatedThrough = issued;
+      entry.available = false;
+    } else {
+      auto& m = owner->tenant->manifest;
+      if (entry.registration != owner->registration || m.revision < entry.revision ||
+          (m.revision == entry.revision && m.computation != entry.computation))
+        co_return LookupError::STORAGE_UNAVAILABLE;
+      entry.revision = m.revision;
+      entry.computation = m.computation;
+      entry.available = true;
+    }
+  }
+  co_return result;
+}
+
+std::optional<std::string> NamespaceDispatch::loadedTenant(const std::string& id) const {
+  // For alarm accounting only. This gives no authority to dispatch.
+  auto it = held.find(id);
+  if (it == held.end() || !it->second.available || revocations.isNamespaceDeleted(id)) return std::nullopt;
+  return it->second.registration.tenantId;
+}
+
+kj::Promise<std::optional<data::ResolvedNamespace>> NamespaceDispatch::resolveRegistration(std::string id) {
+  auto result = co_await select(std::move(id), true);
+  if (auto owner = std::get_if<NamespaceOwner>(&result)) {
+    co_return data::ResolvedNamespace{owner->registration.tenantId, owner->registration.shards};
+  }
+  if (auto error = std::get_if<LookupError>(&result); error && *error != LookupError::NOT_FOUND)
+    failStorage("alarm namespace lookup unavailable");
+  co_return std::nullopt;
+}
+
+kj::Promise<bool> NamespaceDispatch::createTerm(data::Shard shard, std::string tenantId,
+    std::function<kj::Promise<bool>()> create) {
+  auto result = co_await select(shard.namespaceId, true);
+  auto owner = std::get_if<NamespaceOwner>(&result);
+  if (!owner || !owner->owns(shard) || owner->registration.tenantId != tenantId) co_return false;
+  auto attempt = [&]() -> kj::Promise<bool> {
+    if (revocations.isNamespaceDeleted(shard.namespaceId)) co_return false;
+    co_return co_await create();
+  };
+  if (!(co_await state::createNamespaceTerm(reader, shard.namespaceId, tenantId, attempt))) co_return false;
+  auto after = co_await select(shard.namespaceId, true);
+  auto confirmed = std::get_if<NamespaceOwner>(&after);
+  co_return confirmed && confirmed->registration == owner->registration && confirmed->owns(shard) &&
+      !revocations.isNamespaceDeleted(shard.namespaceId);
+}
+
+kj::Promise<OwnerLookup> NamespaceDispatch::adopt(data::Shard shard, data::Term term,
+    std::function<bool()> eligible) {
+  auto result = co_await select(shard.namespaceId, true);
+  auto owner = std::get_if<NamespaceOwner>(&result);
+  if (!owner) co_return result;
+  if (!term.generation || !term.number || !owner->owns(shard) || !eligible || !eligible() ||
+      revocations.isRevoked(shard, term)) co_return LookupError::NOT_FOUND;
+  auto& m = owner->tenant->manifest;
+  auto [it, first] = held.try_emplace(shard.namespaceId, owner->registration, m.revision, m.computation, true);
+  if (first) {
+    try {
+      tenants.pin(owner->tenant);
+    } catch (const kj::Exception&) {
+      held.erase(it);
+      co_return LookupError::STORAGE_UNAVAILABLE;
+    }
+  }
+  auto& slots = it->second.terms;
+  auto slot = slots.find(shard.number);
+  if (slot != slots.end() && slot->second > term) co_return LookupError::NOT_FOUND;
+  slots.insert_or_assign(shard.number, term);
+  co_return result;
+}
+
+void NamespaceDispatch::release(const data::Shard& shard, data::Term term) {
+  revocations.revokeTerm(shard, term);
+  auto it = held.find(shard.namespaceId);
+  if (it == held.end()) return;
+  auto& slots = it->second.terms;
+  auto slot = slots.find(shard.number);
+  if (slot == slots.end() || slot->second != term) return;
+  slots.erase(slot);
+  if (slots.empty()) tenants.unpin(held.extract(it).mapped().registration.tenantId);
+}
+
+bool NamespaceDispatch::alarm(const NamespaceOwner& owner, const data::Shard& shard, data::Term term,
+    const data::Object& object, const std::string& tenantId) const {
+  if (!owner.active() || owner.registration.tenantId != tenantId || !owner.owns(shard, object)) return false;
+  auto it = held.find(shard.namespaceId);
+  if (it == held.end()) return false;
+  auto& entry = it->second;
+  if (!entry.available || entry.registration != owner.registration || !owner.tenant ||
+      entry.revision != owner.tenant->manifest.revision || entry.computation != owner.tenant->manifest.computation)
+    return false;
+  auto slot = entry.terms.find(shard.number);
+  return slot != entry.terms.end() && slot->second == term && !revocations.isRevoked(shard, term);
+}
+
+bool NamespaceDispatch::forwarded(const NamespaceOwner& owner, const data::Shard& shard, data::Term term,
+    const data::Object& object, const DeploymentState::NamespaceOwner& target, const VersionPin* pinned) const {
+  if (!alarm(owner, shard, term, object, target.tenant)) return false;
+  auto expected = owner.deployment();
+  return target.workerId == expected.workerId && target.className == expected.className &&
+      target.database == expected.database && target.active() && target.shards == expected.shards &&
+      (!target.platformClass || target.platformClass == expected.platformClass) &&
+      (!pinned || owner.version == *pinned);
+}
+
+bool NamespaceDispatch::socket(const NamespaceOwner& owner, const data::Shard& shard, data::Term term,
+    const data::Object& object, const std::string& tenantId, const VersionPin& pinned) const {
+  return !owner.database() && owner.version == pinned && alarm(owner, shard, term, object, tenantId);
+}
+
+}  // namespace coworkerd::catalog
