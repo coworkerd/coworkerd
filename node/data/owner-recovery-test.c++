@@ -34,7 +34,7 @@ struct Namespace {
 using Proof = std::variant<std::monostate, FacetKey, Namespace>;
 struct Recovery {
   virtual ~Recovery() = default;
-  virtual kj::Promise<void> fence(Stream) = 0;
+  virtual kj::Promise<void> fence(Database, Term) = 0;
   virtual kj::Promise<Proof> prove(Stream) = 0;
   virtual kj::Promise<void> persist(Stream, Proof) = 0;
 };
@@ -62,12 +62,16 @@ struct Fixture {
   Reader reader;
   RecoveryJournal journal;
   Database db;
-  bool stopped = false, deleted = false, lose = false, drop = false;
+  bool stopped = false, deleted = false, lose = false, drop = false, failStop = false;
   unsigned saves = 0, facets = 0;
   Fixture(const kj::Directory& dir, Database db): journal(dir, db, term), db(db) {}
   Settlement bind(RecordBorrows& borrows) {
     return {db, term, reader, borrows, {
-      [&]() -> kj::Promise<void> { stopped = true; return kj::READY_NOW; },
+      [&]() -> kj::Promise<void> {
+        if (failStop) return KJ_EXCEPTION(DISCONNECTED, "stop incomplete");
+        stopped = true;
+        return kj::READY_NOW;
+      },
       [&]() -> kj::Promise<OwnerEvidence> { return journal.read(); },
       [&](uint64_t upper, DeletionBasis basis) -> kj::Promise<void> {
         ++saves;
@@ -88,23 +92,46 @@ void settlement(const kj::Directory& dir, Database db, kj::WaitScope& wait) {
   Stream target{db, term, 2};
   {
     Fixture f(dir, db);
-    f.journal.expose(2);
     f.journal.expose(1);
     RecordBorrows borrows;
     auto held = borrows.borrow();
     auto recovery = f.bind(borrows);
     reject([&] { recovery.prove(target).wait(wait); });
-    auto pending = recovery.fence(target);
-    expect(!pending.poll(wait) && f.stopped && !f.reader.probes && !f.saves, "did not wait for borrowed bytes");
-    reject([&] { borrows.borrow(); });
+    Term other{term.generation, term.number + 1};
+    Database sibling{db.object, 6};
+    reject([&] { recovery.fence(sibling, term).wait(wait); });
+    reject([&] { recovery.fence(db, other).wait(wait); });
+    expect(!borrows.closed() && !f.stopped, "wrong fence closed the stream");
+    {
+      auto cancelled = recovery.fence(db, term);
+      expect(!cancelled.poll(wait) && f.stopped && !f.reader.probes && !f.saves,
+          "did not wait for borrowed bytes");
+      reject([&] { borrows.borrow(); });
+      f.journal.expose(2);  // An admitted write finishes during the fence.
+      f.journal.expose(1);  // A late repeat must not lower the boundary.
+    }
+    reject([&] { recovery.prove(target).wait(wait); });
+    auto pending = recovery.fence(db, term);
+    expect(!pending.poll(wait), "retry forgot outstanding borrow");
     held.reset();
     pending.wait(wait);
+    reject([&] { recovery.prove({sibling, term, 2}).wait(wait); });
+    reject([&] { recovery.prove({db, other, 2}).wait(wait); });
+    reject([&] { recovery.prove({db, term, 1}).wait(wait); });
     expect(recovery.prove(target).wait(wait).index() == 0, "inferred deletion");
     f.deleted = db.number != 0;
     f.reader.marked = !db.number;
     auto proof = recovery.prove(target).wait(wait);
     expect(proof.index() == (db.number ? 1u : 2u) && !f.reader.reads, "missed permanent mark");
+    reject([&] { recovery.prove({db, term, 3}).wait(wait); });
     reject([&] { recovery.persist({db, term, 1}, proof).wait(wait); });
+    f.failStop = true;
+    reject([&] { recovery.fence(db, term).wait(wait); });
+    reject([&] { recovery.prove(target).wait(wait); });
+    f.failStop = false;
+    recovery.fence(db, term).wait(wait);
+    reject([&] { recovery.persist(target, proof).wait(wait); });
+    proof = recovery.prove(target).wait(wait);
     reject([&] { recovery.persist(target, FacetKey{{db.object, 4}, true}).wait(wait); });
     f.drop = true;
     reject([&] { recovery.persist(target, proof).wait(wait); });
@@ -117,7 +144,8 @@ void settlement(const kj::Directory& dir, Database db, kj::WaitScope& wait) {
   Fixture reopened(dir, db);
   RecordBorrows borrows;
   auto recovery = reopened.bind(borrows);
-  recovery.fence(target).wait(wait);
+  recovery.fence(db, term).wait(wait);
+  reject([&] { recovery.prove({db, term, 3}).wait(wait); });
   auto proof = recovery.prove(target).wait(wait);
   recovery.persist(target, proof).wait(wait);
   auto state = reopened.journal.read();
@@ -135,7 +163,10 @@ void offline(const kj::Directory& dir, kj::WaitScope& wait) {
   RecordBorrows borrows;
   auto recovery = f.bind(borrows);
   Stream target{db, term, 2};
-  recovery.fence(target).wait(wait);
+  recovery.fence(db, term).wait(wait);
+  reject([&] { recovery.prove({db, term, 0}).wait(wait); });
+  f.journal.published({db, {File::SMALL_LOG, 1, 2, term}});
+  reject([&] { recovery.prove({db, term, 1}).wait(wait); });
   f.reader.missing = true;
   expect(recovery.prove(target).wait(wait).index() == 0 && !f.reader.reads, "unverified absence");
   auto wrong = f.reader.record;

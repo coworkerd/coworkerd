@@ -121,11 +121,12 @@ public:
       : db(std::move(db)), term(term), namespaces(namespaces), borrows(borrows),
         hooks(std::move(hooks)) {}
 
-  kj::Promise<void> fence(Stream target) override {
-    KJ_REQUIRE(target.database == db && target.term == term && target.through,
-        "wrong settlement identity");
-    if (upper) { KJ_REQUIRE(upper == target.through, "changed settlement boundary"); }
-    upper = target.through;
+  // An admitted callback may still add a record during stop. The budget
+  // selects the last position only once the fence and all tickets settle.
+  kj::Promise<void> fence(Database database, Term epoch) override {
+    KJ_REQUIRE(database == db && epoch == term, "wrong settlement identity");
+    stopped = false;
+    basis = DeletionBasis::NONE;
     auto drained = borrows.close();
     co_await hooks.stop();
     co_await drained;
@@ -136,9 +137,12 @@ public:
     check(target);
     basis = DeletionBasis::NONE;
     auto evidence = co_await hooks.load();
+    KJ_REQUIRE(target.through >= evidence.exposed && target.through >= evidence.published,
+        "incomplete settlement boundary");
+    KJ_REQUIRE(!evidence.settled || evidence.settled == target.through, "different persisted settlement");
+    upper = target.through;
     auto id = db.object.namespaceId;
     if (evidence.settled) {
-      KJ_REQUIRE(evidence.settled == upper, "different persisted settlement");
       basis = evidence.deletion;
     } else if (co_await namespaces.deleted(id)) {
       basis = DeletionBasis::NAMESPACE;
@@ -181,8 +185,8 @@ private:
   DeletionBasis basis = DeletionBasis::NONE;
 
   void check(const Stream& target) const {
-    KJ_REQUIRE(stopped && target.database == db && target.term == term && target.through == upper,
-        "unfenced or unrelated settlement");
+    KJ_REQUIRE(stopped && target.database == db && target.term == term && target.through &&
+        (!upper || target.through == upper), "unfenced or unrelated settlement");
   }
   Proof proof() const {
     switch (basis) {
