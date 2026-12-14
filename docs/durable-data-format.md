@@ -247,6 +247,27 @@ A cut marker on the chain stays until a snapshot covers it, and then for the ret
 
 ## 7. Local files
 
+**Local owner recovery journal**
+
+The owner keeps this evidence with the durable log, outside the evictable database cache.
+One atomic replacement records the following lines in order. Each ends in a newline.
+Numbers are unsigned decimal with no leading zeros except for zero itself.
+
+| Line | Field | Meaning |
+| --- | --- | --- |
+| 1 | Stream | Database prefix with slashes replaced by hyphens, followed by `<generation>-<term>.recovery`. Must match the file name. |
+| 2 | Registered | One if the owner verified registration of this exact namespace, otherwise zero. |
+| 3 | Possible exposure | Highest position that may have been confirmed, sent or uploaded. Zero gives no independent proof of non-exposure. |
+| 4 | Published | Last position of the independently verified contiguous bucket prefix, initially zero. A partner upload can advance this value. |
+| 5 | Settled | Last position of the permanently closed stream, or zero while unsettled. |
+| 6 | Deletion evidence | Zero while unsettled, one for the exact facet mark, two for the namespace mark, three for a previously verified registration now absent on an exact read. |
+
+The owner syncs the file and the containing directory before returning charged bytes.
+A retry verifies the same stream and boundary. Settlement preserves confirmation history
+and possible exposure without advancing publication. These lines are private to the node.
+
+**Local database cache**
+
 Local database files are a cache, evicted by idle time and size once all their changes are in the bucket. After a process restart the node reuses them: it keeps a position record per database (term, commit number, database checksum), cuts off what the database file holds beyond the recorded position, and continues with the logs after it; a database that does not match is rebuilt from the bucket. After a machine restart or a power loss everything is restored from the bucket. Nothing local is part of the format.
 
 ## 8. File contents

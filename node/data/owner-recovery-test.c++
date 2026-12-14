@@ -1,0 +1,233 @@
+#include "owner-recovery.h"
+
+#include <cstdlib>
+#include <filesystem>
+#include <stdexcept>
+#include <unistd.h>
+#include <variant>
+
+namespace {
+using namespace coworkerd;
+using namespace coworkerd::data;
+
+const Database facet{{std::string(64, 'a'), std::string(64, 'b')}, 3};
+const Database root{facet.object, 0};
+const Term term{1, 7};
+
+void expect(bool value, const char* reason) {
+  if (!value) throw std::runtime_error(reason);
+}
+
+template <class Action>
+void reject(Action action) {
+  try { action(); } catch (const kj::Exception&) { return; }
+  throw std::runtime_error("accepted uncertain recovery");
+}
+
+struct Stream { Database database; Term term; uint64_t through; };
+struct Namespace {
+  std::string namespaceId;
+  enum Evidence { MARK, KNOWN_REGISTRATION_ABSENT } evidence;
+};
+using Proof = std::variant<std::monostate, FacetKey, Namespace>;
+struct Recovery {
+  virtual ~Recovery() = default;
+  virtual kj::Promise<void> fence(Stream) = 0;
+  virtual kj::Promise<Proof> prove(Stream) = 0;
+  virtual kj::Promise<void> persist(Stream, Proof) = 0;
+};
+using Settlement = OwnerSettlement<Recovery, Stream, Proof, Namespace>;
+
+struct Reader final: state::NamespaceReader {
+  bool marked = false, missing = false, unavailable = false;
+  unsigned reads = 0, probes = 0;
+  state::NamespaceRegistration record{facet.object.namespaceId, "tenant", state::NamespaceRegistration::CLASS, 64, 1};
+  kj::Promise<bool> deleted(std::string id) override {
+    expect(id == facet.object.namespaceId, "wrong mark");
+    ++probes;
+    return marked;
+  }
+  kj::Promise<std::optional<state::NamespaceRegistration>> registration(std::string id) override {
+    expect(id == facet.object.namespaceId, "wrong exact registration");
+    ++reads;
+    if (unavailable) return KJ_EXCEPTION(DISCONNECTED, "unknown registration");
+    if (missing) return std::optional<state::NamespaceRegistration>{};
+    return std::optional{record};
+  }
+};
+
+struct Fixture {
+  Reader reader;
+  RecoveryJournal journal;
+  Database db;
+  bool stopped = false, deleted = false, lose = false, drop = false;
+  unsigned saves = 0, facets = 0;
+  Fixture(const kj::Directory& dir, Database db): journal(dir, db, term), db(db) {}
+  Settlement bind(RecordBorrows& borrows) {
+    return {db, term, reader, borrows, {
+      [&]() -> kj::Promise<void> { stopped = true; return kj::READY_NOW; },
+      [&]() -> kj::Promise<OwnerEvidence> { return journal.read(); },
+      [&](uint64_t upper, DeletionBasis basis) -> kj::Promise<void> {
+        ++saves;
+        if (!drop) journal.settle(upper, basis);
+        if (lose) return KJ_EXCEPTION(DISCONNECTED, "lost settlement reply");
+        return kj::READY_NOW;
+      },
+      [&](std::string name) -> kj::Promise<bool> {
+        ++facets;
+        expect(db.number && name == key(FacetKey{db, true}), "wrong facet mark");
+        return deleted;
+      }
+    }};
+  }
+};
+
+void settlement(const kj::Directory& dir, Database db, kj::WaitScope& wait) {
+  Stream target{db, term, 2};
+  {
+    Fixture f(dir, db);
+    f.journal.expose(2);
+    f.journal.expose(1);
+    RecordBorrows borrows;
+    auto held = borrows.borrow();
+    auto recovery = f.bind(borrows);
+    reject([&] { recovery.prove(target).wait(wait); });
+    auto pending = recovery.fence(target);
+    expect(!pending.poll(wait) && f.stopped && !f.reader.probes && !f.saves, "did not wait for borrowed bytes");
+    reject([&] { borrows.borrow(); });
+    held.reset();
+    pending.wait(wait);
+    expect(recovery.prove(target).wait(wait).index() == 0, "inferred deletion");
+    f.deleted = db.number != 0;
+    f.reader.marked = !db.number;
+    auto proof = recovery.prove(target).wait(wait);
+    expect(proof.index() == (db.number ? 1u : 2u) && !f.reader.reads, "missed permanent mark");
+    reject([&] { recovery.persist({db, term, 1}, proof).wait(wait); });
+    reject([&] { recovery.persist(target, FacetKey{{db.object, 4}, true}).wait(wait); });
+    f.drop = true;
+    reject([&] { recovery.persist(target, proof).wait(wait); });
+    expect(!f.journal.read().settled, "settled before persistence");
+    f.drop = false;
+    f.lose = true;
+    reject([&] { recovery.persist(target, proof).wait(wait); });
+  }
+  // Fresh local reader. Both remote names may already have been swept.
+  Fixture reopened(dir, db);
+  RecordBorrows borrows;
+  auto recovery = reopened.bind(borrows);
+  recovery.fence(target).wait(wait);
+  auto proof = recovery.prove(target).wait(wait);
+  recovery.persist(target, proof).wait(wait);
+  auto state = reopened.journal.read();
+  expect(!reopened.reader.probes && !reopened.facets && state.settled == 2 && state.exposed == 2 &&
+      !state.published && state.deletion == (db.number ? DeletionBasis::FACET : DeletionBasis::NAMESPACE),
+      "lost settlement, invented coverage or forgot possible exposure");
+  reject([&] { reopened.journal.expose(3); });
+  reject([&] { reopened.journal.settle(3, state.deletion); });
+  reject([&] { reopened.journal.published({db, {File::SMALL_LOG, 1, 1, term}}); });
+}
+
+void offline(const kj::Directory& dir, kj::WaitScope& wait) {
+  Database db{facet.object, 5};
+  Fixture f(dir, db);
+  RecordBorrows borrows;
+  auto recovery = f.bind(borrows);
+  Stream target{db, term, 2};
+  recovery.fence(target).wait(wait);
+  f.reader.missing = true;
+  expect(recovery.prove(target).wait(wait).index() == 0 && !f.reader.reads, "unverified absence");
+  auto wrong = f.reader.record;
+  wrong.namespaceId[0] = 'f';
+  reject([&] { f.journal.registered(wrong); });
+  f.journal.registered(f.reader.record);
+  f.reader.unavailable = true;
+  reject([&] { recovery.prove(target).wait(wait); });
+  f.reader.unavailable = f.reader.missing = false;
+  expect(recovery.prove(target).wait(wait).index() == 0, "live registration treated as deleted");
+  f.reader.missing = true;
+  auto proof = recovery.prove(target).wait(wait);
+  expect(std::get<Namespace>(proof).evidence == Namespace::KNOWN_REGISTRATION_ABSENT &&
+      f.reader.reads == 3, "cached or missed named absence");
+  recovery.persist(target, proof).wait(wait);
+  expect(f.journal.read().deletion == DeletionBasis::REGISTRATION_GONE, "forgot exact absence");
+}
+
+void lateBorrow(kj::WaitScope& wait) {
+  struct Publisher {
+    kj::Promise<void> save;
+    bool invoked = false;
+    kj::Promise<bool> prepareExposure(uint64_t, Publisher&) {
+      invoked = true;
+      co_await kj::mv(save);
+      co_return true;
+    }
+  };
+  auto reply = kj::newPromiseAndFulfiller<void>();
+  Publisher publisher{kj::mv(reply.promise)};
+  RecordBorrows borrows;
+  auto blocked = borrowRecovered(borrows, publisher, 2, publisher);
+  expect(!blocked.poll(wait) && publisher.invoked, "lent before persistence");
+  auto drained = borrows.close();
+  expect(!drained.poll(wait), "did not hold through exposure check");
+  reply.fulfiller->fulfill();
+  reject([&] { blocked.wait(wait); });
+  drained.wait(wait);
+}
+
+void laterTerm(const kj::Directory& dir) {
+  Database db{facet.object, 10};
+  FileKey cut{db, {File::CUT, 10, 10, term}};
+  FileKey logs[] = {{db, {File::SNAPSHOT, 1, 7, {1, 4}}},
+                    {db, {File::SMALL_LOG, 7, 9, {1, 6}}}};
+  RecoveryJournal journal(dir, db, term);
+  reject([&] { journal.inherit(cut, {}); });
+  reject([&] { journal.inherit(cut, std::span(logs).first(1)); });
+  logs[1].file.start = 9;
+  reject([&] { journal.inherit(cut, logs); });
+  logs[1].file.start = 7;
+  logs[1].database = root;
+  reject([&] { journal.inherit(cut, logs); });
+  logs[1].database = db;
+  logs[1].file.term = term;
+  reject([&] { journal.inherit(cut, logs); });
+  logs[1].file.term = {1, 6};
+  journal.inherit(cut, logs);
+  journal.published({db, {File::SMALL_LOG, 10, 10, term}});
+  journal.inherit(cut, logs);
+  expect(journal.read().published == 10, "later term lost its published prefix");
+}
+
+void publishedPrefix(const kj::Directory& dir) {
+  Database db{facet.object, 9};
+  struct Suffix { Database database; Term term; uint64_t first, last; } suffix{db, term, 2, 2};
+  struct Prefix { bool alreadyCovered = true; };
+  RecoveryJournal journal(dir, db, term);
+  journal.expose(1);
+  expect(!journal.retained(suffix, Prefix{}).alreadyCovered, "exposure proved publication");
+  reject([&] { journal.published({root, {File::SMALL_LOG, 1, 1, term}}); });
+  reject([&] { journal.published({db, {File::SMALL_LOG, 1, 1, {1, 6}}}); });
+  reject([&] { journal.published({db, {File::SMALL_LOG, 2, 2, term}}); });
+  reject([&] { journal.published({db, {File::CUT, 1, 1, term}}); });
+  journal.published({db, {File::SMALL_LOG, 1, 1, term}});
+  RecoveryJournal reopened(dir, db, term);
+  expect(reopened.retained(suffix, Prefix{}).alreadyCovered, "lost partner publication after sweep");
+  reopened.expose(2);
+  reject([&] { reopened.retained(suffix, Prefix{}); });
+}
+}  // namespace
+
+int main() {
+  kj::EventLoop loop;
+  kj::WaitScope wait(loop);
+  auto temp = (std::filesystem::temp_directory_path() / "owner-recovery-XXXXXX").string();
+  KJ_REQUIRE(::mkdtemp(temp.data()) != nullptr);
+  KJ_DEFER({ std::error_code ignored; std::filesystem::remove_all(temp, ignored); });
+  auto fs = kj::newDiskFilesystem();
+  auto dir = fs->getRoot().openSubdir(fs->getCurrentPath().evalNative(temp.c_str()), kj::WriteMode::MODIFY);
+  offline(*dir, wait);
+  settlement(*dir, facet, wait);
+  settlement(*dir, root, wait);
+  lateBorrow(wait);
+  publishedPrefix(*dir);
+  laterTerm(*dir);
+}
