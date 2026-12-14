@@ -347,7 +347,10 @@ For each new attempt draw 256 independent random bits, including after restart.
 For a given tenant and hostname, never reuse a known number, even from a
 withdrawn attempt. A withdrawn pair may have left no claim. Independent draws
 across writers and restarts suffice. No history of all draws is required.
-A retry of the same attempt keeps its number and sequence.
+A retry of the same attempt keeps its number and sequence. For example, withdraw
+a pending claim at sequence 8 and restart before its create arrives. A new add
+can still target 8 if 7 remains the last claim. It draws a new number. If the
+old create wins, its number cannot satisfy the new manifest.
 The manifest comes first and the claim last.
 
 1. To add a hostname, read the claim with the largest sequence k, then the manifest of the tenant it names (in
@@ -649,7 +652,11 @@ times, so offering it later changes no object.
 - A manifest has a size limit, and the quotas (secrets by total bytes, next to their count; versions; routes)
   keep a tenant below it.
 
-The key and its revocation are JSON objects. Each listed field is required on the indicated object.
+The key and its revocation are JSON objects. Each listed field is required
+exactly once on the indicated object. As in section 4.1, compare the version
+before rounding. Both `1.0` and `1e0` equal 1, but `1.00000000000000001` does
+not. On a read, ignore repeated unknown fields under section 5, rule 6.
+Repeating a defined field is invalid even if the values agree.
 
 | Object | Field | Value |
 | --- | --- | --- |
@@ -771,8 +778,10 @@ current hour, continuous traffic can span 745 UTC hours.
 
 Each node durably records its first retained hour. Use the later of this
 bound and the configured cutoff for both forms across all pages of a sweep.
-Keep the cutoff hour and expire only earlier hours. Persist the new bound and
-make it visible to readers before issuing the first deletion it permits.
+Keep the cutoff hour. An hour expires when its end is at or before the
+effective cutoff. Persist the new bound and make it visible to readers before
+issuing the first deletion it permits. History excludes the expired hour as
+soon as its final check sees that bound, even if both forms still exist.
 The bound never moves backward, even after a restart, a clock rollback or
 a change of retention period.
 A sealed hour never reopens. For a charge before the bound, log that the hour

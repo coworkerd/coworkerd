@@ -481,7 +481,18 @@ Not letting go on restart means that the node's databases are unavailable for th
 
 An owner can stall as a whole (a frozen virtual machine) and wake without knowing that it was replaced, with uploads, merges or deletions half done. Three rules keep this safe:
 
-- One number has one content (4.3). A partner refuses the old term from acceptance of `finish`. Its refusal survives restart from the moment it reaches durable storage, before the first answer page (6.3, step 3). Once enough partners have answered or been retired, the old owner cannot collect enough confirmations. It cannot switch to other partners because the term file fixes the list. An owner confirms a write, and a partner acknowledges a record, only while its own membership epoch has not expired by its lease clock (cluster-state.md, section 3); the owner makes the same check before every write to and delete from the bucket.
+- One number has one content (4.3). Accepting `finish` immediately closes
+  append admission for that shard and term. A failed flush leaves admission
+  closed while the partner retries. A crash before persistence can lose the
+  refusal. After persistence it survives even a crash before the first answer
+  page. That page waits for both durable refusal and completion of the work
+  in section 6.3, step 3.
+  Once enough partners have answered or been retired, the old owner cannot
+  collect enough confirmations. It cannot switch to other partners because
+  the term file fixes the list. An owner confirms a write, and a partner
+  acknowledges a record, only while its own membership epoch has not expired
+  by its lease clock (cluster-state.md, section 3). The owner makes the same
+  check before every write to and delete from the bucket.
 - Replacement first, then confirm the term in the bucket, then delete (section 5). What the old owner can still delete is only what the new owner already saw replaced when it took over.
 - On reading, the higher term decides (section 3, rule 4). A late file of the old owner or of a partner either has the content of the new owner's history (a harmless duplicate) or reaches beyond the new term's line (does not count). A cut draws a line only if it belongs to the chain selected by rule 4.
 
@@ -547,8 +558,11 @@ file alone cannot certify a transition.
   or overflowing bound cannot establish a fit. A peer byte count alone proves no
   encoded bound. Even an empty page set needs the file overhead. If the size is
   missing, derive a safe bound from the proposed write or refuse it before commit.
-  Admission and both uploaders use the same effective conditional request limit
-  (9.4, 12). Changing the peer limit alone leaves that limit unchanged.
+  Admission, the owner's uploader and the partner's uploader use the same
+  effective conditional request limit (9.4, 12). Raising the peer limit alone
+  leaves that limit unchanged. For example, if a record now fits the peer
+  limit but one permitted encoder would exceed the request limit by one
+  byte, refuse the commit. Neither uploader can split a single commit.
 
 ### LTX fields
 
