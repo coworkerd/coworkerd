@@ -56,6 +56,10 @@ public:
   // departed nodes, at writer startup and after the final history page.
   // Empty proves no seal. Fail the read or startup on uncertainty.
   virtual std::string sealedBefore(const std::string& node) const = 0;
+  // Synchronous notification for each nonzero charge rejected by retention,
+  // including deltas from logs(). The default writes a node diagnostic.
+  // An override must log without reentering the ledger or retaining references.
+  virtual void outsideRetention(const UsageId&, const std::string& firstRetainedHour) noexcept;
   // Fence older puts including cancelled ones. Before returning true,
   // persist the monotonic cutoff under the writer fence and reject all
   // future older puts, even after restart or a change in retention.

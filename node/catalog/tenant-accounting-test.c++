@@ -51,6 +51,10 @@ struct Store final : AccountingSource {
   std::optional<kj::Promise<void>> delay, seed, beforeApply;
   bool applying = false;
   std::string sealed;
+  std::vector<std::pair<UsageId, std::string>> rejected;
+  void outsideRetention(const UsageId& key, const std::string& firstRetainedHour) noexcept override {
+    rejected.emplace_back(key, firstRetainedHour);
+  }
   std::vector<std::string> tokens;
   size_t reads = 0;
   std::map<UsageId, UsageCounts> proven;
@@ -593,6 +597,47 @@ void sweepPages(kj::WaitScope& wait) {
   check(restart.dirty().size() == 1, "sealed cutoff hour excluded");
 }
 
+void rejectionNotices(kj::WaitScope& wait) {
+  {
+    struct Capture final : kj::ExceptionCallback {
+      std::vector<std::string> warnings;
+      void logMessage(kj::LogSeverity level, const char*, int, int, kj::String&& text) override {
+        if (level == kj::LogSeverity::WARNING) warnings.emplace_back(text.cStr());
+      }
+    } capture;
+    Store store;
+    store.AccountingSource::outsideRetention({"own", earlier, "routes"}, hour);
+    check(capture.warnings.size() == 1 && capture.warnings.front().contains("outside retention") &&
+        capture.warnings.front().contains(earlier) && capture.warnings.front().contains(hour) &&
+        capture.warnings.front().contains("routes"), "default retention diagnostic");
+  }
+
+  // Either a durable seal after rollback or the configured cutoff can win.
+  for (bool restarted : {false, true}) {
+    Store store;
+    store.sealed = restarted ? hour : earlier;
+    TenantAccounting ledger(store, "own", restarted ? start : start + 3600000, restarted ? 744 : 1);
+    ledger.charge("routes", earlier, {});
+    check(store.rejected.empty(), "zero delta notified");
+    ledger.charge("routes", earlier, {.egressBytes = 1});
+    const auto notice = std::pair{UsageId{"own", earlier, "routes"}, hour};
+    check(store.rejected.size() == 1 && store.rejected[0] == notice && ledger.dirty().empty(),
+        "missing direct rejection or wrong effective cutoff");
+    LogCursor cursor;
+    check(!ledger.logs("routes", earlier, cursor, 2, 1, 6) && store.rejected.size() == 1,
+        "gap reported as expired usage");
+    check(ledger.logs("routes", earlier, cursor, 1, 1, 4) &&
+        store.rejected.size() == 2 && store.rejected[1] == notice && ledger.dirty().empty(),
+        "missing cumulative rejection");
+    check(ledger.logs("routes", earlier, cursor, 1, 1, 4) &&
+        ledger.logs("routes", earlier, cursor, 2, 1, 4) &&
+        ledger.logs("routes", hour, cursor, 3, 1, 6) &&
+        store.rejected.size() == 2 && ledger.dirty() == std::vector<UsageId>{id} &&
+        ledger.flush(id).wait(wait) && same(store.saved.at(id).counts, {.logLines = 2}),
+        "duplicate notice or expired log lines moved to cutoff hour");
+  }
+}
+
 void storage() {
   StorageContributions independent("routes", "own");
   independent.refresh({"routes", 3, true, {{"p", false, OwnerSample{1, 4, 40}}}});
@@ -728,6 +773,7 @@ int main() {
     expirePending(wait);
     historyDuringExpiry(wait);
     sweepPages(wait);
+    rejectionNotices(wait);
     prune();
     storage();
     orderings(wait);

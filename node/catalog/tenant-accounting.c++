@@ -153,11 +153,20 @@ TenantAccounting::TenantAccounting(AccountingSource& source, std::string node,
   if (nowMs > keepMs) cutoff = std::max(cutoff, usageHour(nowMs - keepMs));
 }
 
+void AccountingSource::outsideRetention(const UsageId& id, const std::string& firstRetainedHour) noexcept {
+  KJ_LOG(WARNING, "usage charge outside retention", id.node.c_str(), id.tenant.c_str(),
+      id.hour.c_str(), firstRetainedHour.c_str());
+}
+
 void TenantAccounting::charge(std::string tenant, std::string hour, UsageCounts delta) {
   checkTenant(tenant);
   state::key(state::HourlyUsageKey{node, hour});
-  if (hour < cutoff || empty(delta)) return;
+  if (empty(delta)) return;
   UsageId id{node, std::move(hour), std::move(tenant)};
+  if (id.hour < cutoff) {
+    source.outsideRetention(id, cutoff);
+    return;
+  }
   auto it = pending.find(id);
   auto sum = plus(it == pending.end() ? UsageCounts{} : it->second.delta, delta);
   pending[id].delta = sum;
