@@ -28,14 +28,17 @@ bool DeploymentProgress::finish(const RefreshTicket& read, std::optional<uint64_
   auto& entry = it->second;
   entry.ticket = 0;
   if (!revision || *revision == 0 || *revision < entry.required || *revision < entry.installed) return false;
+  if (entry.installed != *revision) localChange();
   entry.installed = *revision;
   entry.pending = false;
-  localChange();
   return true;
 }
 
 void DeploymentProgress::evict(const std::string& tenant) {
-  if (loaded.erase(tenant)) localChange();
+  auto it = loaded.find(tenant);
+  if (it == loaded.end()) return;
+  if (it->second.installed != 0) localChange();
+  loaded.erase(it);
 }
 
 std::optional<std::vector<RefreshTicket>> DeploymentProgress::apply(
@@ -55,7 +58,9 @@ std::optional<std::vector<RefreshTicket>> DeploymentProgress::apply(
   }
   for (const auto& change : complete->entries) {
     for (const auto& [id, revision] : change.revisions) {
-      if (loaded.contains(id)) refresh[id] = std::max(refresh[id], revision);
+      if (!loaded.contains(id)) continue;
+      auto& target = refresh[id];
+      target = std::max(target, revision);
     }
   }
   std::vector<RefreshTicket> reads;

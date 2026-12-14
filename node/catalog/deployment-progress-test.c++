@@ -47,11 +47,15 @@ void deliveries() {
   check(node.finish(node.begin("a"), 9), "retry");
   check(node.trialReady("a", 9) && !node.trialReady("a", 10), "tenant revision");
   auto plan = node.planVersion();
+  check(plan != 0, "installation invalidates");
+  check(node.finish(node.begin("a"), 9) && node.planVersion() == plan, "unchanged recheck");
   auto positions = node.through();
   node.localChange();
   check(node.planVersion() != plan && node.through() == positions, "local invalidation");
   auto old = node.begin("a");
+  plan = node.planVersion();
   node.evict("a");
+  check(node.planVersion() != plan && !node.trialReady("a", 9), "eviction invalidates");
   auto next = node.begin("a");
   check(!node.finish(old, 11) && node.finish(next, 10), "eviction and reload");
   check(!node.finish(node.begin("a"), 9), "no rollback");
@@ -63,11 +67,160 @@ void deliveries() {
   check(!report(node).took({B, 4}, "a") && !node.trialReady("a", 9), "pending across gap");
   check(node.finish(recovery.front(), 10) && report(node).took({B, 4}, "a"), "gap repaired");
 }
+
+void coalescing() {
+  DeploymentProgress node;
+  auto before = node.batchVersion();
+  check(node.finish(node.begin("a"), 3), "initial");
+  auto page = change(A, 1, "a", 9);
+  page.through[B] = 1;
+  page.entries.push_back(change(B, 1, "a", 5).entries.front());
+  auto reads = node.apply(before, page).value();
+  check(reads.size() == 1 && !node.finish(reads.front(), 5), "one read at highest revision");
+  check(!report(node).took({B, 1}, "a"), "both writers pending");
+  check(node.finish(node.begin("a"), 9), "caught up");
+  check(!node.apply(node.batchVersion(), std::nullopt, state::Cursor{}) &&
+      node.through().size() == 2, "incomplete discovery");
+  check(node.apply(node.batchVersion(), Changes{}, state::Cursor{}).has_value() &&
+      node.through().empty(), "retire writers");
+  check(!node.apply(before, page), "old reply after retirement");
+}
+
+void membership() {
+  DeploymentProgress node({{A, 7}});
+  auto fresh = report(node);
+  const state::ChangeKey key{A, 7};
+  std::vector<MemberProgress> members{
+    {"at-limit", false, 10, fresh}, {"draining", true, 1, fresh},
+    {"stale", false, 11, fresh}, {"missing", false, 0, {}},
+    {"unknown-age", false, {}, fresh}, {"behind", false, 0, report(DeploymentProgress{})}};
+  auto decide = [&](bool complete, bool timeout) {
+    return deploymentWait(key, "a", members, complete, 10, timeout);
+  };
+  auto waiting = decide(true, false);
+  check(!waiting.confirmed && waiting.keepWaiting, "wait for members");
+  auto end = decide(true, true);
+  check(!end.confirmed && !end.keepWaiting && end.unconfirmed == std::vector<std::string>{
+      "draining", "stale", "missing", "unknown-age", "behind"}, "timeout names");
+  members.resize(1);
+  check(!decide(false, false).confirmed, "partial membership");
+  check(decide(true, false).confirmed && !decide(true, false).keepWaiting, "current membership only");
+  node.begin("a");
+  members.push_back({"joining", false, 0, report(node)});
+  check(!decide(true, false).confirmed, "pending member joined");
+  members.clear();
+  check(!decide(true, true).confirmed, "missing membership");
+}
+
+void bounds() {
+  DeploymentProgress node({{A, UINT64_MAX}, {B, 1}});
+  node.begin("a");
+  node.begin("b");
+  const LoadedStats stats{5, "a\"b"};
+  auto full = node.summary(2, 4096, stats).value();
+  check(full.json().find("\"coverage\":\"loaded\"") != std::string::npos &&
+      full.json().find("\"workers\":5") != std::string::npos && full.loadedTenants == 2 &&
+      full.json().find("a\\\"b") != std::string::npos, "local stats and escaped digest");
+  check(!full.pendingCut && full.took({A, UINT64_MAX}, "other"), "complete pending list");
+  auto cut = node.summary(1, 4096, stats).value();
+  check(cut.pendingCut && cut.pending.size() == 1 && !cut.took({B, 1}, "other"), "cut fails closed");
+  check(cut.json().find("\"pendingCut\":true") != std::string::npos, "visible truncation");
+  bool sawWriterCut = false, sawPendingCut = false;
+  for (size_t bytes = 0; bytes <= full.json().size(); ++bytes) {
+    auto item = node.summary(2, bytes, stats);
+    if (!item) continue;
+    check(item->json().size() <= bytes, "whole summary budget");
+    if (item->pending.size() < 2) {
+      sawPendingCut = true;
+      check(item->pendingCut, "pending byte cut");
+    }
+    if (!item->through.contains(B)) {
+      sawWriterCut = true;
+      check(item->writersCut && !item->took({B, 1}, "other"), "omitted writer");
+    }
+  }
+  check(sawWriterCut && sawPendingCut && !node.summary(2, 0, stats), "envelope");
+  check(!node.summary(2, 1000000, {1, std::string(300000, 'x')})->local, "node summary maximum");
+  check(node.summary(2, full.json().size(), stats)->json() == full.json(), "exact fit");
+}
+
+// The first read of a was issued on the east node before the six events.
+// West has only b. A new writer changes a. A gap on the old writer forces
+// both nodes to recheck their own residents. Compare with an independent
+// record of which changes and completions have happened after every step.
+void orders() {
+  enum Event { LOAD, EVICT, RESTART, GAP, FAILURE, LATE };
+  std::array events{LOAD, EVICT, RESTART, GAP, FAILURE, LATE};
+  size_t count = 0;
+  do {
+    ++count;
+    DeploymentProgress east({{A, 1}}), west({{A, 1}});
+    auto old = east.begin("a");
+    check(west.finish(west.begin("b"), 1), "warm west");
+    bool resident = true, pending = true, original = true, restarted = false, gap = false;
+    for (auto event : events) {
+      switch (event) {
+        case LOAD:
+          check(east.finish(east.begin("a"), 7), "fresh load");
+          resident = true;
+          pending = false;
+          original = false;
+          break;
+        case EVICT:
+          east.evict("a");
+          resident = pending = original = false;
+          break;
+        case RESTART: {
+          auto page = change(B, 1, "a", 6);
+          check(east.apply(east.batchVersion(), page).value().size() == size_t(resident), "east refresh");
+          check(west.apply(west.batchVersion(), page).value().empty(), "west cold");
+          restarted = true;
+          pending = resident;
+          original = false;
+          break;
+        }
+        case GAP: {
+          Changes page{};
+          page.recheckLoaded = true;
+          page.through[A] = 3;
+          check(east.apply(east.batchVersion(), page).value().size() == size_t(resident), "east gap");
+          check(west.apply(west.batchVersion(), page).value().size() == 1, "west gap");
+          gap = true;
+          pending = resident;
+          original = false;
+          break;
+        }
+        case FAILURE:
+          if (resident) {
+            check(!east.finish(east.begin("a"), std::nullopt), "failure");
+            pending = true;
+            original = false;
+          }
+          break;
+        case LATE:
+          check(east.finish(old, 1) == original, "late completion");
+          if (original) pending = false;
+          break;
+      }
+      auto e = report(east), w = report(west);
+      check(e.took({B, 1}, "a") == (restarted && !pending), "east new writer");
+      check(w.took({B, 1}, "a") == restarted, "west new writer");
+      check(e.took({A, 1}, "a") == !pending, "east old writer");
+      check(w.took({A, 1}, "b") == !gap, "west old writer");
+      check(e.took({A, 3}, "b") == gap && w.took({A, 3}, "a") == gap, "gap cursor");
+    }
+  } while (std::next_permutation(events.begin(), events.end()));
+  check(count == 720, "complete schedules");
+}
 }  // namespace
 
 int main() {
   try {
     deliveries();
+    coalescing();
+    membership();
+    bounds();
+    orders();
   } catch (const std::exception& e) {
     std::cerr << "progress failed: " << e.what() << '\n';
     return 1;

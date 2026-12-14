@@ -64,8 +64,8 @@ public:
   // Capture before a read. A revision of the local cursor, including
   // retirements, distinguishes a late reply even if the cursor repeats.
   uint64_t batchVersion() const { return batch; }
-  // A truncated or failed read
-  // supplies null, never a partial Changes. An empty result vector means
+  // Supply null for a truncated or failed read, never a partial Changes.
+  // An empty result vector means
   // the batch was processed without reads. Null means retry from through().
   // Each delivery can cover just one writer. Only pass observedHeads
   // with a complete writer discovery. Its values are never progress.
@@ -75,6 +75,7 @@ public:
 
   bool trialReady(const std::string& tenant, uint64_t revision) const;
   uint64_t planVersion() const { return plan; }
+  // For a changed policy, route or binding at the same tenant revision.
   void localChange() { ++plan; }
 
   // Pass the byte budget remaining after the rest of the node summary.
