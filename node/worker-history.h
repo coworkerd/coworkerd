@@ -25,6 +25,7 @@ public:
       Write writeRecord = nullptr);
   ~TenantLogs();
 
+  void backlogDrop(const std::string& tenant, uint64_t count);
   void add(const std::string& processId, const TenantLine& line, uint64_t now);
   std::string query(std::string_view request, uint64_t now);
 

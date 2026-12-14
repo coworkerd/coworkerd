@@ -315,6 +315,9 @@ add_executable(coworkerd-worker-history-test EXCLUDE_FROM_ALL node/worker-histor
   node/async-log.c++ node/worker-history.c++)
 target_link_libraries(coworkerd-worker-history-test PRIVATE common)
 add_test(NAME node-worker-history COMMAND coworkerd-worker-history-test)
+add_test(NAME node-worker-history-process COMMAND coworkerd-worker-history-test process)
+add_test(NAME node-worker-history-slow COMMAND coworkerd-worker-history-test slow)
+set_tests_properties(node-worker-history node-worker-history-process node-worker-history-slow PROPERTIES TIMEOUT 60)
 add_executable(coworkerd-log-cleaning-test EXCLUDE_FROM_ALL node/log-cleaning-test.c++ node/async-log.c++ node/worker-history.c++
   node/secret-dictionary.c++)
 target_link_libraries(coworkerd-log-cleaning-test PRIVATE common)

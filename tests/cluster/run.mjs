@@ -59,6 +59,7 @@ import { configureLocalHttpRelay, forwardingLoopHttpDrain, localHttpRelay } from
 import { forwardedChildWaitUntil, forwardingLoopWebSocket } from './forwarding-loop.mjs';
 import { remoteCallerLease } from './remote-caller-lease.mjs';
 import { syscallRegression } from './syscall-cases.mjs';
+import { workerHistory } from './worker-history.mjs';
 import { tenantLogDelivery } from './tenant-log-delivery.mjs';
 import { sessionLossOptions, sessionLossOutcomes } from './session-loss-outcomes.mjs';
 
@@ -530,6 +531,7 @@ function defaultSuites() {
     })),
     { selected: [['threaded-alarm-wall-time', cluster => checkNativeDurableEvents(cluster, 'alarm', 3, alarmRequestLease)]],
       options: { alarmWallMs: 1000, nodeEnvironment: () => ({ COWORKERD_NATIVE_SHARED_TRACE_FOR_TEST: '1' }) } },
+    { selected: [['worker-history', workerHistory]], options: { nodeComposeResources: { cpus: 2 } } },
     { selected: [['tenant-log-delivery', tenantLogDelivery]], options: {
       singleNode: true,
       configureNode: () => ({

@@ -11,6 +11,12 @@
 #include <stdexcept>
 #include <vector>
 #include <sys/stat.h>
+#include <sys/file.h>
+#include <csignal>
+#include <fcntl.h>
+#ifdef __APPLE__
+#include <libproc.h>
+#endif
 #include <unistd.h>
 
 namespace {
@@ -119,9 +125,10 @@ void recovery() {
 }
 
 int failure = 0;
-bool partial = false;
+bool partial = false, unavailable = false;
 ssize_t writeRecord(int fd, const void* bytes, size_t size) {
   if (partial) { partial = false; return write(fd, bytes, std::min<size_t>(size, 11)); }
+  if (unavailable) { errno = ENOSPC; return -1; }
   if (failure) { errno = failure; failure = 0; return -1; }
   return write(fd, bytes, size);
 }
@@ -152,9 +159,306 @@ void pressure() {
       "short write rollback");
   check(Reply(reopened.query("a/x - 0 4", 1000)).lines().size() == 0, "no resurrection");
 }
+
+// A reference history has no segments or offsets. Exercise every order
+// of two appends (one deliberately late), rollover, a flush observation,
+// a query with delayed consumption and process restart. Writes are
+// synchronous on the drainer thread, so every returned append is flushed.
+void orders() {
+  std::array<int, 6> steps{0, 1, 2, 3, 4, 5};
+  size_t tried = 0;
+  const std::string large(65536, 'z');
+  do {
+    Directory dir;
+    WorkerLogCounters counts;
+    WorkerLogSettings settings;
+    settings.maxLineBytes = 65536;
+    auto open = [&] { return std::make_unique<TenantLogs>(counts, settings, dir.path()); };
+    auto history = open();
+    const auto epoch = Reply(history->query("a/x - 0 1", 1000)).epoch();
+    struct Row { std::string worker, message; uint64_t seq, time; };
+    std::vector<Row> model;
+    uint64_t seq = 0, now = 1000;
+    auto append = [&](std::string worker, std::string message) {
+      add(*history, worker, message, ++now);
+      model.push_back({worker, message, ++seq, now});
+    };
+    auto compare = [&](const std::vector<Row>& rows, const std::string& worker, uint64_t after,
+                       uint64_t since, size_t limit, const std::string& response) {
+      Reply reply(response);
+      std::vector<Row> selected;
+      uint64_t oldest = 0, last = 0;
+      for (const auto& row : rows) {
+        if (row.worker[0] != worker[0]) continue;
+        if (!oldest) oldest = row.seq;
+        last = row.seq;
+        if (row.worker == worker && row.time >= since && (after == UINT64_MAX || row.seq > after))
+          selected.push_back(row);
+      }
+      const bool more = after != UINT64_MAX && selected.size() > limit;
+      if (selected.size() > limit) {
+        if (after == UINT64_MAX) selected.erase(selected.begin(), selected.end() - limit);
+        else selected.resize(limit);
+      }
+      const auto next = after == UINT64_MAX ? last : selected.empty() ? after : selected.back().seq;
+      check(reply.epoch() == epoch && reply.number("next") == next &&
+          reply.number("oldestSeq") == oldest && json::boolean(reply.root, "more") == more, "cursor reference");
+      check(reply.lines().size() == selected.size(), "reference length");
+      size_t i = 0;
+      for (auto line : reply.lines()) {
+        const auto& want = selected[i++];
+        check(json::text(line, "message") == want.message && json::text(line, "workerId") == worker &&
+            json::field(line, "seq").getNumber() == want.seq &&
+            json::field(line, "atUnixMs").getNumber() == want.time, "reference line");
+      }
+    };
+    append("a/x", "original");
+    append("a/y", "second");
+    append("b/x", "neighbor");
+    std::vector<Row> snapshot;
+    std::string pending;
+    for (auto step : steps) {
+      switch (step) {
+        case 0: append("a/x", "late"); break;
+        case 1: append("a/y", "sibling"); break;
+        case 2:
+          append("b/x", large);
+          check(dir.segments().size() >= 2, "rollover");
+          break;
+        case 3: {
+          // Observe the most recent write from a distinct descriptor.
+          std::ifstream in(dir.segments().back(), std::ios::binary);
+          std::string file{std::istreambuf_iterator<char>(in), {}};
+          check(file.find(model.back().message) != std::string::npos, "flush before reply");
+          break;
+        }
+        case 4:
+          snapshot = model;
+          pending = history->query("a/x - 0 2", now);
+          break;
+        case 5:
+          history.reset();
+          history = open();
+          seq = 4096;  // First reservation consumed by the previous drainer.
+          break;
+      }
+    }
+    compare(snapshot, "a/x", UINT64_MAX, 0, 2, pending);
+    for (const std::string worker : {"a/x", "a/y", "b/x", "z/x"}) {
+      compare(model, worker, UINT64_MAX, 1002, 1, history->query(worker + " - 1002 1", now));
+      compare(model, worker, 0, 0, 1, history->query(worker + " 0 0 1", now));
+      compare(model, worker, 1, 1002, 3, history->query(worker + " 1 1002 3", now));
+    }
+    ++tried;
+  } while (std::next_permutation(steps.begin(), steps.end()));
+  check(tried == 720, "permutation count");
+}
+
+void exhausted() {
+  Directory dir;
+  WorkerLogCounters counts;
+  std::string epoch;
+  {
+    TenantLogs history(counts, {}, dir.path(), writeRecord);
+    add(history, "a/x", "before");
+    add(history, "b/y", "other");
+    epoch = Reply(history.query("a/x - 0 1", 1000)).epoch();
+    unavailable = true;
+    add(history, "a/x", "unwritten");
+    unavailable = false;
+    Reply a(history.query("a/x - 0 1", 1000)), b(history.query("b/y - 0 1", 1000));
+    check(a.number("evictedLines") == 2 && b.number("evictedLines") == 1 &&
+        a.lines().size() == 0 && b.lines().size() == 0 && counts.tenantEvictedLines == 3, "exhausted store");
+  }
+  TenantLogs again(counts, {}, dir.path(), writeRecord);
+  partial = true;
+  add(again, "a/x", "space returned");
+  Reply page(again.query("a/x 1 0 1", 1000));
+  check(page.epoch() == epoch && page.messages() == std::vector<std::string>{"space returned"} &&
+      page.number("next") > 2, "empty store rewound cursor");
+}
+
+void quotas() {
+  Directory dir;
+  WorkerLogSettings settings;
+  settings.tenantBufferBytes = 4096;
+  settings.totalBufferBytes = 8192;
+  const std::string payload(3000, 't');
+  {
+    WorkerLogCounters counts;
+    TenantLogs history(counts, settings, dir.path());
+    history.query("!quota a 100 8192", 1000);
+    add(history, "b/x", "earliest" + payload);
+    add(history, "a/x", "prefix" + payload);
+    add(history, "a/y", "latest" + payload);
+    check(Reply(history.query("b/x - 0 1", 1000)).number("evictedLines") == 1 && counts.tenantEntries == 2,
+        "global eviction");
+  }
+  WorkerLogCounters counts;
+  TenantLogs history(counts, settings, dir.path());
+  check(counts.tenantEntries == 2, "defer default until quota");
+  history.query("!quota a 0 0", 1000);
+  check(Reply(history.query("a/x - 0 1", 1000)).messages().empty() &&
+      Reply(history.query("a/y - 0 1", 1000)).messages() == std::vector<std::string>{"latest" + payload},
+      "tenant shrink");
+  for (int i = 0; i < 40; ++i) {
+    add(history, i % 2 ? "a/x" : "b/x", payload, 2000 + i);
+    uint64_t size = 0;
+    for (const auto& file : dir.segments()) size += fs::file_size(file);
+    check(size <= settings.totalBufferBytes && counts.tenantEntries == 2, "bounded files and live entries");
+  }
+  check(counts.tenantEvictedLines == 40, "one count per retirement");
+}
+
+void rate() {
+  Directory dir;
+  WorkerLogCounters counts;
+  WorkerLogSettings settings;
+  settings.maxLineBytes = 64;
+  const std::string prefix(63, 'a');
+  {
+    TenantLogs history(counts, settings, dir.path());
+    history.query("!quota a 2 0", 1000);
+    add(history, "a/x", prefix + "界");
+    add(history, "a/y", prefix + "\\n");
+    add(history, "a/x", "over");
+    add(history, "a/y", "also over");
+    add(history, "b/x", "neighbor");
+    Reply x(history.query("a/x - 0 10", 2000));
+    check(x.number("truncatedLines") == 2 && x.number("droppedLines") == 2 && x.number("keptLines") == 2 &&
+        x.number("evictedLines") == 0, "rate counters");
+  }
+  WorkerLogCounters fresh;
+  TenantLogs again(fresh, settings, dir.path());
+  for (auto worker : {"a/x", "a/y"}) {
+    Reply reply(again.query(std::string(worker) + " - 0 10", 2000));
+    check(reply.messages() == std::vector<std::string>{prefix} && reply.lines().size() == 2 &&
+        json::boolean(reply.lines()[0], "truncated") &&
+        json::field(reply.lines()[1], "dropped").getNumber() == 2, "safe cut and tenant notice");
+  }
+  check(Reply(again.query("b/x - 0 10", 2000)).lines().size() == 1, "foreign notice");
+}
+
+uint64_t rss(pid_t pid) {
+#ifdef __APPLE__
+  proc_taskinfo info{};
+  check(proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &info, sizeof info) == sizeof info, "drainer memory");
+  return info.pti_resident_size;
+#else
+  std::ifstream input("/proc/" + std::to_string(pid) + "/statm");
+  uint64_t total, resident;
+  check(bool(input >> total >> resident), "drainer memory");
+  return resident * sysconf(_SC_PAGESIZE);
+#endif
+}
+
+void process() {
+  Directory dir;
+  WorkerLogSettings settings;
+  settings.linesPerSecond = 100000;
+  settings.tenantBufferBytes = settings.totalBufferBytes;
+  const std::string text(4096, 't');
+  std::string batch;
+  for (int i = 0; i < 64; ++i) batch += tenantLineText("a/x", "v1", "log", text);
+  uint64_t next;
+  std::string epoch;
+  {
+    WorkerdOutput output(dir.root + "/output", settings);
+    auto io = kj::setupAsyncIo();
+    auto& provider = *io.lowLevelProvider;
+    const auto pid = static_cast<pid_t>(Reply(WorkerdOutput::stateJson()).number("drainerPid"));
+    check(pid > 1 && pid != getpid(), "separate drainer");
+    uint64_t start = 0;
+    for (int i = 1; i <= 128; ++i) {
+      Reply reply(WorkerdOutput::appendTenantLines(provider, "p0", batch).wait(io.waitScope));
+      check(reply.number("accepted") == 64, "batch accepted");
+      if (i != 4 && i != 64 && i != 128) continue;
+      Reply page(WorkerdOutput::workerLogs(provider, "a/x", UINT64_MAX, 0, 1).wait(io.waitScope));
+      const auto resident = rss(pid);
+      if (!start) start = resident;
+      std::cout << "retained=" << page.number("bufferBytes") << " rss=" << resident << std::endl;
+      check(page.number("bufferBytes") >= i * 64 * text.size() && page.number("evictedLines") == 0, "retention");
+      check(resident < start + (16 << 20), "drainer retained line bodies");
+      next = page.number("next");
+      epoch = page.epoch();
+      check(page.messages() == std::vector<std::string>{text}, "read selected line");
+    }
+    check(kill(pid, SIGKILL) == 0, "crash drainer");
+  }
+  WorkerdOutput output(dir.root + "/output", settings);
+  auto io = kj::setupAsyncIo();
+  auto& provider = *io.lowLevelProvider;
+  Reply page(WorkerdOutput::workerLogs(provider, "a/x", 0, 0, 1).wait(io.waitScope));
+  check(page.epoch() == epoch && page.number("oldestSeq") == 1 && page.number("keptLines") == 0 &&
+      page.messages() == std::vector<std::string>{text}, "first record after crash");
+  Reply last(WorkerdOutput::workerLogs(provider, "a/x", next - 1, 0, 2).wait(io.waitScope));
+  check(last.number("next") == next && last.messages() == std::vector<std::string>{text}, "last record after crash");
+  WorkerdOutput::appendTenantLines(provider, "p1", tenantLineText("a/x", "v2", "log", "later")).wait(io.waitScope);
+  Reply live(WorkerdOutput::workerLogs(provider, "a/x", next, 0, 2).wait(io.waitScope));
+  check(live.messages() == std::vector<std::string>{"later"}, "process follow");
+  Reply usage(WorkerdOutput::tenantLines(provider).wait(io.waitScope));
+  check(json::field(json::field(json::field(usage.root, "tenants"), "a"), "keptLines").getNumber() == 1, "usage delta");
+}
+
+// Hold the history lock as a previous drainer finishing its last write.
+// Wait for actual descriptor refusals before releasing it. The process
+// output sink must make progress while history has made none.
+void slowDisk() {
+  Directory dir;
+  fs::create_directory(dir.path());
+  int fd = open(dir.path().c_str(), O_RDONLY | O_DIRECTORY);
+  check(fd >= 0 && flock(fd, LOCK_EX) == 0, "hold history");
+  WorkerdOutput output(dir.root + "/output");
+  auto io = kj::setupAsyncIo();
+  auto& provider = *io.lowLevelProvider;
+  const auto line = tenantLineText("a/x", "v1", "log", "queued");
+  std::vector<kj::Promise<std::string>> pending;
+  for (int i = 0; i < 68; ++i) {
+    pending.push_back(WorkerdOutput::appendTenantLines(provider, "p0", line).eagerlyEvaluate(nullptr));
+    io.provider->getTimer().afterDelay(kj::MILLISECONDS).wait(io.waitScope);
+  }
+  WorkerdOutput::Pipes pipes;
+  check(WorkerdOutput::open(pipes), "open pipes");
+  const auto writer = dup(pipes.stdoutWrite);
+  WorkerdOutput::attach(pipes, 0, "p0", 0, 1, getpid());
+  check(write(writer, "sink\n", 5) == 5, "pipe output");
+  close(writer);
+  bool drained = false;
+  for (int i = 0; i < 200; ++i) {
+    Reply state(WorkerdOutput::stateJson());
+    if (state.number("writtenLines") == 1 &&
+        json::field(json::field(state.root, "workerLogs"), "droppedLines").getNumber() == 4) {
+      drained = true;
+      break;
+    }
+    io.provider->getTimer().afterDelay(10 * kj::MILLISECONDS).wait(io.waitScope);
+  }
+  flock(fd, LOCK_UN);
+  close(fd);
+  check(drained, "bounded backlog or stalled output sink");
+  for (auto& promise : pending) {
+    try { promise.wait(io.waitScope); } catch (const kj::Exception&) {}
+  }
+  Reply rows(WorkerdOutput::workerLogs(provider, "a/x", 0, 0, 100).wait(io.waitScope));
+  check(rows.number("droppedLines") == 4 && rows.number("keptLines") == 64 &&
+      rows.lines().size() == 64 && rows.number("evictedLines") == 0, "backlog attribution");
+}
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+  signal(SIGPIPE, SIG_IGN);
+  if (argc == 2 && std::string_view(argv[1]) == "slow") {
+    slowDisk();
+    return 0;
+  }
+  if (argc == 2 && std::string_view(argv[1]) == "process") {
+    process();
+    return 0;
+  }
   recovery();
   pressure();
+  exhausted();
+  quotas();
+  rate();
+  orders();
 }

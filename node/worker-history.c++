@@ -43,6 +43,7 @@ bool readAt(int fd, void* data, size_t size, uint64_t offset) {
   while (size) {
     const auto n = pread(fd, p, size, offset);
     if (n < 0 && errno == EINTR) continue;
+    if (n == 0) errno = EIO;
     if (n <= 0) return false;
     size -= n;
     offset += n;
@@ -76,11 +77,12 @@ std::string newEpoch() {
 // Local v1. A segment is a sequence of [header][tenant][exact JSON].
 // The separate tenant label lets recovery charge a damaged payload even
 // when its Worker name was in the damaged part. The state byte is changed
-// in place only from live to retired. A second length detects a torn header.
+// in place only from live to retired. Three copies keep the next boundary
+// available for accounting after a damaged length.
 struct Header {
-  uint32_t length, inverse;
-  uint16_t identity, workerSize;
-  uint8_t tenantSize, reserved[2], state;
+  uint32_t length, inverse, copy;
+  uint16_t workerSize;
+  uint8_t tenantSize, state;
   std::array<unsigned char, 16> digest;
 
   auto hash(std::string_view body) const {
@@ -116,7 +118,14 @@ public:
     gauges();
   }
 
+  void backlogDrop(const std::string& tenant, uint64_t count) {
+    tenants[tenant].droppedLines += count;
+    gauges();
+  }
+
   void add(const std::string& processId, const TenantLine& line, uint64_t now) {
+    // The volume may have been full even before the first mkdir.
+    if (!lock) recover();
     const auto worker = std::string(line.workerId);
     const auto tenant = worker.substr(0, worker.find('/'));
     auto [found, created] = tenants.try_emplace(tenant);
@@ -135,10 +144,9 @@ public:
     const auto keep = tenantLineKeep(line, settings.maxLineBytes);
     const auto cut = keep.bytes;
     std::string json;
-    json.reserve(160 + cut);
+    json.reserve(sizeof(Header) + tenant.size() + 256 + line.workerId.size() + line.versionId.size() + cut);
     json += "{\"seq\":" + std::to_string(++sequence) + ",\"atUnixMs\":" + std::to_string(now) + ",\"processId\":" +
         jsonQuoted(processId) + ",\"workerId\":\"";
-    const auto identity = json.size();
     json += line.workerId;
     json += "\",\"versionId\":\"";
     json += line.versionId;
@@ -155,7 +163,7 @@ public:
     json += '}';
     ++log.keptLines;
     shared.tenantKeptLines.fetch_add(1, std::memory_order_relaxed);
-    push(tenant, log, sequence, now, worker, identity, std::move(json));
+    push(tenant, log, sequence, now, worker, std::move(json));
   }
 
   // "<workerId> <after or -> <sinceUnixMs> <limit>": the answer, one JSON object. Two requests of the node itself:
@@ -266,8 +274,9 @@ private:
         return "{\"error\":\"invalid quota\"}";
       if (!quota.linesPerSecond && !quota.bufferBytes) quotas.erase(tenant); else quotas[tenant] = quota;
       if (auto it = tenants.find(tenant); it != tenants.end()) {
-        trim(it->second, bufferBytes(tenant));
+        const bool trimmed = trim(it->second, bufferBytes(tenant));
         gauges();
+        if (!trimmed) return "{\"error\":\"history unavailable\"}";
       }
       return "{\"ok\":true,\"tenant\":" + jsonQuoted(tenant) + ",\"linesPerSecond\":" + std::to_string(linesPerSecond(tenant)) +
           ",\"bufferBytes\":" + std::to_string(bufferBytes(tenant)) + "}";
@@ -289,11 +298,10 @@ private:
     if (log.windowDropped) {
       const auto at = std::min(now, log.windowSecond * 1000 + 999);
       std::string json = "{\"seq\":" + std::to_string(++sequence) + ",\"atUnixMs\":" + std::to_string(at) + ",\"tenant\":\"";
-      const auto identity = json.size();
-      json += tenant + "\"" + ",\"dropped\":" + std::to_string(log.windowDropped) + ",\"reason\":\"rate\",\"linesPerSecond\":" +
+      json += tenant + "\",\"dropped\":" + std::to_string(log.windowDropped) + ",\"reason\":\"rate\",\"linesPerSecond\":" +
           std::to_string(linesPerSecond(tenant)) + ",\"firstDroppedAtUnixMs\":" + std::to_string(log.windowFirstDropUnixMs) +
           ",\"windowStartUnixMs\":" + std::to_string(log.windowSecond * 1000) + '}';
-      push(tenant, log, sequence, at, {}, identity, std::move(json));
+      push(tenant, log, sequence, at, {}, std::move(json));
     }
     log.windowSecond = now / 1000;
     log.windowLines = log.windowDropped = log.windowFirstDropUnixMs = 0;
@@ -318,7 +326,7 @@ private:
     total += entry.charge;
     segments.at(entry.segment).live += entry.length;
     auto& stored = log.entries.emplace_back(std::move(entry));
-    order.emplace(stored.seq, std::pair(&log, &stored));
+    order.emplace(stored.seq, Location{&log, &stored});
   }
 
   // The head of a tenant's deque, whether selected by tenant or global age.
@@ -348,6 +356,7 @@ private:
       if (file.fd < 0) return false;
       ssize_t n;
       do n = pwrite(file.fd, "-", 1, entry.offset + offsetof(Header, state)); while (n < 0 && errno == EINTR);
+      if (n == 0) errno = EIO;
       if (n != 1) return false;
       segment.live -= entry.length;
     }
@@ -361,7 +370,7 @@ private:
     if (segments.empty()) return false;
     const auto id = segments.begin()->first;
     if (!remove(id)) return false;
-    while (!order.empty() && order.begin()->second.second->segment == id) forget(*order.begin()->second.first);
+    while (!order.empty() && order.begin()->second.entry->segment == id) forget(*order.begin()->second.log);
     return true;
   }
 
@@ -382,8 +391,8 @@ private:
     auto first = order.lower_bound(id);
     auto end = first;
     std::array<char, 8192> chunk;
-    while (end != order.end() && end->second.second->segment == id) {
-      const auto& entry = *end->second.second;
+    while (end != order.end() && end->second.entry->segment == id) {
+      const auto& entry = *end->second.entry;
       for (size_t at = 0; at < entry.length;) {
         const auto n = std::min<size_t>(chunk.size(), entry.length - at);
         if (!readAt(source.fd, chunk.data(), n, entry.offset + at) ||
@@ -395,7 +404,7 @@ private:
     if (::rename(temp.c_str(), name.c_str()) != 0) return false;
     uint64_t offset = 0;
     for (auto it = first; it != end; ++it) {
-      auto& entry = *it->second.second;
+      auto& entry = *it->second.entry;
       entry.offset = offset;
       offset += entry.length;
     }
@@ -404,24 +413,29 @@ private:
     return true;
   }
 
-  bool reclaim() {
+  enum class Reclaim { NONE, FREED, ERROR };
+  Reclaim reclaim() {
     for (auto& [id, segment] : segments) {
       if (segment.size == segment.live) continue;
-      if (compact(id, segment)) return true;
+      if (compact(id, segment)) return Reclaim::FREED;
       const bool noSpace = full();
       ::unlink((directory / "repack").c_str());
-      return noSpace && releaseOldest();
+      return noSpace && releaseOldest() ? Reclaim::FREED : Reclaim::ERROR;
     }
-    return false;
+    return Reclaim::NONE;
   }
 
   bool room(uint64_t charge, uint64_t length) {
     const auto budget = settings.totalBufferBytes;
     if (charge > budget || length > budget) return false;
     while (total > budget - charge || disk > budget - length) {
-      if (total <= budget - charge && disk > budget - length && reclaim()) continue;
+      if (total <= budget - charge && disk > budget - length) {
+        const auto result = reclaim();
+        if (result == Reclaim::ERROR) return false;
+        if (result == Reclaim::FREED) continue;
+      }
       if (order.empty()) return false;
-      if (!evict(*order.begin()->second.first) && !(full() && releaseOldest())) return false;
+      if (!evict(*order.begin()->second.log) && !(full() && releaseOldest())) return false;
     }
     return true;
   }
@@ -470,13 +484,13 @@ private:
   }
 
   void push(const std::string& tenant, Log& log, uint64_t seq, uint64_t at,
-      std::string worker, size_t identity, std::string json) {
+      std::string worker, std::string json) {
     const auto charge = static_cast<uint32_t>(json.size() + ENTRY_OVERHEAD);
     json.insert(0, tenant);
     Header header{};
     header.length = json.size();
     header.inverse = ~header.length;
-    header.identity = identity;
+    header.copy = header.length;
     header.workerSize = worker.size();
     header.tenantSize = tenant.size();
     header.state = '+';
@@ -493,15 +507,17 @@ private:
           return;
         }
         if (!writable || !full() || order.empty()) break;
-        if (reclaim()) continue;
-        if (!evict(*order.begin()->second.first) && !(full() && releaseOldest())) break;
+        const auto result = reclaim();
+        if (result == Reclaim::ERROR) break;
+        if (result == Reclaim::FREED) continue;
+        if (!evict(*order.begin()->second.log) && !(full() && releaseOldest())) break;
       }
     }
     lost(log);
     gauges();
   }
 
-  // Attribution is part of the checked JSON. Never let a damaged offset
+  // Attribution is part of the checked JSON. Never let a damaged header
   // turn a Worker record into a tenant-wide notice.
   bool decode(const Header& h, std::string_view body, Entry& entry) const {
     if (h.state != '+' || h.inverse != ~h.length || h.tenantSize == 0 || h.tenantSize > 63 ||
@@ -524,7 +540,7 @@ private:
       tail.remove_prefix(std::string_view(",\"tenant\":\"").size());
       if (!tail.starts_with(tenant) || tail.size() <= tenant.size() || tail[tenant.size()] != '"') return false;
     }
-    if (json.size() - tail.size() != h.identity) return false;
+    if (h.copy != h.length) return false;
     entry.length = sizeof h + h.length;
     entry.charge = json.size() + ENTRY_OVERHEAD;
     return true;
@@ -554,9 +570,9 @@ private:
     while (size - offset >= sizeof(Header)) {
       Header h;
       if (!readAt(file.fd, &h, sizeof h, offset)) return false;
-      if (h.inverse != ~h.length) {
+      if (h.inverse != ~h.length || h.copy != h.length) {
         damaged = true;
-        h.length = std::min(h.length, ~h.inverse);
+        if (h.copy == ~h.inverse) h.length = h.copy;
       }
       if (h.length > MAX_RECORD || h.length > size - offset - sizeof h) break;
       std::string body(h.length, '\0');
@@ -587,7 +603,10 @@ private:
   void recover() {
     if (::mkdir(directory.c_str(), 0700) != 0 && errno != EEXIST) return;
     lock.emplace(directory, O_RDONLY | O_DIRECTORY);
-    if (lock->fd < 0 || fchmod(lock->fd, 0700) != 0) return;
+    if (lock->fd < 0 || fchmod(lock->fd, 0700) != 0) {
+      lock.reset();
+      return;
+    }
     // A previous drainer can still be finishing requests after its node
     // exited. This wait is private to the new query thread.
     while (flock(lock->fd, LOCK_EX) != 0) if (errno != EINTR) return;
@@ -639,13 +658,15 @@ private:
   std::map<uint64_t, Segment> segments;
   // Map and deque references survive insertions at the end. Both orders
   // forget an entry together when its tenant drops the front.
-  std::map<uint64_t, std::pair<Log*, Entry*>> order;
+  struct Location { Log* log; Entry* entry; };
+  std::map<uint64_t, Location> order;
   uint64_t sequence = 0, ceiling = 0, total = 0, disk = 0;
 };
 
 TenantLogs::TenantLogs(WorkerLogCounters& shared, const WorkerLogSettings& settings, std::string directory,
     Write writeRecord): impl(std::make_unique<Impl>(shared, settings, std::move(directory), writeRecord)) {}
 TenantLogs::~TenantLogs() = default;
+void TenantLogs::backlogDrop(const std::string& tenant, uint64_t count) { impl->backlogDrop(tenant, count); }
 void TenantLogs::add(const std::string& processId, const TenantLine& line, uint64_t now) {
   impl->add(processId, line, now);
 }

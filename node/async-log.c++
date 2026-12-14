@@ -58,6 +58,9 @@ constexpr uint32_t OUTPUT_MAGIC = 0x434f5754;
 // A log query: the record carries one end of a socket pair; the request and the answer travel on it.
 constexpr uint32_t OUTPUT_QUERY_MAGIC = 0x434f5751;
 constexpr size_t OUTPUT_QUERY_REQUEST_BYTES = 512;
+// While storage is busy the reader must still drain the output pipes.
+// Leave descriptor headroom for them even if every log client is waiting.
+constexpr size_t OUTPUT_PENDING_QUERIES = 64;
 // An append request's lines (one invocation's trace is at most 256 KiB, escaped as JSON at most about four times that).
 constexpr size_t OUTPUT_APPEND_MAX_BYTES = 2 * 1024 * 1024;
 constexpr size_t OUTPUT_QUERY_READ_BYTES = 64 * 1024;
@@ -101,6 +104,9 @@ struct AttachMessage {
   uint64_t generation;
   int64_t pid;
   char processId[16];
+  // For a rejected append the reader never has to read the request body.
+  char tenant[64];
+  uint32_t lines;
 };
 size_t outputBudget() {
   const char* value = std::getenv("COWORKERD_WORKERD_LOG_BUFFER_BYTES");
@@ -275,6 +281,13 @@ private:
       // A log query: the query thread reads its request and answers on this descriptor.
       {
         std::lock_guard lock(queryMutex);
+        if (record.lines && queryDescriptors.size() >= OUTPUT_PENDING_QUERIES) {
+          pendingDrops[record.tenant] += record.lines;
+          shared.tenantDroppedLines.fetch_add(record.lines, std::memory_order_relaxed);
+          shared.queryFailures.fetch_add(1, std::memory_order_relaxed);
+          ::close(received[0]);
+          return;
+        }
         queryDescriptors.push_back(received[0]);
       }
       queryWake.notify_one();
@@ -494,13 +507,16 @@ private:
     tenants.emplace(shared, settings, sinkPath + ".history");
     for (;;) {
       int fd = -1;
+      std::map<std::string, uint64_t> dropped;
       {
         std::unique_lock lock(queryMutex);
         queryWake.wait(lock, [&] { return !queryDescriptors.empty() || queriesDone; });
         if (queryDescriptors.empty()) break;
         fd = queryDescriptors.front();
         queryDescriptors.pop_front();
+        dropped.swap(pendingDrops);
       }
+      for (const auto& [name, count] : dropped) tenants->backlogDrop(name, count);
       answer(fd);
       ::close(fd);
     }
@@ -746,6 +762,7 @@ private:
   std::mutex queryMutex;
   std::condition_variable queryWake;
   std::deque<int> queryDescriptors;
+  std::map<std::string, uint64_t> pendingDrops;  // Under queryMutex, counts only, no line data.
   bool queriesDone = false;
 };
 
@@ -948,6 +965,14 @@ public:
     for (int fd: pair) fcntl(fd, F_SETFD, FD_CLOEXEC);
     AttachMessage record{};
     record.magic = OUTPUT_QUERY_MAGIC;
+    if (request.starts_with("!append ")) {
+      auto body = std::string_view(request).substr(request.find('\n') + 1);
+      if (auto line = parseTenantLine(body.substr(0, body.find('\n')))) {
+        const auto tenant = line->workerId.substr(0, line->workerId.find('/'));
+        std::memcpy(record.tenant, tenant.data(), tenant.size());
+        record.lines = std::count(body.begin(), body.end(), '\n') + !body.ends_with('\n');
+      }
+    }
     iovec io{&record, sizeof record};
     union { cmsghdr align; char bytes[CMSG_SPACE(sizeof(int))]; } ancillary;
     std::memset(&ancillary, 0, sizeof ancillary);
