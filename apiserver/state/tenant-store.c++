@@ -203,6 +203,72 @@ kj::Promise<void> replaceRegistration(NamespaceStore& store, Manifest& manifest,
   entry = std::move(fresh);
 }
 
+// An ordinary edit cannot perform §9 step 5. Retain a deleting mapping
+// at its name until the purge owner explicitly releases that id. A class
+// rename may move an active id, but never one being deleted.
+void checkTransition(const Manifest& base, const Revision& edit) {
+  const auto& next = edit.manifest;
+  for (auto& [name, db]: base.databases) {
+    auto it = next.databases.find(name);
+    KJ_REQUIRE(it != next.databases.end() && it->second.id == db.id &&
+        it->second.createdRevision == db.createdRevision, "database removal requires purge");
+    const auto& replacement = it->second;
+    if (db.status == "deleting") {
+      KJ_REQUIRE(replacement == db, "cannot change a deleting database");
+    }
+    if (replacement.status == "restoring") {
+      KJ_REQUIRE(db.status == "restoring" && replacement.restore == db.restore,
+          "changed restore reservation");
+    }
+  }
+  for (auto& [worker, value]: base.workers) {
+    if (value.namespaces.empty()) continue;
+    auto it = next.workers.find(worker);
+    KJ_REQUIRE(it != next.workers.end(), "class removal requires purge");
+    std::map<std::string, std::string> byId;
+    for (auto& [name, entry]: it->second.namespaces) byId.emplace(entry.id, name);
+    for (auto& [name, entry]: value.namespaces) {
+      auto renamed = byId.find(entry.id);
+      KJ_REQUIRE(renamed != byId.end(), "class removal requires purge");
+      const auto& replacement = it->second.namespaces.at(renamed->second);
+      KJ_REQUIRE(replacement.createdRevision == entry.createdRevision, "changed class creation revision");
+      if (entry.status == "deleting" || replacement.status == "deleting") {
+        KJ_REQUIRE(renamed->second == name && replacement.status == "deleting",
+            "cannot move or reactivate a deleting class");
+      }
+    }
+  }
+  if (next.status != "deleting") return;
+  KJ_REQUIRE(next.tenantId != "default", "cannot delete the system tenant");
+  KJ_REQUIRE(edit.registrations.empty() && edit.content.empty() && edit.claims.empty(), "tenant deleting");
+  if (!base.revision) {
+    KJ_REQUIRE(next.databases.empty() && next.workers.empty() && next.hostnames.empty(),
+        "nonempty tombstone");
+    return;
+  }
+  // During tenant deletion only progress, release of hostnames and
+  // transition of existing mappings to deleting may accompany the mark.
+  auto allowed = base;
+  allowed.status = "deleting";
+  allowed.hostnames.clear();
+  allowed.deletion = next.deletion;
+  allowed.updatedAtUnixMs = next.updatedAtUnixMs;
+  for (auto& [name, db]: allowed.databases) {
+    if (next.databases.at(name).status == "deleting") {
+      db.status = "deleting";
+      db.restore.reset();
+    }
+  }
+  for (auto& [name, worker]: allowed.workers) {
+    for (auto& [cls, entry]: worker.namespaces) {
+      auto it = next.workers.find(name);
+      if (it != next.workers.end() && it->second.namespaces.contains(cls) &&
+          it->second.namespaces.at(cls).status == "deleting") entry.status = "deleting";
+    }
+  }
+  KJ_REQUIRE(allowed == next, "ordinary work is closed on a deleting tenant");
+}
+
 enum class Preparation { FIRST, RECOMPUTED, RECHECK, RETRY };
 
 kj::Promise<void> registerNew(TenantStorage& storage, NamespaceStore& store, const Manifest& base,
@@ -220,6 +286,12 @@ kj::Promise<void> registerNew(TenantStorage& storage, NamespaceStore& store, con
   }
   for (auto& [name, db]: edit.manifest.databases) {
     if (!db.restore) continue;
+    // A reservation survives expiry of its source. Only introducing it
+    // depends on a live source, never carrying it into a later revision.
+    auto prior = base.databases.find(name);
+    if (prior != base.databases.end() && prior->second.id == db.id && prior->second.restore == db.restore) {
+      continue;
+    }
     const auto& source = db.restore->sourceNamespaceId;
     auto found = co_await store.registration(source);
     KJ_REQUIRE(found.has_value() && found->namespaceId == source && found->tenantId == base.tenantId &&
@@ -586,6 +658,7 @@ kj::Promise<std::optional<CommitResult>> TenantStore::State::write(const std::st
       KJ_REQUIRE(next.tenantId == id && base.revision != UINT64_MAX, "invalid tenant revision");
       KJ_REQUIRE(base.status != "deleting" || next.status == "deleting", "cannot revive a deleting tenant");
       KJ_REQUIRE(proposal.change.deletedNamespaces.empty(), "namespace deletion belongs to the purge flow");
+      if (reconcileClaims) checkTransition(base, proposal);
       if (!(co_await prepareClaims(s.claims, base, proposal))) continue;
       if (!proposal.claims.empty() && proposal.content.empty() && proposal.registrations.empty() && next == base) {
         // publishHints announces the verified claim as in §6.2 step 6.

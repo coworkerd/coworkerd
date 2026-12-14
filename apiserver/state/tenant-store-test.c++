@@ -1031,6 +1031,170 @@ void concurrentRefresh(kj::WaitScope& wait) {
       "concurrent refresh deleted or lost a version");
 }
 
+void guardedMappings(kj::WaitScope& wait) {
+  const std::string cls(64, 'd'), other(64, 'e');
+  enum Action { DROP, REPLACE, REACTIVATE, RENAME };
+  for (bool database: {false, true}) {
+    for (auto action: {DROP, REPLACE, REACTIVATE, RENAME}) {
+      for (bool marked: {false, true}) {
+        BucketFacts b;
+        auto m = initial("a");
+        m.databases["db"] = {{nsId, 1, "deleting", 1024}, {}};
+        m.workers["w"].namespaces["class"] = {cls, 1, "deleting", 1024};
+        b.namespaces[nsId] = {nsId, "a", NamespaceRegistration::DATABASE, 1024, 8};
+        b.namespaces[cls] = {cls, "a", NamespaceRegistration::CLASS, 1024, 9};
+        b.seed(m);
+        if (marked) b.deletedNamespaces = {nsId, cls};  // Data gone, uploads still pending.
+        Client c(b);
+        fails(c.commit("a", [&](auto& base) {
+          Revision r{base};
+          auto modify = [&](auto& entries, std::string name, NamespaceRegistration::Kind kind) {
+            auto& entry = entries.at(name);
+            if (action == REPLACE) {
+              entry.id = other;
+              entry.createdRevision = 2;
+              entry.status = "active";
+              r.registrations.push_back({other, "a", kind, 1024, 11});
+            } else if (action == REACTIVATE) {
+              entry.status = "active";
+            } else {
+              if (action == RENAME) entries["new"] = entry;
+              entries.erase(name);
+            }
+          };
+          if (database) modify(r.manifest.databases, "db", NamespaceRegistration::DATABASE);
+          else modify(r.manifest.workers.at("w").namespaces, "class", NamespaceRegistration::CLASS);
+          return r;
+        }), wait);
+        check(b.history.at("a").size() == 1 && b.namespaces.size() == 2 && b.computations == 0,
+            "ordinary edit released or reactivated a deleting namespace");
+      }
+    }
+  }
+  BucketFacts b;
+  auto m = initial("a");
+  m.workers["w"].namespaces["class"] = {cls, 1, "active", 1024};
+  b.namespaces[cls] = {cls, "a", NamespaceRegistration::CLASS, 1024, 9};
+  b.seed(m);
+  Client c(b);
+  auto renamed = c.commit("a", [](auto& base) {
+    Revision r{base};
+    auto& entries = r.manifest.workers.at("w").namespaces;
+    entries["new"] = entries.at("class");
+    entries.erase("class");
+    return r;
+  }).wait(wait);
+  check(renamed.workers.at("w").namespaces.at("new").id == cls && b.namespaces.size() == 1,
+      "active class rename changed the namespace");
+}
+
+Manifest reservation(BucketFacts& b) {
+  auto m = initial("a");
+  std::string source(64, 'd');
+  RestoreIntent intent{source, int64_t{8}, {std::string(64, 'a'), 0, 10, 1, std::string(64, 'f')}};
+  m.databases["target"] = {{nsId, 1, "restoring", 1024}, intent};
+  b.namespaces[nsId] = {nsId, "a", NamespaceRegistration::DATABASE, 1024, 10};
+  b.namespaces[source] = {source, "a", NamespaceRegistration::DATABASE, 1024, 8};
+  return m;
+}
+
+void restoreReservation(kj::WaitScope& wait) {
+  enum Change { REQUEST, RESOLVED, DIGEST, TARGET };
+  for (auto change: {REQUEST, RESOLVED, DIGEST, TARGET}) {
+    for (bool conflict: {false, true}) {
+      BucketFacts b;
+      auto original = reservation(b);
+      b.seed(original);
+      Client c(b);
+      unsigned edits = 0;
+      c.io.before = [&](const Step& op) {
+        if (conflict && op.write && op.name == key(ManifestKey{"a", 2})) {
+          auto winner = original;
+          winner.revision = 2;
+          winner.note = "winner";
+          winner.computation[0] = 42;
+          b.seed(winner);
+        }
+      };
+      fails(c.commit("a", [&](auto& base) {
+        ++edits;
+        auto r = append("note")(base);
+        if (conflict && base.revision == 1) return r;
+        auto& db = r.manifest.databases.at("target");
+        switch (change) {
+          case REQUEST: db.restore->requested = int64_t{20}; break;
+          case RESOLVED: db.restore->resolved.through = 20; break;
+          case DIGEST: db.restore->resolved.imageSha256[0] = '0'; break;
+          case TARGET:
+            db.id = std::string(64, 'e');
+            db.createdRevision = base.revision + 1;
+            r.registrations.push_back({db.id, "a", NamespaceRegistration::DATABASE, 1024, 13});
+            break;
+        }
+        return r;
+      }), wait);
+      check(edits == (conflict ? 2 : 1) && b.history.at("a").rbegin()->second.databases == original.databases &&
+          b.namespaces.size() == 2 && b.changes.empty(), "rewrote a pending restore");
+    }
+  }
+
+  BucketFacts b;
+  auto m = reservation(b);
+  auto source = m.databases.at("target").restore->sourceNamespaceId;
+  b.seed(m);
+  b.deletedNamespaces.insert(source);
+  b.namespaces.erase(source);
+  Client c(b);
+  auto noted = c.commit("a", append("unrelated")).wait(wait);
+  check(noted.databases == m.databases && noted.note == "unrelated" &&
+      !c.io.count(key(NamespaceKey{source, false})), "unchanged restore needed a live source");
+}
+
+void tenantDeletion(kj::WaitScope& wait) {
+  BucketFacts system;
+  system.seed(initial("default"));
+  Client admin(system);
+  auto erase = [](const Manifest& base) {
+    Revision r{base};
+    r.manifest.status = "deleting";
+    r.manifest.hostnames.clear();
+    return r;
+  };
+  fails(admin.commit("default", erase), wait);
+  check(system.history.at("default").size() == 1, "deleted the system tenant");
+
+  BucketFacts b;
+  auto m = initial("a");
+  m.databases["old"] = {{nsId, 1, "active", 1024}, {}};
+  b.namespaces[nsId] = {nsId, "a", NamespaceRegistration::DATABASE, 1024, 8};
+  b.seed(m);
+  Client c(b);
+  c.commit("a", erase).wait(wait);
+  auto marked = c.commit("a", [](auto& base) {
+    Revision r{base};
+    r.manifest.databases.at("old").status = "deleting";
+    return r;
+  }).wait(wait);
+  check(marked.revision == 3 && marked.status == "deleting" &&
+      marked.databases.at("old").status == "deleting", "blocked tenant cleanup");
+  // The purge owner has finished its scan. No new work may slip in.
+  for (bool database: {false, true}) {
+    fails(c.commit("a", [&](auto& base) {
+      Revision r{base};
+      std::string id(64, 'd');
+      if (database) r.manifest.databases["new"] = {{id, 4, "active", 1024}, {}};
+      else r.manifest.workers["w"].namespaces["new"] = {id, 4, "active", 1024};
+      auto kind = database ? NamespaceRegistration::DATABASE : NamespaceRegistration::CLASS;
+      r.registrations.push_back({id, "a", kind, 1024, 11});
+      return r;
+    }), wait);
+  }
+  fails(c.commit("a", addVersion), wait);
+  fails(c.commit("a", append("ordinary work")), wait);
+  check(b.history.at("a").size() == 3 && b.namespaces.size() == 1 && b.content.empty() &&
+      b.computations == 2, "accepted new work during tenant deletion");
+}
+
 void refreshRegistrations(kj::WaitScope& wait) {
   auto age = key(NamespaceKey{nsId, false});
   auto classId = std::string(64, 'f');
@@ -2474,6 +2638,9 @@ int main() {
   namespaceLostAfterCommit(wait);
   interruptedNamespaceRepair(wait);
   deletionDuringRepair(wait);
+  guardedMappings(wait);
+  restoreReservation(wait);
+  tenantDeletion(wait);
   refreshRegistrations(wait);
   concurrentRefresh(wait);
   resumeSecondLook(wait);
