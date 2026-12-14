@@ -1,0 +1,67 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { checkOpening, checkWaiting, checkRetirement } from './takeover.mjs';
+
+const old = { namespaceId: 'a'.repeat(64), shard: 7, number: 1, owner: 'lost',
+  partners: ['a', 'b'], confirmations: 1, start: 'open' };
+const candidate = { number: 2, owner: 'a', partners: ['other'], confirmations: 1 };
+const view = { namespaceId: old.namespaceId, shard: 7, candidateTerm: '2', lastOpenTerm: '1',
+  requiredAnswers: 2, receivedAnswers: 1, missingPartners: ['b'] };
+const response = { status: 503, body: { ...view, code: 'DO_SHARD_WAITING', dispatched: false } };
+const waiting = { old, candidate, completed: new Set(['a']), status: view, response, writes: [] };
+const opening = { history: [old], candidate: 2, asked: 1, answers: [{ node: 'a', databases: [] }],
+  bucket: new Set(['prior']), confirmed: ['prior'], hints: [] };
+
+test('reject stale waiting evidence, writes during a wait and opening on timeout', () => {
+  checkWaiting(waiting);
+  for (const change of [{ missingPartners: ['other'] }, { lastOpenTerm: '2' }, { candidateTerm: '3' },
+    { receivedAnswers: 0 }, { requiredAnswers: 1 }, { shard: 8 }]) {
+    const stale = { ...view, ...change };
+    assert.throws(() => checkWaiting({ ...waiting, status: stale }), assert.AssertionError);
+    assert.throws(() => checkWaiting({ ...waiting, response: { ...response, body: { ...response.body, ...change } } }),
+      assert.AssertionError);
+  }
+  for (const change of [{ status: 500 }, { body: { ...response.body, code: 'UNAVAILABLE' } },
+    { body: { ...response.body, dispatched: true } }]) {
+    assert.throws(() => checkWaiting({ ...waiting, response: { ...response, ...change } }), assert.AssertionError);
+  }
+  assert.throws(() => checkWaiting({ ...waiting, writes: ['refused'] }), /write while waiting/);
+  assert.throws(() => checkWaiting({ ...waiting, candidate: { ...candidate, start: 'open' } }), /opened on timeout/);
+  assert.throws(() => checkOpening(opening), /uncovered/);
+  assert.throws(() => checkOpening({ ...opening, answers: [...opening.answers, ...opening.answers] }), /uncovered/);
+  assert.throws(() => checkOpening({ ...opening, retired: ['a', 'other'] }), /uncovered/);
+
+  const resumed = { ...opening, answers: [...opening.answers, { node: 'b', databases: [] }],
+    confirmed: ['prior', 'only-b'], bucket: new Set(['prior', 'only-b']) };
+  checkOpening(resumed);
+  assert.throws(() => checkOpening({ ...resumed, bucket: opening.bucket }), /missing confirmed write/);
+});
+
+test('a recorded permanent loss is distinct from a missing reply', () => {
+  const decision = { nodeId: 'node-b', reason: 'lost disk', requestedBy: 'operator' };
+  const record = { ...decision, unixMs: '12345' };
+  const warning = 'Declaring node "node-b" permanently lost can lose confirmed writes held only on that node.';
+  checkRetirement(warning, record, decision);
+  assert.throws(() => checkRetirement('Retire node-b?', record, decision), /lose confirmed writes/);
+  for (const change of [{ nodeId: 'node-a' }, { reason: '' }, { requestedBy: '' }, { unixMs: '0' }]) {
+    assert.throws(() => checkRetirement(warning, { ...record, ...change }, decision), assert.AssertionError);
+  }
+  const lost = { ...opening, history: [{ ...old, partners: ['a', 'node-b'] }] };
+  assert.throws(() => checkOpening(lost), /uncovered/);
+  checkOpening({ ...lost, retired: [record.nodeId] });
+});
+
+test('require the sole holder and reject partner calls on a released term', () => {
+  const sole = { ...old, partners: [], confirmations: 0 };
+  const status = { ...view, requiredAnswers: 1, receivedAnswers: 0, missingPartners: ['lost'] };
+  checkWaiting({ ...waiting, old: sole, completed: new Set(), status,
+    response: { ...response, body: { ...response.body, ...status } } });
+  const alone = { ...opening, history: [sole], asked: undefined, answers: [] };
+  assert.throws(() => checkOpening(alone), /uncovered/);
+  for (const term of [sole, old]) {
+    const released = { ...alone, history: [{ ...term, released: true }] };
+    checkOpening(released);
+    assert.throws(() => checkOpening({ ...released, bucket: new Set() }), /missing confirmed write/);
+    assert.throws(() => checkOpening({ ...released, asked: 1 }), /unexpected partner round/);
+  }
+});
