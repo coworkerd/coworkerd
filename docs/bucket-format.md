@@ -114,9 +114,30 @@ as `null`. Each field occurs once.
 | Definition lists | Bindings have `name`, `workerId`, `entrypoint`, `assets`. Variables have `name`, `type`, `value`. Durable Object bindings have `binding`, `className`, `database`. Renames have `from`, `to` in migration order. Other lists sort by name or value |
 | Package | `format`, `directory` with `modules` sorted by `name` (`bytes`, `name`, `sha256`, `type`) and, when present, `assets` sorted by `path` (`bytes`, `contentType`, `path`, `sha256`). Byte counts are JSON numbers. A single file also uses a package |
 
-Definitions and directories are hashed as stored, in compact JSON. Modules and static files are raw bytes.
-The sealed byte quota counts nonce, ciphertext and tag before base64. The complete manifest limit counts
-every encoded byte, including JSON quoting and base64 expansion.
+The tenant and its namespaces are either `active` or `deleting`. A database may also be `restoring`.
+Namespace ids are unique across the tenant's classes and databases. Each has a positive shard count.
+Creation and upload revisions are positive and no later than the manifest revision. A restore points
+to a different source namespace. Its resolved commit is positive. A requested bookmark must match
+the resolved object, database, commit and checksum exactly.
+
+Worker names, version labels and service or asset binding names consist of letters, digits, hyphens,
+underscores and dots. Empty names, `.` and `..` are invalid. An active pointer names a retained label
+with the same definition hash. A definition belongs to a single Worker and label. Binding, variable and
+secret names in a definition are distinct across all three groups, including Durable Object bindings.
+Variable, secret and Durable Object binding names match `[A-Za-z_$][A-Za-z_$0-9]*`.
+
+Writers use compact UTF-8 JSON. The complete manifest allows 72 nested objects or arrays including
+the root, leaving 71 for `deletion` and 70 for `outbound.params`. Both objects reject duplicate member
+names and NUL in names. A reader hashes the original definition and directory bytes, so equivalent JSON
+escapes can have different hashes. All fields of these objects must be understood. Directory strings
+exclude NUL. Modules and static files are raw bytes. Upload limits apply when creating a package.
+Lowering an asset limit leaves retained packages readable.
+
+The sealed byte quota counts nonce, ciphertext and tag before base64. The sealing API takes at most
+`INT_MAX` plaintext bytes per value. The manifest limit counts every encoded byte, including JSON quoting
+and base64 expansion. Writers can reserve space below that limit for required edits such as marking
+a tenant for deletion. Readers need a byte budget large enough for every retained revision, even after
+the write limit falls. Both budgets default to 8 MiB.
 
 ## 5. Reading
 

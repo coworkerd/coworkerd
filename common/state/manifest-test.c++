@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <iostream>
 #include <stdexcept>
 
@@ -60,6 +61,39 @@ Manifest base() {
   m.computation.back() = 0xab;
   m.deletion = "null";
   return m;
+}
+
+// Fixed examples, independent of the encoder's field lists.
+void fixtures() {
+  const std::string revision =
+      R"({"format":1,"tenantId":"org","revision":"1","writer":"aaaaaaaaaaaaaaaa",)"
+      R"("computation":"120000000000000000000000000000ab","generation":"9",)"
+      R"("createdAtUnixMs":"10","updatedAtUnixMs":"15","status":"active","note":null,)"
+      R"("quotas":{"workers":"100","versionsPerWorker":"50","packageBytes":"167772160",)"
+      R"("assetFiles":"20000","assetBytes":"104857600","secrets":"1000","secretBytes":"2097152",)"
+      R"("hostnames":"100","logLinesPerSecond":"100","logBufferBytes":"1048576","maxWorkerCpuMs":"30000",)"
+      R"("maxWorkerMemoryMiB":"512","durableObjectNamespaces":"16","durableObjectBytes":"10737418240"},)"
+      R"("defaultLimits":{"cpuMs":0,"memoryMiB":0,"subrequests":0,"d1Queries":0},)"
+      R"("outbound":null,"privateNetwork":false,"deletion":null,"hostnames":{},"workers":{},"databases":{}})";
+  check(encodeManifest(base(), {}) == revision && decodeManifest(revision, "org", 1) == base(), "manifest fixture");
+
+  auto leaf = module("org", "");
+  const std::string directory =
+      R"({"format":1,"directory":{"modules":[{"bytes":0,"name":"index.js",)"
+      R"("sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","type":"esm"}]}})";
+  auto dir = package("org", {{{"index.js", "esm", leaf.key.hash, 0}}});
+  check(dir.bytes == directory && readDirectory(dir).modules.at(0).name == "index.js", "package fixture");
+
+  const auto definitionFixture =
+      R"({"format":1,"workerId":"org/site","versionId":"v1","compatibilityDate":"2025-01-01",)"
+      R"("compatibilityFlags":[],"mainModule":"index.js","package":")" + sha256Hex(directory) +
+      R"(","bindings":[],"variables":[],"assets":false,"assetsNotFoundHandling":"",)"
+      R"("assetsRunWorkerFirst":false,"assetsRunWorkerFirstRules":[],"secrets":[],"durableObjects":[],)"
+      R"("declaredClasses":[],"deletedClasses":[],"renamedClasses":[],"subrequestLimit":null})";
+  CodeObject d{{"org", CodeKey::DEFINITION, sha256Hex(definitionFixture)}, definitionFixture};
+  auto v = readDefinition(d);
+  check(v.contentHash == dir.key.hash && definition("org", "site", v).bytes == definitionFixture,
+      "definition fixture");
 }
 
 void pages() {
@@ -177,7 +211,7 @@ void roundTrip() {
   check(encodeManifest(m, {}) == bytes, "route or parameter order changed bytes");
   m = decoded;
   auto& restore = *m.databases.at("copy").restore;
-  restore.requested = RestorePosition{restore.resolved.objectId, UINT32_MAX, 13, 88};
+  restore.requested = restore.resolved;
   check(decodeManifest(encodeManifest(m, {}), "org", UINT64_MAX) == m, "bookmark or resolved position lost");
   auto& entry = m.databases.at("copy");
   entry.status = "active";
@@ -238,6 +272,100 @@ void secrets() {
   check(!result(), "replacement charged twice");
 }
 
+void embedded() {
+  auto nested = [](size_t n) {
+    std::string s = "0";
+    while (n--) s = R"({"x":)" + s + "}";
+    return s;
+  };
+  auto m = base();
+  m.status = "deleting";
+  for (unsigned depth = 1; depth < TENANT_POLICY_JSON_DEPTH; ++depth) {
+    m.deletion = nested(depth);
+    check(decodeManifest(encodeManifest(m, {}), "org", 1) == m, "deletion cannot survive restart");
+  }
+  m.deletion = nested(TENANT_POLICY_JSON_DEPTH);
+  refuses([&] { encodeManifest(m, {}); }, "deletion exceeds envelope depth");
+
+  m = base();
+  m.outbound = TenantOutbound{"org/policy", "", nested(TENANT_POLICY_JSON_DEPTH - 2)};
+  check(decodeManifest(encodeManifest(m, {}), "org", 1) == m, "parameter depth boundary");
+  auto& params = m.outbound->params;
+  params = nested(TENANT_POLICY_JSON_DEPTH - 1);
+  refuses([&] { encodeManifest(m, {}); }, "parameters exceed envelope depth");
+  for (auto bad: {R"({"account\u0000suffix":1})", R"({"nested":[{"a\u0000b":0}]})",
+                  R"({"x":"\ud83d"})", R"({"x":"\ude00"})", R"({"x":"\ud800\u0041"})"}) {
+    params = bad;
+    refuses([&] { encodeManifest(m, {}); }, "ambiguous JSON string accepted");
+  }
+  params = R"({"x":"\ud83d\ude00","y":"\\ud83d\\ude00"})";
+  auto bytes = encodeManifest(m, {});
+  params = R"({"x":"😀","y":"\\ud83d\\ude00"})";
+  check(encodeManifest(m, {}) == bytes && decodeManifest(bytes, "org", 1) == m, "UTF-16 surrogate pair");
+  check(decodeManifest(replace(bytes, "😀", R"(\uD83D\uDE00)"), "org", 1) == m, "escaped character on read");
+  m.note = std::string(1, char(0xff));
+  refuses([&] { encodeManifest(m, {}); }, "invalid UTF-8");
+}
+
+void invalidEntries() {
+  auto m = base();
+  auto& w = m.workers["site"];
+  auto refuse = [&](const char* message) { refuses([&] { encodeManifest(m, {}); }, message); };
+  w.versions["a label"] = {std::string(64, 'c'), 1};
+  refuse("space in version label");
+  w.versions.clear();
+  w.active = ManifestPointer{"unknown", std::string(64, 'a'), {}};
+  refuse("missing active label");
+  w.active.reset();
+  w.namespaces["Cart"] = {std::string(64, 'a'), 1, "active", 1};
+  auto& db = m.databases["copy"];
+  db = {{std::string(64, 'a'), 1, "active", 1}, {}};
+  refuse("duplicate namespace id");
+  db.id = std::string(64, 'b');
+  db.createdRevision = 2;
+  refuse("future namespace");
+  db.createdRevision = 1;
+  db.shards = 0;
+  refuse("zero shards");
+  db.shards = 1;
+  db.status = "restoring";
+  RestorePosition bookmark{std::string(64, 'f'), 0, 12, 64};
+  db.restore = RestoreIntent{std::string(64, 'd'), bookmark, bookmark};
+  auto& pos = db.restore->resolved;
+  ++pos.checksum;
+  refuse("bookmark checksum changed");
+  pos = bookmark;
+  ++pos.through;
+  refuse("bookmark commit changed");
+  db.restore->requested = int64_t(123);
+  pos.through = 0;
+  refuse("restore at zero");
+  pos = bookmark;
+  m.hostnames["app.example"] = {"pending", 3};
+  auto repeated = replace(encodeManifest(m, {}), R"("hostnames":{)",
+      R"("hostnames":{"app.example":{"number":"pending","sequence":"3"},)");
+  refuses([&] { decodeManifest(repeated, "org", 1); }, "duplicate hostname");
+}
+
+void malformedSeals() {
+  auto m = base();
+  auto& s = m.workers["site"].secrets["CONFIG"];
+  s = seal(freshKey(), {"org", "site", "CONFIG"}, "sample", 2);
+  const auto original = s;
+  const auto bytes = encodeManifest(m, {});
+  auto reject = [&](std::string& field, std::string bad) {
+    auto changed = replace(bytes, field, bad);
+    field = bad;
+    refuses([&] { encodeManifest(m, {}); }, "published malformed seal");
+    refuses([&] { decodeManifest(changed, "org", 1); }, "read malformed seal");
+    s = original;
+  };
+  reject(s.keyFingerprint, "ABCDEFabcdef");
+  reject(s.value.nonce, json::base64(std::string(11, 'n')));
+  reject(s.value.ciphertext, json::base64(std::string(15, 'x')));
+  reject(s.value.ciphertext, s.value.ciphertext + " ");
+}
+
 void bounds() {
   auto m = base();
   check(ManifestLimits{}.encodedBytes == 8 * 1024 * 1024, "manifest default");
@@ -263,6 +391,22 @@ void bounds() {
   check(encodeManifest(m, {}).size() == ManifestLimits{}.encodedBytes, "exact default limit");
   *m.note += 'a';
   check(result({}) == ManifestError::TOO_LARGE, "exceeded default limit");
+  auto raised = ManifestLimits{}.encodedBytes + 1;
+  auto larger = encodeManifest(m, {raised});
+  refuses([&] { decodeManifest(larger, "org", 1); }, "reader ignored its budget");
+  check(decodeManifest(larger, "org", 1, raised) == m, "larger retained revision unreadable");
+
+  // A writer can admit ordinary edits below the hard ceiling to leave
+  // space for a mandatory deletion edit, without removing user fields.
+  m = base();
+  m.note = "unchanged";
+  size = encodeManifest(m, {}).size();
+  m.status = "deleting";
+  ++m.revision;
+  ++m.computation.front();
+  m.deletion = R"({"steps":[]})";
+  check(result({size}) == ManifestError::TOO_LARGE, "bypassed maintenance limit");
+  check(!result({size + 32}), "reserved maintenance space unusable");
 }
 
 struct Store {
@@ -280,6 +424,9 @@ void content() {
   auto b = module("org", std::string("f\0o", 3));
   PackageContents contents{{{"main.js", "esm", a.key.hash, a.bytes.size()}}, {}, 0};
   auto single = package("org", contents);
+  auto truncated = contents;
+  truncated.modules.front().name.append("\0suffix", 7);
+  refuses([&] { package("org", truncated); }, "truncated module name");
   VersionDefinition v;
   v.versionId = "v";
   v.mainModule = "main.js";
@@ -306,29 +453,84 @@ void content() {
   v.contentHash = dir.key.hash;
   v.assets = true;
   v.assetsNotFoundHandling = "none";
-  v.bindings = {{"FOO", "org/a", "run"}, {"BAR", "org/b", "call"}};
+  v.bindings = {{"FOO", "org/a", "run"}, {"BAR", "org/b", "call"}, {"ASSETS", "", "", true}};
   v.variables = {{"C", "text", "test"}, {"A", "json", "{}"}};
   v.secrets = {"CONFIG", "BETA"};
-  v.declaredClasses = {"Cart", "Order"};
-  v.durableObjects = {{"CART", "Cart", ""}};
+  v.compatibilityFlags = {"nodejs_compat", "global_fetch_strictly_public"};
+  v.assetsRunWorkerFirstRules = {"/assets/*", "!/assets/raw/*"};
+  v.deletedClasses = {"OldCart", "Archive"};
+  v.declaredClasses = {"Order", "Cart"};
+  v.durableObjects = {{"ORDER", "Order", ""}, {"DB", DATABASE_CLASS_NAME, "orders"}, {"CART", "Cart", ""}};
   v.renamedClasses = {{"Old", "New"}, {"New", "Cart"}};
   v.subrequestLimit = 11;
   auto def = definition("org", "site", v);
-  std::reverse(v.bindings.begin(), v.bindings.end());
-  std::reverse(v.variables.begin(), v.variables.end());
-  std::reverse(v.secrets.begin(), v.secrets.end());
-  std::reverse(v.declaredClasses.begin(), v.declaredClasses.end());
-  check(definition("org", "site", v).bytes == def.bytes, "unordered definition inputs");
+  const auto expected =
+      R"({"format":1,"workerId":"org/site","versionId":"v","compatibilityDate":"2025-01-01",)"
+      R"("compatibilityFlags":["global_fetch_strictly_public","nodejs_compat"],"mainModule":"main.js",)"
+      R"("package":")" + dir.key.hash + R"(","bindings":[)"
+      R"({"name":"ASSETS","workerId":"","entrypoint":"","assets":true},)"
+      R"({"name":"BAR","workerId":"org/b","entrypoint":"call","assets":false},)"
+      R"({"name":"FOO","workerId":"org/a","entrypoint":"run","assets":false}],)"
+      R"("variables":[{"name":"A","type":"json","value":"{}"},{"name":"C","type":"text","value":"test"}],)"
+      R"("assets":true,"assetsNotFoundHandling":"none","assetsRunWorkerFirst":false,)"
+      R"("assetsRunWorkerFirstRules":["!/assets/raw/*","/assets/*"],"secrets":["BETA","CONFIG"],)"
+      R"("durableObjects":[{"binding":"CART","className":"Cart","database":""},)"
+      R"({"binding":"DB","className":"__coworkerdSqlDatabase","database":"orders"},)"
+      R"({"binding":"ORDER","className":"Order","database":""}],)"
+      R"("declaredClasses":["Cart","Order"],"deletedClasses":["Archive","OldCart"],)"
+      R"("renamedClasses":[{"from":"Old","to":"New"},{"from":"New","to":"Cart"}],"subrequestLimit":11})";
+  auto runFirst = v;
+  runFirst.assetsRunWorkerFirstRules.clear();
+  runFirst.assetsRunWorkerFirst = true;
+  check(readDefinition(definition("org", "site", runFirst)).assetsRunWorkerFirst, "lost asset switch");
+  auto permute = [&](auto& list) {
+    std::reverse(list.begin(), list.end());
+    check(definition("org", "site", v).bytes == def.bytes, "unordered definition inputs");
+  };
+  permute(v.bindings);
+  permute(v.variables);
+  permute(v.secrets);
+  permute(v.compatibilityFlags);
+  permute(v.assetsRunWorkerFirstRules);
+  permute(v.durableObjects);
+  permute(v.declaredClasses);
+  permute(v.deletedClasses);
   std::reverse(v.renamedClasses.begin(), v.renamedClasses.end());
   check(definition("org", "site", v).bytes != def.bytes, "lost migration order");
+  std::reverse(v.renamedClasses.begin(), v.renamedClasses.end());
   auto decoded = readDefinition(def);
-  check(decoded.workerId == "org/site" && decoded.definitionHash == def.key.hash &&
-      definition("org", "site", decoded).bytes == def.bytes, "definition round trip");
+  check(decoded.workerId == v.workerId && decoded.definitionHash == def.key.hash &&
+      decoded.versionId == v.versionId && decoded.compatibilityDate == v.compatibilityDate &&
+      decoded.mainModule == v.mainModule && decoded.contentHash == v.contentHash &&
+      decoded.compatibilityFlags == v.compatibilityFlags && decoded.secrets == v.secrets &&
+      decoded.assets == v.assets && decoded.assetsNotFoundHandling == v.assetsNotFoundHandling &&
+      decoded.assetsRunWorkerFirstRules == v.assetsRunWorkerFirstRules &&
+      decoded.assetsRunWorkerFirst == v.assetsRunWorkerFirst && decoded.durableObjects == v.durableObjects &&
+      decoded.declaredClasses == v.declaredClasses && decoded.deletedClasses == v.deletedClasses &&
+      decoded.renamedClasses == v.renamedClasses && decoded.subrequestLimit == v.subrequestLimit &&
+      decoded.bindings.size() == v.bindings.size() && decoded.variables.size() == v.variables.size(),
+      "lost a definition field");
+  for (size_t i = 0; i < v.bindings.size(); ++i) {
+    auto& x = decoded.bindings[i];
+    auto& y = v.bindings[i];
+    check(x.name == y.name && x.workerId == y.workerId && x.entrypoint == y.entrypoint &&
+        x.assets == y.assets, "lost a binding field");
+  }
+  for (size_t i = 0; i < v.variables.size(); ++i) {
+    auto& x = decoded.variables[i];
+    auto& y = v.variables[i];
+    check(x.name == y.name && x.type == y.type && x.value == y.value, "lost a variable field");
+  }
+  check(def.bytes == expected, "definition list fixture");
+  auto collision = v;
+  collision.secrets.push_back("BAR");
+  refuses([&] { definition("org", "site", collision); }, "overlapping environment names");
+  check(definition("org", "site", decoded).bytes == def.bytes, "definition round trip");
   check(readDirectory(dir).assets.size() == 2, "directory round trip");
   ManifestContentGraph graph;
   check(graph.references(first) == std::vector{single.key} && graph.references(single) == std::vector{a.key},
       "single file bypassed package");
-  check(graph.references(dir) == std::vector{b.key, a.key, a.key, b.key} && graph.references(a).empty(),
+  check(graph.references(dir) == std::vector{b.key, a.key} && graph.references(a).empty(),
       "direct module and asset references");
   for (auto obj: {def, dir, a, b}) {
     check(verifyContent(obj) && obj.key.hash == sha256Hex(obj.bytes), "not addressed by stored bytes");
@@ -345,6 +547,28 @@ void content() {
     obj.key.hash = sha256Hex(obj.bytes);
     check(!verifyContent(obj), "ignored unknown hashed field");
   }
+  for (auto obj: {def, dir}) {
+    obj.bytes = replace(obj.bytes, "\"format\":1", "\"format\":2");
+    obj.key.hash = sha256Hex(obj.bytes);
+    check(!verifyContent(obj), "unknown hashed format");
+  }
+  auto escaped = def;
+  escaped.bytes = replace(escaped.bytes, "org/site", R"(org\/site)");
+  escaped.key.hash = sha256Hex(escaped.bytes);
+  check(readDefinition(escaped).definitionHash == escaped.key.hash, "hashed a regenerated definition");
+  escaped = dir;
+  escaped.bytes = replace(escaped.bytes, "/a", R"(\/a)");
+  escaped.key.hash = sha256Hex(escaped.bytes);
+  check(verifyContent(escaped), "hashed a regenerated directory");
+  auto malformed = [&](std::string_view before, std::string_view after) {
+    auto copy = dir;
+    copy.bytes = replace(copy.bytes, before, after);
+    copy.key.hash = sha256Hex(copy.bytes);
+    check(!verifyContent(copy), "ambiguous directory");
+  };
+  malformed("main.js", R"(main.js\u0000suffix)");
+  malformed(R"("assets":[)", R"("modules":[],"assets":[)");
+  malformed(R"("bytes":17)", R"("bytes":18446744073709551616)");
   auto foreign = def;
   foreign.key.tenantId = "other";
   check(!verifyContent(foreign), "foreign definition");
@@ -352,6 +576,78 @@ void content() {
   nested.bytes = replace(nested.bytes, "\"modules\":[{", "\"modules\":[{\"new\":true,");
   nested.key.hash = sha256Hex(nested.bytes);
   check(!verifyContent(nested), "unknown module field");
+}
+
+void sharedContent() {
+  auto leaf = module("org", "");
+  PackageContents p;
+  for (int i = 0; i < 2000; ++i) p.modules.push_back({"entry" + std::to_string(i), "esm", leaf.key.hash, 0});
+  p.assets = {{"/a", leaf.key.hash, "text/plain", 0}, {"/b", leaf.key.hash, "text/plain", 0}};
+  auto dir = package("org", p);
+  auto m = base();
+  Store store;
+  store.put(leaf);
+  store.put(dir);
+  VersionDefinition v;
+  v.contentHash = dir.key.hash;
+  v.assets = true;
+  v.assetsNotFoundHandling = "none";
+  v.compatibilityDate = "2025-01-01";
+  for (int i = 0; i < 50; ++i) {
+    v.versionId = "v" + std::to_string(i);
+    v.mainModule = "entry" + std::to_string(i);
+    auto d = definition("org", "site", v);
+    store.put(d);
+    m.workers["site"].versions[v.versionId] = {d.key.hash, 1};
+  }
+  const auto name = "COWORKERD_ASSET_MAX_COUNT";
+  std::optional<std::string> old;
+  if (auto value = getenv(name)) old = value;
+  KJ_DEFER(if (old) setenv(name, old->c_str(), 1); else unsetenv(name));
+  check(setenv(name, "1", 1) == 0, "lower asset count");
+  refuses([&] { package("org", p); }, "new package ignored admission policy");
+  check(verifyContent(dir), "existing directory depends on new policy");
+  check(ManifestContentGraph().references(dir) == std::vector{leaf.key}, "duplicate graph edges");
+  std::map<std::string, size_t> reads;
+  auto error = validateContent(m, {}, [&](const CodeKey& id) {
+    ++reads[key(id)];
+    return store(id);
+  });
+  check(!error && reads.size() == 52 && reads.at(key(dir.key)) == 1 && reads.at(key(leaf.key)) == 1,
+      "shared directory or leaf fetched repeatedly");
+}
+
+void mismatches() {
+  auto script = module("org", "test");
+  PackageContents p{{{"entry", "esm", script.key.hash, 4}}};
+  VersionDefinition v;
+  v.compatibilityDate = "2025-01-01";
+  v.versionId = "v";
+  v.mainModule = "entry";
+  auto verify = [&] {
+    auto dir = package("org", p);
+    v.contentHash = dir.key.hash;
+    auto def = definition("org", "site", v);
+    auto m = base();
+    m.workers["site"].versions["v"] = {def.key.hash, 1};
+    Store store;
+    for (auto& o: {script, dir, def}) store.put(o);
+    return validateContent(m, {}, store);
+  };
+  check(!verify(), "baseline package");
+  p.modules[0].bytes = 3;
+  check(verify().has_value(), "wrong declared leaf size");
+  p.modules[0].bytes = 4;
+  p.modules[0].type = "text";
+  check(verify().has_value(), "main is not executable");
+  p.modules[0].type = "esm";
+  v.mainModule = "absent";
+  check(verify().has_value(), "no main at declared path");
+  v.mainModule = "entry";
+  v.assets = true;
+  check(verify().has_value(), "missing assets configuration match");
+  p.assets = {{"/index", script.key.hash, "text/plain", 3}};
+  check(verify().has_value(), "alias with inconsistent size");
 }
 
 void publication() {
@@ -397,6 +693,8 @@ void publication() {
     }
     for (size_t i = 0; i < proposals.size(); ++i) {
       publishable[mask][i] = !validateContent(*proposals[i], {}, store);
+      bool expected = i == 0 ? (mask & 7) == 7 : i == 1 && mask == 63;
+      check(publishable[mask][i] == expected, "wrong validation result for object subset");
     }
   }
   std::array events{0, 1, 2, 3, 4, 5, 6, 7, 8};
@@ -422,6 +720,19 @@ void publication() {
   Store store;
   for (const auto& obj: uploads) store.put(obj);
   check(!validateContent(m2, {}, store), "retry after late writes");
+  struct Unavailable {};
+  for (const auto& failed: uploads) {
+    bool propagated = false;
+    try {
+      validateContent(m2, {}, [&](const CodeKey& k) {
+        if (k == failed.key) throw Unavailable{};
+        return store(k);
+      });
+    } catch (const Unavailable&) {
+      propagated = true;
+    }
+    check(propagated, "lost store exception");
+  }
   check(ManifestContentGraph().references(m2) == std::vector{one.key, two.key}, "ignored retained definition");
   auto bad = m2;
   bad.workers["site"].active->definitionHash = one.key.hash;
@@ -448,14 +759,21 @@ void publication() {
 
 int main() {
   try {
+    fixtures();
     pages();
     identities();
     restart();
     roundTrip();
+    embedded();
+    invalidEntries();
     secrets();
+    malformedSeals();
     bounds();
     content();
+    sharedContent();
+    mismatches();
     publication();
+    return 0;
   } catch (const kj::Exception& e) {
     std::cerr << e.getDescription().cStr() << '\n';
     return 1;

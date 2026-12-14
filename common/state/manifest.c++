@@ -8,8 +8,10 @@
 #include <algorithm>
 #include <charconv>
 #include <climits>
+#include <cmath>
 #include <set>
 #include <stdexcept>
+#include <type_traits>
 
 namespace coworkerd::state {
 namespace {
@@ -19,12 +21,55 @@ void require(bool ok) {
   if (!ok) throw std::invalid_argument("invalid tenant state");
 }
 
+void checkUtf8(std::string_view bytes) {
+  if (std::ranges::any_of(bytes, [](unsigned char c) { return c >= 0x80; })) {
+    require(!kj::encodeUtf16(kj::arrayPtr(bytes.data(), bytes.size())).hadErrors);
+  }
+}
+
+// The pinned JSON decoder converts one UTF-16 escape at a time. Convert
+// surrogate pairs together first. Skip escaped backslashes, including a
+// literal "\\u" supplied by the application.
+std::string joinSurrogates(std::string_view bytes) {
+  auto unit = [](std::string_view s) {
+    require(s.size() >= 6 && s.starts_with("\\u"));
+    uint16_t n;
+    auto end = s.data() + 6;
+    auto [p, ec] = std::from_chars(s.data() + 2, end, n, 16);
+    require(ec == std::errc{} && p == end);
+    return static_cast<char16_t>(n);
+  };
+  std::string result;
+  size_t start = 0;
+  size_t next = 0;
+  while (true) {
+    auto i = bytes.find('\\', next);
+    if (i == bytes.npos) break;
+    next = i + 2;
+    if (!bytes.substr(i).starts_with("\\u")) continue;
+    auto high = unit(bytes.substr(i));
+    if (high < 0xd800 || high > 0xdfff) continue;
+    auto low = unit(bytes.substr(i + 6));
+    require(high <= 0xdbff && low >= 0xdc00 && low <= 0xdfff);
+    char16_t pair[] = {high, low};
+    auto scalar = kj::decodeUtf16(kj::arrayPtr(pair, 2));
+    result.append(bytes.substr(start, i - start));
+    result.append(scalar.begin(), scalar.size());
+    next = start = i + 12;
+  }
+  if (start) result.append(bytes.substr(start));
+  return result;
+}
+
 template <typename F>
-auto parse(std::string_view bytes, F read) {
+auto parse(std::string_view bytes, F read, unsigned depth = TENANT_POLICY_JSON_DEPTH) {
+  checkUtf8(bytes);
+  auto joined = joinSurrogates(bytes);
+  if (!joined.empty()) bytes = joined;
   capnp::MallocMessageBuilder message;
   auto root = message.initRoot<json::Json>();
   capnp::JsonCodec codec;
-  codec.setMaxNestingDepth(TENANT_POLICY_JSON_DEPTH);
+  codec.setMaxNestingDepth(depth);
   codec.decodeRaw(kj::arrayPtr(bytes.data(), bytes.size()), root);
   return read(root.asReader());
 }
@@ -54,9 +99,16 @@ bool hex(std::string_view s, size_t size) {
 // data, even when it has the same spelling as a future record field.
 constexpr unsigned OBJECT_FORMAT = 1;
 struct Format {};
-struct JsonObject { std::string& bytes; bool nullable; };
+template <typename T>
+struct JsonObject { T& bytes; bool nullable; };
 
-void fields(auto& f, Manifest& m) {
+// Encoders borrow records, decoders populate them in place.
+struct Encoder;
+template <typename F, typename T>
+using Record = std::conditional_t<std::is_same_v<F, Encoder>, const T, T>;
+
+template <typename F>
+void fields(F& f, Record<F, Manifest>& m) {
   Format format;
   f("format", format);
   f("tenantId", m.tenantId);
@@ -79,7 +131,8 @@ void fields(auto& f, Manifest& m) {
   f("databases", m.databases);
 }
 
-void fields(auto& f, ManifestQuotas& q) {
+template <typename F>
+void fields(F& f, Record<F, ManifestQuotas>& q) {
   f("workers", q.workers);
   f("versionsPerWorker", q.versionsPerWorker);
   f("packageBytes", q.packageBytes);
@@ -96,26 +149,30 @@ void fields(auto& f, ManifestQuotas& q) {
   f("durableObjectBytes", q.durableObjectBytes);
 }
 
-void fields(auto& f, WorkerLimits& l) {
+template <typename F>
+void fields(F& f, Record<F, WorkerLimits>& l) {
   f("cpuMs", l.cpuMs);
   f("memoryMiB", l.memoryMiB);
   f("subrequests", l.subrequests);
   f("d1Queries", l.d1Queries);
 }
 
-void fields(auto& f, TenantOutbound& o) {
+template <typename F>
+void fields(F& f, Record<F, TenantOutbound>& o) {
   f("worker", o.worker);
   f("entrypoint", o.entrypoint);
   JsonObject params{o.params, false};
   f("params", params);
 }
 
-void fields(auto& f, HostnamePair& h) {
+template <typename F>
+void fields(F& f, Record<F, HostnamePair>& h) {
   f("number", h.number);
   f("sequence", h.sequence);
 }
 
-void fields(auto& f, Worker& w) {
+template <typename F>
+void fields(F& f, Record<F, Worker>& w) {
   f("active", w.active);
   f("versions", w.versions);
   f("routes", w.routes);
@@ -123,55 +180,64 @@ void fields(auto& f, Worker& w) {
   f("namespaces", w.namespaces);
 }
 
-void fields(auto& f, ManifestPointer& p) {
+template <typename F>
+void fields(F& f, Record<F, ManifestPointer>& p) {
   f("versionId", p.versionId);
   f("definitionHash", p.definitionHash);
   f("limits", p.limits);
 }
 
-void fields(auto& f, ManifestVersion& v) {
+template <typename F>
+void fields(F& f, Record<F, ManifestVersion>& v) {
   f("definitionHash", v.definitionHash);
   f("uploadedRevision", v.uploadedRevision);
 }
 
-void fields(auto& f, ManifestRoute& r) {
+template <typename F>
+void fields(F& f, Record<F, ManifestRoute>& r) {
   f("host", r.host);
   f("pathPrefix", r.pathPrefix);
 }
 
-void fields(auto& f, SealedSecret& s) {
+template <typename F>
+void fields(F& f, Record<F, SealedSecret>& s) {
   f("keyFingerprint", s.keyFingerprint);
   f("nonce", s.value.nonce);
   f("ciphertext", s.value.ciphertext);
   f("setAtUnixMs", s.value.setAtUnixMs);
 }
 
-void fields(auto& f, ManifestNamespace& n) {
+template <typename F>
+void fields(F& f, Record<F, ManifestNamespace>& n) {
   f("id", n.id);
   f("createdRevision", n.createdRevision);
   f("status", n.status);
   f("shards", n.shards);
 }
 
-void fields(auto& f, DatabaseEntry& db) {
-  fields(f, static_cast<ManifestNamespace&>(db));
+template <typename F>
+void fields(F& f, Record<F, DatabaseEntry>& db) {
+  fields(f, static_cast<Record<F, ManifestNamespace>&>(db));
   f("restore", db.restore);
 }
 
-void fields(auto& f, RestoreIntent& r) {
+template <typename F>
+void fields(F& f, Record<F, RestoreIntent>& r) {
   f("sourceNamespaceId", r.sourceNamespaceId);
   f("requested", r.requested);
   f("resolved", r.resolved);
 }
 
-void fields(auto& f, RestorePosition& p) {
+template <typename F>
+void fields(F& f, Record<F, RestorePosition>& p) {
   f("objectId", p.objectId);
   f("database", p.database);
   f("through", p.through);
   f("checksum", p.checksum);
 }
 
-void fields(auto& f, VersionDefinition& v) {
+template <typename F>
+void fields(F& f, Record<F, VersionDefinition>& v) {
   Format format;
   f("format", format);
   f("workerId", v.workerId);
@@ -194,55 +260,97 @@ void fields(auto& f, VersionDefinition& v) {
   f("subrequestLimit", v.subrequestLimit);
 }
 
-void fields(auto& f, BindingDefinition& b) {
+template <typename F>
+void fields(F& f, Record<F, BindingDefinition>& b) {
   f("name", b.name);
   f("workerId", b.workerId);
   f("entrypoint", b.entrypoint);
   f("assets", b.assets);
 }
 
-void fields(auto& f, EnvironmentVariable& v) {
+template <typename F>
+void fields(F& f, Record<F, EnvironmentVariable>& v) {
   f("name", v.name);
   f("type", v.type);
   f("value", v.value);
 }
 
-void fields(auto& f, DurableObjectBindingDefinition& b) {
+template <typename F>
+void fields(F& f, Record<F, DurableObjectBindingDefinition>& b) {
   f("binding", b.binding);
   f("className", b.className);
   f("database", b.database);
 }
 
-void fields(auto& f, DurableObjectRename& r) {
+template <typename F>
+void fields(F& f, Record<F, DurableObjectRename>& r) {
   f("from", r.from);
   f("to", r.to);
 }
 
-// The raw objects hold application data, not additional codec fields.
-// Validate before embedding, reject duplicate keys and order the members.
+// canonicalJson and the package reader use C strings for member names.
+// Refuse ambiguous names at every depth before either helper sees them.
+void checkJson(Value v, bool package = false) {
+  if (v.isObject()) {
+    std::set<std::string_view> names;
+    for (auto field: v.getObject()) {
+      auto name = field.getName();
+      std::string_view s(name.begin(), name.size());
+      require(s.find('\0') == s.npos && names.insert(s).second);
+      checkJson(field.getValue(), package);
+    }
+  } else if (v.isArray()) {
+    for (auto item: v.getArray()) checkJson(item, package);
+  } else if (v.isNumber()) {
+    require(std::isfinite(v.getNumber()));
+    if (package) require(v.getNumber() >= 0 && v.getNumber() < 0x1p64);
+  } else if (package && v.isString()) {
+    require(text(v).find('\0') == std::string::npos);
+  }
+}
+
 std::string objectJson(Value v, bool nullable) {
   require(v.isObject() || (nullable && v.isNull()));
+  checkJson(v);
   return canonicalJson(v);
 }
 
+struct OverBudget {};
+
 struct Encoder {
   std::string out;
+  uint64_t limit = UINT64_MAX;
+
+  void room(size_t n) const {
+    if (out.size() > limit || n > limit - out.size()) throw OverBudget{};
+  }
   void write(std::string_view s) {
+    room(s.size());
+    checkUtf8(s);
     out += '"';
-    appendJsonEscaped(out, s);
+    while (!s.empty()) {
+      auto part = s.substr(0, 4096);
+      appendJsonEscaped(out, part);
+      room(0);
+      s.remove_prefix(part.size());
+    }
     out += '"';
   }
-  void write(std::string& s) { write(std::string_view(s)); }
+  void write(const std::string& s) { write(std::string_view(s)); }
   void write(Format) { out += std::to_string(OBJECT_FORMAT); }
   void write(uint32_t n) { out += std::to_string(n); }
   void write(uint64_t n) { write(std::to_string(n)); }
   void write(int64_t n) { write(std::to_string(n)); }
   void write(bool value) { out += value ? "true" : "false"; }
-  void write(JsonObject v) {
+  void write(JsonObject<const std::string> v) {
     if (v.nullable && v.bytes.empty()) out += "null";
-    else out += parse(v.bytes, [&](Value value) { return objectJson(value, v.nullable); });
+    else {
+      // Deletion is one level below the root, outbound.params is two.
+      auto depth = TENANT_POLICY_JSON_DEPTH - (v.nullable ? 1 : 2);
+      out += parse(v.bytes, [&](Value value) { return objectJson(value, v.nullable); }, depth);
+    }
   }
-  void write(ComputationId& id) {
+  void write(const ComputationId& id) {
     out += '"';
     for (auto b: id) {
       out += HEX[b >> 4];
@@ -250,16 +358,24 @@ struct Encoder {
     }
     out += '"';
   }
-  void write(std::variant<int64_t, RestorePosition>& point) {
+  void write(const std::variant<int64_t, RestorePosition>& point) {
     std::visit([&](auto& p) { write(p); }, point);
   }
   template <typename T>
-  void write(std::optional<T>& value) {
+  void write(const std::optional<T>& value) {
     if (value) write(*value);
     else out += "null";
   }
   template <typename T>
-  void write(std::vector<T>& items) {
+  void write(const std::vector<T>& items) {
+    if constexpr (std::is_same_v<T, ManifestRoute>) {
+      if (!std::is_sorted(items.begin(), items.end())) {
+        auto sorted = items;
+        std::sort(sorted.begin(), sorted.end());
+        return write(sorted);
+      }
+      require(std::adjacent_find(items.begin(), items.end()) == items.end());
+    }
     out += '[';
     for (auto& item: items) {
       if (out.back() != '[') out += ',';
@@ -274,12 +390,12 @@ struct Encoder {
     write(value);
   }
   template <typename T>
-  void write(std::map<std::string, T>& entries) {
+  void write(const std::map<std::string, T>& entries) {
     out += '{';
     for (auto& [name, value]: entries) (*this)(name, value);
     out += '}';
   }
-  void write(auto& value) {
+  void write(const auto& value) {
     out += '{';
     fields(*this, value);
     out += '}';
@@ -303,7 +419,7 @@ struct Decoder {
     require(n == v.getNumber());
   }
   void read(Value v, uint64_t& n) { n = decimal<uint64_t>(v); }
-  void read(Value v, JsonObject data) { data.bytes = objectJson(v, data.nullable); }
+  void read(Value v, JsonObject<std::string> data) { data.bytes = objectJson(v, data.nullable); }
   void read(Value v, ComputationId& id) {
     auto s = text(v);
     require(hex(s, 2 * id.size()));
@@ -372,9 +488,9 @@ void checkRestore(const DatabaseEntry& db) {
   if (!db.restore) return;
   const auto& r = *db.restore;
   key(NamespaceKey{r.sourceNamespaceId, false});
-  require(r.sourceNamespaceId != db.id && hex(r.resolved.objectId, 64));
+  require(r.sourceNamespaceId != db.id && hex(r.resolved.objectId, 64) && r.resolved.through > 0);
   if (auto bookmark = std::get_if<RestorePosition>(&r.requested)) {
-    require(bookmark->objectId == r.resolved.objectId && bookmark->database == r.resolved.database);
+    require(*bookmark == r.resolved);
   }
 }
 
@@ -397,7 +513,7 @@ void checkVersions(const Manifest& m) {
   }
 }
 
-void checkIdentity(Manifest& m) {
+void checkIdentity(const Manifest& m) {
   key(ManifestKey{m.tenantId, m.revision});
   writerPrefix(m.writer);
   require(m.status == "active" || m.status == "deleting");
@@ -417,8 +533,6 @@ void checkIdentity(Manifest& m) {
     checkRestore(db);
   }
   for (auto& [name, w]: m.workers) {
-    std::sort(w.routes.begin(), w.routes.end());
-    require(std::adjacent_find(w.routes.begin(), w.routes.end()) == w.routes.end());
     for (const auto& [secret, value]: w.secrets) require(environmentName(secret));
     for (auto& [className, entry]: w.namespaces) {
       require(!className.empty() && namespaces.insert(entry.id).second && entry.status != "restoring");
@@ -429,7 +543,7 @@ void checkIdentity(Manifest& m) {
 
 // Read old revisions even if an operator has since lowered a publication
 // limit. A write always accounts for the final, complete proposed revision.
-std::optional<ManifestError> encode(Manifest m, ManifestLimits limits, std::string& bytes) {
+std::optional<ManifestError> encode(const Manifest& m, ManifestLimits limits, std::string& bytes) {
   if (m.readOnly) return ManifestError::UNKNOWN_FIELD;
   try {
     checkIdentity(m);
@@ -449,10 +563,13 @@ std::optional<ManifestError> encode(Manifest m, ManifestLimits limits, std::stri
       }
     }
     Encoder encoder;
+    encoder.limit = limits.encodedBytes;
     encoder.write(m);
     if (encoder.out.size() > limits.encodedBytes) return ManifestError::TOO_LARGE;
     bytes = std::move(encoder.out);
     return std::nullopt;
+  } catch (const OverBudget&) {
+    return ManifestError::TOO_LARGE;
   } catch (const std::invalid_argument&) {
     return ManifestError::IDENTITY;
   } catch (const kj::Exception&) {
@@ -469,8 +586,13 @@ uint64_t sealedBytes(const SealedSecret& s) {
   return nonce + body;
 }
 
+// The existing EVP seal takes a signed int length. Check the conversion
+// before constructing a string or passing the bytes to the cipher.
+static constexpr bool fitsSeal(size_t bytes) { return bytes <= INT_MAX; }
+static_assert(fitsSeal(INT_MAX) && !fitsSeal(size_t(INT_MAX) + 1));
+
 SealedSecret seal(const SecretsKey& key, const SecretIdentity& id, std::string_view plaintext, uint64_t now) {
-  require(validSecret(id) && hex(key.fingerprint(), 12) && plaintext.size() <= INT_MAX);
+  require(validSecret(id) && hex(key.fingerprint(), 12) && fitsSeal(plaintext.size()));
   return {key.fingerprint(), key.seal(secretAad(id.tenantId, id.worker, id.name), std::string(plaintext), now)};
 }
 
@@ -504,13 +626,20 @@ std::string encodeManifest(const Manifest& m, ManifestLimits limits) {
 }
 
 Manifest decodeManifest(std::string_view bytes, std::string_view tenantId, uint64_t revision) {
+  return decodeManifest(bytes, tenantId, revision, ManifestLimits{}.encodedBytes);
+}
+
+Manifest decodeManifest(std::string_view bytes, std::string_view tenantId, uint64_t revision, uint64_t readLimit) {
+  if (bytes.size() > readLimit) throw std::length_error("stored tenant manifest too large");
   return parse(bytes, [&](Value root) {
     Decoder decoder;
     Manifest result{};
     decoder.read(root, result);
     require(result.tenantId == tenantId && result.revision == revision);
     checkIdentity(result);
-    for (const auto& [name, worker]: result.workers) {
+    for (auto& [name, worker]: result.workers) {
+      std::sort(worker.routes.begin(), worker.routes.end());
+      require(std::adjacent_find(worker.routes.begin(), worker.routes.end()) == worker.routes.end());
       for (const auto& [secret, value]: worker.secrets) sealedBytes(value);
     }
     result.readOnly = decoder.unknown;
@@ -576,7 +705,27 @@ std::string definitionBytes(VersionDefinition& v, const std::string& tenantId, c
 }
 
 std::string packageBytes(const PackageContents& contents) {
+  // packageJson quotes C strings. Reject a suffix it would discard.
+  auto intact = [](const std::string& s) { return s.find('\0') == s.npos; };
+  for (auto& m: contents.modules) require(intact(m.name) && intact(m.type) && intact(m.sha256));
+  for (auto& a: contents.assets) require(intact(a.path) && intact(a.contentType) && intact(a.sha256));
   return "{\"format\":" + std::to_string(OBJECT_FORMAT) + ",\"directory\":" + packageJson(contents) + '}';
+}
+
+PackageContents parseDirectory(std::string_view bytes, const AssetLimits& limits) {
+  return parse(bytes, [&](Value root) {
+    // The hash covers the original bytes. Equivalent JSON spelling is
+    // allowed, but every field of a hashed object must be understood.
+    require(root.isObject() && root.getObject().size() == 2);
+    Decoder().read(json::field(root, "format"), Format{});
+    auto data = json::field(root, "directory");
+    checkJson(data, true);
+    require(data.isObject());
+    for (auto f: data.getObject()) {
+      if (f.getName() == "assets") require(f.getValue().isArray());
+    }
+    return readPackage(json::encodeCompact(data), limits);
+  });
 }
 
 bool matches(const Manifest& m, const VersionDefinition& v) {
@@ -607,9 +756,10 @@ CodeObject definition(std::string tenantId, std::string worker, const VersionDef
 }
 
 CodeObject package(std::string tenantId, const PackageContents& contents) {
-  auto result = object(std::move(tenantId), CodeKey::PACKAGE, packageBytes(contents));
-  readDirectory(result);
-  return result;
+  auto bytes = packageBytes(contents);
+  // Admission policy applies to new uploads only.
+  parseDirectory(bytes, AssetLimits::fromEnvironment());
+  return object(std::move(tenantId), CodeKey::PACKAGE, std::move(bytes));
 }
 
 CodeObject module(std::string tenantId, std::string bytes) {
@@ -623,7 +773,7 @@ VersionDefinition readDefinition(const CodeObject& o) {
     Decoder decoder;
     decoder.read(root, v);
     require(!decoder.unknown && tenantOf(v.workerId) == o.key.tenantId);
-    require(definitionBytes(v, o.key.tenantId, workerNameOf(v.workerId)) == o.bytes);
+    normalize(v, o.key.tenantId, workerNameOf(v.workerId));
     v.format = "v2";
     v.definitionHash = o.key.hash;
     return v;
@@ -632,12 +782,7 @@ VersionDefinition readDefinition(const CodeObject& o) {
 
 PackageContents readDirectory(const CodeObject& o) {
   checkHash(o, CodeKey::PACKAGE);
-  return parse(o.bytes, [&](Value root) {
-    auto directory = readPackage(json::encodeCompact(json::field(root, "directory")));
-    // This also rejects extra and repeated fields at any depth.
-    require(packageBytes(directory) == o.bytes);
-    return directory;
-  });
+  return parseDirectory(o.bytes, {UINT64_MAX, UINT64_MAX, UINT64_MAX});
 }
 
 bool matchesDefinition(const Manifest& m, const CodeObject& o) {
@@ -677,8 +822,12 @@ std::vector<CodeKey> ManifestContentGraph::references(const CodeObject& o) const
       break;
     case CodeKey::PACKAGE: {
       auto contents = readDirectory(o);
-      for (const auto& m: contents.modules) children.push_back({tenant, CodeKey::MODULE, m.sha256});
-      for (const auto& a: contents.assets) children.push_back({tenant, CodeKey::MODULE, a.sha256});
+      std::set<std::string_view> seen;
+      auto add = [&](const auto& entry) {
+        if (seen.insert(entry.sha256).second) children.push_back({tenant, CodeKey::MODULE, entry.sha256});
+      };
+      for (const auto& m: contents.modules) add(m);
+      for (const auto& a: contents.assets) add(a);
       break;
     }
     case CodeKey::MODULE: checkHash(o, CodeKey::MODULE); break;
@@ -688,34 +837,51 @@ std::vector<CodeKey> ManifestContentGraph::references(const CodeObject& o) const
 }
 
 std::optional<ManifestError> validateContent(const Manifest& m, ManifestLimits limits, const ReadContent& fetch) {
-  return validate(m, limits, [&](const CodeKey& root) {
+  // Group the requirements first. A directory shared by many versions
+  // needs one read, and a verified leaf supplies the size for all aliases.
+  // Neither cache survives this validation of this tenant.
+  struct Use {
+    bool assets;
+    std::set<std::string> mains;
+  };
+  std::map<std::string, Use> uses;
+  auto error = validate(m, limits, [&](const CodeKey& root) {
     auto def = fetch(root);
     if (!def || def->key != root) return false;
-    VersionDefinition version;
-    if (!valid([&] {
-      version = readDefinition(*def);
-      return matches(m, version);
-    })) return false;
-    CodeKey packageKey{m.tenantId, CodeKey::PACKAGE, version.contentHash};
+    return valid([&] {
+      auto v = readDefinition(*def);
+      if (!matches(m, v)) return false;
+      auto& use = uses.try_emplace(v.contentHash, Use{v.assets, {}}).first->second;
+      if (!v.mainModule.empty()) use.mains.insert(v.mainModule);
+      return use.assets == v.assets;
+    });
+  });
+  if (error) return error;
+
+  std::map<std::string, uint64_t> sizes;
+  auto present = [&](const auto& entry) {
+    auto [it, first] = sizes.try_emplace(entry.sha256, entry.bytes);
+    if (!first) return it->second == entry.bytes;
+    CodeKey id{m.tenantId, CodeKey::MODULE, entry.sha256};
+    auto leaf = fetch(id);
+    return leaf && leaf->key == id && leaf->bytes.size() == entry.bytes && verifyContent(*leaf);
+  };
+  for (auto& [hash, use]: uses) {
+    CodeKey packageKey{m.tenantId, CodeKey::PACKAGE, hash};
     auto dir = fetch(packageKey);
-    if (!dir || dir->key != packageKey) return false;
+    if (!dir || dir->key != packageKey) return ManifestError::MISSING_CONTENT;
     PackageContents contents;
     if (!valid([&] {
       contents = readDirectory(*dir);
-      return true;
-    })) return false;
-    auto present = [&](const auto& entry) {
-      CodeKey id{m.tenantId, CodeKey::MODULE, entry.sha256};
-      auto leaf = fetch(id);
-      return leaf && leaf->key == id && leaf->bytes.size() == entry.bytes && verifyContent(*leaf);
-    };
-    bool main = version.mainModule.empty() && version.assets;
-    if (version.assets != !contents.assets.empty()) return false;
+      return use.assets == !contents.assets.empty();
+    })) return ManifestError::MISSING_CONTENT;
     for (const auto& module: contents.modules) {
-      if (!present(module)) return false;
-      if (module.name == version.mainModule) main = module.type == "esm" || module.type == "cjs";
+      if (!present(module)) return ManifestError::MISSING_CONTENT;
+      if (module.type == "esm" || module.type == "cjs") use.mains.erase(module.name);
     }
-    return main && std::ranges::all_of(contents.assets, present);
-  });
+    if (!use.mains.empty() || !std::ranges::all_of(contents.assets, present))
+      return ManifestError::MISSING_CONTENT;
+  }
+  return std::nullopt;
 }
 }  // namespace coworkerd::state

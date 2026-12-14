@@ -108,6 +108,9 @@ std::optional<ManifestError> validate(const Manifest&, ManifestLimits,
     const std::function<bool(const CodeKey&)>& existsBelowTenant);
 std::string encodeManifest(const Manifest&, ManifestLimits);
 Manifest decodeManifest(std::string_view bytes, std::string_view tenantId, uint64_t revision);
+// The default read budget is 8 MiB. Keep it large enough for retained
+// history, even when the admission limit for new revisions is lowered.
+Manifest decodeManifest(std::string_view bytes, std::string_view tenantId, uint64_t revision, uint64_t readLimit);
 
 // A definition includes tenant id and Worker name in the hashed bytes.
 // Single-file code uses a one-module package. Static files share the module
