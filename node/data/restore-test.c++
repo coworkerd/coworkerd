@@ -164,6 +164,7 @@ struct Covers {
     }
   } replacements;
   std::optional<uint64_t> retentionMs;
+  bool repeat(std::span<const ListedFile>, Term) { return false; }
 };
 
 struct Rules {
@@ -554,6 +555,89 @@ void boundaries(kj::WaitScope& wait) {
   check(changed.lookup(wait, 10).has_value(), "recheck changed modification time");
 }
 
+// Ask for two complete passes after the boundary and log groups.
+struct RepeatingPlanner {
+  std::vector<std::string> names;
+  int passes = 0;
+  Store* interrupt = nullptr;
+  void add(std::span<const std::string_view> batch) {
+    for (auto name : batch) names.emplace_back(name);
+  }
+  void beginLogs() {
+    check(!passes && names == std::vector{fileName(older.file), fileName(newer.file)}, "boundary group");
+  }
+  bool repeat() {
+    auto small = fileName(first.file), combined = fileName(merge.file);
+    auto a = fileName(older.file), b = fileName(newer.file);
+    check(names == (passes ? std::vector{small, combined, a, b} : std::vector{a, b, small, combined}),
+        "pass changed replay filtering");
+    names.clear();
+    if (interrupt) interrupt->truncate = true;
+    return ++passes < 3;
+  }
+};
+
+struct RepeatingCoverage {
+  struct Batch: std::vector<ListedFile> {
+    static Batch forPage(std::span<const ListedFile>) { return {}; }
+  } replacements;
+  std::optional<uint64_t> retentionMs;
+  std::vector<File> cutChain;
+  int passes = 0;
+  bool repeat(std::span<const ListedFile> victims, Term owner) {
+    check(owner == older.file.term && retentionMs == 100 && victims.front().file == first.file,
+        "coverage query changed between passes");
+    check(replacements.size() == 2 && replacements[0].file == older.file && replacements[1].file == merge.file &&
+        replacements[0].pageDateUnixMs == 115 && replacements[1].pageDateUnixMs == 110,
+        "replacement pass lost an exclusion or a page clock");
+    if (victims.size() > 1) throw std::length_error("narrow the replacement query");
+    replacements.clear();
+    return ++passes < 3;
+  }
+};
+struct RepeatingRules {
+  std::vector<int> coveredFiles(std::span<const ListedFile>, Term, const RepeatingCoverage& state) const {
+    check(state.passes == 3, "coverage finished early");
+    return {state.passes};
+  }
+};
+
+void repeatedPasses(kj::WaitScope& wait) {
+  Store store;
+  store.page({first, second, merge}, 110, "next");
+  store.page({older, newer}, 115);
+  restore_detail::Capture capture{store.newScratch()};
+  std::string last;
+  auto prefix = databasePrefix(database);
+  for (auto& page : store.pages) restore_detail::appendPage(capture, page, prefix, last).wait(wait);
+  capture.pending.at(0).replayOnly = capture.pending.at(1).replayOnly = true;
+  capture.flush().wait(wait);
+  restore_detail::Evidence evidence{capture};
+  RepeatingPlanner planner;
+  restore_detail::feedPlanner(planner, capture, &evidence, 2).wait(wait);
+  check(planner.passes == 3, "planner finished early");
+  evidence.excluded.insert(fileName(newer.file));
+  const std::array files{first, second};
+  RepeatingRules rules;
+  int completed = 0;
+  auto query = [&](size_t n) {
+    return restore_detail::queryCoverage<RepeatingCoverage>(rules, std::span(files).first(n), evidence, 100,
+        [&](const auto& proofs) { completed += proofs.at(0); }).wait(wait);
+  };
+  check(!query(2) && completed == 0 && query(1) && completed == 3, "finish only a successful coverage pass");
+
+  RepeatingPlanner interrupted;
+  interrupted.interrupt = &store;
+  try {
+    restore_detail::feedPlanner(interrupted, capture, nullptr, 2).wait(wait);
+  } catch (const kj::Exception& e) {
+    check(std::string_view(e.getDescription().cStr()).find("incomplete restore scratch page") != std::string_view::npos
+        && interrupted.passes == 1, "expected a short read on the first extra pass");
+    return;
+  }
+  throw std::runtime_error("ignored truncated repeated pass");
+}
+
 void largeHistory(kj::WaitScope& wait) {
   enum History { ADJACENT, INTERRUPTED, DISTANT, WIDE };
   for (auto history : {ADJACENT, INTERRUPTED, DISTANT, WIDE}) {
@@ -801,6 +885,7 @@ int main() {
   splitProof(wait);
   scratchFailure(wait, false);
   scratchFailure(wait, true);
+  repeatedPasses(wait);
   largeHistory(wait);
   scans(wait);
   writerOrders(wait);

@@ -68,13 +68,6 @@ kj::Promise<void> appendPage(Capture& capture, ObjectListingPage& page, std::str
   }
 }
 
-// The skeleton planner accepts the two groups in one pass. The shared
-// planner resolves boundaries first so even a sparse covered history fits.
-template <class Planner>
-void beginLogs(Planner& planner) {
-  if constexpr (requires { planner.beginLogs(); }) planner.beginLogs();
-}
-
 template <class Failure>
 void checkLimit(const Failure& error) {
   if constexpr (requires { Failure::LIMIT; }) {
@@ -84,25 +77,7 @@ void checkLimit(const Failure& error) {
 
 kj::Promise<std::optional<ReadPlan>> planFiles(ReadPlanner& planner, const Capture& capture,
     Evidence* evidence, uint64_t lastEligible) {
-  for (bool logs : {false, true}) {
-    if (logs) beginLogs(planner);
-    for (std::size_t i = 0; i < capture.pages; ++i) {
-      auto page = co_await capture.read(i);
-      for (const auto& row : page) {
-        if (!row.file) continue;
-        const auto& file = *row.file;
-        if (logs != (file.kind == File::SMALL_LOG || file.kind == File::MERGED_LOG)) continue;
-        if (evidence) {
-          evidence->latest = std::max(evidence->latest, file.term);
-          if (file.kind == File::SNAPSHOT) evidence->snapshots.include(i);
-          if (file.kind == File::MERGED_LOG) evidence->merges.include(i);
-        }
-        if (row.replayOnly && file.end >= lastEligible) continue;
-        std::string_view name = row.object.key;
-        planner.add({&name, 1});
-      }
-    }
-  }
+  co_await feedPlanner(planner, capture, evidence, lastEligible);
   auto result = planner.finish();
   if (auto* error = std::get_if<ReadFailure>(&result)) {
     checkLimit(*error);

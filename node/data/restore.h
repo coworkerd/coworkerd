@@ -112,6 +112,40 @@ struct Evidence {
   PageRange snapshots, merges;
 };
 
+// Both directory planning and retained replay can request more passes.
+// Repeat over the same filtered capture without reopening the bucket.
+template <class Planner>
+kj::Promise<void> feedPlanner(Planner& planner, const Capture& capture, Evidence* evidence, uint64_t lastEligible) {
+  enum Pass { BOUNDARIES, LOGS, ALL };
+  auto feed = [&](Pass pass) -> kj::Promise<void> {
+    for (std::size_t i = 0; i < capture.pages; ++i) {
+      auto page = co_await capture.read(i);
+      for (const auto& row : page) {
+        if (!row.file) continue;
+        const auto& file = *row.file;
+        bool log = file.kind == File::SMALL_LOG || file.kind == File::MERGED_LOG;
+        if (pass != ALL && (pass == LOGS) != log) continue;
+        if (evidence && pass != ALL) {
+          evidence->latest = std::max(evidence->latest, file.term);
+          if (file.kind == File::SNAPSHOT) evidence->snapshots.include(i);
+          if (file.kind == File::MERGED_LOG) evidence->merges.include(i);
+        }
+        if (row.replayOnly && file.end >= lastEligible) continue;
+        std::string_view name = row.object.key;
+        planner.add({&name, 1});
+      }
+    }
+  };
+  co_await feed(BOUNDARIES);
+  // The skeleton has a single pass. The shared planner can request
+  // complete passes after the initial boundary and log groups.
+  if constexpr (requires { planner.beginLogs(); }) planner.beginLogs();
+  co_await feed(LOGS);
+  if constexpr (requires { planner.repeat(); }) {
+    while (planner.repeat()) co_await feed(ALL);
+  }
+}
+
 struct RetentionFilter {
   std::set<std::string> unavailable, replayOnly;
 
@@ -136,19 +170,29 @@ kj::Promise<bool> queryCoverage(const Rules& rules, std::span<const ListedFile> 
   coverage.retentionMs = retentionMs;
   coverage.cutChain = evidence.cuts;
   coverage.replacements = decltype(coverage.replacements)::forPage(files);
-  for (auto kind : {File::SNAPSHOT, File::MERGED_LOG}) {
-    auto range = kind == File::SNAPSHOT ? evidence.snapshots : evidence.merges;
-    for (auto i = range.first; i < range.past; ++i) {
-      auto page = co_await evidence.listing.read(i);
-      for (const auto& row : page) {
-        if (!row.file || row.file->kind != kind || evidence.excluded.contains(row.object.key)) continue;
-        try {
-          coverage.replacements.push_back({*row.file, row.object.lastModifiedUnixMs, row.object.pageDateUnixMs});
-        } catch (const std::length_error&) {
-          if (!canSplit) throw;
-          co_return false;
+  for (;;) {
+    for (auto kind : {File::SNAPSHOT, File::MERGED_LOG}) {
+      auto range = kind == File::SNAPSHOT ? evidence.snapshots : evidence.merges;
+      for (auto i = range.first; i < range.past; ++i) {
+        auto page = co_await evidence.listing.read(i);
+        for (const auto& row : page) {
+          if (!row.file || row.file->kind != kind || evidence.excluded.contains(row.object.key)) continue;
+          try {
+            coverage.replacements.push_back({*row.file, row.object.lastModifiedUnixMs, row.object.pageDateUnixMs});
+          } catch (const std::length_error&) {
+            if (!canSplit) throw;
+            co_return false;
+          }
         }
       }
+    }
+    // Catch only the reader's capacity signal. Scratch failures must
+    // propagate even when a smaller query would read fewer files.
+    try {
+      if (!coverage.repeat(files, evidence.latest)) break;
+    } catch (const std::length_error&) {
+      if (!canSplit) throw;
+      co_return false;
     }
   }
   decltype(rules.coveredFiles(files, evidence.latest, coverage)) proofs;
