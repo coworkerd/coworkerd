@@ -435,6 +435,16 @@ uint64_t rss(pid_t pid) {
 }
 
 #ifdef __APPLE__
+size_t openSockets() {
+  const int bytes = proc_pidinfo(getpid(), PROC_PIDLISTFDS, 0, nullptr, 0);
+  check(bytes > 0, "size descriptor list");
+  std::vector<proc_fdinfo> fds(bytes / sizeof(proc_fdinfo) + 1);
+  const int used = proc_pidinfo(getpid(), PROC_PIDLISTFDS, 0, fds.data(), fds.size() * sizeof(proc_fdinfo));
+  check(used > 0, "read descriptor list");
+  fds.resize(used / sizeof(proc_fdinfo));
+  return std::count_if(fds.begin(), fds.end(), [](const auto& fd) { return fd.proc_fdtype == PROX_FDTYPE_SOCKET; });
+}
+
 void socketHandoff() {
   Directory dir;
   fs::create_directory(dir.path());
@@ -443,9 +453,11 @@ void socketHandoff() {
   WorkerdOutput output(dir.root + "/output");
   auto io = kj::setupAsyncIo();
   auto& provider = *io.lowLevelProvider;
+  const auto before = openSockets();
   auto query = WorkerdOutput::workerLogs(provider, "a/x", 0, 0, 1).eagerlyEvaluate(nullptr);
   auto& timer = provider.getTimer();
   timer.afterDelay(10 * kj::MILLISECONDS).wait(io.waitScope);
+  check(openSockets() == before + 2, "query endpoint released during handoff");
   auto pid = static_cast<pid_t>(Reply(WorkerdOutput::stateJson()).number("drainerPid"));
   check(pid > 1 && pid != getpid() && kill(pid, SIGKILL) == 0, "interrupt socket handoff");
   // The sender's copy of the endpoint must not keep a dead peer alive.
