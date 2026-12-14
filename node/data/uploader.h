@@ -125,9 +125,9 @@ public:
 // state::formatOnlyBody as the alarm adapter for immutable deletion marks.
 std::unique_ptr<UploadStore> makeUploadStore(ObjectStore&, std::string formatBody);
 
-// One instance per database and owner term. A 409 or unknown write outcome
-// requires a probe by name. If completion is uncertain and the key is absent,
-// await abort (success or NoSuchUpload), then probe again. Only absence
+// One instance per database and owner term. A 409, 412 or unknown write
+// outcome requires a probe by exact name. If the multipart target is
+// absent, await abort (success or NoSuchUpload), then probe again. Only absence
 // after that answer permits another attempt under the same name for the
 // same logical commits. A still later completion is harmless. Every range
 // uses the original ETag. Restart the whole read on If-Match failure.
@@ -157,13 +157,16 @@ public:
   kj::Promise<void> upload(FileKey, std::vector<File> inputs);
   // List candidates by page. Before each abort check that the upload is
   // abandoned and the lease still holds. Probe after NoSuchUpload.
+  // A rejected continuation fails the pass. Start from the beginning
+  // on the next scheduled call, without retrying inside this call.
   kj::Promise<void> expire();
   // Retention elapsed, replacement present, latest term freshly confirmed,
   // then delete. Never remove a higher-term or unrecognized file.
   // For every contributor compare its modification time with the store
   // time on its own listing page. Keep both across pages in CoverageState,
   // even at zero retention. Require coverage of the entire range. Off-chain
-  // cuts alone bypass retention once our cut is present (§§5, 6.5, 10).
+  // cuts alone bypass retention. Check our cut against the same listing
+  // and discard the pass on a validator change (§§5, 6.5, 10).
   // Recheck lease before each deletion. Await before reusing carry.
   kj::Promise<void> prune(std::vector<ListedObject> page, CoverageState& carry);
 

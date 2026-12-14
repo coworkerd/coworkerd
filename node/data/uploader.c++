@@ -288,6 +288,9 @@ struct Uploader::State {
   using Directory = std::map<std::string, Entry>;
   Directory files;
   ReadPlan plan{};
+  // A snapshot can remove the opening cut from the in-memory replay
+  // window. Its identity still matters across changes of partners.
+  std::optional<File> openingCut;
   struct Upload {
     std::string id;
     bool discarding = false;
@@ -488,7 +491,7 @@ struct Uploader::State {
         if (!isWriteOutcomeUnknown(error)) throw;
       }
       if (!result.created) {
-        // A 409 is not proof that either create took effect.
+        // Neither 409 nor 412 proves which object is present.
         present = co_await store.probe(file);
         requireStorage(present.has_value(), "conditional upload not yet confirmed");
       }
@@ -821,6 +824,7 @@ struct Uploader::State {
     for (unsigned attempt = 0;; ++attempt) {
       auto planner = rules.newPlanner();
       CoverageState boundaries;
+      PruningProgress progress;
       Directory directory;
       Capture captured, covers;
       ListingProgress listing;
@@ -839,9 +843,8 @@ struct Uploader::State {
           captured.append(*file, item);
           if (afterSnapshot) index(directory, item);
           if (file->kind == File::CUT || file->kind == File::SNAPSHOT) names.push_back(relative);
-          if (file->kind == File::CUT && (file->term == term ||
-              (!plan.cutChain.empty() && *file == plan.cutChain.front())))
-            boundaries.ownCut = ListedFile{*file, item.lastModifiedUnixMs, item.pageDateUnixMs};
+          if (file->kind == File::CUT && (file->term == term || *file == openingCut))
+            progress.ownerCut = item;
           if (file->kind == File::SNAPSHOT || file->kind == File::MERGED_LOG) covers.append(*file, item);
         }
         planner->add(names);
@@ -868,9 +871,15 @@ struct Uploader::State {
       }
       auto& observed = std::get<ReadPlan>(result);
       boundaries.cutChain = std::move(observed.cutChain);
-      if (boundaries.ownCut && (boundaries.cutChain.empty() ||
-          boundaries.ownCut->file != boundaries.cutChain.front())) boundaries.ownCut.reset();
-      PruningProgress progress;
+      // Keep the exact listed version for the entire pass. The pruning
+      // gate compares it with HEAD before removing each off-chain cut.
+      if (progress.ownerCut && !boundaries.cutChain.empty() &&
+          progress.ownerCut->key == prefix + fileName(boundaries.cutChain.front())) {
+        boundaries.ownCut = ListedFile{boundaries.cutChain.front(),
+            progress.ownerCut->lastModifiedUnixMs, progress.ownerCut->pageDateUnixMs};
+      } else {
+        progress.ownerCut.reset();
+      }
       covers.rewind();
       while (covers.next(item)) {
         if (item.ref.file == observed.snapshot) boundaries.snapshot = item.ref;
@@ -969,6 +978,7 @@ Uploader::~Uploader() = default;
 void Uploader::firstOpen(std::span<const ListedObject> logs, const ReadPlan& plan) {
   auto& s = *state;
   s.plan = plan;
+  s.openingCut = plan.cutChain.empty() ? std::nullopt : std::optional(plan.cutChain.front());
   s.openingSweep = true;
   s.files.clear();
   for (const auto& item : logs) s.index(s.files, item);
