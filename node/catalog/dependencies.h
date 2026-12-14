@@ -10,7 +10,7 @@
 #include <variant>
 #include <vector>
 
-// docs/bucket-format.md §7.2. A tenant may use an outbound Worker owned by
+// docs/bucket-format.md §§7.2, 8. A tenant may use an outbound Worker owned by
 // another tenant. Load the pair on demand and retain both immutable revisions
 // for one request. Recompute affected consumers when the provider changes.
 namespace coworkerd::catalog {
@@ -22,8 +22,19 @@ struct RequestTenants {
 using ResolvedTenants = std::variant<RequestTenants, LookupError>;
 
 // One event loop. TenantAccess outlives this object and its outstanding
-// calls. Keep the returned pair through the request's last use. Dispatch
-// still owns invocation roles, admission, secret opening and depth checks.
+// calls. Keep the returned pair through the request's last use.
+//
+// For the policy and every reachable local Service Binding, resolve uses
+// state::readDefinition to verify the stored bytes against the active hash
+// and checks the full Worker id, retained label, executable code, active
+// namespaces and presence of declared secrets. It checks the attachment's
+// parameter limits, reserved source binding and collisions with the policy's
+// environment. Tenant ids use §8, including routes and generation.
+//
+// Before dispatch, #551 must perform runtime-specific definition checks
+// and authenticate and open the secrets. Failure at either stage stops
+// the request without direct egress. Invocation roles, admission and
+// depth checks stay on the dispatch path.
 class Dependencies {
 public:
   explicit Dependencies(TenantAccess&);
