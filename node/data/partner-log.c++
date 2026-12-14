@@ -366,6 +366,19 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
     return run(stream.settling.emplace(nullptr), [&] { return retryWorkers(id, stream); });
   }
 
+  kj::Promise<void> settleWorker(const StreamId& id, Stream& stream, uint64_t n) {
+    std::exception_ptr failure;
+    try {
+      co_await stream.pendingWrites.wrap(io.settleFailedAppend(id.position(n)));
+    } catch (...) {
+      failure = std::current_exception();
+    }
+    // Even a lost reply can follow a durable write after the last
+    // pressure scan. Check before propagating either outcome.
+    if (!stream.deleted && io.diskFull()) relievePressure();
+    if (failure) std::rethrow_exception(failure);
+  }
+
   kj::Promise<void> retryWorkers(const StreamId& id, Stream& stream) {
     KJ_DEFER(stream.settling.reset(); release(id, stream));
     while (!stream.workerCharges.empty()) {
@@ -374,9 +387,8 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
         co_return;
       }
       auto n = stream.workerCharges.begin()->first;
-      co_await stream.pendingWrites.wrap(io.settleFailedAppend(id.position(n)));
+      co_await settleWorker(id, stream, n);
       stream.workerCharges.erase(n);
-      if (io.diskFull()) relievePressure();
     }
   }
 
@@ -610,17 +622,14 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
         co_await discardDeleted(id.position(0));
       } else {
         try {
-          co_await stream.pendingWrites.wrap(io.settleFailedAppend(id.position(n)));
+          co_await settleWorker(id, stream, n);
+          workerPending = false;
         } catch (...) {
           // Successful deletion also fences this worker and cancels
           // its wait. Any other barrier failure retains the reservation.
           if (!stream.deleted) throw;
         }
       }
-      workerPending = false;
-      // The worker can persist a record after the pressure scan read
-      // the last page. Check again once that result is visible.
-      if (!stream.deleted && io.diskFull()) relievePressure();
     }
     if (stream.discarding) co_await stream.discarding->addBranch();
     KJ_REQUIRE(!stream.needsDiscard, "unsettled deleted write");

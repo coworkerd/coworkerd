@@ -170,6 +170,8 @@ struct Fake final: PartnerIO, TestCodec {
   bool copyToWorker = false, failSettlement = false, persistWorker = false;
   unsigned settlements = 0;
   std::optional<Commit> worker;
+  bool workerProof = false, loseSettlementReply = false;
+  uint64_t workerReceipt = 0;
   bool closed = false, failDeparture = false, failAdmissionRead = false;
   bool failHint = false, omitReplay = false;
   bool loseHintReply = false;
@@ -305,7 +307,11 @@ struct Fake final: PartnerIO, TestCodec {
 
   kj::Promise<void> appendAndFlush(const Commit& whole, bool prefixInBucket, uint64_t now) override {
     auto ticket = ++appends;
-    if (copyToWorker) worker = whole;
+    if (copyToWorker) {
+      worker = whole;
+      workerProof = prefixInBucket;
+      workerReceipt = now;
+    }
     unsynced.emplace(ticket, whole);
     KJ_DEFER(unsynced.erase(ticket));
     co_await flush.pass();
@@ -322,9 +328,10 @@ struct Fake final: PartnerIO, TestCodec {
     KJ_REQUIRE(!failSettlement, "worker barrier failed");
     if (worker && worker->database == pos.database && worker->term == pos.term &&
         worker->shard == pos.shard && worker->number == pos.through) {
-      if (persistWorker) save(std::move(*worker));
+      if (persistWorker) save(std::move(*worker), workerProof, workerReceipt);
       worker.reset();
     }
+    KJ_REQUIRE(!loseSettlementReply, "lost worker barrier reply");
   }
 
   kj::Promise<void> fenceAndFlush(Shard s, Term t) override {
@@ -2165,10 +2172,12 @@ void pressureAfterWorker(kj::WaitScope& wait) {
       io.failSettlement = true;
       io.workerGate.release();
       fails(kj::mv(write), wait, "worker barrier failed");
+      wait.poll();
+      KJ_REQUIRE(io.recoveryPages == 2 && io.durable.empty());
       io.failSettlement = false;
       io.workerGate.hold = true;
       tick.emplace(log.tick(11));
-      KJ_REQUIRE(!tick->poll(wait) && io.recoveryPages == 2 && io.durable.empty());
+      KJ_REQUIRE(!tick->poll(wait) && io.recoveryPages == 3 && io.durable.empty());
     }
     io.persistWorker = true;
     io.workerGate.release();
@@ -2176,7 +2185,50 @@ void pressureAfterWorker(kj::WaitScope& wait) {
     else refused(write.wait(wait), PartnerReply::FULL);
     wait.poll();
     KJ_REQUIRE(io.full && io.bucket.size() == 1 && io.durable.empty() && !io.worker);
-    KJ_REQUIRE(io.recoveryPages == 2u + retry && io.settlements == 1u + retry);
+    KJ_REQUIRE(io.recoveryPages == 2u + 2u * retry && io.settlements == 1u + retry);
+  }
+}
+
+void lostBarrierUnderPressure(kj::WaitScope& wait) {
+  for (bool retry : {false, true}) {
+    Fake io;
+    PartnerLog log("peer", io, 30000, io.limit, io);
+    io.copyToWorker = io.failFlush = io.flush.hold = io.workerGate.hold = true;
+    Record seventh{7};
+    seventh.proven = true;
+    auto write = seventh.send(log, 10);
+    KJ_REQUIRE(!write.poll(wait));
+    io.full = true;
+    io.flush.release();
+    KJ_REQUIRE(!write.poll(wait) && io.recoveryPages == 1 && io.worker.has_value());
+    std::optional<kj::Promise<void>> tick;
+    if (retry) {
+      io.failSettlement = true;
+      io.workerGate.release();
+      fails(kj::mv(write), wait, "worker barrier failed");
+      wait.poll();
+      io.failSettlement = false;
+      io.workerGate.hold = true;
+      tick.emplace(log.tick(11));
+      KJ_REQUIRE(!tick->poll(wait));
+    }
+    KJ_REQUIRE(io.durable.empty() && io.bucket.empty() && io.attempts.empty());
+    io.persistWorker = io.loseSettlementReply = io.create.hold = true;
+    io.workerGate.release();
+    if (retry) fails(kj::mv(*tick), wait, "lost worker barrier reply");
+    else fails(kj::mv(write), wait, "lost worker barrier reply");
+    io.full = false;
+    wait.poll();
+    KJ_REQUIRE(io.streams.size() == 1 && io.streams.front().firstReceiptMs == 10);
+    KJ_REQUIRE(io.streams.front().uploadedThrough == 6 && io.streams.front().durable.through == 7);
+    KJ_REQUIRE(io.attempts.size() == 1 && io.attempts.front().file.start == 7);
+    KJ_REQUIRE(log.activity().retainedAppends == 1 && !io.worker);
+    io.create.release();
+    wait.poll();
+    KJ_REQUIRE(io.bucket.size() == 1 && io.durable.empty());
+    io.loseSettlementReply = false;
+    log.tick(12).wait(wait);
+    KJ_REQUIRE(!log.activity().retainedAppends && io.attempts.size() == 1);
   }
 }
 
@@ -2749,6 +2801,35 @@ void lostDiscardAfterFlush(kj::WaitScope& wait) {
   log.tick(3).wait(wait);
   KJ_REQUIRE(io.discardRequests == 2 && io.discards == 1 && !log.activity().liveStreams);
   KJ_REQUIRE(io.durable.size() == 1 && io.bucket.empty());
+}
+
+void concurrentBarriers(kj::WaitScope& wait) {
+  for (bool workerFails : {false, true}) {
+    Fake io;
+    PartnerLimits limits;
+    limits.assemblyCount = 1;
+    PartnerLog log("peer", io, 30000, io.limit, io, limits);
+    io.copyToWorker = io.failFlush = io.workerGate.hold = true;
+    auto write = Record{1}.send(log);
+    KJ_REQUIRE(!write.poll(wait) && io.settlements == 1 && io.worker.has_value());
+    io.copyToWorker = io.failFlush = false;
+    io.status = PartnerNamespace::MARKED_DELETED;
+    io.discardGate.hold = io.failDiscard = true;
+    auto cleanup = log.tick(1);
+    KJ_REQUIRE(!cleanup.poll(wait) && io.discardRequests == 1);
+    io.failSettlement = workerFails;
+    io.workerGate.release();
+    KJ_REQUIRE(!write.poll(wait) && io.worker.has_value() == workerFails);
+    io.discardGate.release();
+    fails(kj::mv(cleanup), wait, "discard failed");
+    fails(kj::mv(write), wait, "discard failed");
+    KJ_REQUIRE(log.activity().retainedAppends == unsigned(workerFails));
+    KJ_REQUIRE(log.activity().liveStreams == 1);
+    io.failDiscard = false;
+    log.tick(2).wait(wait);
+    KJ_REQUIRE(!io.worker && io.discardRequests == 2 && !log.activity().liveStreams);
+    KJ_REQUIRE(!log.activity().retainedAppends && !log.activity().retainedBytes);
+  }
 }
 
 void liveWorker(kj::WaitScope& wait) {
@@ -3563,6 +3644,7 @@ int main() {
   pressureAfterDeletion(wait);
   pressureAcrossFailedScan(wait);
   pressureAfterWorker(wait);
+  lostBarrierUnderPressure(wait);
   pressureDuringFlush(wait);
   retryTrim(wait);
   orderedUploads(wait);
@@ -3580,6 +3662,7 @@ int main() {
   unresolvedWorker(wait);
   trimFailureAfterFlush(wait);
   lostDiscardAfterFlush(wait);
+  concurrentBarriers(wait);
   liveWorker(wait);
   reuseAfterBarrier(wait);
   pressureBeforeLookup(wait);
