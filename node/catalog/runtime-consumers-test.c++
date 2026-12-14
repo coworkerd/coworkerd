@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <iostream>
+#include <map>
 #include <memory>
 #include <stdexcept>
 #include <utility>
@@ -538,6 +539,7 @@ void forwardedWorkers(kj::WaitScope& wait) {
     def.compatibilityDate = "2026-01-01";
     def.contentHash = objects->at(1).key.hash;
     if (!child.empty()) def.bindings = {{"NEXT", "a/" + child, "run"}};
+    if (name == "added") def.subrequestLimit = 5;
     auto code = state::definition("a", name, def);
     objects->push_back(code);
     auto& w = next->manifest.workers[name];
@@ -546,6 +548,8 @@ void forwardedWorkers(kj::WaitScope& wait) {
   };
   add("app", "added");
   add("added", "");
+  next->manifest.workers.at("added").active->limits = {23, 256};
+  const WorkerLimits node{13, 64, 31, 55};
   auto open = [](const auto&, const auto&) -> std::optional<std::string> {
     throw std::runtime_error("unexpected secret");
   };
@@ -553,14 +557,30 @@ void forwardedWorkers(kj::WaitScope& wait) {
   auto root = bindRuntime(eight, "app", {}, open);
   auto locks = std::make_shared<VersionPins>();
   for (const auto& [id, worker] : root.workers) locks->emplace(id, worker.pin);
+  const auto sent = *locks;
+  const WorkerLimits caughtUp{23, 256, 5, 20};
+  const WorkerLimits behind{8, 128, 5, 20};
+  check(root.workers.at("a/added").limits == caughtUp, "sender override");
   auto seven = runtime.publish(old, {}).front()->revision;
+  std::map<std::string, state::CodeObject> bucket;
+  for (const auto& object : *objects)
+    if (object.key.kind == state::CodeKey::DEFINITION)
+      bucket.emplace("tenants/a/definitions/" + object.key.hash, object);
+  unsigned fetched = 0;
   auto read = [&](const state::CodeKey& key) -> std::optional<state::CodeObject> {
-    for (const auto& object : *objects) if (object.key == key) return object;
+    auto it = bucket.find(state::key(key));
+    if (it != bucket.end()) {
+      if (key.hash == sent.at("a/added").definitionHash) ++fetched;
+      return it->second;
+    }
     return {};
   };
   auto call = bindRuntime(seven, "app", {}, open, *locks, read);
   check(call.workers.size() == 2 && call.definition("a/added").versionId == "added",
       "newly introduced child unavailable");
+  check(call.workers.at("a/added").limits == behind &&
+      call.workers.at("a/added").pin == sent.at("a/added") &&
+      call.workers.at("a/app").limits.subrequests == 17, "revision 7 child");
   using Reply = std::variant<RequestTenants, std::string>;
   auto prepared = prepareRuntimeRequest<std::string>(runtime, RuntimeRoute{old, "added", locks},
       [](Lookup source) -> kj::Promise<Reply> {
@@ -569,10 +589,12 @@ void forwardedWorkers(kj::WaitScope& wait) {
   Access catalog;
   auto placement = PendingPlacement::admit(catalog, std::get<RuntimeRequest>(std::move(prepared)));
   check(placement && placement->requiredMiB(64, 1024) == 128, "missing root lost tenant limit");
-  auto forwarded = runtime.bind(placement->request(), {}, open, read);
+  check(fetched == 1, "child tenant definition");
+  auto forwarded = runtime.bind(placement->request(), node, open, read);
   const auto& added = forwarded.source.workers.at("a/added");
-  check(added.pin == locks->at("a/added") && added.limits.memoryMiB == 128 &&
+  check(added.pin == locks->at("a/added") && added.limits == behind &&
       added.secrets.empty(), "missing root not bound from pin");
+  check(fetched == 2, "root tenant definition");
   try {
     RuntimeRequest missing(runtime, {old, "added"}, {old, {}});
     throw std::runtime_error("unlocked missing root accepted");
@@ -583,6 +605,61 @@ void forwardedWorkers(kj::WaitScope& wait) {
   } catch (const kj::Exception&) {}
   check(!old->manifest.workers.contains("added") && !seven->version("added", "added"),
       "forwarding installed a Worker");
+
+  RuntimeConsumers other;
+  auto empty = loaded("a", 7, 0);
+  empty->manifest.defaultLimits = {};
+  auto noDefaults = other.publish(empty, {}).front()->revision;
+  auto children = bindRuntime(noDefaults, "app", node, open, *locks, read);
+  const WorkerLimits fallback{13, 64, 5, DEFAULT_D1_QUERY_LIMIT};
+  check(children.workers.at("a/added").limits == fallback &&
+      children.workers.at("a/app").limits.subrequests == 31, "node fallback child");
+  auto pending = PendingPlacement::admit(catalog, RuntimeRequest(other,
+      {empty, "added", locks}, {empty, {}}));
+  check(pending && pending->requiredMiB(64, 1024) == 64 &&
+      other.bind(pending->request(), node, open, read).source.workers.at("a/added").limits == fallback,
+      "node fallback root");
+
+  // Vary the pinned definition without installing the missing Worker.
+  auto changed = call.definition("a/added");
+  changed.definitionHash.clear();
+  changed.subrequestLimit.reset();
+  auto changePin = [&]() {
+    auto object = state::definition("a", "added", changed);
+    bucket.emplace("tenants/a/definitions/" + object.key.hash, object);
+    auto pins = sent;
+    pins.at("a/added").definitionHash = object.key.hash;
+    return pins;
+  };
+  const auto inherited = changePin();
+  changed.secrets = {"REQUIRED"};
+  const auto missing = changePin();
+  for (const auto& name : {"added", "app"}) {
+    check(bindRuntime(seven, name, node, open, inherited, read).workers.at("a/added").limits ==
+        WorkerLimits{8, 128, 17, 20}, "tenant subrequests");
+    check(bindRuntime(noDefaults, name, node, open, inherited, read).workers.at("a/added").limits ==
+        WorkerLimits{13, 64, 31, DEFAULT_D1_QUERY_LIMIT}, "node subrequests");
+    try {
+      bindRuntime(seven, name, node, open, missing, read);
+      throw std::runtime_error("pin satisfied missing secret");
+    } catch (const kj::Exception& e) {
+      check(std::string(e.getDescription().cStr()).find("missing secret") != std::string::npos,
+          "unexpected missing Worker failure");
+    }
+  }
+
+  // The held placement keeps its original view after publication.
+  auto current = runtime.publish(next, {}).front()->revision;
+  auto fresh = PendingPlacement::admit(catalog, RuntimeRequest(runtime,
+      {next, "added", locks}, {next, {}}));
+  check(fresh && fresh->requiredMiB(64, 1024) == 256 &&
+      runtime.bind(fresh->request(), node, open, read).source.workers.at("a/added").limits == caughtUp,
+      "revision 8 root");
+  check(bindRuntime(current, "app", node, open, *locks, read).workers.at("a/added").limits == caughtUp,
+      "revision 8 child");
+  check(*locks == sent && placement->requiredMiB(64, 1024) == 128 &&
+      runtime.bind(placement->request(), node, open, read).source.workers.at("a/added").limits == behind,
+      "held revision or pins changed");
 }
 
 void forwardedLabels(kj::WaitScope& wait) {
