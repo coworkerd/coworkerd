@@ -22,7 +22,10 @@ struct PendingLimits {
 // Per database. Defaults are 128 MiB of whole records, 1,024 records and
 // confirmTimeoutMs. Large writes behind slow flushes hit bytes, tiny writes
 // behind one stall hit count, and a single missing reply can hit age.
-PendingLimits defaultPendingLimits(uint64_t confirmTimeoutMs);
+// Defined here so that every target that includes this header links alone.
+inline PendingLimits defaultPendingLimits(uint64_t confirmTimeoutMs) {
+  return {128ull << 20, 1024, confirmTimeoutMs};
+}
 struct Pending {
   uint64_t bytes, count, oldestAgeMs;
 };

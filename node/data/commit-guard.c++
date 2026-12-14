@@ -1375,13 +1375,6 @@ struct GrowthAccount::State {
   };
 };
 
-PendingLimits defaultPendingLimits(uint64_t confirmTimeoutMs) {
-  // Large batches fill bytes before partners flush them; bursts of tiny writes
-  // hit count behind a slow flush; a missing partner reply hits age once the
-  // confirmation timeout elapses.
-  return {128ull << 20, 1024, confirmTimeoutMs};
-}
-
 uint64_t maxEncodedSmallLogBytes(uint32_t pageSize, uint32_t distinctPages, uint32_t maxPageNumber) {
   constexpr uint64_t HEADER_BYTES = 100;
   constexpr uint64_t PAGE_HEADER_BYTES = 10;
