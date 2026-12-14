@@ -118,6 +118,9 @@ private:
     Record record;
     std::optional<Publication> mark, release;
     std::optional<state::ChangeKey> notice;
+    // A completed publication can expire before the next purge step.
+    // Retain the receipt, independent of the local stop and purge proof.
+    bool marked = false, announced = false;
     Step step = Step::MARK;
   };
   std::optional<Purge> pending;
@@ -163,19 +166,24 @@ private:
     KJ_REQUIRE(record.tenantId != "default" || io.role == state::MemberFeatures::TOOL,
         "only the tool may mark a system namespace");
     auto& work = bind(record);
+    if (work.marked) co_return;
     auto result = co_await tenants.commit(record.tenantId,
         [record](const state::Manifest& base) { return deleting(base, record); }, work.mark);
     co_await confirm(std::move(result));
+    work.marked = true;
   }
 
   kj::Promise<void> announceDeletion(Record record) override {
     auto& work = bind(record);
     work.step = Step::MARK;
     co_await io.storage.checkWriter();
-    if (!work.notice) work.notice = position();
-    state::Change change;
-    change.deletedNamespaces.push_back(record.namespaceId);
-    co_await state::appendChange(changes, *work.notice, std::move(change));
+    if (!work.announced) {
+      if (!work.notice) work.notice = position();
+      state::Change change;
+      change.deletedNamespaces.push_back(record.namespaceId);
+      co_await state::appendChange(changes, *work.notice, std::move(change));
+      work.announced = true;
+    }
     work.step = Step::ANNOUNCED;
   }
 

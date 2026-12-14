@@ -59,6 +59,7 @@ private:
   std::string proposed;
   std::optional<state::ChangeKey> announcement;
   std::optional<Publication> closing;
+  bool closed = false;
 
   kj::Promise<bool> initialManifest(std::string id, state::InitialState mode) override {
     KJ_REQUIRE(id != "default", "system tenant requires the internal writer");
@@ -102,6 +103,10 @@ private:
   kj::Promise<void> markDeleting(std::string id) override {
     namespaces.requireResolved();
     KJ_REQUIRE(id != "default", "cannot delete the system tenant");
+    if (closed) {
+      KJ_REQUIRE(closing.has_value() && closing->revision.manifest.tenantId == id, "different tenant deletion");
+      co_return;
+    }
     auto result = co_await namespaces.tenants.commit(id, [](const state::Manifest& base) {
       KJ_REQUIRE(base.revision, "missing tenant during deletion");
       Revision edit{base};
@@ -109,6 +114,7 @@ private:
       return edit;
     }, closing);
     co_await namespaces.confirm(std::move(result));
+    closed = true;
   }
 
   kj::Promise<void> remove(const std::string& tenant, const ManifestNamespace& entry, Record::Kind kind) {

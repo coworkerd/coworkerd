@@ -7,18 +7,11 @@
 #include <map>
 #include <stdexcept>
 
-// These tests have no hostname claims. Only the change log transport
-// and hostname module are substituted at the TenantStore link boundary.
+// These tests have no hostname claims. Use the real change publisher.
 namespace coworkerd::state {
 bool ownsHostname(const Claim&, const Manifest&) { KJ_FAIL_REQUIRE("unexpected claim"); }
 kj::Promise<ClaimResult> repairHostname(ClaimStore&, std::string, std::string) {
   KJ_FAIL_REQUIRE("unexpected claim repair");
-}
-kj::Promise<void> appendChange(ChangeStore& log, ChangeKey position, Change entry) {
-  if (co_await log.createOnce(position, entry)) co_return;
-  auto old = co_await log.read(position);
-  KJ_REQUIRE(old.has_value() && old->revisions == entry.revisions && old->deletedNamespaces == entry.deletedNamespaces,
-      "different publication at the same position");
 }
 }  // namespace coworkerd::state
 
@@ -60,6 +53,7 @@ struct Objects final: MarkerStore, ClaimStore, ChangeStore {
   std::vector<std::string> events;
   std::map<std::string, std::string> uploads;
   bool writerAllowed = true, loseNotice = false, failAbort = false, failDelete = false;
+  bool failReadBack = false, fenceAfterMark = false;
   bool lostFirst = false, ambiguousFirst = false, holdRegistration = false, cycle = false;
   uint64_t date = 5000, failHint = 0;
   unsigned pages = 0;
@@ -92,15 +86,25 @@ struct Objects final: MarkerStore, ClaimStore, ChangeStore {
 
   kj::Promise<bool> createOnce(ChangeKey k, Change change) override {
     auto inserted = changes.emplace(key(k), change).second;
+    if (fenceAfterMark && !change.revisions.empty()) writerAllowed = false;
     if (!change.deletedNamespaces.empty()) {
       auto id = change.deletedNamespaces.at(0);
       check(data.contains(key(NamespaceKey{id, true})), "announced before mark");
       events.push_back("notice " + id);
-      if (std::exchange(loseNotice, false)) failStorage("lost notice reply");
+      if (std::exchange(loseNotice, false)) {
+        failReadBack = true;
+        auto error = storageFailure(kj::Exception::Type::FAILED, kj::str("lost notice reply"));
+        markWriteOutcomeUnknown(error);
+        kj::throwFatalException(kj::mv(error));
+      }
     }
     co_return inserted;
   }
-  kj::Promise<std::optional<Change>> read(ChangeKey k) override { co_return changes.at(key(k)); }
+  kj::Promise<std::optional<Change>> read(ChangeKey k) override {
+    if (std::exchange(failReadBack, false)) failStorage("lost notice read-back");
+    if (!changes.contains(key(k))) co_return std::nullopt;
+    co_return changes.at(key(k));
+  }
   kj::Promise<Cursor> heads() override { KJ_UNREACHABLE; }
   kj::Promise<Cursor> firstKept() override { KJ_UNREACHABLE; }
 
@@ -242,8 +246,13 @@ void interruptions(kj::WaitScope& wait) {
       o.changes.at(key(ChangeKey{writer, 1})).revisions.at("a") == 2, "wrong change stream");
   o.failAbort = true;
   failed(wait, deleteNamespace(r.names, database, 41));
-  check(!o.uploads.empty() && o.data.contains(prefix + "data") && o.changes.size() == 2,
+  check(!o.uploads.empty() && o.data.contains(prefix + "data") && o.changes.size() == 2 &&
+      o.count("notice " + db) == 2,
       "lost notice or failed abort allowed cleanup");
+  o.writerAllowed = false;
+  failed(wait, deleteNamespace(r.names, database, 41));
+  check(o.count("stop " + db) == 1, "old notice bypassed writer check");
+  o.writerAllowed = true;
   o.failAbort = false;
   o.failDelete = true;
   failed(wait, deleteNamespace(r.names, database, 42));
@@ -311,6 +320,38 @@ void systemAndRestore(kj::WaitScope& wait) {
       "abandoned restore bypassed purge");
 }
 
+void expiredMark(kj::WaitScope& wait) {
+  Rig r;
+  r.seed();
+  auto& o = r.o;
+  o.fenceAfterMark = true;
+  failed(wait, deleteNamespace(r.names, database, 30));
+  check(o.changes.size() == 1 && !o.data.contains(mark), "mark not interrupted");
+  o.changes.clear();
+  o.fenceAfterMark = false;
+  o.writerAllowed = true;
+  deleteNamespace(r.names, database, 31).wait(wait);
+  check(o.revision(3).databases.empty() && o.changes.size() == 2 &&
+      !o.changes.contains(key(ChangeKey{writer, 1})), "settled mark depended on expired history");
+
+  for (bool whole: {true, false}) {
+    Rig interrupted;
+    interrupted.seed();
+    auto& storage = interrupted.o;
+    auto remove = [&]() {
+      if (whole) return deleteTenant(interrupted.registry, "a", 30);
+      return deleteNamespace(interrupted.names, database, 30);
+    };
+    storage.failHint = 2;
+    failed(wait, remove());
+    check(storage.changes.empty() && !storage.data.contains(mark), "advanced before publishing");
+    storage.failHint = 0;
+    remove().wait(wait);
+    check(storage.changes.at(key(ChangeKey{writer, 1})).revisions.at("a") == 2,
+        "skipped unfinished publication");
+  }
+}
+
 void tenantDeletion(kj::WaitScope& wait) {
   Rig r;
   r.seed();
@@ -323,6 +364,9 @@ void tenantDeletion(kj::WaitScope& wait) {
   failed(wait, deleteTenant(r.registry, "a", 30));
   check(o.revision(2).status == "deleting" && o.revision(3).databases.at("db").status == "deleting" &&
       o.data.contains(cred) && !o.data.contains(dead), "closed credentials before purge");
+  // Expiry can remove every settled change before the purge resumes.
+  failed(wait, static_cast<TenantRegistry&>(r.registry).markDeleting("aa"));
+  o.changes.clear();
   o.failDelete = false;
   o.failHint = 4;
   failed(wait, deleteTenant(r.registry, "a", 30));
@@ -612,6 +656,7 @@ int main() try {
   lateRelease(wait);
   fences(wait);
   systemAndRestore(wait);
+  expiredMark(wait);
   tenantDeletion(wait);
   revisit(wait);
   retirement(wait);
