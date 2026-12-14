@@ -340,11 +340,11 @@ void versions() {
   {
     auto saved = runtime.publish(old, {}).at(0)->revision;
     auto fresh = runtime.publish(next, {}).at(0)->revision;
-    auto trial = bindRuntime(saved, "app", {}, open, {}, "v");
-    auto root = trial.workers.at("a/app");
-    check(trial.workers.size() == 2 && trial.workers.at("a/child").limits.subrequests == 17,
+    auto retained = bindRuntime(saved, "app", {}, open);
+    auto root = retained.workers.at("a/app");
+    check(retained.workers.size() == 2 && retained.workers.at("a/child").limits.subrequests == 17,
         "incomplete binding closure");
-    check(root.limits == WorkerLimits{9, 64, 4, 20} && root.secrets.at("SETTING") == "1", "trial inputs");
+    check(root.limits == WorkerLimits{9, 64, 4, 20} && root.secrets.at("SETTING") == "1", "retained inputs");
     auto package = saved->content({"a", state::CodeKey::PACKAGE, root.pin.contentHash});
     check(package && !saved->content({"b", state::CodeKey::PACKAGE, root.pin.contentHash}), "foreign package");
     VersionPins pins{{"a/app", root.pin}};
@@ -357,15 +357,88 @@ void versions() {
       bindRuntime(saved, "app", {}, open, pins);
       throw std::runtime_error("mixed pin");
     } catch (const kj::Exception&) {}
-    draining = trial.logs;
+    draining = retained.logs;
     runtime.evict("a");
   }
   check(draining->linesPerSecond == 21 && draining->redactions == std::vector<std::string>{"1"},
       "old output lost quota or redaction");
 }
 
-void forwardedLabels() {
-  auto old = loaded("a", 7, 64);
+struct Access final : TenantAccess {
+  std::map<std::string, int> held;
+  kj::Promise<Lookup> byId(std::string) override { throw std::runtime_error("unexpected reload"); }
+  void pin(const Tenant& t) override { ++held[t->manifest.tenantId]; }
+  void unpin(std::string id) override { --held.at(id); }
+};
+
+void trialInputs(kj::WaitScope& wait, const Tenant& old, const Tenant& next) {
+  RuntimeConsumers runtime;
+  auto ticket = runtime.publish(old, {}).front();
+  auto proposal = std::make_shared<LoadedTenant>(*next);
+  auto& m = proposal->manifest;
+  m.revision = old->manifest.revision;
+  m.computation = old->manifest.computation;
+  m.workers.at("app").active->limits = {23, 256};
+  m.outbound = TenantOutbound{"b/app", "entry"};
+  auto provider = loaded("b", 1, 32);
+  RuntimeTrial trial{ticket->revision, {proposal, "app"}};
+  using Reply = std::variant<RequestTenants, std::string>;
+  unsigned resolutions = 0;
+  auto resolve = [&](Lookup selected) -> kj::Promise<Reply> {
+    ++resolutions;
+    check(std::get<Tenant>(selected) == proposal, "trial resolved the published Worker");
+    return Reply{RequestTenants{proposal, provider}};
+  };
+  auto ready = [&](const Tenant& base) { return base == old; };
+  auto result = prepareRuntimeTrial<std::string>(runtime, trial, resolve, ready).wait(wait);
+  check(result && resolutions == 1, "trial skipped ordinary preparation");
+  Access catalog;
+  auto placement = PendingPlacement::admit(catalog, std::get<RuntimeRequest>(std::move(*result)));
+  check(placement && placement->requiredMiB(64, 1024) == 256, "trial placed with published limit");
+  const auto& request = placement->request();
+  auto open = [](const auto& key, const auto&) { return key.name; };
+  auto bound = runtime.bind(request, {}, open);
+  const auto& root = bound.source.workers.at("a/app");
+  check(bound.source.revision->view() == proposal && root.pin.versionId == "next" &&
+      root.limits.cpuMs == 23 && root.limits.memoryMiB == 256 &&
+      bound.source.definition("a/app").mainModule == "new.js" &&
+      bound.source.workers.size() == 1 && root.secrets.at("OTHER") == "OTHER" &&
+      bound.outbound && bound.outbound->revision->view() == provider,
+      "trial mixed proposed and published inputs");
+  try {
+    runtime.bind(request, {}, [](const auto&, const auto&) -> std::optional<std::string> { return {}; });
+    throw std::runtime_error("trial ignored secret failure");
+  } catch (const kj::Exception&) {}
+  auto refused = prepareRuntimeTrial<std::string>(runtime, trial,
+      [](Lookup) -> kj::Promise<Reply> { return Reply{std::string("policy")}; }, ready).wait(wait);
+  check(refused && std::get<std::string>(*refused) == "policy", "trial skipped policy refusal");
+  placement.reset();
+  check(!catalog.held["a"] && !catalog.held["b"], "trial leaked placement pins");
+  auto live = runtime.bind(RuntimeRequest(runtime, {old, "app"}, {old, {}}), {}, open);
+  check(runtime.current("a") == ticket && runtime.maxNamedMemoryMiB() == 128 &&
+      !runtime.current("b") && !ticket->revision->version("app", "next") &&
+      live.source.workers.at("a/app").limits.memoryMiB == 128 &&
+      live.source.workers.at("a/app").pin.versionId == "v", "trial changed live deployment");
+  check(!prepareRuntimeTrial<std::string>(runtime, trial, resolve,
+      [](const Tenant&) { return false; }).wait(wait), "trial ignored pending refresh");
+  check(!prepareRuntimeTrial<std::string>(runtime, {ticket->revision, {next, "app"}}, resolve, ready)
+      .wait(wait) && resolutions == 2, "trial accepted mismatched base");
+  for (bool evict : {false, true}) {
+    RuntimeConsumers changing;
+    auto base = changing.publish(old, {}).front()->revision;
+    auto gate = kj::newPromiseAndFulfiller<Reply>();
+    auto pending = prepareRuntimeTrial<std::string>(changing, {base, trial.proposed},
+        [&](Lookup) { return kj::mv(gate.promise); }, ready);
+    check(!pending.poll(wait), "trial did not wait for provider");
+    if (evict) changing.evict("a");
+    else changing.publish(next, {});
+    gate.fulfiller->fulfill(Reply{RequestTenants{proposal, provider}});
+    check(!pending.wait(wait), "trial survived changed base");
+  }
+}
+
+void forwardedLabels(kj::WaitScope& wait) {
+  auto old = loaded("a", 7, 128);
   auto next = loaded("a", 8, 128);
   auto& w = next->manifest.workers.at("app");
   auto objects = std::make_shared<std::vector<state::CodeObject>>(*next->content);
@@ -386,9 +459,12 @@ void forwardedLabels() {
   old->manifest.workers.at("app").secrets["OTHER"] = {};
   auto open = [](const state::SecretIdentity& key, const auto&) { return key.name; };
   RuntimeConsumers runtime;
+  trialInputs(wait, old, next);
   auto seven = runtime.publish(old, {}).front()->revision;
   auto eight = runtime.publish(next, {}).front()->revision;
-  auto trial = bindRuntime(eight, "app", {}, open, {}, "v");
+  auto rollback = std::make_shared<LoadedTenant>(*next);
+  rollback->manifest.workers.at("app").active = old->manifest.workers.at("app").active;
+  auto trial = bindRuntime(std::make_shared<RuntimeRevision>(rollback), "app", {}, open);
   auto active = bindRuntime(eight, "app", {}, open);
   auto before = trial.workers.at("a/app").pin;
   auto after = active.workers.at("a/app").pin;
@@ -411,7 +487,7 @@ void forwardedLabels() {
     return {};
   };
   VersionPins pins{{"a/app", after}};
-  auto forward = bindRuntime(seven, "app", {}, open, pins, {}, fetch);
+  auto forward = bindRuntime(seven, "app", {}, open, pins, fetch);
   verify(forward, true);
   check(reads == 3 && forward.content(module.key) && forward.content(module.key)->bytes == module.bytes &&
       !forward.content({"b", state::CodeKey::MODULE, module.key.hash}) &&
@@ -423,7 +499,7 @@ void forwardedLabels() {
   std::erase_if(*remaining, [&](const auto& o) { return o.key.hash == before.definitionHash; });
   removed->content = remaining;
   auto nine = runtime.publish(removed, {}).front()->revision;
-  verify(bindRuntime(nine, "app", {}, open, {{"a/app", before}}, {}, fetch), false);
+  verify(bindRuntime(nine, "app", {}, open, {{"a/app", before}}, fetch), false);
   check(reads == 4 && !nine->version("app", "v"), "retired label reinstalled or cached bytes reread");
 
   for (auto kind : {state::CodeKey::DEFINITION, state::CodeKey::PACKAGE, state::CodeKey::MODULE}) {
@@ -437,7 +513,7 @@ void forwardedLabels() {
         return result;
       };
       try {
-        bindRuntime(seven, "app", {}, open, pins, {}, bad);
+        bindRuntime(seven, "app", {}, open, pins, bad);
         throw std::runtime_error("missing or corrupt locked bytes accepted");
       } catch (const kj::Exception&) {}
     }
@@ -446,7 +522,7 @@ void forwardedLabels() {
   conflict.versionId = "v";
   reads = 0;
   try {
-    bindRuntime(seven, "app", {}, open, {{"a/app", conflict}}, {}, fetch);
+    bindRuntime(seven, "app", {}, open, {{"a/app", conflict}}, fetch);
     throw std::runtime_error("conflicting label accepted");
   } catch (const kj::Exception&) {}
   check(reads == 0, "conflicting label fetched by hash");
@@ -459,19 +535,12 @@ void forwardedLabels() {
     return fetch(key);
   };
   try {
-    bindRuntime(seven, "app", {}, open, {{"a/app", locked}}, {}, available);
+    bindRuntime(seven, "app", {}, open, {{"a/app", locked}}, available);
     throw std::runtime_error("reused label overrode known hash");
   } catch (const kj::Exception&) {}
-  check(bindRuntime(nine, "app", {}, open, {{"a/app", locked}}, {}, available)
+  check(bindRuntime(nine, "app", {}, open, {{"a/app", locked}}, available)
       .workers.at("a/app").pin == locked, "unknown label refused valid reused hash");
 }
-
-struct Access final : TenantAccess {
-  std::map<std::string, int> held;
-  kj::Promise<Lookup> byId(std::string) override { throw std::runtime_error("unexpected reload"); }
-  void pin(const Tenant& t) override { ++held[t->manifest.tenantId]; }
-  void unpin(std::string id) override { --held.at(id); }
-};
 
 void unnamed() {
   RuntimeConsumers runtime;
@@ -960,7 +1029,7 @@ int main() {
   delayedBinds();
   updateOrders();
   versions();
-  forwardedLabels();
+  forwardedLabels(wait);
   placement();
   unnamed();
   coldPolicy(wait);

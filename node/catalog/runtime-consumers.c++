@@ -157,7 +157,7 @@ const VersionDefinition& fetchLocked(RuntimeClosure& result, const VersionPin& p
 }  // namespace
 
 RuntimeClosure bindRuntime(Revision revision, std::string worker, WorkerLimits node,
-    const OpenSecret& open, const VersionPins& pins, std::optional<std::string> trial,
+    const OpenSecret& open, const VersionPins& pins,
     const state::ReadContent& read) {
   const auto& m = revision->view()->manifest;
   auto logs = std::make_shared<RuntimeLogs>(RuntimeLogs{
@@ -172,12 +172,11 @@ RuntimeClosure bindRuntime(Revision revision, std::string worker, WorkerLimits n
     const auto name = workerNameOf(id);
     const auto& w = m.workers.at(name);
     const auto pin = pins.find(id);
-    const bool isTrial = trial && name == worker;
-    KJ_REQUIRE(isTrial || pin != pins.end() || w.active.has_value(), "inactive binding target");
-    auto label = isTrial ? *trial : pin != pins.end() ? pin->second.versionId : w.active->versionId;
+    KJ_REQUIRE(pin != pins.end() || w.active.has_value(), "inactive binding target");
+    auto label = pin != pins.end() ? pin->second.versionId : w.active->versionId;
     auto v = revision->version(name, label);
     if (!v) {
-      KJ_REQUIRE(!isTrial && pin != pins.end() && pin->second.workerId == id, "unknown version");
+      KJ_REQUIRE(pin != pins.end() && pin->second.workerId == id, "unknown version");
       auto known = w.versions.find(label);
       KJ_REQUIRE(known == w.versions.end() || known->second.definitionHash == pin->second.definitionHash,
           "inconsistent version label");
@@ -227,12 +226,21 @@ Revision RuntimeConsumers::retain(const Tenant& view) const {
   return std::make_shared<RuntimeRevision>(view);
 }
 
+bool RuntimeTrial::current(const RuntimeConsumers& runtime) const {
+  if (!base || !proposed.source || !sameRevision(base->view(), proposed.source)) return false;
+  auto ticket = runtime.current(base->view()->manifest.tenantId);
+  if (!ticket || ticket->revision != base) return false;
+  const auto& workers = proposed.source->manifest.workers;
+  auto it = workers.find(proposed.worker);
+  return it != workers.end() && it->second.active.has_value();
+}
+
 RuntimeExecution RuntimeConsumers::bind(const RuntimeRequest& request, WorkerLimits node,
-    const OpenSecret& open, const VersionPins& pins, std::optional<std::string> trial,
+    const OpenSecret& open, const VersionPins& pins,
     const state::ReadContent& read) const {
   const auto& views = request.views();
   auto& source = request.sourceIndex;
-  RuntimeExecution result{bindRuntime(source, request.worker(), node, open, pins, std::move(trial), read), {}};
+  RuntimeExecution result{bindRuntime(source, request.worker(), node, open, pins, read), {}};
   if (views.outbound) {
     const auto& policy = *views.source->manifest.outbound;
     auto& target = request.policyIndex;

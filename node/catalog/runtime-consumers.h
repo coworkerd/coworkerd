@@ -96,11 +96,10 @@ struct RuntimeClosure {
   const VersionDefinition& definition(const std::string& workerId) const;
 };
 
-// A trial supplies its root label. Forwarded calls can also supply exact
-// pins for members of the service binding closure. Never consult current
-// residency for a missing version on the retained revision.
+// Forwarded calls can supply exact pins for the service binding closure.
+// Activation trials use the proposed active pointer, just like activation.
 RuntimeClosure bindRuntime(Revision, std::string worker, WorkerLimits node,
-    const OpenSecret&, const VersionPins& pins = {}, std::optional<std::string> trial = {},
+    const OpenSecret&, const VersionPins& pins = {},
     const state::ReadContent& read = {});
 
 // #550 verifies the stored identity, attachment and declared inputs.
@@ -129,7 +128,7 @@ public:
   RuntimeTicket current(const std::string& id) const;
   Revision retain(const Tenant&) const;
   RuntimeExecution bind(const RuntimeRequest&, WorkerLimits node, const OpenSecret&,
-      const VersionPins& pins = {}, std::optional<std::string> trial = {},
+      const VersionPins& pins = {},
       const state::ReadContent& read = {}) const;
   bool finish(const RuntimeTicket&, std::optional<std::string> error, bool retry);
   uint32_t maxNamedMemoryMiB() const;
@@ -154,6 +153,30 @@ kj::Promise<std::variant<RuntimeRequest, Refusal>> prepareRuntimeRequest(
   if (auto failure = std::get_if<Refusal>(&resolved)) co_return std::move(*failure);
   co_return RuntimeRequest(runtime, std::get<RuntimeRoute>(std::move(selection)),
       std::get<RequestTenants>(std::move(resolved)), std::move(index));
+}
+
+// A proposal keeps the base tenant id, revision and computation until
+// commit. Its pointer, limits and content are prospective. Use a private
+// dependency graph for prepare and the live catalog for provider reads.
+// Recheck the base and any pending refresh before using even a refusal.
+// nullopt means discard this trial. Bind a success normally without pins.
+struct RuntimeTrial {
+  Revision base;
+  RuntimeRoute proposed;
+  bool current(const RuntimeConsumers&) const;
+};
+
+template <class Refusal>
+kj::Promise<std::optional<std::variant<RuntimeRequest, Refusal>>> prepareRuntimeTrial(
+    const RuntimeConsumers& runtime, RuntimeTrial trial,
+    std::function<kj::Promise<std::variant<RequestTenants, Refusal>>(Lookup)> prepare,
+    std::function<bool(const Tenant&)> ready) {
+  if (!trial.current(runtime)) co_return std::nullopt;
+  // The live revision index has the same key and different inputs.
+  RuntimeConsumers isolated;
+  auto result = co_await prepareRuntimeRequest<Refusal>(isolated, trial.proposed, std::move(prepare));
+  if (!trial.current(runtime) || !ready(trial.base->view())) co_return std::nullopt;
+  co_return std::move(result);
 }
 
 // Zero means uncapped. The pool records this value at spawn and reports
