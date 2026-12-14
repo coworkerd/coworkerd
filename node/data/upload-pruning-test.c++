@@ -1186,7 +1186,8 @@ void restoredLinks(kj::WaitScope& wait) {
   f.prune({f.item(f.name(low))}, carry).wait(wait);
   KJ_REQUIRE(f.objects.contains(f.name(low)));
   ++f.date;
-  ++carry.snapshot->pageDateUnixMs;
+  // A new listing supplies a new clock and a fresh coverage index.
+  carry = {ListedFile{cover, f.modified, f.date}, {}, chain, ListedFile{own}};
   f.prune({f.item(f.name(low))}, carry).wait(wait);
   KJ_REQUIRE(!f.objects.contains(f.name(low)));
 }
