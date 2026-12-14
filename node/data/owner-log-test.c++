@@ -2307,13 +2307,14 @@ void admittedDuringDeletion(kj::WaitScope& wait) {
   Database other = root;
   other.object.namespaceId.assign(64, 'c');
   for (bool deleted : {false, true}) {
-    auto node = makeNodeUploadBudget(3 * recordSize);
+    auto node = makeNodeUploadBudget(4 * recordSize);
     Disk disk;
     auto log = makeLog(disk, record(1), facet, 0, limits, node.get());
     auto a = append(log, writePage());
     disk.land(0, wait);
     KJ_REQUIRE(a.wait(wait) == yes);
     auto ticket = std::get<Ticket>(log.reserve(recordSize));
+    auto rollback = std::get<Ticket>(log.reserve(recordSize));
     Settlement check({facet, first, 2});
     check.borrowed = true;
     check.observed = FacetKey{facet, deleted};
@@ -2326,10 +2327,12 @@ void admittedDuringDeletion(kj::WaitScope& wait) {
     auto b = log.append(std::move(ticket), writePage('b'), 100);
     KJ_REQUIRE(b.wait(wait) == no && disk.flushes.size() == 2 && disk.local.back().number == 2);
     disk.land(1, wait);
-    auto spare = node->reserve(other, first, recordSize);
+    rollback.reset();
+    auto spare = node->reserve(other, first, 2 * recordSize);
     KJ_REQUIRE(bool(spare) && !node->reserve(other, first, 1) && !check.persisted);
     check.borrows.back()->fulfill();
     KJ_REQUIRE(result.wait(wait) == deleted && check.persisted.has_value() == deleted);
+    KJ_REQUIRE(check.order == (deleted ? "FPS" : "FP"));
     if (deleted) {
       KJ_REQUIRE(check.persisted->stream.through == 2 && !node->reserve(facet, first, 1));
     } else {
