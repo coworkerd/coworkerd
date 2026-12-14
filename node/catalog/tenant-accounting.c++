@@ -2,8 +2,10 @@
 
 #include <kj/debug.h>
 
+#include <algorithm>
 #include <cmath>
 #include <limits>
+#include <set>
 #include <stdexcept>
 #include <tuple>
 #include <utility>
@@ -39,6 +41,7 @@ using Selection = std::map<UsageId, Latest>;
 // or returns the legacy object last. Retain only the queried tenant's rows.
 kj::Promise<std::optional<Selection>> selectUsage(AccountingSource& source, UsageQuery query) {
   checkTenant(query.tenant);
+  if (query.node) state::nodePrefix(*query.node);
   usageHourStartMs(query.firstHour);
   usageHourStartMs(query.lastHour);
   KJ_REQUIRE(query.firstHour <= query.lastHour);
@@ -48,8 +51,7 @@ kj::Promise<std::optional<Selection>> selectUsage(AccountingSource& source, Usag
   };
   Selection selected;
   std::string after;
-  std::string checkpoint;
-  size_t span = 1, steps = 0;
+  std::set<std::string> seen;
   do {
     auto page = co_await source.page(query, after);
     if (!page) co_return std::nullopt;
@@ -69,14 +71,8 @@ kj::Promise<std::optional<Selection>> selectUsage(AccountingSource& source, Usag
       auto& best = selected[row.id];
       if (row.revision > best.revision) best = {row.revision, 0, row.counts};
     }
-    // Detect even multi-page cycles without retaining a token per page.
-    KJ_REQUIRE(page->next.empty() || (page->next != after && page->next != checkpoint),
-        "stalled usage listing");
-    if (++steps == span) {
-      checkpoint = page->next;
-      steps = 0;
-      span *= 2;
-    }
+    KJ_REQUIRE(page->next.empty() || seen.insert(page->next).second,
+        "repeated usage continuation");
     after = std::move(page->next);
   } while (!after.empty());
   co_return selected;
@@ -91,13 +87,13 @@ kj::Promise<std::optional<UsageCounts>> historicalUsage(AccountingSource& source
   co_return total;
 }
 
-std::optional<UsageListing> expiredUsage(const std::string& node, uint64_t nowMs,
-    uint32_t retentionHours, const std::optional<UsageListing>& page) {
+std::optional<UsageListing> TenantAccounting::expiredUsage(
+    uint64_t nowMs, const std::optional<UsageListing>& page) {
+  if (nowMs > keepMs) cutoff = std::max(cutoff, usageHour(nowMs - keepMs));
   if (!page) return std::nullopt;
   UsageListing remove;
-  const auto keep = uint64_t(retentionHours) * 3600000;
-  if (!keep || nowMs <= keep) return remove;
-  auto cutoff = usageHour(nowMs - keep);
+  if (cutoff.empty()) return remove;
+  if (!source.sealBefore(node, cutoff)) return std::nullopt;
   for (const auto& key : page->legacy) {
     state::key(key);
     if (key.nodeId == node && key.hour < cutoff) remove.legacy.push_back(key);
@@ -110,27 +106,39 @@ std::optional<UsageListing> expiredUsage(const std::string& node, uint64_t nowMs
   return remove;
 }
 
-TenantAccounting::TenantAccounting(AccountingSource& source, std::string node)
+TenantAccounting::TenantAccounting(AccountingSource& source, std::string node,
+    uint64_t nowMs, uint32_t retentionHours)
     : source(source), node(std::move(node)) {
   state::nodePrefix(this->node);
+  constexpr uint32_t maxHours = 31 * 24;
+  if (!retentionHours || retentionHours > maxHours) retentionHours = maxHours;
+  keepMs = uint64_t(retentionHours) * 3600000;
+  if (nowMs > keepMs) cutoff = usageHour(nowMs - keepMs);
 }
 
 void TenantAccounting::charge(std::string tenant, std::string hour, UsageCounts delta) {
   checkTenant(tenant);
   state::key(state::HourlyUsageKey{node, hour});
-  if (empty(delta)) return;
+  if (hour < cutoff || empty(delta)) return;
   UsageId id{node, std::move(hour), std::move(tenant)};
   auto it = pending.find(id);
   auto sum = plus(it == pending.end() ? UsageCounts{} : it->second.delta, delta);
   pending[id].delta = sum;
 }
 
-void TenantAccounting::logs(std::string tenant, std::string hour, LogCursor& cursor,
-    uint64_t epoch, uint64_t kept) {
-  if (epoch < cursor.epoch || (epoch == cursor.epoch && kept <= cursor.kept)) return;
+bool TenantAccounting::logs(std::string tenant, std::string hour, LogCursor& cursor,
+    uint64_t sequence, uint64_t epoch, uint64_t kept) {
+  if (!sequence) throw std::invalid_argument("invalid log sequence");
+  if (sequence <= cursor.sequence) return true;
+  if (sequence - cursor.sequence != 1) return false;
+  if (epoch < cursor.epoch || (epoch == cursor.epoch && kept <= cursor.kept)) {
+    cursor.sequence = sequence;
+    return true;
+  }
   auto delta = epoch == cursor.epoch ? kept - cursor.kept : kept;
   charge(std::move(tenant), std::move(hour), {.logLines = delta});
-  cursor = {epoch, kept};
+  cursor = {sequence, epoch, kept};
+  return true;
 }
 
 std::vector<UsageId> TenantAccounting::dirty() const {
@@ -144,12 +152,22 @@ kj::Promise<bool> TenantAccounting::flush(UsageId id) {
   if (it == pending.end()) co_return true;
   auto& entry = it->second;
   if (entry.busy) co_return false;
+  if (id.hour < cutoff) {
+    pending.erase(it);
+    co_return true;
+  }
   {
     entry.busy = true;
-    KJ_DEFER(entry.busy = false);
+    // A sweep can advance while a read or put is suspended. Only the
+    // active flush may release its entry, including on cancellation.
+    KJ_DEFER({
+      entry.busy = false;
+      if (id.hour < cutoff) pending.erase(it);
+    });
     if (!entry.sending) {
       UsageQuery query{id.tenant, id.hour, id.hour, node};
       auto previous = co_await selectUsage(source, std::move(query));
+      if (id.hour < cutoff) co_return true;
       if (!previous) co_return false;
       auto& base = (*previous)[id];
       KJ_REQUIRE(base.revision != MAX_COUNT);
@@ -158,7 +176,9 @@ kj::Promise<bool> TenantAccounting::flush(UsageId id) {
     }
     // Freeze the exact replacement across cancellation or lost replies.
     // Charges arriving during the put belong to a subsequent revision.
-    if (!co_await source.replace(*entry.sending)) co_return false;
+    bool applied = co_await source.replace(*entry.sending);
+    if (id.hour < cutoff) co_return true;
+    if (!applied) co_return false;
     entry.sending.reset();
   }
   if (empty(entry.delta)) pending.erase(it);

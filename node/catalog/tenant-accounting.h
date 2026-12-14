@@ -40,12 +40,18 @@ class AccountingSource {
 public:
   virtual ~AccountingSource() noexcept(false) = default;
   // Stream both forms. Reject uncertain reads, return nullopt on an
-  // incomplete page. A confirmed miss is an empty complete page.
+  // incomplete page. A confirmed miss is an empty complete page. Before
+  // seeding, settle previous writers (including legacy uploads) or return
+  // an incomplete page. Otherwise a restart could miss a delayed baseline.
   virtual kj::Promise<std::optional<UsagePage>> page(UsageQuery query, std::string after) = 0;
-  // Single fenced writer per node. Conditionally replace revision N-1
-  // (absent for N=1), accept an identical retry, reject stale writes.
+  // Serialize publication under the node writer fence. Advance one revision,
+  // accept an identical retry and reject stale writes. This is a logical
+  // operation, not a requirement for conditional overwrite in the bucket.
   // False or a failed promise leaves delivery uncertain.
   virtual kj::Promise<bool> replace(HourlyRow row) = 0;
+  // Before deletion, fence older hours against outstanding puts (including
+  // cancelled ones). Return false until they have settled or cannot apply.
+  virtual bool sealBefore(const std::string& node, const std::string& cutoff) = 0;
 };
 
 // No membership filter. Incomplete reads produce no authoritative total.
@@ -57,13 +63,11 @@ struct UsageListing {
   std::vector<state::HourlyUsageKey> legacy;
   std::vector<UsageId> rows;
 };
-std::optional<UsageListing> expiredUsage(const std::string& node, uint64_t nowMs,
-    uint32_t retentionHours, const std::optional<UsageListing>& page);
 
 // One cursor per cumulative log source and tenant, owned by the sampler,
 // independent of catalog residency. Epochs increase on producer restart.
 struct LogCursor {
-  uint64_t epoch = 0, kept = 0;
+  uint64_t sequence = 0, epoch = 0, kept = 0;
 };
 
 // Node lifetime, one event loop. Never holds a catalog entry. Pass deltas
@@ -71,9 +75,17 @@ struct LogCursor {
 // Drain before clean shutdown. Restart seeds only a touched row on demand.
 class TenantAccounting {
 public:
-  TenantAccounting(AccountingSource&, std::string node);
+  // Supply store time at startup, also on restart. Zero and settings above
+  // the format limit use the maximum retention of 31 days.
+  TenantAccounting(AccountingSource&, std::string node, uint64_t nowMs, uint32_t retentionHours);
+  // Advance the same cutoff used by charge and flush. Retry a null result
+  // with a fresh listing after the writer fence or listing recovers.
+  std::optional<UsageListing> expiredUsage(uint64_t nowMs, const std::optional<UsageListing>& page);
   void charge(std::string tenant, std::string hour, UsageCounts delta);
-  void logs(std::string tenant, std::string hour, LogCursor&, uint64_t epoch, uint64_t kept);
+  // Assign consecutive numbers from 1 at sampling time, across epochs.
+  // On a gap, retain the reply at the sampler and retry it in order.
+  [[nodiscard]] bool logs(std::string tenant, std::string hour, LogCursor&,
+      uint64_t sequence, uint64_t epoch, uint64_t kept);
   // Snapshot dirty identities for a flush pass. Concurrent charges remain
   // dirty. Retry false or failed calls on a later pass.
   std::vector<UsageId> dirty() const;
@@ -87,6 +99,8 @@ private:
   };
   AccountingSource& source;
   std::string node;
+  uint64_t keepMs;
+  std::string cutoff;
   std::map<UsageId, Pending> pending;
 };
 
