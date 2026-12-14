@@ -79,18 +79,20 @@ kj::Promise<void> pruneWideLog(PruningContext, ListedFile, const CoverageState& 
 // The caller serializes opening and deletion, drains admitted work and
 // keeps unresolved requests closed across eviction and partner changes.
 kj::Promise<void> removeFacet(PruningContext);
-// Supply the verified successor cut or its covering snapshot from the
-// opener's directory scan. Resolve requests before choosing the first
-// cut. A boundary from this term requires an already answered cut, e.g.
-// when a request arrived after that choice. Cleanup cannot authorize a
-// cut, open the number or delete the directory.
-kj::Promise<void> removeExcludedFacetIntent(PruningContext, FacetIntentKey, File boundary);
+// A boundary can exclude a request from opening. Only the exact
+// permanent mark authorizes removal of that request (§2.1).
+kj::Promise<void> removeMarkedFacetIntent(PruningContext, FacetIntentKey);
 
 // The opener has no uploader yet. List exact, ungrouped keys with their
 // full prefixes. Each marker operation is one conditional create or probe.
 class FacetOpenStore {
 public:
   virtual ~FacetOpenStore() = default;
+  // Keep the decision with the holder's cut decisions, outside the
+  // evictable database and adapter. Retain it across cancellation,
+  // retries and partner changes until permanent deletion is confirmed.
+  virtual bool finishingFacetDeletion(const Database&) const = 0;
+  virtual void rememberFacetDeletion(FacetIntentKey) = 0;
   virtual kj::Promise<ObjectListingPage> listFacetIntents(Database, std::string continuation) = 0;
   virtual kj::Promise<bool> facetDeleted(FacetKey) = 0;
   virtual kj::Promise<ObjectListingPage> list(Database, std::string continuation) = 0;
