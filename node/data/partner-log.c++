@@ -176,7 +176,7 @@ struct Stream {
   std::map<PartnerAttempt*, Partial> parts;
   std::map<uint64_t, Writing> writing;
   kj::Canceler pendingWrites;
-  bool deleted = false;
+  bool deleted = false, needsDiscard = false;
   std::optional<kj::ForkedPromise<void>> uploading;
   std::optional<kj::ForkedPromise<void>> trimming;
   std::optional<kj::ForkedPromise<void>> discarding;
@@ -233,6 +233,7 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
   std::optional<kj::ForkedPromise<void>> scanning;
   std::map<StreamId, Stream> streams;
   uint64_t settlementVisits = 0;
+  size_t pendingDiscards = 0;
   std::set<Fence> closing;
   std::optional<Fence> lastRetry;
   std::map<Fence, kj::ForkedPromise<void>> finishing;
@@ -334,7 +335,12 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
     KJ_DEFER(stream.discarding.reset(); release(id, stream));
     stream.deleted = true;
     discardThrough(stream, UINT64_MAX);
+    if (!stream.writing.empty() && !stream.needsDiscard) {
+      stream.needsDiscard = true;
+      ++pendingDiscards;
+    }
     co_await io.discardDeleted(id.position(0));
+    if (std::exchange(stream.needsDiscard, false)) --pendingDiscards;
     stream.pendingWrites.cancel("deleted namespace");
   }
 
@@ -345,9 +351,13 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
   }
 
   void expire(uint64_t now, kj::Vector<kj::Promise<void>>& jobs) {
-    if (!retained.count) return;
+    if (!retained.count && !pendingDiscards) return;
     for (auto it = streams.begin(); it != streams.end();) {
       auto& [id, stream] = *it++;
+      if (stream.needsDiscard) {
+        jobs.add(discardDeleted(id.position(0)));
+        continue;
+      }
       if (stream.parts.empty() && stream.writing.empty()) continue;
       // A deleted tenant may have only an unfinished append and no
       // journal row for the recovery scan. Return its budget on this tick.
@@ -375,7 +385,7 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
 
   void release(const StreamId& id, Stream& stream) {
     if (!stream.parts.empty() || !stream.writing.empty() || stream.uploading ||
-        stream.trimming || stream.discarding || stream.users)
+        stream.trimming || stream.discarding || stream.needsDiscard || stream.users)
       return;
     streams.erase(id);
   }
@@ -544,12 +554,17 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
       bool prefixInBucket) {
     ++stream.users;
     KJ_DEFER(--stream.users; release(id, stream));
+    PartnerReply reply{PartnerReply::INVALID, {}};
     try {
-      co_return co_await stream.pendingWrites.wrap(flush(id, stream, n, now, prefixInBucket));
+      reply = co_await stream.pendingWrites.wrap(flush(id, stream, n, now, prefixInBucket));
     } catch (...) {
       if (!stream.deleted) throw;
-      co_return PartnerReply{PartnerReply::INVALID, {}};
     }
+    // Departure may already be waiting on this reply. A failed flush
+    // does not settle a worker copy while the discard is unresolved.
+    if (stream.discarding) co_await stream.discarding->addBranch();
+    KJ_REQUIRE(!stream.needsDiscard, "unsettled deleted write");
+    co_return reply;
   }
 
   kj::Promise<PartnerReply> flush(const StreamId& id, Stream& stream, uint64_t n, uint64_t now,
@@ -910,7 +925,7 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
       discardThrough(stream, UINT64_MAX);
       if (stream.discarding) {
         discards.add(stream.discarding->addBranch());
-      } else if (!stream.writing.empty() && !live(id.database.object.namespaceId)) {
+      } else if (stream.needsDiscard || (!stream.writing.empty() && !live(id.database.object.namespaceId))) {
         discards.add(discardDeleted(id.position(0)));
         continue;
       }

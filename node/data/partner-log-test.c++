@@ -2212,6 +2212,39 @@ void deletedWorker(kj::WaitScope& wait) {
   }
 }
 
+void flushBeforeDiscard(kj::WaitScope& wait) {
+  for (bool fail : {false, true}) {
+    Fake io;
+    PartnerLog log("peer", io, 30000, io.limit, io);
+    io.flush.hold = io.discardGate.hold = io.copyToWorker = true;
+    auto write = Record{1}.send(log);
+    auto leave = log.leavePermanently();
+    KJ_REQUIRE(!leave.poll(wait) && io.closed && io.worker.has_value());
+    io.status = PartnerNamespace::MARKED_DELETED;
+    auto tick = log.tick(1);
+    KJ_REQUIRE(!tick.poll(wait) && io.discardRequests == 1);
+    io.flush.release();
+    KJ_REQUIRE(!leave.poll(wait) && !write.poll(wait) && io.unsynced.empty());
+    KJ_REQUIRE(io.worker.has_value() && io.rows.empty());
+    io.failDiscard = fail;
+    io.discardGate.release();
+    if (fail) {
+      fails(kj::mv(tick), wait, "discard failed");
+      fails(kj::mv(leave), wait, "discard failed");
+      fails(kj::mv(write), wait, "discard failed");
+      KJ_REQUIRE(io.worker.has_value() && log.activity().liveStreams == 1);
+      io.failDiscard = false;
+      log.leavePermanently().wait(wait);
+      KJ_REQUIRE(io.discardRequests == 2);
+    } else {
+      tick.wait(wait);
+      leave.wait(wait);
+      refused(write.wait(wait), PartnerReply::INVALID);
+    }
+    KJ_REQUIRE(!io.worker && io.rows.empty() && log.activity().liveStreams == 0);
+  }
+}
+
 void deletionBeforeHint(kj::WaitScope& wait) {
   Fake io;
   PartnerLimits limits;
@@ -2902,6 +2935,7 @@ int main() {
   missingSuffix(wait);
   pagedRetry(wait);
   deletionDuringPublication(wait);
+  flushBeforeDiscard(wait);
   deletedWorker(wait);
   deletionBeforeHint(wait);
   deletedRecovery(wait);
