@@ -16,6 +16,7 @@
 #include <fcntl.h>
 #ifdef __APPLE__
 #include <libproc.h>
+#include <kj/io.h>
 #endif
 #include <unistd.h>
 
@@ -433,6 +434,29 @@ uint64_t rss(pid_t pid) {
 #endif
 }
 
+#ifdef __APPLE__
+void socketHandoff() {
+  Directory dir;
+  fs::create_directory(dir.path());
+  kj::OwnFd lock(open(dir.path().c_str(), O_RDONLY | O_DIRECTORY));
+  check(lock.get() >= 0 && flock(lock, LOCK_EX) == 0, "block query startup");
+  WorkerdOutput output(dir.root + "/output");
+  auto io = kj::setupAsyncIo();
+  auto& provider = *io.lowLevelProvider;
+  auto query = WorkerdOutput::workerLogs(provider, "a/x", 0, 0, 1).eagerlyEvaluate(nullptr);
+  auto& timer = provider.getTimer();
+  timer.afterDelay(10 * kj::MILLISECONDS).wait(io.waitScope);
+  auto pid = static_cast<pid_t>(Reply(WorkerdOutput::stateJson()).number("drainerPid"));
+  check(pid > 1 && pid != getpid() && kill(pid, SIGKILL) == 0, "interrupt socket handoff");
+  // The sender's copy of the endpoint must not keep a dead peer alive.
+  bool finished = false;
+  try {
+    finished = timer.timeoutAfter(5 * kj::SECONDS, kj::mv(query)).wait(io.waitScope).empty();
+  } catch (const kj::Exception& e) { finished = e.getType() == kj::Exception::Type::DISCONNECTED; }
+  check(finished, "orphaned query socket");
+}
+#endif
+
 void process() {
   Directory dir;
   WorkerLogSettings settings;
@@ -464,6 +488,14 @@ void process() {
       epoch = page.epoch();
       check(page.messages() == std::vector<std::string>{text}, "read selected line");
     }
+#ifdef __APPLE__
+    // Small requests can finish writing before the drainer receives
+    // the descriptor. Exercise that handoff as well as the large batches.
+    for (int i = 0; i < 2048; ++i) {
+      auto reply = WorkerdOutput::workerLogs(provider, "a/x", next, 0, 1).wait(io.waitScope);
+      check(!reply.empty() && Reply(reply).number("next") == next, "short query handoff");
+    }
+#endif
     check(kill(pid, SIGKILL) == 0, "crash drainer");
   }
   WorkerdOutput output(dir.root + "/output", settings);
@@ -556,6 +588,9 @@ int main(int argc, char** argv) {
     return 0;
   }
   if (argc == 2 && std::string_view(argv[1]) == "process") {
+#ifdef __APPLE__
+    socketHandoff();
+#endif
     process();
     return 0;
   }

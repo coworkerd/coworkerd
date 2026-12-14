@@ -5,6 +5,9 @@
 #include "log-cleaning.h"
 #include "memory-observation.h"
 #include <kj/debug.h>
+#ifdef __APPLE__
+#include <kj/io.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -276,6 +279,13 @@ private:
       attach(record, received);
     }
   }
+  static void finishQuery(int fd) {
+#ifdef __APPLE__
+    // Also signal EOF to a sender that still holds the passed endpoint.
+    ::shutdown(fd, SHUT_RDWR);
+#endif
+    ::close(fd);
+  }
   void attach(const AttachMessage& record, std::vector<int>& received) {
     if (record.magic == OUTPUT_QUERY_MAGIC && received.size() == 1) {
       // A log query: the query thread reads its request and answers on this descriptor.
@@ -285,7 +295,7 @@ private:
           if (record.lines) pendingDrops[record.tenant] += record.lines;
           shared.tenantDroppedLines.fetch_add(record.lines, std::memory_order_relaxed);
           shared.queryFailures.fetch_add(1, std::memory_order_relaxed);
-          ::close(received[0]);
+          finishQuery(received[0]);
           return;
         }
         queryDescriptors.push_back({received[0], record.tenant, record.lines});
@@ -518,7 +528,7 @@ private:
       }
       for (const auto& [name, count] : dropped) tenants->backlogDrop(name, count);
       answer(query);
-      ::close(query.fd);
+      finishQuery(query.fd);
     }
     tenants.reset();
   }
@@ -997,7 +1007,17 @@ public:
     std::memcpy(CMSG_DATA(header), &pair[1], sizeof(int));
     ssize_t sent = -1;
     do sent = sendmsg(control, &message, OUTPUT_SEND_FLAGS); while (sent < 0 && errno == EINTR);
+#ifdef __APPLE__
+    // On Darwin, closing the only local reference while SCM_RIGHTS is
+    // in flight can hang up both ends, even after a short write succeeds.
+    // Keep it until the reply or cancellation. If the drainer dies, let
+    // the socket report EOF by the existing I/O deadline.
+    kj::OwnFd receiver(pair[1]);
+    auto release = provider.getTimer().afterDelay(OUTPUT_QUERY_IO_MS * kj::MILLISECONDS)
+        .then([&receiver] { receiver = nullptr; }).eagerlyEvaluate(nullptr);
+#else
     ::close(pair[1]);
+#endif
     if (sent != ssize_t(sizeof record)) {
       ::close(pair[0]);
       ++queryFailures;
