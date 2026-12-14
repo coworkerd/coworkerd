@@ -76,7 +76,9 @@ synchronous error from `child_process.spawn()`.
 32 MiB text and binary deliveries to an active Durable Object and again after its socket parks.
 The tests verify the actual ordinary and Durable execution nodes, every text chunk, the binary
 SHA-256, normal closing, and released frame reservations. Each case sends four messages with
-one outstanding at a time; it is a functional delivery check, not a throughput measurement.
+one outstanding at a time. The forwarded and two-peers cases share one project. Each records
+the refusal counter on every node before deployment and checks that it stays unchanged.
+Parked socket and reserved byte counts must return to zero.
 
 Each node has a two-CPU quota and a 4 GiB container memory bound. The message, isolate, mailbox and node frame
 limits keep their defaults. The node derives each child memory allowance from its container

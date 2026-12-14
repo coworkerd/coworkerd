@@ -6,6 +6,7 @@ import {durableBackgroundLifetime, durableBackgroundOptions} from './durable-bac
 import { mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { cases, durableGatedCases, fatalAttribution, webSocketCases, webSocketAdmissionAccounting,
   webSocketLocalPlacement } from './cases.mjs';
 import { Cluster } from './cluster.mjs';
@@ -714,7 +715,7 @@ function defaultSuites() {
   ];
 }
 
-async function main(args) {
+export async function main(args, executeSuite = runSuite) {
   process.env.COWORKERD_TEST_SOCKET_HANDOFF_COMMIT ??= '1';
   process.env.COWORKERD_TEST_SOCKET_HANDOFF_LATE ??= '1';
   process.env.COWORKERD_TEST_SOCKET_HANDOFF_PEER ??= '1';
@@ -850,8 +851,11 @@ async function main(args) {
   if (list) return console.log(selectedNames.join('\n'));
 
   const controller = new AbortController();
+  const handlers = new Map();
   for (const signal of ['SIGTERM', 'SIGINT']) {
-    process.once(signal, () => controller.abort(new Error(`Interrupted by ${signal}`)));
+    const abort = () => controller.abort(new Error(`Interrupted by ${signal}`));
+    handlers.set(signal, abort);
+    process.once(signal, abort);
   }
   const start = performance.now();
   const kernel = resolve(kernelDirectory);
@@ -860,16 +864,19 @@ async function main(args) {
     if (shard) console.log(`Cluster shard ${shard}: ${selectedNames.join(', ')}`);
     for (const { selected, options } of suites) {
       controller.signal.throwIfAborted();
-      failed += await runSuite(selected, kernel, controller.signal, options);
+      failed += await executeSuite(selected, kernel, controller.signal, options);
     }
     console.log(`${selectedNames.length} executed, ${failed} failed`);
   } finally {
+    for (const [signal, abort] of handlers) process.off(signal, abort);
     console.log(`Cluster run including setup and cleanup: ${((performance.now() - start) / 1000).toFixed(1)} s`);
   }
   if (failed) process.exitCode = 1;
 }
 
-main(process.argv.slice(2)).catch(error => {
-  console.error(error.stack);
-  process.exitCode = 1;
-});
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  main(process.argv.slice(2)).catch(error => {
+    console.error(error.stack);
+    process.exitCode = 1;
+  });
+}
