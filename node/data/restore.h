@@ -114,14 +114,24 @@ struct Evidence {
 
 struct RetentionFilter {
   std::set<std::string> unavailable, replayOnly;
+
+  void add(const auto& item) {
+    using Age = decltype(item.range);
+    if (item.range != Age::KEPT || item.endpoint == Age::UNKNOWN)
+      unavailable.insert(fileName(item.obsolete));
+    else if (item.endpoint == Age::EXPIRED)
+      replayOnly.insert(fileName(item.obsolete));
+  }
 };
 using CoverFiles = std::function<kj::Promise<std::optional<RetentionFilter>>(std::span<const ListedFile>, const Evidence&)>;
 
 // Give each scoped query the complete replacement stream. Only the
 // shared reader decides which ranges can affect the requested endpoints.
-template <class Coverage, class Rules>
-kj::Promise<std::optional<RetentionFilter>> coverFiles(const Rules& rules, std::span<const ListedFile> files,
-    const Evidence& evidence, uint64_t retentionMs) {
+template <class Coverage, class Rules, class Accept>
+kj::Promise<bool> queryCoverage(const Rules& rules, std::span<const ListedFile> files,
+    const Evidence& evidence, uint64_t retentionMs, Accept accept) {
+  const auto& file = files.front().file;
+  bool canSplit = files.size() > 1 || (file.kind == File::SMALL_LOG && file.start < file.end);
   Coverage coverage;
   coverage.retentionMs = retentionMs;
   coverage.cutChain = evidence.cuts;
@@ -135,25 +145,41 @@ kj::Promise<std::optional<RetentionFilter>> coverFiles(const Rules& rules, std::
         try {
           coverage.replacements.push_back({*row.file, row.object.lastModifiedUnixMs, row.object.pageDateUnixMs});
         } catch (const std::length_error&) {
-          if (files.size() == 1) throw;
-          co_return std::nullopt;
+          if (!canSplit) throw;
+          co_return false;
         }
       }
     }
   }
-  RetentionFilter filter;
+  decltype(rules.coveredFiles(files, evidence.latest, coverage)) proofs;
   try {
-    for (const auto& item : rules.coveredFiles(files, evidence.latest, coverage)) {
-      using Age = decltype(item.range);
-      if (item.range != Age::KEPT || item.endpoint == Age::UNKNOWN)
-        filter.unavailable.insert(fileName(item.obsolete));
-      else if (item.endpoint == Age::EXPIRED)
-        filter.replayOnly.insert(fileName(item.obsolete));
-    }
+    proofs = rules.coveredFiles(files, evidence.latest, coverage);
   } catch (const std::length_error&) {
-    if (files.size() == 1) throw;
-    co_return std::nullopt;
+    if (!canSplit) throw;
+    co_return false;
   }
+  accept(proofs);
+  co_return true;
+}
+
+template <class Coverage, class Rules>
+kj::Promise<std::optional<RetentionFilter>> coverFiles(const Rules& rules, std::span<const ListedFile> files,
+    const Evidence& evidence, uint64_t retentionMs) {
+  RetentionFilter filter;
+  if (co_await queryCoverage<Coverage>(rules, files, evidence, retentionMs, [&](const auto& proofs) {
+    for (const auto& item : proofs) filter.add(item);
+  })) co_return filter;
+  if (files.size() > 1) co_return std::nullopt;
+
+  // A single small log can span more replacements than fit in a query.
+  // Split only the proof. Inspect and replay the original object once.
+  typename Coverage::Slices parts(files.front());
+  parts.split();
+  while (!parts.page().empty()) {
+    if (!(co_await queryCoverage<Coverage>(rules, parts.page(), evidence, retentionMs,
+        [&](const auto& proofs) { parts.accept(proofs); }))) parts.split();
+  }
+  filter.add(parts.finish());
   co_return filter;
 }
 

@@ -107,6 +107,44 @@ struct Planner final: ReadPlanner {
 };
 
 struct Covers {
+  enum class Age { KEPT, EXPIRED, UNKNOWN };
+  struct Decision {
+    File obsolete;
+    Age range, endpoint;
+  };
+
+  // Model the pending interval API independently of the shared reader.
+  struct Slices {
+    Decision combined;
+    std::vector<ListedFile> pending;
+    explicit Slices(ListedFile victim)
+        : combined{victim.file, Age::EXPIRED, Age::UNKNOWN}, pending{victim} {}
+    std::span<const ListedFile> page() const {
+      if (pending.empty()) return {};
+      return {&pending.back(), 1};
+    }
+    void split() {
+      auto left = pending.back();
+      check(left.file.start < left.file.end, "unsplittable query");
+      left.file.end = left.file.start + (left.file.end - left.file.start) / 2;
+      pending.back().file.start = left.file.end + 1;
+      pending.push_back(left);
+    }
+    void accept(std::span<const Decision> proofs) {
+      check(proofs.empty() || (proofs.size() == 1 && proofs.front().obsolete == pending.back().file),
+          "coverage used a different interval");
+      auto age = proofs.empty() ? Age::KEPT : proofs.front().range;
+      if (combined.range == Age::EXPIRED || age == Age::KEPT) combined.range = age;
+      if (pending.back().file.end == combined.obsolete.end)
+        combined.endpoint = proofs.empty() ? Age::KEPT : proofs.front().endpoint;
+      pending.pop_back();
+    }
+    Decision finish() const {
+      check(pending.empty(), "incomplete coverage");
+      return combined;
+    }
+  };
+
   std::vector<File> cutChain;
   struct Replacements: std::deque<ListedFile> {
     uint64_t first = UINT64_MAX, last = 0;
@@ -130,11 +168,8 @@ struct Covers {
 
 struct Rules {
   std::unique_ptr<ReadPlanner> newPlanner() const { return std::make_unique<Planner>(); }
-  enum class Age { KEPT, EXPIRED, UNKNOWN };
-  struct Decision {
-    File obsolete;
-    Age range, endpoint;
-  };
+  using Age = Covers::Age;
+  using Decision = Covers::Decision;
 
   // Independent model for these short histories. Check every position
   // rather than indexing intervals as the real directory reader does.
@@ -520,8 +555,8 @@ void boundaries(kj::WaitScope& wait) {
 }
 
 void largeHistory(kj::WaitScope& wait) {
-  enum History { ADJACENT, INTERRUPTED, DISTANT };
-  for (auto history : {ADJACENT, INTERRUPTED, DISTANT}) {
+  enum History { ADJACENT, INTERRUPTED, DISTANT, WIDE };
+  for (auto history : {ADJACENT, INTERRUPTED, DISTANT, WIDE}) {
     bool interrupted = history == INTERRUPTED;
     Store store;
     const uint64_t last = interrupted ? 131072 : 65536;
@@ -534,6 +569,10 @@ void largeHistory(kj::WaitScope& wait) {
       if (history == DISTANT) {
         const ListedFile far{{File::SMALL_LOG, last, last, {1, 1}}, 1, 0};
         store.page({first, far}, 120, "merges");
+      } else if (history == WIDE) {
+        // One late file alone needs more than a batch of replacements.
+        const ListedFile late{{File::SMALL_LOG, 1, last, {1, 1}}, 119, 0};
+        store.page({late}, 120, "merges");
       }
       std::vector<ListedFile> page;
       for (uint64_t pos = 1; pos <= last; pos += interrupted ? 2 : 1) {
@@ -616,6 +655,72 @@ void narrowQuery(kj::WaitScope& wait) {
   throw std::runtime_error("single-file overflow ignored");
 }
 
+void sameEndSnapshot(kj::WaitScope& wait) {
+  const ListedFile snapshot{{File::SNAPSHOT, 1, 2, {1, 1}}, 10, 0};
+  Store store;
+  for (int i = 0; i < 2; ++i) store.page({first, second, merge, snapshot}, 110);
+  Bookmark exact{database, 2, 2};
+  for (bool direct : {false, true}) {
+    auto point = direct ? store.lookup(wait, exact) : store.lookup(wait, 20);
+    check(point && point->resolved == exact && store.inspected == std::vector{snapshot.file},
+        "the snapshot retires the equal-end merge but can supply that point itself");
+  }
+}
+
+// Force each logical position into a separate query. Simulate a final
+// overflow after earlier intervals have already returned valid evidence.
+struct SliceRules {
+  Rules rules;
+  mutable std::vector<uint64_t> positions;
+  bool failLast = false;
+  auto newPlanner() const { return rules.newPlanner(); }
+  template <class State>
+  auto coveredFiles(std::span<const ListedFile> files, Term term, State& state) const {
+    const auto& f = files.front().file;
+    if (f.kind == File::SMALL_LOG) {
+      if (files.size() > 1 || f.start < f.end) throw std::length_error("split required");
+      if (failLast && f.end == 4) throw std::length_error("last interval unavailable");
+      positions.push_back(f.end);
+    }
+    return rules.coveredFiles(files, term, state);
+  }
+};
+
+void splitProof(kj::WaitScope& wait) {
+  const ListedFile late{{File::SMALL_LOG, 1, 4, {1, 1}}, 109, 0};
+  const ListedFile tail{{File::MERGED_LOG, 4, 5, {1, 1}}, 10, 0};
+  SliceRules rules;
+  auto lookup = [&](Store& store, int64_t time) {
+    rules.positions.clear();
+    store.next = 0;
+    store.inspected.clear();
+    return selectRestore<Guard, Covers>(store, rules, database, time, 100).wait(wait);
+  };
+  Store prefix;
+  for (int i = 0; i < 2; ++i) prefix.page({late, merge}, 110);
+  auto point = lookup(prefix, 40);
+  check(point && point->resolved.through == 4 && rules.positions == std::vector<uint64_t>{1, 2, 3, 4} &&
+      std::ranges::count(prefix.inspected, late.file) == 1, "only the final interval decides the endpoint");
+
+  Store suffix;
+  for (int i = 0; i < 2; ++i) suffix.page({late, tail}, 110);
+  check(!lookup(suffix, 40), "the final interval must rule out an expired point");
+  auto head = lookup(suffix, 50);
+  check(head && head->resolved.through == 5 && std::ranges::count(suffix.inspected, late.file) == 1,
+      "a kept interval preserves the original replay file");
+
+  rules.failLast = true;
+  try {
+    lookup(prefix, 40);
+  } catch (const kj::Exception& e) {
+    check(std::string_view(e.getDescription().cStr()).find("last interval unavailable") != std::string_view::npos &&
+        rules.positions == std::vector<uint64_t>{1, 2, 3} && prefix.live == 0 && prefix.inspected.empty(),
+        "a failed final interval must stop the lookup before inspection");
+    return;
+  }
+  throw std::runtime_error("accepted incomplete interval proof");
+}
+
 void scans(kj::WaitScope& wait) {
   Store shorter;
   shorter.page({first}, 10, "more");
@@ -692,6 +797,8 @@ int main() {
   retention(wait);
   requests(wait);
   narrowQuery(wait);
+  sameEndSnapshot(wait);
+  splitProof(wait);
   scratchFailure(wait, false);
   scratchFailure(wait, true);
   largeHistory(wait);

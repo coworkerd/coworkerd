@@ -138,7 +138,7 @@ kj::Promise<std::optional<RestoreRequest>> resolve(RestoreSource& source, std::u
     }
     for (std::size_t start = 0; start < files.size();) {
       // A wide page can span too many competing merges. Retry a smaller
-      // query over the same evidence. A single-file overflow fails closed.
+      // query over the same evidence. A single wide log is split inside covers().
       auto batch = std::span<const ListedFile>(files).subspan(start);
       auto filter = co_await covers(batch, evidence);
       while (!filter) {
