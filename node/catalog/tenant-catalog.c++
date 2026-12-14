@@ -3,6 +3,7 @@
 #include "support.h"
 
 #include <kj/debug.h>
+#include <kj/vector.h>
 
 #include <algorithm>
 #include <charconv>
@@ -768,6 +769,38 @@ struct TenantCatalog::State {
   }
 
   kj::Promise<void> refresh(Changes changes) {
+    const auto& keys = changes.entryKeys;
+    bool single = changes.through.size() == 1 && keys.empty();
+    KJ_REQUIRE(single || keys.size() == changes.entries.size(), "missing change writer");
+    // A gap requires one successful recheck of the entire loaded set.
+    if (changes.recheckLoaded || single) {
+      co_await apply(std::move(changes));
+      co_return;
+    }
+
+    // Validate the whole delivery before starting any work. A cursor
+    // bounds a writer's entries but cannot identify which ones it owns.
+    std::map<std::string, std::vector<Change>> entries;
+    for (size_t i = 0; i < keys.size(); ++i) {
+      auto& key = keys[i];
+      auto end = changes.through.find(key.writer);
+      KJ_REQUIRE(end != changes.through.end() && key.sequence && key.sequence <= end->second,
+          "change outside writer bounds");
+      entries[key.writer].push_back(std::move(changes.entries[i]));
+    }
+
+    // Each writer commits its own progress or retains its own retries.
+    // Start all of them and drain even the ones following a failure.
+    kj::Vector<kj::Promise<void>> work;
+    for (auto& [writer, position] : changes.through) {
+      auto old = cursor.find(writer);
+      if (old != cursor.end() && position <= old->second && !entries.contains(writer)) continue;
+      work.add(apply({{{writer, position}}, std::move(entries[writer]), false}));
+    }
+    co_await kj::joinPromises(work.releaseAsArray());
+  }
+
+  kj::Promise<void> apply(Changes changes) {
     std::map<std::string, uint64_t> targets;
     std::set<std::string> claims, deleted;
     if (changes.recheckLoaded) {

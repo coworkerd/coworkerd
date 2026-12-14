@@ -1235,7 +1235,7 @@ void failedBatch(kj::WaitScope& wait) {
   check(f.catalog.applied().at(writer) == 17, "reported failed entry");
 
   s.put("other", 2);
-  f.refresh({{{writer, 17}, {otherWriter, 1}}, {Change{{{"other", 2}}, {}, {}}}, false});
+  f.refresh({{{writer, 17}, {otherWriter, 1}}, {Change{{{"other", 2}}, {}, {}}}, false, {{otherWriter, 1}}});
   expect(f.get("other"), "other", 2);
   check(f.catalog.applied() == Cursor{{writer, 17}, {otherWriter, 1}} && s.calls["read:a"] == 2,
       "independent writer retried another writer's failed entry");
@@ -1271,6 +1271,59 @@ void failedBatch(kj::WaitScope& wait) {
   f.refresh(changed("b", 3, 23));
   expect(f.get("a"), "a", 3);
   check(f.catalog.applied().at(writer) == 23, "failed batch never recovered");
+}
+
+void independentWriters(kj::WaitScope& wait) {
+  for (bool delayFailure : {true, false}) {
+    Fixture f(wait);
+    auto& s = f.store;
+    f.start();
+    for (auto id : {"a", "b"}) {
+      s.put(id);
+      expect(f.get(id), id);
+      s.put(id, 2);
+    }
+    // Entry order is deliberately opposite to cursor order.
+    Changes batch{{{writer, 2}, {otherWriter, 1}},
+        {Change{{{"b", 2}}, {}, {}}, Change{{{"a", 2}}, {}, {}}}, false,
+        {{otherWriter, 1}, {writer, 2}}};
+    s.errors.insert("code:a");
+    auto gate = s.delay(delayFailure ? "code:a" : "code:b");
+    auto applying = f.catalog.refresh(batch);
+    check(!applying.poll(wait), "mixed batch abandoned a pending writer");
+    if (delayFailure)
+      check(f.catalog.applied() == Cursor{{writer, 1}, {otherWriter, 1}}, "healthy writer waited for A");
+    gate->fulfill();
+    rejects(kj::mv(applying), wait);
+    check(f.catalog.applied() == Cursor{{writer, 1}, {otherWriter, 1}}, "mixed batch coupled progress");
+    expect(f.get("a"), "a");
+    expect(f.get("b"), "b", 2);
+
+    auto reads = s.calls["read:a"];
+    s.put("b", 3);
+    f.refresh({{{otherWriter, 2}}, {Change{{{"b", 3}}, {}, {}}}, false, {{otherWriter, 2}}});
+    expect(f.get("b"), "b", 3);
+    check(s.calls["read:a"] == reads && f.catalog.applied() == Cursor{{writer, 1}, {otherWriter, 2}},
+        "B's writer inherited A's retry");
+    s.errors.clear();
+    f.refresh(changed("cold", 1, 3));
+    expect(f.get("a"), "a", 2);
+    check(s.calls["read:a"] == reads + 1 && f.catalog.applied() == Cursor{{writer, 3}, {otherWriter, 2}},
+        "A's writer lost its own retry");
+  }
+}
+
+void missingAttribution(kj::WaitScope& wait) {
+  Fixture f(wait);
+  f.store.put("a");
+  f.start();
+  expect(f.get("a"), "a");
+  auto before = f.store.total;
+  Changes batch{{{writer, 2}, {otherWriter, 1}}, {Change{{{"a", 1}}, {}, {}}}, false};
+  rejects(f.catalog.refresh(batch), wait);
+  batch.entryKeys = {{otherWriter, 2}};
+  rejects(f.catalog.refresh(batch), wait);
+  check(f.store.total == before && f.catalog.applied() == Cursor{{writer, 1}}, "guessed a change writer");
 }
 
 void overlap(kj::WaitScope& wait) {
@@ -2345,6 +2398,8 @@ int main() {
   gapInvalidation(wait);
   reconciliation(wait);
   failedBatch(wait);
+  independentWriters(wait);
+  missingAttribution(wait);
   overlap(wait);
   invalidationProgress(wait);
   lateChanges(wait);
