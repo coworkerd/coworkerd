@@ -235,8 +235,8 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
   std::map<StreamId, Stream> streams;
   uint64_t settlementVisits = 0;
   size_t pendingDiscards = 0;
-  std::set<Fence> closing;
-  std::optional<Fence> lastRetry;
+  std::set<Fence> closing, unfinished;
+  std::optional<Fence> lastRetry, lastUploadRetry;
   std::map<Fence, kj::ForkedPromise<void>> finishing;
   std::map<Fence, kj::ForkedPromise<void>> completing;
   bool stopping = false;
@@ -629,23 +629,25 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
 
   kj::Promise<void> upload(const StreamId& id, Stream& stream, bool scoped) {
     if (stream.bucket >= stream.through) co_return;
-    stream.target = std::max(stream.target, stream.through);
+    auto target = stream.through;
+    stream.target = std::max(stream.target, target);
     auto& pool = scoped ? finishUploads : recoveryUploads;
-    while (stream.bucket < stream.target) {
+    while (stream.bucket < target) {
       if (stream.deleted) {
         co_await discardDeleted(id.position(0));
         co_return;
       }
       if (stream.uploading) {
         co_await stream.uploading->addBranch();
-        continue;
-      }
-      if (!pool.available) {
+      } else if (!pool.available) {
         co_await pool.wait();
         continue;
+      } else {
+        --pool.available;
+        co_await run(stream.uploading.emplace(nullptr), [&] { return publish(id, stream, pool); });
       }
-      --pool.available;
-      co_await run(stream.uploading.emplace(nullptr), [&] { return publish(id, stream, pool); });
+      KJ_REQUIRE(stream.deleted || stream.bucket >= target, "incomplete partner publication");
+      co_return;
     }
   }
 
@@ -882,6 +884,7 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
     KJ_DEFER(completing.erase(fence(shard, term)));
     co_await requestClose(shard, term);
     co_await drain(PartnerScope{shard, term}, 0, true);
+    unfinished.erase(fence(shard, term));
   }
 
   kj::Promise<void> requestClose(const Shard& shard, Term term) {
@@ -890,8 +893,13 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
     // the fence failed. Apply backpressure before taking a new request.
     if (!closing.contains(key) && closing.size() >= limits.pendingFences && !io.fenced(shard, term))
       KJ_FAIL_REQUIRE("too many pending term refusals");
+    // A durable refusal frees only the fence slot. Reserve enough space
+    // for its page and retry key before accepting the first request.
+    if (!unfinished.contains(key) && unfinished.size() >= limits.pendingScopes)
+      KJ_FAIL_REQUIRE("too many outstanding partner finishes", term.number, closing.size(), unfinished.size());
     auto [it, inserted] = finishing.try_emplace(key, nullptr);
     if (inserted) {
+      unfinished.insert(key);
       closing.insert(key);
       return run(it->second, [&] { return close(shard, term); });
     }
@@ -912,12 +920,27 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
     co_await drain({}, now, io.diskFull(), true);
   }
 
+  void retryUploads() {
+    if (unfinished.empty()) return;
+    auto it = lastUploadRetry ? unfinished.upper_bound(*lastUploadRetry) : unfinished.begin();
+    std::vector<Fence> batch;
+    for (size_t i = 0; i < unfinished.size() && batch.size() < 16; ++i) {
+      if (it == unfinished.end()) it = unfinished.begin();
+      auto& key = *it++;
+      if (!closing.contains(key) && !completing.contains(key)) batch.push_back(key);
+    }
+    if (!batch.empty()) lastUploadRetry = batch.back();
+    for (auto& [ns, number, term] : batch)
+      tasks.add(requestFinish({ns, number}, term));
+  }
+
   kj::Promise<void> tick(uint64_t now) {
     // The successor can finish with other partners and never ask again.
     // Rotate through stalled decisions so one failing term cannot consume
     // every tick. Snapshot the keys before starting work that may erase them.
     kj::Vector<kj::Promise<void>> jobs;
     expire(now, jobs);
+    retryUploads();
     if (!closing.empty()) {
       auto it = lastRetry ? closing.upper_bound(*lastRetry) : closing.begin();
       std::vector<Fence> batch;
@@ -983,7 +1006,7 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
     // scan may be stuck on an unrelated page. Only an active finish for
     // this exact scope already owns the required upload.
     if (!completing.contains(fence(shard, term)))
-      tasks.add(drain(PartnerScope{shard, term}, 0, true));
+      tasks.add(requestFinish(shard, term));
   }
 
   kj::Promise<void> leavePermanently() {
@@ -1021,7 +1044,7 @@ PartnerLog::~PartnerLog() = default;
 
 PartnerActivity PartnerLog::activity() const {
   return {state->streams.size(), state->closing.size(), state->settlementVisits,
-      state->retained.count, state->retained.bytes};
+      state->retained.count, state->retained.bytes, state->unfinished.size()};
 }
 
 kj::Promise<PartnerReply> PartnerLog::append(Append part, uint64_t nowMs, PartnerAttempt* attempt) {

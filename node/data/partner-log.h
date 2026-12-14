@@ -61,19 +61,24 @@ struct PartnerLimits {
   // write 33. Imports of 5 MiB each will stage one commit at a time.
   // Halve oversized encoded ranges until a single request fits.
   uint64_t stagingBytes = 8u << 20;
+  // A disk outage during concurrent takeovers can leave many decisions
+  // awaiting persistence. Refuse new finish requests before acceptance
+  // at this bound. Existing decisions always admit a retry.
+  uint32_t pendingFences = 128;
   // Restart can find hundreds of fenced databases with large WALs.
   // Limit concurrent publishers before reading the first frame. Reserve
   // separate capacity for finish requests during a slow global drain.
   uint32_t recoveryUploads = 4;
   uint32_t finishUploads = 2;
-  // A disk outage during concurrent takeovers can leave many decisions
-  // awaiting persistence. Refuse new finish requests before acceptance
-  // at this bound. Existing decisions always admit a retry.
-  uint32_t pendingFences = 128;
+  // A takeover storm can leave many fenced terms waiting on a few
+  // slow creates. Bound accepted scopes until their forced upload
+  // succeeds. Each active scope holds at most one 32-row page. Allow
+  // the default 128 pending fences alongside 128 outstanding drains.
+  uint32_t pendingScopes = 256;
 };
 struct PartnerActivity {
   uint64_t liveStreams, pendingFences, settlementVisits;
-  uint64_t retainedAppends, retainedBytes;
+  uint64_t retainedAppends, retainedBytes, pendingScopes;
 };
 struct RecoveryPage {
   std::vector<PartnerRecovery> positions;
@@ -237,7 +242,8 @@ public:
       PartnerAttempt* attempt = nullptr);
   // Includes a verified initial bucket prefix for a stream starting mid-history.
   kj::Promise<void> uploaded(PartnerPosition, uint64_t nowMs);
-  // Retry at most 16 pending term refusals per tick, even if the
+  // Retry up to 16 pending term refusals and up to 16 unfinished
+  // scoped uploads per tick in separate rotations, even if the
   // successor has already opened with other partners. During departure,
   // keep retrying fences independently of the final drain. Only the
   // leavePermanently result establishes completion. Reclaim abandoned

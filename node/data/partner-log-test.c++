@@ -169,6 +169,8 @@ struct Fake final: PartnerIO, TestCodec {
   std::optional<Commit> worker;
   bool closed = false, failDeparture = false, failAdmissionRead = false;
   bool failHint = false, omitReplay = false;
+  bool loseHintReply = false;
+  unsigned hintAttempts = 0;
   std::vector<AlarmHint> hints;
   bool loseFlushReply = false;
   unsigned fenceCalls = 0;
@@ -376,9 +378,11 @@ struct Fake final: PartnerIO, TestCodec {
   }
 
   kj::Promise<void> ensureHint(AlarmHint value) override {
+    ++hintAttempts;
     co_await hint.pass();
     KJ_REQUIRE(!failHint, "hint failed");
     hints.push_back(std::move(value));
+    KJ_REQUIRE(!loseHintReply, "lost hint reply");
   }
 
   kj::Promise<void> createSmallLog(FileKey key, std::string bytes) override {
@@ -930,6 +934,71 @@ void canceledFinishDuringDeparture(kj::WaitScope& wait) {
   io.create.release();
   leaving.wait(wait);
   KJ_REQUIRE(io.attempts.size() == 2 && io.bucket.size() == 2 && io.durable.empty());
+}
+
+void retryLostHintDuringDeparture(kj::WaitScope& wait) {
+  Fake io;
+  io.pageSizeLimit = 1;
+  PartnerLog log("peer", io, 30000, io.limit, io);
+  auto object = onShard(tenantB.number);
+  object.namespaceId = tenantB.namespaceId;
+  Record b{1, {object, 0}, old, tenantB.number};
+  confirmed(Record{1}.send(log).wait(wait), 1);
+  confirmed(b.send(log).wait(wait), 1, b.database);
+  io.failFence = true;
+  { auto lost = log.finish(tenantB, old, successor, {}, 1); }
+  wait.poll();
+  KJ_REQUIRE(log.activity().pendingFences == 1);
+  io.create.hold = true;
+  auto leaving = log.leavePermanently();
+  KJ_REQUIRE(!leaving.poll(wait) && io.create.waiting.size() == 1);
+  io.failFence = false;
+  io.loseHintReply = true;
+  log.tick(1).wait(wait);
+  wait.poll();
+  KJ_REQUIRE(io.fenced(tenantB, old) && io.hintAttempts == 2 && io.attempts.size() == 1);
+  KJ_REQUIRE(log.activity().pendingFences == 0 && log.activity().pendingScopes == 1);
+  io.loseHintReply = false;
+  io.create.hold = false;
+  log.tick(2).wait(wait);
+  wait.poll();
+  KJ_REQUIRE(!leaving.poll(wait) && io.bucket.size() == 1 && io.bucket.front().first.database == b.database);
+  KJ_REQUIRE(io.hintAttempts == 3 && io.fenceCalls == 2 && log.activity().pendingScopes == 0);
+  KJ_REQUIRE(io.hints.size() == 3 && io.hints.at(1) == io.hints.at(2));
+  io.create.release();
+  leaving.wait(wait);
+  KJ_REQUIRE(io.bucket.size() == 2 && io.durable.empty());
+}
+
+void boundedScopes(kj::WaitScope& wait) {
+  Fake io;
+  io.pageSizeLimit = 32;
+  PartnerLimits limits;
+  limits.pendingScopes = 3;
+  PartnerLog log("peer", io, 30000, io.limit, io, limits);
+  io.create.hold = true;
+  for (uint64_t n = 1; n <= 3; ++n) {
+    Term term{1, n};
+    for (unsigned i = 1; i <= 32; ++i) {
+      Database database{db.object, i};
+      confirmed(Record{1, database, term}.send(log).wait(wait), 1, database, term);
+    }
+    auto lost = log.finish(shard, term, Term{1, n + 1}, {}, 1);
+    KJ_REQUIRE(!lost.poll(wait) && io.fenced(shard, term));
+  }
+  for (uint64_t n = 4; n < 260; ++n)
+    fails(log.finish(shard, Term{1, n}, Term{1, n + 1}, {}, 1), wait, "outstanding partner finishes");
+  auto activity = log.activity();
+  KJ_REQUIRE(activity.pendingFences == 0 && activity.pendingScopes == 3 && activity.liveStreams == 96);
+  KJ_REQUIRE(io.create.waiting.size() == 2 && io.recoveryPages == 3 && io.fences.size() == 3);
+  auto retry = log.finish(shard, old, successor, {}, 1);
+  KJ_REQUIRE(!retry.poll(wait) && io.recoveryPages == 3);
+  io.create.release();
+  KJ_REQUIRE(retry.wait(wait).databases.size() == 1);
+  wait.poll();
+  KJ_REQUIRE(log.activity().pendingScopes == 0 && io.bucket.size() == 96);
+  log.finish(shard, Term{1, 4}, successor, {}, 1).wait(wait);
+  KJ_REQUIRE(io.fences.size() == 4);
 }
 
 void canceledFinish(kj::WaitScope& wait) {
@@ -2968,6 +3037,8 @@ int main() {
   autonomousFences(wait);
   canceledFinishDuringDeparture(wait);
   departureFences(wait);
+  retryLostHintDuringDeparture(wait);
+  boundedScopes(wait);
   canceledFinish(wait);
   boundedRecovery(wait);
   queuedFinish(wait);
