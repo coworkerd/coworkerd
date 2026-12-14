@@ -332,8 +332,10 @@ struct Fake final: PartnerIO, TestCodec {
   }
 
   mutable size_t recoveryPages = 0;
+  std::function<void()> beforeScan;
   RecoveryPage recover(const std::optional<PartnerScope>& scope, std::string cursor,
       uint32_t limit) const override {
+    if (beforeScan) beforeScan();
     ++recoveryPages;
     auto entries = &active;
     if (scope) {
@@ -881,10 +883,47 @@ void departureFences(kj::WaitScope& wait) {
       KJ_REQUIRE(page.databases.empty() && io.fenced(tenantB, old));
     }
   }
-  KJ_REQUIRE(io.fences.size() == 129 && io.scanVisits == 1);
+  // A's scoped retry also visits the record held by the departure scan.
+  KJ_REQUIRE(io.fences.size() == 129 && io.scanVisits == 2 && io.attempts.size() == 1);
   io.create.release();
   leaving.wait(wait);
   KJ_REQUIRE(io.durable.empty() && io.bucket.size() == 1);
+}
+
+void canceledFinishDuringDeparture(kj::WaitScope& wait) {
+  Fake io;
+  io.pageSizeLimit = 1;
+  PartnerLog log("peer", io, 30000, io.limit, io);
+  auto object = onShard(tenantB.number);
+  object.namespaceId = tenantB.namespaceId;
+  Record b{1, {object, 0}, old, tenantB.number};
+  confirmed(Record{1}.send(log).wait(wait), 1);
+  confirmed(b.send(log).wait(wait), 1, b.database);
+  io.fence.hold = io.failFence = true;
+  {
+    auto canceled = log.finish(tenantB, old, successor, {}, 1);
+    KJ_REQUIRE(!canceled.poll(wait) && io.fence.waiting.size() == 1);
+  }
+  io.fence.release();
+  wait.poll();
+  KJ_REQUIRE(log.activity().pendingFences == 1 && io.attempts.empty());
+  io.create.hold = true;
+  auto leaving = log.leavePermanently();
+  KJ_REQUIRE(!leaving.poll(wait) && io.attempts.size() == 1 && io.attempts.front().database == db);
+  io.failFence = false;
+  auto retry = log.tick(1);
+  KJ_REQUIRE(retry.poll(wait));
+  retry.wait(wait);
+  wait.poll();
+  KJ_REQUIRE(io.fenced(tenantB, old) && io.create.waiting.size() == 2);
+  KJ_REQUIRE(io.attempts.back().database == b.database);
+  io.create.waiting.at(1)->fulfill();
+  wait.poll();
+  KJ_REQUIRE(!leaving.poll(wait) && io.bucket.size() == 1 && io.bucket.front().first.database == b.database);
+  KJ_REQUIRE(io.durable.size() == 1 && io.durable.begin()->second.database == db);
+  io.create.release();
+  leaving.wait(wait);
+  KJ_REQUIRE(io.attempts.size() == 2 && io.bucket.size() == 2 && io.durable.empty());
 }
 
 void canceledFinish(kj::WaitScope& wait) {
@@ -1667,6 +1706,24 @@ void limitsAndPressure(kj::WaitScope& wait) {
   io.failCreate = false;
   log.tick(90005).wait(wait);
   KJ_REQUIRE(io.durable.empty() && io.bucket.size() == 4);
+}
+
+void pressureAfterDeletion(kj::WaitScope& wait) {
+  Fake io;
+  PartnerLog log("peer", io, 30000, io.limit, io);
+  confirmed(Record{1}.send(log).wait(wait), 1);
+  io.flush.hold = true;
+  auto pending = Record{2}.send(log);
+  KJ_REQUIRE(!pending.poll(wait) && log.activity().retainedAppends == 1);
+  bool scannedWhileWriting = false;
+  io.beforeScan = [&] { scannedWhileWriting |= log.activity().retainedAppends != 0; };
+  io.status = PartnerNamespace::MARKED_DELETED;
+  io.full = io.failFlush = true;
+  io.flush.release();
+  refused(pending.wait(wait), PartnerReply::FULL);
+  wait.poll();
+  KJ_REQUIRE(!scannedWhileWriting && io.recoveryPages == 1);
+  KJ_REQUIRE(io.discards == 1 && io.rows.empty() && io.unsynced.empty() && io.attempts.empty());
 }
 
 void pressureDuringFlush(kj::WaitScope& wait) {
@@ -2714,6 +2771,7 @@ int main() {
   boundedFences(wait);
   autonomousFences(wait);
   departureFences(wait);
+  canceledFinishDuringDeparture(wait);
   canceledFinish(wait);
   targetAmongLiveStreams(wait);
   isolatedSettlement(wait);
@@ -2739,6 +2797,7 @@ int main() {
   failures(wait);
   noticesAndSilence(wait);
   limitsAndPressure(wait);
+  pressureAfterDeletion(wait);
   pressureDuringFlush(wait);
   retryTrim(wait);
   orderedUploads(wait);

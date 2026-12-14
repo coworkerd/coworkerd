@@ -697,6 +697,9 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
   kj::Promise<void> pressure() {
     pressureActive = true;
     KJ_DEFER(pressureActive = false);
+    // A scan can synchronously discover deletion and cancel a write.
+    // Let the flush that noticed pressure unwind first.
+    co_await kj::evalLater([] {});
     do {
       pressureAgain = false;
       co_await drain({}, 0, true);
@@ -858,9 +861,10 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
     }
     closing.erase(fence(shard, term));
     // Keep the handoff in the owned fence task. Even the tick that
-    // retried it can disappear before persistence completes. A finish
-    // waiter or permanent departure already owns its own forced scan.
-    if (!stopping && !completing.contains(fence(shard, term)))
+    // retried it can disappear before persistence completes. A departure
+    // scan may be stuck on an unrelated page. Only an active finish for
+    // this exact scope already owns the required upload.
+    if (!completing.contains(fence(shard, term)))
       tasks.add(drain(PartnerScope{shard, term}, 0, true));
   }
 
