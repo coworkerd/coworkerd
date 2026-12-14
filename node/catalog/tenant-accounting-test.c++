@@ -577,8 +577,15 @@ void freshBounds(kj::WaitScope& wait) {
   store.pages[0].rows = {{id, 1, {6}}};
   auto listing = kj::newPromiseAndFulfiller<Bound>();
   store.listing.emplace(kj::mv(listing.promise));
+  // Hold page two open. Starting the marker read early can capture a
+  // pre-sweep bound even if the caller awaits its reply after paging.
+  auto finalPage = kj::newPromiseAndFulfiller<void>();
+  store.duringRead = [&] { store.seed.emplace(kj::mv(finalPage.promise)); };
   auto history = historicalUsage(store, query);
-  check(!history.poll(wait) && store.reads == 2, "bound read before final page or not awaited");
+  check(!history.poll(wait) && store.reads == 2 && !store.seed, "final page did not suspend");
+  check(store.listing.has_value(), "marker read started before final page completed");
+  finalPage.fulfiller->fulfill();
+  check(!history.poll(wait) && !store.listing, "history did not await the final marker reply");
   listing.fulfiller->fulfill(Bound{six});
   check(history.wait(wait).value().requests == 0, "history used startup bound");
   store.listing.emplace(Bound{});
