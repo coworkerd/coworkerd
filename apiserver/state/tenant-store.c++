@@ -288,7 +288,7 @@ kj::Promise<std::set<std::string>> baseReferences(TenantStorage& storage, const 
 }
 
 kj::Promise<std::vector<CodeObject>> stage(TenantStorage& storage, const ContentGraph& graph,
-    const Manifest& base, const Revision& edit) {
+    const Manifest& base, const Revision& edit, ManifestLimits limits) {
   const auto& id = edit.manifest.tenantId;
   for (auto& object: edit.content) {
     KJ_REQUIRE(object.key.tenantId == id && verifyContent(object), "invalid tenant upload");
@@ -299,27 +299,36 @@ kj::Promise<std::vector<CodeObject>> stage(TenantStorage& storage, const Content
   // Start from the actual manifest, including inherited versions. An
   // upload list alone cannot establish reachability or tenant locality.
   auto prior = co_await baseReferences(storage, graph, base);
-  std::vector<CodeObject> introduced;
+  std::map<std::string, CodeObject> verified;
   auto pending = graph.references(edit.manifest);
-  std::set<std::string> checked;
   while (!pending.empty()) {
     auto ref = std::move(pending.back());
     pending.pop_back();
     KJ_REQUIRE(ref.tenantId == id, "foreign content reference");
-    if (!checked.insert(key(ref)).second) continue;
+    if (verified.contains(key(ref))) continue;
     auto object = co_await storage.fetch(ref);
     KJ_REQUIRE(object.has_value() && object->content.key == ref && verifyContent(object->content),
         "missing or corrupt tenant content");
-    if (ref.kind == CodeKey::DEFINITION) {
-      KJ_REQUIRE(matchesDefinition(edit.manifest, object->content), "definition belongs to another worker or version");
-    }
     for (auto& child: graph.references(object->content)) pending.push_back(std::move(child));
-    if (prior.contains(key(ref))) continue;
-    if (object->ageMs > storage.sweepAgeMs() / 2) co_await storage.upload(object->content);
-    introduced.push_back(std::move(object->content));
+    if (!prior.contains(key(ref)) && object->ageMs > storage.sweepAgeMs() / 2) {
+      co_await storage.upload(object->content);
+    }
+    verified.emplace(key(ref), std::move(object->content));
   }
-  // Keep the verified bytes of *all* new references, including already
-  // staged objects that were not part of the caller's upload list.
+
+  // Checking each hash does not establish consistency between objects.
+  // Validate lengths (including aliases), main modules, asset flags and
+  // definition identities against the same bytes, without another GET.
+  auto fetch = [&](const CodeKey& ref) -> std::optional<CodeObject> {
+    auto it = verified.find(key(ref));
+    if (it == verified.end()) return std::nullopt;
+    return it->second;
+  };
+  KJ_REQUIRE(!validateContent(edit.manifest, limits, fetch), "invalid tenant content graph or manifest");
+  std::vector<CodeObject> introduced;
+  for (auto& [name, object]: verified) {
+    if (!prior.contains(name)) introduced.push_back(std::move(object));
+  }
   co_return introduced;
 }
 
@@ -579,7 +588,7 @@ kj::Promise<std::optional<LateRevision>> TenantStore::State::write(const std::st
     auto mode = retry ? Preparation::RETRY : preparation;
     for (;;) {
       auto start = s.storage.monotonicMs();
-      auto added = co_await stage(s.storage, s.graph, base, proposal);
+      auto added = co_await stage(s.storage, s.graph, base, proposal, s.limits);
       co_await registerNew(s.storage, s.namespaces, base, proposal, mode);
       if (!retry) {
         pending.addedContent = std::move(added);

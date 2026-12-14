@@ -10,21 +10,9 @@
 #include <stdexcept>
 #include <utility>
 
-// Only the test binary supplies these collaborators. The control library
-// uses the ordinary manifest, hostname and change-list contracts.
+// Claims and change publication are isolated here. Content fixtures and
+// validation use the same manifest codec as the control library.
 namespace coworkerd::state {
-bool verifyContent(const CodeObject& object) {
-  return sha256Hex(object.bytes) == object.key.hash;
-}
-
-bool matchesDefinition(const Manifest& m, const CodeObject& object) {
-  auto worker = m.workers.find("worker");
-  if (worker == m.workers.end() || m.tenantId != object.key.tenantId) return false;
-  auto label = object.bytes == "definition" ? "v" : object.bytes == "old definition" ? "old" : object.bytes;
-  auto it = worker->second.versions.find(label);
-  return it != worker->second.versions.end() && it->second.definitionHash == object.key.hash;
-}
-
 bool ownsHostname(const Claim& claim, const Manifest& m) {
   auto it = m.hostnames.find(claim.hostname);
   return m.status == "active" && m.tenantId == claim.tenantId && it != m.hostnames.end() &&
@@ -87,12 +75,27 @@ kj::Exception fails(kj::Promise<T> request, kj::WaitScope& wait) {
 const std::string writerId(16, 'a'), secondId(16, 'b');
 const std::string nsId(64, 'c');
 const std::string host = "app.example";
-const std::string definitionHash = sha256Hex("definition");
+CodeObject makeDefinition(const CodeObject& directory, std::string label = "v", bool assets = false,
+    std::string main = "entry") {
+  VersionDefinition version;
+  version.compatibilityDate = "2025-01-01";
+  version.versionId = label;
+  version.mainModule = main;
+  version.contentHash = directory.key.hash;
+  version.assets = assets;
+  return definition(directory.key.tenantId, "worker", version);
+}
+
+const auto script = module("a", "test");
+const auto directory = package("a", {{{"entry", "esm", script.key.hash, script.bytes.size()}}});
+const auto root = makeDefinition(directory);
+const auto definitionHash = root.key.hash;
 
 Manifest initial(std::string id, uint64_t revision = 1) {
   Manifest m{};
   m.tenantId = std::move(id);
   m.status = "active";
+  m.deletion = "null";
   m.writer = secondId;
   m.revision = revision;
   return m;
@@ -109,6 +112,8 @@ struct BucketFacts {
   std::map<std::string, std::map<uint64_t, Claim>> claims;
   std::map<std::string, Change> changes;
   uint64_t computations = 0;
+
+  void put(const CodeObject& o) { content[key(o.key)] = o.bytes; }
 
   void seed(Manifest m) {
     registrations.insert(m.tenantId);
@@ -426,19 +431,15 @@ struct ChangesLog final: ChangeStore {
 };
 
 struct Graph final: ContentGraph {
-  std::map<std::string, std::vector<CodeKey>> edges;
+  ManifestContentGraph real;
+  std::map<std::string, std::vector<CodeKey>> overrides;
   std::vector<CodeKey> references(const Manifest& m) const override {
-    std::vector<CodeKey> roots;
-    for (auto& [name, worker]: m.workers) {
-      if (worker.active) roots.push_back({m.tenantId, CodeKey::DEFINITION, worker.active->definitionHash});
-      for (auto& [label, v]: worker.versions) roots.push_back({m.tenantId, CodeKey::DEFINITION, v.definitionHash});
-    }
-    return roots;
+    return real.references(m);
   }
   std::vector<CodeKey> references(const CodeObject& object) const override {
-    auto it = edges.find(key(object.key));
-    if (it == edges.end()) return {};
-    return it->second;
+    auto it = overrides.find(key(object.key));
+    if (it != overrides.end()) return it->second;
+    return real.references(object);
   }
 };
 
@@ -671,7 +672,7 @@ void pages(kj::WaitScope& wait) {
 Revision addVersion(const Manifest& base) {
   Revision r{base};
   r.manifest.workers["worker"].versions["v"] = {definitionHash, base.revision + 1};
-  r.content.push_back({{base.tenantId, CodeKey::DEFINITION, definitionHash}, "definition"});
+  r.content = {root, directory, script};
   return r;
 }
 
@@ -759,14 +760,14 @@ void rejects(kj::WaitScope& wait) {
     auto source = std::string(64, 'd');
     auto& db = r.manifest.databases.at("db");
     db.status = "restoring";
-    db.restore = RestoreIntent{source, int64_t{8}, {}};
+    db.restore = RestoreIntent{source, int64_t{8}, {std::string(64, 'a'), 0, 1, 1, std::string(64, 'f')}};
     b.namespaces[source] = {source, "b", NamespaceRegistration::DATABASE, 1024, 8};
   });
   reject([](auto& b, auto& r) {
     auto source = std::string(64, 'd');
     auto& db = r.manifest.databases.at("db");
     db.status = "restoring";
-    db.restore = RestoreIntent{source, int64_t{8}, {}};
+    db.restore = RestoreIntent{source, int64_t{8}, {std::string(64, 'a'), 0, 1, 1, std::string(64, 'f')}};
     b.namespaces[source] = {source, "a", NamespaceRegistration::DATABASE, 1024, 8};
     b.deletedNamespaces.insert(source);
   });
@@ -776,7 +777,7 @@ void rejects(kj::WaitScope& wait) {
 
   BucketFacts b;
   b.seed(initial("a"));
-  b.content[key(CodeKey{"b", CodeKey::DEFINITION, definitionHash})] = "definition";
+  b.content[key(CodeKey{"b", CodeKey::DEFINITION, definitionHash})] = root.bytes;
   Client c(b);
   fails(c.commit("a", [](auto& m) {
     auto r = addVersion(m);
@@ -866,77 +867,94 @@ void readOnlyManifest(kj::WaitScope& wait) {
 }
 
 void contentClosure(kj::WaitScope& wait) {
-  CodeKey definition{"a", CodeKey::DEFINITION, definitionHash};
-  CodeKey package{"a", CodeKey::PACKAGE, sha256Hex("package")};
-  CodeKey module{"a", CodeKey::MODULE, sha256Hex("module")};
-  CodeKey asset{"a", CodeKey::MODULE, sha256Hex("asset")};
-  // Only the new graph crosses the tenant boundary. A separate check
-  // while walking the base cannot prevent this fetch.
-  {
+  auto asset = module("a", "asset");
+  PackageContents contents{{{"entry", "esm", script.key.hash, 4}, {"alias", "text", script.key.hash, 4}}};
+  contents.assets.push_back({"/asset", asset.key.hash, "text/plain", asset.bytes.size()});
+  auto dir = package("a", contents);
+  auto def = makeDefinition(dir, "v", true);
+  auto other = CodeKey{"b", CodeKey::MODULE, asset.key.hash};
+  for (unsigned fault = 0; fault < 5; ++fault) {
     BucketFacts b;
-    b.seed(initial("a"));
+    auto base = initial("a");
+    base.workers["worker"].versions["v"] = {def.key.hash, 1};
+    b.seed(base);
+    for (auto& object: {def, dir, script, asset}) b.put(object);
     Client c(b);
-    CodeKey other{"b", CodeKey::MODULE, asset.hash};
-    c.graph.edges[key(definition)] = {package};
-    c.graph.edges[key(package)] = {other};
-    b.content = {{key(package), "package"}, {key(other), "asset"}};
-    fails(c.commit("a", addVersion), wait);
-    check(b.history.at("a").size() == 1 && c.io.count(key(other)) == 0, "fetched foreign asset in new version");
-  }
-  for (int fault = 0; fault < 5; ++fault) {
-    BucketFacts b;
-    b.seed(addVersion(initial("a")).manifest);
-    Client c(b);
-    c.graph.edges[key(definition)] = {package};
-    c.graph.edges[key(package)] = {module, asset, module};
-    b.content = {{key(definition), "definition"}, {key(package), "package"},
-        {key(module), "module"}, {key(asset), "asset"}};
     switch (fault) {
-      case 1: b.content.erase(key(package)); break;
-      case 2: b.content[key(module)] = "corrupt"; break;
-      case 3: b.content.erase(key(asset)); break;
+      case 1: b.content.erase(key(dir.key)); break;
+      case 2: b.content[key(script.key)] = "corrupt"; break;
+      case 3: b.content.erase(key(asset.key)); break;
       case 4:
-        c.graph.edges[key(package)][1].tenantId = "b";
-        b.content[key(c.graph.edges[key(package)][1])] = "asset";
+        c.graph.overrides[key(dir.key)] = {script.key, other};
+        b.content[key(other)] = asset.bytes;
         break;
     }
     if (fault) {
       fails(c.commit("a", append("change")), wait);
-      check(b.history["a"].size() == 1 && c.io.count(key(CodeKey{"b", CodeKey::MODULE, asset.hash})) == 0,
+      check(b.history["a"].size() == 1 && c.io.count(key(other)) == 0,
           "accepted incomplete graph or fetched a foreign key");
     } else {
       c.commit("a", append("change")).wait(wait);
-      check(c.io.count(key(module)) == 1 && c.io.count(key(asset)) == 1, "omitted or repeated a leaf");
+      check(c.io.count(key(script.key)) == 1 && c.io.count(key(asset.key)) == 1, "omitted or repeated a leaf");
+    }
+  }
+  BucketFacts b;
+  b.seed(initial("a"));
+  Client c(b);
+  c.graph.overrides[key(directory.key)] = {other};
+  b.content[key(other)] = asset.bytes;
+  fails(c.commit("a", addVersion), wait);
+  check(b.history.at("a").size() == 1 && c.io.count(key(other)) == 0, "fetched foreign asset in new version");
+}
+
+void inconsistentGraph(kj::WaitScope& wait) {
+  enum Fault { NONE, SHORT, ALIAS, TEXT, MISSING_MAIN, ASSETS };
+  for (auto fault: {NONE, SHORT, ALIAS, TEXT, MISSING_MAIN, ASSETS}) {
+    BucketFacts b;
+    b.seed(initial("a"));
+    Client c(b);
+    PackageContents contents{{{"entry", "esm", script.key.hash, 4}}};
+    if (fault == SHORT) contents.modules.front().bytes = 3;
+    if (fault == TEXT) contents.modules.front().type = "text";
+    if (fault == ALIAS) contents.assets.push_back({"/alias", script.key.hash, "text/plain", 3});
+    auto dir = package("a", contents);
+    auto def = makeDefinition(dir, "v", fault == ALIAS || fault == ASSETS,
+        fault == MISSING_MAIN ? "absent" : "entry");
+    for (auto& part: {def, dir, script}) check(verifyContent(part), "invalid individual fixture hash");
+    auto request = c.commit("a", [&](const Manifest& base) {
+      Revision r{base};
+      r.manifest.workers["worker"].versions["v"] = {def.key.hash, 2};
+      r.content = {def, dir, script};
+      return r;
+    });
+    if (fault == NONE) {
+      check(request.wait(wait).revision == 2, "rejected a consistent package");
+    } else {
+      fails(kj::mv(request), wait);
+      check(b.history.at("a").size() == 1 && b.changes.empty(), "committed inconsistent package metadata");
     }
   }
 }
 
 void renewOldContent(kj::WaitScope& wait) {
-  CodeKey definition{"a", CodeKey::DEFINITION, definitionHash};
-  CodeKey package{"a", CodeKey::PACKAGE, sha256Hex("package")};
-  CodeKey module{"a", CodeKey::MODULE, sha256Hex("module")};
-  CodeKey shared{"a", CodeKey::MODULE, sha256Hex("shared")};
+  auto shared = module("a", "shared");
+  auto oldDir = package("a", {{{"entry", "esm", shared.key.hash, shared.bytes.size()}}});
+  auto old = makeDefinition(oldDir, "old");
+  auto dir = package("a", {{{"entry", "esm", script.key.hash, 4},
+                             {"shared", "text", shared.key.hash, shared.bytes.size()}}});
+  auto def = makeDefinition(dir);
   for (bool missingAge: {false, true}) {
     BucketFacts b;
     b.seed(initial("a"));
     Client c(b);
-    auto retained = CodeKey{"a", CodeKey::DEFINITION, sha256Hex("old definition")};
-    auto oldPackage = CodeKey{"a", CodeKey::PACKAGE, sha256Hex("old package")};
-    b.history["a"][1].workers["worker"].versions["old"] = {retained.hash, 1};
-    c.graph.edges[key(retained)] = {oldPackage};
-    c.graph.edges[key(oldPackage)] = {shared};
+    b.history["a"][1].workers["worker"].versions["old"] = {old.key.hash, 1};
     c.storage.missingAge = missingAge;
     c.storage.minimumAge = 201;
-    b.content = {{key(definition), "definition"}, {key(package), "package"},
-        {key(module), "module"}, {key(shared), "shared"}};
-    b.ages = {{key(definition), 100}, {key(package), 30}, {key(module), 101}, {key(shared), 201}};
-    b.content[key(retained)] = "old definition";
-    b.content[key(oldPackage)] = "old package";
-    c.graph.edges[key(definition)] = {package};
-    c.graph.edges[key(package)] = {module, shared};
-    auto useStored = [](auto& base) {
-      auto r = addVersion(base);
-      r.content.clear();
+    for (auto& object: {old, oldDir, shared, def, dir, script}) b.put(object);
+    b.ages = {{key(def.key), 100}, {key(dir.key), 30}, {key(script.key), 101}, {key(shared.key), 201}};
+    auto useStored = [&](auto& base) {
+      Revision r{base};
+      r.manifest.workers["worker"].versions["v"] = {def.key.hash, base.revision + 1};
       return r;
     };
     if (missingAge) {
@@ -946,55 +964,54 @@ void renewOldContent(kj::WaitScope& wait) {
     }
     unsigned renewals = 0;
     c.io.before = [&](auto& op) {
-      if (op.write && op.name == key(module)) ++renewals;
+      if (op.write && op.name == key(script.key)) ++renewals;
       if (op.write && op.name == key(ManifestKey{"a", 2})) {
-        check(renewals == 1 && b.ages.at(key(module)) == 0 && b.content.at(key(module)) == "module",
+        check(renewals == 1 && b.ages.at(key(script.key)) == 0 && b.content.at(key(script.key)) == script.bytes,
             "did not refresh stored bytes before create");
         auto concurrent = b.history.at("a").at(1);
         concurrent.revision = 2;
         b.seed(concurrent);
-        b.ages[key(module)] = 150;
+        b.ages[key(script.key)] = 150;
       }
     };
     c.commit("a", useStored).wait(wait);
-    check(renewals == 2 && b.ages.at(key(shared)) == 201 && b.ages.at(key(definition)) == 100,
+    check(renewals == 2 && b.ages.at(key(shared.key)) == 201 && b.ages.at(key(def.key)) == 100,
         "refresh missed conflict or renewed referenced or young content");
   }
 
   BucketFacts b;
   b.seed(initial("a"));
   Client c(b);
-  b.content[key(definition)] = "definition";
-  b.ages[key(definition)] = 50;
+  for (auto& object: {root, directory, script}) b.put(object);
+  b.ages[key(root.key)] = 50;
   c.commit("a", [](auto& base) {
     auto r = addVersion(base);
     r.content.clear();
     return r;
   }).wait(wait);
-  check(b.ages.at(key(definition)) == 50, "refreshed at exactly half the sweep age");
+  check(b.ages.at(key(root.key)) == 50, "refreshed at exactly half the sweep age");
 }
 
 void concurrentRefresh(kj::WaitScope& wait) {
   BucketFacts b;
   b.seed(initial("a"));
-  CodeKey shared{"a", CodeKey::PACKAGE, sha256Hex("package")};
-  b.content[key(shared)] = "package";
-  b.ages[key(shared)] = 130;
+  b.put(directory);
+  b.put(script);
+  b.ages[key(directory.key)] = 130;
   Client first(b), second(b, secondId);
   auto prepare = [&](Client& c, std::string label) {
-    CodeKey root{"a", CodeKey::DEFINITION, sha256Hex(label)};
-    b.content[key(root)] = label;
-    first.graph.edges[key(root)] = second.graph.edges[key(root)] = {shared};
+    auto def = makeDefinition(directory, label);
+    b.put(def);
     c.io.paused = true;
-    auto writing = c.commit("a", [label](auto& base) {
+    auto writing = c.commit("a", [label, hash = def.key.hash](auto& base) {
       Revision r{base};
-      r.manifest.workers["worker"].versions[label] = {sha256Hex(label), base.revision + 1};
+      r.manifest.workers["worker"].versions[label] = {hash, base.revision + 1};
       return r;
     });
     for (;;) {
       check(!writing.poll(wait), "missed a refresh");
       const auto& op = c.io.steps.back();
-      if (op.write && op.name == key(shared)) break;
+      if (op.write && op.name == key(directory.key)) break;
       c.io.resume();
     }
     return writing;
@@ -1008,7 +1025,7 @@ void concurrentRefresh(kj::WaitScope& wait) {
   d.wait(wait);
   auto latest = first.store.read("a").wait(wait);
   check(latest && latest->workers.at("worker").versions.size() == 2 &&
-      b.content.at(key(shared)) == "package" && b.ages.at(key(shared)) == 0,
+      b.content.at(key(directory.key)) == directory.bytes && b.ages.at(key(directory.key)) == 0,
       "concurrent refresh deleted or lost a version");
 }
 
@@ -1208,16 +1225,18 @@ void resumeSecondLook(kj::WaitScope& wait) {
     BucketFacts b;
     b.seed(initial("a"));
     Client c(b);
-    CodeKey root{"a", CodeKey::DEFINITION, definitionHash};
-    CodeKey reused{"a", CodeKey::MODULE, sha256Hex("reused")};
-    c.graph.edges[key(root)] = {reused};
-    b.content[key(reused)] = "reused";
+    auto reused = script.key;
+    b.put(script);
     c.io.before = [&](auto& op) {
       if (!op.write && op.name == key(reused) && b.history.at("a").contains(2)) KJ_FAIL_REQUIRE("second look lost");
     };
     std::optional<Publication> attempt;
-    fails(c.store.commit("a", deploy, attempt), wait);
-    check(attempt->confirmed && attempt->addedContent.size() == 2 && attempt->addedRegistrations.size() == 1,
+    fails(c.store.commit("a", [](auto& base) {
+      auto r = deploy(base);
+      r.content.pop_back();  // Reuse the existing leaf.
+      return r;
+    }, attempt), wait);
+    check(attempt->confirmed && attempt->addedContent.size() == 3 && attempt->addedRegistrations.size() == 1,
         "did not retain new references across confirmation");
     auto later = b.history.at("a").at(2);
     later.note = "other edit";
@@ -1230,7 +1249,7 @@ void resumeSecondLook(kj::WaitScope& wait) {
     c.io.before = nullptr;
     fails(c.store.commit("a", [](auto&) -> Revision { KJ_UNREACHABLE; }, attempt), wait);
     auto& result = b.history.at("a").rbegin()->second;
-    check(result.note == "other edit" && b.content.at(key(reused)) == "reused" && b.claims[host].empty() &&
+    check(result.note == "other edit" && b.content.at(key(reused)) == script.bytes && b.claims[host].empty() &&
         (replace ? result.databases.at("db").id == std::string(64, 'f') : result.databases.empty()),
         "retry needed the pruned base or removed a replacement");
   }
@@ -1337,22 +1356,21 @@ void restoreAfterCommit(kj::WaitScope& wait) {
   BucketFacts b;
   b.seed(initial("a"));
   Client c(b);
-  CodeKey root{"a", CodeKey::DEFINITION, definitionHash};
-  CodeKey package{"a", CodeKey::PACKAGE, sha256Hex("package")};
-  CodeKey asset{"a", CodeKey::MODULE, sha256Hex("asset")};
-  c.graph.edges[key(root)] = {package};
-  c.graph.edges[key(package)] = {asset};
-  b.content[key(package)] = "package";
-  b.content[key(asset)] = "asset";
+  b.put(directory);
+  b.put(script);
   c.storage.afterCreate = [&] { b.content.clear(); };
   c.io.before = [&](auto& op) {
     if (op.write && op.name == hostnamePrefix(host)) {
-      check(b.content.at(key(root)) == "definition" && b.content.at(key(package)) == "package" &&
-          b.content.at(key(asset)) == "asset", "announced before restoring missing content");
+      check(b.content.at(key(root.key)) == root.bytes && b.content.at(key(directory.key)) == directory.bytes &&
+          b.content.at(key(script.key)) == script.bytes, "announced before restoring missing content");
     }
   };
-  c.commit("a", deploy).wait(wait);
-  check(b.content.size() == 3, "post-commit check missed a staged asset");
+  c.commit("a", [](auto& base) {
+    auto r = deploy(base);
+    r.content.resize(1);
+    return r;
+  }).wait(wait);
+  check(b.content.size() == 3, "post-commit check missed a staged module");
 }
 
 void conflicts(kj::WaitScope& wait) {
@@ -1363,9 +1381,9 @@ void conflicts(kj::WaitScope& wait) {
     if (step.write && step.name == key(ManifestKey{"a", 2})) {
       auto other = initial("a", 2);
       other.quotas.versionsPerWorker = 1;
-      CodeKey ref{"a", CodeKey::DEFINITION, sha256Hex("first")};
-      b.content[key(ref)] = "first";
-      other.workers["worker"].versions["first"] = {ref.hash, 2};
+      auto first = makeDefinition(directory, "first");
+      b.put(first);
+      other.workers["worker"].versions["first"] = {first.key.hash, 2};
       b.history["a"].emplace(2, other);
     }
   };
@@ -2368,7 +2386,7 @@ void stopAtEveryOperation(kj::WaitScope& wait) {
     check(m.revision == b.history.at("a").size(), "partial write visible");
     if (m.revision == 2) {
       check(m.databases.at("db").id == nsId && m.hostnames.at(host) == HostnamePair{"request", 1} &&
-          b.namespaces.contains(nsId) && b.content.size() == 1, "torn revision");
+          b.namespaces.contains(nsId) && b.content.size() == 3, "torn revision");
     }
     if (!at.write || !writer.io.deliverLate) continue;
     if (at.name == key(ManifestKey{"a", 2}) || at.name == hostnamePrefix(host) ||
@@ -2405,6 +2423,7 @@ int main() {
   firstRevision(wait);
   writerChecks(wait);
   readOnlyManifest(wait);
+  inconsistentGraph(wait);
   contentClosure(wait);
   renewOldContent(wait);
   restoreAfterCommit(wait);
