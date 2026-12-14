@@ -24,31 +24,61 @@ DeploymentProgress::DeploymentProgress(state::Cursor heads): positions(std::move
 RefreshTicket DeploymentProgress::begin(const std::string& tenant) {
   auto& entry = loaded[tenant];
   entry.pending = true;
+  entry.changed = {};
   entry.ticket = ++lastTicket;
   return {tenant, entry.ticket};
 }
 
-bool DeploymentProgress::finish(const RefreshTicket& read, Tenant& serving, Tenant candidate) {
+Tenant DeploymentProgress::current(const std::string& tenant) const {
+  auto it = loaded.find(tenant);
+  return it == loaded.end() ? nullptr : it->second.serving;
+}
+
+bool DeploymentProgress::ChangedKeys::affects(const LoadedTenant& view) const {
+  if (hosts.empty() && namespaces.empty()) return false;
+  // A manifest hostname can depend on a checked miss as well as a hit.
+  for (const auto& [host, pair] : view.manifest.hostnames) {
+    if (hosts.contains(host)) return true;
+  }
+  for (const auto& claim : view.verified) {
+    if (hosts.contains(claim.hostname)) return true;
+  }
+  if (namespaces.empty()) return false;
+  for (const auto& [name, worker] : view.manifest.workers) {
+    for (const auto& [binding, ns] : worker.namespaces) {
+      if (namespaces.contains(ns.id)) return true;
+    }
+  }
+  for (const auto& [name, db] : view.manifest.databases) {
+    if (namespaces.contains(db.id)) return true;
+  }
+  return false;
+}
+
+bool DeploymentProgress::finish(const RefreshTicket& read, Tenant candidate) {
   auto it = loaded.find(read.tenant);
-  if (it == loaded.end() || read.serial == 0 || it->second.ticket != read.serial) return false;
+  if (it == loaded.end() || read.serial == 0) return false;
   auto& entry = it->second;
-  entry.ticket = 0;
   const auto revision = candidate ? candidate->manifest.revision : 0;
-  // A verified deleting revision is terminal even if a later change
-  // has raised the required revision for an active installation.
+  // Tenant IDs are never reused. Even a superseded read can prove
+  // deletion while its replacement times out.
   if (revision > entry.installed && candidate->manifest.tenantId == read.tenant &&
       candidate->manifest.status == "deleting") {
-    evict(read.tenant, serving);
+    evict(read.tenant);
     return false;
   }
+  if (entry.ticket != read.serial) return false;
+  entry.ticket = 0;
+  auto changed = std::exchange(entry.changed, {});
   if (!revision || candidate->manifest.tenantId != read.tenant || candidate->manifest.status != "active" ||
-      revision < entry.required || revision < entry.installed) {
+      revision < entry.required || revision < entry.installed || changed.affects(*candidate)) {
     // A failed first load leaves nothing in the catalog. A failed refresh
     // must still block confirmation for the version that remains installed.
     if (entry.installed == 0) loaded.erase(it);
     return false;
   }
   // Keep the displaced reference alive until bookkeeping is complete.
+  auto& serving = entry.serving;
   serving.swap(candidate);
   // After the swap candidate holds the previous view. A pending claim
   // can be completed by another writer without a new tenant revision.
@@ -60,12 +90,12 @@ bool DeploymentProgress::finish(const RefreshTicket& read, Tenant& serving, Tena
   return true;
 }
 
-void DeploymentProgress::evict(const std::string& tenant, Tenant& serving) {
+void DeploymentProgress::evict(const std::string& tenant) {
   auto it = loaded.find(tenant);
   if (it == loaded.end()) return;
   if (it->second.installed != 0) localChange();
-  loaded.erase(it);
-  serving.reset();
+  // Detach the entry before releasing its serving snapshot.
+  loaded.extract(it);
 }
 
 std::optional<std::vector<RefreshTicket>> DeploymentProgress::apply(
@@ -81,17 +111,32 @@ std::optional<std::vector<RefreshTicket>> DeploymentProgress::apply(
   // Coalesce multiple writers' changes to the same resident tenant.
   // A gap also invalidates first loads that have not returned yet.
   std::map<std::string, uint64_t> refresh;
-  const bool affected = complete->recheckLoaded ||
-      std::any_of(complete->entries.begin(), complete->entries.end(), [](const auto& change) {
-        return !change.claimedHostnames.empty() || !change.deletedNamespaces.empty();
-      });
-  if (affected) {
+  ChangedKeys keys;
+  for (const auto& change : complete->entries) {
+    keys.hosts.insert(change.claimedHostnames.begin(), change.claimedHostnames.end());
+    keys.namespaces.insert(change.deletedNamespaces.begin(), change.deletedNamespaces.end());
+  }
+  if (complete->recheckLoaded || !keys.hosts.empty() || !keys.namespaces.empty()) {
     if (!invalidate || !invalidate(*complete)) return std::nullopt;
-    // An unfinished read may depend on an answer we just invalidated.
-    // We cannot know its dependencies until it returns. Reissue only
-    // outstanding reads, except on a gap which rechecks all residents.
-    for (const auto& [id, entry] : loaded) {
-      if (complete->recheckLoaded || entry.ticket) refresh.emplace(id, entry.required);
+    auto forget = [&](const state::Claim& claim) {
+      return complete->recheckLoaded || keys.hosts.contains(claim.hostname);
+    };
+    for (auto& [id, entry] : loaded) {
+      // Clear checked ownership even for an idle tenant whose own
+      // change has not arrived. Preserve previously admitted snapshots.
+      auto& slot = entry.serving;
+      if (slot && std::any_of(slot->verified.begin(), slot->verified.end(), forget)) {
+        auto next = std::make_shared<LoadedTenant>(*slot);
+        std::erase_if(next->verified, forget);
+        slot = std::move(next);
+      }
+      if (complete->recheckLoaded) {
+        refresh.emplace(id, entry.required);
+      } else if (entry.ticket) {
+        // Only the returning view can tell us which keys it used.
+        entry.changed.hosts.insert(keys.hosts.begin(), keys.hosts.end());
+        entry.changed.namespaces.insert(keys.namespaces.begin(), keys.namespaces.end());
+      }
     }
     localChange();
   }

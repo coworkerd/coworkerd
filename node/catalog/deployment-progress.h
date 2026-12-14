@@ -8,6 +8,7 @@
 #include <functional>
 #include <map>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <vector>
@@ -49,7 +50,7 @@ WaitDecision deploymentWait(const state::ChangeKey&, const std::string& tenant,
 
 // Single event loop. Register even a first load before starting its read.
 // Keep the verified candidate private until finish. A newer ticket
-// supersedes every earlier read of that id.
+// supersedes earlier active replies, never a verified newer deletion.
 // After an abandoned first load start a fresh latest-state read on retry.
 // A failed refresh of an installed tenant retains its pending requirement.
 struct RefreshTicket {
@@ -62,15 +63,16 @@ public:
   explicit DeploymentProgress(state::Cursor heads = {});
   const state::Cursor& through() const { return positions; }
   RefreshTicket begin(const std::string& tenant);
-  // Pass the catalog's live slot for this tenant and the staged result
-  // (null on failure). Only finish publishes. Checking the ticket, swapping
-  // the serving pointer and recording progress cannot yield or call out.
-  // True means an active view was installed. Pass a verified deleting
-  // revision on the current ticket to evict synchronously (returns false).
-  // For a confirmed permanent mark call evict directly. A timeout or
-  // rejected candidate leaves the resident serving.
-  bool finish(const RefreshTicket&, Tenant& serving, Tenant candidate);
-  void evict(const std::string& tenant, Tenant& serving);
+  // Use current for each new admission. The adapter owns the live slot.
+  // Already admitted requests keep a snapshot across changes and eviction.
+  Tenant current(const std::string& tenant) const;
+  // Pass a verified result, or null on failure. Only an active installation
+  // returns true. Publication and bookkeeping cannot yield or call out.
+  // A newer same-tenant deletion is terminal even on a superseded read.
+  // For a permanent deletion mark call evict directly. Retry a failed
+  // load, including one with stale dependencies, with a fresh begin.
+  bool finish(const RefreshTicket&, Tenant candidate);
+  void evict(const std::string& tenant);
 
   // Capture before a read. A revision of the local cursor, including
   // retirements, distinguishes a late reply even if the cursor repeats.
@@ -85,9 +87,11 @@ public:
   // Deliver each writer separately when invalidation may stall. For
   // claims, namespace deletions and gaps, invalidate must synchronously
   // forget affected answers (including misses) and fence cache fills
-  // outside this adapter. Do not reenter. False leaves the cursor in
-  // place. Retry from through() while other writers continue. On success
-  // apply also supersedes outstanding tenant reads before reporting.
+  // outside this adapter. The hook may inspect the pre-apply state
+  // (including summary) but must not mutate this adapter. False leaves
+  // the cursor in place. Retry from through() while other writers continue.
+  // Before advancing, forget checked claims and fence returning candidates
+  // by their dependencies. Gaps require a full recheck.
   std::optional<std::vector<RefreshTicket>> apply(
       uint64_t version, const std::optional<state::Changes>& complete,
       const std::optional<state::Cursor>& observedHeads = std::nullopt,
@@ -108,7 +112,13 @@ public:
       size_t maxPending, size_t remainingBytes, const LoadedStats& stats) const;
 
 private:
+  struct ChangedKeys {
+    std::set<std::string> hosts, namespaces;
+    bool affects(const LoadedTenant&) const;
+  };
   struct Entry {
+    Tenant serving;
+    ChangedKeys changed;  // only while the current read is outstanding
     uint64_t installed = 0, required = 0, ticket = 0;
     bool pending = true;
   };
