@@ -114,11 +114,14 @@ void records() {
   } catch (const std::invalid_argument&) {}
 }
 
-// Different proposals have different bytes even when both are deleting.
+// Seeded history uses computation zero. New proposals take a fresh
+// deterministic stand-in for the random computation id, even on one writer.
 struct Revision {
-  int computation;
+  int writer;
+  unsigned computation;
   bool deleting;
-  Revision(int computation = 0, bool deleting = false): computation(computation), deleting(deleting) {}
+  Revision(int writer = 0, unsigned computation = 0, bool deleting = false)
+      : writer(writer), computation(computation), deleting(deleting) {}
   bool operator==(const Revision&) const = default;
 };
 
@@ -130,12 +133,17 @@ struct Row {
   int visible() const {
     if (deleted || revisions.empty()) return 0;
     auto& head = revisions.rbegin()->second;
-    return head.deleting ? 0 : head.computation;
+    return head.deleting ? 0 : head.writer;
   }
   bool clean() const {
     return revisions.empty() && !credentials && !content && !hint;
   }
 };
+
+using Kind = NamespaceRegistration::Kind;
+std::string namespaceId(char digit) {
+  return std::string(64, digit);
+}
 
 struct Bucket {
   std::map<std::string, Row> rows;
@@ -143,11 +151,22 @@ struct Bucket {
   std::vector<std::string> purged;
   std::vector<std::string> claims;
   unsigned changes = 0;
+  unsigned computations = 0;
+  Revision compute(int writer, bool deleting) {
+    return {writer, ++computations, deleting};
+  }
   struct Namespace {
     std::string tenant;
+    Kind kind;
     bool marked, data, uploading;
   };
   std::map<std::string, Namespace> namespaces;
+  std::map<std::string, std::set<std::string>> mapped, completed;
+  std::string mapNamespace(std::string tenant, Kind kind, std::string id) {
+    namespaces[id] = {tenant, kind, false, true, true};
+    mapped[tenant].insert(id);
+    return id;
+  }
 };
 
 enum class Op: char {
@@ -166,7 +185,7 @@ struct Store final: TenantRegistry {
   std::optional<Op> delay, lose;
   bool inFlight = false;
   std::optional<std::string> registrationBytes, deletionBytes;
-  Revision proposal{writer};
+  Revision proposal;
   std::function<DeletedTenantPage(std::string, uint32_t)> page;
   std::function<TenantNamespacePage(std::string, uint32_t)> namespacePage;
   bool paused = false;
@@ -248,7 +267,7 @@ struct Store final: TenantRegistry {
     co_return count;
   }
   kj::Promise<bool> initialManifest(std::string id, InitialState state) override {
-    proposal = Revision{writer, state == InitialState::DELETING};
+    proposal = bucket.compute(writer, state == InitialState::DELETING);
     co_await visit(Op::CREATE);
     bool created = write(Op::CREATE, [this, id, value = proposal] {
       auto& row = bucket.rows[id];
@@ -280,9 +299,10 @@ struct Store final: TenantRegistry {
     auto& row = bucket.rows[id];
     if (!row.visible()) co_return;
     auto next = row.revisions.rbegin()->first + 1;
-    write(Op::STOP, [this, id, next] {
+    auto value = bucket.compute(writer, true);
+    write(Op::STOP, [this, id, next, value] {
       auto& revisions = bucket.rows[id].revisions;
-      if (!revisions.emplace(next, Revision{writer, true}).second) return false;
+      if (!revisions.emplace(next, value).second) return false;
       if (bucket.manifest) markTenantDeleting(*bucket.manifest);
       return true;
     });
@@ -294,6 +314,13 @@ struct Store final: TenantRegistry {
     ns.data = false;
     bucket.purged.push_back(name);
   }
+  void finishMapping(const std::string& tenant, const std::string& name, Kind kind) {
+    finishNamespace(name);
+    const auto& ns = bucket.namespaces.at(name);
+    check(ns.tenant == tenant && ns.kind == kind && ns.marked && !ns.uploading && !ns.data,
+        "removed mapping before namespace cleanup");
+    bucket.completed[tenant].insert(name);
+  }
   kj::Promise<void> deleteNamespaces(std::string id) override {
     co_await visit(Op::NAMESPACES);
     check(!bucket.rows[id].visible(), "namespace cleanup on a live tenant");
@@ -301,11 +328,11 @@ struct Store final: TenantRegistry {
     auto& m = *bucket.manifest;
     check(m.tenantId == id && m.status == "deleting" && m.hostnames.empty(), "tenant still serving");
     for (auto& [name, worker]: m.workers) {
-      for (auto& [className, ns]: worker.namespaces) finishNamespace(ns.id);
+      for (auto& [className, ns]: worker.namespaces) finishMapping(id, ns.id, Kind::CLASS);
       worker.namespaces.clear();
       if (lose == Op::FIRST_CLASS) coworkerd::failStorage("stopped between namespace deletions");
     }
-    for (auto& [name, db]: m.databases) finishNamespace(db.id);
+    for (auto& [name, db]: m.databases) finishMapping(id, db.id, Kind::DATABASE);
     m.databases.clear();
     if (after) after(Op::NAMESPACES);
     KJ_REQUIRE(lose != Op::NAMESPACES, "lost namespace reply");
@@ -316,7 +343,8 @@ struct Store final: TenantRegistry {
     TenantNamespacePage result;
     auto i = bucket.namespaces.upper_bound(cursor);
     while (i != bucket.namespaces.end() && result.registrations.size() < limit) {
-      result.registrations.push_back({i->first, i->second.tenant, NamespaceRegistration::DATABASE, 1024, 0});
+      auto& ns = i->second;
+      result.registrations.push_back({i->first, ns.tenant, ns.kind, 1024, 0});
       cursor = i++->first;
     }
     if (i != bucket.namespaces.end()) result.continuation = cursor;
@@ -324,8 +352,10 @@ struct Store final: TenantRegistry {
   }
   kj::Promise<void> revisitNamespace(NamespaceRegistration record) override {
     co_await visit(Op::REVISIT);
+    key(NamespaceKey{record.namespaceId, false});
     auto& ns = bucket.namespaces.at(record.namespaceId);
-    check(ns.tenant == record.tenantId && bucket.rows[ns.tenant].deleted, "revisited a live namespace");
+    check(ns.kind == record.kind && ns.tenant == record.tenantId && bucket.rows[ns.tenant].deleted,
+        "wrong namespace registration or live tenant");
     if (ns.marked || ns.data || ns.uploading) finishNamespace(record.namespaceId);
   }
   kj::Promise<void> removeCredentials(std::string id) override {
@@ -334,10 +364,10 @@ struct Store final: TenantRegistry {
       check(bucket.manifest->databases.empty(), "credentials removed before databases");
       for (auto& [name, worker]: bucket.manifest->workers)
         check(worker.namespaces.empty(), "credentials removed before classes");
-      for (auto& [name, ns]: bucket.namespaces) {
-        if (ns.tenant == id) check(ns.marked && !ns.uploading && !ns.data, "unfinished namespace before credentials");
-      }
     }
+    // Late writes can already have arrived. Only the mapped namespaces
+    // needed to finish §9 step 4 before their entries were removed.
+    check(bucket.completed[id] == bucket.mapped[id], "missing cleanup evidence before credentials");
     write(Op::CREDENTIALS, [this, id] {
       bucket.rows[id].credentials = false;
       return true;
@@ -558,18 +588,27 @@ void recoveryTargets(kj::WaitScope& wait) {
     Store s(b);
     s.draws = {"chosen", "spare"};
     auto& row = b.rows["chosen"];
-    if (outcome != Outcome::SLOW) s.lose = Op::CREATE;
+    if (outcome == Outcome::ONE_SUCCESSOR) s.delay = Op::CREATE;
+    else if (outcome != Outcome::SLOW) s.lose = Op::CREATE;
     s.after = [&](Op op) {
       if (op == Op::CREATE) {
         row.revisions.emplace(2, 2);
-        if (outcome != Outcome::ONE_SUCCESSOR) row.revisions.emplace(3, 2);
+        row.revisions.emplace(3, 2);
       }
       if (op == Op::LIST && outcome == Outcome::MARKED && row.visible()) row.deleted = 3;
     };
     s.before = [&](Op op) {
-      if (op == Op::READ) row.revisions.erase(1);
-      if (op == Op::LIST && outcome == Outcome::ONE_SUCCESSOR && row.visible())
-        row.revisions.emplace(1, 3);  // Reappears between the miss and the list.
+      if (outcome == Outcome::ONE_SUCCESSOR) {
+        if (op == Op::READ) check(s.late && row.revisions.empty(), "first create was not delayed");
+        if (op == Op::LIST && s.late) {
+          // A missed its delayed create. B now commits 1 and 2.
+          row.revisions.emplace(1, b.compute(2, false));
+          row.revisions.emplace(2, b.compute(2, false));
+        }
+      } else if (op == Op::READ) {
+        check(row.revisions.contains(2) && row.revisions.contains(3), "pruned a retained revision");
+        row.revisions.erase(1);
+      }
     };
     auto result = createTenant(s, {}, 1);
     if (outcome == Outcome::MARKED)
@@ -580,6 +619,11 @@ void recoveryTargets(kj::WaitScope& wait) {
     check(s.drawn == 1 && b.rows.size() == 1 && !row.hint && !b.changes && b.claims.empty() &&
         std::ranges::count(s.trace, Op::CREATE) == 1 && std::ranges::count(s.trace, Op::LIST) == 2 &&
         s.trace.back() == Op::MARK, "redrew, recomputed, published or skipped confirmation");
+    if (outcome == Outcome::ONE_SUCCESSOR) {
+      s.late();
+      check(row.revisions.size() == 2 && row.revisions.at(1).writer == 2 && !b.changes,
+          "delayed first create replaced another writer");
+    }
   }
 }
 
@@ -587,7 +631,22 @@ void firstSlot(kj::WaitScope& wait) {
   {
     Bucket b;
     b.rows["t"].registered = 1;
-    Store a(b, 1), other(b, 2);
+    Store s(b);
+    s.delay = Op::CREATE;
+    fails(s.initialManifest("t", InitialState::DELETING), wait);
+    auto original = s.proposal;
+    s.late();
+    s.late();  // Retry delivery of the same computation.
+    check(s.readInitialManifest("t").wait(wait) == true && b.rows["t"].revisions.at(1) == original &&
+        b.computations == 1, "retry changed the proposal");
+    s.delay.reset();
+    check(!s.initialManifest("t", InitialState::DELETING).wait(wait) && s.proposal != original &&
+        s.readInitialManifest("t").wait(wait) == false, "new computation reused proposal bytes");
+  }
+  {
+    Bucket b;
+    b.rows["t"].registered = 1;
+    Store a(b, 1), other(b, 1);
     a.paused = other.paused = true;
     other.lose = Op::CREATE;
     auto winner = deleteTenant(a, "t", 2);
@@ -599,7 +658,8 @@ void firstSlot(kj::WaitScope& wait) {
     other.paused = false;
     other.resume();
     loser.wait(wait);
-    check(a.proposal.deleting && other.proposal.deleting && a.proposal != other.proposal &&
+    check(a.proposal.deleting && other.proposal.deleting && a.proposal.writer == other.proposal.writer &&
+        a.proposal.computation != other.proposal.computation &&
         std::ranges::count(other.trace, Op::READ) && !std::ranges::count(other.trace, Op::PUBLISH),
         "lost reply adopted another deleting proposal");
     a.paused = false;
@@ -625,8 +685,7 @@ void firstSlot(kj::WaitScope& wait) {
       row.revisions.emplace(2, 1);
       auto& m = b.manifest.emplace();
       m.tenantId = "t";
-      m.databases["db"].id = "n";
-      b.namespaces["n"] = {"t", false, true, true};
+      m.databases["db"].id = b.mapNamespace("t", Kind::DATABASE, namespaceId('1'));
     } else {
       // After an empty namespace pass there can be no first live revision.
       check(answer.result == Creation::ALREADY_EXISTS && !row.visible() && row.revisions.at(1).deleting,
@@ -636,8 +695,11 @@ void firstSlot(kj::WaitScope& wait) {
     deletion.resume();
     removing.wait(wait);
     check(row.deleted == 10 && row.registered == 11 && row.clean(), "deletion request timestamp");
-    if (creatorFirst) check(b.purged == std::vector<std::string>{"n"} && b.namespaces["n"].marked &&
-        !b.namespaces["n"].data && !b.namespaces["n"].uploading, "missed concurrent database");
+    if (creatorFirst) {
+      auto& ns = b.namespaces.at(namespaceId('1'));
+      check(b.purged == std::vector<std::string>{namespaceId('1')} && ns.marked && !ns.data &&
+          !ns.uploading, "missed concurrent database");
+    }
   }
 
   for (bool paged: {false, true}) {
@@ -646,9 +708,11 @@ void firstSlot(kj::WaitScope& wait) {
     // Recovery can see just the permanent facts and a registration with
     // late data. No retained manifest can identify the namespace for it.
     row = {0, 0};
-    b.namespaces = {{"data", {"t", false, true, false}}, {"upload", {"t", false, false, true}},
-        {"marked", {"t", true, false, false}}, {"empty", {"t", false, false, false}},
-        {"other", {"u", false, true, false}}};
+    auto data = namespaceId('1'), empty = namespaceId('2'), marked = namespaceId('3');
+    auto other = namespaceId('4'), upload = namespaceId('5');
+    b.namespaces = {{data, {"t", Kind::CLASS, false, true, false}},
+        {upload, {"t", Kind::DATABASE, false, false, true}}, {marked, {"t", Kind::CLASS, true, false, false}},
+        {empty, {"t", Kind::DATABASE, false, false, false}}, {other, {"u", Kind::DATABASE, false, true, false}}};
     Store restart(b);
     if (paged) sweep(restart, wait);
     else deleteTenant(restart, "t", 22).wait(wait);
@@ -658,12 +722,12 @@ void firstSlot(kj::WaitScope& wait) {
     cursor = revisitTenantNamespaces(restart, cursor, 2).wait(wait);
     check(!cursor.empty() && b.purged.size() == 2, "namespace page continuation");
     check(revisitTenantNamespaces(restart, cursor, 2).wait(wait).empty(), "namespace scan did not end");
-    check(b.purged == std::vector<std::string>{"data", "marked", "upload"} && !b.namespaces["data"].data &&
-        !b.namespaces["upload"].uploading && !b.namespaces["empty"].marked && b.namespaces["other"].data,
+    check(b.purged == std::vector<std::string>{data, marked, upload} && !b.namespaces[data].data &&
+        !b.namespaces[upload].uploading && !b.namespaces[empty].marked && b.namespaces[other].data,
         "lost late namespace or removed an orphan or neighbour");
-    b.namespaces["data"].data = true;
+    b.namespaces[data].data = true;
     check(revisitTenantNamespaces(restart, "").wait(wait).empty(), "namespace restart");
-    check(!b.namespaces["data"].data && row.clean() && row.deleted == 0, "late namespace data survived");
+    check(!b.namespaces[data].data && row.clean() && row.deleted == 0, "late namespace data survived");
   }
 }
 
@@ -685,16 +749,18 @@ void pagedVisits(kj::WaitScope& wait) {
   check(revisitDeletedTenants(s, token, 2).wait(wait).empty() && b.rows["c"].clean() &&
       b.rows["d"].clean(), "full final page");
 
-  b.namespaces = {{"one", {"a", false, true, true}}, {"two", {"d", false, true, false}},
-      {"system", {"default", false, true, false}}};
+  auto one = namespaceId('a'), two = namespaceId('b'), system = namespaceId('c');
+  b.namespaces = {{one, {"a", Kind::CLASS, false, true, true}}, {two, {"d", Kind::DATABASE, false, true, false}},
+      {system, {"default", Kind::CLASS, false, true, false}}};
   b.rows["default"].deleted = 0;
   fails(revisitTenantNamespaces(s, "", 0), wait);
-  s.namespacePage = [](std::string cursor, uint32_t limit) {
+  s.namespacePage = [&](std::string cursor, uint32_t limit) {
     check(limit == 2, "ignored namespace budget");
     if (cursor.empty()) return TenantNamespacePage{{}, "next"};
     if (cursor == "same") return TenantNamespacePage{{}, "same"};
-    if (cursor == "bad") return TenantNamespacePage{{{"one", "../tenant"}}, ""};
-    return TenantNamespacePage{{{"one", "a"}, {"two", "d"}, {"system", "default"}}, ""};
+    if (cursor == "bad") return TenantNamespacePage{{{one, "../tenant", Kind::CLASS, 1024, 0}}, ""};
+    return TenantNamespacePage{{{one, "a", Kind::CLASS, 1024, 0}, {two, "d", Kind::DATABASE, 1024, 0},
+        {system, "default", Kind::CLASS, 1024, 0}}, ""};
   };
   check(revisitTenantNamespaces(s, "", 2).wait(wait) == "next", "ended on a filtered namespace page");
   for (auto cursor: {"same", "bad", "oversized"})
@@ -704,8 +770,8 @@ void pagedVisits(kj::WaitScope& wait) {
   storageFailure(revisitTenantNamespaces(s, ""), wait, false);
   check(!std::ranges::count(s.trace, Op::REVISIT), "processed an invalid namespace page");
   s.deletionBytes.reset();
-  check(revisitTenantNamespaces(s, "").wait(wait).empty() && b.purged == std::vector<std::string>{"one", "two"} &&
-      b.namespaces["system"].data, "namespace scan crossed tenants");
+  check(revisitTenantNamespaces(s, "").wait(wait).empty() && b.purged == std::vector<std::string>{one, two} &&
+      b.namespaces[system].data, "namespace scan crossed tenants");
 }
 
 void deletion(kj::WaitScope& wait) {
@@ -718,17 +784,17 @@ void deletion(kj::WaitScope& wait) {
     auto& m = b.manifest.emplace();
     m.tenantId = "app";
     m.hostnames.try_emplace("example.test");
-    m.workers["one"].namespaces["class"].id = "class-a";
-    m.workers["two"].namespaces["class"].id = "class-b";
-    m.databases["database"].id = "db";
-    m.databases["copy"].id = "restoring";
+    auto first = namespaceId('a'), second = namespaceId('b'), db = namespaceId('c'), copy = namespaceId('d');
+    m.workers["one"].namespaces["class"].id = b.mapNamespace("app", Kind::CLASS, first);
+    m.workers["two"].namespaces["class"].id = b.mapNamespace("app", Kind::CLASS, second);
+    m.databases["database"].id = b.mapNamespace("app", Kind::DATABASE, db);
+    m.databases["copy"].id = b.mapNamespace("app", Kind::DATABASE, copy);
     m.databases["copy"].status = "restoring";
-    for (auto name: {"class-a", "class-b", "db", "restoring"}) b.namespaces[name] = {"app", false, true, true};
     Store original(b);
     original.lose = op;
     fails(deleteTenant(original, "app", 2), wait);
     if (op == Op::FIRST_CLASS) {
-      check(row.credentials && !row.deleted && b.purged == std::vector<std::string>{"class-a"} &&
+      check(row.credentials && !row.deleted && b.purged == std::vector<std::string>{first} &&
           !m.databases.empty(), "advanced past interrupted namespace deletion");
     }
     check(!row.visible(), "tenant still active after stop");
@@ -738,7 +804,7 @@ void deletion(kj::WaitScope& wait) {
     deleteTenant(restart, "app", 3).wait(wait);
     check(row.registered == 1 && row.deleted == (op == Op::DELETE || op == Op::DIRECTORY ? 2 : 3) && row.clean(),
         "could not resume deletion");
-    check(b.purged == std::vector<std::string>{"class-a", "class-b", "restoring", "db"}, "namespace cleanup");
+    check(b.purged == std::vector<std::string>{first, second, copy, db}, "namespace cleanup");
     check(b.claims == std::vector<std::string>{"old", "current"}, "lost claim history");
     check(b.rows["app2"].visible() && b.rows["app2"].credentials && b.rows["app2"].content, "neighbour");
     row.revisions[3] = 9;
@@ -747,6 +813,33 @@ void deletion(kj::WaitScope& wait) {
     deleteTenant(restart, "app", 5).wait(wait);
     check(row.clean(), "retry skipped late keys");
   }
+}
+
+void lateUpload(kj::WaitScope& wait) {
+  Bucket b;
+  auto& row = b.rows["t"];
+  row = {1, {}, {{1, 1}}, true, true, true};
+  auto& m = b.manifest.emplace();
+  m.tenantId = "t";
+  auto mapped = namespaceId('1'), orphan = namespaceId('2');
+  m.databases["db"].id = b.mapNamespace("t", Kind::DATABASE, mapped);
+  // An interrupted writer registered this class too recently for §6.1.
+  b.namespaces[orphan] = {"t", Kind::CLASS, false, false, false};
+  Store s(b);
+  s.after = [&](Op op) {
+    if (op != Op::NAMESPACES) return;
+    auto& ns = b.namespaces.at(mapped);
+    check(ns.marked && !ns.uploading && !ns.data && m.databases.empty() && row.credentials &&
+        b.completed["t"].contains(mapped), "missing mapped namespace cleanup");
+    ns.uploading = true;  // §9 step 6 must handle this late arrival.
+  };
+  deleteTenant(s, "t", 2).wait(wait);
+  check(row.deleted && row.clean() && b.namespaces.at(mapped).uploading && !b.namespaces.at(orphan).marked,
+      "late upload or young orphan blocked tenant deletion");
+  Store restart(b);
+  check(revisitTenantNamespaces(restart, "").wait(wait).empty() && !b.namespaces.at(mapped).uploading &&
+      !b.namespaces.at(orphan).marked && b.purged == std::vector<std::string>{mapped, mapped},
+      "recovery skipped the late upload or claimed the young orphan");
 }
 
 void publication(kj::WaitScope& wait) {
@@ -871,7 +964,7 @@ kj::Promise<void> creator(Store& store, std::string id, Mode mode, bool retry) {
     if (mode == Mode::RESERVED) {
       check(result.result == Creation::INVALID_ID && store.trace.empty(), "reserved tenant reached store");
     } else if (result.result == Creation::CREATED) {
-      check(!attempt && row.registered && (row.deleted || row.revisions.at(1) == store.writer),
+      check(!attempt && row.registered && (row.deleted || row.revisions.at(1) == store.proposal),
           "wrong creator or successful retry");
     } else if (result.result == Creation::ALREADY_EXISTS) {
       check(row.registered && !row.revisions.empty() && !row.deleted, "false already exists");
@@ -951,6 +1044,7 @@ struct Schedules {
     // Small fixture ids are letters. All counters and operation codes
     // below fit in a byte, with '/' separating variable-length fields.
     std::string state;
+    state += b.computations;
     for (auto& [name, row]: b.rows) {
       state += name;
       state += row.registered.value_or(255);
@@ -960,6 +1054,7 @@ struct Schedules {
       state += row.content;
       for (auto [revision, owner]: row.revisions) {
         state += revision;
+        state += owner.writer;
         state += owner.computation;
         state += owner.deleting;
       }
@@ -969,6 +1064,7 @@ struct Schedules {
       auto actor = actors[i];
       state += done[i];
       state += actor->drawn;
+      state += actor->proposal.computation;
       for (auto op: actor->trace) state += static_cast<char>(op);
       state += '/';
       state += actor->observations;
@@ -1030,6 +1126,7 @@ int main() {
   firstSlot(wait);
   pagedVisits(wait);
   deletion(wait);
+  lateUpload(wait);
   publication(wait);
   maintenance(wait);
   schedules(wait);
