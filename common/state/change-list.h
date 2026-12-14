@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -19,6 +20,10 @@
 namespace coworkerd::state {
 
 using Cursor = std::map<std::string, uint64_t>;  // writer -> last consumed
+// Policy for a disposable hint. The combined count covers all three
+// collections, including a deployment that updates multiple tenants.
+inline constexpr size_t MAX_CHANGE_ITEMS = 4096;
+inline constexpr size_t MAX_CHANGE_BYTES = 2 * 1024 * 1024;
 struct Change {
   std::map<std::string, uint64_t> revisions;
   std::vector<std::string> deletedNamespaces, claimedHostnames;
@@ -29,7 +34,7 @@ std::optional<Change> decodeChange(std::string_view);
 struct Changes {
   Cursor through;
   std::vector<Change> entries;
-  bool recheckLoaded;
+  bool recheckLoaded = false;
   // entryKeys[i] names the exact source of entries[i]. A writer's
   // upper bound in through cannot identify what another writer changed.
   std::vector<ChangeKey> entryKeys{};
@@ -50,6 +55,16 @@ public:
   virtual ~ChangeStore() = default;
   virtual kj::Promise<bool> createOnce(ChangeKey, Change) = 0;
   virtual kj::Promise<std::optional<Change>> read(ChangeKey) = 0;
+  // Typed fakes can use read(). A bucket supplies the original bytes
+  // for exact read-back and distinguishes an unknown hint from absence.
+  struct Hint {
+    std::optional<Change> change;
+    bool unsupported = false;
+    std::optional<std::string> bytes{};
+  };
+  virtual kj::Promise<Hint> lookup(ChangeKey at) {
+    co_return Hint{co_await read(std::move(at))};
+  }
   virtual kj::Promise<Cursor> heads() = 0;
   // Discover new writers and expired prefixes in the background. Read a
   // newly discovered writer from its first retained entry, inclusively.
@@ -58,6 +73,24 @@ public:
     auto first = co_await firstKept();
     co_return ChangeWindow{std::move(first), co_await heads()};
   }
+  // One discovery driver per store. A partial walk never supplies
+  // writer membership. A new reader starts with a fresh store or heads().
+  virtual kj::Promise<std::optional<ChangeWindow>> discoverStep() {
+    co_return co_await discover();
+  }
+
+private:
+  friend kj::Promise<void> appendChange(ChangeStore&, ChangeKey, Change);
+  friend kj::Promise<Cursor> startAtHeads(ChangeStore&);
+  friend kj::Promise<Changes> advance(ChangeStore&, Cursor, uint32_t);
+  // Only locally publishing writers, never the writers seen in a listing.
+  struct Publications {
+    uint64_t high = 0;
+    std::map<uint64_t, std::string> unresolved;
+  };
+  std::map<std::string, Publications> dispatched;
+  ChangeWindow previous;
+  std::string lastProbe;
 };
 
 // Flat pages in key order. A failed GET must reject, only absence gives
@@ -73,38 +106,48 @@ public:
 
 class PagedChangeStore final: public ChangeStore {
 public:
-  PagedChangeStore(ChangeBucket&, uint32_t pageSize);
+  PagedChangeStore(ChangeBucket&, uint32_t pageSize, uint32_t pagesPerPoll = 8);
+  ~PagedChangeStore() override;
   kj::Promise<bool> createOnce(ChangeKey, Change) override;
   kj::Promise<std::optional<Change>> read(ChangeKey) override;
+  kj::Promise<Hint> lookup(ChangeKey) override;
   kj::Promise<Cursor> heads() override;
   kj::Promise<Cursor> firstKept() override;
   kj::Promise<ChangeWindow> discover() override;
+  kj::Promise<std::optional<ChangeWindow>> discoverStep() override;
   // Across all pages, stop each writer's prefix on the first unexpired
   // entry or missing clock. Other writers still have their own prefixes.
   kj::Promise<void> prune(uint64_t keepMs);
 
 private:
   ChangeBucket& bucket;
-  uint32_t pageSize;
+  uint32_t pageSize, pagesPerPoll;
+  struct Scan;
+  std::unique_ptr<Scan> scan;
+  kj::Promise<bool> nextPage(Scan&);
 };
 
 // Pass the first key to the tenant store. Reserve each subsequent key
-// once, together with its immutable body, before dispatch. A retry keeps
-// both. Only include hostnames whose conditional claim was confirmed.
+// once, after confirming every fact it announces, at first dispatch.
+// A retry keeps the same key and exact bytes. Include only hostnames
+// whose conditional claim was confirmed.
 ChangeKey newChangeWriter();
 kj::Promise<void> appendChange(ChangeStore&, ChangeKey, Change);
 
 // A serial publisher for callers without their own publication record.
-// After uncertainty or cancellation only the original change can proceed.
+// Each append is a new publication, even if its body repeats. Resolve a
+// prior uncertain position first. Only retryPending resumes the same call.
 class ChangeWriter {
 public:
   explicit ChangeWriter(ChangeStore&);
   KJ_DISALLOW_COPY_AND_MOVE(ChangeWriter);
   kj::Promise<ChangeKey> append(Change);
+  kj::Promise<ChangeKey> retryPending();
   kj::Promise<ChangeKey> announceClaim(std::string hostname, kj::Promise<bool> confirmed);
 
 private:
   ChangeStore& store;
+  kj::Promise<ChangeKey> finish();
   ChangeKey next;
   std::optional<Change> pending;
   bool busy = false;
@@ -157,12 +200,13 @@ private:
   ChangeStore& store;
   Cursor cursor;
   Refresh refresh;
+  void invalidate(const Change*);
   kj::Promise<void> apply(Changes);
   std::map<std::string, Changes> outstanding;
   bool recheckPending = false, recheckHasDiscovery = false;
   std::map<std::string, Loading> loading;
   ChangeWindow known;
-  std::string lastWriter;
+  std::string lastWriter, lastRetry;
   bool polling = false;
 };
 

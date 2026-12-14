@@ -1,8 +1,10 @@
 #include "change-list.h"
+#include "bucket-marker.h"
 
 #include <kj/debug.h>
 
 #include <algorithm>
+#include <format>
 #include <iostream>
 #include <set>
 #include <stdexcept>
@@ -46,7 +48,10 @@ struct Bucket final: ChangeBucket {
   uint64_t now = 100;
   unsigned pages = 0;
   bool loseReply = false, delay = false, emptyFirst = false, unreadable = false;
+  std::string badRead;
+  bool failList = false, failDelete = false, stallCreate = false;
   std::function<void()> beforeRead;
+  kj::Promise<void>* delayedDelete = nullptr;
   std::function<void(unsigned)> onPage;
 
   void put(ChangeKey at, Change change, uint64_t modified = 100) {
@@ -55,7 +60,8 @@ struct Bucket final: ChangeBucket {
 
   kj::Promise<bool> createOnce(std::string name, std::string bytes) override {
     creates.emplace_back(name, bytes);
-    KJ_REQUIRE(!delay, "create still in flight");
+    if (stallCreate) co_await kj::Promise<void>(kj::NEVER_DONE);
+    if (delay) failStorage("create still in flight");
     bool created = objects.emplace(name, Object{bytes, now}).second;
     KJ_REQUIRE(!loseReply, "create reply lost");
     co_return created;
@@ -63,12 +69,13 @@ struct Bucket final: ChangeBucket {
   kj::Promise<std::optional<std::string>> read(std::string name) override {
     gets.push_back(name);
     if (beforeRead) std::exchange(beforeRead, {})();
-    KJ_REQUIRE(!unreadable, "read failed");
+    if (unreadable || name == badRead) failStorage("read failed");
     if (!objects.contains(name)) co_return std::nullopt;
     co_return objects.at(name).bytes;
   }
   kj::Promise<ObjectListingPage> listPage(std::string prefix, uint32_t limit, std::string token) override {
     check(prefix == changesPrefix() && limit, "wrong listing");
+    if (failList) failStorage("listing failed");
     ++pages;
     if (onPage) onPage(pages);
     ObjectListingPage page;
@@ -86,9 +93,10 @@ struct Bucket final: ChangeBucket {
     co_return page;
   }
   kj::Promise<void> remove(std::string name) override {
+    if (auto gate = std::exchange(delayedDelete, nullptr)) co_await *gate;
+    if (failDelete) failStorage("delete failed");
     removes.push_back(name);
     objects.erase(name);
-    return kj::READY_NOW;
   }
 };
 
@@ -97,7 +105,7 @@ struct Bucket final: ChangeBucket {
 struct Catalog {
   Cursor facts, loaded;
   std::map<std::string, bool> hosts;
-  std::set<std::string> stopped;
+  std::set<std::string> stopped, deleted;
   std::vector<std::string> reads;
   unsigned rechecks = 0;
   bool fail = false;
@@ -112,6 +120,7 @@ struct Catalog {
     if (changes.recheckLoaded) {
       ++rechecks;
       hosts.clear();
+      stopped.insert(deleted.begin(), deleted.end());
       for (auto& [id, revision] : loaded) revision = direct(id);
       if (duringRecheck) std::exchange(duringRecheck, {})();
     }
@@ -132,7 +141,7 @@ void codec() {
   check(decodeChange(bytes) == original, "change codec lost data");
   check(bytes.starts_with(R"({"format":1,"revisions":{"a":"18446744073709551615","z":"1"})"),
       "noncanonical change");
-  check(decodeChange(bytes.substr(0, bytes.size() - 1) + R"(,"future":false})") == original,
+  check(decodeChange(bytes.substr(0, bytes.size() - 1) + R"(,"future":false,"future":true})") == original,
       "unknown field rejected");
   for (auto bad : {"", "{}", "[]", "null", "{\"format\":1}"})
     check(!decodeChange(bad), "accepted incomplete change");
@@ -164,16 +173,21 @@ void append(kj::WaitScope& wait) {
   ChangeWriter writer(store);
   Change one{{{"hot", 1}}, {ns}, {"a.example"}};
   bucket.delay = true;
-  rejects([&] { writer.append(one).wait(wait); }, "acknowledged an absent create");
+  bool unknown = false;
+  try {
+    writer.append(one).wait(wait);
+  } catch (const kj::Exception& error) {
+    unknown = isStorageFailure(error) && isWriteOutcomeUnknown(error);
+  }
+  check(unknown, "lost the storage and uncertain outcome details");
   auto sent = bucket.creates.front();
-  bucket.delay = false;
   rejects([&] { writer.append(edit(2)).wait(wait); }, "reassigned uncertain position");
-  check(bucket.creates.size() == 1, "sent another body before resolution");
+  check(bucket.creates.size() == 2 && bucket.creates.back() == sent, "sent another body before resolution");
+  bucket.delay = false;
   bucket.objects.emplace(sent.first, Bucket::Object{sent.second, 100});
-  auto first = writer.append(one).wait(wait);
+  auto first = writer.retryPending().wait(wait);
   check(bucket.creates.back() == sent && first.sequence == 1 && key(first) == sent.first,
       "retry changed bytes or position");
-  check(sent.first == writerPrefix(first.writer) + "00000000000000000001", "wrong sequence width");
   bucket.loseReply = true;
   auto second = writer.append(edit(2)).wait(wait);
   check(second.writer == first.writer && second.sequence == 2, "lost reply advanced incorrectly");
@@ -181,6 +195,9 @@ void append(kj::WaitScope& wait) {
   for (auto different : {edit(1), Change{one.revisions, {}, one.claimedHostnames},
            Change{one.revisions, one.deletedNamespaces, {}}, Change{{{"hot", 2}}, {ns}, {"a.example"}}})
     rejects([&] { appendChange(store, first, different).wait(wait); }, "accepted different content");
+  bucket.objects.at(sent.first).bytes += ' ';
+  rejects([&] { appendChange(store, first, one).wait(wait); }, "accepted unequal bytes");
+  bucket.objects.at(sent.first).bytes = sent.second;
   ChangeWriter restarted(store);
   auto fresh = restarted.append(edit(3)).wait(wait);
   check(fresh.writer != first.writer && fresh.sequence == 1, "writer identity reused after restart");
@@ -196,6 +213,288 @@ void append(kj::WaitScope& wait) {
       "confirmed claim did not produce its own entry");
 }
 
+void delayedEdit(kj::WaitScope& wait) {
+  Bucket bucket;
+  PagedChangeStore store(bucket, 2);
+  ChangeWriter writer(store);
+  Catalog catalog;
+  catalog.facts = catalog.loaded = {{"left", 1}, {"right", 1}};
+  ChangeReader reader(store, {}, std::ref(catalog));
+  auto gate = kj::newPromiseAndFulfiller<void>();
+  auto finishLeft = [&]() -> kj::Promise<ChangeKey> {
+    co_await gate.promise;
+    catalog.facts["left"] = 2;
+    co_return co_await writer.append(edit(2, "left"));
+  };
+  auto left = finishLeft();
+  check(!left.poll(wait), "left edit finished early");
+  for (uint64_t n : {2, 3}) {
+    catalog.facts["right"] = n;
+    auto at = writer.append(edit(n, "right")).wait(wait);
+    check(at.sequence == n - 1, "unconfirmed left edit reserved a position");
+    if (n == 2) store.prune(0).wait(wait);
+  }
+  reader.poll(1, true, false).wait(wait);
+  check(catalog.loaded == catalog.facts && catalog.rechecks == 1 && reader.applied().size() == 1 &&
+      reader.applied().begin()->second == 2,
+      "gap recovery covered an unconfirmed edit");
+  gate.fulfiller->fulfill();
+  auto last = left.wait(wait);
+  reader.poll(1, false, false).wait(wait);
+  check(last.sequence == 3 && reader.applied() == Cursor{{last.writer, 3}} && catalog.loaded == catalog.facts,
+      "late commit had no independent announcement");
+}
+
+void publicationOrder(kj::WaitScope& wait) {
+  Bucket bucket;
+  PagedChangeStore store(bucket, 1);
+  Catalog catalog;
+  catalog.facts = catalog.loaded = {{"left", 1}, {"right", 1}};
+  ChangeReader reader(store, {}, std::ref(catalog));
+  catalog.facts["right"] = 2;
+  rejects([&] { appendChange(store, {a, 2}, edit(2, "right")).wait(wait); },
+      "sent a successor before the first publication");
+  reader.poll(2, true, false).wait(wait);
+  check(reader.applied().empty() && bucket.creates.empty(), "acknowledged an uncommitted predecessor");
+  catalog.facts["left"] = 2;
+  bucket.delay = true;
+  rejects([&] { appendChange(store, {a, 1}, edit(2, "left")).wait(wait); }, "delayed append confirmed");
+  bucket.delay = false;
+  rejects([&] { appendChange(store, {a, 1}, edit(2, "right")).wait(wait); }, "unresolved body reassigned");
+  appendChange(store, {a, 2}, edit(2, "right")).wait(wait);
+  reader.poll(2, true, false).wait(wait);
+  check(reader.applied().at(a) == 2 && catalog.loaded == catalog.facts,
+      "late predecessor reported before its tenant changed");
+  appendChange(store, {a, 1}, edit(2, "left")).wait(wait);
+
+  ChangeWriter writer(store);
+  catalog.facts["left"] = 3;
+  bucket.stallCreate = true;
+  {
+    auto first = writer.append(edit(3, "left"));
+    check(!first.poll(wait), "missing append delay");
+    rejects([&] { writer.append(edit(4, "right")).wait(wait); }, "overlapping append admitted");
+  }
+  bucket.stallCreate = false;
+  auto retried = writer.retryPending().wait(wait);
+  check(retried.sequence == 1 && store.read(retried).wait(wait) == edit(3, "left"),
+      "cancellation reassigned pending content");
+  bucket.loseReply = bucket.unreadable = true;
+  rejects([&] { writer.announceClaim("site.example", true).wait(wait); }, "lost read-back accepted");
+  bucket.loseReply = bucket.unreadable = false;
+  reader.poll(4, true, false).wait(wait);
+  catalog.hosts["site.example"] = false;
+  auto claim = writer.announceClaim("site.example", true).wait(wait);
+  reader.poll(4, false, false).wait(wait);
+  check(claim.sequence == 3 && !catalog.hosts.contains("site.example"),
+      "second claim reused a consumed announcement");
+}
+
+void blockedSibling(kj::WaitScope& wait) {
+  Bucket bucket;
+  PagedChangeStore store(bucket, 2);
+  auto first = kj::newPromiseAndFulfiller<void>();
+  auto slow = kj::newPromiseAndFulfiller<void>();
+  bool refreshing = false;
+  ChangeReader reader(store, {}, [&](Changes batch) -> kj::Promise<void> {
+    if (batch.through.contains(a)) {
+      refreshing = true;
+      co_await slow.promise;
+    }
+  });
+  unsigned stages = 0, published = 0;
+  auto stage = [&](Cursor) -> kj::Promise<Staged> {
+    auto revision = ++stages;
+    if (revision == 1) co_await first.promise;
+    co_return Staged{revision, [&, revision] { published = revision; }};
+  };
+  auto load = reader.load("right", stage);
+  check(!load.poll(wait), "missing delayed read");
+  rejects([&] { reader.load("right", stage).wait(wait); }, "duplicate load admitted");
+  bucket.put({a, 1}, edit(2, "left"));
+  bucket.put({b, 1}, edit(2, "right"));
+  auto poll = reader.poll(2, true, false);
+  check(!poll.poll(wait) && refreshing, "first writer was not held");
+  first.fulfiller->fulfill();
+  load.wait(wait);
+  check(stages == 2 && published == 2 && reader.applied().empty(), "slow writer exposed stale sibling load");
+  slow.fulfiller->fulfill();
+  poll.wait(wait);
+}
+
+void failures(kj::WaitScope& wait) {
+  Bucket bucket;
+  PagedChangeStore store(bucket, 1);
+  Catalog catalog;
+  catalog.facts = catalog.loaded = {{"left", 1}, {"right", 1}};
+  ChangeReader reader(store, {{a, 1}, {b, 1}}, std::ref(catalog));
+  bucket.badRead = key(ChangeKey{b, 2});
+  for (uint64_t n : {2, 3}) {
+    catalog.facts["left"] = catalog.facts["right"] = n;
+    bucket.put({a, n}, edit(n, "left"));
+    rejects([&] { reader.poll(2, false, true).wait(wait); }, "hid unreadable hint");
+    check(reader.applied() == Cursor{{a, n}, {b, 1}} && catalog.loaded == catalog.facts &&
+        catalog.rechecks == n - 1, "bad GET blocked a healthy writer or timer");
+  }
+  bucket.badRead.clear();
+  bucket.failList = true;
+  rejects([&] { reader.poll(2, true, true).wait(wait); }, "listing failure became an empty set");
+  check(catalog.rechecks == 3 && reader.applied() == Cursor{{a, 3}, {b, 1}},
+      "failed LIST advanced progress or suppressed the timer");
+  rejects([&] { store.prune(0).wait(wait); }, "prune ignored failed LIST");
+  bucket.failList = false;
+  bucket.failDelete = true;
+  rejects([&] { store.prune(0).wait(wait); }, "ignored failed DELETE");
+  bucket.failDelete = false;
+  bucket.now = 0;
+  store.prune(0).wait(wait);
+  check(bucket.removes.empty(), "pruned without a page clock");
+
+  bucket.now = 200;
+  auto gate = kj::newPromiseAndFulfiller<void>();
+  bucket.delayedDelete = &gate.promise;
+  auto pruning = store.prune(50);
+  check(!pruning.poll(wait), "first pruner did not pause");
+  PagedChangeStore other(bucket, 1);
+  other.prune(50).wait(wait);
+  check(store.createOnce({a, 2}, edit(2, "left")).wait(wait), "second pruner left expired copy");
+  gate.fulfiller->fulfill();
+  pruning.wait(wait);
+  check(!bucket.objects.contains(key(ChangeKey{a, 2})), "late retry renewed an outstanding delete");
+  bucket.put({a, 2}, edit(2, "left"), 200);
+  bucket.put({a, 3}, edit(3, "left"), 1);
+  bucket.removes.clear();
+  store.prune(50).wait(wait);
+  check(bucket.removes.empty(), "fresh scan deleted young retry or passed its prefix");
+}
+
+void tailAndFairness(kj::WaitScope& wait) {
+  Bucket bucket;
+  PagedChangeStore store(bucket, 2);
+  Catalog catalog;
+  catalog.facts = catalog.loaded = {{"left", 1}, {"right", 1}};
+  ChangeReader reader(store, {}, std::ref(catalog));
+  bucket.put({a, 1}, edit(1, "left"));
+  bucket.put({a, 2}, edit(2, "right"));
+  catalog.facts["right"] = 2;
+  reader.poll(1, true, false).wait(wait);
+  bucket.objects.clear();
+  bucket.put({a, 1}, edit(1, "left"));
+  reader.poll(1, true, false).wait(wait);
+  check(catalog.rechecks == 1 && catalog.loaded == catalog.facts && reader.applied().at(a) == 2,
+      "missed a previously visible tail");
+  bucket.put({b, 1}, edit(2, "right"));
+  Cursor through;
+  for (uint64_t n = 1; n <= 4; ++n) {
+    bucket.put({a, n}, edit(n, "left"));
+    through = advance(store, through, 1).wait(wait).through;
+  }
+  check(through.contains(b) && through.at(b) == 1, "advance starved a writer");
+}
+
+void churn(kj::WaitScope& wait) {
+  Bucket bucket;
+  PagedChangeStore store(bucket, 2);
+  unsigned rechecks = 0;
+  ChangeReader reader(store, {}, [&](Changes batch) -> kj::Promise<void> {
+    if (batch.recheckLoaded) {
+      ++rechecks;
+      KJ_REQUIRE(false, "resident unavailable");
+    }
+    co_return;
+  });
+  for (unsigned n = 1; n <= 80; ++n) {
+    bucket.objects.clear();
+    auto id = std::format("{:016x}", n);
+    bucket.put({id, 1}, edit(n));
+    if (n == 1) reader.poll(1, true, false).wait(wait);
+    else rejects([&] { reader.poll(1, true, false).wait(wait); }, "failed recovery concealed");
+    check(reader.applied().size() <= 2 && reader.applied().contains(id) &&
+        (!reader.pending() || reader.pending()->through.size() <= 1),
+        "failed recovery accumulated expired writers");
+  }
+  check(rechecks == 79 && reader.pending()->recheckLoaded, "lost full recheck obligation");
+
+  ChangeReader stuck(store, {}, [](Changes) -> kj::Promise<void> {
+    KJ_FAIL_REQUIRE("both refresh and recovery unavailable");
+  });
+  for (unsigned n = 1; n <= 80; ++n) {
+    bucket.objects.clear();
+    bucket.put({std::format("{:016x}", n), 1}, edit(n));
+    rejects([&] { stuck.poll(1, true, false).wait(wait); }, "lost failed refresh");
+    auto pending = stuck.pending();
+    check(pending && !pending->entries.empty() && pending->entries.size() <= 2,
+        "failed refresh retained expired bodies");
+  }
+}
+
+void bounds(kj::WaitScope& wait) {
+  Bucket bucket;
+  rejects([&] { PagedChangeStore invalid(bucket, 0); }, "accepted zero page size");
+  rejects([&] { PagedChangeStore invalid(bucket, 1, 0); }, "accepted zero page budget");
+  rejects([&] { PagedChangeStore invalid(bucket, 1001); }, "accepted oversized page");
+  PagedChangeStore store(bucket, 2, 2);
+  rejects([&] { advance(store, {}, 0).wait(wait); }, "accepted zero read budget");
+  Change large;
+  for (unsigned n = 0; n < MAX_CHANGE_ITEMS; ++n) large.revisions[std::to_string(n)] = 1;
+  auto encoded = encodeChange(large);
+  check(decodeChange(encoded) == large, "rejected legal hint at item limit");
+  auto at = encoded.find("\"revisions\":{") + std::string_view("\"revisions\":{").size();
+  encoded.insert(at, R"("extra":"1",)");
+  check(!decodeChange(encoded), "accepted excess entries");
+  large.claimedHostnames = {"site.example"};
+  rejects([&] { encodeChange(large); }, "counted collections separately");
+  large.claimedHostnames.clear();
+  large.revisions["extra"] = 1;
+  rejects([&] { appendChange(store, {a, 1}, large).wait(wait); }, "oversized deployment sent");
+  check(bucket.creates.empty(), "oversized deployment reached the bucket");
+  auto padded = encodeChange(edit(1)) + std::string(MAX_CHANGE_BYTES, ' ');
+  check(!decodeChange(padded), "accepted oversize JSON");
+
+  Cursor heads;
+  for (unsigned i = 1; i <= 40; ++i) {
+    auto writer = std::format("{:016x}", i);
+    bucket.put({writer, 1}, edit(1));
+    heads[writer] = 1;
+  }
+  ChangeReader idle(store, heads, [](Changes) -> kj::Promise<void> {
+    KJ_FAIL_REQUIRE("incomplete discovery or spurious refresh");
+  });
+  for (unsigned i = 0; i < 10; ++i) {
+    idle.poll(1, true, false).wait(wait);
+    check(bucket.pages == (i + 1) * 2 && bucket.gets.size() <= (i + 1) * 8, "poll exceeded I/O budget");
+  }
+  check(std::set<std::string>(bucket.gets.begin(), bucket.gets.end()).size() == 40,
+      "idle probes did not rotate");
+  PagedChangeStore activeStore(bucket, 40);
+  unsigned memberships = 0, calls = 0;
+  ChangeReader active(activeStore, {}, [&](Changes batch) -> kj::Promise<void> {
+    ++calls;
+    if (batch.observedHeads) {
+      ++memberships;
+      check(*batch.observedHeads == heads, "delivered a partial membership");
+    }
+    co_return;
+  });
+  active.poll(40, true, false).wait(wait);
+  check(calls == 40 && memberships == 1 && active.applied() == heads, "quadratic writer-set delivery");
+
+  bool fail = true;
+  std::set<std::string> retried;
+  ChangeReader behind(activeStore, {}, [&](Changes batch) -> kj::Promise<void> {
+    KJ_REQUIRE(!fail, "refresh unavailable");
+    retried.insert(batch.entryKeys.front().writer);
+    co_return;
+  });
+  rejects([&] { behind.poll(40, true, false).wait(wait); }, "lost failures");
+  fail = false;
+  for (unsigned i = 1; i <= 40; ++i) {
+    behind.poll(1, false, false).wait(wait);
+    check(retried.size() == i, "unbounded retry work");
+  }
+  check(behind.applied() == heads, "retry rotation lost a writer");
+}
+
 void pages(kj::WaitScope& wait) {
   Bucket bucket;
   bucket.emptyFirst = true;
@@ -206,13 +505,13 @@ void pages(kj::WaitScope& wait) {
   bucket.put({b, 1}, edit(4), 92);
   bucket.put({b, 2}, edit(5), 0);
   bucket.put({b, 3}, edit(6), 1);
-  auto foreign = writerPrefix(a) + "unknown";
+  auto foreign = key(ManifestKey{"other", 1});
   bucket.objects[foreign] = {"", 1};
   auto start = startAtHeads(store).wait(wait);
   check(start == Cursor{{a, 3}, {b, 3}} && bucket.gets.empty() && bucket.pages == 8,
       "startup replayed history or missed a page");
   bucket.pages = 0;
-  bucket.onPage = [&](unsigned page) { bucket.now = page >= 6 ? 102 : 100; };
+  bucket.onPage = [&](unsigned page) { bucket.now = page >= 5 ? 102 : 100; };
   store.prune(10).wait(wait);
   check(bucket.removes == std::vector{key(ChangeKey{a, 1}), key(ChangeKey{b, 1})},
       "pruning crossed a retained entry or used the wrong page clock");
@@ -234,16 +533,159 @@ void pages(kj::WaitScope& wait) {
   check(advance(store, {{a, UINT64_MAX}}, 1).wait(wait).entries.empty(), "cursor wrapped");
 }
 
+void futureHint(kj::WaitScope& wait) {
+  Bucket bucket;
+  PagedChangeStore store(bucket, 2);
+  Catalog catalog;
+  catalog.facts = {{"new", 1}, {"left", 1}, {"right", 1}};
+  catalog.loaded = {{"left", 1}, {"right", 1}};
+  catalog.hosts = {{"hit.example", true}, {"miss.example", false}};
+  catalog.deleted.insert(ns);
+  unsigned rechecks = 0;
+  ChangeReader reader(store, {}, [&](Changes batch) -> kj::Promise<void> {
+    if (batch.recheckLoaded) {
+      check(batch.entries.empty() && batch.through == Cursor{{a, 1}, {b, 1}},
+          "consumed unknown body or moved recovery target");
+      KJ_REQUIRE(++rechecks != 1, "temporary recheck failure");
+    }
+    co_await catalog(std::move(batch));
+  });
+  auto gate = kj::newPromiseAndFulfiller<void>();
+  unsigned stages = 0;
+  auto load = reader.load("new", [&](Cursor) -> kj::Promise<Staged> {
+    auto revision = catalog.direct("new");
+    if (++stages == 1) co_await gate.promise;
+    co_return Staged{revision, [&, revision] { catalog.loaded["new"] = revision; }};
+  });
+  check(!load.poll(wait), "missing first load");
+  catalog.facts["new"] = catalog.facts["left"] = catalog.facts["right"] = 2;
+  auto future = encodeChange(edit(999, "new"));
+  future.replace(future.find(":1,"), 3, ":2,");
+  bucket.objects[key(ChangeKey{a, 1})] = {future, bucket.now};
+  bucket.put({b, 1}, edit(2, "right"));
+  rejects([&] { reader.poll(2, true, false).wait(wait); }, "hid failed future hint recovery");
+  check(reader.applied() == Cursor{{b, 1}} && catalog.loaded.at("right") == 2 &&
+      reader.pending() && reader.pending()->through == Cursor{{a, 1}} &&
+      reader.pending()->entries.empty() && catalog.hosts.size() == 2 && rechecks == 1,
+      "future version blocked sibling or credited failed recheck");
+  auto retry = reader.poll(1, false, true);
+  check(!retry.poll(wait) && reader.applied() == Cursor{{b, 1}} && catalog.hosts.empty() &&
+      catalog.stopped.contains(ns), "recovery skipped active namespaces, caches or loading tenant");
+  gate.fulfiller->fulfill();
+  load.wait(wait);
+  retry.wait(wait);
+  check(stages == 2 && catalog.loaded == catalog.facts && reader.applied() == Cursor{{a, 1}, {b, 1}} &&
+      !reader.pending(), "future hint recovery did not converge");
+  reader.poll(1, false, true).wait(wait);
+  check(rechecks == 3, "timer stalled after future hint");
+
+  // The marker collaborator refuses the bucket before serving an
+  // incompatible read. Only a local hint version has gap semantics.
+  for (auto reason : {BucketError::FORMAT, BucketError::UNKNOWN_FEATURE}) {
+    bucket.beforeRead = [reason] { KJ_FAIL_REQUIRE("bucket check stopped the reader", int(reason)); };
+    auto count = bucket.gets.size();
+    rejects([&] { reader.poll(2, false, true).wait(wait); }, "ignored bucket refusal");
+    check(bucket.gets.size() == count + 1 && rechecks == 3 && !reader.pending(),
+        "treated a bucket incompatibility as a disposable hint");
+  }
+}
+
+void lifecycleOrders(kj::WaitScope& wait) {
+  // A starts a confirmed edit's append and loses the request. D retries
+  // it. Between L and C a new writer appears during a cancellable load.
+  // Restart S follows cancellation. The poll R, expiry P and total loss
+  // X may occur anywhere, including between the two dispatches.
+  std::string order = "ACDLPRSX";
+  unsigned count = 0;
+  do {
+    if (order.find('A') > order.find('D') || order.find('L') > order.find('C') ||
+        order.find('C') > order.find('S')) continue;
+    Bucket bucket;
+    PagedChangeStore store(bucket, 1);
+    Catalog catalog;
+    catalog.loaded = {{"left", 1}, {"right", 1}};
+    catalog.facts = catalog.loaded;
+    catalog.facts["first"] = 1;
+    appendChange(store, {a, 1}, edit(1, "left")).wait(wait);
+    auto restart = [&] {
+      return std::make_unique<ChangeReader>(store, startAtHeads(store).wait(wait), std::ref(catalog));
+    };
+    auto reader = restart();
+    std::optional<kj::Promise<void>> load;
+    auto stage = [&](Cursor) -> kj::Promise<Staged> {
+      auto captured = catalog.direct("first");
+      co_await kj::Promise<void>(kj::NEVER_DONE);
+      co_return Staged{captured, [&, captured] { catalog.loaded["first"] = captured; }};
+    };
+    for (char event : order) {
+      switch (event) {
+        case 'A': {
+          catalog.facts["left"] = 2;
+          bucket.stallCreate = true;
+          auto attempt = appendChange(store, {a, 2}, edit(2, "left"));
+          check(!attempt.poll(wait), "append completed before cancellation");
+          bucket.stallCreate = false;
+          break;
+        }
+        case 'D': appendChange(store, {a, 2}, edit(2, "left")).wait(wait); break;
+        case 'L':
+          load.emplace(reader->load("first", stage));
+          check(!load->poll(wait), "first load did not block");
+          catalog.facts["first"] = catalog.facts["right"] = 2;
+          appendChange(store, {b, 1}, edit(2, "first")).wait(wait);
+          appendChange(store, {b, 2}, edit(2, "right")).wait(wait);
+          break;
+        case 'C':
+          load.reset();
+          check(!catalog.loaded.contains("first"), "cancelled load published");
+          break;
+        case 'S':
+          reader = restart();
+          for (auto& [id, revision] : catalog.facts) catalog.loaded[id] = catalog.direct(id);
+          break;
+        case 'R': {
+          auto poll = reader->poll(4, true, false);
+          if (poll.poll(wait)) poll.wait(wait);
+          else check(load && reader->pending(), "blocked poll lost pending load");
+          break;
+        }
+        case 'P':
+          bucket.now += 10;
+          store.prune(10).wait(wait);
+          break;
+        case 'X': bucket.objects.clear(); break;
+      }
+      for (auto& [writer, seq] : reader->applied()) {
+        check(seq >= 1 && seq <= 2, "invalid reported position");
+        if (seq == 2) {
+          auto id = writer == a ? "left" : "right";
+          check(catalog.loaded.at(id) == catalog.facts.at(id), "acknowledged stale tenant before restart");
+        }
+        if (writer == b) check(!load, "acknowledged pending first read");
+      }
+    }
+    reader->poll(4, true, true).wait(wait);
+    check(!reader->pending() && catalog.loaded == catalog.facts, "lifecycle diverged from direct reads");
+    ++count;
+  } while (std::next_permutation(order.begin(), order.end()));
+  check(count == 3360, "missing lifecycle orders");
+}
+
+
 void orders(kj::WaitScope& wait) {
-  // A and B each reserve two positions. Their conditional creates may
-  // arrive in either order. Interleave two single-entry reader ticks.
+  // Each fact precedes dispatch. The four dispatched writes can arrive
+  // in any order, interleaved with two single-entry reader ticks.
   std::string order = "1234rr";
   unsigned count = 0;
   do {
     Bucket bucket;
     PagedChangeStore store(bucket, 1);
     Catalog catalog;
-    catalog.facts = catalog.loaded = {{"hot", 1}};
+    const std::string ids[] = {"left", "right", "red", "blue"};
+    for (auto& id : ids) {
+      catalog.loaded[id] = 1;
+      catalog.facts[id] = 2;
+    }
     ChangeReader reader(store, startAtHeads(store).wait(wait), std::ref(catalog));
     auto poll = [&] {
       auto previous = reader.applied();
@@ -253,20 +695,20 @@ void orders(kj::WaitScope& wait) {
         check(through >= previous[writer] && through <= 2, "cursor moved backwards or past head");
         if (through) {
           check(bucket.objects.contains(key(ChangeKey{writer, through})), "acknowledged another writer");
-          auto expected = (writer == a ? 1 : 3) + through;
-          check(catalog.loaded.at("hot") >= expected, "reported before refresh");
+          for (size_t i = 0; i < through; ++i) {
+            auto& id = ids[(writer == a ? 0 : 2) + i];
+            check(catalog.loaded.at(id) == catalog.facts.at(id), "reported before refresh");
+          }
         }
       }
-      check(catalog.loaded.at("hot") >= old.at("hot"), "older read replaced a newer manifest");
+      for (auto& id : ids) check(catalog.loaded.at(id) >= old.at(id), "manifest moved backwards");
     };
     for (auto event : order) {
       if (event == 'r') {
         poll();
       } else {
         auto index = static_cast<uint64_t>(event - '1');
-        auto revision = index + 2;
-        catalog.facts["hot"] = std::max(catalog.facts.at("hot"), revision);
-        appendChange(store, {index < 2 ? a : b, index % 2 + 1}, edit(revision)).wait(wait);
+        bucket.put({index < 2 ? a : b, index % 2 + 1}, edit(2, ids[index]));
       }
     }
     for (int i = 0; i < 4; ++i) poll();
@@ -306,7 +748,7 @@ void loadRace(kj::WaitScope& wait) {
   check(catalog.stopped.contains(ns) && !catalog.hosts.contains("hit.example") &&
       !catalog.hosts.contains("miss.example") && catalog.hosts.contains("untouched.example"),
       "did not act on deletion or invalidate cached hit and miss");
-  rejects([&] { reader.poll(2, true, false).wait(wait); }, "overlapping poll admitted");
+  rejects([&] { reader.poll(2, false, true).wait(wait); }, "overlapping poll admitted");
   gate.fulfiller->fulfill();
   load.wait(wait);
   poll.wait(wait);
@@ -589,6 +1031,14 @@ int main() {
     kj::WaitScope wait(loop);
     codec();
     append(wait);
+    publicationOrder(wait);
+    blockedSibling(wait);
+    failures(wait);
+    delayedEdit(wait);
+    futureHint(wait);
+    tailAndFairness(wait);
+    churn(wait);
+    bounds(wait);
     pages(wait);
     orders(wait);
     loadRace(wait);
@@ -600,7 +1050,8 @@ int main() {
     stale(wait);
     deferred(wait);
     claimDuringLoad(wait);
-    std::cout << "change list passed, including 360 delivery orders\n";
+    lifecycleOrders(wait);
+    std::cout << "change list passed, including 360 delivery and 3360 lifecycle orders\n";
   } catch (const std::exception& e) {
     std::cerr << e.what() << '\n';
     return 1;

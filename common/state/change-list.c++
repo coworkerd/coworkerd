@@ -1,6 +1,7 @@
 #include "change-list.h"
 
 #include "json.h"
+#include "support.h"
 
 #include <capnp/message.h>
 #include <kj/debug.h>
@@ -9,6 +10,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <cmath>
 #include <deque>
 #include <exception>
 #include <set>
@@ -19,10 +21,16 @@ namespace coworkerd::state {
 namespace {
 using json::Json;
 
-void validate(const Change& change) {
+void validateNames(const Change& change) {
   for (auto& [tenant, revision] : change.revisions) key(ManifestKey{tenant, revision});
   for (auto& id : change.deletedNamespaces) key(NamespaceKey{id, true});
   for (auto& host : change.claimedHostnames) hostnamePrefix(host);
+}
+
+void validate(const Change& change) {
+  KJ_REQUIRE(change.revisions.size() + change.deletedNamespaces.size() +
+      change.claimedHostnames.size() <= MAX_CHANGE_ITEMS, "too many change items");
+  validateNames(change);
 }
 
 std::string array(const std::vector<std::string>& strings) {
@@ -63,25 +71,44 @@ std::string encodeChange(const Change& change) {
     if (out.back() != '{') out += ',';
     out += json::quote(tenant) + ":\"" + std::to_string(revision) + '"';
   }
-  return out + R"(},"deletedNamespaces":)" + array(change.deletedNamespaces) +
+  out += R"(},"deletedNamespaces":)" + array(change.deletedNamespaces) +
       R"(,"claimedHostnames":)" + array(change.claimedHostnames) + '}';
+  KJ_REQUIRE(out.size() <= MAX_CHANGE_BYTES, "oversized change");
+  return out;
 }
 
-std::optional<Change> decodeChange(std::string_view bytes) {
+namespace {
+std::optional<Change> decode(std::string_view bytes, bool& unsupported) {
+  if (bytes.size() > MAX_CHANGE_BYTES) return std::nullopt;
   try {
     capnp::MallocMessageBuilder message;
     auto root = message.initRoot<Json>();
     capnp::JsonCodec().decodeRaw(kj::arrayPtr(bytes.data(), bytes.size()), root);
     auto object = root.asReader();
     if (!object.isObject()) return std::nullopt;
+    auto format = json::field(object, "format");
+    if (!format.isNumber()) return std::nullopt;
+    auto version = format.getNumber();
     std::set<std::string> names;
     for (auto field : object.getObject()) {
       auto name = field.getName();
-      if (!names.emplace(name.begin(), name.size()).second) return std::nullopt;
+      if (name == "format" || (version == 1 && (name == "revisions" || name == "deletedNamespaces" ||
+          name == "claimedHostnames"))) {
+        if (!names.emplace(name.begin(), name.size()).second) return std::nullopt;
+      }
     }
-    auto format = json::field(object, "format");
+    if (version != 1) {
+      unsupported = version > 0 && std::isfinite(version) && version == std::floor(version);
+      return std::nullopt;
+    }
     auto revisions = json::field(object, "revisions");
-    if (!format.isNumber() || format.getNumber() != 1 || !revisions.isObject()) return std::nullopt;
+    if (!revisions.isObject()) return std::nullopt;
+    auto deleted = json::field(object, "deletedNamespaces");
+    auto claimed = json::field(object, "claimedHostnames");
+    // Bound the aggregate before copying any of these collections.
+    if (!deleted.isArray() || !claimed.isArray() ||
+        revisions.getObject().size() + deleted.getArray().size() + claimed.getArray().size() > MAX_CHANGE_ITEMS)
+      return std::nullopt;
     Change result;
     for (auto item : revisions.getObject()) {
       if (!item.getValue().isString()) return std::nullopt;
@@ -93,9 +120,9 @@ std::optional<Change> decodeChange(std::string_view bytes) {
           !result.revisions.emplace(std::string(id.begin(), id.size()), revision).second)
         return std::nullopt;
     }
-    result.deletedNamespaces = strings(json::field(object, "deletedNamespaces"));
-    result.claimedHostnames = strings(json::field(object, "claimedHostnames"));
-    validate(result);
+    result.deletedNamespaces = strings(deleted);
+    result.claimedHostnames = strings(claimed);
+    validateNames(result);
     return result;
   } catch (const kj::Exception&) {
     return std::nullopt;
@@ -104,41 +131,76 @@ std::optional<Change> decodeChange(std::string_view bytes) {
   }
 }
 
-PagedChangeStore::PagedChangeStore(ChangeBucket& bucket, uint32_t pageSize)
-    : bucket(bucket), pageSize(pageSize) {
-  KJ_REQUIRE(pageSize > 0);
+}  // namespace
+
+std::optional<Change> decodeChange(std::string_view bytes) {
+  bool unsupported = false;
+  return decode(bytes, unsupported);
 }
+
+struct PagedChangeStore::Scan {
+  ChangeWindow window;
+  std::string token;
+};
+
+PagedChangeStore::PagedChangeStore(ChangeBucket& bucket, uint32_t pageSize, uint32_t pagesPerPoll)
+    : bucket(bucket), pageSize(pageSize), pagesPerPoll(pagesPerPoll) {
+  KJ_REQUIRE(pageSize > 0 && pageSize <= 1000 && pagesPerPoll > 0);
+}
+PagedChangeStore::~PagedChangeStore() = default;
 
 kj::Promise<bool> PagedChangeStore::createOnce(ChangeKey at, Change change) {
   return bucket.createOnce(key(at), encodeChange(change));
 }
 
 kj::Promise<std::optional<Change>> PagedChangeStore::read(ChangeKey at) {
-  auto bytes = co_await bucket.read(key(at));
-  if (!bytes) co_return std::nullopt;
-  auto result = decodeChange(*bytes);
-  KJ_REQUIRE(result.has_value(), "invalid change-list entry");
-  co_return result;
+  auto hint = co_await lookup(std::move(at));
+  KJ_REQUIRE(!hint.unsupported, "unsupported change-list entry");
+  co_return std::move(hint.change);
+}
+
+kj::Promise<ChangeStore::Hint> PagedChangeStore::lookup(ChangeKey at) {
+  Hint result;
+  result.bytes = co_await bucket.read(key(at));
+  if (result.bytes) {
+    result.change = decode(*result.bytes, result.unsupported);
+    KJ_REQUIRE(result.unsupported || result.change.has_value(), "invalid change-list entry");
+  }
+  co_return std::move(result);
+}
+
+kj::Promise<bool> PagedChangeStore::nextPage(Scan& walk) {
+  auto page = co_await bucket.listPage(changesPrefix(), pageSize, walk.token);
+  KJ_REQUIRE(page.nextToken.empty() || page.nextToken != walk.token, "stalled change listing");
+  for (auto& item : page.objects) {
+    if (auto at = position(item.key)) {
+      walk.window.first.try_emplace(at->writer, at->sequence);
+      walk.window.heads[at->writer] = at->sequence;
+    }
+  }
+  walk.token = std::move(page.nextToken);
+  co_return walk.token.empty();
 }
 
 kj::Promise<ChangeWindow> PagedChangeStore::discover() {
-  ChangeWindow window;
-  std::string token;
-  do {
-    auto page = co_await bucket.listPage(changesPrefix(), pageSize, token);
-    for (auto& item : page.objects) {
-      if (auto at = position(item.key)) {
-        window.first.try_emplace(at->writer, at->sequence);
-        window.heads[at->writer] = at->sequence;
-      }
-    }
-    KJ_REQUIRE(page.nextToken.empty() || page.nextToken != token, "stalled change listing");
-    token = std::move(page.nextToken);
-  } while (!token.empty());
-  co_return window;
+  Scan walk;
+  while (!(co_await nextPage(walk))) {}
+  co_return std::move(walk.window);
+}
+
+kj::Promise<std::optional<ChangeWindow>> PagedChangeStore::discoverStep() {
+  // Cancellation and errors discard this walk, including its continuation.
+  auto walk = std::move(scan);
+  if (!walk) walk = std::make_unique<Scan>();
+  for (uint32_t i = 0; i < pagesPerPoll; ++i) {
+    if (co_await nextPage(*walk)) co_return std::move(walk->window);
+  }
+  scan = std::move(walk);
+  co_return std::nullopt;
 }
 
 kj::Promise<Cursor> PagedChangeStore::heads() {
+  scan.reset();
   co_return (co_await discover()).heads;
 }
 
@@ -150,6 +212,7 @@ kj::Promise<void> PagedChangeStore::prune(uint64_t keepMs) {
   std::string token, retained;
   do {
     auto page = co_await bucket.listPage(changesPrefix(), pageSize, token);
+    KJ_REQUIRE(page.nextToken.empty() || page.nextToken != token, "stalled change pruning");
     for (auto& item : page.objects) {
       auto at = position(item.key);
       if (!at || at->writer == retained) continue;
@@ -159,9 +222,10 @@ kj::Promise<void> PagedChangeStore::prune(uint64_t keepMs) {
         retained = at->writer;
         continue;
       }
+      // A retry at this expired position has the same immutable
+      // contents. It cannot reverse a delete already sent.
       co_await bucket.remove(item.key);
     }
-    KJ_REQUIRE(page.nextToken.empty() || page.nextToken != token, "stalled change pruning");
     token = std::move(page.nextToken);
   } while (!token.empty());
 }
@@ -174,32 +238,73 @@ ChangeKey newChangeWriter() {
 
 kj::Promise<void> appendChange(ChangeStore& store, ChangeKey at, Change change) {
   key(at);
-  validate(change);
-  try {
-    if (co_await store.createOnce(at, change)) co_return;
-  } catch (const kj::Exception&) {
-    // Even a missing object on read-back cannot rule out a late create.
-    // The caller keeps this exact position and content until confirmed.
+  auto bytes = encodeChange(change);
+  // A position may be dispatched only after its facts exist. Every
+  // earlier position must have reached this point too. A reader that
+  // sees a successor can therefore recover all predecessors by recheck.
+  auto digest = sha256Hex(bytes);
+  auto& writer = store.dispatched[at.writer];
+  if (at.sequence > writer.high) {
+    KJ_REQUIRE(at.sequence - writer.high == 1, "change dispatched out of order");
+    writer.unresolved.emplace(at.sequence, digest);
+    writer.high = at.sequence;
   }
-  auto found = co_await store.read(at);
-  KJ_REQUIRE(found.has_value(), "change append unresolved");
-  KJ_REQUIRE(*found == change, "change position has different content");
+  std::optional<kj::Exception> lost;
+  if (auto it = writer.unresolved.find(at.sequence); it != writer.unresolved.end()) {
+    KJ_REQUIRE(it->second == digest, "changed bytes on retry");
+    try {
+      if (co_await store.createOnce(at, change)) {
+        writer.unresolved.erase(at.sequence);
+        co_return;
+      }
+    } catch (kj::Exception& error) {
+      lost.emplace(kj::mv(error));
+    }
+  }
+  // A settled position can be verified, never reused after expiration.
+  ChangeStore::Hint found;
+  try {
+    found = co_await store.lookup(at);
+  } catch (kj::Exception& error) {
+    markWriteOutcomeUnknown(error);
+    throw;
+  }
+  if (!found.change && !found.unsupported) {
+    if (!lost) lost.emplace(storageFailure(kj::Exception::Type::FAILED, kj::str("change append unresolved")));
+    markWriteOutcomeUnknown(*lost);
+    kj::throwFatalException(kj::mv(*lost));
+  }
+  KJ_REQUIRE(found.change == change && (!found.bytes || *found.bytes == bytes),
+      "change position has different content");
+  writer.unresolved.erase(at.sequence);
 }
 
 ChangeWriter::ChangeWriter(ChangeStore& store): store(store), next(newChangeWriter()) {}
 
-kj::Promise<ChangeKey> ChangeWriter::append(Change change) {
-  KJ_REQUIRE(!busy && next.sequence != 0, "writer busy or exhausted");
-  validate(change);
-  if (!pending) pending = std::move(change);
-  else KJ_REQUIRE(*pending == change, "previous change unresolved");
-  busy = true;
-  KJ_DEFER(busy = false);
+kj::Promise<ChangeKey> ChangeWriter::finish() {
   co_await appendChange(store, next, *pending);
   pending.reset();
   auto written = next;
   ++next.sequence;
   co_return written;
+}
+
+kj::Promise<ChangeKey> ChangeWriter::retryPending() {
+  KJ_REQUIRE(!busy && pending.has_value(), "no pending change available");
+  busy = true;
+  KJ_DEFER(busy = false);
+  co_return co_await finish();
+}
+
+kj::Promise<ChangeKey> ChangeWriter::append(Change change) {
+  KJ_REQUIRE(!busy, "writer busy");
+  validate(change);
+  busy = true;
+  KJ_DEFER(busy = false);
+  if (pending) co_await finish();
+  KJ_REQUIRE(next.sequence != 0, "writer exhausted");
+  pending = std::move(change);
+  co_return co_await finish();
 }
 
 kj::Promise<ChangeKey> ChangeWriter::announceClaim(std::string hostname, kj::Promise<bool> confirmed) {
@@ -210,29 +315,56 @@ kj::Promise<ChangeKey> ChangeWriter::announceClaim(std::string hostname, kj::Pro
 }
 
 kj::Promise<Cursor> startAtHeads(ChangeStore& store) {
-  return store.heads();
+  auto heads = co_await store.heads();
+  store.previous = {{}, heads};
+  store.lastProbe.clear();
+  co_return std::move(heads);
 }
 
 namespace {
-// Record the recovery boundary *before* asking the catalog to recheck.
-// A concurrent append after that boundary is still the next named read.
-kj::Promise<Changes> follow(ChangeStore& store, Cursor cursor, uint32_t limit,
+struct Round {
+  Changes changes;
+  std::set<std::string> gaps;
+  std::exception_ptr failure;
+  bool listFailed = false;
+};
+
+// The first observation of a sequence is independent of the positions
+// already acknowledged. Keep unread tails until a full recheck covers
+// them, even if a delayed duplicate makes a writer look present again.
+kj::Promise<Round> follow(ChangeStore& store, Cursor cursor, uint32_t limit,
     bool discover, ChangeWindow& window, std::string& lastWriter,
-    const std::map<std::string, Changes>& outstanding, std::set<std::string>& gaps) {
+    const std::map<std::string, Changes>& outstanding, std::function<void(const Change*)> invalidate) {
   KJ_REQUIRE(limit > 0, "empty change batch limit");
-  Changes result{std::move(cursor), {}, false};
+  Round round;
+  auto& result = round.changes;
+  auto& gaps = round.gaps;
+  result.through = std::move(cursor);
   if (discover) {
-    auto fresh = co_await store.discover();
-    // If an entire writer disappeared, a missing final entry leaves no
-    // successor to expose the gap. Recheck on that transition as well.
-    for (auto& [writer, head] : window.heads) {
-      if (!fresh.heads.contains(writer)) {
-        gaps.insert(writer);
-        result.through.erase(writer);
-      }
+    std::optional<ChangeWindow> fresh;
+    try {
+      fresh = co_await store.discoverStep();
+    } catch (const kj::Exception& error) {
+      if (!isStorageFailure(error)) throw;
+      round.listFailed = true;
+      round.failure = std::current_exception();
+      co_return round;
     }
-    result.observedHeads = fresh.heads;
-    window = std::move(fresh);
+    if (fresh) {
+      for (auto& [writer, head] : window.heads) {
+        auto now = fresh->heads.find(writer);
+        if (now == fresh->heads.end()) {
+          gaps.insert(writer);
+          result.through.erase(writer);
+        } else if (now->second < head &&
+            (!result.through.contains(writer) || result.through.at(writer) < head)) {
+          gaps.insert(writer);
+          result.through[writer] = head;
+        }
+      }
+      result.observedHeads = fresh->heads;
+      window = std::move(*fresh);
+    }
   }
 
   // A newly discovered writer's first - 1 is a read offset only. It
@@ -250,45 +382,70 @@ kj::Promise<Changes> follow(ChangeStore& store, Cursor cursor, uint32_t limit,
     }
   }
 
+  if (!gaps.empty() && invalidate) invalidate(nullptr);
+
   // One read per writer per round. Rotate the starting point across
   // bounded batches so even a constantly busy first writer yields.
   std::deque<Cursor::iterator> ready;
   auto start = offsets.upper_bound(lastWriter);
   for (auto it = start; it != offsets.end(); ++it) ready.push_back(it);
   for (auto it = offsets.begin(); it != start; ++it) ready.push_back(it);
-  while (!ready.empty() && result.entries.size() < limit) {
+  // Even an empty poll has a finite request budget. Rotate on misses
+  // and errors too, so an idle prefix cannot hide later writers.
+  auto probes = std::max(limit, 8u);
+  while (!ready.empty() && result.entries.size() < limit && probes) {
     auto it = ready.front();
     ready.pop_front();
     auto& [writer, through] = *it;
     if (through == UINT64_MAX || outstanding.contains(writer)) continue;
     ChangeKey next{writer, through + 1};
-    auto change = co_await store.read(next);
-    if (change) {
-      if (through && !result.through.contains(writer)) gaps.insert(writer);
+    --probes;
+    lastWriter = writer;
+    ChangeStore::Hint hint;
+    try {
+      hint = co_await store.lookup(next);
+    } catch (const kj::Exception& error) {
+      // Bucket compatibility errors stop the reader. A failed storage
+      // request leaves just this writer behind for the next tick.
+      if (!isStorageFailure(error)) throw;
+      if (!round.failure) round.failure = std::current_exception();
+      continue;
+    }
+    auto& change = hint.change;
+    if (hint.unsupported) {
+      gaps.insert(writer);
+      result.through[writer] = next.sequence;
+      if (invalidate) invalidate(nullptr);
+    } else if (change) {
+      bool gap = through && !result.through.contains(writer);
+      if (gap) gaps.insert(writer);
+      if (gap && invalidate) invalidate(nullptr);
+      if (invalidate) invalidate(&*change);
       result.entryKeys.push_back(next);
       result.entries.push_back(std::move(*change));
       result.through[writer] = ++through;
-      lastWriter = writer;
       ready.push_back(it);
     } else if (auto head = window.heads.find(writer); head != window.heads.end() && through < head->second) {
       // An interior hole, or pruning between LIST and GET. A later
       // sequence can also overtake an append whose reply was delayed.
       gaps.insert(writer);
+      if (invalidate) invalidate(nullptr);
       result.through[writer] = head->second;
     }
   }
   result.recheckLoaded = !gaps.empty();
-  co_return result;
+  co_return round;
 }
 }  // namespace
 
 kj::Promise<Changes> advance(ChangeStore& store, Cursor cursor, uint32_t maxEntries) {
-  ChangeWindow window;
-  window.heads = cursor;
-  std::string last;
+  auto window = store.previous;
+  if (window.heads.empty()) window.heads = cursor;
   const std::map<std::string, Changes> empty;
-  std::set<std::string> gaps;
-  co_return co_await follow(store, std::move(cursor), maxEntries, true, window, last, empty, gaps);
+  auto round = co_await follow(store, std::move(cursor), maxEntries, true, window, store.lastProbe, empty, {});
+  if (round.failure) std::rethrow_exception(round.failure);
+  store.previous = std::move(window);
+  co_return std::move(round.changes);
 }
 
 ChangeReader::ChangeReader(ChangeStore& store, Cursor start, Refresh refresh)
@@ -309,6 +466,23 @@ kj::Promise<void> ChangeReader::load(std::string tenantId, Stage stage) {
     break;
   }
   if (load.done) load.done->fulfill();
+}
+
+// Invalidate immediately after the GET, before the next I/O. In
+// particular a slow refresh for A must not allow a stale B to publish.
+void ChangeReader::invalidate(const Change* hint) {
+  for (auto& [id, load] : loading) {
+    if (!hint) {
+      load.dirty = true;
+      continue;
+    }
+    auto& change = *hint;
+    if (auto revision = change.revisions.find(id); revision != change.revisions.end()) {
+      load.floor = std::max(load.floor, revision->second);
+      load.dirty = true;
+    }
+    if (!change.claimedHostnames.empty() || !change.deletedNamespaces.empty()) load.dirty = true;
+  }
 }
 
 kj::Promise<void> ChangeReader::apply(Changes part) {
@@ -358,11 +532,34 @@ kj::Promise<void> ChangeReader::poll(uint32_t maxEntries, bool discover, bool re
   polling = true;
   KJ_DEFER(polling = false);
 
-  // Retain newly discovered writers even if this batch filled up first.
-  // Do not forget a vanished writer on a failed or cancelled GET.
   auto window = known;
-  std::set<std::string> gaps, ready;
-  auto batch = co_await follow(store, cursor, maxEntries, discover, window, lastWriter, outstanding, gaps);
+  auto round = co_await follow(store, cursor, maxEntries, discover, window, lastWriter, outstanding,
+      [this](const Change* change) { invalidate(change); });
+  if (round.listFailed) {
+    // Never commit a partial walk or use it to retire a writer. An
+    // independent timer can still reconcile the existing residents.
+    if (recheck) {
+      bool pending = recheckPending;
+      recheckPending = true;
+      co_await apply(Changes{cursor, {}, true});
+      recheckPending = pending;
+    }
+    std::rethrow_exception(round.failure);
+  }
+  auto& batch = round.changes;
+  auto& gaps = round.gaps;
+  auto& failure = round.failure;
+  std::set<std::string> ready;
+  if (batch.observedHeads && recheckPending) {
+    // Two complete discoveries without a writer are enough to forget
+    // its individual records. The full recheck obligation stays until it
+    // succeeds, regardless of how many writers restart in the meantime.
+    auto expired = [&](auto& item) {
+      return !known.heads.contains(item.first) && !window.heads.contains(item.first);
+    };
+    std::erase_if(cursor, expired);
+    std::erase_if(outstanding, expired);
+  }
   known = std::move(window);
   // One unacknowledged batch at most per live writer. A failed
   // writer occupies no slots in the next bounded round of new reads.
@@ -386,19 +583,28 @@ kj::Promise<void> ChangeReader::poll(uint32_t maxEntries, bool discover, bool re
   recheckPending |= full;
   if (recheckPending && batch.observedHeads) recheckHasDiscovery = true;
   if (idle || recheck) {
-    for (auto& [writer, part] : outstanding) {
-      if (!part.recheckLoaded) ready.insert(writer);
+    auto it = outstanding.upper_bound(lastRetry);
+    auto retries = maxEntries;
+    for (size_t left = outstanding.size(); left && retries; --left) {
+      if (it == outstanding.end()) it = outstanding.begin();
+      if (!it->second.recheckLoaded && ready.insert(it->first).second) {
+        --retries;
+        lastRetry = it->first;
+      }
+      ++it;
     }
   }
 
   // Report each success immediately, even if a sibling has failed.
   // Rethrow the first failure after draining the rest.
-  std::exception_ptr failure;
+  if (full) invalidate(nullptr);
   for (auto& writer : ready) {
     auto& part = outstanding.at(writer);
     try {
       auto delivery = part;
-      if (!recheckPending) delivery.observedHeads = batch.observedHeads;
+      // Deliver the complete writer set at most once, not one copy
+      // per writer. A full recheck carries it when one is due.
+      if (!recheckPending) delivery.observedHeads = std::exchange(batch.observedHeads, std::nullopt);
       co_await apply(std::move(delivery));
       cursor[writer] = part.through.at(writer);
       outstanding.erase(writer);
