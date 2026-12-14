@@ -195,7 +195,7 @@ struct Fake final: PartnerIO, TestCodec {
   std::map<std::pair<size_t, uint64_t>, Commit> durable;
   std::set<size_t> active;
   std::map<Scope, std::set<size_t>> pending, roster;
-  mutable size_t scanVisits = 0;
+  mutable size_t scanVisits = 0, scopedVisits = 0;
   uint32_t pageSizeLimit = 2;
   std::vector<PartnerRecovery> streams;
   std::vector<std::pair<Shard, Term>> fences;
@@ -363,6 +363,7 @@ struct Fake final: PartnerIO, TestCodec {
     RecoveryPage result;
     for (; it != entries->end() && result.positions.size() < std::min(limit, pageSizeLimit); ++it) {
       ++scanVisits;
+      if (scope) ++scopedVisits;
       result.positions.push_back(streams.at(*it));
     }
     if (it != entries->end()) result.next = std::to_string(*it);
@@ -894,7 +895,7 @@ void departureFences(kj::WaitScope& wait) {
     }
   }
   // A's scoped retry also visits the record held by the departure scan.
-  KJ_REQUIRE(io.fences.size() == 129 && io.scanVisits == 2 && io.attempts.size() == 1);
+  KJ_REQUIRE(io.fences.size() == 129 && io.scopedVisits == 1 && io.attempts.size() == 1);
   io.create.release();
   leaving.wait(wait);
   KJ_REQUIRE(io.durable.empty() && io.bucket.size() == 1);
@@ -965,6 +966,40 @@ void retryLostHintDuringDeparture(kj::WaitScope& wait) {
   KJ_REQUIRE(!leaving.poll(wait) && io.bucket.size() == 1 && io.bucket.front().first.database == b.database);
   KJ_REQUIRE(io.hintAttempts == 3 && io.fenceCalls == 2 && log.activity().pendingScopes == 0);
   KJ_REQUIRE(io.hints.size() == 3 && io.hints.at(1) == io.hints.at(2));
+  io.create.release();
+  leaving.wait(wait);
+  KJ_REQUIRE(io.bucket.size() == 2 && io.durable.empty());
+}
+
+void restartedScopedRetry(kj::WaitScope& wait) {
+  Fake io;
+  io.pageSizeLimit = 1;
+  auto object = onShard(tenantB.number);
+  object.namespaceId = tenantB.namespaceId;
+  Record b{1, {object, 0}, old, tenantB.number};
+  {
+    PartnerLog log("peer", io, 30000, io.limit, io);
+    confirmed(Record{1}.send(log).wait(wait), 1);
+    confirmed(b.send(log).wait(wait), 1, b.database);
+    io.create.hold = true;
+    auto leaving = log.leavePermanently();
+    KJ_REQUIRE(!leaving.poll(wait) && io.closed && io.create.waiting.size() == 1);
+    io.loseHintReply = true;
+    fails(log.finish(tenantB, old, successor, {}, 1), wait, "lost hint reply");
+    KJ_REQUIRE(io.fenced(tenantB, old) && io.durable.size() == 2);
+  }
+  io.create.release();
+  io.loseHintReply = false;
+  PartnerLog restarted("peer", io, 30000, io.limit, io);
+  io.create.hold = true;
+  auto leaving = restarted.leavePermanently();
+  KJ_REQUIRE(!leaving.poll(wait) && io.create.waiting.size() == 1);
+  KJ_REQUIRE(restarted.activity().pendingScopes == 0);
+  io.create.hold = false;
+  restarted.tick(2).wait(wait);
+  wait.poll();
+  KJ_REQUIRE(io.bucket.size() == 1 && io.bucket.front().first.database == b.database);
+  KJ_REQUIRE(!leaving.poll(wait) && io.durable.size() == 1 && io.fenceCalls == 1);
   io.create.release();
   leaving.wait(wait);
   KJ_REQUIRE(io.bucket.size() == 2 && io.durable.empty());
@@ -3094,6 +3129,7 @@ int main() {
   canceledFinishDuringDeparture(wait);
   departureFences(wait);
   retryLostHintDuringDeparture(wait);
+  restartedScopedRetry(wait);
   boundedScopes(wait);
   canceledFinish(wait);
   boundedRecovery(wait);

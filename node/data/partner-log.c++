@@ -931,6 +931,29 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
     co_await drain({}, now, io.diskFull(), true);
   }
 
+  void discoverFenced() {
+    // A restarted departure has no in-memory retry keys. A fence and
+    // retained frames are the durable work list. Look past a stalled
+    // departure page without reading WAL or staging another global drain.
+    std::string cursor;
+    unsigned started = 0;
+    do {
+      auto page = io.recover({}, cursor, PAGE);
+      KJ_REQUIRE(page.positions.size() <= PAGE && (page.next.empty() || page.next != cursor));
+      for (auto& entry : page.positions) {
+        if (unfinished.size() >= limits.pendingScopes || started == 16) return;
+        auto& pos = entry.durable;
+        Shard shard{pos.database.object.namespaceId, pos.shard};
+        auto key = fence(shard, pos.term);
+        if (!unfinished.contains(key) && io.fenced(shard, pos.term)) {
+          tasks.add(requestFinish(shard, pos.term));
+          ++started;
+        }
+      }
+      cursor = std::move(page.next);
+    } while (!cursor.empty());
+  }
+
   void retryUploads() {
     if (unfinished.empty()) return;
     auto it = lastUploadRetry ? unfinished.upper_bound(*lastUploadRetry) : unfinished.begin();
@@ -973,8 +996,9 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
       else if (recoveryUploads.available && extraScans < limits.recoveryUploads)
         jobs.add(checkReady(now));
       else jobs.add(scanning->addBranch());
-    } else if (!leaving) {
-      tasks.add(leavePermanently());
+    } else {
+      if (!leaving) tasks.add(leavePermanently());
+      discoverFenced();
     }
     co_await kj::joinPromises(jobs.releaseAsArray());
   }
