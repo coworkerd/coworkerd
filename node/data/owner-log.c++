@@ -284,7 +284,7 @@ public:
     if (!number || (never && confirmed)) throw std::invalid_argument("invalid recovered position");
     std::lock_guard lock(mutex);
     auto& account = accounts[stream(db, term)];
-    if (account.checking() || account.frozen(number) || (never && number <= account.confirmed)) {
+    if (account.frozen(number) || (never && number <= account.confirmed)) {
       throw std::invalid_argument("incompatible recovered position");
     }
     auto it = account.charges.find(number);
@@ -298,6 +298,9 @@ public:
       it->second.check.reset();
       return;
     }
+    // An existing prefix charge may be reattached during a suffix check.
+    // Never import a new one there or revive a concurrently covered one.
+    if (account.checking()) throw std::invalid_argument("new charge during recovery");
     // Reopening under a smaller limit must preserve the entire debt.
     // New reservations wait for coverage to restore headroom.
     if (bytes > UINT64_MAX - used) throw std::overflow_error("recovered upload bytes overflow");

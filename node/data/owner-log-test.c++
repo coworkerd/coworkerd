@@ -1467,6 +1467,26 @@ struct SuffixDisk final : SuffixRecovery {
   }
 };
 
+void coveredWhileChecking(kj::WaitScope& wait) {
+  auto node = makeNodeUploadBudget(2 * recordSize);
+  node->recover(root, first, 1, recordSize, true);
+  node->recover(root, first, 2, recordSize, false, RecoveryExposure::NEVER_EXPOSED);
+  SuffixDisk disk({root, first, 2, 2});
+  disk.known = disk.valid = disk.gated = true;
+  disk.local.insert(1);
+  auto result = node->discardSuffix(disk.expected, disk).eagerlyEvaluate(nullptr);
+  wait.poll();
+  node->recover(root, first, 1, recordSize, true);
+  disk.bucket.insert(1);
+  node->covered(file(root, first, 1));
+  auto prefix = node->reserve(facet, first, recordSize);
+  KJ_REQUIRE(bool(prefix) && !node->reserve(facet, first, 1));
+  invalid([&]() { node->recover(root, first, 1, recordSize, true); });
+  disk.gated = false;
+  disk.gates.at(0)->fulfill();
+  KJ_REQUIRE(result.wait(wait) && bool(node->reserve(facet, first, recordSize)));
+}
+
 void locateBoundary(kj::WaitScope& wait) {
   auto node = makeNodeUploadBudget(2 * recordSize);
   {
@@ -1567,6 +1587,14 @@ void suffixAfterHole(kj::WaitScope& wait) {
     for (size_t i = 0; i < 5; ++i) {
       wait.poll();
       KJ_REQUIRE(disk.gates.size() == i + 1 && !node->reserve(facet, first, 1));
+      if (keepPrefix) {
+        // Attaching the same retained charge cannot move the boundary,
+        // change its evidence or turn a suffix entry into a survivor.
+        node->recover(root, first, 1, recordSize, true);
+        invalid([&]() { node->recover(root, first, 1, recordSize - 1, true); });
+        invalid([&]() { node->recover(root, first, 1, recordSize, false); });
+        invalid([&]() { node->recover(root, first, 2, recordSize, false); });
+      }
       KJ_REQUIRE(!node->discardSuffix(suffix, disk).wait(wait));
       disk.gates[i]->fulfill();
     }
@@ -3201,6 +3229,7 @@ int main() {
   lastLeaseCheck(wait);
   slowRetry(wait);
   retryAndFence(wait);
+  coveredWhileChecking(wait);
   locateBoundary(wait);
   inspectedConflict(wait);
   retainFacetPrefix(wait);
