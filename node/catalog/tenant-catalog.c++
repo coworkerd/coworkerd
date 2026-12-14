@@ -216,20 +216,7 @@ struct TenantCatalog::State {
     for (auto& claim : tenant->verified) {
       auto old = owners.find(claim.hostname);
       if (old != owners.end() && old->second.sequence > claim.sequence) continue;
-      misses.erase({Name::HOST, claim.hostname});
-      changedHost(claim.hostname);
       owners[claim.hostname] = claim;
-      // Fence old observations even if this new owner is evicted before
-      // the other load resumes. A waiting miss may predate the claim.
-      for (auto& [name, load] : pending) {
-        if (name.kind == Name::HOST) {
-          if (name.value == claim.hostname && (!load->claim || load->claim->sequence < claim.sequence))
-            load->invalidate(0);
-        } else if (auto checked = load->checking.find(claim.hostname);
-            checked != load->checking.end() && checked->second < claim.sequence) {
-          load->invalidate(0);
-        }
-      }
     }
     it->second.unavailable = false;
     it->second.tenant = std::move(tenant);
@@ -241,7 +228,7 @@ struct TenantCatalog::State {
   // an in-flight read even before its first reply identifies a revision.
   // All waiters stay on the same fork across a retry.
   struct Load {
-    uint64_t minimum = 0;
+    uint64_t minimum = 0, revision = 0;
     unsigned waiters = 0;
     bool retry = false, refreshOnly = false;
     std::optional<Claim> claim;
@@ -328,6 +315,67 @@ struct TenantCatalog::State {
     co_return co_await load->result.addBranch();
   }
 
+  // Claims are immutable. A later slot disproves an older proof as soon
+  // as we see it, even if fetching the new owner's content later fails.
+  void observeClaim(const Claim& claim, const Load& observer) {
+    auto owner = owners.find(claim.hostname);
+    if (owner != owners.end() && owner->second.sequence < claim.sequence) {
+      owners.erase(owner);
+      changedHost(claim.hostname);
+    }
+    for (auto& [name, load] : pending) {
+      if (load.get() == &observer) continue;
+      if (name.kind == Name::HOST) {
+        if (name.value == claim.hostname && (!load->claim || load->claim->sequence < claim.sequence))
+          load->invalidate(0);
+      } else if (auto checked = load->checking.find(claim.hostname);
+          checked != load->checking.end() && checked->second < claim.sequence) {
+        // A pending read can still return this exact claim. Save the
+        // minimum slot and restart only if its reply is actually older.
+        if (checked->second == 0) checked->second = claim.sequence;
+        else load->invalidate(0);
+      }
+    }
+  }
+
+  // A probe and an ID load can be reading the same tenant independently.
+  // Keep the newer observation on the outstanding reads themselves. A
+  // resident may be evicted before the earlier reply arrives.
+  void observeManifest(const Manifest& manifest, Load& observer) {
+    auto& id = manifest.tenantId;
+    auto revision = manifest.revision;
+    observer.revision = revision;
+    misses.erase({Name::ID, id});
+    withdrawReleased(manifest);
+    for (auto& [name, load] : pending) {
+      if (load.get() == &observer || load->revision >= revision) continue;
+      if (name.kind == Name::ID && name.value == id && load->minimum < revision)
+        load->invalidate(revision);
+      if (name.kind == Name::HOST && load->claim && load->claim->tenantId == id) {
+        // Keep a pending probe's failure semantics. Discard an older
+        // snapshot on arrival, even if this observer is no longer cached.
+        if (load->revision == 0) load->minimum = std::max(load->minimum, revision);
+        else load->invalidate(0);
+      }
+    }
+  }
+
+  void invalidateReads(const std::string& id, uint64_t revision, const Load& observer) {
+    for (auto& [name, load] : pending) {
+      if (load.get() == &observer) continue;
+      if (name.kind == Name::ID && name.value == id) load->invalidate(revision);
+      if (name.kind == Name::HOST && load->claim && load->claim->tenantId == id)
+        load->invalidate(0);
+    }
+  }
+
+  // A historical claim can reveal deletion before an ID refresh. Retire
+  // all proofs and prevent a delayed read from installing them again.
+  void observeDeletion(const std::string& id, const Load& observer) {
+    remove(id);
+    invalidateReads(id, 0, observer);
+  }
+
   // Only a verified live head can invalidate older views. A delayed
   // error for that head must not withdraw a later successful publication.
   void oversizedHead(const std::string& id, uint64_t revision, const Load& sourceLoad) {
@@ -336,12 +384,7 @@ struct TenantCatalog::State {
       withdraw(it->second);
     }
     misses.erase({Name::ID, id});
-    for (auto& [name, other] : pending) {
-      if (other.get() == &sourceLoad) continue;
-      if (name.kind == Name::ID && name.value == id) other->invalidate(revision);
-      if (name.kind == Name::HOST && other->claim && other->claim->tenantId == id)
-        other->invalidate(0);
-    }
+    invalidateReads(id, revision, sourceLoad);
   }
 
   kj::Promise<std::optional<Manifest>> readManifest(const std::string& id, Load& load) {
@@ -364,9 +407,13 @@ struct TenantCatalog::State {
     Lookup result;
     do {
       load.retry = false;
+      load.revision = 0;
       load.checking.clear();
       load.namespaces.clear();
-      if (name.kind == Name::HOST) load.claim.reset();
+      if (name.kind == Name::HOST) {
+        load.claim.reset();
+        load.minimum = 0;  // a retried claim may name a different tenant
+      }
       if (load.claim) load.checking[load.claim->hostname] = load.claim->sequence;
       auto signal = kj::newPromiseAndFulfiller<void>();
       load.changed = kj::mv(signal.fulfiller);
@@ -384,11 +431,11 @@ struct TenantCatalog::State {
 
     // No suspension between checking the fence and installing the result.
     finish(name);
-    if (load.refreshOnly && !residents.contains(name.value)) co_return result;
+    bool evicted = load.refreshOnly && !residents.contains(name.value);
     if (failed(result, LookupError::NOT_FOUND)) {
-      if (name.kind == Name::ID) remove(name.value);
-      misses.remember(name, source.monotonicMs(), limits);
-    } else if (name.kind == Name::ID && std::holds_alternative<Tenant>(result)) {
+      if (name.kind == Name::ID) observeDeletion(name.value, load);
+      if (!evicted) misses.remember(name, source.monotonicMs(), limits);
+    } else if (!evicted && name.kind == Name::ID && std::holds_alternative<Tenant>(result)) {
       misses.erase(name);
       result = publish(name.value, std::get<Tenant>(result), !load.refreshOnly);
     }
@@ -519,19 +566,25 @@ struct TenantCatalog::State {
         co_return LookupError::STORAGE_UNAVAILABLE;
       if (manifest->status == "deleting") co_return LookupError::NOT_FOUND;
       if (manifest->status != "active") co_return LookupError::STORAGE_UNAVAILABLE;
-      withdrawReleased(*manifest);
+      observeManifest(*manifest, load);
       next->verified.clear();
       bool confirm = false;
       for (auto& [host, pair] : manifest->hostnames) {
         if (!pair.sequence) co_return LookupError::STORAGE_UNAVAILABLE;
         if (host == defaultHost) continue;
         bool supplied = load.claim && load.claim->hostname == host;
-        load.checking[host] = 0;
+        auto& sequence = load.checking[host];
+        sequence = 0;
         auto claim = supplied ? load.claim : co_await source.latest(host);
+        if (sequence && (!claim || claim->sequence < sequence)) {
+          load.invalidate(0);
+          co_return LookupError::STORAGE_UNAVAILABLE;
+        }
         if (!claim) continue;
         if (claim->hostname != host || !claim->sequence || !validTenantId(claim->tenantId))
           co_return LookupError::STORAGE_UNAVAILABLE;
-        load.checking[host] = claim->sequence;
+        sequence = claim->sequence;
+        observeClaim(*claim, load);
         if (ownsHostname(*claim, *manifest)) {
           confirm |= !supplied;
           next->verified.push_back(std::move(*claim));
@@ -547,6 +600,11 @@ struct TenantCatalog::State {
         co_return LookupError::STORAGE_UNAVAILABLE;
       if (latest->revision == manifest->revision && latest->computation == manifest->computation) break;
       manifest = std::move(latest);
+    }
+    // A proved owner rules out fallback even if validation below fails.
+    for (auto& claim : next->verified) {
+      misses.erase({Name::HOST, claim.hostname});
+      changedHost(claim.hostname);
     }
     next->manifest = std::move(*manifest);
     for (auto [entry, kind] : activeNamespaces(next->manifest)) {
@@ -571,25 +629,30 @@ struct TenantCatalog::State {
     if (claim->hostname != host || !claim->sequence || !validTenantId(claim->tenantId))
       co_return LookupError::STORAGE_UNAVAILABLE;
     load.claim = claim;
+    observeClaim(*claim, load);
     Name id{Name::ID, claim->tenantId};
     Demand paid{true};
     // Check the pair before waiting for an in-flight ID load. That
     // load may still be fetching a former claimant's unrelated code.
     auto manifest = co_await readManifest(id.value, load);
-    if (!manifest) co_return LookupError::NOT_FOUND;
-    if (manifest->tenantId != id.value || !manifest->revision) co_return LookupError::STORAGE_UNAVAILABLE;
-    if (manifest->status == "deleting") co_return LookupError::NOT_FOUND;
+    if (manifest && (manifest->tenantId != id.value || !manifest->revision))
+      co_return LookupError::STORAGE_UNAVAILABLE;
+    if (load.minimum && (!manifest || manifest->revision < load.minimum)) {
+      load.invalidate(0);
+      co_return LookupError::STORAGE_UNAVAILABLE;
+    }
+    if (!manifest || manifest->status == "deleting") {
+      observeDeletion(id.value, load);
+      co_return LookupError::NOT_FOUND;
+    }
     if (manifest->status != "active") co_return LookupError::STORAGE_UNAVAILABLE;
-    withdrawReleased(*manifest);
+    observeManifest(*manifest, load);
     // A former claimant's code and namespace registrations are unrelated
     // to the path tenant and must not obstruct a proven unowned fallback.
     auto pair = manifest->hostnames.find(host);
     if (pair != manifest->hostnames.end() && !pair->second.sequence)
       co_return LookupError::STORAGE_UNAVAILABLE;
-    if (!ownsHostname(*claim, *manifest)) {
-      if (auto it = pending.find(id); it != pending.end()) it->second->invalidate(manifest->revision);
-      co_return LookupError::NOT_FOUND;
-    }
+    if (!ownsHostname(*claim, *manifest)) co_return LookupError::NOT_FOUND;
     bool joined = pending.contains(id);
     auto result = co_await lookup(id, false, 0, claim, &paid, std::move(manifest));
     // A joined ID load may have read its claims before this one existed.

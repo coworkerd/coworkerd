@@ -648,12 +648,15 @@ void claimBeforeNotification(kj::WaitScope& wait) {
     check(!first.poll(wait), "expected older lookup to be suspended");
     if (stage == BEFORE_MANIFEST) s.put("app", 2).hostnames["site.test"] = {"new", 1};
     if (stage != AFTER_CLAIM) s.claim("app", "site.test");
+    auto code = stage == AFTER_CLAIM ? kj::Own<kj::PromiseFulfiller<void>>() : s.delay("code:app");
     auto routed = f.catalog.route("site.test", "/");
     check(!routed.poll(wait), "route did not join the tenant load");
     gate->fulfill();
-    auto original = expect(first.wait(wait), "app");
+    if (code) code->fulfill();
     auto revision = stage == BEFORE_MANIFEST ? 2 : 1;
+    auto original = expect(first.wait(wait), "app", revision);
     auto tenant = expect(routed.wait(wait), "app", revision);
+    check(tenant == original, "joined request did not share the reconciled view");
     if (stage == AFTER_CLAIM)
       check(tenant == original && s.calls["read:app"] == 3 && s.calls["code:app"] == 1,
           "claim probe repeated a verified content load");
@@ -1479,6 +1482,231 @@ void failedRechecks(kj::WaitScope& wait) {
   }
 }
 
+// Learning about the winning claim revokes its predecessor even if the
+// winner cannot publish. Check both a resident and an unpublished proof.
+void failedWinner(kj::WaitScope& wait) {
+  enum Prior { LOADING, RESIDENT, MISS };
+  for (auto prior : {LOADING, RESIDENT, MISS}) {
+    Fixture f(wait);
+    auto& s = f.store;
+    s.route("default", "*", "/");
+    for (auto id : {"a", "b"}) s.route(id, "site.test", "/");
+    if (prior != MISS) {
+      s.put("a").hostnames["site.test"] = {"old", 1};
+      s.claim("a", "site.test", "old");
+    }
+    f.start();
+    Tenant held;
+    kj::Own<kj::PromiseFulfiller<void>> gate;
+    std::optional<kj::Promise<Lookup>> old;
+    if (prior == LOADING) {
+      gate = s.delay("code:a");
+      old.emplace(f.catalog.byId("a"));
+      check(!old->poll(wait), "older proof did not suspend");
+    } else if (prior == RESIDENT) {
+      held = expect(f.route("site.test", "/"), "a");
+    } else {
+      expect(f.route("site.test", "/"), "default");
+    }
+    if (prior != MISS) s.put("a", 2).hostnames.clear();
+    s.put("b").hostnames["site.test"] = {"new", prior == MISS ? 1u : 2u};
+    s.claim("b", "site.test");
+    s.errors.insert("code:b");
+    error(f.get("b"), LookupError::STORAGE_UNAVAILABLE);
+    if (held) check(held->verified.size() == 1 && expect(f.get("a"), "a")->verified.empty(),
+        "earlier resident still supplied a superseded proof");
+    if (old) {
+      gate->fulfill();
+      check(expect(old->wait(wait), "a", 2)->verified.empty(), "older proof published");
+    }
+    error(f.route("site.test", "/"), LookupError::STORAGE_UNAVAILABLE);
+    s.errors.clear();
+    expect(f.route("site.test", "/"), "b");
+  }
+}
+
+void joinedRevision(kj::WaitScope& wait) {
+  for (bool absent : {true, false}) {
+    Fixture f(wait);
+    auto& s = f.store;
+    const std::string ns(64, 'a');
+    s.route("default", "*", "/");
+    if (!absent) {
+      s.route("a", "site.test", "/");
+      s.put("a").hostnames["site.test"] = {"new", 1};
+      s.claim("a", "site.test");
+      s.put("a").databases["db"] = {{ns, 1, "active", 1024}, std::nullopt};
+      s.registrations[ns] = {ns, "a", NamespaceRegistration::DATABASE, 1024, 1};
+    }
+    f.start();
+    auto gate = s.delay(absent ? "read:a" : "code:a");
+    auto old = f.catalog.byId("a");
+    check(!old.poll(wait), "older ID request did not suspend");
+    if (absent) {
+      s.route("a", "site.test", "/");
+      s.put("a").hostnames["site.test"] = {"new", 1};
+      s.claim("a", "site.test");
+    } else {
+      check(s.calls["registration:" + ns] == 1, "did not check the original database");
+      s.put("a", 2).databases.at("db").status = "deleting";
+    }
+    auto newer = s.delay("code:a");
+    auto route = f.catalog.route("site.test", "/");
+    check(!route.poll(wait), "newer content was not awaited");
+    gate->fulfill();
+    newer->fulfill();
+    auto current = expect(route.wait(wait), "a", absent ? 1 : 2);
+    check(expect(old.wait(wait), "a", absent ? 1 : 2) == current, "older ID escaped the shared load");
+    if (!absent) check(current->manifest.databases.at("db").status == "deleting", "active database restored");
+    auto calls = s.total;
+    check(expect(f.route("site.test", "/"), "a", absent ? 1 : 2) == current &&
+        expect(f.get("a"), "a", absent ? 1 : 2) == current && calls == s.total, "cached a stale miss or view");
+  }
+}
+
+void releaseAfterProbe(kj::WaitScope& wait) {
+  Fixture f(wait);
+  auto& s = f.store;
+  s.route("a", "site.test", "/");
+  s.route("default", "*", "/");
+  s.put("a").hostnames["site.test"] = {"new", 1};
+  s.claim("a", "site.test");
+  f.start();
+  auto gate = s.delay("read:a");
+  auto old = f.catalog.route("site.test", "/");
+  check(!old.poll(wait), "hostname manifest probe did not suspend");
+  s.put("a", 2).hostnames.clear();
+  expect(f.get("a"), "a", 2);
+  f.catalog.evict();
+  gate->fulfill();
+  expect(old.wait(wait), "default");
+  expect(f.route("site.test", "/"), "default");
+  check(expect(f.get("a"), "a", 2)->verified.empty(), "released proof restored after eviction");
+}
+
+void historicalDeletion(kj::WaitScope& wait) {
+  enum State { RESIDENT, PENDING_ID, PENDING_HOST };
+  for (bool permanent : {false, true}) {
+    for (auto state : {RESIDENT, PENDING_ID, PENDING_HOST}) {
+      Fixture f(wait);
+      auto& s = f.store;
+      s.route("a", "live.test", "/");
+      s.put("a").hostnames["live.test"] = {"new", 1};
+      s.put("a").hostnames["former.test"] = {"new", 1};
+      s.claim("a", "live.test");
+      s.claim("a", "former.test");
+      s.put("a", 2).hostnames.erase("former.test");
+      f.start();
+      Tenant held;
+      kj::Own<kj::PromiseFulfiller<void>> gate;
+      std::optional<kj::Promise<Lookup>> old;
+      if (state == RESIDENT) {
+        held = expect(f.get("a"), "a", 2);
+      } else {
+        gate = s.delay(state == PENDING_ID ? "code:a" : "read:a");
+        old.emplace(state == PENDING_ID ? f.catalog.byId("a") : f.catalog.route("live.test", "/"));
+        check(!old->poll(wait), "old request did not suspend before deletion");
+      }
+      if (permanent) s.deleted.insert("a");
+      else s.put("a", 3).status = "deleting";
+      error(f.route("former.test", "/"), LookupError::NOT_FOUND);
+      if (old) {
+        gate->fulfill();
+        error(old->wait(wait), LookupError::NOT_FOUND);
+      }
+      error(f.get("a"), LookupError::NOT_FOUND);
+      error(f.route("live.test", "/"), LookupError::NOT_FOUND);
+      if (held) check(held->verified.size() == 1 && held->manifest.status == "active", "changed selected request");
+    }
+  }
+}
+
+void deletionAfterEviction(kj::WaitScope& wait) {
+  Fixture f(wait);
+  auto& s = f.store;
+  s.route("a", "live.test", "/");
+  s.put("a").hostnames["live.test"] = {"new", 1};
+  s.claim("a", "live.test");
+  f.start();
+  auto late = s.delay("read:a");
+  auto probe = f.catalog.route("live.test", "/");
+  check(!probe.poll(wait), "hostname probe did not suspend");
+  expect(f.get("a"), "a");
+  s.deleted.insert("a");
+  s.now = standard.recheckMs;
+  auto mark = s.delay("read:a");
+  auto refresh = f.catalog.recheckDue();
+  check(!refresh.poll(wait), "deletion check did not suspend");
+  f.catalog.evict();
+  mark->fulfill();
+  refresh.wait(wait);
+  late->fulfill();
+  error(probe.wait(wait), LookupError::NOT_FOUND);
+  error(f.get("a"), LookupError::NOT_FOUND);
+}
+
+void releaseDuringRecheck(kj::WaitScope& wait) {
+  Fixture f(wait, {4, 0, 0, 100, 1000, 200});
+  auto& s = f.store;
+  s.route("b", "*", "/b");
+  s.put("a");
+  s.claim("a", "former.test");
+  f.start();
+  expect(f.get("a"), "a");
+  s.put("a", 2);
+  s.now = standard.recheckMs;
+  auto gate = s.delay("code:a");
+  auto refresh = f.catalog.recheckDue();
+  check(!refresh.poll(wait), "recheck did not suspend");
+  for (unsigned i = 0; i < 4; ++i) {
+    expect(f.route("former.test", "/b"), "b");
+    check(!refresh.poll(wait) && s.calls["code:a"] == 2, "former host restarted same-revision work");
+  }
+  check(s.calls["claim:former.test"] == 4, "miss caching hid repeated probes");
+  gate->fulfill();
+  refresh.wait(wait);
+  expect(f.get("a"), "a", 2);
+}
+
+// The former owner may already have a new pending attempt. Repeated
+// probes observing the same old claim must not starve its claim read.
+void pendingAttemptDuringRecheck(kj::WaitScope& wait) {
+  Fixture f(wait, {4, 0, 0, 100, 1000, 200});
+  auto& s = f.store;
+  s.route("b", "*", "/b");
+  s.put("a");
+  s.claim("a", "former.test", "old");
+  f.start();
+  expect(f.get("a"), "a");
+  s.put("a", 2).hostnames["former.test"] = {"next", 2};
+  s.now = standard.recheckMs;
+  auto gate = s.delay("claim:former.test");
+  auto refresh = f.catalog.recheckDue();
+  check(!refresh.poll(wait), "claim recheck did not suspend");
+  for (unsigned i = 0; i < 4; ++i) {
+    expect(f.route("former.test", "/b"), "b");
+    check(!refresh.poll(wait) && s.calls["claim:former.test"] == i + 2, "restarted pending claim check");
+  }
+  gate->fulfill();
+  refresh.wait(wait);
+  check(expect(f.get("a"), "a", 2)->verified.empty(), "pending attempt gained ownership");
+}
+
+void sameSlotContenders(kj::WaitScope& wait) {
+  Fixture f(wait);
+  auto& s = f.store;
+  for (auto id : {"a", "b"}) {
+    s.route(id, "site.test", "/");
+    s.put(id).hostnames["site.test"] = {"same", 1};
+  }
+  s.claim("b", "site.test", "same");
+  f.start();
+  auto loser = expect(f.get("a"), "a");
+  check(loser->verified.empty() && loser->manifest.hostnames.contains("site.test"),
+      "loser used another tenant's identical claim pair");
+  expect(f.route("site.test", "/"), "b");
+}
+
 void delayedProofs(kj::WaitScope& wait) {
   // A late create cannot authorize the pair the reader held before it.
   Fixture f(wait);
@@ -1496,8 +1724,7 @@ void delayedProofs(kj::WaitScope& wait) {
   check(expect(a.wait(wait), "a", 2)->verified.empty(), "authorized a removed pending pair");
   expect(f.route("site.test", "/"), "default");
 
-  // A newer owner can finish before an older load publishes. Deliberately
-  // reuse the random number across tenants to check tenant identity.
+  // A newer owner can finish before an older load publishes, then be evicted.
   for (bool evictWinner : {false, true}) {
     Fixture g(wait);
     auto& t = g.store;
@@ -1728,12 +1955,14 @@ void joinClaimSlot(kj::WaitScope& wait) {
   // A copied number cannot make a proof from a different slot reusable.
   s.put("app", 2).hostnames["site.test"] = {"same", 2};
   s.claim("app", "site.test", "same");
+  auto fresh = s.delay("code:app");
   auto request = f.catalog.route("site.test", "/");
   check(!request.poll(wait), "new slot did not join pending content");
   stalled->fulfill();
-  auto prior = expect(first.wait(wait), "app");
+  check(!first.poll(wait), "superseded proof escaped the pending load");
+  fresh->fulfill();
   auto current = expect(request.wait(wait), "app", 2);
-  check(prior->verified.at(0).sequence == 1 && current->verified.at(0).sequence == 2 &&
+  check(expect(first.wait(wait), "app", 2) == current && current->verified.at(0).sequence == 2 &&
       expect(f.route("site.test", "/"), "app", 2) == current, "reused an old slot");
 }
 
@@ -1742,6 +1971,14 @@ void joinClaimSlot(kj::WaitScope& wait) {
 int main() {
   kj::EventLoop loop;
   kj::WaitScope wait(loop);
+  failedWinner(wait);
+  joinedRevision(wait);
+  releaseAfterProbe(wait);
+  historicalDeletion(wait);
+  deletionAfterEviction(wait);
+  releaseDuringRecheck(wait);
+  pendingAttemptDuringRecheck(wait);
+  sameSlotContenders(wait);
   histories(wait);
   readRaces(wait);
   readBudgets(wait);
