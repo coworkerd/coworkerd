@@ -1,5 +1,6 @@
 #pragma once
 
+#include "state/bucket-marker.h"
 #include "terms.h"
 
 #include <kj/async.h>
@@ -10,29 +11,37 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
+#include <variant>
 #include <vector>
 
 namespace coworkerd {
 class ObjectStore;
 }
 
-// docs/durable-data-format.md §§6.3–6.4 and docs/bucket-format.md §§4, 12.
+// docs/durable-data-format.md §§6.1, 6.3–6.4, 10 and docs/bucket-format.md §§4–5, 8–9, 11–12.
 // A waiting shard refuses requests with its own error and reports its missing
 // partners. Permanent loss may sacrifice confirmed data and needs an explicit
-// operator decision or voluntary departure after O13 closure and release.
+// operator decision with exclusion and lease expiry, or voluntary departure
+// after O13 closure, upload/settlement and release.
 namespace coworkerd::data {
 
 inline constexpr std::string_view SHARD_WAITING_ERROR_CODE = "DO_SHARD_WAITING";
 inline constexpr uint32_t SHARD_WAITING_HTTP_STATUS = 503;
 
-// Bounds for cluster/retired-nodes/<node id> JSON records (docs/bucket-format.md §12).
+// Bounds for cluster/retired-nodes/<node id> JSON records and cleanup (docs/bucket-format.md §12).
 // Ordinary traffic reaches the 1,024-byte text bound when an operator supplies
 // a long explanation or requester identifier, and reaches the 64-level nesting
 // bound only when a future extension nests 63 containers inside this flat record.
+// Membership cleanup lists members/<node id>/ in pages of up to 1,000 keys;
+// ordinary traffic reaches a second page when a long-lived node accumulates
+// more than 200 membership epochs before retirement, and reaches ListingProgress's
+// 100,000-page scan limit only after tens of millions of uncleaned epochs.
 inline constexpr size_t MAX_RETIREMENT_TEXT_BYTES = 1024;
 inline constexpr uint32_t MAX_RETIREMENT_JSON_DEPTH = 64;
+inline constexpr uint32_t MEMBERSHIP_CLEANUP_PAGE_SIZE = 1000;
 
 // Check object placement here using shardOf and the shard count from the
 // namespace registration (1,024 for 0.7). The key codec checks syntax only.
@@ -58,10 +67,11 @@ struct Retirement {
 };
 
 // JSON codec for cluster/retired-nodes/<node id> taking the verified bucket
-// format number (docs/bucket-format.md §12). Encoders throw invalid_argument
-// on invalid records. Decoders reject unsupported formats, duplicate field
-// names (including in unknown or nested objects), NUL/control bytes, invalid
-// UTF-8 and nesting above MAX_RETIREMENT_JSON_DEPTH.
+// format number from 0 through 2^64 - 1 (docs/bucket-format.md §§5, 11–12).
+// Encoders throw invalid_argument on invalid records. Decoders require each
+// listed field exactly once, ignore unknown fields even when repeated, and
+// reject unsupported formats, NUL/control bytes, invalid UTF-8 and nesting
+// above MAX_RETIREMENT_JSON_DEPTH.
 std::string encodeRetirement(const Retirement&, uint64_t format);
 std::optional<Retirement> decodeRetirement(std::string_view bytes, uint64_t format);
 
@@ -78,12 +88,14 @@ public:
 };
 
 // ObjectStore-backed RetirementStore using common/state/keys exclusively.
-// Removes only members/<id>/... and nodes/<id>/durable-usage after retirement;
-// never touches nodes/<id>/usage/... (hourly accounting).
-std::unique_ptr<RetirementStore> makeRetirementStore(ObjectStore&, uint64_t format);
+// Confirms 404 absence (rejecting 404 NoSuchBucket), validates record nodeId
+// and format on read/retired checks, deletes only parsed MemberKey entries
+// under members/<id>/ (leaving probes and unknown extensions untouched) and
+// nodes/<id>/durable-usage, and never touches nodes/<id>/usage/...
+std::unique_ptr<RetirementStore> makeRetirementStore(ObjectStore&, uint64_t format,
+    uint32_t listPageSize = MEMBERSHIP_CLEANUP_PAGE_SIZE);
 kj::Promise<std::optional<Retirement>> readRetirement(ObjectStore&, std::string nodeId, uint64_t format);
 
-kj::Promise<Retirement> retireNode(RetirementStore&, Retirement);
 kj::Promise<bool> mayRegister(RetirementStore&, std::string nodeId);
 
 // Operator warning, confirmation and decision formatting for declaring an
@@ -129,37 +141,50 @@ public:
   virtual void noteRetirementDurable(const std::string&) {}
 };
 
-// Retire an unreachable node only after explicit operator confirmation of both
-// requirements, continuous exclusion, and a fresh post-exclusion membership
-// check showing every lease has expired. Rechecks membership on every retry
-// and never releases exclusion on timeout or error.
-kj::Promise<Retirement> retireUnreachableNode(RetirementStore&, NodeExclusion&,
-    Retirement, OperatorConfirmation);
-
-// Voluntary permanent departure requires durable closure of partner appends,
-// settlement, upload of all held records (including for other owners) and
-// shard releases under O13 before creating the retirement record (§6.4).
+// Voluntary permanent departure requires durable closure of partner appends
+// across restarts, settlement of admitted appends, upload of outstanding live
+// data (own and partner records for live namespaces/facets), durable settlement
+// and local reclamation for all permanently deleted facets and namespaces
+// (instead of uploading deleted data, including resumed cleanup after restart),
+// and release of live owned shards under O13 before creating the retirement
+// record (docs/durable-data-format.md §§6.1, 6.4, 10; bucket-format.md §12).
 // Temporary absence and planned restart leave the node id usable.
 struct VoluntaryDeparturePreconditions {
   bool partnerAppendsClosedDurably = false;
   bool admittedAppendsSettled = false;
-  bool allHeldRecordsUploaded = false;
-  bool ownedShardsReleased = false;
+  bool liveRecordsUploaded = false;
+  bool deletedSettlementComplete = false;
+  bool liveOwnedShardsReleased = false;
   bool ready() const {
     return partnerAppendsClosedDurably && admittedAppendsSettled &&
-        allHeldRecordsUploaded && ownedShardsReleased;
+        liveRecordsUploaded && deletedSettlementComplete && liveOwnedShardsReleased;
   }
 };
+
+struct UnreachableProof {
+  NodeExclusion* exclusion = nullptr;
+  OperatorConfirmation confirmation;
+};
+using RetirementAuthorization = std::variant<UnreachableProof, VoluntaryDeparturePreconditions>;
+
+// Retires a node only after verifying the prerequisites for either an
+// unreachable node or voluntary permanent departure (§6.4, §12). No public
+// retirement entry point creates cluster/retired-nodes/<id> without proof.
+kj::Promise<Retirement> retireNode(RetirementStore&, Retirement, RetirementAuthorization);
+kj::Promise<Retirement> retireUnreachableNode(RetirementStore&, NodeExclusion&,
+    Retirement, OperatorConfirmation);
 kj::Promise<Retirement> retireVoluntaryNode(RetirementStore&, Retirement,
     const VoluntaryDeparturePreconditions&);
 
-// Enforces pre-registration and post-registration retirement checks before
-// activating any new epoch, and stops the node for good once retired (§12).
+// Enforces pre-registration, post-registration retirement checks and the atomic
+// directory activation fence (common/state/bucket-marker.h) before activating
+// any new epoch, and stops the node for good once retired (§12).
 class NodeRegistrationGate {
 public:
-  NodeRegistrationGate(std::string nodeId, RetirementStore&,
-      const NodeExclusion* exclusion = nullptr);
+  NodeRegistrationGate(std::string nodeId, std::string instance,
+      RetirementStore&, state::NodeDirectory&, const NodeExclusion* exclusion = nullptr);
   const std::string& nodeId() const;
+  const std::string& instance() const;
   bool stoppedForGood() const;
   std::optional<uint64_t> activeEpoch() const;
   kj::Promise<bool> registerAndActivateEpoch(uint64_t epoch,
@@ -168,7 +193,9 @@ public:
 
 private:
   std::string id;
+  std::string inst;
   RetirementStore& store;
+  state::NodeDirectory& directory;
   const NodeExclusion* exclusion;
   bool permanentlyStopped = false;
   std::optional<uint64_t> active;
@@ -188,13 +215,22 @@ struct ShardRequestDecision {
 };
 
 // Tracks waiting shards across partner answers, local partner upload
-// completion, verified retirements, timeouts/expiries, opening and replacement.
+// completion, verified retirements, timeouts/expiries, opening, replacement,
+// namespace deletion and reclamation once outstanding notifications settle.
 class ShardWaitTracker {
 public:
   explicit ShardWaitTracker(std::string localNodeId = {});
   bool selfRetired() const;
 
+  // Record a takeover outcome. Supports first-term OPEN (previous.number == 0,
+  // lastOpen == 0, candidate >= 1) as well as subsequent terms. NAMESPACE_GONE
+  // immediately cancels all shards of that namespace regardless of term number.
   std::optional<WaitingShard> observeTakeover(const TermRecord& previous, const Takeover&);
+  // Observe a first-term outcome without a previous open term (e.g. candidate 1, lastOpen 0).
+  void observeFirstTerm(const Shard&, const Takeover&);
+  // Immediately cancel all pending waits and opened shards for a deleted namespace (§9).
+  void observeNamespaceDeleted(std::string_view namespaceId);
+
   bool recordPartnerAnswer(const Shard&, uint64_t candidateTerm,
       const std::string& partnerNodeId, bool uploadComplete);
   bool recordSoleHolderRelease(const Shard&, uint64_t candidateTerm,
@@ -208,7 +244,16 @@ public:
 
   bool readyToOpen(const Shard&, uint64_t candidateTerm) const;
   bool markOpened(const Shard&, uint64_t candidateTerm);
+  // Ignores stale replacements with supersedingTerm strictly below the shard's
+  // current waiting, opened or highest known term (§6.3).
   void markReplaced(const Shard&, uint64_t supersedingTerm = 0);
+
+  // Reclaim per-shard term watermarks or deleted-namespace tombstones once
+  // outstanding notifications for that shard or namespace have settled (§§8–9).
+  void reclaimShard(const Shard&);
+  void reclaimNamespace(std::string_view namespaceId);
+  size_t retainedShardHistoryCount() const;
+  size_t retainedDeletedNamespaceCount() const;
 
   std::optional<WaitingShard> waitingFor(const Shard&) const;
   std::vector<WaitingShard> allWaiting() const;
@@ -234,6 +279,7 @@ private:
   };
   std::string localId;
   bool retiredSelf = false;
+  std::set<std::string> deletedNamespaces;
   std::map<Shard, Entry, ShardLess> pending;
   std::map<Shard, uint64_t, ShardLess> opened;
   std::map<Shard, uint64_t, ShardLess> highestTerm;

@@ -148,18 +148,73 @@ bool parseExactUint64(std::string_view digits, uint64_t& out) {
   return parsed.ec == std::errc{} && parsed.ptr == end;
 }
 
+std::string_view trimXmlWs(std::string_view s) {
+  auto first = s.find_first_not_of(" \t\r\n");
+  if (first == std::string_view::npos) return {};
+  auto last = s.find_last_not_of(" \t\r\n");
+  return s.substr(first, last - first + 1);
+}
+
+// Extract S3 <Error><Code>...</Code></Error> from a 404/error XML body.
+// Returns empty string when the body is empty or not an S3 Error document.
+std::string extractS3ErrorCode(std::string_view body) {
+  auto view = trimXmlWs(body);
+  if (view.starts_with("<?xml")) {
+    auto endDecl = view.find("?>");
+    if (endDecl == std::string_view::npos) return {};
+    view = trimXmlWs(view.substr(endDecl + 2));
+  }
+  if (!view.starts_with("<Error>") && !view.starts_with("<Error ")) return {};
+  auto errorClose = view.find("</Error>");
+  if (errorClose == std::string_view::npos) return {};
+  auto inner = view.substr(0, errorClose);
+  auto codeOpen = inner.find("<Code>");
+  if (codeOpen == std::string_view::npos) return {};
+  codeOpen += 6;
+  auto codeClose = inner.find("</Code>", codeOpen);
+  if (codeClose == std::string_view::npos) return {};
+  return std::string(trimXmlWs(inner.substr(codeOpen, codeClose - codeOpen)));
+}
+
+// Confirm that a 404 answer actually means the key is absent in an existing
+// bucket (and not 404 NoSuchBucket or another store failure).
+kj::Promise<void> confirmKeyAbsent(
+    ObjectStore& store, const std::string& key, const ObjectResponse& response) {
+  auto code = extractS3ErrorCode(response.bytes);
+  if (code == "NoSuchKey") co_return;
+  KJ_REQUIRE(code.empty(), "object store returned non-NoSuchKey 404 error",
+      key.c_str(), code.c_str());
+  // Bare 404 with no XML error code (for example from a proxy or HEAD):
+  // confirm absence via an exact-prefix listing (common/object-store.c++:1040-1046).
+  auto page = co_await store.listPage(key, 1);
+  const bool absent = page.objects.empty() ? page.nextToken.empty() : page.objects.front().key != key;
+  KJ_REQUIRE(absent, "object appeared while confirming 404 absence", key.c_str());
+}
+
+kj::Promise<void> removeConfirmed(ObjectStore& store, std::string key) {
+  auto response = co_await store.remove(key);
+  if (response.status == 404) {
+    co_await confirmKeyAbsent(store, key, response);
+    co_return;
+  }
+  KJ_REQUIRE(response.status == 200 || response.status == 204,
+      "object DELETE failed", key.c_str(), response.status);
+  auto errCode = extractS3ErrorCode(response.bytes);
+  KJ_REQUIRE(errCode.empty(), "object DELETE returned S3 error body",
+      key.c_str(), errCode.c_str());
+}
+
 class RetirementJsonReader {
 public:
   explicit RetirementJsonReader(std::string_view input) : rest(input) {}
 
   std::optional<Retirement> parse(uint64_t expectedFormat) {
-    if (expectedFormat == 0) return std::nullopt;
     if (rest.find('\0') != std::string_view::npos || !validUtf8(rest)) return std::nullopt;
 
     skipWs();
     if (!consume('{')) return std::nullopt;
 
-    std::set<std::string> topKeys;
+    std::set<std::string> knownKeys;
     std::optional<uint64_t> format;
     std::optional<std::string> nodeId;
     std::optional<uint64_t> unixMs;
@@ -172,33 +227,38 @@ public:
         skipWs();
         std::string key;
         if (!parseString(key)) return std::nullopt;
-        if (!topKeys.insert(key).second) return std::nullopt;
         skipWs();
         if (!consume(':')) return std::nullopt;
         skipWs();
 
         if (key == "format") {
+          if (!knownKeys.insert(key).second) return std::nullopt;
           uint64_t value = 0;
-          if (!parsePositiveUint64Token(value)) return std::nullopt;
+          if (!parseUint64Token(value)) return std::nullopt;
           format = value;
         } else if (key == "nodeId") {
+          if (!knownKeys.insert(key).second) return std::nullopt;
           std::string value;
           if (!parseString(value)) return std::nullopt;
           nodeId = std::move(value);
         } else if (key == "unixMs") {
+          if (!knownKeys.insert(key).second) return std::nullopt;
           std::string value;
           uint64_t parsed = 0;
           if (!parseString(value) || !parseExactUint64(value, parsed)) return std::nullopt;
           unixMs = parsed;
         } else if (key == "reason") {
+          if (!knownKeys.insert(key).second) return std::nullopt;
           std::string value;
           if (!parseString(value)) return std::nullopt;
           reason = std::move(value);
         } else if (key == "requestedBy") {
+          if (!knownKeys.insert(key).second) return std::nullopt;
           std::string value;
           if (!parseString(value)) return std::nullopt;
           requestedBy = std::move(value);
         } else {
+          // Unknown fields are ignored, even when repeated (bucket-format.md §5).
           if (!skipValue(1)) return std::nullopt;
         }
 
@@ -302,14 +362,14 @@ private:
     return false;
   }
 
-  bool parsePositiveUint64Token(uint64_t& out) {
+  bool parseUint64Token(uint64_t& out) {
     size_t len = 0;
     while (len < rest.size() && rest[len] >= '0' && rest[len] <= '9') ++len;
     if (len == 0) return false;
     if (len < rest.size() && (rest[len] == '.' || rest[len] == 'e' || rest[len] == 'E')) return false;
     auto token = rest.substr(0, len);
     uint64_t parsed = 0;
-    if (!parseExactUint64(token, parsed) || parsed == 0) return false;
+    if (!parseExactUint64(token, parsed)) return false;
     rest.remove_prefix(len);
     out = parsed;
     return true;
@@ -337,13 +397,8 @@ private:
     return true;
   }
 
-  struct Frame {
-    bool isObject;
-    std::set<std::string> keys;
-  };
-
   bool skipValue(uint32_t baseDepth) {
-    std::vector<Frame> stack;
+    std::vector<bool> stack;  // true = object, false = array
     std::string scratch;
     for (;;) {
       skipWs();
@@ -357,10 +412,9 @@ private:
         if (consume(isObj ? '}' : ']')) {
           // Empty container parsed as a complete value.
         } else {
-          stack.push_back(Frame{isObj, {}});
+          stack.push_back(isObj);
           if (isObj) {
             if (!parseString(scratch)) return false;
-            if (!stack.back().keys.insert(scratch).second) return false;
             skipWs();
             if (!consume(':')) return false;
           }
@@ -381,16 +435,15 @@ private:
       for (;;) {
         if (stack.empty()) return true;
         skipWs();
-        auto& top = stack.back();
-        if (consume(top.isObject ? '}' : ']')) {
+        bool isObj = stack.back();
+        if (consume(isObj ? '}' : ']')) {
           stack.pop_back();
           continue;
         }
         if (!consume(',')) return false;
         skipWs();
-        if (top.isObject) {
+        if (isObj) {
           if (!parseString(scratch)) return false;
-          if (!top.keys.insert(scratch).second) return false;
           skipWs();
           if (!consume(':')) return false;
         }
@@ -402,9 +455,10 @@ private:
 
 class ObjectStoreRetirementStore final : public RetirementStore {
 public:
-  ObjectStoreRetirementStore(ObjectStore& store, uint64_t format)
-      : store(store), format(format) {
-    requireArg(format > 0, "bucket format must be positive");
+  ObjectStoreRetirementStore(ObjectStore& store, uint64_t format, uint32_t listPageSize)
+      : store(store), format(format), pageSize(listPageSize) {
+    requireArg(pageSize > 0 && pageSize <= MEMBERSHIP_CLEANUP_PAGE_SIZE,
+        "membership cleanup page size must be in [1, 1000]");
   }
 
   kj::Promise<Retirement> createOnce(Retirement request) override {
@@ -414,17 +468,17 @@ public:
     auto created = co_await store.createOnce(key, std::move(encoded));
     if (created.created) co_return request;
 
-    auto existing = co_await store.get(key);
-    KJ_REQUIRE(existing.status == 200, "retirement record read-back failed", key.c_str(), existing.status);
-    auto decoded = decodeRetirement(existing.bytes, format);
-    KJ_REQUIRE(decoded.has_value() && decoded->nodeId == request.nodeId,
-        "existing retirement record is invalid or mismatched", key.c_str());
-    co_return *decoded;
+    auto existing = co_await readRetirement(store, request.nodeId, format);
+    KJ_REQUIRE(existing.has_value(),
+        "retirement record absent after create conflict", key.c_str());
+    co_return *existing;
   }
 
   kj::Promise<bool> retired(std::string nodeId) override {
-    auto key = state::key(state::RetiredNodeKey{nodeId});
-    co_return co_await store.exists(std::move(key));
+    // Read and validate the full record (format and nodeId) and confirm 404
+    // absence, rejecting 404 NoSuchBucket and mismatched/corrupt records (§12).
+    auto record = co_await readRetirement(store, std::move(nodeId), format);
+    co_return record.has_value();
   }
 
   kj::Promise<void> removeMembership(std::string nodeId) override {
@@ -432,13 +486,18 @@ public:
     std::string continuation;
     ListingProgress progress;
     for (;;) {
-      auto page = co_await store.listPage(prefix, 1000, continuation);
+      auto page = co_await store.listPage(prefix, pageSize, continuation);
       progress.advance(page.nextToken);
       for (const auto& entry : page.objects) {
         KJ_REQUIRE(entry.key.starts_with(prefix),
             "membership listing returned key outside node member prefix",
             prefix.c_str(), entry.key.c_str());
-        co_await store.remove(entry.key);
+        // Remove only recognized membership records for this node; leave probes
+        // and unknown extension names untouched (bucket-format.md §§4, 12).
+        auto parsed = state::parseKey(entry.key);
+        if (!parsed || !std::holds_alternative<state::MemberKey>(*parsed)) continue;
+        if (std::get<state::MemberKey>(*parsed).nodeId != nodeId) continue;
+        co_await removeConfirmed(store, entry.key);
       }
       if (page.nextToken.empty()) co_return;
       continuation = std::move(page.nextToken);
@@ -447,13 +506,28 @@ public:
 
   kj::Promise<void> removeDurableUsage(std::string nodeId) override {
     auto key = state::key(state::DurableUsageKey{nodeId});
-    co_await store.remove(std::move(key));
+    co_await removeConfirmed(store, std::move(key));
   }
 
 private:
   ObjectStore& store;
   uint64_t format;
+  uint32_t pageSize;
 };
+
+kj::Promise<Retirement> persistRetirementAndCleanup(RetirementStore& store, Retirement request) {
+  validateRetirement(request);
+  // Create the immutable retirement record first; never remove membership or
+  // durable usage until the record is durably present in the bucket (§12).
+  auto recorded = co_await store.createOnce(request);
+  validateRetirement(recorded);
+  KJ_REQUIRE(recorded.nodeId == request.nodeId,
+      "retirement store returned record for a different node id",
+      request.nodeId.c_str(), recorded.nodeId.c_str());
+  co_await store.removeMembership(recorded.nodeId);
+  co_await store.removeDurableUsage(recorded.nodeId);
+  co_return recorded;
+}
 
 }  // namespace
 
@@ -559,7 +633,6 @@ std::string waitingError(const WaitingShard& wait) {
 }
 
 std::string encodeRetirement(const Retirement& record, uint64_t format) {
-  requireArg(format > 0, "bucket format must be positive");
   validateRetirement(record);
   std::ostringstream out;
   out << "{\"format\":" << format
@@ -576,35 +649,24 @@ std::optional<Retirement> decodeRetirement(std::string_view bytes, uint64_t form
   return reader.parse(format);
 }
 
-std::unique_ptr<RetirementStore> makeRetirementStore(ObjectStore& store, uint64_t format) {
-  return std::make_unique<ObjectStoreRetirementStore>(store, format);
+std::unique_ptr<RetirementStore> makeRetirementStore(
+    ObjectStore& store, uint64_t format, uint32_t listPageSize) {
+  return std::make_unique<ObjectStoreRetirementStore>(store, format, listPageSize);
 }
 
 kj::Promise<std::optional<Retirement>> readRetirement(
     ObjectStore& store, std::string nodeId, uint64_t format) {
-  requireArg(format > 0, "bucket format must be positive");
   auto key = state::key(state::RetiredNodeKey{nodeId});
   auto response = co_await store.get(key);
-  if (response.status == 404) co_return std::nullopt;
+  if (response.status == 404) {
+    co_await confirmKeyAbsent(store, key, response);
+    co_return std::nullopt;
+  }
   KJ_REQUIRE(response.status == 200, "retirement record read failed", key.c_str(), response.status);
   auto decoded = decodeRetirement(response.bytes, format);
   KJ_REQUIRE(decoded.has_value() && decoded->nodeId == nodeId,
       "retirement record is invalid or mismatched", key.c_str());
   co_return decoded;
-}
-
-kj::Promise<Retirement> retireNode(RetirementStore& store, Retirement request) {
-  validateRetirement(request);
-  // Create the immutable retirement record first; never remove membership or
-  // durable usage until the record is durably present in the bucket (§12).
-  auto recorded = co_await store.createOnce(request);
-  validateRetirement(recorded);
-  KJ_REQUIRE(recorded.nodeId == request.nodeId,
-      "retirement store returned record for a different node id",
-      request.nodeId.c_str(), recorded.nodeId.c_str());
-  co_await store.removeMembership(recorded.nodeId);
-  co_await store.removeDurableUsage(recorded.nodeId);
-  co_return recorded;
 }
 
 kj::Promise<bool> mayRegister(RetirementStore& store, std::string nodeId) {
@@ -644,6 +706,18 @@ std::string formatRetirementDecision(const Retirement& recorded) {
   return out.str();
 }
 
+kj::Promise<Retirement> retireNode(
+    RetirementStore& store, Retirement request, RetirementAuthorization authorization) {
+  if (auto* unreachable = std::get_if<UnreachableProof>(&authorization)) {
+    KJ_REQUIRE(unreachable->exclusion != nullptr,
+        "unreachable retirement requires a NodeExclusion handle", request.nodeId.c_str());
+    co_return co_await retireUnreachableNode(
+        store, *unreachable->exclusion, std::move(request), unreachable->confirmation);
+  }
+  const auto& voluntary = std::get<VoluntaryDeparturePreconditions>(authorization);
+  co_return co_await retireVoluntaryNode(store, std::move(request), voluntary);
+}
+
 kj::Promise<Retirement> retireUnreachableNode(RetirementStore& store, NodeExclusion& exclusion,
     Retirement request, OperatorConfirmation confirmation) {
   validateRetirement(request);
@@ -678,7 +752,7 @@ kj::Promise<Retirement> retireUnreachableNode(RetirementStore& store, NodeExclus
   // Keep exclusion active across createOnce and any uncertain reply or retry.
   // Only notify exclusion once retirement is durably present and startup rejects the id.
   const std::string targetNodeId = request.nodeId;
-  auto recorded = co_await retireNode(store, std::move(request));
+  auto recorded = co_await persistRetirementAndCleanup(store, std::move(request));
   KJ_REQUIRE(!(co_await mayRegister(store, targetNodeId)),
       "retirement record is not visible to registration checks", targetNodeId.c_str());
   exclusion.noteRetirementDurable(targetNodeId);
@@ -694,22 +768,28 @@ kj::Promise<Retirement> retireVoluntaryNode(RetirementStore& store, Retirement r
   KJ_REQUIRE(preconditions.admittedAppendsSettled,
       "voluntary retirement requires settling all admitted appends first",
       request.nodeId.c_str());
-  KJ_REQUIRE(preconditions.allHeldRecordsUploaded,
-      "voluntary retirement requires uploading all held records first",
+  KJ_REQUIRE(preconditions.liveRecordsUploaded,
+      "voluntary retirement requires uploading all outstanding live records first",
       request.nodeId.c_str());
-  KJ_REQUIRE(preconditions.ownedShardsReleased,
-      "voluntary retirement requires releasing owned shards under O13 first",
+  KJ_REQUIRE(preconditions.deletedSettlementComplete,
+      "voluntary retirement requires durable settlement for permanently deleted facets and namespaces first",
       request.nodeId.c_str());
-  co_return co_await retireNode(store, std::move(request));
+  KJ_REQUIRE(preconditions.liveOwnedShardsReleased,
+      "voluntary retirement requires releasing live owned shards under O13 first",
+      request.nodeId.c_str());
+  co_return co_await persistRetirementAndCleanup(store, std::move(request));
 }
 
-NodeRegistrationGate::NodeRegistrationGate(std::string nodeId, RetirementStore& store,
-    const NodeExclusion* exclusion)
-    : id(std::move(nodeId)), store(store), exclusion(exclusion) {
+NodeRegistrationGate::NodeRegistrationGate(std::string nodeId, std::string instance,
+    RetirementStore& store, state::NodeDirectory& directory, const NodeExclusion* exclusion)
+    : id(std::move(nodeId)), inst(std::move(instance)), store(store), directory(directory),
+      exclusion(exclusion) {
   validateNodeId(id);
+  requireArg(!inst.empty() && inst.find('\0') == std::string::npos, "invalid registration instance");
 }
 
 const std::string& NodeRegistrationGate::nodeId() const { return id; }
+const std::string& NodeRegistrationGate::instance() const { return inst; }
 bool NodeRegistrationGate::stoppedForGood() const { return permanentlyStopped; }
 std::optional<uint64_t> NodeRegistrationGate::activeEpoch() const { return active; }
 
@@ -728,12 +808,17 @@ kj::Promise<bool> NodeRegistrationGate::registerAndActivateEpoch(
     co_return false;
   }
 
+  const state::NodeRegistration reg{id, inst, epoch};
+  if (!(co_await state::prepareRegistration(directory, reg))) {
+    if (co_await store.retired(id)) permanentlyStopped = true;
+    active = std::nullopt;
+    co_return false;
+  }
   if (!(co_await mayRegister(store, id))) {
     permanentlyStopped = true;
     active = std::nullopt;
     co_return false;
   }
-
   if (permanentlyStopped || (exclusion && exclusion->excludedSinceMs(id).has_value())) {
     active = std::nullopt;
     co_return false;
@@ -753,6 +838,16 @@ kj::Promise<bool> NodeRegistrationGate::registerAndActivateEpoch(
   }
   if (active && epoch <= *active) co_return false;
 
+  // Atomic directory activation check (common/state/bucket-marker.h:83-86):
+  // synchronously rejects activating a registration fenced by retirement or
+  // replacement, even if a negative post-registration lookup resumed after
+  // suspension, retirement and exclusion release.
+  if (!directory.activateIfCurrent(reg)) {
+    if (co_await store.retired(id)) permanentlyStopped = true;
+    active = std::nullopt;
+    co_return false;
+  }
+
   active = epoch;
   co_return true;
 }
@@ -771,7 +866,13 @@ kj::Promise<bool> NodeRegistrationGate::verifyStillActive() {
     active = std::nullopt;
     co_return false;
   }
-  co_return active.has_value();
+  if (!active.has_value()) co_return false;
+  if (!directory.activateIfCurrent(state::NodeRegistration{id, inst, *active})) {
+    if (co_await store.retired(id)) permanentlyStopped = true;
+    active = std::nullopt;
+    co_return false;
+  }
+  co_return true;
 }
 
 kj::Promise<std::vector<Member>> filterActiveMembers(
@@ -829,14 +930,51 @@ bool ShardWaitTracker::Entry::countOnce(const std::string& nodeId) {
   return true;
 }
 
+void ShardWaitTracker::observeNamespaceDeleted(std::string_view namespaceId) {
+  (void)namespacePrefix(namespaceId);
+  deletedNamespaces.emplace(namespaceId);
+  auto eraseNamespace = [&](auto& map) {
+    for (auto it = map.begin(); it != map.end();) {
+      if (it->first.namespaceId == namespaceId) it = map.erase(it);
+      else ++it;
+    }
+  };
+  eraseNamespace(pending);
+  eraseNamespace(opened);
+  eraseNamespace(highestTerm);
+  eraseNamespace(clearedThrough);
+}
+
+void ShardWaitTracker::observeFirstTerm(const Shard& shard, const Takeover& takeover) {
+  validateShard(shard);
+  TermRecord empty{};
+  empty.shard = shard;
+  empty.number = 0;
+  (void)observeTakeover(empty, takeover);
+}
+
 std::optional<WaitingShard> ShardWaitTracker::observeTakeover(
     const TermRecord& previous, const Takeover& takeover) {
-  validatePreviousTerm(previous);
+  validateShard(previous.shard);
   const auto& shard = previous.shard;
-  if (retiredSelf) {
+
+  // Observing namespace deletion cancels all pending and open shards of that
+  // namespace immediately, regardless of term number (bucket-format.md §9).
+  if (takeover.status == Takeover::NAMESPACE_GONE) {
+    observeNamespaceDeleted(shard.namespaceId);
+    return std::nullopt;
+  }
+
+  if (retiredSelf || deletedNamespaces.contains(shard.namespaceId)) {
     pending.erase(shard);
     opened.erase(shard);
     return std::nullopt;
+  }
+
+  if (takeover.status == Takeover::WAITING || previous.number > 0) {
+    validatePreviousTerm(previous);
+  } else {
+    requireArg(takeover.lastOpen == 0, "first-term takeover must have lastOpen == 0");
   }
 
   auto clearedIt = clearedThrough.find(shard);
@@ -896,7 +1034,7 @@ std::optional<WaitingShard> ShardWaitTracker::observeTakeover(
     return std::nullopt;
   }
 
-  // SUPERSEDED, INELIGIBLE, or NAMESPACE_GONE clears the wait and closes writes.
+  // SUPERSEDED or INELIGIBLE clears this term's wait and closes writes.
   if (auto it = pending.find(shard); it != pending.end()) {
     clearedThrough[shard] = std::max(clearedThrough[shard], it->second.candidate);
   }
@@ -910,7 +1048,7 @@ std::optional<WaitingShard> ShardWaitTracker::observeTakeover(
 
 bool ShardWaitTracker::recordPartnerAnswer(const Shard& shard, uint64_t candidateTerm,
     const std::string& partnerNodeId, bool uploadComplete) {
-  if (retiredSelf || !uploadComplete) return false;
+  if (retiredSelf || !uploadComplete || deletedNamespaces.contains(shard.namespaceId)) return false;
   auto it = pending.find(shard);
   if (it == pending.end() || it->second.candidate != candidateTerm || it->second.soleHolder) {
     return false;
@@ -920,7 +1058,7 @@ bool ShardWaitTracker::recordPartnerAnswer(const Shard& shard, uint64_t candidat
 
 bool ShardWaitTracker::recordSoleHolderRelease(const Shard& shard, uint64_t candidateTerm,
     const std::string& holderNodeId) {
-  if (retiredSelf) return false;
+  if (retiredSelf || deletedNamespaces.contains(shard.namespaceId)) return false;
   auto it = pending.find(shard);
   if (it == pending.end() || it->second.candidate != candidateTerm || !it->second.soleHolder) {
     return false;
@@ -953,7 +1091,7 @@ kj::Promise<bool> ShardWaitTracker::applyVerifiedRetirement(
 }
 
 bool ShardWaitTracker::readyToOpen(const Shard& shard, uint64_t candidateTerm) const {
-  if (retiredSelf) return false;
+  if (retiredSelf || deletedNamespaces.contains(shard.namespaceId)) return false;
   auto it = pending.find(shard);
   return it != pending.end() && it->second.candidate == candidateTerm &&
       it->second.answered.size() >= it->second.required;
@@ -968,18 +1106,83 @@ bool ShardWaitTracker::markOpened(const Shard& shard, uint64_t candidateTerm) {
 }
 
 void ShardWaitTracker::markReplaced(const Shard& shard, uint64_t supersedingTerm) {
+  if (supersedingTerm > 0) {
+    // A delayed replacement for a term below the current waiting, opened or
+    // highest known term is stale and must leave higher terms intact (§6.3).
+    if (auto it = pending.find(shard); it != pending.end() && supersedingTerm < it->second.candidate) {
+      return;
+    }
+    if (auto it = opened.find(shard); it != opened.end() && supersedingTerm < it->second) {
+      return;
+    }
+    if (auto it = highestTerm.find(shard); it != highestTerm.end() && supersedingTerm < it->second) {
+      return;
+    }
+  }
+  uint64_t cleared = supersedingTerm;
   if (auto it = pending.find(shard); it != pending.end()) {
-    clearedThrough[shard] = std::max(clearedThrough[shard], it->second.candidate);
+    cleared = std::max(cleared, it->second.candidate);
+    pending.erase(it);
   }
   if (auto it = opened.find(shard); it != opened.end()) {
-    clearedThrough[shard] = std::max(clearedThrough[shard], it->second);
+    cleared = std::max(cleared, it->second);
+    opened.erase(it);
   }
-  pending.erase(shard);
-  opened.erase(shard);
-  if (supersedingTerm > 0) {
-    highestTerm[shard] = std::max(highestTerm[shard], supersedingTerm);
-    clearedThrough[shard] = std::max(clearedThrough[shard], supersedingTerm);
+  if (cleared > 0) {
+    highestTerm[shard] = std::max(highestTerm[shard], cleared);
+    clearedThrough[shard] = std::max(clearedThrough[shard], cleared);
   }
+}
+
+void ShardWaitTracker::reclaimShard(const Shard& shard) {
+  validateShard(shard);
+  if (pending.contains(shard) || opened.contains(shard)) return;
+  highestTerm.erase(shard);
+  clearedThrough.erase(shard);
+}
+
+void ShardWaitTracker::reclaimNamespace(std::string_view namespaceId) {
+  (void)namespacePrefix(namespaceId);
+  bool hasLiveShard = false;
+  for (const auto& [s, _] : pending) {
+    if (s.namespaceId == namespaceId) {
+      hasLiveShard = true;
+      break;
+    }
+  }
+  if (!hasLiveShard) {
+    for (const auto& [s, _] : opened) {
+      if (s.namespaceId == namespaceId) {
+        hasLiveShard = true;
+        break;
+      }
+    }
+  }
+  for (auto it = highestTerm.begin(); it != highestTerm.end();) {
+    if (it->first.namespaceId == namespaceId && !pending.contains(it->first) && !opened.contains(it->first)) {
+      it = highestTerm.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  for (auto it = clearedThrough.begin(); it != clearedThrough.end();) {
+    if (it->first.namespaceId == namespaceId && !pending.contains(it->first) && !opened.contains(it->first)) {
+      it = clearedThrough.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  if (!hasLiveShard) {
+    deletedNamespaces.erase(std::string(namespaceId));
+  }
+}
+
+size_t ShardWaitTracker::retainedShardHistoryCount() const {
+  return highestTerm.size() + clearedThrough.size();
+}
+
+size_t ShardWaitTracker::retainedDeletedNamespaceCount() const {
+  return deletedNamespaces.size();
 }
 
 std::optional<WaitingShard> ShardWaitTracker::waitingFor(const Shard& shard) const {
@@ -1011,7 +1214,7 @@ std::string ShardWaitTracker::statusJson() const {
 }
 
 ShardRequestDecision ShardWaitTracker::checkRequest(const Shard& shard) const {
-  if (retiredSelf) return ShardRequestDecision{};
+  if (retiredSelf || deletedNamespaces.contains(shard.namespaceId)) return ShardRequestDecision{};
   if (auto it = pending.find(shard); it != pending.end()) {
     auto snap = it->second.snapshot();
     auto err = waitingError(snap);
