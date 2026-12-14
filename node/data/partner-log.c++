@@ -177,6 +177,9 @@ struct Stream {
   std::map<uint64_t, Writing> writing;
   kj::Canceler pendingWrites;
   bool deleted = false, needsDiscard = false;
+  // A worker may own a copy after the flush wait ends. Keep its
+  // reservation, including across failed discard retries.
+  std::vector<Charge> workerCharges;
   std::optional<kj::ForkedPromise<void>> uploading;
   std::optional<kj::ForkedPromise<void>> trimming;
   std::optional<kj::ForkedPromise<void>> discarding;
@@ -341,6 +344,7 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
       ++pendingDiscards;
     }
     co_await io.discardDeleted(id.position(0));
+    stream.workerCharges.clear();
     if (std::exchange(stream.needsDiscard, false)) --pendingDiscards;
     stream.pendingWrites.cancel("deleted namespace");
     recoveryUploads.notify();
@@ -555,30 +559,38 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
 
   kj::Promise<PartnerReply> admitted(const StreamId& id, Stream& stream, uint64_t n, uint64_t now,
       bool prefixInBucket) {
-    ++stream.users;
-    KJ_DEFER(--stream.users; release(id, stream));
+    KJ_DEFER(
+      if (stream.needsDiscard)
+        stream.workerCharges.emplace_back(std::move(stream.writing.at(n).charge));
+      stream.writing.erase(n);
+      release(id, stream));
     PartnerReply reply{PartnerReply::INVALID, {}};
+    std::exception_ptr failure;
     try {
       reply = co_await stream.pendingWrites.wrap(flush(id, stream, n, now, prefixInBucket));
     } catch (...) {
-      if (!stream.deleted) throw;
+      failure = std::current_exception();
     }
-    // Departure may already be waiting on this reply. A failed flush
-    // does not settle a worker copy while the discard is unresolved.
+    // The disk may have copied even a rejected first write. Check for
+    // deletion before dropping either the settlement key or its charge,
+    // regardless of whether a tick has already discovered this stream.
+    if (!stream.deleted && (failure || reply.status == PartnerReply::FULL) &&
+        !live(id.database.object.namespaceId))
+      co_await discardDeleted(id.position(0));
     if (stream.discarding) co_await stream.discarding->addBranch();
     KJ_REQUIRE(!stream.needsDiscard, "unsettled deleted write");
+    if (failure && !stream.deleted) std::rethrow_exception(failure);
+    if (reply.status == PartnerReply::FULL || io.diskFull()) relievePressure();
     co_return reply;
   }
 
   kj::Promise<PartnerReply> flush(const StreamId& id, Stream& stream, uint64_t n, uint64_t now,
       bool prefixInBucket) {
-    KJ_DEFER(stream.writing.erase(n); release(id, stream));
     auto& commit = stream.writing.at(n).commit;
     try {
       co_await io.appendAndFlush(commit, prefixInBucket, now);
     } catch (...) {
       if (!io.diskFull()) throw;
-      relievePressure();
       co_return PartnerReply{PartnerReply::FULL, {}};
     }
     stream.through = std::max(stream.through, n);
@@ -590,7 +602,6 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
       stream.covered(n - 1, commit.preChecksum);
       if (advanced) co_await cover(id, stream, stream.bucket, false, true);
     }
-    if (io.diskFull()) relievePressure();
     co_return stream.reply(id, n);
   }
 

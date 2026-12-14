@@ -2387,6 +2387,62 @@ void flushBeforeDiscard(kj::WaitScope& wait) {
   }
 }
 
+void fullBeforeDeletionTick(kj::WaitScope& wait) {
+  Fake io;
+  PartnerLog log("peer", io, 30000, io.limit, io);
+  io.flush.hold = io.discardGate.hold = io.copyToWorker = true;
+  auto write = Record{1}.send(log);
+  auto leave = log.leavePermanently();
+  KJ_REQUIRE(!leave.poll(wait) && io.worker.has_value() && io.closed);
+  io.status = PartnerNamespace::MARKED_DELETED;
+  io.full = true;
+  io.flush.release();
+  KJ_REQUIRE(!leave.poll(wait) && !write.poll(wait) && io.discardRequests == 1);
+  KJ_REQUIRE(io.rows.empty() && io.worker.has_value() && log.activity().retainedAppends == 1);
+  io.discardGate.release();
+  leave.wait(wait);
+  refused(write.wait(wait), PartnerReply::FULL);
+  KJ_REQUIRE(!io.worker && io.rows.empty() && log.activity().retainedAppends == 0);
+}
+
+void discardedBudget(kj::WaitScope& wait) {
+  for (bool fail : {true, false}) {
+    Fake io;
+    PartnerLimits limits;
+    limits.assemblyCount = 1;
+    PartnerLog log("peer", io, 30000, io.limit, io, limits);
+    io.flush.hold = io.discardGate.hold = io.copyToWorker = true;
+    auto write = Record{1}.send(log);
+    KJ_REQUIRE(!write.poll(wait) && io.worker.has_value());
+    io.copyToWorker = false;
+    io.status = PartnerNamespace::MARKED_DELETED;
+    auto cleanup = log.tick(1);
+    KJ_REQUIRE(!cleanup.poll(wait));
+    io.flush.release();
+    KJ_REQUIRE(!write.poll(wait) && io.unsynced.empty() && io.worker.has_value());
+    auto object = onShard(tenantB.number);
+    object.namespaceId = tenantB.namespaceId;
+    Record b{1, {object, 7}, old, tenantB.number};
+    KJ_REQUIRE(log.activity().retainedAppends == 1 && log.activity().retainedBytes == b.frames.size());
+    refused(b.send(log).wait(wait), PartnerReply::FULL);
+    io.failDiscard = fail;
+    io.discardGate.release();
+    if (fail) {
+      fails(kj::mv(write), wait, "discard failed");
+      fails(kj::mv(cleanup), wait, "discard failed");
+      KJ_REQUIRE(io.worker.has_value() && log.activity().retainedBytes == b.frames.size());
+      refused(b.send(log).wait(wait), PartnerReply::FULL);
+      io.failDiscard = false;
+      log.tick(2).wait(wait);
+    } else {
+      refused(write.wait(wait), PartnerReply::INVALID);
+      cleanup.wait(wait);
+    }
+    KJ_REQUIRE(!io.worker && log.activity().retainedBytes == 0 && log.activity().retainedAppends == 0);
+    confirmed(b.send(log).wait(wait), 1, b.database);
+  }
+}
+
 void deletionBeforeHint(kj::WaitScope& wait) {
   Fake io;
   PartnerLimits limits;
@@ -3081,6 +3137,8 @@ int main() {
   missingSuffix(wait);
   pagedRetry(wait);
   deletionDuringPublication(wait);
+  fullBeforeDeletionTick(wait);
+  discardedBudget(wait);
   flushBeforeDiscard(wait);
   deletedWorker(wait);
   deletionBeforeHint(wait);
