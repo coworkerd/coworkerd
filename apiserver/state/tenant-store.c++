@@ -277,6 +277,9 @@ kj::Promise<std::vector<CodeObject>> stage(TenantStorage& storage, const Content
     auto object = co_await storage.fetch(ref);
     KJ_REQUIRE(object.has_value() && object->content.key == ref && verifyContent(object->content),
         "missing or corrupt tenant content");
+    if (ref.kind == CodeKey::DEFINITION) {
+      KJ_REQUIRE(matchesDefinition(edit.manifest, object->content), "definition belongs to another worker or version");
+    }
     for (auto& child: graph.references(object->content)) pending.push_back(std::move(child));
     if (prior.contains(key(ref))) continue;
     if (object->ageMs > storage.sweepAgeMs() / 2) co_await storage.upload(object->content);
@@ -488,6 +491,7 @@ kj::Promise<std::optional<LateRevision>> TenantStore::State::write(const std::st
     state::Manifest base{};
     base.tenantId = id;
     if (stored) base = std::move(stored->manifest);
+    KJ_REQUIRE(!base.readOnly, "cannot rewrite a manifest with unknown fields");
     std::optional<Publication> prepared;
     if (attempt) {
       // A miss is not a new edit. Retry the exact proposal only on its

@@ -17,6 +17,14 @@ bool verifyContent(const CodeObject& object) {
   return sha256Hex(object.bytes) == object.key.hash;
 }
 
+bool matchesDefinition(const Manifest& m, const CodeObject& object) {
+  auto worker = m.workers.find("worker");
+  if (worker == m.workers.end() || m.tenantId != object.key.tenantId) return false;
+  auto label = object.bytes == "definition" ? "v" : object.bytes == "old definition" ? "old" : object.bytes;
+  auto it = worker->second.versions.find(label);
+  return it != worker->second.versions.end() && it->second.definitionHash == object.key.hash;
+}
+
 bool ownsHostname(const Claim& claim, const Manifest& m) {
   auto it = m.hostnames.find(claim.hostname);
   return m.status == "active" && m.tenantId == claim.tenantId && it != m.hostnames.end() &&
@@ -642,6 +650,16 @@ void rejects(kj::WaitScope& wait) {
   reject([](auto&, auto& r) { r.content.front().key.tenantId = "b"; });
   reject([](auto&, auto& r) { r.content.front().bytes = "corrupt"; });
   reject([](auto&, auto& r) { r.content.clear(); });
+  reject([](auto&, auto& r) {
+    auto& workers = r.manifest.workers;
+    workers["other"] = std::move(workers.at("worker"));
+    workers.erase("worker");
+  });
+  reject([](auto&, auto& r) {
+    auto& versions = r.manifest.workers.at("worker").versions;
+    versions["different"] = versions.at("v");
+    versions.erase("v");
+  });
   reject([](auto&, auto& r) { r.registrations.clear(); });
   reject([](auto&, auto& r) { r.registrations.front().tenantId = "b"; });
   reject([](auto&, auto& r) { r.registrations.front().shards = 2; });
@@ -742,6 +760,21 @@ void writerChecks(kj::WaitScope& wait) {
   };
   fails(other.commit("a", append("x")), wait);
   check(raced.history.at("a").size() == 2, "skipped writer check after conflict");
+}
+
+void readOnlyManifest(kj::WaitScope& wait) {
+  BucketFacts b;
+  auto base = initial("a");
+  base.readOnly = true;
+  b.seed(base);
+  Client c(b);
+  check(c.store.read("a").wait(wait)->readOnly, "could not read a manifest with unknown fields");
+  unsigned edits = 0;
+  fails(c.commit("a", [&](const Manifest&) {
+    ++edits;
+    return Revision{initial("a")};
+  }), wait);
+  check(!edits && b.history.at("a").size() == 1 && b.changes.empty(), "rewrote a read-only base");
 }
 
 void contentClosure(kj::WaitScope& wait) {
@@ -856,21 +889,24 @@ void renewOldContent(kj::WaitScope& wait) {
 void concurrentRefresh(kj::WaitScope& wait) {
   BucketFacts b;
   b.seed(initial("a"));
-  CodeKey root{"a", CodeKey::DEFINITION, definitionHash};
-  b.content[key(root)] = "definition";
-  b.ages[key(root)] = 130;
+  CodeKey shared{"a", CodeKey::PACKAGE, sha256Hex("package")};
+  b.content[key(shared)] = "package";
+  b.ages[key(shared)] = 130;
   Client first(b), second(b, secondId);
   auto prepare = [&](Client& c, std::string label) {
+    CodeKey root{"a", CodeKey::DEFINITION, sha256Hex(label)};
+    b.content[key(root)] = label;
+    first.graph.edges[key(root)] = second.graph.edges[key(root)] = {shared};
     c.io.paused = true;
     auto writing = c.commit("a", [label](auto& base) {
       Revision r{base};
-      r.manifest.workers["worker"].versions[label] = {definitionHash, base.revision + 1};
+      r.manifest.workers["worker"].versions[label] = {sha256Hex(label), base.revision + 1};
       return r;
     });
     for (;;) {
       check(!writing.poll(wait), "missed a refresh");
       const auto& op = c.io.steps.back();
-      if (op.write && op.name == key(root)) break;
+      if (op.write && op.name == key(shared)) break;
       c.io.resume();
     }
     return writing;
@@ -884,7 +920,7 @@ void concurrentRefresh(kj::WaitScope& wait) {
   d.wait(wait);
   auto latest = first.store.read("a").wait(wait);
   check(latest && latest->workers.at("worker").versions.size() == 2 &&
-      b.content.at(key(root)) == "definition" && b.ages.at(key(root)) == 0,
+      b.content.at(key(shared)) == "package" && b.ages.at(key(shared)) == 0,
       "concurrent refresh deleted or lost a version");
 }
 
@@ -1239,7 +1275,9 @@ void conflicts(kj::WaitScope& wait) {
     if (step.write && step.name == key(ManifestKey{"a", 2})) {
       auto other = initial("a", 2);
       other.quotas.versionsPerWorker = 1;
-      other.workers["worker"].versions["first"] = {definitionHash, 2};
+      CodeKey ref{"a", CodeKey::DEFINITION, sha256Hex("first")};
+      b.content[key(ref)] = "first";
+      other.workers["worker"].versions["first"] = {ref.hash, 2};
       b.history["a"].emplace(2, other);
     }
   };
@@ -2087,6 +2125,7 @@ int main() {
   rejects(wait);
   firstRevision(wait);
   writerChecks(wait);
+  readOnlyManifest(wait);
   contentClosure(wait);
   renewOldContent(wait);
   restoreAfterCommit(wait);
