@@ -141,6 +141,25 @@ std::shared_ptr<LoadedTenant> loaded(std::string id, uint64_t revision, uint32_t
   return t;
 }
 
+void boundPair() {
+  RuntimeConsumers runtime;
+  auto a = loaded("a", 1, 64), b = loaded("b", 1, 96);
+  a->manifest.outbound = TenantOutbound{"b/app", "entry"};
+  RuntimeRequest prepared({a, "app"}, {a, b});
+  runtime.publish(a, {});
+  runtime.publish(b, {});
+  runtime.publish(loaded("b", 2, 192), {});
+  runtime.evict("a");
+  auto execution = runtime.bind(prepared, {}, [](const state::SecretIdentity& key, const auto&) {
+    return key.tenantId;
+  });
+  check(execution.source.workers.at("a/app").secrets.at("SETTING") == "a" &&
+      execution.outbound && execution.outbound->revision->view() == b &&
+      execution.outbound->workers.at("b/app").secrets.at("SETTING") == "b" &&
+      execution.outbound->workers.at("b/app").limits.memoryMiB == 96, "lost prepared policy");
+  check(!runtime.current("a") && runtime.current("b")->revision->view() != b, "old snapshot republished");
+}
+
 void changes() {
   RuntimeConsumers runtime;
   auto a = loaded("a", 1, 128), b = loaded("b", 1, 256), c = loaded("c", 1, 256);
@@ -247,6 +266,200 @@ void placement() {
     } else check(action == Placement::WAIT, "ascending maximum dispatched early");
   }
   check(starts == 3, "unbounded generation starts");
+  const uint32_t uncapped[] = {0};
+  check(slot.check(12001, 12002, 4096, uncapped, 0, false) == Placement::COVERED, "zero cap");
+  check(slot.check(12001, 12002, 0, {&running, 1}, 0, false) == Placement::COVERED, "no minimum");
+}
+
+struct Reader final : state::NamespaceReader {
+  state::NamespaceRegistration record{"ns", "a", state::NamespaceRegistration::CLASS, 1024, 1};
+  bool marked = false;
+  kj::Promise<std::optional<state::NamespaceRegistration>> registration(std::string) override {
+    return std::optional{record};
+  }
+  kj::Promise<bool> deleted(std::string) override { return marked; }
+};
+
+void ownership(kj::WaitScope& wait) {
+  Reader reader;
+  Access catalog;
+  auto t = view("a");
+  t->manifest.workers.at("app").namespaces["Renamed"] = {"ns", 1};
+  NamespaceOwner owner{t, reader.record, "a/app", "Renamed"};
+  auto cold = [&](std::string id) -> kj::Promise<OwnerLookup> {
+    check(id == "ns", "incorrect cold namespace");
+    return OwnerLookup{owner};
+  };
+  auto result = runtimeOwner("ns", 0, cold).wait(wait);
+  check(std::get<NamespaceOwner>(result).tenant == t, "namespace-first dispatch");
+  check(std::get<LookupError>(runtimeOwner("ns", 1024, cold).wait(wait)) == LookupError::NOT_FOUND,
+      "shard outside registration");
+  auto outage = [](auto) -> kj::Promise<OwnerLookup> { return OwnerLookup{LookupError::STORAGE_UNAVAILABLE}; };
+  check(std::get<LookupError>(runtimeOwner("ns", 0, outage).wait(wait)) == LookupError::STORAGE_UNAVAILABLE,
+      "unknown namespace became deletion");
+  unsigned creates = 0;
+  bool live = true;
+  auto current = [&](const auto& held) { return live && held.tenant == t; };
+  auto create = [&]() -> kj::Promise<bool> { ++creates; return true; };
+  {
+    auto held = acquireRuntimeTerm(reader, catalog, owner, create, current).wait(wait);
+    check(held && catalog.held["a"] == 1 && creates == 1, "term lacks residency");
+    runtimeOwner("ns", 0, outage).wait(wait);
+    check(catalog.held["a"] == 1, "unknown lookup drained root");
+  }
+  check(catalog.held["a"] == 0, "release kept tenant pinned");
+  reader.marked = true;
+  check(!acquireRuntimeTerm(reader, catalog, owner, create, current).wait(wait) && creates == 1,
+      "term created after deletion");
+  reader.marked = false;
+  auto race = [&](auto mark) {
+    return acquireRuntimeTerm(reader, catalog, owner, [&]() -> kj::Promise<bool> {
+      mark();
+      return true;
+    }, current).wait(wait);
+  };
+  check(!race([&] { reader.marked = true; }), "post-create deletion missed");
+  reader.marked = false;
+  check(!race([&] { reader.noticeDeletion("ns"); }), "in-flight deletion notice missed");
+  check(!race([&] { live = false; }), "local fence missed");
+  live = true;
+  {
+    auto pending = acquireRuntimeTerm(reader, catalog, owner,
+        []() -> kj::Promise<bool> { return kj::NEVER_DONE; }, current);
+    check(!pending.poll(wait) && catalog.held["a"] == 1, "missing acquisition pin");
+  }
+  check(catalog.held["a"] == 0, "cancelled acquisition leaked pin");
+  reader.record.kind = state::NamespaceRegistration::DATABASE;
+  auto& db = t->manifest.databases["data"];
+  db.id = "ns";
+  db.status = "restoring";
+  state::RestoreIntent intent{"old", int64_t(10), {"root", 0, 12, 7, "digest"}};
+  db.restore = intent;
+  RuntimeSeed seed{"a", "data", "ns", "restore-operation", intent};
+  check(!allowRuntimeSeed(reader, seed, {}, t).wait(wait), "unregistered seed");
+  auto wrong = seed;
+  wrong.operation = "another-operation";
+  check(!allowRuntimeSeed(reader, seed, wrong, t).wait(wait), "unrelated restore");
+  check(allowRuntimeSeed(reader, seed, seed, t).wait(wait), "registered seed refused");
+  reader.marked = true;
+  check(!allowRuntimeSeed(reader, seed, seed, t).wait(wait), "deleted seed");
+  reader.marked = false;
+  owner = {t, reader.record, DATABASE_WORKER_NAME, "data"};
+  check(std::get<LookupError>(runtimeOwner("ns", 0, cold).wait(wait)) == LookupError::NOT_FOUND,
+      "restoring target served");
+  db.status = "active";
+  db.restore.reset();
+  check(std::holds_alternative<NamespaceOwner>(runtimeOwner("ns", 0, cold).wait(wait)), "cold SQL");
+}
+
+struct Store final : CatalogSource {
+  uint64_t now = 0;
+  std::map<std::string, Tenant> registrations;
+  std::vector<std::string> reads;
+  std::function<kj::Promise<void>()> paused;
+  bool offline = false;
+  uint64_t monotonicMs() const override { return now; }
+  kj::Promise<std::optional<state::Claim>> latest(std::string) override {
+    throw std::runtime_error("unexpected hostname read");
+  }
+  kj::Promise<std::optional<state::Manifest>> read(std::string id) override {
+    reads.push_back(id);
+    KJ_REQUIRE(!offline, "offline");
+    auto found = registrations.find(id);
+    if (found == registrations.end()) co_return std::nullopt;
+    auto snapshot = found->second;
+    if (paused) co_await std::exchange(paused, {})();
+    co_return snapshot->manifest;
+  }
+  kj::Promise<std::optional<state::NamespaceRegistration>> registration(std::string) override {
+    throw std::runtime_error("unexpected registration read");
+  }
+  kj::Promise<std::vector<state::CodeObject>> content(const state::Manifest& m) override {
+    return std::vector<state::CodeObject>(*registrations.at(m.tenantId)->content);
+  }
+  bool matchesDefinition(const state::Manifest& m, const state::CodeObject& o) const override {
+    return state::matchesDefinition(m, o);
+  }
+  Tenant selectRoute(std::string_view host, std::string_view path, std::span<const Tenant> options) const override {
+    std::vector<state::RouteCandidate> candidates;
+    for (auto& t : options) candidates.push_back({t->manifest, t->verified});
+    auto hit = state::selectRoute(host, path, candidates, "entry.example");
+    if (hit) for (auto& t : options) if (hit->tenantId == t->manifest.tenantId) return t;
+    return {};
+  }
+};
+
+void coldTraffic(kj::WaitScope& wait, unsigned count) {
+  Store store;
+  auto install = [&](uint64_t revision) {
+    auto a = loaded("a", revision, 128);
+    a->manifest.workers.at("app").routes = {{"*", "/a"}};
+    store.registrations["a"] = a;
+  };
+  install(1);
+  store.registrations["default"] = loaded("default", 1, 64);
+  for (unsigned i = 0; i < count; ++i) {
+    auto id = "cold" + std::to_string(i);
+    store.registrations[id] = view(id);
+  }
+  state::ManifestContentGraph graph;
+  TenantCatalog catalog(store, {8, 8, 10, 4, 100, 1000}, "entry.example", graph);
+  constexpr auto writer = "0000000000000001";
+  catalog.start({{writer, 1}}).wait(wait);
+  catalog.recheckDue().wait(wait);
+  check(store.reads == std::vector<std::string>{"default"}, "startup or idle scanned tenants");
+  auto route = [&](std::string path) {
+    return selectRuntimeRoute("ENTRY.EXAMPLE.:80", path, "entry.example", {},
+        [&](auto host, auto url) { return catalog.route(host, url); });
+  };
+  auto gate = kj::newPromiseAndFulfiller<void>();
+  store.paused = [&]() { return kj::mv(gate.promise); };
+  auto one = route("/a"), two = route("/a?asset");
+  check(!one.poll(wait) && !two.poll(wait) && store.reads.size() == 2, "duplicate cold read");
+  install(2);
+  catalog.refresh({{{writer, 2}}, {state::Change{{{"a", 2}, {"cold0", 1}}, {}, {}}}, false}).wait(wait);
+  gate.fulfiller->fulfill();
+  auto direct = std::get<RuntimeRoute>(one.wait(wait));
+  auto asset = std::get<RuntimeRoute>(two.wait(wait));
+  check(direct.source == asset.source && direct.source->manifest.revision == 2, "missed concurrent edit");
+  check(store.reads == std::vector<std::string>{"default", "a", "a"}, "unrelated read on edit");
+  unsigned resolved = 0;
+  using Reply = std::variant<RequestTenants, std::string>;
+  auto prepare = [&](RuntimeSelection selection) {
+    return prepareRuntimeRequest<std::string>(std::move(selection),
+        [](LookupError) { return std::string("route"); }, [&](Tenant source) -> kj::Promise<Reply> {
+      ++resolved;
+      return Reply{RequestTenants{source, {}}};
+    }).wait(wait);
+  };
+  check(std::get<std::string>(prepare(LookupError::NOT_FOUND)) == "route" &&
+      std::get<std::string>(prepare(LookupError::STORAGE_UNAVAILABLE)) == "route" && resolved == 0,
+      "resolution on refusal");
+  auto ready = std::get<RuntimeRequest>(prepare(direct));
+  auto refused = prepareRuntimeRequest<std::string>(direct,
+      [](LookupError) { return std::string("route"); }, [](Tenant) -> kj::Promise<Reply> {
+    return Reply{std::string("policy")};
+  }).wait(wait);
+  check(std::get<std::string>(refused) == "policy", "policy failure became route miss");
+  auto forwarded = ready;
+  check(forwarded.views().source == asset.source && resolved == 1, "repeated dependency resolution");
+  auto missing = [&](std::string path) { return std::get<LookupError>(route(path).wait(wait)); };
+  store.now = 100;
+  check(missing("/missing") == LookupError::NOT_FOUND, "miss");
+  auto reads = store.reads.size();
+  store.now = 109;
+  check(missing("/missing") == LookupError::NOT_FOUND && store.reads.size() == reads, "negative cache");
+  store.now = 110;
+  check(missing("/missing") == LookupError::NOT_FOUND && store.reads.size() == reads + 1, "negative expiry");
+  missing("/x");
+  missing("/y");
+  check(missing("/z") == LookupError::MISS_LIMIT && store.reads.size() == reads + 3, "read over budget");
+  check(std::get<RuntimeRoute>(route("/a").wait(wait)).source == direct.source, "warm hit throttled");
+  store.now = 200;
+  store.offline = true;
+  check(missing("/recover") == LookupError::STORAGE_UNAVAILABLE, "outage became absence");
+  store.offline = false;
+  check(missing("/recover") == LookupError::NOT_FOUND && store.reads.size() == reads + 5, "outage cached");
 }
 
 }  // namespace
@@ -256,6 +469,10 @@ int main() {
   kj::WaitScope wait(loop);
   selection(wait);
   lifetime(wait);
+  coldTraffic(wait, 1);
+  coldTraffic(wait, 10000);
+  ownership(wait);
+  boundPair();
   changes();
   versions();
   placement();

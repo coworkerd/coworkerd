@@ -1,17 +1,19 @@
 #pragma once
 
 #include "dependencies.h"
+#include "namespace-owner.h"
 #include "deployment.h"
 
+#include <functional>
 #include <map>
+#include <memory>
+#include <optional>
 #include <set>
 #include <span>
-#include <vector>
-
-#include <functional>
-#include <optional>
 #include <string>
+#include <utility>
 #include <variant>
+#include <vector>
 
 namespace coworkerd::catalog {
 
@@ -42,6 +44,18 @@ private:
   std::string name;
 };
 
+// Keep the refusal type in the outage adapter. It sees lookup errors
+// separately from a failed required policy and resolves only a match.
+template <class Refusal>
+kj::Promise<std::variant<RuntimeRequest, Refusal>> prepareRuntimeRequest(RuntimeSelection selection,
+    std::function<Refusal(LookupError)> refuse,
+    std::function<kj::Promise<std::variant<RequestTenants, Refusal>>(Tenant)> resolve) {
+  if (auto error = std::get_if<LookupError>(&selection)) co_return refuse(*error);
+  auto& winner = std::get<RuntimeRoute>(selection);
+  auto resolved = co_await resolve(winner.source);
+  if (auto failure = std::get_if<Refusal>(&resolved)) co_return std::move(*failure);
+  co_return RuntimeRequest(std::move(winner), std::get<RequestTenants>(std::move(resolved)));
+}
 
 // Build one index per published revision. No cache entry is keyed by a
 // package hash alone. Identical bytes do not imply identical bindings.
@@ -89,6 +103,11 @@ struct RuntimeClosure {
 RuntimeClosure bindRuntime(Revision, std::string worker, WorkerLimits node,
     const OpenSecret&, const VersionPins& pins = {}, std::optional<std::string> trial = {});
 
+struct RuntimeExecution {
+  RuntimeClosure source;
+  std::optional<RuntimeClosure> outbound;
+};
+
 // Only verified catalog publications reach this single-loop adapter.
 // The dependency module supplies loaded callers of the changed provider.
 // Ticket identity also fences delayed retries on an unchanged caller.
@@ -105,6 +124,8 @@ public:
   void evict(const std::string& id);
   RuntimeTicket current(const std::string& id) const;
   Revision retain(const Tenant&) const;
+  RuntimeExecution bind(const RuntimeRequest&, WorkerLimits node, const OpenSecret&,
+      const VersionPins& pins = {}, std::optional<std::string> trial = {}) const;
   bool finish(const RuntimeTicket&, std::optional<std::string> error, bool retry);
   uint32_t maxNamedMemoryMiB() const;
 
@@ -114,7 +135,6 @@ private:
   void refresh(std::vector<RuntimeTicket>& work, const std::string& id,
       std::span<const std::string> callers);
 };
-
 
 // Zero means uncapped. The pool records this value at spawn and reports
 // that same value for the rest of the generation's life.
@@ -160,5 +180,37 @@ private:
   Residency source;
   std::optional<Residency> outbound;
 };
+
+// The namespace resolver supplies the current manifest match before
+// dispatch. Errors defer work. Only a separate deletion notice can drain
+// an existing root. Durable quotas and fencing records stay in the log.
+using ResolveOwner = std::function<kj::Promise<OwnerLookup>(std::string)>;
+kj::Promise<OwnerLookup> runtimeOwner(std::string namespaceId, uint32_t shard, ResolveOwner);
+
+class RuntimeOwnership {
+public:
+  RuntimeOwnership(TenantAccess&, NamespaceOwner);
+  const NamespaceOwner& owner() const { return selected; }
+
+private:
+  NamespaceOwner selected;
+  Residency pin;
+};
+
+// The caller keeps the grant through shard release. The synchronous
+// installation must still check its local fence after the last await.
+kj::Promise<std::unique_ptr<RuntimeOwnership>> acquireRuntimeTerm(state::NamespaceReader&,
+    TenantAccess&, NamespaceOwner, std::function<kj::Promise<bool>()> create,
+    std::function<bool(const NamespaceOwner&)> current);
+
+// Only the restore path supplies a verified reservation. It verifies D1
+// source and destination roots and operation identity before constructing it.
+struct RuntimeSeed {
+  std::string tenant, database, destination, operation;
+  state::RestoreIntent intent;
+  bool operator==(const RuntimeSeed&) const = default;
+};
+kj::Promise<bool> allowRuntimeSeed(state::NamespaceReader&, RuntimeSeed,
+    std::optional<RuntimeSeed> registered, Tenant reservation);
 
 }  // namespace coworkerd::catalog

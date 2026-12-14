@@ -60,7 +60,6 @@ RuntimeRequest::RuntimeRequest(RuntimeRoute selected, RequestTenants resolved)
   }
 }
 
-
 RuntimeRevision::RuntimeRevision(Tenant snapshot): tenant(std::move(snapshot)) {
   KJ_REQUIRE(tenant != nullptr && tenant->content != nullptr, "missing runtime snapshot");
   const auto& m = tenant->manifest;
@@ -161,6 +160,20 @@ Revision RuntimeConsumers::retain(const Tenant& view) const {
   return std::make_shared<RuntimeRevision>(view);
 }
 
+RuntimeExecution RuntimeConsumers::bind(const RuntimeRequest& request, WorkerLimits node,
+    const OpenSecret& open, const VersionPins& pins, std::optional<std::string> trial) const {
+  const auto& views = request.views();
+  auto source = retain(views.source);
+  RuntimeExecution result{bindRuntime(source, request.worker(), node, open, pins, std::move(trial)), {}};
+  if (views.outbound) {
+    const auto& policy = *views.source->manifest.outbound;
+    auto target = *views.outbound == views.source ? source : retain(*views.outbound);
+    // The policy starts its own pinned subtree. Never reuse caller pins.
+    result.outbound = bindRuntime(target, workerNameOf(policy.worker), node, open);
+  }
+  return result;
+}
+
 void RuntimeConsumers::refresh(std::vector<RuntimeTicket>& work, const std::string& id,
     std::span<const std::string> callers) {
   std::set<std::string> seen{id};
@@ -214,14 +227,13 @@ uint32_t RuntimeConsumers::maxNamedMemoryMiB() const {
   return maxima.empty() ? 0 : *maxima.rbegin();
 }
 
-
 namespace {
 uint32_t clampMemory(uint32_t value, uint32_t sandbox) {
   return sandbox && (!value || value > sandbox) ? sandbox : value;
 }
 
 bool covers(uint32_t cap, uint32_t required) {
-  return cap == 0 || (required != 0 && cap >= required);
+  return cap == 0 || cap >= required;
 }
 }  // namespace
 
@@ -265,6 +277,73 @@ uint32_t PendingPlacement::requiredMiB(uint32_t nodeMiB, uint32_t sandboxMiB) co
   uint32_t limit = active->limits.memoryMiB;
   if (!limit) limit = prepared.views().source->manifest.defaultLimits.memoryMiB;
   return clampMemory(limit ? limit : nodeMiB, sandboxMiB);
+}
+
+namespace {
+bool activeOwner(const NamespaceOwner& owner) {
+  const auto& r = owner.registration;
+  if (!owner.tenant || owner.tenant->manifest.status != "active" ||
+      r.tenantId != owner.tenant->manifest.tenantId) return false;
+  const auto& m = owner.tenant->manifest;
+  auto matches = [&](const ManifestNamespace& entry) {
+    return entry.status == "active" && entry.id == r.namespaceId && entry.shards == r.shards;
+  };
+  if (owner.worker.contains('/') && tenantOf(owner.worker) != r.tenantId) return false;
+  if (r.kind == state::NamespaceRegistration::DATABASE) {
+    auto it = m.databases.find(owner.classOrDatabase);
+    return workerNameOf(owner.worker) == DATABASE_WORKER_NAME &&
+        it != m.databases.end() && matches(it->second) && !it->second.restore;
+  }
+  auto it = m.workers.find(workerNameOf(owner.worker));
+  if (it == m.workers.end() || !it->second.active) return false;
+  auto ns = it->second.namespaces.find(owner.classOrDatabase);
+  return ns != it->second.namespaces.end() && matches(ns->second);
+}
+}  // namespace
+
+kj::Promise<OwnerLookup> runtimeOwner(std::string id, uint32_t shard, ResolveOwner resolve) {
+  auto result = co_await resolve(id);
+  if (auto owner = std::get_if<NamespaceOwner>(&result)) {
+    if (owner->registration.namespaceId != id || shard >= owner->registration.shards || !activeOwner(*owner))
+      co_return LookupError::NOT_FOUND;
+  }
+  co_return result;
+}
+
+RuntimeOwnership::RuntimeOwnership(TenantAccess& catalog, NamespaceOwner owner)
+    : selected(std::move(owner)), pin(catalog, selected.tenant) {}
+
+kj::Promise<std::unique_ptr<RuntimeOwnership>> acquireRuntimeTerm(state::NamespaceReader& reader,
+    TenantAccess& catalog, NamespaceOwner owner, std::function<kj::Promise<bool>()> create,
+    std::function<bool(const NamespaceOwner&)> current) {
+  if (!activeOwner(owner)) co_return nullptr;
+  auto grant = std::make_unique<RuntimeOwnership>(catalog, std::move(owner));
+  const auto& selected = grant->owner();
+  const auto& r = selected.registration;
+  if (co_await reader.registration(r.namespaceId) != r) co_return nullptr;
+  bool confirmed = co_await state::createNamespaceTerm(reader, r.namespaceId, r.tenantId,
+      [&]() -> kj::Promise<bool> {
+    if (!current(selected)) return false;
+    return create();
+  });
+  if (!confirmed || !current(selected)) co_return nullptr;
+  co_return std::move(grant);
+}
+
+kj::Promise<bool> allowRuntimeSeed(state::NamespaceReader& reader, RuntimeSeed request,
+    std::optional<RuntimeSeed> registered, Tenant reservation) {
+  if (!reservation || !registered || *registered != request || request.operation.empty() ||
+      request.intent.sourceNamespaceId == request.destination) co_return false;
+  const auto& m = reservation->manifest;
+  if (m.status != "active" || m.tenantId != request.tenant) co_return false;
+  auto it = m.databases.find(request.database);
+  if (it == m.databases.end() || it->second.id != request.destination ||
+      it->second.status != "restoring" || it->second.restore != request.intent) co_return false;
+  auto live = co_await reader.registration(request.destination);
+  if (!live || live->kind != state::NamespaceRegistration::DATABASE ||
+      live->shards != it->second.shards || live->tenantId != request.tenant ||
+      live->namespaceId != request.destination) co_return false;
+  co_return co_await state::namespaceActive(reader, request.destination, request.tenant);
 }
 
 }  // namespace coworkerd::catalog
