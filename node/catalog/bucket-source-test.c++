@@ -1,5 +1,6 @@
 #include "bucket-source.h"
 
+#include <functional>
 #include <stdexcept>
 
 namespace {
@@ -26,6 +27,7 @@ struct Store {
   std::map<std::string, unsigned> reads;
   std::map<std::string, ObjectResponse> errors;
   std::vector<std::string> directories;
+  std::function<ObjectListingPage(std::string, std::string)> claims;
 
   void put(const CodeObject& object) { data[key(object.key)] = object.bytes; }
   void publish(const Manifest& m) {
@@ -48,8 +50,12 @@ struct Store {
     check(!start && count == data.at(name).size() && etag == "validator", "wrong tenant range");
     co_return ObjectResponse{206, data.at(name)};
   }
-  kj::Promise<ObjectListingPage> listPage(std::string prefix, uint32_t, std::string token,
+  kj::Promise<ObjectListingPage> listPage(std::string prefix, uint32_t limit, std::string token,
       std::string delimiter, std::string after) {
+    if (claims) {
+      check(prefix == hostnamePrefix("site.test") && limit == 1000 && delimiter.empty(), "wrong hostname page");
+      co_return claims(token, after);
+    }
     check(token.empty() && delimiter.empty(), "unexpected listing");
     directories.push_back(prefix);
     ObjectListingPage result;
@@ -63,7 +69,6 @@ struct Source final: BucketSource<Store, Base> {
   uint64_t now = 0;
   explicit Source(Store& store): BucketSource("entry.test", store, ManifestLimits{}.encodedBytes) {}
   uint64_t monotonicMs() const override { return now; }
-  kj::Promise<std::optional<Claim>> latest(std::string) override { co_return std::nullopt; }
   kj::Promise<std::optional<NamespaceRegistration>> registration(std::string) override {
     KJ_FAIL_REQUIRE("unexpected namespace read");
   }
@@ -78,6 +83,84 @@ Manifest active(std::string id) {
   m.computation.front() = 1;
   m.deletion = "null";
   return m;
+}
+
+void claimDirectory(kj::WaitScope& wait) {
+  Store store;
+  Source source(store);
+  std::string host = "site.test";
+  auto name = [&](uint64_t n) { return key(HostnameKey{host, n}); };
+  auto hint = key(HostnameKey{host, {}});
+  check(ObjectStore::stateKey(hint, false) && ObjectStore::stateKey(name(7), false) &&
+      ObjectStore::stateKey(hostnamePrefix(host), true), "invalid hostname path");
+  check(!source.latest(host).wait(wait), "absent claim");
+  store.data[name(2)] = encodeClaim({host, "old", "1", 2});
+  store.data[name(7)] = encodeClaim({host, "new", "01", 7});
+  store.data[hint] = encodeCurrentHint(CurrentHint::HOSTNAME, 2);
+  unsigned pages = 0;
+  store.claims = [&](const std::string& token, const std::string& after) {
+    ObjectListingPage page;
+    if (++pages == 1) {
+      check(token.empty() && after == name(2), "missing exclusive seek");
+      page.nextToken = "next";
+    } else {
+      check(token == "next" && after.empty(), "repeated seek");
+      page.objects = {{name(7)}, {hint}};
+    }
+    return page;
+  };
+  auto highest = source.latest(host).wait(wait);
+  check(pages == 2 && highest && highest->tenantId == "new" && highest->sequence == 7 &&
+      highest->number == "01" && store.reads[name(2)] == 1 && store.reads.size() == 3, "wrong claim");
+  store.claims = {};
+  for (auto bytes: {std::string("{"), encodeCurrentHint(CurrentHint::TENANT, 9),
+                    encodeCurrentHint(CurrentHint::HOSTNAME, 9)}) {
+    store.data[hint] = bytes;
+    check(source.latest(host).wait(wait)->sequence == 7, "invalid hint hid winner");
+  }
+  auto reject = [&] {
+    try { source.latest(host).wait(wait); }
+    catch (const kj::Exception&) { return; }
+    throw std::runtime_error("invalid hostname evidence accepted");
+  };
+  for (auto path: {hint, name(7)}) {
+    for (auto error: {ObjectResponse{404, "unknown"}, ObjectResponse{503, "<Error><Code>NoSuchKey</Code></Error>"},
+                      ObjectResponse{206, store.data.at(path)}}) {
+      store.errors[path] = error;
+      reject();
+    }
+    store.errors.erase(path);
+  }
+  store.data[hint] = encodeCurrentHint(CurrentHint::HOSTNAME, 2);
+  store.data[name(2)] = "{}";
+  reject();
+  store.data.erase(hint);
+  store.data[name(2)] = encodeClaim({host, "old", "1", 2});
+  std::vector<std::string> tooMany;
+  for (unsigned n = 1; n <= 1001; ++n) tooMany.push_back(name(n));
+  store.data[name(1001)] = encodeClaim({host, "new", "9", 1001});
+  for (auto names: {std::vector{name(2), name(2)}, std::vector{name(7), name(2)},
+                    std::vector{key(HostnameKey{"other.test", 3})}, tooMany,
+                    std::vector<std::string>{}}) {
+    store.claims = [&](auto, auto) {
+      ObjectListingPage page;
+      if (names.empty()) page.commonPrefixes = {"other/"};
+      for (auto& item: names) page.objects.push_back({item});
+      return page;
+    };
+    reject();
+  }
+  pages = 0;
+  auto reads = store.reads[name(7)];
+  store.claims = [&](std::string token, auto) {
+    check(++pages <= 3, "ran past first repeat");
+    ObjectListingPage page;
+    page.nextToken = token == "A" ? "B" : "A";
+    if (pages == 3) page.objects.push_back({name(7)});
+    return page;
+  };
+  reject();
+  check(pages == 3 && store.reads[name(7)] == reads, "published partial claim list");
 }
 
 struct Fixture {
@@ -243,6 +326,7 @@ void residentContent(kj::WaitScope& wait) {
 int main() {
   kj::EventLoop loop;
   kj::WaitScope wait(loop);
+  claimDirectory(wait);
   inventory(wait);
   invalid(wait);
 #ifndef COWORKERD_TEST_FAKE_CATALOG_SOURCE

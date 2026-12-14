@@ -2,21 +2,26 @@
 
 #include "bucket-reader.h"
 #include "routed-source.h"
+#include "state/bucket-claim-directory.h"
 
 #include <map>
 #include <set>
 
 namespace coworkerd::catalog {
 
-// Supply the clock, hostname lookup and namespace reader in the concrete
+// Supply the clock and namespace reader in the concrete
 // source. Pass this source and its contentGraph() to TenantCatalog.
 template <typename Objects, typename Base = RoutedSource>
 class BucketSource: public Base {
 public:
   BucketSource(std::string defaultHost, Objects& objects, uint64_t readBudget)
-      : Base(std::move(defaultHost)), objects(objects), reader(objects, readBudget) {}
+      : Base(std::move(defaultHost)), objects(objects), reader(objects, readBudget), claims(objects) {}
 
   const state::ContentGraph& contentGraph() const { return graph; }
+
+  kj::Promise<std::optional<state::Claim>> latest(std::string hostname) final {
+    return state::largestClaim(claims, std::move(hostname));
+  }
 
   kj::Promise<std::optional<state::Manifest>> read(std::string id) final {
     return reader.read(std::move(id));
@@ -82,6 +87,7 @@ public:
 private:
   Objects& objects;
   BucketReader<Objects, Base> reader;
+  state::BucketClaimDirectory<Objects> claims;
   state::ManifestContentGraph graph;
 
   kj::Promise<bool> append(std::vector<state::CodeObject>& result, state::CodeKey name) {
