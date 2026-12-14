@@ -43,25 +43,58 @@ kj::Promise<void> revisions(TenantStorage& storage, const std::string& id, uint6
   } while (!cursor.empty());
 }
 
-kj::Promise<std::optional<StoredManifest>> latest(TenantStorage& storage, const std::string& id) {
-  auto hint = co_await storage.current(id);
-  std::optional<StoredManifest> head;
-  if (hint && *hint) head = co_await fact(storage, id, *hint);
+bool oversized(const kj::Exception& error) {
+  return error.getDetail(TenantStorage::OVERSIZED_CANDIDATE_DETAIL) != kj::none;
+}
+
+kj::Promise<std::optional<uint64_t>> readHint(TenantStorage& storage, const std::string& id) {
+  try {
+    co_return co_await storage.current(id);
+  } catch (const kj::Exception& error) {
+    if (!oversized(error)) throw;
+    co_return std::nullopt;
+  }
+}
+
+struct Head {
+  bool deleted;
+  std::optional<StoredManifest> revision;
+};
+
+kj::Promise<Head> latest(TenantStorage& storage, const std::string& id, std::optional<uint64_t> hint) {
+  uint64_t after = hint.value_or(0);
   for (;;) {
-    // A listed position could be pruned and reused before the GET. Only
-    // a listing after reading the bytes establishes they were current.
-    uint64_t after = head ? head->manifest.revision : 0;
+    std::optional<StoredManifest> head;
+    std::optional<kj::Exception> sizeError;
+    if (after) {
+      try {
+        head = co_await fact(storage, id, after);
+      } catch (const kj::Exception& error) {
+        if (!oversized(error)) throw;
+        sizeError.emplace(error.clone());
+      }
+      if (!head && !sizeError) {
+        if (after != hint) {
+          if (co_await storage.deleted(id)) co_return Head{true};
+          KJ_FAIL_REQUIRE("listed manifest disappeared");
+        }
+        after = 0;
+        hint.reset();
+      }
+    }
+    // A pruned position may have been recreated, even with oversized
+    // bytes. Only the listing after this GET can establish its position.
     uint64_t largest = after;
     co_await revisions(storage, id, after, [&](uint64_t n) {
       largest = std::max(largest, n);
       return true;
     });
-    if (largest == after) co_return head;
-    head = co_await fact(storage, id, largest);
-    if (!head) {
-      if (co_await storage.deleted(id)) co_return std::nullopt;
-      KJ_FAIL_REQUIRE("listed manifest disappeared");
+    if (largest == after) {
+      if (co_await storage.deleted(id)) co_return Head{true};
+      if (sizeError) kj::throwFatalException(kj::mv(*sizeError));
+      co_return Head{false, std::move(head)};
     }
+    after = largest;
   }
 }
 
@@ -418,10 +451,11 @@ struct TenantStore::State {
 
   kj::Promise<void> publish(const state::Manifest& manifest, state::Change& change, state::ChangeKey& position) {
     state::ManifestKey hint{manifest.tenantId, manifest.revision};
-    auto current = co_await storage.current(manifest.tenantId);
-    if (current && *current > manifest.revision) {
-      auto successor = co_await fact(storage, manifest.tenantId, *current);
-      if (successor) hint.revision = successor->manifest.revision;
+    auto current = co_await readHint(storage, manifest.tenantId);
+    if (!current || !*current || *current > manifest.revision) {
+      auto head = co_await latest(storage, manifest.tenantId, current);
+      KJ_REQUIRE(!head.deleted && head.revision.has_value(), "tenant unavailable during publication");
+      hint.revision = head.revision->manifest.revision;
     }
     co_await storage.publishCurrent(hint);
     // Bind the payload and its position together, only once the final
@@ -449,10 +483,9 @@ kj::Promise<std::optional<state::Manifest>> TenantStore::read(std::string id) {
   auto& storage = state->storage;
   if (co_await storage.deleted(id)) co_return std::nullopt;
   if (!(co_await storage.registered(id))) co_return std::nullopt;
-  auto head = co_await latest(storage, id);
-  if (co_await storage.deleted(id)) co_return std::nullopt;
-  if (!head) co_return std::nullopt;
-  co_return std::move(head->manifest);
+  auto head = co_await latest(storage, id, co_await readHint(storage, id));
+  if (!head.revision) co_return std::nullopt;
+  co_return std::move(head.revision->manifest);
 }
 
 kj::Promise<std::optional<LateRevision>> TenantStore::State::write(const std::string& id, Edit edit,
@@ -486,11 +519,11 @@ kj::Promise<std::optional<LateRevision>> TenantStore::State::write(const std::st
       }
     }
 
-    auto stored = co_await latest(s.storage, id);
-    if (co_await s.storage.deleted(id)) KJ_FAIL_REQUIRE("tenant deleted during read");
+    auto head = co_await latest(s.storage, id, co_await readHint(s.storage, id));
+    KJ_REQUIRE(!head.deleted, "tenant deleted during read");
     state::Manifest base{};
     base.tenantId = id;
-    if (stored) base = std::move(stored->manifest);
+    if (head.revision) base = std::move(head.revision->manifest);
     KJ_REQUIRE(!base.readOnly, "cannot rewrite a manifest with unknown fields");
     std::optional<Publication> prepared;
     if (attempt) {

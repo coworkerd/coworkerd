@@ -171,8 +171,16 @@ struct Storage final: TenantStorage {
     co_await io.visit(key(TenantIdKey{id, true}));
     co_return io.bucket.deleted.contains(id);
   }
+  std::set<std::string> oversized;
+  void checkBudget(const ManifestKey& object) const {
+    if (!oversized.contains(key(object))) return;
+    auto error = storageFailure(kj::Exception::Type::FAILED, kj::str("read budget exceeded"));
+    error.setDetail(OVERSIZED_CANDIDATE_DETAIL, kj::heapArray<kj::byte>(0));
+    kj::throwFatalException(kj::mv(error));
+  }
   kj::Promise<std::optional<uint64_t>> current(std::string id) override {
     co_await io.visit(key(ManifestKey{id, {}}));
+    checkBudget(ManifestKey{id, {}});
     auto it = io.bucket.hints.find(id);
     if (it == io.bucket.hints.end()) co_return std::nullopt;
     co_return it->second;
@@ -182,6 +190,7 @@ struct Storage final: TenantStorage {
     auto& history = io.bucket.history[k.tenantId];
     auto it = history.find(k.revision.value());
     if (it == history.end()) co_return std::nullopt;
+    checkBudget(k);
     auto bytes = bytesOf(it->second);
     StoredManifest stored{it->second, bytes, sha256Hex(bytes)};
     if (afterReadBytes && *k.revision == 2) afterReadBytes();
@@ -534,6 +543,60 @@ void hintedReadAndDeletion(kj::WaitScope& wait) {
     if (deleted) check(!m && b.deleted.contains("a"), "missed a mark after the last list");
     else check(m && m->revision == 4 && !m->note && c.storage.starts == std::vector<uint64_t>{2, 4},
         "a pruned and reused hint hid the latest revision");
+  }
+}
+
+void oversizedCandidates(kj::WaitScope& wait) {
+  for (bool badHint: {false, true}) {
+    BucketFacts b;
+    b.seed(initial("a", 2));
+    Client c(b);
+    b.seed(initial("a", 3));
+    b.seed(initial("a", 4));
+    b.hints["a"] = 2;
+    b.history.at("a").erase(2);
+    b.history.at("a").emplace(2, initial("a", 2)).first->second.note = "oversized late create";
+    c.storage.oversized.insert(key(ManifestKey{"a", 2}));
+    if (badHint) c.storage.oversized.insert(key(ManifestKey{"a", {}}));
+    c.storage.pageSize = 1;
+    auto head = c.store.read("a").wait(wait);
+    auto expected = badHint ? std::vector<uint64_t>{0, 0, 0, 4} : std::vector<uint64_t>{2, 2, 4};
+    check(head && head->revision == 4 && c.storage.starts == expected &&
+        c.io.count(key(ManifestKey{"a", 2})) == (badHint ? 0 : 1), "oversized hint or revision hid a newer head");
+  }
+  for (bool deleted: {false, true}) {
+    BucketFacts b;
+    b.seed(initial("a", 1));
+    b.seed(initial("a", 2));
+    b.hints["a"] = 1;
+    Client c(b);
+    c.storage.oversized.insert(key(ManifestKey{"a", 2}));
+    c.io.before = [&](const Step& op) {
+      if (deleted && op.name == key(TenantIdKey{"a", true}) && c.storage.starts.size() == 2) {
+        b.deleted.insert("a");
+      }
+    };
+    if (deleted) {
+      check(!c.store.read("a").wait(wait) && b.deleted.contains("a"), "size error took precedence over deletion");
+    } else {
+      auto error = fails(c.store.read("a"), wait);
+      check(error.getDetail(TenantStorage::OVERSIZED_CANDIDATE_DETAIL) != kj::none,
+          "oversized live head was not a size failure");
+    }
+    check(c.storage.starts == std::vector<uint64_t>{1, 2} &&
+        c.io.steps.back().name == key(TenantIdKey{"a", true}), "failed to confirm oversized head");
+  }
+  for (auto name: {key(ManifestKey{"a", {}}), key(ManifestKey{"a", 1})}) {
+    BucketFacts b;
+    b.seed(initial("a"));
+    b.seed(initial("a", 2));
+    b.hints["a"] = 1;
+    Client c(b);
+    c.io.before = [&](const Step& op) {
+      if (op.name == name) failStorage("unavailable");
+    };
+    auto error = fails(c.store.read("a"), wait);
+    check(isStorageFailure(error) && c.storage.starts.empty(), "ignored an ordinary read error");
   }
 }
 
@@ -1925,6 +1988,54 @@ void confirmationRaces(kj::WaitScope& wait) {
       b.hints.at("a") == 4 && b.changes.empty(), "missed a second page after reading back other bytes");
 }
 
+void oversizedFailures(kj::WaitScope& wait) {
+  for (bool mark: {false, true}) {
+    BucketFacts b;
+    b.seed(initial("a", 2));
+    if (!mark) {
+      b.seed(initial("a", 3));
+      b.seed(initial("a", 4));
+      b.hints["a"] = 2;
+    }
+    Client c(b);
+    c.storage.oversized.insert(key(ManifestKey{"a", 2}));
+    c.storage.pageSize = 1;
+    auto target = mark ? key(TenantIdKey{"a", true}) : manifestsPrefix("a");
+    c.io.before = [&](const Step& op) {
+      if (op.name == target && c.storage.starts.size() == 1) failStorage("confirmation unavailable");
+    };
+    auto error = fails(c.store.read("a"), wait);
+    check(isStorageFailure(error) && error.getDetail(TenantStorage::OVERSIZED_CANDIDATE_DETAIL) == kj::none &&
+        c.io.steps.back().name == target, "reported size before the final listing or deletion check");
+  }
+
+  BucketFacts b;
+  b.seed(initial("a"));
+  Client c(b);
+  auto name = key(ManifestKey{"a", 2});
+  c.storage.afterCreate = [&] {
+    c.storage.oversized.insert(name);
+    KJ_FAIL_REQUIRE("reply lost");
+  };
+  unsigned edits = 0;
+  std::optional<Publication> attempt;
+  auto edit = [&](const Manifest& base) {
+    ++edits;
+    return append("x")(base);
+  };
+  for (unsigned retry = 0; retry < 2; ++retry) {
+    auto error = fails(c.store.commit("a", edit, attempt), wait);
+    check(isWriteOutcomeUnknown(error) && attempt && !attempt->confirmed && edits == 1 &&
+        b.history.at("a").size() == 2 && b.changes.empty() && b.hints.at("a") == 1,
+        "an oversized read-back settled an unanswered create");
+  }
+  c.storage.oversized.clear();
+  c.storage.oversized.insert(key(ManifestKey{"a", {}}));
+  auto result = c.store.commit("a", edit, attempt).wait(wait);
+  check(edits == 1 && std::get<Manifest>(result).note == "x" && b.changes.size() == 1 &&
+      b.hints.at("a") == 2, "could not finish publication with an oversized hint");
+}
+
 void uncertainConflict(kj::WaitScope& wait) {
   for (bool markFailure: {true, false}) {
     BucketFacts b;
@@ -2120,6 +2231,8 @@ int main() {
   replacementDuringRead(wait);
   hintedReadAndDeletion(wait);
   pages(wait);
+  oversizedCandidates(wait);
+  oversizedFailures(wait);
   listingCycles(wait);
   prepares(wait);
   rejects(wait);

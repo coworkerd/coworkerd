@@ -71,6 +71,13 @@ struct MaintenancePage {
 
 class TenantStorage {
 public:
+  // Only current() and read() signal that the exact object being read
+  // exceeds its byte budget. Stop reading and attach this detail with
+  // an empty payload. Never forward it from another operation or attach
+  // it to transport or decoding failures. This says nothing about which
+  // revision is latest, or whether a conditional create succeeded.
+  static constexpr kj::Exception::DetailTypeId OVERSIZED_CANDIDATE_DETAIL = 0x636f776b2d63616eull;
+
   virtual ~TenantStorage() = default;
   // Refuse incompatible rewrites and multiple writers without reliable
   // conditional creation. Fakes may change features between attempts.
