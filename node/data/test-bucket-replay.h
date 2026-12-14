@@ -104,4 +104,9 @@ Replay replayDatabase(Objects& objects, const Database& db, const ltx::Codec& co
   return {std::move(listing), std::get<VerifiedHistory>(std::move(result)), pageSize, std::move(pages)};
 }
 
+template <class Objects>
+Replay replayDatabase(Objects& objects, const Database& db, kj::WaitScope& wait) {
+  return replayDatabase(objects, db, ltx::codec(), ltx::checksums(), wait);
+}
+
 }  // namespace coworkerd::data::test

@@ -41,6 +41,10 @@ inline CommitEncoder ltxBlockEncoder(ltx::Format format, uint64_t singleRequestB
   }};
 }
 
+inline CommitEncoder ltxBlockEncoder(uint64_t singleRequestBytes) {
+  return ltxBlockEncoder(ltx::codec().outputFormat(), singleRequestBytes);
+}
+
 // K2 supplies the full WAL frame group (24-byte frame headers, no WAL
 // file header). Counting repeated and truncated pages is conservative.
 // Always include the owner, even for a solo term. No proof means refusal.

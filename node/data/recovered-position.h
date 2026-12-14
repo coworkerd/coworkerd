@@ -3,6 +3,7 @@
 #include "lazy-open.h"
 #include "owner-log.h"
 
+#include <optional>
 #include <stdexcept>
 
 namespace coworkerd::data {
@@ -25,5 +26,16 @@ inline RecoveredDatabase recoverPosition(const LocalPosition& position, uint32_t
   }
   return {position.through, position.checksum, pageSize, pageCount};
 }
+
+struct RecoveredImage {
+  RecoveredDatabase database;
+  ltx::Sidecar sidecar;
+};
+
+// After durable exclusions and tail repair, pin the verified image at
+// position for this whole call. The source can be scanned again when a
+// cache fails slot validation. Never use a cache to establish the position.
+RecoveredImage recoverImage(const LocalPosition& position, uint32_t pageSize, uint32_t pageCount,
+    const ltx::Pages& pinned, std::optional<ltx::Sidecar> cache = {});
 
 }  // namespace coworkerd::data
