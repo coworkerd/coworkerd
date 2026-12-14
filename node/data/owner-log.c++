@@ -407,9 +407,6 @@ private:
     }
     {
       std::lock_guard lock(mutex);
-      // A permanent mark cannot stand in for coverage of any earlier
-      // outstanding charge. Only the proven missing tail can be retired.
-      if (prefix.permanentMark && accounts.at(id).charges.begin()->first != suffix.first) co_return false;
       // A lost discard reply may mean the on-disk fence already exists.
       // Keep this term closed while recovery retries the same suffix.
       accounts.at(id).sealed = true;
@@ -419,7 +416,18 @@ private:
 
     std::lock_guard lock(mutex);
     auto& charges = accounts.at(id).charges;
-    for (auto it = charges.lower_bound(suffix.first); it != charges.end();) {
+    auto boundary = charges.lower_bound(suffix.first);
+    // This evidence covers the entire preceding prefix, even if a
+    // partner got the answer and deletion has since swept the files.
+    // Only the unexposed suffix was invalidated. A concurrent coverage
+    // answer may already have settled some of the earlier charges.
+    if (prefix.alreadyCovered) {
+      for (auto it = charges.begin(); it != boundary;) {
+        used -= it->second.bytes;
+        it = charges.erase(it);
+      }
+    }
+    for (auto it = boundary; it != charges.end();) {
       used -= it->second.bytes;
       it = charges.erase(it);
     }

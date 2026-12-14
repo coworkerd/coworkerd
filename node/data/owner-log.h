@@ -105,6 +105,9 @@ struct PrefixEvidence {
   // prefix was already covered before cleanup. An unresolved request
   // or a missing directory is not evidence of either fact.
   std::optional<FacetKey> permanentMark = std::nullopt;
+  // Independent proof that every preceding position of this database
+  // was covered. An accepted partner upload may be verified after a
+  // sweep even when the old owner never received the store's answer.
   bool alreadyCovered = false;
 };
 

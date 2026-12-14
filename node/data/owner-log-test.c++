@@ -1974,8 +1974,11 @@ void recoveredPublication(kj::WaitScope& wait) {
   auto publish = publisher.upload(*node, b).eagerlyEvaluate(nullptr);
   wait.poll();
   KJ_REQUIRE(publisher.order == "PPPEUPE" && !publish.poll(wait));
-  // A competing store answer covers 2 while the journal reply is late.
-  node->covered(file(facet, first, 2, 2));
+  // The second publisher records exposure and writes 2 to the bucket
+  // while the first still waits for its own journal reply.
+  Publisher competing(disk, journal, binding);
+  KJ_REQUIRE(competing.upload(*node, b).wait(wait));
+  KJ_REQUIRE(competing.order == "PEU" && disk.bucket.contains(2));
   publisher.durable.at(0)->fulfill();
   KJ_REQUIRE(!publish.wait(wait) && publisher.order == "PPPEUPE");
   KJ_REQUIRE(bool(node->reserve(root, first, 2 * recordSize)));
@@ -2134,13 +2137,13 @@ void deletedAfterTakeover(kj::WaitScope& wait) {
   disk.alreadyCovered = false;
   KJ_REQUIRE(!node->discardSuffix(disk.expected, disk).wait(wait));
   KJ_REQUIRE(!disk.retired && !node->reserve(root, nextTerm, 1));
-  disk.alreadyCovered = true;
-  // A contrary local debt cannot be cleared by a permanent mark.
+  // A permanent mark alone cannot cover a disputed prefix.
   auto disputed = makeNodeUploadBudget(2 * recordSize);
   disputed->recover(facet, first, 1, recordSize, true);
   disputed->recover(facet, first, 2, recordSize, false, RecoveryExposure::NEVER_EXPOSED);
   KJ_REQUIRE(!disputed->discardSuffix(disk.expected, disk).wait(wait));
   KJ_REQUIRE(!disk.retired && !disputed->reserve(root, first, 1));
+  disk.alreadyCovered = true;
   Recovery probe(check);
   probe.quiet = true;
   auto retire = node->reconcile(check, probe, disk).eagerlyEvaluate(nullptr);
@@ -2151,6 +2154,44 @@ void deletedAfterTakeover(kj::WaitScope& wait) {
   KJ_REQUIRE(!node->discardSuffix(disk.expected, disk).wait(wait));
   KJ_REQUIRE(!old.live(facet) && old.live(replacement));
   auto free = node->reserve(replacement, nextTerm, recordSize);
+  KJ_REQUIRE(bool(free) && !node->reserve(root, nextTerm, 1));
+}
+
+void coveredByPartner(kj::WaitScope& wait) {
+  auto node = makeNodeUploadBudget(2 * recordSize);
+  SuffixDisk recovery({facet, first, 2, 2});
+  RegistryDisk::Registry registry;
+  RegistryDisk old(registry);
+  registry.entries.emplace(8, old.wanted);
+  {
+    auto log = makeLog(old, record(2), facet, 0, limits, node.get(), old.live(facet));
+    auto a = append(log, writePage());
+    old.land(0, wait);
+    ack(log, "p", 1, facet);
+    KJ_REQUIRE(a.wait(wait) == yes && old.notices.empty());
+    auto b = append(log, writePage('b'));
+    old.flushes.at(1)->reject(KJ_EXCEPTION(FAILED, "missing tail"));
+    old.lease = false;
+    KJ_REQUIRE(b.wait(wait) == no && !node->reserve(root, nextTerm, 1));
+  }
+  // The partner publishes 1 during takeover. Its accepted position
+  // survives cleanup independently of any file or reply to the old owner.
+  auto& prefix = old.sent.at("p").at(0);
+  recovery.bucket.insert(prefix.number);
+  auto accepted = file(prefix.database, prefix.term, prefix.number);
+  registry.deleted.insert(8);
+  recovery.bucket.clear();
+  recovery.permanentMark = FacetKey{facet, registry.deleted.contains(8)};
+  recovery.known = recovery.valid = true;
+  KJ_REQUIRE(!node->discardSuffix(recovery.expected, recovery).wait(wait));
+  KJ_REQUIRE(!recovery.retired && !node->reserve(root, first, 1));
+  recovery.alreadyCovered = accepted.database == facet && accepted.file.term == first &&
+      accepted.file.end == recovery.expected.first - 1;
+  KJ_REQUIRE(node->discardSuffix(recovery.expected, recovery).wait(wait));
+  KJ_REQUIRE(recovery.retired == recovery.expected && recovery.bucket.empty());
+  KJ_REQUIRE(!node->reserve(facet, first, 1));
+  auto free = node->reserve(root, nextTerm, 2 * recordSize);
+  node->covered(accepted);
   KJ_REQUIRE(bool(free) && !node->reserve(root, nextTerm, 1));
 }
 
@@ -2706,6 +2747,7 @@ int main() {
   refusalAndProof(wait);
   facetRegistration(wait);
   registrationProof(wait);
+  coveredByPartner(wait);
   deletedAfterTakeover(wait);
   deleteWhileLeased(wait);
   competingCreate(wait);
