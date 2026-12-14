@@ -5,7 +5,6 @@
 
 #include <algorithm>
 #include <bit>
-#include <deque>
 #include <exception>
 #include <map>
 #include <set>
@@ -94,32 +93,33 @@ struct Charge {
 // encoded bytes are staged until an earlier publisher releases one.
 struct UploadSlots {
   uint32_t available;
-  std::deque<kj::Own<kj::PromiseFulfiller<void>>> waiting;
+  kj::Own<kj::PromiseFulfiller<void>> wake;
+  kj::ForkedPromise<void> changed{nullptr};
 
   explicit UploadSlots(uint32_t count): available(count) {
     KJ_REQUIRE(count > 0, "partner upload concurrency must be positive");
   }
 
-  kj::Promise<void> acquire() {
-    if (available) {
-      --available;
-      return kj::READY_NOW;
+  kj::Promise<void> wait() {
+    if (!wake.get()) {
+      auto pair = kj::newPromiseAndFulfiller<void>();
+      wake = kj::mv(pair.fulfiller);
+      changed = pair.promise.fork();
     }
-    auto pair = kj::newPromiseAndFulfiller<void>();
-    waiting.push_back(kj::mv(pair.fulfiller));
-    return kj::mv(pair.promise);
+    return changed.addBranch();
+  }
+
+  void notify() {
+    if (wake.get()) {
+      wake->fulfill();
+      wake = nullptr;
+      changed = nullptr;
+    }
   }
 
   void release() {
-    while (!waiting.empty()) {
-      auto next = kj::mv(waiting.front());
-      waiting.pop_front();
-      if (next->isWaiting()) {
-        next->fulfill();
-        return;
-      }
-    }
     ++available;
+    notify();
   }
 };
 
@@ -342,6 +342,8 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
     co_await io.discardDeleted(id.position(0));
     if (std::exchange(stream.needsDiscard, false)) --pendingDiscards;
     stream.pendingWrites.cancel("deleted namespace");
+    recoveryUploads.notify();
+    finishUploads.notify();
   }
 
   kj::Promise<void> discardDeleted(const PartnerPosition& pos) {
@@ -612,6 +614,10 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
     KJ_REQUIRE(row.uploadedThrough >= n && (!owner || row.notifiedThrough >= n));
     stream.observe(row);
     discardThrough(stream, stream.bucket);
+    // A different publisher or an owner notice can satisfy a queued
+    // drain without releasing a slot in its own pool.
+    recoveryUploads.notify();
+    finishUploads.notify();
   }
 
   kj::Promise<void> uploaded(PartnerPosition pos, uint64_t now) {
@@ -623,18 +629,23 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
   kj::Promise<void> upload(const StreamId& id, Stream& stream, bool scoped) {
     if (stream.bucket >= stream.through) co_return;
     stream.target = std::max(stream.target, stream.through);
-    if (!stream.uploading) {
-      // Do not claim this stream while queued. A scoped finish can use
-      // its own capacity even for a later row on this same recovery page.
-      auto& pool = scoped ? finishUploads : recoveryUploads;
-      co_await pool.acquire();
-      if (!stream.uploading && stream.bucket < stream.target) {
-        co_await run(stream.uploading.emplace(nullptr), [&] { return publish(id, stream, pool); });
+    auto& pool = scoped ? finishUploads : recoveryUploads;
+    while (stream.bucket < stream.target) {
+      if (stream.deleted) {
+        co_await discardDeleted(id.position(0));
         co_return;
       }
-      pool.release();
+      if (stream.uploading) {
+        co_await stream.uploading->addBranch();
+        continue;
+      }
+      if (!pool.available) {
+        co_await pool.wait();
+        continue;
+      }
+      --pool.available;
+      co_await run(stream.uploading.emplace(nullptr), [&] { return publish(id, stream, pool); });
     }
-    if (stream.uploading) co_await stream.uploading->addBranch();
   }
 
   std::optional<std::string> encode(std::span<const Commit> records, bool collect) {
@@ -677,6 +688,11 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
       co_await discardDeleted(id.position(0));
       co_return;
     }
+    // A trim can have reached disk while we waited for capacity, even
+    // if its reply is still in flight. Do not read reclaimed frames.
+    auto durable = io.lookup(id.position(0));
+    KJ_REQUIRE(durable.has_value(), "missing partner position");
+    stream.observe(*durable);
     while (stream.bucket < stream.target) {
       std::vector<Commit> batch;
       uint64_t raw = 0;

@@ -1047,6 +1047,51 @@ void boundedRecovery(kj::WaitScope& wait) {
   KJ_REQUIRE(log.activity().liveStreams == 0 && io.recoveryPages == 10);
 }
 
+void queuedFinish(kj::WaitScope& wait) {
+  for (bool notice : {false, true}) {
+    Fake io;
+    PartnerLimits limits;
+    limits.finishUploads = 1;
+    PartnerLog log("peer", io, 30000, io.limit, io, limits);
+    auto object = onShard(tenantB.number);
+    object.namespaceId = tenantB.namespaceId;
+    Database other{object, 5};
+    confirmed(Record{1}.send(log).wait(wait), 1);
+    confirmed(Record{1, other, old, tenantB.number}.send(log).wait(wait), 1, other);
+    if (notice) confirmed(Record{2, other, old, tenantB.number}.send(log).wait(wait), 2, other);
+    io.hint.hold = true;
+    auto a = log.finish(shard, old, successor, {}, 1);
+    KJ_REQUIRE(!a.poll(wait) && io.hint.waiting.size() == 1);
+    auto b = log.finish(tenantB, old, successor, {}, 1);
+    auto retry = log.finish(tenantB, old, Term{1, 6}, {}, 1);
+    KJ_REQUIRE(!b.poll(wait) && !retry.poll(wait) && io.attempts.empty());
+    if (notice) {
+      io.trimReply.hold = true;
+      auto covered = log.uploaded({other, tenantB.number, old, 1}, 1);
+      KJ_REQUIRE(!covered.poll(wait) && io.trimReply.waiting.size() == 1);
+      // Hold only the reply that covered B's first record.
+      io.trimReply.hold = false;
+      io.hint.release();
+      a.wait(wait);
+      wait.poll();
+      KJ_REQUIRE(io.attempts.size() == 2 && io.attempts.back().database == other);
+      KJ_REQUIRE(io.attempts.back().file.start == 2 && io.attempts.back().file.end == 2);
+      io.trimReply.release();
+      covered.wait(wait);
+    } else {
+      // The background publisher covers B without freeing A's slot.
+      log.tick(1).wait(wait);
+      KJ_REQUIRE(io.attempts.size() == 1 && io.attempts.front().database == other);
+      KJ_REQUIRE(!a.poll(wait) && b.poll(wait) && retry.poll(wait));
+      io.hint.release();
+      a.wait(wait);
+    }
+    KJ_REQUIRE(b.wait(wait).databases == std::vector<Database>{other});
+    KJ_REQUIRE(retry.wait(wait).databases == std::vector<Database>{other});
+    KJ_REQUIRE(io.bucket.size() == 2 && io.durable.empty());
+  }
+}
+
 void targetAmongLiveStreams(kj::WaitScope& wait) {
   Fake io;
   PartnerLog log("peer", io, 30000, io.limit, io);
@@ -2897,6 +2942,7 @@ int main() {
   departureFences(wait);
   canceledFinish(wait);
   boundedRecovery(wait);
+  queuedFinish(wait);
   targetAmongLiveStreams(wait);
   isolatedSettlement(wait);
   indexedDrains(wait);
