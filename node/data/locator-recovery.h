@@ -1,5 +1,6 @@
 #pragma once
 
+#include "state/namespaces.h"
 #include "terms.h"
 
 #include <kj/debug.h>
@@ -13,6 +14,18 @@ namespace coworkerd::data {
 // The immutable proposal nonce gives every retry the same exact name.
 inline AlarmLocator termLocator(const TermRecord& term) {
   return {term.owner.nodeId, term.owner.nodeEpoch, term.shard, term.number, term.nonce};
+}
+
+// §§10–11. For the alarm scanner's final check immediately before
+// removing an exact locator. Run again on every scan, independently of
+// do/ cleanup or local files. Only the real namespace reader can establish
+// absence. A failed GET aborts this attempt and leaves the clue intact.
+inline kj::Promise<bool> locatorNamespaceDeleted(state::NamespaceReader& namespaces,
+    AlarmLocator clue, std::function<bool(std::string_view)> wasRegistered) {
+  const auto& id = clue.shard.namespaceId;
+  if (co_await namespaces.deleted(id)) co_return true;
+  if (!wasRegistered(id)) co_return false;
+  co_return !(co_await namespaces.registration(id));
 }
 
 // §11. The alarm module owns the paged scan and deletion of individual

@@ -156,6 +156,49 @@ void evidence(kj::WaitScope& wait) {
     expect(failed, "accepted missing, unrelated or stale history");
   }
 }
+void afterSweep(kj::WaitScope& wait) {
+  namespace state = coworkerd::state;
+  struct Reader final: state::NamespaceReader {
+    bool marked = false, gone = false, uncertain = false;
+    unsigned reads = 0;
+    kj::Promise<bool> deleted(std::string id) override {
+      return marked && id == shard.namespaceId;
+    }
+    kj::Promise<std::optional<state::NamespaceRegistration>> registration(std::string id) override {
+      ++reads;
+      expect(id == shard.namespaceId, "read an unrelated registration");
+      if (uncertain) return KJ_EXCEPTION(DISCONNECTED, "inconclusive lookup");
+      if (gone) return std::optional<state::NamespaceRegistration>{};
+      return std::optional{state::NamespaceRegistration{id, "tenant", state::NamespaceRegistration::CLASS, 4, 1}};
+    }
+  } reader;
+  bool known = false;
+  auto check = [&](AlarmLocator clue) {
+    return locatorNamespaceDeleted(reader, clue, [&](auto id) {
+      return known && id == shard.namespaceId;
+    }).wait(wait);
+  };
+  auto old = termLocator(first), late = termLocator(second);
+  auto other = old;
+  other.shard.namespaceId[0] = 'b';
+  expect(!check(old) && !reader.reads, "unknown id counted as deleted");
+  reader.marked = true;
+  expect(check(old) && !check(other), "used an unrelated deletion mark");
+  // Lose the entire original directory and the permanent marker. The
+  // subsequent locator scan can still find a late PUT for this namespace.
+  reader.marked = false;
+  reader.gone = true;
+  expect(!check(late), "no evidence of prior registration");
+  known = true;
+  reader.uncertain = true;
+  bool failed = false;
+  try { check(late); } catch (const kj::Exception&) { failed = true; }
+  expect(failed, "failed read counted as deletion");
+  reader.uncertain = false;
+  expect(check(late) && !check(other), "late locator kept or neighboring namespace lost");
+  reader.gone = false;
+  expect(!check(old) && reader.reads == 3, "cached retirement proof");
+}
 }  // namespace
 
 int main() {
@@ -163,4 +206,5 @@ int main() {
   kj::WaitScope wait(loop);
   coldRestart(wait);
   evidence(wait);
+  afterSweep(wait);
 }
