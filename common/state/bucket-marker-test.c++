@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <map>
 #include <stdexcept>
 
 namespace {
@@ -104,7 +105,8 @@ struct Store final: MarkerStore {
   std::optional<Feature> pending;
   const MemberAdmission* admission = nullptr;
   std::optional<MemberFeatures> publishing;
-  std::set<uint64_t> terms;
+  std::map<uint64_t, NodeRegistration> terms;
+  std::map<std::string, std::string> files;
   bool complete = true, isolated = true, deferSetup = false;
   std::vector<Bucket> outstanding;
   size_t pageSize = 1, pages = 0;
@@ -179,12 +181,17 @@ struct Store final: MarkerStore {
   bool deliver() {
     auto winner = std::ranges::find(registry, pending->name, &Feature::name);
     bool accepted = winner == registry.end() || *winner == *pending;
-    if (winner == registry.end()) registry.push_back(*pending);
+    if (winner == registry.end()) {
+      registry.insert(std::ranges::lower_bound(registry, pending->name, {}, &Feature::name), *pending);
+    }
     pending.reset();
     return accepted;
   }
   void settleMember() {
-    auto it = std::ranges::find(members, publishing->memberId, &MemberFeatures::memberId);
+    auto it = std::ranges::find_if(members, [&](const MemberFeatures& member) {
+      return member.clusterId == publishing->clusterId && member.role == publishing->role &&
+          member.memberId == publishing->memberId;
+    });
     if (it == members.end()) members.push_back(*publishing);
     else *it = *publishing;
     publishing.reset();
@@ -379,7 +386,7 @@ void identity(kj::WaitScope& wait) {
 struct Directory final: NodeDirectory {
   std::optional<std::string> bound;
   std::vector<NodeRegistration> flushed;
-  std::optional<NodeRegistration> latest;
+  std::optional<NodeRegistration> latest, active;
   bool isRetired = false, failed = false, flushFailed = false, retirementFailed = false;
   int flushes = 0, activations = 0;
   std::function<void()> duringRetirement;
@@ -399,9 +406,14 @@ struct Directory final: NodeDirectory {
     if (duringRetirement) duringRetirement();
     return isRetired;
   }
+  bool current(const NodeRegistration& r) const {
+    return latest == r && !isRetired && bound == r.nodeId && recorded(r);
+  }
   bool activateIfCurrent(const NodeRegistration& r) override {
     ++activations;
-    return latest == r && !isRetired && bound == r.nodeId && recorded(r);
+    if (!current(r)) return false;
+    active = r;
+    return true;
   }
   kj::Promise<bool> bindAndFlush(NodeRegistration r) override {
     ++flushes;
@@ -611,11 +623,30 @@ void admissions(kj::WaitScope& wait) {
   s.settleMember();
   check(s.members.back() == joining && !registerFeature(s, optional, ready.back(), s.members).wait(wait),
       "settled join blocked registration");
-  auto oldTool = ready.back();
-  oldTool.known.erase(optional.name);
-  Admission rollback(s, oldTool);
-  check(admitMember(s, rollback, a, oldTool).wait(wait) == BucketError::UNKNOWN_FEATURE,
-      "admitted tool without rewrite support");
+  check(s.registry == std::vector{optional, required}, "delivered registrations out of key order");
+  for (auto local: {ready[2], ready[3]}) {
+    local.known.erase(optional.name);
+    Admission rollback(s, local);
+    check(!admitMember(s, rollback, a, local).wait(wait), "optional feature prevented read admission");
+    check(checkBucket(s, a.format, a, Access::REWRITE, local).wait(wait) == BucketError::UNKNOWN_FEATURE,
+        "read admission granted rewrite support");
+  }
+
+  auto sameName = ready.back();
+  sameName.memberId = reader.memberId;
+  for (auto order: {std::array{reader, sameName}, std::array{sameName, reader}}) {
+    Store sharedId;
+    sharedId.marker = a;
+    sharedId.members.erase(sharedId.members.begin());
+    for (auto local: order) {
+      Admission attempt(sharedId, local);
+      check(!admitMember(sharedId, attempt, a, local).wait(wait), "could not admit distinct roles");
+    }
+    check(registerFeature(sharedId, required, ready.back(), sharedId.members).wait(wait) ==
+        BucketError::MEMBER_NOT_READY && !sharedId.dispatches, "tool hid incapable node of same name");
+    check(std::ranges::count(sharedId.members, reader) == 1 && std::ranges::count(sharedId.members, sameName) == 1,
+        "publication lost a role");
+  }
 }
 
 void pages(kj::WaitScope& wait) {
@@ -740,13 +771,24 @@ void upgrade(kj::WaitScope& wait) {
   auto checkAs = [&](Access access, MemberFeatures local) {
     return checkBucket(s, a.format, a, access, local).wait(wait);
   };
-  // Use a fake data reader. Old bytes have no extension requirements.
-  const std::string oldFile = "original contents";
-  auto readFile = [&](MemberFeatures local, std::vector<Feature> fields) -> std::optional<std::string> {
-    if (checkHashedObject(s, a, local, fields).wait(wait)) return {};
-    return oldFile;
+  // The data codec is a fake. Store a literal page before the upgrade.
+  // The later encoding repeats one byte. Both carry a one-byte length.
+  s.files.emplace("cold", "P\4cold");
+  auto readFile = [&](MemberFeatures local, const std::string& key) -> std::optional<std::string> {
+    if (checkAs(Access::READ, local)) return {};
+    auto& bytes = s.files.at(key);
+    if (bytes.size() < 2) return {};
+    auto length = static_cast<unsigned char>(bytes[1]);
+    if (bytes[0] == 'P' && bytes.size() == 2u + length) return bytes.substr(2);
+    if (bytes[0] == 'R' && bytes.size() == 3 && local.known.contains(required.name)) {
+      return std::string(length, bytes[2]);
+    }
+    return {};
   };
-  check(readFile(reader, {}) == oldFile, "could not read original file");
+  auto hash = [&](MemberFeatures local, std::vector<Feature> fields) {
+    return !checkHashedObject(s, a, local, fields).wait(wait);
+  };
+  check(readFile(reader, "cold") == "cold", "could not read original file");
   check(!checkAs(Access::READ, reader), "rollback refused before registration");
   s.registry.push_back(optional);
   check(!checkAs(Access::READ, reader), "optional feature stopped reader");
@@ -757,19 +799,24 @@ void upgrade(kj::WaitScope& wait) {
   check(checkFeatures(Access::HASHED_OBJECT, s.registry, writer) == BucketError::OPTIONAL_HASH_FIELD,
       "known optional field admitted in a hash");
   check(checkFeatures(Access::HASHED_OBJECT, {&required, 1}, writer) == BucketError::FEATURE_NOT_READY &&
-      !readFile(writer, {required}), "local support replaced a missing hash registration");
+      !hash(writer, {required}), "local support replaced a missing hash registration");
   Feature promoted{optional.name, Feature::MUST_UNDERSTAND, a.format};
-  check(!readFile(writer, {promoted}) && !readFile(writer, {optional}) && readFile(reader, {}) == oldFile,
+  check(!hash(writer, {promoted}) && !hash(writer, {optional}) && hash(reader, {}),
       "optional registration authorized a required hash field");
   check(!checkAs(Access::REWRITE, writer) && !checkAs(Access::HASHED_OBJECT, writer), "known field refused");
   s.registry.push_back(required);
   check(checkAs(Access::READ, reader) == BucketError::UNKNOWN_FEATURE, "rollback after registration admitted");
-  check(readFile(writer, {}) == oldFile && !readFile(reader, {}), "upgrade stranded earlier content");
-  check(readFile(writer, {required}) == oldFile && !readFile(writer, {required, promoted}),
+  s.files.emplace("hot", "R\4x");
+  s.files.emplace("truncated", "P\4ab");
+  check(readFile(writer, "cold") == "cold" && !readFile(reader, "cold") &&
+      s.files.at("cold") == "P\4cold", "upgrade stranded earlier content");
+  check(readFile(writer, "hot") == "xxxx" && !readFile(writer, "truncated"),
+      "data reader ignored the stored encoding or length");
+  check(hash(writer, {}) && hash(writer, {required}) && !hash(writer, {required, promoted}),
       "failed to check each hash field against its registration");
   auto wrong = required;
   ++wrong.format;
-  check(!readFile(writer, {wrong}) &&
+  check(!hash(writer, {wrong}) &&
       checkHashedObject(s, a, writer, {required, wrong}).wait(wait) == BucketError::FORMAT,
       "hash registration format mismatch");
   s.registry.back().format++;
@@ -842,41 +889,73 @@ void timing(kj::WaitScope& wait) {
   for (now = 99; now <= 150; ++now) {
     check(write(seen) == BucketError::FEATURE_NOT_READY, "field written at or before one round");
   }
-  // This writer can pass the time boundary even while another capable
-  // member has yet to poll. Elapsed time supplies no poll acknowledgement.
+  // Stop on page one, either before the required registration or after
+  // it but before the end of the listing. Neither supplies an observation.
+  for (bool before: {true, false}) {
+    auto gate = kj::newPromiseAndFulfiller<void>();
+    int samples = 0;
+    auto otherClock = std::make_shared<const std::function<uint64_t()>>([&] { ++samples; return now; });
+    Feature later{"z-later", Feature::MAY_IGNORE, a.format};
+    s.registry = before ? std::vector{optional, required} : std::vector{required, later};
+    auto capable = writer;
+    capable.known.insert(later.name);
+    s.holdAfterFirstPage = [&] { return kj::mv(gate.promise); };
+    auto pagesBefore = s.pages;
+    now = 149;
+    auto poll = FeatureObservation::read(s, a, ready[1], required, otherClock);
+    check(!poll.poll(wait) && s.pages == pagesBefore + 1 && samples == 0,
+        "partial listing counted as observation");
+    check((s.registry.front() != required) == before, "paused on wrong side of registration");
+    s.holdAfterFirstPage = nullptr;
+    now = 151;
+    check(!write(seen, capable) && !poll.poll(wait) && !samples, "field still refused just beyond one round");
+    bool acknowledged = false;
+    FeatureRule all{FeatureRule::EVERY_MEMBER, [&](const Bucket& bucket, const Feature& feature) {
+      return bucket == a && feature == required && acknowledged;
+    }};
+    auto strict = [&](FeatureRule rule) {
+      return checkFeatureWrite(s, a, capable, Access::REWRITE, required, seen, 50, clock, rule).wait(wait);
+    };
+    check(strict({FeatureRule::EVERY_MEMBER, {}}) == BucketError::FEATURE_NOT_READY,
+        "missing acknowledgement check enabled field");
+    check(strict(all) == BucketError::FEATURE_NOT_READY, "time alone certified a pending poll");
+    gate.fulfiller->fulfill();
+    auto completed = std::get<FeatureObservation>(poll.wait(wait));
+    check(completed.observedMs == 151 && samples == 1, "did not time from completed listing");
+    acknowledged = completed.bucket == a && completed.feature == required;
+    check(!strict(all), "did not honor completed observation");
+    now = 150;
+    check(strict(all) == BucketError::FEATURE_NOT_READY, "acknowledgement bypassed time");
+    ++now;
+  }
+  // A and B share a clock. A's earlier completed poll cannot age B's
+  // first observation, even when their advertised capabilities match.
+  s.registry = {optional, required};
   auto gate = kj::newPromiseAndFulfiller<void>();
-  int samples = 0;
-  auto otherClock = std::make_shared<const std::function<uint64_t()>>([&] { ++samples; return now; });
-  s.registry.push_back({"z-later", Feature::MAY_IGNORE, a.format});
-  auto capable = writer;
-  capable.known.insert("z-later");
   s.holdAfterFirstPage = [&] { return kj::mv(gate.promise); };
-  auto pagesBefore = s.pages;
-  now = 149;
-  auto poll = FeatureObservation::read(s, a, ready[1], required, otherClock);
-  check(!poll.poll(wait) && s.pages == pagesBefore + 1 && samples == 0,
-      "partial listing counted as observation");
+  auto stalled = FeatureObservation::read(s, a, ready[1], required, clock);
+  check(!stalled.poll(wait), "second writer did not stall");
   s.holdAfterFirstPage = nullptr;
-  now = 151;
-  check(!write(seen, capable) && !poll.poll(wait) && !samples, "field still refused just beyond one round");
-  bool acknowledged = false;
-  FeatureRule all{FeatureRule::EVERY_MEMBER, [&](const Bucket& bucket, const Feature& feature) {
-    return bucket == a && feature == required && acknowledged;
-  }};
-  auto strict = [&](FeatureRule rule) {
-    return checkFeatureWrite(s, a, capable, Access::REWRITE, required, seen, 50, clock, rule).wait(wait);
-  };
-  check(strict({FeatureRule::EVERY_MEMBER, {}}) == BucketError::FEATURE_NOT_READY,
-      "missing acknowledgement check enabled field");
-  check(strict(all) == BucketError::FEATURE_NOT_READY, "time alone certified a pending poll");
+  check(write(seen, ready[1]) == BucketError::FEATURE_NOT_READY, "borrowed another writer's observation");
+  auto sameName = writer;
+  sameName.role = MemberFeatures::TOOL;
+  check(write(seen, sameName) == BucketError::FEATURE_NOT_READY, "borrowed another role's observation");
+  auto unknown = writer;
+  unknown.clusterId.clear();
+  check(write(seen, unknown) == BucketError::FEATURE_NOT_READY, "unidentified writer used observation");
+  unknown = writer;
+  unknown.memberId.clear();
+  auto invalid = FeatureObservation::read(s, a, unknown, required, clock).wait(wait);
+  check(std::holds_alternative<BucketError>(invalid), "anonymous observer supplied evidence");
   gate.fulfiller->fulfill();
-  auto completed = std::get<FeatureObservation>(poll.wait(wait));
-  check(completed.observedMs == 151 && samples == 1, "did not time from completed listing");
-  acknowledged = completed.bucket == a && completed.feature == required;
-  check(!strict(all), "did not honor completed observation");
-  now = 150;
-  check(strict(all) == BucketError::FEATURE_NOT_READY, "acknowledgement bypassed time");
-  ++now;
+  auto own = std::get<FeatureObservation>(stalled.wait(wait));
+  check(write(own, ready[1]) == BucketError::FEATURE_NOT_READY, "second writer inherited elapsed time");
+  now = 201;
+  check(seen.observedMs == 100 && own.observedMs == 151 && write(own, ready[1]) == BucketError::FEATURE_NOT_READY,
+      "second writer enabled at equality");
+  now = 202;
+  auto prior = s.listings;
+  check(!write(own, ready[1]) && s.listings == prior + 1, "second writer did not recheck at 202");
   s.registry = {required};
   auto fresh = std::get<FeatureObservation>(FeatureObservation::read(s, a, writer, required, clock).wait(wait));
   now += 50;
@@ -897,13 +976,47 @@ void timing(kj::WaitScope& wait) {
   check(write(seen) == BucketError::CHANGED, "write reused stale marker");
 }
 
-// A term request can be queued long before the actual conditional create.
-// The owner calls the shared reader at dispatch, even after a healthy join.
-kj::Promise<Error> delayedTerm(Store& s, kj::Promise<void> dispatch) {
+// A queued request only names a prospective owner. Dispatch checks the
+// published member, activated epoch and current bucket before insertion.
+kj::Promise<Error> delayedTerm(Store& s, Directory& d, MemberFeatures owner,
+    NodeRegistration epoch, kj::Promise<void> dispatch) {
   co_await kj::mv(dispatch);
-  if (auto error = co_await checkBucket(s, a.format, a, Access::READ, reader)) co_return error;
-  if (!s.terms.insert(1).second) co_return BucketError::CHANGED;
+  auto eligible = [&] {
+    return owner.role == MemberFeatures::NODE && owner.memberId == epoch.nodeId &&
+        d.active == epoch && d.current(epoch) && std::ranges::find(s.members, owner) != s.members.end();
+  };
+  if (!eligible()) co_return BucketError::MEMBER_NOT_READY;
+  if (auto error = co_await checkBucket(s, a.format, a, Access::READ, owner)) co_return error;
+  if (!eligible()) co_return BucketError::MEMBER_NOT_READY;
+  if (!s.terms.emplace(1, epoch).second) co_return BucketError::CHANGED;
   co_return std::nullopt;
+}
+
+bool joinOwner(Store& s, Directory& d, MemberFeatures owner, NodeRegistration epoch, kj::WaitScope& wait) {
+  if (!prepareRegistration(d, epoch).wait(wait)) return false;
+  Admission attempt(s, owner);
+  if (admitMember(s, attempt, a, owner).wait(wait)) return false;
+  d.latest = epoch;
+  return registrationActive(d, epoch).wait(wait);
+}
+
+void termRaces(kj::WaitScope& wait) {
+  Store s;
+  s.marker = a;
+  s.members.erase(s.members.begin());
+  Directory d;
+  NodeRegistration epoch{reader.memberId, "owner", 7};
+  check(joinOwner(s, d, reader, epoch, wait), "term owner could not join");
+  auto refused = [&](MemberFeatures owner) {
+    return delayedTerm(s, d, owner, epoch, kj::READY_NOW).wait(wait) == BucketError::MEMBER_NOT_READY &&
+        s.terms.empty();
+  };
+  check(refused(writer), "term used capabilities absent from membership");
+  d.active.reset();
+  check(refused(reader), "term used inactive epoch");
+  check(registrationActive(d, epoch).wait(wait), "could not reactivate owner");
+  s.duringListing = [&] { d.latest = NodeRegistration{reader.memberId, "replacement", 8}; };
+  check(refused(reader), "term used superseded epoch after listing");
 }
 
 void orders(kj::WaitScope& wait) {
@@ -911,57 +1024,68 @@ void orders(kj::WaitScope& wait) {
   std::array events{FIRST, SECOND, LEGACY, JOIN, PEER, REGISTER, TERM};
   do {
     for (auto old: {Marker::LEGACY_CLUSTER, Marker::LEGACY_ROOT}) {
-      Store s;
-      auto dispatch = kj::newPromiseAndFulfiller<void>();
-      auto term = delayedTerm(s, kj::mv(dispatch.promise));
-      check(!term.poll(wait), "term was not delayed");
-      std::optional<Bucket> winner;
-      bool mixed = false, enabled = false, joined = false;
-      for (auto event: events) {
-        bool compatible = winner == a && !mixed;
-        switch (event) {
-          case FIRST:
-          case SECOND: {
-            auto proposal = event == FIRST ? a : b;
-            auto result = initialize(s, proposal).wait(wait);
-            if (winner || mixed) check(result == BucketError::NONEMPTY, "setup ignored prior entry");
-            else {
-              check(!result, "first setup failed");
-              winner = proposal;
+      for (auto owner: {reader, writer}) {
+        Store s;
+        s.members.erase(s.members.begin());
+        Directory d;
+        NodeRegistration epoch{owner.memberId, "owner", 7};
+        auto dispatch = kj::newPromiseAndFulfiller<void>();
+        auto term = delayedTerm(s, d, owner, epoch, kj::mv(dispatch.promise));
+        check(!term.poll(wait), "term was not delayed");
+        std::optional<Bucket> winner;
+        bool mixed = false, enabled = false, joined = false;
+        bool capable = owner.known.contains(required.name);
+        for (auto event: events) {
+          bool compatible = winner == a && !mixed;
+          switch (event) {
+            case FIRST:
+            case SECOND: {
+              auto proposal = event == FIRST ? a : b;
+              auto result = initialize(s, proposal).wait(wait);
+              if (winner || mixed) check(result == BucketError::NONEMPTY, "setup ignored prior entry");
+              else {
+                check(!result, "first setup failed");
+                winner = proposal;
+              }
+              break;
             }
-            break;
+            case LEGACY:
+              s.old.insert(old);
+              mixed = true;
+              break;
+            case JOIN:
+              joined = joinOwner(s, d, owner, epoch, wait);
+              check(joined == (compatible && (!enabled || capable)) && (s.members.back() == owner) == joined,
+                  "join disagrees with bucket history");
+              break;
+            case PEER:
+              if (joined) check(sameCluster(*winner, owner) && !sameCluster(*winner, {"peer", b.clusterId, {}}),
+                  "connected to the wrong peer");
+              break;
+            case REGISTER:
+              enabled = !registerFeature(s, required, ready.back(), s.members).wait(wait);
+              check(enabled == (compatible && (!joined || capable)), "feature registration ignored history");
+              break;
+            case TERM: {
+              auto before = s.reads;
+              auto listings = s.listings;
+              dispatch.fulfiller->fulfill();
+              auto allowed = !term.wait(wait);
+              check(s.terms.contains(1) == allowed && (!allowed || s.terms.at(1) == epoch),
+                  "term creation disagrees with dispatch result");
+              check(allowed == (joined && compatible && (!enabled || capable)),
+                  "term ignored admission or bucket history");
+              if (joined) {
+                check(s.reads > before && (!compatible || s.listings > listings),
+                    "delayed term used stale marker or feature check");
+              } else {
+                check(s.reads == before, "unadmitted term reached bucket");
+              }
+              break;
+            }
           }
-          case LEGACY:
-            s.old.insert(old);
-            mixed = true;
-            break;
-          case JOIN: {
-            Admission attempt(s, reader);
-            joined = !admitMember(s, attempt, a, reader).wait(wait);
-            check(joined == (compatible && !enabled) && (s.members.front() == reader) == joined,
-                "join disagrees with bucket history");
-            break;
-          }
-          case PEER:
-            if (joined) check(sameCluster(*winner, reader) && !sameCluster(*winner, {"peer", b.clusterId, {}}),
-                "connected to the wrong peer");
-            break;
-          case REGISTER:
-            enabled = !registerFeature(s, required, ready.back(), s.members).wait(wait);
-            check(enabled == (compatible && !joined), "feature registration ignored history");
-            break;
-          case TERM: {
-            auto before = s.reads;
-            auto listings = s.listings;
-            dispatch.fulfiller->fulfill();
-            auto allowed = !term.wait(wait);
-            check(s.terms.contains(1) == allowed, "term creation disagrees with dispatch result");
-            check(allowed == (compatible && !enabled) && s.reads > before && (!compatible || s.listings > listings),
-                "delayed term used stale marker or feature check");
-            break;
-          }
+          check(s.marker == winner && s.registrations == int(enabled), "immutable fact changed");
         }
-        check(s.marker == winner && s.registrations == int(enabled), "immutable fact changed");
       }
     }
   } while (std::next_permutation(events.begin(), events.end()));
@@ -984,5 +1108,6 @@ int main() {
   pages(wait);
   upgrade(wait);
   timing(wait);
+  termRaces(wait);
   orders(wait);
 }

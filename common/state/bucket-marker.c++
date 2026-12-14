@@ -303,8 +303,7 @@ kj::Promise<Error> admitMember(MarkerStore& store, MemberAdmission& admission,
     Bucket expected, MemberFeatures local) {
   if (!sameCluster(expected, local) || local.memberId.empty()) co_return BucketError::WRONG_CLUSTER;
   if (!admission.heldFor(store, expected, local)) co_return BucketError::MEMBER_NOT_READY;
-  auto access = local.role == MemberFeatures::NODE ? Access::READ : Access::REWRITE;
-  if (auto error = co_await checkBucket(store, expected.format, expected, access, local)) co_return error;
+  if (auto error = co_await checkBucket(store, expected.format, expected, Access::READ, local)) co_return error;
   if (!admission.heldFor(store, expected, local)) co_return BucketError::MEMBER_NOT_READY;
   co_await admission.publish(kj::mv(expected), kj::mv(local));
   co_return std::nullopt;
@@ -336,18 +335,20 @@ kj::Promise<Error> registerFeature(MarkerStore& store, Feature feature, MemberFe
   co_return co_await store.registerOnce(kj::mv(expected), kj::mv(feature), kj::mv(members));
 }
 
-FeatureObservation::FeatureObservation(Bucket bucket, Feature feature, FeatureClock clock)
-    : bucket(kj::mv(bucket)), feature(kj::mv(feature)), observedMs((*clock)()), clock(kj::mv(clock)) {}
+FeatureObservation::FeatureObservation(Bucket bucket, Feature feature, MemberFeatures local, FeatureClock clock)
+    : bucket(kj::mv(bucket)), feature(kj::mv(feature)), memberId(kj::mv(local.memberId)), role(local.role),
+      observedMs((*clock)()), clock(kj::mv(clock)) {}
 
 kj::Promise<std::variant<FeatureObservation, BucketError>> FeatureObservation::read(
     MarkerStore& store, Bucket expected, MemberFeatures local, Feature field, FeatureClock clock) {
+  if (local.memberId.empty() || !sameCluster(expected, local)) co_return BucketError::WRONG_CLUSTER;
   if (!clock || !*clock) co_return BucketError::FEATURE_NOT_READY;
   Lookup lookup{field.name};
   if (auto error = co_await readRound(store, expected.format, expected, Access::READ, local, &lookup)) {
     co_return *error;
   }
   if (lookup.found != field) co_return BucketError::FEATURE_NOT_READY;
-  co_return FeatureObservation(kj::mv(expected), kj::mv(field), kj::mv(clock));
+  co_return FeatureObservation(kj::mv(expected), kj::mv(field), kj::mv(local), kj::mv(clock));
 }
 
 kj::Promise<Error> checkFeatureWrite(MarkerStore& store, Bucket expected, MemberFeatures local,
@@ -361,6 +362,7 @@ kj::Promise<Error> checkFeatureWrite(MarkerStore& store, Bucket expected, Member
   if (!lookup.found) co_return BucketError::FEATURE_NOT_READY;
   if (auto error = checkFeatures(destination, {&field, 1}, local, {&*lookup.found, 1})) co_return error;
   if (!evidence || evidence->bucket != expected || evidence->feature != field ||
+      evidence->memberId != local.memberId || evidence->role != local.role || !sameCluster(expected, local) ||
       lookup.found != field || !monotonicMs || !*monotonicMs || evidence->clock != monotonicMs) {
     co_return BucketError::FEATURE_NOT_READY;
   }

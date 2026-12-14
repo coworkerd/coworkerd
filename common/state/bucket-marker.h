@@ -153,7 +153,8 @@ public:
   virtual kj::Promise<void> publish(Bucket, MemberFeatures) = 0;
 };
 // All joins and capability changes, including rollbacks, use this check.
-// A prior startup check does not suffice.
+// A prior startup check does not suffice. Admission requires read support.
+// Whole-object writes still require the separate rewrite check.
 kj::Promise<std::optional<BucketError>> admitMember(MarkerStore&, MemberAdmission&,
     Bucket expected, MemberFeatures local);
 // Supply the actual writing program and the complete advertised roster.
@@ -164,6 +165,8 @@ kj::Promise<std::optional<BucketError>> registerFeature(MarkerStore&, Feature,
 
 // A completed read of this immutable registration supplies a conservative
 // lower bound on its age. Discard the observation on a clock domain change.
+// Keep evidence local to the observing program and discard it on restart.
+// Sharing a clock does not let one member count another's observation.
 // Retain the clock identity with the sample. A new clock, even one
 // reporting the same value, starts another observation interval.
 using FeatureClock = std::shared_ptr<const std::function<uint64_t()>>;
@@ -174,11 +177,13 @@ public:
       MarkerStore&, Bucket expected, MemberFeatures local, Feature, FeatureClock);
   const Bucket bucket;
   const Feature feature;
+  const std::string memberId;
+  const MemberFeatures::Role role;
   const uint64_t observedMs;
   const FeatureClock clock;
 
 private:
-  FeatureObservation(Bucket bucket, Feature feature, FeatureClock clock);
+  FeatureObservation(Bucket, Feature, MemberFeatures, FeatureClock);
 };
 // A feature definition requiring observation by all members supplies a
 // check for that exact registration in addition to the time condition.
