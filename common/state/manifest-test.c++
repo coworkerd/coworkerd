@@ -199,8 +199,8 @@ void roundTrip() {
   w.secrets["CONFIG"] = seal(freshKey(), {"org", "site", "CONFIG"}, "test value", UINT64_MAX);
   w.namespaces["Cart"] = {std::string(64, 'c'), 1, "deleting", 1024};
   auto& db = m.databases["copy"];
-  db = {{std::string(64, 'd'), 2, "restoring", 1024}, RestoreIntent{std::string(64, 'e'), INT64_MIN,
-      {std::string(64, 'f'), UINT32_MAX, UINT64_MAX, 77, std::string(64, 'a')}}};
+  db = {{std::string(64, 'd'), 2, "restoring", 1024}, RestoreIntent{"Restore-00000001", std::string(64, 'e'), INT64_MIN,
+      {std::string(64, 'f'), UINT32_MAX, UINT64_MAX, UINT64_MAX, std::string(64, 'a')}}};
   auto bytes = encodeManifest(m, {});
   auto decoded = decodeManifest(bytes, m.tenantId, m.revision);
   check(decoded == m, "manifest round trip including requested time and resolved position");
@@ -241,7 +241,7 @@ void restoreImage() {
   auto& db = m.databases["copy"];
   RestorePosition point{std::string(64, 'f'), 0, 3, 16908839861277043643ull, abc};
   db = {{std::string(64, 'd'), 1, "restoring", 1024},
-      RestoreIntent{std::string(64, 'e'), point, point}};
+      RestoreIntent{"Restore-00000001", std::string(64, 'e'), point, point}};
   auto& intent = *db.restore;
   const auto field = R"(,"imageSha256":")" + abc + '"';
   const auto position = R"({"objectId":")" + point.objectId +
@@ -326,6 +326,93 @@ void secrets() {
   check(!result(), "replacement charged twice");
 }
 
+void restoreReceipts() {
+  auto m = base();
+  auto& db = m.databases["copy"];
+  db = {{std::string(64, 'c'), 1, "restoring", 1024}, {}};
+  RestorePosition point{std::string(64, 'a'), 0, 7, uint64_t{1} << 63, std::string(64, 'b')};
+  const RestoreIntent intent{"Restore-00000001", std::string(64, 'd'), point, point};
+  db.restore = intent;
+  const auto pending = encodeManifest(m, {});
+  const auto start = pending.find(R"("restore":{)");
+  const auto end = pending.find(R"(,"restoreReceipt":null)");
+  check(start != pending.npos && end != pending.npos && end > start, "required restore fields");
+  const auto value = start + std::string_view(R"("restore":)").size();
+  auto object = pending.substr(value, end - value);
+  check(object.starts_with(R"({"operationId":"Restore-00000001",)"), "operation id inside Restore");
+  for (auto status: {"active", "restoring", "deleting"}) {
+    for (bool reservation: {false, true}) {
+      for (bool receipt: {false, true}) {
+        db.status = status;
+        db.restore = reservation ? std::optional(intent) : std::nullopt;
+        db.restoreReceipt = receipt ? std::optional(intent) : std::nullopt;
+        auto bytes = replace(pending, R"("status":"restoring")", std::string(R"("status":")") + status + '"');
+        if (!reservation) bytes = replace(bytes, object, "null");
+        if (receipt) bytes = replace(bytes, R"("restoreReceipt":null)", R"("restoreReceipt":)" + object);
+        const bool valid = (db.status == "restoring" && reservation && !receipt) ||
+            (db.status == "active" && !reservation) || (db.status == "deleting" && !reservation && !receipt);
+        if (!valid) {
+          refuses([&] { encodeManifest(m, {}); }, "wrote conflicting restore state");
+          refuses([&] { decodeManifest(bytes, "org", 1); }, "read conflicting restore state");
+          continue;
+        }
+        check(encodeManifest(m, {bytes.size()}) == bytes && decodeManifest(bytes, "org", 1, bytes.size()) == m,
+            "restore state did not fit exactly");
+        refuses([&] { encodeManifest(m, {bytes.size() - 1}); }, "restore exceeded write budget");
+        refuses([&] { decodeManifest(bytes, "org", 1, bytes.size() - 1); }, "restore exceeded read budget");
+      }
+    }
+  }
+  for (auto bytes: {replace(pending, R"(,"restoreReceipt":null)", ""),
+                    replace(pending, R"("restore":)" + object + ',', ""),
+                    replace(pending, R"("operationId":"Restore-00000001",)", ""),
+                    replace(pending, R"("restore":)", R"("operationId":"Restore-00000001","restore":)")}) {
+    refuses([&] { decodeManifest(bytes, "org", 1); }, "accepted missing or misplaced restore field");
+  }
+
+  db.status = "restoring";
+  db.restoreReceipt.reset();
+  db.restore = intent;
+  for (const auto& bad: {std::string(15, 'a'), std::string(129, 'b'), std::string("invalid_id-00001"),
+           std::string("non-ascii-0000é")}) {
+    db.restore->operationId = bad;
+    refuses([&] { encodeManifest(m, {}); }, "wrote invalid operation id");
+    refuses([&] { decodeManifest(replace(pending, intent.operationId, bad), "org", 1); },
+        "read invalid operation id");
+  }
+  db.restore->operationId = std::string(128, 'Z');
+  check(decodeManifest(encodeManifest(m, {}), "org", 1) == m, "maximum operation id");
+  for (bool direct: {false, true}) {
+    db.restore = intent;
+    if (!direct) db.restore->requested = int64_t{20};
+    auto bytes = encodeManifest(m, {});
+    auto& resolved = db.restore->resolved;
+    const auto high = std::to_string(resolved.checksum);
+    resolved.checksum = direct ? 64 : 77;
+    if (direct) db.restore->requested = resolved;
+    for (int i = 0; i < (direct ? 2 : 1); ++i) bytes = replace(bytes, high, std::to_string(resolved.checksum));
+    refuses([&] { encodeManifest(m, {}); }, "wrote uncommitted checksum");
+    refuses([&] { decodeManifest(bytes, "org", 1); }, "read uncommitted checksum");
+  }
+  auto& other = m.databases["other"];
+  for (bool firstActive: {false, true}) {
+    for (bool secondActive: {false, true}) {
+      auto set = [&](DatabaseEntry& entry, char id, bool active) -> RestoreIntent& {
+        entry = {{std::string(64, id), 1, active ? "active" : "restoring", 1024}, {}};
+        return (active ? entry.restoreReceipt : entry.restore).emplace(intent);
+      };
+      set(db, 'c', firstActive);
+      auto& second = set(other, 'e', secondActive);
+      refuses([&] { encodeManifest(m, {}); }, "wrote duplicate operation id");
+      second.operationId.front() = 'r';
+      auto bytes = encodeManifest(m, {});
+      check(decodeManifest(bytes, "org", 1) == m, "operation id comparison folded case");
+      refuses([&] { decodeManifest(replace(bytes, second.operationId, intent.operationId), "org", 1); },
+          "read duplicate operation id");
+    }
+  }
+}
+
 void embedded() {
   auto nested = [](size_t n) {
     std::string s = "0";
@@ -391,8 +478,8 @@ void invalidEntries() {
     refuses([&] { decodeManifest(wrong, "org", 1); }, "read unsupported shard count");
   }
   db.status = "restoring";
-  RestorePosition bookmark{std::string(64, 'f'), 0, 12, 64, std::string(64, 'a')};
-  db.restore = RestoreIntent{std::string(64, 'd'), bookmark, bookmark};
+  RestorePosition bookmark{std::string(64, 'f'), 0, 12, uint64_t{1} << 63, std::string(64, 'a')};
+  db.restore = RestoreIntent{"Restore-00000001", std::string(64, 'd'), bookmark, bookmark};
   auto& pos = db.restore->resolved;
   ++pos.checksum;
   refuse("bookmark checksum changed");
@@ -876,6 +963,7 @@ int main() {
     restart();
     roundTrip();
     restoreImage();
+    restoreReceipts();
     embedded();
     invalidEntries();
     secrets();

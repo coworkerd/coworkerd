@@ -219,10 +219,12 @@ template <typename F>
 void fields(F& f, Record<F, DatabaseEntry>& db) {
   fields(f, static_cast<Record<F, ManifestNamespace>&>(db));
   f("restore", db.restore);
+  f("restoreReceipt", db.restoreReceipt);
 }
 
 template <typename F>
 void fields(F& f, Record<F, RestoreIntent>& r) {
+  f("operationId", r.operationId);
   f("sourceNamespaceId", r.sourceNamespaceId);
   f("requested", r.requested);
   f("resolved", r.resolved);
@@ -485,6 +487,9 @@ struct Decoder {
       remaining.erase(it);
     };
     fields(take, record);
+    if constexpr (std::is_same_v<std::remove_cvref_t<decltype(record)>, DatabaseEntry>) {
+      require(!remaining.contains("operationId"));
+    }
     unknown |= !remaining.empty();
   }
 };
@@ -507,13 +512,16 @@ void checkNamespace(const ManifestNamespace& entry, uint64_t revision) {
   require(entry.status == "active" || entry.status == "deleting" || entry.status == "restoring");
 }
 
-void checkRestore(const DatabaseEntry& db) {
+void checkRestore(const DatabaseEntry& db, std::set<std::string_view>& operations) {
   require((db.status == "restoring") == db.restore.has_value());
-  if (!db.restore) return;
-  const auto& r = *db.restore;
+  require(!db.restoreReceipt || db.status == "active");
+  if (!db.restore && !db.restoreReceipt) return;
+  const auto& r = db.restore ? *db.restore : *db.restoreReceipt;
+  require(validRestoreOperationId(r.operationId) && operations.insert(r.operationId).second);
   key(NamespaceKey{r.sourceNamespaceId, false});
   require(r.sourceNamespaceId != db.id && hex(r.resolved.objectId, 64) && r.resolved.through > 0);
   require(hex(r.resolved.imageSha256, 64));
+  require((r.resolved.checksum >> 63) == 1);
   if (auto bookmark = std::get_if<RestorePosition>(&r.requested)) {
     require(*bookmark == r.resolved);
   }
@@ -552,10 +560,11 @@ void checkIdentity(const Manifest& m) {
   }
   checkVersions(m);
   std::set<std::string> namespaces;
+  std::set<std::string_view> operations;
   for (auto& [name, db]: m.databases) {
     require(!name.empty() && namespaces.insert(db.id).second);
     checkNamespace(db, m.revision);
-    checkRestore(db);
+    checkRestore(db, operations);
   }
   for (auto& [name, w]: m.workers) {
     for (const auto& [secret, value]: w.secrets) require(environmentName(secret));
@@ -602,6 +611,12 @@ std::optional<ManifestError> encode(const Manifest& m, ManifestLimits limits, st
   }
 }
 }  // namespace
+
+bool validRestoreOperationId(std::string_view id) {
+  return id.size() >= 16 && id.size() <= 128 && std::ranges::all_of(id, [](char c) {
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-';
+  });
+}
 
 uint64_t sealedBytes(const SealedSecret& s) {
   require(hex(s.keyFingerprint, 12));

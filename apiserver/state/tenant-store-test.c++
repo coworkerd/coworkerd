@@ -773,14 +773,14 @@ void rejects(kj::WaitScope& wait) {
     auto source = std::string(64, 'd');
     auto& db = r.manifest.databases.at("db");
     db.status = "restoring";
-    db.restore = RestoreIntent{source, int64_t{8}, sourcePoint};
+    db.restore = RestoreIntent{"Restore-00000001", source, int64_t{8}, sourcePoint};
     b.namespaces[source] = {source, "b", NamespaceRegistration::DATABASE, 1024, 8};
   });
   reject([](auto& b, auto& r) {
     auto source = std::string(64, 'd');
     auto& db = r.manifest.databases.at("db");
     db.status = "restoring";
-    db.restore = RestoreIntent{source, int64_t{8}, sourcePoint};
+    db.restore = RestoreIntent{"Restore-00000001", source, int64_t{8}, sourcePoint};
     b.namespaces[source] = {source, "a", NamespaceRegistration::DATABASE, 1024, 8};
     b.deletedNamespaces.insert(source);
   });
@@ -1102,7 +1102,7 @@ void guardedMappings(kj::WaitScope& wait) {
 Manifest reservation(BucketFacts& b) {
   auto m = initial("a");
   std::string source(64, 'd');
-  RestoreIntent intent{source, int64_t{8}, sourcePoint};
+  RestoreIntent intent{"Restore-00000001", source, int64_t{8}, sourcePoint};
   m.databases["target"] = {{nsId, 1, "restoring", 1024}, intent};
   b.namespaces[nsId] = {nsId, "a", NamespaceRegistration::DATABASE, 1024, 10};
   b.namespaces[source] = {source, "a", NamespaceRegistration::DATABASE, 1024, 8};
