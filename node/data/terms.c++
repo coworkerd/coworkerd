@@ -274,6 +274,20 @@ std::optional<Member> successor(std::span<const std::string> order, std::string_
   }
 }
 
+void PartnerView::rememberStops(const TermRecord& open) {
+  // Classify before any policy check or store read that can fail.
+  auto available = std::ranges::count_if(open.partners, [&](const auto& id) {
+    auto link = std::ranges::find(links, id, &Connection::nodeId);
+    return present(members, id) && (link == links.end() || up(*link));
+  });
+  using Notice = Connection::Notice;
+  for (auto& link : links) {
+    if (link.announcedStop && link.notice == Notice::FRESH) {
+      link.notice = available < open.confirmations ? Notice::REQUIRED : Notice::DISPENSABLE;
+    }
+  }
+}
+
 namespace {
 PartnerPlan plan(const TermRecord& term, std::span<const Member> members, std::span<const Connection> links,
     bool writesPending, uint64_t lossMs, PartnerPolicy policy, bool draining = false) {
@@ -283,7 +297,7 @@ PartnerPlan plan(const TermRecord& term, std::span<const Member> members, std::s
     return (link.newToShard && !link.vacated) || link.unchangedMs >= lossMs;
   };
   size_t excluded = 0, unavailable = 0;
-  bool freshStop = false;
+  bool freshStop = false, requiredStop = false;
   for (auto& id : current) {
     auto link = std::ranges::find(links, id, &Connection::nodeId);
     bool dropped = !present(members, id);
@@ -296,18 +310,19 @@ PartnerPlan plan(const TermRecord& term, std::span<const Member> members, std::s
     }
     ++unavailable;
     if (incumbent) silent.insert(id);
-    // Only a fresh notice can trigger an immediate change. Exclude
-    // its sender from every later count while the stop is in effect.
+    // A remembered decision survives a failed attempt. In every
+    // case the sender stays unavailable while its stop is in effect.
     if (link != links.end() && link->announcedStop) {
-      freshStop |= !link->priorNotice;
+      freshStop |= link->notice == Connection::Notice::FRESH;
+      requiredStop |= link->notice == Connection::Notice::REQUIRED;
       ++excluded;
     } else if (link == links.end() ? dropped : !up(*link) && link->unchangedMs > lossMs) {
       // A membership drop may have removed the connection timer itself.
       ++excluded;
     }
   }
-  bool replace = current.size() - unavailable < term.confirmations &&
-      (freshStop || (writesPending && current.size() - excluded < term.confirmations));
+  bool replace = requiredStop || (freshStop && current.size() - unavailable < term.confirmations) ||
+      (writesPending && current.size() - excluded < term.confirmations);
   PartnerPlan keep{PartnerChange::KEEP, term.partners, term.confirmations};
   if (members.empty()) return keep;
   auto count = quorum(members.size(), policy.partners).partners;
@@ -630,6 +645,16 @@ kj::Promise<Takeover> changePartners(TermStore& store, OwnerDrain& owner, TermRe
     if (co_await released(store, next)) co_return result;
   } else {
     bool resume = owner.draining(old);
+    if (!resume) {
+      // The bucket may have covered the last waiting write during the
+      // reads above. Decide again synchronously before the first fence.
+      auto current = owner.refreshPartners(old, view);
+      if (current.members != view.members) {
+        result.status = Takeover::INELIGIBLE;
+        co_return result;
+      }
+      view = std::move(current);
+    }
     auto expected = planPartners(old, view, resume);
     if (expected.change == PartnerChange::KEEP) {
       // A deliberate change of the confirmation policy alone also needs

@@ -76,10 +76,11 @@ struct Connection {
   // further disconnects until the new term. A brief flap alone does
   // not vacate an incumbent's slot.
   bool vacated = false;
-  // While announcedStop is set, mark the notice as previously seen
-  // after its first decision, including on duplicate delivery. The
-  // sender stays unavailable but a later loss has its own timer.
-  bool priorNotice = false;
+  // Keep the first decision for each active stop on this exact term
+  // and sender. A duplicate cannot promote a dispensable stop or
+  // consume a necessary replacement before the fence succeeds.
+  enum class Notice { FRESH, DISPENSABLE, REQUIRED };
+  Notice notice = Notice::FRESH;
 };
 // Start immediately after the owner and wrap once. A released owner
 // still listed in the bucket has its ordinary position in this order.
@@ -108,6 +109,11 @@ struct PartnerView {
   bool writesPending;
   uint64_t membershipLossMs;
   PartnerPolicy policy = {};
+  // On each notice, set announcedStop and call synchronously on the
+  // shared view before planning or waiting. Preserve the result across
+  // retries of this term and through dispatch. A new stop after a
+  // return starts at FRESH. Do not copy a decision to a new term.
+  void rememberStops(const TermRecord& open);
 };
 struct PartnerPlan {
   PartnerChange change;
@@ -232,8 +238,9 @@ public:
   // Remember an interrupted drain even if upload or validation failed.
   // Lease loss, retirement and release are never a drain.
   virtual bool draining(const TermRecord&) const = 0;
-  // Sample current connection states, continuous durations and policy
-  // synchronously at dispatch, including a flap during upload or queueing.
+  // Before the first fence and again at dispatch, sample connections,
+  // notice decisions, continuous durations, policy and writes still
+  // waiting after bucket coverage. Include changes during all waits.
   // The original decision supplies the shard order and drain context.
   virtual PartnerView refreshPartners(const TermRecord&, const PartnerView& decision) const = 0;
   // Synchronously fence outstanding acquisitions of this old term in

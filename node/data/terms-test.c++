@@ -628,7 +628,8 @@ void mixedNotices(kj::WaitScope& wait) {
   check(planPartners(old, notice).change == PartnerChange::KEEP, "B alone broke quorum");
   for (uint64_t age : {1, 100, 101}) {
     auto view = notice;
-    view.links.front().priorNotice = true;
+    view.rememberStops(old);
+    check(view.links.front().notice == Connection::Notice::DISPENSABLE, "dispensable stop required a change");
     view.links.front().unchangedMs = age + 1;
     view.links.push_back({"c", false, false, age});
     for (bool pending : {false, true}) {
@@ -638,6 +639,7 @@ void mixedNotices(kj::WaitScope& wait) {
       check(planPartners(old, view).change == expected, "old stop waived C's timer");
       auto duplicate = view;
       duplicate.links.front().unchangedMs = 0;
+      duplicate.rememberStops(old);
       check(planPartners(old, duplicate).change == expected, "duplicate notice changed the decision");
       auto covered = view;
       covered.writesPending = false;
@@ -652,13 +654,14 @@ void mixedNotices(kj::WaitScope& wait) {
     reverse.links.erase(reverse.links.begin());
     check(planPartners(old, reverse).change == PartnerChange::KEEP, "C alone broke quorum");
     reverse.links.push_back(notice.links.front());
+    reverse.rememberStops(old);
     auto plan = planPartners(old, reverse);
     check(plan.change == PartnerChange::REPLACE && plan.partners == Strings{"d"},
         "fresh stop waited for silence");
   }
 
   auto view = notice;
-  view.links.front().priorNotice = true;
+  view.rememberStops(old);
   view.links.push_back({"c", false, false, 100});
   view.writesPending = true;
   Bucket bucket;
@@ -671,6 +674,44 @@ void mixedNotices(kj::WaitScope& wait) {
   view.links.back().unchangedMs++;
   check(changePartners(owner, owner, old, next, view).wait(wait).status == Takeover::OPEN &&
       bucket.terms.at(2) == next && owner.fenced(old), "stopping sender counted as available");
+}
+
+void necessaryStopRetry(kj::WaitScope& wait) {
+  auto old = proposal(A, {"b"});
+  auto next = proposal(A, {}, &old);
+  next.nonce[0] = 'e';
+  for (auto failedRead : {"latest", "start?1", "release?1"}) {
+    Bucket bucket;
+    bucket.seed(old);
+    Client first(bucket);
+    // A protected restart leaves B listed. The owner is idle.
+    PartnerView view{{A, B}, {{"b", true, true, 0}}, false, 100};
+    view.rememberStops(old);
+    check(planPartners(old, view).change == PartnerChange::REPLACE, "necessary stop not recorded");
+    first.fail = failedRead;
+    auto error = kj::runCatchingExceptions([&] { changePartners(first, first, old, next, view).wait(wait); });
+    check(error != kj::none && first.trace.back() == failedRead && !first.fenced(old) && !first.stopped &&
+        bucket.terms.size() == 1 && planPartners(old, view).change == PartnerChange::REPLACE,
+        "failed read consumed the replacement or stopped the owner");
+    Client retry(bucket);
+    view.links.front().reachable = false;
+    view.rememberStops(old);  // duplicate notification before any fence
+    check(view.links.front().notice == Connection::Notice::REQUIRED &&
+        planPartners(old, view).change == PartnerChange::REPLACE, "lost necessary stop on duplicate");
+    check(changePartners(retry, retry, old, next, view).wait(wait).status == Takeover::OPEN &&
+        retry.fenced(old) && retry.drained && bucket.terms.at(2) == next &&
+        std::ranges::count(retry.trace, "stop") == 1, "replacement did not reach the fence and open");
+  }
+
+  // The first decision also survives another partner's return on retry.
+  auto three = proposal(A, {"b", "c", "d"});
+  PartnerView view{{A, B, C, D}, {{"b", true, true, 0}, {"c", false, false, 1}}, false, 100};
+  view.rememberStops(three);
+  view.links.back().reachable = true;
+  view.rememberStops(three);
+  auto plan = planPartners(three, view);
+  check(plan.change == PartnerChange::REPLACE && plan.partners == Strings{"c", "d"},
+      "reclassified a required notice while retrying");
 }
 
 void membership(kj::WaitScope& wait) {
@@ -842,12 +883,59 @@ struct Pause: Client {
   }
 };
 
+void coverageBeforeFence(kj::WaitScope& wait) {
+  auto old = proposal(A, {"b", "c", "d"});
+  auto next = proposal(A, {"d"}, &old);
+  next.nonce[0] = 'e';
+  for (auto at : {"latest", "start?1", "release?1"}) {
+    for (bool required : {false, true}) {
+      Bucket bucket;
+      bucket.seed(old);
+      auto gate = kj::newPromiseAndFulfiller<void>();
+      Pause owner(bucket, gate, at);
+      PartnerView view{{A, B, C, D}, {{"b", true, true, 0}}, true, 100};
+      if (!required) view.rememberStops(old);
+      view.links.push_back({"c", false, false, 101});
+      view.rememberStops(old);
+      check(planPartners(old, view).change == PartnerChange::REPLACE, "expected a pending replacement");
+      auto change = changePartners(owner, owner, old, next, view);
+      check(!change.poll(wait) && owner.paused && !owner.stopped, "missed pre-fence wait");
+      view.writesPending = false;
+      bucket.currentView = view;
+      gate.fulfiller->fulfill();
+      if (required) {
+        check(change.wait(wait).status == Takeover::OPEN && owner.fenced(old) && bucket.terms.at(2) == next,
+            "coverage consumed a necessary stop");
+      } else {
+        check(change.wait(wait).status == Takeover::SUPERSEDED && !owner.fenced(old) && !owner.stopped &&
+            !owner.drained && bucket.terms.size() == 1, "coverage arrived before the fence");
+      }
+    }
+  }
+
+  Bucket bucket;
+  bucket.seed(old);
+  Client owner(bucket);
+  PartnerView view{{A, B, C, D}, {{"b", true, true, 0}, {"c", false, false, 1}}, false, 100};
+  view.rememberStops(old);
+  bucket.currentView = view;
+  bucket.currentView->members[1].nodeEpoch++;
+  check(changePartners(owner, owner, old, next, view).wait(wait).status == Takeover::INELIGIBLE &&
+      !owner.fenced(old) && !owner.stopped, "fenced on an obsolete view");
+}
+
 // #536 publishes the locator inside the start-record adapter. Hold its
 // proof here so that a successor can decide VOID during the wait.
 void locatorBeforeOpen(kj::WaitScope& wait) {
   struct LocatingStore: Pause {
     using Pause::Pause;
     std::optional<TermRecord> proven;
+    std::optional<uint64_t> readVoid;
+    kj::Promise<std::optional<Start>> start(Shard shard, uint64_t n) override {
+      auto winner = co_await Client::start(shard, n);
+      if (winner == Start::VOID) readVoid = n;
+      co_return winner;
+    }
     kj::Promise<Start> createStart(Shard shard, uint64_t n, Start intent) override {
       if (intent == Start::OPEN) {
         auto winner = bucket.terms.at(n);
@@ -871,15 +959,23 @@ void locatorBeforeOpen(kj::WaitScope& wait) {
       LocatingStore owner(bucket, gate, "locator");
       Replies replies;
       PartnerView view{{A}, {}, true, 100};
-      auto attempt = [&] {
-        if (change) return changePartners(owner, owner, old, next, view);
-        return takeOver(owner, replies, next, {A}, {});
+      auto attempt = [&](LocatingStore& client) {
+        if (change) return changePartners(client, client, old, next, view);
+        return takeOver(client, replies, next, {A}, {});
       };
-      auto task = attempt();
+      auto task = attempt(owner);
       check(!task.poll(wait) && owner.paused && !owner.proven && !bucket.starts.contains(next.number) &&
           bucket.terms.at(next.number) == next, "sent OPEN before locator proof");
       bool race = outcome == "void";
       if (race) {
+        // The retry sees the exact candidate as latest and reads it
+        // back before the successor races the candidate's start.
+        auto retryGate = kj::newPromiseAndFulfiller<void>();
+        LocatingStore retry(bucket, retryGate, "start?" + std::to_string(next.number));
+        auto reread = attempt(retry);
+        check(!reread.poll(wait) && retry.paused && !retry.readVoid &&
+            std::ranges::count(retry.trace, "readBack") == 1 && bucket.terms.rbegin()->second == next,
+            "retry did not reach the start read on the winning candidate");
         auto otherGate = kj::newPromiseAndFulfiller<void>();
         LocatingStore successor(bucket, otherGate, "unused");
         auto later = proposal(C, {}, &next);
@@ -887,6 +983,10 @@ void locatorBeforeOpen(kj::WaitScope& wait) {
         check(result.status == (change ? Takeover::WAITING : Takeover::OPEN) &&
             bucket.starts.at(next.number) == Start::VOID &&
             std::ranges::count(successor.trace, "locator") == (change ? 0 : 1), "pending proof blocked VOID");
+        retryGate.fulfiller->fulfill();
+        check(reread.wait(wait).status == Takeover::SUPERSEDED && retry.readVoid == next.number &&
+            std::ranges::count(retry.trace, "locator") == 0 && !retry.proven,
+            "retry skipped VOID or repeated locator publication");
       }
       if (outcome == "fenced") bucket.fenced = true;
       gate.fulfiller->fulfill();
@@ -899,7 +999,7 @@ void locatorBeforeOpen(kj::WaitScope& wait) {
       auto status = race ? Takeover::SUPERSEDED : Takeover::OPEN;
       check(task.wait(wait).status == status && owner.proven == next &&
           bucket.starts.at(next.number) == (race ? Start::VOID : Start::OPEN), "locator decided authority");
-      check(attempt().wait(wait).status == status && std::ranges::count(owner.trace, "locator") == 1,
+      check(attempt(owner).wait(wait).status == status && std::ranges::count(owner.trace, "locator") == 1,
           "read-back repeated locator publication or changed winner");
     }
   }
@@ -2007,10 +2107,12 @@ int main() {
     numericTokens();
     plans();
     mixedNotices(wait);
+    necessaryStopRetry(wait);
     membership(wait);
     freshPolicy(wait);
     fewerEligiblePartners(wait);
     recoveryProof(wait);
+    coverageBeforeFence(wait);
     locatorBeforeOpen(wait);
     concurrentClaims(wait);
     membershipAtDispatch(wait);
