@@ -1,6 +1,10 @@
 #include "tenant-inventory.h"
 
+#include "deployment.h"
+
 #include <kj/debug.h>
+
+#include <stdexcept>
 
 #include <unordered_set>
 #include <utility>
@@ -26,7 +30,10 @@ struct Cursor {
   std::string token;
   std::unordered_set<std::string> seen;
   void advance(std::string next) {
-    KJ_REQUIRE(next.empty() || seen.insert(next).second, "repeated inventory continuation");
+    if (!next.empty() && !seen.insert(next).second) {
+      kj::throwFatalException(storageFailure(kj::Exception::Type::FAILED,
+          kj::str("repeated inventory continuation")));
+    }
     token = std::move(next);
   }
 };
@@ -34,7 +41,7 @@ struct Cursor {
 
 TenantInventory::TenantInventory(InventorySource& source, uint32_t pageSize)
     : source(source), pageSize(pageSize) {
-  KJ_REQUIRE(pageSize > 0, "empty inventory page size");
+  KJ_REQUIRE(pageSize > 0 && pageSize <= 1000, "invalid inventory page size");
 }
 
 kj::Promise<std::optional<state::Manifest>> TenantInventory::current(std::string id) {
@@ -61,8 +68,10 @@ kj::Promise<TrialInputs> TenantInventory::trial(InventoryAccess access, std::str
   TrialInputs inputs{std::move(*view), std::nullopt};
   if (inputs.tenant.outbound) {
     const auto& worker = inputs.tenant.outbound->worker;
-    KJ_REQUIRE(workerFullName(worker), "invalid outbound target");
     auto provider = tenantOf(worker);
+    auto name = workerNameOf(worker);
+    KJ_REQUIRE(state::validTenantId(provider) && name.size() <= 255 && deploymentSafeName(name),
+        "invalid outbound target");
     if (provider != id) {
       inputs.provider = co_await current(provider);
       KJ_REQUIRE(inputs.provider.has_value() && inputs.provider->status == "active", "outbound tenant unavailable");
@@ -131,16 +140,25 @@ kj::Promise<void> TenantInventory::report(InventoryAccess access, std::string id
     uint64_t ageMs, uint64_t sweepAgeMs) {
   requireAdmin(access);
   KJ_REQUIRE(key.tenantId == id, "foreign content candidate");
+  // A cancelled upload may leave unreferenced bytes past the sweep age.
+  // The listing age is only a cheap filter. A writer can refresh that key.
   if (ageMs <= sweepAgeMs) co_return;
+  try {
+    (void)state::key(key);
+  } catch (const std::invalid_argument&) {
+    co_return;
+  }
   auto view = co_await current(id);
   if (!view || view->status != "active") co_return;
   if (co_await source.references(*view, key)) co_return;
+  auto checkedAge = co_await source.ageMs(key);
+  if (!checkedAge || *checkedAge <= sweepAgeMs) co_return;
   // A deferred report can race publication or deletion. A changed view
   // needs a fresh reference walk in the next round.
   auto latest = co_await current(id);
   if (latest && latest->status == "active" && latest->revision == view->revision &&
       latest->computation == view->computation) {
-    source.reportUnreferenced(std::move(key), ageMs);
+    source.reportUnreferenced(std::move(key), *checkedAge);
   }
 }
 }  // namespace coworkerd::control

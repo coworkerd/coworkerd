@@ -46,16 +46,30 @@ struct Source final: InventorySource {
   std::optional<std::string> suspend, failRead;
   kj::Own<kj::PromiseFulfiller<void>> resume;
   std::function<void()> duringWalk, duringJob, duringProvider;
-  bool referenced = false, failWalk = false, cycle = false;
+  std::optional<CodeKey> live;
+  std::optional<std::string> holdRead;
+  std::optional<uint64_t> age = 11;
+  std::vector<CodeKey> walked, aged;
+  bool failDeleted = false, failJob = false, failAge = false, failWalk = false, cycle = false;
 
   kj::Promise<std::optional<Manifest>> read(std::string id) override {
     trace.push_back("read " + id);
     KJ_REQUIRE(failRead != id, "incomplete read");
+    if (holdRead == id) {
+      holdRead.reset();
+      auto pair = kj::newPromiseAndFulfiller<void>();
+      resume = kj::mv(pair.fulfiller);
+      co_await pair.promise;
+    }
     if (id == "p" && duringProvider) duringProvider();
     if (marks.contains(id) || !views.contains(id)) co_return std::nullopt;
     co_return views.at(id);
   }
-  kj::Promise<bool> deleted(std::string id) override { return marks.contains(id); }
+  kj::Promise<bool> deleted(std::string id) override {
+    trace.push_back("deleted " + id);
+    KJ_REQUIRE(!failDeleted, "deletion unavailable");
+    co_return marks.contains(id);
+  }
   kj::Promise<TenantPage> list(std::string token, uint32_t limit) override {
     trace.push_back("list " + token + "/" + std::to_string(limit));
     KJ_REQUIRE(pages.contains(token), "interrupted listing");
@@ -77,6 +91,7 @@ struct Source final: InventorySource {
       uint32_t limit) override {
     trace.push_back((job == InventoryJob::REPAIR ? "repair " : "sweep ") + id + "/" +
         token + "/" + std::to_string(limit));
+    KJ_REQUIRE(!failJob, "failed maintenance page");
     if (duringJob) duringJob();
     co_return token.empty() || cycle ? "more" : "";
   }
@@ -84,10 +99,17 @@ struct Source final: InventorySource {
     trace.push_back("walk " + view.tenantId + "/" + key.tenantId);
     KJ_REQUIRE(!failWalk, "incomplete graph");
     if (duringWalk) duringWalk();
-    co_return referenced;
+    walked.push_back(key);
+    co_return live == key;
+  }
+  kj::Promise<std::optional<uint64_t>> ageMs(CodeKey key) override {
+    trace.push_back("age " + key.tenantId);
+    aged.push_back(key);
+    KJ_REQUIRE(!failAge, "age unavailable");
+    co_return age;
   }
   void reportUnreferenced(CodeKey key, uint64_t age) override {
-    check(age == 11, "age changed");
+    check(age == this->age, "age changed");
     reports.push_back(std::move(key));
   }
 };
@@ -113,6 +135,14 @@ void filtered(kj::WaitScope& wait) {
     rejected = true;
   }
   check(rejected, "zero limit");
+  rejected = false;
+  try {
+    TenantInventory oversized(s, 1001);
+  } catch (const kj::Exception&) {
+    rejected = true;
+  }
+  check(rejected, "store page limit");
+  TenantInventory full(s, 1000);
   TenantInventory inventory(s, 2);
   s.views["default"] = manifest("default");
   s.views["a"] = manifest("a");
@@ -139,7 +169,10 @@ void filtered(kj::WaitScope& wait) {
   s.trace.clear();
   auto pair = inventory.trial(a, "a").wait(wait);
   check(pair.tenant.tenantId == "a" && pair.provider && pair.provider->revision == 7 &&
-      s.trace == std::vector<std::string>{"read a", "read p"}, "trial scope");
+      s.trace == std::vector<std::string>{"read a", "read p", "deleted a"}, "trial scope");
+  s.failDeleted = true;
+  fails(inventory.trial(a, "a"), wait);
+  s.failDeleted = false;
   s.views["p"].status = "deleting";
   fails(inventory.trial(a, "a"), wait);
   s.views.erase("p");
@@ -168,11 +201,48 @@ void filtered(kj::WaitScope& wait) {
   check(rows.size() == 1, "foreign row");
 }
 
+void providers(kj::WaitScope& wait) {
+  Source s;
+  TenantInventory inventory(s, 1);
+  for (std::string id : {"routes", "generation"}) {
+    s.views[id] = manifest(id);
+    s.views[id].workers["policy"] = Worker{};
+    s.views["a"] = manifest("a");
+    for (auto caller : {std::string("a"), id}) {
+      s.views[caller].outbound = TenantOutbound{id + "/policy", "check"};
+      auto result = inventory.trial(TenantScope{caller}, caller).wait(wait);
+      check(result.provider.has_value() == (caller != id), "provider identity");
+      const auto& provider = result.provider ? *result.provider : result.tenant;
+      check(provider.tenantId == id && provider.workers.contains("policy"), "wrong provider");
+    }
+  }
+  for (std::string invalid : {"a-/policy", "a/..", "a/", "a/a/b"}) {
+    s.views["a"].outbound->worker = invalid;
+    s.trace.clear();
+    fails(inventory.trial(a, "a"), wait);
+    check(s.trace.size() == 1, "read invalid provider");
+  }
+  s.views["a"].outbound->worker = "a/" + std::string(256, 'x');
+  fails(inventory.trial(a, "a"), wait);
+  s.views["a"].outbound->worker.pop_back();
+  inventory.trial(a, "a").wait(wait);
+}
+
 void pages(kj::WaitScope& wait) {
   Source s;
   TenantInventory inventory(s, 1);
   s.views["a"] = manifest("a");
   s.views["b"] = manifest("b");
+  s.pages[""] = {{}, "A"};
+  s.pages["A"] = {{}, "B"};
+  s.pages["B"] = {{}, "A"};
+  try {
+    Rows empty;
+    inventory.visit(admin, std::nullopt, collect(empty)).wait(wait);
+    throw std::runtime_error("cycle accepted");
+  } catch (const kj::Exception& e) {
+    check(isStorageFailure(e), "unclassified cycle");
+  }
   s.pages[""] = {{"a"}, "p"};
   s.pages["p"] = {{}, "q"};
   Rows rows;
@@ -266,6 +336,34 @@ void schedules(kj::WaitScope& wait) {
   check(cases == 480, "schedule count");
 }
 
+void secondRead(kj::WaitScope& wait) {
+  std::string order = "12DR";
+  do {
+    Source s;
+    TenantInventory inventory(s, 2);
+    s.pages[""] = {{"a", "b"}, ""};
+    s.views["a"] = manifest("a");
+    s.views["b"] = manifest("b");
+    s.holdRead = "b";
+    Rows rows, expected{{"a", 1}};
+    auto scan = inventory.visit(admin, std::nullopt, collect(rows));
+    check(!scan.poll(wait) && rows == expected, "did not pause at second read");
+    for (char event : order) {
+      if (event == 'D') {
+        s.marks.insert("b");
+      } else if (event == 'R') {
+        if (!s.marks.contains("b")) expected.emplace_back("b", s.views.at("b").revision);
+        s.resume->fulfill();
+        scan.wait(wait);
+      } else {
+        s.views["b"].writer = std::string(16, event);
+        ++s.views["b"].revision;
+      }
+      check(rows == expected, "second read used stale facts");
+    }
+  } while (std::next_permutation(order.begin(), order.end()));
+}
+
 void history(kj::WaitScope& wait) {
   Source s;
   TenantInventory inventory(s, 1);
@@ -291,6 +389,19 @@ void history(kj::WaitScope& wait) {
   seen.clear();
   inventory.history(admin, std::nullopt, sink).wait(wait);
   check(seen.size() == 2 && seen[1].tenants.at("b").requests == 8, "missing historical rows");
+  s.trace.clear();
+  {
+    auto gate = kj::newPromiseAndFulfiller<void>();
+    auto pending = inventory.history(admin, std::nullopt, [&](const NodeUsageHour&) -> kj::Promise<void> {
+      co_await gate.promise;
+    });
+    check(!pending.poll(wait) && s.trace.size() == 1, "usage read ahead");
+  }
+  s.trace.clear();
+  fails(inventory.history(admin, std::nullopt, [](const NodeUsageHour&) -> kj::Promise<void> {
+    KJ_FAIL_REQUIRE("consumer stopped");
+  }), wait);
+  check(s.trace.size() == 1, "ignored usage failure");
   s.hours["3"].continuation = "2";
   fails(inventory.history(admin, "a", sink), wait);
   s.hours["3"] = {{both, other}, ""};
@@ -307,16 +418,25 @@ void maintenance(kj::WaitScope& wait) {
   s.pages[""] = {{"a"}, "2"};
   s.pages["2"] = {{"b"}, ""};
   inventory.maintain(admin, InventoryJob::REPAIR).wait(wait);
-  check(s.trace == std::vector<std::string>{"list /1", "read a", "repair a//1", "repair a/more/1",
-      "list 2/1", "read b", "repair b//1", "repair b/more/1"}, "nested repair continuation");
+  check(s.trace == std::vector<std::string>{"list /1", "read a", "deleted a", "repair a//1", "deleted a", "repair a/more/1",
+      "list 2/1", "read b", "deleted b", "repair b//1", "deleted b", "repair b/more/1"}, "nested repair continuation");
   s.trace.clear();
   s.views["b"].status = "deleting";
   s.duringJob = [&] { s.marks.insert("a"); };
   inventory.maintain(admin, InventoryJob::SWEEP).wait(wait);
-  check(s.trace == std::vector<std::string>{"list /1", "read a", "sweep a//1", "list 2/1", "read b"},
+  check(s.trace == std::vector<std::string>{"list /1", "read a", "deleted a", "sweep a//1", "deleted a", "list 2/1", "read b"},
       "swept deleted or deleting tenant");
   s.duringJob = {};
   s.marks.clear();
+  s.trace.clear();
+  s.failDeleted = true;
+  fails(inventory.maintain(admin, InventoryJob::SWEEP), wait);
+  check(s.trace.back() == "deleted a", "ignored deletion read failure");
+  s.failDeleted = false;
+  s.failJob = true;
+  fails(inventory.maintain(admin, InventoryJob::SWEEP), wait);
+  check(s.trace.back() == "sweep a//1", "ignored failed maintenance");
+  s.failJob = false;
   s.cycle = true;
   fails(inventory.maintain(admin, InventoryJob::SWEEP), wait);
 }
@@ -331,14 +451,23 @@ void deferred(kj::WaitScope& wait) {
   auto report = [&] { return inventory.report(admin, "a", moduleA, 11, 10); };
   fails(inventory.report(a, "a", moduleA, 11, 10), wait);
   fails(inventory.report(admin, "a", moduleB, 11, 10), wait);
+  inventory.report(admin, "a", moduleA, 9, 10).wait(wait);
   inventory.report(admin, "a", moduleA, 10, 10).wait(wait);
+  inventory.report(admin, "a", CodeKey{"a", CodeKey::MODULE, "xyz"}, 11, 10).wait(wait);
   check(s.trace.empty(), "foreign or young candidate");
   s.failWalk = true;
   fails(report(), wait);
   s.failWalk = false;
-  s.referenced = true;
+  s.live = moduleA;
   report().wait(wait);
-  s.referenced = false;
+  check(s.walked == std::vector<CodeKey>{moduleA} && s.aged.empty(), "live key walked incorrectly");
+  s.live.reset();
+  s.failAge = true;
+  fails(report(), wait);
+  s.failAge = false;
+  s.duringWalk = [&] { s.failRead = "a"; };
+  fails(report(), wait);
+  s.failRead.reset();
   s.duringWalk = [&] { ++s.views["a"].revision; };
   report().wait(wait);
   s.duringWalk = [&] { ++s.views["a"].computation[0]; };
@@ -356,8 +485,39 @@ void deferred(kj::WaitScope& wait) {
   s.marks.clear();
   s.trace.clear();
   report().wait(wait);
-  check(s.trace == std::vector<std::string>{"read a", "walk a/a", "read a"} &&
+  check(s.trace == std::vector<std::string>{"read a", "walk a/a", "age a", "read a"} &&
       s.reports == std::vector<CodeKey>{moduleA}, "wrong deferred candidate");
+}
+
+void refreshed(kj::WaitScope& wait) {
+  Source s;
+  TenantInventory inventory(s, 1);
+  s.views["a"] = manifest("a", 2);
+  s.live = moduleA;
+  s.age = 61000;
+  s.holdRead = "a";
+  auto report = inventory.report(admin, "a", moduleA, *s.age, 60000);
+  check(!report.poll(wait) && s.trace == std::vector<std::string>{"read a"}, "first read not delayed");
+  s.age = 1;
+  s.views["a"] = manifest("a", 3);
+  s.live.reset();
+  s.resume->fulfill();
+  report.wait(wait);
+  check(s.reports.empty() && s.aged == std::vector<CodeKey>{moduleA}, "reported refreshed module");
+  for (auto age : {9, 10, 11}) {
+    s.age = age;
+    inventory.report(admin, "a", moduleA, 12, 10).wait(wait);
+    check(s.reports.size() == (age == 11 ? 1 : 0), "wrong store age boundary");
+  }
+  s.age.reset();
+  inventory.report(admin, "a", moduleA, 12, 10).wait(wait);
+  check(s.reports.size() == 1, "absent key reported");
+  s.age = 15;
+  s.live = moduleA;
+  const CodeKey packageA{"a", CodeKey::PACKAGE, std::string(64, 'f')};
+  inventory.report(admin, "a", packageA, 12, 10).wait(wait);
+  check(s.walked.back() == packageA && s.aged.back() == packageA &&
+      s.reports == std::vector<CodeKey>{moduleA, packageA}, "wrong package identity");
 }
 
 // Use the production deletion and creation flows with the same facts seen
@@ -430,8 +590,11 @@ int main() {
   kj::WaitScope wait(loop);
   try {
     filtered(wait);
+    providers(wait);
+    refreshed(wait);
     pages(wait);
     schedules(wait);
+    secondRead(wait);
     history(wait);
     maintenance(wait);
     deferred(wait);

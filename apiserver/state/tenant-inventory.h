@@ -41,6 +41,9 @@ public:
       std::string continuation, uint32_t limit) = 0;
   // Check the verified definition -> package -> module/asset graph (§6.1).
   virtual kj::Promise<bool> references(const state::Manifest&, const state::CodeKey&) = 0;
+  // Recheck the exact object on the store clock. Absence returns nullopt,
+  // missing clock evidence or an incomplete read rejects the promise.
+  virtual kj::Promise<std::optional<uint64_t>> ageMs(state::CodeKey) = 0;
   virtual void reportUnreferenced(state::CodeKey, uint64_t ageMs) = 0;
 };
 
@@ -55,6 +58,9 @@ struct TrialInputs {
 // on failure. A scan is not a snapshot across tenants or across pages.
 class TenantInventory {
 public:
+  // One store listing holds at most 1,000 entries. A fleet with more
+  // registrations fills a page during an ordinary unfiltered show. Request
+  // at most 1,000 per page and follow continuations for larger results.
   TenantInventory(InventorySource& source, uint32_t pageSize);
   using Visitor = std::function<kj::Promise<void>(const state::Manifest&)>;
   using UsageVisitor = std::function<kj::Promise<void>(const NodeUsageHour&)>;
