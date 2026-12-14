@@ -2011,6 +2011,61 @@ void ownerAndLease(kj::WaitScope& wait) {
   KJ_REQUIRE(g.store.creates == 3 && g.source.publishedFiles.size() == 3 && g.read().through == 1);
 }
 
+void selectedSmallLogs(kj::WaitScope& wait) {
+  // A delayed [1,1] loses to [1,2]. It can bring the directory to
+  // 64 files or 32 MiB while replay is still below the trigger.
+  enum Case { BELOW, EXACT, DELAYED, RETAINED };
+  for (bool count : {true, false}) {
+    for (auto scenario : {BELOW, EXACT, DELAYED, RETAINED}) {
+      auto p = policy;
+      if (scenario == RETAINED) p.retentionMs = 1000;
+      Fixture f(p);
+      auto& h = f.source.history;
+      auto& store = f.store;
+      const uint64_t end = (count ? 64 : 2) + (scenario != BELOW);
+      for (uint64_t i = 1; i <= end; ++i) h.add(term, 1, char(i), 1);
+      std::vector<coworkerd::ListedObject> listing;
+      auto put = [&](File file, uint64_t size) {
+        const auto& last = h.commits.at(file.end - 1);
+        store.objects[name(file)] = f.codec.files.encode({91, 17, pageSize, 1, file.start, file.end,
+            h.commits.at(file.start - 1).preChecksum, last.payload.unixMs}, last.postChecksum,
+            [&](const ltx::Page& emit) { emit(1, h.states.at(file.end).at(1)); });
+        // Model encoded lengths in listing metadata independently of the
+        // token used by the fake codec to look up the actual changed pages.
+        auto item = store.metadata(name(file));
+        item.size = size;
+        listing.push_back(std::move(item));
+      };
+      const File pair{File::SMALL_LOG, 1, 2, term};
+      put(pair, count ? 1024 : 31 * MiB);
+      if (count) {
+        for (uint64_t i = 3; i <= end; ++i) put({File::SMALL_LOG, i, i, term}, 1024);
+      } else if (end == 3) {
+        // Only position 3 advances replay, but the reader needs all 1 MiB.
+        put({File::SMALL_LOG, 2, 3, term}, MiB);
+      }
+      auto delayed = [&] { put(first, count ? 1024 : MiB); };
+      if (scenario != DELAYED) delayed();
+      auto selected = f.read();
+      KJ_REQUIRE(selected.logs.front() == pair && selected.logs.size() == end - 1);
+      f.source.uploadedThrough = end;
+      f.uploader.firstOpen(listing, selected);
+      if (scenario == DELAYED) delayed();  // Arrives before the opening sweep.
+      f.uploader.tick(128 * MiB, end, 0).wait(wait);
+      if (scenario == BELOW) {
+        KJ_REQUIRE(!store.begins && !store.reads && store.objects.size() == end);
+        continue;
+      }
+      const File combined{File::MERGED_LOG, 1, end, term};
+      KJ_REQUIRE(store.begins == 1 && store.reads == selected.logs.size() && store.objects.contains(name(combined)));
+      KJ_REQUIRE(store.objects.contains(name(first)) == (scenario == RETAINED));
+      KJ_REQUIRE(store.objects.size() == (scenario == RETAINED ? end + 1 : 1));
+      f.uploader.tick(128 * MiB, end, 0).wait(wait);
+      KJ_REQUIRE(store.begins == 1 && f.read().through == end);
+    }
+  }
+}
+
 void selectedBytes(kj::WaitScope& wait) {
   Fixture f;
   auto& h = f.source.history;
@@ -2757,6 +2812,7 @@ kj::Promise<void> removeFacet(PruningContext s) {
 int main() {
   thresholds();
   auto io = kj::setupAsyncIo();
+  selectedSmallLogs(io.waitScope);
   competingCompletions(io.waitScope);
   listedProgress(io.waitScope, false);
   listedProgress(io.waitScope, true);

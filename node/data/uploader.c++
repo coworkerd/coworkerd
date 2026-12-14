@@ -286,7 +286,7 @@ struct Uploader::State {
     uint64_t size = 0, modified = 0, date = 0;
     bool removed = false;
   };
-  using Directory = std::map<std::string, Entry>;
+  using Directory = std::map<std::string, Entry, std::less<>>;
   Directory files;
   ReadPlan plan{};
   std::map<std::string, std::string> outstanding;
@@ -922,7 +922,10 @@ struct Uploader::State {
           auto file = parseFileName(relative);
           if (!file) continue;
           captured.append(*file, item);
-          if (afterSnapshot) index(directory, item);
+          // A delayed retry may have arrived between opening and this
+          // sweep. Keep it for cleanup within the verified prefix only.
+          if (afterSnapshot || (file->kind == File::SMALL_LOG && file->term <= term &&
+              file->end <= plan.through && !files.contains(relative))) index(directory, item);
           if (file->kind == File::CUT || file->kind == File::SNAPSHOT) names.push_back(relative);
           if (file->kind == File::CUT && file->term <= term && source.cutAnswered(db, file->term))
             progress.ownerCut = item;
@@ -973,6 +976,8 @@ struct Uploader::State {
           continue;
         }
         files = std::move(directory);
+      } else {
+        files.merge(directory);
       }
       // Smaller directories always fit a single victim. Larger ones
       // must also admit every narrowed query before any page is applied.
@@ -1051,6 +1056,9 @@ struct Uploader::State {
     st.dirty = committed > plan.through;
     st.mergeOrSnapshotActive = compacting;
     auto add = [](uint64_t& total, uint64_t value) { total += std::min(UINT64_MAX - total, value); };
+    // Charge the full encoded size of each replay input, even when
+    // replay starts partway through it. Ordinary writes extend the
+    // selected chain. Only delayed retries grow the skipped overlaps.
     for (auto& file : plan.logs) {
       auto size = files.at(fileName(file)).size;
       add(st.selectedLogBytes, size);
@@ -1170,23 +1178,31 @@ kj::Promise<void> Uploader::State::compact(
     // This is evidence for a single publication, not a full scan.
     carry.snapshot.reset();
     carry.merged = listed(file.file);
-    // Retention controls bucket deletion only. A retained small log can tie
-    // its merge on term and end, but must never trigger that same merge again.
-    std::vector<Entry> metadata;
+    // Include skipped overlaps in pruning, without reading them to build
+    // the merge. A partial overlap needs a later sweep with all covers.
+    // Only pruning decides whether a retained object can be deleted.
+    Directory covered;
+    for (auto it = files.begin(); it != files.end();) {
+      auto old = *parseFileName(it->first);
+      if (old.kind == File::SMALL_LOG && old.term <= term &&
+          old.start >= file.file.start && old.end <= file.file.end) {
+        // Retire the whole cache range before the first pruning wait.
+        source.evictLog({db, old});
+        covered.insert(files.extract(it++));
+      } else {
+        ++it;
+      }
+    }
+    // Locally staged inputs may have no listing metadata yet.
     for (const auto& old : inputs) {
-      if (old.kind != File::SMALL_LOG || old.start < file.file.start) continue;
-      // merge() already verified the upper bound and term for every input.
-      auto node = files.extract(fileName(old));
-      metadata.push_back(node.empty() ? Entry{} : node.mapped());
-      source.evictLog({db, old});
+      if (old.kind == File::SMALL_LOG && old.start >= file.file.start &&
+          covered.try_emplace(fileName(old)).second) source.evictLog({db, old});
     }
     KJ_REQUIRE(select(files), "removed an uncovered log");
     std::vector<ListedObject> page;
-    auto it = metadata.begin();
-    for (const auto& old : inputs) {
-      if (old.kind != File::SMALL_LOG || old.start < file.file.start) continue;
-      page.push_back({key(FileKey{db, old}), it->modified, {}, it->size, it->date});
-      ++it;
+    for (const auto& [name, entry] : covered) {
+      FileKey old{db, *parseFileName(name)};
+      page.push_back({key(old), entry.modified, {}, entry.size, entry.date});
       if (page.size() == 1000) {
         co_await pruneUploads(context(&progress), std::move(page), carry);
         page.clear();
