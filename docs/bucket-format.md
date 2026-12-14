@@ -109,6 +109,10 @@ needs a fan-out level.
 
 These JSON objects have numeric `format` 1 for this encoding. Here `1.0` and `1e0`
 equal 1, while `1.00000000000000001` does not.
+Check the exact value of each protocol number before conversion can round it.
+For example, a namespace with `shards` equal to `1024.00000000000001`
+is invalid even if conversion to binary64 would give 1024. Section 4 gives the
+separate rule for numbers in embedded application JSON.
 A 64-bit integer in a manifest is a decimal string without padding. A sequence in a key
 still has 20 digits. A 32-bit integer is a JSON number. Maps are objects ordered by name,
 routes are sorted by host then path, and a missing optional value is written as `null`.
@@ -145,8 +149,15 @@ both positions is `sourceNamespaceId`. The client supplies `operationId` as 16 t
 ASCII letters, digits or hyphens, as in the [restore API](control-plane-api.md).
 Compare ids byte for byte. On read and write, require each operation id to
 be unique across all reservations and receipts in the tenant.
-Only the Restore object contains `operationId`. A database entry cannot
-carry a separate `operationId` alongside the two required fields below.
+
+`operationId` is a reserved field name in every defined manifest record.
+Only the Restore object carries it. Readers and writers reject it in every
+other record, including the database entry, the requested bookmark and the
+resolved position, even if its value matches the id in Restore. This rule leaves
+map keys, user-defined names and embedded application JSON unaffected.
+Using the field in another record requires a new format number.
+
+Both fields below are required on every database entry.
 
 | Database entry | `restore` | `restoreReceipt` |
 | --- | --- | --- |
@@ -228,8 +239,13 @@ the write limit falls. Both budgets default to 8 MiB.
    module checks its hash.
 6. A reader that meets a `format` number it does not know, or a registered must-understand feature it does not
    know, stops (section 11). A change-list entry has its own version and follows section 7.1.
-   Read-only clients ignore unknown fields, even when repeated. A second occurrence of
-   a known field is invalid. The stricter rule for hash-addressed objects still applies (4.1).
+   Read-only clients ignore unknown fields, even when repeated. A second
+   occurrence of a known field is invalid. For example, repeating an unknown
+   extension in a manifest's restore position leaves the decoded position
+   unchanged. A second `checksum` is invalid even if both values agree.
+   The reserved field `operationId` is an exception to the unknown-field
+   rule and is rejected outside Restore in defined manifest records (4.1).
+   The stricter rule for hash-addressed objects still applies (4.1).
 7. The periodic sweep of unregistered namespaces lists both objects and unfinished multipart uploads
    under `do/`, including prefixes visible only in the upload listing. It checks each item's age using
    its own listing page's store time and its modification or upload initiation time. Only after the
@@ -626,9 +642,11 @@ Deleting a class, a database or a tenant uses one flow:
    removed once more. Remove the registration first and confirm its absence by
    exact lookup before removing the mark. On uncertainty retain the mark.
 
-Restoring a database to a point in time writes into a new namespace. The control plane draws the id, creates the
-registration and commits a manifest revision that holds the target's entry marked as restoring; only then is
-data written below the new namespace. The entry records the source namespace id, original timestamp or bookmark,
+Restoring a database to a point in time writes into a new namespace. Never
+derive a namespace id from the requested destination name. The control plane
+draws the id, creates the registration and commits a manifest revision that
+marks the target as restoring before writing data below the new namespace.
+The entry records the source namespace id, original timestamp or bookmark,
 operation id, destination id and resolved position.
 A retry of the same operation and request resumes with the same destination.
 While a reservation or receipt exists, reject use of that operation id for another
@@ -642,6 +660,13 @@ field is the 64 lowercase hexadecimal digits of the ordered digest in
 durable-data-format.md section 10. A timestamp also resolves to a position
 containing that digest. Reject a disagreement on both writing and reading the
 manifest. Only a timestamp request chooses a position by time.
+
+For D1, derive the source root from `sourceNamespaceId` and the destination
+root from the database entry's `id` (durable-data-format.md, section 2).
+Both use database number 0. On reading and writing a reservation or receipt,
+check each source position against the derived source root and number.
+Reject a different object or a facet even if the requested bookmark and
+resolved position agree with each other.
 
 A restore reservation fixes the target and resolved source bookmark. Source pruning continues.
 Activation moves the reservation into the immutable `restoreReceipt` of section 4.1

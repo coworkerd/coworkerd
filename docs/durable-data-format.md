@@ -50,6 +50,12 @@ do/<namespace>/
 - Commit numbers start at 1 and grow by 1 per commit, without gaps. Where a name needs the position before a database's first commit, it says commit 0 (section 11).
 - Numbers in names are fixed-width lowercase hexadecimal: commit numbers, terms and times (milliseconds) 16 digits, generation and database number 8 digits. Sorting by name is sorting by position, and a listing can start from a position. The shard number is decimal without padding, as in 0.6.
 - An object id is 64 lowercase hexadecimal digits. Its shard is the number its first 16 digits spell, modulo the namespace's number of shards, as in 0.6.
+- D1 uses database number 0 of the root object named `database`. To derive
+  its object id, decode the namespace id from hexadecimal to 32 bytes. Append
+  the ASCII bytes of `name` followed by `database`, without separators or a
+  terminator. The object id is the SHA-256 of these 44 bytes, written in
+  lowercase hexadecimal. For namespace bytes `00` through `1f` in order, it is
+  `6b1d5035c91891582ce47ec249b3401a4cea4af35f2f30d0e499c413691e6fc5`.
 - A file holding LTX content ends in `.ltx`. Other content, if it ever comes, gets another ending; a node skips names it does not recognise.
 - The generation is reserved for moving a namespace between clusters and is 1 in 0.7. "A higher term" below always means: compare the generation first, then the term.
 - There is no manifest, no directory per node, and no file that holds data of two databases.
@@ -714,8 +720,16 @@ Local files; the protocol and the tail log between owner and partners, which onl
   requested time or bookmark. Never fall back to a lower term at the same end.
   Evidence for an expired end must identify a file that actually proves expiry,
   even if a younger replacement reaches further.
+- For a D1 restore, check the source address before timestamp selection or
+  bookmark lookup. Require the root derived from the source namespace and
+  database 0 (section 2). Copy to database 0 of the root derived separately
+  from the new destination namespace. These address checks apply only to D1.
 - A bookmark binds the source namespace, object, database number, commit, database
   checksum and ordered image digest. Require an eligible end with all these values.
+  A timestamp lookup also resolves to a position in the source namespace.
+  Record that source position in the reservation and preserve it in the
+  activation receipt (bucket-format.md, sections 4.1 and 9). The new namespace
+  identifies the destination. It never replaces the source in the bookmark.
   Stream the verified source image once when selecting the point. Hash the page size
   in bytes and final page count, then each page number followed by its full page
   bytes in increasing page order from 1, skipping the SQLite lock page. Each integer
