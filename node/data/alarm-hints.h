@@ -10,8 +10,11 @@
 #include <deque>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <set>
 #include <string>
+#include <tuple>
 #include <unordered_set>
 #include <vector>
 
@@ -42,13 +45,32 @@ public:
   virtual bool namespaceDeleted(const std::string& namespaceId) const;
 };
 
+// Shared namespace-deletion and lost-term authority revocation state shared
+// across all shards of a namespace (both HintStore and every shard's
+// AlarmSource / dispatch path, §§6.5, 10, 11).
+class NamespaceRevocations {
+public:
+  void revokeNamespaceDeleted(const std::string& namespaceId);
+  void revokeTerm(const Shard& shard, Term term);
+  bool isNamespaceDeleted(const std::string& namespaceId) const;
+  bool isRevoked(const Shard& shard, Term term) const;
+
+private:
+  mutable std::mutex mutex;
+  std::unordered_set<std::string> deletedNamespaces;
+  std::set<std::tuple<std::string, uint32_t, uint32_t, uint64_t>> revokedTerms;
+};
+
 // The store outlives the adapter. Supply state::formatOnlyBody for the
 // supported format, as for facet deletion. No alarm data lives in the body.
-// Uses single-attempt ObjectStore::createOnce (never replaying PUT internally)
-// and requires a non-empty `leaseValid` callback checked before every write or
-// delete attempt (§6.5).
+// Uses single-attempt ObjectStore::createOnce (never replaying PUT internally),
+// enforces object shard placement (`shardCount > 0`, §2), requires a non-empty
+// `leaseValid` callback checked before every write or delete attempt (§6.5),
+// and records observed namespace deletions and lost terms in `revocations`
+// when provided so sibling shards stop before dispatching (§10).
 std::unique_ptr<HintStore> makeHintStore(ObjectStore&, std::string formatBody,
-    std::function<bool()> leaseValid);
+    std::function<bool()> leaseValid, uint32_t shardCount,
+    std::shared_ptr<NamespaceRevocations> revocations = nullptr);
 
 struct AlarmState {
   uint64_t commit;  // last commit both read and in the bucket at this position
@@ -63,14 +85,15 @@ public:
   virtual ~AlarmSource() = default;
   // Open only database zero after OPEN. The database decides whether to
   // fire. A failed read leaves all hints for retry. Fakes can race a clear
-  // with a late hint. Recheck authority after every await.
+  // with a late hint. Recheck shared namespace/shard authority after every
+  // await and before dispatching.
   virtual kj::Promise<AlarmState> readAlarm(Object, Term) = 0;
   virtual bool stillOwner(const Shard&, Term) const = 0;
   virtual bool cutAnswered(const Object&, Term) const = 0;
   // Invoked when the bucket reveals that this shard's namespace is deleted or
   // this term is no longer latest (§10, bucket §9), so the authority shared
-  // with opening and dispatch immediately revokes subsequent scans and wakes.
-  virtual void noteAuthorityLost(const Shard&, Term, bool namespaceDeleted) {}
+  // across the namespace immediately revokes subsequent scans and dispatches.
+  virtual void noteAuthorityLost(const Shard&, Term, bool namespaceDeleted) = 0;
 };
 
 // Validates that an object belongs to `shard` under `shardCount` (1,024 in 0.7).
@@ -106,6 +129,14 @@ struct WakeScanCursor {
   ContinuationCycleState cycleState;
 };
 
+// Result of one bounded-page wakeDuePage pass. Returns BOTH the updated
+// resumable cursor AND any first per-object read/reconcile error so a caller
+// with a small page budget never loses progress past a failing object (§11).
+struct WakePageResult {
+  WakeScanCursor cursor;
+  kj::Maybe<kj::Exception> firstError;
+};
+
 // Before uploading a log, await the owner's exact hints or the partner's
 // due-now hint at the last commit uploaded (§4.1). Requires `shardCount > 0`
 // matching object placement (§2) and a non-empty `leaseValid` check (§6.5).
@@ -135,15 +166,16 @@ struct AlarmCommit {
 // Publish all hints required before a small log, merged log, or snapshot is
 // made visible (§11):
 // - Copies database identity by value before awaiting any store call.
-// - Writes hints strictly for alarm-setting commits newly covered by this file
-//   (`alreadyPublishedThrough < commit <= fileEndCommit`).
-// - Never reconstructs or recreates hints for already-published history
-//   (`commit <= alreadyPublishedThrough`), preserving whatever protection the
-//   removal rule currently holds without resurrecting cancelled or retired hints.
-// - Skips facet databases (number != 0), requires `shardCount > 0`, and checks
-//   `source.stillOwner` before every mutation.
+// - Queries `publishedThrough()` right before EVERY individual hint create so
+//   hints for commits newly covered by a concurrent partner upload and
+//   reconciliation (including cancellations) are never freshly created after
+//   having been retired (§11).
+// - Skips facet databases (number != 0), requires `shardCount > 0` and a
+//   non-empty `publishedThrough` callback, and checks `source.stillOwner`
+//   before every mutation.
 kj::Promise<bool> publishHintsBeforeUpload(HintStore&, const AlarmSource&, Shard,
-    Database, Term ownerTerm, uint64_t fileEndCommit, uint64_t alreadyPublishedThrough,
+    Database, Term ownerTerm, uint64_t fileEndCommit,
+    std::function<uint64_t()> publishedThrough,
     std::vector<AlarmCommit> alarmSets, uint32_t shardCount);
 
 // Before OPEN write under the successor's term, commit 0, due 0 for each
@@ -155,9 +187,10 @@ kj::Promise<void> markDue(HintStore&, Shard, Term successor, std::vector<Databas
     size_t maxInFlight = MARK_DUE_MAX_IN_FLIGHT);
 
 // Resumable bounded-page scan over `alarms/` for one shard (§§11, 12).
-// Processes up to `maxPages` pages per call, returning a cursor when more pages
-// remain so arbitrarily long runs of unknown names never starve due alarms.
-kj::Promise<WakeScanCursor> wakeDuePage(HintStore&, AlarmSource&, Shard, Term,
+// Processes up to `maxPages` pages per call, returning both the resumable
+// cursor and any saved per-object open/reconcile error so callers can advance
+// past failing objects on the next pass without losing pending objects.
+kj::Promise<WakePageResult> wakeDuePage(HintStore&, AlarmSource&, Shard, Term,
     uint64_t nowUnixMs, uint32_t shardCount, WakeScanCursor cursor = {},
     size_t maxPages = DEFAULT_WAKE_SCAN_PAGE_BUDGET);
 
@@ -223,14 +256,14 @@ kj::Promise<bool> publishLocator(LocatorStore&, HintStore&, AlarmSource&, AlarmL
     std::function<kj::Promise<std::optional<TermOwner>>(Shard, Term)> readTermOwner);
 
 // Incrementally scans lost or released owners under alarm-wake/by-owner/
-// (skipping healthy live owners via delimiter listing) and delivers each
-// candidate to `onCandidate` before fetching the next page. Isolates per-owner
-// listing errors and candidate failures so one failing owner never blocks
-// discovery of other owners on the same root page; propagates the first saved
-// error at the end so an incomplete pass is never reported complete.
+// (skipping healthy live owners via delimiter listing) and synchronously hands
+// each candidate to `scheduleTakeover` WITHOUT awaiting takeover completion,
+// so a takeover waiting on a missing partner for tenant A (§6.3) never blocks
+// discovering and scheduling tenant B's locators. Isolates per-owner listing
+// errors and scheduler exceptions; propagates the first saved error at the end.
 kj::Promise<void> discoverLostOwnerLocators(LocatorStore&,
     std::function<bool(const std::string& nodeId, uint64_t memberEpoch)> shouldScanOwner,
-    std::function<kj::Promise<void>(AlarmLocator)> onCandidate);
+    std::function<void(AlarmLocator)> scheduleTakeover);
 
 // Retires obsolete lower-term locators for `shard` ONLY after confirming ALL of:
 // (a) `currentTerm` is confirmed OPEN via `confirmTermOpen`,

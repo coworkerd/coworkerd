@@ -18,7 +18,8 @@ namespace {
 // Exact-repeat sliding window for ContinuationGuard; cycles longer than this
 // window are still detected in O(1) memory via Brent's cycle detector so
 // legitimate sparse listings of arbitrarily many pages never hit a hard cap.
-constexpr size_t CONTINUATION_EXACT_WINDOW = 1024;
+constexpr size_t CONTINUATION_EXACT_WINDOW = 4096;
+constexpr size_t LATEST_CONTINUATION_EXACT_WINDOW = 65536;
 
 void validateReadTerm(Term term) {
   if (term.generation == 0 || term.number == 0) {
@@ -141,19 +142,25 @@ kj::Promise<void> createWorker(HintStore& store, const std::vector<AlarmHint>& h
 
 class ObjectHintStore final: public HintStore {
 public:
-  ObjectHintStore(ObjectStore& store, std::string formatBody, std::function<bool()> leaseValid)
-      : store(store), formatBody(std::move(formatBody)), leaseValid(std::move(leaseValid)) {
+  ObjectHintStore(ObjectStore& store, std::string formatBody, std::function<bool()> leaseValid,
+      uint32_t shardCount, std::shared_ptr<NamespaceRevocations> revocations)
+      : store(store),
+        formatBody(std::move(formatBody)),
+        leaseValid(std::move(leaseValid)),
+        shardCount(shardCount),
+        revocations(revocations ? std::move(revocations) : std::make_shared<NamespaceRevocations>()) {
     if (this->formatBody.empty()) {
       throw std::invalid_argument("alarm hint format body must not be empty");
     }
     validateLeaseCallback(this->leaseValid);
+    validateShardCount(this->shardCount);
   }
 
   kj::Promise<void> createOnce(AlarmHint hint) override {
-    validateWriteTerm(hint.term);
+    validateWriteHint(hint, shardCount);
     const auto hintKey = key(hint);
     requireLease("create alarm hint");
-    if (observedDeletedNamespaces.contains(hint.shard.namespaceId)) {
+    if (revocations->isNamespaceDeleted(hint.shard.namespaceId)) {
       failStorage("namespace deletion observed; refusing hint write");
     }
     CreateResult result{};
@@ -189,6 +196,7 @@ public:
 
   kj::Promise<ObjectListingPage> listObject(Shard shard, std::string objectId,
       std::string continuation) override {
+    validateObjectOnShard(shard, Object{shard.namespaceId, objectId}, shardCount);
     co_return co_await store.listPage(alarmsPrefix(shard, objectId), 1000, std::move(continuation));
   }
 
@@ -196,16 +204,19 @@ public:
     validateShard(shard);
     validateReadTerm(term);
     if (co_await store.exists(state::key(state::NamespaceKey{shard.namespaceId, true}))) {
-      observedDeletedNamespaces.insert(shard.namespaceId);
+      revocations->revokeNamespaceDeleted(shard.namespaceId);
       co_return false;
     }
     const auto ownKey = key(EpochKey{shard, term.number, EpochKey::TERM});
-    if (!co_await store.exists(ownKey)) co_return false;
+    if (!co_await store.exists(ownKey)) {
+      revocations->revokeTerm(shard, term);
+      co_return false;
+    }
 
     const auto prefix = epochsPrefix(shard);
     std::string token;
     std::string startAfter = ownKey;
-    ContinuationGuard guard("shard epoch listing");
+    ContinuationGuard guard("shard epoch listing", LATEST_CONTINUATION_EXACT_WINDOW);
     while (true) {
       auto page = co_await store.listPage(prefix, 1000, token, "", startAfter);
       // Validate continuation progress BEFORE returning false on a higher epoch
@@ -215,7 +226,10 @@ public:
         const auto parsed = parseKey(entry.key);
         if (!parsed) continue;
         if (const auto* epoch = std::get_if<EpochKey>(&*parsed)) {
-          if (epoch->shard == shard && epoch->number > term.number) co_return false;
+          if (epoch->shard == shard && epoch->number > term.number) {
+            revocations->revokeTerm(shard, term);
+            co_return false;
+          }
         }
       }
       if (page.nextToken.empty()) break;
@@ -227,16 +241,17 @@ public:
 
   kj::Promise<void> remove(AlarmHint hint) override {
     validateReadTerm(hint.term);
+    validateObjectOnShard(hint.shard, Object{hint.shard.namespaceId, hint.objectId}, shardCount);
     const auto hintKey = key(hint);
     requireLease("remove alarm hint");
-    if (observedDeletedNamespaces.contains(hint.shard.namespaceId)) {
+    if (revocations->isNamespaceDeleted(hint.shard.namespaceId)) {
       failStorage("namespace deletion observed; refusing hint delete");
     }
     (void)co_await store.remove(hintKey);
   }
 
   bool namespaceDeleted(const std::string& namespaceId) const override {
-    return observedDeletedNamespaces.contains(namespaceId);
+    return revocations->isNamespaceDeleted(namespaceId);
   }
 
 private:
@@ -249,7 +264,8 @@ private:
   ObjectStore& store;
   std::string formatBody;
   std::function<bool()> leaseValid;
-  std::set<std::string> observedDeletedNamespaces;
+  uint32_t shardCount;
+  std::shared_ptr<NamespaceRevocations> revocations;
 };
 
 class ObjectLocatorStore final: public LocatorStore {
@@ -588,6 +604,27 @@ kj::Promise<WakeScanCursor> wakeDuePageImpl(HintStore& store, AlarmSource& sourc
 
 }  // namespace
 
+void NamespaceRevocations::revokeNamespaceDeleted(const std::string& namespaceId) {
+  std::lock_guard lock(mutex);
+  deletedNamespaces.insert(namespaceId);
+}
+
+void NamespaceRevocations::revokeTerm(const Shard& shard, Term term) {
+  std::lock_guard lock(mutex);
+  revokedTerms.emplace(shard.namespaceId, shard.number, term.generation, term.number);
+}
+
+bool NamespaceRevocations::isNamespaceDeleted(const std::string& namespaceId) const {
+  std::lock_guard lock(mutex);
+  return deletedNamespaces.contains(namespaceId);
+}
+
+bool NamespaceRevocations::isRevoked(const Shard& shard, Term term) const {
+  std::lock_guard lock(mutex);
+  return deletedNamespaces.contains(shard.namespaceId) ||
+      revokedTerms.contains(std::make_tuple(shard.namespaceId, shard.number, term.generation, term.number));
+}
+
 kj::Promise<ObjectListingPage> HintStore::listObject(Shard shard, std::string,
     std::string continuation) {
   return list(std::move(shard), std::move(continuation));
@@ -605,8 +642,10 @@ bool objectOnShard(const Object& object, const Shard& shard, uint32_t shardCount
 }
 
 std::unique_ptr<HintStore> makeHintStore(ObjectStore& store, std::string formatBody,
-    std::function<bool()> leaseValid) {
-  return std::make_unique<ObjectHintStore>(store, std::move(formatBody), std::move(leaseValid));
+    std::function<bool()> leaseValid, uint32_t shardCount,
+    std::shared_ptr<NamespaceRevocations> revocations) {
+  return std::make_unique<ObjectHintStore>(store, std::move(formatBody), std::move(leaseValid),
+      shardCount, std::move(revocations));
 }
 
 kj::Promise<void> publishHint(HintStore& store, AlarmHint hint, uint32_t shardCount,
@@ -646,24 +685,28 @@ kj::Promise<void> publishPartnerHint(HintStore& store, Shard shard, Database dat
 
 kj::Promise<bool> publishHintsBeforeUpload(HintStore& store, const AlarmSource& source,
     Shard shard, Database database, Term ownerTerm, uint64_t fileEndCommit,
-    uint64_t alreadyPublishedThrough, std::vector<AlarmCommit> alarmSets, uint32_t shardCount) {
+    std::function<uint64_t()> publishedThrough,
+    std::vector<AlarmCommit> alarmSets, uint32_t shardCount) {
   validateShard(shard);
   validateWriteTerm(ownerTerm);
   validateShardCount(shardCount);
+  if (!publishedThrough) {
+    throw std::invalid_argument("publishHintsBeforeUpload requires a non-empty publishedThrough callback");
+  }
   if (store.namespaceDeleted(shard.namespaceId) || !source.stillOwner(shard, ownerTerm)) {
     co_return false;
   }
   if (database.number != 0) co_return true;
   validateObjectOnShard(shard, database.object, shardCount);
 
-  // Only write hints for alarm-setting commits newly covered by this file
-  // (alreadyPublishedThrough < commit <= fileEndCommit). Replacing files for
-  // already-published history preserves whatever protection the removal rule
-  // currently keeps and never reconstructs retired or cancelled hints (§11).
+  // Refresh live `publishedThrough()` right before EVERY individual hint create
+  // so commits covered and reconciled concurrently (e.g., by a partner upload
+  // and subsequent cancellation reconciliation) are never freshly created after
+  // retirement (§11).
   const std::string objectId = database.object.objectId;
   std::set<std::tuple<uint32_t, uint64_t, uint64_t, uint64_t>> published;
   for (const auto& set : alarmSets) {
-    if (set.commit > fileEndCommit || set.commit <= alreadyPublishedThrough) continue;
+    if (set.commit > fileEndCommit) continue;
     validateWriteTerm(set.term);
     if (set.term > ownerTerm) {
       throw std::invalid_argument("alarm commit term exceeds owner term");
@@ -673,6 +716,8 @@ kj::Promise<bool> publishHintsBeforeUpload(HintStore& store, const AlarmSource& 
     if (store.namespaceDeleted(shard.namespaceId) || !source.stillOwner(shard, ownerTerm)) {
       co_return false;
     }
+    // Refresh live coverage right before issuing each createOnce (§11).
+    if (set.commit <= publishedThrough()) continue;
     co_await store.createOnce(AlarmHint{shard, objectId, set.term, set.commit, set.dueUnixMs});
   }
 
@@ -708,15 +753,12 @@ kj::Promise<void> markDue(HintStore& store, Shard shard, Term successor,
   co_await kj::joinPromisesFailFast(builder.finish());
 }
 
-kj::Promise<WakeScanCursor> wakeDuePage(HintStore& store, AlarmSource& source, Shard shard,
+kj::Promise<WakePageResult> wakeDuePage(HintStore& store, AlarmSource& source, Shard shard,
     Term term, uint64_t nowUnixMs, uint32_t shardCount, WakeScanCursor cursor, size_t maxPages) {
   kj::Maybe<kj::Exception> error;
   auto nextCursor = co_await wakeDuePageImpl(store, source, std::move(shard), term, nowUnixMs,
       shardCount, std::move(cursor), maxPages, error);
-  KJ_IF_SOME(err, error) {
-    kj::throwFatalException(kj::mv(err));
-  }
-  co_return nextCursor;
+  co_return WakePageResult{std::move(nextCursor), kj::mv(error)};
 }
 
 kj::Promise<void> wakeDue(HintStore& store, AlarmSource& source, Shard shard, Term term,
@@ -787,8 +829,8 @@ kj::Promise<bool> publishLocator(LocatorStore& locStore, HintStore& hintStore,
 
 kj::Promise<void> discoverLostOwnerLocators(LocatorStore& store,
     std::function<bool(const std::string& nodeId, uint64_t memberEpoch)> shouldScanOwner,
-    std::function<kj::Promise<void>(AlarmLocator)> onCandidate) {
-  if (!shouldScanOwner || !onCandidate) {
+    std::function<void(AlarmLocator)> scheduleTakeover) {
+  if (!shouldScanOwner || !scheduleTakeover) {
     throw std::invalid_argument("discoverLostOwnerLocators requires non-empty callbacks");
   }
   const std::string root = alarmWakePrefix();
@@ -796,23 +838,27 @@ kj::Promise<void> discoverLostOwnerLocators(LocatorStore& store,
   ContinuationGuard rootGuard("alarm locator owner listing");
   kj::Maybe<kj::Exception> firstError;
 
+  auto dispatchCandidate = [&](const AlarmLocator& locator) {
+    if (!shouldScanOwner(locator.nodeId, locator.memberEpoch)) return;
+    try {
+      // Schedule takeover independently without awaiting it so a shard waiting
+      // on a missing partner (§6.3) never blocks discovering later locators.
+      scheduleTakeover(locator);
+    } catch (...) {
+      if (firstError == kj::none) firstError = kj::getCaughtExceptionAsKj();
+    }
+  };
+
   while (true) {
     auto rootPage = co_await store.listLocators(root, rootToken, "/");
     rootGuard.observe(rootPage.nextToken);
 
-    // Handle any direct objects if a fake ignores delimiter and returns flat keys,
-    // isolating individual candidate failures so later candidates still run.
+    // Handle any direct objects if a fake ignores delimiter and returns flat keys.
     for (const auto& entry : rootPage.objects) {
       const auto parsed = parseKey(entry.key);
       if (!parsed) continue;
-      const auto* locator = std::get_if<AlarmLocator>(&*parsed);
-      if (!locator) continue;
-      if (shouldScanOwner(locator->nodeId, locator->memberEpoch)) {
-        try {
-          co_await onCandidate(*locator);
-        } catch (...) {
-          if (firstError == kj::none) firstError = kj::getCaughtExceptionAsKj();
-        }
+      if (const auto* locator = std::get_if<AlarmLocator>(&*parsed)) {
+        dispatchCandidate(*locator);
       }
     }
 
@@ -833,14 +879,8 @@ kj::Promise<void> discoverLostOwnerLocators(LocatorStore& store,
           for (const auto& entry : epochPage.objects) {
             const auto parsed = parseKey(entry.key);
             if (!parsed) continue;
-            const auto* locator = std::get_if<AlarmLocator>(&*parsed);
-            if (!locator) continue;
-            if (shouldScanOwner(locator->nodeId, locator->memberEpoch)) {
-              try {
-                co_await onCandidate(*locator);
-              } catch (...) {
-                if (firstError == kj::none) firstError = kj::getCaughtExceptionAsKj();
-              }
+            if (const auto* locator = std::get_if<AlarmLocator>(&*parsed)) {
+              dispatchCandidate(*locator);
             }
           }
 
@@ -859,8 +899,8 @@ kj::Promise<void> discoverLostOwnerLocators(LocatorStore& store,
             }
             if (!shouldScanOwner(nodeId, memberEpoch)) continue;
 
-            // Isolate each epoch's locator listing and deliver every candidate
-            // incrementally BEFORE fetching the next page.
+            // Isolate each epoch's locator listing and schedule every candidate
+            // independently BEFORE fetching the next page.
             try {
               std::string locToken;
               ContinuationGuard locGuard("alarm locator scan");
@@ -870,14 +910,8 @@ kj::Promise<void> discoverLostOwnerLocators(LocatorStore& store,
                 for (const auto& entry : locPage.objects) {
                   const auto parsed = parseKey(entry.key);
                   if (!parsed) continue;
-                  const auto* locator = std::get_if<AlarmLocator>(&*parsed);
-                  if (!locator) continue;
-                  if (shouldScanOwner(locator->nodeId, locator->memberEpoch)) {
-                    try {
-                      co_await onCandidate(*locator);
-                    } catch (...) {
-                      if (firstError == kj::none) firstError = kj::getCaughtExceptionAsKj();
-                    }
+                  if (const auto* locator = std::get_if<AlarmLocator>(&*parsed)) {
+                    dispatchCandidate(*locator);
                   }
                 }
                 if (locPage.nextToken.empty()) break;
