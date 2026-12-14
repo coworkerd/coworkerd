@@ -14,6 +14,7 @@
 #include <array>
 #include <cctype>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <iostream>
 #include <map>
@@ -31,11 +32,12 @@ namespace {
 using namespace coworkerd;
 using namespace coworkerd::data;
 
-// Compile-time interface enforcement (Review Items 1, 5, 24):
+// Compile-time interface enforcement (Review Items 1, 5, 21, 24):
 // - No public unchecked mutation method on RetirementStore.
 // - WriteToken cannot be constructed, copied or moved by external callers.
 // - markReplaced requires an explicit term number (no default 0).
 // - makeRetirementStore uses the fixed 1,000-key membership listing page size.
+// - NodeRegistrationGate and ShardWaitTracker require VoluntaryDepartureStore&.
 template <typename S>
 concept HasUncheckedCreateOnce = requires(S& s, Retirement r) { s.createOnce(r); };
 template <typename S>
@@ -58,6 +60,10 @@ static_assert(!std::is_copy_constructible_v<RetirementStore::WriteToken>);
 static_assert(!std::is_move_constructible_v<RetirementStore::WriteToken>);
 static_assert(!HasUnnumberedMarkReplaced<ShardWaitTracker>);
 static_assert(!HasCustomPageSizeStore<ObjectStore>);
+static_assert(!std::is_constructible_v<NodeRegistrationGate,
+    std::string, std::string, RetirementStore&, state::NodeDirectory&>);
+static_assert(!std::is_default_constructible_v<ShardWaitTracker>);
+static_assert(!std::is_constructible_v<ShardWaitTracker, std::string>);
 
 const std::string NS1(64, 'a');
 const std::string NS2(64, 'b');
@@ -139,7 +145,7 @@ capnp::JsonValue::Reader parseJson(capnp::MallocMessageBuilder& msg, std::string
 
 // ---------------------------------------------------------------------------
 // Controllable in-memory fakes for RetirementStore, VoluntaryDepartureStore,
-// NodeDirectory, EpochPublisher, and NodeExclusion
+// VoluntaryDepartureIO, NodeDirectory, EpochPublisher, and NodeExclusion
 // ---------------------------------------------------------------------------
 class FakeRetirementStore final : public RetirementStore {
 public:
@@ -156,6 +162,7 @@ public:
   bool failNextRetiredReadOnce = false;
   bool failRemoveMembership = false;
   bool failRemoveDurableUsage = false;
+  uint32_t retiredCalls = 0;
 
   // Pending delayed write that survived a caller timeout before persistence (Item 11 / 12)
   std::optional<Retirement> delayedInFlightCreate;
@@ -196,7 +203,6 @@ public:
     hourlyUsageFiles[nodeId].insert(state::key(state::HourlyUsageKey{nodeId, "2026-12-14T06"}));
   }
 
-  // Lands a previously timed-out in-flight createOnce into the bucket (Item 11 / 12).
   void commitDelayedCreate() {
     check(delayedInFlightCreate.has_value(), "no delayed in-flight create to commit");
     auto req = std::move(*delayedInFlightCreate);
@@ -235,13 +241,12 @@ public:
   }
 
   kj::Promise<bool> retired(std::string nodeId) override {
+    ++retiredCalls;
     if (failNextRetiredReadOnce) {
       failNextRetiredReadOnce = false;
       failStorage("simulated one-shot retirement lookup error for " + nodeId);
     }
     if (failRetiredRead) failStorage("simulated retirement lookup error for " + nodeId);
-    // Capture the lookup answer BEFORE suspending delivery so we can simulate
-    // a delayed negative lookup across suspension, retirement and exclusion release.
     bool result = retiredRecords.contains(nodeId);
     KJ_IF_SOME(gate, suspendNextRetiredResult) {
       auto p = kj::mv(gate);
@@ -336,26 +341,152 @@ protected:
   }
 };
 
+// Serialized per-node in-memory VoluntaryDepartureStore with fault injection and
+// suspension hooks for testing Items 4, 21, 25, 26, 27, 28.
 class FakeVoluntaryDepartureStore final : public VoluntaryDepartureStore {
 public:
   std::map<std::string, VoluntaryDepartureState> persisted;
-  bool failNextSave = false;
+  bool failNextUpdate = false;
   uint32_t saveCount = 0;
   uint32_t loadCount = 0;
 
-  kj::Promise<std::optional<VoluntaryDepartureState>> load(std::string nodeId) override {
-    ++loadCount;
-    if (auto it = persisted.find(nodeId); it != persisted.end()) co_return it->second;
-    co_return std::nullopt;
+  kj::Maybe<kj::Promise<void>> suspendNextLoad;
+  kj::Maybe<kj::Own<kj::PromiseFulfiller<void>>> onLoadSuspended;
+  kj::Maybe<kj::Promise<void>> suspendNextUpdate;
+  kj::Maybe<kj::Own<kj::PromiseFulfiller<void>>> onUpdateSuspended;
+
+  ~FakeVoluntaryDepartureStore() noexcept override {
+    try {
+      suspendNextLoad = kj::none;
+      onLoadSuspended = kj::none;
+      suspendNextUpdate = kj::none;
+      onUpdateSuspended = kj::none;
+      nodeLocks.clear();
+    } catch (...) {}
   }
 
-  kj::Promise<void> save(std::string nodeId, VoluntaryDepartureState state) override {
-    if (failNextSave) {
-      failNextSave = false;
+  kj::Promise<std::optional<VoluntaryDepartureState>> load(std::string nodeId) override {
+    ++loadCount;
+    std::optional<VoluntaryDepartureState> snapshot;
+    if (auto it = persisted.find(nodeId); it != persisted.end()) snapshot = it->second;
+    KJ_IF_SOME(gate, suspendNextLoad) {
+      auto p = kj::mv(gate);
+      suspendNextLoad = kj::none;
+      KJ_IF_SOME(sig, onLoadSuspended) {
+        auto f = kj::mv(sig);
+        onLoadSuspended = kj::none;
+        f->fulfill();
+      }
+      co_await kj::mv(p);
+    }
+    co_return snapshot;
+  }
+
+  kj::Promise<VoluntaryDepartureState> update(
+      std::string nodeId, std::function<void(VoluntaryDepartureState&)> transform) override {
+    auto& lock = nodeLocks[nodeId];
+    while (lock.locked) {
+      auto paf = kj::newPromiseAndFulfiller<void>();
+      lock.waiters.push_back(kj::mv(paf.fulfiller));
+      co_await kj::mv(paf.promise);
+    }
+    lock.locked = true;
+    struct Unlocker {
+      NodeLock* lock;
+      ~Unlocker() {
+        lock->locked = false;
+        while (!lock->waiters.empty()) {
+          auto next = kj::mv(lock->waiters.front());
+          lock->waiters.pop_front();
+          if (next->isWaiting()) {
+            next->fulfill();
+            return;
+          }
+        }
+      }
+    } unlockGuard{&lock};
+
+    VoluntaryDepartureState before;
+    if (auto it = persisted.find(nodeId); it != persisted.end()) before = it->second;
+    VoluntaryDepartureState next = before;
+    transform(next);
+
+    // Enforce monotonic flags on persisted voluntary departure state.
+    if (before.departureIntentPersisted) next.departureIntentPersisted = true;
+    if (before.partnerAppendsClosed) next.partnerAppendsClosed = true;
+    if (before.ownerAdmissionClosed) next.ownerAdmissionClosed = true;
+    if (before.retirementDispatched) next.retirementDispatched = true;
+
+    KJ_IF_SOME(gate, suspendNextUpdate) {
+      auto p = kj::mv(gate);
+      suspendNextUpdate = kj::none;
+      KJ_IF_SOME(sig, onUpdateSuspended) {
+        auto f = kj::mv(sig);
+        onUpdateSuspended = kj::none;
+        f->fulfill();
+      }
+      co_await kj::mv(p);
+    }
+    if (failNextUpdate) {
+      failNextUpdate = false;
       failStorage("simulated local disk flush failure for " + nodeId);
     }
     ++saveCount;
-    persisted[std::move(nodeId)] = std::move(state);
+    persisted[nodeId] = next;
+    co_return next;
+  }
+
+private:
+  struct NodeLock {
+    bool locked = false;
+    std::deque<kj::Own<kj::PromiseFulfiller<void>>> waiters;
+  };
+  std::map<std::string, NodeLock> nodeLocks;
+};
+
+// Real VoluntaryDepartureIO sink observing ACTUAL upload, local reclamation and
+// release attempts (Item 4, Item 26, Item 27).
+class FakeVoluntaryDepartureIO final : public VoluntaryDepartureIO {
+public:
+  std::vector<std::string> uploaded;
+  std::vector<std::string> reclaimed;
+  std::vector<Shard> released;
+  std::string failReclaimFor;
+  kj::Maybe<kj::Promise<void>> suspendNextUpload;
+  kj::Maybe<kj::Own<kj::PromiseFulfiller<void>>> onUploadSuspended;
+
+  ~FakeVoluntaryDepartureIO() noexcept override {
+    try {
+      suspendNextUpload = kj::none;
+      onUploadSuspended = kj::none;
+    } catch (...) {}
+  }
+
+  kj::Promise<void> uploadLiveRecord(std::string recordId) override {
+    uploaded.push_back(recordId);
+    KJ_IF_SOME(gate, suspendNextUpload) {
+      auto p = kj::mv(gate);
+      suspendNextUpload = kj::none;
+      KJ_IF_SOME(sig, onUploadSuspended) {
+        auto f = kj::mv(sig);
+        onUploadSuspended = kj::none;
+        f->fulfill();
+      }
+      co_await kj::mv(p);
+    }
+    co_return;
+  }
+
+  kj::Promise<void> reclaimDeletedDatabase(std::string databaseId) override {
+    if (!failReclaimFor.empty() && databaseId == failReclaimFor) {
+      failStorage("simulated crash during local deleted-database reclamation of " + databaseId);
+    }
+    reclaimed.push_back(std::move(databaseId));
+    co_return;
+  }
+
+  kj::Promise<void> releaseOwnedShard(Shard shard) override {
+    released.push_back(std::move(shard));
     co_return;
   }
 };
@@ -442,7 +573,6 @@ class FakeExclusion final : public NodeExclusion {
 public:
   std::map<std::string, uint64_t> excludedAt;
   std::map<std::string, MembershipView> views;
-  // Optional dynamic derivation from FakeRetirementStore::membershipKeys (Item 12).
   FakeRetirementStore* dynamicStore = nullptr;
   std::map<uint64_t, uint64_t> epochExpiryMs;
   uint64_t dynamicNowMs = 0;
@@ -480,8 +610,6 @@ public:
   }
 };
 
-// Helper to prepare a fully drained persisted voluntary departure state for tests
-// that are focusing on storage/pagination behavior rather than the drain flow itself.
 void seedDrainedVoluntaryState(FakeVoluntaryDepartureStore& depStore, const std::string& nodeId) {
   VoluntaryDepartureState st{};
   st.departureIntentPersisted = true;
@@ -490,8 +618,15 @@ void seedDrainedVoluntaryState(FakeVoluntaryDepartureStore& depStore, const std:
   depStore.persisted[nodeId] = st;
 }
 
+ShardWaitTracker makeRecoveredTracker(
+    const std::string& nodeId, VoluntaryDepartureStore& depStore, kj::WaitScope& ws) {
+  ShardWaitTracker tracker(nodeId, depStore);
+  tracker.recoverAdmissionState().wait(ws);
+  return tracker;
+}
+
 // ---------------------------------------------------------------------------
-// 1. Placement tests (including uppercase 'A' against its numeric shard 682!)
+// 1. Placement tests
 // ---------------------------------------------------------------------------
 void testPlacement() {
   const uint32_t count = 1024;
@@ -508,7 +643,6 @@ void testPlacement() {
   check(!placedOn(Object{NS1, "NOT_HEX"}, Shard{NS1, 0}, 1024), "invalid objectId must return false");
   check(!placedOn(Object{"bad-ns", oid7}, Shard{"bad-ns", 3}, 7), "invalid namespaceId must return false");
 
-  // 0xAAAAAAAAAAAAAAAA % 1024 == 682: lowercase matches shard 682, uppercase must fail on shard 682!
   check(placedOn(Object{NS1, std::string(64, 'a')}, Shard{NS1, 682}, 1024),
       "lowercase 'a' objectId maps to shard 682");
   check(!placedOn(Object{NS1, std::string(64, 'A')}, Shard{NS1, 682}, 1024),
@@ -601,7 +735,7 @@ void testWaitingAndFormatting() {
 }
 
 // ---------------------------------------------------------------------------
-// 3. Retirement JSON codec tests (format 0..2^64-1, repeated unknowns, bounds)
+// 3. Retirement JSON codec tests
 // ---------------------------------------------------------------------------
 void testRetirementCodec() {
   const Retirement r{"node-7.az1", "hardware lost; disk unrecoverable \"rack-4\"\nline2", "ops@example", 1765692000123ULL};
@@ -622,7 +756,6 @@ void testRetirementCodec() {
   Retirement utf8Rec{"n1", std::string("disk failed \x01 \xE6\x95\x85\xE9\x9A\x9C"), "ops-\xE4\xB8\xAD", 77};
   check(decodeRetirement(encodeRetirement(utf8Rec, 1), 1) == utf8Rec, "control+utf8 round-trip");
 
-  // Independent literal 1,024- and 1,025-byte inputs.
   Retirement atBound{"n1", std::string(1024, 'x'), std::string(1024, 'y'), 100};
   check(decodeRetirement(encodeRetirement(atBound, 1), 1) == atBound, "exact 1024-byte text accepted");
   expectInvalidArg([&] {
@@ -703,7 +836,6 @@ void testRetirementCodec() {
 // ---------------------------------------------------------------------------
 void testNoBypassOnPublicRetireNode(kj::WaitScope& ws) {
   const Shard shard{NS1, 1};
-  // B ("node-b") holds the only surviving copy of a confirmed commit and still has a live lease.
   const auto prev = makeTerm(shard, 3, "node-a", 1, {"node-b"}, 1);
   FakeRetirementStore store;
   store.seedNode("node-b", 1);
@@ -711,7 +843,7 @@ void testNoBypassOnPublicRetireNode(kj::WaitScope& ws) {
   exclusion.views["node-b"] = MembershipView{500, {MembershipLease{1, 1000}}, false};
   FakeVoluntaryDepartureStore depStore;
 
-  ShardWaitTracker successor("node-c");
+  auto successor = makeRecoveredTracker("node-c", depStore, ws);
   successor.observeTakeover(prev, Takeover{Takeover::WAITING, 4, 3, 1, 0, {"node-b"}});
 
   const Retirement req{"node-b", "premature", "ops", 500};
@@ -732,7 +864,6 @@ void testNoBypassOnPublicRetireNode(kj::WaitScope& ws) {
     retireNode(store, req, VoluntaryDepartureProof{&depStore}).wait(ws);
   }, "voluntary retirement without persisted departure intent must fail");
 
-  // Even with departure intent persisted, unfinished deleted-database reclamation still refuses.
   VoluntaryDepartureState incomplete{};
   incomplete.departureIntentPersisted = true;
   incomplete.partnerAppendsClosed = true;
@@ -753,7 +884,6 @@ void testNoBypassOnPublicRetireNode(kj::WaitScope& ws) {
 
 // ---------------------------------------------------------------------------
 // 5. Operator prompt, confirmation, lease refresh, retry & cleanup failures
-//    (including failing the post-cleanup lookup inside retireUnreachableNode: Item 17)
 // ---------------------------------------------------------------------------
 void testOperatorConfirmationLeaseExpiryAndCleanupRetry(kj::WaitScope& ws) {
   auto promptNormal = retirementPrompt(RetirementPromptOptions{"node-2", false});
@@ -775,14 +905,12 @@ void testOperatorConfirmationLeaseExpiryAndCleanupRetry(kj::WaitScope& ws) {
 
   const Retirement req{"node-2", "permanent host failure", "operator-alice", 1600};
 
-  // Peer is unreachable with a live lease (expires at 1000). Not excluded yet.
   exclusion.views["node-2"] = MembershipView{500, {MembershipLease{1, 1000}}, false};
   expectKjFailure([&] {
     retireUnreachableNode(store, exclusion, req, OperatorConfirmation{true, true}).wait(ws);
   }, "peer silence without exclusion must refuse");
   check(store.retiredRecords.empty(), "refused without exclusion wrote no record");
 
-  // Refresh the lease BEFORE exclusion (renewed to 1600), then engage exclusion at 700.
   exclusion.views["node-2"] = MembershipView{1000, {MembershipLease{1, 1600}}, false};
   exclusion.excludedAt["node-2"] = 700;
 
@@ -803,7 +931,6 @@ void testOperatorConfirmationLeaseExpiryAndCleanupRetry(kj::WaitScope& ws) {
     retireUnreachableNode(store, exclusion, req, OperatorConfirmation{true, true}).wait(ws);
   }, "zero expiresAtMs lease must fail closed");
 
-  // Renewed lease expires at t=1600.
   exclusion.views["node-2"] = MembershipView{1600, {MembershipLease{1, 1600}}, false};
 
   for (auto conf : {OperatorConfirmation{false, false}, OperatorConfirmation{true, false},
@@ -816,7 +943,7 @@ void testOperatorConfirmationLeaseExpiryAndCleanupRetry(kj::WaitScope& ws) {
       store.durableUsageNodes.contains("node-2"),
       "unconfirmed operator attempts modified nothing");
 
-  // Attempt 1: persist record then lose create reply -> exclusion stays active, no cleanup yet.
+  // Attempt 1: lost create reply after write.
   store.loseCreateReplyAfterWrite = true;
   uint32_t readsBefore = exclusion.membershipReads;
   expectStorageFailure([&] {
@@ -829,7 +956,7 @@ void testOperatorConfirmationLeaseExpiryAndCleanupRetry(kj::WaitScope& ws) {
   check(!store.membershipKeys["node-2"].empty() && store.durableUsageNodes.contains("node-2"),
       "cleanup must not run on uncertain create reply");
 
-  // Attempt 2: interrupt removeMembership -> throws, exclusion stays active, durable-usage & hourly usage kept.
+  // Attempt 2: interrupt removeMembership.
   exclusion.views["node-2"] = MembershipView{1650, {MembershipLease{1, 1600}}, false};
   store.failRemoveMembership = true;
   expectStorageFailure([&] {
@@ -841,7 +968,7 @@ void testOperatorConfirmationLeaseExpiryAndCleanupRetry(kj::WaitScope& ws) {
       store.durableUsageNodes.contains("node-2") && store.hourlyUsageFiles["node-2"].size() == 2,
       "interrupted membership cleanup keeps exclusion and remaining state");
 
-  // Attempt 3: interrupt removeDurableUsage -> membership removed, throws before durable notification.
+  // Attempt 3: interrupt removeDurableUsage.
   exclusion.views["node-2"] = MembershipView{1680, {MembershipLease{1, 1600}}, false};
   store.failRemoveDurableUsage = true;
   expectStorageFailure([&] {
@@ -852,9 +979,7 @@ void testOperatorConfirmationLeaseExpiryAndCleanupRetry(kj::WaitScope& ws) {
       !exclusion.durableNotified.contains("node-2") && store.hourlyUsageFiles["node-2"].size() == 2,
       "interrupted durable-usage cleanup leaves hourly usage intact and keeps exclusion");
 
-  // Attempt 4 (Item 17): fail the post-cleanup mayRegister/retired lookup INSIDE retireUnreachableNode!
-  // Cleanup (removeMembership + removeDurableUsage) completes, then the post-cleanup visibility
-  // lookup fails -> exclusion MUST survive until a retry verifies startup rejects the id!
+  // Attempt 4 (Item 17): fail post-cleanup mayRegister/retired lookup inside retireUnreachableNode.
   exclusion.views["node-2"] = MembershipView{1690, {MembershipLease{1, 1600}}, false};
   store.failNextRetiredReadOnce = true;
   expectStorageFailure([&] {
@@ -868,7 +993,6 @@ void testOperatorConfirmationLeaseExpiryAndCleanupRetry(kj::WaitScope& ws) {
       !exclusion.durableNotified.contains("node-2"),
       "exclusion MUST survive post-cleanup retirement lookup failure before retry");
 
-  // Standalone readers also fail closed with storage error when retired() fails.
   store.failRetiredRead = true;
   expectStorageFailure([&] { (void)mayRegister(store, "node-2").wait(ws); }, "failed retired lookup throws");
   expectStorageFailure([&] {
@@ -876,8 +1000,7 @@ void testOperatorConfirmationLeaseExpiryAndCleanupRetry(kj::WaitScope& ws) {
   }, "failed retired lookup in filterActiveMembers throws");
   store.failRetiredRead = false;
 
-  // Attempt 5: clean retry succeeds, returns original immutable record (unixMs=1600),
-  // verifies mayRegister == false, preserves hourly usage, and only now releases exclusion!
+  // Attempt 5: clean retry returns original immutable record and releases exclusion.
   exclusion.views["node-2"] = MembershipView{1700, {MembershipLease{1, 1600}}, false};
   auto recorded = retireUnreachableNode(store, exclusion,
       Retirement{"node-2", "retry-final", "operator-bob", 1700}, OperatorConfirmation{true, true}).wait(ws);
@@ -899,28 +1022,29 @@ void testOperatorConfirmationLeaseExpiryAndCleanupRetry(kj::WaitScope& ws) {
 
 // ---------------------------------------------------------------------------
 // 6. Delayed retirement (timeout separated from persistence), fenced
-//    publication, atomic activation, and epoch-scoped verification
-//    (Review Items 3, 11, 19, 20)
+//    publication, atomic activation, epoch-scoped verification, and Item 30
+//    (Review Items 3, 11, 19, 20, 30)
 // ---------------------------------------------------------------------------
 void testDelayedRetirementFencedPublicationAndActivation(kj::WaitScope& ws) {
   const Shard shard{NS1, 3};
   const auto prev = makeTerm(shard, 1, "node-1", 1, {"node-2", "node-3"}, 1);  // req=2
 
   // Case A1 (Item 11): True timeout BEFORE persistence under continuous exclusion,
-  // checking exclusion, no publication, and shard refusal at EVERY transition
-  // (in-flight -> after timeout / before persistence -> after delayed persistence -> after retry)!
+  // checking exclusion, no publication, and successor refusal at EVERY transition
+  // (in-flight -> after timeout -> after delayed persistence -> AFTER RETRY -> partner answer)!
   {
     FakeRetirementStore store;
     store.seedNode("node-2", 1);
+    FakeVoluntaryDepartureStore depStore;
     FakeNodeDirectory dir(store);
     FakeEpochPublisher pub(store, dir);
     FakeExclusion exclusion;
     exclusion.excludedAt["node-2"] = 500;
     exclusion.views["node-2"] = MembershipView{1000, {MembershipLease{1, 900}}, false};
 
-    ShardWaitTracker successor("node-3");
+    auto successor = makeRecoveredTracker("node-3", depStore, ws);
     successor.observeTakeover(prev, Takeover{Takeover::WAITING, 2, 1, 2, 0, {"node-2", "node-3"}});
-    ShardWaitTracker ownTracker("node-2");
+    auto ownTracker = makeRecoveredTracker("node-2", depStore, ws);
     const Shard ownedByTwo{NS2, 8};
     ownTracker.observeFirstTerm(ownedByTwo, Takeover{Takeover::OPEN, 1, 0, 0, 0, {}});
 
@@ -957,8 +1081,7 @@ void testDelayedRetirementFencedPublicationAndActivation(kj::WaitScope& ws) {
     check(!store.membershipKeys["node-2"].empty() && store.durableUsageNodes.contains("node-2"),
         "no cleanup ran on timeout");
 
-    // During continuous exclusion, node-2 CANNOT publish epoch 2 or activate!
-    NodeRegistrationGate excludedGate("node-2", "inst-2a", store, dir, &exclusion);
+    NodeRegistrationGate excludedGate("node-2", "inst-2a", store, dir, depStore, &exclusion);
     check(!excludedGate.registerAndActivateEpoch(2, pub).wait(ws) &&
         pub.publishCount == 0 && !excludedGate.activeEpoch().has_value() &&
         !store.listedEpochs("node-2").contains(2),
@@ -976,7 +1099,6 @@ void testDelayedRetirementFencedPublicationAndActivation(kj::WaitScope& ws) {
         "exclusion STILL stays active after delayed persistence until operator retry confirms");
     check(!excludedGate.registerAndActivateEpoch(2, pub).wait(ws) && pub.publishCount == 0,
         "node-2 still cannot register after delayed persistence");
-    // Successor checks shard refusal BEFORE and AFTER observing the newly durable record:
     check(successor.checkRequest(shard).action == ShardRequestAction::WAIT_ERROR &&
         !successor.checkRequest(shard).writesAllowed,
         "successor still refuses writes before polling retirement");
@@ -989,15 +1111,13 @@ void testDelayedRetirementFencedPublicationAndActivation(kj::WaitScope& ws) {
         successor.checkRequest(shard).action == ShardRequestAction::WAIT_ERROR &&
         !successor.checkRequest(shard).writesAllowed,
         "after persistence successor counts node-2 once and STILL refuses writes until node-3 answers");
-    // Node-2 itself observing the delayed durable record stops serving permanently:
     check(ownTracker.applyVerifiedRetirement(store, "node-2").wait(ws) &&
         ownTracker.selfRetired() &&
         ownTracker.checkRequest(ownedByTwo).action == ShardRequestAction::NOT_HELD &&
         !ownTracker.checkRequest(ownedByTwo).writesAllowed,
         "node-2 stops serving permanently once it sees the delayed durable record");
 
-    // Step 4: Operator retries -> confirms single original record, cleans membership & durable usage,
-    // keeps hourly usage, verifies mayRegister == false, and releases exclusion.
+    // Step 4: Operator retries -> confirms single original record, cleans up, releases exclusion.
     exclusion.views["node-2"] = MembershipView{1100, {MembershipLease{1, 900}}, false};
     auto rec = retireNode(store, Retirement{"node-2", "retry", "ops", 1100},
         UnreachableProof{&exclusion, OperatorConfirmation{true, true}}).wait(ws);
@@ -1006,8 +1126,25 @@ void testDelayedRetirementFencedPublicationAndActivation(kj::WaitScope& ws) {
         exclusion.durableNotified.contains("node-2") && !exclusion.excludedSinceMs("node-2").has_value(),
         "retry confirmed single record, cleaned up, kept hourly usage and released exclusion");
 
-    // Even after exclusion is released, a restart attempt for epoch 2 is rejected by startup check!
-    NodeRegistrationGate postReleaseGate("node-2", "inst-2b", store, dir, &exclusion);
+    // Check successor refusal AFTER retry too (Item 11): retirement retry does not
+    // double-count node-2 or waive missing partner node-3!
+    check(successor.applyVerifiedRetirement(store, "node-2").wait(ws),
+        "re-polling verified retirement after retry succeeds idempotently");
+    auto waitAfterRetry = successor.waitingFor(shard);
+    check(waitAfterRetry.has_value() && waitAfterRetry->received == 1 &&
+        waitAfterRetry->missing == std::vector<std::string>{"node-3"} &&
+        !successor.readyToOpen(shard, 2) &&
+        successor.checkRequest(shard).action == ShardRequestAction::WAIT_ERROR &&
+        !successor.checkRequest(shard).writesAllowed,
+        "after retry successor STILL refuses writes until node-3 answers");
+    // Only once node-3 answers does the shard become ready and open!
+    check(successor.recordPartnerAnswer(shard, 2, "node-3", true) &&
+        successor.readyToOpen(shard, 2) && successor.markOpened(shard, 2) &&
+        successor.checkRequest(shard).action == ShardRequestAction::SERVE &&
+        successor.checkRequest(shard).writesAllowed,
+        "successor opens shard only after both retired node-2 and answering node-3");
+
+    NodeRegistrationGate postReleaseGate("node-2", "inst-2b", store, dir, depStore, &exclusion);
     check(!postReleaseGate.registerAndActivateEpoch(2, pub).wait(ws) &&
         pub.publishCount == 0 && !postReleaseGate.activeEpoch().has_value() &&
         postReleaseGate.stoppedForGood(),
@@ -1015,18 +1152,22 @@ void testDelayedRetirementFencedPublicationAndActivation(kj::WaitScope& ws) {
     check(!mayRegister(store, "node-2").wait(ws), "mayRegister stays false");
   }
 
-  // Case A2: Defense-in-depth post-registration check when a concurrent publish
-  // races with a retirement record landing between publish and activation (§12).
+  // Case A2 (Item 11): Publish epoch 2 BEFORE exclusion, pause before post-registration
+  // check, then engage exclusion, verify live epoch 2 refuses retirement, expire BOTH
+  // epoch 1 and epoch 2 leases, retire, and resume post-registration check -> MUST reject!
   {
     FakeRetirementStore store;
     store.seedNode("node-2", 1);
+    FakeVoluntaryDepartureStore depStore;
     FakeNodeDirectory dir(store);
     FakeEpochPublisher pub(store, dir);
     FakeExclusion exclusion;
-    exclusion.excludedAt["node-2"] = 500;
-    exclusion.views["node-2"] = MembershipView{1000, {MembershipLease{1, 900}}, false};
+    exclusion.dynamicStore = &store;
+    exclusion.epochExpiryMs[1] = 900;
+    exclusion.epochExpiryMs[2] = 1050;
 
-    NodeRegistrationGate gate("node-2", "inst-race", store, dir, nullptr);
+    // Step 1: BEFORE exclusion, node-2 publishes epoch 2 and pauses before post-registration check!
+    NodeRegistrationGate gate("node-2", "inst-race", store, dir, depStore, &exclusion);
     auto postRegPause = kj::newPromiseAndFulfiller<void>();
     auto publishObserved = kj::newPromiseAndFulfiller<void>();
     pub.afterPublishHook = [&](const state::NodeRegistration&) -> kj::Promise<void> {
@@ -1035,38 +1176,51 @@ void testDelayedRetirementFencedPublicationAndActivation(kj::WaitScope& ws) {
     };
     auto restartTask = gate.registerAndActivateEpoch(2, pub).eagerlyEvaluate(nullptr);
     publishObserved.promise.wait(ws);
-    check(!gate.activeEpoch().has_value(), "epoch 2 inactive before post-registration check");
+    check(!gate.activeEpoch().has_value() &&
+        store.listedEpochs("node-2") == std::set<uint64_t>{1, 2},
+        "epoch 2 published before exclusion while still inactive");
 
-    // Retirement lands while restartTask is paused right after publish!
-    auto rec = retireNode(store, Retirement{"node-2", "lost", "ops", 1000},
+    // Step 2: Engage exclusion AFTER epoch 2 was published!
+    exclusion.excludedAt["node-2"] = 500;
+    // At t=1000, epoch 1 expired (900) but epoch 2 is STILL LIVE (1050) -> MUST REFUSE!
+    exclusion.dynamicNowMs = 1000;
+    expectKjFailure([&] {
+      (void)retireNode(store, Retirement{"node-2", "too-early", "ops", 1000},
+          UnreachableProof{&exclusion, OperatorConfirmation{true, true}}).wait(ws);
+    }, "retirement must refuse while epoch 2 lease is still live");
+    check(exclusion.lastObservedEpochs == std::set<uint64_t>{1, 2} && store.retiredRecords.empty(),
+        "currentMembership reported both epoch 1 and epoch 2 and refused live epoch 2");
+
+    // Step 3: Expire BOTH leases (t=1100 >= 1050) -> retirement succeeds!
+    exclusion.dynamicNowMs = 1100;
+    auto rec = retireNode(store, Retirement{"node-2", "lost", "ops", 1100},
         UnreachableProof{&exclusion, OperatorConfirmation{true, true}}).wait(ws);
-    check(rec.unixMs == 1000, "retirement succeeded");
+    check(rec.unixMs == 1100 && exclusion.lastObservedEpochs == std::set<uint64_t>{1, 2} &&
+        !store.membershipKeys.contains("node-2"),
+        "retirement succeeded after both epoch 1 and epoch 2 leases expired");
 
+    // Step 4: Resume post-registration check -> MUST reject epoch 2 and stop for good!
     postRegPause.fulfiller->fulfill();
     check(!restartTask.wait(ws) && !gate.activeEpoch().has_value() && gate.stoppedForGood(),
         "post-registration check must reject epoch 2 and stop node-2 for good");
-    // Even if a late epoch-2 entry remains, filterActiveMembers omits node-2.
     store.membershipKeys["node-2"].insert(
         state::key(state::MemberKey{"node-2", 2, state::MemberKey::REGISTRATION}));
     check(filterActiveMembers(store, store.listedMembers()).wait(ws).empty(),
         "retired node ignored despite late epoch 2 membership entry");
   }
 
-  // Case B (Item 3): Delay delivery of a NEGATIVE post-registration lookup for epoch 2 while
-  // the node is suspended; exclude it, let its leases expire, retire it and release exclusion;
-  // then resume the negative lookup. Atomic activateIfCurrent MUST reject activating the retired id!
+  // Case B (Item 3): Delayed negative post-registration lookup -> atomic activateIfCurrent rejects!
   {
     FakeRetirementStore store;
     store.seedNode("node-2", 1);
+    FakeVoluntaryDepartureStore depStore;
     FakeNodeDirectory dir(store);
     FakeEpochPublisher pub(store, dir);
     FakeExclusion exclusion;
 
-    NodeRegistrationGate gate("node-2", "inst-2", store, dir, &exclusion);
+    NodeRegistrationGate gate("node-2", "inst-2", store, dir, depStore, &exclusion);
     auto delayedLookupGate = kj::newPromiseAndFulfiller<void>();
     auto lookupEntered = kj::newPromiseAndFulfiller<void>();
-    // Ensure directory.retired returns false here so we isolate the delayed
-    // store.retired("node-2") lookup racing into atomic directory.activateIfCurrent!
     dir.useDirectoryRetiredOverride = true;
     dir.directoryRetiredOverride = false;
 
@@ -1094,20 +1248,18 @@ void testDelayedRetirementFencedPublicationAndActivation(kj::WaitScope& ws) {
         "atomic activateIfCurrent must prevent activating retired id after delayed negative lookup");
   }
 
-  // Case C (Item 19): Delay delivery of the NEGATIVE PRE-publication lookup; suspend/fence
-  // the node, exclude and retire it, finish cleanup, release exclusion, then resume!
-  // Fenced publication MUST reject publishing any fresh membership record!
+  // Case C (Item 19): Delayed negative PRE-publication lookup -> fenced publication prevents publish!
   {
     FakeRetirementStore store;
     store.seedNode("node-2", 1);
+    FakeVoluntaryDepartureStore depStore;
     FakeNodeDirectory dir(store);
     FakeEpochPublisher pub(store, dir);
     FakeExclusion exclusion;
 
-    NodeRegistrationGate gate("node-2", "inst-prepub", store, dir, &exclusion);
+    NodeRegistrationGate gate("node-2", "inst-prepub", store, dir, depStore, &exclusion);
     auto delayedPrePubGate = kj::newPromiseAndFulfiller<void>();
     auto prePubEntered = kj::newPromiseAndFulfiller<void>();
-    // Arm suspension on the pre-publication mayRegister(store, "node-2") lookup!
     store.suspendNextRetiredResult = kj::mv(delayedPrePubGate.promise);
     store.onRetiredResultSuspended = kj::mv(prePubEntered.fulfiller);
 
@@ -1116,7 +1268,6 @@ void testDelayedRetirementFencedPublicationAndActivation(kj::WaitScope& ws) {
     check(pub.publishCount == 0 && !gate.activeEpoch().has_value(),
         "suspended before publication with zero publishes so far");
 
-    // Suspend/fence node, exclude, wait out leases, retire, finish cleanup, AND release exclusion!
     dir.fenced = true;
     exclusion.excludedAt["node-2"] = 1000;
     exclusion.views["node-2"] = MembershipView{2000, {MembershipLease{1, 1500}}, false};
@@ -1126,7 +1277,6 @@ void testDelayedRetirementFencedPublicationAndActivation(kj::WaitScope& ws) {
         !store.durableUsageNodes.contains("node-2") && !exclusion.excludedSinceMs("node-2").has_value(),
         "retirement and cleanup completed and exclusion released before resuming");
 
-    // Resume the delayed negative (`false`) pre-publication lookup!
     delayedPrePubGate.fulfiller->fulfill();
     bool activated = regTask.wait(ws);
     check(!activated && pub.publishAttempts == 0 && pub.publishCount == 0 &&
@@ -1135,22 +1285,18 @@ void testDelayedRetirementFencedPublicationAndActivation(kj::WaitScope& ws) {
         "fenced publication must prevent even dispatching publish after retirement & cleanup");
   }
 
-  // Case D (Item 20): Publish epoch 2 while epoch 1 remains active; a background
-  // verifyStillActive rejects epoch 1 and pauses on its second lookup; activate
-  // epoch 2, then resume verification -> MUST NOT erase active epoch 2!
+  // Case D (Item 20): Background verifyStillActive rejecting epoch 1 must not erase newer active epoch 2!
   {
     FakeRetirementStore store;
     store.seedNode("node-2", 1);
+    FakeVoluntaryDepartureStore depStore;
     FakeNodeDirectory dir(store);
     FakeEpochPublisher pub(store, dir);
-    NodeRegistrationGate gate("node-2", "inst-2", store, dir);
+    NodeRegistrationGate gate("node-2", "inst-2", store, dir, depStore);
 
-    // Activate epoch 1 first.
     check(gate.registerAndActivateEpoch(1, pub).wait(ws) &&
         gate.activeEpoch() == std::optional<uint64_t>{1}, "epoch 1 activated");
 
-    // Start registering epoch 2: publish epoch 2 (updating dir.bucketNewest to 2)
-    // and pause right after publication while gate.activeEpoch() is STILL 1!
     auto ep2Resume = kj::newPromiseAndFulfiller<void>();
     auto ep2Published = kj::newPromiseAndFulfiller<void>();
     pub.afterPublishHook = [&](const state::NodeRegistration&) -> kj::Promise<void> {
@@ -1164,12 +1310,6 @@ void testDelayedRetirementFencedPublicationAndActivation(kj::WaitScope& ws) {
         dir.bucketNewest == state::NodeRegistration{"node-2", "inst-2", 2},
         "epoch 2 published in bucket while epoch 1 still active");
 
-    // Background verifyStillActive checks epoch 1: first store.retired returns false,
-    // activateIfCurrent(epoch 1) returns false, and the second store.retired lookup PAUSES!
-    // Arm suspension on the SECOND store.retired call by letting the first call finish first:
-    // Wait: first call runs synchronously in FakeRetirementStore until we suspend the second!
-    // We can trigger suspension cleanly by hooking activateIfCurrent? No, we have direct control:
-    // suspend the FIRST retired call, resume it while arming the SECOND!
     auto firstRetGate = kj::newPromiseAndFulfiller<void>();
     auto firstRetEntered = kj::newPromiseAndFulfiller<void>();
     store.suspendNextRetiredResult = kj::mv(firstRetGate.promise);
@@ -1182,16 +1322,13 @@ void testDelayedRetirementFencedPublicationAndActivation(kj::WaitScope& ws) {
     store.suspendNextRetiredResult = kj::mv(secondRetGate.promise);
     store.onRetiredResultSuspended = kj::mv(secondRetEntered.fulfiller);
     firstRetGate.fulfiller->fulfill();
-    // Now verifyTask rejected epoch 1 at activateIfCurrent and paused on its SECOND store.retired lookup!
     secondRetEntered.promise.wait(ws);
     check(!gate.activeEpoch().has_value(), "rejected epoch 1 was cleared immediately");
 
-    // Activate epoch 2 while verifyTask is paused on its second lookup!
     ep2Resume.fulfiller->fulfill();
     check(ep2Task.wait(ws) && gate.activeEpoch() == std::optional<uint64_t>{2},
         "epoch 2 activated while background epoch-1 verification is paused");
 
-    // Resume the paused background epoch-1 verification -> MUST NOT clear epoch 2!
     secondRetGate.fulfiller->fulfill();
     check(!verifyTask.wait(ws), "stale epoch-1 verification returns false");
     check(gate.activeEpoch() == std::optional<uint64_t>{2} && !gate.stoppedForGood(),
@@ -1199,7 +1336,6 @@ void testDelayedRetirementFencedPublicationAndActivation(kj::WaitScope& ws) {
     check(gate.verifyStillActive().wait(ws) && gate.activeEpoch() == std::optional<uint64_t>{2},
         "fresh verifyStillActive succeeds for active epoch 2");
 
-    // Also test pausing on the FIRST lookup while epoch 2 is active and epoch 3 activates!
     auto ep3FirstGate = kj::newPromiseAndFulfiller<void>();
     auto ep3FirstEntered = kj::newPromiseAndFulfiller<void>();
     store.suspendNextRetiredResult = kj::mv(ep3FirstGate.promise);
@@ -1221,6 +1357,7 @@ void testDelayedRetirementFencedPublicationAndActivation(kj::WaitScope& ws) {
     FakeRetirementStore store;
     store.seedNode("node-2", 1);
     store.failCreateBeforeWrite = true;
+    FakeVoluntaryDepartureStore depStore;
     FakeNodeDirectory dir(store);
     FakeEpochPublisher pub(store, dir);
     FakeExclusion exclusion;
@@ -1234,24 +1371,65 @@ void testDelayedRetirementFencedPublicationAndActivation(kj::WaitScope& ws) {
     check(exclusion.excludedSinceMs("node-2") == std::optional<uint64_t>{500},
         "exclusion must stay active when create fails before write");
 
-    NodeRegistrationGate gate("node-2", "inst-c", store, dir, &exclusion);
+    NodeRegistrationGate gate("node-2", "inst-c", store, dir, depStore, &exclusion);
     check(!gate.registerAndActivateEpoch(2, pub).wait(ws) && pub.publishCount == 0,
         "new epoch must not publish or serve during exclusion even before retirement lands");
 
-    ShardWaitTracker tracker("node-3");
+    auto tracker = makeRecoveredTracker("node-3", depStore, ws);
     tracker.observeTakeover(prev, Takeover{Takeover::WAITING, 2, 1, 2, 0, {"node-2", "node-3"}});
     check(!tracker.applyVerifiedRetirement(store, "node-2").wait(ws) && tracker.waitingFor(shard).has_value(),
         "successor keeps waiting without durable record");
   }
+
+  // Case F (Item 30): verifyStillActive skips verification without an active epoch;
+  // newest registration mismatch and directory.retired reject activation after publish.
+  {
+    FakeRetirementStore store;
+    FakeVoluntaryDepartureStore depStore;
+    FakeNodeDirectory dir(store);
+    FakeEpochPublisher pub(store, dir);
+    NodeRegistrationGate gate("node-9", "inst-9", store, dir, depStore);
+
+    uint32_t retiredBefore = store.retiredCalls;
+    uint32_t activateBefore = dir.activateCalls;
+    check(!gate.verifyStillActive().wait(ws) &&
+        store.retiredCalls == retiredBefore && dir.activateCalls == activateBefore,
+        "verifyStillActive skips store/directory checks when no epoch is active");
+
+    // Competing newest registration observed after publish refuses activation before activateIfCurrent.
+    pub.afterPublishHook = [&](const state::NodeRegistration&) -> kj::Promise<void> {
+      dir.bucketNewest = state::NodeRegistration{"node-9", "other-inst", 2};
+      co_return;
+    };
+    check(!gate.registerAndActivateEpoch(1, pub).wait(ws) &&
+        !gate.activeEpoch().has_value() && !gate.stoppedForGood() &&
+        dir.activateCalls == activateBefore,
+        "competing newest registration after publish rejects before activateIfCurrent");
+
+    // Directory reporting retirement after publish stops the node for good.
+    FakeNodeDirectory dir2(store);
+    FakeEpochPublisher pub2(store, dir2);
+    NodeRegistrationGate gate2("node-9", "inst-9b", store, dir2, depStore);
+    pub2.afterPublishHook = [&](const state::NodeRegistration&) -> kj::Promise<void> {
+      dir2.useDirectoryRetiredOverride = true;
+      dir2.directoryRetiredOverride = true;
+      co_return;
+    };
+    check(!gate2.registerAndActivateEpoch(1, pub2).wait(ws) &&
+        !gate2.activeEpoch().has_value() && gate2.stoppedForGood(),
+        "directory retirement after publish stops node for good");
+  }
 }
 
 // ---------------------------------------------------------------------------
-// 7. Voluntary departure: durable deleted-database settlement recovery across
-//    restarts (Item 4) AND persisted departure intent preventing renewed
-//    partnerless shard ownership after crash before bucket persistence (Item 21)
+// 7. Voluntary departure: real VoluntaryDepartureIO upload/reclaim observation
+//    across restarts (Item 4), required admission recovery (Item 21), serialized
+//    recovery/departure (Item 25), serialized concurrent updates/retirement
+//    (Item 26), atomic append-settlement-to-upload recording (Item 27), and
+//    monotonic retirementDispatched across timeouts & later saves (Item 28)
 // ---------------------------------------------------------------------------
 void testVoluntaryRetirementRestartAndDeletedSettlement(kj::WaitScope& ws) {
-  // Planned restart / temporary absence keeps node id usable (epoch 2 activates cleanly).
+  // Planned restart / temporary absence keeps node id usable.
   {
     FakeRetirementStore store;
     store.seedNode("node-5", 1);
@@ -1259,33 +1437,31 @@ void testVoluntaryRetirementRestartAndDeletedSettlement(kj::WaitScope& ws) {
     FakeEpochPublisher pub(store, dir);
     FakeVoluntaryDepartureStore depStore;
 
-    NodeRegistrationGate gate("node-5", "inst-a", store, dir, nullptr, &depStore);
+    NodeRegistrationGate gate("node-5", "inst-a", store, dir, depStore);
     check(gate.registerAndActivateEpoch(2, pub).wait(ws) &&
         gate.activeEpoch() == std::optional<uint64_t>{2} && gate.verifyStillActive().wait(ws),
         "planned restart without departure intent keeps node id usable");
   }
 
-  // Scenario A (Item 4): Real persisted incomplete deleted-namespace settlement,
-  // reloading durable state across MULTIPLE restarts and reclaiming a retained
-  // database list locally WITHOUT uploading deleted data!
+  // Scenario A (Item 4): Observe ACTUAL upload/reclaim/release attempts through
+  // VoluntaryDepartureIO across multiple restarts, verifying deleted databases
+  // are reclaimed locally and NEVER uploaded!
   {
     FakeRetirementStore store;
     store.seedNode("node-5", 1);
     FakeNodeDirectory dir(store);
     FakeEpochPublisher pub(store, dir);
     FakeVoluntaryDepartureStore depStore;
+    FakeVoluntaryDepartureIO io;
     const Retirement req{"node-5", "decommission", "node-5", 2000};
     const Shard liveShard{NS1, 4};
 
-    // Track everything actually uploaded to the bucket (deleted databases must NEVER appear here!).
-    std::set<std::string> uploadedRecords;
-
-    // Activate epoch 2 before voluntary departure begins.
-    NodeRegistrationGate gate("node-5", "inst-a", store, dir, nullptr, &depStore);
+    NodeRegistrationGate gate("node-5", "inst-a", store, dir, depStore);
     check(gate.registerAndActivateEpoch(2, pub).wait(ws), "initial epoch 2 active");
 
-    // Process #1: start voluntary departure with 1 unsettled append, 1 live record,
-    // 1 live owned shard, and 2 retained databases belonging to a deleted namespace.
+    // Process #1: begin departure with 1 admitted append, 1 live record, 1 live shard,
+    // and 1 deleted database; settle append, upload live record, release live shard,
+    // then observe a second deleted namespace database!
     {
       VoluntaryDepartureController ctrl("node-5", depStore);
       check(!ctrl.recovered() && !ctrl.mayAcceptPartnerAppend() &&
@@ -1296,66 +1472,60 @@ void testVoluntaryRetirementRestartAndDeletedSettlement(kj::WaitScope& ws) {
           ctrl.mayOpenOrOwnShard() && ctrl.mayConfirmLocalWrite(),
           "normal operation permitted before departure intent");
 
-      ctrl.beginDeparture(/*unsettledAdmittedAppends=*/1,
+      ctrl.beginDeparture(/*unsettledAdmittedAppends=*/{"app-live-0"},
           /*pendingLiveUploads=*/{"live-db-1"},
           /*retainedDeletedDatabases=*/{"del-ns-db-1"},
           /*liveOwnedShards=*/{liveShard}).wait(ws);
       check(!ctrl.mayAcceptPartnerAppend() && !ctrl.mayOpenOrOwnShard() && !ctrl.mayConfirmLocalWrite(),
           "beginDeparture closes partner appends, shard ownership and local writes");
 
-      // Settle appends, upload ALL live data, and release ALL live owned shards.
-      ctrl.settleAdmittedAppends(0).wait(ws);
-      uploadedRecords.insert("live-db-1");
-      ctrl.markLiveUploadComplete("live-db-1").wait(ws);
-      ctrl.markOwnedShardReleased(liveShard).wait(ws);
+      ctrl.settleAdmittedAppend(SettledAppend{"app-live-0",
+          SettledAppend::Outcome::FLUSHED_LIVE_RECORD, "live-db-from-append"}).wait(ws);
+      ctrl.uploadPendingLiveRecord(io, "live-db-1").wait(ws);
+      ctrl.uploadPendingLiveRecord(io, "live-db-from-append").wait(ws);
+      ctrl.releaseOwnedShard(io, liveShard).wait(ws);
 
-      // Now a namespace is deleted AFTER all live uploads finished, adding a retained
-      // database awaiting local reclamation (Review Item 4 exact order)!
+      // Namespace deleted AFTER all live uploads/releases finished!
       ctrl.recordRetainedDeletedDatabase("del-ns-db-2").wait(ws);
 
-      // All live data is uploaded and released, but retainedDeletedDatabases is non-empty -> MUST REFUSE!
       expectKjFailure([&] {
         (void)ctrl.retire(store, req).wait(ws);
       }, "must refuse retirement while retained deleted-namespace databases await reclamation");
       check(store.retiredRecords.empty(), "no retirement record before deleted settlement completes");
-    }  // Process #1 exits (all in-memory state destroyed!).
+    }  // Process #1 exits!
 
-    // Process #2 (REAL RESTART): reconstruct fresh controller & tracker from persisted depStore!
+    // Process #2 (REAL RESTART #1): drive drain(io) with a crash on del-ns-db-2!
     {
       VoluntaryDepartureController ctrl2("node-5", depStore);
       ctrl2.recover().wait(ws);
-      // Calling beginDeparture() again after restart must NOT clobber persisted retainedDeletedDatabases!
-      ctrl2.beginDeparture().wait(ws);
+      ctrl2.beginDeparture().wait(ws);  // Idempotent: must NOT clobber persisted deleted list!
       check(ctrl2.state().departureIntentPersisted &&
           ctrl2.state().partnerAppendsClosed && ctrl2.state().ownerAdmissionClosed &&
           ctrl2.state().pendingLiveUploads.empty() && ctrl2.state().liveOwnedShards.empty() &&
           ctrl2.state().retainedDeletedDatabases == std::set<std::string>{"del-ns-db-1", "del-ns-db-2"},
           "restarted process reloaded durable departure state and retained deleted database list");
-      check(!ctrl2.mayAcceptPartnerAppend() && !ctrl2.mayOpenOrOwnShard() && !ctrl2.mayConfirmLocalWrite(),
-          "restarted process keeps partner appends and owner admission closed");
 
-      ShardWaitTracker tracker2("node-5");
-      check(tracker2.syncDepartureState(depStore).wait(ws) && tracker2.departureInProgress(),
-          "restarted tracker loads persisted departure intent");
+      auto tracker2 = makeRecoveredTracker("node-5", depStore, ws);
+      check(tracker2.departureInProgress(), "restarted tracker loads persisted departure intent");
       tracker2.observeFirstTerm(Shard{NS2, 1}, Takeover{Takeover::OPEN, 1, 0, 0, 0, {}});
       check(tracker2.checkRequest(Shard{NS2, 1}).action == ShardRequestAction::NOT_HELD &&
           !tracker2.checkRequest(Shard{NS2, 1}).writesAllowed,
           "restarted departing node cannot open new shards");
 
-      // Still refuses retirement after restart while retained deleted databases remain!
       expectKjFailure([&] {
         (void)retireNode(store, req, VoluntaryDepartureProof{&depStore}).wait(ws);
       }, "must still refuse retirement after restart before reclamation completes");
 
-      // Reclaim first deleted database locally (NO upload!).
-      ctrl2.reclaimDeletedDatabase("del-ns-db-1").wait(ws);
-      expectKjFailure([&] {
-        (void)ctrl2.retire(store, req).wait(ws);
-      }, "must still refuse retirement while second deleted database remains");
-    }  // Process #2 crashes/exits after partial reclamation!
+      // Drain reclaims del-ns-db-1 locally, then simulates a crash on del-ns-db-2!
+      io.failReclaimFor = "del-ns-db-2";
+      expectStorageFailure([&] { ctrl2.drain(io).wait(ws); },
+          "crash during second deleted-database reclamation aborts drain");
+      io.failReclaimFor.clear();
+      expectKjFailure([&] { (void)ctrl2.retire(store, req).wait(ws); },
+          "must still refuse retirement while del-ns-db-2 remains");
+    }  // Process #2 crashes/exits!
 
-    // Process #3 (SECOND RESTART): reloads partial reclamation progress, reclaims final
-    // deleted database locally (WITHOUT uploading deleted data), and retires cleanly!
+    // Process #3 (REAL RESTART #2): reloads partial reclamation, finishes drain(io), retires!
     {
       VoluntaryDepartureController ctrl3("node-5", depStore);
       ctrl3.recover().wait(ws);
@@ -1364,9 +1534,15 @@ void testVoluntaryRetirementRestartAndDeletedSettlement(kj::WaitScope& ws) {
       expectKjFailure([&] { (void)ctrl3.retire(store, req).wait(ws); },
           "still refuses while del-ns-db-2 remains");
 
-      ctrl3.reclaimDeletedDatabase("del-ns-db-2").wait(ws);
-      check(uploadedRecords == std::set<std::string>{"live-db-1"},
-          "deleted databases were settled locally without uploading deleted data");
+      ctrl3.drain(io).wait(ws);
+      // Verify ACTUAL observed VoluntaryDepartureIO calls: deleted databases were
+      // reclaimed locally and NEVER passed to uploadLiveRecord!
+      check((io.uploaded == std::vector<std::string>{"live-db-1", "live-db-from-append"}),
+          "VoluntaryDepartureIO must observe uploads ONLY for live records, NEVER deleted databases");
+      check((io.reclaimed == std::vector<std::string>{"del-ns-db-1", "del-ns-db-2"}),
+          "VoluntaryDepartureIO observed local reclamation of both deleted databases");
+      check((io.released == std::vector<Shard>{liveShard}),
+          "VoluntaryDepartureIO observed release of live shard");
 
       auto rec = ctrl3.retire(store, req).wait(ws);
       check(rec == req && !store.deletedBeforeRetirement &&
@@ -1375,16 +1551,15 @@ void testVoluntaryRetirementRestartAndDeletedSettlement(kj::WaitScope& ws) {
           "voluntary retirement succeeded after durable deleted-data reclamation and cleaned up in order");
     }
 
-    // Node seeing its own retirement stops for good and id cannot be reused.
     check(!gate.verifyStillActive().wait(ws) && gate.stoppedForGood() && !gate.activeEpoch().has_value(),
         "retired node stops for good when it reads its own record");
     check(!mayRegister(store, "node-5").wait(ws), "retired id cannot be reused");
   }
 
-  // Scenario B (Item 21): A drains, persists departure intent, dispatches voluntary
-  // retirement and CRASHES before bucket persistence; A restarts against an ABSENT
-  // retirement record -> MUST NOT open a partnerless shard, confirm a local write,
-  // or publish a new epoch before the in-flight retirement lands!
+  // Scenario B (Item 21): A drains, persists dispatch, CRASHES before bucket persistence,
+  // restarts against an ABSENT record -> fresh tracker BEFORE recoverAdmissionState() AND
+  // AFTER recoverAdmissionState() refuses OPEN on partnerless shard, and NodeRegistrationGate
+  // (which requires VoluntaryDepartureStore&) refuses registering a new epoch!
   {
     FakeRetirementStore store;
     store.seedNode("node-a", 1);
@@ -1392,14 +1567,12 @@ void testVoluntaryRetirementRestartAndDeletedSettlement(kj::WaitScope& ws) {
     const Retirement reqA{"node-a", "voluntary-exit", "node-a", 3000};
     const Shard partnerlessShard{NS1, 19};
 
-    // Process #1: drain cleanly.
     {
       VoluntaryDepartureController ctrlA("node-a", depStore);
       ctrlA.recover().wait(ws);
       ctrlA.beginDeparture().wait(ws);
 
-      // If persisting retirementDispatched fails before dispatch, createOnce MUST NOT be sent!
-      depStore.failNextSave = true;
+      depStore.failNextUpdate = true;
       expectStorageFailure([&] {
         (void)retireNode(store, reqA, VoluntaryDepartureProof{&depStore}).wait(ws);
       }, "disk flush failure before dispatch must abort before createOnce");
@@ -1407,7 +1580,6 @@ void testVoluntaryRetirementRestartAndDeletedSettlement(kj::WaitScope& ws) {
           "createOnce was never dispatched when retirementDispatched flush failed");
     }
 
-    // Dispatch voluntary retirement with createOnce suspended in flight (NOT yet in bucket!).
     auto createGate = kj::newPromiseAndFulfiller<void>();
     auto createEntered = kj::newPromiseAndFulfiller<void>();
     store.suspendNextCreate = kj::mv(createGate.promise);
@@ -1416,8 +1588,6 @@ void testVoluntaryRetirementRestartAndDeletedSettlement(kj::WaitScope& ws) {
         .eagerlyEvaluate(nullptr);
     createEntered.promise.wait(ws);
 
-    // Verify departure intent & retirementDispatched are durable BEFORE bucket persistence,
-    // while cluster/retired-nodes/node-a is STILL ABSENT from the bucket!
     check(depStore.persisted["node-a"].departureIntentPersisted &&
         depStore.persisted["node-a"].ownerAdmissionClosed &&
         depStore.persisted["node-a"].retirementDispatched,
@@ -1425,55 +1595,48 @@ void testVoluntaryRetirementRestartAndDeletedSettlement(kj::WaitScope& ws) {
     check(!store.retiredRecords.contains("node-a") && mayRegister(store, "node-a").wait(ws),
         "retirement record is still absent in bucket while createOnce is in flight");
 
-    // Process #2 (CRASH & RESTART against ABSENT bucket record!):
+    // Process #2 (CRASH & RESTART against ABSENT bucket record):
     {
-      VoluntaryDepartureController restartedCtrl("node-a", depStore);
-      restartedCtrl.recover().wait(ws);
-      check(!restartedCtrl.mayAcceptPartnerAppend() &&
-          !restartedCtrl.mayOpenOrOwnShard() &&
-          !restartedCtrl.mayConfirmLocalWrite(),
-          "restarted node refuses partner appends, shard ownership and local writes against absent record");
+      // 1. Fresh ShardWaitTracker BEFORE calling recoverAdmissionState() MUST refuse OPEN!
+      ShardWaitTracker freshTracker("node-a", depStore);
+      check(!freshTracker.admissionRecovered(), "fresh tracker starts unrecovered");
+      freshTracker.observeFirstTerm(partnerlessShard, Takeover{Takeover::OPEN, 1, 0, 0, 0, {}});
+      check(freshTracker.checkRequest(partnerlessShard).action == ShardRequestAction::NOT_HELD &&
+          !freshTracker.checkRequest(partnerlessShard).writesAllowed &&
+          freshTracker.retainedShardHistoryCount() == 0,
+          "unrecovered fresh tracker MUST refuse OPEN on partnerless shard before synchronization");
 
-      ShardWaitTracker restartedTracker("node-a");
-      check(restartedTracker.syncDepartureState(depStore).wait(ws) &&
-          restartedTracker.departureInProgress(),
-          "restarted tracker loads persisted departure intent");
-
-      // Attempt to open a partnerless shard (both first-term and takeover) -> MUST BE REFUSED!
-      restartedTracker.observeFirstTerm(partnerlessShard, Takeover{Takeover::OPEN, 1, 0, 0, 0, {}});
-      check(restartedTracker.checkRequest(partnerlessShard).action == ShardRequestAction::NOT_HELD &&
-          !restartedTracker.checkRequest(partnerlessShard).writesAllowed &&
-          restartedTracker.retainedShardHistoryCount() == 0,
-          "restarted departing node cannot open or record a partnerless first-term shard");
+      // 2. AFTER calling recoverAdmissionState(), persisted departure intent keeps it closed!
+      freshTracker.recoverAdmissionState().wait(ws);
+      check(freshTracker.admissionRecovered() && freshTracker.departureInProgress(),
+          "recovered tracker loaded persisted departure intent");
+      freshTracker.observeFirstTerm(partnerlessShard, Takeover{Takeover::OPEN, 1, 0, 0, 0, {}});
       auto solePrev = makeTerm(partnerlessShard, 1, "node-a", 1, {}, 0);
-      auto waitAttempt = restartedTracker.observeTakeover(solePrev,
+      auto waitAttempt = freshTracker.observeTakeover(solePrev,
           Takeover{Takeover::WAITING, 2, 1, 1, 0, {"node-a"}});
-      restartedTracker.observeTakeover(solePrev, Takeover{Takeover::OPEN, 2, 1, 0, 0, {}});
-      check(!waitAttempt.has_value() && restartedTracker.allWaiting().empty() &&
-          restartedTracker.retainedShardHistoryCount() == 0 &&
-          restartedTracker.checkRequest(partnerlessShard).action == ShardRequestAction::NOT_HELD &&
-          !restartedTracker.checkRequest(partnerlessShard).writesAllowed,
-          "restarted departing node cannot reopen a partnerless shard or confirm local writes");
+      freshTracker.observeTakeover(solePrev, Takeover{Takeover::OPEN, 2, 1, 0, 0, {}});
+      check(!waitAttempt.has_value() && freshTracker.allWaiting().empty() &&
+          freshTracker.retainedShardHistoryCount() == 0 &&
+          freshTracker.checkRequest(partnerlessShard).action == ShardRequestAction::NOT_HELD &&
+          !freshTracker.checkRequest(partnerlessShard).writesAllowed,
+          "recovered departing tracker refuses partnerless OPEN and WAITING against absent record");
 
-      // NodeRegistrationGate with departureStore also refuses registering a new epoch
-      // once retirementDispatched is persisted, even while bucket record is absent!
+      // 3. NodeRegistrationGate requires VoluntaryDepartureStore& and refuses registering!
       FakeNodeDirectory dirA(store);
       FakeEpochPublisher pubA(store, dirA);
-      NodeRegistrationGate restartedGate("node-a", "inst-restart", store, dirA, nullptr, &depStore);
+      NodeRegistrationGate restartedGate("node-a", "inst-restart", store, dirA, depStore);
       check(!restartedGate.registerAndActivateEpoch(2, pubA).wait(ws) &&
           pubA.publishAttempts == 0 && pubA.publishCount == 0 && dirA.localHistory.empty() &&
           !restartedGate.activeEpoch().has_value() && restartedGate.stoppedForGood(),
-          "restarted node with persisted retirementDispatched cannot prepare or publish a new epoch");
+          "restarted gate with persisted retirementDispatched refuses preparation and publication");
     }
 
-    // Now the in-flight retirement lands in the bucket!
     createGate.fulfiller->fulfill();
     auto recorded = retireTask.wait(ws);
     check(recorded == reqA && store.retiredRecords.contains("node-a") &&
         !store.membershipKeys.contains("node-a"), "in-flight voluntary retirement landed cleanly");
 
-    // Successor B safely counts retired sole holder A because A never opened or wrote after restart!
-    ShardWaitTracker successorB("node-b");
+    auto successorB = makeRecoveredTracker("node-b", depStore, ws);
     auto prevSoleA = makeTerm(partnerlessShard, 1, "node-a", 1, {}, 0);
     successorB.observeTakeover(prevSoleA, Takeover{Takeover::WAITING, 2, 1, 1, 0, {"node-a"}});
     check(successorB.applyVerifiedRetirement(store, "node-a").wait(ws) &&
@@ -1482,7 +1645,219 @@ void testVoluntaryRetirementRestartAndDeletedSettlement(kj::WaitScope& ws) {
         "successor B safely opens after retired sole holder A without lost writes");
   }
 
-  // Every individual voluntary precondition field must be enforced on persisted state.
+  // Scenario C (Item 25): Delayed recover() reading absent state MUST NOT undo
+  // concurrent beginDeparture() closure!
+  {
+    FakeVoluntaryDepartureStore depStore;
+    VoluntaryDepartureController ctrl("node-b", depStore);
+
+    // Order 1: recover() starts, reads nullopt and pauses; beginDeparture() runs concurrently!
+    auto loadGate = kj::newPromiseAndFulfiller<void>();
+    auto loadEntered = kj::newPromiseAndFulfiller<void>();
+    depStore.suspendNextLoad = kj::mv(loadGate.promise);
+    depStore.onLoadSuspended = kj::mv(loadEntered.fulfiller);
+    auto recTask = ctrl.recover().eagerlyEvaluate(nullptr);
+    loadEntered.promise.wait(ws);
+
+    auto depTask = ctrl.beginDeparture({"app-1"}).eagerlyEvaluate(nullptr);
+    // Even BEFORE recover() resumes, admission is already irrevocably closed!
+    check(!ctrl.mayAcceptPartnerAppend() && !ctrl.mayOpenOrOwnShard() && !ctrl.mayConfirmLocalWrite(),
+        "beginDeparture immediately closes admission while recover() is suspended");
+
+    loadGate.fulfiller->fulfill();
+    recTask.wait(ws);
+    // Right after delayed recover() finishes (and before/after depTask), admission MUST stay closed!
+    check(!ctrl.mayAcceptPartnerAppend() && !ctrl.mayOpenOrOwnShard() && !ctrl.mayConfirmLocalWrite(),
+        "delayed recover() reading absent state must NOT reopen admission");
+    depTask.wait(ws);
+    check(ctrl.state().departureIntentPersisted && ctrl.state().partnerAppendsClosed &&
+        ctrl.state().ownerAdmissionClosed &&
+        ctrl.state().unsettledAdmittedAppends == std::set<std::string>{"app-1"} &&
+        !ctrl.mayAcceptPartnerAppend() && !ctrl.mayOpenOrOwnShard() && !ctrl.mayConfirmLocalWrite(),
+        "serialized recover() + beginDeparture() keeps admission closed and inventory intact");
+
+    // Order 2: beginDeparture() starts and pauses on flush; concurrent recover() queues behind it!
+    VoluntaryDepartureController ctrl2("node-b2", depStore);
+    auto updGate = kj::newPromiseAndFulfiller<void>();
+    auto updEntered = kj::newPromiseAndFulfiller<void>();
+    depStore.suspendNextUpdate = kj::mv(updGate.promise);
+    depStore.onUpdateSuspended = kj::mv(updEntered.fulfiller);
+    auto dep2 = ctrl2.beginDeparture().eagerlyEvaluate(nullptr);
+    updEntered.promise.wait(ws);
+    auto rec2 = ctrl2.recover().eagerlyEvaluate(nullptr);
+    updGate.fulfiller->fulfill();
+    dep2.wait(ws);
+    rec2.wait(ws);
+    check(ctrl2.state().departureIntentPersisted &&
+        !ctrl2.mayAcceptPartnerAppend() && !ctrl2.mayOpenOrOwnShard() && !ctrl2.mayConfirmLocalWrite(),
+        "recover() queued behind beginDeparture() observes persisted departure intent");
+  }
+
+  // Scenario D (Item 26): Concurrent upload completion, deletion callback, and
+  // retirement are serialized per node and NEVER overwrite whole snapshots!
+  {
+    FakeRetirementStore store;
+    store.seedNode("node-d", 1);
+    FakeVoluntaryDepartureStore depStore;
+    FakeVoluntaryDepartureIO io;
+    VoluntaryDepartureController ctrl("node-d", depStore);
+    ctrl.recover().wait(ws);
+    ctrl.beginDeparture({}, {"live-1"}, {}, {}).wait(ws);
+
+    // 1. Upload "live-1" suspends in flight while a deletion callback saves "del-1"!
+    auto upGate = kj::newPromiseAndFulfiller<void>();
+    auto upEntered = kj::newPromiseAndFulfiller<void>();
+    io.suspendNextUpload = kj::mv(upGate.promise);
+    io.onUploadSuspended = kj::mv(upEntered.fulfiller);
+    auto upTask = ctrl.uploadPendingLiveRecord(io, "live-1").eagerlyEvaluate(nullptr);
+    upEntered.promise.wait(ws);
+
+    ctrl.recordRetainedDeletedDatabase("del-1").wait(ws);
+    check(depStore.persisted["node-d"].retainedDeletedDatabases == std::set<std::string>{"del-1"},
+        "deletion callback persisted del-1 while live-1 upload was in flight");
+
+    upGate.fulfiller->fulfill();
+    upTask.wait(ws);
+    check(depStore.persisted["node-d"].pendingLiveUploads.empty() &&
+        depStore.persisted["node-d"].retainedDeletedDatabases == std::set<std::string>{"del-1"},
+        "completing live-1 upload MUST NOT overwrite concurrently saved del-1");
+
+    // Retirement MUST refuse because del-1 survived!
+    const Retirement reqD{"node-d", "concurrent-check", "node-d", 5000};
+    expectKjFailure([&] { (void)ctrl.retire(store, reqD).wait(ws); },
+        "retirement must refuse because del-1 was preserved across upload completion");
+
+    // Reclaim del-1, then race a deletion callback update for del-2 against direct retireNode!
+    ctrl.settleAndReclaimDeletedDatabase(io, "del-1").wait(ws);
+    auto updGate = kj::newPromiseAndFulfiller<void>();
+    auto updEntered = kj::newPromiseAndFulfiller<void>();
+    depStore.suspendNextUpdate = kj::mv(updGate.promise);
+    depStore.onUpdateSuspended = kj::mv(updEntered.fulfiller);
+    auto delTask = ctrl.recordRetainedDeletedDatabase("del-2").eagerlyEvaluate(nullptr);
+    updEntered.promise.wait(ws);
+
+    auto retTask = retireNode(store, reqD, VoluntaryDepartureProof{&depStore}).eagerlyEvaluate(nullptr);
+    updGate.fulfiller->fulfill();
+    delTask.wait(ws);
+    expectKjFailure([&] { (void)retTask.wait(ws); },
+        "serialized retireNode queued behind deletion callback must see del-2 and refuse");
+    check(store.retiredRecords.empty() && !depStore.persisted["node-d"].retirementDispatched,
+        "serialized deletion prevented premature dispatch");
+
+    ctrl.settleAndReclaimDeletedDatabase(io, "del-2").wait(ws);
+    auto rec = ctrl.retire(store, reqD).wait(ws);
+    check(rec == reqD && io.uploaded == std::vector<std::string>{"live-1"} &&
+        (io.reclaimed == std::vector<std::string>{"del-1", "del-2"}),
+        "retirement succeeded only after both del-1 and del-2 were locally reclaimed");
+  }
+
+  // Scenario E (Item 27): Settling an admitted append MUST atomically record its
+  // resulting live upload (or deleted database) so restart cannot retire without uploading it!
+  {
+    FakeRetirementStore store;
+    store.seedNode("node-e", 1);
+    FakeVoluntaryDepartureStore depStore;
+    FakeVoluntaryDepartureIO io;
+    const Retirement reqE{"node-e", "partner-exit", "node-e", 6000};
+
+    // Process #1: Partner B begins with 1 unfinished append and ZERO flushed records.
+    {
+      VoluntaryDepartureController ctrlB("node-e", depStore);
+      ctrlB.recover().wait(ws);
+      ctrlB.beginDeparture(/*unsettledAdmittedAppends=*/{"app-1", "app-del", "app-rej"},
+          /*pendingLiveUploads=*/{}, {}, {}).wait(ws);
+
+      // Invalid settlements rejected:
+      expectKjFailure([&] {
+        ctrlB.settleAdmittedAppend(SettledAppend{"app-1",
+            SettledAppend::Outcome::FLUSHED_LIVE_RECORD, ""}).wait(ws);
+      }, "FLUSHED_LIVE_RECORD without resulting record id must be rejected");
+      expectKjFailure([&] {
+        ctrlB.settleAdmittedAppend(SettledAppend{"unknown-app",
+            SettledAppend::Outcome::REJECTED_BEFORE_FLUSH, ""}).wait(ws);
+      }, "unknown append id must be rejected");
+      expectKjFailure([&] {
+        ctrlB.settleAdmittedAppend(SettledAppend{"app-rej",
+            SettledAppend::Outcome::REJECTED_BEFORE_FLUSH, "unexpected"}).wait(ws);
+      }, "REJECTED_BEFORE_FLUSH with non-empty resulting id must be rejected");
+
+      // B flushes app-1 and answers owner (owner confirms and crashes!):
+      ctrlB.settleAdmittedAppend(SettledAppend{"app-1",
+          SettledAppend::Outcome::FLUSHED_LIVE_RECORD, "log-app-1"}).wait(ws);
+      // B settles app-del for a deleted namespace (must be reclaimed locally, never uploaded):
+      ctrlB.settleAdmittedAppend(SettledAppend{"app-del",
+          SettledAppend::Outcome::FLUSHED_DELETED_DATABASE, "del-db-from-app"}).wait(ws);
+      // B rejects app-rej before reaching disk:
+      ctrlB.settleAdmittedAppend(SettledAppend{"app-rej",
+          SettledAppend::Outcome::REJECTED_BEFORE_FLUSH, ""}).wait(ws);
+
+      check(ctrlB.state().unsettledAdmittedAppends.empty() &&
+          ctrlB.state().pendingLiveUploads == std::set<std::string>{"log-app-1"} &&
+          ctrlB.state().retainedDeletedDatabases == std::set<std::string>{"del-db-from-app"},
+          "settling admitted appends atomically recorded resulting upload and deleted reclamation");
+    }  // Process #1 crashes/restarts!
+
+    // Process #2: After restart, B CANNOT retire until log-app-1 is uploaded and del-db-from-app reclaimed!
+    {
+      VoluntaryDepartureController ctrlB2("node-e", depStore);
+      ctrlB2.recover().wait(ws);
+      expectKjFailure([&] { (void)ctrlB2.retire(store, reqE).wait(ws); },
+          "restarted partner cannot retire before uploading record flushed from settled append");
+      check(store.retiredRecords.empty(), "no retirement record before flushed append record uploaded");
+
+      ctrlB2.drain(io).wait(ws);
+      check(io.uploaded == std::vector<std::string>{"log-app-1"} &&
+          io.reclaimed == std::vector<std::string>{"del-db-from-app"},
+          "drain uploaded flushed append record and locally reclaimed deleted-namespace append");
+
+      auto rec = ctrlB2.retire(store, reqE).wait(ws);
+      check(rec == reqE, "partner retired cleanly after uploading settled append record");
+    }
+  }
+
+  // Scenario F (Item 28): Create timeout leaves retirementDispatched == true in BOTH
+  // durable store AND controller cache so a subsequent settlement save NEVER clears it
+  // and restart STILL blocks registration while original retirement remains in flight!
+  {
+    FakeRetirementStore store;
+    store.seedNode("node-f", 1);
+    FakeVoluntaryDepartureStore depStore;
+    FakeVoluntaryDepartureIO io;
+    const Retirement reqF{"node-f", "timeout-retire", "node-f", 7000};
+
+    VoluntaryDepartureController ctrlF("node-f", depStore);
+    ctrlF.recover().wait(ws);
+    ctrlF.beginDeparture().wait(ws);
+
+    store.timeoutCreateBeforePersist = true;
+    expectStorageFailure([&] { (void)ctrlF.retire(store, reqF).wait(ws); },
+        "voluntary createOnce times out before bucket persistence");
+    check(!store.retiredRecords.contains("node-f") && store.delayedInFlightCreate.has_value(),
+        "original retirement remains in flight after timeout");
+    check(ctrlF.state().retirementDispatched && depStore.persisted["node-f"].retirementDispatched,
+        "retirementDispatched stays true in BOTH controller cache and durable store after timeout");
+
+    // Subsequent settlement saves on the SAME controller MUST NOT clear retirementDispatched!
+    ctrlF.recordRetainedDeletedDatabase("late-del-f").wait(ws);
+    ctrlF.settleAndReclaimDeletedDatabase(io, "late-del-f").wait(ws);
+    check(ctrlF.state().retirementDispatched && depStore.persisted["node-f"].retirementDispatched,
+        "subsequent settlement saves preserve durable retirementDispatched == true");
+
+    // Restart against the STILL-ABSENT bucket record -> NodeRegistrationGate MUST refuse!
+    FakeNodeDirectory dirF(store);
+    FakeEpochPublisher pubF(store, dirF);
+    NodeRegistrationGate gateF("node-f", "inst-after-timeout", store, dirF, depStore);
+    check(!gateF.registerAndActivateEpoch(2, pubF).wait(ws) &&
+        pubF.publishAttempts == 0 && dirF.localHistory.empty() && gateF.stoppedForGood(),
+        "restart refuses registration while original timed-out retirement remains in flight");
+
+    // Original delayed retirement lands in bucket cleanly.
+    store.commitDelayedCreate();
+    check(store.retiredRecords.contains("node-f") && !mayRegister(store, "node-f").wait(ws),
+        "delayed voluntary retirement landed and permanently blocks id");
+  }
+
+  // Every individual persisted voluntary precondition field must be enforced.
   {
     FakeRetirementStore store;
     FakeVoluntaryDepartureStore depStore;
@@ -1492,7 +1867,7 @@ void testVoluntaryRetirementRestartAndDeletedSettlement(kj::WaitScope& ws) {
       st.departureIntentPersisted = (omit != 0);
       st.partnerAppendsClosed = (omit != 1);
       st.ownerAdmissionClosed = (omit != 2);
-      st.unsettledAdmittedAppends = (omit == 3) ? 1 : 0;
+      if (omit == 3) st.unsettledAdmittedAppends.insert("app-1");
       if (omit == 4) st.pendingLiveUploads.insert("live-1");
       if (omit == 5) st.retainedDeletedDatabases.insert("del-1");
       if (omit == 6) st.liveOwnedShards.insert(Shard{NS1, 0});
@@ -1507,14 +1882,15 @@ void testVoluntaryRetirementRestartAndDeletedSettlement(kj::WaitScope& ws) {
 
 // ---------------------------------------------------------------------------
 // 8. Tracker rules: first-term OPEN, P=3/C=2, term-required markReplaced/SUPERSEDED,
-//    self-retirement with LIVE pending wait (Item 22), NAMESPACE_GONE, reclamation
-//    (Items 2, 5, 6, 8, 16, 22)
+//    self-retirement with LIVE pending wait, NAMESPACE_GONE, reclamation
 // ---------------------------------------------------------------------------
 void testTrackerRulesAndLifecycle(kj::WaitScope& ws) {
+  FakeVoluntaryDepartureStore cleanDep;
+
   // Item 6: First owner opening without a previous term (candidate 1, lastOpen 0).
   {
     const Shard firstShard{NS1, 0};
-    ShardWaitTracker t("node-1");
+    auto t = makeRecoveredTracker("node-1", cleanDep, ws);
     TermRecord noPrev{};
     noPrev.shard = firstShard;
     noPrev.number = 0;
@@ -1531,12 +1907,11 @@ void testTrackerRulesAndLifecycle(kj::WaitScope& ws) {
         "first-term OPEN serves shard via observeFirstTerm");
   }
 
-  // Items 5, 16, 22: P=3/C=2 quorum, local partner upload gate, repeated WAITING updates,
-  // zero/lower-term markReplaced & SUPERSEDED, sole-holder retirement, self-retirement with live wait!
+  // Items 5, 16, 22
   {
     const Shard shard4{NS1, 5};
-    const auto prev4 = makeTerm(shard4, 4, "node-1", 1, {"node-2", "node-3", "node-4"}, 2);  // req = 2
-    ShardWaitTracker tracker("node-3");
+    const auto prev4 = makeTerm(shard4, 4, "node-1", 1, {"node-2", "node-3", "node-4"}, 2);
+    auto tracker = makeRecoveredTracker("node-3", cleanDep, ws);
 
     auto w = tracker.observeTakeover(prev4, Takeover{Takeover::WAITING, 5, 4, 2, 0, {"node-2", "node-3", "node-4"}});
     check(w.has_value() && w->required == 2 && w->received == 0 && w->missing.size() == 3,
@@ -1567,10 +1942,8 @@ void testTrackerRulesAndLifecycle(kj::WaitScope& ws) {
     check(tracker.markOpened(shard4, 5) && tracker.checkRequest(shard4).writesAllowed,
         "shard4 opens after 2 of 3 partners answer");
 
-    // Item 5: Unnumbered (term 0) AND delayed lower-term (term 6) replacement notifications
-    // must be rejected / ignored for BOTH waiting term 7 AND opened term 7!
     const Shard s7{NS1, 7};
-    const auto prev6 = makeTerm(s7, 6, "node-1", 1, {"node-2", "node-3"}, 1);  // req=2
+    const auto prev6 = makeTerm(s7, 6, "node-1", 1, {"node-2", "node-3"}, 1);
     tracker.observeTakeover(prev6, Takeover{Takeover::WAITING, 7, 6, 2, 0, {"node-2", "node-3"}});
     expectInvalidArg([&] { tracker.markReplaced(s7, 0); },
         "unnumbered markReplaced(0) must be rejected on waiting term 7");
@@ -1598,7 +1971,6 @@ void testTrackerRulesAndLifecycle(kj::WaitScope& ws) {
         tracker.checkRequest(s7).writesAllowed,
         "unnumbered and delayed lower-term replacements must not close opened term 7");
 
-    // Late answer for a replaced candidate is ignored.
     const Shard sRep{NS1, 9};
     const auto prev8 = makeTerm(sRep, 8, "node-1", 1, {"node-2", "node-3"}, 1);
     tracker.observeTakeover(prev8, Takeover{Takeover::WAITING, 9, 8, 2, 0, {"node-2", "node-3"}});
@@ -1607,7 +1979,6 @@ void testTrackerRulesAndLifecycle(kj::WaitScope& ws) {
         tracker.checkRequest(sRep).action == ShardRequestAction::NOT_HELD,
         "late answer for replaced candidate is ignored");
 
-    // Sole-holder release AND sole-holder retirement.
     const Shard soleShard1{NS2, 1};
     const auto solePrev1 = makeTerm(soleShard1, 2, "solo-1", 1, {}, 0);
     tracker.observeTakeover(solePrev1, Takeover{Takeover::WAITING, 3, 2, 1, 0, {"solo-1"}});
@@ -1631,8 +2002,6 @@ void testTrackerRulesAndLifecycle(kj::WaitScope& ws) {
         tracker.readyToOpen(soleShard2, 3) && tracker.markOpened(soleShard2, 3),
         "sole-holder retirement unblocks and opens waiting shard");
 
-    // Item 22: Leave a LIVE pending wait active before self-retiring "node-3" so
-    // self-retirement genuinely proves BOTH pending waits AND opened shards are cleared!
     const Shard pendingWaitBeforeSelfRetire{NS2, 9};
     const auto prevPending = makeTerm(pendingWaitBeforeSelfRetire, 1, "node-1", 1, {"node-2"}, 1);
     tracker.observeTakeover(prevPending, Takeover{Takeover::WAITING, 2, 1, 1, 0, {"node-2"}});
@@ -1658,7 +2027,6 @@ void testTrackerRulesAndLifecycle(kj::WaitScope& ws) {
         !tracker.checkRequest(soleShard1).writesAllowed,
         "self-retired node stops and clears both active pending waits and opened shards");
 
-    // New takeovers after self-retirement must also be rejected.
     tracker.observeTakeover(prevPending, Takeover{Takeover::WAITING, 3, 1, 1, 0, {"node-2"}});
     tracker.observeFirstTerm(Shard{NS2, 10}, Takeover{Takeover::OPEN, 1, 0, 0, 0, {}});
     check(tracker.allWaiting().empty() &&
@@ -1666,12 +2034,12 @@ void testTrackerRulesAndLifecycle(kj::WaitScope& ws) {
         "self-retired node refuses future waits and opens");
   }
 
-  // Item 2: NAMESPACE_GONE immediately cancels ALL shards of that namespace regardless of term number!
+  // Item 2: NAMESPACE_GONE
   {
     const Shard shardA{NS1, 1};
     const Shard shardB{NS1, 2};
     const Shard otherNsShard{NS2, 1};
-    ShardWaitTracker tracker("node-1");
+    auto tracker = makeRecoveredTracker("node-1", cleanDep, ws);
 
     tracker.observeTakeover(makeTerm(shardA, 4, "n0", 1, {"n2"}, 1),
         Takeover{Takeover::OPEN, 5, 4, 1, 1, {}});
@@ -1706,7 +2074,7 @@ void testTrackerRulesAndLifecycle(kj::WaitScope& ws) {
 
   // Item 8: Reclamation of per-shard watermarks and deleted-namespace tombstones.
   {
-    ShardWaitTracker tracker("node-1");
+    auto tracker = makeRecoveredTracker("node-1", cleanDep, ws);
     const auto bigNs = hexNamespace(9999);
     for (uint32_t s = 0; s < 1024; ++s) {
       tracker.observeFirstTerm(Shard{bigNs, s}, Takeover{Takeover::OPEN, 1, 0, 0, 0, {}});
@@ -1743,11 +2111,8 @@ void testTrackerRulesAndLifecycle(kj::WaitScope& ws) {
 }
 
 // ---------------------------------------------------------------------------
-// 9. Exhaustive causal schedules separating dispatch, persistence, reply-loss/
-//    timeout, removeMembership, and removeDurableUsage, deriving membership
-//    (including epoch 9!) from store keys, deriving expected shard A opening
-//    independently of readyToOpen, and checking BOTH shardA and shardB requests
-//    and parsed statusJson() after EVERY event (Review Item 12)
+// 9. Exhaustive causal schedules + live epoch 9 introduced BETWEEN attempts
+//    (Review Items 12 and 29)
 // ---------------------------------------------------------------------------
 void verifyTrackerStatusMatches(const ShardWaitTracker& tracker,
     const std::vector<WaitingShard>& expectedWaits) {
@@ -1777,27 +2142,16 @@ void verifyTrackerStatusMatches(const ShardWaitTracker& tracker,
 void testExhaustiveSchedules(kj::WaitScope& ws) {
   const Shard shardA{NS1, 1};
   const Shard shardB{NS1, 2};
-  const auto prevA = makeTerm(shardA, 2, "node-1", 1, {"node-2", "node-3"}, 1);  // req=2
-  const auto prevB = makeTerm(shardB, 4, "node-1", 1, {"node-3", "node-4"}, 1);  // req=2
+  const auto prevA = makeTerm(shardA, 2, "node-1", 1, {"node-2", "node-3"}, 1);
+  const auto prevB = makeTerm(shardB, 4, "node-1", 1, {"node-3", "node-4"}, 1);
+  FakeVoluntaryDepartureStore cleanDep;
 
-  // Sweep 1: Enumerate ALL 9! / 5! = 3,024 legal causal schedules of:
-  //   5-step causal retirement chain (0 < 1 < 2 < 3 < 4), separating persistence from reply loss:
-  //     0: dispatch first retireNode (createOnce suspended BEFORE persisting)
-  //     1: createOnce PERSISTS record in bucket (reply still suspended — NOT lost yet!)
-  //     2: attempt 1 reply is LOST (throws storage failure; exclusion stays active; no cleanup!)
-  //     3: operator retry confirms single record, rechecks derived membership (including epoch 9 if listed!),
-  //        and completes removeMembership (paused before removeDurableUsage)
-  //     4: removeDurableUsage completes and noteRetirementDurable fires
-  //   4 concurrent events (any order):
-  //     5: partner node-2 returns and finishes upload on shardA
-  //     6: successor replacement on shardB (term 6) + stale WAITING(5)
-  //     7: late membership create for node-3 (epoch 9, expired at 450)
-  //     8: late membership delete for node-3 (epoch 1 heartbeat removed)
-  std::array<int, 9> mask1{0, 0, 0, 0, 0, 1, 1, 1, 1};  // C(9,5) = 126 placements
+  // Sweep 1: All 9! / 5! = 3,024 legal causal schedules (dispatch < persist < reply-loss < retry < removeDurableUsage).
+  std::array<int, 9> mask1{0, 0, 0, 0, 0, 1, 1, 1, 1};
   uint32_t schedules1 = 0;
   uint32_t schedulesSeeingEpoch9 = 0;
   do {
-    std::array<int, 4> indep1{5, 6, 7, 8};              // 4! = 24 permutations
+    std::array<int, 4> indep1{5, 6, 7, 8};
     do {
       std::array<int, 9> seq{};
       int chainIdx = 0, indepIdx = 0;
@@ -1816,10 +2170,10 @@ void testExhaustiveSchedules(kj::WaitScope& ws) {
       exclusion.excludedAt["node-3"] = 100;
       exclusion.dynamicStore = &store;
       exclusion.epochExpiryMs[1] = 400;
-      exclusion.epochExpiryMs[9] = 450;  // Expired before observedAtMs (500/600) so retry sees epoch 9!
+      exclusion.epochExpiryMs[9] = 450;
       exclusion.dynamicNowMs = 500;
 
-      ShardWaitTracker tracker("node-5");
+      auto tracker = makeRecoveredTracker("node-5", cleanDep, ws);
       tracker.observeTakeover(prevA, Takeover{Takeover::WAITING, 3, 2, 2, 0, {"node-2", "node-3"}});
       tracker.observeTakeover(prevB, Takeover{Takeover::WAITING, 5, 4, 2, 0, {"node-3", "node-4"}});
 
@@ -1831,7 +2185,6 @@ void testExhaustiveSchedules(kj::WaitScope& ws) {
 
       kj::Maybe<kj::Own<kj::PromiseFulfiller<void>>> createFulfiller;
       kj::Maybe<kj::Own<kj::PromiseFulfiller<void>>> replyLossFulfiller;
-      kj::Maybe<kj::Own<kj::PromiseFulfiller<void>>> replyEnteredFulfiller;
       kj::Maybe<kj::Promise<void>> replyEnteredPromise;
       kj::Maybe<kj::Promise<Retirement>> attempt1Task;
       kj::Maybe<kj::Own<kj::PromiseFulfiller<void>>> durableUsageFulfiller;
@@ -1839,7 +2192,7 @@ void testExhaustiveSchedules(kj::WaitScope& ws) {
 
       for (int ev : seq) {
         switch (ev) {
-          case 0: {  // Dispatch attempt 1, suspended before persistence.
+          case 0: {
             auto preWrite = kj::newPromiseAndFulfiller<void>();
             auto preEntered = kj::newPromiseAndFulfiller<void>();
             auto postWrite = kj::newPromiseAndFulfiller<void>();
@@ -1859,7 +2212,7 @@ void testExhaustiveSchedules(kj::WaitScope& ws) {
             check(!store.retiredRecords.contains("node-3"), "dispatch alone did not persist record");
             break;
           }
-          case 1: {  // Record PERSISTS in bucket, reply STILL suspended (NOT lost yet!).
+          case 1: {
             KJ_ASSERT_NONNULL(createFulfiller)->fulfill();
             createFulfiller = kj::none;
             KJ_ASSERT_NONNULL(replyEnteredPromise).wait(ws);
@@ -1871,7 +2224,7 @@ void testExhaustiveSchedules(kj::WaitScope& ws) {
                 "exclusion active and no cleanup while reply is still in flight");
             break;
           }
-          case 2: {  // Reply is LOST (separate from persistence!).
+          case 2: {
             KJ_ASSERT_NONNULL(replyLossFulfiller)->fulfill();
             replyLossFulfiller = kj::none;
             expectStorageFailure([&] { (void)KJ_ASSERT_NONNULL(attempt1Task).wait(ws); },
@@ -1882,7 +2235,7 @@ void testExhaustiveSchedules(kj::WaitScope& ws) {
                 "exclusion stays active and durable-usage untouched after lost reply");
             break;
           }
-          case 3: {  // Operator retry confirms immutable record & removes membership, pauses before removeDurableUsage.
+          case 3: {
             auto paf = kj::newPromiseAndFulfiller<void>();
             auto entered = kj::newPromiseAndFulfiller<void>();
             store.suspendNextRemoveDurableUsage = kj::mv(paf.promise);
@@ -1899,7 +2252,7 @@ void testExhaustiveSchedules(kj::WaitScope& ws) {
                 "exclusion still active before cleanup finishes");
             break;
           }
-          case 4: {  // Complete removeDurableUsage and noteRetirementDurable.
+          case 4: {
             KJ_ASSERT_NONNULL(durableUsageFulfiller)->fulfill();
             durableUsageFulfiller = kj::none;
             auto rec = KJ_ASSERT_NONNULL(retryTask).wait(ws);
@@ -1912,20 +2265,20 @@ void testExhaustiveSchedules(kj::WaitScope& ws) {
                 "durable-usage removed and durable notified");
             break;
           }
-          case 5:  // Partner node-2 returns and finishes upload on shardA.
+          case 5:
             check(tracker.recordPartnerAnswer(shardA, 3, "node-2", true), "n2 answer accepted");
             n2Returned = true;
             break;
-          case 6:  // Successor replacement on shardB.
+          case 6:
             tracker.markReplaced(shardB, 6);
             shardBReplaced = true;
             tracker.observeTakeover(prevB, Takeover{Takeover::WAITING, 5, 4, 2, 0, {"node-3", "node-4"}});
             break;
-          case 7:  // Late membership create for node-3 (epoch 9).
+          case 7:
             store.membershipKeys["node-3"].insert(
                 state::key(state::MemberKey{"node-3", 9, state::MemberKey::REGISTRATION}));
             break;
-          case 8:  // Late membership delete for node-3 (epoch 1 heartbeat).
+          case 8:
             if (auto it = store.membershipKeys.find("node-3"); it != store.membershipKeys.end()) {
               it->second.erase(state::key(state::MemberKey{"node-3", 1, state::MemberKey::HEARTBEAT}));
               if (it->second.empty()) store.membershipKeys.erase(it);
@@ -1933,11 +2286,9 @@ void testExhaustiveSchedules(kj::WaitScope& ws) {
             break;
         }
 
-        // Successor polls retirement state for node-3 after every step.
         bool sawRetired = tracker.applyVerifiedRetirement(store, "node-3").wait(ws);
         check(sawRetired == n3RetiredDurable, "successor observes retirement iff durable");
 
-        // Independent opening model (NEVER derived from tracker.readyToOpen!):
         const bool expectedReadyA = (n2Returned && n3RetiredDurable);
         if (!shardAOpened) {
           check(tracker.readyToOpen(shardA, 3) == expectedReadyA,
@@ -1948,7 +2299,6 @@ void testExhaustiveSchedules(kj::WaitScope& ws) {
           }
         }
 
-        // Verify BOTH shardA and shardB checkRequest() AND parsed statusJson() at EVERY step!
         std::vector<WaitingShard> expectedWaits;
         auto decA = tracker.checkRequest(shardA);
         if (shardAOpened) {
@@ -2003,39 +2353,60 @@ void testExhaustiveSchedules(kj::WaitScope& ws) {
   check(schedules1 == 3024, "expected all 3,024 causal schedules in sweep 1");
   check(schedulesSeeingEpoch9 > 0, "derived membership checks observed late epoch 9");
 
-  // Also verify that if late epoch 9 has a STILL-ACTIVE lease, retry refuses even though epoch 1 expired!
+  // Item 29: Introduce live epoch 9 BETWEEN retirement attempts and verify retry rechecks and refuses!
   {
     FakeRetirementStore store;
     store.seedNode("node-3", 1);
-    store.membershipKeys["node-3"].insert(
-        state::key(state::MemberKey{"node-3", 9, state::MemberKey::REGISTRATION}));
     FakeExclusion exclusion;
     exclusion.excludedAt["node-3"] = 100;
     exclusion.dynamicStore = &store;
     exclusion.epochExpiryMs[1] = 400;
-    exclusion.epochExpiryMs[9] = 900;  // Active at t=600!
-    exclusion.dynamicNowMs = 600;
-    expectKjFailure([&] {
-      (void)retireNode(store, Retirement{"node-3", "live-ep9", "ops", 600},
+    exclusion.epochExpiryMs[9] = 900;
+    exclusion.dynamicNowMs = 500;
+
+    // Attempt 1: only epoch 1 exists (expired at 400 <= 500), create fails before write.
+    store.failCreateBeforeWrite = true;
+    expectStorageFailure([&] {
+      (void)retireNode(store, Retirement{"node-3", "attempt-1", "ops", 500},
           UnreachableProof{&exclusion, OperatorConfirmation{true, true}}).wait(ws);
-    }, "derived membership with live epoch 9 lease must refuse retirement");
-    check(exclusion.lastObservedEpochs.contains(9) && store.retiredRecords.empty(),
-        "live epoch 9 prevented retirement");
+    }, "attempt 1 fails before write");
+    check(exclusion.lastObservedEpochs == std::set<uint64_t>{1} &&
+        exclusion.membershipReads == 1 && store.retiredRecords.empty() &&
+        exclusion.excludedSinceMs("node-3") == std::optional<uint64_t>{100},
+        "attempt 1 saw only epoch 1 and kept exclusion active");
+
+    // Introduce live epoch 9 BETWEEN attempts!
+    store.membershipKeys["node-3"].insert(
+        state::key(state::MemberKey{"node-3", 9, state::MemberKey::REGISTRATION}));
+    exclusion.dynamicNowMs = 600;  // epoch 9 expires at 900 -> still active!
+
+    // Attempt 2 (retry): MUST recheck current membership, observe epoch 9, and refuse!
+    expectKjFailure([&] {
+      (void)retireNode(store, Retirement{"node-3", "retry-live-ep9", "ops", 600},
+          UnreachableProof{&exclusion, OperatorConfirmation{true, true}}).wait(ws);
+    }, "retry must recheck membership and refuse live epoch 9 introduced between attempts");
+    check(exclusion.membershipReads == 2 &&
+        exclusion.lastObservedEpochs == std::set<uint64_t>{1, 9} &&
+        store.retiredRecords.empty() &&
+        exclusion.excludedSinceMs("node-3") == std::optional<uint64_t>{100},
+        "retry rechecked membership, saw live epoch 9, wrote no record and kept exclusion");
+
+    // Attempt 3 (retry after epoch 9 expires at t=900): succeeds and deletes both epoch 1 and epoch 9!
+    exclusion.dynamicNowMs = 900;
+    auto rec = retireNode(store, Retirement{"node-3", "retry-after-ep9-expired", "ops", 900},
+        UnreachableProof{&exclusion, OperatorConfirmation{true, true}}).wait(ws);
+    check(rec.unixMs == 900 && exclusion.membershipReads == 3 &&
+        exclusion.lastObservedEpochs == std::set<uint64_t>{1, 9} &&
+        !store.membershipKeys.contains("node-3") &&
+        exclusion.durableNotified.contains("node-3"),
+        "retry after epoch 9 expired succeeded and removed both epochs");
   }
 
-  // Sweep 2: Without replacing shardB, exhaust ALL 8! / 5! = 336 causal schedules of
-  // the opposite failure order — timeout BEFORE persistence followed by delayed persistence:
-  //   0: dispatch attempt 1 (createOnce suspended)
-  //   1: attempt 1 TIMES OUT BEFORE PERSISTENCE (record still absent; exclusion held!)
-  //   2: delayed createOnce PERSISTS in bucket after timeout
-  //   3: operator retry removes membership and pauses before removeDurableUsage
-  //   4: removeDurableUsage finishes and noteRetirementDurable fires
-  // interleaved with {5: partner n2 return, 6: timeout/expiry on n4, 7: unrelated partner n9},
-  // deriving shardA opening independently and checking BOTH shardA and shardB requests at EVERY step!
-  std::array<int, 8> mask2{0, 0, 0, 0, 0, 1, 1, 1};  // C(8,5) = 56 placements
+  // Sweep 2: All 8! / 5! = 336 legal causal schedules with timeout BEFORE persistence.
+  std::array<int, 8> mask2{0, 0, 0, 0, 0, 1, 1, 1};
   uint32_t schedules2 = 0;
   do {
-    std::array<int, 3> indep2{5, 6, 7};              // 3! = 6 permutations
+    std::array<int, 3> indep2{5, 6, 7};
     do {
       std::array<int, 8> seq2{};
       int c = 0, ind = 0;
@@ -2051,7 +2422,7 @@ void testExhaustiveSchedules(kj::WaitScope& ws) {
       exclusion.dynamicStore = &store;
       exclusion.epochExpiryMs[1] = 400;
       exclusion.dynamicNowMs = 500;
-      ShardWaitTracker tracker("node-5");
+      auto tracker = makeRecoveredTracker("node-5", cleanDep, ws);
       tracker.observeTakeover(prevA, Takeover{Takeover::WAITING, 3, 2, 2, 0, {"node-2", "node-3"}});
       tracker.observeTakeover(prevB, Takeover{Takeover::WAITING, 5, 4, 2, 0, {"node-3", "node-4"}});
 
@@ -2116,7 +2487,6 @@ void testExhaustiveSchedules(kj::WaitScope& ws) {
         check(tracker.applyVerifiedRetirement(store, "node-3").wait(ws) == n3Durable,
             "sweep-2 retirement visibility matches durability");
 
-        // Independent opening model for shardA!
         const bool expectedReadyA = (n2Returned && n3Durable);
         if (!shardAOpened) {
           check(tracker.readyToOpen(shardA, 3) == expectedReadyA,
@@ -2127,7 +2497,6 @@ void testExhaustiveSchedules(kj::WaitScope& ws) {
           }
         }
 
-        // Check BOTH shardA AND shardB requests AND statusJson() after EVERY event!
         std::vector<WaitingShard> expectedWaits;
         auto decA = tracker.checkRequest(shardA);
         if (shardAOpened) {
@@ -2164,7 +2533,6 @@ void testExhaustiveSchedules(kj::WaitScope& ws) {
 
 // ---------------------------------------------------------------------------
 // 10. End-to-end loopback HTTP S3 integration test
-//     (Items 1, 7, 9, 14, 15, 18, 23, 24)
 // ---------------------------------------------------------------------------
 class MiniS3Service final : public kj::HttpService {
 public:
@@ -2406,7 +2774,6 @@ void testObjectStoreIntegration(kj::AsyncIoContext& io) {
 
   ObjectStore store(cfg, network, timer);
 
-  // Format 0 round-trip over S3 via retireNode(..., VoluntaryDepartureProof{...}) (Item 9).
   {
     auto storeFmt0 = makeRetirementStore(store, 0);
     FakeVoluntaryDepartureStore dep0;
@@ -2422,16 +2789,12 @@ void testObjectStoreIntegration(kj::AsyncIoContext& io) {
   check(mayRegister(*retStore, target).wait(ws), "unretired node may register");
   check(!readRetirement(store, target, 7).wait(ws).has_value(), "no retirement record yet");
 
-  // Bare 404 (empty body) confirms absence via exact-prefix listPage.
   s3.bare404OnGetAndDelete = true;
   uint32_t listsBeforeBare = s3.listCalls;
   check(mayRegister(*retStore, target).wait(ws), "bare 404 confirmed absent via listPage");
   check(s3.listCalls == listsBeforeBare + 1, "bare 404 triggered exact-prefix listPage confirmation");
   s3.bare404OnGetAndDelete = false;
 
-  // Item 23: Nested XML <Error><Nested><Code>NoSuchKey</Code></Nested></Error> MUST NOT be
-  // trusted as NoSuchKey by objectErrorCode; when the key actually exists, exact-prefix
-  // confirmation detects it and fails with isStorageFailure!
   {
     const std::string presentNode = "node-nested-404";
     const auto presentKey = state::key(state::RetiredNodeKey{presentNode});
@@ -2445,7 +2808,6 @@ void testObjectStoreIntegration(kj::AsyncIoContext& io) {
     s3.objects.erase(presentKey);
   }
 
-  // Item 1: Exercise retireNode with UnreachableProof directly on ObjectStoreRetirementStore!
   s3.log.clear();
   FakeExclusion exclusion;
   exclusion.excludedAt[target] = 100;
@@ -2464,8 +2826,6 @@ void testObjectStoreIntegration(kj::AsyncIoContext& io) {
       "record persisted in S3 and exclusion stays active");
   check(!mayRegister(*retStore, target).wait(ws), "persisted record immediately blocks registration");
 
-  // Retry via retireNode(UnreachableProof) returns original immutable record, deletes ONLY
-  // MemberKeys and durable-usage, leaving probeKey, unknownExt, hourly usage and sibling untouched!
   const Retirement retryReq{target, "retry", "ops-2", 1765692099000ULL};
   auto recorded = retireNode(*retStore, retryReq,
       UnreachableProof{&exclusion, OperatorConfirmation{true, true}}).wait(ws);
@@ -2479,9 +2839,10 @@ void testObjectStoreIntegration(kj::AsyncIoContext& io) {
     check(s3.objects.contains(kept), "expected preserved key (including probe/unknown/hourly/sibling): " + kept);
   }
 
-  // Review Item 18: Real multi-page cleanup crossing the default 1,000-key page boundary
-  // (1,005 member keys -> 2 pages), verifying EVERY SINGLE ONE of all 1,005 keys
-  // (including registrations and summaries on page 2!) was removed!
+  // Review Item 18: 201 epochs × 5 kinds = 1,005 member keys (+ 1 probe):
+  // 804 heartbeat/draining/suspects/summary keys and the first 196 epochs/... registration keys
+  // sort onto page 1; the trailing 5 epochs/... registration keys (epochs 197-201) and the probe
+  // sort onto page 2. Verify EVERY SINGLE ONE of all 1,005 member keys is removed across both pages!
   {
     auto defaultStore = makeRetirementStore(store, 7);
     FakeVoluntaryDepartureStore depMany;
@@ -2513,10 +2874,9 @@ void testObjectStoreIntegration(kj::AsyncIoContext& io) {
       check(!s3.objects.contains(k), "expected every one of 1,005 member keys removed across pages: " + k);
     }
     check(s3.objects.contains(manyProbe) && s3.objects.contains(manyKeep),
-        "probe and hourly usage preserved across 1,005-key multi-page cleanup");
+        "page-2 probe and hourly usage preserved across 1,005-key multi-page cleanup");
   }
 
-  // Competing 409 where the key is not yet readable (404) must fail closed with storage error!
   {
     FakeVoluntaryDepartureStore depSib;
     seedDrainedVoluntaryState(depSib, sibling);
@@ -2529,13 +2889,12 @@ void testObjectStoreIntegration(kj::AsyncIoContext& io) {
         "failed 409 retirement did not delete sibling membership or durable usage");
   }
 
-  // Review Item 14: Corrupt/mismatched retirement record (wrong nodeId OR wrong format)
-  // MUST fail closed with isStorageFailure and NOT be counted!
   {
+    FakeVoluntaryDepartureStore cleanDep;
     const std::string badNode = "node-mismatched";
     const auto badKey = state::key(state::RetiredNodeKey{badNode});
     const Shard badShard{NS1, 11};
-    ShardWaitTracker tracker("node-1");
+    auto tracker = makeRecoveredTracker("node-1", cleanDep, ws);
     tracker.observeTakeover(makeTerm(badShard, 1, "n0", 1, {badNode}, 1),
         Takeover{Takeover::WAITING, 2, 1, 1, 0, {badNode}});
 
@@ -2557,8 +2916,6 @@ void testObjectStoreIntegration(kj::AsyncIoContext& io) {
     s3.objects.erase(badKey);
   }
 
-  // Review Item 7: 404 NoSuchBucket on mayRegister/retired, readRetirement, removeMembership,
-  // and DELETE removeDurableUsage MUST ALL throw isStorageFailure!
   {
     s3.noSuchBucketMode = true;
     expectStorageFailure([&] { (void)mayRegister(*retStore, target).wait(ws); },
@@ -2567,7 +2924,6 @@ void testObjectStoreIntegration(kj::AsyncIoContext& io) {
         "404 NoSuchBucket on readRetirement must fail with isStorageFailure");
     s3.noSuchBucketMode = false;
 
-    // Trigger 404 NoSuchBucket specifically on DELETE durable-usage through authorized retireNode!
     FakeVoluntaryDepartureStore depDu;
     seedDrainedVoluntaryState(depDu, target);
     s3.noSuchBucketDeleteKey = du;
@@ -2576,14 +2932,12 @@ void testObjectStoreIntegration(kj::AsyncIoContext& io) {
     }, "404 NoSuchBucket on DELETE removeDurableUsage must fail with isStorageFailure");
     s3.noSuchBucketDeleteKey.clear();
 
-    // Trigger 404 NoSuchBucket on listPage inside removeMembership!
     s3.noSuchBucketOnList = true;
     expectStorageFailure([&] {
       (void)retireNode(*retStore, firstReq, VoluntaryDepartureProof{&depDu}).wait(ws);
     }, "404 NoSuchBucket on listPage inside removeMembership must fail with isStorageFailure");
     s3.noSuchBucketOnList = false;
 
-    // Trigger 404 NoSuchBucket specifically on DELETE a member key during removeMembership!
     s3.objects[m1] = "{}";
     s3.noSuchBucketDeleteKey = m1;
     expectStorageFailure([&] {
@@ -2592,13 +2946,11 @@ void testObjectStoreIntegration(kj::AsyncIoContext& io) {
     s3.noSuchBucketDeleteKey.clear();
   }
 
-  // HTTP 500 on retired() must fail closed with isStorageFailure.
   s3.failNextGet500 = true;
   expectStorageFailure([&] { (void)mayRegister(*retStore, target).wait(ws); },
       "GET 500 must fail closed with isStorageFailure");
   s3.failNextGet500 = false;
 
-  // Repeated continuation token (A -> B -> A) during authorized membership cleanup must throw isStorageFailure!
   {
     FakeVoluntaryDepartureStore depLoop;
     seedDrainedVoluntaryState(depLoop, target);

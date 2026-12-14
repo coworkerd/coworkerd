@@ -491,9 +491,10 @@ unknown fields, even repeated ones.
 The retirement reader accepts up to 64 levels of nested objects and arrays, counting the outer object itself.
 Ordinary traffic reaches the 1,024-byte text bound when an operator supplies a long explanation or requester
 identifier, and reaches the 64-level nesting bound only when a future extension nests 63 containers inside this
-otherwise flat record. Membership cleanup lists `members/<node id>/` in pages of up to 1,000 keys; ordinary
-traffic reaches a second page when a long-lived node accumulates more than 200 membership epochs before
-retirement, and reaches the 100,000-page scan limit only after tens of millions of uncleaned epochs.
+otherwise flat record. Membership cleanup lists `members/<node id>/` requesting 1,000 keys per page; assuming full 1,000-key pages
+(more pages if the store returns shorter pages), ordinary traffic reaches a second page when a long-lived node
+accumulates more than 200 membership epochs before retirement, and reaches the 100,000-page scan limit only
+after tens of millions of uncleaned epochs.
 
 ## 13. What is policy
 

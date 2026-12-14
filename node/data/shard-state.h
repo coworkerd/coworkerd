@@ -7,6 +7,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
@@ -35,7 +36,8 @@ inline constexpr uint32_t SHARD_WAITING_HTTP_STATUS = 503;
 // Ordinary traffic reaches the 1,024-byte text bound when an operator supplies
 // a long explanation or requester identifier, and reaches the 64-level nesting
 // bound only when a future extension nests 63 containers inside this flat record.
-// Membership cleanup lists members/<node id>/ in pages of up to 1,000 keys;
+// Membership cleanup lists members/<node id>/ requesting 1,000 keys per page;
+// assuming full 1,000-key pages (more pages if the store returns shorter pages),
 // ordinary traffic reaches a second page when a long-lived node accumulates
 // more than 200 membership epochs before retirement, and reaches ListingProgress's
 // 100,000-page scan limit only after tens of millions of uncleaned epochs.
@@ -192,7 +194,7 @@ struct VoluntaryDepartureState {
   bool departureIntentPersisted = false;
   bool partnerAppendsClosed = false;
   bool ownerAdmissionClosed = false;
-  uint64_t unsettledAdmittedAppends = 0;
+  std::set<std::string> unsettledAdmittedAppends;
   std::set<std::string> pendingLiveUploads;
   std::set<std::string> retainedDeletedDatabases;
   std::set<Shard, ShardLess> liveOwnedShards;
@@ -203,27 +205,60 @@ struct VoluntaryDepartureState {
   }
   bool readyForRetirement() const {
     return departureIntentPersisted && partnerAppendsClosed && ownerAdmissionClosed &&
-        unsettledAdmittedAppends == 0 && pendingLiveUploads.empty() &&
+        unsettledAdmittedAppends.empty() && pendingLiveUploads.empty() &&
         retainedDeletedDatabases.empty() && liveOwnedShards.empty();
   }
   bool operator==(const VoluntaryDepartureState&) const = default;
 };
 
+// Outcome of settling one previously admitted partner append during voluntary
+// departure (§6.4). Clearing an admitted append that flushed to local disk MUST
+// atomically record its resulting upload (or local deleted-database reclamation).
+struct SettledAppend {
+  enum class Outcome {
+    FLUSHED_LIVE_RECORD,
+    FLUSHED_DELETED_DATABASE,
+    REJECTED_BEFORE_FLUSH,
+  };
+  std::string appendId;
+  Outcome outcome = Outcome::FLUSHED_LIVE_RECORD;
+  std::string resultingId;
+};
+
 // Durable local persistence for a node's voluntary departure state.
-// Implementations flush each save() before returning.
+// Implementations MUST serialize update() calls per nodeId, flush durably
+// before releasing the per-node lock, and never revert monotonic flags
+// (departureIntentPersisted, partnerAppendsClosed, ownerAdmissionClosed,
+// retirementDispatched) from true back to false.
 class VoluntaryDepartureStore {
 public:
   virtual ~VoluntaryDepartureStore() = default;
   virtual kj::Promise<std::optional<VoluntaryDepartureState>> load(std::string nodeId) = 0;
-  virtual kj::Promise<void> save(std::string nodeId, VoluntaryDepartureState) = 0;
+  // Atomically acquires per-node serialization, loads the latest durable state,
+  // applies transform(state), enforces monotonic closure/dispatch flags, flushes
+  // durably before returning, and returns the persisted state.
+  virtual kj::Promise<VoluntaryDepartureState> update(
+      std::string nodeId, std::function<void(VoluntaryDepartureState&)> transform) = 0;
 };
 
-// Coordinates durable voluntary departure state across crashes and restarts.
-// Refuses partner appends, shard ownership and local write confirmation until
-// recover() reloads durable local state and whenever departure intent is active.
+// Executes actual bucket uploads of live records, local reclamation of deleted
+// databases (never uploaded), and shard release markers during voluntary departure.
+class VoluntaryDepartureIO {
+public:
+  virtual ~VoluntaryDepartureIO() = default;
+  virtual kj::Promise<void> uploadLiveRecord(std::string recordId) = 0;
+  virtual kj::Promise<void> reclaimDeletedDatabase(std::string databaseId) = 0;
+  virtual kj::Promise<void> releaseOwnedShard(Shard) = 0;
+};
+
+// Coordinates serialized durable voluntary departure state across crashes,
+// restarts and concurrent callbacks. Refuses partner appends, shard ownership
+// and local write confirmation until recover() completes and whenever departure
+// intent is active.
 class VoluntaryDepartureController {
 public:
   VoluntaryDepartureController(std::string nodeId, VoluntaryDepartureStore&);
+  KJ_DISALLOW_COPY_AND_MOVE(VoluntaryDepartureController);
 
   kj::Promise<void> recover();
   bool recovered() const;
@@ -232,23 +267,73 @@ public:
   bool mayConfirmLocalWrite() const;
   const VoluntaryDepartureState& state() const;
 
-  kj::Promise<void> beginDeparture(uint64_t unsettledAdmittedAppends = 0,
+  kj::Promise<void> beginDeparture(std::set<std::string> unsettledAdmittedAppends = {},
       std::set<std::string> pendingLiveUploads = {},
       std::set<std::string> retainedDeletedDatabases = {},
       std::set<Shard, ShardLess> liveOwnedShards = {});
   kj::Promise<void> recordRetainedDeletedDatabase(std::string databaseId);
-  kj::Promise<void> settleAdmittedAppends(uint64_t remaining = 0);
-  kj::Promise<void> markLiveUploadComplete(const std::string& recordId);
-  // Locally settles and reclaims a retained database of a permanently deleted
-  // facet/namespace without uploading deleted data.
-  kj::Promise<void> reclaimDeletedDatabase(const std::string& databaseId);
-  kj::Promise<void> markOwnedShardReleased(const Shard&);
+  // Atomically removes the settled append and records any resulting live upload
+  // or deleted-database reclamation item in one serialized durable update (§6.4).
+  kj::Promise<void> settleAdmittedAppend(SettledAppend);
+  // Uploads one live record through VoluntaryDepartureIO and atomically clears
+  // only that record from pendingLiveUploads without overwriting concurrent updates.
+  kj::Promise<void> uploadPendingLiveRecord(VoluntaryDepartureIO&, std::string recordId);
+  // Locally settles and reclaims one deleted-namespace/facet database through
+  // VoluntaryDepartureIO without uploading deleted data.
+  kj::Promise<void> settleAndReclaimDeletedDatabase(VoluntaryDepartureIO&, std::string databaseId);
+  // Releases one owned shard through VoluntaryDepartureIO and clears only that shard.
+  kj::Promise<void> releaseOwnedShard(VoluntaryDepartureIO&, const Shard&);
+  // Drains all remaining live uploads, local deleted-database reclamations and
+  // live owned shard releases through VoluntaryDepartureIO (requires all admitted
+  // appends to be settled first).
+  kj::Promise<void> drain(VoluntaryDepartureIO&);
   kj::Promise<Retirement> retire(RetirementStore&, Retirement);
 
 private:
+  class AsyncMutex {
+  public:
+    struct Guard {
+      AsyncMutex* mutex = nullptr;
+      Guard() = default;
+      explicit Guard(AsyncMutex* m) : mutex(m) {}
+      Guard(Guard&& other) noexcept : mutex(other.mutex) { other.mutex = nullptr; }
+      Guard& operator=(Guard&& other) noexcept {
+        if (this != &other) {
+          release();
+          mutex = other.mutex;
+          other.mutex = nullptr;
+        }
+        return *this;
+      }
+      Guard(const Guard&) = delete;
+      Guard& operator=(const Guard&) = delete;
+      ~Guard() { release(); }
+      void release() {
+        if (mutex) {
+          auto* m = mutex;
+          mutex = nullptr;
+          m->unlock();
+        }
+      }
+    };
+
+    ~AsyncMutex() noexcept {
+      try { waiters.clear(); } catch (...) {}
+    }
+
+    kj::Promise<Guard> lock();
+
+  private:
+    bool locked = false;
+    std::deque<kj::Own<kj::PromiseFulfiller<void>>> waiters;
+    void unlock();
+  };
+
   std::string id;
   VoluntaryDepartureStore& localStore;
+  AsyncMutex mutex;
   bool loaded = false;
+  bool admissionClosedLocally = false;
   VoluntaryDepartureState current;
 };
 
@@ -281,17 +366,16 @@ public:
   virtual kj::Promise<bool> publishIfFenced(const state::NodeRegistration&) = 0;
 };
 
-// Enforces pre-registration checks, fenced epoch publication, post-registration
-// retirement checks and the atomic directory activation fence
-// (common/state/bucket-marker.h) before activating any new epoch, stops the
-// node for good once retired, and never lets an older-epoch rejection clear a
-// newer active epoch (§12).
+// Enforces pre-registration checks (including persisted voluntary departure
+// dispatch), fenced epoch publication, post-registration retirement checks and
+// the atomic directory activation fence (common/state/bucket-marker.h) before
+// activating any new epoch, stops the node for good once retired, and never
+// lets an older-epoch rejection clear a newer active epoch (§12).
 class NodeRegistrationGate {
 public:
   NodeRegistrationGate(std::string nodeId, std::string instance,
-      RetirementStore&, state::NodeDirectory&,
-      const NodeExclusion* exclusion = nullptr,
-      VoluntaryDepartureStore* departureStore = nullptr);
+      RetirementStore&, state::NodeDirectory&, VoluntaryDepartureStore&,
+      const NodeExclusion* exclusion = nullptr);
   const std::string& nodeId() const;
   const std::string& instance() const;
   bool stoppedForGood() const;
@@ -304,8 +388,8 @@ private:
   std::string inst;
   RetirementStore& store;
   state::NodeDirectory& directory;
+  VoluntaryDepartureStore& departureStore;
   const NodeExclusion* exclusion;
-  VoluntaryDepartureStore* departureStore;
   bool permanentlyStopped = false;
   std::optional<uint64_t> active;
 };
@@ -326,24 +410,28 @@ struct ShardRequestDecision {
 // Tracks waiting shards across partner answers, local partner upload
 // completion, verified retirements, timeouts/expiries, persisted departure
 // intent, opening, replacement, namespace deletion and reclamation once
-// outstanding notifications settle.
+// outstanding notifications settle. Requires recoverAdmissionState() before
+// admitting or serving any shard so a restart against an absent retirement
+// record can never open a partnerless shard before checking local departure state.
 class ShardWaitTracker {
 public:
-  explicit ShardWaitTracker(std::string localNodeId = {});
+  ShardWaitTracker(std::string localNodeId, VoluntaryDepartureStore&);
   bool selfRetired() const;
+  bool admissionRecovered() const;
   bool departureInProgress() const;
 
-  // Reload durable voluntary departure state (e.g. on process restart). When
-  // departure intent or owner admission closure is persisted, closes all shards
-  // and refuses renewed ownership (including partnerless shards) even if
+  // Reload durable voluntary departure state (required before serving any shard).
+  // When departure intent or owner admission closure is persisted, closes all
+  // shards and refuses renewed ownership (including partnerless shards) even if
   // cluster/retired-nodes/<id> has not yet landed in the bucket (§6.4).
-  kj::Promise<bool> syncDepartureState(VoluntaryDepartureStore&);
+  kj::Promise<void> recoverAdmissionState();
   void observeDepartureIntent();
 
   // Record a takeover outcome. Supports first-term OPEN (previous.number == 0,
   // lastOpen == 0, candidate >= 1) as well as subsequent terms. NAMESPACE_GONE
   // immediately cancels all shards of that namespace regardless of term number.
-  // All other statuses require a positive candidate term number.
+  // All other statuses require a positive candidate term number and recovered
+  // admission state.
   std::optional<WaitingShard> observeTakeover(const TermRecord& previous, const Takeover&);
   // Observe a first-term outcome without a previous open term (e.g. candidate 1, lastOpen 0).
   void observeFirstTerm(const Shard&, const Takeover&);
@@ -393,6 +481,8 @@ private:
     bool countOnce(const std::string& nodeId);
   };
   std::string localId;
+  VoluntaryDepartureStore& departureStore;
+  bool recovered = false;
   bool retiredSelf = false;
   bool departing = false;
   std::set<std::string> deletedNamespaces;
