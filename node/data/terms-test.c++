@@ -510,12 +510,17 @@ void restartedSoleHolder(kj::WaitScope& wait) {
   bad = root;
   bad.database = facet.database;
   blocked(facet, mark, bad, "facet publication substituted for the live root");
-  disk.closed = false;
-  blocked(facet, mark, root, "reopened stream released the shard");
-  disk.closed = true;
-  disk.exposureRecorded = false;
-  blocked(facet, mark, root, "lost exposure evidence released the shard");
-  disk.exposureRecorded = true;
+  auto reopened = disk;
+  reopened.closed = false;
+  Holder unsafe{reopened, bucket};
+  check(!unsafe.release(facet, root, mark, root) && acquire().status == Takeover::WAITING,
+      "reopened stream released the shard");
+  auto forgotten = disk;
+  forgotten.exposureRecorded = false;
+  Holder incomplete{forgotten, bucket};
+  check(!incomplete.release(facet, root, mark, root) && acquire().status == Takeover::WAITING,
+      "lost exposure evidence released the shard");
+  // Recover from exactly what survived the lost reply.
   Holder restarted{disk, bucket};
   check(restarted.release(facet, root, mark, root) && bucket.releases.contains(old.number) &&
       acquire().status == Takeover::OPEN && replies.asked.empty(), "complete handover did not unblock successor");
@@ -1078,13 +1083,19 @@ void competingPartnerFences(kj::WaitScope& wait) {
   // cannot let a second client reinstate the two relinquished slots.
   Bucket bucket;
   bucket.seed(old);
-  Client first(bucket);
+  auto gate = kj::newPromiseAndFulfiller<void>();
+  Pause first(bucket, gate, "upload");
+  auto attempt = changePartners(first, first, old, one, pending);
+  check(!attempt.poll(wait) && first.paused && first.fenced(old), "replacement did not pause in upload");
+  bucket.currentView = covered;
+  check(!attempt.poll(wait) && !first.drained && bucket.currentView && !bucket.currentView->writesPending,
+      "coverage did not precede upload failure");
   first.failUpload = true;
-  auto error = kj::runCatchingExceptions([&] { changePartners(first, first, old, one, pending).wait(wait); });
+  gate.fulfiller->fulfill();
+  auto error = kj::runCatchingExceptions([&] { attempt.wait(wait); });
   Client second(bucket);
   check(error != kj::none && second.partnerFence(old) == PartnerFence{{"b", "c"}},
       "lost replacement slots during failed upload");
-  bucket.currentView = covered;
   check(changePartners(second, second, old, full, covered).wait(wait).status == Takeover::SUPERSEDED &&
       !second.drained && !bucket.terms.contains(2), "resumed with the wrong fence");
   check(changePartners(second, second, old, one, covered).wait(wait).status == Takeover::OPEN &&
@@ -1130,6 +1141,182 @@ void noticeAcrossGrowth(kj::WaitScope& wait) {
   view.links[1].unchangedMs++;
   check(changePartners(retry, retry, full, shrink, view).wait(wait).status == Takeover::OPEN &&
       bucket.terms.at(3) == shrink, "expired silence did not act after adoption");
+}
+
+void stopsDuringGrowth(kj::WaitScope& wait) {
+  // B's first notice left enough answers. During growth C also stops.
+  // Neither protected restart removes its sender from membership.
+  auto old = proposal(A, {"b", "c"});
+  auto full = proposal(A, {"b", "c", "d"}, &old);
+  full.nonce[0] = 'e';
+  auto one = proposal(A, {"d"}, &old);
+  one.nonce[0] = 'f';
+  for (auto at : {"upload", "membership", "queue"}) {
+    Bucket bucket;
+    bucket.seed(old);
+    auto gate = kj::newPromiseAndFulfiller<void>();
+    Pause owner(bucket, gate, at);
+    owner.requeue = std::string_view(at) == "queue";
+    PartnerView view{{A, B, C, D}, {{"b", true, true, 0}, {"c", true, false, 100},
+        {"d", true, false, 1, true}}, false, 100};
+    view.rememberStops(old);
+    check(checkPartnerGrowth(owner, owner, old, view).increase.has_value(), "growth failed to fence");
+    auto change = changePartners(owner, owner, old, full, view);
+    check(!change.poll(wait) && owner.paused && owner.partnerFence(old) == PartnerFence{},
+        "missing growth wait");
+    view.links[1] = {"c", true, true, 0};
+    view.rememberStops(old);
+    bucket.currentView = view;
+    gate.fulfiller->fulfill();
+    check(change.wait(wait).status == Takeover::INELIGIBLE && !bucket.terms.contains(2) &&
+        std::ranges::count(owner.trace, "term") == 0, "sent despite decisive stop during growth");
+    Client retry(bucket);
+    auto plan = planPartners(old, view, retry.partnerFence(old));
+    check(plan.change == PartnerChange::REPLACE && plan.partners == one.partners && plan.confirmations == 1,
+        "first fence hid a necessary stop");
+    check(changePartners(retry, retry, old, one, view).wait(wait).status == Takeover::OPEN &&
+        bucket.terms.at(2) == one && !retry.stopped && bucket.releases.empty(), "failed to replace after growth");
+  }
+
+  // A stop that already relinquished B's slot cannot turn C's
+  // subsequent brief silence into another immediate replacement.
+  {
+    auto three = proposal(A, {"b", "c", "d"});
+    three.confirmations = 3;
+    auto pair = proposal(A, {"c", "d"}, &three);
+    pair.nonce[0] = 'e';
+    Bucket bucket;
+    bucket.seed(three);
+    auto gate = kj::newPromiseAndFulfiller<void>();
+    Pause owner(bucket, gate, "upload");
+    PartnerView view{{A, B, C, D}, {{"b", true, true, 0}}, false, 100};
+    view.rememberStops(three);
+    auto task = changePartners(owner, owner, three, pair, view);
+    check(!task.poll(wait) && owner.paused && owner.partnerFence(three) == PartnerFence{{"b"}},
+        "missing first replacement");
+    view.links.push_back({"c", false, false, 1});
+    view.rememberStops(three);
+    bucket.currentView = view;
+    gate.fulfiller->fulfill();
+    check(task.wait(wait).status == Takeover::OPEN && bucket.terms.at(2) == pair,
+        "consumed stop displaced a second partner");
+  }
+
+  // A newly named partner can see OPEN before the owner receives it.
+  auto solo = proposal(A);
+  auto pair = proposal(A, {"b"}, &solo);
+  pair.nonce[0] = 'e';
+  Bucket bucket;
+  bucket.seed(solo);
+  auto gate = kj::newPromiseAndFulfiller<void>();
+  Pause owner(bucket, gate, "readStartBack");
+  owner.loseStartReply = true;
+  PartnerView view{{A, B}, {{"b", true, false, 1, true}}, false, 100};
+  check(checkPartnerGrowth(owner, owner, solo, view).increase.has_value(), "solo growth missed B");
+  auto change = changePartners(owner, owner, solo, pair, view);
+  check(!change.poll(wait) && owner.paused && bucket.starts.at(2) == Start::OPEN, "missing pair OPEN");
+  view.links.front() = {"b", true, true, 0};
+  view.rememberStops(solo);
+  check(view.links.front().notice == Connection::Notice::FRESH, "classified B against the old solo term");
+  gate.fulfiller->fulfill();
+  check(change.wait(wait).status == Takeover::OPEN, "lost the pair's OPEN after B's first notice");
+  view.rememberStops(pair);
+  check(view.links.front().notice == Connection::Notice::REQUIRED &&
+      planPartners(pair, view).change == PartnerChange::REPLACE, "B's first notice became dispensable");
+  auto third = proposal(A, {}, &pair);
+  third.nonce[0] = 'f';
+  check(changePartners(owner, owner, pair, third, view).wait(wait).status == Takeover::OPEN &&
+      bucket.terms.at(3) == third && owner.fenced(pair), "idle owner kept its only stopping partner");
+}
+
+void protectedReturn(kj::WaitScope& wait) {
+  auto old = proposal(A, {"b"});
+  Member back{"a", A.nodeEpoch + 1};
+  auto returning = proposal(back, {"b"}, &old);
+  returning.instance = "return";
+  auto other = proposal(B, {"a"}, &old);
+  auto afterExpiry = proposal(B, {}, &old);
+  {
+    Bucket bucket;
+    bucket.seed(old);
+    Replies partners;
+    partners.ids = {"b"};
+    Client observer(bucket);
+    check(takeOver(observer, partners, other, {A, B}, {}).wait(wait).status == Takeover::INELIGIBLE,
+        "restart protection invited another owner");
+    auto stale = proposal(A, {"b"}, &old);
+    stale.nonce[0] = 'e';
+    check(takeOver(observer, partners, stale, {A, B}, {}).wait(wait).status == Takeover::INELIGIBLE,
+        "restart mark authorized an old epoch");
+    bucket.fenced = true;
+    check(takeOver(observer, partners, returning, {back, B}, {}).wait(wait).status == Takeover::INELIGIBLE &&
+        !bucket.terms.contains(2), "restart mark authorized a fenced return");
+    bucket.fenced = false;
+    auto gate = kj::newPromiseAndFulfiller<void>();
+    Pause holder(bucket, gate, "term");
+    auto attempt = takeOver(holder, partners, returning, {back, B}, {});
+    check(!attempt.poll(wait) && holder.paused && !bucket.terms.contains(2), "protected holder could not start");
+    check(takeOver(observer, partners, other, {back, B}, {}).wait(wait).status == Takeover::INELIGIBLE &&
+        std::ranges::count(observer.trace, "term") == 0, "another node started during protected return");
+    gate.fulfiller->fulfill();
+    check(attempt.wait(wait).status == Takeover::OPEN && bucket.terms.at(2) == returning &&
+        partners.asked == std::vector<uint64_t>{1} && bucket.releases.empty(), "return skipped handover");
+  }
+  {
+    Bucket bucket;
+    bucket.seed(old);
+    bucket.releases.insert(1);
+    Client holder(bucket);
+    Replies partners;
+    check(takeOver(holder, partners, returning, {back, B}, {}).wait(wait).status == Takeover::INELIGIBLE &&
+        !bucket.terms.contains(2), "continued an already released term as a protected return");
+  }
+
+  // Expiry lets B dispatch. A then obtains a new lease and also
+  // dispatches before either conditional create reaches the bucket.
+  struct Delayed: Pause {
+    kj::PromiseFulfillerPair<void>& open;
+    bool opening = false;
+    Delayed(Bucket& bucket, kj::PromiseFulfillerPair<void>& term, kj::PromiseFulfillerPair<void>& open)
+        : Pause(bucket, term, "term"), open(open) {}
+    kj::Promise<void> step(std::string op) override {
+      co_await Pause::step(op);
+      if (op == "open2") {
+        opening = true;
+        co_await open.promise;
+      }
+    }
+  };
+  for (bool holderWins : {false, true}) {
+    Bucket bucket;
+    bucket.seed(old);
+    bucket.currentMembers = std::vector{B};
+    Replies partners;
+    partners.ids = {"b"};
+    auto first = kj::newPromiseAndFulfiller<void>();
+    auto second = kj::newPromiseAndFulfiller<void>();
+    auto open = kj::newPromiseAndFulfiller<void>();
+    Delayed successor(bucket, first, open);
+    Delayed holder(bucket, second, open);
+    auto b = takeOver(successor, partners, afterExpiry, {B}, {});
+    check(!b.poll(wait) && successor.paused, "expiry did not allow dispatch");
+    bucket.currentMembers = std::vector{back, B};
+    auto a = takeOver(holder, partners, returning, {back, B}, {});
+    check(!a.poll(wait) && holder.paused, "return did not race the in-flight create");
+    auto& winner = holderWins ? a : b;
+    auto& loser = holderWins ? b : a;
+    auto& client = holderWins ? holder : successor;
+    (holderWins ? second : first).fulfiller->fulfill();
+    check(!winner.poll(wait) && client.opening && !bucket.starts.contains(2) &&
+        bucket.terms.at(2) == (holderWins ? returning : afterExpiry) &&
+        partners.asked == std::vector<uint64_t>{1}, "took authority before delayed OPEN");
+    (holderWins ? first : second).fulfiller->fulfill();
+    check(loser.wait(wait).status == Takeover::SUPERSEDED && !bucket.starts.contains(2),
+        "losing create acquired the term");
+    client.open.fulfiller->fulfill();
+    check(winner.wait(wait).status == Takeover::OPEN && bucket.starts.at(2) == Start::OPEN &&
+        bucket.releases.empty(), "winner missed the fresh start");
+  }
 }
 
 void coverageBeforeFence(kj::WaitScope& wait) {
@@ -2383,6 +2570,8 @@ int main() {
     recoveryProof(wait);
     competingPartnerFences(wait);
     noticeAcrossGrowth(wait);
+    stopsDuringGrowth(wait);
+    protectedReturn(wait);
     coverageBeforeFence(wait);
     locatorBeforeOpen(wait);
     concurrentClaims(wait);

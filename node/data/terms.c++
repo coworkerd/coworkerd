@@ -284,6 +284,10 @@ void PartnerView::rememberStops(const TermRecord& open) {
   for (auto& link : links) {
     if (!link.announcedStop) {
       link.notice = Notice::FRESH;
+    } else if (std::ranges::find(open.partners, link.nodeId) == open.partners.end()) {
+      // An OPEN may already be visible to a new partner while its
+      // reply is still pending here. Wait for the winning list.
+      continue;
     } else if (available >= open.confirmations) {
       link.notice = Notice::DISPENSABLE;
     } else if (link.notice == Notice::FRESH) {
@@ -322,17 +326,19 @@ PartnerPlan plan(const TermRecord& term, std::span<const Member> members, std::s
     // A remembered decision survives a failed attempt. In every
     // case the sender stays unavailable while its stop is in effect.
     if (link != links.end() && link->announcedStop) {
-      decisiveStop |= link->notice != Connection::Notice::DISPENSABLE;
+      bool alreadyRemoved = fence &&
+          std::ranges::find(fence->vacated, id) != fence->vacated.end();
+      decisiveStop |= !alreadyRemoved && link->notice != Connection::Notice::DISPENSABLE;
       ++excluded;
     } else if (link == links.end() ? dropped : !up(*link) && link->unchangedMs > lossMs) {
       // A membership drop may have removed the connection timer itself.
       ++excluded;
     }
   }
-  // The first fence already decided which old slots to relinquish.
-  // A competing attempt may still carry an earlier pending write.
-  bool replace = !fence && ((decisiveStop && current.size() - unavailable < term.confirmations) ||
-      (writesPending && current.size() - excluded < term.confirmations));
+  // A competing attempt cannot use an earlier pending write to
+  // invent vacancies. A new stop can still break quorum during upload.
+  bool replace = (decisiveStop && current.size() - unavailable < term.confirmations) ||
+      (!fence && writesPending && current.size() - excluded < term.confirmations);
   PartnerPlan keep{PartnerChange::KEEP, term.partners, term.confirmations};
   if (members.empty()) return keep;
   auto count = quorum(members.size(), policy.partners).partners;
@@ -612,8 +618,9 @@ kj::Promise<Takeover> takeOver(TermStore& store, TermPartners& partners, TermRec
       co_return result;
     }
     if (latest) {
-      bool returning = next.owner.nodeId == latest->owner.nodeId && next.owner.nodeEpoch > latest->owner.nodeEpoch;
-      if (!returning && present(members, latest->owner.nodeId) && !(co_await released(store, *latest))) {
+      if (next.owner.nodeId == latest->owner.nodeId) {
+        if (next.owner.nodeEpoch <= latest->owner.nodeEpoch || (co_await released(store, *latest))) co_return result;
+      } else if (present(members, latest->owner.nodeId) && !(co_await released(store, *latest))) {
         co_return result;
       }
     }

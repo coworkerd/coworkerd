@@ -111,9 +111,10 @@ struct PartnerView {
   PartnerPolicy policy = {};
   // Set announcedStop on notice. Call synchronously on the shared
   // view then, on adoption and on each eligibility or membership
-  // change. Keep the active notice and decision by sender through
-  // retries and later terms. Only a return ends that notice. A new
-  // stop after a return starts at FRESH.
+  // change. Defer a new partner's notice until its term is adopted.
+  // Keep an existing partner's active notice and decision by sender
+  // through retries and later terms. Only a return ends that notice.
+  // A new stop after a return starts at FRESH.
   void rememberStops(const TermRecord& open);
 };
 struct PartnerPlan {
@@ -122,7 +123,8 @@ struct PartnerPlan {
   uint32_t confirmations;
 };
 // Record exactly the old slots relinquished when confirmations stopped.
-// An empty list is still a fence. No other attempt can add vacancies.
+// An empty list is still a fence. A later stop can change the plan
+// without changing this record of the original decision.
 struct PartnerFence {
   std::vector<std::string> vacated;
   bool operator==(const PartnerFence&) const = default;
@@ -293,7 +295,10 @@ PartnerGrowth checkPartnerGrowth(TermStore&, OwnerDrain&, const TermRecord& open
 // the successor.
 // The caller selects the candidate with successor(), supplies membership
 // including protected restarts but excluding retired ids, and checks the
-// live lease at each store mutation. Only the returning owner supplies
+// live lease at each store mutation. A restart mark keeps the holder
+// listed but grants no authority. A returning holder needs the original
+// id and directory, a new live lease and epoch, no retirement and an
+// unreleased highest term of its own. Only the returning owner supplies
 // uploadedSoleTerm after recoverSoleHolder returned REOPEN (§6.4)
 // with the same publication and settlement proof as uploadAll (§6.1).
 kj::Promise<Takeover> takeOver(TermStore&, TermPartners&, TermRecord next,
