@@ -34,6 +34,9 @@ struct PartnerRecovery {
   // First outstanding receipt and last advancing notice on this clock.
   // An unknown receipt time after restart makes the range immediately due.
   std::optional<uint64_t> firstReceiptMs = std::nullopt, lastNoticeMs = std::nullopt;
+  // Size at uploadedThrough when known from a local boundary record.
+  // A checksum or a prefix proof alone supplies no page size.
+  std::optional<uint32_t> uploadedPageSize = std::nullopt;
 };
 using PartnerScope = std::pair<Shard, Term>;
 struct PartnerLimits {

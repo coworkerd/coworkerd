@@ -238,12 +238,14 @@ struct Fake final: PartnerIO, TestCodec {
       if (c.number - 1 == s.uploadedThrough) {
         KJ_REQUIRE(!s.uploadedChecksum || *s.uploadedChecksum == c.preChecksum);
       }
+      if (c.number - 1 > s.uploadedThrough) s.uploadedPageSize.reset();
       s.uploadedThrough = c.number - 1;
       s.uploadedChecksum = c.preChecksum;
     }
     if (c.number == s.uploadedThrough) {
       KJ_REQUIRE(!s.uploadedChecksum || *s.uploadedChecksum == c.postChecksum);
       s.uploadedChecksum = c.postChecksum;
+      s.uploadedPageSize = c.payload.pageSize;
     }
     if (c.number > s.uploadedThrough) {
       if (s.lastRetained <= s.uploadedThrough) s.firstReceiptMs = now;
@@ -368,7 +370,11 @@ struct Fake final: PartnerIO, TestCodec {
       s.uploadedThrough = n;
       auto it = durable.find({index, n});
       s.uploadedChecksum.reset();
-      if (it != durable.end()) s.uploadedChecksum = it->second.postChecksum;
+      s.uploadedPageSize.reset();
+      if (it != durable.end()) {
+        s.uploadedChecksum = it->second.postChecksum;
+        s.uploadedPageSize = it->second.payload.pageSize;
+      }
     }
     if (owner && n > s.notifiedThrough) {
       s.notifiedThrough = n;
@@ -1311,19 +1317,63 @@ void overlappingProofs(kj::WaitScope& wait) {
 
 void sizeChange(kj::WaitScope& wait) {
   Fake io;
-  PartnerLog log("peer", io, 30000, io.limit, io);
-  Record two{2};
+  Record one{1}, two{2};
   two.wirePageSize = 1024;
-  two.frames = frame(1, 1, 'B') + std::string(512, 'B');
-  confirmed(Record{1}.send(log).wait(wait), 1);
-  confirmed(two.send(log).wait(wait), 2);
-  log.leavePermanently().wait(wait);
-  KJ_REQUIRE(io.bucket.size() == 2 && io.durable.empty());
-  for (auto& [key, bytes] : io.bucket) {
-    auto data = io.read(bytes.size(), [&](uint64_t off, uint64_t len) { return bytes.substr(off, len); },
-        [](uint32_t, std::string_view) {});
-    KJ_REQUIRE(key.file.start == key.file.end && data.header.pageSize == 512 * key.file.start);
+  two.frames = frame(1, 0, 'B') + std::string(512, 'B') + frame(2, 2, 'C') + std::string(512, 'C');
+  auto incomplete = two;
+  incomplete.frames = frame(1, 2, 'B') + std::string(512, 'B');
+  {
+    PartnerLog log("peer", io, 30000, io.limit, io);
+    confirmed(one.send(log).wait(wait), 1);
+    refused(incomplete.send(log).wait(wait), PartnerReply::INVALID);
+    confirmed(two.send(log).wait(wait), 2);
+    io.create.hold = true;
+    auto upload = log.tick(90000);
+    KJ_REQUIRE(!upload.poll(wait) && io.attempts.size() == 1);
+    confirmed(two.send(log).wait(wait), 2);
+    KJ_REQUIRE(io.appends == 2 && io.attempts.size() == 1);
+    io.create.release();
+    upload.wait(wait);
+    KJ_REQUIRE(io.bucket.size() == 2 && io.durable.empty());
+    uint64_t previous = 0;
+    for (auto& [key, bytes] : io.bucket) {
+      auto n = key.file.start;
+      uint32_t pages = 0;
+      auto data = io.read(bytes.size(), [&](uint64_t off, uint64_t len) { return bytes.substr(off, len); },
+          [&](uint32_t page, std::string_view image) {
+        ++pages;
+        KJ_REQUIRE(page == pages && image == std::string(n * 512, n == 1 ? char(1) : char('A' + page)));
+      });
+      KJ_REQUIRE(n == key.file.end && data.header.pageSize == 512 * n && data.header.pageCount == n);
+      KJ_REQUIRE(data.header.first == n && data.header.last == n && pages == n);
+      KJ_REQUIRE(data.header.preChecksum == previous && data.trailer.postChecksum == (checksumBit | n));
+      previous = data.trailer.postChecksum;
+    }
   }
+  PartnerLog restarted("peer", io, 30000, io.limit, io);
+  Record three{3};
+  refused(three.send(restarted).wait(wait), PartnerReply::INVALID);
+  three.wirePageSize = 1024;
+  three.frames = incomplete.frames;
+  confirmed(three.send(restarted).wait(wait), 3);
+
+  Fake late;
+  PartnerLog racing("peer", late, 30000, late.limit, late);
+  late.flush.hold = true;
+  auto prior = one.send(racing);
+  racing.uploaded({db, shard.number, old, 1}, 0).wait(wait);
+  auto invalid = incomplete.send(racing);
+  KJ_REQUIRE(invalid.poll(wait));
+  refused(invalid.wait(wait), PartnerReply::INVALID);
+  late.flush.release();
+  confirmed(prior.wait(wait), 1);
+
+  Fake replay;
+  replay.save({db, shard.number, old, 1, one.pre, one.post, {one.time, pageSize, one.frames}});
+  replay.save({db, shard.number, old, 2, two.pre, two.post, {two.time, 1024, incomplete.frames}});
+  PartnerLog recovered("peer", replay, 30000, replay.limit, replay);
+  fails(recovered.leavePermanently(), wait, "incomplete partner layout");
+  KJ_REQUIRE(replay.bucket.size() == 1 && replay.attempts.size() == 1 && replay.durable.size() == 1);
 }
 
 void boundedTransfers(kj::WaitScope& wait) {

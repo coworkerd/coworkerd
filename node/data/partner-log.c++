@@ -126,6 +126,11 @@ std::optional<Changes> decode(uint32_t pageSize, std::string_view frames) {
   return result;
 }
 
+bool completeImage(const Changes& changes, uint32_t pageSize) {
+  auto lockPage = 0x40000000u / pageSize + 1;
+  return changes.pages.size() == changes.count - (changes.count >= lockPage);
+}
+
 struct Writing {
   Charge charge;
   Commit commit;
@@ -144,22 +149,26 @@ struct Stream {
   uint64_t bucket = 0;
   uint64_t notified = 0;
   std::optional<uint64_t> uploadedChecksum;
+  std::optional<uint32_t> uploadedPageSize;
 
   // The boundary and its checksum refer to the same commit. A delayed
   // completion can supply missing evidence but cannot rewind either.
-  void covered(uint64_t n, std::optional<uint64_t> checksum) {
+  void covered(uint64_t n, std::optional<uint64_t> checksum, std::optional<uint32_t> size = {}) {
     if (n < bucket) return;
     if (n == bucket) {
-      if (!checksum) return;
-      KJ_REQUIRE(!uploadedChecksum || *uploadedChecksum == *checksum, "broken partner chain");
+      if (!checksum) checksum = uploadedChecksum;
+      if (!size) size = uploadedPageSize;
+      KJ_REQUIRE(!uploadedChecksum || uploadedChecksum == checksum, "broken partner chain");
+      KJ_REQUIRE(!uploadedPageSize || uploadedPageSize == size, "broken partner layout");
     }
     bucket = n;
     uploadedChecksum = checksum;
+    uploadedPageSize = size;
     through = std::max(through, n);
   }
 
   void observe(const PartnerRecovery& row) {
-    covered(row.uploadedThrough, row.uploadedChecksum);
+    covered(row.uploadedThrough, row.uploadedChecksum, row.uploadedPageSize);
     notified = std::max(notified, row.notifiedThrough);
     through = std::max(through, row.durable.through);
   }
@@ -390,9 +399,7 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
     constexpr uint64_t checksumBit = uint64_t{1} << 63;
     if (!(meta.post & checksumBit)) return invalid;
     if (n == 1) {
-      auto count = changes->count;
-      auto lockPage = 0x40000000u / size + 1;
-      if (meta.pre != 0 || changes->pages.size() != count - (count >= lockPage)) return invalid;
+      if (meta.pre != 0 || !completeImage(*changes, size)) return invalid;
     } else if (!(meta.pre & checksumBit)) {
       return invalid;
     }
@@ -417,11 +424,20 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
     // is still being flushed. Its checksum is already known locally.
     auto prior = stream.writing.find(n - 1);
     if (prior != stream.writing.end() && prior->second.commit.postChecksum != meta.pre) return invalid;
+    std::optional<uint32_t> previousSize;
+    if (prior != stream.writing.end()) previousSize = prior->second.commit.payload.pageSize;
     if (n - 1 == stream.through) {
       auto previous = stream.uploadedChecksum;
-      if (stream.through > stream.bucket) previous = read(id, stream.through).postChecksum;
+      if (stream.through > stream.bucket) {
+        auto record = read(id, stream.through);
+        previous = record.postChecksum;
+        previousSize = record.payload.pageSize;
+      } else if (!previousSize) {
+        previousSize = stream.uploadedPageSize;
+      }
       if (previous && *previous != meta.pre) return invalid;
     }
+    if (previousSize && *previousSize != size && !completeImage(*changes, size)) return invalid;
     if (!charge) {
       if (full(total)) return PartnerReply{PartnerReply::FULL, {}};
       charge.emplace(retained, total);
@@ -449,7 +465,7 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
     }
     stream.through = std::max(stream.through, n);
     if (n <= stream.bucket) {
-      stream.covered(n, commit.postChecksum);
+      stream.covered(n, commit.postChecksum, commit.payload.pageSize);
       co_await cover(id, stream, stream.bucket, false, true);
     } else if (prefixInBucket && n - 1 >= stream.bucket) {
       bool advanced = n - 1 > stream.bucket;
@@ -574,9 +590,15 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
         KJ_REQUIRE(first - 1 == stream.bucket &&
             (!stream.uploadedChecksum || *stream.uploadedChecksum == range.front().preChecksum),
             "broken partner chain");
+        // A delayed boundary record can reveal a size change after admission.
+        auto& payload = range.front().payload;
+        if (stream.uploadedPageSize && *stream.uploadedPageSize != payload.pageSize) {
+          auto image = decode(payload.pageSize, payload.frames);
+          KJ_REQUIRE(image.has_value() && completeImage(*image, payload.pageSize), "incomplete partner layout");
+        }
         co_await io.createSmallLog(key, std::move(*encoded));
         co_await cover(id, stream, last, false);
-        stream.covered(last, range.back().postChecksum);
+        stream.covered(last, range.back().postChecksum, range.back().payload.pageSize);
         rest = rest.subspan(range.size());
       }
     }
