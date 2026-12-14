@@ -85,7 +85,13 @@ Reading needs only a listing of the database's directory.
 
 1. **Start.** Of the snapshots that count, take the one with the largest end. At equal ends take the higher term for replay and restore. Choosing it does not change retention or allow deletion of either snapshot (section 5). With no snapshot, start from an empty database.
 2. **Continue.** Find a log that covers the next position (its start is not after it and its end is at or after it) and apply it; repeat until none is found. Normally the start equals the next position. A log holds the last version of every page it changed, so applying it from the middle gives the same result.
-3. **Several candidates.** Prefer the higher term, then the log that reaches further. If term and end tie, choose a log starting at the next position when one exists, regardless of merge level. If a small log and a verified merged log have the same term and identical start and end, choose the merged log. A checksum failure ends the read without falling back to an overlapping log.
+3. **Several candidates.** Prefer the higher term, then the log that reaches further.
+   If term and end tie, choose a log starting at the next position when one
+   exists. Otherwise, among the tied logs covering that position, choose
+   the one with the latest start. Both choices take precedence over merge
+   level. If a small log and a verified merged log have the same term and
+   identical start and end, choose the merged log. A checksum failure ends
+   the read without falling back to an overlapping log.
 4. **The higher term decides.** Two distinct cut markers of one term fail the read, even if excluded below. Consider terms from highest to lowest. Each snapshot that counts draws a line after its end, including a snapshot not chosen for replay. A cut on the chain draws a line at its start. A lower-term file reaching a line or beyond it does not count. This applies to cuts too. A cut starting beyond a higher-term snapshot’s end cannot head the chain or imply a gap. Start with the highest remaining cut, even if the excluded cut did not name it. From that head follow only its named predecessors, stopping at zero, a missing marker or an excluded one (6.5). A cut outside that chain does not count (6.5).
 5. **Checks.** Every file is verified on its own first. When a log's start equals the next position, its pre-apply checksum must equal the post-apply checksum of the file before it. In every case, after applying a file the checksum of the whole database must equal that file's post-apply checksum.
 6. **A broken chain is an error.** If the directory holds a file that counts and lies further on, and the chain does not reach it, the read fails. The reader does not guess and does not treat the database as empty. A listing comes in pages and is not one moment: a file created behind a page that was already read is missing from it, while a later one is seen. So a reader that finds a gap lists the directory again from the start, and it fails only on a gap that the fresh listing shows as well.
@@ -220,15 +226,23 @@ database of this object. The check needs no scan of other objects.
 | Snapshot | The logs not covered by a snapshot reach max(database size, 4 MiB) | A new snapshot is uploaded, then the snapshots and logs it covers are deleted |
 
 - The merge thresholds bound replay cost. Count only the small logs
-  selected under section 3. Count each selected file once at its full
-  encoded size, even when replay uses only its suffix. For example, if
-  replay selects [1,2] and 62 single-commit logs from 3 through 64, a
-  late [1,1] in the same term leaves the count at 63 and adds no bytes.
+  selected under section 3. A skipped small log contributes neither a file
+  nor bytes, even if it has never been merged. Count each selected file
+  once at its full encoded size, even when replay uses only its suffix.
+  For example, if replay selects [1,2] and 62 single-commit logs from
+  3 through 64, a late [1,1] in the same term leaves the count at 63
+  and adds no bytes.
   Even a first upload can arrive late. A partner with a full disk starts
   uploading [1,1]. Other partners confirm commit 2 and the owner uploads
   [1,2] before [1,1] arrives. Replay skips [1,1] just as it would a late
   retry. If it arrives after the opening sweep, the next covering merge
   or snapshot prunes it when retention permits (sections 5 and 10).
+- After a snapshot through 3, small logs [2,4] and [3,4] in the same
+  term both cover position 4. Neither starts there. In either listing
+  order replay selects [3,4], even if it is larger. With 31 MiB of later
+  selected small logs and fewer than 64 selected small logs in all,
+  a 512 KiB [3,4] brings the total to 31.5 MiB. A 2 MiB [3,4] brings it
+  to 33 MiB and triggers a merge.
 - Suppose a small log and a verified merge both cover [1,2] in the same
   term, followed by 63 single-commit small logs. Replay selects the merge
   in either listing order. Count only the 63 selected small logs and
@@ -246,8 +260,9 @@ database of this object. The check needs no scan of other objects.
   Count the files used for replay under section 3. For example, after a
   snapshot through 10, combine merged logs [11,12] and [13,14] into
   [11,14], all in the same term.
-  Replay needs the snapshot and the new merge. Both older merges stay
-  until a snapshot covers them and sections 5 and 10 permit deletion.
+  Four files remain in the directory. The snapshot and the new merge
+  meet the two-file replay target. Both older merges stay until a snapshot
+  covers them and sections 5 and 10 permit deletion.
 - A large, busy database whose merged logs pile up merges them once more inside `log/1/`. Listings are paged.
 
 **Planning a large directory.** A directory can have more than 65,536 names. In 0.7 the planner
@@ -593,7 +608,9 @@ proof of coverage or namespace deletion still apply.
 For example, after a commit with 4 KiB pages, a commit with two 8 KiB
 pages in its final image starts a new small log. It must supply both
 pages. Supplying just the second page fails even if the old image had
-a first page and the checksums agree.
+a first page and the checksums agree. Even if the local owner rejects
+page-size changes before upload, readers and uploaders still check the
+transition whenever they encounter it.
 
 - Snapshots and logs are LTX files of one pinned version, byte for byte as its specification says. The pin, the specification's text and a set of reference files are in the repository as test cases, and files are read both ways with the reference implementation.
 - A file is a header (format version, flags, page size, number of pages, first and last commit number, time, pre-apply checksum), the pages (ascending by page number, one version per page, each compressed on its own), a page index and a trailer (post-apply checksum, file checksum).

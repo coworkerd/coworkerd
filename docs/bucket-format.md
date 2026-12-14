@@ -536,6 +536,9 @@ A node holds the tenants it serves, not all tenants.
 A forwarded call carries the [version lock table](cluster-state.md#5-one-call-tree-sees-one-deployment-state)
 for the whole call tree. Even if the receiving manifest lacks the root
 Worker or a binding target, use its locked definition and verify its hash.
+The lock selects the definition. Fetch it under the section 4 key
+`tenants/<tenant id>/definitions/<hash>`. Never try the old shared
+`definitions/` prefix.
 Do not install the missing Worker in the manifest. Refuse an incomplete
 lock table, a conflicting label or an unavailable required secret before
 dispatch.
@@ -591,11 +594,19 @@ Only the internal tool changes the system tenant's manifest.
   recheck the active class, namespace and term before dispatch. Never
   acquire a shard of a deleting namespace or a restoring database.
 - Cache hits and callers joining an existing load spend no miss allowance.
-  If a new tenant id needs a slot and none is available or evictable,
-  return HTTP 503 with `CACHE_FULL`, `retryable: true` and
+  Check tenant capacity only when a new slot is known to be needed.
+  If a lookup starts with a tenant id that needs a slot and none is
+  available or evictable, return HTTP 503 with `CACHE_FULL`, `retryable: true` and
   `dispatched: false` before reading the store or charging a miss.
   This takes precedence even when the node's miss allowance is exhausted.
   Free a slot and retry in the same exhausted window to get `MISS_LIMIT`.
+- A new cold hostname lookup can lead to a resident tenant even when
+  every tenant slot is pinned. With no miss allowance left, return
+  `MISS_LIMIT` before any read. Otherwise spend one reservation to resolve
+  the claim and manifest under section 5. A resident owner can serve
+  without a new slot. If the confirmed owner needs a slot and none is
+  available or evictable, return `CACHE_FULL` before dispatch. Neither
+  charge a second reservation nor refund the first.
 - Each admitted cold lookup, including one for an existing tenant, draws
   on the node's miss allowance. With room in the cache and two lookups left,
   start a load for A, join it while its read waits, then load B. B gets
@@ -605,8 +616,10 @@ Only the internal tool changes the system tenant's manifest.
   `retryable: true` and `dispatched: false`. Set `Retry-After` to the time
   left in the current window rounded up to whole seconds, with a minimum
   of 1. For example, 2,499 ms left gives 3 and an expired window gives 1.
-  The same rule applies with zero allowance. In that case each cold retry
-  is refused without a store read, and warm hits still work.
+  If the window expires between refusal and reply, return 1 even when a
+  new lookup could already succeed. The same minimum applies with zero
+  allowance. In that case each cold retry is refused without a store read,
+  and warm hits still work. The delay promises no future admission.
 - Only the internal tool writes the manifest of the system tenant `default`, which every node keeps loaded.
   An ordinary tenant can specify an exact hostname it holds. For the default host or the
   wildcard `*`, the first complete path segment must be its tenant id. Turning off
@@ -713,7 +726,9 @@ Deleting a class, a database or a tenant uses one flow:
    shard of that namespace and release its ownership pin before returning
    to the caller. A late, failed or conflicting read cannot undo the revocation.
    Keep local tracking bounded as namespaces are deleted and terms released.
-   A late grant for a released term must still fail. Section 6.1 of
+   With a fixed number of pending checks and held shards, local history
+   must not grow with every retired namespace or term. Even after local
+   cleanup, a late grant for a released term must fail. Section 6.1 of
    durable-data-format.md governs the records retained in the bucket.
 4. The control plane removes everything below `do/<namespace id>/` and abandons unfinished multipart uploads
    there.
@@ -779,6 +794,15 @@ After the namespace checks and before authorizing a copy, read the live
 manifest under section 5 and verify the same reservation again. Activation
 can leave the registration intact while the node still holds an older
 revision and the change notice has yet to arrive.
+
+Activation ends permission to start copying. Before publishing activation,
+prevent older attempts from starting new writes to the destination. If a
+retry overlaps a copy already writing, activation waits for those writes
+to settle or be fenced so they can no longer affect the destination.
+A successful section 5 read alone cannot exclude a later activation.
+If another writer activates after that read but before the copy starts,
+match the live receipt and return without copying. Preserve any writes
+made to the active database.
 
 For a pending reservation, check first for a complete, verified copy. If copying
 still needs source data, resume only at the recorded bookmark. If that history is

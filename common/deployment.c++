@@ -199,9 +199,10 @@ std::vector<DurableObjectBindingDefinition> sortedDurableBindings(const VersionD
 std::vector<std::string> sortedNames(std::vector<std::string> names) { std::sort(names.begin(), names.end()); return names; }
 }  // namespace
 
-void validateDefinition(const VersionDefinition& version) {
-  // A Worker's full name; its Bindings stay within its tenant (cross-tenant Bindings are not in this version).
-  KJ_REQUIRE(workerFullName(version.workerId), "invalid workerId (<tenant>/<worker>)");
+// Identity and the definition hash belong to the decoder for each format.
+static void checkWorkerSettings(const VersionDefinition& version,
+    bool (*validWorker)(const std::string&)) {
+  KJ_REQUIRE(validWorker(version.workerId), "invalid workerId (<tenant>/<worker>)");
   const auto tenant = tenantOf(version.workerId);
   KJ_REQUIRE(deploymentSafeName(version.versionId), "invalid versionId");
   KJ_REQUIRE(version.format == "v1" || version.format == "v2", "unsupported definition format");
@@ -233,7 +234,7 @@ void validateDefinition(const VersionDefinition& version) {
       ++assetBindings;
       continue;
     }
-    KJ_REQUIRE(deploymentSafeName(binding.name) && workerFullName(binding.workerId),
+    KJ_REQUIRE(deploymentSafeName(binding.name) && validWorker(binding.workerId),
         "invalid Binding name or workerId");
     KJ_REQUIRE(tenantOf(binding.workerId) == tenant, "a Binding names a Worker of another tenant", binding.name.c_str());
     KJ_REQUIRE(names.insert(binding.name).second, "duplicate Binding name", binding.name.c_str());
@@ -296,6 +297,17 @@ void validateDefinition(const VersionDefinition& version) {
         std::all_of(version.bindings.begin(), version.bindings.end(), [](const auto& b) { return b.entrypoint.empty(); }),
         "v2 configuration requires format v2");
   }
+}
+
+void validateStoredWorkerSettings(const VersionDefinition& version) {
+  // state::readDefinition already validated the tenant and local name.
+  checkWorkerSettings(version, [](const std::string& id) {
+    return !tenantOf(id).empty() && deploymentSafeName(workerNameOf(id));
+  });
+}
+
+void validateDefinition(const VersionDefinition& version) {
+  checkWorkerSettings(version, workerFullName);
   KJ_REQUIRE(version.definitionHash == deploymentSha256(definitionEncoding(version)),
       "definition hash mismatch", version.key().c_str());
 }
