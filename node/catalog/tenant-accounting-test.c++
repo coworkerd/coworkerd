@@ -53,6 +53,23 @@ struct Store final : AccountingSource {
   std::string sealed;
   std::vector<std::string> tokens;
   size_t reads = 0;
+  std::map<UsageId, UsageCounts> proven;
+  bool confirmsLegacy(const UsageId& key, const UsageCounts& counts) const override {
+    auto it = proven.find(key);
+    return it != proven.end() && same(it->second, counts);
+  }
+  std::string sealedBefore(const std::string& node) const override {
+    check(node == "own", "wrong seal owner");
+    return sealed;
+  }
+  UsageListing list() const {
+    UsageListing page;
+    for (const auto& [key, row] : saved) page.rows.push_back(key);
+    return page;
+  }
+  void erase(const UsageListing& remove) {
+    for (const auto& key : remove.rows) saved.erase(key);
+  }
   bool sealBefore(const std::string& node, const std::string& cutoff) override {
     check(node == "own", "wrong writer fence");
     if (applying) return false;
@@ -129,6 +146,8 @@ void mixed(kj::WaitScope& wait) {
   recent.rows = {{id, 2, {5}}, {id, 2, {5}}, {id, 1, {4}},
       {{"own", earlier, "routes"}, 1, {90}}, {{"own", hour, "c"}, 1, {15}}};
   recent.rows.push_back({{"own", "2026-12-14T06", "routes"}, 1, {100}});
+  store.proven[{"peer", hour, "routes"}] = {7};
+  store.proven[{"own", hour, "b"}] = {13};
   store.pages = {old, recent};
   for (int order = 0; order < 2; ++order) {
     check(historicalUsage(store, query).wait(wait).value().requests == 12, "mixed representations");
@@ -148,6 +167,7 @@ void mixed(kj::WaitScope& wait) {
   check(!ledger.flush(id).wait(wait) && store.writes == 0 && ledger.dirty().size() == 1, "partial seed");
   store.incomplete.reset();
   store.pages = {old};
+  store.proven[id] = {3};
   store.duringRead = [&] { ledger.charge("routes", hour, {.cpuMs = 1.25}); };
   store.duringWrite = [&] { ledger.charge("routes", hour, {.isolateMs = 4}); };
   store.loseReply = true;
@@ -232,13 +252,81 @@ void restartDuringWrite(kj::WaitScope& wait) {
   legacy.pages.resize(1);
   legacy.pages[0].legacy = {{"own", hour, 1, {{"routes", {5}}}}};
   legacy.applying = true;
+  {
+    TenantAccounting prior(legacy, "own", start, 744);
+    prior.charge("routes", hour, {1});
+    auto gate = kj::newPromiseAndFulfiller<void>();
+    legacy.seed.emplace(kj::mv(gate.promise));
+    auto cancelled = prior.flush(id);
+    check(!cancelled.poll(wait), "legacy seed did not suspend");
+  }
   TenantAccounting upgrade(legacy, "own", start, 744);
   upgrade.charge("routes", hour, {1});
   check(!upgrade.flush(id).wait(wait) && legacy.writes == 0, "seeded unfenced legacy count");
   legacy.pages[0].legacy = {{"own", hour, 2, {{"routes", {7}}}}};
   legacy.applying = false;
+  legacy.proven[id] = {7};
   check(upgrade.flush(id).wait(wait) && historicalUsage(legacy, query).wait(wait)->requests == 8,
       "missed delayed legacy upload");
+}
+
+void legacyOrders(kj::WaitScope& wait) {
+  enum Event { APPLY5, APPLY7, REPLY5, REPLY7 };
+  std::array events{APPLY5, APPLY7, REPLY5, REPLY7};
+  const UsageId sibling{"own", hour, "b"};
+  const UsageQuery other{"b", hour, hour, {}};
+  size_t orders = 0;
+  do {
+    if (std::find(events.begin(), events.end(), REPLY5) < std::find(events.begin(), events.end(), APPLY5) ||
+        std::find(events.begin(), events.end(), REPLY7) < std::find(events.begin(), events.end(), APPLY7))
+      continue;
+    ++orders;
+    uint64_t landed = 0, lastReply = 0;
+    for (auto event : events) {
+      if (event == APPLY5 || event == APPLY7) landed = event == APPLY5 ? 5 : 7;
+      else lastReply = event == REPLY5 ? 5 : 7;
+    }
+    for (bool proof : {false, true}) {
+      Store store;
+      store.pages.resize(1);
+      store.pages[0].legacy = {{"own", hour, landed, {{"routes", {landed}}, {"b", {13}}}}};
+      store.proven[sibling] = {13};
+      // Only external evidence of the cumulative seven can authorize the seed.
+      if (proof) store.proven[id] = {7};
+      TenantAccounting restarted(store, "own", start, 744);
+      restarted.charge("routes", hour, {1});
+      bool ready = proof && landed == 7;
+      check(restarted.flush(id).wait(wait) == ready && store.writes == size_t(ready) &&
+          restarted.dirty().empty() == ready, lastReply == 7 ? "trusted last reply" : "trusted settled queue");
+      auto history = historicalUsage(store, query).wait(wait);
+      check(ready ? history && history->requests == 8 : !history, "unproven legacy history");
+      check(historicalUsage(store, other).wait(wait)->requests == 13, "lost sibling baseline");
+    }
+  } while (std::next_permutation(events.begin(), events.end()));
+  check(orders == 6, "legacy order coverage");
+
+  for (bool reverse : {false, true}) {
+    Store store;
+    store.pages.resize(2);
+    store.pages[0].legacy = {{"own", hour, 0, {{"routes", {5}}, {"b", {13}}}}};
+    store.pages[1].legacy = {{"own", hour, 0, {{"routes", {7}}, {"b", {13}}}}};
+    if (reverse) std::reverse(store.pages.begin(), store.pages.end());
+    // Keep evidence fixed while the first and last observations trade places.
+    store.proven[id] = {7};
+    store.proven[sibling] = {13};
+    TenantAccounting ledger(store, "own", start, 744);
+    ledger.charge("routes", hour, {1});
+    check(!historicalUsage(store, query).wait(wait) && !ledger.flush(id).wait(wait) &&
+        !store.writes, "page order resolved a conflicting tie");
+    check(historicalUsage(store, other).wait(wait)->requests == 13, "equal sibling tie");
+    store.saved[id] = {id, 1, {7}};
+    check(ledger.flush(id).wait(wait) && historicalUsage(store, query).wait(wait)->requests == 8 &&
+        historicalUsage(store, other).wait(wait)->requests == 13, "authoritative replacement scope");
+    store.saved.clear();
+    store.pages.emplace_back().legacy = {{"own", hour, 1, {{"routes", {9}}}}};
+    store.proven[id] = {9};
+    check(historicalUsage(store, query).wait(wait)->requests == 9, "older tie masked latest legacy row");
+  }
 }
 
 void limits(kj::WaitScope& wait) {
@@ -311,28 +399,34 @@ void logsAndBounds(kj::WaitScope& wait) {
 void prune() {
   UsageListing list{{{"own", earlier}, {"own", hour}, {"peer", earlier}},
       {{"own", earlier, "routes"}, id, {"peer", earlier, "routes"}}};
-  const auto now = usageHourStartMs(hour) + 31ull * 24 * 3600000 + 111;
+  const auto now = usageHourStartMs(hour) + 31ull * 24 * 3600000 + 1800000;
   Store store;
   TenantAccounting ledger(store, "own", start, 744);
-  auto expired = ledger.expiredUsage(now, list).value();
+  auto expired = ledger.beginSweep(now).value().expiredUsage(list).value();
   check(expired.legacy == std::vector<state::HourlyUsageKey>{{"own", earlier}}, "legacy retention");
   check(expired.rows == std::vector<UsageId>{{"own", earlier, "routes"}}, "row retention");
-  check(!ledger.expiredUsage(now, {}), "partial listing");
+  check(!ledger.beginSweep(now).value().expiredUsage({}), "partial listing");
   for (auto hours : {0, 744, 1000}) {
     Store other;
     TenantAccounting bounded(other, "own", 1, hours);
-    check(bounded.expiredUsage(1, list)->legacy.empty(), "underflow");
-    check(bounded.expiredUsage(now, list)->rows == expired.rows, "31-day boundary");
-    auto old = bounded.expiredUsage(afterRetention, list).value();
+    check(bounded.retentionHours() == 744, "effective retention");
+    check(bounded.beginSweep(1).value().expiredUsage(list)->legacy.empty(), "underflow");
+    auto boundary = bounded.beginSweep(now).value().expiredUsage(list).value();
+    check(boundary.rows == expired.rows && boundary.legacy == expired.legacy, "31-day boundary");
+    auto old = bounded.beginSweep(afterRetention).value().expiredUsage(list).value();
     check(old.rows.size() == 2 && old.legacy.size() == 2, "retention cap");
   }
+  Store clock;
+  TenantAccounting lateStart(clock, "own", afterRetention, 744);
+  lateStart.charge("routes", hour, {1});
+  check(lateStart.dirty().empty(), "startup ignored time");
   Store shorter;
   TenantAccounting brief(shorter, "own", start, 1);
-  check(brief.expiredUsage(start + 3600000, list)->rows == expired.rows, "short retention");
+  check(brief.retentionHours() == 1, "short effective retention");
+  check(brief.beginSweep(start + 3600000).value().expiredUsage(list)->rows == expired.rows, "short retention");
 }
 
 void expirePending(kj::WaitScope& wait) {
-  UsageListing list{{}, {id}};
   for (int revision : {1, 2}) {
     Store store;
     TenantAccounting ledger(store, "own", start, 744);
@@ -345,12 +439,12 @@ void expirePending(kj::WaitScope& wait) {
     check(!ledger.flush(id).wait(wait) && store.saved.at(id).revision == uint64_t(revision),
         "missing uncertain delivery");
     ledger.charge("routes", hour, {5});
-    auto expired = ledger.expiredUsage(afterRetention, list).value();
-    for (auto& key : expired.rows) store.saved.erase(key);
+    auto pass = ledger.beginSweep(afterRetention).value();
+    store.erase(pass.expiredUsage(store.list()).value());
     check(ledger.flush(id).wait(wait) && ledger.dirty().empty() && store.writes == size_t(revision),
         "retried expired delivery");
     check(historicalUsage(store, query).wait(wait)->requests == 0, "expired row reappeared");
-    ledger.expiredUsage(start, list);
+    ledger.beginSweep(start);
     ledger.charge("routes", hour, {1});
     TenantAccounting restart(store, "own", afterRetention, 744);
     restart.charge("routes", hour, {1});
@@ -365,17 +459,60 @@ void expirePending(kj::WaitScope& wait) {
     delay.emplace(kj::mv(gate.promise));
     auto pending = ledger.flush(id);
     check(!pending.poll(wait), "flush did not suspend");
-    auto remove = ledger.expiredUsage(afterRetention, list);
-    check(remove.has_value() == (stage != 1), "sweep raced outstanding put");
-    if (remove) store.saved.erase(id);
+    auto pass = ledger.beginSweep(afterRetention);
+    check(pass.has_value() == (stage != 1), "sweep raced outstanding put");
+    if (pass) {
+      auto remove = pass->expiredUsage(store.list()).value();
+      check(remove.rows.size() == size_t(stage == 2), "wrong busy removal set");
+      store.erase(remove);
+    }
     gate.fulfiller->fulfill();
     check(pending.wait(wait) && ledger.dirty().empty(), "stuck expired row");
-    if (!remove) {
-      check(ledger.expiredUsage(afterRetention, list)->rows == list.rows, "fence retry");
-      store.saved.erase(id);
+    if (!pass) {
+      auto retry = ledger.beginSweep(afterRetention).value();
+      auto remove = retry.expiredUsage(store.list()).value();
+      check(remove.rows == std::vector<UsageId>{id}, "fresh listing missed settled put");
+      store.erase(remove);
     }
-    check(store.saved.empty() && store.writes == (stage != 0), "late publication after sweep");
+    check(store.saved.empty() && store.writes == (stage != 0) &&
+        historicalUsage(store, query).wait(wait)->requests == 0, "late publication after sweep");
   }
+}
+
+void sweepPages(kj::WaitScope& wait) {
+  Store store;
+  store.pages.resize(1);
+  store.pages[0].legacy = {{"own", hour, 1, {{"routes", {5}}}}};
+  store.proven[id] = {5};
+  store.saved[id] = {id, 1, {7}};
+  UsageListing legacy{{{"own", hour}}, {}};
+  constexpr uint64_t hourMs = 3600000;
+  auto atSeven = start + 2 * hourMs;
+  UsageListing delayed;
+  {
+    TenantAccounting ledger(store, "own", start, 1);
+    auto pass = ledger.beginSweep(atSeven - 1).value();
+    check(pass.expiredUsage(legacy)->legacy.empty(), "lost cutoff hour");
+    // Advance the ledger clock while the first pass waits for page two.
+    auto later = ledger.beginSweep(atSeven).value();
+    store.erase(pass.expiredUsage(store.list()).value());
+    check(historicalUsage(store, query).wait(wait)->requests == 7, "cutoff changed between pages");
+    auto remove = later.expiredUsage(legacy).value();
+    check(remove.legacy == legacy.legacy, "missed expired legacy hour");
+    store.pages.clear();
+    delayed = later.expiredUsage(store.list()).value();
+    check(delayed.rows == std::vector<UsageId>{id}, "missed replacement");
+  }
+  // A longer retention or reversed clock must not reopen the hour while
+  // a deletion issued by the previous writer can still arrive.
+  TenantAccounting restart(store, "own", start, 24);
+  restart.charge("routes", hour, {1});
+  check(restart.dirty().empty() && restart.flush(id).wait(wait) && !store.writes,
+      "restart reopened sealed hour");
+  store.erase(delayed);
+  check(historicalUsage(store, query).wait(wait)->requests == 0, "delayed removal lost new usage");
+  restart.charge("routes", usageHour(start + hourMs), {1});
+  check(restart.dirty().size() == 1, "sealed cutoff hour excluded");
 }
 
 void storage() {
@@ -425,6 +562,8 @@ void orderings(kj::WaitScope& wait) {
     UsagePage old;
     old.legacy = {{"own", hour, 1, {{"routes", {2}}}}, {"peer", hour, 1, {{"routes", {7}}}}};
     store.pages = {old};
+    store.proven[id] = {2};
+    store.proven[{"peer", hour, "routes"}] = {7};
     auto ledger = std::make_unique<TenantAccounting>(store, "own", start, 744);
     StorageContributions view("routes", "own");
     bool retired = false;
@@ -504,10 +643,12 @@ int main() {
     delayed(wait);
     interrupted(wait);
     restartDuringWrite(wait);
+    legacyOrders(wait);
     limits(wait);
     logOrder(wait);
     logsAndBounds(wait);
     expirePending(wait);
+    sweepPages(wait);
     prune();
     storage();
     orderings(wait);

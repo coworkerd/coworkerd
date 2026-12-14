@@ -39,29 +39,48 @@ struct UsagePage {
 class AccountingSource {
 public:
   virtual ~AccountingSource() noexcept(false) = default;
-  // Stream both forms. Reject uncertain reads, return nullopt on an
-  // incomplete page. A confirmed miss is an empty complete page. Before
-  // seeding, settle previous writers (including legacy uploads) or return
-  // an incomplete page. Otherwise a restart could miss a delayed baseline.
+  // Stream both forms. Exclude prior writers and settle or fence their
+  // uploads before seeding. Prove misses as well, including on restart.
+  // Return nullopt for any incomplete page or uncertain baseline.
   virtual kj::Promise<std::optional<UsagePage>> page(UsageQuery query, std::string after) = 0;
+  // XW supplies evidence for the selected legacy counts after paging.
+  // Every acknowledged charge must be represented exactly once. Neither
+  // settled uploads nor the last reply or final object alone proves this.
+  virtual bool confirmsLegacy(const UsageId&, const UsageCounts&) const = 0;
   // Serialize publication under the node writer fence. Advance one revision,
   // accept an identical retry and reject stale writes. This is a logical
   // operation, not a requirement for conditional overwrite in the bucket.
   // False or a failed promise leaves delivery uncertain.
   virtual kj::Promise<bool> replace(HourlyRow row) = 0;
-  // Before deletion, fence older hours against outstanding puts (including
-  // cancelled ones). Return false until they have settled or cannot apply.
+  // At writer handoff, restore the durable first retained hour for this
+  // node. Empty means no seal. Fail startup if the bound is uncertain.
+  virtual std::string sealedBefore(const std::string& node) const = 0;
+  // Fence older puts including cancelled ones. Before returning true,
+  // persist the monotonic cutoff under the writer fence and reject all
+  // future older puts, even after restart or a change in retention.
   virtual bool sealBefore(const std::string& node, const std::string& cutoff) = 0;
 };
 
 // No membership filter. Incomplete reads produce no authoritative total.
 kj::Promise<std::optional<UsageCounts>> historicalUsage(AccountingSource&, UsageQuery);
 
-// Apply to complete listing pages with a stable continuation. XW removes
-// only returned objects. Do not declare the pass finished until end of list.
+// A complete page from one stable listing of both representations.
 struct UsageListing {
   std::vector<state::HourlyUsageKey> legacy;
   std::vector<UsageId> rows;
+};
+
+// Begin the listing only after acquiring a sweep. Reuse it for every
+// page through end of list. XW deletes only the returned keys. A failed
+// page needs a retry, never a successful end of list.
+class UsageSweep {
+public:
+  std::optional<UsageListing> expiredUsage(const std::optional<UsageListing>& page) const;
+
+private:
+  friend class TenantAccounting;
+  UsageSweep(const std::string& node, const std::string& cutoff): node(node), cutoff(cutoff) {}
+  std::string node, cutoff;
 };
 
 // One cursor per cumulative log source and tenant, owned by the sampler,
@@ -78,9 +97,10 @@ public:
   // Supply store time at startup, also on restart. Zero and settings above
   // the format limit use the maximum retention of 31 days.
   TenantAccounting(AccountingSource&, std::string node, uint64_t nowMs, uint32_t retentionHours);
-  // Advance the same cutoff used by charge and flush. Retry a null result
-  // with a fresh listing after the writer fence or listing recovers.
-  std::optional<UsageListing> expiredUsage(uint64_t nowMs, const std::optional<UsageListing>& page);
+  uint32_t retentionHours() const { return keepMs / 3600000; }
+  // Advance the ledger cutoff and establish the writer fence before
+  // starting any listing. On failure retry before reading page one.
+  std::optional<UsageSweep> beginSweep(uint64_t nowMs);
   void charge(std::string tenant, std::string hour, UsageCounts delta);
   // Assign consecutive numbers from 1 at sampling time, across epochs.
   // On a gap, retain the reply at the sampler and retry it in order.

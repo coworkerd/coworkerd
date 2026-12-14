@@ -34,7 +34,12 @@ bool empty(const UsageCounts& c) {
 struct Latest {
   uint64_t revision = 0, legacyTime = 0;
   UsageCounts counts;
+  bool conflict = false;
 };
+bool equalCounts(const UsageCounts& a, const UsageCounts& b) {
+  return std::tie(a.requests, a.logLines, a.egressBytes, a.cpuMs, a.isolateMs) ==
+      std::tie(b.requests, b.logLines, b.egressBytes, b.cpuMs, b.isolateMs);
+}
 using Selection = std::map<UsageId, Latest>;
 
 // Restart and historical queries must agree even if a listing repeats a row
@@ -60,9 +65,14 @@ kj::Promise<std::optional<Selection>> selectUsage(AccountingSource& source, Usag
       auto it = legacy.tenants.find(query.tenant);
       if (!matches(id) || it == legacy.tenants.end()) continue;
       state::key(state::HourlyUsageKey{id.node, id.hour});
-      auto& best = selected[id];
-      if (!best.revision && legacy.updatedAtUnixMs >= best.legacyTime)
+      auto [pos, first] = selected.try_emplace(id);
+      auto& best = pos->second;
+      if (best.revision) continue;
+      if (first || legacy.updatedAtUnixMs > best.legacyTime) {
         best = {0, legacy.updatedAtUnixMs, it->second};
+      } else if (legacy.updatedAtUnixMs == best.legacyTime && !equalCounts(it->second, best.counts)) {
+        best.conflict = true;
+      }
     }
     for (const auto& row : page->rows) {
       if (!matches(row.id)) continue;
@@ -75,6 +85,12 @@ kj::Promise<std::optional<Selection>> selectUsage(AccountingSource& source, Usag
         "repeated usage continuation");
     after = std::move(page->next);
   } while (!after.empty());
+  // A replacement or a strictly newer observation can resolve a tie
+  // on a later page. Require independent proof for any remaining legacy row.
+  for (const auto& [id, best] : selected) {
+    if (!best.revision && (best.conflict || !source.confirmsLegacy(id, best.counts)))
+      co_return std::nullopt;
+  }
   co_return selected;
 }
 }  // namespace
@@ -87,13 +103,16 @@ kj::Promise<std::optional<UsageCounts>> historicalUsage(AccountingSource& source
   co_return total;
 }
 
-std::optional<UsageListing> TenantAccounting::expiredUsage(
-    uint64_t nowMs, const std::optional<UsageListing>& page) {
+std::optional<UsageSweep> TenantAccounting::beginSweep(uint64_t nowMs) {
   if (nowMs > keepMs) cutoff = std::max(cutoff, usageHour(nowMs - keepMs));
+  if (!cutoff.empty() && !source.sealBefore(node, cutoff)) return std::nullopt;
+  return UsageSweep(node, cutoff);
+}
+
+std::optional<UsageListing> UsageSweep::expiredUsage(const std::optional<UsageListing>& page) const {
   if (!page) return std::nullopt;
   UsageListing remove;
   if (cutoff.empty()) return remove;
-  if (!source.sealBefore(node, cutoff)) return std::nullopt;
   for (const auto& key : page->legacy) {
     state::key(key);
     if (key.nodeId == node && key.hour < cutoff) remove.legacy.push_back(key);
@@ -113,7 +132,9 @@ TenantAccounting::TenantAccounting(AccountingSource& source, std::string node,
   constexpr uint32_t maxHours = 31 * 24;
   if (!retentionHours || retentionHours > maxHours) retentionHours = maxHours;
   keepMs = uint64_t(retentionHours) * 3600000;
-  if (nowMs > keepMs) cutoff = usageHour(nowMs - keepMs);
+  cutoff = source.sealedBefore(this->node);
+  if (!cutoff.empty()) state::key(state::HourlyUsageKey{this->node, cutoff});
+  if (nowMs > keepMs) cutoff = std::max(cutoff, usageHour(nowMs - keepMs));
 }
 
 void TenantAccounting::charge(std::string tenant, std::string hour, UsageCounts delta) {
