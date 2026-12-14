@@ -226,6 +226,13 @@ void checkTransition(const Manifest& base, const Revision& edit) {
       KJ_REQUIRE(db.status == "restoring" && replacement.restore == db.restore,
           "changed restore reservation");
     }
+    if (replacement.status == "active") {
+      const auto& expected = db.status == "restoring" ? db.restore : db.restoreReceipt;
+      KJ_REQUIRE(replacement.restoreReceipt == expected, "missing or changed restore receipt");
+    }
+  }
+  for (const auto& [name, db]: next.databases) {
+    KJ_REQUIRE(!db.restoreReceipt || base.databases.contains(name), "receipt without a reservation");
   }
   for (auto& [worker, value]: base.workers) {
     if (value.namespaces.empty()) continue;
@@ -263,6 +270,7 @@ void checkTransition(const Manifest& base, const Revision& edit) {
     if (next.databases.at(name).status == "deleting") {
       db.status = "deleting";
       db.restore.reset();
+      db.restoreReceipt.reset();
     }
   }
   for (auto& [name, worker]: allowed.workers) {

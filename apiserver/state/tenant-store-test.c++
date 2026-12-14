@@ -1171,6 +1171,57 @@ void restoreReservation(kj::WaitScope& wait) {
       !c.io.count(key(NamespaceKey{source, false})), "unchanged restore needed a live source");
 }
 
+void receiptTransitions(kj::WaitScope& wait) {
+  BucketFacts b;
+  auto m = reservation(b);
+  auto intent = m.databases.at("target").restore;
+  b.seed(m);
+  Client c(b);
+  auto activate = [](const Manifest& base) {
+    Revision r{base};
+    auto& db = r.manifest.databases.at("target");
+    db.status = "active";
+    db.restoreReceipt = std::exchange(db.restore, std::nullopt);
+    return r;
+  };
+  // Neither activation nor a later edit may drop or replace the proof.
+  for (bool activated: {false, true}) {
+    for (bool drop: {false, true}) {
+      fails(c.commit("a", [&](const Manifest& base) {
+        auto r = activated ? append("note")(base) : activate(base);
+        auto& receipt = r.manifest.databases.at("target").restoreReceipt;
+        if (drop) receipt.reset();
+        else receipt->operationId += "-changed";
+        return r;
+      }), wait);
+    }
+    if (!activated) c.commit("a", activate).wait(wait);
+  }
+  auto next = c.commit("a", append("note")).wait(wait);
+  check(next.revision == 3 && next.databases.at("target").restoreReceipt == intent,
+      "lost the receipt on an unrelated edit");
+  fails(c.commit("a", [](const Manifest& base) {
+    Revision r{base};
+    auto& db = r.manifest.databases["new"];
+    db = base.databases.at("target");
+    db.id = std::string(64, 'e');
+    db.createdRevision = base.revision + 1;
+    db.restoreReceipt->operationId += "-new";
+    r.registrations.push_back({db.id, "a", NamespaceRegistration::DATABASE, 1024, 13});
+    return r;
+  }), wait);
+  auto deleted = c.commit("a", [](const Manifest& base) {
+    Revision r{base};
+    r.manifest.status = "deleting";
+    auto& db = r.manifest.databases.at("target");
+    db.status = "deleting";
+    db.restoreReceipt.reset();
+    return r;
+  }).wait(wait);
+  check(deleted.revision == 4 && !deleted.databases.at("target").restoreReceipt,
+      "tenant deletion retained the receipt");
+}
+
 void releaseAfterPurge(kj::WaitScope& wait) {
   {
     BucketFacts b;
@@ -2910,6 +2961,7 @@ int main() {
   deletionDuringRepair(wait);
   guardedMappings(wait);
   restoreReservation(wait);
+  receiptTransitions(wait);
   releaseAfterPurge(wait);
   tenantDeletion(wait);
   refreshRegistrations(wait);
