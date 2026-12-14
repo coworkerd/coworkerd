@@ -176,13 +176,21 @@ struct RuntimeTrial {
 
 template <class Refusal>
 kj::Promise<std::optional<std::variant<RuntimeRequest, Refusal>>> prepareRuntimeTrial(
-    const RuntimeConsumers& runtime, RuntimeTrial trial,
+    const RuntimeConsumers& runtime, CatalogSource& store, RuntimeTrial trial,
     std::function<kj::Promise<std::variant<RequestTenants, Refusal>>(Lookup)> prepare,
     std::function<bool(const Tenant&)> ready) {
   if (!trial.current(runtime)) co_return std::nullopt;
   // The live revision index has the same key and different inputs.
   RuntimeConsumers isolated;
   auto result = co_await prepareRuntimeRequest<Refusal>(isolated, trial.proposed, std::move(prepare));
+  // A writer may have stopped before announcing a commit. A resident hit
+  // cannot establish the latest revision. Check section 5 after the wait,
+  // then fence any local invalidation that raced this read.
+  const auto& base = trial.base->view()->manifest;
+  auto fresh = co_await store.read(base.tenantId);
+  if (!fresh || fresh->status != "active" || fresh->tenantId != base.tenantId ||
+      fresh->revision != base.revision || fresh->computation != base.computation)
+    co_return std::nullopt;
   if (!trial.current(runtime) || !ready(trial.base->view())) co_return std::nullopt;
   co_return std::move(result);
 }

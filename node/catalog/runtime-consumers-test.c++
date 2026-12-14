@@ -414,6 +414,8 @@ struct Store final : CatalogSource {
 void trialInputs(kj::WaitScope& wait, const Tenant& old, const Tenant& next) {
   RuntimeConsumers runtime;
   auto ticket = runtime.publish(old, {}).front();
+  Store store;
+  store.registrations["a"] = old;
   auto proposal = std::make_shared<LoadedTenant>(*next);
   auto& m = proposal->manifest;
   m.revision = old->manifest.revision;
@@ -430,7 +432,7 @@ void trialInputs(kj::WaitScope& wait, const Tenant& old, const Tenant& next) {
     return Reply{RequestTenants{proposal, provider}};
   };
   auto ready = [&](const Tenant& base) { return base == old; };
-  auto result = prepareRuntimeTrial<std::string>(runtime, trial, resolve, ready).wait(wait);
+  auto result = prepareRuntimeTrial<std::string>(runtime, store, trial, resolve, ready).wait(wait);
   check(result && resolutions == 1, "trial skipped ordinary preparation");
   Access catalog;
   auto placement = PendingPlacement::admit(catalog, std::get<RuntimeRequest>(std::move(*result)));
@@ -450,7 +452,7 @@ void trialInputs(kj::WaitScope& wait, const Tenant& old, const Tenant& next) {
     runtime.bind(request, {}, [](const auto&, const auto&) -> std::optional<std::string> { return {}; });
     throw std::runtime_error("trial ignored secret failure");
   } catch (const kj::Exception&) {}
-  auto refused = prepareRuntimeTrial<std::string>(runtime, trial,
+  auto refused = prepareRuntimeTrial<std::string>(runtime, store, trial,
       [](Lookup) -> kj::Promise<Reply> { return Reply{std::string("policy")}; }, ready).wait(wait);
   check(refused && std::get<std::string>(*refused) == "policy", "trial skipped policy refusal");
   placement.reset();
@@ -460,16 +462,48 @@ void trialInputs(kj::WaitScope& wait, const Tenant& old, const Tenant& next) {
       !runtime.current("b") && !ticket->revision->version("app", "next") &&
       live.source.workers.at("a/app").limits.memoryMiB == 128 &&
       live.source.workers.at("a/app").pin.versionId == "v", "trial changed live deployment");
-  check(!prepareRuntimeTrial<std::string>(runtime, trial, resolve,
+  check(!prepareRuntimeTrial<std::string>(runtime, store, trial, resolve,
       [](const Tenant&) { return false; }).wait(wait), "trial ignored pending refresh");
-  auto mismatch = prepareRuntimeTrial<std::string>(runtime, {ticket->revision, {next, "app"}},
-      [](Lookup) -> kj::Promise<Reply> { return Reply{std::string("unexpected")}; }, ready);
+  auto mismatch = prepareRuntimeTrial<std::string>(runtime, store, {ticket->revision, {next, "app"}},
+      [&](Lookup) -> kj::Promise<Reply> {
+    ++resolutions;
+    return Reply{std::string("unexpected")};
+  }, ready);
   check(!mismatch.wait(wait) && resolutions == 2, "trial accepted mismatched base");
+  // The committing node stops before announcing revision 8. Both the
+  // local ticket and the pending-refresh check still say revision 7.
+  for (bool refusal : {false, true}) {
+    store.reads.clear();
+    auto gate = kj::newPromiseAndFulfiller<Reply>();
+    auto pending = prepareRuntimeTrial<std::string>(runtime, store, trial,
+        [&](Lookup) { return kj::mv(gate.promise); }, ready);
+    check(!pending.poll(wait) && store.reads.empty(), "trial checked before provider");
+    auto deleting = view("a", 8);
+    deleting->manifest.status = "deleting";
+    store.registrations["a"] = deleting;
+    if (refusal) gate.fulfiller->fulfill(Reply{std::string("policy")});
+    else gate.fulfiller->fulfill(Reply{RequestTenants{proposal, provider}});
+    check(!pending.wait(wait) && runtime.current("a") == ticket, "trial missed unannounced deletion");
+    check(store.reads == std::vector<std::string>{"a"}, "trial missing fresh base read");
+    store.registrations["a"] = old;
+  }
+  store.registrations["a"] = next;
+  check(!prepareRuntimeTrial<std::string>(runtime, store, trial, resolve, ready).wait(wait),
+      "trial accepted a different live revision");
+  auto other = std::make_shared<LoadedTenant>(*old);
+  other->manifest.computation[0] ^= 1;
+  store.registrations["a"] = other;
+  check(!prepareRuntimeTrial<std::string>(runtime, store, trial, resolve, ready).wait(wait),
+      "trial accepted a different computation");
+  store.registrations.erase("a");
+  check(!prepareRuntimeTrial<std::string>(runtime, store, trial, resolve, ready).wait(wait),
+      "trial accepted an absent tenant");
+  store.registrations["a"] = old;
   for (bool evict : {false, true}) {
     RuntimeConsumers changing;
     auto base = changing.publish(old, {}).front()->revision;
     auto gate = kj::newPromiseAndFulfiller<Reply>();
-    auto pending = prepareRuntimeTrial<std::string>(changing, {base, trial.proposed},
+    auto pending = prepareRuntimeTrial<std::string>(changing, store, {base, trial.proposed},
         [&](Lookup) { return kj::mv(gate.promise); }, ready);
     check(!pending.poll(wait), "trial did not wait for provider");
     if (evict) changing.evict("a");
@@ -566,7 +600,18 @@ void forwardedLabels(kj::WaitScope& wait) {
   auto eight = runtime.publish(next, {}).front()->revision;
   auto rollback = std::make_shared<LoadedTenant>(*next);
   rollback->manifest.workers.at("app").active = old->manifest.workers.at("app").active;
-  auto trial = bindRuntime(std::make_shared<RuntimeRevision>(rollback), "app", {}, open);
+  Store store;
+  store.registrations["a"] = next;
+  using Reply = std::variant<RequestTenants, std::string>;
+  auto result = prepareRuntimeTrial<std::string>(runtime, store, {eight, {rollback, "app"}},
+      [](Lookup selected) -> kj::Promise<Reply> {
+    return Reply{RequestTenants{std::get<Tenant>(selected), {}}};
+  }, [&](const Tenant& base) { return base == next; }).wait(wait);
+  check(result && std::holds_alternative<RuntimeRequest>(*result) &&
+      store.reads == std::vector<std::string>{"a"}, "retained rollback refused");
+  auto trial = runtime.bind(std::get<RuntimeRequest>(*result), {}, open).source;
+  check(runtime.current("a")->revision == eight &&
+      eight->view()->manifest.workers.at("app").active->versionId == "next", "rollback published");
   auto active = bindRuntime(eight, "app", {}, open);
   auto before = trial.workers.at("a/app").pin;
   auto after = active.workers.at("a/app").pin;
