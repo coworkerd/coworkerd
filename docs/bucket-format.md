@@ -627,8 +627,8 @@ Only the internal tool changes the system tenant's manifest.
 - A caller can join a hostname's claim read for free while it is in
   progress. Once that read ends, a second request can reuse the
   hostname's slot while path fallback waits. The slot alone shares no
-  result. Without a valid cache hit or a read to join, the caller must
-  reserve a new claim read.
+  result. Each request needs its own reservation to start an independent
+  cold read, even if it joined an earlier read for free.
   For example, disable negative caching and allow one miss. A spends it
   checking hostname H, finds no owner and waits for the path tenant.
   B requests the same host and path. The completed miss cannot be reused,
@@ -646,6 +646,16 @@ Only the internal tool changes the system tenant's manifest.
   to blue during verification. Once red's active manifest confirms the
   sequence and claim number, only red's routes apply. A failed read
   cannot establish that H is unowned.
+- An admitted request keeps its reservation through any required ownership
+  recheck for that hostname. For example, let A and B above spend the last
+  two reservations. B sees red's first claim and cancels before verification.
+  With no cached answer or read to join, A discards the stale fallback and
+  rereads H under A's original reservation, even in the exhausted window.
+  B's charge stands. A checks the exact sequence and claim number in red's
+  active manifest and selects red on success. That makes three claim reads
+  for two reservations. Ordinary traffic needs at most one such recheck
+  when a first claim arrives while A waits. Each further recheck requires
+  another control-plane write changing H's claim during that request.
 - Each admitted cold lookup, including one for an existing tenant, draws
   on the node's miss allowance. With room in the cache and two lookups left,
   start a load for A, join it while its read waits, then load B. B gets
@@ -1160,9 +1170,10 @@ compatibility window. Three rules hold:
    with a retired id is ignored, and a node that finds its own id retired stops for good. Only after that record
    exists are the node's membership record and its `nodes/<node id>/durable-usage` removed; this order makes a
    late delete harmless. Hourly usage objects stay for their retention time. Before permanent departure the
-   node closes partner append admission across restarts, settles admitted appends, uploads all outstanding
-   live data and completes durable settlement for permanently deleted facets and
-   namespaces before retirement (durable-data-format.md, sections 6.1 and 6.4). An operator can retire an unreachable node only
+   node closes partner append admission across restarts, settles admitted appends,
+   uploads all live data still owed and completes durable settlement for superseded
+   partner records, permanently deleted facets and deleted namespaces
+   (durable-data-format.md, sections 6.1, 6.3 and 6.4). An operator can retire an unreachable node only
    after preventing further activity under that id and waiting out its membership leases (section 6.4
    of the same document). A node checks retirement after registration and before using a new epoch.
    Require a confirmed create of a valid record or a verified read of the exact key,
