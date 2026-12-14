@@ -36,6 +36,14 @@ Manifest manifest(std::string id, uint64_t revision = 1) {
   return m;
 }
 
+Manifest deletingRevision(const Manifest& previous) {
+  auto next = previous;
+  ++next.revision;
+  ++next.computation[0];
+  next.status = "deleting";
+  return next;
+}
+
 struct Source final: InventorySource {
   std::map<std::string, Manifest> views;
   std::set<std::string> marks;
@@ -61,8 +69,8 @@ struct Source final: InventorySource {
       resume = kj::mv(pair.fulfiller);
       co_await pair.promise;
     }
-    if (id == "p" && duringProvider) duringProvider();
     KJ_REQUIRE(!failDeleted, "final deletion read unavailable");
+    if (id == "p" && duringProvider) duringProvider();
     if (marks.contains(id) || !views.contains(id)) co_return std::nullopt;
     co_return views.at(id);
   }
@@ -170,8 +178,11 @@ void filtered(kj::WaitScope& wait) {
   auto pair = inventory.trial(a, "a").wait(wait);
   check(pair.tenant.tenantId == "a" && pair.provider && pair.provider->revision == 7 &&
       s.trace == std::vector<std::string>{"read a", "read p", "read a"}, "trial scope");
+  s.trace.clear();
   s.duringProvider = [&] { s.failDeleted = true; };
   fails(inventory.trial(a, "a"), wait);
+  check(s.trace == std::vector<std::string>{"read a", "read p", "read a"},
+      "failure must reach the final consumer read");
   s.failDeleted = false;
   s.duringProvider = {};
   s.views["p"].status = "deleting";
@@ -206,7 +217,7 @@ void recheckTrial(kj::WaitScope& wait) {
   Source s;
   TenantInventory inventory(s, 1);
   s.views["p"] = manifest("p");
-  for (int change = 0; change < 4; ++change) {
+  for (int change = 0; change < 5; ++change) {
     s.views["a"] = manifest("a");
     s.views["a"].outbound = TenantOutbound{"p/policy", "check"};
     s.holdRead = "p";
@@ -218,6 +229,7 @@ void recheckTrial(kj::WaitScope& wait) {
       case 1: ++s.views["a"].revision; break;
       case 2: ++s.views["a"].computation[0]; break;
       case 3: s.views.erase("a"); break;
+      case 4: s.views["a"] = deletingRevision(s.views.at("a")); break;
     }
     s.resume->fulfill();
     fails(kj::mv(trial), wait);
@@ -416,10 +428,15 @@ void history(kj::WaitScope& wait) {
   s.trace.clear();
   {
     auto gate = kj::newPromiseAndFulfiller<void>();
+    size_t calls = 0;
     auto pending = inventory.history(admin, std::nullopt, [&](const NodeUsageHour&) -> kj::Promise<void> {
-      co_await gate.promise;
+      if (++calls == 1) co_await gate.promise;
     });
-    check(!pending.poll(wait) && s.trace.size() == 1, "usage read ahead");
+    const std::vector<std::string> first{"usage *//1"};
+    check(!pending.poll(wait) && calls == 1 && s.trace == first, "usage read ahead");
+    gate.fulfiller->reject(KJ_EXCEPTION(FAILED, "delayed consumer failure"));
+    fails(kj::mv(pending), wait);
+    check(calls == 1 && s.trace == first, "continued usage after delayed rejection");
   }
   s.trace.clear();
   fails(inventory.history(admin, std::nullopt, [](const NodeUsageHour&) -> kj::Promise<void> {
@@ -440,7 +457,7 @@ void recheckPages(kj::WaitScope& wait) {
     TenantInventory inventory(s, 1);
     s.pages[""] = {{"a"}, ""};
     s.views["a"] = manifest("a");
-    s.duringJob = [&] { s.views["a"].status = "deleting"; };
+    s.duringJob = [&] { s.views["a"] = deletingRevision(s.views.at("a")); };
     inventory.maintain(admin, job).wait(wait);
     check(s.trace == std::vector<std::string>{"list /1", "read a",
         job == InventoryJob::REPAIR ? "repair a//1" : "sweep a//1", "read a"},
@@ -454,7 +471,7 @@ void recheckPages(kj::WaitScope& wait) {
   check(s.trace == std::vector<std::string>{"list /1", "read default", "system hint 9"},
       "system repair must only refresh the verified hint");
   s.trace.clear();
-  s.views["default"].status = "deleting";
+  s.views["default"] = deletingRevision(s.views.at("default"));
   inventory.maintain(admin, InventoryJob::REPAIR).wait(wait);
   check(s.trace == std::vector<std::string>{"list /1", "read default"}, "repaired deleting system tenant");
 }
@@ -564,6 +581,7 @@ void refreshed(kj::WaitScope& wait) {
   inventory.report(admin, "a", moduleA, 12, 10).wait(wait);
   check(s.reports.size() == 1, "absent key reported");
   s.age = 15;
+  s.views["a"] = manifest("a", 4);
   s.live = moduleA;
   const CodeKey packageA{"a", CodeKey::PACKAGE, std::string(64, 'f')};
   inventory.report(admin, "a", packageA, 12, 10).wait(wait);
