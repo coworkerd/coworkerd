@@ -159,8 +159,9 @@ facet registry. Account for database zero even though it has no registry entry. 
 facet deletion first (2.1). For each cold, live database establish the same verified
 history and answered cut as for first open (3, 6.5). Take page count and page size
 from the verified end of that history. An empty history needs proof, including its cut
-at position 1. No sibling needs a running SQLite instance. Reuse the settled cut on
-later open under continuous ownership. A late file excluded by that cut cannot change the total.
+at position 1. Stream the histories without starting SQLite or writing a full image to disk
+for a cold sibling. A listing alone proves no size. Reuse the settled cut on later open
+under continuous ownership. A late file excluded by that cut cannot change the total.
 
 Coordinate this scan with local commits, reservations, new bindings and deletions for that
 object. Include local commits still awaiting upload. Never replace a newer charge with a
@@ -264,7 +265,7 @@ The directory decides which files may be removed. The shard's latest term decide
 - Every data file carries its term in its name.
 - The term file holds the term's owner (its node id, its membership epoch and a value drawn for this create, so that two creators never write equal bytes), the term's partners (node ids) and its confirmation count. A successor reads it and knows whose loss lets it act, whom to ask and how many answers it needs.
 - Every term has a start record, created once as "open" or "void". Before creating "open", the owner must establish that the content of the last open term is in the bucket. It has the required answers (6.3, step 4), sees a release marker or, for its own prior term, has uploaded every outstanding commit except a suffix durably invalidated under section 4.1. Until the new term opens it sends nothing to partners and confirms no write.
-- An owner changing partners or the confirmation count keeps the shard and writes no release marker. It stops confirming under the old term, completes the required uploads, creates the next term and opens it at once. The new term must be exactly the old term plus one. If another owner won, it steps back. A successor therefore cannot mistake the change for a release.
+- An owner changing partners or the confirmation count keeps the shard and writes no release marker. It stops confirming under the old term, completes the required uploads, creates the next term, confirms its locator (section 11) and opens it. The new term must be exactly the old term plus one. If another owner won, it steps back. A successor therefore cannot mistake the change for a release.
 - A release marker has one meaning: the term's owner gave the term up, everything it held of it is in the bucket, and the next owner goes on without asking that term's partners. A node writes it on a shard's highest term when it lets the shard go (6.4), and on a term of its own without partners when it comes back and finds a later one (6.3, step 4).
 - Term files, start records and release markers are not deleted in 0.7. A shard that is in use gains a term with each takeover, each return from a restart and each change of partners; a rolling upgrade of a two-node cluster adds about three terms to each of its active shards, a few hundred bytes each. Removing old ones is not a policy that can simply be switched on: the creator of a term would first have to confirm its place after the create, as the writer of a manifest revision does (bucket-format.md, section 6.1).
 
@@ -293,7 +294,7 @@ A successor looks at the shard's highest term only, and acts in two cases only: 
 3. It asks that term's partners to finish the term. Each partner accepting the request stops taking appends for the shard and term, settles admitted writes and uploads everything it holds, including writes that reached disk despite a reported failure. Before sending even the first page of its answer it must have both flushed the refusal to disk and completed the uploads. A restart may forget the request only if the refusal had not become durable. Once durable, the refusal survives a lost answer and every restart. A retry finishes any outstanding uploads before answering. A term without partners has nobody to ask. If the term has a release marker, this step and the next are skipped.
 4. It waits for enough answers: enough that every confirmed commit which is not in the bucket is held by at least one of the answering partners, which is "partners - confirmations + 1", both numbers from that term's file. A successor that is itself one of the partners counts itself. A term without partners has one holder, its owner, and nobody else can answer for it. Back, that node finds the later term in the bucket, uploads what its own log holds of the term under that term's name, and then writes the term's release marker: this is its answer, and it reaches the successor through the bucket, also while the two nodes cannot reach each other. When no later term exists, it opens the next term itself instead (6.4). A successor goes on without that marker only once the node is retired. An answer counts because a node id belongs to one data directory (bucket-format.md, section 11). Without enough answers the shard does not start writing.
 5. A partner's answer names the databases it holds or uploaded commits of. With enough answers the successor writes, for each object whose own database is among them, an alarm hint that is due at once, under its own term (section 11). It opens none of them now and keeps no list.
-6. Then it creates "open" for its own term. If that create finds "void", a newer successor has replaced it, and it steps back.
+6. Then it confirms its locator (section 11) and creates "open" for its own term. If that create finds "void", a newer successor has replaced it, and it steps back.
 7. Open a database only when a request or an alarm needs it. Verify its history and establish its cut (6.5) before serving. The size check in 4.1 may establish a sibling's cut without opening it for service. Takeover itself scans no object's facets.
 
 No data is moved and no node directory is cleared; the successor does not fetch logs from partners and needs no database beforehand. If any step stops half-way, the next successor repeats it from step 1 with a newer term, and nothing already written is wrong. A partner answers a repeated request from what it remembers, and no database leaves that list before the owner's notice covers it or a later term of the shard is open (4.1); a successor that stops after step 6 has left its hints in the bucket for the next owner. Asking one term's partners is enough: a term that is open means that every commit confirmed before it is in the bucket.
@@ -537,14 +538,33 @@ Local files; the protocol and the tail log between owner and partners, which onl
 
 The alarm's time is in the object's own database (number 0; a facet database holds no alarm). Hints under the shard, `alarms/<object>/<generation>-<term>-<commit>-<due>`, tell an owner which cold databases to wake. The name is the whole hint. It gives the position its writer speaks for (the term the hint was written under and a commit of the object's own database, where commit 0 is the position before the first commit) and the time the alarm is due, in milliseconds, where 0 means at once. The body carries the format number and nothing a reader depends on. Positions compare like those of section 3, the higher term first and then the commit, and an object's hints sort by name in that order. An object can have several hints. The owner opens the database when the earliest of them is due, and the database decides: it fires the alarm or not. Other names below `alarms/` are skipped.
 
-Unlike the hints of bucket-format.md, these must not be missing while an alarm is set, because nothing else finds a cold database. Four rules keep one there:
+A confirmed setter can still be waiting for upload. Until its hint is durable, the
+term's locator leads to the shard and the holders of the outstanding records.
+Four rules preserve the evidence needed to wake the object:
 
 - **Before the upload.** Before publishing a small log, merged log or snapshot, the uploader ensures a hint is in the bucket for each alarm-setting commit the file newly covers. A snapshot covers commits through the starting position of its read transaction, even those still awaiting their first log. Replacing files for already published history preserves the hint required by the removal rule below. It does not recreate hints that rule has retired. The owner writes it under its term and that commit, with the alarm's time; a partner that uploads on its own first writes one with time 0, under the records' term and the last commit it uploads (4.1). So an object whose alarm was set is either still named in a partner's answer or has a hint in the bucket, also when the commit was confirmed by the bucket alone.
 - **At takeover.** Before it opens its term, a successor writes a hint with time 0, under its own term and commit 0, for every object whose own database its partners' answers name (6.3, step 5). The work is not lost with a successor that stops right after opening.
 - **A name is one hint.** A hint is never changed, and whoever writes under a name writes the same hint: a create that finds the name taken has succeeded. Another time, another commit or another term is another name, so the owner's hint and a partner's hint for the same commit stand side by side, and a write or a delete that arrives late touches only the one hint it names.
 - **Removal.** An owner removes hints of an object only after its cut marker of the object's database was answered (6.5), and only at or below its own position: its term, and the last commit of the object's database that is in the bucket and that it has read. First, if an alarm is set at that position, the hint with exactly that position and that time is in the bucket; the owner writes it when it is not there. No other hint will do, not even one that carries the same time: a delete sent by an earlier owner, or by this owner at an earlier position, can still be on its way to it, and none was ever sent for the hint at the owner's present position. Then the owner confirms in the bucket that its term is still the shard's latest. Then it deletes the object's other hints at or below its position, and leaves those above it alone. A hint that arrives late costs one needless opening and is removed the same way.
 
-A shard that nobody asks for still needs an owner while it has alarms pending. As in 0.6, an owner keeps a locator below its own node id for each of its shards that has hints (`alarm-wake/by-owner/<node id>/...`), and when the membership drops a node, the first node after it in each such shard's order takes the shard without waiting for a request. The locator is a clue as well: it confers no ownership, and its form is not part of the fixed format.
+**Finding the shard.** Before creating any `open`, including the first and a change of
+partners, confirm a locator for this owner, membership epoch, namespace, shard and term
+under `alarm-wake/by-owner/<node id>/...`. The candidate checks its lease, the winning
+term and the live namespace. It may publish this clue before it may serve. Resolve a
+lost reply by confirming the exact name. Keep the locator even with no hints. The
+first alarm can be confirmed on disk before its hint reaches the bucket. This costs
+a locator for every opened term, even on idle shards.
+
+On loss or release, the eligible successor (6.2–6.4) follows the locator without waiting
+for a request. Revisit lost and released owners in pages, including after restart. Process
+each page without waiting for later pages. Check the namespace and latest term even if
+the locator names an earlier one. A locator can precede a failed start and grants no
+authority. Its spelling stays outside the fixed format.
+
+For a live namespace retire an old locator only after confirming a later open term and
+the locator for that term. Delete only the old name. A larger term number, an empty
+hint listing or a pending replacement is insufficient. Namespace deletion follows
+section 10.
 
 ## 12. What the store must do
 

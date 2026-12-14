@@ -76,6 +76,11 @@ Definitions and package directories are JSON. Verify the digest of the bytes as 
 validate their fields. Equivalent JSON escapes can give different hashes. A reader need not
 reproduce the writer's spelling and must accept either valid spelling under its own hash.
 
+In embedded application JSON such as outbound parameters, a numeric literal denotes a finite
+binary64 value. A rewrite preserves that value. Use a string when additional decimal precision
+matters. This rule does not apply to format fields. A byte count, quota, sequence or other
+integer field must be exact. Reject a value that would round before checking a limit.
+
 The other parts of a name have a fixed form as well: a `<tenant id>` as in section 8; a `<hostname>` in
 lowercase, at most 253 characters, of at least two labels of letters, digits and hyphens that neither start nor
 end with a hyphen, each of at most 63 characters; a `<node id>` of up to 255 letters, digits, hyphens,
@@ -108,15 +113,22 @@ needs a fan-out level.
    revisions are pruned, and a number below the kept ones can be created again by a writer that was late
    (section 6.1). Only a revision that is still the latest after it was read is certain to be the one committed
    under its number.
+
+   If `current` itself exceeds the read budget, discard it and list the directory. If the
+   revision it names exceeds the budget, stop reading its bytes and still list after its
+   number. Follow a higher revision as above. If none follows and the tenant is live,
+   report the size failure. Apply the same test to each later candidate. An unreadable
+   latest revision never permits using an older one.
+
 2. A tenant with a deleted mark has no state, whatever its directory still holds. A reader looks for the mark
    after the listing that ended its read of rule 1 as well: the mark is created before the tenant's directory is
    removed (section 6.3), so a listing that found nothing because the directory was going is followed by a look
    that finds the mark.
-3. A hostname belongs to a tenant when both hold: the claim with the largest sequence names that tenant and a
-   claim number, and that tenant's current manifest lists the hostname with the same claim number. Otherwise the
-   hostname has no owner. A node decides ownership from the claim, never from a manifest's listing alone. A
-   checked ownership stays valid for as long as that tenant's manifest keeps listing the pair, because ownership
-   only changes after the owner itself removed it (section 6.2). The claim with the largest sequence is found by
+3. For the requested hostname, the claim with the largest sequence must name the active tenant
+   whose current manifest lists that hostname with both that sequence and that claim number.
+   Otherwise the hostname has no owner. A manifest entry alone cannot establish ownership.
+   A verified claim stays valid while that tenant remains active and keeps the exact pair
+   in its manifest (section 6.2). Find the claim with the largest sequence by
    listing the names after the sequence the hostname's `current` gives, to the end of the listing, or the whole
    directory when that hint is absent or names a sequence that does not exist, and never by reading one sequence
    after another from the first. Claims are never removed (section 6.2), so a claim that was read is the one
@@ -229,17 +241,19 @@ addressed by hash, every new field is must-understand.
 
 ### 6.2 Hostnames
 
-A claim is `hostnames/<hostname>/<sequence>` holding the tenant id and a random claim number. A manifest lists
-each hostname with its random claim number and the intended sequence. It preserves both across unrelated
-edits so that another writer can resume the attempt. The manifest comes first and the claim last.
+A claim is `hostnames/<hostname>/<sequence>` holding the tenant id and a random claim number.
+The number is an opaque, nonempty JSON string without NUL. Compare the decoded UTF-8 bytes
+exactly, including case and any leading zeros. The positive sequence comes from the key.
+A manifest lists each hostname with its random claim number and the intended sequence.
+It preserves both across unrelated edits so another writer can resume the attempt.
+The manifest comes first and the claim last.
 
 1. To add a hostname, read the claim with the largest sequence k, then the manifest of the tenant it names (in
-   this order). If that manifest lists the hostname with that claim's number and the tenant is another one,
-   refuse: the hostname is taken.
+   this order). Refuse if another tenant holds the hostname under section 5, rule 3.
 2. Commit a manifest revision that lists the hostname with a new random claim number and sequence k + 1.
 3. Create claim k + 1 with this tenant's id and that number, only if absent. A retry uses that same sequence
    and number. An existing claim there with both the same tenant id and number counts as success. If another
-   claim won, remove the pair in a new revision only while it still carries the losing number, and answer
+   claim won, remove the pair in a new revision only while both sequence and number still match, and answer
    that the hostname is taken. Recheck that condition on each recomputation.
 4. To give a hostname up, commit a revision that no longer lists it. Nothing is deleted.
 5. A helper reads the claim at the sequence in the manifest. If absent it retries the same create. If the
@@ -338,11 +352,20 @@ A node holds the tenants it serves, not all tenants.
 - A tenant whose objects the node owns is not evicted.
 - Reads caused by names that do not exist are bounded per node: beyond the bound the node answers without
   reading the store.
-- Routes: a tenant's routes are on hostnames it holds, or on the default hostname below its own id. So a route
-  is decided by looking at one tenant, and there is no global route table. Routes outside this rule exist only
-  in the system tenant `default`, which every node keeps loaded and which only the internal tool writes. When
-  nobody holds a request's hostname, only the tenant named by the first path segment and the system tenant are
-  consulted. A system route and a tenant route that match a request equally go to the system tenant.
+- Only the internal tool writes the system tenant `default`, which every node keeps loaded.
+  An ordinary tenant can specify an exact hostname it holds. For the default host or the
+  wildcard `*`, the first complete path segment must be its tenant id. Turning off
+  `control.pathRouting` rejects these path routes in a route change or activation, even
+  if resubmitted unchanged. Stored routes keep serving under the same ownership and path
+  checks, including after eviction or restart ([control plane API, section 7](control-plane-api.md)).
+- Choose tenants before routes. On a held hostname consult only its holder, even on a miss.
+  Otherwise consult only the first segment's tenant and the system tenant. Within one tenant
+  a (host, path prefix) pair may occur only once, even on the same Worker. The host matches
+  exactly or is `*`. Match the path without its query. The path must start with the given
+  prefix, which begins with `/`. The prefix must consume the path, end just before a slash
+  or end in a slash.
+  Choose the longest matching prefix, then an exact host over `*`, then the system tenant
+  for an equal match. Candidate order never decides.
 - A tenant whose outbound policy is a Worker of another tenant: the node loads both, and recomputes the first
   when the second changes.
 - While the store cannot be reached, loaded tenants keep serving and others are refused with a named error.
