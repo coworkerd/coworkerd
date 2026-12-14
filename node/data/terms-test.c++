@@ -578,7 +578,9 @@ void plans() {
   check(withNew.change == PartnerChange::REPLACE && withNew.partners == Strings{"e"} &&
       withNew.confirmations == 1, "reachable first arrival excluded");
   check(planPartners(proposal(A, {"b"}), {{A, B, E}, {fresh.links.back()}, false, 100}).change ==
-      PartnerChange::KEEP, "first arrival rebalanced a healthy shard");
+      PartnerChange::GROW, "first arrival left a slot empty");
+  check(planPartners(lost, {{A, E, B, C, D}, {fresh.links.back()}, false, 100}).change ==
+      PartnerChange::KEEP, "first arrival rebalanced a full term");
   fresh.links.back().reachable = false;
   check(planPartners(lost, fresh).partners.empty(), "unreachable first arrival");
   fresh.links.back() = {"e", true, false, 1, false};
@@ -884,6 +886,18 @@ void membershipAtDispatch(kj::WaitScope& wait) {
     Client retry(bucket);
     check(takeOver(retry, replies, soloWins ? solo : full, *bucket.currentMembers, {}).wait(wait).status ==
         Takeover::OPEN && bucket.terms.at(1) == (soloWins ? solo : full), "changed winner on retry");
+    // The membership refresh preceded adoption. Do not wait for a second
+    // refresh or a pending write to notice the winning term is short.
+    PartnerView view{*bucket.currentMembers, {{"b", true, false, 1, true}, {"c", true, false, 1, true},
+        {"d", true, false, 1, true}}, false, 100};
+    auto growth = checkPartnerGrowth(retry, retry, bucket.terms.at(1), view);
+    if (soloWins) {
+      check(growth.state == PartnerGrowth::DRAINING && growth.increase &&
+          growth.increase->partners == full.partners && growth.increase->confirmations == 2 &&
+          retry.fenced(solo) && !growth.localOnly, "solo winner still confirming after adoption");
+    } else {
+      check(growth.state == PartnerGrowth::FULL && !retry.stopped, "full winner started a drain");
+    }
   }
 
   Bucket bucket;
@@ -1211,6 +1225,71 @@ void subsets(kj::WaitScope& wait) {
       if (result.status == Takeover::OPEN) intersection(old, replies.ids);
     }
   }
+}
+
+void growthEvents(kj::WaitScope& wait) {
+  auto solo = proposal(A);
+  Bucket bucket;
+  bucket.seed(solo);
+  Client owner(bucket);
+  PartnerView view{{A, B, C, D}, {{"b", true, false, 99}, {"c", false, false, 0, true},
+      {"d", false, false, 0, true}}, false, 100};
+  auto initial = checkPartnerGrowth(owner, owner, solo, {{A}, {}, false, 100});
+  check(initial.state == PartnerGrowth::FULL && initial.localOnly, "initial single member");
+  auto waiting = checkPartnerGrowth(owner, owner, solo, view);
+  check(waiting.state == PartnerGrowth::NO_INCREASE && waiting.localOnly &&
+      waiting.recorded == 0 && waiting.defaultPartners == 3 && !owner.stopped,
+      "shortfall blocked writes before a partner qualified");
+  view.links[1].reachable = true;
+  view.policy.confirmations = 2;
+  auto invalid = checkPartnerGrowth(owner, owner, solo, view);
+  check(invalid.state == PartnerGrowth::INVALID_POLICY && invalid.localOnly && !owner.stopped,
+      "invalid growth override stopped confirmations");
+  view.policy.confirmations.reset();
+  bucket.fenced = true;
+  auto fenced = checkPartnerGrowth(owner, owner, solo, view);
+  check(fenced.state == PartnerGrowth::FENCED && !fenced.localOnly && !owner.stopped, "grew a fenced term");
+  bucket.fenced = false;
+  auto partial = checkPartnerGrowth(owner, owner, solo, view);
+  check(partial.state == PartnerGrowth::DRAINING && partial.increase &&
+      partial.increase->partners == Strings{"c"} && partial.increase->confirmations == 1 &&
+      owner.fenced(solo) && !partial.localOnly, "idle growth missed a newcomer or included an early return");
+  auto second = proposal(A, {"c"}, &solo);
+  second.nonce[0] = 'e';
+  owner.failUpload = true;
+  auto error = kj::runCatchingExceptions([&] { changePartners(owner, owner, solo, second, view).wait(wait); });
+  auto failed = checkPartnerGrowth(owner, owner, solo, view);
+  check(error != kj::none && failed.state == PartnerGrowth::DRAINING && !failed.localOnly &&
+      failed.recorded == 0 && failed.defaultPartners == 3 && bucket.terms.size() == 1,
+      "failed drain concealed the shortfall");
+  owner.failUpload = false;
+  check(changePartners(owner, owner, solo, second, view).wait(wait).status == Takeover::OPEN &&
+      std::ranges::count(owner.trace, "stop") == 1, "partial growth repeated the stop");
+  auto stillShort = checkPartnerGrowth(owner, owner, second, view);
+  check(stillShort.state == PartnerGrowth::NO_INCREASE && !stillShort.localOnly &&
+      stillShort.recorded == 1 && stillShort.defaultPartners == 3 && !owner.fenced(second),
+      "partial increase concealed the shortfall");
+  auto smaller = view;
+  smaller.members = {A, C};
+  check(checkPartnerGrowth(owner, owner, second, smaller).state == PartnerGrowth::FULL,
+      "lower default did not clear shortfall");
+  view.links[0].unchangedMs = 100;
+  view.links[2].reachable = true;
+  auto eligible = checkPartnerGrowth(owner, owner, second, view);
+  check(eligible.state == PartnerGrowth::DRAINING && eligible.increase &&
+      eligible.increase->partners == Strings{"b", "c", "d"} && owner.fenced(second),
+      "eligibility change did not fence immediately");
+  auto third = proposal(A, eligible.increase->partners, &second);
+  third.nonce[0] = 'f';
+  check(changePartners(owner, owner, second, third, view).wait(wait).status == Takeover::OPEN &&
+      bucket.releases.empty() && checkPartnerGrowth(owner, owner, third, view).state == PartnerGrowth::FULL,
+      "sufficient OPEN did not clear the shortfall");
+  view.members.push_back(E);
+  view.links.push_back({"e", true, false, 1, true});
+  view.policy.partners = 4;
+  check(checkPartnerGrowth(owner, owner, third, view).state == PartnerGrowth::FULL &&
+      planPartners(third, view).change == PartnerChange::KEEP && !owner.fenced(third),
+      "growth used configured count instead of membership default");
 }
 
 void interruptedDrain(kj::WaitScope& wait) {
@@ -1561,6 +1640,7 @@ int main() {
     retiredSuccessor(wait);
     sufficient(wait);
     subsets(wait);
+    growthEvents(wait);
     interruptedDrain(wait);
     drainIdentity(wait);
     schedules(wait);

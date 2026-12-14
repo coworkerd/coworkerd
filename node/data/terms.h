@@ -85,7 +85,7 @@ std::optional<Member> successor(std::span<const std::string> shardOrder,
 // after silence exceeds the membership loss bound. An announced stop that
 // would break quorum triggers immediate replacement. Keep dispensable silent
 // partners. Re-admit a returning partner only after a full stable interval.
-enum class PartnerChange { KEEP, REPLACE, READMIT, RESUME };
+enum class PartnerChange { KEEP, REPLACE, READMIT, RESUME, GROW };
 struct PartnerPolicy {
   std::optional<uint32_t> partners, confirmations;
 };
@@ -216,6 +216,20 @@ public:
   // Safe to repeat. A resumed drain always waits for a full upload.
   virtual kj::Promise<void> uploadAll(TermRecord) = 0;
 };
+
+struct PartnerGrowth {
+  enum State { FULL, NO_INCREASE, INVALID_POLICY, FENCED, DRAINING };
+  State state;
+  uint32_t recorded, defaultPartners;
+  bool localOnly;  // a local flush alone can still confirm
+  std::optional<PartnerPlan> increase;
+};
+// On adopting a verified OPEN and on every complete refresh or eligibility
+// change, call synchronously with the latest view before allowing a write
+// confirmation. A valid increase fences the old term here. Immediately
+// use changePartners to finish it. If short, report these fields alongside
+// the open shard and term until a sufficient OPEN or lower default (§6.3).
+PartnerGrowth checkPartnerGrowth(TermStore&, OwnerDrain&, const TermRecord& open, const PartnerView&);
 
 // The highest term alone invites a successor by release or membership
 // loss. Keep planned restarts protected until their deadline. Walk back

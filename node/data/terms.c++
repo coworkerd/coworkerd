@@ -313,8 +313,8 @@ PartnerPlan plan(const TermRecord& term, std::span<const Member> members, std::s
     if (!current.contains(id)) {
       auto link = std::ranges::find(links, id, &Connection::nodeId);
       if (link == links.end() || !up(*link)) continue;
-      // First arrivals are eligible when another event causes a new
-      // term. A join alone does not rebalance a healthy shard (§13).
+      // First arrivals can fill a missing slot immediately. Returns
+      // qualify separately after one stable interval.
       if (!link->newToShard) {
         if (link->unchangedMs < lossMs) continue;
         returning = true;
@@ -323,9 +323,13 @@ PartnerPlan plan(const TermRecord& term, std::span<const Member> members, std::s
     selected.push_back(id);
     --spare;
   }
-  if (!replace && !returning && !draining) return keep;
+  bool grow = current.size() < quorum(members.size()).partners && selected.size() > current.size();
+  if (!replace && !returning && !draining && !grow) return keep;
   auto q = quorum(selected.size() + 1, policy.partners, policy.confirmations);
-  auto action = replace ? PartnerChange::REPLACE : returning ? PartnerChange::READMIT : PartnerChange::RESUME;
+  auto action = PartnerChange::RESUME;
+  if (replace) action = PartnerChange::REPLACE;
+  else if (returning) action = PartnerChange::READMIT;
+  else if (grow) action = PartnerChange::GROW;
   return {action, std::move(selected), q.confirmations};
 }
 
@@ -341,6 +345,44 @@ bool eligible(const TermRecord& next, std::span<const Member> members) {
 
 PartnerPlan planPartners(const TermRecord& term, const PartnerView& view, bool draining) {
   return plan(term, view.members, view.links, view.writesPending, view.membershipLossMs, view.policy, draining);
+}
+
+PartnerGrowth checkPartnerGrowth(TermStore& store, OwnerDrain& owner, const TermRecord& open,
+    const PartnerView& view) {
+  validate(open);
+  auto recorded = static_cast<uint32_t>(open.partners.size());
+  auto target = quorum(view.members.size()).partners;
+  PartnerGrowth result{PartnerGrowth::FULL, recorded, target, false, {}};
+  if (recorded >= target) {
+    result.localOnly = !recorded && eligible(open, view.members) && !store.fenced(open);
+    return result;
+  }
+  if (owner.draining(open)) {
+    result.state = PartnerGrowth::DRAINING;
+    return result;
+  }
+  if (!eligible(open, view.members) || store.fenced(open)) {
+    result.state = PartnerGrowth::FENCED;
+    return result;
+  }
+  result.localOnly = recorded == 0;
+  result.state = PartnerGrowth::NO_INCREASE;
+  try {
+    auto plan = planPartners(open, view);
+    if (plan.partners.size() <= recorded) return result;
+    result.increase = std::move(plan);
+  } catch (const std::invalid_argument&) {
+    result.state = PartnerGrowth::INVALID_POLICY;
+    return result;
+  }
+
+  // Do not yield to a confirmation between detecting a valid increase
+  // and fencing the old term. Even an idle shard starts the drain now.
+  owner.stopConfirming(open);
+  KJ_REQUIRE(owner.draining(open) && store.fenced(open), "growth must fence old confirmations");
+  result.state = PartnerGrowth::DRAINING;
+  result.localOnly = false;
+  return result;
 }
 
 PartnerChange partnerChange(const TermRecord& term, std::span<const Member> members,
