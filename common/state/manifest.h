@@ -49,6 +49,7 @@ struct RestorePosition {
   std::string objectId;
   uint32_t database;
   uint64_t through, checksum;
+  std::string imageSha256;  // Ordered page image, independent of LTX file boundaries.
   bool operator==(const RestorePosition&) const = default;
 };
 struct RestoreIntent {
