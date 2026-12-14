@@ -562,9 +562,12 @@ Only the internal tool changes the system tenant's manifest.
   tenant's manifest, definitions and code. The result is cached; so is "not found", with an expiry. The cache is
   bounded.
 - Pin a tenant in the cache while the node owns any of its shards.
-  When a Worker is paused but its class namespace remains live, takeover,
-  adoption and data recovery proceed after the usual term, registration
-  and deletion checks (section 9 and durable-data-format.md, section 6).
+  For a live class namespace, treat the class as paused unless the
+  Worker's active version has code and declares the class. An assets-only
+  version cannot handle an alarm even if it declares the class.
+  Takeover, adoption and data recovery still proceed after the usual term,
+  registration and deletion checks (section 9 and durable-data-format.md,
+  section 6).
   This costs one cache slot per such tenant, however many shards it owns.
   Keep pending alarms and withhold event delivery while paused. On resume,
   recheck the active class, namespace and term before dispatch. Never
@@ -592,8 +595,18 @@ Only the internal tool changes the system tenant's manifest.
   or end in a slash.
   Choose the longest matching prefix, then an exact host over `*`, then the system tenant
   for an equal match. Candidate order never decides.
-- A tenant whose outbound policy is a Worker of another tenant: the node loads both, and recomputes the first
-  when the second changes.
+- When a tenant uses another tenant's Worker for its outbound policy, load
+  both. Keep the selected pair of immutable revisions through the request's
+  last use. A cache pin keeps a tenant resident. It does not prove that
+  a particular revision is current. If A changes its policy from P to Q,
+  a late lookup for the old revision of A cannot put A back among P's
+  dependents. Release any pin held solely for the obsolete lookup.
+- Recompute the affected loaded callers when a provider changes, including
+  on a periodic recheck. A withdrawn provider can still occupy a cache
+  slot. Once withdrawn, it cannot serve a new request, even one that
+  joins a lookup started earlier. If no verified replacement is
+  available, refuse the request before dispatch. Never bypass a required
+  policy by sending traffic directly.
 - While the store cannot be reached, loaded tenants keep serving and others are refused with a named error.
 
 ## 8. Identities
@@ -661,6 +674,15 @@ Deleting a class, a database or a tenant uses one flow:
    an inconclusive read prevents acquisition. The mark lookup orders the check against deletion.
    A later mark stops the owner when observed. Observing deletion cancels pending grants immediately,
    even while a final read is in flight. Check that cancellation locally at the grant.
+
+   One observer handles all namespace checks for terms and grants on the
+   node and all namespace deletion notices. When a notice, a mark read or
+   a conditional create first confirms deletion, revoke authority for every
+   shard of that namespace and release its ownership pin before returning
+   to the caller. A late, failed or conflicting read cannot undo the revocation.
+   Keep local tracking bounded as namespaces are deleted and terms released.
+   A late grant for a released term must still fail. Section 6.1 of
+   durable-data-format.md governs the records retained in the bucket.
 4. The control plane removes everything below `do/<namespace id>/` and abandons unfinished multipart uploads
    there.
 5. A manifest revision removes the entry. The name can be used again and the quota is returned.
