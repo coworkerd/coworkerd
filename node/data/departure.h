@@ -1,11 +1,13 @@
 #pragma once
 
 #include "state/bucket-marker.h"
+#include "owner-recovery.h"
 #include "terms.h"
 
 #include <kj/debug.h>
 
 #include <functional>
+#include <limits>
 #include <tuple>
 #include <utility>
 
@@ -54,6 +56,50 @@ struct DepartureTerms {
   }
 };
 
+// §6.1. The local worker enumerates a frozen owner index after settling
+// admitted writes. Include evicted databases. A missing index or an
+// unsettled write returns nullopt, never a successful empty page. The
+// offset is local to this snapshot, not a bucket continuation token.
+struct Handover {
+  struct Stream { Database database; Term term; uint64_t through; };
+  struct Page { std::vector<Stream> streams; bool more; };
+  uint32_t shardCount;
+  std::function<kj::Promise<std::optional<Page>>(TermRecord, size_t)> page;
+  // Read the exact stream's RecoveryJournal on its file worker.
+  std::function<kj::Promise<OwnerEvidence>(Database, Term)> read;
+  std::function<kj::Promise<bool>(std::string)> exists;
+
+  kj::Promise<void> verify(TermRecord old) const {
+    size_t offset = 0;
+    for (;;) {
+      auto batch = co_await page(old, offset);
+      KJ_REQUIRE(batch.has_value() && (!batch->more || !batch->streams.empty()),
+          "incomplete handover index");
+      for (const auto& stream: batch->streams) {
+        const auto& db = stream.database;
+        KJ_REQUIRE(db.object.namespaceId == old.shard.namespaceId &&
+            shardOf(db.object.objectId, shardCount) == old.shard.number &&
+            stream.term.generation == WRITE_GENERATION && stream.term.number == old.number &&
+            stream.through, "unrelated handover stream");
+        auto proof = co_await read(db, stream.term);
+        KJ_REQUIRE(proof.exposed <= stream.through, "unsettled owner suffix");
+        if (proof.settled) {
+          // Namespace deletion has its own retirement path. Neither that
+          // nor a facet request is permission to release a live shard.
+          KJ_REQUIRE(db.number && proof.deletion == DeletionBasis::FACET &&
+              proof.settled == stream.through, "different deletion settlement");
+          KJ_REQUIRE(co_await exists(key(FacetKey{db, true})), "missing permanent facet mark");
+        } else {
+          KJ_REQUIRE(proof.published >= stream.through, "unpublished owner stream");
+        }
+      }
+      if (!batch->more) co_return;
+      KJ_REQUIRE(batch->streams.size() <= std::numeric_limits<size_t>::max() - offset);
+      offset += batch->streams.size();
+    }
+  }
+};
+
 // Bound to the returning process's exclusively held directory and lease.
 // Check before each old-term write, including a retry. Never use these
 // checks to authorize new commits. Only a later OPEN can do that.
@@ -61,8 +107,9 @@ template <class Store>
 class SoleHolder {
 public:
   SoleHolder(state::NodeDirectory& directory, state::NodeRegistration current,
-      Store& store, std::function<bool()> leased)
-      : directory(directory), current(std::move(current)), store(store), leased(std::move(leased)) {}
+      Store& store, std::function<bool()> leased, Handover handover)
+      : directory(directory), current(std::move(current)), store(store), leased(std::move(leased)),
+        handover(std::move(handover)) {}
 
   enum class Operation { UPLOAD, RELEASE };
   // Dispatch immediately. If queued, run this check again at actual send.
@@ -71,6 +118,10 @@ public:
     state::NodeRegistration original{old.owner.nodeId, old.instance, old.owner.nodeEpoch};
     checkIdentity(original);
     KJ_REQUIRE(old.number && old.partners.empty() && !old.confirmations, "not a sole holder");
+    if (operation == Operation::RELEASE) {
+      co_await handover.verify(old);
+      checkIdentity(original);
+    }
     KJ_REQUIRE(co_await store.active(old.shard), "inactive shard");
     auto latest = co_await store.latest(old.shard);
     KJ_REQUIRE(latest.has_value() && latest->shard == old.shard && latest->number >= old.number, "missing term");
@@ -94,6 +145,7 @@ private:
   state::NodeRegistration current;
   Store& store;
   std::function<bool()> leased;
+  Handover handover;
 
   void checkIdentity(const state::NodeRegistration& original) const {
     KJ_REQUIRE(original.nodeId == current.nodeId && original.epoch && current.epoch >= original.epoch &&

@@ -1,6 +1,9 @@
 #include "departure.h"
 
+#include <cstdlib>
+#include <filesystem>
 #include <stdexcept>
+#include <unistd.h>
 
 namespace {
 using namespace coworkerd;
@@ -128,7 +131,10 @@ struct Store {
 void returning(kj::WaitScope& wait) {
   Directory dir;
   Store store;
-  SoleHolder guard(dir, dir.current, store, [&] { return dir.live; });
+  Handover empty{4, [](TermRecord, size_t) -> kj::Promise<std::optional<Handover::Page>> {
+    return std::optional{Handover::Page{{}, false}};
+  }, {}, {}};
+  SoleHolder guard(dir, dir.current, store, [&] { return dir.live; }, std::move(empty));
   using Op = SoleHolder<Store>::Operation;
   unsigned sent = 0;
   auto send = [&](TermRecord term) -> kj::Promise<void> {
@@ -190,6 +196,105 @@ void returning(kj::WaitScope& wait) {
   guard.dispatch(old, Op::RELEASE, send).wait(wait);
   expect(sent == 2, "missing old release");
 }
+// Crash with both records still local. Reopen the original holder's
+// directory each time, including after the facet has been settled.
+void handover(kj::WaitScope& wait) {
+  auto path = (std::filesystem::temp_directory_path() / "data-return-XXXXXX").string();
+  KJ_REQUIRE(::mkdtemp(path.data()));
+  KJ_DEFER({ std::error_code ignored; std::filesystem::remove_all(path, ignored); });
+  auto fs = kj::newDiskFilesystem();
+  auto reopen = [&] {
+    return fs->getRoot().openSubdir(fs->getCurrentPath().evalNative(path.c_str()), kj::WriteMode::MODIFY);
+  };
+  Database root{{old.shard.namespaceId, std::string(64, '2')}, 0};
+  Database facet{root.object, 3};
+  Term term{WRITE_GENERATION, old.number};
+  {
+    auto disk = reopen();
+    RecoveryJournal(*disk, root, term).expose(2);
+    RecoveryJournal(*disk, facet, term).expose(1);
+  }
+  using Page = Handover::Page;
+  using Op = SoleHolder<Store>::Operation;
+  Store store;
+  ++store.highest.number;
+  store.highest.owner.nodeId = "next";
+  Directory dir;
+  unsigned sent = 0, probes = 0;
+  bool missing = false, stalled = false, marked = false, expire = false;
+  Handover::Stream first{facet, term, 1};
+  Handover::Stream last{root, term, 2};
+  auto release = [&] {
+    auto disk = reopen();
+    Handover checks{4,
+      [&](TermRecord claim, size_t offset) -> kj::Promise<std::optional<Page>> {
+        expect(claim.nonce == old.nonce && offset <= 1, "wrong frozen index");
+        if (missing) return std::optional<Page>{};
+        if (stalled) return std::optional{Page{{}, true}};
+        return std::optional{Page{{offset ? last : first}, !offset}};
+      },
+      [&](Database db, Term t) -> kj::Promise<OwnerEvidence> {
+        return RecoveryJournal(*disk, db, t).read();
+      },
+      [&](std::string name) -> kj::Promise<bool> {
+        ++probes;
+        expect(name == key(FacetKey{facet, true}), "wrong permanent mark");
+        if (expire) dir.live = false;
+        return marked;
+      }};
+    SoleHolder guard(dir, dir.current, store, [&] { return dir.live; }, std::move(checks));
+    guard.dispatch(old, Op::RELEASE, [&](TermRecord) -> kj::Promise<void> {
+      ++sent;
+      return kj::READY_NOW;
+    }).wait(wait);
+  };
+  reject(release);
+  marked = true;
+  reject(release);
+  expect(probes == 0, "consulted the mark instead of durable settlement");
+  RecoveryJournal(*reopen(), facet, term).settle(1, DeletionBasis::FACET);
+  marked = false;
+  reject(release);
+  expect(probes == 1, "did not recheck the mark");
+  marked = true;
+  reject(release);  // The facet can finish. The root still owes two commits.
+  RecoveryJournal(*reopen(), root, term).published({root, {File::SMALL_LOG, 1, 1, term}});
+  reject(release);
+  RecoveryJournal(*reopen(), root, term).published({root, {File::SMALL_LOG, 2, 2, term}});
+  marked = false;
+  reject(release);  // The root's upload cannot prove the facet's mark.
+  marked = true;
+  ++first.database.number;
+  reject(release);  // The old name now belongs to another number.
+  --first.database.number;
+  missing = true;
+  reject(release);
+  missing = false;
+  stalled = true;
+  reject(release);
+  stalled = false;
+  ++first.through;
+  reject(release);
+  --first.through;
+  ++last.term.number;
+  RecoveryJournal(*reopen(), root, last.term).published({root, {File::SMALL_LOG, 1, 2, last.term}});
+  reject(release);
+  --last.term.number;
+  last.database.object.objectId.back() = '3';
+  reject(release);  // Same shard, no evidence for the other root.
+  last.database = root;
+  last.database.object.objectId[15] = '3';
+  RecoveryJournal(*reopen(), last.database, term).published({last.database, {File::SMALL_LOG, 1, 2, term}});
+  reject(release);
+  last.database = root;
+  expire = true;
+  reject(release);
+  expect(!sent, "early release");
+  expire = false;
+  dir.live = true;
+  release();
+  expect(sent == 1, "missing release after independent proofs");
+}
 }  // namespace
 
 int main() {
@@ -199,4 +304,5 @@ int main() {
   leaving(wait, true);
   incomplete(wait);
   returning(wait);
+  handover(wait);
 }
