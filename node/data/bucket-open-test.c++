@@ -150,7 +150,7 @@ void progress(kj::WaitScope& wait) {
 void deletion(kj::WaitScope& wait) {
   Store store;
   Local local;
-  BucketOpenStore<Store, TestListingProgress> open(store, local, facet, term, expected);
+  BucketOpenStore<Store> open(store, local, facet, term, expected);
   FacetKey mark{facet, true};
   expect(!open.facetDeleted(mark).wait(wait) && store.probe == key(mark), "wrong facet mark");
   store.deleted = true;
@@ -163,7 +163,7 @@ void deletion(kj::WaitScope& wait) {
 void cuts(kj::WaitScope& wait) {
   Store store;
   Local local;
-  BucketOpenStore<Store, TestListingProgress> open(store, local, facet, term, expected);
+  BucketOpenStore<Store> open(store, local, facet, term, expected);
   FileKey cut{facet, linked};
   reject(open.createCutOnce(cut), wait);
   for (File bad: {File{File::SMALL_LOG, 1, 1, term}, File{File::CUT, 1, 1, {1, 7}},
@@ -203,7 +203,7 @@ void authority(kj::WaitScope& wait) {
   Store store;
   Local local;
   local.rememberCut(first);
-  BucketOpenStore<Store, TestListingProgress> open(store, local, facet, term, expected);
+  BucketOpenStore<Store> open(store, local, facet, term, expected);
   auto exercise = [&] {
     reject(open.list(facet, ""), wait);
     reject(open.facetDeleted({facet, true}), wait);

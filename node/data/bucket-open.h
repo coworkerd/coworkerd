@@ -2,14 +2,13 @@
 
 #include "state/bucket-marker.h"
 #include "lazy-open.h"
+#include "object-store.h"
 
 #include <kj/debug.h>
 
 #include <string_view>
 #include <utility>
 #include <vector>
-
-namespace coworkerd { class ListingProgress; }
 
 namespace coworkerd::data {
 

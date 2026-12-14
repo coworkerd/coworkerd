@@ -12,8 +12,6 @@
 #include <utility>
 #include <vector>
 
-namespace coworkerd { class ListingProgress; }
-
 namespace coworkerd::data {
 
 // docs/durable-data-format.md §2. The key supplies the database number.

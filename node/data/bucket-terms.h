@@ -10,8 +10,6 @@
 #include <exception>
 #include <utility>
 
-namespace coworkerd { class ListingProgress; }
-
 namespace coworkerd::data {
 
 // Bind one acquisition to its namespace, tenant mapping, cluster and local

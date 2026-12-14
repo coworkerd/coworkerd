@@ -2,13 +2,12 @@
 
 #include "bucket-history.h"
 #include "ltx.h"
+#include "object-store.h"
 
 #include <kj/debug.h>
 
 #include <algorithm>
 #include <map>
-
-namespace coworkerd { class ListingProgress; }
 
 namespace coworkerd::data::test {
 
