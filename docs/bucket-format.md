@@ -93,6 +93,61 @@ All names are built and parsed in one module (`common/state/keys`). Until the fo
 they may still change there, for example if the fill test shows that a flat directory with millions of entries
 needs a fan-out level.
 
+### 4.1 Tenant manifests and content
+
+These JSON objects have numeric `format` 1 for this encoding. A 64-bit integer in a manifest is a decimal
+string without padding. A sequence in a key still has 20 digits. A 32-bit integer is a JSON number. Maps
+are objects ordered by name, routes are sorted by host then path, and a missing optional value is written
+as `null`. Each field occurs once.
+
+| Record | Fields |
+| --- | --- |
+| Manifest | `format`, `tenantId`, `revision`, `writer` (16 lowercase hex digits), `computation` (32 lowercase hex digits), `generation`, `createdAtUnixMs`, `updatedAtUnixMs`, `status`, optional `note`, `quotas`, `defaultLimits`, optional `outbound`, `privateNetwork`, optional `deletion` progress object, `hostnames`, `workers`, `databases` |
+| Quotas (64-bit) | `workers`, `versionsPerWorker`, `packageBytes`, `assetFiles`, `assetBytes`, `secrets`, `secretBytes`, `hostnames`, `logLinesPerSecond`, `logBufferBytes`, `maxWorkerCpuMs`, `maxWorkerMemoryMiB`, `durableObjectNamespaces`, `durableObjectBytes` |
+| Limits (32-bit) and outbound | Limits have `cpuMs`, `memoryMiB`, `subrequests`, `d1Queries`. Outbound has `worker`, `entrypoint`, `params` (an object) |
+| Hostname by name | `number` (nonempty string without NUL), `sequence` (positive 64-bit), including pending attempts |
+| Worker by name | Optional `active` (`versionId`, `definitionHash`, `limits`), `versions` by label (`definitionHash`, `uploadedRevision`), `routes` (list of `host`, `pathPrefix`), `secrets` by name, `namespaces` by class |
+| Sealed secret | `keyFingerprint` (first 12 hex digits of SHA-256 of `coworkerd-secrets-key` followed by the key), `nonce`, `ciphertext`, `setAtUnixMs`. AES-256-GCM authenticates `tenantId/worker/name`. The 12-byte nonce and the ciphertext with its 16-byte tag are base64 strings |
+| Class or database by name | `id`, `createdRevision`, `status`, `shards` (32-bit). A database also has `restore`, non-null exactly while restoring |
+| Restore | `sourceNamespaceId`, `requested` (signed Unix milliseconds or a bookmark), `resolved` (position). Both positions have `objectId`, `database` (32-bit), `through`, `checksum` |
+| Definition | `format`, `workerId` (tenant id and Worker name joined by a slash), `versionId`, `compatibilityDate`, `compatibilityFlags`, `mainModule`, `package` (directory hash), `bindings`, `variables`, `assets`, `assetsNotFoundHandling`, `assetsRunWorkerFirst`, `assetsRunWorkerFirstRules`, `secrets` (names), `durableObjects`, `declaredClasses`, `deletedClasses`, `renamedClasses`, optional 32-bit `subrequestLimit` |
+| Definition lists | Bindings have `name`, `workerId`, `entrypoint`, `assets`. Variables have `name`, `type`, `value`. Durable Object bindings have `binding`, `className`, `database`. Renames have `from`, `to` in migration order. Other lists sort by name or value |
+| Package | `format`, `directory` with `modules` sorted by `name` (`bytes`, `name`, `sha256`, `type`) and, when present, `assets` sorted by `path` (`bytes`, `contentType`, `path`, `sha256`). Byte counts are unsigned decimal integers written as JSON numbers. A single file also uses a package |
+
+The tenant and its namespaces are either `active` or `deleting`. A database may also be `restoring`.
+Namespace ids are unique across the tenant's classes and databases. In 0.7 each has exactly 1,024 shards.
+A different count requires a must-understand feature (see `durable-data-format.md`, sections 6 and 9).
+Creation and upload revisions are positive and no later than the manifest revision. A restore points
+to a different source namespace. Its resolved commit is positive. A requested bookmark must match
+the resolved object, database, commit and checksum exactly.
+
+Worker names, version labels and service or asset binding names consist of letters, digits, hyphens,
+underscores and dots. Empty names, `.` and `..` are invalid. An active pointer names a retained label
+with the same definition hash. A definition belongs to a single Worker and label. Binding, variable and
+secret names in a definition are distinct across all three groups, including Durable Object bindings.
+Variable, secret and Durable Object binding names match `[A-Za-z_$][A-Za-z_$0-9]*`.
+
+Writers use compact UTF-8 JSON. The complete manifest allows 72 nested objects or arrays including
+the root, leaving 71 for `deletion` and 70 for `outbound.params`. Both objects reject duplicate member
+names and NUL in names. A reader hashes the original definition and directory bytes, so equivalent JSON
+escapes can have different hashes. All fields of these objects must be understood. Directory strings
+exclude NUL. Modules and static files are raw bytes. Upload limits apply when creating a package.
+Lowering an asset limit leaves retained packages readable. Directory counts must round-trip through the
+JSON reader's binary64 numbers exactly. The reader rejects a count that would round to a different integer
+and an asset total that would overflow 64 bits.
+
+The sealed byte quota counts nonce, ciphertext and tag before base64. Each decoded text field holds
+at most 536,870,910 bytes. The base64 encoder has a signed 32-bit length. Its output must also fit one
+text field. With a 16-byte tag and four characters per group of up to three bytes, this allows at most
+402,653,165 plaintext bytes per value before applying quotas.
+
+Each array and map must fit a single list in the JSON decoder. Writers allow at most 178,956,969
+items per array and 268,435,454 entries per map, including room for a list tag and a far pointer landing pad.
+The manifest limit counts every encoded byte, including JSON quoting and base64 expansion.
+Writers can reserve space below that limit for required edits such as marking
+a tenant for deletion. Readers need a byte budget large enough for every retained revision, even after
+the write limit falls. Both budgets default to 8 MiB.
+
 ## 5. Reading
 
 1. A tenant's state is the manifest with the largest revision in the tenant's manifest directory. `current` is a
