@@ -59,7 +59,7 @@ struct Store {
   void entry(uint32_t n, FacetName name) { bucket[path(n)] = encodeFacet(name, format); }
   void mark(uint32_t n) { bucket[path(n, true)] = "presence alone"; }
   FacetRegistry<Store, TestListingProgress> registry() {
-    return {*this, object, format, [this] { return live; }};
+    return {*this, object, {format, std::string(32, 'a')}, [this] { return live; }};
   }
 
   // Return one key per page, including across an entry and its mark.

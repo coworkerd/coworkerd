@@ -1,5 +1,6 @@
 #pragma once
 
+#include "state/bucket-marker.h"
 #include "lazy-open.h"
 
 #include <kj/debug.h>
@@ -19,9 +20,10 @@ namespace coworkerd::data {
 template <typename Objects, typename Progress = ListingProgress>
 class BucketOpenStore final: public OpenStore {
 public:
-  BucketOpenStore(Objects& objects, LocalDatabase& local, Database database, Term term, std::string formatBody)
+  BucketOpenStore(Objects& objects, LocalDatabase& local, Database database, Term term,
+      const state::Bucket& expected)
       : objects(objects), local(local), database(std::move(database)), term(term),
-        formatBody(std::move(formatBody)) {}
+        formatBody(state::formatOnlyBody(expected.format)) {}
 
   kj::Promise<ObjectListingPage> list(Database scope, std::string continuation) override {
     checkScope(scope);

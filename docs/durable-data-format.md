@@ -25,18 +25,19 @@ Four things keep the format stable:
 
 **Facet registry fields**
 
-The object and the nonzero database number come from the registry key. The entry and its deletion mark
-are immutable JSON objects. Each listed field is required once in the indicated object.
+The registry key identifies the object and the nonzero database number. The key of a deletion
+request also identifies its term. Each record is an immutable JSON object with the following required fields.
 
 | Object | Field | JSON type | Meaning |
 | --- | --- | --- | --- |
-| Entry and deletion mark | `format` | unsigned integer | The format number of the checked bucket. |
+| Entry, deletion request and permanent mark | `format` | unsigned integer | The format number of the checked bucket. |
 | Entry | `parent` | unsigned 32-bit integer | The parent database number in this object, smaller than the child's number. Zero names the root. |
 | Entry | `name` | string | The exact facet name within that parent. No case folding or normalization. |
 
-The deletion mark has only `format`. Its presence decides deletion. A reader skips marked entries
-but includes their numbers when allocating the next database. Recreating a parent gives it a new
-number, so its previous children's names cannot select databases under the new parent.
+The request and the permanent mark each contain only `format`. A request alone cannot free the name.
+Section 2.1 governs pending requests. A reader skips permanently marked entries but includes their
+numbers when allocating the next database. Recreating a parent gives it a new number, so its previous
+children's names cannot select databases under the new parent.
 
 **Object keys**
 

@@ -1,4 +1,5 @@
 #include "bucket-terms.h"
+#include "state/bucket-marker.h"
 #include "test-listing-progress.h"
 
 #include <map>
@@ -134,10 +135,11 @@ struct Store {
     }
     return page;
   }
+  std::function<kj::Promise<void>()> marker = [] { return kj::READY_NOW; };
   auto terms() {
     return BucketTerms<Store, Records, TestListingProgress, TestTermStore>(*this, {}, shard, self, {
       [this] { return live; },
-      [this]() -> kj::Promise<void> { ++markers; return kj::READY_NOW; },
+      [this]() -> kj::Promise<void> { ++markers; return marker(); },
       [this]() -> kj::Promise<bool> { ++checks; return active; },
       [](std::string node) -> kj::Promise<bool> { return node == "retired"; },
       [this]() -> kj::Promise<std::vector<Member>> {
@@ -151,6 +153,85 @@ struct Store {
     });
   }
 };
+
+// Only the store and the binding normally supplied by the node are
+// substitutes. The bucket checks and the term adapter are the real ones.
+struct MarkerReader final: state::MarkerStore {
+  const state::Bucket expected{37, std::string(32, 'a')};
+  state::Bucket visible = expected;
+  bool required = false, unavailable = false;
+  unsigned scans = 0;
+  std::function<kj::Promise<void>()> lastPage = [] { return kj::READY_NOW; };
+
+  kj::Promise<std::optional<state::Bucket>> read() override {
+    if (unavailable) failStorage("marker read failed");
+    co_return visible;
+  }
+  kj::Promise<bool> exists(state::Marker) override { return false; }
+  kj::Promise<void> visitFeatures(std::function<void(const state::Feature&)> visit) override {
+    ++scans;
+    visit({"annotation", state::Feature::MAY_IGNORE, expected.format});
+    co_await lastPage();
+    if (required) visit({"compression", state::Feature::MUST_UNDERSTAND, expected.format});
+  }
+  std::optional<std::string> localClusterId() override { return expected.clusterId; }
+  void rememberClusterId(std::string) override { KJ_FAIL_REQUIRE("changed directory binding"); }
+  kj::Promise<bool> clusterEmpty() override { KJ_FAIL_REQUIRE("unexpected setup"); }
+  kj::Promise<bool> createOnce(state::Bucket) override { KJ_FAIL_REQUIRE("unexpected create"); }
+  kj::Promise<std::optional<state::BucketError>> registerOnce(state::Bucket, state::Feature,
+      std::vector<state::MemberFeatures>) override { KJ_FAIL_REQUIRE("unexpected registration"); }
+
+  kj::Promise<void> check() {
+    state::MemberFeatures local{self.nodeId, expected.clusterId, {}};
+    auto error = co_await state::checkBucket(*this, expected.format, expected, state::Access::READ, local);
+    KJ_REQUIRE(!error, "bucket rejected");
+  }
+};
+
+void markerBeforeTerm(kj::WaitScope& wait) {
+  MarkerReader reader;
+  Store store;
+  store.marker = [&] { return reader.check(); };
+  auto terms = store.terms();
+  terms.checkMarker().wait(wait);
+  unsigned passed = 0;
+  auto attempt = [&]() -> kj::Promise<void> {
+    co_await terms.checkMarker();
+    ++passed;
+    auto result = co_await terms.createTerm(proposal(), original, {});
+    KJ_REQUIRE(result == Creation::MATCH);
+    co_await terms.createStart(shard, 9, Start::OPEN);
+  };
+
+  // A successful startup check is not evidence for a queued attempt.
+  for (unsigned fault = 0; fault < 3; ++fault) {
+    auto gate = kj::newPromiseAndFulfiller<void>();
+    reader.lastPage = [&] { return kj::mv(gate.promise); };
+    auto pending = attempt();
+    expect(!pending.poll(wait) && !store.writes && reader.scans == fault + 2,
+        "term did not wait for the entire feature listing");
+    if (fault == 0) reader.visible.clusterId[0] = 'b';
+    if (fault == 1) reader.required = true;
+    if (fault == 2) store.live = false;
+    gate.fulfiller->fulfill();
+    rejected(kj::mv(pending), wait);
+    expect(!passed && !store.writes, "failed or stale marker check allowed a term");
+    reader.visible = reader.expected;
+    reader.required = false;
+    store.live = true;
+  }
+  reader.lastPage = [] { return kj::READY_NOW; };
+  reader.unavailable = true;
+  rejected(attempt(), wait);
+  reader.unavailable = false;
+  store.live = false;
+  rejected(attempt(), wait);
+  expect(store.markers == 5 && !store.writes, "checked without a lease or ignored storage failure");
+  store.live = true;
+  attempt().wait(wait);
+  expect(store.markers == 6 && reader.scans == 5 && passed == 1 && store.writes == 2 &&
+      store.bucket.at(name(9, EpochKey::START)) == "open", "fresh retry did not check and open once");
+}
 
 void evidence(kj::WaitScope& wait) {
   Store store;
@@ -396,6 +477,7 @@ void fenced(kj::WaitScope& wait) {
 int main() {
   kj::EventLoop loop;
   kj::WaitScope wait(loop);
+  markerBeforeTerm(wait);
   evidence(wait);
   winners(wait);
   queuedCreate(wait);

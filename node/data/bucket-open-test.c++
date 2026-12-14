@@ -11,7 +11,8 @@ const Object object{std::string(64, 'a'), std::string(64, 'b')};
 const Database root{object, 0}, facet{object, 4};
 const Term term{1, 8};
 const File first{File::CUT, 1, 1, term}, linked{File::CUT, 9, 9, term, Term{1, 7}};
-const std::string body = R"({"format":37})";
+const state::Bucket expected{9007199254740993ull, std::string(32, 'c')};
+const std::string body = R"({"format":9007199254740993})";
 
 void expect(bool ok, const char* why) {
   if (!ok) throw std::runtime_error(why);
@@ -84,7 +85,7 @@ struct Store {
 void listing(kj::WaitScope& wait) {
   Store store;
   Local local;
-  BucketOpenStore<Store, TestListingProgress> open(store, local, root, term, body);
+  BucketOpenStore<Store, TestListingProgress> open(store, local, root, term, expected);
   auto prefix = databasePrefix(root);
   auto name = key(FileKey{root, first});
   auto invalid = prefix + "cut/0000000000000001-00000001-0000000000000008-00000001-0000000000000007";
@@ -119,7 +120,7 @@ void listing(kj::WaitScope& wait) {
 void progress(kj::WaitScope& wait) {
   Store store;
   Local local;
-  BucketOpenStore<Store, TestListingProgress> open(store, local, root, term, body);
+  BucketOpenStore<Store, TestListingProgress> open(store, local, root, term, expected);
   store.page.nextToken = "A";
   open.list(root, "").wait(wait);
   store.page.nextToken = "B";
@@ -149,7 +150,7 @@ void progress(kj::WaitScope& wait) {
 void deletion(kj::WaitScope& wait) {
   Store store;
   Local local;
-  BucketOpenStore<Store, TestListingProgress> open(store, local, facet, term, body);
+  BucketOpenStore<Store, TestListingProgress> open(store, local, facet, term, expected);
   FacetKey mark{facet, true};
   expect(!open.facetDeleted(mark).wait(wait) && store.probe == key(mark), "wrong facet mark");
   store.deleted = true;
@@ -162,7 +163,7 @@ void deletion(kj::WaitScope& wait) {
 void cuts(kj::WaitScope& wait) {
   Store store;
   Local local;
-  BucketOpenStore<Store, TestListingProgress> open(store, local, facet, term, body);
+  BucketOpenStore<Store, TestListingProgress> open(store, local, facet, term, expected);
   FileKey cut{facet, linked};
   reject(open.createCutOnce(cut), wait);
   for (File bad: {File{File::SMALL_LOG, 1, 1, term}, File{File::CUT, 1, 1, {1, 7}},
@@ -202,7 +203,7 @@ void authority(kj::WaitScope& wait) {
   Store store;
   Local local;
   local.rememberCut(first);
-  BucketOpenStore<Store, TestListingProgress> open(store, local, facet, term, body);
+  BucketOpenStore<Store, TestListingProgress> open(store, local, facet, term, expected);
   auto exercise = [&] {
     reject(open.list(facet, ""), wait);
     reject(open.facetDeleted({facet, true}), wait);

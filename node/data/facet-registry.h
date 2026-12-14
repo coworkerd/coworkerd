@@ -1,5 +1,6 @@
 #pragma once
 
+#include "state/bucket-marker.h"
 #include "keys.h"
 #include "object-store.h"
 
@@ -35,8 +36,8 @@ enum class FacetAccess { LOOKUP, CREATE };
 template <typename Objects, typename Progress = ListingProgress>
 class FacetRegistry {
 public:
-  FacetRegistry(Objects& objects, Object object, uint64_t format, std::function<bool()> live)
-      : objects(objects), object(std::move(object)), format(format), live(std::move(live)) {}
+  FacetRegistry(Objects& objects, Object object, const state::Bucket& expected, std::function<bool()> live)
+      : objects(objects), object(std::move(object)), format(expected.format), live(std::move(live)) {}
 
   // Size preparation uses the same paged registry walk. A deletion
   // request alone does not remove a number. First open still has to

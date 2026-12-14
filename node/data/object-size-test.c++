@@ -52,7 +52,8 @@ struct Fixture {
     if (i + 1 < entries.size()) result.nextToken = std::to_string(i + 1);
     co_return result;
   }
-  FacetRegistry<Fixture, TestListingProgress> registry{*this, object, 7, [this] { return live; }};
+  FacetRegistry<Fixture, TestListingProgress> registry{
+      *this, object, {7, std::string(32, 'a')}, [this] { return live; }};
 
   ObjectSizeHooks hooks() {
     return {
