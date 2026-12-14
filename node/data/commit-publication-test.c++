@@ -1,0 +1,78 @@
+#include "commit-publication.h"
+
+#include <array>
+#include <stdexcept>
+
+namespace {
+using namespace coworkerd::data;
+
+void expect(bool ok, const char* reason) {
+  if (!ok) throw std::runtime_error(reason);
+}
+
+// Stand in for the two independent comparisons in the admission guard.
+bool admits(uint64_t recordBytes, uint64_t peerLimit, std::optional<CommitPublication> file) {
+  return recordBytes <= peerLimit && file && file->encodedBytes <= file->singleRequestBytes;
+}
+
+constexpr uint64_t request = 68ull << 20;
+constexpr uint64_t largerPeerLimit = 80ull << 20;
+const auto owner = ltxBlockEncoder({3, 0}, request);
+
+void boundaries() {
+  // The largest default bound is reached with the smallest legal pages.
+  uint64_t maximum = 0;
+  for (uint32_t page = 512; page <= 65536; page *= 2) {
+    auto stride = 24 + page;
+    auto frames = 67104768 / stride;
+    auto file = commitPublication(page, frames * stride, owner);
+    expect(admits(67104768, 67104768, file), "default peer limit outgrew a conditional request");
+    maximum = std::max(maximum, file->encodedBytes);
+  }
+  expect(maximum == 70735306, "incomplete v3 bound");
+
+  constexpr uint64_t frameBytes = 18432ull * (4096 + 24);
+  constexpr uint64_t recordBytes = frameBytes + 256;
+  auto file = commitPublication(4096, frameBytes, owner);
+  expect(recordBytes < largerPeerLimit && file && file->encodedBytes > request &&
+      !admits(recordBytes, largerPeerLimit, file), "raised peer limit bypassed the solo upload check");
+
+  auto exact = ltxBlockEncoder({3, 0}, file->encodedBytes);
+  expect(admits(recordBytes, recordBytes, commitPublication(4096, frameBytes, exact)), "refused equality");
+  expect(!admits(recordBytes, recordBytes - 1, commitPublication(4096, frameBytes, exact)), "lost peer check");
+  --exact.singleRequestBytes;
+  expect(!admits(recordBytes, largerPeerLimit, commitPublication(4096, frameBytes, exact)),
+      "admitted one encoded byte over the request limit");
+}
+
+void allWriters() {
+  constexpr uint64_t wal = 4096 + 24;
+  CommitEncoder larger{request + 1, [](uint32_t, uint64_t) -> std::optional<uint64_t> { return request + 1; }};
+  auto stricter = ltxBlockEncoder({3, 0}, request - 1);
+  std::array partners{larger, stricter};
+  auto proof = commitPublication(4096, wal, owner, partners);
+  expect(proof && proof->encodedBytes == request + 1 && proof->singleRequestBytes == request - 1 &&
+      !admits(wal + 256, largerPeerLimit, proof), "ignored a writer or its limit");
+  std::swap(partners[0], partners[1]);
+  expect(!admits(wal + 256, largerPeerLimit, commitPublication(4096, wal, owner, partners)),
+      "writer order changed publication safety");
+  for (auto unknown: {ltxBlockEncoder({4, 0}, request), ltxBlockEncoder({3, 1}, request),
+                     ltxBlockEncoder({3, 0}, 0), CommitEncoder{request,
+                         [](uint32_t, uint64_t) -> std::optional<uint64_t> { return {}; }}}) {
+    expect(!commitPublication(4096, wal, unknown), "accepted missing owner proof");
+    partners[1] = unknown;
+    expect(!commitPublication(4096, wal, owner, partners), "accepted missing partner proof");
+  }
+  expect(!commitPublication(512, UINT64_MAX / 536 * 536, owner), "wrapped encoded size");
+  for (uint32_t bad: {0, 256, 513, 131072}) {
+    expect(!commitPublication(bad, bad + 24, owner), "invalid SQLite page size");
+  }
+  expect(!commitPublication(4096, 0, owner) && !commitPublication(4096, wal - 1, owner),
+      "partial or absent WAL frame");
+}
+}  // namespace
+
+int main() {
+  boundaries();
+  allWriters();
+}
