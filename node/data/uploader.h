@@ -61,6 +61,9 @@ public:
   virtual void cacheLog(const FileKey&, std::string bytes) = 0;
   virtual void evictLog(const FileKey&) = 0;
   virtual uint64_t chainChecksum(const Database&, uint64_t position) = 0;
+  // Same verified chain as chainChecksum, after a nonzero commit, even
+  // for an empty database. Fail if unavailable. The WAL may be retired.
+  virtual uint32_t chainPageSize(const Database&, uint64_t through) = 0;
   // Page count and commit position are fixed by a single read transaction.
   virtual void snapshot(const Database&, const std::function<void(const ltx::Header&, const ltx::Pages&)>&) = 0;
   // Judge the owner's epoch on its lease clock. Stop mutations on learning

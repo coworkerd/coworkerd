@@ -251,6 +251,7 @@ struct Fixture final: UploadStore, UploadSource, ReadRules {
   void cacheLog(const FileKey&, std::string) override { KJ_UNREACHABLE; }
   void evictLog(const FileKey&) override { KJ_UNREACHABLE; }
   uint64_t chainChecksum(const Database&, uint64_t) override { KJ_UNREACHABLE; }
+  uint32_t chainPageSize(const Database&, uint64_t) override { KJ_UNREACHABLE; }
   void snapshot(const Database&, const std::function<void(const ltx::Header&, const ltx::Pages&)>&) override {
     KJ_UNREACHABLE;
   }
