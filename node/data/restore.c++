@@ -102,14 +102,35 @@ kj::Promise<std::optional<RestoreRequest>> resolve(RestoreSource& source, std::u
   auto target = std::get_if<int64_t>(&requested);
   uint64_t lastEligible = 0;
   Capture candidates{source.newScratch()};
-  for (std::size_t i = 0; i < listing.pages; ++i) {
-    auto page = co_await listing.read(i);
+
+  // Snapshot keys group equal ends together. Carry one winner across
+  // scratch pages so neither request can fall back to a losing term.
+  // Coverage still reads every eligible replacement from the full listing.
+  std::optional<RestoreSource::Row> snapshot;
+  for (std::size_t i = 0; i < listing.pages || snapshot; ++i) {
+    RestoreSource::Page rows;
+    if (i < listing.pages) {
+      auto page = co_await listing.read(i);
+      for (auto& row : page) {
+        if (!row.file || row.file->kind == File::CUT || evidence.excluded.contains(row.object.key)) continue;
+        if (row.file->kind != File::SNAPSHOT) {
+          rows.push_back(std::move(row));
+          continue;
+        }
+        if (snapshot && snapshot->file->end != row.file->end) {
+          rows.push_back(std::move(*snapshot));
+          snapshot.reset();
+        }
+        if (!snapshot || row.file->term > snapshot->file->term) snapshot = std::move(row);
+      }
+    }
+    if (i + 1 >= listing.pages && snapshot && rows.size() < PAGE_SIZE) {
+      rows.push_back(std::move(*snapshot));
+      snapshot.reset();
+    }
     std::vector<ListedFile> files;
-    std::vector<RestoreSource::Row*> rows;
-    for (auto& row : page) {
-      if (!row.file || row.file->kind == File::CUT || evidence.excluded.contains(row.object.key)) continue;
+    for (const auto& row : rows) {
       files.push_back({*row.file, row.object.lastModifiedUnixMs, row.object.pageDateUnixMs});
-      rows.push_back(&row);
     }
     for (std::size_t start = 0; start < files.size();) {
       // A wide page can span too many competing merges. Retry a smaller
@@ -121,7 +142,7 @@ kj::Promise<std::optional<RestoreRequest>> resolve(RestoreSource& source, std::u
         filter = co_await covers(batch, evidence);
       }
       for (auto& item : batch) {
-        auto& row = *rows[start++];
+        auto& row = rows[start++];
         const auto& file = item.file;
         const auto& name = row.object.key;
         if (filter->unavailable.contains(name) || (bookmark && file.end > bookmark->through)) continue;

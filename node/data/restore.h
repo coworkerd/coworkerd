@@ -43,8 +43,9 @@ struct KeptFile {
   uint64_t postChecksum;
 };
 // Fold one page of eligible file ends at a time. The caller resolves the
-// retained chain including later boundaries first. Never cross a gap or
-// interpolate inside a file. Carry only the best eligible end so far.
+// retained chain including later boundaries and equal-end snapshot ties
+// first. Never cross a gap or interpolate inside a file. Carry only the
+// best eligible end so far.
 std::optional<Bookmark> restorePoint(const Database&, std::span<const KeptFile> page, int64_t targetUnixMs,
     std::optional<Bookmark> best);
 

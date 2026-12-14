@@ -535,6 +535,71 @@ void writerOrders(kj::WaitScope& wait) {
   check(histories == 14, "missed a writer order");
 }
 
+void snapshotTie(kj::WaitScope& wait) {
+  // T1's upload completes after T2 cut at 2, replaced the history
+  // through 3, published its snapshot and pruned the covered cut.
+  const ListedFile late{{File::SNAPSHOT, 1, 3, {1, 1}}, 121, 0};
+  const ListedFile current{{File::SNAPSHOT, 1, 3, {1, 2}}, 20, 0};
+  const Bookmark oldPoint{database, 3, 13}, winner{database, 3, 23};
+  Store store;
+  for (int i = 0; i < 2; ++i) {
+    store.page({late}, 121, "next");
+    store.page({current}, 121);
+  }
+  store.metadata.at(fileName(late.file)) = {30, 0, oldPoint.checksum};
+  store.metadata.at(fileName(current.file)) = {40, 0, winner.checksum};
+  auto verify = [&](auto lookup) {
+    check(!lookup(30), "filtering by time revived the lower-term snapshot");
+    check(!lookup(oldPoint), "a lower-term bookmark cannot reopen the old history");
+    auto timed = lookup(40);
+    auto direct = lookup(winner);
+    check(timed && direct && timed->resolved == winner && direct->resolved == winner,
+        "the higher term must win an equal snapshot end");
+  };
+  verify([&](auto target) { return store.lookup(wait, target); });
+
+  // LIST is key-ordered. Exercise both input orders at the resolver
+  // boundary with two retained snapshots and no other evidence.
+  Store retained;
+  retained.metadata = store.metadata;
+  std::array order{late, current};
+  for (int i = 0; i < 2; ++i) {
+    verify([&](std::variant<int64_t, Bookmark> target) {
+      restore_detail::Capture capture{retained.newScratch()};
+      for (auto& item : order)
+        capture.pending.push_back({{fileName(item.file), item.lastModifiedUnixMs, "v1", 0, 121}, item.file});
+      capture.flush().wait(wait);
+      Rules rules;
+      return restore_detail::resolve(retained, rules.newPlanner(), rules.newPlanner(), database, target,
+          std::move(capture), [](auto, const auto&) -> kj::Promise<std::optional<restore_detail::RetentionFilter>> {
+        co_return restore_detail::RetentionFilter{};
+      }).wait(wait);
+    });
+    std::reverse(order.begin(), order.end());
+  }
+
+  // The winner can be on the next scratch page and in a new generation.
+  Store split;
+  std::vector<ListedFile> page;
+  for (uint64_t n = 1; n <= restore_detail::PAGE_SIZE; ++n)
+    page.push_back({{File::SNAPSHOT, 1, 3, {1, n}}, 121, 0});
+  const ListedFile last{{File::SNAPSHOT, 1, 3, {2, 1}}, 20, 0};
+  for (int i = 0; i < 2; ++i) {
+    split.page(page, 121, "next");
+    split.page({last}, 121);
+  }
+  split.metadata.at(fileName(last.file)) = {40, 0, winner.checksum};
+  verify([&](auto target) { return split.lookup(wait, target); });
+  check(split.inspected == std::vector{last.file}, "inspected a losing snapshot across pages");
+
+  // A losing snapshot still proves expiry for an earlier log.
+  Store aged;
+  for (int i = 0; i < 2; ++i)
+    aged.page({first, {late.file, 10, 0}, {current.file, 100, 0}}, 110);
+  check(!aged.lookup(wait, 10) && !aged.lookup(wait, Bookmark{database, 1, 1}),
+      "choosing a snapshot must not restart retention");
+}
+
 void boundaries(kj::WaitScope& wait) {
   const ListedFile fence{{File::SNAPSHOT, 1, 1, {1, 2}}, 3, 0};
   Store store;
@@ -911,5 +976,6 @@ int main() {
   largeHistory(wait);
   scans(wait);
   writerOrders(wait);
+  snapshotTie(wait);
   boundaries(wait);
 }
