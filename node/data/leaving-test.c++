@@ -66,6 +66,7 @@ public:
   std::vector<std::string> events;
   std::vector<RecordedNotice> notices;
   std::map<std::pair<std::string, uint32_t>, TermRecord> latestByShard;
+  std::set<std::pair<uint32_t, uint64_t>> fencedTerms;
   std::set<std::pair<uint32_t, uint64_t>> releasedTerms;  // (shard.number, termNumber)
   std::optional<std::pair<Member, uint64_t>> restartMark;
   std::set<std::string> retiredNodes;
@@ -73,6 +74,7 @@ public:
 
   bool failUploadOwned = false;
   bool failUploadPartner = false;
+  bool loseReleaseReply = false;
   std::function<void(const TermRecord&)> onUploadOwned;
 
   void setLatest(const TermRecord& t) {
@@ -80,6 +82,7 @@ public:
   }
 
   void stopConfirming(const TermRecord& t) override {
+    fencedTerms.insert({t.shard.number, t.number});
     events.push_back("stopConfirming:" + std::to_string(t.shard.number) + "#" + std::to_string(t.number));
   }
 
@@ -107,10 +110,13 @@ public:
   }
 
   kj::Promise<bool> releaseIfHighest(Release r) override {
+    KJ_REQUIRE(fencedTerms.contains({r.shard.number, r.number}),
+        "shared local fence must be set before issuing release");
     events.push_back("releaseIfHighest:" + std::to_string(r.shard.number) + "#" + std::to_string(r.number));
     const auto it = latestByShard.find({r.shard.namespaceId, r.shard.number});
     if (it != latestByShard.end() && it->second.number == r.number) {
       releasedTerms.insert({r.shard.number, r.number});
+      if (loseReleaseReply) throw std::runtime_error("lost release reply");
       co_return true;
     }
     co_return false;
@@ -252,7 +258,7 @@ void testMaintenanceAndPermanentLeave(kj::WaitScope& wait) {
     KJ_REQUIRE(!io.restartMark.has_value());
   }
 
-  // 2. Maintenance with failed uploadAll NEVER releases the failed shard.
+  // 2. Maintenance with failed uploadAll NEVER releases; lost release reply keeps local fence set.
   {
     FakeLeavingIO io;
     const auto t1 = makeTerm(SHARD_1, 5, NODE_A, {"node-b"}, 1);
@@ -262,6 +268,14 @@ void testMaintenanceAndPermanentLeave(kj::WaitScope& wait) {
       leave(io, StopPlan{NODE_A, StopReason::MAINTENANCE, std::nullopt, {t1}, {}}).wait(wait);
     }));
     KJ_REQUIRE(io.releasedTerms.empty(), "incomplete upload must never be marked released");
+
+    io.failUploadOwned = false;
+    io.loseReleaseReply = true;
+    KJ_REQUIRE(throwsAny([&] {
+      leave(io, StopPlan{NODE_A, StopReason::MAINTENANCE, std::nullopt, {t1}, {}}).wait(wait);
+    }));
+    KJ_REQUIRE(io.fencedTerms.contains({SHARD_1.number, 5}),
+        "local fence must stay set when release reply is lost");
   }
 
   // 3. Permanent departure via leave() uploads owned AND partner records before retire().
@@ -335,17 +349,25 @@ void testPartnerTrackerPolicy() {
     KJ_REQUIRE(tracker.evaluate(term, twoMembers, /*writesPending=*/false, 1000 + LOSS_MS + 5000, LOSS_MS) ==
         PartnerChange::KEEP, "silence alone on idle shard must not trigger replacement");
 
-    // Silence shorter than LOSS_MS with pending writes -> KEEP!
+    // Silence shorter than or equal to LOSS_MS with pending writes -> KEEP (strictly longer required)!
     KJ_REQUIRE(tracker.evaluate(term, twoMembers, /*writesPending=*/true, 1000 + LOSS_MS - 1, LOSS_MS) ==
         PartnerChange::KEEP, "brief silence below membershipLossMs must not trigger replacement");
+    KJ_REQUIRE(tracker.evaluate(term, twoMembers, /*writesPending=*/true, 1000 + LOSS_MS, LOSS_MS) ==
+        PartnerChange::KEEP, "silence must be strictly longer than membershipLossMs");
 
     // New commits arriving during silence must NOT reset the connection silence timer!
-    tracker.noteCommitPending(1000 + LOSS_MS - 5);
-    KJ_REQUIRE(tracker.evaluate(term, twoMembers, /*writesPending=*/true, 1000 + LOSS_MS, LOSS_MS) ==
+    tracker.noteCommitPending(1000 + LOSS_MS);
+    KJ_REQUIRE(tracker.evaluate(term, twoMembers, /*writesPending=*/true, 1000 + LOSS_MS + 1, LOSS_MS) ==
         PartnerChange::REPLACE, "connection silence must not reset on individual commits");
+
+    // Interrupted drain keeps REPLACE even if the partner recovers and the original trigger clears!
+    tracker.onReachability("node-b", true, 1000 + LOSS_MS + 2);
+    KJ_REQUIRE(tracker.evaluate(term, twoMembers, /*writesPending=*/false, 1000 + LOSS_MS + 2, LOSS_MS,
+        std::nullopt, /*draining=*/true) == PartnerChange::REPLACE,
+        "interrupted drain must continue to next term even after trigger disappears");
   }
 
-  // 4. Flapping connection and readmission: never add back on first contact, require full LOSS_MS stability!
+  // 4. Flapping connection, shard-order wrap after owner, and readmission stability window!
   {
     PartnerTracker tracker;
     const auto soloTerm = makeTerm(SHARD_1, 2, NODE_A, {}, 0);
@@ -367,6 +389,21 @@ void testPartnerTrackerPolicy() {
         PartnerChange::KEEP);
     KJ_REQUIRE(tracker.evaluate(soloTerm, twoMembers, false, 21000 + LOSS_MS, LOSS_MS) ==
         PartnerChange::READMIT, "stably reachable partner readmitted after full window");
+
+    // Shard-order wrap starting immediately after owner (owner=NODE_C in [A, B, C, D], target=1 partner):
+    // NODE_D is immediately after NODE_C, so when NODE_D becomes stably reachable while current=[NODE_A],
+    // NODE_D triggers READMIT; whereas NODE_B (after NODE_A) does not displace NODE_A.
+    const std::vector<Member> fourMembers = {NODE_A, NODE_B, NODE_C, NODE_D};
+    const auto termOwnedByC = makeTerm(SHARD_1, 2, NODE_C, {"node-a"}, 1);
+    PartnerTracker wrapTracker;
+    wrapTracker.onReachability("node-a", true, 0);
+    wrapTracker.onReachability("node-b", true, 0);
+    wrapTracker.onReachability("node-d", false, 0);
+    KJ_REQUIRE(wrapTracker.evaluate(termOwnedByC, fourMembers, false, LOSS_MS + 100, LOSS_MS, /*configuredPartners=*/1) ==
+        PartnerChange::KEEP, "node-b lies after node-a in wrap order from owner node-c");
+    wrapTracker.onReachability("node-d", true, LOSS_MS + 100);
+    KJ_REQUIRE(wrapTracker.evaluate(termOwnedByC, fourMembers, false, 2 * LOSS_MS + 100, LOSS_MS, /*configuredPartners=*/1) ==
+        PartnerChange::READMIT, "node-d immediately follows owner node-c in shard order");
   }
 }
 
@@ -377,6 +414,8 @@ public:
   std::set<uint64_t> releases;
   bool namespaceActive = true;
   bool deleteAfterCreate = false;
+  bool deleteAfterOpen = false;
+  bool supersedeAfterOpen = false;
   bool voidBeforeOpen = false;
   std::vector<std::string> events;
 
@@ -409,6 +448,10 @@ public:
   kj::Promise<Start> createStart(Shard, uint64_t term, Start s) override {
     events.push_back("createStart:" + std::to_string(term));
     auto [it, inserted] = starts.try_emplace(term, s);
+    if (deleteAfterOpen) namespaceActive = false;
+    if (supersedeAfterOpen) {
+      terms[term + 1] = makeTerm(SHARD_1, term + 1, NODE_B, {"node-c"}, 1, "inst-b");
+    }
     co_return it->second;
   }
   kj::Promise<bool> released(Shard, uint64_t term) override {
@@ -437,7 +480,7 @@ void testPartnerSwitchWithoutReleaseAndNoSecondCut(kj::WaitScope& wait) {
     KJ_REQUIRE(store.starts[6] == Start::OPEN);
     KJ_REQUIRE((drain.events == std::vector<std::string>{"stopConfirming:3#5", "uploadAll:3#5"}));
     KJ_REQUIRE((store.events == std::vector<std::string>{
-      "active", "checkMarker", "createTerm:6", "active", "createStart:6"}));
+      "active", "checkMarker", "createTerm:6", "active", "createStart:6", "active"}));
   }
 
   // 2. Replaced before createTerm (someone else created term 6) -> step back cleanly!
@@ -473,14 +516,42 @@ void testPartnerSwitchWithoutReleaseAndNoSecondCut(kj::WaitScope& wait) {
     KJ_REQUIRE(!store.starts.contains(6));
   }
 
-  // 5. Non-consecutive term number rejected without mutating store.
+  // 5. Late OPEN landing after namespace deletion or superseding term grants nothing (#603 ruling #6)!
+  {
+    FakePartnerSwitchStore store;
+    store.terms[5] = oldTerm;
+    store.deleteAfterOpen = true;
+    FakeLeavingIO drain;
+    const auto res = switchPartnersWithoutRelease(store, drain, oldTerm, nextTerm).wait(wait);
+    KJ_REQUIRE(res.status == PartnerSwitchResult::SUPERSEDED,
+        "late OPEN after namespace deletion must grant nothing");
+  }
+  {
+    FakePartnerSwitchStore store;
+    store.terms[5] = oldTerm;
+    store.supersedeAfterOpen = true;
+    FakeLeavingIO drain;
+    const auto res = switchPartnersWithoutRelease(store, drain, oldTerm, nextTerm).wait(wait);
+    KJ_REQUIRE(res.status == PartnerSwitchResult::SUPERSEDED,
+        "late OPEN after superseding term must grant nothing");
+  }
+
+  // 6. Non-consecutive term number or invalid confirmation count (< ceil(P/2) or > P)
+  //    refused BEFORE draining/stopConfirming (#603 rulings #7 & #12).
   {
     FakePartnerSwitchStore store;
     FakeLeavingIO drain;
     const auto badNext = makeTerm(SHARD_1, 7, NODE_A, {}, 0, "inst-a");
-    const auto res = switchPartnersWithoutRelease(store, drain, oldTerm, badNext).wait(wait);
-    KJ_REQUIRE(res.status == PartnerSwitchResult::SUPERSEDED);
-    KJ_REQUIRE(store.events.empty());
+    KJ_REQUIRE(switchPartnersWithoutRelease(store, drain, oldTerm, badNext).wait(wait).status ==
+        PartnerSwitchResult::SUPERSEDED);
+    const auto tooLowConfirm = makeTerm(SHARD_1, 6, NODE_A, {"node-b", "node-c", "node-d"}, 1, "inst-a");
+    KJ_REQUIRE(switchPartnersWithoutRelease(store, drain, oldTerm, tooLowConfirm).wait(wait).status ==
+        PartnerSwitchResult::SUPERSEDED);
+    const auto tooHighConfirm = makeTerm(SHARD_1, 6, NODE_A, {"node-b"}, 2, "inst-a");
+    KJ_REQUIRE(switchPartnersWithoutRelease(store, drain, oldTerm, tooHighConfirm).wait(wait).status ==
+        PartnerSwitchResult::SUPERSEDED);
+    KJ_REQUIRE(store.events.empty() && drain.events.empty(),
+        "invalid proposal must be refused before draining");
   }
 }
 
@@ -727,7 +798,8 @@ void testExhaustiveLifecycleInterleavings(kj::WaitScope& wait) {
         if (successorMayTakeOver) {
           const auto t2 = makeTerm(SHARD_1, 2, NODE_B, {"node-c"}, 1);
           io.setLatest(t2);
-          // A late releaseIfHighest for term 1 must return false (term 1 is no longer highest)!
+          // A late releaseIfHighest from the fenced old owner for term 1 must return false!
+          io.stopConfirming(t1);
           KJ_REQUIRE(!io.releaseIfHighest(Release{SHARD_1, 1, NODE_A}).wait(wait));
           // If node-a was sole holder and returns now, it uploads term 1 then writes releasePrevious -> RELEASED!
           if (oldOwnerSoleHolder) {

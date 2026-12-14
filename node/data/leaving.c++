@@ -33,6 +33,12 @@ uint32_t defaultPartnerCount(size_t memberCount) {
   return 3;
 }
 
+bool validNewTermConfirmations(size_t partnerCount, uint32_t confirmations) {
+  if (partnerCount == 0) return confirmations == 0;
+  const uint32_t minConfirmations = static_cast<uint32_t>((partnerCount + 1) / 2);
+  return confirmations >= minConfirmations && confirmations <= partnerCount;
+}
+
 kj::Promise<void> notifyOwners(LeavingIO& io, const StopPlan& plan) {
   capnp::MallocMessageBuilder message;
   auto notice = message.initRoot<rpc::Stopping>();
@@ -227,7 +233,9 @@ std::vector<Connection> PartnerTracker::snapshot(uint64_t nowMonotonicMs) const 
 PartnerChange PartnerTracker::evaluate(const TermRecord& currentTerm,
     std::span<const Member> bucketMembersInShardOrder, bool writesPending,
     uint64_t nowMonotonicMs, uint64_t membershipLossMs,
-    std::optional<uint32_t> configuredPartners) const {
+    std::optional<uint32_t> configuredPartners, bool draining) const {
+  if (draining) return PartnerChange::REPLACE;
+
   std::set<std::string> currentPartners(currentTerm.partners.begin(), currentTerm.partners.end());
 
   uint32_t available = 0;
@@ -246,7 +254,8 @@ PartnerChange PartnerTracker::evaluate(const TermRecord& currentTerm,
     if (announcedStop) {
       ++announcedStopCount;
     } else if (!reachable) {
-      if (elapsed >= membershipLossMs) ++longSilentCount;
+      // Unannounced silence requires strictly longer than membershipLossMs (§6.3).
+      if (elapsed > membershipLossMs) ++longSilentCount;
     } else {
       ++available;
     }
@@ -260,15 +269,16 @@ PartnerChange PartnerTracker::evaluate(const TermRecord& currentTerm,
   if (announcedBreaksQuorum) return PartnerChange::REPLACE;
 
   // Rule 3 (unannounced silence): require pending writes, insufficient
-  // confirmations, AND connection silence beyond the membership loss window.
+  // confirmations, AND connection silence strictly longer than membershipLossMs.
   if (writesPending && available < currentTerm.confirmations &&
       longSilentCount > 0 &&
       (currentTerm.partners.size() - longSilentCount - announcedStopCount) < currentTerm.confirmations) {
     return PartnerChange::REPLACE;
   }
 
-  // Rule 3 (readmission): add back a reachable, non-stopping bucket member
-  // after it has remained stably reachable for a full membershipLossMs window.
+  // Rule 3 (readmission): choose partners in shard order starting immediately
+  // after the owner and wrapping once; add back a reachable, non-stopping
+  // member only after a full stable membershipLossMs observation window.
   const uint32_t desired = configuredPartners.value_or(
       defaultPartnerCount(bucketMembersInShardOrder.size()));
   const uint32_t maxPossible = bucketMembersInShardOrder.size() > 1
@@ -276,8 +286,17 @@ PartnerChange PartnerTracker::evaluate(const TermRecord& currentTerm,
       : 0;
   const uint32_t targetPartners = std::min(desired, maxPossible);
 
+  size_t startIdx = 0;
+  for (size_t i = 0; i < bucketMembersInShardOrder.size(); ++i) {
+    if (bucketMembersInShardOrder[i].nodeId == currentTerm.owner.nodeId) {
+      startIdx = (i + 1) % bucketMembersInShardOrder.size();
+      break;
+    }
+  }
+
   std::vector<std::string> preferredOrder;
-  for (const auto& m : bucketMembersInShardOrder) {
+  for (size_t offset = 0; offset < bucketMembersInShardOrder.size(); ++offset) {
+    const auto& m = bucketMembersInShardOrder[(startIdx + offset) % bucketMembersInShardOrder.size()];
     if (m.nodeId == currentTerm.owner.nodeId) continue;
     const auto it = peers.find(m.nodeId);
     const bool reachable = it == peers.end() ? true : it->second.reachable;
@@ -309,7 +328,8 @@ kj::Promise<PartnerSwitchResult> switchPartnersWithoutRelease(TermStore& store, 
       nextTerm.number != oldTerm.number + 1 ||
       nextTerm.owner.nodeId != oldTerm.owner.nodeId ||
       nextTerm.owner.nodeEpoch != oldTerm.owner.nodeEpoch ||
-      nextTerm.instance != oldTerm.instance) {
+      nextTerm.instance != oldTerm.instance ||
+      !validNewTermConfirmations(nextTerm.partners.size(), nextTerm.confirmations)) {
     co_return out;
   }
 
@@ -332,6 +352,18 @@ kj::Promise<PartnerSwitchResult> switchPartnersWithoutRelease(TermStore& store, 
   // 6. Create OPEN immediately; losing to VOID means a successor replaced us.
   const Start winner = co_await store.createStart(nextTerm.shard, nextTerm.number, Start::OPEN);
   if (winner != Start::OPEN) co_return out;
+
+  // 7. Recheck namespace activity, latest term, and absence of release after
+  // OPEN resolves before granting ownership (a late OPEN grants nothing).
+  if (!co_await store.active(oldTerm.shard)) co_return out;
+  const auto current = co_await store.latest(oldTerm.shard);
+  if (!current || current->number != nextTerm.number ||
+      current->owner.nodeId != nextTerm.owner.nodeId ||
+      current->owner.nodeEpoch != nextTerm.owner.nodeEpoch ||
+      current->nonce != nextTerm.nonce) {
+    co_return out;
+  }
+  if (co_await store.released(oldTerm.shard, nextTerm.number)) co_return out;
 
   out.status = PartnerSwitchResult::OPEN;
   out.wroteRelease = false;

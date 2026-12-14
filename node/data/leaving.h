@@ -98,10 +98,14 @@ public:
   void noteCommitPending(uint64_t nowMonotonicMs);
 
   std::vector<Connection> snapshot(uint64_t nowMonotonicMs) const;
+  // Evaluates partner action. Pass `draining = true` when confirmations for
+  // `currentTerm` were already stopped by an interrupted partner-change drain
+  // so the owner finishes transitioning to `old + 1` even if the trigger clears.
   PartnerChange evaluate(const TermRecord& currentTerm,
       std::span<const Member> bucketMembersInShardOrder,
       bool writesPending, uint64_t nowMonotonicMs, uint64_t membershipLossMs,
-      std::optional<uint32_t> configuredPartners = std::nullopt) const;
+      std::optional<uint32_t> configuredPartners = std::nullopt,
+      bool draining = false) const;
 
 private:
   struct PeerState {
