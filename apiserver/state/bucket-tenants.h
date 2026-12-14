@@ -1,0 +1,182 @@
+#pragma once
+
+#include "object-store.h"
+#include "state/bucket-marker.h"
+#include "state/tenant-ids.h"
+
+#include <kj/debug.h>
+
+#include <utility>
+
+namespace coworkerd {
+class ListingProgress;
+}
+
+namespace coworkerd::control {
+
+// One request or maintenance worker per adapter. All three stores must
+// target the same fixed bucket verified at startup. The control plane
+// supplies the manifest, credential and namespace operations separately.
+template <typename Objects, typename Progress = ListingProgress>
+class BucketTenants: public state::TenantRegistry {
+public:
+  BucketTenants(Objects& objects, state::MarkerStore& markers, state::NamespaceReader& namespaces,
+      state::Bucket expected, state::MemberFeatures local)
+      : objects(objects), markers(markers), namespaces(namespaces),
+        expected(std::move(expected)), local(std::move(local)) {
+    KJ_REQUIRE(state::sameCluster(this->expected, this->local), "unbound tenant writer");
+  }
+
+  kj::Promise<bool> registerOnce(state::TenantRegistration record) final {
+    co_await checkWriter();
+    auto result = co_await objects.createOnce(state::key(state::TenantIdKey{record.tenantId, false}),
+        state::encodeRegistration(record));
+    co_return result.created;
+  }
+
+  kj::Promise<void> markDeletedOnce(state::TenantDeletion mark) final {
+    KJ_REQUIRE(mark.tenantId != "default", "cannot delete the system tenant");
+    co_await checkWriter();
+    // The first timestamp wins. deleteTenant verifies the stored id before
+    // purging, including after a collision. Do not retry a lost response.
+    co_await objects.createOnce(state::key(state::TenantIdKey{mark.tenantId, true}), state::encodeDeletion(mark));
+  }
+
+  kj::Promise<std::optional<state::TenantRegistration>> registration(std::string id) final {
+    return read(state::TenantIdKey{std::move(id), false}, state::decodeTenantRegistration);
+  }
+
+  kj::Promise<std::optional<state::TenantDeletion>> deletion(std::string id) final {
+    return read(state::TenantIdKey{std::move(id), true}, state::decodeTenantDeletion);
+  }
+
+  kj::Promise<unsigned> successors(std::string id, uint64_t after) final {
+    Progress progress;
+    auto prefix = state::manifestsPrefix(id);
+    std::optional<uint64_t> first;
+    std::string token;
+    do {
+      auto page = co_await list(progress, prefix, 1000, std::move(token));
+      for (const auto& entry: page.objects) {
+        auto parsed = state::parseKey(entry.key);
+        auto manifest = parsed ? std::get_if<state::ManifestKey>(&*parsed) : nullptr;
+        if (!manifest || !manifest->revision || *manifest->revision <= after) continue;
+        if (first && first != manifest->revision) co_return 2;
+        first = manifest->revision;
+      }
+      token = std::move(page.nextToken);
+    } while (!token.empty());
+    co_return first ? 1 : 0;
+  }
+
+  // Schedule separately. Each pass starts at the beginning, including
+  // after cancellation or a failed page. Neither depends on a live manifest.
+  kj::Promise<void> sweepDeletedTenants(uint32_t limit = 1000) {
+    return sweep(deletions, state::revisitDeletedTenants, limit);
+  }
+  kj::Promise<void> sweepTenantNamespaces(uint32_t limit = 1000) {
+    return sweep(registrations, state::revisitTenantNamespaces, limit);
+  }
+
+private:
+  Objects& objects;
+  state::MarkerStore& markers;
+  state::NamespaceReader& namespaces;
+  const state::Bucket expected;
+  const state::MemberFeatures local;
+  std::optional<Progress> deletions, registrations;
+
+  kj::Promise<void> checkWriter() {
+    auto error = co_await state::checkBucket(markers, expected.format, expected, state::Access::REWRITE, local);
+    KJ_REQUIRE(!error, "tenant writer cannot use this bucket");
+  }
+
+  template <typename Record>
+  kj::Promise<std::optional<Record>> read(state::TenantIdKey name,
+      std::optional<Record> (*decode)(std::string_view)) {
+    auto response = co_await objects.get(state::key(name));
+    if (response.status == 404 && objectErrorCode(response.bytes) == "NoSuchKey") co_return std::nullopt;
+    requireStorage(response.status == 200, "cannot read tenant id");
+    auto record = decode(response.bytes);
+    requireStorage(record && record->tenantId == name.tenantId, "invalid tenant id record");
+    co_return record;
+  }
+
+  kj::Promise<ObjectListingPage> list(Progress& progress, std::string prefix, uint32_t limit, std::string token) {
+    auto page = co_await objects.listPage(prefix, limit, std::move(token));
+    progress.advance(page.nextToken);
+    requireStorage(page.objects.size() <= limit && page.commonPrefixes.empty(), "invalid tenant listing page");
+    for (const auto& entry: page.objects)
+      requireStorage(entry.key.starts_with(prefix), "object outside the requested tenant prefix");
+    co_return page;
+  }
+
+  using Visit = kj::Promise<std::string>(state::TenantRegistry&, std::string, uint32_t);
+  kj::Promise<void> sweep(std::optional<Progress>& progress, Visit& visit, uint32_t limit) {
+    KJ_REQUIRE(!progress, "tenant scan already in progress");
+    progress.emplace();
+    KJ_DEFER(progress.reset());
+    co_await checkWriter();
+    std::string token;
+    do {
+      token = co_await visit(*this, std::move(token), limit);
+    } while (!token.empty());
+  }
+
+  kj::Promise<state::DeletedTenantPage> listDeleted(std::string token, uint32_t limit) final {
+    KJ_REQUIRE(deletions.has_value(), "missing tenant scan");
+    auto page = co_await list(*deletions, state::tenantIdsPrefix(), limit, std::move(token));
+    state::DeletedTenantPage result;
+    for (const auto& entry: page.objects) {
+      auto parsed = state::parseKey(entry.key);
+      auto name = parsed ? std::get_if<state::TenantIdKey>(&*parsed) : nullptr;
+      if (name && name->deleted) result.tenantIds.push_back(name->tenantId);
+    }
+    co_await checkWriter();
+    result.continuation = std::move(page.nextToken);
+    co_return result;
+  }
+
+  kj::Promise<state::TenantNamespacePage> listNamespaces(std::string token, uint32_t limit) final {
+    KJ_REQUIRE(registrations.has_value(), "missing namespace scan");
+    auto page = co_await list(*registrations, state::namespacesPrefix(), limit, std::move(token));
+    state::TenantNamespacePage result;
+    for (const auto& entry: page.objects) {
+      auto parsed = state::parseKey(entry.key);
+      auto name = parsed ? std::get_if<state::NamespaceKey>(&*parsed) : nullptr;
+      if (!name || name->deleted) continue;
+      auto record = co_await namespaces.registration(name->namespaceId);
+      if (!record) continue;  // Retired between LIST and GET.
+      requireStorage(record->namespaceId == name->namespaceId, "namespace registration key mismatch");
+      result.registrations.push_back(std::move(*record));
+    }
+    co_await checkWriter();
+    result.continuation = std::move(page.nextToken);
+    co_return result;
+  }
+
+  // Only the purge of a permanently marked tenant may remove its content.
+  // This is independent of the report of unreferenced hashes in live tenants.
+  kj::Promise<void> removeDirectory(std::string id) final {
+    KJ_REQUIRE(id != "default", "cannot purge the system tenant");
+    auto prefix = state::tenantPrefix(id);
+    Progress progress;
+    std::string token;
+    do {
+      auto page = co_await list(progress, prefix, 1000, std::move(token));
+      co_await checkWriter();
+      for (const auto& entry: page.objects) {
+        // removeListed is restricted to do/<namespace>/. Tenant names
+        // use the state key alphabet, including names unknown to this build.
+        requireStorage(ObjectStore::stateKey(entry.key, false), "invalid tenant object key");
+        auto reply = co_await objects.remove(entry.key);
+        if (reply.status == 404 && objectErrorCode(reply.bytes) == "NoSuchKey") continue;
+        requireStorage((reply.status == 204 || reply.status == 200) && reply.bytes.empty(),
+            "tenant directory removal failed");
+      }
+      token = std::move(page.nextToken);
+    } while (!token.empty());
+  }
+};
+
+}  // namespace coworkerd::control
