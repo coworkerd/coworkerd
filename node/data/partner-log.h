@@ -107,7 +107,9 @@ public:
   // Only for MARKED_DELETED or REMOVED. Durably forget one exact local
   // stream (ignore through), including frames, prefixes and roster, without
   // recording upload or touching the bucket. Idempotent across restart.
-  // Serialize with pending disk work so late writes cannot recreate it.
+  // Settle or fence all admitted disk work, even worker-owned copies for
+  // a stream with no row in recovery. Success prevents a later write
+  // from recreating it. Cancelling an append wait alone cannot do so.
   virtual kj::Promise<void> discardDeleted(PartnerPosition) = 0;
   // Charge totalBytes of WAL plus framing and metadata against the configured
   // record limit, with overflow checked. Use the owner's accounting rules,

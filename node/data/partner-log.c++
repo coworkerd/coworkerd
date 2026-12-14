@@ -145,6 +145,7 @@ struct Stream {
   bool deleted = false;
   std::optional<kj::ForkedPromise<void>> uploading;
   std::optional<kj::ForkedPromise<void>> trimming;
+  std::optional<kj::ForkedPromise<void>> discarding;
   unsigned users = 0;
   uint64_t target = 0;
   uint64_t through = 0;
@@ -291,25 +292,23 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
     }
   }
 
-  // Only a proven, irreversible namespace deletion ends an admitted
-  // write early. Cancel local waits before returning their payload budget.
-  // The disk must fence late completions even if a reply is never consumed.
-  void retire(Stream& stream) {
+  // A disk worker can own a copy before there is any recovery row.
+  // Keep its write visible to settlement until the disk has fenced it.
+  kj::Promise<void> retire(const StreamId& id, Stream& stream) {
+    KJ_DEFER(stream.discarding.reset(); release(id, stream));
     stream.deleted = true;
     discardThrough(stream, UINT64_MAX);
+    co_await io.discardDeleted(id.position(0));
     stream.pendingWrites.cancel("deleted namespace");
   }
 
-  kj::Promise<void> discardDeleted(PartnerPosition pos) {
-    auto it = streams.find({pos.database, pos.shard, pos.term});
-    if (it != streams.end()) {
-      retire(it->second);
-      release(it->first, it->second);
-    }
-    co_await io.discardDeleted(pos);
+  kj::Promise<void> discardDeleted(const PartnerPosition& pos) {
+    auto& [id, stream] = load({pos.database, pos.shard, pos.term}, nullptr);
+    if (stream.discarding) return stream.discarding->addBranch();
+    return run(stream.discarding.emplace(nullptr), [&] { return retire(id, stream); });
   }
 
-  void expire(uint64_t now) {
+  void expire(uint64_t now, kj::Vector<kj::Promise<void>>& jobs) {
     if (!retained.count) return;
     for (auto it = streams.begin(); it != streams.end();) {
       auto& [id, stream] = *it++;
@@ -325,7 +324,8 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
         // namespace read here must not starve other streams or fence retries.
       }
       if (deleted) {
-        retire(stream);
+        jobs.add(discardDeleted(id.position(0)));
+        continue;
       } else {
         for (auto p = stream.parts.begin(); p != stream.parts.end();) {
           auto& [attempt, part] = *p++;
@@ -338,7 +338,8 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
   }
 
   void release(const StreamId& id, Stream& stream) {
-    if (!stream.parts.empty() || !stream.writing.empty() || stream.uploading || stream.trimming || stream.users)
+    if (!stream.parts.empty() || !stream.writing.empty() || stream.uploading ||
+        stream.trimming || stream.discarding || stream.users)
       return;
     streams.erase(id);
   }
@@ -814,6 +815,7 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
     // Rotate through stalled decisions so one failing term cannot consume
     // every tick. Snapshot the keys before starting work that may erase them.
     kj::Vector<kj::Promise<void>> jobs;
+    expire(now, jobs);
     if (!closing.empty()) {
       auto it = lastRetry ? closing.upper_bound(*lastRetry) : closing.begin();
       std::vector<Fence> batch;
@@ -837,6 +839,7 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
 
   kj::Promise<void> settle(std::optional<Fence> scope) {
     kj::Vector<kj::Promise<PartnerReply>> writes;
+    kj::Vector<kj::Promise<void>> discards;
     auto it = streams.begin();
     if (scope) {
       auto& [ns, shard, term] = *scope;
@@ -847,9 +850,16 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
       ++settlementVisits;
       if (scope && fence(id.scope(), id.term) != *scope) break;
       discardThrough(stream, UINT64_MAX);
+      if (stream.discarding) {
+        discards.add(stream.discarding->addBranch());
+      } else if (!stream.writing.empty() && !live(id.database.object.namespaceId)) {
+        discards.add(discardDeleted(id.position(0)));
+        continue;
+      }
       for (auto& [n, write] : stream.writing) writes.add(write.reply.addBranch());
       release(id, stream);
     }
+    if (discards.size()) co_await kj::joinPromises(discards.releaseAsArray());
     co_await kj::joinPromises(writes.releaseAsArray());
   }
 
@@ -930,7 +940,6 @@ kj::Promise<void> PartnerLog::uploaded(PartnerPosition pos, uint64_t nowMs) {
 }
 
 kj::Promise<void> PartnerLog::tick(uint64_t nowMs) {
-  state->expire(nowMs);
   return state->canceler.wrap(state->tick(nowMs));
 }
 

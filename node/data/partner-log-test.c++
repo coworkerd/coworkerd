@@ -164,7 +164,9 @@ struct TestCodec: ltx::Codec {
 };
 
 struct Fake final: PartnerIO, TestCodec {
-  Gate flush, create, evidence, fence, hint, departure, trimReply;
+  Gate flush, create, evidence, fence, hint, departure, trimReply, discardGate;
+  bool copyToWorker = false;
+  std::optional<Commit> worker;
   bool closed = false, failDeparture = false, failAdmissionRead = false;
   bool failHint = false, omitReplay = false;
   std::vector<AlarmHint> hints;
@@ -272,7 +274,10 @@ struct Fake final: PartnerIO, TestCodec {
     ++discardRequests;
     auto proof = namespaceState(pos.database.object.namespaceId).status;
     KJ_REQUIRE(proof == PartnerNamespace::MARKED_DELETED || proof == PartnerNamespace::REMOVED);
+    co_await discardGate.pass();
     KJ_REQUIRE(!failDiscard, "discard failed");
+    if (worker && worker->database == pos.database && worker->term == pos.term && worker->shard == pos.shard)
+      worker.reset();
     auto row = rows.find(key(pos));
     if (row == rows.end()) co_return;
     auto index = row->second;
@@ -293,6 +298,7 @@ struct Fake final: PartnerIO, TestCodec {
 
   kj::Promise<void> appendAndFlush(const Commit& whole, bool prefixInBucket, uint64_t now) override {
     auto ticket = ++appends;
+    if (copyToWorker) worker = whole;
     unsynced.emplace(ticket, whole);
     KJ_DEFER(unsynced.erase(ticket));
     co_await flush.pass();
@@ -2122,6 +2128,34 @@ void deletionDuringPublication(kj::WaitScope& wait) {
   KJ_REQUIRE(late.discards == 1 && late.trims == 0 && late.rows.empty());
 }
 
+void deletedWorker(kj::WaitScope& wait) {
+  for (bool beforeLeave : {true, false}) {
+    Fake io;
+    PartnerLog log("peer", io, 30000, io.limit, io);
+    io.flush.hold = io.discardGate.hold = io.copyToWorker = true;
+    auto pending = Record{1}.send(log);
+    KJ_REQUIRE(!pending.poll(wait) && io.worker.has_value() && io.rows.empty());
+    if (beforeLeave) io.status = PartnerNamespace::MARKED_DELETED;
+    auto leaving = log.leavePermanently();
+    KJ_REQUIRE(!leaving.poll(wait) && io.closed);
+    io.status = PartnerNamespace::MARKED_DELETED;
+    auto tick = log.tick(1);
+    KJ_REQUIRE(!tick.poll(wait) && !leaving.poll(wait));
+    KJ_REQUIRE(io.discardRequests == 1 && io.worker.has_value() && io.rows.empty());
+    KJ_REQUIRE(log.activity().retainedAppends == 1);
+    io.discardGate.release();
+    tick.wait(wait);
+    leaving.wait(wait);
+    // The worker can run after the borrowed append wait was cancelled.
+    if (io.worker) io.save(std::move(*io.worker));
+    KJ_REQUIRE(io.durable.empty() && io.rows.empty() && !io.worker);
+    refused(pending.wait(wait), PartnerReply::INVALID);
+    io.flush.release();
+    wait.poll();
+    KJ_REQUIRE(io.hints.empty() && io.attempts.empty() && log.activity().retainedAppends == 0);
+  }
+}
+
 void deletionBeforeHint(kj::WaitScope& wait) {
   Fake io;
   PartnerLimits limits;
@@ -2811,6 +2845,7 @@ int main() {
   missingSuffix(wait);
   pagedRetry(wait);
   deletionDuringPublication(wait);
+  deletedWorker(wait);
   deletionBeforeHint(wait);
   deletedRecovery(wait);
   wrongShard(wait);
