@@ -24,6 +24,7 @@ namespace coworkerd::state {
 struct SealedSecret {
   std::string keyFingerprint;
   ManifestSecret value;
+  bool operator==(const SealedSecret&) const = default;
 };
 struct SecretIdentity {
   std::string tenantId, worker, name;
@@ -39,6 +40,7 @@ struct Worker {
   std::vector<ManifestRoute> routes;
   std::map<std::string, SealedSecret> secrets;
   std::map<std::string, ManifestNamespace> namespaces;
+  bool operator==(const Worker&) const = default;
 };
 // docs/bucket-format.md §§6.1, 9–10 and docs/durable-data-format.md §10.
 // A bookmark identifies a database in the source namespace. Keep both the
@@ -47,19 +49,22 @@ struct RestorePosition {
   std::string objectId;
   uint32_t database;
   uint64_t through, checksum;
+  std::string imageSha256;  // Ordered page image, independent of LTX file boundaries.
+  bool operator==(const RestorePosition&) const = default;
 };
 struct RestoreIntent {
   std::string sourceNamespaceId;
   std::variant<int64_t, RestorePosition> requested;  // Unix milliseconds or bookmark
   RestorePosition resolved;
+  bool operator==(const RestoreIntent&) const = default;
 };
 struct DatabaseEntry: ManifestNamespace {
   std::optional<RestoreIntent> restore;  // required exactly while restoring
-  bool operator==(const DatabaseEntry&) const;  // compare the restore intent too
+  bool operator==(const DatabaseEntry&) const = default;
 };
 struct ManifestQuotas: TenantQuotas {
   uint64_t secretBytes = 2 * 1024 * 1024;  // independent of the secrets count
-  bool operator==(const ManifestQuotas&) const;
+  bool operator==(const ManifestQuotas&) const = default;
 };
 using ComputationId = std::array<uint8_t, 16>;
 // Persist both fields in every revision (§6.2). The sequence identifies the
@@ -85,6 +90,8 @@ struct Manifest {
   // A restoring entry reserves its registered random namespace before
   // the first copy. Nodes serve it only after a later revision activates it.
   std::map<std::string, DatabaseEntry> databases;
+  bool readOnly = false;  // the reader skipped at least one unknown field
+  bool operator==(const Manifest&) const = default;
 };
 // Keep the largest recognized revision across all listing pages for this
 // tenant. Gaps below retained history are normal. Ignore current and any
@@ -92,14 +99,19 @@ struct Manifest {
 std::optional<uint64_t> latestManifestRevision(std::string_view tenantId, std::span<const ListedObject> page);
 
 struct ManifestLimits {
-  uint64_t encodedBytes, versions, routes;  // default encoded limit 8 MiB
+  uint64_t encodedBytes = 8 * 1024 * 1024, versions = UINT64_MAX, routes = UINT64_MAX;
 };
 // Enforce quotas.secrets and quotas.secretBytes independently (§10).
-enum class ManifestError { TOO_LARGE, SECRETS, SECRET_BYTES, VERSIONS, ROUTES, IDENTITY, MISSING_CONTENT };
+enum class ManifestError { TOO_LARGE, SECRETS, SECRET_BYTES, VERSIONS, ROUTES, IDENTITY, MISSING_CONTENT, UNKNOWN_FIELD };
+// The callback attests to a verified closure rooted at each definition.
+// Use validateContent below to do the verification with a byte reader.
 std::optional<ManifestError> validate(const Manifest&, ManifestLimits,
     const std::function<bool(const CodeKey&)>& existsBelowTenant);
 std::string encodeManifest(const Manifest&, ManifestLimits);
 Manifest decodeManifest(std::string_view bytes, std::string_view tenantId, uint64_t revision);
+// The default read budget is 8 MiB. Keep it large enough for retained
+// history, even when the admission limit for new revisions is lowered.
+Manifest decodeManifest(std::string_view bytes, std::string_view tenantId, uint64_t revision, uint64_t readLimit);
 
 // A definition includes tenant id and Worker name in the hashed bytes.
 // Single-file code uses a one-module package. Static files share the module
@@ -112,6 +124,11 @@ CodeObject definition(std::string tenantId, std::string worker, const VersionDef
 CodeObject package(std::string tenantId, const PackageContents&);
 CodeObject module(std::string tenantId, std::string bytes);
 bool verifyContent(const CodeObject&);
+VersionDefinition readDefinition(const CodeObject&);
+PackageContents readDirectory(const CodeObject&);
+bool matchesDefinition(const Manifest&, const CodeObject&);
+// Byte quota unit including the binary nonce and authentication tag.
+uint64_t sealedBytes(const SealedSecret&);
 
 // The caller walks these direct references from definitions through packages
 // to modules and static assets. Reject invalid identities, foreign keys and
@@ -123,5 +140,14 @@ public:
   virtual std::vector<CodeKey> references(const Manifest&) const = 0;
   virtual std::vector<CodeKey> references(const CodeObject&) const = 0;
 };
+
+class ManifestContentGraph final: public ContentGraph {
+public:
+  std::vector<CodeKey> references(const Manifest&) const override;
+  std::vector<CodeKey> references(const CodeObject&) const override;
+};
+
+using ReadContent = std::function<std::optional<CodeObject>(const CodeKey&)>;
+std::optional<ManifestError> validateContent(const Manifest&, ManifestLimits, const ReadContent&);
 
 }  // namespace coworkerd::state

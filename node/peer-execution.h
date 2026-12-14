@@ -5,6 +5,7 @@
 #include "execution-grant-handoff.h"
 #include "invocation-rejection.h"
 #include "native-resource-plan.h"
+#include "peer-caller-lease.h"
 
 #include <kj/debug.h>
 #include <kj/function.h>
@@ -225,6 +226,7 @@ struct PeerInvocationRequest {
   std::unique_ptr<NativeExecutionByteCredit> memory;
   std::shared_ptr<WebSocketPolicyReports> socketReports;
   CallerLeaseSnapshot callerLeaseState;
+  std::shared_ptr<PeerCallerLeaseOffer> callerLease;
   std::shared_ptr<ManagedSocketWriteSlot> socketOutput;
 };
 
