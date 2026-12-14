@@ -15,6 +15,7 @@ const base = { key: 'base', first: 1n, last: 1n, term: 7n, size: 512, count: 2,
 const suffix = { key: 'suffix', first: 2n, last: 2n, term: 7n, size: 512, count: 1,
   changes: new Map([[1, c]]), before: base.after, after: checksum([c]), blocks: [[110, 140]] };
 const match = { database: 'root', trigger: 'request', files: [base], local: Buffer.concat([a, b]),
+  published: { key: 'root-cut', term: 8n, start: 2n, files: [base, suffix] },
   position: { term: 7n, through: 1n, checksum: base.after }, result: 'stored value' };
 const current = { instance: 'new', term: 8n };
 const old = { instance: 'old', boot: 'boot1', term: 7n, pending: 'withheld', partners: ['node-2', 'node-3'] };
@@ -34,26 +35,34 @@ async function trace(kind, { rebuild = false, prefix = false } = {}) {
       barriers.observe(broken('listing'), { ...current, scan, ranges: [[1n, 1n], [3n, 3n]] });
     }
     barriers.clientResult(broken('result'), { error: 'gap' });
+    async function createCut(database, key, start) {
+      const stepId = step('cut-after', database);
+      const gate = barriers.hold(stepId);
+      const answer = barriers.afterWrite(stepId, async () => ({ ...current, key, start }));
+      await gate.reached;
+      gate.release();
+      barriers.observe(step('cut-answer', database), await answer);
+    }
     const empty = operation => step(operation, 'empty');
     barriers.observe(empty('first-open'), { ...current, trigger: 'request' });
-    barriers.observe(empty('cut-answer'), { ...current, start: 1n });
+    await createCut('empty', 'empty-cut', 1n);
     barriers.observe(empty('serve'), { ...current, source: 'empty', pages: [] });
     barriers.observe(empty('commit'), { ...current, number: 1n });
     barriers.clientResult(empty('result'), null);
     const database = prefix ? 'alarm' : 'root';
     const record = (operation, data) => barriers.observe(step(operation, database), { ...current, ...data });
     record('first-open', { trigger: prefix ? 'alarm' : 'request' });
-    record('read', { key: 'base', begin: 0, end: rebuild ? 206 : 110 });
-    if (prefix) {
-      record('read', { key: 'suffix', begin: 120, end: 140 });
-      record('read', { key: 'suffix', begin: 105, end: 123 });
+    function range(key, begin, end) {
+      barriers.observe(step('read', database + '/' + key + '/' + begin), {
+        ...current, parent: database, openAttempt: 1, key, begin, end,
+      });
     }
-    const cut = step('cut-create', database);
-    const gate = barriers.hold(cut);
-    const answer = barriers.afterWrite(cut, async () => ({ ...current, start: prefix ? 3n : 2n }));
-    await gate.reached;
-    gate.release();
-    record('cut-answer', await answer);
+    range('base', 0, rebuild ? 206 : 110);
+    if (prefix) {
+      range('suffix', 120, 140);
+      range('suffix', 105, 123);
+    }
+    await createCut(database, prefix ? 'alarm-cut' : 'root-cut', prefix ? 3n : 2n);
     record('serve', { source: rebuild ? 'bucket' : 'local', pages: prefix ? [c] : [a, b] });
     record('commit', { number: prefix ? 3n : 2n });
     barriers.clientResult(step('result', database), 'stored value');
@@ -91,6 +100,8 @@ test('matching image requires a cut, exact pages, next commit and no page downlo
   assert.throws(() => check(replace('serve', { source: 'bucket' })), /wrong image source/);
   assert.throws(() => check(replace('first-open', { trigger: 'alarm' })), /alarm/);
   assert.throws(() => check(change(events, 'result', e => ({ ...e, step: { ...e.step, attempt: 2 } }))), /attempt/);
+  assert.throws(() => check(replace('read', { openAttempt: 2 })), /wrong read attempt/);
+  assert.throws(() => checkCold(replace('read', { parent: 'cold' }), 'cold'), /cold database touched/);
   assert.throws(() => check(replace('read', { end: 206 })), /downloaded cached/);
   assert.throws(() => check(replace('first-open', { instance: 'old' })), /wrong process/);
   assert.throws(() => check(replace('serve', { term: 7n })), /wrong term/);
@@ -101,8 +112,15 @@ test('matching image requires a cut, exact pages, next commit and no page downlo
   assert.throws(() => check(change(events, 'cut-answer', () => [])), /expected one cut-answer/);
   assert.throws(() => check(change(events, 'cut-answer', e => ({ ...e, sequence: 99 }))), /must precede/);
   assert.throws(() => check(replace('cut-answer', { start: 1n })), /cut boundary/);
-  assert.throws(() => check(events.filter(e => e.action !== 'release')), /cut reply still held/);
-  const held = events.find(e => e.step.operation === 'cut-create' && e.action === 'reach');
+  assert.throws(() => check(events.filter(e => e.action !== 'release')), /cut-after/);
+  assert.throws(() => check(replace('cut-after', { key: 'sibling' })), /cut-create key/);
+  assert.throws(() => check(replace('cut-answer', { key: 'sibling' })), /cut-answer key/);
+  assert.throws(() => checkOpen(events, owner, { ...match, published: { ...match.published, files: [] } }),
+    /history changed/);
+  assert.throws(() => check(events.filter(e => e.step.operation !== 'cut-after')), /cut-after/);
+  assert.throws(() => check(change(events, 'cut-after', () => [])), /cut-after/);
+  assert.throws(() => check(replace('cut-after', { start: 1n })), /cut-create/);
+  const held = events.find(e => e.step.position === 'root' && e.step.operation === 'cut-after' && e.action === 'reach');
   assert.throws(() => check(change(events, 'cut-answer', e => ({ ...e, sequence: held.sequence }))), /must precede/);
   assert.throws(() => check(change(events, 'first-open', e => ({ ...e, step: { ...e.step, case: 'other' } }))),
     /wrong restart case/);
@@ -115,8 +133,11 @@ test('matching image requires a cut, exact pages, next commit and no page downlo
 test('alarm reads only the needed suffix, including every byte across overlapping responses', async () => {
   const events = await trace('process', { prefix: true });
   const owner = checkRestart(events, 'shard', 'process');
-  const check = rows => checkOpen(rows, owner, { ...match, database: 'alarm', trigger: 'alarm', files: [base, suffix] });
+  const check = rows => checkOpen(rows, owner, { ...match, database: 'alarm', trigger: 'alarm', files: [base, suffix],
+    published: { key: 'alarm-cut', term: 8n, start: 3n, files: [base, suffix] } });
   check(events);
+  assert.throws(() => check(change(events, 'cut-after', e =>
+    ({ ...e, detail: { ...e.detail, start: 2n } }))), /cut-create/);
   assert.throws(() => check(change(events, 'read', e => e.detail.begin === 120 ? [] : e)), /missing page bytes/);
   assert.throws(() => check(change(events, 'read', e => e.detail.key === 'base' ?
     { ...e, detail: { ...e.detail, end: 111 } } : e)), /downloaded cached/);
@@ -127,7 +148,7 @@ test('same number with wrong term, wrong checksum, corrupt bytes or absent posit
   const reused = await trace('process');
   for (const change of [
     { position: { ...match.position, term: 6n } }, { position: { ...match.position, checksum: 1n } },
-    { local: Buffer.concat([a, c]) }, { position: undefined },
+    { local: Buffer.concat([a, c]) }, { local: Buffer.concat([b, a]) }, { position: undefined },
   ]) {
     const check = rows => checkOpen(rows, checkRestart(rows, 'shard', 'process'), { ...match, ...change });
     check(rebuilt);
@@ -155,7 +176,8 @@ test('foreign directory refuses startup before reuse', () => withBarriers('forei
 test('a repeated gap fails while an empty directory starts at one', async () => {
   const events = await trace('process');
   const owner = checkRestart(events, 'shard', 'process');
-  const empty = { database: 'empty', files: [], result: null, trigger: 'request' };
+  const empty = { database: 'empty', files: [], result: null, trigger: 'request',
+    published: { key: 'empty-cut', term: 8n, start: 1n, files: [] } };
   checkOpen(events, owner, empty);
   assert.throws(() => checkOpen(change(events, 'commit', e =>
     ({ ...e, detail: { ...e.detail, number: 2n } })), owner, empty), /next commit/);

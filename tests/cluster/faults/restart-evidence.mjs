@@ -4,7 +4,10 @@ import { replay } from './restart-replay.mjs';
 // Select actual observations, never controller actions such as arming or
 // releasing a hold. Use the whole restart interval, including early opens.
 function observations(events, position) {
-  return events.filter(e => e.step.position === position && ['observe', 'reach', 'client'].includes(e.action));
+  // OX assigns a distinct position to each range. Its parent binds
+  // even a metadata probe to the database and first-open attempt.
+  return events.filter(e => ['observe', 'reach', 'client'].includes(e.action) &&
+    (e.step.position === position || (e.step.operation === 'read' && e.detail.parent === position)));
 }
 
 function one(events, operation) {
@@ -83,7 +86,7 @@ export function checkCold(events, database) {
 
 // The fixture captures the position and recovered local bytes separately
 // from the bucket and the node's first served view. All pages are small.
-export function checkOpen(events, owner, { database, trigger, files, position, local, result }) {
+export function checkOpen(events, owner, { database, trigger, files, published, position, local, result }) {
   const rows = observations(events, database);
   const first = one(rows, 'first-open');
   const cut = one(rows, 'cut-answer');
@@ -97,15 +100,21 @@ export function checkOpen(events, owner, { database, trigger, files, position, l
   assert.equal(client.step.attempt, first.step.attempt, 'unrelated client attempt');
   assert.ok(first.sequence > owner.sequence, 'opened before term');
   ordered(first, cut, serve, commit);
-  // A completed store create may still have its reply held. The service
-  // boundary follows delivery to the returning process.
+  // This fixture holds the completed create. Its receipt, release and
+  // acknowledgement must refer to the same cut in the independent listing.
   const create = events.filter(e => e.step.case === owner.caseName && e.step.position === database &&
-    e.step.operation === 'cut-create' && e.step.node === owner.node && e.step.attempt === first.step.attempt);
-  if (create.some(e => e.action === 'hold')) {
-    const reply = create.find(e => e.action === 'release');
-    assert.ok(reply, 'cut reply still held');
-    ordered(reply, cut);
-  }
+    e.step.operation === 'cut-after' && e.step.node === owner.node && e.step.attempt === first.step.attempt);
+  const held = one(create.filter(e => e.action === 'hold'), 'cut-after');
+  const written = one(create.filter(e => e.action === 'reach'), 'cut-after');
+  const reply = one(create.filter(e => e.action === 'release'), 'cut-after');
+  ordered(held, written, reply, cut);
+  ordered(first, written);
+  assert.ok(published.key);
+  assert.equal(published.term, owner.term, 'published term');
+  assert.equal(written.detail.key, published.key, 'cut-create key');
+  assert.equal(written.detail.start, published.start, 'cut-create start');
+  assert.equal(cut.detail.key, published.key, 'cut-answer key');
+  assert.equal(cut.detail.start, published.start, 'cut boundary');
   ordered(serve, client);
   for (const { step, detail, action } of rows) {
     if (action === 'client') {
@@ -124,11 +133,17 @@ export function checkOpen(events, owner, { database, trigger, files, position, l
   const reuse = owner.kind === 'process' && verified && local &&
     Buffer.concat(replay(files.filter(file => file.last <= position.through)).pages).equals(local);
   const reads = rows.filter(e => e.step.operation === 'read');
-  for (const read of reads) ordered(first, read, serve);
+  for (const read of reads) {
+    assert.equal(read.detail.parent, database, 'wrong read parent');
+    assert.equal(read.detail.openAttempt, first.step.attempt, 'wrong read attempt');
+    ordered(first, read, serve);
+  }
   checkReads(files, reads, reuse ? position.through : 0n);
   const source = files.length === 0 ? 'empty' : reuse ? 'local' : 'bucket';
   assert.equal(serve.detail.source, source, 'wrong image source');
-  assert.equal(cut.detail.start, history.next, 'cut boundary');
+  assert.equal(published.start, history.next, 'cut must follow the pre-cut history');
+  // The second probe follows the late upload but precedes our first write.
+  assert.deepEqual(replay(published.files, published), history, 'history changed across the cut');
   assert.deepEqual(serve.detail.pages, history.pages, 'first served pages');
   assert.equal(commit.detail.number, history.next, 'next commit');
 }
