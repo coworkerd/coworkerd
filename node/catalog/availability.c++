@@ -2,6 +2,7 @@
 
 #include <kj/debug.h>
 
+#include <algorithm>
 #include <utility>
 
 namespace coworkerd::catalog {
@@ -34,7 +35,10 @@ Refusal Availability::refuse(LookupError error) const {
       return {404, "ROUTE_NOT_FOUND", "No route matched", false, {}};
     case LookupError::MISS_LIMIT: {
       const auto ms = remainingMs();
-      return {503, "MISS_LIMIT", "Node lookup budget exhausted", true, ms / 1000 + (ms % 1000 != 0)};
+      // The window can expire between lookup and refusal. Round without
+      // adding to the duration, even for the largest representable window.
+      const auto seconds = std::max<uint64_t>(1, ms / 1000 + (ms % 1000 != 0));
+      return {503, "MISS_LIMIT", "Node lookup budget exhausted", true, seconds};
     }
     case LookupError::CACHE_FULL:
       return {503, "CACHE_FULL", "No tenant slot available", true, {}};

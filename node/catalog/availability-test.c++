@@ -61,7 +61,7 @@ void matrix(kj::WaitScope& wait) {
     refused(fail(LookupError::CACHE_FULL), 503, "CACHE_FULL", true);
     if (policy) refused(fail(LookupError::NOT_FOUND), 503, "WORKER_INVALID", false);
     else refused(fail(LookupError::NOT_FOUND), 404, "ROUTE_NOT_FOUND", false);
-    for (auto [ms, seconds] : std::map<uint64_t, uint64_t>{{0, 0}, {1, 1}, {1000, 1}, {1001, 2},
+    for (auto [ms, seconds] : std::map<uint64_t, uint64_t>{{0, 1}, {1, 1}, {1000, 1}, {1001, 2},
              {UINT64_MAX, UINT64_MAX / 1000 + 1}}) {
       remaining = ms;
       refused(fail(LookupError::MISS_LIMIT), 503, "MISS_LIMIT", true, seconds);
@@ -160,7 +160,9 @@ struct Store final: CatalogSource, ContentGraph {
     view.tenantId = id;
     view.status = "active";
     view.revision = revision;
-    if (id == "warm") {
+    if (id == "default") {
+      view.workers["system"].routes.push_back({"*", "/"});
+    } else if (id == "warm") {
       view.outbound = TenantOutbound{"provider/guard", "Policy"};
       view.hostnames["ready.test"] = {"owner", 1};
       view.workers["caller"].routes.push_back({"ready.test", "/app"});
@@ -296,6 +298,34 @@ void window(kj::WaitScope& wait) {
   auto calls = f.calls;
   refused(f.request("ready.test", "/cold"), 404, "ROUTE_NOT_FOUND", false);
   check(calls == f.calls && !s.coldReads, "owned miss fell back");
+}
+
+void delayedRefusal(kj::WaitScope& wait, uint64_t allowance) {
+  Fixture f(wait, {4, 8, 100, allowance, 2500, 200});
+  f.store.now = 1;
+  if (allowance) f.catalog.byId("other").wait(wait);
+  auto reads = f.store.reads;
+  refused(f.request("base.test", "/cold"), 503, "MISS_LIMIT", true, 3);
+  auto delayed = f.catalog.route("base.test", "/cold").wait(wait);
+  f.store.now = 3000;
+  check(f.catalog.missRetryAfterMs() == 0, "expired window retained a delay");
+  refused(f.node.prepare(delayed).wait(wait), 503, "MISS_LIMIT", true, 1);
+  check(f.store.reads == reads && !f.calls, "refusal caused a read or resolution");
+
+  if (allowance) {
+    auto pair = std::get<RequestTenants>(f.request("base.test", "/cold"));
+    check(pair.source->manifest.tenantId == "cold" && f.store.coldReads == 1, "no retry after expiry");
+    return;
+  }
+  // Retry once per second across another window. The resident system
+  // route remains usable without spending a reservation.
+  for (auto seconds : {3, 2, 1, 3}) {
+    refused(f.request("base.test", "/cold"), 503, "MISS_LIMIT", true, seconds);
+    auto pair = std::get<RequestTenants>(f.request("base.test", "/"));
+    check(pair.source->manifest.tenantId == "default" && f.store.reads == reads && !f.store.claims,
+        "zero allowance read storage or refused a warm hit");
+    f.store.now += 1000;
+  }
 }
 
 void capacity(kj::WaitScope& wait) {
@@ -448,6 +478,8 @@ int main() {
   stopped(wait, PollOutcome::FAILED);
   policyRecovery(wait);
   window(wait);
+  delayedRefusal(wait, 0);
+  delayedRefusal(wait, 1);
   capacity(wait);
   orders(wait);
 }
