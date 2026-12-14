@@ -148,47 +148,20 @@ bool parseExactUint64(std::string_view digits, uint64_t& out) {
   return parsed.ec == std::errc{} && parsed.ptr == end;
 }
 
-std::string_view trimXmlWs(std::string_view s) {
-  auto first = s.find_first_not_of(" \t\r\n");
-  if (first == std::string_view::npos) return {};
-  auto last = s.find_last_not_of(" \t\r\n");
-  return s.substr(first, last - first + 1);
-}
-
-// Extract S3 <Error><Code>...</Code></Error> from a 404/error XML body.
-// Returns empty string when the body is empty or not an S3 Error document.
-std::string extractS3ErrorCode(std::string_view body) {
-  auto view = trimXmlWs(body);
-  if (view.starts_with("<?xml")) {
-    auto endDecl = view.find("?>");
-    if (endDecl == std::string_view::npos) return {};
-    view = trimXmlWs(view.substr(endDecl + 2));
-  }
-  if (!view.starts_with("<Error>") && !view.starts_with("<Error ")) return {};
-  auto errorClose = view.find("</Error>");
-  if (errorClose == std::string_view::npos) return {};
-  auto inner = view.substr(0, errorClose);
-  auto codeOpen = inner.find("<Code>");
-  if (codeOpen == std::string_view::npos) return {};
-  codeOpen += 6;
-  auto codeClose = inner.find("</Code>", codeOpen);
-  if (codeClose == std::string_view::npos) return {};
-  return std::string(trimXmlWs(inner.substr(codeOpen, codeClose - codeOpen)));
-}
-
 // Confirm that a 404 answer actually means the key is absent in an existing
-// bucket (and not 404 NoSuchBucket or another store failure).
+// bucket (and not 404 NoSuchBucket or another store failure). All store errors
+// carry STORAGE_FAILURE_DETAIL via requireStorage (common/object-store.h:102-110).
 kj::Promise<void> confirmKeyAbsent(
     ObjectStore& store, const std::string& key, const ObjectResponse& response) {
-  auto code = extractS3ErrorCode(response.bytes);
+  auto code = objectErrorCode(response.bytes);
   if (code == "NoSuchKey") co_return;
-  KJ_REQUIRE(code.empty(), "object store returned non-NoSuchKey 404 error",
-      key.c_str(), code.c_str());
-  // Bare 404 with no XML error code (for example from a proxy or HEAD):
+  requireStorage(code.empty(),
+      "object store returned non-NoSuchKey 404 error (" + code + ") for " + key);
+  // Bare 404 or non-S3 error body (e.g. proxy 404 or malformed nested XML):
   // confirm absence via an exact-prefix listing (common/object-store.c++:1040-1046).
   auto page = co_await store.listPage(key, 1);
   const bool absent = page.objects.empty() ? page.nextToken.empty() : page.objects.front().key != key;
-  KJ_REQUIRE(absent, "object appeared while confirming 404 absence", key.c_str());
+  requireStorage(absent, "object appeared while confirming 404 absence for " + key);
 }
 
 kj::Promise<void> removeConfirmed(ObjectStore& store, std::string key) {
@@ -197,11 +170,11 @@ kj::Promise<void> removeConfirmed(ObjectStore& store, std::string key) {
     co_await confirmKeyAbsent(store, key, response);
     co_return;
   }
-  KJ_REQUIRE(response.status == 200 || response.status == 204,
-      "object DELETE failed", key.c_str(), response.status);
-  auto errCode = extractS3ErrorCode(response.bytes);
-  KJ_REQUIRE(errCode.empty(), "object DELETE returned S3 error body",
-      key.c_str(), errCode.c_str());
+  requireStorage(response.status == 200 || response.status == 204,
+      "object DELETE failed with HTTP " + std::to_string(response.status) + " for " + key);
+  auto errCode = objectErrorCode(response.bytes);
+  requireStorage(errCode.empty(),
+      "object DELETE returned S3 error (" + errCode + ") for " + key);
 }
 
 class RetirementJsonReader {
@@ -455,24 +428,8 @@ private:
 
 class ObjectStoreRetirementStore final : public RetirementStore {
 public:
-  ObjectStoreRetirementStore(ObjectStore& store, uint64_t format, uint32_t listPageSize)
-      : store(store), format(format), pageSize(listPageSize) {
-    requireArg(pageSize > 0 && pageSize <= MEMBERSHIP_CLEANUP_PAGE_SIZE,
-        "membership cleanup page size must be in [1, 1000]");
-  }
-
-  kj::Promise<Retirement> createOnce(Retirement request) override {
-    validateRetirement(request);
-    auto encoded = encodeRetirement(request, format);
-    auto key = state::key(state::RetiredNodeKey{request.nodeId});
-    auto created = co_await store.createOnce(key, std::move(encoded));
-    if (created.created) co_return request;
-
-    auto existing = co_await readRetirement(store, request.nodeId, format);
-    KJ_REQUIRE(existing.has_value(),
-        "retirement record absent after create conflict", key.c_str());
-    co_return *existing;
-  }
+  ObjectStoreRetirementStore(ObjectStore& store, uint64_t format)
+      : store(store), format(format) {}
 
   kj::Promise<bool> retired(std::string nodeId) override {
     // Read and validate the full record (format and nodeId) and confirm 404
@@ -481,17 +438,30 @@ public:
     co_return record.has_value();
   }
 
-  kj::Promise<void> removeMembership(std::string nodeId) override {
+protected:
+  kj::Promise<Retirement> createOnce(const WriteToken&, Retirement request) override {
+    validateRetirement(request);
+    auto encoded = encodeRetirement(request, format);
+    auto key = state::key(state::RetiredNodeKey{request.nodeId});
+    auto created = co_await store.createOnce(key, std::move(encoded));
+    if (created.created) co_return request;
+
+    auto existing = co_await readRetirement(store, request.nodeId, format);
+    requireStorage(existing.has_value(),
+        "retirement record absent after create conflict for " + key);
+    co_return *existing;
+  }
+
+  kj::Promise<void> removeMembership(const WriteToken&, std::string nodeId) override {
     const auto prefix = state::memberPrefix(nodeId);
     std::string continuation;
     ListingProgress progress;
     for (;;) {
-      auto page = co_await store.listPage(prefix, pageSize, continuation);
+      auto page = co_await store.listPage(prefix, MEMBERSHIP_CLEANUP_PAGE_SIZE, continuation);
       progress.advance(page.nextToken);
       for (const auto& entry : page.objects) {
-        KJ_REQUIRE(entry.key.starts_with(prefix),
-            "membership listing returned key outside node member prefix",
-            prefix.c_str(), entry.key.c_str());
+        requireStorage(entry.key.starts_with(prefix),
+            "membership listing returned key outside node member prefix " + prefix);
         // Remove only recognized membership records for this node; leave probes
         // and unknown extension names untouched (bucket-format.md §§4, 12).
         auto parsed = state::parseKey(entry.key);
@@ -504,7 +474,7 @@ public:
     }
   }
 
-  kj::Promise<void> removeDurableUsage(std::string nodeId) override {
+  kj::Promise<void> removeDurableUsage(const WriteToken&, std::string nodeId) override {
     auto key = state::key(state::DurableUsageKey{nodeId});
     co_await removeConfirmed(store, std::move(key));
   }
@@ -512,24 +482,25 @@ public:
 private:
   ObjectStore& store;
   uint64_t format;
-  uint32_t pageSize;
 };
 
-kj::Promise<Retirement> persistRetirementAndCleanup(RetirementStore& store, Retirement request) {
+}  // namespace
+
+kj::Promise<Retirement> RetirementStore::WriteToken::persistAndCleanup(
+    RetirementStore& store, Retirement request) {
   validateRetirement(request);
+  const WriteToken token;
   // Create the immutable retirement record first; never remove membership or
   // durable usage until the record is durably present in the bucket (§12).
-  auto recorded = co_await store.createOnce(request);
+  auto recorded = co_await store.createOnce(token, request);
   validateRetirement(recorded);
-  KJ_REQUIRE(recorded.nodeId == request.nodeId,
-      "retirement store returned record for a different node id",
-      request.nodeId.c_str(), recorded.nodeId.c_str());
-  co_await store.removeMembership(recorded.nodeId);
-  co_await store.removeDurableUsage(recorded.nodeId);
+  requireStorage(recorded.nodeId == request.nodeId,
+      "retirement store returned record for a different node id: expected " +
+          request.nodeId + ", got " + recorded.nodeId);
+  co_await store.removeMembership(token, recorded.nodeId);
+  co_await store.removeDurableUsage(token, recorded.nodeId);
   co_return recorded;
 }
-
-}  // namespace
 
 bool placedOn(const Object& object, const Shard& shard, uint32_t shardCount) {
   if (shardCount == 0 || shard.number >= shardCount || object.namespaceId != shard.namespaceId) {
@@ -649,9 +620,8 @@ std::optional<Retirement> decodeRetirement(std::string_view bytes, uint64_t form
   return reader.parse(format);
 }
 
-std::unique_ptr<RetirementStore> makeRetirementStore(
-    ObjectStore& store, uint64_t format, uint32_t listPageSize) {
-  return std::make_unique<ObjectStoreRetirementStore>(store, format, listPageSize);
+std::unique_ptr<RetirementStore> makeRetirementStore(ObjectStore& store, uint64_t format) {
+  return std::make_unique<ObjectStoreRetirementStore>(store, format);
 }
 
 kj::Promise<std::optional<Retirement>> readRetirement(
@@ -662,10 +632,11 @@ kj::Promise<std::optional<Retirement>> readRetirement(
     co_await confirmKeyAbsent(store, key, response);
     co_return std::nullopt;
   }
-  KJ_REQUIRE(response.status == 200, "retirement record read failed", key.c_str(), response.status);
+  requireStorage(response.status == 200,
+      "retirement record read failed with HTTP " + std::to_string(response.status) + " for " + key);
   auto decoded = decodeRetirement(response.bytes, format);
-  KJ_REQUIRE(decoded.has_value() && decoded->nodeId == nodeId,
-      "retirement record is invalid or mismatched", key.c_str());
+  requireStorage(decoded.has_value() && decoded->nodeId == nodeId,
+      "retirement record is invalid or mismatched for " + key);
   co_return decoded;
 }
 
@@ -706,6 +677,123 @@ std::string formatRetirementDecision(const Retirement& recorded) {
   return out.str();
 }
 
+VoluntaryDepartureController::VoluntaryDepartureController(
+    std::string nodeId, VoluntaryDepartureStore& localStore)
+    : id(std::move(nodeId)), localStore(localStore) {
+  validateNodeId(id);
+}
+
+kj::Promise<void> VoluntaryDepartureController::recover() {
+  auto persisted = co_await localStore.load(id);
+  current = persisted.value_or(VoluntaryDepartureState{});
+  loaded = true;
+  co_return;
+}
+
+bool VoluntaryDepartureController::recovered() const { return loaded; }
+
+bool VoluntaryDepartureController::mayAcceptPartnerAppend() const {
+  return loaded && !current.departureIntentPersisted && !current.partnerAppendsClosed &&
+      !current.retirementDispatched;
+}
+
+bool VoluntaryDepartureController::mayOpenOrOwnShard() const {
+  return loaded && !current.departureIntentPersisted && !current.ownerAdmissionClosed &&
+      !current.retirementDispatched;
+}
+
+bool VoluntaryDepartureController::mayConfirmLocalWrite() const {
+  return loaded && !current.departureIntentPersisted && !current.ownerAdmissionClosed &&
+      !current.retirementDispatched;
+}
+
+const VoluntaryDepartureState& VoluntaryDepartureController::state() const { return current; }
+
+kj::Promise<void> VoluntaryDepartureController::beginDeparture(uint64_t unsettledAdmittedAppends,
+    std::set<std::string> pendingLiveUploads, std::set<std::string> retainedDeletedDatabases,
+    std::set<Shard, ShardLess> liveOwnedShards) {
+  for (const auto& shard : liveOwnedShards) validateShard(shard);
+  // Fail closed in memory immediately even if loading or flushing fails.
+  current.partnerAppendsClosed = true;
+  current.ownerAdmissionClosed = true;
+
+  // Always reload persisted state before saving so a repeated beginDeparture()
+  // (or one called before recover()) can never clobber persisted unfinished
+  // uploads, deleted-database reclamation items or retirementDispatched.
+  VoluntaryDepartureState next = current;
+  if (auto persisted = co_await localStore.load(id)) {
+    next = std::move(*persisted);
+  }
+  next.departureIntentPersisted = true;
+  next.partnerAppendsClosed = true;
+  next.ownerAdmissionClosed = true;
+  next.unsettledAdmittedAppends = std::max(next.unsettledAdmittedAppends, unsettledAdmittedAppends);
+  next.pendingLiveUploads.insert(pendingLiveUploads.begin(), pendingLiveUploads.end());
+  next.retainedDeletedDatabases.insert(retainedDeletedDatabases.begin(), retainedDeletedDatabases.end());
+  next.liveOwnedShards.insert(liveOwnedShards.begin(), liveOwnedShards.end());
+  co_await localStore.save(id, next);
+  current = std::move(next);
+  loaded = true;
+  co_return;
+}
+
+kj::Promise<void> VoluntaryDepartureController::recordRetainedDeletedDatabase(std::string databaseId) {
+  requireArg(loaded, "voluntary departure state must be recovered before updating");
+  requireArg(!databaseId.empty(), "retained deleted database id must be non-empty");
+  auto next = current;
+  next.retainedDeletedDatabases.insert(std::move(databaseId));
+  co_await localStore.save(id, next);
+  current = std::move(next);
+  co_return;
+}
+
+kj::Promise<void> VoluntaryDepartureController::settleAdmittedAppends(uint64_t remaining) {
+  requireArg(loaded, "voluntary departure state must be recovered before updating");
+  auto next = current;
+  next.unsettledAdmittedAppends = remaining;
+  co_await localStore.save(id, next);
+  current = std::move(next);
+  co_return;
+}
+
+kj::Promise<void> VoluntaryDepartureController::markLiveUploadComplete(const std::string& recordId) {
+  requireArg(loaded, "voluntary departure state must be recovered before updating");
+  auto next = current;
+  next.pendingLiveUploads.erase(recordId);
+  co_await localStore.save(id, next);
+  current = std::move(next);
+  co_return;
+}
+
+kj::Promise<void> VoluntaryDepartureController::reclaimDeletedDatabase(const std::string& databaseId) {
+  requireArg(loaded, "voluntary departure state must be recovered before updating");
+  auto next = current;
+  next.retainedDeletedDatabases.erase(databaseId);
+  co_await localStore.save(id, next);
+  current = std::move(next);
+  co_return;
+}
+
+kj::Promise<void> VoluntaryDepartureController::markOwnedShardReleased(const Shard& shard) {
+  requireArg(loaded, "voluntary departure state must be recovered before updating");
+  validateShard(shard);
+  auto next = current;
+  next.liveOwnedShards.erase(shard);
+  co_await localStore.save(id, next);
+  current = std::move(next);
+  co_return;
+}
+
+kj::Promise<Retirement> VoluntaryDepartureController::retire(RetirementStore& store, Retirement request) {
+  requireArg(request.nodeId == id, "retirement nodeId does not match departure controller nodeId");
+  auto recorded = co_await retireNode(store, std::move(request), VoluntaryDepartureProof{&localStore});
+  if (auto persisted = co_await localStore.load(id)) {
+    current = std::move(*persisted);
+    loaded = true;
+  }
+  co_return recorded;
+}
+
 kj::Promise<Retirement> retireNode(
     RetirementStore& store, Retirement request, RetirementAuthorization authorization) {
   if (auto* unreachable = std::get_if<UnreachableProof>(&authorization)) {
@@ -714,8 +802,10 @@ kj::Promise<Retirement> retireNode(
     co_return co_await retireUnreachableNode(
         store, *unreachable->exclusion, std::move(request), unreachable->confirmation);
   }
-  const auto& voluntary = std::get<VoluntaryDeparturePreconditions>(authorization);
-  co_return co_await retireVoluntaryNode(store, std::move(request), voluntary);
+  const auto& voluntary = std::get<VoluntaryDepartureProof>(authorization);
+  KJ_REQUIRE(voluntary.localState != nullptr,
+      "voluntary retirement requires a VoluntaryDepartureStore handle", request.nodeId.c_str());
+  co_return co_await retireVoluntaryNode(store, *voluntary.localState, std::move(request));
 }
 
 kj::Promise<Retirement> retireUnreachableNode(RetirementStore& store, NodeExclusion& exclusion,
@@ -752,38 +842,55 @@ kj::Promise<Retirement> retireUnreachableNode(RetirementStore& store, NodeExclus
   // Keep exclusion active across createOnce and any uncertain reply or retry.
   // Only notify exclusion once retirement is durably present and startup rejects the id.
   const std::string targetNodeId = request.nodeId;
-  auto recorded = co_await persistRetirementAndCleanup(store, std::move(request));
-  KJ_REQUIRE(!(co_await mayRegister(store, targetNodeId)),
-      "retirement record is not visible to registration checks", targetNodeId.c_str());
+  auto recorded = co_await RetirementStore::WriteToken::persistAndCleanup(store, std::move(request));
+  requireStorage(!(co_await mayRegister(store, targetNodeId)),
+      "retirement record is not visible to registration checks for " + targetNodeId);
   exclusion.noteRetirementDurable(targetNodeId);
   co_return recorded;
 }
 
-kj::Promise<Retirement> retireVoluntaryNode(RetirementStore& store, Retirement request,
-    const VoluntaryDeparturePreconditions& preconditions) {
+kj::Promise<Retirement> retireVoluntaryNode(
+    RetirementStore& store, VoluntaryDepartureStore& localStore, Retirement request) {
   validateRetirement(request);
-  KJ_REQUIRE(preconditions.partnerAppendsClosedDurably,
+  auto persisted = co_await localStore.load(request.nodeId);
+  KJ_REQUIRE(persisted.has_value() && persisted->departureIntentPersisted,
+      "voluntary retirement requires persisted departure intent before dispatch",
+      request.nodeId.c_str());
+  KJ_REQUIRE(persisted->partnerAppendsClosed,
       "voluntary retirement requires durable closure of partner appends first",
       request.nodeId.c_str());
-  KJ_REQUIRE(preconditions.admittedAppendsSettled,
+  KJ_REQUIRE(persisted->ownerAdmissionClosed,
+      "voluntary retirement requires durable closure of owner admission first",
+      request.nodeId.c_str());
+  KJ_REQUIRE(persisted->unsettledAdmittedAppends == 0,
       "voluntary retirement requires settling all admitted appends first",
       request.nodeId.c_str());
-  KJ_REQUIRE(preconditions.liveRecordsUploaded,
+  KJ_REQUIRE(persisted->pendingLiveUploads.empty(),
       "voluntary retirement requires uploading all outstanding live records first",
       request.nodeId.c_str());
-  KJ_REQUIRE(preconditions.deletedSettlementComplete,
+  KJ_REQUIRE(persisted->retainedDeletedDatabases.empty(),
       "voluntary retirement requires durable settlement for permanently deleted facets and namespaces first",
       request.nodeId.c_str());
-  KJ_REQUIRE(preconditions.liveOwnedShardsReleased,
+  KJ_REQUIRE(persisted->liveOwnedShards.empty(),
       "voluntary retirement requires releasing live owned shards under O13 first",
       request.nodeId.c_str());
-  co_return co_await persistRetirementAndCleanup(store, std::move(request));
+
+  // Persist retirementDispatched BEFORE creating cluster/retired-nodes/<id> so
+  // a crash before bucket persistence cannot restart and reopen a partnerless
+  // shard or confirm a local write before the in-flight retirement lands (§6.4).
+  if (!persisted->retirementDispatched) {
+    persisted->retirementDispatched = true;
+    co_await localStore.save(request.nodeId, *persisted);
+  }
+
+  co_return co_await RetirementStore::WriteToken::persistAndCleanup(store, std::move(request));
 }
 
 NodeRegistrationGate::NodeRegistrationGate(std::string nodeId, std::string instance,
-    RetirementStore& store, state::NodeDirectory& directory, const NodeExclusion* exclusion)
+    RetirementStore& store, state::NodeDirectory& directory,
+    const NodeExclusion* exclusion, VoluntaryDepartureStore* departureStore)
     : id(std::move(nodeId)), inst(std::move(instance)), store(store), directory(directory),
-      exclusion(exclusion) {
+      exclusion(exclusion), departureStore(departureStore) {
   validateNodeId(id);
   requireArg(!inst.empty() && inst.find('\0') == std::string::npos, "invalid registration instance");
 }
@@ -794,9 +901,12 @@ bool NodeRegistrationGate::stoppedForGood() const { return permanentlyStopped; }
 std::optional<uint64_t> NodeRegistrationGate::activeEpoch() const { return active; }
 
 kj::Promise<bool> NodeRegistrationGate::registerAndActivateEpoch(
-    uint64_t epoch, std::function<kj::Promise<void>(uint64_t)> publishEpoch) {
+    uint64_t epoch, EpochPublisher& publisher) {
   requireArg(epoch > 0, "membership epoch must be positive");
-  requireArg(static_cast<bool>(publishEpoch), "publishEpoch callback is required");
+
+  auto clearOnlyIfThisEpoch = [&]() {
+    if (active == epoch) active = std::nullopt;
+  };
 
   if (permanentlyStopped) {
     active = std::nullopt;
@@ -807,11 +917,29 @@ kj::Promise<bool> NodeRegistrationGate::registerAndActivateEpoch(
     active = std::nullopt;
     co_return false;
   }
+  if (departureStore) {
+    if (auto dep = co_await departureStore->load(id); dep && dep->retirementDispatched) {
+      permanentlyStopped = true;
+      active = std::nullopt;
+      co_return false;
+    }
+  }
 
   const state::NodeRegistration reg{id, inst, epoch};
+  if (!publisher.fenceHeld(reg)) {
+    clearOnlyIfThisEpoch();
+    if (co_await store.retired(id)) {
+      permanentlyStopped = true;
+      active = std::nullopt;
+    }
+    co_return false;
+  }
   if (!(co_await state::prepareRegistration(directory, reg))) {
-    if (co_await store.retired(id)) permanentlyStopped = true;
-    active = std::nullopt;
+    clearOnlyIfThisEpoch();
+    if (co_await store.retired(id)) {
+      permanentlyStopped = true;
+      active = std::nullopt;
+    }
     co_return false;
   }
   if (!(co_await mayRegister(store, id))) {
@@ -819,20 +947,69 @@ kj::Promise<bool> NodeRegistrationGate::registerAndActivateEpoch(
     active = std::nullopt;
     co_return false;
   }
-  if (permanentlyStopped || (exclusion && exclusion->excludedSinceMs(id).has_value())) {
+  if (permanentlyStopped) {
     active = std::nullopt;
     co_return false;
   }
+  if (exclusion && exclusion->excludedSinceMs(id).has_value()) {
+    active = std::nullopt;
+    co_return false;
+  }
+  if (departureStore) {
+    if (auto dep = co_await departureStore->load(id); dep && dep->retirementDispatched) {
+      permanentlyStopped = true;
+      active = std::nullopt;
+      co_return false;
+    }
+  }
+  // Synchronously check the publication fence right before dispatching publish
+  // so a delayed negative pre-publication lookup resuming after suspension,
+  // exclusion, retirement, cleanup and exclusion release cannot publish a fresh
+  // membership record (§12).
+  if (directory.boundNodeId() != id || !directory.recorded(reg) || !publisher.fenceHeld(reg)) {
+    clearOnlyIfThisEpoch();
+    if (co_await store.retired(id)) {
+      permanentlyStopped = true;
+      active = std::nullopt;
+    }
+    co_return false;
+  }
+  if (active && epoch <= *active) co_return false;
 
-  co_await publishEpoch(epoch);
+  if (!(co_await publisher.publishIfFenced(reg))) {
+    clearOnlyIfThisEpoch();
+    if (co_await store.retired(id)) {
+      permanentlyStopped = true;
+      active = std::nullopt;
+    }
+    co_return false;
+  }
 
-  // Check retirement (and exclusion) AFTER registration before using any new epoch (§12).
+  // Check newest bucket registration and retirement AFTER publication before
+  // activating any new epoch (§12).
+  if ((co_await directory.newest(id)) != reg) {
+    clearOnlyIfThisEpoch();
+    if (co_await store.retired(id)) {
+      permanentlyStopped = true;
+      active = std::nullopt;
+    }
+    co_return false;
+  }
+  if (co_await directory.retired(id)) {
+    permanentlyStopped = true;
+    active = std::nullopt;
+    co_return false;
+  }
   if (co_await store.retired(id)) {
     permanentlyStopped = true;
     active = std::nullopt;
     co_return false;
   }
-  if (permanentlyStopped || (exclusion && exclusion->excludedSinceMs(id).has_value())) {
+  if (permanentlyStopped) {
+    active = std::nullopt;
+    co_return false;
+  }
+  if (exclusion && exclusion->excludedSinceMs(id).has_value()) {
     active = std::nullopt;
     co_return false;
   }
@@ -842,9 +1019,13 @@ kj::Promise<bool> NodeRegistrationGate::registerAndActivateEpoch(
   // synchronously rejects activating a registration fenced by retirement or
   // replacement, even if a negative post-registration lookup resumed after
   // suspension, retirement and exclusion release.
-  if (!directory.activateIfCurrent(reg)) {
-    if (co_await store.retired(id)) permanentlyStopped = true;
-    active = std::nullopt;
+  if (directory.boundNodeId() != id || !directory.recorded(reg) ||
+      !directory.activateIfCurrent(reg)) {
+    clearOnlyIfThisEpoch();
+    if (co_await store.retired(id)) {
+      permanentlyStopped = true;
+      active = std::nullopt;
+    }
     co_return false;
   }
 
@@ -857,19 +1038,41 @@ kj::Promise<bool> NodeRegistrationGate::verifyStillActive() {
     active = std::nullopt;
     co_return false;
   }
+  if (!active.has_value()) co_return false;
+  const uint64_t checkedEpoch = *active;
+
   if (co_await store.retired(id)) {
     permanentlyStopped = true;
     active = std::nullopt;
     co_return false;
   }
-  if (exclusion && exclusion->excludedSinceMs(id).has_value()) {
+  if (permanentlyStopped) {
     active = std::nullopt;
     co_return false;
   }
-  if (!active.has_value()) co_return false;
-  if (!directory.activateIfCurrent(state::NodeRegistration{id, inst, *active})) {
-    if (co_await store.retired(id)) permanentlyStopped = true;
-    active = std::nullopt;
+  if (departureStore) {
+    if (auto dep = co_await departureStore->load(id); dep && dep->retirementDispatched) {
+      permanentlyStopped = true;
+      active = std::nullopt;
+      co_return false;
+    }
+  }
+  if (exclusion && exclusion->excludedSinceMs(id).has_value()) {
+    if (active == checkedEpoch) active = std::nullopt;
+    co_return false;
+  }
+  if (!active.has_value() || *active != checkedEpoch) {
+    // A newer epoch already superseded checkedEpoch (or it was cleared); do not disturb it.
+    co_return false;
+  }
+  if (!directory.activateIfCurrent(state::NodeRegistration{id, inst, checkedEpoch})) {
+    // Clear ONLY the rejected epoch before awaiting any follow-up lookup so
+    // an intervening activation of a newer epoch is never erased.
+    if (active == checkedEpoch) active = std::nullopt;
+    if (co_await store.retired(id)) {
+      permanentlyStopped = true;
+      active = std::nullopt;
+    }
     co_return false;
   }
   co_return true;
@@ -901,6 +1104,23 @@ ShardWaitTracker::ShardWaitTracker(std::string localNodeId)
 }
 
 bool ShardWaitTracker::selfRetired() const { return retiredSelf; }
+bool ShardWaitTracker::departureInProgress() const { return departing; }
+
+void ShardWaitTracker::observeDepartureIntent() {
+  departing = true;
+  pending.clear();
+  opened.clear();
+}
+
+kj::Promise<bool> ShardWaitTracker::syncDepartureState(VoluntaryDepartureStore& localStore) {
+  requireArg(!localId.empty(), "syncDepartureState requires a localNodeId");
+  auto persisted = co_await localStore.load(localId);
+  if (persisted && (persisted->departureIntentPersisted || persisted->ownerAdmissionClosed ||
+          persisted->retirementDispatched)) {
+    observeDepartureIntent();
+  }
+  co_return departing;
+}
 
 WaitingShard ShardWaitTracker::Entry::snapshot() const {
   std::vector<std::string> missing;
@@ -965,12 +1185,13 @@ std::optional<WaitingShard> ShardWaitTracker::observeTakeover(
     return std::nullopt;
   }
 
-  if (retiredSelf || deletedNamespaces.contains(shard.namespaceId)) {
+  if (retiredSelf || departing || deletedNamespaces.contains(shard.namespaceId)) {
     pending.erase(shard);
     opened.erase(shard);
     return std::nullopt;
   }
 
+  requireArg(takeover.candidate > 0, "takeover notification requires a positive candidate term");
   if (takeover.status == Takeover::WAITING || previous.number > 0) {
     validatePreviousTerm(previous);
   } else {
@@ -978,21 +1199,18 @@ std::optional<WaitingShard> ShardWaitTracker::observeTakeover(
   }
 
   auto clearedIt = clearedThrough.find(shard);
-  if (takeover.candidate > 0 && clearedIt != clearedThrough.end() &&
-      takeover.candidate <= clearedIt->second) {
+  if (clearedIt != clearedThrough.end() && takeover.candidate <= clearedIt->second) {
     // Ignore stale takeover results for an already superseded or cleared term.
     return waitingFor(shard);
   }
   auto highIt = highestTerm.find(shard);
-  if (takeover.candidate > 0 && highIt != highestTerm.end() && takeover.candidate < highIt->second) {
+  if (highIt != highestTerm.end() && takeover.candidate < highIt->second) {
     // Ignore stale lower-term notifications so they cannot resurrect a cleared wait.
     return waitingFor(shard);
   }
-  if (takeover.candidate > 0) {
-    highestTerm[shard] = highIt == highestTerm.end()
-        ? takeover.candidate
-        : std::max(highIt->second, takeover.candidate);
-  }
+  highestTerm[shard] = highIt == highestTerm.end()
+      ? takeover.candidate
+      : std::max(highIt->second, takeover.candidate);
 
   if (takeover.status == Takeover::WAITING) {
     auto wait = waiting(previous, takeover);
@@ -1038,9 +1256,7 @@ std::optional<WaitingShard> ShardWaitTracker::observeTakeover(
   if (auto it = pending.find(shard); it != pending.end()) {
     clearedThrough[shard] = std::max(clearedThrough[shard], it->second.candidate);
   }
-  if (takeover.candidate > 0) {
-    clearedThrough[shard] = std::max(clearedThrough[shard], takeover.candidate);
-  }
+  clearedThrough[shard] = std::max(clearedThrough[shard], takeover.candidate);
   pending.erase(shard);
   opened.erase(shard);
   return std::nullopt;
@@ -1048,7 +1264,9 @@ std::optional<WaitingShard> ShardWaitTracker::observeTakeover(
 
 bool ShardWaitTracker::recordPartnerAnswer(const Shard& shard, uint64_t candidateTerm,
     const std::string& partnerNodeId, bool uploadComplete) {
-  if (retiredSelf || !uploadComplete || deletedNamespaces.contains(shard.namespaceId)) return false;
+  if (retiredSelf || departing || !uploadComplete || deletedNamespaces.contains(shard.namespaceId)) {
+    return false;
+  }
   auto it = pending.find(shard);
   if (it == pending.end() || it->second.candidate != candidateTerm || it->second.soleHolder) {
     return false;
@@ -1058,7 +1276,7 @@ bool ShardWaitTracker::recordPartnerAnswer(const Shard& shard, uint64_t candidat
 
 bool ShardWaitTracker::recordSoleHolderRelease(const Shard& shard, uint64_t candidateTerm,
     const std::string& holderNodeId) {
-  if (retiredSelf || deletedNamespaces.contains(shard.namespaceId)) return false;
+  if (retiredSelf || departing || deletedNamespaces.contains(shard.namespaceId)) return false;
   auto it = pending.find(shard);
   if (it == pending.end() || it->second.candidate != candidateTerm || !it->second.soleHolder) {
     return false;
@@ -1082,7 +1300,7 @@ kj::Promise<bool> ShardWaitTracker::applyVerifiedRetirement(
     opened.clear();
     co_return true;
   }
-  if (retiredSelf) co_return true;
+  if (retiredSelf || departing) co_return true;
 
   for (auto& [shard, entry] : pending) {
     (void)entry.countOnce(nodeId);
@@ -1091,7 +1309,7 @@ kj::Promise<bool> ShardWaitTracker::applyVerifiedRetirement(
 }
 
 bool ShardWaitTracker::readyToOpen(const Shard& shard, uint64_t candidateTerm) const {
-  if (retiredSelf || deletedNamespaces.contains(shard.namespaceId)) return false;
+  if (retiredSelf || departing || deletedNamespaces.contains(shard.namespaceId)) return false;
   auto it = pending.find(shard);
   return it != pending.end() && it->second.candidate == candidateTerm &&
       it->second.answered.size() >= it->second.required;
@@ -1106,18 +1324,18 @@ bool ShardWaitTracker::markOpened(const Shard& shard, uint64_t candidateTerm) {
 }
 
 void ShardWaitTracker::markReplaced(const Shard& shard, uint64_t supersedingTerm) {
-  if (supersedingTerm > 0) {
-    // A delayed replacement for a term below the current waiting, opened or
-    // highest known term is stale and must leave higher terms intact (§6.3).
-    if (auto it = pending.find(shard); it != pending.end() && supersedingTerm < it->second.candidate) {
-      return;
-    }
-    if (auto it = opened.find(shard); it != opened.end() && supersedingTerm < it->second) {
-      return;
-    }
-    if (auto it = highestTerm.find(shard); it != highestTerm.end() && supersedingTerm < it->second) {
-      return;
-    }
+  validateShard(shard);
+  requireArg(supersedingTerm > 0, "replacement notification requires a positive term number");
+  // A delayed replacement for a term below the current waiting, opened or
+  // highest known term is stale and must leave higher terms intact (§6.3).
+  if (auto it = pending.find(shard); it != pending.end() && supersedingTerm < it->second.candidate) {
+    return;
+  }
+  if (auto it = opened.find(shard); it != opened.end() && supersedingTerm < it->second) {
+    return;
+  }
+  if (auto it = highestTerm.find(shard); it != highestTerm.end() && supersedingTerm < it->second) {
+    return;
   }
   uint64_t cleared = supersedingTerm;
   if (auto it = pending.find(shard); it != pending.end()) {
@@ -1128,10 +1346,8 @@ void ShardWaitTracker::markReplaced(const Shard& shard, uint64_t supersedingTerm
     cleared = std::max(cleared, it->second);
     opened.erase(it);
   }
-  if (cleared > 0) {
-    highestTerm[shard] = std::max(highestTerm[shard], cleared);
-    clearedThrough[shard] = std::max(clearedThrough[shard], cleared);
-  }
+  highestTerm[shard] = std::max(highestTerm[shard], cleared);
+  clearedThrough[shard] = std::max(clearedThrough[shard], cleared);
 }
 
 void ShardWaitTracker::reclaimShard(const Shard& shard) {
@@ -1214,7 +1430,9 @@ std::string ShardWaitTracker::statusJson() const {
 }
 
 ShardRequestDecision ShardWaitTracker::checkRequest(const Shard& shard) const {
-  if (retiredSelf || deletedNamespaces.contains(shard.namespaceId)) return ShardRequestDecision{};
+  if (retiredSelf || departing || deletedNamespaces.contains(shard.namespaceId)) {
+    return ShardRequestDecision{};
+  }
   if (auto it = pending.find(shard); it != pending.end()) {
     auto snap = it->second.snapshot();
     auto err = waitingError(snap);

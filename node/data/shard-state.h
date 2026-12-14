@@ -25,7 +25,7 @@ class ObjectStore;
 // A waiting shard refuses requests with its own error and reports its missing
 // partners. Permanent loss may sacrifice confirmed data and needs an explicit
 // operator decision with exclusion and lease expiry, or voluntary departure
-// after O13 closure, upload/settlement and release.
+// with persisted departure intent, O13 closure, upload/settlement and release.
 namespace coworkerd::data {
 
 inline constexpr std::string_view SHARD_WAITING_ERROR_CODE = "DO_SHARD_WAITING";
@@ -42,6 +42,12 @@ inline constexpr uint32_t SHARD_WAITING_HTTP_STATUS = 503;
 inline constexpr size_t MAX_RETIREMENT_TEXT_BYTES = 1024;
 inline constexpr uint32_t MAX_RETIREMENT_JSON_DEPTH = 64;
 inline constexpr uint32_t MEMBERSHIP_CLEANUP_PAGE_SIZE = 1000;
+
+struct ShardLess {
+  bool operator()(const Shard& a, const Shard& b) const {
+    return a.namespaceId != b.namespaceId ? a.namespaceId < b.namespaceId : a.number < b.number;
+  }
+};
 
 // Check object placement here using shardOf and the shard count from the
 // namespace registration (1,024 for 0.7). The key codec checks syntax only.
@@ -75,25 +81,59 @@ struct Retirement {
 std::string encodeRetirement(const Retirement&, uint64_t format);
 std::optional<Retirement> decodeRetirement(std::string_view bytes, uint64_t format);
 
+class NodeExclusion;
+struct OperatorConfirmation;
+class VoluntaryDepartureStore;
+class RetirementStore;
+
+kj::Promise<Retirement> retireUnreachableNode(RetirementStore&, NodeExclusion&,
+    Retirement, OperatorConfirmation);
+kj::Promise<Retirement> retireVoluntaryNode(RetirementStore&, VoluntaryDepartureStore&,
+    Retirement);
+
+// Storage interface for node retirement records and post-retirement cleanup.
+// Mutation methods (createOnce, removeMembership, removeDurableUsage) are
+// protected and require a non-copyable WriteToken constructible only by the
+// verified retirement entry points (retireUnreachableNode / retireVoluntaryNode),
+// preventing any caller from creating cluster/retired-nodes/<id> or deleting
+// membership/durable-usage without satisfying §6.4 and §12 prerequisites.
 class RetirementStore {
 public:
+  class WriteToken {
+    WriteToken() = default;
+    WriteToken(const WriteToken&) = delete;
+    WriteToken& operator=(const WriteToken&) = delete;
+    WriteToken(WriteToken&&) = delete;
+    WriteToken& operator=(WriteToken&&) = delete;
+
+    static kj::Promise<Retirement> persistAndCleanup(RetirementStore&, Retirement);
+
+    friend kj::Promise<Retirement> retireUnreachableNode(
+        RetirementStore&, NodeExclusion&, Retirement, OperatorConfirmation);
+    friend kj::Promise<Retirement> retireVoluntaryNode(
+        RetirementStore&, VoluntaryDepartureStore&, Retirement);
+  };
+
   virtual ~RetirementStore() = default;
   // Simulate retries, a late member and interrupted cleanup. The immutable
   // record wins even if the member is still listed. The retired node stops
   // permanently when it sees its own record. Preserve hourly usage.
-  virtual kj::Promise<Retirement> createOnce(Retirement) = 0;
   virtual kj::Promise<bool> retired(std::string nodeId) = 0;
-  virtual kj::Promise<void> removeMembership(std::string nodeId) = 0;
-  virtual kj::Promise<void> removeDurableUsage(std::string nodeId) = 0;
+
+protected:
+  virtual kj::Promise<Retirement> createOnce(const WriteToken&, Retirement) = 0;
+  virtual kj::Promise<void> removeMembership(const WriteToken&, std::string nodeId) = 0;
+  virtual kj::Promise<void> removeDurableUsage(const WriteToken&, std::string nodeId) = 0;
 };
 
-// ObjectStore-backed RetirementStore using common/state/keys exclusively.
-// Confirms 404 absence (rejecting 404 NoSuchBucket), validates record nodeId
-// and format on read/retired checks, deletes only parsed MemberKey entries
-// under members/<id>/ (leaving probes and unknown extensions untouched) and
-// nodes/<id>/durable-usage, and never touches nodes/<id>/usage/...
-std::unique_ptr<RetirementStore> makeRetirementStore(ObjectStore&, uint64_t format,
-    uint32_t listPageSize = MEMBERSHIP_CLEANUP_PAGE_SIZE);
+// ObjectStore-backed RetirementStore using common/state/keys exclusively and
+// the fixed 1,000-key membership listing page size. Confirms 404 absence with
+// objectErrorCode + requireStorage (rejecting 404 NoSuchBucket with
+// isStorageFailure), validates record nodeId and format on read/retired checks,
+// deletes only parsed MemberKey entries under members/<id>/ (leaving probes and
+// unknown extensions untouched) and nodes/<id>/durable-usage, and never touches
+// nodes/<id>/usage/...
+std::unique_ptr<RetirementStore> makeRetirementStore(ObjectStore&, uint64_t format);
 kj::Promise<std::optional<Retirement>> readRetirement(ObjectStore&, std::string nodeId, uint64_t format);
 
 kj::Promise<bool> mayRegister(RetirementStore&, std::string nodeId);
@@ -141,54 +181,122 @@ public:
   virtual void noteRetirementDurable(const std::string&) {}
 };
 
-// Voluntary permanent departure requires durable closure of partner appends
-// across restarts, settlement of admitted appends, upload of outstanding live
-// data (own and partner records for live namespaces/facets), durable settlement
-// and local reclamation for all permanently deleted facets and namespaces
-// (instead of uploading deleted data, including resumed cleanup after restart),
-// and release of live owned shards under O13 before creating the retirement
-// record (docs/durable-data-format.md §§6.1, 6.4, 10; bucket-format.md §12).
+// Persisted local state for voluntary permanent departure (§§6.1, 6.4, 10;
+// bucket-format.md §12). Persisting departure intent closes both partner append
+// admission and renewed shard ownership (including partnerless shards) across
+// crashes and restarts even if cluster/retired-nodes/<id> has not landed yet.
+// Retained databases of permanently deleted facets/namespaces must be durably
+// settled and reclaimed locally (instead of uploaded) before retirement.
 // Temporary absence and planned restart leave the node id usable.
-struct VoluntaryDeparturePreconditions {
-  bool partnerAppendsClosedDurably = false;
-  bool admittedAppendsSettled = false;
-  bool liveRecordsUploaded = false;
-  bool deletedSettlementComplete = false;
-  bool liveOwnedShardsReleased = false;
-  bool ready() const {
-    return partnerAppendsClosedDurably && admittedAppendsSettled &&
-        liveRecordsUploaded && deletedSettlementComplete && liveOwnedShardsReleased;
+struct VoluntaryDepartureState {
+  bool departureIntentPersisted = false;
+  bool partnerAppendsClosed = false;
+  bool ownerAdmissionClosed = false;
+  uint64_t unsettledAdmittedAppends = 0;
+  std::set<std::string> pendingLiveUploads;
+  std::set<std::string> retainedDeletedDatabases;
+  std::set<Shard, ShardLess> liveOwnedShards;
+  bool retirementDispatched = false;
+
+  bool departureActive() const {
+    return departureIntentPersisted || partnerAppendsClosed || ownerAdmissionClosed || retirementDispatched;
   }
+  bool readyForRetirement() const {
+    return departureIntentPersisted && partnerAppendsClosed && ownerAdmissionClosed &&
+        unsettledAdmittedAppends == 0 && pendingLiveUploads.empty() &&
+        retainedDeletedDatabases.empty() && liveOwnedShards.empty();
+  }
+  bool operator==(const VoluntaryDepartureState&) const = default;
+};
+
+// Durable local persistence for a node's voluntary departure state.
+// Implementations flush each save() before returning.
+class VoluntaryDepartureStore {
+public:
+  virtual ~VoluntaryDepartureStore() = default;
+  virtual kj::Promise<std::optional<VoluntaryDepartureState>> load(std::string nodeId) = 0;
+  virtual kj::Promise<void> save(std::string nodeId, VoluntaryDepartureState) = 0;
+};
+
+// Coordinates durable voluntary departure state across crashes and restarts.
+// Refuses partner appends, shard ownership and local write confirmation until
+// recover() reloads durable local state and whenever departure intent is active.
+class VoluntaryDepartureController {
+public:
+  VoluntaryDepartureController(std::string nodeId, VoluntaryDepartureStore&);
+
+  kj::Promise<void> recover();
+  bool recovered() const;
+  bool mayAcceptPartnerAppend() const;
+  bool mayOpenOrOwnShard() const;
+  bool mayConfirmLocalWrite() const;
+  const VoluntaryDepartureState& state() const;
+
+  kj::Promise<void> beginDeparture(uint64_t unsettledAdmittedAppends = 0,
+      std::set<std::string> pendingLiveUploads = {},
+      std::set<std::string> retainedDeletedDatabases = {},
+      std::set<Shard, ShardLess> liveOwnedShards = {});
+  kj::Promise<void> recordRetainedDeletedDatabase(std::string databaseId);
+  kj::Promise<void> settleAdmittedAppends(uint64_t remaining = 0);
+  kj::Promise<void> markLiveUploadComplete(const std::string& recordId);
+  // Locally settles and reclaims a retained database of a permanently deleted
+  // facet/namespace without uploading deleted data.
+  kj::Promise<void> reclaimDeletedDatabase(const std::string& databaseId);
+  kj::Promise<void> markOwnedShardReleased(const Shard&);
+  kj::Promise<Retirement> retire(RetirementStore&, Retirement);
+
+private:
+  std::string id;
+  VoluntaryDepartureStore& localStore;
+  bool loaded = false;
+  VoluntaryDepartureState current;
 };
 
 struct UnreachableProof {
   NodeExclusion* exclusion = nullptr;
   OperatorConfirmation confirmation;
 };
-using RetirementAuthorization = std::variant<UnreachableProof, VoluntaryDeparturePreconditions>;
+struct VoluntaryDepartureProof {
+  VoluntaryDepartureStore* localState = nullptr;
+};
+using RetirementAuthorization = std::variant<UnreachableProof, VoluntaryDepartureProof>;
 
 // Retires a node only after verifying the prerequisites for either an
 // unreachable node or voluntary permanent departure (§6.4, §12). No public
-// retirement entry point creates cluster/retired-nodes/<id> without proof.
+// entry point creates cluster/retired-nodes/<id> without proof.
 kj::Promise<Retirement> retireNode(RetirementStore&, Retirement, RetirementAuthorization);
-kj::Promise<Retirement> retireUnreachableNode(RetirementStore&, NodeExclusion&,
-    Retirement, OperatorConfirmation);
-kj::Promise<Retirement> retireVoluntaryNode(RetirementStore&, Retirement,
-    const VoluntaryDeparturePreconditions&);
 
-// Enforces pre-registration, post-registration retirement checks and the atomic
-// directory activation fence (common/state/bucket-marker.h) before activating
-// any new epoch, and stops the node for good once retired (§12).
+// Fenced publication of a node's membership epoch (docs/bucket-format.md §§11–12).
+// Exclusion or retirement permanently fences the suspended owner so a delayed
+// pre-publication lookup resuming after exclusion release cannot publish a
+// fresh membership record.
+class EpochPublisher {
+public:
+  virtual ~EpochPublisher() = default;
+  // Synchronous fence check right before dispatch: returns false once this
+  // process has been fenced by exclusion, retirement or replacement.
+  virtual bool fenceHeld(const state::NodeRegistration&) const = 0;
+  // Publishes the registration only if the fence is still held at dispatch.
+  // Returns false without writing anything to the bucket if fenced.
+  virtual kj::Promise<bool> publishIfFenced(const state::NodeRegistration&) = 0;
+};
+
+// Enforces pre-registration checks, fenced epoch publication, post-registration
+// retirement checks and the atomic directory activation fence
+// (common/state/bucket-marker.h) before activating any new epoch, stops the
+// node for good once retired, and never lets an older-epoch rejection clear a
+// newer active epoch (§12).
 class NodeRegistrationGate {
 public:
   NodeRegistrationGate(std::string nodeId, std::string instance,
-      RetirementStore&, state::NodeDirectory&, const NodeExclusion* exclusion = nullptr);
+      RetirementStore&, state::NodeDirectory&,
+      const NodeExclusion* exclusion = nullptr,
+      VoluntaryDepartureStore* departureStore = nullptr);
   const std::string& nodeId() const;
   const std::string& instance() const;
   bool stoppedForGood() const;
   std::optional<uint64_t> activeEpoch() const;
-  kj::Promise<bool> registerAndActivateEpoch(uint64_t epoch,
-      std::function<kj::Promise<void>(uint64_t)> publishEpoch);
+  kj::Promise<bool> registerAndActivateEpoch(uint64_t epoch, EpochPublisher&);
   kj::Promise<bool> verifyStillActive();
 
 private:
@@ -197,6 +305,7 @@ private:
   RetirementStore& store;
   state::NodeDirectory& directory;
   const NodeExclusion* exclusion;
+  VoluntaryDepartureStore* departureStore;
   bool permanentlyStopped = false;
   std::optional<uint64_t> active;
 };
@@ -215,16 +324,26 @@ struct ShardRequestDecision {
 };
 
 // Tracks waiting shards across partner answers, local partner upload
-// completion, verified retirements, timeouts/expiries, opening, replacement,
-// namespace deletion and reclamation once outstanding notifications settle.
+// completion, verified retirements, timeouts/expiries, persisted departure
+// intent, opening, replacement, namespace deletion and reclamation once
+// outstanding notifications settle.
 class ShardWaitTracker {
 public:
   explicit ShardWaitTracker(std::string localNodeId = {});
   bool selfRetired() const;
+  bool departureInProgress() const;
+
+  // Reload durable voluntary departure state (e.g. on process restart). When
+  // departure intent or owner admission closure is persisted, closes all shards
+  // and refuses renewed ownership (including partnerless shards) even if
+  // cluster/retired-nodes/<id> has not yet landed in the bucket (§6.4).
+  kj::Promise<bool> syncDepartureState(VoluntaryDepartureStore&);
+  void observeDepartureIntent();
 
   // Record a takeover outcome. Supports first-term OPEN (previous.number == 0,
   // lastOpen == 0, candidate >= 1) as well as subsequent terms. NAMESPACE_GONE
   // immediately cancels all shards of that namespace regardless of term number.
+  // All other statuses require a positive candidate term number.
   std::optional<WaitingShard> observeTakeover(const TermRecord& previous, const Takeover&);
   // Observe a first-term outcome without a previous open term (e.g. candidate 1, lastOpen 0).
   void observeFirstTerm(const Shard&, const Takeover&);
@@ -244,9 +363,10 @@ public:
 
   bool readyToOpen(const Shard&, uint64_t candidateTerm) const;
   bool markOpened(const Shard&, uint64_t candidateTerm);
-  // Ignores stale replacements with supersedingTerm strictly below the shard's
-  // current waiting, opened or highest known term (§6.3).
-  void markReplaced(const Shard&, uint64_t supersedingTerm = 0);
+  // Requires a positive supersedingTerm; ignores stale replacements with
+  // supersedingTerm strictly below the shard's current waiting, opened or
+  // highest known term (§6.3).
+  void markReplaced(const Shard&, uint64_t supersedingTerm);
 
   // Reclaim per-shard term watermarks or deleted-namespace tombstones once
   // outstanding notifications for that shard or namespace have settled (§§8–9).
@@ -261,11 +381,6 @@ public:
   ShardRequestDecision checkRequest(const Shard&) const;
 
 private:
-  struct ShardLess {
-    bool operator()(const Shard& a, const Shard& b) const {
-      return a.namespaceId != b.namespaceId ? a.namespaceId < b.namespaceId : a.number < b.number;
-    }
-  };
   struct Entry {
     TermRecord previous;
     uint64_t candidate = 0;
@@ -279,6 +394,7 @@ private:
   };
   std::string localId;
   bool retiredSelf = false;
+  bool departing = false;
   std::set<std::string> deletedNamespaces;
   std::map<Shard, Entry, ShardLess> pending;
   std::map<Shard, uint64_t, ShardLess> opened;
