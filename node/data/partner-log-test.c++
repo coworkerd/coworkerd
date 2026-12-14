@@ -1000,6 +1000,53 @@ void canceledFinish(kj::WaitScope& wait) {
   KJ_REQUIRE(disk.bucket.size() == 1 && disk.durable.empty() && disk.attempts.size() == 2);
 }
 
+void boundedRecovery(kj::WaitScope& wait) {
+  Fake io;
+  io.pageSizeLimit = 32;
+  PartnerLimits limits;
+  limits.recoveryUploads = 3;
+  std::string large;
+  while (large.size() + 2 * (24 + pageSize) <= (4u << 20)) large += frame(1, 0, 'a');
+  large += frame(1, 1, 'b');
+  auto object = onShard(tenantB.number);
+  object.namespaceId = tenantB.namespaceId;
+  Record other{1, {object, 7}, old, tenantB.number};
+  for (uint64_t i = 1; i <= 256; ++i) {
+    if (i == 5) {
+      io.fences.emplace_back(tenantB, old);
+      io.save({other.database, tenantB.number, old, 1, 0, other.post,
+          {100, pageSize, other.frames}}, false, 100);
+    }
+    Term term{1, i};
+    io.fences.emplace_back(shard, term);
+    io.save({db, shard.number, term, 1, 0, checksumBit | 1,
+        {100, pageSize, i <= 4 ? large : frame(1, 1, 'b')}}, false, 100);
+  }
+  PartnerLog log("peer", io, 30000, io.limit, io, limits);
+  io.hint.hold = true;
+  {
+    auto canceled = log.tick(101);
+    KJ_REQUIRE(!canceled.poll(wait));
+  }
+  for (uint64_t now = 102; now <= 110; ++now) {
+    auto overlap = log.tick(now);
+    KJ_REQUIRE(!overlap.poll(wait));
+    KJ_REQUIRE(io.hint.waiting.size() == 3 && io.replays == 3 && io.recoveryPages == 1);
+    KJ_REQUIRE(log.activity().liveStreams == 32);
+  }
+  // B is already queued on the same page behind A's held hints. The
+  // scoped drain gets to publish B before A frees a single slot.
+  auto page = log.finish(tenantB, old, successor, {}, 1);
+  KJ_REQUIRE(page.poll(wait));
+  KJ_REQUIRE(page.wait(wait).databases == std::vector<Database>{other.database});
+  KJ_REQUIRE(io.bucket.size() == 1 && io.hint.waiting.size() == 3);
+  auto complete = log.tick(111);
+  io.hint.release();
+  complete.wait(wait);
+  KJ_REQUIRE(io.bucket.size() == 257 && io.hints.size() == 256 && io.durable.empty());
+  KJ_REQUIRE(log.activity().liveStreams == 0 && io.recoveryPages == 10);
+}
+
 void targetAmongLiveStreams(kj::WaitScope& wait) {
   Fake io;
   PartnerLog log("peer", io, 30000, io.limit, io);
@@ -2143,8 +2190,17 @@ void deletedWorker(kj::WaitScope& wait) {
     KJ_REQUIRE(!tick.poll(wait) && !leaving.poll(wait));
     KJ_REQUIRE(io.discardRequests == 1 && io.worker.has_value() && io.rows.empty());
     KJ_REQUIRE(log.activity().retainedAppends == 1);
+    io.failDiscard = !beforeLeave;
     io.discardGate.release();
-    tick.wait(wait);
+    if (beforeLeave) {
+      tick.wait(wait);
+    } else {
+      fails(kj::mv(tick), wait, "discard failed");
+      KJ_REQUIRE(!leaving.poll(wait) && io.worker.has_value() && log.activity().retainedAppends == 1);
+      io.failDiscard = false;
+      log.tick(2).wait(wait);
+      KJ_REQUIRE(io.discardRequests == 2);
+    }
     leaving.wait(wait);
     // The worker can run after the borrowed append wait was cancelled.
     if (io.worker) io.save(std::move(*io.worker));
@@ -2804,9 +2860,10 @@ int main() {
   checksumAcrossSplits(wait);
   boundedFences(wait);
   autonomousFences(wait);
-  departureFences(wait);
   canceledFinishDuringDeparture(wait);
+  departureFences(wait);
   canceledFinish(wait);
+  boundedRecovery(wait);
   targetAmongLiveStreams(wait);
   isolatedSettlement(wait);
   indexedDrains(wait);

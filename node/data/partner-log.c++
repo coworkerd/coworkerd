@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <deque>
 #include <exception>
 #include <map>
 #include <set>
@@ -86,6 +87,39 @@ struct Charge {
       --budget->count;
       budget->bytes -= bytes;
     }
+  }
+};
+
+// Only the stream ID and its operation wait for a slot. No WAL or
+// encoded bytes are staged until an earlier publisher releases one.
+struct UploadSlots {
+  uint32_t available;
+  std::deque<kj::Own<kj::PromiseFulfiller<void>>> waiting;
+
+  explicit UploadSlots(uint32_t count): available(count) {
+    KJ_REQUIRE(count > 0, "partner upload concurrency must be positive");
+  }
+
+  kj::Promise<void> acquire() {
+    if (available) {
+      --available;
+      return kj::READY_NOW;
+    }
+    auto pair = kj::newPromiseAndFulfiller<void>();
+    waiting.push_back(kj::mv(pair.fulfiller));
+    return kj::mv(pair.promise);
+  }
+
+  void release() {
+    while (!waiting.empty()) {
+      auto next = kj::mv(waiting.front());
+      waiting.pop_front();
+      if (next->isWaiting()) {
+        next->fulfill();
+        return;
+      }
+    }
+    ++available;
   }
 };
 
@@ -195,6 +229,8 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
   PartnerLimits limits;
   Slots slots;
   Budget retained;
+  UploadSlots recoveryUploads{limits.recoveryUploads}, finishUploads{limits.finishUploads};
+  std::optional<kj::ForkedPromise<void>> scanning;
   std::map<StreamId, Stream> streams;
   uint64_t settlementVisits = 0;
   std::set<Fence> closing;
@@ -569,11 +605,21 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
     co_await cover(id, stream, pos.through, true, false, now);
   }
 
-  kj::Promise<void> upload(const StreamId& id, Stream& stream) {
-    if (stream.bucket >= stream.through) return kj::READY_NOW;
+  kj::Promise<void> upload(const StreamId& id, Stream& stream, bool scoped) {
+    if (stream.bucket >= stream.through) co_return;
     stream.target = std::max(stream.target, stream.through);
-    if (stream.uploading) return stream.uploading->addBranch();
-    return run(stream.uploading.emplace(nullptr), [&] { return publish(id, stream); });
+    if (!stream.uploading) {
+      // Do not claim this stream while queued. A scoped finish can use
+      // its own capacity even for a later row on this same recovery page.
+      auto& pool = scoped ? finishUploads : recoveryUploads;
+      co_await pool.acquire();
+      if (!stream.uploading && stream.bucket < stream.target) {
+        co_await run(stream.uploading.emplace(nullptr), [&] { return publish(id, stream, pool); });
+        co_return;
+      }
+      pool.release();
+    }
+    if (stream.uploading) co_await stream.uploading->addBranch();
   }
 
   std::optional<std::string> encode(std::span<const Commit> records, bool collect) {
@@ -609,8 +655,13 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
     return result;
   }
 
-  kj::Promise<void> publish(const StreamId& id, Stream& stream) {
+  kj::Promise<void> publish(const StreamId& id, Stream& stream, UploadSlots& pool) {
     KJ_DEFER(stream.uploading.reset(); release(id, stream));
+    KJ_DEFER(pool.release());
+    if (!live(id.database.object.namespaceId)) {
+      co_await discardDeleted(id.position(0));
+      co_return;
+    }
     while (stream.bucket < stream.target) {
       std::vector<Commit> batch;
       uint64_t raw = 0;
@@ -707,7 +758,7 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
     } while (pressureAgain);
   }
 
-  kj::Promise<void> visit(const PartnerRecovery& entry, uint64_t now, bool force) {
+  kj::Promise<void> visit(const PartnerRecovery& entry, uint64_t now, bool force, bool scoped) {
     auto& pos = entry.durable;
     auto& ns = pos.database.object.namespaceId;
     KJ_REQUIRE(validId(ns), "invalid namespace");
@@ -725,13 +776,11 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
       co_await cover(id, stream, stream.bucket, false, true);
     auto since = entry.firstReceiptMs;
     if (since && entry.lastNoticeMs) since = std::max(*since, *entry.lastNoticeMs);
-    if (force || !since || (now >= *since && (now - *since) / 3 >= interval)) {
-      co_await upload(id, stream);
-    } else if (!stream.uploading && io.fenced(id.scope(), id.term)) {
-      // Resume an interrupted finish promptly after restart, without
-      // making a fresh record's upload block the next fence retry batch.
-      tasks.add(upload(id, stream));
-    }
+    // A durable fence resumes an interrupted finish even for a fresh
+    // record. Keep the upload on this page until its WAL has been freed.
+    if (force || !since || (now >= *since && (now - *since) / 3 >= interval) ||
+        (!stream.uploading && io.fenced(id.scope(), id.term)))
+      co_await upload(id, stream, scoped);
   }
 
   kj::Promise<void> drain(std::optional<PartnerScope> scope, uint64_t now, bool force) {
@@ -747,7 +796,7 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
           KJ_REQUIRE(scope->first.namespaceId == pos.database.object.namespaceId &&
               scope->first.number == pos.shard && scope->second == pos.term);
         }
-        jobs.add(visit(entry, now, force));
+        jobs.add(visit(entry, now, force, scope.has_value()));
       }
       try {
         co_await kj::joinPromises(jobs.releaseAsArray());
@@ -810,6 +859,11 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
     return it->second.addBranch();
   }
 
+  kj::Promise<void> scan(uint64_t now) {
+    KJ_DEFER(scanning.reset());
+    co_await drain({}, now, io.diskFull());
+  }
+
   kj::Promise<void> tick(uint64_t now) {
     // The successor can finish with other partners and never ask again.
     // Rotate through stalled decisions so one failing term cannot consume
@@ -832,8 +886,12 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
       }
     }
     // Never tie the next batch of fence retries to a departure upload.
-    if (!stopping) jobs.add(drain({}, now, io.diskFull()));
-    else if (!leaving) tasks.add(leavePermanently());
+    if (!stopping) {
+      if (scanning) jobs.add(scanning->addBranch());
+      else jobs.add(run(scanning.emplace(nullptr), [&] { return scan(now); }));
+    } else if (!leaving) {
+      tasks.add(leavePermanently());
+    }
     co_await kj::joinPromises(jobs.releaseAsArray());
   }
 

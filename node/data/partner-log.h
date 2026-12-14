@@ -61,6 +61,11 @@ struct PartnerLimits {
   // write 33. Imports of 5 MiB each will stage one commit at a time.
   // Halve oversized encoded ranges until a single request fits.
   uint64_t stagingBytes = 8u << 20;
+  // Restart can find hundreds of fenced databases with large WALs.
+  // Limit concurrent publishers before reading the first frame. Reserve
+  // separate capacity for finish requests during a slow global drain.
+  uint32_t recoveryUploads = 4;
+  uint32_t finishUploads = 2;
   // A disk outage during concurrent takeovers can leave many decisions
   // awaiting persistence. Refuse new finish requests before acceptance
   // at this bound. Existing decisions always admit a retry.
