@@ -130,8 +130,10 @@ struct CredentialPage {
   std::vector<CredentialInfo> entries;
   std::string continuation;  // Only an empty continuation means end of listing.
 };
+// Retain one progress guard for the whole scan. Seed it once with the
+// initial cursor when resuming. Discard the scan on any failure.
 kj::Promise<CredentialPage> listCredentials(CredentialStore&, std::string tenantId,
-    uint32_t limit, std::string continuation);
+    uint32_t limit, std::string continuation, ListingProgress& progress);
 // TenantRegistry::removeCredentials calls this only after closing admission
 // for deletion. Repeat for permanently deleted tenants to catch late writes.
 kj::Promise<void> removeCredentials(CredentialStore&, std::string tenantId, uint32_t limit);

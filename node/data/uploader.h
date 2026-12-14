@@ -61,6 +61,9 @@ public:
   virtual void cacheLog(const FileKey&, std::string bytes) = 0;
   virtual void evictLog(const FileKey&) = 0;
   virtual uint64_t chainChecksum(const Database&, uint64_t position) = 0;
+  // Same verified chain as chainChecksum, after a nonzero commit, even
+  // for an empty database. Fail if unavailable. The WAL may be retired.
+  virtual uint32_t chainPageSize(const Database&, uint64_t through) = 0;
   // Page count and commit position are fixed by a single read transaction.
   virtual void snapshot(const Database&, const std::function<void(const ltx::Header&, const ltx::Pages&)>&) = 0;
   // Judge the owner's epoch on its lease clock. Stop mutations on learning
@@ -98,6 +101,13 @@ public:
   virtual kj::Promise<MultipartCandidates> multipart(Database, std::string keyMarker,
       std::string uploadIdMarker) = 0;
   virtual kj::Promise<void> remove(FileKey) = 0;
+
+  // A request is scoped to one numbered facet and one term (§2.1).
+  // Create only if absent, with the same format-only body as the mark.
+  // Confirm or remove only this exact name, never a whole request prefix.
+  virtual kj::Promise<CreateResult> markFacetIntent(FacetIntentKey) = 0;
+  virtual kj::Promise<bool> facetIntentPresent(FacetIntentKey) = 0;
+  virtual kj::Promise<void> removeFacetIntent(FacetIntentKey) = 0;
 
   // Facets only. Both operations require FacetKey{database, true} with a
   // nonzero number. The body carries just the format number. Presence
@@ -156,7 +166,10 @@ public:
   kj::Promise<void> prune(std::vector<ListedObject> page, CoverageState& carry);
 
   // The owner requests deletion of this instance's assigned facet. Reject
-  // database zero before I/O. Confirm the .deleted mark before any cleanup.
+  // database zero before I/O. Close admission and settle admitted work
+  // before calling. Confirm our request before checking the latest term
+  // and publishing .deleted. Uncertainty leaves the number closed to writes.
+  // Confirm the .deleted mark before any cleanup.
   // Missing or uncertain evidence stops the sweep. Unlike ordinary pruning,
   // the mark covers the entire directory, including unknown and late names.
   // List without a delimiter, one page at a time. Confirm the latest term

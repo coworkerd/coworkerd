@@ -153,6 +153,16 @@ std::string key(const FacetKey& facet) {
       (facet.deleted ? ".deleted" : "");
 }
 
+std::string facetIntentPrefix(const Database& db) {
+  return key(FacetKey{db, false}) + ".delete-";
+}
+
+std::string key(const FacetIntentKey& intent) {
+  require(valid(intent.term));
+  return facetIntentPrefix(intent.database) +
+      std::format("{:08x}-{:016x}", intent.term.generation, intent.term.number);
+}
+
 std::string key(const FileKey& entry) { return databasePrefix(entry.database) + fileName(entry.file); }
 
 std::string fileName(const File& file) {
@@ -234,9 +244,13 @@ std::optional<Key> parseKey(View name) {
   if (!lowerHex(object, 64)) return std::nullopt;
   Database db{{std::string(ns), std::string(object)}, 0};
   if (consume(name, "facets/")) {
-    bool deleted = strip(name, ".deleted");
-    if (!readHex(name, db.number) || !db.number) return std::nullopt;
-    return FacetKey{db, deleted};
+    if (!readHex(name.substr(0, 8), db.number) || !db.number) return std::nullopt;
+    name.remove_prefix(8);
+    if (name.empty() || name == ".deleted") return FacetKey{db, !name.empty()};
+    Term term{};
+    if (!consume(name, ".delete-") || !readHex(take(name, '-'), term.generation) ||
+        !readHex(name, term.number) || !valid(term)) return std::nullopt;
+    return FacetIntentKey{db, term};
   }
   if (!readHex(take(name), db.number)) return std::nullopt;
   if (auto file = parseFileName(name)) return FileKey{db, *file};

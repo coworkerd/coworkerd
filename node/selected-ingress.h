@@ -163,6 +163,7 @@ struct SelectedIngressRequest {
   bool bindingHasProps = false;
   std::shared_ptr<BindingAssetHandoff> bindingAsset;
   std::shared_ptr<RemotePeerAttemptMailbox> peerAttempts = std::make_shared<RemotePeerAttemptMailbox>();
+  std::shared_ptr<PeerCallerLeaseOffer> callerLease;
   // Set on the accepting loop, before publishing the request to CONTROL.
   bool mayServeAssets = false;
   std::optional<double> assetRouteDeadline;

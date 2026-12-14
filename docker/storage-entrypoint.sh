@@ -77,8 +77,11 @@ state=$(mktemp -d /tmp/coworkerd-storage.XXXXXX) || exit 1
 mkdir "$state/applied" || exit 1
 printf '%s\n' s3.configure > "$state/query"
 cd /config || exit 1
+# The bundled master binds to loopback only and never joins peer masters.
+# Passing -master.peers=none enables SeaweedFS's single-master fast resume so
+# restarts elect leader immediately instead of waiting a 10-20 s Raft timeout.
 /usr/bin/weed server -ip=127.0.0.1 -ip.bind=127.0.0.1 -s3.ip.bind=0.0.0.0 -dir=/data -volume.max=0 \
-  -master.volumeSizeLimitMB=1024 -s3 -s3.config=/config/s3.json &
+  -master.volumeSizeLimitMB=1024 -master.peers=none -s3 -s3.config=/config/s3.json &
 server=$!
 setsid /bin/sh "$0" reload "$state" &
 loader=$!
