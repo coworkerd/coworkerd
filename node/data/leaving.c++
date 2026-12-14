@@ -4,17 +4,63 @@
 #include <kj/debug.h>
 
 #include <algorithm>
+#include <deque>
 #include <limits>
 #include <set>
 #include <stdexcept>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 namespace coworkerd::data {
 namespace {
 
-constexpr size_t MAX_OWNED_DRAIN_PAGES = 100000;
-constexpr size_t MAX_TERM_ADVANCE_HOPS = 16;
+constexpr size_t CURSOR_EXACT_WINDOW = 1024;
+
+// O(1)-memory pagination cycle detector: exact sliding window for short cycles
+// plus Brent's algorithm for arbitrary cycle lengths, with no hard page cap.
+class CursorCycleGuard {
+public:
+  explicit CursorCycleGuard(const char* context) : context(context) {}
+
+  void observe(const std::string& cursor) {
+    if (cursor.empty()) return;
+    if (recentSet.contains(cursor)) {
+      throw std::runtime_error(std::string(context) + ": repeated pagination cursor");
+    }
+    if (hasTortoise && cursor == tortoise) {
+      throw std::runtime_error(std::string(context) + ": repeated pagination cursor");
+    }
+    if (!hasTortoise) {
+      tortoise = cursor;
+      hasTortoise = true;
+      power = 1;
+      steps = 0;
+    } else {
+      ++steps;
+      if (steps == power) {
+        tortoise = cursor;
+        power *= 2;
+        steps = 0;
+      }
+    }
+    if (recentQueue.size() >= CURSOR_EXACT_WINDOW) {
+      recentSet.erase(recentQueue.front());
+      recentQueue.pop_front();
+    }
+    recentQueue.push_back(cursor);
+    recentSet.insert(cursor);
+  }
+
+private:
+  const char* context;
+  std::deque<std::string> recentQueue;
+  std::unordered_set<std::string> recentSet;
+  bool hasTortoise = false;
+  std::string tortoise;
+  uint64_t power = 1;
+  uint64_t steps = 0;
+};
 
 void validateMember(const Member& member) {
   if (member.nodeId.empty() || member.nodeEpoch == 0) {
@@ -28,6 +74,25 @@ void validateOwnedTerm(const TermRecord& term, const std::string& expectedOwnerI
   }
   if (!expectedOwnerId.empty() && term.owner.nodeId != expectedOwnerId) {
     throw std::invalid_argument("term record does not belong to leaving member");
+  }
+}
+
+Member requireSelfMatchingPlan(const LeavingIO& io, const Member& planMember) {
+  validateMember(planMember);
+  const auto self = io.selfMember();
+  if (!self) {
+    throw std::invalid_argument("departure requires verified node identity");
+  }
+  validateMember(*self);
+  if (self->nodeId != planMember.nodeId) {
+    throw std::invalid_argument("cannot execute departure plan belonging to a different node");
+  }
+  return *self;
+}
+
+void requireLeaseValid(const LeavingIO& io, const char* action) {
+  if (!io.leaseValid()) {
+    throw std::runtime_error(std::string("membership lease expired before ") + action);
   }
 }
 
@@ -89,79 +154,82 @@ kj::Promise<void> notifyOwners(LeavingIO& io, const StopPlan& plan, uint64_t res
   }
 }
 
-// Drains and releases one owned term. Never discards releaseIfHighest()'s
-// boolean: if a higher term owned by this same node appeared (e.g. from an
-// in-flight partner change), follows and drains that newer term too before
-// returning; if another node superseded a sole-holder term, writes its
-// previous-term release after uploadAll so the successor is not blocked.
-kj::Promise<void> drainAndReleaseOneTerm(LeavingIO& io, const Member& member, TermRecord term) {
+// Drains and releases one post-exclusion owned term belonging to `self`.
+// Checks lease validity and retirement before every bucket upload and release (§6.5).
+// Never replays stale pre-partner-switch terms from StopPlan::owned (§6.1).
+kj::Promise<void> drainAndReleaseOneTerm(LeavingIO& io, const Member& self, TermRecord term) {
   TermRecord current = std::move(term);
-  for (size_t hop = 0; hop < MAX_TERM_ADVANCE_HOPS; ++hop) {
-    validateOwnedTerm(current, member.nodeId);
+  while (true) {
+    validateOwnedTerm(current, self.nodeId);
+    if (co_await io.isRetired(self.nodeId)) {
+      throw std::invalid_argument("retired node must never upload or release owned terms");
+    }
+    requireLeaseValid(io, "uploadAll during departure");
     io.stopConfirming(current);
     co_await io.uploadAll(current);
+
+    if (co_await io.isRetired(self.nodeId)) {
+      throw std::invalid_argument("retired node must never release owned terms");
+    }
+    requireLeaseValid(io, "releaseIfHighest during departure");
     const bool released = co_await io.releaseIfHighest(
         Release{current.shard, current.number, current.owner});
     if (released) co_return;
 
     // Not highest in the bucket: inspect what superseded `current`.
     const auto bucketLatest = co_await io.latest(current.shard);
+    requireLeaseValid(io, "post-latest release decision during departure");
     if (!bucketLatest) co_return;  // Namespace/shard deleted.
-    if (bucketLatest->owner.nodeId == member.nodeId && bucketLatest->number > current.number) {
-      // Our own node opened a newer term for this shard; drain and release it too!
+    if (bucketLatest->owner.nodeId == self.nodeId && bucketLatest->number > current.number) {
+      // Our own node opened a strictly higher term for this shard; follow and drain it.
       current = *bucketLatest;
       continue;
     }
     if (bucketLatest->number > current.number && current.partners.empty()) {
-      // Another node superseded our sole-holder term; release our uploaded term
-      // so the successor can advance without manual retirement.
+      // Another node superseded our sole-holder term; recheck retirement AND lease
+      // immediately before writing releasePrevious (§§6.3, 6.5).
+      if (co_await io.isRetired(self.nodeId)) {
+        throw std::invalid_argument("retired node must never release a sole-holder term");
+      }
+      requireLeaseValid(io, "releasePrevious during departure");
       co_await io.releasePrevious(Release{current.shard, current.number, current.owner});
     }
     co_return;
   }
-  throw std::runtime_error("owned term kept advancing during departure drain");
 }
 
-// Drains owned terms in bounded pages via `ownedTermsPage()` (keeping memory
-// bounded across many namespaces) plus any entries supplied in `planOwned`.
-kj::Promise<void> drainOwnedForDeparture(LeavingIO& io, const Member& member,
-    const std::vector<TermRecord>& planOwned) {
+// Drains ONLY post-exclusion owned terms from `ownedTermsPage()` in bounded
+// pages with O(1)-memory cursor cycle detection (never replaying stale plan.owned
+// that may have been superseded by an uninterrupted partner switch per §6.1).
+kj::Promise<void> drainOwnedForDeparture(LeavingIO& io, const Member& self) {
   std::string cursor;
-  std::set<std::string> seenCursors;
-  bool pagedAny = false;
+  CursorCycleGuard guard("owned terms pagination");
   while (true) {
     auto page = co_await io.ownedTermsPage(cursor, OWNED_DRAIN_BATCH_SIZE);
-    if (!page.nextCursor.empty()) {
-      if (!seenCursors.insert(page.nextCursor).second) {
-        throw std::runtime_error("owned terms pagination repeated cursor");
-      }
-      if (seenCursors.size() > MAX_OWNED_DRAIN_PAGES) {
-        throw std::runtime_error("owned terms pagination exceeded bound");
-      }
-    }
-    if (!page.terms.empty()) pagedAny = true;
+    guard.observe(page.nextCursor);
     for (const auto& term : page.terms) {
-      co_await drainAndReleaseOneTerm(io, member, term);
+      co_await drainAndReleaseOneTerm(io, self, term);
     }
     if (page.nextCursor.empty()) break;
     cursor = std::move(page.nextCursor);
   }
-
-  // Also drain any terms passed explicitly in StopPlan::owned (both for callers
-  // that do not override ownedTermsPage and to ensure every prior owned term in
-  // the plan uploads and follows any newer term opened for that shard).
-  (void)pagedAny;
-  for (const auto& term : planOwned) {
-    co_await drainAndReleaseOneTerm(io, member, term);
-  }
 }
 
 kj::Promise<void> runPermanentDeparture(LeavingIO& io, StopPlan plan) {
+  const Member self = requireSelfMatchingPlan(io, plan.member);
+
   // Step 1: Durably close partner append admission for all shards so it stays
   // closed across restarts and lost retirement replies (§6.4, bucket-format §12).
   co_await io.closePartnerAdmissionDurably();
   if (!io.partnerAdmissionClosed()) {
     throw std::runtime_error("partner append admission must remain closed during departure");
+  }
+
+  // If a prior permanent-departure attempt already persisted the retirement
+  // record and only lost its reply, do not write any post-retirement uploads or
+  // releases — durable admission closure is already confirmed above (§6.4).
+  if (co_await io.isRetired(self.nodeId)) {
+    co_return;
   }
 
   // Step 2: Notify owners we are a partner of so affected owners switch promptly.
@@ -170,19 +238,24 @@ kj::Promise<void> runPermanentDeparture(LeavingIO& io, StopPlan plan) {
   // Step 3: Settle every partner append admitted prior to closure before uploading.
   co_await io.settleAdmittedAppends();
 
-  // Step 4: Exclude new shard ownership and settle any in-flight partner changes
-  // BEFORE taking the final owned list so no newly opened term is missed (§§6.1, 6.4).
+  // Step 4: Exclude new shard ownership and settle any in-flight acquisitions or
+  // partner changes BEFORE enumerating the post-exclusion owned set (§§6.1, 6.4).
   co_await io.excludeNewOwnershipAndSettleChanges();
 
   // Step 5: Upload all records held as a partner for other owners.
+  if (co_await io.isRetired(self.nodeId)) {
+    co_return;
+  }
+  requireLeaseValid(io, "uploadPartnerRecords during permanent departure");
   co_await io.uploadPartnerRecords();
 
-  // Step 6: Stop confirming, upload everything held for owned shards, and release
-  // the highest term of each owned shard (following any newer term we opened).
-  co_await drainOwnedForDeparture(io, plan.member, plan.owned);
+  // Step 6: Stop confirming, upload everything held for post-exclusion owned
+  // shards, and release the highest term of each owned shard.
+  co_await drainOwnedForDeparture(io, self);
 
   // Step 7: Only after closure, settlement, ownership exclusion, all uploads,
   // and all releases succeed, create the permanent retirement record.
+  requireLeaseValid(io, "retire during permanent departure");
   co_await io.retire(plan.member);
 }
 
@@ -191,6 +264,8 @@ kj::Promise<void> runPermanentDeparture(LeavingIO& io, StopPlan plan) {
 std::optional<Member> LeavingIO::selfMember() const { return std::nullopt; }
 
 kj::Promise<bool> LeavingIO::isRetired(std::string) { co_return true; }
+
+bool LeavingIO::leaseValid() const { return false; }
 
 uint64_t LeavingIO::currentUnixMs() const { return 0; }
 
@@ -204,10 +279,12 @@ kj::Promise<void> LeavingIO::settleAdmittedAppends() {
   throw std::logic_error("permanent departure requires settling admitted partner appends");
 }
 
-kj::Promise<void> LeavingIO::excludeNewOwnershipAndSettleChanges() { co_return; }
+kj::Promise<void> LeavingIO::excludeNewOwnershipAndSettleChanges() {
+  throw std::logic_error("departure requires excluding new shard ownership and settling in-flight changes");
+}
 
 kj::Promise<OwnedTermPage> LeavingIO::ownedTermsPage(std::string, size_t) {
-  co_return OwnedTermPage{};
+  throw std::logic_error("departure requires enumerating post-exclusion owned terms");
 }
 
 bool restartProtected(uint64_t nowUnixMs, uint64_t backByUnixMs) {
@@ -219,9 +296,10 @@ kj::Promise<ReturnAction> recoverSoleHolder(LeavingIO& io, TermRecord previous) 
     throw std::invalid_argument("recoverSoleHolder requires a valid term with no partners");
   }
 
-  // Enforce returning identity and retirement on EVERY entry point (§6.3 step 4):
-  // nobody else can answer or release on behalf of a sole holder, and a retired
-  // node must never upload or release.
+  // Enforce returning identity, retirement, and valid lease on EVERY entry point
+  // (§§6.3 step 4, 6.5): nobody else can answer or release on behalf of a sole
+  // holder, a retired node must never upload or release, and an expired lease
+  // must never write to the bucket.
   const auto self = io.selfMember();
   if (!self) {
     throw std::invalid_argument("recoverSoleHolder requires returning member identity");
@@ -233,20 +311,24 @@ kj::Promise<ReturnAction> recoverSoleHolder(LeavingIO& io, TermRecord previous) 
   if (co_await io.isRetired(self->nodeId)) {
     throw std::invalid_argument("retired node must never recover or release a sole-holder term");
   }
+  requireLeaseValid(io, "sole-holder uploadAll");
 
-  // Upload everything held under the original term (hints first, then logs)
-  // before deciding whether to reopen or release.
+  // Upload everything held under the original term in order before deciding
+  // whether to reopen or release.
   io.stopConfirming(previous);
   co_await io.uploadAll(previous);
 
   // Consult the bucket even if no peer can be reached.
   const auto current = co_await io.latest(previous.shard);
+  requireLeaseValid(io, "sole-holder post-latest check");
   if (!current || current->number < previous.number) {
     throw std::runtime_error("sole-holder term not present in bucket");
   }
   if (co_await io.isRetired(self->nodeId)) {
     throw std::invalid_argument("retired node must never recover or release a sole-holder term");
   }
+  requireLeaseValid(io, "sole-holder releasePrevious");
+
   if (current->number == previous.number) {
     if (current->owner.nodeId != self->nodeId) {
       throw std::invalid_argument("cannot recover or release on behalf of a different holder");
@@ -256,8 +338,8 @@ kj::Promise<ReturnAction> recoverSoleHolder(LeavingIO& io, TermRecord previous) 
     co_return ReturnAction::REOPEN;
   }
 
-  // A later term exists: write previous's release marker ONLY after uploadAll
-  // succeeded so the successor can safely advance.
+  // A later term exists: write previous's release marker ONLY after uploadAll,
+  // retirement check, and fresh lease check succeeded.
   co_await io.releasePrevious(Release{previous.shard, previous.number, previous.owner});
   co_return ReturnAction::RELEASED;
 }
@@ -278,12 +360,15 @@ kj::Promise<ReturnAction> recoverSoleHolder(LeavingIO& io, TermRecord previous,
 }
 
 kj::Promise<void> leave(LeavingIO& io, StopPlan plan) {
-  validateMember(plan.member);
+  const Member self = requireSelfMatchingPlan(io, plan.member);
   for (const auto& term : plan.owned) {
-    validateOwnedTerm(term, plan.member.nodeId);
+    validateOwnedTerm(term, self.nodeId);
   }
 
   if (plan.reason == StopReason::RESTART) {
+    if (co_await io.isRetired(self.nodeId)) {
+      throw std::invalid_argument("retired node cannot mark a planned restart");
+    }
     uint64_t deadline = 0;
     if (plan.backByUnixMs) {
       if (*plan.backByUnixMs == 0) {
@@ -299,6 +384,7 @@ kj::Promise<void> leave(LeavingIO& io, StopPlan plan) {
           ? std::numeric_limits<uint64_t>::max()
           : now + DEFAULT_RESTART_WINDOW_MS;
     }
+    requireLeaseValid(io, "markRestart");
     // Publish restart protection mark first, notify owners as a partner, and
     // stop local confirmations without releasing any shard or retiring.
     co_await io.markRestart(plan.member, deadline);
@@ -307,12 +393,10 @@ kj::Promise<void> leave(LeavingIO& io, StopPlan plan) {
       io.stopConfirming(term);
     }
     std::string cursor;
-    std::set<std::string> seenCursors;
+    CursorCycleGuard guard("restart owned terms pagination");
     while (true) {
       auto page = co_await io.ownedTermsPage(cursor, OWNED_DRAIN_BATCH_SIZE);
-      if (!page.nextCursor.empty() && !seenCursors.insert(page.nextCursor).second) {
-        throw std::runtime_error("owned terms pagination repeated cursor");
-      }
+      guard.observe(page.nextCursor);
       for (const auto& term : page.terms) {
         io.stopConfirming(term);
       }
@@ -327,20 +411,24 @@ kj::Promise<void> leave(LeavingIO& io, StopPlan plan) {
     co_return;
   }
 
-  // Temporary maintenance: notify owners, exclude new ownership & settle
-  // outstanding partner changes, then drain and release owned shards without retiring.
+  // Temporary maintenance: reject retired node, notify owners, exclude new
+  // ownership & settle outstanding acquisitions/partner changes, then drain and
+  // release post-exclusion owned shards without retiring.
+  if (co_await io.isRetired(self.nodeId)) {
+    throw std::invalid_argument("retired node cannot execute maintenance departure");
+  }
   co_await notifyOwners(io, plan, 0);
   co_await io.excludeNewOwnershipAndSettleChanges();
-  co_await drainOwnedForDeparture(io, plan.member, plan.owned);
+  co_await drainOwnedForDeparture(io, self);
 }
 
 kj::Promise<void> leavePermanently(PermanentDepartureIO& io, StopPlan plan) {
-  validateMember(plan.member);
+  const Member self = requireSelfMatchingPlan(io, plan.member);
   if (plan.reason != StopReason::PERMANENT) {
     throw std::invalid_argument("leavePermanently requires StopReason::PERMANENT");
   }
   for (const auto& term : plan.owned) {
-    validateOwnedTerm(term, plan.member.nodeId);
+    validateOwnedTerm(term, self.nodeId);
   }
   co_await runPermanentDeparture(io, std::move(plan));
 }
@@ -349,6 +437,7 @@ PartnerTracker::PartnerTracker(uint64_t startMonotonicMs) : trackingStartMs(star
 
 void PartnerTracker::onReachability(const std::string& nodeId, bool reachable,
     uint64_t nowMonotonicMs, uint64_t memberEpoch) {
+  unobservedSinceMs.erase(nodeId);
   auto [it, inserted] = peers.try_emplace(nodeId);
   if (inserted) {
     it->second.reachable = reachable;
@@ -385,6 +474,7 @@ void PartnerTracker::onReachability(const std::string& nodeId, bool reachable,
 
 void PartnerTracker::onStoppingNotice(const std::string& nodeId, rpc::Stopping::Reader,
     uint64_t nowMonotonicMs, uint64_t memberEpoch) {
+  unobservedSinceMs.erase(nodeId);
   auto [it, inserted] = peers.try_emplace(nodeId);
   if (inserted) {
     it->second.reachable = true;
@@ -420,9 +510,15 @@ void PartnerTracker::pruneDepartedPeers(std::span<const Member> bucketMembers,
     if (!keep.contains(it->first)) it = peers.erase(it);
     else ++it;
   }
+  for (auto it = unobservedSinceMs.begin(); it != unobservedSinceMs.end(); ) {
+    if (!keep.contains(it->first)) it = unobservedSinceMs.erase(it);
+    else ++it;
+  }
 }
 
-size_t PartnerTracker::trackedPeerCount() const { return peers.size(); }
+size_t PartnerTracker::trackedPeerCount() const {
+  return peers.size() + unobservedSinceMs.size();
+}
 
 std::vector<Connection> PartnerTracker::snapshot(uint64_t nowMonotonicMs) const {
   std::vector<Connection> result;
@@ -461,20 +557,32 @@ PartnerChange PartnerTracker::evaluate(const TermRecord& currentTerm,
     uint64_t elapsed = 0;
 
     if (it == peers.end()) {
-      // A partner with no established connection is NOT reachable (§6.3);
-      // measure silence from trackingStartMs whether or not membership lists it.
+      // A partner with no established connection is NOT reachable (§6.3).
+      // Anchor silence at first observation (never at 0 when constructed or
+      // evaluated long after boot) so a full silence interval is observed.
+      const uint64_t anchor = std::max(trackingStartMs, nowMonotonicMs);
+      auto [uit, _] = unobservedSinceMs.try_emplace(partnerId, anchor);
       reachable = false;
       announcedStop = false;
-      elapsed = nowMonotonicMs >= trackingStartMs ? nowMonotonicMs - trackingStartMs : 0;
+      elapsed = nowMonotonicMs >= uit->second ? nowMonotonicMs - uit->second : 0;
     } else {
       const auto& st = it->second;
-      reachable = st.reachable;
       const auto mit = memberEpochById.find(partnerId);
-      const bool supersededStop = st.announcedStop &&
-          mit != memberEpochById.end() &&
-          st.stopEpoch > 0 && mit->second > st.stopEpoch;
-      announcedStop = st.announcedStop && !supersededStop;
-      elapsed = nowMonotonicMs >= st.unchangedSinceMs ? nowMonotonicMs - st.unchangedSinceMs : 0;
+      const bool epochAdvancedUnconnected = mit != memberEpochById.end() &&
+          mit->second > 0 && st.memberEpoch > 0 && mit->second > st.memberEpoch;
+      if (st.announcedStop && !epochAdvancedUnconnected) {
+        announcedStop = true;
+        reachable = false;
+      } else if (epochAdvancedUnconnected && st.announcedStop) {
+        // Prior epoch announced a stop and the new epoch's connection has not
+        // yet arrived — never treat the old epoch's connection as available.
+        announcedStop = true;
+        reachable = false;
+      } else {
+        announcedStop = false;
+        reachable = st.reachable;
+        elapsed = nowMonotonicMs >= st.unchangedSinceMs ? nowMonotonicMs - st.unchangedSinceMs : 0;
+      }
     }
 
     if (announcedStop) {
@@ -487,14 +595,21 @@ PartnerChange PartnerTracker::evaluate(const TermRecord& currentTerm,
     }
   }
 
-  // Rule 3 (announced stop): if remaining partners cannot satisfy confirmations,
-  // replace immediately without waiting for silence or pending writes.
+  // Rule 3 (announced stop, ruling 35): if remaining partners cannot satisfy
+  // confirmations, replace immediately without waiting for silence or writes.
   if (announcedStopCount > 0 && available < currentTerm.confirmations) {
-    return PartnerChange::REPLACE;
+    // Only trigger immediately on announced stops if the announced stops alone
+    // break confirmations, OR if combined with another partner's long silence
+    // while writes are pending (ruling 35).
+    const size_t afterStops = currentTerm.partners.size() - announcedStopCount;
+    if (afterStops < currentTerm.confirmations) {
+      return PartnerChange::REPLACE;
+    }
   }
 
-  // Rule 3 (unannounced silence): require pending writes, insufficient
-  // confirmations, AND connection silence strictly longer than membershipLossMs.
+  // Rule 3 (unannounced silence, including after a dispensable announced stop):
+  // require pending writes, insufficient available partners, AND long silence
+  // strictly longer than membershipLossMs pushing remaining partners below confirmations.
   if (writesPending && available < currentTerm.confirmations &&
       longSilentCount > 0 &&
       (currentTerm.partners.size() - longSilentCount - announcedStopCount) < currentTerm.confirmations) {
@@ -504,8 +619,8 @@ PartnerChange PartnerTracker::evaluate(const TermRecord& currentTerm,
   // Rule 3 (readmission without rebalancing, §§6.3, 13): healthy partners
   // already in the term are NEVER displaced when new nodes join. Readmit only
   // into vacant partner slots (`currentTerm.partners.size() < targetPartners`),
-  // once an eligible candidate has stayed stably reachable for longer than
-  // `membershipLossMs` (strictly greater than the loss interval).
+  // once an eligible candidate's CURRENT membership epoch has been observed
+  // stably reachable for strictly longer than `membershipLossMs`.
   const uint32_t desired = configuredPartners.value_or(
       defaultPartnerCount(bucketMembersInShardOrder.size()));
   const uint32_t maxPossible = bucketMembersInShardOrder.size() > 1
@@ -523,12 +638,14 @@ PartnerChange PartnerTracker::evaluate(const TermRecord& currentTerm,
     const auto it = peers.find(m.nodeId);
     if (it == peers.end()) continue;  // Never observed reachable.
     const auto& st = it->second;
-    const bool supersededStop = st.announcedStop && st.stopEpoch > 0 && m.nodeEpoch > st.stopEpoch;
-    const bool announcedStop = st.announcedStop && !supersededStop;
+    // Never reuse an earlier epoch's reachability or elapsed stability time
+    // when membership has already advanced to a newer epoch (§6.3).
+    if (m.nodeEpoch > 0 && st.memberEpoch != m.nodeEpoch) continue;
+    if (!st.reachable || st.announcedStop) continue;
     const uint64_t elapsed = nowMonotonicMs >= st.unchangedSinceMs
         ? nowMonotonicMs - st.unchangedSinceMs
         : 0;
-    if (st.reachable && !announcedStop && elapsed > membershipLossMs) {
+    if (elapsed > membershipLossMs) {
       return PartnerChange::READMIT;
     }
   }
@@ -541,13 +658,13 @@ kj::Promise<PartnerSwitchResult> switchPartnersWithoutRelease(TermStore& store, 
   PartnerSwitchResult out{};
   auto stillAuthorized = [&]() -> bool {
     if (!guards.leaseValid || !guards.leaseValid()) return false;
-    if (guards.locallyReleased && guards.locallyReleased()) return false;
+    if (!guards.locallyReleased || guards.locallyReleased()) return false;
     return true;
   };
 
   // Validate term numbers (rejecting UINT64_MAX+1 wraparound BEFORE draining!),
   // partner list hygiene (no duplicates, owner excluded), confirmation bounds,
-  // and required guards.
+  // and ALL required guards (including non-empty locallyReleased!).
   if (oldTerm.number == 0 ||
       oldTerm.number == std::numeric_limits<uint64_t>::max() ||
       nextTerm.shard != oldTerm.shard ||
@@ -599,12 +716,13 @@ kj::Promise<PartnerSwitchResult> switchPartnersWithoutRelease(TermStore& store, 
   co_await store.checkMarker();
   if (!stillAuthorized()) co_return out;
 
-  // 4. For a fresh dispatch, revalidate proposed membership and eligibility AFTER
-  //    uploadAll and immediately before createTerm(nextTerm). Never write a release.
+  // 4. For a fresh dispatch, check oldTerm release first, then make proposal
+  //    revalidation the VERY LAST asynchronous check right before createTerm(nextTerm)
+  //    (followed only by synchronous lease/local-release check per §§4.1, 6.3).
   if (!retryingOwnNext) {
-    if (!co_await guards.revalidateProposal(nextTerm)) co_return out;
-    if (!stillAuthorized()) co_return out;
     if (co_await store.released(oldTerm.shard, oldTerm.number)) co_return out;
+    if (!stillAuthorized()) co_return out;
+    if (!co_await guards.revalidateProposal(nextTerm)) co_return out;
     if (!stillAuthorized()) co_return out;
 
     const bool created = co_await store.createTerm(nextTerm);
@@ -636,7 +754,7 @@ kj::Promise<PartnerSwitchResult> switchPartnersWithoutRelease(TermStore& store, 
   if (!stillAuthorized() || !finalLatest || !exactSameProposal(*finalLatest, nextTerm)) {
     co_return out;
   }
-  if (co_await store.released(oldTerm.shard, nextTerm.number)) co_return out;
+  if (co_await store.released(nextTerm.shard, nextTerm.number)) co_return out;
   if (!stillAuthorized()) co_return out;
 
   out.status = PartnerSwitchResult::OPEN;

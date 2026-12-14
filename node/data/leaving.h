@@ -52,20 +52,21 @@ public:
   virtual kj::Promise<void> uploadPartnerRecords() = 0;
   virtual kj::Promise<void> retire(Member) = 0;
 
-  // Identity and retirement state of this node, checked by every entry point of
-  // recoverSoleHolder() (§6.3 step 4). Defaults fail closed.
+  // Identity, retirement, and lease state of this node, checked before every
+  // bucket write or release (§§6.3 step 4, 6.5). Defaults fail closed.
   virtual std::optional<Member> selfMember() const;
   virtual kj::Promise<bool> isRetired(std::string nodeId);
+  virtual bool leaseValid() const;
 
   // Wall-clock milliseconds used to compute the default 5-minute restart
   // deadline when StopPlan::backByUnixMs is omitted (§6.4).
   virtual uint64_t currentUnixMs() const;
 
-  // Durable permanent-departure boundary (§6.4, docs/bucket-format.md §12):
+  // Durable departure boundary (§§6.1, 6.4, docs/bucket-format.md §12):
   // closes partner append admission durably across restarts, settles admitted
   // appends, excludes new shard ownership / settles in-flight partner changes,
-  // and pages owned terms in bounded batches. Defaults refuse permanent
-  // retirement unless implemented.
+  // and pages post-exclusion owned terms in bounded batches. Every hook fails
+  // closed unless implemented.
   virtual kj::Promise<void> closePartnerAdmissionDurably();
   virtual bool partnerAdmissionClosed() const;
   virtual kj::Promise<void> settleAdmittedAppends();
@@ -108,6 +109,8 @@ public:
   kj::Promise<void> closePartnerAdmissionDurably() override = 0;
   bool partnerAdmissionClosed() const override = 0;
   kj::Promise<void> settleAdmittedAppends() override = 0;
+  kj::Promise<void> excludeNewOwnershipAndSettleChanges() override = 0;
+  kj::Promise<OwnedTermPage> ownedTermsPage(std::string cursor, size_t maxTerms) override = 0;
 };
 kj::Promise<void> leavePermanently(PermanentDepartureIO&, StopPlan);
 
@@ -124,7 +127,7 @@ kj::Promise<void> leavePermanently(PermanentDepartureIO&, StopPlan);
 //   operator configures a higher partner count than the live membership size.
 class PartnerTracker {
 public:
-  explicit PartnerTracker(uint64_t startMonotonicMs = 0);
+  explicit PartnerTracker(uint64_t startMonotonicMs);
 
   // Records peer reachability and optional membership epoch. Observing a new
   // membership epoch clears any stopping notice from an earlier epoch and
@@ -164,6 +167,10 @@ private:
   };
   uint64_t trackingStartMs = 0;
   std::map<std::string, PeerState> peers;
+  // First-observation monotonic timestamp for partners with no connection
+  // record yet, so evaluating long after boot still observes a full silence
+  // interval before requesting replacement (§6.3).
+  mutable std::map<std::string, uint64_t> unobservedSinceMs;
 };
 
 // Authority, OPEN-predecessor, and proposal-revalidation guards required before
