@@ -10,6 +10,14 @@
 #include <source_location>
 #include <stdexcept>
 
+namespace coworkerd::catalog {
+struct DependenciesTest {
+  static uint64_t validations(const Dependencies& deps, const std::string& caller) {
+    return deps.validationCount(caller);
+  }
+};
+}  // namespace coworkerd::catalog
+
 namespace {
 using namespace coworkerd;
 using namespace coworkerd::catalog;
@@ -80,7 +88,18 @@ Tenant policy(std::string id = "p", uint64_t revision = 1) {
 
 struct Fake final: TenantAccess {
   std::map<std::string, Lookup> results;
-  std::map<std::string, size_t> calls;
+  std::map<std::string, size_t> calls, loads;
+  std::map<std::string, Tenant> residents;
+  // The real catalog shares cold storage work below its resident and
+  // withdrawal checks. A delayed reply from a warm hit is private.
+  struct Cold {
+    Lookup answer;
+    bool fail;
+    kj::ForkedPromise<void> ready;
+  };
+  std::weak_ptr<Cold> loading;
+  std::string coldId;
+  size_t capacity = 0;
   std::map<std::string, kj::Promise<void>> delays;
   std::set<std::string> failures;
   std::multiset<std::string> pins;
@@ -91,17 +110,48 @@ struct Fake final: TenantAccess {
     return kj::mv(gate.fulfiller);
   }
 
+  kj::Own<kj::PromiseFulfiller<void>> cold(std::string id) {
+    coldId = id;
+    return delay(id);
+  }
+
   kj::Promise<Lookup> byId(std::string id) override {
+    if (auto it = residents.find(id); it != residents.end()) co_return it->second;
     ++calls[id];
     auto answer = results.contains(id) ? results.at(id) : Lookup(LookupError::NOT_FOUND);
+    auto gate = delays.extract(id);
     bool fail = failures.contains(id);
-    if (auto gate = delays.extract(id)) co_await kj::mv(gate.mapped());
+    if (id == coldId) {
+      auto load = loading.lock();
+      if (gate) {
+        load = std::make_shared<Cold>(answer, fail, gate.mapped().fork());
+        loading = load;
+        ++loads[id];
+      }
+      if (load && load->answer == answer) {
+        co_await load->ready.addBranch();
+        KJ_REQUIRE(!load->fail, "cold read failed");
+        co_return load->answer;
+      }
+    }
+    ++loads[id];
+    if (gate) co_await kj::mv(gate.mapped());
     KJ_REQUIRE(!fail, "store unavailable");
+    if (capacity && residents.size() >= capacity) {
+      auto free = std::ranges::find_if(residents, [&](auto& entry) {
+        return entry.first != DEFAULT_TENANT && !pins.contains(entry.first);
+      });
+      if (free == residents.end()) co_return LookupError::CACHE_FULL;
+      residents.erase(free);
+      residents.emplace(id, std::get<Tenant>(answer));
+    }
     co_return answer;
   }
   void pin(const Tenant& view) override {
-    KJ_REQUIRE(!failures.contains(view->manifest.tenantId), "source is no longer resident");
-    pins.insert(view->manifest.tenantId);
+    auto& id = view->manifest.tenantId;
+    // Pinning checks availability by id, not revision (TenantCatalog::pin).
+    KJ_REQUIRE(residents.contains(id) && !failures.contains(id), "source is no longer resident");
+    pins.insert(id);
   }
   void unpin(std::string id) override {
     auto it = pins.find(id);
@@ -140,6 +190,7 @@ void selection(kj::WaitScope& wait) {
   local.manifest.outbound = TenantOutbound{"p/policy"};
   local.add("policy");
   auto a = local.get();
+  catalog.residents["a"] = a;
   pair(deps.resolve(a).wait(wait), a, target);
   check(catalog.calls.size() == 1 && catalog.calls.at("p") == 1, "resolved by short name or followed policy again");
   check(deps.dependents("p") == std::vector<std::string>{"a"}, "missing reverse link");
@@ -161,6 +212,7 @@ void attachmentRules(kj::WaitScope& wait) {
     auto p = policy(id);
     catalog.results[id] = p;
     auto a = caller("a", ++revision, std::string(id) + "/policy");
+    catalog.residents["a"] = a;
     pair(deps.resolve(a).wait(wait), a, p);
   }
   auto p = policy();
@@ -171,6 +223,7 @@ void attachmentRules(kj::WaitScope& wait) {
   };
   for (auto params : {sized(MAX_OUTBOUND_PARAMS_BYTES), nested(MAX_OUTBOUND_PARAMS_DEPTH)}) {
     auto a = caller("a", ++revision, "p/policy", params);
+    catalog.residents["a"] = a;
     pair(deps.resolve(a).wait(wait), a, p);
   }
   for (auto params : {sized(MAX_OUTBOUND_PARAMS_BYTES + 1), nested(MAX_OUTBOUND_PARAMS_DEPTH + 1)})
@@ -183,6 +236,7 @@ void validity(kj::WaitScope& wait) {
     Fake catalog;
     Dependencies deps(catalog);
     catalog.results["p"] = view.get();
+    catalog.residents["a"] = source;
     refused(deps.resolve(source).wait(wait), LookupError::NOT_FOUND);
     check(catalog.pins.empty(), "invalid provider retained a pin");
   };
@@ -235,6 +289,7 @@ void validity(kj::WaitScope& wait) {
     Dependencies deps(catalog);
     Tenant p = view.get();
     catalog.results["p"] = p;
+    catalog.residents["a"] = a;
     pair(deps.resolve(a).wait(wait), a, p);
   };
   accepts(graph);
@@ -285,6 +340,7 @@ void closureLimit(kj::WaitScope& wait) {
     auto p = view.get();
     catalog.results["p"] = p;
     auto a = caller("a");
+    catalog.residents["a"] = a;
     auto result = deps.resolve(a).wait(wait);
     if (count > MAX_DEPLOYMENT_CLOSURE) refused(result, LookupError::NOT_FOUND);
     else pair(result, a, p);
@@ -300,6 +356,7 @@ void refreshAndEviction(kj::WaitScope& wait) {
   auto old = policy();
   auto q = policy("q");
   catalog.results = {{"p", old}, {"q", q}};
+  catalog.residents = {{"a", a}, {"b", b}, {"c", c}};
   auto first = pair(deps.resolve(a).wait(wait), a, old);
   pair(deps.resolve(b).wait(wait), b, old);
   pair(deps.resolve(c).wait(wait), c, q);
@@ -314,8 +371,17 @@ void refreshAndEviction(kj::WaitScope& wait) {
   catalog.results["p"] = next;
   catalog.calls.clear();
   // Same hook for an ordinary change and a periodic recheck after a lost hint.
+  auto counts = [&] {
+    return std::array{DependenciesTest::validations(deps, "a"), DependenciesTest::validations(deps, "b"),
+        DependenciesTest::validations(deps, "c")};
+  };
+  auto expected = counts();
+  ++expected[0];
+  ++expected[1];
   deps.refresh("p").wait(wait);
+  check(counts() == expected, "refresh must validate exactly A and B before the next resolve");
   deps.refresh("unrelated").wait(wait);
+  check(counts() == expected, "unrelated recheck revalidated a caller");
   check(catalog.calls.size() == 1 && catalog.calls.at("p") == 1, "refresh scanned unrelated tenants");
   pair(deps.resolve(a).wait(wait), a, next);
   refused(deps.resolve(b).wait(wait), LookupError::NOT_FOUND);
@@ -332,9 +398,15 @@ void refreshAndEviction(kj::WaitScope& wait) {
     failed = true;
   }
   check(failed, "refresh hid a read failure");
-  refused(deps.resolve(a).wait(wait), LookupError::STORAGE_UNAVAILABLE);
+  // The failed recheck did not withdraw the verified snapshot. A normal
+  // resident hit can still use it without revalidating the attachment.
+  auto stillChecked = counts();
   catalog.failures.clear();
   pair(deps.resolve(a).wait(wait), a, latest);
+  check(counts() == stillChecked, "uncertainty discarded the verified view");
+  catalog.failures.insert("p");
+  refused(deps.resolve(a).wait(wait), LookupError::STORAGE_UNAVAILABLE);
+  catalog.failures.clear();
   for (auto error : {LookupError::STORAGE_UNAVAILABLE, LookupError::CACHE_FULL, LookupError::MISS_LIMIT}) {
     catalog.results["p"] = error;
     refused(deps.resolve(a).wait(wait), error);
@@ -373,18 +445,21 @@ void delayed(kj::WaitScope& wait) {
   check(deps.dependents("p").empty() && catalog.calls.empty(), "unavailable source left a link");
   catalog.failures.clear();
   catalog.results["p"] = old;
-  auto gate = catalog.delay("p");
+  catalog.residents = {{"a", a}, {"b", b}};
+  auto gate = catalog.cold("p");
   auto one = deps.resolve(a);
   auto two = deps.resolve(b);
-  check(!one.poll(wait) && !two.poll(wait) && catalog.calls["p"] == 1 &&
+  check(!one.poll(wait) && !two.poll(wait) && catalog.loads["p"] == 1 &&
       catalog.pins == std::multiset<std::string>{"a", "b"}, "callers did not share a load");
   auto replacement = caller("a", 2, "p/policy", R"({"COLOR":0})");
+  catalog.residents["a"] = replacement;
   auto changed = deps.resolve(replacement);
-  check(!changed.poll(wait) && catalog.calls["p"] == 1, "parameter change lost shared load");
+  check(!changed.poll(wait) && catalog.loads["p"] == 1, "parameter change lost shared load");
   gate->fulfill();
   refused(one.wait(wait), LookupError::STORAGE_UNAVAILABLE);
   refused(changed.wait(wait), LookupError::NOT_FOUND);
   pair(two.wait(wait), b, old);
+  catalog.coldId.clear();
 
   gate = catalog.delay("p");
   auto late = deps.refresh("p");
@@ -417,6 +492,132 @@ void delayed(kj::WaitScope& wait) {
   pair(deps.resolve(b).wait(wait), b, current);
 }
 
+void withdrawnProvider(kj::WaitScope& wait) {
+  for (bool recoverFirst : {false, true}) {
+    Fake catalog;
+    Dependencies deps(catalog);
+    auto a = caller("a"), b = caller("b"), old = policy(), later = policy("p", 3);
+    catalog.results["p"] = old;
+    catalog.residents = {{"a", a}, {"b", b}};
+    auto held = pair(deps.resolve(a).wait(wait), a, old);
+    auto gate = catalog.delay("p");
+    auto pending = deps.resolve(a);
+    check(!pending.poll(wait), "A did not capture P1");
+    // A proved oversized P2 withdraws P1 without evicting it. The earlier
+    // captured answer has not yet reached the resolver.
+    catalog.results["p"] = LookupError::STORAGE_UNAVAILABLE;
+    auto fresh = deps.resolve(b);
+    check(fresh.poll(wait), "B waited behind an answer captured before withdrawal");
+    refused(fresh.wait(wait), LookupError::STORAGE_UNAVAILABLE);
+    auto recover = [&] {
+      catalog.results["p"] = later;
+      deps.refresh("p").wait(wait);
+      pair(deps.resolve(b).wait(wait), b, later);
+    };
+    if (recoverFirst) recover();
+    gate->fulfill();
+    refused(pending.wait(wait), LookupError::STORAGE_UNAVAILABLE);
+    if (!recoverFirst) recover();
+    pair(deps.resolve(a).wait(wait), a, later);
+    pair(held, a, old);
+  }
+}
+
+void obsoletePin(kj::WaitScope& wait) {
+  for (bool retarget : {false, true}) {
+    Fake catalog;
+    Dependencies deps(catalog);
+    auto a = caller("a"), b = caller("b", 1, "q/policy"), q = policy("q");
+    catalog.capacity = 3;
+    catalog.residents = {{"default", caller("default", 1, "")}, {"a", a}, {"b", b}};
+    catalog.results = {{"p", policy()}, {"q", q}};
+    auto gate = catalog.cold("p");
+    auto pending = deps.resolve(a);
+    check(!pending.poll(wait), "P did not stall");
+    refused(deps.resolve(b).wait(wait), LookupError::CACHE_FULL);
+    if (retarget) {
+      auto direct = caller("a", 2, "");
+      catalog.residents["a"] = direct;
+      auto result = deps.resolve(direct).wait(wait);
+      check(!std::get<RequestTenants>(result).outbound, "retained obsolete policy");
+    } else {
+      deps.evicted("a");
+    }
+    check(catalog.pins.empty(), "obsolete attachment kept A pinned");
+    pair(deps.resolve(b).wait(wait), b, q);
+    gate->fulfill();
+    refused(pending.wait(wait), LookupError::STORAGE_UNAVAILABLE);
+    check(catalog.pins.empty(), "late release unbalanced pins");
+  }
+}
+
+void unchangedRecheck(kj::WaitScope& wait) {
+  for (bool cancel : {false, true}) {
+    Fake catalog;
+    Dependencies deps(catalog);
+    auto a = caller("a"), p = policy();
+    catalog.results["p"] = p;
+    catalog.residents["a"] = a;
+    pair(deps.resolve(a).wait(wait), a, p);
+    auto request = deps.resolve(a);
+    {
+      auto recheck = deps.refresh("p");
+      if (!cancel) recheck.wait(wait);
+    }
+    pair(request.wait(wait), a, p);
+    // Reverse completion order as well, with a re-read of the same
+    // immutable revision in a different catalog snapshot.
+    auto gate = catalog.delay("p");
+    auto first = deps.resolve(a);
+    check(!first.poll(wait), "unchanged provider reply did not stall");
+    catalog.results["p"] = policy();
+    deps.refresh("p").wait(wait);
+    gate->fulfill();
+    pair(first.wait(wait), a, p);
+  }
+}
+
+void lateSelection(kj::WaitScope& wait) {
+  Fake catalog;
+  Dependencies deps(catalog);
+  auto old = caller("a"), current = caller("a", 2, "q/policy"), q = policy("q");
+  catalog.results = {{"p", policy()}, {"q", q}};
+  catalog.residents["a"] = current;
+  pair(deps.resolve(current).wait(wait), current, q);
+  deps.evicted("a");
+  auto late = deps.resolve(old).wait(wait);
+  check(deps.dependents("p").empty() && !catalog.calls.contains("p") && catalog.pins.empty(),
+      "late A1 restored its obsolete link or loaded P");
+  refused(late, LookupError::STORAGE_UNAVAILABLE);
+  pair(deps.resolve(current).wait(wait), current, q);
+  check(deps.dependents("q") == std::vector<std::string>{"a"}, "lost A2 link");
+}
+
+void lateFailure(kj::WaitScope& wait) {
+  Fake catalog;
+  Dependencies deps(catalog);
+  auto a = caller("a"), next = caller("a", 2, "q/policy"), p = policy(), q = policy("q");
+  catalog.results = {{"p", p}, {"q", q}};
+  catalog.residents["a"] = a;
+  pair(deps.resolve(a).wait(wait), a, p);
+  catalog.failures.insert("p");
+  auto gate = catalog.delay("p");
+  auto refresh = deps.refresh("p");
+  check(!refresh.poll(wait), "failure not delayed");
+  catalog.residents["a"] = next;
+  pair(deps.resolve(next).wait(wait), next, q);
+  gate->fulfill();
+  bool rejected = false;
+  try {
+    refresh.wait(wait);
+  } catch (const kj::Exception&) {
+    rejected = true;
+  }
+  check(rejected, "lost refresh failure after last caller left");
+  check(deps.dependents("p").empty() && deps.dependents("q") == std::vector<std::string>{"a"},
+      "late error damaged replacement");
+}
+
 // Start A and B, update P, retarget A to Q, evict B, finish the first
 // read of P. A retarget and eviction follow their respective starts.
 // The first read may finish before the second caller joins it.
@@ -432,7 +633,8 @@ void schedules(kj::WaitScope& wait) {
       Fake catalog;
       Dependencies deps(catalog);
       catalog.results = {{"p", p1}, {"q", q}};
-      auto gate = catalog.delay("p");
+      catalog.residents = {{"a", a}, {"b", b}};
+      auto gate = catalog.cold("p");
       if (lost) catalog.failures.insert("p");
       struct Request {
         Tenant source;
@@ -448,8 +650,8 @@ void schedules(kj::WaitScope& wait) {
         bool first = !left.started && !right.started;
         request.started = true;
         auto result = deps.resolve(request.source);
-        if (first || (!released && !replacedRead && !retargeted && !evicted)) {
-          check(!result.poll(wait) && catalog.calls["p"] == 1, "first load not shared " + order);
+        if (first || (!released && !replacedRead)) {
+          check(!result.poll(wait) && catalog.loads["p"] == 1, "first load not shared " + order);
           catalog.failures.clear();
           request.pending.emplace(kj::mv(result));
           if (!lost) request.expected = updated ? p2 : p1;
@@ -471,6 +673,7 @@ void schedules(kj::WaitScope& wait) {
           case 'B': start(right); break;
           case 'R':
             retargeted = true;
+            catalog.residents["a"] = replacement;
             if (left.pending) left.expected.reset();
             pair(deps.resolve(replacement).wait(wait), replacement, q);
             break;
@@ -516,6 +719,11 @@ void schedules(kj::WaitScope& wait) {
 int main() {
   kj::EventLoop loop;
   kj::WaitScope wait(loop);
+  withdrawnProvider(wait);
+  obsoletePin(wait);
+  unchangedRecheck(wait);
+  lateSelection(wait);
+  lateFailure(wait);
   selection(wait);
   attachmentRules(wait);
   validity(wait);

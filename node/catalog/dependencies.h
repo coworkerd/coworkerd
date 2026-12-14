@@ -4,6 +4,7 @@
 
 #include <kj/async.h>
 
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
@@ -42,6 +43,9 @@ public:
   // Pass the selected source once. Only an unattached source succeeds
   // without outbound. Here NOT_FOUND denotes an absent or invalid required
   // policy (WORKER_INVALID at admission), never a route miss.
+  // On first linking a cross-tenant policy, pin the caller and check
+  // its resident revision before publishing the edge. The selected
+  // caller never changes. TenantAccess shares cold provider loads.
   kj::Promise<ResolvedTenants> resolve(Tenant source);
   std::vector<std::string> dependents(const std::string& providerId) const;
   // After the catalog applies a change or a periodic recheck, recompute
@@ -53,6 +57,8 @@ public:
   void evicted(const std::string& tenantId);
 
 private:
+  friend struct DependenciesTest;
+  uint64_t validationCount(const std::string& caller) const;
   struct State;
   std::unique_ptr<State> state;
 };

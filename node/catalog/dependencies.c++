@@ -126,29 +126,51 @@ struct Dependencies::State {
     std::string provider;
     std::set<std::string> environment;
     std::optional<bool> valid;
-  };
-  struct Read {
-    kj::ForkedPromise<Lookup> result;
+    uint64_t validations = 0;
+    size_t waiters = 0;
+    bool linked = false;
+
+    void validate(PolicyView& view) {
+      ++validations;
+      valid = view.accepts(policy->worker, environment);
+    }
   };
   struct Provider {
     std::map<std::string, std::shared_ptr<Caller>> callers;
-    // The last branch cancels an abandoned read. A refresh replaces the
-    // token before starting I/O, even while the first lookup is waiting.
-    std::weak_ptr<Read> pending;
     std::weak_ptr<const LoadedTenant> checked;
     uint64_t revision = 0;
+    state::ComputationId computation{};
+    // Starting or cancelling a recheck says nothing about the resident.
+    // Only completed observations and explicit eviction can fence a reply.
+    uint64_t issued = 0, applied = 0, fenced = 0;
   };
   std::map<std::string, std::shared_ptr<Caller>> callers;
   std::map<std::string, std::shared_ptr<Provider>> providers;
 
+  bool current(const std::string& id, const std::shared_ptr<Caller>& link) const {
+    auto it = callers.find(id);
+    return it != callers.end() && it->second == link;
+  }
+
   void detach(const std::string& id) {
     auto it = callers.find(id);
     if (it == callers.end()) return;
-    if (auto p = providers.find(it->second->provider); p != providers.end()) {
+    auto& link = *it->second;
+    if (link.linked) {
+      auto p = providers.find(link.provider);
       p->second->callers.erase(id);
       if (p->second->callers.empty()) providers.erase(p);
     }
+    // The attachment owns one pin for all pending requests. Do not wait
+    // for an obsolete provider read before making the slot evictable.
+    if (link.waiters) catalog.unpin(id);
     callers.erase(it);
+  }
+
+  void release(const std::string& id, const std::shared_ptr<Caller>& link) {
+    if (!current(id, link) || --link->waiters) return;
+    catalog.unpin(id);
+    if (!link->linked) callers.erase(id);
   }
 
   std::shared_ptr<Caller> attach(const state::Manifest& source) {
@@ -165,52 +187,65 @@ struct Dependencies::State {
     auto link = std::make_shared<Caller>(source.revision, source.computation, source.outbound);
     callers.emplace(id, link);
     if (source.outbound) link->environment = environmentNames(*source.outbound);
-    if (!link->environment.empty()) {
-      link->provider = tenantOf(source.outbound->worker);
-      if (link->provider != id) {
-        auto& provider = providers[link->provider];
-        if (!provider) provider = std::make_shared<Provider>();
-        provider->callers.emplace(id, link);
-      }
-    }
+    if (!link->environment.empty()) link->provider = tenantOf(source.outbound->worker);
     return link;
   }
 
-  std::shared_ptr<Read> read(const std::string& id, Provider& provider, bool refresh) {
-    if (!refresh) {
-      if (auto pending = provider.pending.lock()) return pending;
-    }
-    // Consult the catalog even for a warm view. A withdrawn resident must
-    // stop serving immediately. A catalog hit needs no storage read.
-    auto result = kj::evalLater([this, id] { return catalog.byId(id); })
-        .catch_([](kj::Exception&&) -> Lookup { return LookupError::STORAGE_UNAVAILABLE; });
-    auto next = std::make_shared<Read>(result.fork());
-    provider.pending = next;
-    return next;
+  bool connect(const std::string& id, const std::shared_ptr<Caller>& link, const Lookup& resident) {
+    auto view = std::get_if<Tenant>(&resident);
+    if (!current(id, link) || !view || !*view) return false;
+    auto& m = (*view)->manifest;
+    if (m.tenantId != id || m.status != "active" || m.revision != link->revision ||
+        m.computation != link->computation || m.outbound != link->policy) return false;
+    auto& provider = providers[link->provider];
+    if (!provider) provider = std::make_shared<Provider>();
+    provider->callers.emplace(id, link);
+    link->linked = true;
+    return true;
   }
 
-  // Check the token and publish all affected verdicts without yielding.
-  // Only immutable request pairs keep code alive after catalog eviction.
+  // Every request passes the catalog's withdrawal check. The catalog
+  // shares cold work below that check, never a previously captured hit.
+  kj::Promise<Lookup> read(const std::string& id) {
+    return kj::evalLater([this, id] { return catalog.byId(id); })
+        .catch_([](kj::Exception&&) -> Lookup { return LookupError::STORAGE_UNAVAILABLE; });
+  }
+
   std::optional<LookupError> apply(const std::string& id, Provider& provider,
-      const std::shared_ptr<Read>& read, const Lookup& result) {
-    if (provider.pending.lock() != read) return LookupError::STORAGE_UNAVAILABLE;
+      uint64_t ticket, const Lookup& result) {
+    if (ticket <= provider.fenced) return LookupError::STORAGE_UNAVAILABLE;
     if (auto error = std::get_if<LookupError>(&result)) {
-      if (*error == LookupError::NOT_FOUND) provider.checked.reset();
+      if (*error == LookupError::NOT_FOUND || *error == LookupError::STORAGE_UNAVAILABLE) {
+        if (ticket < provider.applied) return LookupError::STORAGE_UNAVAILABLE;
+        provider.fenced = ticket;
+        if (*error == LookupError::NOT_FOUND) provider.checked.reset();
+      }
       return *error;
     }
     auto& tenant = std::get<Tenant>(result);
-    if (!tenant || tenant->manifest.tenantId != id || !tenant->manifest.revision ||
-        tenant->manifest.revision < provider.revision) return LookupError::STORAGE_UNAVAILABLE;
-    provider.revision = tenant->manifest.revision;
-    if (tenant->manifest.status != "active") {
+    if (!tenant) return LookupError::STORAGE_UNAVAILABLE;
+    auto& m = tenant->manifest;
+    if (m.tenantId != id || !m.revision || m.revision < provider.revision ||
+        (m.revision == provider.revision && m.computation != provider.computation))
+      return LookupError::STORAGE_UNAVAILABLE;
+
+    // A periodic recheck can finish first with the identical revision.
+    // Serve that request without replacing the more recent observation.
+    if (ticket < provider.applied) {
+      if (m.status == "active" && m.revision == provider.revision) return std::nullopt;
+      return LookupError::STORAGE_UNAVAILABLE;
+    }
+    provider.applied = ticket;
+    provider.revision = m.revision;
+    provider.computation = m.computation;
+    if (m.status != "active") {
+      provider.fenced = ticket;
       provider.checked.reset();
-      return tenant->manifest.status == "deleting" ? LookupError::NOT_FOUND : LookupError::STORAGE_UNAVAILABLE;
+      return m.status == "deleting" ? LookupError::NOT_FOUND : LookupError::STORAGE_UNAVAILABLE;
     }
     if (provider.checked.lock() != tenant) {
       PolicyView view(*tenant);
-      for (auto& [caller, link] : provider.callers) {
-        link->valid = view.accepts(link->policy->worker, link->environment);
-      }
+      for (auto& [caller, link] : provider.callers) link->validate(view);
       provider.checked = tenant;
     }
     return std::nullopt;
@@ -230,31 +265,51 @@ kj::Promise<ResolvedTenants> Dependencies::resolve(Tenant source) {
   if (!link->policy) co_return RequestTenants{source, std::nullopt};
   if (link->provider.empty()) co_return LookupError::NOT_FOUND;
   if (link->provider == id) {
-    if (!link->valid) link->valid = PolicyView(*source).accepts(link->policy->worker, link->environment);
+    if (!link->valid) {
+      PolicyView view(*source);
+      link->validate(view);
+    }
     if (!*link->valid) co_return LookupError::NOT_FOUND;
     co_return RequestTenants{source, source};
   }
 
   // Loading the provider may itself need a slot. Keep the selected caller
   // resident during that wait, without creating idle A -> B -> A pins.
-  try {
-    state->catalog.pin(source);
-  } catch (const kj::Exception&) {
-    state->detach(id);
-    co_return LookupError::STORAGE_UNAVAILABLE;
+  if (!link->waiters) {
+    try {
+      state->catalog.pin(source);
+    } catch (const kj::Exception&) {
+      state->detach(id);
+      co_return LookupError::STORAGE_UNAVAILABLE;
+    }
   }
-  KJ_DEFER(state->catalog.unpin(id));
+  ++link->waiters;
+  KJ_DEFER(state->release(id, link));
+  if (!link->linked) {
+    // Pinning is by id. Before installing a reverse edge, check the
+    // identity in that pinned slot. This is a resident hit, never a
+    // second route selection or a replacement for the winning snapshot.
+    auto resident = co_await kj::evalNow([&] { return state->catalog.byId(id); })
+        .catch_([](kj::Exception&&) -> Lookup { return LookupError::STORAGE_UNAVAILABLE; });
+    if (!state->connect(id, link, resident)) co_return LookupError::STORAGE_UNAVAILABLE;
+  }
   auto provider = state->providers.at(link->provider);
-  auto read = state->read(link->provider, *provider, false);
-  auto result = co_await read->result.addBranch();
-  auto current = state->callers.find(id);
-  if (current == state->callers.end() || current->second != link) co_return LookupError::STORAGE_UNAVAILABLE;
-  if (auto error = state->apply(link->provider, *provider, read, result)) co_return *error;
+  auto ticket = ++provider->issued;
+  auto result = co_await state->read(link->provider);
+  if (!state->current(id, link)) co_return LookupError::STORAGE_UNAVAILABLE;
+  if (auto error = state->apply(link->provider, *provider, ticket, result)) co_return *error;
   auto& target = std::get<Tenant>(result);
   // A new caller may have joined an already checked provider.
-  if (!link->valid) link->valid = PolicyView(*target).accepts(link->policy->worker, link->environment);
+  if (!link->valid) {
+    PolicyView view(*target);
+    link->validate(view);
+  }
   if (!*link->valid) co_return LookupError::NOT_FOUND;
   co_return RequestTenants{source, target};
+}
+
+uint64_t Dependencies::validationCount(const std::string& id) const {
+  return state->callers.at(id)->validations;
 }
 
 std::vector<std::string> Dependencies::dependents(const std::string& id) const {
@@ -269,17 +324,18 @@ kj::Promise<void> Dependencies::refresh(std::string id) {
   auto it = state->providers.find(id);
   if (it == state->providers.end()) co_return;
   auto provider = it->second;
-  auto read = state->read(id, *provider, true);
-  auto result = co_await read->result.addBranch();
-  if (provider->callers.empty()) co_return;
-  auto error = state->apply(id, *provider, read, result);
+  auto ticket = ++provider->issued;
+  auto result = co_await state->read(id);
+  // A retarget can empty this group while the read is in flight. Its
+  // failure still belongs to the poll that started it.
+  auto error = state->apply(id, *provider, ticket, result);
   KJ_REQUIRE(!error || *error == LookupError::NOT_FOUND, "outbound provider refresh failed", id.c_str());
 }
 
 void Dependencies::evicted(const std::string& id) {
   state->detach(id);
   if (auto it = state->providers.find(id); it != state->providers.end()) {
-    it->second->pending.reset();
+    it->second->fenced = it->second->issued;
     it->second->checked.reset();
   }
 }
