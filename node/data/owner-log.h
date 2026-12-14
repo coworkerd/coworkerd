@@ -94,6 +94,13 @@ struct UnpublishedSuffix {
 };
 enum class SuffixProof { UNKNOWN, RECOVERABLE, PREDECESSOR_LOST, FACET_CONFLICT };
 
+struct PrefixEvidence {
+  bool recoverable;
+  // Required for a nonempty retained facet prefix. Verify the exact
+  // immutable number, parent and name and resolve deletion under §2.
+  bool liveFacetBinding;
+};
+
 class SuffixRecovery {
 public:
   virtual ~SuffixRecovery() = default;
@@ -104,7 +111,7 @@ public:
   virtual kj::Promise<SuffixProof> prove(UnpublishedSuffix) = 0;
   // Before choosing a durable boundary, establish the entire retained
   // prefix through first - 1. A hole there requires an earlier start.
-  virtual kj::Promise<bool> prefixRecoverable(UnpublishedSuffix) = 0;
+  virtual kj::Promise<PrefixEvidence> retainedPrefix(UnpublishedSuffix) = 0;
   // Durably invalidate exactly this suffix, preserving the valid prefix
   // and forbidding number reuse in this term across restart. Idempotent.
   virtual kj::Promise<void> invalidate(UnpublishedSuffix) = 0;
@@ -113,7 +120,7 @@ public:
   virtual kj::Promise<bool> verifyPrefix(UnpublishedSuffix) = 0;
 };
 
-class FlushRecovery: public SuffixRecovery {
+class FlushRecovery {
 public:
   virtual ~FlushRecovery() = default;
   // Resolve only after all old I/O for this write has finished or can
@@ -124,7 +131,7 @@ public:
   virtual kj::Promise<std::optional<uint64_t>> inspect(FlushCheck) = 0;
 };
 
-enum class RecoveryExposure { UNKNOWN, NEVER_EXPOSED };
+enum class RecoveryExposure { UNKNOWN, NEVER_EXPOSED, EXPOSED };
 
 class NodeUploadBudget {
 public:
@@ -141,17 +148,21 @@ public:
   // After process restart, use NEVER_EXPOSED only with durable evidence
   // that this exact position was never confirmed, sent or uploaded. Restore
   // all charges (even a missing predecessor) before checking the suffix.
-  // Missing replies alone are UNKNOWN. A durable discard still prohibits
-  // reopening the old term even after all its charges have gone.
+  // Missing replies alone are UNKNOWN. An ordinary reattachment leaves
+  // existing evidence unchanged. Before sending or publishing a survivor,
+  // persist possible exposure and reattach it as EXPOSED. That transition
+  // is irreversible. Restore the discard fence even after all charges go.
   virtual void recover(const Database&, Term, uint64_t number, uint64_t bytes, bool confirmed,
       RecoveryExposure = RecoveryExposure::UNKNOWN) = 0;
   // Only an interrupted flush that could never have left the owner
   // yields a check after teardown. Reconcile waits for old writes before
   // inspecting disk. A survivor retains its exposure evidence. A proven
   // absence goes through the same durable discard as any other suffix.
-  // Uncertainty stays charged. Both objects must outlive the promise.
+  // A failed discard or prefix verification rejects reconcile(). Keep
+  // the charge and retry the same check via interrupted(). The budget
+  // and both adapters must outlive the promise.
   virtual FlushCheck interrupted(const Database&, Term, uint64_t number) = 0;
-  virtual kj::Promise<void> reconcile(FlushCheck, FlushRecovery&) = 0;
+  virtual kj::Promise<void> reconcile(FlushCheck, FlushRecovery&, SuffixRecovery&) = 0;
   // Use after teardown for a blocked suffix, before recovering individual
   // charges. Never discard a prefix or a record exposed to another node,
   // the uploader or a successful caller. A false result releases nothing.
@@ -213,7 +224,7 @@ public:
   // Before changing partners (§6.1), fence replies and admission, then
   // finish registration and upload the tail while still leased. An empty
   // upload page alone is insufficient while a local flush is in flight.
-  // Before issuing a facet deletion request (§2.1), close admission to
+  // Before issuing a facet deletion request (§2), close admission to
   // this number across all openers, call stopConfirming() on its live
   // log and wait for drained(). Keep it fenced through an unknown result.
   // The shard may remain leased and other databases may keep writing.

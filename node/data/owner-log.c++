@@ -265,7 +265,7 @@ public:
           (never && !it->second.neverExposed)) {
         throw std::invalid_argument("conflicting recovered upload charge");
       }
-      it->second.neverExposed = never;
+      if (exposure == RecoveryExposure::EXPOSED) it->second.neverExposed = false;
       it->second.interrupted = false;
       it->second.check.reset();
       return;
@@ -290,22 +290,28 @@ public:
     // An individual absence must not break the evidence for a suffix.
     if (pos == charges.end() || !pos->second.interrupted ||
         (pos != charges.begin() && std::prev(pos)->second.neverExposed) ||
-        it->second.frozen(number) || number != it->second.highWater) return nullptr;
+        number != it->second.highWater) return nullptr;
     auto& debit = pos->second;
+    if (it->second.frozen(number)) {
+      // A failed final verification keeps the same charge and seal.
+      // Expose just its original check for an idempotent retry.
+      if (it->second.checking || it->second.frozenFrom != number) return nullptr;
+      return debit.check;
+    }
     if (!debit.check) {
       debit.check = std::make_shared<const InterruptedFlush>(db, term, number, debit.bytes);
     }
     return debit.check;
   }
 
-  kj::Promise<void> reconcile(FlushCheck check, FlushRecovery& disk) override {
+  kj::Promise<void> reconcile(FlushCheck check, FlushRecovery& disk,
+      SuffixRecovery& retirement) override {
     if (!check) throw std::invalid_argument("missing interrupted flush");
     co_await disk.settle(check);
     auto size = co_await disk.inspect(check);
     if (!size) {
       UnpublishedSuffix missing{check->database, check->term, check->number, check->number};
-      co_await discard(missing, disk, check);
-      co_return;
+      if (co_await discard(missing, retirement, check)) co_return;
     }
     std::lock_guard lock(mutex);
     auto it = accounts.find(stream(check->database, check->term));
@@ -313,8 +319,12 @@ public:
     auto& account = it->second;
     auto pos = account.charges.find(check->number);
     if (pos == account.charges.end() || pos->second.check != check ||
-        account.frozen(check->number) || check->number != account.highWater ||
-        check->number <= account.confirmed) co_return;
+        check->number != account.highWater || check->number <= account.confirmed) co_return;
+    // Stale and duplicate answers above are harmless. A current check
+    // whose discard did not complete must remain visible to recovery.
+    if (!size || account.frozen(check->number)) {
+      throw std::runtime_error("interrupted flush still charged, retry verification");
+    }
     if (*size != pos->second.bytes) throw std::invalid_argument("wrong recovered record size");
     pos->second.interrupted = false;
     pos->second.check.reset();
@@ -351,7 +361,10 @@ private:
     auto reason = co_await disk.prove(suffix);
     if (reason != SuffixProof::PREDECESSOR_LOST &&
         !(reason == SuffixProof::FACET_CONFLICT && suffix.database.number != 0)) co_return false;
-    if (!co_await disk.prefixRecoverable(suffix)) co_return false;
+    auto prefix = co_await disk.retainedPrefix(suffix);
+    if (!prefix.recoverable) co_return false;
+    if (suffix.database.number && suffix.first > 1 &&
+        (!prefix.liveFacetBinding || reason == SuffixProof::FACET_CONFLICT)) co_return false;
     {
       std::lock_guard lock(mutex);
       // A lost discard reply may mean the on-disk fence already exists.

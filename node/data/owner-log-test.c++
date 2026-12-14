@@ -533,34 +533,7 @@ struct Recovery final : FlushRecovery {
   std::optional<uint64_t> bytes;
   bool quiet = false;
 
-  bool invalidated = false, verified = false;
-  bool acceptFence = true;
-  std::optional<Term> discarded;
-
   explicit Recovery(FlushCheck check): expected(std::move(check)) {}
-
-  kj::Promise<void> fence(UnpublishedSuffix suffix) override {
-    UnpublishedSuffix only{expected->database, expected->term, expected->number, expected->number};
-    KJ_REQUIRE(quiet && only == suffix);
-    return kj::READY_NOW;
-  }
-  kj::Promise<SuffixProof> prove(UnpublishedSuffix) override {
-    return bytes ? SuffixProof::RECOVERABLE : SuffixProof::PREDECESSOR_LOST;
-  }
-  kj::Promise<bool> prefixRecoverable(UnpublishedSuffix suffix) override {
-    return suffix.first == 1;
-  }
-  kj::Promise<void> invalidate(UnpublishedSuffix suffix) override {
-    if (!acceptFence) return KJ_EXCEPTION(DISCONNECTED, "discard not established");
-    KJ_REQUIRE(!bytes && !invalidated);
-    discarded = suffix.term;
-    invalidated = true;
-    return kj::READY_NOW;
-  }
-  kj::Promise<bool> verifyPrefix(UnpublishedSuffix) override {
-    verified = invalidated && !bytes;
-    return verified;
-  }
 
   kj::Promise<void> settle(FlushCheck check) override {
     KJ_REQUIRE(check == expected);
@@ -586,6 +559,41 @@ struct Recovery final : FlushRecovery {
   }
 };
 
+struct Retirement final : SuffixRecovery {
+  Recovery& disk;
+  bool invalidated = false, verified = false;
+  bool acceptFence = true, imageValid = true;
+  unsigned invalidations = 0;
+  std::optional<Term> discarded;
+
+  explicit Retirement(Recovery& disk): disk(disk) {}
+
+  kj::Promise<void> fence(UnpublishedSuffix suffix) override {
+    auto& write = *disk.expected;
+    UnpublishedSuffix only{write.database, write.term, write.number, write.number};
+    KJ_REQUIRE(disk.quiet && only == suffix);
+    return kj::READY_NOW;
+  }
+  kj::Promise<SuffixProof> prove(UnpublishedSuffix) override {
+    return disk.bytes ? SuffixProof::RECOVERABLE : SuffixProof::PREDECESSOR_LOST;
+  }
+  kj::Promise<PrefixEvidence> retainedPrefix(UnpublishedSuffix suffix) override {
+    return PrefixEvidence{suffix.first == 1, false};
+  }
+  kj::Promise<void> invalidate(UnpublishedSuffix suffix) override {
+    if (!acceptFence) return KJ_EXCEPTION(DISCONNECTED, "discard not established");
+    KJ_REQUIRE(!disk.bytes && (!discarded || *discarded == suffix.term));
+    ++invalidations;
+    discarded = suffix.term;
+    invalidated = true;
+    return kj::READY_NOW;
+  }
+  kj::Promise<bool> verifyPrefix(UnpublishedSuffix) override {
+    verified = invalidated && !disk.bytes && imageValid;
+    return verified;
+  }
+};
+
 void staleAbsence(kj::WaitScope& wait) {
   auto node = makeNodeUploadBudget(recordSize);
   auto failWrite = [&](Term term, char page) {
@@ -599,25 +607,27 @@ void staleAbsence(kj::WaitScope& wait) {
   auto old = node->interrupted(root, first, 1);
   KJ_REQUIRE(bool(old) && old->recordBytes == recordSize);
   Recovery disk(old);
+  Retirement retire(disk);
   disk.quiet = true;
-  disk.acceptFence = false;
-  auto uncertain = node->reconcile(old, disk).eagerlyEvaluate(nullptr);
+  retire.acceptFence = false;
+  auto uncertain = node->reconcile(old, disk, retire).eagerlyEvaluate(nullptr);
   wait.poll();
   disk.reads.at(0)->fulfill();
   auto error = kj::runCatchingExceptions([&]() { uncertain.wait(wait); });
-  KJ_REQUIRE(error != nullptr && !disk.discarded && !node->reserve(facet, first, 1));
+  KJ_REQUIRE(error != nullptr && !retire.discarded && !node->reserve(facet, first, 1));
+  KJ_REQUIRE(node->interrupted(root, first, 1) == old);
   disk.reads.clear();
-  disk.acceptFence = true;
-  auto proven = node->reconcile(old, disk).eagerlyEvaluate(nullptr);
-  auto late = node->reconcile(old, disk).eagerlyEvaluate(nullptr);
-  auto duplicate = node->reconcile(old, disk).eagerlyEvaluate(nullptr);
+  retire.acceptFence = true;
+  auto proven = node->reconcile(old, disk, retire).eagerlyEvaluate(nullptr);
+  auto late = node->reconcile(old, disk, retire).eagerlyEvaluate(nullptr);
+  auto duplicate = node->reconcile(old, disk, retire).eagerlyEvaluate(nullptr);
   wait.poll();
   KJ_REQUIRE(disk.reads.size() == 3);
   disk.reads[0]->fulfill();
   proven.wait(wait);
-  KJ_REQUIRE(disk.verified && disk.discarded == first && !node->reserve(root, first, 1));
+  KJ_REQUIRE(retire.verified && retire.discarded == first && !node->reserve(root, first, 1));
   Disk reopened;
-  RecoveredDatabase empty{0, 0, pageSize, 0, false, disk.discarded};
+  RecoveredDatabase empty{0, 0, pageSize, 0, false, retire.discarded};
   invalid([&]() {
     OwnerLog stale(root, record(1), empty, {}, limits, reopened, sums, *reopened.budget);
     auto reused = append(stale, writePage('b'));
@@ -633,12 +643,47 @@ void staleAbsence(kj::WaitScope& wait) {
   duplicate.wait(wait);
   KJ_REQUIRE(!node->reserve(facet, first, 1));
   Recovery fresh(current);
+  Retirement renew(fresh);
   fresh.quiet = true;
-  auto missing = node->reconcile(current, fresh).eagerlyEvaluate(nullptr);
+  auto missing = node->reconcile(current, fresh, renew).eagerlyEvaluate(nullptr);
   wait.poll();
   fresh.reads.at(0)->fulfill();
   missing.wait(wait);
   KJ_REQUIRE(bool(node->reserve(facet, first, recordSize)));
+}
+
+void retryVerification(kj::WaitScope& wait) {
+  auto node = makeNodeUploadBudget(recordSize);
+  {
+    Disk disk;
+    auto log = makeLog(disk, record(1), root, 0, limits, node.get());
+    auto reply = append(log, writePage());
+    disk.flushes.at(0)->reject(KJ_EXCEPTION(FAILED, "missing"));
+    KJ_REQUIRE(reply.wait(wait) == no);
+  }
+  auto check = node->interrupted(root, first, 1);
+  KJ_REQUIRE(bool(check));
+  Recovery disk(check);
+  Retirement retire(disk);
+  disk.quiet = true;
+  retire.imageValid = false;
+  auto answer = node->reconcile(check, disk, retire).eagerlyEvaluate(nullptr);
+  wait.poll();
+  disk.reads.at(0)->fulfill();
+  auto error = kj::runCatchingExceptions([&]() { answer.wait(wait); });
+  KJ_REQUIRE(error != nullptr && retire.invalidated && !retire.verified);
+  KJ_REQUIRE(!node->reserve(facet, first, 1));
+  auto retry = node->interrupted(root, first, 1);
+  KJ_REQUIRE(retry == check);
+  retire.imageValid = true;
+  auto second = node->reconcile(retry, disk, retire).eagerlyEvaluate(nullptr);
+  wait.poll();
+  disk.reads.at(1)->fulfill();
+  second.wait(wait);
+  KJ_REQUIRE(retire.verified && retire.invalidations == 2 && !node->interrupted(root, first, 1));
+  KJ_REQUIRE(!node->reserve(root, first, 1));
+  auto free = node->reserve(facet, first, recordSize);
+  KJ_REQUIRE(bool(free) && !node->reserve(root, nextTerm, 1));
 }
 
 void interruptedFlush(kj::WaitScope& wait) {
@@ -661,7 +706,8 @@ void interruptedFlush(kj::WaitScope& wait) {
       KJ_REQUIRE(!node->interrupted(facet, first, 1) && !node->interrupted(root, nextTerm, 1));
       KJ_REQUIRE(!node->interrupted(root, first, 2));
       Recovery recovery(check);
-      auto uncertain = node->reconcile(check, recovery).eagerlyEvaluate(nullptr);
+      Retirement retire(recovery);
+      auto uncertain = node->reconcile(check, recovery, retire).eagerlyEvaluate(nullptr);
       wait.poll();
       KJ_REQUIRE(recovery.reads.empty() && !node->reserve(facet, first, 1));
       // A queued disk write may still land after log teardown. Ensure
@@ -672,8 +718,8 @@ void interruptedFlush(kj::WaitScope& wait) {
       auto failure = kj::runCatchingExceptions([&]() { uncertain.wait(wait); });
       KJ_REQUIRE(failure != nullptr && !node->reserve(facet, first, 1));
       KJ_REQUIRE(node->interrupted(root, first, 1) == check);
-      auto answer = node->reconcile(check, recovery).eagerlyEvaluate(nullptr);
-      auto repeat = node->reconcile(check, recovery).eagerlyEvaluate(nullptr);
+      auto answer = node->reconcile(check, recovery, retire).eagerlyEvaluate(nullptr);
+      auto repeat = node->reconcile(check, recovery, retire).eagerlyEvaluate(nullptr);
       wait.poll();
       KJ_REQUIRE(recovery.reads.size() == 3);
       recovery.reads[1]->fulfill();
@@ -1334,6 +1380,7 @@ struct SuffixDisk final : SuffixRecovery {
   std::map<uint64_t, Commit> wal;
   std::optional<Term> discardTerm;
   bool known = false, conflict = false, loseReply = false, valid = false;
+  bool liveFacet = false;
   bool gated = false, retired = false;
   std::vector<Disk::Gate> gates;
   std::string order;
@@ -1358,12 +1405,12 @@ struct SuffixDisk final : SuffixRecovery {
           ? SuffixProof::RECOVERABLE : SuffixProof::PREDECESSOR_LOST;
     });
   }
-  kj::Promise<bool> prefixRecoverable(UnpublishedSuffix suffix) override {
-    return step(suffix, 'B').then([this]() {
+  kj::Promise<PrefixEvidence> retainedPrefix(UnpublishedSuffix suffix) override {
+    return step(suffix, 'B').then([this]() -> PrefixEvidence {
       for (uint64_t n = 1; n < expected.first; ++n) {
-        if (!local.contains(n) && !bucket.contains(n)) return false;
+        if (!local.contains(n) && !bucket.contains(n)) return {false, false};
       }
-      return true;
+      return {true, liveFacet};
     });
   }
   kj::Promise<void> invalidate(UnpublishedSuffix suffix) override {
@@ -1791,7 +1838,8 @@ struct RegistryDisk final : Disk {
 };
 
 void inspectedConflict(kj::WaitScope& wait) {
-  for (bool reattach : {false, true}) {
+  enum Reattach { NONE, ORDINARY, ATTESTED, SENT };
+  for (auto reattach : {NONE, ORDINARY, ATTESTED, SENT}) {
     auto node = makeNodeUploadBudget(recordSize);
     RegistryDisk::Registry registry;
     RegistryDisk old(registry);
@@ -1803,20 +1851,32 @@ void inspectedConflict(kj::WaitScope& wait) {
     auto check = node->interrupted(facet, first, 1);
     KJ_REQUIRE(bool(check));
     Recovery stale(check);
+    Retirement staleRetire(stale);
     stale.quiet = true;
-    auto late = node->reconcile(check, stale).eagerlyEvaluate(nullptr);
+    auto late = node->reconcile(check, stale, staleRetire).eagerlyEvaluate(nullptr);
     Recovery inspect(check);
+    Retirement inspected(inspect);
     inspect.quiet = true;
     inspect.bytes = recordSize;
-    auto answer = node->reconcile(check, inspect).eagerlyEvaluate(nullptr);
+    auto answer = node->reconcile(check, inspect, inspected).eagerlyEvaluate(nullptr);
     wait.poll();
     inspect.reads.at(0)->fulfill();
     answer.wait(wait);
     KJ_REQUIRE(!node->interrupted(facet, first, 1) && !node->reserve(root, first, 1));
-    if (reattach) node->recover(facet, first, 1, recordSize, false, RecoveryExposure::NEVER_EXPOSED);
+    if (reattach != NONE) node->recover(facet, first, 1, recordSize, false);
+    if (reattach == ATTESTED) {
+      node->recover(facet, first, 1, recordSize, false, RecoveryExposure::NEVER_EXPOSED);
+    }
+    if (reattach == SENT) {
+      node->recover(facet, first, 1, recordSize, false, RecoveryExposure::EXPOSED);
+      node->recover(facet, first, 1, recordSize, false);
+      invalid([&]() {
+        node->recover(facet, first, 1, recordSize, false, RecoveryExposure::NEVER_EXPOSED);
+      });
+    }
     stale.reads.at(0)->fulfill();
     late.wait(wait);
-    KJ_REQUIRE(!stale.invalidated && !node->reserve(root, first, 1));
+    KJ_REQUIRE(!staleRetire.invalidated && !node->reserve(root, first, 1));
     SuffixDisk disk({facet, first, 1, 1});
     disk.local.insert(1);
     disk.known = disk.valid = true;
@@ -1824,8 +1884,54 @@ void inspectedConflict(kj::WaitScope& wait) {
     KJ_REQUIRE(registry.entries.empty());
     registry.entries.emplace(facet.number, RegistryDisk::Binding{4, "child"});
     disk.conflict = registry.entries.at(facet.number) != old.wanted;
+    if (reattach == SENT) {
+      KJ_REQUIRE(!node->discardSuffix(disk.expected, disk).wait(wait));
+      KJ_REQUIRE(!disk.retired && !node->reserve(root, first, 1));
+      continue;
+    }
     KJ_REQUIRE(node->discardSuffix(disk.expected, disk).wait(wait));
     KJ_REQUIRE(disk.local.empty() && bool(node->reserve(root, first, recordSize)));
+  }
+}
+
+void retainFacetPrefix(kj::WaitScope& wait) {
+  for (bool won : {false, true}) {
+    RegistryDisk::Registry registry;
+    RegistryDisk owner(registry);
+    owner.holdRegistration = true;
+    auto node = makeNodeUploadBudget(2 * recordSize);
+    {
+      auto log = makeLog(owner, record(1), facet, 0, limits, node.get());
+      auto a = append(log, writePage());
+      auto b = append(log, writePage('b'));
+      owner.land(0, wait);
+      owner.flushes.at(1)->reject(KJ_EXCEPTION(FAILED, "second record missing"));
+      KJ_REQUIRE(b.wait(wait) == no && !a.poll(wait) && log.unuploaded(0, 2).empty());
+    }
+    SuffixDisk recovery({facet, first, 2, 2});
+    recovery.known = recovery.valid = true;
+    recovery.local.insert(1);
+    KJ_REQUIRE(!node->discardSuffix(recovery.expected, recovery).wait(wait));
+    KJ_REQUIRE(!recovery.retired && !node->reserve(root, first, 1));
+    registry.entries.emplace(8, won ? owner.wanted : RegistryDisk::Binding{4, "child"});
+    recovery.liveFacet = owner.live(facet);
+    recovery.conflict = registry.entries.at(8) != owner.wanted;
+    if (!won) {
+      KJ_REQUIRE(!node->discardSuffix(recovery.expected, recovery).wait(wait));
+      // Contradictory evidence must not leave a prefix under the winner.
+      recovery.liveFacet = true;
+      KJ_REQUIRE(!node->discardSuffix(recovery.expected, recovery).wait(wait));
+      recovery.liveFacet = false;
+      recovery.expected.first = 1;
+    }
+    KJ_REQUIRE(node->discardSuffix(recovery.expected, recovery).wait(wait));
+    KJ_REQUIRE(recovery.local.contains(1) == won && !node->reserve(facet, first, 1));
+    {
+      auto available = node->reserve(root, first, won ? recordSize : 2 * recordSize);
+      KJ_REQUIRE(bool(available) && !node->reserve(root, first, 1));
+    }
+    if (won) node->covered(file(facet, first, 1));
+    KJ_REQUIRE(bool(node->reserve(root, first, 2 * recordSize)));
   }
 }
 
@@ -2441,6 +2547,8 @@ int main() {
   retryAndFence(wait);
   locateBoundary(wait);
   inspectedConflict(wait);
+  retainFacetPrefix(wait);
+  retryVerification(wait);
   neverDiscardExposed(wait);
   suffixAfterHole(wait);
   restartSuffix(wait);
