@@ -2967,7 +2967,8 @@ fixtureRun: try {
     if (events) {
       assert.deepEqual(await request('/first?roundTrip'),
         {order: ['begin', 'nested', 'end'], instance: initial.instance});
-      const drained = await waitForAdmission(socketPath, 0);
+      // The RPC reply can arrive before the last admission credits return.
+      const drained = await waitForAdmission(socketPath, 0, 0, { running: 0 });
       assert.equal(drained.running, 0);
       assert.equal(drained.waitingBytes, 0);
     }
