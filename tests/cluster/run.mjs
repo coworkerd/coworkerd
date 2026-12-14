@@ -3,6 +3,7 @@ import { nativeSessionWorkingSet } from './native-session-working-set.mjs';
 import assert from 'node:assert/strict';
 import {outboundWorkerMeasure, outboundMeasureOptions} from './outbound-worker-measure.mjs';
 import {durableBackgroundLifetime, durableBackgroundOptions} from './durable-background-lifetime.mjs';
+import { existsSync, realpathSync } from 'node:fs';
 import { mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -554,7 +555,8 @@ function defaultSuites() {
       { routes: ['home-peer'] },
     ].map(({ routes, singleNode = false, ingressPlacement = false }) => ({
       selected: routes.map(route =>
-        [`websocket-maximum-message-${route}`, cluster => webSocketMaximumMessage(cluster, route)]),
+        [`websocket-maximum-message-${route}`,
+          (cluster, fixture) => webSocketMaximumMessage(cluster, route, fixture)]),
       options: {
         singleNode,
         // The default child budget scales with node memory. Keep room for the
@@ -716,7 +718,7 @@ function defaultSuites() {
   ];
 }
 
-async function main(args) {
+export async function main(args, executeSuite = runSuite) {
   process.env.COWORKERD_TEST_SOCKET_HANDOFF_COMMIT ??= '1';
   process.env.COWORKERD_TEST_SOCKET_HANDOFF_LATE ??= '1';
   process.env.COWORKERD_TEST_SOCKET_HANDOFF_PEER ??= '1';
@@ -852,8 +854,11 @@ async function main(args) {
   if (list) return console.log(selectedNames.join('\n'));
 
   const controller = new AbortController();
+  const handlers = new Map();
   for (const signal of ['SIGTERM', 'SIGINT']) {
-    process.once(signal, () => controller.abort(new Error(`Interrupted by ${signal}`)));
+    const abort = () => controller.abort(new Error(`Interrupted by ${signal}`));
+    handlers.set(signal, abort);
+    process.once(signal, abort);
   }
   const start = performance.now();
   const kernel = resolve(kernelDirectory);
@@ -862,16 +867,24 @@ async function main(args) {
     if (shard) console.log(`Cluster shard ${shard}: ${selectedNames.join(', ')}`);
     for (const { selected, options } of suites) {
       controller.signal.throwIfAborted();
-      failed += await runSuite(selected, kernel, controller.signal, options);
+      failed += await executeSuite(selected, kernel, controller.signal, options);
     }
     console.log(`${selectedNames.length} executed, ${failed} failed`);
   } finally {
+    for (const [signal, abort] of handlers) process.off(signal, abort);
     console.log(`Cluster run including setup and cleanup: ${((performance.now() - start) / 1000).toFixed(1)} s`);
   }
   if (failed) process.exitCode = 1;
 }
 
-main(process.argv.slice(2)).catch(error => {
-  console.error(error.stack);
-  process.exitCode = 1;
-});
+// Older Node 22 releases lack import.meta.main. The command path may
+// include a symlink even when the loader has resolved the module path.
+const entry = process.argv[1];
+const isMain = import.meta.main ??
+  (entry && existsSync(entry) && realpathSync(entry) === realpathSync(import.meta.filename));
+if (isMain) {
+  main(process.argv.slice(2)).catch(error => {
+    console.error(error.stack);
+    process.exitCode = 1;
+  });
+}
