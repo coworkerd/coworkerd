@@ -536,6 +536,9 @@ A node holds the tenants it serves, not all tenants.
 A forwarded call carries the [version lock table](cluster-state.md#5-one-call-tree-sees-one-deployment-state)
 for the whole call tree. Even if the receiving manifest lacks the root
 Worker or a binding target, use its locked definition and verify its hash.
+The lock selects the definition. Fetch it under the section 4 key
+`tenants/<tenant id>/definitions/<hash>`. Never try the old shared
+`definitions/` prefix.
 Do not install the missing Worker in the manifest. Refuse an incomplete
 lock table, a conflicting label or an unavailable required secret before
 dispatch.
@@ -577,10 +580,6 @@ Only the internal tool changes the system tenant's manifest.
   path segment is the tenant id; on any other hostname the claim decides (section 5). Then the node reads that
   tenant's manifest, definitions and code. The result is cached; so is "not found", with an expiry. The cache is
   bounded.
-- For a forwarded call, follow the [version lock table](cluster-state.md#5-one-call-tree-sees-one-deployment-state)
-  to choose the definition. Use the key in section 4 to fetch it,
-  `tenants/<tenant id>/definitions/<hash>`, even if the Worker is missing
-  from the receiving manifest. Never try the old shared `definitions/` prefix.
 - Pin a tenant in the cache while the node owns any of its shards.
   For a live class namespace, treat the class as paused unless the
   Worker's active version has code and declares the class. An assets-only
@@ -593,11 +592,19 @@ Only the internal tool changes the system tenant's manifest.
   recheck the active class, namespace and term before dispatch. Never
   acquire a shard of a deleting namespace or a restoring database.
 - Cache hits and callers joining an existing load spend no miss allowance.
-  If a new tenant id needs a slot and none is available or evictable,
-  return HTTP 503 with `CACHE_FULL`, `retryable: true` and
+  Check tenant capacity only when a new slot is known to be needed.
+  If a lookup starts with a tenant id that needs a slot and none is
+  available or evictable, return HTTP 503 with `CACHE_FULL`, `retryable: true` and
   `dispatched: false` before reading the store or charging a miss.
   This takes precedence even when the node's miss allowance is exhausted.
   Free a slot and retry in the same exhausted window to get `MISS_LIMIT`.
+- A new cold hostname lookup can lead to a resident tenant even when
+  every tenant slot is pinned. With no miss allowance left, return
+  `MISS_LIMIT` before any read. Otherwise spend one reservation to resolve
+  the claim and manifest under section 5. A resident owner can serve
+  without a new slot. If the confirmed owner needs a slot and none is
+  available or evictable, return `CACHE_FULL` before dispatch. Neither
+  charge a second reservation nor refund the first.
 - Each admitted cold lookup, including one for an existing tenant, draws
   on the node's miss allowance. With room in the cache and two lookups left,
   start a load for A, join it while its read waits, then load B. B gets
@@ -777,6 +784,15 @@ After the namespace checks and before authorizing a copy, read the live
 manifest under section 5 and verify the same reservation again. Activation
 can leave the registration intact while the node still holds an older
 revision and the change notice has yet to arrive.
+
+Activation ends permission to start copying. Before publishing activation,
+prevent older attempts from starting new writes to the destination. If a
+retry overlaps a copy already writing, activation waits for those writes
+to settle or be fenced so they can no longer affect the destination.
+A successful section 5 read alone cannot exclude a later activation.
+If another writer activates after that read but before the copy starts,
+match the live receipt and return without copying. Preserve any writes
+made to the active database.
 
 For a pending reservation, check first for a complete, verified copy. If copying
 still needs source data, resume only at the recorded bookmark. If that history is
