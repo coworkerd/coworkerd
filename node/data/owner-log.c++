@@ -151,7 +151,7 @@ class UploadBudget final : public NodeUploadBudget {
   struct Account {
     std::map<uint64_t, Debit> charges;
     uint64_t confirmed = 0, highWater = 0;
-    uint64_t frozenFrom = 0;
+    uint64_t frozenFrom = 0, reservations = 0;
     Check check = Check::NONE;
     bool sealed = false, deleted = false, fencePending = false;
 
@@ -160,6 +160,7 @@ class UploadBudget final : public NodeUploadBudget {
     bool retired(uint64_t n) const { return deleted || (frozenFrom && n >= frozenFrom); }
     bool frozen(uint64_t n) const { return deleting() || retired(n); }
     bool closed() const { return checking() || fencePending || deleted || frozenFrom; }
+    bool unused() const { return !reservations && charges.empty() && !closed(); }
     bool unpublished(uint64_t first, uint64_t last) const {
       if (!first || first > last || highWater != last || confirmed >= first) return false;
       auto pos = charges.lower_bound(first);
@@ -184,6 +185,9 @@ class UploadBudget final : public NodeUploadBudget {
       std::lock_guard lock(node.mutex);
       if (!number) {
         node.used -= bytes;
+        auto it = node.accounts.find(id);
+        --it->second.reservations;
+        if (it->second.unused()) node.accounts.erase(it);
       } else if (auto it = node.accounts.find(id); it != node.accounts.end()) {
         auto pos = it->second.charges.find(number);
         if (pos != it->second.charges.end()) {
@@ -195,11 +199,15 @@ class UploadBudget final : public NodeUploadBudget {
     void commit(uint64_t n, std::optional<uint64_t> recordBytes) override {
       auto actual = recordBytes.value_or(bytes);
       std::lock_guard lock(node.mutex);
-      auto& account = node.accounts[id];
-      if (number || !n || actual > bytes || account.closed() ||
+      if (number) throw std::invalid_argument("upload reservation already consumed");
+      auto& account = node.accounts.at(id);
+      // Fencing stops new admissions. A previously issued ticket can
+      // still represent a committed SQLite write awaiting its callback.
+      if (!n || actual > bytes || account.deleted || account.frozenFrom ||
           !account.charges.emplace(n, Debit{actual}).second) {
         throw std::invalid_argument("invalid upload reservation or position");
       }
+      --account.reservations;
       account.highWater = std::max(account.highWater, n);
       node.used -= bytes - actual;
       number = n;
@@ -226,8 +234,10 @@ public:
     std::lock_guard lock(mutex);
     if (used >= limit || bytes > limit - used) return nullptr;
     auto id = stream(db, term);
-    if (auto it = accounts.find(id); it != accounts.end() && it->second.closed()) return nullptr;
+    auto& account = accounts[id];
+    if (account.closed()) return nullptr;
     auto hold = std::make_unique<Hold>(*this, std::move(id), bytes);
+    ++account.reservations;
     used += bytes;
     return hold;
   }
@@ -262,7 +272,7 @@ public:
         pos = bytes.erase(pos);
       }
     }
-    if (bytes.empty() && !it->second.closed()) accounts.erase(it);
+    if (account.unused()) accounts.erase(it);
   }
 
   void recover(const Database& db, Term term, uint64_t number, uint64_t bytes, bool confirmed,
@@ -389,10 +399,11 @@ public:
     {
       std::lock_guard lock(mutex);
       auto it = accounts.find(id);
-      if (it == accounts.end() || it->second.checking() || it->second.charges.empty()) co_return false;
-      target.through = it->second.highWater;
-      it->second.check = Check::DELETION;
-      it->second.fencePending = true;
+      if (it == accounts.end() || it->second.checking()) co_return false;
+      auto& account = it->second;
+      if (account.charges.empty() && !account.reservations && !account.fencePending) co_return false;
+      account.check = Check::DELETION;
+      account.fencePending = true;
     }
     auto finish = kj::defer([&]() {
       std::lock_guard lock(mutex);
@@ -413,12 +424,16 @@ public:
           }
         }
       }
-      if (account.charges.empty() && !account.closed()) accounts.erase(it);
+      if (account.unused()) accounts.erase(it);
     });
-    co_await recovery.fence(target);
+    co_await recovery.fence(target.database, term);
     {
       std::lock_guard lock(mutex);
-      accounts.at(id).fencePending = false;
+      auto& account = accounts.at(id);
+      if (account.reservations) co_return false;
+      account.fencePending = false;
+      if (account.charges.empty()) co_return false;
+      target.through = account.highWater;
     }
     auto proof = co_await recovery.prove(target);
     if (auto mark = std::get_if<FacetKey>(&proof)) {
@@ -453,7 +468,7 @@ private:
       auto it = accounts.find(id);
       if (it == accounts.end()) co_return false;
       auto& account = it->second;
-      if (account.deleted || account.fencePending || account.checking() ||
+      if (account.deleted || account.fencePending || account.checking() || account.reservations ||
           (account.sealed && account.frozenFrom != suffix.first) ||
           !account.unpublished(suffix.first, suffix.last)) co_return false;
       if (check && account.charges.at(suffix.first).check != check) co_return false;

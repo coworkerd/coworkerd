@@ -177,9 +177,11 @@ using DeletionProof = std::variant<std::monostate, FacetKey, NamespaceDeletion>;
 class DeletionRecovery {
 public:
   virtual ~DeletionRecovery() = default;
-  // Stop admission, settle or exclude all writes, sends and uploads and
-  // end outstanding borrows. No live log may publish under this identity.
-  virtual kj::Promise<void> fence(DeletedStream) = 0;
+  // New reservations are blocked. Stop the log and let admitted callbacks
+  // commit or roll back. Settle or exclude all writes, sends and uploads
+  // and end outstanding borrows. No live log may publish under this
+  // identity. Only then can the budget fix the endpoint for prove().
+  virtual kj::Promise<void> fence(Database, Term) = 0;
   // Return verified permanent evidence for this exact number or namespace.
   // On restart an unfinished settlement can supply its persisted proof.
   virtual kj::Promise<DeletionProof> prove(DeletedStream) = 0;

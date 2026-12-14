@@ -2274,8 +2274,8 @@ struct Settlement final : DeletionRecovery {
   bool borrowed = false, failRead = false;
 
   explicit Settlement(DeletedStream expected): expected(expected) {}
-  kj::Promise<void> fence(DeletedStream stream) override {
-    KJ_REQUIRE(stream == expected);
+  kj::Promise<void> fence(Database db, Term term) override {
+    KJ_REQUIRE(db == expected.database && term == expected.term);
     order += 'F';
     if (!borrowed) return kj::READY_NOW;
     auto pair = kj::newPromiseAndFulfiller<void>();
@@ -2301,6 +2301,66 @@ struct Settlement final : DeletionRecovery {
     return kj::mv(pair.promise);
   }
 };
+
+void admittedDuringDeletion(kj::WaitScope& wait) {
+  Database other = root;
+  other.object.namespaceId.assign(64, 'c');
+  for (bool deleted : {false, true}) {
+    auto node = makeNodeUploadBudget(3 * recordSize);
+    Disk disk;
+    auto log = makeLog(disk, record(1), facet, 0, limits, node.get());
+    auto a = append(log, writePage());
+    disk.land(0, wait);
+    KJ_REQUIRE(a.wait(wait) == yes);
+    auto ticket = std::get<Ticket>(log.reserve(recordSize));
+    Settlement check({facet, first, 2});
+    check.borrowed = true;
+    check.observed = FacetKey{facet, deleted};
+    auto result = node->settleDeleted(facet, first, check).eagerlyEvaluate(nullptr);
+    wait.poll();
+    KJ_REQUIRE(check.order == "F" && !canAdmit(log, recordSize));
+    log.stopConfirming();
+    // SQLite committed before the fence. Its callback still owes a WAL
+    // record even though the log can no longer issue a positive reply.
+    auto b = log.append(std::move(ticket), writePage('b'), 100);
+    KJ_REQUIRE(b.wait(wait) == no && disk.flushes.size() == 2 && disk.local.back().number == 2);
+    disk.land(1, wait);
+    auto spare = node->reserve(other, first, recordSize);
+    KJ_REQUIRE(bool(spare) && !node->reserve(other, first, 1) && !check.persisted);
+    check.borrows.back()->fulfill();
+    KJ_REQUIRE(result.wait(wait) == deleted && check.persisted.has_value() == deleted);
+    if (deleted) {
+      KJ_REQUIRE(check.persisted->stream.through == 2 && !node->reserve(facet, first, 1));
+    } else {
+      KJ_REQUIRE(log.unuploaded(0, 2).size() == 2 && !node->reserve(other, first, 1));
+      log.uploaded(file(facet, first, 2));
+      KJ_REQUIRE(log.drained());
+    }
+    auto restored = node->reserve(other, first, 2 * recordSize);
+    KJ_REQUIRE(bool(restored) && !node->reserve(other, first, 1));
+  }
+}
+
+void prematureFence(kj::WaitScope& wait) {
+  for (bool rollback : {false, true}) {
+    auto node = makeNodeUploadBudget(2 * recordSize);
+    auto ticket = node->reserve(facet, first, recordSize);
+    Settlement check({facet, first, 1});
+    check.observed = FacetKey{facet, true};
+    // The adapter incorrectly returns while the first ticket is still
+    // outstanding. Keep admission closed until a complete fence retries.
+    KJ_REQUIRE(!node->settleDeleted(facet, first, check).wait(wait));
+    KJ_REQUIRE(check.order == "F" && !node->reserve(facet, first, 1));
+    if (!rollback) {
+      ticket->commit(1);
+      ticket->flushed();
+    }
+    ticket.reset();
+    KJ_REQUIRE(node->settleDeleted(facet, first, check).wait(wait) == !rollback);
+    KJ_REQUIRE(check.order == (rollback ? "FF" : "FFPS"));
+    KJ_REQUIRE(bool(node->reserve(root, nextTerm, 2 * recordSize)));
+  }
+}
 
 void coverageDuringDeletion(kj::WaitScope& wait) {
   Database other = root;
@@ -3017,6 +3077,8 @@ void limitsAndTimeouts(kj::WaitScope& wait) {
 int main() {
   kj::EventLoop loop;
   kj::WaitScope wait(loop);
+  admittedDuringDeletion(wait);
+  prematureFence(wait);
   coverageDuringDeletion(wait);
   localPrefix(wait, root, false);
   localPrefix(wait, facet, false);
