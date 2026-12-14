@@ -993,7 +993,9 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
         // A durable trim may have removed this row from the scoped
         // journal even though its reply is still in flight.
         auto row = io.lookup(id.position(0));
-        if (row && row->firstRetained) return true;
+        // Deleted scopes also enumerate metadata-only rows so that a
+        // scoped scan would join the same discard.
+        if (row && (row->firstRetained || stream.deleted || !live(shard.namespaceId))) return true;
       }
     }
     return false;
@@ -1003,6 +1005,7 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
     // A restarted departure has no in-memory retry keys. A fence and
     // retained frames are the durable work list. Look past a stalled
     // departure page without reading WAL or staging another global drain.
+    std::exception_ptr failure;
     size_t remaining = 16;
     while (remaining && unfinished.size() < limits.pendingScopes) {
       auto limit = uint32_t(std::min(remaining, limits.pendingScopes - unfinished.size()));
@@ -1014,15 +1017,22 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
         auto key = fence(shard, pos.term);
         // A scoped drain starts at its first row. Even a later database
         // of A must not reserve the last slot to join A's stalled create.
-        if (!unfinished.contains(key) && !draining(shard, pos.term) && io.fenced(shard, pos.term))
-          tasks.add(requestFinish(shard, pos.term));
+        try {
+          if (!unfinished.contains(key) && io.fenced(shard, pos.term) && !draining(shard, pos.term))
+            tasks.add(requestFinish(shard, pos.term));
+        } catch (...) {
+          // Preserve the failed scope for a later pass. An independent
+          // refusal further along this cursor can still make progress.
+          if (!failure) failure = std::current_exception();
+        }
       }
       // Save the exact continuation even if this batch had no fences.
       // Limit the metadata work per tick as well as the active drains.
       departureCursor = std::move(page.next);
       remaining -= page.positions.size();
-      if (departureCursor.empty() || page.positions.empty()) return;
+      if (departureCursor.empty() || page.positions.empty()) break;
     }
+    if (failure) std::rethrow_exception(failure);
   }
 
   void retryUploads() {

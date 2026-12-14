@@ -183,6 +183,7 @@ struct Fake final: PartnerIO, TestCodec {
   std::optional<std::pair<FileKey, std::string>> delayedCreate;
   bool failFlush = false, failCreate = false, failEvidence = false, failFence = false;
   bool full = false, lookupFails = false, expireDuringReplay = false;
+  std::optional<Database> unreadable;
   mutable bool live = true;
   bool expireDuringNamespaceRead = false;
   std::optional<uint32_t> missingDatabase;
@@ -349,6 +350,7 @@ struct Fake final: PartnerIO, TestCodec {
   std::optional<PartnerRecovery> lookup(const PartnerPosition& pos) const override {
     ++lookups;
     KJ_REQUIRE(!lookupFails);
+    KJ_REQUIRE(unreadable != pos.database, "unreadable partner position");
     auto it = rows.find(key(pos));
     if (it == rows.end()) return {};
     return streams.at(it->second);
@@ -361,16 +363,18 @@ struct Fake final: PartnerIO, TestCodec {
     if (beforeScan) beforeScan();
     ++recoveryPages;
     auto entries = &active;
-    if (scope) {
-      auto it = pending.find({scope->first.namespaceId, scope->first.number, scope->second});
-      if (it == pending.end()) return {};
-      entries = &it->second;
-    }
     std::set<size_t> obsolete;
-    if (status != PartnerNamespace::REGISTERED && !scope) {
-      obsolete = active;
+    std::optional<Scope> filter;
+    if (scope) {
+      filter.emplace(scope->first.namespaceId, scope->first.number, scope->second);
+      auto it = pending.find(*filter);
+      entries = it == pending.end() ? &obsolete : &it->second;
+    }
+    if (status != PartnerNamespace::REGISTERED && (!scope || scope->first.namespaceId == shard.namespaceId)) {
+      if (entries != &obsolete) obsolete = *entries;
       for (auto& [k, index] : rows) {
-        if (std::get<0>(std::get<0>(k)) == shard.namespaceId) obsolete.insert(index);
+        auto& key = std::get<0>(k);
+        if (std::get<0>(key) == shard.namespaceId && (!filter || key == *filter)) obsolete.insert(index);
       }
       entries = &obsolete;
     }
@@ -1080,6 +1084,51 @@ void discoveryAfterDurableTrim(kj::WaitScope& wait) {
   io.create.release();
   leaving.wait(wait);
   KJ_REQUIRE(io.durable.empty() && io.bucket.size() == 2);
+}
+
+void discoveryPastBlockedScope(kj::WaitScope& wait) {
+  for (bool deleted : {false, true}) {
+    Fake io;
+    io.pageSizeLimit = 1;
+    io.closed = true;
+    io.fences = {{shard, old}, {tenantB, old}};
+    auto object = onShard(tenantB.number);
+    object.namespaceId = tenantB.namespaceId;
+    Record b{1, {object, 0}, old, tenantB.number};
+    for (auto& r : {Record{1}, b})
+      io.save({r.database, r.shardNumber, old, 1, 0, r.post, {100, pageSize, r.frames}});
+    PartnerLimits limits;
+    limits.pendingScopes = 1;
+    PartnerLog log("peer", io, 30000, io.limit, io, limits);
+    if (deleted) {
+      log.uploaded({db, shard.number, old, 1}, 1).wait(wait);
+      io.status = PartnerNamespace::MARKED_DELETED;
+      auto page = io.recover(PartnerScope{shard, old}, {}, 1);
+      KJ_REQUIRE(page.positions.size() == 1 && !page.positions.front().firstRetained);
+      io.discardGate.hold = true;
+    } else {
+      io.create.hold = true;
+    }
+    auto leaving = log.leavePermanently();
+    KJ_REQUIRE(!leaving.poll(wait));
+    if (deleted) {
+      KJ_REQUIRE(io.discardGate.waiting.size() == 1);
+      log.tick(2).wait(wait);
+    } else {
+      KJ_REQUIRE(io.create.waiting.size() == 1);
+      io.create.hold = false;
+      io.unreadable = db;
+      fails(log.tick(2), wait, "unreadable partner position");
+    }
+    wait.poll();
+    KJ_REQUIRE(!leaving.poll(wait) && !log.activity().pendingScopes);
+    KJ_REQUIRE(io.bucket.size() == 1 && io.bucket.front().first.database == b.database);
+    io.unreadable.reset();
+    io.create.release();
+    io.discardGate.release();
+    leaving.wait(wait);
+    KJ_REQUIRE(io.durable.empty() && io.discards == unsigned(deleted));
+  }
 }
 
 void resumeBeyondFirstBatch(kj::WaitScope& wait) {
@@ -3452,6 +3501,7 @@ int main() {
   restartedScopedRetry(wait);
   oneDiscoverySlot(wait);
   discoveryAfterDurableTrim(wait);
+  discoveryPastBlockedScope(wait);
   resumeBeyondFirstBatch(wait);
   boundedScopes(wait);
   canceledFinish(wait);
