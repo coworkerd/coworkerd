@@ -1,6 +1,7 @@
 #pragma once
 
 #include "tenant-inventory.h"
+#include "state/usage-retention.h"
 
 #include <algorithm>
 #include <iterator>
@@ -9,8 +10,19 @@
 #include <stdexcept>
 #include <tuple>
 #include <utility>
+#include <variant>
 
 namespace coworkerd::control {
+
+// Keep the evidence independently of node membership through retention.
+// Only a verified guarantee covering every acknowledged write allows the
+// ordered case. Otherwise supply the durable acknowledged total.
+struct LegacyUsageProof {
+  struct OrderedPublication {};
+  state::HourlyUsageKey key;
+  std::string tenant;
+  std::variant<std::monostate, OrderedPublication, UsageCounts> evidence;
+};
 
 // One source per inventory operation. Discard it on failure. The reader
 // supplies §5 reads and each maintenance job owns its inner scans. Bind
@@ -24,7 +36,8 @@ public:
   // than the budget in a single hour, fail that query without a partial
   // answer. A tenant-scoped read needs just one slot per node-hour.
   // In addition to the selection and its output, hold one input page
-  // or one authoritative reread, and two S1 continuation histories.
+  // or one authoritative reread, one proof and two S1 continuation
+  // histories. Release the raw scan before listing retention markers.
   BucketInventory(Storage& storage, Reader& reader, Jobs& jobs, size_t usageSlots = 65536)
       : storage(storage), reader(reader), jobs(jobs), usageSlots(usageSlots) {}
   KJ_DISALLOW_COPY_AND_MOVE(BucketInventory);
@@ -69,6 +82,7 @@ public:
       }
       token = std::move(page->next);
     } while (!token.empty());
+    raw = {};
 
     UsagePage result;
     if (!batch.deferred.empty()) result.continuation = batch.selected.rbegin()->first;
@@ -92,16 +106,34 @@ public:
       }
     }
 
-    // A sweep can seal an earlier hour during any page or exact read.
-    // Check the durable bound after the last await, including for departed
-    // nodes. An unknown bound must fail the page before any counts escape.
+    // Proof lookups can themselves cross a sweep. Collect them before
+    // checking retention. Missing proof matters only for a retained hour.
+    for (auto& [name, hour]: batch.selected) {
+      for (auto& [tenant, best]: hour.tenants) {
+        if (best.revision || best.conflict) continue;
+        auto proof = co_await storage.legacyProof(hour.key, tenant);
+        if (!proof || proof->key != hour.key || proof->tenant != tenant) continue;
+        auto total = std::get_if<UsageCounts>(&proof->evidence);
+        best.proven = std::holds_alternative<LegacyUsageProof::OrderedPublication>(proof->evidence) ||
+            (total && UsageBatch::same(*total, best.counts));
+      }
+    }
+
+    // Keys group a node's hours together. Await one complete marker
+    // listing per node, even after retirement. An incomplete check
+    // rejects the entire page before the summing visitor sees a count.
+    state::UsageRetention retention(storage.usageObjects());
+    std::string node, cutoff;
     for (const auto& [name, hour]: batch.selected) {
-      if (expired(hour.key.nodeId, hour.key.hour)) continue;
+      if (node != hour.key.nodeId) {
+        node = hour.key.nodeId;
+        cutoff = co_await retention.read(node);
+      }
+      if (hour.key.hour < cutoff) continue;
       NodeUsageHour resolved{hour.key.nodeId, hour.key.hour, 0, {}};
       for (const auto& [tenant, best]: hour.tenants) {
         requireStorage(!best.conflict, "unresolved usage tie");
-        requireStorage(best.revision || storage.confirmsLegacy(hour.key, tenant, best.counts),
-            "unproven usage baseline");
+        requireStorage(best.revision || best.proven, "unproven usage baseline");
         resolved.updatedAtUnixMs = std::max(resolved.updatedAtUnixMs, best.time);
         resolved.tenants.emplace(tenant, best.counts);
       }
@@ -176,17 +208,10 @@ private:
     }
   }
 
-  bool expired(const std::string& node, const std::string& hour) {
-    auto cutoff = storage.sealedBefore(node);
-    if (cutoff.empty()) return false;
-    usageName({node, cutoff});
-    return hour < cutoff;
-  }
-
   struct Observation {
     uint64_t revision, time;
     UsageCounts counts;
-    bool conflict = false;
+    bool conflict = false, proven = false;
   };
   struct Hour {
     state::HourlyUsageKey key;

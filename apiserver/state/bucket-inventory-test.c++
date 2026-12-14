@@ -59,6 +59,10 @@ struct Store {
   std::string sealed, sealOnRead;
   std::function<void()> beforeNextPage, beforeBound;
   std::string unproven;
+  std::optional<LegacyUsageProof> proof;
+  std::vector<std::string> proofs, bounds;
+  std::string sealOnProof;
+  std::function<kj::Promise<ObjectListingPage>(std::string, uint32_t, std::string)> lookup;
   std::map<std::string, CodeObject> objects;
   std::vector<std::string> reads, visits, work;
   std::vector<ManifestKey> hints;
@@ -88,17 +92,26 @@ struct Store {
     if (!token.empty() && beforeNextPage) beforeNextPage();
     co_return hours.at(token);
   }
-  std::string sealedBefore(const std::string& node) {
+  Store& usageObjects() { return *this; }
+  kj::Promise<ObjectListingPage> listPage(std::string prefix, uint32_t limit, std::string token) {
+    bounds.push_back(prefix);
     if (beforeBound) beforeBound();
-    return node == "departed" ? sealed : std::string{};
+    if (lookup) co_return co_await lookup(std::move(prefix), limit, std::move(token));
+    ObjectListingPage page;
+    if (prefix == usageRetentionPrefix("departed") && !sealed.empty()) page.objects.push_back({prefix + sealed});
+    co_return page;
   }
   kj::Promise<std::optional<NodeUsageHour>> exactUsage(HourlyUsageKey key) {
     if (key.hour == sealOnRead) sealed = sealOnRead;
     rereads.push_back(std::move(key));
     co_return exact;
   }
-  bool confirmsLegacy(const HourlyUsageKey&, const std::string& id, const UsageCounts&) {
-    return id != unproven;
+  kj::Promise<std::optional<LegacyUsageProof>> legacyProof(HourlyUsageKey key, std::string id) {
+    proofs.push_back(id);
+    if (!sealOnProof.empty()) sealed = sealOnProof;
+    if (id == unproven) co_return std::nullopt;
+    if (id == "x" && proof) co_return proof;
+    co_return LegacyUsageProof{std::move(key), std::move(id), LegacyUsageProof::OrderedPublication{}};
   }
   kj::Promise<void> checkWriter() {
     ++checks;
@@ -200,6 +213,8 @@ void usage(kj::WaitScope& wait) {
     sums.clear();
     s.visits.clear();
     s.rereads.clear();
+    s.proofs.clear();
+    s.bounds.clear();
     s.expected = filter;
     Pass pass(s);
     InventoryAccess who = filter ? InventoryAccess(TenantScope{*filter}) : InventoryAccess(InventoryAdmin{});
@@ -226,10 +241,42 @@ void usage(kj::WaitScope& wait) {
       }
       read();
       check(delivered == 1 && sums == Totals{{"x", 7}, {"y", 4}}, "summed absolute replacements");
+      check(s.proofs == std::vector<std::string>{"y"}, "wrong legacy proof scope");
       read("x");
       check(delivered == 1 && sums == Totals{{"x", 7}}, "filtered replacement");
     }
   } while (std::next_permutation(order.begin(), order.end()));
+
+  // An old 5 landed after acknowledgement of 7. Retirement removed the
+  // writer, not its independent record. Never infer proof from the GET.
+  s.hours = {{"", {{old}, {}, ""}}};
+  s.proof = LegacyUsageProof{{"departed", h}, "x", UsageCounts{7}};
+  read({}, true);
+  s.proof->evidence = UsageCounts{5};
+  read();
+  check(sums == Totals{{"x", 5}, {"y", 4}}, "ignored matching acknowledged total");
+  for (auto proof: {LegacyUsageProof{{"other", h}, "x", UsageCounts{5}},
+      LegacyUsageProof{{"departed", next}, "x", UsageCounts{5}},
+      LegacyUsageProof{{"departed", h}, "y", UsageCounts{5}},
+      LegacyUsageProof{{"departed", h}, "x", UsageCounts{5, 1}},
+      LegacyUsageProof{{"departed", h}, "x", {}}}) {
+    s.proof = proof;
+    read({}, true);
+  }
+  s.proof.reset();
+  s.unproven = "x";
+  read({}, true);
+  s.sealOnProof = next;
+  read();
+  check(!delivered && s.proofs.size() == 2, "checked expiry before proof");
+  s.sealOnProof.clear();
+  s.sealed = h;
+  s.hours[""].rows = {higher};
+  s.unproven = "y";
+  read({}, true);
+  read("x");
+  check(sums == Totals{{"x", 7}} && s.proofs.empty(), "replacement required unrelated proof");
+  s.unproven.clear();
 
   // The first page returned X=6. A sweep seals the hour and removes
   // X=7 before the second page. Neither X=6 nor legacy Y=4 may escape.
@@ -343,6 +390,163 @@ void usage(kj::WaitScope& wait) {
   read();
   check(s.rereads == std::vector<HourlyUsageKey>{{"departed", h}, {"departed", next}} &&
       delivered == 1 && sums == Totals{{"x", 13}, {"y", 4}}, "rejected a tie in an expired hour");
+  check(s.bounds == std::vector{usageRetentionPrefix("departed")}, "relisted retention per hour");
+
+  auto neighbor = old;
+  neighbor.nodeId = "neighbor";
+  s.beforeBound = {};
+  s.hours = {{"", {{old}, {}, "A"}}, {"A", {{neighbor}, {}, ""}}};
+  read();
+  check(s.bounds == std::vector{usageRetentionPrefix("departed"), usageRetentionPrefix("neighbor")} &&
+      delivered == 1 && sums == Totals{{"x", 5}, {"y", 4}}, "shared retention across nodes");
+}
+
+// Shared storage outlives membership, the ledger and each inventory pass.
+struct Markers {
+  const std::string node = "departed", five = "2026-01-01T05", six = "2026-01-01T06", seven = "2026-01-01T07";
+  std::set<std::string> names;
+  std::vector<std::string> visits, excluded, creates, removed;
+  bool heldNow = true, lose = false, hide = false, broken = false, loop = false;
+  bool loseFence = false, loseDuringList = false, later = false;
+  std::string extra, boundary;
+  Bucket expected = newBucket(37);
+
+  const Bucket& bucket() const { return expected; }
+  bool held(const std::string& owner) const { return owner == node && heldNow; }
+  kj::Promise<void> excludeBefore(std::string owner, std::string hour) {
+    check(held(owner), "unfenced exclusion");
+    excluded.push_back(hour);
+    if (loseFence) heldNow = false;
+    return kj::READY_NOW;
+  }
+  std::string marker(std::string hour) const { return key(UsageRetentionKey{node, hour}); }
+  kj::Promise<ObjectListingPage> listPage(std::string prefix, uint32_t limit, std::string token) {
+    check(prefix == usageRetentionPrefix(node) && limit == 1000, "wrong retention scope");
+    visits.push_back(token);
+    check(visits.size() < 50, "unbounded marker listing");
+    ObjectListingPage result;
+    if (token.empty()) result.nextToken = "A";
+    else if (token == "A") {
+      boundary = names.empty() ? "" : *names.begin();
+      if (!boundary.empty()) result.objects.push_back({boundary});
+      result.nextToken = "B";
+    } else {
+      check(token == "B", "wrong marker cursor");
+      if (broken) failStorage("incomplete retention listing");
+      for (auto& name: names) if (name > boundary) result.objects.push_back({name});
+      if (!extra.empty()) result.objects.push_back({extra});
+      if (loop) result.nextToken = "A";
+      if (loseDuringList && !creates.empty()) heldNow = false;
+    }
+    co_return result;
+  }
+  kj::Promise<CreateResult> createOnce(std::string name, std::string bytes) {
+    check(heldNow && !excluded.empty() && marker(excluded.back()) == name &&
+        bytes == formatOnlyBody(expected.format), "misdirected retention create");
+    creates.push_back(name);
+    if (!hide) names.insert(name);
+    if (later) names.insert(marker(seven));
+    if (lose) {
+      auto error = storageFailure(kj::Exception::Type::DISCONNECTED, kj::str("uncertain marker creation"));
+      markWriteOutcomeUnknown(error);
+      kj::throwFatalException(kj::mv(error));
+    }
+    co_return CreateResult{!hide, hide ? 409u : 200u};
+  }
+  kj::Promise<ObjectResponse> remove(std::string name) {
+    check(heldNow && !names.empty() && name < *names.rbegin(), "removed the greatest marker");
+    removed.push_back(name);
+    names.erase(name);
+    co_return ObjectResponse{204, {}};
+  }
+};
+
+void retention(kj::WaitScope& wait) {
+  Markers m;
+  UsageRetention markers(m);
+  check(markers.read(m.node).wait(wait).empty() && m.visits.size() == 3, "unproven empty bound");
+  m.broken = true;
+  rejected(wait, markers.prepare(m.node, m.six, m));
+  check(m.creates.empty(), "created from incomplete listing");
+  m.broken = false;
+  m.lose = true;
+  auto cutoff = markers.prepare(m.node, m.six, m).wait(wait);
+  check(cutoff == m.six && m.creates == std::vector{m.marker(m.six)} && m.visits.size() == 12,
+      "authorized deletion before confirmation or retried lost create");
+
+  // The old 05 marker lands after the node has retired. A restarted
+  // cleaner with a longer retention period cannot lower the confirmed 06.
+  m.names.insert(m.marker(m.five));
+  UsageRetention restarted(m);
+  check(restarted.prepare(m.node, m.five, m).wait(wait) == m.six && m.creates.size() == 1 &&
+      m.excluded == std::vector{m.six, m.six}, "reopened 05 after retirement");
+
+  Store s;
+  s.hours[""] = {{{m.node, m.five, 1, {{"x", {5}}, {"y", {4}}}}}, {}, "last"};
+  s.hours["last"] = {{{m.node, m.six, 2, {{"x", {7}}, {"y", {4}}}}}, {}, ""};
+  s.lookup = [&](std::string prefix, uint32_t limit, std::string token) {
+    check(s.visits.size() == 2 && s.proofs.size() == 4, "listed markers before evidence");
+    return m.listPage(std::move(prefix), limit, std::move(token));
+  };
+  std::vector<NodeUsageHour> delivered;
+  auto query = [&] {
+    delivered.clear();
+    s.visits.clear();
+    s.proofs.clear();
+    Pass pass(s);
+    pass.inventory.history(InventoryAdmin{}, {}, [&](const NodeUsageHour& hour) {
+      delivered.push_back(hour);
+      return kj::READY_NOW;
+    }).wait(wait);
+  };
+  query();
+  check(delivered.size() == 1 && delivered[0].hour == m.six &&
+      delivered[0].tenants.at("x").requests == 7, "late marker lowered history bound");
+  m.broken = true;
+  try {
+    query();
+    check(false, "accepted incomplete marker listing");
+  } catch (const kj::Exception& error) {
+    check(isStorageFailure(error) && delivered.empty(), "incomplete marker scan delivered counts");
+  }
+  rejected(wait, restarted.prune(m.node, m));
+  check(m.removed.empty(), "pruned on partial evidence");
+  m.broken = false;
+  m.loop = true;
+  m.visits.clear();
+  rejected(wait, restarted.read(m.node));
+  check(m.visits == std::vector<std::string>{"", "A", "B"}, "missed repeated marker token");
+  m.loop = false;
+  m.extra = key(UsageRetentionKey{"neighbor", m.seven});
+  rejected(wait, restarted.read(m.node));
+  m.extra = key(HourlyUsageKey{m.node, m.seven});
+  rejected(wait, restarted.read(m.node));
+  m.extra.clear();
+  restarted.prune(m.node, m).wait(wait);
+  check(m.removed == std::vector{m.marker(m.five)} && restarted.read(m.node).wait(wait) == m.six,
+      "lost greatest marker during cleanup");
+
+  for (bool loss: {false, true}) {
+    Markers absent;
+    absent.hide = true;
+    absent.lose = loss;
+    UsageRetention unconfirmed(absent);
+    rejected(wait, unconfirmed.prepare(absent.node, absent.six, absent));
+    check(absent.creates.size() == 1, "repeated unconfirmed creation");
+  }
+  Markers racing;
+  racing.later = true;
+  UsageRetention competing(racing);
+  check(competing.prepare(racing.node, racing.six, racing).wait(wait) == racing.seven &&
+      racing.excluded == std::vector{racing.six, racing.seven}, "ignored later confirmed bound");
+  for (bool duringList: {false, true}) {
+    Markers lost;
+    lost.loseDuringList = duringList;
+    lost.loseFence = !duringList;
+    UsageRetention pending(lost);
+    rejected(wait, pending.prepare(lost.node, lost.six, lost));
+    check(lost.creates.size() == unsigned(duringList), "publication after loss of ownership");
+  }
 }
 
 void usageBudget(kj::WaitScope& wait) {
@@ -471,6 +675,7 @@ int main() {
   kj::WaitScope wait(loop);
   pages(wait);
   usage(wait);
+  retention(wait);
   usageBudget(wait);
   maintenance(wait);
   reports(wait);

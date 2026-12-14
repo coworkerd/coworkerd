@@ -54,6 +54,10 @@ struct HourlyUsageKey {
   std::string nodeId, hour;
   bool operator==(const HourlyUsageKey&) const = default;
 };
+struct UsageRetentionKey {
+  std::string nodeId, firstHour;
+  bool operator==(const UsageRetentionKey&) const = default;
+};
 struct DurableUsageKey {
   std::string nodeId;
   bool operator==(const DurableUsageKey&) const = default;
@@ -93,7 +97,7 @@ struct NamespaceKey {
 
 using Key = std::variant<Marker, FeatureKey, ChangeKey, CleanupKey, RetiredNodeKey, DurableUsageKey,
     MemberKey, ControlPlaneKey, ProbeKey, HourlyUsageKey,
-    TenantIdKey, HostnameKey, ManifestKey, CodeKey, CredentialKey, NamespaceKey>;
+    TenantIdKey, HostnameKey, ManifestKey, CodeKey, CredentialKey, NamespaceKey, UsageRetentionKey>;
 std::string key(const Key&);
 std::optional<Key> parseKey(std::string_view);
 
@@ -114,6 +118,7 @@ std::string controlPlanePrefix();
 std::string nodesPrefix();
 std::string nodePrefix(const std::string& nodeId);
 std::string usagePrefix(const std::string& nodeId);
+std::string usageRetentionPrefix(const std::string& nodeId);
 std::string tenantIdsPrefix();
 std::string hostnamePrefix(const std::string& hostname);
 std::string tenantsPrefix();

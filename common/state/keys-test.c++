@@ -59,6 +59,7 @@ int main() {
   roundTrip(ProbeKey{node, ProbeKey::NODE, "check-910-7"}, "nodes/node.2/check-910-7");
   roundTrip(DurableUsageKey{node}, "nodes/node.2/durable-usage");
   roundTrip(HourlyUsageKey{node, "2024-02-29T23"}, "nodes/node.2/usage/2024-02-29T23");
+  roundTrip(UsageRetentionKey{node, "2024-02-29T23"}, "nodes/node.2/usage-retention/2024-02-29T23");
   check(!parseKey("nodes/node.2/wal/" + epoch + "/00000000000000000009"), "obsolete segment");
   check(!parseKey("nodes/node.2/usage"), "hourly usage is separate");
   roundTrip(TenantIdKey{"app-2", false}, "tenant-ids/app-2");
@@ -89,6 +90,7 @@ int main() {
   prefix(nodesPrefix(), "nodes/");
   prefix(nodePrefix(node), "nodes/node.2/");
   prefix(usagePrefix(node), "nodes/node.2/usage/");
+  prefix(usageRetentionPrefix(node), "nodes/node.2/usage-retention/");
   prefix(tenantIdsPrefix(), "tenant-ids/");
   prefix(hostnamePrefix("app.example"), "hostnames/app.example/");
   prefix(tenantsPrefix(), "tenants/");
@@ -138,6 +140,7 @@ int main() {
   }
   for (auto bad : {longNode + "x", std::string(""), std::string("n?")}) {
     invalid(DurableUsageKey{bad});
+    invalid(UsageRetentionKey{bad, "2024-02-29T23"});
     check(!parseKey("members/" + bad + "/" + epoch), "invalid member");
     check(!parseKey("cluster/retired-nodes/" + bad), "invalid retirement");
   }
@@ -146,7 +149,9 @@ int main() {
            "cluster/cleanup/00000000000000000013-aaaaaaaaaaaz", "members/a/epochs/00000000000000000000",
            "members/a/00000000000000000003.unknown", "members/a/epochs/00000000000000000003.summary",
            "members/control-plane-..", "members/a/probe/unknown", "nodes/a/check-1-x",
-           "nodes/a/usage/2025-02-29T23", "nodes/a/usage/2024-03-01T24", "nodes/a/wal/1/2"})
+           "nodes/a/usage/2025-02-29T23", "nodes/a/usage/2024-03-01T24", "nodes/a/wal/1/2",
+           "nodes/a/usage-retention/", "nodes/a/usage-retention/2024-02-30T01",
+           "nodes/a/usage-retention/2024-03-01T24", "nodes/a/usage-retention/2024-03-01T01/extra"})
     check(!parseKey(bad), bad);
   const auto badDigest = digest.substr(1) + "G";
   check(!parseKey("namespaces/" + badDigest), "namespace character");
@@ -161,6 +166,7 @@ int main() {
   invalid(FeatureKey{"test.feature"});
   invalid(MemberKey{node, 0, MemberKey::REGISTRATION});
   invalid(HourlyUsageKey{node, "2024-02-30T00"});
+  invalid(UsageRetentionKey{node, "2024-02-30T00"});
   invalid(ProbeKey{node, ProbeKey::NODE, "unknown"});
   invalid(ManifestKey{"app", 0});
   invalid(HostnameKey{"app.example", 0});

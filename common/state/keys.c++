@@ -108,6 +108,10 @@ std::string build(const HourlyUsageKey& usage) {
   require(validHour(usage.hour));
   return usagePrefix(usage.nodeId) + usage.hour;
 }
+std::string build(const UsageRetentionKey& marker) {
+  require(validHour(marker.firstHour));
+  return usageRetentionPrefix(marker.nodeId) + marker.firstHour;
+}
 std::string build(const TenantIdKey& tenant) {
   require(validTenantId(tenant.tenantId));
   return tenantIdsPrefix() + tenant.tenantId + (tenant.deleted ? ".deleted" : "");
@@ -184,6 +188,7 @@ std::string nodePrefix(const std::string& nodeId) {
   return nodesPrefix() + nodeId + '/';
 }
 std::string usagePrefix(const std::string& nodeId) { return nodePrefix(nodeId) + "usage/"; }
+std::string usageRetentionPrefix(const std::string& nodeId) { return nodePrefix(nodeId) + "usage-retention/"; }
 std::string tenantIdsPrefix() { return "tenant-ids/"; }
 std::string tenantsPrefix() { return "tenants/"; }
 std::string namespacesPrefix() { return "namespaces/"; }
@@ -279,6 +284,8 @@ std::optional<Key> parseKey(View name) {
     if (name == "durable-usage") return DurableUsageKey{node};
     if (consume(name, "usage/")) {
       if (validHour(std::string(name))) return HourlyUsageKey{node, std::string(name)};
+    } else if (consume(name, "usage-retention/")) {
+      if (validHour(std::string(name))) return UsageRetentionKey{node, std::string(name)};
     } else if (validProbe(ProbeKey::NODE, name)) {
       return ProbeKey{node, ProbeKey::NODE, std::string(name)};
     }
