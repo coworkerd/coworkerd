@@ -75,11 +75,11 @@ lowercase hexadecimal. Every object is JSON with a `format` number unless stated
 The other parts of a name have a fixed form as well: a `<tenant id>` as in section 8; a `<hostname>` in
 lowercase, at most 253 characters, of at least two labels of letters, digits and hyphens that neither start nor
 end with a hyphen, each of at most 63 characters; a `<node id>` of up to 255 letters, digits, hyphens,
-underscores and dots; a `<namespace id>` of 64 and a `<key id>` of 16 lowercase hexadecimal digits; a `<writer>`
-of 16 lowercase hexadecimal digits, drawn at random when the writer starts; a `<feature>` of 1 to 63 lowercase
-letters, digits and hyphens; a cleanup name of the due time in milliseconds, 20 decimal digits wide, a hyphen
-and 12 lowercase hexadecimal digits. Every number in a name is below 2^64. A name that does not fit is not
-recognised.
+underscores and dots, excluding `.` and `..`; a `<namespace id>` of 64 and a `<key id>` of 16 lowercase
+hexadecimal digits; a `<writer>` of 16 lowercase hexadecimal digits, drawn at random when the writer starts;
+a `<feature>` of 1 to 63 lowercase letters, digits and hyphens; a cleanup name of the due time in milliseconds,
+20 decimal digits wide, a hyphen and 12 lowercase hexadecimal digits. Every number in a name is below 2^64.
+A name that does not fit is not recognised.
 
 Four kinds of objects are not below a tenant's directory:
 
@@ -139,18 +139,23 @@ manifest revision:
    that long ago is left alone and another one is created. Repeat preparation if half that age elapses before
    the first create request. A new namespace id belongs to one proposed revision. Read the base before
    registering it and allocate a new id if a different base requires a new introduction.
-2. Commit: create revision "last plus one" only if absent. If another writer was first, read again, compute
-   again, try again. The create of the next revision is the commit: a change takes effect as a whole or not at
-   all. Every computed revision carries its writer's value of section 7.1 and a value drawn at random for that
-   computation (128 bits), so no two computations produce equal bytes: a writer whose create was not answered
-   reads the revision back and knows its own, and repeats a create only with the same bytes. After its create
-   took effect, the writer lists the names after its own revision, to the end of the listing or until it has
-   seen a second name. After this listing the writer checks for the tenant's permanent deleted mark, including
-   on recovery of a lost reply. If present, the request fails and the writer publishes nothing further for this
-   change. With the mark absent and at most one name there, the change is confirmed. With two or more,
-   the writer cannot tell a late create below the kept revisions from a change that is already history.
-   It skips step 3 and reports a conflict. The caller reads again. The writer leaves its revision in place.
-   No reader takes it as current (section 5). The next pruning removes it.
+2. Commit: create revision "last plus one" only if absent. The create of the next revision commits the
+   entire change. Each computation carries the writer's value of section 7.1 and a fresh random 128-bit
+   value so the writer can recognise its own bytes. If the reply is lost, the writer reads the revision
+   back. A retry of an unresolved create uses the same bytes. If the store rejects the retry because
+   the revision exists, the writer reads it back and applies the checks below. The original create may
+   have succeeded. An absent revision or an inconclusive read leaves the attempt unresolved.
+
+   After a successful create or a read-back that finds the revision, even with different bytes, the writer
+   checks its position before computing anything again. It lists names strictly after the attempted revision
+   to the end or until it sees a second name. It then checks for the tenant's permanent deleted mark.
+   If present, the request fails and the writer publishes nothing further for this change.
+
+   With two or more successors, the original revision may already have been pruned and its number reused.
+   The writer reports the outcome as uncertain, leaves the revision in place and neither recomputes the
+   change nor proceeds to step 3. With at most one successor, a successful create or matching bytes confirm
+   the change. Only in that retained range do different bytes prove another writer won. On a proven conflict
+   the writer reads the latest revision and computes again.
 3. After: look again for every object and registration that the revision the change was computed from does not
    refer to. An object that is missing is uploaded again. Require a matching live registration for each new
    namespace. On a missing, mismatched or marked registration, remove only that mapping in a further revision
@@ -168,7 +173,7 @@ What an interrupted change leaves behind, and who deals with it:
 | The revision committed, no change-list entry | Nodes do not know yet | The caller's retry; the nodes' periodic recheck |
 | A late create below the kept revisions | A revision no reader takes | The next pruning |
 | The revision committed, a new registration missing, mismatched or marked | An unusable namespace | Step 3 removes the entry. The next sweep reports any remaining reference |
-| The revision committed, the writer found two or more names after it | A change that took effect without its claims, `current` and change-list entry, answered as a conflict | The caller reads again and finds it; the tenant's next write; the nodes' periodic recheck |
+| The writer found two or more names after the attempted revision | Uncertain outcome, possibly a committed change without claims, `current` or a change-list entry | The caller checks the current state. The tenant's next write and the nodes' periodic recheck repair omissions |
 
 Several control planes that change one tenant meet in one place only: that tenant's next revision. Changes of
 different tenants meet only on a hostname's next claim (section 6.2). Each control plane writes its own
@@ -182,16 +187,20 @@ computed from the latest revision of its time; a late create can succeed only be
 two or more names after its own.
 
 In 0.7.0 the sweep reports old code, definitions, packages and assets that the latest revision does not
-reference. It never deletes these content objects. They continue to occupy storage. Deleting a tenant still
-removes its directory (section 6.3).
+reference. It never deletes these content objects. They continue to occupy storage. A later version that
+lets the sweep delete content objects that no revision references must first register this rule as a
+must-understand feature for every writer (section 11). Deleting a tenant still removes its directory
+(section 6.3).
 
 Before marking an orphan registration of a live tenant, the sweep observes the registration, reads the
 tenant's current revision and waits for a later revision. This settles the slot in which the id could first
 appear. Without that evidence the sweep defers removal, so a quiet tenant can retain empty registrations.
-It then checks that the registration is older than the sweep age by the store's clock, its data prefix is empty
-and no retained revision refers to it, in that order. If too much time passes on its monotonic clock it repeats
-the checks. It sends the mark once and follows section 9. The sweep reports references to missing, mismatched
-or marked registrations and to missing content. Nodes name affected versions and do not run them.
+For a deleted tenant, its permanent deletion mark substitutes for the later revision, even if no manifest remains.
+In both cases the sweep checks, in order, that the registration is older than the sweep age by the store's
+clock, that its data prefix is empty and that no retained revision refers to it. If too much time passes on
+its monotonic clock it repeats the checks. It sends the mark once and follows section 9. The sweep reports
+references to missing, mismatched or marked registrations and to missing content. Nodes name affected
+versions and do not run them.
 
 A program that rewrites whole objects (the control plane, the internal tool) refuses to write when the bucket
 has a registered feature it does not know, because it would drop that feature's fields. In objects that are
@@ -225,17 +234,34 @@ Claims need no cleanup.
 
 ### 6.3 Tenants
 
+The registration and deleted mark are JSON objects. The id in the body must match the key. Times are
+unsigned 64-bit Unix milliseconds in decimal strings. They record the start of the request that wrote
+the record, so they need not be in commit order and never decide which writer won.
+
+| Record | Required field | Value |
+| --- | --- | --- |
+| Both | `format` | JSON integer token `1` (record version) |
+| Both | `tenantId` | String, one label as in section 8 |
+| Registration | `createdUnixMs` | Start of the request that reserved the id |
+| Deleted mark | `deletedUnixMs` | Start of the request that wrote the permanent mark |
+
 - Creating a tenant starts with creating `tenant-ids/<id>` only if absent. If it exists: with a deleted mark the
   id was used and the request is refused; without one the tenant exists, and a caller that gave the id itself
   gets "already exists", so a lost answer can be sent again. A registration with neither a mark nor a manifest
   is a create that stopped half-way: the next create with that id goes on and writes revision 1, and whoever
   creates revision 1 is the creator.
-- Deleting a tenant: a revision marks it as being deleted and it stops serving (a tenant without a manifest has
-  nothing to mark); each of its namespaces is deleted (section 9); its credentials are removed;
+- To delete a tenant, a revision marks it as deleting and it stops serving. For a registration without a
+  manifest, deletion competes for revision 1 with an empty tenant already marked as deleting. If a creator
+  wins, deletion marks the latest revision instead. The control plane deletes each namespace (section 9)
+  and then removes the tenant's credentials.
   `tenant-ids/<id>.deleted` is created; its directory is removed. The registration and the mark stay. Each step
-  can be repeated after an interruption. Deletion revisits permanently marked ids and removes any late
-  tenant or credential objects. The mark takes effect immediately. Physical cleanup converges after the
-  last outstanding write arrives.
+  can be repeated after an interruption. The mark takes effect immediately.
+- Deletion revisits permanently marked tenant ids and removes late tenant and credential objects. It also
+  checks namespace registrations by tenant id, even when no manifest remains. For each matching namespace
+  with a deletion mark, stored data or unfinished uploads, it resumes section 9 at step 2. The permanent
+  tenant mark replaces the manifest edits in steps 1 and 5. Unmarked registrations with no data or
+  unfinished uploads still follow the orphan checks in section 6.1. Physical cleanup converges after
+  the last outstanding write arrives.
 
 ## 7. How nodes learn of changes
 
@@ -362,6 +388,21 @@ times, so offering it later changes no object.
 - A manifest has a size limit, and the quotas (secrets by total bytes, next to their count; versions; routes)
   keep a tenant below it.
 
+The key and its revocation are JSON objects. Each listed field is required on the indicated object.
+
+| Object | Field | Value |
+| --- | --- | --- |
+| Both | `format` | JSON number `1` (record version) |
+| Both | `tenantId`, `keyId` | Strings matching the two ids in the name |
+| Key | `scope` | The string `tenant:<tenant id>` for that tenant |
+| Key | `secretHash` | SHA-256 of the 64 ASCII hex digits of the secret, as 64 lowercase hexadecimal digits |
+| Key | `description` | UTF-8 string, possibly empty |
+| Key | `createdUnixMs`, `expiresUnixMs` | Creation and expiry in Unix milliseconds. Zero expiry means no expiry. Otherwise expiry is later than creation and the key is invalid at and after expiry |
+| Revocation | `revokedUnixMs` | Time of the first revocation in Unix milliseconds. The mark takes effect by its presence |
+
+Times are decimal strings representing unsigned 64-bit integers. A credential is usable only while its tenant
+is active. A delayed create after deletion grants no access. Section 6.3 covers removal of late objects.
+
 ## 11. The marker, the cluster id, features
 
 - `cluster/bucket` is created once when a cluster's bucket is set up: the format number and a random cluster
@@ -392,6 +433,42 @@ times, so offering it later changes no object.
 - Reserved for later features, both must-understand: a namespace's registration naming another bucket for its
   data, and a jurisdiction.
 
+Both objects are JSON. The marker and every feature use the same format number.
+
+| Object | Field | Value |
+| --- | --- | --- |
+| Both | `format` | The bucket format number as a decimal integer from 0 through 2^64 − 1 |
+| `cluster/bucket` | `clusterId` | 16 random bytes written as 32 lowercase hexadecimal digits |
+| `cluster/features/<feature>` | `name` | The feature name from the key, in the form of section 4 |
+| `cluster/features/<feature>` | `kind` | `may-ignore` or `must-understand` |
+
+Each listed field is required exactly once. Readers ignore unknown fields, even repeated ones. The marker
+and feature readers accept up to 128 nested objects and arrays including the outer object. Ordinary traffic
+reaches this bound when a future extension nests 127 containers inside one of these otherwise flat records.
+Every setup draws exactly 16 bytes. The format number changes only by a format decision, so traffic cannot
+exhaust it.
+
+Setup needs a fresh bucket reserved for setup writers. Before checking for an empty prefix, exclude other
+writers (including old programs) and drain any writes already sent. Keep them excluded until outstanding
+setup requests are settled, even if the caller disconnects. Competing initializers may race for the single
+marker. Check the entire prefix under that exclusion and refuse any intervening entry before dispatch.
+A conditional create by itself cannot exclude a concurrent write to a different key. Without this isolation
+do not attempt setup. A legacy marker found after setup stops the cluster. Neither marker is deleted.
+
+Register features in a maintenance window that excludes membership and capability changes, including joins
+and rollbacks. The tool checks the complete current membership under this exclusion before dispatch. Include
+the control plane and the tool even before the first node joins. If the bucket, members or their advertised
+features changed since the check, start again. The exclusion must survive process loss and cancellation until
+the conditional create has a definitive outcome or an immutable winner occupies the key. An empty read
+after a lost reply does not settle a late create. Without that guarantee refuse registration.
+
+Install readers first. After registration, a writer can count from the time it first confirmed that exact
+registration in this bucket, using its monotonic clock. Without that evidence it waits. The first new field
+must wait until strictly more than one check round has elapsed. A required feature rules out rolling back to
+a reader that lacks it. Readers keep reading earlier files (durable-data-format.md, section 9.4). A field
+in a hash-addressed object requires a must-understand registration even if the writer knows an optional
+feature by that name. An unrelated optional registration does not prevent reading an unchanged object.
+
 ## 12. What nodes write about themselves
 
 Heartbeats, drain and restart marks, suspicion records, status summaries, alarm locators and usage are written
@@ -421,3 +498,7 @@ manifests are also kept on local disk; how often the sweep runs and how old an u
 long the registration of a deleted namespace is kept; a waiting time before purging; whether the id of a deleted
 tenant is ever released (0.7.0: never; if a later version offers it, the registration is removed first and the
 deleted mark after it); every quota and limit.
+
+For unreferenced content, the sweep interval and age threshold govern reporting. No policy value enables
+deletion. A delayed delete can arrive after a writer references the object again, so the rule requires a
+must-understand feature for every writer (sections 6.1 and 11).

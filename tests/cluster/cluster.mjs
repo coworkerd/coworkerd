@@ -417,8 +417,8 @@ export class Cluster {
     });
   }
 
-  async refreshUrl(service) {
-    const address = await this.compose(['port', service, service === 'apiserver' ? '8940' : '8930']);
+  async refreshUrl(service, { cleanup = false } = {}) {
+    const address = await this.compose(['port', service, service === 'apiserver' ? '8940' : '8930'], { cleanup });
     assert.match(address, /^127\.0\.0\.1:\d+$/);
     this.urls[service] = `http://${address}`;
   }
