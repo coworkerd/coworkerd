@@ -344,7 +344,7 @@ Both records are JSON objects. All fields listed for a record are required.
 | Both | `namespaceId` | The 64 lowercase hexadecimal digits in the key |
 | Registration | `tenantId` | Tenant id (section 8) |
 | Registration | `kind` | `"class"` or `"database"` |
-| Registration | `shards` | Positive 32-bit unsigned JSON integer, fixed for the life of the namespace |
+| Registration | `shards` | JSON integer `1024` in 0.7, fixed for the life of the namespace (durable data §9.5) |
 | Registration | `createdUnixMs` | Creation time in Unix milliseconds, an unsigned 64-bit decimal string |
 | Deleted mark | `deletedUnixMs` | Deletion time in Unix milliseconds, an unsigned 64-bit decimal string |
 
