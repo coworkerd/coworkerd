@@ -225,7 +225,13 @@ database of this object. The check needs no scan of other objects.
 - The owner keeps each database's unmerged small logs in memory. It lists the directory for first access after takeover or restart, including the size check in 4.1, and again to load an image if that check left the database closed. After every snapshot it lists the directory to remove covered files, including small logs uploaded by partners.
 - A snapshot is taken inside one read transaction of the kernel, at the commit number the transaction started at; writes are not paused. Before the upload the snapshot is checked against the log chain: the database checksum it computes must equal the chain's at that position, or it is not uploaded. A merged log is checked the same way (both checksums).
 - The snapshot rule bounds the total upload: when a snapshot is written, at least as many bytes of logs as the database is large were uploaded since the last one.
-- Idle databases are finished: some time after a database's last write, the owner merges its remaining small logs or writes a snapshot, so that a cold database is one or two files in the bucket.
+- After a database goes idle, the owner merges the remaining logs or writes
+  a snapshot so that a cold read normally needs one or two data files.
+  Count the files used for replay under section 3. For example, after a
+  snapshot through 10, combine merged logs [11,12] and [13,14] into
+  [11,14], all in the same term.
+  Replay needs the snapshot and the new merge. Both older merges stay
+  until a snapshot covers them and sections 5 and 10 permit deletion.
 - A large, busy database whose merged logs pile up merges them once more inside `log/1/`. Listings are paged.
 
 **Planning a large directory.** A directory can have more than 65,536 names. In 0.7 the planner
@@ -560,6 +566,11 @@ suffices after the previous file is pruned. A checksum alone cannot establish
 that size. For an overlap (section 3), compare with the image being advanced.
 A change requires the complete new page set in either case. Checking one
 file alone cannot certify a transition.
+
+For example, after a commit with 4 KiB pages, a commit with two 8 KiB
+pages in its final image starts a new small log. It must supply both
+pages. Supplying just the second page fails even if the old image had
+a first page and the checksums agree.
 
 - Snapshots and logs are LTX files of one pinned version, byte for byte as its specification says. The pin, the specification's text and a set of reference files are in the repository as test cases, and files are read both ways with the reference implementation.
 - A file is a header (format version, flags, page size, number of pages, first and last commit number, time, pre-apply checksum), the pages (ascending by page number, one version per page, each compressed on its own), a page index and a trailer (post-apply checksum, file checksum).

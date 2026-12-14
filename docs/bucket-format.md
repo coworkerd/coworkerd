@@ -533,6 +533,12 @@ come from the key. Empty maps and arrays are present.
 
 A node holds the tenants it serves, not all tenants.
 
+An activation trial runs the proposed definition with the limits that
+activation would install, even when the version is still unpublished.
+Use the supplied Worker limits or inherit the current ones, applying
+tenant and node defaults to unset fields. A failed trial leaves the
+active pointer and limits unchanged ([control plane API](control-plane-api.md)).
+
 After waiting for an outbound provider, a trial rechecks its tenant before using
 the result. Before each repair or sweep page, check the tenant again under section 5.
 Observing a deleting revision stops ordinary work even before the permanent
@@ -553,8 +559,15 @@ Only the internal tool changes the system tenant's manifest.
   tenant's manifest, definitions and code. The result is cached; so is "not found", with an expiry. The cache is
   bounded.
 - A tenant whose objects the node owns is not evicted.
-- Reads caused by names that do not exist are bounded per node: beyond the bound the node answers without
-  reading the store.
+- When a Worker is paused but its class namespace remains live, keep
+  pending alarms and defer event delivery until the class is active
+  again. A pause alone gives no evidence of deletion (section 9).
+- Each cold lookup, including one for an existing tenant, draws on the
+  node's miss allowance. Cache hits and callers joining an existing load
+  spend none. When the allowance is exhausted, refuse the lookup before
+  reading the store or dispatching. Return HTTP 503 with `MISS_LIMIT`,
+  `retryable: true` and `dispatched: false`. For a positive allowance,
+  `Retry-After` is the time left in the window rounded up to whole seconds.
 - Only the internal tool writes the manifest of the system tenant `default`, which every node keeps loaded.
   An ordinary tenant can specify an exact hostname it holds. For the default host or the
   wildcard `*`, the first complete path segment must be its tenant id. Turning off
@@ -836,12 +849,20 @@ feature by that name. An unrelated optional registration does not prevent readin
 
 ## 12. What nodes write about themselves
 
-Hourly usage counts each Worker console line accepted for the tenant's
-history once. If the line never reaches disk or is evicted later, it still
-counts as kept for usage. Count the loss once as an eviction. A line
-refused by the queue or the tenant's rate check counts only as a drop.
-Recovering a retained line after restart adds no usage. The history
-itself stays on the node.
+The node samples each tenant's count of accepted Worker console lines
+since the log drainer started. Charge each increase once to the UTC hour
+of the sample, starting from zero for each new drainer. A line
+accepted at 12:59:59 and first sampled at 13:00:01 belongs to the 13:00
+hour. A second sample with the same count adds nothing.
+
+An accepted line counts as kept even if it never reaches disk or is
+evicted later. Count the loss once as an eviction. A line refused by the
+queue or the tenant's rate check counts only as a drop.
+
+A draining node takes a final sample and writes its last counts before
+leaving. If the node stops without draining, accepted lines it has not
+yet sampled go uncounted, even if they reached disk. The history stays
+on the node. Recovering it after restart adds no usage.
 
 In 0.7.0 the maximum retention period for both forms of hourly usage is
 744 hours (31 days). The node treats zero and any value above 744 as
