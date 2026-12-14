@@ -118,6 +118,8 @@ public:
   kj::Promise<void> refresh(state::Changes);
   kj::Promise<void> recheckDue();
   state::Cursor applied() const;
+  // For MISS_LIMIT. Zero if the node can already admit another miss.
+  uint64_t missRetryAfterMs() const;
   // Pin per owned shard until the last release. If all slots are pinned,
   // report CACHE_FULL rather than evicting a pinned tenant.
   void pin(const Tenant&) override;
