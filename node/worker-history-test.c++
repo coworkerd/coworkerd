@@ -116,12 +116,92 @@ void recovery() {
     check(a.number("evictedLines") == 2 && b.number("evictedLines") == 1 && counts.tenantEvictedLines == 3,
         "damaged segment accounting");
   }
+  {
+    WorkerLogCounters fresh;
+    TenantLogs history(fresh, settings, dir.path());
+    check(fresh.tenantEvictedLines == 0 && fresh.tenantEntries == 3, "damage charged twice");
+  }
+  std::ofstream(dir.path() + "/future-data") << "unknown contents";
   for (const auto& item : fs::directory_iterator(dir.path()))
     if (item.path().filename().string().starts_with("v1-")) fs::rename(item, dir.path() + "/v2-future");
   WorkerLogCounters counts;
-  TenantLogs history(counts, settings, dir.path());
-  Reply empty(history.query("a/x - 0 4", 1000));
-  check(empty.lines().size() == 0 && empty.epoch() != epoch && dir.segments().empty(), "unknown version");
+  {
+    TenantLogs history(counts, settings, dir.path());
+    Reply empty(history.query("a/x - 0 4", 1000));
+    check(empty.lines().size() == 0 && empty.epoch() != epoch && dir.segments().empty() &&
+        !fs::exists(dir.path() + "/v2-future") && !fs::exists(dir.path() + "/future-data"), "unknown version");
+    epoch = empty.epoch();
+  }
+  TenantLogs fresh(counts, settings, dir.path());
+  check(Reply(fresh.query("a/x - 0 4", 1000)).epoch() == epoch, "replacement epoch");
+}
+
+// An already following API server ignores the first batch of a changed
+// epoch. Observe an empty volume, then write before the next poll.
+void emptyRestart() {
+  Directory dir;
+  WorkerLogCounters counts;
+  std::string epoch;
+  {
+    TenantLogs empty(counts, {}, dir.path());
+    epoch = Reply(empty.query("a/x - 0 1", 1000)).epoch();
+  }
+  {
+    TenantLogs first(counts, {}, dir.path());
+    add(first, "a/x", "present", 2000);
+    Reply page(first.query("a/x 0 0 1", 2000));
+    check(page.epoch() == epoch && page.messages() == std::vector<std::string>{"present"}, "empty restart");
+  }
+  TenantLogs later(counts, {}, dir.path());
+  add(later, "a/y", "clock correction", 1000);
+  for (auto query : {"a/x - 1500 10", "a/x 0 1500 10"})
+    check(Reply(later.query(query, 1000)).messages() == std::vector<std::string>{"present"}, "clock correction");
+}
+
+void failedScan() {
+  Directory dir;
+  WorkerLogCounters counts;
+  {
+    TenantLogs history(counts, {}, dir.path());
+    add(history, "a/x", std::string(4096, 'x'));
+    add(history, "b/y", "survivor");
+  }
+  {
+    auto failSecond = [](int fd, void* data, size_t bytes, off_t offset) -> ssize_t {
+      if (offset > 4096) { errno = EIO; return -1; }
+      return pread(fd, data, bytes, offset);
+    };
+    TenantLogs broken(counts, {}, dir.path(), nullptr, failSecond);
+    check(broken.query("b/y - 0 1", 1000).find("history unavailable") != std::string::npos &&
+        broken.query("!quota a 100 4096", 1000).find("history unavailable") != std::string::npos &&
+        counts.tenantEntries == 0, "partial index published");
+  }
+  TenantLogs reopened(counts, {}, dir.path());
+  check(Reply(reopened.query("b/y - 0 1", 1000)).messages() == std::vector<std::string>{"survivor"} &&
+      counts.tenantEntries == 2, "unread suffix lost");
+}
+
+void damagedOwner() {
+  Directory dir;
+  WorkerLogCounters counts;
+  WorkerLogSettings settings;
+  settings.maxLineBytes = 65536;
+  {
+    TenantLogs history(counts, settings, dir.path());
+    add(history, "a/x", "first");
+    add(history, "c/y", "next");
+    add(history, "b/x", std::string(65536, 'z'));
+  }
+  auto file = dir.segments().front();
+  std::ifstream in(file, std::ios::binary);
+  std::string bytes{std::istreambuf_iterator<char>(in), {}};
+  const auto pos = bytes.find("a{\"seq\":");
+  check(pos != std::string::npos, "owner label");
+  std::fstream(file, std::ios::in | std::ios::out | std::ios::binary).seekp(pos).put('c');
+  TenantLogs recovered(counts, settings, dir.path());
+  check(Reply(recovered.query("a/x - 0 2", 1000)).number("evictedLines") == 1 &&
+      Reply(recovered.query("c/y - 0 2", 1000)).number("evictedLines") == 1 &&
+      Reply(recovered.query("b/x - 0 2", 1000)).lines().size() == 1, "damaged owner attribution");
 }
 
 int failure = 0;
@@ -245,6 +325,7 @@ void orders() {
     }
     compare(snapshot, "a/x", UINT64_MAX, 0, 2, pending);
     for (const std::string worker : {"a/x", "a/y", "b/x", "z/x"}) {
+      compare(model, worker, UINT64_MAX, 1002, 10, history->query(worker + " - 1002 10", now));
       compare(model, worker, UINT64_MAX, 1002, 1, history->query(worker + " - 1002 1", now));
       compare(model, worker, 0, 0, 1, history->query(worker + " 0 0 1", now));
       compare(model, worker, 1, 1002, 3, history->query(worker + " 1 1002 3", now));
@@ -413,10 +494,28 @@ void slowDisk() {
   auto& provider = *io.lowLevelProvider;
   const auto line = tenantLineText("a/x", "v1", "log", "queued");
   std::vector<kj::Promise<std::string>> pending;
-  for (int i = 0; i < 68; ++i) {
+  // Timeout after admission with only part of a large request in the
+  // socket. Both lines must be counted once, even the unseen second one.
+  auto large = tenantLineText("b/x", "v1", "log", std::string(1800000, 'z')) +
+      tenantLineText("b/x", "v1", "log", "tail");
+  bool canceled = false;
+  try {
+    io.provider->getTimer().timeoutAfter(2 * kj::SECONDS,
+        WorkerdOutput::appendTenantLines(provider, "p0", large)).wait(io.waitScope);
+  } catch (const kj::Exception& e) { canceled = e.getType() == kj::Exception::Type::OVERLOADED; }
+  check(canceled, "delayed append not canceled");
+  for (int i = 0; i < 67; ++i) {
     pending.push_back(WorkerdOutput::appendTenantLines(provider, "p0", line).eagerlyEvaluate(nullptr));
     io.provider->getTimer().afterDelay(kj::MILLISECONDS).wait(io.waitScope);
   }
+  // The ordinary read must fail promptly. Quota updates still queue.
+  auto quota = WorkerdOutput::tenantQuota(provider, "a", 80, 0).eagerlyEvaluate(nullptr);
+  bool refused = false;
+  try {
+    refused = io.provider->getTimer().timeoutAfter(kj::SECONDS,
+        WorkerdOutput::workerLogs(provider, "a/x", 0, 0, 1)).wait(io.waitScope).empty();
+  } catch (const kj::Exception& e) { refused = e.getType() == kj::Exception::Type::DISCONNECTED; }
+  check(refused, "read headroom");
   WorkerdOutput::Pipes pipes;
   check(WorkerdOutput::open(pipes), "open pipes");
   const auto writer = dup(pipes.stdoutWrite);
@@ -439,9 +538,14 @@ void slowDisk() {
   for (auto& promise : pending) {
     try { promise.wait(io.waitScope); } catch (const kj::Exception&) {}
   }
+  check(Reply(quota.wait(io.waitScope)).number("linesPerSecond") == 80, "queued quota");
+  Reply lost(WorkerdOutput::workerLogs(provider, "b/x", 0, 0, 10).wait(io.waitScope));
+  Reply state(WorkerdOutput::stateJson());
+  check(lost.number("droppedLines") == 2 && lost.number("keptLines") == 0 && lost.number("evictedLines") == 0 &&
+      json::field(json::field(state.root, "workerLogs"), "droppedLines").getNumber() == 6, "short append accounting");
   Reply rows(WorkerdOutput::workerLogs(provider, "a/x", 0, 0, 100).wait(io.waitScope));
-  check(rows.number("droppedLines") == 4 && rows.number("keptLines") == 64 &&
-      rows.lines().size() == 64 && rows.number("evictedLines") == 0, "backlog attribution");
+  check(rows.number("droppedLines") == 4 && rows.number("keptLines") == 63 &&
+      rows.lines().size() == 63 && rows.number("evictedLines") == 0, "backlog attribution");
 }
 }  // namespace
 
@@ -456,6 +560,9 @@ int main(int argc, char** argv) {
     return 0;
   }
   recovery();
+  emptyRestart();
+  failedScan();
+  damagedOwner();
   pressure();
   exhausted();
   quotas();

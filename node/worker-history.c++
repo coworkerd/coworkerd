@@ -38,10 +38,10 @@ struct File {
   }
 };
 
-bool readAt(int fd, void* data, size_t size, uint64_t offset) {
+bool readAt(int fd, void* data, size_t size, uint64_t offset, TenantLogs::Read get = ::pread) {
   auto* p = static_cast<char*>(data);
   while (size) {
-    const auto n = pread(fd, p, size, offset);
+    const auto n = get(fd, p, size, offset);
     if (n < 0 && errno == EINTR) continue;
     if (n == 0) errno = EIO;
     if (n <= 0) return false;
@@ -111,9 +111,10 @@ bool consumeNumber(std::string_view& text, std::string_view prefix, uint64_t& va
 
 class TenantLogs::Impl {
 public:
-  Impl(WorkerLogCounters& shared, const WorkerLogSettings& settings, std::string directory, Write writeRecord)
+  Impl(WorkerLogCounters& shared, const WorkerLogSettings& settings, std::string directory, Write writeRecord, Read scanRead)
       : shared(shared), settings(settings), directory(std::move(directory)),
-        writeRecord(writeRecord ? writeRecord : ::write), usageEpoch(newEpoch()), epoch(usageEpoch) {
+        writeRecord(writeRecord ? writeRecord : ::write), scanRead(scanRead ? scanRead : ::pread),
+        usageEpoch(newEpoch()), epoch(usageEpoch) {
     recover();
     gauges();
   }
@@ -170,6 +171,7 @@ public:
   // "!quota <tenant> <linesPerSecond> <bufferBytes>" (0 0: the defaults again) and "!usage" (each tenant's
   // kept and dropped lines since the drainer started).
   std::string query(std::string_view request, uint64_t now) {
+    if (!loaded && !request.starts_with("!quota ")) return "{\"error\":\"history unavailable\"}";
     if (request.starts_with("!")) return command(request);
     std::string worker, cursor, since, limit;
     {
@@ -206,8 +208,8 @@ public:
           chosen.push_back(&*it);
         }
       } else {
-        for (auto it = entries.rbegin(); it != entries.rend() && chosen.size() < count && it->atUnixMs >= sinceUnixMs; ++it)
-          if (mine(*it)) chosen.push_back(&*it);
+        for (auto it = entries.rbegin(); it != entries.rend() && chosen.size() < count; ++it)
+          if (it->atUnixMs >= sinceUnixMs && mine(*it)) chosen.push_back(&*it);
         std::reverse(chosen.begin(), chosen.end());
       }
       for (const auto* entry : chosen) {
@@ -273,6 +275,7 @@ private:
           (quota.bufferBytes && (quota.bufferBytes < 4096 || quota.bufferBytes > settings.totalBufferBytes)))
         return "{\"error\":\"invalid quota\"}";
       if (!quota.linesPerSecond && !quota.bufferBytes) quotas.erase(tenant); else quotas[tenant] = quota;
+      if (!loaded) return "{\"error\":\"history unavailable\"}";
       if (auto it = tenants.find(tenant); it != tenants.end()) {
         const bool trimmed = trim(it->second, bufferBytes(tenant));
         gauges();
@@ -559,6 +562,22 @@ private:
     return true;
   }
 
+  // Either copy of the tenant can be damaged. Prefer the JSON owner
+  // only when restoring the label from it reproduces the original hash.
+  static std::string damagedOwner(const Header& h, std::string& body) {
+    if (h.hash(body) == h.digest) return body.substr(0, body.find('{'));
+    const size_t start = h.tenantSize;
+    const auto label = body.substr(0, start);
+    if (start > 63 || start >= body.size()) return label;
+    for (std::string_view key : {",\"workerId\":\"", ",\"tenant\":\""}) {
+      const auto pos = body.find(key, start);
+      if (pos == std::string::npos || body.size() - pos - key.size() < start) continue;
+      body.replace(0, start, body, pos + key.size(), start);
+      if (h.hash(body) == h.digest) return body.substr(0, start);
+    }
+    return label;
+  }
+
   bool scan(uint64_t id) {
     File file(path(id), O_RDWR);
     struct stat info;
@@ -569,14 +588,14 @@ private:
     uint64_t offset = 0;
     while (size - offset >= sizeof(Header)) {
       Header h;
-      if (!readAt(file.fd, &h, sizeof h, offset)) return false;
+      if (!readAt(file.fd, &h, sizeof h, offset, scanRead)) return false;
       if (h.inverse != ~h.length || h.copy != h.length) {
         damaged = true;
         if (h.copy == ~h.inverse) h.length = h.copy;
       }
       if (h.length > MAX_RECORD || h.length > size - offset - sizeof h) break;
       std::string body(h.length, '\0');
-      if (!readAt(file.fd, body.data(), body.size(), offset + sizeof h)) return false;
+      if (!readAt(file.fd, body.data(), body.size(), offset + sizeof h, scanRead)) return false;
       Entry entry{};
       entry.segment = id;
       entry.offset = offset;
@@ -585,7 +604,7 @@ private:
         if (damaged || !decode(h, body, entry) || entry.seq < id || entry.seq > ceiling ||
             (!order.empty() && entry.seq <= order.rbegin()->first)) {
           damaged = true;
-          auto owner = body.substr(0, h.tenantSize);
+          auto owner = damagedOwner(h, body);
           if (!owner.empty() && owner.size() <= 63 && std::all_of(owner.begin(), owner.end(), nameCharacter))
             lost(tenants[owner]);
           else shared.tenantEvictedLines.fetch_add(1, std::memory_order_relaxed);
@@ -601,6 +620,21 @@ private:
   }
 
   void recover() {
+    openHistory();
+    // A failed scan may have indexed only a prefix. Never publish that
+    // prefix or let a quota change unlink its unread suffix.
+    if (!loaded && lock) {
+      order.clear();
+      for (auto& [tenant, log] : tenants) {
+        log.entries.clear();
+        log.bytes = 0;
+      }
+      segments.clear();
+      total = disk = 0;
+    }
+  }
+
+  void openHistory() {
     if (::mkdir(directory.c_str(), 0700) != 0 && errno != EEXIST) return;
     lock.emplace(directory, O_RDONLY | O_DIRECTORY);
     if (lock->fd < 0 || fchmod(lock->fd, 0700) != 0) {
@@ -633,6 +667,8 @@ private:
         if (error) return;
       }
       if (error) return;
+      // A follow poll can already see the epoch before the first write.
+      if (!reserve(1)) { lock.reset(); return; }
     } else {
       ::unlink((directory / "repack").c_str());
       std::sort(ids.begin(), ids.end());
@@ -641,18 +677,19 @@ private:
       // here would destroy a valid larger history before the first quota.
       if (!room(0, 0)) return;
     }
-    writable = true;
+    loaded = writable = true;
   }
 
   WorkerLogCounters& shared;
   const WorkerLogSettings settings;
   const fs::path directory;
   const Write writeRecord;
+  const Read scanRead;
   const std::string usageEpoch;
   std::string epoch;
   std::optional<File> lock;
   fs::path marker;
-  bool writable = false;
+  bool loaded = false, writable = false;
   std::map<std::string, Log> tenants;
   std::map<std::string, Quota> quotas;
   std::map<uint64_t, Segment> segments;
@@ -664,7 +701,8 @@ private:
 };
 
 TenantLogs::TenantLogs(WorkerLogCounters& shared, const WorkerLogSettings& settings, std::string directory,
-    Write writeRecord): impl(std::make_unique<Impl>(shared, settings, std::move(directory), writeRecord)) {}
+    Write writeRecord, Read scanRead)
+    : impl(std::make_unique<Impl>(shared, settings, std::move(directory), writeRecord, scanRead)) {}
 TenantLogs::~TenantLogs() = default;
 void TenantLogs::backlogDrop(const std::string& tenant, uint64_t count) { impl->backlogDrop(tenant, count); }
 void TenantLogs::add(const std::string& processId, const TenantLine& line, uint64_t now) {

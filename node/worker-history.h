@@ -21,8 +21,9 @@ struct WorkerLogCounters {
 class TenantLogs {
 public:
   using Write = ssize_t (*)(int, const void*, size_t);
+  using Read = ssize_t (*)(int, void*, size_t, off_t);
   TenantLogs(WorkerLogCounters& counters, const WorkerLogSettings& settings, std::string directory,
-      Write writeRecord = nullptr);
+      Write writeRecord = nullptr, Read scanRead = nullptr);
   ~TenantLogs();
 
   void backlogDrop(const std::string& tenant, uint64_t count);

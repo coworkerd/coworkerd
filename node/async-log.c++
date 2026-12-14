@@ -100,7 +100,7 @@ struct OutputShared: WorkerLogCounters {
   std::array<OutputSlot, OUTPUT_SLOTS> slots;
 };
 struct AttachMessage {
-  uint32_t magic, slot, processClass, reserved;
+  uint32_t magic, slot, processClass, quota;
   uint64_t generation;
   int64_t pid;
   char processId[16];
@@ -281,14 +281,14 @@ private:
       // A log query: the query thread reads its request and answers on this descriptor.
       {
         std::lock_guard lock(queryMutex);
-        if (record.lines && queryDescriptors.size() >= OUTPUT_PENDING_QUERIES) {
-          pendingDrops[record.tenant] += record.lines;
+        if (!record.quota && queryDescriptors.size() >= OUTPUT_PENDING_QUERIES) {
+          if (record.lines) pendingDrops[record.tenant] += record.lines;
           shared.tenantDroppedLines.fetch_add(record.lines, std::memory_order_relaxed);
           shared.queryFailures.fetch_add(1, std::memory_order_relaxed);
           ::close(received[0]);
           return;
         }
-        queryDescriptors.push_back(received[0]);
+        queryDescriptors.push_back({received[0], record.tenant, record.lines});
       }
       queryWake.notify_one();
       return;
@@ -506,23 +506,25 @@ private:
   void queryLoop() {
     tenants.emplace(shared, settings, sinkPath + ".history");
     for (;;) {
-      int fd = -1;
+      Query query;
       std::map<std::string, uint64_t> dropped;
       {
         std::unique_lock lock(queryMutex);
         queryWake.wait(lock, [&] { return !queryDescriptors.empty() || queriesDone; });
         if (queryDescriptors.empty()) break;
-        fd = queryDescriptors.front();
+        query = std::move(queryDescriptors.front());
         queryDescriptors.pop_front();
         dropped.swap(pendingDrops);
       }
       for (const auto& [name, count] : dropped) tenants->backlogDrop(name, count);
-      answer(fd);
-      ::close(fd);
+      answer(query);
+      ::close(query.fd);
     }
     tenants.reset();
   }
-  void answer(int fd) {
+  struct Query { int fd; std::string tenant; uint32_t lines; };
+  void answer(const Query& query) {
+    const int fd = query.fd;
     fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
     const auto deadline = monotonicMs() + OUTPUT_QUERY_IO_MS;
     auto wait = [&](short events) {
@@ -557,6 +559,12 @@ private:
     }
     const auto end = request.find('\n');
     if (end == std::string::npos || (whole && request.size() < whole)) {
+      // An admitted sender may have timed out with a partial body in
+      // the socket. No part of a short append reaches storage.
+      if (query.lines) {
+        tenants->backlogDrop(query.tenant, query.lines);
+        shared.tenantDroppedLines.fetch_add(query.lines, std::memory_order_relaxed);
+      }
       shared.queryFailures.fetch_add(1, std::memory_order_relaxed);
       return;
     }
@@ -761,7 +769,7 @@ private:
   std::optional<TenantLogs> tenants;
   std::mutex queryMutex;
   std::condition_variable queryWake;
-  std::deque<int> queryDescriptors;
+  std::deque<Query> queryDescriptors;
   std::map<std::string, uint64_t> pendingDrops;  // Under queryMutex, counts only, no line data.
   bool queriesDone = false;
 };
@@ -965,6 +973,7 @@ public:
     for (int fd: pair) fcntl(fd, F_SETFD, FD_CLOEXEC);
     AttachMessage record{};
     record.magic = OUTPUT_QUERY_MAGIC;
+    record.quota = request.starts_with("!quota ");
     if (request.starts_with("!append ")) {
       auto body = std::string_view(request).substr(request.find('\n') + 1);
       if (auto line = parseTenantLine(body.substr(0, body.find('\n')))) {
