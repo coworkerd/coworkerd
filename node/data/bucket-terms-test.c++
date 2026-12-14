@@ -1,9 +1,13 @@
 #include "bucket-terms.h"
+#include "departure.h"
 #include "state/bucket-marker.h"
 #include "test-listing-progress.h"
 
+#include <cstdlib>
+#include <filesystem>
 #include <map>
 #include <stdexcept>
+#include <unistd.h>
 
 namespace {
 using namespace coworkerd;
@@ -143,8 +147,9 @@ struct Store {
     return page;
   }
   std::function<kj::Promise<void>()> marker = [] { return kj::READY_NOW; };
-  auto terms() {
-    return BucketTerms<Store, Records, TestListingProgress, TestTermStore>(*this, {}, shard, self, {
+  template <class Codec = Records>
+  auto terms(Codec codec = {}, Member owner = self) {
+    return BucketTerms<Store, Codec, TestListingProgress, TestTermStore>(*this, std::move(codec), shard, owner, {
       [this] { return live; },
       [this]() -> kj::Promise<void> { ++markers; return marker(); },
       [this]() -> kj::Promise<bool> { ++checks; return active; },
@@ -309,6 +314,172 @@ void locatorBeforeOpen(kj::WaitScope& wait) {
     expect(terms.createStart(shard, claim.number, Start::OPEN).wait(wait) == Start::OPEN &&
         proofs == 1 && store.writes == 2, "read-back republished a retired locator or start");
   }
+}
+
+kj::Promise<void> checkHolder(const kj::Directory& disk, const TermRecord& first,
+    const Database& facet, Store& store) {
+  Term term{WRITE_GENERATION, first.number};
+  Handover local{4,
+    [&](TermRecord, size_t) -> kj::Promise<std::optional<Handover::Page>> {
+      // The drained index records two admissions independently of how far
+      // this holder got persisting its terminal settlement.
+      return std::optional{Handover::Page{1, {{facet, term, 2}}}};
+    },
+    [&](Database db, Term t) -> kj::Promise<OwnerEvidence> {
+      return RecoveryJournal(disk, db, t).read();
+    },
+    [&](std::string path) -> kj::Promise<bool> {
+      expect(path == key(FacetKey{facet, true}), "checked a different facet mark");
+      auto result = co_await store.get(std::move(path));
+      requireStorage(result.status == 200 || result.status == 404, "unknown facet mark");
+      co_return result.status == 200;
+    }};
+  co_await local.verify(first);
+}
+
+// Both recorded partners must answer (two partners, one confirmation).
+// The term and alarm services are fixtures. Reopen a separate real journal
+// for each holder after draining and discarding all in-memory proofs.
+void restartBeforeOpen(kj::WaitScope& wait, bool stale) {
+  const TermRecord first{shard, 1, self, "instance", std::string(32, '1'), "first", 10,
+      {}, 0, {"peer", "other"}, 1};
+  const TermRecord next{shard, 2, original.back(), "instance", std::string(32, '2'), "takeover", 20,
+      self, 1, {"other"}, 1};
+  const Database facet{{shard.namespaceId, "0000000000000003" + std::string(48, 'a')}, 3};
+  const Term term{WRITE_GENERATION, first.number};
+  const auto oldClue = termLocator(first), newClue = termLocator(next);
+  struct RestartRecords: Records {
+    TermRecord first, next;
+    std::optional<TermRecord> decodeTerm(std::string_view bytes) const {
+      if (bytes == encodeTerm(first)) return first;
+      if (bytes == encodeTerm(next)) return next;
+      return {};
+    }
+  } records{{}, first, next};
+
+  Store store;
+  store.current.push_back({"other", 27});
+  store.listed = first.number;
+  store.confirm = [&](AlarmLocator clue) -> kj::Promise<AlarmLocator> {
+    store.bucket.emplace(key(clue), "");
+    return clue;
+  };
+  {
+    auto owner = store.terms(records, first.owner);
+    expect(owner.createTerm(first, store.current, {}).wait(wait) == Creation::MATCH &&
+        owner.createStart(shard, 1, Start::OPEN).wait(wait) == Start::OPEN &&
+        store.bucket.contains(key(oldClue)), "first OPEN skipped its locator");
+  }
+
+  auto path = (std::filesystem::temp_directory_path() / "holder-restart-XXXXXX").string();
+  KJ_REQUIRE(::mkdtemp(path.data()) != nullptr);
+  KJ_DEFER({ std::error_code ignored; std::filesystem::remove_all(path, ignored); });
+  auto fs = kj::newDiskFilesystem();
+  auto reopen = [&](const std::string& id) {
+    return fs->getRoot().openSubdir(fs->getCurrentPath().evalNative((path + "/" + id).c_str()),
+        kj::WriteMode::MODIFY);
+  };
+  for (const auto& id: first.partners) {
+    std::filesystem::create_directory(path + "/" + id);
+    auto disk = reopen(id);
+    RecoveryJournal journal(*disk, facet, term);
+    RecordBorrows borrows;
+    auto held = borrows.borrow();
+    journal.expose(1);
+    auto drained = borrows.close();
+    expect(!drained.poll(wait), "drained a borrowed record");
+    if (!stale || id == first.partners.front()) journal.expose(2);
+    held.reset();
+    drained.wait(wait);
+  }
+  store.bucket.emplace(key(FacetKey{facet, false}), "binding");
+  store.bucket.emplace(key(FacetKey{facet, true}), "");
+  for (const auto& id: first.partners) {
+    auto disk = reopen(id);
+    RecoveryJournal journal(*disk, facet, term);
+    bool uncertain = id == first.partners.back();
+    if (!uncertain) journal.settle(2, DeletionBasis::FACET);
+    else if (stale) journal.settle(1, DeletionBasis::FACET);
+  }
+
+  store.current.erase(store.current.begin());  // The first owner has left membership.
+  auto successor = store.terms(records, next.owner);
+  bool discovered = false;
+  LocatorRecovery<decltype(successor)> discovery(successor, {
+    [&](const Member& member) { return member.nodeId == self.nodeId; },
+    [&](TermRecord current) -> kj::Promise<void> {
+      discovered = current.number == first.number;
+      return kj::READY_NOW;
+    },
+    [&](AlarmLocator clue) -> kj::Promise<bool> { return store.bucket.contains(key(clue)); }
+  });
+  auto prefix = alarmsPrefix(shard);
+  auto hints = store.bucket.lower_bound(prefix);
+  expect(hints == store.bucket.end() || !hints->first.starts_with(prefix), "expected idle shard");
+  expect(!discovery.replacement(oldClue).wait(wait), "empty hints retired the only locator");
+  for (const auto& item: store.bucket) {
+    auto parsed = parseKey(item.first);
+    if (!parsed) continue;
+    if (auto clue = std::get_if<AlarmLocator>(&*parsed)) discovery.follow(*clue).wait(wait);
+  }
+  expect(discovered, "restart lost an idle shard");
+  expect(successor.createTerm(next, store.current, {}).wait(wait) == Creation::MATCH, "lost successor");
+  store.listed = next.number;
+
+  auto gate = kj::newPromiseAndFulfiller<void>();
+  store.confirm = [&](AlarmLocator clue) -> kj::Promise<AlarmLocator> {
+    expect(clue == newClue, "confirmed a different locator");
+    store.bucket.emplace(key(clue), "");
+    co_await gate.promise;
+    co_return clue;
+  };
+  auto finish = [&]() -> kj::Promise<Start> {
+    for (const auto& id: first.partners) {
+      auto disk = reopen(id);
+      co_await checkHolder(*disk, first, facet, store);
+    }
+    co_return co_await successor.createStart(shard, next.number, Start::OPEN);
+  };
+  auto blocked = finish();
+  expect(blocked.poll(wait), "incomplete holder reached locator publication");
+  rejected(kj::mv(blocked), wait);
+  expect(!store.bucket.contains(key(newClue)) && !store.bucket.contains(name(2, EpochKey::START)) &&
+      !discovery.replacement(oldClue).wait(wait), "incomplete holder advanced the successor");
+  if (stale) return;
+  {
+    auto disk = reopen(first.partners.back());
+    RecoveryJournal journal(*disk, facet, term);
+    auto before = journal.read();
+    expect(before.exposed == 2 && !before.published && !before.settled, "mark settled an uncertain holder");
+    journal.settle(2, DeletionBasis::FACET);
+  }
+  for (const auto& id: first.partners) {
+    auto disk = reopen(id);
+    RecoveryJournal journal(*disk, facet, term);
+    auto saved = journal.read();
+    expect(saved.settled == 2 && saved.exposed == 2 && !saved.published, "lost exposure at restart");
+    try {
+      journal.expose(3);
+      throw std::runtime_error("settled stream reopened");
+    } catch (const kj::Exception&) {}
+  }
+  // The local decision must still be paired with the exact bucket mark.
+  store.unavailable = true;
+  {
+    auto disk = reopen(first.partners.back());
+    rejected(checkHolder(*disk, first, facet, store), wait);
+  }
+  store.unavailable = false;
+  auto pending = finish();
+  expect(!pending.poll(wait) && store.bucket.contains(key(oldClue)) && store.bucket.contains(key(newClue)) &&
+      !store.bucket.contains(name(2, EpochKey::START)) && !discovery.replacement(oldClue).wait(wait),
+      "pending successor retired a locator or opened early");
+  gate.fulfiller->fulfill();
+  expect(pending.wait(wait) == Start::OPEN && discovery.replacement(oldClue).wait(wait) == newClue,
+      "missing proof for the replacement locator");
+  store.bucket.erase(key(oldClue));
+  expect(store.bucket.contains(key(newClue)) && !discovery.replacement(newClue).wait(wait),
+      "lost current locator without hints");
 }
 
 void locatorRaces(kj::WaitScope& wait) {
@@ -610,6 +781,8 @@ int main() {
   locatorBeforeOpen(wait);
   markerBeforeTerm(wait);
   locatorRaces(wait);
+  restartBeforeOpen(wait, true);
+  restartBeforeOpen(wait, false);
   winners(wait);
   queuedCreate(wait);
   returningPartner(wait);
