@@ -113,7 +113,9 @@ public:
   // prefix through first - 1. A hole there requires an earlier start.
   virtual kj::Promise<PrefixEvidence> retainedPrefix(UnpublishedSuffix) = 0;
   // Durably invalidate exactly this suffix, preserving the valid prefix
-  // and forbidding number reuse in this term across restart. Idempotent.
+  // and forbidding number reuse in this term across restart. Persist the
+  // exact range and evidence needed to retry until verification succeeds.
+  // Repeating invalidation of that same range must be idempotent.
   virtual kj::Promise<void> invalidate(UnpublishedSuffix) = 0;
   // Verify the recovered image excludes these changes, includes the valid
   // prefix and cannot resurrect the invalidated suffix after restart.
@@ -166,6 +168,8 @@ public:
   // Use after teardown for a blocked suffix, before recovering individual
   // charges. Never discard a prefix or a record exposed to another node,
   // the uploader or a successful caller. A false result releases nothing.
+  // After a restart, reattach outstanding charges and retry this operation
+  // with the exact persisted range, even for one record, before reopening.
   virtual kj::Promise<bool> discardSuffix(UnpublishedSuffix, SuffixRecovery&) = 0;
 };
 std::unique_ptr<NodeUploadBudget> makeNodeUploadBudget(uint64_t limitBytes = 4ull << 30);

@@ -1378,10 +1378,10 @@ struct SuffixDisk final : SuffixRecovery {
   UnpublishedSuffix expected;
   std::set<uint64_t> local, bucket;
   std::map<uint64_t, Commit> wal;
-  std::optional<Term> discardTerm;
+  std::optional<UnpublishedSuffix> retired;
   bool known = false, conflict = false, loseReply = false, valid = false;
   bool liveFacet = false;
-  bool gated = false, retired = false;
+  bool gated = false;
   std::vector<Disk::Gate> gates;
   std::string order;
 
@@ -1414,11 +1414,11 @@ struct SuffixDisk final : SuffixRecovery {
     });
   }
   kj::Promise<void> invalidate(UnpublishedSuffix suffix) override {
-    return step(suffix, 'I').then([this]() -> kj::Promise<void> {
-      local.erase(local.lower_bound(expected.first), local.end());
-      wal.erase(wal.lower_bound(expected.first), wal.end());
-      discardTerm = expected.term;
-      retired = true;
+    return step(suffix, 'I').then([this, suffix]() -> kj::Promise<void> {
+      KJ_REQUIRE(!retired || *retired == suffix);
+      local.erase(local.lower_bound(suffix.first), local.end());
+      wal.erase(wal.lower_bound(suffix.first), wal.end());
+      retired = suffix;
       if (std::exchange(loseReply, false)) return KJ_EXCEPTION(DISCONNECTED, "lost discard reply");
       return kj::READY_NOW;
     });
@@ -1447,7 +1447,7 @@ void locateBoundary(kj::WaitScope& wait) {
   KJ_REQUIRE(!disk.retired && !node->reserve(facet, first, 1));
   disk.expected.first = 1;
   KJ_REQUIRE(node->discardSuffix(disk.expected, disk).wait(wait));
-  KJ_REQUIRE(disk.retired && bool(node->reserve(facet, first, 2 * recordSize)));
+  KJ_REQUIRE(disk.retired.has_value() && bool(node->reserve(facet, first, 2 * recordSize)));
 }
 
 void neverDiscardExposed(kj::WaitScope& wait) {
@@ -1611,11 +1611,17 @@ void restartSuffix(kj::WaitScope& wait) {
     KJ_REQUIRE(disk.local == std::set<uint64_t>{1});
   }
   // Discard persisted, but the first process never saw its reply.
+  // A second process fails image verification and then also exits.
+  {
+    auto node = restart();
+    KJ_REQUIRE(disk.retired == suffix);
+    KJ_REQUIRE(!node->discardSuffix(*disk.retired, disk).wait(wait));
+    KJ_REQUIRE(!node->reserve(facet, first, 1));
+  }
   auto node = restart();
-  KJ_REQUIRE(!node->discardSuffix(suffix, disk).wait(wait));
-  KJ_REQUIRE(!node->reserve(facet, first, 1));
   disk.valid = true;
-  KJ_REQUIRE(node->discardSuffix(suffix, disk).wait(wait));
+  KJ_REQUIRE(disk.retired == suffix);
+  KJ_REQUIRE(node->discardSuffix(*disk.retired, disk).wait(wait));
   KJ_REQUIRE(!node->reserve(root, first, 1));
   {
     auto free = node->reserve(facet, first, capacity - recordSize);
@@ -1628,7 +1634,7 @@ void restartSuffix(kj::WaitScope& wait) {
   auto& prefix = disk.wal.at(1);
   Disk cold;
   cold.recovered = prefix.payload.frames.at(24);
-  RecoveredDatabase image{prefix.number, prefix.postChecksum, pageSize, 1, false, disk.discardTerm};
+  RecoveredDatabase image{prefix.number, prefix.postChecksum, pageSize, 1, false, disk.retired->term};
   for (auto stale : {first, Term{first.generation, first.number - 1}}) {
     invalid([&]() {
       OwnerLog closed(root, record(2, stale), image, {}, limits, cold, sums, *cold.budget);
@@ -1908,8 +1914,9 @@ void retainFacetPrefix(kj::WaitScope& wait) {
       owner.flushes.at(1)->reject(KJ_EXCEPTION(FAILED, "second record missing"));
       KJ_REQUIRE(b.wait(wait) == no && !a.poll(wait) && log.unuploaded(0, 2).empty());
     }
+    node->recover(facet, first, 1, recordSize, false);
     SuffixDisk recovery({facet, first, 2, 2});
-    recovery.known = recovery.valid = true;
+    recovery.known = true;
     recovery.local.insert(1);
     KJ_REQUIRE(!node->discardSuffix(recovery.expected, recovery).wait(wait));
     KJ_REQUIRE(!recovery.retired && !node->reserve(root, first, 1));
@@ -1924,7 +1931,19 @@ void retainFacetPrefix(kj::WaitScope& wait) {
       recovery.liveFacet = false;
       recovery.expected.first = 1;
     }
-    KJ_REQUIRE(node->discardSuffix(recovery.expected, recovery).wait(wait));
+    KJ_REQUIRE(!node->discardSuffix(recovery.expected, recovery).wait(wait));
+    KJ_REQUIRE(recovery.retired == recovery.expected && !node->reserve(root, first, 1));
+    // The pending operation survives the loss of the live ledger. In
+    // this schedule the unresolved registration prevented all exposure.
+    node = makeNodeUploadBudget(2 * recordSize);
+    for (auto& c : owner.local) {
+      node->recover(c.database, c.term, c.number, owner.recordBytes(c.payload), false,
+          RecoveryExposure::NEVER_EXPOSED);
+    }
+    KJ_REQUIRE(!node->reserve(root, first, 1));
+    recovery.valid = true;
+    KJ_REQUIRE(node->discardSuffix(*recovery.retired, recovery).wait(wait));
+    KJ_REQUIRE(!node->discardSuffix(*recovery.retired, recovery).wait(wait));
     KJ_REQUIRE(recovery.local.contains(1) == won && !node->reserve(facet, first, 1));
     {
       auto available = node->reserve(root, first, won ? recordSize : 2 * recordSize);
