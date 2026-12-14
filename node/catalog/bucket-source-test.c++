@@ -1,0 +1,253 @@
+#include "bucket-source.h"
+
+#include <stdexcept>
+
+namespace {
+using namespace coworkerd;
+using namespace coworkerd::catalog;
+using namespace coworkerd::state;
+
+void check(bool ok, const char* reason) {
+  if (!ok) throw std::runtime_error(reason);
+}
+
+#ifdef COWORKERD_TEST_FAKE_CATALOG_SOURCE
+struct Base: RoutedSource {
+  using RoutedSource::RoutedSource;
+  static constexpr kj::Exception::DetailTypeId OVERSIZED_HEAD_DETAIL = 42;
+  virtual bool matchesDefinition(const Manifest&, const CodeObject&) const = 0;
+};
+#else
+using Base = RoutedSource;
+#endif
+
+struct Store {
+  std::map<std::string, std::string> data;
+  std::map<std::string, unsigned> reads;
+  std::map<std::string, ObjectResponse> errors;
+  std::vector<std::string> directories;
+
+  void put(const CodeObject& object) { data[key(object.key)] = object.bytes; }
+  void publish(const Manifest& m) {
+    data[key(TenantIdKey{m.tenantId, false})] = encodeRegistration(TenantRegistration{m.tenantId, 1});
+    data[key(ManifestKey{m.tenantId, m.revision})] = encodeManifest(m, {});
+  }
+
+  kj::Promise<ObjectResponse> get(std::string name) {
+    check(ObjectStore::stateKey(name, false), "non-state lookup");
+    ++reads[name];
+    if (errors.contains(name)) co_return errors.at(name);
+    if (!data.contains(name)) co_return ObjectResponse{404, "<Error><Code>NoSuchKey</Code></Error>"};
+    co_return ObjectResponse{200, data.at(name)};
+  }
+  kj::Promise<std::optional<ListedObject>> headObject(std::string name) {
+    if (!data.contains(name)) co_return std::nullopt;
+    co_return ListedObject{name, 0, "validator", data.at(name).size()};
+  }
+  kj::Promise<ObjectResponse> getRange(std::string name, uint64_t start, uint64_t count, std::string etag) {
+    check(!start && count == data.at(name).size() && etag == "validator", "wrong tenant range");
+    co_return ObjectResponse{206, data.at(name)};
+  }
+  kj::Promise<ObjectListingPage> listPage(std::string prefix, uint32_t, std::string token,
+      std::string delimiter, std::string after) {
+    check(token.empty() && delimiter.empty(), "unexpected listing");
+    directories.push_back(prefix);
+    ObjectListingPage result;
+    for (const auto& [name, body]: data)
+      if (name.starts_with(prefix) && name > after) result.objects.push_back({name});
+    co_return result;
+  }
+};
+
+std::optional<uint64_t> noHint(std::string_view) { KJ_FAIL_REQUIRE("unexpected hint"); }
+
+struct Source final: BucketSource<Store, Base> {
+  uint64_t now = 0;
+  explicit Source(Store& store): BucketSource("entry.test", store, ManifestLimits{}.encodedBytes, noHint) {}
+  uint64_t monotonicMs() const override { return now; }
+  kj::Promise<std::optional<Claim>> latest(std::string) override { co_return std::nullopt; }
+  kj::Promise<std::optional<NamespaceRegistration>> registration(std::string) override {
+    KJ_FAIL_REQUIRE("unexpected namespace read");
+  }
+};
+
+Manifest active(std::string id) {
+  Manifest m{};
+  m.tenantId = std::move(id);
+  m.revision = 1;
+  m.status = "active";
+  m.writer = std::string(16, 'a');
+  m.computation.front() = 1;
+  m.deletion = "null";
+  return m;
+}
+
+struct Fixture {
+  Store store;
+  Source source{store};
+  Manifest tenant = active("a");
+  CodeObject script = module("a", "export default {}");
+  CodeObject asset = module("a", std::string("a\0b", 3));
+  PackageContents contents{{{"main.js", "esm", script.key.hash, script.bytes.size()}}, {}, 0};
+
+  Fixture() {
+    store.put(script);
+    store.put(asset);
+  }
+  CodeObject add(std::string worker, std::string label, const CodeObject& directory,
+      bool assets = false, std::string main = "main.js") {
+    VersionDefinition version;
+    version.versionId = label;
+    version.compatibilityDate = "2025-01-01";
+    version.mainModule = std::move(main);
+    version.contentHash = directory.key.hash;
+    version.assets = assets;
+    if (assets) version.assetsNotFoundHandling = "none";
+    auto code = definition("a", worker, version);
+    store.put(code);
+    store.put(directory);
+    auto& w = tenant.workers[worker];
+    w.versions[label] = {code.key.hash, 1};
+    w.active = ManifestPointer{label, code.key.hash, {}};
+    return code;
+  }
+  void withAssets() {
+    contents.assets = {{"/asset", asset.key.hash, "text/plain", asset.bytes.size()},
+        {"/alias", asset.key.hash, "text/plain", asset.bytes.size()}};
+  }
+  void refuse(kj::WaitScope& wait) {
+    try {
+      source.content(tenant).wait(wait);
+    } catch (const kj::Exception& error) {
+      check(isStorageFailure(error), "wrong content error");
+      return;
+    }
+    throw std::runtime_error("accepted an incomplete or inconsistent read");
+  }
+};
+
+void inventory(kj::WaitScope& wait) {
+  Fixture f;
+  auto single = package("a", f.contents);
+  auto first = f.add("site", "one", single);
+  f.withAssets();
+  auto assets = package("a", f.contents);
+  auto second = f.add("site", "two", assets, true);
+  auto third = f.add("other", "one", assets, true);
+  f.store.publish(f.tenant);
+  auto loaded = f.source.read("a").wait(wait);
+  check(loaded && *loaded == f.tenant, "manifest changed on load");
+  loaded->readOnly = true;
+  f.store.reads.clear();
+  auto objects = f.source.content(*loaded).wait(wait);
+  check(objects.size() == 7 && f.store.reads.size() == 7, "incomplete or repeated inventory");
+  for (const auto& expected: {first, second, third, single, assets, f.script, f.asset}) {
+    auto name = key(expected.key);
+    check(f.store.reads.at(name) == 1, "reread a shared key");
+    check(std::ranges::count_if(objects, [&](const auto& object) {
+      return object.key == expected.key && object.bytes == expected.bytes;
+    }) == 1, "lost key or changed stored bytes");
+  }
+  auto foreign = module("aa", f.script.bytes);
+  f.store.put(foreign);
+  f.store.data.erase(key(f.script.key));
+  f.store.reads.clear();
+  auto partial = f.source.content(*loaded).wait(wait);
+  check(partial.size() == 6 && f.store.reads.at(key(f.script.key)) == 1 &&
+      !f.store.reads.contains(key(foreign.key)), "substituted a neighboring tenant's module");
+  f.store.data.erase(key(assets.key));
+  f.store.reads.clear();
+  partial = f.source.content(*loaded).wait(wait);
+  check(partial.size() == 4 && f.store.reads.at(key(assets.key)) == 1 &&
+      f.store.reads.contains(key(single.key)) && !f.store.reads.contains(key(f.asset.key)), "missing directory");
+  for (auto reply: {ObjectResponse{404, "<Error><Code>NoSuchBucket</Code></Error>"}, ObjectResponse{503, {}}}) {
+    f.store.errors[key(f.script.key)] = reply;
+    f.refuse(wait);
+  }
+}
+
+void invalid(kj::WaitScope& wait) {
+  Fixture f;
+  auto dir = package("a", f.contents);
+  auto root = f.add("site", "one", dir);
+  auto& worker = f.tenant.workers.at("site");
+  worker.active.reset();
+  auto version = worker.versions.extract("one");
+  version.key() = "different";
+  worker.versions.insert(std::move(version));
+  auto rejected = f.source.content(f.tenant).wait(wait);
+  check(rejected.size() == 1 && !f.source.matchesDefinition(f.tenant, rejected.front()) &&
+      !f.store.reads.contains(key(dir.key)), "followed a mislabeled definition");
+
+  Fixture badHash;
+  badHash.add("site", "one", dir);
+  badHash.store.data[key(dir.key)] += " ";
+  rejected = badHash.source.content(badHash.tenant).wait(wait);
+  check(rejected.size() == 2 && !verifyContent(rejected.back()) &&
+      !badHash.store.reads.contains(key(f.script.key)), "followed a corrupt directory");
+  badHash.store.data.erase(key(root.key));
+  check(badHash.source.content(badHash.tenant).wait(wait).empty(), "cached a missing definition");
+
+  Fixture wrongSize;
+  ++wrongSize.contents.modules.front().bytes;
+  wrongSize.add("site", "one", package("a", wrongSize.contents));
+  wrongSize.refuse(wait);
+
+  Fixture aliases;
+  aliases.withAssets();
+  // The directory sorts /alias before /asset. Keep the first length
+  // correct so a later body check cannot mask a missed alias conflict.
+  ++aliases.contents.assets.front().bytes;
+  aliases.add("site", "one", package("a", aliases.contents), true);
+  aliases.refuse(wait);
+  check(!aliases.store.reads.contains(key(aliases.asset.key)), "read a leaf despite conflicting lengths");
+
+  Fixture wrongMain;
+  wrongMain.add("site", "one", dir, false, "other.js");
+  wrongMain.refuse(wait);
+  Fixture wrongAssets;
+  wrongAssets.add("site", "one", dir, true);
+  wrongAssets.refuse(wait);
+  Fixture disagree;
+  disagree.add("site", "one", dir);
+  disagree.add("site", "two", dir, true);
+  disagree.refuse(wait);
+}
+
+#ifndef COWORKERD_TEST_FAKE_CATALOG_SOURCE
+void residentContent(kj::WaitScope& wait) {
+  Fixture f;
+  f.store.publish(active("default"));
+  f.withAssets();
+  f.add("site", "one", package("a", f.contents), true);
+  f.tenant.workers.at("site").routes = {{"*", "/a"}};
+  f.store.publish(f.tenant);
+  TenantCatalog catalog(f.source, {4, 8, 100, 100, 1000, 200}, "entry.test", f.source.contentGraph());
+  catalog.start({}).wait(wait);
+  check(f.store.directories == std::vector<std::string>(2, manifestsPrefix("default")), "eager tenant load");
+  auto held = std::get<Tenant>(catalog.route("entry.test", "/a?q").wait(wait));
+  check(held->content->size() == 4 && f.source.selectWorker("entry.test", "/a", held) == "site", "cold route");
+  f.source.now = 200;
+  f.store.data[key(f.asset.key)] = "broken";
+  bool failed = false;
+  try { catalog.recheckDue().wait(wait); } catch (const kj::Exception&) { failed = true; }
+  check(failed && std::get<LookupError>(catalog.byId("a").wait(wait)) == LookupError::STORAGE_UNAVAILABLE,
+      "corrupt asset left a resident published");
+  check(held->content->size() == 4, "changed an in-flight request");
+  f.store.put(f.asset);
+  f.source.now = 400;
+  catalog.recheckDue().wait(wait);
+  check(std::holds_alternative<Tenant>(catalog.byId("a").wait(wait)), "failed to restore the verified tenant");
+}
+#endif
+}  // namespace
+
+int main() {
+  kj::EventLoop loop;
+  kj::WaitScope wait(loop);
+  inventory(wait);
+  invalid(wait);
+#ifndef COWORKERD_TEST_FAKE_CATALOG_SOURCE
+  residentContent(wait);
+#endif
+}

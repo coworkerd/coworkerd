@@ -1,0 +1,10 @@
+add_executable(coworkerd-bucket-source-test EXCLUDE_FROM_ALL
+  node/catalog/bucket-source-test.c++ node/catalog/routed-source.c++)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/node/catalog/tenant-catalog.c++")
+  target_sources(coworkerd-bucket-source-test PRIVATE node/catalog/tenant-catalog.c++)
+else()
+  target_compile_definitions(coworkerd-bucket-source-test PRIVATE COWORKERD_TEST_FAKE_CATALOG_SOURCE)
+endif()
+target_link_libraries(coworkerd-bucket-source-test PRIVATE common)
+add_test(NAME catalog-bucket-source COMMAND coworkerd-bucket-source-test)
+add_dependencies(check coworkerd-bucket-source-test)
