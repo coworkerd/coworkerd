@@ -376,6 +376,7 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
       auto n = stream.workerCharges.begin()->first;
       co_await stream.pendingWrites.wrap(io.settleFailedAppend(id.position(n)));
       stream.workerCharges.erase(n);
+      if (io.diskFull()) relievePressure();
     }
   }
 
@@ -615,6 +616,9 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
         }
       }
       unsettled = false;
+      // The worker can persist a record after the pressure scan read
+      // the last page. Check again once that result is visible.
+      if (!stream.deleted && io.diskFull()) relievePressure();
     }
     if (stream.discarding) co_await stream.discarding->addBranch();
     KJ_REQUIRE(!stream.needsDiscard, "unsettled deleted write");
@@ -838,10 +842,18 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
     // A scan can synchronously discover deletion and cancel a write.
     // Let the flush that noticed pressure unwind first.
     co_await kj::evalLater([] {});
+    std::exception_ptr failure;
     do {
       pressureAgain = false;
-      co_await drain({}, 0, true);
+      try {
+        co_await drain({}, 0, true);
+      } catch (...) {
+        // A newer full-disk observation may concern writes beyond the
+        // failed scan's last page. Run its scan before reporting failure.
+        failure = std::current_exception();
+      }
     } while (pressureAgain);
+    if (failure) std::rethrow_exception(failure);
   }
 
   kj::Promise<void> visit(const PartnerRecovery& entry, uint64_t now, bool force, bool scoped) {

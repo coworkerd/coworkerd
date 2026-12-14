@@ -179,6 +179,7 @@ struct Fake final: PartnerIO, TestCodec {
   unsigned fenceCalls = 0;
   std::optional<Term> stalledFence;
   bool unknownExistence = false, loseCreateReply = false;
+  std::optional<Database> loseCreateFor;
   std::optional<std::pair<FileKey, std::string>> delayedCreate;
   bool failFlush = false, failCreate = false, failEvidence = false, failFence = false;
   bool full = false, lookupFails = false, expireDuringReplay = false;
@@ -415,8 +416,9 @@ struct Fake final: PartnerIO, TestCodec {
     }));
     attempts.push_back(key);
     co_await create.pass();
-    if (loseCreateReply) delayedCreate.emplace(key, bytes);
-    KJ_REQUIRE(!failCreate && !loseCreateReply && failingDatabase != key.database.number, "create timed out");
+    bool lost = loseCreateReply || loseCreateFor == key.database;
+    if (lost) delayedCreate.emplace(key, bytes);
+    KJ_REQUIRE(!failCreate && !lost && failingDatabase != key.database.number, "create timed out");
     KJ_REQUIRE(!unknownExistence, "unresolved existence");
     if (std::none_of(bucket.begin(), bucket.end(), [&](auto& entry) { return key == entry.first; }))
       bucket.emplace_back(key, std::move(bytes));
@@ -2068,6 +2070,67 @@ void pressureAfterDeletion(kj::WaitScope& wait) {
   KJ_REQUIRE(io.discards == 1 && io.rows.empty() && io.unsynced.empty() && io.attempts.empty());
 }
 
+void pressureAcrossFailedScan(kj::WaitScope& wait) {
+  Fake io;
+  PartnerLog log("peer", io, 30000, io.limit, io);
+  confirmed(Record{1}.send(log).wait(wait), 1);
+  io.create.hold = io.full = true;
+  refused(Record{2}.send(log).wait(wait), PartnerReply::FULL);
+  wait.poll();
+  KJ_REQUIRE(io.recoveryPages == 1 && io.create.waiting.size() == 1);
+  io.full = false;
+  auto object = onShard(tenantB.number);
+  object.namespaceId = tenantB.namespaceId;
+  Database other{object, 0};
+  confirmed(Record{1, other, old, tenantB.number}.send(log, 10).wait(wait), 1, other);
+  io.flush.hold = io.failFlush = true;
+  auto write = Record{2}.send(log, 11);
+  KJ_REQUIRE(!write.poll(wait));
+  io.full = true;
+  io.flush.release();
+  refused(write.wait(wait), PartnerReply::FULL);
+  KJ_REQUIRE(io.recoveryPages == 1 && io.bucket.empty());
+  io.full = false;
+  io.loseCreateFor = db;
+  io.create.release();
+  wait.poll();
+  KJ_REQUIRE(io.delayedCreate.has_value() && io.recoveryPages == 2 && io.durable.size() == 1);
+  KJ_REQUIRE(io.bucket.size() == 1 && io.bucket.front().first.database == other);
+  io.loseCreateFor.reset();
+  log.tick(90000).wait(wait);
+  KJ_REQUIRE(io.bucket.size() == 2 && io.durable.empty());
+}
+
+void pressureAfterWorker(kj::WaitScope& wait) {
+  for (bool retry : {false, true}) {
+    Fake io;
+    PartnerLog log("peer", io, 30000, io.limit, io);
+    io.copyToWorker = io.failFlush = io.flush.hold = io.workerGate.hold = true;
+    auto write = Record{1}.send(log, 10);
+    KJ_REQUIRE(!write.poll(wait));
+    io.full = true;
+    io.flush.release();
+    KJ_REQUIRE(!write.poll(wait) && io.recoveryPages == 1 && io.durable.empty() && io.worker.has_value());
+    std::optional<kj::Promise<void>> tick;
+    if (retry) {
+      io.failSettlement = true;
+      io.workerGate.release();
+      fails(kj::mv(write), wait, "worker barrier failed");
+      io.failSettlement = false;
+      io.workerGate.hold = true;
+      tick.emplace(log.tick(11));
+      KJ_REQUIRE(!tick->poll(wait) && io.recoveryPages == 2 && io.durable.empty());
+    }
+    io.persistWorker = true;
+    io.workerGate.release();
+    if (retry) tick->wait(wait);
+    else refused(write.wait(wait), PartnerReply::FULL);
+    wait.poll();
+    KJ_REQUIRE(io.full && io.bucket.size() == 1 && io.durable.empty() && !io.worker);
+    KJ_REQUIRE(io.recoveryPages == 2u + retry && io.settlements == 1u + retry);
+  }
+}
+
 void pressureDuringFlush(kj::WaitScope& wait) {
   Fake io;
   PartnerLog log("peer", io, 30000, io.limit, io);
@@ -3420,6 +3483,8 @@ int main() {
   noticesAndSilence(wait);
   limitsAndPressure(wait);
   pressureAfterDeletion(wait);
+  pressureAcrossFailedScan(wait);
+  pressureAfterWorker(wait);
   pressureDuringFlush(wait);
   retryTrim(wait);
   orderedUploads(wait);
