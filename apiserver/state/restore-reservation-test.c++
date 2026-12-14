@@ -65,6 +65,7 @@ struct Names final: NamespaceStore {
   std::set<std::string> marks;
   std::vector<std::string> draws;
   bool loseRegistration = false;
+  std::function<void()> lateRegistration;
   std::function<void()> onRead;
   kj::Promise<std::optional<NamespaceRegistration>> registration(std::string id) override {
     if (onRead) std::exchange(onRead, {})();
@@ -78,6 +79,7 @@ struct Names final: NamespaceStore {
   }
   kj::Promise<bool> registerOnce(NamespaceRegistration r) override {
     bool inserted = entries.emplace(r.namespaceId, r).second;
+    if (loseRegistration) lateRegistration = [this, r] { entries.emplace(r.namespaceId, r); };
     KJ_REQUIRE(!std::exchange(loseRegistration, false), "lost registration reply");
     co_return inserted;
   }
@@ -348,6 +350,139 @@ void rebase(kj::WaitScope& wait) {
   }
 }
 
+void competingWriter(kj::WaitScope& wait) {
+  for (bool sameName: {false, true}) {
+    for (bool active: {false, true}) {
+      Bucket b;
+      Client c{b};
+      auto winner = std::string(64, 'e');
+      auto name = sameName ? "copy" : "other";
+      b.beforeCreate = [&] {
+        b.names.entries[winner] = {winner, "org", NamespaceRegistration::DATABASE, 1024, 2};
+        b.edit([&](Manifest& m) {
+          RestorePosition p{source.object.objectId, 0, 4, first.checksum, first.imageSha256};
+          RestoreIntent saved{request.operationId, sourceId, int64_t{30}, p};
+          m.databases[name] = {{winner, m.revision, "restoring", 1024}, saved};
+        });
+        if (active) b.activate(name, winner);
+      };
+      if (sameName) {
+        auto r = c.reserve().wait(wait);
+        check(r.active == active && r.reservation.target.object.namespaceId == winner &&
+            r.reservation.resolved.through == 4, "returned losing proposal instead of winner");
+      } else {
+        refuses(c.reserve(), wait, "one operation id under two names");
+      }
+      check(b.names.draws.size() == 1 && b.latest().databases.size() == 2 &&
+          b.latest().databases.at(name).id == winner, "racing loser allocated again");
+    }
+  }
+}
+
+// Enumerate the externally visible boundaries. R, U and A are the first
+// request's reservation, upload and activation. B retries the request,
+// C competes for its operation id at a different name, D abandons X.
+// Register/create races inside R are exercised separately above.
+void schedules(kj::WaitScope& wait) {
+  unsigned cases = 0;
+  std::string order = "ABCDRU";
+  do {
+    if (order.find('R') > order.find('U') || order.find('U') > order.find('A')) continue;
+    for (unsigned lost = 0; lost < 16; ++lost) {
+      Bucket b;
+      std::optional<data::RestoreIO::Reservation> pending;
+      std::string uploaded;
+      bool uploadAck = false, activated = false;
+      std::function<void()> delayed;
+      auto attempt = [&](RestoreOperation op, bool primary) {
+        Client c{b};
+        auto before = b.latest();
+        auto it = before.databases.find(op.name);
+        bool blocked = it != before.databases.end() && it->second.status == "deleting";
+        for (const auto& [name, db]: before.databases) {
+          if (name != op.name && (db.restore || db.restoreReceipt)) blocked = true;
+        }
+        if (blocked) {
+          refuses(c.reserve(op), wait, "resumed an abandoned or competing binding");
+          return;
+        }
+        bool fresh = it == before.databases.end();
+        if (primary && fresh && (lost & 3)) {
+          b.names.loseRegistration = lost & 1;
+          b.loseReply = !b.names.loseRegistration;
+          refuses(c.reserve(op), wait, "exposed uncertain reservation");
+          if (lost & 1) {
+            check(!b.latest().databases.contains(op.name), "failed registration published a reservation");
+            delayed = std::move(b.names.lateRegistration);
+          } else {
+            check(b.offline && b.latest().databases.contains(op.name), "did not lose a committed reply");
+            b.offline = false;
+            delayed = std::move(b.late);
+          }
+          return;
+        }
+        auto r = c.reserve(op).wait(wait);
+        auto db = b.latest().databases.at(op.name);
+        check(db.id == r.reservation.target.object.namespaceId && b.names.entries.contains(db.id) &&
+            r.reservation.resolved == first && r.active == (db.status == "active") &&
+            (fresh || db.id == it->second.id), "returned an uncommitted or changed destination");
+        if (op.name == "copy" && !r.active) pending = r.reservation;
+      };
+      for (char event: order) {
+        if (event == 'R' || event == 'B') attempt(request, event == 'R');
+        if (event == 'C') {
+          auto other = request;
+          other.name = "other";
+          attempt(other, false);
+        }
+        if (event == 'D' && b.latest().databases.contains("copy")) b.abandon("copy");
+        if (event == 'U') {
+          attempt(request, false);
+          if (!pending) continue;
+          Client writer{b};
+          if (b.latest().databases.at("copy").status == "deleting") {
+            refuses(writer.reserve(request, pending), wait, "upload after abandonment");
+            continue;
+          }
+          auto r = writer.reserve(request, pending).wait(wait);
+          check(!r.active && uploaded.empty(), "copied into an active or already seeded destination");
+          uploaded = r.reservation.target.object.namespaceId;
+          uploadAck = !(lost & 4);
+        }
+        if (event == 'A' && !uploaded.empty()) {
+          Client next{b};
+          if (!uploadAck) pending.reset();
+          if (b.latest().databases.at("copy").status == "deleting") {
+            refuses(next.reserve(request, pending), wait, "activation after abandonment");
+            continue;
+          }
+          auto r = next.reserve(request, pending).wait(wait);
+          check(!r.active && r.reservation.target.object.namespaceId == uploaded,
+              "verified upload belongs to another binding");
+          b.activate("copy", uploaded);
+          activated = true;
+          if (lost & 8) {
+            pending.reset();
+            b.prune();
+            attempt(request, false);
+            check(!pending, "lost activation caused a second copy");
+          }
+        }
+      }
+      attempt(request, false);
+      auto saved = b.latest();
+      if (delayed) delayed();
+      check(saved == b.latest(), "late create replaced the winner");
+      auto x = saved.databases.find("copy");
+      if (x != saved.databases.end() && x->second.status != "deleting") {
+        check(activated && x->second.restoreReceipt && x->second.id == uploaded, "unfinished surviving X");
+      }
+      ++cases;
+    }
+  } while (std::next_permutation(order.begin(), order.end()));
+  check(cases == 1920, "missing restore schedules");
+}
+
 namespace images {
 using namespace coworkerd::data;
 
@@ -465,6 +600,8 @@ int main() {
     restart(wait);
     receipts(wait);
     rebase(wait);
+    competingWriter(wait);
+    schedules(wait);
     images::exchangePages(wait);
     return 0;
   } catch (const kj::Exception& e) {
