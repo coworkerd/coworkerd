@@ -27,6 +27,9 @@ struct TenantPage {
 struct Revision {
   state::Manifest manifest;
   std::vector<state::CodeObject> content;
+  // For each new mapping, use a distinct, syntactically valid placeholder
+  // id here and in the manifest. TenantStore draws the actual id and
+  // records the creation time. Do not register a placeholder.
   std::vector<state::NamespaceRegistration> registrations;
   std::vector<state::Claim> claims;
   state::Change change;
@@ -53,6 +56,10 @@ struct Publication {
   std::vector<state::CodeObject> addedContent;
   std::vector<state::NamespaceRegistration> addedRegistrations;
   bool confirmed = false;
+  // In process only. Keep the correction's own proposal and publication
+  // position across interruptions without replacing the original attempt.
+  struct Correction;
+  std::shared_ptr<Correction> correction;
 };
 struct LateRevision {
   // Outcome uncertain. The caller must read the current tenant state
@@ -156,6 +163,10 @@ public:
   // Each new namespace id belongs to one proposed revision. Read the base
   // before registering it. If a different base still requires introduction,
   // allocate a fresh id even when the previous registration is young.
+  //
+  // An Edit may mark namespaces deleting, but never release them or
+  // announce their deletion. Only a new restore needs a live source.
+  // Preserve an existing reservation's intent and destination.
   //
   // Draw 128 fresh bits per computation, including after a proven conflict.
   // The caller retains attempt for one logical edit across awaits. Preserve

@@ -303,7 +303,9 @@ struct Storage final: TenantStorage {
     encoded[bytes] = m;
     return bytes;
   }
+  std::vector<std::string> creates;
   kj::Promise<CreatedRevision> createRevision(ManifestKey k, std::string bytes) override {
+    creates.push_back(bytes);
     auto m = encoded.at(bytes);
     check(k.tenantId == m.tenantId && k.revision == m.revision, "wrong revision key");
     io.deliverLate = [&b = io.bucket, m] { b.history[m.tenantId].emplace(m.revision, m); };
@@ -1523,28 +1525,69 @@ void deletionDuringRepair(kj::WaitScope& wait) {
 }
 
 void interruptedNamespaceRepair(kj::WaitScope& wait) {
-  BucketFacts b;
-  b.seed(initial("a"));
-  Client c(b);
-  c.storage.afterCreate = [&] { b.deletedNamespaces.insert(nsId); };
-  c.io.before = [&](const Step& op) {
-    if (op.write && op.name == key(ManifestKey{"a", 3})) KJ_FAIL_REQUIRE("repair interrupted");
-  };
-  auto add = [](const Manifest& base) {
-    Revision r{base};
-    r.manifest.workers["w"].namespaces["class"] = {placeholder, 2, "active", 1024};
-    r.registrations.push_back({placeholder, "a", NamespaceRegistration::CLASS, 1024, 9});
-    return r;
-  };
-  std::optional<Publication> attempt;
-  fails(c.store.commit("a", add, attempt), wait);
-  check(attempt->confirmed && b.history.at("a").at(2).workers.at("w").namespaces.size() == 1,
-      "repair failed before commit");
-  c.io.before = nullptr;
-  fails(c.store.commit("a", [](auto&) -> Revision { KJ_UNREACHABLE; }, attempt), wait);
-  check(b.history.at("a").at(3).workers.at("w").namespaces.empty() &&
-      b.changes.size() == 1 && b.changes.begin()->second.revisions.at("a") == 3,
-      "did not resume abandoned namespace repair");
+  enum Cut { OUTSTANDING, DELIVERED, CURRENT, CHANGE, PRUNED };
+  for (auto cut: {OUTSTANDING, DELIVERED, CURRENT, CHANGE, PRUNED}) {
+    BucketFacts b;
+    b.seed(initial("a"));
+    Client c(b);
+    auto& history = b.history.at("a");
+    const auto slot = key(ManifestKey{"a", 3});
+    const auto position = key(ChangeKey{writerId, 1});
+    c.storage.afterCreate = [&] { b.deletedNamespaces.insert(nsId); };
+    c.io.before = [&](const Step& op) {
+      if (!op.write) return;
+      if (cut == CURRENT && op.name == key(ManifestKey{"a", {}})) KJ_FAIL_REQUIRE("current interrupted");
+      if (cut == CHANGE && op.name == position) KJ_FAIL_REQUIRE("change interrupted");
+      if (cut != CURRENT && cut != CHANGE && op.name == slot) {
+        auto error = storageFailure(kj::Exception::Type::DISCONNECTED, kj::str("correction outstanding"));
+        markWriteOutcomeUnknown(error);
+        kj::throwFatalException(kj::mv(error));
+      }
+    };
+    auto add = [](const Manifest& base) {
+      Revision r{base};
+      r.manifest.workers["w"].namespaces["class"] = {placeholder, 2, "active", 1024};
+      r.registrations.push_back({placeholder, "a", NamespaceRegistration::CLASS, 1024, 9});
+      return r;
+    };
+    std::optional<Publication> attempt;
+    auto error = fails(c.store.commit("a", add, attempt), wait);
+    auto late = std::move(c.io.deliverLate);
+    check(attempt && attempt->confirmed && history.at(2).workers.at("w").namespaces.size() == 1 &&
+        c.storage.creates.size() == 2 && b.changes.empty(), "wrong correction boundary");
+    if (cut == CURRENT || cut == CHANGE) {
+      check(history.contains(3) && b.hints.at("a") == (cut == CURRENT ? 1 : 3), "wrong publication boundary");
+      if (cut == CHANGE) late();  // Slot exists when the retry tries to publish the entry.
+    } else {
+      check(isWriteOutcomeUnknown(error) && !history.contains(3), "repair was not outstanding");
+      if (cut != OUTSTANDING) late();
+    }
+    c.io.before = nullptr;
+    auto noEdit = [](auto&) -> Revision { KJ_UNREACHABLE; };
+    if (cut == PRUNED) {
+      for (auto rev: {4, 5}) {
+        auto successor = history.at(3);
+        successor.revision = rev;
+        successor.computation[0] = rev;
+        b.seed(successor);
+      }
+      history.erase(1);
+      history.erase(2);
+      history.erase(3);
+      auto result = c.store.commit("a", noEdit, attempt).wait(wait);
+      check(std::get<LateRevision>(result).key.revision == 3 && b.changes.empty() && b.computations == 2,
+          "replayed or announced an uncertain correction");
+      continue;
+    }
+    auto retry = fails(c.store.commit("a", noEdit, attempt), wait);
+    if (cut == OUTSTANDING) late();
+    check(kj::str(retry.getDescription()).contains("new namespace unavailable after commit") &&
+        b.computations == 2 && c.storage.creates.size() == (cut == OUTSTANDING ? 3 : 2) &&
+        c.storage.creates.at(1) == c.storage.creates.back() &&
+        history.rbegin()->first == 3 && history.at(3).workers.at("w").namespaces.empty() &&
+        b.hints.at("a") == 3 && b.changes.size() == 1 && b.changes.at(position).revisions.at("a") == 3,
+        "changed correction bytes, lost publication, or reported the edit as successful");
+  }
 }
 
 void restoreAfterCommit(kj::WaitScope& wait) {

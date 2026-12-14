@@ -519,6 +519,13 @@ kj::Promise<bool> finishClaim(ClaimStore& store, const Claim& claim) {
 }
 }  // namespace
 
+// An interrupted correction is itself a conditional publication. Its
+// identity and change position live exactly as long as the failed edit.
+struct Publication::Correction {
+  std::set<std::string> invalid;
+  std::optional<Publication> attempt;
+};
+
 struct TenantStore::State {
   TenantStorage& storage;
   state::NamespaceStore& namespaces;
@@ -701,15 +708,21 @@ kj::Promise<CommitResult> TenantStore::commit(std::string id, Edit edit, std::op
   auto& change = proposal.change;
   auto& position = attempt->changeKey;
   if (!position.sequence) {
-    co_await recheckContent(s.storage, *attempt);
-    auto invalid = co_await invalidRegistrations(s.namespaces, *attempt);
-    if (!invalid.empty()) {
-      // The failed edit cannot claim its hostnames. Only announce the
-      // corrective revision, never an intermediate state with a bad id.
-      std::optional<Publication> repair;
-      auto remove = [&](const state::Manifest& base) { return withdrawInvalid(base, invalid); };
-      auto late = co_await s.write(id, remove, repair, false);
-      KJ_REQUIRE(!late, "uncertain namespace correction");
+    auto& correction = attempt->correction;
+    if (!correction) {
+      co_await recheckContent(s.storage, *attempt);
+      auto invalid = co_await invalidRegistrations(s.namespaces, *attempt);
+      if (!invalid.empty()) {
+        correction = std::make_shared<Publication::Correction>();
+        correction->invalid = std::move(invalid);
+      }
+    }
+    if (correction) {
+      // Resume the same proposal, including publication after confirmation.
+      // Never announce the intermediate state or claim its hostnames.
+      auto remove = [&](const state::Manifest& base) { return withdrawInvalid(base, correction->invalid); };
+      auto& repair = correction->attempt;
+      if (auto late = co_await s.write(id, remove, repair, false)) co_return std::move(*late);
       co_await s.publish(repair->revision.manifest, repair->revision.change, repair->changeKey);
       KJ_FAIL_REQUIRE("new namespace unavailable after commit");
     }
