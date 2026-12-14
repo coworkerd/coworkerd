@@ -76,9 +76,12 @@ kj::Promise<OwnerLookup> lookup(state::NamespaceReader& reader, TenantAccess& te
   // Keep the reader's pending check alive across the cold load. A
   // deletion notice cancels it even during the final registration GET.
   OwnerLookup selected = LookupError::STORAGE_UNAVAILABLE;
+  bool deleted = false;
   auto load = [&]() -> kj::Promise<bool> {
     auto loaded = co_await tenants.byId(first->tenantId);
-    if ((co_await reader.registration(id)) != first) co_return false;
+    auto record = co_await reader.registration(id);
+    if (!record) deleted = true;  // the known registration was retired
+    if (record != first) co_return false;
     if (auto error = std::get_if<LookupError>(&loaded)) {
       selected = *error;
       co_return true;
@@ -99,10 +102,10 @@ kj::Promise<OwnerLookup> lookup(state::NamespaceReader& reader, TenantAccess& te
     }
     co_return true;
   };
-  if (co_await reader.confirm(id, first->tenantId, load)) co_return selected;
-  // A cancellation or mismatch alone is insufficient to discard an alarm.
-  // The dispatch reader already retained any positive answer in confirm().
-  if ((co_await reader.deleted(id)) || !(co_await reader.registration(id))) co_return NamespaceDeleted{};
+  if (co_await reader.confirm(id, first->tenantId, load, first, [&] { deleted = true; })) co_return selected;
+  // Retain a positive mark even if the next read would fail. Cancellation
+  // and mismatch alone cannot discard an alarm. Retirement can.
+  if (deleted || !(co_await reader.registration(id))) co_return NamespaceDeleted{};
   co_return LookupError::STORAGE_UNAVAILABLE;
 }
 

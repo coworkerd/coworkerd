@@ -593,6 +593,45 @@ void firstMark(kj::WaitScope& wait) {
   }
 }
 
+void confirmationEvidence(kj::WaitScope& wait) {
+  Reader reader;
+  unsigned notices = 0;
+  auto observe = [&] { ++notices; };
+  auto expected = reader.record;
+  check(!reader.confirm(id, "blue", [&]() -> kj::Promise<bool> {
+    reader.noticeDeletion(id);
+    co_return true;
+  }, expected, observe).wait(wait) && notices == 0, "cancellation alone is not a positive mark");
+
+  ++expected->createdUnixMs;
+  check(!reader.confirm(id, "blue", {}, expected, observe).wait(wait) && notices == 0,
+      "registration mismatch is not a positive mark");
+
+  check(!reader.confirm(id, "blue", [&]() -> kj::Promise<bool> {
+    reader.marked = true;
+    co_return true;
+  }, reader.record, observe).wait(wait) && notices == 1, "report the post-create mark exactly once");
+}
+
+void ordinaryMark(kj::WaitScope& wait) {
+  for (bool duringLoad : {false, true}) {
+    Fixture f;
+    if (duringLoad) f.catalog.loads.pauseAt = 1;
+    else f.reader.marked = true;
+    f.reader.failMark = duringLoad ? 3 : 2;
+    auto pending = namespaceOwner(f.reader, f.catalog, id);
+    if (duringLoad) {
+      check(!pending.poll(wait), "pause the standalone lookup between mark checks");
+      f.reader.marked = true;
+      f.catalog.loads.resume();
+    }
+    auto result = pending.wait(wait);
+    check(std::holds_alternative<NamespaceDeleted>(result) &&
+        alarmNamespace(result).status == AlarmNamespace::Status::DELETED &&
+        f.reader.marks.calls == (duringLoad ? 2u : 1u), "ordinary reader lost the first positive mark");
+  }
+}
+
 void staleDispatchMiss(kj::WaitScope& wait) {
   Fixture f;
   auto& d = f.dispatch;
@@ -871,6 +910,8 @@ int main() {
     firstMark(wait);
     routedDeletion(wait);
     registrationRetirement(wait);
+    confirmationEvidence(wait);
+    ordinaryMark(wait);
     staleDispatchMiss(wait);
     standaloneRetirement(wait);
     sharedMarkDuringRead(wait);
