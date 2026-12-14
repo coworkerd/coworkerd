@@ -394,7 +394,8 @@ void trialInputs(kj::WaitScope& wait, const Tenant& old, const Tenant& next) {
   check(result && resolutions == 1, "trial skipped ordinary preparation");
   Access catalog;
   auto placement = PendingPlacement::admit(catalog, std::get<RuntimeRequest>(std::move(*result)));
-  check(placement && placement->requiredMiB(64, 1024) == 256, "trial placed with published limit");
+  check(placement && catalog.held["a"] == 1 && catalog.held["b"] == 1, "missing trial placement pin");
+  check(placement->requiredMiB(64, 1024) == 256, "trial placed with published limit");
   const auto& request = placement->request();
   auto open = [](const auto& key, const auto&) { return key.name; };
   auto bound = runtime.bind(request, {}, open);
@@ -421,8 +422,9 @@ void trialInputs(kj::WaitScope& wait, const Tenant& old, const Tenant& next) {
       live.source.workers.at("a/app").pin.versionId == "v", "trial changed live deployment");
   check(!prepareRuntimeTrial<std::string>(runtime, trial, resolve,
       [](const Tenant&) { return false; }).wait(wait), "trial ignored pending refresh");
-  check(!prepareRuntimeTrial<std::string>(runtime, {ticket->revision, {next, "app"}}, resolve, ready)
-      .wait(wait) && resolutions == 2, "trial accepted mismatched base");
+  auto mismatch = prepareRuntimeTrial<std::string>(runtime, {ticket->revision, {next, "app"}},
+      [](Lookup) -> kj::Promise<Reply> { return Reply{std::string("unexpected")}; }, ready);
+  check(!mismatch.wait(wait) && resolutions == 2, "trial accepted mismatched base");
   for (bool evict : {false, true}) {
     RuntimeConsumers changing;
     auto base = changing.publish(old, {}).front()->revision;
@@ -1029,8 +1031,8 @@ int main() {
   delayedBinds();
   updateOrders();
   versions();
-  forwardedLabels(wait);
   placement();
+  forwardedLabels(wait);
   unnamed();
   coldPolicy(wait);
   ownedReloads(wait);
