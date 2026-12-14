@@ -75,8 +75,12 @@ kj::Promise<TrialInputs> TenantInventory::trial(InventoryAccess access, std::str
     if (provider != id) {
       inputs.provider = co_await current(provider);
       KJ_REQUIRE(inputs.provider.has_value() && inputs.provider->status == "active", "outbound tenant unavailable");
-      bool deleted = co_await source.deleted(id);
-      KJ_REQUIRE(!deleted, "trial tenant deleted during dependency read");
+      // A deleting revision precedes the permanent mark. Even a live
+      // consumer may have changed its outbound policy while we waited.
+      auto consumer = co_await current(id);
+      KJ_REQUIRE(consumer.has_value() && consumer->status == "active" &&
+          consumer->revision == inputs.tenant.revision && consumer->computation == inputs.tenant.computation,
+          "trial tenant changed during dependency read");
     }
   }
   co_return inputs;
@@ -128,11 +132,19 @@ kj::Promise<void> TenantInventory::maintain(InventoryAccess access, InventoryJob
   requireAdmin(access);
   co_await visit(access, std::nullopt, [this, job](const state::Manifest& view) -> kj::Promise<void> {
     if (view.status != "active") co_return;
+    if (job == InventoryJob::REPAIR && view.tenantId == DEFAULT_TENANT) {
+      co_await source.repairSystemHint(view.revision);
+      co_return;
+    }
+    // visit just completed the first §5 read. Check again after each
+    // suspension before starting another page for the same tenant.
     Cursor inner;
-    do {
-      if (co_await source.deleted(view.tenantId)) co_return;
+    for (;;) {
       inner.advance(co_await source.maintain(job, view.tenantId, inner.token, pageSize));
-    } while (!inner.token.empty());
+      if (inner.token.empty()) co_return;
+      auto latest = co_await current(view.tenantId);
+      if (!latest || latest->status != "active") co_return;
+    }
   });
 }
 

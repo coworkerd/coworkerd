@@ -32,7 +32,9 @@ public:
   // TenantStore::read and list. Read includes the final deletion check (§5).
   virtual kj::Promise<std::optional<state::Manifest>> read(std::string id) = 0;
   virtual kj::Promise<TenantPage> list(std::string continuation, uint32_t limit) = 0;
-  virtual kj::Promise<bool> deleted(std::string id) = 0;
+  // Repair only the derived current hint for default from a verified read.
+  // No new manifest, claims or deployment work.
+  virtual kj::Promise<void> repairSystemHint(uint64_t revision) = 0;
   // Include retained accounting from departed nodes and deleted tenants.
   virtual kj::Promise<UsagePage> usage(std::optional<std::string> filter,
       std::string continuation, uint32_t limit) = 0;
