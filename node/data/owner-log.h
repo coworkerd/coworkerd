@@ -115,7 +115,8 @@ struct PrefixEvidence {
 class SuffixRecovery {
 public:
   virtual ~SuffixRecovery() = default;
-  // Stop this stream and settle or fence all writes, sends and uploads.
+  // Stop this stream and settle or fence all writes, sends, uploads and
+  // confirmation callbacks. Report contrary evidence before invalidation.
   virtual kj::Promise<void> fence(UnpublishedSuffix) = 0;
   // Check all recoverable history, including bucket coverage. A local
   // miss, a lost create reply or a timeout is never proof of permanent loss.
@@ -232,7 +233,8 @@ public:
   virtual kj::Promise<void> reconcile(FlushCheck, FlushRecovery&, SuffixRecovery&) = 0;
   // Use after teardown for a blocked suffix, before recovering individual
   // charges. Never discard a prefix or a record exposed to another node,
-  // the uploader or a successful caller. A false result releases nothing.
+  // the uploader or a successful caller. A false result grants no refund.
+  // Independent publication still settles its own covered positions.
   // After a restart, reattach outstanding charges and retry this operation
   // with the exact persisted range, even for one record, before reopening.
   virtual kj::Promise<bool> discardSuffix(UnpublishedSuffix, SuffixRecovery&) = 0;

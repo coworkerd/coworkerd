@@ -250,7 +250,8 @@ public:
     auto it = accounts.find(stream(db, term));
     if (it == accounts.end()) return;
     auto& account = it->second;
-    if (!account.retired(through) && !account.charges.empty() && through <= account.charges.rbegin()->first) {
+    // Preserve evidence of prior confirmations across the recovery waits.
+    if (!account.deleted() && !account.charges.empty() && through <= account.charges.rbegin()->first) {
       account.confirmed = std::max(account.confirmed, through);
     }
   }
@@ -265,8 +266,7 @@ public:
     // The deletion fence may have finished while its durable decision
     // still awaits a reply. A partner's independent publication settles
     // these exact positions even during that wait or a persistence retry.
-    if (account.deletion == Deletion::SETTLED ||
-        (account.frozenFrom && f.end >= account.frozenFrom)) return;
+    if (account.deletion == Deletion::SETTLED) return;
     auto& bytes = account.charges;
     for (auto pos = bytes.lower_bound(f.start); pos != bytes.end() && pos->first <= f.end;) {
       if (account.fencePending) {
@@ -530,15 +530,21 @@ private:
     }
     {
       std::lock_guard lock(mutex);
+      // A late confirmation or store receipt contradicts the evidence
+      // used at entry. Recheck before authorizing irreversible work.
+      auto& account = accounts.at(id);
+      if (!account.unpublished(suffix.first, suffix.last)) co_return false;
       // A lost discard reply may mean the on-disk fence already exists.
       // Keep this term closed while recovery retries the same suffix.
-      accounts.at(id).sealed = true;
+      account.sealed = true;
     }
     co_await disk.invalidate(suffix);
     if (!co_await disk.verifyPrefix(suffix)) co_return false;
 
     std::lock_guard lock(mutex);
-    auto& charges = accounts.at(id).charges;
+    auto& account = accounts.at(id);
+    if (!account.unpublished(suffix.first, suffix.last)) co_return false;
+    auto& charges = account.charges;
     auto boundary = charges.lower_bound(suffix.first);
     // This evidence covers the entire preceding prefix, even if a
     // partner got the answer and deletion has since swept the files.

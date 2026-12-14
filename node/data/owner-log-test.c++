@@ -1467,6 +1467,37 @@ struct SuffixDisk final : SuffixRecovery {
   }
 };
 
+void confirmationWhileChecking(kj::WaitScope& wait) {
+  // A late confirmation contradicts the recovered non-exposure evidence.
+  // Never start a discard after observing it. A contradiction reported
+  // during final verification must still stop the refund.
+  for (size_t stage : {0u, 2u, 4u}) {
+    auto node = makeNodeUploadBudget(2 * recordSize);
+    node->recover(root, first, 1, recordSize, false, RecoveryExposure::NEVER_EXPOSED);
+    node->recover(root, first, 2, recordSize, false, RecoveryExposure::NEVER_EXPOSED);
+    SuffixDisk disk({root, first, 1, 2});
+    disk.local.insert(2);
+    disk.known = disk.valid = disk.gated = true;
+    auto result = node->discardSuffix(disk.expected, disk).eagerlyEvaluate(nullptr);
+    wait.poll();
+    for (size_t i = 0; i < stage; ++i) {
+      disk.gates.at(i)->fulfill();
+      wait.poll();
+    }
+    node->confirmed(root, first, 2);
+    disk.gated = false;
+    disk.gates.at(stage)->fulfill();
+    KJ_REQUIRE(!result.wait(wait) && !node->reserve(facet, first, 1));
+    KJ_REQUIRE(disk.retired.has_value() == (stage == 4));
+    KJ_REQUIRE(!node->discardSuffix(disk.expected, disk).wait(wait));
+    KJ_REQUIRE(!node->reserve(facet, first, 1));
+    // Only actual independent publication settles these charges.
+    disk.bucket.insert({1, 2});
+    node->covered(file(root, first, 2));
+    KJ_REQUIRE(bool(node->reserve(facet, first, 2 * recordSize)));
+  }
+}
+
 void coveredWhileChecking(kj::WaitScope& wait) {
   auto node = makeNodeUploadBudget(2 * recordSize);
   node->recover(root, first, 1, recordSize, true);
@@ -3392,6 +3423,7 @@ int main() {
   lastLeaseCheck(wait);
   slowRetry(wait);
   retryAndFence(wait);
+  confirmationWhileChecking(wait);
   coveredWhileChecking(wait);
   locateBoundary(wait);
   inspectedConflict(wait);
