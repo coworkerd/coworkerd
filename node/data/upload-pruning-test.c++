@@ -156,11 +156,13 @@ struct Fixture final: UploadStore, UploadSource, ReadRules {
   kj::Promise<CreateResult> markFacetDeleted(FacetKey mark) override {
     KJ_REQUIRE(mark.database == database && mark.deleted && database.number);
     mutate("mark");
+    // When application itself is held, the precondition observes the
+    // object at release. A held reply instead follows a completed create.
+    if (delayMarkApplication && holdMark) co_await kj::mv(*std::exchange(holdMark, nullptr));
     if (conflict) co_return CreateResult{false, 409};
     if (marked) co_return CreateResult{false, 412};
-    if (!lateMark && !delayMarkApplication) marked = true;
+    if (!lateMark) marked = true;
     if (holdMark) co_await kj::mv(*std::exchange(holdMark, nullptr));
-    if (delayMarkApplication) marked = true;
     if (markLost) {
       auto error = storageFailure(kj::Exception::Type::DISCONNECTED, kj::str("lost mark reply"));
       markWriteOutcomeUnknown(error);
@@ -1062,7 +1064,8 @@ void outstandingMark(kj::WaitScope& wait) {
   auto count = f.events.size();
   delayed.fulfiller->fulfill();
   rejects([&] { firstOwner.wait(wait); });
-  KJ_REQUIRE(f.events.size() == count && f.marked && f.deleted && !f.forbidden);
+  KJ_REQUIRE(f.events.size() == count + 1 && f.events.back() == "confirm" &&
+      f.marked && f.deleted && !f.forbidden);
 }
 
 void delayedCuts(kj::WaitScope& wait) {
