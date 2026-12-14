@@ -301,7 +301,8 @@ public:
   // Allocate the next number once, update checksums, persist, then send.
   // A facet's registry entry must exist before its first commit leaves the
   // owner (§2). Its number exceeds all prior numbers, including deleted ones.
-  // Without partners, flush suffices for the root or a verified binding.
+  // Without partners, wait for a contiguous flushed prefix through this
+  // commit, even for the root or a previously verified live facet.
   // For a new facet, wait for registration. Otherwise count only distinct
   // term partners' cumulative confirmations or a verified bucket prefix.
   // Cancelling a request cannot cancel retransmission of a sent commit.

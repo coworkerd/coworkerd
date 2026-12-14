@@ -1585,6 +1585,65 @@ void replay(NodeUploadBudget& node, const std::map<uint64_t, Receipt>& journal) 
   }
 }
 
+void localPrefix(kj::WaitScope& wait, Database db, bool verified) {
+  enum Order { CRASH_AFTER_SECOND, SECOND_FIRST, IN_ORDER };
+  for (auto order : {CRASH_AFTER_SECOND, SECOND_FIRST, IN_ORDER}) {
+    SuffixDisk disk({db, first, 1, 2});
+    std::map<uint64_t, Receipt> journal;
+    {
+      JournalDisk owner(disk, journal);
+      owner.holdRegistration = true;
+      RecoveredDatabase empty{0, 0, pageSize, 0, verified};
+      std::optional<OwnerLog> log(std::in_place, db, record(1), empty, sidecar(""),
+          limits, owner, sums, *owner.budget);
+      auto a = append(*log, writePage('a'));
+      auto b = append(*log, transaction({{2, 'b'}}, 2));
+      bool bound = !db.number || verified;
+      if (order == IN_ORDER) {
+        owner.land(0, wait);
+        KJ_REQUIRE(a.poll(wait) == bound && !b.poll(wait));
+        owner.land(1, wait);
+      } else {
+        owner.land(1, wait);
+        KJ_REQUIRE(!b.poll(wait) && !a.poll(wait) && log->unuploaded(0, 2).empty());
+        if (order == CRASH_AFTER_SECOND) {
+          log.reset();
+          KJ_REQUIRE(b.wait(wait) == no && a.wait(wait) == no);
+        } else {
+          owner.land(0, wait);
+        }
+      }
+      if (log) {
+        KJ_REQUIRE(a.poll(wait) == bound && b.poll(wait) == bound);
+        if (db.number) {
+          KJ_REQUIRE(log->unuploaded(0, 2).empty());
+          owner.registrations.at(0)->fulfill();
+        }
+        KJ_REQUIRE(a.wait(wait) == yes && b.wait(wait) == yes);
+        KJ_REQUIRE(log->unuploaded(0, 2).size() == 2);
+        continue;
+      }
+    }
+
+    // The second record changes a different page. Its predecessor's
+    // checksum survived in the record, but page 1 did not survive.
+    KJ_REQUIRE(disk.wal.size() == 1 && disk.wal.at(2).preChecksum == checksum("a") &&
+        disk.wal.at(2).postChecksum == checksum("ab"));
+    auto node = makeNodeUploadBudget(2 * recordSize);
+    replay(*node, journal);
+    disk.known = disk.valid = true;
+    KJ_REQUIRE(node->discardSuffix(disk.expected, disk).wait(wait));
+    KJ_REQUIRE(disk.retired == disk.expected && disk.wal.empty());
+    Disk cold;
+    RecoveredDatabase image{0, 0, pageSize, 0, verified, disk.retired->term};
+    OwnerLog reopened(db, record(1, nextTerm), image, {}, limits, cold, sums, *node);
+    auto fresh = append(reopened, writePage('c'));
+    cold.land(0, wait);
+    KJ_REQUIRE(fresh.wait(wait) == yes && cold.local.at(0).number == 1 &&
+        cold.local.at(0).term == nextTerm && cold.local.at(0).preChecksum == 0);
+  }
+}
+
 void restartSuffix(kj::WaitScope& wait) {
   UnpublishedSuffix suffix{root, first, 2, 3};
   SuffixDisk disk(suffix);
@@ -2906,6 +2965,9 @@ void limitsAndTimeouts(kj::WaitScope& wait) {
 int main() {
   kj::EventLoop loop;
   kj::WaitScope wait(loop);
+  localPrefix(wait, root, false);
+  localPrefix(wait, facet, false);
+  localPrefix(wait, facet, true);
   coverageExpiresBetweenReplies(wait);
   facetMismatch(wait);
   noticeFailure(wait);
