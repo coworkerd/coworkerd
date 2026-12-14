@@ -376,6 +376,21 @@ times, so offering it later changes no object.
 - A manifest has a size limit, and the quotas (secrets by total bytes, next to their count; versions; routes)
   keep a tenant below it.
 
+The key and its revocation are JSON objects. Each listed field is required on the indicated object.
+
+| Object | Field | Value |
+| --- | --- | --- |
+| Both | `format` | JSON number `1` (record version) |
+| Both | `tenantId`, `keyId` | Strings matching the two ids in the name |
+| Key | `scope` | The string `tenant:<tenant id>` for that tenant |
+| Key | `secretHash` | SHA-256 of the 64 ASCII hex digits of the secret, as 64 lowercase hexadecimal digits |
+| Key | `description` | UTF-8 string, possibly empty |
+| Key | `createdUnixMs`, `expiresUnixMs` | Creation and expiry in Unix milliseconds. Zero expiry means no expiry. Otherwise expiry is later than creation and the key is invalid at and after expiry |
+| Revocation | `revokedUnixMs` | Time of the first revocation in Unix milliseconds. The mark takes effect by its presence |
+
+Times are decimal strings representing unsigned 64-bit integers. A credential is usable only while its tenant
+is active. A delayed create after deletion grants no access. Section 6.3 covers removal of late objects.
+
 ## 11. The marker, the cluster id, features
 
 - `cluster/bucket` is created once when a cluster's bucket is set up: the format number and a random cluster
