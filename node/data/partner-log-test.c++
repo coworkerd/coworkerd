@@ -887,6 +887,74 @@ void departureFences(kj::WaitScope& wait) {
   KJ_REQUIRE(io.durable.empty() && io.bucket.size() == 1);
 }
 
+void canceledFinish(kj::WaitScope& wait) {
+  for (bool failFirst : {false, true}) {
+    Fake io;
+    PartnerLog log("peer", io, 30000, io.limit, io);
+    confirmed(Record{1}.send(log, 100).wait(wait), 1);
+    io.create.hold = io.fence.hold = true;
+    {
+      auto dropped = log.finish(shard, old, successor, {}, 1);
+      KJ_REQUIRE(!dropped.poll(wait) && io.fence.waiting.size() == 1 && io.hints.empty());
+    }
+    io.failFence = failFirst;
+    io.fence.release();
+    wait.poll();
+    if (failFirst) {
+      KJ_REQUIRE(io.attempts.empty() && log.activity().pendingFences == 1);
+      io.failFence = false;
+      auto retry = log.tick(101);
+      KJ_REQUIRE(retry.poll(wait));
+      retry.wait(wait);
+    }
+    // No successor retry and no timeout. Hold the create so a mere
+    // background fence without an immediate upload cannot pass.
+    wait.poll();
+    KJ_REQUIRE(io.fenced(shard, old) && log.activity().pendingFences == 0);
+    KJ_REQUIRE(io.hints.size() == 1 && io.attempts.size() == 1 && io.durable.size() == 1);
+    io.create.release();
+    wait.poll();
+    KJ_REQUIRE(io.bucket.size() == 1 && io.durable.empty());
+    auto page = log.finish(shard, old, Term{1, 8}, {}, 1).wait(wait);
+    KJ_REQUIRE(page.databases == std::vector<Database>{db} && io.attempts.size() == 1);
+  }
+
+  Fake retried;
+  PartnerLog partner("peer", retried, 30000, retried.limit, retried);
+  confirmed(Record{1}.send(partner, 100).wait(wait), 1);
+  retried.failFence = true;
+  fails(partner.finish(shard, old, successor, {}, 1), wait, "failed fence");
+  retried.failFence = false;
+  retried.fence.hold = retried.create.hold = true;
+  {
+    auto batch = partner.tick(101);
+    KJ_REQUIRE(!batch.poll(wait) && retried.fence.waiting.size() == 1);
+  }
+  retried.fence.release();
+  wait.poll();
+  KJ_REQUIRE(retried.fenced(shard, old) && retried.attempts.size() == 1);
+  auto next = partner.tick(102);
+  KJ_REQUIRE(next.poll(wait));
+  next.wait(wait);
+  retried.create.release();
+  wait.poll();
+  KJ_REQUIRE(retried.bucket.size() == 1 && retried.durable.empty());
+
+  Fake disk;
+  {
+    PartnerLog log("peer", disk, 30000, disk.limit, disk);
+    confirmed(Record{1}.send(log, 200).wait(wait), 1);
+    disk.create.hold = true;
+    auto lost = log.finish(shard, old, successor, {}, 1);
+    KJ_REQUIRE(!lost.poll(wait) && disk.fenced(shard, old) && disk.attempts.size() == 1);
+  }
+  disk.create.release();
+  PartnerLog recovered("peer", disk, 30000, disk.limit, disk);
+  recovered.tick(201).wait(wait);
+  wait.poll();
+  KJ_REQUIRE(disk.bucket.size() == 1 && disk.durable.empty() && disk.attempts.size() == 2);
+}
+
 void targetAmongLiveStreams(kj::WaitScope& wait) {
   Fake io;
   PartnerLog log("peer", io, 30000, io.limit, io);
@@ -2646,6 +2714,7 @@ int main() {
   boundedFences(wait);
   autonomousFences(wait);
   departureFences(wait);
+  canceledFinish(wait);
   targetAmongLiveStreams(wait);
   isolatedSettlement(wait);
   indexedDrains(wait);

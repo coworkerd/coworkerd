@@ -199,6 +199,7 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
   std::set<Fence> closing;
   std::optional<Fence> lastRetry;
   std::map<Fence, kj::ForkedPromise<void>> finishing;
+  std::map<Fence, kj::ForkedPromise<void>> completing;
   bool stopping = false;
   std::optional<kj::ForkedPromise<void>> leaving;
   bool pressureActive = false;
@@ -720,8 +721,13 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
       co_await cover(id, stream, stream.bucket, false, true);
     auto since = entry.firstReceiptMs;
     if (since && entry.lastNoticeMs) since = std::max(*since, *entry.lastNoticeMs);
-    if (force || !since || (now >= *since && (now - *since) / 3 >= interval))
+    if (force || !since || (now >= *since && (now - *since) / 3 >= interval)) {
       co_await upload(id, stream);
+    } else if (!stream.uploading && io.fenced(id.scope(), id.term)) {
+      // Resume an interrupted finish promptly after restart, without
+      // making a fresh record's upload block the next fence retry batch.
+      tasks.add(upload(id, stream));
+    }
   }
 
   kj::Promise<void> drain(std::optional<PartnerScope> scope, uint64_t now, bool force) {
@@ -760,8 +766,7 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
       KJ_REQUIRE(cursor.starts_with(prefix) && cursor.size() > prefix.size(), "wrong finish cursor");
       cursor.erase(0, prefix.size());
     }
-    co_await requestClose(shard, term);
-    co_await drain(PartnerScope{shard, term}, 0, true);
+    co_await requestFinish(shard, term);
     auto answer = co_await io.uploadedFor(shard, term, cursor, pageLimit);
     KJ_REQUIRE(live(shard.namespaceId), "inactive namespace");
     KJ_REQUIRE(answer.next.empty() || answer.next != cursor, "stalled finish cursor");
@@ -771,6 +776,20 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
     answer.nodeId = nodeId;
     if (!answer.next.empty()) answer.next = prefix + answer.next;
     co_return answer;
+  }
+
+  // The log owns both stages from acceptance. Cancelling a successor's
+  // page request drops only its branch, including during the fence wait.
+  kj::Promise<void> requestFinish(const Shard& shard, Term term) {
+    auto [it, inserted] = completing.try_emplace(fence(shard, term), nullptr);
+    if (inserted) return run(it->second, [&] { return finishWork(shard, term); });
+    return it->second.addBranch();
+  }
+
+  kj::Promise<void> finishWork(Shard shard, Term term) {
+    KJ_DEFER(completing.erase(fence(shard, term)));
+    co_await requestClose(shard, term);
+    co_await drain(PartnerScope{shard, term}, 0, true);
   }
 
   kj::Promise<void> requestClose(const Shard& shard, Term term) {
@@ -807,8 +826,7 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
         jobs.add(requestClose({ns, number}, term));
       }
     }
-    // Only a finish caller needs a forced scoped drain. Never tie the
-    // next batch of fence retries to an outstanding departure upload.
+    // Never tie the next batch of fence retries to a departure upload.
     if (!stopping) jobs.add(drain({}, now, io.diskFull()));
     else if (!leaving) tasks.add(leavePermanently());
     co_await kj::joinPromises(jobs.releaseAsArray());
@@ -839,6 +857,11 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
       co_await io.fenceAndFlush(shard, term);
     }
     closing.erase(fence(shard, term));
+    // Keep the handoff in the owned fence task. Even the tick that
+    // retried it can disappear before persistence completes. A finish
+    // waiter or permanent departure already owns its own forced scan.
+    if (!stopping && !completing.contains(fence(shard, term)))
+      tasks.add(drain(PartnerScope{shard, term}, 0, true));
   }
 
   kj::Promise<void> leavePermanently() {

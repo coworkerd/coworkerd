@@ -241,7 +241,8 @@ public:
   // Stop admission, account for in-flight appends, persist the fence and
   // verify every held range was uploaded before answering any page.
   // Before the fence is durable a crash may forget this request. A lost
-  // answer never reopens a durable fence. A successor request alone is no
+  // answer never reopens a durable fence. Cancelling a request does not
+  // cancel its forced upload. A successor request alone is no
   // evidence of OPEN. Support restart and a new successor.
   kj::Promise<PartnerPage> finish(Shard, Term previous, Term successor, std::string cursor, uint32_t limit);
   // Permanent departure only. Immediately stop admitting all appends,
