@@ -771,9 +771,10 @@ current hour, continuous traffic can span 745 UTC hours.
 
 Each node durably records its first retained hour. Use the later of this
 bound and the configured cutoff for both forms across all pages of a sweep.
-Keep the cutoff hour and expire only earlier hours. Advance the durable bound
-before issuing the first deletion it permits. The bound never moves backward,
-including after a restart, a clock rollback or a change of retention period.
+Keep the cutoff hour and expire only earlier hours. Persist the new bound and
+make it visible to readers before issuing the first deletion it permits.
+The bound never moves backward, even after a restart, a clock rollback or
+a change of retention period.
 A sealed hour never reopens. For a charge before the bound, log that the hour
 is outside retention. Neither write the charge nor move it to another hour.
 The configuration reference must explain that after an increase in retention,
@@ -792,19 +793,30 @@ The first absolute row includes the proven baseline and replaces only that
 tenant's share.
 
 Before delivering any count for a node and hour, the inventory source
-reconciles all its pages. Select the highest replacement revision for each
-tenant regardless of page order. A replacement covers only that tenant.
-For example, a legacy hour contains 5 for X and 4 for Y. Later revisions
-replace X with 6 and then 7. In every page order the existing summing visitor
-receives 7 for X and 4 for Y, each exactly once.
+reconciles all its pages in this order.
 
-Count identical legacy observations at the same `updatedAtUnixMs` once.
-If counts disagree at the latest timestamp and no replacement resolves that
-tenant, read the authoritative hour again. If the tie remains unresolved,
-report an incomplete result, deliver no counts for that node and hour and
-seed no replacement from the uncertain evidence. The source may revisit
-pages or set candidates aside by node, hour and tenant. It must state how
-much it holds during reconciliation and when ordinary traffic reaches that bound.
+1. Select the highest replacement revision for each tenant regardless of page
+   order. A replacement covers only that tenant. Count identical legacy
+   observations at the same `updatedAtUnixMs` once. If counts disagree at the
+   latest timestamp and no replacement resolves that tenant, read the
+   authoritative hour again.
+2. After the last page and any rereads, check the node's current durable first
+   retained hour, even if the node has left. Suppress the entire hour if it
+   precedes that bound. Keep the hour at the bound. If the check fails, report
+   an incomplete result and deliver no counts for that node and hour.
+3. For a retained hour, an unresolved tie makes the result incomplete. Deliver
+   no counts for that node and hour and seed no replacement from the uncertain
+   evidence. Otherwise deliver each tenant's selected count exactly once.
+
+For example, a legacy hour contains 5 for X and 4 for Y. Later revisions
+replace X with 6 and then 7. While the hour remains in retention, the summing
+visitor receives 7 for X and 4 for Y in every page order. If a scan sees 6
+and a sweep expires the hour and deletes 7 before the next page, the final
+bound check suppresses both X and Y. A check before paging could return 6.
+
+The source may revisit pages or set candidates aside by node, hour and tenant.
+It must state how much it holds during reconciliation and when ordinary traffic
+reaches that bound.
 
 Heartbeats, drain and restart marks, suspicion records, status summaries and usage are written
 by nodes and kept for a limited time. A node's membership record is written by the node as well and stays until
