@@ -232,11 +232,11 @@ void NamespaceReader::noticeDeletion(std::string_view id) {
 }
 
 kj::Promise<bool> NamespaceReader::confirm(std::string id, std::string tenant,
-    std::function<kj::Promise<bool>()> create) {
+    std::function<kj::Promise<bool>()> create, std::optional<NamespaceRegistration> expected) {
   auto check = pending.insert(pending.end(), Pending{id, false});
   KJ_DEFER(pending.erase(check));
   auto before = co_await live(*this, id, tenant);
-  if (!before || check->cancelled) co_return false;
+  if (!before || (expected && before != expected) || check->cancelled) co_return false;
   if (!create) co_return true;
   if (!(co_await create()) || check->cancelled) co_return false;
   auto confirmed = co_await live(*this, id, tenant);

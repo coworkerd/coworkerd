@@ -16,7 +16,7 @@ namespace coworkerd {
 // has been killed so the drainer can read each pipe to its end.
 //
 // Tenant lines: the node hands the drainer each Worker's console lines as that process's runtime sent them over the
-// source socket with the Worker's identity. The drainer keeps them in a per-tenant buffer: at most linesPerSecond lines per
+// source socket with the Worker's identity. The drainer keeps them on local disk by tenant, at most linesPerSecond lines per
 // tenant and second (the rest dropped and counted in one [dropped] entry), lines cut at maxLineBytes; a tenant's own
 // quota replaces both limits. Nothing a workerd process writes on its standard output or error counts as a Worker's
 // line, whatever it holds.
@@ -43,7 +43,7 @@ public:
   static const char* className(uint32_t processClass);
   static std::string processJson(uint32_t slot);
   static std::string stateJson();
-  // Tenant buffers live in the drainer process; these shared counters do not belong to the daemon's malloc heap.
+  // The drainer owns the history index. Retained payload bytes are on disk.
   static std::string memoryJson();
   // One Worker's kept lines, as the drainer answers them (JSON): those after the cursor `after` (oldest
   // first) or else the newest `limit` from `sinceUnixMs` on. On the event loop; never blocks it.

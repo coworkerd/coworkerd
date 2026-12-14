@@ -88,6 +88,11 @@ public:
     entries.emplace(name, fifo.insert(fifo.end(), {name, now}));
   }
 
+  uint64_t remainingMs(uint64_t now, const CatalogLimits& limits) const {
+    const auto elapsed = now - since;
+    return used < limits.missesPerWindow || elapsed >= limits.windowMs ? 0 : limits.windowMs - elapsed;
+  }
+
   // Reserve a read before starting I/O, including reads which may fail.
   // Cache hits and followers of an existing load cost nothing.
   bool admit(uint64_t now, const CatalogLimits& limits) {
@@ -938,6 +943,10 @@ kj::Promise<void> TenantCatalog::recheckDue() {
 }
 
 state::Cursor TenantCatalog::applied() const { return state->cursor; }
+
+uint64_t TenantCatalog::missRetryAfterMs() const {
+  return state->misses.remainingMs(state->source.monotonicMs(), state->limits);
+}
 
 void TenantCatalog::pin(const Tenant& tenant) {
   auto it = state->residents.find(tenant->manifest.tenantId);

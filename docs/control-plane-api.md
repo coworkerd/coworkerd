@@ -327,7 +327,9 @@ Every node counts, per tenant and UTC hour: requests (each execution of one of t
 
 ## 10. Logs
 
-Each node keeps the latest log lines of every tenant in memory, within the tenant's log quota ([process isolation](process-isolation.md), section 10). `GET .../logs` asks every node for the Worker's lines at once, each within `control.serverTimeoutMs` (2 s), and merges them by time -- `since` (Unix milliseconds) and `limit` (1 to 5000, default 200: the newest lines of all nodes together) narrow them; a node that does not answer is listed as unreachable. With `follow`, the answer is a stream of server-sent events (`text/event-stream`) that the control plane fills by asking every node for new lines every 500 ms.
+Each node keeps the latest log lines of every tenant on its local disk, within the tenant's log quota ([process isolation](process-isolation.md), section 10). `GET .../logs` asks every node for the Worker's lines at once, each within `control.serverTimeoutMs` (2 s), and merges them by time -- `since` (Unix milliseconds) and `limit` (1 to 5000, default 200: the newest lines of all nodes together) narrow them; a node that does not answer is listed as unreachable. With `follow`, the answer is a stream of server-sent events (`text/event-stream`) that the control plane fills by asking every node for new lines every 500 ms.
+
+A node keeps its history epoch on restart with the same files. Its next sequence can skip numbers, including after a restart. A follower continues with its existing per-node cursor. A new history has a new epoch. The retained byte count includes recovered entries. Counts of kept, dropped, truncated and evicted lines start with the drainer, so recovery adds no second usage charge for a line.
 
 ## 11. The version promise
 

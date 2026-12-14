@@ -151,10 +151,14 @@ Compare ids byte for byte. On read and write, require each operation id to
 be unique across all reservations and receipts in the tenant.
 
 `operationId` is a reserved field name in every defined manifest record.
+Every object the format names inside a manifest is a defined record,
+including the `deletion` progress object whose fields are still unspecified.
 Only the Restore object carries it. Readers and writers reject it in every
 other record, including the database entry, the requested bookmark and the
-resolved position, even if its value matches the id in Restore. This rule leaves
-map keys, user-defined names and embedded application JSON unaffected.
+resolved position, even if its value matches the id in Restore. The rule
+exempts map keys, user-defined names and embedded application JSON (only
+values the application supplies and the platform stores without interpreting,
+such as `outbound.params`).
 Using the field in another record requires a new format number.
 
 Both fields below are required on every database entry.
@@ -529,14 +533,42 @@ come from the key. Empty maps and arrays are present.
 
 A node holds the tenants it serves, not all tenants.
 
-After waiting for an outbound provider, a trial rechecks its tenant before using
-the result. Before each repair or sweep page, check the tenant again under section 5.
+A forwarded call carries the [version lock table](cluster-state.md#5-one-call-tree-sees-one-deployment-state)
+for the whole call tree. Even if the receiving manifest lacks the root
+Worker or a binding target, use its locked definition and verify its hash.
+The lock selects the definition. Fetch it under the section 4 key
+`tenants/<tenant id>/definitions/<hash>`. Never try the old shared
+`definitions/` prefix.
+Do not install the missing Worker in the manifest. Refuse an incomplete
+lock table, a conflicting label or an unavailable required secret before
+dispatch.
+
+For a locked Worker missing from the receiving manifest, use the receiving
+tenant's CPU and memory limits, falling back to the node for each unset
+limit. Use the locked definition's subrequest limit if present, otherwise
+the receiving tenant's limit, then the node's. Use the receiving tenant's
+D1 query limit or the default for D1. The lock table carries no extra
+limits. For example, revision 8 adds a Worker with a 256 MiB override.
+A node still on revision 7 with a 128 MiB tenant default uses 128 MiB for
+that Worker. Once it applies revision 8, it uses 256 MiB.
+
+An activation trial binds against one immutable proposed tenant view tied
+to the base revision. The view contains the proposed active pointer, limits,
+definition and content, even for an unpublished version. Use the supplied
+Worker limits or inherit the current ones, applying tenant and node defaults
+to unset fields. The trial follows the same resolution path as activation.
+Never install the trial view. A failed trial leaves the active pointer and
+limits unchanged ([control plane API](control-plane-api.md)).
+
+After waiting for an outbound provider, a trial rechecks its tenant under
+section 5 before using the result. Discard the trial if the base revision changed.
+Before each repair or sweep page, check the tenant again under section 5.
 Observing a deleting revision stops ordinary work even before the permanent
 mark exists. A concurrent commit after a successful check does not cancel the
-page or trial already admitted. Its writes still require their own checks. Discard
-a trial that no longer matches its input revision. The deletion flow and its
-retries continue under sections 6.3 and 9. Each further control-plane
-page costs another tenant check. Ordinary requests need no extra check.
+page or trial already admitted. Its writes still require their own checks.
+The deletion flow and its retries continue under sections 6.3 and 9.
+Each further control-plane page costs another tenant check.
+Ordinary requests need no extra check.
 
 An administrator can request repair of the system tenant's `current` hint from
 a verified latest revision. An old repair can leave a stale hint, so readers
@@ -548,9 +580,44 @@ Only the internal tool changes the system tenant's manifest.
   path segment is the tenant id; on any other hostname the claim decides (section 5). Then the node reads that
   tenant's manifest, definitions and code. The result is cached; so is "not found", with an expiry. The cache is
   bounded.
-- A tenant whose objects the node owns is not evicted.
-- Reads caused by names that do not exist are bounded per node: beyond the bound the node answers without
-  reading the store.
+- Pin a tenant in the cache while the node owns any of its shards.
+  For a live class namespace, treat the class as paused unless the
+  Worker's active version has code and declares the class. An assets-only
+  version cannot handle an alarm even if it declares the class.
+  Takeover, adoption and data recovery still proceed after the usual term,
+  registration and deletion checks (section 9 and durable-data-format.md,
+  section 6).
+  This costs one cache slot per such tenant, however many shards it owns.
+  Keep pending alarms and withhold event delivery while paused. On resume,
+  recheck the active class, namespace and term before dispatch. Never
+  acquire a shard of a deleting namespace or a restoring database.
+- Cache hits and callers joining an existing load spend no miss allowance.
+  Check tenant capacity only when a new slot is known to be needed.
+  If a lookup starts with a tenant id that needs a slot and none is
+  available or evictable, return HTTP 503 with `CACHE_FULL`, `retryable: true` and
+  `dispatched: false` before reading the store or charging a miss.
+  This takes precedence even when the node's miss allowance is exhausted.
+  Free a slot and retry in the same exhausted window to get `MISS_LIMIT`.
+- A new cold hostname lookup can lead to a resident tenant even when
+  every tenant slot is pinned. With no miss allowance left, return
+  `MISS_LIMIT` before any read. Otherwise spend one reservation to resolve
+  the claim and manifest under section 5. A resident owner can serve
+  without a new slot. If the confirmed owner needs a slot and none is
+  available or evictable, return `CACHE_FULL` before dispatch. Neither
+  charge a second reservation nor refund the first.
+- Each admitted cold lookup, including one for an existing tenant, draws
+  on the node's miss allowance. With room in the cache and two lookups left,
+  start a load for A, join it while its read waits, then load B. B gets
+  the second lookup. Refuse a cold lookup for C in the same window.
+  If a cold lookup reaches admission with no allowance left, refuse it
+  before reading the store or dispatching. Return HTTP 503 with `MISS_LIMIT`,
+  `retryable: true` and `dispatched: false`. Set `Retry-After` to the time
+  left in the current window rounded up to whole seconds, with a minimum
+  of 1. For example, 2,499 ms left gives 3 and an expired window gives 1.
+  If the window expires between refusal and reply, return 1 even when a
+  new lookup could already succeed. The same minimum applies with zero
+  allowance. In that case each cold retry is refused without a store read,
+  and warm hits still work. The delay promises no future admission.
 - Only the internal tool writes the manifest of the system tenant `default`, which every node keeps loaded.
   An ordinary tenant can specify an exact hostname it holds. For the default host or the
   wildcard `*`, the first complete path segment must be its tenant id. Turning off
@@ -565,8 +632,18 @@ Only the internal tool changes the system tenant's manifest.
   or end in a slash.
   Choose the longest matching prefix, then an exact host over `*`, then the system tenant
   for an equal match. Candidate order never decides.
-- A tenant whose outbound policy is a Worker of another tenant: the node loads both, and recomputes the first
-  when the second changes.
+- When a tenant uses another tenant's Worker for its outbound policy, load
+  both. Keep the selected pair of immutable revisions through the request's
+  last use. A cache pin keeps a tenant resident. It does not prove that
+  a particular revision is current. If A changes its policy from P to Q,
+  a late lookup for the old revision of A cannot put A back among P's
+  dependents. Release any pin held solely for the obsolete lookup.
+- Recompute the affected loaded callers when a provider changes, including
+  on a periodic recheck. A withdrawn provider can still occupy a cache
+  slot. Once withdrawn, it cannot serve a new request, even one that
+  joins a lookup started earlier. If no verified replacement is
+  available, refuse the request before dispatch. Never bypass a required
+  policy by sending traffic directly.
 - While the store cannot be reached, loaded tenants keep serving and others are refused with a named error.
 
 ## 8. Identities
@@ -634,6 +711,23 @@ Deleting a class, a database or a tenant uses one flow:
    an inconclusive read prevents acquisition. The mark lookup orders the check against deletion.
    A later mark stops the owner when observed. Observing deletion cancels pending grants immediately,
    even while a final read is in flight. Check that cancellation locally at the grant.
+
+   One observer handles all namespace checks for terms and grants on the
+   node and all namespace deletion notices. A notice, a mark read or a
+   conditional create can confirm deletion. For an id previously known to
+   be registered, a fresh exact read confirming the registration is gone
+   proves the same thing, even after the mark has gone (step 6 and
+   durable-data-format.md section 10). Absence on first lookup of an
+   unknown id, a cache miss, an incomplete listing or a failed read
+   gives no such proof.
+   On the first confirmation of deletion, revoke authority for every
+   shard of that namespace and release its ownership pin before returning
+   to the caller. A late, failed or conflicting read cannot undo the revocation.
+   Keep local tracking bounded as namespaces are deleted and terms released.
+   With a fixed number of pending checks and held shards, local history
+   must not grow with every retired namespace or term. Even after local
+   cleanup, a late grant for a released term must fail. Section 6.1 of
+   durable-data-format.md governs the records retained in the bucket.
 4. The control plane removes everything below `do/<namespace id>/` and abandons unfinished multipart uploads
    there.
 5. A manifest revision removes the entry. The name can be used again and the quota is returned.
@@ -685,6 +779,20 @@ a different name and a fresh destination. Refuse a late retry for the old
 name whether the id is free or held by that other request. Never return the
 other destination. Once step 5 frees the name, an identical request with a
 free id creates a new destination. Retries of that request share that destination.
+
+After the namespace checks and before authorizing a copy, read the live
+manifest under section 5 and verify the same reservation again. Activation
+can leave the registration intact while the node still holds an older
+revision and the change notice has yet to arrive.
+
+Activation ends permission to start copying. Before publishing activation,
+prevent older attempts from starting new writes to the destination. If a
+retry overlaps a copy already writing, activation waits for those writes
+to settle or be fenced so they can no longer affect the destination.
+A successful section 5 read alone cannot exclude a later activation.
+If another writer activates after that read but before the copy starts,
+match the live receipt and return without copying. Preserve any writes
+made to the active database.
 
 For a pending reservation, check first for a complete, verified copy. If copying
 still needs source data, resume only at the recorded bookmark. If that history is
@@ -831,6 +939,21 @@ in a hash-addressed object requires a must-understand registration even if the w
 feature by that name. An unrelated optional registration does not prevent reading an unchanged object.
 
 ## 12. What nodes write about themselves
+
+The node samples each tenant's count of accepted Worker console lines
+since the log drainer started. Charge each increase once to the UTC hour
+of the sample, starting from zero for each new drainer. A line
+accepted at 12:59:59 and first sampled at 13:00:01 belongs to the 13:00
+hour. A second sample with the same count adds nothing.
+
+An accepted line counts as kept even if it never reaches disk or is
+evicted later. Count the loss once as an eviction. A line refused by the
+queue or the tenant's rate check counts only as a drop.
+
+A draining node takes a final sample and writes its last counts before
+leaving. If the node stops without draining, accepted lines it has not
+yet sampled go uncounted, even if they reached disk. The history stays
+on the node. Recovering it after restart adds no usage.
 
 In 0.7.0 the maximum retention period for both forms of hourly usage is
 744 hours (31 days). The node treats zero and any value above 744 as
@@ -980,6 +1103,25 @@ compatibility window. Three rules hold:
    usage object. Leave probes, unknown names, retention markers, hourly history
    and its supporting evidence alone.
 3. A tenant id, a namespace id and a node id in these objects are the identifiers of sections 8 and 9.
+
+`cluster/retired-nodes/<node id>` is a JSON object. Each listed field is required exactly once; readers ignore
+unknown fields, even repeated ones.
+
+| Field | Value |
+| --- | --- |
+| `format` | The bucket format number as a decimal integer from 0 through 2^64 − 1 |
+| `nodeId` | String matching `<node id>` in the key, in the form of section 4 |
+| `unixMs` | Time of retirement in Unix milliseconds, written as a decimal string without leading zeros (except `"0"`) representing an unsigned 64-bit integer |
+| `reason` | Non-empty UTF-8 string without NUL, at most 1,024 bytes, recording why the node was retired |
+| `requestedBy` | Non-empty UTF-8 string without NUL, at most 1,024 bytes, identifying who asked for retirement |
+
+The retirement reader accepts up to 64 levels of nested objects and arrays, counting the outer object itself.
+Ordinary traffic reaches the 1,024-byte text bound when an operator supplies a long explanation or requester
+identifier, and reaches the 64-level nesting bound only when a future extension nests 63 containers inside this
+otherwise flat record. Membership cleanup lists `members/<node id>/` requesting 1,000 keys per page; assuming full 1,000-key pages
+(more pages if the store returns shorter pages), ordinary traffic reaches a second page when a long-lived node
+accumulates more than 200 membership epochs before retirement, and reaches the 100,000-page scan limit only
+after tens of millions of uncleaned epochs.
 
 ## 13. What is policy
 
