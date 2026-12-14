@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <functional>
 #include <map>
+#include <optional>
 
 namespace coworkerd::data {
 
@@ -77,22 +78,31 @@ using ReplayCovers = std::function<void(CoverageState&, std::span<const ListedFi
 kj::Promise<void> pruneWideLog(PruningContext, ListedFile, const CoverageState& boundaries, ReplayCovers);
 
 // The caller serializes opening and deletion, drains admitted work and
-// keeps unresolved requests closed across eviction and partner changes.
+// keeps unresolved requests closed through eviction and partner changes
+// within one uninterrupted ownership. A new owner resolves them anew.
 kj::Promise<void> removeFacet(PruningContext);
 // A boundary can exclude a request from opening. Only the exact
 // permanent mark authorizes removal of that request (§2.1).
 kj::Promise<void> removeMarkedFacetIntent(PruningContext, FacetIntentKey);
+
+// firstTerm is the term in which this process most recently acquired
+// the shard. A partner change preserves it. Loss, release or restart
+// ends that ownership, even if the same process acquires the shard again.
+// Keep a slot per numbered database outside the evictable opener. Drop
+// the decision on ownership loss. The resolver also rejects reuse of a
+// leftover decision from before firstTerm.
+struct FacetOwnership {
+  Term firstTerm;
+  std::optional<FacetIntentKey>& deletion;
+};
 
 // The opener has no uploader yet. List exact, ungrouped keys with their
 // full prefixes. Each marker operation is one conditional create or probe.
 class FacetOpenStore {
 public:
   virtual ~FacetOpenStore() = default;
-  // Keep the decision with the holder's cut decisions, outside the
-  // evictable database and adapter. Retain it across cancellation,
-  // retries and partner changes until permanent deletion is confirmed.
-  virtual bool finishingFacetDeletion(const Database&) const = 0;
-  virtual void rememberFacetDeletion(FacetIntentKey) = 0;
+  // Synchronous access only. No slot reference is kept across a wait.
+  virtual FacetOwnership facetOwnership(const Database&) = 0;
   virtual kj::Promise<ObjectListingPage> listFacetIntents(Database, std::string continuation) = 0;
   virtual kj::Promise<bool> facetDeleted(FacetKey) = 0;
   virtual kj::Promise<ObjectListingPage> list(Database, std::string continuation) = 0;
