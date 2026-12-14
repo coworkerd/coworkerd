@@ -122,6 +122,12 @@ The rules are applied to one state of the directory, and a listing in pages is n
   Establish the whole invalid suffix before fixing its boundary. Finding a flushed record
   settles its size but does not establish whether it was exposed. Even for one missing
   commit, releasing its charge does not permit reuse of its number in the same term.
+  Reattaching the same record preserves any established proof of non-exposure.
+  Before fixing a boundary that keeps local facet writes, verify that the retained prefix
+  can be published under the exact binding. An unresolved binding defers that decision.
+  If another binding won, check the entire unpublished suffix. If verification after
+  invalidation fails, report failure and keep the same operation available for retry
+  across restart. Its charges remain until verification succeeds.
   Resume writes to that database only in a later open term, at the number immediately after the
   recovered prefix. An owner keeping the shard follows the term change in 6.1, uploading the
   preserved prefix before opening the next term. If another binding won, its number belongs to
@@ -157,12 +163,15 @@ The caller owns the listing and any temporary storage. The planner does no I/O. 
 directory the caller can feed cuts and snapshots first, then logs from the same complete listing.
 The limits apply to records held at once. A scan can pass over more snapshots than fit
 at once, or choose one covering merge without expanding every log it supersedes.
+This also applies to irregular log ranges and snapshots excluded by a later cut.
 Restore compares names, validators and modification times across two successive complete listings
 (section 3). Page boundaries may differ. On agreement it uses the second listing, preserving each
 replacement's own page clock (section 10).
 
 For pruning or restore, check a batch of files against all relevant replacements across pages.
-Keep every snapshot boundary. Only small logs use merges as replacements for deletion.
+Account for every snapshot boundary, even for a one-position query. Stream or revisit
+the evidence when it exceeds the working limit. Only small logs use merges as replacements
+for deletion.
 For restore, also keep merges spanning a queried end as defined in section 10, even for
 batches containing only snapshots or merges. Checking one publication cannot replace the scan.
 Split large batches and repeat over the same listing. Even one file can span more
@@ -236,7 +245,7 @@ A successor looks at the shard's highest term only, and acts in two cases only: 
 
 1. The successor creates the next term, with its own partners and confirmation count.
 2. It looks for the last opened term. Going back from the term before its own, it tries to create "void" for each: created -- that term is void for good, its partners need not be asked, go on; already void -- go on; already open -- stop at this term.
-3. It asks that term's partners to finish the term. Each partner stops taking appends for the shard and term, settles admitted writes and uploads everything it holds, including writes that reached disk despite a reported failure. Before sending even the first page of its answer it must have both flushed the refusal to disk and completed the uploads. A restart may forget the request only if the refusal had not become durable. Once durable, the refusal survives a lost answer and every restart. A retry finishes any outstanding uploads before answering. A term without partners has nobody to ask. If the term has a release marker, this step and the next are skipped.
+3. It asks that term's partners to finish the term. Each partner accepting the request stops taking appends for the shard and term, settles admitted writes and uploads everything it holds, including writes that reached disk despite a reported failure. Before sending even the first page of its answer it must have both flushed the refusal to disk and completed the uploads. A restart may forget the request only if the refusal had not become durable. Once durable, the refusal survives a lost answer and every restart. A retry finishes any outstanding uploads before answering. A term without partners has nobody to ask. If the term has a release marker, this step and the next are skipped.
 4. It waits for enough answers: enough that every confirmed commit which is not in the bucket is held by at least one of the answering partners, which is "partners - confirmations + 1", both numbers from that term's file. A successor that is itself one of the partners counts itself. A term without partners has one holder, its owner, and nobody else can answer for it. Back, that node finds the later term in the bucket, uploads what its own log holds of the term under that term's name, and then writes the term's release marker: this is its answer, and it reaches the successor through the bucket, also while the two nodes cannot reach each other. When no later term exists, it opens the next term itself instead (6.4). A successor goes on without that marker only once the node is retired. An answer counts because a node id belongs to one data directory (bucket-format.md, section 11). Without enough answers the shard does not start writing.
 5. A partner's answer names the databases it holds or uploaded commits of. With enough answers the successor writes, for each object whose own database is among them, an alarm hint that is due at once, under its own term (section 11). It opens none of them now and keeps no list.
 6. Then it creates "open" for its own term. If that create finds "void", a newer successor has replaced it, and it steps back.
@@ -248,7 +257,8 @@ At capacity a partner may decline a new `finish` request without giving the succ
 It still accepts retries of pending requests. Accepting a request immediately closes append
 admission for that shard and term. If persistence fails, keep admission closed and retry pending
 refusals in bounded batches even if the successor stops asking. Only a crash before persistence
-can erase this decision. Persist the refusal and finish uploading before sending the first page.
+can erase this decision. Continue those retries during permanent departure, even while
+another upload is waiting. Persist the refusal and finish uploading before sending the first page.
 
 A shard without enough answers does not write; its existing data is unaffected. The node's state shows which shard waits for whom, requests get an error of their own, and a person can declare a node lost for good so that the successor stops waiting for it. That declaration can lose confirmed commits that existed only on that node, so it is a person's decision and it is recorded. The record is `cluster/retired-nodes/<node id>` (bucket-format.md, section 12). A successor counts a retired partner as an answer that names nothing, and a retired node that still runs stops for good when it reads its own record.
 
@@ -298,7 +308,10 @@ read lowers the default enough.
 | A partner about to restart or leave | It tells the owners whose partner it is before it stops. An owner that cannot collect its confirmations without it changes partners at once (6.1) instead of waiting for the silence time; an owner that still can does nothing. Back and reachable for that time, it is added again by one more term. A process that ends without telling falls under the silence rule |
 | Not back in time | As in 6.3 |
 
-A node leaving for good first closes admission to partner appends for all shards. Admission stays closed across restarts. It settles every append it already admitted, then uploads all records it holds, including those for other owners. Only after these uploads and its own releases does it create the retirement record. It keeps admission closed even if the reply is lost.
+The upload and handover duties in sections 4 and 6 apply while the namespace exists.
+On confirmed namespace deletion, section 10 takes precedence even during recovery.
+
+A node leaving for good first closes admission to partner appends for all shards. Admission stays closed across restarts. It settles every append it already admitted, then uploads all records for live namespaces, including those for other owners. For a deleted namespace it completes local reclamation instead (section 10). Only after this work and the releases for its live shards does it create the retirement record. It keeps admission closed even if the reply is lost.
 
 For an unreachable node the operator first prevents the node from running or restarting under that id, then waits for all its membership leases to expire (6.5). The exclusion stays in force through any uncertain outcome, until retirement is durable and startup rejects the id. Without that guarantee the successor keeps waiting. The loss of data described in 6.3 remains possible.
 
@@ -308,7 +321,7 @@ Not letting go on restart means that the node's databases are unavailable for th
 
 An owner can stall as a whole (a frozen virtual machine) and wake without knowing that it was replaced, with uploads, merges or deletions half done. Three rules keep this safe:
 
-- One number has one content (4.3). A partner that answered the successor refuses the old term even after a restart (6.3, step 3). Once enough partners have answered or been retired, the old owner cannot collect enough confirmations. It cannot switch to other partners because the term file fixes the list. An owner confirms a write, and a partner acknowledges a record, only while its own membership epoch has not expired by its lease clock (cluster-state.md, section 3); the owner makes the same check before every write to and delete from the bucket.
+- One number has one content (4.3). A partner refuses the old term from acceptance of `finish`. Its refusal survives restart from the moment it reaches durable storage, before the first answer page (6.3, step 3). Once enough partners have answered or been retired, the old owner cannot collect enough confirmations. It cannot switch to other partners because the term file fixes the list. An owner confirms a write, and a partner acknowledges a record, only while its own membership epoch has not expired by its lease clock (cluster-state.md, section 3); the owner makes the same check before every write to and delete from the bucket.
 - Replacement first, then confirm the term in the bucket, then delete (section 5). What the old owner can still delete is only what the new owner already saw replaced when it took over.
 - On reading, the higher term decides (section 3, rule 4). A late file of the old owner or of a partner either has the content of the new owner's history (a harmless duplicate) or reaches beyond the new term's line (does not count). A cut marker that arrives after a later owner listed the directory is not named by that owner's cut marker, and draws no line once that one is in the bucket.
 
@@ -423,6 +436,17 @@ Local files; the protocol and the tail log between owner and partners, which onl
 
 - Emptying an object (`deleteAll`) is an ordinary write; a small snapshot remains.
 - Deleting a whole namespace (an application, a D1 database, a class): the control plane marks it deleted in the desired state; nodes stop serving it and let go; the control plane deletes `do/<namespace>/` by prefix. Ids are not reused, so a late file is rubbish, never new data. The control plane does not wait for the nodes: a node that finds the mark writes nothing more below the namespace, a term check that does not find the node's own term fails like one that finds a newer term, and what still arrives late is removed again before the registration goes (bucket-format.md, section 9).
+- A partner stops accepting and acknowledging appends for a deleted namespace. Deletion is proven by
+  the namespace mark or, for an id known to have been registered, a fresh read of the
+  exact registration that confirms absence (bucket-format.md, sections 8 and 9).
+  A cache miss, an incomplete listing or a failed read cannot justify reclamation.
+  On uncertainty withhold writes, retain the records and retry the check before retiring.
+- Before each hint or log write, including after a wait, check for observed deletion again.
+  Once deletion is proven, ignore stale replies and settle or fence admitted work. Durably
+  discard the partner records and database lists for that namespace and reclaim their space once.
+  Resume unfinished cleanup after restart even if the registration and mark are both gone.
+  Reclamation for a deleted namespace grants no upload acknowledgement or takeover vote.
+  The control plane sweeps writes already in flight (bucket-format.md, sections 5 and 9).
 - Retention is per namespace, by default none for ordinary objects and seven days for D1. Pruning and restore use the same evidence, including files outside the replay plan. For each position the period starts at the earliest `LastModified` among present replacements allowed by section 5 for that position. A multipart timestamp can be the start of the upload.
 - A replacement proves expiry over its range when the store's `Date` on the page listing it is at least the retention period after its own `LastModified`. Test each replacement separately. Never combine timestamps from different pages. A small log expires as a file only when these ranges together cover it in full.
 - For a fixed history and period, removing a replacement cannot restart the clock. A merge or snapshot may itself go only once an eligible snapshot covering it has aged through the period. That snapshot preserves the proof for each position covered by the removed file.
@@ -442,7 +466,9 @@ Local files; the protocol and the tail log between owner and partners, which onl
 - A file can supply its end only if both the file and the point remain eligible. An eligible aged
   snapshot through 65 retires a merge ending at 65. The snapshot can itself supply 65
   unless another eligible aged range spans 65 and extends beyond it. A later snapshot
-  ending at 65 cannot revive an expired point.
+  ending at 65 cannot revive an expired point. An eligible snapshot alone supplies its
+  own end. Evidence for an expired end must identify a file that actually proves expiry,
+  even if a younger replacement reaches further.
 - Restore to a point in time takes the newest snapshot before the target and the logs before it. Select only eligible file ends, about every 30 seconds while small logs are kept. Never interpolate within a file. A restore treats a fully expired file as deleted even if it is still listed. Files may be removed in any order once eligible. A restore reads the directory as it stood at one moment (section 3). A file of a replaced owner that arrived after its successor listed the directory, and before the successor's cut marker did, counts in that state, so the copy can hold a commit that the source excludes from then on. Such a commit was never confirmed and its request was never answered; the source is not changed by the copy. A restore writes into a new namespace (bucket-format.md, section 9). A bookmark is a database, a commit number and the checksum at that position.
 
 ## 11. Alarms
