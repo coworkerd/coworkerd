@@ -52,8 +52,11 @@ public:
   // Check registration and deletion. Read the hinted revision, then list
   // to the end after it. Read the largest successor and repeat until the
   // listing after a read finds none. Restart from a full directory listing
-  // for a missing hint or target. Check deletion again after the final
-  // listing, even an empty one (§5). Never stop at a gap.
+  // for a missing hint or target, or if current exceeds the byte budget.
+  // Stop reading an oversized candidate's bytes but still list after its
+  // number. Check deletion again after the final listing, even an empty
+  // one (§5). A permanent mark wins over size. An oversized live head
+  // fails the read. Never substitute an earlier revision.
   virtual kj::Promise<std::optional<state::Manifest>> read(std::string tenantId) = 0;
   // For each active namespace check the live registration's tenant before
   // publication. Return nullopt for an absent or deleted registration.

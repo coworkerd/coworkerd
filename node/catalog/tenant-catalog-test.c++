@@ -117,6 +117,14 @@ struct Fake final: CatalogSource, ContentGraph {
   std::set<std::string> deleted;
   std::map<std::string, NamespaceRegistration> registrations;
   std::map<std::string, uint64_t> hints;
+  static constexpr uint64_t readBudget = 32;  // fake storage bytes
+  std::map<std::string, uint64_t> sizes, bytesRead;
+
+  bool oversized(const std::string& name) {
+    auto size = sizes.at(name);
+    bytesRead[name] += std::min(size, readBudget);
+    return size > readBudget;
+  }
   std::vector<std::pair<std::string, uint64_t>> listings;
   std::map<std::string, std::map<uint64_t, Claim>> claims;
   std::map<std::string, uint64_t> claimHints;
@@ -196,16 +204,22 @@ struct Fake final: CatalogSource, ContentGraph {
     KJ_REQUIRE(!errors.contains("unknown-format:" + id) && !errors.contains("unknown-feature:" + id),
         "unsupported data");
     std::optional<Manifest> result;
+    bool tooLarge = false;
     if (tenants.contains(id) && !deleted.contains(id)) {
       auto& versions = tenants.at(id);
-      auto candidate = hints[id];
+      auto hint = key(ManifestKey{id, std::nullopt});
+      auto candidate = sizes.contains(hint) && oversized(hint) ? 0 : hints[id];
       for (;;) {
         if (candidate && versions.contains(candidate)) {
-          manifestReads.push_back(key(ManifestKey{id, candidate}));
-          result = versions.at(candidate);
+          auto name = key(ManifestKey{id, candidate});
+          manifestReads.push_back(name);
+          tooLarge = sizes.contains(name) && oversized(name);
+          if (tooLarge) result.reset();
+          else result = versions.at(candidate);
           if (afterRead) afterRead(candidate);
         } else {
           result.reset();
+          tooLarge = false;
           candidate = 0;
         }
         listings.emplace_back(manifestsPrefix(id), candidate);
@@ -216,9 +230,13 @@ struct Fake final: CatalogSource, ContentGraph {
         candidate = largest;
       }
       deletionChecks.push_back(id);
-      if (deleted.contains(id)) result.reset();
+      if (deleted.contains(id)) {
+        result.reset();
+        tooLarge = false;
+      }
     }
     co_await step("read:" + id);
+    KJ_REQUIRE(!tooLarge, "live manifest exceeds read budget");
     co_return result;
   }
 
@@ -360,6 +378,73 @@ void readRaces(kj::WaitScope& wait) {
         "missing deletion check after final listing");
     s.afterList = {};
   }
+}
+
+void readBudgets(kj::WaitScope& wait) {
+  Fixture f(wait);
+  auto& s = f.store;
+  f.start();
+  auto hint = key(ManifestKey{"app", std::nullopt});
+  auto two = key(ManifestKey{"app", 2});
+  auto four = key(ManifestKey{"app", 4});
+  auto five = key(ManifestKey{"app", 5});
+  auto prefix = manifestsPrefix("app");
+  using Listings = decltype(s.listings);
+
+  s.hints["app"] = 2;
+  auto original = s.put("app", 2).computation;
+  s.put("app", 3);
+  s.put("app", 4);
+  s.tenants.at("app").erase(2);
+  check(s.put("app", 2).computation != original, "expected a late create at the pruned number");
+  s.sizes[two] = Fake::readBudget + 1;
+  s.sizes[four] = Fake::readBudget;
+  s.listings.clear();
+  s.manifestReads.clear();
+  expect(f.get("app"), "app", 4);
+  check(s.listings == Listings{{prefix, 2}, {prefix, 4}} &&
+      s.manifestReads == std::vector<std::string>{two, four} &&
+      s.bytesRead[two] == Fake::readBudget && s.bytesRead[four] == Fake::readBudget,
+      "oversized late create hid the head or exceeded the read budget");
+  f.catalog.evict();
+
+  s.sizes[hint] = Fake::readBudget + 1;
+  s.listings.clear();
+  s.manifestReads.clear();
+  expect(f.get("app"), "app", 4);
+  check(s.listings == Listings{{prefix, 0}, {prefix, 4}} &&
+      s.manifestReads == std::vector<std::string>{four} && s.bytesRead[hint] == Fake::readBudget,
+      "oversized current did not restart at the beginning");
+  f.catalog.evict();
+
+  // An oversized successor read can itself acquire a successor.
+  s.sizes.erase(hint);
+  s.hints["app"] = 3;
+  s.sizes[four] = Fake::readBudget + 1;
+  s.afterRead = [&](uint64_t version) {
+    if (version == 4) s.put("app", 5);
+  };
+  s.listings.clear();
+  expect(f.get("app"), "app", 5);
+  check(s.listings == Listings{{prefix, 3}, {prefix, 4}, {prefix, 5}},
+      "stopped at a later oversized candidate");
+  s.afterRead = {};
+  f.catalog.evict();
+
+  s.sizes[five] = Fake::readBudget + 1;
+  auto calls = s.calls["code:app"];
+  s.deletionChecks.clear();
+  error(f.get("app"), LookupError::STORAGE_UNAVAILABLE);
+  check(s.calls["code:app"] == calls && s.deletionChecks == std::vector<std::string>{"app"},
+      "oversized live head used old bytes or skipped the deletion check");
+
+  // A permanent mark during the last listing takes precedence over size.
+  s.afterList = [&](uint64_t after) {
+    if (after == 5) s.deleted.insert("app");
+  };
+  error(f.get("app"), LookupError::NOT_FOUND);
+  check(s.deleted.contains("app") && s.calls["code:app"] == calls &&
+      s.deletionChecks == std::vector<std::string>{"app", "app"}, "size failure masked final deletion");
 }
 
 void installedRoutes(kj::WaitScope& wait) {
@@ -1559,6 +1644,7 @@ int main() {
   kj::WaitScope wait(loop);
   histories(wait);
   readRaces(wait);
+  readBudgets(wait);
   installedRoutes(wait);
   routing(wait);
   claimSlots(wait);
