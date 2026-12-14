@@ -603,7 +603,7 @@ Only the internal tool changes the system tenant's manifest.
   This takes precedence even when the node's miss allowance is exhausted.
   Free a slot and retry in the same exhausted window to get `MISS_LIMIT`.
 - Pending hostname decisions have their own table. A caller joining a
-  pending decision needs no new slot or reservation.
+  claim read in progress needs no new slot or reservation.
   If the table has no room for another distinct hostname, return
   `CACHE_FULL` before checking the miss allowance, reading the store or
   dispatching. A slot frees when its decision finishes.
@@ -628,10 +628,18 @@ Only the internal tool changes the system tenant's manifest.
   B requests the same host and path. The completed miss cannot be reused,
   so B gets `MISS_LIMIT` without a read or dispatch. With one miss to
   spare, B reads H again and, if still unowned, joins the pending tenant
-  load. A caller joining the original claim read before it ends pays
-  nothing for that read. Starting a separate cold load for a different
-  path tenant still requires admission. If a new claim is observed,
-  discard the old fallback result and check ownership again.
+  load. The two requests then make two claim reads and one tenant load.
+  Starting a separate cold load for a different path tenant still
+  requires admission.
+- Observing a new claim invalidates an earlier path fallback immediately,
+  even for the first claim on that hostname. Verify ownership under
+  section 5 before dispatching. With negative caching disabled, A requests
+  `/blue` on H, finds no claim and waits for blue's manifest listing.
+  B reads the first claim for H, naming red, and waits for red's manifest.
+  Give blue a wildcard route for `/blue` and resume A. Neither request can dispatch
+  to blue during verification. Once red's active manifest confirms the
+  sequence and claim number, only red's routes apply. A failed read
+  cannot establish that H is unowned.
 - Each admitted cold lookup, including one for an existing tenant, draws
   on the node's miss allowance. With room in the cache and two lookups left,
   start a load for A, join it while its read waits, then load B. B gets
@@ -810,9 +818,11 @@ write to the active database leaves its receipt intact and requires no recopy.
 Each live restored database therefore takes extra manifest space.
 
 For example, reserve at revision 7, activate at 8 and lose the reply.
-Commit an unrelated change at 9 before pruning 7 (section 6.1). A retry
-can still verify the original operation and request in the live receipt
-without copying over writes made since activation.
+Write to the active destination. Commit unrelated changes at 9 and 10,
+then prune 7 and 8 in order (section 6.1). Let the source restore point
+expire and restart. Match the operation id and original request against
+the live receipt in revision 10. Return the same destination without
+selecting the source point again or copying over the intervening write.
 
 An operation id stays bound only while a reservation or receipt holds it. The
 revision that marks a database as deleting clears both fields and releases

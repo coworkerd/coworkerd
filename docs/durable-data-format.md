@@ -446,10 +446,17 @@ ending there. While that evidence is missing or conflicting, send neither
 the log PUT nor the first page of the `finish` answer.
 
 For example, the partner first receives commit 2 and restarts with proof
-only through commit 1. A matching checksum alone gives no page size.
-If the verified image at 1 has 4 KiB pages and commit 2 changes to a
-two-page image with 8 KiB pages, reject page 2 alone. Require both pages
-and all the usual checks before uploading (section 8).
+only through commit 1. Suppose four complete listings give sets of names
+A, B, A, A, where B differs from A. Only the last two agree in succession.
+The partner must still verify the chain through 1. A failed read or a
+checksum mismatch blocks both the upload and the first answer page.
+If another uploader has already published the same commit 2, proof of
+that publication lets the partner settle it without a second PUT.
+
+A matching checksum alone gives no page size. If the verified image at 1
+has 4 KiB pages and commit 2 changes to a two-page image with 8 KiB pages,
+reject page 2 alone. Require both pages and all the usual checks before
+uploading (section 8).
 
 The successor needs no database beforehand. It fetches no logs from partners and
 clears no node directory. If a step stops halfway, the next successor starts at step 1
