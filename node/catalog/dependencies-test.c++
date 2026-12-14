@@ -120,8 +120,8 @@ struct Fake final: TenantAccess {
   }
 
   kj::Promise<Lookup> byId(std::string id) override {
-    if (auto it = residents.find(id); it != residents.end()) co_return it->second;
     ++calls[id];
+    if (auto it = residents.find(id); it != residents.end()) co_return it->second;
     auto answer = results.contains(id) ? results.at(id) : Lookup(LookupError::NOT_FOUND);
     auto gate = delays.extract(id);
     bool fail = failures.contains(id);
@@ -198,7 +198,8 @@ void selection(kj::WaitScope& wait) {
   auto a = local.get();
   catalog.residents["a"] = a;
   pair(deps.resolve(a).wait(wait), a, target);
-  check(catalog.calls.size() == 1 && catalog.calls.at("p") == 1, "resolved by short name or followed policy again");
+  check(catalog.calls.size() == 2 && catalog.calls.at("a") == 1 && catalog.calls.at("p") == 1 &&
+      catalog.loads.size() == 1 && catalog.loads.at("p") == 1, "resolved by short name or followed policy again");
   check(deps.dependents("p") == std::vector<std::string>{"a"}, "missing reverse link");
   auto removed = caller("a", 5, "");
   check(!std::get<RequestTenants>(deps.resolve(removed).wait(wait)).outbound, "attachment not removed");
@@ -207,7 +208,8 @@ void selection(kj::WaitScope& wait) {
   uint64_t revision = 0;
   for (auto worker : {"policy", "p/", "p/q/policy", "Bad/policy", "-p/policy"})
     refused(deps.resolve(caller("bad", ++revision, worker)).wait(wait), LookupError::NOT_FOUND);
-  check(catalog.calls.size() == 1 && catalog.calls.at("p") == 1, "looked up a malformed id");
+  check(catalog.calls.size() == 2 && catalog.calls.at("a") == 1 && catalog.calls.at("p") == 1,
+      "looked up a malformed id");
 }
 
 void attachmentRules(kj::WaitScope& wait) {
@@ -376,6 +378,7 @@ void refreshAndEviction(kj::WaitScope& wait) {
   check(hash(next) != originalHash, "fixture did not replace the definition");
   catalog.results["p"] = next;
   catalog.calls.clear();
+  catalog.loads.clear();
   // Same hook for an ordinary change and a periodic recheck after a lost hint.
   auto counts = [&] {
     return std::array{DependenciesTest::validations(deps, "a"), DependenciesTest::validations(deps, "b"),
@@ -388,7 +391,8 @@ void refreshAndEviction(kj::WaitScope& wait) {
   check(counts() == expected, "refresh must validate exactly A and B before the next resolve");
   deps.refresh("unrelated").wait(wait);
   check(counts() == expected, "unrelated recheck revalidated a caller");
-  check(catalog.calls.size() == 1 && catalog.calls.at("p") == 1, "refresh scanned unrelated tenants");
+  check(catalog.calls.size() == 1 && catalog.calls.at("p") == 1 &&
+      catalog.loads.size() == 1 && catalog.loads.at("p") == 1, "refresh scanned unrelated tenants");
   pair(deps.resolve(a).wait(wait), a, next);
   refused(deps.resolve(b).wait(wait), LookupError::NOT_FOUND);
   auto latest = policy("p", 3);
@@ -504,16 +508,24 @@ struct Store final: CatalogSource {
   std::map<std::string, Tenant> views{{"default", caller("default", 1, "")},
       {"a", caller("a")}, {"b", caller("b")}, {"p", policy()}};
   bool oversized = false;
-  uint64_t monotonicMs() const override { return 0; }
+  uint64_t now = 0;
+  std::map<std::string, kj::Promise<void>> delays;
+  kj::Own<kj::PromiseFulfiller<void>> delay(std::string id) {
+    auto gate = kj::newPromiseAndFulfiller<void>();
+    delays.emplace(id, kj::mv(gate.promise));
+    return kj::mv(gate.fulfiller);
+  }
+  uint64_t monotonicMs() const override { return now; }
   kj::Promise<std::optional<Claim>> latest(std::string) override { return std::optional<Claim>{}; }
   kj::Promise<std::optional<Manifest>> read(std::string id) override {
+    if (auto gate = delays.extract(id)) co_await kj::mv(gate.mapped());
     if (id == "p" && oversized) {
       auto error = KJ_EXCEPTION(FAILED, "oversized live head");
       error.setDetail(OVERSIZED_HEAD_DETAIL, kj::heapArray(kj::str(2).asBytes()));
       throw kj::mv(error);
     }
-    if (!views.contains(id)) return std::optional<Manifest>{};
-    return std::optional(views.at(id)->manifest);
+    if (!views.contains(id)) co_return std::nullopt;
+    co_return views.at(id)->manifest;
   }
   kj::Promise<std::optional<NamespaceRegistration>> registration(std::string) override {
     return std::optional<NamespaceRegistration>{};
@@ -563,6 +575,12 @@ void withdrawnProvider(kj::WaitScope& wait) {
     auto pending = deps.resolve(a);
     check(!pending.poll(wait) && !catalog.gate && DependenciesTest::checked(deps, "a"),
         "A did not capture P1");
+    // The request branch will be cancelled. Keep a separate poll carrying
+    // the same P1 so an actual late answer still exercises the fence.
+    auto pollGate = kj::newPromiseAndFulfiller<void>();
+    catalog.gate = &pollGate.promise;
+    auto poll = deps.refresh("p");
+    check(!poll.poll(wait) && !catalog.gate, "poll did not capture P1");
     store.oversized = true;
     auto lookups = catalog.lookups;
     bool failed = false;
@@ -592,6 +610,15 @@ void withdrawnProvider(kj::WaitScope& wait) {
     if (recoverFirst) recover();
     gate.fulfiller->fulfill();
     refused(pending.wait(wait), LookupError::STORAGE_UNAVAILABLE);
+    check(pollGate.fulfiller->isWaiting(), "withdrawal cancelled the independent poll");
+    pollGate.fulfiller->fulfill();
+    bool stale = false;
+    try {
+      poll.wait(wait);
+    } catch (const kj::Exception&) {
+      stale = true;
+    }
+    check(stale && DependenciesTest::checked(deps, "a") == recoverFirst, "late poll reinstated P1");
     if (!recoverFirst) recover();
     pair(deps.resolve(a).wait(wait), a, later);
     store.views.erase("p");
@@ -624,10 +651,157 @@ void uncertainProvider(kj::WaitScope& wait) {
   gate->fulfill();
   pair(pending.wait(wait), a, p);
   catalog.failures.clear();
+  auto blocked = catalog.cold("p");
+  auto first = deps.resolve(a);
+  auto second = deps.resolve(a);
+  check(!first.poll(wait) && !second.poll(wait), "expected two waiters for P");
+  auto calls = catalog.calls;
   catalog.notifyWithdrawal("p");
-  check(!DependenciesTest::checked(deps, "a"), "withdrawal returned before invalidation");
+  check(!DependenciesTest::checked(deps, "a") && catalog.calls == calls && catalog.pins.count("a") == 1,
+      "withdrawal must invalidate synchronously without reentering the catalog");
+  check(first.poll(wait) && second.poll(wait) && !blocked->isWaiting() && catalog.pins.empty(),
+      "withdrawn requests did not release their shared pin");
+  refused(first.wait(wait), LookupError::STORAGE_UNAVAILABLE);
+  refused(second.wait(wait), LookupError::STORAGE_UNAVAILABLE);
   deps.refresh("p").wait(wait);
   check(DependenciesTest::validations(deps, "a") == 2, "reloaded snapshot reused its withdrawn verdict");
+}
+
+struct LiveCatalog {
+  kj::WaitScope& wait;
+  Store store;
+  ManifestContentGraph graph;
+  DelayedCatalog catalog;
+  Dependencies deps;
+  Tenant a, b;
+  LiveCatalog(kj::WaitScope& wait, uint64_t slots, uint64_t allowance = 100)
+      : wait(wait), catalog(store, {slots, 20, 100, allowance, 1000, 100}, "base.test", graph),
+        deps(catalog) {
+    store.views["b"] = caller("b", 1, "q/policy");
+    store.views["q"] = policy("q");
+    catalog.start({}).wait(wait);
+    a = get("a");
+    b = get("b");
+  }
+  Tenant get(std::string id) { return std::get<Tenant>(catalog.byId(id).wait(wait)); }
+  void refresh(std::string id, uint64_t revision) {
+    catalog.refresh({{{"0000000000000001", revision}}, {Change{{{id, revision}}, {}, {}}}, false}).wait(wait);
+  }
+  void loadQ() {
+    auto result = deps.resolve(b).wait(wait);
+    check(std::holds_alternative<RequestTenants>(result), "obsolete work blocked B's cold Q");
+    pair(result, b, get("q"));
+  }
+};
+
+void partialRecheck(kj::WaitScope& wait) {
+  LiveCatalog f(wait, 3);
+  auto p = f.store.delay("p");
+  auto pending = f.deps.resolve(f.a);
+  check(!pending.poll(wait) && !f.store.delays.contains("p"), "A1 did not start loading P");
+  // A2 retargeted to Q. A different writer edited only the note in A3.
+  f.store.views["a"] = caller("a", 2, "q/policy");
+  auto latest = std::make_shared<LoadedTenant>(*f.store.views.at("a"));
+  latest->manifest.revision = 3;
+  latest->manifest.note = "unrelated edit";
+  latest->manifest.writer = "0000000000000002";
+  f.store.views["a"] = latest;
+  auto system = f.store.delay("default");
+  f.store.now = 100;
+  auto recheck = f.catalog.recheckDue();
+  check(!recheck.poll(wait) && f.get("a")->manifest.revision == 3 && system->isWaiting(),
+      "A3 did not publish during the blocked recheck");
+  check(f.deps.dependents("p").empty(), "A3 retained A1's outgoing link");
+  f.loadQ();
+  check(!p->isWaiting() && pending.poll(wait), "A1 still waits for P after replacement");
+  refused(pending.wait(wait), LookupError::STORAGE_UNAVAILABLE);
+  system->fulfill();
+  recheck.wait(wait);
+  // B is the only evictable slot. No call to Dependencies::evicted.
+  f.catalog.pin(f.get("q"));
+  f.catalog.evict();
+  check(f.deps.dependents("q").empty(), "removed B retained an outgoing link");
+  f.catalog.unpin("q");
+}
+
+void withdrawalPin(kj::WaitScope& wait) {
+  LiveCatalog f(wait, 4);
+  f.catalog.pin(f.get("p"));  // independent ownership pin
+  auto gate = kj::newPromiseAndFulfiller<void>();
+  f.catalog.gate = &gate.promise;
+  auto pending = f.deps.resolve(f.a);
+  check(!pending.poll(wait) && !f.catalog.gate, "P1 not captured");
+  refused(f.deps.resolve(f.b).wait(wait), LookupError::CACHE_FULL);
+  f.store.oversized = true;
+  bool failed = false;
+  try {
+    f.refresh("p", 2);
+  } catch (const kj::Exception&) {
+    failed = true;
+  }
+  check(failed, "oversized P2 accepted");
+  f.loadQ();
+  check(!gate.fulfiller->isWaiting() && pending.poll(wait), "withdrawal did not wake A");
+  refused(pending.wait(wait), LookupError::STORAGE_UNAVAILABLE);
+  f.catalog.unpin("p");
+}
+
+void detachedReads(kj::WaitScope& wait) {
+  LiveCatalog f(wait, 3);
+  std::vector<kj::Promise<ResolvedTenants>> pending;
+  std::vector<kj::Own<kj::PromiseFulfiller<void>>> gates;
+  for (uint64_t revision = 1; revision <= 3; ++revision) {
+    auto a = f.get("a");
+    auto provider = tenantOf(a->manifest.outbound->worker);
+    gates.push_back(f.store.delay(provider));
+    pending.push_back(f.deps.resolve(a));
+    check(!pending.back().poll(wait) && !f.store.delays.contains(provider), "cold branch did not stall");
+    f.store.views["a"] = caller("a", revision + 1, "p" + std::to_string(revision) + "/policy");
+    f.refresh("a", revision + 1);
+    f.deps.evicted("a");
+  }
+  f.loadQ();
+  for (size_t i = 0; i < pending.size(); ++i) {
+    check(!gates[i]->isWaiting() && pending[i].poll(wait), "detached branch kept a catalog read");
+    refused(pending[i].wait(wait), LookupError::STORAGE_UNAVAILABLE);
+  }
+}
+
+void sharedRead(kj::WaitScope& wait) {
+  LiveCatalog f(wait, 4);
+  auto gate = f.store.delay("p");
+  auto a = f.deps.resolve(f.a);
+  auto other = f.catalog.byId("p");
+  check(!a.poll(wait) && !other.poll(wait), "P did not stall for both readers");
+  f.store.now = 100;
+  f.catalog.recheckDue().wait(wait);
+  check(!a.poll(wait) && f.deps.dependents("p") == std::vector<std::string>{"a"},
+      "an unchanged caller was detached during recheck");
+  f.deps.evicted("a");
+  check(a.poll(wait) && !other.poll(wait) && gate->isWaiting(), "did not cancel only A's branch");
+  refused(a.wait(wait), LookupError::STORAGE_UNAVAILABLE);
+  gate->fulfill();
+  auto p = std::get<Tenant>(other.wait(wait));
+  check(p == f.get("p"), "shared provider did not publish");
+}
+
+void delayedAdmission(kj::WaitScope& wait) {
+  for (auto error : {LookupError::MISS_LIMIT, LookupError::CACHE_FULL}) {
+    LiveCatalog f(wait, 3, 2);  // A and B consumed this window's allowance
+    if (error == LookupError::CACHE_FULL) f.catalog.pin(f.b);
+    auto gate = kj::newPromiseAndFulfiller<void>();
+    f.catalog.gate = &gate.promise;
+    auto pending = f.deps.resolve(f.a);
+    check(!pending.poll(wait) && !f.catalog.gate, "admission result not captured");
+    if (error == LookupError::CACHE_FULL) f.catalog.unpin("b");
+    f.store.now = 1000;
+    f.store.views.erase("p");
+    f.deps.refresh("p").wait(wait);
+    gate.fulfiller->fulfill();
+    refused(pending.wait(wait), error);
+    refused(f.deps.resolve(f.a).wait(wait), LookupError::NOT_FOUND);
+    check(DependenciesTest::validations(f.deps, "a") == 0, "admission refusal published a policy");
+  }
 }
 
 void obsoletePin(kj::WaitScope& wait) {
@@ -652,7 +826,7 @@ void obsoletePin(kj::WaitScope& wait) {
     }
     check(catalog.pins.empty(), "obsolete attachment kept A pinned");
     pair(deps.resolve(b).wait(wait), b, q);
-    gate->fulfill();
+    check(!gate->isWaiting() && pending.poll(wait), "obsolete branch still reading P");
     refused(pending.wait(wait), LookupError::STORAGE_UNAVAILABLE);
     check(catalog.pins.empty(), "late release unbalanced pins");
   }
@@ -757,12 +931,16 @@ void schedules(kj::WaitScope& wait) {
         bool first = !left.started && !right.started;
         request.started = true;
         auto result = deps.resolve(request.source);
-        if (first || (!released && !replacedRead)) {
+        // Once the last branch leaves, a later caller starts a fresh read.
+        bool liveReader = (left.pending && !retargeted) || (right.pending && !evicted);
+        if (first || (!released && !replacedRead && liveReader)) {
           check(!result.poll(wait) && catalog.loads["p"] == 1, "first load not shared " + order);
           catalog.failures.clear();
           request.pending.emplace(kj::mv(result));
           if (!lost) request.expected = updated ? p2 : p1;
         } else {
+          if (!released && !replacedRead)
+            check(!gate->isWaiting(), "last detached branch kept the cold load " + order);
           request.expected = updated ? p2 : p1;
           request.held = pair(result.wait(wait), request.source, request.expected);
         }
@@ -783,11 +961,13 @@ void schedules(kj::WaitScope& wait) {
             catalog.residents["a"] = replacement;
             if (left.pending) left.expected.reset();
             pair(deps.resolve(replacement).wait(wait), replacement, q);
+            if (left.pending) check(left.pending->poll(wait), "retarget left A stalled " + order);
             break;
           case 'E':
             evicted = true;
             if (right.pending) right.expected.reset();
             deps.evicted("b");
+            if (right.pending) check(right.pending->poll(wait), "eviction left B stalled " + order);
             break;
           case 'U':
             updated = true;
@@ -826,6 +1006,11 @@ void schedules(kj::WaitScope& wait) {
 int main() {
   kj::EventLoop loop;
   kj::WaitScope wait(loop);
+  partialRecheck(wait);
+  withdrawalPin(wait);
+  detachedReads(wait);
+  sharedRead(wait);
+  delayedAdmission(wait);
   withdrawnProvider(wait);
   uncertainProvider(wait);
   obsoletePin(wait);

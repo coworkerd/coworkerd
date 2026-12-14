@@ -129,6 +129,30 @@ struct Dependencies::State final: TenantAccess::WithdrawalObserver {
     uint64_t validations = 0;
     size_t waiters = 0;
     bool linked = false;
+    kj::Own<kj::PromiseFulfiller<Lookup>> stop;
+    kj::ForkedPromise<Lookup> stopped = nullptr;
+
+    bool matches(const state::Manifest& m) const {
+      return revision == m.revision && computation == m.computation && policy == m.outbound;
+    }
+
+    // The signal belongs to this attachment, not the catalog's shared
+    // load. Waking the waiter drops only its branch on the event loop.
+    kj::Promise<Lookup> waitFor(kj::Promise<Lookup> read) {
+      if (!stop) {
+        auto signal = kj::newPromiseAndFulfiller<Lookup>();
+        stop = kj::mv(signal.fulfiller);
+        stopped = signal.promise.fork();
+      }
+      return read.exclusiveJoin(stopped.addBranch());
+    }
+
+    void wake() noexcept {
+      if (stop) {
+        stop->fulfill(LookupError::STORAGE_UNAVAILABLE);
+        stop = nullptr;
+      }
+    }
 
     void validate(PolicyView& view) {
       ++validations;
@@ -153,12 +177,21 @@ struct Dependencies::State final: TenantAccess::WithdrawalObserver {
   std::map<std::string, std::shared_ptr<Caller>> callers;
   std::map<std::string, std::shared_ptr<Provider>> providers;
 
-  void withdrawn(const std::string& id) noexcept override {
-    if (auto it = providers.find(id); it != providers.end())
+  void invalidateProvider(const std::string& id) noexcept {
+    if (auto it = providers.find(id); it != providers.end()) {
       it->second->invalidate(it->second->issued);
-    // Local policies use the selected caller itself, without a reverse edge.
-    if (auto it = callers.find(id); it != callers.end() && it->second->provider == id)
-      it->second->valid.reset();
+      for (auto& [caller, link] : it->second->callers) link->wake();
+    }
+  }
+
+  void withdrawn(const std::string& id) noexcept override {
+    invalidateProvider(id);
+    unlink(id);
+  }
+
+  void replaced(const state::Manifest& m) noexcept override {
+    auto it = callers.find(m.tenantId);
+    if (it != callers.end() && !it->second->matches(m)) unlink(m.tenantId);
   }
 
   bool current(const std::string& id, const std::shared_ptr<Caller>& link) const {
@@ -166,25 +199,34 @@ struct Dependencies::State final: TenantAccess::WithdrawalObserver {
     return it != callers.end() && it->second == link;
   }
 
-  void detach(const std::string& id) {
+  // Catalog callbacks only retire edges and signal waiters. In that
+  // case the last waking request gives back the pin outside the callback.
+  std::shared_ptr<Caller> unlink(const std::string& id) noexcept {
     auto it = callers.find(id);
-    if (it == callers.end()) return;
-    auto& link = *it->second;
-    if (link.linked) {
-      auto p = providers.find(link.provider);
+    if (it == callers.end()) return {};
+    auto link = it->second;
+    if (link->linked) {
+      auto p = providers.find(link->provider);
       p->second->callers.erase(id);
       if (p->second->callers.empty()) providers.erase(p);
     }
-    // The attachment owns one pin for all pending requests. Do not wait
-    // for an obsolete provider read before making the slot evictable.
-    if (link.waiters) catalog.unpin(id);
     callers.erase(it);
+    link->wake();
+    return link;
+  }
+
+  void detach(const std::string& id) {
+    // Explicit detach is outside a notification and can release immediately.
+    if (auto link = unlink(id); link && link->waiters) {
+      catalog.unpin(id);
+      link->waiters = 0;
+    }
   }
 
   void release(const std::string& id, const std::shared_ptr<Caller>& link) {
-    if (!current(id, link) || --link->waiters) return;
+    if (!link->waiters || --link->waiters) return;
     catalog.unpin(id);
-    if (!link->linked) callers.erase(id);
+    if (!link->linked && current(id, link)) callers.erase(id);
   }
 
   std::shared_ptr<Caller> attach(const state::Manifest& source) {
@@ -193,7 +235,7 @@ struct Dependencies::State final: TenantAccess::WithdrawalObserver {
       auto& prior = *it->second;
       if (prior.revision > source.revision) return nullptr;
       if (prior.revision == source.revision) {
-        if (prior.computation != source.computation || prior.policy != source.outbound) return nullptr;
+        if (!prior.matches(source)) return nullptr;
         return it->second;
       }
       detach(id);
@@ -209,8 +251,7 @@ struct Dependencies::State final: TenantAccess::WithdrawalObserver {
     auto view = std::get_if<Tenant>(&resident);
     if (!current(id, link) || !view || !*view) return false;
     auto& m = (*view)->manifest;
-    if (m.tenantId != id || m.status != "active" || m.revision != link->revision ||
-        m.computation != link->computation || m.outbound != link->policy) return false;
+    if (m.tenantId != id || m.status != "active" || !link->matches(m)) return false;
     auto& provider = providers[link->provider];
     if (!provider) provider = std::make_shared<Provider>();
     provider->callers.emplace(id, link);
@@ -227,14 +268,14 @@ struct Dependencies::State final: TenantAccess::WithdrawalObserver {
 
   std::optional<LookupError> apply(const std::string& id, Provider& provider,
       uint64_t ticket, const Lookup& result) {
-    if (ticket <= provider.fenced) return LookupError::STORAGE_UNAVAILABLE;
     if (auto error = std::get_if<LookupError>(&result)) {
-      if (*error == LookupError::NOT_FOUND) {
-        if (ticket < provider.applied) return LookupError::STORAGE_UNAVAILABLE;
-        provider.invalidate(ticket);
-      }
+      // Admission refusals describe this request and publish no state.
+      if (*error != LookupError::NOT_FOUND) return *error;
+      if (ticket <= provider.fenced || ticket < provider.applied) return LookupError::STORAGE_UNAVAILABLE;
+      provider.invalidate(ticket);
       return *error;
     }
+    if (ticket <= provider.fenced) return LookupError::STORAGE_UNAVAILABLE;
     auto& tenant = std::get<Tenant>(result);
     if (!tenant) return LookupError::STORAGE_UNAVAILABLE;
     auto& m = tenant->manifest;
@@ -301,13 +342,13 @@ kj::Promise<ResolvedTenants> Dependencies::resolve(Tenant source) {
     // Pinning is by id. Before installing a reverse edge, check the
     // identity in that pinned slot. This is a resident hit, never a
     // second route selection or a replacement for the winning snapshot.
-    auto resident = co_await kj::evalNow([&] { return state->catalog.byId(id); })
-        .catch_([](kj::Exception&&) -> Lookup { return LookupError::STORAGE_UNAVAILABLE; });
+    auto resident = co_await link->waitFor(kj::evalNow([&] { return state->catalog.byId(id); })
+        .catch_([](kj::Exception&&) -> Lookup { return LookupError::STORAGE_UNAVAILABLE; }));
     if (!state->connect(id, link, resident)) co_return LookupError::STORAGE_UNAVAILABLE;
   }
   auto provider = state->providers.at(link->provider);
   auto ticket = ++provider->issued;
-  auto result = co_await state->read(link->provider);
+  auto result = co_await link->waitFor(state->read(link->provider));
   if (!state->current(id, link)) co_return LookupError::STORAGE_UNAVAILABLE;
   if (auto error = state->apply(link->provider, *provider, ticket, result)) co_return *error;
   auto& target = std::get<Tenant>(result);
@@ -325,7 +366,8 @@ uint64_t Dependencies::validationCount(const std::string& id) const {
 }
 
 bool Dependencies::hasValidation(const std::string& id) const {
-  return state->callers.at(id)->valid.has_value();
+  auto it = state->callers.find(id);
+  return it != state->callers.end() && it->second->valid.has_value();
 }
 
 std::vector<std::string> Dependencies::dependents(const std::string& id) const {
@@ -350,7 +392,7 @@ kj::Promise<void> Dependencies::refresh(std::string id) {
 
 void Dependencies::evicted(const std::string& id) {
   state->detach(id);
-  state->withdrawn(id);
+  state->invalidateProvider(id);
 }
 
 }  // namespace coworkerd::catalog

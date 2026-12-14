@@ -212,7 +212,8 @@ struct TenantCatalog::State {
 
   Lookup publish(const std::string& id, Tenant tenant, bool requested) {
     auto it = residents.find(id);
-    if (it == residents.end()) {
+    bool replacing = it != residents.end();
+    if (!replacing) {
       if (residents.size() >= limits.maxTenants && !evictOne()) return LookupError::CACHE_FULL;
       auto position = id == DEFAULT_TENANT ? lru.end() : lru.insert(lru.end(), id);
       it = residents.emplace(id, Resident{nullptr, 0, 0, position}).first;
@@ -227,6 +228,7 @@ struct TenantCatalog::State {
     it->second.unavailable = false;
     it->second.tenant = std::move(tenant);
     it->second.checked = source.monotonicMs();
+    if (replacing) catalog.notifyReplacement(it->second.tenant->manifest);
     return view(it->second, requested);
   }
 

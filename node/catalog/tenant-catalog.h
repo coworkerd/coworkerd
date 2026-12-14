@@ -116,11 +116,17 @@ public:
   private:
     friend class TenantAccess;
     virtual void withdrawn(const std::string& tenantId) noexcept = 0;
+    // A successful recheck can replace one caller while the rest of the
+    // batch is still pending. Retire only obsolete caller selections.
+    virtual void replaced(const state::Manifest& current) noexcept = 0;
   };
 
 protected:
   void notifyWithdrawal(const std::string& id) noexcept {
     for (auto* observer : observers) observer->withdrawn(id);
+  }
+  void notifyReplacement(const state::Manifest& current) noexcept {
+    for (auto* observer : observers) observer->replaced(current);
   }
 
 private:

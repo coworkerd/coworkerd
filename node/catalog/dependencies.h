@@ -53,9 +53,9 @@ public:
   // refresh to recompute this provider's loaded dependents. Uncertain
   // reads fail the promise without withdrawing a verified provider.
   kj::Promise<void> refresh(std::string providerId);
-  // Drop the outgoing attachment when a caller leaves or is replaced.
-  // Provider eviction also fences its pending reads. Other loaded callers
-  // still require that provider and can reload it on demand.
+  // The catalog reports replacements and removals per slot, even during
+  // a partial recheck. An explicit eviction also drops the outgoing link
+  // and wakes obsolete requests. Other callers keep their own branches.
   void evicted(const std::string& tenantId);
 
 private:
