@@ -60,6 +60,8 @@ struct RestoreIntent {
   bool operator==(const RestoreIntent&) const = default;
 };
 bool validRestoreOperationId(std::string_view id);
+// D1 uses database zero of this named object in each namespace (§9).
+std::string databaseRootId(std::string_view namespaceId);
 struct DatabaseEntry: ManifestNamespace {
   std::optional<RestoreIntent> restore;  // required exactly while restoring
   std::optional<RestoreIntent> restoreReceipt;  // retained while the restored destination is active

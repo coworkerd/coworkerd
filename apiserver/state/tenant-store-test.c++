@@ -76,7 +76,7 @@ const std::string writerId(16, 'a'), secondId(16, 'b');
 const std::string nsId(64, 'c'), placeholder(64, 'b');
 const std::string host = "app.example";
 // The three 512-byte A, B, C pages from the manifest codec fixture.
-const RestorePosition sourcePoint{std::string(64, 'a'), 0, 10, 16908839861277043643ull,
+const RestorePosition sourcePoint{databaseRootId(std::string(64, 'd')), 0, 10, 16908839861277043643ull,
     "95aeb9a3b5838e489bc6203b4c4d5e71a00a105230144250f58acfdfc9ddfb1e"};
 CodeObject makeDefinition(const CodeObject& directory, std::string label = "v", bool assets = false,
     std::string main = "entry") {

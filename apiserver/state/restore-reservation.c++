@@ -1,11 +1,8 @@
 #include "restore-reservation.h"
 
-#include "deployment.h"
-#include "support.h"
 #include "tenancy.h"
 
 #include <kj/debug.h>
-#include <kj/encoding.h>
 
 #include <algorithm>
 
@@ -32,13 +29,8 @@ RestoreIntent intent(const RestoreOperation& op, const data::Bookmark& resolved)
   return result;
 }
 
-// D1 has one named object in the fresh namespace and uses its own database.
-// Only the namespace id recorded in the manifest determines this address.
-data::Database destination(const std::string& id) {
-  auto bytes = kj::decodeHex(kj::arrayPtr(id.data(), id.size()));
-  KJ_REQUIRE(!bytes.hadErrors && bytes.size() == 32, "invalid destination namespace");
-  std::string raw(bytes.asChars().begin(), bytes.size());
-  return {{id, sha256Hex(raw + "name" + DATABASE_OBJECT_NAME)}, 0};
+data::Database root(const std::string& id) {
+  return {{id, databaseRootId(id)}, 0};
 }
 
 std::optional<RestoreBinding> lookup(const Manifest& m, const RestoreOperation& op) {
@@ -54,7 +46,7 @@ std::optional<RestoreBinding> lookup(const Manifest& m, const RestoreOperation& 
     data::Bookmark bookmark{{{saved->sourceNamespaceId, p.objectId}, p.database},
         p.through, p.checksum, p.imageSha256};
     KJ_REQUIRE(*saved == intent(op, bookmark), "different restore intent");
-    return RestoreBinding{{destination(db.id), std::move(bookmark)}, db.restoreReceipt.has_value()};
+    return RestoreBinding{{root(db.id), std::move(bookmark)}, db.restoreReceipt.has_value()};
   }
   return std::nullopt;
 }
@@ -138,6 +130,7 @@ kj::Promise<RestoreBinding> RestoreReservations::publish(Pending& work, SelectRe
 kj::Promise<RestoreBinding> RestoreReservations::reserve(RestoreOperation op, SelectRestore select,
     std::optional<data::RestoreIO::Reservation> expected) {
   KJ_REQUIRE(apiName(op.name) && state::validRestoreOperationId(op.operationId), "invalid restore request");
+  KJ_REQUIRE(op.source == root(op.source.object.namespaceId), "invalid D1 restore source");
   if (auto point = std::get_if<data::Bookmark>(&op.requested)) intent(op, *point);
   std::optional<RestoreBinding> existing;
   if (expected) {

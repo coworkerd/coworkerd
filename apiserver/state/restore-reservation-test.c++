@@ -34,8 +34,12 @@ void refuses(kj::Promise<T> action, kj::WaitScope& wait, const char* why) {
   throw std::runtime_error(why);
 }
 
-const std::string sourceId(64, 'd');
-const data::Database source{{sourceId, std::string(64, 'a')}, 0};
+// Independent D1 vectors: SHA-256 of bytes 00..1f or 20..3f followed
+// by the ASCII bytes of "namedatabase".
+const std::string sourceId = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
+const data::Database source{{sourceId, "6b1d5035c91891582ce47ec249b3401a4cea4af35f2f30d0e499c413691e6fc5"}, 0};
+const data::Database target{{"202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+    "02e0c8bfc177d55cad1b178d12a07e70241d64c2c40f9269c78caa081adb2eb8"}, 0};
 const RestoreOperation request{"org", "copy", "Restore-00000001", source, int64_t{30}};
 const data::Bookmark first{source, 3, 0x8dfd500013266fffull,
     "ea6401b825a6b27f88f57b8db55e64068d0c4a2126a2a3182640f91ece599452"};
@@ -79,7 +83,7 @@ struct Names final: NamespaceStore {
   }
   kj::Promise<bool> deleted(std::string id) override { co_return marks.contains(id); }
   std::string randomId() override {
-    draws.push_back(sha256Hex("draw-" + std::to_string(draws.size())));
+    draws.push_back(draws.empty() ? target.object.namespaceId : sha256Hex("draw-" + std::to_string(draws.size())));
     return draws.back();
   }
   kj::Promise<bool> registerOnce(NamespaceRegistration r) override {
@@ -253,6 +257,41 @@ void admission(kj::WaitScope& wait) {
     });
     refuses(c.reserve(op), wait, error);
     check(b.selections == 0 && b.names.draws.empty(), "invalid request reached history or registration");
+  }
+}
+
+void d1Addresses(kj::WaitScope& wait) {
+  for (bool direct: {false, true}) {
+    for (bool facet: {false, true}) {
+      Bucket b;
+      Client c{b};
+      auto op = request;
+      if (facet) op.source.number = 1;
+      else op.source.object.objectId = target.object.objectId;
+      c.point.database = op.source;
+      if (direct) op.requested = c.point;
+      refuses(c.reserve(op), wait, "accepted a different D1 source");
+      check(b.selections == 0 && b.names.draws.empty() && b.puts.empty(),
+          "invalid D1 request reached history or publication");
+    }
+    Bucket b;
+    auto op = request;
+    if (direct) op.requested = first;
+    b.loseReply = true;
+    {
+      Client writer{b};
+      refuses(writer.reserve(op), wait, "lost D1 reply returned a candidate");
+    }
+    b.offline = false;
+    Client retry{b};
+    auto r = retry.reserve(op).wait(wait);
+    check(!r.active && r.reservation.target == target && r.reservation.resolved == first,
+        "D1 source or destination differs from independent vector");
+    b.activate(op.name, target.object.namespaceId);
+    b.prune();
+    auto done = retry.reserve(op).wait(wait);
+    check(done.active && done.reservation.target == target && done.reservation.resolved == first &&
+        b.selections == 1 && b.names.draws.size() == 1, "D1 receipt changed the source or destination");
   }
 }
 
@@ -824,6 +863,7 @@ int main() {
   kj::EventLoop loop;
   kj::WaitScope wait(loop);
   try {
+    d1Addresses(wait);
     admission(wait);
     unresolved(wait);
     interruptions(wait);

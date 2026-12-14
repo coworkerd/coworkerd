@@ -1,5 +1,6 @@
 #include "manifest.h"
 
+#include "deployment.h"
 #include "support.h"
 
 #include <capnp/message.h>
@@ -487,9 +488,10 @@ struct Decoder {
       remaining.erase(it);
     };
     fields(take, record);
-    if constexpr (std::is_same_v<std::remove_cvref_t<decltype(record)>, DatabaseEntry>) {
-      require(!remaining.contains("operationId"));
-    }
+    // Only Restore consumes this field. In other defined records it is
+    // reserved even for read-only readers. Map keys and application JSON
+    // are read by separate overloads above.
+    require(!remaining.contains("operationId"));
     unknown |= !remaining.empty();
   }
 };
@@ -519,7 +521,8 @@ void checkRestore(const DatabaseEntry& db, std::set<std::string_view>& operation
   const auto& r = db.restore ? *db.restore : *db.restoreReceipt;
   require(validRestoreOperationId(r.operationId) && operations.insert(r.operationId).second);
   key(NamespaceKey{r.sourceNamespaceId, false});
-  require(r.sourceNamespaceId != db.id && hex(r.resolved.objectId, 64) && r.resolved.through > 0);
+  require(r.sourceNamespaceId != db.id && r.resolved.through > 0);
+  require(r.resolved.database == 0 && r.resolved.objectId == databaseRootId(r.sourceNamespaceId));
   require(hex(r.resolved.imageSha256, 64));
   require((r.resolved.checksum >> 63) == 1);
   if (auto bookmark = std::get_if<RestorePosition>(&r.requested)) {
@@ -611,6 +614,13 @@ std::optional<ManifestError> encode(const Manifest& m, ManifestLimits limits, st
   }
 }
 }  // namespace
+
+std::string databaseRootId(std::string_view namespaceId) {
+  require(hex(namespaceId, 64));
+  auto bytes = kj::decodeHex(kj::arrayPtr(namespaceId.data(), namespaceId.size()));
+  std::string raw(bytes.asChars().begin(), bytes.size());
+  return sha256Hex(raw + "name" + DATABASE_OBJECT_NAME);
+}
 
 bool validRestoreOperationId(std::string_view id) {
   return id.size() >= 16 && id.size() <= 128 && std::ranges::all_of(id, [](char c) {

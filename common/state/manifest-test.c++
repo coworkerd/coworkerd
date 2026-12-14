@@ -200,7 +200,7 @@ void roundTrip() {
   w.namespaces["Cart"] = {std::string(64, 'c'), 1, "deleting", 1024};
   auto& db = m.databases["copy"];
   db = {{std::string(64, 'd'), 2, "restoring", 1024}, RestoreIntent{"Restore-00000001", std::string(64, 'e'), INT64_MIN,
-      {std::string(64, 'f'), UINT32_MAX, UINT64_MAX, UINT64_MAX, std::string(64, 'a')}}};
+      {databaseRootId(std::string(64, 'e')), 0, UINT64_MAX, UINT64_MAX, std::string(64, 'a')}}};
   auto bytes = encodeManifest(m, {});
   auto decoded = decodeManifest(bytes, m.tenantId, m.revision);
   check(decoded == m, "manifest round trip including requested time and resolved position");
@@ -218,6 +218,8 @@ void roundTrip() {
   refuses([&] { encodeManifest(m, {}); }, "active database retained restore");
   entry.status = "restoring";
   entry.restore->sourceNamespaceId = entry.id;
+  entry.restore->resolved.objectId = databaseRootId(entry.id);
+  entry.restore->requested = entry.restore->resolved;
   refuses([&] { encodeManifest(m, {}); }, "restore into the source");
   entry.restore.reset();
   refuses([&] { encodeManifest(m, {}); }, "restoring without intent");
@@ -230,6 +232,18 @@ void roundTrip() {
     refuses([&] { encodeManifest(future, {}); }, "rewrite dropped unknown field");
     check(validate(future, {}, [](auto&) { return true; }) == ManifestError::UNKNOWN_FIELD, "published unknown field");
   }
+  // The operation id is reserved in every defined record, including
+  // records that otherwise admit unknown extensions on a read-only path.
+  for (auto name: {"writer", "secretBytes", "cpuMs", "params", "sequence", "versions", "versionId",
+                   "uploadedRevision", "pathPrefix", "keyFingerprint", "createdRevision", "restore", "through"}) {
+    auto field = std::string("\"") + name + "\":";
+    auto bad = replace(bytes, field, R"("operationId":"Restore-00000001",)" + field);
+    refuses([&] { decodeManifest(bad, "org", UINT64_MAX); }, "operation id outside Restore");
+  }
+  auto data = base();
+  data.workers["operationId"].namespaces["operationId"] = {std::string(64, 'b'), 1, "active", 1024};
+  data.outbound = TenantOutbound{"org/policy", "", R"({"operationId":"application data"})"};
+  check(decodeManifest(encodeManifest(data, {}), "org", 1) == data, "reserved an application name");
 }
 
 void restoreImage() {
@@ -239,7 +253,7 @@ void restoreImage() {
   const std::string acb = "5e388c1096585665cfd7836972863668c89edff849d521e877492a43d6a59025";
   auto m = base();
   auto& db = m.databases["copy"];
-  RestorePosition point{std::string(64, 'f'), 0, 3, 16908839861277043643ull, abc};
+  RestorePosition point{databaseRootId(std::string(64, 'e')), 0, 3, 16908839861277043643ull, abc};
   db = {{std::string(64, 'd'), 1, "restoring", 1024},
       RestoreIntent{"Restore-00000001", std::string(64, 'e'), point, point}};
   auto& intent = *db.restore;
@@ -326,11 +340,54 @@ void secrets() {
   check(!result(), "replacement charged twice");
 }
 
+void restoreRoots() {
+  for (bool active: {false, true}) {
+    for (bool direct: {false, true}) {
+      auto m = base();
+      auto& db = m.databases["copy"];
+      db = {{std::string(64, 'c'), 1, active ? "active" : "restoring", 1024}, {}};
+      auto& intent = (active ? db.restoreReceipt : db.restore).emplace();
+      intent.operationId = "Restore-00000001";
+      intent.sourceNamespaceId = std::string(64, 'd');
+      RestorePosition root{databaseRootId(intent.sourceNamespaceId), 0, 7, uint64_t{1} << 63, std::string(64, 'b')};
+      intent.resolved = root;
+      if (direct) intent.requested = root;
+      else intent.requested = int64_t{20};
+      const auto bytes = encodeManifest(m, {});
+      check(decodeManifest(bytes, "org", 1) == m, "valid D1 root did not round trip");
+      for (auto field: {R"("resolved":{)", R"("requested":{)"}) {
+        if (bytes.find(field) == bytes.npos) continue;
+        for (auto id: {"Restore-00000001", "Restore-00000002"}) {
+          auto extra = std::string(field) + R"("operationId":")" + id + R"(",)";
+          auto bad = replace(bytes, field, extra);
+          refuses([&] { decodeManifest(bad, "org", 1); }, "operation id inside restore position");
+        }
+      }
+      // Change both positions together. Equality does not establish the
+      // D1 address, even when the replacement is another valid D1 root.
+      for (bool facet: {false, true}) {
+        auto bad = bytes;
+        auto wrong = root;
+        if (facet) wrong.database = 1;
+        else wrong.objectId = databaseRootId(db.id);
+        for (int n = 0; n < (direct ? 2 : 1); ++n) {
+          bad = facet ? replace(bad, R"("database":0)", R"("database":1)") :
+              replace(bad, root.objectId, wrong.objectId);
+        }
+        refuses([&] { decodeManifest(bad, "org", 1); }, "read a different D1 source");
+        intent.resolved = wrong;
+        if (direct) intent.requested = wrong;
+        refuses([&] { encodeManifest(m, {}); }, "wrote a different D1 source");
+      }
+    }
+  }
+}
+
 void restoreReceipts() {
   auto m = base();
   auto& db = m.databases["copy"];
   db = {{std::string(64, 'c'), 1, "restoring", 1024}, {}};
-  RestorePosition point{std::string(64, 'a'), 0, 7, uint64_t{1} << 63, std::string(64, 'b')};
+  RestorePosition point{databaseRootId(std::string(64, 'd')), 0, 7, uint64_t{1} << 63, std::string(64, 'b')};
   const RestoreIntent intent{"Restore-00000001", std::string(64, 'd'), point, point};
   db.restore = intent;
   const auto pending = encodeManifest(m, {});
@@ -478,7 +535,7 @@ void invalidEntries() {
     refuses([&] { decodeManifest(wrong, "org", 1); }, "read unsupported shard count");
   }
   db.status = "restoring";
-  RestorePosition bookmark{std::string(64, 'f'), 0, 12, uint64_t{1} << 63, std::string(64, 'a')};
+  RestorePosition bookmark{databaseRootId(std::string(64, 'd')), 0, 12, uint64_t{1} << 63, std::string(64, 'a')};
   db.restore = RestoreIntent{"Restore-00000001", std::string(64, 'd'), bookmark, bookmark};
   auto& pos = db.restore->resolved;
   ++pos.checksum;
@@ -963,6 +1020,7 @@ int main() {
     restart();
     roundTrip();
     restoreImage();
+    restoreRoots();
     restoreReceipts();
     embedded();
     invalidEntries();

@@ -657,7 +657,7 @@ void restoreRetry(kj::WaitScope& wait) {
       entry.status = "restoring";
       entry.createdRevision = ++manifest.revision;
       entry.restore = RestoreIntent{"Restore-00000001", id, time,
-          {std::string(64, '0'), 0, 7, uint64_t{1} << 63, std::string(64, 'a')}};
+          {databaseRootId(id), 0, 7, uint64_t{1} << 63, std::string(64, 'a')}};
       failStorage("lost reservation reply");
     };
     auto result = co_await introduceNamespace(store, store, manifest.tenantId, source.kind, 1024, 100, publish, id);
