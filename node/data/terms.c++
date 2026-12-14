@@ -294,20 +294,25 @@ void PartnerView::rememberStops(const TermRecord& open) {
 
 namespace {
 PartnerPlan plan(const TermRecord& term, std::span<const Member> members, std::span<const Connection> links,
-    bool writesPending, uint64_t lossMs, PartnerPolicy policy, bool draining = false) {
+    bool writesPending, uint64_t lossMs, PartnerPolicy policy,
+    const std::optional<PartnerFence>& fence = {}) {
   Ids current(term.partners.begin(), term.partners.end());
-  Ids retained, silent;
-  auto qualified = [lossMs](const Connection& link) {
-    return (link.newToShard && !link.vacated) || link.unchangedMs >= lossMs;
+  Ids retained, silent, vacated;
+  if (fence) vacated.insert(fence->vacated.begin(), fence->vacated.end());
+  for (auto& link : links) {
+    if (link.vacated) vacated.insert(link.nodeId);
+  }
+  auto qualified = [&](const Connection& link) {
+    return (link.newToShard && !vacated.contains(link.nodeId)) || link.unchangedMs >= lossMs;
   };
   size_t excluded = 0, unavailable = 0;
   bool decisiveStop = false;
   for (auto& id : current) {
     auto link = std::ranges::find(links, id, &Connection::nodeId);
     bool dropped = !present(members, id);
-    // A link flap changes the timer, not who holds the slot. Conversely,
-    // a returning id cannot regain a silent slot by disconnecting again.
-    bool incumbent = !dropped && (link == links.end() || !link->vacated);
+    // A brief flap preserves a held slot. A returning id cannot regain
+    // a relinquished slot by disconnecting again.
+    bool incumbent = !dropped && !vacated.contains(id);
     if (!dropped && (link == links.end() || up(*link))) {
       if (incumbent) retained.insert(id);
       continue;
@@ -324,8 +329,10 @@ PartnerPlan plan(const TermRecord& term, std::span<const Member> members, std::s
       ++excluded;
     }
   }
-  bool replace = (decisiveStop && current.size() - unavailable < term.confirmations) ||
-      (writesPending && current.size() - excluded < term.confirmations);
+  // The first fence already decided which old slots to relinquish.
+  // A competing attempt may still carry an earlier pending write.
+  bool replace = !fence && ((decisiveStop && current.size() - unavailable < term.confirmations) ||
+      (writesPending && current.size() - excluded < term.confirmations));
   PartnerPlan keep{PartnerChange::KEEP, term.partners, term.confirmations};
   if (members.empty()) return keep;
   auto count = quorum(members.size(), policy.partners).partners;
@@ -333,7 +340,7 @@ PartnerPlan plan(const TermRecord& term, std::span<const Member> members, std::s
   // Reserve the existing slots first, then emit the whole list in
   // shard order. An earlier addition cannot displace a healthy partner.
   if (!replace) retained.insert(silent.begin(), silent.end());
-  if (!replace && !draining && retained.size() >= count) return keep;
+  if (!replace && !fence && retained.size() >= count) return keep;
   size_t spare = count - std::min<size_t>(count, retained.size());
   bool returning = false;
   std::vector<std::string> selected;
@@ -352,7 +359,7 @@ PartnerPlan plan(const TermRecord& term, std::span<const Member> members, std::s
     --spare;
   }
   bool grow = current.size() < quorum(members.size()).partners && selected.size() > current.size();
-  if (!replace && !returning && !draining && !grow) return keep;
+  if (!replace && !returning && !fence && !grow) return keep;
   // The limit was applied when filling slots. An interrupted drain can
   // retain more silent partners than a reduced limit would select.
   // Validate the confirmation policy against every id we will record.
@@ -372,10 +379,19 @@ bool eligible(const TermRecord& next, std::span<const Member> members) {
   }
   return std::ranges::find(members, next.owner) != members.end();
 }
+
+void fencePartners(TermStore& store, OwnerDrain& owner, const TermRecord& old, const PartnerPlan& accepted) {
+  PartnerFence fence;
+  for (auto& id : old.partners) {
+    if (std::ranges::find(accepted.partners, id) == accepted.partners.end()) fence.vacated.push_back(id);
+  }
+  owner.beginPartnerDrain(old, fence);
+  KJ_REQUIRE(owner.partnerFence(old) == fence && store.fenced(old), "missing shared partner fence");
+}
 }  // namespace
 
-PartnerPlan planPartners(const TermRecord& term, const PartnerView& view, bool draining) {
-  return plan(term, view.members, view.links, view.writesPending, view.membershipLossMs, view.policy, draining);
+PartnerPlan planPartners(const TermRecord& term, const PartnerView& view, const std::optional<PartnerFence>& fence) {
+  return plan(term, view.members, view.links, view.writesPending, view.membershipLossMs, view.policy, fence);
 }
 
 PartnerGrowth checkPartnerGrowth(TermStore& store, OwnerDrain& owner, const TermRecord& open,
@@ -409,8 +425,7 @@ PartnerGrowth checkPartnerGrowth(TermStore& store, OwnerDrain& owner, const Term
 
   // Do not yield to a confirmation between detecting a valid increase
   // and fencing the old term. Even an idle shard starts the drain now.
-  owner.stopConfirming(open);
-  KJ_REQUIRE(owner.draining(open) && store.fenced(open), "growth must fence old confirmations");
+  fencePartners(store, owner, open, *result.increase);
   result.state = PartnerGrowth::DRAINING;
   result.localOnly = false;
   return result;
@@ -647,28 +662,26 @@ kj::Promise<Takeover> changePartners(TermStore& store, OwnerDrain& owner, TermRe
   if (retry) {
     if (co_await released(store, next)) co_return result;
   } else {
-    bool resume = owner.draining(old);
-    if (!resume) {
-      // The bucket may have covered the last waiting write during the
-      // reads above. Decide again synchronously before the first fence.
-      auto current = owner.refreshPartners(old, view);
-      if (current.members != view.members) {
-        result.status = Takeover::INELIGIBLE;
-        co_return result;
-      }
-      view = std::move(current);
+    // Coverage or another attempt's fence may have won during the reads.
+    auto current = owner.refreshPartners(old, view);
+    if (current.members != view.members) {
+      result.status = Takeover::INELIGIBLE;
+      co_return result;
     }
-    auto expected = planPartners(old, view, resume);
+    view = std::move(current);
+    auto fence = owner.partnerFence(old);
+    if (!fence && store.fenced(old)) co_return result;
+    auto expected = planPartners(old, view, fence);
     if (expected.change == PartnerChange::KEEP) {
       // A deliberate change of the confirmation policy alone also needs
       // a new term. Never copy a stale list across a membership change.
       if (!view.policy.confirmations || *view.policy.confirmations == old.confirmations) co_return result;
-      expected = planPartners(old, view, true);
+      expected = planPartners(old, view, PartnerFence{});
       if (expected.partners != old.partners) co_return result;
     }
     if (expected.partners != next.partners || expected.confirmations != next.confirmations) co_return result;
-    if (!resume) owner.stopConfirming(old);
-    KJ_REQUIRE(owner.draining(old) && store.fenced(old), "stopping confirmation must fence old acquisitions");
+    if (!fence) fencePartners(store, owner, old, expected);
+    KJ_REQUIRE(store.fenced(old), "old term must remain fenced");
     co_await owner.uploadAll(old);
     if ((co_await store.latest(old.shard)) != old || (co_await released(store, old))) co_return result;
   }
@@ -677,13 +690,9 @@ kj::Promise<Takeover> changePartners(TermStore& store, OwnerDrain& owner, TermRe
     check = [&] {
       auto current = owner.refreshPartners(old, view);
       if (current.members != view.members) return false;
-      // Coverage after the fence cannot restore a slot the accepted
-      // plan vacated. A returning id still needs its stable interval.
-      for (auto& link : current.links) {
-        if (std::ranges::find(old.partners, link.nodeId) != old.partners.end() &&
-            std::ranges::find(next.partners, link.nodeId) == next.partners.end()) link.vacated = true;
-      }
-      auto plan = planPartners(old, current, true);
+      auto fence = owner.partnerFence(old);
+      if (!fence || !store.fenced(old)) return false;
+      auto plan = planPartners(old, current, fence);
       return plan.partners == next.partners && plan.confirmations == next.confirmations;
     };
   }

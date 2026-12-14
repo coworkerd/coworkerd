@@ -71,10 +71,10 @@ struct Connection {
   // or uncertain history needs a full stable interval. A stop, removal,
   // epoch change or disconnect ends first-arrival status across drains.
   bool newToShard = false;
-  // An old partner lost its slot (departure, new membership epoch or
-  // exclusion by a fenced replacement). Remember this by id through
-  // further disconnects until the new term. A brief flap alone does
-  // not vacate an incumbent's slot.
+  // Remember a departure or membership epoch change by id through
+  // further disconnects until the new term. Neither a brief flap nor
+  // omission from a proposal vacates a slot. The actual drain records
+  // any relinquished slots in PartnerFence.
   bool vacated = false;
   // A necessary replacement survives retries while the same stop
   // and shortage persist. Once dispensable, a duplicate from that
@@ -109,11 +109,11 @@ struct PartnerView {
   bool writesPending;
   uint64_t membershipLossMs;
   PartnerPolicy policy = {};
-  // Set announcedStop on notice and call synchronously on the shared
-  // view then and on each eligibility or membership change before the
-  // first fence. Preserve the decision through retries of this term.
-  // A new stop after a return starts at FRESH. Do not copy a decision
-  // to a new term.
+  // Set announcedStop on notice. Call synchronously on the shared
+  // view then, on adoption and on each eligibility or membership
+  // change. Keep the active notice and decision by sender through
+  // retries and later terms. Only a return ends that notice. A new
+  // stop after a return starts at FRESH.
   void rememberStops(const TermRecord& open);
 };
 struct PartnerPlan {
@@ -121,12 +121,18 @@ struct PartnerPlan {
   std::vector<std::string> partners;
   uint32_t confirmations;
 };
+// Record exactly the old slots relinquished when confirmations stopped.
+// An empty list is still a fence. No other attempt can add vacancies.
+struct PartnerFence {
+  std::vector<std::string> vacated;
+  bool operator==(const PartnerFence&) const = default;
+};
 // Use the returned list and count together. Keep eligible incumbents
 // and required silent partners before adding new ids in shard order.
 // Each return needs a full interval, even for an id in the old term.
 // An interrupted drain still needs a new term even if the original
-// reason disappeared. Use only the shared draining state of that owner.
-PartnerPlan planPartners(const TermRecord&, const PartnerView&, bool draining = false);
+// reason disappeared. Supply the exact shared partnerFence of the owner.
+PartnerPlan planPartners(const TermRecord&, const PartnerView&, const std::optional<PartnerFence>& = {});
 PartnerChange partnerChange(const TermRecord&, std::span<const Member> bucketMembersInShardOrder,
     std::span<const Connection>, bool writesPending, uint64_t membershipLossMs,
     std::optional<uint32_t> configuredPartners = {});
@@ -239,8 +245,12 @@ public:
   // Local state shared for this exact owner, instance, shard and term.
   // Remember an interrupted drain even if upload or validation failed.
   // Lease loss, retirement and release are never a drain.
-  virtual bool draining(const TermRecord&) const = 0;
-  // Before the first fence and again at dispatch, sample connections,
+  virtual std::optional<PartnerFence> partnerFence(const TermRecord&) const = 0;
+  bool draining(const TermRecord& old) const { return partnerFence(old).has_value(); }
+  // Atomically stopConfirming and publish the immutable decision to all
+  // attempts on this owner. Retain it across upload or create failures.
+  virtual void beginPartnerDrain(const TermRecord&, PartnerFence) = 0;
+  // Before each attempt and again at dispatch, sample connections,
   // notice decisions, continuous durations, policy and writes still
   // waiting after bucket coverage. Include changes during all waits.
   // The original decision supplies the shard order and drain context.
