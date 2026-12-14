@@ -40,39 +40,47 @@ void paths() {
   a->manifest.workers["exact"].routes = {{ENTRY, "/a"}};
   a->manifest.workers["deep"].routes = {{"*", "/a/b"}};
   system->manifest.workers["root"].routes = {{"*", "/"}, {"*", "/a"}, {"*", "/a/b/c"}};
-  Source enabled(ENTRY, true);
-  Source disabled(ENTRY, false);
+  Source source(ENTRY);
   std::array<Tenant, 2> candidates{a, system};
-  for (int order = 0; order < 2; ++order) {
-    auto route = [&](const Source& source, const char* path, const Tenant& expected, const char* worker) {
-      auto selected = source.selectRoute(ENTRY, path, candidates);
+  auto verify = [&](const Source& reader) {
+    auto route = [&](const char* path, const Tenant& expected, const char* worker) {
+      auto selected = reader.selectRoute(ENTRY, path, candidates);
       check(selected == expected, "wrong snapshot");
-      check(source.selectWorker(ENTRY, path, selected) == worker, "wrong worker");
+      check(reader.selectWorker(ENTRY, path, selected) == worker, "wrong worker");
     };
-    route(enabled, "/a", a, "exact");
-    route(enabled, "/a/b", a, "deep");
-    route(enabled, "/a/b/c", system, "root");
-    route(enabled, "/a/b/cd", a, "deep");
-    route(enabled, "/ab", system, "root");
-    route(disabled, "/a/b", system, "root");
-    check(!disabled.selectWorker(ENTRY, "/a", a), "dispatch ignored disabled path routing");
-    std::swap(candidates[0], candidates[1]);
-  }
+    for (int order = 0; order < 2; ++order) {
+      route("/a", a, "exact");
+      route("/a/b", a, "deep");
+      route("/a/b/c", system, "root");
+      route("/a/b/cd", a, "deep");
+      route("/ab", system, "root");
+      std::swap(candidates[0], candidates[1]);
+    }
+  };
+  verify(source);
+  // Rebuild both the reader and the snapshots from persisted routes.
+  a = std::make_shared<LoadedTenant>(*a);
+  system = std::make_shared<LoadedTenant>(*system);
+  candidates = {a, system};
+  verify(Source(ENTRY));
+  a->manifest.workers["slash"].routes = {{"*", "/a/start/"}};
+  check(source.selectWorker(ENTRY, "/a/start/next", a) == "slash", "slash prefix lost");
+  check(source.selectWorker(ENTRY, "/a/start", a) == "exact", "slash prefix matched a shorter path");
   auto tied = std::make_shared<LoadedTenant>(*system);
   tied->manifest.workers["tie"].routes = {{ENTRY, "/a"}};
   candidates[1] = tied;
-  check(enabled.selectRoute(ENTRY, "/a", candidates) == tied, "system tie lost");
-  check(enabled.selectRoute(SITE, "/a/b", candidates) == a, "unowned host ignored path tenant");
-  check(!enabled.selectRoute(SITE, "/", {}), "selected from no candidates");
+  check(source.selectRoute(ENTRY, "/a", candidates) == tied, "system tie lost");
+  check(source.selectRoute(SITE, "/a/b", candidates) == a, "unowned host ignored path tenant");
+  check(!source.selectRoute(SITE, "/", {}), "selected from no candidates");
   candidates = {a, std::make_shared<LoadedTenant>(*a)};
   bool rejected = false;
-  try { enabled.selectRoute(ENTRY, "/a", candidates); }
+  try { source.selectRoute(ENTRY, "/a", candidates); }
   catch (const kj::Exception&) { rejected = true; }
   check(rejected, "ambiguous snapshots selected by arrival order");
 }
 
 void ownership() {
-  Source source(ENTRY, true);
+  Source source(ENTRY);
   auto owner = loaded("a");
   owner->manifest.hostnames[SITE] = {"second", 2};
   owner->verified = {{SITE, "a", "second", 2}, {SITE, "a", "first", 1}};

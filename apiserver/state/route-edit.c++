@@ -4,10 +4,12 @@
 
 #include <kj/debug.h>
 
+#include <set>
+
 namespace coworkerd::control {
 
 kj::Promise<Edit> prepareRouteEdit(state::ClaimStore& claims, state::RouteWriter writer, std::string tenantId,
-    std::string defaultHost, bool pathRouting, Edit edit) {
+    std::string defaultHost, bool pathRouting, Edit edit, std::optional<std::string> submittedWorker) {
   KJ_REQUIRE(state::validTenantId(tenantId), "invalid route tenant");
   KJ_REQUIRE(tenantId != DEFAULT_TENANT || writer == state::RouteWriter::TOOL,
       "only the internal tool can edit the system tenant");
@@ -29,7 +31,8 @@ kj::Promise<Edit> prepareRouteEdit(state::ClaimStore& claims, state::RouteWriter
   }
 
   co_return Edit([writer, tenantId = std::move(tenantId), defaultHost = std::move(defaultHost),
-      pathRouting, latest = std::move(latest), edit = std::move(edit)](const state::Manifest& base) {
+      pathRouting, submittedWorker = std::move(submittedWorker),
+      latest = std::move(latest), edit = std::move(edit)](const state::Manifest& base) {
     // Each computation sees a fresh base after the claim reads. A proof
     // survives a conflict only while the exact pair remains listed (§5).
     KJ_REQUIRE(base.tenantId == tenantId, "route edit for a different tenant");
@@ -43,7 +46,27 @@ kj::Promise<Edit> prepareRouteEdit(state::ClaimStore& claims, state::RouteWriter
     auto& next = result.manifest;
     KJ_REQUIRE(next.tenantId == tenantId, "route edit changed tenant");
     KJ_REQUIRE(next.status == "active", "cannot delete a tenant through a route edit");
-    auto error = state::checkRoutes(writer, next, defaultHost, verified, pathRouting);
+    // A single Worker update must still reject collisions with stored
+    // routes. Recheck any additional change made by the edit, even if
+    // the caller didn't identify that Worker as part of the submission.
+    auto validate = [&]() -> std::optional<state::RouteError> {
+      if (!submittedWorker) return state::checkRoutes(writer, next, defaultHost, verified, pathRouting);
+      std::set<std::pair<std::string_view, std::string_view>> slots;
+      for (const auto& [name, worker]: next.workers) {
+        auto old = base.workers.find(name);
+        bool changed = name == *submittedWorker || old == base.workers.end() ||
+            old->second.routes != worker.routes || old->second.active != worker.active;
+        for (const auto& route: worker.routes) {
+          if (changed) {
+            if (auto problem = state::checkRoute(writer, next, route, defaultHost, verified, pathRouting))
+              return problem;
+          }
+          if (!slots.emplace(route.host, route.pathPrefix).second) return state::RouteError::DUPLICATE_ROUTE;
+        }
+      }
+      return std::nullopt;
+    };
+    auto error = validate();
     if (error) {
       switch (*error) {
         case state::RouteError::RESERVED_TENANT: KJ_FAIL_REQUIRE("reserved route tenant");

@@ -10,8 +10,8 @@ namespace coworkerd::catalog {
 // the winning snapshot alive through dispatch, even across invalidation.
 class RoutedSource: public CatalogSource {
 public:
-  RoutedSource(std::string defaultHost, bool pathRouting)
-      : defaultHost(std::move(defaultHost)), pathRouting(pathRouting) {}
+  // control.pathRouting applies only to route submissions and activations.
+  explicit RoutedSource(std::string defaultHost): defaultHost(std::move(defaultHost)) {}
 
   Tenant selectRoute(std::string_view hostname, std::string_view path,
       std::span<const Tenant> candidates) const final;
@@ -20,7 +20,6 @@ public:
 
 private:
   const std::string defaultHost;
-  const bool pathRouting;
 };
 
 }  // namespace coworkerd::catalog

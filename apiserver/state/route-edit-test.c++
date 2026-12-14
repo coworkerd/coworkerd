@@ -151,6 +151,49 @@ void writers(kj::WaitScope& wait, RouteWriter writer) {
   refused([&] { prepare(setRoute(HOST, "/")); }, true);
 }
 
+void pathPolicy(kj::WaitScope& wait, RouteWriter writer) {
+  Claims s;
+  auto& base = *s.tenant;
+  base.hostnames[HOST] = {"one", 1};
+  auto submit = [&](Edit edit, bool enabled = false, std::string name = "worker") {
+    return prepareRouteEdit(s, writer, "a", DEFAULT_HOST, enabled, std::move(edit), std::move(name)).wait(wait);
+  };
+  for (auto host: {"*", DEFAULT_HOST}) {
+    auto write = setRoute(host, "/a");
+    base = submit(write, true)(base).manifest;
+    auto retained = base.workers.at("worker").routes;
+    for (int reload = 0; reload < 2; ++reload) {
+      auto current = base;
+      refused([&] { submit(write)(current); });
+      auto unchanged = [](const Manifest& m) { return Revision{m}; };
+      refused([&] { submit(unchanged)(current); });
+      refused([&] {
+        submit([](const Manifest& m) {
+          Revision r{m};
+          r.manifest.workers.at("worker").active = ManifestPointer{"next", {}};
+          return r;
+        }, false, "other")(current);
+      });
+      refused([&] { submit(setRoute(host, "/a/new"), false, "other")(current); });
+      auto unrelated = submit([](const Manifest& m) {
+        Revision r{m};
+        r.manifest.workers["other"].routes = {{HOST, "/"}};
+        return r;
+      }, false, "other")(current);
+      check(unrelated.manifest.workers.at("worker").routes == retained, "lost untouched path");
+      base = std::move(unrelated.manifest);
+      refused([&] { submit(setRoute(HOST, "/"))(base); });
+      refused([&] {
+        submit([](const Manifest& m) {
+          Revision r{m};
+          r.manifest.workers["worker"].routes = {{HOST, "/x"}, {HOST, "/x"}};
+          return r;
+        })(base);
+      });
+    }
+  }
+}
+
 void delayed(kj::WaitScope& wait) {
   Claims s;
   s.tenant->hostnames[HOST] = {"one", 1};
@@ -200,6 +243,8 @@ int main() {
   kj::WaitScope wait(loop);
   writers(wait, RouteWriter::API);
   writers(wait, RouteWriter::TOOL);
+  pathPolicy(wait, RouteWriter::API);
+  pathPolicy(wait, RouteWriter::TOOL);
   delayed(wait);
   systemTenant(wait);
 }

@@ -14,7 +14,7 @@ Tenant RoutedSource::selectRoute(std::string_view host, std::string_view path,
     KJ_REQUIRE(tenant != nullptr, "missing route candidate");
     views.push_back({tenant->manifest, tenant->verified});
   }
-  auto match = state::selectRoute(host, path, views, defaultHost, pathRouting);
+  auto match = state::selectRoute(host, path, views, defaultHost);
   if (!match) return {};
   Tenant winner;
   for (const auto& tenant: candidates) {
@@ -30,7 +30,7 @@ std::optional<std::string> RoutedSource::selectWorker(
     std::string_view host, std::string_view path, const Tenant& selected) const {
   if (!selected) return std::nullopt;
   state::RouteCandidate view{selected->manifest, selected->verified};
-  auto match = state::selectRoute(host, path, {&view, 1}, defaultHost, pathRouting);
+  auto match = state::selectRoute(host, path, {&view, 1}, defaultHost);
   if (!match) return std::nullopt;
   return std::move(match->worker);
 }
