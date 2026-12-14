@@ -22,28 +22,33 @@ RefreshTicket DeploymentProgress::begin(const std::string& tenant) {
   return {tenant, entry.ticket};
 }
 
-bool DeploymentProgress::finish(const RefreshTicket& read, std::optional<uint64_t> revision) {
+bool DeploymentProgress::finish(const RefreshTicket& read, Tenant& serving, Tenant candidate) {
   auto it = loaded.find(read.tenant);
   if (it == loaded.end() || read.serial == 0 || it->second.ticket != read.serial) return false;
   auto& entry = it->second;
   entry.ticket = 0;
-  if (!revision || *revision == 0 || *revision < entry.required || *revision < entry.installed) {
+  const auto revision = candidate ? candidate->manifest.revision : 0;
+  if (!revision || candidate->manifest.tenantId != read.tenant || candidate->manifest.status != "active" ||
+      revision < entry.required || revision < entry.installed) {
     // A failed first load leaves nothing in the catalog. A failed refresh
     // must still block confirmation for the version that remains installed.
     if (entry.installed == 0) loaded.erase(it);
     return false;
   }
-  if (entry.installed != *revision) localChange();
-  entry.installed = *revision;
+  // Keep the displaced reference alive until bookkeeping is complete.
+  serving.swap(candidate);
+  if (entry.installed != revision) localChange();
+  entry.installed = revision;
   entry.pending = false;
   return true;
 }
 
-void DeploymentProgress::evict(const std::string& tenant) {
+void DeploymentProgress::evict(const std::string& tenant, Tenant& serving) {
   auto it = loaded.find(tenant);
   if (it == loaded.end()) return;
   if (it->second.installed != 0) localChange();
   loaded.erase(it);
+  serving.reset();
 }
 
 std::optional<std::vector<RefreshTicket>> DeploymentProgress::apply(

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "state/change-list.h"
+#include "tenant-catalog.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -46,8 +47,8 @@ WaitDecision deploymentWait(const state::ChangeKey&, const std::string& tenant,
     std::span<const MemberProgress> members, bool membershipComplete, uint64_t lossWindowMs, bool timedOut);
 
 // Single event loop. Register even a first load before starting its read.
-// The catalog passes back the ticket and a fully installed revision, or
-// null on failure. A newer ticket supersedes every earlier read of that id.
+// Keep the verified candidate private until finish. A newer ticket
+// supersedes every earlier read of that id.
 // After an abandoned first load start a fresh latest-state read on retry.
 // A failed refresh of an installed tenant retains its pending requirement.
 struct RefreshTicket {
@@ -60,8 +61,12 @@ public:
   explicit DeploymentProgress(state::Cursor heads = {});
   const state::Cursor& through() const { return positions; }
   RefreshTicket begin(const std::string& tenant);
-  bool finish(const RefreshTicket&, std::optional<uint64_t> installedRevision);
-  void evict(const std::string& tenant);
+  // Pass the catalog's live slot for this tenant and the staged result
+  // (null on failure). Only finish publishes. Checking the ticket, swapping
+  // the serving pointer and recording progress cannot yield or call out.
+  // On rejection the slot is unchanged. Evict in the same way.
+  bool finish(const RefreshTicket&, Tenant& serving, Tenant candidate);
+  void evict(const std::string& tenant, Tenant& serving);
 
   // Capture before a read. A revision of the local cursor, including
   // retirements, distinguishes a late reply even if the cursor repeats.
@@ -90,11 +95,11 @@ public:
       size_t maxPending, size_t remainingBytes, const LoadedStats& stats) const;
 
 private:
-  struct Tenant {
+  struct Entry {
     uint64_t installed = 0, required = 0, ticket = 0;
     bool pending = true;
   };
-  std::map<std::string, Tenant> loaded;
+  std::map<std::string, Entry> loaded;
   state::Cursor positions;
   uint64_t lastTicket = 0, plan = 0, batch = 0;
 };

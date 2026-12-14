@@ -31,8 +31,77 @@ ProgressSummary report(const DeploymentProgress& node) {
   return node.summary(10, 4096, {3, "digest"}).value();
 }
 
+struct FakeCatalog : DeploymentProgress {
+  using DeploymentProgress::DeploymentProgress;
+  std::map<std::string, catalog::Tenant> slots;
+
+  static auto stage(const std::string& id, uint64_t revision) {
+    auto value = std::make_shared<LoadedTenant>();
+    value->manifest.tenantId = id;
+    value->manifest.status = "active";
+    value->manifest.revision = revision;
+    return value;
+  }
+
+  bool deliver(const RefreshTicket& ticket, std::optional<uint64_t> revision) {
+    return finish(ticket, slots[ticket.tenant], revision ? stage(ticket.tenant, *revision) : nullptr);
+  }
+  void drop(const std::string& tenant) { evict(tenant, slots[tenant]); }
+  uint64_t serving(const std::string& tenant) const {
+    auto it = slots.find(tenant);
+    return it == slots.end() || !it->second ? 0 : it->second->manifest.revision;
+  }
+};
+
+void handoff() {
+  // A1 triggers a first load of 8. Place B1 on either side of the
+  // synchronous publication. Then time out B's replacement read.
+  for (bool publishFirst : {false, true}) {
+    FakeCatalog node;
+    node.begin("a");
+    auto first = node.apply(node.batchVersion(), change(A, 1, "a", 8)).value().at(0);
+    auto eight = node.stage("a", 8);
+    if (publishFirst) {
+      check(node.finish(first, node.slots["a"], eight) && node.serving("a") == 8 &&
+          node.trialReady("a", 8), "first installation split from progress");
+    }
+    auto next = node.apply(node.batchVersion(), change(B, 1, "a", 9)).value().at(0);
+    auto plan = node.planVersion();
+    check(!node.finish(first, node.slots["a"], eight), "stale first ticket");
+    // Even returning the newly required revision on A's ticket cannot
+    // publish or consume B's ticket.
+    check(!node.deliver(first, 9) && node.serving("a") == (publishFirst ? 8u : 0u) &&
+        node.planVersion() == plan && !report(node).took({B, 1}, "a"), "late publication");
+    check(!node.deliver(next, std::nullopt), "timed out replacement");
+    auto summary = report(node);
+    check(node.serving("a") == (publishFirst ? 8u : 0u) && summary.loadedTenants == size_t(publishFirst) &&
+        summary.took({B, 1}, "a") == !publishFirst && !node.trialReady("a", 9), "false B1 confirmation");
+    check(node.deliver(node.begin("a"), 9) && node.serving("a") == 9 &&
+        report(node).took({B, 1}, "a"), "retry did not publish");
+    node.drop("a");
+    check(!node.serving("a"), "evicted slot still serves");
+  }
+
+  FakeCatalog node;
+  check(!node.deliver(node.begin("a"), 0) && !node.slots.at("a") &&
+      !report(node).loadedTenants, "zero revision published on first load");
+  check(node.deliver(node.begin("a"), 7), "warm before overlap");
+  auto old = node.apply(node.batchVersion(), change(A, 1, "a", 8)).value().at(0);
+  auto live = node.apply(node.batchVersion(), change(B, 1, "a", 9)).value().at(0);
+  check(!node.deliver(old, 9) && node.serving("a") == 7 && !report(node).took({B, 1}, "a"),
+      "older writer installed sufficient revision");
+  check(node.deliver(live, 9) && node.serving("a") == 9 && report(node).took({B, 1}, "a"),
+      "late reply consumed current ticket");
+  auto deleting = node.stage("a", 10);
+  deleting->manifest.status = "deleting";
+  for (auto candidate : {deleting, node.stage("b", 10), node.stage("a", 0), node.stage("a", 8)}) {
+    check(!node.finish(node.begin("a"), node.slots["a"], candidate) && node.serving("a") == 9,
+        "invalid candidate changed slot");
+  }
+}
+
 void deliveries() {
-  DeploymentProgress node({{A, 2}});
+  FakeCatalog node({{A, 2}});
   auto before = node.batchVersion();
   check(!node.apply(before, std::nullopt) && node.batchVersion() == before &&
       node.through() == state::Cursor{{A, 2}} && !report(node).took({A, 3}, "cold"),
@@ -50,42 +119,42 @@ void deliveries() {
   auto initialPlan = node.planVersion();
   auto reads = node.apply(node.batchVersion(), change(A, 3, "a", 9)).value();
   check(node.planVersion() == initialPlan, "scheduling invalidated a plan");
-  check(reads.size() == 1 && !node.finish(first, 8), "first load overtaken");
-  check(!node.finish(reads.front(), std::nullopt) && node.planVersion() == initialPlan,
+  check(reads.size() == 1 && !node.deliver(first, 8), "first load overtaken");
+  check(!node.deliver(reads.front(), std::nullopt) && node.planVersion() == initialPlan,
       "failed first load invalidated a plan");
-  check(!node.finish(reads.front(), 9), "duplicate completion");
+  check(!node.deliver(reads.front(), 9), "duplicate completion");
   check(report(node).took({A, 3}, "a") && report(node).loadedTenants == 0, "abandoned first load");
   auto retry = node.begin("a");
-  check(node.planVersion() == initialPlan && node.finish(retry, 9) &&
+  check(node.planVersion() == initialPlan && node.deliver(retry, 9) &&
       node.planVersion() != initialPlan, "first installation must invalidate");
   check(node.trialReady("a", 9) && !node.trialReady("a", 10), "tenant revision");
   auto plan = node.planVersion();
   check(plan != 0 && node.through() == state::Cursor{{A, 3}, {B, 1}},
       "installation invalidates without changing positions");
-  check(node.finish(node.begin("a"), 9) && node.planVersion() == plan, "unchanged recheck");
+  check(node.deliver(node.begin("a"), 9) && node.planVersion() == plan, "unchanged recheck");
   auto positions = node.through();
   node.localChange();
   check(node.planVersion() != plan && node.through() == positions, "local invalidation");
   auto old = node.begin("a");
   plan = node.planVersion();
-  node.evict("a");
+  node.drop("a");
   check(node.planVersion() != plan && !node.trialReady("a", 9), "eviction invalidates");
   auto next = node.begin("a");
-  check(!node.finish(old, 11) && node.finish(next, 10), "eviction and reload");
-  check(!node.finish(node.begin("a"), 9), "no rollback");
+  check(!node.deliver(old, 11) && node.deliver(next, 10), "eviction and reload");
+  check(!node.deliver(node.begin("a"), 9), "no rollback");
   Changes gap{};
   gap.recheckLoaded = true;
   gap.through[B] = 4;
   auto recovery = node.apply(node.batchVersion(), gap, state::Cursor{{B, 15}}).value();
   check(recovery.size() == 1 && node.through() == state::Cursor{{B, 4}}, "discovery is not progress");
   check(!report(node).took({B, 4}, "a") && !node.trialReady("a", 9), "pending across gap");
-  check(node.finish(recovery.front(), 10) && report(node).took({B, 4}, "a"), "gap repaired");
+  check(node.deliver(recovery.front(), 10) && report(node).took({B, 4}, "a"), "gap repaired");
 }
 
 void failedLoads() {
-  DeploymentProgress node({{A, 1}});
-  check(node.finish(node.begin("a"), 9), "warm a");
-  for (auto id : {"b", "c"}) check(!node.finish(node.begin(id), std::nullopt), "timeout");
+  FakeCatalog node({{A, 1}});
+  check(node.deliver(node.begin("a"), 9), "warm a");
+  for (auto id : {"b", "c"}) check(!node.deliver(node.begin(id), std::nullopt), "timeout");
   auto one = node.summary(1, 4096, {}).value();
   check(one.loadedTenants == 1 && one.pending.empty() && !one.pendingCut &&
       one.took({A, 1}, "a"), "abandoned loads blocked resident");
@@ -93,16 +162,16 @@ void failedLoads() {
   gap.recheckLoaded = true;
   auto reads = node.apply(node.batchVersion(), gap).value();
   check(reads.size() == 1 && reads.front().tenant == "a", "gap retried abandoned loads");
-  check(node.finish(reads.front(), 9), "recheck");
+  check(node.deliver(reads.front(), 9), "recheck");
   auto plan = node.planVersion();
   auto next = node.apply(node.batchVersion(), change(A, 2, "a", 10)).value().at(0);
   check(node.planVersion() == plan, "scheduled refresh invalidated");
-  check(!node.finish(next, std::nullopt) && node.planVersion() == plan, "failed refresh invalidated");
+  check(!node.deliver(next, std::nullopt) && node.planVersion() == plan, "failed refresh invalidated");
   check(!report(node).took({A, 2}, "a") && report(node).took({A, 2}, "b") &&
       !node.trialReady("a", 9), "resident not pending");
-  check(!node.finish(node.begin("a"), 9), "lost pending requirement");
+  check(!node.deliver(node.begin("a"), 9), "lost pending requirement");
   auto retry = node.begin("a");
-  check(node.planVersion() == plan && node.finish(retry, 10) && node.planVersion() != plan &&
+  check(node.planVersion() == plan && node.deliver(retry, 10) && node.planVersion() != plan &&
       report(node).took({A, 2}, "a"), "refresh installation");
 }
 
@@ -121,15 +190,16 @@ void discovery() {
 
 void coalescing() {
   for (bool highFirst : {false, true}) {
-    DeploymentProgress node;
-    check(node.finish(node.begin("a"), 3), "initial");
+    FakeCatalog node;
+    check(node.deliver(node.begin("a"), 3), "initial");
     auto page = change(A, 1, "a", highFirst ? 9 : 5);
     page.through[B] = 1;
     page.entries.push_back(change(B, 1, "a", highFirst ? 5 : 9).entries.front());
     auto reads = node.apply(node.batchVersion(), page).value();
-    check(reads.size() == 1 && !node.finish(reads.front(), 8), "one read at highest revision");
+    check(reads.size() == 1 && !node.deliver(reads.front(), 8) && node.serving("a") == 3,
+        "one read at highest revision");
     for (auto writer : {A, B}) check(!report(node).took({writer, 1}, "a"), "both writers pending");
-    check(node.finish(node.begin("a"), 9), "caught up");
+    check(node.deliver(node.begin("a"), 9), "caught up");
     for (auto writer : {A, B}) check(report(node).took({writer, 1}, "a"), "both writers confirmed");
     check(!node.apply(node.batchVersion(), std::nullopt, state::Cursor{}) &&
         node.through().size() == 2, "incomplete discovery");
@@ -137,25 +207,25 @@ void coalescing() {
 }
 
 void overlapping() {
-  DeploymentProgress node;
+  FakeCatalog node;
   auto first = node.begin("a");
-  check(node.finish(first, 9) && !node.finish(first, 10), "successful ticket reused");
-  check(node.finish(node.begin("b"), 3) && node.trialReady("a", 8) &&
+  check(node.deliver(first, 9) && !node.deliver(first, 10), "successful ticket reused");
+  check(node.deliver(node.begin("b"), 3) && node.trialReady("a", 8) &&
       !node.trialReady("b", 8), "trial isolation");
-  for (int i = 0; i < 2; ++i) check(!node.finish(node.begin("a"), 8), "rollback installed");
-  check(node.finish(node.begin("a"), 9), "restore a");
+  for (int i = 0; i < 2; ++i) check(!node.deliver(node.begin("a"), 8), "rollback installed");
+  check(node.deliver(node.begin("a"), 9), "restore a");
   auto old = node.begin("a");
   auto next = node.begin("a");
-  check(!node.finish(old, 10) && !node.finish(next, std::nullopt) &&
+  check(!node.deliver(old, 10) && !node.deliver(next, std::nullopt) &&
       !node.trialReady("a", 9), "superseded ticket accepted");
   auto gap = change(A, 1, "a", 11);
   gap.recheckLoaded = true;
   auto reads = node.apply(node.batchVersion(), gap).value();
   check(reads.size() == 2 && reads[0].tenant == "a" && reads[1].tenant == "b",
       "gap missed resident");
-  check(!node.finish(reads[0], std::nullopt) && node.finish(reads[1], 3), "gap outcomes");
+  check(!node.deliver(reads[0], std::nullopt) && node.deliver(reads[1], 3), "gap outcomes");
   auto low = node.apply(node.batchVersion(), change(B, 1, "a", 5)).value().at(0);
-  check(!node.finish(low, 10) && node.finish(node.begin("a"), 11), "lower batch replaced requirement");
+  check(!node.deliver(low, 10) && node.deliver(node.begin("a"), 11), "lower batch replaced requirement");
 }
 
 void membership() {
@@ -274,21 +344,21 @@ void orders() {
   size_t count = 0;
   do {
     ++count;
-    DeploymentProgress east({{A, 1}}), west({{A, 1}});
+    FakeCatalog east({{A, 1}}), west({{A, 1}});
     auto old = east.begin("a");
-    check(west.finish(west.begin("b"), 1), "warm west");
+    check(west.deliver(west.begin("b"), 1), "warm west");
     bool resident = true, pending = true, original = true, restarted = false, gap = false;
     bool installed = false;
     for (auto event : events) {
       switch (event) {
         case LOAD:
-          check(east.finish(east.begin("a"), 7), "fresh load");
+          check(east.deliver(east.begin("a"), 7), "fresh load");
           resident = installed = true;
           pending = false;
           original = false;
           break;
         case EVICT:
-          east.evict("a");
+          east.drop("a");
           resident = installed = pending = original = false;
           break;
         case RESTART: {
@@ -313,19 +383,20 @@ void orders() {
         }
         case FAILURE:
           if (resident) {
-            check(!east.finish(east.begin("a"), std::nullopt), "failure");
+            check(!east.deliver(east.begin("a"), std::nullopt), "failure");
             pending = resident = installed;
             original = false;
           }
           break;
         case LATE:
-          check(east.finish(old, 1) == original, "late completion");
+          check(east.deliver(old, 1) == original, "late completion");
           if (original) {
             pending = false;
             installed = true;
           }
           break;
       }
+      check((east.serving("a") != 0) == installed && west.serving("b") == 1, "serving state");
       auto e = report(east), w = report(west);
       check(e.took({B, 1}, "a") == (restarted && !pending), "east new writer");
       check(w.took({B, 1}, "a") == restarted, "west new writer");
@@ -340,6 +411,7 @@ void orders() {
 
 int main() {
   try {
+    handoff();
     deliveries();
     failedLoads();
     discovery();
