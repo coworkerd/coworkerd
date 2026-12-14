@@ -583,6 +583,13 @@ that size. For an overlap (section 3), compare with the image being advanced.
 A change requires the complete new page set in either case. Checking one
 file alone cannot certify a transition.
 
+This check also applies to a partner uploading a batch after an already
+covered prefix. Coverage alone supplies no page size. If the first commit
+of the batch has a predecessor, verify the predecessor's page size before
+publishing the log. Without this evidence, withhold the upload even when
+the pre-apply checksum matches. The usual rules for settling records on
+proof of coverage or namespace deletion still apply.
+
 For example, after a commit with 4 KiB pages, a commit with two 8 KiB
 pages in its final image starts a new small log. It must supply both
 pages. Supplying just the second page fails even if the old image had

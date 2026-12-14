@@ -584,7 +584,9 @@ Only the internal tool changes the system tenant's manifest.
   Takeover, adoption and data recovery still proceed after the usual term,
   registration and deletion checks (section 9 and durable-data-format.md,
   section 6).
-  This costs one cache slot per such tenant, however many shards it owns.
+  Keep the tenant pinned through release of its last shard, even if the
+  Worker stays paused throughout. This costs one cache slot per such tenant,
+  however many shards it owns.
   Keep pending alarms and withhold event delivery while paused. On resume,
   recheck the active class, namespace and term before dispatch. Never
   acquire a shard of a deleting namespace or a restoring database.
@@ -719,7 +721,10 @@ Deleting a class, a database or a tenant uses one flow:
 6. The registration and the mark are kept for a time, longer than a node can go on without seeing the mark (its
    recheck period, a partner's wait before it uploads, and its lease); before they are removed, late objects are
    removed once more. Remove the registration first and confirm its absence by
-   exact lookup before removing the mark. On uncertainty retain the mark.
+   exact lookup before removing the mark. Even a successful registration
+   delete needs this lookup. If it finds the registration or the answer
+   is uncertain, keep the mark. After a restart between the deletes, the
+   same exact check applies.
 
 Restoring a database to a point in time writes into a new namespace. Never
 derive a namespace id from the requested destination name. The control plane
@@ -755,6 +760,11 @@ After losing the activation reply, verify the same live tenant and destination
 and match the receipt exactly before returning the completed result. A later
 write to the active database leaves its receipt intact and requires no recopy.
 Each live restored database therefore takes extra manifest space.
+
+For example, reserve at revision 7, activate at 8 and lose the reply.
+Commit an unrelated change at 9 before pruning 7 (section 6.1). A retry
+can still verify the original operation and request in the live receipt
+without copying over writes made since activation.
 
 An operation id stays bound only while a reservation or receipt holds it. The
 revision that marks a database as deleting clears both fields and releases
