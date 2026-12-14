@@ -499,6 +499,73 @@ void routedDeletion(kj::WaitScope& wait) {
   }
 }
 
+void registrationRetirement(kj::WaitScope& wait) {
+  for (bool fail : {false, true}) {
+    Fixture f;
+    auto& d = f.dispatch;
+    auto a = owner(d.adopt(shard, term, yes).wait(wait));
+    data::Shard b{id, (shard.number + 1) % 1024};
+    // Suspend B's last exact GET after it captured a positive record.
+    f.reader.records.pauseAt = 2 * f.reader.records.calls;
+    auto grant = d.adopt(b, term, yes);
+    check(!grant.poll(wait), "suspend the final registration reply");
+
+    f.reader.unavailable = true;
+    bool failed = false;
+    try {
+      d.checkedReader().registration(id).wait(wait);
+    } catch (const kj::Exception&) {
+      failed = true;
+    }
+    check(failed && !f.revoked.isNamespaceDeleted(id) && f.catalog.pins == 1 &&
+        d.alarm(a, shard, term, object, "blue"), "a failed registration read is inconclusive");
+    f.reader.unavailable = false;
+
+    // Both records are gone. The exact registration result alone is
+    // conclusive, even if a subsequent mark check would hang or fail.
+    f.reader.record.reset();
+    auto marks = f.reader.marks.calls;
+    if (fail) f.reader.markUnavailable = true;
+    else f.reader.marks.pauseAt = marks + 1;
+    auto retired = d.checkedReader().registration(id);
+    check(retired.poll(wait) && !retired.wait(wait) && f.revoked.isNamespaceDeleted(id) &&
+        !f.catalog.pins && !d.alarm(a, shard, term, object, "blue") && !d.loadedTenant(id),
+        "retiring a known registration must revoke before the exact read returns");
+    f.reader.records.resume();
+    check(grant.poll(wait) && std::holds_alternative<NamespaceDeleted>(grant.wait(wait)) &&
+        !f.catalog.pins && f.reader.marks.calls == marks, "stale registration cannot grant B");
+  }
+
+  Fixture cold;
+  cold.catalog.loads.pauseAt = 1;
+  auto first = cold.dispatch.adopt(shard, term, yes);
+  check(!first.poll(wait), "pause after confirming a cold registration");
+  cold.reader.record.reset();
+  cold.reader.markUnavailable = true;
+  cold.catalog.loads.resume();
+  check(std::holds_alternative<NamespaceDeleted>(first.wait(wait)) && !cold.catalog.pins,
+      "a pending first grant already has registration evidence");
+
+  Fixture creating;
+  check(!creating.dispatch.createTerm(shard, "blue", [&]() -> kj::Promise<bool> {
+    creating.reader.record.reset();
+    creating.reader.markUnavailable = true;
+    co_return true;
+  }).wait(wait) && creating.revoked.isNamespaceDeleted(id), "retain registration evidence across term creation");
+
+  Fixture unknown;
+  auto registration = unknown.reader.record;
+  unknown.reader.record.reset();
+  unknown.reader.records.pauseAt = 1;
+  auto absent = unknown.dispatch.checkedReader().registration(id);
+  check(!absent.poll(wait), "delay a first miss before registration");
+  unknown.reader.record = registration;
+  auto live = owner(unknown.dispatch.adopt(shard, term, yes).wait(wait));
+  unknown.reader.records.resume();
+  check(!absent.wait(wait) && !unknown.revoked.isNamespaceDeleted(id) && unknown.catalog.pins == 1 &&
+      unknown.dispatch.alarm(live, shard, term, object, "blue"), "a miss begun before registration proves nothing");
+}
+
 void firstMark(kj::WaitScope& wait) {
   for (bool afterLoad : {false, true}) for (bool fail : {false, true}) {
     Fixture f;
@@ -742,6 +809,7 @@ int main() {
     acquisition(wait);
     firstMark(wait);
     routedDeletion(wait);
+    registrationRetirement(wait);
     firstGrant(wait);
     finalCatalogNotice(wait);
     residentOutage(wait);

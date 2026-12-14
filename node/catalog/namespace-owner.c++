@@ -14,6 +14,11 @@ namespace coworkerd::catalog {
 namespace {
 using Registration = state::NamespaceRegistration;
 
+bool validRegistration(const Registration& record, const std::string& id) {
+  return record.namespaceId == id && state::validTenantId(record.tenantId) && record.shards == 1024 &&
+      (record.kind == Registration::CLASS || record.kind == Registration::DATABASE);
+}
+
 OwnerLookup binding(const Registration& record, const Tenant& tenant) {
   if (!tenant || tenant->manifest.tenantId != record.tenantId || !tenant->manifest.revision)
     return LookupError::STORAGE_UNAVAILABLE;
@@ -62,9 +67,7 @@ kj::Promise<OwnerLookup> lookup(state::NamespaceReader& reader, TenantAccess& te
     if (co_await reader.deleted(id)) co_return NamespaceDeleted{};
     co_return LookupError::NOT_FOUND;
   }
-  if (first->namespaceId != id || !state::validTenantId(first->tenantId) || first->shards != 1024 ||
-      (first->kind != Registration::CLASS && first->kind != Registration::DATABASE))
-    co_return LookupError::STORAGE_UNAVAILABLE;
+  if (!validRegistration(*first, id)) co_return LookupError::STORAGE_UNAVAILABLE;
 
   // Keep the reader's pending check alive across the cold load. A
   // deletion notice cancels it even during the final registration GET.
@@ -146,7 +149,21 @@ bool NamespaceOwner::owns(const data::Shard& shard, const data::Object& object) 
 }
 
 kj::Promise<std::optional<Registration>> NamespaceDispatch::CheckedReader::registration(std::string id) {
-  return source.registration(std::move(id));
+  // An exact miss proves retirement only if this read started after
+  // registration was known (durable-data-format §10). A delayed first
+  // miss could predate creation.
+  auto before = dispatch.entries.find(id);
+  bool known = before != dispatch.entries.end() && before->second.registered;
+  auto record = co_await source.registration(id);
+  if (dispatch.revocations.isNamespaceDeleted(id) || (known && !record)) {
+    revoke(id);
+    co_return std::nullopt;
+  }
+  if (record && validRegistration(*record, id)) {
+    auto it = dispatch.entries.find(id);
+    if (it != dispatch.entries.end()) it->second.registered = true;
+  }
+  co_return record;
 }
 
 kj::Promise<bool> NamespaceDispatch::CheckedReader::deleted(std::string id) {
@@ -250,6 +267,10 @@ kj::Promise<std::optional<data::ResolvedNamespace>> NamespaceDispatch::resolveRe
 
 kj::Promise<bool> NamespaceDispatch::createTerm(data::Shard shard, std::string tenantId,
     std::function<kj::Promise<bool>()> create) {
+  // The post-create check may be the first reader to see retirement.
+  auto& entry = entries[shard.namespaceId];
+  ++entry.pending;
+  KJ_DEFER(if (--entry.pending == 0 && entry.terms.empty()) entries.erase(shard.namespaceId));
   auto result = co_await select(shard.namespaceId, true);
   auto owner = std::get_if<NamespaceOwner>(&result);
   if (!owner || !owner->owns(shard) || owner->registration.tenantId != tenantId) co_return false;

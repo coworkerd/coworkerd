@@ -47,6 +47,8 @@ AlarmNamespace alarmNamespace(const OwnerLookup&);
 // until its last shard leaves.
 class NamespaceDispatch final: public data::TenantResolver {
 public:
+  // The backend must read the exact registration key. Only confirmed
+  // absence returns nullopt. An inconclusive read must fail the promise.
   NamespaceDispatch(state::NamespaceReader&, TenantAccess&, data::NamespaceRevocations&);
   ~NamespaceDispatch() override;
   KJ_DISALLOW_COPY_AND_MOVE(NamespaceDispatch);
@@ -102,6 +104,7 @@ private:
   // adoption can race a deleting revision before there is a pin.
   struct Entry {
     size_t pending = 0;
+    bool registered = false;  // evidence can precede the first tenant load
     state::NamespaceRegistration registration{};
     // A lower bound for overlapping completions, never a cached class
     // name or a reference keeping an old content closure alive.
