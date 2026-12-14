@@ -1456,6 +1456,9 @@ void delayedCuts(kj::WaitScope& wait) {
     auto opened = replay(f);
     KJ_REQUIRE(opened.chain == expected);
     CoverageState carry{{}, {}, opened.chain, ListedFile{own}};
+    PruningProgress progress;
+    f.progress = &progress;
+    std::vector<std::vector<ListedObject>> pages;
     std::string token;
     do {
       auto page = f.list(db, token).wait(wait);
@@ -1464,21 +1467,27 @@ void delayedCuts(kj::WaitScope& wait) {
         objects[f.name(outside)] = {};
         KJ_REQUIRE(replay(f).through == 1);
       }
-      f.prune(std::move(page.objects), carry).wait(wait);
+      for (const auto& item : page.objects) if (item.key == f.name(own)) progress.ownerCut = item;
+      pages.push_back(std::move(page.objects));
       token = std::move(page.nextToken);
-      KJ_REQUIRE(replay(f).through == (delayed ? 1 : 0));
     } while (!token.empty());
+    for (auto& page : pages) {
+      f.prune(std::move(page), carry).wait(wait);
+      KJ_REQUIRE(replay(f).through == (delayed ? 1 : 0));
+    }
+    f.progress = nullptr;
     const std::vector<std::string> events{"probe " + fileName(own), "latest", "delete " + fileName(outside)};
     KJ_REQUIRE(f.events == events && !f.lookups && replay(f).chain == expected);
     KJ_REQUIRE(!objects.contains(f.name(outside)) && objects.contains(f.name(own)) && objects.contains(f.name(predecessor)));
 
     objects[f.name(outside)] = {};
+    const std::vector<ListedObject> both{f.item(f.name(outside)), f.item(f.name(own))};
     objects.erase(f.name(own));
-    f.prune({f.item(f.name(outside))}, carry).wait(wait);
+    f.prune(both, carry).wait(wait);
     KJ_REQUIRE(objects.contains(f.name(outside)));
     objects[f.name(own)] = {};
     f.current = false;
-    f.prune({f.item(f.name(outside))}, carry).wait(wait);
+    f.prune(both, carry).wait(wait);
     KJ_REQUIRE(objects.contains(f.name(outside)));
     f.current = true;
     auto conflicting = own;
@@ -1490,17 +1499,86 @@ void delayedCuts(kj::WaitScope& wait) {
     objects.erase(f.name(conflicting));
     File wrongPredecessor{File::CUT, a, a, {1, 4}};
     carry.cutChain = {own, wrongPredecessor};
-    f.prune({f.item(f.name(outside))}, carry).wait(wait);
+    f.prune(both, carry).wait(wait);
     KJ_REQUIRE(objects.contains(f.name(outside)));
     carry.cutChain.clear();
-    f.prune({f.item(f.name(outside))}, carry).wait(wait);
+    f.prune(both, carry).wait(wait);
     KJ_REQUIRE(objects.contains(f.name(outside)));
     // A previously missing link returned since the scan. Its term is
     // explicitly named, so absence from that earlier vector proves nothing.
     carry.cutChain = {own};
-    f.prune({f.item(f.name(predecessor))}, carry).wait(wait);
+    f.prune({f.item(f.name(predecessor)), f.item(f.name(own))}, carry).wait(wait);
     KJ_REQUIRE(objects.contains(f.name(predecessor)));
   }
+}
+
+void changedOwnerCut(kj::WaitScope& wait) {
+  Fixture f;
+  f.owner = t3;
+  const File own{File::CUT, 1, 1, t3};
+  const auto a = f.name({File::CUT, 1, 1, t1}), b = f.name({File::CUT, 1, 1, t2});
+  const auto name = f.name(own);
+  f.objects[a] = f.objects[b] = f.objects[name] = {};
+  CoverageState carry;
+  PruningProgress progress;
+  std::vector<ListedObject> victims;
+  auto capture = [&] {
+    progress = {};
+    f.progress = &progress;
+    victims.clear();
+    std::string token;
+    do {
+      auto page = f.list(db, token).wait(wait);
+      for (const auto& item : page.objects) {
+        if (item.key == name) progress.ownerCut = item;
+        else victims.push_back(item);
+      }
+      token = std::move(page.nextToken);
+    } while (!token.empty());
+    carry = {{}, {}, replay(f).chain, ListedFile{own}};
+    KJ_REQUIRE(progress.ownerCut.has_value() && carry.cutChain.size() == 1 && carry.cutChain.front() == own);
+  };
+  auto changed = [&](const ListedObject& victim) {
+    auto error = kj::runCatchingExceptions([&] { f.prune({victim}, carry).wait(wait); });
+    auto& report = KJ_REQUIRE_NONNULL(error);
+    KJ_REQUIRE(isStorageFailure(report) &&
+        report.getDescription() == kj::str("owner cut validator changed during pruning: ", name.c_str()));
+    KJ_REQUIRE(progress.ownerCutChanged && progress.validChain == false && !f.lookups &&
+        f.objects.contains(victim.key));
+  };
+  capture();
+  KJ_REQUIRE(victims.size() == 2 && victims.front().key == a && victims.back().key == b);
+  f.tags[name] = "second";
+  changed(victims.front());
+  KJ_REQUIRE(progress.ownerCut->etag == "v" && f.events.size() == 1 && f.events.front() == "probe " + fileName(own));
+  // The old validator returning cannot revive this plan on page two.
+  f.tags.erase(name);
+  f.prune({victims.back()}, carry).wait(wait);
+  KJ_REQUIRE(f.events.size() == 1 && f.objects.contains(b));
+
+  // Only a full capture and chain proof can authorize a new pass.
+  f.tags[name] = "second";
+  capture();
+  f.prune({victims.front()}, carry).wait(wait);
+  KJ_REQUIRE(!f.objects.contains(a) && !progress.ownerCutChanged && f.objects.contains(b));
+  f.tags[name] = "third";
+  changed(victims.back());
+  KJ_REQUIRE(progress.ownerCut->etag == "second");
+  capture();
+  auto listed = *progress.ownerCut;
+  progress.ownerCut->key += ".other";
+  f.prune(victims, carry).wait(wait);
+  KJ_REQUIRE(f.objects.contains(b));
+  progress.ownerCut = listed;
+  progress.ownerCut->etag.clear();
+  f.prune(victims, carry).wait(wait);
+  KJ_REQUIRE(f.objects.contains(b));
+  f.progress = nullptr;
+  f.prune(victims, carry).wait(wait);
+  KJ_REQUIRE(f.objects.contains(b) && !f.lookups);
+  f.tags[name] = "fourth";
+  storageError([&] { f.prune({victims.front(), listed}, carry).wait(wait); });
+  KJ_REQUIRE(f.objects.contains(b) && f.objects.contains(name));
 }
 
 void restoredLinks(kj::WaitScope& wait) {
@@ -1510,12 +1588,16 @@ void restoredLinks(kj::WaitScope& wait) {
   const File low{File::CUT, 1, 1, t1}, middle{File::CUT, 2, 2, t2, t1}, own{File::CUT, 3, 3, t3, t2};
   f.objects[f.name(own)] = {};
   CoverageState carry{{}, {}, {own}, ListedFile{own}};
+  PruningProgress progress;
+  progress.ownerCut = f.item(f.name(own));
+  f.progress = &progress;
   f.prune({f.item(f.name(own))}, carry).wait(wait);
   // Both missing ancestors are restored by late retries before the next page.
   f.objects[f.name(low)] = f.objects[f.name(middle)] = {};
   f.prune({f.item(f.name(low)), f.item(f.name(middle))}, carry).wait(wait);
   const std::vector<File> chain{own, middle, low};
   KJ_REQUIRE(f.events.empty() && replay(f).chain == chain);
+  f.progress = nullptr;
 
   // A linked cut follows the same age gate as other covered history.
   const File cover{File::SNAPSHOT, 1, 3, t3};
@@ -1544,7 +1626,9 @@ void impossibleAncestor(kj::WaitScope& wait) {
     auto old = f.name(candidate);
     f.objects[f.name(own)] = f.objects[old] = {};
     CoverageState carry{{}, {}, {own}, ListedFile{own}};
-    f.prune({f.item(old)}, carry).wait(wait);
+    std::vector<ListedObject> page{f.item(old), f.item(f.name(own))};
+    if (page.front().key > page.back().key) std::swap(page.front(), page.back());
+    f.prune(std::move(page), carry).wait(wait);
     KJ_REQUIRE(f.objects.contains(old) == (candidate.term == t4));
     if (candidate.term == t4) {
       KJ_REQUIRE(f.events.empty());
@@ -1568,6 +1652,7 @@ void manyCuts(kj::WaitScope& wait) {
   carry.ownCut = ListedFile{carry.cutChain.front()};
   f.objects[f.name(carry.ownCut->file)] = {};
   PruningProgress progress;
+  progress.ownerCut = f.item(f.name(carry.ownCut->file));
   f.progress = &progress;
   for (uint64_t start = 1; start <= 10000; start += 1000) {
     std::vector<ListedObject> page;
@@ -1835,6 +1920,7 @@ int main() {
   unknownRequests(io.waitScope);
   openingEvidence(io.waitScope);
   delayedCuts(io.waitScope);
+  changedOwnerCut(io.waitScope);
   restoredLinks(io.waitScope);
   impossibleAncestor(io.waitScope);
   manyCuts(io.waitScope);

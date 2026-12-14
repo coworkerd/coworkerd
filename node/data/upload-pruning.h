@@ -14,6 +14,12 @@ namespace coworkerd::data {
 struct PruningProgress {
   std::optional<bool> validChain;
   size_t cutComparisons = 0;
+  // Seed once from the same complete listing as cutChain. Keep this
+  // separate from the witnesses that rotate with each victim page.
+  // A changed validator aborts the pass with a storage error and leaves
+  // the original evidence here for the caller's report.
+  std::optional<ListedObject> ownerCut;
+  bool ownerCutChanged = false;
   // Store one line per candidate term, even if the capture contains
   // more terms than fit in memory. A snapshot fences every candidate
   // strictly below it, so round its term up to the next candidate.
@@ -67,8 +73,9 @@ struct PruningContext {
 // and answered cut. Feed all captured merges and snapshots through
 // ReplacementFiles::forPage, including those not selected for replay.
 // A direct publication can instead supply its single cover. Require timed
-// evidence for the entire range even at zero retention. Discard progress
-// on failure or completion of this sweep.
+// evidence for the entire range even at zero retention. Without progress
+// an off-chain deletion needs the owner's cut listed in this same page.
+// Discard progress on failure or completion of this sweep.
 kj::Promise<void> pruneUploads(PruningContext, std::vector<ListedObject> page, CoverageState& carry);
 // A single small log exceeded the page budget. Replay the same captured
 // covers and their versions into each scoped query. With null progress

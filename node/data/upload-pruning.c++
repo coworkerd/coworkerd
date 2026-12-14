@@ -119,8 +119,17 @@ kj::Promise<Evidence> confirmed(const PruningContext& s, PruningProgress& progre
   const auto name = key(replacement);
   const bool clockKnown = witness.lastModifiedUnixMs && witness.pageDateUnixMs >= witness.lastModifiedUnixMs;
   if (outsideChain) {
+    const auto& listed = progress.ownerCut;
+    if (!listed || listed->key != name || validator(listed->etag).empty()) co_return Evidence::DEFER;
     auto present = co_await s.store.probe(replacement);
     if (!present || present->key != name) co_return Evidence::DEFER;
+    if (validator(present->etag) != validator(listed->etag)) {
+      // The chain was proved against the captured cut. Reading this one
+      // name again cannot establish the chain for a different version.
+      progress.validChain = false;
+      progress.ownerCutChanged = true;
+      failStorage("owner cut validator changed during pruning: " + name);
+    }
     co_return Evidence::PRESENT;
   }
 
@@ -430,6 +439,7 @@ kj::Promise<void> pruneUploads(PruningContext s, std::vector<ListedObject> page,
     auto file = parsed ? std::get_if<FileKey>(&*parsed) : nullptr;
     if (!file || file->database != s.db) continue;
     names.push_back({file->file, item.lastModifiedUnixMs, item.pageDateUnixMs});
+    if (!s.progress && carry.ownCut && file->file == carry.ownCut->file) single.ownerCut = item;
     if (file->file.kind == File::SNAPSHOT || file->file.kind == File::MERGED_LOG) {
       auto it = progress.versions.find(item.key);
       if (it != progress.versions.end() && it->second &&
