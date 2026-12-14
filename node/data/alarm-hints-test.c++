@@ -1465,9 +1465,10 @@ void testSnapshotAndMergedLogSeparateBucketModels(kj::WaitScope& wait) {
     KJ_REQUIRE(successor.dbs[OBJ_1].actualFiredAtUnixMs == 1000);
   }
 
-  // 1b. Item 5: BucketUploadModel itself uses live `publishedThrough` (never frozen capture!):
-  //     pause snapshot hint-1 reply while partner upload + cancel reconciliation advance
-  //     `m.publishedThrough` -> hint 1 removed, hint 2 never created!
+  // 1b. Items 5 & 29: BucketUploadModel itself uses live `publishedThrough` (never frozen capture!):
+  //     pause snapshot hint-1 reply while partner uploads small log 1..3 (ending at cancellation 3)
+  //     and reconciliation advances `m.publishedThrough` -> hint 1 removed, hint 2 never created,
+  //     and rebuildFromBucket() recovers cancellation 3 (unset alarm) after delayed snapshot[1..2]!
   {
     BucketUploadModel m;
     m.store.setLatest(SHARD_A, 1);
@@ -1483,6 +1484,9 @@ void testSnapshotAndMergedLogSeparateBucketModels(kj::WaitScope& wait) {
 
     m.store.holdCreateReplies = false;
     publishPartnerHint(m.store, SHARD_A, db0, t1, 3, SHARD_COUNT, alwaysValidLease()).wait(wait);
+    // Record the partner's uploaded log covering commits 1..3 (cancellation at commit 3)
+    // BEFORE advancing publishedThrough, so bucket recovery sees cancellation 3!
+    m.files.push_back(BucketDataFile{File::SMALL_LOG, 1, 3, t1, std::nullopt});
     m.publishedThrough = 3;
     m.ownerSource.dbs[OBJ_1] = AuthoritativeDb::synced(3, std::nullopt);
     reconcileHints(m.store, m.ownerSource, SHARD_A, db0.object, t1,
@@ -1494,6 +1498,10 @@ void testSnapshotAndMergedLogSeparateBucketModels(kj::WaitScope& wait) {
     KJ_REQUIRE(!m.store.createCallsByKey.contains(key(hint2)),
         "BucketUploadModel must read live publishedThrough and never create retired hint 2");
     KJ_REQUIRE(m.store.hintsFor(SHARD_A, OBJ_1).empty());
+
+    const auto recovered = m.rebuildFromBucket();
+    KJ_REQUIRE(recovered.uploadedCommit == 3 && !recovered.uploadedAlarmDueUnixMs.has_value(),
+        "bucket recovery after delayed snapshot[1..2] + partner log[1..3] must recover cancellation 3");
   }
 
   // 2. Merged-log path.
@@ -3150,10 +3158,11 @@ void testRealObjectStoreHintAndLocatorAdapters(kj::AsyncIoContext& io) {
     auto objPage = hintStore->listObject(SHARD_A, OBJ_1, "").wait(wait);
     KJ_REQUIRE(!objPage.objects.empty());
 
-    // Item 26: Candidate probe before term 2's create lands must NOT permanently revoke term 2!
-    // Probe while absent -> returns false without revoking mainRevocations; then confirm term 2
-    // create & OPEN -> latest() returns true AND a source sharing mainRevocations wakes & fires!
-    KJ_REQUIRE(!hintStore->latest(SHARD_A, t2).wait(wait));
+    // Item 26 (a): Candidate probe (`probeCandidateLatest`) before term 2's create lands
+    // must NOT permanently revoke term 2! Probe while absent -> returns false without
+    // revoking mainRevocations; then confirm term 2 create & OPEN -> latest() returns true
+    // AND a source sharing mainRevocations wakes & fires!
+    KJ_REQUIRE(!hintStore->probeCandidateLatest(SHARD_A, t2).wait(wait));
     KJ_REQUIRE(!mainRevocations->isRevoked(SHARD_A, t2),
         "absent-term candidate probe must not permanently revoke term 2");
     s3.objects[key(EpochKey{SHARD_A, 2, EpochKey::TERM})] = FORMAT_BODY;
@@ -3197,6 +3206,78 @@ void testRealObjectStoreHintAndLocatorAdapters(kj::AsyncIoContext& io) {
     KJ_REQUIRE(mainRevocations->isRevoked(SHARD_A, t2),
         "observing higher term 3 must permanently revoke superseded term 2");
     KJ_REQUIRE(hintStore->latest(SHARD_A, Term{WRITE_GENERATION, 3}).wait(wait));
+
+    // Item 26 (b): Direct `latest()` on an acquired term whose `.deleted` mark is created
+    // and term removed RIGHT BETWEEN the `.deleted` HEAD (sees no mark) and the own-term
+    // HEAD (sees no term) MUST revoke the term on the shared registry (§10), stopping a
+    // paused dispatch for that acquired term!
+    {
+      const Term t4{WRITE_GENERATION, 4};
+      auto rev26 = std::make_shared<NamespaceRevocations>();
+      auto store26 = makeHintStore(objectStore, FORMAT_BODY, [&]() { return leaseAlive; }, SHARD_COUNT, rev26);
+      const std::string t4TermKey = key(EpochKey{SHARD_A, 4, EpochKey::TERM});
+      const std::string nsDelKey = state::key(state::NamespaceKey{NS_A, true});
+      s3.objects[t4TermKey] = FORMAT_BODY;
+      s3.objects[key(EpochKey{SHARD_A, 4, EpochKey::START})] = FORMAT_BODY;
+      store26->createOnce(AlarmHint{SHARD_A, OBJ_1, t4, 1, 100}).wait(wait);
+
+      FakeAlarmSource src26;
+      src26.shard = SHARD_A;
+      src26.ownedTerm = t4;
+      src26.revocations = rev26;
+      src26.nowUnixMs = 1500;
+      src26.holdReadAlarm = true;
+      src26.dbs[OBJ_1] = AuthoritativeDb::synced(1, 100, true, true);
+      src26.dbs[OBJ_2] = AuthoritativeDb::synced(1, 9000, true, true);
+
+      struct ErrH final: kj::TaskSet::ErrorHandler {
+        void taskFailed(kj::Exception&& e) override { kj::throwFatalException(kj::mv(e)); }
+      };
+      ErrH errH;
+      kj::TaskSet tasks26(errH);
+      auto entered = kj::newPromiseAndFulfiller<void>();
+      auto done26 = kj::newPromiseAndFulfiller<void>();
+      src26.onReadAlarm = [&](const std::string&) {
+        if (entered.fulfiller->isWaiting()) entered.fulfiller->fulfill();
+      };
+      auto runWake26 = [](HintStore& st, AlarmSource& src, Term t,
+          kj::Own<kj::PromiseFulfiller<void>> done) -> kj::Promise<void> {
+        co_await wakeDue(st, src, SHARD_A, t, 1500, SHARD_COUNT);
+        done->fulfill();
+      };
+      tasks26.add(runWake26(*store26, src26, t4, kj::mv(done26.fulfiller)));
+      entered.promise.wait(wait);
+      KJ_REQUIRE(src26.heldReads.size() == 1 && src26.dbs[OBJ_1].firedCount == 0);
+
+      // Direct latest(): first HEAD sees NO `.deleted`; right before the second HEAD
+      // (own term), control plane plants `.deleted` AND removes term 4!
+      bool sawDeletedHead = false;
+      bool deletedAndRemovedTerm = false;
+      s3.onBeforeHead = [&](const std::string& headKey) {
+        if (headKey == nsDelKey) {
+          sawDeletedHead = true;
+        } else if (sawDeletedHead && !deletedAndRemovedTerm && headKey == t4TermKey) {
+          deletedAndRemovedTerm = true;
+          s3.objects[nsDelKey] = FORMAT_BODY;
+          s3.objects.erase(t4TermKey);
+        }
+      };
+      KJ_REQUIRE(!store26->latest(SHARD_A, t4).wait(wait));
+      s3.onBeforeHead = nullptr;
+      KJ_REQUIRE(sawDeletedHead && deletedAndRemovedTerm);
+      KJ_REQUIRE(rev26->isRevoked(SHARD_A, t4),
+          "direct latest() finding acquired term absent must revoke term on shared registry (§10)");
+
+      // Resume paused dispatch -> MUST NOT fire because shared registry revoked term 4!
+      src26.releaseAllReads();
+      done26.promise.wait(wait);
+      KJ_REQUIRE(src26.dbs[OBJ_1].opens == 1);
+      KJ_REQUIRE(src26.dbs[OBJ_1].firedCount == 0,
+          "paused dispatch for acquired term must stop after direct latest() found term removed");
+
+      // Clean up planted `.deleted` mark for subsequent subtests on NS_A.
+      s3.objects.erase(nsDelKey);
+    }
 
     // Acquired-authority revocation: if an already-owned term 3 vanishes from bucket during
     // reconcileHints, reconcileHints revokes term 3 on the shared registry and notifies source!

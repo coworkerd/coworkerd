@@ -213,6 +213,14 @@ public:
   }
 
   kj::Promise<bool> latest(Shard shard, Term term) override {
+    co_return co_await checkLatest(std::move(shard), term, /*revokeIfOwnTermAbsent=*/true);
+  }
+
+  kj::Promise<bool> probeCandidateLatest(Shard shard, Term term) override {
+    co_return co_await checkLatest(std::move(shard), term, /*revokeIfOwnTermAbsent=*/false);
+  }
+
+  kj::Promise<bool> checkLatest(Shard shard, Term term, bool revokeIfOwnTermAbsent) {
     validateShard(shard);
     validateReadTerm(term);
     if (co_await store.exists(state::key(state::NamespaceKey{shard.namespaceId, true}))) {
@@ -221,10 +229,13 @@ public:
     }
     const auto ownKey = key(EpochKey{shard, term.number, EpochKey::TERM});
     if (!co_await store.exists(ownKey)) {
-      // An absent term on a direct candidate probe (e.g., before a delayed
-      // create lands and opens) must NOT permanently revoke that term; acquired
-      // owners revoke their authority on a negative latest() check in their own
-      // authority-bearing paths (§§6.1, 10).
+      // Section 10: for an acquired term (`latest()`), a missing term file is
+      // equivalent to finding a newer term and must revoke `term` immediately
+      // on the shared registry so paused dispatches stop. Candidate probes
+      // (`probeCandidateLatest()`) return false without revoking the uncreated term.
+      if (revokeIfOwnTermAbsent) {
+        revocations->revokeTerm(shard, term);
+      }
       co_return false;
     }
 
@@ -647,6 +658,10 @@ bool NamespaceRevocations::isRevoked(const Shard& shard, Term term) const {
   std::lock_guard lock(mutex);
   return deletedNamespaces.contains(shard.namespaceId) ||
       revokedTerms.contains(std::make_tuple(shard.namespaceId, shard.number, term.generation, term.number));
+}
+
+kj::Promise<bool> HintStore::probeCandidateLatest(Shard shard, Term term) {
+  return latest(std::move(shard), term);
 }
 
 kj::Promise<ObjectListingPage> HintStore::listObject(Shard shard, std::string,

@@ -38,7 +38,14 @@ public:
   virtual ~HintStore() = default;
   virtual kj::Promise<void> createOnce(AlarmHint) = 0;
   virtual kj::Promise<ObjectListingPage> list(Shard, std::string continuation) = 0;
+  // Confirms that an acquired term is still latest in a live namespace (§§6.1, 10, 11).
+  // Revokes the namespace on `.deleted`, and revokes `term` on the shared registry
+  // whenever a higher term exists OR the acquired term is absent from the bucket (§10).
   virtual kj::Promise<bool> latest(Shard, Term) = 0;
+  // Candidate-term probe before a term's create has landed (§6.1): revokes on
+  // `.deleted` or a strictly higher term, but returns false WITHOUT revoking
+  // `term` when `term` itself is not yet present. Default delegates to latest().
+  virtual kj::Promise<bool> probeCandidateLatest(Shard, Term);
   virtual kj::Promise<void> remove(AlarmHint) = 0;
   // Optional object-scoped listing to avoid rescanning the entire shard during
   // per-object reconciliation. Default delegates to list(shard, continuation).
