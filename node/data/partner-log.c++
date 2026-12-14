@@ -938,6 +938,16 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
     co_await drain({}, now, io.diskFull(), true);
   }
 
+  bool draining(const Shard& shard, Term term) const {
+    auto it = streams.lower_bound(StreamId{{{shard.namespaceId, ""}, 0}, shard.number, term});
+    while (it != streams.end()) {
+      auto& [id, stream] = *it++;
+      if (id.term != term || id.scope() != shard) break;
+      if (stream.uploading || stream.trimming || stream.discarding) return true;
+    }
+    return false;
+  }
+
   void discoverFenced() {
     // A restarted departure has no in-memory retry keys. A fence and
     // retained frames are the durable work list. Look past a stalled
@@ -951,7 +961,9 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
         auto& pos = entry.durable;
         Shard shard{pos.database.object.namespaceId, pos.shard};
         auto key = fence(shard, pos.term);
-        if (!unfinished.contains(key) && io.fenced(shard, pos.term))
+        // A scoped drain starts at its first row. Even a later database
+        // of A must not reserve the last slot to join A's stalled create.
+        if (!unfinished.contains(key) && !draining(shard, pos.term) && io.fenced(shard, pos.term))
           tasks.add(requestFinish(shard, pos.term));
       }
       // Save the exact continuation even if this batch had no fences.

@@ -1006,6 +1006,36 @@ void restartedScopedRetry(kj::WaitScope& wait) {
   KJ_REQUIRE(io.bucket.size() == 2 && io.durable.empty());
 }
 
+void oneDiscoverySlot(kj::WaitScope& wait) {
+  for (bool sibling : {false, true}) {
+    Fake io;
+    io.pageSizeLimit = 1;
+    io.closed = true;
+    io.fences = {{shard, old}, {tenantB, old}};
+    auto object = onShard(tenantB.number);
+    object.namespaceId = tenantB.namespaceId;
+    Record b{1, {object, 0}, old, tenantB.number};
+    for (auto& r : {Record{1}, Record{1, facet}, b}) {
+      if (r.database == facet && !sibling) continue;
+      io.save({r.database, r.shardNumber, old, 1, 0, r.post, {100, pageSize, r.frames}});
+    }
+    PartnerLimits limits;
+    limits.pendingScopes = 1;
+    PartnerLog log("peer", io, 30000, io.limit, io, limits);
+    io.create.hold = true;
+    auto leaving = log.leavePermanently();
+    KJ_REQUIRE(!leaving.poll(wait) && io.create.waiting.size() == 1 && io.attempts.front().database == db);
+    io.create.hold = false;
+    log.tick(1).wait(wait);
+    wait.poll();
+    KJ_REQUIRE(io.bucket.size() == 1 && io.bucket.front().first.database == b.database);
+    KJ_REQUIRE(!leaving.poll(wait) && io.scopedVisits == 1 && !log.activity().pendingScopes);
+    io.create.release();
+    leaving.wait(wait);
+    KJ_REQUIRE(io.durable.empty() && io.fenceCalls == 0 && io.bucket.size() == 2u + sibling);
+  }
+}
+
 void resumeBeyondFirstBatch(kj::WaitScope& wait) {
   Fake io;
   io.pageSizeLimit = 3;
@@ -3192,6 +3222,7 @@ int main() {
   departureFences(wait);
   retryLostHintDuringDeparture(wait);
   restartedScopedRetry(wait);
+  oneDiscoverySlot(wait);
   resumeBeyondFirstBatch(wait);
   boundedScopes(wait);
   canceledFinish(wait);
