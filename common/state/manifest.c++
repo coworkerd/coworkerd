@@ -315,7 +315,14 @@ std::string objectJson(Value v, bool nullable) {
   return canonicalJson(v);
 }
 
-struct OverBudget {};
+// The text list includes its terminating NUL. Even with a raised manifest
+// budget, a larger string would fail when the revision was read back.
+constexpr bool fitsText(size_t bytes) { return bytes <= capnp::MAX_TEXT_SIZE; }
+static_assert(fitsText(536870910) && !fitsText(536870911));
+
+struct OverBudget: std::length_error {
+  OverBudget(): std::length_error("encoded tenant state too large") {}
+};
 
 struct Encoder {
   std::string out;
@@ -325,6 +332,7 @@ struct Encoder {
     if (out.size() > limit || n > limit - out.size()) throw OverBudget{};
   }
   void write(std::string_view s) {
+    if (!fitsText(s.size())) throw OverBudget{};
     room(s.size());
     checkUtf8(s);
     out += '"';
@@ -471,6 +479,7 @@ bool validSecret(const SecretIdentity& id) {
 }
 
 size_t binarySize(const std::string& base64) {
+  if (!fitsText(base64.size())) throw OverBudget{};
   auto data = kj::decodeBase64(kj::arrayPtr(base64.data(), base64.size()));
   require(!data.hadErrors && base64.find('\0') == base64.npos &&
       kj::encodeBase64(data.asPtr()) == base64.c_str());
@@ -479,7 +488,7 @@ size_t binarySize(const std::string& base64) {
 
 void checkNamespace(const ManifestNamespace& entry, uint64_t revision) {
   key(NamespaceKey{entry.id, false});
-  require(entry.createdRevision && entry.createdRevision <= revision && entry.shards);
+  require(entry.createdRevision && entry.createdRevision <= revision && entry.shards == 1024);
   require(entry.status == "active" || entry.status == "deleting" || entry.status == "restoring");
 }
 
@@ -586,10 +595,17 @@ uint64_t sealedBytes(const SealedSecret& s) {
   return nonce + body;
 }
 
-// The existing EVP seal takes a signed int length. Check the conversion
-// before constructing a string or passing the bytes to the cipher.
-static constexpr bool fitsSeal(size_t bytes) { return bytes <= INT_MAX; }
-static_assert(fitsSeal(INT_MAX) && !fitsSeal(size_t(INT_MAX) + 1));
+// EVP takes a signed length. KJ takes and returns signed lengths for
+// base64. Each full or partial group of three bytes including the tag
+// needs four characters, all in one readable manifest text field.
+static constexpr bool fitsSeal(size_t bytes, size_t textLimit = capnp::MAX_TEXT_SIZE) {
+  constexpr size_t tag = 16;
+  const auto groups = std::min<size_t>(textLimit, INT_MAX) / 4;
+  return groups * 3 >= tag && bytes <= groups * 3 - tag;
+}
+static_assert(fitsSeal(1610612717, INT_MAX) && !fitsSeal(1610612718, INT_MAX));
+static_assert(!fitsSeal(1610612720, SIZE_MAX));
+static_assert(fitsSeal(402653165) && !fitsSeal(402653166));
 
 SealedSecret seal(const SecretsKey& key, const SecretIdentity& id, std::string_view plaintext, uint64_t now) {
   require(validSecret(id) && hex(key.fingerprint(), 12) && fitsSeal(plaintext.size()));
@@ -597,7 +613,8 @@ SealedSecret seal(const SecretsKey& key, const SecretIdentity& id, std::string_v
 }
 
 std::optional<std::string> open(std::span<const SecretsKey> keys, const SecretIdentity& id, const SealedSecret& s) {
-  if (!validSecret(id) || !hex(s.keyFingerprint, 12)) return std::nullopt;
+  if (!validSecret(id) || !hex(s.keyFingerprint, 12) ||
+      !fitsText(s.value.nonce.size()) || !fitsText(s.value.ciphertext.size())) return std::nullopt;
   for (const auto& key: keys) {
     if (key.fingerprint() != s.keyFingerprint) continue;
     if (auto plain = key.open(secretAad(id.tenantId, id.worker, id.name), s.value)) return plain;
@@ -712,6 +729,28 @@ std::string packageBytes(const PackageContents& contents) {
   return "{\"format\":" + std::to_string(OBJECT_FORMAT) + ",\"directory\":" + packageJson(contents) + '}';
 }
 
+// The only numeric tokens in a directory are its format and file sizes.
+// The JSON reader uses doubles. Check the original integer tokens before
+// passing the decoded directory on, so e.g. 2^53 + 1 cannot become 2^53.
+void checkDirectoryNumbers(std::string_view bytes) {
+  bool quoted = false;
+  for (size_t i = 0; i < bytes.size(); ++i) {
+    auto c = bytes[i];
+    if (quoted && c == '\\') ++i;
+    else if (c == '"') quoted = !quoted;
+    else if (!quoted && (c == '-' || (c >= '0' && c <= '9'))) {
+      auto end = bytes.find_first_of(" \t\r\n,]}", i);
+      require(end != bytes.npos);
+      uint64_t n;
+      auto [p, ec] = std::from_chars(bytes.data() + i, bytes.data() + end, n);
+      require(ec == std::errc{} && p == bytes.data() + end);
+      double decoded = static_cast<double>(n);
+      require(decoded < 0x1p64 && static_cast<uint64_t>(decoded) == n);
+      i = end - 1;
+    }
+  }
+}
+
 PackageContents parseDirectory(std::string_view bytes, const AssetLimits& limits) {
   return parse(bytes, [&](Value root) {
     // The hash covers the original bytes. Equivalent JSON spelling is
@@ -724,7 +763,16 @@ PackageContents parseDirectory(std::string_view bytes, const AssetLimits& limits
     for (auto f: data.getObject()) {
       if (f.getName() == "assets") require(f.getValue().isArray());
     }
-    return readPackage(json::encodeCompact(data), limits);
+    checkDirectoryNumbers(bytes);
+    auto result = readPackage(json::encodeCompact(data), limits);
+    // Compare in integer space even when a limit itself rounds up as a
+    // double. Subtraction also catches a wrapped aggregate.
+    auto remaining = limits.maxTotalBytes;
+    for (auto& a: result.assets) {
+      require(a.bytes <= limits.maxFileBytes && a.bytes <= remaining);
+      remaining -= a.bytes;
+    }
+    return result;
   });
 }
 

@@ -112,10 +112,11 @@ as `null`. Each field occurs once.
 | Restore | `sourceNamespaceId`, `requested` (signed Unix milliseconds or a bookmark), `resolved` (position). Both positions have `objectId`, `database` (32-bit), `through`, `checksum` |
 | Definition | `format`, `workerId` (tenant id and Worker name joined by a slash), `versionId`, `compatibilityDate`, `compatibilityFlags`, `mainModule`, `package` (directory hash), `bindings`, `variables`, `assets`, `assetsNotFoundHandling`, `assetsRunWorkerFirst`, `assetsRunWorkerFirstRules`, `secrets` (names), `durableObjects`, `declaredClasses`, `deletedClasses`, `renamedClasses`, optional 32-bit `subrequestLimit` |
 | Definition lists | Bindings have `name`, `workerId`, `entrypoint`, `assets`. Variables have `name`, `type`, `value`. Durable Object bindings have `binding`, `className`, `database`. Renames have `from`, `to` in migration order. Other lists sort by name or value |
-| Package | `format`, `directory` with `modules` sorted by `name` (`bytes`, `name`, `sha256`, `type`) and, when present, `assets` sorted by `path` (`bytes`, `contentType`, `path`, `sha256`). Byte counts are JSON numbers. A single file also uses a package |
+| Package | `format`, `directory` with `modules` sorted by `name` (`bytes`, `name`, `sha256`, `type`) and, when present, `assets` sorted by `path` (`bytes`, `contentType`, `path`, `sha256`). Byte counts are unsigned decimal integers written as JSON numbers. A single file also uses a package |
 
 The tenant and its namespaces are either `active` or `deleting`. A database may also be `restoring`.
-Namespace ids are unique across the tenant's classes and databases. Each has a positive shard count.
+Namespace ids are unique across the tenant's classes and databases. In 0.7 each has exactly 1,024 shards.
+A different count requires a must-understand feature (see `durable-data-format.md`, sections 6 and 9).
 Creation and upload revisions are positive and no later than the manifest revision. A restore points
 to a different source namespace. Its resolved commit is positive. A requested bookmark must match
 the resolved object, database, commit and checksum exactly.
@@ -131,11 +132,17 @@ the root, leaving 71 for `deletion` and 70 for `outbound.params`. Both objects r
 names and NUL in names. A reader hashes the original definition and directory bytes, so equivalent JSON
 escapes can have different hashes. All fields of these objects must be understood. Directory strings
 exclude NUL. Modules and static files are raw bytes. Upload limits apply when creating a package.
-Lowering an asset limit leaves retained packages readable.
+Lowering an asset limit leaves retained packages readable. Directory counts must round-trip through the
+JSON reader's binary64 numbers exactly. The reader rejects a count that would round to a different integer
+and an asset total that would overflow 64 bits.
 
-The sealed byte quota counts nonce, ciphertext and tag before base64. The sealing API takes at most
-`INT_MAX` plaintext bytes per value. The manifest limit counts every encoded byte, including JSON quoting
-and base64 expansion. Writers can reserve space below that limit for required edits such as marking
+The sealed byte quota counts nonce, ciphertext and tag before base64. Each decoded text field holds
+at most 536,870,910 bytes. The base64 encoder has a signed 32-bit length. Its output must also fit one
+text field. With a 16-byte tag and four characters per group of up to three bytes, this allows at most
+402,653,165 plaintext bytes per value before applying quotas.
+
+The manifest limit counts every encoded byte, including JSON quoting and base64 expansion.
+Writers can reserve space below that limit for required edits such as marking
 a tenant for deletion. Readers need a byte budget large enough for every retained revision, even after
 the write limit falls. Both budgets default to 8 MiB.
 

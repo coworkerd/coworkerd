@@ -199,7 +199,7 @@ void roundTrip() {
   w.secrets["CONFIG"] = seal(freshKey(), {"org", "site", "CONFIG"}, "test value", UINT64_MAX);
   w.namespaces["Cart"] = {std::string(64, 'c'), 1, "deleting", 1024};
   auto& db = m.databases["copy"];
-  db = {{std::string(64, 'd'), 2, "restoring", 1}, RestoreIntent{std::string(64, 'e'), INT64_MIN,
+  db = {{std::string(64, 'd'), 2, "restoring", 1024}, RestoreIntent{std::string(64, 'e'), INT64_MIN,
       {std::string(64, 'f'), UINT32_MAX, UINT64_MAX, 77}}};
   auto bytes = encodeManifest(m, {});
   auto decoded = decodeManifest(bytes, m.tenantId, m.revision);
@@ -317,17 +317,25 @@ void invalidEntries() {
   w.active = ManifestPointer{"unknown", std::string(64, 'a'), {}};
   refuse("missing active label");
   w.active.reset();
-  w.namespaces["Cart"] = {std::string(64, 'a'), 1, "active", 1};
+  w.namespaces["Cart"] = {std::string(64, 'a'), 1, "active", 1024};
   auto& db = m.databases["copy"];
-  db = {{std::string(64, 'a'), 1, "active", 1}, {}};
+  db = {{std::string(64, 'a'), 1, "active", 1024}, {}};
   refuse("duplicate namespace id");
   db.id = std::string(64, 'b');
   db.createdRevision = 2;
   refuse("future namespace");
   db.createdRevision = 1;
-  db.shards = 0;
-  refuse("zero shards");
-  db.shards = 1;
+  auto stored = encodeManifest(m, {});
+  for (unsigned count: {0, 1, 1023, 1025}) {
+    db.shards = count;
+    refuse("unsupported database shard count");
+    db.shards = 1024;
+    w.namespaces["Cart"].shards = count;
+    refuse("unsupported class shard count");
+    w.namespaces["Cart"].shards = 1024;
+    auto wrong = replace(stored, R"("shards":1024)", R"("shards":)" + std::to_string(count));
+    refuses([&] { decodeManifest(wrong, "org", 1); }, "read unsupported shard count");
+  }
   db.status = "restoring";
   RestorePosition bookmark{std::string(64, 'f'), 0, 12, 64};
   db.restore = RestoreIntent{std::string(64, 'd'), bookmark, bookmark};
@@ -617,6 +625,45 @@ void sharedContent() {
       "shared directory or leaf fetched repeatedly");
 }
 
+void directorySizes() {
+  const auto perFile = "COWORKERD_ASSET_MAX_FILE_BYTES";
+  const auto total = "COWORKERD_ASSET_MAX_TOTAL_BYTES";
+  std::map<std::string, std::optional<std::string>> saved;
+  for (auto name: {perFile, total}) {
+    auto& old = saved[name];
+    if (auto value = getenv(name)) old = value;
+  }
+  KJ_DEFER(for (auto& [name, old]: saved) {
+    if (old) setenv(name.c_str(), old->c_str(), 1);
+    else unsetenv(name.c_str());
+  });
+  auto limits = [&](uint64_t fileBytes, uint64_t totalBytes) {
+    check(setenv(perFile, std::to_string(fileBytes).c_str(), 1) == 0 &&
+        setenv(total, std::to_string(totalBytes).c_str(), 1) == 0, "set asset byte limits");
+  };
+  constexpr uint64_t exact = uint64_t{1} << 53;
+  limits(exact, exact);
+  PackageContents p;
+  p.assets = {{"/quoted\"123", sha256Hex(""), "text/plain", exact}};
+  auto dir = package("org", p);
+  check(readDirectory(dir).assets.at(0).bytes == exact, "lost exact asset size");
+  auto& count = p.assets[0].bytes;
+  ++count;
+  refuses([&] { package("org", p); }, "rounded down an asset above the limit");
+  auto loss = replace(dir.bytes, std::to_string(exact), std::to_string(count));
+  dir.bytes = loss;
+  dir.key.hash = sha256Hex(loss);
+  check(!verifyContent(dir), "accepted a rounded size from storage");
+  limits(exact + 3, UINT64_MAX);
+  count = exact + 4;
+  refuses([&] { package("org", p); }, "rounded up an asset limit");
+  limits(UINT64_MAX, UINT64_MAX);
+  count = uint64_t{1} << 63;
+  check(readDirectory(package("org", p)).assetBytes == count, "lost a large exact count");
+  p.assets.push_back({"/second", sha256Hex(""), "text/plain", count});
+  refuses([&] { package("org", p); }, "asset byte sum overflowed");
+}
+
 void mismatches() {
   auto script = module("org", "test");
   PackageContents p{{{"entry", "esm", script.key.hash, 4}}};
@@ -771,6 +818,7 @@ int main() {
     bounds();
     content();
     sharedContent();
+    directorySizes();
     mismatches();
     publication();
     return 0;
