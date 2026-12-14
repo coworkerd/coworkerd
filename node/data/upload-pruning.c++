@@ -265,10 +265,20 @@ kj::Promise<FacetOpening> resolveFacetBeforeCut(FacetOpenStore& store, Database 
   KJ_REQUIRE(db.number, "expected a numbered facet");
   const auto prefix = facetIntentPrefix(db);
   auto check = [&] { KJ_REQUIRE(store.leaseValid(term), "facet lease lost"); };
+  auto deletion = [&]() -> std::optional<FacetIntentKey>& {
+    auto [firstTerm, slot] = store.facetOwnership(db);
+    KJ_REQUIRE(firstTerm.generation && firstTerm.number && firstTerm <= term,
+        "invalid start of shard ownership");
+    KJ_REQUIRE(!slot || (slot->database == db && slot->term <= term), "unrelated deletion decision");
+    // A different owner can have admitted writes while we were away.
+    // Only decisions from this uninterrupted ownership still bind us.
+    if (slot && slot->term < firstTerm) slot.reset();
+    return slot;
+  };
   check();
   // A previous attempt can still create its request after an empty
   // probe. A newly visible older cut cannot reverse that decision.
-  if (store.finishingFacetDeletion(db)) {
+  if (deletion()) {
     if (!(co_await store.facetDeleted({db, true}))) {
       co_await sealFacet(store, store, db, term);
     }
@@ -323,7 +333,7 @@ kj::Promise<FacetOpening> resolveFacetBeforeCut(FacetOpenStore& store, Database 
       token = std::move(page.nextToken);
     } while (!token.empty());
     if (!excluded) {
-      store.rememberFacetDeletion({db, term});
+      deletion() = FacetIntentKey{db, term};
       co_await sealFacet(store, store, db, term);
       check();
       co_return FacetOpening::DELETED;
