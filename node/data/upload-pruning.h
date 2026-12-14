@@ -86,4 +86,26 @@ kj::Promise<void> removeFacet(PruningContext);
 // cut, open the number or delete the directory.
 kj::Promise<void> removeExcludedFacetIntent(PruningContext, FacetIntentKey, File boundary);
 
+// The opener has no uploader yet. List exact, ungrouped keys with their
+// full prefixes. Each marker operation is one conditional create or probe.
+class FacetOpenStore {
+public:
+  virtual ~FacetOpenStore() = default;
+  virtual kj::Promise<ObjectListingPage> listFacetIntents(Database, std::string continuation) = 0;
+  virtual kj::Promise<bool> facetDeleted(FacetKey) = 0;
+  virtual kj::Promise<ObjectListingPage> list(Database, std::string continuation) = 0;
+  virtual kj::Promise<CreateResult> markFacetIntent(FacetIntentKey) = 0;
+  virtual kj::Promise<bool> facetIntentPresent(FacetIntentKey) = 0;
+  virtual kj::Promise<CreateResult> markFacetDeleted(FacetKey) = 0;
+  virtual bool leaseValid(Term) const = 0;
+  virtual kj::Promise<bool> latest(Term) = 0;
+};
+
+// Call before choosing the first cut, including a cold size lookup (§2.1).
+// A failure or DELETED keeps the number closed. MAY_CHOOSE_CUT still
+// requires the normal verified open and answered cut before admission.
+// Once a cut is sent, keep that decision and the exact name on retries.
+enum class FacetOpening { MAY_CHOOSE_CUT, DELETED };
+kj::Promise<FacetOpening> resolveFacetBeforeCut(FacetOpenStore&, Database, Term);
+
 }  // namespace coworkerd::data
