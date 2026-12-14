@@ -212,11 +212,11 @@ kj::Promise<void> drainAndReleaseOneTerm(LeavingIO& io, const Member& self, Term
   }
 }
 
-// Drains one retained unuploaded owner log from a prior crashed or superseded
-// term belonging to `self` (§§6.3 step 4, 6.4). Publishes hints before uploading
-// logs, and writes a release marker ONLY if the term is still highest or is a
-// sole-holder term superseded by a different node (never writing an extra release
-// on a term superseded uninterruptedly by `self`'s own higher term, §6.1).
+// Drains one retained owner term (unuploaded logs OR an unsettled release
+// obligation from a prior crashed/superseded term, §§6.3 step 4, 6.4).
+// Publishes hints before uploading logs, and retries on `releaseIfHighest == false`
+// by re-reading `latest()` so a concurrent successor on a sole-holder term
+// receives `releasePrevious` instead of waiting indefinitely.
 kj::Promise<void> drainRetainedOwnerLogOneTerm(LeavingIO& io, const Member& self, TermRecord term) {
   validateOwnedTerm(term, self.nodeId);
   if (co_await io.isRetired(self.nodeId)) {
@@ -232,27 +232,76 @@ kj::Promise<void> drainRetainedOwnerLogOneTerm(LeavingIO& io, const Member& self
   requireLeaseValid(io, "uploadAll for retained owner log");
   co_await io.uploadAll(term);
 
-  const auto bucketLatest = co_await io.latest(term.shard);
-  requireLeaseValid(io, "post-latest check for retained owner log");
-  if (!bucketLatest) {
-    co_await io.reclaimDeletedNamespace(term.shard.namespaceId);
+  constexpr size_t MAX_RETAINED_RELEASE_RETRIES = 16;
+  for (size_t attempt = 0; attempt < MAX_RETAINED_RELEASE_RETRIES; ++attempt) {
+    if (!co_await io.namespaceActive(term.shard.namespaceId)) {
+      co_await io.reclaimDeletedNamespace(term.shard.namespaceId);
+      co_return;
+    }
+    const auto bucketLatest = co_await io.latest(term.shard);
+    requireLeaseValid(io, "post-latest check for retained owner log");
+    if (!bucketLatest) {
+      co_await io.reclaimDeletedNamespace(term.shard.namespaceId);
+      co_return;
+    }
+    if (bucketLatest->number == term.number && bucketLatest->owner.nodeId == self.nodeId) {
+      if (co_await io.isRetired(self.nodeId)) {
+        throw std::invalid_argument("retired node must never release retained owner term");
+      }
+      requireLeaseValid(io, "releaseIfHighest for retained owner log");
+      if (co_await io.releaseIfHighest(Release{term.shard, term.number, term.owner})) {
+        co_return;
+      }
+      // Concurrent createTerm landed between latest() and releaseIfHighest():
+      // re-read latest() so a superseding successor on a sole-holder term gets
+      // releasePrevious rather than waiting forever (§6.3).
+      continue;
+    }
+    if (bucketLatest->number > term.number &&
+        bucketLatest->owner.nodeId != self.nodeId &&
+        term.partners.empty()) {
+      if (co_await io.isRetired(self.nodeId)) {
+        throw std::invalid_argument("retired node must never release retained sole-holder term");
+      }
+      requireLeaseValid(io, "releasePrevious for retained sole-holder log");
+      co_await io.releasePrevious(Release{term.shard, term.number, term.owner});
+    }
     co_return;
   }
-  if (bucketLatest->number == term.number && bucketLatest->owner.nodeId == self.nodeId) {
-    if (co_await io.isRetired(self.nodeId)) {
-      throw std::invalid_argument("retired node must never release retained owner term");
+  throw std::runtime_error("retained owner term release did not converge after concurrent create");
+}
+
+// Drains partner-held term records in bounded pages during permanent departure,
+// checking namespace deletion directly (reclaiming deleted namespaces locally)
+// and publishing partner due-now alarm hints strictly BEFORE uploading partner
+// logs (§§4.1, 10, 11, ruling 29).
+kj::Promise<void> drainPartnerRecordsForDeparture(LeavingIO& io, const Member& self) {
+  std::string cursor;
+  CursorCycleGuard guard("partner terms pagination");
+  while (true) {
+    auto page = co_await io.partnerTermsPage(cursor, OWNED_DRAIN_BATCH_SIZE);
+    guard.observe(page.nextCursor);
+    for (const auto& term : page.terms) {
+      if (co_await io.isRetired(self.nodeId)) {
+        throw std::invalid_argument("retired node must never upload partner records");
+      }
+      if (!co_await io.namespaceActive(term.shard.namespaceId)) {
+        co_await io.reclaimDeletedNamespace(term.shard.namespaceId);
+        continue;
+      }
+      requireLeaseValid(io, "publishPartnerHintsBeforeUpload during permanent departure");
+      co_await io.publishPartnerHintsBeforeUpload(term);
+      requireLeaseValid(io, "uploadPartnerTermRecords during permanent departure");
+      co_await io.uploadPartnerTermRecords(term);
     }
-    requireLeaseValid(io, "releaseIfHighest for retained owner log");
-    (void)co_await io.releaseIfHighest(Release{term.shard, term.number, term.owner});
-  } else if (bucketLatest->number > term.number &&
-      bucketLatest->owner.nodeId != self.nodeId &&
-      term.partners.empty()) {
-    if (co_await io.isRetired(self.nodeId)) {
-      throw std::invalid_argument("retired node must never release retained sole-holder term");
-    }
-    requireLeaseValid(io, "releasePrevious for retained sole-holder log");
-    co_await io.releasePrevious(Release{term.shard, term.number, term.owner});
+    if (page.nextCursor.empty()) break;
+    cursor = std::move(page.nextCursor);
   }
+  if (co_await io.isRetired(self.nodeId)) {
+    throw std::invalid_argument("retired node must never upload partner records");
+  }
+  requireLeaseValid(io, "uploadPartnerRecords during permanent departure");
+  co_await io.uploadPartnerRecords();
 }
 
 // Drains ONLY post-exclusion owned terms from `ownedTermsPage()` in bounded
@@ -303,7 +352,7 @@ kj::Promise<void> runPermanentDeparture(LeavingIO& io, StopPlan plan) {
   // persisted and return without writing any post-retirement uploads/releases.
   if (co_await io.isRetired(self.nodeId)) {
     if (!io.ownershipExcludedDurably()) {
-      co_await io.excludeNewOwnershipAndSettleChanges();
+      co_await io.excludeNewOwnershipDurablyAndSettleChanges();
       if (!io.ownershipExcludedDurably()) {
         throw std::runtime_error("ownership exclusion must remain durable after retirement");
       }
@@ -320,28 +369,27 @@ kj::Promise<void> runPermanentDeparture(LeavingIO& io, StopPlan plan) {
   // Step 4: Durably exclude new shard ownership (persisted across crashes and
   // uncertain retirement replies!) and settle in-flight acquisitions/changes
   // BEFORE enumerating post-exclusion owned shards and retained owner logs (§6.4).
-  co_await io.excludeNewOwnershipAndSettleChanges();
+  co_await io.excludeNewOwnershipDurablyAndSettleChanges();
   if (!io.ownershipExcludedDurably()) {
     throw std::runtime_error("ownership exclusion must be persisted durably before retiring");
   }
 
-  // Step 5: Upload all records held as a partner for other owners.
-  if (co_await io.isRetired(self.nodeId)) {
-    co_return;
-  }
-  requireLeaseValid(io, "uploadPartnerRecords during permanent departure");
-  co_await io.uploadPartnerRecords();
+  // Step 5: Drain all records held as a partner for other owners (checking
+  // namespace deletion, publishing partner due-now alarm hints first, then uploading).
+  co_await drainPartnerRecordsForDeparture(io, self);
 
   // Step 6: Drain and release post-exclusion currently owned shards AND any
-  // retained unuploaded owner logs from prior crashed/superseded terms.
+  // retained owner logs / unsettled release obligations from prior terms.
   co_await drainOwnedForDeparture(io, self);
   co_await drainRetainedOwnerLogsForDeparture(io, self);
 
   // Step 7: Only after durable admission closure, durable ownership exclusion,
-  // settlement, all uploads, and all releases succeed, create the retirement record.
+  // settlement, all uploads, and all releases succeed, recheck identity & lease
+  // and create the retirement record.
   if (!io.partnerAdmissionClosed() || !io.ownershipExcludedDurably()) {
     throw std::runtime_error("durable closure and ownership exclusion must hold at retirement");
   }
+  (void)requireSelfMatchingPlan(io, plan.member);
   requireLeaseValid(io, "retire during permanent departure");
   co_await io.retire(plan.member);
 }
@@ -384,6 +432,10 @@ kj::Promise<void> LeavingIO::excludeNewOwnershipAndSettleChanges() {
   throw std::logic_error("departure requires excluding new shard ownership and settling in-flight changes");
 }
 
+kj::Promise<void> LeavingIO::excludeNewOwnershipDurablyAndSettleChanges() {
+  throw std::logic_error("permanent departure requires durable ownership exclusion and settling in-flight changes");
+}
+
 bool LeavingIO::ownershipExcludedDurably() const { return false; }
 
 kj::Promise<OwnedTermPage> LeavingIO::ownedTermsPage(std::string, size_t) {
@@ -391,7 +443,19 @@ kj::Promise<OwnedTermPage> LeavingIO::ownedTermsPage(std::string, size_t) {
 }
 
 kj::Promise<OwnedTermPage> LeavingIO::retainedOwnerLogsPage(std::string, size_t) {
-  throw std::logic_error("departure requires enumerating retained unuploaded owner logs");
+  throw std::logic_error("departure requires enumerating retained owner logs and release obligations");
+}
+
+kj::Promise<OwnedTermPage> LeavingIO::partnerTermsPage(std::string, size_t) {
+  throw std::logic_error("permanent departure requires enumerating partner-held term logs");
+}
+
+kj::Promise<void> LeavingIO::publishPartnerHintsBeforeUpload(TermRecord) {
+  throw std::logic_error("permanent departure requires publishing partner alarm hints before upload");
+}
+
+kj::Promise<void> LeavingIO::uploadPartnerTermRecords(TermRecord) {
+  throw std::logic_error("permanent departure requires uploading partner term records");
 }
 
 bool restartProtected(uint64_t nowUnixMs, uint64_t backByUnixMs) {
@@ -497,6 +561,10 @@ kj::Promise<void> leave(LeavingIO& io, StopPlan plan) {
           ? std::numeric_limits<uint64_t>::max()
           : now + DEFAULT_RESTART_WINDOW_MS;
     }
+    // Recheck node identity (including nodeEpoch) and lease validity immediately
+    // before marking restart so an epoch change during the isRetired() await
+    // cannot mark an obsolete epoch (§6.4).
+    (void)requireSelfMatchingPlan(io, plan.member);
     requireLeaseValid(io, "markRestart");
     // Publish restart protection mark first, notify owners as a partner, and
     // stop local confirmations without releasing any shard or retiring.
@@ -549,6 +617,22 @@ kj::Promise<void> leavePermanently(PermanentDepartureIO& io, StopPlan plan) {
 
 PartnerTracker::PartnerTracker(uint64_t startMonotonicMs) : trackingStartMs(startMonotonicMs) {}
 
+void PartnerTracker::recordAvailabilityTransition(const std::string& nodeId,
+    bool becameAvailable, bool isFreshStop) {
+  if (!stopHistory.empty() || isFreshStop) {
+    stopHistory.push_back(StopTransition{nodeId, becameAvailable, isFreshStop});
+  }
+}
+
+void PartnerTracker::maybeCompactStopHistory() {
+  if (stopHistory.empty()) return;
+  for (const auto& [_, st] : peers) {
+    if (st.announcedStop || !st.reachable) return;
+  }
+  baseAvailableAtFirstStop.clear();
+  stopHistory.clear();
+}
+
 void PartnerTracker::onReachability(const std::string& nodeId, bool reachable,
     uint64_t nowMonotonicMs, uint64_t memberEpoch) {
   if (memberEpoch == 0) {
@@ -566,50 +650,48 @@ void PartnerTracker::onReachability(const std::string& nodeId, bool reachable,
     it->second.announcedStop = false;
     it->second.memberEpoch = memberEpoch;
     it->second.stopEpoch = 0;
-    it->second.stopSeq = 0;
     if (!reachable && priorUnobserved) {
       // Explicit unreachable observation for a peer already observed missing:
-      // preserve uninterrupted silence start time and keep stateChangeSeq == 0 (§6.3).
+      // preserve uninterrupted silence start time (§6.3).
       it->second.unchangedSinceMs = std::min(*priorUnobserved, nowMonotonicMs);
-      it->second.stateChangeSeq = 0;
     } else {
       it->second.unchangedSinceMs = nowMonotonicMs;
-      it->second.stateChangeSeq = nextEventSeq++;
     }
+    if (reachable) {
+      recordAvailabilityTransition(nodeId, /*becameAvailable=*/true, /*isFreshStop=*/false);
+    }
+    maybeCompactStopHistory();
     return;
   }
   auto& st = it->second;
   if (memberEpoch < st.memberEpoch) {
     return;  // Ignore stale observation from an earlier epoch.
   }
+  const bool wasAvailable = st.reachable && !st.announcedStop;
   if (memberEpoch != st.memberEpoch) {
     // New membership epoch observed: clear prior epoch's stopping notice.
     // Start a fresh reachability stability window on reachable connections,
-    // while preserving an uninterrupted silence timer if still unreachable.
-    const bool wasUnreachable = !st.reachable && !st.announcedStop;
+    // while preserving an uninterrupted silence timer whenever the peer was
+    // ALREADY unreachable (even if its prior epoch had announced restart, §6.3).
+    const bool wasUnreachable = !st.reachable;
     st.memberEpoch = memberEpoch;
     st.announcedStop = false;
     st.stopEpoch = 0;
-    st.stopSeq = 0;
     if (!reachable && wasUnreachable) {
       st.reachable = false;
     } else {
       st.reachable = reachable;
       st.unchangedSinceMs = nowMonotonicMs;
-      st.stateChangeSeq = nextEventSeq++;
     }
-    return;
-  }
-  if (st.reachable != reachable) {
+  } else if (st.reachable != reachable) {
     st.reachable = reachable;
     st.unchangedSinceMs = nowMonotonicMs;
-    st.stateChangeSeq = nextEventSeq++;
-    if (reachable) {
-      st.announcedStop = false;
-      st.stopEpoch = 0;
-      st.stopSeq = 0;
-    }
   }
+  const bool nowAvailable = st.reachable && !st.announcedStop;
+  if (nowAvailable != wasAvailable) {
+    recordAvailabilityTransition(nodeId, nowAvailable, /*isFreshStop=*/false);
+  }
+  maybeCompactStopHistory();
 }
 
 void PartnerTracker::onStoppingNotice(const std::string& nodeId, rpc::Stopping::Reader,
@@ -618,6 +700,28 @@ void PartnerTracker::onStoppingNotice(const std::string& nodeId, rpc::Stopping::
     throw std::invalid_argument("onStoppingNotice requires a positive memberEpoch");
   }
   unobservedSinceMs.erase(nodeId);
+
+  const auto existing = peers.find(nodeId);
+  if (existing != peers.end()) {
+    if (memberEpoch < existing->second.memberEpoch) {
+      return;  // Stale stopping notice from a superseded epoch.
+    }
+    // Duplicate notice for the same epoch must NOT record a fresh stop or start a change (§6.4).
+    if (memberEpoch == existing->second.memberEpoch && existing->second.announcedStop) {
+      return;
+    }
+  }
+
+  // Snapshot the pre-notice available peer set when starting a fresh stop timeline.
+  if (stopHistory.empty()) {
+    baseAvailableAtFirstStop.clear();
+    for (const auto& [id, st] : peers) {
+      if (st.reachable && !st.announcedStop) {
+        baseAvailableAtFirstStop.insert(id);
+      }
+    }
+  }
+
   auto [it, inserted] = peers.try_emplace(nodeId);
   if (inserted) {
     it->second.reachable = true;
@@ -625,27 +729,13 @@ void PartnerTracker::onStoppingNotice(const std::string& nodeId, rpc::Stopping::
     it->second.memberEpoch = memberEpoch;
     it->second.stopEpoch = memberEpoch;
     it->second.unchangedSinceMs = nowMonotonicMs;
-    it->second.stateChangeSeq = nextEventSeq++;
-    it->second.stopSeq = nextEventSeq++;
-    return;
-  }
-  auto& st = it->second;
-  if (memberEpoch < st.memberEpoch) {
-    return;  // Stale stopping notice from a superseded epoch.
-  }
-  if (memberEpoch > st.memberEpoch) {
+  } else {
+    auto& st = it->second;
     st.memberEpoch = memberEpoch;
     st.announcedStop = true;
     st.stopEpoch = memberEpoch;
-    st.stopSeq = nextEventSeq++;
-    return;
   }
-  // Duplicate notice for the same epoch must NOT update stopSeq or start a change (§6.4).
-  if (!st.announcedStop) {
-    st.announcedStop = true;
-    st.stopEpoch = memberEpoch;
-    st.stopSeq = nextEventSeq++;
-  }
+  recordAvailabilityTransition(nodeId, /*becameAvailable=*/false, /*isFreshStop=*/true);
 }
 
 void PartnerTracker::noteCommitPending(uint64_t) {
@@ -665,6 +755,12 @@ void PartnerTracker::pruneDepartedPeers(std::span<const Member> bucketMembers,
     if (!keep.contains(it->first)) it = unobservedSinceMs.erase(it);
     else ++it;
   }
+  for (auto it = baseAvailableAtFirstStop.begin(); it != baseAvailableAtFirstStop.end(); ) {
+    if (!keep.contains(*it)) it = baseAvailableAtFirstStop.erase(it);
+    else ++it;
+  }
+  std::erase_if(stopHistory, [&](const StopTransition& ev) { return !keep.contains(ev.nodeId); });
+  maybeCompactStopHistory();
 }
 
 size_t PartnerTracker::trackedPeerCount() const {
@@ -697,24 +793,12 @@ PartnerChange PartnerTracker::evaluate(const TermRecord& currentTerm,
 
   std::set<std::string> currentPartners(currentTerm.partners.begin(), currentTerm.partners.end());
 
-  struct PartnerEval {
-    bool reachable = false;
-    bool announcedStop = false;
-    bool longSilent = false;
-    uint64_t stateChangeSeq = 0;
-    uint64_t stopSeq = 0;
-  };
-  std::vector<PartnerEval> evals;
-  evals.reserve(currentTerm.partners.size());
-
   uint32_t available = 0;
   uint32_t longSilentCount = 0;
   uint32_t announcedStopCount = 0;
 
   for (const auto& partnerId : currentTerm.partners) {
-    PartnerEval pe{};
     const auto it = peers.find(partnerId);
-
     if (it == peers.end()) {
       // A partner with no established connection is NOT reachable (§6.3).
       // Anchor silence at first observation (never at 0 when constructed or
@@ -722,61 +806,54 @@ PartnerChange PartnerTracker::evaluate(const TermRecord& currentTerm,
       const uint64_t anchor = std::max(trackingStartMs, nowMonotonicMs);
       auto [uit, _] = unobservedSinceMs.try_emplace(partnerId, anchor);
       const uint64_t elapsed = nowMonotonicMs >= uit->second ? nowMonotonicMs - uit->second : 0;
-      pe.reachable = false;
-      pe.announcedStop = false;
-      pe.longSilent = elapsed > membershipLossMs;
-      pe.stateChangeSeq = 0;
+      if (elapsed > membershipLossMs) ++longSilentCount;
     } else {
       const auto& st = it->second;
       if (st.announcedStop) {
         // Prior or current epoch announced a stop (and no new epoch has connected):
         // exclude sender immediately.
-        pe.announcedStop = true;
-        pe.reachable = false;
-        pe.stopSeq = st.stopSeq;
-      } else {
-        pe.announcedStop = false;
-        pe.reachable = st.reachable;
-        pe.stateChangeSeq = st.stateChangeSeq;
+        ++announcedStopCount;
+      } else if (!st.reachable) {
         const uint64_t elapsed = nowMonotonicMs >= st.unchangedSinceMs
             ? nowMonotonicMs - st.unchangedSinceMs
             : 0;
-        pe.longSilent = !pe.reachable && elapsed > membershipLossMs;
+        if (elapsed > membershipLossMs) ++longSilentCount;
+      } else {
+        ++available;
       }
     }
-
-    if (pe.announcedStop) {
-      ++announcedStopCount;
-    } else if (!pe.reachable) {
-      if (pe.longSilent) ++longSilentCount;
-    } else {
-      ++available;
-    }
-    evals.push_back(pe);
   }
 
   // Rule 3 (announced stop, §6.4 & ruling 35):
-  // A fresh stop notice that leaves fewer than `confirmations` reachable partners
-  // at the time it arrives triggers immediate REPLACE even while idle (including
-  // when another partner was already silent/unreachable), and persists across
-  // retries while the decisive stop and shortage persist. A prior dispensable
-  // stop notice (where enough partners remained reachable when it arrived) does
-  // NOT turn a later unrelated disconnect into an idle change, and duplicate
-  // notices cannot start a change.
-  if (announcedStopCount > 0 && available < currentTerm.confirmations) {
-    for (const auto& s : evals) {
-      if (!s.announcedStop) continue;
-      size_t unavailableAtNotice = 0;
-      for (const auto& p : evals) {
-        if (p.announcedStop && p.stopSeq <= s.stopSeq) {
-          ++unavailableAtNotice;
-        } else if (!p.announcedStop && !p.reachable && p.stateChangeSeq < s.stopSeq) {
-          ++unavailableAtNotice;
-        }
+  // Replay chronological availability transitions for `currentTerm.partners`:
+  // - A fresh stop notice that leaves fewer than `confirmations` reachable
+  //   partners triggers immediate REPLACE even while idle, and that decisive
+  //   stop stays active across subsequent disconnects/recoveries until
+  //   reachable partners actually recover to `>= confirmations`!
+  // - A prior dispensable stop notice (leaving >= confirmations reachable)
+  //   does NOT turn a later disconnect into an idle change, and duplicate
+  //   notices are ignored.
+  if (!stopHistory.empty() && available < currentTerm.confirmations) {
+    std::set<std::string> replayAvail;
+    for (const auto& p : currentTerm.partners) {
+      if (baseAvailableAtFirstStop.contains(p)) replayAvail.insert(p);
+    }
+    bool decisiveStop = false;
+    for (const auto& ev : stopHistory) {
+      if (!currentPartners.contains(ev.nodeId)) continue;
+      if (ev.becameAvailable) {
+        replayAvail.insert(ev.nodeId);
+      } else {
+        replayAvail.erase(ev.nodeId);
       }
-      if ((evals.size() - unavailableAtNotice) < currentTerm.confirmations) {
-        return PartnerChange::REPLACE;
+      if (ev.isFreshStop && replayAvail.size() < currentTerm.confirmations) {
+        decisiveStop = true;
+      } else if (replayAvail.size() >= currentTerm.confirmations) {
+        decisiveStop = false;
       }
+    }
+    if (decisiveStop) {
+      return PartnerChange::REPLACE;
     }
   }
 
@@ -785,7 +862,7 @@ PartnerChange PartnerTracker::evaluate(const TermRecord& currentTerm,
   // strictly longer than membershipLossMs pushing remaining partners below confirmations.
   if (writesPending && available < currentTerm.confirmations &&
       longSilentCount > 0 &&
-      (evals.size() - longSilentCount - announcedStopCount) < currentTerm.confirmations) {
+      (currentTerm.partners.size() - longSilentCount - announcedStopCount) < currentTerm.confirmations) {
     return PartnerChange::REPLACE;
   }
 

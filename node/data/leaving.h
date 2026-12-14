@@ -10,6 +10,7 @@
 #include <functional>
 #include <map>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <vector>
@@ -69,19 +70,28 @@ public:
   virtual kj::Promise<void> reclaimDeletedNamespace(std::string namespaceId);
   virtual kj::Promise<void> publishHintsBeforeUpload(TermRecord term);
 
-  // Durable departure boundary (§§6.1, 6.4, docs/bucket-format.md §12):
-  // closes partner append admission durably across restarts, settles admitted
-  // appends, durably excludes new shard ownership (persisting through uncertain
-  // retirement) and settles in-flight changes, and pages BOTH post-exclusion
-  // currently owned terms AND any retained unuploaded owner logs from prior
-  // crashed/superseded terms in bounded batches. Every hook fails closed.
+  // Departure boundaries (§§4.1, 6.1, 6.3, 6.4, 10, 11, docs/bucket-format.md §12):
+  // - Temporary maintenance uses volatile `excludeNewOwnershipAndSettleChanges()`
+  //   so restarting the node on the same disk leaves its ID reusable for new terms.
+  // - Permanent departure closes partner append admission durably across restarts,
+  //   settles admitted appends, durably excludes new ownership via
+  //   `excludeNewOwnershipDurablyAndSettleChanges()` (persisting through uncertain
+  //   retirement replies), drains partner-held terms (filtering deleted namespaces
+  //   and publishing partner due-now alarm hints strictly before uploading logs),
+  //   and drains BOTH post-exclusion currently owned terms AND any retained owner
+  //   terms with unuploaded logs OR unsettled release obligations. Every hook
+  //   fails closed unless implemented.
   virtual kj::Promise<void> closePartnerAdmissionDurably();
   virtual bool partnerAdmissionClosed() const;
   virtual kj::Promise<void> settleAdmittedAppends();
   virtual kj::Promise<void> excludeNewOwnershipAndSettleChanges();
+  virtual kj::Promise<void> excludeNewOwnershipDurablyAndSettleChanges();
   virtual bool ownershipExcludedDurably() const;
   virtual kj::Promise<OwnedTermPage> ownedTermsPage(std::string cursor, size_t maxTerms);
   virtual kj::Promise<OwnedTermPage> retainedOwnerLogsPage(std::string cursor, size_t maxTerms);
+  virtual kj::Promise<OwnedTermPage> partnerTermsPage(std::string cursor, size_t maxTerms);
+  virtual kj::Promise<void> publishPartnerHintsBeforeUpload(TermRecord term);
+  virtual kj::Promise<void> uploadPartnerTermRecords(TermRecord term);
 };
 
 // On return as the sole holder, upload the retained log under its original
@@ -124,9 +134,13 @@ public:
   bool partnerAdmissionClosed() const override = 0;
   kj::Promise<void> settleAdmittedAppends() override = 0;
   kj::Promise<void> excludeNewOwnershipAndSettleChanges() override = 0;
+  kj::Promise<void> excludeNewOwnershipDurablyAndSettleChanges() override = 0;
   bool ownershipExcludedDurably() const override = 0;
   kj::Promise<OwnedTermPage> ownedTermsPage(std::string cursor, size_t maxTerms) override = 0;
   kj::Promise<OwnedTermPage> retainedOwnerLogsPage(std::string cursor, size_t maxTerms) override = 0;
+  kj::Promise<OwnedTermPage> partnerTermsPage(std::string cursor, size_t maxTerms) override = 0;
+  kj::Promise<void> publishPartnerHintsBeforeUpload(TermRecord term) override = 0;
+  kj::Promise<void> uploadPartnerTermRecords(TermRecord term) override = 0;
 };
 kj::Promise<void> leavePermanently(PermanentDepartureIO&, StopPlan);
 
@@ -181,12 +195,22 @@ private:
     uint64_t memberEpoch = 0;
     uint64_t stopEpoch = 0;
     uint64_t unchangedSinceMs = 0;
-    uint64_t stateChangeSeq = 0;
-    uint64_t stopSeq = 0;
   };
+  struct StopTransition {
+    std::string nodeId;
+    bool becameAvailable = false;
+    bool isFreshStop = false;
+  };
+  void recordAvailabilityTransition(const std::string& nodeId, bool becameAvailable, bool isFreshStop);
+  void maybeCompactStopHistory();
+
   uint64_t trackingStartMs = 0;
-  uint64_t nextEventSeq = 1;
   std::map<std::string, PeerState> peers;
+  // Chronological availability transitions starting from the first active
+  // stopping notice so a decisive stop is preserved across subsequent
+  // disconnects/recoveries until confirmations actually recover (§6.4, ruling 35).
+  std::set<std::string> baseAvailableAtFirstStop;
+  std::vector<StopTransition> stopHistory;
   // First-observation monotonic timestamp for partners with no connection
   // record yet, so evaluating long after boot still observes a full silence
   // interval before requesting replacement (§6.3) and an explicit unreachable
