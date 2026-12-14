@@ -442,14 +442,26 @@ struct Uploader::State {
     co_await ensureHints(std::move(hints));
   }
 
+  // A size change at a file boundary needs the same complete image as
+  // one inside a batch. The preceding WAL may already have been retired.
+  uint32_t precedingSize(uint64_t first) const {
+    if (first == 1) return 0;
+    auto size = source.chainPageSize(db, first - 1);
+    KJ_REQUIRE(size >= 512 && size <= 65536 && (size & (size - 1)) == 0, "invalid predecessor page size");
+    return size;
+  }
+
   std::optional<std::string> pack(const FileKey& file, std::vector<AlarmHint>& hints,
       std::vector<uint64_t>& boundaries) {
     Log log;
+    log.header.pageSize = precedingSize(file.file.start);
     source.commits(file, [&](const Commit& commit) {
       if (log.append(file, commit) && commit.number != file.file.start) boundaries.push_back(commit.number);
       if (commit.number > plan.through) addHint(hints, commit);
     });
     KJ_REQUIRE(log.header.last == file.file.end, "missing last commit");
+    KJ_REQUIRE(file.file.start == 1 || log.header.preChecksum == source.chainChecksum(db, file.file.start - 1),
+        "bad small log pre-checksum");
     if (!boundaries.empty()) return std::nullopt;
     std::optional<std::string> bytes(std::in_place);
     encode(log, [&](std::string_view chunk) {
@@ -568,6 +580,7 @@ struct Uploader::State {
 
   kj::Promise<void> merge(File target, std::vector<File> inputs, Staged& output) {
     Log log;
+    log.header.pageSize = precedingSize(target.start);
     auto through = target.start - 1;
     for (const auto& file : inputs) {
       KJ_REQUIRE((file.kind == File::SMALL_LOG || file.kind == File::MERGED_LOG) &&
