@@ -154,6 +154,19 @@ kj::Promise<std::optional<Claim>> listedPair(ClaimStore& store, const std::strin
   co_return pending;
 }
 
+// An observed foreign owner proves all positions through its own are
+// occupied. On each revision conflict a helper may have installed a new
+// pair that has already lost as well. Never remove a later attempt.
+kj::Promise<ClaimResult> rejectThrough(ClaimStore& store, const std::string& tenantId,
+    const std::string& hostname, uint64_t winner) {
+  for (;;) {
+    auto pending = co_await listedPair(store, tenantId, hostname);
+    if (!pending || pending->sequence > winner) break;
+    if (co_await store.removePair(*pending)) break;
+  }
+  co_return ClaimResult::TAKEN;
+}
+
 Claim next(ClaimStore& store, const std::string& tenant, const std::string& hostname, const Head& head) {
   auto previous = head.last ? head.last->sequence : 0;
   KJ_REQUIRE(previous != UINT64_MAX, "hostname sequence exhausted");
@@ -305,15 +318,7 @@ kj::Promise<ClaimResult> addHostname(ClaimStore& store, std::string tenantId, st
       co_await store.publishHints(*head.last);
       co_return ClaimResult::CLAIMED;
     }
-    // A helper can replace a losing pair with another loser before our
-    // edit commits. Recheck the remaining pair after each conflict. Only
-    // positions through the observed winner are known to be occupied.
-    for (;;) {
-      auto pending = co_await listedPair(store, tenantId, hostname);
-      if (!pending || pending->sequence > head.last->sequence) break;
-      if (co_await store.removePair(*pending)) break;
-    }
-    co_return ClaimResult::TAKEN;
+    co_return co_await rejectThrough(store, tenantId, hostname, head.last->sequence);
   }
 
   auto claim = next(store, tenantId, hostname, head);
@@ -348,8 +353,8 @@ kj::Promise<ClaimResult> repairHostname(ClaimStore& store, std::string tenantId,
     auto head = co_await inspect(store, hostname);
     requireStorage(head.last && head.last->sequence >= pending.sequence, "hostname claim disappeared");
     if (head.owned) {
-      if (head.last->tenantId != tenantId) co_await releaseHostname(store, pending);
-      co_return ClaimResult::TAKEN;
+      if (head.last->tenantId == tenantId) co_return ClaimResult::TAKEN;
+      co_return co_await rejectThrough(store, tenantId, hostname, head.last->sequence);
     }
     auto replacement = next(store, tenantId, hostname, head);
     KJ_REQUIRE(replacement.number != pending.number, "reused pending claim number");

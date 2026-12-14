@@ -78,13 +78,15 @@ kj::Promise<std::optional<Claim>> resolveHostname(ClaimStore&, std::string hostn
 // name already held by the tenant changes nothing. Otherwise list a single
 // fresh pair and create k+1. An existing claim with that exact tenant and
 // number also succeeds. The same tenant with another number is a conflict.
-// A lost race removes only our own pair. A successful claim publishes a
+// A lost create removes only its own pair. A successful claim publishes a
 // change even if a reader already saw the revision. Repair first reads the
 // stored sequence. Retry an absent claim with the original number there.
-// On a different claim, check ownership again before replacing the pair
-// or removing just that attempt. Never carry its number to a later slot.
+// On a different claim, check ownership again before replacing or removing
+// the pair. Never carry its number to a later slot.
 // A historical success does not establish present ownership. Recheck largest
-// and its pair. Never roll back current or remove a replacement pair.
+// and its pair. A foreign owner rules out all attempts through its slot.
+// Recheck replacements against that boundary. An explicit release still
+// removes only its original pair. Never roll back current.
 kj::Promise<ClaimResult> addHostname(ClaimStore&, std::string tenantId, std::string hostname);
 kj::Promise<ClaimResult> repairHostname(ClaimStore&, std::string tenantId, std::string hostname);
 kj::Promise<ClaimResult> releaseHostname(ClaimStore&, Claim);
