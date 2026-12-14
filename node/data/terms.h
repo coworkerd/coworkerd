@@ -67,8 +67,9 @@ struct Connection {
   std::string nodeId;
   bool reachable, announcedStop;
   uint64_t unchangedMs;  // connection state, independent of individual commits
-  // True only with positive evidence this is a new candidate. A known
-  // return (or uncertain history) must pass the stable interval.
+  // True only for a proven uninterrupted first connection. A return
+  // or uncertain history needs a full stable interval. A stop, removal,
+  // epoch change or disconnect ends first-arrival status across drains.
   bool newToShard = false;
 };
 // Start immediately after the owner and wrap once. A released owner
@@ -91,6 +92,9 @@ struct PartnerPolicy {
 };
 struct PartnerView {
   std::vector<Member> members;  // bucket snapshot in shard order
+  // For a listed old partner, omission means proven continuity. Keep
+  // the return history by node id across a drain and a new membership
+  // epoch. Reconnect starts unchangedMs at zero, even for an old id.
   std::vector<Connection> links;
   bool writesPending;
   uint64_t membershipLossMs;
@@ -101,8 +105,9 @@ struct PartnerPlan {
   std::vector<std::string> partners;
   uint32_t confirmations;
 };
-// Use the returned list and count together. Each returning node must
-// qualify independently, including when another node caused a change.
+// Use the returned list and count together. Keep eligible incumbents
+// and required silent partners before adding new ids in shard order.
+// Each return needs a full interval, even for an id in the old term.
 // An interrupted drain still needs a new term even if the original
 // reason disappeared. Use only the shared draining state of that owner.
 PartnerPlan planPartners(const TermRecord&, const PartnerView&, bool draining = false);

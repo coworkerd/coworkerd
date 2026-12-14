@@ -278,48 +278,50 @@ namespace {
 PartnerPlan plan(const TermRecord& term, std::span<const Member> members, std::span<const Connection> links,
     bool writesPending, uint64_t lossMs, PartnerPolicy policy, bool draining = false) {
   Ids current(term.partners.begin(), term.partners.end());
-  Ids unavailable;
-  size_t expired = 0, retained = 0;
+  Ids retained, silent;
+  auto qualified = [lossMs](const Connection& link) {
+    return link.newToShard || link.unchangedMs >= lossMs;
+  };
+  size_t expired = 0, unavailable = 0;
   bool announced = false;
   for (auto& id : current) {
     auto link = std::ranges::find(links, id, &Connection::nodeId);
     bool dropped = !present(members, id);
-    if (!dropped && (link == links.end() || up(*link))) continue;
-    unavailable.insert(id);
+    if (!dropped && (link == links.end() || up(*link))) {
+      // An old id can have left and returned during the drain. Test
+      // its continuous reachability again for the next term.
+      if (link == links.end() || qualified(*link)) retained.insert(id);
+      continue;
+    }
+    ++unavailable;
     if (link != links.end() && link->announcedStop) announced = true;
-    if (!dropped) ++retained;
+    if (!dropped) silent.insert(id);
     // A membership drop may have removed the connection timer itself.
     // While a timer is available, use its actual duration.
     if (link == links.end() ? dropped : !up(*link) && link->unchangedMs > lossMs) ++expired;
   }
-  bool replace = current.size() - unavailable.size() < term.confirmations &&
+  bool replace = current.size() - unavailable < term.confirmations &&
       (announced || (writesPending && current.size() - expired < term.confirmations));
   PartnerPlan keep{PartnerChange::KEEP, term.partners, term.confirmations};
   if (members.empty()) return keep;
   auto count = quorum(members.size(), policy.partners).partners;
 
-  // A new list must retain dispensable silent partners. Reserve their
-  // slots even when a returning node ranks ahead of them.
-  if (!replace && !draining && retained >= count) return keep;
-  size_t spare = replace ? count : count - std::min<size_t>(count, retained);
+  // Reserve the existing slots first, then emit the whole list in
+  // shard order. An earlier addition cannot displace a healthy partner.
+  if (!replace) retained.insert(silent.begin(), silent.end());
+  if (!replace && !draining && retained.size() >= count) return keep;
+  size_t spare = count - std::min<size_t>(count, retained.size());
   bool returning = false;
   std::vector<std::string> selected;
   for (auto& id : choosePartners(members, term.owner.nodeId, {}, UINT32_MAX)) {
-    if (unavailable.contains(id)) {
-      if (!replace) selected.push_back(id);
+    if (retained.contains(id)) {
+      selected.push_back(id);
       continue;
     }
-    if (!spare) continue;
-    if (!current.contains(id)) {
-      auto link = std::ranges::find(links, id, &Connection::nodeId);
-      if (link == links.end() || !up(*link)) continue;
-      // First arrivals can fill a missing slot immediately. Returns
-      // qualify separately after one stable interval.
-      if (!link->newToShard) {
-        if (link->unchangedMs < lossMs) continue;
-        returning = true;
-      }
-    }
+    if (!spare || current.contains(id)) continue;
+    auto link = std::ranges::find(links, id, &Connection::nodeId);
+    if (link == links.end() || !up(*link) || !qualified(*link)) continue;
+    if (!link->newToShard) returning = true;
     selected.push_back(id);
     --spare;
   }
@@ -624,10 +626,9 @@ kj::Promise<Takeover> changePartners(TermStore& store, OwnerDrain& owner, TermRe
     if (expected.change == PartnerChange::KEEP) {
       // A deliberate change of the confirmation policy alone also needs
       // a new term. Never copy a stale list across a membership change.
-      auto q = quorum(view.members.size(), view.policy.partners, view.policy.confirmations);
-      if (!view.policy.confirmations || q.confirmations == old.confirmations ||
-          old.partners != choosePartners(view.members, old.owner.nodeId, {}, q.partners)) co_return result;
-      expected.confirmations = q.confirmations;
+      if (!view.policy.confirmations || *view.policy.confirmations == old.confirmations) co_return result;
+      expected = planPartners(old, view, true);
+      if (expected.partners != old.partners) co_return result;
     }
     if (expected.partners != next.partners || expected.confirmations != next.confirmations) co_return result;
     if (!resume) owner.stopConfirming(old);

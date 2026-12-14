@@ -121,13 +121,15 @@ void policy() {
   term = proposal(A, {"c"});
   links[1] = {"c", true, true, 0};
   check(decide(false) == PartnerChange::REPLACE, "announced stop");
-  term = proposal(A, {"c", "d", "e"});
-  links[1].announcedStop = false;
+  term = proposal(A, {"d", "e"});
+  links.resize(1);
   links[0] = {"b", true, false, 99};
   check(decide(true) == PartnerChange::KEEP, "early return");
   links[0].unchangedMs++;
   check(decide(false) == PartnerChange::READMIT, "stable return");
   auto reduced = proposal(A, {"c", "d", "e"});
+  check(partnerChange(reduced, members, links, false, 100) == PartnerChange::KEEP,
+      "stable return displaced a full term");
   auto larger = members;
   larger.push_back({"f", 6});
   check(partnerChange(reduced, larger, std::vector<Connection>{{"b", false, false, 101}, {"f", true, false, 100}},
@@ -1332,6 +1334,90 @@ void interruptedDrain(kj::WaitScope& wait) {
       !resumed.stopped && bucket.releases.empty(), "did not complete interrupted drain");
 }
 
+void returningIncumbent(kj::WaitScope& wait) {
+  auto old = proposal(A, {"b"});
+  auto solo = proposal(A, {}, &old);
+  solo.nonce[0] = 'e';
+  auto pair = proposal(A, {"b"}, &old);
+  pair.nonce[0] = 'f';
+  Member back{"b", B.nodeEpoch + 1};
+  for (uint64_t age : {1, 99, 100, 101}) {
+    Bucket bucket;
+    bucket.seed(old);
+    bucket.currentMembers = std::vector{A, B};
+    PartnerView leaving{*bucket.currentMembers, {{"b", true, true, 0}}, false, 100};
+    auto gate = kj::newPromiseAndFulfiller<void>();
+    Pause owner(bucket, gate, "upload");
+    auto first = changePartners(owner, owner, old, solo, leaving);
+    check(!first.poll(wait) && owner.paused && owner.fenced(old), "announced maintenance did not fence");
+    bucket.currentMembers = std::vector{A};
+    bucket.currentMembers = std::vector{A, back};
+    PartnerView view{*bucket.currentMembers, {{"b", true, false, age}}, false, 100};
+    bucket.currentView = view;
+    gate.fulfiller->fulfill();
+    check(first.wait(wait).status == Takeover::INELIGIBLE && !bucket.terms.contains(2),
+        "old membership survived a new epoch");
+    Client resumed(bucket);
+    auto plan = planPartners(old, view, resumed.draining(old));
+    bool stable = age >= 100;
+    const auto& expected = stable ? pair : solo;
+    check(plan.change == PartnerChange::RESUME && plan.partners == expected.partners &&
+        plan.confirmations == expected.confirmations, "old id bypassed individual return timer");
+    if (!stable) {
+      check(changePartners(resumed, resumed, old, pair, view).wait(wait).status == Takeover::SUPERSEDED &&
+          !bucket.terms.contains(2) && resumed.fenced(old), "early incumbent rejoined");
+    }
+    check(changePartners(resumed, resumed, old, expected, view).wait(wait).status == Takeover::OPEN &&
+        bucket.terms.at(2) == expected && bucket.releases.empty(), "wrong resumed winner");
+    if (!stable) {
+      check(checkPartnerGrowth(resumed, resumed, solo, view).state == PartnerGrowth::NO_INCREASE,
+          "growth bypassed old partner timer");
+      view.links.front().unchangedMs = 100;
+      check(checkPartnerGrowth(resumed, resumed, solo, view).state == PartnerGrowth::DRAINING,
+          "stable incumbent could not fill the vacancy");
+    }
+  }
+  // A second flap can invalidate an otherwise eligible resumed proposal
+  // after the old partner completed its first full stable interval.
+  Bucket bucket;
+  bucket.seed(old);
+  Client first(bucket);
+  first.stopConfirming(old);
+  auto gate = kj::newPromiseAndFulfiller<void>();
+  Pause requeued(bucket, gate, "queue");
+  requeued.requeue = true;
+  PartnerView view{{A, back}, {{"b", true, false, 100}}, false, 100};
+  auto task = changePartners(requeued, requeued, old, pair, view);
+  check(!task.poll(wait) && requeued.paused, "missing resumed queue");
+  view.links.front().unchangedMs = 1;
+  bucket.currentView = view;
+  gate.fulfiller->fulfill();
+  check(task.wait(wait).status == Takeover::INELIGIBLE && !bucket.terms.contains(2) && first.fenced(old),
+      "returning incumbent flapped during queue");
+}
+
+void fillVacancies(kj::WaitScope& wait) {
+  auto old = proposal(A, {"d", "e"});
+  PartnerView view{members, {{"b", true, false, 1, true}, {"c", true, false, 1, true}}, false, 100};
+  Bucket bucket;
+  bucket.seed(old);
+  Client client(bucket);
+  auto growth = checkPartnerGrowth(client, client, old, view);
+  check(growth.increase && growth.increase->partners == Strings{"b", "d", "e"} &&
+      growth.increase->confirmations == 2, "newcomer displaced a healthy incumbent");
+  check(choosePartners(members, "a", {}, 3) == Strings{"b", "c", "d"}, "fresh owner retained old slots");
+  auto next = proposal(A, growth.increase->partners, &old);
+  next.nonce[0] = 'e';
+  check(changePartners(client, client, old, next, view).wait(wait).status == Takeover::OPEN &&
+      bucket.terms.at(2) == next, "failed to preserve incumbents at dispatch");
+  view.policy.confirmations = 3;
+  auto raised = proposal(A, next.partners, &next);
+  raised.nonce[0] = 'f';
+  raised.confirmations = 3;
+  check(changePartners(client, client, next, raised, view).wait(wait).status == Takeover::OPEN &&
+      bucket.terms.at(3) == raised, "confirmation change displaced an incumbent");
+}
+
 void retainedCount(kj::WaitScope& wait) {
   auto old = proposal(A, {"b", "c", "d", "e", "f"});
   auto next = proposal(A, old.partners, &old);
@@ -1716,6 +1802,8 @@ int main() {
     subsets(wait);
     growthEvents(wait);
     interruptedDrain(wait);
+    returningIncumbent(wait);
+    fillVacancies(wait);
     retainedCount(wait);
     eligibilityAtDispatch(wait);
     drainIdentity(wait);
