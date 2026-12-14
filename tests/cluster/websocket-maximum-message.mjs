@@ -69,9 +69,10 @@ export async function frameReservationCheck(cluster) {
 
 // A fixed four-message functional check, one message outstanding at a time.
 // It leaves the mailbox, frame, isolate and message limits at their defaults.
-export async function webSocketMaximumMessage(cluster, route) {
+export async function webSocketMaximumMessage(cluster, route, {
+  deliver = deliverMessages, waitForCleanup = eventually,
+} = {}) {
   const checkFrames = await frameReservationCheck(cluster);
-  const { WebSocket } = createRequire(new URL('../../cli/package.json', import.meta.url))('ws');
   const ingress = cluster.nodes[0];
   const execution = route === 'forwarded' ? cluster.nodes[1]
     : route === 'two-peers' ? cluster.nodes[2] : ingress;
@@ -84,6 +85,12 @@ export async function webSocketMaximumMessage(cluster, route) {
     .find(name => placedOn(`${tenant.name}/${name}`, execution));
   assert.ok(worker);
   await cluster.deploy(tenant, worker, source, parkedWorkerOptions);
+  await deliver(cluster, { route, tenant, worker, ingress, home, execution, placedOn });
+  await waitForCleanup('all frame reservations return after close', checkFrames);
+}
+
+async function deliverMessages(cluster, { route, tenant, worker, ingress, home, execution, placedOn }) {
+  const { WebSocket } = createRequire(new URL('../../cli/package.json', import.meta.url))('ws');
   const { namespaceId, shards } = await cluster.api(`${tenant.path}/workers/${worker}/namespaces/Receiver`,
     { token: tenant.token });
   const object = Array.from({ length: 128 }, (_, n) => 'object-' + n).find(name => {
@@ -163,7 +170,6 @@ export async function webSocketMaximumMessage(cluster, route) {
     const [code, reason] = await closed;
     assert.deepEqual([code, reason.toString()], [1000, 'maximum messages delivered']);
     assert.equal(received, 4);
-    await eventually('all frame reservations return after close', checkFrames);
   } finally {
     socket.terminate();
   }

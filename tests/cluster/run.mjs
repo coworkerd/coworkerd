@@ -3,10 +3,10 @@ import { nativeSessionWorkingSet } from './native-session-working-set.mjs';
 import assert from 'node:assert/strict';
 import {outboundWorkerMeasure, outboundMeasureOptions} from './outbound-worker-measure.mjs';
 import {durableBackgroundLifetime, durableBackgroundOptions} from './durable-background-lifetime.mjs';
+import { existsSync, realpathSync } from 'node:fs';
 import { mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { cases, durableGatedCases, fatalAttribution, webSocketCases, webSocketAdmissionAccounting,
   webSocketLocalPlacement } from './cases.mjs';
 import { Cluster } from './cluster.mjs';
@@ -553,7 +553,8 @@ function defaultSuites() {
       { routes: ['home-peer'] },
     ].map(({ routes, singleNode = false, ingressPlacement = false }) => ({
       selected: routes.map(route =>
-        [`websocket-maximum-message-${route}`, cluster => webSocketMaximumMessage(cluster, route)]),
+        [`websocket-maximum-message-${route}`,
+          (cluster, fixture) => webSocketMaximumMessage(cluster, route, fixture)]),
       options: {
         singleNode,
         // The default child budget scales with node memory. Keep room for the
@@ -874,7 +875,12 @@ export async function main(args, executeSuite = runSuite) {
   if (failed) process.exitCode = 1;
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) {
+// Older Node 22 releases lack import.meta.main. The command path may
+// include a symlink even when the loader has resolved the module path.
+const entry = process.argv[1];
+const isMain = import.meta.main ??
+  (entry && existsSync(entry) && realpathSync(entry) === realpathSync(import.meta.filename));
+if (isMain) {
   main(process.argv.slice(2)).catch(error => {
     console.error(error.stack);
     process.exitCode = 1;
