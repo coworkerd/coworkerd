@@ -126,7 +126,7 @@ class ListingProgress {
 public:
   // Bulk readers retain all objects and cap a walk at 100,000 pages.
   // Incremental readers discard each page. Keep one digest per token
-  // throughout the walk, even after the bulk limit.
+  // throughout the walk, up to 131,072 continuations.
   enum class Scope { BULK, INCREMENTAL };
   ListingProgress() = default;
   explicit ListingProgress(Scope scope): scope(scope) {}

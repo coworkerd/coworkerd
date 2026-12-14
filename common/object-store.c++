@@ -464,7 +464,10 @@ void ListingProgress::remember(std::string_view value) {
   // arbitrary-length tokens. A collision fails the scan conservatively.
   std::array<unsigned char, SHA256_DIGEST_LENGTH> digest;
   SHA256(reinterpret_cast<const unsigned char*>(value.data()), value.size(), digest.data());
-  if (scope == Scope::BULK) requireStorage(seen.size() < 99999, "object listing does not end");
+  // Incremental scans release pages but still retain cycle evidence.
+  // Give them a separate 4 MiB digest budget (excluding set overhead).
+  auto limit = scope == Scope::BULK ? 99999u : 131072u;
+  requireStorage(seen.size() < limit, "object listing does not end");
   requireStorage(seen.insert(digest).second, "object listing repeats a cursor");
 }
 

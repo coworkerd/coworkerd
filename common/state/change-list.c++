@@ -145,10 +145,50 @@ std::optional<Change> decodeChange(std::string_view bytes) {
   return decode(bytes, unsupported);
 }
 
-struct PagedChangeStore::Scan {
+namespace {
+// A continuation can always have a new successor if a writer keeps
+// appending. Bound each run of pages ending in the same writer. Seek
+// past its entire key range before continuing with the next writer.
+struct Walk {
   ListingProgress progress{ListingProgress::Scope::INCREMENTAL};
+  std::string token, after, writer;
+  unsigned run = 0;
+
+  bool done() const { return token.empty() && after.empty(); }
+
+  kj::Promise<ObjectListingPage> next(ChangeBucket& bucket, uint32_t pageSize) {
+    auto page = co_await bucket.listPage(changesPrefix(), pageSize, std::move(token), std::move(after));
+    progress.advance(page.nextToken);
+    token = std::move(page.nextToken);
+    after.clear();
+    if (!token.empty() && !page.objects.empty()) {
+      if (auto last = position(page.objects.back().key)) {
+        if (writer != last->writer) {
+          writer = last->writer;
+          run = 0;
+        }
+        if (++run == 8) {
+          after = key(ChangeKey{writer, UINT64_MAX});
+          token.clear();
+        }
+      }
+    }
+    co_return std::move(page);
+  }
+};
+}  // namespace
+
+struct PagedChangeStore::Scan {
+  Walk walk;
   ChangeWindow window;
-  std::string token;
+  // Each seek is a separate one-key listing. A truncated empty page
+  // keeps that seek's continuation and guard across discovery ticks.
+  struct Seek {
+    ListingProgress progress;
+    std::string token;
+  };
+  std::optional<Seek> seek;
+  uint64_t high = UINT64_MAX;
 };
 
 PagedChangeStore::PagedChangeStore(ChangeBucket& bucket, uint32_t pageSize, uint32_t pagesPerPoll)
@@ -177,17 +217,46 @@ kj::Promise<ChangeStore::Hint> PagedChangeStore::lookup(ChangeKey at) {
   co_return std::move(result);
 }
 
-kj::Promise<bool> PagedChangeStore::nextPage(Scan& walk) {
-  auto page = co_await bucket.listPage(changesPrefix(), pageSize, walk.token);
-  walk.progress.advance(page.nextToken);
+kj::Promise<bool> PagedChangeStore::nextPage(Scan& scan) {
+  auto& walk = scan.walk;
+  if (scan.seek) {
+    // Find the largest observed position without enumerating the tail.
+    // A nonempty answer raises the lower bound to an actual key. An
+    // empty range lowers the upper bound. Even with concurrent writes
+    // this takes at most 64 binary decisions, including sparse histories.
+    auto& low = scan.window.heads.at(walk.writer);
+    auto mid = low + (scan.high - low) / 2;
+    auto& seek = *scan.seek;
+    auto after = seek.token.empty() ? key(ChangeKey{walk.writer, mid}) : std::string{};
+    auto page = co_await bucket.listPage(writerPrefix(walk.writer), 1, std::move(seek.token), std::move(after));
+    seek.progress.advance(page.nextToken);
+    if (!page.objects.empty()) {
+      auto hit = position(page.objects.front().key);
+      requireStorage(hit && hit->writer == walk.writer && hit->sequence > mid, "invalid writer tail");
+      low = hit->sequence;
+    } else if (page.nextToken.empty()) {
+      scan.high = mid;
+    } else {
+      seek.token = std::move(page.nextToken);
+      co_return false;
+    }
+    if (low >= scan.high) scan.seek.reset();
+    else scan.seek.emplace();
+    co_return false;
+  }
+
+  auto page = co_await walk.next(bucket, pageSize);
   for (auto& item : page.objects) {
     if (auto at = position(item.key)) {
-      walk.window.first.try_emplace(at->writer, at->sequence);
-      walk.window.heads[at->writer] = at->sequence;
+      scan.window.first.try_emplace(at->writer, at->sequence);
+      scan.window.heads[at->writer] = at->sequence;
     }
   }
-  walk.token = std::move(page.nextToken);
-  co_return walk.token.empty();
+  if (!walk.after.empty() && scan.window.heads.at(walk.writer) != UINT64_MAX) {
+    scan.high = UINT64_MAX;
+    scan.seek.emplace();
+  }
+  co_return walk.done();
 }
 
 kj::Promise<ChangeWindow> PagedChangeStore::discover() {
@@ -217,11 +286,10 @@ kj::Promise<Cursor> PagedChangeStore::firstKept() {
 }
 
 kj::Promise<void> PagedChangeStore::prune(uint64_t keepMs) {
-  ListingProgress progress{ListingProgress::Scope::INCREMENTAL};
-  std::string token, retained;
+  Walk walk;
+  std::string retained;
   do {
-    auto page = co_await bucket.listPage(changesPrefix(), pageSize, token);
-    progress.advance(page.nextToken);
+    auto page = co_await walk.next(bucket, pageSize);
     for (auto& item : page.objects) {
       auto at = position(item.key);
       if (!at || at->writer == retained) continue;
@@ -235,8 +303,7 @@ kj::Promise<void> PagedChangeStore::prune(uint64_t keepMs) {
       // contents. It cannot reverse a delete already sent.
       co_await bucket.remove(item.key);
     }
-    token = std::move(page.nextToken);
-  } while (!token.empty());
+  } while (!walk.done());
 }
 
 ChangeKey newChangeWriter() {

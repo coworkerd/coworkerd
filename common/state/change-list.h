@@ -107,12 +107,18 @@ public:
   virtual ~ChangeBucket() = default;
   virtual kj::Promise<bool> createOnce(std::string name, std::string bytes) = 0;
   virtual kj::Promise<std::optional<std::string>> read(std::string name) = 0;
-  virtual kj::Promise<ObjectListingPage> listPage(std::string prefix, uint32_t limit, std::string token) = 0;
+  // Map startAfter to ObjectStore::listPage's last parameter. It is an
+  // exclusive key for a new ordered search, never a continuation token.
+  virtual kj::Promise<ObjectListingPage> listPage(std::string prefix, uint32_t limit,
+      std::string token, std::string startAfter) = 0;
   virtual kj::Promise<void> remove(std::string name) = 0;
 };
 
 class PagedChangeStore final: public ChangeStore {
 public:
+  // At 1,000 keys/page, 8,000 entries from a busy writer can fill
+  // eight pages. Seek its tail for discovery and let the next prune
+  // take the next expired prefix. A discovery tick counts seeks too.
   PagedChangeStore(ChangeBucket&, uint32_t pageSize, uint32_t pagesPerPoll = 8);
   ~PagedChangeStore() override;
   kj::Promise<bool> createOnce(ChangeKey, Change) override;
@@ -123,7 +129,8 @@ public:
   kj::Promise<ChangeWindow> discover() override;
   kj::Promise<std::optional<ChangeWindow>> discoverStep() override;
   // Across all pages, stop each writer's prefix on the first unexpired
-  // entry or missing clock. Other writers still have their own prefixes.
+  // entry or missing clock. A pass bounds work per writer too. The
+  // next pass can continue a longer expired prefix from its new first key.
   kj::Promise<void> prune(uint64_t keepMs);
 
 private:
@@ -145,7 +152,9 @@ kj::Promise<void> appendChange(ChangeStore&, ChangeKey, Change);
 // A serial publisher for callers without their own publication record.
 // Each append is a new publication, even if its body repeats. Resolve a
 // prior uncertain position first. Only retryPending resumes the same call.
-// After UINT64_MAX create a new writer. Sequence zero is never published.
+// Queue simultaneous deployments on a serial writer. After UINT64_MAX
+// start a new writer. Even one million entries per second would need
+// over 580,000 years to reach that position. Never publish sequence zero.
 class ChangeWriter {
 public:
   explicit ChangeWriter(ChangeStore&);
@@ -170,6 +179,8 @@ kj::Promise<Cursor> startAtHeads(ChangeStore&);
 kj::Promise<Changes> advance(ChangeStore&, Cursor, uint32_t maxEntries);
 
 // Drive one background poll at a time on the catalog's event loop.
+// Defer a timer that fires mid-poll. Concurrent first requests for
+// one tenant must share a load, including while a refresh is pending.
 // Refresh has the TenantCatalog::refresh contract. It acts on namespace
 // deletions and both kinds of hostname result, reloads only resident or
 // loading tenants and rejects on incomplete application. No request lists

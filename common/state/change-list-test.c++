@@ -55,7 +55,7 @@ struct Bucket final: ChangeBucket {
   kj::Promise<void>* delayedCreate = nullptr;
   std::function<void(unsigned)> onPage;
   bool cycle = false, expiredOnRepeat = false;
-  bool longHistory = false, repeatAtEnd = false;
+  bool manyWriters = false, repeatAtEnd = false, cycleInSeek = false, repeatAfterSkip = false;
 
   void put(ChangeKey at, Change change, uint64_t modified = 100) {
     objects[key(at)] = {encodeChange(change), modified};
@@ -81,24 +81,32 @@ struct Bucket final: ChangeBucket {
     if (!objects.contains(name)) co_return std::nullopt;
     co_return objects.at(name).bytes;
   }
-  kj::Promise<ObjectListingPage> listPage(std::string prefix, uint32_t limit, std::string token) override {
-    check(prefix == changesPrefix() && limit, "wrong listing");
+  kj::Promise<ObjectListingPage> listPage(std::string prefix, uint32_t limit,
+      std::string token, std::string after) override {
+    check((prefix == changesPrefix() || prefix == writerPrefix(a)) && limit &&
+        (token.empty() || after.empty()), "wrong listing");
     if (failList) failStorage("listing failed");
     ++pages;
+    if (repeatAfterSkip) check(pages <= 9, "continued past the repeated page after a seek");
     if (onPage) onPage(pages);
     ObjectListingPage page;
     page.dateUnixMs = now;
-    if (longHistory) {
-      // Generate a retained prefix without keeping 100,000 bodies.
+    if (manyWriters) {
+      // Generate distinct writer prefixes without storing their bodies.
       check(limit == 1 && pages <= 100001 && token == (pages == 1 ? "" : std::to_string(pages - 1)),
           "lost a page of the long writer history");
       if (pages <= 100000) {
-        page.objects.push_back({key(ChangeKey{a, pages}), now, {}, 0, now});
+        page.objects.push_back({key(ChangeKey{std::format("{:016x}", pages), 1}), now, {}, 0, now});
         page.nextToken = std::to_string(pages);
       } else {
         page.objects.push_back({key(ChangeKey{b, 1}), 1, {}, 0, now});
         if (repeatAtEnd) page.nextToken = "1";
       }
+      co_return page;
+    }
+    if (cycleInSeek && prefix == writerPrefix(a)) {
+      check(pages <= 11, "tail probe continued past a cycle");
+      page.nextToken = token == "A" ? "B" : "A";
       co_return page;
     }
     if (cycle) {
@@ -109,16 +117,22 @@ struct Bucket final: ChangeBucket {
         page.objects.push_back({key(ChangeKey{a, 2}), 1, {}, 0, now});
       co_return page;
     }
-    if (token.empty() && emptyFirst) {
+    if (token.empty() && after.empty() && emptyFirst) {
       page.nextToken = "empty";
       co_return page;
     }
-    auto it = objects.upper_bound(token == "empty" ? "" : token);
+    auto it = objects.upper_bound(token.empty() ? after : token == "empty" ? "" : token);
+    if (prefix != changesPrefix() && it != objects.end() && !it->first.starts_with(prefix))
+      co_return page;
     while (it != objects.end() && page.objects.size() < limit) {
       page.objects.push_back({it->first, it->second.modified, {}, 0, now});
       ++it;
     }
-    if (it != objects.end()) page.nextToken = page.objects.back().key;
+    // The flat listing can deliberately include a foreign test name.
+    if (it != objects.end() && (prefix == changesPrefix() || it->first.starts_with(prefix)))
+      page.nextToken = page.objects.back().key;
+    if (repeatAfterSkip && prefix == changesPrefix() && !after.empty())
+      page.nextToken = key(ChangeKey{a, 1});
     co_return page;
   }
   kj::Promise<void> remove(std::string name) override {
@@ -623,26 +637,98 @@ void bounds(kj::WaitScope& wait) {
   check(behind.applied() == heads, "retry rotation lost a writer");
 }
 
+void movingTail(kj::WaitScope& wait) {
+  for (bool prune : {false, true}) {
+    Bucket bucket;
+    bucket.put({a, 1}, edit(1));
+    bucket.put({b, 1}, edit(1));
+    // At each next LIST only the newest A and B1 exist. On startup a
+    // competing pruner removes A. In the other order prune itself does.
+    bucket.onPage = [&](unsigned page) {
+      check(page <= 74, "followed an endlessly moving tail");
+      if (page == 1) return;
+      auto erased = bucket.objects.erase(key(ChangeKey{a, page - 1}));
+      check(erased == (prune ? 0u : 1u), "pruner did not remove the previous A");
+      bucket.put({a, page}, edit(page));
+      check(bucket.objects.size() == 2, "unexpected live history");
+    };
+    PagedChangeStore store(bucket, 1);
+    if (prune) {
+      store.prune(0).wait(wait);
+      check(!bucket.objects.contains(key(ChangeKey{b, 1})) && bucket.objects.size() == 1,
+          "busy writer hid B from pruning");
+    } else {
+      auto heads = startAtHeads(store).wait(wait);
+      check(heads.at(b) == 1 && heads.at(a) >= 1 && heads.at(a) <= bucket.pages,
+          "busy writer hid B from startup");
+    }
+  }
+}
+
+void sparseScan(kj::WaitScope& wait) {
+  Bucket bucket;
+  for (uint64_t n = 1; n <= 8; ++n) bucket.put({a, n}, edit(n));
+  bucket.put({a, UINT64_MAX}, edit(9));
+  bucket.put({b, 1}, edit(1));
+  PagedChangeStore store(bucket, 1, 1);
+  bucket.cycleInSeek = true;
+  bool failed = false;
+  try {
+    for (unsigned n = 0; n < 11; ++n)
+      check(!store.discoverStep().wait(wait), "premature writer set");
+  } catch (const kj::Exception& error) {
+    failed = isStorageFailure(error);
+  }
+  check(failed && bucket.pages == 11, "tail probe accepted a repeated empty page");
+  bucket.cycleInSeek = false;
+  auto window = store.discover().wait(wait);
+  check(window.first == Cursor{{a, 1}, {b, 1}} && window.heads == Cursor{{a, UINT64_MAX}, {b, 1}},
+      "sparse writer tail search skipped an entry");
+  bucket.pages = 0;
+  bucket.repeatAfterSkip = true;
+  rejects([&] { store.prune(1).wait(wait); }, "lost repeat evidence when seeking past a writer");
+  check(bucket.pages == 9, "processed a repeated page after seeking");
+  bucket.repeatAfterSkip = false;
+  store.prune(0).wait(wait);
+  check(bucket.objects.size() == 1 && bucket.objects.contains(key(ChangeKey{a, UINT64_MAX})),
+      "bounded prune did not advance to a sibling");
+  store.prune(0).wait(wait);
+  check(bucket.objects.empty(), "next prune did not resume expired prefix");
+
+  ListingProgress bounded{ListingProgress::Scope::INCREMENTAL};
+  for (unsigned i = 0; i < 131072; ++i) bounded.advance(std::to_string(i));
+  rejects([&] { bounded.advance("overflow"); }, "incremental guard has no memory bound");
+}
+
 void longScan(kj::WaitScope& wait) {
   Bucket bucket;
-  bucket.longHistory = true;
+  for (uint64_t n = 1; n <= 100000; ++n)
+    bucket.objects.emplace(key(ChangeKey{a, n}), Bucket::Object{"", bucket.now});
   bucket.put({b, 1}, edit(2), 1);
-  PagedChangeStore store(bucket, 1, 25000);
+  PagedChangeStore store(bucket, 1, 5);
   Cursor heads{{a, 100000}, {b, 1}};
-  check(startAtHeads(store).wait(wait) == heads && bucket.gets.empty(), "startup lost the late writer");
+  check(startAtHeads(store).wait(wait) == heads && bucket.gets.empty() && bucket.pages <= 73,
+      "startup lost the late writer or enumerated its predecessor's history");
 
   bucket.pages = 0;
   Catalog catalog;
   ChangeReader reader(store, {{a, 100000}}, std::ref(catalog));
-  for (unsigned i = 1; i <= 4; ++i) {
+  do {
+    auto before = bucket.pages;
     reader.poll(1, true, false).wait(wait);
-    check(bucket.pages == i * 25000 && reader.applied() == Cursor{{a, 100000}},
-        "partial long discovery published a position");
-  }
-  reader.poll(1, true, false).wait(wait);
-  check(reader.applied() == heads && bucket.pages == 100001, "discovery stopped at the bulk limit");
+    check(bucket.pages <= before + 5 && bucket.pages <= 73, "writer search exceeded discovery budget");
+    if (!reader.applied().contains(b))
+      check(reader.applied() == Cursor{{a, 100000}}, "partial long discovery published a position");
+  } while (!reader.applied().contains(b));
+  check(reader.applied() == heads, "discovery stopped at the bulk limit");
+  bucket.pages = 0;
+  store.prune(10).wait(wait);
+  check(bucket.removes == std::vector{key(ChangeKey{b, 1})} && bucket.pages <= 9,
+      "pruning enumerated all of A before reaching B");
 
   bucket.pages = 0;
+  bucket.removes.clear();
+  bucket.manyWriters = true;
   bucket.repeatAtEnd = true;
   bool failed = false;
   try {
@@ -1240,6 +1326,8 @@ int main() {
     bounds(wait);
     pages(wait);
     repeatedContinuation(wait);
+    movingTail(wait);
+    sparseScan(wait);
     longScan(wait);
     orders(wait);
     loadRace(wait);
