@@ -171,9 +171,12 @@ struct Storage final: TenantStorage {
     co_await io.visit(key(TenantIdKey{id, true}));
     co_return io.bucket.deleted.contains(id);
   }
-  std::set<std::string> oversized;
+  // Object metadata lets the fake check the budget before decoding.
+  uint64_t readLimit = 8 * 1024 * 1024;
+  std::map<std::string, uint64_t> lengths;
   void checkBudget(const ManifestKey& object) const {
-    if (!oversized.contains(key(object))) return;
+    auto it = lengths.find(key(object));
+    if (it == lengths.end() || it->second <= readLimit) return;
     auto error = storageFailure(kj::Exception::Type::FAILED, kj::str("read budget exceeded"));
     error.setDetail(OVERSIZED_CANDIDATE_DETAIL, kj::heapArray<kj::byte>(0));
     kj::throwFatalException(kj::mv(error));
@@ -546,6 +549,26 @@ void hintedReadAndDeletion(kj::WaitScope& wait) {
   }
 }
 
+void independentBudgets(kj::WaitScope& wait) {
+  for (bool successor: {false, true}) {
+    BucketFacts b;
+    b.seed(initial("a", 2));
+    if (successor) b.seed(initial("a", 4));
+    b.hints["a"] = 2;
+    Client c(b);
+    constexpr uint64_t limit = 128;
+    c.storage.readLimit = limit;
+    c.storage.lengths[key(ManifestKey{"a", {}})] = limit;
+    c.storage.lengths[key(ManifestKey{"a", 2})] = limit;
+    if (successor) c.storage.lengths[key(ManifestKey{"a", 4})] = limit;
+    auto head = c.store.read("a").wait(wait);
+    auto expected = successor ? std::vector<uint64_t>{2, 4} : std::vector<uint64_t>{2};
+    check(head && head->revision == expected.back() && c.storage.starts == expected &&
+        c.io.count(key(ManifestKey{"a", {}})) == 1 && c.io.count(key(ManifestKey{"a", 2})) == 1,
+        "the hint and each revision need their full, independent byte allowance");
+  }
+}
+
 void oversizedCandidates(kj::WaitScope& wait) {
   for (bool badHint: {false, true}) {
     BucketFacts b;
@@ -556,8 +579,8 @@ void oversizedCandidates(kj::WaitScope& wait) {
     b.hints["a"] = 2;
     b.history.at("a").erase(2);
     b.history.at("a").emplace(2, initial("a", 2)).first->second.note = "oversized late create";
-    c.storage.oversized.insert(key(ManifestKey{"a", 2}));
-    if (badHint) c.storage.oversized.insert(key(ManifestKey{"a", {}}));
+    c.storage.lengths[key(ManifestKey{"a", 2})] = c.storage.readLimit + 1;
+    if (badHint) c.storage.lengths[key(ManifestKey{"a", {}})] = c.storage.readLimit + 1;
     c.storage.pageSize = 1;
     auto head = c.store.read("a").wait(wait);
     auto expected = badHint ? std::vector<uint64_t>{0, 0, 0, 4} : std::vector<uint64_t>{2, 2, 4};
@@ -570,7 +593,7 @@ void oversizedCandidates(kj::WaitScope& wait) {
     b.seed(initial("a", 2));
     b.hints["a"] = 1;
     Client c(b);
-    c.storage.oversized.insert(key(ManifestKey{"a", 2}));
+    c.storage.lengths[key(ManifestKey{"a", 2})] = c.storage.readLimit + 1;
     c.io.before = [&](const Step& op) {
       if (deleted && op.name == key(TenantIdKey{"a", true}) && c.storage.starts.size() == 2) {
         b.deleted.insert("a");
@@ -1998,7 +2021,7 @@ void oversizedFailures(kj::WaitScope& wait) {
       b.hints["a"] = 2;
     }
     Client c(b);
-    c.storage.oversized.insert(key(ManifestKey{"a", 2}));
+    c.storage.lengths[key(ManifestKey{"a", 2})] = c.storage.readLimit + 1;
     c.storage.pageSize = 1;
     auto target = mark ? key(TenantIdKey{"a", true}) : manifestsPrefix("a");
     c.io.before = [&](const Step& op) {
@@ -2014,7 +2037,7 @@ void oversizedFailures(kj::WaitScope& wait) {
   Client c(b);
   auto name = key(ManifestKey{"a", 2});
   c.storage.afterCreate = [&] {
-    c.storage.oversized.insert(name);
+    c.storage.lengths[name] = c.storage.readLimit + 1;
     KJ_FAIL_REQUIRE("reply lost");
   };
   unsigned edits = 0;
@@ -2029,8 +2052,8 @@ void oversizedFailures(kj::WaitScope& wait) {
         b.history.at("a").size() == 2 && b.changes.empty() && b.hints.at("a") == 1,
         "an oversized read-back settled an unanswered create");
   }
-  c.storage.oversized.clear();
-  c.storage.oversized.insert(key(ManifestKey{"a", {}}));
+  c.storage.lengths.clear();
+  c.storage.lengths[key(ManifestKey{"a", {}})] = c.storage.readLimit + 1;
   auto result = c.store.commit("a", edit, attempt).wait(wait);
   check(edits == 1 && std::get<Manifest>(result).note == "x" && b.changes.size() == 1 &&
       b.hints.at("a") == 2, "could not finish publication with an oversized hint");
@@ -2231,6 +2254,7 @@ int main() {
   replacementDuringRead(wait);
   hintedReadAndDeletion(wait);
   pages(wait);
+  independentBudgets(wait);
   oversizedCandidates(wait);
   oversizedFailures(wait);
   listingCycles(wait);
