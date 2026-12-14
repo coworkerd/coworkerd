@@ -174,6 +174,14 @@ bool ordinaryTenant(const std::string& id) {
   return validTenantId(id) && id != "default";
 }
 
+constexpr kj::Exception::DetailTypeId TENANT_ATTEMPT_DETAIL = 0x636f776b2d746964ull;
+
+void uncertainWrite(kj::Exception& error, const Key& attempted) {
+  auto name = key(attempted);
+  markWriteOutcomeUnknown(error);
+  error.setDetail(TENANT_ATTEMPT_DETAIL, kj::heapArray(kj::arrayPtr(name.data(), name.size()).asBytes()));
+}
+
 kj::Promise<bool> reserve(TenantRegistry& store, const std::string& id, uint64_t now, bool generated) {
   std::optional<kj::Exception> lost;
   try {
@@ -188,10 +196,13 @@ kj::Promise<bool> reserve(TenantRegistry& store, const std::string& id, uint64_t
   try {
     present = co_await store.registered(id);
   } catch (kj::Exception& error) {
-    if (lost) markWriteOutcomeUnknown(error);
+    if (lost) uncertainWrite(error, TenantIdKey{id, false});
     throw;
   }
-  if (lost && (generated || !present)) kj::throwFatalException(kj::mv(*lost));
+  if (lost && (generated || !present)) {
+    uncertainWrite(*lost, TenantIdKey{id, false});
+    kj::throwFatalException(kj::mv(*lost));
+  }
   requireStorage(present, "unconfirmed tenant registration");
   co_return false;
 }
@@ -200,8 +211,8 @@ kj::Promise<bool> confirmed(TenantRegistry& store, const ManifestKey& key) {
   auto count = co_await store.successors(key.tenantId, *key.revision);
   if (co_await store.deleted(key.tenantId)) co_return false;
   if (count >= 2) {
-    // The slot could already have been pruned and reused. A normal
-    // conflict would invite recomputing an edit that may have committed.
+    // Two ordinary edits during slow confirmation suffice for pruning
+    // and reuse. Do not recompute an edit that may have committed.
     failConflict("uncertain tenant revision");
   }
   co_return true;
@@ -228,11 +239,16 @@ kj::Promise<Creation> createFirst(TenantRegistry& store, const std::string& id, 
     try {
       auto ours = co_await store.readInitialManifest(id);
       if (!ours) {
-        // A definite loser can still observe a live tenant whose first
-        // revision has already been pruned. A lost reply stays uncertain.
+        // A miss after a lost reply can be pruning. Count strictly
+        // above one, even if a delayed write now recreates one.
+        if (lost) {
+          if (!(co_await confirmed(store, first))) co_return Creation::DELETED;
+          kj::throwFatalException(kj::mv(*lost));
+        }
+        // A definite loser can observe a tenant whose first revision
+        // was pruned before read-back.
         auto remaining = co_await store.successors(id, 0);
         if (co_await store.deleted(id)) co_return Creation::DELETED;
-        if (lost) kj::throwFatalException(kj::mv(*lost));
         requireStorage(remaining, "missing competing tenant revision");
         co_return Creation::ALREADY_EXISTS;
       }
@@ -243,7 +259,7 @@ kj::Promise<Creation> createFirst(TenantRegistry& store, const std::string& id, 
         co_return gone ? Creation::DELETED : Creation::ALREADY_EXISTS;
       }
     } catch (kj::Exception& error) {
-      if (lost) markWriteOutcomeUnknown(error);
+      if (lost) uncertainWrite(error, first);
       throw;
     }
   }
@@ -252,11 +268,24 @@ kj::Promise<Creation> createFirst(TenantRegistry& store, const std::string& id, 
 }
 
 kj::Promise<void> purge(TenantRegistry& store, const std::string& id) {
-  co_await store.revisitNamespaces(id);
   co_await store.removeCredentials(id);
   co_await store.removeDirectory(id);
 }
 }  // namespace
+
+std::optional<TenantWriteAttempt> tenantWriteAttempt(const kj::Exception& error) {
+  KJ_IF_SOME(bytes, error.getDetail(TENANT_ATTEMPT_DETAIL)) {
+    auto name = bytes.asChars();
+    auto parsed = parseKey({name.begin(), name.size()});
+    if (parsed) {
+      if (auto r = std::get_if<TenantIdKey>(&*parsed); r && !r->deleted)
+        return TenantWriteAttempt{r->tenantId, std::nullopt};
+      if (auto m = std::get_if<ManifestKey>(&*parsed); m && m->revision)
+        return TenantWriteAttempt{m->tenantId, m->revision};
+    }
+  }
+  return std::nullopt;
+}
 
 std::string encodeRegistration(const TenantRegistration& record) {
   return encode(record.tenantId, "createdUnixMs", record.createdUnixMs);
@@ -293,11 +322,11 @@ kj::Promise<bool> publishTenantRevision(TenantRegistry& store, ManifestKey key) 
   KJ_REQUIRE(validTenantId(key.tenantId) && key.revision && *key.revision, "invalid tenant revision");
   try {
     if (!(co_await confirmed(store, key))) co_return false;
-    co_await store.publish(std::move(key));
+    co_await store.publish(key);
   } catch (kj::Exception& error) {
     // Preserve the storage or conflict detail. The caller must read
     // again before deciding what happened to the conditional create.
-    markWriteOutcomeUnknown(error);
+    uncertainWrite(error, key);
     throw;
   }
   co_return true;
@@ -357,6 +386,19 @@ kj::Promise<std::string> revisitDeletedTenants(TenantRegistry& store, std::strin
   for (auto& id: page.tenantIds) {
     requireStorage(ordinaryTenant(id) && (co_await store.deleted(id)), "unconfirmed tenant deletion");
     co_await purge(store, id);
+  }
+  co_return std::move(page.continuation);
+}
+
+kj::Promise<std::string> revisitTenantNamespaces(TenantRegistry& store, std::string continuation, uint32_t limit) {
+  KJ_REQUIRE(limit > 0, "empty namespace page limit");
+  auto page = co_await store.listNamespaces(continuation, limit);
+  requireStorage(page.registrations.size() <= limit, "oversized namespace page");
+  requireStorage(page.continuation.empty() || page.continuation != continuation, "namespace page did not advance");
+  for (auto& record: page.registrations) {
+    requireStorage(validTenantId(record.tenantId), "invalid namespace tenant");
+    if (ordinaryTenant(record.tenantId) && (co_await store.deleted(record.tenantId)))
+      co_await store.revisitNamespace(std::move(record));
   }
   co_return std::move(page.continuation);
 }
