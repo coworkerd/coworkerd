@@ -1,4 +1,5 @@
 #include "departure.h"
+#include "locator-recovery.h"
 
 #include <cstdlib>
 #include <filesystem>
@@ -48,7 +49,9 @@ void leaving(kj::WaitScope& wait, bool resuming) {
       if (!cursor) return OwnedPage{{old}, true};
       expect(cursor->shard == old.shard && cursor->number == old.number, "wrong cursor");
       return OwnedPage{{next}, false};
-    }
+    },
+    [](auto) -> kj::Promise<OwnedPage> { return OwnedPage{{}, false}; },
+    [&] { return stopped; }
   };
   auto resolve = [&](TermRecord t) -> kj::Promise<bool> {
     expect(opened && closed && stopped && !retired, "unsafe release");
@@ -57,7 +60,7 @@ void leaving(kj::WaitScope& wait, bool resuming) {
   };
   auto permanent = [&]() -> kj::Promise<void> {
     closed = true;
-    co_await terms.visit(old.owner.nodeId, resolve);
+    co_await terms.visit(old.owner.nodeId, resolve, resolve);
     retired = true;
   };
   auto leave = [&]() -> kj::Promise<void> {
@@ -77,11 +80,12 @@ void incomplete(kj::WaitScope& wait) {
   for (auto batch: {OwnedPage{{old, old}, false}, OwnedPage{{other}, false}, OwnedPage{{}, true},
                      OwnedPage{{old}, false}}) {
     DepartureTerms terms{[] {}, [] { return kj::Promise<void>(kj::READY_NOW); },
-        [&](auto) -> kj::Promise<OwnedPage> { return batch; }};
+        [&](auto) -> kj::Promise<OwnedPage> { return batch; },
+        [](auto) -> kj::Promise<OwnedPage> { return OwnedPage{{}, false}; }, [] { return true; }};
     auto resolve = [&](TermRecord) -> kj::Promise<bool> {
       return batch.terms.size() != 1 || batch.terms.front().owner.nodeId != old.owner.nodeId;
     };
-    reject([&] { terms.visit(old.owner.nodeId, resolve).wait(wait); });
+    reject([&] { terms.visit(old.owner.nodeId, resolve, resolve).wait(wait); });
   }
 }
 
@@ -127,6 +131,124 @@ struct Store {
     return released;
   }
 };
+
+void protectedReturn(kj::WaitScope& wait) {
+  Directory dir;
+  Store store;
+  store.highest.partners = {"other"};
+  store.highest.confirmations = 1;
+  std::vector<Member> members{old.owner, {"other", 3}};
+  unsigned attempts = 0, proposals = 0;
+  bool permitted = false;
+  LocatorRecovery<Store> peer(store, {
+    [&](const Member& owner) { return ownerLost(members, owner); },
+    [&](TermRecord) -> kj::Promise<void> { ++attempts; return kj::READY_NOW; },
+    {}});
+  auto discover = [&] { peer.follow(termLocator(old)).wait(wait); };
+  discover();
+  auto next = old;
+  ++next.number;
+  next.owner = {dir.current.nodeId, dir.current.epoch};
+  next.instance = dir.current.instance;
+  next.nonce = "reopen";
+  members.front() = next.owner;
+  expect(!includesOwner(members, old.owner), "returned epoch authorized old writes");
+  ProtectedReturn<Store> holder{dir, dir.current, store, [&] { return dir.live; }};
+  auto opening = kj::newPromiseAndFulfiller<void>();
+  auto start = [&](TermRecord proposal) -> kj::Promise<void> {
+    ++proposals;
+    expect(permitted, "invalid proposal reached acquisition");
+    expect(proposal.number == 8 && proposal.owner.nodeEpoch == 2, "reused old term");
+    co_await opening.promise;
+  };
+  auto blocked = [&] { reject([&] { holder.propose(next, start).wait(wait); }); };
+  dir.gone = true;
+  blocked();
+  dir.gone = false;
+  dir.keepOriginal = false;
+  blocked();
+  dir.keepOriginal = true;
+  dir.bound = "copy";
+  blocked();
+  dir.bound = old.owner.nodeId;
+  ++dir.published.epoch;
+  blocked();
+  --dir.published.epoch;
+  dir.expire = true;
+  blocked();
+  dir.expire = false;
+  dir.live = true;
+  store.released = Release{old.shard, old.number, old.owner};
+  blocked();
+  store.released.reset();
+  store.highest.owner.nodeId = "winner";
+  dir.original.nodeId = "winner";
+  blocked();
+  dir.original.nodeId = old.owner.nodeId;
+  store.highest.owner = old.owner;
+  store.exists = false;
+  blocked();
+  store.exists = true;
+  --next.number;
+  blocked();
+  ++next.number;
+  --next.owner.nodeEpoch;
+  blocked();
+  ++next.owner.nodeEpoch;
+  expect(!proposals, "invalid proposal reached acquisition");
+  permitted = true;
+  auto pending = holder.propose(next, start);
+  expect(!pending.poll(wait) && proposals == 1, "return required its own release");
+  discover();
+  expect(!attempts, "peer took over during protected return");
+  opening.fulfiller->fulfill();
+  pending.wait(wait);
+  members.erase(members.begin());
+  discover();
+  expect(attempts == 1, "missed actual owner loss");
+}
+
+void retained(kj::WaitScope& wait) {
+  bool excluded = false, confirmed = false;
+  unsigned owned = 0, scans = 0, drains = 0;
+  auto upload = kj::newPromiseAndFulfiller<void>();
+  DepartureTerms terms{[] {}, []() -> kj::Promise<void> { return kj::READY_NOW; },
+    [&](auto cursor) -> kj::Promise<OwnedPage> {
+      expect(!cursor, "owned cursor leaked");
+      ++owned;
+      return OwnedPage{{}, false};  // A different node won before restart.
+    },
+    [&](auto cursor) -> kj::Promise<OwnedPage> {
+      ++scans;
+      expect(owned && !cursor, "missing restart scan");
+      return OwnedPage{{old}, false};
+    },
+    [&] { return excluded; }};
+  auto resume = [&] {
+    return terms.visit(old.owner.nodeId,
+        [](TermRecord) -> kj::Promise<bool> { throw std::runtime_error("released another owner"); },
+        [&](TermRecord t) -> kj::Promise<bool> {
+          expect(t.number == old.number && t.shard == old.shard, "wrong retained log");
+          if (++drains == 1) co_await upload.promise;
+          co_return confirmed;
+        });
+  };
+  reject([&] { resume().wait(wait); });
+  expect(!owned && !scans, "enumerated before durable exclusion");
+  excluded = true;
+  auto pending = resume();
+  expect(!pending.poll(wait) && scans == 1 && drains == 1, "empty ownership discharged a retained log");
+  excluded = false;
+  confirmed = true;
+  upload.fulfiller->fulfill();
+  reject([&] { pending.wait(wait); });
+  excluded = true;
+  confirmed = false;
+  reject([&] { resume().wait(wait); });
+  confirmed = true;
+  resume().wait(wait);
+  expect(owned == 3 && scans == 3 && drains == 3, "retry lost retained work");
+}
 
 void returning(kj::WaitScope& wait) {
   Directory dir;
@@ -358,6 +480,8 @@ int main() {
   leaving(wait, false);
   leaving(wait, true);
   incomplete(wait);
+  protectedReturn(wait);
+  retained(wait);
   returning(wait);
   handover(wait);
 }

@@ -2,7 +2,7 @@
 
 #include "state/bucket-marker.h"
 #include "owner-recovery.h"
-#include "terms.h"
+#include "term-membership.h"
 
 #include <kj/debug.h>
 
@@ -28,15 +28,28 @@ struct DepartureTerms {
   // outstanding acquisitions, OPENs and partner changes before paging.
   std::function<void()> stop;
   std::function<kj::Promise<void>()> settle;
-  std::function<kj::Promise<OwnedPage>(std::optional<OwnedPosition>)> page;
+  using Page = std::function<kj::Promise<OwnedPage>(std::optional<OwnedPosition>)>;
+  Page owned;
+  // Scan the unuploaded index independently, including superseded terms.
+  // Re-read it after settling owned terms so a drained stream drops out.
+  Page retained;
+  std::function<bool()> excludedDurably;
 
   // Both permanent entry points use this after closing partner admission.
   // Leaving owns the drain, highest-term release and reconciliation. Its
   // sink must prove settlement even on a lost reply or change of owner.
   using Resolve = std::function<kj::Promise<bool>(TermRecord)>;
-  kj::Promise<void> visit(std::string nodeId, Resolve resolve) const {
+  kj::Promise<void> visit(std::string nodeId, Resolve resolve, Resolve drainRetained) const {
     stop();
     co_await settle();
+    KJ_REQUIRE(excludedDurably(), "departure fence not durable");
+    co_await scan(nodeId, owned, resolve);
+    co_await scan(nodeId, retained, drainRetained);
+    KJ_REQUIRE(excludedDurably(), "departure fence lost");
+  }
+
+private:
+  static kj::Promise<void> scan(const std::string& nodeId, const Page& page, const Resolve& resolve) {
     std::optional<OwnedPosition> after;
     for (;;) {
       auto batch = co_await page(after);
@@ -108,6 +121,34 @@ struct Handover {
       offset += batch->streams.size();
       if (offset == *total) co_return;
     }
+  }
+};
+
+// Only admit a proposal to the term module. It still selects partners,
+// recovers the last OPEN (including any sole-holder proof) and arbitrates
+// the create. The old term never grants write access on restart.
+template <class Store>
+struct ProtectedReturn {
+  state::NodeDirectory& directory;
+  state::NodeRegistration current;
+  Store& store;
+  std::function<bool()> leased;
+
+  kj::Promise<void> propose(TermRecord next, std::function<kj::Promise<void>(TermRecord)> acquire) const {
+    KJ_REQUIRE(next.owner.nodeId == current.nodeId && next.owner.nodeEpoch == current.epoch &&
+        next.instance == current.instance && leased(), "wrong returning process");
+    KJ_REQUIRE((co_await directory.newest(current.nodeId)) == current, "newer registration on return");
+    KJ_REQUIRE(!(co_await directory.retired(current.nodeId)), "retired owner");
+    KJ_REQUIRE(co_await store.active(next.shard), "inactive shard");
+    auto prior = co_await store.latest(next.shard);
+    KJ_REQUIRE(prior.has_value() && prior->shard == next.shard && prior->number && next.number > prior->number &&
+        next.number - prior->number == 1 && prior->owner.nodeId == current.nodeId &&
+        prior->owner.nodeEpoch && prior->owner.nodeEpoch < current.epoch, "another highest term");
+    KJ_REQUIRE(!(co_await store.release(next.shard, prior->number)), "released before return");
+    state::NodeRegistration original{prior->owner.nodeId, prior->instance, prior->owner.nodeEpoch};
+    KJ_REQUIRE(directory.boundNodeId() == current.nodeId && directory.recorded(original) &&
+        directory.recorded(current) && leased(), "different directory or lost lease");
+    co_await acquire(std::move(next));
   }
 };
 
