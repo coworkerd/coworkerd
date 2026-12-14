@@ -569,19 +569,29 @@ function defaultSuites() {
         }),
       },
     })),
-    ...[['local', 0], ['forwarded', 0], ['home-peer', 0], ['two-peers', 0],
-      ['local', 35000], ['home-peer', 35000], ['local', 0, true],
-      ['local', 0, false, 'client'], ['local', 0, false, 'object'],
-      ['home-peer', 0, false, 'client'], ['home-peer', 0, false, 'object'],
-      ['two-peers', 0, false, 'lost-leg']].map(([route, holdMs, park, ending]) => ({
-      selected: [[`websocket-parked-busy-${route}${holdMs ? '-long' : park ? '-park' : ending ? '-' + ending : ''}`,
-        cluster => parkedWebSocketBusyHandoff(cluster, route, { holdMs, park, ending })]],
+    ...[
+      // Each local or home-peer variant reuses its route's tenant and expects fresh handoff counters.
+      { routes: ['local'] },
+      // Distinct tenants and execution counters on node-2 and node-3. Each case removes its gates.
+      { routes: ['forwarded', 'two-peers'] },
+      { routes: ['home-peer'] },
+      { routes: ['local'], holdMs: 35000 }, { routes: ['home-peer'], holdMs: 35000 },
+      { routes: ['local'], park: true },
+      { routes: ['local'], ending: 'client' }, { routes: ['local'], ending: 'object' },
+      { routes: ['home-peer'], ending: 'client' }, { routes: ['home-peer'], ending: 'object' },
+      // This case kills the ingress and needs fresh two-peers counters.
+      { routes: ['two-peers'], ending: 'lost-leg' },
+    ].map(({ routes, holdMs, park, ending }) => ({
+      selected: routes.map(route => [
+        `websocket-parked-busy-${route}${holdMs ? '-long' : park ? '-park' : ending ? '-' + ending : ''}`,
+        cluster => parkedWebSocketBusyHandoff(cluster, route, { holdMs, park, ending }),
+      ]),
       options: {
-        singleNode: route === 'local', controlDurableLifecycle: true, writableDurableLifecycle: true,
+        singleNode: routes.includes('local'), controlDurableLifecycle: true, writableDurableLifecycle: true,
         nodeEnvironment: () => ({ COWORKERD_TIMING: '1' }),
         durableFixtureNodes: ['node-1', 'node-2', 'node-3'],
         configureNode: node => ({
-          ingressPlacement: (route === 'forwarded' || route === 'two-peers') && node === 'node-1',
+          ingressPlacement: (routes.includes('forwarded') || routes.includes('two-peers')) && node === 'node-1',
           placement: { homeProbability: 1 },
           processPool: { count: 1 }, durableObjects: { processes: 1, peers: 0 },
         }),
