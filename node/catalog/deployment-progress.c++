@@ -27,7 +27,12 @@ bool DeploymentProgress::finish(const RefreshTicket& read, std::optional<uint64_
   if (it == loaded.end() || read.serial == 0 || it->second.ticket != read.serial) return false;
   auto& entry = it->second;
   entry.ticket = 0;
-  if (!revision || *revision == 0 || *revision < entry.required || *revision < entry.installed) return false;
+  if (!revision || *revision == 0 || *revision < entry.required || *revision < entry.installed) {
+    // A failed first load leaves nothing in the catalog. A failed refresh
+    // must still block confirmation for the version that remains installed.
+    if (entry.installed == 0) loaded.erase(it);
+    return false;
+  }
   if (entry.installed != *revision) localChange();
   entry.installed = *revision;
   entry.pending = false;
@@ -70,9 +75,21 @@ std::optional<std::vector<RefreshTicket>> DeploymentProgress::apply(
     reads.push_back(begin(id));
   }
   // No await between recording the pending set and publishing the cursor.
-  for (const auto& [writer, sequence] : complete->through) positions[writer] = sequence;
+  for (const auto& [writer, sequence] : complete->through) {
+    // Discovery may predate an exact-name read in this same batch. Keep
+    // newly reached positions, but don't mistake a copied cursor for a read.
+    auto old = positions.find(writer);
+    if (observedHeads && !observedHeads->contains(writer) &&
+        old != positions.end() && old->second == sequence) {
+      positions.erase(old);
+    } else {
+      positions[writer] = sequence;
+    }
+  }
   if (observedHeads) {
-    std::erase_if(positions, [&](const auto& row) { return !observedHeads->contains(row.first); });
+    std::erase_if(positions, [&](const auto& row) {
+      return !observedHeads->contains(row.first) && !complete->through.contains(row.first);
+    });
   }
   ++batch;
   return reads;

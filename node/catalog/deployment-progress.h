@@ -48,6 +48,8 @@ WaitDecision deploymentWait(const state::ChangeKey&, const std::string& tenant,
 // Single event loop. Register even a first load before starting its read.
 // The catalog passes back the ticket and a fully installed revision, or
 // null on failure. A newer ticket supersedes every earlier read of that id.
+// After an abandoned first load start a fresh latest-state read on retry.
+// A failed refresh of an installed tenant retains its pending requirement.
 struct RefreshTicket {
   std::string tenant;
   uint64_t serial;
@@ -69,6 +71,8 @@ public:
   // the batch was processed without reads. Null means retry from through().
   // Each delivery can cover just one writer. Only pass observedHeads
   // with a complete writer discovery. Its values are never progress.
+  // A writer absent from discovery retires unless the same delivery
+  // establishes a new position for it by reading changes.
   std::optional<std::vector<RefreshTicket>> apply(
       uint64_t version, const std::optional<state::Changes>& complete,
       const std::optional<state::Cursor>& observedHeads = std::nullopt);

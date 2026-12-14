@@ -1,5 +1,9 @@
 #include "deployment-progress.h"
 
+#include "json.h"
+
+#include <capnp/message.h>
+
 #include <algorithm>
 #include <array>
 #include <iostream>
@@ -38,15 +42,22 @@ void deliveries() {
   check(report(node).took({A, 2}, "cold") && report(node).took({B, 1}, "cold"), "independent writers");
   check(!report(node).took({B, 2}, "cold"), "position short");
   check(!node.apply(before, change(A, 4, "a", 9)), "late page");
-  check(!node.apply(node.batchVersion(), change(A, 1, "a", 9)), "cursor regression");
+  auto version = node.batchVersion();
+  check(!node.apply(version, change(A, 1, "a", 9)), "cursor regression");
+  check(node.through() == state::Cursor{{A, 2}, {B, 1}} && node.batchVersion() == version &&
+      report(node).took({A, 2}, "a"), "regression changed progress");
   auto first = node.begin("a");
+  auto initialPlan = node.planVersion();
   auto reads = node.apply(node.batchVersion(), change(A, 3, "a", 9)).value();
+  check(node.planVersion() == initialPlan, "scheduling invalidated a plan");
   check(reads.size() == 1 && !node.finish(first, 8), "first load overtaken");
-  check(!node.finish(reads.front(), std::nullopt), "failed refresh");
+  check(!node.finish(reads.front(), std::nullopt) && node.planVersion() == initialPlan,
+      "failed first load invalidated a plan");
   check(!node.finish(reads.front(), 9), "duplicate completion");
-  check(!report(node).took({A, 3}, "a") && report(node).took({A, 3}, "b"), "pending is tenant scoped");
-  check(!node.finish(node.begin("a"), 8), "required revision survives failure");
-  check(node.finish(node.begin("a"), 9), "retry");
+  check(report(node).took({A, 3}, "a") && report(node).loadedTenants == 0, "abandoned first load");
+  auto retry = node.begin("a");
+  check(node.planVersion() == initialPlan && node.finish(retry, 9) &&
+      node.planVersion() != initialPlan, "first installation must invalidate");
   check(node.trialReady("a", 9) && !node.trialReady("a", 10), "tenant revision");
   auto plan = node.planVersion();
   check(plan != 0 && node.through() == state::Cursor{{A, 3}, {B, 1}},
@@ -71,22 +82,80 @@ void deliveries() {
   check(node.finish(recovery.front(), 10) && report(node).took({B, 4}, "a"), "gap repaired");
 }
 
+void failedLoads() {
+  DeploymentProgress node({{A, 1}});
+  check(node.finish(node.begin("a"), 9), "warm a");
+  for (auto id : {"b", "c"}) check(!node.finish(node.begin(id), std::nullopt), "timeout");
+  auto one = node.summary(1, 4096, {}).value();
+  check(one.loadedTenants == 1 && one.pending.empty() && !one.pendingCut &&
+      one.took({A, 1}, "a"), "abandoned loads blocked resident");
+  Changes gap{};
+  gap.recheckLoaded = true;
+  auto reads = node.apply(node.batchVersion(), gap).value();
+  check(reads.size() == 1 && reads.front().tenant == "a", "gap retried abandoned loads");
+  check(node.finish(reads.front(), 9), "recheck");
+  auto plan = node.planVersion();
+  auto next = node.apply(node.batchVersion(), change(A, 2, "a", 10)).value().at(0);
+  check(node.planVersion() == plan, "scheduled refresh invalidated");
+  check(!node.finish(next, std::nullopt) && node.planVersion() == plan, "failed refresh invalidated");
+  check(!report(node).took({A, 2}, "a") && report(node).took({A, 2}, "b") &&
+      !node.trialReady("a", 9), "resident not pending");
+  check(!node.finish(node.begin("a"), 9), "lost pending requirement");
+  auto retry = node.begin("a");
+  check(node.planVersion() == plan && node.finish(retry, 10) && node.planVersion() != plan &&
+      report(node).took({A, 2}, "a"), "refresh installation");
+}
+
+void discovery() {
+  DeploymentProgress node({{A, 9}, {B, 2}});
+  auto page = change(A, 10, "cold", 3);
+  page.through[B] = 2;  // unchanged input cursor, no read of B
+  check(node.apply(node.batchVersion(), page, state::Cursor{}).value().empty(), "late append");
+  check(node.through() == state::Cursor{{A, 10}} && report(node).took({A, 10}, "cold"),
+      "discovery erased newer evidence or retained retired writer");
+  auto captured = node.batchVersion();
+  check(node.apply(captured, Changes{}, state::Cursor{}).has_value() && node.through().empty(),
+      "retire writer");
+  check(!node.apply(captured, page) && node.through().empty(), "late reply after retirement");
+}
+
 void coalescing() {
+  for (bool highFirst : {false, true}) {
+    DeploymentProgress node;
+    check(node.finish(node.begin("a"), 3), "initial");
+    auto page = change(A, 1, "a", highFirst ? 9 : 5);
+    page.through[B] = 1;
+    page.entries.push_back(change(B, 1, "a", highFirst ? 5 : 9).entries.front());
+    auto reads = node.apply(node.batchVersion(), page).value();
+    check(reads.size() == 1 && !node.finish(reads.front(), 8), "one read at highest revision");
+    for (auto writer : {A, B}) check(!report(node).took({writer, 1}, "a"), "both writers pending");
+    check(node.finish(node.begin("a"), 9), "caught up");
+    for (auto writer : {A, B}) check(report(node).took({writer, 1}, "a"), "both writers confirmed");
+    check(!node.apply(node.batchVersion(), std::nullopt, state::Cursor{}) &&
+        node.through().size() == 2, "incomplete discovery");
+  }
+}
+
+void overlapping() {
   DeploymentProgress node;
-  auto before = node.batchVersion();
-  check(node.finish(node.begin("a"), 3), "initial");
-  auto page = change(A, 1, "a", 9);
-  page.through[B] = 1;
-  page.entries.push_back(change(B, 1, "a", 5).entries.front());
-  auto reads = node.apply(before, page).value();
-  check(reads.size() == 1 && !node.finish(reads.front(), 5), "one read at highest revision");
-  check(!report(node).took({B, 1}, "a"), "both writers pending");
-  check(node.finish(node.begin("a"), 9), "caught up");
-  check(!node.apply(node.batchVersion(), std::nullopt, state::Cursor{}) &&
-      node.through().size() == 2, "incomplete discovery");
-  check(node.apply(node.batchVersion(), Changes{}, state::Cursor{}).has_value() &&
-      node.through().empty(), "retire writers");
-  check(!node.apply(before, page), "old reply after retirement");
+  auto first = node.begin("a");
+  check(node.finish(first, 9) && !node.finish(first, 10), "successful ticket reused");
+  check(node.finish(node.begin("b"), 3) && node.trialReady("a", 8) &&
+      !node.trialReady("b", 8), "trial isolation");
+  for (int i = 0; i < 2; ++i) check(!node.finish(node.begin("a"), 8), "rollback installed");
+  check(node.finish(node.begin("a"), 9), "restore a");
+  auto old = node.begin("a");
+  auto next = node.begin("a");
+  check(!node.finish(old, 10) && !node.finish(next, std::nullopt) &&
+      !node.trialReady("a", 9), "superseded ticket accepted");
+  auto gap = change(A, 1, "a", 11);
+  gap.recheckLoaded = true;
+  auto reads = node.apply(node.batchVersion(), gap).value();
+  check(reads.size() == 2 && reads[0].tenant == "a" && reads[1].tenant == "b",
+      "gap missed resident");
+  check(!node.finish(reads[0], std::nullopt) && node.finish(reads[1], 3), "gap outcomes");
+  auto low = node.apply(node.batchVersion(), change(B, 1, "a", 5)).value().at(0);
+  check(!node.finish(low, 10) && node.finish(node.begin("a"), 11), "lower batch replaced requirement");
 }
 
 void membership() {
@@ -115,12 +184,56 @@ void membership() {
   check(!decide(true, true).confirmed, "missing membership");
 }
 
+void verifyJson(const ProgressSummary& summary, bool cut) {
+  auto bytes = summary.json();
+  capnp::MallocMessageBuilder message;
+  auto root = message.initRoot<capnp::JsonValue>();
+  capnp::JsonCodec().decodeRaw(kj::arrayPtr(bytes.data(), bytes.size()), root);
+  auto data = root.asReader();
+  auto through = json::field(data, "through");
+  auto pending = json::field(data, "pending").getArray();
+  check(json::text(data, "coverage") == "loaded" && json::field(data, "tenants").getNumber() == 2 &&
+      json::field(data, "writersCut").getBoolean() == cut &&
+      !json::field(data, "pendingCut").getBoolean(), "serialized counts and flags");
+  check(pending.size() == 2 && pending[0].getString() == "a" &&
+      pending[1].getString() == "b", "serialized pending names");
+  check(through.getObject().size() == (cut ? 1u : 2u) && json::integer(through, A) == UINT64_MAX &&
+      (cut || json::integer(through, B) == 1), "serialized writer positions");
+  if (!cut) {
+    check(json::field(data, "workers").getNumber() == 5 && json::text(data, "digest") == "a\"b",
+        "serialized loaded stats");
+  }
+}
+
+void ceiling() {
+  constexpr size_t ceiling = 256 * 1024;
+  // A 16-character writer and a one-digit position use 23 bytes with
+  // the separator. Widen positions until the complete report fits exactly.
+  state::Cursor writers;
+  auto available = ceiling - ProgressSummary{}.json().size() + 1;
+  for (size_t i = 0; i < available / 23; ++i) {
+    auto id = std::to_string(i);
+    writers.emplace(std::string(16 - id.size(), '0') + id, 1);
+  }
+  auto row = writers.begin();
+  for (size_t extra = available % 23; extra; --extra) (row++)->second = 10;
+  auto exact = DeploymentProgress(writers).summary(0, ceiling + 1, {}).value();
+  check(!exact.writersCut && exact.json().size() == ceiling, "exact 256 KiB fit");
+  row->second = 10;
+  auto over = DeploymentProgress(writers).summary(0, ceiling + 1, {}).value();
+  check(over.writersCut && over.through.size() + 1 == writers.size() &&
+      over.json().size() <= ceiling, "one byte over 256 KiB");
+}
+
 void bounds() {
   DeploymentProgress node({{A, UINT64_MAX}, {B, 1}});
   node.begin("a");
+  auto none = node.summary(0, 4096, {}).value();
+  check(none.pendingCut && none.pending.empty() && !none.took({B, 1}, "other"), "zero pending slots");
   node.begin("b");
   const LoadedStats stats{5, "a\"b"};
   auto full = node.summary(2, 4096, stats).value();
+  verifyJson(full, false);
   check(full.json().find("\"coverage\":\"loaded\"") != std::string::npos &&
       full.json().find("\"workers\":5") != std::string::npos && full.loadedTenants == 2 &&
       full.json().find("a\\\"b") != std::string::npos, "local stats and escaped digest");
@@ -128,7 +241,7 @@ void bounds() {
   auto cut = node.summary(1, 4096, stats).value();
   check(cut.pendingCut && cut.pending.size() == 1 && !cut.took({B, 1}, "other"), "cut fails closed");
   check(cut.json().find("\"pendingCut\":true") != std::string::npos, "visible truncation");
-  bool sawWriterCut = false, sawPendingCut = false;
+  bool sawWriterCut = false, sawPendingCut = false, decodedCut = false;
   for (size_t bytes = 0; bytes <= full.json().size(); ++bytes) {
     auto item = node.summary(2, bytes, stats);
     if (!item) continue;
@@ -137,12 +250,16 @@ void bounds() {
       sawPendingCut = true;
       check(item->pendingCut, "pending byte cut");
     }
+    if (item->through.size() == 1 && !decodedCut) {
+      verifyJson(*item, true);
+      decodedCut = true;
+    }
     if (!item->through.contains(B)) {
       sawWriterCut = true;
       check(item->writersCut && !item->took({B, 1}, "other"), "omitted writer");
     }
   }
-  check(sawWriterCut && sawPendingCut && !node.summary(2, 0, stats), "envelope");
+  check(decodedCut && sawWriterCut && sawPendingCut && !node.summary(2, 0, stats), "envelope");
   check(!node.summary(2, 1000000, {1, std::string(300000, 'x')})->local, "node summary maximum");
   check(node.summary(2, full.json().size(), stats)->json() == full.json(), "exact fit");
 }
@@ -161,17 +278,18 @@ void orders() {
     auto old = east.begin("a");
     check(west.finish(west.begin("b"), 1), "warm west");
     bool resident = true, pending = true, original = true, restarted = false, gap = false;
+    bool installed = false;
     for (auto event : events) {
       switch (event) {
         case LOAD:
           check(east.finish(east.begin("a"), 7), "fresh load");
-          resident = true;
+          resident = installed = true;
           pending = false;
           original = false;
           break;
         case EVICT:
           east.evict("a");
-          resident = pending = original = false;
+          resident = installed = pending = original = false;
           break;
         case RESTART: {
           auto page = change(B, 1, "a", 6);
@@ -196,13 +314,16 @@ void orders() {
         case FAILURE:
           if (resident) {
             check(!east.finish(east.begin("a"), std::nullopt), "failure");
-            pending = true;
+            pending = resident = installed;
             original = false;
           }
           break;
         case LATE:
           check(east.finish(old, 1) == original, "late completion");
-          if (original) pending = false;
+          if (original) {
+            pending = false;
+            installed = true;
+          }
           break;
       }
       auto e = report(east), w = report(west);
@@ -220,10 +341,14 @@ void orders() {
 int main() {
   try {
     deliveries();
+    failedLoads();
+    discovery();
+    overlapping();
     coalescing();
     membership();
     bounds();
     orders();
+    ceiling();
   } catch (const std::exception& e) {
     std::cerr << "progress failed: " << e.what() << '\n';
     return 1;
