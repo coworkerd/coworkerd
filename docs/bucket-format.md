@@ -600,8 +600,17 @@ Only the internal tool changes the system tenant's manifest.
   `dispatched: false` before reading the store or charging a miss.
   This takes precedence even when the node's miss allowance is exhausted.
   Free a slot and retry in the same exhausted window to get `MISS_LIMIT`.
-- A new cold hostname lookup can lead to a resident tenant even when
-  every tenant slot is pinned. With no miss allowance left, return
+- Pending hostname decisions have their own table. A caller joining a
+  pending decision needs no new slot or reservation.
+  If the table has no room for another distinct hostname, return
+  `CACHE_FULL` before checking the miss allowance, reading the store or
+  dispatching. A slot frees when its decision finishes.
+  For example, let two pending claims fill the table and
+  spend the last two reservations. A third hostname gets `CACHE_FULL`.
+  Finish one decision and retry the third hostname in the same exhausted
+  window to get `MISS_LIMIT`.
+- With room for a hostname decision, a cold lookup can lead to a resident
+  tenant even when every tenant slot is pinned. With no allowance left, return
   `MISS_LIMIT` before any read. Otherwise spend one reservation to resolve
   the claim and manifest under section 5. A resident owner can serve
   without a new slot. If the confirmed owner needs a slot and none is
@@ -613,13 +622,18 @@ Only the internal tool changes the system tenant's manifest.
   the second lookup. Refuse a cold lookup for C in the same window.
   If a cold lookup reaches admission with no allowance left, refuse it
   before reading the store or dispatching. Return HTTP 503 with `MISS_LIMIT`,
-  `retryable: true` and `dispatched: false`. Set `Retry-After` to the time
-  left in the current window rounded up to whole seconds, with a minimum
-  of 1. For example, 2,499 ms left gives 3 and an expired window gives 1.
-  If the window expires between refusal and reply, return 1 even when a
-  new lookup could already succeed. The same minimum applies with zero
-  allowance. In that case each cold retry is refused without a store read,
-  and warm hits still work. The delay promises no future admission.
+  `retryable: true` and `dispatched: false`.
+- Prepare `Retry-After` for `MISS_LIMIT` from the node's current miss
+  budget at reply time. Spend no reservation and keep no deadline per
+  refusal. If the current window is exhausted and still running, round
+  its remaining time up to whole seconds, with a minimum of 1. Return 1
+  if the window has expired or a reservation is available.
+  For example, with zero allowance and a 2,500 ms window starting at 0,
+  refuse A at 1 ms. An immediate reply gives 3. Delay the reply until
+  3,000 ms with no intervening lookup and it gives 1. If B starts a new
+  window at 3,000 ms just before A's reply, that window is already
+  exhausted and A gets 3. Neither lookup reads the store. Warm hits
+  still work and the delay promises no future admission.
 - Only the internal tool writes the manifest of the system tenant `default`, which every node keeps loaded.
   An ordinary tenant can specify an exact hostname it holds. For the default host or the
   wildcard `*`, the first complete path segment must be its tenant id. Turning off

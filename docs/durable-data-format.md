@@ -222,9 +222,14 @@ database of this object. The check needs no scan of other objects.
 | Rule | When | What |
 | --- | --- | --- |
 | Upload | Every 30 seconds | For every database written in that time, the new commits become one small log, or several when they do not fit one request. Databases not written get none |
-| Merge | Replay selects at least 64 small logs or at least 32 MiB of small logs | The owner builds one merged log from its local copies, uploads it and prunes eligible files under sections 5 and 10 |
-| Snapshot | The logs not covered by a snapshot reach max(database size, 4 MiB) | A new snapshot is uploaded, then the snapshots and logs it covers are deleted |
+| Merge | Replay selects at least 64 small logs or at least 32 MiB of small logs | Unless a snapshot is due, the owner builds one merged log from its local copies, uploads it and prunes eligible files under sections 5 and 10 |
+| Snapshot | The logs not covered by a snapshot reach max(database size, 4 MiB) | The owner uploads a new snapshot and prunes eligible files under sections 5 and 10 |
 
+- If a snapshot and a merge are both due, take the snapshot first.
+  Verify it before publication. After publishing it, recompute what is
+  due from the remaining replay inputs. Never build a merge for logs
+  the snapshot already covers. Keep each input until sections 5 and 10
+  permit deletion.
 - The merge thresholds bound replay cost. Count only the small logs
   selected under section 3. A skipped small log contributes neither a file
   nor bytes, even if it has never been merged. Count each selected file
@@ -239,10 +244,12 @@ database of this object. The check needs no scan of other objects.
   or snapshot prunes it when retention permits (sections 5 and 10).
 - After a snapshot through 3, small logs [2,4] and [3,4] in the same
   term both cover position 4. Neither starts there. In either listing
-  order replay selects [3,4], even if it is larger. With 31 MiB of later
-  selected small logs and fewer than 64 selected small logs in all,
-  a 512 KiB [3,4] brings the total to 31.5 MiB. A 2 MiB [3,4] brings it
-  to 33 MiB and triggers a merge.
+  order replay selects [3,4], even if it is larger. Suppose the remaining
+  replay inputs are 31 MiB of later small logs, with fewer than 64 small
+  logs selected in all. A 512 KiB [3,4] brings the total to 31.5 MiB.
+  A 2 MiB [3,4] brings it to 33 MiB. At 33 MiB a 128 MiB database needs
+  only a merge. A 16 MiB database meets both thresholds, so the owner
+  takes a snapshot first.
 - Suppose a small log and a verified merge both cover [1,2] in the same
   term, followed by 63 single-commit small logs. Replay selects the merge
   in either listing order. Count only the 63 selected small logs and
