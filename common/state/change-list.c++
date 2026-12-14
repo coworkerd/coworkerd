@@ -139,6 +139,7 @@ std::optional<Change> decodeChange(std::string_view bytes) {
 }
 
 struct PagedChangeStore::Scan {
+  ListingProgress progress;
   ChangeWindow window;
   std::string token;
 };
@@ -171,7 +172,7 @@ kj::Promise<ChangeStore::Hint> PagedChangeStore::lookup(ChangeKey at) {
 
 kj::Promise<bool> PagedChangeStore::nextPage(Scan& walk) {
   auto page = co_await bucket.listPage(changesPrefix(), pageSize, walk.token);
-  KJ_REQUIRE(page.nextToken.empty() || page.nextToken != walk.token, "stalled change listing");
+  walk.progress.advance(page.nextToken);
   for (auto& item : page.objects) {
     if (auto at = position(item.key)) {
       walk.window.first.try_emplace(at->writer, at->sequence);
@@ -209,10 +210,11 @@ kj::Promise<Cursor> PagedChangeStore::firstKept() {
 }
 
 kj::Promise<void> PagedChangeStore::prune(uint64_t keepMs) {
+  ListingProgress progress;
   std::string token, retained;
   do {
     auto page = co_await bucket.listPage(changesPrefix(), pageSize, token);
-    KJ_REQUIRE(page.nextToken.empty() || page.nextToken != token, "stalled change pruning");
+    progress.advance(page.nextToken);
     for (auto& item : page.objects) {
       auto at = position(item.key);
       if (!at || at->writer == retained) continue;

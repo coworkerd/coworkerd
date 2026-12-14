@@ -53,6 +53,7 @@ struct Bucket final: ChangeBucket {
   std::function<void()> beforeRead;
   kj::Promise<void>* delayedDelete = nullptr;
   std::function<void(unsigned)> onPage;
+  bool cycle = false, expiredOnRepeat = false;
 
   void put(ChangeKey at, Change change, uint64_t modified = 100) {
     objects[key(at)] = {encodeChange(change), modified};
@@ -80,6 +81,14 @@ struct Bucket final: ChangeBucket {
     if (onPage) onPage(pages);
     ObjectListingPage page;
     page.dateUnixMs = now;
+    if (cycle) {
+      check(pages <= 3, "read past a repeated continuation");
+      check(token == (pages == 1 ? "" : pages == 2 ? "A" : "B"), "lost continuation");
+      page.nextToken = pages == 2 ? "B" : "A";
+      if (pages == 3 && expiredOnRepeat)
+        page.objects.push_back({key(ChangeKey{a, 2}), 1, {}, 0, now});
+      co_return page;
+    }
     if (token.empty() && emptyFirst) {
       page.nextToken = "empty";
       co_return page;
@@ -495,6 +504,36 @@ void bounds(kj::WaitScope& wait) {
   check(behind.applied() == heads, "retry rotation lost a writer");
 }
 
+void repeatedContinuation(kj::WaitScope& wait) {
+  for (bool expired : {false, true}) {
+    Bucket bucket;
+    PagedChangeStore store(bucket, 1, 1);
+    Catalog catalog;
+    ChangeReader reader(store, {}, std::ref(catalog));
+    bucket.put({a, 2}, edit(2), 1);
+    bucket.cycle = true;
+    bucket.expiredOnRepeat = expired;
+    for (bool prune : {false, true}) {
+      bucket.pages = 0;
+      bool failed = false;
+      try {
+        if (prune) store.prune(10).wait(wait);
+        else for (int i = 0; i < 3; ++i) reader.poll(1, true, false).wait(wait);
+      } catch (const kj::Exception& error) {
+        failed = isStorageFailure(error);
+      }
+      check(failed && bucket.pages == 3, prune ? "prune accepted A-B-A" : "discovery accepted A-B-A");
+      check(bucket.removes.empty() && bucket.gets.empty() && !reader.pending() &&
+          reader.applied().empty() && !catalog.rechecks, "processed or published an incomplete scan");
+    }
+    bucket.cycle = false;
+    reader.poll(1, true, false).wait(wait);
+    check(reader.applied() == Cursor{{a, 2}}, "failed discovery poisoned its successor");
+    store.prune(10).wait(wait);
+    check(bucket.removes == std::vector{key(ChangeKey{a, 2})}, "failed prune poisoned its successor");
+  }
+}
+
 void pages(kj::WaitScope& wait) {
   Bucket bucket;
   bucket.emptyFirst = true;
@@ -578,6 +617,11 @@ void futureHint(kj::WaitScope& wait) {
       !reader.pending(), "future hint recovery did not converge");
   reader.poll(1, false, true).wait(wait);
   check(rechecks == 3, "timer stalled after future hint");
+  catalog.facts["left"] = 3;
+  bucket.put({a, 2}, edit(3, "left"));
+  reader.poll(2, false, false).wait(wait);
+  check(reader.applied() == Cursor{{a, 2}, {b, 1}} && catalog.loaded == catalog.facts &&
+      bucket.objects.contains(key(ChangeKey{a, 1})), "waited for unsupported hint to expire");
 
   // The marker collaborator refuses the bucket before serving an
   // incompatible read. Only a local hint version has gap semantics.
@@ -1040,6 +1084,7 @@ int main() {
     churn(wait);
     bounds(wait);
     pages(wait);
+    repeatedContinuation(wait);
     orders(wait);
     loadRace(wait);
     recover(wait);
