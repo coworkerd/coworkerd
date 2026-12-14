@@ -55,7 +55,7 @@ struct Store final: MarkerStore, NamespaceReader {
   }
   std::optional<ObjectResponse> readError, deleteReply;
   bool pause = false, lose = false;
-  std::string changeAt;
+  std::string changeAt, pauseToken;
   std::optional<uint32_t> outerLimit;
 
   using Upload = std::pair<std::string, std::string>;
@@ -92,7 +92,7 @@ struct Store final: MarkerStore, NamespaceReader {
     check(ObjectStore::stateKey(prefix, true), "bad listing prefix");
     lists.emplace_back(prefix, token);
     check(lists.size() <= 32, "scan failed to stop");
-    if (pause) co_await kj::Promise<void>(kj::NEVER_DONE);
+    if (pause || (!pauseToken.empty() && token == pauseToken)) co_await kj::Promise<void>(kj::NEVER_DONE);
     if (changeAt == prefix) actual = newBucket(expected.format);
     if (prefix == credentialsPrefix("a") && token.empty() && !pages.contains({prefix, token}))
       co_return ObjectListingPage{};
@@ -269,6 +269,64 @@ void credentials(kj::WaitScope& wait) {
   s.deleteReply = ObjectResponse{503, {}};
   fails(wait, r.sweepDeletedTenants());
   check(s.removed == std::vector{name} && s.data.contains(name), "continued purge after credential failure");
+}
+
+void credentialBoundary(kj::WaitScope& wait) {
+  Store s;
+  Registry r(s);
+  auto& keys = r.credentials();
+  s.latest = Manifest{};
+  s.latest->status = "active";
+  for (auto id: {"a", "aa", "default"}) {
+    s.data[key(TenantIdKey{id, false})] = encodeRegistration(TenantRegistration{id, 1});
+  }
+  s.latest->tenantId = "default";
+  fails(wait, control::issue(keys, "default", "tenant:default", {}, 1, 0), false);
+  check(s.writes.empty() && s.tenantReads.empty(), "attempted system credential issuance");
+
+  s.latest->tenantId = "a";
+  auto token = control::issue(keys, "a", "tenant:a", {}, 2, 0).wait(wait);
+  auto name = key(CredentialKey{"a", token.keyId, false});
+  auto revoked = key(CredentialKey{"a", token.keyId, true});
+  auto sibling = key(CredentialKey{"aa", token.keyId, false});
+  auto other = token;
+  other.tenantId = "aa";
+  auto record = control::decodeCredential(s.data.at(name)).value();
+  record.tenantId = "aa";
+  record.scope = "tenant:aa";
+  check(keys.createOnce(record).wait(wait), "same suffix collided across tenants");
+  auto preserved = s.data.at(sibling);
+  control::revoke(keys, {"a", token.keyId, 3}).wait(wait);
+  check(!control::verify(keys, token, "tenant:a", 4).wait(wait), "revocation missed the named key");
+  s.latest->tenantId = "aa";
+  s.reads.clear();
+  check(control::verify(keys, other, "tenant:aa", 4).wait(wait).has_value(), "cross-tenant revocation");
+  check(s.reads == std::vector{sibling, key(CredentialKey{"aa", token.keyId, true})} && s.lists.empty(),
+      "credential authentication exceeded its two named reads");
+
+  s.data[mark] = encodeDeletion(TenantDeletion{"a", 5});
+  s.page(tenantIdsPrefix(), "", "", {mark});
+  auto prefix = credentialsPrefix("a");
+  s.page(prefix, "", "resume", {name});
+  s.page(prefix, "resume", "", {revoked});
+  s.pauseToken = "resume";
+  {
+    auto pending = r.sweepDeletedTenants();
+    check(!pending.poll(wait) && s.removed == std::vector{name}, "did not stop after one credential delete");
+  }
+  s.pauseToken.clear();
+  auto late = prefix + "future.record";
+  check(ObjectStore::stateKey(late, false) && !parseKey(late), "fixture needs an unknown transport key");
+  s.data[late] = "late";
+  s.page(prefix, "", "again", {revoked});
+  s.page(prefix, "again", "", {late});
+  s.page(tenantPrefix("a"), "", "");
+  Registry restarted(s);
+  restarted.sweepDeletedTenants().wait(wait);
+  check(s.removed == std::vector{name, revoked, late} && !s.data.contains(late) && !s.data.contains(revoked),
+      "restart skipped a late or unrecognized credential object");
+  check(s.data.at(sibling) == preserved && control::verify(restarted.credentials(), other, "tenant:aa", 6)
+      .wait(wait).has_value(), "restart affected the sibling key");
 }
 
 void restart(kj::WaitScope& wait) {
@@ -530,6 +588,7 @@ int main() {
   records(wait);
   revisions(wait);
   credentials(wait);
+  credentialBoundary(wait);
   restart(wait);
   cycles(wait);
   failures(wait);
