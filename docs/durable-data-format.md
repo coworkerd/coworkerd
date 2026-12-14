@@ -159,6 +159,10 @@ count intact even if it precedes acceptance. Fill any missing slots under 6.3.
   the charges in place until the same decision is verified, including after restart.
   This settles accounts only. It grants no confirmation, upload notice or takeover
   vote and never invalidates an exposed write.
+  Independently proven bucket coverage settles its own charges as soon as
+  the fence succeeds and the last borrower releases the bytes. Apply later
+  coverage as it arrives. Neither waits for the deletion lookup. Keep the stream closed
+  and retain every uncovered charge until its own obligation is resolved.
 - Uploading is not on this path. Once an upload is in the bucket, the owner tells the partners "uploaded up to here" and they drop that part. An owner that has the store's answer for a file holding a commit, while its epoch has not expired (6.5), counts that commit as confirmed as well. A file that reaches the bucket after its owner was replaced confirms nothing: the commits a successor's listing reaches when it opens the database are the history it continues, and its cut marker decides about a file that arrives after that (6.5). Before a commit that sets an alarm first reaches the bucket in any file, its hint is in the bucket (section 11). A partner uploading on its own first writes a hint due at once for each object whose own database it uploads commits of. A partner remembers which databases it holds or uploaded commits of in a term until the notice covers them or a later term of the shard is open.
 - A partner that does not get this notice for 3 upload intervals (90 seconds) uploads what it holds itself: in small logs that each fit one request, under the name the records' term gives, created only if absent, and "exists already" counts as success. A partner whose disk is full takes no more records and uploads at once. Partners never merge, never write snapshots and never delete from the bucket.
 - The logs of a database go up in order, whoever uploads them: a log is created only after the create of the one before it has succeeded, or after the uploader was told that everything before it is in the bucket. So the bucket never holds a commit of a term without the commits before it, and an upload that stopped half-way leaves no gap for a reader to meet (section 3, rule 6).
@@ -184,8 +188,11 @@ for a cold sibling. A listing alone proves no size. Reuse the settled cut on lat
 under continuous ownership. A late file excluded by that cut cannot change the total.
 
 Coordinate this scan with local commits, reservations, new bindings and deletions for that
-object. Include local commits still awaiting upload. Never replace a newer charge with a
-late scan result. Include a new facet before its first reservation. Drop a facet's charge
+object. Include local commits still awaiting upload. A scan must still describe the
+whole object when installed. Reject stale results even after eviction, deletion or
+transfer into a tenant total.
+Loading one database cannot certify its siblings or consume another object's charge.
+Include a new facet before its first reservation. Drop a facet's charge
 only after its permanent mark is confirmed and its writes have settled. A change of owner,
 an unresolved cut or incomplete evidence prevents growth on that result. Prepare the total
 outside the synchronous commit check. The first growing write can therefore wait for every
@@ -321,7 +328,9 @@ term fenced.
 
 ### 6.3 After the owner is lost
 
-A successor looks at the shard's highest term only, and acts in two cases only: the membership dropped that term's owner, or that term carries a release marker. "I cannot reach the owner" is not a reason, so there are never two owners.
+A different node may start takeover only if membership dropped the highest
+term's owner or that term carries a release marker. Loss of connectivity
+alone does not qualify. Section 6.4 covers the protected owner's return.
 
 1. The successor creates the next term, with its own partners and confirmation count.
 2. It looks for the last opened term. Going back from the term before its own, it tries to create "void" for each: created -- that term is void for good, its partners need not be asked, go on; already void -- go on; already open -- stop at this term.
@@ -395,10 +404,19 @@ read lowers the default enough.
 
 | Case | What happens |
 | --- | --- |
-| Restart, upgrade | The node does not let go. It leaves a mark "restarting, back by ..." (default 5 minutes) in its membership record. For the ownership of shards a node with that mark counts as a member until the time has passed, so the first case of 6.3 does not arise and until then nobody takes its shards. On return it takes its shards with new terms under section 6.3. Partners and a returning sole holder meet section 6.1 before handover. It reuses matching local images under section 7 |
+| Restart, upgrade | The node does not let go. It leaves a mark "restarting, back by ..." (default 5 minutes) in its membership record. For the ownership of shards a node with that mark counts as a member until the time has passed, so the first case of 6.3 does not arise and until then nobody takes its shards. On return it follows the handover steps below. Partners and a returning sole holder meet section 6.1 before handover. It reuses matching local images under section 7 |
 | Long maintenance, leaving for good | The node meets section 6.1, then writes release markers. Successors take over directly, without asking partners. They write cut markers as every owner does (6.5). Permanent departure also follows the retirement order below |
 | A partner about to restart or leave | It tells the owners whose partner it is before it stops. An owner that cannot collect its confirmations without it changes partners at once (6.1) instead of waiting for the silence time; an owner that still can does nothing. After that time of stable reachability it can fill a vacancy in a new term. A process that ends without telling falls under the silence rule |
 | Not back in time | As in 6.3 |
+
+A protected return is a continuation by the same node id and data directory.
+After checking retirement and obtaining a live membership lease, verify that
+the highest term still belongs to that node and is unreleased. The returning
+node starts a fresh term under 6.1 and follows steps 1–7 of 6.3 without
+requiring its own removal or release. It cannot resume writes in the old term.
+For its own last open term without partners it meets 6.1 itself in step 4.
+If a different node won, follow the ordinary successor and returning-holder
+rules. The restart mark alone grants no authority.
 
 Apply each stop notice to its sender. If enough partners remain when it arrives,
 a later loss of another connection follows the silence rule in 6.3. For that
@@ -415,6 +433,10 @@ authority before the fence, even if it opened after departure began. Process tha
 stable set in pages. Check each release against the highest term. If a term changed
 or a reply was lost, establish what still needs draining and releasing before proceeding.
 Every permanent departure follows the order below, including after a restart.
+Include retained owner logs even when another node now holds the highest
+term. An empty ownership page cannot discharge them. Before dispatching
+retirement, make the block on local acquisitions and confirmations durable
+across restarts. Keep it through any uncertain outcome. An unavailable retirement lookup proves nothing.
 
 Only the returning, unretired holder of the original node id and data directory
 can answer for its own open, unreleased term without partners (6.3, step 4).
@@ -474,6 +496,12 @@ must supply every page of the resulting database except the SQLite lock page. Sp
 at this boundary. Replay and merging discard all pages of the old size. A file that changes
 the page size but lacks any required page fails verification, even if the checksums match.
 Commit numbering continues and the checksum checks in section 3 still apply.
+At a contiguous join, including the first input of a batch, compare the page
+size with the verified size at the previous position. Retained chain metadata
+suffices after the previous file is pruned. A checksum alone cannot establish
+that size. For an overlap (section 3), compare with the image being advanced.
+A change requires the complete new page set in either case. Checking one
+file alone cannot certify a transition.
 
 - Snapshots and logs are LTX files of one pinned version, byte for byte as its specification says. The pin, the specification's text and a set of reference files are in the repository as test cases, and files are read both ways with the reference implementation.
 - A file is a header (format version, flags, page size, number of pages, first and last commit number, time, pre-apply checksum), the pages (ascending by page number, one version per page, each compressed on its own), a page index and a trailer (post-apply checksum, file checksum).

@@ -79,7 +79,7 @@ reproduce the writer's spelling and must accept either valid spelling under its 
 In embedded application JSON such as outbound parameters, a numeric literal denotes a finite
 binary64 value. A rewrite preserves that value. Use a string when additional decimal precision
 matters. Compare a numeric `format` by its exact decimal value before rounding.
-A record that specifies an integer token requires that spelling (sections 6.3 and 9).
+A record that specifies an integer token requires that spelling (sections 6.3, 9 and 11).
 A byte count, quota, sequence or other integer field must be exact. Reject a value that
 would round before checking a limit.
 
@@ -111,7 +111,7 @@ equal 1, while `1.00000000000000001` does not.
 A 64-bit integer in a manifest is a decimal string without padding. A sequence in a key
 still has 20 digits. A 32-bit integer is a JSON number. Maps are objects ordered by name,
 routes are sorted by host then path, and a missing optional value is written as `null`.
-Each field occurs once.
+Each defined field occurs once.
 
 | Record | Fields |
 | --- | --- |
@@ -121,8 +121,8 @@ Each field occurs once.
 | Hostname by name | `number` (nonempty string without NUL), `sequence` (positive 64-bit), including pending attempts |
 | Worker by name | Optional `active` (`versionId`, `definitionHash`, `limits`), `versions` by label (`definitionHash`, `uploadedRevision`), `routes` (list of `host`, `pathPrefix`), `secrets` by name, `namespaces` by class |
 | Sealed secret | `keyFingerprint` (first 12 hex digits of SHA-256 of `coworkerd-secrets-key` followed by the key), `nonce`, `ciphertext`, `setAtUnixMs`. AES-256-GCM authenticates `tenantId/worker/name`. The 12-byte nonce and the ciphertext with its 16-byte tag are base64 strings |
-| Class or database by name | `id`, `createdRevision`, `status`, `shards` (32-bit). A database also has `restore`, non-null exactly while restoring |
-| Restore | `sourceNamespaceId`, `requested` (signed Unix milliseconds or a bookmark), `resolved` (position). Both positions have `objectId`, `database` (32-bit), `through`, `checksum`, `imageSha256` (64 lowercase hexadecimal digits) |
+| Class or database by name | `id`, `createdRevision`, `status`, `shards` (32-bit). A database also has `restore` and `restoreReceipt`, each a Restore object or `null` |
+| Restore | `operationId` (string), `sourceNamespaceId`, `requested` (signed 64-bit Unix milliseconds as a decimal string or a bookmark), `resolved` (position). Both positions have `objectId`, `database` (32-bit), `through`, `checksum`, `imageSha256` (64 lowercase hexadecimal digits) |
 | Definition | `format`, `workerId` (tenant id and Worker name joined by a slash), `versionId`, `compatibilityDate`, `compatibilityFlags`, `mainModule`, `package` (directory hash), `bindings`, `variables`, `assets`, `assetsNotFoundHandling`, `assetsRunWorkerFirst`, `assetsRunWorkerFirstRules`, `secrets` (names), `durableObjects`, `declaredClasses`, `deletedClasses`, `renamedClasses`, optional 32-bit `subrequestLimit` |
 | Definition lists | Bindings have `name`, `workerId`, `entrypoint`, `assets`. Variables have `name`, `type`, `value`. Durable Object bindings have `binding`, `className`, `database`. Renames have `from`, `to` in migration order. Other lists sort by name or value |
 | Package | `format`, `directory` with `modules` sorted by `name` (`bytes`, `name`, `sha256`, `type`) and, when present, `assets` sorted by `path` (`bytes`, `contentType`, `path`, `sha256`). Byte counts are unsigned decimal integers written as JSON numbers. A single file also uses a package |
@@ -136,6 +136,17 @@ requests resolve to a position carrying the ordered image digest defined in
 [the durable data format](durable-data-format.md#10-deleting-namespaces-retention-restore-to-a-point-in-time),
 section 10. A requested bookmark must match the resolved object, database, commit, checksum
 and image digest exactly.
+
+The destination namespace is the database entry's `id`. The source namespace for
+both positions is `sourceNamespaceId`. The client supplies `operationId` as 16 to 128
+ASCII letters, digits or hyphens, as in the [restore API](control-plane-api.md).
+Compare it byte for byte within the tenant.
+While restoring, `restore` holds the object and `restoreReceipt` is `null`.
+Activation moves it unchanged to `restoreReceipt` in the same revision that
+sets the entry active and `restore` to `null`. An ordinary database and a deleting database have both
+fields set to `null`. An active restored database keeps its receipt until
+deletion starts (section 9). Reject any other combination on read and write.
+Both forms count in full against the manifest budget.
 
 Worker names, version labels and service or asset binding names consist of letters, digits, hyphens,
 underscores and dots. Empty names, `.` and `..` are invalid. An active pointer names a retained label
@@ -205,7 +216,8 @@ the write limit falls. Both budgets default to 8 MiB.
    module checks its hash.
 6. A reader that meets a `format` number it does not know, or a registered must-understand feature it does not
    know, stops (section 11). A change-list entry has its own version and follows section 7.1.
-   Read-only clients ignore unknown fields, even when repeated.
+   Read-only clients ignore unknown fields, even when repeated. A second occurrence of
+   a known field is invalid. The stricter rule for hash-addressed objects still applies (4.1).
 7. The periodic sweep of unregistered namespaces lists both objects and unfinished multipart uploads
    under `do/`, including prefixes visible only in the upload listing. It checks each item's age using
    its own listing page's store time and its modification or upload initiation time. Only after the
@@ -320,7 +332,8 @@ It preserves both across unrelated edits so another writer can resume the attemp
 For each new attempt draw 256 independent random bits, including after restart.
 For a given tenant and hostname, never reuse a known number, even from a
 withdrawn attempt. A withdrawn pair may have left no claim. Independent draws
-protect against reuse across writers. Retrying that attempt keeps its number.
+across writers and restarts suffice. No history of all draws is required.
+A retry of the same attempt keeps its number and sequence.
 The manifest comes first and the claim last.
 
 1. To add a hostname, read the claim with the largest sequence k, then the manifest of the tenant it names (in
@@ -338,7 +351,9 @@ The manifest comes first and the claim last.
    pair again on each revision conflict. A removed number is never listed again.
 6. A manifest lists a hostname at most once. Adding a hostname the tenant already holds
    leaves the revision, claim and number unchanged. On that path verify ownership
-   and repeat hint publication and the change announcement before answering success.
+   and publish the hint and change announcement again before answering success,
+   even if the previous add finished both writes. A new publication takes a new
+   position under section 7.1. A retry of an outstanding publication keeps its position.
    The default hostname itself cannot be claimed.
 
 Ownership follows section 5, rule 3. A delayed claim whose pair has been removed grants no ownership.
@@ -546,8 +561,10 @@ Restoring a database to a point in time writes into a new namespace. The control
 registration and commits a manifest revision that holds the target's entry marked as restoring; only then is
 data written below the new namespace. The entry records the source namespace id, original timestamp or bookmark,
 operation id, destination id and resolved position.
-A retry of the same operation and request resumes with the same destination. Refuse another
-intent under that name. Nodes never serve an entry marked as restoring. Activation
+A retry of the same operation and request resumes with the same destination.
+While a reservation or receipt exists, reject use of that operation id for another
+name or request in the tenant. Refuse another intent under the reserved name.
+Nodes never serve an entry marked as restoring. Activation
 removes that mark after verification. Abandonment follows the deletion flow above.
 
 A bookmark request and the resolved position in the reservation must agree on the source
@@ -558,8 +575,8 @@ containing that digest. Reject a disagreement on both writing and reading the
 manifest. Only a timestamp request chooses a position by time.
 
 A restore reservation fixes the target and resolved source bookmark. Source pruning continues.
-Activation replaces the pending state with an immutable receipt on the active
-database entry. Retain the operation id, original request, source identity, resolved
+Activation moves the reservation into the immutable `restoreReceipt` of section 4.1
+on the active database entry. Retain the operation id, original request, source identity, resolved
 bookmark and destination id through later tenant revisions for the life of that
 destination. After losing the activation reply, verify the same live tenant and
 destination and match the receipt exactly before returning the completed result.
@@ -675,11 +692,12 @@ Both objects are JSON. The marker and every feature use the same format number.
 
 | Object | Field | Value |
 | --- | --- | --- |
-| Both | `format` | The bucket format number as a decimal integer from 0 through 2^64 − 1 |
+| Both | `format` | An unsigned JSON integer token from 0 through 2^64 − 1, with no fraction or exponent |
 | `cluster/bucket` | `clusterId` | 16 random bytes written as 32 lowercase hexadecimal digits |
 | `cluster/features/<feature>` | `name` | The feature name from the key, in the form of section 4 |
 | `cluster/features/<feature>` | `kind` | `may-ignore` or `must-understand` |
 
+For example, format 41 requires `41`. Reject `41.0`, `41e0` and `"41"`.
 Each listed field is required exactly once. Readers ignore unknown fields, even repeated ones. The marker
 and feature readers accept up to 128 nested objects and arrays including the outer object. Ordinary traffic
 reaches this bound when a future extension nests 127 containers inside one of these otherwise flat records.
@@ -715,9 +733,15 @@ retention period. Keep the UTC hour containing the cutoff. Expire only earlier h
 
 Before seeding a replacement, exclude earlier writers of that node's hour and
 settle every outstanding write or fence it so it cannot land. A timeout, a restart
-or a quiet interval alone proves nothing. Without this guarantee the seed is
-incomplete. Read the legacy hour again after the fence. For each tenant the
-first absolute row includes its baseline and replaces only that tenant's share.
+or a quiet interval alone proves nothing. Read the legacy hour again after the
+fence. For each tenant prove that the final baseline includes every acknowledged
+charge exactly once, even after restart. An earlier write can land last after
+a later one succeeded. Waiting for both replies and reading the key again
+does not prove completeness. One way to establish it is to publish complete
+totals in order, ensuring that no older write can land after the final total.
+Without proof report that tenant's baseline as incomplete and do not seed it.
+The first absolute row includes the proven baseline and replaces only that
+tenant's share.
 For that tenant, node and hour use the highest replacement revision regardless of page order.
 
 For the same node, hour and tenant, identical legacy counts at the same
