@@ -332,6 +332,25 @@ whole namespace follows section 10.
 - A release marker records that the owner gave up the term after meeting its handover obligations. The next owner can proceed without asking that term’s partners. A node writes it on a shard's highest term when it lets the shard go (6.4), and on a term of its own without partners when it comes back and finds a later one (6.3, step 4).
 - Term files, start records and release markers are not deleted in 0.7. A shard that is in use gains a term with each takeover, each return from a restart and each change of partners; a rolling upgrade of a two-node cluster adds about three terms to each of its active shards, a few hundred bytes each. Removing old ones is not a policy that can simply be switched on: the creator of a term would first have to confirm its place after the create, as the writer of a manifest revision does (bucket-format.md, section 6.1).
 
+The three records are JSON objects. Readers ignore added fields and reject an unsupported format. The shard, term and owner in a release must match the term it releases. A retry of a term create uses the original bytes, including the nonce.
+
+| Record | Fields | Meaning |
+| --- | --- | --- |
+| All three | `format` | Positive integer matching the bucket marker |
+| Term and release | `namespaceId`, `shard`, `epoch` | Namespace id, unsigned 32-bit shard number and term number matching the key |
+| Term and release | `nodeId`, `nodeEpoch` | Owner's node id and membership epoch |
+| Term | `instance`, `nonce` | Nonempty membership instance string and 16 random bytes as 32 lowercase hexadecimal digits, freshly drawn for this proposal |
+| Term | `acquiredAtUnixMs`, `reason` | Nonnegative integer milliseconds since the Unix epoch and a string recording why the term was taken |
+| Term after the first | `previous` | Object with `epoch`, `nodeId` and `nodeEpoch` of the immediately preceding term, even if void |
+| Term | `partners`, `confirmations` | Array of distinct node ids in shard order excluding the owner, and an unsigned 32-bit count from 1 to the array length (0 for an empty array) |
+| Start | `start` | String `"open"` or `"void"` |
+
+All listed fields are required where shown. The first term omits `previous`. Both `epoch` and `nodeEpoch` are positive unsigned 64-bit integers written as decimal strings without leading zeros. The other numbers in the table are unsigned JSON integer tokens without fractions or exponents, below 2^53 for exact representation. The fields `instance` and `reason` contain no NUL. Node ids follow bucket-format.md §4. Field names must be distinct in a record and in `previous`, including names a reader ignores. The JSON reader accepts up to 64 levels of nested objects and arrays, counting the record itself, including in unknown fields.
+
+Ordinary traffic produces at most two levels of nesting. Reaching the nesting bound would require an extension. The 32-bit count would require more than four billion partners, and even a million term or membership changes per second would take over 580,000 years to exhaust a 64-bit epoch. The timestamp bound is more than 280,000 years from the Unix epoch. The format number changes only on a format change. Node id and nonce lengths are fixed when constructing identities, independent of traffic.
+
+For a fresh proposal the confirmation count can be raised from half of the partners rounded up, up to the whole list. Use the actual length of the list, including retained silent partners even if the configured partner limit fell during a drain. Choose partners starting just after the proposed owner in the shard's fixed order and wrap once. Changing only the confirmation count requires the same drain and new term as changing partners. A reader uses the recorded count and list even if current policy would choose differently.
+
 ### 6.2 Who takes over
 
 Every shard has a fixed order of nodes. The first is its initial owner. When the owner is lost or releases the shard, the first remaining member after it in that order starts takeover without waiting for a request. To select partners for a new term, start just after the new owner and wrap once, skipping the owner and ineligible nodes. A released owner still in the membership takes its normal place in that order if eligible. Retries and recovery use the list and confirmation count recorded in the term.
