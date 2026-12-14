@@ -144,12 +144,18 @@ both positions is `sourceNamespaceId`. The client supplies `operationId` as 16 t
 ASCII letters, digits or hyphens, as in the [restore API](control-plane-api.md).
 Compare ids byte for byte. On read and write, require each operation id to
 be unique across all reservations and receipts in the tenant.
-While restoring, `restore` holds the object and `restoreReceipt` is `null`.
-Activation moves it unchanged to `restoreReceipt` in the same revision that
-sets the entry active and `restore` to `null`. An ordinary database and a deleting database have both
-fields set to `null`. An active restored database keeps its receipt until
-deletion starts (section 9). Reject any other combination on read and write.
-Both forms count in full against the manifest budget.
+Only the Restore object contains `operationId`. A database entry cannot
+carry a separate `operationId` alongside the two required fields below.
+
+| Database entry | `restore` | `restoreReceipt` |
+| --- | --- | --- |
+| Restoring | Restore object | `null` |
+| Active after restore | `null` | Restore object |
+| Ordinary or deleting | `null` | `null` |
+
+Activation moves the object unchanged into the receipt in the same revision
+that sets the entry active. Readers and writers reject every other combination,
+including two non-null fields. Both forms count in full against the manifest budget.
 
 Worker names, version labels and service or asset binding names consist of letters, digits, hyphens,
 underscores and dots. Empty names, `.` and `..` are invalid. An active pointer names a retained label
@@ -595,14 +601,21 @@ manifest. Only a timestamp request chooses a position by time.
 A restore reservation fixes the target and resolved source bookmark. Source pruning continues.
 Activation moves the reservation into the immutable `restoreReceipt` of section 4.1
 on the active database entry. Retain the operation id, original request, source identity, resolved
-bookmark and destination id through later tenant revisions for the life of that
-destination. After losing the activation reply, verify the same live tenant and
-destination and match the receipt exactly before returning the completed result.
-A new name binding, deletion or a different intent cannot stand in for that receipt.
-A later write to the active database does not change its receipt or require a recopy.
-Each live restored database therefore takes extra manifest space. Deleting the
-destination removes the receipt. Once deletion frees the name, a request with
-the old operation id is a new request and needs a fresh destination id.
+bookmark and destination id through all revisions while the destination is active.
+After losing the activation reply, verify the same live tenant and destination
+and match the receipt exactly before returning the completed result. A later
+write to the active database leaves its receipt intact and requires no recopy.
+Each live restored database therefore takes extra manifest space.
+
+An operation id stays bound only while a reservation or receipt holds it. The
+revision that marks a database as deleting clears both fields and releases
+the id. The deleting entry keeps no operation id. Its name remains reserved
+until step 5. During that interval a new request may use the released id for
+a different name and a fresh destination. Refuse a late retry for the old
+name whether the id is free or held by that other request. Never return the
+other destination. Once step 5 frees the name, an identical request with a
+free id creates a new destination. Retries of that request share that destination.
+
 For a pending reservation, check first for a complete, verified copy. If copying
 still needs source data, resume only at the recorded bookmark. If that history is
 unavailable, fail the copy and leave the target unserved. Never resolve the timestamp
@@ -751,13 +764,20 @@ In 0.7.0 the maximum retention period for both forms of hourly usage is
 and release notes must explain that zero no longer means unlimited retention.
 Operators who need older data must export it within 31 days.
 
-Keep both forms readable for the full period, including the entire UTC
-hour containing the cutoff. Expire only earlier hours. At 12:30 UTC with
-a 744-hour period, keep the whole hour starting at 12:00 UTC 31 days earlier.
-Including the current hour, continuous traffic can span 745 UTC hours.
-An hour expires when its end is at or before the cutoff. Apply one cutoff
-to both forms across a sweep's pages. A delayed deletion must never erase
-a charge accepted after a restart or a change of the retention period.
+Compute the configured cutoff by subtracting the retention period from the
+current time and rounding down to the start of the UTC hour. At 12:30 UTC
+with a 744-hour period this gives 12:00 UTC 31 days earlier. Including the
+current hour, continuous traffic can span 745 UTC hours.
+
+Each node durably records its first retained hour. Use the later of this
+bound and the configured cutoff for both forms across all pages of a sweep.
+Keep the cutoff hour and expire only earlier hours. Advance the durable bound
+before issuing the first deletion it permits. The bound never moves backward,
+including after a restart, a clock rollback or a change of retention period.
+A sealed hour never reopens. For a charge before the bound, log that the hour
+is outside retention. Neither write the charge nor move it to another hour.
+The configuration reference must explain that after an increase in retention,
+history starts at the existing bound and grows from there.
 
 Before seeding a replacement, exclude earlier writers of that node's hour and
 settle every outstanding write or fence it so it cannot land. A timeout, a restart
@@ -771,16 +791,20 @@ Without proof report that tenant's baseline as incomplete and do not seed it.
 The first absolute row includes the proven baseline and replaces only that
 tenant's share.
 
-Reconcile across all pages before adding counts to a history total. For each
-tenant, node and hour use the highest replacement revision regardless of page
-order. Suppose a legacy hour contains 5 for X and 4 for Y. Later revisions
-replace X with 6 and then 7. Every page order gives 7 for X and 4 for Y.
+Before delivering any count for a node and hour, the inventory source
+reconciles all its pages. Select the highest replacement revision for each
+tenant regardless of page order. A replacement covers only that tenant.
+For example, a legacy hour contains 5 for X and 4 for Y. Later revisions
+replace X with 6 and then 7. In every page order the existing summing visitor
+receives 7 for X and 4 for Y, each exactly once.
 
-For each node, hour and tenant, count identical legacy observations at the
-same `updatedAtUnixMs` once. If counts disagree at the latest timestamp and
-no replacement resolves that tenant, read the authoritative hour again.
-Page order cannot break the tie. If the read cannot establish the count,
-report an incomplete result and do not seed a replacement from it.
+Count identical legacy observations at the same `updatedAtUnixMs` once.
+If counts disagree at the latest timestamp and no replacement resolves that
+tenant, read the authoritative hour again. If the tie remains unresolved,
+report an incomplete result, deliver no counts for that node and hour and
+seed no replacement from the uncertain evidence. The source may revisit
+pages or set candidates aside by node, hour and tenant. It must state how
+much it holds during reconciliation and when ordinary traffic reaches that bound.
 
 Heartbeats, drain and restart marks, suspicion records, status summaries and usage are written
 by nodes and kept for a limited time. A node's membership record is written by the node as well and stays until

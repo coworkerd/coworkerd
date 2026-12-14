@@ -277,6 +277,11 @@ The owner keeps a local copy of each uploaded small log until the next merge or 
 
 - **Create only.** Every file is created only if absent, including at completion of an upload in parts (section 8). One name has one logical content (4.3). The owner and a partner can create the same small log. Only the owner creates merged logs, snapshots and cut markers.
 - **Replacement first, then confirm, then delete.** Before removing a file, verify every replacement used to justify removal (the node's own cut marker for a cut outside the chain). If any has disappeared or changed, establish coverage again or defer. Then confirm in the bucket that the node's term is still the shard's latest and check its lease before deleting.
+  If the validator of the owner's cut differs from the one in the plan,
+  invalidate the plan even if the name matches. Record the unexpected change
+  to a create-only object in the pass report. List the directory again and
+  prove the cut chain again, or defer to the next pass. Reading that cut alone
+  cannot authorize deletion.
 - **Never delete a file of a higher term or a file that is not recognised.**
 - **Retention.** Count only replacements that survive section 3. Every position of the file must have an eligible replacement that has reached the retention age (section 10). For a small log, several merged logs or snapshots can cover the range together, without gaps. A cut proved outside the chain needs no retention. A missing predecessor alone does not prove that a lower cut is outside the chain after a late create.
 
@@ -300,12 +305,20 @@ that exact number and finish durable settlement under section 4.1 instead. This
 applies also to a returning sole holder. A pending deletion request or an empty
 directory cannot discharge the obligation. A new facet with the same name has a
 different number. Settlement alone proves neither publication nor a vote.
+
 After a restart each holder verifies the exact mark and its own durable settlement
-through the last admitted position of that database and term. Establish the
-admitted position independently of the settlement being checked. A record
-settling through 4 cannot prove that 5 was never admitted. Keep the stream
-closed and preserve evidence of possible exposure. Withhold the answer or
-release until the bound is known and settlement covers it.
+through the last admitted position of that database and term. Establish the bound
+from the complete admission journal or an independently persisted upper bound
+for that exact stream. Settlement through 4 cannot prove that 5 was never
+admitted. No extra synchronous write per admission is required.
+
+Journal entries at or below the durable settlement position may be reclaimed.
+Before reclaiming any entry above it, persist an independent upper bound
+covering that entry. Retain the bound until durable settlement covers it.
+Observing the permanent facet mark does not change this order. Keep the
+stream closed and preserve evidence of possible exposure. Report missing
+or incomplete evidence on recovery. Withhold the answer or release until
+the bound is known and settlement covers it.
 The usual refusal, term, release and lease checks still apply. Deletion of a
 whole namespace follows section 10.
 
