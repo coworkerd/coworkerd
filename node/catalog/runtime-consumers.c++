@@ -362,7 +362,7 @@ uint32_t PendingPlacement::requiredMiB(uint32_t nodeMiB, uint32_t sandboxMiB) co
 }
 
 namespace {
-bool activeOwner(const NamespaceOwner& owner) {
+bool eligibleOwner(const NamespaceOwner& owner, bool dispatch) {
   const auto& r = owner.registration;
   if (!owner.tenant || owner.tenant->manifest.status != "active" ||
       r.tenantId != owner.tenant->manifest.tenantId) return false;
@@ -377,7 +377,7 @@ bool activeOwner(const NamespaceOwner& owner) {
         it != m.databases.end() && matches(it->second) && !it->second.restore;
   }
   auto it = m.workers.find(workerNameOf(owner.worker));
-  if (it == m.workers.end() || !it->second.active) return false;
+  if (it == m.workers.end() || (dispatch && !it->second.active)) return false;
   auto ns = it->second.namespaces.find(owner.classOrDatabase);
   return ns != it->second.namespaces.end() && matches(ns->second);
 }
@@ -387,7 +387,8 @@ kj::Promise<OwnerLookup> runtimeOwner(std::string id, uint32_t shard, ResolveOwn
     std::optional<std::string> objectId) {
   auto result = co_await resolve(id);
   if (auto owner = std::get_if<NamespaceOwner>(&result)) {
-    if (owner->registration.namespaceId != id || shard >= owner->registration.shards || !activeOwner(*owner))
+    if (owner->registration.namespaceId != id || shard >= owner->registration.shards ||
+        !eligibleOwner(*owner, objectId.has_value()))
       co_return LookupError::NOT_FOUND;
     if (owner->registration.kind == state::NamespaceRegistration::DATABASE) {
       if (id.size() != 64 || id.find_first_not_of("0123456789abcdef") != std::string::npos)
@@ -411,7 +412,7 @@ kj::Promise<OwnerLookup> runtimeOwner(std::string id, uint32_t shard, ResolveOwn
 kj::Promise<std::unique_ptr<RuntimeOwnership>> acquireRuntimeTerm(state::NamespaceReader& reader,
     TenantAccess& catalog, NamespaceOwner owner, std::function<kj::Promise<bool>()> create,
     std::function<bool(const NamespaceOwner&)> current) {
-  if (!activeOwner(owner)) co_return nullptr;
+  if (!eligibleOwner(owner, false)) co_return nullptr;
   auto grant = std::make_unique<RuntimeOwnership>(catalog, owner.tenant);
   const auto& r = owner.registration;
   bool confirmed = co_await reader.confirm(r.namespaceId, r.tenantId,

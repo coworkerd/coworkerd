@@ -609,6 +609,49 @@ void acquisitionReads(kj::WaitScope& wait) {
   }
 }
 
+void pausedClass(kj::WaitScope& wait) {
+  Reader reader;
+  Access catalog;
+  auto paused = view("a");
+  auto& worker = paused->manifest.workers.at("app");
+  worker.active.reset();
+  worker.namespaces["Class"] = {"ns", 1};
+  Tenant latest = paused;
+  auto resolve = [&](std::string) -> kj::Promise<OwnerLookup> {
+    return OwnerLookup{NamespaceOwner{latest, reader.record, "a/app", "Class"}};
+  };
+  unsigned creates = 0;
+  auto create = [&]() -> kj::Promise<bool> { ++creates; return true; };
+  auto current = [&](const NamespaceOwner& owner) { return owner.tenant == latest; };
+  auto lookup = runtimeOwner("ns", 344, resolve).wait(wait);
+  check(std::holds_alternative<NamespaceOwner>(lookup), "paused takeover refused");
+  auto owner = std::get<NamespaceOwner>(lookup);
+  reader.marked = true;
+  check(!acquireRuntimeTerm(reader, catalog, owner, create, current).wait(wait) &&
+      !creates && !catalog.held["a"], "marked paused class acquired");
+  reader.marked = false;
+  auto grant = acquireRuntimeTerm(reader, catalog, owner, create, current).wait(wait);
+  check(grant && creates == 1 && catalog.held["a"] == 1, "paused ownership not pinned");
+  auto alarm = [&] {
+    return runtimeOwner("ns", 344, resolve,
+        "6b1d5035c91891582ce47ec249b3401a4cea4af35f2f30d0e499c413691e6fc5").wait(wait);
+  };
+  check(std::holds_alternative<LookupError>(alarm()) && catalog.held["a"] == 1,
+      "paused alarm dispatched or ownership lost");
+  auto resumed = view("a", 2);
+  resumed->manifest.workers.at("app").namespaces = worker.namespaces;
+  latest = resumed;
+  check(std::get<NamespaceOwner>(alarm()).tenant == resumed, "alarm missed reactivation");
+  auto deleting = std::make_shared<LoadedTenant>(*paused);
+  deleting->manifest.revision = 3;
+  deleting->manifest.workers.at("app").namespaces.at("Class").status = "deleting";
+  latest = deleting;
+  owner.tenant = deleting;
+  grant.reset();
+  check(!acquireRuntimeTerm(reader, catalog, owner, create, current).wait(wait) &&
+      creates == 1 && !catalog.held["a"], "deleting class acquired");
+}
+
 void ownership(kj::WaitScope& wait) {
   Reader reader;
   Access catalog;
@@ -710,6 +753,8 @@ void ownership(kj::WaitScope& wait) {
   check(std::get<LookupError>(runtimeOwner("ns", 0, cold).wait(wait)) == LookupError::NOT_FOUND,
       "restoring target served");
   db.status = "active";
+  check(!acquireRuntimeTerm(reader, catalog, owner, create, current).wait(wait),
+      "restoring database acquired");
   db.restore.reset();
   db.id = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
   owner.registration.namespaceId = db.id;
@@ -907,6 +952,7 @@ int main() {
   coldTraffic(wait, 1);
   coldTraffic(wait, 10000);
   ownership(wait);
+  pausedClass(wait);
   acquisitionReads(wait);
   boundPair();
   policyChecks();

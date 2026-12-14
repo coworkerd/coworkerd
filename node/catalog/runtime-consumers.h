@@ -208,7 +208,10 @@ private:
 // dispatch. Errors defer work. Only a separate deletion notice can drain
 // an existing root. Durable quotas and fencing records stay in the log.
 using ResolveOwner = std::function<kj::Promise<OwnerLookup>(std::string)>;
-// A class takeover has no object. Object dispatch supplies its id.
+// Takeover and adoption omit the object id and can recover a paused
+// class. Object dispatch supplies its id. Keep a paused alarm pending.
+// Resolve again after each wait and apply the namespace resolver's final
+// class, term and object checks in the same turn as dispatch.
 // D1 always uses the namespace's single root, including on a cold call.
 kj::Promise<OwnerLookup> runtimeOwner(std::string namespaceId, uint32_t shard, ResolveOwner,
     std::optional<std::string> objectId = {});
