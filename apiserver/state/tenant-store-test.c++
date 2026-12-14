@@ -2088,6 +2088,94 @@ void uncertainConflict(kj::WaitScope& wait) {
   }
 }
 
+// The store can reject a first create or a retry of a request still in
+// flight. Delay the rejection until the contested revision is pruned.
+void rejectedCreates(kj::WaitScope& wait) {
+  for (bool retry: {true, false}) {
+    for (bool marked: {false, true}) {
+      for (bool exception: {false, true}) {
+        BucketFacts b;
+        b.seed(initial("a"));
+        Client c(b);
+        c.storage.pageSize = 1;
+        auto slot = key(ManifestKey{"a", 2});
+        auto mark = key(TenantIdKey{"a", true});
+        std::function<void()> late;
+        size_t boundary = 0;
+        unsigned edits = 0;
+        c.io.before = [&](const Step& op) {
+          if (boundary) {
+            if (marked && op.name == mark) b.deleted.insert("a");
+            return;
+          }
+          if (!op.write || op.name != slot) return;
+          if (!retry) {
+            auto winner = initial("a", 2);
+            winner.note = "winner";
+            b.seed(winner);
+          } else if (!late) {
+            late = std::move(c.io.deliverLate);
+            KJ_FAIL_REQUIRE("original request still in flight");
+          } else {
+            late();  // The original create wins just before its retry.
+          }
+        };
+        c.storage.afterCreate = [&] {
+          if (boundary) return;
+          auto& history = b.history.at("a");
+          auto next = history.at(2);
+          check(next.note == (retry ? "x" : "winner"), "wrong writer won the slot");
+          next.revision = 3;
+          b.seed(next);
+          next.revision = 4;
+          b.seed(next);
+          history.erase(1);
+          history.erase(2);
+          boundary = c.io.steps.size();
+          if (exception) failConflict("slot taken");
+        };
+        std::optional<Publication> attempt;
+        auto edit = [&](const Manifest& base) {
+          ++edits;
+          return append("x")(base);
+        };
+        if (retry) {
+          auto error = fails(c.store.commit("a", edit, attempt), wait);
+          check(isWriteOutcomeUnknown(error) && attempt && !attempt->confirmed && late && !boundary,
+              "did not pause at an unresolved first attempt");
+        }
+        auto request = c.store.commit("a", edit, attempt);
+        if (marked) {
+          fails(kj::mv(request), wait);
+          check(b.deleted.contains("a") && c.io.steps.back().name == mark, "missed deletion after a rejection");
+        } else if (retry) {
+          auto result = request.wait(wait);
+          auto lateResult = std::get_if<LateRevision>(&result);
+          check(lateResult && lateResult->key == ManifestKey{"a", 2}, "treated retry rejection as definite loss");
+        } else {
+          auto result = request.wait(wait);
+          auto committed = std::get_if<Manifest>(&result);
+          check(committed && committed->revision == 5 && committed->note == "winnerx" && edits == 2 &&
+              b.changes.size() == 1,
+              "a definite first loss failed to rebase on the latest revision");
+        }
+        check(boundary && !b.history.at("a").contains(2), "did not prune the attempted revision");
+        if (retry) {
+          const auto& ops = c.io.steps;
+          check(ops.size() == boundary + 4 && ops[boundary].name == slot &&
+              ops[boundary + 1].name == manifestsPrefix("a") && ops[boundary + 2].name == manifestsPrefix("a") &&
+              ops[boundary + 3].name == mark, "rejected retry skipped read-back, a successor page or deletion");
+        }
+        if (retry || marked) {
+          check(edits == 1 && b.changes.empty() && b.hints.at("a") == 4 &&
+              std::none_of(c.io.steps.begin() + boundary, c.io.steps.end(), [](auto& op) { return op.write; }),
+              "recomputed or published after an uncertain or deleted create");
+        }
+      }
+    }
+  }
+}
+
 void conflictingSignals(kj::WaitScope& wait) {
   for (bool pruned: {false, true}) {
     BucketFacts b;
@@ -2250,6 +2338,7 @@ void stopAtEveryOperation(kj::WaitScope& wait) {
 int main() {
   kj::EventLoop loop;
   kj::WaitScope wait(loop);
+  rejectedCreates(wait);
   reads(wait);
   replacementDuringRead(wait);
   hintedReadAndDeletion(wait);
