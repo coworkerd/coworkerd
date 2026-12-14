@@ -63,10 +63,14 @@ bool permitted(const File& old, const File& cover, bool outsideChain,
   if (outsideChain) {
     if (old.kind != File::CUT || cover.kind != File::CUT || old.term >= cover.term ||
         !carry.ownCut || carry.ownCut->file != cover || chain.empty() || chain.front() != cover) return false;
-    // Replayed creates can restore the missing link AND its predecessors
-    // between pages. Absence from this plan proves nothing below that gap.
+    // A late create can restore the missing link and its predecessors.
+    // As in the reader, starts decrease strictly along the chain. An
+    // earlier ancestor must leave a position for the missing link too.
     auto missing = chain.back().previousCut;
-    if (missing && old.term <= *missing) return false;
+    auto start = chain.back().start;
+    if (missing && old.term <= *missing && old.start < start) {
+      if (old.term == *missing || start - old.start >= 2) return false;
+    }
     auto linked = position(old.term);
     return linked == chain.end() || linked->term != old.term;
   }

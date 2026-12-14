@@ -1191,6 +1191,30 @@ void restoredLinks(kj::WaitScope& wait) {
   KJ_REQUIRE(!f.objects.contains(f.name(low)));
 }
 
+void impossibleAncestor(kj::WaitScope& wait) {
+  constexpr Term t4{1, 4}, t5{1, 5};
+  const File own{File::CUT, 2, 2, t5, t4};
+  // T4 at position 1 disappeared after T5 linked it. Even if T4 is
+  // restored, T3 has no possible start strictly below its position.
+  for (auto candidate : {File{File::CUT, 3, 3, t3}, File{File::CUT, 2, 2, t3},
+           File{File::CUT, 1, 1, t3}, File{File::CUT, 1, 1, t4}}) {
+    Fixture f;
+    f.owner = t5;
+    f.retention = week;
+    auto old = f.name(candidate);
+    f.objects[f.name(own)] = f.objects[old] = {};
+    CoverageState carry{{}, {}, {own}, ListedFile{own}};
+    f.prune({f.item(old)}, carry).wait(wait);
+    KJ_REQUIRE(f.objects.contains(old) == (candidate.term == t4));
+    if (candidate.term == t4) {
+      KJ_REQUIRE(f.events.empty());
+    } else {
+      const std::vector<std::string> expected{"probe " + fileName(own), "latest", "delete " + fileName(candidate)};
+      KJ_REQUIRE(f.events == expected && !f.lookups);
+    }
+  }
+}
+
 void manyCuts(kj::WaitScope& wait) {
   Fixture f;
   f.owner = {1, 20000};
@@ -1466,6 +1490,7 @@ int main() {
   outstandingMark(io.waitScope);
   delayedCuts(io.waitScope);
   restoredLinks(io.waitScope);
+  impossibleAncestor(io.waitScope);
   manyCuts(io.waitScope);
   blockedCovers(io.waitScope);
   snapshotWindows(io.waitScope);
