@@ -292,8 +292,9 @@ void ownership(kj::WaitScope& wait) {
   };
   auto result = runtimeOwner("ns", 0, cold).wait(wait);
   check(std::get<NamespaceOwner>(result).tenant == t, "namespace-first dispatch");
-  check(std::get<LookupError>(runtimeOwner("ns", 1024, cold).wait(wait)) == LookupError::NOT_FOUND,
-      "shard outside registration");
+  auto outside = runtimeOwner("ns", 1024, cold).wait(wait);
+  auto* refused = std::get_if<LookupError>(&outside);
+  check(refused && *refused == LookupError::NOT_FOUND, "shard outside registration");
   auto outage = [](auto) -> kj::Promise<OwnerLookup> { return OwnerLookup{LookupError::STORAGE_UNAVAILABLE}; };
   check(std::get<LookupError>(runtimeOwner("ns", 0, outage).wait(wait)) == LookupError::STORAGE_UNAVAILABLE,
       "unknown namespace became deletion");
@@ -321,6 +322,8 @@ void ownership(kj::WaitScope& wait) {
   check(!race([&] { reader.marked = true; }), "post-create deletion missed");
   reader.marked = false;
   check(!race([&] { reader.noticeDeletion("ns"); }), "in-flight deletion notice missed");
+  check(!race([&] { ++reader.record.createdUnixMs; }), "registration changed during creation");
+  reader.record = owner.registration;
   check(!race([&] { live = false; }), "local fence missed");
   live = true;
   {
