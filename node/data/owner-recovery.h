@@ -50,7 +50,10 @@ public:
     auto saved = read();
     KJ_REQUIRE(!saved.settled && saved.exposed < suffix.first && saved.published < suffix.first,
         "suffix may have left the owner");
-    proof.alreadyCovered = saved.published == suffix.first - 1;
+    // A live stream reports individual store answers via covered().
+    // Only the exact deleted facet can use historical prefix evidence.
+    proof.alreadyCovered = database.number && proof.permanentMark == FacetKey{database, true} &&
+        saved.published == suffix.first - 1;
     return proof;
   }
 
@@ -109,6 +112,9 @@ struct SettlementHooks {
   std::function<kj::Promise<OwnerEvidence>()> load;
   std::function<kj::Promise<void>(uint64_t, DeletionBasis)> save;
   std::function<kj::Promise<bool>(std::string)> exists;
+  // Persist the accepted range in the log's recovery index. Only
+  // contiguous coverage advances RecoveryJournal::published.
+  std::function<kj::Promise<void>(FileKey)> recordCoverage;
 };
 
 // Bind the owner log's DeletionRecovery, DeletedStream, DeletionProof and
@@ -120,6 +126,29 @@ public:
       RecordBorrows& borrows, SettlementHooks hooks)
       : db(std::move(db)), term(term), namespaces(namespaces), borrows(borrows),
         hooks(std::move(hooks)) {}
+
+  // Report independent store answers even during a deletion check. The
+  // budget alone decides when the last in-use bytes can be released.
+  template <class Budget>
+  kj::Promise<void> covered(Budget& budget, FileKey accepted) const {
+    (void)key(accepted);
+    KJ_REQUIRE(accepted.database == db && accepted.file.term == term &&
+        accepted.file.kind != File::CUT, "not a publication for this stream");
+    co_await hooks.recordCoverage(accepted);
+    budget.covered(accepted);
+  }
+
+  // After importing only still-outstanding debits, before any admission.
+  // The final reply may have been lost after the last debit disappeared.
+  // A proven settlement permanently closes this identity even at zero debt.
+  template <class Budget>
+  kj::Promise<bool> restoreDeletion(Budget& budget) {
+    auto saved = co_await hooks.load();
+    if (!saved.settled) co_return false;
+    budget.recoverDeletion(Stream{db, term, saved.settled});
+    KJ_REQUIRE(co_await budget.settleDeleted(db, term, *this), "incomplete deletion recovery");
+    co_return true;
+  }
 
   // An admitted callback may still add a record during stop. The budget
   // selects the last position only once the fence and all tickets settle.

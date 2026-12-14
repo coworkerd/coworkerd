@@ -64,6 +64,7 @@ struct Fixture {
   Database db;
   bool stopped = false, deleted = false, lose = false, drop = false, failStop = false;
   unsigned saves = 0, facets = 0;
+  std::function<kj::Promise<void>()> lookup = [] { return kj::READY_NOW; };
   Fixture(const kj::Directory& dir, Database db): journal(dir, db, term), db(db) {}
   Settlement bind(RecordBorrows& borrows) {
     return {db, term, reader, borrows, {
@@ -82,7 +83,12 @@ struct Fixture {
       [&](std::string name) -> kj::Promise<bool> {
         ++facets;
         expect(db.number && name == key(FacetKey{db, true}), "wrong facet mark");
-        return deleted;
+        co_await lookup();
+        co_return deleted;
+      },
+      [&](FileKey file) -> kj::Promise<void> {
+        journal.published(file);
+        return kj::READY_NOW;
       }
     }};
   }
@@ -259,19 +265,91 @@ void laterTerm(const kj::Directory& dir) {
 void publishedPrefix(const kj::Directory& dir) {
   Database db{facet.object, 9};
   struct Suffix { Database database; Term term; uint64_t first, last; } suffix{db, term, 2, 2};
-  struct Prefix { bool alreadyCovered = true; };
+  struct Prefix {
+    std::optional<FacetKey> permanentMark;
+    bool alreadyCovered = true;
+  };
+  Prefix deleted{FacetKey{db, true}};
   RecoveryJournal journal(dir, db, term);
   journal.expose(1);
-  expect(!journal.retained(suffix, Prefix{}).alreadyCovered, "exposure proved publication");
+  expect(!journal.retained(suffix, deleted).alreadyCovered, "exposure proved publication");
   reject([&] { journal.published({root, {File::SMALL_LOG, 1, 1, term}}); });
   reject([&] { journal.published({db, {File::SMALL_LOG, 1, 1, {1, 6}}}); });
   reject([&] { journal.published({db, {File::SMALL_LOG, 2, 2, term}}); });
   reject([&] { journal.published({db, {File::CUT, 1, 1, term}}); });
   journal.published({db, {File::SMALL_LOG, 1, 1, term}});
   RecoveryJournal reopened(dir, db, term);
-  expect(reopened.retained(suffix, Prefix{}).alreadyCovered, "lost partner publication after sweep");
+  expect(!reopened.retained(suffix, Prefix{}).alreadyCovered, "live coverage used a deletion shortcut");
+  expect(!reopened.retained(suffix, Prefix{FacetKey{db, false}}).alreadyCovered, "registration as deletion");
+  expect(!reopened.retained(suffix, Prefix{FacetKey{facet, true}}).alreadyCovered, "wrong deleted number");
+  RecoveryJournal beforeFirst(dir, root, Term{1, 10});
+  expect(!beforeFirst.retained(Suffix{root, {1, 10}, 1, 1}, Prefix{FacetKey{root, true}}).alreadyCovered,
+      "root has no facet mark");
+  expect(reopened.retained(suffix, deleted).alreadyCovered, "lost partner publication after sweep");
   reopened.expose(2);
   reject([&] { reopened.retained(suffix, Prefix{}); });
+}
+
+void restartFence(const kj::Directory& dir, kj::WaitScope& wait) {
+  Database db{facet.object, 15};
+  struct Budget {
+    std::vector<FileKey> files;
+    std::optional<Stream> closed;
+    bool blocked = false;
+    unsigned retries = 0;
+    void covered(FileKey accepted) { files.push_back(accepted); }
+    void recoverDeletion(Stream target) { closed = target; }
+    kj::Promise<bool> settleDeleted(Database database, Term epoch, Recovery& io) {
+      ++retries;
+      expect(closed && closed->database == database && closed->term == epoch, "no exact fence");
+      if (blocked) co_return false;
+      co_await io.fence(database, epoch);
+      auto proof = co_await io.prove(*closed);
+      co_await io.persist(*closed, proof);
+      co_return true;
+    }
+  };
+  FileKey first{db, {File::SMALL_LOG, 1, 1, term}};
+  FileKey last{db, {File::SMALL_LOG, 2, 2, term}};
+  {
+    Fixture f(dir, db);
+    f.deleted = f.lose = true;
+    auto gate = kj::newPromiseAndFulfiller<void>();
+    f.lookup = [&] { return kj::mv(gate.promise); };
+    Budget budget;
+    RecordBorrows loans;
+    auto guard = loans.borrow();
+    auto recovery = f.bind(loans);
+    expect(!recovery.restoreDeletion(budget).wait(wait) && !budget.closed, "sealed a live stream");
+    auto closing = recovery.fence(db, term);
+    expect(!closing.poll(wait), "ignored loan");
+    recovery.covered(budget, first).wait(wait);
+    guard.reset();
+    closing.wait(wait);
+    Stream endpoint{db, term, 2};
+    auto pending = recovery.prove(endpoint);
+    expect(!pending.poll(wait) && f.facets == 1, "missing mark lookup");
+    for (FileKey wrong: {FileKey{facet, last.file}, FileKey{db, {File::SMALL_LOG, 2, 2, {1, 8}}},
+                         FileKey{db, {File::CUT, 2, 2, term}}}) {
+      reject([&] { recovery.covered(budget, wrong).wait(wait); });
+    }
+    recovery.covered(budget, last).wait(wait);
+    expect(budget.files == std::vector<FileKey>{first, last} && f.journal.read().published == 2 &&
+        !f.saves && !pending.poll(wait), "coverage waited for deletion or crossed streams");
+    gate.fulfiller->fulfill();
+    auto proof = pending.wait(wait);
+    reject([&] { recovery.persist(endpoint, proof).wait(wait); });
+  }
+  Fixture restarted(dir, db);
+  Budget empty;
+  RecordBorrows loans;
+  auto recovery = restarted.bind(loans);
+  empty.blocked = true;
+  reject([&] { recovery.restoreDeletion(empty).wait(wait); });
+  empty.blocked = false;
+  expect(recovery.restoreDeletion(empty).wait(wait) && empty.closed && empty.closed->database == db &&
+      empty.closed->term == term && empty.closed->through == 2 && empty.retries == 2 && empty.files.empty() &&
+      restarted.saves == 1 && !restarted.facets && loans.closed(), "lost zero-debt fence");
 }
 }  // namespace
 
@@ -288,5 +366,6 @@ int main() {
   settlement(*dir, root, wait);
   lateBorrow(wait);
   publishedPrefix(*dir);
+  restartFence(*dir, wait);
   laterTerm(*dir);
 }
