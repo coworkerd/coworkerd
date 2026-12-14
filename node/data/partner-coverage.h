@@ -1,5 +1,6 @@
 #pragma once
 
+#include "object-size.h"
 #include "shard-state.h"
 #include "term-membership.h"
 
@@ -7,6 +8,43 @@
 #include <utility>
 
 namespace coworkerd::data {
+
+// §6.3. Bound to one open term on its event loop. sample() refreshes the
+// shared PartnerView from current membership, connections and policy. It
+// preserves the term module's notice decisions until that sender returns.
+// Visit all local histories for this owner, including unconfirmed streams
+// without an open database. Neither callback may yield or do storage I/O.
+template <class View>
+struct PartnerRefresh {
+  TermRecord open;
+  uint32_t shardCount;
+  std::function<View&()> sample;
+  using Visit = std::function<void(const SizeHistory&)>;
+  std::function<void(const Visit&)> streams;
+
+  // After marking the sender, before planning or waiting. Mutate the
+  // shared view so a failed read cannot consume an immediate decision.
+  void stopping() const { sample().rememberStops(open); }
+
+  // OwnerDrain calls this immediately before the fence and at dispatch.
+  // The old planning snapshot may predate both a commit and its upload.
+  View refreshPartners(const TermRecord& old, const View&) const {
+    KJ_REQUIRE(old.shard == open.shard && old.number == open.number &&
+        old.owner.nodeId == open.owner.nodeId && old.owner.nodeEpoch == open.owner.nodeEpoch &&
+        old.instance == open.instance && old.nonce == open.nonce &&
+        old.partners == open.partners && old.confirmations == open.confirmations,
+        "different partner decision");
+    auto view = sample();
+    view.writesPending = false;
+    streams([&](const SizeHistory& history) {
+      const auto& size = history.current();
+      KJ_REQUIRE(size.term.generation == WRITE_GENERATION && size.term.number == open.number &&
+          placedOn(size.database.object, open.shard, shardCount), "unrelated pending stream");
+      if (history.writesPending()) view.writesPending = true;
+    });
+    return view;
+  }
+};
 
 // The owner supplies the reason from its actual partner decision or
 // drain. Reading node state never initiates a change.

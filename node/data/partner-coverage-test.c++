@@ -172,6 +172,55 @@ void lowerTarget() {
   coverage.membership(all);
   expect(coverage.report().value().openTerm == 1, "subsequent join lost the current term");
 }
+void pendingAtFence() {
+  // The term module classifies notices. The adapter must preserve that
+  // decision in the shared view and replace only stale write evidence.
+  struct View {
+    unsigned notice = 0;
+    bool enough = true;
+    bool writesPending = false;
+    void rememberStops(const TermRecord& record) {
+      expect(record.nonce == first.nonce, "classified another proposal");
+      if (!notice) notice = enough ? 1 : 2;
+    }
+  } live;
+  Database root{{shard.namespaceId, std::string(64, '3')}, 0};
+  Database facet{root.object, 7};
+  Term term{WRITE_GENERATION, first.number};
+  SizeHistory a({root, term, 2, 1, 4096, 2}), b({facet, term, 1, 0, 4096, 0});
+  const SizeHistory* second = &b;
+  PartnerRefresh<View> owner{first, 4, [&]() -> View& { return live; }, [&](const auto& visit) {
+    visit(a);
+    visit(*second);
+  }};
+  auto decision = live;
+  owner.stopping();
+  expect(live.notice == 1, "lost stop decision");
+  auto sample = [&] { return owner.refreshPartners(first, decision); };
+  SizeHistory::Change held(a, 4096, 1);
+  expect(!sample().writesPending, "counted a pre-commit reservation");
+  held.commit();
+  expect(sample().writesPending, "missed commit during eligibility read");
+  SizeHistory::Change changed(b, 4096, 1);
+  changed.commit();
+  decision = sample();
+  live.writesPending = true;
+  live.enough = false;
+  owner.stopping();
+  expect(a.confirmed(root, term, 2) && sample().writesPending, "lost the waiting facet");
+  expect(b.confirmed(facet, term, 1) && !sample().writesPending && sample().notice == 1,
+      "stale trigger after final coverage or duplicate notice");
+  auto wrong = first;
+  ++wrong.owner.nodeEpoch;
+  bool failed = false;
+  try { owner.refreshPartners(wrong, decision); } catch (const kj::Exception&) { failed = true; }
+  expect(failed, "used a different owner");
+  SizeHistory previous({facet, {WRITE_GENERATION, first.number + 1}, 1, 0, 4096, 0});
+  second = &previous;
+  failed = false;
+  try { sample(); } catch (const kj::Exception&) { failed = true; }
+  expect(failed, "mixed pending writes between terms");
+}
 }  // namespace
 
 int main() {
@@ -179,4 +228,5 @@ int main() {
   eligibleAtDiscovery();
   rejectForeignEvidence();
   lowerTarget();
+  pendingAtFence();
 }

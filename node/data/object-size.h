@@ -73,6 +73,9 @@ public:
   }
   KJ_DISALLOW_COPY_AND_MOVE(SizeHistory);
   const DatabaseSize& current() const { return size; }
+  // A WAL reservation is not a commit awaiting confirmation. The same
+  // cumulative proof that excludes earlier sizes also settles these writes.
+  bool writesPending() const { return floor < size.through; }
 
   // Allocate alongside the WAL reservation. The stream outlives this
   // ticket. Retain it on an uncertain WAL outcome until reconciliation.
