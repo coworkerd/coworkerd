@@ -2,6 +2,7 @@
 
 #include "tenant-catalog.h"
 
+#include "state/current-hint.h"
 #include "state/tenant-objects.h"
 
 #include <kj/debug.h>
@@ -12,15 +13,12 @@
 
 namespace coworkerd::catalog {
 
-// Supply the hint decoder shared with the publisher. The read budget
-// covers retained history independently of today's admission limit.
+// The read budget covers retained history independently of today's admission limit.
 template <typename Objects, typename Source = CatalogSource>
 class BucketReader {
 public:
-  using Hint = std::optional<uint64_t>(std::string_view);
-
-  BucketReader(Objects& objects, uint64_t budget, Hint& hint)
-      : objects(objects), budget(budget), hint(hint) {
+  BucketReader(Objects& objects, uint64_t budget)
+      : objects(objects), budget(budget) {
     KJ_REQUIRE(budget > 0, "empty tenant read budget");
   }
 
@@ -32,7 +30,8 @@ public:
       uint64_t candidate = 0;
       auto current = co_await objects.headObject(state::key(state::ManifestKey{id, {}}));
       if (current && current->size <= budget)
-        candidate = hint(co_await state::readTenantBytes(objects, *current)).value_or(0);
+        candidate = state::decodeCurrentHint(state::CurrentHint::TENANT,
+            co_await state::readTenantBytes(objects, *current)).value_or(0);
 
       for (;;) {
         std::optional<std::string> body;
@@ -74,7 +73,6 @@ public:
 private:
   Objects& objects;
   const uint64_t budget;
-  Hint& hint;
 
   kj::Promise<bool> registered(const std::string& id) {
     state::TenantIdKey key{id, false};

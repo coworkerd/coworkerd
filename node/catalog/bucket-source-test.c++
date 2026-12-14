@@ -59,11 +59,9 @@ struct Store {
   }
 };
 
-std::optional<uint64_t> noHint(std::string_view) { KJ_FAIL_REQUIRE("unexpected hint"); }
-
 struct Source final: BucketSource<Store, Base> {
   uint64_t now = 0;
-  explicit Source(Store& store): BucketSource("entry.test", store, ManifestLimits{}.encodedBytes, noHint) {}
+  explicit Source(Store& store): BucketSource("entry.test", store, ManifestLimits{}.encodedBytes) {}
   uint64_t monotonicMs() const override { return now; }
   kj::Promise<std::optional<Claim>> latest(std::string) override { co_return std::nullopt; }
   kj::Promise<std::optional<NamespaceRegistration>> registration(std::string) override {

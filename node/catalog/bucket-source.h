@@ -13,9 +13,8 @@ namespace coworkerd::catalog {
 template <typename Objects, typename Base = RoutedSource>
 class BucketSource: public Base {
 public:
-  BucketSource(std::string defaultHost, Objects& objects, uint64_t readBudget,
-      typename BucketReader<Objects, Base>::Hint& hint)
-      : Base(std::move(defaultHost)), objects(objects), reader(objects, readBudget, hint) {}
+  BucketSource(std::string defaultHost, Objects& objects, uint64_t readBudget)
+      : Base(std::move(defaultHost)), objects(objects), reader(objects, readBudget) {}
 
   const state::ContentGraph& contentGraph() const { return graph; }
 

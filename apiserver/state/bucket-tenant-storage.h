@@ -2,6 +2,7 @@
 
 #include "tenant-store.h"
 #include "state/bucket-marker.h"
+#include "state/current-hint.h"
 #include "state/tenant-objects.h"
 
 #include <kj/debug.h>
@@ -13,13 +14,6 @@
 
 namespace coworkerd::control {
 
-// Supply the same decoder to the node's BucketReader. An unusable hint
-// returns nullopt and TenantStore lists the entire manifest directory.
-struct TenantHints {
-  std::optional<uint64_t> (&decode)(std::string_view);
-  std::string (&encode)(uint64_t);
-};
-
 // One verified bucket. The writer test must establish reliable conditional
 // creation or current exclusive writer ownership at each dispatch (§2).
 // TenantStore owns the successor scans and the final deletion check (§5).
@@ -27,10 +21,10 @@ template <typename Objects>
 class BucketTenantStorage final: public TenantStorage {
 public:
   BucketTenantStorage(Objects& objects, state::MarkerStore& markers, state::Bucket expected,
-      state::MemberFeatures local, std::function<bool()> canWrite, TenantHints hints,
+      state::MemberFeatures local, std::function<bool()> canWrite,
       uint64_t minimumAge, uint64_t readBudget = state::ManifestLimits{}.encodedBytes)
       : objects(objects), markers(markers), expected(std::move(expected)), local(std::move(local)),
-        canWrite(std::move(canWrite)), hints(hints), minimumAge(minimumAge), readBudget(readBudget) {
+        canWrite(std::move(canWrite)), minimumAge(minimumAge), readBudget(readBudget) {
     KJ_REQUIRE(state::sameCluster(this->expected, this->local), "unbound manifest writer");
     KJ_REQUIRE(readBudget && minimumAge, "invalid tenant storage limits");
   }
@@ -63,12 +57,7 @@ public:
     state::ManifestKey key{std::move(id), {}};
     auto hint = co_await candidate(std::move(key));
     if (!hint) co_return std::nullopt;
-    try {
-      co_return hints.decode(hint->bytes);
-    } catch (kj::Exception& error) {
-      error.releaseDetail(OVERSIZED_CANDIDATE_DETAIL);
-      throw;
-    }
+    co_return state::decodeCurrentHint(state::CurrentHint::TENANT, hint->bytes);
   }
 
   kj::Promise<std::optional<StoredManifest>> read(state::ManifestKey name) override {
@@ -145,7 +134,7 @@ public:
 
   kj::Promise<void> publishCurrent(state::ManifestKey name) override {
     KJ_REQUIRE(name.revision.value_or(0), "missing hint target");
-    auto bytes = hints.encode(*name.revision);
+    auto bytes = state::encodeCurrentHint(state::CurrentHint::TENANT, *name.revision);
     name.revision.reset();
     co_await checkWriter();
     co_await objects.put(state::key(name), std::move(bytes));
@@ -157,7 +146,6 @@ private:
   const state::Bucket expected;
   const state::MemberFeatures local;
   std::function<bool()> canWrite;
-  TenantHints hints;
   const uint64_t minimumAge, readBudget;
 
   struct Body { std::string bytes, etag; };

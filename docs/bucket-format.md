@@ -148,6 +148,18 @@ Lowering an asset limit leaves retained packages readable. Directory counts must
 JSON reader's binary64 numbers exactly. The reader rejects a count that would round to a different integer
 and an asset total that would overflow 64 bits.
 
+The key of a `current` hint supplies the tenant or hostname. The API, tool and catalog use one codec.
+
+| Hint | Fields |
+| --- | --- |
+| `tenants/<tenant id>/current` | Numeric `format` 1, `revision` as a positive decimal string without padding, below 2^64 |
+| `hostnames/<hostname>/current` | Numeric `format` 1, `sequence` as a positive decimal string without padding, below 2^64 |
+
+Compare the version by exact decimal value. Both `1.0` and `1e0` equal 1. Readers ignore unknown
+fields even when repeated. A repeated known field, an unknown version or the old numeric `rev`
+shape makes the hint unusable. As with a missing or oversized hint, list the whole directory
+for that tenant or hostname under section 5. An unknown hint version never stops that read.
+
 The sealed byte quota counts nonce, ciphertext and tag before base64. Each decoded text field holds
 at most 536,870,910 bytes. The base64 encoder has a signed 32-bit length. Its output must also fit one
 text field. With a 16-byte tag and four characters per group of up to three bytes, this allows at most

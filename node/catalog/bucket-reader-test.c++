@@ -88,14 +88,8 @@ struct Store {
   }
 };
 
-std::optional<uint64_t> parseHint(std::string_view bytes) {
-  if (bytes.starts_with("1") && bytes.find_first_not_of(' ', 1) == bytes.npos) return 1;
-  if (bytes == "2") return 2;
-  return std::nullopt;
-}
-
 std::optional<Manifest> fetch(Store& s, kj::WaitScope& wait) {
-  BucketReader<Store, Source> reader(s, s.limit, parseHint);
+  BucketReader<Store, Source> reader(s, s.limit);
   return reader.read("a").then([](std::optional<Manifest> value) { return value; }).wait(wait);
 }
 
@@ -116,19 +110,21 @@ void failure(Store& s, kj::WaitScope& wait, std::string expected = {}) {
 }
 
 void successors(kj::WaitScope& wait) {
-  for (auto current: std::vector<std::string>{"1", large, "2", ""}) {
+  auto first = encodeCurrentHint(CurrentHint::TENANT, 1);
+  for (auto current: std::vector<std::string>{first, large, encodeCurrentHint(CurrentHint::TENANT, 2), "",
+      R"({"format":2,"revision":"1"})", R"({"rev":1})", R"({"format":1,"revision":"1","revision":"1"})"}) {
     Store s;
     if (!current.empty()) s.data[hint] = current;
     s.data[revision(1)] = large;
     s.data[revision(3)] = encoded(3);
     s.data[revision(5)] = large;
     s.data[revision(7)] = encoded(7);
-    s.pages = {{current == "1" ? revision(1) : "", "", "A", {3}}, {"", "A", "B", {}},
+    s.pages = {{current == first ? revision(1) : "", "", "A", {3}}, {"", "A", "B", {}},
         {"", "B", "", {5}}, {revision(5), "", "A", {7}}, {"", "A", "", {}}, {revision(7), "", "", {}}};
     auto result = fetch(s, wait);
     check(result && result->revision == 7 && s.calls == s.pages.size(), "did not confirm latest head");
     std::vector<std::string> expected;
-    if (current.size() == 1) expected.push_back(hint);
+    if (!current.empty() && current.size() <= budget) expected.push_back(hint);
     expected.push_back(revision(7));
     check(s.ranges == expected && s.reads == std::vector{registration, mark, mark}, "unbounded or unverified read");
   }
@@ -136,7 +132,7 @@ void successors(kj::WaitScope& wait) {
 
 void oversized(kj::WaitScope& wait) {
   Store initial;
-  initial.data[hint] = "1";
+  initial.data[hint] = encodeCurrentHint(CurrentHint::TENANT, 1);
   initial.data[revision(1)] = encoded(1);
   initial.data[revision(2)] = large;
   initial.pages = {{revision(1), "", "", {2}}, {revision(2), "", "A", {}}, {"", "A", "", {}}};
@@ -167,7 +163,7 @@ void retained(kj::WaitScope& wait) {
   // A delayed create in a pruned slot can itself be a valid manifest
   // that exceeds this reader's budget. Only the newest revision counts.
   Store s;
-  s.data[hint] = "2";
+  s.data[hint] = encodeCurrentHint(CurrentHint::TENANT, 2);
   s.data[revision(2)] = encoded(2);
   s.data[revision(2)].insert(1, 1, ' ');
   s.data[revision(4)] = encoded(4);
@@ -197,7 +193,7 @@ void restoreHead(kj::WaitScope& wait) {
   auto& bytes = s.data[revision(2)] = encodeManifest(next, {});
   s.limit = bytes.size();
   // Three objects at the limit each get the complete read budget.
-  s.data[hint] = "1";
+  s.data[hint] = encodeCurrentHint(CurrentHint::TENANT, 1);
   s.data[hint].resize(s.limit, ' ');
   s.data[revision(1)] = encoded(1);
   s.data[revision(1)].resize(s.limit, ' ');
@@ -217,7 +213,7 @@ void restoreHead(kj::WaitScope& wait) {
 void corrupt(kj::WaitScope& wait) {
   for (auto body: {encoded(4, "b"), encoded(5), std::string("{")}) {
     Store s;
-    s.data[hint] = "1";
+    s.data[hint] = encodeCurrentHint(CurrentHint::TENANT, 1);
     s.data[revision(1)] = encoded(1);
     s.data[revision(4)] = body;
     s.pages = {{revision(1), "", "", {4}}, {revision(4), "", "", {}}};

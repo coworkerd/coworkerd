@@ -39,14 +39,6 @@ void storageError(kj::WaitScope& wait, kj::Promise<T> request, bool large = fals
   kj::throwFatalException(kj::mv(error));
 }
 
-// Stand in for the hint codec, independently of the real manifest codec.
-std::optional<uint64_t> decode(std::string_view value) {
-  if (value == "fail") unrelatedError();
-  if (value.starts_with("hint7")) return 7;
-  return std::nullopt;
-}
-std::string encode(uint64_t revision) { return "hint" + std::to_string(revision); }
-
 const auto hint = key(ManifestKey{"a", {}});
 const ManifestKey name{"a", 7};
 const auto revision = key(name);
@@ -139,9 +131,9 @@ void candidates(kj::WaitScope& wait) {
   auto m = view();
   auto bytes = encodeManifest(m, {});
   bytes.insert(1, " ");
-  BucketTenantStorage store(o, o, o.marker, o.local, [&] { return o.writer; }, {decode, encode}, 50, bytes.size());
+  BucketTenantStorage store(o, o, o.marker, o.local, [&] { return o.writer; }, 50, bytes.size());
   check(!store.current("a").wait(wait) && !store.read(name).wait(wait), "invented manifest");
-  o.data[hint] = encode(7);
+  o.data[hint] = encodeCurrentHint(CurrentHint::TENANT, 7);
   o.data[hint].resize(bytes.size(), ' ');
   o.data[revision] = bytes;
   check(store.current("a").wait(wait) == 7, "rejected exact-fit hint");
@@ -158,10 +150,10 @@ void candidates(kj::WaitScope& wait) {
   storageError(wait, store.current("a"));
   storageError(wait, store.read(name));
   o.failHead = false;
-  o.data[hint] = "fail";
-  storageError(wait, store.current("a"));
-  o.data[hint] = "unusable";
-  check(!store.current("a").wait(wait), "invented hint");
+  for (auto unusable: {R"({"format":2,"revision":"7"})", R"({"rev":7})", "unusable"}) {
+    o.data[hint] = unusable;
+    check(!store.current("a").wait(wait), "invented hint");
+  }
   o.data[revision] = bytes;
   o.truncate = true;
   storageError(wait, store.read(name));
@@ -174,7 +166,7 @@ void candidates(kj::WaitScope& wait) {
 
 void listing(kj::WaitScope& wait) {
   Objects o;
-  BucketTenantStorage store(o, o, o.marker, o.local, [&] { return o.writer; }, {decode, encode}, 50);
+  BucketTenantStorage store(o, o, o.marker, o.local, [&] { return o.writer; }, 50);
   auto reg = key(TenantIdKey{"a", false}), mark = key(TenantIdKey{"a", true});
   o.missingBucket = true;
   storageError(wait, store.registered("a"));
@@ -208,7 +200,7 @@ void listing(kj::WaitScope& wait) {
 
 void publication(kj::WaitScope& wait) {
   Objects o;
-  BucketTenantStorage store(o, o, o.marker, o.local, [&] { return o.writer; }, {decode, encode}, 50);
+  BucketTenantStorage store(o, o, o.marker, o.local, [&] { return o.writer; }, 50);
   check(store.randomComputation() != store.randomComputation(), "reused computation");
   auto bytes = encodeManifest(view(), {});
   auto won = store.createRevision(name, bytes).wait(wait);
@@ -225,7 +217,7 @@ void publication(kj::WaitScope& wait) {
   auto error = failed(wait, store.createRevision(name, bytes));
   check(isWriteOutcomeUnknown(error) && o.writes.size() == 7, "retried or hid ambiguous create");
   store.publishCurrent(name).wait(wait);
-  check(o.data.at(hint) == encode(7) && o.data.at(revision) == bytes, "hint overwrote fact");
+  check(o.data.at(hint) == encodeCurrentHint(CurrentHint::TENANT, 7) && o.data.at(revision) == bytes, "hint overwrote fact");
   failed(wait, store.createRevision({"a", {}}, bytes));
   failed(wait, store.createRevision({"a", 0}, bytes));
   failed(wait, store.publishCurrent({"a", {}}));
@@ -246,7 +238,7 @@ void publication(kj::WaitScope& wait) {
 
 void content(kj::WaitScope& wait) {
   Objects o;
-  BucketTenantStorage store(o, o, o.marker, o.local, [&] { return o.writer; }, {decode, encode}, 50);
+  BucketTenantStorage store(o, o, o.marker, o.local, [&] { return o.writer; }, 50);
   auto code = state::module("a", "worker");
   o.missingBucket = true;
   storageError(wait, store.fetch(code.key));
