@@ -480,6 +480,32 @@ Commit numbering continues and the checksum checks in section 3 still apply.
   Admission and both uploaders use the same effective conditional request limit
   (9.4, 12). Changing the peer limit alone leaves that limit unchanged.
 
+### LTX fields
+
+The pin is [superfly/ltx v0.5.2](../node/data/ltx-v0.5.2/README.md). The tagged encoder defines
+the layout where the upstream README differs. Fixed-width integers are big-endian. Offsets in
+the header are from the beginning of the file. The other rows give fields in order.
+
+| Part | Bytes | Fields |
+| --- | --- | --- |
+| Header, 0 | 4 + 4 | Magic `LTX1` implies version 3. Flags are zero. Bit 1 would omit database checksums and is refused |
+| Header, 8 | 4 + 4 | Page size (a power of two from 512 through 65536), final database size in pages |
+| Header, 16 | 8 + 8 | First and last commit, inclusive, starting at 1 |
+| Header, 32 | 8 + 8 | Signed Unix milliseconds of the last commit, pre-apply checksum (zero exactly when the first commit is 1) |
+| Header, 48 | 8 + 8 + 4 + 4 + 8 + 20 | WAL offset and size, two salts, node ID and reserved bytes. Writers set these to zero |
+| Each page | 4 + 2 + 4 + variable | One-based page number, flags equal to 1, compressed length, raw LZ4 block. The old frame encoding is refused |
+| End of pages | 6 | Zero page number and flags |
+| Index | variable | In page order, unsigned base-128 varints (low group first) for page number, absolute offset of its header and total encoded bytes including header and length |
+| End of index | 1 + 8 | Zero varint, then index byte count including that zero and excluding this count |
+| Trailer | 8 + 8 | Post-apply database checksum, file checksum |
+
+Set bit 63 on each CRC64-ISO result and on the database XOR. A page CRC covers its four-byte
+page number followed by the uncompressed page. The database XOR excludes page
+`1 + 0x40000000 / pageSize`. An empty database after a commit has just bit 63 set. The file CRC
+covers everything before the file checksum, substituting the uncompressed page for each block
+while keeping its encoded length field. A reader can recompute a snapshot's database checksum
+from the file alone. Logs need the resulting database as in section 3, rule 5.
+
 ## 9. How the format stays stable
 
 ### 9.1 Frozen with 0.7
