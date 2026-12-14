@@ -33,7 +33,7 @@ durable-data-format.md.
    sequence. Other listings of whole directories are for administration and repair, and are paged.
 3. Facts are created, never changed: either a sequence of revisions (each created as "the last plus one") or a
    record created once. Order and uniqueness come from the store's create-if-absent.
-4. Identifiers are not used twice: tenant ids, namespace ids, key ids, node ids that were retired.
+4. Never reuse tenant ids, namespace ids, key ids within a tenant or retired node ids.
 5. A hint is never the truth. Where a hint and a fact disagree, the fact holds, and every hint may be missing.
 6. What belongs to a tenant is below its own directory, so deleting a tenant is deleting a directory. The four
    exceptions are in section 4.
@@ -271,7 +271,7 @@ Claims need no cleanup.
 
 - Creating a tenant starts with creating `tenant-ids/<id>` only if absent. If it exists: with a deleted mark the
   request fails. A generated id never adopts an existing registration. Only a definite collision permits
-  another draw within a bounded request. If a generated registration loses its reply, a read can prove
+  another draw, up to four draws in one request. If a generated registration loses its reply, a read can prove
   existence but cannot identify the creator. Report the attempted id and an unknown outcome and
   stop drawing ids. Only a caller that supplies the id may resume a bare registration.
 - A caller that supplies the id gets "already exists" for a live tenant. With a registration but neither
@@ -285,7 +285,9 @@ Claims need no cleanup.
   `tenant-ids/<id>.deleted` is created; its directory is removed. The registration and the mark stay. Each step
   can be repeated after an interruption. The mark takes effect immediately.
   Before removing a mapping, finish the namespace purge through step 4 of section 9.
-  Removing credentials waits for all those mappings to be removed. A young unreferenced
+  Remove all listed objects with valid storage keys under the exact credential
+  prefix of that tenant, including unrecognized names. Credentials stay until
+  all those mappings have been removed. A young unreferenced
   registration or a late upload after a completed purge does not reopen this step.
 - Deletion revisits permanently marked tenant ids and removes late tenant and credential objects. It also
   checks namespace registrations by tenant id, even when no manifest remains. For each matching namespace
@@ -320,6 +322,11 @@ Thus once a node sees a later position, it can recover any gap before it from cu
   invalidates cached hostname answers including misses and covers loads in progress before reporting
   those positions. A failed recheck leaves progress pending. A late retry cannot move a cursor back.
   A node that starts does not read history.
+- In one delivery, a complete discovery can retire an absent writer's old cursor
+  but cannot erase a position newly processed by exact read. Keep that advance
+  until a subsequent complete discovery. Carrying forward an unchanged cursor
+  supplies no such evidence. This rule needs no ordering field in the bucket.
+  Discovery alone never acknowledges an entry.
 - A tenant that is being loaded for the first time counts as loaded: an entry that names it during the load
   makes the node read its latest revision again when the load ends, so a change made during the load is not
   missed.
@@ -344,6 +351,16 @@ part of the fixed format.
 
 A node holds the tenants it serves, not all tenants.
 
+After waiting for an outbound provider, a trial rechecks its tenant before using
+the result. Before each repair or sweep page, check the tenant again under section 5.
+A deleting revision stops ordinary work immediately, even before the permanent
+mark exists. Discard a trial that no longer matches its input revision. The deletion
+flow and its retries continue under sections 6.3 and 9.
+
+An administrator can request repair of the system tenant's `current` hint from
+a verified latest revision. An old repair can leave a stale hint, so readers
+still follow section 5. Only the internal tool can deploy to this tenant.
+
 - Finding the tenant of a request: the request's hostname is first put into the form of section 4 (lowercase,
   without a port or a trailing dot), and one that does not fit has no owner. On the default hostname the first
   path segment is the tenant id; on any other hostname the claim decides (section 5). Then the node reads that
@@ -352,7 +369,7 @@ A node holds the tenants it serves, not all tenants.
 - A tenant whose objects the node owns is not evicted.
 - Reads caused by names that do not exist are bounded per node: beyond the bound the node answers without
   reading the store.
-- Only the internal tool writes the system tenant `default`, which every node keeps loaded.
+- Only the internal tool writes the manifest of the system tenant `default`, which every node keeps loaded.
   An ordinary tenant can specify an exact hostname it holds. For the default host or the
   wildcard `*`, the first complete path segment must be its tenant id. Turning off
   `control.pathRouting` rejects these path routes in a route change or activation, even
@@ -380,7 +397,7 @@ A node holds the tenants it serves, not all tenants.
 | Version label | The user | Yes; the identity is the definition's hash |
 | Namespace id | Generated at random by the control plane, also for a restore target | Never |
 | Database name | The user; it points to a namespace id | After its deletion completed |
-| Key id | Generated at random | Never |
+| Key id | Generated at random within one tenant | Never within that tenant |
 
 A tenant id is one DNS label: lowercase letters, digits and hyphens, at most 63 characters, not starting or
 ending with a hyphen, so that it fits in a hostname and in a path. `default` is reserved for the system tenant.
@@ -420,32 +437,47 @@ Deleting a class, a database or a tenant uses one flow:
 5. A manifest revision removes the entry. The name can be used again and the quota is returned.
 6. The registration and the mark are kept for a time, longer than a node can go on without seeing the mark (its
    recheck period, a partner's wait before it uploads, and its lease); before they are removed, late objects are
-   removed once more.
+   removed once more. Remove the registration first and confirm its absence by
+   exact lookup before removing the mark. On uncertainty retain the mark.
 
 Restoring a database to a point in time writes into a new namespace. The control plane draws the id, creates the
 registration and commits a manifest revision that holds the target's entry marked as restoring; only then is
-data written below the new namespace. The entry records what was asked for (the source database's namespace id
-and the point in time or the bookmark) and the position that resolved to. A repeated request that asks for the
-same finds that entry and goes on with the same id; one that asks for something else under that name is refused
-while the entry is there. Nodes do not serve an entry marked as restoring; a later revision removes the mark
-when the copy is complete, and a restore that is given up is removed by the flow above.
+data written below the new namespace. The entry records the source namespace id, original timestamp or bookmark,
+operation id, destination id and resolved position.
+A retry of the same operation and request resumes with the same destination. Refuse another
+intent under that name. Nodes never serve an entry marked as restoring. Activation
+removes that mark after verification. Abandonment follows the deletion flow above.
 
 A bookmark request and the resolved position in the reservation must agree on the source
-namespace, object, database number, commit and checksum. Reject a disagreement on both
-writing and reading the manifest. Only a timestamp request chooses a position by time.
+namespace, object, database number, commit, checksum and `imageSha256`. The last
+field is the 64 lowercase hexadecimal digits of the ordered digest in
+durable-data-format.md section 10. A timestamp also resolves to a position
+containing that digest. Reject a disagreement on both writing and reading the
+manifest. Only a timestamp request chooses a position by time.
 
 A restore reservation fixes the target and resolved source bookmark. Source pruning continues.
-After a lost reply check for a committed activation or a complete, verified copy. If copying still needs
-source data, resume only at the recorded bookmark. If that history is unavailable, fail the copy and
-leave the target unserved. Never resolve the timestamp again or switch targets. A verified copy may
-finish activation after expiry, subject to the live reservation and deletion checks. Abandonment uses
-the same deletion flow.
+Activation replaces the pending state with an immutable receipt on the active
+database entry. Retain the operation id, original request, source identity, resolved
+bookmark and destination id through later tenant revisions for the life of that
+destination. After losing the activation reply, verify the same live tenant and
+destination and match the receipt exactly before returning the completed result.
+A new name binding, deletion or a different intent cannot stand in for that receipt.
+A later write to the active database does not change its receipt or require a recopy.
+For a pending reservation, check first for a complete, verified copy. If copying
+still needs source data, resume only at the recorded bookmark. If that history is
+unavailable, fail the copy and leave the target unserved. Never resolve the timestamp
+again or switch targets. Verify the ordered digest on resume and against the complete
+target before activation. A verified copy may finish activation after source expiry, subject
+to the live reservation and deletion checks. Abandonment uses the same deletion flow.
 
 0.7.0 purges at once. A waiting time before step 4 is policy and is not offered in 0.7.0; the marks carry their
 times, so offering it later changes no object.
 
 ## 10. Credentials and secrets
 
+- A credential belongs to the pair of tenant id and key id. The same suffix in
+  two tenants identifies independent keys. The control plane issues no tenant
+  credentials for `default` and rejects such tokens.
 - One key is one object `credentials/<tenant id>/<key id>`: scope, the hash of the secret part, a description,
   creation and expiry times. The secret itself is not stored. A token is `cwk_<tenant id>_<key id>_<secret>`,
   the secret being 64 lowercase hexadecimal digits; a tenant id holds no underscore, so the parts cannot be
@@ -521,11 +553,13 @@ times, so offering it later changes no object.
 
 ## 12. What nodes write about themselves
 
-Heartbeats, drain and restart marks, suspicion records, status summaries, alarm locators and usage are written
+Heartbeats, drain and restart marks, suspicion records, status summaries and usage are written
 by nodes and kept for a limited time. A node's membership record is written by the node as well and stays until
 a later registration of the same node replaces it or its id is retired (rule 2 below; section 11). They are not
 part of the fixed format; when their form changes, readers accept both forms for the retention time (at most 31
-days, for usage). Three rules hold:
+days, for usage). Alarm locators are an exception. Keep reading each locator
+until it can be retired under durable-data-format.md section 11, even after that
+compatibility window. Three rules hold:
 
 1. Each object is bounded and does not grow without limit with the number of tenants.
 2. A node that leaves for good, or that an operator declares lost, gets `cluster/retired-nodes/<node id>`,
@@ -533,8 +567,9 @@ days, for usage). Three rules hold:
    with a retired id is ignored, and a node that finds its own id retired stops for good. Only after that record
    exists are the node's membership record and its `nodes/<node id>/durable-usage` removed; this order makes a
    late delete harmless. Hourly usage objects stay for their retention time. Before permanent departure the
-   node closes partner append admission across restarts, settles admitted appends and uploads all it holds
-   before retirement (durable-data-format.md, section 6.4). An operator can retire an unreachable node only
+   node closes partner append admission across restarts, settles admitted appends, uploads all outstanding
+   live data and completes durable settlement for permanently deleted facets and
+   namespaces before retirement (durable-data-format.md, sections 6.1 and 6.4). An operator can retire an unreachable node only
    after preventing further activity under that id and waiting out its membership leases (section 6.4
    of the same document). A node checks retirement after registration and before using a new epoch.
 3. A tenant id, a namespace id and a node id in these objects are the identifiers of sections 8 and 9.
