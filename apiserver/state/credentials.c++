@@ -141,7 +141,8 @@ kj::Promise<ObjectListingPage> page(CredentialStore& store, std::string prefix, 
   requireStorage(result.commonPrefixes.empty() && result.objects.size() <= limit &&
       (result.nextToken.empty() || result.nextToken != continuation), "invalid credential listing");
   for (auto& entry : result.objects) {
-    requireStorage(entry.key.starts_with(prefix), "foreign entry in credential listing");
+    requireStorage(entry.key.starts_with(prefix) && ObjectStore::stateKey(entry.key, false),
+        "foreign or invalid key in credential listing");
   }
   co_return result;
 }

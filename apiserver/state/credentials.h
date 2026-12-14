@@ -53,6 +53,7 @@ public:
   virtual kj::Promise<void> revokeOnce(Revocation) = 0;
   virtual kj::Promise<ObjectListingPage> listPage(std::string prefix, uint32_t limit,
       std::string continuation) = 0;
+  // Only after validating the full page under this tenant's exact prefix.
   virtual kj::Promise<void> removeListed(std::string prefix, std::string name) = 0;
 };
 
@@ -92,7 +93,13 @@ public:
     return objects.listPage(std::move(prefix), limit, std::move(continuation));
   }
   kj::Promise<void> removeListed(std::string prefix, std::string name) override {
-    return objects.removeListed(std::move(prefix), std::move(name));
+    // ObjectStore::removeListed handles opaque suffixes under do/ only.
+    // Credential names are ordinary state keys. Send the exact listed name.
+    requireStorage(prefix.ends_with('/') && name.starts_with(prefix), "foreign credential deletion");
+    auto response = co_await objects.remove(std::move(name));
+    requireStorage(response.status == 200 || response.status == 204 ||
+        (response.status == 404 && objectErrorCode(response.bytes) == "NoSuchKey"),
+        "credential deletion failed");
   }
 
 private:

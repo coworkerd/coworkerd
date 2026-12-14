@@ -53,7 +53,8 @@ struct Objects {
   std::map<std::string, std::string> bytes;
   std::vector<std::string> reads, writes, lists, removed;
   std::string unavailable;
-  bool loseReply = false, inFlight = false, badPage = false;
+  bool loseReply = false, inFlight = false;
+  std::string badLastKey, missingOnDelete;
   std::optional<kj::Promise<void>> delay;
   std::function<void()> afterCreate;
   std::function<void()> onGet;
@@ -94,15 +95,21 @@ struct Objects {
       }
       page.objects.push_back(ListedObject{it++->first});
     }
-    if (badPage) page.objects = {ListedObject{name(synthetic('b', "other"))}};
+    if (!badLastKey.empty()) {
+      check(page.objects.size() == 2, "expected a valid first entry before the bad key");
+      page.objects.back().key = badLastKey;
+    }
     return page;
   }
-  kj::Promise<void> removeListed(std::string prefix, std::string key) {
+  kj::Promise<ObjectResponse> remove(std::string key) {
     removed.push_back(key);
-    check(key.starts_with(prefix), "sent a foreign delete");
-    if (key == unavailable) failStorage("delete unavailable");
-    bytes.erase(key);
-    return kj::READY_NOW;
+    if (key == unavailable) return ObjectResponse{404, "<Error><Code>NoSuchBucket</Code></Error>"};
+    if (key == missingOnDelete) {
+      bytes.erase(key);  // Concurrent cleanup.
+      return ObjectResponse{404, "<Error><Code>NoSuchKey</Code></Error>"};
+    }
+    if (!bytes.erase(key)) failStorage("unexpected unlisted delete");
+    return ObjectResponse{204, {}};
   }
 };
 
@@ -395,19 +402,29 @@ void pages(kj::WaitScope& wait) {
       entries[1].keyId == b.keyId && !entries[1].revokedUnixMs, "page across separate marks");
   auto purge = [&] { removeCredentials(store, TENANT, 1).wait(wait); };
   rejected([&] { listCredentials(store, TENANT, 0, {}).wait(wait); });
-  objects.badPage = true;
-  rejected(purge);
-  check(objects.removed.empty(), "foreign delete");
-  objects.badPage = false;
+  for (auto bad : {name(other), prefix + "z/../x", prefix + "z//x", prefix + "z%25"}) {
+    // The first key is legal. A bad second key must prevent even the first DELETE.
+    objects.badLastKey = bad;
+    auto error = kj::runCatchingExceptions([&] { removeCredentials(store, TENANT, 2).wait(wait); });
+    check(error != kj::none && isStorageFailure(KJ_REQUIRE_NONNULL(error)) && objects.removed.empty(),
+        "invalid credential page started deletion");
+  }
+  objects.badLastKey.clear();
   objects.unavailable = prefix;
   rejected(purge);
   objects.unavailable = name(a, true);
-  rejected(purge);
+  auto failure = kj::runCatchingExceptions(purge);
+  check(failure != kj::none && isStorageFailure(KJ_REQUIRE_NONNULL(failure)),
+      "treated a missing bucket as successful deletion");
   check(!objects.bytes.contains(name(a)) && objects.bytes.contains(name(a, true)), "interrupted cleanup");
   objects.unavailable.clear();
+  objects.missingOnDelete = name(a, true);
   purge();
+  check(objects.removed == std::vector{name(a), name(a, true), name(a, true), name(b), prefix + "unknown"},
+      "cleanup changed a listed name or skipped the interrupted mark");
+  objects.removed.clear();
   purge();
-  check(objects.bytes == foreign, "incomplete or cross-tenant cleanup");
+  check(objects.removed.empty() && objects.bytes == foreign, "incomplete or cross-tenant cleanup");
 }
 
 void lateCreates(kj::WaitScope& wait) {
