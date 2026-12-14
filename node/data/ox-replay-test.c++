@@ -116,17 +116,51 @@ void open(const std::filesystem::path& samples, kj::WaitScope& wait) {
       after.pages == std::vector{a}, "cut admitted predecessor or lost shrink");
 }
 
-void empty() {
+void empty(kj::WaitScope& wait) {
+  Store store;
+  constexpr uint32_t size = 4096;
+  constexpr uint64_t emptySum = uint64_t{1} << 63;
   auto pinned = [](const ltx::Page&) {};
-  auto before = recoverImage({next, 0, 0}, 4096, 0, pinned);
-  expect(!before.database.through && !before.database.checksum && before.sidecar.pageSize == 4096 &&
-      before.sidecar.checksums.empty(),
-      "changed initial checksum");
-  auto sum = ltx::checksums().databaseChecksum(4096, {});
-  auto cleared = recoverImage({next, 9, sum}, 4096, 0, pinned);
-  expect(cleared.database.through == 9 && cleared.database.checksum == sum && sum != 0,
-      "lost committed empty position");
-  invalid([&] { recoverImage({next, 9, 0}, 4096, 0, pinned); });
+  auto before = recoverImage({first, 0, 0}, size, 0, pinned);
+  expect(!before.database.through && !before.database.checksum && before.sidecar.pageSize == size &&
+      before.sidecar.checksums.empty(), "changed initial checksum");
+  invalid([&] { recoverImage({first, 0, emptySum}, size, 0, pinned); });
+
+  // Use both recovered pre-checksums in real files. The old term writes
+  // a page and then truncates to zero. The next term grows it again.
+  const auto& sums = ltx::checksums();
+  const auto& codec = ltx::codec();
+  const auto format = codec.outputFormat();
+  auto append = [&](File file, uint64_t pre, const std::string& data) {
+    auto count = data.empty() ? 0u : 1u;
+    std::vector<uint64_t> slots;
+    if (count) slots.push_back(sums.pageChecksum(1, data));
+    auto post = sums.databaseChecksum(size, slots);
+    auto& body = store.files[key(FileKey{db, file})];
+    codec.write({format.version, format.flags, size, count, file.start, file.end, pre, 1000}, post,
+        [&](const ltx::Page& page) { if (count) page(1, data); },
+        [&](std::string_view chunk) { body.append(chunk); });
+    return post;
+  };
+  store.files[key(FileKey{db, {File::CUT, 1, 1, first}})] = {};
+  auto written = append({File::SMALL_LOG, 1, 1, first}, before.database.checksum, std::string(size, 'A'));
+  append({File::SMALL_LOG, 2, 9, first}, written, {});
+  store.files[key(FileKey{db, {File::CUT, 10, 10, next, first}})] = {};
+  auto image = test::replayDatabase(store, db, wait);
+  expect(image.pages.empty() && image.pageSize == size, "truncation retained pages");
+  LocalPosition position{next, image.history.plan().through, image.history.checksum()};
+  auto cleared = recoverImage(position, image.pageSize, 0, pinned, std::move(before.sidecar));
+  expect(cleared.database.through == 9 && cleared.database.checksum == emptySum &&
+      cleared.sidecar.checksums.empty(), "lost committed empty position");
+  invalid([&] { recoverPosition({next, 9, 0}, size, 0, sums); });
+  invalid([&] { recoverImage({next, 9, 0}, size, 0, pinned); });
+
+  auto number = cleared.database.through + 1;
+  std::string data(size, 'B');
+  auto post = append({File::SMALL_LOG, number, number, next}, cleared.database.checksum, data);
+  auto after = test::replayDatabase(store, db, wait);
+  expect(after.history.plan().through == 10 && after.history.checksum() == post &&
+      after.pages == std::vector{data}, "failed to resume after truncation");
 }
 }  // namespace
 
@@ -135,5 +169,5 @@ int main(int argc, char** argv) {
   kj::EventLoop loop;
   kj::WaitScope wait(loop);
   open(argv[1], wait);
-  empty();
+  empty(wait);
 }

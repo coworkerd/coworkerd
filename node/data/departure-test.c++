@@ -131,8 +131,10 @@ struct Store {
 void returning(kj::WaitScope& wait) {
   Directory dir;
   Store store;
-  Handover empty{4, [](TermRecord, size_t) -> kj::Promise<std::optional<Handover::Page>> {
-    return std::optional{Handover::Page{{}, false}};
+  unsigned scans = 0;
+  Handover empty{4, [&](TermRecord, size_t) -> kj::Promise<std::optional<Handover::Page>> {
+    ++scans;
+    return std::optional{Handover::Page{0, {}}};
   }, {}, {}};
   SoleHolder guard(dir, dir.current, store, [&] { return dir.live; }, std::move(empty));
   using Op = SoleHolder<Store>::Operation;
@@ -147,17 +149,20 @@ void returning(kj::WaitScope& wait) {
     reject([&] { guard.dispatch(old, op, send).wait(wait); });
     expect(sent == prior, "sent before verifying identity");
   };
+  reject([&] { guard.uploadAll(old, {}).wait(wait); });
   blocked(Op::RELEASE);
   auto upload = kj::newPromiseAndFulfiller<void>();
-  auto pending = guard.dispatch(old, Op::UPLOAD, [&](TermRecord t) -> kj::Promise<void> {
+  scans = 0;
+  auto pending = guard.uploadAll(old, [&](TermRecord t) -> kj::Promise<void> {
     co_await send(std::move(t));
     co_await kj::mv(upload.promise);
   });
-  expect(!pending.poll(wait) && sent == 1, "missing upload");
+  expect(!pending.poll(wait) && sent == 1 && !scans, "checked before uploads settled");
   store.highest.number += 2;
   store.highest.owner.nodeId = "successor";
   upload.fulfiller->fulfill();
   pending.wait(wait);
+  expect(scans == 1, "skipped verification with a racing successor");
   for (auto op: {Op::UPLOAD, Op::RELEASE}) {
     dir.bound = "other";
     blocked(op);
@@ -217,37 +222,57 @@ void handover(kj::WaitScope& wait) {
   using Page = Handover::Page;
   using Op = SoleHolder<Store>::Operation;
   Store store;
-  ++store.highest.number;
-  store.highest.owner.nodeId = "next";
+  auto successor = old;
+  ++successor.number;
+  successor.owner.nodeId = "next";
   Directory dir;
   unsigned sent = 0, probes = 0;
   bool missing = false, stalled = false, marked = false, expire = false;
+  bool changed = false, overrun = false, recreated = false, deletedAgain = false;
+  Database replacement{root.object, 4};
   Handover::Stream first{facet, term, 1};
   Handover::Stream last{root, term, 2};
-  auto release = [&] {
+  auto attempt = [&](bool releasing) {
+    store.highest = releasing ? successor : old;
     auto disk = reopen();
     Handover checks{4,
       [&](TermRecord claim, size_t offset) -> kj::Promise<std::optional<Page>> {
-        expect(claim.nonce == old.nonce && offset <= 1, "wrong frozen index");
+        expect(claim.nonce == old.nonce && (offset == 0 || offset == (recreated ? 2u : 1u)),
+            "wrong frozen index");
         if (missing) return std::optional<Page>{};
-        if (stalled) return std::optional{Page{{}, true}};
-        return std::optional{Page{{offset ? last : first}, !offset}};
+        size_t total = recreated ? 3 : 2;
+        if (offset) {
+          if (stalled) return std::optional{Page{total, {}}};
+          return std::optional{Page{total + changed, {last}}};
+        }
+        if (overrun) return std::optional{Page{1, {first, last}}};
+        Page result{total, {}};
+        if (recreated) result.streams.push_back({replacement, term, 1});
+        result.streams.push_back(first);
+        return std::optional{std::move(result)};
       },
       [&](Database db, Term t) -> kj::Promise<OwnerEvidence> {
         return RecoveryJournal(*disk, db, t).read();
       },
       [&](std::string name) -> kj::Promise<bool> {
+        if (recreated && name == key(FacetKey{replacement, true})) return deletedAgain;
         ++probes;
         expect(name == key(FacetKey{facet, true}), "wrong permanent mark");
         if (expire) dir.live = false;
         return marked;
       }};
     SoleHolder guard(dir, dir.current, store, [&] { return dir.live; }, std::move(checks));
-    guard.dispatch(old, Op::RELEASE, [&](TermRecord) -> kj::Promise<void> {
-      ++sent;
-      return kj::READY_NOW;
-    }).wait(wait);
+    if (releasing) {
+      guard.dispatch(old, Op::RELEASE, [&](TermRecord) -> kj::Promise<void> {
+        ++sent;
+        return kj::READY_NOW;
+      }).wait(wait);
+    } else {
+      guard.uploadAll(old, [](TermRecord) -> kj::Promise<void> { return kj::READY_NOW; }).wait(wait);
+    }
   };
+  auto release = [&] { attempt(true); };
+  auto beforeReopen = [&] { attempt(false); };
   reject(release);
   marked = true;
   reject(release);
@@ -258,10 +283,17 @@ void handover(kj::WaitScope& wait) {
   expect(probes == 1, "did not recheck the mark");
   marked = true;
   reject(release);  // The facet can finish. The root still owes two commits.
+  reject(beforeReopen);
+  reject([&] {
+    RecoveryJournal(*reopen(), root, term).published({root, {File::SMALL_LOG, 2, 2, term}});
+  });
   RecoveryJournal(*reopen(), root, term).published({root, {File::SMALL_LOG, 1, 1, term}});
   reject(release);
+  reject(beforeReopen);
   RecoveryJournal(*reopen(), root, term).published({root, {File::SMALL_LOG, 2, 2, term}});
+  beforeReopen();
   marked = false;
+  reject(beforeReopen);
   reject(release);  // The root's upload cannot prove the facet's mark.
   marked = true;
   ++first.database.number;
@@ -273,6 +305,17 @@ void handover(kj::WaitScope& wait) {
   stalled = true;
   reject(release);
   stalled = false;
+  changed = true;
+  reject(release);
+  changed = false;
+  overrun = true;
+  auto prior = probes;
+  reject(release);
+  expect(probes == prior, "consulted the bucket beyond the frozen count");
+  overrun = false;
+  last = first;  // Repeating the settled facet cannot cover a missing root.
+  reject(release);
+  last = {root, term, 2};
   ++first.through;
   reject(release);
   --first.through;
@@ -280,18 +323,30 @@ void handover(kj::WaitScope& wait) {
   RecoveryJournal(*reopen(), root, last.term).published({root, {File::SMALL_LOG, 1, 2, last.term}});
   reject(release);
   --last.term.number;
-  last.database.object.objectId.back() = '3';
+  last.database.object.objectId.back() = '1';
   reject(release);  // Same shard, no evidence for the other root.
   last.database = root;
-  last.database.object.objectId[15] = '3';
+  last.database.object.objectId[15] = '1';
   RecoveryJournal(*reopen(), last.database, term).published({last.database, {File::SMALL_LOG, 1, 2, term}});
   reject(release);
   last.database = root;
+  recreated = true;
+  RecoveryJournal(*reopen(), replacement, term).expose(1);
+  reject(beforeReopen);
+  reject(release);
+  RecoveryJournal(*reopen(), replacement, term).published({replacement, {File::SMALL_LOG, 1, 1, term}});
+  beforeReopen();
+  deletedAgain = true;
+  reject(release);  // Publication cannot settle a subsequently deleted number.
+  RecoveryJournal(*reopen(), replacement, term).settle(1, DeletionBasis::FACET);
   expire = true;
+  reject(beforeReopen);
+  dir.live = true;
   reject(release);
   expect(!sent, "early release");
   expire = false;
   dir.live = true;
+  beforeReopen();
   release();
   expect(sent == 1, "missing release after independent proofs");
 }

@@ -7,7 +7,6 @@
 #include <kj/debug.h>
 
 #include <functional>
-#include <limits>
 #include <tuple>
 #include <utility>
 
@@ -62,7 +61,10 @@ struct DepartureTerms {
 // offset is local to this snapshot, not a bucket continuation token.
 struct Handover {
   struct Stream { Database database; Term term; uint64_t through; };
-  struct Page { std::vector<Stream> streams; bool more; };
+  // Count at the fence, independently of page length. Walk the index in
+  // reverse (object id, database number) order, with each root after its
+  // facets. This detects repeated pages without retaining the whole shard.
+  struct Page { size_t total; std::vector<Stream> streams; };
   uint32_t shardCount;
   std::function<kj::Promise<std::optional<Page>>(TermRecord, size_t)> page;
   // Read the exact stream's RecoveryJournal on its file worker.
@@ -71,16 +73,23 @@ struct Handover {
 
   kj::Promise<void> verify(TermRecord old) const {
     size_t offset = 0;
+    std::optional<size_t> total;
+    std::optional<Database> previous;
     for (;;) {
       auto batch = co_await page(old, offset);
-      KJ_REQUIRE(batch.has_value() && (!batch->more || !batch->streams.empty()),
-          "incomplete handover index");
+      KJ_REQUIRE(batch.has_value(), "missing handover index");
+      if (!total) total = batch->total;
+      KJ_REQUIRE(batch->total == *total && batch->streams.size() <= *total - offset &&
+          (!batch->streams.empty() || !*total), "incomplete handover index");
       for (const auto& stream: batch->streams) {
         const auto& db = stream.database;
         KJ_REQUIRE(db.object.namespaceId == old.shard.namespaceId &&
             shardOf(db.object.objectId, shardCount) == old.shard.number &&
             stream.term.generation == WRITE_GENERATION && stream.term.number == old.number &&
             stream.through, "unrelated handover stream");
+        KJ_REQUIRE(!previous || std::tie(db.object.objectId, db.number) <
+            std::tie(previous->object.objectId, previous->number), "unordered handover index");
+        previous = db;
         auto proof = co_await read(db, stream.term);
         KJ_REQUIRE(proof.exposed <= stream.through, "unsettled owner suffix");
         if (proof.settled) {
@@ -88,14 +97,16 @@ struct Handover {
           // nor a facet request is permission to release a live shard.
           KJ_REQUIRE(db.number && proof.deletion == DeletionBasis::FACET &&
               proof.settled == stream.through, "different deletion settlement");
-          KJ_REQUIRE(co_await exists(key(FacetKey{db, true})), "missing permanent facet mark");
         } else {
           KJ_REQUIRE(proof.published >= stream.through, "unpublished owner stream");
         }
+        if (db.number) {
+          bool deleted = co_await exists(key(FacetKey{db, true}));
+          KJ_REQUIRE(deleted == bool(proof.settled), "facet mark and settlement disagree");
+        }
       }
-      if (!batch->more) co_return;
-      KJ_REQUIRE(batch->streams.size() <= std::numeric_limits<size_t>::max() - offset);
       offset += batch->streams.size();
+      if (offset == *total) co_return;
     }
   }
 };
@@ -115,6 +126,22 @@ public:
   // Dispatch immediately. If queued, run this check again at actual send.
   using Send = std::function<kj::Promise<void>(TermRecord)>;
   kj::Promise<void> dispatch(TermRecord old, Operation operation, Send send) const {
+    KJ_REQUIRE(bool(send), "missing old-term operation");
+    return authorize(std::move(old), operation, std::move(send));
+  }
+
+  // Bind the returning holder's OwnerDrain::uploadAll here. The drain
+  // fences admitted work and uses dispatch for each actual write. Even a
+  // successful no-op must prove the entire prefix before the caller looks
+  // for a successor and chooses between reopening and releasing.
+  kj::Promise<void> uploadAll(TermRecord old, Send drain) const {
+    co_await dispatch(old, Operation::UPLOAD, std::move(drain));
+    co_await handover.verify(old);
+    co_await authorize(old, Operation::UPLOAD);
+  }
+
+private:
+  kj::Promise<void> authorize(TermRecord old, Operation operation, Send send = {}) const {
     state::NodeRegistration original{old.owner.nodeId, old.instance, old.owner.nodeEpoch};
     checkIdentity(original);
     KJ_REQUIRE(old.number && old.partners.empty() && !old.confirmations, "not a sole holder");
@@ -137,10 +164,9 @@ public:
     KJ_REQUIRE((co_await directory.newest(current.nodeId)) == current, "registration replaced");
     KJ_REQUIRE(!(co_await directory.retired(current.nodeId)), "retired holder");
     checkIdentity(original);
-    co_await send(std::move(*actual));
+    if (send) co_await send(std::move(*actual));
   }
 
-private:
   state::NodeDirectory& directory;
   state::NodeRegistration current;
   Store& store;
