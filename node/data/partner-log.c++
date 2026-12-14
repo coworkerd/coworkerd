@@ -217,8 +217,14 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
   // recovered frames without a clock sample as due.
   static constexpr uint32_t PAGE = 32;
 
+  PartnerNamespace checkedNamespace(std::string_view ns) const {
+    auto state = io.namespaceState(ns);
+    KJ_REQUIRE(state.status != PartnerNamespace::UNVERIFIED, "unverified namespace");
+    return state;
+  }
+
   bool live(std::string_view ns) const {
-    return io.namespaceState(ns).status == PartnerNamespace::REGISTERED;
+    return checkedNamespace(ns).status == PartnerNamespace::REGISTERED;
   }
 
   static bool placed(const Database& database, uint32_t shard, uint32_t count) {
@@ -228,7 +234,7 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
   bool placed(const Database& database, uint32_t shard) const {
     auto& ns = database.object.namespaceId;
     if (!validId(ns)) return false;
-    auto state = io.namespaceState(ns);
+    auto state = checkedNamespace(ns);
     return state.status == PartnerNamespace::REGISTERED && placed(database, shard, state.shardCount);
   }
 
@@ -286,9 +292,21 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
     if (slots.empty()) return;
     for (auto it = streams.begin(); it != streams.end();) {
       auto& [id, stream] = *it++;
+      if (stream.parts.empty()) continue;
+      // A deleted tenant may have only an unfinished transfer and no
+      // journal row for the recovery scan. Return its budget on this tick.
+      bool deleted = false;
+      try {
+        auto status = io.namespaceState(id.database.object.namespaceId).status;
+        deleted = status == PartnerNamespace::MARKED_DELETED || status == PartnerNamespace::REMOVED;
+      } catch (...) {
+        // Keep an unverified partial until its ordinary timeout. A failed
+        // namespace read here must not starve other streams or fence retries.
+      }
       for (auto p = stream.parts.begin(); p != stream.parts.end();) {
         auto& [attempt, part] = *p++;
-        if (now >= part.lastPiece && now - part.lastPiece >= limits.assemblyIdleMs) discard(stream, attempt);
+        if (deleted || (now >= part.lastPiece && now - part.lastPiece >= limits.assemblyIdleMs))
+          discard(stream, attempt);
       }
       release(id, stream);
     }
@@ -651,7 +669,7 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
     auto& pos = entry.durable;
     auto& ns = pos.database.object.namespaceId;
     KJ_REQUIRE(validId(ns), "invalid namespace");
-    auto state = io.namespaceState(ns);
+    auto state = checkedNamespace(ns);
     if (state.status != PartnerNamespace::REGISTERED) {
       co_await io.discardDeleted(pos);
       co_return;

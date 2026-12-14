@@ -258,8 +258,8 @@ struct Fake final: PartnerIO, TestCodec {
 
   bool diskFull() const override { return full; }
   PartnerNamespace::Status status = PartnerNamespace::REGISTERED;
-  bool uncertain = false, failDiscard = false;
-  size_t discards = 0, trims = 0;
+  bool uncertain = false, failDiscard = false, loseDiscardReply = false;
+  size_t discardRequests = 0, discards = 0, trims = 0;
   PartnerNamespace namespaceState(std::string_view ns) const override {
     if (ns == tenantB.namespaceId) return {PartnerNamespace::REGISTERED, 1024};
     KJ_REQUIRE(ns == shard.namespaceId && !uncertain, "uncertain namespace");
@@ -267,7 +267,9 @@ struct Fake final: PartnerIO, TestCodec {
   }
 
   kj::Promise<void> discardDeleted(PartnerPosition pos) override {
-    KJ_REQUIRE(namespaceState(pos.database.object.namespaceId).status != PartnerNamespace::REGISTERED);
+    ++discardRequests;
+    auto proof = namespaceState(pos.database.object.namespaceId).status;
+    KJ_REQUIRE(proof == PartnerNamespace::MARKED_DELETED || proof == PartnerNamespace::REMOVED);
     KJ_REQUIRE(!failDiscard, "discard failed");
     auto row = rows.find(key(pos));
     if (row == rows.end()) co_return;
@@ -280,6 +282,7 @@ struct Fake final: PartnerIO, TestCodec {
     rows.erase(row);
     streams[index] = {};
     ++discards;
+    KJ_REQUIRE(!loseDiscardReply, "lost discard reply");
   }
   bool membershipValid() const override { return live; }
   bool acceptsRecord(rpc::Append::Reader part) const override {
@@ -1974,6 +1977,41 @@ void deletionDuringPublication(kj::WaitScope& wait) {
   KJ_REQUIRE(late.discards == 1 && late.trims == 0 && late.rows.empty());
 }
 
+void deletionBeforeHint(kj::WaitScope& wait) {
+  Fake io;
+  PartnerLimits limits;
+  limits.assemblyCount = 2;
+  PartnerLog log("peer", io, 30000, io.limit, io, limits);
+  confirmed(Record{1}.send(log).wait(wait), 1);
+  Record partial{1, facet};
+  refused(partial.send(log, 89999, 0, 1).wait(wait), PartnerReply::PENDING);
+  io.flush.hold = true;
+  auto pending = Record{2}.send(log, 89999);
+  KJ_REQUIRE(!pending.poll(wait) && log.activity().retainedAppends == 2);
+  io.status = PartnerNamespace::MARKED_DELETED;
+  log.tick(90000).wait(wait);
+  KJ_REQUIRE(io.discards == 1 && io.durable.empty() && log.activity().retainedAppends == 1);
+  refused(partial.send(log, 90001, 1).wait(wait), PartnerReply::INVALID);
+  io.flush.release();
+  fails(kj::mv(pending), wait, "deleted before flush");
+  KJ_REQUIRE(log.activity().retainedAppends == 0 && io.rows.empty());
+  KJ_REQUIRE(io.hints.empty() && io.attempts.empty() && io.trims == 0);
+
+  Fake unknown;
+  PartnerLog delayed("peer", unknown, 30000, unknown.limit, unknown);
+  confirmed(Record{1}.send(delayed).wait(wait), 1);
+  unknown.hint.hold = true;
+  auto upload = delayed.tick(90000);
+  KJ_REQUIRE(!upload.poll(wait) && unknown.hint.waiting.size() == 1);
+  unknown.status = PartnerNamespace::UNVERIFIED;
+  unknown.hint.release();
+  fails(kj::mv(upload), wait, "unverified namespace");
+  KJ_REQUIRE(unknown.discards == 0 && unknown.attempts.empty() && unknown.durable.size() == 1);
+  unknown.status = PartnerNamespace::REGISTERED;
+  delayed.tick(90001).wait(wait);
+  KJ_REQUIRE(unknown.bucket.size() == 1 && unknown.durable.empty() && unknown.discards == 0);
+}
+
 void deletedRecovery(kj::WaitScope& wait) {
   Fake io;
   io.pageSizeLimit = 1;
@@ -2000,12 +2038,21 @@ void deletedRecovery(kj::WaitScope& wait) {
   {
     PartnerLog uncertain("peer", io, 30000, io.limit, io);
     fails(uncertain.tick(1), wait, "uncertain namespace");
+    KJ_REQUIRE(io.discardRequests == 0);
     KJ_REQUIRE(io.discards == 0 && io.durable.size() == 2);
     KJ_REQUIRE(io.bucket.size() == 2 && io.bucket.back().first.database == other);
     KJ_REQUIRE(io.trims == 2);
     fails(Record{3, facet}.send(uncertain), wait, "uncertain namespace");
   }
   io.uncertain = false;
+  io.status = PartnerNamespace::UNVERIFIED;  // A cache miss is not an exact negative read.
+  {
+    PartnerLog missing("peer", io, 30000, io.limit, io);
+    fails(missing.tick(2), wait, "unverified namespace");
+    KJ_REQUIRE(io.discardRequests == 0);
+    KJ_REQUIRE(io.discards == 0 && io.durable.size() == 2 && io.rows.size() == 3);
+    KJ_REQUIRE(io.trims == 2 && io.hints.size() == 2 && io.attempts.size() == 2);
+  }
   io.status = PartnerNamespace::REMOVED;  // Both registration and mark have gone.
   io.failDiscard = true;
   {
@@ -2042,7 +2089,11 @@ void deletedRecovery(kj::WaitScope& wait) {
   fails(departing.leavePermanently(), wait, "discard failed");
   KJ_REQUIRE(obsolete.closed && obsolete.durable.size() == 1);
   obsolete.failDiscard = false;
-  departing.leavePermanently().wait(wait);
+  obsolete.loseDiscardReply = true;
+  fails(departing.leavePermanently(), wait, "lost discard reply");
+  KJ_REQUIRE(obsolete.discards == 1 && obsolete.rows.empty());
+  PartnerLog retry("peer", obsolete, 30000, obsolete.limit, obsolete);
+  retry.leavePermanently().wait(wait);
   KJ_REQUIRE(obsolete.discards == 1 && obsolete.trims == 0 && obsolete.rows.empty());
   KJ_REQUIRE(obsolete.attempts.empty() && obsolete.hints.empty());
 }
@@ -2599,6 +2650,7 @@ int main() {
   missingSuffix(wait);
   pagedRetry(wait);
   deletionDuringPublication(wait);
+  deletionBeforeHint(wait);
   deletedRecovery(wait);
   wrongShard(wait);
   isolatedStreams(wait);

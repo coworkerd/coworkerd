@@ -86,7 +86,7 @@ struct PartnerReply {
 };
 
 struct PartnerNamespace {
-  enum Status { REGISTERED, MARKED_DELETED, REMOVED };
+  enum Status { UNVERIFIED, REGISTERED, MARKED_DELETED, REMOVED };
   Status status;
   uint32_t shardCount = 0;  // required for REGISTERED
 };
@@ -100,9 +100,9 @@ public:
   // Bucket §9 and durable §10. REGISTERED requires a live registration
   // with its stable shard count and no observed deletion. MARKED_DELETED
   // means the authoritative deletion mark was observed. REMOVED requires
-  // confirmed removal of the previously registered, never-reused ID, even
-  // after the mark is gone. Neither a cache miss nor an uncertain read
-  // establishes removal. Throw on uncertainty and never reopen a deleted ID.
+  // a fresh exact read confirming the absence of this previously registered,
+  // never-reused ID. Return UNVERIFIED on a cache miss or incomplete list.
+  // Propagate read failures. Never reopen a deleted ID on a stale reply.
   virtual PartnerNamespace namespaceState(std::string_view namespaceId) const = 0;
   // Only for MARKED_DELETED or REMOVED. Durably forget one exact local
   // stream (ignore through), including frames, prefixes and roster, without
@@ -147,7 +147,8 @@ public:
   // not an owner notice and alone neither adds nor retires a held database.
   // Index by scope when supplied. Enumerate streams still holding frames,
   // including covered ones. Also surface metadata-only streams of deleted
-  // namespaces for reclamation. Read one exact commit by position
+  // namespaces for reclamation. Resolve uncertain registrations before
+  // declaring such cleanup complete. Read one exact commit by position
   // without walking its predecessors. Missing or unreadable frames fail.
   virtual RecoveryPage recover(const std::optional<PartnerScope>& scope,
       std::string cursor, uint32_t limit) const = 0;
