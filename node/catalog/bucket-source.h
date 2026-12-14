@@ -4,20 +4,39 @@
 #include "routed-source.h"
 #include "state/bucket-claim-directory.h"
 
+#include <chrono>
 #include <map>
 #include <set>
 
 namespace coworkerd::catalog {
 
-// Supply the clock and namespace reader in the concrete
-// source. Pass this source and its contentGraph() to TenantCatalog.
-template <typename Objects, typename Base = RoutedSource>
-class BucketSource: public Base {
+// Pass this source and its contentGraph() to TenantCatalog. The same
+// event loop uses namespaces() for deletion notices and term checks.
+template <typename Objects>
+class BucketSource: public RoutedSource {
 public:
   BucketSource(std::string defaultHost, Objects& objects, uint64_t readBudget)
-      : Base(std::move(defaultHost)), objects(objects), reader(objects, readBudget), claims(objects) {}
+      : RoutedSource(std::move(defaultHost)), objects(objects), reader(objects, readBudget),
+        claims(objects), records(objects) {}
+  KJ_DISALLOW_COPY_AND_MOVE(BucketSource);
 
   const state::ContentGraph& contentGraph() const { return graph; }
+  state::NamespaceReader& namespaces() { return records; }
+
+  uint64_t monotonicMs() const override {
+    using namespace std::chrono;
+    return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+  }
+
+  kj::Promise<std::optional<state::NamespaceRegistration>> registration(std::string id) final {
+    auto first = co_await records.registration(id);
+    if (!first || co_await records.deleted(id)) co_return std::nullopt;
+    // Retirement removes the registration before removing the mark.
+    // A delayed first GET may otherwise outlive both records.
+    auto last = co_await records.registration(id);
+    requireStorage(!last || last == first, "namespace registration changed");
+    co_return last;
+  }
 
   kj::Promise<std::optional<state::Claim>> latest(std::string hostname) final {
     return state::largestClaim(claims, std::move(hostname));
@@ -85,9 +104,41 @@ public:
   }
 
 private:
+  class Records final: public state::NamespaceReader {
+  public:
+    explicit Records(Objects& objects): objects(objects) {}
+
+    kj::Promise<std::optional<state::NamespaceRegistration>> registration(std::string id) override {
+      auto bytes = co_await get(id, false);
+      if (!bytes) co_return std::nullopt;
+      auto record = state::decodeNamespaceRegistration(*bytes);
+      requireStorage(record && record->namespaceId == id, "invalid namespace registration");
+      co_return record;
+    }
+
+    kj::Promise<bool> deleted(std::string id) override {
+      auto bytes = co_await get(id, true);
+      if (!bytes) co_return false;
+      auto mark = state::decodeNamespaceDeletion(*bytes);
+      requireStorage(mark && mark->namespaceId == id, "invalid namespace deletion mark");
+      noticeDeletion(id);
+      co_return true;
+    }
+
+  private:
+    Objects& objects;
+    kj::Promise<std::optional<std::string>> get(const std::string& id, bool deleted) {
+      auto response = co_await objects.get(state::key(state::NamespaceKey{id, deleted}));
+      if (response.status == 404 && objectErrorCode(response.bytes) == "NoSuchKey") co_return std::nullopt;
+      requireStorage(response.status == 200, "namespace record read failed");
+      co_return std::move(response.bytes);
+    }
+  };
+
   Objects& objects;
-  BucketReader<Objects, Base> reader;
+  BucketReader<Objects> reader;
   state::BucketClaimDirectory<Objects> claims;
+  Records records;
   state::ManifestContentGraph graph;
 
   kj::Promise<bool> append(std::vector<state::CodeObject>& result, state::CodeKey name) {

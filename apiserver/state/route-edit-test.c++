@@ -4,16 +4,6 @@
 
 #include <stdexcept>
 
-#ifdef COWORKERD_TEST_FAKE_CLAIM_OWNER
-namespace coworkerd::state {
-bool ownsHostname(const Claim& claim, const Manifest& base) {
-  auto it = base.hostnames.find(claim.hostname);
-  return claim.tenantId == base.tenantId && base.status == "active" && it != base.hostnames.end() &&
-      it->second == HostnamePair{claim.number, claim.sequence};
-}
-}  // namespace coworkerd::state
-#endif
-
 namespace {
 using namespace coworkerd;
 using namespace coworkerd::control;

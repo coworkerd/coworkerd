@@ -8,14 +8,6 @@ using namespace coworkerd;
 using namespace coworkerd::catalog;
 using namespace coworkerd::state;
 
-#ifdef COWORKERD_TEST_FAKE_CATALOG_SOURCE
-struct Source {
-  static constexpr kj::Exception::DetailTypeId OVERSIZED_HEAD_DETAIL = 42;
-};
-#else
-using Source = CatalogSource;
-#endif
-
 void check(bool condition, const char* message) {
   if (!condition) throw std::runtime_error(message);
 }
@@ -77,7 +69,7 @@ struct Store {
       if (deleteOnLastPage) data[mark] = encodeDeletion(TenantDeletion{"a", 7});
       if (failLastPage) {
         auto error = storageFailure(kj::Exception::Type::DISCONNECTED, kj::str("incomplete listing"));
-        if (foreignDetail) error.setDetail(Source::OVERSIZED_HEAD_DETAIL, kj::heapArray(kj::str(9).asBytes()));
+        if (foreignDetail) error.setDetail(CatalogSource::OVERSIZED_HEAD_DETAIL, kj::heapArray(kj::str(9).asBytes()));
         kj::throwFatalException(kj::mv(error));
       }
     }
@@ -89,7 +81,7 @@ struct Store {
 };
 
 std::optional<Manifest> fetch(Store& s, kj::WaitScope& wait) {
-  BucketReader<Store, Source> reader(s, s.limit);
+  BucketReader<Store> reader(s, s.limit);
   return reader.read("a").then([](std::optional<Manifest> value) { return value; }).wait(wait);
 }
 
@@ -98,7 +90,7 @@ void failure(Store& s, kj::WaitScope& wait, std::string expected = {}) {
     fetch(s, wait);
   } catch (const kj::Exception& error) {
     check(isStorageFailure(error), "expected a storage error");
-    KJ_IF_SOME(bytes, error.getDetail(Source::OVERSIZED_HEAD_DETAIL)) {
+    KJ_IF_SOME(bytes, error.getDetail(CatalogSource::OVERSIZED_HEAD_DETAIL)) {
       auto chars = bytes.asChars();
       check(!expected.empty() && std::string_view(chars.begin(), chars.size()) == expected, "wrong head detail");
       return;

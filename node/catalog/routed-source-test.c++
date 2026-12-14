@@ -18,11 +18,9 @@ void check(bool ok, const char* reason) {
 
 struct Source final: RoutedSource {
   using RoutedSource::RoutedSource;
-#ifdef COWORKERD_TEST_REAL_CATALOG
   bool matchesDefinition(const Manifest&, const CodeObject&) const override {
     KJ_FAIL_REQUIRE("unexpected definition read");
   }
-#endif
   uint64_t monotonicMs() const override { KJ_FAIL_REQUIRE("unexpected clock read"); }
   kj::Promise<std::optional<Claim>> latest(std::string) override { KJ_FAIL_REQUIRE("unexpected claim read"); }
   kj::Promise<std::optional<Manifest>> read(std::string) override { KJ_FAIL_REQUIRE("unexpected tenant read"); }

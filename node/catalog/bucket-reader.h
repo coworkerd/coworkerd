@@ -14,7 +14,7 @@
 namespace coworkerd::catalog {
 
 // The read budget covers retained history independently of today's admission limit.
-template <typename Objects, typename Source = CatalogSource>
+template <typename Objects>
 class BucketReader {
 public:
   BucketReader(Objects& objects, uint64_t budget)
@@ -62,11 +62,11 @@ public:
       }
     } catch (kj::Exception& error) {
       // Only this read can establish the revision for this tenant.
-      error.releaseDetail(Source::OVERSIZED_HEAD_DETAIL);
+      error.releaseDetail(CatalogSource::OVERSIZED_HEAD_DETAIL);
       throw;
     }
     auto error = storageFailure(kj::Exception::Type::FAILED, kj::str("latest tenant manifest exceeds read budget"));
-    error.setDetail(Source::OVERSIZED_HEAD_DETAIL, kj::heapArray(kj::str(oversized).asBytes()));
+    error.setDetail(CatalogSource::OVERSIZED_HEAD_DETAIL, kj::heapArray(kj::str(oversized).asBytes()));
     kj::throwFatalException(kj::mv(error));
   }
 

@@ -3,6 +3,8 @@
 #include <functional>
 #include <stdexcept>
 
+template class coworkerd::catalog::BucketSource<coworkerd::ObjectStore>;
+
 namespace {
 using namespace coworkerd;
 using namespace coworkerd::catalog;
@@ -12,22 +14,13 @@ void check(bool ok, const char* reason) {
   if (!ok) throw std::runtime_error(reason);
 }
 
-#ifdef COWORKERD_TEST_FAKE_CATALOG_SOURCE
-struct Base: RoutedSource {
-  using RoutedSource::RoutedSource;
-  static constexpr kj::Exception::DetailTypeId OVERSIZED_HEAD_DETAIL = 42;
-  virtual bool matchesDefinition(const Manifest&, const CodeObject&) const = 0;
-};
-#else
-using Base = RoutedSource;
-#endif
-
 struct Store {
   std::map<std::string, std::string> data;
   std::map<std::string, unsigned> reads;
   std::map<std::string, ObjectResponse> errors;
   std::vector<std::string> directories;
   std::function<ObjectListingPage(std::string, std::string)> claims;
+  std::function<void(std::string)> beforeGet;
 
   void put(const CodeObject& object) { data[key(object.key)] = object.bytes; }
   void publish(const Manifest& m) {
@@ -38,6 +31,7 @@ struct Store {
   kj::Promise<ObjectResponse> get(std::string name) {
     check(ObjectStore::stateKey(name, false), "non-state lookup");
     ++reads[name];
+    if (beforeGet) beforeGet(name);
     if (errors.contains(name)) co_return errors.at(name);
     if (!data.contains(name)) co_return ObjectResponse{404, "<Error><Code>NoSuchKey</Code></Error>"};
     co_return ObjectResponse{200, data.at(name)};
@@ -65,13 +59,10 @@ struct Store {
   }
 };
 
-struct Source final: BucketSource<Store, Base> {
+struct Source final: BucketSource<Store> {
   uint64_t now = 0;
   explicit Source(Store& store): BucketSource("entry.test", store, ManifestLimits{}.encodedBytes) {}
   uint64_t monotonicMs() const override { return now; }
-  kj::Promise<std::optional<NamespaceRegistration>> registration(std::string) override {
-    KJ_FAIL_REQUIRE("unexpected namespace read");
-  }
 };
 
 Manifest active(std::string id) {
@@ -295,7 +286,102 @@ void invalid(kj::WaitScope& wait) {
   disagree.refuse(wait);
 }
 
-#ifndef COWORKERD_TEST_FAKE_CATALOG_SOURCE
+void claimedRoute(kj::WaitScope& wait) {
+  for (bool resident: {false, true}) {
+    Fixture f;
+    f.store.publish(active("default"));
+    f.add("site", "one", package("a", f.contents));
+    std::string host = "site.test", writer(16, 'b');
+    f.tenant.workers.at("site").routes = {{host, "/"}};
+    f.tenant.hostnames[host] = {"01", 7};
+    f.store.publish(f.tenant);
+    auto put = [&](uint64_t n, std::string number) {
+      f.store.data[key(HostnameKey{host, n})] = encodeClaim({host, "a", number, n});
+    };
+    f.store.data[key(HostnameKey{host, {}})] = encodeCurrentHint(CurrentHint::HOSTNAME, 2);
+    put(2, "01");
+    TenantCatalog catalog(f.source, {4, 8, 1000, 100, 1000, 200}, "entry.test", f.source.contentGraph());
+    catalog.start({}).wait(wait);
+    if (resident) check(std::holds_alternative<Tenant>(catalog.byId("a").wait(wait)), "initial resident");
+    auto route = [&] { return catalog.route("SITE.TEST.:443", "/").wait(wait); };
+    auto notify = [&](uint64_t n) {
+      Changes c{};
+      c.through[writer] = n;
+      c.entryKeys.push_back({writer, n});
+      c.entries.emplace_back().claimedHostnames = {host};
+      catalog.refresh(std::move(c)).wait(wait);
+    };
+    check(std::get<LookupError>(route()) == LookupError::NOT_FOUND, "wrong slot became owner");
+    put(7, "01");
+    notify(1);
+    auto held = std::get<Tenant>(route());
+    check(held && held->manifest.tenantId == "a" && held->manifest.revision == 1 &&
+        f.source.selectWorker(host, "/", held) == "site", "failed promotion at unchanged revision");
+    put(8, "1");
+    notify(2);
+    check(std::get<LookupError>(route()) == LookupError::NOT_FOUND, "retained stale claim");
+    check(f.source.selectWorker(host, "/", held) == "site", "mutated admitted snapshot");
+    for (const auto& dir: f.store.directories)
+      check(dir == manifestsPrefix("default") || dir == manifestsPrefix("a") || dir == hostnamePrefix(host),
+          "read unrelated directory");
+  }
+}
+
+void namespaceReads(kj::WaitScope& wait) {
+  Store store;
+  BucketSource source("entry.test", store, ManifestLimits{}.encodedBytes);
+  const std::string id(64, 'a'), other(64, 'b');
+  const auto reg = key(NamespaceKey{id, false}), mark = key(NamespaceKey{id, true});
+  NamespaceRegistration record{id, "a", NamespaceRegistration::DATABASE, 1024, 1};
+  auto read = [&] { return source.registration(id).wait(wait); };
+  auto reject = [&] {
+    try { read(); }
+    catch (const kj::Exception&) { return; }
+    throw std::runtime_error("uncertain namespace accepted");
+  };
+  check(!read() && !store.reads.contains(mark), "absent registration");
+  store.data[reg] = encodeRegistration(record);
+  check(read() == record && store.reads[mark] == 1, "missing live registration");
+  for (auto path: {reg, mark}) {
+    for (auto response: {ObjectResponse{404, "unknown"}, ObjectResponse{503, "<Error><Code>NoSuchKey</Code></Error>"},
+                         ObjectResponse{206, path == reg ? encodeRegistration(record) :
+                             encodeDeletion(NamespaceDeletion{id, 3})}, ObjectResponse{200, "invalid"}}) {
+      store.errors[path] = response;
+      reject();
+    }
+    store.errors.erase(path);
+  }
+  auto changed = record;
+  changed.namespaceId = other;
+  store.data[reg] = encodeRegistration(changed);
+  reject();
+  store.data[reg] = encodeRegistration(record);
+  store.data[mark] = encodeDeletion(NamespaceDeletion{other, 3});
+  reject();
+  store.data.erase(mark);
+  changed = record;
+  changed.tenantId = "aa";
+  store.beforeGet = [&](auto k) { if (k == mark) store.data[reg] = encodeRegistration(changed); };
+  reject();
+  store.beforeGet = [&](auto k) { if (k == mark) store.data.erase(reg); };
+  check(!read(), "retired registration survived delayed read");
+  store.beforeGet = {};
+  store.data[reg] = encodeRegistration(record);
+  auto gate = kj::newPromiseAndFulfiller<bool>();
+  bool started = false;
+  auto term = createNamespaceTerm(source.namespaces(), id, "a", [&] {
+    started = true;
+    return kj::mv(gate.promise);
+  });
+  check(!term.poll(wait) && started, "term never started");
+  store.data[mark] = encodeDeletion(NamespaceDeletion{id, 3});
+  check(!read(), "deleted registration returned to catalog");
+  // Even stale successful replies to the last checks cannot revive the grant.
+  store.data.erase(mark);
+  gate.fulfiller->fulfill(true);
+  check(!term.wait(wait), "catalog observation failed to cancel term");
+}
+
 void residentContent(kj::WaitScope& wait) {
   Fixture f;
   f.store.publish(active("default"));
@@ -320,7 +406,6 @@ void residentContent(kj::WaitScope& wait) {
   catalog.recheckDue().wait(wait);
   check(std::holds_alternative<Tenant>(catalog.byId("a").wait(wait)), "failed to restore the verified tenant");
 }
-#endif
 }  // namespace
 
 int main() {
@@ -329,7 +414,7 @@ int main() {
   claimDirectory(wait);
   inventory(wait);
   invalid(wait);
-#ifndef COWORKERD_TEST_FAKE_CATALOG_SOURCE
+  claimedRoute(wait);
+  namespaceReads(wait);
   residentContent(wait);
-#endif
 }
