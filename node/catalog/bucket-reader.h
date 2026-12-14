@@ -7,21 +7,20 @@
 #include <kj/debug.h>
 
 #include <algorithm>
+#include <stdexcept>
 #include <utility>
 
 namespace coworkerd::catalog {
 
-// Supply the hint decoder shared with the publisher and the four-argument
-// manifest decoder. The read budget covers retained history, independently
-// of today's admission limit for new writes.
+// Supply the hint decoder shared with the publisher. The read budget
+// covers retained history independently of today's admission limit.
 template <typename Objects, typename Source = CatalogSource>
 class BucketReader {
 public:
   using Hint = std::optional<uint64_t>(std::string_view);
-  using Decode = state::Manifest(std::string_view, std::string_view, uint64_t, uint64_t);
 
-  BucketReader(Objects& objects, uint64_t budget, Hint& hint, Decode& decode)
-      : objects(objects), budget(budget), hint(hint), decode(decode) {
+  BucketReader(Objects& objects, uint64_t budget, Hint& hint)
+      : objects(objects), budget(budget), hint(hint) {
     KJ_REQUIRE(budget > 0, "empty tenant read budget");
   }
 
@@ -49,7 +48,15 @@ public:
           continue;
         }
         if (co_await deleted(id) || !candidate) co_return std::nullopt;
-        if (body) co_return decode(*body, id, candidate, budget);
+        if (body) {
+          try {
+            co_return state::decodeManifest(*body, id, candidate, budget);
+          } catch (const std::invalid_argument&) {
+            failStorage("invalid tenant manifest");
+          } catch (const kj::Exception&) {
+            failStorage("cannot decode tenant manifest");
+          }
+        }
         oversized = candidate;
         break;
       }
@@ -67,7 +74,6 @@ private:
   Objects& objects;
   const uint64_t budget;
   Hint& hint;
-  Decode& decode;
 
   kj::Promise<bool> registered(const std::string& id) {
     auto response = co_await objects.get(state::key(state::TenantIdKey{id, false}));

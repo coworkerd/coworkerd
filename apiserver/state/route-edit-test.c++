@@ -108,7 +108,10 @@ void writers(kj::WaitScope& wait, RouteWriter writer) {
   auto deleting = base;
   deleting.status = "deleting";
   refused([&] { counted(deleting); });
-  check(edits == 0, "ran the edit on a foreign or deleting base");
+  auto extended = base;
+  extended.readOnly = true;
+  refused([&] { counted(extended); });
+  check(edits == 0, "ran the edit on a foreign, deleting or read-only base");
   auto foreign = prepare([&](const Manifest&) { return Revision{other}; });
   refused([&] { foreign(base); });
   base.workers["other"].routes = {{"*", "/a"}};

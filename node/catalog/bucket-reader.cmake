@@ -1,7 +1,4 @@
 add_executable(coworkerd-bucket-reader-test EXCLUDE_FROM_ALL node/catalog/bucket-reader-test.c++)
-if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/common/state/manifest.c++")
-  target_compile_definitions(coworkerd-bucket-reader-test PRIVATE COWORKERD_TEST_FAKE_MANIFEST_PAGE)
-endif()
 if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/node/catalog/tenant-catalog.c++")
   target_compile_definitions(coworkerd-bucket-reader-test PRIVATE COWORKERD_TEST_FAKE_CATALOG_SOURCE)
 endif()

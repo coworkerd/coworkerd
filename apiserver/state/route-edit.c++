@@ -36,6 +36,7 @@ kj::Promise<Edit> prepareRouteEdit(state::ClaimStore& claims, state::RouteWriter
     // Each computation sees a fresh base after the claim reads. A proof
     // survives a conflict only while the exact pair remains listed (§5).
     KJ_REQUIRE(base.tenantId == tenantId, "route edit for a different tenant");
+    KJ_REQUIRE(!base.readOnly, "cannot rewrite a tenant with unknown fields");
     KJ_REQUIRE(base.status == "active" || (tenantId == DEFAULT_TENANT && !base.revision),
         "cannot route a tenant being deleted");
     std::vector<state::Claim> verified;

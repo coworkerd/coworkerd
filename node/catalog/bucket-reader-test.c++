@@ -3,20 +3,6 @@
 #include <map>
 #include <stdexcept>
 
-#ifdef COWORKERD_TEST_FAKE_MANIFEST_PAGE
-namespace coworkerd::state {
-std::optional<uint64_t> latestManifestRevision(std::string_view id, std::span<const ListedObject> entries) {
-  std::optional<uint64_t> latest;
-  for (const auto& object: entries) {
-    auto parsed = parseKey(object.key);
-    auto name = parsed ? std::get_if<ManifestKey>(&*parsed) : nullptr;
-    if (name && name->tenantId == id && name->revision > latest) latest = name->revision;
-  }
-  return latest;
-}
-}  // namespace coworkerd::state
-#endif
-
 namespace {
 using namespace coworkerd;
 using namespace coworkerd::catalog;
@@ -39,7 +25,22 @@ const auto mark = key(TenantIdKey{"a", true});
 const auto hint = key(ManifestKey{"a", {}});
 std::string revision(uint64_t n) { return key(ManifestKey{"a", n}); }
 
+std::string encoded(uint64_t n, std::string id = "a") {
+  Manifest m{};
+  m.tenantId = std::move(id);
+  m.revision = n;
+  m.status = "active";
+  m.writer = std::string(16, 'a');
+  m.computation.front() = 1;
+  m.deletion = "null";
+  return encodeManifest(m, {});
+}
+
+const auto budget = encoded(1).size();
+const std::string large(budget + 1, 'x');
+
 struct Store {
+  uint64_t limit = budget;
   std::map<std::string, std::string> data{{registration, encodeRegistration(TenantRegistration{"a", 1})}};
   std::vector<std::string> reads, heads, ranges;
   struct Page {
@@ -64,7 +65,7 @@ struct Store {
   }
   kj::Promise<ObjectResponse> getRange(std::string name, uint64_t start, uint64_t count, std::string etag) {
     ranges.push_back(name);
-    check(etag == "validator" && !start && count == data.at(name).size() && count <= 4, "bad range");
+    check(etag == "validator" && !start && count == data.at(name).size() && count <= limit, "bad range");
     co_return ObjectResponse{206, data.at(name)};
   }
   kj::Promise<ObjectListingPage> listPage(std::string prefix, uint32_t, std::string token,
@@ -93,17 +94,8 @@ std::optional<uint64_t> parseHint(std::string_view bytes) {
   return std::nullopt;
 }
 
-Manifest decode(std::string_view bytes, std::string_view id, uint64_t n, uint64_t budget) {
-  check(id == "a" && budget == 4 && bytes == "rev" + std::to_string(n), "wrong revision bytes");
-  Manifest value{};
-  value.tenantId = id;
-  value.revision = n;
-  value.status = "active";
-  return value;
-}
-
 std::optional<Manifest> fetch(Store& s, kj::WaitScope& wait) {
-  BucketReader<Store, Source> reader(s, 4, parseHint, decode);
+  BucketReader<Store, Source> reader(s, s.limit, parseHint);
   return reader.read("a").then([](std::optional<Manifest> value) { return value; }).wait(wait);
 }
 
@@ -124,13 +116,13 @@ void failure(Store& s, kj::WaitScope& wait, std::string expected = {}) {
 }
 
 void successors(kj::WaitScope& wait) {
-  for (std::string current: {"1", "oversized", "2", ""}) {
+  for (auto current: std::vector<std::string>{"1", large, "2", ""}) {
     Store s;
     if (!current.empty()) s.data[hint] = current;
-    s.data[revision(1)] = "oversized";
-    s.data[revision(3)] = "rev3";
-    s.data[revision(5)] = "oversized";
-    s.data[revision(7)] = "rev7";
+    s.data[revision(1)] = large;
+    s.data[revision(3)] = encoded(3);
+    s.data[revision(5)] = large;
+    s.data[revision(7)] = encoded(7);
     s.pages = {{current == "1" ? revision(1) : "", "", "A", {3}}, {"", "A", "B", {}},
         {"", "B", "", {5}}, {revision(5), "", "A", {7}}, {"", "A", "", {}}, {revision(7), "", "", {}}};
     auto result = fetch(s, wait);
@@ -145,8 +137,8 @@ void successors(kj::WaitScope& wait) {
 void oversized(kj::WaitScope& wait) {
   Store initial;
   initial.data[hint] = "1";
-  initial.data[revision(1)] = "rev1";
-  initial.data[revision(2)] = "oversized";
+  initial.data[revision(1)] = encoded(1);
+  initial.data[revision(2)] = large;
   initial.pages = {{revision(1), "", "", {2}}, {revision(2), "", "A", {}}, {"", "A", "", {}}};
   auto live = initial;
   failure(live, wait, "2");
@@ -169,6 +161,43 @@ void oversized(kj::WaitScope& wait) {
   loop.pages.push_back({"", "B", "A", {3}});
   failure(loop, wait);
   check(loop.calls == 4 && loop.heads.back() == revision(2), "followed repeated page");
+}
+
+void retained(kj::WaitScope& wait) {
+  // A delayed create in a pruned slot can itself be a valid manifest
+  // that exceeds this reader's budget. Only the newest revision counts.
+  Store s;
+  s.data[hint] = "2";
+  s.data[revision(2)] = encoded(2);
+  s.data[revision(2)].insert(1, 1, ' ');
+  s.data[revision(4)] = encoded(4);
+  s.pages = {{revision(2), "", "next", {}}, {"", "next", "", {4}}, {revision(4), "", "", {}}};
+  auto result = fetch(s, wait);
+  check(result && result->revision == 4 && s.ranges == std::vector{hint, revision(4)},
+      "recreated oversized revision suppressed retained history");
+
+  // History written under a higher limit must not be decoded with
+  // the default budget for new writes. Preserve the read-only flag.
+  Store history;
+  auto& body = history.data[revision(4)] = encoded(4);
+  body.insert(1, R"("extension":true,)");
+  body.insert(1, ManifestLimits{}.encodedBytes, ' ');
+  history.limit = body.size();
+  history.pages = {{"", "", "", {4}}, {revision(4), "", "", {}}};
+  auto retained = fetch(history, wait);
+  check(retained && retained->revision == 4 && retained->readOnly, "lost retained read budget or unknown field");
+}
+
+void corrupt(kj::WaitScope& wait) {
+  for (auto body: {encoded(4, "b"), encoded(5), std::string("{")}) {
+    Store s;
+    s.data[hint] = "1";
+    s.data[revision(1)] = encoded(1);
+    s.data[revision(4)] = body;
+    s.pages = {{revision(1), "", "", {4}}, {revision(4), "", "", {}}};
+    failure(s, wait);
+    check(s.calls == 2 && s.reads.back() == mark, "invalid head bypassed final evidence");
+  }
 }
 
 void absence(kj::WaitScope& wait) {
@@ -194,5 +223,7 @@ int main() {
   kj::WaitScope wait(loop);
   successors(wait);
   oversized(wait);
+  retained(wait);
+  corrupt(wait);
   absence(wait);
 }
