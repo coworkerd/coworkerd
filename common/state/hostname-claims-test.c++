@@ -81,17 +81,20 @@ struct Bucket {
   std::map<std::string, Manifest> tenants{{"a", active("a")}, {"b", active("b")}};
   std::map<uint64_t, Claim> claims;
   std::optional<uint64_t> hint;
-  std::set<std::string> staged, announced;
+  std::map<std::pair<std::string, std::string>, uint64_t> staged;
+  std::set<std::string> announced;
 
   void stage(const Claim& c) {
     auto& m = tenants.at(c.tenantId);
     m.hostnames.at(c.hostname) = {c.number, c.sequence};
     ++m.revision;
-    check(staged.insert(describe(c)).second, "reintroduced a removed attempt");
+    check(staged.emplace(std::pair{c.tenantId, c.number}, c.sequence).second,
+        "reintroduced a removed number");
   }
 
   bool insert(const Claim& c) {
-    check(staged.contains(describe(c)), "published before committing the pair");
+    auto it = staged.find({c.tenantId, c.number});
+    check(it != staged.end() && it->second == c.sequence, "published before committing the pair");
     return claims.emplace(c.sequence, c).second;
   }
 };
@@ -119,7 +122,8 @@ struct Store final: ClaimStore, ClaimDirectory {
   std::optional<Claim> late;
   std::string fail, observed;
   unsigned draws = 0, removes = 0, replacements = 0;
-  bool conflict = false;
+  bool conflict = false, fresh = false;
+  std::optional<std::string> storedBytes;
   std::vector<std::string> starts;
   std::vector<uint64_t> reads;
   std::vector<ObjectListingPage> pages;
@@ -139,7 +143,10 @@ struct Store final: ClaimStore, ClaimDirectory {
     return true;
   }
 
-  std::string randomNumber() override { return writer + std::to_string(++draws); }
+  std::string randomNumber() override {
+    ++draws;
+    return fresh ? freshClaimNumber() : writer + std::to_string(draws);
+  }
   bool isDefaultHostname(std::string_view h) const override { return h == defaultHost; }
 
   kj::Promise<std::optional<uint64_t>> hint(std::string h) override {
@@ -177,6 +184,11 @@ struct Store final: ClaimStore, ClaimDirectory {
     observed += std::to_string(n) + "=";
     auto it = b.claims.find(n);
     if (it == b.claims.end()) co_return std::nullopt;
+    if (storedBytes) {
+      auto record = decodeClaim(HostnameKey{h, n}, *storedBytes);
+      requireStorage(record.has_value(), "invalid stored claim");
+      co_return record;
+    }
     observed += describe(it->second);
     co_return it->second;
   }
@@ -283,6 +295,97 @@ void verify(Bucket& b, kj::WaitScope& wait) {
   }
   check(!owner, "resolver granted an unowned hostname");
 }
+
+void storedClaims(kj::WaitScope& wait) {
+  for (auto [number, json]: {std::pair{"😀", "😀"}, {"😀", R"(\uD83D\uDE00)"},
+           {R"(\uD83D\uDE00)", R"(\\uD83D\\uDE00)"}, {"01A", R"(\u00301\u0041)"}}) {
+    Bucket b;
+    Store store(b);
+    auto& m = b.tenants.at("a");
+    m.writer = std::string(16, 'a');
+    m.generation = 1;
+    m.deletion = "null";
+    m.hostnames[host] = {number, 1};
+    m = decodeManifest(encodeManifest(m, {}), "a", 1);
+    b.claims.emplace(1, Claim{host, "a", number, 1});
+    store.storedBytes = std::string(R"({"format":1,"tenantId":"a","number":")") + json + "\"}";
+    auto owner = resolveHostname(store, host).wait(wait);
+    check(owner && owner->number == number, "claim and manifest decoded different bytes");
+    check(repairHostname(store, "a", host).wait(wait) == Result::CLAIMED &&
+        m.revision == 1 && !store.draws && !store.replacements && b.announced.size() == 1,
+        "changed a matching escaped claim");
+    check(addHostname(store, "b", host).wait(wait) == Result::TAKEN, "escaped claim lost ownership");
+  }
+  for (auto [number, other]: {std::pair{"01", "1"}, {"A", "a"}}) {
+    auto m = active("a");
+    m.hostnames[host] = {number, 1};
+    check(!ownsHostname(Claim{host, "a", other, 1}, m), "normalized a claim number");
+  }
+  for (auto format: {"1", "1.0", "1e0", "10e-1", "0.01E+02"}) {
+    auto bytes = std::string(R"({"extra":[1],"n":7,"f\u006frmat":)") + format +
+        R"(,"tenantId":"a","number":"x"})";
+    check(decodeClaim({host, 1}, bytes).has_value(), "rejected exact version one");
+  }
+  for (auto format: {"1.0000000000000001", "0.99999999999999999", "1.01e0", "1e1"}) {
+    Bucket b;
+    b.claims.emplace(1, Claim{host, "b", "released", 1});
+    Store store(b);
+    store.storedBytes = std::string(R"({"format":)") + format + R"(,"tenantId":"b","number":"released"})";
+    storageError([&] { addHostname(store, "a", host).wait(wait); });
+    check(!store.draws && b.staged.empty() && b.claims.size() == 1, "advanced past unknown format");
+  }
+}
+
+void retryAdd(kj::WaitScope& wait) {
+  Bucket b;
+  Store first(b, "x"), winner(b, "y"), retry(b, "z");
+  first.loss = Loss::BEFORE_CREATE;
+  check(addHostname(first, "a", host).wait(wait) == Result::PENDING, "no outstanding create");
+  check(addHostname(winner, "b", host).wait(wait) == Result::CLAIMED, "competing add");
+  retry.conflict = true;
+  check(addHostname(retry, "a", host).wait(wait) == Result::TAKEN &&
+      b.tenants.at("a").hostnames.empty() && retry.removes == 2, "retry left a losing pair");
+  releaseHostname(winner, b.claims.at(1)).wait(wait);
+  check(repairHostname(retry, "a", host).wait(wait) == Result::RELEASED &&
+      !b.insert(*first.late) && b.claims.size() == 1, "repair revived a refused add");
+  verify(b, wait);
+
+  Bucket interrupted;
+  Store publisher(interrupted, "a"), restarted(interrupted, "new");
+  publisher.loss = Loss::AFTER_HINT;
+  storageError([&] { addHostname(publisher, "a", host).wait(wait); });
+  auto& m = interrupted.tenants.at("a");
+  auto& claim = interrupted.claims.at(1);
+  check(interrupted.hint == 1 && interrupted.announced.empty(), "did not stop between hint and change");
+  check(addHostname(restarted, "a", host).wait(wait) == Result::CLAIMED &&
+      interrupted.announced.contains(describe(claim)) && m.revision == 2 && !restarted.draws &&
+      interrupted.claims.size() == 1, "repeated add did not finish publication");
+}
+
+void withdrawnNumber(kj::WaitScope& wait) {
+  for (bool withdrawFirst: {false, true}) {
+    Bucket b;
+    Store original(b), other(b, "b");
+    original.fresh = true;
+    original.loss = Loss::BEFORE_CREATE;
+    check(addHostname(original, "a", host).wait(wait) == Result::PENDING, "missing delayed create");
+    auto attempt = *original.late;
+    if (withdrawFirst) releaseHostname(original, attempt).wait(wait);
+    check(addHostname(other, "b", host).wait(wait) == Result::CLAIMED, "intervening owner");
+    if (!withdrawFirst) {
+      check(addHostname(original, "a", host).wait(wait) == Result::TAKEN, "did not lose original slot");
+    }
+    check(b.tenants.at("a").hostnames.empty(), "withdrawal did not remove the attempt");
+    releaseHostname(other, b.claims.at(1)).wait(wait);
+    Store restarted(b);
+    restarted.fresh = true;
+    check(addHostname(restarted, "a", host).wait(wait) == Result::CLAIMED &&
+        b.claims.at(2).number != attempt.number && !b.insert(attempt),
+        "restart reused a withdrawn number");
+    verify(b, wait);
+  }
+}
+
 
 void lookup(kj::WaitScope& wait) {
   Bucket b;
@@ -519,7 +622,8 @@ std::string snapshot(const Bucket& b) {
     }
   }
   for (auto& [n, c]: b.claims) s += " c" + describe(c);
-  for (auto& v: b.staged) s += " s" + v;
+  for (auto& [id, n]: b.staged)
+    s += " s" + id.first + "/" + id.second + "/" + std::to_string(n);
   for (auto& v: b.announced) s += " a" + v;
   return s;
 }
@@ -702,6 +806,20 @@ void competingRepair(kj::WaitScope& wait) {
   }
 }
 
+void staleRetry(kj::WaitScope& wait) {
+  Bucket b;
+  Store owner(b, "b"), newer(b, "new");
+  addHostname(owner, "b", host).wait(wait);
+  Actor stale(b, "old", "a");
+  stale.settle(wait);
+  stale.until(wait, "current");
+  stale.advance(wait);  // Saw B owning slot 1, about to read A's pending pair.
+  releaseHostname(owner, b.claims.at(1)).wait(wait);
+  check(addHostname(newer, "a", host).wait(wait) == Result::CLAIMED, "later acquisition");
+  check(stale.finish(wait) == Result::TAKEN && stale.store.removes == 0 &&
+      b.tenants.at("a").hostnames.at(host) == HostnamePair{"new1", 2}, "stale rejection removed a new pair");
+}
+
 void lateManifest(kj::WaitScope& wait) {
   for (bool afterThird: {false, true}) {
     Bucket b;
@@ -733,6 +851,9 @@ int main() {
   kj::EventLoop loop;
   kj::WaitScope wait(loop);
   codec();
+  storedClaims(wait);
+  retryAdd(wait);
+  withdrawnNumber(wait);
   lookup(wait);
   repeatedCursor(wait);
   lifecycle(wait);
@@ -740,6 +861,7 @@ int main() {
   restart(wait);
   lostRace(wait);
   competingRepair(wait);
+  staleRetry(wait);
   lateManifest(wait);
   schedules(wait);
 }

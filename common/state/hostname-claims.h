@@ -18,6 +18,7 @@ struct Claim {
   std::string hostname, tenantId, number;
   uint64_t sequence;
 };
+std::string freshClaimNumber();
 std::string encodeClaim(const Claim&);
 std::optional<Claim> decodeClaim(const HostnameKey&, std::string_view);
 bool ownsHostname(const Claim& latest, const Manifest& current);
@@ -39,6 +40,10 @@ enum class ClaimResult { CLAIMED, TAKEN, RELEASED, PENDING };
 class ClaimStore {
 public:
   virtual ~ClaimStore() = default;
+  // Draw independently of every previous attempt, across writers and
+  // restarts. This includes withdrawn pairs whose creates may still arrive.
+  // A restarted counter or a seed derived from the latest slot cannot do
+  // this. Production adapters can use freshClaimNumber().
   virtual std::string randomNumber() = 0;
   // Compare the canonical hostname to the configured host. The system
   // tenant id has no role in that comparison.
