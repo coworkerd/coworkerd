@@ -2,8 +2,12 @@
 
 #include "tenant-inventory.h"
 
+#include <algorithm>
+#include <iterator>
+#include <map>
 #include <set>
 #include <stdexcept>
+#include <tuple>
 #include <utility>
 
 namespace coworkerd::control {
@@ -14,8 +18,15 @@ namespace coworkerd::control {
 template <typename Storage, typename Reader = TenantStore, typename Jobs = TenantMaintenance>
 class BucketInventory final: public InventorySource {
 public:
-  BucketInventory(Storage& storage, Reader& reader, Jobs& jobs)
-      : storage(storage), reader(reader), jobs(jobs) {}
+  // One slot per (node, hour, tenant), even across repeated observations.
+  // 64 nodes serving 1,024 tenants each in the same hour fill the default
+  // batch. Defer whole hours to the next pass. If one node serves more
+  // than the budget in a single hour, fail that query without a partial
+  // answer. A tenant-scoped read needs just one slot per node-hour.
+  // In addition to the selection and its output, hold one input page
+  // or one authoritative reread, and two S1 continuation histories.
+  BucketInventory(Storage& storage, Reader& reader, Jobs& jobs, size_t usageSlots = 65536)
+      : storage(storage), reader(reader), jobs(jobs), usageSlots(usageSlots) {}
   KJ_DISALLOW_COPY_AND_MOVE(BucketInventory);
 
   kj::Promise<std::optional<state::Manifest>> read(std::string id) override {
@@ -31,10 +42,66 @@ public:
 
   kj::Promise<UsagePage> usage(std::optional<std::string> filter,
       std::string continuation, uint32_t limit) override {
+    requireStorage(limit && limit <= 1000 && usageSlots, "invalid usage page budget");
     auto& progress = resume(hours, continuation);
-    auto page = co_await storage.usage(std::move(filter), std::move(continuation), limit);
-    progress.advance(page.continuation);
-    co_return page;
+    // The outer cursor is an exclusive node-hour key. A physical LIST
+    // token cannot resume selection: a later page can replace an earlier
+    // observation. Rescan with a fresh guard and keep only the next batch.
+    UsageBatch batch{continuation, filter, limit, usageSlots};
+    ListingProgress raw;
+    std::string token;
+    do {
+      // Stream both forms (catalog::UsagePage) including departed nodes.
+      // The reader decodes at most one multi-tenant legacy object per
+      // page. Other objects each carry one fixed set of counters.
+      auto page = co_await storage.usage(filter, std::move(token), limit);
+      requireStorage(page && page->legacy.size() <= 1 && page->legacy.size() + page->rows.size() <= limit,
+          "incomplete or oversized usage page");
+      raw.advance(page->next);
+      for (auto& hour: page->legacy) {
+        for (auto& [id, counts]: hour.tenants) {
+          batch.observe({hour.nodeId, hour.hour}, id, 0, hour.updatedAtUnixMs, counts);
+        }
+      }
+      for (auto& row: page->rows) {
+        requireStorage(row.revision != 0, "invalid usage revision");
+        batch.observe({row.id.node, row.id.hour}, row.id.tenant, row.revision, 0, row.counts);
+      }
+      token = std::move(page->next);
+    } while (!token.empty());
+
+    UsagePage result;
+    if (!batch.deferred.empty()) result.continuation = batch.selected.rbegin()->first;
+    progress.advance(result.continuation);
+    for (auto& [name, hour]: batch.selected) {
+      if (expired(hour.key.nodeId, hour.key.hour)) continue;
+      // One exact reread can resolve several tenants. Its counts still
+      // need independent proof of the acknowledged legacy baseline.
+      std::optional<NodeUsageHour> exact;
+      if (std::any_of(hour.tenants.begin(), hour.tenants.end(), [](const auto& entry) {
+        return entry.second.conflict && !entry.second.revision;
+      })) {
+        exact = co_await storage.exactUsage(hour.key);
+        if (expired(hour.key.nodeId, hour.key.hour)) continue;
+      }
+      NodeUsageHour resolved{hour.key.nodeId, hour.key.hour, 0, {}};
+      for (auto& [tenant, best]: hour.tenants) {
+        if (best.conflict) {
+          requireStorage(!best.revision && exact && exact->nodeId == hour.key.nodeId &&
+              exact->hour == hour.key.hour && exact->tenants.contains(tenant), "unresolved usage tie");
+          best.counts = exact->tenants.at(tenant);
+          best.time = exact->updatedAtUnixMs;
+        }
+        requireStorage(best.revision || storage.confirmsLegacy(hour.key, tenant, best.counts),
+            "unproven usage baseline");
+        resolved.updatedAtUnixMs = std::max(resolved.updatedAtUnixMs, best.time);
+        resolved.tenants.emplace(tenant, best.counts);
+      }
+      result.hours.push_back(std::move(resolved));
+    }
+    // An exact read for a later node-hour may have crossed a sweep.
+    std::erase_if(result.hours, [&](const auto& h) { return expired(h.nodeId, h.hour); });
+    co_return result;
   }
 
   kj::Promise<void> repairSystemHint(uint64_t revision) override {
@@ -92,7 +159,75 @@ private:
   Storage& storage;
   Reader& reader;
   Jobs& jobs;
+  size_t usageSlots;
   std::optional<ListingProgress> tenants, hours;
+
+  static std::string usageName(const state::HourlyUsageKey& key) {
+    try {
+      return state::key(key);
+    } catch (const std::invalid_argument&) {
+      failStorage("invalid usage identity");
+    }
+  }
+
+  bool expired(const std::string& node, const std::string& hour) {
+    auto cutoff = storage.sealedBefore(node);
+    if (cutoff.empty()) return false;
+    usageName({node, cutoff});
+    return hour < cutoff;
+  }
+
+  struct Observation {
+    uint64_t revision, time;
+    UsageCounts counts;
+    bool conflict = false;
+  };
+  struct Hour {
+    state::HourlyUsageKey key;
+    std::map<std::string, Observation> tenants;
+  };
+  struct UsageBatch {
+    const std::string& after;
+    const std::optional<std::string>& filter;
+    uint32_t limit;
+    size_t slots;
+    size_t used = 0;
+    std::map<std::string, Hour> selected{};
+    std::string deferred{};
+
+    void observe(state::HourlyUsageKey key, const std::string& tenant,
+        uint64_t revision, uint64_t time, const UsageCounts& counts) {
+      if (filter && *filter != tenant) return;
+      requireStorage(state::validTenantId(tenant), "invalid usage tenant");
+      auto name = usageName(key);
+      if (name <= after || (!deferred.empty() && name >= deferred)) return;
+      auto& hour = selected.try_emplace(name, Hour{std::move(key), {}}).first->second;
+      auto [it, inserted] = hour.tenants.try_emplace(tenant, Observation{revision, time, counts});
+      auto& best = it->second;
+      if (!inserted) {
+        if (std::tie(revision, time) > std::tie(best.revision, best.time)) {
+          best = {revision, time, counts};
+        } else if (revision == best.revision && time == best.time && !same(counts, best.counts)) {
+          best.conflict = true;
+        }
+        return;
+      }
+      if (++used > slots || selected.size() > limit) {
+        // Keep a prefix of whole node-hours. Once we drop an hour we
+        // cannot reintroduce it on this pass, even if space opens up.
+        requireStorage(selected.size() > 1, "usage hour exceeds inventory budget");
+        auto last = std::prev(selected.end());
+        deferred = last->first;
+        used -= last->second.tenants.size();
+        selected.erase(last);
+      }
+    }
+
+    static bool same(const UsageCounts& a, const UsageCounts& b) {
+      return std::tie(a.requests, a.logLines, a.egressBytes, a.cpuMs, a.isolateMs) ==
+          std::tie(b.requests, b.logLines, b.egressBytes, b.cpuMs, b.isolateMs);
+    }
+  };
 
   static ListingProgress& resume(std::optional<ListingProgress>& scan, const std::string& start) {
     if (!scan) {

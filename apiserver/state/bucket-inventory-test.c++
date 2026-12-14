@@ -1,5 +1,6 @@
 #include "bucket-inventory.h"
 
+#include <array>
 #include <map>
 #include <stdexcept>
 
@@ -34,10 +35,28 @@ Manifest active(std::string id, uint64_t revision = 1) {
   return m;
 }
 
+struct RawUsage {
+  struct Row {
+    struct Id {
+      std::string node, hour, tenant;
+    } id;
+    uint64_t revision;
+    UsageCounts counts;
+  };
+  std::vector<NodeUsageHour> legacy;
+  std::vector<Row> rows;
+  std::string next;
+};
+
 struct Store {
   std::map<std::string, Manifest> views{{"a", active("a")}, {"aa", active("aa")}, {"default", active("default", 9)}};
   std::map<std::string, TenantPage> pages;
-  std::map<std::string, UsagePage> hours;
+  std::map<std::string, RawUsage> hours;
+  std::optional<std::string> expected;
+  std::optional<NodeUsageHour> exact;
+  std::vector<HourlyUsageKey> rereads;
+  std::string sealed, sealOnPage, sealOnRead;
+  std::string unproven;
   std::map<std::string, CodeObject> objects;
   std::vector<std::string> reads, visits, work;
   std::vector<ManifestKey> hints;
@@ -58,10 +77,25 @@ struct Store {
     visits.push_back(token);
     co_return pages.at(token);
   }
-  kj::Promise<UsagePage> usage(std::optional<std::string> filter, std::string token, uint32_t limit) {
-    check(filter == "a" && limit == 2, "lost usage filter or page size");
+  kj::Promise<std::optional<RawUsage>> usage(std::optional<std::string> filter,
+      std::string token, uint32_t limit) {
+    check(filter == expected && limit == 2, "lost usage filter or page size");
     visits.push_back(token);
+    check(visits.size() < 50, "unbounded usage pass");
+    if (!hours.contains(token)) co_return std::nullopt;
+    if (!token.empty() && !sealOnPage.empty()) sealed = sealOnPage;
     co_return hours.at(token);
+  }
+  std::string sealedBefore(const std::string& node) {
+    return node == "departed" ? sealed : std::string{};
+  }
+  kj::Promise<std::optional<NodeUsageHour>> exactUsage(HourlyUsageKey key) {
+    rereads.push_back(std::move(key));
+    if (!sealOnRead.empty()) sealed = sealOnRead;
+    co_return exact;
+  }
+  bool confirmsLegacy(const HourlyUsageKey&, const std::string& id, const UsageCounts&) {
+    return id != unproven;
   }
   kj::Promise<void> checkWriter() {
     ++checks;
@@ -103,7 +137,7 @@ struct Store {
 struct Pass {
   BucketInventory<Store, Store, Store> source;
   TenantInventory inventory{source, 2};
-  explicit Pass(Store& s): source(s, s, s) {}
+  explicit Pass(Store& s, size_t slots = 65536): source(s, s, s, slots) {}
 };
 
 void pages(kj::WaitScope& wait) {
@@ -115,35 +149,195 @@ void pages(kj::WaitScope& wait) {
       s.reads == std::vector<std::string>{"a", "aa", "a"}, "trial read scope or final check");
   s.reads.clear();
   s.pages = {{"", {{}, "A"}}, {"A", {{}, "B"}}, {"B", {{"aa"}, "A"}}};
-  s.hours = {{"", {{}, "A"}}, {"A", {{}, "B"}}, {"B", {{}, "A"}}};
+  s.expected = "a";
+  s.hours = {{"", {{}, {}, "A"}}, {"A", {{}, {}, "B"}}, {"B", {{}, {}, "A"}}};
   // Exercise the adapter before the consumer's independent cursor check.
   Pass bad(s);
-  for (auto token: {"", "A"}) {
-    bad.source.list(token, 2).wait(wait);
-    bad.source.usage("a", token, 2).wait(wait);
-  }
+  for (auto token: {"", "A"}) bad.source.list(token, 2).wait(wait);
   rejected(wait, bad.source.list("B", 2));
-  rejected(wait, bad.source.usage("a", "B", 2));
+  Pass repeated(s);
+  rejected(wait, repeated.source.usage("a", "", 2));
   check(s.reads.empty() && s.visits.size() == 6, "processed an invalid inventory page");
 
   Pass resumed(s);
   resumed.source.list("A", 2).wait(wait);
-  resumed.source.usage("a", "A", 2).wait(wait);
   rejected(wait, resumed.source.list("B", 2));
-  rejected(wait, resumed.source.usage("a", "B", 2));
-  check(s.visits.size() == 10, "advanced a resumed listing past its starting token");
+  check(s.visits.size() == 8, "advanced a resumed listing past its starting token");
 
   NodeUsageHour hour{"departed", "2026-01-01T00", 1, {{"a", {7}}, {"aa", {8}}}};
-  s.hours["B"] = {{hour}, ""};
+  s.hours["B"] = {{hour}, {}, ""};
   s.views.erase("a");
   Pass history(s);
+  history.source.list("", 2).wait(wait);
   unsigned rows = 0;
   history.inventory.history(TenantScope{"a"}, "a", [&](const NodeUsageHour& row) {
     check(row.tenants.size() == 1 && row.tenants.at("a").requests == 7, "mixed tenant usage");
     ++rows;
     return kj::READY_NOW;
   }).wait(wait);
+  history.source.list("A", 2).wait(wait);
   check(rows == 1 && s.reads.empty(), "usage required a live tenant");
+}
+
+void usage(kj::WaitScope& wait) {
+  const std::string h = "2026-01-01T05", next = "2026-01-01T06";
+  NodeUsageHour old{"departed", h, 1, {{"x", {5}}, {"y", {4}}}};
+  RawUsage::Row lower{{"departed", h, "x"}, 1, {6}}, higher{lower.id, 2, {7}};
+  Store s;
+  using Totals = std::map<std::string, uint64_t>;
+  Totals sums;
+  unsigned delivered = 0;
+  auto sink = [&](const NodeUsageHour& hour) {
+    ++delivered;
+    for (auto& [name, counts]: hour.tenants) sums[name] += counts.requests;
+    return kj::READY_NOW;
+  };
+  auto read = [&](std::optional<std::string> filter = {}, bool incomplete = false) {
+    delivered = 0;
+    sums.clear();
+    s.visits.clear();
+    s.rereads.clear();
+    s.expected = filter;
+    Pass pass(s);
+    InventoryAccess who = filter ? InventoryAccess(TenantScope{*filter}) : InventoryAccess(InventoryAdmin{});
+    auto scan = pass.inventory.history(who, filter, sink);
+    if (incomplete) {
+      rejected(wait, std::move(scan));
+      check(!delivered, "delivered part of an incomplete hour");
+    } else {
+      scan.wait(wait);
+    }
+  };
+  std::array<RawUsage, 3> raw{{{{old}, {}, {}}, {{}, {lower}, {}}, {{}, {higher}, {}}}};
+  std::array order{0, 1, 2};
+  do {
+    for (bool gap: {false, true}) {
+      s.hours.clear();
+      std::string token;
+      for (int n: order) {
+        auto& page = s.hours[token] = raw[n];
+        if (n == order.back()) break;
+        token = page.next = "p" + std::to_string(n);
+        if (gap) token = s.hours[token].next = "empty" + token;
+      }
+      read();
+      check(delivered == 1 && sums == Totals{{"x", 7}, {"y", 4}}, "summed absolute replacements");
+      read("x");
+      check(delivered == 1 && sums == Totals{{"x", 7}}, "filtered replacement");
+    }
+  } while (std::next_permutation(order.begin(), order.end()));
+
+  s.hours = {{"", {{old}, {}, "A"}}, {"A", {{old}, {}, ""}}};
+  read();
+  check(sums == Totals{{"x", 5}, {"y", 4}} && s.rereads.empty(), "identical legacy observations");
+  s.hours["A"].legacy[0].tenants.at("x").logLines = 1;
+  for (bool reverse: {false, true}) {
+    if (reverse) std::swap(s.hours[""].legacy, s.hours["A"].legacy);
+    s.exact = old;
+    s.exact->tenants.at("x").requests = 9;
+    read();
+    check(s.rereads == std::vector<HourlyUsageKey>{{"departed", h}} &&
+        sums == Totals{{"x", 9}, {"y", 4}}, "legacy conflict resolved by page order");
+    s.unproven = "x";
+    read({}, true);
+    read("y");
+    check(s.rereads.empty() && sums == Totals{{"y", 4}}, "sibling required another tenant's proof");
+    s.unproven.clear();
+    s.exact->hour = next;
+    read({}, true);
+    s.exact.reset();
+    read({}, true);
+    s.hours["A"].rows = {higher};
+    s.unproven = "x";
+    read();
+    check(s.rereads.empty() && sums == Totals{{"x", 7}, {"y", 4}}, "replacement did not resolve tie");
+    s.unproven.clear();
+    s.hours["A"].rows.clear();
+  }
+  s.hours["A"].legacy[0].updatedAtUnixMs = 2;
+  s.hours["A"].legacy[0].tenants.at("x").requests = 3;
+  read();
+  check(sums.at("x") == 3 && s.rereads.empty(), "latest legacy value lost");
+  s.hours["A"].next = "missing";
+  read({}, true);
+  s.hours = {{"", {{old, old}, {}, ""}}};
+  read({}, true);
+  s.hours = {{"", {{old}, {lower, higher}, ""}}};
+  read({}, true);
+  s.hours = {{"", {{old}, {}, ""}}};
+  s.hours[""].legacy[0].hour = "bad";
+  read({}, true);
+  s.hours = {{"", {{old}, {}, ""}}};
+  s.sealed = "not-a-cutoff";
+  read({}, true);
+  s.sealed.clear();
+  s.unproven = "x";
+  read({}, true);
+  s.unproven.clear();
+  lower.counts.requests = 12;
+  s.hours = {{"", {{}, {higher, lower}, ""}}};
+  read();
+  check(sums == Totals{{"x", 7}}, "selected maximum count or last row");
+  s.hours[""].rows.back().revision = 2;
+  read({}, true);
+  s.hours[""].rows.back().revision = 0;
+  read({}, true);
+
+  // A sweep seals the first hour after its legacy value was read.
+  auto kept = old;
+  kept.hour = next;
+  s.hours = {{"", {{old}, {}, "A"}}, {"A", {{kept}, {}, ""}}};
+  s.sealOnPage = next;
+  read();
+  check(delivered == 1 && sums.at("x") == 5, "missed seal or dropped cutoff hour");
+  s.sealed.clear();
+  s.sealOnPage.clear();
+  auto tied = kept;
+  tied.tenants.at("x").requests = 13;
+  s.hours["A"].next = "B";
+  s.hours["B"] = {{tied}, {}, ""};
+  s.sealOnRead = next;
+  s.exact = tied;
+  read();
+  check(delivered == 1 && sums.at("x") == 13, "published earlier hour across seal during reread");
+}
+
+void usageBudget(kj::WaitScope& wait) {
+  Store s;
+  NodeUsageHour a{"a", "2026-01-01T05", 1, {{"x", {5}}, {"y", {4}}}};
+  auto b = a, c = a;
+  b.nodeId = "b";
+  c.nodeId = "c";
+  RawUsage::Row replacement{{"b", a.hour, "x"}, 1, {9}};
+  s.hours = {{"", {{c}, {replacement}, "A"}}, {"A", {{a}, {}, "B"}}, {"B", {{b}, {}, ""}}};
+  Pass tight(s, 3);
+  std::vector<std::string> names;
+  tight.inventory.history(InventoryAdmin{}, std::nullopt, [&](const NodeUsageHour& hour) {
+    check(hour.tenants.size() == 2 && hour.tenants.at("x").requests == (hour.nodeId == "b" ? 9u : 5u),
+        "split node-hour or lost deferred replacement");
+    names.push_back(hour.nodeId);
+    return kj::READY_NOW;
+  }).wait(wait);
+  check(names == std::vector<std::string>{"a", "b", "c"} && s.visits.size() == 9, "unbounded batch");
+  Pass small(s, 1);
+  rejected(wait, small.source.usage({}, "", 2));
+  // C filled two slots before we saw A. Evicting C has to make both
+  // slots available for the remaining tenants of A and B.
+  Pass exactFit(s, 4);
+  auto prefix = exactFit.source.usage({}, "", 2).wait(wait);
+  check(prefix.hours.size() == 2 && prefix.hours.back().nodeId == "b" &&
+      prefix.hours.back().tenants.at("x").requests == 9, "deferred hour still consumed slots");
+  Pass wide(s);
+  auto page = wide.source.usage({}, "", 2).wait(wait);
+  check(page.hours.size() == 2 && !page.continuation.empty(), "lost output page limit");
+  Pass resumed(s);
+  auto tail = resumed.source.usage({}, page.continuation, 2).wait(wait);
+  check(tail.hours.size() == 1 && tail.hours[0].nodeId == "c" && tail.continuation.empty(),
+      "repeated a completed node-hour");
+  s.expected = "x";
+  Pass scoped(s, 1);
+  auto first = scoped.source.usage("x", "", 2).wait(wait);
+  check(first.hours.size() == 1 && first.hours[0].tenants.size() == 1, "unscoped slot budget");
 }
 
 void maintenance(kj::WaitScope& wait) {
@@ -233,6 +427,8 @@ int main() {
   kj::EventLoop loop;
   kj::WaitScope wait(loop);
   pages(wait);
+  usage(wait);
+  usageBudget(wait);
   maintenance(wait);
   reports(wait);
 }
