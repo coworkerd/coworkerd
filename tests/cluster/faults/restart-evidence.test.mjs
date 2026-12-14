@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { withBarriers } from './barriers.mjs';
 import { checkBroken, checkCold, checkForeign, checkOpen, checkRestart } from './restart-evidence.mjs';
-import { checksum } from './restart-replay.mjs';
+import { checksum, readLtx } from './restart-replay.mjs';
 
 // Controls for the observations required from the live fixture. These
 // traces exercise the assertions without claiming a daemon was restarted.
@@ -10,8 +11,8 @@ const node = 'node-1';
 const a = Buffer.alloc(512, 'A');
 const b = Buffer.alloc(512, 'B');
 const c = Buffer.alloc(512, 'C');
-const base = { key: 'base', first: 1n, last: 1n, term: 7n, size: 512, count: 2,
-  changes: new Map([[1, a], [2, b]]), before: 0n, after: checksum([a, b]), blocks: [[110, 134], [144, 168]] };
+const sample = new URL('../../../node/data/ltx-v0.5.2/snapshot.ltx', import.meta.url);
+const base = { key: 'base', term: 7n, ...readLtx(readFileSync(sample)) };
 const suffix = { key: 'suffix', first: 2n, last: 2n, term: 7n, size: 512, count: 1,
   changes: new Map([[1, c]]), before: base.after, after: checksum([c]), blocks: [[110, 140]] };
 const match = { database: 'root', trigger: 'request', files: [base], local: Buffer.concat([a, b]),

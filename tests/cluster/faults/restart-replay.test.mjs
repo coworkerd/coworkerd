@@ -1,15 +1,11 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { checksum, readLtx, replay } from './restart-replay.mjs';
 
-// superfly/ltx v0.5.2 snapshot vector from #590. Keep the bytes here
-// until the interoperability samples land on main.
-const snapshot = Buffer.from(
-  '4c545831000000000000020000000002000000000000000100000000000000010000018bcfe5687b' +
-  '00'.repeat(60) +
-  '000000010001000000181f410100ffda000200000200b04141414141414141414141' +
-  '000000020001000000181f420100ffda000200000200b04242424242424242424242' +
-  '00000000000001642202860122000000000000000008ad2dffe33333333380c44f7291f53ffd', 'hex');
+const samples = new URL('../../../node/data/ltx-v0.5.2/', import.meta.url);
+const snapshot = readFileSync(new URL('snapshot.ltx', samples));
+const log = readFileSync(new URL('log.ltx', samples));
 
 const a = Buffer.alloc(512, 'A');
 const b = Buffer.alloc(512, 'B');
@@ -22,11 +18,18 @@ const tail = { term: 7n, first: 3n, last: 3n, size: 512, count: 2,
 const cut = { term: 8n, start: 3n };
 
 test('reference pages, file integrity, gaps and empty history', () => {
+  // Flip a timestamp byte. Keep the page encoding valid.
   const damaged = Buffer.from(snapshot);
-  damaged[111] ^= 1;
+  damaged[39] ^= 1;
   assert.throws(() => readLtx(damaged), /file checksum/);
   assert.deepEqual(replay([base]), { pages: [a, b], next: 2n,
     positions: [{ term: 7n, through: 1n, checksum: 0xad2dffe333333333n }] });
+  const delta = { term: 7n, ...readLtx(log) };
+  const expected = Buffer.from(Array.from({ length: 512 }, (_, i) => (i * i) >> 3));
+  const after = replay([delta, base]);
+  assert.deepEqual(after.pages, [a, expected]);
+  assert.equal(after.next, 4n);
+  assert.equal(after.positions[1].checksum, 0xdaae75b17a6d5ba6n);
   assert.deepEqual(replay([]), { pages: [], positions: [], next: 1n });
   assert.throws(() => replay([base, tail]), /broken restart history/);
   assert.throws(() => replay([base, { ...shrink, before: 0n }]), /pre-apply/);
