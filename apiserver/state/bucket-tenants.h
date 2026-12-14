@@ -3,7 +3,7 @@
 #include "credentials.h"
 #include "object-store.h"
 #include "state/bucket-marker.h"
-#include "state/tenant-ids.h"
+#include "state/tenant-objects.h"
 
 #include <kj/debug.h>
 
@@ -74,11 +74,11 @@ public:
   }
 
   kj::Promise<std::optional<state::TenantRegistration>> registration(std::string id) final {
-    return read(state::TenantIdKey{std::move(id), false}, state::decodeTenantRegistration);
+    return state::readTenantRecord(objects, {std::move(id), false}, state::decodeTenantRegistration);
   }
 
   kj::Promise<std::optional<state::TenantDeletion>> deletion(std::string id) final {
-    return read(state::TenantIdKey{std::move(id), true}, state::decodeTenantDeletion);
+    return state::readTenantRecord(objects, {std::move(id), true}, state::decodeTenantDeletion);
   }
 
   kj::Promise<unsigned> successors(std::string id, uint64_t after) final {
@@ -167,17 +167,6 @@ private:
   kj::Promise<void> checkWriter() {
     auto error = co_await state::checkBucket(markers, expected.format, expected, state::Access::REWRITE, local);
     KJ_REQUIRE(!error, "tenant writer cannot use this bucket");
-  }
-
-  template <typename Record>
-  kj::Promise<std::optional<Record>> read(state::TenantIdKey name,
-      std::optional<Record> (*decode)(std::string_view)) {
-    auto response = co_await objects.get(state::key(name));
-    if (response.status == 404 && objectErrorCode(response.bytes) == "NoSuchKey") co_return std::nullopt;
-    requireStorage(response.status == 200, "cannot read tenant id");
-    auto record = decode(response.bytes);
-    requireStorage(record && record->tenantId == name.tenantId, "invalid tenant id record");
-    co_return record;
   }
 
   kj::Promise<ObjectListingPage> list(ListingProgress& progress, std::string prefix, uint32_t limit, std::string token) {

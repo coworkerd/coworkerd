@@ -2,7 +2,7 @@
 
 #include "tenant-catalog.h"
 
-#include "state/tenant-ids.h"
+#include "state/tenant-objects.h"
 
 #include <kj/debug.h>
 
@@ -31,14 +31,15 @@ public:
       if (!(co_await registered(id)) || co_await deleted(id)) co_return std::nullopt;
       uint64_t candidate = 0;
       auto current = co_await objects.headObject(state::key(state::ManifestKey{id, {}}));
-      if (current && current->size <= budget) candidate = hint(co_await bytes(*current)).value_or(0);
+      if (current && current->size <= budget)
+        candidate = hint(co_await state::readTenantBytes(objects, *current)).value_or(0);
 
       for (;;) {
         std::optional<std::string> body;
         if (candidate) {
           auto object = co_await objects.headObject(state::key(state::ManifestKey{id, candidate}));
           if (!object) candidate = 0;
-          else if (object->size <= budget) body = co_await bytes(*object);
+          else if (object->size <= budget) body = co_await state::readTenantBytes(objects, *object);
         }
         // Even a size rejection must precede the successor scan. An old
         // revision can reappear in a gap below retained history.
@@ -76,34 +77,15 @@ private:
   Hint& hint;
 
   kj::Promise<bool> registered(const std::string& id) {
-    auto response = co_await objects.get(state::key(state::TenantIdKey{id, false}));
-    if (response.status == 404 && objectErrorCode(response.bytes) == "NoSuchKey") co_return false;
-    requireStorage(response.status == 200, "tenant registration read failed");
-    auto record = state::decodeTenantRegistration(response.bytes);
-    requireStorage(record && record->tenantId == id, "invalid tenant registration");
-    co_return true;
+    state::TenantIdKey key{id, false};
+    auto record = co_await state::readTenantRecord(objects, std::move(key), state::decodeTenantRegistration);
+    co_return record.has_value();
   }
 
   kj::Promise<bool> deleted(const std::string& id) {
-    auto response = co_await objects.get(state::key(state::TenantIdKey{id, true}));
-    if (response.status == 404 && objectErrorCode(response.bytes) == "NoSuchKey") co_return false;
-    requireStorage(response.status == 200, "tenant deletion read failed");
-    auto record = state::decodeTenantDeletion(response.bytes);
-    requireStorage(record && record->tenantId == id, "invalid tenant deletion mark");
-    co_return true;
-  }
-
-  kj::Promise<std::string> bytes(const ListedObject& object) {
-    std::string result;
-    // S1 accepts at most 64 MiB per pinned range. Keep the same validator
-    // for larger retained manifests when configured to read them.
-    while (result.size() < object.size) {
-      auto count = std::min<uint64_t>(object.size - result.size(), 64 * 1024 * 1024);
-      auto part = co_await objects.getRange(object.key, result.size(), count, object.etag);
-      requireStorage(part.bytes.size() == count, "truncated tenant object");
-      result += part.bytes;
-    }
-    co_return result;
+    state::TenantIdKey key{id, true};
+    auto mark = co_await state::readTenantRecord(objects, std::move(key), state::decodeTenantDeletion);
+    co_return mark.has_value();
   }
 
   kj::Promise<uint64_t> successor(const std::string& id, uint64_t after) {
