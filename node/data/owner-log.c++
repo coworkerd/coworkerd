@@ -262,7 +262,11 @@ public:
     auto it = accounts.find(stream(key.database, f.term));
     if (it == accounts.end()) return;
     auto& account = it->second;
-    if (account.retired(f.end)) return;
+    // The deletion fence may have finished while its durable decision
+    // still awaits a reply. A partner's independent publication settles
+    // these exact positions even during that wait or a persistence retry.
+    if (account.deletion == Deletion::SETTLED ||
+        (account.frozenFrom && f.end >= account.frozenFrom)) return;
     auto& bytes = account.charges;
     for (auto pos = bytes.lower_bound(f.start); pos != bytes.end() && pos->first <= f.end;) {
       if (account.fencePending) {
@@ -426,7 +430,9 @@ public:
       if (account.charges.empty() && !account.reservations && !account.fencePending &&
           account.deletion != Deletion::PERSISTING) co_return false;
       account.check = Check::DELETION;
-      account.fencePending = true;
+      // A persisted decision already fenced the stream. A lost reply
+      // and retry cannot create new borrows or delay coverage again.
+      account.fencePending = !account.deleted();
     }
     auto finish = kj::defer([&]() {
       std::lock_guard lock(mutex);

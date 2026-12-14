@@ -2333,16 +2333,16 @@ struct Settlement final : DeletionRecovery {
   std::string order;
   bool loseReply = false, delay = false;
   std::vector<Disk::Gate> gates, borrows, lookups;
-  bool borrowed = false, failRead = false, holdProof = false;
+  bool borrowed = false, holdFenceReply = false, failRead = false, holdProof = false;
 
   explicit Settlement(DeletedStream expected): expected(expected) {}
   kj::Promise<void> fence(Database db, Term term) override {
     KJ_REQUIRE(db == expected.database && term == expected.term);
     order += 'F';
-    if (!borrowed) return kj::READY_NOW;
+    if (!borrowed && !holdFenceReply) return kj::READY_NOW;
     auto pair = kj::newPromiseAndFulfiller<void>();
     borrows.push_back(kj::mv(pair.fulfiller));
-    return pair.promise.then([this]() { borrowed = false; });
+    return pair.promise.then([this]() { borrowed = holdFenceReply = false; });
   }
   kj::Promise<DeletionProof> prove(DeletedStream stream) override {
     KJ_REQUIRE(stream == expected && order.ends_with('F') && !borrowed);
@@ -2513,6 +2513,73 @@ void coverageDuringDeletion(kj::WaitScope& wait) {
   }
 }
 
+void coveredDuringPersistence(kj::WaitScope& wait) {
+  Database other = root;
+  other.object.namespaceId.assign(64, 'c');
+  enum Arrival { DURING_PERSIST, AFTER_LOSS, DURING_RETRY };
+  for (auto arrival : {DURING_PERSIST, AFTER_LOSS, DURING_RETRY}) {
+    auto node = makeNodeUploadBudget(2 * recordSize);
+    Disk owner;
+    {
+      auto log = makeLog(owner, record(2), root, 0, limits, node.get());
+      auto a = append(log, writePage());
+      auto b = append(log, writePage('b'));
+      owner.land(0, wait);
+      owner.land(1, wait);
+      ack(log, "p", 2);
+      KJ_REQUIRE(a.wait(wait) == yes && b.wait(wait) == yes);
+      log.stopConfirming();
+    }
+    // The partner published both records before namespace deletion.
+    // Delivery of the two independent store receipts was delayed.
+    std::map<uint64_t, Commit> bucket;
+    std::vector<FileKey> receipts;
+    for (const auto& record : owner.sent.at("p")) {
+      KJ_REQUIRE(bucket.emplace(record.number, record).second);
+      receipts.push_back(file(record.database, record.term, record.number, record.number));
+    }
+    KJ_REQUIRE(receipts.size() == 2);
+    Settlement check({root, first, 2});
+    check.observed = NamespaceDeletion{root.object.namespaceId, NamespaceDeletion::MARK};
+    check.delay = true;
+    auto result = node->settleDeleted(root, first, check).eagerlyEvaluate(nullptr);
+    wait.poll();
+    KJ_REQUIRE(check.order == "FPS" && !result.poll(wait) && !node->reserve(other, first, 1));
+    node->covered(receipts[0]);
+    node->covered(receipts[0]);
+    KJ_REQUIRE(!node->reserve(root, first, 1));
+    auto one = node->reserve(other, first, recordSize);
+    KJ_REQUIRE(bool(one) && !node->reserve(other, first, 1));
+    if (arrival != DURING_PERSIST) {
+      check.gates.front()->reject(KJ_EXCEPTION(DISCONNECTED, "settlement response lost"));
+      auto lost = kj::runCatchingExceptions([&]() { (void)result.wait(wait); });
+      KJ_REQUIRE(lost != nullptr && !node->reserve(other, first, 1));
+    }
+    if (arrival == DURING_RETRY) {
+      // Hold the repeated fence response. No admission has reopened
+      // since the first fence succeeded.
+      check.holdFenceReply = true;
+      result = node->settleDeleted(root, first, check).eagerlyEvaluate(nullptr);
+      wait.poll();
+      KJ_REQUIRE(check.order == "FPSF");
+    }
+    node->covered(receipts[1]);
+    KJ_REQUIRE(!node->reserve(root, first, 1));
+    auto two = node->reserve(other, first, recordSize);
+    KJ_REQUIRE(bool(two) && !node->reserve(other, first, 1));
+    check.observed = std::monostate{};
+    if (arrival == AFTER_LOSS) {
+      result = node->settleDeleted(root, first, check).eagerlyEvaluate(nullptr);
+    } else if (arrival == DURING_RETRY) {
+      check.borrows.back()->fulfill();
+    }
+    wait.poll();
+    KJ_REQUIRE(!result.poll(wait));
+    check.gates.back()->fulfill();
+    KJ_REQUIRE(result.wait(wait) && !node->reserve(other, first, 1));
+  }
+}
+
 void restartCoveredDeletion(kj::WaitScope& wait) {
   Database other = root;
   other.object.namespaceId.assign(64, 'c');
@@ -2523,7 +2590,8 @@ void restartCoveredDeletion(kj::WaitScope& wait) {
       std::map<uint64_t, Receipt> journal;
       Settlement check({facet, first, 2});
       check.borrowed = check.holdProof = check.loseReply = true;
-      check.observed = FacetKey{facet, true};
+      // Namespace deletion can overtake an owner with unuploaded work.
+      check.observed = NamespaceDeletion{facet.object.namespaceId, NamespaceDeletion::MARK};
       auto available = [&](NodeUploadBudget& budget, unsigned count) {
         KJ_REQUIRE(!budget.reserve(facet, first, 1));
         auto free = count ? budget.reserve(other, first, count * recordSize) : nullptr;
@@ -2580,6 +2648,7 @@ void restartCoveredDeletion(kj::WaitScope& wait) {
       node->recoverDeletion(check.persisted->stream);
       invalid([&]() { node->recoverDeletion({facet, first, 3}); });
       available(*node, through);
+      KJ_REQUIRE(std::holds_alternative<NamespaceDeletion>(check.persisted->proof));
       check.observed = std::monostate{};
       check.holdProof = false;
       check.delay = true;
@@ -3275,6 +3344,7 @@ void limitsAndTimeouts(kj::WaitScope& wait) {
 int main() {
   kj::EventLoop loop;
   kj::WaitScope wait(loop);
+  coveredDuringPersistence(wait);
   restartCoveredDeletion(wait);
   admittedDuringDeletion(wait);
   prematureFence(wait);
