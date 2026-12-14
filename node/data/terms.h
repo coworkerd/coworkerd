@@ -43,7 +43,9 @@ enum class Start { OPEN, VOID };
 // For release, partner answers and drains after restart, verify the
 // admitted position independently of settlement for this holder,
 // database and term. Use the complete admission journal or a durable
-// upper bound. Report and withhold handover on incomplete evidence.
+// upper bound. Persist it before reclaiming unsettled entries and
+// keep it until settlement covers them even after a permanent mark.
+// Report missing or incomplete evidence and withhold handover.
 struct Release {
   Shard shard;
   uint64_t number;
