@@ -5,7 +5,9 @@
 
 #include <kj/async.h>
 
+#include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <optional>
 #include <span>
@@ -26,6 +28,15 @@ struct StopPlan {
   std::vector<Member> ownersToNotify;
 };
 
+// One bounded page of owned terms drained during maintenance or permanent
+// departure. Ordinary traffic reaches this batch bound when a single node
+// owns more than 256 active shards across many namespaces.
+inline constexpr size_t OWNED_DRAIN_BATCH_SIZE = 256;
+struct OwnedTermPage {
+  std::vector<TermRecord> terms;
+  std::string nextCursor;
+};
+
 // Fakes record ordering and advance the clock across expiry. Notify every
 // owner before stopping as a partner. Only an owner short of confirmations
 // changes partners immediately. A crash without notice follows silence rules.
@@ -40,6 +51,26 @@ public:
   virtual kj::Promise<void> releasePrevious(Release) = 0;
   virtual kj::Promise<void> uploadPartnerRecords() = 0;
   virtual kj::Promise<void> retire(Member) = 0;
+
+  // Identity and retirement state of this node, checked by every entry point of
+  // recoverSoleHolder() (§6.3 step 4). Defaults fail closed.
+  virtual std::optional<Member> selfMember() const;
+  virtual kj::Promise<bool> isRetired(std::string nodeId);
+
+  // Wall-clock milliseconds used to compute the default 5-minute restart
+  // deadline when StopPlan::backByUnixMs is omitted (§6.4).
+  virtual uint64_t currentUnixMs() const;
+
+  // Durable permanent-departure boundary (§6.4, docs/bucket-format.md §12):
+  // closes partner append admission durably across restarts, settles admitted
+  // appends, excludes new shard ownership / settles in-flight partner changes,
+  // and pages owned terms in bounded batches. Defaults refuse permanent
+  // retirement unless implemented.
+  virtual kj::Promise<void> closePartnerAdmissionDurably();
+  virtual bool partnerAdmissionClosed() const;
+  virtual kj::Promise<void> settleAdmittedAppends();
+  virtual kj::Promise<void> excludeNewOwnershipAndSettleChanges();
+  virtual kj::Promise<OwnedTermPage> ownedTermsPage(std::string cursor, size_t maxTerms);
 };
 
 // On return as the sole holder, upload the retained log under its original
@@ -52,8 +83,9 @@ kj::Promise<ReturnAction> recoverSoleHolder(LeavingIO&, TermRecord previous);
 
 // Starting a restart does not release. For a long absence stop confirmation and upload
 // everything before writing a release on the highest term of each shard.
-// Permanent departure also drains all records held for other owners before
-// retirement. Temporary maintenance leaves the membership id reusable.
+// Permanent departure also closes partner append admission durably, settles
+// admitted appends, excludes new ownership, drains all owned and partner
+// records, and only then retires. Temporary maintenance leaves the id reusable.
 kj::Promise<void> leave(LeavingIO&, StopPlan);
 bool restartProtected(uint64_t nowUnixMs, uint64_t backByUnixMs);
 
@@ -62,22 +94,20 @@ bool restartProtected(uint64_t nowUnixMs, uint64_t backByUnixMs);
 // five minutes.
 inline constexpr uint64_t DEFAULT_RESTART_WINDOW_MS = 5ull * 60 * 1000;
 
-// Identity- and retirement-checked overload of recoverSoleHolder. Refuses
-// immediately without uploading or releasing if the returning member is not
-// the sole holder of `previous` or has already been retired.
+// Explicit identity- and retirement-checked overload of recoverSoleHolder.
+// Also enforces LeavingIO::selfMember() / isRetired() so no entry point can
+// recover or release for another holder or after retirement.
 kj::Promise<ReturnAction> recoverSoleHolder(LeavingIO&, TermRecord previous,
     Member returningMember, bool retired);
 
-// Durable boundary for permanent node departure (§6.4, docs/bucket-format.md §12).
-// Closes partner append admission durably across restarts, settles admitted
-// appends, uploads all held partner and owned records, releases owned shards,
-// and only then writes the permanent retirement record. Admission stays closed
-// across restarts and lost retirement replies.
+// Subclass alias retained for callers that declare a dedicated permanent
+// departure IO type; `leave(io, StopPlan{..., PERMANENT})` and
+// `leavePermanently(io, plan)` execute the exact same durable protocol.
 class PermanentDepartureIO: public LeavingIO {
 public:
-  virtual kj::Promise<void> closePartnerAdmissionDurably() = 0;
-  virtual bool partnerAdmissionClosed() const = 0;
-  virtual kj::Promise<void> settleAdmittedAppends() = 0;
+  kj::Promise<void> closePartnerAdmissionDurably() override = 0;
+  bool partnerAdmissionClosed() const override = 0;
+  kj::Promise<void> settleAdmittedAppends() override = 0;
 };
 kj::Promise<void> leavePermanently(PermanentDepartureIO&, StopPlan);
 
@@ -89,18 +119,35 @@ kj::Promise<void> leavePermanently(PermanentDepartureIO&, StopPlan);
 // - Ordinary traffic reaches the readmission stability bound (`membershipLossMs`)
 //   when a restarted partner stays connected through the next full observation
 //   window.
+// - Ordinary traffic reaches the partner-count bounds (`defaultPartnerCount`
+//   and membership cap `members - 1`) in 1..4+ node clusters or when an
+//   operator configures a higher partner count than the live membership size.
 class PartnerTracker {
 public:
-  void onReachability(const std::string& nodeId, bool reachable, uint64_t nowMonotonicMs);
+  explicit PartnerTracker(uint64_t startMonotonicMs = 0);
+
+  // Records peer reachability and optional membership epoch. Observing a new
+  // membership epoch clears any stopping notice from an earlier epoch and
+  // starts a fresh stability window even if reachability stayed true.
+  void onReachability(const std::string& nodeId, bool reachable, uint64_t nowMonotonicMs,
+      uint64_t memberEpoch = 0);
   void onStoppingNotice(const std::string& nodeId, rpc::Stopping::Reader notice,
-      uint64_t nowMonotonicMs);
+      uint64_t nowMonotonicMs, uint64_t memberEpoch = 0);
   // Recording a new commit or write activity must NOT reset connection timers.
   void noteCommitPending(uint64_t nowMonotonicMs);
+  // Reclaims peer state for departed nodes that are neither in current bucket
+  // membership nor in `pinnedPartners`, bounding tracker memory across repeated
+  // node replacements.
+  void pruneDepartedPeers(std::span<const Member> bucketMembers,
+      std::span<const std::string> pinnedPartners = {});
+  size_t trackedPeerCount() const;
 
   std::vector<Connection> snapshot(uint64_t nowMonotonicMs) const;
-  // Evaluates partner action. Pass `draining = true` when confirmations for
-  // `currentTerm` were already stopped by an interrupted partner-change drain
-  // so the owner finishes transitioning to `old + 1` even if the trigger clears.
+  // Evaluates partner action. Healthy partners in `currentTerm.partners` are
+  // never displaced when new nodes join (§13); readmission occurs only into
+  // vacant partner slots (`currentTerm.partners.size() < targetPartners`).
+  // Pass `draining = true` when confirmations for `currentTerm` were already
+  // stopped by an interrupted partner-change drain.
   PartnerChange evaluate(const TermRecord& currentTerm,
       std::span<const Member> bucketMembersInShardOrder,
       bool writesPending, uint64_t nowMonotonicMs, uint64_t membershipLossMs,
@@ -109,19 +156,38 @@ public:
 
 private:
   struct PeerState {
-    bool reachable = true;
+    bool reachable = false;
     bool announcedStop = false;
+    uint64_t memberEpoch = 0;
+    uint64_t stopEpoch = 0;
     uint64_t unchangedSinceMs = 0;
   };
+  uint64_t trackingStartMs = 0;
   std::map<std::string, PeerState> peers;
 };
 
-// Keep ownership continuously across a partner change (§6.1): stop old
-// confirmations, upload everything held of `old`, create precisely `old+1`,
-// and open it immediately without writing a release marker. Stepping back on
-// replacement or VOID leaves the shard cleanly. Because the same process kept
-// the shard uninterrupted, no second cut marker is required for databases that
-// already have an answered cut in this process.
+// Authority, OPEN-predecessor, and proposal-revalidation guards required before
+// switching partners without a release marker (§§4.1, 6.1, 6.3, 6.5).
+struct PartnerSwitchGuards {
+  // Must return true only while this owner's membership epoch has not expired
+  // on its lease clock (§6.5). Checked before every write and before returning OPEN.
+  std::function<bool()> leaseValid;
+  // Must return true if this node locally released or stepped down from the shard.
+  std::function<bool()> locallyReleased;
+  // Read-only bucket check confirming `termNumber` holds an OPEN start record (§6.1).
+  std::function<kj::Promise<bool>(Shard, uint64_t termNumber)> isTermOpen;
+  // Revalidates `nextTerm.partners` and `nextTerm.confirmations` against fresh
+  // bucket membership and reachability immediately before dispatching a new
+  // `createTerm(nextTerm)` after `uploadAll(oldTerm)` completes (§§4.1, 6.3).
+  std::function<kj::Promise<bool>(const TermRecord& nextTerm)> revalidateProposal;
+};
+
+// Keep ownership continuously across a partner change (§6.1): confirm `oldTerm`
+// is open, latest, and unreleased; stop old confirmations; upload everything
+// held of `old`; revalidate the proposal and lease; create precisely `old+1`
+// (handling exact-proposal retry on lost reply); and open it immediately
+// without writing a release marker. Stepping back on replacement, expiry, local
+// release, or VOID leaves the shard cleanly.
 struct PartnerSwitchResult {
   enum Status { OPEN, SUPERSEDED };
   Status status = SUPERSEDED;
@@ -129,6 +195,6 @@ struct PartnerSwitchResult {
   bool requiresNewCut = false;
 };
 kj::Promise<PartnerSwitchResult> switchPartnersWithoutRelease(TermStore&, OwnerDrain&,
-    TermRecord oldTerm, TermRecord nextTerm);
+    TermRecord oldTerm, TermRecord nextTerm, PartnerSwitchGuards guards);
 
 }  // namespace coworkerd::data
