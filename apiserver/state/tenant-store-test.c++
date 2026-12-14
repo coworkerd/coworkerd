@@ -75,6 +75,9 @@ kj::Exception fails(kj::Promise<T> request, kj::WaitScope& wait) {
 const std::string writerId(16, 'a'), secondId(16, 'b');
 const std::string nsId(64, 'c'), placeholder(64, 'b');
 const std::string host = "app.example";
+// The three 512-byte A, B, C pages from the manifest codec fixture.
+const RestorePosition sourcePoint{std::string(64, 'a'), 0, 10, 16908839861277043643ull,
+    "95aeb9a3b5838e489bc6203b4c4d5e71a00a105230144250f58acfdfc9ddfb1e"};
 CodeObject makeDefinition(const CodeObject& directory, std::string label = "v", bool assets = false,
     std::string main = "entry") {
   VersionDefinition version;
@@ -164,6 +167,7 @@ struct Storage final: TenantStorage {
   Trace& io;
   explicit Storage(Trace& io): io(io) {}
   std::function<void()> afterCreate, afterReadBytes;
+  bool bareFalse = false, bothFlags = false;
   bool compatible = true, conditional = true, singleWriter = false;
   kj::Promise<void> checkWriter() override {
     co_await io.visit("writer check");
@@ -312,7 +316,8 @@ struct Storage final: TenantStorage {
     co_await io.visit(key(ManifestKey{m.tenantId, m.revision}), true);
     bool created = io.bucket.history[m.tenantId].emplace(m.revision, m).second;
     if (afterCreate) afterCreate();
-    co_return CreatedRevision{created, created ? sha256Hex(bytes) : ""};
+    if (std::exchange(bareFalse, false)) co_return CreatedRevision{false, {}};
+    co_return CreatedRevision{created, created ? sha256Hex(bytes) : "", !created || std::exchange(bothFlags, false)};
   }
   kj::Promise<void> publishCurrent(ManifestKey k) override {
     io.deliverLate = [&b = io.bucket, k] { b.hints[k.tenantId] = k.revision.value(); };
@@ -768,14 +773,14 @@ void rejects(kj::WaitScope& wait) {
     auto source = std::string(64, 'd');
     auto& db = r.manifest.databases.at("db");
     db.status = "restoring";
-    db.restore = RestoreIntent{source, int64_t{8}, {std::string(64, 'a'), 0, 1, 1, std::string(64, 'f')}};
+    db.restore = RestoreIntent{source, int64_t{8}, sourcePoint};
     b.namespaces[source] = {source, "b", NamespaceRegistration::DATABASE, 1024, 8};
   });
   reject([](auto& b, auto& r) {
     auto source = std::string(64, 'd');
     auto& db = r.manifest.databases.at("db");
     db.status = "restoring";
-    db.restore = RestoreIntent{source, int64_t{8}, {std::string(64, 'a'), 0, 1, 1, std::string(64, 'f')}};
+    db.restore = RestoreIntent{source, int64_t{8}, sourcePoint};
     b.namespaces[source] = {source, "a", NamespaceRegistration::DATABASE, 1024, 8};
     b.deletedNamespaces.insert(source);
   });
@@ -1097,7 +1102,7 @@ void guardedMappings(kj::WaitScope& wait) {
 Manifest reservation(BucketFacts& b) {
   auto m = initial("a");
   std::string source(64, 'd');
-  RestoreIntent intent{source, int64_t{8}, {std::string(64, 'a'), 0, 10, 1, std::string(64, 'f')}};
+  RestoreIntent intent{source, int64_t{8}, sourcePoint};
   m.databases["target"] = {{nsId, 1, "restoring", 1024}, intent};
   b.namespaces[nsId] = {nsId, "a", NamespaceRegistration::DATABASE, 1024, 10};
   b.namespaces[source] = {source, "a", NamespaceRegistration::DATABASE, 1024, 8};
@@ -1105,8 +1110,8 @@ Manifest reservation(BucketFacts& b) {
 }
 
 void restoreReservation(kj::WaitScope& wait) {
-  enum Change { REQUEST, RESOLVED, DIGEST, TARGET };
-  for (auto change: {REQUEST, RESOLVED, DIGEST, TARGET}) {
+  enum Change { REQUEST, RESOLVED, CHECKSUM, DIGEST, TARGET };
+  for (auto change: {REQUEST, RESOLVED, CHECKSUM, DIGEST, TARGET}) {
     for (bool conflict: {false, true}) {
       BucketFacts b;
       auto original = reservation(b);
@@ -1130,6 +1135,7 @@ void restoreReservation(kj::WaitScope& wait) {
         switch (change) {
           case REQUEST: db.restore->requested = int64_t{20}; break;
           case RESOLVED: db.restore->resolved.through = 20; break;
+          case CHECKSUM: db.restore->resolved.checksum ^= 1; break;
           case DIGEST: db.restore->resolved.imageSha256[0] = '0'; break;
           case TARGET:
             db.id = std::string(64, 'e');
@@ -2536,6 +2542,98 @@ void delayedBetweenReads(kj::WaitScope& wait) {
   }
 }
 
+// A store may resolve a lost PUT reply internally, find different
+// bytes after pruning and return just false. It has not proved a loss.
+void bareCreateResult(kj::WaitScope& wait) {
+  enum Reply { MISSING, DIFFERENT, CONFLICT_UNKNOWN };
+  for (bool correction: {false, true}) {
+    for (auto reply: {MISSING, DIFFERENT, CONFLICT_UNKNOWN}) {
+      for (bool marked: {false, true}) {
+        BucketFacts b;
+        b.seed(initial("a"));
+        Client c(b);
+        c.storage.pageSize = 1;
+        auto& history = b.history.at("a");
+        uint64_t revision = correction ? 3 : 2;
+        auto slot = key(ManifestKey{"a", revision});
+        auto mark = key(TenantIdKey{"a", true});
+        size_t boundary = 0;
+        unsigned edits = 0;
+        c.storage.afterCreate = [&] {
+          if (boundary) return;
+          if (correction && !history.contains(3)) {
+            b.deletedNamespaces.insert(nsId);
+            return;
+          }
+          auto next = history.at(revision);
+          check(correction ? next.databases.empty() : next.note == "x", "first PUT did not apply");
+          for (unsigned i = 1; i <= 2; ++i) {
+            next.revision = revision + i;
+            next.computation[0] = next.revision + 10;
+            if (marked && i == 2) {
+              next.status = "deleting";
+              next.hostnames.clear();
+            }
+            b.seed(next);
+          }
+          while (history.size() > 2) history.erase(history.begin());
+          if (reply != MISSING) {
+            auto replacement = initial("a", revision);
+            replacement.note = "late";
+            replacement.computation[0] = 9;
+            history.emplace(revision, replacement);
+          }
+          boundary = c.io.steps.size();
+          if (reply == CONFLICT_UNKNOWN) {
+            auto error = KJ_EXCEPTION(FAILED, "rejection after ambiguous create");
+            error.setDetail(WRITE_CONFLICT_DETAIL, kj::heapArray<kj::byte>(0));
+            markWriteOutcomeUnknown(error);
+            kj::throwFatalException(kj::mv(error));
+          }
+          c.storage.bareFalse = true;
+        };
+        c.io.before = [&](const Step& op) {
+          if (boundary && marked && op.name == mark) b.deleted.insert("a");
+        };
+        std::optional<Publication> attempt;
+        auto request = c.store.commit("a", [&](auto& base) {
+          check(++edits == 1, "recomputed after an unresolved result");
+          return correction ? deploy(base) : append("x")(base);
+        }, attempt);
+        if (marked) {
+          fails(kj::mv(request), wait);
+          check(b.deleted.contains("a"), "missed permanent deletion after an uncertain create");
+        } else {
+          auto result = request.wait(wait);
+          auto uncertain = std::get_if<LateRevision>(&result);
+          check(uncertain && uncertain->key == ManifestKey{"a", revision}, "bare false was taken as a loss");
+        }
+        const auto& ops = c.io.steps;
+        check(boundary && ops.size() == boundary + 4 && ops[boundary].name == slot &&
+            ops[boundary + 1].name == manifestsPrefix("a") && ops[boundary + 2].name == manifestsPrefix("a") &&
+            ops[boundary + 3].name == mark && edits == 1 && attempt && attempt->confirmed == correction &&
+            history.contains(revision) == (reply != MISSING) && b.hints.at("a") == revision + 2 &&
+            b.computations == revision - 1 && b.changes.empty() && b.claims[host].empty(),
+            "uncertain create bypassed read-back, position, or deletion");
+      }
+    }
+  }
+}
+
+void contradictoryCreate(kj::WaitScope& wait) {
+  BucketFacts b;
+  b.seed(initial("a"));
+  Client c(b);
+  c.storage.bothFlags = true;
+  std::optional<Publication> attempt;
+  auto error = fails(c.store.commit("a", append("x"), attempt), wait);
+  check(isStorageFailure(error) && isWriteOutcomeUnknown(error) && attempt && !attempt->confirmed &&
+      b.changes.empty() && b.hints.at("a") == 1, "trusted conflicting create results");
+  c.storage.bothFlags = false;
+  auto result = c.store.commit("a", [](auto&) -> Revision { KJ_UNREACHABLE; }, attempt).wait(wait);
+  check(std::get<Manifest>(result).note == "x" && b.computations == 1, "lost the ambiguous proposal");
+}
+
 // The store can reject a first create or a retry of a request still in
 // flight. Delay the rejection until the contested revision is pruned.
 void rejectedCreates(kj::WaitScope& wait) {
@@ -2787,6 +2885,8 @@ int main() {
   kj::EventLoop loop;
   kj::WaitScope wait(loop);
   delayedBetweenReads(wait);
+  bareCreateResult(wait);
+  contradictoryCreate(wait);
   rejectedCreates(wait);
   reads(wait);
   replacementDuringRead(wait);

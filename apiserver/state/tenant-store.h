@@ -46,6 +46,11 @@ struct StoredManifest {
 struct CreatedRevision {
   bool created;
   std::string etag;
+  // A bare false can follow a lost PUT reply and a read-back of
+  // different bytes. Set only for a direct rejection because the key
+  // exists, with no earlier unresolved PUT in that call. Never set both
+  // flags. Even a direct rejection cannot settle a pending retry.
+  bool definitelyRejected = false;
 };
 struct Publication {
   Revision revision;

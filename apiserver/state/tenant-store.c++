@@ -132,16 +132,22 @@ kj::Promise<Outcome> resolve(TenantStorage& storage, const Publication& attempt,
 kj::Promise<Outcome> create(TenantStorage& storage, const ManifestKey& key,
     const Publication& attempt, bool retry) {
   std::optional<kj::Exception> lost;
-  bool created = false;
+  CreatedRevision result{};
   try {
-    auto result = co_await storage.createRevision(key, attempt.bytes);
-    created = result.created;
-    if (!created && !retry) co_return Outcome::CONFLICT;
+    result = co_await storage.createRevision(key, attempt.bytes);
   } catch (const kj::Exception& error) {
     if (!retry && !isWriteOutcomeUnknown(error) && isWriteConflict(error)) co_return Outcome::CONFLICT;
     lost.emplace(error.clone());
   }
-  auto resolved = co_await resolve(storage, attempt, created);
+  if (result.created && result.definitelyRejected) {
+    auto error = storageFailure(kj::Exception::Type::FAILED, kj::str("inconsistent create outcome"));
+    markWriteOutcomeUnknown(error);
+    kj::throwFatalException(kj::mv(error));
+  }
+  // Only direct evidence about the first PUT can skip the position
+  // check. The conflict path checks deletion before the next edit.
+  if (result.definitelyRejected && !retry) co_return Outcome::CONFLICT;
+  auto resolved = co_await resolve(storage, attempt, result.created);
   if (resolved == Outcome::ABSENT) {
     if (!lost) lost.emplace(KJ_EXCEPTION(FAILED, "cannot resolve manifest create"));
     markWriteOutcomeUnknown(*lost);
