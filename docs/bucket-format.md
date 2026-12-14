@@ -65,6 +65,7 @@ namespaces/<namespace id>                     a namespace's registration, create
 namespaces/<namespace id>.deleted             the mark of a deleted namespace, created once
 
 members/...   nodes/<node id>/...             written by nodes (section 12)
+nodes/<node id>/usage-retention/<first retained hour>   create-only usage cutoff, ordered by UTC hour (section 12)
 do/<namespace id>/...                         object data and ownership (durable-data-format.md)
 ```
 
@@ -440,11 +441,21 @@ Thus once a node sees a later position, it can recover any gap before it from cu
   to time. For a tenant it has loaded it reads the new revision; others it ignores. A writer found by that
   listing is read from its first kept entry, and the listing also shows a node when entries it waited for are
   gone.
-- A node that finds a gap, including a previously seen unread tail that has shrunk or disappeared,
-  captures the positions to recover through. It rechecks loaded tenants and their namespaces,
-  invalidates cached hostname answers including misses and covers loads in progress before reporting
-  those positions. A failed recheck leaves progress pending. A late retry cannot move a cursor back.
-  A node that starts does not read history.
+- On detecting a gap, including a previously seen unread tail that has shrunk
+  or disappeared, capture the positions to recover through and drop cached
+  hostname misses immediately. While recovery is pending, a hostname binding
+  verified before the gap can serve only until its own next scheduled recheck.
+  Contrary evidence ends it at once. A failed read never extends that deadline.
+  From the deadline until a successful check, new requests for the hostname
+  receive the store-unavailable error. If the gap hides a transfer, requests
+  can reach the former owner for at most one recheck period.
+  A failed recheck leaves the installed tenant in place. Running requests may
+  finish. Keep the gap pending while other writers advance.
+  Before reporting the captured positions, recheck loaded tenants and their
+  namespaces, invalidate stale hostname answers and prevent earlier loads
+  from reinstalling them. A late retry cannot move a cursor back. Without a
+  pending gap the ordinary cache rules apply. A node that starts does not
+  read history.
 - In one delivery, a complete discovery can retire an absent writer's old cursor
   but cannot erase a position newly processed by exact read. Keep that advance
   until a subsequent complete discovery, even when the listing finishes after
@@ -776,12 +787,26 @@ current time and rounding down to the start of the UTC hour. At 12:30 UTC
 with a 744-hour period this gives 12:00 UTC 31 days earlier. Including the
 current hour, continuous traffic can span 745 UTC hours.
 
-Each node durably records its first retained hour. Use the later of this
-bound and the configured cutoff for both forms across all pages of a sweep.
+Each node records its first retained hour with create-only markers named
+`nodes/<node id>/usage-retention/<first retained hour>`, ordered by UTC hour.
+Inventory and cleanup read the bound from the bucket even when the node is
+offline or retired. List the node's entire `usage-retention/` prefix and use
+the greatest confirmed marker. A complete listing with no marker means the
+node has sealed no hour. An incomplete listing proves neither a bound nor
+its absence. Defer cleanup if the check fails.
+
+Before cleanup, use the later of the recorded bound and the configured
+cutoff for both forms across all pages of a sweep. If there is no marker,
+use the configured cutoff.
 Keep the cutoff hour. An hour expires when its end is at or before the
-effective cutoff. Persist the new bound and make it visible to readers before
-issuing the first deletion it permits. History excludes the expired hour as
+effective cutoff. Publish and verify the new marker before issuing the
+first deletion it permits. History excludes the expired hour as
 soon as its final check sees that bound, even if both forms still exist.
+Prune only markers strictly older than a confirmed successor. A delayed
+older create cannot lower the bound. The greatest marker stays readable
+even after retirement. Reading the bound costs one prefix listing per node.
+Each node leaves one small object permanently.
+
 The bound never moves backward, even after a restart, a clock rollback or
 a change of retention period.
 A sealed hour never reopens. For a charge before the bound, log that the hour
@@ -801,23 +826,33 @@ Without proof report that tenant's baseline as incomplete and do not seed it.
 The first absolute row includes the proven baseline and replaces only that
 tenant's share.
 
+History also needs independent evidence for every legacy count it delivers.
+Verify that the writer published complete totals in order, or verify the count
+against a durable record of acknowledged totals for that same node, UTC hour
+and tenant. Keep this evidence readable for the retained hour independently
+of membership. A final read of 5 after an older write overwrote an acknowledged
+7 cannot prove the count. Some hours of a departed node on an older installation
+may therefore be incomplete.
+
 Before delivering any count for a node and hour, the inventory source
 reconciles all its pages in this order.
 
-1. Select the highest replacement revision for each tenant regardless of page
-   order. A replacement covers only that tenant. Count identical legacy
+1. Select the highest replacement revision for each tenant regardless of
+   page order. A proven replacement covers only that tenant. Count identical legacy
    observations at the same `updatedAtUnixMs` once. If counts disagree at the
    latest timestamp and no replacement resolves that tenant, read the
-   authoritative hour again.
-2. After the last page and any rereads, check the node's current durable first
-   retained hour, even if the node has left. Suppress the entire hour if it
-   precedes that bound. Keep the hour at the bound. If the check fails, report
-   an incomplete result and deliver no counts for that node and hour.
-3. For a retained hour, an unresolved tie makes the result incomplete. Deliver
-   no counts for that node and hour and seed no replacement from the uncertain
-   evidence. Otherwise deliver each tenant's selected count exactly once.
+   authoritative hour again. Collect the proof for all remaining legacy counts.
+2. After the last page and any rereads, list the node's retention markers as
+   above and check the current bound, even if the node has left. Suppress the
+   entire hour if it precedes that bound. Keep the hour at the bound. If the
+   check fails, report an incomplete result and deliver no counts for that
+   node and hour.
+3. For a retained hour, an unresolved tie or a legacy count without proof
+   makes the result incomplete. Deliver no counts for that node and hour,
+   even as unverified values. Seed no replacement from uncertain evidence.
+   Otherwise deliver each tenant's selected count exactly once.
 
-For example, a legacy hour contains 5 for X and 4 for Y. Later revisions
+For example, a legacy hour contains 5 for X and a proven 4 for Y. Later revisions
 replace X with 6 and then 7. While the hour remains in retention, the summing
 visitor receives 7 for X and 4 for Y in every page order. If a scan sees 6
 and a sweep expires the hour and deletes 7 before the next page, the final
@@ -831,7 +866,8 @@ Heartbeats, drain and restart marks, suspicion records, status summaries and usa
 by nodes and kept for a limited time. A node's membership record is written by the node as well and stays until
 a later registration of the same node replaces it or its id is retired (rule 2 below; section 11). They are not
 part of the fixed format; when their form changes, readers accept both forms for the retention time (at most 31
-days, for usage). Alarm locators are an exception. Keep reading each locator
+days, for usage). Keep the greatest usage retention marker readable indefinitely.
+Alarm locators are another exception. Keep reading each locator
 until it can be retired under durable-data-format.md section 11, even after that
 compatibility window. Three rules hold:
 
@@ -851,7 +887,8 @@ compatibility window. Three rules hold:
    absence permits use of a new epoch. An inconclusive check blocks activation,
    waiver and cleanup.
    Remove only recognized membership records for that id and its exact durable
-   usage object. Leave probes, unknown names and hourly history alone.
+   usage object. Leave probes, unknown names, retention markers, hourly history
+   and its supporting evidence alone.
 3. A tenant id, a namespace id and a node id in these objects are the identifiers of sections 8 and 9.
 
 ## 13. What is policy
