@@ -145,6 +145,7 @@ struct Bucket {
   bool fenced = false;
   std::optional<Release> bogus;
   std::optional<std::vector<Member>> currentMembers;
+  std::optional<PartnerView> currentView;
   std::set<uint64_t> stoppedTerms;
   std::optional<Member> owner;
   std::optional<std::string> instance;
@@ -213,11 +214,13 @@ struct Client: TermStore, OwnerDrain {
     co_await step("membership");
     co_return matches(expected);
   }
-  kj::Promise<Creation> createTerm(TermRecord next, std::optional<std::span<const Member>> expected) override {
+  kj::Promise<Creation> createTerm(TermRecord next, std::optional<std::span<const Member>> expected,
+      CheckPartners checkPartners) override {
     if (expected && requeue) {
       co_await step("queue");
       if (!(co_await membershipCurrent(next.shard, *expected))) co_return Creation::STALE_MEMBERSHIP;
       if (fenced(next)) co_return Creation::CONFLICT;
+      if (checkPartners && !checkPartners()) co_return Creation::STALE_PARTNERS;
     }
     co_await step("term");
     check(checks && std::ranges::find(trace, "marker") != trace.end(), "unguarded create");
@@ -266,6 +269,9 @@ struct Client: TermStore, OwnerDrain {
   }
   bool draining(const TermRecord& old) const override {
     return bucket.stoppedTerms.contains(old.number) && bucket.terms.at(old.number) == old;
+  }
+  PartnerView refreshPartners(const TermRecord&, const PartnerView& decision) const override {
+    return bucket.currentView.value_or(decision);
   }
   void stopConfirming(const TermRecord& old) override {
     bucket.stoppedTerms.insert(old.number);
@@ -1326,6 +1332,74 @@ void interruptedDrain(kj::WaitScope& wait) {
       !resumed.stopped && bucket.releases.empty(), "did not complete interrupted drain");
 }
 
+void retainedCount(kj::WaitScope& wait) {
+  auto old = proposal(A, {"b", "c", "d", "e", "f"});
+  auto next = proposal(A, old.partners, &old);
+  next.nonce[0] = 'e';
+  next.confirmations = 4;
+  auto six = members;
+  six.push_back({"f", 6});
+  PartnerView view{six, {}, false, 100, {5, 4}};
+  Bucket bucket;
+  bucket.seed(old);
+  Client owner(bucket);
+  owner.failUpload = true;
+  auto error = kj::runCatchingExceptions([&] { changePartners(owner, owner, old, next, view).wait(wait); });
+  check(error != kj::none && owner.draining(old), "missing interrupted confirmation change");
+
+  owner.failUpload = false;
+  view.policy = {};
+  for (auto& id : old.partners) view.links.push_back({id, false, false, 1});
+  auto retained = planPartners(old, view, owner.draining(old));
+  check(retained.partners == old.partners && retained.confirmations == 3, "threshold ignored retained partners");
+  view.policy.confirmations = 2;
+  invalid([&] { planPartners(old, view, true); });
+  view.policy.confirmations = 5;
+  check(planPartners(old, view, true).confirmations == 5, "valid retained override rejected");
+  view.policy = {};
+  next.confirmations = 2;
+  check(changePartners(owner, owner, old, next, view).wait(wait).status == Takeover::SUPERSEDED &&
+      !bucket.terms.contains(2), "recorded two confirmations for five partners");
+  next.confirmations = 3;
+  check(changePartners(owner, owner, old, next, view).wait(wait).status == Takeover::OPEN &&
+      bucket.terms.at(2) == next, "failed to open with retained threshold");
+}
+
+void eligibilityAtDispatch(kj::WaitScope& wait) {
+  for (auto at : {"upload", "membership", "queue"}) {
+    auto old = proposal(A, {"d"});
+    auto stale = proposal(A, {"b", "c", "d"}, &old);
+    stale.nonce[0] = 'e';
+    PartnerView view{{A, B, C, D}, {{"b", true, false, 100}, {"c", true, false, 1, true}}, false, 100};
+    Bucket bucket;
+    bucket.seed(old);
+    auto gate = kj::newPromiseAndFulfiller<void>();
+    Pause first(bucket, gate, at);
+    first.requeue = std::string_view(at) == "queue";
+    auto growth = checkPartnerGrowth(first, first, old, view);
+    check(growth.increase && growth.increase->partners == stale.partners, "initial growth");
+    auto task = changePartners(first, first, old, stale, view);
+    check(!task.poll(wait) && first.paused, "missing eligibility window");
+    // B disconnected and reconnected. Membership and epochs are unchanged.
+    view.links.front().unchangedMs = 1;
+    bucket.currentView = view;
+    Client second(bucket);
+    check(checkPartnerGrowth(second, second, old, view).state == PartnerGrowth::DRAINING,
+        "flap lost drain state");
+    gate.fulfiller->fulfill();
+    check(task.wait(wait).status == Takeover::INELIGIBLE && !bucket.terms.contains(2) &&
+        std::ranges::count(first.trace, "term") == 0 && first.fenced(old), "dispatched an unstable return");
+    auto fresh = proposal(A, {"c", "d"}, &old);
+    fresh.nonce[0] = 'f';
+    check(changePartners(second, second, old, fresh, view).wait(wait).status == Takeover::OPEN &&
+        bucket.terms.at(2) == fresh, "could not resume with current eligibility");
+    // A recorded proposal keeps its list across a later eligibility change.
+    bucket.currentView->links.front().unchangedMs = 101;
+    check(changePartners(second, second, old, fresh, view).wait(wait).status == Takeover::OPEN,
+        "recomputed a recorded change after a flap");
+  }
+}
+
 void drainIdentity(kj::WaitScope& wait) {
   {
     auto old = proposal(A, {"b"});
@@ -1489,11 +1563,11 @@ struct Race {
         const std::vector<Member> order{A, B, C, D, E, {"f", 6}, {"g", 7}};
         auto absent = scenario.released && i == 0 ? 0 : i + 1;
         auto snapshot = scenario.changing ? members : std::vector<Member>(order.begin() + absent, order.end());
-        if (!scenario.changing) {
-          Strings ids{"a", "b", "c", "d", "e", "f", "g"};
-          check(successor(ids, next.previousOwner->nodeId, snapshot) == next.owner,
-              "candidate skipped a live successor");
-        }
+        Strings ids{"a", "b", "c", "d", "e", "f", "g"};
+        check(successor(ids, next.previousOwner->nodeId, snapshot) == next.owner,
+            "candidate skipped a live successor");
+        check(next.partners == choosePartners(snapshot, next.owner.nodeId, {}, 3),
+            "observer proposed an invalid list");
         lanes[i].task.emplace(takeOver(c, c, next, std::move(snapshot), sink));
       }
       poll(i);
@@ -1605,8 +1679,8 @@ void schedules(kj::WaitScope& wait) {
   explore(wait, {first, {second, third}}, coverage);
   explore(wait, {first, {second, third}, false, true}, coverage);
   explore(wait, {first, {second, third, fourth}}, coverage);
-  explore(wait, {first, {change, other}, true}, coverage);
-  explore(wait, {first, {change, proposal(C, {}, &change)}, true}, coverage);
+  explore(wait, {first, {change, second}, true}, coverage);
+  explore(wait, {first, {change, proposal(B, {"c", "d", "e"}, &change)}, true}, coverage);
   check(coverage.late && coverage.lostOpen && coverage.completed, "missing late create or lost OPEN schedule");
   std::cout << coverage.states << " states, " << coverage.edges << " transitions, " << coverage.late
             << " late creates, " << coverage.lostOpen << " OPEN attempts after VOID, "
@@ -1642,6 +1716,8 @@ int main() {
     subsets(wait);
     growthEvents(wait);
     interruptedDrain(wait);
+    retainedCount(wait);
+    eligibilityAtDispatch(wait);
     drainIdentity(wait);
     schedules(wait);
   } catch (const std::exception& error) {

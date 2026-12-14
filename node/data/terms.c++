@@ -325,7 +325,10 @@ PartnerPlan plan(const TermRecord& term, std::span<const Member> members, std::s
   }
   bool grow = current.size() < quorum(members.size()).partners && selected.size() > current.size();
   if (!replace && !returning && !draining && !grow) return keep;
-  auto q = quorum(selected.size() + 1, policy.partners, policy.confirmations);
+  // The limit was applied when filling slots. An interrupted drain can
+  // retain more silent partners than a reduced limit would select.
+  // Validate the confirmation policy against every id we will record.
+  auto q = quorum(selected.size() + 1, selected.size(), policy.confirmations);
   auto action = PartnerChange::RESUME;
   if (replace) action = PartnerChange::REPLACE;
   else if (returning) action = PartnerChange::READMIT;
@@ -442,15 +445,18 @@ kj::Promise<bool> released(TermStore& store, const TermRecord& term) {
 }
 
 kj::Promise<std::optional<Takeover::Status>> claim(TermStore& store, const TermRecord& next,
-    std::span<const Member> members, bool retry) {
+    std::span<const Member> members, bool retry, TermStore::CheckPartners checkPartners = {}) {
   co_await store.checkMarker();
   if (!(co_await store.active(next.shard))) co_return Takeover::NAMESPACE_GONE;
   // The earlier eligibility check may predate a slow marker check or
   // drain. No intervening await between the fresh snapshot and dispatch.
   if (!retry && !(co_await store.membershipCurrent(next.shard, members))) co_return Takeover::INELIGIBLE;
   if (store.fenced(next)) co_return Takeover::SUPERSEDED;
-  auto created = co_await store.createTerm(next, retry ? std::nullopt : std::optional(members));
-  if (created == TermStore::Creation::STALE_MEMBERSHIP) co_return Takeover::INELIGIBLE;
+  if (checkPartners && !checkPartners()) co_return Takeover::INELIGIBLE;
+  auto created = co_await store.createTerm(next, retry ? std::nullopt : std::optional(members),
+      std::move(checkPartners));
+  if (created == TermStore::Creation::STALE_MEMBERSHIP ||
+      created == TermStore::Creation::STALE_PARTNERS) co_return Takeover::INELIGIBLE;
   if (created != TermStore::Creation::MATCH) co_return Takeover::SUPERSEDED;
   if (!(co_await store.active(next.shard))) co_return Takeover::NAMESPACE_GONE;
   co_return std::nullopt;
@@ -629,7 +635,16 @@ kj::Promise<Takeover> changePartners(TermStore& store, OwnerDrain& owner, TermRe
     co_await owner.uploadAll(old);
     if ((co_await store.latest(old.shard)) != old || (co_await released(store, old))) co_return result;
   }
-  if (auto failure = co_await claim(store, next, view.members, retry)) {
+  TermStore::CheckPartners check;
+  if (!retry) {
+    check = [&] {
+      auto current = owner.refreshPartners(old, view);
+      if (current.members != view.members) return false;
+      auto plan = planPartners(old, current, true);
+      return plan.partners == next.partners && plan.confirmations == next.confirmations;
+    };
+  }
+  if (auto failure = co_await claim(store, next, view.members, retry, std::move(check))) {
     result.status = *failure;
     co_return result;
   }

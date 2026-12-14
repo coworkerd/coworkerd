@@ -146,16 +146,19 @@ public:
   // before a fresh dispatch. Check order and epochs, include protected
   // restarts and exclude retired ids. Reject uncertainty before sending.
   virtual kj::Promise<bool> membershipCurrent(Shard, std::span<const Member> expected) = 0;
-  enum class Creation { MATCH, CONFLICT, STALE_MEMBERSHIP };
+  enum class Creation { MATCH, CONFLICT, STALE_MEMBERSHIP, STALE_PARTNERS };
+  using CheckPartners = std::function<bool()>;
   // Dispatch immediately. If this operation queues again, repeat the
   // full check against expected and verify the original lease and fence
   // before sending. A mismatch returns STALE_MEMBERSHIP without a write.
+  // On a requeued partner change call checkPartners again after that
+  // read and return STALE_PARTNERS on false. No callback after dispatch.
   // A later membership change does not invalidate a dispatched winner,
   // even if the change precedes acceptance. Compare exact bytes after a
   // lost reply. With no expected snapshot this is a read-back only and
   // must not recreate a purged key.
   virtual kj::Promise<Creation> createTerm(TermRecord,
-      std::optional<std::span<const Member>> expected) = 0;
+      std::optional<std::span<const Member>> expected, CheckPartners checkPartners) = 0;
   virtual kj::Promise<Start> createStart(Shard, uint64_t term, Start) = 0;
   // Reads return nullopt only for a confirmed absence. A malformed
   // known record or an uncertain read must reject the promise.
@@ -210,6 +213,10 @@ public:
   // Remember an interrupted drain even if upload or validation failed.
   // Lease loss, retirement and release are never a drain.
   virtual bool draining(const TermRecord&) const = 0;
+  // Sample current connection states, continuous durations and policy
+  // synchronously at dispatch, including a flap during upload or queueing.
+  // The original decision supplies the shard order and drain context.
+  virtual PartnerView refreshPartners(const TermRecord&, const PartnerView& decision) const = 0;
   // Synchronously fence outstanding acquisitions of this old term in
   // TermStore::fenced before returning. Do not fence the new proposal.
   virtual void stopConfirming(const TermRecord&) = 0;
