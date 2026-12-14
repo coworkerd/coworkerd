@@ -1,4 +1,5 @@
 #include "commit-publication.h"
+#include "object-size.h"
 #include "recovered-position.h"
 #include "test-bucket-replay.h"
 
@@ -66,6 +67,23 @@ void open(const std::filesystem::path& samples, kj::WaitScope& wait) {
   for (unsigned i = 0; i < c.size(); ++i) c[i] = char(i * i >> 3);
   expect(store.scans == 2 && image.history.plan().through == 3 && image.pageSize == 512 &&
       image.pages == std::vector{a, c}, "wrong selected reference history");
+  expect(image.history.boundary() && image.history.boundary()->sizeAt(db, first, image.history.plan().through) ==
+      image.pageSize && image.history.boundary()->pageCount == image.pages.size(), "wrong retained layout");
+  FileKey answered{db, {File::CUT, 4, 4, next, first}};
+  auto cold = coldSize(image.history, answered, next, 4096);
+  expect(cold.charge() == DatabaseCharge{1024, 1024} && cold.answeredCut == 4 && cold.through == 3,
+      "charged a cold database from the configured page size");
+  auto refuse = [&](FileKey mark, Term owner) {
+    try { coldSize(image.history, mark, owner, 4096); } catch (const kj::Exception&) { return; }
+    throw std::runtime_error("charged another cut");
+  };
+  refuse(answered, first);
+  auto different = answered;
+  ++different.database.number;
+  refuse(different, next);
+  different = answered;
+  different.file.previousCut.reset();
+  refuse(different, next);
   LocalPosition position{next, image.history.plan().through, image.history.checksum()};
   unsigned scans = 0;
   auto pinned = [&](const ltx::Page& page) {
@@ -112,8 +130,69 @@ void open(const std::filesystem::path& samples, kj::WaitScope& wait) {
       "writer not covered by admission bound");
   store.files[key(FileKey{db, {File::SMALL_LOG, 4, 4, next}})] = std::move(body);
   auto after = test::replayDatabase(store, db, wait);
+  try {
+    coldSize(after.history, answered, next, 4096);
+    throw std::runtime_error("stale cut certified a local suffix");
+  } catch (const kj::Exception&) {}
   expect(after.history.plan().through == 4 && after.history.checksum() == post &&
       after.pages == std::vector{a}, "cut admitted predecessor or lost shrink");
+}
+
+// The predecessor file itself may be gone. A correctly checksummed LTX
+// file cannot say whether the previous database used a different page size.
+void batchBoundary() {
+  const auto& codec = ltx::codec();
+  auto format = codec.outputFormat();
+  const auto& sums = ltx::checksums();
+  std::string page(1024, 'a'), missing(1024, 'b');
+  std::array slots{sums.pageChecksum(1, page), sums.pageChecksum(2, missing)};
+  auto post = sums.databaseChecksum(1024, slots);
+  auto pre = sums.databaseChecksum(512, {});
+  PageBoundary prior{db, first, 8, 512, 0};
+  expect(prior.sizeAt(db, first, 8) == 512, "lost size of an empty predecessor");
+  auto unavailable = [&](Database target, Term term, uint64_t position) {
+    try { prior.sizeAt(target, term, position); } catch (const kj::Exception&) { return; }
+    throw std::runtime_error("borrowed a predecessor size");
+  };
+  unavailable({db.object, 3}, first, 8);
+  unavailable(db, next, 8);
+  unavailable(db, first, 7);
+
+  for (uint64_t start: {8, 9}) {
+    FileKey id{db, {File::SMALL_LOG, start, 10, next}};
+    for (bool complete: {false, true}) {
+      std::string file;
+      codec.write({format.version, format.flags, 1024, 2, start, 10, pre, 1000}, post,
+          [&](const ltx::Page& emit) {
+            emit(1, page);
+            if (complete) emit(2, missing);
+          }, [&](std::string_view bytes) { file.append(bytes); });
+      auto m = codec.read(file.size(), [&](uint64_t at, uint64_t n) { return file.substr(at, n); },
+          [](uint32_t, std::string_view) {});
+      expect(m.trailer.postChecksum == post && m.header.preChecksum == pre, "invalid control file");
+      AppliedFile input{{true, pre, post, post}, m.header.pageSize, m.header.pageCount, m.index.size()};
+      expect(validPageJoin(prior, id, input) == complete, "trusted file checksum across resize");
+      expect(!validPageJoin({}, id, input), "inferred a missing batch predecessor");
+      auto wrong = prior;
+      ++wrong.database.number;
+      expect(!validPageJoin(wrong, id, input), "accepted a sibling position");
+      wrong = prior;
+      wrong.through = 6;
+      expect(!validPageJoin(wrong, id, input), "accepted a predecessor across a gap");
+      wrong.through = 10;
+      expect(!validPageJoin(wrong, id, input), "did not advance the verified position");
+      auto same = prior;
+      same.pageSize = 1024;
+      same.pageCount = 2;
+      expect(validPageJoin(same, id, input), "required a full image without a size change");
+    }
+  }
+  FileKey id{db, {File::SMALL_LOG, 9, 9, next}};
+  constexpr uint32_t lock = 0x40000000u / 65536 + 1;
+  AppliedFile large{{true, 1, 2, 2}, 65536, lock + 1, lock};
+  expect(validPageJoin(prior, id, large), "counted the lock page");
+  --large.images;
+  expect(!validPageJoin(prior, id, large), "omitted a non-lock page");
 }
 
 void empty(kj::WaitScope& wait) {
@@ -143,11 +222,17 @@ void empty(kj::WaitScope& wait) {
     return post;
   };
   store.files[key(FileKey{db, {File::CUT, 1, 1, first}})] = {};
+  auto fresh = test::replayDatabase(store, db, wait);
+  auto initial = coldSize(fresh.history, {db, {File::CUT, 1, 1, first}}, first, size);
+  expect(!initial.through && initial.pageSize == size && initial.charge() == DatabaseCharge{0, 0},
+      "missing cut-backed empty size");
   auto written = append({File::SMALL_LOG, 1, 1, first}, before.database.checksum, std::string(size, 'A'));
   append({File::SMALL_LOG, 2, 9, first}, written, {});
   store.files[key(FileKey{db, {File::CUT, 10, 10, next, first}})] = {};
   auto image = test::replayDatabase(store, db, wait);
   expect(image.pages.empty() && image.pageSize == size, "truncation retained pages");
+  expect(image.history.boundary() && image.history.boundary()->sizeAt(db, first, image.history.plan().through) ==
+      image.pageSize && image.history.boundary()->pageCount == image.pages.size(), "wrong retained layout");
   LocalPosition position{next, image.history.plan().through, image.history.checksum()};
   auto cleared = recoverImage(position, image.pageSize, 0, pinned, std::move(before.sidecar));
   expect(cleared.database.through == 9 && cleared.database.checksum == emptySum &&
@@ -169,5 +254,6 @@ int main(int argc, char** argv) {
   kj::EventLoop loop;
   kj::WaitScope wait(loop);
   open(argv[1], wait);
+  batchBoundary();
   empty(wait);
 }

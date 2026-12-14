@@ -221,7 +221,7 @@ void laterTerm(const kj::Directory& dir) {
     std::ranges::sort(capture, {}, &ListedObject::key);
     return VerifiedHistory::resolve(scope, capture, [&](const FileKey& id, const ListedObject&) {
       expect(id.file != late, "late file at the cut was replayed");
-      return Verification{true, id.file.start - 1, id.file.end, id.file.end};
+      return AppliedFile{{true, id.file.start - 1, id.file.end, id.file.end}, 512, 1, 1};
     });
   };
   RecoveryJournal journal(dir, db, term);

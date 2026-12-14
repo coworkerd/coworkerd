@@ -206,6 +206,20 @@ void coverage() {
   }
 }
 
+void incompleteResize() {
+  std::vector<ListedObject> capture{listed(snapshot), listed(overlap)};
+  std::ranges::sort(capture, {}, &ListedObject::key);
+  auto result = VerifiedHistory::resolve(db, capture, [&](const FileKey& id, const ListedObject&) {
+    if (id.file == snapshot) return AppliedFile{{true, 0, 42, 42}, 512, 2, 2};
+    // A file-level verifier reports matching checksums even though this
+    // overlap supplied just one of the two new-size pages.
+    return AppliedFile{{true, 42, 43, 43}, 1024, 2, 1};
+  });
+  auto failure = std::get_if<ReadFailure>(&result);
+  expect(failure && failure->reason == ReadFailure::INVALID_FILE && failure->through == 2 &&
+      failure->file == overlap, "accepted a partial image at an overlapping join");
+}
+
 void repeatCapture() {
   // Irregular widths fill the compact record window. The final merged
   // file covers every small log, so only one file needs to be read.
@@ -222,7 +236,7 @@ void repeatCapture() {
   auto result = VerifiedHistory::resolve(db, capture, [&](const FileKey& id, const ListedObject&) {
     expect(id.file == merge, "lost the merge on a repeated planning pass");
     ++calls;
-    return Verification{true, 0, 42, 42};
+    return AppliedFile{{true, 0, 42, 42}, 512, 1, 1};
   });
   expect(calls == 1 && std::get<VerifiedHistory>(result).plan().through == end,
       "incomplete capture at the planning window");
@@ -234,5 +248,6 @@ int main() {
   kj::WaitScope wait(loop);
   replay(wait);
   coverage();
+  incompleteResize();
   repeatCapture();
 }

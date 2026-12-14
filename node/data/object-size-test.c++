@@ -226,6 +226,21 @@ void superseded(kj::WaitScope& wait) {
   }
 }
 
+void invalidated(kj::WaitScope& wait) {
+  Fixture f;
+  f.sizes.prepare().wait(wait);
+  f.sizes.invalidate();
+  expect(!f.sizes.prepared(root) && !f.sizes.prepared(hot), "evicted object retained growth authority");
+  auto gate = kj::newPromiseAndFulfiller<void>();
+  f.answer = [&] { return kj::mv(gate.promise); };
+  auto stale = f.sizes.prepare();
+  expect(!stale.poll(wait), "missing cold read");
+  f.sizes.invalidate();  // Transfer while the object is out of the local account.
+  gate.fulfiller->fulfill();
+  rejected([&] { stale.wait(wait); });
+  expect(f.installs == 1 && !f.sizes.prepared(hot), "transferred charge reinstalled");
+}
+
 void deletion(kj::WaitScope& wait) {
   Fixture f;
   f.sizes.prepare().wait(wait);
@@ -454,6 +469,7 @@ int main() {
   coldRoot(wait);
   pendingAndCancelled(wait);
   superseded(wait);
+  invalidated(wait);
   deletion(wait);
   incomplete(wait);
   shrink(wait);

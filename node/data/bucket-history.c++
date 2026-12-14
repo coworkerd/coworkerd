@@ -3,9 +3,14 @@
 #include <kj/debug.h>
 
 #include <algorithm>
+#include <bit>
 
 namespace coworkerd::data {
 namespace {
+
+bool validPageSize(uint32_t bytes) {
+  return bytes >= 512 && bytes <= 65536 && std::has_single_bit(bytes);
+}
 
 class BucketRules final: public ReadRules {
 public:
@@ -23,6 +28,31 @@ public:
 };
 
 }  // namespace
+
+uint32_t PageBoundary::sizeAt(const Database& db, Term expected, uint64_t position) const {
+  KJ_REQUIRE(database == db && term == expected && through && through == position &&
+      validPageSize(pageSize), "missing verified page size at this position");
+  return pageSize;
+}
+
+bool validPageJoin(const std::optional<PageBoundary>& previous, const FileKey& input,
+    const AppliedFile& image) {
+  const auto& file = input.file;
+  if (!validPageSize(image.pageSize) || file.kind == File::CUT || !file.start ||
+      file.start > file.end) return false;
+  if (previous) {
+    if (previous->database != input.database || !previous->term.generation || !previous->term.number ||
+        !previous->through || !validPageSize(previous->pageSize) ||
+        previous->through < file.start - 1 || previous->through >= file.end) return false;
+  } else if (file.start != 1) {
+    return false;
+  }
+  auto lock = 0x40000000u / image.pageSize + 1;
+  auto pages = image.pageCount - (image.pageCount >= lock);
+  if (image.images > pages) return false;
+  return image.images == pages ||
+      (previous && file.start > 1 && previous->pageSize == image.pageSize);
+}
 
 const ReadRules& bucketReadRules() {
   static const BucketRules rules;
@@ -52,6 +82,7 @@ std::variant<VerifiedHistory, ReadFailure> VerifiedHistory::resolve(
   if (auto failure = std::get_if<ReadFailure>(&result)) return *failure;
   auto& plan = std::get<ReadPlan>(result);
   uint64_t checksum = 0;
+  std::optional<PageBoundary> previousImage;
   auto failed = rules.verify(plan, [&](const File& file) {
     FileKey id{db, file};
     auto name = key(id);
@@ -59,11 +90,13 @@ std::variant<VerifiedHistory, ReadFailure> VerifiedHistory::resolve(
     KJ_REQUIRE(item != capture.end() && item->key == name && item->size &&
         ObjectStore::strongETag(item->etag), "missing pinned file");
     auto checked = apply(id, *item);
-    checksum = checked.actualAfterApply;
-    return checked;
+    if (!validPageJoin(previousImage, id, checked)) checked.checks.valid = false;
+    previousImage = PageBoundary{db, file.term, file.end, checked.pageSize, checked.pageCount};
+    checksum = checked.checks.actualAfterApply;
+    return checked.checks;
   });
   if (failed) return *failed;
-  return VerifiedHistory(std::move(db), std::move(plan), checksum);
+  return VerifiedHistory(std::move(db), std::move(plan), checksum, std::move(previousImage));
 }
 
 }  // namespace coworkerd::data

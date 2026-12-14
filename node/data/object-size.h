@@ -1,6 +1,6 @@
 #pragma once
 
-#include "keys.h"
+#include "bucket-history.h"
 
 #include <kj/async.h>
 #include <kj/debug.h>
@@ -51,6 +51,23 @@ struct DatabaseSize {
     return DatabaseCharge{bytes, largest};
   }
 };
+
+// Use after first open has resolved deletion and confirmed this exact cut.
+// A local suffix must be accounted separately through SizeHistory.
+inline DatabaseSize coldSize(const VerifiedHistory& history, const FileKey& answered, Term owner,
+    uint32_t initialPageSize) {
+  const auto& plan = history.plan();
+  const auto& cut = answered.file;
+  KJ_REQUIRE(answered.database == history.database() && cut.term == owner &&
+      !plan.cutChain.empty() && plan.cutChain.front() == cut && cut.start - 1 == plan.through,
+      "missing answered cut for the verified image");
+  auto& end = history.boundary();
+  KJ_REQUIRE((end ? end->through == plan.through : !plan.through), "unknown cold database layout");
+  DatabaseSize result{answered.database, owner, cut.start, plan.through,
+      end ? end->pageSize : initialPageSize, end ? end->pageCount : 0};
+  KJ_REQUIRE(result.charge().has_value(), "invalid cold database size");
+  return result;
+}
 
 // One stream in commit order. Start at a verified, settled position.
 // On restart reconstruct the suffix in order before enabling growth.
@@ -193,12 +210,16 @@ public:
     }
   }
 
-  // Call in the same turn as publishing a new binding, before its first
-  // reservation. The next prepare includes it even before registration.
-  void bindingChanged() {
+  // Invalidate the complete result on eviction or reassignment to the
+  // tenant ledger. A held scan must not reinstall a superseded total.
+  void invalidate() {
     accountingChanged();
     state->installed.clear();
   }
+
+  // Call before the new binding's first reservation, even if it has not
+  // reached the registry yet.
+  void bindingChanged() { invalidate(); }
 
   void deleting(const Database& db) {
     KJ_REQUIRE(db.object == state->object && db.number != 0);

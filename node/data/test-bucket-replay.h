@@ -86,8 +86,8 @@ Replay replayDatabase(Objects& objects, const Database& db, const ltx::Codec& co
         checksums[i] = sums.pageChecksum(i + 1, pages[i]);
       }
     }
-    return Verification{true, h.preChecksum, metadata.trailer.postChecksum,
-        sums.databaseChecksum(pageSize, checksums)};
+    return AppliedFile{{true, h.preChecksum, metadata.trailer.postChecksum,
+        sums.databaseChecksum(pageSize, checksums)}, pageSize, h.pageCount, changes.size()};
   };
   auto result = VerifiedHistory::resolve(db, listing, apply);
   if (auto failure = std::get_if<ReadFailure>(&result); failure && failure->reason == ReadFailure::GAP) {
