@@ -419,23 +419,39 @@ bool placed(const Object& object, const Shard& shard) {
   return object.namespaceId == shard.namespaceId && shardOf(object.objectId, 1024) == shard.number;
 }
 
+struct Position {
+  std::string holder;
+  Database database;
+  Term term;
+  uint64_t through;
+
+  bool covers(const Position& last) const {
+    return holder == last.holder && database == last.database && term == last.term && through == last.through;
+  }
+};
+
+struct Disk {
+  std::optional<Position> settlement;
+  bool closed = false, exposureRecorded = false;
+  // A complete admission journal (represented by its last entry)
+  // or an independently persisted upper bound for the same stream.
+  std::optional<Position> journal, bound;
+  bool incomplete = false;
+
+  bool ready(const Position& facet, const Position& root, const std::optional<FacetKey>& mark,
+      const std::optional<Position>& published) const {
+    const auto& admitted = journal ? journal : bound;
+    if (incomplete || !admitted || admitted->holder != facet.holder ||
+        admitted->database != facet.database || admitted->term != facet.term) return false;
+    if (!mark || !mark->deleted || mark->database != facet.database) return false;
+    if (!closed || !exposureRecorded || !settlement || !settlement->covers(*admitted)) return false;
+    return published && published->covers(root);
+  }
+};
+
 // The returning holder's adapter writes the release. Rebuild it from
 // durable evidence after a lost reply. The successor sees only the bucket.
 void restartedSoleHolder(kj::WaitScope& wait) {
-  struct Position {
-    std::string holder;
-    Database database;
-    Term term;
-    uint64_t through;
-
-    bool covers(const Position& last) const {
-      return holder == last.holder && database == last.database && term == last.term && through == last.through;
-    }
-  };
-  struct Disk {
-    std::optional<Position> settlement;
-    bool closed = false, exposureRecorded = false;
-  };
   struct Holder {
     Disk& disk;
     Bucket& bucket;
@@ -447,9 +463,7 @@ void restartedSoleHolder(kj::WaitScope& wait) {
     }
     bool release(const Position& facet, const Position& root, const std::optional<FacetKey>& mark,
         const std::optional<Position>& published) {
-      if (!mark || !mark->deleted || mark->database != facet.database) return false;
-      if (!disk.closed || !disk.exposureRecorded || !disk.settlement || !disk.settlement->covers(facet)) return false;
-      if (!published || !published->covers(root)) return false;
+      if (!disk.ready(facet, root, mark, published)) return false;
       return bucket.releases.insert(facet.term.number).second;
     }
   };
@@ -467,6 +481,7 @@ void restartedSoleHolder(kj::WaitScope& wait) {
   Position root{A.nodeId, {object, 0}, facet.term, 12};
   FacetKey mark{facet.database, true};
   Disk disk;
+  disk.journal = facet;
   {
     Holder first{disk, bucket};
     auto error = kj::runCatchingExceptions([&] { first.settleAndLoseReply(facet).wait(wait); });
@@ -524,6 +539,104 @@ void restartedSoleHolder(kj::WaitScope& wait) {
   Holder restarted{disk, bucket};
   check(restarted.release(facet, root, mark, root) && bucket.releases.contains(old.number) &&
       acquire().status == Takeover::OPEN && replies.asked.empty(), "complete handover did not unblock successor");
+}
+
+// Model both sources of admission evidence at the adapter boundary.
+// Only the local log knows whether the recovered evidence is complete.
+void restartDuringReclamation(kj::WaitScope& wait) {
+  struct Partner: PagedTermPartners {
+    Partner(): PagedTermPartners(placed) {}
+    std::optional<PartnerPage> page;
+    kj::Promise<std::optional<PartnerPage>> finishPage(
+        std::string, Shard, Term, Term, std::string) override {
+      co_return page;
+    }
+  };
+  // B is either the old owner's partner (and the new owner), or the
+  // returning sole holder whose release C needs. Both need the same proof.
+  for (bool vote : {false, true}) {
+    auto old = vote ? proposal(A, {"b"}) : proposal(B);
+    auto next = proposal(vote ? B : C, {}, &old);
+    Object object{SHARD.namespaceId, objectId('a')};
+    Position four{B.nodeId, {object, 7}, {WRITE_GENERATION, old.number}, 4};
+    auto five = four;
+    ++five.through;
+    Position root{B.nodeId, {object, 0}, four.term, 12};
+    FacetKey mark{four.database, true};
+
+    Disk disk;
+    disk.settlement = four;
+    disk.bound = four;
+    disk.journal = five;
+    disk.closed = disk.exposureRecorded = true;
+    // Crash while the newer admission is still in the journal, or
+    // after its independent bound is durable and the entry is gone.
+    for (bool reclaimed : {false, true}) {
+      if (reclaimed) {
+        disk.bound = disk.journal;
+        disk.journal.reset();
+      }
+      Bucket bucket;
+      bucket.seed(old);
+      Client successor(bucket);
+      auto attempt = [&](const Disk& recovered, FacetKey found, std::optional<Position> live, bool ready,
+                         const char* why) {
+        Partner partner;
+        // Only the stream identity is supplied. Recovery has to
+        // establish the position independently of the settlement.
+        Position stream{B.nodeId, four.database, four.term, 0};
+        if (recovered.ready(stream, root, found, live)) {
+          if (vote) partner.page = PartnerPage{B.nodeId, SHARD, four.term, {root.database}, {}};
+          else bucket.releases.insert(old.number);
+        }
+        size_t hints = 0;
+        auto sink = [&](Shard shard, Term term, std::vector<Database> databases) {
+          check(shard == SHARD && term.number == next.number && databases == std::vector{root.database},
+              "wrong restart hints");
+          ++hints;
+          return kj::READY_NOW;
+        };
+        auto result = takeOver(successor, partner, next, {next.owner}, sink).wait(wait);
+        check(bucket.releases.contains(old.number) == (!vote && ready) &&
+            result.received == (vote && ready ? 1u : 0u) && hints == result.received &&
+            result.status == (ready ? Takeover::OPEN : Takeover::WAITING) &&
+            bucket.starts.contains(next.number) == ready, why);
+      };
+      attempt(disk, mark, root, false, "settlement through four hid the fifth admission");
+      auto settled = disk;
+      settled.settlement = five;
+      auto missing = settled;
+      missing.journal.reset();
+      missing.bound.reset();
+      attempt(missing, mark, root, false, "settlement supplied its own admission bound");
+      auto incomplete = settled;
+      incomplete.incomplete = true;
+      attempt(incomplete, mark, root, false, "incomplete admission evidence counted");
+      // A foreign settlement and admission can agree with one
+      // another. Bind the pair to the requested stream as well.
+      auto foreign = [&](Position wrong, const char* why) {
+        auto other = settled;
+        (reclaimed ? other.bound : other.journal) = wrong;
+        other.settlement = wrong;
+        attempt(other, mark, root, false, why);
+      };
+      auto wrong = five;
+      wrong.holder = A.nodeId;
+      foreign(wrong, "evidence from another holder");
+      wrong = five;
+      wrong.database.number++;
+      foreign(wrong, "evidence from another database");
+      wrong = five;
+      wrong.term.number++;
+      foreign(wrong, "evidence from another term");
+      wrong = five;
+      wrong.term.generation++;
+      foreign(wrong, "evidence from another generation");
+      attempt(settled, FacetKey{{object, 8}, true}, root, false, "another mark covered the reclaimed facet");
+      attempt(settled, mark, {}, false, "missing live sibling after reclamation");
+      attempt(settled, mark, root, true, "complete evidence did not unblock handover");
+    }
+  }
 }
 
 struct Pages: PagedTermPartners {
@@ -2558,6 +2671,7 @@ int main() {
     walk(wait);
     soleHolder(wait);
     restartedSoleHolder(wait);
+    restartDuringReclamation(wait);
     paging(wait);
     changes(wait);
     numericTokens();

@@ -40,6 +40,10 @@ struct TermRecord {
 enum class Start { OPEN, VOID };
 // The owner gave up this term after meeting the handover obligations.
 // A successor can skip this term's partner round (§§6.1, 6.3).
+// For release, partner answers and drains after restart, verify the
+// admitted position independently of settlement for this holder,
+// database and term. Use the complete admission journal or a durable
+// upper bound. Report and withhold handover on incomplete evidence.
 struct Release {
   Shard shard;
   uint64_t number;
