@@ -655,11 +655,18 @@ struct TenantCatalog::State {
     if (!ownsHostname(*claim, *manifest)) co_return LookupError::NOT_FOUND;
     bool joined = pending.contains(id);
     auto result = co_await lookup(id, false, 0, claim, &paid, std::move(manifest));
-    // A joined ID load may have read its claims before this one existed.
-    // Its result is reusable only with the exact, still-current proof.
-    if (joined && std::holds_alternative<Tenant>(result) && !current(*claim))
-      result = co_await lookup(id, false, 0, claim, &paid);
-    if (std::holds_alternative<Tenant>(result) && !current(*claim)) co_return LookupError::NOT_FOUND;
+    // A joined ID load may predate the claim. Check the actual snapshot,
+    // not just the owner index. Eviction alone cannot turn an already
+    // verified request into a host miss. New facts fence this pending probe.
+    auto unverified = [&] {
+      auto tenant = std::get_if<Tenant>(&result);
+      if (!tenant) return false;
+      if ((residents.contains(id.value) || owners.contains(host)) && !current(*claim)) return true;
+      return !std::ranges::any_of((*tenant)->verified,
+          [&](const Claim& proof) { return sameClaim(proof, *claim); });
+    };
+    if (joined && unverified()) result = co_await lookup(id, false, 0, claim, &paid);
+    if (unverified()) co_return LookupError::NOT_FOUND;
     co_return result;
   }
 

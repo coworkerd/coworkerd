@@ -1768,6 +1768,30 @@ void publicationDuringMiss(kj::WaitScope& wait) {
   }
 }
 
+// Evict after publication at successive turns of the pending hostname
+// request. An already obtained proof must not turn into a cached miss.
+void evictDuringOwnerLookup(kj::WaitScope& wait) {
+  for (unsigned turns = 0; turns < 6; ++turns) {
+    Fixture f(wait);
+    auto& s = f.store;
+    s.route("default", "*", "/");
+    s.route("b", "site.test", "/");
+    f.start();
+    expect(f.get("b"), "b");
+    auto gate = s.delay("claim:site.test");
+    auto old = f.catalog.route("site.test", "/");
+    check(!old.poll(wait), "claim miss did not suspend");
+    s.put("b", 2).hostnames["site.test"] = {"new", 1};
+    s.claim("b", "site.test");
+    f.refresh(changed("b", 2));
+    for (unsigned turn = 0; turn < turns; ++turn) kj::evalLater([] {}).wait(wait);
+    f.catalog.evict();
+    gate->fulfill();
+    expect(old.wait(wait), "b", 2);
+    expect(f.route("site.test", "/"), "b", 2);
+  }
+}
+
 void releaseBeforeContent(kj::WaitScope& wait) {
   for (bool warm : {true, false}) {
     Fixture f(wait);
@@ -2010,6 +2034,7 @@ int main() {
 
   delayedProofs(wait);
   publicationDuringMiss(wait);
+  evictDuringOwnerLookup(wait);
   releaseBeforeContent(wait);
 
   coldBounds(wait);
