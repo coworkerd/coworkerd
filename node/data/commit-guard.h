@@ -146,6 +146,7 @@ public:
     size_t evictedObjects = 0;
     size_t trackedObjects = 0;
     uint64_t databaseTableTouches = 0;
+    uint64_t evictedDatabaseTableTouches = 0;
   };
 
   explicit GrowthAccount(GrowthLimits limits = {});

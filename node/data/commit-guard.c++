@@ -6,6 +6,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <string_view>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -86,8 +87,11 @@ struct CounterSlot {
   uint64_t evicted = 0;
   uint64_t reserved = 0;
   uint64_t activeHolds = 0;
+  std::unordered_set<Database, DatabaseHash> evictedDbs;
+  std::unordered_set<Object, ObjectHash> trackedObjects;
   bool empty() const noexcept {
-    return committed == 0 && evicted == 0 && reserved == 0 && activeHolds == 0;
+    return committed == 0 && evicted == 0 && reserved == 0 && activeHolds == 0 &&
+        evictedDbs.empty() && trackedObjects.empty();
   }
 };
 
@@ -119,93 +123,184 @@ struct TenantSlot {
   }
 };
 
-// Resident database table whose every lookup, insert, erase, and iterator step
-// is instrumented so no hidden scan over resident databases can bypass counting.
-class InstrumentedDatabaseTable {
+// Instrumented hash map whose every lookup, insert, erase, and iterator step
+// (including range-based `for` loops and increments on iterators returned by
+// `find()`) increments `touches`, so no hidden scan can bypass counting.
+template <typename Key, typename Value, typename Hash>
+class InstrumentedMap {
 public:
-  using Map = std::unordered_map<Database, DatabaseSlot, DatabaseHash>;
-  using RawIterator = Map::iterator;
-  using RawConstIterator = Map::const_iterator;
+  using Map = std::unordered_map<Key, Value, Hash>;
+
+  class Iterator {
+  public:
+    Iterator() noexcept = default;
+    typename Map::value_type& operator*() const noexcept { return *it; }
+    typename Map::value_type* operator->() const noexcept { return &*it; }
+    Iterator& operator++() noexcept {
+      if (touches) ++(*touches);
+      ++it;
+      return *this;
+    }
+    Iterator operator++(int) noexcept {
+      Iterator copy = *this;
+      ++(*this);
+      return copy;
+    }
+    bool operator==(const Iterator& other) const noexcept { return it == other.it; }
+    bool operator!=(const Iterator& other) const noexcept { return it != other.it; }
+
+  private:
+    friend class InstrumentedMap;
+    friend class ConstIterator;
+    Iterator(typename Map::iterator it, uint64_t* touches) noexcept : it(it), touches(touches) {}
+    typename Map::iterator it{};
+    uint64_t* touches = nullptr;
+  };
 
   class ConstIterator {
   public:
-    ConstIterator(RawConstIterator it, uint64_t* touches) noexcept : it(it), touches(touches) {}
-    const Map::value_type& operator*() const noexcept { return *it; }
-    const Map::value_type* operator->() const noexcept { return &*it; }
+    ConstIterator() noexcept = default;
+    ConstIterator(const Iterator& other) noexcept : it(other.it), touches(other.touches) {}
+    const typename Map::value_type& operator*() const noexcept { return *it; }
+    const typename Map::value_type* operator->() const noexcept { return &*it; }
     ConstIterator& operator++() noexcept {
-      ++(*touches);
+      if (touches) ++(*touches);
       ++it;
       return *this;
+    }
+    ConstIterator operator++(int) noexcept {
+      ConstIterator copy = *this;
+      ++(*this);
+      return copy;
     }
     bool operator==(const ConstIterator& other) const noexcept { return it == other.it; }
     bool operator!=(const ConstIterator& other) const noexcept { return it != other.it; }
 
   private:
-    RawConstIterator it;
-    uint64_t* touches;
+    friend class InstrumentedMap;
+    ConstIterator(typename Map::const_iterator it, uint64_t* touches) noexcept
+        : it(it), touches(touches) {}
+    typename Map::const_iterator it{};
+    uint64_t* touches = nullptr;
   };
 
-  RawIterator find(const Database& db) noexcept {
+  Iterator find(const Key& key) noexcept {
     ++touches;
-    return table.find(db);
+    return Iterator(table.find(key), &touches);
   }
 
-  RawConstIterator find(const Database& db) const noexcept {
+  ConstIterator find(const Key& key) const noexcept {
     ++touches;
-    return table.find(db);
+    return ConstIterator(table.find(key), &touches);
   }
 
-  RawIterator end() noexcept { return table.end(); }
-  RawConstIterator end() const noexcept { return table.end(); }
+  Iterator begin() noexcept {
+    if (!table.empty()) ++touches;
+    return Iterator(table.begin(), &touches);
+  }
+
+  Iterator end() noexcept { return Iterator(table.end(), &touches); }
 
   ConstIterator begin() const noexcept {
     if (!table.empty()) ++touches;
     return ConstIterator(table.begin(), &touches);
   }
 
-  ConstIterator cend() const noexcept { return ConstIterator(table.end(), &touches); }
+  ConstIterator end() const noexcept { return ConstIterator(table.end(), &touches); }
 
-  std::pair<RawIterator, bool> tryEmplace(const Database& db) {
+  ConstIterator cbegin() const noexcept { return begin(); }
+  ConstIterator cend() const noexcept { return end(); }
+
+  template <typename... Args>
+  std::pair<Iterator, bool> tryEmplace(const Key& key, Args&&... args) {
     ++touches;
-    return table.try_emplace(db);
+    auto [it, inserted] = table.try_emplace(key, std::forward<Args>(args)...);
+    return {Iterator(it, &touches), inserted};
   }
 
-  void setBytes(RawIterator it, uint64_t newBytes) noexcept {
+  Iterator erase(Iterator pos) noexcept {
+    ++touches;
+    return Iterator(table.erase(pos.it), &touches);
+  }
+
+  size_t size() const noexcept { return table.size(); }
+  bool empty() const noexcept { return table.empty(); }
+  uint64_t touchCount() const noexcept { return touches; }
+
+private:
+  Map table;
+  mutable uint64_t touches = 0;
+};
+
+class InstrumentedDatabaseTable {
+public:
+  using MapType = InstrumentedMap<Database, DatabaseSlot, DatabaseHash>;
+  using Iterator = MapType::Iterator;
+  using ConstIterator = MapType::ConstIterator;
+
+  static_assert(std::is_same_v<decltype(std::declval<MapType&>().begin()),
+      decltype(std::declval<MapType&>().end())>,
+      "range-based for must compile over InstrumentedMap");
+  static_assert(std::is_same_v<decltype(std::declval<const MapType&>().begin()),
+      decltype(std::declval<const MapType&>().end())>,
+      "const range-based for must compile over InstrumentedMap");
+
+  Iterator find(const Database& db) noexcept { return table.find(db); }
+  ConstIterator find(const Database& db) const noexcept { return table.find(db); }
+  Iterator begin() noexcept { return table.begin(); }
+  Iterator end() noexcept { return table.end(); }
+  ConstIterator begin() const noexcept { return table.begin(); }
+  ConstIterator end() const noexcept { return table.end(); }
+  ConstIterator cbegin() const noexcept { return table.cbegin(); }
+  ConstIterator cend() const noexcept { return table.cend(); }
+
+  std::pair<Iterator, bool> tryEmplace(const Database& db) { return table.tryEmplace(db); }
+
+  void setBytes(Iterator it, uint64_t newBytes) noexcept {
     const uint64_t oldBytes = it->second.bytes;
     if (oldBytes == 0 && newBytes > 0) ++nonZeroCount;
     else if (oldBytes > 0 && newBytes == 0) --nonZeroCount;
     it->second.bytes = newBytes;
   }
 
-  void erase(RawIterator it) noexcept {
-    ++touches;
+  Iterator erase(Iterator it) noexcept {
     if (it->second.bytes > 0) --nonZeroCount;
-    table.erase(it);
+    return table.erase(it);
   }
 
-  void eraseIfEmpty(RawIterator it) noexcept {
+  void eraseIfEmpty(Iterator it) noexcept {
     if (it != table.end() && it->second.empty()) {
-      erase(it);
+      (void)erase(it);
     }
   }
 
   size_t residentCount() const noexcept { return nonZeroCount; }
-  uint64_t touchCount() const noexcept { return touches; }
+  uint64_t touchCount() const noexcept { return table.touchCount(); }
 
 private:
-  Map table;
+  MapType table;
   size_t nonZeroCount = 0;
-  mutable uint64_t touches = 0;
 };
+
+using EvictedDatabaseTable = InstrumentedMap<Database, uint64_t, DatabaseHash>;
+static_assert(std::is_same_v<decltype(std::declval<EvictedDatabaseTable&>().begin()),
+    decltype(std::declval<EvictedDatabaseTable&>().end())>,
+    "range-based for must compile over EvictedDatabaseTable");
+static_assert(std::is_same_v<decltype(std::declval<const EvictedDatabaseTable&>().begin()),
+    decltype(std::declval<const EvictedDatabaseTable&>().end())>,
+    "const range-based for must compile over EvictedDatabaseTable");
 
 struct NoopGrowthHold final: GrowthHold {
   void commit() override {}
 };
 
+using StringSet = std::unordered_set<std::string, TransparentStringHash, std::equal_to<>>;
 using StringCounterMap =
     std::unordered_map<std::string, CounterSlot, TransparentStringHash, std::equal_to<>>;
 using StringStringMap =
     std::unordered_map<std::string, std::string, TransparentStringHash, std::equal_to<>>;
+using StringSetMap =
+    std::unordered_map<std::string, StringSet, TransparentStringHash, std::equal_to<>>;
 using StringTenantMap =
     std::unordered_map<std::string, TenantSlot, TransparentStringHash, std::equal_to<>>;
 
@@ -219,12 +314,13 @@ struct GrowthAccount::State {
   mutable std::mutex mutex;
   GrowthLimits limits;
   InstrumentedDatabaseTable databases;
-  std::unordered_map<Database, uint64_t, DatabaseHash> evictedDatabases;
+  EvictedDatabaseTable evictedDatabases;
   ObjectMap objects;
   size_t residentObjectCount = 0;
   size_t evictedObjectCount = 0;
   StringCounterMap namespaces;
   StringStringMap namespaceTenant;
+  StringSetMap tenantNamespaces;
   StringTenantMap tenants;
 
   // Non-allocating lookup returning a view into `namespaceTenant`.
@@ -265,16 +361,31 @@ struct GrowthAccount::State {
   void eraseObjectIfEmpty(ObjectMap::iterator it) noexcept {
     if (it == objects.end()) return;
     const bool keepVerified = tenantHasAbsorbedColdLocked(it->first.namespaceId);
-    if (it->second.empty(keepVerified)) objects.erase(it);
+    if (it->second.empty(keepVerified)) {
+      if (const auto nsIt = namespaces.find(it->first.namespaceId); nsIt != namespaces.end()) {
+        nsIt->second.trackedObjects.erase(it->first);
+      }
+      objects.erase(it);
+    }
   }
 
   void sweepEmptyVerifiedObjectsForTenantLocked(std::string_view tenant) noexcept {
-    for (auto it = objects.begin(); it != objects.end(); ) {
-      if (tenantOfLocked(it->first.namespaceId) == tenant && !it->second.hasActivity()) {
-        it = objects.erase(it);
-      } else {
-        ++it;
+    const auto tnsIt = tenantNamespaces.find(tenant);
+    if (tnsIt == tenantNamespaces.end()) return;
+    for (const auto& ns : tnsIt->second) {
+      const auto nsIt = namespaces.find(ns);
+      if (nsIt == namespaces.end()) continue;
+      auto& tracked = nsIt->second.trackedObjects;
+      for (auto oIt = tracked.begin(); oIt != tracked.end(); ) {
+        const auto objIt = objects.find(*oIt);
+        if (objIt == objects.end() || !objIt->second.hasActivity()) {
+          if (objIt != objects.end()) objects.erase(objIt);
+          oIt = tracked.erase(oIt);
+        } else {
+          ++oIt;
+        }
       }
+      eraseNamespaceIfEmpty(nsIt);
     }
   }
 
@@ -335,13 +446,14 @@ struct GrowthAccount::State {
     const auto evIt = evictedDatabases.find(database);
     if (evIt == evictedDatabases.end()) return 0;
     const uint64_t prior = evIt->second;
-    evictedDatabases.erase(evIt);
+    (void)evictedDatabases.erase(evIt);
 
     if (const auto objIt = objects.find(database.object); objIt != objects.end()) {
       setObjectEvicted(objIt->second, saturatingSub(objIt->second.evicted, prior));
       eraseObjectIfEmpty(objIt);
     }
     if (const auto nsIt = namespaces.find(database.object.namespaceId); nsIt != namespaces.end()) {
+      nsIt->second.evictedDbs.erase(database);
       nsIt->second.evicted = saturatingSub(nsIt->second.evicted, prior);
       eraseNamespaceIfEmpty(nsIt);
     }
@@ -358,7 +470,7 @@ struct GrowthAccount::State {
   // Prepares map entries before any durable commit so Hold::commit(), Hold::~Hold(),
   // ShrinkHold::commit(), and ShrinkHold::~ShrinkHold() never allocate.
   struct PreparedSlots {
-    InstrumentedDatabaseTable::RawIterator dbIt;
+    InstrumentedDatabaseTable::Iterator dbIt;
     ObjectMap::iterator objIt;
     StringCounterMap::iterator nsIt;
     StringTenantMap::iterator tenantIt;
@@ -373,13 +485,14 @@ struct GrowthAccount::State {
     }
     const bool tenantAbsorbed = tenantHasAbsorbedColdLocked(database.object.namespaceId);
 
-    InstrumentedDatabaseTable::RawIterator dbIt = databases.end();
+    InstrumentedDatabaseTable::Iterator dbIt = databases.end();
     auto objIt = objects.end();
     auto nsIt = namespaces.end();
     auto tenantIt = tenants.end();
     bool dbInserted = false;
     bool objInserted = false;
     bool nsInserted = false;
+    bool objIndexed = false;
     bool tenantInserted = false;
 
     try {
@@ -397,6 +510,9 @@ struct GrowthAccount::State {
       auto [nIt, nIns] = namespaces.try_emplace(database.object.namespaceId);
       nsIt = nIt;
       nsInserted = nIns;
+      if (objInserted) {
+        objIndexed = nsIt->second.trackedObjects.insert(database.object).second;
+      }
 
       if (bindTenant) {
         auto existing = tenants.find(tenant);
@@ -410,6 +526,7 @@ struct GrowthAccount::State {
       }
     } catch (...) {
       if (tenantInserted) eraseTenantIfEmpty(tenantIt);
+      if (objIndexed) nsIt->second.trackedObjects.erase(database.object);
       if (nsInserted) eraseNamespaceIfEmpty(nsIt);
       if (objInserted) {
         objIt->second.coldVerified = false;
@@ -460,7 +577,8 @@ struct GrowthAccount::State {
     // directly through the already-prepared slots (never invalidating `slots`).
     if (const auto evIt = evictedDatabases.find(database); evIt != evictedDatabases.end()) {
       const uint64_t priorEvicted = evIt->second;
-      evictedDatabases.erase(evIt);
+      (void)evictedDatabases.erase(evIt);
+      slots.nsIt->second.evictedDbs.erase(database);
       setObjectEvicted(slots.objIt->second, saturatingSub(slots.objIt->second.evicted, priorEvicted));
       slots.nsIt->second.evicted = saturatingSub(slots.nsIt->second.evicted, priorEvicted);
       if (slots.hasTenant) {
@@ -525,21 +643,24 @@ struct GrowthAccount::State {
     auto nsIt = namespaces.end();
     bool objInserted = false;
     bool nsInserted = false;
+    bool objIndexed = false;
     bool tenantInserted = false;
-    std::vector<std::pair<std::unordered_map<Database, uint64_t, DatabaseHash>::iterator, uint64_t>>
-        evictedEntries;
+    std::vector<std::pair<EvictedDatabaseTable::Iterator, uint64_t>> evictedEntries;
     evictedEntries.reserve(liveDatabases.size());
+    std::vector<Database> indexedEvictedDbs;
+    indexedEvictedDbs.reserve(liveDatabases.size());
 
     try {
       auto [oIt, oIns] = objects.try_emplace(object);
       objIt = oIt;
       objInserted = oIns;
 
-      if (totalBytes > 0) {
-        auto [nIt, nIns] = namespaces.try_emplace(object.namespaceId);
-        nsIt = nIt;
-        nsInserted = nIns;
+      auto [nIt, nIns] = namespaces.try_emplace(object.namespaceId);
+      nsIt = nIt;
+      nsInserted = nIns;
+      objIndexed = nsIt->second.trackedObjects.insert(object).second;
 
+      if (totalBytes > 0) {
         if (tIt == tenants.end()) {
           auto [newTIt, tIns] = tenants.try_emplace(std::string(tenant));
           tIt = newTIt;
@@ -547,16 +668,22 @@ struct GrowthAccount::State {
         }
         for (const auto& [dbNum, bytes] : liveDatabases) {
           if (bytes == 0) continue;
-          auto [evIt, evIns] = evictedDatabases.try_emplace(Database{object, dbNum}, 0);
+          const Database db{object, dbNum};
+          auto [evIt, evIns] = evictedDatabases.tryEmplace(db, 0);
           if (!evIns) {
             throw std::logic_error("database already present in evicted table during cold restore");
           }
           evictedEntries.emplace_back(evIt, bytes);
+          if (nsIt->second.evictedDbs.insert(db).second) {
+            indexedEvictedDbs.push_back(db);
+          }
         }
       }
     } catch (...) {
-      for (const auto& [evIt, _] : evictedEntries) evictedDatabases.erase(evIt);
+      for (const auto& db : indexedEvictedDbs) nsIt->second.evictedDbs.erase(db);
+      for (const auto& [evIt, _] : evictedEntries) (void)evictedDatabases.erase(evIt);
       if (tenantInserted) eraseTenantIfEmpty(tIt);
+      if (objIndexed) nsIt->second.trackedObjects.erase(object);
       if (nsInserted) eraseNamespaceIfEmpty(nsIt);
       if (objInserted) {
         objIt->second.coldVerified = false;
@@ -582,6 +709,7 @@ struct GrowthAccount::State {
       }
     } else if (!tenantHasAbsorbedColdLocked(object.namespaceId)) {
       eraseObjectIfEmpty(objIt);
+      eraseNamespaceIfEmpty(nsIt);
     }
   }
 
@@ -949,24 +1077,33 @@ void GrowthAccount::bindNamespace(std::string namespaceId, std::string tenant) {
   }
 
   // O(1) expected-time transfer of resident committed, evicted cold, reserved,
-  // and pinned hold counters for this namespace — zero touches on state->databases.
-  CounterSlot nsSlot{};
+  // and pinned hold counters for this namespace — zero touches on state->databases
+  // or state->evictedDatabases.
+  uint64_t nsCommitted = 0, nsEvicted = 0, nsReserved = 0, nsActiveHolds = 0;
   if (const auto nsIt = state->namespaces.find(namespaceId); nsIt != state->namespaces.end()) {
-    nsSlot = nsIt->second;
+    nsCommitted = nsIt->second.committed;
+    nsEvicted = nsIt->second.evicted;
+    nsReserved = nsIt->second.reserved;
+    nsActiveHolds = nsIt->second.activeHolds;
   }
 
   auto [tIt, tInserted] = state->tenants.try_emplace(tenant);
+  auto [tnsIt, tnsInserted] = state->tenantNamespaces.try_emplace(tenant);
+  bool tnsEntryInserted = false;
   try {
+    tnsEntryInserted = tnsIt->second.insert(namespaceId).second;
     state->namespaceTenant.emplace(std::move(namespaceId), std::move(tenant));
   } catch (...) {
+    if (tnsEntryInserted) tnsIt->second.erase(namespaceId);
+    if (tnsInserted && tnsIt->second.empty()) state->tenantNamespaces.erase(tnsIt);
     if (tInserted) state->eraseTenantIfEmpty(tIt);
     throw;
   }
 
-  tIt->second.committed = saturatingAdd(tIt->second.committed, nsSlot.committed);
-  tIt->second.evicted = saturatingAdd(tIt->second.evicted, nsSlot.evicted);
-  tIt->second.reserved = saturatingAdd(tIt->second.reserved, nsSlot.reserved);
-  tIt->second.activeHolds += nsSlot.activeHolds;
+  tIt->second.committed = saturatingAdd(tIt->second.committed, nsCommitted);
+  tIt->second.evicted = saturatingAdd(tIt->second.evicted, nsEvicted);
+  tIt->second.reserved = saturatingAdd(tIt->second.reserved, nsReserved);
+  tIt->second.activeHolds += nsActiveHolds;
   state->eraseTenantIfEmpty(tIt);
 }
 
@@ -1015,10 +1152,18 @@ void GrowthAccount::evictDatabase(const Database& database) {
     return;
   }
 
-  // Insert/update exact per-database evicted charge BEFORE mutating resident
-  // counters so allocation failure leaves state completely intact.
-  auto [evIt, evInserted] = state->evictedDatabases.try_emplace(database, 0);
-  (void)evInserted;
+  // Insert/update exact per-database evicted charge and per-namespace index
+  // BEFORE mutating resident counters so allocation failure leaves state intact.
+  const auto nsIt = state->namespaces.find(database.object.namespaceId);
+  auto [evIt, evInserted] = state->evictedDatabases.tryEmplace(database, 0);
+  if (nsIt != state->namespaces.end()) {
+    try {
+      nsIt->second.evictedDbs.insert(database);
+    } catch (...) {
+      if (evInserted) (void)state->evictedDatabases.erase(evIt);
+      throw;
+    }
+  }
 
   // All remaining updates are strictly noexcept!
   evIt->second = saturatingAdd(evIt->second, bytes);
@@ -1029,7 +1174,7 @@ void GrowthAccount::evictDatabase(const Database& database) {
     state->setObjectCommitted(objIt->second, saturatingSub(objIt->second.committed, bytes));
     state->setObjectEvicted(objIt->second, saturatingAdd(objIt->second.evicted, bytes));
   }
-  if (const auto nsIt = state->namespaces.find(database.object.namespaceId); nsIt != state->namespaces.end()) {
+  if (nsIt != state->namespaces.end()) {
     nsIt->second.committed = saturatingSub(nsIt->second.committed, bytes);
     nsIt->second.evicted = saturatingAdd(nsIt->second.evicted, bytes);
   }
@@ -1052,42 +1197,55 @@ void GrowthAccount::reopenEvictedDatabase(const Database& database, uint64_t byt
 void GrowthAccount::absorbIdleColdObjects(const std::string& tenant) {
   std::lock_guard guard(state->mutex);
   const auto tIt = state->tenants.find(tenant);
-  if (tIt == state->tenants.end()) return;
+  const auto tnsIt = state->tenantNamespaces.find(tenant);
+  if (tIt == state->tenants.end() || tnsIt == state->tenantNamespaces.end()) return;
 
-  for (auto it = state->evictedDatabases.begin(); it != state->evictedDatabases.end(); ) {
-    const Database& db = it->first;
-    if (state->tenantOfLocked(db.object.namespaceId) != tenant) {
-      ++it;
-      continue;
-    }
-    const auto objIt = state->objects.find(db.object);
-    // Never fold an object that still has resident siblings or active growth/shrink holds!
-    if (objIt != state->objects.end() &&
-        (objIt->second.committed > 0 || objIt->second.reserved > 0 || objIt->second.activeHolds > 0)) {
-      ++it;
-      continue;
+  // Visit ONLY this tenant's bound namespaces' evicted databases and tracked
+  // objects — zero scan of unrelated tenants under the shared admission mutex.
+  for (const auto& ns : tnsIt->second) {
+    const auto nsIt = state->namespaces.find(ns);
+    if (nsIt == state->namespaces.end()) continue;
+
+    auto& evSet = nsIt->second.evictedDbs;
+    for (auto setIt = evSet.begin(); setIt != evSet.end(); ) {
+      const Database& db = *setIt;
+      const auto objIt = state->objects.find(db.object);
+      // Never fold an object that still has resident siblings or active growth/shrink holds!
+      if (objIt != state->objects.end() &&
+          (objIt->second.committed > 0 || objIt->second.reserved > 0 || objIt->second.activeHolds > 0)) {
+        ++setIt;
+        continue;
+      }
+
+      const auto evIt = state->evictedDatabases.find(db);
+      if (evIt != state->evictedDatabases.end()) {
+        const uint64_t bytes = evIt->second;
+        (void)state->evictedDatabases.erase(evIt);
+        if (objIt != state->objects.end()) {
+          state->setObjectEvicted(objIt->second, saturatingSub(objIt->second.evicted, bytes));
+        }
+        nsIt->second.evicted = saturatingSub(nsIt->second.evicted, bytes);
+        tIt->second.evicted = saturatingSub(tIt->second.evicted, bytes);
+        // Fold into dedicated `absorbedCold` (NEVER into `remote`), so periodic
+        // setRemoteTenantBytes() refreshes can never wipe out absorbed local usage.
+        tIt->second.absorbedCold = saturatingAdd(tIt->second.absorbedCold, bytes);
+      }
+      setIt = evSet.erase(setIt);
     }
 
-    const auto nsIt = state->namespaces.find(db.object.namespaceId);
-    const uint64_t bytes = it->second;
-    it = state->evictedDatabases.erase(it);
-
-    if (objIt != state->objects.end()) {
-      state->setObjectEvicted(objIt->second, saturatingSub(objIt->second.evicted, bytes));
+    auto& tracked = nsIt->second.trackedObjects;
+    for (auto oIt = tracked.begin(); oIt != tracked.end(); ) {
+      const auto objIt = state->objects.find(*oIt);
+      if (objIt == state->objects.end() || !objIt->second.hasActivity()) {
+        if (objIt != state->objects.end()) state->objects.erase(objIt);
+        oIt = tracked.erase(oIt);
+      } else {
+        ++oIt;
+      }
     }
-    if (nsIt != state->namespaces.end()) {
-      nsIt->second.evicted = saturatingSub(nsIt->second.evicted, bytes);
-      state->eraseNamespaceIfEmpty(nsIt);
-    }
-    tIt->second.evicted = saturatingSub(tIt->second.evicted, bytes);
-    // Fold into dedicated `absorbedCold` (NEVER into `remote`), so periodic
-    // setRemoteTenantBytes() refreshes can never wipe out absorbed local usage.
-    tIt->second.absorbedCold = saturatingAdd(tIt->second.absorbedCold, bytes);
+    state->eraseNamespaceIfEmpty(nsIt);
   }
 
-  // Sweep all idle objects of `tenant` (including newly emptied absorbed objects
-  // and empty verified-object tombstones) so `objects` stays strictly bounded.
-  state->sweepEmptyVerifiedObjectsForTenantLocked(tenant);
   state->eraseTenantIfEmpty(tIt);
 }
 
@@ -1152,6 +1310,7 @@ GrowthAccount::Stats GrowthAccount::stats() const {
     .evictedObjects = state->evictedObjectCount,
     .trackedObjects = state->objects.size(),
     .databaseTableTouches = state->databases.touchCount(),
+    .evictedDatabaseTableTouches = state->evictedDatabases.touchCount(),
   };
 }
 

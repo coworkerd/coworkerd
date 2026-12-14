@@ -771,32 +771,58 @@ void testLateNamespaceBindingAndO1BindIsolation() {
     KJ_REQUIRE(account.available(db2).tenantBytesFree == 0);
   }
 
-  // 2. O(1) bindNamespace isolation: populate tenant A with 20,000 resident databases,
-  //    bind 500 fresh empty namespaces for tenant B while a concurrent thread admits
-  //    tenant B writes, proving O(1) lookup with zero unrelated database scan.
+  // 2. Items 4 & 22: O(1) bindNamespace isolation across BOTH resident AND evicted tables,
+  //    plus per-tenant absorbIdleColdObjects isolation: populate tenant A with 10,000 resident
+  //    AND 10,000 evicted databases, bind 500 empty namespaces for tenant B (asserting ZERO
+  //    touches on BOTH resident and evicted tables), then absorb tenant B's 1 evicted database
+  //    without scanning tenant A's 10,000 evicted databases!
   {
     GrowthAccount account({.objectBytes = 100 * PAGE, .recordLimit = 64 * 1024});
     account.bindNamespace("ns-a", "tenant-a");
-    for (uint32_t i = 0; i < 20000; ++i) {
-      account.setDatabaseBytes(makeDb("ns-a", "obj-" + std::to_string(i), 0), PAGE);
+    for (uint32_t i = 0; i < 10000; ++i) {
+      account.setDatabaseBytes(makeDb("ns-a", "res-" + std::to_string(i), 0), PAGE);
+    }
+    for (uint32_t i = 0; i < 10000; ++i) {
+      const Database evDb = makeDb("ns-a", "ev-" + std::to_string(i), 0);
+      account.setDatabaseBytes(evDb, PAGE);
+      account.evictDatabase(evDb);
     }
     KJ_REQUIRE(account.localTenantBytes("tenant-a") == 20000ull * PAGE);
-    KJ_REQUIRE(account.stats().residentDatabases == 20000);
-    const uint64_t touchesBeforeBind = account.stats().databaseTableTouches;
-    KJ_REQUIRE(touchesBeforeBind >= 20000);
+    KJ_REQUIRE(account.stats().residentDatabases == 10000);
+    KJ_REQUIRE(account.stats().evictedDatabases == 10000);
+    const uint64_t residentTouchesBeforeBind = account.stats().databaseTableTouches;
+    const uint64_t evictedTouchesBeforeBind = account.stats().evictedDatabaseTableTouches;
+    KJ_REQUIRE(residentTouchesBeforeBind >= 20000);
+    KJ_REQUIRE(evictedTouchesBeforeBind >= 10000);
 
-    // Binding 500 empty namespaces must perform ZERO touches on the database table.
+    // Binding 500 empty namespaces must perform ZERO touches on BOTH resident AND evicted tables.
     for (uint32_t j = 0; j < 500; ++j) {
       account.bindNamespace("ns-b-empty-" + std::to_string(j), "tenant-b");
     }
-    KJ_REQUIRE(account.stats().databaseTableTouches == touchesBeforeBind,
-        "binding empty namespaces must visit zero unrelated databases");
+    KJ_REQUIRE(account.stats().databaseTableTouches == residentTouchesBeforeBind,
+        "binding empty namespaces must visit zero resident databases");
+    KJ_REQUIRE(account.stats().evictedDatabaseTableTouches == evictedTouchesBeforeBind,
+        "binding empty namespaces must visit zero evicted databases");
 
     account.bindNamespace("ns-b-live", "tenant-b");
     account.setTenantQuota("tenant-b", 1000 * PAGE);
+    // Item 22: absorbing tenant-b's 1 evicted DB must NOT scan tenant-a's 10,000 evicted DBs!
+    const Database dbBEv = makeDb("ns-b-live", "obj-b-ev", 0);
+    account.setDatabaseBytes(dbBEv, PAGE);
+    account.evictDatabase(dbBEv);
+    const uint64_t evTouchesBeforeAbsorbB = account.stats().evictedDatabaseTableTouches;
+    account.absorbIdleColdObjects("tenant-b");
+    const uint64_t absorbTouches = account.stats().evictedDatabaseTableTouches - evTouchesBeforeAbsorbB;
+    KJ_REQUIRE(absorbTouches <= 4,
+        "absorbing tenant B must visit only tenant B's evicted entries, not tenant A's 10,000",
+        absorbTouches);
+    KJ_REQUIRE(account.absorbedColdTenantBytes("tenant-b") == PAGE);
+    KJ_REQUIRE(account.stats().evictedDatabases == 10000, "tenant A's 10,000 evicted DBs remain intact");
+
     FakeNodeUpload nodeUpload(64 * 1024);
     FakePendingAdmission admB(defaultPendingLimits(5000), nodeUpload);
     const Database dbB = makeDb("ns-b-live", "obj-b", 0);
+    account.loadVerifiedObject(dbB.object, {});
 
     std::thread binder([&]() {
       for (uint32_t j = 0; j < 500; ++j) {
@@ -814,7 +840,7 @@ void testLateNamespaceBindingAndO1BindIsolation() {
       KJ_REQUIRE(std::holds_alternative<ReservedCommit>(res));
     }
     binder.join();
-    KJ_REQUIRE(account.stats().residentDatabases == 20000);
+    KJ_REQUIRE(account.stats().residentDatabases == 10000);
     KJ_REQUIRE(account.reservedTenantBytes("tenant-b") == 0);
   }
 }
@@ -1135,6 +1161,9 @@ void testGrowthAccountLocalVsEstimatedEvictionAndLimits() {
     account.evictDatabase(root);
 
     // Active shrink-to-0 / reset hold must pin the object so absorption skips it!
+    // (a) Rollback leaves root evicted at 1 page; (b) Item 20 exact scenario at
+    // 1-page tenant quota: A reserves reset of evicted 1-page DB, absorption runs,
+    // A commits reset -> B immediately sees exact 1 page free and can commit!
     {
       auto resetHold = account.holdFinalBytes(root, 0);
       account.absorbIdleColdObjects("tenant-abs-obj");
@@ -1142,6 +1171,27 @@ void testGrowthAccountLocalVsEstimatedEvictionAndLimits() {
           "active reset hold (finalBytes == 0) must prevent absorbing cold object");
       KJ_REQUIRE(account.stats().evictedDatabases == 1);
       resetHold.reset();  // Roll back reset -> root remains 1 evicted page.
+    }
+    {
+      GrowthAccount resetAcc({.objectBytes = 4 * PAGE, .recordLimit = 64 * 1024});
+      resetAcc.bindNamespace("ns-rst", "tenant-rst");
+      resetAcc.setTenantQuota("tenant-rst", PAGE);
+      const Database dbA = makeDb("ns-rst", "obj-a", 0);
+      const Database dbB = makeDb("ns-rst", "obj-b", 0);
+      resetAcc.setDatabaseBytes(dbA, PAGE);
+      resetAcc.evictDatabase(dbA);
+
+      auto resetHold = resetAcc.holdFinalBytes(dbA, 0);
+      resetAcc.absorbIdleColdObjects("tenant-rst");
+      KJ_REQUIRE(resetAcc.absorbedColdTenantBytes("tenant-rst") == 0);
+      resetHold->commit();
+      KJ_REQUIRE(resetAcc.localTenantBytes("tenant-rst") == 0);
+      KJ_REQUIRE(resetAcc.available(dbB).tenantBytesFree == PAGE,
+          "after committing pinned reset, B must immediately see freed tenant quota");
+      auto holdB = resetAcc.hold(dbB, PAGE);
+      KJ_REQUIRE(std::holds_alternative<std::unique_ptr<GrowthHold>>(holdB));
+      std::get<std::unique_ptr<GrowthHold>>(holdB)->commit();
+      KJ_REQUIRE(resetAcc.localTenantBytes("tenant-rst") == PAGE);
     }
 
     // Now root is truly idle -> absorb clears per-DB and per-object tables!
@@ -1292,20 +1342,39 @@ void testGrowthAccountLocalVsEstimatedEvictionAndLimits() {
     KJ_REQUIRE(account.stats().evictedDatabases == 0 && account.stats().trackedObjects == 0);
   }
 
-  //    (c) Bounded tables WITH absorbed-case exact settlement across 2,000 cold objects (Item 21):
+  //    (c) Bounded tables WITH intermediate bounds, exact headroom, and reopening
+  //        after absorption across 2,000 cold objects (Item 21):
   {
+    constexpr uint32_t BATCH = 16;
     GrowthAccount account({.objectBytes = 10 * PAGE, .recordLimit = 64 * 1024});
     account.bindNamespace("ns-cold", "tenant-cold");
     account.setTenantQuota("tenant-cold", 2000ull * PAGE);
+    const Database probe = makeDb("ns-cold", "probe-empty", 0);
+
     for (uint32_t i = 0; i < 2000; ++i) {
       const Database cold = makeDb("ns-cold", "cold-obj-" + std::to_string(i), 0);
+      account.loadVerifiedObject(cold.object, {});
       account.setDatabaseBytes(cold, PAGE);
       account.evictDatabase(cold);
-    }
-    KJ_REQUIRE(account.stats().residentDatabases == 0 && account.stats().residentObjects == 0);
-    KJ_REQUIRE(account.localTenantBytes("tenant-cold") == 2000ull * PAGE);
 
-    account.absorbIdleColdObjects("tenant-cold");
+      if ((i + 1) % BATCH == 0) {
+        account.absorbIdleColdObjects("tenant-cold");
+      }
+
+      const auto mid = account.stats();
+      const uint64_t expectedUsed = uint64_t{i + 1} * PAGE;
+      const uint64_t expectedFree = uint64_t{2000 - (i + 1)} * PAGE;
+      KJ_REQUIRE(mid.residentDatabases == 0 && mid.residentObjects == 0);
+      KJ_REQUIRE(mid.evictedDatabases <= BATCH && mid.evictedObjects <= BATCH &&
+          mid.trackedObjects <= BATCH,
+          "intermediate maps must stay bounded throughout 2,000 evictions", mid.trackedObjects);
+      KJ_REQUIRE(account.localTenantBytes("tenant-cold") == expectedUsed,
+          "exact tenant total at every step without overcharge");
+      KJ_REQUIRE(account.available(probe).tenantBytesFree == expectedFree,
+          "exact remaining tenant headroom at every step");
+    }
+
+    // 2000 is divisible by 16 -> final absorption already ran; verify all tables are empty!
     auto st = account.stats();
     KJ_REQUIRE(st.residentDatabases == 0 && st.residentObjects == 0 &&
         st.evictedDatabases == 0 && st.evictedObjects == 0 && st.trackedObjects == 0,
@@ -1701,32 +1770,42 @@ void testExhaustiveInterleavingsDFS() {
   // Witness 1 (original review item 6):
   // Reserve F0 (+1), Reserve F1 (+2), Commit F1 (-2), Reserve B (+3), Commit B (-3), Commit F0 (-1).
   const std::vector<int> witnessPrefix = {1, 2, -2, 3, -3, -1};
-  // Witness 2 (re-review item 6, 2-page tenant quota):
+  // Witness 2 (2-page tenant-limit regime):
   // Reserve Rollback (+4), Reserve F1 (+2), Refuse B (+3), Rollback (-4),
   // Retry B (+3), Commit B (-3), Commit F1 (-2)!
-  const std::vector<int> retryWitnessPrefix = {4, 2, 3, -4, 3, -3, -2};
+  const std::vector<int> retryWitnessBPrefix = {4, 2, 3, -4, 3, -3, -2};
+  // Witness 3 (Item 6, 2-page tenant-limit regime with committing actor 4):
+  // Reserve Rollback (+4), Reserve B (+3), Refuse Actor 4 (+5), Rollback (-4),
+  // Retry Actor 4 (+5), Commit Actor 4 (-5) (then post-commit cancel leaves page durable)!
+  const std::vector<int> retryWitnessActor4Prefix = {4, 3, 5, -4, 5, -5};
   bool sawWitnessOrder = false;
-  bool sawRetryWitnessOrder = false;
+  bool sawTenantRetryWitnessB = false;
+  bool sawTenantRetryWitnessActor4 = false;
   uint64_t totalSchedules = 0;
 
   for (size_t regimeIdx = 0; regimeIdx < regimes.size(); ++regimeIdx) {
     const auto& regime = regimes[regimeIdx];
+    const bool isTenantLimitRegime = (regimeIdx == 1);
     for (const bool cancelPreCommit : {true, false}) {
       // Enumerate all legal interleavings of 5 actors where initial reserve,
-      // independent retry after refusal once model headroom frees, and completion
-      // are all first-class DFS events!
+      // independent retry after refusal for EVERY committing actor (including
+      // actor 4 when !cancelPreCommit!) once model headroom frees, and
+      // completion are all first-class DFS events!
       enum class OpState : uint8_t { INIT, HELD, REFUSED, RETRIED_HELD, DONE };
 
       struct DfsRunner {
         const Regime& regime;
+        bool isTenantLimitRegime;
         bool cancelPreCommit;
         const Database& f0;
         const Database& f1;
         const Database& objB;
         const std::vector<int>& witnessPrefix;
-        const std::vector<int>& retryWitnessPrefix;
+        const std::vector<int>& retryWitnessBPrefix;
+        const std::vector<int>& retryWitnessActor4Prefix;
         bool& sawWitnessOrder;
-        bool& sawRetryWitnessOrder;
+        bool& sawTenantRetryWitnessB;
+        bool& sawTenantRetryWitnessActor4;
         uint64_t& totalSchedules;
         std::vector<int> trace;
 
@@ -1736,13 +1815,17 @@ void testExhaustiveInterleavingsDFS() {
           return 2;                          // B
         }
 
+        bool actorCommits(int op) const {
+          return (op <= 2) || (op == 4 && !cancelPreCommit);
+        }
+
         // Exact model-derived headroom predicate for actor `op` in `states`.
         bool canFitNext(const std::array<OpState, 5>& states, int op) const {
           uint64_t objAUsed = 0, objBUsed = 0, tenantUsed = 0, nodeUsed = 0;
           std::array<uint64_t, 3> streamBytes = {0, 0, 0};
           std::array<uint64_t, 3> streamCount = {0, 0, 0};
           for (int i = 0; i < 5; ++i) {
-            const bool commits = (i <= 2) || (i == 4 && !cancelPreCommit);
+            const bool commits = actorCommits(i);
             const bool holdsResources =
                 (states[i] == OpState::HELD) || (states[i] == OpState::RETRIED_HELD) ||
                 (states[i] == OpState::DONE && commits);
@@ -1776,8 +1859,9 @@ void testExhaustiveInterleavingsDFS() {
               trace.push_back(op + 1);
               runAndBranch(nextStates);
               trace.pop_back();
-            } else if (states[op] == OpState::REFUSED && op <= 2 && canFitNext(states, op)) {
-              // Independent retry event for a refused committing actor once model headroom frees!
+            } else if (states[op] == OpState::REFUSED && actorCommits(op) && canFitNext(states, op)) {
+              // Independent retry event for EVERY refused committing actor (0, 1, 2, and
+              // actor 4 when !cancelPreCommit) once model headroom frees!
               anyAction = true;
               auto nextStates = states;
               nextStates[op] = OpState::RETRIED_HELD;
@@ -1800,9 +1884,14 @@ void testExhaustiveInterleavingsDFS() {
                 std::equal(witnessPrefix.begin(), witnessPrefix.end(), trace.begin())) {
               sawWitnessOrder = true;
             }
-            if (trace.size() >= retryWitnessPrefix.size() &&
-                std::equal(retryWitnessPrefix.begin(), retryWitnessPrefix.end(), trace.begin())) {
-              sawRetryWitnessOrder = true;
+            if (isTenantLimitRegime && trace.size() >= retryWitnessBPrefix.size() &&
+                std::equal(retryWitnessBPrefix.begin(), retryWitnessBPrefix.end(), trace.begin())) {
+              sawTenantRetryWitnessB = true;
+            }
+            if (isTenantLimitRegime && !cancelPreCommit &&
+                trace.size() >= retryWitnessActor4Prefix.size() &&
+                std::equal(retryWitnessActor4Prefix.begin(), retryWitnessActor4Prefix.end(), trace.begin())) {
+              sawTenantRetryWitnessActor4 = true;
             }
             verifyTrace(states);
           }
@@ -1914,15 +2003,19 @@ void testExhaustiveInterleavingsDFS() {
         }
       };
 
-      DfsRunner runner{regime, cancelPreCommit, f0, f1, objB, witnessPrefix, retryWitnessPrefix,
-          sawWitnessOrder, sawRetryWitnessOrder, totalSchedules, {}};
+      DfsRunner runner{regime, isTenantLimitRegime, cancelPreCommit, f0, f1, objB,
+          witnessPrefix, retryWitnessBPrefix, retryWitnessActor4Prefix,
+          sawWitnessOrder, sawTenantRetryWitnessB, sawTenantRetryWitnessActor4,
+          totalSchedules, {}};
       runner.runAndBranch({OpState::INIT, OpState::INIT, OpState::INIT, OpState::INIT, OpState::INIT});
     }
   }
 
   KJ_REQUIRE(sawWitnessOrder, "exhaustive DFS must visit Reserve F0, Reserve F1, Commit F1, Reserve B, Commit B, Commit F0");
-  KJ_REQUIRE(sawRetryWitnessOrder,
-      "exhaustive DFS must visit Reserve Rollback, Reserve F1, Refuse B, Rollback, Retry B, Commit B, Commit F1");
+  KJ_REQUIRE(sawTenantRetryWitnessB,
+      "tenant-limit regime DFS must visit Reserve Rollback, Reserve F1, Refuse B, Rollback, Retry B, Commit B, Commit F1");
+  KJ_REQUIRE(sawTenantRetryWitnessActor4,
+      "tenant-limit regime DFS must visit Reserve Rollback, Reserve B, Refuse Actor 4, Rollback, Retry Actor 4, Commit Actor 4");
   KJ_REQUIRE(totalSchedules > 10000, "exhaustive DFS must explore full legal schedule space", totalSchedules);
 }
 
