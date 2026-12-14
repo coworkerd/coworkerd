@@ -2271,7 +2271,7 @@ struct Settlement final : DeletionRecovery {
   std::string order;
   bool loseReply = false, delay = false;
   std::vector<Disk::Gate> gates, borrows;
-  bool borrowed = false;
+  bool borrowed = false, failRead = false;
 
   explicit Settlement(DeletedStream expected): expected(expected) {}
   kj::Promise<void> fence(DeletedStream stream) override {
@@ -2285,6 +2285,7 @@ struct Settlement final : DeletionRecovery {
   kj::Promise<DeletionProof> prove(DeletedStream stream) override {
     KJ_REQUIRE(stream == expected && order.ends_with('F') && !borrowed);
     order += 'P';
+    if (failRead) return KJ_EXCEPTION(DISCONNECTED, "mark read failed");
     if (!persisted) return DeletionProof(observed);
     KJ_REQUIRE(persisted->stream == stream);
     return DeletionProof(persisted->proof);
@@ -2300,6 +2301,57 @@ struct Settlement final : DeletionRecovery {
     return kj::mv(pair.promise);
   }
 };
+
+void coverageDuringDeletion(kj::WaitScope& wait) {
+  Database other = root;
+  other.object.namespaceId.assign(64, 'c');
+  enum Outcome { ABSENT, LOOKUP_ERROR, CANCEL_FENCE };
+  for (auto outcome : {ABSENT, LOOKUP_ERROR, CANCEL_FENCE}) {
+    auto node = makeNodeUploadBudget(2 * recordSize);
+    Disk disk;
+    auto log = makeLog(disk, record(1), facet, 0, limits, node.get());
+    auto a = append(log, writePage());
+    auto b = append(log, writePage('b'));
+    disk.land(0, wait);
+    disk.land(1, wait);
+    KJ_REQUIRE(a.wait(wait) == yes && b.wait(wait) == yes);
+    auto through = outcome == ABSENT ? 2u : 1u;
+    KJ_REQUIRE(log.unuploaded(0, through).back().number == through);
+    Settlement check({facet, first, 2});
+    check.borrowed = true;
+    check.failRead = outcome == LOOKUP_ERROR;
+    auto result = node->settleDeleted(facet, first, check).eagerlyEvaluate(nullptr);
+    wait.poll();
+    log.stopConfirming();
+    // The only store reply arrives while the fence still owns a borrow.
+    // The records leave the log. There will be no second callback.
+    log.uploaded(file(facet, first, through));
+    KJ_REQUIRE(log.unuploaded(0, 2).size() == 2 - through && !node->reserve(other, first, 1));
+    if (outcome == CANCEL_FENCE) {
+      result = nullptr;
+      KJ_REQUIRE(!node->reserve(other, first, 1));
+      result = node->settleDeleted(facet, first, check).eagerlyEvaluate(nullptr);
+      wait.poll();
+      KJ_REQUIRE(check.borrows.size() == 2 && !node->reserve(other, first, 1));
+    }
+    check.borrows.back()->fulfill();
+    if (check.failRead) {
+      auto error = kj::runCatchingExceptions([&]() { (void)result.wait(wait); });
+      KJ_REQUIRE(error != nullptr);
+    } else {
+      KJ_REQUIRE(!result.wait(wait));
+    }
+    auto released = node->reserve(other, first, through * recordSize);
+    KJ_REQUIRE(bool(released) && !check.persisted && !node->reserve(other, first, 1));
+    node->covered(file(facet, first, through));
+    KJ_REQUIRE(!node->reserve(other, first, 1));
+    if (through == 1) {
+      log.uploaded(file(facet, first, 2, 2));
+      KJ_REQUIRE(bool(node->reserve(other, first, recordSize)));
+    }
+    KJ_REQUIRE(log.drained());
+  }
+}
 
 void exposedThenDeleted(kj::WaitScope& wait, Database db, bool namespaceDeleted) {
   Database other = root;
@@ -2965,6 +3017,7 @@ void limitsAndTimeouts(kj::WaitScope& wait) {
 int main() {
   kj::EventLoop loop;
   kj::WaitScope wait(loop);
+  coverageDuringDeletion(wait);
   localPrefix(wait, root, false);
   localPrefix(wait, facet, false);
   localPrefix(wait, facet, true);

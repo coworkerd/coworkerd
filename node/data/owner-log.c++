@@ -144,6 +144,7 @@ class UploadBudget final : public NodeUploadBudget {
     // An inspected survivor can still be proven never published. Disk
     // inspection ends the interruption without changing that evidence.
     bool neverExposed = false, interrupted = false, recovered = false;
+    bool deferredCoverage = false;
     FlushCheck check = nullptr;
   };
   enum class Check { NONE, SUFFIX, DELETION };
@@ -152,15 +153,13 @@ class UploadBudget final : public NodeUploadBudget {
     uint64_t confirmed = 0, highWater = 0;
     uint64_t frozenFrom = 0;
     Check check = Check::NONE;
-    bool sealed = false, deleted = false;
+    bool sealed = false, deleted = false, fencePending = false;
 
     bool checking() const { return check != Check::NONE; }
-    bool frozen(uint64_t n) const {
-      // During deletion even an old coverage answer must wait for the
-      // last borrow. Suffix recovery freezes only the affected range.
-      return check == Check::DELETION || deleted || (frozenFrom && n >= frozenFrom);
-    }
-    bool closed() const { return checking() || deleted || frozenFrom; }
+    bool deleting() const { return check == Check::DELETION || fencePending; }
+    bool retired(uint64_t n) const { return deleted || (frozenFrom && n >= frozenFrom); }
+    bool frozen(uint64_t n) const { return deleting() || retired(n); }
+    bool closed() const { return checking() || fencePending || deleted || frozenFrom; }
     bool unpublished(uint64_t first, uint64_t last) const {
       if (!first || first > last || highWater != last || confirmed >= first) return false;
       auto pos = charges.lower_bound(first);
@@ -238,7 +237,7 @@ public:
     auto it = accounts.find(stream(db, term));
     if (it == accounts.end()) return;
     auto& account = it->second;
-    if (!account.frozen(through) && !account.charges.empty() && through <= account.charges.rbegin()->first) {
+    if (!account.retired(through) && !account.charges.empty() && through <= account.charges.rbegin()->first) {
       account.confirmed = std::max(account.confirmed, through);
     }
   }
@@ -249,11 +248,19 @@ public:
     std::lock_guard lock(mutex);
     auto it = accounts.find(stream(key.database, f.term));
     if (it == accounts.end()) return;
-    if (it->second.frozen(f.end)) return;
-    auto& bytes = it->second.charges;
+    auto& account = it->second;
+    if (account.retired(f.end)) return;
+    auto& bytes = account.charges;
     for (auto pos = bytes.lower_bound(f.start); pos != bytes.end() && pos->first <= f.end;) {
-      used -= pos->second.bytes;
-      pos = bytes.erase(pos);
+      if (account.deleting()) {
+        // The log drops this record on its only store reply. Remember
+        // that exact charge, without releasing bytes still on loan.
+        pos->second.deferredCoverage = true;
+        ++pos;
+      } else {
+        used -= pos->second.bytes;
+        pos = bytes.erase(pos);
+      }
     }
     if (bytes.empty() && !it->second.closed()) accounts.erase(it);
   }
@@ -385,14 +392,34 @@ public:
       if (it == accounts.end() || it->second.checking() || it->second.charges.empty()) co_return false;
       target.through = it->second.highWater;
       it->second.check = Check::DELETION;
+      it->second.fencePending = true;
     }
     auto finish = kj::defer([&]() {
       std::lock_guard lock(mutex);
       auto it = accounts.find(id);
-      it->second.check = Check::NONE;
-      if (it->second.charges.empty() && !it->second.closed()) accounts.erase(it);
+      auto& account = it->second;
+      account.check = Check::NONE;
+      // A cancelled fence must be retried before settling coverage.
+      // After a successful fence a negative or failed lookup cannot
+      // strand charges whose publication is independently established.
+      if (!account.fencePending && !account.deleted) {
+        auto& charges = account.charges;
+        for (auto pos = charges.begin(); pos != charges.end();) {
+          if (pos->second.deferredCoverage) {
+            used -= pos->second.bytes;
+            pos = charges.erase(pos);
+          } else {
+            ++pos;
+          }
+        }
+      }
+      if (account.charges.empty() && !account.closed()) accounts.erase(it);
     });
     co_await recovery.fence(target);
+    {
+      std::lock_guard lock(mutex);
+      accounts.at(id).fencePending = false;
+    }
     auto proof = co_await recovery.prove(target);
     if (auto mark = std::get_if<FacetKey>(&proof)) {
       if (!target.database.number || !mark->deleted || mark->database != target.database) co_return false;
@@ -426,7 +453,8 @@ private:
       auto it = accounts.find(id);
       if (it == accounts.end()) co_return false;
       auto& account = it->second;
-      if (account.deleted || account.checking() || (account.sealed && account.frozenFrom != suffix.first) ||
+      if (account.deleted || account.fencePending || account.checking() ||
+          (account.sealed && account.frozenFrom != suffix.first) ||
           !account.unpublished(suffix.first, suffix.last)) co_return false;
       if (check && account.charges.at(suffix.first).check != check) co_return false;
       account.frozenFrom = suffix.first;
