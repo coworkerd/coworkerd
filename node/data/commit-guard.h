@@ -7,7 +7,9 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <variant>
+#include <vector>
 
 // docs/durable-data-format.md §§4.1, 4.3, 8. Refuse while SQLite can roll
 // back. A refusal leaves no committed frames, number, checksum or message.
@@ -142,6 +144,7 @@ public:
     size_t residentObjects = 0;
     size_t evictedDatabases = 0;
     size_t evictedObjects = 0;
+    size_t trackedObjects = 0;
     uint64_t databaseTableTouches = 0;
   };
 
@@ -156,6 +159,8 @@ public:
   // Ordinary traffic reaches quotaBytes when many individually small databases
   // of a tenant grow together (0 means unlimited).
   void setTenantQuota(std::string tenant, uint64_t quotaBytes);
+  // Updates OTHER nodes' estimated storage for `tenant`. Never overwrites this
+  // node's local resident, evicted, or absorbed cold baseline bytes.
   void setRemoteTenantBytes(std::string tenant, uint64_t estimatedRemoteBytes);
   void setDatabaseBytes(const Database&, uint64_t bytes);
   // Removes a deleted database (resident or evicted) and settles its exact
@@ -168,15 +173,30 @@ public:
   // that database's exact prior evicted charge once without touching siblings.
   void reopenEvictedDatabase(const Database&, uint64_t bytes);
   // Folds completely idle evicted objects of `tenant` (zero resident databases
-  // and zero active reservations) into the tenant's remote/bucket baseline so
-  // per-object and per-database tracking stays bounded while preserving exact
-  // tenant quota totals and active objects' evicted sibling charges.
+  // and zero active growth/shrink holds) out of per-object/per-database tables
+  // into the tenant's dedicated `absorbedCold` baseline (separate from remote
+  // estimates) so tables remain bounded. While `absorbedCold > 0`, any object
+  // not currently verified in memory is blocked from positive growth until its
+  // complete live database set is restored via `restoreAbsorbedObject` or
+  // `loadVerifiedObject` (ruling 32).
   void absorbIdleColdObjects(const std::string& tenant);
+  // Restores a cold object whose databases were previously absorbed into the
+  // tenant's `absorbedCold` baseline back into verified per-object/per-database
+  // tracking (moving those exact bytes from `absorbedCold` into `evicted` once;
+  // idempotent once verified).
+  void restoreAbsorbedObject(const Object& object,
+      const std::vector<std::pair<uint32_t, uint64_t>>& absorbedDatabases);
+  // Installs a verified complete live database set for an object that was NOT
+  // part of this node's `absorbedCold` baseline (e.g., a brand-new empty object
+  // or a cold shard taken over from another node), without debiting `absorbedCold`.
+  void loadVerifiedObject(const Object& object,
+      const std::vector<std::pair<uint32_t, uint64_t>>& liveDatabases);
 
   uint64_t databaseBytes(const Database&) const;
   uint64_t objectBytes(const Object&) const;
   uint64_t reservedObjectBytes(const Object&) const;
   uint64_t localTenantBytes(const std::string& tenant) const;
+  uint64_t absorbedColdTenantBytes(const std::string& tenant) const;
   uint64_t reservedTenantBytes(const std::string& tenant) const;
   Stats stats() const;
 

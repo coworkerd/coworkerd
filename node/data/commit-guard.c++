@@ -7,6 +7,7 @@
 #include <stdexcept>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -90,16 +91,31 @@ struct CounterSlot {
   }
 };
 
+struct ObjectSlot {
+  uint64_t committed = 0;
+  uint64_t evicted = 0;
+  uint64_t reserved = 0;
+  uint64_t activeHolds = 0;
+  bool coldVerified = false;
+  bool hasActivity() const noexcept {
+    return committed != 0 || evicted != 0 || reserved != 0 || activeHolds != 0;
+  }
+  bool empty(bool keepVerifiedEmpty) const noexcept {
+    return !hasActivity() && !(keepVerifiedEmpty && coldVerified);
+  }
+};
+
 struct TenantSlot {
   uint64_t quota = 0;
   uint64_t remote = 0;
   uint64_t committed = 0;
   uint64_t evicted = 0;
+  uint64_t absorbedCold = 0;
   uint64_t reserved = 0;
   uint64_t activeHolds = 0;
   bool empty() const noexcept {
     return quota == 0 && remote == 0 && committed == 0 && evicted == 0 &&
-           reserved == 0 && activeHolds == 0;
+           absorbedCold == 0 && reserved == 0 && activeHolds == 0;
   }
 };
 
@@ -198,11 +214,13 @@ using StringTenantMap =
 struct GrowthAccount::State {
   explicit State(GrowthLimits limits): limits(limits) {}
 
+  using ObjectMap = std::unordered_map<Object, ObjectSlot, ObjectHash>;
+
   mutable std::mutex mutex;
   GrowthLimits limits;
   InstrumentedDatabaseTable databases;
   std::unordered_map<Database, uint64_t, DatabaseHash> evictedDatabases;
-  std::unordered_map<Object, CounterSlot, ObjectHash> objects;
+  ObjectMap objects;
   size_t residentObjectCount = 0;
   size_t evictedObjectCount = 0;
   StringCounterMap namespaces;
@@ -216,20 +234,48 @@ struct GrowthAccount::State {
     return it->second;
   }
 
-  void setObjectCommitted(CounterSlot& slot, uint64_t next) noexcept {
+  bool tenantHasAbsorbedColdLocked(std::string_view namespaceId) const noexcept {
+    const std::string_view tenant = tenantOfLocked(namespaceId);
+    if (tenant.empty()) return false;
+    const auto tIt = tenants.find(tenant);
+    return tIt != tenants.end() && tIt->second.absorbedCold > 0;
+  }
+
+  void requireObjectVerifiedIfAbsorbedLocked(const Object& object) const {
+    if (!tenantHasAbsorbedColdLocked(object.namespaceId)) return;
+    const auto objIt = objects.find(object);
+    if (objIt == objects.end() || !objIt->second.coldVerified) {
+      throw std::logic_error(
+          "object must be restored or verified before modifying after cold absorption");
+    }
+  }
+
+  void setObjectCommitted(ObjectSlot& slot, uint64_t next) noexcept {
     if (slot.committed == 0 && next > 0) ++residentObjectCount;
     else if (slot.committed > 0 && next == 0) --residentObjectCount;
     slot.committed = next;
   }
 
-  void setObjectEvicted(CounterSlot& slot, uint64_t next) noexcept {
+  void setObjectEvicted(ObjectSlot& slot, uint64_t next) noexcept {
     if (slot.evicted == 0 && next > 0) ++evictedObjectCount;
     else if (slot.evicted > 0 && next == 0) --evictedObjectCount;
     slot.evicted = next;
   }
 
-  void eraseObjectIfEmpty(std::unordered_map<Object, CounterSlot, ObjectHash>::iterator it) noexcept {
-    if (it != objects.end() && it->second.empty()) objects.erase(it);
+  void eraseObjectIfEmpty(ObjectMap::iterator it) noexcept {
+    if (it == objects.end()) return;
+    const bool keepVerified = tenantHasAbsorbedColdLocked(it->first.namespaceId);
+    if (it->second.empty(keepVerified)) objects.erase(it);
+  }
+
+  void sweepEmptyVerifiedObjectsForTenantLocked(std::string_view tenant) noexcept {
+    for (auto it = objects.begin(); it != objects.end(); ) {
+      if (tenantOfLocked(it->first.namespaceId) == tenant && !it->second.hasActivity()) {
+        it = objects.erase(it);
+      } else {
+        ++it;
+      }
+    }
   }
 
   void eraseNamespaceIfEmpty(StringCounterMap::iterator it) noexcept {
@@ -241,29 +287,42 @@ struct GrowthAccount::State {
   }
 
   CommitBudget availableLocked(const Database& database) const noexcept {
-    uint64_t objectUsed = 0;
-    if (const auto it = objects.find(database.object); it != objects.end()) {
-      objectUsed = saturatingAdd(
-          saturatingAdd(it->second.committed, it->second.evicted),
-          it->second.reserved);
+    const std::string_view tenant = tenantOfLocked(database.object.namespaceId);
+    const auto tIt = tenant.empty() ? tenants.end() : tenants.find(tenant);
+    const bool hasAbsorbedCold = tIt != tenants.end() && tIt->second.absorbedCold > 0;
+
+    uint64_t objectFree = 0;
+    const auto objIt = objects.find(database.object);
+    if (hasAbsorbedCold && (objIt == objects.end() || !objIt->second.coldVerified)) {
+      // Ruling 32: after cold objects of this tenant have been absorbed out of
+      // per-object memory, positive growth on any unverified object is blocked
+      // until its complete live database set is verified/restored.
+      objectFree = 0;
+    } else {
+      uint64_t objectUsed = 0;
+      if (objIt != objects.end()) {
+        objectUsed = saturatingAdd(
+            saturatingAdd(objIt->second.committed, objIt->second.evicted),
+            objIt->second.reserved);
+      }
+      objectFree = limits.objectBytes == 0
+          ? std::numeric_limits<uint64_t>::max()
+          : saturatingSub(limits.objectBytes, objectUsed);
     }
-    const uint64_t objectFree = limits.objectBytes == 0
-        ? std::numeric_limits<uint64_t>::max()
-        : saturatingSub(limits.objectBytes, objectUsed);
 
     // Prevent positive-growth admission until the namespace's immutable tenant
     // binding is installed locally (docs/durable-data-format.md §4.1, bucket-format §9).
     uint64_t tenantFree = 0;
-    const std::string_view tenant = tenantOfLocked(database.object.namespaceId);
     if (!tenant.empty()) {
-      const auto it = tenants.find(tenant);
-      const uint64_t quota = it == tenants.end() ? 0 : it->second.quota;
+      const uint64_t quota = tIt == tenants.end() ? 0 : tIt->second.quota;
       if (quota == 0) {
         tenantFree = std::numeric_limits<uint64_t>::max();
       } else {
-        const uint64_t localDurable = saturatingAdd(it->second.committed, it->second.evicted);
-        const uint64_t localUsed = saturatingAdd(localDurable, it->second.reserved);
-        const uint64_t totalEstimated = saturatingAdd(localUsed, it->second.remote);
+        const uint64_t localDurable = saturatingAdd(
+            saturatingAdd(tIt->second.committed, tIt->second.evicted),
+            tIt->second.absorbedCold);
+        const uint64_t localUsed = saturatingAdd(localDurable, tIt->second.reserved);
+        const uint64_t totalEstimated = saturatingAdd(localUsed, tIt->second.remote);
         tenantFree = saturatingSub(quota, totalEstimated);
       }
     }
@@ -300,7 +359,7 @@ struct GrowthAccount::State {
   // ShrinkHold::commit(), and ShrinkHold::~ShrinkHold() never allocate.
   struct PreparedSlots {
     InstrumentedDatabaseTable::RawIterator dbIt;
-    std::unordered_map<Object, CounterSlot, ObjectHash>::iterator objIt;
+    ObjectMap::iterator objIt;
     StringCounterMap::iterator nsIt;
     StringTenantMap::iterator tenantIt;
     bool hasTenant = false;
@@ -312,6 +371,7 @@ struct GrowthAccount::State {
     if (requireTenant && !bindTenant) {
       throw std::logic_error("cannot prepare growth hold for unbound namespace");
     }
+    const bool tenantAbsorbed = tenantHasAbsorbedColdLocked(database.object.namespaceId);
 
     InstrumentedDatabaseTable::RawIterator dbIt = databases.end();
     auto objIt = objects.end();
@@ -330,6 +390,9 @@ struct GrowthAccount::State {
       auto [oIt, oIns] = objects.try_emplace(database.object);
       objIt = oIt;
       objInserted = oIns;
+      if (objInserted && !tenantAbsorbed) {
+        objIt->second.coldVerified = true;
+      }
 
       auto [nIt, nIns] = namespaces.try_emplace(database.object.namespaceId);
       nsIt = nIt;
@@ -348,7 +411,10 @@ struct GrowthAccount::State {
     } catch (...) {
       if (tenantInserted) eraseTenantIfEmpty(tenantIt);
       if (nsInserted) eraseNamespaceIfEmpty(nsIt);
-      if (objInserted) eraseObjectIfEmpty(objIt);
+      if (objInserted) {
+        objIt->second.coldVerified = false;
+        eraseObjectIfEmpty(objIt);
+      }
       if (dbInserted) databases.eraseIfEmpty(dbIt);
       throw;
     }
@@ -357,6 +423,7 @@ struct GrowthAccount::State {
   }
 
   void setDatabaseBytesLocked(const Database& database, uint64_t bytes) {
+    requireObjectVerifiedIfAbsorbedLocked(database.object);
     // Setting a database to 0 (e.g. removeDatabase) needs zero allocations and
     // must settle both resident and evicted charges exactly once.
     if (bytes == 0) {
@@ -417,6 +484,104 @@ struct GrowthAccount::State {
       if (slots.hasTenant) {
         slots.tenantIt->second.committed = saturatingSub(slots.tenantIt->second.committed, delta);
       }
+    }
+  }
+
+  void loadObjectLocked(const Object& object,
+      const std::vector<std::pair<uint32_t, uint64_t>>& liveDatabases, bool fromAbsorbed) {
+    const std::string_view tenant = tenantOfLocked(object.namespaceId);
+    if (tenant.empty()) {
+      throw std::logic_error("namespace must be bound to a tenant before loading verified object");
+    }
+
+    // Already verified in memory -> idempotent no-op (never double-subtracts
+    // from absorbedCold and never overwrites active resident/evicted/reserved state).
+    if (const auto existing = objects.find(object);
+        existing != objects.end() && existing->second.coldVerified) {
+      return;
+    }
+
+    std::unordered_set<uint32_t> seenNumbers;
+    uint64_t totalBytes = 0;
+    for (const auto& [dbNum, bytes] : liveDatabases) {
+      if (!seenNumbers.insert(dbNum).second) {
+        throw std::invalid_argument("duplicate database number in verified object load");
+      }
+      if (bytes > std::numeric_limits<uint64_t>::max() - totalBytes) {
+        throw std::overflow_error("verified object total overflows uint64_t");
+      }
+      totalBytes += bytes;
+    }
+
+    auto tIt = tenants.find(tenant);
+    if (fromAbsorbed) {
+      if (tIt == tenants.end() || totalBytes > tIt->second.absorbedCold) {
+        throw std::logic_error("restored absorbed object bytes exceed tenant absorbed cold baseline");
+      }
+    }
+
+    // Strong exception safety: prepare all map entries BEFORE mutating counters.
+    auto objIt = objects.end();
+    auto nsIt = namespaces.end();
+    bool objInserted = false;
+    bool nsInserted = false;
+    bool tenantInserted = false;
+    std::vector<std::pair<std::unordered_map<Database, uint64_t, DatabaseHash>::iterator, uint64_t>>
+        evictedEntries;
+    evictedEntries.reserve(liveDatabases.size());
+
+    try {
+      auto [oIt, oIns] = objects.try_emplace(object);
+      objIt = oIt;
+      objInserted = oIns;
+
+      if (totalBytes > 0) {
+        auto [nIt, nIns] = namespaces.try_emplace(object.namespaceId);
+        nsIt = nIt;
+        nsInserted = nIns;
+
+        if (tIt == tenants.end()) {
+          auto [newTIt, tIns] = tenants.try_emplace(std::string(tenant));
+          tIt = newTIt;
+          tenantInserted = tIns;
+        }
+        for (const auto& [dbNum, bytes] : liveDatabases) {
+          if (bytes == 0) continue;
+          auto [evIt, evIns] = evictedDatabases.try_emplace(Database{object, dbNum}, 0);
+          if (!evIns) {
+            throw std::logic_error("database already present in evicted table during cold restore");
+          }
+          evictedEntries.emplace_back(evIt, bytes);
+        }
+      }
+    } catch (...) {
+      for (const auto& [evIt, _] : evictedEntries) evictedDatabases.erase(evIt);
+      if (tenantInserted) eraseTenantIfEmpty(tIt);
+      if (nsInserted) eraseNamespaceIfEmpty(nsIt);
+      if (objInserted) {
+        objIt->second.coldVerified = false;
+        eraseObjectIfEmpty(objIt);
+      }
+      throw;
+    }
+
+    // No-throw commit of verified state and once-only absorbedCold settlement.
+    objIt->second.coldVerified = true;
+    for (const auto& [evIt, bytes] : evictedEntries) {
+      evIt->second = bytes;
+    }
+    if (totalBytes > 0) {
+      setObjectEvicted(objIt->second, saturatingAdd(objIt->second.evicted, totalBytes));
+      nsIt->second.evicted = saturatingAdd(nsIt->second.evicted, totalBytes);
+      tIt->second.evicted = saturatingAdd(tIt->second.evicted, totalBytes);
+      if (fromAbsorbed) {
+        tIt->second.absorbedCold -= totalBytes;
+        if (tIt->second.absorbedCold == 0) {
+          sweepEmptyVerifiedObjectsForTenantLocked(tenant);
+        }
+      }
+    } else if (!tenantHasAbsorbedColdLocked(object.namespaceId)) {
+      eraseObjectIfEmpty(objIt);
     }
   }
 
@@ -896,7 +1061,7 @@ void GrowthAccount::absorbIdleColdObjects(const std::string& tenant) {
       continue;
     }
     const auto objIt = state->objects.find(db.object);
-    // Never fold an object that still has resident siblings or active holds!
+    // Never fold an object that still has resident siblings or active growth/shrink holds!
     if (objIt != state->objects.end() &&
         (objIt->second.committed > 0 || objIt->second.reserved > 0 || objIt->second.activeHolds > 0)) {
       ++it;
@@ -909,16 +1074,33 @@ void GrowthAccount::absorbIdleColdObjects(const std::string& tenant) {
 
     if (objIt != state->objects.end()) {
       state->setObjectEvicted(objIt->second, saturatingSub(objIt->second.evicted, bytes));
-      state->eraseObjectIfEmpty(objIt);
     }
     if (nsIt != state->namespaces.end()) {
       nsIt->second.evicted = saturatingSub(nsIt->second.evicted, bytes);
       state->eraseNamespaceIfEmpty(nsIt);
     }
     tIt->second.evicted = saturatingSub(tIt->second.evicted, bytes);
-    tIt->second.remote = saturatingAdd(tIt->second.remote, bytes);
+    // Fold into dedicated `absorbedCold` (NEVER into `remote`), so periodic
+    // setRemoteTenantBytes() refreshes can never wipe out absorbed local usage.
+    tIt->second.absorbedCold = saturatingAdd(tIt->second.absorbedCold, bytes);
   }
+
+  // Sweep all idle objects of `tenant` (including newly emptied absorbed objects
+  // and empty verified-object tombstones) so `objects` stays strictly bounded.
+  state->sweepEmptyVerifiedObjectsForTenantLocked(tenant);
   state->eraseTenantIfEmpty(tIt);
+}
+
+void GrowthAccount::restoreAbsorbedObject(const Object& object,
+    const std::vector<std::pair<uint32_t, uint64_t>>& absorbedDatabases) {
+  std::lock_guard guard(state->mutex);
+  state->loadObjectLocked(object, absorbedDatabases, /*fromAbsorbed=*/true);
+}
+
+void GrowthAccount::loadVerifiedObject(const Object& object,
+    const std::vector<std::pair<uint32_t, uint64_t>>& liveDatabases) {
+  std::lock_guard guard(state->mutex);
+  state->loadObjectLocked(object, liveDatabases, /*fromAbsorbed=*/false);
 }
 
 uint64_t GrowthAccount::databaseBytes(const Database& database) const {
@@ -944,7 +1126,15 @@ uint64_t GrowthAccount::localTenantBytes(const std::string& tenant) const {
   std::lock_guard guard(state->mutex);
   const auto it = state->tenants.find(tenant);
   if (it == state->tenants.end()) return 0;
-  return saturatingAdd(it->second.committed, it->second.evicted);
+  return saturatingAdd(
+      saturatingAdd(it->second.committed, it->second.evicted),
+      it->second.absorbedCold);
+}
+
+uint64_t GrowthAccount::absorbedColdTenantBytes(const std::string& tenant) const {
+  std::lock_guard guard(state->mutex);
+  const auto it = state->tenants.find(tenant);
+  return it == state->tenants.end() ? 0 : it->second.absorbedCold;
 }
 
 uint64_t GrowthAccount::reservedTenantBytes(const std::string& tenant) const {
@@ -960,6 +1150,7 @@ GrowthAccount::Stats GrowthAccount::stats() const {
     .residentObjects = state->residentObjectCount,
     .evictedDatabases = state->evictedDatabases.size(),
     .evictedObjects = state->evictedObjectCount,
+    .trackedObjects = state->objects.size(),
     .databaseTableTouches = state->databases.touchCount(),
   };
 }
@@ -1002,18 +1193,16 @@ std::unique_ptr<GrowthHold> GrowthAccount::holdFinalBytes(const Database& databa
     uint64_t finalBytes) {
   auto holdObj = std::make_unique<State::ShrinkHold>(state, database, finalBytes);
   std::lock_guard guard(state->mutex);
-  if (finalBytes > 0) {
-    // Pin accounting slots before SQLite commits so even shrinking an evicted
-    // database to a nonzero final size requires zero allocations on commit().
-    auto slots = state->prepareSlotsLocked(database, /*requireTenant=*/false);
-    ++slots.dbIt->second.activeHolds;
-    ++slots.objIt->second.activeHolds;
-    ++slots.nsIt->second.activeHolds;
-    if (slots.hasTenant) ++slots.tenantIt->second.activeHolds;
-    holdObj->activate(/*isPinned=*/true);
-  } else {
-    holdObj->activate(/*isPinned=*/false);
-  }
+  state->requireObjectVerifiedIfAbsorbedLocked(database.object);
+  // Always pin accounting slots (including finalBytes == 0) before SQLite commits
+  // so absorbIdleColdObjects() cannot absorb an object with an active shrink/reset
+  // hold and ShrinkHold::commit() / ~ShrinkHold() never allocate.
+  auto slots = state->prepareSlotsLocked(database, /*requireTenant=*/false);
+  ++slots.dbIt->second.activeHolds;
+  ++slots.objIt->second.activeHolds;
+  ++slots.nsIt->second.activeHolds;
+  if (slots.hasTenant) ++slots.tenantIt->second.activeHolds;
+  holdObj->activate(/*isPinned=*/true);
   return holdObj;
 }
 

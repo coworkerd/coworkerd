@@ -80,6 +80,13 @@ namespace {
 enum class TxnOutcome { CONFIRMED, NOT_CONFIRMED, ROLLED_BACK };
 
 struct FakeNodeUpload {
+  struct HandedOffRecord {
+    uint64_t term = 0;
+    uint64_t commitNumber = 0;
+    uint64_t bytes = 0;
+    bool settled = false;
+  };
+
   explicit FakeNodeUpload(uint64_t limitBytes): limitBytes(limitBytes) {}
 
   bool reserve(uint64_t bytes) {
@@ -93,8 +100,24 @@ struct FakeNodeUpload {
     usedBytes -= bytes;
   }
 
+  void handOffConsumed(uint64_t term, uint64_t commitNumber, uint64_t bytes) {
+    handedOff.push_back(HandedOffRecord{term, commitNumber, bytes, false});
+  }
+
+  // Settles handed-off consumed records of `term` covered through `uploadedCommit`
+  // exactly once (idempotent on repeated coverage notifications).
+  void settleUploadedThrough(uint64_t term, uint64_t uploadedCommit) {
+    for (auto& rec : handedOff) {
+      if (!rec.settled && rec.term == term && rec.commitNumber <= uploadedCommit) {
+        rec.settled = true;
+        release(rec.bytes);
+      }
+    }
+  }
+
   uint64_t limitBytes;
   uint64_t usedBytes = 0;
+  std::vector<HandedOffRecord> handedOff;
 };
 
 class FakePendingAdmission final: public PendingAdmission {
@@ -105,14 +128,17 @@ public:
 
     ~State() {
       // Tear down: release ONLY still-outstanding UNCONSUMED reservations from
-      // the shared node upload budget. Consumed records survive teardown until
-      // exact upload coverage settles them (owner-log.h:115-117).
+      // the shared node upload budget. Consumed records are handed off and
+      // survive teardown until exact upload coverage settles them (owner-log.h:115-117).
       if (unconsumedBytes > 0) {
         nodeUpload.release(unconsumedBytes);
         pendingBytes -= unconsumedBytes;
         pendingCount -= unconsumedCount;
         unconsumedBytes = 0;
         unconsumedCount = 0;
+      }
+      for (size_t i = 0; i < committedBytes.size(); ++i) {
+        nodeUpload.handOffConsumed(term, committedNumbers[i], committedBytes[i]);
       }
     }
 
@@ -121,6 +147,7 @@ public:
     uint64_t term;
     bool active = true;
     uint64_t nowMs = 0;
+    uint64_t nextCommitNumber = 1;
     uint64_t reserveCalls = 0;
     uint64_t pendingBytes = 0;
     uint64_t pendingCount = 0;
@@ -128,6 +155,7 @@ public:
     uint64_t unconsumedCount = 0;
     std::vector<uint64_t> committedStartMs;
     std::vector<uint64_t> committedBytes;
+    std::vector<uint64_t> committedNumbers;
     bool issueUncoveredTicket = false;
     uint64_t ticketAllowanceOverride = 0;
     const PendingAdmission* ticketIssuerOverride = nullptr;
@@ -217,15 +245,18 @@ public:
     return Ticket(std::move(ticket));
   }
 
-  void commitTicket(Ticket ticket, uint64_t recordBytes) {
+  uint64_t commitTicket(Ticket ticket, uint64_t recordBytes) {
     auto* raw = dynamic_cast<FakeTicket*>(ticket.get());
     KJ_REQUIRE(raw != nullptr, "unexpected ticket implementation");
     const uint64_t charged = raw->consume(*this, recordBytes);
     KJ_REQUIRE(state->unconsumedBytes >= charged && state->unconsumedCount >= 1);
     state->unconsumedBytes -= charged;
     state->unconsumedCount -= 1;
+    const uint64_t commitNo = state->nextCommitNumber++;
     state->committedStartMs.push_back(state->nowMs);
     state->committedBytes.push_back(charged);
+    state->committedNumbers.push_back(commitNo);
+    return commitNo;
   }
 
   void confirmAndUploadAll() {
@@ -238,6 +269,7 @@ public:
     }
     state->committedStartMs.clear();
     state->committedBytes.clear();
+    state->committedNumbers.clear();
   }
 
   Pending pending() const {
@@ -1085,8 +1117,182 @@ void testGrowthAccountLocalVsEstimatedEvictionAndLimits() {
     KJ_REQUIRE(account.stats().evictedDatabases == 0);
   }
 
-  // 5. Cold object eviction + idle cold rollup preserves exact tenant quota totals
-  //    with strictly bounded resident AND evicted maps across 2,000 cold objects.
+  // 5. Items 10, 14, 19, 20, 21 — Absorbed idle cold objects:
+  //    (a) Object limit CANNOT be exceeded after idle object is absorbed (Item 10):
+  //        Evict 1-page root of 2-page object, absorb idle object -> unverified facet growth
+  //        refused OBJECT_SIZE (and direct unverified mutations throw); after restoreAbsorbedObject,
+  //        1 page fits and 2 pages are refused OBJECT_SIZE. Active holdFinalBytes(db, 0) also
+  //        prevents absorption.
+  {
+    GrowthAccount account({.objectBytes = 2 * PAGE, .recordLimit = 64 * 1024});
+    account.bindNamespace("ns-abs-obj", "tenant-abs-obj");
+    account.setTenantQuota("tenant-abs-obj", 10 * PAGE);
+    const Database root = makeDb("ns-abs-obj", "obj-abs", 0);
+    const Database facetA = makeDb("ns-abs-obj", "obj-abs", 1);
+    const Database facetB = makeDb("ns-abs-obj", "obj-abs", 2);
+
+    account.setDatabaseBytes(root, PAGE);
+    account.evictDatabase(root);
+
+    // Active shrink-to-0 / reset hold must pin the object so absorption skips it!
+    {
+      auto resetHold = account.holdFinalBytes(root, 0);
+      account.absorbIdleColdObjects("tenant-abs-obj");
+      KJ_REQUIRE(account.absorbedColdTenantBytes("tenant-abs-obj") == 0,
+          "active reset hold (finalBytes == 0) must prevent absorbing cold object");
+      KJ_REQUIRE(account.stats().evictedDatabases == 1);
+      resetHold.reset();  // Roll back reset -> root remains 1 evicted page.
+    }
+
+    // Now root is truly idle -> absorb clears per-DB and per-object tables!
+    account.absorbIdleColdObjects("tenant-abs-obj");
+    account.absorbIdleColdObjects("tenant-abs-obj");  // Idempotent second call!
+    KJ_REQUIRE(account.stats().evictedDatabases == 0 && account.stats().evictedObjects == 0 &&
+        account.stats().trackedObjects == 0);
+    KJ_REQUIRE(account.absorbedColdTenantBytes("tenant-abs-obj") == PAGE);
+    KJ_REQUIRE(account.localTenantBytes("tenant-abs-obj") == PAGE);
+
+    // Unverified growth on facetA or root MUST be refused OBJECT_SIZE (never assume 0 bytes!).
+    KJ_REQUIRE(account.available(facetA).objectBytesFree == 0);
+    KJ_REQUIRE(std::get<Refusal>(account.hold(facetA, 2 * PAGE)) == Refusal::OBJECT_SIZE);
+    KJ_REQUIRE(std::get<Refusal>(account.hold(facetA, PAGE)) == Refusal::OBJECT_SIZE);
+    KJ_REQUIRE(std::get<Refusal>(account.hold(root, PAGE)) == Refusal::OBJECT_SIZE);
+
+    // Direct unverified set/reopen/remove/shrink after absorption must refuse instead of
+    // silently double-charging or leaking absorbed bytes.
+    auto throwsLogicError = [](auto&& fn) {
+      try { fn(); return false; } catch (const std::logic_error&) { return true; }
+    };
+    KJ_REQUIRE(throwsLogicError([&] { account.setDatabaseBytes(root, PAGE); }));
+    KJ_REQUIRE(throwsLogicError([&] { account.reopenEvictedDatabase(root, PAGE); }));
+    KJ_REQUIRE(throwsLogicError([&] { account.removeDatabase(root); }));
+    KJ_REQUIRE(throwsLogicError([&] { (void)account.holdFinalBytes(root, 0); }));
+
+    // Restoring verified object from bucket moves its exact 1 page out of absorbedCold once!
+    account.restoreAbsorbedObject(root.object, {{0, PAGE}});
+    account.restoreAbsorbedObject(root.object, {{0, PAGE}});  // Idempotent!
+    KJ_REQUIRE(account.absorbedColdTenantBytes("tenant-abs-obj") == 0);
+    KJ_REQUIRE(account.objectBytes(root.object) == PAGE);
+    KJ_REQUIRE(account.localTenantBytes("tenant-abs-obj") == PAGE, "must never double-charge on restore");
+    KJ_REQUIRE(account.available(facetA).objectBytesFree == PAGE);
+
+    // Now 1 facet page fits, and a second facet page is refused OBJECT_SIZE (2-page cap held!).
+    auto holdA = account.hold(facetA, PAGE);
+    KJ_REQUIRE(std::holds_alternative<std::unique_ptr<GrowthHold>>(holdA));
+    KJ_REQUIRE(std::get<Refusal>(account.hold(facetB, PAGE)) == Refusal::OBJECT_SIZE);
+    std::get<std::unique_ptr<GrowthHold>>(holdA)->commit();
+    KJ_REQUIRE(account.objectBytes(root.object) == 2 * PAGE);
+    KJ_REQUIRE(std::get<Refusal>(account.hold(facetB, PAGE)) == Refusal::OBJECT_SIZE);
+  }
+
+  //    (b) Exact once-only settlement on delete & reopen AFTER absorption, and remote refresh
+  //        isolation (Items 14, 19, 20):
+  //        - Delete absorbed 1-page facet at 1-page tenant quota -> frees exact 1 page once.
+  //        - Reopen absorbed db1 (1 -> 4 pages) while sibling db2 (2 pages) stays absorbed ->
+  //          exact 6 pages total (no double-charge, no sibling theft).
+  //        - setRemoteTenantBytes(T, 0) NEVER wipes out absorbedCold (tenant cannot exceed quota).
+  //        - Over-claiming restoreAbsorbedObject throws without corrupting absorbedCold.
+  //        - External shard takeover via loadVerifiedObject does NOT subtract from absorbedCold.
+  {
+    GrowthAccount account({.objectBytes = 10 * PAGE, .recordLimit = 64 * 1024});
+    account.bindNamespace("ns-abs-t", "tenant-abs-t");
+    account.setTenantQuota("tenant-abs-t", PAGE);
+    const Database facet = makeDb("ns-abs-t", "obj-f", 1);
+    const Database other = makeDb("ns-abs-t", "obj-other", 0);
+
+    account.setDatabaseBytes(facet, PAGE);
+    account.evictDatabase(facet);
+    account.absorbIdleColdObjects("tenant-abs-t");
+    KJ_REQUIRE(account.stats().evictedDatabases == 0 && account.stats().trackedObjects == 0);
+    KJ_REQUIRE(account.absorbedColdTenantBytes("tenant-abs-t") == PAGE);
+
+    // Item 20: Refreshing remote estimate to 0 MUST NOT wipe out absorbed local cold bytes!
+    account.setRemoteTenantBytes("tenant-abs-t", 0);
+    account.loadVerifiedObject(other.object, {});
+    KJ_REQUIRE(account.available(other).objectBytesFree == 10 * PAGE);
+    KJ_REQUIRE(account.available(other).tenantBytesFree == 0,
+        "setRemoteTenantBytes(0) must never erase absorbed cold baseline");
+    KJ_REQUIRE(std::get<Refusal>(account.hold(other, PAGE)) == Refusal::QUOTA);
+
+    // Over-claiming restore must throw without modifying absorbedCold!
+    bool threwOverClaim = false;
+    try {
+      account.restoreAbsorbedObject(facet.object, {{1, 2 * PAGE}});
+    } catch (const std::logic_error&) {
+      threwOverClaim = true;
+    }
+    KJ_REQUIRE(threwOverClaim && account.absorbedColdTenantBytes("tenant-abs-t") == PAGE);
+
+    // Restore + delete absorbed facet frees its exact 1 page once (idempotent on repeat)!
+    account.restoreAbsorbedObject(facet.object, {{1, PAGE}});
+    account.removeDatabase(facet);
+    account.removeDatabase(facet);
+    KJ_REQUIRE(account.localTenantBytes("tenant-abs-t") == 0);
+    KJ_REQUIRE(account.absorbedColdTenantBytes("tenant-abs-t") == 0);
+    KJ_REQUIRE(account.available(other).tenantBytesFree == PAGE);
+    KJ_REQUIRE(std::holds_alternative<std::unique_ptr<GrowthHold>>(account.hold(other, PAGE)));
+
+    // Two absorbed DBs (db1 = 1 page, db2 = 2 pages): reopen db1 at 4 pages, verify 6 pages total,
+    // verify idempotent delete of db1 while db2 stays absorbed, and external loadVerifiedObject
+    // does NOT steal from db2's absorbedCold!
+    account.setTenantQuota("tenant-abs-t", 10 * PAGE);
+    const Database db1 = makeDb("ns-abs-t", "obj-1", 0);
+    const Database db2 = makeDb("ns-abs-t", "obj-2", 0);
+    const Database dbExternal = makeDb("ns-abs-t", "obj-ext", 0);
+    account.setDatabaseBytes(db1, PAGE);
+    account.setDatabaseBytes(db2, 2 * PAGE);
+    account.evictDatabase(db1);
+    account.evictDatabase(db2);
+    account.absorbIdleColdObjects("tenant-abs-t");
+    KJ_REQUIRE(account.absorbedColdTenantBytes("tenant-abs-t") == 3 * PAGE);
+    KJ_REQUIRE(account.stats().evictedDatabases == 0 && account.stats().trackedObjects == 0);
+
+    account.restoreAbsorbedObject(db1.object, {{0, PAGE}});
+    account.restoreAbsorbedObject(db1.object, {{0, PAGE}});  // Idempotent!
+    KJ_REQUIRE(account.absorbedColdTenantBytes("tenant-abs-t") == 2 * PAGE);
+    KJ_REQUIRE(account.localTenantBytes("tenant-abs-t") == 3 * PAGE, "no double charge on restore");
+
+    account.reopenEvictedDatabase(db1, 4 * PAGE);
+    account.reopenEvictedDatabase(db1, 4 * PAGE);  // Idempotent!
+    KJ_REQUIRE(account.databaseBytes(db1) == 4 * PAGE);
+    KJ_REQUIRE(account.absorbedColdTenantBytes("tenant-abs-t") == 2 * PAGE);
+    KJ_REQUIRE(account.localTenantBytes("tenant-abs-t") == 6 * PAGE,
+        "reopening absorbed db1 at 4 pages must settle only its prior 1 page and preserve db2's 2 pages");
+
+    // External shard takeover via loadVerifiedObject must NOT debit absorbedCold!
+    account.loadVerifiedObject(dbExternal.object, {{0, PAGE}});
+    KJ_REQUIRE(account.absorbedColdTenantBytes("tenant-abs-t") == 2 * PAGE);
+    KJ_REQUIRE(account.localTenantBytes("tenant-abs-t") == 7 * PAGE);
+    account.removeDatabase(dbExternal);
+    KJ_REQUIRE(account.localTenantBytes("tenant-abs-t") == 6 * PAGE);
+
+    // Deleting db1 twice while db2 is still absorbed is idempotent and leaves db2's 2 pages intact!
+    account.removeDatabase(db1);
+    account.removeDatabase(db1);
+    KJ_REQUIRE(account.localTenantBytes("tenant-abs-t") == 2 * PAGE);
+    KJ_REQUIRE(account.absorbedColdTenantBytes("tenant-abs-t") == 2 * PAGE);
+
+    // Remote usage + absorbedCold combine cleanly without clobbering or exceeding quota!
+    account.setTenantQuota("tenant-abs-t", 4 * PAGE);
+    account.setRemoteTenantBytes("tenant-abs-t", 2 * PAGE);
+    KJ_REQUIRE(account.available(db1).tenantBytesFree == 0);
+    KJ_REQUIRE(std::get<Refusal>(account.hold(db1, PAGE)) == Refusal::QUOTA);
+    account.setRemoteTenantBytes("tenant-abs-t", PAGE);
+    KJ_REQUIRE(account.available(db1).tenantBytesFree == PAGE);
+    auto h = account.hold(db1, PAGE);
+    KJ_REQUIRE(std::holds_alternative<std::unique_ptr<GrowthHold>>(h));
+    KJ_REQUIRE(std::get<Refusal>(account.hold(db1, PAGE)) == Refusal::QUOTA);
+    h = Refusal::QUOTA;  // Drop hold.
+
+    // Finally restore and delete db2 -> everything back to 0 and tables empty!
+    account.restoreAbsorbedObject(db2.object, {{0, 2 * PAGE}});
+    account.removeDatabase(db2);
+    KJ_REQUIRE(account.localTenantBytes("tenant-abs-t") == 0);
+    KJ_REQUIRE(account.absorbedColdTenantBytes("tenant-abs-t") == 0);
+    KJ_REQUIRE(account.stats().evictedDatabases == 0 && account.stats().trackedObjects == 0);
+  }
+
+  //    (c) Bounded tables WITH absorbed-case exact settlement across 2,000 cold objects (Item 21):
   {
     GrowthAccount account({.objectBytes = 10 * PAGE, .recordLimit = 64 * 1024});
     account.bindNamespace("ns-cold", "tenant-cold");
@@ -1099,15 +1305,47 @@ void testGrowthAccountLocalVsEstimatedEvictionAndLimits() {
     KJ_REQUIRE(account.stats().residentDatabases == 0 && account.stats().residentObjects == 0);
     KJ_REQUIRE(account.localTenantBytes("tenant-cold") == 2000ull * PAGE);
 
-    // Folding completely idle cold objects into the remote/bucket baseline bounds
-    // evicted maps to zero while keeping the exact 2,000-page tenant quota full!
     account.absorbIdleColdObjects("tenant-cold");
-    const auto st = account.stats();
+    auto st = account.stats();
     KJ_REQUIRE(st.residentDatabases == 0 && st.residentObjects == 0 &&
-        st.evictedDatabases == 0 && st.evictedObjects == 0,
+        st.evictedDatabases == 0 && st.evictedObjects == 0 && st.trackedObjects == 0,
         "idle cold rollup must leave zero per-database or per-object entries");
+    KJ_REQUIRE(account.localTenantBytes("tenant-cold") == 2000ull * PAGE);
+    KJ_REQUIRE(account.absorbedColdTenantBytes("tenant-cold") == 2000ull * PAGE);
+
+    // Remote refresh to 0 must still keep the 2,000-page tenant full!
+    account.setRemoteTenantBytes("tenant-cold", 0);
+    const Database cold42 = makeDb("ns-cold", "cold-obj-42", 0);
+    const Database cold42Facet = makeDb("ns-cold", "cold-obj-42", 1);
     const Database another = makeDb("ns-cold", "cold-obj-next", 0);
+    // Unverified absorbed object refuses OBJECT_SIZE before verification.
+    KJ_REQUIRE(std::get<Refusal>(account.hold(cold42Facet, PAGE)) == Refusal::OBJECT_SIZE);
+    // Verified brand-new object sees full object headroom but 0 tenant headroom -> QUOTA!
+    account.loadVerifiedObject(another.object, {});
+    KJ_REQUIRE(account.available(another).objectBytesFree == 10 * PAGE);
     KJ_REQUIRE(account.available(another).tenantBytesFree == 0);
+    KJ_REQUIRE(std::get<Refusal>(account.hold(another, PAGE)) == Refusal::QUOTA);
+
+    // Restore cold-obj-42, reopen at PAGE (NO double charge -> stays 2,000 pages), delete it
+    // (frees 1 exact page -> 1,999 pages), and re-absorb -> tables return to 0!
+    account.restoreAbsorbedObject(cold42.object, {{0, PAGE}});
+    account.reopenEvictedDatabase(cold42, PAGE);
+    KJ_REQUIRE(account.localTenantBytes("tenant-cold") == 2000ull * PAGE);
+    account.removeDatabase(cold42);
+    KJ_REQUIRE(account.localTenantBytes("tenant-cold") == 1999ull * PAGE);
+    account.absorbIdleColdObjects("tenant-cold");
+    st = account.stats();
+    KJ_REQUIRE(st.residentDatabases == 0 && st.residentObjects == 0 &&
+        st.evictedDatabases == 0 && st.evictedObjects == 0 && st.trackedObjects == 0);
+    KJ_REQUIRE(account.absorbedColdTenantBytes("tenant-cold") == 1999ull * PAGE);
+
+    // Now the 1 freed page admits `another` once and refuses a second page with QUOTA!
+    account.loadVerifiedObject(another.object, {});
+    KJ_REQUIRE(account.available(another).tenantBytesFree == PAGE);
+    auto h = account.hold(another, PAGE);
+    KJ_REQUIRE(std::holds_alternative<std::unique_ptr<GrowthHold>>(h));
+    std::get<std::unique_ptr<GrowthHold>>(h)->commit();
+    KJ_REQUIRE(account.localTenantBytes("tenant-cold") == 2000ull * PAGE);
     KJ_REQUIRE(std::get<Refusal>(account.hold(another, PAGE)) == Refusal::QUOTA);
   }
 
@@ -1734,43 +1972,74 @@ void testLateCancelledDestructorAcrossLogReplacement() {
     KJ_REQUIRE(account.databaseBytes(db) == PAGE);
   }
 
-  // 2. Consumed record survives owner-log teardown until exact upload coverage settles it
-  //    (owner-log.h:115-117, Item 16): destroying oldLog must NOT free a consumed record's
-  //    capacity for a replacement log!
+  // 2. Consumed records survive owner-log teardown until exact upload coverage settles
+  //    each handed-off commit once (owner-log.h:115-117, Item 16): destroying oldLog
+  //    releases unused reservations immediately while keeping consumed records charged
+  //    against replacementLog until per-commit upload coverage settles them idempotently!
   {
     constexpr uint64_t REC = PAGE + 64;
-    FakeNodeUpload sharedNodeUpload(REC);  // Exact capacity for ONE unuploaded record.
-    GrowthAccount account({.objectBytes = 4 * PAGE, .recordLimit = 64 * 1024});
+    FakeNodeUpload sharedNodeUpload(2 * REC);  // Capacity for TWO unuploaded records.
+    GrowthAccount account({.objectBytes = 10 * PAGE, .recordLimit = 64 * 1024});
     account.bindNamespace("ns-late", "tenant-late");
-    account.setTenantQuota("tenant-late", 4 * PAGE);
-    const ProposedCommit proposed{.previousBytes = 0, .recordBytes = REC, .pageSize = PAGE, .finalPageCount = 1};
+    account.setTenantQuota("tenant-late", 10 * PAGE);
+    const ProposedCommit p1{.previousBytes = 0, .recordBytes = REC, .pageSize = PAGE, .finalPageCount = 1};
+    const ProposedCommit p2{.previousBytes = PAGE, .recordBytes = REC, .pageSize = PAGE, .finalPageCount = 2};
 
+    uint64_t c1 = 0, c2 = 0;
     {
       FakePendingAdmission oldLog(defaultPendingLimits(5000), sharedNodeUpload, /*term=*/1);
-      auto dec = reserveCommit(db, proposed, account, oldLog);
-      KJ_REQUIRE(std::holds_alternative<ReservedCommit>(dec));
-      auto reserved = std::move(std::get<ReservedCommit>(dec));
-      reserved.growth->commit();
-      oldLog.commitTicket(std::move(reserved.pending), REC);
-      // Upload is delayed -> oldLog is destroyed WITHOUT confirmAndUploadAll()!
+      auto d1 = reserveCommit(db, p1, account, oldLog);
+      KJ_REQUIRE(std::holds_alternative<ReservedCommit>(d1));
+      auto r1 = std::move(std::get<ReservedCommit>(d1));
+      r1.growth->commit();
+      c1 = oldLog.commitTicket(std::move(r1.pending), REC);
+
+      auto d2 = reserveCommit(db, p2, account, oldLog);
+      KJ_REQUIRE(std::holds_alternative<ReservedCommit>(d2));
+      auto r2 = std::move(std::get<ReservedCommit>(d2));
+      r2.growth->commit();
+      c2 = oldLog.commitTicket(std::move(r2.pending), REC);
+      // Uploads are delayed -> oldLog is destroyed WITHOUT confirmAndUploadAll()!
     }
-    // Consumed charge MUST remain held in sharedNodeUpload after oldLog teardown!
-    KJ_REQUIRE(sharedNodeUpload.usedBytes == REC,
+    KJ_REQUIRE(c1 == 1 && c2 == 2);
+    KJ_REQUIRE(sharedNodeUpload.usedBytes == 2 * REC,
         "tearing down a log must not release consumed unuploaded records");
 
     FakePendingAdmission replacementLog(defaultPendingLimits(5000), sharedNodeUpload, /*term=*/2);
-    const ProposedCommit nextProp{.previousBytes = PAGE, .recordBytes = REC, .pageSize = PAGE, .finalPageCount = 2};
-    KJ_REQUIRE(std::get<Refusal>(reserveCommit(db, nextProp, account, replacementLog)) ==
-        Refusal::NODE_UNUPLOADED_BYTES,
-        "replacement log must see consumed record's capacity still held until upload settles it");
+    const ProposedCommit p3{.previousBytes = 2 * PAGE, .recordBytes = REC, .pageSize = PAGE, .finalPageCount = 3};
+    const ProposedCommit p4{.previousBytes = 3 * PAGE, .recordBytes = REC, .pageSize = PAGE, .finalPageCount = 4};
+    KJ_REQUIRE(std::get<Refusal>(reserveCommit(db, p3, account, replacementLog)) ==
+        Refusal::NODE_UNUPLOADED_BYTES);
 
-    // Once exact upload coverage settles the handed-off record, replacementLog can proceed.
-    sharedNodeUpload.release(REC);
-    auto nextDec = reserveCommit(db, nextProp, account, replacementLog);
-    KJ_REQUIRE(std::holds_alternative<ReservedCommit>(nextDec));
-    auto nextRes = std::move(std::get<ReservedCommit>(nextDec));
-    nextRes.growth->commit();
-    replacementLog.commitTicket(std::move(nextRes.pending), REC);
+    // Coverage below c1 settles nothing!
+    sharedNodeUpload.settleUploadedThrough(/*term=*/1, 0);
+    KJ_REQUIRE(sharedNodeUpload.usedBytes == 2 * REC);
+    KJ_REQUIRE(std::get<Refusal>(reserveCommit(db, p3, account, replacementLog)) ==
+        Refusal::NODE_UNUPLOADED_BYTES);
+
+    // Coverage through c1 settles EXACTLY c1 once (idempotent on repeat), leaving c2 charged!
+    sharedNodeUpload.settleUploadedThrough(/*term=*/1, c1);
+    sharedNodeUpload.settleUploadedThrough(/*term=*/1, c1);  // Idempotent!
+    KJ_REQUIRE(sharedNodeUpload.usedBytes == REC);
+
+    // Now one record fits on replacementLog, while a second is still refused until c2 uploads!
+    auto d3 = reserveCommit(db, p3, account, replacementLog);
+    KJ_REQUIRE(std::holds_alternative<ReservedCommit>(d3));
+    auto r3 = std::move(std::get<ReservedCommit>(d3));
+    KJ_REQUIRE(std::get<Refusal>(reserveCommit(db, p4, account, replacementLog)) ==
+        Refusal::NODE_UNUPLOADED_BYTES,
+        "commit 2 from oldLog must still hold its capacity until upload covers commit 2");
+
+    // Once upload covers c2, commit 2 settles and p4 fits!
+    sharedNodeUpload.settleUploadedThrough(/*term=*/1, c2);
+    sharedNodeUpload.settleUploadedThrough(/*term=*/1, c2);  // Idempotent!
+    r3.growth->commit();
+    replacementLog.commitTicket(std::move(r3.pending), REC);
+    auto d4 = reserveCommit(db, p4, account, replacementLog);
+    KJ_REQUIRE(std::holds_alternative<ReservedCommit>(d4));
+    auto r4 = std::move(std::get<ReservedCommit>(d4));
+    r4.growth->commit();
+    replacementLog.commitTicket(std::move(r4.pending), REC);
     replacementLog.confirmAndUploadAll();
     KJ_REQUIRE(sharedNodeUpload.usedBytes == 0);
   }
