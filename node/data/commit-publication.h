@@ -7,6 +7,9 @@
 #include <limits>
 #include <optional>
 #include <span>
+#include <stdexcept>
+#include <utility>
+#include <vector>
 
 namespace coworkerd::data {
 
@@ -60,5 +63,48 @@ inline std::optional<CommitPublication> commitPublication(uint32_t pageSize, uin
   for (auto& partner: partners) if (!include(partner)) return {};
   return result;
 }
+
+// One immutable policy for the lifetime of the admission and upload
+// paths. Switch them together only after proving compatibility or draining
+// the old paths (§9.4). The peer record limit never enters this calculation.
+class PublicationPolicy {
+public:
+  explicit PublicationPolicy(CommitEncoder owner, std::vector<CommitEncoder> partners = {})
+      : owner(owner), partners(std::move(partners)), limit(owner.singleRequestBytes) {
+    auto include = [&](const CommitEncoder& writer) {
+      if (!writer.bound || !writer.singleRequestBytes) {
+        throw std::invalid_argument("missing conditional publication policy");
+      }
+      limit = std::min(limit, writer.singleRequestBytes);
+    };
+    include(owner);
+    for (auto& partner: this->partners) include(partner);
+  }
+
+  // Configure GrowthLimits, UploadPolicy and the PartnerLog constructor
+  // together. The factory binds the other partner arguments.
+  template <class Limits, class Upload, class Factory>
+  auto configure(Limits& admission, Upload& upload, Factory makePartner) const {
+    admission.encodedSmallLogLimit = limit;
+    upload.singleRequestBytes = limit;
+    return makePartner(limit);
+  }
+
+  // Before reserveCommit. A missing bound or mismatched account must
+  // refuse the commit, even if the guard could fall back to recordBytes.
+  template <class Budget, class Proposal>
+  bool prepare(const Budget& budget, Proposal& proposal, uint64_t frameBytes) const {
+    if (budget.encodedSmallLogLimit != limit) return false;
+    auto proof = commitPublication(proposal.pageSize, frameBytes, owner, partners);
+    if (!proof || proof->singleRequestBytes != limit) return false;
+    proposal.encodedSmallLogBytes = proof->encodedBytes;
+    return true;
+  }
+
+private:
+  CommitEncoder owner;
+  std::vector<CommitEncoder> partners;
+  uint64_t limit;
+};
 
 }  // namespace coworkerd::data

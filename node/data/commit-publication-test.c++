@@ -45,6 +45,36 @@ void boundaries() {
       "admitted one encoded byte over the request limit");
 }
 
+void sharedLimit() {
+  struct Limits { uint64_t recordLimit, encodedSmallLogLimit; };
+  struct Upload { uint64_t singleRequestBytes; };
+  struct Proposal { uint32_t pageSize; uint64_t encodedSmallLogBytes; };
+  auto other = ltxBlockEncoder({3, 0}, request - 1);
+  for (bool solo: {false, true}) {
+    PublicationPolicy policy(owner, solo ? std::vector<CommitEncoder>{} : std::vector{other});
+    auto limit = solo ? request : request - 1;
+    Limits guard{largerPeerLimit, 0};
+    Upload upload{0};
+    auto partner = policy.configure(guard, upload, [](uint64_t value) { return value; });
+    expect(guard.encodedSmallLogLimit == limit && upload.singleRequestBytes == limit &&
+        partner == limit && guard.recordLimit == largerPeerLimit, "inconsistent publication limits");
+    Proposal proposed{4096, 1};
+    ++guard.recordLimit;
+    expect(policy.prepare(guard, proposed, 4120) &&
+        proposed.encodedSmallLogBytes == commitPublication(4096, 4120, owner)->encodedBytes,
+        "peer policy affected the bound");
+    expect(!policy.prepare(guard, proposed, 4119), "missing bound admitted");
+    ++guard.encodedSmallLogLimit;
+    expect(!policy.prepare(guard, proposed, 4120), "admitted under a different request policy");
+  }
+  for (auto invalid: {CommitEncoder{}, CommitEncoder{request, nullptr}, ltxBlockEncoder({3, 0}, 0)}) {
+    try {
+      PublicationPolicy policy(owner, {invalid});
+    } catch (const std::invalid_argument&) { continue; }
+    throw std::runtime_error("configured an unknown partner encoder");
+  }
+}
+
 void allWriters() {
   constexpr uint64_t wal = 4096 + 24;
   CommitEncoder larger{request + 1, [](uint32_t, uint64_t) -> std::optional<uint64_t> { return request + 1; }};
@@ -75,4 +105,5 @@ void allWriters() {
 int main() {
   boundaries();
   allWriters();
+  sharedLimit();
 }
