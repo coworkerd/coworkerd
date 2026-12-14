@@ -354,6 +354,14 @@ can still target 8 if 7 remains the last claim. It draws a new number. If the
 old create wins, its number cannot satisfy the new manifest.
 The manifest comes first and the claim last.
 
+The hostname and sequence come from the key. The claim body has these JSON fields.
+
+| Field | Value |
+| --- | --- |
+| `format` | Number 1 for this claim encoding |
+| `tenantId` | The tenant id string of section 8 |
+| `number` | A nonempty string carrying the random claim number, identical to the one in the manifest |
+
 1. To add a hostname, read the claim with the largest sequence k, then the manifest of the tenant it names (in
    this order). Refuse if another tenant holds the hostname under section 5, rule 3.
 2. Commit a manifest revision that lists the hostname with a new random claim number and sequence k + 1.
@@ -865,11 +873,12 @@ reconciles all its pages in this order.
    observations at the same `updatedAtUnixMs` once. If counts disagree at the
    latest timestamp and no replacement resolves that tenant, read the
    authoritative hour again. Collect the proof for all remaining legacy counts.
-2. After the last page and any rereads, list the node's retention markers as
-   above and check the current bound, even if the node has left. Suppress the
-   entire hour if it precedes that bound. Keep the hour at the bound. If the
-   check fails, report an incomplete result and deliver no counts for that
-   node and hour.
+2. Start listing the node's retention markers only after the last relevant
+   page and any rereads. Waiting until then for an earlier listing to finish can
+   miss a marker published between pages. Check the current bound as above,
+   even if the node has left. Suppress this node's counts for hours before
+   its bound. Keep the hour at the bound. If the check fails, report an
+   incomplete result and deliver no counts for that node and hour.
 3. For a retained hour, an unresolved tie or a legacy count without proof
    makes the result incomplete. Deliver no counts for that node and hour,
    even as unverified values. Seed no replacement from uncertain evidence.
@@ -880,6 +889,39 @@ replace X with 6 and then 7. While the hour remains in retention, the summing
 visitor receives 7 for X and 4 for Y in every page order. If a scan sees 6
 and a sweep expires the hour and deletes 7 before the next page, the final
 bound check suppresses both X and Y. A check before paging could return 6.
+
+For a tenant's hourly total, each node contributes as observed during the
+query. The sum can mix observation times. It need not match the total at
+any single instant. Apply the proof, expiry, deduplication and completeness
+rules above separately for each node and UTC hour.
+
+For this total, count every node whose `usage-retention/` prefix the query
+lists as a node read in the query. Include live, offline and
+retired nodes, with or without usage rows. If a retired node's only object
+is its marker, that marker still supplies its bound. Cleanup may remove a
+row only after the corresponding node's marker permits it.
+
+The incomplete mark warns that a delivered total may be smaller than the
+amount recorded. It applies only when the query delivers at least one count
+for the tenant and hour. Mark that total incomplete if the query suppresses
+an expired contribution or the hour precedes any such node's first retained
+hour, even when cleanup already removed the row. If every contribution is
+expired or absent, omit the hour entirely. Return neither a zero nor an
+incomplete mark for it. The bounds read above suffice. No new field or
+coordination between nodes is needed.
+
+Suppose A recorded 5 and B recorded 7 for the same tenant and hour. Check A
+while it retains the hour. Then A seals the hour, B seals it and the query
+checks B. The total goes from 12 to 7 to 0, yet the query returns **5 marked
+incomplete** in either page order. The same result holds if B alone sealed
+the hour before the query and A retains it throughout.
+Conversely, if the query finds A's contribution expired and B's retained,
+it returns **7 marked incomplete**. A query that finds both expired omits
+the hour.
+
+In ordinary use this affects hours at the retention boundary while cleanup
+has advanced further on some nodes than others. An older marker on a retired
+node leaves hours at or after its bound unaffected.
 
 The source may revisit pages or set candidates aside by node, hour and tenant.
 It must state how much it holds during reconciliation and when ordinary traffic

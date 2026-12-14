@@ -21,12 +21,12 @@ struct RequestTenants {
 };
 using ResolvedTenants = std::variant<RequestTenants, LookupError>;
 
-// Fake cold, missing or updated providers through CatalogSource. Hold one
+// Fake cold, missing or updated providers through TenantAccess. Hold one
 // request across refresh, replace an attachment and evict a consumer.
 // Only loaded dependents of the changed provider should be recomputed.
 class Dependencies {
 public:
-  explicit Dependencies(TenantCatalog&);
+  explicit Dependencies(TenantAccess&);
   ~Dependencies();
   kj::Promise<ResolvedTenants> resolve(Tenant source);
   std::vector<std::string> dependents(const std::string& providerId) const;

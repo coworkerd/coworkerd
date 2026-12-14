@@ -18,14 +18,32 @@ struct Claim {
   std::string hostname, tenantId, number;
   uint64_t sequence;
 };
+std::string freshClaimNumber();
 std::string encodeClaim(const Claim&);
 std::optional<Claim> decodeClaim(const HostnameKey&, std::string_view);
 bool ownsHostname(const Claim& latest, const Manifest& current);
+
+// Shared by readers and by ClaimStore::largest. A missing hint or claim
+// is nullopt. Corrupt facts and failed requests reject the promise.
+// startAfter applies only to the first page. Continue even past empty pages.
+class ClaimDirectory {
+public:
+  virtual ~ClaimDirectory() = default;
+  virtual kj::Promise<std::optional<uint64_t>> hint(std::string hostname) = 0;
+  virtual kj::Promise<ObjectListingPage> listPage(std::string prefix, std::string startAfter,
+      std::string token) = 0;
+  virtual kj::Promise<std::optional<Claim>> readClaim(std::string hostname, uint64_t sequence) = 0;
+};
+kj::Promise<std::optional<Claim>> largestClaim(ClaimDirectory&, std::string hostname);
 
 enum class ClaimResult { CLAIMED, TAKEN, RELEASED, PENDING };
 class ClaimStore {
 public:
   virtual ~ClaimStore() = default;
+  // Never issue a previous number, even after a restart, withdrawal or
+  // lost reply. Use freshClaimNumber() for each draw. A local counter or
+  // small pool is insufficient. The module also mixes in an independent
+  // draw to protect against a provider that restarts with its old state.
   virtual std::string randomNumber() = 0;
   // Compare the canonical hostname to the configured host. The system
   // tenant id has no role in that comparison.
@@ -49,20 +67,29 @@ public:
   virtual kj::Promise<bool> replacePair(Claim expected, Claim replacement) = 0;
   virtual kj::Promise<bool> removePair(Claim) = 0;
   virtual kj::Promise<bool> createOnce(Claim) = 0;
+  // Each call starts a fresh publication, even for the same claim. Write
+  // the hint and announce at a new change-list position. The adapter
+  // retries an outstanding announcement at its original position (§7.1).
   virtual kj::Promise<void> publishHints(Claim) = 0;
 };
 
+// A verified claim may be reused while its pair is still present. Invalidate
+// a miss on the post-claim change even if the manifest revision is unchanged.
+kj::Promise<std::optional<Claim>> resolveHostname(ClaimStore&, std::string hostname);
+
 // Reject the default hostname. Read largest then its manifest. Adding a
-// name already held by the tenant changes nothing. Otherwise list a single
-// fresh pair and create k+1. An existing claim with that exact tenant and
-// number also succeeds. The same tenant with another number is a conflict.
-// A lost race removes only our own pair. A successful claim publishes a
+// name the tenant holds repeats publication without changing its pair or
+// revision. Otherwise list a fresh pair and create k+1. An existing claim
+// with that tenant and number succeeds. A different number is a conflict.
+// A lost create removes only its own pair. A successful claim publishes a
 // change even if a reader already saw the revision. Repair first reads the
 // stored sequence. Retry an absent claim with the original number there.
-// On a different claim, check ownership again before replacing the pair
-// or removing just that attempt. Never carry its number to a later slot.
+// On a different claim, check ownership again before replacing or removing
+// the pair. Never carry its number to a later slot.
 // A historical success does not establish present ownership. Recheck largest
-// and its pair. Never roll back current or remove a replacement pair.
+// and its pair. A foreign owner rules out all attempts through its slot.
+// Recheck replacements against that boundary. An explicit release still
+// removes only its original pair. Never roll back current.
 kj::Promise<ClaimResult> addHostname(ClaimStore&, std::string tenantId, std::string hostname);
 kj::Promise<ClaimResult> repairHostname(ClaimStore&, std::string tenantId, std::string hostname);
 kj::Promise<ClaimResult> releaseHostname(ClaimStore&, Claim);
