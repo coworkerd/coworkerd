@@ -229,6 +229,7 @@ struct Fake final: CatalogSource, ContentGraph {
           tooLarge = 0;
           candidate = 0;
         }
+        if (stalls.contains("list:" + id)) co_await step("list:" + id);
         listings.emplace_back(manifestsPrefix(id), candidate);
         uint64_t largest = 0;
         for (auto it = versions.upper_bound(candidate); it != versions.end(); ++it) largest = it->first;
@@ -1651,6 +1652,145 @@ void failedWinner(kj::WaitScope& wait) {
   }
 }
 
+// The hostname probe has queued A with a supplied pair, but its deferred
+// ID read has not started yet. A second caller can keep that fork alive.
+void queuedProof(kj::WaitScope& wait) {
+  Fixture f(wait);
+  auto& s = f.store;
+  for (auto id : {"a", "b"}) s.route(id, "site.test", "/");
+  s.put("a").hostnames["site.test"] = {"old", 1};
+  s.claim("a", "site.test", "old");
+  f.start();
+  auto manifest = s.delay("read:a");
+  std::optional<kj::Promise<Lookup>> host(f.catalog.route("site.test", "/"));
+  check(!host->poll(wait), "old manifest did not suspend");
+  s.put("a", 2).hostnames.clear();
+  s.put("b").hostnames["site.test"] = {"new", 2};
+  s.claim("b", "site.test");
+  auto claim = s.delay("claim:site.test");
+  auto winner = f.catalog.byId("b");
+  check(!winner.poll(wait) && s.calls["claim:site.test"] == 2, "winner did not reach claim");
+  manifest->fulfill();
+  kj::evalLater([] {}).wait(wait);
+  auto follower = f.catalog.byId("a");
+  // B reads its manifest again after observing the winning claim.
+  // Cancel H right there, before a retry can see B a second time.
+  bool queued = false;
+  s.afterRead = [&](uint64_t) {
+    if (host && s.manifestReads.back() == key(ManifestKey{"b", 1})) {
+      queued = !s.calls["code:a"] && s.calls["read:a"] == 1;
+      host.reset();
+    }
+  };
+  s.errors.insert("code:b");
+  claim->fulfill();
+  error(winner.wait(wait), LookupError::STORAGE_UNAVAILABLE);
+  s.afterRead = {};
+  check(queued && s.calls["code:b"] == 1 && s.calls["claim:site.test"] == 2, "missed the queued ID load");
+  check(expect(follower.wait(wait), "a", 2)->verified.empty(), "queued proof survived its successor");
+  check(s.calls["read:a"] == 2 && expect(f.get("a"), "a", 2)->verified.empty(), "stale ID cache");
+  error(f.route("site.test", "/"), LookupError::STORAGE_UNAVAILABLE);
+}
+
+// The final deletion check takes precedence over a revision observed
+// through a different lookup while the listing was in flight.
+void deletionWithMinimum(kj::WaitScope& wait) {
+  Fixture f(wait);
+  auto& s = f.store;
+  s.route("a", "live.test", "/");
+  s.put("a").hostnames["former.test"] = {"old", 1};
+  s.claim("a", "former.test", "old");
+  f.start();
+  auto listing = s.delay("list:a");
+  auto old = f.catalog.route("former.test", "/");
+  check(!old.poll(wait), "former hostname listing did not suspend");
+  auto& current = s.put("a", 2);
+  current.hostnames.clear();
+  current.hostnames["live.test"] = {"new", 1};
+  s.claim("a", "live.test");
+  auto held = expect(f.get("a"), "a", 2);
+  expect(f.route("live.test", "/"), "a", 2);
+  s.deleted.insert("a");
+  s.errors.insert("claim:former.test");
+  listing->fulfill();
+  error(old.wait(wait), LookupError::NOT_FOUND);
+  check(s.calls["claim:former.test"] == 1, "retried a confirmed deletion");
+  error(f.get("a"), LookupError::NOT_FOUND);
+  error(f.route("live.test", "/"), LookupError::NOT_FOUND);
+  check(held->verified.size() == 1, "changed an already selected snapshot");
+}
+
+// A lost the race for the slot and stopped before removing its pair.
+// Its rechecks can raise a floor but cannot cancel an equal claim read.
+void winningClaimDuringRecheck(kj::WaitScope& wait) {
+  enum Reply { CURRENT, MISSING, OLDER };
+  for (auto reply : {CURRENT, MISSING, OLDER}) {
+    Fixture f(wait);
+    auto& s = f.store;
+    auto slot = reply == OLDER ? 2u : 1u;
+    if (reply == OLDER) {
+      s.put("former").hostnames["site.test"] = {"old", 1};
+      s.claim("former", "site.test", "old");
+      s.put("former", 2).hostnames.clear();
+    }
+    s.put("a").hostnames["site.test"] = {"loser", slot};
+    s.route("b", "site.test", "/");
+    s.put("b").hostnames["site.test"] = {"new", slot};
+    f.start();
+    expect(f.get("a"), "a");
+    if (reply == CURRENT) s.claim("b", "site.test");
+    auto gate = s.delay("claim:site.test");
+    auto request = f.catalog.route("site.test", "/");
+    check(!request.poll(wait), "winner claim did not suspend");
+    if (reply != CURRENT) s.claim("b", "site.test");
+    for (unsigned i = 0; i < 4; ++i) {
+      s.now += standard.recheckMs;
+      f.catalog.recheckDue().wait(wait);
+      check(!request.poll(wait) && s.calls["claim:site.test"] == i + 3,
+          "loser's recheck restarted the winning claim");
+    }
+    gate->fulfill();
+    expect(request.wait(wait), "b");
+    check(!s.calls["read:former"] && s.calls["claim:site.test"] == (reply == CURRENT ? 6u : 7u),
+        "did not enforce the observed slot");
+  }
+}
+
+void ownershipBeforeOtherClaims(kj::WaitScope& wait) {
+  for (bool byId : {false, true}) {
+    Fixture f(wait, {4, 0, 0, 100, 1000, 200});
+    auto& s = f.store;
+    s.put("a");
+    s.route("b", "site.test", "/");
+    f.start();
+    auto listing = s.delay("list:a");
+    auto request = f.catalog.route("site.test", "/a");
+    check(!request.poll(wait) && s.calls["list:a"] == 1, "fallback listing did not suspend");
+    s.put("b").hostnames["site.test"] = {"new", 1};
+    if (!byId) s.put("b").hostnames["other.test"] = {"other", 1};
+    s.claim("b", "site.test");
+    s.errors.insert("claim:other.test");
+    if (byId) {
+      // The confirmation read still proves ownership even when the
+      // next revision adds another hostname whose lookup fails.
+      auto claim = s.delay("claim:site.test");
+      auto owner = f.catalog.byId("b");
+      check(!owner.poll(wait), "ID claim did not suspend");
+      s.put("b", 2).hostnames["other.test"] = {"other", 1};
+      claim->fulfill();
+      error(owner.wait(wait), LookupError::STORAGE_UNAVAILABLE);
+    } else {
+      error(f.route("site.test", "/a"), LookupError::STORAGE_UNAVAILABLE);
+    }
+    // The path first exists after B's ownership has been confirmed.
+    s.put("a", 2).workers["worker"].routes.push_back({"*", "/a"});
+    listing->fulfill();
+    error(request.wait(wait), LookupError::STORAGE_UNAVAILABLE);
+    s.errors.clear();
+    expect(f.route("site.test", "/a"), "b", byId ? 2 : 1);
+  }
+}
+
 void joinedRevision(kj::WaitScope& wait) {
   for (bool absent : {true, false}) {
     Fixture f(wait);
@@ -2122,6 +2262,10 @@ int main() {
   kj::EventLoop loop;
   kj::WaitScope wait(loop);
   failedWinner(wait);
+  queuedProof(wait);
+  deletionWithMinimum(wait);
+  winningClaimDuringRecheck(wait);
+  ownershipBeforeOtherClaims(wait);
   joinedRevision(wait);
   releaseAfterProbe(wait);
   historicalDeletion(wait);
