@@ -1,11 +1,13 @@
 #pragma once
 
+#include "locator-recovery.h"
 #include "term-membership.h"
 #include "object-store.h"
 
 #include <kj/debug.h>
 
 #include <algorithm>
+#include <exception>
 #include <utility>
 
 namespace coworkerd { class ListingProgress; }
@@ -25,6 +27,9 @@ struct TermChecks {
   // Shared by all acquisitions. Covers the original process identity
   // and the specific term stopped by OwnerDrain.
   std::function<bool(const TermRecord&)> fenced;
+  // Confirm the exact name through the alarm module (§11), including
+  // after a lost reply. A live candidate cannot serve until OPEN wins.
+  std::function<kj::Promise<AlarmLocator>(AlarmLocator)> confirmLocator;
   // When the adapter queues fresh creates, wait here. The store must
   // dispatch createOnce immediately after the final membership check.
   std::function<kj::Promise<void>()> waitToDispatch = nullptr;
@@ -56,22 +61,7 @@ public:
 
   kj::Promise<std::optional<TermRecord>> latest(Shard scope) override {
     requireScope(scope);
-    Progress progress;
-    uint64_t highest = 0;
-    std::string cursor;
-    do {
-      auto page = co_await objects.listPage(epochsPrefix(scope), 1000, cursor);
-      checkLive();
-      progress.advance(page.nextToken);
-      for (auto& item : page.objects) {
-        auto parsed = parseKey(item.key);
-        auto epoch = parsed ? std::get_if<EpochKey>(&*parsed) : nullptr;
-        if (epoch && epoch->kind == EpochKey::TERM && epoch->shard == scope) {
-          highest = std::max(highest, epoch->number);
-        }
-      }
-      cursor = std::move(page.nextToken);
-    } while (!cursor.empty());
+    auto highest = co_await highestNumber();
     if (!highest) co_return std::nullopt;
     co_return co_await readTerm(highest);
   }
@@ -120,11 +110,38 @@ public:
     // Later joins do not invalidate the dispatched winner. Compare the
     // complete original bytes, including the nonce and unknown fields.
     KJ_REQUIRE(!fenced(proposal), "term fenced during creation");
-    co_return winner == bytes ? Creation::MATCH : Creation::CONFLICT;
+    if (winner != bytes) co_return Creation::CONFLICT;
+    matched = std::move(proposal);
+    co_return Creation::MATCH;
   }
 
   kj::Promise<Start> createStart(Shard scope, uint64_t number, Start intent) override {
     requireScope(scope);
+    if (intent == Start::OPEN) {
+      // A read-back never needs to create a locator. In particular, do
+      // not recreate one already retired by a later OPEN.
+      if (auto existing = co_await start(scope, number)) co_return *existing;
+      KJ_REQUIRE(matched.has_value() && matched->number == number, "OPEN without a matching term");
+      auto claim = *matched;
+      std::exception_ptr failure;
+      try {
+        co_await checkCandidate(claim);
+        auto expected = termLocator(claim);
+        KJ_REQUIRE(checks.confirmLocator != nullptr, "missing locator publisher");
+        auto proof = co_await checks.confirmLocator(expected);
+        KJ_REQUIRE(proof == expected, "unrelated alarm locator");
+        co_await checkCandidate(claim);
+      } catch (const kj::Exception&) {
+        failure = std::current_exception();
+      }
+      if (failure) {
+        // A competing VOID or an identical attempt may have won during
+        // the wait. An absent start cannot stand in for failed proof.
+        if (auto existing = co_await start(scope, number)) co_return *existing;
+        std::rethrow_exception(failure);
+      }
+      KJ_REQUIRE(!fenced(claim), "fenced before OPEN dispatch");
+    }
     auto winner = co_await create({scope, number, EpochKey::START}, codecs.encodeStart(intent));
     auto result = codecs.decodeStart(winner);
     KJ_REQUIRE(result.has_value(), "invalid term start");
@@ -170,6 +187,42 @@ private:
   Shard shard;
   Member member;
   TermChecks checks;
+  std::optional<TermRecord> matched;
+
+  kj::Promise<uint64_t> highestNumber() {
+    Progress progress;
+    uint64_t highest = 0;
+    std::string cursor;
+    do {
+      auto page = co_await objects.listPage(epochsPrefix(shard), 1000, cursor);
+      checkLive();
+      progress.advance(page.nextToken);
+      requireStorage(page.commonPrefixes.empty(), "incomplete term listing");
+      for (auto& item : page.objects) {
+        auto parsed = parseKey(item.key);
+        auto epoch = parsed ? std::get_if<EpochKey>(&*parsed) : nullptr;
+        if (epoch && epoch->kind == EpochKey::TERM && epoch->shard == shard) {
+          highest = std::max(highest, epoch->number);
+        }
+      }
+      cursor = std::move(page.nextToken);
+    } while (!cursor.empty());
+    co_return highest;
+  }
+
+  // The candidate may publish a clue, but cannot serve yet. In particular,
+  // a higher term, a release or a namespace deletion can land during proof.
+  kj::Promise<void> checkCandidate(const TermRecord& claim) {
+    KJ_REQUIRE(!fenced(claim), "fenced OPEN candidate");
+    auto current = co_await highestNumber();
+    KJ_REQUIRE(current == claim.number, "superseded OPEN candidate");
+    auto bytes = co_await read(key(EpochKey{shard, current, EpochKey::TERM}));
+    KJ_REQUIRE(bytes == codecs.encodeTerm(claim), "different OPEN candidate");
+    auto released = co_await release(shard, current);
+    KJ_REQUIRE(!released, "released OPEN candidate");
+    auto eligible = co_await active(shard);
+    KJ_REQUIRE(eligible && !fenced(claim), "inactive OPEN candidate");
+  }
 
   void checkLive() const { KJ_REQUIRE(checks.live(), "shard acquisition fenced"); }
   void requireScope(const Shard& scope) const {

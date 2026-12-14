@@ -89,6 +89,10 @@ struct Store {
   enum Mode { NORMAL, LOST, IN_FLIGHT, FAILED } mode = NORMAL;
   bool live = true, active = true, expireOnRead = false, failListing = false;
   unsigned cycle = 0, membershipReads = 0;
+  uint64_t listed = 0;
+  bool grouped = false;
+  std::function<kj::Promise<AlarmLocator>(AlarmLocator)> confirm =
+      [](AlarmLocator locator) -> kj::Promise<AlarmLocator> { return locator; };
   bool incomplete = false, stopped = false, unavailable = false;
   std::vector<Member> current = original;
   std::function<kj::Promise<void>()> queued = [] { return kj::READY_NOW; };
@@ -121,7 +125,10 @@ struct Store {
     ++lists;
     KJ_REQUIRE(prefix == epochsPrefix(shard));
     ObjectListingPage page;
-    if (cycle) {
+    if (grouped) page.commonPrefixes.push_back(prefix);
+    if (listed) {
+      page.objects = {{name(listed)}};
+    } else if (cycle) {
       if (cycle <= 3) page.nextToken = cycle == 2 ? "B" : "A";
       ++cycle;
     } else if (cursor.empty()) {
@@ -149,6 +156,7 @@ struct Store {
         return current;
       },
       [this](const TermRecord& term) { return term.instance != "instance" || (stopped && term.number == 9); },
+      [this](AlarmLocator locator) { return confirm(std::move(locator)); },
       [this] { return queued(); }
     });
   }
@@ -266,6 +274,121 @@ void evidence(kj::WaitScope& wait) {
   }
 }
 
+void locatorBeforeOpen(kj::WaitScope& wait) {
+  for (bool first: {true, false}) {
+    Store store;
+    auto terms = store.terms();
+    auto claim = proposal();
+    if (first) {
+      claim.number = 1;
+      claim.previousTerm = 0;
+      claim.previousOwner.reset();
+      claim.reason = "first";
+    } else {
+      claim.previousOwner = self;
+      claim.reason = "partners";
+    }
+    store.listed = claim.number;
+    auto gate = kj::newPromiseAndFulfiller<void>();
+    AlarmLocator wanted{self.nodeId, self.nodeEpoch, shard, claim.number, claim.nonce};
+    unsigned proofs = 0;
+    store.confirm = [&](AlarmLocator locator) -> kj::Promise<AlarmLocator> {
+      expect(locator == wanted && key(locator) == key(wanted), "wrong locator for the matched proposal");
+      ++proofs;
+      co_await gate.promise;
+      co_return locator;
+    };
+    expect(terms.createTerm(claim, original, {}).wait(wait) == Creation::MATCH, "term did not win");
+    auto pending = terms.createStart(shard, claim.number, Start::OPEN);
+    expect(!pending.poll(wait) && proofs == 1 && store.writes == 1 && store.bucket.size() == 1,
+        "sent OPEN before the locator was confirmed");
+    store.mode = Store::LOST;
+    gate.fulfiller->fulfill();
+    expect(pending.wait(wait) == Start::OPEN && store.writes == 2 &&
+        store.bucket.at(name(claim.number, EpochKey::START)) == "open", "lost OPEN reply");
+    expect(terms.createStart(shard, claim.number, Start::OPEN).wait(wait) == Start::OPEN &&
+        proofs == 1 && store.writes == 2, "read-back republished a retired locator or start");
+  }
+}
+
+void locatorRaces(kj::WaitScope& wait) {
+  for (unsigned fault = 0; fault < 14; ++fault) {
+    Store store;
+    auto terms = store.terms();
+    auto term = proposal();
+    expect(terms.createTerm(term, original, {}).wait(wait) == Creation::MATCH, "missing claim");
+    auto gate = kj::newPromiseAndFulfiller<void>();
+    store.confirm = [&](AlarmLocator clue) -> kj::Promise<AlarmLocator> {
+      co_await gate.promise;
+      switch (fault) {
+        case 0: clue.nodeId = "other"; break;
+        case 1: ++clue.memberEpoch; break;
+        case 2: clue.shard.namespaceId = other.namespaceId; break;
+        case 3: ++clue.shard.number; break;
+        case 4: --clue.shardEpoch; break;
+        case 5: clue.presence[0] = 'b'; break;
+        case 6: failStorage("unproved locator after a lost reply");
+      }
+      co_return clue;
+    };
+    auto pending = terms.createStart(shard, 9, Start::OPEN);
+    expect(!pending.poll(wait) && store.writes == 1, "start did not await proof");
+    switch (fault) {
+      case 7: store.stopped = true; break;
+      case 8: store.live = false; break;
+      case 9: store.active = false; break;
+      case 10:
+        store.listed = 10;
+        store.bucket[name(10)] = store.bucket.at(name(9));
+        break;
+      case 11: store.bucket[name(9)] += "-other"; break;
+      case 12: store.bucket[name(9, EpochKey::RELEASED)] = "released"; break;
+      case 13: store.grouped = true; break;
+    }
+    gate.fulfiller->fulfill();
+    rejected(kj::mv(pending), wait);
+    expect(store.writes == 1 && !store.bucket.contains(name(9, EpochKey::START)),
+        "published OPEN on stale or incomplete proof");
+  }
+
+  for (bool failed: {false, true}) {
+    Store store;
+    auto terms = store.terms();
+    auto gate = kj::newPromiseAndFulfiller<void>();
+    unsigned proofs = 0;
+    store.confirm = [&](AlarmLocator clue) -> kj::Promise<AlarmLocator> {
+      ++proofs;
+      co_await gate.promise;
+      if (failed) failStorage("reply lost");
+      co_return clue;
+    };
+    expect(terms.createTerm(proposal(), original, {}).wait(wait) == Creation::MATCH, "missing claim");
+    auto pending = terms.createStart(shard, 9, Start::OPEN);
+    expect(!pending.poll(wait) && proofs == 1, "no pending locator");
+    expect(terms.createStart(shard, 9, Start::VOID).wait(wait) == Start::VOID && proofs == 1,
+        "VOID waited for a locator");
+    gate.fulfiller->fulfill();
+    expect(pending.wait(wait) == Start::VOID && proofs == 1, "lost competing VOID");
+  }
+
+  Store store;
+  unsigned proofs = 0;
+  store.confirm = [&](AlarmLocator clue) -> kj::Promise<AlarmLocator> { ++proofs; return clue; };
+  auto terms = store.terms();
+  rejected(terms.createStart(shard, 9, Start::OPEN), wait);
+  expect(terms.createTerm(proposal(), original, {}).wait(wait) == Creation::MATCH, "missing claim");
+  rejected(terms.createStart(shard, 8, Start::OPEN), wait);
+  store.active = false;
+  rejected(terms.createStart(shard, 9, Start::OPEN), wait);
+  store.active = true;
+  store.stopped = true;
+  rejected(terms.createStart(shard, 9, Start::OPEN), wait);
+  store.stopped = false;
+  store.listed = 10;
+  rejected(terms.createStart(shard, 9, Start::OPEN), wait);
+  expect(!proofs && store.writes == 1, "published a locator without a live winning term");
+}
+
 void winners(kj::WaitScope& wait) {
   for (auto mode : {Store::NORMAL, Store::LOST}) {
     Store store;
@@ -285,18 +408,24 @@ void winners(kj::WaitScope& wait) {
     expect(terms.createStart(shard, 9, Start::OPEN).wait(wait) == Start::VOID, "overrode a VOID");
     store.bucket[name(9, EpochKey::START)] = "invalid";
     rejected(terms.createStart(shard, 9, Start::OPEN), wait);
-    expect(store.writes == 5, "retried a conditional write");
+    expect(store.writes == 3, "retried a conditional write");
   }
   Store store;
   auto terms = store.terms();
   store.mode = Store::IN_FLIGHT;
   rejected(terms.createTerm(proposal(), original, {}), wait);
   rejected(terms.createStart(shard, 9, Start::OPEN), wait);
-  expect(store.reads == 2 && store.writes == 2, "409 proved success or triggered a second PUT");
+  expect(store.reads == 2 && store.writes == 1, "409 proved success or triggered a second PUT");
   store.mode = Store::FAILED;
   store.bucket[name(9)] = Records{}.encodeTerm(proposal());
   rejected(terms.createTerm(proposal(), original, {}), wait);
   expect(store.reads == 2, "definite failure became a successful retry");
+  expect(terms.createTerm(proposal(), std::nullopt, {}).wait(wait) == Creation::MATCH, "lost term");
+  store.mode = Store::IN_FLIGHT;
+  auto writes = store.writes;
+  rejected(terms.createStart(shard, 9, Start::OPEN), wait);
+  expect(store.writes == writes + 1 && !store.bucket.contains(name(9, EpochKey::START)),
+      "unconfirmed OPEN was repeated or counted as success");
 }
 
 void queuedCreate(kj::WaitScope& wait) {
@@ -477,8 +606,10 @@ void fenced(kj::WaitScope& wait) {
 int main() {
   kj::EventLoop loop;
   kj::WaitScope wait(loop);
-  markerBeforeTerm(wait);
   evidence(wait);
+  locatorBeforeOpen(wait);
+  markerBeforeTerm(wait);
+  locatorRaces(wait);
   winners(wait);
   queuedCreate(wait);
   returningPartner(wait);
