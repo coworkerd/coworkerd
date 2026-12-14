@@ -3094,8 +3094,25 @@ void testRealObjectStoreHintAndLocatorAdapters(kj::AsyncIoContext& io) {
       srcB.dbs[OBJ_SHARD_A2] = AuthoritativeDb::synced(1, 1000, true, true);
 
       // Pause sibling shard B INSIDE readAlarm() right before dispatch!
-      auto wakeB = wakeDue(*delStore, srcB, SHARD_A2, t1, 2000, SHARD_COUNT);
-      KJ_REQUIRE(!wakeB.poll(wait));
+      // Drive wakeB in a kj::TaskSet and wait deterministically on `enteredRead`
+      // so real loopback TCP LIST completes on both epoll (Linux) and kqueue (macOS).
+      struct WakeErrHandler final: kj::TaskSet::ErrorHandler {
+        void taskFailed(kj::Exception&& e) override { kj::throwFatalException(kj::mv(e)); }
+      };
+      WakeErrHandler wakeErrHandler;
+      kj::TaskSet wakeTasks(wakeErrHandler);
+      auto enteredRead = kj::newPromiseAndFulfiller<void>();
+      auto wakeBDone = kj::newPromiseAndFulfiller<void>();
+      srcB.onReadAlarm = [&](const std::string&) {
+        if (enteredRead.fulfiller->isWaiting()) enteredRead.fulfiller->fulfill();
+      };
+      auto runWakeB = [](HintStore& st, AlarmSource& src, Term t,
+          kj::Own<kj::PromiseFulfiller<void>> done) -> kj::Promise<void> {
+        co_await wakeDue(st, src, SHARD_A2, t, 2000, SHARD_COUNT);
+        done->fulfill();
+      };
+      wakeTasks.add(runWakeB(*delStore, srcB, t1, kj::mv(wakeBDone.fulfiller)));
+      enteredRead.promise.wait(wait);
       KJ_REQUIRE(srcB.heldReads.size() == 1 && srcB.dbs[OBJ_SHARD_A2].firedCount == 0);
 
       // Plant `.deleted` right before shard A's OBJ_1 latest() HEAD check.
@@ -3113,7 +3130,7 @@ void testRealObjectStoreHintAndLocatorAdapters(kj::AsyncIoContext& io) {
 
       // Resume paused sibling shard B -> MUST NOT dispatch!
       srcB.releaseAllReads();
-      wakeB.wait(wait);
+      wakeBDone.promise.wait(wait);
       KJ_REQUIRE(srcB.dbs[OBJ_SHARD_A2].opens == 1);
       KJ_REQUIRE(srcB.dbs[OBJ_SHARD_A2].firedCount == 0,
           "real HTTP paused sibling shard B must NEVER dispatch after A observed .deleted");
