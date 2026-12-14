@@ -20,7 +20,7 @@
 // corrupt files, missing positions, overlapping ranges and late old terms.
 namespace coworkerd::data {
 
-// Per database scan, bound compact input records, expanded log and
+// Per database scan, bound compact input records, selected log and
 // exclusion records, and replacement evidence separately. Ordinary traffic
 // reaches this bound after about 22.8 days at one irregular upload per
 // 30 seconds without cleanup, sooner with splits or partner duplicates.
@@ -98,8 +98,9 @@ struct Covered {
   // cuts require a covering snapshot and the normal retention checks.
   bool outsideChain = false;
   // With retentionMs set, only an EXPIRED range can be pruned, after
-  // rechecking every contributor, the latest term and the lease. Only a
-  // KEPT endpoint can supply a restore point. UNKNOWN needs fresh evidence.
+  // rechecking every contributor, the latest term and the lease. The
+  // range and endpoint must both be KEPT for this file to offer its end.
+  // A different file can still offer that point. UNKNOWN needs fresh evidence.
   Retention range = Retention::KEPT;
   Retention endpoint = Retention::KEPT;
   // Only physical replacements. An endpoint-only witness can rule out
@@ -207,14 +208,63 @@ struct CoverageState {
   ReplacementFiles replacements;
   std::optional<CoverageCursor> cursor;
   std::optional<uint64_t> retentionMs;
+
+  // On capacity failure first shrink the victim page. If a single
+  // small log still does not fit, bisect its logical range and replay
+  // the same evidence into forPage(page()) with a fresh state each time.
+  // The caller saves or confirms every batch's witnesses. Only the
+  // original object can be removed, and only after finish() succeeds.
+  class Slices {
+  public:
+    struct Result {
+      File obsolete;
+      Retention range, endpoint;
+    };
+
+    explicit Slices(ListedFile victim)
+        : part(victim), result{victim.file, Retention::EXPIRED, Retention::KEPT} {
+      if (part.file.kind != File::SMALL_LOG || !part.file.start || part.file.end < part.file.start)
+        throw std::invalid_argument("only small logs can be split for coverage");
+    }
+    std::span<const ListedFile> page() const { return {&part, done ? 0u : 1u}; }
+    void split() {
+      if (done || part.file.start == part.file.end)
+        throw std::length_error("coverage cannot be narrowed further");
+      pending.push_back(part.file.end);
+      part.file.end = part.file.start + (part.file.end - part.file.start) / 2;
+    }
+    void accept(std::span<const Covered> proofs) {
+      if (done || proofs.size() > 1 || (!proofs.empty() && proofs.front().obsolete != part.file))
+        throw std::invalid_argument("wrong coverage interval");
+      auto status = proofs.empty() ? Retention::KEPT : proofs.front().range;
+      if (status == Retention::KEPT || result.range == Retention::EXPIRED) result.range = status;
+      if (pending.empty()) {
+        result.endpoint = proofs.empty() ? Retention::KEPT : proofs.front().endpoint;
+        done = true;
+      } else {
+        part.file.start = part.file.end + 1;
+        part.file.end = pending.back();
+        pending.pop_back();
+      }
+    }
+    Result finish() const {
+      if (!done) throw std::logic_error("incomplete coverage query");
+      return result;
+    }
+  private:
+    ListedFile part;
+    Result result;
+    std::vector<uint64_t> pending;  // at most 64 ends by bisection
+    bool done = false;
+  };
 };
 // Set retentionMs (including zero) for pruning and restore. For small
 // logs combine qualifying ranges per position, including equal ends.
-// For a merge or snapshot only a replacement extending strictly past
-// its end expires that point. An omitted file is kept. A call returns
+// A retained merge or snapshot loses its point only to a replacement
+// extending strictly past it. An omitted file is kept. A call returns
 // at most MAX_PLANNING_RECORDS contributor entries in total. Discard
-// the operation on length_error
-// or invalid_argument (inconsistent cut links or a superseded owner).
+// a failed query. Retry length_error with a smaller scope if possible.
+// Invalid links or a superseded owner throw invalid_argument.
 // With retentionMs unset, report only the earliest single full cover
 // for structural queries, without an age decision.
 std::vector<Covered> coveredFiles(std::span<const ListedFile> page, Term owner, CoverageState&);

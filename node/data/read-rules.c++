@@ -28,38 +28,8 @@ size_t retained(const ReadPlan& plan) {
       plan.logs.size() + plan.snapshot.has_value();
 }
 
-// Consume starts once. Even after preferring a short log of a higher
-// term, a longer overlapping log may still cover the next position.
-std::optional<ReadFailure> extend(ReadPlan& plan, std::vector<File>& logs, size_t buffered) {
-  std::sort(logs.begin(), logs.end(), [](const File& a, const File& b) { return a.start < b.start; });
-  std::priority_queue<File, std::vector<File>, decltype(&lowerPriority)> active(lowerPriority);
-  plan.through = plan.snapshot ? plan.snapshot->end : 0;
-  auto next = logs.begin();
-  while (plan.through < UINT64_MAX) {
-    while (next != logs.end() && next->start <= plan.through + 1) active.push(*next++);
-    plan.peakWorkingRecords = std::max(plan.peakWorkingRecords,
-        buffered + logs.size() + active.size() + retained(plan));
-    while (!active.empty() && active.top().end <= plan.through) active.pop();
-    if (active.empty()) {
-      if (next != logs.end()) return ReadFailure{ReadFailure::GAP, plan.through, *next};
-      // An opening cut at N is evidence of commits through N-1 even
-      // if the last data file was lost.
-      if (!plan.cutChain.empty() && plan.cutChain.front().start > plan.through + 1)
-        return ReadFailure{ReadFailure::GAP, plan.through, plan.cutChain.front()};
-      break;
-    }
-    plan.logs.push_back(active.top());
-    plan.through = active.top().end;
-    plan.peakWorkingRecords = std::max(plan.peakWorkingRecords,
-        buffered + logs.size() + active.size() + retained(plan));
-    active.pop();
-  }
-  return std::nullopt;
-}
-
 // Directory order puts logs before snapshots. A run preserves the exact
-// names of adjacent, equal-width logs until the snapshot is known. Only
-// the tail needed for replay or exclusion reports has to be expanded.
+// names of adjacent equal-width logs or snapshots at consecutive ends.
 struct Run {
   File first;
   uint64_t last;
@@ -67,36 +37,101 @@ struct Run {
   bool summary = false;
 
   bool append(const File& file) {
-    if (summary || (file.kind != File::SMALL_LOG && file.kind != File::MERGED_LOG)) return false;
-    if (file.kind != first.kind || file.term != first.term || last != file.start - 1 ||
-        file.end - file.start != first.end - first.start) return false;
+    if (summary || file.kind != first.kind || file.term != first.term || file.kind == File::CUT)
+      return false;
+    if (file.kind == File::SNAPSHOT) {
+      if (last != file.end - 1) return false;
+    } else if (last != file.start - 1 || file.end - file.start != first.end - first.start) {
+      return false;
+    }
     last = file.end;
     return true;
   }
 
-  bool expand(ReadPlan& plan, std::vector<File>& logs) const {
-    auto through = plan.snapshot ? plan.snapshot->end : 0;
-    if (boundary) through = std::min(through, limit(*boundary));
-    if (last <= through) return true;
-    if (summary) return false;  // requires an exact log pass
+  // Jump directly to the exact file covering a position in the run.
+  File at(uint64_t position) const {
+    const auto width = first.end - first.start + 1;
+    const auto skip = (position - first.start) / width * width;
     auto file = first;
-    const auto width = file.end - file.start + 1;
-    if (file.end <= through) {
-      // last > through guarantees this step ends within the run.
-      auto skip = ((through - file.end) / width + 1) * width;
-      file.start += skip;
-      file.end += skip;
+    file.start += skip;
+    file.end += skip;
+    return file;
+  }
+
+  // Only excluded files need individual reports before selection. Clip
+  // the whole file that crosses the line, even if it starts below it.
+  bool clip(ReadPlan& plan) {
+    if (summary) {
+      if (!plan.snapshot || last > plan.snapshot->end || (boundary && last > limit(*boundary)))
+        return false;
+      last = 0;
+      return true;
     }
+    if (!boundary || last <= limit(*boundary)) return true;
+    auto file = at(std::max(first.start, limit(*boundary) + 1));
+    const auto original = last;
+    last = file.start - 1;
     for (;;) {
-      if (logs.size() + plan.excluded.size() >= MAX_PLANNING_RECORDS) return false;
-      if (boundary && file.end > limit(*boundary)) plan.excluded.push_back({file, *boundary});
-      else logs.push_back(file);
-      if (file.end == last) return true;
-      file.start += width;
-      file.end += width;
+      if (plan.excluded.size() == MAX_PLANNING_RECORDS) return false;
+      plan.excluded.push_back({file, *boundary});
+      if (file.end == original) return true;
+      file = at(file.end + 1);
     }
   }
 };
+
+// One event and one active name per run. Advancing past a long merge
+// skips the small logs inside it without expanding them. A shorter log
+// of a higher term still leaves a longer overlap available on the next step.
+std::optional<ReadFailure> extend(ReadPlan& plan, std::vector<Run>& runs, size_t buffered) {
+  using Event = std::pair<uint64_t, size_t>;
+  std::priority_queue<Event, std::vector<Event>, std::greater<>> events;
+  auto better = [&](size_t a, size_t b) {
+    const auto& x = runs[a].first;
+    const auto& y = runs[b].first;
+    return x == y ? a < b : lowerPriority(y, x);
+  };
+  std::set<size_t, decltype(better)> active(better);
+  auto measure = [&] {
+    plan.peakWorkingRecords = std::max(plan.peakWorkingRecords,
+        buffered + events.size() + active.size() + retained(plan));
+  };
+  plan.through = plan.snapshot ? plan.snapshot->end : 0;
+  for (size_t i = 0; i < runs.size(); ++i) {
+    auto& run = runs[i];
+    if (run.first.kind == File::SNAPSHOT || run.first.kind == File::CUT) continue;
+    if (!run.clip(plan)) return ReadFailure{ReadFailure::LIMIT, 0, run.first};
+    if (run.last >= run.first.start && run.last > plan.through) events.emplace(run.first.start, i);
+  }
+  measure();
+  while (plan.through < UINT64_MAX) {
+    auto position = plan.through + 1;
+    while (!events.empty() && events.top().first <= position) {
+      auto i = events.top().second;
+      events.pop();
+      auto& run = runs[i];
+      active.erase(i);  // the order depends on first, so erase before advancing
+      if (run.last < position) continue;
+      run.first = run.at(position);
+      active.insert(i);
+      if (run.first.end != UINT64_MAX) events.emplace(run.first.end + 1, i);
+      measure();
+    }
+    if (active.empty()) {
+      if (!events.empty()) return ReadFailure{ReadFailure::GAP, plan.through, runs[events.top().second].first};
+      if (!plan.cutChain.empty() && plan.cutChain.front().start > position)
+        return ReadFailure{ReadFailure::GAP, plan.through, plan.cutChain.front()};
+      break;
+    }
+    const auto& winner = runs[*active.begin()].first;
+    if (plan.logs.size() + plan.excluded.size() == MAX_PLANNING_RECORDS)
+      return ReadFailure{ReadFailure::LIMIT, 0, winner};
+    plan.logs.push_back(winner);
+    plan.through = winner.end;
+    measure();
+  }
+  return std::nullopt;
+}
 
 class Planner final: public ReadPlanner {
 public:
@@ -139,14 +174,7 @@ public:
   std::variant<ReadPlan, ReadFailure> finish() override {
     if (!failure && !logsOnly) failure = resolveBoundaries();
     if (failure) return *failure;
-    std::vector<File> logs;
-    for (const auto& run : runs) {
-      if (run.first.kind == File::SNAPSHOT || run.first.kind == File::CUT) continue;
-      if (!run.expand(plan, logs)) return ReadFailure{ReadFailure::LIMIT, 0, run.first};
-    }
-    auto buffered = runs.size() + lines.size();
-    plan.peakWorkingRecords = std::max(plan.peakWorkingRecords, buffered + logs.size() + retained(plan));
-    if (auto error = extend(plan, logs, buffered)) return *error;
+    if (auto error = extend(plan, runs, runs.size() + lines.size())) return *error;
     return std::move(plan);
   }
 
@@ -154,21 +182,26 @@ private:
   // A final snapshot can prove an entire older term's logs redundant
   // even if interrupted deletion left arbitrary holes. Keep one maximum
   // per term. A summary that could affect replay OR an exclusion fails
-  // closed at expansion. Use beginLogs() for a tail needing exact names.
+  // closed at selection. For same-term snapshots the earliest end
+  // fences lower terms and the greatest end can seed replay.
   bool summarize() {
     std::sort(runs.begin(), runs.end(), [](const Run& a, const Run& b) {
       return a.first.term > b.first.term;
     });
     auto out = runs.begin();
-    auto summary = runs.end();
+    auto logs = runs.end(), snapshots = runs.end();
     for (const auto& run : runs) {
-      if (run.first.kind == File::SNAPSHOT || run.first.kind == File::CUT) {
+      if (run.first.kind == File::CUT) {
         *out++ = run;
-      } else if (summary == runs.end() || summary->first.term != run.first.term) {
+        continue;
+      }
+      auto& summary = run.first.kind == File::SNAPSHOT ? snapshots : logs;
+      if (summary == runs.end() || summary->first.term != run.first.term) {
         summary = out++;
         *summary = run;
-        summary->summary = true;
       } else {
+        summary->summary = true;
+        if (run.first.end < summary->first.end) summary->first = run.first;
         summary->last = std::max(summary->last, run.last);
       }
     }
@@ -195,10 +228,17 @@ private:
           cut = &file;
         } else if (file.kind != File::SNAPSHOT) {
           next->boundary = boundary;
-        } else if (boundary && file.end > limit(*boundary)) {
-          plan.excluded.push_back({file, *boundary});
         } else {
-          if (!plan.snapshot || file.end > plan.snapshot->end) plan.snapshot = file;
+          auto newest = file;
+          newest.end = next->last;
+          while (boundary && newest.end > limit(*boundary) && newest.end >= file.end) {
+            if (next->summary || plan.excluded.size() == MAX_PLANNING_RECORDS)
+              return ReadFailure{ReadFailure::LIMIT, 0, file};
+            plan.excluded.push_back({newest, *boundary});
+            --newest.end;
+          }
+          if (newest.end < file.end) continue;
+          if (!plan.snapshot || newest.end > plan.snapshot->end) plan.snapshot = newest;
           draw(file);
         }
       }
@@ -344,6 +384,8 @@ void prepare(CoverageState& state, Term owner, size_t pageSize) {
     through = std::min(through, it->second);
     it->second = through;
   }
+
+  measure(state, pageSize, limits.size());
 
   // All snapshots start at 1. Keep the caller's evidence for rechecks.
   std::vector<size_t> eligible;
@@ -500,6 +542,9 @@ std::vector<Covered> coveredFiles(std::span<const ListedFile> page, Term owner, 
       if (target) proof.endpoint = age(*target, *state.retentionMs);
       if (physical) {
         proof.range = age(*physical, *state.retentionMs);
+        // A physically expired merge cannot itself supply its end.
+        // An equal-end snapshot is evaluated separately as its own file.
+        if (proof.range == Retention::EXPIRED) proof.endpoint = Retention::EXPIRED;
         contribute(proof, *physical, count);
       }
       result.push_back(std::move(proof));

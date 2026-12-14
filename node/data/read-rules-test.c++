@@ -990,7 +990,7 @@ void largeSweep() {
     auto decisions = coveredFiles(page, t1, state);
     for (const auto& item : decisions) {
       check(item.range == Retention::EXPIRED &&
-          item.endpoint == (item.obsolete.end < n ? Retention::EXPIRED : Retention::KEPT) &&
+          item.endpoint == Retention::EXPIRED &&
           item.contributors.size() == 1 && item.replacement.file == image(n), "wrong paged expiry");
     }
     retired += decisions.size();
@@ -1030,6 +1030,205 @@ void largeSweep() {
   scoped.replacements = ReplacementFiles::forPage(late);
   scoped.replacements.push_back({merge(1, 60), 1, 120});
   check(coveredFiles(late, t1, scoped).empty(), "empty scope used incidental publication");
+}
+
+void compactSelection() {
+  auto add = [](ReadPlanner& planner, File file) {
+    auto name = fileName(file);
+    const std::string_view page[]{name};
+    planner.add(page);
+  };
+  constexpr uint64_t n = MAX_PLANNING_RECORDS;
+  for (bool passes : {false, true}) {
+    auto logs = newPlanner(), snapshots = newPlanner();
+    if (passes) logs->beginLogs();
+    for (uint64_t i = 1; i <= n; ++i) {
+      add(*logs, small(i, i));
+      add(*snapshots, image(i, t2));
+    }
+    add(*logs, merge(1, n));
+    auto chosen = std::get<ReadPlan>(logs->finish());
+    check(chosen.logs == std::vector{merge(1, n)} && chosen.through == n &&
+        chosen.peakWorkingRecords == 7, "small logs expanded under winning merge");
+    add(*snapshots, image(n + 1, t2));
+    if (passes) snapshots->beginLogs();
+    auto images = std::get<ReadPlan>(snapshots->finish());
+    check(images.snapshot == image(n + 1, t2) && images.peakWorkingRecords == (passes ? 3u : 2u),
+        "snapshot-only scan exceeded working set");
+  }
+  auto fences = newPlanner();
+  add(*fences, image(1, t2));
+  for (uint64_t i = n + 1; i >= 3; --i) add(*fences, image(i, t2));
+  add(*fences, image(2, t2));
+  fences->beginLogs();
+  add(*fences, small(1, 2));
+  auto compact = std::get<ReadPlan>(fences->finish());
+  check(compact.snapshot == image(n + 1, t2) && compact.excluded.size() == 1 &&
+      compact.excluded[0].boundary == image(1, t2), "snapshot extrema lost during compaction");
+  auto crossed = newPlanner();
+  for (uint64_t i = 1; i <= n + 1; ++i) add(*crossed, image(i));
+  add(*crossed, image(n, t2));
+  auto reported = std::get<ReadPlan>(crossed->finish());
+  check(reported.snapshot == image(n, t2) && reported.excluded.size() == 1 &&
+      reported.excluded.front().file == image(n + 1), "lost excluded end of snapshot run");
+  // A summary cannot supply the exact identities of irregular excluded snapshots.
+  auto hidden = newPlanner();
+  for (uint64_t i = 1; i <= n; ++i) add(*hidden, image(i * 2));
+  add(*hidden, image(n, t2));
+  check(std::get<ReadFailure>(hidden->finish()).reason == ReadFailure::LIMIT, "hidden snapshot exclusion");
+
+  auto crossing = read({small(1, 4), small(5, 8), small(9, 12), cut(7, t2), small(5, 6, t2)});
+  check(crossing.logs == std::vector{small(1, 4), small(5, 6, t2)} && crossing.excluded.size() == 2 &&
+      crossing.excluded[0].file == small(5, 8), "partial run crossed cut");
+  auto leap = read({small(1, 2), small(3, 4), small(5, 6), merge(1, 5)});
+  check(leap.logs == std::vector{merge(1, 5), small(5, 6)}, "skipped live end of run");
+  auto excluded = newPlanner();
+  add(*excluded, cut(1, t2));
+  for (uint64_t i = 1; i <= n + 1; ++i) add(*excluded, small(i, i));
+  check(std::get<ReadFailure>(excluded->finish()).reason == ReadFailure::LIMIT,
+      "unbounded exclusion report");
+  auto tooMany = newPlanner();
+  for (uint64_t i = 1; i <= n + 1; ++i) add(*tooMany, image(i));
+  add(*tooMany, cut(1, t2));
+  check(std::get<ReadFailure>(tooMany->finish()).reason == ReadFailure::LIMIT,
+      "unbounded snapshot exclusions");
+  std::cout << "65536 small logs under one merge, peak 7 records, 65537 consecutive snapshots, peak 2 or 3\n";
+}
+
+void slicedCoverage() {
+  using enum Retention;
+  constexpr uint64_t n = MAX_PLANNING_RECORDS;
+  const ListedFile late{small(1, n), 121, 121};
+  CoverageState::Slices parts(late);
+  size_t batches = 0, witnesses = 0, peak = 0;
+  while (!parts.page().empty()) {
+    CoverageState state{};
+    state.retentionMs = 100;
+    state.replacements = ReplacementFiles::forPage(parts.page());
+    try {
+      for (uint64_t i = 1; i <= n; ++i) state.replacements.push_back({merge(i, i), 10, 110});
+      state.replacements.push_back({image(n, t2), 90, 120});
+      auto proof = coveredFiles(parts.page(), t2, state);
+      check(proof.size() == 1 && proof[0].range == EXPIRED, "lost aged contributor batch");
+      for (const auto& item : proof[0].contributors) {
+        ++witnesses;
+        check(item.file == merge(witnesses, witnesses), "missing or repeated contributor");
+      }
+      peak = std::max(peak, state.cursor->peakWorkingRecords);
+      parts.accept(proof);
+      ++batches;
+    } catch (const std::length_error&) {
+      parts.split();
+    }
+  }
+  auto all = parts.finish();
+  check(all.obsolete == late.file && all.range == EXPIRED && all.endpoint == EXPIRED &&
+      witnesses == n && batches == 2, "single wide victim could not complete");
+  std::cout << witnesses << " contributors for one log in " << batches << " batches, peak " << peak << " records\n";
+
+  // A missing contributor requires a fresh proof, even when the
+  // endpoint in the second batch still has an aged witness.
+  auto refresh = [&](uint64_t missing, uint64_t lastDate) {
+    CoverageState::Slices retry(late);
+    retry.split();
+    while (!retry.page().empty()) {
+      CoverageState state{};
+      state.retentionMs = 100;
+      state.replacements = ReplacementFiles::forPage(retry.page());
+      for (uint64_t i = 1; i <= n; ++i) {
+        if (i != missing)
+          state.replacements.push_back({merge(i, i), 10, i == n ? lastDate : 110});
+      }
+      state.replacements.push_back({image(n, t2), 90, 120});
+      auto proofs = coveredFiles(retry.page(), t2, state);
+      retry.accept(proofs);
+    }
+    return retry.finish();
+  };
+  auto hole = refresh(n / 2, 110), young = refresh(0, 109), unknown = refresh(0, 0);
+  check(hole.range == KEPT && hole.endpoint == EXPIRED, "missing middle witness authorized removal");
+  check(young.range == KEPT && young.endpoint == KEPT, "last page clock borrowed by another batch");
+  check(unknown.range == UNKNOWN && unknown.endpoint == UNKNOWN, "missing last page clock");
+
+  auto combine = [&](Retention first, Retention last) {
+    CoverageState::Slices pieces({small(UINT64_MAX - 1, UINT64_MAX), 1, 2});
+    pieces.split();
+    check(pieces.page().front().file == small(UINT64_MAX - 1, UINT64_MAX - 1), "split overflow");
+    for (auto status : {first, last}) {
+      auto part = pieces.page().front().file;
+      Covered proof{part, {image(UINT64_MAX), 1, 2}, false, status, status};
+      pieces.accept({&proof, 1});
+    }
+    return pieces.finish();
+  };
+  auto prefix = combine(KEPT, EXPIRED), tail = combine(EXPIRED, KEPT);
+  check(prefix.range == KEPT && prefix.endpoint == EXPIRED && tail.range == KEPT &&
+      tail.endpoint == KEPT, "sliced endpoint and range confused");
+  check(combine(UNKNOWN, EXPIRED).range == UNKNOWN && combine(UNKNOWN, KEPT).range == KEPT,
+      "sliced uncertainty lost");
+
+  CoverageState::Slices many(late);
+  many.split();
+  many.split();
+  bool refused = false;
+  try { many.finish(); } catch (const std::logic_error&) { refused = true; }
+  check(refused, "partial proof accepted");
+  const Covered wrong{late.file, {}};
+  refused = false;
+  try { many.accept({&wrong, 1}); } catch (const std::invalid_argument&) { refused = true; }
+  check(refused, "accepted wrong interval");
+  for (auto file : {small(1, n / 4), small(n / 4 + 1, n / 2), small(n / 2 + 1, n)}) {
+    check(many.page().front().file == file, "split left a gap or overlap");
+    many.accept({});
+  }
+  check(many.finish().range == KEPT && many.finish().endpoint == KEPT, "uncovered slice expired");
+  CoverageState::Slices atom({small(1, 1), 1, 2});
+  refused = false;
+  try { atom.split(); } catch (const std::length_error&) { refused = true; }
+  check(refused, "singleton retry loop");
+  refused = false;
+  try { CoverageState::Slices invalid({merge(1, 2), 1, 2}); }
+  catch (const std::invalid_argument&) { refused = true; }
+  check(refused, "split a merge for physical coverage");
+}
+
+void retiredEndpoint() {
+  using enum Retention;
+  const ListedFile left{merge(1, 64), 1, 9}, right{merge(65, 128), 1, 9};
+  const ListedFile late[]{{small(64, 65), 9, 9}};
+  CoverageState joint{{}, {}, {}, {}, {left, right, {image(128, t2), 6, 9}}};
+  joint.retentionMs = 7;
+  auto both = coveredFiles(late, t2, joint);
+  check(both.size() == 1 && both.front().range == EXPIRED && both.front().contributors.size() == 2,
+      "young snapshot masked two aged replacements");
+  const ListedFile earlier[]{left, right};
+  CoverageState combined{{}, {}, {}, {}, {left, right, {merge(1, 128, t2), 2, 9}}};
+  combined.retentionMs = 7;
+  auto prior = coveredFiles(earlier, t2, combined);
+  check(prior.size() == 1 && prior[0].obsolete == left.file && prior[0].endpoint == EXPIRED &&
+      prior[0].range == KEPT && prior[0].contributors.empty(), "remerged history offered an interior point");
+  const ListedFile sameEnd[]{{small(65, 65), 10, 120}, {merge(1, 65), 10, 120},
+      {image(65), 10, 120}};
+  CoverageState equal{{}, {}, {}, {}, {{merge(1, 65, t2), 20, 120}}};
+  equal.retentionMs = 100;
+  auto suppressed = coveredFiles(sameEnd, t2, equal);
+  check(suppressed.size() == 1 && suppressed.front().obsolete == sameEnd[0].file &&
+      suppressed.front().endpoint == EXPIRED, "equal-end merge suppressed another retained file");
+
+  const ListedFile object{merge(1, 65), 10, 120}, snapshot{image(65, t2), 20, 120};
+  const ListedFile page[]{object, snapshot};
+  CoverageState state{{}, {}, {}, {}, {object, snapshot}};
+  state.retentionMs = 100;
+  auto proof = coveredFiles(page, t2, state);
+  check(proof.size() == 1 && proof[0].obsolete == object.file && proof[0].range == EXPIRED &&
+      proof[0].endpoint == EXPIRED && proof[0].contributors.front().file == snapshot.file,
+      "expired merge supplied the snapshot's point");
+  check(coveredFiles({&snapshot, 1}, t2, state).empty() && read({snapshot.file}).through == 65,
+      "independent snapshot lost its end");
+  CoverageState cuts{{}, {}, {cut(2, t2, t1), cut(1, t1)}};
+  cuts.retentionMs = 100;
+  coveredFiles({}, t2, cuts);
+  check(cuts.cursor->peakWorkingRecords == 4, "missed temporary cut-only boundary map");
 }
 
 void boundedHistory() {
@@ -1080,7 +1279,7 @@ void boundedHistory() {
   auto compact = std::get<ReadPlan>(irregular->finish());
   check(compact.through == end && compact.logs.empty(), "last snapshot refused after irregular logs");
   auto boundaries = newPlanner();
-  for (uint64_t i = 1; i <= MAX_PLANNING_RECORDS + 1; ++i) add(*boundaries, image(i));
+  for (uint64_t i = 1; i <= MAX_PLANNING_RECORDS + 1; ++i) add(*boundaries, cut(i, Term{1, i}));
   check(std::get<ReadFailure>(boundaries->finish()).reason == ReadFailure::LIMIT, "input limit ignored");
   check(std::get<ReadFailure>(regular->finish()).reason == ReadFailure::LIMIT, "expansion limit ignored");
 
@@ -1110,6 +1309,11 @@ void boundedHistory() {
       "last contributor slot refused");
   page.push_back({small(2, 2), 1, 2});
   check(overBudget(page, state), "contributor budget ignored across victims");
+  for (const auto& victim : page) {
+    auto retry = coveredFiles({&victim, 1}, t1, state);
+    check(retry.size() == 1 && retry[0].obsolete == victim.file && retry[0].range == Retention::EXPIRED,
+        "smaller contributor batch could not finish");
+  }
   try {
     state.replacements.push_back({image(MAX_PLANNING_RECORDS + 1), 1, 2});
   } catch (const std::length_error&) {
@@ -1144,6 +1348,9 @@ int main() try {
   writers();
   interruptedCleanup();
   largeSweep();
+  compactSelection();
+  slicedCoverage();
+  retiredEndpoint();
   boundedHistory();
 } catch (const std::exception& error) {
   std::cerr << error.what() << '\n';
