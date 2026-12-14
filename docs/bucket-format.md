@@ -109,6 +109,10 @@ needs a fan-out level.
 
 These JSON objects have numeric `format` 1 for this encoding. Here `1.0` and `1e0`
 equal 1, while `1.00000000000000001` does not.
+Check the exact value of each protocol number before conversion can round it.
+For example, a namespace with `shards` equal to `1024.00000000000001`
+is invalid even if conversion to binary64 would give 1024. Section 4 gives the
+separate rule for numbers in embedded application JSON.
 A 64-bit integer in a manifest is a decimal string without padding. A sequence in a key
 still has 20 digits. A 32-bit integer is a JSON number. Maps are objects ordered by name,
 routes are sorted by host then path, and a missing optional value is written as `null`.
@@ -228,8 +232,11 @@ the write limit falls. Both budgets default to 8 MiB.
    module checks its hash.
 6. A reader that meets a `format` number it does not know, or a registered must-understand feature it does not
    know, stops (section 11). A change-list entry has its own version and follows section 7.1.
-   Read-only clients ignore unknown fields, even when repeated. A second occurrence of
-   a known field is invalid. The stricter rule for hash-addressed objects still applies (4.1).
+   Read-only clients ignore unknown fields, even when repeated. A second
+   occurrence of a known field is invalid. For example, repeating an unknown
+   extension in a manifest's restore position leaves the decoded position
+   unchanged. A second `checksum` is invalid even if both values agree.
+   The stricter rule for hash-addressed objects still applies (4.1).
 7. The periodic sweep of unregistered namespaces lists both objects and unfinished multipart uploads
    under `do/`, including prefixes visible only in the upload listing. It checks each item's age using
    its own listing page's store time and its modification or upload initiation time. Only after the

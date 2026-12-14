@@ -716,6 +716,10 @@ Local files; the protocol and the tail log between owner and partners, which onl
   even if a younger replacement reaches further.
 - A bookmark binds the source namespace, object, database number, commit, database
   checksum and ordered image digest. Require an eligible end with all these values.
+  A timestamp lookup also resolves to a position in the source namespace.
+  Record that source position in the reservation and preserve it in the
+  activation receipt (bucket-format.md, sections 4.1 and 9). The new namespace
+  identifies the destination. It never replaces the source in the bookmark.
   Stream the verified source image once when selecting the point. Hash the page size
   in bytes and final page count, then each page number followed by its full page
   bytes in increasing page order from 1, skipping the SQLite lock page. Each integer
