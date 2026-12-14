@@ -228,19 +228,18 @@ kj::Promise<Evidence> checkProof(const PruningContext& s, PruningProgress& progr
   co_return pair.range == Retention::EXPIRED ? Evidence::PRESENT : Evidence::DEFER;
 }
 
-template <class Key, class Create, class Probe>
-kj::Promise<void> ensureMarker(const PruningContext& s, Key marker, Create create, Probe probe) {
-  checkLease(s);
+template <class Store, class Key, class Create, class Probe>
+kj::Promise<void> ensureMarker(Store& store, Key marker, Create create, Probe probe) {
   bool uncertain = false;
   try {
-    auto result = co_await (s.store.*create)(marker);
+    auto result = co_await (store.*create)(marker);
     if (result.created) co_return;
   } catch (const kj::Exception& error) {
     if (!isWriteOutcomeUnknown(error)) throw;
     uncertain = true;
   }
   try {
-    bool confirmed = co_await (s.store.*probe)(marker);
+    bool confirmed = co_await (store.*probe)(marker);
     requireStorage(confirmed, "facet marker not confirmed");
   } catch (kj::Exception& error) {
     // A negative or failed probe can precede the delayed PUT.
@@ -249,7 +248,81 @@ kj::Promise<void> ensureMarker(const PruningContext& s, Key marker, Create creat
   }
 }
 
+// The deleting owner and a successor finishing an unresolved request
+// use exactly the same write order. Neither needs a cut on this number.
+template <class Store, class Authority>
+kj::Promise<void> sealFacet(Store& store, Authority& authority, const Database& db, Term term) {
+  KJ_REQUIRE(authority.leaseValid(term), "facet lease lost");
+  co_await ensureMarker(store, FacetIntentKey{db, term}, &Store::markFacetIntent, &Store::facetIntentPresent);
+  bool current = co_await authority.latest(term);
+  KJ_REQUIRE(current && authority.leaseValid(term), "facet owner is no longer current");
+  co_await ensureMarker(store, FacetKey{db, true}, &Store::markFacetDeleted, &Store::facetDeleted);
+}
+
 }  // namespace
+
+kj::Promise<FacetOpening> resolveFacetBeforeCut(FacetOpenStore& store, Database db, Term term) {
+  KJ_REQUIRE(db.number, "expected a numbered facet");
+  const auto prefix = facetIntentPrefix(db);
+  auto check = [&] { KJ_REQUIRE(store.leaseValid(term), "facet lease lost"); };
+  // A higher boundary excludes all requests below it. Retaining only
+  // the greatest request therefore suffices, across any number of pages.
+  std::optional<Term> requested;
+  ListingProgress requests;
+  std::string token;
+  check();
+  do {
+    auto page = co_await store.listFacetIntents(db, token);
+    check();
+    requests.advance(page.nextToken);
+    requireStorage(page.commonPrefixes.empty(), "grouped facet requests");
+    for (const auto& item : page.objects) {
+      auto parsed = parseKey(item.key);
+      auto request = parsed ? std::get_if<FacetIntentKey>(&*parsed) : nullptr;
+      requireStorage(request && request->database == db && item.key.starts_with(prefix),
+          "unexpected facet request");
+      KJ_REQUIRE(request->term <= term, "later facet owner");
+      if (!requested || *requested < request->term) requested = request->term;
+    }
+    token = std::move(page.nextToken);
+  } while (!token.empty());
+  bool deleted = co_await store.facetDeleted({db, true});
+  check();
+  if (deleted) co_return FacetOpening::DELETED;
+
+  if (requested) {
+    // Only a boundary already in this directory counts. A snapshot
+    // survives removal of the cut it covered. Never propose a new cut
+    // and then use that proposal to exclude the request being decided.
+    const auto directory = databasePrefix(db);
+    ListingProgress files;
+    bool excluded = false;
+    do {
+      auto page = co_await store.list(db, token);
+      check();
+      files.advance(page.nextToken);
+      requireStorage(page.commonPrefixes.empty(), "grouped facet directory");
+      for (const auto& item : page.objects) {
+        requireStorage(item.key.starts_with(directory), "unexpected facet directory");
+        auto file = parseFileName(std::string_view(item.key).substr(directory.size()));
+        if (!file) continue;
+        KJ_REQUIRE(file->term <= term, "later facet owner");
+        if ((file->kind == File::CUT || file->kind == File::SNAPSHOT) &&
+            file->term > *requested) excluded = true;
+      }
+      token = std::move(page.nextToken);
+    } while (!token.empty());
+    if (!excluded) {
+      co_await sealFacet(store, store, db, term);
+      check();
+      co_return FacetOpening::DELETED;
+    }
+  }
+  bool current = co_await store.latest(term);
+  check();
+  KJ_REQUIRE(current, "facet owner is no longer current");
+  co_return FacetOpening::MAY_CHOOSE_CUT;
+}
 
 kj::Promise<void> removeExcludedFacetIntent(PruningContext s, FacetIntentKey intent, File boundary) {
   KJ_REQUIRE(s.db.number && s.db == intent.database && boundary.term > intent.term &&
@@ -277,14 +350,7 @@ kj::Promise<void> removeExcludedFacetIntent(PruningContext s, FacetIntentKey int
 kj::Promise<void> removeFacet(PruningContext s) {
   KJ_REQUIRE(s.db.number != 0, "cannot delete the object's own database");
   s.paused = true;
-  if (!s.deleted) {
-    co_await ensureMarker(s, FacetIntentKey{s.db, s.term},
-        &UploadStore::markFacetIntent, &UploadStore::facetIntentPresent);
-    bool current = co_await s.source.latest(s.term);
-    KJ_REQUIRE(current, "facet owner is no longer current");
-    co_await ensureMarker(s, FacetKey{s.db, true},
-        &UploadStore::markFacetDeleted, &UploadStore::facetDeleted);
-  }
+  if (!s.deleted) co_await sealFacet(s.store, s.source, s.db, s.term);
   s.deleted = true;
 
   // The immutable mark covers even unknown names. The registration and
