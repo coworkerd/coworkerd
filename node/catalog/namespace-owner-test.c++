@@ -57,6 +57,7 @@ struct Reader final: state::NamespaceReader {
   std::optional<Registration> record = Registration{id, "blue", Registration::CLASS, 1024, 10};
   bool marked = false, unavailable = false, markUnavailable = false;
   Gate records, marks;
+  unsigned failMark = 0;
   kj::Promise<std::optional<Registration>> registration(std::string key) override {
     check(key == id, "unrelated registration read");
     if (unavailable) failStorage("registration unavailable");
@@ -66,7 +67,7 @@ struct Reader final: state::NamespaceReader {
   }
   kj::Promise<bool> deleted(std::string key) override {
     check(key == id, "unrelated mark read");
-    if (markUnavailable) failStorage("mark unavailable");
+    if (markUnavailable || marks.calls + 1 == failMark) failStorage("mark unavailable");
     auto snapshot = marked;
     co_await marks.step();
     co_return snapshot;
@@ -74,7 +75,7 @@ struct Reader final: state::NamespaceReader {
 };
 
 std::shared_ptr<LoadedTenant> view(std::string name = "Count", uint64_t revision = 1,
-    std::string ns = id, std::string declared = "", std::string worker = "work") {
+    std::string ns = id, std::string declared = "", std::string worker = "work", bool assetsOnly = false) {
   auto tenant = std::make_shared<LoadedTenant>();
   auto& m = tenant->manifest;
   m.tenantId = "blue";
@@ -87,7 +88,8 @@ std::shared_ptr<LoadedTenant> view(std::string name = "Count", uint64_t revision
   VersionDefinition v;
   v.versionId = "v" + std::to_string(revision);
   v.compatibilityDate = "2025-01-01";
-  v.mainModule = "entry.js";
+  v.mainModule = assetsOnly ? "" : "entry.js";
+  v.assets = assetsOnly;
   v.contentHash = std::string(64, 'f');
   v.declaredClasses = {declared.empty() ? name : declared};
   auto def = state::definition(m.tenantId, worker, v);
@@ -412,7 +414,9 @@ void acquisition(kj::WaitScope& wait) {
   check(d.createTerm(shard, "blue", create).wait(wait) && attempts == 1 && !f.catalog.pins, "term is not OPEN");
   Fixture cancelled;
   check(!cancelled.dispatch.createTerm(shard, "blue", [&]() -> kj::Promise<bool> {
-    cancelled.reader.noticeDeletion(id);
+    // Exercise the shared reader's own cancellation, independently
+    // of the final node-wide revocation check.
+    cancelled.dispatch.checkedReader().noticeDeletion(id);
     co_return true;
   }).wait(wait), "reader notice while the conditional create is in flight");
   check(!d.createTerm(shard, "blue", []() -> kj::Promise<bool> { co_return false; }).wait(wait),
@@ -445,6 +449,140 @@ void acquisition(kj::WaitScope& wait) {
     return true;
   }).wait(wait);
   check(!local.catalog.pins, "synchronous deletion at local grant");
+}
+
+void markDuringTerm(kj::WaitScope& wait) {
+  Fixture f;
+  auto& d = f.dispatch;
+  auto a = owner(d.adopt(shard, term, yes).wait(wait));
+  data::Shard b{id, (shard.number + 1) % 1024};
+  check(!d.createTerm(b, "blue", [&]() -> kj::Promise<bool> {
+    f.reader.marked = true;  // no change-list notification
+    co_return true;
+  }).wait(wait), "mark prevents the second OPEN");
+  check(!f.catalog.pins && f.revoked.isNamespaceDeleted(id) &&
+      !d.alarm(a, shard, term, object, "blue") && !d.loadedTenant(id) &&
+      std::holds_alternative<NamespaceDeleted>(d.resolve(id).wait(wait)),
+      "observing the mark in term creation must revoke the first shard");
+}
+
+void routedDeletion(kj::WaitScope& wait) {
+  for (bool notice : {false, true}) {
+    Fixture f;
+    auto& d = f.dispatch;
+    auto a = owner(d.adopt(shard, term, yes).wait(wait));
+    data::Shard b{id, (shard.number + 1) % 1024};
+    f.catalog.loads.pauseAt = f.catalog.loads.calls + 2;
+    auto pending = d.adopt(b, term, yes);
+    check(!pending.poll(wait), "pause a dispatch check during its final load");
+    if (notice) {
+      d.noticeDeletion(id);
+    } else {
+      // The conditional create itself can observe deletion and decline,
+      // so confirm() need never reach its post-create check.
+      check(!d.createTerm(b, "blue", [&]() -> kj::Promise<bool> {
+        f.reader.marked = true;
+        check(co_await d.checkedReader().deleted(id), "conditional create observed deletion");
+        check(!f.catalog.pins && f.revoked.isNamespaceDeleted(id), "release before returning to the caller");
+        co_return false;
+      }).wait(wait), "create declined");
+    }
+    check(!f.catalog.pins && !d.alarm(a, shard, term, object, "blue") && !d.loadedTenant(id),
+        "stop the held shard before the suspended grant resumes");
+    auto reads = f.reader.marks.calls;
+    f.reader.marked = false;
+    f.reader.markUnavailable = true;
+    f.catalog.loads.resume();
+    check(std::holds_alternative<NamespaceDeleted>(pending.wait(wait)) &&
+        d.checkedReader().deleted(id).wait(wait) && reads == f.reader.marks.calls && !f.catalog.pins,
+        "no stale grant or new mark read after a positive observation");
+  }
+}
+
+void firstMark(kj::WaitScope& wait) {
+  for (bool afterLoad : {false, true}) for (bool fail : {false, true}) {
+    Fixture f;
+    auto& d = f.dispatch;
+    auto a = owner(d.adopt(shard, term, yes).wait(wait));
+    data::Shard b{id, (shard.number + 1) % 1024};
+    auto positive = f.reader.marks.calls + (afterLoad ? 2 : 1);
+    if (fail) f.reader.failMark = positive + 1;
+    else f.reader.marks.pauseAt = positive + 1;
+    if (afterLoad) f.catalog.loads.pauseAt = f.catalog.loads.calls + 1;
+    else f.reader.marked = true;
+    auto pending = d.adopt(b, term, yes);
+    if (afterLoad) {
+      check(!pending.poll(wait), "pause between registration checks");
+      f.reader.marked = true;
+      f.catalog.loads.resume();
+    }
+    check(pending.poll(wait), "revocation must not wait for a second mark read");
+    check(std::holds_alternative<NamespaceDeleted>(pending.wait(wait)) && !f.catalog.pins &&
+        f.revoked.isNamespaceDeleted(id) && !d.alarm(a, shard, term, object, "blue") &&
+        std::holds_alternative<NamespaceDeleted>(d.resolve(id).wait(wait)) && f.reader.marks.calls == positive,
+        "first positive mark survives a failed repeat read");
+  }
+}
+
+void firstGrant(kj::WaitScope& wait) {
+  for (bool deleting : {true, false}) {
+    Fixture f;
+    f.catalog.loads.pauseAt = 2;
+    auto first = f.dispatch.adopt(shard, term, yes);
+    check(!first.poll(wait), "suspend the last answer before the first grant");
+    auto next = view("New", 2);
+    if (deleting) next->manifest.workers.at("work").namespaces.at("New").status = "deleting";
+    f.catalog.current = next;
+    auto latest = f.dispatch.resolve(id).wait(wait);
+    check(deleting ? error(latest, LookupError::NOT_FOUND) : owner(latest).classOrDatabase == "New",
+        "observe the new revision before any shard is held");
+    f.catalog.loads.resume();
+    check(!std::holds_alternative<NamespaceOwner>(first.wait(wait)) && !f.catalog.pins,
+        "first grant cannot install a superseded revision");
+    if (!deleting) {
+      check(owner(f.dispatch.adopt(shard, term, yes).wait(wait)).classOrDatabase == "New" && f.catalog.pins == 1,
+          "a fresh first grant can still pin");
+    }
+  }
+}
+
+void finalCatalogNotice(kj::WaitScope& wait) {
+  Fixture f;
+  f.catalog.loads.pauseAt = 2;
+  auto pending = namespaceOwner(f.reader, f.catalog, id);
+  check(!pending.poll(wait), "suspend the standalone resolver's final load");
+  f.reader.noticeDeletion(id);
+  f.catalog.loads.resume();
+  auto result = pending.wait(wait);
+  check(!std::holds_alternative<NamespaceOwner>(result) &&
+      alarmNamespace(result).status != AlarmNamespace::Status::ACTIVE, "notice during the last catalog read");
+}
+
+void residentOutage(kj::WaitScope& wait) {
+  Fixture f;
+  auto& d = f.dispatch;
+  auto a = owner(d.adopt(shard, term, yes).wait(wait));
+  f.catalog.loads.pauseAt = f.catalog.loads.calls + 1;
+  auto event = d.resolve(id);
+  check(!event.poll(wait), "suspend a held event");
+  f.reader.unavailable = true;
+  data::Shard b{id, (shard.number + 1) % 1024};
+  check(error(d.adopt(b, term, yes).wait(wait), LookupError::STORAGE_UNAVAILABLE),
+      "registration outage prevents new adoption");
+  check(d.loadedTenant(id) == "blue" && data::resolveAlarmTenant(d, id).wait(wait) == "blue" &&
+      d.alarm(a, shard, term, object, "blue"), "failed adoption must not evict a verified resident");
+  f.catalog.loads.resume();
+  check(d.alarm(owner(event.wait(wait)), shard, term, object, "blue") && f.catalog.pins == 1,
+      "registration outage must not cancel a held event");
+}
+
+void assetsOnly(kj::WaitScope& wait) {
+  Fixture f;
+  f.catalog.current = view("Count", 1, id, "Count", "work", true);
+  auto result = f.dispatch.adopt(shard, term, yes).wait(wait);
+  auto a = owner(result);
+  check(!a.version && alarmNamespace(result).status == AlarmNamespace::Status::PAUSED &&
+      !f.dispatch.alarm(a, shard, term, object, "blue"), "assets-only class must wait");
 }
 
 void delayed(kj::WaitScope& wait) {
@@ -600,7 +738,14 @@ int main() {
     ownership(wait);
     paused(wait);
     database(wait);
+    markDuringTerm(wait);
     acquisition(wait);
+    firstMark(wait);
+    routedDeletion(wait);
+    firstGrant(wait);
+    finalCatalogNotice(wait);
+    residentOutage(wait);
+    assetsOnly(wait);
     delayed(wait);
     orders(wait);
     return 0;

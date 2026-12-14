@@ -42,9 +42,9 @@ kj::Promise<OwnerLookup> namespaceOwner(state::NamespaceReader&, TenantAccess&, 
 
 AlarmNamespace alarmNamespace(const OwnerLookup&);
 
-// One control loop. The reader, catalog and node-wide alarm revocations
-// outlive this object and its calls. Use the same reader for change notices
-// and term checks. Pin once per namespace until its last shard leaves.
+// One control loop. The bucket reader, catalog and node-wide alarm
+// revocations outlive this object and its calls. Pin once per namespace
+// until its last shard leaves.
 class NamespaceDispatch final: public data::TenantResolver {
 public:
   NamespaceDispatch(state::NamespaceReader&, TenantAccess&, data::NamespaceRevocations&);
@@ -54,11 +54,14 @@ public:
   // Cold discovery, scheduling, takeover and usage attribution resolve
   // before calling synchronous consumers. Charge only registration.tenantId.
   // Held shards reuse their verified registration, never their old view.
-  // Feed deletion notices here synchronously, before releasing the shard.
+  // Feed every change notice to noticeDeletion() synchronously. Pass
+  // only checkedReader() to other node-side term and grant checks. The
+  // constructor's reader supplies storage and does not receive notices.
   kj::Promise<OwnerLookup> resolve(std::string namespaceId);
   std::optional<std::string> loadedTenant(const std::string& namespaceId) const override;
   kj::Promise<std::optional<data::ResolvedNamespace>> resolveRegistration(std::string namespaceId) override;
-  void noticeDeletion(const std::string& namespaceId);
+  void noticeDeletion(const std::string& namespaceId) { reader.revoke(namespaceId); }
+  state::NamespaceReader& checkedReader() { return reader; }
 
   // Supply only the conditional term create. After OPEN (including on
   // retry), adopt rechecks the namespace and synchronously checks the
@@ -79,20 +82,36 @@ public:
 private:
   kj::Promise<OwnerLookup> select(std::string id, bool verifyRegistration);
 
-  state::NamespaceReader& reader;
+  // Keep one pending-check list for lookups and conditional term creates.
+  // Observe a mark before the shared confirm() reduces its result to bool.
+  class CheckedReader final: public state::NamespaceReader {
+  public:
+    CheckedReader(NamespaceDispatch& dispatch, state::NamespaceReader& source)
+        : dispatch(dispatch), source(source) {}
+    kj::Promise<std::optional<state::NamespaceRegistration>> registration(std::string id) override;
+    kj::Promise<bool> deleted(std::string id) override;
+    void revoke(const std::string& id);
+
+  private:
+    NamespaceDispatch& dispatch;
+    state::NamespaceReader& source;
+  } reader;
   TenantAccess& tenants;
   data::NamespaceRevocations& revocations;
-  struct Held {
-    state::NamespaceRegistration registration;
+  // Exists while a lookup is pending or a shard is owned. The first
+  // adoption can race a deleting revision before there is a pin.
+  struct Entry {
+    size_t pending = 0;
+    state::NamespaceRegistration registration{};
     // A lower bound for overlapping completions, never a cached class
     // name or a reference keeping an old content closure alive.
-    uint64_t revision;
-    state::ComputationId computation;
-    bool available;
+    uint64_t revision = 0;
+    state::ComputationId computation{};
+    bool available = false;
     uint64_t invalidatedThrough = 0;
     std::map<uint32_t, data::Term> terms;
   };
-  std::map<std::string, Held> held;
+  std::map<std::string, Entry> entries;
   uint64_t issued = 0;
 };
 
