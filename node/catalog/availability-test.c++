@@ -80,6 +80,8 @@ void matrix(kj::WaitScope& wait) {
   reply = RequestTenants{local, local};
   check(std::get<RequestTenants>(prepare(local)).outbound == local, "local policy changed snapshot");
   auto plain = tenant("plain");
+  reply = LookupError::NOT_FOUND;
+  refused(prepare(plain), 503, "STORAGE_UNAVAILABLE", true);
   reply = RequestTenants{plain, provider};
   refused(prepare(plain), 503, "STORAGE_UNAVAILABLE", true);
   reply = RequestTenants{plain, {}};
@@ -93,11 +95,8 @@ void matrix(kj::WaitScope& wait) {
 
 void outcomes(kj::WaitScope& wait) {
   auto app = tenant("app", true), provider = tenant("provider");
-  unsigned calls = 0;
-  auto delayed = kj::newPromiseAndFulfiller<ResolvedTenants>();
   Availability node([&](Tenant selected) -> kj::Promise<ResolvedTenants> {
     check(selected == app, "reselected tenant");
-    if (++calls == 2) return kj::mv(delayed.promise);
     return ResolvedTenants{RequestTenants{app, provider}};
   }, [] { return 0; });
   node.refreshFinished({"app", 1}, RefreshOutcome::FAILED);
@@ -106,6 +105,10 @@ void outcomes(kj::WaitScope& wait) {
   node.refreshFinished({"other", 3}, RefreshOutcome::VERIFIED);
   check(node.status() == AvailabilityStatus::DEGRADED &&
       node.failedRefreshes() == std::set<std::string>{"app"}, "lost a sibling's failure");
+  node.pollFinished(PollOutcome::FAILED);
+  node.pollFinished(PollOutcome::OK);
+  check(node.status() == AvailabilityStatus::DEGRADED &&
+      node.failedRefreshes() == std::set<std::string>{"app"}, "poll recovery cleared tenant failure");
   node.pollFinished(PollOutcome::FAILED);
   node.refreshFinished({"app", 4}, RefreshOutcome::RETIRED);
   check(node.failedRefreshes().empty() && node.status() == AvailabilityStatus::DEGRADED, "lost poll failure");
@@ -123,14 +126,24 @@ void outcomes(kj::WaitScope& wait) {
 
   node.pollFinished(PollOutcome::OK);
   check(node.status() == AvailabilityStatus::HEALTHY, "poll did not recover");
+}
+
+void stopped(kj::WaitScope& wait, PollOutcome afterMarker) {
+  auto app = tenant("app", true), provider = tenant("provider");
+  unsigned calls = 0;
+  auto delayed = kj::newPromiseAndFulfiller<ResolvedTenants>();
+  Availability node([&](Tenant) -> kj::Promise<ResolvedTenants> {
+    ++calls;
+    return kj::mv(delayed.promise);
+  }, [] { return 0; });
   auto pending = node.prepare(app);
   check(!pending.poll(wait), "provider did not stall");
   node.pollFinished(PollOutcome::INVALID_BUCKET);
-  node.pollFinished(PollOutcome::OK);
+  node.pollFinished(afterMarker);
   delayed.fulfiller->fulfill(ResolvedTenants{RequestTenants{app, provider}});
   refused(pending.wait(wait), 503, "STORAGE_UNAVAILABLE", true);
   refused(node.prepare(app).wait(wait), 503, "STORAGE_UNAVAILABLE", true);
-  check(node.status() == AvailabilityStatus::STOPPED && calls == 2, "resumed after invalid marker");
+  check(node.status() == AvailabilityStatus::STOPPED && calls == 1, "resumed after invalid marker");
 }
 
 constexpr auto writer = "0000000000000001";
@@ -199,6 +212,9 @@ struct Fixture {
         node([this](Tenant selected) -> kj::Promise<ResolvedTenants> {
           ++calls;
           if (!selected->manifest.outbound) co_return RequestTenants{selected, {}};
+          // Dependencies keeps the caller resident until the provider lookup ends.
+          catalog.pin(selected);
+          KJ_DEFER(catalog.unpin(selected->manifest.tenantId));
           auto result = co_await catalog.byId("provider");
           if (auto error = std::get_if<LookupError>(&result)) co_return *error;
           co_return RequestTenants{selected, std::get<Tenant>(result)};
@@ -252,10 +268,17 @@ void policyRecovery(kj::WaitScope& wait) {
 }
 
 void window(kj::WaitScope& wait) {
+  Fixture partial(wait, {4, 8, 100, 2, 2500, 200});
+  partial.store.now = 1;
+  check(partial.catalog.missRetryAfterMs() == 0, "unused allowance");
+  check(std::holds_alternative<Tenant>(partial.catalog.byId("warm").wait(wait)), "first reservation");
+  check(partial.catalog.missRetryAfterMs() == 0, "one reservation left");
+  check(std::holds_alternative<Tenant>(partial.catalog.byId("cold").wait(wait)), "second reservation");
+  check(partial.catalog.missRetryAfterMs() == 2499, "spent allowance");
+
   Fixture f(wait, {4, 8, 100, 1, 2500, 200});
   auto& s = f.store;
   s.now = 3100;
-  check(f.catalog.missRetryAfterMs() == 0, "unused window");
   refused(f.request("ready.test", "/app"), 503, "MISS_LIMIT", true, 3);
   check(f.calls == 1, "first miss did not reach policy");
   s.now += 1499;
@@ -266,17 +289,29 @@ void window(kj::WaitScope& wait) {
   s.now += 1000;
   check(f.catalog.missRetryAfterMs() == 0, "window did not expire");
   f.warm(1);
+  check(f.catalog.missRetryAfterMs() == 2500, "new window");
+  s.now += 1700;
   f.warm(1);
-  check(f.catalog.missRetryAfterMs() == 2500, "warm hit changed window");
+  check(f.catalog.missRetryAfterMs() == 800, "warm hit changed window");
   auto calls = f.calls;
   refused(f.request("ready.test", "/cold"), 404, "ROUTE_NOT_FOUND", false);
   check(calls == f.calls && !s.coldReads, "owned miss fell back");
+}
 
+void capacity(kj::WaitScope& wait) {
   Fixture full(wait, {2, 8, 100, 10, 1000, 200});
   full.catalog.pin(std::get<Tenant>(full.catalog.byId("warm").wait(wait)));
   refused(full.request("ready.test", "/app"), 503, "CACHE_FULL", true);
   full.catalog.unpin("warm");
-  full.warm(1);
+  refused(full.request("ready.test", "/app"), 503, "CACHE_FULL", true);
+
+  Fixture spare(wait, {3, 8, 100, 10, 1000, 200});
+  spare.catalog.pin(std::get<Tenant>(spare.catalog.byId("other").wait(wait)));
+  refused(spare.request("ready.test", "/app"), 503, "CACHE_FULL", true);
+  spare.catalog.unpin("other");
+  spare.warm(1);
+  check(spare.catalog.loadedIds() == std::vector<std::string>{"default", "provider", "warm"},
+      "provider evicted caller");
 }
 
 // W/H admit and finish a warm request, C/F start and release a cold
@@ -409,7 +444,10 @@ int main() {
   kj::WaitScope wait(loop);
   matrix(wait);
   outcomes(wait);
+  stopped(wait, PollOutcome::OK);
+  stopped(wait, PollOutcome::FAILED);
   policyRecovery(wait);
   window(wait);
+  capacity(wait);
   orders(wait);
 }
