@@ -189,9 +189,13 @@ count intact even if it precedes acceptance. Fill any missing slots under 6.3.
 - Uploading is not on this path. Once an upload is in the bucket, the owner tells the partners "uploaded up to here" and they drop that part. An owner that has the store's answer for a file holding a commit, while its epoch has not expired (6.5), counts that commit as confirmed as well. A file that reaches the bucket after its owner was replaced confirms nothing: the commits a successor's listing reaches when it opens the database are the history it continues, and its cut marker decides about a file that arrives after that (6.5). Before a commit that sets an alarm first reaches the bucket in any file, its hint is in the bucket (section 11). A partner uploading on its own first writes a hint due at once for each object whose own database it uploads commits of. A partner remembers which databases it holds or uploaded commits of in a term until the notice covers them or a later term of the shard is open.
 - A partner that does not get this notice for 3 upload intervals (90 seconds) uploads what it holds itself: in small logs that each fit one request, under the name the records' term gives, created only if absent, and "exists already" counts as success. A partner whose disk is full takes no more records and uploads at once. Partners never merge, never write snapshots and never delete from the bucket.
 - The logs of a database go up in order, whoever uploads them: a log is created only after the create of the one before it has succeeded, or after the uploader was told that everything before it is in the bucket. So the bucket never holds a commit of a term without the commits before it, and an upload that stopped half-way leaves no gap for a reader to meet (section 3, rule 6).
-  A notice that the prefix is in the bucket gives no page size. A partner
-  missing that evidence after owner loss recovers it under section 6.3.
-  Ordinary writes require no extra bucket read for this check.
+  A notice that the prefix is in the bucket gives no page size. Whenever
+  a partner owes an upload and cannot verify the predecessor's page size
+  locally, it reads the bucket under section 6.3. This applies even if the
+  owner remains a member. After three upload intervals without a notice,
+  on a full disk or during permanent departure (section 6.4), the partner
+  performs this check without waiting for the owner to answer. These
+  extra reads occur only during upload. Append admission is unchanged.
 - When a request writes several databases of one object (facets), each database is confirmed on its own. If the request fails, some of them may have been written and others not. Data that must succeed or fail together belongs in one transaction of one database.
 
 **Object size before growth.** Count the root and every live facet of this object, including
@@ -438,20 +442,28 @@ alone does not qualify. Section 6.4 covers the protected owner's return.
 6. Then it confirms its locator (section 11) and creates "open" for its own term. If that create finds "void", a newer successor has replaced it, and it steps back.
 7. Open a database only when a request or an alarm needs it. Verify its history and establish its cut (6.5) before serving. The size check in 4.1 may establish a sibling's cut without opening it for service. Takeover itself scans no object's facets.
 
-After owner loss, a partner that can prove publication of the same record
-settles it without another upload. If an outstanding record has a predecessor
-whose page size the partner cannot verify locally, it reads that database as a
-non-owner under section 3. Obtain two successive complete listings with
-the same names. Verify the eligible chain through the exact predecessor,
-including its checksum, and take the page size from the verified image
-ending there. While that evidence is missing or conflicting, send neither
-the log PUT nor the first page of the `finish` answer.
+The same check applies to every upload a partner owes, including those
+under sections 4.1 and 6.4. If the partner can prove the same record was
+published, it settles that record without another PUT. Otherwise, if the
+record has a predecessor whose page size the partner cannot verify locally,
+it reads that database as a non-owner under section 3. Obtain two successive
+complete listings with the same names. Verify the eligible chain through
+the exact predecessor, including its checksum, and take the page size from
+the verified image ending there. While that evidence is missing or
+conflicting, send neither the log PUT nor the first page of the `finish` answer.
 
 For example, the partner first receives commit 2 and restarts with proof
-only through commit 1. A matching checksum alone gives no page size.
-If the verified image at 1 has 4 KiB pages and commit 2 changes to a
-two-page image with 8 KiB pages, reject page 2 alone. Require both pages
-and all the usual checks before uploading (section 8).
+only through commit 1. Suppose four complete listings give sets of names
+A, B, A, A, where B differs from A. Only the last two agree in succession.
+The partner must still verify the chain through 1. A failed read or a
+checksum mismatch blocks both the upload and the first answer page.
+If another uploader has already published the same commit 2, proof of
+that publication lets the partner settle it without a second PUT.
+
+A matching checksum alone gives no page size. If the verified image at 1
+has 4 KiB pages and commit 2 changes to a two-page image with 8 KiB pages,
+reject page 2 alone. Require both pages and all the usual checks before
+uploading (section 8).
 
 The successor needs no database beforehand. It fetches no logs from partners and
 clears no node directory. If a step stops halfway, the next successor starts at step 1
@@ -640,8 +652,9 @@ file alone cannot certify a transition.
 This check also applies to a partner uploading a batch after an already
 covered prefix. Coverage alone supplies no page size. If the first commit
 of the batch has a predecessor, verify the predecessor's page size before
-publishing the log. Without this evidence, withhold the upload even when
-the pre-apply checksum matches. The usual rules for settling records on
+publishing the log. Recover missing local evidence under section 6.3.
+Withhold the upload while that evidence is missing or conflicting, even
+when the pre-apply checksum matches. The usual rules for settling records on
 proof of coverage or namespace deletion still apply.
 
 For example, after a commit with 4 KiB pages, a commit with two 8 KiB
