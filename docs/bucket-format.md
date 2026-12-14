@@ -206,7 +206,8 @@ the write limit falls. Both budgets default to 8 MiB.
 4. A namespace exists when it has a registration and no deleted mark. A registration never changes.
 5. A version's identity is the hash of its definition. Whoever reads a definition, a package directory or a
    module checks its hash.
-6. A reader that meets a `format` number it does not know, or a registered must-understand feature it does not
+6. Except for the `current` hints in section 4.1, a reader that meets an unknown `format` number
+   or a registered must-understand feature it does not
    know, stops (section 11). A change-list entry has its own version and follows section 7.1.
    Read-only clients ignore unknown fields, even when repeated.
 7. The periodic sweep of unregistered namespaces lists both objects and unfinished multipart uploads
