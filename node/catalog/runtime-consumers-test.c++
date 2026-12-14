@@ -1,5 +1,6 @@
 #include "runtime-consumers.h"
 
+#include "../durable-shards.h"
 #include "state/route-rule.h"
 
 #include <kj/debug.h>
@@ -846,11 +847,14 @@ void ownership(kj::WaitScope& wait) {
   check(catalog.held["a"] == 0, "cancelled acquisition leaked pin");
   reader.record.kind = state::NamespaceRegistration::DATABASE;
   auto& db = t->manifest.databases["data"];
-  db.id = "ns";
+  db.id = reader.record.namespaceId =
+      "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
   db.status = "restoring";
-  state::RestoreIntent intent{"old", int64_t(10), {"root", 0, 12, 7, "digest"}};
+  const std::string source(64, 'b');
+  state::RestoreIntent intent{source, int64_t(10),
+      {durableObjectIdFromName(source, DATABASE_OBJECT_NAME), 0, 12, 7, std::string(64, 'a')}};
   db.restore = intent;
-  RuntimeSeed seed{"a", "data", "ns", "restore-operation", intent};
+  RuntimeSeed seed{"a", "data", db.id, "restore-operation", intent};
   Tenant latest = t;
   auto currentReservation = [&] { return latest; };
   check(!allowRuntimeSeed(reader, seed, {}, currentReservation).wait(wait), "unregistered seed");
@@ -873,7 +877,7 @@ void ownership(kj::WaitScope& wait) {
       check(!first.poll(wait), "restore read not paused");
       check(allowRuntimeSeed(reader, seed, seed, currentReservation).wait(wait), "second retry refused");
       auto next = view("a", 2);
-      if (activate) next->manifest.databases["data"].id = "ns";
+      if (activate) next->manifest.databases["data"].id = db.id;
       latest = next;
       gate.fulfiller->fulfill();
       check(!first.wait(wait), "late retry seeded after activation or abandonment");
@@ -882,16 +886,16 @@ void ownership(kj::WaitScope& wait) {
     }
   }
   owner = {t, reader.record, DATABASE_WORKER_NAME, "data"};
-  check(std::get<LookupError>(runtimeOwner("ns", 0, cold).wait(wait)) == LookupError::NOT_FOUND,
-      "restoring target served");
-  db.status = "active";
-  check(!acquireRuntimeTerm(reader, catalog, owner, create, current).wait(wait),
-      "restoring database acquired");
-  db.restore.reset();
-  db.id = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
-  owner.registration.namespaceId = db.id;
   auto sql = [&](auto) -> kj::Promise<OwnerLookup> { return OwnerLookup{owner}; };
+  auto attempts = creates;
+  check(absent(runtimeOwner(db.id, 344, sql).wait(wait)), "restoring target served");
+  check(!acquireRuntimeTerm(reader, catalog, owner, create, current).wait(wait) && creates == attempts,
+      "restoring database acquired");
+  db.status = "active";
+  db.restore.reset();
   check(std::holds_alternative<NamespaceOwner>(runtimeOwner(db.id, 344, sql).wait(wait)), "cold SQL");
+  check(acquireRuntimeTerm(reader, catalog, owner, create, current).wait(wait) && creates == attempts + 1,
+      "active database acquisition refused");
   check(absent(runtimeOwner(db.id, 0, sql).wait(wait)),
       "SQL on wrong shard");
   auto other = object;
