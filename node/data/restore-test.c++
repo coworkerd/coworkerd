@@ -609,8 +609,9 @@ void timestampGap(kj::WaitScope& wait) {
   check(end && end->resolved.through == 3 && store.streams == 2 &&
       store.replayed == std::vector{first.file, second.file, third.file}, "replay by commit, not by time");
 
-  // T2 cuts at 3 and supplies the third log. Change only the snapshot's
-  // term. A delayed T1 snapshot cannot bridge the filtered second log.
+  // Reduced history omitting T1's cut and the link to it. T2 cuts at 3
+  // and supplies the third log. Change only the snapshot's term. A delayed
+  // T1 snapshot cannot bridge the filtered second log.
   const ListedFile cut{{File::CUT, 3, 3, {1, 2}}, 4, 0};
   const ListedFile last{{File::SMALL_LOG, 3, 3, {1, 2}}, 5, 0};
   const Bookmark expected{database, 3, 3, onePageDigest};
@@ -645,27 +646,49 @@ const Bookmark original{database, 3, aggregate,
 const Bookmark changed{database, 3, aggregate,
     "1a825f77c2cbdc7f060bcbe921e93f02f7cf720935a61dbcd3d7ce0cb07a967a"};
 
-void lateUnconfirmedLog(kj::WaitScope& wait) {
-  // T2 cut at 1, replaced both positions and pruned the cut. T1's
-  // delayed log then arrives. Commit 3 leaves the exchanged pages alone.
+void checkLateLog(kj::WaitScope& wait, const ListedFile& current, uint64_t date, uint64_t period) {
+  // T1's delayed log arrives after T2's cut is pruned. Commit 3 leaves
+  // the exchanged pages alone, so the aggregate alone cannot distinguish them.
   const ListedFile late{{File::SMALL_LOG, 1, 2, {1, 1}}, 10060, 0};
-  const ListedFile current{{File::SNAPSHOT, 1, 2, {1, 2}}, 10050, 0};
   const ListedFile third{{File::SMALL_LOG, 3, 3, {1, 2}}, 10070, 0};
   Store store;
-  for (int i = 0; i < 2; ++i) store.page({late, current, third}, 10000);
+  for (int i = 0; i < 2; ++i) store.page({late, current, third}, date);
   store.metadata.at(fileName(late.file)) = {10, 0, aggregate};
   store.metadata.at(fileName(current.file)) = {30, 0, aggregate};
   store.metadata.at(fileName(third.file)) = {20, aggregate, aggregate};
   store.images = {{{late.file, third.file}, "HAB"}, {{current.file, third.file}, "HBA"}};
-  for (uint64_t period : {0, 100}) {
-    check(!store.lookup(wait, 25, period) && store.replayed.empty(),
-        "unknown age cannot keep the late log for replay");
-    check(std::ranges::find(store.inspected, late.file) == store.inspected.end(),
-        "do not inspect the unproven prefix");
-    auto point = store.lookup(wait, 30, period);
-    check(point && point->resolved == changed && store.replayed == std::vector{current.file, third.file},
-        "the current snapshot must still reach commit 3");
-  }
+  check(!store.lookup(wait, 25, period) && store.replayed.empty(),
+      "an uncertain or expired prefix cannot revive the late log");
+  check(std::ranges::find(store.inspected, late.file) == store.inspected.end(),
+      "do not inspect the unproven prefix");
+  auto point = store.lookup(wait, 30, period);
+  check(point && point->resolved == changed && store.replayed == std::vector{current.file, third.file},
+      "the current snapshot must still reach commit 3");
+}
+
+void lateUnconfirmedLog(kj::WaitScope& wait) {
+  const File snapshot{File::SNAPSHOT, 1, 2, {1, 2}};
+  for (uint64_t period : {0, 100}) checkLateLog(wait, {snapshot, 10050, 0}, 10000, period);
+
+  // Sections 8 and 12. T2's first completion is uncertain. After an
+  // unknown upload and an absent object, the retry creates the snapshot.
+  // Model the store's create-only rule for a delayed competing completion.
+  const File cut{File::CUT, 1, 1, {1, 2}};
+  const File covered{File::SMALL_LOG, 1, 2, {1, 2}};
+  std::map<std::string, ListedFile> directory;
+  auto create = [&](File file, uint64_t modified) {
+    directory.try_emplace(fileName(file), ListedFile{file, modified, 0});
+  };
+  create(cut, 9900);
+  create(covered, 9910);
+  create(snapshot, 9940);
+  // At 10040 the snapshot has aged through the full 100 ms period.
+  directory.erase(fileName(cut));
+  directory.erase(fileName(covered));
+  create(snapshot, 10050);
+  check(directory.size() == 1 && directory.begin()->second.file == snapshot,
+      "only the snapshot remains before the late log arrives");
+  checkLateLog(wait, directory.begin()->second, 10080, 100);
 }
 
 void imageIdentity(kj::WaitScope& wait) {
@@ -706,7 +729,8 @@ void imageIdentity(kj::WaitScope& wait) {
       source.streams == 3 && source.replayed == std::vector{t2.file},
       "the actual replacement bookmark must match");
 
-  // Repacking into a prefix and tail changes the file set, never the image.
+  // Independent equivalent packing, not a pruning step. Section 5 keeps
+  // the last snapshot. Here a prefix and tail produce the same image.
   listing(source, {merge, tail}, 131);
   auto repacked = source.lookup(wait, exact->resolved);
   check(repacked && repacked->resolved == changed && source.streams == 4 &&
