@@ -399,6 +399,22 @@ public:
     return discard(std::move(suffix), disk, nullptr);
   }
 
+  void recoverDeletion(const DeletedStream& target) override {
+    if (!target.through) throw std::invalid_argument("missing deletion endpoint");
+    std::lock_guard lock(mutex);
+    auto& account = accounts[stream(target.database, target.term)];
+    if (account.deleted() && account.highWater == target.through) return;
+    if (account.closed() || account.reservations || account.highWater > target.through ||
+        std::any_of(account.charges.begin(), account.charges.end(),
+            [](auto& entry) { return !entry.second.recovered; })) {
+      throw std::invalid_argument("conflicting deletion settlement");
+    }
+    // Independently covered records are absent from the recovered debt.
+    // Restore the persisted endpoint without manufacturing a charge.
+    account.highWater = target.through;
+    account.deletion = Deletion::PERSISTING;
+  }
+
   kj::Promise<bool> settleDeleted(Database db, Term term, DeletionRecovery& recovery) override {
     auto id = stream(db, term);
     DeletedStream target{std::move(db), term, 0};

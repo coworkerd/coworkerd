@@ -236,6 +236,11 @@ public:
   // After a restart, reattach outstanding charges and retry this operation
   // with the exact persisted range, even for one record, before reopening.
   virtual kj::Promise<bool> discardSuffix(UnpublishedSuffix, SuffixRecovery&) = 0;
+  // During cold recovery, after importing outstanding charges and before
+  // admitting writes, restore the exact stream and final position from a
+  // durable deletion settlement. There may be no debt left. This only
+  // restores the fence. Retry settleDeleted() to verify the decision.
+  virtual void recoverDeletion(const DeletedStream&) = 0;
   // Terminal accounting after verified deletion (§§2, 10). This grants
   // no upload, confirmation, withdrawal or reuse of a number. The budget
   // and recovery adapter must outlive the operation.

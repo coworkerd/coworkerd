@@ -2513,6 +2513,93 @@ void coverageDuringDeletion(kj::WaitScope& wait) {
   }
 }
 
+void restartCoveredDeletion(kj::WaitScope& wait) {
+  Database other = root;
+  other.object.namespaceId.assign(64, 'c');
+  constexpr auto capacity = 2 * recordSize;
+  for (auto through : {2u, 1u, 0u}) {
+    for (bool late : {false, true}) {
+      SuffixDisk storage({facet, first, 1, 2});
+      std::map<uint64_t, Receipt> journal;
+      Settlement check({facet, first, 2});
+      check.borrowed = check.holdProof = check.loseReply = true;
+      check.observed = FacetKey{facet, true};
+      auto available = [&](NodeUploadBudget& budget, unsigned count) {
+        KJ_REQUIRE(!budget.reserve(facet, first, 1));
+        auto free = count ? budget.reserve(other, first, count * recordSize) : nullptr;
+        KJ_REQUIRE(bool(free) == (count != 0) && !budget.reserve(other, first, 1));
+      };
+      {
+        JournalDisk disk(storage, journal);
+        disk.budget = makeNodeUploadBudget(capacity);
+        auto log = makeLog(disk, record(1), facet);
+        auto ticket = std::get<Ticket>(log.reserve(recordSize));
+        invalid([&]() { disk.budget->recoverDeletion(check.expected); });
+        auto a = log.append(std::move(ticket), writePage(), 100);
+        auto b = append(log, writePage('b'));
+        invalid([&]() { disk.budget->recoverDeletion(check.expected); });
+        disk.land(0, wait);
+        disk.land(1, wait);
+        KJ_REQUIRE(a.wait(wait) == yes && b.wait(wait) == yes);
+        for (auto& entry : log.unuploaded(0, 2)) {
+          auto& row = journal.at(entry.number);
+          row.confirmed = row.exposed = true;
+          if (entry.number <= through) storage.bucket.insert(entry.number);
+        }
+        KJ_REQUIRE(journal.size() == 2 && storage.bucket.size() == through);
+        check.evidence = &journal.at(2);
+        auto pending = disk.budget->settleDeleted(facet, first, check).eagerlyEvaluate(nullptr);
+        wait.poll();
+        log.stopConfirming();
+        if (through && !late) log.uploaded(file(facet, first, through));
+        available(*disk.budget, 0);
+        check.borrows.back()->fulfill();
+        wait.poll();
+        KJ_REQUIRE(check.order == "FP" && !pending.poll(wait));
+        available(*disk.budget, late ? 0 : through);
+        if (through && late) log.uploaded(file(facet, first, through));
+        available(*disk.budget, through);
+        check.lookups.back()->fulfill();
+        auto lost = kj::runCatchingExceptions([&]() { (void)pending.wait(wait); });
+        KJ_REQUIRE(lost != nullptr && check.persisted && check.persisted->possiblyExposed);
+        available(*disk.budget, through);
+      }
+
+      // Reconstruct only outstanding debt. A fully covered stream has
+      // no charges from which to infer the durable settlement endpoint.
+      auto node = makeNodeUploadBudget(capacity);
+      for (auto& [n, row] : journal) {
+        if (!storage.bucket.contains(n)) {
+          const auto& p = row.position;
+          node->recover(p.database, p.term, p.number, p.recordBytes, row.confirmed);
+        }
+      }
+      invalid([&]() { node->recoverDeletion({facet, first, 0}); });
+      if (through < 2) invalid([&]() { node->recoverDeletion({facet, first, 1}); });
+      node->recoverDeletion(check.persisted->stream);
+      node->recoverDeletion(check.persisted->stream);
+      invalid([&]() { node->recoverDeletion({facet, first, 3}); });
+      available(*node, through);
+      check.observed = std::monostate{};
+      check.holdProof = false;
+      check.delay = true;
+      auto replayed = node->settleDeleted(facet, first, check).eagerlyEvaluate(nullptr);
+      wait.poll();
+      KJ_REQUIRE(check.order == "FPSFPS" && !replayed.poll(wait));
+      available(*node, through);
+      check.gates.back()->fulfill();
+      KJ_REQUIRE(replayed.wait(wait) && check.persisted->stream == check.expected);
+      node->recoverDeletion(check.persisted->stream);
+      KJ_REQUIRE(!node->reserve(facet, first, 1));
+      auto all = node->reserve(other, first, capacity);
+      node->covered(file(facet, first, 2));
+      KJ_REQUIRE(bool(all) && !node->reserve(other, first, 1));
+      auto duplicate = node->settleDeleted(facet, first, check);
+      KJ_REQUIRE(duplicate.poll(wait) && !duplicate.wait(wait));
+    }
+  }
+}
+
 void exposedThenDeleted(kj::WaitScope& wait, Database db, bool namespaceDeleted) {
   Database other = root;
   other.object.namespaceId.assign(64, 'c');
@@ -3188,6 +3275,7 @@ void limitsAndTimeouts(kj::WaitScope& wait) {
 int main() {
   kj::EventLoop loop;
   kj::WaitScope wait(loop);
+  restartCoveredDeletion(wait);
   admittedDuringDeletion(wait);
   prematureFence(wait);
   coverageDuringDeletion(wait);
