@@ -561,6 +561,68 @@ void oversizedResident(kj::WaitScope& wait) {
   error(f.get("a"), LookupError::STORAGE_UNAVAILABLE);
 }
 
+// A different hostname can discover an oversized head while an ID
+// refresh is about to publish its old snapshot. After the probe, all
+// retries fail at the terminal listing, so they cannot mask its result.
+void oversizedProbeDuringRefresh(kj::WaitScope& wait) {
+  for (bool proved : {true, false}) {
+    Fixture f(wait);
+    auto& s = f.store;
+    s.route("default", "*", "/");
+    s.route("a", "*", "/a");
+    s.route("a", "site.test", "/");
+    s.put("a").hostnames["site.test"] = {"first", 1};
+    s.claim("a", "site.test", "first");
+    f.start();
+    auto held = expect(f.get("a"), "a");
+    auto late = s.delay("code:a");
+    s.now = standard.recheckMs;
+    auto refresh = f.catalog.recheckDue();
+    check(!refresh.poll(wait) && s.calls["code:a"] == 2, "ID refresh did not reach old content");
+
+    auto& next = s.put("a", 2);
+    next.hostnames["probe.test"] = {"second", 1};
+    next.workers.at("worker").routes.push_back({"probe.test", "/"});
+    s.claim("a", "probe.test", "second");
+    auto key2 = key(ManifestKey{"a", 2});
+    s.sizes[key2] = Fake::readBudget + 1;
+    s.deletionChecks.clear();
+    if (proved) {
+      auto reply = s.delay("read:a");
+      auto probe = f.catalog.route("probe.test", "/");
+      check(!probe.poll(wait) && s.deletionChecks == std::vector<std::string>{"a"},
+          "probe did not finish the deletion check");
+      // A retry by the ID refresh must not provide a second proof.
+      s.errors.insert("last-list:a");
+      reply->fulfill();
+      error(probe.wait(wait), LookupError::STORAGE_UNAVAILABLE);
+    } else {
+      s.errors.insert("last-list:a");
+      error(f.route("probe.test", "/"), LookupError::STORAGE_UNAVAILABLE);
+      check(expect(f.get("a"), "a") == held, "incomplete listing replaced the serving view");
+      check(s.bytesRead[key2] == Fake::readBudget && s.deletionChecks.empty(),
+          "failure did not occur at the terminal listing");
+    }
+
+    auto checkAccess = [&] {
+      for (auto& answer : {f.get("a"), f.route("base.test", "/a"), f.route("site.test", "/")}) {
+        if (proved) error(answer, LookupError::STORAGE_UNAVAILABLE);
+        else expect(answer, "a");
+      }
+      check(held->manifest.revision == 1 && held->verified.size() == 1, "changed a selected snapshot");
+    };
+    checkAccess();
+    late->fulfill();
+    if (proved) rejects(kj::mv(refresh), wait);
+    else refresh.wait(wait);
+    checkAccess();
+    s.errors.clear();
+    s.put("a", 3);
+    f.refresh(changed("a", 3));
+    expect(f.route("probe.test", "/"), "a", 3);
+  }
+}
+
 void installedRoutes(kj::WaitScope& wait) {
   Fixture f(wait);
   auto& s = f.store;
@@ -2071,6 +2133,7 @@ int main() {
   readRaces(wait);
   readBudgets(wait);
   oversizedResident(wait);
+  oversizedProbeDuringRefresh(wait);
   installedRoutes(wait);
   routing(wait);
   claimSlots(wait);
