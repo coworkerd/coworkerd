@@ -210,6 +210,43 @@ void codec() {
   rejects([] { encodeChange({{}, {}, {"bad"}}); }, "wrote invalid hostname");
 }
 
+void cancelledDelivery(kj::EventLoop& loop, kj::WaitScope& wait) {
+  for (bool readBack : {false, true}) {
+    bool cancelledAfterConfirmation = false;
+    for (unsigned turns = 0; turns <= 16; ++turns) for (bool explicitRetry : {false, true}) {
+      Bucket bucket;
+      PagedChangeStore store(bucket, 1);
+      ChangeWriter writer(store);
+      auto gate = kj::newPromiseAndFulfiller<void>();
+      bucket.delayedCreate = &gate.promise;
+      bucket.loseReply = readBack;
+      {
+        auto a1 = writer.append(edit(1, "left"));
+        check(!a1.poll(wait), "create did not suspend");
+        gate.fulfiller->fulfill();
+        loop.run(turns);
+      }
+      bucket.loseReply = false;
+      store.prune(0).wait(wait);
+      if (explicitRetry && !bucket.removes.empty()) {
+        auto reads = bucket.gets.size();
+        try {
+          auto received = writer.retryPending().wait(wait);
+          if (received.sequence == 1 && bucket.creates.size() == 1 && bucket.gets.size() == reads)
+            cancelledAfterConfirmation = true;
+        } catch (const kj::Exception& error) {
+          // Past delivery there is no pending call to retry.
+          if (isStorageFailure(error)) throw;
+        }
+      }
+      auto next = writer.append(edit(2, "right")).wait(wait);
+      check(next.sequence == 2 && store.read(next).wait(wait) == edit(2, "right"),
+          "cancellation stranded the next deployment");
+    }
+    check(cancelledAfterConfirmation, "did not cover a pruned confirmed dispatch");
+  }
+}
+
 void overlappingRetries(kj::WaitScope& wait) {
   Bucket bucket;
   PagedChangeStore store(bucket, 1);
@@ -1315,6 +1352,7 @@ int main() {
     codec();
     dispatchOutcomes(wait);
     overlappingRetries(wait);
+    cancelledDelivery(loop, wait);
     append(wait);
     publicationOrder(wait);
     blockedSibling(wait);

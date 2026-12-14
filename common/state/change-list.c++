@@ -323,6 +323,7 @@ kj::Promise<void> appendChange(ChangeStore& store, ChangeKey at, Change change) 
   if (at.sequence > writer.high) {
     KJ_REQUIRE(at.sequence - writer.high == 1, "change dispatched out of order");
     writer.unresolved[at.sequence].digest = digest;
+    writer.confirmedDigest.clear();
     writer.high = at.sequence;
   }
   auto it = writer.unresolved.find(at.sequence);
@@ -347,6 +348,13 @@ kj::Promise<void> appendChange(ChangeStore& store, ChangeKey at, Change change) 
   co_await flight->addBranch();
 }
 
+void ChangeStore::Publications::confirm(uint64_t sequence) {
+  auto it = unresolved.find(sequence);
+  if (it == unresolved.end()) return;
+  if (sequence == high) confirmedDigest = std::move(it->second.digest);
+  unresolved.erase(it);
+}
+
 kj::Promise<void> ChangeStore::dispatch(ChangeKey at, Change change, std::string bytes) {
   auto& writer = dispatched.at(at.writer);
   std::optional<kj::Exception> lost;
@@ -355,7 +363,7 @@ kj::Promise<void> ChangeStore::dispatch(ChangeKey at, Change change, std::string
     bool prior = std::exchange(attempt.possiblySent, true);
     try {
       if (co_await createOnce(at, change)) {
-        writer.unresolved.erase(at.sequence);
+        writer.confirm(at.sequence);
         co_return;
       }
     } catch (kj::Exception& error) {
@@ -382,13 +390,19 @@ kj::Promise<void> ChangeStore::dispatch(ChangeKey at, Change change, std::string
   }
   KJ_REQUIRE(found.change == change && (!found.bytes || *found.bytes == bytes),
       "change position has different content");
-  writer.unresolved.erase(at.sequence);
+  writer.confirm(at.sequence);
 }
 
 ChangeWriter::ChangeWriter(ChangeStore& store): store(store), next(newChangeWriter()) {}
 
 kj::Promise<ChangeKey> ChangeWriter::finish() {
-  co_await appendChange(store, next, *pending);
+  auto it = store.dispatched.find(next.writer);
+  // Do not depend on a GET of a possibly pruned key when consuming a
+  // confirmed publication whose delivery to this writer was cancelled.
+  if (it == store.dispatched.end() || it->second.high != next.sequence ||
+      it->second.confirmedDigest.empty() || it->second.confirmedDigest != sha256Hex(encodeChange(*pending))) {
+    co_await appendChange(store, next, *pending);
+  }
   pending.reset();
   auto written = next;
   ++next.sequence;

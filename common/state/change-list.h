@@ -81,18 +81,23 @@ public:
   }
 
 private:
+  friend class ChangeWriter;
   friend kj::Promise<void> appendChange(ChangeStore&, ChangeKey, Change);
   friend kj::Promise<Cursor> startAtHeads(ChangeStore&);
   friend kj::Promise<Changes> advance(ChangeStore&, Cursor, uint32_t);
   // Only locally publishing writers, never the writers seen in a listing.
   struct Publications {
     uint64_t high = 0;
+    // A serial writer may lose the fork notification after dispatch
+    // succeeds. Keep one receipt until the next position is allocated.
+    std::string confirmedDigest;
     struct Attempt {
       std::string digest;
       bool possiblySent = false;
       std::weak_ptr<kj::ForkedPromise<void>> active;
     };
     std::map<uint64_t, Attempt> unresolved;
+    void confirm(uint64_t sequence);
   };
   kj::Promise<void> dispatch(ChangeKey, Change, std::string bytes);
   std::map<std::string, Publications> dispatched;
