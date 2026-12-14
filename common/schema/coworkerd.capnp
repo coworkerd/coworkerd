@@ -626,7 +626,7 @@ struct ServerConfig {
   # identity (storage), the secrets key (secrets), the management token (management), the usage's retention (usage) --
   # and this.
   control @33 :ControlConfig;
-  # The Workers' logs: each Server's in-memory log of every Worker, the tenant log quota, and
+  # The Workers' logs: each Server's local disk history of every Worker, the tenant log quota, and
   # the size rotation of logs/workerd.log.
   logs @34 :LogsConfig;
   # The workerd processes' least-privilege environment: each workerd started through
@@ -876,7 +876,7 @@ struct ServerConfig {
   }
 
   struct LogsConfig {
-    # The lines kept per tenant (the oldest go first), and over all tenants.
+    # Disk history per tenant (oldest first on eviction), and over all tenants.
     # A tenant's quota (logBufferBytes) replaces the first.
     tenantBufferBytes @0 :UInt32 = 1048576;
     totalBufferBytes @1 :UInt64 = 67108864;

@@ -30,7 +30,7 @@ On Linux, when the sandbox is not `off` and its preparation succeeds -- the laun
 
 The node's working state is its stack directory (`stackDirectory`, default `/var/lib/coworkerd`):
 
-- `logs/` holds `workerd.log` and its rotations, and the workerd processes' pid files (`<slot>.pid`, and `workerd.pid` for the first); the node's own log is not there, it goes to standard output and error.
+- `logs/` holds `workerd.log` and its rotations, the private `workerd.log.history/` directory for attributed Worker lines, and the workerd processes' pid files (`<slot>.pid`, and `workerd.pid` for the first); the node's own log is not there, it goes to standard output and error.
 - `run/` (mode 0700) holds the Unix sockets the workerd processes call back on and each process's own socket; ordinary and quarantine processes can write it; durable processes also have a writable `do/` mount.
 - `cache/` is the verified cache of code from object storage.
 - `sandbox/` (mode 0700) is the launcher's root, created on Linux when the sandbox is not `off` and the launcher is an executable file.
