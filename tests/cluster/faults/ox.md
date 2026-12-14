@@ -1,0 +1,102 @@
+# Data path observations for the isolated cluster
+
+The helpers in [ox.mjs](ox.mjs) run with the [shared barriers](README.md).
+They cover the receiving side and inspection of bucket names. The running
+daemon still lacks the data path producers. A passing helper test does
+not establish takeover, local reuse or recovery after a host restart.
+
+## Available now
+
+Build the test target `coworkerd-data-ox-keys`. Give `oxKeys(binary, names,
+{ signal })` the path to that executable and the exact names from one page of
+an independent bucket probe. It returns one `{ key, parsed }` per input in
+order, including duplicates and `parsed: null` for unknown names. Keep the
+original metadata alongside each result. Only the probe accesses the bucket.
+[The native parser](../../../node/data/keys.h) supplies the identities.
+
+- `term`, `start`, `release`, `owner-hint`, `locator` and `hint` identify
+  a shard. Fetch and decode the start body to distinguish OPEN from VOID.
+  A locator or owner hint alone grants no authority.
+- `facet`, `facet-mark`, `snapshot`, `small-log`, `merged-log` and `cut`
+  identify a database by namespaceId, objectId and number. Files carry
+  first, last, generation and term. A cut includes previousCut, either
+  null or a generation and term. Names alone cannot establish coverage.
+- Unsigned 64-bit fields are decimal strings. Convert them with `BigInt`
+  for comparisons. Keep the exact key for conditional reads.
+
+Use the case's single `run(cluster, barriers)` scope. Reserve a work id before
+dispatch. `oxPosition({ requestId, database, partnerId, part })` identifies
+database work. `oxShardPosition({ namespaceId, shard, generation, term,
+commit, partnerId, part })` identifies shard work. A proposal tag, page
+cursor or append part distinguishes concurrent work at the same position.
+Use a fresh positive attempt for each retry, including after restart.
+For the restart case reserve a position for each database before the
+process starts, even for an object expected to stay cold. Keep the first
+open, read, cut and service events on that position. Give each range a distinct
+part tag and keep the parent position and open attempt in detail. Include
+all ranges when normalizing the trace for the case assertions.
+
+```js
+const position = oxShardPosition({ ...candidate, part: proposalTag });
+const step = barriers.step(node, 'start-before', position, attempt);
+const gate = barriers.hold(step);
+```
+
+The transport uses one `oxReceiver(barriers, node)` per process connection.
+Pass the original `{ step, receiptId, detail }` to `receive`. It waits for
+that step and returns its exact `{ step, receiptId }`. A null result means
+drop the reply. Call `close()` on disconnect. Keep receipt ids unique on
+the connection. A late callback keeps its old identity. Other operations
+and membership continue independently. The case records client results
+separately with `barriers.clientResult`.
+
+## Planned producers for takeover (#569)
+
+These are test-build boundaries for the integrated revision. For a pair
+of events use the same attempt with separate `-before` and `-after` steps.
+Hold a before step prior to the final synchronous authority check. Recheck
+after release. To delay a request already dispatched, use the isolated
+store or peer fixture. A delayed reply retains the original request identity.
+
+| Operation | Producer and evidence |
+| --- | --- |
+| `term-create`, `start`, `release` | Around the conditional create of the exact epoch key. For the final OPEN use `start-before` with OPEN intent after locator proof. Preserve the proposal tag and separate the create result from the start winner established by read-back. |
+| `partner-send`, `partner-flush`, `partner-ack` | Capture the original append at dispatch, the durable partner flush before its ACK, and delivery to the owner. Retain both membership epochs, full position and per-send identity across retries. |
+| `small-log`, `owner-notice` | Around the actual partner or owner upload and the uploaded-through RPC respectively. Include publisher, file key, covered interval and outcome. Hold the partner's create independently of its finish reply. |
+| `finish-page`, `hint`, `finish-answer` | Observe each page at PartnerRound.finishPage with partner, old term, candidate, cursor, next and database ids. Hold `hint-before` at the required root's due-now create inside the page sink. Observe the partner answer only after the last page and all its hint writes have completed. |
+| `listing`, `read` | Trace the ordinary recovery client's LIST pages and actual GET response ranges by key, ETag and half-open byte interval. Keep independent probe reads out of this trace. |
+
+## Planned producers for restart (#570)
+
+The test fixture will supply an opaque boot identity before the new node
+starts, keeping the original data directory. Reuse it for process restart
+and change it for the host case. Record the identity actually applied by
+the node and its new instance before any database opens. A kill alone
+cannot exercise the changed-boot branch. There is no production override.
+
+- Arm observation before restart. Record the owner, restart mark, exit,
+  start, any startup refusal, partner publication and winning term. Keep
+  process evidence independent of the first database request.
+- Capture `position-saved` after durable persistence and `position-read`
+  from LocalDatabase.recorded, including term, through, checksum and the
+  WAL boundary. Capture the cursor's open id, page size and frame count
+  with the logical position. Record checkpoint request and completion separately.
+  On reuse verify and truncate under exclusive reopen before refreshing
+  the shipper's prepared WAL position.
+- Observe `first-open` on the triggering request or alarm before local or
+  bucket work. Record actual listing passes and response ranges including
+  metadata probes. Hold the predecessor's `small-log` create across the cut.
+- `cut-before` and `cut-after` bracket the conditional create.
+  `cut-answer` identifies the exact accepted name and start position at
+  LocalDatabase.acknowledgeCut, including a matching read-back after a lost
+  reply. A conflict or timeout alone cannot produce that observation.
+- At `serve`, before releasing the first request, pin the verified page view
+  and report the chosen source and applied position. The case reads this
+  disposable image separately for byte comparison. Keep raw pages out of
+  general traces. Observe the next actual local commit separately.
+
+The native [test replay reader](../../../node/data/test-bucket-replay.h)
+can check a staged image through the linked-cut planner. Each case retains
+its independent oracle, stop schedule and assertions. Live runs require
+the wired node, fresh-bucket checks and the fixture transport. Reuse also
+requires the position-aware kernel reopen path.
