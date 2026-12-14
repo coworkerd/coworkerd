@@ -171,11 +171,14 @@ private:
 
 class PendingPlacement {
 public:
-  PendingPlacement(TenantAccess&, RuntimeRequest);
+  // Null means the ordinary pre-dispatch admission refusal. Either
+  // resident may have left the catalog while resolving the pair.
+  static std::unique_ptr<PendingPlacement> admit(TenantAccess&, RuntimeRequest);
   const RuntimeRequest& request() const { return prepared; }
   uint32_t requiredMiB(uint32_t nodeMiB, uint32_t sandboxMiB) const;
 
 private:
+  PendingPlacement(TenantAccess&, RuntimeRequest);
   RuntimeRequest prepared;
   Residency source;
   std::optional<Residency> outbound;

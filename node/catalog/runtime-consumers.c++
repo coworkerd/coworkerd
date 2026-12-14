@@ -265,6 +265,16 @@ Residency::~Residency() {
   catalog.unpin(std::move(tenantId));
 }
 
+std::unique_ptr<PendingPlacement> PendingPlacement::admit(TenantAccess& catalog, RuntimeRequest request) {
+  try {
+    return std::unique_ptr<PendingPlacement>(new PendingPlacement(catalog, std::move(request)));
+  } catch (const kj::Exception&) {
+    // A failed second pin also unwinds the first. Do not reload a new
+    // revision or dispatch an unpinned pair, even on a covering slot.
+    return nullptr;
+  }
+}
+
 PendingPlacement::PendingPlacement(TenantAccess& catalog, RuntimeRequest request)
     : prepared(std::move(request)), source(catalog, prepared.views().source) {
   const auto& pair = prepared.views();
@@ -276,7 +286,9 @@ uint32_t PendingPlacement::requiredMiB(uint32_t nodeMiB, uint32_t sandboxMiB) co
   KJ_REQUIRE(active.has_value(), "placement requires an active Worker");
   uint32_t limit = active->limits.memoryMiB;
   if (!limit) limit = prepared.views().source->manifest.defaultLimits.memoryMiB;
-  return clampMemory(limit ? limit : nodeMiB, sandboxMiB);
+  if (!limit) limit = nodeMiB;
+  // A sandbox ceiling bounds a named minimum. It never creates one.
+  return limit ? clampMemory(limit, sandboxMiB) : 0;
 }
 
 namespace {

@@ -230,6 +230,27 @@ struct Access final : TenantAccess {
   void unpin(std::string id) override { --held.at(id); }
 };
 
+void unnamed() {
+  RuntimeConsumers runtime;
+  Access catalog;
+  runtime.publish(loaded("b", 1, 128), {});
+  auto cap = generationCap(0, runtime.maxNamedMemoryMiB(), 1024);
+  auto a = loaded("a", 1, 0);
+  runtime.publish(a, {});
+  auto request = PendingPlacement::admit(catalog, RuntimeRequest({a, "app"}, {a, {}}));
+  check(request != nullptr, "resident request refused");
+  GenerationGate gate(5000);
+  check(cap == 128 && request->requiredMiB(0, 1024) == 0, "unset requirement became sandbox maximum");
+  check(request->requiredMiB(96, 1024) == 96, "lost node default");
+  for (bool evict : {false, true}) {
+    if (evict) runtime.evict("b");
+    auto next = generationCap(0, runtime.maxNamedMemoryMiB(), 1024);
+    check(next == (evict ? 1024 : 128) &&
+        gate.check(1, 100, request->requiredMiB(0, 1024), {&cap, 1}, next, false) == Placement::COVERED,
+        "unnamed Worker refused on covering generation");
+  }
+}
+
 void placement() {
   Access catalog;
   GenerationGate gate(5000);
@@ -237,10 +258,10 @@ void placement() {
   a->manifest.outbound = TenantOutbound{"b/app", "entry"};
   a->manifest.defaultLimits.memoryMiB = 384;
   {
-    PendingPlacement held(catalog, RuntimeRequest({a, "app"}, {a, b}));
+    auto held = PendingPlacement::admit(catalog, RuntimeRequest({a, "app"}, {a, b}));
     check(catalog.held["a"] == 1 && catalog.held["b"] == 1, "missing placement pin");
     const uint32_t small[] = {128};
-    auto needed = held.requiredMiB(64, 256);
+    auto needed = held->requiredMiB(64, 256);
     check(needed == 256 && generationCap(64, 384, 256) == 256 &&
         generationCap(0, 0, 256) == 256 && generationCap(128, 64, 0) == 128, "sandbox cap");
     check(gate.check(0, 500, needed, small, 256, false) == Placement::REQUEST_ROTATION, "no request");
@@ -252,6 +273,20 @@ void placement() {
     check(gate.check(6000, 7000, needed, ready, 128, false) == Placement::COVERED, "covering slot ignored");
   }
   check(!catalog.held["a"] && !catalog.held["b"], "leaked placement pin");
+  a->manifest.workers.at("app").active->limits.memoryMiB = 512;
+  auto override = PendingPlacement::admit(catalog, RuntimeRequest({a, "app"}, {a, b}));
+  check(override && override->requiredMiB(64, 1024) == 512, "Worker override lost");
+  for (uint32_t retry : {0u, 1u, 5000u}) {
+    GenerationGate boundary(retry);
+    const uint32_t small[] = {128};
+    auto checkAt = [&](uint64_t now, bool queued = false) {
+      return boundary.check(now, 10000, 512, small, 512, queued);
+    };
+    auto interval = std::max(1u, retry);
+    check(checkAt(7, true) == Placement::WAIT, "duplicate queued rotation");
+    check(checkAt(7) == Placement::REQUEST_ROTATION && checkAt(7 + interval - 1) == Placement::WAIT &&
+        checkAt(7 + interval) == Placement::REQUEST_ROTATION, "retry boundary");
+  }
   // A new maximum every 10 ms, even with instantaneous pool rotations.
   GenerationGate slot(5000);
   uint32_t running = 128;
@@ -392,6 +427,30 @@ struct Store final : CatalogSource {
   }
 };
 
+void coldPolicy(kj::WaitScope& wait) {
+  Store store;
+  auto a = loaded("a", 1, 128);
+  a->manifest.outbound = TenantOutbound{"b/app", "entry"};
+  store.registrations = {{"default", loaded("default", 1, 64)}, {"a", a}, {"b", loaded("b", 1, 64)}};
+  state::ManifestContentGraph graph;
+  TenantCatalog catalog(store, {2, 8, 10, 4, 100, 1000}, "entry.example", graph);
+  catalog.start({{"0000000000000001", 1}}).wait(wait);
+  auto source = std::get<Tenant>(catalog.byId("a").wait(wait));
+  auto policy = std::get<Tenant>(catalog.byId("b").wait(wait));
+  check(catalog.loadedIds() == std::vector<std::string>{"b", "default"}, "cold policy did not evict source");
+  RuntimeRequest ready({source, "app"}, {source, policy});
+  const uint32_t running[] = {128};
+  GenerationGate gate(5000);
+  check(gate.check(0, 100, 128, running, 64, false) == Placement::COVERED, "expected covering slot");
+  check(!PendingPlacement::admit(catalog, ready), "evicted source admitted");
+  auto again = std::get<Tenant>(catalog.byId("a").wait(wait));
+  check(!PendingPlacement::admit(catalog, RuntimeRequest({again, "app"}, {again, policy})),
+      "evicted provider admitted");
+  catalog.evict();
+  check(catalog.loadedIds() == std::vector<std::string>{"default"}, "failed second pin leaked source");
+  check(store.reads.size() == 4, "admission reloaded a replacement");
+}
+
 void coldTraffic(kj::WaitScope& wait, unsigned count) {
   Store store;
   auto install = [&](uint64_t revision) {
@@ -481,5 +540,7 @@ int main() {
   changes();
   versions();
   placement();
+  unnamed();
+  coldPolicy(wait);
   std::cout << "runtime consumers passed\n";
 }
