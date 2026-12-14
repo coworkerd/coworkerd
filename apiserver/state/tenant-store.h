@@ -212,6 +212,15 @@ public:
   kj::Promise<TenantPage> list(std::string continuation, uint32_t limit);
 
 private:
+  // §6.2 is also called from the ordinary writer's repair pass. Only
+  // its exact pair operation may bypass that pass, never a general Edit.
+  template <typename> friend class BucketClaims;
+  struct PairChange {
+    std::optional<state::Claim> before, after;
+  };
+  kj::Promise<std::variant<bool, LateRevision>> changePair(
+      const PairChange&, std::optional<Publication>& attempt);
+  state::ChangeStore& claimLog(TenantStorage&, state::ClaimStore&) const;
   struct State;
   std::unique_ptr<State> state;
 };

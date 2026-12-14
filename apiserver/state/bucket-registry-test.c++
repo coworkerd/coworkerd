@@ -1,237 +1,10 @@
-#include "bucket-registry.h"
-#include "bucket-tenant-storage.h"
-#include "state/route-rule.h"
-
-#include <algorithm>
-#include <iostream>
-#include <map>
-#include <stdexcept>
-
-// These tests have no hostname claims. Use the real change publisher.
-namespace coworkerd::state {
-bool ownsHostname(const Claim&, const Manifest&) { KJ_FAIL_REQUIRE("unexpected claim"); }
-kj::Promise<ClaimResult> repairHostname(ClaimStore&, std::string, std::string) {
-  KJ_FAIL_REQUIRE("unexpected claim repair");
-}
-}  // namespace coworkerd::state
+#include "bucket-test-support.h"
 
 namespace {
 using namespace coworkerd;
 using namespace coworkerd::state;
 using namespace coworkerd::control;
-using Record = NamespaceRegistration;
-
-void check(bool ok, const char* message) {
-  if (!ok) throw std::runtime_error(message);
-}
-template <typename T>
-kj::Exception failed(kj::WaitScope& wait, kj::Promise<T> request) {
-  try {
-    request.wait(wait);
-  } catch (const kj::Exception& e) {
-    return e.clone();
-  }
-  throw std::runtime_error("expected failure");
-}
-
-const std::string db(64, 'a'), cls(64, 'b'), other(64, 'c');
-const auto reg = key(NamespaceKey{db, false}), mark = key(NamespaceKey{db, true});
-const auto prefix = dataPrefix(db);
-const auto directory = key(ManifestKey{"a", {}});
-const auto dead = key(TenantIdKey{"a", true});
-const std::string writer(16, 'd'), notices(16, 'e');
-const Record database{db, "a", Record::DATABASE, 1024, 5};
-const Record worker{cls, "a", Record::CLASS, 1024, 6};
-
-struct Objects final: MarkerStore, ClaimStore, ChangeStore {
-  explicit Objects(MemberFeatures::Role role) { local.role = role; }
-  Bucket marker = newBucket(36);
-  MemberFeatures local{"writer", marker.clusterId, {}, MemberFeatures::CONTROL_PLANE};
-  std::optional<std::string> pin;
-  std::map<std::string, std::string> data;
-  std::map<std::string, Change> changes;
-  std::vector<std::string> events;
-  std::map<std::string, std::string> uploads;
-  bool writerAllowed = true, loseNotice = false, failAbort = false, failDelete = false;
-  bool failReadBack = false, fenceAfterMark = false;
-  bool lostFirst = false, ambiguousFirst = false, holdRegistration = false, cycle = false;
-  uint64_t date = 5000, failHint = 0;
-  unsigned pages = 0;
-  std::optional<ObjectResponse> afterRemoval;
-  std::function<void(std::string)> afterCreate, beforeDelete, beforeRead;
-  std::function<void()> onList, onUploads;
-  std::optional<ObjectResponse> removeReply;
-
-  kj::Promise<std::optional<Bucket>> read() override { co_return marker; }
-  kj::Promise<bool> exists(Marker) override { return false; }
-  kj::Promise<void> visitFeatures(std::function<void(const Feature&)>) override { return kj::READY_NOW; }
-  std::optional<std::string> localClusterId() override { return pin; }
-  void rememberClusterId(std::string id) override { pin = std::move(id); }
-  kj::Promise<bool> clusterEmpty() override { KJ_UNREACHABLE; }
-  kj::Promise<bool> createOnce(Bucket) override { KJ_UNREACHABLE; }
-  kj::Promise<std::optional<BucketError>> registerOnce(Bucket, Feature, std::vector<MemberFeatures>) override {
-    KJ_UNREACHABLE;
-  }
-
-  std::string randomNumber() override { KJ_UNREACHABLE; }
-  bool isDefaultHostname(std::string_view) const override { KJ_UNREACHABLE; }
-  kj::Promise<std::optional<Claim>> largest(std::string) override { KJ_UNREACHABLE; }
-  kj::Promise<std::optional<Claim>> readClaim(std::string, uint64_t) override { KJ_UNREACHABLE; }
-  kj::Promise<std::optional<Manifest>> current(std::string) override { KJ_UNREACHABLE; }
-  kj::Promise<bool> listPair(Claim) override { KJ_UNREACHABLE; }
-  kj::Promise<bool> replacePair(Claim, Claim) override { KJ_UNREACHABLE; }
-  kj::Promise<bool> removePair(Claim) override { KJ_UNREACHABLE; }
-  kj::Promise<bool> createOnce(Claim) override { KJ_UNREACHABLE; }
-  kj::Promise<void> publishHints(Claim) override { KJ_UNREACHABLE; }
-
-  kj::Promise<bool> createOnce(ChangeKey k, Change change) override {
-    auto inserted = changes.emplace(key(k), change).second;
-    if (fenceAfterMark && !change.revisions.empty()) writerAllowed = false;
-    if (!change.deletedNamespaces.empty()) {
-      auto id = change.deletedNamespaces.at(0);
-      check(data.contains(key(NamespaceKey{id, true})), "announced before mark");
-      events.push_back("notice " + id);
-      if (std::exchange(loseNotice, false)) {
-        failReadBack = true;
-        auto error = storageFailure(kj::Exception::Type::FAILED, kj::str("lost notice reply"));
-        markWriteOutcomeUnknown(error);
-        kj::throwFatalException(kj::mv(error));
-      }
-    }
-    co_return inserted;
-  }
-  kj::Promise<std::optional<Change>> read(ChangeKey k) override {
-    if (std::exchange(failReadBack, false)) failStorage("lost notice read-back");
-    if (!changes.contains(key(k))) co_return std::nullopt;
-    co_return changes.at(key(k));
-  }
-  kj::Promise<Cursor> heads() override { KJ_UNREACHABLE; }
-  kj::Promise<Cursor> firstKept() override { KJ_UNREACHABLE; }
-
-  kj::Promise<ObjectResponse> get(std::string k) {
-    if (beforeRead) beforeRead(k);
-    events.push_back("get " + k);
-    if (k == reg && afterRemoval && !data.contains(k)) co_return *afterRemoval;
-    if (!data.contains(k)) co_return ObjectResponse{404, "<Error><Code>NoSuchKey</Code></Error>"};
-    co_return ObjectResponse{200, data.at(k), date, 1000};
-  }
-  kj::Promise<std::optional<ListedObject>> headObject(std::string k) {
-    events.push_back("head " + k);
-    if (!data.contains(k)) co_return std::nullopt;
-    co_return ListedObject{k, 1000, "etag", data.at(k).size(), date};
-  }
-  kj::Promise<ObjectResponse> getRange(std::string k, uint64_t at, uint64_t size, std::string tag) {
-    check(tag == "etag", "missing read pin");
-    co_return ObjectResponse{206, data.at(k).substr(at, size)};
-  }
-  kj::Promise<ObjectListingPage> listPage(std::string p, uint32_t limit, std::string token,
-      std::string delimiter = {}, std::string start = {}) {
-    ObjectListingPage page;
-    check(delimiter.empty() && limit > 0, "invalid listing");
-    events.push_back("list " + p);
-    if (p == namespacesPrefix() && cycle) {
-      check(++pages <= 4, "continued beyond repeated token");
-      page.nextToken = token == "A" ? "B" : "A";
-      if (pages == 3) page.objects.push_back(ListedObject{mark});
-      co_return page;
-    }
-    check(token.empty(), "unexpected cursor");
-    for (const auto& [k, v]: data)
-      if (k.starts_with(p) && k > start) page.objects.push_back(ListedObject{k});
-    if (p == prefix && onList) onList();
-    co_return page;
-  }
-  kj::Promise<MultipartPage> listMultipartPage(std::string p, std::string, std::string) {
-    MultipartPage page;
-    if (onUploads) onUploads();
-    for (const auto& [k, upload]: uploads)
-      if (k.starts_with(p)) page.uploads.push_back({k, upload, 50});
-    co_return page;
-  }
-  kj::Promise<bool> abortMultipart(std::string k, std::string upload) {
-    events.push_back("abort " + k);
-    if (failAbort) failStorage("abort failed");
-    check(uploads.at(k) == upload, "wrong upload");
-    uploads.erase(k);
-    co_return true;
-  }
-  kj::Promise<void> removeListed(std::string p, std::string k) {
-    events.push_back("purge " + k);
-    if (failDelete) failStorage("delete failed");
-    check(k.starts_with(p), "outside purge");
-    data.erase(k);
-    return kj::READY_NOW;
-  }
-  kj::Promise<ObjectResponse> remove(std::string k) {
-    if (beforeDelete) beforeDelete(k);
-    events.push_back("remove " + k);
-    if (removeReply) co_return *removeReply;
-    if (k != reg || !holdRegistration) data.erase(k);
-    co_return ObjectResponse{204, {}};
-  }
-  kj::Promise<CreateResult> create(std::string, std::string) { KJ_UNREACHABLE; }
-  kj::Promise<CreateResult> createOnce(std::string k, std::string bytes) {
-    events.push_back("write " + k);
-    if (ambiguousFirst && k == key(ManifestKey{"a", 1})) co_return CreateResult{false, 409};
-    bool inserted = data.emplace(k, bytes).second;
-    if (afterCreate) afterCreate(k);
-    if (lostFirst && k == key(ManifestKey{"a", 1})) {
-      auto error = storageFailure(kj::Exception::Type::FAILED, kj::str("lost first revision"));
-      markWriteOutcomeUnknown(error);
-      kj::throwFatalException(kj::mv(error));
-    }
-    co_return CreateResult{inserted, inserted ? 200u : 412u};
-  }
-  kj::Promise<ObjectResponse> put(std::string k, std::string bytes) {
-    if (failHint && k == directory && decodeCurrentHint(CurrentHint::TENANT, bytes) == failHint)
-      failStorage("interrupted publication");
-    data[k] = std::move(bytes);
-    co_return ObjectResponse{200, {}};
-  }
-
-  void seed(Manifest head) {
-    data[key(ManifestKey{head.tenantId, head.revision})] = encodeManifest(head, {});
-  }
-  Manifest revision(uint64_t n) {
-    return decodeManifest(data.at(key(ManifestKey{"a", n})), "a", n);
-  }
-  void add(Record r) { data[key(NamespaceKey{r.namespaceId, false})] = encodeRegistration(r); }
-  unsigned count(std::string event) const { return std::count(events.begin(), events.end(), event); }
-};
-
-struct Rig {
-  explicit Rig(MemberFeatures::Role role = MemberFeatures::CONTROL_PLANE): o(role) {}
-  Objects o;
-  BucketTenantStorage<Objects> storage{o, o, o.marker, o.local, [this] { return o.writerAllowed; }, 60000};
-  NamespaceObjects<Objects> transport{o, storage, o.local.role};
-  ManifestContentGraph graph;
-  BucketNamespaces<Objects> names{transport, o, o, {writer, 1}, {notices, 1}, {}, graph, [this](Record r) {
-    o.events.push_back("stop " + r.namespaceId);
-    return kj::Promise<void>(kj::READY_NOW);
-  }};
-  BucketRegistry<Objects> registry{names, o, o.marker, o.local, 30};
-
-  void seed(std::string tenant = "a") {
-    o.data[key(TenantIdKey{tenant, false})] = encodeRegistration(TenantRegistration{tenant, 1});
-    auto d = database, c = worker;
-    d.tenantId = c.tenantId = tenant;
-    o.add(d);
-    o.add(c);
-    Manifest base{};
-    base.tenantId = tenant;
-    base.status = "active";
-    base.deletion = "null";
-    base.writer = writer;
-    base.revision = 1;
-    base.databases["db"] = {{db, 1, "active", 1024}, {}};
-    base.workers["worker"].namespaces["class"] = {cls, 1, "active", 1024};
-    if (tenant == "default") base.workers["site"].routes = {{"*", "/status"}};
-    o.seed(base);
-    o.data[prefix + "data"] = "value";
-    o.uploads[prefix + "partial"] = "id";
-  }
-};
-
+using namespace coworkerd::control::fixture;
 
 void interruptions(kj::WaitScope& wait) {
   Rig r;
@@ -623,11 +396,17 @@ void configuration() {
   refused([] { Rig node(MemberFeatures::NODE); });
   Rig r;
   auto& o = r.o;
+  refused([&] { r.claims.bind(r.names.tenants); });
+  refused([&] { BucketClaims<Objects> wrong(r.storage, "bad/name"); });
   refused([&] {
-    BucketNamespaces<Objects> noStop{r.transport, o, o, {writer, 1}, {notices, 1}, {}, r.graph, {}};
+    BucketClaims<Objects> other(r.storage, "entry.test");
+    other.bind(r.names.tenants);
   });
   refused([&] {
-    BucketNamespaces<Objects> duplicate{r.transport, o, o, {writer, 1}, {writer, 1}, {}, r.graph,
+    BucketNamespaces<Objects> noStop{r.transport, r.claims, o, {writer, 1}, {notices, 1}, {}, r.graph, {}};
+  });
+  refused([&] {
+    BucketNamespaces<Objects> duplicate{r.transport, r.claims, o, {writer, 1}, {writer, 1}, {}, r.graph,
         [](Record) -> kj::Promise<void> { return kj::READY_NOW; }};
   });
   refused([&] {

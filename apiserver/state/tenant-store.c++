@@ -559,8 +559,7 @@ struct TenantStore::State {
   state::ManifestLimits limits;
   const state::ContentGraph& graph;
 
-  // An ordinary edit, invalid ids for §6.1, or one completed purge for §9.
-  using Operation = std::variant<Edit, std::set<std::string>, state::NamespaceRegistration>;
+  using Operation = std::variant<Edit, std::set<std::string>, state::NamespaceRegistration, PairChange>;
   kj::Promise<std::optional<CommitResult>> write(const std::string& id, Operation operation,
       std::optional<Publication>& attempt);
 
@@ -592,6 +591,11 @@ TenantStore::TenantStore(TenantStorage& storage, state::NamespaceStore& namespac
   state::key(state->next);
 }
 TenantStore::~TenantStore() = default;
+
+state::ChangeStore& TenantStore::claimLog(TenantStorage& storage, state::ClaimStore& claims) const {
+  KJ_REQUIRE(&state->storage == &storage && &state->claims == &claims, "different hostname store");
+  return state->changes;
+}
 
 kj::Promise<std::optional<state::Manifest>> TenantStore::read(std::string id) {
   KJ_REQUIRE(state::validTenantId(id), "invalid tenant id");
@@ -674,6 +678,20 @@ kj::Promise<std::optional<CommitResult>> TenantStore::State::write(const std::st
         if (reload) continue;
         proposal = (*edit)(base);
         checkTransition(base, proposal);
+      } else if (auto pair = std::get_if<PairChange>(&operation)) {
+        // Repair must not re-enter repairHostname. A conflict starts at
+        // the new base and compares the entire original pair again.
+        const auto& name = pair->before ? pair->before->hostname : pair->after->hostname;
+        if (!base.revision || base.status != "active" ||
+            (pair->before ? !ownsHostname(*pair->before, base) : base.hostnames.contains(name)))
+          co_return CommitResult{std::move(base)};
+        proposal.manifest = base;
+        if (pair->after) {
+          proposal.manifest.hostnames[name] = {pair->after->number, pair->after->sequence};
+        } else {
+          proposal.manifest.hostnames.erase(name);
+        }
+        checkTransition(base, proposal);
       } else if (auto invalid = std::get_if<std::set<std::string>>(&operation)) {
         proposal = withdrawInvalid(base, *invalid);
       } else {
@@ -688,7 +706,8 @@ kj::Promise<std::optional<CommitResult>> TenantStore::State::write(const std::st
       KJ_REQUIRE(next.tenantId == id && base.revision != UINT64_MAX, "invalid tenant revision");
       KJ_REQUIRE(base.status != "deleting" || next.status == "deleting", "cannot revive a deleting tenant");
       KJ_REQUIRE(proposal.change.deletedNamespaces.empty(), "namespace deletion belongs to the purge flow");
-      if (!(co_await prepareClaims(s.claims, base, proposal))) continue;
+      if (!std::holds_alternative<PairChange>(operation) && !(co_await prepareClaims(s.claims, base, proposal)))
+        continue;
       if (!proposal.claims.empty() && proposal.content.empty() && proposal.registrations.empty() && next == base) {
         // publishHints announces the verified claim as in §6.2 step 6.
         for (auto& claim: proposal.claims) co_await s.claims.publishHints(claim);
@@ -773,6 +792,21 @@ kj::Promise<CommitResult> TenantStore::commit(std::string id, Edit edit, std::op
   }
   co_await s.publish(proposal.manifest, change, position);
   co_return proposal.manifest;
+}
+
+kj::Promise<std::variant<bool, LateRevision>> TenantStore::changePair(
+    const PairChange& pair, std::optional<Publication>& attempt) {
+  const auto& id = pair.before ? pair.before->tenantId : pair.after->tenantId;
+  if (auto done = co_await state->write(id, pair, attempt)) {
+    if (auto late = std::get_if<LateRevision>(&*done)) co_return *late;
+    co_return false;
+  }
+  // A new pair still needs the immutable claim. publishHints finishes
+  // that publication only after the winner is known. A withdrawal is final.
+  if (!pair.after) {
+    co_await state->publish(attempt->revision.manifest, attempt->revision.change, attempt->changeKey);
+  }
+  co_return true;
 }
 
 kj::Promise<CommitResult> TenantStore::removeAfterPurge(state::NamespaceRegistration completed,

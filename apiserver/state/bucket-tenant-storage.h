@@ -141,6 +141,7 @@ public:
   }
 
 private:
+  template <typename> friend class BucketClaims;
   Objects& objects;
   state::MarkerStore& markers;
   const state::Bucket expected;
