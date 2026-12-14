@@ -76,9 +76,9 @@ struct Connection {
   // further disconnects until the new term. A brief flap alone does
   // not vacate an incumbent's slot.
   bool vacated = false;
-  // Keep the first decision for each active stop on this exact term
-  // and sender. A duplicate cannot promote a dispensable stop or
-  // consume a necessary replacement before the fence succeeds.
+  // A necessary replacement survives retries while the same stop
+  // and shortage persist. Once dispensable, a duplicate from that
+  // sender cannot turn a later outage into an immediate change.
   enum class Notice { FRESH, DISPENSABLE, REQUIRED };
   Notice notice = Notice::FRESH;
 };
@@ -109,10 +109,11 @@ struct PartnerView {
   bool writesPending;
   uint64_t membershipLossMs;
   PartnerPolicy policy = {};
-  // On each notice, set announcedStop and call synchronously on the
-  // shared view before planning or waiting. Preserve the result across
-  // retries of this term and through dispatch. A new stop after a
-  // return starts at FRESH. Do not copy a decision to a new term.
+  // Set announcedStop on notice and call synchronously on the shared
+  // view then and on each eligibility or membership change before the
+  // first fence. Preserve the decision through retries of this term.
+  // A new stop after a return starts at FRESH. Do not copy a decision
+  // to a new term.
   void rememberStops(const TermRecord& open);
 };
 struct PartnerPlan {
@@ -206,9 +207,10 @@ class TermPartners {
 public:
   virtual ~TermPartners() = default;
   // Include local recovery when the successor is a recorded partner.
-  // Report each peer as soon as it finishes. True requires upload and
-  // all hint pages. False or exhaustion without a reply means no answer
-  // this round. Cancellation ends both callbacks immediately.
+  // Report each peer as soon as it finishes. True requires the §6.1
+  // publication and settlement proof plus all hint pages. Settlement
+  // alone supplies no vote. False or exhaustion without a reply means
+  // no answer this round. Cancellation ends both callbacks immediately.
   using Answer = std::function<void(const std::string&, bool complete)>;
   virtual kj::Promise<void> finish(TermRecord old, TermRecord successor,
       DatabaseSink markDue, Answer answer) = 0;
@@ -246,7 +248,10 @@ public:
   // Synchronously fence outstanding acquisitions of this old term in
   // TermStore::fenced before returning. Do not fence the new proposal.
   virtual void stopConfirming(const TermRecord&) = 0;
-  // Safe to repeat. A resumed drain always waits for a full upload.
+  // Safe to repeat. Settle admitted work and publish all live records.
+  // For a permanently deleted facet verify its exact mark and complete
+  // durable settlement instead (§6.1). A pending request is insufficient.
+  // A resumed drain waits for the same proof.
   virtual kj::Promise<void> uploadAll(TermRecord) = 0;
 };
 
@@ -276,7 +281,8 @@ PartnerGrowth checkPartnerGrowth(TermStore&, OwnerDrain&, const TermRecord& open
 // The caller selects the candidate with successor(), supplies membership
 // including protected restarts but excluding retired ids, and checks the
 // live lease at each store mutation. Only the returning owner supplies
-// uploadedSoleTerm, after recoverSoleHolder returned REOPEN (§6.4).
+// uploadedSoleTerm after recoverSoleHolder returned REOPEN (§6.4)
+// with the same publication and settlement proof as uploadAll (§6.1).
 kj::Promise<Takeover> takeOver(TermStore&, TermPartners&, TermRecord next,
     std::vector<Member> bucketMembers, DatabaseSink markDue,
     std::optional<uint64_t> uploadedSoleTerm = {}, PartnerPolicy policy = {});

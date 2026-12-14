@@ -282,8 +282,12 @@ void PartnerView::rememberStops(const TermRecord& open) {
   });
   using Notice = Connection::Notice;
   for (auto& link : links) {
-    if (link.announcedStop && link.notice == Notice::FRESH) {
-      link.notice = available < open.confirmations ? Notice::REQUIRED : Notice::DISPENSABLE;
+    if (!link.announcedStop) {
+      link.notice = Notice::FRESH;
+    } else if (available >= open.confirmations) {
+      link.notice = Notice::DISPENSABLE;
+    } else if (link.notice == Notice::FRESH) {
+      link.notice = Notice::REQUIRED;
     }
   }
 }
@@ -297,7 +301,7 @@ PartnerPlan plan(const TermRecord& term, std::span<const Member> members, std::s
     return (link.newToShard && !link.vacated) || link.unchangedMs >= lossMs;
   };
   size_t excluded = 0, unavailable = 0;
-  bool freshStop = false, requiredStop = false;
+  bool decisiveStop = false;
   for (auto& id : current) {
     auto link = std::ranges::find(links, id, &Connection::nodeId);
     bool dropped = !present(members, id);
@@ -313,15 +317,14 @@ PartnerPlan plan(const TermRecord& term, std::span<const Member> members, std::s
     // A remembered decision survives a failed attempt. In every
     // case the sender stays unavailable while its stop is in effect.
     if (link != links.end() && link->announcedStop) {
-      freshStop |= link->notice == Connection::Notice::FRESH;
-      requiredStop |= link->notice == Connection::Notice::REQUIRED;
+      decisiveStop |= link->notice != Connection::Notice::DISPENSABLE;
       ++excluded;
     } else if (link == links.end() ? dropped : !up(*link) && link->unchangedMs > lossMs) {
       // A membership drop may have removed the connection timer itself.
       ++excluded;
     }
   }
-  bool replace = requiredStop || (freshStop && current.size() - unavailable < term.confirmations) ||
+  bool replace = (decisiveStop && current.size() - unavailable < term.confirmations) ||
       (writesPending && current.size() - excluded < term.confirmations);
   PartnerPlan keep{PartnerChange::KEEP, term.partners, term.confirmations};
   if (members.empty()) return keep;
@@ -674,6 +677,12 @@ kj::Promise<Takeover> changePartners(TermStore& store, OwnerDrain& owner, TermRe
     check = [&] {
       auto current = owner.refreshPartners(old, view);
       if (current.members != view.members) return false;
+      // Coverage after the fence cannot restore a slot the accepted
+      // plan vacated. A returning id still needs its stable interval.
+      for (auto& link : current.links) {
+        if (std::ranges::find(old.partners, link.nodeId) != old.partners.end() &&
+            std::ranges::find(next.partners, link.nodeId) == next.partners.end()) link.vacated = true;
+      }
       auto plan = planPartners(old, current, true);
       return plan.partners == next.partners && plan.confirmations == next.confirmations;
     };

@@ -680,7 +680,7 @@ void necessaryStopRetry(kj::WaitScope& wait) {
   auto old = proposal(A, {"b"});
   auto next = proposal(A, {}, &old);
   next.nonce[0] = 'e';
-  for (auto failedRead : {"latest", "start?1", "release?1"}) {
+  auto checkRetry = [&](const char* failedRead, bool duplicate) {
     Bucket bucket;
     bucket.seed(old);
     Client first(bucket);
@@ -694,24 +694,39 @@ void necessaryStopRetry(kj::WaitScope& wait) {
         bucket.terms.size() == 1 && planPartners(old, view).change == PartnerChange::REPLACE,
         "failed read consumed the replacement or stopped the owner");
     Client retry(bucket);
-    view.links.front().reachable = false;
-    view.rememberStops(old);  // duplicate notification before any fence
+    // A retry needs no second notice. Also exercise duplicate delivery.
+    if (duplicate) {
+      view.links.front().reachable = false;
+      view.rememberStops(old);
+    }
     check(view.links.front().notice == Connection::Notice::REQUIRED &&
-        planPartners(old, view).change == PartnerChange::REPLACE, "lost necessary stop on duplicate");
+        planPartners(old, view).change == PartnerChange::REPLACE, "lost necessary stop on retry");
     check(changePartners(retry, retry, old, next, view).wait(wait).status == Takeover::OPEN &&
         retry.fenced(old) && retry.drained && bucket.terms.at(2) == next &&
         std::ranges::count(retry.trace, "stop") == 1, "replacement did not reach the fence and open");
+  };
+  for (auto read : {"latest", "start?1", "release?1"}) {
+    checkRetry(read, false);
+    checkRetry(read, true);
   }
 
-  // The first decision also survives another partner's return on retry.
+  // The shortage ends when C returns. Another flap cannot reactivate
+  // B's old notice. A new stop from B after a return can act again.
   auto three = proposal(A, {"b", "c", "d"});
   PartnerView view{{A, B, C, D}, {{"b", true, true, 0}, {"c", false, false, 1}}, false, 100};
   view.rememberStops(three);
   view.links.back().reachable = true;
+  check(planPartners(three, view).change == PartnerChange::KEEP, "replaced despite restored quorum");
   view.rememberStops(three);
-  auto plan = planPartners(three, view);
-  check(plan.change == PartnerChange::REPLACE && plan.partners == Strings{"c", "d"},
-      "reclassified a required notice while retrying");
+  view.links.back().reachable = false;
+  view.rememberStops(three);
+  check(view.links.front().notice == Connection::Notice::DISPENSABLE &&
+      planPartners(three, view).change == PartnerChange::KEEP, "old stop revived on unrelated loss");
+  view.links.front().announcedStop = false;
+  view.rememberStops(three);
+  view.links.front().announcedStop = true;
+  view.rememberStops(three);
+  check(planPartners(three, view).change == PartnerChange::REPLACE, "ignored a new stop after return");
 }
 
 void membership(kj::WaitScope& wait) {
@@ -922,6 +937,25 @@ void coverageBeforeFence(kj::WaitScope& wait) {
   bucket.currentView->members[1].nodeEpoch++;
   check(changePartners(owner, owner, old, next, view).wait(wait).status == Takeover::INELIGIBLE &&
       !owner.fenced(old) && !owner.stopped, "fenced on an obsolete view");
+
+  // Just after the fence, only the pending count changes. Completing
+  // the upload must still open the replacement with D alone.
+  for (bool notice : {false, true}) {
+    Bucket draining;
+    draining.seed(old);
+    auto gate = kj::newPromiseAndFulfiller<void>();
+    Pause client(draining, gate, "upload");
+    PartnerView loss{{A, B, C, D}, {{"b", false, notice, 101}}, true, 100};
+    loss.rememberStops(old);
+    loss.links.push_back({"c", false, false, 101});
+    auto change = changePartners(client, client, old, next, loss);
+    check(!change.poll(wait) && client.paused && client.fenced(old), "expected fence before upload");
+    loss.writesPending = false;
+    draining.currentView = loss;
+    gate.fulfiller->fulfill();
+    check(change.wait(wait).status == Takeover::OPEN && draining.terms.at(2) == next &&
+        client.fenced(old) && draining.releases.empty(), "coverage after the fence cancelled replacement");
+  }
 }
 
 // #536 publishes the locator inside the start-record adapter. Hold its
