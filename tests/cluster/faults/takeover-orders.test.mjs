@@ -10,12 +10,15 @@ const term = { number: 1, owner: 'old', partners, confirmations: 2, start: 'open
 const disks = { a: ['ab', 'ac'], b: ['ab', 'bc'], c: ['ac', 'bc'] };
 const confirmed = ['ab', 'ac', 'bc'];
 
-function proposal(owner, number) {
+function proposal(owner, number, shrink) {
+  // Membership shrinks to x and b, then grows again before y takes over.
+  // Using the candidate's threshold would both open too early and wait too long.
+  if (shrink && owner === 'x') return { owner, number, partners: ['b'], confirmations: 1 };
   return { owner, number, partners: ['b', 'c', 'd'], confirmations: 2 };
 }
 
 function attempt(owner, number) {
-  return { owner, number, op: 'term', cursor: number - 1, uploaded: [], delivered: [], replies: [], hints: [] };
+  return { owner, number, op: 'term', cursor: number - 1, uploaded: [], delivered: [], replies: [] };
 }
 
 function verify(s, lane) {
@@ -24,14 +27,16 @@ function verify(s, lane) {
     node, databases: records(s, lane.cursor, node).map(object => ({ object, number: 0 })),
   }));
   checkOpening({ history, candidate: lane.number, asked: lane.asked, answers,
-    confirmed: s.confirmed, bucket: new Set(s.bucket), hints: lane.hints });
+    confirmed: s.confirmed, bucket: new Set(s.bucket), hints: s.hints });
 }
 
 // The first successor can itself confirm a new write before it stops.
 // Its partner set differs from the original owner's.
 function records(s, number, node) {
   if (number === 1) return disks[node];
-  return node !== 'd' && s.confirmed.includes('bc-new') ? ['bc-new'] : [];
+  const write = s.shrink ? 'b-new' : 'bc-new';
+  const holds = node === 'b' || (!s.shrink && node === 'c');
+  return holds && s.confirmed.includes(write) ? [write] : [];
 }
 
 function insert(list, ...items) {
@@ -62,7 +67,7 @@ function advance(s, i, op, id, seen) {
   const old = s.terms[lane.cursor - 1];
   switch (op) {
     case 'term': {
-      const winner = s.terms[lane.number - 1] ??= proposal(lane.owner, lane.number);
+      const winner = s.terms[lane.number - 1] ??= proposal(lane.owner, lane.number, s.shrink);
       if (winner.owner !== lane.owner) {
         seen.add('term conflict');
         if (late) lane.op = 'done';
@@ -91,12 +96,13 @@ function advance(s, i, op, id, seen) {
       if (late || lane.op !== 'finish') return;
       insert(lane.replies, id);
       if (lane.replies.length === old.partners.length - old.confirmations + 1) lane.op = 'hints';
+      assert.equal(lane.op === 'hints', covers(old, new Set(lane.replies)), 'wrong first sufficient reply');
       return;
     case 'hints':
       if (late) break;
       for (const node of lane.replies) {
         for (const object of records(s, old.number, node)) {
-          lane.hints.push({ object, term: lane.number, commit: 0, due: 0 });
+          s.hints.push({ object, term: lane.number, commit: 0, due: 0 });
         }
       }
       lane.op = 'open';
@@ -119,6 +125,28 @@ function advance(s, i, op, id, seen) {
   if (late) lane.op = 'done';
 }
 
+function checkStart(next, i, seen) {
+  const lane = next.lanes[i];
+  const winner = next.terms[lane.number - 1].start;
+  assert.ok(winner === 'open' || winner === 'void');
+  if (winner === 'void') {
+    assert.equal(lane.op, 'superseded', 'ignored VOID');
+  } else if (i === 0 && next.lanes.length === 2) {
+    assert.equal(lane.op, 'done', 'stopped successor served after delayed OPEN');
+    seen.add('late open won');
+  }
+  if (i === 1 && next.terms[2].owner === 'x' && next.terms[2].start === 'open') {
+    assert.equal(lane.asked, 3, 'walk lost the winning OPEN');
+    // No new answer names ab. Its alarm must still be discoverable
+    // from the first successor's persisted hint after the next OPEN.
+    assert.ok(next.hints.some(h => h.object === 'ab' && h.term === 3 &&
+      h.commit === 0 && h.due === 0), 'lost cold alarm after OPEN');
+    if (next.lanes[0].op === 'served') {
+      seen.add(next.confirmed.length > confirmed.length ? 'stop after write' : 'stop after open');
+    }
+  }
+}
+
 test('two successors, three independent uploads and replies, late term, VOID and OPEN', t => {
   const visited = new Set();
   const seen = new Set();
@@ -135,7 +163,7 @@ test('two successors, three independent uploads and replies, late term, VOID and
       if (s.lanes[0].op === 'served') {
         ++edges;
         visit(structuredClone(next)); // stopped immediately after OPEN
-        next.confirmed.push('bc-new');
+        next.confirmed.push(s.shrink ? 'b-new' : 'bc-new');
       }
       ++edges;
       visit(next);
@@ -145,9 +173,7 @@ test('two successors, three independent uploads and replies, late term, VOID and
       for (const [op, id] of moves(s, i)) {
         const next = structuredClone(s);
         advance(next, i, op, id, seen);
-        if (op === 'open' && next.terms[next.lanes[i].number - 1].start === 'void') {
-          assert.equal(next.lanes[i].op, 'superseded', 'ignored VOID');
-        }
+        if (op === 'open') checkStart(next, i, seen);
         enabled = true;
         ++edges;
         visit(next);
@@ -159,9 +185,13 @@ test('two successors, three independent uploads and replies, late term, VOID and
       assert.equal(winner.start, 'open');
     }
   }
-  visit({ terms: [term, proposal('abandoned', 2)], lanes: [attempt('x', 3)], bucket: [], confirmed });
+  for (const shrink of [false, true]) {
+    visit({ shrink, terms: [term, proposal('abandoned', 2)], lanes: [attempt('x', 3)],
+      bucket: [], hints: [], confirmed });
+  }
   for (const event of ['late term', 'late void', 'late open', 'late upload', 'late reply',
-    'open lost', 'term conflict', 'recovered 1', 'recovered 3']) assert.ok(seen.has(event), event);
+    'open lost', 'late open won', 'term conflict', 'recovered 1', 'recovered 3',
+    'stop after write', 'stop after open']) assert.ok(seen.has(event), event);
   t.diagnostic(visited.size + ' states, ' + edges + ' transitions');
 });
 
