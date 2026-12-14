@@ -561,6 +561,10 @@ Only the internal tool changes the system tenant's manifest.
   path segment is the tenant id; on any other hostname the claim decides (section 5). Then the node reads that
   tenant's manifest, definitions and code. The result is cached; so is "not found", with an expiry. The cache is
   bounded.
+- For a forwarded call, follow the [version lock table](cluster-state.md#5-one-call-tree-sees-one-deployment-state)
+  to choose the definition. Use the key in section 4 to fetch it,
+  `tenants/<tenant id>/definitions/<hash>`, even if the Worker is missing
+  from the receiving manifest. Never try the old shared `definitions/` prefix.
 - Pin a tenant in the cache while the node owns any of its shards.
   For a live class namespace, treat the class as paused unless the
   Worker's active version has code and declares the class. An assets-only
@@ -579,8 +583,10 @@ Only the internal tool changes the system tenant's manifest.
   `retryable: true` and `dispatched: false`. Set `Retry-After` to the time
   left in the current window rounded up to whole seconds, with a minimum
   of 1. For example, 2,499 ms left gives 3 and an expired window gives 1.
-  The same rule applies with zero allowance. In that case each cold retry
-  is refused without a store read, and warm hits still work.
+  If the window expires between refusal and reply, return 1 even when a
+  new lookup could already succeed. The same minimum applies with zero
+  allowance. In that case each cold retry is refused without a store read,
+  and warm hits still work. The delay promises no future admission.
 - Only the internal tool writes the manifest of the system tenant `default`, which every node keeps loaded.
   An ordinary tenant can specify an exact hostname it holds. For the default host or the
   wildcard `*`, the first complete path segment must be its tenant id. Turning off
@@ -681,7 +687,9 @@ Deleting a class, a database or a tenant uses one flow:
    shard of that namespace and release its ownership pin before returning
    to the caller. A late, failed or conflicting read cannot undo the revocation.
    Keep local tracking bounded as namespaces are deleted and terms released.
-   A late grant for a released term must still fail. Section 6.1 of
+   With a fixed number of pending checks and held shards, local history
+   must not grow with every retired namespace or term. Even after local
+   cleanup, a late grant for a released term must fail. Section 6.1 of
    durable-data-format.md governs the records retained in the bucket.
 4. The control plane removes everything below `do/<namespace id>/` and abandons unfinished multipart uploads
    there.

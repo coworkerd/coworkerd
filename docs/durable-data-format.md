@@ -220,8 +220,10 @@ database of this object. The check needs no scan of other objects.
 | Snapshot | The logs not covered by a snapshot reach max(database size, 4 MiB) | A new snapshot is uploaded, then the snapshots and logs it covers are deleted |
 
 - The merge thresholds bound replay cost. Count only the small logs
-  selected under section 3. Count each selected file once at its full
-  encoded size, even when replay uses only its suffix. For example, if
+  selected under section 3. A skipped small log contributes neither a file
+  nor bytes, even if it has never been merged. Count each selected file
+  once at its full encoded size, even when replay uses only its suffix.
+  For example, if
   replay selects [1,2] and 62 single-commit logs from 3 through 64, a
   late [1,1] in the same term leaves the count at 63 and adds no bytes.
   Only delayed retries increase the number of such skipped overlaps.
@@ -238,8 +240,9 @@ database of this object. The check needs no scan of other objects.
   Count the files used for replay under section 3. For example, after a
   snapshot through 10, combine merged logs [11,12] and [13,14] into
   [11,14], all in the same term.
-  Replay needs the snapshot and the new merge. Both older merges stay
-  until a snapshot covers them and sections 5 and 10 permit deletion.
+  Four files remain in the directory. The snapshot and the new merge
+  meet the two-file replay target. Both older merges stay until a snapshot
+  covers them and sections 5 and 10 permit deletion.
 - A large, busy database whose merged logs pile up merges them once more inside `log/1/`. Listings are paged.
 
 **Planning a large directory.** A directory can have more than 65,536 names. In 0.7 the planner
@@ -578,7 +581,9 @@ file alone cannot certify a transition.
 For example, after a commit with 4 KiB pages, a commit with two 8 KiB
 pages in its final image starts a new small log. It must supply both
 pages. Supplying just the second page fails even if the old image had
-a first page and the checksums agree.
+a first page and the checksums agree. Even if the local owner rejects
+page-size changes before upload, readers and uploaders still check the
+transition whenever they encounter it.
 
 - Snapshots and logs are LTX files of one pinned version, byte for byte as its specification says. The pin, the specification's text and a set of reference files are in the repository as test cases, and files are read both ways with the reference implementation.
 - A file is a header (format version, flags, page size, number of pages, first and last commit number, time, pre-apply checksum), the pages (ascending by page number, one version per page, each compressed on its own), a page index and a trailer (post-apply checksum, file checksum).
