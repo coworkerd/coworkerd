@@ -148,18 +148,21 @@ class UploadBudget final : public NodeUploadBudget {
     FlushCheck check = nullptr;
   };
   enum class Check { NONE, SUFFIX, DELETION };
+  enum class Deletion { NONE, PERSISTING, SETTLED };
   struct Account {
     std::map<uint64_t, Debit> charges;
     uint64_t confirmed = 0, highWater = 0;
     uint64_t frozenFrom = 0, reservations = 0;
     Check check = Check::NONE;
-    bool sealed = false, deleted = false, fencePending = false;
+    Deletion deletion = Deletion::NONE;
+    bool sealed = false, fencePending = false;
 
+    bool deleted() const { return deletion != Deletion::NONE; }
     bool checking() const { return check != Check::NONE; }
     bool deleting() const { return check == Check::DELETION || fencePending; }
-    bool retired(uint64_t n) const { return deleted || (frozenFrom && n >= frozenFrom); }
+    bool retired(uint64_t n) const { return deleted() || (frozenFrom && n >= frozenFrom); }
     bool frozen(uint64_t n) const { return deleting() || retired(n); }
-    bool closed() const { return checking() || fencePending || deleted || frozenFrom; }
+    bool closed() const { return checking() || fencePending || deleted() || frozenFrom; }
     bool unused() const { return !reservations && charges.empty() && !closed(); }
     bool unpublished(uint64_t first, uint64_t last) const {
       if (!first || first > last || highWater != last || confirmed >= first) return false;
@@ -203,7 +206,7 @@ class UploadBudget final : public NodeUploadBudget {
       auto& account = node.accounts.at(id);
       // Fencing stops new admissions. A previously issued ticket can
       // still represent a committed SQLite write awaiting its callback.
-      if (!n || actual > bytes || account.deleted || account.frozenFrom ||
+      if (!n || actual > bytes || account.deleted() || account.frozenFrom ||
           !account.charges.emplace(n, Debit{actual}).second) {
         throw std::invalid_argument("invalid upload reservation or position");
       }
@@ -262,7 +265,7 @@ public:
     if (account.retired(f.end)) return;
     auto& bytes = account.charges;
     for (auto pos = bytes.lower_bound(f.start); pos != bytes.end() && pos->first <= f.end;) {
-      if (account.deleting()) {
+      if (account.fencePending) {
         // The log drops this record on its only store reply. Remember
         // that exact charge, without releasing bytes still on loan.
         pos->second.deferredCoverage = true;
@@ -342,7 +345,7 @@ public:
   FlushCheck interrupted(const Database& db, Term term, uint64_t number) override {
     std::lock_guard lock(mutex);
     auto it = accounts.find(stream(db, term));
-    if (it == accounts.end() || it->second.deleted || number <= it->second.confirmed) return nullptr;
+    if (it == accounts.end() || it->second.deleted() || number <= it->second.confirmed) return nullptr;
     auto& charges = it->second.charges;
     auto pos = charges.find(number);
     // An individual absence must not break the evidence for a suffix.
@@ -401,7 +404,8 @@ public:
       auto it = accounts.find(id);
       if (it == accounts.end() || it->second.checking()) co_return false;
       auto& account = it->second;
-      if (account.charges.empty() && !account.reservations && !account.fencePending) co_return false;
+      if (account.charges.empty() && !account.reservations && !account.fencePending &&
+          account.deletion != Deletion::PERSISTING) co_return false;
       account.check = Check::DELETION;
       account.fencePending = true;
     }
@@ -410,20 +414,6 @@ public:
       auto it = accounts.find(id);
       auto& account = it->second;
       account.check = Check::NONE;
-      // A cancelled fence must be retried before settling coverage.
-      // After a successful fence a negative or failed lookup cannot
-      // strand charges whose publication is independently established.
-      if (!account.fencePending && !account.deleted) {
-        auto& charges = account.charges;
-        for (auto pos = charges.begin(); pos != charges.end();) {
-          if (pos->second.deferredCoverage) {
-            used -= pos->second.bytes;
-            pos = charges.erase(pos);
-          } else {
-            ++pos;
-          }
-        }
-      }
       if (account.unused()) accounts.erase(it);
     });
     co_await recovery.fence(target.database, term);
@@ -432,8 +422,20 @@ public:
       auto& account = accounts.at(id);
       if (account.reservations) co_return false;
       account.fencePending = false;
-      if (account.charges.empty()) co_return false;
+      if (!account.highWater) co_return false;
       target.through = account.highWater;
+      // The final borrow has ended. Independent store answers settle
+      // their own charges now, even if the deletion lookup stalls. Keep
+      // the stream closed and its final endpoint through that lookup.
+      auto& charges = account.charges;
+      for (auto pos = charges.begin(); pos != charges.end();) {
+        if (pos->second.deferredCoverage) {
+          used -= pos->second.bytes;
+          pos = charges.erase(pos);
+        } else {
+          ++pos;
+        }
+      }
     }
     auto proof = co_await recovery.prove(target);
     if (auto mark = std::get_if<FacetKey>(&proof)) {
@@ -447,12 +449,15 @@ public:
     }
     {
       std::lock_guard lock(mutex);
-      // After proof, a lost persistence reply cannot reopen this term.
-      accounts.at(id).deleted = true;
+      // A lost persistence reply remains retryable even when independent
+      // coverage has already settled every charge.
+      accounts.at(id).deletion = Deletion::PERSISTING;
     }
     co_await recovery.persist(target, std::move(proof));
     std::lock_guard lock(mutex);
-    auto& charges = accounts.at(id).charges;
+    auto& account = accounts.at(id);
+    account.deletion = Deletion::SETTLED;
+    auto& charges = account.charges;
     for (auto& [number, debit] : charges) used -= debit.bytes;
     charges.clear();
     co_return true;
@@ -468,7 +473,7 @@ private:
       auto it = accounts.find(id);
       if (it == accounts.end()) co_return false;
       auto& account = it->second;
-      if (account.deleted || account.fencePending || account.checking() || account.reservations ||
+      if (account.deleted() || account.fencePending || account.checking() || account.reservations ||
           (account.sealed && account.frozenFrom != suffix.first) ||
           !account.unpublished(suffix.first, suffix.last)) co_return false;
       if (check && account.charges.at(suffix.first).check != check) co_return false;

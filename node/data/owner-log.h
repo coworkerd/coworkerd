@@ -198,9 +198,10 @@ public:
   // A null hold means NODE_UNUPLOADED_BYTES. Refuse before SQLite commits.
   virtual std::unique_ptr<NodeUploadHold> reserve(Database, Term, uint64_t bytes) = 0;
   // Convert pending to confirmed without charging again. A bucket answer
-  // may come first. Hold coverage received during a deletion check until
-  // all borrows end. If deletion remains unproven, settle just the covered
-  // records. A failed or cancelled fence needs a retry. Ignore repeats.
+  // may come first. Hold coverage while the deletion fence waits on
+  // borrows. Settle covered records when that fence succeeds or on a
+  // later store answer, without waiting for deletion proof. Keep the
+  // stream closed through the decision. Retry a failed or cancelled fence.
   virtual void confirmed(const Database&, Term, uint64_t through) = 0;
   virtual void covered(const FileKey&) = 0;
   // Reattach each still-outstanding record once before reopening admission.

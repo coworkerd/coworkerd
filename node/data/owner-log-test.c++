@@ -2304,8 +2304,8 @@ struct Settlement final : DeletionRecovery {
   std::optional<Decision> persisted;
   std::string order;
   bool loseReply = false, delay = false;
-  std::vector<Disk::Gate> gates, borrows;
-  bool borrowed = false, failRead = false;
+  std::vector<Disk::Gate> gates, borrows, lookups;
+  bool borrowed = false, failRead = false, holdProof = false;
 
   explicit Settlement(DeletedStream expected): expected(expected) {}
   kj::Promise<void> fence(Database db, Term term) override {
@@ -2319,10 +2319,15 @@ struct Settlement final : DeletionRecovery {
   kj::Promise<DeletionProof> prove(DeletedStream stream) override {
     KJ_REQUIRE(stream == expected && order.ends_with('F') && !borrowed);
     order += 'P';
-    if (failRead) return KJ_EXCEPTION(DISCONNECTED, "mark read failed");
-    if (!persisted) return DeletionProof(observed);
+    if (holdProof) {
+      auto pair = kj::newPromiseAndFulfiller<void>();
+      lookups.push_back(kj::mv(pair.fulfiller));
+      co_await pair.promise;
+    }
+    if (failRead) throw std::runtime_error("mark read failed");
+    if (!persisted) co_return DeletionProof(observed);
     KJ_REQUIRE(persisted->stream == stream);
-    return DeletionProof(persisted->proof);
+    co_return DeletionProof(persisted->proof);
   }
   kj::Promise<void> persist(DeletedStream stream, DeletionProof proof) override {
     KJ_REQUIRE(stream == expected && order.ends_with("FP"));
@@ -2402,8 +2407,8 @@ void prematureFence(kj::WaitScope& wait) {
 void coverageDuringDeletion(kj::WaitScope& wait) {
   Database other = root;
   other.object.namespaceId.assign(64, 'c');
-  enum Outcome { ABSENT, LOOKUP_ERROR, CANCEL_FENCE };
-  for (auto outcome : {ABSENT, LOOKUP_ERROR, CANCEL_FENCE}) {
+  enum Outcome { ABSENT, LOOKUP_ERROR, CANCEL_FENCE, LATE_COVERAGE, LOST_PERSIST };
+  for (auto outcome : {ABSENT, LOOKUP_ERROR, CANCEL_FENCE, LATE_COVERAGE, LOST_PERSIST}) {
     auto node = makeNodeUploadBudget(2 * recordSize);
     Disk disk;
     auto log = makeLog(disk, record(1), facet, 0, limits, node.get());
@@ -2412,16 +2417,20 @@ void coverageDuringDeletion(kj::WaitScope& wait) {
     disk.land(0, wait);
     disk.land(1, wait);
     KJ_REQUIRE(a.wait(wait) == yes && b.wait(wait) == yes);
-    auto through = outcome == ABSENT ? 2u : 1u;
+    auto through = outcome == ABSENT || outcome == LOST_PERSIST ? 2u : 1u;
     KJ_REQUIRE(log.unuploaded(0, through).back().number == through);
     Settlement check({facet, first, 2});
-    check.borrowed = true;
+    check.borrowed = check.holdProof = true;
     check.failRead = outcome == LOOKUP_ERROR;
+    if (outcome == LOST_PERSIST) {
+      check.observed = FacetKey{facet, true};
+      check.loseReply = true;
+    }
     auto result = node->settleDeleted(facet, first, check).eagerlyEvaluate(nullptr);
     wait.poll();
     log.stopConfirming();
-    // The only store reply arrives while the fence still owns a borrow.
-    // The records leave the log. There will be no second callback.
+    // The store answers while the fence still owns a borrow. The log
+    // removes the covered records and will never report them again.
     log.uploaded(file(facet, first, through));
     KJ_REQUIRE(log.unuploaded(0, 2).size() == 2 - through && !node->reserve(other, first, 1));
     if (outcome == CANCEL_FENCE) {
@@ -2432,14 +2441,40 @@ void coverageDuringDeletion(kj::WaitScope& wait) {
       KJ_REQUIRE(check.borrows.size() == 2 && !node->reserve(other, first, 1));
     }
     check.borrows.back()->fulfill();
+    wait.poll();
+    // No borrower remains. Only the mark lookup is still outstanding.
+    KJ_REQUIRE(!result.poll(wait) && check.lookups.size() == 1 && !check.persisted);
+    KJ_REQUIRE(!node->reserve(facet, first, 1));
+    auto released = node->reserve(other, first, through * recordSize);
+    KJ_REQUIRE(bool(released) && !node->reserve(other, first, 1));
+    if (outcome == LATE_COVERAGE) {
+      log.uploaded(file(facet, first, 2, 2));
+      KJ_REQUIRE(!node->reserve(facet, first, 1) && bool(node->reserve(other, first, recordSize)));
+      KJ_REQUIRE(!result.poll(wait) && log.drained());
+    }
+    check.lookups.back()->fulfill();
+    if (outcome == LOST_PERSIST) {
+      auto lost = kj::runCatchingExceptions([&]() { (void)result.wait(wait); });
+      KJ_REQUIRE(lost != nullptr && check.persisted && !node->reserve(other, first, 1));
+      check.holdProof = false;
+      check.observed = std::monostate{};
+      KJ_REQUIRE(node->settleDeleted(facet, first, check).wait(wait));
+      KJ_REQUIRE(!node->reserve(other, first, 1));
+      released.reset();
+      KJ_REQUIRE(!node->reserve(facet, first, 1) && bool(node->reserve(other, first, 2 * recordSize)));
+      continue;
+    }
     if (check.failRead) {
       auto error = kj::runCatchingExceptions([&]() { (void)result.wait(wait); });
       KJ_REQUIRE(error != nullptr);
     } else {
       KJ_REQUIRE(!result.wait(wait));
     }
-    auto released = node->reserve(other, first, through * recordSize);
-    KJ_REQUIRE(bool(released) && !check.persisted && !node->reserve(other, first, 1));
+    KJ_REQUIRE(!check.persisted);
+    if (outcome == LATE_COVERAGE) {
+      KJ_REQUIRE(bool(node->reserve(other, first, recordSize)));
+      continue;
+    }
     node->covered(file(facet, first, through));
     KJ_REQUIRE(!node->reserve(other, first, 1));
     if (through == 1) {
@@ -2506,9 +2541,9 @@ void exposedThenDeleted(kj::WaitScope& wait, Database db, bool namespaceDeleted)
   auto pending = node->settleDeleted(db, first, settlement).eagerlyEvaluate(nullptr);
   wait.poll();
   KJ_REQUIRE(!pending.poll(wait) && settlement.order.ends_with('F') && !settlement.persisted);
-  // A stale coverage callback must not release capacity while a user
-  // still borrows the record for the stream being fenced.
-  node->covered(file(db, first, 1));
+  // No upload of this term reached the store. Coverage from another
+  // term cannot release the charge, even after the borrow ends.
+  node->covered(file(db, nextTerm, 1));
   KJ_REQUIRE(!node->reserve(other, first, 1));
   settlement.borrows.at(0)->fulfill();
   auto lost = kj::runCatchingExceptions([&]() { (void)pending.wait(wait); });
