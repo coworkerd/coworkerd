@@ -1868,12 +1868,15 @@ void replayCapacity(kj::WaitScope& wait) {
   }
 }
 
-void putOnePageFile(Fixture& f, File file) {
+void putImageFile(Fixture& f, File file) {
   const auto& h = f.source.history;
   const auto& last = h.commits.at(file.end - 1);
-  f.store.objects[name(file)] = f.codec.files.encode({91, 17, pageSize, 1, file.start, file.end,
-      h.commits.at(file.start - 1).preChecksum, last.payload.unixMs}, last.postChecksum,
-      [&](const ltx::Page& emit) { emit(1, h.states.at(file.end).at(1)); });
+  const auto& pages = h.states.at(file.end);
+  f.store.objects[name(file)] = f.codec.files.encode({91, 17, last.payload.pageSize,
+      static_cast<uint32_t>(pages.size()), file.start, file.end, h.commits.at(file.start - 1).preChecksum,
+      last.payload.unixMs}, last.postChecksum, [&](const ltx::Page& emit) {
+    for (const auto& [number, bytes] : pages) emit(number, bytes);
+  });
 }
 
 // Feed both listing orders to the reader and the opening handoff. Only
@@ -1914,10 +1917,10 @@ void identicalRanges(kj::WaitScope& wait, bool checkBytes, bool suffix) {
   const File small{File::SMALL_LOG, winner.start, winner.end, term};
   auto end = winner.end + 63;
   for (uint64_t i = 1; i <= end; ++i) f.source.history.add(term, 1, char(i), 1);
-  if (suffix) putOnePageFile(f, snapshot);
-  putOnePageFile(f, small);
-  putOnePageFile(f, winner);
-  for (uint64_t i = winner.end + 1; i <= end; ++i) putOnePageFile(f, {File::SMALL_LOG, i, i, term});
+  if (suffix) putImageFile(f, snapshot);
+  putImageFile(f, small);
+  putImageFile(f, winner);
+  for (uint64_t i = winner.end + 1; i <= end; ++i) putImageFile(f, {File::SMALL_LOG, i, i, term});
   f.source.uploadedThrough = end;
   std::vector<coworkerd::ListedObject> listing;
   for (const auto& [path, bytes] : f.store.objects) listing.push_back(f.store.metadata(path));
@@ -1933,19 +1936,23 @@ void identicalRanges(kj::WaitScope& wait, bool checkBytes, bool suffix) {
   }
 }
 
-void latestStart(kj::WaitScope& wait) {
+void latestStart(kj::WaitScope& wait, File::Kind earlierKind) {
   const File base{File::SNAPSHOT, 1, 3, term};
-  const File earlier{File::SMALL_LOG, 2, 4, term}, later{File::SMALL_LOG, 3, 4, term};
+  const File earlier{earlierKind, 2, 4, term}, later{File::SMALL_LOG, 3, 4, term};
   const File tail{File::SMALL_LOG, 5, 5, term};
+  auto p = policy;
+  // Keep [3,4] eligible for replay through the opening sweep even
+  // when the lower-priority [2,4] is a physical cover.
+  if (earlierKind == File::MERGED_LOG) p.retentionMs = 1000;
   // Replay needs position 4. Neither start is exact. Charge the whole
   // [3,4] even if it is larger than [2,4], and charge nothing for [2,4].
   enum Case { BELOW, EXACT, LARGER };
   for (auto scenario : {BELOW, EXACT, LARGER}) {
     for (bool reverse : {false, true}) {
-      Fixture f;
+      Fixture f(p);
       for (uint64_t i = 1; i <= 5; ++i) f.source.history.add(term, 1, char(i), 1);
       f.source.uploadedThrough = 5;
-      for (auto file : {base, earlier, later, tail}) putOnePageFile(f, file);
+      for (auto file : {base, earlier, later, tail}) putImageFile(f, file);
       auto& store = f.store;
       store.encodedSizes[name(earlier)] = scenario == LARGER ? MiB / 2 : 2 * MiB;
       store.encodedSizes[name(later)] = scenario == LARGER ? 2 * MiB : MiB / 2;
@@ -1967,6 +1974,46 @@ void latestStart(kj::WaitScope& wait) {
       }
     }
   }
+}
+
+void competingThresholds(kj::WaitScope& wait) {
+  // The same 2 + 31 MiB selected in latestStart now also meets the
+  // snapshot threshold. Retain all inputs past the second tick.
+  constexpr uint64_t databaseBytes = 16 * MiB;
+  constexpr uint32_t width = 4096;
+  auto p = policy;
+  p.retentionMs = 1000;
+  Fixture f(p);
+  auto& h = f.source.history;
+  for (uint64_t i = 1; i <= 5; ++i) h.add(term, 1, char(i), 1, width);
+  for (uint32_t n = 2; n <= databaseBytes / width; ++n) h.states.back()[n] = std::string(width, char(n));
+  h.commits.back().postChecksum = checksum(h.states.back());
+  const File base{File::SNAPSHOT, 1, 3, term}, next{File::SNAPSHOT, 1, 5, term};
+  const File later{File::SMALL_LOG, 3, 4, term}, tail{File::SMALL_LOG, 5, 5, term};
+  for (auto file : {base, later, tail}) putImageFile(f, file);
+  auto& store = f.store;
+  store.encodedSizes[name(later)] = 2 * MiB;
+  store.encodedSizes[name(tail)] = 31 * MiB;
+  std::array listing{store.metadata(name(base)), store.metadata(name(later)), store.metadata(name(tail))};
+  auto selected = f.read();
+  const std::vector<File> inputs{later, tail};
+  KJ_REQUIRE(selected.snapshot == base && selected.logs == inputs);
+  f.source.uploadedThrough = 5;
+  f.uploader.firstOpen(listing, selected);
+  auto tick = [&] { return f.uploader.tick(databaseBytes, 5, 0); };
+  auto gate = kj::newPromiseAndFulfiller<void>();
+  store.hold = &gate.promise;
+  auto pending = tick().eagerlyEvaluate(nullptr);
+  KJ_REQUIRE(!pending.poll(wait) && f.source.snapshots == 1 && !store.reads);
+  tick().wait(wait);
+  KJ_REQUIRE(store.begins == 1 && store.objects.size() == listing.size());
+  gate.fulfiller->fulfill();
+  pending.wait(wait);
+  KJ_REQUIRE(f.source.publishedFiles == std::vector<File>{next} && f.image(next).pages == h.states.back());
+  tick().wait(wait);
+  auto remaining = f.read();
+  KJ_REQUIRE(remaining.snapshot == next && remaining.logs.empty() && store.begins == 1 && !store.reads);
+  for (const auto& item : listing) { KJ_REQUIRE(store.objects.contains(item.key)); }
 }
 
 void latePartnerPut(kj::WaitScope& wait) {
@@ -3147,7 +3194,9 @@ int main() {
     identicalRanges(io.waitScope, false, suffix);
     identicalRanges(io.waitScope, true, suffix);
   }
-  latestStart(io.waitScope);
+  latestStart(io.waitScope, File::SMALL_LOG);
+  latestStart(io.waitScope, File::MERGED_LOG);
+  competingThresholds(io.waitScope);
   latePartnerPut(io.waitScope);
   idleAfterPruning(io.waitScope);
   selectedSmallLogs(io.waitScope);
