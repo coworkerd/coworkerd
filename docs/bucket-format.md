@@ -393,6 +393,42 @@ times, so offering it later changes no object.
 - Reserved for later features, both must-understand: a namespace's registration naming another bucket for its
   data, and a jurisdiction.
 
+Both objects are JSON. The marker and every feature use the same format number.
+
+| Object | Field | Value |
+| --- | --- | --- |
+| Both | `format` | The bucket format number as a decimal integer from 0 through 2^64 − 1 |
+| `cluster/bucket` | `clusterId` | 16 random bytes written as 32 lowercase hexadecimal digits |
+| `cluster/features/<feature>` | `name` | The feature name from the key, in the form of section 4 |
+| `cluster/features/<feature>` | `kind` | `may-ignore` or `must-understand` |
+
+Each listed field is required exactly once. Readers ignore unknown fields, even repeated ones. The marker
+and feature readers accept up to 128 nested objects and arrays including the outer object. Ordinary traffic
+reaches this bound when a future extension nests 127 containers inside one of these otherwise flat records.
+Every setup draws exactly 16 bytes. The format number changes only by a format decision, so traffic cannot
+exhaust it.
+
+Setup needs a fresh bucket reserved for setup writers. Before checking for an empty prefix, exclude other
+writers (including old programs) and drain any writes already sent. Keep them excluded until outstanding
+setup requests are settled, even if the caller disconnects. Competing initializers may race for the single
+marker. Check the entire prefix under that exclusion and refuse any intervening entry before dispatch.
+A conditional create by itself cannot exclude a concurrent write to a different key. Without this isolation
+do not attempt setup. A legacy marker found after setup stops the cluster. Neither marker is deleted.
+
+Register features in a maintenance window that excludes membership and capability changes, including joins
+and rollbacks. The tool checks the complete current membership under this exclusion before dispatch. Include
+the control plane and the tool even before the first node joins. If the bucket, members or their advertised
+features changed since the check, start again. The exclusion must survive process loss and cancellation until
+the conditional create has a definitive outcome or an immutable winner occupies the key. An empty read
+after a lost reply does not settle a late create. Without that guarantee refuse registration.
+
+Install readers first. After registration, a writer can count from the time it first confirmed that exact
+registration in this bucket, using its monotonic clock. Without that evidence it waits. The first new field
+must wait until strictly more than one check round has elapsed. A required feature rules out rolling back to
+a reader that lacks it. Readers keep reading earlier files (durable-data-format.md, section 9.4). A field
+in a hash-addressed object requires a must-understand registration even if the writer knows an optional
+feature by that name. An unrelated optional registration does not prevent reading an unchanged object.
+
 ## 12. What nodes write about themselves
 
 Heartbeats, drain and restart marks, suspicion records, status summaries, alarm locators and usage are written
