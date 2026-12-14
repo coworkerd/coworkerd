@@ -1200,6 +1200,9 @@ void receiptTransitions(kj::WaitScope& wait) {
   auto next = c.commit("a", append("note")).wait(wait);
   check(next.revision == 3 && next.databases.at("target").restoreReceipt == intent,
       "lost the receipt on an unrelated edit");
+  // The first draw is already the seeded destination. A registration
+  // collision must not mask acceptance of a fabricated receipt.
+  b.ids = 1;
   fails(c.commit("a", [](const Manifest& base) {
     Revision r{base};
     auto& db = r.manifest.databases["new"];
@@ -1210,6 +1213,7 @@ void receiptTransitions(kj::WaitScope& wait) {
     r.registrations.push_back({db.id, "a", NamespaceRegistration::DATABASE, 1024, 13});
     return r;
   }), wait);
+  check(b.ids == 1, "fabricated receipt reached registration");
   auto deleted = c.commit("a", [](const Manifest& base) {
     Revision r{base};
     r.manifest.status = "deleting";
