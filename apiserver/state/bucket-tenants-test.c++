@@ -25,6 +25,10 @@ void fails(kj::WaitScope& wait, kj::Promise<T> promise, bool storage = true) {
 
 // The same adapter uses ListingProgress in the product.
 struct Progress {
+  std::set<std::pair<std::string, std::string>> uploads;
+  void advance(std::string_view key, std::string_view uploadId) {
+    requireStorage(key.empty() == uploadId.empty() && uploads.emplace(key, uploadId).second, "bad upload cursor");
+  }
   std::set<std::string> seen;
   void advance(std::string_view token) {
     requireStorage(seen.emplace(token).second, "repeated token");
@@ -57,6 +61,30 @@ struct Store final: MarkerStore, NamespaceReader {
   std::string changeAt;
   std::optional<uint32_t> outerLimit;
 
+  using Upload = std::pair<std::string, std::string>;
+  std::map<Upload, MultipartPage> uploads;
+  std::vector<Upload> cursors, aborted;
+  std::vector<std::string> dataDeletes;
+  std::string failedRegistration;
+  bool restoreRegistration = false;
+  kj::Promise<void>* holdObjects = nullptr;
+
+  kj::Promise<MultipartPage> listMultipartPage(std::string prefix, std::string name, std::string id) {
+    check(prefix == "do/" && cursors.size() < 16, "wrong or unbounded upload scan");
+    cursors.emplace_back(name, id);
+    co_return uploads.at({name, id});
+  }
+  kj::Promise<bool> abortMultipart(std::string name, std::string id) {
+    aborted.emplace_back(name, id);
+    if (restoreRegistration) records[ns] = {ns, "a", NamespaceRegistration::CLASS, 1, 3};
+    return id != "completed";
+  }
+  kj::Promise<void> removeListed(std::string prefix, std::string name) {
+    check(prefix == dataPrefix(ns) && name.starts_with(prefix), "foreign data removal");
+    dataDeletes.push_back(name);
+    if (restoreRegistration) records[ns] = {ns, "a", NamespaceRegistration::CLASS, 1, 3};
+    return kj::READY_NOW;
+  }
   void page(std::string prefix, std::string token, std::string next, std::vector<std::string> names = {}) {
     ObjectListingPage p;
     p.nextToken = std::move(next);
@@ -70,6 +98,7 @@ struct Store final: MarkerStore, NamespaceReader {
     if (pause) co_await kj::Promise<void>(kj::NEVER_DONE);
     if (changeAt == prefix) actual = newBucket(expected.format);
     auto p = pages.at({prefix, token});
+    if (holdObjects && prefix == "do/") co_await *std::exchange(holdObjects, nullptr);
     if (outerLimit && (prefix == tenantIdsPrefix() || prefix == namespacesPrefix()))
       check(limit == *outerLimit, "lost requested page size");
     co_return p;
@@ -101,6 +130,7 @@ struct Store final: MarkerStore, NamespaceReader {
 
   kj::Promise<std::optional<NamespaceRegistration>> registration(std::string id) override {
     namespaceReads.push_back(id);
+    if (failedRegistration == id) failStorage("registration unavailable");
     if (!records.contains(id)) co_return std::nullopt;
     co_return records.at(id);
   }
@@ -331,6 +361,106 @@ void failures(kj::WaitScope& wait) {
   r.sweepDeletedTenants().wait(wait);
   check(s.removed.size() == 3, "incorrect DELETE outcome handling");
 }
+
+void lateCompletion(kj::WaitScope& wait) {
+  Store s;
+  Registry r(s);
+  auto name = dataPrefix(ns) + "late";
+  auto& objects = s.pages[{"do/", ""}];
+  s.feature = Feature{"future", Feature::MAY_IGNORE, s.expected.format};
+  fails(wait, r.sweepUnregisteredData(10), false);
+  check(s.cursors.empty() && s.lists.empty(), "started inventory without writer access");
+  s.feature.reset();
+  objects.dateUnixMs = 100;
+  auto& first = s.uploads[{}];
+  first = {{{name, "completed", 1}}, name, "completed", 100};
+  auto& second = s.uploads[{name, "completed"}];
+  second = {{{name, "sibling", 35}, {name, "young", 40}}, "", "", 50};
+  auto held = kj::newPromiseAndFulfiller<void>();
+  s.holdObjects = &held.promise;
+  auto pass = r.sweepUnregisteredData(10);
+  check(!pass.poll(wait), "object listing did not suspend");
+  check(s.aborted == std::vector<Store::Upload>{{name, "completed"}, {name, "sibling"}},
+      "upload-only prefix, sibling or page clock");
+  // Completion won against abort. The outstanding object LIST captured
+  // no entry. Only a later pass can observe and age the new object.
+  objects.objects = {{name, 99}};
+  held.fulfiller->fulfill();
+  pass.wait(wait);
+  check(s.dataDeletes.empty(), "deleted a completion without listing it");
+
+  first = {{{name, "young", 40}}, "", "", 51};
+  r.sweepUnregisteredData(10).wait(wait);
+  check(s.dataDeletes.empty() && s.aborted.size() == 3 && s.aborted.back().second == "young",
+      "incorrect age on retry");
+  objects.dateUnixMs = 110;
+  first = {{}, "", "", 0};
+  r.sweepUnregisteredData(10).wait(wait);
+  check(s.dataDeletes == std::vector{name}, "missed late completion");
+}
+
+void orphanChecks(kj::WaitScope& wait) {
+  Store s;
+  Registry r(s);
+  auto prefix = dataPrefix(ns);
+  auto name = prefix + "a";
+  auto live = std::string(64, 'c');
+  auto other = dataPrefix(live) + "b";
+  s.records[live] = {live, "a-b", NamespaceRegistration::CLASS, 1, 3};
+  auto& first = s.pages[{"do/", ""}];
+  auto& second = s.pages[{"do/", "A"}];
+  first = {{{name, 1}}, {}, "A", 0};
+  second = {{{prefix + "b", 0}, {prefix + "c", 100}, {prefix + "d", 90}, {prefix + "e", 150},
+      {"do/bad/file", 1}, {other, 1}}, {}, "", 100};
+  auto& uploads = s.uploads[{}];
+  uploads = {{{name, "no-clock", 1}}, "", "", 0};
+  r.sweepUnregisteredData(10).wait(wait);
+  check(s.aborted.empty() && s.dataDeletes.empty() && s.namespaceReads == std::vector{live},
+      "missing or unsafe age evidence");
+
+  first = {{{name, 1}, {prefix + "b", 2}}, {}, "A", 500};
+  second = {{{prefix + "c", 50}}, {}, "", 55};
+  uploads = {{{name, "no-start", 0}, {other, "registered", 1}}, "", "", 200};
+  s.restoreRegistration = true;
+  r.sweepUnregisteredData(10).wait(wait);
+  check(s.aborted.empty() && s.dataDeletes == std::vector{name}, "cached registration absence");
+  check(s.namespaceReads.size() == 4, "borrowed the first page clock");
+  s.records.erase(ns);
+  s.failedRegistration = ns;
+  uploads = {{{name, "pending", 1}}, "", "", 30};
+  fails(wait, r.sweepUnregisteredData(10));
+  check(s.dataDeletes.size() == 1 && s.aborted.empty(), "acted on an uncertain registration");
+  s.failedRegistration.clear();
+  s.restoreRegistration = false;
+  first = {{}, {}, "", 0};
+  r.sweepUnregisteredData(10).wait(wait);
+  check(s.aborted == std::vector<Store::Upload>{{name, "pending"}}, "missed deferred upload");
+
+  s.restoreRegistration = true;
+  uploads = {{{name, "first", 1}, {name, "second", 2}}, "", "", 50};
+  r.sweepUnregisteredData(10).wait(wait);
+  check(s.aborted.size() == 2 && s.aborted.back().second == "first", "reused an earlier upload check");
+}
+
+void orphanCursors(kj::WaitScope& wait) {
+  Store s;
+  Registry r(s);
+  auto name = dataPrefix(ns) + "object";
+  s.page("do/", "", "A");
+  s.page("do/", "A", "B");
+  s.pages[{"do/", "B"}] = {{{name, 1}}, {}, "A", 100};
+  s.uploads[{}] = {{{name, "old", 1}}, "", "", 100};
+  fails(wait, r.sweepUnregisteredData(10));
+  check(s.lists.size() == 3 && s.dataDeletes.empty() && s.aborted.size() == 1,
+      "bad object cursor cancelled the independent upload scan");
+  s.pages[{"do/", ""}] = {{{name, 1}}, {}, "", 100};
+  s.uploads[{}] = {{{name, "A", 1}}, name, "A", 2};
+  s.uploads[{name, "A"}] = {{{name, "B", 1}}, name, "B", 2};
+  s.uploads[{name, "B"}] = {{{name, "A", 1}}, name, "A", 100};
+  fails(wait, r.sweepUnregisteredData(10));
+  check(s.cursors.size() == 4 && s.aborted.size() == 1 && s.dataDeletes == std::vector{name},
+      "consumed a repeated upload or lost the independent object scan");
+}
 }  // namespace
 
 int main() {
@@ -341,4 +471,7 @@ int main() {
   restart(wait);
   cycles(wait);
   failures(wait);
+  lateCompletion(wait);
+  orphanChecks(wait);
+  orphanCursors(wait);
 }

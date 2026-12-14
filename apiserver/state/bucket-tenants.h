@@ -78,6 +78,15 @@ public:
     return sweep(registrations, state::revisitTenantNamespaces, limit);
   }
 
+  // Run even if neither tenant pass found anything. An upload can arrive
+  // after the namespace registration and its last object have gone.
+  kj::Promise<void> sweepUnregisteredData(uint64_t minimumAgeMs) {
+    co_await checkWriter();
+    // Let both inventories settle even if one fails. A failure still
+    // rejects the pass and neither cursor survives it.
+    co_await kj::joinPromises(kj::arr(sweepObjects(minimumAgeMs), sweepUploads(minimumAgeMs)));
+  }
+
 private:
   Objects& objects;
   state::MarkerStore& markers;
@@ -153,6 +162,50 @@ private:
     co_await checkWriter();
     result.continuation = std::move(page.nextToken);
     co_return result;
+  }
+
+  static constexpr std::string_view DATA_ROOT = "do/";
+
+  static std::optional<std::string> oldNamespace(std::string_view name,
+      uint64_t pageDate, uint64_t created, uint64_t minimumAge) {
+    if (!created || pageDate <= created || pageDate - created <= minimumAge) return std::nullopt;
+    auto slash = name.find('/', DATA_ROOT.size());
+    if (slash == name.npos) return std::nullopt;
+    return state::parseDataPrefix(name.substr(0, slash + 1));
+  }
+
+  kj::Promise<void> sweepObjects(uint64_t minimumAge) {
+    Progress progress;
+    std::string token;
+    do {
+      auto page = co_await list(progress, std::string(DATA_ROOT), 1000, std::move(token));
+      co_await checkWriter();
+      for (const auto& object: page.objects) {
+        auto id = oldNamespace(object.key, page.dateUnixMs, object.lastModifiedUnixMs, minimumAge);
+        if (!id || co_await namespaces.registration(*id)) continue;
+        co_await objects.removeListed(state::dataPrefix(*id), object.key);
+      }
+      token = std::move(page.nextToken);
+    } while (!token.empty());
+  }
+
+  kj::Promise<void> sweepUploads(uint64_t minimumAge) {
+    Progress progress;
+    std::string key, uploadId;
+    do {
+      auto page = co_await objects.listMultipartPage(std::string(DATA_ROOT), std::move(key), std::move(uploadId));
+      progress.advance(page.nextKey, page.nextUploadId);
+      co_await checkWriter();
+      for (const auto& upload: page.uploads) {
+        auto id = oldNamespace(upload.key, page.dateUnixMs, upload.initiatedUnixMs, minimumAge);
+        if (!id || co_await namespaces.registration(*id)) continue;
+        // NoSuchUpload can mean a concurrent completion. Leave that
+        // object's age and registration check to the object inventory.
+        co_await objects.abortMultipart(upload.key, upload.uploadId);
+      }
+      key = std::move(page.nextKey);
+      uploadId = std::move(page.nextUploadId);
+    } while (!key.empty());
   }
 
   // Only the purge of a permanently marked tenant may remove its content.
