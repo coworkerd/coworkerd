@@ -1,6 +1,6 @@
 #pragma once
 
-#include "terms.h"
+#include "term-membership.h"
 #include "object-store.h"
 
 #include <kj/debug.h>
@@ -19,14 +19,24 @@ struct TermChecks {
   std::function<kj::Promise<void>()> marker;         // checked cluster id and features
   std::function<kj::Promise<bool>()> active;         // current mapping and namespaceActive
   std::function<kj::Promise<bool>(std::string)> retired;
+  // Read the complete bucket view in shard order, including protected
+  // restarts and excluding retired ids. Reject a partial or uncertain read.
+  std::function<kj::Promise<std::vector<Member>>()> members;
+  // Shared by all acquisitions. Covers the original process identity
+  // and the specific term stopped by OwnerDrain.
+  std::function<bool(const TermRecord&)> fenced;
+  // When the adapter queues fresh creates, wait here. The store must
+  // dispatch createOnce immediately after the final membership check.
+  std::function<kj::Promise<void>()> waitToDispatch = nullptr;
 };
 
 // docs/durable-data-format.md §§6.1–6.5. Objects is the node's ObjectStore
 // or a controlled store. The codecs use the verified bucket format. Terms,
 // starts and releases are immutable for the life of the namespace.
-template <class Objects, class Codecs, class Progress = ListingProgress>
-class BucketTerms final: public TermStore {
+template <class Objects, class Codecs, class Progress = ListingProgress, class Store = TermStore>
+class BucketTerms final: public Store {
 public:
+  using Creation = typename Store::Creation;
   BucketTerms(Objects& objects, Codecs codecs, Shard shard, Member member, TermChecks checks)
       : objects(objects), codecs(std::move(codecs)), shard(std::move(shard)),
         member(std::move(member)), checks(std::move(checks)) {}
@@ -73,15 +83,40 @@ public:
     co_return co_await readTerm(before - 1);
   }
 
-  kj::Promise<bool> createTerm(TermRecord proposal) override {
+  bool fenced(const TermRecord& proposal) const override {
+    return proposal.shard != shard || proposal.owner.nodeId != member.nodeId ||
+        proposal.owner.nodeEpoch != member.nodeEpoch || !checks.live() || checks.fenced(proposal);
+  }
+
+  kj::Promise<bool> membershipCurrent(Shard scope, std::span<const Member> expected) override {
+    requireScope(scope);
+    co_return co_await compareMembers({expected.begin(), expected.end()}, false);
+  }
+
+  kj::Promise<Creation> createTerm(TermRecord proposal,
+      std::optional<std::span<const Member>> expected) override {
     requireScope(proposal.shard);
-    KJ_REQUIRE(proposal.owner.nodeId == member.nodeId && proposal.owner.nodeEpoch == member.nodeEpoch,
-        "term belongs to another membership epoch");
+    KJ_REQUIRE(!fenced(proposal), "fenced term proposal");
     auto bytes = codecs.encodeTerm(proposal);
-    auto winner = co_await create({shard, proposal.number, EpochKey::TERM}, bytes);
-    // Keep the original bytes, including the nonce. Re-encoding a decoded
-    // record could erase an unknown field and turn another write into ours.
-    co_return winner == bytes;
+    EpochKey target{shard, proposal.number, EpochKey::TERM};
+    std::string winner;
+    if (expected) {
+      // Own the proposal's snapshot across queueing. The live view may
+      // have changed since TermStore::membershipCurrent returned.
+      if (!(co_await compareMembers({expected->begin(), expected->end()}, true))) {
+        co_return Creation::STALE_MEMBERSHIP;
+      }
+      KJ_REQUIRE(!fenced(proposal), "term fenced before dispatch");
+      winner = co_await create(target, bytes);
+    } else {
+      // An exact retry only probes the original key. Never recreate a
+      // missing term after cleanup, even with an identical nonce.
+      winner = co_await read(key(target));
+    }
+    // Later joins do not invalidate the dispatched winner. Compare the
+    // complete original bytes, including the nonce and unknown fields.
+    KJ_REQUIRE(!fenced(proposal), "term fenced during creation");
+    co_return winner == bytes ? Creation::MATCH : Creation::CONFLICT;
   }
 
   kj::Promise<Start> createStart(Shard scope, uint64_t number, Start intent) override {
@@ -92,11 +127,22 @@ public:
     co_return *result;
   }
 
-  kj::Promise<bool> released(Shard scope, uint64_t number) override {
+  kj::Promise<std::optional<Start>> start(Shard scope, uint64_t number) override {
+    requireScope(scope);
+    auto response = co_await objects.get(key(EpochKey{scope, number, EpochKey::START}));
+    checkLive();
+    if (response.status == 404) co_return std::nullopt;
+    requireStorage(response.status == 200, "cannot read term start");
+    auto value = codecs.decodeStart(response.bytes);
+    KJ_REQUIRE(value.has_value(), "invalid term start");
+    co_return value;
+  }
+
+  kj::Promise<std::optional<Release>> release(Shard scope, uint64_t number) override {
     requireScope(scope);
     auto response = co_await objects.get(key(EpochKey{scope, number, EpochKey::RELEASED}));
     checkLive();
-    if (response.status == 404) co_return false;
+    if (response.status == 404) co_return std::nullopt;
     requireStorage(response.status == 200, "cannot read release");
     auto release = codecs.decodeRelease(response.bytes);
     KJ_REQUIRE(release.has_value() && release->shard == scope && release->number == number,
@@ -104,7 +150,7 @@ public:
     auto record = co_await readTerm(number);
     KJ_REQUIRE(record.owner.nodeId == release->owner.nodeId && record.owner.nodeEpoch == release->owner.nodeEpoch,
         "release belongs to another owner");
-    co_return true;
+    co_return release;
   }
 
   kj::Promise<bool> declaredLost(std::string nodeId) override {
@@ -125,6 +171,18 @@ private:
   void requireScope(const Shard& scope) const {
     KJ_REQUIRE(scope == shard, "unrelated shard");
     checkLive();
+  }
+
+  kj::Promise<bool> compareMembers(std::vector<Member> expected, bool dispatch) {
+    if (dispatch && checks.waitToDispatch) {
+      co_await checks.waitToDispatch();
+      checkLive();
+    }
+    auto current = co_await checks.members();
+    checkLive();
+    co_return includesOwner(current, member) &&
+        std::equal(current.begin(), current.end(), expected.begin(), expected.end(),
+            [](const Member& a, const Member& b) { return a.nodeId == b.nodeId && a.nodeEpoch == b.nodeEpoch; });
   }
 
   kj::Promise<std::string> read(std::string name) {
