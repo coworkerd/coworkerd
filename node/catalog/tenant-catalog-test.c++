@@ -238,6 +238,7 @@ struct Fake final: CatalogSource, ContentGraph {
         if (!largest) break;
         candidate = largest;
       }
+      if (stalls.contains("mark:" + id)) co_await step("mark:" + id);
       deletionChecks.push_back(id);
       if (deleted.contains(id)) {
         result.reset();
@@ -621,6 +622,58 @@ void oversizedProbeDuringRefresh(kj::WaitScope& wait) {
     s.put("a", 3);
     f.refresh(changed("a", 3));
     expect(f.route("probe.test", "/"), "a", 3);
+  }
+}
+
+// Finish 5's deletion check after 6 has published, then deliver 4.
+// A delayed size failure must neither withdraw 6 nor let 4 replace it.
+void lateOversizedCheck(kj::WaitScope& wait) {
+  for (bool evict : {false, true}) {
+    Fixture f(wait);
+    auto& s = f.store;
+    auto hint = key(ManifestKey{"a", std::nullopt});
+    auto revision = [](uint64_t n) { return key(ManifestKey{"a", n}); };
+    s.sizes[hint] = s.sizes[revision(4)] = s.sizes[revision(6)] = Fake::readBudget;
+    s.sizes[revision(5)] = Fake::readBudget + 1;
+    s.hints["a"] = 4;
+    auto& four = s.put("a", 4);
+    four.hostnames["old.test"] = {"old", 1};
+    four.workers["worker"].routes.push_back({"old.test", "/"});
+    s.claim("a", "old.test", "old");
+    f.start();
+    auto late = s.delay("read:a");
+    auto old = f.catalog.route("old.test", "/");
+    check(!old.poll(wait) && s.bytesRead[revision(4)] == Fake::readBudget, "4 did not suspend");
+
+    auto& five = s.put("a", 5);
+    five.hostnames["site.test"] = {"new", 1};
+    five.workers.at("worker").routes.push_back({"site.test", "/"});
+    s.claim("a", "site.test");
+    s.hints["a"] = 5;
+    s.deletionChecks.clear();
+    auto mark = s.delay("mark:a");
+    auto oversized = f.catalog.route("site.test", "/");
+    check(!oversized.poll(wait) && s.deletionChecks.empty() && s.calls["mark:a"] == 1 &&
+        s.listings.back() == std::make_pair(manifestsPrefix("a"), uint64_t{5}) &&
+        s.bytesRead[revision(5)] == Fake::readBudget && s.bytesRead[hint] == 2 * Fake::readBudget,
+        "5 did not reach the final check with independent budgets");
+
+    s.put("a", 6).hostnames.erase("old.test");
+    s.hints["a"] = 6;
+    auto current = expect(f.get("a"), "a", 6);
+    check(s.calls["code:a"] == 1 && s.bytesRead[revision(6)] == 2 * Fake::readBudget,
+        "6 did not confirm the winning pair");
+    mark->fulfill();
+    error(oversized.wait(wait), LookupError::STORAGE_UNAVAILABLE);
+    check(expect(f.get("a"), "a", 6) == current && expect(f.route("site.test", "/"), "a", 6) == current,
+        "late size failure withdrew 6");
+    if (evict) f.catalog.evict();
+    late->fulfill();
+    error(old.wait(wait), LookupError::NOT_FOUND);
+    check(s.calls["code:a"] == 1, "old proof reached content after 6");
+    auto after = expect(f.get("a"), "a", 6);
+    check((evict || after == current) && after->verified.size() == 1 &&
+        after->verified.front().hostname == "site.test", "4 replaced the current proof");
   }
 }
 
@@ -2278,6 +2331,7 @@ int main() {
   readBudgets(wait);
   oversizedResident(wait);
   oversizedProbeDuringRefresh(wait);
+  lateOversizedCheck(wait);
   installedRoutes(wait);
   routing(wait);
   claimSlots(wait);
