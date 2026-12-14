@@ -11,7 +11,7 @@ Ownership is kept per shard; data is kept per database. Every database has one d
 Three policies write these files (the numbers are defaults):
 
 - **Upload**: every 30 seconds, each database that was written gets one small log.
-- **Merge**: when a database has 64 small logs or 32 MiB of them, they become one merged log.
+- **Merge**: when replay selects 64 small logs or 32 MiB of them, the owner combines them into one merged log.
 - **Snapshot**: when the logs a reader needs besides the snapshot reach max(database size, 4 MiB), a new snapshot is written.
 
 Four things keep the format stable:
@@ -216,9 +216,17 @@ database of this object. The check needs no scan of other objects.
 | Rule | When | What |
 | --- | --- | --- |
 | Upload | Every 30 seconds | For every database written in that time, the new commits become one small log, or several when they do not fit one request. Databases not written get none |
-| Merge | A database has 64 small logs or 32 MiB of them | The owner builds one merged log from its local copies, uploads it, then deletes those small logs |
+| Merge | Replay selects at least 64 small logs or at least 32 MiB of small logs | The owner builds one merged log from its local copies, uploads it and prunes eligible files under sections 5 and 10 |
 | Snapshot | The logs not covered by a snapshot reach max(database size, 4 MiB) | A new snapshot is uploaded, then the snapshots and logs it covers are deleted |
 
+- The merge thresholds bound replay cost. Count only the small logs
+  selected under section 3. Count each selected file once at its full
+  encoded size, even when replay uses only its suffix. For example, if
+  replay selects [1,2] and 62 single-commit logs from 3 through 64, a
+  late [1,1] in the same term leaves the count at 63 and adds no bytes.
+  Only delayed retries increase the number of such skipped overlaps.
+  After the next merge or snapshot, prune them when coverage and
+  retention permit (sections 5 and 10).
 - The snapshot threshold measures replay bytes. It places no limit on the number of names or cut and snapshot terms in the directory. Retention and late arrivals can leave many names even with an empty replay tail. Deletion follows sections 5 and 10.
 - A sender that still has the encoded small log in the same term may retry its conditional PUT with the same range, name and bytes. Even in one term, the owner may upload 64 and 65 separately while a partner's first PUT of [64,65] is still in flight. That log can arrive after merges [1,64] and [65,128]. Section 10 applies even then. It also applies to a late log from an earlier term if the log survives the cuts and snapshots in section 3.
 - Only the owner merges and writes snapshots, and one database does one of the two at a time, so file boundaries normally line up. The reading rules do not depend on that.

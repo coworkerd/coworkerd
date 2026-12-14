@@ -533,20 +533,23 @@ come from the key. Empty maps and arrays are present.
 
 A node holds the tenants it serves, not all tenants.
 
-An activation trial runs the proposed definition with the limits that
-activation would install, even when the version is still unpublished.
-Use the supplied Worker limits or inherit the current ones, applying
-tenant and node defaults to unset fields. A failed trial leaves the
-active pointer and limits unchanged ([control plane API](control-plane-api.md)).
+An activation trial binds against one immutable proposed tenant view tied
+to the base revision. The view contains the proposed active pointer, limits,
+definition and content, even for an unpublished version. Use the supplied
+Worker limits or inherit the current ones, applying tenant and node defaults
+to unset fields. The trial follows the same resolution path as activation.
+Never install the trial view. A failed trial leaves the active pointer and
+limits unchanged ([control plane API](control-plane-api.md)).
 
-After waiting for an outbound provider, a trial rechecks its tenant before using
-the result. Before each repair or sweep page, check the tenant again under section 5.
+After waiting for an outbound provider, a trial rechecks its tenant under
+section 5 before using the result. Discard the trial if the base revision changed.
+Before each repair or sweep page, check the tenant again under section 5.
 Observing a deleting revision stops ordinary work even before the permanent
 mark exists. A concurrent commit after a successful check does not cancel the
-page or trial already admitted. Its writes still require their own checks. Discard
-a trial that no longer matches its input revision. The deletion flow and its
-retries continue under sections 6.3 and 9. Each further control-plane
-page costs another tenant check. Ordinary requests need no extra check.
+page or trial already admitted. Its writes still require their own checks.
+The deletion flow and its retries continue under sections 6.3 and 9.
+Each further control-plane page costs another tenant check.
+Ordinary requests need no extra check.
 
 An administrator can request repair of the system tenant's `current` hint from
 a verified latest revision. An old repair can leave a stale hint, so readers
@@ -558,16 +561,23 @@ Only the internal tool changes the system tenant's manifest.
   path segment is the tenant id; on any other hostname the claim decides (section 5). Then the node reads that
   tenant's manifest, definitions and code. The result is cached; so is "not found", with an expiry. The cache is
   bounded.
-- A tenant whose objects the node owns is not evicted.
-- When a Worker is paused but its class namespace remains live, keep
-  pending alarms and defer event delivery until the class is active
-  again. A pause alone gives no evidence of deletion (section 9).
+- Pin a tenant in the cache while the node owns any of its shards.
+  When a Worker is paused but its class namespace remains live, takeover,
+  adoption and data recovery proceed after the usual term, registration
+  and deletion checks (section 9 and durable-data-format.md, section 6).
+  This costs one cache slot per such tenant, however many shards it owns.
+  Keep pending alarms and withhold event delivery while paused. On resume,
+  recheck the active class, namespace and term before dispatch. Never
+  acquire a shard of a deleting namespace or a restoring database.
 - Each cold lookup, including one for an existing tenant, draws on the
   node's miss allowance. Cache hits and callers joining an existing load
   spend none. When the allowance is exhausted, refuse the lookup before
   reading the store or dispatching. Return HTTP 503 with `MISS_LIMIT`,
-  `retryable: true` and `dispatched: false`. For a positive allowance,
-  `Retry-After` is the time left in the window rounded up to whole seconds.
+  `retryable: true` and `dispatched: false`. Set `Retry-After` to the time
+  left in the current window rounded up to whole seconds, with a minimum
+  of 1. For example, 2,499 ms left gives 3 and an expired window gives 1.
+  The same rule applies with zero allowance. In that case each cold retry
+  is refused without a store read, and warm hits still work.
 - Only the internal tool writes the manifest of the system tenant `default`, which every node keeps loaded.
   An ordinary tenant can specify an exact hostname it holds. For the default host or the
   wildcard `*`, the first complete path segment must be its tenant id. Turning off
