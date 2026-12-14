@@ -471,6 +471,7 @@ struct Store final: UploadStore {
   uint64_t modified = 1000000000, date = 1000000000, headDate = 1000000000;
   std::function<void(const PruningContext&, const std::vector<coworkerd::ListedObject>&,
       const CoverageState&)> onPrune;
+  std::function<void(PruningContext, ListedFile, const CoverageState&, const ReplayCovers&)> onWide;
   std::map<std::string, std::pair<uint64_t, uint64_t>> clocks;
   bool interrupted = false;
   unsigned forbidden = 0;
@@ -969,8 +970,9 @@ void planningLimit(kj::WaitScope& wait) {
   // Page one could be retired. One victim on page two intersects
   // every remaining merge even after narrowing to that file alone.
   for (uint64_t i = 1; i <= 1000; ++i) store.objects[name({File::SMALL_LOG, i, i, term})] = "old";
-  store.objects[name({File::SMALL_LOG, 1001, end, term})] = "wide";
-  for (uint64_t i = 1001; i <= end; ++i) store.objects[name({File::MERGED_LOG, i, i, term})] = "merge";
+  const File point{File::SMALL_LOG, 1001, 1001, term};
+  store.objects[name(point)] = "point";
+  for (uint64_t i = 1001; i <= end; ++i) store.objects[name({File::MERGED_LOG, 1001, i, term})] = "merge";
   size_t attempts = 0;
   store.onPrune = [&](const auto&, const auto&, const auto&) { ++attempts; };
   f.uploader.firstOpen({}, ReadPlan{base, {}, {}, {}, {}, end});
@@ -983,10 +985,34 @@ void planningLimit(kj::WaitScope& wait) {
     KJ_REQUIRE(error.getType() == kj::Exception::Type::OVERLOADED && coworkerd::isStorageFailure(error));
     KJ_REQUIRE(store.scan == before + 1 && !attempts && store.objects.size() == count);
   }
+  // The same number of disjoint merges can be checked in passes.
+  // Both capacity checking and deletion must use one captured listing.
   store.objects.clear();
+  const File wide{File::SMALL_LOG, 1001, end, term};
+  store.objects[name(wide)] = "wide";
   store.objects[name(base)] = "base";
+  for (uint64_t i = 1001; i <= end; ++i) store.objects[name({File::MERGED_LOG, i, i, term})] = "merge";
+  unsigned replays = 0;
+  store.onWide = [&](PruningContext ctx, ListedFile victim, const CoverageState& boundaries,
+                     const ReplayCovers& replay) {
+    KJ_REQUIRE(victim.file == wide && boundaries.snapshot && boundaries.snapshot->file == base);
+    KJ_REQUIRE(bool(ctx.progress) == (replays == 1) && !attempts);
+    ++replays;
+    for (auto pos : {wide.start, wide.end}) {
+      File witness{File::MERGED_LOG, pos, pos, term};
+      store.objects.erase(name(witness));
+      ListedFile slice{{File::SMALL_LOG, pos, pos, term}};
+      auto selected = ReplacementFiles::forPage({&slice, 1});
+      replay(selected);
+      KJ_REQUIRE(selected.size() == 2 && selected[0].file == witness && selected[1].file == base);
+      if (ctx.progress) {
+        auto& versions = ctx.progress->versions;
+        KJ_REQUIRE(versions.size() == 2 && versions.at(name(witness))->etag == store.etag);
+      }
+    }
+  };
   f.uploader.tick(4096, end, 0).wait(wait);
-  KJ_REQUIRE(store.scan == 3 && attempts == 1);
+  KJ_REQUIRE(store.scan == 3 && attempts && replays == 2);
 }
 
 void wideProofs(kj::WaitScope& wait) {
@@ -2113,6 +2139,14 @@ kj::Promise<void> pruneUploads(PruningContext s, std::vector<ListedObject> page,
         (file.kind == File::SMALL_LOG && carry.merged && file.start >= carry.merged->file.start &&
             file.end <= carry.merged->file.end)) co_await store.remove(*old);
   }
+}
+
+kj::Promise<void> pruneWideLog(PruningContext s, ListedFile victim, const CoverageState& boundaries,
+    ReplayCovers replay) {
+  auto& store = static_cast<::Store&>(s.store);
+  KJ_REQUIRE(store.onWide != nullptr);
+  store.onWide(s, victim, boundaries, replay);
+  co_return;
 }
 
 kj::Promise<void> removeFacet(PruningContext s) {

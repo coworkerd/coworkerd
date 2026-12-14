@@ -684,35 +684,46 @@ struct Uploader::State {
   // or its proofs could exceed the planner's contributor limit.
   kj::Promise<void> prunePage(std::span<const Capture::Item> page, Capture& covers,
       const CoverageState& boundaries, PruningProgress* progress, const std::string& prefix) {
+    auto replay = [&](ReplacementFiles& selected) {
+      decltype(progress->versions) versions;
+      covers.rewind();
+      Capture::Item cover;
+      while (covers.next(cover)) {
+        auto before = selected.size();
+        selected.push_back(cover.ref);
+        if (!progress || before == selected.size()) continue;
+        auto item = cover.object(prefix);
+        if (auto it = progress->versions.find(item.key); it != progress->versions.end())
+          versions.insert(*it);
+        else if (item.lastModifiedUnixMs && (!policy.retentionMs || item.pageDateUnixMs) && !item.etag.empty())
+          versions.emplace(item.key, std::move(item));
+      }
+      if (progress) progress->versions = std::move(versions);
+    };
     while (!page.empty()) {
       checkWrite();
       auto count = page.size();
       CoverageState carry = boundaries;
-      decltype(progress->versions) versions;
+      bool wide = false;
       for (;;) {
         std::vector<ListedFile> victims;
         for (const auto& item : page.first(count)) victims.push_back(item.ref);
         carry.replacements = ReplacementFiles::forPage(victims);
-        versions.clear();
-        covers.rewind();
-        Capture::Item cover;
-        bool fits = true;
-        while (covers.next(cover)) {
-          auto before = carry.replacements.size();
-          try {
-            carry.replacements.push_back(cover.ref);
-          } catch (const std::length_error&) {
-            requireCapacity(count > 1, "single upload proof exceeds replacement limit");
-            fits = false;
-            break;
+        try {
+          replay(carry.replacements);
+        } catch (const std::length_error&) {
+          if (count > 1) {
+            count /= 2;
+            continue;
           }
-          if (!progress || before == carry.replacements.size()) continue;
-          auto item = cover.object(prefix);
-          if (auto it = progress->versions.find(item.key); it != progress->versions.end())
-            versions.insert(*it);
-          else if (item.lastModifiedUnixMs && (!policy.retentionMs || item.pageDateUnixMs) && !item.etag.empty())
-            versions.emplace(item.key, std::move(item));
+          const auto& file = victims.front().file;
+          requireCapacity(file.kind == File::SMALL_LOG && file.start < file.end,
+              "upload evidence exceeds single-position capacity");
+          carry.replacements = {};
+          wide = true;
+          break;
         }
+        bool fits = true;
         size_t budget = MAX_PLANNING_RECORDS;
         for (const auto& ref : victims) {
           const auto& file = ref.file;
@@ -728,8 +739,9 @@ struct Uploader::State {
         if (fits) break;
         count /= 2;
       }
-      if (progress) {
-        progress->versions = std::move(versions);
+      if (wide) {
+        co_await pruneWideLog(context(progress), page.front().ref, boundaries, replay);
+      } else if (progress) {
         std::vector<ListedObject> objects;
         for (const auto& victim : page.first(count)) objects.push_back(victim.object(prefix));
         co_await pruneUploads(context(progress), std::move(objects), carry);
