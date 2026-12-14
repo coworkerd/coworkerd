@@ -1,4 +1,5 @@
 #include "object-store.h"
+#include "state/keys.h"
 
 #include <kj/debug.h>
 #include <openssl/hmac.h>
@@ -16,6 +17,7 @@
 #include <ctime>
 #include <fstream>
 #include <random>
+#include <set>
 #include <sstream>
 
 namespace coworkerd {
@@ -135,13 +137,26 @@ bool ObjectStore::safeKey(const std::string& key) {
 }
 
 namespace {
-// The text of the first <name>...</name> in `xml`, its entities replaced; "" when there is none.
+// Never leave part of a reference in a key. Leading zeroes in a valid
+// numeric reference do not change the code point or impose a digit limit.
 std::string unescapeXml(std::string_view text) {
   std::string result;
   for (size_t i = 0; i < text.size(); ++i) {
-    if (text[i] != '&') { result += text[i]; continue; }
+    // XML 1.0 §2.11 normalizes source line endings before expanding
+    // references. In particular, &#13; must still denote a carriage return.
+    if (text[i] == '\r') {
+      if (i + 1 < text.size() && text[i + 1] == '\n') ++i;
+      result += '\n';
+      continue;
+    }
+    if (text[i] != '&') {
+      requireStorage(static_cast<unsigned char>(text[i]) >= 0x20 || text[i] == '\n' || text[i] == '\t',
+          "invalid literal XML character");
+      result += text[i];
+      continue;
+    }
     const auto end = text.find(';', i);
-    if (end == std::string_view::npos || end - i > 10) { result += text[i]; continue; }
+    requireStorage(end != text.npos, "unfinished XML reference");
     const auto entity = text.substr(i + 1, end - i - 1);
     uint32_t code = 0;
     if (entity == "amp") code = '&';
@@ -150,13 +165,15 @@ std::string unescapeXml(std::string_view text) {
     else if (entity == "quot") code = '"';
     else if (entity == "apos") code = '\'';
     else if (entity.size() > 1 && entity[0] == '#') {
-      const bool hexadecimal = entity[1] == 'x' || entity[1] == 'X';
-      const std::string digits(entity.substr(hexadecimal ? 2 : 1));
-      char* stop = nullptr;
-      const auto parsed = std::strtoul(digits.c_str(), &stop, hexadecimal ? 16 : 10);
-      if (!digits.empty() && stop && *stop == 0 && parsed > 0 && parsed < 0x110000) code = static_cast<uint32_t>(parsed);
+      const bool hex = entity[1] == 'x';
+      auto digits = entity.substr(hex ? 2 : 1);
+      auto parsed = std::from_chars(digits.data(), digits.data() + digits.size(), code, hex ? 16 : 10);
+      requireStorage(parsed.ec == std::errc{} && parsed.ptr == digits.data() + digits.size(),
+          "invalid XML character reference");
     }
-    if (code == 0) { result += text[i]; continue; }
+    requireStorage(code == 9 || code == 10 || code == 13 || (code >= 0x20 && code <= 0xd7ff) ||
+        (code >= 0xe000 && code <= 0xfffd) || (code >= 0x10000 && code <= 0x10ffff),
+        "invalid XML character");
     if (code < 0x80) result += static_cast<char>(code);
     else if (code < 0x800) { result += static_cast<char>(0xc0 | (code >> 6)); result += static_cast<char>(0x80 | (code & 0x3f)); }
     else if (code < 0x10000) {
@@ -170,18 +187,164 @@ std::string unescapeXml(std::string_view text) {
   }
   return result;
 }
-std::string element(std::string_view xml, std::string_view name) {
-  const auto open = "<" + std::string(name) + ">", close = "</" + std::string(name) + ">";
-  const auto start = xml.find(open);
-  if (start == std::string_view::npos) return {};
-  const auto end = xml.find(close, start + open.size());
-  if (end == std::string_view::npos) return {};
-  return unescapeXml(xml.substr(start + open.size(), end - start - open.size()));
+
+// Listings and multipart replies have a single result element. Walk balanced elements
+// instead of searching for success fragments. Return scalar fields only
+// at their specified depth, so a nested Key cannot confirm another upload.
+std::string_view trimXml(std::string_view value) {
+  constexpr auto space = " \n\r\t";
+  const auto first = value.find_first_not_of(space);
+  if (first == value.npos) return {};
+  return value.substr(first, value.find_last_not_of(space) - first + 1);
 }
+
+template <typename Visit>
+void readResult(std::string_view xml, std::string_view root, Visit visit) {
+  xml = trimXml(xml);
+  if (xml.starts_with("<?xml ")) {
+    auto end = xml.find("?>");
+    requireStorage(end != xml.npos, "incomplete XML declaration");
+    xml = trimXml(xml.substr(end + 2));
+  }
+  auto scalar = [](std::string_view tag) {
+    return tag == "Key" || tag == "ETag" || tag == "UploadId" || tag == "Initiated" ||
+        tag == "IsTruncated" || tag == "NextKeyMarker" || tag == "NextUploadIdMarker" ||
+        tag == "LastModified" || tag == "Size" || tag == "Prefix" || tag == "KeyCount" ||
+        tag == "NextContinuationToken" || tag == "EncodingType" || tag == "Code" ||
+        tag == "StartAfter" || tag == "ContinuationToken" || tag == "Delimiter" ||
+        tag == "KeyMarker" || tag == "UploadIdMarker" || tag == "MaxKeys" ||
+        tag == "Marker" || tag == "NextMarker" || tag == "Name" || tag == "Bucket";
+  };
+  std::vector<std::string_view> path;
+  bool done = false;
+  while (!xml.empty()) {
+    auto start = xml.find('<');
+    auto end = xml.find('>', start);
+    requireStorage(!done && end != xml.npos, "invalid object store result");
+    auto text = xml.substr(0, start);
+    auto tag = xml.substr(start + 1, end - start - 1);
+    requireStorage(!tag.empty() && tag.find_first_not_of(" \t\r\n") == 0, "invalid result tag");
+    tag = trimXml(tag);
+    xml.remove_prefix(end + 1);
+    if (tag.starts_with('/')) {
+      tag.remove_prefix(1);
+      requireStorage(!path.empty() && tag == path.back(), "mismatched result element");
+      path.pop_back();
+      if (path.empty()) {
+        requireStorage(trimXml(text).empty(), "unexpected result text");
+        done = true;
+        xml = trimXml(xml);
+      } else {
+        visit(path.size(), path.back(), tag, text);
+      }
+    } else {
+      requireStorage(trimXml(text).empty(), "unexpected object store result text");
+      bool empty = tag.ends_with('/');
+      if (empty) tag = trimXml(tag.substr(0, tag.size() - 1));
+      auto name = tag.substr(0, tag.find_first_of(" \t\r\n"));
+      auto attrs = trimXml(tag.substr(name.size()));
+      requireStorage(!name.empty() && std::all_of(name.begin(), name.end(), [](unsigned char c) {
+        return std::isalnum(c) || c == '-' || c == '_';
+      }) && (path.empty() ? name == root && !empty : name != root && name != "Error"),
+          "unexpected result element");
+      // The S3 result may carry its default namespace.
+      if (!attrs.empty()) {
+        requireStorage(attrs.starts_with("xmlns=") && attrs.size() >= 8 &&
+            (attrs[6] == '"' || attrs[6] == '\'') && attrs.find(attrs[6], 7) == attrs.size() - 1 &&
+            !attrs.contains('<'), "unexpected result attributes");
+        unescapeXml(attrs.substr(7, attrs.size() - 8));  // Validate references inside xmlns too.
+      }
+      requireStorage(path.empty() || !scalar(path.back()), "child inside a scalar result");
+      if (name == "Upload" || name == "Contents" || name == "CommonPrefixes" || name == "IsTruncated" ||
+          name == "NextContinuationToken" || name == "NextKeyMarker" || name == "NextUploadIdMarker")
+        requireStorage(path.size() == 1, "nested listing entry");
+      requireStorage(name != "EncodingType", "unexpected encoded names");
+      if (empty) visit(path.size(), path.back(), name, std::string_view{});
+      else path.push_back(name);
+    }
+  }
+  requireStorage(done, "incomplete object store result");
+}
+
+void takeField(std::string& field, std::string_view text) {
+  requireStorage(field.empty() && !text.empty(), "duplicate or empty result field");
+  field = unescapeXml(text);
+}
+
+// Some stores omit request echoes. If supplied, each must identify
+// the requested bucket and range, even on an empty last page.
+struct ResponseEchoes {
+  std::set<std::string_view> seen;
+
+  void check(std::string_view field, std::string_view text, std::string_view expected) {
+    requireStorage(seen.insert(field).second && unescapeXml(text) == expected,
+        "store response contradicts request");
+  }
+};
+
+std::string uploadResult(const ObjectResponse& response, std::string_view root,
+    const std::string& bucket, const std::string& key, std::string_view field) {
+  std::string found, value;
+  ResponseEchoes echoes;
+  try {
+    readResult(response.bytes, root, [&](size_t depth, auto, auto name, auto text) {
+      if (depth != 1) return;
+      if (name == "Bucket") echoes.check(name, text, bucket);
+      if (name == "Key") takeField(found, text);
+      if (name == field) takeField(value, text);
+    });
+    requireStorage(found == key && !trimXml(value).empty(), "missing multipart result fields");
+  } catch (kj::Exception& error) {
+    markWriteOutcomeUnknown(error);
+    throw;
+  }
+  return value;
+}
+
+// The key codec decides which two leading segments identify a data
+// namespace. The rest of a listed name can be opaque to this client.
+size_t listedNamespace(std::string_view key) {
+  auto first = key.find('/');
+  auto last = first == key.npos ? key.npos : key.find('/', first + 1);
+  KJ_REQUIRE(last != key.npos && state::parseDataPrefix(key.substr(0, last + 1)).has_value(),
+      "invalid listed data namespace");
+  return last;
+}
+
+// Preserve empty segments and literal percent escapes. In particular the
+// exact slash-terminated prefix can itself be a zero-byte directory marker.
+std::string listedSuffix(std::string_view rest) {
+  std::string result;
+  for (;;) {
+    auto slash = rest.find('/');
+    auto part = rest.substr(0, slash);
+    // Only the suffix of an already listed key uses this path. Keep
+    // dot segments distinct from navigation and from literal "%2E".
+    result.push_back('/');
+    if (part == ".") result += "%2E";
+    else if (part == "..") result += "%2E%2E";
+    else result += encode(std::string(part));
+    if (slash == std::string_view::npos) return result;
+    rest.remove_prefix(slash + 1);
+  }
+}
+
 // An error answer's code (<Error><Code>NoSuchBucket</Code>...): what a diagnostic may name, never the rest of it
 // (a signature mismatch echoes the canonical request, with the access key's id).
 std::string errorCode(const std::string& body) {
-  auto code = element(body, "Code");
+  std::string code;
+  try {
+    readResult(body, "Error", [&](size_t depth, auto, auto name, auto text) {
+      if (name == "Code") {
+        requireStorage(depth == 1, "misplaced error code");
+        takeField(code, text);
+      } else {
+        unescapeXml(text);  // Malformed error answers cannot settle an operation.
+      }
+    });
+  } catch (const kj::Exception&) {
+    return {};
+  }
   if (code.size() > 64 || !std::all_of(code.begin(), code.end(), [](unsigned char c) { return std::isalnum(c); })) return {};
   return code;
 }
@@ -218,6 +381,16 @@ kj::StringPtr requestFailureCategory(const kj::Exception& error) {
 
 bool transientStoreStatus(unsigned status) {
   return status == 500 || status == 502 || status == 503 || status == 504;
+}
+
+[[noreturn]] void mutationFailure(const char* prefix, const ObjectResponse& response) {
+  try {
+    failHttp(prefix, response);
+  } catch (kj::Exception& error) {
+    if (transientStoreStatus(response.status) || (response.status >= 200 && response.status < 300))
+      markWriteOutcomeUnknown(error);
+    throw;
+  }
 }
 
 bool retryableWrite503(const ObjectResponse& response) {
@@ -283,6 +456,43 @@ std::string objectSha256(const std::string& bytes) {
   unsigned char digest[SHA256_DIGEST_LENGTH];
   SHA256(reinterpret_cast<const unsigned char*>(bytes.data()), bytes.size(), digest);
   return hex(digest, sizeof(digest));
+}
+
+void ListingProgress::remember(std::string_view value) {
+  // Preserve list()'s bound of 100,000 pages, including the final page.
+  // Store one fixed-size digest per continuation, never whole pages or
+  // arbitrary-length tokens. A collision fails the scan conservatively.
+  std::array<unsigned char, SHA256_DIGEST_LENGTH> digest;
+  SHA256(reinterpret_cast<const unsigned char*>(value.data()), value.size(), digest.data());
+  // Incremental scans release pages but still retain cycle evidence.
+  // Give them a separate 4 MiB digest budget (excluding set overhead).
+  auto limit = scope == Scope::BULK ? 99999u : 131072u;
+  requireStorage(seen.size() < limit, "object listing does not end");
+  requireStorage(seen.insert(digest).second, "object listing repeats a cursor");
+}
+
+void ListingProgress::advance(std::string_view nextToken) {
+  auto prior = std::exchange(mode, CLOSED);
+  requireStorage(prior == START || prior == OBJECTS, "invalid object listing progress");
+  if (nextToken.empty()) return;
+  remember(nextToken);
+  mode = OBJECTS;
+}
+
+void ListingProgress::advance(std::string_view nextKeyMarker, std::string_view nextUploadIdMarker) {
+  auto prior = std::exchange(mode, CLOSED);
+  requireStorage((prior == START || prior == MULTIPART) && nextKeyMarker.empty() == nextUploadIdMarker.empty(),
+      "invalid multipart listing progress");
+  if (nextKeyMarker.empty()) return;
+  requireStorage(nextKeyMarker >= lastKey, "multipart listing key moved backwards");
+  // IDs within one key follow initiation time. Their byte order is immaterial.
+  if (nextKeyMarker != lastKey) {
+    lastKey = nextKeyMarker;
+  }
+  auto marker = std::to_string(nextKeyMarker.size()) + ":" + std::string(nextKeyMarker);
+  marker += nextUploadIdMarker;
+  remember(marker);
+  mode = MULTIPART;
 }
 
 uint64_t httpDateUnixMs(std::string_view text) {
@@ -373,6 +583,7 @@ ObjectStore::ObjectStore(ObjectStoreConfig config, kj::Network& network, kj::Tim
   hashHeader = builder.add("x-amz-content-sha256");
   authorizationHeader = builder.add("authorization");
   ifNoneMatchHeader = builder.add("If-None-Match");
+  ifMatchHeader = builder.add("If-Match");
   etagHeader = builder.add("ETag");
   lastModifiedHeader = builder.add("Last-Modified");
   table = builder.build();
@@ -473,7 +684,12 @@ kj::Promise<ObjectResponse> ObjectStore::send(Call call, kj::Maybe<kj::TimePoint
       if (error.getType() != kj::Exception::Type::OVERLOADED) ++statistics.failures;
       if (expired(timer, deadline) && lastTransient && error.getDetail(S3_HTTP_DETAIL) == kj::none)
         co_return std::move(*lastTransient);
-      if (!read || retriedTransport || expired(timer, deadline)) kj::throwFatalException(sanitized(error));
+      if (!read || retriedTransport || expired(timer, deadline)) {
+        auto clean = sanitized(error);
+        if ((!call.query.empty() || !call.encodedSuffix.empty()) && error.getDetail(S3_WRITE_STARTED_DETAIL) != kj::none)
+          markWriteOutcomeUnknown(clean);
+        kj::throwFatalException(kj::mv(clean));
+      }
       retriedTransport = true;
       fresh = true;
       ++statistics.retries;
@@ -584,12 +800,19 @@ kj::Promise<ObjectResponse> ObjectStore::exchange(const Call& call, kj::Maybe<kj
   }
 
   const std::string host = settings.endpoint.substr(7);
-  const std::string path = '/' + settings.bucket + (key.empty() ? "" : '/' + key);
+  std::string path = '/' + settings.bucket + (key.empty() ? "" : '/' + key);
+  path += call.encodedSuffix;
   const std::string payloadHash = call.payloadSha256.empty() ? objectSha256(bytes) : call.payloadSha256;
   kj::HttpHeaders headers(*table);
   headers.setPtr(kj::HttpHeaderId::HOST, host.c_str());
   if (call.ifNoneMatch) headers.setPtr(ifNoneMatchHeader, "*");
   if (!call.ifNoneMatchTag.empty()) headers.setPtr(ifNoneMatchHeader, call.ifNoneMatchTag.c_str());
+  std::string range;
+  if (!call.ifMatchTag.empty()) {
+    range = "bytes=" + std::to_string(call.rangeStart) + "-" + std::to_string(call.rangeEnd);
+    headers.setPtr(kj::HttpHeaderId::RANGE, range.c_str());
+    headers.setPtr(ifMatchHeader, call.ifMatchTag.c_str());
+  }
   std::string timestamp, authorization;
   // The query in canonical order (names and values encoded, sorted by name): the signature covers it.
   std::vector<std::pair<std::string, std::string>> parameters;
@@ -729,6 +952,17 @@ kj::Promise<ObjectResponse> ObjectStore::exchange(const Call& call, kj::Maybe<kj
       std::transform(tokens.begin(), tokens.end(), tokens.begin(), [](unsigned char c) { return std::tolower(c); });
       closeAnswer = tokens.find("close") != std::string::npos;
     }
+    if (!range.empty() && response.statusCode == 206) {
+      auto value = KJ_REQUIRE_NONNULL(response.headers->get(kj::HttpHeaderId::CONTENT_RANGE));
+      std::string_view actual(value.begin(), value.size());
+      const auto expected = "bytes " + range.substr(6) + "/";
+      KJ_REQUIRE(actual.starts_with(expected), "wrong Content-Range");
+      actual.remove_prefix(expected.size());
+      uint64_t length = 0;
+      auto parsed = std::from_chars(actual.data(), actual.data() + actual.size(), length);
+      KJ_REQUIRE(parsed.ec == std::errc{} && parsed.ptr == actual.data() + actual.size() &&
+          length > call.rangeEnd, "invalid Content-Range size");
+    }
     if (call.headLength != nullptr) {
       *call.headLength = std::nullopt;
       KJ_IF_SOME(value, response.headers->get(kj::HttpHeaderId::CONTENT_LENGTH)) {
@@ -756,9 +990,10 @@ kj::Promise<ObjectResponse> ObjectStore::exchange(const Call& call, kj::Maybe<kj
     failure = kj::getCaughtExceptionAsKj();
   }
   KJ_IF_SOME(error, failure) {
-    // Connection setup failed before this block. Once a PUT has been sent, a lost answer
+    // Connection setup failed before this block. Once a mutation has been sent, a lost answer
     // can hide an applied write; an explicit non-transient refusal cannot.
-    if (write && (result.status == 0 || result.status == 200 || transientStoreStatus(result.status))) {
+    if ((write || method == kj::HttpMethod::DELETE) &&
+        (result.status == 0 || (result.status >= 200 && result.status < 300) || transientStoreStatus(result.status))) {
       error.setDetail(S3_WRITE_STARTED_DETAIL, kj::heapArray<kj::byte>(0));
     }
     // A connection can fail partway through the response body. Keep the status already received.
@@ -799,6 +1034,195 @@ kj::Promise<std::optional<uint64_t>> ObjectStore::headSize(std::string key) {
   requireStorage(length.has_value(), "object HEAD did not provide a valid Content-Length");
   co_return length;
 }
+kj::Promise<std::optional<ListedObject>> ObjectStore::headObject(std::string key) {
+  KJ_REQUIRE(settings.backend == "s3" && !key.empty(), "object metadata requires an S3 key");
+  std::optional<uint64_t> length;
+  Call call{kj::HttpMethod::HEAD, key, ""};
+  call.headLength = &length;
+  auto response = co_await send(std::move(call));
+  if (response.status == 404) {
+    // HEAD has no error body. A missing bucket gives the same status.
+    // Only a successful exact-prefix listing can establish absence.
+    auto page = co_await listPage(key, 1);
+    requireStorage(page.objects.empty() ? page.nextToken.empty() : page.objects.front().key != key,
+        "object appeared during metadata lookup");
+    co_return std::nullopt;
+  }
+  if (response.status != 200) failHttp("object HEAD failed: ", response);
+  requireStorage(length.has_value() && strongETag(response.etag), "missing object size or strong ETag");
+  co_return ListedObject{std::move(key), response.lastModifiedUnixMs, std::move(response.etag),
+      *length, response.dateUnixMs};
+}
+
+kj::Promise<ObjectResponse> ObjectStore::getRange(
+    std::string key, uint64_t offset, uint64_t size, std::string etag) {
+  KJ_REQUIRE(settings.backend == "s3" && !key.empty() && strongETag(etag), "range needs a strong ETag");
+  KJ_REQUIRE(size > 0 && size <= 64 * 1024 * 1024 && offset <= UINT64_MAX - size, "invalid object range");
+  Call call{kj::HttpMethod::GET, std::move(key), ""};
+  call.rangeStart = offset;
+  call.rangeEnd = offset + size - 1;
+  call.ifMatchTag = etag;
+  auto response = co_await send(std::move(call));
+  if (response.status != 206) failHttp("object range failed: ", response);
+  requireStorage(response.etag == etag && response.bytes.size() == size, "object changed or range incomplete");
+  co_return response;
+}
+
+kj::Promise<CreateResult> ObjectStore::createOnce(std::string key, std::string bytes) {
+  KJ_REQUIRE(settings.backend == "s3" && stateKey(key, false), "expected S3 state key");
+  Call call{kj::HttpMethod::PUT, std::move(key), std::move(bytes), true, {}, true};
+  // Unlike create(), do not replay even after a failed read-back. The
+  // caller owns the lease and must decide whether another request may go out.
+  ++statistics.requests;
+  ObjectResponse response{};
+  try {
+    response = co_await exchange(call, kj::none);
+  } catch (...) {
+    auto cause = kj::getCaughtExceptionAsKj();
+    if (cause.getType() != kj::Exception::Type::OVERLOADED) ++statistics.failures;
+    auto error = sanitized(cause);
+    if (cause.getDetail(S3_WRITE_STARTED_DETAIL) != kj::none) markWriteOutcomeUnknown(error);
+    kj::throwFatalException(kj::mv(error));
+  }
+  if ((response.status == 200 && !trimXml(response.bytes).empty()) ||
+      (response.status != 200 && response.status != 409 && response.status != 412))
+    mutationFailure("object create failed: ", response);
+  co_return CreateResult{response.status == 200, response.status, response.dateUnixMs};
+}
+
+kj::Promise<std::string> ObjectStore::beginMultipart(std::string key) {
+  KJ_REQUIRE(settings.backend == "s3" && stateKey(key, false), "expected S3 state key");
+  Call call{kj::HttpMethod::POST, key, "", true, {{"uploads", ""}}};
+  auto response = co_await send(std::move(call));
+  if (response.status != 200) mutationFailure("multipart initiation failed: ", response);
+  co_return uploadResult(response, "InitiateMultipartUploadResult", settings.bucket, key, "UploadId");
+}
+
+kj::Promise<std::string> ObjectStore::uploadPart(
+    std::string key, std::string uploadId, uint32_t number, std::string bytes) {
+  KJ_REQUIRE(settings.backend == "s3" && stateKey(key, false) && !uploadId.empty(), "expected S3 upload");
+  KJ_REQUIRE(number > 0 && number <= 10000, "invalid part number");
+  Call call{kj::HttpMethod::PUT, std::move(key), std::move(bytes), true,
+      {{"partNumber", std::to_string(number)}, {"uploadId", std::move(uploadId)}}};
+  auto response = co_await send(std::move(call));
+  if (response.status != 200 || !trimXml(response.bytes).empty() || !strongETag(response.etag))
+    mutationFailure("multipart part failed: ", response);
+  co_return std::move(response.etag);
+}
+
+kj::Promise<void> ObjectStore::completeMultipart(
+    std::string key, std::string uploadId, std::vector<std::string> etags) {
+  KJ_REQUIRE(settings.backend == "s3" && stateKey(key, false) && !uploadId.empty(), "expected S3 upload");
+  KJ_REQUIRE(!etags.empty() && etags.size() <= 10000, "invalid part count");
+  std::string xml = "<CompleteMultipartUpload>";
+  for (size_t i = 0; i < etags.size(); ++i) {
+    KJ_REQUIRE(strongETag(etags[i]), "expected part ETag");
+    xml += "<Part><PartNumber>" + std::to_string(i + 1) + "</PartNumber><ETag>";
+    for (char c : etags[i]) {
+      if (c == '&') xml += "&amp;";
+      else if (c == '<') xml += "&lt;";
+      else if (c == '>') xml += "&gt;";
+      else xml += c;
+    }
+    xml += "</ETag></Part>";
+  }
+  xml += "</CompleteMultipartUpload>";
+  Call call{kj::HttpMethod::POST, key, std::move(xml), true, {{"uploadId", std::move(uploadId)}}};
+  call.ifNoneMatch = true;
+  auto response = co_await send(std::move(call));
+  if (response.status == 409 || response.status == 412) {
+    // Neither answer confirms this upload. The caller must probe the key.
+    auto error = storageFailure(kj::Exception::Type::FAILED, kj::str("multipart create conflict"));
+    error.setDetail(WRITE_CONFLICT_DETAIL, kj::heapArray<kj::byte>(0));
+    setHttpFailure(error, response.status, errorCode(response.bytes));
+    kj::throwFatalException(kj::mv(error));
+  }
+  if (response.status != 200) mutationFailure("multipart completion failed: ", response);
+  // S3 can send 200 before finalizing, followed by an XML error.
+  uploadResult(response, "CompleteMultipartUploadResult", settings.bucket, key, "ETag");
+}
+
+kj::Promise<bool> ObjectStore::abortMultipart(std::string key, std::string uploadId) {
+  KJ_REQUIRE(settings.backend == "s3" && !uploadId.empty(), "expected S3 upload");
+  std::string suffix;
+  if (!stateKey(key, false)) {
+    // Purge can receive a future name from multipart discovery. Validate
+    // its state directory, then encode the remainder just like a listed DELETE.
+    auto slash = listedNamespace(key);
+    suffix = listedSuffix(std::string_view(key).substr(slash + 1));
+    key.resize(slash);
+  }
+  Call call{kj::HttpMethod::DELETE, std::move(key), "", true, {{"uploadId", std::move(uploadId)}}};
+  call.encodedSuffix = std::move(suffix);
+  auto response = co_await send(std::move(call));
+  if (response.status == 404 && errorCode(response.bytes) == "NoSuchUpload") co_return false;
+  if (response.status != 204) mutationFailure("multipart abort failed: ", response);
+  co_return true;
+}
+
+kj::Promise<MultipartPage> ObjectStore::listMultipartPage(
+    std::string prefix, std::string keyMarker, std::string uploadIdMarker) {
+  KJ_REQUIRE(settings.backend == "s3" && stateKey(prefix, true), "expected S3 state prefix");
+  KJ_REQUIRE(keyMarker.empty() == uploadIdMarker.empty() && (keyMarker.empty() || keyMarker.starts_with(prefix)),
+      "multipart listing requires both markers within the prefix");
+  Call call{kj::HttpMethod::GET, "", "", true, {{"uploads", ""}, {"prefix", prefix}}};
+  if (!keyMarker.empty()) {
+    call.query.emplace_back("key-marker", keyMarker);
+    call.query.emplace_back("upload-id-marker", uploadIdMarker);
+  }
+  auto response = co_await send(std::move(call));
+  if (response.status != 200) failHttp("multipart listing failed: ", response);
+  MultipartPage page{};
+  page.dateUnixMs = response.dateUnixMs;
+  MultipartUpload item{};
+  std::string truncated, initiated;
+  std::set<std::string> ids;
+  ResponseEchoes echoes;
+  readResult(response.bytes, "ListMultipartUploadsResult", [&](size_t depth, auto parent, auto name, auto text) {
+    if (depth == 2 && parent == "Upload") {
+      if (name == "Key") takeField(item.key, text);
+      if (name == "UploadId") takeField(item.uploadId, text);
+      if (name == "Initiated") takeField(initiated, text);
+    } else if (depth == 1) {
+      if (name == "IsTruncated") takeField(truncated, text);
+      requireStorage(name != "CommonPrefixes", "grouped multipart listing without a delimiter");
+      if (name == "Prefix") echoes.check(name, text, prefix);
+      if (name == "Bucket") echoes.check(name, text, settings.bucket);
+      if (name == "Delimiter") echoes.check(name, text, "");
+      if (name == "KeyMarker") echoes.check(name, text, keyMarker);
+      if (name == "UploadIdMarker") echoes.check(name, text, uploadIdMarker);
+      if (name == "NextKeyMarker" && !text.empty()) takeField(page.nextKey, text);
+      if (name == "NextUploadIdMarker" && !text.empty()) takeField(page.nextUploadId, text);
+      if (name != "Upload") return;
+      item.initiatedUnixMs = isoTimeUnixMs(initiated);
+      requireStorage(page.uploads.size() < 1000 && item.key.starts_with(prefix) && item.key >= keyMarker &&
+          !item.uploadId.empty() && item.initiatedUnixMs &&
+          (item.key != keyMarker || item.uploadId != uploadIdMarker), "invalid multipart entry");
+      if (!page.uploads.empty()) {
+        const auto& last = page.uploads.back();
+        requireStorage(last.key < item.key ||
+            (last.key == item.key && last.initiatedUnixMs <= item.initiatedUnixMs), "unordered multipart entry");
+        if (last.key != item.key) ids.clear();
+      }
+      requireStorage(ids.insert(item.uploadId).second, "duplicate multipart upload");
+      page.uploads.push_back(std::move(item));
+      item = {};
+      initiated.clear();
+    }
+  });
+  requireStorage(truncated == "true" || truncated == "false", "incomplete multipart listing");
+  if (truncated == "true") {
+    requireStorage(page.nextKey.starts_with(prefix) && !page.nextUploadId.empty() &&
+        page.nextKey >= keyMarker && (page.nextKey != keyMarker || page.nextUploadId != uploadIdMarker) &&
+        !page.uploads.empty() && page.nextKey == page.uploads.back().key &&
+        page.nextUploadId == page.uploads.back().uploadId, "invalid multipart continuation");
+  } else {
+    page.nextKey.clear();
+    page.nextUploadId.clear();
+  }
+  co_return page;
+}
+
 kj::Promise<ObjectResponse> ObjectStore::put(std::string key, std::string bytes, ObjectStoreLane lane) {
   Call call{kj::HttpMethod::PUT, std::move(key), std::move(bytes), true};
   call.lane = lane;
@@ -921,64 +1345,22 @@ kj::Promise<CreateResult> ObjectStore::create(std::string key, std::string bytes
 }
 
 kj::Promise<bool> ObjectStore::hasAny(std::string prefix) {
-  KJ_REQUIRE(settings.backend == "s3", "the object directory backend keeps no cluster state");
-  KJ_REQUIRE(!prefix.empty() && stateKey(prefix, true), "an existence listing needs an explicit valid prefix");
-  Call call{kj::HttpMethod::GET, "", "", true,
-      {{"list-type", "2"}, {"max-keys", "1"}, {"prefix", prefix}}};
-  const auto response = co_await send(std::move(call));
-  if (response.status != 200) failHttp("object existence listing failed: ", response);
-  const std::string_view xml(response.bytes);
-  requireStorage(xml.find("<ListBucketResult") != std::string_view::npos, "object listing answer is not a listing");
-  const auto contents = xml.find("<Contents>");
-  if (contents != std::string_view::npos) {
-    const auto end = xml.find("</Contents>", contents);
-    requireStorage(end != std::string_view::npos, "object listing answer is cut short");
-    const auto key = element(xml.substr(contents, end - contents), "Key");
-    requireStorage(!key.empty() && key.starts_with(prefix), "object listing entry is outside its prefix");
-    co_return true;
-  }
-  requireStorage(element(xml, "IsTruncated") == "false", "empty existence listing is incomplete");
-  co_return false;
+  auto page = co_await listPage(std::move(prefix), 1);
+  requireStorage(!page.objects.empty() || page.nextToken.empty(), "empty existence listing is incomplete");
+  co_return !page.objects.empty();
 }
 
 kj::Promise<ObjectListing> ObjectStore::list(std::string prefix, uint32_t maxKeys) {
-  KJ_REQUIRE(settings.backend == "s3", "the object directory backend keeps no cluster state");
-  KJ_REQUIRE(stateKey(prefix, true), "invalid object prefix");
-  KJ_REQUIRE(maxKeys >= 1 && maxKeys <= 1000, "a listing page holds 1 to 1000 keys");
   ObjectListing listing;
+  ListingProgress progress;
   std::string token;
-  while (true) {
-    Call call{kj::HttpMethod::GET, "", "", true,
-        {{"list-type", "2"}, {"max-keys", std::to_string(maxKeys)}, {"prefix", prefix}}};
-    if (!token.empty()) call.query.emplace_back("continuation-token", token);
-    auto response = co_await send(std::move(call));
-    if (response.status != 200) failHttp("object listing failed: ", response);
-    const std::string_view xml(response.bytes);
-    requireStorage(xml.find("<ListBucketResult") != std::string_view::npos, "object listing answer is not a listing");
-    if (++listing.pages == 1) listing.dateUnixMs = response.dateUnixMs;
-    for (size_t at = xml.find("<Contents>"); at != std::string_view::npos; at = xml.find("<Contents>", at)) {
-      const auto end = xml.find("</Contents>", at);
-      requireStorage(end != std::string_view::npos, "object listing answer is cut short");
-      const auto block = xml.substr(at, end - at);
-      ListedObject object;
-      object.key = element(block, "Key");
-      object.lastModifiedUnixMs = isoTimeUnixMs(element(block, "LastModified"));
-      object.etag = element(block, "ETag");
-      if (object.etag.size() >= 2 && object.etag.front() == '"' && object.etag.back() == '"')
-        object.etag = object.etag.substr(1, object.etag.size() - 2);
-      const auto size = element(block, "Size");
-      object.size = size.empty() ? 0 : std::strtoull(size.c_str(), nullptr, 10);
-      object.pageDateUnixMs = response.dateUnixMs;
-      requireStorage(object.key.starts_with(prefix) && object.lastModifiedUnixMs > 0,
-          "object listing entry without a key under the prefix or a LastModified");
-      listing.objects.push_back(std::move(object));
-      at = end;
-    }
-    if (element(xml, "IsTruncated") != "true") break;
-    token = element(xml, "NextContinuationToken");
-    requireStorage(!token.empty(), "object listing is truncated without a continuation token");
-    requireStorage(listing.pages < 100000, "object listing does not end");
-  }
+  do {
+    auto page = co_await listPage(prefix, maxKeys, token);
+    progress.advance(page.nextToken);
+    if (++listing.pages == 1) listing.dateUnixMs = page.dateUnixMs;
+    for (auto& object : page.objects) listing.objects.push_back(std::move(object));
+    token = std::move(page.nextToken);
+  } while (!token.empty());
   co_return listing;
 }
 
@@ -997,39 +1379,67 @@ kj::Promise<ObjectListingPage> ObjectStore::listPage(std::string prefix, uint32_
   if (!delimiter.empty()) call.query.emplace_back("delimiter", delimiter);
   auto response = co_await send(std::move(call));
   if (response.status != 200) failHttp("object page listing failed: ", response);
-  const std::string_view xml(response.bytes);
-  requireStorage(xml.find("<ListBucketResult") != std::string_view::npos, "object page answer is not a listing");
-  ObjectListingPage page;page.dateUnixMs = response.dateUnixMs;
-  for (size_t at = xml.find("<Contents>"); at != std::string_view::npos; at = xml.find("<Contents>", at)) {
-    const auto end = xml.find("</Contents>", at);
-    requireStorage(end != std::string_view::npos, "object page is cut short");
-    const auto block = xml.substr(at, end - at);
-    ListedObject object;
-    object.key = element(block, "Key");object.lastModifiedUnixMs = isoTimeUnixMs(element(block, "LastModified"));
-    object.etag = element(block, "ETag");
-    if (object.etag.size() >= 2 && object.etag.front() == '"' && object.etag.back() == '"')
-      object.etag = object.etag.substr(1, object.etag.size() - 2);
-    const auto size = element(block, "Size");object.size = size.empty() ? 0 : std::strtoull(size.c_str(), nullptr, 10);
-    object.pageDateUnixMs = response.dateUnixMs;
-    requireStorage(object.key.starts_with(prefix) && object.key > startAfter && object.lastModifiedUnixMs > 0,
-        "object page entry is outside its requested range or has no modification time");
-    page.objects.push_back(std::move(object));at = end;
-  }
-  for (size_t at = xml.find("<CommonPrefixes>"); at != std::string_view::npos; at = xml.find("<CommonPrefixes>", at)) {
-    const auto end = xml.find("</CommonPrefixes>", at);
-    requireStorage(end != std::string_view::npos, "object page prefix is cut short");
-    auto group = element(xml.substr(at, end - at), "Prefix");
-    requireStorage(!delimiter.empty() && group.starts_with(prefix) && group > startAfter && group.ends_with(delimiter),
-        "object page group is outside its prefix");
-    page.commonPrefixes.push_back(std::move(group));at = end;
-  }
-  const auto truncated = element(xml, "IsTruncated");
+  ObjectListingPage page{};
+  page.dateUnixMs = response.dateUnixMs;
+  ListedObject item{};
+  std::string modified, size, group, truncated, count, limit;
+  ResponseEchoes echoes;
+  auto number = [](const std::string& value) {
+    uint64_t result;
+    auto parsed = std::from_chars(value.data(), value.data() + value.size(), result);
+    requireStorage(parsed.ec == std::errc{} && parsed.ptr == value.data() + value.size(),
+        "invalid object listing number");
+    return result;
+  };
+  readResult(response.bytes, "ListBucketResult", [&](size_t depth, auto parent, auto name, auto text) {
+    if (depth == 2 && parent == "Contents") {
+      if (name == "Key") takeField(item.key, text);
+      if (name == "LastModified") takeField(modified, text);
+      if (name == "ETag") takeField(item.etag, text);
+      if (name == "Size") takeField(size, text);
+    } else if (depth == 2 && parent == "CommonPrefixes" && name == "Prefix") {
+      takeField(group, text);
+    } else if (depth == 1) {
+      if (name == "IsTruncated") takeField(truncated, text);
+      if (name == "Prefix") echoes.check(name, text, prefix);
+      if (name == "Name") echoes.check(name, text, settings.bucket);
+      // ListObjects V1 uses the same root. A V1 marker can exclude the
+      // exact key whose absence this V2 request was supposed to confirm.
+      if (name == "Marker" || name == "NextMarker") echoes.check(name, text, "");
+      if (name == "StartAfter") echoes.check(name, text, startAfter);
+      if (name == "ContinuationToken") echoes.check(name, text, token);
+      if (name == "Delimiter") echoes.check(name, text, delimiter);
+      if (name == "MaxKeys") takeField(limit, text);
+      if (name == "KeyCount") takeField(count, text);
+      if (name == "NextContinuationToken" && !text.empty()) takeField(page.nextToken, text);
+      if (name == "Contents") {
+        item.lastModifiedUnixMs = isoTimeUnixMs(modified);
+        item.pageDateUnixMs = page.dateUnixMs;
+        if (!size.empty()) item.size = number(size);
+        if (item.etag.size() >= 2 && item.etag.front() == '"' && item.etag.back() == '"')
+          item.etag = item.etag.substr(1, item.etag.size() - 2);
+        requireStorage(trimXml(text).empty() && item.key.starts_with(prefix) && item.key > startAfter &&
+            item.lastModifiedUnixMs && (page.objects.empty() || page.objects.back().key < item.key),
+            "invalid or unordered object page entry");
+        page.objects.push_back(std::move(item));
+        item = {};
+        size.clear();
+        modified.clear();
+      } else if (name == "CommonPrefixes") {
+        requireStorage(trimXml(text).empty() && !delimiter.empty() && group.starts_with(prefix) &&
+            group > startAfter && group.ends_with(delimiter), "object page group is outside its prefix");
+        page.commonPrefixes.push_back(std::move(group));
+        group.clear();
+      }
+      requireStorage(page.objects.size() + page.commonPrefixes.size() <= maxKeys, "object page exceeds its key limit");
+    }
+  });
+  requireStorage(limit.empty() || number(limit) == maxKeys, "inconsistent object page limit");
+  requireStorage(count.empty() || number(count) == page.objects.size() + page.commonPrefixes.size(),
+      "inconsistent object count");
   requireStorage(truncated == "true" || truncated == "false", "object page has no completeness flag");
-  if (truncated == "true") {
-    page.nextToken = element(xml, "NextContinuationToken");
-    requireStorage(!page.nextToken.empty() && page.nextToken != token, "object page has no advancing continuation token");
-  }
-  requireStorage(page.objects.size() + page.commonPrefixes.size() <= maxKeys, "object page exceeds its key limit");
+  requireStorage(truncated == "true" ? !page.nextToken.empty() && page.nextToken != token : page.nextToken.empty(),
+      "invalid object continuation");
   co_return page;
 }
 
@@ -1040,5 +1450,19 @@ kj::Promise<ObjectResponse> ObjectStore::remove(std::string key) {
   if (response.status != 204 && response.status != 200 && response.status != 404)
     failHttp("object DELETE failed: ", response);
   co_return response;
+}
+
+kj::Promise<void> ObjectStore::removeListed(std::string prefix, std::string listedKey) {
+  KJ_REQUIRE(settings.backend == "s3" && prefix.ends_with('/') && stateKey(prefix, true) &&
+      listedKey.starts_with(prefix), "expected a listed key in a data directory");
+  listedNamespace(prefix);
+  const auto suffix = std::string_view(listedKey).substr(prefix.size());
+  prefix.pop_back();
+  Call call{kj::HttpMethod::DELETE, std::move(prefix), ""};
+  call.encodedSuffix = listedSuffix(suffix);
+  auto response = co_await send(std::move(call));
+  if (response.status == 404 && errorCode(response.bytes) == "NoSuchKey") co_return;
+  if ((response.status != 204 && response.status != 200) || !trimXml(response.bytes).empty())
+    mutationFailure("listed object DELETE failed: ", response);
 }
 }  // namespace coworkerd

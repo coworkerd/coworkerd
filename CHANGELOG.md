@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- The Compose `storage` entrypoint now passes `-master.peers=none` to SeaweedFS,
+  enabling single-master fast resume so restarting the bundled object store
+  reopens S3 in a couple of seconds instead of waiting a 10–20 s Raft election
+  timeout. [#500](https://github.com/coworkerd/coworkerd/issues/500)
+
 ## 0.6.4 (2026-12-13)
 
 In 0.6.4 a node spreads requests, Worker calls and WebSocket traffic across its CPU cores: it starts one
