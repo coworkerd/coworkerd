@@ -81,7 +81,7 @@ void mixed(kj::WaitScope& wait) {
   old.legacy = {{"own", hour, 11, {{"routes", {3}}, {"b", {13}}}},
       {"peer", hour, 12, {{"routes", {7}}}}, {"peer", hour, 10, {{"routes", {1}}}},
       {"own", earlier, 1, {{"routes", {77}}}}};
-  recent.rows = {{id, 2, {5}}, {id, 1, {4}}, {id, 2, {5}},
+  recent.rows = {{id, 2, {5}}, {id, 2, {5}}, {id, 1, {4}},
       {{"own", earlier, "routes"}, 1, {90}}, {{"own", hour, "c"}, 1, {15}}};
   store.pages = {old, recent};
   for (int order = 0; order < 2; ++order) {
@@ -198,7 +198,10 @@ void storage() {
   bool invalid = false;
   try { view.refresh({"other", 8, true, {}}); } catch (const std::invalid_argument&) { invalid = true; }
   check(invalid, "tenant isolation");
-  view.refresh({"routes", 8, true, {{"own", true, {}}}});
+  view.refresh({"routes", 9, true, {{"q", true, {}}}});
+  view.refresh({"routes", 10, true, {{"q", false, OwnerSample{4, 20, 100}}}});
+  check(view.atCommit(1).complete && view.atCommit(1).bytes == 2, "permanent retirement");
+  view.refresh({"routes", 11, true, {{"own", true, {}}}});
   bool stopped = false;
   try { view.atCommit(1); } catch (const std::logic_error&) { stopped = true; }
   check(stopped, "retired self");
