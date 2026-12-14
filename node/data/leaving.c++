@@ -396,6 +396,18 @@ kj::Promise<void> runPermanentDeparture(LeavingIO& io, StopPlan plan) {
 
 }  // namespace
 
+std::optional<PartnerFence> LeavingIO::partnerFence(const TermRecord&) const {
+  return std::nullopt;
+}
+
+void LeavingIO::beginPartnerDrain(const TermRecord& term, PartnerFence) {
+  stopConfirming(term);
+}
+
+PartnerView LeavingIO::refreshPartners(const TermRecord&, const PartnerView& decision) const {
+  return decision;
+}
+
 std::optional<Member> LeavingIO::selfMember() const { return std::nullopt; }
 
 kj::Promise<bool> LeavingIO::isRetired(std::string) {
@@ -909,6 +921,7 @@ kj::Promise<PartnerSwitchResult> switchPartnersWithoutRelease(TermStore& store, 
   auto stillAuthorized = [&]() -> bool {
     if (!guards.leaseValid || !guards.leaseValid()) return false;
     if (!guards.locallyReleased || guards.locallyReleased()) return false;
+    if (store.fenced(nextTerm)) return false;
     return true;
   };
 
@@ -948,9 +961,11 @@ kj::Promise<PartnerSwitchResult> switchPartnersWithoutRelease(TermStore& store, 
 
   if (!co_await guards.isTermOpen(oldTerm.shard, oldTerm.number)) co_return out;
   if (!stillAuthorized()) co_return out;
-  if (co_await store.released(oldTerm.shard, oldTerm.number)) co_return out;
+  if ((co_await store.release(oldTerm.shard, oldTerm.number)).has_value()) co_return out;
   if (!stillAuthorized()) co_return out;
-  if (retryingOwnNext && co_await store.released(nextTerm.shard, nextTerm.number)) co_return out;
+  if (retryingOwnNext && (co_await store.release(nextTerm.shard, nextTerm.number)).has_value()) {
+    co_return out;
+  }
   if (!stillAuthorized()) co_return out;
 
   // 1. Stop confirming writes under the old term.
@@ -970,14 +985,29 @@ kj::Promise<PartnerSwitchResult> switchPartnersWithoutRelease(TermStore& store, 
   //    revalidation the VERY LAST asynchronous check right before createTerm(nextTerm)
   //    (followed only by synchronous lease/local-release check per §§4.1, 6.3).
   if (!retryingOwnNext) {
-    if (co_await store.released(oldTerm.shard, oldTerm.number)) co_return out;
+    if ((co_await store.release(oldTerm.shard, oldTerm.number)).has_value()) co_return out;
     if (!stillAuthorized()) co_return out;
     if (!co_await guards.revalidateProposal(nextTerm)) co_return out;
     if (!stillAuthorized()) co_return out;
-
-    const bool created = co_await store.createTerm(nextTerm);
+    if (!guards.expectedMembers.empty() &&
+        !(co_await store.membershipCurrent(nextTerm.shard, guards.expectedMembers))) {
+      co_return out;
+    }
     if (!stillAuthorized()) co_return out;
-    if (!created) {
+
+    const std::span<const Member> expectedSpan(guards.expectedMembers);
+    TermStore::CheckPartners partnerCheck = [&, cb = guards.checkPartners]() -> bool {
+      if (!stillAuthorized()) return false;
+      return !cb || cb();
+    };
+    const auto created = co_await store.createTerm(nextTerm,
+        std::optional<std::span<const Member>>(expectedSpan), std::move(partnerCheck));
+    if (!stillAuthorized()) co_return out;
+    if (created == TermStore::Creation::STALE_MEMBERSHIP ||
+        created == TermStore::Creation::STALE_PARTNERS) {
+      co_return out;
+    }
+    if (created != TermStore::Creation::MATCH) {
       // Occupied next term: recognize exact retry of our own proposal vs another
       // creator's nonce or a higher superseding term (§6.1).
       const auto winner = co_await store.latest(nextTerm.shard);
@@ -1004,7 +1034,7 @@ kj::Promise<PartnerSwitchResult> switchPartnersWithoutRelease(TermStore& store, 
   if (!stillAuthorized() || !finalLatest || !exactSameProposal(*finalLatest, nextTerm)) {
     co_return out;
   }
-  if (co_await store.released(nextTerm.shard, nextTerm.number)) co_return out;
+  if ((co_await store.release(nextTerm.shard, nextTerm.number)).has_value()) co_return out;
   if (!stillAuthorized()) co_return out;
 
   out.status = PartnerSwitchResult::OPEN;

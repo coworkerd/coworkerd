@@ -794,6 +794,18 @@ public:
     }
   }
 
+  std::optional<PartnerFence> partnerFence(const TermRecord&) const override {
+    return std::nullopt;
+  }
+
+  void beginPartnerDrain(const TermRecord& t, PartnerFence) override {
+    stopConfirming(t);
+  }
+
+  PartnerView refreshPartners(const TermRecord&, const PartnerView& decision) const override {
+    return decision;
+  }
+
   void stopConfirming(const TermRecord& t) override {
     ++stopCalls;
     fencedTerms.insert({t.shard.namespaceId, t.shard.number, t.number});
@@ -885,12 +897,29 @@ public:
     co_return bound->second;
   }
 
-  kj::Promise<bool> createTerm(TermRecord t) override {
+  kj::Promise<bool> membershipCurrent(Shard, std::span<const Member>) override {
+    co_return true;
+  }
+
+  kj::Promise<Creation> createTerm(TermRecord t, std::optional<std::span<const Member>> expected,
+      CheckPartners checkPartners) override {
     ++createTermCalls;
     timeline.push_back("createTerm:" + std::to_string(t.number));
+    if (checkPartners && !checkPartners()) {
+      co_return Creation::STALE_PARTNERS;
+    }
+    if (!expected) {
+      const auto it = bucket.terms.find({t.shard.namespaceId, t.shard.number});
+      if (it != bucket.terms.end()) {
+        if (const auto tit = it->second.find(t.number); tit != it->second.end() && tit->second == t) {
+          co_return Creation::MATCH;
+        }
+      }
+      co_return Creation::CONFLICT;
+    }
     const bool inserted = bucket.createTermOnce(t);
     if (onAfterCreateTerm) onAfterCreateTerm();
-    co_return inserted;
+    co_return inserted ? Creation::MATCH : Creation::CONFLICT;
   }
 
   kj::Promise<Start> createStart(Shard s, uint64_t term, Start desired) override {
@@ -906,7 +935,13 @@ public:
     co_return winner;
   }
 
-  kj::Promise<bool> released(Shard s, uint64_t term) override {
+  kj::Promise<std::optional<Start>> start(Shard s, uint64_t term) override {
+    const auto it = bucket.starts.find({s.namespaceId, s.number, term});
+    if (it == bucket.starts.end()) co_return std::nullopt;
+    co_return it->second;
+  }
+
+  kj::Promise<std::optional<Release>> release(Shard s, uint64_t term) override {
     ++releasedCalls;
     // Observe bucket state BEFORE delaying the reply (Item 5 & Item 6!).
     const bool wasReleased = bucket.isReleased(s, term);
@@ -916,7 +951,18 @@ public:
       heldReleasedReads.push_back(kj::mv(paf.fulfiller));
       co_await kj::mv(paf.promise);
     }
-    co_return wasReleased;
+    if (!wasReleased) co_return std::nullopt;
+    Member owner{};
+    if (const auto it = bucket.terms.find({s.namespaceId, s.number}); it != bucket.terms.end()) {
+      if (const auto tit = it->second.find(term); tit != it->second.end()) {
+        owner = tit->second.owner;
+      }
+    }
+    co_return Release{s, term, std::move(owner)};
+  }
+
+  bool fenced(const TermRecord&) const override {
+    return false;
   }
 
   kj::Promise<bool> declaredLost(std::string nodeId) override {
@@ -1028,7 +1074,8 @@ void testRestartProtectionDefaultDeadlineFenceAndPartneredRecovery(kj::WaitScope
 
     SwitchTermStoreFake store(bucket, timeline);
     const auto t4 = makeTerm(SHARD_1, 4, Member{"node-a", 2}, {"node-b"}, 1, "nonce-4", 3);
-    KJ_REQUIRE(store.createTerm(t4).wait(wait));
+    KJ_REQUIRE(store.createTerm(t4, std::span<const Member>{}, {}).wait(wait) ==
+        TermStore::Creation::MATCH);
 
     // §6.3 steps 3-4: Partner B durably fences term 3, publishes partner hints, uploads commits,
     // and answers with the affected (objectId, dbNum) databases BEFORE OPEN!
@@ -2969,7 +3016,8 @@ void testExhaustiveLifecycleInterleavingsDFS(kj::WaitScope& wait) {
     KJ_REQUIRE(!pA.poll(wait) && drainA.heldUploads.size() == 1);
 
     // B wins conditional storeB.createTerm(2) while A is mid-upload!
-    KJ_REQUIRE(storeB.createTerm(t2OfB).wait(wait), "B wins conditional createTerm(2)");
+    KJ_REQUIRE(storeB.createTerm(t2OfB, std::span<const Member>{}, {}).wait(wait) ==
+        TermStore::Creation::MATCH, "B wins conditional createTerm(2)");
 
     // Release A's upload -> A genuinely dispatches competing storeA.createTerm(2) and LOSES!
     drainA.releaseUploads();
@@ -2978,7 +3026,7 @@ void testExhaustiveLifecycleInterleavingsDFS(kj::WaitScope& wait) {
     KJ_REQUIRE(!bucket.isOpen(SHARD_1, 2));
 
     KJ_REQUIRE(recoverSoleHolder(procA, t1).wait(wait) == ReturnAction::RELEASED);
-    KJ_REQUIRE(storeB.released(SHARD_1, 1).wait(wait));
+    KJ_REQUIRE(storeB.release(SHARD_1, 1).wait(wait).has_value());
     KJ_REQUIRE(storeB.createStart(SHARD_1, 2, Start::OPEN).wait(wait) == Start::OPEN);
     KJ_REQUIRE(bucket.isOpen(SHARD_1, 2) && bucket.uploadedCommits.contains("sole-write-race-1"));
   }
@@ -3014,7 +3062,8 @@ void testExhaustiveLifecycleInterleavingsDFS(kj::WaitScope& wait) {
     KJ_REQUIRE(storeA.createTermCalls == 1 && storeA.heldCreateStarts.size() == 1);
 
     // §6.3 step 1 FIRST (createTerm 3), THEN step 2 (createStart 2 VOID)!
-    KJ_REQUIRE(storeB.createTerm(t3OfB).wait(wait));
+    KJ_REQUIRE(storeB.createTerm(t3OfB, std::span<const Member>{}, {}).wait(wait) ==
+        TermStore::Creation::MATCH);
     KJ_REQUIRE(storeB.createStart(SHARD_1, 2, Start::VOID).wait(wait) == Start::VOID);
 
     SwitchTermStoreFake::releaseAll(storeA.heldCreateStarts);
@@ -3022,7 +3071,7 @@ void testExhaustiveLifecycleInterleavingsDFS(kj::WaitScope& wait) {
     KJ_REQUIRE(bucket.isVoid(SHARD_1, 2) && !bucket.isOpen(SHARD_1, 2));
 
     KJ_REQUIRE(recoverSoleHolder(procA, t1).wait(wait) == ReturnAction::RELEASED);
-    KJ_REQUIRE(storeB.released(SHARD_1, 1).wait(wait));
+    KJ_REQUIRE(storeB.release(SHARD_1, 1).wait(wait).has_value());
     KJ_REQUIRE(storeB.createStart(SHARD_1, 3, Start::OPEN).wait(wait) == Start::OPEN);
     KJ_REQUIRE(bucket.isOpen(SHARD_1, 3) && bucket.uploadedCommits.contains("sole-write-race-2"));
   }
@@ -3063,12 +3112,13 @@ void testExhaustiveLifecycleInterleavingsDFS(kj::WaitScope& wait) {
     KJ_REQUIRE(procA.tryConfirmLocalWrite(t2OfA, "sole-write-after-open-t2"));
 
     // B supersedes term 2 in §6.3 order: createTerm(3) FIRST, then createStart(2, VOID) -> sees OPEN!
-    KJ_REQUIRE(storeB.createTerm(t3OfB).wait(wait));
+    KJ_REQUIRE(storeB.createTerm(t3OfB, std::span<const Member>{}, {}).wait(wait) ==
+        TermStore::Creation::MATCH);
     KJ_REQUIRE(storeB.createStart(SHARD_1, 2, Start::VOID).wait(wait) == Start::OPEN);
 
     // B recovers term 2 (A uploads "sole-write-after-open-t2" and releases term 2) -> B opens term 3!
     KJ_REQUIRE(recoverSoleHolder(procA, t2OfA).wait(wait) == ReturnAction::RELEASED);
-    KJ_REQUIRE(storeB.released(SHARD_1, 2).wait(wait));
+    KJ_REQUIRE(storeB.release(SHARD_1, 2).wait(wait).has_value());
     KJ_REQUIRE(storeB.createStart(SHARD_1, 3, Start::OPEN).wait(wait) == Start::OPEN);
     KJ_REQUIRE(bucket.isOpen(SHARD_1, 3) && bucket.uploadedCommits.contains("sole-write-after-open-t2"));
   }
@@ -3103,7 +3153,8 @@ void testExhaustiveLifecycleInterleavingsDFS(kj::WaitScope& wait) {
     KJ_REQUIRE(!pA.poll(wait) && storeA.heldCreateStarts.size() == 1);
 
     // §6.3 step 1: B creates term 3 FIRST!
-    KJ_REQUIRE(storeB.createTerm(t3OfB).wait(wait));
+    KJ_REQUIRE(storeB.createTerm(t3OfB, std::span<const Member>{}, {}).wait(wait) ==
+        TermStore::Creation::MATCH);
 
     // A's createStart(2, OPEN) lands FIRST (wins Start::OPEN in bucket!), then sees T3 -> SUPERSEDED!
     SwitchTermStoreFake::releaseAll(storeA.heldCreateStarts);
@@ -3113,7 +3164,7 @@ void testExhaustiveLifecycleInterleavingsDFS(kj::WaitScope& wait) {
     // §6.3 step 2: B attempts createStart(2, VOID) -> sees Start::OPEN -> recovers empty term 2 -> opens term 3!
     KJ_REQUIRE(storeB.createStart(SHARD_1, 2, Start::VOID).wait(wait) == Start::OPEN);
     KJ_REQUIRE(recoverSoleHolder(procA, t2OfA).wait(wait) == ReturnAction::RELEASED);
-    KJ_REQUIRE(storeB.released(SHARD_1, 2).wait(wait));
+    KJ_REQUIRE(storeB.release(SHARD_1, 2).wait(wait).has_value());
     KJ_REQUIRE(storeB.createStart(SHARD_1, 3, Start::OPEN).wait(wait) == Start::OPEN);
     KJ_REQUIRE(bucket.isOpen(SHARD_1, 3) && bucket.uploadedCommits.empty());
   }

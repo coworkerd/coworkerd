@@ -43,6 +43,12 @@ struct OwnedTermPage {
 // changes partners immediately. A crash without notice follows silence rules.
 class LeavingIO: public OwnerDrain {
 public:
+  // OwnerDrain partner-change hooks (terms.h): departure IO implementations
+  // that only use stopConfirming()/uploadAll() inherit safe defaults unless overridden.
+  std::optional<PartnerFence> partnerFence(const TermRecord&) const override;
+  void beginPartnerDrain(const TermRecord&, PartnerFence) override;
+  PartnerView refreshPartners(const TermRecord&, const PartnerView& decision) const override;
+
   virtual kj::Promise<void> notify(Member owner, rpc::Stopping::Reader notice) = 0;
   // Publish the deadline in membership. It protects shard ownership only.
   virtual kj::Promise<void> markRestart(Member, uint64_t backByUnixMs) = 0;
@@ -232,6 +238,10 @@ struct PartnerSwitchGuards {
   // bucket membership and reachability immediately before dispatching a new
   // `createTerm(nextTerm)` after `uploadAll(oldTerm)` completes (§§4.1, 6.3).
   std::function<kj::Promise<bool>(const TermRecord& nextTerm)> revalidateProposal;
+  // Optional expected membership snapshot and synchronous partner recheck
+  // forwarded to TermStore::createTerm() when guarded creates are used.
+  std::vector<Member> expectedMembers = {};
+  TermStore::CheckPartners checkPartners = {};
 };
 
 // Keep ownership continuously across a partner change (§6.1): confirm `oldTerm`
