@@ -1,0 +1,97 @@
+#pragma once
+
+#include "state/change-list.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <map>
+#include <optional>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace coworkerd::catalog {
+
+// Only the node's loaded set contributes to these values.
+struct LoadedStats {
+  uint64_t workers;
+  std::string digest;
+};
+
+struct ProgressSummary {
+  state::Cursor through;
+  std::vector<std::string> pending;
+  bool pendingCut = false;
+  bool writersCut = false;
+  uint64_t loadedTenants = 0;
+  std::optional<LoadedStats> local;
+
+  std::string json() const;
+  bool took(const state::ChangeKey&, const std::string& tenant) const;
+};
+
+// XW pairs each current member with its own incarnation's summary and
+// age at evaluation time. Missing or unreadable summaries are null.
+struct MemberProgress {
+  std::string node;
+  bool draining;
+  std::optional<uint64_t> ageMs;
+  std::optional<ProgressSummary> summary;
+};
+struct WaitDecision {
+  bool confirmed, keepWaiting;
+  std::vector<std::string> unconfirmed;
+};
+WaitDecision deploymentWait(const state::ChangeKey&, const std::string& tenant,
+    std::span<const MemberProgress> members, bool membershipComplete, uint64_t lossWindowMs, bool timedOut);
+
+// Single event loop. Register even a first load before starting its read.
+// The catalog passes back the ticket and a fully installed revision, or
+// null on failure. A newer ticket supersedes every earlier read of that id.
+struct RefreshTicket {
+  std::string tenant;
+  uint64_t serial;
+};
+
+class DeploymentProgress {
+public:
+  explicit DeploymentProgress(state::Cursor heads = {});
+  const state::Cursor& through() const { return positions; }
+  RefreshTicket begin(const std::string& tenant);
+  bool finish(const RefreshTicket&, std::optional<uint64_t> installedRevision);
+  void evict(const std::string& tenant);
+
+  // Capture before a read. A revision of the local cursor, including
+  // retirements, distinguishes a late reply even if the cursor repeats.
+  uint64_t batchVersion() const { return batch; }
+  // A truncated or failed read
+  // supplies null, never a partial Changes. An empty result vector means
+  // the batch was processed without reads. Null means retry from through().
+  // Each delivery can cover just one writer. Only pass observedHeads
+  // with a complete writer discovery. Its values are never progress.
+  std::optional<std::vector<RefreshTicket>> apply(
+      uint64_t version, const std::optional<state::Changes>& complete,
+      const std::optional<state::Cursor>& observedHeads = std::nullopt);
+
+  bool trialReady(const std::string& tenant, uint64_t revision) const;
+  uint64_t planVersion() const { return plan; }
+  void localChange() { ++plan; }
+
+  // Pass the byte budget remaining after the rest of the node summary.
+  // Ordinary traffic reaches the pending bound during an outage with many
+  // loaded deployments, and the byte bound with many Worker limits/errors.
+  // No space for the envelope means no summary, never an empty success.
+  std::optional<ProgressSummary> summary(
+      size_t maxPending, size_t remainingBytes, const LoadedStats& stats) const;
+
+private:
+  struct Tenant {
+    uint64_t installed = 0, required = 0, ticket = 0;
+    bool pending = true;
+  };
+  std::map<std::string, Tenant> loaded;
+  state::Cursor positions;
+  uint64_t lastTicket = 0, plan = 0, batch = 0;
+};
+
+}  // namespace coworkerd::catalog
