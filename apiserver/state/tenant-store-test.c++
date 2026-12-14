@@ -73,7 +73,7 @@ kj::Exception fails(kj::Promise<T> request, kj::WaitScope& wait) {
 }
 
 const std::string writerId(16, 'a'), secondId(16, 'b');
-const std::string nsId(64, 'c');
+const std::string nsId(64, 'c'), placeholder(64, 'b');
 const std::string host = "app.example";
 CodeObject makeDefinition(const CodeObject& directory, std::string label = "v", bool assets = false,
     std::string main = "entry") {
@@ -112,6 +112,7 @@ struct BucketFacts {
   std::map<std::string, std::map<uint64_t, Claim>> claims;
   std::map<std::string, Change> changes;
   uint64_t computations = 0;
+  unsigned ids = 0;
 
   void put(const CodeObject& o) { content[key(o.key)] = o.bytes; }
 
@@ -332,11 +333,14 @@ struct Names final: NamespaceStore {
     co_return io.bucket.deletedNamespaces.contains(id);
   }
   kj::Promise<bool> registerOnce(NamespaceRegistration r) override {
+    io.deliverLate = [&b = io.bucket, r] { b.namespaces.emplace(r.namespaceId, r); };
     co_await io.visit(key(NamespaceKey{r.namespaceId, false}), true);
     co_return io.bucket.namespaces.emplace(r.namespaceId, r).second;
   }
-  unsigned allocations = 0;
-  std::string randomId() override { return std::string(64, '0' + ++allocations); }
+  std::string randomId() override {
+    auto n = io.bucket.ids++;
+    return n == 0 ? nsId : std::string(64, '0' + n);
+  }
   kj::Promise<void> markDeleting(NamespaceRegistration) override { KJ_UNREACHABLE; }
   kj::Promise<void> markDeletedOnce(NamespaceDeletion) override { KJ_UNREACHABLE; }
   kj::Promise<void> announceDeletion(NamespaceRegistration) override { KJ_UNREACHABLE; }
@@ -680,8 +684,8 @@ Revision addVersion(const Manifest& base) {
 
 Revision deploy(const Manifest& base) {
   auto r = addVersion(base);
-  r.manifest.databases["db"] = {{nsId, base.revision + 1, "active", 1024}, {}};
-  r.registrations.push_back({nsId, base.tenantId, NamespaceRegistration::DATABASE, 1024, 9});
+  r.manifest.databases["db"] = {{placeholder, base.revision + 1, "active", 1024}, {}};
+  r.registrations.push_back({placeholder, base.tenantId, NamespaceRegistration::DATABASE, 1024, 9});
   r.manifest.hostnames[host] = {"request", 0};
   r.claims.push_back({host, base.tenantId, "request", 0});
   return r;
@@ -755,7 +759,7 @@ void rejects(kj::WaitScope& wait) {
   reject([](auto&, auto& r) { r.registrations.front().tenantId = "b"; });
   reject([](auto&, auto& r) { r.registrations.front().shards = 2; });
   reject([](auto& b, auto& r) {
-    b.namespaces.emplace(nsId, r.registrations.front()).first->second.tenantId = "b";
+    b.namespaces[nsId] = {nsId, "b", NamespaceRegistration::DATABASE, 1024, 9};
   });
   reject([](auto& b, auto&) { b.deletedNamespaces.insert(nsId); });
   reject([](auto& b, auto& r) {
@@ -1197,15 +1201,16 @@ void tenantDeletion(kj::WaitScope& wait) {
 
 void refreshRegistrations(kj::WaitScope& wait) {
   auto age = key(NamespaceKey{nsId, false});
-  auto classId = std::string(64, 'f');
+  auto classId = std::string(64, '1');
+  auto classPlaceholder = std::string(64, 'f');
   for (bool slow: {false, true}) {
     BucketFacts b;
     b.seed(initial("a"));
     Client c(b);
     auto edit = [&](auto& base) {
       auto r = deploy(base);
-      r.manifest.workers["w"].namespaces["class"] = {classId, 2, "active", 1024};
-      r.registrations.push_back({classId, "a", NamespaceRegistration::CLASS, 1024, 9});
+      r.manifest.workers["w"].namespaces["class"] = {classPlaceholder, 2, "active", 1024};
+      r.registrations.push_back({classPlaceholder, "a", NamespaceRegistration::CLASS, 1024, 9});
       b.ages[age] = 50;
       b.ages[key(NamespaceKey{classId, false})] = 51;
       return r;
@@ -1221,7 +1226,7 @@ void refreshRegistrations(kj::WaitScope& wait) {
     auto cls = m.workers.at("w").namespaces.at("class").id;
     check((db == nsId) == !slow && cls != classId && b.namespaces.contains(nsId) && b.namespaces.contains(classId) &&
         b.namespaces.at(cls).shards == 1024 && b.namespaces.at(db).kind == NamespaceRegistration::DATABASE &&
-        c.namespaces.allocations == (slow ? 2 : 1), "did not replace expired registrations throughout proposal");
+        b.ids == (slow ? 4 : 3), "did not replace expired registrations throughout proposal");
   }
 
   BucketFacts b;
@@ -1238,7 +1243,7 @@ void refreshRegistrations(kj::WaitScope& wait) {
   c.io.before = nullptr;
   auto noEdit = [](auto&) -> Revision { KJ_UNREACHABLE; };
   fails(c.store.commit("a", noEdit, attempt), wait);
-  check(attempt->bytes == bytes && !attempt->confirmed && c.namespaces.allocations == 0 &&
+  check(attempt->bytes == bytes && !attempt->confirmed && b.ids == 1 &&
       b.computations == 1 && b.history.at("a").size() == 1, "changed an outstanding proposal");
   late();
   auto committed = std::get<Manifest>(c.store.commit("a", noEdit, attempt).wait(wait));
@@ -1247,24 +1252,48 @@ void refreshRegistrations(kj::WaitScope& wait) {
 }
 
 void interruptedRegistration(kj::WaitScope& wait) {
-  BucketFacts b;
-  b.seed(initial("a"));
-  Client c(b);
-  std::optional<Publication> attempt;
-  c.io.before = [&](const Step& op) {
-    if (op.name == key(TenantIdKey{"a", true}) && b.namespaces.contains(nsId)) {
-      KJ_FAIL_REQUIRE("stopped before creating the revision");
+  enum Outcome { REGISTERED, RETIRED, OUTSTANDING };
+  for (auto outcome: {REGISTERED, RETIRED, OUTSTANDING}) {
+    BucketFacts b;
+    b.seed(initial("a"));
+    Client c(b);
+    std::optional<Publication> attempt;
+    auto slot = key(NamespaceKey{nsId, false});
+    c.io.before = [&](const Step& op) {
+      if (outcome == OUTSTANDING && op.write && op.name == slot) KJ_FAIL_REQUIRE("unanswered registration");
+      if (op.name == key(TenantIdKey{"a", true}) && b.namespaces.contains(nsId)) {
+        KJ_FAIL_REQUIRE("stopped before creating the revision");
+      }
+    };
+    fails(c.store.commit("a", deploy, attempt), wait);
+    check(!attempt && b.ids == 1 && b.namespaces.contains(nsId) == (outcome != OUTSTANDING),
+        "wrong boundary before dispatch");
+    auto late = std::move(c.io.deliverLate);
+    if (outcome == RETIRED) {
+      // A sweep observes X, a competing revision settles X's slot,
+      // and both the registration and mark are eventually retired.
+      b.seed(initial("a", 2));
+      b.deletedNamespaces.insert(nsId);
+      b.namespaces.erase(nsId);
+      b.deletedNamespaces.erase(nsId);
     }
-  };
-  fails(c.store.commit("a", deploy, attempt), wait);
-  check(!attempt && b.namespaces.contains(nsId), "wrong boundary before dispatch");
-  c.io.before = nullptr;
-  auto done = c.store.commit("a", deploy, attempt).wait(wait);
-  auto writes = std::count_if(c.io.steps.begin(), c.io.steps.end(), [](const Step& op) {
-    return op.write && op.name == key(NamespaceKey{nsId, false});
-  });
-  check(writes == 1 && std::get<Manifest>(done).databases.at("db").id != nsId && b.namespaces.size() == 2,
-      "bound a previous registration to a different proposal");
+    bool delivered = false;
+    c.io.before = [&](const Step& op) {
+      if (outcome == OUTSTANDING && op.write && op.name.starts_with(namespacesPrefix()) && !delivered) {
+        delivered = true;
+        late();  // After preflight, just before the new registration arrives.
+      }
+    };
+    auto done = c.store.commit("a", deploy, attempt).wait(wait);
+    auto writes = std::count_if(c.io.steps.begin(), c.io.steps.end(), [&](const Step& op) {
+      return op.write && op.name == slot;
+    });
+    const auto& current = std::get<Manifest>(done);
+    auto id = current.databases.at("db").id;
+    check(writes == 1 && b.ids == 2 && id != nsId && id != placeholder && b.namespaces.contains(id) &&
+        b.namespaces.contains(nsId) == (outcome != RETIRED) && delivered == (outcome == OUTSTANDING) &&
+        current.revision == (outcome == RETIRED ? 3 : 2), "reused a registration after interruption");
+  }
 }
 
 void namespaceRebase(kj::WaitScope& wait) {
@@ -1503,8 +1532,8 @@ void interruptedNamespaceRepair(kj::WaitScope& wait) {
   };
   auto add = [](const Manifest& base) {
     Revision r{base};
-    r.manifest.workers["w"].namespaces["class"] = {nsId, 2, "active", 1024};
-    r.registrations.push_back({nsId, "a", NamespaceRegistration::CLASS, 1024, 9});
+    r.manifest.workers["w"].namespaces["class"] = {placeholder, 2, "active", 1024};
+    r.registrations.push_back({placeholder, "a", NamespaceRegistration::CLASS, 1024, 9});
     return r;
   };
   std::optional<Publication> attempt;

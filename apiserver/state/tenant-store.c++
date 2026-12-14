@@ -269,7 +269,7 @@ void checkTransition(const Manifest& base, const Revision& edit) {
   KJ_REQUIRE(allowed == next, "ordinary work is closed on a deleting tenant");
 }
 
-enum class Preparation { FIRST, RECOMPUTED, RECHECK, RETRY };
+enum class Preparation { FRESH, RECHECK, RETRY };
 
 kj::Promise<void> registerNew(TenantStorage& storage, NamespaceStore& store, const Manifest& base,
     Revision& edit, Preparation mode) {
@@ -306,22 +306,11 @@ kj::Promise<void> registerNew(TenantStorage& storage, NamespaceStore& store, con
   }
   KJ_REQUIRE(wanted.empty(), "missing namespace registration");
   for (auto& entry: edit.registrations) {
-    if (mode == Preparation::RECOMPUTED) {
-      // A sweep may already have settled the slot this id was drawn
-      // for. A new base needs a distinct introduction even if Edit
-      // returns the same registration and the old one is still young.
+    if (mode == Preparation::FRESH) {
+      // Edit supplies placeholders, never registration identities. Even
+      // on the same base an earlier preparation may have been cancelled
+      // with its PUT outstanding, or after both records were retired.
       co_await replaceRegistration(store, edit.manifest, entry);
-    } else if (mode == Preparation::FIRST) {
-      // A cancelled preparation may have left the same candidate behind.
-      // It belongs to another proposal. Never issue its registration again.
-      auto previous = co_await store.registration(entry.namespaceId);
-      if (previous) {
-        KJ_REQUIRE(matches(*previous, entry), "namespace id already in use");
-        co_await replaceRegistration(store, edit.manifest, entry);
-      } else {
-        KJ_REQUIRE(!(co_await store.deleted(entry.namespaceId)) && (co_await store.registerOnce(entry)),
-            "namespace id already in use");
-      }
     } else {
       auto found = co_await store.registration(entry.namespaceId);
       KJ_REQUIRE(found.has_value() && matches(*found, entry), "invalid pending registration");
@@ -584,7 +573,6 @@ kj::Promise<std::optional<state::Manifest>> TenantStore::read(std::string id) {
 kj::Promise<std::optional<CommitResult>> TenantStore::State::write(const std::string& id, Edit edit,
     std::optional<Publication>& attempt, bool reconcileClaims) {
   auto& s = *this;
-  auto preparation = Preparation::FIRST;
   KJ_REQUIRE(state::validTenantId(id), "invalid tenant id");
   for (;;) {
     co_await s.storage.checkWriter();
@@ -607,7 +595,6 @@ kj::Promise<std::optional<CommitResult>> TenantStore::State::write(const std::st
       }
       if (outcome == Outcome::CONFLICT) {
         attempt.reset();
-        preparation = Preparation::RECOMPUTED;
         continue;
       }
     }
@@ -633,7 +620,6 @@ kj::Promise<std::optional<CommitResult>> TenantStore::State::write(const std::st
         }
         if (outcome != Outcome::CONFLICT) co_return LateRevision{state::ManifestKey{id, revision}};
         attempt.reset();
-        preparation = Preparation::RECOMPUTED;
         continue;
       }
       if (base.revision != revision - 1) {
@@ -676,7 +662,7 @@ kj::Promise<std::optional<CommitResult>> TenantStore::State::write(const std::st
     state::ManifestKey key{id, proposal.manifest.revision};
     auto age = s.storage.sweepAgeMs();
     KJ_REQUIRE(age > 0, "invalid sweep age");
-    auto mode = retry ? Preparation::RETRY : preparation;
+    auto mode = retry ? Preparation::RETRY : Preparation::FRESH;
     for (;;) {
       auto start = s.storage.monotonicMs();
       auto added = co_await stage(s.storage, s.graph, base, proposal, s.limits);
@@ -702,7 +688,6 @@ kj::Promise<std::optional<CommitResult>> TenantStore::State::write(const std::st
       break;
     }
     attempt.reset();
-    preparation = Preparation::RECOMPUTED;
   }
 
   co_return std::nullopt;
