@@ -1,0 +1,419 @@
+#include "deployment-progress.h"
+
+#include "json.h"
+#include "object-state.h"
+
+#include <algorithm>
+#include <tuple>
+#include <utility>
+
+namespace coworkerd::catalog {
+namespace {
+std::string position(const std::string& writer, uint64_t sequence) {
+  return json::quote(writer) + ":\"" + std::to_string(sequence) + "\"";
+}
+
+bool sameClaim(const state::Claim& a, const state::Claim& b) {
+  return std::tie(a.hostname, a.tenantId, a.number, a.sequence) ==
+      std::tie(b.hostname, b.tenantId, b.number, b.sequence);
+}
+
+template <typename Manifest, typename Visit>
+void visitBindings(Manifest& manifest, Visit visit) {
+  for (auto& [name, worker] : manifest.workers) {
+    for (auto& [binding, ns] : worker.namespaces) visit(ns);
+  }
+  for (auto& [name, db] : manifest.databases) visit(db);
+}
+
+// Keep admitted views immutable. Copy only if this slot actually changes.
+template <typename Predicate>
+void forgetClaims(Tenant& slot, Predicate forget) {
+  if (!slot || !std::any_of(slot->verified.begin(), slot->verified.end(), forget)) return;
+  auto next = std::make_shared<LoadedTenant>(*slot);
+  std::erase_if(next->verified, forget);
+  slot = std::move(next);
+}
+
+bool fenceNamespaces(Tenant& slot, const std::set<std::string>& deleted) {
+  if (!slot || deleted.empty()) return false;
+  auto affected = [&](const auto& ns) { return ns.status == "active" && deleted.contains(ns.id); };
+  bool found = false;
+  visitBindings(slot->manifest, [&](const auto& ns) { found = found || affected(ns); });
+  if (!found) return false;
+  auto next = std::make_shared<LoadedTenant>(*slot);
+  visitBindings(next->manifest, [&](auto& ns) {
+    if (affected(ns)) ns.status = "deleting";
+  });
+  slot = std::move(next);
+  return true;
+}
+}  // namespace
+
+DeploymentProgress::DeploymentProgress(state::Cursor heads): positions(std::move(heads)) {}
+
+RefreshTicket DeploymentProgress::begin(const std::string& tenant) {
+  auto& entry = loaded[tenant];
+  entry.pending = true;
+  entry.checks = {};
+  entry.ticket = ++lastTicket;
+  return {tenant, entry.ticket};
+}
+
+bool DeploymentProgress::Entry::expired(const std::string& host, uint64_t nowMs) const {
+  if (!firstGap) return false;
+  auto it = deadlines.find(host);
+  return it == deadlines.end() || nowMs >= it->second;
+}
+
+Tenant DeploymentProgress::current(const std::string& tenant, uint64_t nowMs) const {
+  auto it = loaded.find(tenant);
+  if (it == loaded.end()) return nullptr;
+  auto view = it->second.serving;
+  if (it->second.firstGap) {
+    forgetClaims(view, [&](const state::Claim& claim) {
+      return it->second.expired(claim.hostname, nowMs);
+    });
+  }
+  return view;
+}
+
+std::optional<Lookup> DeploymentProgress::hostname(const std::string& name, uint64_t nowMs) const {
+  for (const auto& [id, entry] : loaded) {
+    if (!entry.serving) continue;
+    for (const auto& claim : entry.serving->verified) {
+      if (claim.hostname != name) continue;
+      if (entry.expired(name, nowMs)) return LookupError::STORAGE_UNAVAILABLE;
+      return current(id, nowMs);
+    }
+  }
+  return std::nullopt;
+}
+
+void DeploymentProgress::releaseRecovered() {
+  if (barriers.empty()) return;
+  std::optional<uint64_t> oldest;
+  for (const auto& [id, entry] : loaded) {
+    if (entry.firstGap && (!oldest || entry.firstGap < *oldest)) oldest = entry.firstGap;
+  }
+  std::erase_if(barriers, [&](const auto& row) {
+    return !oldest || row.second.batch < *oldest || !positions.contains(row.first);
+  });
+}
+
+bool DeploymentProgress::track(const RefreshTicket& read, const state::Manifest& manifest) {
+  auto it = loaded.find(read.tenant);
+  if (it == loaded.end() || !read.serial || it->second.ticket != read.serial ||
+      manifest.tenantId != read.tenant || it->second.checks.registered) return false;
+  auto& checks = it->second.checks;
+  checks.registered = true;
+  for (const auto& [host, pair] : manifest.hostnames) checks.hosts.emplace(host, HostCheck{pair});
+  // Snapshot stronger evidence now. A resident may be evicted during I/O.
+  if (!checks.hosts.empty()) {
+    for (const auto& [id, other] : loaded) {
+      if (!other.serving) continue;
+      for (const auto& claim : other.serving->verified) checks.observe(claim, read.tenant);
+    }
+  }
+  visitBindings(manifest, [&](const auto& ns) {
+    if (ns.status == "active") checks.namespaces.insert(ns.id);
+  });
+  return true;
+}
+
+void DeploymentProgress::Dependencies::observe(const state::Claim& winner, const std::string& tenant) {
+  auto it = hosts.find(winner.hostname);
+  if (it == hosts.end()) return;
+  const auto& pair = it->second.pair;
+  if (winner.sequence > pair.sequence || (winner.sequence == pair.sequence &&
+      (winner.tenantId != tenant || winner.number != pair.number))) {
+    it->second.lost = true;
+  }
+}
+
+bool DeploymentProgress::Dependencies::accepts(const LoadedTenant& view) const {
+  for (const auto& [host, pair] : view.manifest.hostnames) {
+    auto it = hosts.find(host);
+    if (it == hosts.end() || it->second.pair != pair ||
+        (it->second.stale && !it->second.lost)) return false;
+  }
+  for (const auto& claim : view.verified) {
+    auto it = view.manifest.hostnames.find(claim.hostname);
+    if (it == view.manifest.hostnames.end() || claim.tenantId != view.manifest.tenantId ||
+        claim.sequence != it->second.sequence || claim.number != it->second.number) return false;
+  }
+  bool valid = true;
+  visitBindings(view.manifest, [&](const auto& ns) {
+    if (ns.status == "active" && !namespaces.contains(ns.id)) valid = false;
+  });
+  return valid;
+}
+
+// Change entries may lag both reads. Keep proof of loss in each outstanding
+// check even if the winning slot is evicted before that check returns.
+void DeploymentProgress::publishClaims(const LoadedTenant& view) {
+  if (view.verified.empty()) return;
+  std::map<std::string, uint64_t> published;
+  for (const auto& claim : view.verified) published.emplace(claim.hostname, claim.sequence);
+  for (auto& [tenant, entry] : loaded) {
+    if (tenant == view.manifest.tenantId) continue;
+    forgetClaims(entry.serving, [&](const state::Claim& old) {
+      auto it = published.find(old.hostname);
+      return it != published.end() && it->second > old.sequence;
+    });
+    if (!entry.checks.hosts.empty()) {
+      for (const auto& claim : view.verified) entry.checks.observe(claim, tenant);
+    }
+  }
+}
+
+bool DeploymentProgress::finish(const RefreshTicket& read, Tenant candidate,
+    std::span<const state::Claim> winners, const Deadlines& recheckAt) {
+  auto it = loaded.find(read.tenant);
+  if (it == loaded.end() || read.serial == 0) return false;
+  auto& entry = it->second;
+  const auto revision = candidate ? candidate->manifest.revision : 0;
+  // Tenant IDs are never reused. Even a superseded read can prove
+  // deletion while its replacement times out.
+  if (revision > entry.installed && candidate->manifest.tenantId == read.tenant &&
+      candidate->manifest.status == "deleting") {
+    evict(read.tenant);
+    return false;
+  }
+  if (entry.ticket != read.serial) return false;
+  entry.ticket = 0;
+  auto checks = std::exchange(entry.checks, {});
+  for (const auto& winner : winners) checks.observe(winner, read.tenant);
+  if (!revision || candidate->manifest.tenantId != read.tenant || candidate->manifest.status != "active" ||
+      revision < entry.required || revision < entry.installed || !checks.accepts(*candidate)) {
+    // A failed first load leaves nothing in the catalog. A failed refresh
+    // must still block confirmation for the version that remains installed.
+    if (entry.installed == 0) loaded.erase(it);
+    releaseRecovered();
+    return false;
+  }
+  forgetClaims(candidate, [&](const state::Claim& claim) {
+    return checks.hosts.at(claim.hostname).lost;
+  });
+  Deadlines deadlines;
+  for (const auto& claim : candidate->verified) {
+    auto due = recheckAt.find(claim.hostname);
+    if (due != recheckAt.end()) deadlines.insert(*due);
+  }
+  publishClaims(*candidate);
+  // Keep the displaced reference alive until bookkeeping is complete.
+  auto& serving = entry.serving;
+  serving.swap(candidate);
+  // After the swap candidate holds the previous view. A pending claim
+  // can be completed by another writer without a new tenant revision.
+  if (entry.installed != revision || !candidate || (entry.firstGap && !serving->verified.empty()) ||
+      !std::equal(serving->verified.begin(), serving->verified.end(),
+          candidate->verified.begin(), candidate->verified.end(), sameClaim)) localChange();
+  entry.deadlines = std::move(deadlines);
+  entry.firstGap = 0;
+  releaseRecovered();
+  entry.installed = revision;
+  entry.pending = false;
+  return true;
+}
+
+void DeploymentProgress::evict(const std::string& tenant) {
+  auto it = loaded.find(tenant);
+  if (it == loaded.end()) return;
+  if (it->second.installed != 0) localChange();
+  // Detach the entry before releasing its serving snapshot.
+  auto removed = loaded.extract(it);
+  releaseRecovered();
+}
+
+std::optional<std::vector<RefreshTicket>> DeploymentProgress::apply(
+    uint64_t version, const std::optional<state::Changes>& complete,
+    const std::optional<state::Cursor>& observedHeads,
+    const std::function<bool(const state::Changes&)>& invalidate,
+    const std::function<void(const std::string&)>& release) {
+  if (!complete || version != batch) return std::nullopt;
+  for (const auto& [writer, sequence] : complete->through) {
+    auto previous = positions.find(writer);
+    if (previous != positions.end() && sequence < previous->second) return std::nullopt;
+  }
+
+  // Coalesce multiple writers' changes to the same resident tenant.
+  // A gap also invalidates first loads that have not returned yet.
+  std::map<std::string, uint64_t> refresh;
+  std::set<std::string> hosts, namespaces;
+  for (const auto& change : complete->entries) {
+    hosts.insert(change.claimedHostnames.begin(), change.claimedHostnames.end());
+    namespaces.insert(change.deletedNamespaces.begin(), change.deletedNamespaces.end());
+  }
+  if (complete->recheckLoaded || !hosts.empty() || !namespaces.empty()) {
+    if (!namespaces.empty() && !release) return std::nullopt;
+    bool ready = invalidate && invalidate(*complete);
+    // Observed deletion is terminal even while external cache invalidation
+    // stalls. Release is idempotent on retry. Keep this writer unconfirmed.
+    bool fenced = false;
+    if (!namespaces.empty()) {
+      for (auto& [id, entry] : loaded) {
+        if (fenceNamespaces(entry.serving, namespaces)) fenced = true;
+        for (const auto& ns : namespaces) entry.checks.namespaces.erase(ns);
+      }
+      for (const auto& ns : namespaces) release(ns);
+    }
+    for (auto& [id, entry] : loaded) {
+      if (!ready && !complete->recheckLoaded && !entry.firstGap) continue;
+      // A gap alone is not contrary evidence. Explicit names, even in
+      // the same delivery, do end the binding immediately.
+      auto& slot = entry.serving;
+      auto forget = [&](const state::Claim& claim) { return hosts.contains(claim.hostname); };
+      auto before = slot;
+      forgetClaims(slot, forget);
+      if (slot != before) fenced = true;
+      if (complete->recheckLoaded) {
+        if (!entry.firstGap) entry.firstGap = batch + 1;
+        refresh.emplace(id, entry.required);
+        if (!ready) {
+          // No recovery tickets can be returned yet. Fence old replies at
+          // detection, even when the external cache needs a retry.
+          entry.ticket = 0;
+          entry.checks = {};
+          entry.pending = true;
+        }
+      } else if (entry.ticket) {
+        for (auto& [host, check] : entry.checks.hosts) {
+          if (hosts.contains(host)) check.stale = true;
+        }
+      }
+    }
+    if (!ready) {
+      if (fenced || complete->recheckLoaded) localChange();
+      return std::nullopt;
+    }
+    localChange();
+  }
+  for (const auto& change : complete->entries) {
+    for (const auto& [id, revision] : change.revisions) {
+      if (!loaded.contains(id)) continue;
+      auto& target = refresh[id];
+      target = std::max(target, revision);
+    }
+  }
+  std::vector<RefreshTicket> reads;
+  for (const auto& [id, revision] : refresh) {
+    auto& entry = loaded.at(id);
+    entry.required = std::max(entry.required, revision);
+    reads.push_back(begin(id));
+  }
+  // No await between recording the pending set and publishing the cursor.
+  for (const auto& [writer, sequence] : complete->through) {
+    // Discovery may predate an exact-name read in this same batch. Keep
+    // newly reached positions, but don't mistake a copied cursor for a read.
+    auto old = positions.find(writer);
+    if (observedHeads && !observedHeads->contains(writer) &&
+        old != positions.end() && old->second == sequence) {
+      positions.erase(old);
+    } else {
+      // Continue reading locally, but hold this writer's public position
+      // even for cold tenants until every slot covered by the gap recovers.
+      if (complete->recheckLoaded && !loaded.empty() &&
+          (old == positions.end() || sequence > old->second)) {
+        auto [it, added] = barriers.try_emplace(writer, Barrier{batch + 1, std::nullopt});
+        if (added && old != positions.end()) it->second.previous = old->second;
+        it->second.batch = batch + 1;
+      }
+      positions[writer] = sequence;
+    }
+  }
+  if (observedHeads) {
+    std::erase_if(positions, [&](const auto& row) {
+      return !observedHeads->contains(row.first) && !complete->through.contains(row.first);
+    });
+  }
+  releaseRecovered();
+  ++batch;
+  return reads;
+}
+
+bool DeploymentProgress::trialReady(const std::string& tenant, uint64_t revision) const {
+  auto it = loaded.find(tenant);
+  return it != loaded.end() && !it->second.pending && it->second.installed >= revision;
+}
+
+std::string ProgressSummary::json() const {
+  std::string out = "{\"coverage\":\"loaded\",\"tenants\":" + std::to_string(loadedTenants);
+  if (local) {
+    out += ",\"workers\":" + std::to_string(local->workers) + ",\"digest\":" + json::quote(local->digest);
+  }
+  out += ",\"through\":{";
+  for (const auto& [writer, sequence] : through) {
+    if (out.back() != '{') out += ',';
+    out += position(writer, sequence);
+  }
+  out += "},\"writersCut\":";
+  out += writersCut ? "true" : "false";
+  out += ",\"pending\":[";
+  for (const auto& tenant : pending) {
+    if (out.back() != '[') out += ',';
+    out += json::quote(tenant);
+  }
+  out += "],\"pendingCut\":";
+  out += pendingCut ? "true}" : "false}";
+  return out;
+}
+
+std::optional<ProgressSummary> DeploymentProgress::summary(
+    size_t maxPending, size_t remainingBytes, const LoadedStats& stats) const {
+  ProgressSummary out;
+  out.loadedTenants = loaded.size();
+  const size_t limit = std::min(remainingBytes, NODE_SUMMARY_MAX_BYTES);
+  // The empty envelope includes both false flags. Setting either to true
+  // only shortens it. Reserve space for pending tenants before writer rows.
+  size_t used = out.json().size();
+  if (used > limit) return std::nullopt;
+  for (const auto& [id, entry] : loaded) {
+    if (!entry.pending) continue;
+    size_t cost = json::quote(id).size() + !out.pending.empty();
+    if (out.pending.size() == maxPending || cost > limit - used) {
+      out.pendingCut = true;
+      break;
+    }
+    out.pending.push_back(id);
+    used += cost;
+  }
+  for (const auto& [writer, readThrough] : positions) {
+    auto held = barriers.find(writer);
+    if (held != barriers.end() && !held->second.previous) continue;
+    auto sequence = held == barriers.end() ? readThrough : *held->second.previous;
+    size_t cost = position(writer, sequence).size() + !out.through.empty();
+    if (cost > limit - used) {
+      out.writersCut = true;
+      break;
+    }
+    out.through.emplace(writer, sequence);
+    used += cost;
+  }
+  if (stats.digest.size() <= limit - used) {
+    out.local = stats;
+    if (out.json().size() > limit) out.local.reset();
+  }
+  return out;
+}
+
+bool ProgressSummary::took(const state::ChangeKey& change, const std::string& tenant) const {
+  auto it = through.find(change.writer);
+  return !pendingCut && it != through.end() && it->second >= change.sequence &&
+      std::find(pending.begin(), pending.end(), tenant) == pending.end();
+}
+
+WaitDecision deploymentWait(const state::ChangeKey& change, const std::string& tenant,
+    std::span<const MemberProgress> members, bool membershipComplete, uint64_t lossWindowMs, bool timedOut) {
+  WaitDecision result{};
+  for (const auto& member : members) {
+    if (member.draining || !member.ageMs || *member.ageMs > lossWindowMs ||
+        !member.summary || !member.summary->took(change, tenant)) {
+      result.unconfirmed.push_back(member.node);
+    }
+  }
+  result.confirmed = membershipComplete && !members.empty() && result.unconfirmed.empty();
+  result.keepWaiting = !result.confirmed && !timedOut;
+  return result;
+}
+}  // namespace coworkerd::catalog
