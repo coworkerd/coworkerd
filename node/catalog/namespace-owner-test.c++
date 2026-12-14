@@ -55,7 +55,7 @@ struct Gate {
 
 struct Reader final: state::NamespaceReader {
   std::optional<Registration> record = Registration{id, "blue", Registration::CLASS, 1024, 10};
-  bool marked = false, unavailable = false, markUnavailable = false;
+  bool marked = false, unavailable = false, markUnavailable = false, failReply = false;
   Gate records, marks;
   unsigned failMark = 0;
   kj::Promise<std::optional<Registration>> registration(std::string key) override {
@@ -63,6 +63,7 @@ struct Reader final: state::NamespaceReader {
     if (unavailable) failStorage("registration unavailable");
     auto snapshot = record;
     co_await records.step();
+    if (failReply) failStorage("registration response lost");
     co_return snapshot;
   }
   kj::Promise<bool> deleted(std::string key) override {
@@ -70,6 +71,7 @@ struct Reader final: state::NamespaceReader {
     if (markUnavailable || marks.calls + 1 == failMark) failStorage("mark unavailable");
     auto snapshot = marked;
     co_await marks.step();
+    if (failReply) failStorage("mark response lost");
     co_return snapshot;
   }
 };
@@ -591,6 +593,65 @@ void firstMark(kj::WaitScope& wait) {
   }
 }
 
+void staleDispatchMiss(kj::WaitScope& wait) {
+  Fixture f;
+  auto& d = f.dispatch;
+  auto registration = f.reader.record;
+  f.reader.record.reset();
+  f.reader.records.pauseAt = 1;
+  auto absent = d.resolve(id);
+  check(!absent.poll(wait), "hold an unknown-id response");
+  f.reader.record = registration;
+  auto live = owner(d.adopt(shard, term, yes).wait(wait));
+  f.catalog.loads.pauseAt = f.catalog.loads.calls + 1;
+  auto event = d.resolve(id);
+  check(!event.poll(wait), "hold an event admitted after registration");
+  f.reader.records.resume();
+  check(error(absent.wait(wait), LookupError::NOT_FOUND), "old request keeps its own miss");
+  f.reader.unavailable = true;
+  check(d.loadedTenant(id) == "blue" && data::resolveAlarmTenant(d, id).wait(wait) == "blue" &&
+      d.alarm(live, shard, term, object, "blue"), "a late miss disabled the newer grant");
+  f.catalog.loads.resume();
+  check(d.alarm(owner(event.wait(wait)), shard, term, object, "blue") && f.catalog.pins == 1,
+      "a late miss cancelled the newer event");
+}
+
+void standaloneRetirement(kj::WaitScope& wait) {
+  Fixture sample;
+  owner(namespaceOwner(sample.dispatch.checkedReader(), sample.catalog, id).wait(wait));
+  Fixture f;
+  auto& reader = f.dispatch.checkedReader();
+  f.reader.records.pauseAt = sample.reader.records.calls;
+  auto old = namespaceOwner(reader, f.catalog, id);
+  check(!old.poll(wait), "delay standalone final registration reply");
+  f.reader.record.reset();
+  check(!reader.registration(id).wait(wait) && f.revoked.isNamespaceDeleted(id),
+      "standalone check forgot its positive registration");
+  f.reader.records.resume();
+  check(std::holds_alternative<NamespaceDeleted>(old.wait(wait)) && !f.catalog.pins,
+      "stale standalone answer after proven retirement");
+}
+
+void sharedMarkDuringRead(kj::WaitScope& wait) {
+  for (bool fail : {false, true}) {
+    Fixture f;
+    auto& d = f.dispatch;
+    auto a = owner(d.adopt(shard, term, yes).wait(wait));
+    f.reader.marks.pauseAt = f.reader.marks.calls + 1;
+    f.reader.records.pauseAt = f.reader.records.calls + 1;
+    auto negative = d.checkedReader().deleted(id);
+    auto positive = d.checkedReader().registration(id);
+    check(!negative.poll(wait) && !positive.poll(wait), "hold two pre-deletion replies");
+    f.revoked.revokeNamespaceDeleted(id);
+    f.reader.failReply = fail;
+    f.reader.marks.resume();
+    check(negative.wait(wait) && !f.catalog.pins && !d.loadedTenant(id) &&
+        !d.alarm(a, shard, term, object, "blue"), "a late mark read kept the tenant pinned");
+    f.reader.records.resume();
+    check(!positive.wait(wait) && !f.catalog.pins, "shared deletion must win over a late registration read");
+  }
+}
+
 void firstGrant(kj::WaitScope& wait) {
   for (bool deleting : {true, false}) {
     Fixture f;
@@ -810,6 +871,9 @@ int main() {
     firstMark(wait);
     routedDeletion(wait);
     registrationRetirement(wait);
+    staleDispatchMiss(wait);
+    standaloneRetirement(wait);
+    sharedMarkDuringRead(wait);
     firstGrant(wait);
     finalCatalogNotice(wait);
     residentOutage(wait);

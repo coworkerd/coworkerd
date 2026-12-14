@@ -56,7 +56,7 @@ public:
   // Cold discovery, scheduling, takeover and usage attribution resolve
   // before calling synchronous consumers. Charge only registration.tenantId.
   // Held shards reuse their verified registration, never their old view.
-  // Feed every change notice to noticeDeletion() synchronously. Pass
+  // Feed namespace deletion notices to noticeDeletion() synchronously. Pass
   // only checkedReader() to other node-side term and grant checks. The
   // constructor's reader supplies storage and does not receive notices.
   kj::Promise<OwnerLookup> resolve(std::string namespaceId);
@@ -82,6 +82,7 @@ public:
       const std::string& tenantId, const VersionPin& pinned) const;
 
 private:
+  friend kj::Promise<OwnerLookup> namespaceOwner(state::NamespaceReader&, TenantAccess&, std::string);
   kj::Promise<OwnerLookup> select(std::string id, bool verifyRegistration);
 
   // Keep one pending-check list for lookups and conditional term creates.
@@ -93,9 +94,9 @@ private:
     kj::Promise<std::optional<state::NamespaceRegistration>> registration(std::string id) override;
     kj::Promise<bool> deleted(std::string id) override;
     void revoke(const std::string& id);
+    NamespaceDispatch& dispatch;
 
   private:
-    NamespaceDispatch& dispatch;
     state::NamespaceReader& source;
   } reader;
   TenantAccess& tenants;

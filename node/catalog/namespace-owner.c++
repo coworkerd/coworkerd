@@ -61,10 +61,14 @@ OwnerLookup binding(const Registration& record, const Tenant& tenant) {
   return std::move(*result);
 }
 
-kj::Promise<OwnerLookup> lookup(state::NamespaceReader& reader, TenantAccess& tenants, const std::string& id) {
+kj::Promise<OwnerLookup> lookup(state::NamespaceReader& reader, TenantAccess& tenants, const std::string& id,
+    bool& initialMiss) {
   auto first = co_await reader.registration(id);
   if (!first) {
     if (co_await reader.deleted(id)) co_return NamespaceDeleted{};
+    // This miss can predate registration. A missing *known* registration
+    // would already have revoked the namespace in the checked reader.
+    initialMiss = true;
     co_return LookupError::NOT_FOUND;
   }
   if (!validRegistration(*first, id)) co_return LookupError::STORAGE_UNAVAILABLE;
@@ -101,16 +105,16 @@ kj::Promise<OwnerLookup> lookup(state::NamespaceReader& reader, TenantAccess& te
   if ((co_await reader.deleted(id)) || !(co_await reader.registration(id))) co_return NamespaceDeleted{};
   co_return LookupError::STORAGE_UNAVAILABLE;
 }
-}  // namespace
 
-kj::Promise<OwnerLookup> namespaceOwner(state::NamespaceReader& reader, TenantAccess& tenants, std::string id) {
+kj::Promise<OwnerLookup> readOwner(state::NamespaceReader& reader, TenantAccess& tenants, const std::string& id,
+    bool& initialMiss) {
   try {
     state::key(state::NamespaceKey{id, false});
   } catch (const std::invalid_argument&) {
     co_return LookupError::NOT_FOUND;
   }
   try {
-    auto result = co_await lookup(reader, tenants, id);
+    auto result = co_await lookup(reader, tenants, id, initialMiss);
     if (std::holds_alternative<NamespaceDeleted>(result)) reader.noticeDeletion(id);
     co_return result;
   } catch (const kj::Exception&) {
@@ -118,6 +122,20 @@ kj::Promise<OwnerLookup> namespaceOwner(state::NamespaceReader& reader, TenantAc
   } catch (const std::invalid_argument&) {
     co_return LookupError::STORAGE_UNAVAILABLE;
   }
+}
+
+}  // namespace
+
+kj::Promise<OwnerLookup> namespaceOwner(state::NamespaceReader& reader, TenantAccess& tenants, std::string id) {
+  // A standalone check on the node must retain registration evidence
+  // until its last GET, even before the first shard has been acquired.
+  if (auto checked = dynamic_cast<NamespaceDispatch::CheckedReader*>(&reader)) {
+    auto& dispatch = checked->dispatch;
+    if (&tenants != &dispatch.tenants) co_return LookupError::STORAGE_UNAVAILABLE;
+    co_return co_await dispatch.select(std::move(id), true);
+  }
+  bool initialMiss = false;
+  co_return co_await readOwner(reader, tenants, id, initialMiss);
 }
 
 AlarmNamespace alarmNamespace(const OwnerLookup& result) {
@@ -154,7 +172,12 @@ kj::Promise<std::optional<Registration>> NamespaceDispatch::CheckedReader::regis
   // miss could predate creation.
   auto before = dispatch.entries.find(id);
   bool known = before != dispatch.entries.end() && before->second.registered;
-  auto record = co_await source.registration(id);
+  std::optional<Registration> record;
+  try {
+    record = co_await source.registration(id);
+  } catch (const kj::Exception&) {
+    if (!dispatch.revocations.isNamespaceDeleted(id)) throw;
+  }
   if (dispatch.revocations.isNamespaceDeleted(id) || (known && !record)) {
     revoke(id);
     co_return std::nullopt;
@@ -168,7 +191,14 @@ kj::Promise<std::optional<Registration>> NamespaceDispatch::CheckedReader::regis
 
 kj::Promise<bool> NamespaceDispatch::CheckedReader::deleted(std::string id) {
   // A mark already seen by another adapter is just as conclusive.
-  if (!dispatch.revocations.isNamespaceDeleted(id) && !(co_await source.deleted(id))) co_return false;
+  if (!dispatch.revocations.isNamespaceDeleted(id)) {
+    try {
+      bool marked = co_await source.deleted(id);
+      if (!marked && !dispatch.revocations.isNamespaceDeleted(id)) co_return false;
+    } catch (const kj::Exception&) {
+      if (!dispatch.revocations.isNamespaceDeleted(id)) throw;
+    }
+  }
   revoke(id);
   co_return true;
 }
@@ -205,10 +235,11 @@ kj::Promise<OwnerLookup> NamespaceDispatch::select(std::string id, bool verifyRe
   auto& entry = entries[id];
   ++entry.pending;
   KJ_DEFER(if (--entry.pending == 0 && entry.terms.empty()) entries.erase(id));
+  bool initialMiss = false;
   OwnerLookup result = NamespaceDeleted{};
   if (!revocations.isNamespaceDeleted(id)) {
     if (verifyRegistration || entry.terms.empty()) {
-      result = co_await namespaceOwner(reader, tenants, id);
+      result = co_await readOwner(reader, tenants, id, initialMiss);
     } else {
       // §7.2: continue serving loaded, pinned tenants during an outage.
       // Copy the immutable registration, not a slot reference across I/O.
@@ -228,6 +259,7 @@ kj::Promise<OwnerLookup> NamespaceDispatch::select(std::string id, bool verifyRe
     noticeDeletion(id);
     co_return NamespaceDeleted{};
   }
+  if (initialMiss) co_return result;
   if (request <= entry.invalidatedThrough) co_return LookupError::STORAGE_UNAVAILABLE;
   if (auto owner = std::get_if<NamespaceOwner>(&result)) {
     auto& m = owner->tenant->manifest;
