@@ -48,12 +48,16 @@ void selection(kj::WaitScope& wait) {
   auto select = [&](std::string path, std::optional<Lookup> proof = {}) {
     return selectRuntimeRoute("Owned.Example.:443", path, "entry.example", proof, lookup).wait(wait);
   };
-  check(std::get<RuntimeRoute>(select("/run?x", Tenant(a))).source == a, "retained host");
+  auto retained = select("/run?x", Tenant(a));
+  auto* winner = std::get_if<RuntimeRoute>(&retained);
+  check(winner && winner->source == a, "retained host");
   check(std::get<LookupError>(select("/runaway", Tenant(a))) == LookupError::NOT_FOUND, "owned miss");
   for (auto error : {LookupError::MISS_LIMIT, LookupError::CACHE_FULL, LookupError::STORAGE_UNAVAILABLE})
     check(std::get<LookupError>(select("/a", error)) == error, "lost check error");
   a->verified.push_back({"owned.example", "a", "third", 3});
-  check(std::get<LookupError>(select("/a", Tenant(a))) == LookupError::NOT_FOUND, "stale proof used wildcard");
+  auto stale = select("/a", Tenant(a));
+  auto* missed = std::get_if<LookupError>(&stale);
+  check(missed && *missed == LookupError::NOT_FOUND, "stale proof used wildcard");
   a->manifest.hostnames.at("owned.example") = {"wrong", 3};
   check(std::get<LookupError>(select("/run", Tenant(a))) == LookupError::NOT_FOUND, "wrong claim number");
   a->manifest.hostnames.clear();
@@ -83,7 +87,9 @@ void lifetime(kj::WaitScope& wait) {
   check(!request.poll(wait), "lookup was not awaited");
   pending.fulfiller->fulfill(Lookup{a});
   auto selected = std::get<RuntimeRoute>(request.wait(wait));
-  for (auto invalid : {RequestTenants{view("a", 2), b}, RequestTenants{a, {}}, RequestTenants{a, view("c")}}) {
+  auto replacement = view("a", 2);
+  replacement->manifest.outbound = a->manifest.outbound;
+  for (auto invalid : {RequestTenants{replacement, b}, RequestTenants{a, {}}, RequestTenants{a, view("c")}}) {
     try {
       RuntimeRequest bad(selected, invalid);
       throw std::runtime_error("accepted mixed or incomplete pair");
@@ -102,6 +108,147 @@ void lifetime(kj::WaitScope& wait) {
   }
   check(oldA.expired() && oldB.expired(), "snapshots outlived last callback");
 }
+
+std::shared_ptr<LoadedTenant> loaded(std::string id, uint64_t revision, uint32_t memory) {
+  auto t = view(id, revision);
+  auto& m = t->manifest;
+  m.defaultLimits = {8, memory, 17, 20};
+  m.quotas.logLinesPerSecond = revision + 20;
+  auto module = state::module(id, "export default {}");
+  auto package = state::package(id, {{{"main.js", "esm", module.key.hash, module.bytes.size()}}, {}, 0});
+  auto objects = std::make_shared<std::vector<state::CodeObject>>();
+  objects->push_back(module);
+  objects->push_back(package);
+  for (std::string name : {"app", "child"}) {
+    auto& w = m.workers[name];
+    VersionDefinition v;
+    v.versionId = "v";
+    v.mainModule = "main.js";
+    v.compatibilityDate = "2025-01-01";
+    v.contentHash = package.key.hash;
+    if (name == "app") {
+      v.bindings = {{"NEXT", id + "/child", "run"}};
+      v.secrets = {"SETTING"};
+      w.secrets["SETTING"] = {};
+      v.subrequestLimit = 4;
+    }
+    auto def = state::definition(id, name, v);
+    w.versions["v"] = {def.key.hash, revision};
+    w.active = ManifestPointer{"v", def.key.hash, {9, 0}};
+    objects->push_back(def);
+  }
+  t->content = objects;
+  return t;
+}
+
+void changes() {
+  RuntimeConsumers runtime;
+  auto a = loaded("a", 1, 128), b = loaded("b", 1, 256), c = loaded("c", 1, 256);
+  a->manifest.outbound = TenantOutbound{"b/app", "entry"};
+  auto first = runtime.publish(a, {}).at(0);
+  auto unrelated = runtime.publish(c, {}).at(0);
+  std::vector<std::string> callers{"a", "a", "cold", "c", "b"};
+  auto work = runtime.publish(b, callers);
+  check(work.size() == 2 && work.back()->revision == first->revision, "dependent update");
+  check(!runtime.finish(first, "late", true), "superseded prefetch won");
+  check(runtime.finish(work.back(), "retry", true) && runtime.current("a")->retry, "lost retry");
+  check(runtime.current("c") == unrelated && !runtime.current("cold"), "unrelated tenant touched");
+  check(runtime.maxNamedMemoryMiB() == 256, "maximum");
+  auto before = runtime.current("a");
+  runtime.evict("b");
+  check(runtime.current("a") == before, "eviction looked like deletion");
+  check(runtime.maxNamedMemoryMiB() == 256, "duplicate maximum lost");
+  check(runtime.deleted("b", callers).size() == 1 && !runtime.current("a")->error, "deletion skipped caller");
+  check(runtime.publish(loaded("c", 2, 48), {}).size() == 1, "replacement lost");
+  check(runtime.publish(c, {}).empty() && runtime.maxNamedMemoryMiB() == 128, "stale publish won");
+  check(runtime.retain(b)->view() == b && !runtime.current("b"), "retained view republished");
+  runtime.evict("a");
+  runtime.evict("c");
+  check(runtime.maxNamedMemoryMiB() == 0 && !runtime.finish(unrelated, {}, false), "late eviction reply");
+}
+
+void versions() {
+  RuntimeConsumers runtime;
+  auto old = loaded("a", 1, 64);
+  auto next = loaded("a", 2, 256);
+  unsigned opens = 0;
+  auto open = [&](const state::SecretIdentity& key, const auto&) {
+    check(key.tenantId == "a" && key.worker == "app" && key.name == "SETTING", "wrong secret identity");
+    return std::to_string(++opens);
+  };
+  std::shared_ptr<const RuntimeLogs> draining;
+  {
+    auto saved = runtime.publish(old, {}).at(0)->revision;
+    auto fresh = runtime.publish(next, {}).at(0)->revision;
+    auto trial = bindRuntime(saved, "app", {}, open, {}, "v");
+    auto root = trial.workers.at("a/app");
+    check(trial.workers.size() == 2 && trial.workers.at("a/child").limits.subrequests == 17,
+        "incomplete binding closure");
+    check(root.limits == WorkerLimits{9, 64, 4, 20} && root.secrets.at("SETTING") == "1", "trial inputs");
+    auto package = saved->content({"a", state::CodeKey::PACKAGE, root.pin.contentHash});
+    check(package && !saved->content({"b", state::CodeKey::PACKAGE, root.pin.contentHash}), "foreign package");
+    VersionPins pins{{"a/app", root.pin}};
+    auto forwarded = bindRuntime(fresh, "app", {}, open, pins);
+    const auto& current = forwarded.workers.at("a/app");
+    check(current.pin == root.pin && current.limits.memoryMiB == 256 &&
+        current.secrets.at("SETTING") == "2", "warm hash skipped runtime inputs");
+    pins.at("a/app").definitionHash = "other";
+    try {
+      bindRuntime(saved, "app", {}, open, pins);
+      throw std::runtime_error("mixed pin");
+    } catch (const kj::Exception&) {}
+    draining = trial.logs;
+    runtime.evict("a");
+  }
+  check(draining->linesPerSecond == 21 && draining->redactions == std::vector<std::string>{"1"},
+      "old output lost quota or redaction");
+}
+
+struct Access final : TenantAccess {
+  std::map<std::string, int> held;
+  kj::Promise<Lookup> byId(std::string) override { throw std::runtime_error("unexpected reload"); }
+  void pin(const Tenant& t) override { ++held[t->manifest.tenantId]; }
+  void unpin(std::string id) override { --held.at(id); }
+};
+
+void placement() {
+  Access catalog;
+  GenerationGate gate(5000);
+  auto a = view("a"), b = view("b");
+  a->manifest.outbound = TenantOutbound{"b/app", "entry"};
+  a->manifest.defaultLimits.memoryMiB = 384;
+  {
+    PendingPlacement held(catalog, RuntimeRequest({a, "app"}, {a, b}));
+    check(catalog.held["a"] == 1 && catalog.held["b"] == 1, "missing placement pin");
+    const uint32_t small[] = {128};
+    auto needed = held.requiredMiB(64, 256);
+    check(needed == 256 && generationCap(64, 384, 256) == 256 &&
+        generationCap(0, 0, 256) == 256 && generationCap(128, 64, 0) == 128, "sandbox cap");
+    check(gate.check(0, 500, needed, small, 256, false) == Placement::REQUEST_ROTATION, "no request");
+    check(gate.check(1, 500, 64, small, 256, true) == Placement::COVERED, "small request blocked");
+    check(gate.check(2, 500, needed, small, 128, false) == Placement::WAIT, "undersized dispatch");
+    check(gate.check(500, 500, needed, small, 128, false) == Placement::REFUSE, "extended wait");
+    check(gate.check(6000, 7000, needed, small, 128, false) == Placement::WAIT, "retired cap revived");
+    const uint32_t ready[] = {128, 256};
+    check(gate.check(6000, 7000, needed, ready, 128, false) == Placement::COVERED, "covering slot ignored");
+  }
+  check(!catalog.held["a"] && !catalog.held["b"], "leaked placement pin");
+  // A new maximum every 10 ms, even with instantaneous pool rotations.
+  GenerationGate slot(5000);
+  uint32_t running = 128;
+  unsigned starts = 0;
+  for (uint32_t i = 1; i <= 1200; ++i) {
+    auto now = i * 10;
+    auto need = 128 + i;
+    auto action = slot.check(now, now + 1000, need, {&running, 1}, generationCap(128, need, 0), false);
+    if (action == Placement::REQUEST_ROTATION) {
+      running = need;
+      ++starts;
+    } else check(action == Placement::WAIT, "ascending maximum dispatched early");
+  }
+  check(starts == 3, "unbounded generation starts");
+}
+
 }  // namespace
 
 int main() {
@@ -109,5 +256,8 @@ int main() {
   kj::WaitScope wait(loop);
   selection(wait);
   lifetime(wait);
+  changes();
+  versions();
+  placement();
   std::cout << "runtime consumers passed\n";
 }

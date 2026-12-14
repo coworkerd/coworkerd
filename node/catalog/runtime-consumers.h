@@ -1,6 +1,12 @@
 #pragma once
 
 #include "dependencies.h"
+#include "deployment.h"
+
+#include <map>
+#include <set>
+#include <span>
+#include <vector>
 
 #include <functional>
 #include <optional>
@@ -34,6 +40,125 @@ public:
 private:
   RequestTenants pair;
   std::string name;
+};
+
+
+// Build one index per published revision. No cache entry is keyed by a
+// package hash alone. Identical bytes do not imply identical bindings.
+class RuntimeRevision {
+public:
+  explicit RuntimeRevision(Tenant);
+  const Tenant& view() const { return tenant; }
+  const VersionDefinition* version(const std::string& worker, const std::string& label) const;
+  const state::CodeObject* content(const state::CodeKey&) const;
+  uint32_t maxMemoryMiB() const { return maximum; }
+
+private:
+  Tenant tenant;
+  std::map<std::pair<state::CodeKey::Kind, std::string>, size_t> objects;
+  std::map<std::pair<std::string, std::string>, VersionDefinition> versions;
+  uint32_t maximum = 0;
+};
+
+using Revision = std::shared_ptr<const RuntimeRevision>;
+using OpenSecret = std::function<std::optional<std::string>(
+    const state::SecretIdentity&, const state::SealedSecret&)>;
+
+struct RuntimeLogs {
+  std::string tenant;
+  uint64_t linesPerSecond, bufferBytes;
+  std::vector<std::string> redactions;
+};
+
+struct BoundWorker {
+  VersionPin pin;
+  WorkerLimits limits;
+  std::map<std::string, std::string> secrets;
+};
+
+struct RuntimeClosure {
+  Revision revision;
+  std::map<std::string, BoundWorker> workers;
+  // A draining generation can keep just this part through its final output.
+  std::shared_ptr<const RuntimeLogs> logs;
+};
+
+// A trial supplies its root label. Forwarded calls can also supply exact
+// pins for members of the service binding closure. Never consult current
+// residency for a missing version on the retained revision.
+RuntimeClosure bindRuntime(Revision, std::string worker, WorkerLimits node,
+    const OpenSecret&, const VersionPins& pins = {}, std::optional<std::string> trial = {});
+
+// Only verified catalog publications reach this single-loop adapter.
+// The dependency module supplies loaded callers of the changed provider.
+// Ticket identity also fences delayed retries on an unchanged caller.
+struct RuntimeUpdate {
+  Revision revision;
+  std::optional<std::string> error;
+  bool retry = false;
+};
+using RuntimeTicket = std::shared_ptr<const RuntimeUpdate>;
+class RuntimeConsumers {
+public:
+  std::vector<RuntimeTicket> publish(Tenant, std::span<const std::string> callers);
+  std::vector<RuntimeTicket> deleted(const std::string& id, std::span<const std::string> callers);
+  void evict(const std::string& id);
+  RuntimeTicket current(const std::string& id) const;
+  Revision retain(const Tenant&) const;
+  bool finish(const RuntimeTicket&, std::optional<std::string> error, bool retry);
+  uint32_t maxNamedMemoryMiB() const;
+
+private:
+  std::map<std::string, RuntimeTicket> loaded;
+  std::multiset<uint32_t> maxima;
+  void refresh(std::vector<RuntimeTicket>& work, const std::string& id,
+      std::span<const std::string> callers);
+};
+
+
+// Zero means uncapped. The pool records this value at spawn and reports
+// that same value for the rest of the generation's life.
+uint32_t generationCap(uint32_t nodeMiB, uint32_t maximumMiB, uint32_t sandboxMiB);
+
+enum class Placement { COVERED, REQUEST_ROTATION, WAIT, REFUSE };
+
+// One per pool slot, owned by the placement loop. Use the pool's automatic
+// rotation retry interval. The pool also deduplicates queued and running
+// rotations. The gate never queues a request or extends a deadline.
+class GenerationGate {
+public:
+  explicit GenerationGate(uint32_t retryMs);
+  Placement check(uint64_t nowMs, uint64_t deadlineMs, uint32_t requiredMiB,
+      std::span<const uint32_t> eligibleCaps, uint32_t nextCap, bool rotating);
+
+private:
+  uint32_t interval;
+  std::optional<uint64_t> last;
+};
+
+// TenantAccess outlives all pending placements and ownerships.
+class Residency {
+public:
+  Residency(TenantAccess&, const Tenant&);
+  Residency(const Residency&) = delete;
+  Residency& operator=(const Residency&) = delete;
+  ~Residency();
+
+private:
+  TenantAccess& catalog;
+  std::string tenantId;
+};
+
+class PendingPlacement {
+public:
+  PendingPlacement(TenantAccess&, RuntimeRequest);
+  const RuntimeRequest& request() const { return prepared; }
+  uint32_t requiredMiB(uint32_t nodeMiB, uint32_t sandboxMiB) const;
+
+private:
+  RuntimeRequest prepared;
+  Residency source;
+  std::optional<Residency> outbound;
 };
 
 }  // namespace coworkerd::catalog
