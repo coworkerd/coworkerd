@@ -755,12 +755,45 @@ struct VoluntaryDepartureStore::Coordination {
   struct NodeSlot {
     size_t activeDispatchFences = 0;
     size_t pendingMutationCallbacks = 0;
-    uint64_t failedMutationCallbackCount = 0;
+    VoluntaryDepartureState unpersistedWork;
     std::deque<kj::Own<kj::PromiseFulfiller<void>>> mutationDrainedWaiters;
     std::vector<std::weak_ptr<VoluntaryDepartureController::State>> controllers;
 
     ~NodeSlot() noexcept {
       try { mutationDrainedWaiters.clear(); } catch (...) {}
+    }
+
+    bool hasUnpersistedWork() const {
+      return !unpersistedWork.unsettledAdmittedAppends.empty() ||
+          !unpersistedWork.pendingLiveUploads.empty() ||
+          !unpersistedWork.retainedDeletedDatabases.empty() ||
+          !unpersistedWork.liveOwnedShards.empty();
+    }
+
+    void addUnpersistedWork(const VoluntaryDepartureState& work) {
+      unpersistedWork.unsettledAdmittedAppends.insert(
+          work.unsettledAdmittedAppends.begin(), work.unsettledAdmittedAppends.end());
+      unpersistedWork.pendingLiveUploads.insert(
+          work.pendingLiveUploads.begin(), work.pendingLiveUploads.end());
+      unpersistedWork.retainedDeletedDatabases.insert(
+          work.retainedDeletedDatabases.begin(), work.retainedDeletedDatabases.end());
+      unpersistedWork.liveOwnedShards.insert(
+          work.liveOwnedShards.begin(), work.liveOwnedShards.end());
+    }
+
+    void clearPersistedWork(const VoluntaryDepartureState& work) {
+      for (const auto& a : work.unsettledAdmittedAppends) {
+        unpersistedWork.unsettledAdmittedAppends.erase(a);
+      }
+      for (const auto& u : work.pendingLiveUploads) {
+        unpersistedWork.pendingLiveUploads.erase(u);
+      }
+      for (const auto& d : work.retainedDeletedDatabases) {
+        unpersistedWork.retainedDeletedDatabases.erase(d);
+      }
+      for (const auto& shard : work.liveOwnedShards) {
+        unpersistedWork.liveOwnedShards.erase(shard);
+      }
     }
 
     void notifyMutationDrained() {
@@ -779,6 +812,11 @@ struct VoluntaryDepartureStore::Coordination {
     return it != nodes.end() && it->second.activeDispatchFences > 0;
   }
 
+  bool hasUnpersistedWork(const std::string& nodeId) const {
+    auto it = nodes.find(nodeId);
+    return it != nodes.end() && it->second.hasUnpersistedWork();
+  }
+
   void pruneIfIdle(const std::string& nodeId) {
     auto it = nodes.find(nodeId);
     if (it == nodes.end()) return;
@@ -787,7 +825,8 @@ struct VoluntaryDepartureStore::Coordination {
         [](const std::weak_ptr<VoluntaryDepartureController::State>& wp) { return wp.expired(); }),
         slot.controllers.end());
     if (slot.controllers.empty() && slot.activeDispatchFences == 0 &&
-        slot.pendingMutationCallbacks == 0 && slot.mutationDrainedWaiters.empty()) {
+        slot.pendingMutationCallbacks == 0 && !slot.hasUnpersistedWork() &&
+        slot.mutationDrainedWaiters.empty()) {
       nodes.erase(it);
     }
   }
@@ -818,11 +857,14 @@ struct VoluntaryDepartureStore::Coordination {
   struct PendingMutationGuard {
     std::shared_ptr<Coordination> coord;
     std::string nodeId;
+    VoluntaryDepartureState trackedWork;
     bool active = false;
     bool completed = false;
 
-    PendingMutationGuard(std::shared_ptr<Coordination> c, std::string id, bool enabled)
-        : coord(std::move(c)), nodeId(std::move(id)), active(enabled) {
+    PendingMutationGuard(std::shared_ptr<Coordination> c, std::string id,
+        VoluntaryDepartureState work, bool enabled)
+        : coord(std::move(c)), nodeId(std::move(id)), trackedWork(std::move(work)),
+          active(enabled) {
       if (active) {
         ++coord->nodes[nodeId].pendingMutationCallbacks;
       }
@@ -830,14 +872,23 @@ struct VoluntaryDepartureStore::Coordination {
     PendingMutationGuard(const PendingMutationGuard&) = delete;
     PendingMutationGuard& operator=(const PendingMutationGuard&) = delete;
 
-    void markCompleted() { completed = true; }
+    void markPersisted() {
+      completed = true;
+      if (!active) return;
+      auto it = coord->nodes.find(nodeId);
+      if (it != coord->nodes.end()) {
+        it->second.clearPersistedWork(trackedWork);
+      }
+    }
+
+    void markRejectedAfterDispatch() { completed = true; }
 
     ~PendingMutationGuard() {
       if (!active) return;
       auto it = coord->nodes.find(nodeId);
       if (it == coord->nodes.end()) return;
       auto& slot = it->second;
-      if (!completed) ++slot.failedMutationCallbackCount;
+      if (!completed) slot.addUnpersistedWork(trackedWork);
       if (slot.pendingMutationCallbacks > 0) --slot.pendingMutationCallbacks;
       if (slot.pendingMutationCallbacks == 0) slot.notifyMutationDrained();
       coord->pruneIfIdle(nodeId);
@@ -971,13 +1022,20 @@ kj::Promise<void> VoluntaryDepartureController::beginDeparture(
   state->current.partnerAppendsClosed = true;
   state->current.ownerAdmissionClosed = true;
 
+  VoluntaryDepartureState trackedWork;
+  if (addsWork) {
+    trackedWork.unsettledAdmittedAppends = unsettledAdmittedAppends;
+    trackedWork.pendingLiveUploads = pendingLiveUploads;
+    trackedWork.retainedDeletedDatabases = retainedDeletedDatabases;
+    trackedWork.liveOwnedShards = liveOwnedShards;
+  }
   VoluntaryDepartureStore::Coordination::PendingMutationGuard pendingGuard(
-      state->coord, state->id, addsWork);
+      state->coord, state->id, std::move(trackedWork), addsWork);
   auto guard = co_await state->mutex.lock();
   state->current = co_await state->localStore.update(state->id, [&](VoluntaryDepartureState& s) {
-    if (addsWork) {
-      KJ_REQUIRE(!s.retirementDispatched,
-          "cannot add voluntary departure work after retirement dispatch",
+    if (addsWork && s.retirementDispatched) {
+      pendingGuard.markRejectedAfterDispatch();
+      KJ_FAIL_REQUIRE("cannot add voluntary departure work after retirement dispatch",
           state->id.c_str());
     }
     s.departureIntentPersisted = true;
@@ -991,7 +1049,7 @@ kj::Promise<void> VoluntaryDepartureController::beginDeparture(
     s.liveOwnedShards.insert(liveOwnedShards.begin(), liveOwnedShards.end());
   });
   state->loaded = true;
-  pendingGuard.markCompleted();
+  pendingGuard.markPersisted();
   co_return;
 }
 
@@ -1005,20 +1063,26 @@ kj::Promise<void> VoluntaryDepartureController::recordRetainedDeletedDatabase(st
       "cannot record retained deleted database once retirement dispatch has begun",
       state->id.c_str(), databaseId.c_str());
 
+  VoluntaryDepartureState trackedWork;
+  trackedWork.retainedDeletedDatabases.insert(databaseId);
   VoluntaryDepartureStore::Coordination::PendingMutationGuard pendingGuard(
-      state->coord, state->id, true);
+      state->coord, state->id, std::move(trackedWork), true);
   auto guard = co_await state->mutex.lock();
-  KJ_REQUIRE(!state->current.retirementDispatched,
-      "cannot record retained deleted database after retirement dispatch",
-      state->id.c_str(), databaseId.c_str());
-  state->current = co_await state->localStore.update(state->id, [&](VoluntaryDepartureState& s) {
-    KJ_REQUIRE(!s.retirementDispatched,
-        "cannot record retained deleted database after retirement dispatch",
+  if (state->current.retirementDispatched) {
+    pendingGuard.markRejectedAfterDispatch();
+    KJ_FAIL_REQUIRE("cannot record retained deleted database after retirement dispatch",
         state->id.c_str(), databaseId.c_str());
+  }
+  state->current = co_await state->localStore.update(state->id, [&](VoluntaryDepartureState& s) {
+    if (s.retirementDispatched) {
+      pendingGuard.markRejectedAfterDispatch();
+      KJ_FAIL_REQUIRE("cannot record retained deleted database after retirement dispatch",
+          state->id.c_str(), databaseId.c_str());
+    }
     s.retainedDeletedDatabases.insert(databaseId);
   });
   if (state->current.departureActive()) state->admissionClosedLocally = true;
-  pendingGuard.markCompleted();
+  pendingGuard.markPersisted();
   co_return;
 }
 
@@ -1111,6 +1175,9 @@ kj::Promise<void> VoluntaryDepartureController::drain(VoluntaryDepartureIO& io) 
           "voluntary drain requires persisted departure intent first", state->id.c_str());
       KJ_REQUIRE(state->current.unsettledAdmittedAppends.empty(),
           "voluntary drain requires settling admitted appends first", state->id.c_str());
+      KJ_REQUIRE(!state->coord->hasUnpersistedWork(state->id),
+          "voluntary drain requires recording failed departure updates before finishing",
+          state->id.c_str());
       if (!state->current.pendingLiveUploads.empty()) {
         nextUpload = *state->current.pendingLiveUploads.begin();
       } else if (!state->current.retainedDeletedDatabases.empty()) {
@@ -1200,7 +1267,6 @@ kj::Promise<Retirement> retireVoluntaryNode(
   // checking durable preconditions and dispatching cluster/retired-nodes/<id> (§6.4, §12).
   auto coord = localStore.coordination();
   VoluntaryDepartureStore::Coordination::DispatchFenceGuard dispatchFence(coord, request.nodeId);
-  const uint64_t failuresBefore = coord->nodes[request.nodeId].failedMutationCallbackCount;
 
   std::vector<std::shared_ptr<VoluntaryDepartureController::State>> lockedControllers;
   std::vector<VoluntaryDepartureController::State::AsyncMutex::Guard> controllerGuards;
@@ -1225,8 +1291,10 @@ kj::Promise<Retirement> retireVoluntaryNode(
     break;
   }
 
-  KJ_REQUIRE(coord->nodes[request.nodeId].failedMutationCallbackCount == failuresBefore,
-      "pending voluntary departure callback failed before retirement dispatch",
+  // Keep retirement blocked across retries until every failed deletion/work
+  // callback has been durably recorded (and then reclaimed/drained below).
+  KJ_REQUIRE(!coord->hasUnpersistedWork(request.nodeId),
+      "voluntary retirement blocked until failed departure callbacks are durably recorded and settled",
       request.nodeId.c_str());
 
   // Atomically check every voluntary precondition against the latest serialized

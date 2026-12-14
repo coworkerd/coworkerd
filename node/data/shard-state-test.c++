@@ -1826,7 +1826,8 @@ void testVoluntaryRetirementRestartAndDeletedSettlement(kj::WaitScope& ws) {
     }
 
     // 5. If a queued deletion callback fails to persist while retirement is waiting to
-    //    drain it, retirement MUST refuse instead of retiring over an unpersisted deletion!
+    //    drain it, retirement MUST stay blocked across ALL retries (both ctrl.retire
+    //    and direct retireNode) until del-fail-flush is durably recorded AND reclaimed!
     {
       auto loadGate = kj::newPromiseAndFulfiller<void>();
       auto loadEntered = kj::newPromiseAndFulfiller<void>();
@@ -1848,6 +1849,40 @@ void testVoluntaryRetirementRestartAndDeletedSettlement(kj::WaitScope& ws) {
       check(store.ops.empty() && store.retiredRecords.empty() &&
           !depStore.persisted["node-d"].retirementDispatched,
           "failed deletion callback prevented premature retirement dispatch");
+
+      // Subsequent retries BEFORE del-fail-flush is recorded and reclaimed MUST STILL refuse!
+      expectKjFailure([&] { (void)ctrl.retire(store, reqD).wait(ws); },
+          "retry via ctrl.retire must still refuse while del-fail-flush remains unrecorded");
+      expectKjFailure([&] {
+        (void)retireNode(store, reqD, VoluntaryDepartureProof{&depStore}).wait(ws);
+      }, "retry via direct retireNode must still refuse while del-fail-flush remains unrecorded");
+      expectKjFailure([&] { ctrl.drain(io).wait(ws); },
+          "drain must refuse while failed deletion del-fail-flush remains unrecorded");
+      check(store.ops.empty() && store.retiredRecords.empty() &&
+          !depStore.persisted["node-d"].retirementDispatched,
+          "retries before recording del-fail-flush did not dispatch retirement");
+
+      // Recording and reclaiming a different database must NOT clear del-fail-flush!
+      ctrl.recordRetainedDeletedDatabase("del-other").wait(ws);
+      ctrl.settleAndReclaimDeletedDatabase(io, "del-other").wait(ws);
+      expectKjFailure([&] { (void)ctrl.retire(store, reqD).wait(ws); },
+          "retirement must still refuse after reclaiming an unrelated database");
+
+      // Recording del-fail-flush durably moves it into retainedDeletedDatabases;
+      // retirement MUST still refuse until del-fail-flush is locally reclaimed!
+      ctrl.recordRetainedDeletedDatabase("del-fail-flush").wait(ws);
+      check(depStore.persisted["node-d"].retainedDeletedDatabases == std::set<std::string>{"del-fail-flush"},
+          "del-fail-flush is now durably recorded");
+      expectKjFailure([&] { (void)ctrl.retire(store, reqD).wait(ws); },
+          "retirement must still refuse after recording del-fail-flush before reclamation");
+      check(store.ops.empty() && store.retiredRecords.empty() &&
+          !depStore.persisted["node-d"].retirementDispatched,
+          "retirement remained blocked until del-fail-flush reclamation");
+
+      // Now locally reclaim del-fail-flush via drain(io).
+      ctrl.drain(io).wait(ws);
+      check(depStore.persisted["node-d"].retainedDeletedDatabases.empty(),
+          "drain locally reclaimed del-fail-flush");
     }
 
     // 6. Paused recover() with NO queued deletion callback: retirement waits for
@@ -1890,8 +1925,9 @@ void testVoluntaryRetirementRestartAndDeletedSettlement(kj::WaitScope& ws) {
       createGate.fulfiller->fulfill();
       auto rec = retTaskFinal.wait(ws);
       check(rec == reqD && io.uploaded == std::vector<std::string>{"live-1"} &&
-          (io.reclaimed == std::vector<std::string>{"del-1", "del-2", "del-queued-1", "del-queued-2"}),
-          "retirement succeeded only after all retained deleted databases were locally reclaimed");
+          (io.reclaimed == std::vector<std::string>{
+              "del-1", "del-2", "del-queued-1", "del-queued-2", "del-other", "del-fail-flush"}),
+          "retirement succeeded only after all retained deleted databases (including del-fail-flush) were locally reclaimed");
     }
   }
 
