@@ -1,4 +1,7 @@
 #include "restore.h"
+#include "object-store-test-support.h"
+
+#include <kj/debug.h>
 
 #include <algorithm>
 #include <array>
@@ -248,6 +251,11 @@ struct Store final: RestoreSource {
   std::unique_ptr<Scratch> newScratch() override { return std::make_unique<Memory>(*this); }
   std::vector<ObjectListingPage> pages;
   std::map<std::string, End> metadata;
+  std::optional<ListedObject> uploaded;
+  std::string validator(const File& file) const {
+    if (uploaded && uploaded->key == key(FileKey{database, file})) return uploaded->etag;
+    return "\"v1\"";
+  }
   std::vector<File> inspected;
   std::vector<File> replayed;
   size_t streams = 0;
@@ -262,7 +270,8 @@ struct Store final: RestoreSource {
     page.nextToken = std::move(token);
     for (const auto& entry : files) {
       auto f = entry.file;
-      page.objects.push_back({key(FileKey{database, f}), entry.lastModifiedUnixMs, "v1"});
+      auto tag = validator(f);
+      page.objects.push_back({key(FileKey{database, f}), entry.lastModifiedUnixMs, tag.substr(1, tag.size() - 2)});
       metadata[fileName(f)] = {int64_t(f.end * 10), f.start - 1, f.end};
     }
     std::ranges::sort(page.objects, {}, &ListedObject::key);
@@ -276,7 +285,7 @@ struct Store final: RestoreSource {
   }
   kj::Promise<End> inspect(FileKey key, std::string tag) override {
     check(next == pages.size(), "metadata read before matching scans");
-    check(key.database == database && tag == "\"v1\"", "metadata identity");
+    check(key.database == database && tag == validator(key.file), "metadata identity");
     inspected.push_back(key.file);
     return metadata.at(fileName(key.file));
   }
@@ -286,7 +295,7 @@ struct Store final: RestoreSource {
     replayed.clear();
     for (auto& part : parts) {
       const auto& end = metadata.at(fileName(part.file));
-      check(part.etag == "\"v1\"" && part.end.unixMs == end.unixMs &&
+      check(part.etag == validator(part.file) && part.end.unixMs == end.unixMs &&
           part.end.preChecksum == end.preChecksum && part.end.postChecksum == end.postChecksum,
           "replay must use inspected validators and metadata");
       replayed.push_back(part.file);
@@ -349,6 +358,52 @@ void retention(kj::WaitScope& wait) {
   auto direct = overlap.lookup(wait, end);
   check(timed && direct && timed->resolved == end && direct->resolved == end,
       "coverage of position 1 alone cannot expire the log through 2");
+}
+
+void competingMerge(kj::WaitScope& wait) {
+  test::TransferStore bucket;
+  const auto name = key(FileKey{database, merge.file});
+  const Bookmark one{database, 1, 1, onePageDigest};
+  const Bookmark two{database, 2, 2, onePageDigest};
+  auto lookup = [&](const ListedObject& head, bool expired) {
+    Store store;
+    store.uploaded = head;
+    // Both scans happen after HEAD. Neither has access to an older clock.
+    for (int i = 0; i < 2; ++i) {
+      store.page({first, {merge.file, head.lastModifiedUnixMs, 0}}, head.pageDateUnixMs);
+    }
+    for (const auto& request : std::array<std::variant<int64_t, Bookmark>, 2>{10, one}) {
+      auto point = store.lookup(wait, request);
+      check(expired ? !point : point && point->resolved == one, "a collision cannot revive the covered endpoint");
+    }
+    auto end = store.lookup(wait, two);
+    check(end && end->resolved == two && store.replayed == std::vector{merge.file},
+        "the original merge still supplies its own end");
+  };
+
+  bucket.nowUnixMs = 10;
+  auto a = bucket.beginMultipart(name).wait(wait);
+  auto b = bucket.beginMultipart(name).wait(wait);
+  auto partA = bucket.uploadPart(name, a, 1, "original").wait(wait);
+  auto partB = bucket.uploadPart(name, b, 1, "rival").wait(wait);
+  bucket.completeMultipart(name, a, {partA}).wait(wait);
+  bucket.nowUnixMs = 109;
+  auto original = bucket.headObject(name).wait(wait);
+  check(original && original->lastModifiedUnixMs == 10 && ObjectStore::strongETag(original->etag),
+      "expected the original merge");
+  lookup(*original, false);
+  bucket.nowUnixMs = 110;
+  lookup(bucket.headObject(name).wait(wait).value(), true);
+
+  bucket.nowUnixMs = 120;
+  auto conflict = kj::runCatchingExceptions([&] { bucket.completeMultipart(name, b, {partB}).wait(wait); });
+  check(isWriteConflict(KJ_REQUIRE_NONNULL(conflict)), "second multipart completion must lose");
+  auto kept = bucket.headObject(name).wait(wait);
+  check(kept && kept->etag == original->etag, "merge collision changed the validator");
+  check(kept->lastModifiedUnixMs == original->lastModifiedUnixMs, "merge collision reset coverage time");
+  check(bucket.getRange(name, 0, kept->size, kept->etag).wait(wait).bytes == "original",
+      "merge collision changed the bytes");
+  lookup(*kept, true);
 }
 
 void remergedEndpoint(kj::WaitScope& wait) {
@@ -1211,6 +1266,7 @@ int main() {
   kj::WaitScope wait(loop);
   pageOrders();
   lateUnconfirmedLog(wait);
+  competingMerge(wait);
   remergedEndpoint(wait);
   latePartnerLog(wait);
   delayedFile(wait);
