@@ -94,7 +94,7 @@ public:
   }
 
   kj::Promise<Creation> createTerm(TermRecord proposal,
-      std::optional<std::span<const Member>> expected) override {
+      std::optional<std::span<const Member>> expected, typename Store::CheckPartners checkPartners) override {
     requireScope(proposal.shard);
     KJ_REQUIRE(!fenced(proposal), "fenced term proposal");
     auto bytes = codecs.encodeTerm(proposal);
@@ -106,6 +106,10 @@ public:
       if (!(co_await compareMembers({expected->begin(), expected->end()}, true))) {
         co_return Creation::STALE_MEMBERSHIP;
       }
+      // A returning peer can reconnect during either wait without
+      // changing its membership epoch. Use the term module's live plan
+      // here and never re-evaluate it after dispatch or on read-back.
+      if (checkPartners && !checkPartners()) co_return Creation::STALE_PARTNERS;
       KJ_REQUIRE(!fenced(proposal), "term fenced before dispatch");
       winner = co_await create(target, bytes);
     } else {

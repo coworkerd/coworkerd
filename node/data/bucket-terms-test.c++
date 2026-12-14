@@ -15,14 +15,16 @@ const std::vector<Member> original{self, {"peer", 26}};
 // The standalone target uses the public data types and the incoming
 // term-store contract until the term implementation lands.
 struct TestTermStore {
-  enum class Creation { MATCH, CONFLICT, STALE_MEMBERSHIP };
+  enum class Creation { MATCH, CONFLICT, STALE_MEMBERSHIP, STALE_PARTNERS };
+  using CheckPartners = std::function<bool()>;
   virtual ~TestTermStore() = default;
   virtual kj::Promise<bool> active(Shard) = 0;
   virtual kj::Promise<void> checkMarker() = 0;
   virtual kj::Promise<std::optional<TermRecord>> latest(Shard) = 0;
   virtual kj::Promise<std::optional<TermRecord>> previous(Shard, uint64_t) = 0;
   virtual kj::Promise<bool> membershipCurrent(Shard, std::span<const Member>) = 0;
-  virtual kj::Promise<Creation> createTerm(TermRecord, std::optional<std::span<const Member>>) = 0;
+  virtual kj::Promise<Creation> createTerm(
+      TermRecord, std::optional<std::span<const Member>>, CheckPartners) = 0;
   virtual kj::Promise<Start> createStart(Shard, uint64_t, Start) = 0;
   virtual kj::Promise<std::optional<Start>> start(Shard, uint64_t) = 0;
   virtual kj::Promise<std::optional<Release>> release(Shard, uint64_t) = 0;
@@ -188,16 +190,16 @@ void winners(kj::WaitScope& wait) {
     Store store;
     auto terms = store.terms();
     store.mode = mode;
-    expect(terms.createTerm(proposal(), original).wait(wait) == Creation::MATCH, "lost our own term");
+    expect(terms.createTerm(proposal(), original, {}).wait(wait) == Creation::MATCH, "lost our own term");
     expect(store.bucket.at(name(9)) == Records{}.encodeTerm(proposal()), "wrong term key or body");
     expect(store.reads == (mode == Store::LOST ? 1 : 0), "unproved create");
-    expect(terms.createTerm(proposal(), std::nullopt).wait(wait) == Creation::MATCH, "same proposal did not resume");
+    expect(terms.createTerm(proposal(), std::nullopt, {}).wait(wait) == Creation::MATCH, "same proposal did not resume");
     store.bucket[name(9)] += "-extra";
-    expect(terms.createTerm(proposal(), original).wait(wait) == Creation::CONFLICT, "accepted different bytes");
+    expect(terms.createTerm(proposal(), original, {}).wait(wait) == Creation::CONFLICT, "accepted different bytes");
     store.bucket[name(9)] = Records{}.encodeTerm(proposal());
     auto another = proposal();
     another.nonce[0] = 'f';
-    expect(terms.createTerm(another, std::nullopt).wait(wait) == Creation::CONFLICT, "ignored the proposal nonce");
+    expect(terms.createTerm(another, std::nullopt, {}).wait(wait) == Creation::CONFLICT, "ignored the proposal nonce");
     expect(terms.createStart(shard, 9, Start::VOID).wait(wait) == Start::VOID, "lost a VOID");
     expect(terms.createStart(shard, 9, Start::OPEN).wait(wait) == Start::VOID, "overrode a VOID");
     store.bucket[name(9, EpochKey::START)] = "invalid";
@@ -207,12 +209,12 @@ void winners(kj::WaitScope& wait) {
   Store store;
   auto terms = store.terms();
   store.mode = Store::IN_FLIGHT;
-  rejected(terms.createTerm(proposal(), original), wait);
+  rejected(terms.createTerm(proposal(), original, {}), wait);
   rejected(terms.createStart(shard, 9, Start::OPEN), wait);
   expect(store.reads == 2 && store.writes == 2, "409 proved success or triggered a second PUT");
   store.mode = Store::FAILED;
   store.bucket[name(9)] = Records{}.encodeTerm(proposal());
-  rejected(terms.createTerm(proposal(), original), wait);
+  rejected(terms.createTerm(proposal(), original, {}), wait);
   expect(store.reads == 2, "definite failure became a successful retry");
 }
 
@@ -226,22 +228,23 @@ void queuedCreate(kj::WaitScope& wait) {
     auto terms = store.terms();
     expect(terms.membershipCurrent(shard, original).wait(wait), "rejected original membership");
     auto snapshot = original;
-    auto pending = terms.createTerm(proposal(), snapshot);
+    unsigned checks = 0;
+    auto pending = terms.createTerm(proposal(), snapshot, [&] { ++checks; return false; });
     expect(!pending.poll(wait) && !store.writes && store.membershipReads == 1, "checked before dequeue");
     snapshot = store.current = changed;
     gate.fulfiller->fulfill();
     expect(pending.wait(wait) == Creation::STALE_MEMBERSHIP && store.membershipReads == 2 &&
-        !store.writes && store.bucket.empty(), "dispatched a stale queued proposal");
+        !checks && !store.writes && store.bucket.empty(), "dispatched a stale queued proposal");
   }
   Store store;
   auto terms = store.terms();
   store.incomplete = true;
-  rejected(terms.createTerm(proposal(), original), wait);
+  rejected(terms.createTerm(proposal(), original, {}), wait);
   store.incomplete = false;
   for (auto invalid: std::vector<Member>{self, {"", 1}, {"..", 1}, {"join", 0}}) {
     store.current = original;
     store.current.push_back(invalid);
-    rejected(terms.createTerm(proposal(), store.current), wait);
+    rejected(terms.createTerm(proposal(), store.current, {}), wait);
   }
   store.current = {{"peer", 26}};
   expect(!terms.membershipCurrent(shard, store.current).wait(wait), "accepted a view without the owner");
@@ -250,14 +253,58 @@ void queuedCreate(kj::WaitScope& wait) {
   rejected(terms.membershipCurrent(other, original), wait);
   store.current = original;
   store.afterRead = [&] { store.stopped = true; };
-  rejected(terms.createTerm(proposal(), original), wait);
+  rejected(terms.createTerm(proposal(), original, {}), wait);
   auto next = proposal();
   ++next.number;
   expect(terms.fenced(proposal()) && !terms.fenced(next), "old fence did not distinguish a successor");
   store.stopped = false;
   store.afterRead = [&] { store.live = false; };
-  rejected(terms.createTerm(proposal(), original), wait);
+  rejected(terms.createTerm(proposal(), original, {}), wait);
   expect(!store.reads && !store.writes, "wrote or probed after an uncertain or fenced check");
+}
+
+void returningPartner(kj::WaitScope& wait) {
+  // O3 has already selected the returning peer. Its id and epoch stay
+  // fixed across a disconnect and reconnect. Only the stable interval resets.
+  for (bool duringRead: {false, true}) {
+    Store store;
+    auto terms = store.terms();
+    auto gate = kj::newPromiseAndFulfiller<void>();
+    store.queued = [&] { return kj::mv(gate.promise); };
+    Connection link{"peer", true, false, 10};
+    auto reconnect = [&] {
+      link.reachable = false;
+      link.unchangedMs = 0;
+      link.reachable = true;
+    };
+    unsigned checks = 0;
+    auto eligible = [&] { ++checks; return link.reachable && link.unchangedMs >= 10; };
+    expect(terms.membershipCurrent(shard, original).wait(wait) && eligible(), "invalid starting decision");
+    auto pending = terms.createTerm(proposal(), original, eligible);
+    expect(!pending.poll(wait) && checks == 1, "checked the plan before the queue drained");
+    if (duringRead) store.afterRead = reconnect;
+    else reconnect();
+    gate.fulfiller->fulfill();
+    expect(pending.wait(wait) == Creation::STALE_PARTNERS && store.membershipReads == 2 && checks == 2 &&
+        !store.writes && store.bucket.empty(), "sent a stale partner plan after reconnect");
+
+    store.queued = [] { return kj::READY_NOW; };
+    store.afterRead = [] {};
+    link.unchangedMs = 10;
+    expect(terms.createTerm(proposal(), original, eligible).wait(wait) == Creation::MATCH &&
+        checks == 3 && store.writes == 1, "stable peer could not requalify");
+  }
+
+  Store store;
+  auto terms = store.terms();
+  rejected(terms.createTerm(proposal(), original, []() -> bool {
+    throw KJ_EXCEPTION(FAILED, "connection state unknown");
+  }), wait);
+  rejected(terms.createTerm(proposal(), original, [&] {
+    store.stopped = true;
+    return true;
+  }), wait);
+  expect(!store.writes && !store.reads, "dispatched without current eligibility or authority");
 }
 
 void joinAfterDispatch(kj::WaitScope& wait) {
@@ -266,16 +313,19 @@ void joinAfterDispatch(kj::WaitScope& wait) {
   auto terms = store.terms();
   auto gate = kj::newPromiseAndFulfiller<void>();
   store.onWrite = [&] { return kj::mv(gate.promise); };
-  auto pending = terms.createTerm(proposal(), original);
-  expect(!pending.poll(wait) && store.writes == 1 && store.bucket.empty(), "missing dispatched create");
+  unsigned checks = 0;
+  auto eligible = [&] { ++checks; return store.writes == 0; };
+  auto pending = terms.createTerm(proposal(), original, eligible);
+  expect(!pending.poll(wait) && checks == 1 && store.writes == 1 && store.bucket.empty(),
+      "missing dispatch after eligibility check");
   store.current.push_back({"late", 10});
   gate.fulfiller->fulfill();
   expect(pending.wait(wait) == Creation::MATCH && store.membershipReads == 1, "join invalidated the winner");
   store.incomplete = true;
-  expect(terms.createTerm(proposal(), std::nullopt).wait(wait) == Creation::MATCH,
-      "retried a winner against a different membership");
+  expect(terms.createTerm(proposal(), std::nullopt, eligible).wait(wait) == Creation::MATCH && checks == 1,
+      "rechecked membership or eligibility on read-back");
   store.bucket.clear();
-  rejected(terms.createTerm(proposal(), std::nullopt), wait);
+  rejected(terms.createTerm(proposal(), std::nullopt, {}), wait);
   expect(store.writes == 1 && store.reads == 3 && store.bucket.empty(), "recreated a purged proposal");
 }
 
@@ -311,15 +361,15 @@ void fenced(kj::WaitScope& wait) {
   auto terms = store.terms();
   auto record = proposal();
   record.instance = "restarted";
-  rejected(terms.createTerm(record, original), wait);
+  rejected(terms.createTerm(record, original, {}), wait);
   record = proposal();
   ++record.owner.nodeEpoch;
-  rejected(terms.createTerm(record, original), wait);
+  rejected(terms.createTerm(record, original, {}), wait);
   record.owner = {"other", self.nodeEpoch};
-  rejected(terms.createTerm(record, original), wait);
+  rejected(terms.createTerm(record, original, {}), wait);
   store.live = false;
   expect(terms.fenced(proposal()), "expired lease left the term usable");
-  rejected(terms.createTerm(proposal(), original), wait);
+  rejected(terms.createTerm(proposal(), original, {}), wait);
   rejected(terms.createStart(shard, 9, Start::OPEN), wait);
   expect(store.writes == 0, "fenced owner wrote to the store");
 
@@ -328,7 +378,7 @@ void fenced(kj::WaitScope& wait) {
     auto attempt = slow.terms();
     auto gate = kj::newPromiseAndFulfiller<void>();
     slow.onWrite = [&] { return kj::mv(gate.promise); };
-    auto pending = attempt.createTerm(proposal(), original);
+    auto pending = attempt.createTerm(proposal(), original, {});
     expect(!pending.poll(wait), "claimed before response");
     slow.live = !expire;
     slow.stopped = !expire;
@@ -349,6 +399,7 @@ int main() {
   evidence(wait);
   winners(wait);
   queuedCreate(wait);
+  returningPartner(wait);
   joinAfterDispatch(wait);
   releases(wait);
   fenced(wait);
