@@ -39,9 +39,14 @@ public:
   // Absence can race a late create. Keep this attempt on the same sequence.
   virtual kj::Promise<std::optional<Claim>> readClaim(std::string hostname, uint64_t sequence) = 0;
   virtual kj::Promise<std::optional<Manifest>> current(std::string tenantId) = 0;
-  // Conditional manifest edits apply to this pair only. Fakes may interleave
-  // a removal, another writer's add or a lost create reply at each await.
+  // Insert only if absent. Replacement and removal compare the stored
+  // hostname, tenant, random number and sequence on every revision retry.
+  // A changed pair returns false without touching its successor.
   virtual kj::Promise<bool> listPair(Claim) = 0;
+  // One conditional manifest edit of the same tenant and hostname. A
+  // different claim won the original slot. Use a fresh number and later
+  // sequence. Never implement replacement as removal followed by addition.
+  virtual kj::Promise<bool> replacePair(Claim expected, Claim replacement) = 0;
   virtual kj::Promise<bool> removePair(Claim) = 0;
   virtual kj::Promise<bool> createOnce(Claim) = 0;
   virtual kj::Promise<void> publishHints(Claim) = 0;
@@ -52,8 +57,10 @@ public:
 // fresh pair and create k+1. An existing claim with that exact tenant and
 // number also succeeds. The same tenant with another number is a conflict.
 // A lost race removes only our own pair. A successful claim publishes a
-// change even if a reader already saw the revision. Repair an interrupted
-// add with its original number only while still listed and unclaimed.
+// change even if a reader already saw the revision. Repair first reads the
+// stored sequence. Retry an absent claim with the original number there.
+// On a different claim, check ownership again before replacing the pair
+// or removing just that attempt. Never carry its number to a later slot.
 // A historical success does not establish present ownership. Recheck largest
 // and its pair. Never roll back current or remove a replacement pair.
 kj::Promise<ClaimResult> addHostname(ClaimStore&, std::string tenantId, std::string hostname);
