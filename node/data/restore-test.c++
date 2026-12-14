@@ -608,6 +608,33 @@ void timestampGap(kj::WaitScope& wait) {
   auto end = store.lookup(wait, 30);
   check(end && end->resolved.through == 3 && store.streams == 2 &&
       store.replayed == std::vector{first.file, second.file, third.file}, "replay by commit, not by time");
+
+  // T2 cuts at 3 and supplies the third log. Change only the snapshot's
+  // term. A delayed T1 snapshot cannot bridge the filtered second log.
+  const ListedFile cut{{File::CUT, 3, 3, {1, 2}}, 4, 0};
+  const ListedFile last{{File::SMALL_LOG, 3, 3, {1, 2}}, 5, 0};
+  const Bookmark expected{database, 3, 3, onePageDigest};
+  for (bool eligible : {true, false}) {
+    const ListedFile snapshot{{File::SNAPSHOT, 1, 3, eligible ? last.file.term : first.file.term}, 6, 0};
+    Store history;
+    for (int i = 0; i < 2; ++i) history.page({first, second, cut, last, snapshot}, 31);
+    history.metadata.at(fileName(second.file)).unixMs = 30;
+    history.metadata.at(fileName(last.file)).unixMs = 20;
+    history.metadata.at(fileName(snapshot.file)).unixMs = 20;
+    auto atGap = history.lookup(wait, 20);
+    if (eligible) {
+      check(atGap && atGap->resolved == expected && history.replayed == std::vector{snapshot.file},
+          "an eligible snapshot through 3 must bridge the filtered gap");
+    } else {
+      check(!atGap && history.streams == 0 &&
+          std::ranges::find(history.inspected, snapshot.file) == history.inspected.end(),
+          "an excluded snapshot cannot bridge the filtered gap");
+      auto complete = history.lookup(wait, 30);
+      check(complete && complete->resolved == expected &&
+          history.replayed == std::vector{first.file, second.file, last.file},
+          "the cut must preserve the current log and both earlier positions");
+    }
+  }
 }
 
 // Independent vectors for three 512-byte pages filled with H,A,B and
@@ -805,14 +832,23 @@ void boundaries(kj::WaitScope& wait) {
   check(joined && joined->resolved.through == 4, "overlap does not require an exact pre-checksum");
   check(!overlap.lookup(wait, Bookmark{database, 2, 2, onePageDigest}), "no bookmark inside a merged file");
 
-  // Prefer an exact join even when an overlapping merge has the same
-  // term and end. An invalid exact checksum cannot fall back to the merge.
-  const ListedFile exactTail{{File::SMALL_LOG, 4, 4, {1, 2}}, 101, 0};
-  Store tied;
-  for (int i = 0; i < 2; ++i) tied.page({older, tail, exactTail}, 105);
-  tied.metadata.at(fileName(exactTail.file)).preChecksum = 999;
-  check(!tied.lookup(wait, 40) && !tied.lookup(wait, Bookmark{database, 4, 4, onePageDigest}),
-      "failed exact join cannot fall back to overlap");
+  // An exact join wins a term and end tie at either level. A failed
+  // pre-check ends the lookup even though the overlap remains usable.
+  for (auto kind : {File::SMALL_LOG, File::MERGED_LOG}) {
+    const ListedFile exactTail{{kind, 4, 4, {1, 2}}, 101, 0};
+    Store tied;
+    for (int i = 0; i < 2; ++i) tied.page({older, tail, exactTail}, 105);
+    const Bookmark four{database, 4, 4, onePageDigest};
+    const std::array<std::variant<int64_t, Bookmark>, 2> targets{40, four};
+    for (const auto& target : targets) {
+      auto result = tied.lookup(wait, target);
+      check(result && result->resolved == four && tied.replayed == std::vector{older.file, exactTail.file},
+          "the exact join must win regardless of merge level");
+    }
+    tied.metadata.at(fileName(exactTail.file)).preChecksum = 999;
+    for (const auto& target : targets)
+      check(!tied.lookup(wait, target) && tied.replayed.empty(), "failed exact join cannot fall back to overlap");
+  }
 
   Store missing;
   for (int i = 0; i < 2; ++i) missing.page({second}, 100);
