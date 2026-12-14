@@ -176,6 +176,7 @@ struct Fake final: PartnerIO, TestCodec {
   bool failFlush = false, failCreate = false, failEvidence = false, failFence = false;
   bool full = false, lookupFails = false, expireDuringReplay = false;
   mutable bool live = true;
+  bool expireDuringNamespaceRead = false;
   std::optional<uint32_t> missingDatabase;
   std::optional<uint32_t> failingDatabase;
   static constexpr uint64_t overhead = 81;
@@ -261,6 +262,7 @@ struct Fake final: PartnerIO, TestCodec {
   bool uncertain = false, failDiscard = false, loseDiscardReply = false;
   size_t discardRequests = 0, discards = 0, trims = 0;
   PartnerNamespace namespaceState(std::string_view ns) const override {
+    if (expireDuringNamespaceRead) live = false;
     if (ns == tenantB.namespaceId) return {PartnerNamespace::REGISTERED, 1024};
     KJ_REQUIRE(ns == shard.namespaceId && !uncertain, "uncertain namespace");
     return {status, status == PartnerNamespace::REMOVED ? 0u : 1024u};
@@ -2300,6 +2302,18 @@ void expiredLease(kj::WaitScope& wait) {
   KJ_REQUIRE(io.appends == 2 && io.fences.empty());
 }
 
+void leaseDuringReplyCheck(kj::WaitScope& wait) {
+  Fake io;
+  PartnerLog log("peer", io, 30000, io.limit, io);
+  io.flush.hold = true;
+  auto pending = Record{1}.send(log);
+  KJ_REQUIRE(!pending.poll(wait) && io.live);
+  io.expireDuringNamespaceRead = true;
+  io.flush.release();
+  refused(pending.wait(wait), PartnerReply::LEASE_EXPIRED);
+  KJ_REQUIRE(!io.live && io.durable.size() == 1);
+}
+
 void independentReplies(kj::WaitScope& wait) {
   Fake io;
   PartnerLog log("peer", io, 30000, io.limit, io);
@@ -2662,6 +2676,7 @@ int main() {
   coldPaths(wait);
   recordLimits(wait);
   expiredLease(wait);
+  leaseDuringReplyCheck(wait);
   independentReplies(wait);
   replayLease(wait);
   admitInOrder(wait);

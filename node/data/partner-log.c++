@@ -851,10 +851,12 @@ kj::Promise<PartnerReply> PartnerLog::append(Append part, uint64_t nowMs, Partne
   return kj::evalNow([&] { return state->append(part, nowMs, attempt); }).then(
       [epoch = std::weak_ptr(state->epoch)](PartnerReply reply) {
     auto current = epoch.lock();
-    if (reply.cumulative && (!current || !current->io.membershipValid()))
-      return PartnerReply{PartnerReply::LEASE_EXPIRED, {}};
-    if (reply.cumulative && current->io.namespaceState(reply.cumulative->database.object.namespaceId).status
+    if (!reply.cumulative) return reply;
+    if (!current) return PartnerReply{PartnerReply::LEASE_EXPIRED, {}};
+    if (current->io.namespaceState(reply.cumulative->database.object.namespaceId).status
         != PartnerNamespace::REGISTERED) return PartnerReply{PartnerReply::INVALID, {}};
+    // Even a synchronous namespace lookup can cross the lease boundary.
+    if (!current->io.membershipValid()) return PartnerReply{PartnerReply::LEASE_EXPIRED, {}};
     return reply;
   });
 }
