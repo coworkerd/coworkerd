@@ -16,13 +16,15 @@ void check(bool ok, const char* message) {
 }
 
 const Database database{{std::string(64, 'a'), std::string(64, 'b')}, 0};
+// Independent SHA-256 of BE32(512), BE32(1), BE32(1), then 512 'X' bytes.
+constexpr char onePageDigest[] = "76d85d51dae338869d37a7b775deeea03c8de855763bff731c4c01c8276fd0f4";
 
 void pageOrders() {
   const std::array<KeptFile, 4> files{{
-    {{File::SNAPSHOT, 1, 3, {1, 1}}, 100, 31},
-    {{File::SMALL_LOG, 4, 5, {1, 1}}, 100, 51},
-    {{File::CUT, 6, 6, {1, 2}}, 0, 0},
-    {{File::MERGED_LOG, 6, 9, {1, 2}}, 200, 91},
+    {{File::SNAPSHOT, 1, 3, {1, 1}}, 100, 31, onePageDigest},
+    {{File::SMALL_LOG, 4, 5, {1, 1}}, 100, 51, onePageDigest},
+    {{File::CUT, 6, 6, {1, 2}}, 0, 0, {}},
+    {{File::MERGED_LOG, 6, 9, {1, 2}}, 200, 91, onePageDigest},
   }};
   std::array order{0, 1, 2, 3};
   do {
@@ -242,6 +244,10 @@ struct Store final: RestoreSource {
   std::vector<ObjectListingPage> pages;
   std::map<std::string, End> metadata;
   std::vector<File> inspected;
+  std::vector<File> replayed;
+  size_t streams = 0;
+  std::string image = "X";  // one repeated byte per 512-byte page
+  bool shortImage = false;
   size_t next = 0;
   void page(std::vector<ListedFile> files, uint64_t date, std::string token = {}) {
     ObjectListingPage page;
@@ -266,6 +272,24 @@ struct Store final: RestoreSource {
     check(key.database == database && tag == "\"v1\"", "metadata identity");
     inspected.push_back(key.file);
     return metadata.at(fileName(key.file));
+  }
+  kj::Promise<void> streamImage(const Database& db, std::span<const Part> parts, RestoreImageDigest& sink) override {
+    check(db == database && !parts.empty(), "wrong replay database or empty chain");
+    ++streams;
+    replayed.clear();
+    for (auto& part : parts) {
+      const auto& end = metadata.at(fileName(part.file));
+      check(part.etag == "\"v1\"" && part.end.unixMs == end.unixMs &&
+          part.end.preChecksum == end.preChecksum && part.end.postChecksum == end.postChecksum,
+          "replay must use inspected validators and metadata");
+      replayed.push_back(part.file);
+    }
+    sink.begin(512, image.size());
+    for (size_t i = 0; i < image.size(); ++i) {
+      if (shortImage && i + 1 == image.size()) break;
+      sink.page(i + 1, std::string(512, image[i]));
+    }
+    return kj::READY_NOW;
   }
   std::optional<RestoreRequest> lookup(kj::WaitScope& wait, std::variant<int64_t, Bookmark> request,
       uint64_t retentionMs = 100) {
@@ -306,7 +330,7 @@ void retention(kj::WaitScope& wait) {
   const ListedFile partial{{File::MERGED_LOG, 1, 1, {1, 1}}, 10, 0};
   Store overlap;
   for (int i = 0; i < 2; ++i) overlap.page({log, partial}, 110);
-  const Bookmark end{database, 2, 2};
+  const Bookmark end{database, 2, 2, onePageDigest};
   auto timed = overlap.lookup(wait, 20);
   auto direct = overlap.lookup(wait, end);
   check(timed && direct && timed->resolved == end && direct->resolved == end,
@@ -326,9 +350,9 @@ void latePartnerLog(kj::WaitScope& wait) {
       store.page({right}, lastPage);
     }
     auto point = store.lookup(wait, 650);
-    Bookmark exact{database, 65, 65};
+    Bookmark exact{database, 65, 65, onePageDigest};
     auto direct = store.lookup(wait, exact);
-    check(point && point->resolved == (available ? exact : Bookmark{database, 64, 64}),
+    check(point && point->resolved == (available ? exact : Bookmark{database, 64, 64, onePageDigest}),
         "a late partner log must not restore an expired timestamp endpoint");
     check(available ? direct && direct->resolved == exact : !direct,
         "a late partner log must not revive an expired bookmark");
@@ -351,7 +375,7 @@ void latePartnerLog(kj::WaitScope& wait) {
   Store immediate;
   for (int i = 0; i < 2; ++i) immediate.page({single, left, right}, 20);
   auto atZero = immediate.lookup(wait, 650, 0);
-  check(atZero && atZero->resolved.through == 64 && !immediate.lookup(wait, Bookmark{database, 65, 65}, 0),
+  check(atZero && atZero->resolved.through == 64 && !immediate.lookup(wait, Bookmark{database, 65, 65, onePageDigest}, 0),
       "zero retention still selects the timed coverage query");
 
   // [64] still needs the small log. We cannot establish the age at 65.
@@ -365,12 +389,12 @@ void delayedFile(kj::WaitScope& wait) {
   auto lookup = [&](std::vector<ListedFile> files, uint64_t now, bool available) {
     Store store;
     for (int i = 0; i < 2; ++i) store.page(files, now);
-    Bookmark exact{database, 65, 65};
+    Bookmark exact{database, 65, 65, onePageDigest};
     auto point = store.lookup(wait, 650);
     auto direct = store.lookup(wait, exact);
     check(available ? point && point->resolved == exact : !point, "wrong timestamp after replacement");
     check(available ? direct && direct->resolved == exact : !direct, "wrong bookmark after replacement");
-    Bookmark end{database, 128, 128};
+    Bookmark end{database, 128, 128, onePageDigest};
     auto latest = store.lookup(wait, end);
     auto timed = store.lookup(wait, 1280);
     check(latest && timed && latest->resolved == end && timed->resolved == end,
@@ -400,11 +424,11 @@ void replayOnly(kj::WaitScope& wait) {
   const ListedFile third{{File::MERGED_LOG, 3, 3, {1, 1}}, 5, 0};
   Store store;
   for (int i = 0; i < 2; ++i) store.page({bridge, covering, third}, 110);
-  check(!store.lookup(wait, 20) && !store.lookup(wait, Bookmark{database, 2, 2}),
+  check(!store.lookup(wait, 20) && !store.lookup(wait, Bookmark{database, 2, 2, onePageDigest}),
       "an intermediate log cannot supply its expired end");
-  const Bookmark inside{database, 3, 3};
+  const Bookmark inside{database, 3, 3, onePageDigest};
   check(!store.lookup(wait, 30) && !store.lookup(wait, inside), "a merge cannot reopen an expired position");
-  Bookmark exact{database, 4, 4};
+  Bookmark exact{database, 4, 4, onePageDigest};
   auto point = store.lookup(wait, 40);
   auto direct = store.lookup(wait, exact);
   check(point && direct && point->resolved == exact && direct->resolved == exact,
@@ -416,7 +440,7 @@ void replayOnly(kj::WaitScope& wait) {
     const ListedFile prefix{{type, 1, 2, {1, 1}}, 111, 0};
     Store kept;
     for (int i = 0; i < 2; ++i) kept.page({prefix, covering}, 111);
-    check(!kept.lookup(wait, 20) && !kept.lookup(wait, Bookmark{database, 2, 2}),
+    check(!kept.lookup(wait, 20) && !kept.lookup(wait, Bookmark{database, 2, 2, onePageDigest}),
         "the prefix cannot reopen an expired position");
     auto end = kept.lookup(wait, exact);
     check(end && end->resolved == exact, "expiring a position must preserve the replay prefix");
@@ -428,7 +452,7 @@ void replayOnly(kj::WaitScope& wait) {
   const ListedFile recent{{File::MERGED_LOG, 2, 4, {1, 1}}, 10050, 0};
   Store uncertain;
   for (int i = 0; i < 2; ++i) uncertain.page({snapshot, recent}, 10000);
-  check(!uncertain.lookup(wait, 20) && !uncertain.lookup(wait, Bookmark{database, 2, 2}),
+  check(!uncertain.lookup(wait, 20) && !uncertain.lookup(wait, Bookmark{database, 2, 2, onePageDigest}),
       "an uncertain endpoint cannot supply a restore point");
   auto timed = uncertain.lookup(wait, 40);
   auto byId = uncertain.lookup(wait, exact);
@@ -452,20 +476,20 @@ void requests(kj::WaitScope& wait) {
   Store store;
   for (int i = 0; i < 2; ++i) store.page({first, second, merge, older}, 85);
   auto point = store.lookup(wait, 20);
-  Bookmark exact{database, 2, 2};
+  Bookmark exact{database, 2, 2, onePageDigest};
   check(point && point->resolved == exact && std::get<int64_t>(point->requested) == 20 &&
       point->sourceNamespaceId == database.object.namespaceId, "timestamp intent");
   auto direct = store.lookup(wait, exact);
   check(direct && direct->resolved == exact && std::get<Bookmark>(direct->requested) == exact, "bookmark intent");
-  check(!store.lookup(wait, Bookmark{database, 2, 99}), "mismatched checksum");
+  check(!store.lookup(wait, Bookmark{database, 2, 99, onePageDigest}), "mismatched checksum");
   auto reused = exact;
   reused.database.object.namespaceId = std::string(64, 'c');
   check(!store.lookup(wait, reused) && store.next == 0, "foreign source after name reuse");
-  check(!store.lookup(wait, Bookmark{database, 4, 4}), "unavailable bookmark");
+  check(!store.lookup(wait, Bookmark{database, 4, 4, onePageDigest}), "unavailable bookmark");
   auto wrongObject = exact;
   wrongObject.database.object.objectId = std::string(64, 'd');
   check(!store.lookup(wait, wrongObject) && store.next == 0, "wrong object in the same namespace");
-  check(!store.lookup(wait, Bookmark{database, 0, 0}), "no position before the first commit");
+  check(!store.lookup(wait, Bookmark{database, 0, 0, onePageDigest}), "no position before the first commit");
 
   // A fresh lookup takes no secrets key or human-readable database name.
   // Only the registered source and its retained history identify the point.
@@ -517,11 +541,11 @@ void writerOrders(kj::WaitScope& wait) {
       for (int time : {9, 10, 11, 19, 20, 21, 24, 25, 26, 29, 30, 31}) {
         std::optional<Bookmark> expected;
         if (!seen.contains(EXPIRE)) {
-          if (time >= 10) expected = Bookmark{database, 1, 1};
-          if (time >= 20 && seen.contains(LATE) && !seen.contains(CUT)) expected = Bookmark{database, 2, 2};
-          if (time >= 25 && seen.contains(WRITE)) expected = Bookmark{database, 2, 202};
+          if (time >= 10) expected = Bookmark{database, 1, 1, onePageDigest};
+          if (time >= 20 && seen.contains(LATE) && !seen.contains(CUT)) expected = Bookmark{database, 2, 2, onePageDigest};
+          if (time >= 25 && seen.contains(WRITE)) expected = Bookmark{database, 2, 202, onePageDigest};
         }
-        if (time >= 30 && seen.contains(MERGE)) expected = Bookmark{database, 3, 3};
+        if (time >= 30 && seen.contains(MERGE)) expected = Bookmark{database, 3, 3, onePageDigest};
         auto result = store.lookup(wait, time);
         check(bool(result) == bool(expected) && (!result || result->resolved == *expected),
             "wrong endpoint across takeover, late upload or pruning");
@@ -535,12 +559,105 @@ void writerOrders(kj::WaitScope& wait) {
   check(histories == 14, "missed a writer order");
 }
 
+void timestampGap(kj::WaitScope& wait) {
+  const ListedFile third{{File::SMALL_LOG, 3, 3, {1, 1}}, 3, 0};
+  Store store;
+  for (int i = 0; i < 2; ++i) store.page({first, second, third}, 31);
+  store.metadata.at(fileName(second.file)).unixMs = 30;
+  store.metadata.at(fileName(third.file)).unixMs = 20;
+  auto start = store.lookup(wait, 10);
+  check(start && start->resolved.through == 1, "include the log at the exact time");
+  check(!store.lookup(wait, 20) && store.streams == 1, "cannot fall back across a filtered gap");
+  auto end = store.lookup(wait, 30);
+  check(end && end->resolved.through == 3 && store.streams == 2 &&
+      store.replayed == std::vector{first.file, second.file, third.file}, "replay by commit, not by time");
+}
+
+void imageIdentity(kj::WaitScope& wait) {
+  // Independent vectors for three 512-byte pages filled with H,A,B and
+  // H,B,A. XOR of the LTX page checksums is the same for both images.
+  constexpr uint64_t aggregate = 0x8dfd500013266fffull;
+  const Bookmark original{database, 3, aggregate,
+      "ea6401b825a6b27f88f57b8db55e64068d0c4a2126a2a3182640f91ece599452"};
+  const Bookmark changed{database, 3, aggregate,
+      "1a825f77c2cbdc7f060bcbe921e93f02f7cf720935a61dbcd3d7ce0cb07a967a"};
+  const ListedFile t1{{File::SNAPSHOT, 1, 3, {1, 1}}, 1, 0};
+  const ListedFile cut{{File::CUT, 2, 2, {1, 2}}, 10, 0};
+  const ListedFile t2{{File::SNAPSHOT, 1, 3, {1, 2}}, 20, 0};
+  Store source;
+  auto listing = [&](std::vector<ListedFile> files, uint64_t now) {
+    source.pages.clear();
+    for (int i = 0; i < 2; ++i) source.page(files, now);
+    for (const auto& item : files)
+      if (item.file.end == 3) source.metadata.at(fileName(item.file)).postChecksum = aggregate;
+  };
+  source.image = "HAB";
+  listing({t1}, 5);
+  auto initial = source.lookup(wait, 30);
+  check(initial && initial->resolved == original && source.streams == 1,
+      "timestamp must bind the ordered image exactly once");
+  auto reserved = initial->resolved;
+  source.image = "HBA";
+  listing({t1, cut, t2}, 21);
+  auto replacement = source.lookup(wait, 30);
+  check(replacement && replacement->resolved == changed && source.replayed == std::vector{t2.file},
+      "higher cut changes the selected image");
+  listing({t1, t2}, 120);
+  check(!source.lookup(wait, reserved) && source.streams == 3,
+      "swapped pages cannot satisfy the reserved bookmark after cut pruning");
+  auto exact = source.lookup(wait, changed);
+  check(exact && exact->resolved == changed && std::get<Bookmark>(exact->requested) == changed,
+      "the actual replacement bookmark must match");
+
+  // Repacking into a prefix and tail changes the file set, never the image.
+  const ListedFile tail{{File::SMALL_LOG, 3, 3, {1, 2}}, 130, 0};
+  listing({merge, tail}, 131);
+  auto repacked = source.lookup(wait, changed);
+  check(repacked && repacked->resolved == changed && source.streams == 5 &&
+      source.replayed == std::vector{merge.file, tail.file}, "equivalent repacking must preserve the digest");
+  auto missing = changed;
+  missing.imageSha256.clear();
+  check(!source.lookup(wait, missing) && source.next == 0, "missing bookmark image identity");
+  source.shortImage = true;
+  try {
+    source.lookup(wait, 30);
+  } catch (const kj::Exception& e) {
+    check(std::string_view(e.getDescription().cStr()).find("incomplete restore image") != std::string_view::npos &&
+        source.live == 0, "incomplete stream must fail and release scratch");
+    return;
+  }
+  throw std::runtime_error("accepted a truncated image");
+}
+
+void imagePages() {
+  auto reject = [](auto run) {
+    RestoreImageDigest digest;
+    try {
+      run(digest);
+    } catch (const std::invalid_argument&) {
+      return;
+    }
+    throw std::runtime_error("accepted invalid restore image");
+  };
+  const std::string bytes(512, 'X');
+  reject([](auto& d) { d.finish(); });
+  reject([](auto& d) { d.begin(513, 1); });
+  reject([&](auto& d) { d.begin(512, 2); d.page(2, bytes); });
+  reject([&](auto& d) { d.begin(512, 2); d.page(1, bytes); d.page(1, bytes); });
+  reject([&](auto& d) { d.begin(512, 1); d.page(1, "short"); });
+  reject([&](auto& d) { d.begin(512, 0); d.page(1, bytes); });
+  RestoreImageDigest empty;
+  empty.begin(512, 0);
+  check(empty.finish() == "446bfbd9ec163187d37929dc2e44cc86f8403d574c2d841c9a5e4f3b5a0c20e3",
+      "even an empty database binds the page size and count");
+}
+
 void snapshotTie(kj::WaitScope& wait) {
   // T1's upload completes after T2 cut at 2, replaced the history
   // through 3, published its snapshot and pruned the covered cut.
   const ListedFile late{{File::SNAPSHOT, 1, 3, {1, 1}}, 121, 0};
   const ListedFile current{{File::SNAPSHOT, 1, 3, {1, 2}}, 20, 0};
-  const Bookmark oldPoint{database, 3, 13}, winner{database, 3, 23};
+  const Bookmark oldPoint{database, 3, 13, onePageDigest}, winner{database, 3, 23, onePageDigest};
   Store store;
   for (int i = 0; i < 2; ++i) {
     store.page({late}, 121, "next");
@@ -596,7 +713,7 @@ void snapshotTie(kj::WaitScope& wait) {
   Store aged;
   for (int i = 0; i < 2; ++i)
     aged.page({first, {late.file, 10, 0}, {current.file, 100, 0}}, 110);
-  check(!aged.lookup(wait, 10) && !aged.lookup(wait, Bookmark{database, 1, 1}),
+  check(!aged.lookup(wait, 10) && !aged.lookup(wait, Bookmark{database, 1, 1, onePageDigest}),
       "choosing a snapshot must not restart retention");
 }
 
@@ -607,7 +724,7 @@ void boundaries(kj::WaitScope& wait) {
   store.metadata[fileName(fence.file)].unixMs = 30;
   auto early = store.lookup(wait, 20);
   check(early && early->resolved.through == 1, "later snapshot excludes old branch before time filtering");
-  check(!store.lookup(wait, Bookmark{database, 2, 2}), "bookmark on the excluded branch");
+  check(!store.lookup(wait, Bookmark{database, 2, 2, onePageDigest}), "bookmark on the excluded branch");
 
   Store overlap;
   const ListedFile tail{{File::MERGED_LOG, 2, 4, {1, 2}}, 100, 0};
@@ -615,7 +732,7 @@ void boundaries(kj::WaitScope& wait) {
   overlap.metadata.at(fileName(tail.file)).preChecksum = 999;
   auto joined = overlap.lookup(wait, 40);
   check(joined && joined->resolved.through == 4, "overlap does not require an exact pre-checksum");
-  check(!overlap.lookup(wait, Bookmark{database, 2, 2}), "no bookmark inside a merged file");
+  check(!overlap.lookup(wait, Bookmark{database, 2, 2, onePageDigest}), "no bookmark inside a merged file");
 
   // Prefer an exact join even when an overlapping merge has the same
   // term and end. An invalid exact checksum cannot fall back to the merge.
@@ -623,7 +740,7 @@ void boundaries(kj::WaitScope& wait) {
   Store tied;
   for (int i = 0; i < 2; ++i) tied.page({older, tail, exactTail}, 105);
   tied.metadata.at(fileName(exactTail.file)).preChecksum = 999;
-  check(!tied.lookup(wait, 40) && !tied.lookup(wait, Bookmark{database, 4, 4}),
+  check(!tied.lookup(wait, 40) && !tied.lookup(wait, Bookmark{database, 4, 4, onePageDigest}),
       "failed exact join cannot fall back to overlap");
 
   Store missing;
@@ -757,7 +874,7 @@ void largeHistory(kj::WaitScope& wait) {
       page.push_back(snapshot);
       store.page(page, 120);
     }
-    Bookmark expected{database, last, last};
+    Bookmark expected{database, last, last, onePageDigest};
     for (bool direct : {false, true}) {
       auto result = direct ? store.lookup(wait, expected) : store.lookup(wait, int64_t(last * 10));
       check(result && result->resolved == expected, "missing snapshot over a large history");
@@ -830,7 +947,7 @@ void sameEndSnapshot(kj::WaitScope& wait) {
   const ListedFile snapshot{{File::SNAPSHOT, 1, 2, {1, 1}}, 10, 0};
   Store store;
   for (int i = 0; i < 2; ++i) store.page({first, second, merge, snapshot}, 110);
-  Bookmark exact{database, 2, 2};
+  Bookmark exact{database, 2, 2, onePageDigest};
   for (bool direct : {false, true}) {
     auto point = direct ? store.lookup(wait, exact) : store.lookup(wait, 20);
     check(point && point->resolved == exact && store.inspected == std::vector{snapshot.file},
@@ -976,6 +1093,9 @@ int main() {
   largeHistory(wait);
   scans(wait);
   writerOrders(wait);
+  timestampGap(wait);
+  imageIdentity(wait);
+  imagePages();
   snapshotTie(wait);
   boundaries(wait);
 }

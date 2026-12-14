@@ -1,11 +1,70 @@
 #include "restore.h"
 
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <map>
+#include <openssl/evp.h>
 #include <set>
 #include <stdexcept>
 
 namespace coworkerd::data {
+
+struct RestoreImageDigest::State {
+  std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> hash{EVP_MD_CTX_new(), EVP_MD_CTX_free};
+  uint32_t size, count, lock;
+  uint64_t next = 1;
+
+  State(uint32_t pageSize, uint32_t pageCount)
+      : size(pageSize), count(pageCount), lock(0x40000000u / size + 1) {
+    if (!hash || EVP_DigestInit_ex(hash.get(), EVP_sha256(), nullptr) != 1)
+      throw std::runtime_error("cannot start restore digest");
+    integer(size);
+    integer(count);
+  }
+  void add(const void* data, size_t bytes) {
+    if (EVP_DigestUpdate(hash.get(), data, bytes) != 1)
+      throw std::runtime_error("cannot update restore digest");
+  }
+  void integer(uint32_t n) {
+    const uint8_t bytes[]{uint8_t(n >> 24), uint8_t(n >> 16), uint8_t(n >> 8), uint8_t(n)};
+    add(bytes, sizeof(bytes));
+  }
+};
+
+RestoreImageDigest::RestoreImageDigest() = default;
+RestoreImageDigest::~RestoreImageDigest() = default;
+
+void RestoreImageDigest::begin(uint32_t pageSize, uint32_t pageCount) {
+  if (state || pageSize < 512 || pageSize > 65536 || !std::has_single_bit(pageSize))
+    throw std::invalid_argument("invalid restore image header");
+  state = std::make_unique<State>(pageSize, pageCount);
+}
+
+void RestoreImageDigest::page(uint32_t number, std::string_view bytes) {
+  if (!state || !state->hash || number != state->next || number > state->count || bytes.size() != state->size)
+    throw std::invalid_argument("invalid restore image page");
+  state->integer(number);
+  state->add(bytes.data(), bytes.size());
+  if (++state->next == state->lock) ++state->next;
+}
+
+std::string RestoreImageDigest::finish() {
+  if (!state || !state->hash || state->next <= state->count)
+    throw std::invalid_argument("incomplete restore image");
+  auto hash = std::move(state->hash);
+  std::array<unsigned char, 32> digest;
+  unsigned int size = 0;
+  if (EVP_DigestFinal_ex(hash.get(), digest.data(), &size) != 1 || size != digest.size())
+    throw std::runtime_error("cannot finish restore digest");
+  constexpr char hex[] = "0123456789abcdef";
+  std::string result;
+  for (auto byte : digest) {
+    result += hex[byte >> 4];
+    result += hex[byte & 15];
+  }
+  return result;
+}
 
 std::optional<Bookmark> restorePoint(const Database& database, std::span<const KeptFile> page,
     int64_t targetUnixMs, std::optional<Bookmark> best) {
@@ -14,9 +73,10 @@ std::optional<Bookmark> restorePoint(const Database& database, std::span<const K
     // A cut can share its position with a log, but has no database image.
     if (entry.file.kind == File::CUT || entry.unixMs > targetUnixMs) continue;
     if (!best || entry.file.end > best->through) {
-      best = Bookmark{database, entry.file.end, entry.postChecksum};
+      best = Bookmark{database, entry.file.end, entry.postChecksum, entry.imageSha256};
     }
   }
+  if (best && !best->hasImageDigest()) throw std::invalid_argument("missing restore image digest");
   return best;
 }
 
@@ -168,26 +228,41 @@ kj::Promise<std::optional<RestoreRequest>> resolve(RestoreSource& source, std::u
   auto replay = co_await planFiles(*retained, candidates, nullptr, lastEligible);
   if (!replay) co_return std::nullopt;
   retained.reset();
-  std::map<std::string, std::optional<RestoreSource::End>> ends;
-  if (replay->snapshot) ends.try_emplace(fileName(*replay->snapshot));
-  for (const auto& file : replay->logs) ends.try_emplace(fileName(file));
+  std::vector<RestoreSource::Part> parts;
+  std::map<std::string, size_t> selected;
+  auto select = [&](const File& file) {
+    selected.emplace(fileName(file), parts.size());
+    parts.push_back({file, {}, {}});
+  };
+  if (replay->snapshot) select(*replay->snapshot);
+  for (const auto& file : replay->logs) select(file);
+  replay.reset();
   for (std::size_t i = 0; i < candidates.pages; ++i) {
     auto page = co_await candidates.read(i);
     for (const auto& row : page) {
-      auto found = ends.find(row.object.key);
-      if (found != ends.end()) found->second = row.end;
+      auto found = selected.find(row.object.key);
+      if (found == selected.end()) continue;
+      auto& part = parts[found->second];
+      part.etag = '"' + row.object.etag + '"';
+      part.end = row.end;
+      selected.erase(found);
     }
   }
-  std::optional<Bookmark> point;
-  auto accept = [&](const File& file) {
-    const auto& end = ends.at(fileName(file)).value();
-    if (point && file.start == point->through + 1 && end.preChecksum != point->checksum) return false;
-    KeptFile kept{file, end.unixMs, end.postChecksum};
-    point = restorePoint(database, {&kept, 1}, target ? *target : INT64_MAX, point);
-    return true;
-  };
-  if (replay->snapshot && !accept(*replay->snapshot)) co_return std::nullopt;
-  for (const auto& log : replay->logs) if (!accept(log)) co_return std::nullopt;
+  candidates.storage.reset();
+  if (!selected.empty()) throw std::runtime_error("incomplete restore candidates");
+  for (size_t i = 1; i < parts.size(); ++i) {
+    const auto& previous = parts[i - 1];
+    if (parts[i].file.start == previous.file.end + 1 &&
+        parts[i].end.preChecksum != previous.end.postChecksum) co_return std::nullopt;
+  }
+  if (parts.empty() || parts.back().file.end != lastEligible) co_return std::nullopt;
+  const auto& last = parts.back();
+  if (bookmark && (bookmark->through != last.file.end || bookmark->checksum != last.end.postChecksum))
+    co_return std::nullopt;
+  RestoreImageDigest image;
+  co_await source.streamImage(database, parts, image);
+  KeptFile kept{last.file, last.end.unixMs, last.end.postChecksum, image.finish()};
+  auto point = restorePoint(database, {&kept, 1}, target ? *target : INT64_MAX, std::nullopt);
   if (!point || (bookmark && *bookmark != *point)) co_return std::nullopt;
   co_return RestoreRequest{database.object.namespaceId, std::move(requested), *point};
 }

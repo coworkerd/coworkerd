@@ -16,6 +16,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -30,6 +31,10 @@ namespace coworkerd::data {
 struct Bookmark {
   Database database;
   uint64_t through, checksum;
+  std::string imageSha256;  // 64 lowercase hex digits, independent of LTX packing
+  bool hasImageDigest() const {
+    return imageSha256.size() == 64 && imageSha256.find_first_not_of("0123456789abcdef") == std::string::npos;
+  }
   bool operator==(const Bookmark&) const = default;
 };
 struct RestoreRequest {
@@ -41,6 +46,7 @@ struct KeptFile {
   File file;
   int64_t unixMs;
   uint64_t postChecksum;
+  std::string imageSha256;
 };
 // Fold one page of eligible file ends at a time. The caller resolves the
 // retained chain including later boundaries and equal-end snapshot ties
@@ -48,6 +54,22 @@ struct KeptFile {
 // best eligible end so far.
 std::optional<Bookmark> restorePoint(const Database&, std::span<const KeptFile> page, int64_t targetUnixMs,
     std::optional<Bookmark> best);
+
+// Section 10. Use the same ordered image at selection, resume and activation.
+// Count the lock page in the database size but never emit it. Page views
+// live only for the call. No file boundary or compression enters the digest.
+class RestoreImageDigest {
+public:
+  RestoreImageDigest();
+  ~RestoreImageDigest();
+  void begin(uint32_t pageSize, uint32_t pageCount);
+  void page(uint32_t number, std::string_view bytes);
+  std::string finish();
+
+private:
+  struct State;
+  std::unique_ptr<State> state;
+};
 
 // One source database per lookup. List the whole prefix without a delimiter.
 // Read and validate the LTX metadata against the file name with ranges pinned
@@ -61,6 +83,17 @@ public:
     uint64_t preChecksum, postChecksum;
   };
   virtual kj::Promise<End> inspect(FileKey, std::string etag) = 0;
+
+  struct Part {
+    File file;
+    std::string etag;
+    End end;
+  };
+  // Replay only these files, in order, with the same strong validators
+  // and metadata used for selection. Verify each LTX and the database
+  // checksum after each apply. Stream the final image once, or fail.
+  // The span and digest remain live until the promise settles.
+  virtual kj::Promise<void> streamImage(const Database&, std::span<const Part>, RestoreImageDigest&) = 0;
 
   // Private scratch for one scan or its candidates, never bucket objects.
   // The adapter owns spill I/O and releases all pages on destruction,
@@ -248,7 +281,8 @@ kj::Promise<std::optional<RestoreRequest>> resolve(RestoreSource&, std::unique_p
 template <class Progress = ListingProgress, class Coverage = CoverageState, class Rules = ReadRules>
 kj::Promise<std::optional<RestoreRequest>> selectRestore(RestoreSource& source, const Rules& rules,
     Database database, std::variant<int64_t, Bookmark> requested, uint64_t retentionMs) {
-  if (auto point = std::get_if<Bookmark>(&requested); point && point->database != database)
+  if (auto point = std::get_if<Bookmark>(&requested);
+      point && (point->database != database || !point->hasImageDigest()))
     co_return std::nullopt;
 
   auto prefix = databasePrefix(database);
