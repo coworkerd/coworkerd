@@ -65,8 +65,10 @@ Replay replayDatabase(Objects& objects, const Database& db, const ltx::Codec& co
       changes.insert_or_assign(page, bytes);
     });
     const auto& h = metadata.header;
-    KJ_REQUIRE(h.first == id.file.start && h.last == id.file.end && h.pageSize &&
-        (!pageSize || h.pageSize == pageSize), "LTX identity mismatch");
+    KJ_REQUIRE(h.first == id.file.start && h.last == id.file.end && h.pageSize, "LTX identity mismatch");
+    // A file at a new page size must replace every non-lock page (§8).
+    // Keep the chain's pre-checksum even though no old page can survive.
+    if (pageSize != h.pageSize) pages.clear();
     pageSize = h.pageSize;
     auto lock = 0x40000000u / pageSize + 1;
     KJ_REQUIRE(h.pageCount <= pages.size() + changes.size() + 1, "missing page images");

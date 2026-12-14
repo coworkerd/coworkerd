@@ -73,6 +73,7 @@ struct Files {
 
 struct Codec final: ltx::Codec {
   bool badPre = false, badPost = false, badRange = false;
+  bool newSize = false, missingPage = false;
   ltx::Format outputFormat() const override { return {3, 0}; }
   ltx::Metadata read(uint64_t size, const ltx::ReadRange& range, const ltx::Page& page) const override {
     auto bytes = range(0, 1);
@@ -95,13 +96,21 @@ struct Codec final: ltx::Codec {
       m.trailer.postChecksum = 'c' + 'b' + badPost;
     } else {
       expect(bytes == "l", "read an excluded file");
-      emit(1, 'd');
+      if (newSize) {
+        m.header.pageSize = 1024;
+        page(1, std::string(1024, 'd'));
+        // Same contents as before resizing. Padding an old page could
+        // fool this checksum, so require a fresh image even for page 2.
+        if (!missingPage) page(2, std::string(1024, 'b'));
+      } else {
+        emit(1, 'd');
+        m.header.pageCount = 1;
+      }
       m.header.first = m.header.last = 4;
-      m.header.pageCount = 1;
       // Preserve a matching join even when the preceding trailer lies.
       // Only the independently computed intermediate checksum can catch it.
       m.header.preChecksum = 'c' + 'b' + badPost + badPre;
-      m.trailer.postChecksum = 'd';
+      m.trailer.postChecksum = newSize ? 'd' + 'b' : 'd';
     }
     return m;
   }
@@ -138,6 +147,14 @@ void replay(kj::WaitScope& wait) {
       result.history.checksum() == 'd' && result.pages == std::vector{std::string(512, 'd')},
       "wrong selected history or staged image");
 
+  Files changed;
+  Codec resized;
+  resized.newSize = true;
+  auto replacement = read(changed, resized);
+  expect(replacement.pageSize == 1024 && replacement.history.checksum() == 'd' + 'b' &&
+      replacement.pages == std::vector{std::string(1024, 'd'), std::string(1024, 'b')},
+      "did not replace the old page layout");
+
   auto refuse = [&](auto prepare) {
     Files faulty;
     Codec codec;
@@ -145,6 +162,8 @@ void replay(kj::WaitScope& wait) {
     reject([&] { read(faulty, codec); });
     return faulty;
   };
+  refuse([](auto&, auto& codec) { codec.newSize = codec.missingPage = true; });
+  refuse([](auto&, auto& codec) { codec.newSize = codec.badPre = true; });
   refuse([](auto&, auto& codec) { codec.badPre = true; });
   refuse([](auto&, auto& codec) { codec.badPost = true; });
   refuse([](auto&, auto& codec) { codec.badRange = true; });
