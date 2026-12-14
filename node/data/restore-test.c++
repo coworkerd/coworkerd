@@ -301,9 +301,16 @@ void retention(kj::WaitScope& wait) {
   unknown.lastModifiedUnixMs = 0;
   // Even subtracting zero would leave this inside the period.
   check(!visible(99, {unknown, older}), "unknown cover age");
-  auto partial = merge;
-  partial.file.start = 2;
-  check(visible(110, {partial}), "a partial cover cannot expire a log");
+
+  const ListedFile log{{File::SMALL_LOG, 1, 2, {1, 1}}, 1, 0};
+  const ListedFile partial{{File::MERGED_LOG, 1, 1, {1, 1}}, 10, 0};
+  Store overlap;
+  for (int i = 0; i < 2; ++i) overlap.page({log, partial}, 110);
+  const Bookmark end{database, 2, 2};
+  auto timed = overlap.lookup(wait, 20);
+  auto direct = overlap.lookup(wait, end);
+  check(timed && direct && timed->resolved == end && direct->resolved == end,
+      "coverage of position 1 alone cannot expire the log through 2");
 }
 
 void latePartnerLog(kj::WaitScope& wait) {
@@ -415,11 +422,26 @@ void replayOnly(kj::WaitScope& wait) {
     check(end && end->resolved == exact, "expiring a position must preserve the replay prefix");
   }
 
+  // A whole-second listing date can precede the merge's modification
+  // time within that second. The merge cannot retire the snapshot.
+  const ListedFile snapshot{{File::SNAPSHOT, 1, 2, {1, 1}}, 1, 0};
+  const ListedFile recent{{File::MERGED_LOG, 2, 4, {1, 1}}, 10050, 0};
+  Store uncertain;
+  for (int i = 0; i < 2; ++i) uncertain.page({snapshot, recent}, 10000);
+  check(!uncertain.lookup(wait, 20) && !uncertain.lookup(wait, Bookmark{database, 2, 2}),
+      "an uncertain endpoint cannot supply a restore point");
+  auto timed = uncertain.lookup(wait, 40);
+  auto byId = uncertain.lookup(wait, exact);
+  check(timed && byId && timed->resolved == exact && byId->resolved == exact,
+      "an uncertain endpoint must preserve the snapshot for replay through 4");
+
   // Once [1] also expires the entire small log must disappear from replay.
   const ListedFile prefix{{File::MERGED_LOG, 1, 1, {1, 1}}, 10, 0};
   Store expired;
   for (int i = 0; i < 2; ++i) expired.page({bridge, prefix, covering, third}, 110);
   check(!expired.lookup(wait, inside), "a fully expired log cannot bridge a gap");
+  check(std::ranges::find(expired.inspected, bridge.file) == expired.inspected.end(),
+      "a lookup through 3 must not inspect the expired bridge");
   auto latest = expired.lookup(wait, exact);
   check(latest && latest->resolved == exact, "replay through the replacement prefix");
   check(std::ranges::find(expired.inspected, bridge.file) == expired.inspected.end(),

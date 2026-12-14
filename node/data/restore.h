@@ -151,9 +151,11 @@ struct RetentionFilter {
 
   void add(const auto& item) {
     using Age = decltype(item.range);
-    if (item.range != Age::KEPT || item.endpoint == Age::UNKNOWN)
+    // A retained file can supply a prefix even when the listing clock
+    // cannot establish whether its own endpoint is still available.
+    if (item.range != Age::KEPT)
       unavailable.insert(fileName(item.obsolete));
-    else if (item.endpoint == Age::EXPIRED)
+    else if (item.endpoint != Age::KEPT)
       replayOnly.insert(fileName(item.obsolete));
   }
 };
