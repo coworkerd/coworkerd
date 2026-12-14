@@ -53,7 +53,8 @@ public:
   // to the end after it. Read the largest successor and repeat until the
   // listing after a read finds none. Restart from a full directory listing
   // for a missing hint or target, or if current exceeds the byte budget.
-  // Stop reading an oversized candidate's bytes but still list after its
+  // Apply the same budget independently to current and to each revision.
+  // An exact fit is allowed. Stop reading an oversized candidate but list after its
   // number. Check deletion again after the final listing, even an empty
   // one (§5). A permanent mark wins over size. An oversized live head
   // fails the read. Never substitute an earlier revision.

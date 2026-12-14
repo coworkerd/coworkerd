@@ -420,6 +420,20 @@ void readBudgets(kj::WaitScope& wait) {
       "oversized late create hid the head or exceeded the read budget");
   f.catalog.evict();
 
+  // Equality fits for both independent reads. The hint must actually
+  // be used, and reading its bytes cannot reduce the revision budget.
+  s.hints["app"] = 4;
+  s.sizes[hint] = Fake::readBudget;
+  s.bytesRead.clear();
+  s.listings.clear();
+  s.manifestReads.clear();
+  expect(f.get("app"), "app", 4);
+  check(s.listings == Listings{{prefix, 4}} && s.manifestReads == std::vector<std::string>{four} &&
+      s.bytesRead[hint] == Fake::readBudget && s.bytesRead[four] == Fake::readBudget,
+      "hint and revision did not each receive the full budget");
+  f.catalog.evict();
+
+  s.bytesRead.clear();
   s.sizes[hint] = Fake::readBudget + 1;
   s.listings.clear();
   s.manifestReads.clear();
@@ -1184,6 +1198,56 @@ void overlap(kj::WaitScope& wait) {
   error(cold.wait(wait), LookupError::NOT_FOUND);
   error(f.get("a"), LookupError::NOT_FOUND);
   check(f.catalog.applied().at(writer) == 50, "gap lost its new head");
+}
+
+// These entries carry no tenant revision. The affected writer cannot
+// advance past an old first load while a different writer can still apply.
+void invalidationProgress(kj::WaitScope& wait) {
+  for (bool claimOnly : {true, false}) {
+    Fixture f(wait);
+    auto& s = f.store;
+    const std::string ns(64, 'd');
+    s.put("a").hostnames["site.test"] = {"old", 1};
+    s.claim("a", "site.test", "old");
+    s.put("a").databases["db"] = {{ns, 1, "active", 1024}, std::nullopt};
+    s.registrations[ns] = {ns, "a", NamespaceRegistration::DATABASE, 1024, 1};
+    s.put("b");
+    s.put("cold");
+    f.start();
+    expect(f.get("b"), "b");
+    auto late = s.delay("code:a");
+    auto first = f.catalog.byId("a");
+    check(!first.poll(wait), "first load did not suspend after validation");
+
+    Change entry;
+    auto& next = s.put("a", 2);
+    if (claimOnly) {
+      next.hostnames.clear();
+      s.put("cold").hostnames["site.test"] = {"new", 2};
+      s.claim("cold", "site.test");
+      entry.claimedHostnames.push_back("site.test");
+    } else {
+      next.databases.at("db").status = "deleting";
+      s.registrations.erase(ns);
+      entry.deletedNamespaces.push_back(ns);
+    }
+    auto latest = s.delay("read:a");
+    auto applying = f.catalog.refresh({{{writer, 2}}, {entry}, false});
+    check(!applying.poll(wait), "advanced past an unresolved invalidation");
+    s.put("b", 2);
+    f.refresh({{{otherWriter, 1}}, {Change{{{"b", 2}}, {}, {}}}, false});
+    expect(f.get("b"), "b", 2);
+    late->fulfill();
+    check(!first.poll(wait) && f.catalog.applied() == Cursor{{writer, 1}, {otherWriter, 1}},
+        "old answer escaped the invalidation or progress blocked both writers");
+    latest->fulfill();
+    applying.wait(wait);
+    auto current = expect(first.wait(wait), "a", 2);
+    check(f.catalog.applied() == Cursor{{writer, 2}, {otherWriter, 1}} && !s.calls["read:cold"],
+        "incorrect invalidation progress or loaded an unrelated tenant");
+    if (claimOnly) check(current->verified.empty(), "late load restored an owner");
+    else check(current->manifest.databases.at("db").status == "deleting", "late load restored a database");
+  }
 }
 
 void lateChanges(kj::WaitScope& wait) {
@@ -2021,6 +2085,7 @@ int main() {
   reconciliation(wait);
   failedBatch(wait);
   overlap(wait);
+  invalidationProgress(wait);
   lateChanges(wait);
   schedules(wait);
   claimSchedules(wait);
