@@ -164,7 +164,7 @@ struct TestCodec: ltx::Codec {
 };
 
 struct Fake final: PartnerIO, TestCodec {
-  Gate flush, create, evidence, fence, hint, departure;
+  Gate flush, create, evidence, fence, hint, departure, trimReply;
   bool closed = false, failDeparture = false, failAdmissionRead = false;
   bool failHint = false, omitReplay = false;
   std::vector<AlarmHint> hints;
@@ -257,9 +257,29 @@ struct Fake final: PartnerIO, TestCodec {
   }
 
   bool diskFull() const override { return full; }
-  uint32_t shardCount(std::string_view ns) const override {
-    KJ_REQUIRE(ns == shard.namespaceId || ns == tenantB.namespaceId);
-    return 1024;
+  PartnerNamespace::Status status = PartnerNamespace::REGISTERED;
+  bool uncertain = false, failDiscard = false;
+  size_t discards = 0, trims = 0;
+  PartnerNamespace namespaceState(std::string_view ns) const override {
+    if (ns == tenantB.namespaceId) return {PartnerNamespace::REGISTERED, 1024};
+    KJ_REQUIRE(ns == shard.namespaceId && !uncertain, "uncertain namespace");
+    return {status, status == PartnerNamespace::REMOVED ? 0u : 1024u};
+  }
+
+  kj::Promise<void> discardDeleted(PartnerPosition pos) override {
+    KJ_REQUIRE(namespaceState(pos.database.object.namespaceId).status != PartnerNamespace::REGISTERED);
+    KJ_REQUIRE(!failDiscard, "discard failed");
+    auto row = rows.find(key(pos));
+    if (row == rows.end()) co_return;
+    auto index = row->second;
+    auto scope = std::get<0>(row->first);
+    durable.erase(durable.lower_bound({index, 0}), durable.upper_bound({index, UINT64_MAX}));
+    active.erase(index);
+    pending[scope].erase(index);
+    roster[scope].erase(index);
+    rows.erase(row);
+    streams[index] = {};
+    ++discards;
   }
   bool membershipValid() const override { return live; }
   bool acceptsRecord(rpc::Append::Reader part) const override {
@@ -272,6 +292,8 @@ struct Fake final: PartnerIO, TestCodec {
     KJ_DEFER(unsynced.erase(ticket));
     co_await flush.pass();
     KJ_REQUIRE(!failFlush, "failed flush");
+    if (whole.database.object.namespaceId == shard.namespaceId && status != PartnerNamespace::REGISTERED)
+      KJ_FAIL_REQUIRE("deleted before flush");
     save(std::move(unsynced.at(ticket)), prefixInBucket, now);
     KJ_REQUIRE(!loseFlushReply, "lost flush reply");
   }
@@ -314,6 +336,14 @@ struct Fake final: PartnerIO, TestCodec {
       if (it == pending.end()) return {};
       entries = &it->second;
     }
+    std::set<size_t> obsolete;
+    if (status != PartnerNamespace::REGISTERED && !scope) {
+      obsolete = active;
+      for (auto& [k, index] : rows) {
+        if (std::get<0>(std::get<0>(k)) == shard.namespaceId) obsolete.insert(index);
+      }
+      entries = &obsolete;
+    }
     auto it = cursor.empty() ? entries->begin() : entries->lower_bound(std::stoull(cursor));
     RecoveryPage result;
     for (; it != entries->end() && result.positions.size() < std::min(limit, pageSizeLimit); ++it) {
@@ -341,7 +371,8 @@ struct Fake final: PartnerIO, TestCodec {
   kj::Promise<void> createSmallLog(FileKey key, std::string bytes) override {
     if (!key.database.number) {
       auto& object = key.database.object;
-      Shard scope{object.namespaceId, shardOf(object.objectId, shardCount(object.namespaceId))};
+      auto count = namespaceState(object.namespaceId).shardCount;
+      Shard scope{object.namespaceId, shardOf(object.objectId, count)};
       AlarmHint expected{scope, object.objectId, key.file.term, key.file.end, 0};
       KJ_REQUIRE(std::find(hints.begin(), hints.end(), expected) != hints.end());
     }
@@ -362,6 +393,9 @@ struct Fake final: PartnerIO, TestCodec {
   kj::Promise<PartnerRecovery> trim(PartnerPosition pos, bool owner, uint64_t now) override {
     co_await evidence.pass();
     KJ_REQUIRE(!failEvidence, "failed to remember");
+    if (pos.database.object.namespaceId == shard.namespaceId && status != PartnerNamespace::REGISTERED)
+      KJ_FAIL_REQUIRE("deleted before trim");
+    ++trims;
     auto n = pos.through;
     pos.through = 0;
     auto& s = stream(pos);
@@ -382,7 +416,9 @@ struct Fake final: PartnerIO, TestCodec {
     }
     durable.erase(durable.lower_bound({index, 0}), durable.upper_bound({index, n}));
     refresh(s);
-    co_return s;
+    auto result = s;
+    co_await trimReply.pass();
+    co_return result;
   }
 
   kj::Promise<PartnerPage> uploadedFor(Shard shard, Term term, std::string cursor, uint32_t limit) override {
@@ -1876,6 +1912,141 @@ void pagedRetry(kj::WaitScope& wait) {
   KJ_REQUIRE(remaining.databases == second.databases && remaining.next.empty());
 }
 
+void deletionDuringPublication(kj::WaitScope& wait) {
+  // An issued hint may complete after cleanup. It cannot authorize
+  // another write, even while the registration still exists.
+  Fake io;
+  PartnerLog log("peer", io, 30000, io.limit, io);
+  confirmed(Record{1}.send(log).wait(wait), 1);
+  io.hint.hold = true;
+  auto tick = log.tick(90000);
+  KJ_REQUIRE(!tick.poll(wait) && io.hint.waiting.size() == 1);
+  io.status = PartnerNamespace::MARKED_DELETED;
+  io.hint.release();
+  tick.wait(wait);
+  KJ_REQUIRE(io.hints.size() == 1 && io.attempts.empty() && io.trims == 0);
+  KJ_REQUIRE(io.discards == 1 && io.durable.empty() && io.rows.empty());
+  refused(Record{1}.send(log).wait(wait), PartnerReply::INVALID);
+  fails(log.uploaded({db, shard.number, old, 1}, 0), wait, "misplaced notice");
+  fails(log.finish(shard, old, successor, {}, 1), wait, "inactive namespace");
+  KJ_REQUIRE(io.rows.empty() && io.appends == 1);
+
+  for (auto database : {db, facet}) {
+    Fake split;
+    split.limit = 620;
+    PartnerLog partner("peer", split, 30000, split.limit, split);
+    confirmed(Record{1, database}.send(partner).wait(wait), 1, database);
+    confirmed(Record{2, database}.send(partner).wait(wait), 2, database);
+    split.trimReply.hold = true;
+    auto leaving = partner.leavePermanently();
+    KJ_REQUIRE(!leaving.poll(wait) && split.trims == 1 && split.durable.size() == 1);
+    split.status = PartnerNamespace::MARKED_DELETED;
+    split.trimReply.release();
+    leaving.wait(wait);
+    KJ_REQUIRE(split.hints.size() == (database == db ? 1 : 0) && split.attempts.size() == 1);
+    KJ_REQUIRE(split.trims == 1 && split.discards == 1 && split.durable.empty());
+  }
+
+  Fake delayed;
+  PartnerLog receiving("peer", delayed, 30000, delayed.limit, delayed);
+  confirmed(Record{1}.send(receiving).wait(wait), 1);
+  Record second{2};
+  second.proven = true;
+  delayed.trimReply.hold = true;
+  auto reply = second.send(receiving);
+  KJ_REQUIRE(!reply.poll(wait) && delayed.durable.size() == 1);
+  delayed.status = PartnerNamespace::MARKED_DELETED;
+  receiving.tick(1).wait(wait);
+  KJ_REQUIRE(delayed.rows.empty() && delayed.discards == 1);
+  delayed.trimReply.release();
+  refused(reply.wait(wait), PartnerReply::INVALID);
+  KJ_REQUIRE(delayed.rows.empty() && delayed.hints.empty() && delayed.attempts.empty());
+
+  Fake late;
+  PartnerLog closing("peer", late, 30000, late.limit, late);
+  confirmed(Record{1}.send(closing).wait(wait), 1);
+  late.create.hold = true;
+  auto page = closing.finish(shard, old, successor, {}, 1);
+  KJ_REQUIRE(!page.poll(wait) && late.attempts.size() == 1);
+  late.status = PartnerNamespace::MARKED_DELETED;
+  late.create.release();
+  fails(kj::mv(page), wait, "inactive namespace");
+  KJ_REQUIRE(late.discards == 1 && late.trims == 0 && late.rows.empty());
+}
+
+void deletedRecovery(kj::WaitScope& wait) {
+  Fake io;
+  io.pageSizeLimit = 1;
+  auto other = db;
+  other.object = onShard(tenantB.number);
+  other.object.namespaceId = tenantB.namespaceId;
+  Record b{1, other, old, tenantB.number};
+  {
+    PartnerLog before("peer", io, 30000, io.limit, io);
+    confirmed(Record{1}.send(before).wait(wait), 1);
+    before.tick(90000).wait(wait);  // Retain a roster entry without frames.
+    confirmed(Record{1, facet}.send(before).wait(wait), 1, facet);
+    confirmed(b.send(before).wait(wait), 1, other);
+    // The proof survives a crash before covered frames are reclaimed.
+    Record second{2, facet};
+    second.proven = true;
+    io.failEvidence = true;
+    fails(second.send(before), wait, "failed to remember");
+    io.failEvidence = false;
+    KJ_REQUIRE(io.durable.size() == 3 && io.rows.size() == 3);
+  }
+  io.full = true;
+  io.uncertain = true;
+  {
+    PartnerLog uncertain("peer", io, 30000, io.limit, io);
+    fails(uncertain.tick(1), wait, "uncertain namespace");
+    KJ_REQUIRE(io.discards == 0 && io.durable.size() == 2);
+    KJ_REQUIRE(io.bucket.size() == 2 && io.bucket.back().first.database == other);
+    KJ_REQUIRE(io.trims == 2);
+    fails(Record{3, facet}.send(uncertain), wait, "uncertain namespace");
+  }
+  io.uncertain = false;
+  io.status = PartnerNamespace::REMOVED;  // Both registration and mark have gone.
+  io.failDiscard = true;
+  {
+    PartnerLog failed("peer", io, 30000, io.limit, io);
+    fails(failed.tick(2), wait, "discard failed");
+    KJ_REQUIRE(io.discards == 0 && io.durable.size() == 2 && io.rows.size() == 3);
+  }
+  io.failDiscard = false;
+  {
+    PartnerLog recovered("peer", io, 30000, io.limit, io);
+    recovered.tick(3).wait(wait);
+    KJ_REQUIRE(io.discards == 2 && io.rows.size() == 1 && io.durable.empty());
+    KJ_REQUIRE(io.trims == 2 && io.attempts.size() == 2 && io.hints.size() == 2);
+    KJ_REQUIRE(!io.lookup({db, shard.number, old, 0}) && !io.lookup({facet, shard.number, old, 0}));
+    KJ_REQUIRE(io.lookup({other, tenantB.number, old, 0})->uploadedThrough == 1);
+    refused(Record{2, other, old, tenantB.number}.send(recovered).wait(wait), PartnerReply::FULL);
+    wait.poll();
+    io.full = false;
+    confirmed(Record{2, other, old, tenantB.number}.send(recovered).wait(wait), 2, other);
+  }
+  PartnerLog restarted("peer", io, 30000, io.limit, io);
+  restarted.leavePermanently().wait(wait);
+  KJ_REQUIRE(io.closed && io.bucket.size() == 3 && io.bucket.back().first.database == other);
+  KJ_REQUIRE(io.discards == 2 && io.trims == 3 && io.rows.size() == 1 && io.durable.empty());
+
+  Fake obsolete;
+  {
+    PartnerLog offline("peer", obsolete, 30000, obsolete.limit, obsolete);
+    confirmed(Record{1}.send(offline).wait(wait), 1);
+  }
+  obsolete.status = PartnerNamespace::REMOVED;
+  PartnerLog departing("peer", obsolete, 30000, obsolete.limit, obsolete);
+  obsolete.failDiscard = true;
+  fails(departing.leavePermanently(), wait, "discard failed");
+  KJ_REQUIRE(obsolete.closed && obsolete.durable.size() == 1);
+  obsolete.failDiscard = false;
+  departing.leavePermanently().wait(wait);
+  KJ_REQUIRE(obsolete.discards == 1 && obsolete.trims == 0 && obsolete.rows.empty());
+  KJ_REQUIRE(obsolete.attempts.empty() && obsolete.hints.empty());
+}
+
 void wrongShard(kj::WaitScope& wait) {
   Fake io;
   PartnerLog log("peer", io, 30000, io.limit, io);
@@ -2427,6 +2598,8 @@ int main() {
   damagedReplay(wait);
   missingSuffix(wait);
   pagedRetry(wait);
+  deletionDuringPublication(wait);
+  deletedRecovery(wait);
   wrongShard(wait);
   isolatedStreams(wait);
   delayedTrim(wait);

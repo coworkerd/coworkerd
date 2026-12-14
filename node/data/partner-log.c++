@@ -217,11 +217,19 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
   // recovered frames without a clock sample as due.
   static constexpr uint32_t PAGE = 32;
 
+  bool live(std::string_view ns) const {
+    return io.namespaceState(ns).status == PartnerNamespace::REGISTERED;
+  }
+
+  static bool placed(const Database& database, uint32_t shard, uint32_t count) {
+    return count && validId(database.object.objectId) && shardOf(database.object.objectId, count) == shard;
+  }
+
   bool placed(const Database& database, uint32_t shard) const {
-    auto& object = database.object;
-    if (!validId(object.namespaceId) || !validId(object.objectId)) return false;
-    auto count = io.shardCount(object.namespaceId);
-    return count && shardOf(object.objectId, count) == shard;
+    auto& ns = database.object.namespaceId;
+    if (!validId(ns)) return false;
+    auto state = io.namespaceState(ns);
+    return state.status == PartnerNamespace::REGISTERED && placed(database, shard, state.shardCount);
   }
 
   Commit read(const StreamId& id, uint64_t n) {
@@ -578,8 +586,21 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
         auto first = range.front().number;
         auto last = range.back().number;
         FileKey key{id.database, {File::SMALL_LOG, first, last, id.term}};
+        auto& ns = id.database.object.namespaceId;
         if (id.database.number == 0) {
+          if (!live(ns)) {
+            co_await io.discardDeleted(id.position(0));
+            co_return;
+          }
           co_await io.ensureHint({id.scope(), id.database.object.objectId, id.term, last, 0});
+        }
+        // No await between this check and the conditional create. An
+        // earlier hint, trim or create may have spanned deletion.
+        if (!live(ns)) {
+          co_await io.discardDeleted(id.position(0));
+          co_return;
+        }
+        if (id.database.number == 0) {
           // A covered predecessor can reach disk during the hint, even
           // without a successful flush reply. Check again at publication.
           auto row = io.lookup(id.position(0));
@@ -597,6 +618,10 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
           KJ_REQUIRE(image.has_value() && completeImage(*image, payload.pageSize), "incomplete partner layout");
         }
         co_await io.createSmallLog(key, std::move(*encoded));
+        if (!live(ns)) {
+          co_await io.discardDeleted(id.position(0));
+          co_return;
+        }
         co_await cover(id, stream, last, false);
         stream.covered(last, range.back().postChecksum, range.back().payload.pageSize);
         rest = rest.subspan(range.size());
@@ -624,7 +649,14 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
 
   kj::Promise<void> visit(const PartnerRecovery& entry, uint64_t now, bool force) {
     auto& pos = entry.durable;
-    KJ_REQUIRE(placed(pos.database, pos.shard), "misplaced record");
+    auto& ns = pos.database.object.namespaceId;
+    KJ_REQUIRE(validId(ns), "invalid namespace");
+    auto state = io.namespaceState(ns);
+    if (state.status != PartnerNamespace::REGISTERED) {
+      co_await io.discardDeleted(pos);
+      co_return;
+    }
+    KJ_REQUIRE(placed(pos.database, pos.shard, state.shardCount), "misplaced record");
     auto& [id, stream] = load({pos.database, pos.shard, pos.term}, &entry);
     ++stream.users;
     KJ_DEFER(--stream.users; release(id, stream));
@@ -665,6 +697,7 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
   kj::Promise<PartnerPage> finish(Shard shard, Term term, Term successor,
       std::string cursor, uint32_t pageLimit) {
     KJ_REQUIRE(term < successor && term.number && term.generation && pageLimit);
+    KJ_REQUIRE(validId(shard.namespaceId) && live(shard.namespaceId), "inactive namespace");
     auto prefix = shard.namespaceId + "/" + std::to_string(shard.number) + "/" +
         std::to_string(term.generation) + "/" + std::to_string(term.number) + "/" +
         std::to_string(successor.generation) + "/" + std::to_string(successor.number) + "/";
@@ -675,6 +708,7 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
     co_await requestClose(shard, term);
     co_await drain(PartnerScope{shard, term}, 0, true);
     auto answer = co_await io.uploadedFor(shard, term, cursor, pageLimit);
+    KJ_REQUIRE(live(shard.namespaceId), "inactive namespace");
     KJ_REQUIRE(answer.next.empty() || answer.next != cursor, "stalled finish cursor");
     KJ_REQUIRE(answer.shard == shard && answer.term == term && answer.databases.size() <= pageLimit);
     for (auto& db : answer.databases)
@@ -801,6 +835,8 @@ kj::Promise<PartnerReply> PartnerLog::append(Append part, uint64_t nowMs, Partne
     auto current = epoch.lock();
     if (reply.cumulative && (!current || !current->io.membershipValid()))
       return PartnerReply{PartnerReply::LEASE_EXPIRED, {}};
+    if (reply.cumulative && current->io.namespaceState(reply.cumulative->database.object.namespaceId).status
+        != PartnerNamespace::REGISTERED) return PartnerReply{PartnerReply::INVALID, {}};
     return reply;
   });
 }

@@ -85,16 +85,30 @@ struct PartnerReply {
   std::optional<PartnerPosition> resumeFrom = std::nullopt;  // only OUT_OF_ORDER, not an ACK
 };
 
+struct PartnerNamespace {
+  enum Status { REGISTERED, MARKED_DELETED, REMOVED };
+  Status status;
+  uint32_t shardCount = 0;  // required for REGISTERED
+};
+
 class PartnerIO {
 public:
   virtual ~PartnerIO() = default;
   // Observe changes on append and tick. A fake can suspend a group flush
   // or drop all unsynced bytes. Never acknowledge a failed flush.
   virtual bool diskFull() const = 0;
-  // Stable shard count from this namespace's registration (§6.1).
-  // The partner checks the placement before accepting or replaying data.
-  // Propagate a missing or unreadable registration.
-  virtual uint32_t shardCount(std::string_view namespaceId) const = 0;
+  // Bucket §9 and durable §10. REGISTERED requires a live registration
+  // with its stable shard count and no observed deletion. MARKED_DELETED
+  // means the authoritative deletion mark was observed. REMOVED requires
+  // confirmed removal of the previously registered, never-reused ID, even
+  // after the mark is gone. Neither a cache miss nor an uncertain read
+  // establishes removal. Throw on uncertainty and never reopen a deleted ID.
+  virtual PartnerNamespace namespaceState(std::string_view namespaceId) const = 0;
+  // Only for MARKED_DELETED or REMOVED. Durably forget one exact local
+  // stream (ignore through), including frames, prefixes and roster, without
+  // recording upload or touching the bucket. Idempotent across restart.
+  // Serialize with pending disk work so late writes cannot recreate it.
+  virtual kj::Promise<void> discardDeleted(PartnerPosition) = 0;
   // Charge totalBytes of WAL plus framing and metadata against the configured
   // record limit, with overflow checked. Use the owner's accounting rules,
   // independently injectable without linking the owner or commit guard.
@@ -125,18 +139,21 @@ public:
   // including trim-only streams, retained records and both prefixes.
   // Only confirmed absence returns nullopt. A failed read must fail the call.
   virtual std::optional<PartnerRecovery> lookup(const PartnerPosition&) const = 0;
-  // Page the background scan with a cursor stable across trim.
+  // Page the background scan with a cursor stable across trim and discard.
   // Replay only the requested stream.
   // The position covers durable records and proven bucket coverage. A
   // retained suffix starts above one only with proof of the prior prefix.
   // The flag proves coverage through n-1 for this database and term. It is
   // not an owner notice and alone neither adds nor retires a held database.
-  // Index by scope when supplied. Enumerate only streams still holding
-  // frames, including covered ones. Read one exact commit by position
+  // Index by scope when supplied. Enumerate streams still holding frames,
+  // including covered ones. Also surface metadata-only streams of deleted
+  // namespaces for reclamation. Read one exact commit by position
   // without walking its predecessors. Missing or unreadable frames fail.
   virtual RecoveryPage recover(const std::optional<PartnerScope>& scope,
       std::string cursor, uint32_t limit) const = 0;
   virtual Commit readCommit(const PartnerPosition&) const = 0;
+  // For both bucket operations recheck namespaceState at actual send
+  // if queued. Never issue another write after observing deletion.
   // Before each self-upload of database zero create a due-now hint under
   // the records' term and the last commit of the outgoing log. Await its
   // presence for each split range, even if no alarm is known. Skip facets (§11).
