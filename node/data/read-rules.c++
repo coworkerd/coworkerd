@@ -178,6 +178,8 @@ public:
     })) throw std::invalid_argument("expected one boundary pass before logs");
     logsOnly = true;
     if (!failure) failure = resolveBoundaries();
+    // Even a failed pass had live runs, lines and partial output.
+    measure();
     runs.clear();
   }
 
@@ -204,23 +206,19 @@ public:
     if (expected != seen) throw std::invalid_argument("inconsistent planning pass");
     seen = 0;
     if (pass == BOUNDARIES) {
-      while (!boundaries.empty()) {
-        auto file = boundaries.begin()->second;
-        boundaries.erase(boundaries.begin());
-        runs.push_back({file, file.end, nullptr});
-      }
-      failure = resolveBoundaries();
-      runs.clear();
-      // The next pass reports every actual excluded name and selects
-      // the greatest surviving image, including irregular snapshot ends.
-      plan.excluded.clear();
-      plan.snapshot.reset();
+      resolveWindow();
       pass = NAMES;
     } else if (pass == NAMES) {
-      plan.through = plan.snapshot ? plan.snapshot->end : 0;
-      pass = WINDOW;
+      if (!boundaries.entries.empty()) higher = boundaries.entries.begin()->second.line;
+      if (boundaries.advance()) {
+        pass = BOUNDARIES;
+      } else {
+        higher.reset();
+        plan.through = plan.snapshot ? plan.snapshot->end : 0;
+        pass = WINDOW;
+      }
     } else {
-      failure = extend(plan, runs, runs.size() + lines.size(), omittedStart);
+      failure = extend(plan, runs, runs.size() + rejected.size(), omittedStart);
       runs.clear();
       if (!omittedStart || plan.through == UINT64_MAX) pass = COMPLETE;
       omittedStart.reset();
@@ -246,35 +244,82 @@ private:
     return it == lines.begin() ? nullptr : &*std::prev(it);
   }
 
-  void collect(File file) {
-    if (pass == BOUNDARIES) {
-      if (file.kind != File::SNAPSHOT && file.kind != File::CUT) return;
-      auto key = std::pair{file.term, file.kind};
-      auto it = boundaries.find(key);
-      if (it == boundaries.end()) {
-        if (boundaries.size() == MAX_PLANNING_RECORDS) {
-          failure = ReadFailure{ReadFailure::LIMIT, 0, file};
+  void measure() {
+    auto live = runs.size() + lines.size() + retained(plan) + rejected.size() +
+        boundaries.entries.size() + higher.has_value();
+    plan.peakWorkingRecords = std::max(plan.peakWorkingRecords, live);
+  }
+
+  void chooseSnapshot(const File& file) {
+    if (!plan.snapshot || std::tie(file.end, file.term) > std::tie(plan.snapshot->end, plan.snapshot->term))
+      plan.snapshot = file;
+  }
+
+  bool includeCut(const File& cut, const File* line) {
+    // A late cut beyond a higher line cannot demand a ruled-out prefix.
+    if ((line && cut.start > limit(*line)) ||
+        (!plan.cutChain.empty() && plan.cutChain.back().previousCut != cut.term)) {
+      plan.outsideChain.push_back(cut);
+      return false;
+    }
+    plan.cutChain.push_back(cut);
+    return true;
+  }
+
+  // The current term's files see only the incoming line. Save the
+  // strictest outgoing line for terms below it, including the next window.
+  void resolveWindow() {
+    auto line = higher;
+    for (auto it = boundaries.entries.rbegin(); it != boundaries.entries.rend(); ++it) {
+      auto& mark = it->second;
+      if (mark.cutStart) {
+        File cut{File::CUT, mark.cutStart, mark.cutStart, it->first, mark.previous};
+        if (plan.cutChain.size() + plan.outsideChain.size() == MAX_PLANNING_RECORDS) {
+          failure = ReadFailure{ReadFailure::LIMIT, 0, cut};
           return;
         }
-        boundaries.emplace(key, file);
-      } else if (file.kind == File::CUT && it->second != file) {
-        failure = ReadFailure{ReadFailure::DUPLICATE_CUT, 0, file};
-      } else if (file.end < it->second.end) it->second = file;
+        if (includeCut(cut, line ? &*line : nullptr)) line = cut;
+      }
+      // As in resolveBoundaries(), a snapshot wins a tie with its
+      // own cut but never replaces an equally strict higher line.
+      if (mark.snapshotEnd && (!line || mark.snapshotEnd < limit(*line) ||
+          (line->term == it->first && mark.snapshotEnd == limit(*line))))
+        line = File{File::SNAPSHOT, 1, mark.snapshotEnd, it->first};
+      mark.line = line;
+    }
+    measure();
+  }
+
+  void collect(const File& file) {
+    if (pass == BOUNDARIES) {
+      if (file.kind != File::SNAPSHOT && file.kind != File::CUT) return;
+      auto mark = boundaries.slot(file.term);
+      if (!mark) return;
+      if (file.kind == File::CUT) {
+        if (mark->cutStart && (mark->cutStart != file.start || mark->previous != file.previousCut)) {
+          failure = ReadFailure{ReadFailure::DUPLICATE_CUT, 0, file};
+          return;
+        }
+        mark->cutStart = file.start;
+        mark->previous = file.previousCut;
+      } else if (!mark->snapshotEnd || file.end < mark->snapshotEnd) mark->snapshotEnd = file.end;
       return;
     }
     if (file.kind == File::CUT) return;
-    auto line = fence(file.term);
-    if (line && file.end > limit(*line)) {
-      if (pass != NAMES) return;
-      if (plan.excluded.size() == MAX_PLANNING_RECORDS) {
-        failure = ReadFailure{ReadFailure::LIMIT, 0, file};
-        return;
-      }
-      plan.excluded.push_back({file, *line});
-    } else if (pass == NAMES) {
-      if (file.kind == File::SNAPSHOT && (!plan.snapshot || file.end > plan.snapshot->end))
-        plan.snapshot = file;
-    } else if (file.kind != File::SNAPSHOT && file.end > plan.through) {
+    auto key = std::tuple{file.term, file.kind, file.start, file.end};
+    if (pass == NAMES) {
+      if (!boundaries.contains(file.term)) return;
+      auto it = boundaries.entries.upper_bound(file.term);
+      const auto& line = it == boundaries.entries.end() ? higher : it->second.line;
+      if (line && file.end > limit(*line)) {
+        if (plan.excluded.size() == MAX_PLANNING_RECORDS) {
+          failure = ReadFailure{ReadFailure::LIMIT, 0, file};
+          return;
+        }
+        plan.excluded.push_back({file, *line});
+        if (file.kind != File::SNAPSHOT) rejected.insert(key);
+      } else if (file.kind == File::SNAPSHOT) chooseSnapshot(file);
+    } else if (file.kind != File::SNAPSHOT && file.end > plan.through && !rejected.contains(key)) {
       Run candidate{file, file.end, nullptr};
       if (runs.size() < MAX_PLANNING_RECORDS) {
         runs.push_back(candidate);
@@ -288,7 +333,7 @@ private:
         if (!omittedStart || candidate.first.start < *omittedStart) omittedStart = candidate.first.start;
       }
     }
-    plan.peakWorkingRecords = std::max(plan.peakWorkingRecords, runs.size() + lines.size() + retained(plan));
+    measure();
   }
 
   // A final snapshot can prove an entire older term's logs redundant
@@ -350,22 +395,11 @@ private:
             --newest.end;
           }
           if (newest.end < file.end) continue;
-          if (!plan.snapshot || newest.end > plan.snapshot->end) plan.snapshot = newest;
+          chooseSnapshot(newest);
           draw(file);
         }
       }
-      if (cut) {
-        if (boundary && cut->start > limit(*boundary)) {
-          // A late cut beyond a higher snapshot cannot demand a prefix
-          // that the snapshot already ruled out. Still reject duplicates.
-          plan.outsideChain.push_back(*cut);
-        } else if (plan.cutChain.empty() || plan.cutChain.back().previousCut == cut->term) {
-          plan.cutChain.push_back(*cut);
-          draw(*cut);
-        } else {
-          plan.outsideChain.push_back(*cut);
-        }
-      }
+      if (cut && includeCut(*cut, boundary)) draw(*cut);
       if (logsOnly && below != boundary) lines.push_back(*below);
       boundary = below;  // No line applies to a file in its own term.
       first = next;
@@ -380,7 +414,14 @@ private:
   bool compacted = false;
   size_t expected = 0, seen = 0;
   enum { NORMAL, BOUNDARIES, NAMES, WINDOW, COMPLETE } pass = NORMAL;
-  std::map<std::pair<Term, File::Kind>, File> boundaries;
+  struct Mark {
+    uint64_t cutStart = 0, snapshotEnd = 0;
+    std::optional<Term> previous;
+    std::optional<File> line;
+  };
+  read_detail::TermWindow<Mark> boundaries;
+  std::optional<File> higher;
+  std::set<std::tuple<Term, File::Kind, uint64_t, uint64_t>> rejected;
   std::optional<uint64_t> omittedStart;
   std::vector<Run> runs;
   std::vector<File> lines;

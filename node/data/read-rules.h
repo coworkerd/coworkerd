@@ -29,6 +29,43 @@ namespace coworkerd::data {
 // Seven days at that cadence gives 20,160 logs before splits.
 inline constexpr std::size_t MAX_PLANNING_RECORDS = 65'536;
 
+namespace read_detail {
+// Keep the highest distinct terms below the previous window. The caller
+// feeds the same capture again for lower terms. A full window can drop
+// its lowest term even if that term recurs later in this pass.
+template <class Line>
+struct TermWindow {
+  std::map<Term, Line> entries;
+  std::optional<Term> before;
+  bool more = false;
+
+  Line* slot(Term term) {
+    if (before && term >= *before) return nullptr;
+    auto it = entries.find(term);
+    if (it != entries.end()) return &it->second;
+    if (entries.size() == MAX_PLANNING_RECORDS) {
+      more = true;
+      if (term < entries.begin()->first) return nullptr;
+      entries.erase(entries.begin());
+    }
+    return &entries[term];
+  }
+
+  // Include logs between lines and below the last line in the final pass.
+  bool contains(Term term) const {
+    return (!before || term < *before) && (!more || term >= entries.begin()->first);
+  }
+
+  bool advance() {
+    if (more) before = entries.begin()->first;
+    entries.clear();
+    bool again = more;
+    more = false;
+    return again;
+  }
+};
+}  // namespace read_detail
+
 struct Excluded {
   File file;
   File boundary;  // cut at start or snapshot after end, strictly higher term
@@ -156,20 +193,17 @@ public:
       if (item.file.term > skipped) skipped = item.file.term;
       return;
     }
-    if (stage == SELECT) {
-      ++seen;
-      select(item);
-      return;
-    }
     if (stage == COMPLETE) throw std::logic_error("replacement pass already complete");
-    ++expected;
+    ++seen;
+    if (stage == SELECT) return select(item);
+    if (stage == LINES) return boundary(item);
     if (files.size() == MAX_PLANNING_RECORDS) {
       if (!scoped) throw std::length_error("too many replacement files");
       // The caller can feed these names again. Retain every term's
       // strictest snapshot line before discarding individual identities.
       stage = LINES;
       for (const auto& prior : files) boundary(prior);
-      peak = files.size() + limits.size();
+      peak = files.size() + limits.entries.size();
       files.clear();
     }
     if (stage == LINES) boundary(item);
@@ -228,16 +262,13 @@ private:
   enum { COLLECT, LINES, SELECT, COMPLETE } stage = COLLECT;
   std::size_t expected = 0, seen = 0, peak = 0;
   std::optional<uint64_t> period;
-  std::map<Term, uint64_t> limits;
+  struct Limit { uint64_t end = UINT64_MAX; };
+  read_detail::TermWindow<Limit> limits;
+  uint64_t higher = UINT64_MAX;
   std::map<std::tuple<File::Kind, uint64_t, uint64_t, bool>, std::size_t> slots;
 
   void draw(Term term, uint64_t end) {
-    auto it = limits.find(term);
-    if (it != limits.end()) it->second = std::min(it->second, end);
-    else {
-      if (limits.size() == MAX_PLANNING_RECORDS) throw std::length_error("too many coverage lines");
-      limits.emplace(term, end);
-    }
+    if (auto* line = limits.slot(term)) line->end = std::min(line->end, end);
   }
   void boundary(const ListedFile& item) {
     skipped = std::max(skipped, item.file.term);
@@ -245,8 +276,9 @@ private:
   }
   void select(const ListedFile& item) {
     const auto& file = item.file;
-    const auto line = limits.upper_bound(file.term);
-    if (line != limits.end() && file.end > line->second) return;
+    if (!limits.contains(file.term)) return;
+    const auto line = limits.entries.upper_bound(file.term);
+    if (file.end > (line == limits.entries.end() ? higher : line->second.end)) return;
     if (!scope.intersects(file.start, file.end)) return;
     // Eligible ranges of the same kind have identical effects inside
     // the query when both clipped edges agree. Preserve the distinction
@@ -296,30 +328,40 @@ struct CoverageState {
 
   // After forPage(), feed the complete replacement stream in a
   // do/while (state.repeat(page, owner)) loop before coveredFiles().
-  // On overflow the first pass resolves every higher line. The next
-  // keeps one actual witness per distinct effect inside this query.
+  // On overflow each pair of passes resolves a descending window of
+  // terms, then keeps one witness per distinct effect in the query.
+  // The strictest higher line carries across windows.
   bool repeat(std::span<const ListedFile> page, Term owner) {
     auto& r = replacements;
     if (r.stage == ReplacementFiles::COLLECT || r.stage == ReplacementFiles::COMPLETE) return false;
     if (page.size() > MAX_PLANNING_RECORDS || cutChain.size() > MAX_PLANNING_RECORDS)
       throw std::length_error("coverage page or chain exceeds planning budget");
     if (r.skipped > owner) throw std::invalid_argument("replacement above owner term");
-    if (r.stage == ReplacementFiles::LINES) {
-      for (const auto& cut : cutChain) r.draw(cut.term, cut.start - 1);
-      uint64_t through = UINT64_MAX;
-      for (auto it = r.limits.rbegin(); it != r.limits.rend(); ++it) {
-        through = std::min(through, it->second);
-        it->second = through;
-      }
+    if (!r.expected) {
+      r.expected = r.seen;
       r.period = retentionMs;
-      r.stage = ReplacementFiles::SELECT;
-      return true;
     }
     if (r.expected != r.seen || r.period != retentionMs)
       throw std::invalid_argument("inconsistent replacement pass");
-    r.peak = std::max(r.peak, r.files.size() + r.slots.size() + r.limits.size());
+    r.seen = 0;
+    auto& lines = r.limits.entries;
+    if (r.stage == ReplacementFiles::LINES) {
+      for (const auto& cut : cutChain) r.draw(cut.term, cut.start - 1);
+      uint64_t through = r.higher;
+      for (auto it = lines.rbegin(); it != lines.rend(); ++it) {
+        through = std::min(through, it->second.end);
+        it->second.end = through;
+      }
+      r.stage = ReplacementFiles::SELECT;
+      return true;
+    }
+    r.peak = std::max(r.peak, r.files.size() + r.slots.size() + lines.size());
+    if (!lines.empty()) r.higher = lines.begin()->second.end;
+    if (r.limits.advance()) {
+      r.stage = ReplacementFiles::LINES;
+      return true;
+    }
     r.slots.clear();
-    r.limits.clear();
     r.stage = ReplacementFiles::COMPLETE;
     return false;
   }
