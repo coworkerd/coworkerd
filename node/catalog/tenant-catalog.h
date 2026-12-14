@@ -88,14 +88,72 @@ public:
       std::span<const Tenant> candidates) const = 0;
 };
 
-// Namespace ownership and outbound resolution need only lookup and pins.
-// Their tests can substitute these operations without linking the catalog.
+// Namespace ownership and outbound resolution can substitute these
+// operations without linking the catalog.
 class TenantAccess {
 public:
+  TenantAccess() = default;
+  TenantAccess(const TenantAccess&) = delete;
+  TenantAccess& operator=(const TenantAccess&) = delete;
   virtual ~TenantAccess() = default;
   virtual kj::Promise<Lookup> byId(std::string tenantId) = 0;
   virtual void pin(const Tenant&) = 0;
   virtual void unpin(std::string tenantId) = 0;
+
+  struct Admission {
+    std::optional<LookupError> refusal;
+  };
+
+  // The catalog outlives its observers. On this event loop a withdrawal
+  // invalidates local results synchronously. No I/O, catalog reentry or
+  // subscription changes from the callback. Recompute afterwards (§7.2).
+  class WithdrawalObserver {
+  protected:
+    explicit WithdrawalObserver(TenantAccess& catalog): catalog(catalog) {
+      catalog.observers.push_back(this);
+    }
+    ~WithdrawalObserver() { std::erase(catalog.observers, this); }
+    WithdrawalObserver(const WithdrawalObserver&) = delete;
+    WithdrawalObserver& operator=(const WithdrawalObserver&) = delete;
+    TenantAccess& catalog;
+
+    // A decorator can delay delivery after byId has decided admission.
+    // Pass a per-request receipt only during the synchronous call. Restore
+    // the previous scope before yielding, including on a nested call.
+    kj::Promise<Lookup> startLookup(const std::string& id, std::shared_ptr<Admission> admission) {
+      auto previous = std::move(catalog.starting);
+      KJ_DEFER(catalog.starting = std::move(previous));
+      catalog.starting = {id, std::move(admission)};
+      return catalog.byId(id);
+    }
+
+  private:
+    friend class TenantAccess;
+    virtual void withdrawn(const std::string& tenantId) noexcept = 0;
+    // A successful recheck can replace one caller while the rest of the
+    // batch is still pending. Retire only obsolete caller selections.
+    virtual void replaced(const state::Manifest& current) noexcept = 0;
+  };
+
+protected:
+  // Take the request's receipt at entry, before the first suspension.
+  std::shared_ptr<Admission> takeAdmission(std::string_view id) {
+    return starting.id == id ? std::move(starting.admission) : nullptr;
+  }
+
+  void notifyWithdrawal(const std::string& id) noexcept {
+    for (auto* observer : observers) observer->withdrawn(id);
+  }
+  void notifyReplacement(const state::Manifest& current) noexcept {
+    for (auto* observer : observers) observer->replaced(current);
+  }
+
+private:
+  struct {
+    std::string_view id;
+    std::shared_ptr<Admission> admission;
+  } starting;
+  std::vector<WithdrawalObserver*> observers;
 };
 
 class TenantCatalog: public TenantAccess {

@@ -172,6 +172,8 @@ Both fields below are required on every database entry.
 Activation moves the object unchanged into the receipt in the same revision
 that sets the entry active. Readers and writers reject every other combination,
 including two non-null fields. Both forms count in full against the manifest budget.
+After a restart, match a retry against the receipt in the current active
+entry, even if the restoring revision has been pruned (section 9).
 
 Worker names, version labels and service or asset binding names consist of letters, digits, hyphens,
 underscores and dots. Empty names, `.` and `..` are invalid. An active pointer names a retained label
@@ -587,7 +589,9 @@ Only the internal tool changes the system tenant's manifest.
   Takeover, adoption and data recovery still proceed after the usual term,
   registration and deletion checks (section 9 and durable-data-format.md,
   section 6).
-  This costs one cache slot per such tenant, however many shards it owns.
+  Keep the tenant pinned through release of its last shard, even if the
+  Worker stays paused throughout. This costs one cache slot per such tenant,
+  however many shards it owns.
   Keep pending alarms and withhold event delivery while paused. On resume,
   recheck the active class, namespace and term before dispatch. Never
   acquire a shard of a deleting namespace or a restoring database.
@@ -598,26 +602,54 @@ Only the internal tool changes the system tenant's manifest.
   `dispatched: false` before reading the store or charging a miss.
   This takes precedence even when the node's miss allowance is exhausted.
   Free a slot and retry in the same exhausted window to get `MISS_LIMIT`.
-- A new cold hostname lookup can lead to a resident tenant even when
-  every tenant slot is pinned. With no miss allowance left, return
+- Pending hostname decisions have their own table. A caller joining a
+  pending decision needs no new slot or reservation.
+  If the table has no room for another distinct hostname, return
+  `CACHE_FULL` before checking the miss allowance, reading the store or
+  dispatching. A slot frees when its decision finishes.
+  For example, let two pending claims fill the table and
+  spend the last two reservations. A third hostname gets `CACHE_FULL`.
+  Finish one decision and retry the third hostname in the same exhausted
+  window to get `MISS_LIMIT`.
+- With room for a hostname decision, a cold lookup can lead to a resident
+  tenant even when every tenant slot is pinned. With no allowance left, return
   `MISS_LIMIT` before any read. Otherwise spend one reservation to resolve
   the claim and manifest under section 5. A resident owner can serve
   without a new slot. If the confirmed owner needs a slot and none is
   available or evictable, return `CACHE_FULL` before dispatch. Neither
   charge a second reservation nor refund the first.
+- A caller can join a hostname's claim read for free while it is in
+  progress. Once that read ends, a second request can reuse the
+  hostname's slot while path fallback waits. The slot alone shares no
+  result. Without a valid cache hit or a read to join, the caller must
+  reserve a new claim read.
+  For example, disable negative caching and allow one miss. A spends it
+  checking hostname H, finds no owner and waits for the path tenant.
+  B requests the same host and path. The completed miss cannot be reused,
+  so B gets `MISS_LIMIT` without a read or dispatch. With one miss to
+  spare, B reads H again and, if still unowned, joins the pending tenant
+  load. A caller joining the original claim read before it ends pays
+  nothing for that read. Starting a separate cold load for a different
+  path tenant still requires admission. If a new claim is observed,
+  discard the old fallback result and check ownership again.
 - Each admitted cold lookup, including one for an existing tenant, draws
   on the node's miss allowance. With room in the cache and two lookups left,
   start a load for A, join it while its read waits, then load B. B gets
   the second lookup. Refuse a cold lookup for C in the same window.
   If a cold lookup reaches admission with no allowance left, refuse it
   before reading the store or dispatching. Return HTTP 503 with `MISS_LIMIT`,
-  `retryable: true` and `dispatched: false`. Set `Retry-After` to the time
-  left in the current window rounded up to whole seconds, with a minimum
-  of 1. For example, 2,499 ms left gives 3 and an expired window gives 1.
-  If the window expires between refusal and reply, return 1 even when a
-  new lookup could already succeed. The same minimum applies with zero
-  allowance. In that case each cold retry is refused without a store read,
-  and warm hits still work. The delay promises no future admission.
+  `retryable: true` and `dispatched: false`.
+- Prepare `Retry-After` for `MISS_LIMIT` from the node's current miss
+  budget at reply time. Spend no reservation and keep no deadline per
+  refusal. If the current window is exhausted and still running, round
+  its remaining time up to whole seconds, with a minimum of 1. Return 1
+  if the window has expired or a reservation is available.
+  For example, with zero allowance and a 2,500 ms window starting at 0,
+  refuse A at 1 ms. An immediate reply gives 3. Delay the reply until
+  3,000 ms with no intervening lookup and it gives 1. If B starts a new
+  window at 3,000 ms just before A's reply, that window is already
+  exhausted and A gets 3. Neither lookup reads the store. Warm hits
+  still work and the delay promises no future admission.
 - Only the internal tool writes the manifest of the system tenant `default`, which every node keeps loaded.
   An ordinary tenant can specify an exact hostname it holds. For the default host or the
   wildcard `*`, the first complete path segment must be its tenant id. Turning off
@@ -634,16 +666,24 @@ Only the internal tool changes the system tenant's manifest.
   for an equal match. Candidate order never decides.
 - When a tenant uses another tenant's Worker for its outbound policy, load
   both. Keep the selected pair of immutable revisions through the request's
-  last use. A cache pin keeps a tenant resident. It does not prove that
-  a particular revision is current. If A changes its policy from P to Q,
-  a late lookup for the old revision of A cannot put A back among P's
-  dependents. Release any pin held solely for the obsolete lookup.
+  last use. A pin by tenant id keeps the tenant resident across revision
+  changes. Before adding a caller to a provider's dependents, check that
+  the resident caller still has the selected revision and policy.
+  For example, select revision 1 of A with provider P. Install revision 2
+  with provider Q before the lookup for revision 1 takes its pin. The pin
+  can succeed against revision 2. Discard the obsolete lookup, release any
+  pin held solely for it and leave A out of P's dependents.
 - Recompute the affected loaded callers when a provider changes, including
   on a periodic recheck. A withdrawn provider can still occupy a cache
   slot. Once withdrawn, it cannot serve a new request, even one that
   joins a lookup started earlier. If no verified replacement is
   available, refuse the request before dispatch. Never bypass a required
   policy by sending traffic directly.
+  On every withdrawal, even without eviction, notify the dependency
+  resolver synchronously. Before returning, invalidate pending reads and
+  cached policy results for that provider without I/O or a call back into
+  the catalog. Recompute linked callers afterwards. An inconclusive read
+  alone does not withdraw a provider. A late reply cannot reinstate it.
 - While the store cannot be reached, loaded tenants keep serving and others are refused with a named error.
 
 ## 8. Identities
@@ -734,7 +774,10 @@ Deleting a class, a database or a tenant uses one flow:
 6. The registration and the mark are kept for a time, longer than a node can go on without seeing the mark (its
    recheck period, a partner's wait before it uploads, and its lease); before they are removed, late objects are
    removed once more. Remove the registration first and confirm its absence by
-   exact lookup before removing the mark. On uncertainty retain the mark.
+   exact lookup before removing the mark. Even a successful registration
+   delete needs this lookup. If it finds the registration or the answer
+   is uncertain, keep the mark. After a restart between the deletes, the
+   same exact check applies.
 
 Restoring a database to a point in time writes into a new namespace. Never
 derive a namespace id from the requested destination name. The control plane
@@ -770,6 +813,11 @@ After losing the activation reply, verify the same live tenant and destination
 and match the receipt exactly before returning the completed result. A later
 write to the active database leaves its receipt intact and requires no recopy.
 Each live restored database therefore takes extra manifest space.
+
+For example, reserve at revision 7, activate at 8 and lose the reply.
+Commit an unrelated change at 9 before pruning 7 (section 6.1). A retry
+can still verify the original operation and request in the live receipt
+without copying over writes made since activation.
 
 An operation id stays bound only while a reservation or receipt holds it. The
 revision that marks a database as deleting clears both fields and releases
