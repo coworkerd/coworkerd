@@ -9,6 +9,7 @@
 #include <map>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 namespace coworkerd { class ListingProgress; }
 
@@ -36,6 +37,18 @@ class FacetRegistry {
 public:
   FacetRegistry(Objects& objects, Object object, uint64_t format, std::function<bool()> live)
       : objects(objects), object(std::move(object)), format(format), live(std::move(live)) {}
+
+  // Size preparation uses the same paged registry walk. A deletion
+  // request alone does not remove a number. First open still has to
+  // resolve that request and verify an answered cut for each cold entry.
+  kj::Promise<std::vector<Database>> unmarked() {
+    auto scan = co_await list();
+    checkLive();
+    std::vector<Database> result;
+    result.reserve(scan.parents.size());
+    for (auto& entry: scan.parents) result.push_back({object, entry.first});
+    co_return result;
+  }
 
   kj::Promise<std::optional<Database>> resolve(FacetName wanted, FacetAccess access) {
     auto scan = co_await list();

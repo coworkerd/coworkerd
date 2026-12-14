@@ -1,0 +1,170 @@
+#pragma once
+
+#include "keys.h"
+
+#include <kj/async.h>
+#include <kj/debug.h>
+
+#include <bit>
+#include <functional>
+#include <limits>
+#include <map>
+#include <memory>
+#include <optional>
+#include <set>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace coworkerd::data {
+
+// Size at the end of a verified history, including any committed local
+// suffix. The cut position is zero until its exact name has been answered.
+// A cut at 1 can establish an empty history, even without a SQLite file.
+struct DatabaseSize {
+  Database database;
+  Term term;
+  uint64_t answeredCut, through;
+  uint32_t pageSize, pageCount;
+};
+
+struct ObjectSizeHooks {
+  // Local, synchronous check of the original process, open term, lease
+  // and verified namespace owner. Never fetch a binding in this callback.
+  std::function<bool(const Object&, Term, std::string_view tenant)> current;
+  // FacetRegistry::unmarked for this object only.
+  std::function<kj::Promise<std::vector<Database>>(Object)> facets;
+  // All local bindings, including new facets and unuploaded commits.
+  std::function<std::vector<DatabaseSize>(const Object&)> local;
+  // Use the shared first-open decision without starting SQLite. Resolve
+  // deletion before the cut. Reject missing, pending or uncertain evidence.
+  std::function<kj::Promise<DatabaseSize>(Database, Term)> cold;
+  // Atomically replace only committed sizes in the admission account.
+  // Keep outstanding growth holds there, separate from these bytes.
+  std::function<void(const Object&, std::string_view tenant, std::map<uint32_t, uint64_t>)> install;
+};
+
+// One per object on the owner's event loop. Prepare before entering the
+// synchronous admission hook. All ledger updates and their notifications
+// below run in the same turn, with no intervening yield.
+class ObjectSize {
+public:
+  ObjectSize(Object object, Term term, std::string tenant, ObjectSizeHooks hooks)
+      : state(std::make_shared<State>(std::move(object), term, std::move(tenant), std::move(hooks))) {}
+  ObjectSize(const ObjectSize&) = delete;
+  ObjectSize& operator=(const ObjectSize&) = delete;
+  ~ObjectSize() noexcept(false) { state->closed = true; }
+
+  // Concurrent callers share the scan. On failure, discard all partial
+  // evidence. Reuse an answered cut through the first-open module on retry.
+  kj::Promise<void> prepare() {
+    return kj::evalNow([this]() -> kj::Promise<void> {
+      state->check();
+      if (!state->installed.empty()) return kj::READY_NOW;
+      if (!state->busy) {
+        state->stale = false;
+        flight.emplace(kj::evalLater([s = state] { return scan(s); }).fork());
+        state->busy = true;
+      }
+      return flight->addBranch();
+    });
+  }
+
+  // Consult only for positive growth. The guard handles over-quota
+  // non-growing writes independently. No bucket access in this path.
+  bool prepared(const Database& db) const {
+    return db.object == state->object && state->installed.contains(db.number) && state->current();
+  }
+
+  // A commit, reservation or rollback already updated the live ledger.
+  // A concurrent scan must not install an older view over that change.
+  void accountingChanged() { state->stale = true; }
+
+  // Call in the same turn as publishing a new binding, before its first
+  // reservation. The next prepare includes it even before registration.
+  void bindingChanged() {
+    accountingChanged();
+    state->installed.clear();
+  }
+
+  void deleting(const Database& db) {
+    KJ_REQUIRE(db.object == state->object && db.number != 0);
+    state->deleting.insert(db.number);
+    bindingChanged();
+  }
+
+  // A request, lost PUT reply or an unsettled local write leaves the old
+  // charge in place. Start a fresh scan only after both proofs arrive.
+  void deleted(const Database& db, bool permanentMark, bool settled) {
+    KJ_REQUIRE(db.object == state->object && permanentMark && settled);
+    KJ_REQUIRE(state->deleting.contains(db.number));
+    state->deleting.erase(db.number);
+    bindingChanged();
+  }
+
+private:
+  struct State {
+    Object object;
+    Term term;
+    std::string tenant;
+    ObjectSizeHooks hooks;
+    std::set<uint32_t> installed{}, deleting{};
+    bool busy = false, stale = false, closed = false;
+
+    bool current() const {
+      return !closed && !tenant.empty() && deleting.empty() && hooks.current(object, term, tenant);
+    }
+    void check() const { KJ_REQUIRE(current(), "object size authority unavailable"); }
+    void checkScan() const {
+      check();
+      KJ_REQUIRE(!stale, "object changed during size preparation");
+    }
+  };
+  std::shared_ptr<State> state;
+  std::optional<kj::ForkedPromise<void>> flight;
+
+  static kj::Promise<void> scan(std::shared_ptr<State> s) {
+    KJ_DEFER(s->busy = false);
+    s->checkScan();
+    auto facets = co_await s->hooks.facets(s->object);
+    s->checkScan();
+    std::set<uint32_t> numbers{0};
+    for (auto& db: facets) {
+      KJ_REQUIRE(db.object == s->object && db.number != 0 && numbers.insert(db.number).second,
+          "unrelated or duplicate facet");
+    }
+
+    std::map<uint32_t, uint64_t> charges;
+    uint64_t total = 0;
+    auto add = [&](const DatabaseSize& size) {
+      KJ_REQUIRE(size.database.object == s->object && size.term == s->term,
+          "size belongs to another owner or object");
+      KJ_REQUIRE(size.answeredCut && size.answeredCut - 1 <= size.through &&
+          (size.through || !size.pageCount), "unverified database boundary");
+      KJ_REQUIRE(size.pageSize >= 512 && size.pageSize <= 65536 && std::has_single_bit(size.pageSize));
+      auto bytes = uint64_t{size.pageSize} * size.pageCount;
+      KJ_REQUIRE(bytes <= std::numeric_limits<uint64_t>::max() - total, "object size overflow");
+      KJ_REQUIRE(charges.emplace(size.database.number, bytes).second, "duplicate local charge");
+      total += bytes;
+    };
+    // A local image replaces its bucket prefix. Never add both.
+    for (auto& size: s->hooks.local(s->object)) {
+      add(size);
+      numbers.insert(size.database.number);
+    }
+    for (auto number: numbers) {
+      if (charges.contains(number)) continue;
+      s->checkScan();
+      auto size = co_await s->hooks.cold({s->object, number}, s->term);
+      s->checkScan();
+      KJ_REQUIRE(size.database.number == number, "size belongs to another database");
+      add(size);
+    }
+    s->checkScan();
+    s->hooks.install(s->object, s->tenant, std::move(charges));
+    s->installed.swap(numbers);
+  }
+};
+
+}  // namespace coworkerd::data
