@@ -57,6 +57,7 @@ struct Objects {
   std::optional<kj::Promise<void>> delay;
   std::function<void()> afterCreate;
   std::function<void()> onGet;
+  std::function<void(const std::string&)> afterGet;
 
   kj::Promise<CreateResult> create(std::string key, std::string body) {
     writes.push_back(key);
@@ -77,7 +78,9 @@ struct Objects {
     if (onGet) onGet();
     if (key == unavailable) return ObjectResponse{503, {}};
     auto it = bytes.find(key);
-    return it == bytes.end() ? ObjectResponse{404, {}} : ObjectResponse{200, it->second};
+    auto result = it == bytes.end() ? ObjectResponse{404, {}} : ObjectResponse{200, it->second};
+    if (afterGet) afterGet(key);
+    return result;
   }
   kj::Promise<ObjectListingPage> listPage(std::string prefix, uint32_t limit, std::string continuation) {
     lists.push_back(prefix);
@@ -307,6 +310,66 @@ void evidence(kj::WaitScope& wait) {
   check(objects.bytes == original, "lost issue reply allowed id reuse");
 }
 
+void deletionDuringListing(kj::WaitScope& wait) {
+  Objects objects;
+  Store store(objects);
+  auto a = synthetic('a');
+  issue(store, TENANT, SCOPE, "unit", 1, 0).wait(wait);
+  revoke(store, mark(a)).wait(wait);
+  objects.afterGet = [&](const std::string& key) {
+    if (key == name(a)) {
+      // The record was read while revoked. Deletion removes both facts
+      // before the listing can check the mark.
+      store.live = false;
+      objects.bytes.clear();
+    }
+  };
+  auto error = kj::runCatchingExceptions([&] {
+    listCredentials(store, TENANT, 2, {}).wait(wait);
+  });
+  check(!store.live && objects.bytes.empty() && error != kj::none && isWriteConflict(KJ_REQUIRE_NONNULL(error)),
+      "listed a revoked key as live across deletion");
+}
+
+void encodedSize(kj::WaitScope& wait) {
+  Objects objects;
+  Store store(objects);
+  auto a = synthetic('a');
+  auto empty = record(a);
+  empty.description.clear();
+  constexpr size_t limit = 64 * 1024 * 1024;
+  auto available = limit - encodeCredential(empty).size();
+  // Each NUL becomes six bytes. Use single-byte padding to hit the exact edge.
+  std::string description(available / 6, '\0');
+  description.append(available % 6, 'x');
+  rejected([&] { issue(store, TENANT, SCOPE, description + 'x', 1, 10).wait(wait); });
+  check(objects.writes.empty(), "oversized credential reached storage");
+  auto token = issue(store, TENANT, SCOPE, description, 1, 10).wait(wait);
+  check(objects.bytes.at(name(token)).size() == limit, "encoded credential size boundary");
+  auto verified = verify(store, token, SCOPE, 2).wait(wait);
+  check(verified && verified->description == description, "maximum issued credential unreadable");
+}
+
+void supplementaryText(kj::WaitScope& wait) {
+  Objects objects;
+  Store store(objects);
+  auto a = synthetic('a');
+  auto bytes = encodeCredential(record(a));
+  auto checkText = [&](std::string_view spelling, std::string_view expected) {
+    objects.bytes[name(a)] = replace(bytes, "\"unit\"", spelling);
+    auto verified = verify(store, a, SCOPE, 2).wait(wait);
+    check(verified && verified->description == expected, "credential Unicode spelling");
+  };
+  checkText(R"("😀")", "😀");
+  checkText(R"("\uD83D\uDE00")", "😀");
+  checkText(R"("\ud83d\ude00\uD83D\uDE00")", "😀😀");
+  checkText(R"("\\uD83D\\uDE00")", R"(\uD83D\uDE00)");
+  checkText(R"("")", "");
+  for (auto bad : {R"("\uD83D")", R"("\uDE00")", R"("\uDE00\uD83D")", "\"\xed\xa0\xbd\xed\xb8\x80\""}) {
+    check(!decodeCredential(replace(bytes, "\"unit\"", bad)), "invalid Unicode description");
+  }
+}
+
 void pages(kj::WaitScope& wait) {
   Objects objects;
   Store store(objects);
@@ -457,6 +520,9 @@ int main() {
     codecs();
     tokens(wait);
     evidence(wait);
+    deletionDuringListing(wait);
+    encodedSize(wait);
+    supplementaryText(wait);
     pages(wait);
     lateCreates(wait);
     orders(wait);

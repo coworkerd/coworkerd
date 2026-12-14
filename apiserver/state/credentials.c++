@@ -16,6 +16,10 @@ namespace {
 using json::Json;
 using state::CredentialKey;
 
+// ObjectStore::get rejects larger replies. The API's 200-byte descriptions
+// fit easily. A direct caller can reach this with about 11 MiB of NULs.
+constexpr size_t MAX_CREDENTIAL_BYTES = 64 * 1024 * 1024;
+
 bool tenant(std::string_view id) {
   return state::validTenantId(id) && id != "default";
 }
@@ -31,6 +35,7 @@ bool valid(const Token& token) {
 bool valid(const Credential& record) {
   return tenant(record.tenantId) && hex(record.keyId, 16) && record.scope == "tenant:" + record.tenantId &&
       hex(record.secretHash, 64) && (!record.expiresUnixMs || record.createdUnixMs < record.expiresUnixMs) &&
+      record.description.size() <= MAX_CREDENTIAL_BYTES &&
       !kj::encodeUtf16(kj::arrayPtr(record.description.data(), record.description.size())).hadErrors;
 }
 
@@ -65,9 +70,41 @@ std::string identity(const std::string& tenantId, const std::string& keyId) {
   return "{\"format\":1,\"tenantId\":\"" + tenantId + "\",\"keyId\":\"" + keyId + '"';
 }
 
+// The pinned JSON reader decodes each UTF-16 escape in isolation. Combine
+// adjacent escaped surrogate pairs before parsing, skipping escaped backslashes.
+// Keep the original bytes for ordinary input, including literal UTF-8.
+std::string_view joinSurrogates(std::string_view bytes, std::string& joined) {
+  if (!bytes.contains("\\uD") && !bytes.contains("\\ud")) return bytes;
+  auto unit = [](std::string_view escape) -> char16_t {
+    if (escape.size() < 6 || !escape.starts_with("\\u")) return 0;
+    uint16_t value;
+    auto end = escape.data() + 6;
+    auto result = std::from_chars(escape.data() + 2, end, value, 16);
+    return result.ec == std::errc{} && result.ptr == end ? value : 0;
+  };
+  size_t start = 0;
+  for (auto i = bytes.find('\\'); i != bytes.npos && i + 1 < bytes.size(); i = bytes.find('\\', i + 2)) {
+    auto high = unit(bytes.substr(i));
+    if (high < 0xd800 || high > 0xdbff) continue;
+    auto low = unit(bytes.substr(i + 6));
+    if (low < 0xdc00 || low > 0xdfff) continue;
+    char16_t pair[]{high, low};
+    auto utf8 = kj::decodeUtf16(kj::arrayPtr(pair, 2));
+    joined.append(bytes.substr(start, i - start));
+    joined.append(utf8.begin(), utf8.size());
+    start = i + 12;
+    i = start - 2;
+  }
+  if (!start) return bytes;
+  joined.append(bytes.substr(start));
+  return joined;
+}
+
 template <typename T, typename Read>
 std::optional<T> decode(std::string_view bytes, Read read) {
   try {
+    std::string joined;
+    bytes = joinSurrogates(bytes, joined);
     capnp::MallocMessageBuilder message;
     auto root = message.initRoot<Json>();
     capnp::JsonCodec().decodeRaw(kj::arrayPtr(bytes.data(), bytes.size()), root);
@@ -112,11 +149,21 @@ kj::Promise<ObjectListingPage> page(CredentialStore& store, std::string prefix, 
 
 std::string encodeCredential(const Credential& record) {
   KJ_REQUIRE(valid(record), "invalid credential");
-  return identity(record.tenantId, record.keyId) +
-      ",\"scope\":\"" + record.scope + "\",\"secretHash\":\"" + record.secretHash +
-      "\",\"description\":\"" + jsonEscape(record.description) +
-      "\",\"createdUnixMs\":\"" + std::to_string(record.createdUnixMs) +
+  auto bytes = identity(record.tenantId, record.keyId) +
+      ",\"scope\":\"" + record.scope + "\",\"secretHash\":\"" + record.secretHash + "\",\"description\":\"";
+  auto tail = "\",\"createdUnixMs\":\"" + std::to_string(record.createdUnixMs) +
       "\",\"expiresUnixMs\":\"" + std::to_string(record.expiresUnixMs) + "\"}";
+  // Check the actual escaped representation before the conditional create.
+  // Append in chunks to bound temporary space on a rejected request.
+  std::string_view remaining = record.description;
+  while (!remaining.empty()) {
+    auto chunk = remaining.substr(0, 64 * 1024);
+    appendJsonEscaped(bytes, chunk);
+    KJ_REQUIRE(bytes.size() + tail.size() <= MAX_CREDENTIAL_BYTES, "encoded credential exceeds 64 MiB");
+    remaining.remove_prefix(chunk.size());
+  }
+  bytes += tail;
+  return bytes;
 }
 
 std::optional<Credential> decodeCredential(std::string_view bytes) {
@@ -244,6 +291,9 @@ kj::Promise<CredentialPage> listCredentials(CredentialStore& store, std::string 
     result.entries.push_back({key->keyId, record->scope, record->description, record->createdUnixMs,
         record->expiresUnixMs, mark ? std::optional(mark->revokedUnixMs) : std::nullopt});
   }
+  // A purge can remove the key and its mark between the two reads. It
+  // closes the tenant first, so never publish a page across that change.
+  if (!(co_await store.active(tenantId))) failConflict("tenant closed during credential listing");
   co_return result;
 }
 
