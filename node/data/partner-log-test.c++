@@ -9,6 +9,7 @@
 #include <map>
 #include <set>
 #include <tuple>
+#include <utility>
 
 namespace {
 using namespace coworkerd::data;
@@ -2366,6 +2367,7 @@ void deletedWorker(kj::WaitScope& wait) {
     auto tick = log.tick(1);
     KJ_REQUIRE(!tick.poll(wait) && !leaving.poll(wait));
     KJ_REQUIRE(io.discardRequests == 1 && io.worker.has_value() && io.rows.empty());
+    KJ_REQUIRE(io.unsynced.size() == 1);
     KJ_REQUIRE(log.activity().retainedAppends == 1);
     io.failDiscard = !beforeLeave;
     io.discardGate.release();
@@ -2438,6 +2440,36 @@ void fullBeforeDeletionTick(kj::WaitScope& wait) {
   leave.wait(wait);
   refused(write.wait(wait), PartnerReply::FULL);
   KJ_REQUIRE(!io.worker && io.rows.empty() && log.activity().retainedAppends == 0);
+}
+
+void unresolvedWorker(kj::WaitScope& wait) {
+  for (bool deleted : {false, true}) {
+    Fake io;
+    PartnerLog log("peer", io, 30000, io.limit, io);
+    io.flush.hold = io.failFlush = true;
+    io.copyToWorker = deleted;
+    auto write = Record{1}.send(log);
+    KJ_REQUIRE(!write.poll(wait));
+    if (deleted) io.status = PartnerNamespace::MARKED_DELETED;
+    io.uncertain = true;
+    io.flush.release();
+    fails(kj::mv(write), wait, "uncertain namespace");
+    log.tick(1).wait(wait);
+    io.uncertain = false;
+    auto decision = std::exchange(io.status, PartnerNamespace::UNVERIFIED);
+    log.tick(1).wait(wait);
+    fails(log.leavePermanently(), wait, "unverified namespace");
+    io.status = decision;
+    KJ_REQUIRE(io.closed && io.rows.empty() && io.discardRequests == 0);
+    KJ_REQUIRE(log.activity().retainedAppends == 1 && log.activity().liveStreams == 1);
+    if (!deleted) {
+      log.tick(2).wait(wait);
+      KJ_REQUIRE(log.activity().retainedAppends == 0 && !io.discardRequests);
+    }
+    log.leavePermanently().wait(wait);
+    KJ_REQUIRE(!io.worker && io.discardRequests == unsigned(deleted) && io.bucket.empty());
+    KJ_REQUIRE(!log.activity().retainedAppends && !log.activity().liveStreams);
+  }
 }
 
 void discardedBudget(kj::WaitScope& wait) {
@@ -3174,6 +3206,7 @@ int main() {
   pagedRetry(wait);
   deletionDuringPublication(wait);
   fullBeforeDeletionTick(wait);
+  unresolvedWorker(wait);
   discardedBudget(wait);
   flushBeforeDiscard(wait);
   deletedWorker(wait);

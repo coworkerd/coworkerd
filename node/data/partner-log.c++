@@ -339,7 +339,7 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
     KJ_DEFER(stream.discarding.reset(); release(id, stream));
     stream.deleted = true;
     discardThrough(stream, UINT64_MAX);
-    if (!stream.writing.empty() && !stream.needsDiscard) {
+    if ((!stream.writing.empty() || !stream.workerCharges.empty()) && !stream.needsDiscard) {
       stream.needsDiscard = true;
       ++pendingDiscards;
     }
@@ -365,12 +365,13 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
         jobs.add(discardDeleted(id.position(0)));
         continue;
       }
-      if (stream.parts.empty() && stream.writing.empty()) continue;
+      if (stream.parts.empty() && stream.writing.empty() && stream.workerCharges.empty()) continue;
       // A deleted tenant may have only an unfinished append and no
       // journal row for the recovery scan. Return its budget on this tick.
       bool deleted = false;
       try {
         auto status = io.namespaceState(id.database.object.namespaceId).status;
+        if (status == PartnerNamespace::REGISTERED) stream.workerCharges.clear();
         deleted = status == PartnerNamespace::MARKED_DELETED || status == PartnerNamespace::REMOVED;
       } catch (...) {
         // Keep an unverified partial until its ordinary timeout. A failed
@@ -392,7 +393,7 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
 
   void release(const StreamId& id, Stream& stream) {
     if (!stream.parts.empty() || !stream.writing.empty() || stream.uploading ||
-        stream.trimming || stream.discarding || stream.needsDiscard || stream.users)
+        stream.trimming || stream.discarding || !stream.workerCharges.empty() || stream.users)
       return;
     streams.erase(id);
   }
@@ -559,8 +560,9 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
 
   kj::Promise<PartnerReply> admitted(const StreamId& id, Stream& stream, uint64_t n, uint64_t now,
       bool prefixInBucket) {
+    bool unverified = false;
     KJ_DEFER(
-      if (stream.needsDiscard)
+      if (unverified || stream.needsDiscard)
         stream.workerCharges.emplace_back(std::move(stream.writing.at(n).charge));
       stream.writing.erase(n);
       release(id, stream));
@@ -574,9 +576,13 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
     // The disk may have copied even a rejected first write. Check for
     // deletion before dropping either the settlement key or its charge,
     // regardless of whether a tick has already discovered this stream.
-    if (!stream.deleted && (failure || reply.status == PartnerReply::FULL) &&
-        !live(id.database.object.namespaceId))
-      co_await discardDeleted(id.position(0));
+    if (!stream.deleted && (failure || reply.status == PartnerReply::FULL)) {
+      // An inconclusive namespace check must leave a settlement key too.
+      unverified = true;
+      bool registered = live(id.database.object.namespaceId);
+      unverified = false;
+      if (!registered) co_await discardDeleted(id.position(0));
+    }
     if (stream.discarding) co_await stream.discarding->addBranch();
     KJ_REQUIRE(!stream.needsDiscard, "unsettled deleted write");
     if (failure && !stream.deleted) std::rethrow_exception(failure);
@@ -1018,9 +1024,12 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
       discardThrough(stream, UINT64_MAX);
       if (stream.discarding) {
         discards.add(stream.discarding->addBranch());
-      } else if (stream.needsDiscard || (!stream.writing.empty() && !live(id.database.object.namespaceId))) {
-        discards.add(discardDeleted(id.position(0)));
-        continue;
+      } else if (stream.needsDiscard || !stream.writing.empty() || !stream.workerCharges.empty()) {
+        if (stream.needsDiscard || !live(id.database.object.namespaceId)) {
+          discards.add(discardDeleted(id.position(0)));
+          continue;
+        }
+        stream.workerCharges.clear();
       }
       for (auto& [n, write] : stream.writing) writes.add(write.reply.addBranch());
       release(id, stream);
