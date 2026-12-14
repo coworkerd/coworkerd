@@ -543,15 +543,23 @@ function defaultSuites() {
       configureNode: () => ({ ...configureLocalHttpRelay(), quarantineProcesses: 0, drainTimeoutMs: 15000 }),
       nodeEnvironment: () => affinityEnvironment(1),
     } },
-    ...['local', 'forwarded', 'home-peer', 'two-peers'].map(route => ({
-      selected: [[`websocket-maximum-message-${route}`, cluster => webSocketMaximumMessage(cluster, route)]],
+    ...[
+      // Only the local route runs on a single node.
+      { routes: ['local'], singleNode: true },
+      // Distinct tenants. Each checks for zero parked sockets and reserved frame bytes after close.
+      { routes: ['forwarded', 'two-peers'], ingressPlacement: true },
+      // Home-peer needs three nodes with ingress placement off.
+      { routes: ['home-peer'] },
+    ].map(({ routes, singleNode = false, ingressPlacement = false }) => ({
+      selected: routes.map(route =>
+        [`websocket-maximum-message-${route}`, cluster => webSocketMaximumMessage(cluster, route)]),
       options: {
-        singleNode: route === 'local',
+        singleNode,
         // The default child budget scales with node memory. Keep room for the
         // existing 64 MiB receive reservation in its 1/8 auxiliary allowance.
         nodeComposeResources: { cpus: 2, mem_limit: '4g', memswap_limit: '4g' },
         configureNode: node => ({
-          ingressPlacement: (route === 'forwarded' || route === 'two-peers') && node === 'node-1',
+          ingressPlacement: ingressPlacement && node === 'node-1',
           placement: { homeProbability: 1 },
           processPool: { count: 1 }, durableObjects: { processes: 1, peers: 0 },
         }),
