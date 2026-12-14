@@ -93,7 +93,8 @@ public:
   std::vector<Seen> seen;
   uint32_t connections = 0, closedByClient = 0;
   size_t holding() const { return held.size(); }
-  uint32_t lateMs = 300, bodyReadDelayMs = 0;
+  uint32_t lateMs = 300;
+  kj::TimerImpl* uploadClock = nullptr;
 
   size_t count(std::string_view method) const {
     return std::count_if(seen.begin(), seen.end(), [&](const Seen& s) { return s.method == method; });
@@ -179,9 +180,12 @@ private:
         auto n = co_await stream->tryRead(chunk, 1, sizeof chunk);
         if (n == 0) co_return;
         buffer.append(chunk, n);
-        if (bodyReadDelayMs > 0 && buffer.size() >= nextPause) {
+        if (uploadClock && buffer.size() >= nextPause) {
           nextPause += throttleChunk;
-          co_await timer.afterDelay(bodyReadDelayMs * kj::MILLISECONDS);
+          // Charge only bytes received. Give the client an I/O turn
+          // between steps without charging host scheduling delays.
+          uploadClock->advanceTo(uploadClock->now() + 840 * kj::MILLISECONDS);
+          co_await timer.afterDelay(kj::MILLISECONDS);
         }
       }
       request.body = buffer.substr(0, length);
@@ -720,31 +724,20 @@ void backoffDeadline() {
   KJ_REQUIRE(fake.seen.size() == before + 3 && callerBound.stats().retries == 0);
 }
 
-// Model a slow link by scaling the client's clock. The store reads a real 16 MiB upload in steady steps.
-class ScaledTimer final: public kj::Timer {
-public:
-  explicit ScaledTimer(kj::Timer& clock): clock(clock), start(clock.now()) {}
-  kj::TimePoint now() const override { return start + SCALE * (clock.now() - start); }
-  kj::Promise<void> atTime(kj::TimePoint time) override { return clock.atTime(start + (time - start) / SCALE); }
-  kj::Promise<void> afterDelay(kj::Duration delay) override { return clock.afterDelay(delay / SCALE); }
-
-private:
-  static constexpr int SCALE = 20;
-  kj::Timer& clock;
-  kj::TimePoint start;
-};
-
+// A real 16 MiB upload makes 42 steps of 384 KiB. Each advances
+// the client clock by 840 ms, below the 5 s write timeout. Together
+// they exceed the sum of the connect and create answer timeouts (32 s).
 void slowUpload() {
   auto io = kj::setupAsyncIo();
+  const auto start = kj::origin<kj::TimePoint>();
+  kj::TimerImpl timer(start);
   FakeStore fake(io);
-  ScaledTimer scaled(io.provider->getTimer());
-  ObjectStore store(fake.config(), io.provider->getNetwork(), scaled);
-  fake.bodyReadDelayMs = 42;
-  const auto start = scaled.now();
+  fake.uploadClock = &timer;
+  ObjectStore store(fake.config(), io.provider->getNetwork(), timer);
   KJ_REQUIRE(within(io, store.create("do/slow-upload", std::string(16 * 1024 * 1024, 'x'))).created);
-  const auto elapsed = (scaled.now() - start) / kj::MILLISECONDS;
+  const auto elapsed = (timer.now() - start) / kj::MILLISECONDS;
   KJ_REQUIRE(elapsed > 32000 && fake.count("PUT") == 1 && store.stats().readTimeouts == 0, elapsed);
-  std::cout << "slow create passed after " << elapsed << " ms on the scaled client clock\n";
+  std::cout << "slow create passed after " << elapsed << " ms on the client clock\n";
 }
 
 void legacyBudgets() {
