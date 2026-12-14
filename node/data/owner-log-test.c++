@@ -762,6 +762,39 @@ void concurrentCapacity() {
   KJ_REQUIRE(canAdmit(blocked, policy.bytes));
 }
 
+void exchangedImages(kj::WaitScope& wait) {
+  struct ImageDisk final : Disk {
+    std::array<std::string, 2> pages;
+    std::string oldPage(uint64_t through, uint32_t page) override {
+      KJ_REQUIRE(through == 9);
+      return pages.at(page - 1);
+    }
+    ltx::Sidecar snapshot() const {
+      return {pageSize, {sums.pageChecksum(1, pages[0]), sums.pageChecksum(2, pages[1])}};
+    }
+    uint64_t fullChecksum() const {
+      return sums.databaseChecksum(pageSize, snapshot().checksums);
+    }
+  } disk;
+
+  // These last bytes flip the same bit at either page number in the
+  // test checksum. The old cache still has the right aggregate.
+  disk.pages.fill(std::string(pageSize, '\0'));
+  disk.pages[0].back() = 'a';
+  disk.pages[1].back() = 'e';
+  auto stale = disk.snapshot();
+  auto before = disk.fullChecksum();
+  std::swap(disk.pages[0], disk.pages[1]);
+  KJ_REQUIRE(before == disk.fullChecksum() && stale.checksums != disk.snapshot().checksums);
+  OwnerLog log(root, record(1), {9, before, pageSize, 2}, std::move(stale),
+      limits, disk, sums, *disk.budget);
+  auto reply = append(log, transaction({{1, 'z'}}, 2));
+  disk.pages[0].assign(pageSize, 'z');
+  KJ_REQUIRE(disk.local.at(0).postChecksum == disk.fullChecksum());
+  disk.land(0, wait);
+  KJ_REQUIRE(reply.wait(wait) == yes);
+}
+
 void recoverAndValidate(kj::WaitScope& wait) {
   const RecoveredDatabase r{9, checksum("ab"), pageSize, 2};
   for (auto stale : {ltx::Sidecar{}, sidecar("a"), sidecar("ac"), ltx::Sidecar{4096, sidecar("ab").checksums}}) {
@@ -3121,6 +3154,7 @@ int main() {
   competingCreate(wait);
   independentFacets(wait);
   reservations(wait);
+  exchangedImages(wait);
   recoverAndValidate(wait);
   lockPageRecovery(wait);
   recoverAlarm(wait);
