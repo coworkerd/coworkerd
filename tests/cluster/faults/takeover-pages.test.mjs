@@ -8,17 +8,32 @@ import { checkPages } from './takeover.mjs';
 for (const notice of ['before retry', 'during retry']) {
   test('interrupt a hint, retire the first root ' + notice, async () => {
     let stopped = false;
+    let paused = false;
     const processes = new Map([['x', {
       stop() { stopped = true; },
       restore() { stopped = false; },
+    }], ['y', {
+      stop() { paused = true; },
+      restore() { paused = false; },
     }]]);
     await withBarriers('takeover', async b => {
       const held = new Set(['a', 'b', 'c', 'd', 'e', 'f']);
       const hints = [];
-      const starts = new Map([[1, 'open']]);
+      // Snapshot synchronously at the store effect. A later hint cannot
+      // repair an OPEN that was already visible to another successor.
+      const atOpen = new Map();
+      class Starts extends Map {
+        set(candidate, state) {
+          assert.ok(!this.has(candidate), 'start already decided');
+          if (state === 'open') atOpen.set(candidate, structuredClone(hints));
+          return super.set(candidate, state);
+        }
+      }
+      const starts = new Starts([[1, 'open']]);
       const first = b.hold(b.step('x', 'hint', 'd', 1));
       const boundary = b.hold(b.step('y', 'hint', 'b', 1));
       const final = b.hold(b.step('y', 'hint', 'f', 1));
+      const write = b.hold(b.step('y', 'hint-write', 'f', 1));
       const required = ['b', 'c', 'd', 'e', 'f'];
 
       async function finish(node, candidate) {
@@ -33,6 +48,8 @@ for (const notice of ['before retry', 'during retry']) {
           for (const object of names) {
             await b.reach(b.step(node, 'hint', object, 1), { candidate });
             if (stopped && node === 'x') return pages;
+            await b.reach(b.step(node, 'hint-write', object, 1), { candidate });
+            assert.ok(!paused);
             hints.push({ object, term: candidate, commit: 0, due: 0 });
           }
           cursor = nextAfter;
@@ -52,16 +69,26 @@ for (const notice of ['before retry', 'during retry']) {
       if (notice === 'before retry') held.delete('a');
       const retry = finish('y', 3);
       await boundary.reached;
-      if (notice === 'during retry') held.delete('a');
+      if (notice === 'during retry') {
+        assert.ok(held.has('a'));
+        held.delete('a');
+      }
+      assert.deepEqual([...held], required);
       boundary.release();
       await final.reached;
       assert.ok(!starts.has(3), 'opened during final hint create');
       final.release();
+      assert.deepEqual(await write.reached, { candidate: 3 });
+      await write.stop();
+      assert.ok(paused && !starts.has(3), 'opened before the final hint reached storage');
+      assert.ok(!hints.some(h => h.term === 3 && h.object === 'f'));
+      await write.restore();
+      write.release();
       const pages = await retry;
       assert.equal(starts.get(3), 'open');
       assert.deepEqual(pages[0].databases.map(db => db.object),
         notice === 'before retry' ? ['b', 'c'] : ['a', 'b']);
-      checkPages(pages, required, 3, hints);
+      checkPages(pages, required, 3, atOpen.get(3));
 
       const wrongCursor = pages.map((page, i) => i === 1 ? { ...page, cursor: 'stale' } : page);
       assert.throws(() => checkPages(wrongCursor, required, 3, hints), /skipped finish page/);
