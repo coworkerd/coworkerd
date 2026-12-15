@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { get } from 'node:http';
 import { text } from 'node:stream/consumers';
-import { eventually, json } from '../cluster.mjs';
+import { setTimeout as delay } from 'node:timers/promises';
+import { json } from '../cluster.mjs';
 
 // Connect to the published IPv4 port but use a single-label authority.
 // Otherwise a cached miss for the numeric host can expire during the
@@ -26,7 +27,7 @@ function checkPolicy(reply, tenant) {
 
 // Both callers use warm/guard. Only the warm path has served a request.
 // The status reader must report actual residency, not deployment records.
-export async function checkTenantOutage(cluster, barriers, isResident) {
+export async function checkTenantOutage(cluster, barriers) {
   const [node] = cluster.nodes;
   const send = tenant => call(cluster.urls[node], tenant,
     AbortSignal.any([barriers.signal, AbortSignal.timeout(30_000)]));
@@ -39,10 +40,29 @@ export async function checkTenantOutage(cluster, barriers, isResident) {
   function checkState(state, cold) {
     assert.equal(state.server.pid, pid, 'node PID changed');
     assert.equal(state.server.startedAtUnixMs, startedAtUnixMs, 'node restarted');
-    assert.equal(isResident(state, 'warm'), true, 'warm tenant lost');
-    assert.equal(isResident(state, 'cold'), cold, 'unexpected cold residency');
+    const { residentTenants } = state.deployment;
+    assert.ok(Array.isArray(residentTenants), 'missing residentTenants array');
+    assert.ok(residentTenants.includes('warm'), 'warm tenant lost');
+    assert.equal(residentTenants.includes('cold'), cold, 'unexpected cold residency');
   }
   checkState(before, false);
+
+  // Only poll progress may lag. Never retry a failed invariant, even
+  // while the node still reports the previous poll's result.
+  async function waitForPoll(connected) {
+    const deadline = performance.now() + 30_000;
+    for (;;) {
+      const state = await cluster.state(node);
+      checkState(state, false);
+      const { watchConnected, pollFailures, watchLastError } = state.deployment;
+      if (connected) {
+        if (watchConnected === true && watchLastError === '') return;
+      } else if (watchConnected === false && pollFailures > before.deployment.pollFailures &&
+          watchLastError.length > 0) return;
+      assert.ok(performance.now() < deadline, connected ? 'storage poll did not recover' : 'no failed storage poll');
+      await delay(200, undefined, { signal: barriers.signal });
+    }
+  }
 
   const step = barriers.step('storage', 'pause', 'warm-ready', 1);
   const gate = barriers.hold(step);
@@ -52,14 +72,7 @@ export async function checkTenantOutage(cluster, barriers, isResident) {
   gate.release();
   await reached;
   try {
-    const failed = await eventually('failed storage poll', async () => {
-      const state = await cluster.state(node);
-      assert.equal(state.deployment.watchConnected, false);
-      assert.ok(state.deployment.pollFailures > before.deployment.pollFailures);
-      assert.ok(state.deployment.watchLastError.length > 0);
-      return state;
-    });
-    checkState(failed, false);
+    await waitForPoll(false);
     const [cold, warm] = await Promise.all([send('cold'), send('warm')]);
     const { code, dispatched, retryable } = json(cold, 503, 'cold request during outage');
     barriers.clientResult(barriers.step(node, 'request', 'cold', 1),
@@ -77,15 +90,10 @@ export async function checkTenantOutage(cluster, barriers, isResident) {
     await gate.restore();
   }
 
-  const recovered = await eventually('storage poll recovery', async () => {
-    const state = await cluster.state(node);
-    assert.equal(state.deployment.watchConnected, true);
-    assert.equal(state.deployment.watchLastError, '');
-    return state;
-  });
-  checkState(recovered, false);
+  await waitForPoll(true);
   // Retrying the first cold request could hide a cached failure.
   checkPolicy(await send('cold'), 'cold');
+  checkState(await cluster.state(node), true);
   checkPolicy(await send('warm'), 'warm');
   checkState(await cluster.state(node), true);
 }

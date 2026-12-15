@@ -9,8 +9,8 @@ import { checkTenantOutage } from './tenant-availability.mjs';
 // process. Hold the cold response until the warm request arrives.
 async function exercise(fault) {
   let phase = 'ready', loaded = false;
-  // On the successful path the first status after each transition still
-  // describes the previous poll. Requests must wait for the new result.
+  let warmAfterRecovery = false;
+  // A pending sample describes the previous poll. Residency is current.
   let pendingPoll = false;
   const calls = [];
   const warm = Promise.withResolvers();
@@ -38,9 +38,16 @@ async function exercise(fault) {
       loaded = true;
       if (first && fault === 'cached') return reply(404, { code: 'ROUTE_NOT_FOUND' });
     }
+    const source = { tenant, worker: `${tenant}/caller`, version: 'v1' };
+    if (!cold && phase === 'paused' && fault === 'warm-version') source.version = 'v2';
+    if (!cold && phase === 'restored') {
+      warmAfterRecovery = true;
+      if (fault === 'warm-tenant') source.tenant = 'cold';
+      if (fault === 'warm-worker') source.worker = 'warm/other';
+    }
     reply(200, {
       policy: phase === 'paused' && fault === `policy-${warmDuringOutage}` ? 'other' : 'guard-v1',
-      source: { tenant: cold && fault === 'source' ? 'warm' : tenant, worker: `${tenant}/caller`, version: 'v1' },
+      source: cold && fault === 'source' ? { ...source, tenant: 'warm' } : source,
     });
   });
   server.listen(0, '127.0.0.1');
@@ -49,17 +56,35 @@ async function exercise(fault) {
     nodes: ['node'],
     urls: { node: `http://127.0.0.1:${server.address().port}` },
     async state() {
-      const down = pendingPoll ? phase === 'restored' : phase === 'paused';
+      const stale = pendingPoll;
+      const down = stale ? phase === 'restored' : phase === 'paused';
       pendingPoll = false;
-      return {
-        server: { pid: down && fault === 'pid' ? 2 : 1,
-          startedAtUnixMs: phase === 'restored' && fault === 'restart' ? 2 : 1 },
-        deployment: { watchConnected: !down, watchLastError: down ? 'unavailable' : '',
-          pollFailures: phase === 'ready' ? 0 : 1 },
-        warm: !(down && fault === 'clear'),
-        cold: (loaded && fault !== 'unpublished') || (fault === 'eager' && phase === 'ready') ||
+      const firstCold = loaded && !warmAfterRecovery;
+      const residents = ['default', 'warm'];
+      if ((fault === 'clear' && down) || (fault === 'lost-on-restore' && stale && phase === 'restored')) {
+        residents.pop();
+      }
+      const published = loaded && fault !== 'unpublished' && (fault !== 'late' || warmAfterRecovery) &&
+        !(fault === 'evicted' && warmAfterRecovery);
+      if (published || (fault === 'eager' && phase === 'ready') ||
           (fault === 'partial' && down && warmDuringOutage > 0) ||
-          (fault === 'prefetch' && phase === 'restored'),
+          (fault === 'prefetch' && phase === 'restored') ||
+          (fault === 'early-pause' && phase === 'paused' && stale) ||
+          (fault === 'early-restore' && phase === 'restored' && stale) ||
+          (fault === 'first-failure' && down && !warmDuringOutage)) {
+        residents.push('cold');
+      }
+      return {
+        server: {
+          pid: (down && fault === 'pid') || (firstCold && fault === 'cold-pid') ? 2 : 1,
+          startedAtUnixMs: phase === 'restored' && fault === 'restart' ? 2 : 1,
+        },
+        deployment: {
+          watchConnected: !down, watchLastError: down ? 'unavailable' : '',
+          pollFailures: phase === 'ready' || (stale && !down) ? 0 : 1,
+          residentTenants: fault === 'missing' && down ? undefined : residents,
+          failedRefreshes: down ? ['warm'] : [],
+        },
       };
     },
   };
@@ -68,16 +93,16 @@ async function exercise(fault) {
       assert.equal(mode, 'pause');
       assert.equal(phase, 'ready');
       phase = 'paused';
-      pendingPoll = !fault;
+      pendingPoll = !fault || fault === 'early-pause';
     },
     async restore() {
       assert.equal(phase, 'paused');
       phase = 'restored';
-      pendingPoll = !fault;
+      pendingPoll = !fault || fault === 'early-restore' || fault === 'lost-on-restore';
     },
   }]]);
   try {
-    await withBarriers('tenant-availability', b => checkTenantOutage(cluster, b, (s, name) => s[name]),
+    await withBarriers('tenant-availability', b => checkTenantOutage(cluster, b),
       { processes, timeoutMs: 5000 });
     return calls;
   } finally {
@@ -110,7 +135,28 @@ test('reject other refusals, stale policy and a failed first cold retry', async 
 test('reject eager loading, partial publication, eviction and restarts', async () => {
   for (const [fault, expected] of [
     ['eager', /cold residency/], ['partial', /cold residency/], ['prefetch', /cold residency/],
-    ['unpublished', /cold residency/], ['clear', /warm tenant lost/],
+    ['unpublished', /cold residency/], ['evicted', /cold residency/], ['clear', /warm tenant lost/],
+    ['missing', /missing residentTenants array/],
     ['pid', /PID changed/], ['restart', /node restarted/],
   ]) await assert.rejects(exercise(fault), expected);
+});
+
+for (const [sample, expected] of [
+  ['early-pause', /cold residency/], ['first-failure', /cold residency/],
+  ['early-restore', /cold residency/], ['lost-on-restore', /warm tenant lost/],
+]) {
+  test('check residency on the ' + sample + ' sample', async () => {
+    await assert.rejects(exercise(sample), expected);
+  });
+}
+
+test('the first cold success must publish before warm runs again', async () => {
+  await assert.rejects(exercise('late'), /cold residency/);
+  await assert.rejects(exercise('cold-pid'), /node PID changed/);
+});
+
+test('check each warm caller field independently of the policy marker', async () => {
+  for (const field of ['tenant', 'worker', 'version']) {
+    await assert.rejects(exercise('warm-' + field), /wrong outbound policy or caller for warm/);
+  }
 });
