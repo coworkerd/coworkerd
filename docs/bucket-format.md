@@ -110,7 +110,8 @@ itself. Keep the experimental parser out of the product. On every change, CI com
 benchmark's names for the supported layout with the product builders' output for the same
 inputs. Check all six database keys, complete tenant paths and the deletion marks at indices
 9 and 19. A change to a product prefix alone must fail this check before any fill runs.
-Until the candidate layout has a builder, check its names against the proposal's full examples.
+Until the candidate layout has a builder, compare its output with the
+[six complete candidate keys](durable-data-format.md#candidate-keys-for-the-fill-test).
 
 ### 4.1 Tenant manifests and content
 
@@ -556,6 +557,11 @@ Thus once a node sees a later position, it can recover any gap before it from cu
   the read. The writer can remain visible for one extra scan.
   Carrying forward an unchanged cursor supplies no such evidence. This rule needs
   no ordering field in the bucket. Discovery alone never acknowledges an entry.
+  For example, the catalog has processed W through 7. A complete discovery
+  finds no writers. After a successful full recheck, retire W's cursor and
+  retry state. If the same delivery also processes W's entry 8 by exact read,
+  keep 8 in either order. A later complete discovery can retire it. A missing
+  discovery retires nothing. A late completion cannot restore a retired cursor.
 - A tenant that is being loaded for the first time counts as loaded: an entry that names it during the load
   makes the node read its latest revision again when the load ends, so a change made during the load is not
   missed.
@@ -1061,6 +1067,8 @@ is active. A delayed create after deletion grants no access. Section 6.3 covers 
   this observation even on the same clock. Losing the evidence starts the wait again
   from a fresh complete check. Recheck the marker and registration before writing.
 - A successful check requires the marker and the complete feature listing from the same bucket.
+  An object under `cluster/features/` whose name does not fit section 4 fails the check,
+  as an unknown must-understand feature does. It is neither skipped nor deleted.
   A stalled poll supplies no such evidence and does not extend another writer’s interval. A feature
   requiring all members to have observed the registration states that condition in its definition.
   For such a feature the writer must also obtain this evidence. Otherwise the timed check
@@ -1242,7 +1250,7 @@ retired nodes, with or without usage rows. If a retired node's only object
 is its marker, that marker still supplies its bound. Cleanup may remove a
 row only after the corresponding node's marker permits it.
 
-The incomplete mark warns that a delivered total may be smaller than the
+The incomplete mark on an hourly total warns that it may be smaller than the
 amount recorded. It applies only when the query delivers at least one count
 for the tenant and hour. Also mark that total incomplete if the query suppresses
 an expired contribution or the hour precedes any such node's first retained
@@ -1263,6 +1271,26 @@ the hour.
 In ordinary use this affects hours at the retention boundary while cleanup
 has advanced further on some nodes than others. An older marker on a retired
 node leaves hours at or after its bound unaffected.
+
+For the `total` in a `usage` reply, sum each delivered hourly count once.
+In tenant details, `usageLast24h` is the `total` for that tenant over the
+last 24 hours. Given the same observations for that range, return the same
+counters and flags in both replies. Preserve integer counts exactly.
+
+| Hours returned after a successful read | Total |
+| --- | --- |
+| All complete, at least one returned | `complete: true` with counters |
+| At least one count and any incomplete or unavailable hour | `complete: false` with the proven subtotal |
+| At least one hour, all unavailable | `complete: false`, `unavailable: true`, no usage counters |
+| No hours | `complete: true`, no usage counters |
+
+A proven zero is a numeric count. Expired or absent hours add neither
+counts nor marks. A failed read supplies no total.
+
+For example, H returns 5 marked incomplete and H+1 is unavailable. In either
+page order the total is **5 marked incomplete**. A proven replacement of 8
+at H+1 brings it to 13, still incomplete. If the only missing contribution
+at H is then proven to be 2, the total is 15 and complete.
 
 The source may revisit pages or set candidates aside by node, hour and tenant.
 It must state how much it holds during reconciliation and when ordinary traffic
