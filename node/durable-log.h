@@ -123,6 +123,9 @@ struct LogRecord {
   }
 };
 
+// The body of an existing MSG_FRAMES message, without its length prefix.
+LogRecord readShippedCommitBatch(std::string_view message, uint64_t open, uint64_t& request);
+
 struct TransactionRecord {
   LogRecord record;
   std::optional<TransactionPart> part;  // absent on legacy records

@@ -307,3 +307,30 @@ read-only mode, including an integrity check and the expected SQL results.
 The test also revokes the namespace before serving a further reopen. The
 independent listing must add exactly one cut at 1 and one log from 1 to 2
 to the first-term records.
+
+### Direct kernel sockets
+
+Use the same fresh-bucket case with `imageDirectory` and
+`writerSockets: { admission, frames, confirmed }` in place of `write`.
+Create two private Unix socket pairs. Pass the node ends as distinct file
+descriptors above 2. Link [ox-writer.c++](./ox-writer.c++) with the matching
+workerd fork's factory test storage and the LTX library. Run it in a separate
+empty directory with the two other descriptors and `single` or `batch` as
+its arguments. Close all extra copies of the descriptors. Ensure both
+children exit and remove their directories on cancellation as well.
+
+The writer installs the real SQLite admission hook. On the first socket it
+requests a hold, checks the same proposal immediately before publication and
+settles the original attempt. The owner handles these operations on its
+event loop. Losing the socket before the final grant cancels the reservation.
+Losing it after that grant keeps the charge for exclusive recovery until the
+original attempt has been reconciled.
+
+The second socket carries the shipper's existing length-prefixed
+`MSG_FRAMES` and `MSG_ACK` messages for open 23. In `single` mode the kernel
+waits for each confirmation. In `batch` mode two committed transactions
+share one delivery. Check that only the last confirmation arrives for that
+batch. Compare the kernel's `confirmed 2` checksum with the `BigInt` passed
+to `confirmed` after independent bucket replay. Check the two flushed
+payload files and `opened.sqlite` as above. This fixture supplies prebound
+descriptors. Daemon process launch and dispatch require separate coverage.

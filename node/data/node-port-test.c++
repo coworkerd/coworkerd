@@ -1,5 +1,7 @@
 #include "node-grant.h"
 #include "node-opening.h"
+#include "writer-admission.h"
+#include "writer-frames.h"
 #include "ox-write-probe.h"
 #include "bucket-members.h"
 #include "../alarm-schedule.h"
@@ -207,7 +209,7 @@ void writeStep(std::string_view operation, uint64_t number, WriteAttempt attempt
 // The kernel proposes real SQLite commits starting at the empty image.
 // Independent readers inspect the resulting log and replayed SQLite file.
 void firstDatabase(kj::WaitScope& wait, ObjectStore& objects, DurableShards& shards, NodeGrant& grant,
-    catalog::NamespaceDispatch& dispatch) {
+    catalog::NamespaceDispatch& dispatch, kj::LowLevelAsyncIoProvider* writer) {
   const Database db{{scope.namespaceId, "0000000000000003" + std::string(48, 'f')}, 0};
   const Term term{WRITE_GENERATION, 1};
   const File cut{File::CUT, 1, 1, term};
@@ -229,6 +231,7 @@ void firstDatabase(kj::WaitScope& wait, ObjectStore& objects, DurableShards& sha
   auto& directory = filesystem->getCurrent();
   auto slot = std::make_shared<ProbeSlot>();
   std::optional<NodeImage> initial;
+  uint64_t published = 0;
   auto budget = makeNodeUploadBudget();
   UploadPolicy policy{30000, 64, 32u << 20, 4u << 20, 300000, 0, 68u << 20};
   kj::Maybe<kj::Own<kj::ReadableFile>> empty;
@@ -236,6 +239,7 @@ void firstDatabase(kj::WaitScope& wait, ObjectStore& objects, DurableShards& sha
   std::optional<OwnerStream> stream;
   auto terms = grant.terms({});
   auto prepare = [&](NodeImage opening, std::span<const ListedObject> listing) -> kj::Promise<void> {
+    KJ_REQUIRE(!opening.writerCurrent());
     auto& result = opening.image;
     auto& meta = result->recovered.database;
     auto file = result->reader();
@@ -259,7 +263,8 @@ void firstDatabase(kj::WaitScope& wait, ObjectStore& objects, DurableShards& sha
           *delivery, *budget, defaultPendingLimits(1000), policy, std::move(hooks), result->recovered, listing);
       initial = std::move(opening);
     } else {
-      KJ_REQUIRE(meta.through == 2 && meta.pageCount > 1 && meta.checksum && listing.size() == 2);
+      KJ_REQUIRE(meta.through == 2 && meta.pageCount > 1 && meta.checksum == published && listing.size() == 2);
+      if (writer && !revoke) std::cout << "ox-replayed " << meta.checksum << std::endl;
       if (!revoke) {
         auto copy = directory.openFile(kj::Path({"opened.sqlite"}), kj::WriteMode::CREATE);
         copy->writeAll(file->readAllBytes());
@@ -284,7 +289,26 @@ void firstDatabase(kj::WaitScope& wait, ObjectStore& objects, DurableShards& sha
   kj::mv(first).wait(wait);
   KJ_REQUIRE(slot->served && !slot->position->through && preparations == 1 && serves == 1 && attempts == 2);
 
-  {
+  KJ_REQUIRE(initial->writerCurrent());
+  if (writer) {
+    // The kernel has one private control socket and sends the actual
+    // shipper messages on a separate socket. No files mediate admission.
+    auto admission = writer->wrapSocketFd(kj::OwnFd(3));
+    auto shipper = writer->wrapSocketFd(kj::OwnFd(4));
+    probe::GuardedWrite guard(initial->image->history, {db, cut}, *initial->holder, *stream, policy, wait,
+        grant.registration().tenantId, false);
+    auto final = serveWriter(*initial, {23, db, "obj", db.object.objectId, {}}, guard.writes,
+        guard.history, guard.sizes, stream->owner(), kj::mv(admission), kj::mv(shipper),
+        [] { return 1000; }).wait(wait);
+    KJ_REQUIRE(final == 2 && delivery->number == final);
+    auto expired = kj::newTwoWayPipe();
+    auto duplicate = kj::newTwoWayPipe();
+    expired.ends[1]->shutdownWrite();
+    duplicate.ends[1]->shutdownWrite();
+    refused(serveWriter(*initial, {23, db, "obj", db.object.objectId, {}}, guard.writes,
+        guard.history, guard.sizes, stream->owner(), kj::mv(expired.ends[0]), kj::mv(duplicate.ends[0]),
+        [] { return 1000; }), wait);
+  } else {
     std::optional<probe::GuardedWrite> guard;
     for (uint64_t number: {1, 2}) {
       writeStep("offer", number);
@@ -314,12 +338,14 @@ void firstDatabase(kj::WaitScope& wait, ObjectStore& objects, DurableShards& sha
       writeStep("confirmed", number, offer.attempt, delivery->after);
     }
     KJ_REQUIRE(guard->writes.empty());
-    stream->publish({db, {File::SMALL_LOG, 1, 2, term}}).wait(wait);
-    KJ_REQUIRE(stream->owner().unuploaded(0, 1).empty());
   }
+  stream->publish({db, {File::SMALL_LOG, 1, 2, term}}).wait(wait);
+  KJ_REQUIRE(stream->owner().unuploaded(0, 1).empty());
+  published = delivery->after;
   stream.reset();
   delivery.reset();
   slot = std::make_shared<ProbeSlot>();
+  KJ_REQUIRE(!initial->writerCurrent());
   second->openDatabase(request()).wait(wait);
   KJ_REQUIRE(slot->served && slot->position->through == 2 && preparations == 2 && serves == 2 && attempts == 2);
 
@@ -333,7 +359,7 @@ void firstDatabase(kj::WaitScope& wait, ObjectStore& objects, DurableShards& sha
 
 }  // namespace
 
-void nodePortTest(bool bucket, bool race, bool opening) {
+void nodePortTest(bool bucket, bool race, bool opening, bool writer) {
   auto root = (std::filesystem::temp_directory_path() / "coworkerd-data-port-XXXXXX").string();
   KJ_REQUIRE(::mkdtemp(root.data()) != nullptr);
   KJ_DEFER({ std::error_code ignored; std::filesystem::remove_all(root, ignored); });
@@ -449,7 +475,7 @@ void nodePortTest(bool bucket, bool race, bool opening) {
     }
     KJ_REQUIRE(reads == 6 && catalog.pins == 1);
     if (opening) {
-      firstDatabase(wait, objects, shards, *grant, dispatch);
+      firstDatabase(wait, objects, shards, *grant, dispatch, writer ? io.lowLevelProvider.get() : nullptr);
       KJ_REQUIRE(!catalog.pins && registry->isNamespaceDeleted(scope.namespaceId));
       KJ_REQUIRE(port.stop(0).wait(wait));
       return;

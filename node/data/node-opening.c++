@@ -146,13 +146,26 @@ kj::Promise<void> NodeGrant::recover(std::shared_ptr<OpenedShard> held, NodeOpen
     auto deleted = co_await store.facetDeleted({db, true});
     KJ_REQUIRE(!deleted && admitted(), "deleted during replay");
   }
+  auto served = std::make_shared<bool>(false);
+  auto current = [served, weak = std::weak_ptr(node), grant = std::weak_ptr(held),
+      slot = std::weak_ptr(request.slot), selected = *owner, local = local, eligible = eligible,
+      shard = shard, db, term] {
+    auto control = weak.lock();
+    auto open = grant.lock();
+    auto active = slot.lock();
+    return *served && control && open && active && control->peers.ready(local) && eligible() &&
+        open->cuts.owns(db, term) && active->openAndLeased(term) &&
+        control->dispatch.alarm(selected, shard, term, db.object, selected.registration.tenantId);
+  };
   NodeImage image{staged, std::shared_ptr<ShardOpenings>(held, &held->cuts), *cut, held->winner,
-      node->peers.bucket()};
+      node->peers.bucket(), std::move(current)};
+  image.facet = request.facet;
   co_await request.prepare(std::move(image), job->directory.objects);
   KJ_REQUIRE(admitted(), "lost database while preparing local storage");
   auto& position = staged->recovered.database;
   request.slot->save({term, position.through, position.checksum});
   co_await boundary.serve(store, staged->history, admitted);
+  *served = true;
 }
 
 }  // namespace coworkerd::data

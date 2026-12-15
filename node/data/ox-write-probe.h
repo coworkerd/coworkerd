@@ -75,7 +75,7 @@ struct GuardedWrite {
 
   GuardedWrite(const VerifiedHistory& image, const FileKey& cut, ShardOpenings& holder,
       OwnerStream& stream, const UploadPolicy& policy, kj::WaitScope& wait,
-      std::string tenant = "fixture")
+      std::string tenant = "fixture", bool fileOffer = true)
       : history(coldSize(image, cut, cut.file.term, 4096)),
         sizes(cut.database.object, cut.file.term, tenant, hooks(holder)),
         writes(history, sizes, growth, stream.owner(),
@@ -87,7 +87,7 @@ struct GuardedWrite {
     // The complete inventory installs cold balances. Move only this
     // database to the resident ledger before admitting the writer.
     growth.reopenEvictedDatabase(cut.database, history.current().charge()->currentBytes);
-    readOffer(cut.database);
+    if (fileOffer) readOffer(cut.database);
   }
   void readOffer(const Database& expected) {
     auto& db = request.database;

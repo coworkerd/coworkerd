@@ -151,3 +151,13 @@ for (const id of ['1/0/0/offer', '1/19/3/grant', '1/19/2/live']) {
   }), { code: 'ERR_ASSERTION' });
   assert.deepEqual(observed, ['offer', 'grant']);
 });
+
+test('the direct kernel probe requires distinct private admission and frame sockets', async () => {
+  const run = (admission, frames) => oxFirstTerm('unused', 'unused', {
+    ...bucket, bucket: bucket.name, list: () => [], imageDirectory: tmpdir(),
+    writerSockets: { admission, frames, confirmed() {} },
+  });
+  for (const pair of [[3, 3], [2, 4], [4, 1], [4.5, 3]]) {
+    await assert.rejects(run(...pair), { code: 'ERR_ASSERTION' });
+  }
+});

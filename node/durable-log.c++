@@ -2445,7 +2445,9 @@ void DurableLog::openChannel(const std::string& processId, uint64_t threadedGene
   auto& channel = channels[processId];
   channel.processId = processId;
   channel.threadedGeneration = threadedGeneration;
-  channel.stream = lowLevel.wrapSocketFd(kj::mv(nodeEnd), kj::LowLevelAsyncIoProvider::ALREADY_CLOEXEC);
+  // An inherited or newly paired socket need not have FD_CLOEXEC yet.
+  // Let the provider set it when taking ownership of the node endpoint.
+  channel.stream = lowLevel.wrapSocketFd(kj::mv(nodeEnd));
   channel.open = true;
   channel.writeChain = kj::READY_NOW;
   channel.reader = readChannel(channel).eagerlyEvaluate([this, processId](kj::Exception&& error) {
@@ -2612,6 +2614,42 @@ void DurableLog::sendToOpenChannels(uint8_t type, const std::string& key, const 
   }
 }
 
+namespace {
+void readShippedFrames(Reader& in, LogRecord& record) {
+  record.objectName = in.text();
+  record.storageId = in.text();
+  record.facetId = in.u32();
+  record.parentFacetId = in.u32();
+  record.facetName = in.text();
+  record.generation = in.u64();
+  record.salt1 = in.u32();
+  record.salt2 = in.u32();
+  record.pageSize = in.u32();
+  record.firstFrame = in.u32();
+  record.frames = in.u32();
+  record.commits = in.u32();
+  in.u64();  // when the commit was read, by the process's monotonic clock
+  in.u64();  // how long reading the frames took
+  record.sentAtMonotonicNs = in.u64();
+  if (in.u8() != 0) record.header = in.block(32);
+  record.frameBytes = in.block(in.bytes.size() - in.at);
+}
+}  // namespace
+
+LogRecord readShippedCommitBatch(std::string_view message, uint64_t open, uint64_t& request) {
+  Reader in{message};
+  KJ_REQUIRE(in.u8() == FROM_FRAMES && open && in.u64() == open, "foreign WAL open");
+  auto id = in.u64();
+  auto key = in.text();
+  LogRecord record;
+  readShippedFrames(in, record);
+  KJ_REQUIRE(in.ok && id && record.key() == key && !frameShapeError(record, record.frameBytes.size()) &&
+      validWalFrameRange(record) && walCommitBoundary(record, record.frameBytes, true),
+      "invalid threaded WAL frame batch");
+  request = id;
+  return record;
+}
+
 void DurableLog::onMessage(Channel& channel, std::string_view message) {
   Reader in{message};
   const auto type = in.u8();
@@ -2651,23 +2689,7 @@ void DurableLog::onMessage(Channel& channel, std::string_view message) {
         answer(channel, request, ACK_UNAVAILABLE);
         return;
       }
-      record.objectName = in.text();
-      record.storageId = in.text();
-      record.facetId = in.u32();
-      record.parentFacetId = in.u32();
-      record.facetName = in.text();
-      record.generation = in.u64();
-      record.salt1 = in.u32();
-      record.salt2 = in.u32();
-      record.pageSize = in.u32();
-      record.firstFrame = in.u32();
-      record.frames = in.u32();
-      record.commits = in.u32();
-      in.u64();  // when the commit was read, by the process's monotonic clock
-      in.u64();  // how long reading the frames took
-      record.sentAtMonotonicNs = in.u64();
-      if (in.u8() != 0) record.header = in.block(32);
-      record.frameBytes = in.block(message.size() - in.at);
+      readShippedFrames(in, record);
       if (!in.ok || record.key() != key) {
         log("message-refused", "\"processId\":" + quote(channel.processId) + ",\"reason\":\"frames do not read as a message\"");
         answer(channel, request, ACK_UNAVAILABLE);

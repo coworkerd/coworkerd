@@ -13,6 +13,11 @@ struct NodeImage {
   File cut;
   TermRecord winner;
   state::Bucket expected;
+  // A prepared slot has no write authority until the final serve. Keep
+  // this on CONTROL and check it again on each proposal and live request.
+  std::function<bool()> writerCurrent;
+  std::shared_ptr<bool> writerBound = std::make_shared<bool>(false);
+  std::optional<FacetName> facet = {};
 };
 
 // One local slot per database. Concurrent callers share its first open.

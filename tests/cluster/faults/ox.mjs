@@ -191,7 +191,7 @@ export function oxRestart(barriers, { node, position, attempt, instance, term, o
 // storage credentials on stdin. The caller holds setup exclusion, supplies
 // an independent listing after the process exits and disposes of the bucket.
 export async function oxFirstTerm(binary, keys, {
-  port, bucket, accessKey, secretKey, list, signal, race, imageDirectory, write,
+  port, bucket, accessKey, secretKey, list, signal, race, imageDirectory, write, writerSockets,
 }) {
   const stop = race?.barriers.signal ?? signal;
   stop?.throwIfAborted();
@@ -209,14 +209,24 @@ export async function oxFirstTerm(binary, keys, {
   const channel = race && oxReceiver(race.barriers, race.node);
   // The writer exchanges two guarded commits in a private directory.
   // Waiting here holds only the corresponding test process.
-  assert.ok(!imageDirectory || (!race && typeof write === 'function'));
+  if (writerSockets) {
+    assert.ok(imageDirectory && !race && !write && typeof writerSockets.confirmed === 'function');
+    const { admission, frames } = writerSockets;
+    assert.ok([admission, frames].every(fd => Number.isInteger(fd) && fd >= 3) && admission !== frames);
+  } else {
+    assert.ok(!imageDirectory || (!race && typeof write === 'function'));
+  }
+  let replayed = false;
   const phases = ['offer', 'grant', 'live', 'confirmed'];
   let turn = 0;
   let proposal;
-  const mode = imageDirectory ? 'data-port-open' : race ? 'data-port-race' : 'data-port-bucket';
+  const mode = writerSockets ? 'data-port-writer' : imageDirectory ? 'data-port-open' :
+    race ? 'data-port-race' : 'data-port-bucket';
+  const stdio = ['pipe', 'pipe', 'inherit'];
+  if (writerSockets) stdio.push(writerSockets.admission, writerSockets.frames);
   const child = spawn(imageDirectory ? resolve(binary) : binary, [mode], {
     cwd: imageDirectory,
-    signal: stop, env: { PATH: process.env.PATH }, stdio: ['pipe', 'pipe', 'inherit'],
+    signal: stop, env: { PATH: process.env.PATH }, stdio,
   });
   const closed = once(child, 'close');
   const close = () => channel?.close();
@@ -228,8 +238,15 @@ export async function oxFirstTerm(binary, keys, {
     let sequence = 0;
     let clusterId;
     for await (const line of lines) {
+      if (line.startsWith('ox-replayed ')) {
+        assert.ok(writerSockets && !replayed);
+        const [, checksum] = /^ox-replayed (\d+)$/.exec(line);
+        await writerSockets.confirmed(BigInt(checksum));
+        replayed = true;
+        continue;
+      }
       if (line.startsWith('ox-write ')) {
-        assert.ok(imageDirectory && turn < 8);
+        assert.ok(imageDirectory && !writerSockets && turn < 8);
         const [, receipt, checksum] = /^ox-write (\d+\/\d+\/\d+\/[a-z]+) (\d+)$/.exec(line);
         const [number, walOpen, walSequence, phase] = receipt.split('/');
         assert.equal(number, String(1 + Math.floor(turn / 4)));
@@ -269,7 +286,8 @@ export async function oxFirstTerm(binary, keys, {
     }
     const [code] = await closed;
     assert.equal(code, 0, 'first term process failed');
-    if (imageDirectory) assert.equal(turn, 8);
+    if (writerSockets) assert.ok(replayed);
+    else if (imageDirectory) assert.equal(turn, 8);
     assert.ok(!race || operations.length === 0, 'missing term event');
   } finally {
     close();

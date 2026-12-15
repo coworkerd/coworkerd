@@ -1,0 +1,92 @@
+#include "writer-frames.h"
+#include "node-opening.h"
+#include "writer-admission.h"
+
+namespace coworkerd::data {
+
+kj::Promise<uint64_t> serveWriter(NodeImage image, ShipperOpen open, OwnerWrites& writes,
+    SizeHistory& history, ObjectSize& sizes, OwnerLog& owner, kj::Own<kj::AsyncIoStream> admission,
+    kj::Own<kj::AsyncIoStream> frames, std::function<uint64_t()> deadline) {
+  auto& db = image.image->history.database();
+  auto& base = history.current();
+  Term term{WRITE_GENERATION, image.winner.number};
+  KJ_REQUIRE(image.writerCurrent() && !*image.writerBound && image.holder->cutAnswered(db, term) &&
+      open.db == db && image.facet == open.facet && base.database == db && base.term == term &&
+      base.through == image.image->history.plan().through && writes.boundTo(history, sizes, owner) &&
+      writes.empty() && !writes.fenced(), "foreign or reused writer binding");
+  *image.writerBound = true;
+  WriterFrames receiver(std::move(open), writes, history, sizes, owner, image.writerCurrent);
+  bool accepting = true;
+  auto control = [&]() -> kj::Promise<void> {
+    co_await serveWriterAdmission(*admission, writes, db,
+        [&] { return accepting && image.writerCurrent(); });
+    KJ_REQUIRE(!writes.interrupted(), "writer disconnected during publication");
+  };
+  auto deliver = [&]() -> kj::Promise<void> {
+    while (co_await receiver.receive(*frames, deadline)) {}
+    accepting = false;
+  };
+  co_await kj::joinPromisesFailFast(kj::arr(control(), deliver()));
+  KJ_REQUIRE(writes.empty() && !writes.fenced(), "writer closed with unresolved publication");
+  co_return receiver.position();
+}
+
+kj::Promise<bool> WriterFrames::receive(kj::AsyncIoStream& stream, std::function<uint64_t()> deadline) {
+  kj::byte prefix[4];
+  auto n = co_await stream.tryRead(prefix, 4, 4);
+  if (!n) co_return false;
+  KJ_REQUIRE(n == 4, "truncated shipper length");
+  uint32_t size = 0;
+  for (size_t i = 0; i < 4; ++i) size |= uint32_t(prefix[i]) << (8 * i);
+  // MSG_FRAMES has four u16 strings, one type, six u64s, eight u32s,
+  // one header flag and optionally a 32-byte WAL header. All frame bytes
+  // must already have a settled reservation before the shipper can send.
+  constexpr uint64_t envelope = 4 * (2 + UINT16_MAX) + 1 + 6 * 8 + 8 * 4 + 1 + 32;
+  KJ_REQUIRE(size && size <= envelope + pendingBytes(), "unreserved WAL delivery");
+  std::string body(size, 0);
+  auto got = co_await stream.tryRead(body.data(), size, size);
+  KJ_REQUIRE(got == size, "truncated WAL delivery");
+  auto request = co_await deliver(std::move(body), deadline());
+  KJ_REQUIRE(current(), "owner expired before confirmation");
+  // Threaded WAL revision 1, length 10, MSG_ACK, request, ACK_OK.
+  kj::byte ack[14] = {10, 0, 0, 0, 1};
+  for (size_t i = 0; i < 8; ++i) ack[5 + i] = kj::byte(request >> (8 * i));
+  co_await stream.write(kj::arrayPtr(ack, sizeof(ack)));
+  co_return true;
+}
+
+kj::Promise<uint64_t> WriterFrames::deliver(std::string body, uint64_t deadlineMs) {
+  KJ_REQUIRE(ready && current(), "inactive WAL receiver");
+  ready = false;
+  uint64_t request;
+  auto record = readShippedCommitBatch(body, open.id, request);
+  std::string().swap(body);
+  KJ_REQUIRE(request > lastRequest && record.objectName == open.objectName &&
+      record.storageId == open.storageId && record.facetId == open.db.number &&
+      record.parentFacetId == (open.facet ? open.facet->parent : 0) &&
+      record.facetName == (open.facet ? open.facet->name : ""), "foreign or repeated WAL request");
+  KJ_REQUIRE(!lastRequest || (record.generation == generation ? record.header.empty() :
+      record.generation > generation && !record.header.empty() && record.firstFrame == 1),
+      "WAL generation changed without a new header");
+  auto batch = writes.deliveries(record.firstFrame, record.frames, record.commits,
+      record.pageSize, record.frameBytes);
+  std::string error;
+  KJ_REQUIRE(wal.apply(record, &error), "invalid shipped WAL", error.c_str());
+  size_t at = 0;
+  for (auto& [offer, unixMs]: batch) {
+    KJ_REQUIRE(offer.database == open.db && current(), "writer lost its grant before append");
+    CommitFrames payload{unixMs, offer.pageSize, record.frameBytes.substr(at, offer.bytes())};
+    at += offer.bytes();
+    auto ticket = writes.take(offer.attempt, offer.firstFrame, offer.pageSize, payload.frames);
+    auto result = co_await owner.append(std::move(ticket), std::move(payload), deadlineMs);
+    KJ_REQUIRE(result == Confirmation::CONFIRMED && current(), "unconfirmed WAL delivery");
+    KJ_REQUIRE(history.confirmed(open.db, history.current().term, ++through), "stale size history");
+    sizes.sizeChanged(history);
+  }
+  lastRequest = request;
+  generation = record.generation;
+  ready = true;
+  co_return request;
+}
+
+}  // namespace coworkerd::data
