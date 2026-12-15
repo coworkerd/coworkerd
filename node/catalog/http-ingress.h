@@ -25,6 +25,12 @@ public:
   const ResidentSecrets& currentSecrets() const override { return live.currentSecrets(); }
   uint64_t manifestReadBudget() const override { return live.manifestReadBudget(); }
 
+  DeploymentStatus deploymentStatus(bool full) const override {
+    auto generation = live.deployment().planVersion();
+    return {generation, "{\"backend\":\"objectStore\",\"coverage\":\"loaded\",\"generation\":" +
+        std::to_string(generation) + "," + live.statusFields(full) + "}"};
+  }
+
   kj::Promise<Received> trial(VersionPin pin, state::Manifest edit) override {
     return live.trial(std::move(pin), std::move(edit), limits, open);
   }

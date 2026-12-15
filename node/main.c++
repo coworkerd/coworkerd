@@ -3997,7 +3997,8 @@ public:
   }
 
   std::string deploymentJson() const {
-    return "{\"nodeId\":\"" + jsonEscape(serverConfig.serverId) + "\",\"deployment\":" + desiredState.json(false) +
+    auto deployment = tenantCatalog ? tenantCatalog->deploymentStatus(false).json : desiredState.json(false);
+    return "{\"nodeId\":\"" + jsonEscape(serverConfig.serverId) + "\",\"deployment\":" + deployment +
         ",\"routeRejections\":" + routeRejectionsJson() + ",\"assets\":" + assetStats.json() +
         ",\"serverNowUnixMs\":" + std::to_string(static_cast<uint64_t>(wallTimeMsForTest())) + '}';
   }
@@ -4156,9 +4157,14 @@ public:
            << ",\"bundles\":" << desiredState.bundlesJson()
            << ",\"preparationMemory\":{\"computations\":" << preparationByteComputations
            << ",\"entries\":" << preparationBytes.size() << ",\"pending\":" << preparationByteFlights.size() << '}'
-           << ",\"deployment\":" << desiredState.json()
-           << ",\"generation\":" << desiredState.state().generation()
-           << ",\"routeRejections\":" << routeRejectionsJson()
+           << ",\"deployment\":";
+    if (tenantCatalog) {
+      auto deployment = tenantCatalog->deploymentStatus(true);
+      output << deployment.json << ",\"generation\":" << deployment.generation;
+    } else {
+      output << desiredState.json() << ",\"generation\":" << desiredState.state().generation();
+    }
+    output << ",\"routeRejections\":" << routeRejectionsJson()
            << ",\"jsRpc\":" << jsRpcJson()
            << ",\"assets\":" << assetStats.json()
            << ",\"maxExecutionRecords\":" << MAX_EXECUTION_RECORDS

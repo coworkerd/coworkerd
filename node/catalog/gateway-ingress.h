@@ -90,6 +90,13 @@ public:
     return limits;
   }
 
+  // Local plan changes invalidate caches. Only per-writer positions
+  // and pending refreshes can confirm a deployment.
+  struct DeploymentStatus {
+    uint64_t generation;
+    std::string json;
+  };
+  virtual DeploymentStatus deploymentStatus(bool full) const = 0;
   virtual uint64_t manifestReadBudget() const = 0;
   virtual kj::Promise<Received> trial(VersionPin pin, state::Manifest edit) = 0;
   virtual bool trialCurrent(const PendingPlacement& placement) const = 0;

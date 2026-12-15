@@ -2404,6 +2404,71 @@ void bindingSources(kj::WaitScope& wait) {
   }
 }
 
+void deploymentStatus(kj::WaitScope& wait) {
+  Node n(wait);
+  Gateway gateway(n);
+  GatewayIngress& control = gateway.ingress;
+  auto inspect = [&](bool full, unsigned residents, unsigned count, bool connected, unsigned failures) {
+    auto reads = n.store.reads;
+    auto lists = n.store.directories.size();
+    auto snapshot = control.deploymentStatus(full);
+    check(reads == n.store.reads && lists == n.store.directories.size(), "status loaded tenants");
+    capnp::MallocMessageBuilder message;
+    auto root = message.initRoot<json::Json>();
+    capnp::JsonCodec().decodeRaw(kj::arrayPtr(snapshot.json.data(), snapshot.json.size()), root);
+    check(snapshot.generation == n.live.deployment().planVersion() &&
+        json::field(root, "generation").getNumber() == snapshot.generation &&
+        json::text(root, "coverage") == "loaded" && json::text(root, "backend") == "objectStore",
+        "incorrect deployment scope");
+    check(json::boolean(root, "watchConnected") == connected &&
+        json::field(root, "pollFailures").getNumber() == failures &&
+        json::text(root, "watchLastError").empty() == connected, "wrong deployment poll status");
+    if (!full) {
+      check(!snapshot.json.contains("residentTenants") && !snapshot.json.contains("failedRefreshes") &&
+          !snapshot.json.contains("activeVersion"), "compact probe exposed residents");
+      return;
+    }
+    auto pointers = json::field(root, "activeVersions");
+    auto details = json::field(root, "activeVersionDetails");
+    check(json::field(root, "residentTenants").getArray().size() == residents &&
+        json::field(root, "failedRefreshes").isArray() &&
+        pointers.getObject().size() == std::min(256u, count) &&
+        details.getObject().size() == std::min(256u, count) &&
+        json::boolean(root, "activeVersionsTruncated") == (count > 256) &&
+        !snapshot.json.contains("zzpaused"), "wrong active version coverage");
+    if (count) {
+      auto site = json::field(pointers, "a/site");
+      check(json::text(site, "versionId") == "one" &&
+          json::text(site, "definitionHash") == n.tenant.workers.at("site").active->definitionHash &&
+          json::text(json::field(details, "a/site"), "compatibilityDate") == "2025-01-01",
+          "missing active definition");
+    }
+  };
+  inspect(true, 1, 0, true, 0);
+  auto dir = package("a", n.contents);
+  n.add("zzpaused", "old", dir, true);
+  n.tenant.workers.at("zzpaused").active.reset();
+  n.tenant.quotas.workers = 300;
+  for (unsigned i = 1; i < 256; ++i) n.add("w" + std::to_string(i), "one", dir, true);
+  n.store.publish(n.tenant);
+  check(std::holds_alternative<Tenant>(n.live.tenants().byId("a").wait(wait)), "resident unavailable");
+  inspect(true, 2, 256, true, 0);
+  n.feed.outage = true;
+  try { n.live.poll(8, false, false).wait(wait); } catch (const kj::Exception&) {}
+  inspect(false, 2, 256, false, 1);
+  inspect(true, 2, 256, false, 1);
+  n.feed.outage = false;
+  n.tenant.revision = 2;
+  n.tenant.computation[0] = 2;
+  n.add("zlast", "two", dir, true);
+  n.store.publish(n.tenant);
+  n.live.poll(8, false, true).wait(wait);
+  n.live.drain().wait(wait);
+  inspect(true, 2, 257, true, 1);
+  n.live.invalidBucket();
+  inspect(true, 0, 0, false, 2);
+}
+
 void generationDemand() {
   // Cold traffic after startup can raise the maximum on every request.
   // Even an immediate successful switch must respect the slot interval.
@@ -3062,6 +3127,7 @@ void policySources(kj::WaitScope& wait) {
     }
     const RuntimeConsumers& installedRuntime() const override { KJ_UNREACHABLE; }
     const ResidentSecrets& currentSecrets() const override { KJ_UNREACHABLE; }
+    DeploymentStatus deploymentStatus(bool) const override { KJ_UNREACHABLE; }
     uint64_t manifestReadBudget() const override { KJ_UNREACHABLE; }
     kj::Promise<Received> trial(VersionPin, Manifest) override { KJ_UNREACHABLE; }
     bool trialCurrent(const PendingPlacement&) const override { KJ_UNREACHABLE; }
@@ -3678,6 +3744,7 @@ int main(int argc, char** argv) {
   workerSources(wait);
   peerSources(wait);
   policySources(wait);
+  deploymentStatus(wait);
   generationDemand();
   trialPlacement(wait);
   poolLimits(wait);

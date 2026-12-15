@@ -123,27 +123,51 @@ public:
   const DeploymentProgress& deployment() const { return progress; }
   const Availability& health() const { return availability; }
   bool watchConnected() const { return running() && watchLastError.empty(); }
-  // Full node state only. Read on the control loop without loading or
-  // touching any tenant. A withdrawn slot may still have ownership pins.
-  // Only installed views have a current publication in both indexes.
-  std::string statusFields() const {
-    std::string out = "\"residentTenants\":[";
+  // On CONTROL without loading or touching any tenant. The deployment
+  // probe reports poll health without walking the resident set.
+  std::string statusFields(bool full = true) const {
+    std::string out = "\"watchConnected\":";
+    out += watchConnected() ? "true" : "false";
+    out += ",\"watchLastError\":" + json::quote(watchLastError) +
+        ",\"pollFailures\":" + std::to_string(pollFailures);
+    if (!full) return out;
+
+    // Keep the existing node status limit of 256 active versions.
+    // A withdrawn slot may still have pins. Only installed views have
+    // a current publication in both indexes. Never open a secret here.
+    constexpr size_t activeLimit = 256;
+    std::string pointers = "{", details = "{";
+    size_t active = 0;
+    out += ",\"residentTenants\":[";
     auto append = [&](const std::string& id) {
       if (out.back() != '[') out += ',';
       out += json::quote(id);
     };
     if (running()) {
       for (const auto& id: catalog.loadedIds()) {
-        if (runtime.current(id)) append(id);
+        auto ticket = runtime.current(id);
+        if (!ticket) continue;
+        append(id);
+        if (active > activeLimit) continue;
+        const auto& revision = *ticket->revision;
+        for (const auto& [name, worker]: revision.view()->manifest.workers) {
+          if (!worker.active) continue;
+          if (++active > activeLimit) break;
+          const auto& selected = *worker.active;
+          const auto* version = revision.version(name, selected.versionId);
+          KJ_ASSERT(version != nullptr);
+          auto prefix = (active == 1 ? "" : ",") + json::quote(workerFullId(id, name)) + ":";
+          pointers += prefix + activePointerJson(selected.versionId, selected.definitionHash);
+          details += prefix + versionStatusJson(*version);
+        }
       }
     }
     // A failed recheck can leave its last verified resident in service.
     out += "],\"failedRefreshes\":[";
     for (const auto& id: availability.failedRefreshes()) append(id);
-    out += "],\"watchConnected\":";
-    out += watchConnected() ? "true" : "false";
-    out += ",\"watchLastError\":" + json::quote(watchLastError) +
-        ",\"pollFailures\":" + std::to_string(pollFailures);
+    out += "],\"activeVersions\":" + pointers + "},\"activeVersionDetails\":" + details +
+        "},\"activeVersionsTruncated\":";
+    out += active > activeLimit ? "true" : "false";
     return out;
   }
 
