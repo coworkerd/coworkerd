@@ -2890,6 +2890,23 @@ void tickBeforeSlotReturn(kj::WaitScope& wait) {
   KJ_REQUIRE(io.durable.empty() && io.trims == 2);
 }
 
+void yieldDuringPriorityWalk(kj::WaitScope& wait) {
+  Fake io;
+  io.pageSizeLimit = 32;
+  PartnerLog log("peer", io, 30000, io.limit, io);
+  for (uint32_t n = 1; n <= 1024; ++n) {
+    Record row{1, {db.object, n}};
+    io.save({row.database, shard.number, old, 1, 0, row.post, {100, pageSize, row.frames}}, false, 1);
+  }
+  auto ready = kj::evalLater([&] { return io.recoveryPages; });
+  auto tick = log.tick(2);
+  // Bound the work before a ready callback by pages, independent of
+  // journal size. Allow one more page for the promise continuation.
+  KJ_REQUIRE(ready.wait(wait) <= 2);
+  tick.wait(wait);
+  KJ_REQUIRE(io.recoveryPages == 64 && io.attempts.empty());
+}
+
 void cleanupBeforeTimerPass(kj::WaitScope& wait) {
   Fake io;
   PartnerLog log("peer", io, 30000, io.limit, io);
@@ -5669,6 +5686,7 @@ int main() {
   tickDuringSpareTrim(wait);
   tickBeforeSlotReturn(wait);
   cleanupBeforeTimerPass(wait);
+  yieldDuringPriorityWalk(wait);
   observedCoverage(wait);
   repeatedNoticeAfterRestart(wait);
   deadlineBehindHint(wait);

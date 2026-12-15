@@ -274,6 +274,7 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
   uint64_t queuedUploads = 0, slotHandoffs = 0;
   using Checks = std::list<kj::ForkedPromise<void>>;
   Checks checking;
+  size_t parkedChecks = 0, parkedVisits = 0;
   std::optional<uint64_t> pendingTime;
   bool pendingPressure = false;
   uint32_t cleanups = 0;
@@ -1287,16 +1288,26 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
     co_await discardDeleted(pos);
   }
 
-  kj::Promise<void> visit(PartnerRecovery entry, uint64_t now, bool force, bool scoped, bool spare) {
+  kj::Promise<void> visit(PartnerRecovery entry, uint64_t now, bool force, bool scoped, bool spare,
+      uint32_t& cleaning) {
     auto& pos = entry.durable;
     auto& ns = pos.database.object.namespaceId;
     KJ_REQUIRE(validId(ns), "invalid namespace");
     auto state = checkedNamespace(ns);
     if (state.status != PartnerNamespace::REGISTERED) {
-      // Supplemental passes can leave excess cleanup on disk for the
-      // next pass. Never attach another page to a stalled discard.
-      if (!spare) co_await clean(pos);
-      else if (cleanups < PAGE) tasks.add(clean(pos));
+      // A page of deleted rows must not consume the upload window.
+      // Periodic scans leave excess cleanup on disk for another tick.
+      // A finish or departure must still join all required discards.
+      if (scoped || stopping) {
+        co_await clean(pos);
+      } else if (cleanups < PAGE) {
+        if (spare) tasks.add(clean(pos));
+        else {
+          ++cleaning;
+          KJ_DEFER(--cleaning);
+          co_await clean(pos);
+        }
+      }
       co_return;
     }
     KJ_REQUIRE(placed(pos.database, pos.shard, state.shardCount), "misplaced record");
@@ -1331,8 +1342,10 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
     }
   }
 
-  // Retain at most one page of unfinished visits per scan. The cursor
-  // advances as soon as one visit completes, including on failure.
+  // Up to one page of upload visits per walk. For example, fast PUTs
+  // followed by 32 slow local trims fill this window even with a free
+  // slot. Advance as soon as a visit completes, including on failure.
+  // Background namespace cleanup has its own shared page allowance.
   struct Window final: kj::TaskSet::ErrorHandler {
     uint32_t active = 0;
     std::optional<kj::Exception> failure;
@@ -1364,6 +1377,7 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
   kj::Promise<void> drain(std::optional<PartnerScope> scope, uint64_t now, bool force,
       bool spareOnly = false) {
     std::string cursor;
+    uint32_t cleaning = 0;
     Window window;
     auto& pool = scope ? finishUploads : recoveryUploads;
     // A timer-only page says nothing about durable refusals on later
@@ -1375,11 +1389,11 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
     do {
       // A publisher can return its slot while its visit is still
       // persisting coverage. A full window still needs a visit to finish.
-      while (window.active && (window.active >= PAGE || !pool.available)) {
-        if (window.active >= PAGE) co_await window.progress();
+      while (window.active && (window.active - cleaning >= PAGE || !pool.available)) {
+        if (window.active - cleaning >= PAGE) co_await window.progress();
         else co_await window.progress().exclusiveJoin(pool.waitForSlot());
       }
-      auto limit = PAGE - window.active;
+      auto limit = PAGE - (window.active - cleaning);
       auto page = io.recover(scope, cursor, limit);
       KJ_REQUIRE(page.positions.size() <= limit && (page.next.empty() || page.next != cursor));
       auto fenced = [&](const PartnerRecovery& entry) {
@@ -1407,9 +1421,12 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
           KJ_REQUIRE(scope->first.namespaceId == pos.database.object.namespaceId &&
               scope->first.number == pos.shard && scope->second == pos.term);
         }
-        window.add(visit(std::move(entry), now, force, scope.has_value(), spareOnly));
+        window.add(visit(std::move(entry), now, force, scope.has_value(), spareOnly, cleaning));
       }
       cursor = std::move(page.next);
+      // A priority walk may defer every row. Give ready callbacks and
+      // completed discards a turn even when no upload used a slot.
+      if (prioritize && !cursor.empty()) co_await kj::evalLater([] {});
       if (!cursor.empty()) continue;
       if (!deferred) break;
       timers = true;
@@ -1418,6 +1435,17 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
     } while (true);
     // Pass on unused capacity if this cursor found no eligible work.
     pool.wakeScan();
+    // A completed walk can still own outstanding visits (for example
+    // slow trim replies). Let a later deadline use the free slot. Bound
+    // all such extra visits together to one page, retaining their errors
+    // and their original callers until the visits actually complete.
+    auto parked = spareOnly && parkedVisits + window.active <= PAGE ? window.active : 0;
+    if (parked) {
+      ++parkedChecks;
+      parkedVisits += parked;
+      resumeChecks();
+    }
+    KJ_DEFER(if (parked) { --parkedChecks; parkedVisits -= parked; });
     if (!window.jobs.isEmpty()) co_await window.jobs.onEmpty();
     if (window.failure) kj::throwRecoverableException(kj::mv(*window.failure));
   }
@@ -1535,10 +1563,13 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
     co_await drain({}, now, std::exchange(pendingPressure, false), true);
   }
 
-  // A supplemental pass can hold one slot while the original scan
-  // frees another. Keep at most one extra pass per recovery slot.
+  // One supplemental walk per recovery slot. A burst of ticks while
+  // different pages wait for slots can fill all these walks. Completed
+  // walks waiting on trims can cede their place within the shared page
+  // allowance. Beyond it, coalesce deadlines and pressure until a walk
+  // ends or another slot returns.
   bool canCheck() const {
-    return recoveryUploads.available && checking.size() < limits.recoveryUploads;
+    return recoveryUploads.available && checking.size() - parkedChecks < limits.recoveryUploads;
   }
 
   kj::Promise<void> startCheck() {
