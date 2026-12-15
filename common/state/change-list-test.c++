@@ -1064,35 +1064,47 @@ void versionTokens(kj::WaitScope& wait) {
 }
 
 // Section 7.1: a damaged entry holds no later deployment by its writer.
-// Recover its position, deliver the other writer and continue after it.
+// Advance that writer's cursor only after recovery from current facts. A
+// failed recheck holds that writer alone, and the retry continues after it.
 void damagedHint(kj::WaitScope& wait) {
   Bucket bucket;
   PagedChangeStore store(bucket, 2);
+  Catalog catalog;
   Errors errors;
+  catalog.facts = catalog.loaded = {{"left", 1}, {"right", 1}};
   bucket.put({a, 1}, edit(1, "left"));
   bucket.put({b, 1}, edit(1, "right"));
-  auto start = startAtHeads(store).wait(wait);
-  check(start == Cursor{{a, 1}, {b, 1}}, "wrong heads");
-  for (auto version : {"0", "2.5"}) {
-    auto damaged = encodeChange(edit(2, "left"));
-    damaged.replace(damaged.find(R"("format":1)"), 10, std::string(R"("format":)") + version);
-    bucket.objects[key(ChangeKey{a, start.at(a) + 1})] = {damaged, bucket.now};
-    bucket.put({b, start.at(b) + 1}, edit(start.at(b) + 1, "right"));
-    auto next = advance(store, start, 4).wait(wait);
-    check(next.recheckLoaded && next.entries == std::vector{edit(start.at(b) + 1, "right")} &&
-        next.entryKeys == std::vector{ChangeKey{b, start.at(b) + 1}} &&
-        next.through == Cursor{{a, start.at(a) + 1}, {b, start.at(b) + 1}},
-        "damaged entry stopped the poll or hid the other writer");
-    check(store.damagedEntries() == errors.messages.size() && !errors.messages.empty() &&
-        errors.messages.back().contains(key(ChangeKey{a, start.at(a) + 1})), "damaged entry not logged and counted");
-    start = next.through;
-  }
-  check(store.damagedEntries() == 2, "damaged entries miscounted");
-  bucket.put({a, 4}, edit(4, "left"));
-  auto after = advance(store, start, 4).wait(wait);
-  check(!after.recheckLoaded && after.entries == std::vector{edit(4, "left")} &&
-      after.through == Cursor{{a, 4}, {b, 3}} && store.damagedEntries() == 2,
-      "writer stalled after its damaged entries");
+  unsigned rechecks = 0;
+  std::vector<Change> delivered;
+  ChangeReader reader(store, startAtHeads(store).wait(wait), [&](Changes batch) -> kj::Promise<void> {
+    if (batch.recheckLoaded) {
+      check(batch.entries.empty() && batch.through.at(b) == 2, "consumed the damaged body or moved its target");
+      KJ_REQUIRE(++rechecks != 1, "temporary recheck failure");
+    } else {
+      delivered.insert(delivered.end(), batch.entries.begin(), batch.entries.end());
+    }
+    co_await catalog(std::move(batch));
+  });
+  catalog.facts = {{"left", 2}, {"right", 2}};
+  auto damaged = encodeChange(edit(2, "right"));
+  damaged.replace(damaged.find(R"("format":1)"), 10, R"("format":2.5)");
+  bucket.objects[key(ChangeKey{b, 2})] = {damaged, bucket.now};
+  bucket.put({a, 2}, edit(2, "left"));
+  rejects([&] { reader.poll(2, false, false).wait(wait); }, "hid the failed recovery of a damaged entry");
+  check(reader.applied() == Cursor{{a, 2}, {b, 1}} && delivered == std::vector{edit(2, "left")} &&
+      catalog.loaded == Cursor{{"left", 2}, {"right", 1}} && reader.pending() &&
+      reader.pending()->through == Cursor{{b, 2}} && rechecks == 1,
+      "A2 waited for the recovery, or B advanced before it");
+  check(store.damagedEntries() == 1 && errors.messages.size() == 1 &&
+      errors.messages.back().contains(key(ChangeKey{b, 2})), "damaged entry not logged and counted");
+  catalog.facts["right"] = 3;
+  bucket.put({b, 3}, edit(3, "right"));
+  reader.poll(2, false, true).wait(wait);
+  check(reader.applied() == Cursor{{a, 2}, {b, 2}} && catalog.loaded == catalog.facts && rechecks == 2 &&
+      !reader.pending() && delivered.size() == 1, "retry did not recover from current facts");
+  reader.poll(2, false, false).wait(wait);
+  check(reader.applied() == Cursor{{a, 2}, {b, 3}} && delivered == std::vector{edit(2, "left"), edit(3, "right")} &&
+      store.damagedEntries() == 1 && errors.messages.size() == 1, "B3 not delivered after the recovery");
 }
 
 void lifecycleOrders(kj::WaitScope& wait) {

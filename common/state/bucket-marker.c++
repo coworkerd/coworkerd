@@ -130,7 +130,9 @@ kj::Promise<Error> readRound(MarkerStore& store, uint64_t supportedFormat,
   auto bucket = co_await store.read();
   if (co_await legacy(store)) co_return BucketError::LEGACY_MARKER;
   if (!bucket) co_return BucketError::MISSING;
-  if (bucket->format != supportedFormat || !validId(bucket->clusterId)) co_return BucketError::FORMAT;
+  // Section 11: the marker can represent zero, but object data never starts on it.
+  if (bucket->format == 0 || bucket->format != supportedFormat || !validId(bucket->clusterId))
+    co_return BucketError::FORMAT;
   if (previous && *previous != *bucket) co_return BucketError::CHANGED;
   if (!local.clusterId.empty() && !sameCluster(*bucket, local)) co_return BucketError::WRONG_CLUSTER;
 

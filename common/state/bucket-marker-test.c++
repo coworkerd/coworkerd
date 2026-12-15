@@ -334,6 +334,26 @@ void cancelledSetup(kj::WaitScope& wait) {
   check(s.admitUnrelated() && s.marker == b && s.creates == 2, "setup did not settle both creates");
 }
 
+// Section 11: a marker with format zero round-trips, but no check admits it,
+// even for a member that supplies zero as its own format. The refusal comes at
+// the marker read, before the feature listing, the cluster pin or membership.
+void zeroFormat(kj::WaitScope& wait) {
+  const Bucket zero{0, a.clusterId};
+  check(encodeBucket(zero) == R"({"format":0,"clusterId":")" + a.clusterId + "\"}" &&
+      decodeBucket(encodeBucket(zero)) == zero, "zero marker did not round-trip");
+  for (uint64_t supported: {uint64_t(0), a.format}) {
+    Store s;
+    s.marker = zero;
+    check(checkBucket(s, supported, std::nullopt, Access::READ, {"node", "", {}}).wait(wait) == BucketError::FORMAT &&
+        checkBucket(s, supported, zero, Access::REWRITE, reader).wait(wait) == BucketError::FORMAT &&
+        checkHashedObject(s, Bucket{supported, a.clusterId}, reader, {}).wait(wait) == BucketError::FORMAT,
+        "zero format admitted");
+    Admission attempt(s, reader);
+    check(admitMember(s, attempt, zero, reader).wait(wait) == BucketError::FORMAT && !s.publishing &&
+        !s.listings && !s.pin && s.terms.empty(), "zero format reached the registry, pin or membership");
+  }
+}
+
 void identity(kj::WaitScope& wait) {
   Store s;
   auto start = [&] { return checkBucket(s, a.format, std::nullopt, Access::READ, {"node", "", {}}).wait(wait); };
@@ -1098,6 +1118,7 @@ int main() {
   codecs();
   setup(wait);
   cancelledSetup(wait);
+  zeroFormat(wait);
   identity(wait);
   directory(wait);
   directoryRaces(wait);
