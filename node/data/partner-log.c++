@@ -1325,6 +1325,17 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
     if (window.failure) kj::throwRecoverableException(kj::mv(*window.failure));
   }
 
+  // A continuation can bypass visit() after the drain. If the namespace
+  // disappears during either mark read, still reclaim the row before
+  // rejecting the page (§10).
+  kj::Promise<void> checkAnswerFacet(StreamId id) {
+    co_await checkFacet(id);
+    if (!live(id.database.object.namespaceId)) {
+      co_await discardDeleted(id.position(0));
+      KJ_FAIL_REQUIRE("inactive namespace");
+    }
+  }
+
   // A durable fence prevents new records between pages. Recovery still
   // lists closed facets after their frames are gone. Verify those rows
   // one page at a time without reserving another drain for settled work.
@@ -1345,7 +1356,7 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
         KJ_DEFER(--stream.users; release(id, stream));
         if (!settledFacet(row, stream) || stream.needsDiscard || !stream.writing.empty() ||
             !stream.workerCharges.empty()) co_return false;
-        co_await checkFacet(id);
+        co_await checkAnswerFacet(id);
       }
       cursor = std::move(page.next);
     } while (!cursor.empty());
@@ -1373,7 +1384,7 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
       KJ_REQUIRE(db.object.namespaceId == shard.namespaceId && placed(db, shard.number), "misplaced database");
     kj::Vector<kj::Promise<void>> facets;
     for (auto& db : answer.databases)
-      if (db.number) facets.add(checkFacet({db, shard.number, term}));
+      if (db.number) facets.add(checkAnswerFacet({db, shard.number, term}));
     co_await kj::joinPromises(facets.releaseAsArray());
     KJ_REQUIRE(live(shard.namespaceId), "inactive namespace");
     answer.nodeId = nodeId;
