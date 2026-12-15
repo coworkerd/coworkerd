@@ -756,7 +756,8 @@ the term and completing the usual checks.
 Apply each stop notice to its sender. If enough partners remain when it arrives,
 a later loss of another connection follows the silence rule in 6.3. For that
 decision exclude the stopping partner at once and each silent partner only after
-its own interval. A duplicate notice cannot start a change. A fresh notice that
+its own interval. A partner the membership has dropped is excluded at once, even
+while its connection is still up. A duplicate notice cannot start a change. A fresh notice that
 leaves too few reachable partners to confirm triggers the change at once, even when idle.
 For silence, sample pending writes and eligibility just before fencing, without
 an intervening wait. For an announced stop keep the decision across a failed
