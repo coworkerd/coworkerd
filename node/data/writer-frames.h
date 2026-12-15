@@ -1,6 +1,7 @@
 #pragma once
 
 #include "owner-log.h"
+#include "lazy-open.h"
 #include "owner-writes.h"
 #include "facet-registry.h"
 #include "../durable-log.h"
@@ -15,6 +16,15 @@ struct ShipperOpen {
   Database db;
   std::string objectName, storageId;
   std::optional<FacetName> facet;
+  // Filled from the verified kernel reopen on this exact channel.
+  // No part of this cursor is accepted from a frames message.
+  struct Prepared {
+    Database db;
+    LocalPosition position;
+    uint32_t pageSize, frames;
+    std::string header, end;
+  };
+  std::optional<Prepared> prepared = {};
 };
 
 struct NodeImage;
@@ -40,6 +50,12 @@ public:
     KJ_REQUIRE(this->open.id && this->open.db == history.current().database &&
         bool(this->open.db.number) == this->open.facet.has_value() &&
         !this->open.objectName.empty() && !this->open.storageId.empty() && this->current && this->leased);
+    if (this->open.prepared) {
+      auto& p = *this->open.prepared;
+      KJ_REQUIRE(p.db == this->open.db && p.position.through == through && through &&
+          p.pageSize == history.current().pageSize &&
+          wal.resumeValidation(p.header, p.pageSize, p.frames, p.end), "invalid prepared WAL");
+    }
   }
   KJ_DISALLOW_COPY_AND_MOVE(WriterFrames);
 

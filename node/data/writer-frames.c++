@@ -15,8 +15,13 @@ kj::Promise<uint64_t> serveWriter(NodeImage image, ShipperOpen open, OwnerWrites
       base.through == image.image->history.plan().through && writes.boundTo(history, sizes, owner) &&
       image.ownsWriter && image.ownsWriter(history, owner) && writes.empty() && !writes.fenced(),
       "foreign or reused writer binding");
-  *image.writerBound = true;
+  if (open.prepared) {
+    auto& p = open.prepared->position;
+    KJ_REQUIRE(image.image->reused == p && p.through == base.through &&
+        p.checksum == image.image->history.checksum(), "WAL does not cover the opening image");
+  }
   WriterFrames receiver(std::move(open), writes, history, sizes, owner, image.writerCurrent, image.ownerCurrent);
+  *image.writerBound = true;
   bool accepting = true;
   auto control = [&]() -> kj::Promise<void> {
     co_await serveWriterAdmission(*admission, writes, db,

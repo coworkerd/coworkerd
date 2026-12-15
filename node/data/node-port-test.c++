@@ -917,7 +917,7 @@ void firstDatabase(kj::WaitScope& wait, ObjectStore& objects, DurableShards& sha
   KJ_REQUIRE(!reopened->writerCurrent() && !stream->accepting());
   stream.reset();
   delivery.reset();
-  if (mode == "data-port-return" || mode == "data-port-release") {
+  if (mode == "data-port-return" || mode == "data-port-release" || mode == "data-port-resume") {
     // A restart drops the local slot, preserving the bucket term,
     // namespace and owner journals. Do not issue a release.
     grant.release(serving);
@@ -934,7 +934,8 @@ void firstDatabase(kj::WaitScope& wait, ObjectStore& objects, DurableShards& sha
 }  // namespace
 
 void ownerRestartTest(kj::WaitScope&, kj::Timer&, ObjectStore&, NodeGrant&, const state::Bucket&,
-    const std::filesystem::path&, Shard, std::shared_ptr<NamespaceRevocations>, bool successor, bool retained);
+    const std::filesystem::path&, Shard, std::shared_ptr<NamespaceRevocations>, bool successor, bool retained,
+    kj::LowLevelAsyncIoProvider*);
 void partnerDiskTest(kj::AsyncIoContext&, std::filesystem::path);
 
 void takeoverJournal(kj::WaitScope&, std::filesystem::path, ObjectStore&, uint64_t, bool seed, bool remote = false);
@@ -1411,7 +1412,7 @@ void nodePortTest(std::string_view mode) {
   bool loss = mode == "data-port-contest" || mode == "data-port-void";
   bool rotate = mode == "data-port-switch" || loss;
   bool retained = mode == "data-port-tail-return" || mode == "data-port-tail-release";
-  bool restart = retained || mode == "data-port-return" || mode == "data-port-release";
+  bool restart = retained || mode == "data-port-resume" || mode == "data-port-return" || mode == "data-port-release";
   bool writer = mode == "data-port-writer" || mode == "data-port-cold" ||
       mode == "data-port-fenced" || rotate || restart;
   bool opening = mode == "data-port-open" || writer;
@@ -1742,7 +1743,8 @@ void nodePortTest(std::string_view mode) {
         auto fresh = replacement.dataGrant(scope).wait(wait);
         if (restart) {
           ownerRestartTest(wait, timer, objects, *fresh, expected, root, scope, freshRegistry,
-              mode == "data-port-release" || mode == "data-port-tail-release", retained);
+              mode == "data-port-release" || mode == "data-port-tail-release", retained,
+              mode == "data-port-resume" ? io.lowLevelProvider.get() : nullptr);
           KJ_REQUIRE(!catalog.pins && nextPort.stop(0).wait(wait));
           return;
         }

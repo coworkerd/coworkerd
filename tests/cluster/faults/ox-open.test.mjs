@@ -201,7 +201,11 @@ test('a fenced delivery reports replay separately from confirmation', async () =
 
 test('owner return needs its own higher registration and live writer', async () => {
   for (const settings of [{ ownerReturn: 'same' }, { ownerReturn: 'release', switchPartners: true },
-    { ownerReturn: 'reopen', coldSibling: true }, { retainedOwner: true }]) {
+    { ownerReturn: 'reopen', coldSibling: true }, { retainedOwner: true },
+    { ownerReturn: 'release', resume: { admission: 5, frames: 6 } },
+    { ownerReturn: 'reopen', resume: { admission: 4, frames: 6 } },
+    { ownerReturn: 'reopen', resume: { admission: 5, frames: 5 } },
+    { ownerReturn: 'reopen', retainedOwner: true, resume: { admission: 5, frames: 6 } }]) {
     await assert.rejects(oxFirstTerm('unused', 'unused', {
       ...bucket, bucket: bucket.name, list: () => [], imageDirectory: tmpdir(),
       writerSockets: { admission: 3, frames: 4, confirmed() {}, ...settings },

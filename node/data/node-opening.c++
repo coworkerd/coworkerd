@@ -640,6 +640,18 @@ kj::Promise<OpenedDatabase> NodeGrant::recover(std::shared_ptr<OpenedShard> held
     // A partner change stops confirmations synchronously. Keep the old
     // owner's publication authority until its uploads have settled.
     auto authorized = [current] { return current(false); };
+    // The first post-recovery log begins after the verified image.
+    // Its file may have been written by an earlier term. Bind its size
+    // and checksum to this opening without borrowing an old live log.
+    auto& base = staged->recovered.database;
+    if (base.through) {
+      PublicationPoint inherited{{db, term, base.through, base.pageSize, base.pageCount}, base.checksum};
+      hooks.point = [inherited, point = std::move(hooks.point)](uint64_t number) {
+        if (number == inherited.image.through) return inherited;
+        KJ_REQUIRE(bool(point), "missing live publication position");
+        return point(number);
+      };
+    }
     hooks.latest = [access, held, term, authorized](Term target) -> kj::Promise<bool> {
       if (target != term || !authorized()) co_return false;
       auto store = access->terms({.live = authorized});

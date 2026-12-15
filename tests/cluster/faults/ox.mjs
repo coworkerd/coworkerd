@@ -391,6 +391,12 @@ export async function oxFirstTerm(binary, keys, {
   if (cold) assert.ok(!fenced && !rotate, 'cold sizing needs the original live owner');
   const returning = writerSockets?.ownerReturn;
   const retained = writerSockets?.retainedOwner === true;
+  const resumed = writerSockets?.resume;
+  if (resumed !== undefined) {
+    assert.ok(resumed && returning === 'reopen' && !retained);
+    const sockets = [writerSockets.admission, writerSockets.frames, resumed.admission, resumed.frames];
+    assert.ok(sockets.every(fd => Number.isInteger(fd) && fd >= 3) && new Set(sockets).size === 4);
+  }
   if (retained) assert.ok(returning, 'retained records require owner return');
   if (returning !== undefined) {
     assert.ok(['reopen', 'release'].includes(returning) && !fenced && !rotate && !cold,
@@ -399,13 +405,14 @@ export async function oxFirstTerm(binary, keys, {
   const contest = writerSockets?.contest;
   if (contest !== undefined) assert.ok(rotate && ['term', 'void'].includes(contest));
   const switchMode = contest === 'term' ? 'data-port-contest' : contest === 'void' ? 'data-port-void' : 'data-port-switch';
-  const mode = returning === 'reopen' ? (retained ? 'data-port-tail-return' : 'data-port-return') :
+  const mode = resumed ? 'data-port-resume' : returning === 'reopen' ? (retained ? 'data-port-tail-return' : 'data-port-return') :
     returning === 'release' ? (retained ? 'data-port-tail-release' : 'data-port-release') :
     rotate ? switchMode : fenced ? 'data-port-fenced' : cold ? 'data-port-cold' :
     writerSockets ? 'data-port-writer' : imageDirectory ? 'data-port-open' :
     race ? 'data-port-race' : 'data-port-bucket';
   const stdio = ['pipe', 'pipe', 'inherit'];
   if (writerSockets) stdio.push(writerSockets.admission, writerSockets.frames);
+  if (resumed) stdio.push(resumed.admission, resumed.frames);
   const child = spawn(imageDirectory ? resolve(binary) : binary, [mode], {
     cwd: imageDirectory,
     signal: stop, env: { PATH: process.env.PATH }, stdio,
@@ -527,6 +534,7 @@ export async function oxFirstTerm(binary, keys, {
       expected.push({ kind: 'small-log', ...database, first: '3', last: '3' },
         { kind: 'hint', ...term, objectId: database.objectId, generation: 1, commit: '3', dueUnixMs: '0' });
     }
+    if (resumed) expected.push({ kind: 'small-log', ...database, term: '2', first: '3', last: '3' });
     if (returning === 'reopen') {
       const start = retained ? '4' : '3';
       expected.push({ kind: 'cut', ...database, term: '2', first: start, last: start,

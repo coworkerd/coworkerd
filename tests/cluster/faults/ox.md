@@ -566,6 +566,42 @@ nothing to send. The separate handover index still owes proof of the
 published database. This exercises the native port and a private slot.
 The directory receipts and lease clock are fixture inputs.
 
+### Reopen the kernel at a recorded position
+
+Use the direct kernel sockets on a fresh bucket with
+`writerSockets.ownerReturn = 'reopen'`. Also pass `writerSockets.resume`
+with a new pair of `admission` and `frames` descriptors. All four must be
+distinct. Keep the two kernel processes in the same private writer directory.
+Give the port its own image directory.
+
+1. Run the first kernel writer with `record`. After the two confirmations
+   it syncs a private position for commit 2, acknowledges that position to
+   the shipper, writes a local SQLite row containing 99 without a node grant,
+   then exits without a checkpoint. That last row is a fixture injection.
+2. Wait for exit before running the second kernel writer with `resume`
+   on the new pair. The port has to recover the original bucket endpoint
+   through the same-boot receipt and the selected chain. The new control
+   socket first carries the requested commit and checksum. The writer
+   reopens exclusively, verifies the checksum, samples the prepared WAL
+   after truncation and sends the cursor and pinned pages to the port.
+   Require the prefix to match `opened.sqlite` byte for byte. The stale
+   term, wrong database, bad header, changed salts and absent frame count
+   must all fail before consuming the writer binding.
+3. Wait for the port's service signal before reading SQL or submitting the
+   next write on open 24. Require 42 before the write. Insert 7 and wait
+   for the real admission, settlement and shipper ACK. Compare the delivered
+   bytes in `delivered.frames` with the writer's `next.frame`. The prepared
+   frame count must go from 41 to 40 and the new write must deliver 41.
+4. Require ten data keys including the term 2 cut and the single-commit
+   log for 3. Compare `resumed.sum` after independent bucket replay with
+   the kernel's final checksum. Open `resumed.sqlite` read-only. Require
+   integrity, a 150000-byte payload on the first row and exactly the values
+   42 and 7. The local 99 must be absent.
+
+The kernel writer is a new process. Registration receipts, the lease,
+socket pairing and the private database slot come from the fixture.
+Daemon restart and client routing require separate coverage.
+
 ### Return with a retained root record
 
 Use the same two return modes on separate fresh buckets, with

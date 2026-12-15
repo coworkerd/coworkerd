@@ -2,6 +2,7 @@
 
 #include "ltx.h"
 
+#include <array>
 #include <stdexcept>
 #include <utility>
 
@@ -45,6 +46,18 @@ auto reopenKernelPrefix(const Position& saved, uint64_t checksum, Open open, Rea
   auto prepared = readCursor();
   if (prepared.frames != saved.frames || (prepared.frames && prepared.pageSize != saved.pageSize))
     throw std::runtime_error("WAL cursor differs from the verified prefix");
+  if (prepared.frames) {
+    // A WAL recycled at the same length is a different position. The
+    // cursor has to carry the salts and both running checksums from K1.
+    auto word = [&](size_t offset) {
+      uint32_t n = 0;
+      for (size_t i = 0; i < 4; ++i) n = (n << 8) | saved.end[offset + i];
+      return n;
+    };
+    if (prepared.salt1 != word(0) || prepared.salt2 != word(4) ||
+        prepared.checksum1 != word(8) || prepared.checksum2 != word(12))
+      throw std::runtime_error("different WAL at the verified position");
+  }
   return std::pair{std::move(connection), std::move(prepared)};
 }
 

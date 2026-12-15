@@ -3,6 +3,8 @@
 #include "node-opening.h"
 #include "ox-write-probe.h"
 #include "owner-files.h"
+#include "test-bucket-replay.h"
+#include "writer-frames.h"
 
 #include <fstream>
 
@@ -39,11 +41,52 @@ struct Receipts final: state::NodeDirectory {
   bool activateIfCurrent(const state::NodeRegistration&) override { KJ_UNREACHABLE; }
 };
 
+// The second kernel process owns the previous writer directory. The
+// connector carries pages only until serve, then becomes the admission
+// channel. K2 and MSG_FRAMES go through the unchanged production readers.
+struct ReturnedWriter {
+  kj::Own<kj::AsyncIoStream> control, frames;
+  std::optional<ShipperOpen::Prepared> cursor;
+  uint32_t next = 1;
+
+  explicit ReturnedWriter(kj::LowLevelAsyncIoProvider& io)
+      : control(io.wrapSocketFd(kj::OwnFd(5))), frames(io.wrapSocketFd(kj::OwnFd(6))) {}
+
+  kj::Promise<std::optional<PinnedImage>> reopen(Database db, LocalPosition point) {
+    KJ_REQUIRE(!cursor && point.through == 2 && point.term == (Term{WRITE_GENERATION, 1}));
+    std::array<uint64_t, 2> request{point.through, point.checksum};
+    co_await control->write(kj::arrayPtr(request.data(), request.size()).asBytes());
+    std::array<uint64_t, 4> reply;
+    co_await control->read(kj::arrayPtr(reply.data(), reply.size()).asBytes());
+    KJ_REQUIRE(reply[0] == 4096 && reply[1] > 1 && reply[1] < 100 &&
+        reply[2] && reply[2] < UINT32_MAX && reply[3] == reply[2] + 1);
+    cursor.emplace(ShipperOpen::Prepared{db, point, uint32_t(reply[0]), uint32_t(reply[2]),
+        std::string(32, 0), std::string(16, 0)});
+    for (auto* bytes: {&cursor->header, &cursor->end})
+      co_await control->read(kj::arrayPtr(bytes->data(), bytes->size()).asBytes());
+    co_return PinnedImage{cursor->pageSize, uint32_t(reply[1]),
+        [this](uint32_t first, uint32_t count, ltx::Page page) -> kj::Promise<void> {
+      KJ_REQUIRE(first == next);
+      std::string bytes(cursor->pageSize, 0);
+      for (uint32_t i = 0; i < count; ++i) {
+        co_await control->read(kj::arrayPtr(bytes.data(), bytes.size()).asBytes());
+        page(next++, bytes);
+      }
+    }};
+  }
+};
+
 void serveReturned(kj::WaitScope& wait, NodeGrant& grant, const TermRecord& winner,
-    const std::filesystem::path& stack, Database db, uint64_t through) {
+    const std::filesystem::path& stack, Database db, uint64_t through, ObjectStore& objects,
+    kj::LowLevelAsyncIoProvider* writer) {
   Term term{WRITE_GENERATION, winner.number};
   auto slot = std::make_shared<ProbeSlot>();
   slot->term = term;
+  std::optional<ReturnedWriter> resumed;
+  if (writer) {
+    resumed.emplace(*writer);
+    slot->reopen = [&](LocalPosition point) { return resumed->reopen(db, point); };
+  }
   auto fs = kj::newDiskFilesystem();
   auto& dir = fs->getCurrent();
   auto log = fs->getRoot().openSubdir(fs->getCurrentPath().evalNative(stack.c_str())
@@ -52,6 +95,8 @@ void serveReturned(kj::WaitScope& wait, NodeGrant& grant, const TermRecord& winn
   std::optional<NodeImage> image;
   kj::Maybe<kj::Own<kj::ReadableFile>> reader;
   std::shared_ptr<OwnerStream> stream;
+  std::shared_ptr<probe::Delivery> delivery;
+  UploadPolicy policy{30000, 64, 32u << 20, 4u << 20, 300000, 0, 68u << 20};
   auto prepare = [&](NodeImage value, std::span<const ListedObject>) -> kj::Promise<void> {
     auto& recovered = value.image->recovered.database;
     KJ_REQUIRE(!slot->served && !value.writerCurrent() && value.winner == winner &&
@@ -60,10 +105,9 @@ void serveReturned(kj::WaitScope& wait, NodeGrant& grant, const TermRecord& winn
     reader = value.image->reader();
     auto& file = *KJ_ASSERT_NONNULL(reader);
     KJ_REQUIRE(file.readAllBytes().asPtr() == prefix.asPtr(), "different pages at return");
-    auto delivery = std::make_shared<probe::Delivery>(*slot, dir, file, OpenObserve{},
+    delivery = std::make_shared<probe::Delivery>(*slot, dir, file, OpenObserve{},
         PublicationPoint{{db, term, through, recovered.pageSize, recovered.pageCount}, recovered.checksum});
-    stream = value.attachOwner(delivery, grant.uploadBudget(), defaultPendingLimits(1000),
-        {30000, 64, 32u << 20, 4u << 20, 300000, 0, 68u << 20}, {});
+    stream = value.attachOwner(delivery, grant.uploadBudget(), defaultPendingLimits(1000), policy, {});
     image = std::move(value);
     return kj::READY_NOW;
   };
@@ -81,7 +125,58 @@ void serveReturned(kj::WaitScope& wait, NodeGrant& grant, const TermRecord& winn
   auto saved = dir.openFile(kj::Path({"returned.sqlite"}), kj::WriteMode::CREATE);
   saved->writeAll(KJ_ASSERT_NONNULL(reader)->readAllBytes());
   saved->sync();
-  image->evictOwner().wait(wait);
+  if (resumed) {
+    KJ_REQUIRE(resumed->cursor.has_value() && image->image->reused == slot->position &&
+        resumed->next == image->image->recovered.database.pageCount + 1);
+    probe::GuardedWrite guard(image->image->history, {db, image->cut}, *image->holder,
+        *stream, policy, wait, grant.registration().tenantId, false);
+    // The grant is still unused. A stale cursor with the right WAL
+    // bytes from a different selected endpoint cannot bind this open.
+    auto reject = [&](auto corrupt) {
+      auto invalid = *resumed->cursor;
+      corrupt(invalid);
+      auto control = kj::newTwoWayPipe();
+      auto frames = kj::newTwoWayPipe();
+      control.ends[1]->shutdownWrite();
+      frames.ends[1]->shutdownWrite();
+      KJ_REQUIRE(kj::runCatchingExceptions([&] {
+        serveWriter(*image, {24, db, "obj", db.object.objectId, {}, invalid}, guard.writes,
+            guard.history, guard.sizes, stream->owner(), kj::mv(control.ends[0]),
+            kj::mv(frames.ends[0]), [] { return 1000; }).wait(wait);
+      }) != kj::none && !*image->writerBound);
+    };
+    reject([](auto& p) { ++p.position.term.number; });
+    reject([](auto& p) { ++p.db.number; });
+    reject([](auto& p) { p.header[31] ^= 1; });
+    reject([](auto& p) { p.end[0] ^= 1; });
+    reject([](auto& p) { p.frames = 0; });
+    kj::byte start = 's';
+    resumed->control->write(kj::arrayPtr(&start, 1)).wait(wait);
+    ShipperOpen open{24, db, "obj", db.object.objectId, {}, resumed->cursor};
+    auto result = serveWriter(*image, std::move(open), guard.writes, guard.history, guard.sizes,
+        stream->owner(), kj::mv(resumed->control), kj::mv(resumed->frames), [] { return 1000; }).wait(wait);
+    KJ_REQUIRE(*image->writerBound && result == 3 && delivery->number == 3 && guard.writes.empty() &&
+        delivery->before == slot->position->checksum && delivery->after != delivery->before &&
+        guard.history.current().through == 3 && !guard.history.writesPending());
+    stream->publish({db, {File::SMALL_LOG, 3, 3, term}}).wait(wait);
+    auto replay = test::replayDatabase(objects, db, ltx::codec(), ltx::checksums(), wait);
+    KJ_REQUIRE(replay.history.plan().through == 3 && replay.history.plan().logs.size() == 2 &&
+        replay.history.plan().logs.back().term == term && replay.history.checksum() == delivery->after);
+    auto sql = dir.openFile(kj::Path({"resumed.sqlite"}), kj::WriteMode::CREATE);
+    uint64_t offset = 0;
+    for (auto& page: replay.pages) {
+      sql->write(offset, kj::arrayPtr(page.data(), page.size()).asBytes());
+      offset += page.size();
+    }
+    sql->sync();
+    std::ofstream("resumed.sum") << delivery->after;
+    image->evictOwner().wait(wait);
+    auto evidence = OwnerFiles(*log, db, term, winner.shard.number).evidence();
+    KJ_REQUIRE(evidence.published == 3 && evidence.exposed == 3);
+  } else {
+    KJ_REQUIRE(!image->image->reused);
+    image->evictOwner().wait(wait);
+  }
   grant.release(term);
   KJ_REQUIRE(!image->writerCurrent());
 }
@@ -90,7 +185,8 @@ void serveReturned(kj::WaitScope& wait, NodeGrant& grant, const TermRecord& winn
 
 void ownerRestartTest(kj::WaitScope& wait, kj::Timer& timer, ObjectStore& objects, NodeGrant& grant,
     const state::Bucket& bucket, const std::filesystem::path& stack, Shard scope,
-    std::shared_ptr<NamespaceRevocations> registry, bool successor, bool retained) {
+    std::shared_ptr<NamespaceRevocations> registry, bool successor, bool retained,
+    kj::LowLevelAsyncIoProvider* writer) {
   const uint64_t through = retained ? 3 : 2;
   Member local{"owner", 2};
   auto record = memberRecordJson({"owner", "127.0.0.1:1234", "active", "two", 2, 2, 2, 1, 0, 2});
@@ -207,7 +303,7 @@ void ownerRestartTest(kj::WaitScope& wait, kj::Timer& timer, ObjectStore& object
     auto result = restart.run().wait(wait);
     KJ_REQUIRE(result.has_value() && result->status == Takeover::OPEN && result->lastOpen == 1 &&
         store.start(scope, 2).wait(wait) == Start::OPEN && !store.release(scope, 1).wait(wait));
-    serveReturned(wait, grant, next, stack, db, through);
+    serveReturned(wait, grant, next, stack, db, through, objects, writer);
   }
   KJ_REQUIRE(stops == 1 && settles == 1 && hints == (retained ? 3 : 1) && uploads == hints &&
       puts == (retained ? 1 : 0));

@@ -232,6 +232,9 @@ public:
   ~DatabaseReplay();
   // Applies one record; false (with the reason) when its frames do not check out, which ends the replay there.
   bool apply(const LogRecord& record, std::string* error);
+  // Validation only, once per verified kernel reopen. The next batch
+  // must extend this checksum chain or begin a new WAL generation.
+  bool resumeValidation(std::string_view header, uint32_t width, uint32_t frames, std::string_view end);
   bool finish();
   kj::Promise<bool> finishAsync();
   uint64_t appliedRecords() const { return records; }
@@ -241,6 +244,7 @@ private:
   std::filesystem::path path;
   int fd = -1;
   bool validateOnly = false;
+  bool generationHeader(std::string_view bytes, std::string* error);
   uint64_t records = 0, framesApplied = 0;
   // The generation being applied: its header's values and the running checksum.
   bool haveHeader = false;

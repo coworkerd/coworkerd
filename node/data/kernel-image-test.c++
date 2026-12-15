@@ -8,6 +8,9 @@ using namespace coworkerd::data;
 struct Position {
   uint64_t through = 7;
   uint32_t pageSize = 512, frames = 2;
+  std::array<unsigned char, 16> end{1,2,3,4, 5,6,7,8, 9,10,11,12, 13,14,15,16};
+  uint32_t salt1 = 0x01020304, salt2 = 0x05060708;
+  uint32_t checksum1 = 0x090a0b0c, checksum2 = 0x0d0e0f10;
 };
 struct Snapshot {
   uint64_t commit = 7;
@@ -71,6 +74,11 @@ int main() {
   cursor.pageSize = 1024;
   reject(run);
   cursor.pageSize = saved.pageSize;
+  for (auto field: {&Position::salt1, &Position::salt2, &Position::checksum1, &Position::checksum2}) {
+    ++(cursor.*field);
+    reject(run);
+    --(cursor.*field);
+  }
   auto [connection, prepared] = run();
-  expect(connection == 42 && prepared.frames == saved.frames && reads == 3);
+  expect(connection == 42 && prepared.frames == saved.frames && reads == 7);
 }
