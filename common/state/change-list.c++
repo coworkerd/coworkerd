@@ -1,6 +1,7 @@
 #include "change-list.h"
 
 #include "json.h"
+#include "number-tokens.h"
 #include "support.h"
 
 #include <capnp/message.h>
@@ -10,7 +11,6 @@
 
 #include <algorithm>
 #include <charconv>
-#include <cmath>
 #include <deque>
 #include <exception>
 #include <set>
@@ -93,7 +93,9 @@ std::optional<Change> decode(std::string_view bytes, bool& unsupported) {
     if (!object.isObject()) return std::nullopt;
     auto format = json::field(object, "format");
     if (!format.isNumber()) return std::nullopt;
-    auto version = format.getNumber();
+    // Compare the token, not the rounded value: 1.00000000000000001 is not
+    // version 1. Another positive integer is a version this reader does not know.
+    auto version = exactInteger(NumberTokens(bytes, object)(format));
     std::set<std::string> names;
     for (auto field : object.getObject()) {
       auto name = field.getName();
@@ -103,7 +105,7 @@ std::optional<Change> decode(std::string_view bytes, bool& unsupported) {
       }
     }
     if (version != 1) {
-      unsupported = version > 0 && std::isfinite(version) && version == std::floor(version);
+      unsupported = version > 1;
       return std::nullopt;
     }
     auto revisions = json::field(object, "revisions");

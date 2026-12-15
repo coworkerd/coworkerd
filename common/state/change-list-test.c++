@@ -996,6 +996,31 @@ void futureHint(kj::WaitScope& wait) {
   }
 }
 
+// Section 4: the hint's version is compared by its token before rounding.
+// Only an exact positive integer other than 1 is a version to recover past.
+void versionTokens(kj::WaitScope& wait) {
+  Bucket bucket;
+  PagedChangeStore store(bucket, 1);
+  const auto bytes = encodeChange(edit(1, "left"));
+  auto lookup = [&](std::string format) {
+    auto copy = bytes;
+    copy.replace(copy.find(R"("format":1)"), 10, R"("format":)" + format);
+    bucket.objects[key(ChangeKey{a, 1})] = {copy, bucket.now};
+    return store.lookup({a, 1}).wait(wait);
+  };
+  for (auto one : {"1.0", "1e0", "10e-1"}) {
+    auto hint = lookup(one);
+    check(hint.change == decodeChange(bytes) && !hint.unsupported, "version 1 in another spelling");
+  }
+  for (auto later : {"2.0", "2e0", "18446744073709551615"}) {
+    auto hint = lookup(later);
+    check(hint.unsupported && !hint.change, "later version not recovered as a gap");
+  }
+  for (auto invalid : {"1.00000000000000001", "2.0000000000000001", "1.", "0"}) {
+    rejects([&] { lookup(invalid); }, "read a rounded or invalid version");
+  }
+}
+
 void lifecycleOrders(kj::WaitScope& wait) {
   // A starts a confirmed edit's append and loses the request. D retries
   // it. Between L and C a new writer appears during a cancellable load.
@@ -1436,6 +1461,7 @@ int main() {
     kj::EventLoop loop;
     kj::WaitScope wait(loop);
     codec();
+    versionTokens(wait);
     dispatchOutcomes(wait);
     overlappingRetries(wait);
     cancelledDelivery(loop, wait);

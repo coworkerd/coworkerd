@@ -799,6 +799,20 @@ void numericTokens() {
     check(decodeStart(deep, FORMAT).has_value() == (depth == 63), "JSON nesting boundary");
   }
   check(!decodeStart(R"({"format":7,"start":"open","extra":0,"extra":1})", FORMAT), "duplicate unknown");
+  // The format matches the marker's token exactly, as in bucket-format.md
+  // section 11, even where binary64 cannot tell neighbours apart.
+  auto record = proposal(A, {"b", "c"});
+  const Release release{SHARD, record.number, A};
+  for (uint64_t format : {(uint64_t{1} << 53) + 1, UINT64_MAX}) {
+    auto start = encodeStart(Start::VOID, format);
+    auto term = encodeTerm(record, format);
+    auto released = encodeRelease(release, format);
+    auto read = decodeRelease(released, format);
+    check(decodeStart(start, format) == Start::VOID && decodeTerm(term, format) == record && read &&
+        encodeRelease(*read, format) == released, "format above 2^53");
+    check(!decodeStart(start, format - 1) && !decodeTerm(term, format - 1) && !decodeRelease(released, format - 1),
+        "format compared after rounding");
+  }
   check(!decodeTerm(replace(bytes, "takeover", R"(bad\u0000reason)"), FORMAT), "NUL in reason");
 }
 

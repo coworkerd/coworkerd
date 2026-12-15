@@ -1,5 +1,6 @@
 #include "terms.h"
 #include "json.h"
+#include "state/number-tokens.h"
 #include "support.h"
 
 #include <capnp/message.h>
@@ -48,7 +49,7 @@ void validate(const TermRecord& term) {
 }
 
 std::string header(uint64_t format) {
-  require(format > 0 && format <= MAX_EXACT);
+  require(format > 0);
   return "{\"format\":" + std::to_string(format);
 }
 
@@ -143,7 +144,8 @@ std::optional<T> decode(std::string_view bytes, uint64_t format, std::initialize
     auto obj = value.asReader();
     checkObject(obj);
     checkIntegers(bytes, obj, fields);
-    require(format && number(obj, "format", MAX_EXACT) == format);
+    // The format matches the marker's token exactly, even above 2^53.
+    require(format && state::exactInteger(state::NumberTokens(bytes, obj)(json::field(obj, "format"))) == format);
     return parse(obj);
   } catch (const kj::Exception&) {
     return std::nullopt;

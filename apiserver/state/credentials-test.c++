@@ -162,8 +162,32 @@ void codecs() {
           replace(bytes, std::to_string(UINT64_MAX), "0.0"), bytes + "x", std::string("[]")}) {
     check(!decodeCredential(bad), "bad credential decoded");
   }
+  // Section 10: the version token before rounding. Unknown fields may
+  // repeat, a defined field may not, even with an equal value.
+  auto format = [](std::string_view record, std::string spelling) {
+    return replace(std::string(record), R"("format":1)", R"("format":)" + spelling);
+  };
+  for (auto one : {"1.0", "1e0", "10e-1"}) {
+    auto spelled = decodeCredential(format(bytes, one));
+    check(spelled && encodeCredential(*spelled) == bytes, "format 1 in another spelling");
+  }
+  for (auto other : {"1.00000000000000001", "1."}) check(!decodeCredential(format(bytes, other)), "rounded format");
+  auto extended = decodeCredential(replace(bytes, "{", R"({"extra":1,"extra":[2],)"));
+  check(extended && encodeCredential(*extended) == bytes, "repeated unknown field");
+  for (auto field : {std::string(R"("format":1,)"), R"("tenantId":")" + TENANT + "\","}) {
+    check(!decodeCredential(replace(bytes, field, field + field)), "second defined field with an equal value");
+  }
   auto revoked = encodeRevocation(mark(token, UINT64_MAX));
+  for (auto one : {"1.0", "1e0"}) {
+    auto spelled = decodeRevocation(format(revoked, one));
+    check(spelled && encodeRevocation(*spelled) == revoked, "revocation format 1 in another spelling");
+  }
+  check(!decodeRevocation(format(revoked, "1.00000000000000001")), "rounded revocation format");
+  auto repeated = decodeRevocation(replace(revoked, "{", R"({"extra":1,"extra":2,)"));
+  check(repeated && encodeRevocation(*repeated) == revoked, "repeated unknown revocation field");
   check(!decodeRevocation(replace(revoked, "}", ",\"revokedUnixMs\":\"1\"}")), "duplicate revocation time");
+  check(!decodeRevocation(replace(revoked, "}", ",\"revokedUnixMs\":\"18446744073709551615\"}")),
+      "second revocation time with an equal value");
   auto decoded = decodeRevocation(revoked);
   check(decoded && decoded->revokedUnixMs == UINT64_MAX && encodeRevocation(*decoded) == revoked,
       "mark round trip");
