@@ -3147,6 +3147,46 @@ void publishBeforeTrim(kj::WaitScope& wait) {
   }
 }
 
+// A settled facet can still appear on a later page after a restart.
+// Even with the only drain occupied, its page must recheck the mark.
+void settledContinuationAtCapacity(kj::WaitScope& wait) {
+  Fake io;
+  PartnerLimits limits;
+  limits.pendingScopes = 1;
+  auto root = otherTenant();
+  auto child = otherTenant(1);
+  std::string cursor;
+  {
+    PartnerLog log("peer", io, 30000, io.limit, io, limits);
+    for (auto& database : {root, child})
+      confirmed(Record{1, database, old, tenantB.number}.send(log).wait(wait), 1, database);
+    io.deletedFacets.insert(Fake::markOf(child));
+    io.loseDiscardReply = true;
+    fails(log.tick(90000), wait, "lost settlement reply");
+    io.loseDiscardReply = false;
+    auto first = log.finish(tenantB, old, successor, {}, 1).wait(wait);
+    KJ_REQUIRE(first.databases == std::vector<Database>{root} && !first.next.empty());
+    cursor = first.next;
+  }
+  auto settlements = io.settles;
+  KJ_REQUIRE(settlements >= 1 && io.attempts.size() == 1 && io.attempts.front().database == root);
+  PartnerLog restarted("peer", io, 30000, io.limit, io, limits);
+  confirmed(Record{1}.send(restarted).wait(wait), 1);
+  io.create.hold = true;
+  auto busy = restarted.finish(shard, old, successor, {}, 1);
+  KJ_REQUIRE(!busy.poll(wait) && restarted.activity().pendingScopes == 1);
+  io.failMarkRead = true;
+  fails(restarted.finish(tenantB, old, successor, cursor, 1), wait, "facet mark read failed");
+  io.failMarkRead = false;
+  auto last = restarted.finish(tenantB, old, successor, cursor, 1).wait(wait);
+  KJ_REQUIRE(last.databases == std::vector<Database>{child} && last.next.empty());
+  KJ_REQUIRE(!busy.poll(wait));
+  KJ_REQUIRE(io.settles == settlements);
+  KJ_REQUIRE(io.attempts.size() == 2 && io.attempts.back().database == db);
+  io.create.release();
+  busy.wait(wait);
+}
+
 void continuationAtCapacity(kj::WaitScope& wait) {
   Fake io;
   PartnerLimits limits;
@@ -4921,6 +4961,7 @@ int main() {
   publishBeforeTrim(wait);
   deletionAfterHandoff(wait);
   continuationAtCapacity(wait);
+  settledContinuationAtCapacity(wait);
   pagedRetry(wait);
   deletionDuringPublication(wait);
   fullBeforeDeletionTick(wait);
