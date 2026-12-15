@@ -2734,19 +2734,28 @@ void noticeDuringSettlement(kj::WaitScope& wait) {
 }
 
 void coverageAcrossBatch(kj::WaitScope& wait) {
-  Fake io;
-  PartnerLimits limits;
-  limits.stagingBytes = 536;
-  PartnerLog log("peer", io, 30000, io.limit, io, limits);
-  for (uint64_t i = 1; i <= 3; ++i) confirmed(Record{i}.send(log).wait(wait), i);
-  io.create.hold = true;
-  auto answer = log.finish(shard, old, successor, {}, 1);
-  KJ_REQUIRE(!answer.poll(wait) && io.attempts.size() == 1 && io.attempts.front().file.end == 1);
-  log.uploaded({db, shard.number, old, 2}, 1).wait(wait);
-  KJ_REQUIRE(io.durable.size() == 1);
-  io.create.release();
-  KJ_REQUIRE(answer.wait(wait).databases == std::vector{db});
-  KJ_REQUIRE(io.attempts.size() == 2 && io.attempts.back().file.start == 3 && io.durable.empty());
+  for (bool delayed : {false, true}) {
+    Fake io;
+    PartnerLimits limits;
+    limits.stagingBytes = 536;
+    PartnerLog log("peer", io, 30000, io.limit, io, limits);
+    for (uint64_t i = 1; i <= 3; ++i) confirmed(Record{i}.send(log).wait(wait), i);
+    io.create.hold = true;
+    auto answer = log.finish(shard, old, successor, {}, 1);
+    KJ_REQUIRE(!answer.poll(wait) && io.attempts.size() == 1 && io.attempts.front().file.end == 1);
+    io.trimReply.hold = delayed;
+    auto notice = log.uploaded({db, shard.number, old, 2}, 1);
+    KJ_REQUIRE(notice.poll(wait) != delayed);
+    io.trimReply.hold = false;
+    KJ_REQUIRE(io.durable.size() == 1);
+    io.create.release();
+    wait.poll();
+    KJ_REQUIRE(io.attempts.size() == 2 && io.attempts.back().file.start == 3);
+    io.trimReply.release();
+    notice.wait(wait);
+    KJ_REQUIRE(answer.wait(wait).databases == std::vector{db});
+    KJ_REQUIRE(io.attempts.size() == 2 && io.durable.empty());
+  }
 }
 
 void releaseCoveredPieces(kj::WaitScope& wait) {

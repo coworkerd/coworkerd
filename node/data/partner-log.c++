@@ -241,7 +241,9 @@ struct Stream: Prefix {
     through = std::max(through, row.durable.through);
     admitted = std::max({admitted, row.durable.through, row.closedThrough.value_or(0)});
     if (row.closedThrough || row.settledThrough) deleted = facetMarked = true;
-    if (independent && proof.get() && bucket >= target) {
+    // An owner notice can prove publication, never settlement of a
+    // deleted facet. The visit must still join its disk operation.
+    if (independent && !deleted && proof.get() && bucket >= target) {
       proof->fulfill();
       proof = nullptr;
     }
@@ -356,7 +358,12 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
           recovery->uploadedThrough <= pos.through);
     }
     auto& entry = *streams.try_emplace(std::move(key)).first;
-    if (recovery) entry.second.observe(*recovery);
+    if (recovery) {
+      entry.second.observe(*recovery);
+      // A fresh lookup can see a durable trim before its reply. End
+      // covered attempts here even if this notice needs no more I/O.
+      discardThrough(entry.second, entry.second.bucket);
+    }
     return entry;
   }
 
@@ -687,7 +694,6 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
     // restart. Neither a repeat nor a later record gets an answer (§6.1).
     if (stream.deleted) return invalid;
     if (heldUnverified(id)) return PartnerReply{PartnerReply::FULL, {}};
-    discardThrough(stream, stream.bucket);
     // A held record must still match the whole logical retry. Only
     // covered positions may be answered without retaining the payload.
     if (n <= stream.bucket) {
@@ -1082,17 +1088,19 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
       co_await discardDeleted(id.position(0));
       co_return;
     }
-    // A trim can have reached disk while we waited for capacity, even
-    // if its reply is still in flight. Do not read reclaimed frames.
-    auto durable = io.lookup(id.position(0));
-    KJ_REQUIRE(durable.has_value(), "missing partner position");
-    stream.observe(*durable);
-    if (stream.deleted) {
-      co_await discardDeleted(id.position(0));
-      co_return;
-    }
-    published.covered(stream.bucket, stream.uploadedChecksum, stream.uploadedPageSize);
     while (published.bucket < stream.target) {
+      // A trim can reach disk while waiting for a slot or for the
+      // preceding batch's PUT. Never replay a reclaimed boundary.
+      auto durable = io.lookup(id.position(0));
+      KJ_REQUIRE(durable.has_value(), "missing partner position");
+      stream.observe(*durable);
+      discardThrough(stream, stream.bucket);
+      if (stream.deleted) {
+        co_await discardDeleted(id.position(0));
+        co_return;
+      }
+      published.covered(stream.bucket, stream.uploadedChecksum, stream.uploadedPageSize);
+      if (published.bucket >= stream.target) break;
       std::vector<Commit> batch;
       uint64_t raw = 0;
       auto post = published.uploadedChecksum;
