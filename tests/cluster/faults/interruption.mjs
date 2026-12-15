@@ -30,7 +30,7 @@ export function probeGaps(probes, stop, ready) {
   const failures = new Map();
   const sent = [];
   let last = null;
-  let first = null;
+  const completions = [];
   let firstAfterStop = null;
   let late = 0;
   for (const { start, end, error } of probes) {
@@ -44,12 +44,24 @@ export function probeGaps(probes, stop, ready) {
       ++late;
     } else {
       if (firstAfterStop === null || end < firstAfterStop) firstAfterStop = end;
-      if (ready != null && start >= ready && (first === null || end < first)) first = end;
+      if (ready != null && start >= ready) completions.push(end);
     }
   }
   sent.sort((a, b) => a - b);
+  // The control can answer once before a later stall. Keep the original
+  // recovery boundary and measure subsequent completions independently.
+  completions.sort((a, b) => a - b);
+  const first = completions[0] ?? null;
+  let longestIntervalMs = null;
+  for (let i = 1; i < completions.length; ++i) {
+    longestIntervalMs = Math.max(longestIntervalMs ?? 0, completions[i] - completions[i - 1]);
+  }
   return {
     last, firstAfterStop, first, gapMs: interval(last, first), late, attempts: probes.length,
+    afterFirst: first == null ? null : {
+      failures: probes.filter(p => p.error != null && p.start >= first).length,
+      longestIntervalMs,
+    },
     failures: Object.fromEntries(failures),
     cadence: stats(sent.slice(1).map((start, i) => start - sent[i])),
   };

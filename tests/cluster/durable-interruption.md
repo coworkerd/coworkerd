@@ -144,6 +144,15 @@ and writes, plus missing counts. A waiting shard has no measured recovery
 gap. Timings are observations under this workload, with no availability
 guarantee.
 
+A quick first response can precede a longer interruption, even on the
+control shard with an unchanged owner. Read `afterFirst` separately for
+each lane and operation. It is null without a qualifying first success.
+`failures` counts failed requests dispatched at or after that completion.
+`longestIntervalMs` is the largest spacing between consecutive qualifying
+successes in completion order, starting with that first success. It is
+null with fewer than two successes. A stall still in progress at the end
+has no closing success, so check failures and the raw trace as well.
+
 With two nodes the survivor may open a term without partners. During this
 interval it is the only holder of confirmed changes still owed to storage.
 If it also stops, another node can have to wait for that holder's return

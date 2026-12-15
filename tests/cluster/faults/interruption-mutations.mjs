@@ -6,9 +6,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 const mutations = [
-  ["late-reply", "} else if (start < stop) {", "} else if (false) { first = end;"],
+  ["late-reply", "} else if (start < stop) {", "} else if (false) {"],
   ["failed-probe", "if (error != null)", "if (false)"],
-  ["first-completion", "end < first)", "end > first)"],
+  ["first-completion", "completions[0] ?? null", "completions.at(-1) ?? null"],
+  ["completion-order", "completions.sort((a, b) => a - b);", ""],
+  ["later-failures", "p.start >= first", "p.end >= first"],
+  ["later-interval", "completions[i] - completions[i - 1]", "completions[i] - completions[0]"],
+  ["later-missing", "let longestIntervalMs = null", "let longestIntervalMs = 0"],
+  ["later-unavailable", "afterFirst: first == null", "afterFirst: false"],
   ["last-completion", "end > last)", "end < last)"],
   ["before-open", "start >= ready", "end >= ready"],
   ["first-after-stop", "firstAfterStop = end", "firstAfterStop = start"],

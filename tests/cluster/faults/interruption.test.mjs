@@ -49,6 +49,28 @@ test('concurrent attempts use completion order, excluding replies across the sto
   assert.throws(() => probeGaps([{ start: 4, end: 3 }], 2, 2), /reversed/);
 });
 
+test('a quick first success can precede a longer interruption', () => {
+  const rows = [
+    { start: 1, end: 8 },
+    { start: 7, end: 35 }, // Late reply across the stop.
+    { start: 11, end: 45 }, // Sent before the new owner was observed.
+    { start: 14, end: 26, error: 'timeout' },
+    { start: 15, end: 17 },
+    { start: 17, end: 21, error: 'HTTP 503' },
+    { start: 20, end: 23, error: 'timeout' },
+    { start: 24, end: 60 },
+    { start: 25, end: 50 },
+    { start: 52, end: 64 },
+  ];
+  const result = probeGaps([...rows].reverse(), 10, 12);
+  assert.equal(result.gapMs, 9);
+  assert.deepEqual(result.failures, { 'HTTP 503': 1, timeout: 2 });
+  assert.deepEqual(result.afterFirst, { failures: 2, longestIntervalMs: 33 });
+  assert.deepEqual(probeGaps(rows.slice(0, 7), 10, 12).afterFirst, { failures: 2, longestIntervalMs: null });
+  assert.equal(probeGaps(rows, 10, null).afterFirst, null);
+  assert.equal(probeGaps(rows, 10, 55).afterFirst, null);
+});
+
 const before = {
   namespaceId: 'ns', shard: 7, epoch: '9007199254740992', start: 'open',
   nodeId: 'a', instance: 'old', partners: ['b'],
@@ -141,6 +163,12 @@ test('acknowledgement and readback are independent, incomplete cases stay in the
   assert.equal(result.target.write.gapMs, 42);
   assert.deepEqual(result.target.write.failures, { unconfirmed: 1 });
   assert.equal(result.control.write.gapMs, 7);
+  const stalled = analyse({ ...run, probes: [...probes,
+    { ...row, lane: 'control', key: 'failed', id: 'failed', start: 13, end: 18, confirmed: false },
+    { ...row, lane: 'control', key: 'next', id: 'next', start: 40, end: 50 },
+  ], readback: { ...run.readback, control: { ...run.readback.control, next: 'a' } } });
+  assert.deepEqual(stalled.control.write.afterFirst, { failures: 1, longestIntervalMs: 38 });
+  assert.deepEqual(stalled.target.write, result.target.write);
   const waiting = analyse({ ...run, events: loss, probes: probes.filter(p => p.id !== 'reply') });
   assert.equal(waiting.target.write.first, null);
   const group = summarize([result, waiting]);
