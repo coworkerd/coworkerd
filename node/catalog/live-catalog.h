@@ -1,5 +1,6 @@
 #pragma once
 
+#include "admitted-nodes.h"
 #include "availability.h"
 #include "bucket-source.h"
 #include "deployment-handoff.h"
@@ -72,9 +73,10 @@ public:
         binding(source, catalog, revoked), dependencies(catalog),
         availability([this](Tenant selected) { return dependencies.resolve(std::move(selected)); },
             [this] { return catalog.missRetryAfterMs(); }),
-        reader(changes, std::move(heads), [this](state::Changes part) { return deliver(std::move(part)); }) {
+        reader(changes, std::move(heads), [this](state::Changes part) { return deliver(std::move(part)); }),
+        nodes(bucket.checked(), [this](state::NodeRegistration id) { return this->source.nodeFeatures(std::move(id)); },
+            [this] { return running(); }, [this] { invalidBucket(); }) {
     KJ_REQUIRE(bool(this->updates), "missing runtime update queue");
-    bucket.checked();
   }
   KJ_DISALLOW_COPY_AND_MOVE(LiveCatalog);
 
@@ -85,6 +87,15 @@ public:
     co_await catalog.start(reader.applied());
     bucket.checked();
     ready = true;
+  }
+
+  // Observe the initial view and every onMembers event before forwarding
+  // it to the log. Both data directions resolve the same live registration.
+  void observeMembers(const std::string& self, const MembershipView& view) {
+    nodes.observe(self, view, tasks);
+  }
+  std::optional<state::MemberFeatures> admittedNode(const state::NodeRegistration& id) const {
+    return nodes.lookup(id);
   }
 
   TenantAccess& tenants() { return catalog; }
@@ -123,6 +134,11 @@ public:
       ++pollFailures;
       watchLastError = "incompatible bucket";
       availability.pollFinished(PollOutcome::INVALID_BUCKET);
+      // A peer registration or a term check can stop this node while
+      // the driver is sleeping or awaiting a different bucket request.
+      if (driverStop.get() && driverStop->isWaiting()) {
+        driverStop->reject(KJ_EXCEPTION(FAILED, "incompatible bucket"));
+      }
     }
   }
 
@@ -176,31 +192,10 @@ public:
   kj::Promise<void> run(kj::Timer& timer, uint32_t intervalMs, uint32_t maxEntries) {
     KJ_REQUIRE(running() && !driving && intervalMs && maxEntries, "invalid catalog driver");
     driving = true;
-    KJ_DEFER(ready = false);
-    kj::TaskSet background(*this);
-    auto last = source.monotonicMs();
-    while (running()) {
-      co_await timer.afterDelay(intervalMs * kj::MILLISECONDS);
-      try {
-        co_await checkMarker();
-        markerFailed = false;
-      } catch (const kj::Exception& error) {
-        if (!running() || !isStorageFailure(error)) throw;
-        markerFailed = true;
-        ++pollFailures;
-        watchLastError = "bucket marker read failed";
-        availability.pollFinished(PollOutcome::FAILED);
-        continue;
-      }
-      auto now = source.monotonicMs();
-      bool due = now - last >= limits.recheckMs;
-      if (!polling) {
-        if (due) last = now;
-        background.add(poll(maxEntries, true, due));
-      } else if (due && !checkingResidents) {
-        background.add(checkResidents());
-      }
-    }
+    auto stop = kj::newPromiseAndFulfiller<void>();
+    driverStop = kj::mv(stop.fulfiller);
+    KJ_DEFER(ready = false; driverStop = nullptr);
+    co_await drive(timer, intervalMs, maxEntries).exclusiveJoin(kj::mv(stop.promise));
   }
 
   // Use at the accepting loop before selecting an asset or dispatching
@@ -255,13 +250,42 @@ private:
   Availability availability;
   RuntimeConsumers runtime;
   state::ChangeReader reader;
+  AdmittedNodes nodes;
   std::map<std::string, RefreshTicket> assigned;
   uint64_t batch = 0;
   uint64_t pollFailures = 0;
   std::string watchLastError;
   bool starting = false, ready = false, polling = false;
   bool driving = false, checkingResidents = false, markerFailed = false;
+  kj::Own<kj::PromiseFulfiller<void>> driverStop;
   kj::TaskSet tasks{*this};
+
+  kj::Promise<void> drive(kj::Timer& timer, uint32_t intervalMs, uint32_t maxEntries) {
+    kj::TaskSet background(*this);
+    auto last = source.monotonicMs();
+    while (running()) {
+      co_await timer.afterDelay(intervalMs * kj::MILLISECONDS);
+      try {
+        co_await checkMarker();
+        markerFailed = false;
+      } catch (const kj::Exception& error) {
+        if (!running() || !isStorageFailure(error)) throw;
+        markerFailed = true;
+        ++pollFailures;
+        watchLastError = "bucket marker read failed";
+        availability.pollFinished(PollOutcome::FAILED);
+        continue;
+      }
+      auto now = source.monotonicMs();
+      bool due = now - last >= limits.recheckMs;
+      if (!polling) {
+        if (due) last = now;
+        background.add(poll(maxEntries, true, due));
+      } else if (due && !checkingResidents) {
+        background.add(checkResidents());
+      }
+    }
+  }
 
   kj::Promise<void> checkResidents() {
     checkingResidents = true;

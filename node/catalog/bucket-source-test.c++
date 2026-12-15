@@ -1427,6 +1427,212 @@ struct Gateway final: SelectedIngressOwner {
   }
 };
 
+void registrationFields() {
+  MemberRecord record{"east", "host:1234", "active", "boot", UINT64_MAX};
+  record.interNodeGeneration = 7;
+  NodeRegistration key{"east", "boot", UINT64_MAX};
+  MemberFeatures node{"east", std::string(32, 'a'), {"fast-read", "v2"}};
+  auto text = encodeNodeRegistration(record, node);
+  auto old = parseMemberRecord(text);
+  check(old && old->nodeId == "east" && old->instance == "boot" && old->epoch == UINT64_MAX &&
+      old->address == "host:1234" && old->interNodeGeneration == 7, "lost ordinary membership fields");
+  auto decode = [&](const std::string& raw) { return decodeNodeRegistration(raw, key); };
+  auto prefix = text.substr(0, text.size() - 1);
+  check(decode(text) == node && decode(prefix + ",\"next\":0,\"next\":[1]}") == node,
+      "lost advertised features or rejected an unknown field");
+  check(!decode(memberRecordJson(record)), "inferred data identity from a heartbeat");
+  auto changed = [&](std::string field, std::string value) {
+    auto pos = text.find(field);
+    check(pos != std::string::npos, "missing registration field");
+    auto raw = text;
+    raw.replace(pos, field.size(), value);
+    return decode(raw);
+  };
+  for (auto field: {"nodeId", "instance", "role", "clusterId", "epoch", "knownFeatures"}) {
+    auto quoted = json::quote(field) + ":";
+    check(!changed(quoted, "\"other\":"), "missing mandatory registration field");
+    auto start = text.find(quoted);
+    auto next = text.find(',', start);
+    if (std::string_view(field) == "knownFeatures") next = text.size() - 1;
+    check(!decode(prefix + "," + text.substr(start, next - start) + "}"), "repeated registration field");
+  }
+  check(!changed("\"east\"", "\"west\"") && !changed("\"boot\"", "\"boot2\"") &&
+      !changed("\"node\"", "\"tool\"") && !changed("\"node\"", "1") &&
+      !changed("\"node\"", "\"node\\u0000x\"") &&
+      !changed("18446744073709551615", "18446744073709551614") &&
+      !changed(node.clusterId, std::string(31, 'a')) && !changed(node.clusterId, std::string(32, 'A')),
+      "accepted the wrong registration identity");
+  check(!changed("\"fast-read\"", "\"v2\"") && !changed("\"fast-read\"", "\"bad/name\"") &&
+      !changed("\"fast-read\"", "true") && !changed("[\"fast-read\",\"v2\"]", "null"),
+      "accepted invalid features");
+  auto reject = [&](MemberFeatures other) {
+    try { (void)encodeNodeRegistration(record, other); }
+    catch (const std::invalid_argument&) { return; }
+    check(false, "encoded mismatched node features");
+  };
+  reject({"east", node.clusterId, {}, MemberFeatures::TOOL});
+  reject({"east", node.clusterId, {}, MemberFeatures::CONTROL_PLANE});
+  reject({"west", node.clusterId, {}});
+  reject({"east", "bad", {}});
+  reject({"east", node.clusterId, {"bad/name"}});
+}
+
+void memberAdmission(kj::WaitScope& wait) {
+  Node n(wait);
+  auto& store = n.store;
+  auto& live = n.live;
+  MembershipView view;
+  view.backend = "objectStore";
+  view.instance = "local";
+  view.epoch = "3";
+  NodeRegistration self{"node", "local", 3}, peer{"peer", "remote", 5};
+  auto row = [](const NodeRegistration& id) {
+    Member m{id.nodeId, "host:1234", std::to_string(id.epoch), 1};
+    m.instance = id.instance;
+    return m;
+  };
+  auto bytes = [](const NodeRegistration& id, const MemberFeatures& features) {
+    return encodeNodeRegistration({id.nodeId, "host:1234", "active", id.instance, id.epoch}, features);
+  };
+  auto observe = [&] { live.observeMembers("node", view); };
+  auto settle = [&] { live.drain().wait(wait); };
+  auto admitted = [&](const NodeRegistration& key) { return live.admittedNode(key); };
+  MemberFeatures remote{"peer", n.stack.proposal.clusterId, {"v2", "range"}};
+  auto foreign = remote;
+  foreign.clusterId = newBucket(integration::FORMAT).clusterId;
+  const auto name = memberRegistrationKey("peer", 5);
+  store.data[name] = bytes(peer, remote);
+  store.data[memberRegistrationKey("node", 3)] = bytes(self, n.stack.local);
+  store.data[memberHeartbeatKey("peer", 5)] = bytes(peer, foreign);
+  view.members["node"] = row(self);
+  view.recoveryMembers["peer"] = row(peer);
+  observe();
+  settle();
+  check(admitted(self) == n.stack.local && !admitted(peer) && !store.reads.contains(name),
+      "trusted the recovery address cache or lost the local member");
+  view.members["peer"] = row(peer);
+  auto& current = view.members.at("peer");
+  for (auto s: {"", "0", "05", "5x", "18446744073709551616"}) {
+    current.epoch = s;
+    observe();
+    settle();
+  }
+  current = row(peer);
+  current.id = "other";
+  observe();
+  settle();
+  current = row(peer);
+  current.instance.clear();
+  observe();
+  settle();
+  check(!store.reads.contains(name) && !admitted(peer), "read an invalid live row");
+  current = row(peer);
+  store.errors[name] = {503, bytes(peer, foreign)};
+  observe();
+  settle();
+  check(!admitted(peer) && admitted(self) && !n.bucket.stopped(), "treated a failed read as identity");
+  store.errors.erase(name);
+  store.data.erase(name);
+  observe();
+  settle();
+  check(!admitted(peer) && !store.reads.contains(memberHeartbeatKey("peer", 5)), "fell back to heartbeat");
+  store.data[name] = bytes({"peer", "older", 5}, foreign);
+  observe();
+  settle();
+  check(!admitted(peer) && !n.bucket.stopped(), "stopped on a mismatched instance");
+  store.data[name] = bytes(peer, remote);
+  observe();
+  settle();
+  check(admitted(peer) == remote && !admitted({"peer", "remote", 6}) &&
+      !admitted({"peer", "other", 5}) && !admitted({"other", "remote", 5}), "wrong epoch or features");
+  auto reads = store.reads[name];
+  view.epoch = "4";
+  observe();
+  check(!admitted(self) && admitted(peer) == remote, "kept local epoch until next listing");
+  settle();
+  check(store.reads[name] == reads, "re-read continuous immutable registration");
+  view.epoch = "3";
+  view.instance = "restarted";
+  observe();
+  settle();
+  check(!admitted(self), "kept replaced local process");
+  view.instance = "local";
+  view.selfExpired = true;
+  observe();
+  settle();
+  check(!admitted(self) && admitted(peer), "admitted an expired local epoch");
+  view.selfExpired = false;
+  view.identityTaken = true;
+  observe();
+  check(!admitted(peer), "kept peers after losing local identity");
+  view.identityTaken = false;
+  view.backend = "file";
+  observe();
+  settle();
+  check(!admitted(peer) && store.reads[name] == reads, "admitted file membership");
+  view.backend = "objectStore";
+
+  // A stale GET returns after removal and re-addition of the very same
+  // registration. Only the second proof can authorize or stop this node.
+  auto pending = kj::newPromiseAndFulfiller<void>();
+  store.delay = name;
+  store.gate = &pending.promise;
+  store.data[name] = bytes(peer, foreign);
+  store.beforeGet = [&](const auto& key) {
+    if (key == name && store.reads[name] == reads + 2) store.data[name] = bytes(peer, remote);
+  };
+  observe();
+  auto draining = live.drain();
+  check(!draining.poll(wait) && !store.gate && !admitted(peer), "did not suspend registration read");
+  view.members.erase("peer");
+  observe();
+  view.members["peer"] = row(peer);
+  observe();
+  pending.fulfiller->fulfill();
+  draining.wait(wait);
+  check(!n.bucket.stopped() && admitted(peer) == remote && store.reads[name] == reads + 2,
+      "stale registration proof survived an omission");
+  store.beforeGet = {};
+  peer.epoch = 6;
+  view.members["peer"] = row(peer);
+  store.data[memberRegistrationKey("peer", 6)] = bytes(peer, foreign);
+  observe();
+  check(!admitted({"peer", "remote", 5}), "returned a superseded member");
+  settle();
+  check(n.bucket.stopped() && !admitted(peer) && !admitted(self) &&
+      live.health().status() == AvailabilityStatus::STOPPED &&
+      std::get<Refusal>(n.route(wait)).code == "STORAGE_UNAVAILABLE", "foreign cluster did not stop the catalog");
+  observe();
+  settle();
+  check(store.reads[memberRegistrationKey("peer", 6)] == 1, "read again after cluster mismatch");
+}
+
+void stopOnMismatch(kj::WaitScope& wait) {
+  for (bool duringCheck: {false, true}) {
+    Node n(wait);
+    kj::TimerImpl timer{kj::origin<kj::TimePoint>()};
+    auto driver = n.live.run(timer, 60000, 8);
+    check(!driver.poll(wait), "failed to start driver");
+    auto blocked = kj::newPromiseAndFulfiller<void>();
+    if (duringCheck) {
+      n.store.delay = key(Marker::BUCKET);
+      n.store.gate = &blocked.promise;
+      timer.advanceTo(timer.now() + 60000 * kj::MILLISECONDS);
+      check(!driver.poll(wait) && !n.store.gate, "did not enter marker check");
+    }
+    MembershipView view;
+    view.backend = "objectStore";
+    view.members["peer"] = {"peer", "host:1234", "5", 1, "active", 0, 0, 1, "instance"};
+    n.store.data[memberRegistrationKey("peer", 5)] = encodeNodeRegistration(
+        {"peer", "host:1234", "active", "instance", 5}, {"peer", newBucket(integration::FORMAT).clusterId, {}});
+    n.live.observeMembers("node", view);
+    n.live.drain().wait(wait);
+    check(driver.poll(wait), "foreign cluster did not interrupt the running node");
+    refusedBucket([&] { driver.wait(wait); });
+    check(!duringCheck || !blocked.fulfiller->isWaiting(), "left a marker read after cluster mismatch");
+  }
+}
+
 void openCatalog(kj::WaitScope& wait) {
   Fixture f;
   auto& store = f.store;
@@ -2016,6 +2222,9 @@ int main(int argc, char** argv) {
   deletingTenant(wait);
   stalledDelivery(wait);
   superseded(wait);
+  registrationFields();
+  memberAdmission(wait);
+  stopOnMismatch(wait);
   openCatalog(wait);
   interruptedFallback(wait);
   gatewayHandoff(wait);

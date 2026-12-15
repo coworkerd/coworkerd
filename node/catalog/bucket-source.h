@@ -4,6 +4,7 @@
 #include "namespace-owner.h"
 #include "routed-source.h"
 #include "state/bucket-claim-directory.h"
+#include "state/node-registration.h"
 
 #include <kj/time.h>
 #include <map>
@@ -40,6 +41,16 @@ public:
 
   uint64_t monotonicMs() const override {
     return (clock.now() - kj::origin<kj::TimePoint>()) / kj::MILLISECONDS;
+  }
+
+  kj::Promise<std::optional<state::MemberFeatures>> nodeFeatures(state::NodeRegistration id) {
+    KJ_REQUIRE(nodeIdName(id.nodeId) && id.epoch && !id.instance.empty(), "invalid registration key");
+    auto response = co_await objects.get(memberRegistrationKey(id.nodeId, id.epoch));
+    if (response.status == 404 && objectErrorCode(response.bytes) == "NoSuchKey") co_return std::nullopt;
+    requireStorage(response.status == 200, "cannot read node registration");
+    auto member = state::decodeNodeRegistration(response.bytes, id);
+    requireStorage(member.has_value(), "invalid node registration");
+    co_return member;
   }
 
   kj::Promise<std::optional<state::NamespaceRegistration>> registration(std::string id) final {

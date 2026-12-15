@@ -1165,6 +1165,30 @@ a reader that lacks it. Readers keep reading earlier files (durable-data-format.
 in a hash-addressed object requires a must-understand registration even if the writer knows an optional
 feature by that name. An unrelated optional registration does not prevent reading an unchanged object.
 
+### Node registration
+
+For peer admission read the create-only registration at
+`members/<node id>/epochs/<epoch>` (section 12). The key uses the existing
+20-digit epoch. The following fields belong to the same JSON object as the
+[ordinary membership fields](cluster-state.md#3-membership).
+
+| Field | Value |
+| --- | --- |
+| `nodeId` | Node id from the key |
+| `epoch` | The same positive unsigned 64-bit epoch as a decimal string without leading zeros |
+| `instance` | The nonempty process instance string for this epoch |
+| `role` | The string `node` |
+| `clusterId` | The 32 lowercase hexadecimal digits from the admitted bucket |
+| `knownFeatures` | Array of distinct feature names in the form of section 4, possibly empty |
+
+Each field above occurs once. Ignore unknown fields. Older records stay
+readable under section 12, but a missing field supplies no peer identity.
+Match the node id, epoch and instance to the live member before comparing
+cluster ids. A confirmed mismatch stops the node. Never infer these fields
+from a heartbeat, a recovery address or a message from a peer. Removing
+a member invalidates outstanding checks even if it returns with the same
+identity. A new registration is required to change capabilities.
+
 ## 12. What nodes write about themselves
 
 The node samples each tenant's count of accepted Worker console lines
