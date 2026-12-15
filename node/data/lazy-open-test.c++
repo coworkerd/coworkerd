@@ -4,8 +4,37 @@
 #include <kj/debug.h>
 
 #include <array>
+#include <format>
 #include <map>
 #include <stdexcept>
+
+// Only ordering, scoped identities and round trips are needed here.
+// The production key codec is not linked into this test.
+namespace coworkerd::data {
+namespace {
+std::map<std::string, File, std::less<>> names;
+}
+
+std::string databasePrefix(const Database& db) {
+  return db.object.namespaceId + "/" + db.object.objectId + "/" + std::to_string(db.number) + "/";
+}
+
+std::string key(const FileKey& k) {
+  auto& f = k.file;
+  auto prior = f.previousCut.value_or(Term{});
+  constexpr std::array kinds{"snapshot", "log1", "log0", "cut"};
+  auto name = std::format("{}-{:020}-{:020}-{}-{}-{}-{}", kinds.at(f.kind),
+      f.start, f.end, f.term.generation, f.term.number, prior.generation, prior.number);
+  names.try_emplace(name, f);
+  return databasePrefix(k.database) + name;
+}
+
+std::optional<File> parseFileName(std::string_view name) {
+  auto found = names.find(name);
+  if (found == names.end()) return {};
+  return found->second;
+}
+}  // namespace coworkerd::data
 
 namespace {
 using namespace coworkerd;
@@ -338,13 +367,26 @@ struct Facets final: Fixture {
   Term acquired = term;
   std::optional<FacetIntentKey> choice;
   std::vector<FacetIntentKey> requests;
-  std::vector<FacetKey> marks;
+  std::vector<FacetKey> ownMarks;
+  std::vector<FacetKey>& marks;
   std::vector<std::string> events;
   unsigned gates = 0, probes = 0;
   bool stall = false;
   std::function<void()> onProbe;
 
-  Facets() { db.number = 4; }
+  explicit Facets(std::vector<FacetKey>* shared = nullptr): marks(shared ? *shared : ownMarks) {
+    db.number = 4;
+  }
+  kj::Promise<void> oldDelete(kj::Promise<void> put, kj::Promise<void> answer) {
+    auto original = db;
+    auto owner = term;
+    request(owner);
+    expect(requests.back() == FacetIntentKey{original, owner} && (co_await latest(owner)),
+        "old request did not precede its authority check");
+    co_await put;
+    marks.push_back({original, true});
+    co_await answer;
+  }
   void request(Term t) { requests.push_back({db, t}); }
   void cleanup() {
     if (std::ranges::find(marks, FacetKey{db, true}) == marks.end()) return;
@@ -372,10 +414,10 @@ struct Facets final: Fixture {
     if (!slot && highest) {
       events.push_back("boundary");
       for (const auto& [name, input] : bucket) {
-        auto k = parseKey(name);
-        auto f = k ? std::get_if<FileKey>(&*k) : nullptr;
-        if (f && f->database == db && f->file.term > *highest &&
-            (f->file.kind == File::CUT || f->file.kind == File::SNAPSHOT))
+        auto prefix = databasePrefix(db);
+        if (!name.starts_with(prefix)) continue;
+        auto f = parseFileName(std::string_view(name).substr(prefix.size()));
+        if (f && f->term > *highest && (f->kind == File::CUT || f->kind == File::SNAPSHOT))
           co_return FacetOpening::MAY_CHOOSE_CUT;
       }
       slot = FacetIntentKey{db, term};
@@ -396,7 +438,12 @@ void deletionFirst(kj::WaitScope& wait) {
     Facets f;
     f.seed();
     const auto old = f.db;
-    f.request(t2);
+    auto put = kj::newPromiseAndFulfiller<void>();
+    auto reply = kj::newPromiseAndFulfiller<void>();
+    f.term = t2;
+    auto delayed = f.oldDelete(kj::mv(put.promise), kj::mv(reply.promise));
+    expect(!delayed.poll(wait) && f.requests.size() == 1 && f.marks.empty(), "old PUT did not stall");
+    f.term = t3;
     f.cleanup();
     if (cold) rejected(f.measure(), wait);
     else rejected(f.open(), wait);
@@ -412,16 +459,22 @@ void deletionFirst(kj::WaitScope& wait) {
 
     // The registry gives the same name a new number. Delay both the old
     // owner's permanent write and its answer until this open has finished.
-    Facets replacement;
+    Facets replacement(&f.marks);
     replacement.db.number = old.number + 1;
-    replacement.marks = f.marks;
     auto next = replacement.open().wait(wait);
     expect(!next.through && replacement.serves == 1 && replacement.image.empty(), "reused old number");
-    f.marks.push_back({old, true});
+    replacement.put({File::SMALL_LOG, 1, 1, t3}, {512, 1, 0, fake.sum("n"), {{1, 'n'}}});
+    put.fulfiller->fulfill();
+    expect(!delayed.poll(wait) && f.marks.size() == 2, "old reply did not stall");
     rejected(f.open(), wait);
+    replacement.open(Handoff::SAME_PROCESS).wait(wait);
+    expect(replacement.image == "n", "late PUT damaged replacement");
+    reply.fulfiller->fulfill();
+    delayed.wait(wait);
     f.cleanup();
     rejected(f.measure(), wait);
-    expect(!f.serves && !f.installs && f.creates.empty() && replacement.serves == 1 &&
+    replacement.open(Handoff::SAME_PROCESS).wait(wait);
+    expect(!f.serves && !f.installs && f.creates.empty() && replacement.image == "n" &&
         replacement.answer->start == 1, "late permanent reply reopened old number");
   }
 }
@@ -748,7 +801,7 @@ void listingRaces(kj::WaitScope& wait) {
     Fixture bad;
     bad.onList = [&](auto& page) {
       if (group) page.commonPrefixes.push_back("other");
-      else page.objects.push_back({"wrong"});
+      else page.objects.push_back({"wrong", 0, {}});
     };
     expect(isStorageFailure(rejected(bad.open(), wait)) && bad.creates.empty(), "partial listing admitted");
   }
