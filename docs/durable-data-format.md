@@ -551,14 +551,27 @@ It waits for neither the normal upload timer nor another request.
 
 The existing upload limits still apply. Closing a term with records for
 many databases can fill every upload slot. The partner queues the closed
-term's remaining uploads in order ahead of uploads due on the timer.
+term's remaining uploads ahead of uploads due on the timer.
 The queue covers only records the partner already holds. The partner
 never drops queued uploads or puts them back on the timer. Each free
 slot goes to the next eligible upload, even if it is on a later page
 of records and an unrelated upload on the current page is still running.
-For the same database, follow the chain order in section 4.1. If an
-earlier file must be published first, start the next upload as soon as
-that file is published and a slot is available.
+
+Across independent databases, start eligible uploads in the order the
+recovery scan presents them. Any stable scan order works. For example,
+if the partner received a record for C before one for B but the scan
+lists B first, start B then C. The partner can resume from a stable
+cursor after a restart without keeping a separate record of receipt order.
+
+Within one database, follow the chain order in section 4.1. As soon as
+publication of the preceding file is proven and a slot is available,
+start the next upload even if the local trim or its reply is pending.
+Serialize local coverage updates so a late reply cannot undo newer
+coverage. Persist the extent of the contiguous prefix covered by the
+bucket before reclaiming any frames in that prefix. If the partner
+restarts before that update is durable, it may revisit the upload.
+Proof that the same record is already in the bucket settles it without
+another PUT.
 
 When answering `finish`, complete the uploads before the first answer
 page. For a deleted namespace apply section 10 instead, without a vote.
