@@ -1167,8 +1167,12 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
     // record. An ordinary tick need not wait for an active scoped upload.
     bool closed = scoped || io.fenced(id.scope(), id.term);
     if (force || !since || (now >= *since && (now - *since) / 3 >= interval) ||
-        (closed && (!stream.uploading || stream.waiting)))
+        (closed && (!stream.uploading || stream.waiting))) {
       co_await upload(id, stream, scoped, closed);
+      // The slot can change hands before the final trim reply. The visit
+      // still owns reclamation if the namespace disappeared meanwhile.
+      if (!stream.deleted && !live(ns)) co_await discardDeleted(pos);
+    }
   }
 
   // Retain at most one page of unfinished visits per scan. The cursor
