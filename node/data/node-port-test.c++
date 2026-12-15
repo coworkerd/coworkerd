@@ -945,14 +945,26 @@ void idleDiscard(kj::AsyncIoContext& io, const std::filesystem::path& root, cons
     const state::Bucket& bucket, const coworkerd::MembershipView& membership, std::shared_ptr<NodeLease> lease,
     AlarmSchedule& alarms, NodeRecovery recovery) {
   auto paused = kj::newPromiseAndFulfiller<void>();
+  auto slow = paused.promise.fork();
+  auto last = kj::newPromiseAndFulfiller<void>();
   struct Names final: state::NamespaceReader {
-    explicit Names(kj::Promise<void>& pause): pause(pause) {}
-    kj::Promise<void>& pause;
+    Names(kj::ForkedPromise<void>& slow, kj::Promise<void>& last): slow(slow), last(last) {}
+    kj::ForkedPromise<void>& slow;
+    kj::Promise<void>& last;
+    unsigned inFlight = 0, peak = 0;
     std::map<char, unsigned> reads, marks;
     kj::Promise<std::optional<state::NamespaceRegistration>> registration(std::string id) override {
       auto name = id.front();
-      if (++reads[name] == 1 && name == 'a') co_await kj::mv(pause);
-      if (name == 'a' || name == 'd') co_return std::nullopt;
+      peak = std::max(peak, ++inFlight);
+      KJ_DEFER(--inFlight);
+      ++reads[name];
+      if (name == '0' || name == 'a') {
+        co_await slow.addBranch();
+        co_return std::nullopt;
+      }
+      if (name == 'b' && reads[name] == 2) co_await kj::mv(last);
+      KJ_REQUIRE(name != 'd' || reads[name] > 1, "transient registration failure");
+      if (name == 'd') co_return std::nullopt;
       if (name == 'e') id = std::string(64, 'f');
       co_return state::NamespaceRegistration{id, "blue", state::NamespaceRegistration::CLASS, 1024, 1};
     }
@@ -961,7 +973,7 @@ void idleDiscard(kj::AsyncIoContext& io, const std::filesystem::path& root, cons
       KJ_REQUIRE(id.front() != 'b', "unknown namespace deletion");
       co_return true;
     }
-  } names(paused.promise);
+  } names(slow, last.promise);
   auto files = root / "partner-records";
   KJ_REQUIRE(std::filesystem::create_directories(files));
   auto fs = kj::newDiskFilesystem();
@@ -972,6 +984,13 @@ void idleDiscard(kj::AsyncIoContext& io, const std::filesystem::path& root, cons
   };
   {
     PartnerFiles disk(*dir);
+    // Thirty different trimmed namespaces and 'a' leave one reader
+    // available across timers. The first two pages contain no 'd'.
+    for (unsigned i = 10; i < 40; ++i) {
+      auto pos = position('0', 1);
+      pos.database.object.namespaceId.replace(62, 2, std::to_string(i));
+      disk.trim(pos, true, 1);
+    }
     for (unsigned i = 2; i <= 34; ++i) disk.trim(position('a', i), true, 1);
     for (char id: {'a', 'b', 'c', 'd', 'e'}) {
       auto pos = position(id, 1);
@@ -997,9 +1016,13 @@ void idleDiscard(kj::AsyncIoContext& io, const std::filesystem::path& root, cons
     port.start(1).wait(io.waitScope);
     auto exercise = [&]() -> kj::Promise<void> {
       auto step = [&] { return timer.afterDelay(10 * kj::MILLISECONDS); };
-      while (markers < 6) co_await step();
+      while (markers < 36) co_await step();
       KJ_REQUIRE(names.reads.empty());
       allow = true;
+      while (names.reads['b'] < 2) co_await step();
+      KJ_REQUIRE(names.inFlight == 32 && names.peak == 32 && names.reads.at('d') == 1 &&
+          names.reads.at('0') == 30 && names.reads.at('a') == 1, "wrong recovery reader bound");
+      last.fulfiller->fulfill();
       for (;;) {
         unsigned retained = 0;
         for (auto& file: std::filesystem::directory_iterator(files)) {
@@ -1008,10 +1031,12 @@ void idleDiscard(kj::AsyncIoContext& io, const std::filesystem::path& root, cons
         if (retained <= 3) break;
         co_await step();
       }
-      KJ_REQUIRE(names.reads.at('a') == 1 && paused.fulfiller->isWaiting() &&
+      KJ_REQUIRE(names.reads.at('d') >= 2 && names.reads.at('0') == 30 && names.peak == 32 &&
+          names.reads.at('a') == 1 && paused.fulfiller->isWaiting() &&
           !registry->isNamespaceDeleted(std::string(64, 'a')), "stalled lookup blocked independent recovery");
       paused.fulfiller->fulfill();
-      while (names.reads.at('b') < 2) co_await step();
+      auto target = names.marks.at('b') + 2;
+      while (names.marks.at('b') < target) co_await step();
     };
     timer.timeoutAfter(5 * kj::SECONDS, exercise()).wait(io.waitScope);
     KJ_REQUIRE(port.stop(0).wait(io.waitScope));
@@ -1466,6 +1491,37 @@ void nodePortTest(std::string_view mode) {
   fail = false;
   if (autonomous || mode == "data-port-finish") takeoverJournal(wait, root, objects, expected.format, true);
   if (autonomous) {
+    // One trimmed namespace never answers while another must retry a
+    // transient registration failure before publishing both roots.
+    auto delayed = kj::newPromiseAndFulfiller<void>();
+    struct RetryNames final: state::NamespaceReader {
+      Reader& source;
+      kj::Promise<void>& pause;
+      unsigned waiting = 0, live = 0, checked = 0;
+      RetryNames(Reader& source, kj::Promise<void>& pause): source(source), pause(pause) {}
+      kj::Promise<std::optional<state::NamespaceRegistration>> registration(std::string id) override {
+        if (id != scope.namespaceId) {
+          KJ_REQUIRE(id == std::string(64, '1') && ++waiting == 1, "duplicate slow registration");
+          co_await kj::mv(pause);
+          co_return std::nullopt;
+        }
+        KJ_REQUIRE(++live > 1, "transient registration failure");
+        co_return co_await source.registration(std::move(id));
+      }
+      kj::Promise<bool> deleted(std::string id) override {
+        auto result = co_await source.deleted(std::move(id));
+        ++checked;
+        co_return result;
+      }
+    } retry(namespaces, delayed.promise);
+    catalog::NamespaceDispatch observed(retry, catalog, *registry);
+    {
+      auto fs = kj::newDiskFilesystem();
+      auto path = fs->getCurrentPath().evalNative(root.c_str()).eval("partner-records");
+      auto dir = fs->getRoot().openSubdir(path, kj::WriteMode::MODIFY);
+      Database other{{std::string(64, '1'), "0000000000000003" + std::string(48, 'b')}, 0};
+      PartnerFiles(*dir).trim({other, 3, {WRITE_GENERATION, 1}, 1}, true, 1);
+    }
     {
       DurableShards unattended({"owner"}, config, network, timer, membership, [] { return false; });
       DurableLog::Settings settings{"owner", "one", root, {}};
@@ -1475,9 +1531,12 @@ void nodePortTest(std::string_view mode) {
       bindDataHooks(unattended, idle, alarms, {expected, [&]() -> kj::Promise<void> {
         KJ_REQUIRE(!(co_await xs::check(reader, state::Access::READ, member)));
         ++markers;
-      }, dispatch, catalog, recovery, {}, registry});
+      }, observed, catalog, recovery, {}, registry});
       idle.start(1).wait(wait);
       timer.timeoutAfter(10 * kj::SECONDS, awaitIdleLogs(objects, timer, expected.format)).wait(wait);
+      KJ_REQUIRE(retry.live >= 2 && retry.checked && retry.waiting == 1 && delayed.fulfiller->isWaiting(),
+          "independent logs did not precede registration release");
+      delayed.fulfiller->fulfill();
       // Wait for another inventory pass after both successful creates.
       auto another = [&, target = markers + 2]() -> kj::Promise<void> {
         while (markers < target) co_await timer.afterDelay(20 * kj::MILLISECONDS);

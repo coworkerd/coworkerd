@@ -18,47 +18,42 @@ uint32_t LocalPartner::intervalMs() const {
 }
 
 void LocalPartner::pulse(SessionStart start, Lookup lookup) {
-  // A full batch of slow uploads can hold one waiter per recovery slot.
-  // Allow the normal scan as well, without accumulating a timer waiter
-  // on every wake when all of them have joined the same I/O.
-  if (pulses <= PartnerLimits{}.recoveryUploads) {
-    commands.add(tick(std::move(start), std::move(lookup)));
-  } else {
-    // Even at capacity, expire fragments and retry durable refusals.
-    // PartnerLog owns accepted work. Drop just the redundant observer
-    // on the next loop turn if it joined a still-busy scan.
-    commands.add(partner.tick(uint64_t(monotonicTimeMs())).exclusiveJoin(kj::evalLater([] {})));
-  }
+  commands.add(tick(std::move(start), std::move(lookup)));
 }
 
 kj::Promise<void> LocalPartner::inventory(const SessionStart& start, const Lookup& lookup,
     std::vector<kj::Own<void>>& scopes) {
-  checking = true;
-  KJ_DEFER(checking = false);
-  // This cursor is local and ordered by namespace. Include fully trimmed
-  // rows so that a deletion found after a crash also retires the roster.
-  constexpr unsigned pageSize = 32;
   std::vector<std::string> names;
-  std::string cursor;
-  do {
-    KJ_REQUIRE(start.current() && log.holdsDataEpoch(start.local.nodeEpoch));
-    auto page = recover({}, cursor, pageSize);
-    KJ_REQUIRE(page.next.empty() || page.next > cursor, "stalled partner inventory");
-    for (auto& row: page.positions) {
-      auto& id = row.durable.database.object.namespaceId;
-      if (names.empty() || names.back() != id) names.push_back(std::move(id));
-    }
-    cursor = std::move(page.next);
-    if (!cursor.empty()) co_await kj::evalLater([] {});
-  } while (!cursor.empty());
+  {
+    // Only the local cursor needs serialization. A pending CONTROL
+    // lookup reserves its own namespace, never the next pass.
+    scanning = true;
+    KJ_DEFER(scanning = false);
+    // This cursor is local and ordered by namespace. Include fully trimmed
+    // rows so that a deletion found after a crash also retires the roster.
+    std::string cursor;
+    do {
+      KJ_REQUIRE(start.current() && log.holdsDataEpoch(start.local.nodeEpoch));
+      auto page = recover({}, cursor, INVENTORY_PAGE);
+      KJ_REQUIRE(page.next.empty() || page.next > cursor, "stalled partner inventory");
+      for (auto& row: page.positions) {
+        auto& id = row.durable.database.object.namespaceId;
+        if (names.empty() || names.back() != id) names.push_back(std::move(id));
+      }
+      cursor = std::move(page.next);
+      if (!cursor.empty()) co_await kj::evalLater([] {});
+    } while (!cursor.empty());
+  }
 
   // One namespace usually covers many rows. Limit outstanding CONTROL
   // reads to a page, but let a free reader continue beyond a stalled id.
   size_t next = 0;
   std::exception_ptr failure;
   auto read = [&]() -> kj::Promise<void> {
-    while (next < names.size()) {
+    while (next < names.size() && checking.size() < INVENTORY_PAGE) {
       auto& id = names[next++];
+      if (!checking.insert(id).second) continue;
+      KJ_DEFER(checking.erase(id));
       KJ_REQUIRE(start.current() && log.holdsDataEpoch(start.local.nodeEpoch));
       try {
         auto registered = co_await lookup(start, id);
@@ -75,19 +70,21 @@ kj::Promise<void> LocalPartner::inventory(const SessionStart& start, const Looku
     }
   };
   kj::Vector<kj::Promise<void>> reads;
-  for (size_t i = 0; i < pageSize && i < names.size(); ++i) reads.add(read());
+  // Budget all overlapping rounds together. A reader either finishes
+  // or owns exactly one entry while suspended. It takes its next entry
+  // on the same loop turn that frees the previous one.
+  auto available = INVENTORY_PAGE - checking.size();
+  for (size_t i = 0; i < available && i < names.size(); ++i) reads.add(read());
   co_await kj::joinPromises(reads.releaseAsArray());
   if (failure) std::rethrow_exception(failure);
 }
 
 kj::Promise<void> LocalPartner::tick(SessionStart start, Lookup lookup) {
-  ++pulses;
-  KJ_DEFER(--pulses);
   // A later timer can run the journal with the proofs already obtained
   // even if a different registration is still outstanding on CONTROL.
   std::vector<kj::Own<void>> scopes;
   std::exception_ptr failure;
-  if (!checking) {
+  if (!scanning && checking.size() < INVENTORY_PAGE) {
     try {
       co_await inventory(start, lookup, scopes);
     } catch (...) {
@@ -95,6 +92,16 @@ kj::Promise<void> LocalPartner::tick(SessionStart start, Lookup lookup) {
     }
   }
   KJ_REQUIRE(start.current() && log.holdsDataEpoch(start.local.nodeEpoch));
+  // Suspended metadata reads have their own bound. Counting those as
+  // uploads could starve the last free reader of an independent retry.
+  if (pulses > PartnerLimits{}.recoveryUploads) {
+    // The journal owns accepted work. Drop only this redundant observer.
+    co_await partner.tick(uint64_t(monotonicTimeMs())).exclusiveJoin(kj::evalLater([] {}));
+    if (failure) std::rethrow_exception(failure);
+    co_return;
+  }
+  ++pulses;
+  KJ_DEFER(--pulses);
   try {
     co_await partner.tick(uint64_t(monotonicTimeMs()));
   } catch (...) {

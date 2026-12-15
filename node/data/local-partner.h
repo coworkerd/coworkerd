@@ -6,6 +6,8 @@
 #include "partner-publication.h"
 #include "state/namespaces.h"
 
+#include <set>
+
 namespace coworkerd {
 class DurableLog;
 
@@ -86,7 +88,9 @@ private:
   PartnerFacetReads<ObjectStore> marks;
   std::map<std::string, Active, std::less<>> active;
   std::shared_ptr<NamespaceRevocations> revocations;
-  bool checking = false;
+  static constexpr size_t INVENTORY_PAGE = 32;
+  bool scanning = false;
+  std::set<std::string> checking;
   size_t pulses = 0;
   PartnerLog partner;
 

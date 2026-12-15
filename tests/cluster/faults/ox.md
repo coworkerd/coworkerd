@@ -45,8 +45,11 @@ Pass `autonomous: true` to `oxTakeover` on its own fresh bucket. Leave
 case. No peer connects and no candidate asks it to finish. A timer scans
 the local inventory, including names whose only remaining evidence is a
 trimmed row. The control loop checks the bucket marker and the exact
-namespace registration and deletion mark. The partner can then publish
-both missing logs with their alarm hints.
+namespace registration and deletion mark. A trimmed row keeps a second
+namespace in the inventory. Its first lookup stays pending while the
+registration read for the two live roots fails once. The fixture requires
+a fresh lookup, successful deletion checks and both missing logs and
+hints before releasing that pending read. No timer may duplicate it.
 
 The fixture reads the objects through a separate store connection and
 stops the loop. On disk it checks both checksums, both page sizes and
@@ -55,8 +58,12 @@ or owner notice. A new loop then accepts a real finish request, loses its
 last answer page and retries after another restart. It must still list
 both databases and pass the listing and SQL checks above.
 
-The directory test holds one registration lookup across two inventory
-pages. It verifies that an independent deletion mark and an exact miss
+The directory test holds 31 registration reads across multiple passes.
+The inventory admits up to 32 concurrent checks across all passes, one
+page of distinct names. A node holding just a few namespaces normally
+uses one check per namespace even if its journal spans many pages.
+The last reader must retry a transient failure without duplicating
+any of the 31 blocked reads. An independent mark and a confirmed miss
 reclaim their records. A failed marker, a failed deletion check and a
 registration for another namespace cannot authorize reclamation.
 
