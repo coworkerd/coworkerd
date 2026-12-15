@@ -27,6 +27,24 @@ struct OpenedDatabase {
   uint32_t pageSize, pageCount;  // no history: 0, 0. Use the configured initial size.
 };
 
+// Independently retained evidence of a previously verified file. Keep
+// the LIST validator with the verified endpoint, never derive its page
+// size or checksum from the local position being tested.
+struct VerifiedEndpoint {
+  FileKey key;
+  std::string etag;
+  uint64_t bytes, checksum;
+  uint32_t pageSize, pageCount;
+};
+struct LocalCheckpoint {
+  LocalPosition position;
+  std::optional<VerifiedEndpoint> endpoint;
+};
+struct PinnedImage {
+  uint32_t pageSize, pageCount;
+  ltx::Pages pages;  // stable, in page order, omitting the lock page
+};
+
 enum class FacetOpening;
 // One checked bucket and grant. The adapter checks the original grant again
 // at dispatch, including after queueing. LIST returns full keys in order.
@@ -58,21 +76,44 @@ public:
   virtual void rememberCut(File) = 0;
   virtual void acknowledgeCut(File) = 0;
   virtual std::optional<File> answeredCut() const = 0;
-  virtual std::optional<LocalPosition> recorded() = 0;
-  virtual bool truncateAndVerify(LocalPosition) = 0;
+  // Apply durable exclusions before returning a candidate. No evidence,
+  // an unsafe tail or a failed exclusive reopen returns nullopt. Pin the
+  // *recovered* image through the last page callback, never a sidecar.
+  virtual std::optional<LocalCheckpoint> recorded() = 0;
+  virtual std::optional<PinnedImage> truncateAndVerify(LocalPosition) = 0;
   // Only stage unpublished bytes. Discard them on cancellation or failure.
   // A full replacement supplies all non-lock pages. Clear the lock page
   // and truncate the image to the exact length in finishFile().
   virtual void reset() = 0;
   virtual void stagePage(uint32_t number, std::string_view bytes) = 0;
   virtual void finishFile(uint32_t pageSize, uint32_t pageCount) = 0;
-  virtual void save(LocalPosition) = 0;
+  // Flush the staged image before atomically publishing its position.
+  // A cancelled/failed checkpoint must never install a later position.
+  virtual kj::Promise<void> checkpoint() = 0;
+  virtual void save(LocalCheckpoint, ltx::Sidecar) = 0;
+  virtual void evict() = 0;  // image only, keep ownership and pending cuts
+  bool openingNow() const { return !opening.expired(); }
   virtual void serve() = 0;
 
 private:
   friend struct Opening;
   std::weak_ptr<Opening> opening;
 };
+
+// Take the cache inventory and evict synchronously on the same loop.
+// No idle time while pinned by a session, checkpoint or pending write.
+// published must prove the exact last change including its term.
+struct CachedDatabase {
+  LocalDatabase& local;
+  uint64_t bytes;
+  std::optional<uint64_t> idleSinceMs;
+  LocalPosition last;
+  std::optional<LocalPosition> published;
+};
+// Drop expired images first, then least recently used clean images under
+// pressure. Return remaining bytes, possibly above budget if all are busy.
+uint64_t evictDatabases(std::span<const CachedDatabase>, uint64_t nowMs, uint64_t idleMs,
+    uint64_t budgetBytes);
 
 // Check cluster identity and obtain OPEN before entry. Borrow dependencies
 // through the last waiter. Concurrent requests and alarms share the first

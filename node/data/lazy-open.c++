@@ -160,6 +160,61 @@ struct Image {
   std::vector<uint64_t> slots;
   uint64_t through = 0, checksum = 0;
 
+  // A retained checksum or a matching number alone is not evidence of
+  // membership. Require the exact verified endpoint and its immutable
+  // listing identity. A different merge/snapshot can force a full replay.
+  bool recover(const ReadPlan& plan, const std::vector<ListedObject>& listing) {
+    if (a.handoff != Handoff::PROCESS_RESTART) return false;
+    auto record = a.local.recorded();
+    if (!record) return false;
+    const auto& [position, endpoint] = *record;
+    if (!position.term.generation || !position.term.number || position.term > a.term ||
+        position.through > plan.through) return false;
+    if (position.through) {
+      if (!endpoint || endpoint->key.database != a.db || endpoint->etag.empty()) return false;
+      auto& file = endpoint->key.file;
+      if (file.term != position.term || file.end != position.through ||
+          endpoint->checksum != position.checksum ||
+          (plan.snapshot != file && std::ranges::find(plan.logs, file) == plan.logs.end())) return false;
+      auto name = key(endpoint->key);
+      auto item = std::ranges::lower_bound(listing, name, {}, &ListedObject::key);
+      if (item == listing.end() || item->key != name || item->etag != endpoint->etag ||
+          !item->size || item->size != endpoint->bytes) return false;
+    } else if (endpoint || position.checksum) {
+      return false;
+    }
+    auto pin = a.local.truncateAndVerify(position);
+    if (!pin || !pin->pages) return false;
+    if (endpoint) {
+      if (pin->pageSize != endpoint->pageSize || pin->pageCount != endpoint->pageCount ||
+          pin->pageSize < 512 || pin->pageSize > 65536 || !std::has_single_bit(pin->pageSize))
+        return false;
+    } else if (pin->pageCount) return false;
+
+    // Rebuild every slot from the pin. A sidecar written before a swap
+    // can have the right total and the wrong checksum for both pages.
+    std::vector<uint64_t> rebuilt;
+    auto lock = endpoint ? 0x40000000u / pin->pageSize + 1 : 0;
+    bool complete = true;
+    pin->pages([&](uint32_t n, std::string_view bytes) {
+      if (rebuilt.size() + 1 == lock) rebuilt.push_back(0);
+      if (!complete || n != rebuilt.size() + 1 || n > pin->pageCount ||
+          bytes.size() != pin->pageSize) {
+        complete = false;
+        return;
+      }
+      rebuilt.push_back(a.sums.pageChecksum(n, bytes));
+    });
+    if (pin->pageCount == lock && rebuilt.size() + 1 == lock) rebuilt.push_back(0);
+    if (!complete || rebuilt.size() != pin->pageCount) return false;
+    if (endpoint && a.sums.databaseChecksum(pin->pageSize, rebuilt) != position.checksum) return false;
+    slots = std::move(rebuilt);
+    size = endpoint ? pin->pageSize : 0;
+    through = position.through;
+    checksum = position.checksum;
+    return true;
+  }
+
   kj::Promise<void> apply(const File& file, const ListedObject& item) {
     uint32_t width = 0, last = 0;
     size_t changed = 0;
@@ -211,7 +266,8 @@ kj::Promise<OpenedDatabase> Attempt::run() const {
   live();
   auto& plan = directory.plan;
   Image image{*this};
-  if (install) local.reset();
+  if (install && !image.recover(plan, directory.objects)) local.reset();
+  live();
   auto entry = [&](const File& file) -> const ListedObject& {
     auto name = key(FileKey{db, file});
     auto it = std::ranges::lower_bound(directory.objects, name, {}, &ListedObject::key);
@@ -219,25 +275,55 @@ kj::Promise<OpenedDatabase> Attempt::run() const {
     return *it;
   };
   std::vector<ListedObject> logs;
-  if (plan.snapshot) co_await image.apply(*plan.snapshot, entry(*plan.snapshot));
+  if (plan.snapshot && plan.snapshot->end > image.through)
+    co_await image.apply(*plan.snapshot, entry(*plan.snapshot));
   for (const auto& log : plan.logs) {
     logs.push_back(entry(log));
-    co_await image.apply(log, logs.back());
+    if (log.end > image.through) co_await image.apply(log, logs.back());
   }
   KJ_REQUIRE(image.through == plan.through, "incomplete replay");
+  live();
+  if (install) co_await local.checkpoint();
   co_await authority();
   LocalPosition position{term, image.through, image.checksum};
+  auto count = uint32_t(image.slots.size());
   if (install) {
-    local.save(position);
+    LocalCheckpoint saved{position, {}};
+    if (plan.through) {
+      const auto& end = plan.logs.empty() ? *plan.snapshot : plan.logs.back();
+      const auto& item = entry(end);
+      saved.position.term = end.term;
+      saved.endpoint = VerifiedEndpoint{{db, end}, item.etag, item.size, image.checksum, image.size, count};
+    }
+    local.save(std::move(saved), {image.size, std::move(image.slots)});
     live();
     install(logs, plan);
     live();
     local.serve();
   }
-  co_return OpenedDatabase{position, cut, image.size, uint32_t(image.slots.size())};
+  co_return OpenedDatabase{position, cut, image.size, count};
 }
 
 }  // namespace
+
+uint64_t evictDatabases(std::span<const CachedDatabase> entries, uint64_t now, uint64_t idle,
+    uint64_t budget) {
+  uint64_t total = 0;
+  std::vector<const CachedDatabase*> candidates;
+  for (const auto& entry : entries) {
+    KJ_REQUIRE(entry.bytes <= UINT64_MAX - total, "cache size overflow");
+    total += entry.bytes;
+    if (entry.idleSinceMs && *entry.idleSinceMs <= now && entry.published == entry.last &&
+        !entry.local.openingNow()) candidates.push_back(&entry);
+  }
+  std::ranges::sort(candidates, {}, &CachedDatabase::idleSinceMs);
+  for (const auto* entry : candidates) {
+    if (total <= budget && now - *entry->idleSinceMs < idle) break;
+    entry->local.evict();
+    total -= entry->bytes;
+  }
+  return total;
+}
 
 // The last waiter cancels the operation. The holder, not the promise,
 // remembers the dispatched cut. Failed opens never poison later attempts.
