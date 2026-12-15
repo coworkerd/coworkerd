@@ -240,15 +240,21 @@ test('a refused final write cannot advance even an internally consistent recover
   assert.throws(() => check(events, { ...match, refusal }), /refused write uploaded/);
   assert.throws(() => check(events, { ...fixture, refusal: { ...refusal, pages: [b, a] } }), /confirmed pages/);
   const replace = (op, detail) => change(events, op, e => ({ ...e, detail: { ...e.detail, ...detail } }));
-  assert.throws(() => check(replace('seed', { outcome: 'NOT_CONFIRMED' })), /unconfirmed seed/);
   // Losing a confirmed commit is wrong even when it rewrote identical pages.
   assert.throws(() => check(replace('seed', { through: 2n })), /confirmed position changed/);
-  assert.throws(() => check(replace('attempt', { outcome: 'NOT_CONFIRMED' })), /no definite refusal/);
-  assert.throws(() => check(replace('attempt', { database: 'sibling' })), /setup database/);
-  assert.throws(() => check(change(events, 'attempt', e => ({ ...e, action: 'observe' }))), /setup receipt/);
-  for (const [field, value] of [['case', 'other'], ['node', 'node-2']]) {
-    assert.throws(() => check(change(events, 'attempt', e =>
-      ({ ...e, step: { ...e.step, [field]: value } }))), /setup case|setup node/);
+  for (const outcome of ['REFUSED', 'NOT_CONFIRMED', 'TIMEOUT']) {
+    assert.throws(() => check(replace('seed', { outcome })), /unconfirmed seed/);
+  }
+  for (const outcome of ['CONFIRMED', 'NOT_CONFIRMED', 'TIMEOUT']) {
+    assert.throws(() => check(replace('attempt', { outcome })), /no definite refusal/);
+  }
+  for (const op of ['seed', 'attempt']) {
+    assert.throws(() => check(replace(op, { database: 'sibling' })), /setup database/);
+    assert.throws(() => check(change(events, op, e => ({ ...e, action: 'observe' }))), /setup receipt/);
+    for (const [field, value] of [['case', 'other'], ['node', 'node-2']]) {
+      assert.throws(() => check(change(events, op, e =>
+        ({ ...e, step: { ...e.step, [field]: value } }))), /setup case|setup node/);
+    }
   }
   for (const sequence of [1, 99]) {
     assert.throws(() => check(change(events, 'attempt', e => ({ ...e, sequence }))), /must precede/);
