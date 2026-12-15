@@ -187,19 +187,27 @@ directory with the kind as a name prefix. At each size it times creating one mor
 `objects/`. The `tenants` series writes 1,000,000 and 3,000,000 tenants with `tenant-ids/<id>`,
 `tenants/<id>/manifest/<revision>` and `tenants/<id>/current`, and a `.deleted` mark beside every tenth flat
 entry. It times a GET of a flat entry, deleting one tenant's directory by prefix, and up to `--pages` pages of
-1,000 flat entries. Each timed step sends one request at a time, `--samples` times; the report gives the median
-and the maximum. At each size the report also gives the fill rate, the store's memory, and the bytes and inodes
-its file system gained.
+1,000 flat entries. Each timed step sends one request at a time, up to `--samples` times (pages: only pages of
+exactly 1,000 entries count); the report gives the median, the maximum and the number of samples. Every sample
+leaves the store with the names it had: the extra database is deleted again and a deleted unit is written
+again. At each size the report also gives the fill rate, the store's memory, and the bytes and inodes its file
+system gained.
 
 A series stops when a step's median exceeds ten times its median at the first size, when the store refuses a
-request (a write is sent again up to five times first) or loses an acknowledged write, when the store's file
-system would fill within the next chunk, or at `--deadline-minutes`. The fill runs in chunks of `--chunk` units
-with `--concurrency` requests in flight; `report.md` and `report.json` in the `--out` directory are rewritten
-after every chunk, so a stopped run keeps what it measured. SeaweedFS runs with the bundled entrypoint and
-server flags of `docker/docker-compose.yml` (without the gRPC certificates); RustFS runs as one server with one
-drive, with the image of the storage acceptance run. The containers, network and volumes are removed at the end
-unless `--keep` is given; `--data` puts the store's files in a host directory (a path with a slash) or an
-existing volume instead.
+request (a write refused with 429, 5xx or no reply is sent again up to five times first), when it answers
+wrongly (a unit that does not list exactly its names before or after a timed step, a name still listed after
+its deletion, other bytes read back, a repeated continuation token, names out of byte order, or a complete
+listing of the flat prefix with another count), when the store's file system would fill within the next chunk
+or has filled, or at `--deadline-minutes`, which also stops a chunk in progress. Every reason found is
+reported; a refused write reports the complete units and the objects written in incomplete ones. The fill runs
+in chunks of `--chunk` units (the first one of at most 1,000, to learn the pace and the bytes per unit) with
+`--concurrency` requests in flight; `report.md` and `report.json` in the `--out` directory are replaced after
+every chunk, so a stopped run keeps what it measured. SeaweedFS runs with the bundled entrypoint and server
+flags of `docker/docker-compose.yml` (without the gRPC certificates); RustFS runs as one server with one drive,
+with the image of the storage acceptance run. The store starts on an empty data directory and an empty bucket,
+and the run refuses anything else. The containers, network and volumes are removed at the end unless `--keep`
+is given; `--data` puts the store's files in an empty host directory (a path with a slash) or an existing,
+empty volume instead.
 
 The full series writes up to 18 million objects. Run it on a dedicated runner with the manual **Bucket fill**
 workflow, one dispatch per store, series and layout. It removes preinstalled toolchains, gives the store an XFS

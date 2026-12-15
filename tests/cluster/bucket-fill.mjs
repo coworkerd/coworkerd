@@ -2,7 +2,7 @@
 // the two layouts of a database's files, on the bundled SeaweedFS and on RustFS. See the README's "Bucket fill".
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { mkdir, rename, writeFile } from 'node:fs/promises';
 import { cpus, platform, release, totalmem } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -44,31 +44,116 @@ export function parseDisk(text) {
   return disk;
 }
 
+export const diskReserve = { bytes: 2 * 1024 ** 3, inodes: 200_000 };
+
 // How many more units fit on the store's file system, judged from what the units written so far took. A run
-// keeps a reserve, so that a full disk stops the series as the runner's limit rather than as a store failure.
-export function unitsThatFit(disk, baseline, filled, reserve = { bytes: 2 * 1024 ** 3, inodes: 200_000 }) {
-  if (!filled) return Infinity;
-  const perUnit = { bytes: (disk.usedBytes - baseline.usedBytes) / filled,
-    inodes: (disk.usedInodes - baseline.usedInodes) / filled };
+// keeps a reserve, so that a full disk stops the series as the runner's limit rather than as a store failure;
+// below the reserve nothing fits, also before the first unit.
+export function unitsThatFit(disk, baseline, filled, reserve = diskReserve) {
   const room = name => {
-    const free = name === 'bytes' ? disk.freeBytes : disk.freeInodes;
-    if (perUnit[name] <= 0 || !Number.isFinite(free)) return Infinity;
-    return Math.max(0, Math.floor((free - reserve[name]) / (perUnit[name] * 1.25)));
+    const [free, used, start] = name === 'bytes' ? [disk.freeBytes, disk.usedBytes, baseline.usedBytes]
+      : [disk.freeInodes, disk.usedInodes, baseline.usedInodes];
+    if (name === 'inodes' && !disk.totalInodes) return Infinity;
+    if (free < reserve[name]) return 0;
+    const perUnit = filled ? (used - start) / filled : 0;
+    return perUnit > 0 ? Math.floor((free - reserve[name]) / (perUnit * 1.25)) : Infinity;
   };
   return Math.min(room('bytes'), room('inodes'));
 }
 
 // The next chunk: at most `chunk` units, and no more than fit on the disk or, at the last chunk's pace with a
-// fifth to spare, in the time left. `stop` names the limit that cut it short.
-export function planChunk({ filled, target, chunk, room = Infinity, secondsLeft = Infinity, lastChunk }) {
-  let count = Math.min(chunk, target - filled), stop;
+// fifth to spare, in the time left. Before any chunk has shown the pace and the bytes per unit, at most
+// `firstChunk`. `stop` names the limit that cut it short.
+export function planChunk({ filled, target, chunk, room = Infinity, secondsLeft = Infinity, lastChunk,
+  firstChunk = 1000 }) {
+  const paced = lastChunk && lastChunk.to > lastChunk.from;
+  let count = Math.min(chunk, target - filled, paced ? Infinity : firstChunk), stop;
   if (room < count) [count, stop] = [room, 'disk'];
-  if (lastChunk && Number.isFinite(secondsLeft)) {
+  if (secondsLeft <= 0) [count, stop] = [0, 'time'];
+  else if (paced && Number.isFinite(secondsLeft)) {
     const secondsPerUnit = lastChunk.seconds / (lastChunk.to - lastChunk.from);
-    const left = Math.max(0, Math.floor(secondsLeft / (secondsPerUnit * 1.2)));
+    const left = Math.floor(secondsLeft / (secondsPerUnit * 1.2));
     if (left < count) [count, stop] = [left, 'time'];
   }
   return { count, stop };
+}
+
+const listed = (items, most = 5) => items.slice(0, most).join('; ') +
+  (items.length > most ? `; and ${items.length - most} more` : '');
+
+// Fills to each size in chunks, measures it, and stops at the first size where the store refused a request,
+// answered wrongly or took ten times as long as at the first size, or where the disk or the time ran out. Every
+// reason found is kept. `client(action, options)` runs a command of the client, `usage()` measures the store and
+// `save()` writes the report, which happens after every chunk before anything else is measured.
+export async function runSeries({ report, settings, sizes, chunk, concurrency, samples, pages, deadline, deadlineText,
+  client, usage, save, clock = Date.now, log = () => {} }) {
+  const { series, layout } = report;
+  const unit = settings.unit;
+  const timeUp = `the time budget of ${deadlineText} minutes ran out`;
+  let filled = 0, first;
+  for (const target of sizes) {
+    const step = { size: target, written: 0, fillSeconds: 0, retries: 0, chunks: 0 };
+    const reasons = [];
+    while (filled < target && !reasons.length) {
+      const plan = planChunk({ filled, target, chunk, lastChunk: report.lastChunk,
+        room: unitsThatFit((await usage()).disk, report.baseline.disk, filled),
+        secondsLeft: deadline ? (deadline - clock()) / 1000 : Infinity });
+      if (plan.stop === 'disk') {
+        reasons.push('the store\'s file system is nearly full (the runner\'s disk, not a store failure)');
+      }
+      if (plan.stop === 'time') reasons.push(timeUp);
+      if (!plan.count) break;
+      const result = await client('fill', { series, layout, from: filled, to: filled + plan.count, concurrency,
+        stopAt: deadline || undefined });
+      report.lastChunk = { from: result.from, to: result.to, seconds: result.seconds };
+      step.written += result.objects;
+      step.fillSeconds += result.seconds;
+      step.retries += result.retries;
+      step.firstRetry ??= result.firstRetry;
+      step.chunks++;
+      log(`${unit}s ${result.from}..${result.to}: ${result.objects} objects in ${result.seconds.toFixed(1)} s, ` +
+        `${result.retries} retried${result.failure ? `, refused: ${result.failure.error}` : ''}`);
+      if (result.failure) {
+        const { error, attempts } = result.failure;
+        report.stop = { size: filled + result.completed, incomplete: result.incomplete,
+          partialObjects: result.partialObjects,
+          reasons: [`the store refused a write (${error}) at attempt ${attempts}${attempts > 1 ? ' of 6' : ''}`] };
+        await save();
+        // A refusal on a full file system is the runner's limit; the usage at the stop says which it was.
+        report.stop.usage = await usage().catch(failure => ({ error: failure.message }));
+        if (report.stop.usage.disk && !unitsThatFit(report.stop.usage.disk, report.baseline.disk, 0)) {
+          report.stop.reasons.unshift('the store\'s file system filled (the runner\'s disk, not a store failure)');
+        }
+        await save();
+        return;
+      }
+      filled = result.to;
+      if (result.timeUp) reasons.push(timeUp);
+      await save();
+    }
+    if (!step.written) {
+      if (reasons.length) report.stop = { size: filled, reasons };
+      await save();
+      return;
+    }
+    step.size = filled;
+    step.objects = settings.objects(filled);
+    step.usage = await usage();
+    const measured = await client('probe', { series, layout, size: filled, samples, pages });
+    Object.assign(step, { times: measured.times, wrong: measured.wrong, refused: measured.refused });
+    report.steps.push(step);
+    first ??= step.times;
+    if (measured.refused) reasons.push(`the store refused a timed request (${measured.refused})`);
+    if (measured.wrong.length) reasons.push(`the store answered wrongly: ${listed(measured.wrong)}`);
+    const slow = slowSteps(first, step.times);
+    if (slow.length) {
+      reasons.push(`${slow.map(name => settings.steps[name]).join(', ')} took more than ten times as long as at ` +
+        'the first size');
+    }
+    if (reasons.length) report.stop = { size: filled, reasons };
+    await save();
+    if (reasons.length) return;
+  }
 }
 
 const number = value => Math.round(value).toLocaleString('en-US');
@@ -91,8 +176,9 @@ export function renderReport(report) {
     `- Store file system: ${report.baseline ? `${report.baseline.disk.type}, ${size(report.baseline.disk.totalBytes)}, ` +
       `${size(report.baseline.disk.freeBytes)} and ${number(report.baseline.disk.freeInodes)} inodes free at the start`
       : 'not measured'}`,
-    `- Fill: ${report.concurrency} requests in flight; timed steps: ${report.samples} samples each, one request at a ` +
-      'time, median / max in milliseconds',
+    `- Fill: ${report.concurrency} requests in flight. Timed steps: one request at a time, up to ${report.samples} ` +
+      `samples each and up to ${report.pages} pages of the flat prefix; cells give median / max in milliseconds ` +
+      'and the sample count',
     '',
     `| ${settings.unit[0].toUpperCase() + settings.unit.slice(1)}s | Objects | Fill rate (objects/s) | Retried PUTs | ` +
       names.map(name => `${settings.steps[name]} (ms)`).join(' | ') +
@@ -105,13 +191,15 @@ export function renderReport(report) {
     const inodes = disk && step.usage.disk.usedInodes - report.baseline.disk.usedInodes;
     lines.push(`| ${number(step.size)} | ${number(step.objects)} | ${number(step.written / step.fillSeconds)} | ` +
       `${number(step.retries)} | ${names.map(name => step.times?.[name]
-        ? `${ms(step.times[name].median)} / ${ms(step.times[name].max)}` : '').join(' | ')} | ` +
+        ? `${ms(step.times[name].median)} / ${ms(step.times[name].max)} (${step.times[name].n})` : '').join(' | ')} | ` +
       `${step.usage?.memoryBytes === undefined ? '' : size(step.usage.memoryBytes)} | ` +
       `${disk ? `${size(bytes)} (${size(bytes / step.size)})` : ''} | ` +
       `${disk ? `${number(inodes)} (${(inodes / step.size).toFixed(1)})` : ''} |`);
   }
-  lines.push('', report.stop ? `Stopped at ${number(report.stop.size)} ${settings.unit}s: ${report.stop.reason}`
-    : report.finished ? 'Completed every size.' : 'Running.');
+  const stop = report.stop;
+  lines.push('', stop ? `Stopped at ${number(stop.size)} complete ${settings.unit}s` + (stop.incomplete
+    ? ` (${number(stop.incomplete)} more incomplete, with ${number(stop.partialObjects)} objects written)` : '') +
+    `: ${stop.reasons.join('; ')}.` : report.finished ? 'Completed every size.' : 'Running.');
   return lines.join('\n') + '\n';
 }
 
@@ -171,11 +259,14 @@ async function main() {
   const report = {
     store: values.store, image, layout: values.layout, series: values.series, sizes, concurrency, samples, pages,
     command: ['node', 'tests/cluster/bucket-fill.mjs', ...process.argv.slice(2)].join(' '),
-    started: new Date(started).toISOString(), machine: await machine(engine), steps: [], chunks: [],
+    started: new Date(started).toISOString(), machine: await machine(engine), steps: [],
   };
   const save = async () => {
-    await writeFile(join(out, 'report.json'), JSON.stringify(report, null, 2) + '\n');
-    await writeFile(join(out, 'report.md'), renderReport(report));
+    // Written beside and renamed, so an interrupted run leaves the last complete report.
+    for (const [file, text] of [['report.json', JSON.stringify(report, null, 2) + '\n'], ['report.md', renderReport(report)]]) {
+      await writeFile(join(out, file + '.part'), text);
+      await rename(join(out, file + '.part'), join(out, file));
+    }
   };
   const client = async (action, options) => {
     const output = await command(['run', '--rm', ...labels, '--network', name, '--user', '10001:10001',
@@ -201,8 +292,11 @@ async function main() {
     }
     const store = ['run', '-d', ...labels, '--name', `${name}-store`, '--network', name, '--network-alias', 'storage',
       '--user', '10001:10001', '--init', '-v', `${data}:/data`];
-    // The store runs as user 10001, as in docker/docker-compose.yml, and owns its data directory.
-    let prepare = 'chown -R 10001:10001 /data && chmod 0700 /data';
+    // The series counts every name it finds, so the store starts on an empty, dedicated data directory: a new
+    // volume holds only the empty filerldb2 directory that the SeaweedFS image puts in at the first mount. The
+    // store runs as user 10001, as in docker/docker-compose.yml, and owns it.
+    let prepare = 'used=$(find /data -mindepth 1 ! -path /data/filerldb2 | head -n 1); if [ -n "$used" ]; then ' +
+      'echo "the data directory is not empty: $used" >&2; exit 3; fi; chown -R 10001:10001 /data && chmod 0700 /data';
     const mounts = ['-v', `${data}:/data`];
     const config = `${name}-config`;
     if (values.store === 'seaweedfs') {
@@ -232,56 +326,9 @@ async function main() {
     report.baseline = await usage();
     await save();
 
-    let filled = 0, first;
-    for (const target of sizes) {
-      const step = { size: target, written: 0, fillSeconds: 0, retries: 0 };
-      let stop;
-      while (filled < target && !stop) {
-        const plan = planChunk({ filled, target, chunk, lastChunk: report.chunks.at(-1),
-          room: filled ? unitsThatFit((await usage()).disk, report.baseline.disk, filled) : Infinity,
-          secondsLeft: deadline ? (deadline - Date.now()) / 1000 : Infinity });
-        const count = plan.count;
-        if (plan.stop === 'disk') {
-          stop = 'the store\'s file system is nearly full (the runner\'s disk, not a store failure)';
-        }
-        if (plan.stop === 'time') stop = `the time budget of ${values['deadline-minutes']} minutes ran out`;
-        if (!count) break;
-        const result = await client('fill', { series: values.series, layout: values.layout, from: filled,
-          to: filled + count, concurrency });
-        report.chunks.push(result);
-        step.written += result.objects;
-        step.fillSeconds += result.seconds;
-        step.retries += result.retries;
-        step.firstRetry ??= result.firstRetry;
-        if (result.failure) {
-          stop = `the store refused a write after five retries (${result.failure.error})`;
-          break;
-        }
-        filled += count;
-        await save();
-      }
-      if (!step.written) {
-        if (stop) report.stop = { size: filled, reason: stop };
-        break;
-      }
-      step.size = filled;
-      step.objects = settings.objects(filled);
-      step.usage = await usage();
-      const measured = await client('probe', { series: values.series, layout: values.layout, size: filled, samples,
-        pages, concurrency: 1 });
-      step.times = measured.times;
-      step.lost = measured.lost;
-      report.steps.push(step);
-      first ??= step.times;
-      const slow = slowSteps(first, step.times);
-      if (measured.refused) stop ??= `the store refused a timed request (${measured.refused})`;
-      if (measured.lost.length) stop ??= `the store lost acknowledged writes: ${measured.lost.join('; ')}`;
-      if (slow.length) stop ??= `${slow.map(key => settings.steps[key]).join(', ')} took more than ten times ` +
-        'as long as at the first size';
-      if (stop) report.stop = { size: filled, reason: stop };
-      await save();
-      if (stop) break;
-    }
+    await runSeries({ report, settings, sizes, chunk, concurrency, samples, pages, deadline,
+      deadlineText: values['deadline-minutes'], client, usage, save,
+      log: line => process.stderr.write(`[bucket-fill] ${line}\n`) });
     report.finished = new Date().toISOString();
     await save();
     process.stdout.write(renderReport(report));
