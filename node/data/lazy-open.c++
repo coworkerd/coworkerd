@@ -5,6 +5,8 @@
 
 #include <algorithm>
 #include <bit>
+#include <cstdio>
+#include <cstring>
 #include <utility>
 
 namespace coworkerd::data {
@@ -13,6 +15,69 @@ namespace {
 struct Directory {
   ReadPlan plan;
   std::vector<ListedObject> objects;
+};
+
+void capacity(bool ok, const char* why) {
+  if (!ok) kj::throwFatalException(storageFailure(kj::Exception::Type::OVERLOADED, kj::str(why)));
+}
+
+// Keep one small block of a listing in memory. Larger captures spill to
+// anonymous temporary storage, closed even on cancellation. Never fetch
+// another listing for a repeat pass or substitute a later page clock.
+class Capture {
+  struct Record {
+    size_t name, tag;
+    uint64_t size, modified, date;
+  };
+  static constexpr size_t BLOCK = 512 * 1024;
+  std::string block;
+  std::unique_ptr<std::FILE, decltype(&std::fclose)> file{nullptr, std::fclose};
+  size_t blocks = 0;
+
+public:
+  void add(std::string_view name, const ListedObject& item) {
+    if (block.size() >= BLOCK) {
+      if (!file) file.reset(std::tmpfile());
+      size_t bytes = block.size();
+      capacity(file && std::fwrite(&bytes, sizeof(bytes), 1, file.get()) == 1 &&
+          std::fwrite(block.data(), 1, bytes, file.get()) == bytes, "cannot spool database listing");
+      ++blocks;
+      block.clear();
+    }
+    Record r{name.size(), item.etag.size(), item.size, item.lastModifiedUnixMs, item.pageDateUnixMs};
+    block.append(reinterpret_cast<const char*>(&r), sizeof(r));
+    block.append(name);
+    block.append(item.etag);
+  }
+
+  template <typename Live, typename Visit>
+  kj::Promise<void> each(Live live, Visit visit) {
+    if (file) capacity(::fseeko(file.get(), 0, SEEK_SET) == 0, "cannot rewind database listing");
+    std::string scratch;
+    for (size_t i = 0; i <= blocks; ++i) {
+      std::string_view bytes = block;
+      if (i < blocks) {
+        size_t size;
+        capacity(std::fread(&size, sizeof(size), 1, file.get()) == 1, "missing listing block");
+        scratch.resize(size);
+        capacity(std::fread(scratch.data(), 1, size, file.get()) == size, "short listing block");
+        bytes = scratch;
+      }
+      while (!bytes.empty()) {
+        Record r;
+        capacity(bytes.size() >= sizeof(r), "short listing record");
+        std::memcpy(&r, bytes.data(), sizeof(r));
+        bytes.remove_prefix(sizeof(r));
+        capacity(r.name <= bytes.size() && r.tag <= bytes.size() - r.name, "short listing evidence");
+        visit(bytes.substr(0, r.name), bytes.substr(r.name, r.tag), r.size, r.modified, r.date);
+        bytes.remove_prefix(r.name + r.tag);
+      }
+      if (i < blocks) {
+        co_await kj::yield();
+        live();
+      }
+    }
+  }
 };
 
 struct Attempt {
@@ -48,7 +113,9 @@ struct Attempt {
     const auto prefix = databasePrefix(db);
     for (unsigned pass = 0;; ++pass) {
       auto planner = rules.newPlanner();
-      std::vector<ListedObject> objects;
+      Capture capture;
+      std::string last;
+      size_t sinceYield = 0;
       bool found = false;
       ListingProgress progress;
       std::string cursor;
@@ -64,30 +131,54 @@ struct Attempt {
           auto file = parseFileName(name);
           if (!file) continue;
           KJ_REQUIRE(file->term <= term, "newer database owner");
-          requireStorage(objects.empty() || objects.back().key < item.key, "unordered database listing");
+          requireStorage(last < name, "unordered database listing");
+          last = name;
           if (pending && file->kind == File::CUT && file->term >= pending->term) {
             KJ_REQUIRE(*pending == *file, "different cut for this term");
             found = true;
           }
           planner->add({&name, 1});
           item.pageDateUnixMs = page.dateUnixMs;
-          objects.push_back(std::move(item));
+          capture.add(name, item);
+          if (++sinceYield == 4096) {
+            co_await kj::yield();
+            live();
+            sinceYield = 0;
+          }
         }
         cursor = std::move(page.nextToken);
       } while (!cursor.empty());
       if (pending && !found) co_return Directory{};
       while (planner->repeat()) {
-        for (const auto& item : objects) {
-          auto name = std::string_view(item.key).substr(prefix.size());
+        co_await capture.each([this] { live(); }, [&](std::string_view name, auto...) {
           planner->add({&name, 1});
-        }
+        });
+        live();
       }
       auto result = planner->finish();
       if (auto failure = std::get_if<ReadFailure>(&result)) {
+        capacity(failure->reason != ReadFailure::LIMIT, "database history exceeds planning resources");
         if (failure->reason == ReadFailure::GAP && pass == 0) continue;
         KJ_FAIL_REQUIRE("broken database history", unsigned(failure->reason), failure->through);
       }
-      co_return Directory{std::get<ReadPlan>(std::move(result)), std::move(objects)};
+      // Only retain evidence for the bounded replay window. Match a
+      // sorted list of selected relative names in one sequential pass.
+      auto plan = std::get<ReadPlan>(std::move(result));
+      std::vector<std::string> wanted;
+      if (plan.snapshot) wanted.push_back(fileName(*plan.snapshot));
+      for (const auto& log : plan.logs) wanted.push_back(fileName(log));
+      std::ranges::sort(wanted);
+      std::vector<ListedObject> objects;
+      if (!wanted.empty()) {
+        co_await capture.each([this] { live(); }, [&](std::string_view name, std::string_view tag,
+            uint64_t size, uint64_t modified, uint64_t date) {
+          if (objects.size() < wanted.size() && wanted[objects.size()] == name)
+            objects.push_back({prefix + std::string(name), modified, std::string(tag), size, date});
+        });
+        live();
+        requireStorage(objects.size() == wanted.size(), "incomplete planned inputs");
+      }
+      co_return Directory{std::move(plan), std::move(objects)};
     }
   }
 
@@ -158,6 +249,7 @@ struct Attempt {
     co_return directory;
   }
 
+  kj::Promise<std::optional<OpenedDatabase>> replay(bool retry) const;
   kj::Promise<OpenedDatabase> run() const;
 };
 
@@ -171,52 +263,68 @@ struct Image {
   // A retained checksum or a matching number alone is not evidence of
   // membership. Require the exact verified endpoint and its immutable
   // listing identity. A different merge/snapshot can force a full replay.
-  bool recover(const ReadPlan& plan, const std::vector<ListedObject>& listing) {
-    if (a.handoff != Handoff::PROCESS_RESTART) return false;
+  kj::Promise<bool> recover(const ReadPlan& plan, const std::vector<ListedObject>& listing) {
+    if (a.handoff != Handoff::PROCESS_RESTART) co_return false;
     auto record = a.local.recorded();
-    if (!record) return false;
+    if (!record) co_return false;
     const auto& [position, endpoint] = *record;
     // At zero there is no file to prove a local position (decision 119).
     if (!position.through || !endpoint || position.through > plan.through ||
-        endpoint->key.database != a.db || endpoint->etag.empty()) return false;
+        endpoint->key.database != a.db || endpoint->etag.empty()) co_return false;
     const auto& file = endpoint->key.file;
     if (file.term != position.term || file.end != position.through ||
-        endpoint->checksum != position.checksum ||
-        (plan.snapshot != file && std::ranges::find(plan.logs, file) == plan.logs.end())) return false;
+        endpoint->checksum != position.checksum) co_return false;
+    // scan() retained only selected inputs. This exact key lookup also
+    // proves membership, even if a different merge covers the same end.
     auto name = key(FileKey{a.db, file});
     auto item = std::ranges::lower_bound(listing, name, {}, &ListedObject::key);
     if (item == listing.end() || item->key != name || item->etag != endpoint->etag ||
-        !item->size || item->size != endpoint->bytes) return false;
-    auto pin = a.local.truncateAndVerify(position);
+        !item->size || item->size != endpoint->bytes) co_return false;
+    auto pin = co_await a.local.truncateAndVerify(position);
+    a.live();
     if (!pin || !pin->pages || pin->pageSize != endpoint->pageSize ||
         pin->pageCount != endpoint->pageCount || pin->pageSize < 512 ||
-        pin->pageSize > 65536 || !std::has_single_bit(pin->pageSize)) return false;
+        pin->pageSize > 65536 || !std::has_single_bit(pin->pageSize)) co_return false;
 
     // Rebuild every slot from the pin. A sidecar written before a swap
     // can have the right total and the wrong checksum for both pages.
     std::vector<uint64_t> rebuilt;
     auto lock = 0x40000000u / pin->pageSize + 1;
-    bool complete = true;
-    pin->pages([&](uint32_t n, std::string_view bytes) {
-      if (rebuilt.size() + 1 == lock) rebuilt.push_back(0);
-      if (!complete || n != rebuilt.size() + 1 || n > pin->pageCount ||
-          bytes.size() != pin->pageSize) {
-        complete = false;
-        return;
+    auto total = a.sums.databaseChecksum(pin->pageSize, {});
+    // At most 256 KiB of checksumming per turn, even if every fetch
+    // completes synchronously. Include the lock slot in the page range.
+    while (rebuilt.size() < pin->pageCount) {
+      auto first = uint32_t(rebuilt.size()) + 1;
+      auto count = std::min((256u * 1024) / pin->pageSize, pin->pageCount - first + 1);
+      size_t end = rebuilt.size() + count;
+      bool complete = true;
+      co_await pin->pages(first, count, [&](uint32_t n, std::string_view bytes) {
+        if (rebuilt.size() + 1 == lock) rebuilt.push_back(0);
+        if (!complete || n != rebuilt.size() + 1 || n > end || bytes.size() != pin->pageSize) {
+          complete = false;
+          return;
+        }
+        auto sum = a.sums.pageChecksum(n, bytes);
+        rebuilt.push_back(sum);
+        total = a.sums.replacePage(total, 0, sum);
+      });
+      a.live();
+      if (end == lock && rebuilt.size() + 1 == lock) rebuilt.push_back(0);
+      if (!complete || rebuilt.size() != end) co_return false;
+      if (end < pin->pageCount) {
+        co_await kj::yield();
+        a.live();
       }
-      rebuilt.push_back(a.sums.pageChecksum(n, bytes));
-    });
-    if (pin->pageCount == lock && rebuilt.size() + 1 == lock) rebuilt.push_back(0);
-    if (!complete || rebuilt.size() != pin->pageCount) return false;
-    if (a.sums.databaseChecksum(pin->pageSize, rebuilt) != position.checksum) return false;
+    }
+    if (total != position.checksum) co_return false;
     slots = std::move(rebuilt);
     size = pin->pageSize;
     through = position.through;
     checksum = position.checksum;
-    return true;
+    co_return true;
   }
 
-  kj::Promise<void> apply(const File& file, const ListedObject& item) {
+  kj::Promise<bool> apply(const File& file, const ListedObject& item) {
     const auto previous = checksum;
     uint32_t width = 0, last = 0;
     size_t changed = 0;
@@ -247,7 +355,8 @@ struct Image {
     a.live();
     auto metadata = co_await a.store.read({a.db, file}, item, a.codec, page);
     a.live();
-    const auto& h = metadata.header;
+    if (!metadata) co_return false;
+    const auto& h = metadata->header;
     KJ_REQUIRE(h.first && h.first - 1 <= through && through < h.last &&
         h.first == file.start && h.last == file.end && h.pageSize >= 512 &&
         h.pageSize <= 65536 && std::has_single_bit(h.pageSize) && (!width || width == h.pageSize) &&
@@ -272,19 +381,32 @@ struct Image {
     }
     slots.resize(h.pageCount);
     size = h.pageSize;
-    KJ_REQUIRE(checksum == metadata.trailer.postChecksum, "wrong resulting checksum");
+    KJ_REQUIRE(checksum == metadata->trailer.postChecksum, "wrong resulting checksum");
     through = file.end;
     if (a.install) a.local.finishFile(size, h.pageCount);
+    co_return true;
   }
 };
 
 kj::Promise<OpenedDatabase> Attempt::run() const {
+  // A changed validator invalidates the whole capture and any staged
+  // bytes. Retry from byte zero under the same answered cut. A second
+  // change fails this attempt rather than spinning on an unstable store.
+  for (bool retry : {false, true}) {
+    auto opened = co_await replay(retry);
+    if (opened) co_return *opened;
+  }
+  failStorage("repeated validator change during open");
+}
+
+kj::Promise<std::optional<OpenedDatabase>> Attempt::replay(bool retry) const {
+  if (retry && install) local.reset();
   File cut{};
   auto directory = co_await select(cut);
   live();
   auto& plan = directory.plan;
   Image image{*this, 0, {}};
-  if (install && !image.recover(plan, directory.objects)) local.reset();
+  if (install && !retry && !co_await image.recover(plan, directory.objects)) local.reset();
   live();
   auto entry = [&](const File& file) -> const ListedObject& {
     auto name = key(FileKey{db, file});
@@ -293,11 +415,11 @@ kj::Promise<OpenedDatabase> Attempt::run() const {
     return *it;
   };
   std::vector<ListedObject> logs;
-  if (plan.snapshot && plan.snapshot->end > image.through)
-    co_await image.apply(*plan.snapshot, entry(*plan.snapshot));
+  if (plan.snapshot && plan.snapshot->end > image.through &&
+      !co_await image.apply(*plan.snapshot, entry(*plan.snapshot))) co_return std::nullopt;
   for (const auto& log : plan.logs) {
     logs.push_back(entry(log));
-    if (log.end > image.through) co_await image.apply(log, logs.back());
+    if (log.end > image.through && !co_await image.apply(log, logs.back())) co_return std::nullopt;
   }
   KJ_REQUIRE(image.through == plan.through, "incomplete replay");
   live();
@@ -327,18 +449,34 @@ kj::Promise<OpenedDatabase> Attempt::run() const {
 uint64_t evictDatabases(std::span<const CachedDatabase> entries, uint64_t now, uint64_t idle,
     uint64_t budget) {
   uint64_t total = 0;
-  std::vector<const CachedDatabase*> candidates;
   for (const auto& entry : entries) {
     KJ_REQUIRE(entry.bytes <= UINT64_MAX - total, "cache size overflow");
     total += entry.bytes;
-    if (entry.idleSinceMs && *entry.idleSinceMs <= now && entry.published == entry.last &&
-        !entry.local.openingNow()) candidates.push_back(&entry);
   }
-  std::ranges::sort(candidates, {}, &CachedDatabase::idleSinceMs);
-  for (const auto* entry : candidates) {
-    if (total <= budget && now - *entry->idleSinceMs < idle) break;
-    entry->local.evict();
-    total -= entry->bytes;
+  // The usual below-budget scan needs no scratch space. Only positive
+  // sizes left after expiry can help with pressure.
+  auto eligible = [&](const CachedDatabase& entry) {
+    return entry.idleSinceMs && *entry.idleSinceMs <= now && entry.published == entry.last &&
+        !entry.local.openingNow();
+  };
+  for (const auto& entry : entries) {
+    if (eligible(entry) && now - *entry.idleSinceMs >= idle) {
+      entry.local.evict();
+      total -= entry.bytes;
+    }
+  }
+  if (total > budget) {
+    std::vector<const CachedDatabase*> candidates;
+    for (const auto& entry : entries) {
+      if (entry.bytes && eligible(entry) && now - *entry.idleSinceMs < idle)
+        candidates.push_back(&entry);
+    }
+    std::ranges::sort(candidates, {}, &CachedDatabase::idleSinceMs);
+    for (auto entry : candidates) {
+      if (total <= budget) break;
+      entry->local.evict();
+      total -= entry->bytes;
+    }
   }
   return total;
 }

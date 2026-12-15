@@ -4,35 +4,47 @@
 #include <kj/debug.h>
 
 #include <array>
+#include <charconv>
 #include <format>
 #include <map>
 #include <stdexcept>
+#include <sys/resource.h>
 
 // Only ordering, scoped identities and round trips are needed here.
 // The production key codec is not linked into this test.
 namespace coworkerd::data {
-namespace {
-std::map<std::string, File, std::less<>> names;
-}
-
 std::string databasePrefix(const Database& db) {
   return db.object.namespaceId + "/" + db.object.objectId + "/" + std::to_string(db.number) + "/";
 }
 
-std::string key(const FileKey& k) {
-  auto& f = k.file;
+std::string fileName(const File& f) {
   auto prior = f.previousCut.value_or(Term{});
-  constexpr std::array kinds{"snapshot", "log1", "log0", "cut"};
-  auto name = std::format("{}-{:020}-{:020}-{}-{}-{}-{}", kinds.at(f.kind),
+  // cut, log/0, log/1, snapshot. Keep every numeric field fixed-width.
+  constexpr std::array kinds{'s', 'm', 'l', 'c'};
+  return std::format("{}{:016x}{:016x}{:08x}{:016x}{:08x}{:016x}", kinds.at(f.kind),
       f.start, f.end, f.term.generation, f.term.number, prior.generation, prior.number);
-  names.try_emplace(name, f);
-  return databasePrefix(k.database) + name;
 }
 
+std::string key(const FileKey& k) { return databasePrefix(k.database) + fileName(k.file); }
+
 std::optional<File> parseFileName(std::string_view name) {
-  auto found = names.find(name);
-  if (found == names.end()) return {};
-  return found->second;
+  if (name.size() != 81) return {};
+  auto kind = std::string_view("smlc").find(name.front());
+  if (kind == std::string_view::npos) return {};
+  name.remove_prefix(1);
+  auto take = [&](auto& n) {
+    auto end = name.data() + 2 * sizeof(n);
+    auto result = std::from_chars(name.data(), end, n, 16);
+    name.remove_prefix(2 * sizeof(n));
+    return result.ptr == end && result.ec == std::errc{};
+  };
+  File f{};
+  f.kind = File::Kind(kind);
+  Term prior{};
+  if (!take(f.start) || !take(f.end) || !take(f.term.generation) || !take(f.term.number) ||
+      !take(prior.generation) || !take(prior.number)) return {};
+  if (prior != Term{}) f.previousCut = prior;
+  return f;
 }
 }  // namespace coworkerd::data
 
@@ -68,37 +80,52 @@ struct Planner final: ReadPlanner {
   }
   std::variant<ReadPlan, ReadFailure> finish() override {
     ReadPlan plan{};
-    std::map<Term, File, std::greater<>> cuts;
-    for (auto& f : files) {
-      if (f.kind == File::CUT && !cuts.emplace(f.term, f).second)
-        return ReadFailure{ReadFailure::DUPLICATE_CUT, 0, f};
-    }
-    for (auto& [term, cut] : cuts) {
-      if (plan.cutChain.empty() || plan.cutChain.back().previousCut == term)
-        plan.cutChain.push_back(cut);
-      else plan.outsideChain.push_back(cut);
-    }
+    std::ranges::sort(files, std::greater<>{}, &File::term);
     std::vector<File> logs;
+    std::optional<File> line;
     uint64_t end = 0;
-    for (auto& f : files) {
-      if (f.kind == File::CUT) continue;
-      auto line = std::ranges::find_if(plan.cutChain,
-          [&](auto& cut) { return cut.term > f.term && cut.start <= f.end; });
-      if (line != plan.cutChain.end()) {
-        plan.excluded.push_back({f, *line});
-        continue;
+    for (auto group = files.begin(); group != files.end();) {
+      auto next = std::find_if(group, files.end(), [&](auto& f) { return f.term != group->term; });
+      auto below = line;
+      bool cutSeen = false;
+      for (auto i = group; i != next; ++i) {
+        auto& f = *i;
+        if (f.kind == File::CUT && std::exchange(cutSeen, true))
+          return ReadFailure{ReadFailure::DUPLICATE_CUT, 0, f};
+        auto limit = [](const File& file) { return file.end - (file.kind == File::CUT); };
+        if (line && f.end > limit(*line)) {
+          if (f.kind == File::CUT) plan.outsideChain.push_back(f);
+          else plan.excluded.push_back({f, *line});
+          continue;
+        }
+        if (f.kind == File::CUT) {
+          if (!plan.cutChain.empty() && plan.cutChain.back().previousCut != f.term) {
+            plan.outsideChain.push_back(f);
+            continue;
+          }
+          plan.cutChain.push_back(f);
+        } else {
+          end = std::max(end, f.end);
+          if (f.kind != File::SNAPSHOT) {
+            logs.push_back(f);
+            continue;
+          }
+          if (!plan.snapshot || std::tie(f.end, f.term) > std::tie(plan.snapshot->end, plan.snapshot->term)) {
+            plan.snapshot = f;
+            plan.through = f.end;
+          }
+        }
+        if (!below || limit(f) < limit(*below)) below = f;
       }
-      end = std::max(end, f.end);
-      if (f.kind == File::SNAPSHOT) {
-        if (f.end > plan.through) { plan.snapshot = f; plan.through = f.end; }
-      } else logs.push_back(f);
+      line = below;
+      group = next;
     }
     while (plan.through < end) {
       std::optional<File> best;
       for (auto& log : logs) {
         if (log.start <= plan.through + 1 && log.end > plan.through &&
-            (!best || std::tuple(log.term, log.end, log.kind == File::MERGED_LOG) >
-                std::tuple(best->term, best->end, best->kind == File::MERGED_LOG))) best = log;
+            (!best || std::tuple(log.term, log.end, log.start, log.kind == File::MERGED_LOG) >
+                std::tuple(best->term, best->end, best->start, best->kind == File::MERGED_LOG))) best = log;
       }
       if (!best) return ReadFailure{ReadFailure::GAP, plan.through, logs.back()};
       plan.logs.push_back(*best);
@@ -110,7 +137,7 @@ struct Planner final: ReadPlanner {
   }
 };
 
-struct Fakes final: ReadRules, ltx::Codec, ltx::Checksums {
+struct Fakes: ReadRules, ltx::Codec, ltx::Checksums {
   std::unique_ptr<ReadPlanner> newPlanner() const override { return std::make_unique<Planner>(); }
   std::optional<ReadFailure> verify(const ReadPlan&,
       const std::function<Verification(const File&)>&) const override { KJ_UNREACHABLE; }
@@ -148,8 +175,18 @@ struct Input {
 
 struct Fixture: OpenStore, LocalDatabase {
   Database db = root;
+  const ReadRules* rules = &fake;
   Term term = t3;
-  std::map<std::string, Input> bucket;
+  using Bucket = std::map<std::string, Input>;
+  Bucket ownBucket;
+  Bucket& bucket;
+  explicit Fixture(Bucket* shared = nullptr): bucket(shared ? *shared : ownBucket) {}
+  std::vector<Database> touched;
+  std::string etag = "etag";
+  unsigned changes = 0, batches = 0;
+  bool wrongRange = false;
+  std::function<void(uint64_t)> range;
+  std::function<kj::Promise<void>()> batch = [] { return kj::READY_NOW; };
   std::optional<File> pending, answer;
   std::vector<File> creates, reads;
   unsigned lists = 0, scans = 0, resets = 0, installs = 0, serves = 0;
@@ -173,16 +210,18 @@ struct Fixture: OpenStore, LocalDatabase {
   void seed() { put(first, {512, 2, 0, fake.sum("ab"), {{1, 'a'}, {2, 'b'}}}); }
 
   kj::Promise<ObjectListingPage> list(Database scope, std::string token) override {
-    expect(scope == db, "wrong database");
+    touched.push_back(scope);
     ++lists;
     scans += token.empty();
     if (unavailable) failStorage("unavailable listing");
     ObjectListingPage page;
     page.dateUnixMs = 100 + lists;
-    auto it = bucket.upper_bound(token);
-    if (it != bucket.end()) {
-      page.objects.push_back({it->first, 10, "etag", 20});
-      if (std::next(it) != bucket.end()) page.nextToken = it->first;
+    auto prefix = databasePrefix(scope);
+    auto it = token.empty() ? bucket.lower_bound(prefix) : bucket.upper_bound(token);
+    if (it != bucket.end() && it->first.starts_with(prefix)) {
+      page.objects.push_back({it->first, 10, etag, 20});
+      auto next = std::next(it);
+      if (next != bucket.end() && next->first.starts_with(prefix)) page.nextToken = it->first;
     }
     if (onList) onList(page);
     co_return page;
@@ -192,25 +231,33 @@ struct Fixture: OpenStore, LocalDatabase {
   kj::Promise<bool> latest(Term owner) override { return current && term == owner; }
   kj::Promise<CreateResult> createCutOnce(FileKey id) override {
     expect(id.database == db && pending == id.file && live, "cut not recorded before dispatch");
+    touched.push_back(id.database);
     creates.push_back(id.file);
     if (land) put(id.file);
     co_await reply();
     if (lost) failStorage("lost cut reply");
     co_return CreateResult{status == 200, status};
   }
-  kj::Promise<ltx::Metadata> read(FileKey id, ListedObject item, const ltx::Codec& codec,
+  kj::Promise<std::optional<ltx::Metadata>> read(FileKey id, ListedObject item, const ltx::Codec& codec,
       ltx::Page page) override {
-    expect(item.key == key(id) && item.etag == "etag" && &codec == &fake, "wrong input evidence");
+    touched.push_back(id.database);
+    expect(item.key == key(id) && item.etag == etag && &codec == &fake, "wrong input evidence");
     reads.push_back(id.file);
     auto& in = bucket.at(item.key);
     std::string data;
     for (auto& [n, c] : in.pages) {
       if (data.empty() || data.front() != c) data.assign(in.width, c);
+      if (range) range((n - 1) * in.width);
       page(n, data);
+      if (changes) {
+        --changes;
+        etag += "x";
+        co_return std::nullopt;
+      }
     }
     if (invalidFile) failStorage("failed pinned file read");
     if (afterRead) afterRead();
-    co_return ltx::Metadata{{1, 0, in.width, in.count, id.file.start, id.file.end, in.pre, 0},
+    co_return ltx::Metadata{{1, 0, in.width, in.count, id.file.start, id.file.end + wrongRange, in.pre, 0},
         {}, {in.post, 0}};
   }
   bool openAndLeased(Term t) const override { return live && t == term; }
@@ -228,15 +275,18 @@ struct Fixture: OpenStore, LocalDatabase {
     ++lookups;
     return excluded ? std::nullopt : position;
   }
-  std::optional<PinnedImage> truncateAndVerify(LocalPosition at) override {
+  kj::Promise<std::optional<PinnedImage>> truncateAndVerify(LocalPosition at) override {
     ++repairs;
     expect(position && at == position->position, "wrong repair position");
-    if (cannotRepair) return {};
+    if (cannotRepair) co_return std::nullopt;
     image = stable;
-    return PinnedImage{width, uint32_t(stable.size()), [this, pinned = stable](const ltx::Page& page) {
+    co_return PinnedImage{width, uint32_t(stable.size()), [this, pinned = stable](
+        uint32_t first, uint32_t count, ltx::Page page) -> kj::Promise<void> {
+      ++batches;
+      co_await batch();
       if (afterPin) afterPin();
-      for (size_t n = 0; n < pinned.size(); ++n) {
-        if (n + 1 != missing) page(n + 1, std::string(width, pinned[n]));
+      for (size_t n = first - 1; n < first - 1 + count; ++n) {
+        if (n + 1 != missing) page(n + 1, std::string(width, pinned.at(n)));
       }
     }};
   }
@@ -285,7 +335,7 @@ struct Fixture: OpenStore, LocalDatabase {
     ++serves;
   }
   kj::Promise<LocalPosition> open(Handoff how = Handoff::TAKEOVER) {
-    return openDatabase(*this, *this, db, term, how, fake, fake,
+    return openDatabase(*this, *this, db, term, how, *rules, fake,
         [&](auto logs, auto& selected) {
       expect(answer && live && position, "early uploader or cleanup");
       ++installs;
@@ -294,13 +344,142 @@ struct Fixture: OpenStore, LocalDatabase {
     }, fake);
   }
   kj::Promise<OpenedDatabase> measure(Handoff how = Handoff::TAKEOVER) {
-    return measureDatabase(*this, *this, db, term, how, fake, fake, fake);
+    return measureDatabase(*this, *this, db, term, how, *rules, fake, fake);
   }
 };
 
+// Generate each page as requested. Neither the store nor the planner
+// keeps the ten million original names. Compact the consecutive range.
+struct Consecutive final: ReadPlanner {
+  uint64_t through = 0, repeated = 0;
+  bool again = false;
+  static constexpr unsigned RENEW_AT = 4095;
+  std::shared_ptr<bool> renewed = std::make_shared<bool>(false);
+  std::optional<File> cut, snapshot;
+  void add(std::span<const std::string_view> names) override {
+    for (auto name : names) {
+      auto f = parseFileName(name).value();
+      if (f.kind == File::CUT) cut = f;
+      else if (f.kind == File::SNAPSHOT) snapshot = f;
+      else {
+        auto& count = again ? repeated : through;
+        expect(f.start == ++count && f.end == count, "incomplete or reordered capture");
+        // Including the initial cut, the 4096th record is inside a
+        // page. No network wait can give this renewal a turn.
+        if (cut && !again && count == RENEW_AT)
+          kj::evalLater([flag = renewed] { *flag = true; }).detach([](kj::Exception&&) { KJ_UNREACHABLE; });
+        if (cut && !again && count == RENEW_AT + 1) expect(*renewed, "starved renewal during listing");
+      }
+    }
+  }
+  bool repeat() override {
+    if (again || !snapshot) return false;
+    again = true;
+    return true;
+  }
+  std::variant<ReadPlan, ReadFailure> finish() override {
+    if (!snapshot && through > MAX_PLANNING_RECORDS)
+      return ReadFailure{ReadFailure::LIMIT, MAX_PLANNING_RECORDS, {}};
+    expect(again && through == repeated && cut && snapshot && snapshot->end == through,
+        "missing pass over the original listing");
+    ReadPlan plan{};
+    plan.cutChain.push_back(*cut);
+    plan.snapshot = snapshot;
+    plan.through = through;
+    return plan;
+  }
+};
+
+struct UniformRules final: Fakes {
+  std::unique_ptr<ReadPlanner> newPlanner() const override { return std::make_unique<Consecutive>(); }
+};
+
+uint64_t peakBytes() {
+  rusage usage{};
+  expect(getrusage(RUSAGE_SELF, &usage) == 0, "cannot check capture memory");
+#ifdef __APPLE__
+  return usage.ru_maxrss;
+#else
+  return uint64_t(usage.ru_maxrss) * 1024;
+#endif
+}
+
+struct Generated final: Fixture {
+  UniformRules uniform;
+  uint64_t logs, next = 1, budget = peakBytes() + 128 * 1024 * 1024;
+  bool covered;
+  std::string prefix = databasePrefix(db);
+  File snapshot{File::SNAPSHOT, 1, logs, t2};
+  explicit Generated(uint64_t logs, bool covered): logs(logs), covered(covered) {
+    rules = &uniform;
+    if (covered) put(snapshot, {512, 1, 0, fake.sum("s"), {{1, 's'}}});
+  }
+  kj::Promise<ObjectListingPage> list(Database scope, std::string token) override {
+    expect(scope == db && token == (lists ? std::to_string(next) : ""), "unexpected rescan");
+    ++lists;
+    if (lists % 64 == 0) expect(peakBytes() < budget, "unbounded listing capture");
+    ObjectListingPage page;
+    page.dateUnixMs = 100 + lists;
+    if (covered && lists == 1) {
+      page.objects.push_back({key(FileKey{db, {File::CUT, logs + 1, logs + 1, term}}), 1, etag, 0});
+    }
+    // Increment the two fixed-width fields without allocating a
+    // second copy of each key or retaining names in a global fixture.
+    auto name = key(FileKey{db, {File::SMALL_LOG, next, next, t1}});
+    while (next <= logs && page.objects.size() < 1000) {
+      page.objects.push_back({name, 10, etag, 20});
+      ++next;
+      auto value = next;
+      for (size_t i = 16; value; --i, value >>= 4) {
+        name[prefix.size() + i] = name[prefix.size() + i + 16] = "0123456789abcdef"[value & 15];
+      }
+    }
+    if (next <= logs || (covered && page.objects.size() == 1000)) {
+      page.nextToken = std::to_string(next);
+    } else if (covered) page.objects.push_back({key(FileKey{db, snapshot}), 10, etag, 20});
+    co_return page;
+  }
+};
+
+void capacityErrors(kj::WaitScope& wait) {
+  for (bool measure : {false, true}) {
+    Generated f(65537, false);
+    auto e = measure ? rejected(f.measure(), wait) : rejected(f.open(), wait);
+    expect(e.getType() == kj::Exception::Type::OVERLOADED && f.lists == 66 &&
+        f.creates.empty() && !f.installs && !f.serves && !f.resets, "resource limit reported as damage");
+  }
+}
+
+void largeDirectory(kj::WaitScope& wait) {
+  Generated big(10000000, true);
+  Fixture other;
+  other.db.object.namespaceId.front() = 'd';
+  other.seed();
+  auto large = big.open();
+  auto small = other.open();
+  expect(small.wait(wait).through == 1 && other.serves && big.lists && big.next < big.logs,
+      "large scan blocked another tenant");
+  expect(large.wait(wait).through == big.logs && big.image == "s" && big.lists == 10001 &&
+      big.creates.empty() && big.reads == std::vector{big.snapshot} && peakBytes() < big.budget,
+      "large listing exceeded budget or reread the bucket");
+}
+
+void idleInventory() {
+  Fixture local;
+  LocalPosition last{t1, 1, 42};
+  std::vector<CachedDatabase> inventory(1000000, {local, 0, 99, last, last});
+  auto before = peakBytes();
+  expect(!evictDatabases(inventory, 100, 10, 1) && !local.evictions &&
+      peakBytes() < before + 6 * 1024 * 1024, "sorted a million unexpired empty entries");
+}
+
 void demand(kj::WaitScope& wait) {
-  Fixture f, cold;
+  Fixture f;
   f.seed();
+  Database cold = f.db;
+  cold.object.objectId.back() = 'f';
+  const auto untouched = key(FileKey{cold, first});
+  f.bucket.emplace(untouched, Input{});
   auto held = kj::newPromiseAndFulfiller<void>();
   f.reply = [&] { return kj::mv(held.promise); };
   auto request = f.open(), alarm = f.open();
@@ -312,7 +491,8 @@ void demand(kj::WaitScope& wait) {
   expect(f.image == "ab" && f.serves == 1 && f.installs == 1 && f.reads.size() == 1 &&
       f.scans == 2 && f.lists == 3 && f.window.size() == 1 && f.window.front().pageDateUnixMs == 103,
       "duplicate first open or lost listing evidence");
-  expect(cold.lists == 0 && cold.reads.empty(), "eager open");
+  expect(f.bucket.contains(untouched) && f.touched.size() == f.lists + f.reads.size() + f.creates.size() &&
+      std::ranges::all_of(f.touched, [&](auto& db) { return db == f.db; }), "touched a cold database");
 }
 
 void cutRetry(kj::WaitScope& wait) {
@@ -371,7 +551,12 @@ struct Facets final: Fixture {
   std::vector<FacetKey>& marks;
   std::vector<std::string> events;
   unsigned gates = 0, probes = 0;
-  bool stall = false;
+  bool stall = false, conflict = false;
+  bool createMark(FacetKey mark) {
+    if (std::ranges::find(marks, mark) != marks.end()) return false;
+    marks.push_back(mark);
+    return true;
+  }
   std::function<void()> onProbe;
 
   explicit Facets(std::vector<FacetKey>* shared = nullptr): marks(shared ? *shared : ownMarks) {
@@ -384,7 +569,7 @@ struct Facets final: Fixture {
     expect(requests.back() == FacetIntentKey{original, owner} && (co_await latest(owner)),
         "old request did not precede its authority check");
     co_await put;
-    marks.push_back({original, true});
+    conflict = !createMark({original, true});
     co_await answer;
   }
   void request(Term t) { requests.push_back({db, t}); }
@@ -428,7 +613,7 @@ struct Facets final: Fixture {
     request(term);
     KJ_REQUIRE(co_await latest(term));
     events.push_back("seal");
-    marks.push_back({db, true});
+    createMark({db, true});
     co_return FacetOpening::DELETED;
   }
 };
@@ -465,7 +650,7 @@ void deletionFirst(kj::WaitScope& wait) {
     expect(!next.through && replacement.serves == 1 && replacement.image.empty(), "reused old number");
     replacement.put({File::SMALL_LOG, 1, 1, t3}, {512, 1, 0, fake.sum("n"), {{1, 'n'}}});
     put.fulfiller->fulfill();
-    expect(!delayed.poll(wait) && f.marks.size() == 2, "old reply did not stall");
+    expect(!delayed.poll(wait) && f.conflict && f.marks == std::vector{FacetKey{old, true}}, "old reply did not stall");
     rejected(f.open(), wait);
     replacement.open(Handoff::SAME_PROCESS).wait(wait);
     expect(replacement.image == "n", "late PUT damaged replacement");
@@ -771,8 +956,16 @@ void eviction(kj::WaitScope& wait) {
       !dirty.evictions && !wrong.evictions && !unknown.evictions && !opening.evictions,
       "dropped busy or unpublished changes under pressure");
   Fixture a, b, c;
-  std::vector<CachedDatabase> large{{a, 64, 8, last, last}, {b, 64, 2, last, last}, {c, 64, 5, last, last}};
-  expect(evictDatabases(large, 10, 60, 128) == 128 && !a.evictions && b.evictions && !c.evictions,
+  constexpr uint64_t size = 512ull << 20;
+  std::vector<CachedDatabase> large;
+  large.push_back({a, size, 8, last, last});
+  expect(evictDatabases(large, 9, 60, 2 * size) == size && !a.evictions, "evicted a single image");
+  large.push_back({b, size, 9, last, last});
+  expect(evictDatabases(large, 10, 60, 2 * size) == 2 * size && !a.evictions && !b.evictions,
+      "evicted at budget equality");
+  large.front().idleSinceMs = 11;  // first database reopened before the third arrived
+  large.push_back({c, size, 12, last, last});
+  expect(evictDatabases(large, 12, 60, 2 * size) == 2 * size && !a.evictions && b.evictions && !c.evictions,
       "size eviction skipped oldest image");
 }
 
@@ -792,7 +985,7 @@ void changedPages(kj::WaitScope& wait) {
             f.put(prefix, {512, 2, 0, fake.sum("ab"), {{1, 'a'}, {2, 'b'}}});
             f.position->position = {t2, 2, fake.sum("ab")};
             f.position->endpoint->key.file = prefix;
-            second = {File::SMALL_LOG, 2, 3, t1};
+            second = {File::SMALL_LOG, 2, 3, t2};
           }
           Input data{width, 2, overlap ? 999 : fake.sum("ab"), fake.sum("cb"), {{1, 'c'}}};
           auto expected = complete ? "cd" : "cb";
@@ -857,14 +1050,21 @@ void listingRaces(kj::WaitScope& wait) {
   Fixture f;
   File middle{File::SMALL_LOG, 1, 2, t1};
   File last{File::SMALL_LOG, 3, 3, t1};
-  f.put(first, {512, 1, 0, fake.sum("a"), {{1, 'a'}}});
-  f.put(last, {512, 1, fake.sum("b"), fake.sum("c"), {{1, 'c'}}});
-  // Insert a partner's missing log behind the cursor on the final page.
-  f.onList = [&](auto&) {
-    if (f.lists == 2) f.put(middle, {512, 1, 0, fake.sum("b"), {{1, 'b'}}});
+  // Return a real continuation. Both partner uploads happen in order
+  // between pages, the first behind the cursor, the second ahead of it.
+  auto between = key(FileKey{root, middle}) + ".ignored";
+  f.bucket[between] = {};
+  f.bucket[databasePrefix(root) + "z"] = {};
+  f.onList = [&](auto& page) {
+    if (f.lists == 1) {
+      expect(page.nextToken == between && key(FileKey{root, last}) > between, "wrong cursor");
+      f.put(middle, {512, 1, 0, fake.sum("b"), {{1, 'b'}}});
+      f.put(last, {512, 1, fake.sum("b"), fake.sum("c"), {{1, 'c'}}});
+    }
+    if (f.lists == 2) expect(page.objects.at(0).key == key(FileKey{root, last}), "missed later upload");
   };
   f.open().wait(wait);
-  expect(f.scans == 3 && f.lists == 9 && f.reads == std::vector{middle, last} && f.image == "c",
+  expect(f.scans == 3 && f.lists == 12 && f.reads == std::vector{middle, last} && f.image == "c",
       "missed partner upload after relist");
   Fixture cycle;
   cycle.onList = [&](auto& page) {
@@ -974,35 +1174,217 @@ void delayedAuthority(kj::WaitScope& wait) {
   }
 }
 
+void slowPin(kj::WaitScope& wait) {
+  Fixture f, other;
+  f.cached();
+  other.db.object.namespaceId[0] = 'f';
+  other.seed();
+  f.stable.assign(1025, 'a');
+  f.position->position.checksum = f.position->endpoint->checksum = fake.sum(f.stable);
+  f.position->endpoint->pageCount = f.stable.size();
+  auto hold = kj::newPromiseAndFulfiller<void>();
+  bool renewed = false;
+  kj::Promise<void> renewal = nullptr;
+  f.batch = [&]() -> kj::Promise<void> {
+    if (f.batches == 1) co_await kj::mv(hold.promise);
+    if (f.batches == 2) expect(renewed, "starved lease renewal between batches");
+  };
+  f.afterPin = [&] {
+    if (f.batches == 1) renewal = kj::evalLater([&] { renewed = true; }).eagerlyEvaluate(nullptr);
+  };
+  auto restart = f.open(Handoff::PROCESS_RESTART);
+  expect(!restart.poll(wait) && f.batches == 1, "did not hold the first pin read");
+  expect(other.open().wait(wait).through == 1 && other.serves && !f.serves, "blocked another tenant");
+  hold.fulfiller->fulfill();
+  expect(restart.wait(wait).through == 1 && renewed && f.batches == 3 && f.reads.empty() &&
+      f.installed.checksums.size() == 1025, "did not verify in bounded batches");
+  f.restart({1, 4});
+  f.batch = [] { return kj::READY_NOW; };
+  f.afterPin = [&] { f.live = false; };
+  rejected(f.open(Handoff::PROCESS_RESTART), wait);
+  expect(f.batches == 4 && f.serves == 1, "continued checking after losing the grant");
+}
+
+void selection(kj::WaitScope& wait) {
+  File snapshot{File::SNAPSHOT, 1, 2, t2};
+  File old{File::SMALL_LOG, 2, 3, t1};
+  Fixture f;
+  f.put(snapshot, {512, 2, 0, fake.sum("ab"), {{1, 'a'}, {2, 'b'}}});
+  f.put(old, {512, 2, 1, fake.sum("cb"), {{1, 'c'}}});
+  f.put({File::SNAPSHOT, 1, 2, t1});
+  f.put({File::CUT, 4, 4, t1});
+  expect(f.open().wait(wait) == LocalPosition{t2, 2, fake.sum("ab")} &&
+      f.image == "ab" && f.reads == std::vector{snapshot} &&
+      f.creates == std::vector{File{File::CUT, 3, 3, t3}}, "ignored a counting snapshot line or tie");
+
+  for (bool corrupt : {false, true}) {
+    Fixture tied;
+    const File latest{File::SMALL_LOG, 2, 3, t2};
+    tied.put(snapshot, {512, 1, 0, fake.sum("a"), {{1, 'a'}}});
+    tied.put({File::MERGED_LOG, 1, 3, t2}, {512, 1, 0, fake.sum("b"), {{1, 'b'}}});
+    tied.put(latest, {512, 1, 55, fake.sum("b") + corrupt, {{1, 'b'}}});
+    if (corrupt) rejected(tied.open(), wait);
+    else expect(tied.open().wait(wait).through == 3 && tied.image == "b", "lost latest-start tie");
+    expect(tied.reads == std::vector{snapshot, latest} && tied.serves == !corrupt,
+        "fell back to a wider merge");
+  }
+  expect(fileName({File::SMALL_LOG, 1, 1, t2}) < fileName({File::SMALL_LOG, 1, 1, {1, 10}}),
+      "lexical term order diverged from numeric order");
+
+  Fixture linked;
+  linked.seed();
+  linked.put({File::CUT, 1, 1, t1});
+  linked.put({File::CUT, 2, 2, t2, t1});
+  linked.put({File::SMALL_LOG, 2, 2, t2}, {512, 2, fake.sum("ab"), fake.sum("ac"), {{2, 'c'}}});
+  linked.open().wait(wait);
+  expect(linked.creates == std::vector{File{File::CUT, 3, 3, t3, t2}}, "skipped highest linked predecessor");
+  linked.bucket.erase(key(FileKey{linked.db, *linked.answer}));
+  rejected(linked.measure(Handoff::SAME_PROCESS), wait);
+  linked.put({File::SNAPSHOT, 1, 2, t3}, {512, 2, 0, fake.sum("ac"), {{1, 'a'}, {2, 'c'}}});
+  rejected(linked.open(Handoff::SAME_PROCESS), wait);
+  expect(linked.serves == 1 && linked.creates.size() == 1, "lost cut without a covering snapshot");
+}
+
+void changedValidator(kj::WaitScope& wait) {
+  for (bool cold : {false, true}) {
+    for (unsigned changes : {1u, 2u}) {
+      Fixture f;
+      f.seed();
+      f.changes = changes;
+      std::vector<std::pair<std::string, uint64_t>> ranges;
+      f.range = [&](uint64_t offset) {
+        if (!offset && !cold) expect(f.image.empty(), "mixed bytes from two validators");
+        ranges.emplace_back(f.etag, offset);
+      };
+      if (changes == 2) {
+        if (cold) rejected(f.measure(), wait);
+        else rejected(f.open(), wait);
+        expect(!f.installs && !f.serves && !f.position, "unstable listing installed");
+      } else if (cold) {
+        expect(f.measure().wait(wait).pageCount == 2 && !f.resets, "retried cold input on disk");
+      } else {
+        expect(f.open().wait(wait).through == 1 && f.image == "ab" && f.serves == 1 &&
+            f.position->endpoint->etag == "etagx", "wrong replacement version");
+      }
+      expect(f.creates.size() == 1 && f.reads == std::vector{first, first} &&
+          ranges.at(0) == std::pair<std::string, uint64_t>{"etag", 0} &&
+          ranges.at(1) == std::pair<std::string, uint64_t>{"etagx", 0}, "did not restart at byte zero");
+    }
+  }
+  Fixture bad;
+  bad.seed();
+  bad.wrongRange = true;
+  rejected(bad.open(), wait);
+  expect(!bad.installs && !bad.checkpoints && bad.reads.size() == 1, "accepted mismatched file range");
+  Fixture partial;
+  partial.seed();
+  partial.bucket[databasePrefix(root) + "z"] = {};
+  partial.onList = [&](auto&) { partial.unavailable = true; };
+  expect(isStorageFailure(rejected(partial.open(), wait)) && partial.lists == 2 &&
+      !partial.resets && partial.creates.empty(), "continued after a failed continuation");
+}
+
+void shortPages(kj::WaitScope& wait) {
+  for (unsigned count : {100000u, 100001u}) {
+    Fixture f;
+    f.onList = [&](auto& page) {
+      page.objects.push_back({databasePrefix(root) + "unknown", 0, {}});
+      if (f.lists < count) page.nextToken = std::to_string(f.lists);
+    };
+    if (count == 100000) {
+      expect(!f.open().wait(wait).through && f.lists == count + 1 && f.serves, "short listing rejected");
+    } else {
+      expect(isStorageFailure(rejected(f.measure(), wait)) && f.lists == 100000 &&
+          f.creates.empty(), "listing passed S1 page limit");
+    }
+  }
+}
+
+void handover(kj::WaitScope& wait) {
+  for (bool continuous : {false, true}) {
+    Fixture old, next(&old.bucket);
+    old.term = t2;
+    old.seed();
+    auto gate = kj::newPromiseAndFulfiller<void>();
+    auto stall = [&] { return kj::mv(gate.promise); };
+    if (continuous) {
+      old.reply = stall;
+      old.land = false;
+    } else old.flush = stall;
+    auto firstOpen = old.open();
+    expect(!firstOpen.poll(wait) && old.creates.size() == 1 && (continuous ? old.pending.has_value() :
+        old.checkpoints == 1 && old.answer.has_value()), "wrong delayed open boundary");
+    old.live = false;  // the original process and its waiter are still alive
+    if (continuous) next.pending = old.pending;
+    auto how = continuous ? Handoff::SAME_PROCESS : Handoff::TAKEOVER;
+    auto request = next.open(how), alarm = next.open(how);
+    expect(request.wait(wait) == alarm.wait(wait) && next.serves == 1 &&
+        next.creates.size() == 1 && next.creates.front().term == (continuous ? t2 : t3) &&
+        !next.lookups && next.image == "ab", "wrong holder or second name after grant change");
+    gate.fulfiller->fulfill();
+    rejected(kj::mv(firstOpen), wait);
+    expect(!old.installs && !old.serves && !old.position && next.serves == 1,
+        "old reply published over its successor");
+  }
+}
+
 void schedules(kj::WaitScope& wait) {
   enum Event { REQUEST, ALARM, CHECKPOINT, STOP, TRANSFER, OLD_CUT, UPLOAD };
   std::array order{REQUEST, ALARM, CHECKPOINT, STOP, TRANSFER, OLD_CUT, UPLOAD};
+  // Each process owns its own waiters and flush. A stop cancels both.
+  // A transfer keeps the old process until its actual reply arrives.
+  struct Process {
+    Fixture local;
+    Handoff how;
+    kj::PromiseFulfillerPair<void> checkpoint = kj::newPromiseAndFulfiller<void>();
+    kj::ForkedPromise<void> gate = checkpoint.promise.fork();
+    std::vector<kj::Promise<LocalPosition>> waiters;
+    bool delayed = false;
+    Process(Fixture::Bucket& bucket, Term term, Handoff how, bool flushed)
+        : local(&bucket), how(how) {
+      local.term = term;
+      if (flushed) checkpoint.fulfiller->fulfill();
+      local.flush = [this] { return gate.addBranch(); };
+    }
+  };
   unsigned runs = 0;
   do {
-    Fixture f;
-    f.cached();
+    Fixture::Bucket bucket;
     bool flushed = false, uploaded = false;
     std::optional<bool> includesSecond;
-    auto checkpoint = kj::newPromiseAndFulfiller<void>();
-    auto gate = checkpoint.promise.fork();
-    f.flush = [&] { return gate.addBranch(); };
-    std::vector<kj::Promise<LocalPosition>> waiters;
+    auto active = std::make_unique<Process>(bucket, t3, Handoff::PROCESS_RESTART, false);
+    active->local.cached();
+    std::unique_ptr<Process> retired;
     auto start = [&] {
       if (!includesSecond) includesSecond = uploaded;
-      waiters.push_back(f.open(Handoff::PROCESS_RESTART));
+      auto& waiters = active->waiters;
+      waiters.push_back(active->local.open(active->how));
       expect(waiters.back().poll(wait) == flushed, "checkpoint gate");
     };
     for (auto event : order) {
+      auto& f = active->local;
+      auto next = Term{1, f.term.number + 1};
       switch (event) {
         case REQUEST: case ALARM: start(); break;
         case CHECKPOINT:
           flushed = true;
-          checkpoint.fulfiller->fulfill();
-          for (auto& waiter : waiters) expect(waiter.poll(wait), "waiter stalled");
+          active->checkpoint.fulfiller->fulfill();
+          if (retired) retired->checkpoint.fulfiller->fulfill();
+          for (auto& waiter : active->waiters) expect(waiter.poll(wait), "waiter stalled");
           break;
-        case STOP: case TRANSFER:
-          waiters.clear();
-          f.restart({1, f.term.number + 1});
+        case STOP: {
+          auto restart = std::make_unique<Process>(bucket, next, Handoff::PROCESS_RESTART, flushed);
+          restart->local.position = f.position;
+          restart->local.stable = f.stable;
+          restart->local.width = f.width;
+          active = std::move(restart);
+          break;
+        }
+        case TRANSFER:
+          f.live = false;
+          active->delayed = !flushed && !active->waiters.empty();
+          retired = std::move(active);
+          active = std::make_unique<Process>(bucket, next, Handoff::TAKEOVER, flushed);
           break;
         case OLD_CUT: f.put({File::CUT, 2, 2, t2}); break;
         case UPLOAD:
@@ -1011,16 +1393,23 @@ void schedules(kj::WaitScope& wait) {
           break;
       }
     }
-    if (waiters.empty()) start();
+    if (active->waiters.empty()) start();
+    if (retired->delayed) {
+      for (auto& waiter : retired->waiters) rejected(kj::mv(waiter), wait);
+      expect(!retired->local.serves && !retired->local.installs, "checkpoint outlived transfer");
+    }
+    auto& f = active->local;
     const auto expected = *includesSecond ? "ac" : "ab";
-    for (auto& waiter : waiters) {
+    for (auto& waiter : active->waiters) {
       auto p = waiter.wait(wait);
       expect(p.through == (*includesSecond ? 2 : 1) && p.checksum == fake.sum(expected) &&
           f.image == expected, "late upload crossed a settled cut");
     }
-    expect(f.creates.size() == 1, "competing names in one term");
+    bool restarted = std::ranges::find(order, STOP) > std::ranges::find(order, TRANSFER);
+    expect(f.creates.size() == 1 && bool(f.lookups) == restarted,
+        "competing names or wrong local reuse after handoff");
     Fixture full;
-    full.bucket = f.bucket;
+    full.bucket = bucket;
     full.term = f.term;
     auto replay = full.open().wait(wait);
     expect(full.image == f.image && replay.checksum == f.position->position.checksum &&
@@ -1033,9 +1422,20 @@ void schedules(kj::WaitScope& wait) {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
   kj::EventLoop loop;
   kj::WaitScope wait(loop);
+  if (argc == 2 && std::string_view(argv[1]) == "--large") {
+    largeDirectory(wait);
+    idleInventory();
+    return 0;
+  }
+  slowPin(wait);
+  selection(wait);
+  changedValidator(wait);
+  shortPages(wait);
+  handover(wait);
+  capacityErrors(wait);
   demand(wait);
   cutRetry(wait);
   coldBoundary(wait);

@@ -44,7 +44,10 @@ struct LocalCheckpoint {
 };
 struct PinnedImage {
   uint32_t pageSize, pageCount;
-  ltx::Pages pages;  // stable, in page order, omitting the lock page
+  // Fetch count page numbers starting at first (one-based) from a
+  // stable view, in order, omitting the lock page. Do blocking I/O
+  // on the recovery worker. Return callbacks to the holder's loop.
+  std::function<kj::Promise<void>(uint32_t first, uint32_t count, ltx::Page)> pages;
 };
 
 enum class FacetOpening;
@@ -63,8 +66,10 @@ public:
   virtual kj::Promise<CreateResult> createCutOnce(FileKey) = 0;
   // Pin the selected entry by HEAD, checking LIST size and opaque ETag.
   // Decode on the worker with If-Match on every range. A changed validator
-  // fails the attempt. Never deliver a second version to the same sink.
-  virtual kj::Promise<ltx::Metadata> read(FileKey, ListedObject, const ltx::Codec&, ltx::Page) = 0;
+  // returns nullopt so the opener can discard staging and start at
+  // byte zero with fresh evidence. Propagate every other read failure.
+  virtual kj::Promise<std::optional<ltx::Metadata>> read(
+      FileKey, ListedObject, const ltx::Codec&, ltx::Page) = 0;
 };
 
 struct Opening;
@@ -85,7 +90,7 @@ public:
   // an unsafe tail or a failed exclusive reopen returns nullopt. Pin the
   // *recovered* image through the last page callback, never a sidecar.
   virtual std::optional<LocalCheckpoint> recorded() = 0;
-  virtual std::optional<PinnedImage> truncateAndVerify(LocalPosition) = 0;
+  virtual kj::Promise<std::optional<PinnedImage>> truncateAndVerify(LocalPosition) = 0;
   // Only stage unpublished bytes. Discard them on cancellation or failure.
   // A full replacement supplies all non-lock pages. Clear the lock page
   // and truncate the image to the exact length in finishFile().

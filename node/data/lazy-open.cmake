@@ -6,3 +6,4 @@ add_executable(coworkerd-data-lazy-open-test EXCLUDE_FROM_ALL
 target_link_libraries(coworkerd-data-lazy-open-test PRIVATE common)
 add_test(NAME data-lazy-open COMMAND coworkerd-data-lazy-open-test)
 add_dependencies(check coworkerd-data-lazy-open-test)
+add_test(NAME data-lazy-open-large COMMAND coworkerd-data-lazy-open-test --large)
