@@ -65,22 +65,38 @@ export function checkRestart(events, shard, kind) {
 // A header, index or trailer GET can verify a position without fetching
 // the image. Check the union of actual response bytes over each compressed
 // page, even if one response crosses several pages or ranges overlap.
-function checkReads(files, reads, through) {
-  for (const { detail } of reads) {
-    assert.ok(files.some(file => file.key === detail.key), 'unexpected file');
+// Also run this on a trace stopped at persistence, before service exists.
+export function checkPersistedReads(events, database, files, through) {
+  const rows = observations(events, database);
+  const first = one(rows, 'first-open');
+  const saved = rows.find(e => e.step.operation === 'position-saved');
+  assert.ok(saved, 'missing position save');
+  const reads = rows.filter(e => e.step.operation === 'read');
+  for (const read of reads) {
+    const { detail } = read;
+    assert.equal(detail.parent, database, 'wrong read parent');
+    assert.equal(detail.openAttempt, first.step.attempt, 'wrong read attempt');
+    ordered(first, read, saved);
+    const file = files.find(file => file.key === detail.key);
+    assert.ok(file, 'unexpected file');
+    assert.ok(file.etag && detail.etag === file.etag, 'wrong file version');
     assert.ok(Number.isSafeInteger(detail.begin) && Number.isSafeInteger(detail.end) &&
-      detail.begin >= 0 && detail.end > detail.begin, 'invalid response range');
+      detail.begin >= 0 && detail.end > detail.begin && detail.end <= file.bytes, 'invalid response range');
   }
   for (const file of files) {
     const ranges = reads.map(e => e.detail).filter(r => r.key === file.key).sort((a, b) => a.begin - b.begin);
-    for (const [begin, end] of file.blocks) {
+    // A committed truncation with no changed pages still has a header,
+    // terminator, index and trailer. Cover all bytes of that small file.
+    const metadataOnly = !file.blocks.length && file.last > through;
+    const required = metadataOnly ? [[0, file.bytes]] : file.blocks;
+    for (const [begin, end] of required) {
       let cursor = begin;
       for (const range of ranges) {
         if (range.begin >= end || range.end <= begin) continue;
         assert.ok(file.last > through, 'downloaded cached page');
         if (range.begin <= cursor) cursor = Math.max(cursor, range.end);
       }
-      if (file.last > through) assert.ok(cursor >= end, 'missing page bytes');
+      if (file.last > through) assert.ok(cursor >= end, metadataOnly ? 'missing file bytes' : 'missing page bytes');
     }
   }
 }
@@ -321,13 +337,7 @@ export function checkOpen(events, owner, {
   const reuse = eligible && reopenSucceeded(rows, read, cursor) &&
     endpoint.pageSize === file.size && endpoint.pageCount === file.count && local &&
     Buffer.concat(replay(files.filter(f => f.last <= position.through)).pages).equals(local);
-  const reads = rows.filter(e => e.step.operation === 'read');
-  for (const read of reads) {
-    assert.equal(read.detail.parent, database, 'wrong read parent');
-    assert.equal(read.detail.openAttempt, first.step.attempt, 'wrong read attempt');
-    ordered(first, read, serve);
-  }
-  checkReads(files, reads, reuse ? position.through : 0n);
+  checkPersistedReads(events, database, files, reuse ? position.through : 0n);
   const source = files.length === 0 ? 'empty' : reuse ? 'local' : 'bucket';
   assert.equal(cursor.detail.source, source, 'wrong prepared source');
   assert.equal(serve.detail.source, source, 'wrong image source');

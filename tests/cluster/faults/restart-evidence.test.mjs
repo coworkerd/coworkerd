@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { withBarriers } from './barriers.mjs';
-import { checkBroken, checkCold, checkForeign, checkOpen, checkRestart } from './restart-evidence.mjs';
+import { checkBroken, checkCold, checkForeign, checkOpen, checkPersistedReads, checkRestart } from './restart-evidence.mjs';
 import { checksum, readLtx } from './restart-replay.mjs';
 
 // Controls for the observations required from the live fixture. These
@@ -15,7 +15,7 @@ const sample = new URL('../../../node/data/ltx-v0.5.2/snapshot.ltx', import.meta
 const data = readFileSync(sample);
 const base = { snapshot: true, key: 'base', term: 7n, etag: 'v1', bytes: data.length, ...readLtx(data) };
 const endpoint = { key: 'base', etag: 'v1', bytes: 206, checksum: base.after, pageSize: 512, pageCount: 2 };
-const suffix = { key: 'suffix', first: 2n, last: 2n, term: 7n, size: 512, count: 1,
+const suffix = { key: 'suffix', etag: 'v2', bytes: 180, first: 2n, last: 2n, term: 7n, size: 512, count: 1,
   changes: new Map([[1, c]]), before: base.after, after: checksum([c]), blocks: [[110, 140]] };
 // Separate captures from the held WAL and the owner. Two recovered frames,
 // two frames in the first new write and one uncommitted frame beyond it.
@@ -50,7 +50,7 @@ const old = { instance: 'old', boot: 'boot1', directoryId: 'original', term: 7n,
   pending: 'withheld', partners: ['node-2', 'node-3'] };
 
 async function trace(kind, { rebuild = false, prefix = false, refusal = false, ok = true,
-  position = match.position, repair = true } = {}) {
+  position = match.position, repair = true, stopAfterReads } = {}) {
   return withBarriers('restart-' + kind, async barriers => {
     const step = (operation, position = 'shard', id = node) => barriers.step(id, operation, position, 1);
     barriers.observe(step('owner'), old);
@@ -101,7 +101,7 @@ async function trace(kind, { rebuild = false, prefix = false, refusal = false, o
     page(database, 1, { count: prefix ? 2 : 1 });
     function range(key, begin, end) {
       barriers.observe(step('read', database + '/' + key + '/' + begin), {
-        ...current, parent: database, openAttempt: 1, key, begin, end,
+        ...current, parent: database, openAttempt: 1, key, begin, end, etag: key === 'base' ? 'v1' : 'v2',
       });
     }
     await createCut(database, prefix ? 'alarm-cut' : 'root-cut', prefix ? 3n : 2n);
@@ -113,13 +113,23 @@ async function trace(kind, { rebuild = false, prefix = false, refusal = false, o
       record('position-read', { ...open, recordedTerm: term, ...fields });
       if (repair) record('reopen-verified', { ...open, ok });
     }
-    range('base', 0, rebuild ? 206 : 110);
-    if (prefix) {
-      range('suffix', 120, 140);
-      range('suffix', 105, 123);
+    const reads = [['base', 0, rebuild ? 206 : 110]];
+    if (prefix) reads.push(['suffix', 120, 140], ['suffix', 105, 123]);
+    const saved = { ...open, recordedTerm: 7n, through: prefix ? 2n : 1n,
+      checksum: prefix ? suffix.after : base.after, frames: matching ? 2 : 0, pageSize: 512 };
+    for (const args of reads.slice(0, stopAfterReads)) range(...args);
+    if (stopAfterReads !== undefined) {
+      const id = step('position-saved', database);
+      const gate = barriers.hold(id);
+      const write = barriers.afterWrite(id, async () => ({ ...current, ...saved }));
+      await gate.reached;
+      await gate.stop('kill');
+      const stopped = barriers.events;
+      gate.release();
+      await write;
+      return stopped;
     }
-    record('position-saved', { ...open, recordedTerm: 7n, through: prefix ? 2n : 1n,
-      checksum: prefix ? suffix.after : base.after, frames: matching ? 2 : 0, pageSize: 512 });
+    record('position-saved', saved);
     const cursor = { ...open, walGeneration: 'first' };
     record('shipper-prepared', { ...cursor, source, frames: matching ? 2 : 0 });
     record('serve', { ...open, source, pages: prefix ? [c] : [a, b], through: prefix ? 2n : 1n });
@@ -130,7 +140,10 @@ async function trace(kind, { rebuild = false, prefix = false, refusal = false, o
     if (matching) record('confirmed', { ...write, number: 2n, outcome: 'CONFIRMED' });
     barriers.clientResult(step('result', database), 'stored value');
     return barriers.events;
-  });
+  }, { processes: new Map([[node, {
+    stop(mode) { assert.equal(mode, 'kill'); },
+    restore(mode) { assert.equal(mode, 'kill'); },
+  }]]) });
 }
 
 function change(events, operation, update) {
@@ -461,6 +474,64 @@ test('alarm reads only the needed suffix, including every byte across overlappin
   assert.throws(() => check(change(events, 'read', e => e.detail.begin === 120 ? [] : e)), /missing page bytes/);
   assert.throws(() => check(change(events, 'read', e => e.detail.key === 'base' ?
     { ...e, detail: { ...e.detail, end: 111 } } : e)), /downloaded cached/);
+});
+
+test('suffix ranges need one listed version and cannot leave a one-byte hole', async () => {
+  const rows = await trace('process', { prefix: true });
+  const owner = checkRestart(rows, 'shard', 'process');
+  const check = events => checkOpen(events, owner, { ...match, database: 'alarm', trigger: 'alarm', files: [base, suffix],
+    published: { key: 'alarm-cut', term: 8n, start: 3n, files: [base, suffix] } });
+  const range = patch => change(rows, 'read', e => e.detail.begin === 105 ?
+    { ...e, detail: { ...e.detail, ...patch } } : e);
+  check(range({ end: 120 }));
+  assert.throws(() => check(range({ end: 119 })), /missing page bytes/);
+  for (const etag of ['v3', undefined]) assert.throws(() => check(range({ etag })), /version/);
+  assert.throws(() => check(range({ end: 181 })), /response range/);
+});
+
+test('a committed truncation needs the file even with no page blocks', async () => {
+  const truncation = { ...suffix, bytes: 131, count: 0, after: checksum([]), changes: new Map(), blocks: [] };
+  const files = [base, truncation];
+  const rows = await trace('process', { prefix: true });
+  const owner = checkRestart(rows, 'shard', 'process');
+  const check = events => checkOpen(events, owner, { ...match, database: 'alarm', trigger: 'alarm', files,
+    published: { key: 'alarm-cut', term: 8n, start: 3n, files } });
+  const empty = rows.map(e => {
+    if (e.step.position !== 'alarm') return e;
+    const changes = { 'position-saved': { checksum: truncation.after }, serve: { pages: [] },
+      commit: { preChecksum: truncation.after } };
+    return changes[e.step.operation] ? { ...e, detail: { ...e.detail, ...changes[e.step.operation] } } : e;
+  });
+  const captured = change(empty, 'read', e => e.detail.key !== 'suffix' ? e :
+    { ...e, detail: { ...e.detail, ...(e.detail.begin === 105 ? { begin: 0, end: 120 } : { end: 131 }) } });
+  check(captured);
+  assert.throws(() => check(change(captured, 'read', e => e.detail.key === 'suffix' ? [] : e)), /missing file/);
+  assert.throws(() => check(change(captured, 'read', e => e.detail.key === 'suffix' && e.detail.end === 120 ?
+    { ...e, detail: { ...e.detail, end: 119 } } : e)), /missing file/);
+});
+
+test('a host base and each alarm suffix response must precede persistence', async () => {
+  for (const kind of ['host', 'process']) {
+    const prefix = kind === 'process';
+    const rows = await trace(kind, { prefix, rebuild: !prefix });
+    const owner = checkRestart(rows, 'shard', kind);
+    const fixture = prefix ? { ...match, database: 'alarm', trigger: 'alarm', files: [base, suffix],
+      published: { key: 'alarm-cut', term: 8n, start: 3n, files: [base, suffix] } } : match;
+    // A controlled F0B stop directly after persistence must expose the
+    // missing bytes without relying on any later service event.
+    const coverage = events => checkPersistedReads(events, fixture.database, fixture.files, prefix ? 1n : 0n);
+    for (const stopAfterReads of (prefix ? [1, 2, 3] : [0, 1])) {
+      const stopped = await trace(kind, { prefix, rebuild: !prefix, stopAfterReads });
+      assert.deepEqual(stopped.slice(-3).map(e => e.action), ['reach', 'stop', 'stopped']);
+      assert.equal(stopped.at(-1).step.operation, 'position-saved');
+      if (stopAfterReads === (prefix ? 3 : 1)) coverage(stopped);
+      else assert.throws(() => coverage(stopped), /missing page bytes/);
+    }
+    for (const read of rows.filter(e => e.step.operation === 'read' && e.detail.key === (prefix ? 'suffix' : 'base'))) {
+      const early = change(rows, 'position-saved', e => ({ ...e, sequence: read.sequence - 0.5 }));
+      assert.throws(() => checkOpen(early, owner, fixture), /read must precede position-saved/);
+    }
+  }
 });
 
 test('a term 7 snapshot excludes a late term 6 alarm suffix before choosing the cut', async () => {
