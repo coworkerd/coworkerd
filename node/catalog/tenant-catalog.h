@@ -160,9 +160,30 @@ private:
   std::vector<WithdrawalObserver*> observers;
 };
 
+// Synchronous callbacks on the catalog loop. One serial per shared ID
+// attempt, including retries. Never reenter the catalog from a callback.
+// A host probe can disprove a serving claim before its tenant load ends.
+class CatalogEvents {
+public:
+  virtual ~CatalogEvents() noexcept(false) = default;
+  virtual uint64_t loading(const std::string& id) = 0;
+  virtual bool checking(uint64_t serial, const state::Manifest&) = 0;
+  virtual void observed(const state::Claim&) = 0;
+  virtual void observed(const state::Manifest&) = 0;
+  virtual void forgotten(const std::string& host) = 0;
+  virtual void withdrawn(const std::string& id) = 0;
+  virtual void retired(const std::string& id, bool deleted) = 0;
+  // Check the ticket and return the authorized snapshot before installing.
+  // A null pointer vetoes the publication. No wait before installed().
+  virtual Tenant accept(uint64_t serial, Tenant, uint64_t checkedAt) = 0;
+  virtual void installed(uint64_t serial, const Tenant&) = 0;
+  virtual void failedRead(uint64_t serial, const std::string& id) = 0;
+};
+
 class TenantCatalog: public TenantAccess {
 public:
-  TenantCatalog(CatalogSource&, CatalogLimits, std::string defaultHost, const state::ContentGraph&);
+  TenantCatalog(CatalogSource&, CatalogLimits, std::string defaultHost, const state::ContentGraph&,
+      CatalogEvents* events = nullptr);
   ~TenantCatalog() override;
   kj::Promise<void> start(state::Cursor heads);
   // Share concurrent loads. Never publish a stale result over a newer

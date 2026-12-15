@@ -1,0 +1,222 @@
+#pragma once
+
+#include "availability.h"
+#include "bucket-source.h"
+#include "deployment-handoff.h"
+#include "runtime-consumers.h"
+#include "../invocation-rejection.h"
+
+#include <kj/debug.h>
+
+namespace coworkerd::catalog {
+
+// A cold node can fill all ordinary tenant slots within one window.
+// Two waves of misses across a window boundary can coexist for one second.
+// Use the same recheck interval as namespace retention and claim expiry.
+inline CatalogLimits defaultCatalogLimits(uint64_t recheckMs) {
+  return {256, 512, 1000, 256, 1000, recheckMs};
+}
+
+// One per node on the control loop. Supply the same startAtHeads result
+// to the catalog and the single change reader before loading default.
+// The caller owns the timer, writer discovery cadence and shutdown.
+template <typename Objects>
+class LiveCatalog final: private CatalogEvents, private kj::TaskSet::ErrorHandler {
+public:
+  using Prepared = std::variant<RuntimeRequest, Refusal>;
+  // Queue runtime work without waiting or reentering the catalog.
+  using Updates = std::function<void(std::vector<RuntimeTicket>)>;
+
+  LiveCatalog(BucketSource<Objects>& source, CatalogLimits limits, std::string defaultHost,
+      state::ChangeStore& changes, state::Cursor heads, data::NamespaceRevocations& revoked,
+      DeploymentInvalidation& cache, Updates updates)
+      : source(source), limits(limits), defaultHost(std::move(defaultHost)), cache(cache),
+        updates(std::move(updates)), progress(heads),
+        catalog(source, limits, this->defaultHost, source.contentGraph(), this),
+        binding(source, catalog, revoked), dependencies(catalog),
+        availability([this](Tenant selected) { return dependencies.resolve(std::move(selected)); },
+            [this] { return catalog.missRetryAfterMs(); }),
+        reader(changes, std::move(heads), [this](state::Changes part) { return deliver(std::move(part)); }) {
+    KJ_REQUIRE(bool(this->updates), "missing runtime update queue");
+  }
+  KJ_DISALLOW_COPY_AND_MOVE(LiveCatalog);
+
+  kj::Promise<void> start() {
+    KJ_REQUIRE(!starting, "catalog already started");
+    starting = true;
+    co_await catalog.start(reader.applied());
+    ready = true;
+  }
+
+  TenantAccess& tenants() { return catalog; }
+  NamespaceDispatch& dispatch() { return binding.dispatch; }
+  RuntimeConsumers& consumers() { return runtime; }
+  const DeploymentProgress& deployment() const { return progress; }
+  const Availability& health() const { return availability; }
+  void invalidBucket() { availability.pollFinished(PollOutcome::INVALID_BUCKET); }
+
+  // The caller defers a tick that overlaps a poll. A successful tick
+  // says nothing about either an outstanding or a failed resident load.
+  kj::Promise<void> poll(uint32_t maxEntries, bool discover, bool recheck) {
+    KJ_REQUIRE(running() && !polling, "catalog poll unavailable");
+    polling = true;
+    KJ_DEFER(polling = false);
+    batch = progress.batchVersion();
+    try {
+      co_await reader.poll(maxEntries, discover, recheck);
+      availability.pollFinished(PollOutcome::OK);
+    } catch (...) {
+      availability.pollFinished(PollOutcome::FAILED);
+      throw;
+    }
+  }
+
+  kj::Promise<void> recheckDue() {
+    KJ_REQUIRE(running(), "catalog stopped");
+    return catalog.recheckDue();
+  }
+
+  // Use at the accepting loop before selecting an asset or dispatching
+  // directly. Forward the prepared request itself through subsequent waits.
+  kj::Promise<Prepared> prepare(std::string authority, std::string path) {
+    RuntimeSelection selection = LookupError::STORAGE_UNAVAILABLE;
+    if (running()) {
+      auto checked = progress.hostname(runtimeHostname(authority), source.monotonicMs());
+      selection = co_await selectRuntimeRoute(std::move(authority), std::move(path), defaultHost,
+          std::move(checked), [this](std::string host, std::string path) {
+        return catalog.route(std::move(host), std::move(path));
+      });
+    }
+    co_return co_await prepareRuntimeRequest<Refusal>(runtime, std::move(selection),
+        [this](Lookup selected) { return availability.prepare(std::move(selected)); });
+  }
+
+  kj::Promise<void> drain() {
+    if (!tasks.isEmpty()) co_await tasks.onEmpty();
+  }
+
+  // Send with refusal.status and the supplied response headers. The
+  // request may have waited after selection, even across a window reset.
+  std::string refusalBody(const Refusal& refusal, double deadline, kj::HttpHeaders& headers) const {
+    if (refusal.retryAfterSeconds) {
+      auto ms = catalog.missRetryAfterMs();
+      auto seconds = std::max<uint64_t>(1, ms / 1000 + (ms % 1000 != 0));
+      headers.addPtr("Retry-After", kj::str(seconds));
+    }
+    InvocationRejection error{refusal.status, refusal.code, refusal.reason};
+    error.notExecuted = !refusal.dispatched;
+    error.retryable = refusal.retryable;
+    return invocationRefusalBody(error, deadline, cleanReason(error.reason));
+  }
+
+private:
+  BucketSource<Objects>& source;
+  CatalogLimits limits;
+  std::string defaultHost;
+  DeploymentInvalidation& cache;
+  Updates updates;
+  DeploymentProgress progress;
+  TenantCatalog catalog;
+  typename BucketSource<Objects>::NamespaceBinding binding;
+  Dependencies dependencies;
+  Availability availability;
+  RuntimeConsumers runtime;
+  state::ChangeReader reader;
+  std::map<std::string, RefreshTicket> assigned;
+  uint64_t batch = 0;
+  bool starting = false, ready = false, polling = false;
+  kj::TaskSet tasks{*this};
+
+  bool running() const { return ready && availability.status() != AvailabilityStatus::STOPPED; }
+
+  kj::Promise<void> deliver(state::Changes part) {
+    KJ_REQUIRE(running(), "catalog stopped during poll");
+    auto tickets = deliverChanges(progress, binding.dispatch, cache, batch, part);
+    if (tickets) {
+      batch = progress.batchVersion();
+      for (auto& ticket: *tickets) assigned.insert_or_assign(ticket.tenant, ticket);
+    }
+    // refresh fences the catalog synchronously before its first wait.
+    // Do that even when another cache stalled and this writer must retry.
+    // Subsequent verification is reported by the individual ID loads.
+    tasks.add(catalog.refresh(std::move(part)));
+    KJ_REQUIRE(tickets.has_value(), "incomplete catalog invalidation");
+    co_return;
+  }
+
+  void taskFailed(kj::Exception&& error) override {
+    // No aggregate failure can identify a failed tenant or undo a
+    // successful sibling refresh. The effective outcomes arrive below.
+    KJ_LOG(WARNING, "catalog refresh failed", error);
+  }
+
+  uint64_t loading(const std::string& id) override {
+    auto item = assigned.extract(id);
+    if (!item.empty() && progress.pending(item.mapped())) return item.mapped().serial;
+    return progress.begin(id).serial;
+  }
+
+  bool checking(uint64_t serial, const state::Manifest& manifest) override {
+    return progress.track({manifest.tenantId, serial}, manifest);
+  }
+
+  void observed(const state::Claim& claim) override { progress.observe(claim); }
+  void observed(const state::Manifest& manifest) override { progress.observe(manifest); }
+  void forgotten(const std::string& host) override { progress.forgotten(host); }
+
+  void withdrawn(const std::string& id) override {
+    progress.withdraw(id);
+    runtime.evict(id);
+  }
+
+  void retired(const std::string& id, bool deleted) override {
+    assigned.erase(id);
+    auto ticket = progress.lastResidentRead(id);
+    progress.evict(id);
+    if (!ticket) return;
+    availability.refreshFinished(*ticket, RefreshOutcome::RETIRED);
+    if (deleted) {
+      auto work = runtime.deleted(id, dependencies.dependents(id));
+      if (!work.empty()) updates(std::move(work));
+    } else {
+      runtime.evict(id);
+    }
+    dependencies.evicted(id);
+  }
+
+  Tenant accept(uint64_t serial, Tenant candidate, uint64_t checkedAt) override {
+    RefreshTicket ticket{candidate->manifest.tenantId, serial};
+    if (!progress.pending(ticket) || availability.status() == AvailabilityStatus::STOPPED) return {};
+    const auto next = checkedAt > UINT64_MAX - limits.recheckMs ? UINT64_MAX : checkedAt + limits.recheckMs;
+    DeploymentProgress::Deadlines due;
+    for (auto& proof: candidate->verified) due.emplace(proof.hostname, next);
+    if (!progress.finish(ticket, std::move(candidate), {}, due)) {
+      if (progress.resident(ticket.tenant)) availability.refreshFinished(ticket, RefreshOutcome::FAILED);
+      return {};
+    }
+    return progress.current(ticket.tenant, checkedAt);
+  }
+
+  void installed(uint64_t serial, const Tenant& view) override {
+    const auto& id = view->manifest.tenantId;
+    auto callers = dependencies.dependents(id);
+    auto work = runtime.publish(view, callers);
+    availability.refreshFinished({id, serial}, RefreshOutcome::VERIFIED);
+    if (!work.empty()) updates(std::move(work));
+    if (!callers.empty()) {
+      // A provider hit may be replaced before this continuation runs.
+      tasks.add(kj::evalLater([this, view]() -> kj::Promise<void> {
+        if (running() && catalog.isCurrent(view)) co_await dependencies.refresh(view->manifest.tenantId);
+      }));
+    }
+  }
+
+  void failedRead(uint64_t serial, const std::string& id) override {
+    RefreshTicket ticket{id, serial};
+    if (!progress.pending(ticket)) return;
+    progress.finish(ticket, nullptr);
+    if (progress.resident(id)) availability.refreshFinished(ticket, RefreshOutcome::FAILED);
+  }
+};
+
+}  // namespace coworkerd::catalog

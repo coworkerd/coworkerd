@@ -73,7 +73,9 @@ public:
   std::optional<Lookup> hostname(const std::string& name, uint64_t nowMs) const;
   // Once the manifest arrives, register its dependencies BEFORE starting
   // claim or namespace checks. Omit only for a dependency-free candidate.
-  // Never reuse results checked before registration.
+  // Never reuse results checked before registration. A hostname-first
+  // probe must stay registered with the catalog from before its read
+  // through transfer to the ID fork and this ticket's own checks.
   bool track(const RefreshTicket&, const state::Manifest&);
   // Pass a verified result, or null on failure. Only an active installation
   // returns true. Publication and bookkeeping cannot yield or call out.
@@ -89,6 +91,15 @@ public:
   using Deadlines = std::map<std::string, uint64_t>;
   bool finish(const RefreshTicket&, Tenant candidate, std::span<const state::Claim> winners = {},
       const Deadlines& recheckAt = {});
+  // Evidence found by a cold lookup or recheck can precede the change
+  // entry. Revoke immediately, even during the grace period of a gap.
+  void observe(const state::Claim&);
+  void observe(const state::Manifest&);
+  void forgotten(const std::string& host);
+  void withdraw(const std::string& tenant);
+  bool pending(const RefreshTicket&) const;
+  bool resident(const std::string& tenant) const;
+  std::optional<RefreshTicket> lastResidentRead(const std::string& tenant) const;
   void evict(const std::string& tenant);
 
   // Capture before a read. A revision of the local cursor, including
@@ -152,7 +163,7 @@ private:
     Deadlines deadlines;
     uint64_t firstGap = 0;
     bool expired(const std::string& host, uint64_t nowMs) const;
-    uint64_t installed = 0, required = 0, ticket = 0;
+    uint64_t installed = 0, required = 0, ticket = 0, latest = 0;
     bool pending = true;
   };
   // A later gap may also cover tenants loaded after an earlier one.

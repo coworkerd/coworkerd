@@ -112,10 +112,11 @@ struct TenantCatalog::State {
   CatalogSource& source;
   CatalogLimits limits;
   const ContentGraph& graph;
+  CatalogEvents* events;
   std::string defaultHost;
   State(TenantCatalog& catalog, CatalogSource& source, CatalogLimits limits,
-      std::string defaultHost, const ContentGraph& graph)
-      : catalog(catalog), source(source), limits(limits), graph(graph),
+      std::string defaultHost, const ContentGraph& graph, CatalogEvents* events)
+      : catalog(catalog), source(source), limits(limits), graph(graph), events(events),
         defaultHost(catalogHost(std::move(defaultHost))) {}
 
   Cursor cursor;
@@ -180,6 +181,7 @@ struct TenantCatalog::State {
   void withdraw(Resident& item) {
     forgetClaims(item);
     item.unavailable = true;
+    if (events) events->withdrawn(item.tenant->manifest.tenantId);
     catalog.notifyWithdrawal(item.tenant->manifest.tenantId);
   }
 
@@ -200,7 +202,8 @@ struct TenantCatalog::State {
             [&](const Binding& b) { return b.entry.id == ns; })) withdraw(it->second);
   }
 
-  void remove(const std::string& id) {
+  void remove(const std::string& id, bool deleted = false) {
+    if (events) events->retired(id, deleted);
     auto it = residents.find(id);
     if (it == residents.end()) return;
     forgetClaims(it->second);
@@ -215,11 +218,18 @@ struct TenantCatalog::State {
     return true;
   }
 
-  Lookup publish(const std::string& id, Tenant tenant, bool requested) {
+  Lookup publish(const std::string& id, Tenant tenant, bool requested, uint64_t serial) {
     auto it = residents.find(id);
     bool replacing = it != residents.end();
+    bool full = !replacing && residents.size() >= limits.maxTenants;
+    if (full && lru.empty()) return LookupError::CACHE_FULL;
+    auto checkedAt = source.monotonicMs();
+    if (events) {
+      tenant = events->accept(serial, std::move(tenant), checkedAt);
+      if (!tenant) return LookupError::STORAGE_UNAVAILABLE;
+    }
     if (!replacing) {
-      if (residents.size() >= limits.maxTenants && !evictOne()) return LookupError::CACHE_FULL;
+      if (full) evictOne();
       auto position = id == DEFAULT_TENANT ? lru.end() : lru.insert(lru.end(), id);
       it = residents.emplace(id, Resident{nullptr, 0, 0, position}).first;
     } else {
@@ -232,15 +242,18 @@ struct TenantCatalog::State {
     }
     it->second.unavailable = false;
     it->second.tenant = std::move(tenant);
-    it->second.checked = source.monotonicMs();
+    it->second.checked = checkedAt;
     if (replacing) catalog.notifyReplacement(it->second.tenant->manifest);
-    return view(it->second, requested);
+    auto result = view(it->second, requested);
+    if (events) events->installed(serial, result);
+    return result;
   }
 
   // Register each read before asking the source. A refresh can then fence
   // an in-flight read even before its first reply identifies a revision.
   // All waiters stay on the same fork across a retry.
   struct Load {
+    uint64_t serial = 0;
     uint64_t minimum = 0, revision = 0, minimumSlot = 0;
     unsigned waiters = 0;
     bool retry = false, refreshOnly = false;
@@ -314,7 +327,10 @@ struct TenantCatalog::State {
       load->claim = std::move(claim);
       load->prefetched = std::move(prefetched);
       pending.emplace(name, load);
-      if (name.kind == Name::ID) ++activeIds;
+      if (name.kind == Name::ID) {
+        ++activeIds;
+        if (events) load->serial = events->loading(name.value);
+      }
       // Install the fork before invoking even a synchronously replying source.
       load->result = kj::evalLater([this, name, slot = load.get()] { return run(name, *slot); }).fork();
     }
@@ -322,7 +338,10 @@ struct TenantCatalog::State {
     KJ_DEFER({
       if (--load->waiters == 0) {
         auto it = pending.find(name);
-        if (it != pending.end() && it->second == load) finish(name);
+        if (it != pending.end() && it->second == load) {
+          finish(name);
+          if (events && name.kind == Name::ID) events->failedRead(load->serial, name.value);
+        }
       }
     });
     co_return co_await load->result.addBranch();
@@ -332,6 +351,7 @@ struct TenantCatalog::State {
   // as we see it, even if fetching the new owner's content later fails.
   void observeClaim(const Claim& claim, const Load& observer) {
     auto owner = owners.find(claim.hostname);
+    if (events) events->observed(claim);
     if (owner != owners.end() && owner->second.sequence < claim.sequence) {
       owners.erase(owner);
       changedHost(claim.hostname);
@@ -361,6 +381,7 @@ struct TenantCatalog::State {
   // Keep the newer observation on the outstanding reads themselves. A
   // resident may be evicted before the earlier reply arrives.
   void observeManifest(const Manifest& manifest, Load& observer) {
+    if (events) events->observed(manifest);
     auto& id = manifest.tenantId;
     auto revision = manifest.revision;
     observer.revision = revision;
@@ -391,7 +412,7 @@ struct TenantCatalog::State {
   // A historical claim can reveal deletion before an ID refresh. Retire
   // all proofs and prevent a delayed read from installing them again.
   void observeDeletion(const std::string& id, const Load& observer) {
-    remove(id);
+    remove(id, true);
     invalidateReads(id, 0, observer);
   }
 
@@ -425,6 +446,7 @@ struct TenantCatalog::State {
   kj::Promise<Lookup> run(Name name, Load& load) {
     Lookup result;
     do {
+      if (events && name.kind == Name::ID && load.retry) load.serial = events->loading(name.value);
       load.retry = false;
       load.revision = 0;
       load.checking.clear();
@@ -451,13 +473,18 @@ struct TenantCatalog::State {
     // No suspension between checking the fence and installing the result.
     finish(name);
     bool evicted = load.refreshOnly && !residents.contains(name.value);
+    // A change can restart this shared read after eviction. Close its
+    // replacement ticket without making the slot resident.
+    if (evicted && events) events->retired(name.value, false);
     if (failed(result, LookupError::NOT_FOUND)) {
       if (name.kind == Name::ID) observeDeletion(name.value, load);
       if (!evicted) misses.remember(name, source.monotonicMs(), limits);
     } else if (!evicted && name.kind == Name::ID && std::holds_alternative<Tenant>(result)) {
       misses.erase(name);
-      result = publish(name.value, std::get<Tenant>(result), !load.refreshOnly);
+      result = publish(name.value, std::get<Tenant>(result), !load.refreshOnly, load.serial);
     }
+    if (events && name.kind == Name::ID && !failed(result, LookupError::NOT_FOUND) &&
+        !std::holds_alternative<Tenant>(result)) events->failedRead(load.serial, name.value);
     co_return result;
   }
 
@@ -593,11 +620,15 @@ struct TenantCatalog::State {
       if (manifest->status == "deleting") co_return LookupError::NOT_FOUND;
       if (manifest->status != "active") co_return LookupError::STORAGE_UNAVAILABLE;
       observeManifest(*manifest, load);
+      if (events && !events->checking(load.serial, *manifest)) co_return LookupError::STORAGE_UNAVAILABLE;
       next->verified.clear();
       bool confirm = false;
       for (auto& [host, pair] : manifest->hostnames) {
         if (!pair.sequence) co_return LookupError::STORAGE_UNAVAILABLE;
         if (host == defaultHost) continue;
+        // The HOST fork was registered before latest(). The ID fork
+        // takes over the same fence before HOST can leave pending.
+        // Both invalidate the supplied proof on a fresh announcement.
         bool supplied = load.claim && load.claim->hostname == host;
         auto& sequence = load.checking[host];
         sequence = 0;
@@ -630,6 +661,7 @@ struct TenantCatalog::State {
       }
       if (latest->revision == manifest->revision && latest->computation == manifest->computation) break;
       manifest = std::move(latest);
+      if (events) load.serial = events->loading(id);
     }
     next->manifest = std::move(*manifest);
     for (auto [entry, kind] : activeNamespaces(next->manifest)) {
@@ -834,6 +866,9 @@ struct TenantCatalog::State {
         misses.erase({Name::HOST, host});
         owners.erase(host);
         claims.insert(host);
+        // This catalog has dropped both answers, even if another cache
+        // is still holding up the writer's acknowledgement.
+        if (events) events->forgotten(host);
         changedHost(host);
       }
     }
@@ -911,8 +946,8 @@ struct TenantCatalog::State {
 };
 
 TenantCatalog::TenantCatalog(CatalogSource& source, CatalogLimits limits, std::string defaultHost,
-    const state::ContentGraph& graph)
-    : state(std::make_unique<State>(*this, source, limits, std::move(defaultHost), graph)) {
+    const state::ContentGraph& graph, CatalogEvents* events)
+    : state(std::make_unique<State>(*this, source, limits, std::move(defaultHost), graph, events)) {
   KJ_REQUIRE(limits.maxTenants > 0 && limits.windowMs > 0, "invalid tenant catalog limits");
 }
 
