@@ -4447,6 +4447,30 @@ void closedFacetBeforeFirstPage(kj::WaitScope& wait) {
   KJ_REQUIRE(io.settleRequests == 1 && io.attempts.size() == 1 && io.streams.at(1).settledThrough == 5);
 }
 
+// Durable §§6.4, 10: departure reads a settled facet's mark again. When
+// the namespace is deleted during that read, departure waits for the
+// discard and leaves neither the row nor its answer entry.
+void deletionDuringClosedCheck(kj::WaitScope& wait) {
+  Fake io;
+  PartnerLog log("peer", io, 30000, io.limit, io);
+  confirmed(Record{1, facet}.send(log).wait(wait), 1, facet);
+  io.deletedFacets.insert(Fake::markOf(facet));
+  log.tick(90000).wait(wait);
+  KJ_REQUIRE(io.settles == 1 && io.durable.empty() && io.markReads == 1);
+  io.holdMark = 2;
+  io.markGate.hold = true;
+  auto leaving = log.leavePermanently();
+  KJ_REQUIRE(!leaving.poll(wait) && io.markReads == 2);
+  io.status = PartnerNamespace::MARKED_DELETED;
+  io.discardGate.hold = true;
+  io.markGate.release();
+  KJ_REQUIRE(!leaving.poll(wait) && io.discardRequests == 1 && io.discards == 0 && !io.rows.empty());
+  io.discardGate.release();
+  leaving.wait(wait);
+  auto& answer = io.roster[Fake::Scope{shard.namespaceId, shard.number, old}];
+  KJ_REQUIRE(io.rows.empty() && io.discards == 1 && answer.empty());
+}
+
 // Durable §§3, 6.3: only a chain from commit 1 proves the predecessor, and
 // only a file of this term may cover past it. Nonempty listings without an
 // eligible image let nothing go up.
@@ -4615,4 +4639,5 @@ int main() {
   closedFacetBeforeFirstPage(wait);
   ineligibleNames(wait);
   cyclingListing(wait);
+  deletionDuringClosedCheck(wait);
 }

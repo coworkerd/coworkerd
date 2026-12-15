@@ -1094,6 +1094,9 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
     if (stream.facetMarked) {
       if (scoped || stopping) co_await checkFacet(id);
       else if (!settledFacet(entry, stream) || stream.needsDiscard) co_await discardDeleted(pos);
+      // The mark read or the settlement can span namespace deletion,
+      // which still reclaims the row before departure ends (§§6.4, 10).
+      if (!live(ns)) co_await discardDeleted(pos);
       co_return;
     }
     KJ_REQUIRE(entry.lastRetained <= pos.through, "cannot upload across a missing partner commit");
