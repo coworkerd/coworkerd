@@ -356,6 +356,12 @@ locator and start. Resume publication and check that only the accepted
 nonce has a locator and that both terms have an OPEN start. There must be
 no release marker.
 
+Immediately after adoption, bind the new term to the same connections.
+Before the next refresh, connection event or bucket read, check that the
+new binding reports term 2 with one recorded partner, a default of three
+and no local-only confirmation. The owner is still waiting for eligible
+partners. The old binding must report nothing.
+
 List the bucket independently. Both cuts must still name term 1. Each
 object has one cut, and only the object ending in `f` has a small log.
 The first object accepts the listed cut without another PUT. Two callers

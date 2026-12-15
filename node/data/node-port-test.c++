@@ -201,17 +201,21 @@ void writeStep(std::string_view operation, uint64_t number, WriteAttempt attempt
 
 struct IdleDrain: LeavingIO {
   NodeGrant& grant;
-  const NodeImage& initial;
+  const TermRecord& winner;
+  std::function<bool()> writerCurrent;
   unsigned stops = 0, uploads = 0;
-  IdleDrain(NodeGrant& grant, const NodeImage& initial): grant(grant), initial(initial) {}
+  IdleDrain(NodeGrant& grant, const TermRecord& winner, std::function<bool()> writerCurrent)
+      : grant(grant), winner(winner), writerCurrent(std::move(writerCurrent)) {}
+  IdleDrain(NodeGrant& grant, const NodeImage& initial)
+      : IdleDrain(grant, initial.winner, initial.writerCurrent) {}
   bool leaseValid() const override { return grant.live(); }
   std::optional<Member> selfMember() const override { return self; }
   void stopConfirming(const TermRecord& old) override {
-    KJ_REQUIRE(old == initial.winner && !initial.writerCurrent() && !stops);
+    KJ_REQUIRE(old == winner && !writerCurrent() && !stops);
     ++stops;
   }
   kj::Promise<void> uploadAll(TermRecord old) override {
-    KJ_REQUIRE(stops == 1 && old == initial.winner && !initial.writerCurrent());
+    KJ_REQUIRE(stops == 1 && old == winner && !writerCurrent());
     ++uploads;
     co_return;
   }
@@ -391,6 +395,15 @@ Term growPartners(kj::WaitScope& wait, ObjectStore& objects, NodeGrant& grant, N
   auto result = attempt.addBranch().wait(wait);
   KJ_REQUIRE(result.status == Takeover::OPEN && !binding->active() && dispatches == 2 &&
       worker.stops == 1 && worker.uploads == 3 && created == 1 && observed == 1);
+  // No refresh, I/O or connection event between adoption and this
+  // inspection. The new binding must replay the complete four-member
+  // view, even though its accepted proposal predates the last join.
+  IdleDrain idle(grant, *second, [] { return false; });
+  auto current = NodePartners::bind(grant, members, {registry, claim.fenced}, links, idle, [](const auto&) {});
+  auto report = current->reportFor(db);
+  KJ_REQUIRE(current->active() && report.has_value() && report->openTerm == 2 &&
+      report->recorded == 1 && report->defaultPartners == 3 && !report->localFlushAlone &&
+      report->blocker == PartnerBlocker::ELIGIBILITY && !idle.stops && !idle.uploads);
   KJ_REQUIRE(!terms.release(scope, 1).wait(wait) && terms.start(scope, 2).wait(wait) == Start::OPEN &&
       terms.latest(scope).wait(wait) == second && !terms.fenced(*second) && terms.fenced(old));
   KJ_REQUIRE(!binding->reportFor(db));
