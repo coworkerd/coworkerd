@@ -1043,6 +1043,8 @@ is active. A delayed create after deletion grants no access. Section 6.3 covers 
   this observation even on the same clock. Losing the evidence starts the wait again
   from a fresh complete check. Recheck the marker and registration before writing.
 - A successful check requires the marker and the complete feature listing from the same bucket.
+  An object under `cluster/features/` whose name does not fit section 4 fails the check,
+  as an unknown must-understand feature does. It is neither skipped nor deleted.
   A stalled poll supplies no such evidence and does not extend another writer’s interval. A feature
   requiring all members to have observed the registration states that condition in its definition.
   For such a feature the writer must also obtain this evidence. Otherwise the timed check
