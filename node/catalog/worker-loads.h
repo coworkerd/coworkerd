@@ -2,6 +2,7 @@
 
 #include "../invocation-leases.h"
 #include "worker-source.h"
+#include "coworkerd.capnp.h"
 
 namespace coworkerd::catalog {
 
@@ -12,6 +13,37 @@ class WorkerLoads final {
 public:
   explicit WorkerLoads(const InvocationLeases& leases): leases(leases) {}
   KJ_DISALLOW_COPY_AND_MOVE(WorkerLoads);
+
+  // Only the executing node supplies secrets. Select a single view for
+  // the entire descriptor and never look up a missing value in another one.
+  static void describe(v1::rpc::InvocationDescriptor::Builder descriptor, const VersionDefinition& version,
+      const WorkerSource* source, const DeploymentState* files) {
+    KJ_REQUIRE((source != nullptr) != (files != nullptr), "ambiguous Worker source");
+    KJ_REQUIRE(!source || &source->version() == &version, "Worker descriptor changed after admission");
+    descriptor.setWorkerId(version.workerId.c_str());
+    descriptor.setVersionId(version.versionId.c_str());
+    descriptor.setCompatibilityDate(version.compatibilityDate.c_str());
+    descriptor.setMainModule(version.mainModule.c_str());
+    descriptor.setContentHash((source ? source->loaderPin().contentHash : version.contentHash).c_str());
+    descriptor.setDefinitionHash(version.definitionHash.c_str());
+    descriptor.setFormat(version.format.c_str());
+    if (!version.secrets.empty()) {
+      auto secrets = descriptor.initSecrets(version.secrets.size());
+      for (size_t i = 0; i < version.secrets.size(); ++i) {
+        const auto& name = version.secrets[i];
+        const std::string* value;
+        if (source) {
+          value = &source->bound().secrets.at(name);
+        } else {
+          const auto* secret = files->secret(version.workerId, name);
+          KJ_REQUIRE(secret != nullptr, "secret unavailable at dispatch", version.workerId.c_str(), name.c_str());
+          value = &secret->value;
+        }
+        secrets[i].setName(name.c_str());
+        secrets[i].setValue(capnp::Text::Reader(value->data(), value->size()));
+      }
+    }
+  }
 
   class Probe final {
   public:

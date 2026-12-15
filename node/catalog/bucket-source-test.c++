@@ -1352,11 +1352,7 @@ struct Gateway final: SelectedIngressOwner {
   unsigned calls = 0;
 
   explicit Gateway(Node& n): Gateway(n.live) {}
-  explicit Gateway(LiveCatalog<Store>& live): ingress(live, {7, 128}, {}, stats, timer, table,
-      [this](AdmittedIngress admitted, kj::HttpMethod method, kj::StringPtr url,
-          const kj::HttpHeaders& headers, kj::AsyncInputStream& body, Response& response, double deadline) {
-    return dispatch(std::move(admitted), method, url, headers, body, response, deadline);
-  }) {}
+  explicit Gateway(LiveCatalog<Store>& live): ingress(live, {7, 128}, {}, stats, timer, table) {}
   bool selectsIngressOnControl() const override { return true; }
   bool usesNativeIngressPreparation() const override { return true; }
   void observeForwardingRefusals(uint64_t) override {}
@@ -1370,7 +1366,9 @@ struct Gateway final: SelectedIngressOwner {
   const double requestDeadline = monotonicTimeMs() + 5000;
   kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
       kj::AsyncInputStream& body, Response& response) override {
-    return ingress.serve(method, url, headers, body, response, requestDeadline);
+    GatewayIngress& control = ingress;
+    auto accepted = co_await control.accept(method, url, headers, response, requestDeadline);
+    if (accepted) co_await dispatch(std::move(*accepted), method, url, headers, body, response, requestDeadline);
   }
   std::string lastBody, lastUrl;
   kj::Promise<void> dispatch(AdmittedIngress admitted, kj::HttpMethod method, kj::StringPtr url,
@@ -1881,21 +1879,18 @@ struct RestartGateway final: kj::HttpService {
 
   RestartGateway(kj::AsyncIoProvider& io, LiveCatalog<Store>& live,
       const std::map<std::string, uint16_t>& ports)
-      : io(io), ports(ports), ingress(live, {7, 128}, {}, stats, io.getTimer(), table,
-          [this](AdmittedIngress admitted, kj::HttpMethod method, kj::StringPtr url,
-              const kj::HttpHeaders& headers, kj::AsyncInputStream&, Response& response, double) {
-        return dispatch(std::move(admitted), method, url, headers, response);
-      }) {}
+      : io(io), ports(ports), ingress(live, {7, 128}, {}, stats, io.getTimer(), table) {}
 
   kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
-      kj::AsyncInputStream& body, Response& response) override {
-    return ingress.serve(method, url, headers, body, response, monotonicTimeMs() + 5000);
+      kj::AsyncInputStream&, Response& response) override {
+    auto accepted = co_await ingress.accept(method, url, headers, response, monotonicTimeMs() + 5000);
+    if (accepted) co_await dispatch(std::move(*accepted), method, url, headers, response);
   }
   kj::Promise<void> dispatch(AdmittedIngress admitted, kj::HttpMethod method, kj::StringPtr url,
       const kj::HttpHeaders& headers, Response& response) {
-    WorkerSource source(std::make_shared<const RuntimeClosure>(std::move(admitted.execution.source)),
-        versionPin(*admitted.selection.version));
-    auto addr = co_await io.getNetwork().parseAddress("127.0.0.1", ports.at(loaderPayload(source)));
+    auto source = admitted.takeSource();
+    auto addr = co_await io.getNetwork().parseAddress("127.0.0.1", ports.at(loaderPayload(*source)));
+    admitted.placement.reset();
     auto client = kj::newHttpClient(io.getTimer(), table, *addr);
     auto request = client->request(method, url, headers, uint64_t{0});
     auto reply = co_await request.response;
@@ -2171,10 +2166,11 @@ void httpAdmission(kj::WaitScope& wait) {
       !pending.selection.pins->contains("b/policy") &&
       std::get<LookupError>(pair.live.tenants().byId("c").wait(wait)) == LookupError::CACHE_FULL,
       "missing provider pin or exposed policy as source binding");
+  auto selectedSource = pending.takeSource();
   pending.placement.reset();
   check(std::holds_alternative<Tenant>(pair.live.tenants().byId("c").wait(wait)) &&
       pending.request.views().outbound.value()->manifest.tenantId == "b" &&
-      pending.execution.outbound->definition("b/policy").versionId == "policy-v1",
+      selectedSource->outbound() && selectedSource->outbound()->definition("b/policy").versionId == "policy-v1",
       "release discarded the admitted policy");
 }
 
@@ -2277,17 +2273,47 @@ void workerLoads(kj::WaitScope& wait) {
   Gateway gateway(n);
   check(gateway.send(wait, "/asset/to-worker").status == 204, "missing Worker load admission");
   auto& admitted = gateway.worker.value();
-  auto source = std::make_shared<const WorkerSource>(
-      std::make_shared<const RuntimeClosure>(std::move(admitted.execution.source)),
-      versionPin(*admitted.selection.version));
-  auto pin = source->loaderPin();
-  auto expected = source->sourceJson(pin);
   InvocationLeases leases;
   WorkerLoads loads(leases);
   auto refuse = [](auto action) {
     try { action(); } catch (const kj::Exception&) { return; }
     throw std::runtime_error("unowned Worker load");
   };
+  auto original = admitted.selection.pins;
+  auto changed = std::make_shared<VersionPins>(*original);
+  admitted.selection.pins = changed;
+  changed->at("a/site").definitionHash = n.asset.key.hash;
+  refuse([&] { admitted.takeSource(); });
+  changed->at("a/site") = original->at("a/site");
+  changed->emplace("b/site", original->at("a/site"));
+  refuse([&] { admitted.takeSource(); });
+  admitted.selection.pins = original;
+  admitted.selection.workerId = "b/site";
+  refuse([&] { admitted.takeSource(); });
+  admitted.selection.workerId = "a/site";
+  auto root = admitted.execution.source.workers.extract("a/site");
+  refuse([&] { admitted.takeSource(); });
+  admitted.execution.source.workers.insert(std::move(root));
+  auto version = admitted.selection.version;
+  admitted.selection.version = std::make_shared<const VersionDefinition>(*version);
+  refuse([&] { admitted.takeSource(); });
+  admitted.selection.version = std::move(version);
+  auto placement = std::move(admitted.placement);
+  refuse([&] { admitted.takeSource(); });
+  admitted.placement = std::move(placement);
+  auto source = admitted.takeSource();
+  refuse([&] { admitted.takeSource(); });
+  check(&source->version() == admitted.selection.version.get() && !source->outbound(),
+      "lost the exact selected revision");
+  admitted.placement.reset();
+  capnp::MallocMessageBuilder descriptor;
+  auto wire = descriptor.initRoot<v1::rpc::InvocationDescriptor>();
+  WorkerLoads::describe(wire, source->version(), source.get(), nullptr);
+  VersionPin pin{wire.getWorkerId().cStr(), wire.getVersionId().cStr(),
+      wire.getContentHash().cStr(), wire.getDefinitionHash().cStr()};
+  check(pin == source->loaderPin() && wire.getCompatibilityDate() == "2025-01-01" &&
+      wire.getMainModule() == "main.js" && wire.getFormat() == "v2", "wrong loader descriptor");
+  auto expected = source->sourceJson(pin);
   auto publish = [&](uint64_t generation) {
     InvocationLeaseState lease{"tree", {4, 2}, 0, 30, admitted.selection.pins, "node"};
     lease.workerSource = source;
@@ -2385,6 +2411,9 @@ void dispatchPlans() {
   auto bound = bind();
   WorkerSource source(bound, selected);
   auto plain = source.plainDispatch(7, 128);
+  check(source.namespaceId("Owner") == ns && source.namespaceId("other").empty() &&
+      source.secretValues() == std::set<std::string>{"original"} &&
+      source.loadRevision() == plainPlanFingerprint(plain.plan), "incorrect execution settings");
   auto root = source.rootDispatch(7, 128, ns, object, 12, 44, 3);
   check(root && root->selection.contains("\"dataEpoch\":\"12\"") &&
       root->selection.contains("\"alarmFacetId\":3") && root->selection.contains(object) &&
@@ -2408,14 +2437,15 @@ void dispatchPlans() {
 
   w.secrets.at("CONFIG").value.ciphertext = "second-sealed-value";
   WorkerSource updated(bind(), selected);
-  check(plainPlanFingerprint(plain.plan) != plainPlanFingerprint(updated.plainDispatch(7, 128).plan) &&
+  check(source.loadRevision() != updated.loadRevision() &&
+      plainPlanFingerprint(plain.plan) != plainPlanFingerprint(updated.plainDispatch(7, 128).plan) &&
       root->fingerprint != updated.rootDispatch(7, 128, ns, object, 12, 0, 0).value().fingerprint,
       "same-time secret change reused a running isolate");
   w.namespaces.at("Owner").status = "deleting";
   f.tenant.databases.at("orders").status = "restoring";
   WorkerSource closing(bind(), selected);
   auto stale = closing.plainDispatch(7, 128);
-  check(!closing.rootDispatch(7, 128, ns, object, 12, 0, 0) &&
+  check(closing.namespaceId("Owner").empty() && !closing.rootDispatch(7, 128, ns, object, 12, 0, 0) &&
       !stale.selection.contains(db) && !stale.selection.contains(ns), "inactive namespace still bound");
   check(source.plainDispatch(7, 128).descriptor(base) == wire &&
       source.rootDispatch(7, 128, ns, object, 12, 44, 3)->plan == root->plan,
@@ -2424,6 +2454,25 @@ void dispatchPlans() {
     try { action(); } catch (const kj::Exception&) { return; }
     throw std::runtime_error("incomplete dispatch accepted");
   };
+  DeploymentState files;
+  auto describe = [&](const VersionDefinition& version, const WorkerSource* input, const DeploymentState* file,
+      const std::string& expected, const std::string& hash) {
+    capnp::MallocMessageBuilder message;
+    auto wire = message.initRoot<v1::rpc::InvocationDescriptor>();
+    WorkerLoads::describe(wire, version, input, file);
+    auto secrets = wire.getSecrets();
+    check(secrets.size() == 1 && secrets[0].getName() == "CONFIG" && secrets[0].getValue() == expected.c_str() &&
+        wire.getContentHash() == hash.c_str(), "descriptor crossed deployment views");
+  };
+  const auto& version = source.version();
+  refuse([&] { describe(version, &updated, nullptr, "", ""); });
+  refuse([&] { describe(version, &source, &files, "", ""); });
+  refuse([&] { describe(version, nullptr, nullptr, "", ""); });
+  refuse([&] { describe(version, nullptr, &files, "", ""); });
+  files.apply({{deploymentSecretKey(version.workerId, "CONFIG"), secretRecordJson("file", 19)}}, false, 1);
+  describe(version, nullptr, &files, "file", selected.contentHash);
+  describe(version, &source, nullptr, "original", source.loaderPin().contentHash);
+  describe(updated.version(), &updated, nullptr, "replacement", source.loaderPin().contentHash);
   auto bad = std::make_shared<RuntimeClosure>(*bound);
   bad->workers.erase("a/child");
   refuse([&] { WorkerSource(bad, selected).plainDispatch(7, 128); });

@@ -6,17 +6,6 @@
 
 namespace coworkerd::catalog {
 
-// Keep the execution on the control loop. Only the immutable version
-// and its pins need to travel with the accepting loop's selection.
-struct AdmittedIngress {
-  DeploymentState::Selection selection;
-  RuntimeRequest request;
-  RuntimeExecution execution;
-  // Release after placement or on cancellation. The two request views
-  // and executable closures must survive through the last response use.
-  std::unique_ptr<PendingPlacement> placement;
-};
-
 // Give the ordinary HTTP asset layer a reader restricted to one selected
 // package. A hash alone is never enough to cross the package boundary.
 class IngressAssets final: public AssetReader {
@@ -60,26 +49,13 @@ private:
 template <typename Objects>
 class HttpIngress final: public GatewayIngress {
 public:
-  using Dispatch = std::function<kj::Promise<void>(AdmittedIngress, kj::HttpMethod, kj::StringPtr,
-      const kj::HttpHeaders&, kj::AsyncInputStream&, kj::HttpService::Response&, double)>;
-
   HttpIngress(LiveCatalog<Objects>& live, WorkerLimits limits, OpenSecret open,
-      AssetStats& stats, kj::Timer& timer, const kj::HttpHeaderTable& table, Dispatch dispatch)
-      : live(live), limits(limits), open(std::move(open)), stats(stats), timer(timer), table(table),
-        dispatch(std::move(dispatch)) {
-    KJ_REQUIRE(bool(this->dispatch), "missing tenant ingress dispatch");
-  }
+      AssetStats& stats, kj::Timer& timer, const kj::HttpHeaderTable& table)
+      : live(live), limits(limits), open(std::move(open)), stats(stats), timer(timer), table(table) {}
   KJ_DISALLOW_COPY_AND_MOVE(HttpIngress);
 
-  kj::Promise<void> serve(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
-      kj::AsyncInputStream& body, kj::HttpService::Response& response, double deadline) override {
-    auto admitted = co_await accept(method, url, headers, response, deadline);
-    if (!admitted) co_return;
-    co_await dispatch(std::move(*admitted), method, url, headers, body, response, deadline);
-  }
-
   kj::Promise<std::optional<AdmittedIngress>> accept(kj::HttpMethod method, kj::StringPtr url,
-      const kj::HttpHeaders& headers, kj::HttpService::Response& response, double deadline) {
+      const kj::HttpHeaders& headers, kj::HttpService::Response& response, double deadline) override {
     std::string host = "localhost";
     KJ_IF_SOME(value, headers.get(kj::HttpHeaderId::HOST)) { host = value.cStr(); }
     auto path = requestPath(url);
@@ -127,7 +103,6 @@ private:
   AssetStats& stats;
   kj::Timer& timer;
   const kj::HttpHeaderTable& table;
-  Dispatch dispatch;
 
   std::optional<RuntimeExecution> bind(const RuntimeRequest& request) {
     // Never include a thrown secret or storage diagnostic in the response.

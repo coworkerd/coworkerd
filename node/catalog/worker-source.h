@@ -4,6 +4,7 @@
 #include "runtime-consumers.h"
 #include "code-package.h"
 #include "state/manifest.h"
+#include "tenancy.h"
 
 #include <kj/debug.h>
 
@@ -16,8 +17,9 @@ namespace coworkerd::catalog {
 // when some of its objects came from a forwarded request.
 class WorkerSource final {
 public:
-  WorkerSource(std::shared_ptr<const RuntimeClosure> closure, const VersionPin& selected)
-      : closure(std::move(closure)), loader(selected) {
+  WorkerSource(std::shared_ptr<const RuntimeClosure> closure, const VersionPin& selected,
+      std::shared_ptr<const RuntimeClosure> policy = {})
+      : closure(std::move(closure)), policy(std::move(policy)), loader(selected) {
     KJ_REQUIRE(this->closure != nullptr, "missing Worker closure");
     auto bound = this->closure->workers.find(selected.workerId);
     KJ_REQUIRE(bound != this->closure->workers.end() && bound->second.pin == selected,
@@ -33,6 +35,38 @@ public:
   const VersionPin& loaderPin() const { return loader; }
 
   const VersionDefinition& version() const { return closure->definition(loader.workerId); }
+
+  // Keep the policy closure separate. It cannot supply a service pin
+  // or a module for the calling Worker.
+  const std::shared_ptr<const RuntimeClosure>& outbound() const { return policy; }
+
+  const BoundWorker& bound() const { return closure->workers.at(loader.workerId); }
+
+  std::set<std::string> secretValues() const {
+    std::set<std::string> result;
+    for (const auto& [name, value]: bound().secrets)
+      if (!value.empty()) result.insert(value);
+    return result;
+  }
+
+  std::string namespaceId(const std::string& name) const {
+    const auto& workers = closure->revision->view()->manifest.workers;
+    auto worker = workers.find(workerNameOf(loader.workerId));
+    if (worker == workers.end()) return {};
+    auto space = worker->second.namespaces.find(name);
+    if (space == worker->second.namespaces.end() || space->second.status != "active") return {};
+    return space->second.id;
+  }
+
+  // Both repeated load checks and an ordinary execution must use the
+  // same environment and limits. A definition alone omits secret changes.
+  std::string loadRevision() const {
+    const auto& limits = bound().limits;
+    auto dispatch = plainDispatch(std::min(limits.cpuMs, 300000u), limits.memoryMiB);
+    auto revision = plainPlanFingerprint(dispatch.plan);
+    KJ_REQUIRE(!revision.empty(), "missing Worker plan fingerprint");
+    return std::string(revision);
+  }
 
   RootDispatch plainDispatch(uint32_t cpuMs, uint32_t memoryMiB) const {
     VersionPins pins;
@@ -70,7 +104,7 @@ public:
   }
 
 private:
-  std::shared_ptr<const RuntimeClosure> closure;
+  std::shared_ptr<const RuntimeClosure> closure, policy;
   VersionPin loader;
   std::string manifest;
   CodePackage modules;

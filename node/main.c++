@@ -1,6 +1,7 @@
 #include "asset-layer.h"
 #include "caller-lease.h"
 #include "catalog/gateway-ingress.h"
+#include "catalog/worker-loads.h"
 #include "invocation-contract.h"
 #include "invocation-leases.h"
 #include "websocket-handoff-progress.h"
@@ -307,6 +308,8 @@ bool requestLeaseEnded(const std::shared_ptr<coworkerd::RequestLease>& lease) {
 
 using coworkerd::VersionDefinition;
 using coworkerd::VersionPin;
+using coworkerd::catalog::WorkerSource;
+using coworkerd::catalog::WorkerLoads;
 using coworkerd::VersionPins;
 using coworkerd::SharedVersionPins;
 
@@ -448,6 +451,9 @@ struct ChildAllocation {
   // CONTROL-only fallback: props stay on the accepting loop for a local grant.
   // Fetch them only if an existing remote/compatibility adapter needs them.
   std::function<kj::Promise<NativeProps>()> fallbackProps;
+  // Local placement attempts retain this across retries. The peer request
+  // carries only stored pins and never a view of the sending node.
+  std::shared_ptr<const WorkerSource> workerSource;
 };
 
 // A request to a Durable Object (docs/compatibility.md, section 7): the object's namespace, id and class, and how many
@@ -564,6 +570,7 @@ struct AdmissionSlot {
   InvocationLeaseGeneration leaseGeneration{};
   std::shared_ptr<coworkerd::ProcessCall> process;
   std::shared_ptr<coworkerd::RequestLease> requestLease;
+  std::shared_ptr<const WorkerSource> workerSource;
   bool closeLeaseOnFinish = false;
   bool outboundPolicy = false;
   SharedPathTiming timing;
@@ -1178,7 +1185,9 @@ public:
   bool tenantDeleting(const std::string& tenant) const { return tenants && tenants->deleting(tenant); }
   // Why a tenant's Workers start nothing here ("" when they may): its record says deleting, or there is none.
   std::string tenantUnavailable(const std::string& tenant) const { return tenants ? tenants->unavailable(tenant) : std::string(); }
-  coworkerd::InvocationBudget invocationBudget(const VersionDefinition& version) const {
+  coworkerd::InvocationBudget invocationBudget(const VersionDefinition& version,
+      const WorkerSource* source = nullptr) const {
+    if (source) return {source->bound().limits.subrequests, source->bound().limits.d1Queries};
     const auto* tenant = tenants ? tenants->tenant(coworkerd::tenantOf(version.workerId)) : nullptr;
     return {
       version.subrequestLimit.value_or(tenant && tenant->defaultLimits.subrequests
@@ -1476,6 +1485,19 @@ public:
     return found != pins->end() && found->second == value;
   }
 
+  // Common to direct roots and every local placement attempt. An admitted
+  // catalog closure already owns the verified bytes, including private pins.
+  kj::Promise<std::string> prepareWorkerCode(const VersionDefinition& version, double deadline,
+      AdmissionSlot& slot, const std::shared_ptr<const WorkerSource>& source) {
+    if (!workerLoads) {
+      KJ_REQUIRE(!source, "catalog source on file deployment");
+      return ensureCode(version, deadline);
+    }
+    if (!source || &source->version() != &version) return std::string("missing admitted Worker source");
+    slot.workerSource = source;
+    return std::string();
+  }
+
   kj::Promise<std::string> ensureCode(const VersionDefinition& version, double deadline, bool durable = false) {
     if (!durable) return desiredState.ensureCode(version, deadline - monotonicTimeMs());
     if (auto known = preparationBytes.find(version.contentHash); known != preparationBytes.end()) {
@@ -1563,11 +1585,13 @@ public:
   // view, whatever the caller saw: without a usable value for every declared
   // name nothing executes (explicit, retryable elsewhere). Names only.
   // `durable`: a call to a Durable Object (its process names no isolates).
-  std::optional<InvocationRejection> secretRefusal(const VersionDefinition& version, bool root, bool durable = false) {
-    auto missing = desiredState.state().missingSecrets(version);
+  std::optional<InvocationRejection> secretRefusal(const VersionDefinition& version, bool root,
+      bool durable = false, const WorkerSource* source = nullptr) {
+    // bindRuntime already authenticated each declared value in the closure.
+    auto missing = source ? std::vector<std::string>() : desiredState.state().missingSecrets(version);
     if (missing.empty()) {
       // Its values must fit in this node's secret dictionary before any descriptor carries them.
-      auto refused = admitSecrets(version, durable);
+      auto refused = admitSecrets(version, durable, source);
       if (!refused) return std::nullopt;
       auto reason = *refused + " (Worker " + version.workerId + ")";
       ++secretUnavailableRejections;
@@ -1601,11 +1625,13 @@ public:
   }
   // A call (or a trial) that carries the version's secrets may start here: nullopt, or why not on this node.
   // Its values are held until the lease's time to live has passed; the descriptor holds them from then on.
-  std::optional<std::string> admitSecrets(const VersionDefinition& version, bool durable = false) {
+  std::optional<std::string> admitSecrets(const VersionDefinition& version, bool durable = false,
+      const WorkerSource* source = nullptr) {
     if (version.secrets.empty()) return std::nullopt;
     syncSecretDictionary();
     const auto now = monotonicTimeMs();
-    auto refused = secretDictionary.admit(coworkerd::tenantOf(version.workerId), secretValues(version), now,
+    auto refused = secretDictionary.admit(coworkerd::tenantOf(version.workerId),
+        source ? source->secretValues() : secretValues(version), now,
         now + std::max<double>(leaseConfig.ttlMs, 30000), durable);
     if (refused) ++secretDictionaryRefusals;
     return refused;
@@ -2396,7 +2422,8 @@ public:
     const auto evict = serverConfig.processPool.idleEvictMs;
     return evict > 0 ? std::min<double>(evict, serverConfig.idleMs) : serverConfig.idleMs;
   }
-  std::string loadRevision(const VersionDefinition& version) const {
+  std::string loadRevision(const VersionDefinition& version, const WorkerSource* source = nullptr) const {
+    if (source) return source->loadRevision();
     return version.definitionHash + ":" + coworkerd::plainEnvironmentRevision(desiredState.state(), version);
   }
   static std::string loadKey(const std::string& processId, uint64_t generation, const std::string& hash, const std::string& entrypoint) {
@@ -2408,22 +2435,27 @@ public:
   void confirmLoaded(const coworkerd::ProcessCall& process, const std::string& hash, const std::string& entrypoint) {
     loadConfirmed[loadKey(process, hash, entrypoint)] = monotonicTimeMs();
   }
-  std::string beginThreadedColdRoute(const VersionDefinition& version) {
+  std::string beginThreadedColdRoute(const VersionDefinition& version, const WorkerSource* source = nullptr) {
     if (!version.hasCode() || !serverConfig.loadCheck ||
         runtime.quarantined(version.workerId)) return {};
     auto process = runtime.threadedGenerationHint(version.workerId);
     if (!process) return {};
     // A scheduling hint only. Actual confirmation and admission select and
     // validate again; the hint itself consumes no process ticket.
-    const auto& catalog = desiredState.state();
-    auto revision = std::pair{catalog.generation(), catalog.revision()};
-    if (threadedHintRevision != revision) {
-      threadedHintRevision = revision;
-      threadedHintLoads.clear();
+    std::string key;
+    if (source) {
+      key = loadKey(process->first, process->second, source->loadRevision(), "");
+    } else {
+      const auto& catalog = desiredState.state();
+      auto revision = std::pair{catalog.generation(), catalog.revision()};
+      if (threadedHintRevision != revision) {
+        threadedHintRevision = revision;
+        threadedHintLoads.clear();
+      }
+      auto [hint, inserted] = threadedHintLoads.try_emplace(version.definitionHash);
+      if (inserted) hint->second = loadRevision(version);
+      key = loadKey(process->first, process->second, hint->second, "");
     }
-    auto [hint, inserted] = threadedHintLoads.try_emplace(version.definitionHash);
-    if (inserted) hint->second = loadRevision(version);
-    auto key = process->first + ":" + std::to_string(process->second) + ":" + hint->second + "#default";
     auto found = loadConfirmed.find(key);
     if (!threadedColdRoutes.contains(key) && found != loadConfirmed.end() &&
         monotonicTimeMs() - found->second <= loadCheckFreshMs()) return {};
@@ -2445,7 +2477,8 @@ public:
     double elapsedMs = 0;
   };
   kj::Promise<LoadProbe> loadProbe(const VersionDefinition& version, std::shared_ptr<coworkerd::ProcessCall> process,
-      const std::string& entrypoint, double deadline, const std::string& forInvocation) {
+      const std::string& entrypoint, double deadline, const std::string& forInvocation,
+      std::shared_ptr<const WorkerSource> source) {
     LoadProbe probe;
     probe.checkId = serverConfig.serverId + "." + epoch() + "-load-" + std::to_string(nextLoadCheckSequence++);
     probe.workerId = version.workerId;
@@ -2453,10 +2486,16 @@ public:
     process->invocationId = probe.checkId; process->treeId = probe.checkId;
     probe.processId = process->processId;
     probe.generation = process->generation;
+    std::optional<WorkerLoads::Probe> load;
+    if (source) {
+      KJ_REQUIRE(workerLoads.has_value(), "missing Worker catalog");
+      load.emplace(*workerLoads, probe.checkId, forInvocation, probe.processId, probe.generation, deadline, source);
+    }
     kj::String descriptor;
     try {
       descriptor = encodeDescriptor(version, probe.checkId, probe.checkId, 0, 0, 0, deadline, std::make_shared<const VersionPins>(),
-          *process, serverConfig.serverId, entrypoint, true, true, forInvocation);
+          *process, serverConfig.serverId, entrypoint, true, true, source ? std::string() : forInvocation,
+          false, nullptr, nullptr, {}, nullptr, nullptr, source.get());
     } catch (const ProcessUnavailable& error) {
       // The secret dictionary could not take the values: nothing is sent, the call may go elsewhere.
       probe.notSent = error.reason;
@@ -2499,10 +2538,11 @@ public:
     co_return probe;
   }
   kj::Promise<LoadCheck> loadCheck(std::shared_ptr<const VersionDefinition> version, std::string entrypoint,
-      double deadline, bool root, std::optional<uint64_t> replacementSequence = std::nullopt) {
+      double deadline, bool root, std::optional<uint64_t> replacementSequence = std::nullopt,
+      std::shared_ptr<const WorkerSource> source = {}) {
     if (!serverConfig.loadCheck || !version->hasCode()) co_return LoadCheck{};
     if (const auto hint = runtime.threadedGenerationHint(version->workerId)) {
-      const auto key = loadKey(hint->first, hint->second, loadRevision(*version), entrypoint);
+      const auto key = loadKey(hint->first, hint->second, loadRevision(*version, source.get()), entrypoint);
       // A cached check sends nothing to the process. It must not acquire and
       // immediately release a call ticket, which would wake its tenant queue.
       if (const auto found = loadConfirmed.find(key); found != loadConfirmed.end() &&
@@ -2512,7 +2552,7 @@ public:
     // dispatch refuses.
     auto process = runtime.select(version->workerId);
     if (!process) co_return LoadCheck{};
-    auto key = loadKey(*process, loadRevision(*version), entrypoint);
+    auto key = loadKey(*process, loadRevision(*version, source.get()), entrypoint);
     if (auto found = loadConfirmed.find(key); found != loadConfirmed.end() && monotonicTimeMs() - found->second <= loadCheckFreshMs())
       co_return LoadCheck{};
     std::shared_ptr<PendingThreadedLoad> shared;
@@ -2555,7 +2595,8 @@ public:
       }
       // Cancellation or the initiating caller's deadline cannot poison a
       // later caller's check. Select the current generation again.
-      co_return co_await loadCheck(std::move(version), std::move(entrypoint), deadline, root, replacementSequence);
+      co_return co_await loadCheck(std::move(version), std::move(entrypoint), deadline, root,
+          replacementSequence, std::move(source));
     }
     auto signal = kj::newPromiseAndFulfiller<void>();
     shared = std::make_shared<PendingThreadedLoad>(kj::mv(signal.promise), kj::mv(signal.fulfiller));
@@ -2568,7 +2609,7 @@ public:
     bool coldLoad = false;
     LoadProbe probe;
     for (int attempt = 0;; ++attempt) {
-      probe = co_await loadProbe(*version, std::move(process), entrypoint, deadline, forInvocation);
+      probe = co_await loadProbe(*version, std::move(process), entrypoint, deadline, forInvocation, source);
       category.clear(); detail.clear(); message.clear(); coldLoad = false; result.refusal.reset();
       bool limitWithoutEvidence = false;
       if (!probe.notSent.empty()) {
@@ -2633,10 +2674,10 @@ public:
       if (!limitWithoutEvidence || attempt > 0) break;
       process = runtime.select(version->workerId);
       if (!process) break;
-      key = loadKey(*process, loadRevision(*version), entrypoint);
+      key = loadKey(*process, loadRevision(*version, source.get()), entrypoint);
     }
     if (!category.empty()) {
-      auto [secrets, variables] = trialRedactions(*version);
+      auto [secrets, variables] = trialRedactions(*version, source.get());
       auto value = refusal("LOAD_FAILED", trialClean(message, secrets, variables), 503, root);
       value.category = category;
       result.refusal = std::move(value);
@@ -2820,8 +2861,10 @@ public:
     }
     auto expires = deadline > 0 ? deadline : nowMonotonicMs + static_cast<double>(leaseConfig.ttlMs);
     KJ_REQUIRE(std::isfinite(expires), "lease deadline overflow");
-    const auto budget = invocationBudget(*version);
+    auto source = slot ? std::move(slot->workerSource) : nullptr;
+    const auto budget = invocationBudget(*version, source.get());
     InvocationLeaseState lease{id, budget, 0, expires, pins, serverConfig.serverId};
+    lease.workerSource = std::move(source);
     lease.requestLease = std::move(requestLease);
     leases.add(id, std::move(lease));
     return prepareExecution(std::move(version), sequence, id, id, std::move(kind), {}, 0, 0,
@@ -3201,7 +3244,8 @@ public:
     auto process = selectProcess(version->workerId, retired);
     auto sequence = retired ? retired->invocationSequence : check.sequence ? check.sequence : nextSequence++;
     auto invocationId = this->invocationId(sequence);
-    const auto budget = invocationBudget(*version);
+    auto source = slot ? std::move(slot->workerSource) : nullptr;
+    const auto budget = invocationBudget(*version, source.get());
     InvocationLeaseState lease{
       allocation.treeId,
       budget,
@@ -3210,6 +3254,7 @@ public:
       allocation.pins,
       allocation.ingressServerId,
     };
+    lease.workerSource = std::move(source);
     lease.requestLease = allocation.requestLease;
     lease.outboundPolicy = std::move(allocation.outboundPolicy);
     leases.add(invocationId, std::move(lease));
@@ -3604,7 +3649,8 @@ private:
         depth,
         expiresAtMonotonicMs,
         pins, *process, ingressServerId, slot ? slot->entrypoint : "", false, false, {}, coldLoaded, durable, root,
-        slot ? slot->dispatchReceipt : std::string(), slot ? slot->durableLog : nullptr);
+        slot ? slot->dispatchReceipt : std::string(), slot ? slot->durableLog : nullptr,
+        nullptr, lease->workerSource.get());
     pathMark(timing, "descriptor");
     process->workerId = version->workerId; process->versionId = version->versionId;
     process->invocationId = invocationId; process->treeId = treeId;
@@ -3905,6 +3951,11 @@ public:
     ++leaseReaperRuns;
   }
 
+  void useCatalogSources() {
+    KJ_REQUIRE(!workerLoads && leases.records().empty(), "late Worker catalog installation");
+    workerLoads.emplace(leases);
+  }
+
   kj::Promise<std::string> sourceJson(
       const std::string& workerId,
       const std::string& versionId,
@@ -3925,23 +3976,33 @@ public:
     KJ_REQUIRE(coworkerd::workerFullName(workerId), "invalid source workerId");
     KJ_REQUIRE(safeName(versionId), "invalid source versionId");
     KJ_REQUIRE(validSha256(expectedHash), "invalid source contentHash");
+    auto coldStart = [&](const std::string& observed) {
+      const auto key = processId + ":" + generation + ":" + definitionHash;
+      if (coldStarts.emplace(key, 1).second) {
+        for (auto& execution : executions) if (execution->invocationId == observed) {
+          if (execution.use_count() != 1) execution = std::make_shared<ExecutionRecord>(*execution);
+          execution->coldStart = true;
+        }
+        std::cout << "[cold-start] {\"nodeId\":\"" << serverConfig.serverId << "\",\"processId\":\""
+                  << processId << "\",\"processGeneration\":" << generation << ",\"invocationId\":\"" << observed
+                  << "\",\"target\":\"" << workerId << "@" << versionId << "\",\"definitionHash\":\"" << definitionHash
+                  << "\",\"observedAtUnixMs\":" << wallTimeMsForTest() << "}" << std::endl;
+      }
+    };
+    if (workerLoads) {
+      auto reply = workerLoads->fetch(invocationId, {workerId, versionId, expectedHash, definitionHash},
+          processId, generation, monotonicTimeMs());
+      coldStart(reply.invocationId);
+      ++sourceFetches;
+      co_return std::move(reply.body);
+    }
     // Identity is the definition hash; the label alone may name several.
     auto version = exact(workerId + "@" + versionId, validSha256(definitionHash) ? definitionHash : std::string());
     KJ_REQUIRE(version->contentHash == expectedHash, "source contentHash mismatch");
     if (!invocationId.empty()) {
       KJ_REQUIRE(safeName(invocationId) && safeName(processId) && validSha256(definitionHash) &&
           version->definitionHash == definitionHash, "invalid loader observation");
-      const auto key = processId + ":" + generation + ":" + definitionHash;
-      if (coldStarts.emplace(key, 1).second) {
-        for (auto& execution : executions) if (execution->invocationId == invocationId) {
-          if (execution.use_count() != 1) execution = std::make_shared<ExecutionRecord>(*execution);
-          execution->coldStart = true;
-        }
-        std::cout << "[cold-start] {\"nodeId\":\"" << serverConfig.serverId << "\",\"processId\":\""
-                  << processId << "\",\"processGeneration\":" << generation << ",\"invocationId\":\"" << invocationId
-                  << "\",\"target\":\"" << version->key() << "\",\"definitionHash\":\"" << definitionHash
-                  << "\",\"observedAtUnixMs\":" << wallTimeMsForTest() << "}" << std::endl;
-      }
+      coldStart(invocationId);
     }
     auto source = co_await desiredState.source(*version);
     ++sourceFetches;
@@ -4273,10 +4334,12 @@ public:
   }
   // What a trial report must not repeat: the values of the version's secrets
   // (this Server's view) and of its variables.
-  std::pair<std::vector<std::string>, std::vector<std::string>> trialRedactions(const VersionDefinition& version) const {
+  std::pair<std::vector<std::string>, std::vector<std::string>> trialRedactions(
+      const VersionDefinition& version, const WorkerSource* source = nullptr) const {
     std::pair<std::vector<std::string>, std::vector<std::string>> values;
     for (const auto& name : version.secrets) {
-      if (const auto* secret = desiredState.state().secret(version.workerId, name)) values.first.push_back(secret->value);
+      if (source) values.first.push_back(source->bound().secrets.at(name));
+      else if (const auto* secret = desiredState.state().secret(version.workerId, name)) values.first.push_back(secret->value);
     }
     for (const auto& variable : version.variables) values.second.push_back(variable.value);
     return values;
@@ -4344,7 +4407,11 @@ private:
       bool loadCheck = false, const std::string& sourceInvocationId = {}, bool coldLoaded = false,
       const DurableTarget* durable = nullptr, const coworkerd::RootDispatch* root = nullptr,
       const std::string& dispatchReceipt = {}, const coworkerd::DurableLogPort* durableLog = nullptr,
-      const coworkerd::WorkerLimits* trialLimits = nullptr) const {
+      const coworkerd::WorkerLimits* trialLimits = nullptr, const WorkerSource* source = nullptr) const {
+    // Warm execution can skip the source endpoint. Check the deployment
+    // here as well, before reading any file-backed dispatch state.
+    const bool tenantWorker = workerLoads.has_value() && !(durable && durable->platformClass);
+    KJ_REQUIRE((source != nullptr) == tenantWorker, "wrong Worker deployment for descriptor");
     auto encodeJson = [&](rpc::InvocationDescriptor::Reader descriptor) {
       capnp::MallocMessageBuilder message(128);
       auto json = message.initRoot<capnp::JsonValue>();
@@ -4354,9 +4421,15 @@ private:
       value += ",\"nativeNamespaces\":[";
       bool first = true;
       for (const auto& className: version.declaredClasses) {
-        const auto* space = desiredState.state().durableNamespace(version.workerId, className);
+        std::string id;
+        if (source) {
+          id = source->namespaceId(className);
+        } else {
+          const auto* space = desiredState.state().durableNamespace(version.workerId, className);
+          if (space && space->status == "active") id = space->id;
+        }
         value += (first ? "" : ",") + std::string("{\"className\":\"") + jsonEscape(className) +
-            "\",\"namespaceId\":\"" + jsonEscape(space && space->status == "active" ? space->id : "") + "\"}";
+            "\",\"namespaceId\":\"" + jsonEscape(id) + "\"}";
         first = false;
       }
       value += "]}";
@@ -4368,13 +4441,7 @@ private:
     descriptor.setProcessId(process.processId.c_str());
     descriptor.setProcessGeneration(process.generation);
     descriptor.setIngressServerId(ingressServerId.c_str());
-    descriptor.setWorkerId(version.workerId.c_str());
-    descriptor.setVersionId(version.versionId.c_str());
-    descriptor.setCompatibilityDate(version.compatibilityDate.c_str());
-    descriptor.setMainModule(version.mainModule.c_str());
-    descriptor.setContentHash(version.contentHash.c_str());
-    descriptor.setDefinitionHash(version.definitionHash.c_str());
-    descriptor.setFormat(version.format.c_str());
+    WorkerLoads::describe(descriptor, version, source, source ? nullptr : &desiredState.state());
     descriptor.setEntrypoint(entrypoint.c_str());
     if (const auto* owned = leases.find(invocationId); owned && owned->outboundPolicy) {
       KJ_REQUIRE(!trial && !loadCheck && durable == nullptr,
@@ -4384,10 +4451,10 @@ private:
           "outbound policy descriptor names a different Worker");
       auto policy = descriptor.initOutboundPolicy();
       policy.setParamsJson(call.attachment->config.params.c_str());
-      auto source = policy.initSource();
-      source.setTenant(call.source.tenant.c_str());
-      source.setWorker(call.source.worker.c_str());
-      source.setVersion(call.source.version.c_str());
+      auto caller = policy.initSource();
+      caller.setTenant(call.source.tenant.c_str());
+      caller.setWorker(call.source.worker.c_str());
+      caller.setVersion(call.source.version.c_str());
     }
     auto flags = descriptor.initCompatibilityFlags(version.compatibilityFlags.size());
     for (size_t i = 0; i < version.compatibilityFlags.size(); ++i) flags.set(i, version.compatibilityFlags[i].c_str());
@@ -4396,10 +4463,6 @@ private:
       variables[i].setName(version.variables[i].name.c_str()); variables[i].setType(version.variables[i].type.c_str());
       variables[i].setValue(version.variables[i].value.c_str());
     }
-    // Secrets travel with the definition to the runtime, which merges them into
-    // env when it loads the Worker: the values of this Server's deployment view
-    // (a RemoteInvocation never carries them). Every dispatch checks them first
-    // (secretRefusal), synchronously before this point.
     // The shared dictionary holds every value a descriptor carries before the descriptor is returned (and so before
     // it can reach a runtime), for as long as the process it goes to may hold them (node/secret-dictionary.h).
     auto holdSecrets = [&](const std::string& plan) {
@@ -4408,20 +4471,11 @@ private:
       auto revision = coworkerd::plainPlanFingerprint(plan);
       if (revision.empty()) revision = version.definitionHash;
       // Its values changed after the call was admitted and the region cannot take them: nothing is sent.
-      if (!secretDictionary.sent(coworkerd::tenantOf(version.workerId), secretValues(version), process.processId,
+      if (!secretDictionary.sent(coworkerd::tenantOf(version.workerId),
+              source ? source->secretValues() : secretValues(version), process.processId,
               process.generation, std::string(revision), true, monotonicTimeMs(), expiresAtMonotonicMs))
         throw ProcessUnavailable{false, "this node's secret dictionary cannot take this call's secret values now", true};
     };
-    if (!version.secrets.empty()) {
-      const auto& state = desiredState.state();
-      auto secrets = descriptor.initSecrets(version.secrets.size());
-      for (size_t i = 0; i < version.secrets.size(); ++i) {
-        const auto* secret = state.secret(version.workerId, version.secrets[i]);
-        KJ_REQUIRE(secret != nullptr, "secret unavailable at dispatch", version.workerId.c_str(), version.secrets[i].c_str());
-        secrets[i].setName(version.secrets[i].c_str());
-        secrets[i].setValue(capnp::Text::Reader(secret->value.data(), secret->value.size()));
-      }
-    }
     descriptor.setInvocationId(invocationId.c_str());
     descriptor.setTreeId(treeId.c_str());
     auto lease = descriptor.initLease();
@@ -4435,7 +4489,8 @@ private:
     // The threaded loader uses these limits when identifying and creating the isolate.
     // A zero limit selects the process default.
     // An activating deployment supplies its prospective limits without changing live Worker state.
-    auto limits = trialLimits ? *trialLimits : namedLimits(version.workerId);
+    auto limits = trialLimits ? *trialLimits :
+        (source ? source->bound().limits : namedLimits(version.workerId));
     if (process.threadedDurableRole()) {
       limits.cpuMs = std::min(limits.cpuMs, coworkerd::ProcessPoolConfig::DURABLE_CPU_CEILING_MS);
     }
@@ -4452,7 +4507,8 @@ private:
         for (size_t i = 0; i < version.declaredClasses.size(); ++i) classes.set(i, version.declaredClasses[i].c_str());
       }
       const coworkerd::VersionPins emptyPins;
-      const auto plain = coworkerd::preparePlainDispatch(desiredState.state(), version, emptyPins, limits.cpuMs, limits.memoryMiB, &plainPlanCache);
+      const auto plain = source ? source->plainDispatch(limits.cpuMs, limits.memoryMiB) :
+          coworkerd::preparePlainDispatch(desiredState.state(), version, emptyPins, limits.cpuMs, limits.memoryMiB, &plainPlanCache);
       auto encoded = encodeJson(descriptor.asReader());
       encoded.pop_back();
       if (!dispatchReceipt.empty()) encoded += ",\"dispatchReceipt\":\"" + dispatchReceipt + '"';
@@ -4521,13 +4577,14 @@ private:
       return kj::str(encodeJson(descriptor.asReader()).c_str());
     }
     auto bindingPins = pins;
-    if (perCallForTest()) {
+    if (!source && perCallForTest()) {
       const auto* worker = desiredState.state().worker(version.workerId);
       if (worker && worker->valid) bindingPins = worker->closure;
     }
     const coworkerd::VersionPins emptyPins;
-    const auto plain = coworkerd::preparePlainDispatch(desiredState.state(), version,
-        bindingPins ? *bindingPins : emptyPins, limits.cpuMs, limits.memoryMiB, &plainPlanCache);
+    const auto plain = source ? source->plainDispatch(limits.cpuMs, limits.memoryMiB) :
+        coworkerd::preparePlainDispatch(desiredState.state(), version, bindingPins ? *bindingPins : emptyPins,
+            limits.cpuMs, limits.memoryMiB, &plainPlanCache);
     auto encoded = encodeJson(descriptor.asReader());
     encoded.pop_back();
     if (!dispatchReceipt.empty()) encoded += ",\"dispatchReceipt\":\"" + dispatchReceipt + '"';
@@ -4593,6 +4650,7 @@ private:
   std::shared_ptr<int> executionLifetime = std::make_shared<int>(0);
   std::deque<std::shared_ptr<DebitRecord>> debits;
   coworkerd::InvocationLeases leases;
+  std::optional<WorkerLoads> workerLoads;
   struct SocketReportSource {
     const coworkerd::WebSocketPolicyReports* source;
     InvocationLeaseGeneration generation;
@@ -7693,21 +7751,24 @@ public:
       else {
         auto slot = std::move(admitted.slot);
         pathMark(allocation.timing, "code-start");
-        auto unavailable = co_await server.ensureCode(*version, allocation.expiresAtMonotonicMs);
+        auto unavailable = co_await server.prepareWorkerCode(*version, allocation.expiresAtMonotonicMs,
+            *slot, allocation.workerSource);
         pathMark(allocation.timing, "code-end");
         if (!unavailable.empty()) {
           server.rejectVersionUnavailable(unavailable);
           result = {nullptr, server.refusal("VERSION_UNAVAILABLE", unavailable, 409), true};
         } else if (remainingLeaseMs(allocation.expiresAtMonotonicMs) == 0) {
           result = {nullptr, server.refusal("LEASE_EXPIRED", "lease expired before execution", 410), true};
-        } else if (auto missing = server.secretRefusal(*version, allocation.ingressRoot)) {
+        } else if (auto missing = server.secretRefusal(*version, allocation.ingressRoot,
+                       false, allocation.workerSource.get())) {
           result = {nullptr, std::move(missing), true};
         } else if (auto current = co_await server.admit(version->workerId,
                        allocation.ingressRoot, allocation.expiresAtMonotonicMs, false, false, nullptr, slot, preferIdle);
                    current.refused) {
           result = {nullptr, std::move(current.refused), true};
         } else if (auto check = co_await server.loadCheck(version, allocation.entrypoint, allocation.expiresAtMonotonicMs,
-                       allocation.ingressRoot, retired ? std::optional{retired->invocationSequence} : std::nullopt);
+                       allocation.ingressRoot, retired ? std::optional{retired->invocationSequence} : std::nullopt,
+                       allocation.workerSource);
                    check.refusal) {
           // Nothing of the call ran: another candidate only for a package this Server lacks.
           const bool retry = rerouteAfter(*check.refusal);
@@ -12625,7 +12686,9 @@ public:
       WorkerLogsEndpoint& logs,
       const kj::HttpHeaderTable& headerTable, coworkerd::catalog::GatewayIngress* tenantIngress)
       : server(server), peerForwarder(peerForwarder), forwarder(forwarder), trials(trials), logs(logs),
-        headerTable(headerTable), assets(server.assetLayer(headerTable)), tenantIngress(tenantIngress) {}
+        headerTable(headerTable), assets(server.assetLayer(headerTable)), tenantIngress(tenantIngress) {
+    if (tenantIngress) server.useCatalogSources();
+  }
 
   kj::Promise<void> request(
       kj::HttpMethod method,
@@ -12749,15 +12812,15 @@ private:
   // enters this coroutine and it does not open the native execution transport.
   // Re-admission after each asynchronous preparation retains the same slot.
   kj::Promise<LocalRootPreparation> prepareLocalRoot(coworkerd::DeploymentState::Selection selected,
-      double deadline, std::shared_ptr<coworkerd::RequestLease> requestLease, SharedPathTiming timing, bool mailbox = false) {
+      double deadline, std::shared_ptr<coworkerd::RequestLease> requestLease, SharedPathTiming timing, bool mailbox = false,
+      std::shared_ptr<const WorkerSource> source = {}) {
     auto admitted = co_await server.admit(selected.version->workerId, true, deadline);
     pathMark(timing, "admission-end");
     if (admitted.refused) co_return localFailure(*admitted.refused, deadline);
     auto slot = std::move(admitted.slot);
     slot->timing = timing;
     pathMark(timing, "code-start");
-    std::string unavailable;
-    unavailable = co_await server.ensureCode(*selected.version, deadline);
+    auto unavailable = co_await server.prepareWorkerCode(*selected.version, deadline, *slot, source);
     pathMark(timing, "code-end");
     if (!unavailable.empty()) {
       server.rejectVersionUnavailable(unavailable);
@@ -12769,14 +12832,14 @@ private:
       server.observeLocalRefusal(failure, "localIngress");
       co_return localFailure(failure, deadline);
     }
-    if (auto missing = server.secretRefusal(*selected.version, true)) {
+    if (auto missing = server.secretRefusal(*selected.version, true, false, source.get())) {
       server.observeLocalRefusal(*missing, "localIngress");
       co_return LocalRootFailure{missing->status, rejectionJson(missing->code, missing->reason, deadline)};
     }
     auto current = co_await server.admit(selected.version->workerId, true,
         deadline, true, false, nullptr, slot);
     if (current.refused) co_return localFailure(*current.refused, deadline);
-    auto check = co_await server.loadCheck(selected.version, "", deadline, true);
+    auto check = co_await server.loadCheck(selected.version, "", deadline, true, {}, source);
     if (check.refusal) {
       server.observeLocalRefusal(*check.refusal, "localIngress");
       if (check.refusal->code == "LOAD_FAILED")
@@ -13338,19 +13401,24 @@ private:
       server.observeLocalRefusal(refused, "localIngress");
       co_return co_await sendText(response, 503, "Service Unavailable", refusalBody(refused, deadline), "application/json");
     }
+    std::optional<coworkerd::catalog::AdmittedIngress> admission;
+    std::shared_ptr<const WorkerSource> source;
     if (tenantIngress) {
-      // Keep requestMemory (direct) or prepared (listener) alive for the
-      // entire exchange. The catalog owns assets and dispatch together.
-      co_return co_await tenantIngress->serve(method, url, headers, requestBody, response, deadline);
+      // Retain both immutable views and their placement pins. The catalog
+      // has already answered any asset request before returning a Worker.
+      admission = co_await tenantIngress->accept(method, url, headers, response, deadline);
+      if (!admission) co_return;
+      source = admission->takeSource();
+      selected = std::move(admission->selection);
     }
-    auto coldRoute = server.beginThreadedColdRoute(*selected.version);
+    auto coldRoute = server.beginThreadedColdRoute(*selected.version, source.get());
     KJ_DEFER(server.endThreadedColdRoute(coldRoute));
     if (!coldRoute.empty()) {
       pathMark(timing, "cold-yield-start");
       co_await coworkerd::yieldForIngress(server.clock());
       pathMark(timing, "cold-yield-end");
     }
-    if (selected.version->assets && (!prepared || !prepared->assetRouteDeadline) &&
+    if (!tenantIngress && selected.version->assets && (!prepared || !prepared->assetRouteDeadline) &&
         co_await assets.serve(*selected.version, coworkerd::AssetLayer::Source::INGRESS, method, path, headers,
             response, deadline)) co_return;
     if (timing) timing->target = selected.version->key();
@@ -13388,6 +13456,7 @@ private:
     });
     if (server.placementConfig().ingressPlacement && !server.placementConfig().hasPlacement(selected.version->workerId)) {
       auto allocation = server.allocateRoot(selected.pins, deadline);
+      allocation.workerSource = source;
       allocation.webSocketUpgrade = upgrade;
       allocation.requestLease = requestLease;
       allocation.timing = timing;
@@ -13396,6 +13465,7 @@ private:
       bool proxy = false;
       std::string placedOn;
       auto dispatcher = co_await peerForwarder.place(selected.version, allocation, &proxy, &placedOn);
+      if (admission) admission->placement.reset();
       if (webSocket) { webSocket->forwarded = proxy; webSocket->executingNodeId = placedOn; }
       if (proxy) server.proxyIngress(true);
       auto proxySlot = kj::defer([&] { if (proxy) server.proxyIngress(false); });
@@ -13404,7 +13474,8 @@ private:
           timing, selected.version->key(),
           std::move(webSocket));
     }
-    auto preparedLocal = co_await prepareLocalRoot(std::move(selected), deadline, requestLease, timing);
+    auto preparedLocal = co_await prepareLocalRoot(std::move(selected), deadline, requestLease, timing, false, source);
+    if (admission) admission->placement.reset();
     if (preparedLocal.is<LocalRootFailure>()) {
       auto& failure = preparedLocal.get<LocalRootFailure>();
       co_return co_await sendText(response, failure.status, statusText(failure.status),
