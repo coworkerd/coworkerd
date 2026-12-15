@@ -31,10 +31,15 @@ const match = { wal, database: 'root', trigger: 'request', files: [base], local:
 const current = { instance: 'new', term: 8n };
 const old = { instance: 'old', boot: 'boot1', term: 7n, pending: 'withheld', partners: ['node-2', 'node-3'] };
 
-async function trace(kind, { rebuild = false, prefix = false } = {}) {
+async function trace(kind, { rebuild = false, prefix = false, refusal = false } = {}) {
   return withBarriers('restart-' + kind, async barriers => {
     const step = (operation, position = 'shard', id = node) => barriers.step(id, operation, position, 1);
     barriers.observe(step('owner'), old);
+    if (refusal) {
+      const database = prefix ? 'alarm' : 'root';
+      barriers.clientResult(step('seed', 'setup'), { database, outcome: 'CONFIRMED', through: 1n });
+      barriers.clientResult(step('attempt', 'setup'), { database, outcome: 'REFUSED' });
+    }
     barriers.observe(step('restarting'), { ...old, at: 1, backBy: 20 });
     barriers.observe(step('exit'), { ...old, at: 2 });
     barriers.observe(step('start'), { instance: 'new', boot: kind === 'process' ? 'boot1' : 'boot2', at: 3 });
@@ -212,6 +217,41 @@ test('same number with wrong term, wrong checksum, corrupt bytes or absent posit
     const check = rows => checkOpen(rows, checkRestart(rows, 'shard', 'process'), { ...match, ...change });
     check(rebuilt);
     assert.throws(() => check(reused), /missing page bytes/);
+  }
+});
+
+test('a refused final write cannot advance even an internally consistent recovery history', async () => {
+  const refusal = { position: 'setup', pages: [a, b] };
+  const fixture = { ...match, refusal, published: { ...match.published, files: [base] } };
+  const check = (rows, input = fixture) => checkOpen(rows, checkRestart(rows, 'shard', 'process'), input);
+  const events = await trace('process', { refusal: true });
+  check(events);
+  const rebuilt = await trace('process', { refusal: true, rebuild: true });
+  check(rebuilt, { ...fixture, local: undefined });
+
+  // The same suffix is legitimate in the alarm case with a newer committed
+  // log. Here the only operation after commit 1 was refused. Both the
+  // listing and the served image include that change, so replay alone agrees.
+  const advanced = await trace('process', { refusal: true, prefix: true });
+  const later = { ...match, database: 'alarm', trigger: 'alarm', files: [base, suffix],
+    published: { key: 'alarm-cut', term: 8n, start: 3n, files: [base, suffix] } };
+  check(await trace('process', { prefix: true }), later);
+  assert.throws(() => check(advanced, { ...later, refusal }), /confirmed position changed/);
+  assert.throws(() => check(events, { ...match, refusal }), /refused write uploaded/);
+  assert.throws(() => check(events, { ...fixture, refusal: { ...refusal, pages: [b, a] } }), /confirmed pages/);
+  const replace = (op, detail) => change(events, op, e => ({ ...e, detail: { ...e.detail, ...detail } }));
+  assert.throws(() => check(replace('seed', { outcome: 'NOT_CONFIRMED' })), /unconfirmed seed/);
+  // Losing a confirmed commit is wrong even when it rewrote identical pages.
+  assert.throws(() => check(replace('seed', { through: 2n })), /confirmed position changed/);
+  assert.throws(() => check(replace('attempt', { outcome: 'NOT_CONFIRMED' })), /no definite refusal/);
+  assert.throws(() => check(replace('attempt', { database: 'sibling' })), /setup database/);
+  assert.throws(() => check(change(events, 'attempt', e => ({ ...e, action: 'observe' }))), /setup receipt/);
+  for (const [field, value] of [['case', 'other'], ['node', 'node-2']]) {
+    assert.throws(() => check(change(events, 'attempt', e =>
+      ({ ...e, step: { ...e.step, [field]: value } }))), /setup case|setup node/);
+  }
+  for (const sequence of [1, 99]) {
+    assert.throws(() => check(change(events, 'attempt', e => ({ ...e, sequence }))), /must precede/);
   }
 });
 

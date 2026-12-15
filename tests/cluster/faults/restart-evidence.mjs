@@ -54,7 +54,7 @@ export function checkRestart(events, shard, kind) {
   assert.equal(open.detail.instance, start.detail.instance);
   assert.equal(open.detail.term, term + 1n, 'intervening or stale term');
   return { node, instance: start.detail.instance, term: open.detail.term, kind, sequence: open.sequence,
-    caseName: open.step.case };
+    caseName: open.step.case, exit };
 }
 
 // A header, index or trailer GET can verify a position without fetching
@@ -113,9 +113,32 @@ function checkDelivery(wal, position, serve, commit, confirmed, client) {
   assert.equal(confirmed.detail.number, write.number, 'confirmed commit');
 }
 
+// Only for the quiescent fixture with one definitely refused attempt
+// after the confirmed seed. A lost reply can instead have committed.
+// Pin the seed pages before the attempt, independently of both listings.
+function checkRefusal(events, owner, database, refusal, history, published) {
+  const setup = observations(events, refusal.position);
+  const seed = one(setup, 'seed');
+  const attempt = one(setup, 'attempt');
+  ordered(seed, attempt, owner.exit);
+  for (const row of [seed, attempt]) {
+    assert.equal(row.action, 'client', 'setup receipt');
+    assert.equal(row.step.case, owner.caseName, 'setup case');
+    assert.equal(row.step.node, owner.node, 'setup node');
+    assert.equal(row.detail.database, database, 'setup database');
+  }
+  assert.equal(seed.detail.outcome, 'CONFIRMED', 'unconfirmed seed');
+  assert.equal(attempt.detail.outcome, 'REFUSED', 'no definite refusal');
+  assert.equal(history.next, seed.detail.through + 1n, 'confirmed position changed');
+  assert.deepEqual(history.pages, refusal.pages, 'changed confirmed pages');
+  // The post-cut listing still precedes the first new write. A cut
+  // hiding an upload from replay cannot make that upload legitimate.
+  assert.ok(published.files.every(file => file.last <= seed.detail.through), 'refused write uploaded');
+}
+
 // The fixture captures the position and recovered local bytes separately
 // from the bucket and the node's first served view. All pages are small.
-export function checkOpen(events, owner, { database, trigger, files, published, position, local, result, wal }) {
+export function checkOpen(events, owner, { database, trigger, files, published, position, local, result, wal, refusal }) {
   const rows = observations(events, database);
   const first = one(rows, 'first-open');
   const cut = one(rows, 'cut-answer');
@@ -157,6 +180,7 @@ export function checkOpen(events, owner, { database, trigger, files, published, 
   }
 
   const history = replay(files);
+  if (refusal) checkRefusal(events, owner, database, refusal, history, published);
   const verified = history.positions.some(p => p.term === position?.term &&
     p.through === position?.through && p.checksum === position?.checksum);
   const reuse = owner.kind === 'process' && verified && local &&
