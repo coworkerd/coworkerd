@@ -1,0 +1,51 @@
+#pragma once
+
+#include "owner-writes.h"
+#include <kj/async-io.h>
+#include <array>
+
+namespace coworkerd::data {
+
+// One private socket per SQLite open, separate from the asynchronous
+// shipper. The node binds its end to one verified database and owner
+// stream. Never reuse it on reconnect. No frame payload travels here.
+namespace admission {
+enum class Action: uint8_t { PROPOSE = 1, LIVE, COMMITTED, ROLLED_BACK, RECOVERY_REQUIRED };
+enum class Answer: uint8_t { REQUEST, ACCEPT, REFUSED, OBJECT_SIZE, QUOTA };
+
+// Version, action, status, attempt, proposal fields and database identity.
+// Always echo the entire request, changing only the status byte. The two
+// fixed-length ids are the canonical hexadecimal ids from the data keys.
+using Packet = std::array<kj::byte, 3 + 16 + 6 * 4 + 2 * 64>;
+inline constexpr kj::byte VERSION = 1;
+
+inline Packet encode(Action action, const KernelWrite& offer) {
+  auto& object = offer.database.object;
+  KJ_REQUIRE(object.namespaceId.size() == 64 && object.objectId.size() == 64);
+  Packet bytes{VERSION, static_cast<kj::byte>(action)};
+  size_t at = 3;
+  auto put = [&](auto value) {
+    for (size_t i = 0; i < sizeof(value); ++i) bytes[at++] = kj::byte(value >> (8 * i));
+  };
+  put(offer.attempt.open);
+  put(offer.attempt.sequence);
+  put(offer.pageSize);
+  put(offer.previousPageCount);
+  put(offer.finalPageCount);
+  put(offer.firstFrame);
+  put(offer.frameCount);
+  put(offer.database.number);
+  for (auto c: object.namespaceId) bytes[at++] = kj::byte(c);
+  for (auto c: object.objectId) bytes[at++] = kj::byte(c);
+  return bytes;
+}
+}  // namespace admission
+
+// The owner loop services the socket asynchronously. The ledger and the
+// original eligibility check outlive this call and any recovery it leaves
+// behind. A successful LIVE reply can be followed by a local publication
+// even after a fence. That settlement must reach the original ledger.
+kj::Promise<void> serveWriterAdmission(kj::AsyncIoStream& socket, OwnerWrites& writes,
+    const Database& database, std::function<bool()> current);
+
+}  // namespace coworkerd::data

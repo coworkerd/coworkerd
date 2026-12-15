@@ -4,6 +4,8 @@
 #include "commit-publication.h"
 #include "object-size.h"
 
+#include <chrono>
+
 namespace coworkerd::data {
 
 // The transport identifies the original open and owner stream before
@@ -111,6 +113,12 @@ public:
   template <class Outcome>
   bool settle(WriteAttempt id, Outcome result) noexcept {
     if (!waiting() || entries.back().offer.attempt != id) return false;
+    // Timestamp the individual local settlement. The later shipper
+    // message can batch several commits or wait behind an earlier ACK.
+    if (result == Outcome::COMMITTED || result == Outcome::RECOVERY_REQUIRED) {
+      entries.back().unixMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::system_clock::now().time_since_epoch()).count();
+    }
     if (result == Outcome::RECOVERY_REQUIRED) {
       entries.back().state = State::UNCERTAIN;
       retired = true;
@@ -132,6 +140,49 @@ public:
     return true;
   }
 
+  // A shipper batch can contain several settlements. Validate the whole
+  // prefix, including each commit boundary, before consuming any ticket.
+  // The first byte of a new generation can return to frame 1. The WAL
+  // header and rolling checksums are checked separately by the receiver.
+  struct Delivery {
+    KernelWrite offer;
+    int64_t unixMs;
+  };
+  std::vector<Delivery> deliveries(uint32_t first, uint32_t count, uint32_t commits,
+      uint32_t pageSize, std::string_view frames) const {
+    KJ_REQUIRE(first && count && commits && uint64_t(first) + count - 1 <= UINT32_MAX &&
+        frames.size() == uint64_t(count) * (24ull + pageSize), "invalid WAL batch");
+    std::vector<Delivery> result;
+    size_t offset = 0;
+    for (auto& entry: entries) {
+      if (result.size() == commits) break;
+      auto& offer = entry.offer;
+      KJ_REQUIRE(entry.state == State::COMMITTED && offer.firstFrame == first &&
+          offer.pageSize == pageSize && offer.bytes() <= frames.size() - offset,
+          "batch does not match settled WAL proposals");
+      for (uint32_t i = 0; i < offer.frameCount; ++i) {
+        uint32_t marker = 0;
+        for (auto j = offset + 4; j < offset + 8; ++j) marker = marker * 256 + uint8_t(frames[j]);
+        KJ_REQUIRE(marker == (i + 1 == offer.frameCount ? offer.finalPageCount : 0),
+            "WAL commit boundary differs from admission");
+        offset += pageSize + 24;
+      }
+      result.push_back({offer, entry.unixMs});
+      first += offer.frameCount;
+    }
+    KJ_REQUIRE(result.size() == commits && offset == frames.size(), "unsettled or incomplete WAL batch");
+    return result;
+  }
+
+  uint64_t committedBytes() const {
+    uint64_t bytes = 0;
+    for (auto& entry: entries) {
+      if (entry.state != State::COMMITTED) break;
+      bytes += entry.offer.bytes();
+    }
+    return bytes;
+  }
+
   // Deliver whole commits to OwnerLog in local publication order, even
   // when the shipper batched several commits into the same message.
   Ticket take(WriteAttempt id, uint32_t firstFrame, uint32_t pageSize, std::string_view frames) {
@@ -149,6 +200,13 @@ public:
     entries.pop_front();
     return ticket;
   }
+  std::optional<WriteAttempt> interrupted() const {
+    if (!entries.empty() && entries.back().state == State::UNCERTAIN) return entries.back().offer.attempt;
+    return {};
+  }
+  bool boundTo(SizeHistory& position, ObjectSize& account, PendingAdmission& sink) const {
+    return &history == &position && &sizes == &account && &owner == &sink;
+  }
   bool empty() const { return entries.empty(); }
   bool fenced() const { return retired; }
 
@@ -160,6 +218,7 @@ private:
     ReservedCommit hold;
     SizeHistory::Change change;
     State state = State::RESERVED;
+    int64_t unixMs = 0;
     Entry(SizeHistory& history, KernelWrite request, uint64_t bytes, ReservedCommit held)
         : offer(std::move(request)), recordBytes(bytes), hold(std::move(held)),
           change(history, offer.pageSize, offer.finalPageCount) {}

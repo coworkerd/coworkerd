@@ -1,6 +1,7 @@
 #include "owner-publication.h"
 #include "commit-publication.h"
 #include "owner-writes.h"
+#include "writer-admission.h"
 
 #include <random>
 #include <stdexcept>
@@ -101,6 +102,75 @@ struct Stream {
 
 enum class Outcome { COMMITTED, ROLLED_BACK, RECOVERY_REQUIRED };
 
+void writerSocket(kj::WaitScope& wait, SizeHistory& history, ObjectSize& sizes, GrowthAccount& growth,
+    Stream& stream) {
+  using namespace admission;
+  auto encoder = ltxBlockEncoder(ltx::codec().outputFormat(), DEFAULT_ENCODED_SMALL_LOG_LIMIT);
+  for (std::string_view mode: {"before", "after", "rollback", "refused", "revoked", "unknown",
+      "changed", "foreign", "repeat", "early", "truncated", "version"}) {
+    OwnerWrites ledger(history, sizes, growth, stream.owner, PublicationPolicy(encoder),
+        [](uint64_t frames) { return frames + 64; });
+    bool current = mode != "refused";
+    auto pipe = kj::newTwoWayPipe();
+    auto server = serveWriterAdmission(*pipe.ends[0], ledger, db, [&] { return current; }).eagerlyEvaluate(nullptr);
+    auto& client = *pipe.ends[1];
+    KernelWrite offer{db, {29, 1}, 512, 0, 1, 1, 1};
+    auto send = [&](Action action, bool shortWrite = false) {
+      auto packet = encode(action, offer);
+      if (mode == "version") ++packet[0];
+      client.write(kj::arrayPtr(packet.data(), packet.size() - shortWrite)).wait(wait);
+    };
+    auto exchange = [&](Action action, Answer expected = Answer::ACCEPT) {
+      send(action);
+      Packet reply{};
+      auto n = client.tryRead(reply.data(), reply.size(), reply.size()).wait(wait);
+      auto original = encode(action, offer);
+      original[2] = static_cast<kj::byte>(expected);
+      expect(n == reply.size() && reply == original, "unbound admission response");
+    };
+    auto rejected = [&] {
+      expect(server.poll(wait), "invalid packet received an answer");
+      reject([&] { server.wait(wait); });
+    };
+    if (mode == "version" || mode == "truncated" || mode == "foreign") {
+      if (mode == "foreign") ++offer.database.number;
+      send(Action::PROPOSE, mode == "truncated");
+      client.shutdownWrite();
+      rejected();
+      expect(ledger.empty() && !stream.owner.pending().bytes, "invalid packet reserved capacity");
+      continue;
+    }
+    exchange(Action::PROPOSE, current ? Answer::ACCEPT : Answer::REFUSED);
+    if (mode == "early" || mode == "changed") {
+      if (mode == "changed") ++offer.finalPageCount;
+      send(mode == "early" ? Action::COMMITTED : Action::LIVE);
+      rejected();
+    } else {
+      if (mode == "revoked") current = false;
+      if (mode != "before" && mode != "refused") exchange(Action::LIVE, current ? Answer::ACCEPT : Answer::REFUSED);
+      if (mode == "repeat") {
+        send(Action::LIVE);
+        rejected();
+      } else {
+        if (mode == "unknown") exchange(Action::RECOVERY_REQUIRED);
+        if (mode == "rollback" || mode == "revoked") exchange(Action::ROLLED_BACK);
+        client.shutdownWrite();
+        server.wait(wait);
+      }
+    }
+    if (mode == "after" || mode == "unknown" || mode == "repeat") {
+      expect(ledger.fenced() && ledger.interrupted() == offer.attempt &&
+          growth.reservedObjectBytes(db.object) == 512 && stream.owner.pending().bytes == 600,
+          "lost possible publication after LIVE");
+      expect(!ledger.reconcile(offer.attempt, {}) && !ledger.reconcile({29, 2}, false) &&
+          ledger.reconcile(offer.attempt, false) && !ledger.interrupted() &&
+          !ledger.reconcile(offer.attempt, false), "did not reconcile the original admission once");
+    }
+    expect(ledger.empty() && !stream.owner.pending().bytes && !growth.reservedObjectBytes(db.object) &&
+        history.current().through == 0, "wrong interrupted admission accounting");
+  }
+}
+
 void kernelWrites(kj::WaitScope& wait) {
   Stream s;
   s.open();
@@ -157,6 +227,7 @@ void kernelWrites(kj::WaitScope& wait) {
       "lent a still recoverable page to a sibling");
   expect(sibling.confirmed(root, term, 2), "missing shrink proof");
   sizes.sizeChanged(sibling);
+  writerSocket(wait, history, sizes, growth, s);
   {
     // A failed WAL write plus failed cleanup holds growth and the same
     // owner reservation across teardown, even without a reply to SQLite.
@@ -212,6 +283,13 @@ void kernelWrites(kj::WaitScope& wait) {
   reject([&] { writes.take(accepted, 1, 1024, data.frames); });
   reject([&] { writes.take(accepted, 1, 512, data.frames.substr(1)); });
   reject([&] { writes.take(accepted, 1, 512, s.payload(2).frames); });
+  auto batch = writes.deliveries(1, 1, 1, 512, data.frames);
+  expect(batch.size() == 1 && batch.front().offer.attempt == accepted && batch.front().unixMs > 0 &&
+      writes.committedBytes() == data.frames.size(),
+      "missing committed prefix");
+  reject([&] { writes.deliveries(1, 2, 2, 512, data.frames + data.frames); });
+  reject([&] { writes.deliveries(1, 1, 1, 512, s.payload(2).frames); });
+  reject([&] { writes.deliveries(2, 1, 1, 512, data.frames); });
   auto ticket = writes.take(accepted, 1, 512, data.frames);
   auto confirmation = s.owner.append(std::move(ticket), std::move(data), 1000);
   expect(!confirmation.poll(wait) && writes.empty(), "premature confirmation");
