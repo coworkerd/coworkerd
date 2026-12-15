@@ -6,7 +6,11 @@ import { createHash } from 'node:crypto';
 
 export const LARGE_CREATE_BYTES = 68 * 1024 * 1024;
 export const LITERAL_NAMES = ['a/./x', 'a/../x', 'a//x', 'a/%2E/x', 'a/%2E%2E/x', 'a/x', 'x'];
-const PLAIN_NAMES = new Set(['a/x', 'x']);
+// Whether the key builders can produce a spelling below a data directory (node/data/keys.c++): segments never empty,
+// never "." or "..", of lowercase letters, digits, '.' and '-' only. Such a spelling must be stored literally; another
+// may be refused explicitly (decision 126).
+export const builderSpelling = name => name.split('/').every(segment =>
+  segment !== '' && segment !== '.' && segment !== '..' && /^[a-z0-9.-]+$/.test(segment));
 const LISTING = { writers: 8, keysPerWriter: 200, repeats: 20 };
 export const FORMAT_CHECKS = ['largeCreate', 'rangeIfMatch', 'abortedUpload', 'uploadListing', 'listingAfterCreate',
   'literalKeys', 'multipartCreateIfAbsent'];
@@ -33,16 +37,20 @@ export const KNOWN_FAILURES = {
   rustfs: {},
 };
 
-// The answers S3 gives when it refuses the operation under test, by status and code (node/storage-format-probe.c++
-// lists the same). Throttling, timeouts, authorisation failures and server errors are no evidence of a refusal.
+// The answers S3 gives when it refuses the operation under test, by status and code; "*" is any code
+// (node/storage-format-probe.c++ lists the same). Throttling, timeouts, authorisation failures and server errors are
+// no evidence of a refusal.
 const REFUSALS = {
   abortedUpload: ['404 NoSuchUpload'],
   existingName: ['412 PreconditionFailed', '409 ConditionalRequestConflict'],
   repeat: ['412 PreconditionFailed', '409 ConditionalRequestConflict', '404 NoSuchUpload'],
-  continuation: ['400 InvalidArgument', '400 InvalidRequest', '404 NoSuchUpload'],
-  name: ['400 InvalidArgument', '400 InvalidRequest', '400 InvalidURI', '403 SignatureDoesNotMatch'],
+  // Decision 127: from the marker of an upload that is gone, a generic 400 or any 404.
+  continuation: ['400 InvalidArgument', '400 InvalidRequest', '404 *'],
+  // Decision 126: a spelling the key builders never produce.
+  name: ['400 InvalidArgument', '400 InvalidRequest', '403 SignatureDoesNotMatch'],
 };
-const refusedAs = (answer, kind) => REFUSALS[kind].includes(answer);
+const refusedAs = (answer, kind) => typeof answer === 'string' && REFUSALS[kind].some(refusal =>
+  refusal === answer || (refusal.endsWith(' *') && answer.startsWith(refusal.slice(0, -1))));
 
 // Every check line of the output, by name, and the contract line; a name reported twice keeps its first line, and the
 // second is a failure.
@@ -126,9 +134,11 @@ function judgeAbortedUpload(c) {
   return reasons;
 }
 
-// Decision 41: the returned pair continues by order after the named upload completed, after it was discarded and while
-// it is outstanding; every later upload outstanding throughout is listed, the second id of the boundary's key included.
-// Only the first continuation, from the marker of an upload that is gone, may be refused, and only explicitly.
+// Decision 41: the returned pair continues by order after the first listed upload completed, after it was discarded and
+// while it is outstanding; every later upload outstanding throughout is listed, the second id of its key included. The
+// pair is an opaque cursor (decision 128): it may follow empty pages and need not name the listed upload. Only the first
+// continuation from a pair naming the removed upload may be refused (decision 127): explicitly, the same again on a
+// second attempt, with the identical request answered before the removal and a fresh scan missing only that upload.
 const UPLOAD_ACTIONS = { complete: 'completed', abort: 'aborted', keep: 'none' };
 
 function judgeUploadRun(run, action) {
@@ -138,25 +148,31 @@ function judgeUploadRun(run, action) {
   if (run.error) return [`${where}: error: ${run.error.error}`];
   const uploads = ['k1/0', 'k1/1', 'k2/0'];
   if (!equalLists(run.uploads, uploads)) reasons.push(`${where}: unexpected uploads`);
-  const boundary = run.firstMarker;
-  if (!(equalLists(run.firstPage, [boundary]) && uploads.includes(boundary)))
-    reasons.push(`${where}: the first page did not end at its one upload`);
-  if (run.actionResult !== UPLOAD_ACTIONS[action]) reasons.push(`${where}: the boundary upload was ${run.actionResult}`);
+  const firstPage = Array.isArray(run.firstPage) ? run.firstPage : [];
+  const target = firstPage.length === 1 && uploads.includes(firstPage[0]) ? firstPage[0] : null;
+  if (target === null) reasons.push(`${where}: the first page that listed anything did not list one upload`);
+  if (run.pair === null) reasons.push(`${where}: the first listed upload ended the scan`);
+  if (run.pairNamesTarget !== (target !== null && run.pair === target))
+    reasons.push(`${where}: the pair was not recorded as naming the listed upload or not`);
+  if (run.control !== 'ok') reasons.push(`${where}: the identical continuation failed before the removal`);
+  if (run.actionResult !== UPLOAD_ACTIONS[action]) reasons.push(`${where}: the listed upload was ${run.actionResult}`);
   if (run.guard !== null) reasons.push(`${where}: the listing guard stopped the scan: ${run.guard}`);
-  const later = uploads.filter(label => label !== boundary);
+  const later = uploads.filter(label => label !== target);
   const pages = Array.isArray(run.pages) ? run.pages : [];
-  const markers = [boundary, ...pages.map(page => page.marker).filter(marker => marker !== null)];
-  if (new Set(markers).size !== markers.length) reasons.push(`${where}: a marker pair repeated`);
+  // A pair that names no upload of the run is the guard's to compare.
+  const pairs = [run.pair, ...pages.map(page => page.marker)].filter(pair => pair !== null && pair !== 'unknown');
+  if (new Set(pairs).size !== pairs.length) reasons.push(`${where}: a marker pair repeated`);
   const listed = pages.flatMap(page => page.uploads ?? []);
   if (new Set(listed).size !== listed.length) reasons.push(`${where}: an upload was listed twice`);
   if (listed.some(label => !later.includes(label))) reasons.push(`${where}: an upload outside the later ones was listed`);
-  const keys = [boundary, ...listed].map(label => String(label).split('/')[0]);
+  const keys = [target, ...listed].map(label => String(label).split('/')[0]);
   if (keys.some((key, index) => index > 0 && key < keys[index - 1])) reasons.push(`${where}: listed out of key order`);
   const failure = run.failure ?? null;
-  const rejected = failure !== null && action !== 'keep' && pages.length === 0 && refusedAs(answer(failure), 'continuation');
+  const rejected = failure !== null && action !== 'keep' && pages.length === 0 && run.pairNamesTarget === true &&
+    run.control === 'ok' && refusedAs(answer(failure), 'continuation') && answer(run.repeat) === answer(failure);
   if (failure !== null && !rejected) {
-    reasons.push(`${where}: the continuation failed with ${answer(failure)} after ${pages.length} pages, ` +
-      'not an allowed refusal');
+    reasons.push(`${where}: the continuation failed with ${answer(failure)} after ${pages.length} pages ` +
+      `(again: ${run.repeat ? answer(run.repeat) : 'not sent'}), not an allowed refusal`);
   }
   if (failure === null) {
     const missing = later.filter(label => !listed.includes(label));
@@ -244,21 +260,37 @@ function literalHolds(inventory, objectNames, uploadNames, target) {
   return reasons;
 }
 
+// The names refused when a fixture was built, with the store's answers.
 const refusedNames = create => ['objectRefused', 'uploadRefused']
-  .map(kind => JSON.stringify(Object.keys(create?.[kind] ?? {}).sort())).join(' ');
+  .map(kind => JSON.stringify(Object.entries(create?.[kind] ?? {}).map(([name, why]) => [name, why?.answer]).sort()))
+  .join(' ');
+
+// A refused create (decision 126): only of a spelling the builders never produce, with a listed answer, the same answer
+// to the identical request, and the same operation on the ordinary name served just before and just after.
+function refusalReasons(create) {
+  const reasons = [];
+  for (const [kind, refused] of [['object', create?.objectRefused ?? {}], ['upload', create?.uploadRefused ?? {}]]) {
+    for (const [name, why] of Object.entries(refused)) {
+      const where = `the ${kind} ${name}`;
+      if (!LITERAL_NAMES.includes(name) || builderSpelling(name)) { reasons.push(`${where} was refused`); continue; }
+      if (!refusedAs(why?.answer, 'name')) reasons.push(`${where} failed with ${why?.answer}, not a refusal of the name`);
+      else if (why.repeat !== why.answer) reasons.push(`${where} was refused once, then answered ${why.repeat}`);
+      if (why?.controlBefore !== 'ok' || why?.controlAfter !== 'ok')
+        reasons.push(`${where}: the same operation on a/x around it answered ${why?.controlBefore}, ${why?.controlAfter}`);
+    }
+  }
+  return reasons;
+}
 
 function judgeLiteralKeys(c) {
   const reasons = [];
   if (c.collision !== null) return [`the fresh namespace id collided: ${c.collision}`];
   if (c.error) return [`error: ${c.error.error}`];
   if (!equalLists(c.names, LITERAL_NAMES)) return ['a different set of names'];
+  const spellings = Object.fromEntries(LITERAL_NAMES.map(name => [name, builderSpelling(name)]));
+  if (JSON.stringify(c.builderSpellings) !== JSON.stringify(spellings)) reasons.push('the builder spellings differ');
   const objectRefused = c.create?.objectRefused ?? {}, uploadRefused = c.create?.uploadRefused ?? {};
-  for (const [kind, refused] of [['object', objectRefused], ['upload', uploadRefused]]) {
-    for (const [name, refusal] of Object.entries(refused)) {
-      if (!LITERAL_NAMES.includes(name) || PLAIN_NAMES.has(name)) reasons.push(`the ${kind} ${name} was refused`);
-      if (!refusedAs(refusal, 'name')) reasons.push(`the ${kind} ${name} failed with ${refusal}, not a refusal of the name`);
-    }
-  }
+  reasons.push(...refusalReasons(c.create));
   const objectNames = LITERAL_NAMES.filter(name => !Object.hasOwn(objectRefused, name));
   const uploadNames = LITERAL_NAMES.filter(name => !Object.hasOwn(uploadRefused, name));
   for (const reason of literalHolds(c.created, objectNames, uploadNames, null)) reasons.push(`created: ${reason}`);
@@ -274,6 +306,7 @@ function judgeLiteralKeys(c) {
     const [entry] = entries;
     if (entry.error) { reasons.push(`${name}: error: ${entry.error.error}`); continue; }
     if (refusedNames(entry.create) !== refusedNames(c.create)) reasons.push(`${name}: the fixture was rebuilt with other refusals`);
+    for (const reason of refusalReasons(entry.create)) reasons.push(`${name} rebuilt: ${reason}`);
     for (const reason of literalHolds(entry.before, objectNames, uploadNames, null)) reasons.push(`${name} before: ${reason}`);
     if (object && entry.remove !== 'ok') reasons.push(`${name}: removal answered ${entry.remove}`);
     if (upload && entry.abort !== 'aborted') reasons.push(`${name}: abort answered ${entry.abort}`);

@@ -1572,10 +1572,22 @@ void transferPages() {
            entry("c", "3") + more("c", ""), entry("c", "3") + "<IsTruncated>true</IsTruncated>",
            entry("c", "3") + entry("b", "4") + end, entry("c", "3") + entry("c", "3") + end,
            "<Upload><Key>" + prefix + "c</Key></Upload>" + end, "<Upload/>" + end,
-           entry("c", "3") + more("c", "4"), "<Upload><Key>" + prefix + "file</Key>" + end}) {
+           "<Upload><Key>" + prefix + "file</Key>" + end, more("b", "2"), more("a", "9"),
+           std::string("<IsTruncated>true</IsTruncated><NextKeyMarker>do/elsewhere/c</NextKeyMarker>"
+           "<NextUploadIdMarker>4</NextUploadIdMarker>")}) {
     page(body);
     KJ_REQUIRE(fails(io, store.listMultipartPage(prefix, prefix + "b", "2")));
   }
+  // The returned pair is an opaque cursor: it need not name the page's last upload, and it may end an empty page.
+  page(entry("c", "3") + more("c", "4"));
+  auto opaque = within(io, store.listMultipartPage(prefix, prefix + "b", "2"));
+  KJ_REQUIRE(opaque.uploads.size() == 1 && opaque.uploads[0].uploadId == "3" && opaque.nextKey == prefix + "c" &&
+      opaque.nextUploadId == "4");
+  page(more("d", "synthetic"));
+  auto empty = within(io, store.listMultipartPage(prefix, prefix + "c", "4"));
+  KJ_REQUIRE(empty.uploads.empty() && empty.nextKey == prefix + "d" && empty.nextUploadId == "synthetic");
+  checkMultipartQuery(fake.seen.back(), "key-marker=do%2F" + ns + "%2Fc&prefix=do%2F" + ns +
+      "%2F&upload-id-marker=4&uploads=");
   for (auto body : {"<CommonPrefixes><Prefix>" + prefix + "a/</Prefix></CommonPrefixes>"
            "<CommonPrefixes><Prefix>" + prefix + "b/</Prefix></CommonPrefixes>" + end,
            entry("a", "1") + "<CommonPrefixes/>" + end, "<Delimiter>/</Delimiter>" + end,

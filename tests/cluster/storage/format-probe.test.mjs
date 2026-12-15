@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import test from 'node:test';
-import { FORMAT_CHECKS, KNOWN_FAILURES, LARGE_CREATE_BYTES, LITERAL_NAMES, contractFailures, formatFailures,
-  judgeFormatChecks, readFormatChecks } from './format-probe.mjs';
+import { FORMAT_CHECKS, KNOWN_FAILURES, LARGE_CREATE_BYTES, LITERAL_NAMES, builderSpelling, contractFailures,
+  formatFailures, judgeFormatChecks, readFormatChecks } from './format-probe.mjs';
 
 const clone = value => structuredClone(value);
 const winner = { sha256: 'a'.repeat(64), etag: '"e-2"', lastModifiedMs: 1797313326534 };
@@ -28,10 +28,10 @@ function clean() {
     present: true, discard: 'aborted', final: { ...winner }, ok: true,
   });
   const run = action => ({
-    action, uploads: ['k1/0', 'k1/1', 'k2/0'], firstPage: ['k1/0'], firstMarker: 'k1/0',
-    actionResult: { complete: 'completed', abort: 'aborted', keep: 'none' }[action],
+    action, uploads: ['k1/0', 'k1/1', 'k2/0'], leadPages: 0, firstPage: ['k1/0'], pair: 'k1/0', pairNamesTarget: true,
+    control: 'ok', actionResult: { complete: 'completed', abort: 'aborted', keep: 'none' }[action],
     pages: [{ uploads: ['k1/1'], marker: 'k1/1' }, { uploads: ['k2/0'], marker: null }],
-    failure: null, guard: null, continuationRejected: false,
+    failure: null, repeat: null, guard: null, continuationRejected: false,
     freshScan: action === 'keep' ? ['k1/0', 'k1/1', 'k2/0'] : ['k1/1', 'k2/0'], freshScanError: null, ok: true,
   });
   const suffix = startAfter => ({ startAfter, expected: later(startAfter).length, listed: later(startAfter).length,
@@ -39,8 +39,11 @@ function clean() {
   const repeat = index => ({ repeat: index, sha256: digest(workload), created: 1600, createFailures: 0, listed: 1600,
     pages: 16, missing: 0, unexpected: 0, duplicates: 0, byteOrder: true, afterExisting: suffix('338/y'),
     afterAbsent: suffix('459-x/y-'), ok: true });
-  // RustFS 1.0.7's answers: dot segments and empty segments refused, percent text kept.
-  const refused = { 'a/../x': '403 SignatureDoesNotMatch', 'a/./x': '403 SignatureDoesNotMatch', 'a//x': '400 InvalidArgument' };
+  // RustFS 1.0.7's answers: dot segments and empty segments refused, the same again, with a/x served around each;
+  // percent text kept.
+  const refusal = answer => ({ answer, repeat: answer, controlBefore: 'ok', controlAfter: 'ok' });
+  const refused = { 'a/../x': refusal('403 SignatureDoesNotMatch'), 'a/./x': refusal('403 SignatureDoesNotMatch'),
+    'a//x': refusal('400 InvalidArgument') };
   const accepted = LITERAL_NAMES.filter(name => !Object.hasOwn(refused, name)).sort();
   const inventory = (removed, aborted) => ({
     objects: accepted.filter(name => name !== removed),
@@ -61,9 +64,11 @@ function clean() {
       ok: true },
     listingAfterCreate: { check: 'listingAfterCreate', writers: 8, keysPerWriter: 200, pageSize: 100,
       repeats: Array.from({ length: 20 }, (_, index) => repeat(index)), cleanup: cleanup(), ok: true },
-    literalKeys: { check: 'literalKeys', names: LITERAL_NAMES, collision: null,
-      create: { objectRefused: refused, uploadRefused: refused }, created: inventory(null, null),
-      targets: accepted.map(target => ({ target, create: { objectRefused: refused, uploadRefused: refused },
+    literalKeys: { check: 'literalKeys', names: LITERAL_NAMES,
+      builderSpellings: { 'a/./x': false, 'a/../x': false, 'a//x': false, 'a/%2E/x': false, 'a/%2E%2E/x': false,
+        'a/x': true, x: true },
+      collision: null, create: { objectRefused: refused, uploadRefused: clone(refused) }, created: inventory(null, null),
+      targets: accepted.map(target => ({ target, create: { objectRefused: clone(refused), uploadRefused: clone(refused) },
         before: inventory(null, null), remove: 'ok', abort: 'aborted', after: inventory(target, target), ok: true })),
       cleanup: cleanup(), ok: true },
     multipartCreateIfAbsent: { check: 'multipartCreateIfAbsent', variants: [multipart('distinct'), multipart('equal')],
@@ -159,6 +164,7 @@ test('upload listing: an explicit rejection is allowed, an empty page in its pla
   const rejected = (run, status = 400, code = 'InvalidArgument') => {
     run.pages = [];
     run.failure = { status, code, error: `multipart listing failed: HTTP ${status} ${code}` };
+    run.repeat = clone(run.failure);
     run.continuationRejected = true;
   };
   const allowed = verdict('uploadListing', c => rejected(c.runs[0]), true);
@@ -175,16 +181,17 @@ test('upload listing: only the first continuation from a gone upload may be refu
   violates('uploadListing', c => {
     Object.assign(c.runs[1], { pages: [{ uploads: ['k1/1'], marker: 'k1/1' }], continuationRejected: true,
       failure: { status: 400, code: 'InvalidArgument', error: 'multipart listing failed: HTTP 400 InvalidArgument' } });
-  }, /abort run: the continuation failed with 400 InvalidArgument after 1 pages, not an allowed refusal/);
+  }, /abort run: the continuation failed with 400 InvalidArgument after 1 pages \(again: not sent\), not an allowed/);
   // A refusal of the continuation from an upload that is still outstanding.
   violates('uploadListing', c => {
-    Object.assign(c.runs[2], { pages: [], continuationRejected: true,
-      failure: { status: 400, code: 'InvalidArgument', error: 'multipart listing failed: HTTP 400 InvalidArgument' } });
+    const failure = { status: 400, code: 'InvalidArgument', error: 'multipart listing failed: HTTP 400 InvalidArgument' };
+    Object.assign(c.runs[2], { pages: [], continuationRejected: true, failure, repeat: clone(failure) });
   }, /keep run: the continuation failed with 400 InvalidArgument after 0 pages/);
   // Throttling, a server error or no answer at all is no refusal, and is not recorded as one.
-  for (const [status, code] of [[429, 'SlowDown'], [503, 'ServiceUnavailable'], [0, '']]) {
+  for (const [status, code] of [[429, 'SlowDown'], [503, 'ServiceUnavailable'], [0, ''], [403, 'AccessDenied']]) {
     violates('uploadListing', c => {
-      Object.assign(c.runs[0], { pages: [], continuationRejected: true, failure: { status, code, error: 'failed' } });
+      const failure = { status, code, error: 'failed' };
+      Object.assign(c.runs[0], { pages: [], continuationRejected: true, failure, repeat: clone(failure) });
     }, new RegExp(`complete run: the continuation failed with ${status} ${code} after 0 pages`));
   }
   violates('uploadListing', c => {
@@ -195,9 +202,9 @@ test('upload listing: only the first continuation from a gone upload may be refu
 
 test('upload listing: a recorded rejection and a failed fresh scan are both reported', () => {
   const result = verdict('uploadListing', c => {
+    const failure = { status: 400, code: 'InvalidArgument', error: 'multipart listing failed: HTTP 400 InvalidArgument' };
     Object.assign(c.runs[0], { pages: [], continuationRejected: true, freshScan: null,
-      freshScanError: 'multipart listing failed: HTTP 503 ServiceUnavailable',
-      failure: { status: 400, code: 'InvalidArgument', error: 'multipart listing failed: HTTP 400 InvalidArgument' } });
+      freshScanError: 'multipart listing failed: HTTP 503 ServiceUnavailable', failure, repeat: clone(failure) });
   });
   assert.deepEqual(result.reasons, ['complete run: a fresh scan failed: multipart listing failed: HTTP 503 ServiceUnavailable']);
 });
@@ -256,25 +263,81 @@ test('literal keys: a removal or abort that reports success but leaves its targe
     entry.after.objects = entry.after.objects.filter(name => name !== 'x');
     delete entry.after.reads.x;
   }, /a\/x after: listed/);
-  violates('literalKeys', c => { c.create.objectRefused.x = '400 InvalidArgument'; }, /the object x was refused/);
+  violates('literalKeys', c => { c.create.objectRefused.x = { answer: '400 InvalidArgument', repeat: '400 InvalidArgument',
+    controlBefore: 'ok', controlAfter: 'ok' }; }, /the object x was refused/);
 });
 
 test('literal keys: throttling is no refusal of a name, and the fixture must be rebuilt alike', () => {
   violates('literalKeys', c => {
     for (const refusal of [c.create.objectRefused, ...c.targets.map(entry => entry.create.objectRefused)])
-      refusal['a//x'] = '429 SlowDown';
+      Object.assign(refusal['a//x'], { answer: '429 SlowDown', repeat: '429 SlowDown' });
   }, /the object a\/\/x failed with 429 SlowDown, not a refusal of the name/);
-  // The second upload of x refused when the fixture was rebuilt for a/x: x keeps one upload, which the reduced
-  // inventory shows.
+  // The uploads of a/%2E/x refused when the fixture was rebuilt for a/x, though created the first time: the reduced
+  // inventory follows the rebuilt fixture.
   violates('literalKeys', c => {
     const entry = c.targets.find(target => target.target === 'a/x');
-    entry.create.uploadRefused = { ...entry.create.uploadRefused, x: '400 InvalidRequest' };
-    for (const inventory of [entry.before, entry.after]) inventory.uploads.x = [0];
+    entry.create.uploadRefused = { ...entry.create.uploadRefused, 'a/%2E/x': { answer: '400 InvalidRequest',
+      repeat: '400 InvalidRequest', controlBefore: 'ok', controlAfter: 'ok' } };
+    for (const inventory of [entry.before, entry.after]) delete inventory.uploads['a/%2E/x'];
   }, /a\/x: the fixture was rebuilt with other refusals/);
   violates('literalKeys', c => {
     Object.assign(c, { collision: 'registration', create: undefined, created: undefined, targets: undefined,
       cleanup: undefined });
   }, /the fresh namespace id collided: registration/);
+});
+
+test('decision 126: a refusal counts only for a spelling the builders never produce, repeated, between served controls', () => {
+  assert.deepEqual(LITERAL_NAMES.filter(builderSpelling), ['a/x', 'x']);
+  violates('literalKeys', c => { c.builderSpellings['a//x'] = true; }, /the builder spellings differ/);
+  violates('literalKeys', c => { c.create.uploadRefused['a/./x'].repeat = '200 '; },
+    /the upload a\/.\/x was refused once, then answered 200/);
+  violates('literalKeys', c => { c.create.objectRefused['a//x'].controlAfter = '503 ServiceUnavailable'; },
+    /the object a\/\/x: the same operation on a\/x around it answered ok, 503 ServiceUnavailable/);
+  violates('literalKeys', c => {
+    const entry = c.targets.find(target => target.target === 'x');
+    entry.create.objectRefused['a/../x'].controlBefore = '429 SlowDown';
+  }, /x rebuilt: the object a\/..\/x: the same operation on a\/x around it answered 429 SlowDown, ok/);
+  for (const code of ['400 InvalidURI', '403 AccessDenied']) {
+    violates('literalKeys', c => {
+      for (const create of [c.create, ...c.targets.map(entry => entry.create)])
+        Object.assign(create.objectRefused['a//x'], { answer: code, repeat: code });
+    }, new RegExp(`the object a//x failed with ${code}, not a refusal of the name`));
+  }
+});
+
+test('decision 127: a refusal after the marker\'s upload disappeared repeats, and the same request was served before', () => {
+  const refuse = (run, failure) => {
+    Object.assign(run, { pages: [], failure, repeat: clone(failure), continuationRejected: true });
+  };
+  // A generic 404 qualifies as NoSuchUpload does.
+  assert.deepEqual(verdict('uploadListing', c => refuse(c.runs[1], { status: 404, code: 'NoSuchKey', error: 'gone' }), true),
+    { ok: true, reasons: [] });
+  violates('uploadListing', c => {
+    refuse(c.runs[0], { status: 404, code: 'NoSuchUpload', error: 'gone' });
+    c.runs[0].repeat = { status: 200, code: '', error: '' };
+  }, /complete run: the continuation failed with 404 NoSuchUpload after 0 pages \(again: 200 \)/);
+  violates('uploadListing', c => {
+    refuse(c.runs[0], { status: 400, code: 'InvalidArgument', error: 'refused' });
+    c.runs[0].control = { status: 400, code: 'InvalidArgument', error: 'refused' };
+  }, /complete run: the identical continuation failed before the removal/);
+});
+
+test('decision 128: the pair is an opaque cursor, and a synthetic pair gets no disappearance exception', () => {
+  // An empty truncated page first, and a pair that names no upload of the run: the continuation lists both survivors.
+  const synthetic = run => Object.assign(run, { leadPages: 1, pair: 'unknown', pairNamesTarget: false,
+    pages: [{ uploads: [], marker: 'unknown' }, { uploads: ['k1/1'], marker: 'k1/1' }, { uploads: ['k2/0'], marker: null }] });
+  assert.deepEqual(verdict('uploadListing', c => c.runs.forEach(synthetic), true), { ok: true, reasons: [] });
+  violates('uploadListing', c => {
+    synthetic(c.runs[0]);
+    const failure = { status: 404, code: 'NoSuchUpload', error: 'gone' };
+    Object.assign(c.runs[0], { pages: [], failure, repeat: clone(failure), continuationRejected: true });
+  }, /complete run: the continuation failed with 404 NoSuchUpload after 0 pages/);
+  // A pair seen before stops the scan before its page is used; a pair said to name the upload must name it.
+  violates('uploadListing', c => {
+    c.runs[2].guard = 'multipart listing repeats a cursor';
+    c.runs[2].pages = [{ uploads: ['k1/1'], marker: 'k1/1' }];
+  }, /keep run: the listing guard stopped the scan/);
+  violates('uploadListing', c => { c.runs[1].pairNamesTarget = false; }, /abort run: the pair was not recorded/);
 });
 
 test('multipart create-if-absent: a successful overwrite fails', () => {

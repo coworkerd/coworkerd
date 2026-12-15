@@ -1232,10 +1232,12 @@ kj::Promise<MultipartPage> ObjectStore::listMultipartPage(
   });
   requireStorage(truncated == "true" || truncated == "false", "incomplete multipart listing");
   if (truncated == "true") {
+    // The returned pair is an opaque cursor (decision 41): a complete pair within the prefix, other than the one sent,
+    // passed back as it came. It may end an empty page and need not name the page's last upload; the caller's guard
+    // refuses a pair seen before, and nothing acts on the upload a pair names.
     requireStorage(page.nextKey.starts_with(prefix) && !page.nextUploadId.empty() &&
-        page.nextKey >= keyMarker && (page.nextKey != keyMarker || page.nextUploadId != uploadIdMarker) &&
-        !page.uploads.empty() && page.nextKey == page.uploads.back().key &&
-        page.nextUploadId == page.uploads.back().uploadId, "invalid multipart continuation");
+        page.nextKey >= keyMarker && (page.nextKey != keyMarker || page.nextUploadId != uploadIdMarker),
+        "invalid multipart continuation");
   } else {
     page.nextKey.clear();
     page.nextUploadId.clear();
