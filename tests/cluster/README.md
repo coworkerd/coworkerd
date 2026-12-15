@@ -86,6 +86,16 @@ budget and process count; the test reports that allowance. A smaller node can re
 message when its process auxiliary-memory reservation has insufficient headroom. The 4 GiB
 test bound is not a minimum system requirement or a promise of delivery under memory pressure.
 
+### Local WebSocket placement and tenant logs
+
+`websocket-local-placement` and `tenant-log-delivery` share a single-node project in that order.
+Placement needs fresh close counters. It rotates the sole ordinary process, waits for the WebSocket
+counts to return to zero and checks that the replacement serves requests. Log delivery uses a
+different tenant and checks the process generation and CPU termination count relative to each call.
+It runs last because its proxy replaces the node's source socket. If placement fails, the runner
+records the failure and tears down the project before starting log delivery in a fresh one.
+Selecting either case by name runs only that case.
+
 ### Busy WebSocket handoff
 
 All twelve cases below run in the default suite:
