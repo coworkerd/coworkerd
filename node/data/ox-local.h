@@ -25,7 +25,10 @@ struct ProbeSlot final: LocalDatabase {
     answered = file;
   }
   bool continuousSinceCut() const override { return answered.has_value(); }
-  std::optional<LocalPosition> recorded() override { return position; }
+  std::optional<LocalPosition> recorded() override {
+    if (!position || !position->through) return {};
+    return position;
+  }
   bool truncateAndVerify(LocalPosition) override { return false; }
   void reset() override { KJ_FAIL_REQUIRE("unexpected prior image"); }
   kj::Promise<Verification> apply(FileKey, const ltx::Codec&) override {
@@ -33,7 +36,8 @@ struct ProbeSlot final: LocalDatabase {
   }
   void save(LocalPosition value) override { position = value; }
   void serve() override {
-    KJ_REQUIRE(position.has_value() && position->term == term && answered && !served);
+    KJ_REQUIRE(position.has_value() && position->term <= term && answered && !served);
+    KJ_REQUIRE(position->through ? position->term.number != 0 : position->term == Term{});
     served = true;
   }
 };

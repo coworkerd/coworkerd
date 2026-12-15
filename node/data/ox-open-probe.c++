@@ -102,7 +102,7 @@ void run() {
   auto fs = kj::newDiskFilesystem();
   auto nextImage = fs->getCurrent().replaceFile(kj::Path({"opened.sqlite"}), kj::WriteMode::CREATE);
   auto image = stageOpening(directory, db, boundary, objects, nextImage->get(), wait);
-  local.save({epoch, image.plan().through, image.checksum()});
+  local.save(verifiedPosition(image));
   if (action != "open") {
     auto record = terms.latest(shard).wait(wait);
     KJ_REQUIRE(record.has_value() && latest(epoch).wait(wait) && image.boundary());

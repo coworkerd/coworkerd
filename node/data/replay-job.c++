@@ -24,7 +24,8 @@ std::shared_ptr<const ReplayResult> replayDatabase(const ReplayJob& job, ObjectS
   auto size = previous ? previous->pageSize : job.emptyPageSize;
   requireStorage(size >= 512 && size <= 65536 && (size & (size - 1)) == 0, "invalid recovery page size");
   auto count = previous ? previous->pageCount : 0u;
-  LocalPosition position{job.term, image.plan().through, image.checksum()};
+  auto position = verifiedPosition(image);
+  requireStorage(position.term <= job.term, "newer endpoint during recovery");
   // Build the sidecar on this same private, verified image, including
   // after page-size changes. Do not reuse slots from a different prefix.
   auto recovered = recoverImage(position, size, count, [&](const ltx::Page& visit) {

@@ -77,7 +77,7 @@ struct Stream {
   explicit Stream(uint64_t seed = 0, File answer = cut)
       : holder(shard, 4, answer.term),
         recovered{seed, seed ? ltx::checksums().databaseChecksum(512, {}) : 0, 512, 0} {
-    holder.answered({db, answer});
+    holder.answered({db, answer}, answer.term);
     if (answer.term != term) holder.partnersChanged(answer.term, term);
   }
   void open() {

@@ -347,7 +347,7 @@ void reacquire(kj::WaitScope& wait) {
       FileKey cut{facet, {File::CUT, 1, 1, t4}};
       b.rememberCut(cut.file);
       expect(writer.createCutOnce(cut).wait(wait).created, "missing T4 cut");
-      other.answered(cut);
+      other.answered(cut, t4);
       store.objects.emplace(key(write), "confirmed");
       other.release();
       holder.acquire(t5);
@@ -368,7 +368,7 @@ void reacquire(kj::WaitScope& wait) {
       FileKey cut{facet, {File::CUT, 2, 2, t5, t4}};
       c.rememberCut(cut.file);
       expect(reopened.createCutOnce(cut).wait(wait).created, "T5 cut did not follow T4");
-      holder.answered(cut);
+      holder.answered(cut, t5);
       holder.partnersChanged(t5, {1, 6});
       holder.partnersChanged({1, 6}, {1, 7});
       expect(holder.cutAnswered(facet, t5) && holder.cutAnswered(facet, {1, 7}) &&
@@ -443,6 +443,63 @@ void lostOpen(kj::WaitScope& wait) {
   auto verified = VerifiedHistory::resolve(root, selected.objects, {});
   worker.serve(open, std::get<VerifiedHistory>(verified)).wait(wait);
   expect(local.served, "failed to serve after the exact answer");
+}
+
+void outstandingCut(kj::WaitScope& wait) {
+  const Term next{1, 9}, later{1, 10};
+  const auto name = key(FileKey{facet, first});
+  for (bool landed: {false, true}) {
+    FacetObjects store;
+    Local local;
+    ShardOpenings holder(shard, 4, term);
+    auto marker = [] { return kj::READY_NOW; };
+    auto latest = [&](Term candidate) -> kj::Promise<bool> { co_return candidate == local.current; };
+    OpenBoundary old(facet, term, holder, local, marker);
+    BucketOpenStore prior(store, local, facet, term, expected, latest, holder);
+    auto gate = kj::newPromiseAndFulfiller<void>();
+    store.delay = name;
+    store.blocked = &gate.promise;
+    auto original = old.select(prior);
+    expect(!original.poll(wait) && holder.pendingCut(facet, term) == first, "no pending cut");
+    holder.partnersChanged(term, next);
+    holder.partnersChanged(next, later);
+    local.current = later;
+    expect(holder.pendingCut(facet, later) == first, "partner change forgot outstanding cut");
+    if (landed) {
+      gate.fulfiller->fulfill();
+      reject(kj::mv(original), wait);
+    } else {
+      original = nullptr;  // Cancel before storage accepts the first PUT.
+    }
+    expect(store.objects.contains(name) == landed && !local.ack && !holder.answeredCut(facet),
+        "old grant answered after change");
+    store.objects.emplace(key(FileKey{facet, {File::SMALL_LOG, 1, 1, {1, 7}}}), "late");
+    // This older request arrived after the original first-cut check.
+    // A second decision would choose deletion in the missing-PUT case.
+    store.objects.emplace(key(FacetIntentKey{facet, {1, 7}}), body);
+    Local evicted;
+    evicted.current = later;
+    BucketOpenStore retry(store, evicted, facet, later, expected, latest, holder);
+    reject(retry.beforeFirstCut(), wait);
+    for (File forged: {File{File::CUT, 2, 2, later}, linked}) {
+      evicted.rememberCut(forged);
+      reject(retry.createCutOnce({facet, forged}), wait);
+    }
+    evicted.sent.reset();
+    OpenBoundary current(facet, later, holder, evicted, marker);
+    auto selected = current.select(retry).wait(wait);
+    expect(selected.plan.through == 0 && evicted.ack && store.sends == std::vector{name, name} &&
+        holder.answeredCut(facet) == first && holder.cutAnswered(facet, later) &&
+        !holder.pendingCut(facet, later), "replaced the pending cut across a partner change");
+    store.objects.clear();
+    reject(current.select(retry), wait);
+    holder.release();
+    local.current = evicted.current = {1, 11};
+    holder.acquire(local.current);
+    BucketOpenStore fresh(store, evicted, facet, evicted.current, expected, latest, holder);
+    reject(fresh.createCutOnce({facet, first}), wait);
+    expect(store.sends.size() == 2 && !holder.answeredCut(facet), "reused cut after release");
+  }
 }
 
 void facetGate(kj::WaitScope& wait) {
@@ -533,6 +590,10 @@ void facetGate(kj::WaitScope& wait) {
     reject(successor.beforeFirstCut(), wait);
     expect(successor.createCutOnce(cut).wait(wait).status == 412 &&
         store.sends == std::vector<std::string>{key(old), key(cut), key(cut)}, "changed cut after reply loss");
+    auto visible = successor.list(facet, {}).wait(wait);
+    expect(visible.objects.size() == 1 && visible.objects.front().key == key(cut), "unanswered cut");
+    b.acknowledgeCut(first);
+    holder.answered(cut, term);
     auto confirmed = key(FileKey{facet, {File::SMALL_LOG, 1, 2, term}});
     store.objects.emplace(confirmed, "confirmed");
     if (snapshot) {
@@ -544,7 +605,10 @@ void facetGate(kj::WaitScope& wait) {
     }
     expect(store.objects.contains(key(old)), "lost excluded request");
     highest = nextTerm;
-    holder.partnersChanged(term, nextTerm);
+    // Only a fresh acquisition resolves the request again. A partner
+    // change would keep the answered cut and skip this decision.
+    holder.release();
+    holder.acquire(nextTerm);
     Open third(store, c, facet, nextTerm, expected, latest, holder);
     expect(third.beforeFirstCut().wait(wait) == FacetOpening::MAY_CHOOSE_CUT &&
         !store.objects.contains(key(mark)) && store.objects.contains(key(old)) &&
@@ -609,6 +673,7 @@ int main() {
   authority(wait);
   stagedOpen(wait);
   lostOpen(wait);
+  outstandingCut(wait);
   facetGate(wait);
   reacquire(wait);
 }

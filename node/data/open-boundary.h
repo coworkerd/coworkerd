@@ -57,6 +57,7 @@ public:
       if (!pending) local.rememberCut(*retained);
       pending = retained;
     }
+    KJ_REQUIRE(!pending || !answered || *pending == *answered, "local cut disagrees with holder");
     if (!pending && !answered) {
       auto decision = co_await store.beforeFirstCut();
       KJ_REQUIRE(decision == FacetOpening::MAY_CHOOSE_CUT, "facet deleted before first cut");
@@ -82,12 +83,13 @@ public:
           break;
         }
       }
-      holder.remember({db, cut});
+      holder.remember({db, cut}, term);
       local.rememberCut(cut);
       pending = cut;
     }
     if (!answered) {
-      KJ_REQUIRE(pending.has_value() && pending->kind == File::CUT && pending->term == term);
+      KJ_REQUIRE(pending.has_value() && pending->kind == File::CUT &&
+          (pending->term == term || holder.pendingCut(db, term) == pending));
       auto name = key(FileKey{db, *pending});
       co_await emit({"cut-before", name, {}, 0, 0, pending->start});
       co_await checkAuthority(store);
@@ -101,10 +103,8 @@ public:
     auto required = answered ? *answered : *pending;
     // A retained cut can have been pruned on a later open. Never infer
     // another answer from an older visible head.
-    if (!answered || (!after.plan.cutChain.empty() && after.plan.cutChain.front().term >= required.term)) {
-      requireStorage(!after.plan.cutChain.empty() && after.plan.cutChain.front() == required,
-          "selected history lacks the exact opening cut");
-    }
+    requireStorage(covers(after.plan, required, answered.has_value()),
+        "selected history lacks the exact opening cut");
     co_await checkAuthority(store);
     if (!answered) {
       acknowledge(required);
@@ -126,10 +126,7 @@ public:
     auto cut = holder.answeredCut(db);
     const auto& plan = image.plan();
     KJ_REQUIRE(image.database() == db && cut && holder.cutAnswered(db, term), "unproved opening image");
-    bool covered = plan.snapshot && plan.snapshot->term >= cut->term && plan.snapshot->end >= cut->start &&
-        (plan.cutChain.empty() || plan.cutChain.front().term < cut->term);
-    KJ_REQUIRE(covered || (!plan.cutChain.empty() && plan.cutChain.front() == *cut),
-        "verified history lacks the opening cut");
+    KJ_REQUIRE(covers(plan, *cut, true), "verified history lacks the opening cut");
     co_await emit({"serve", {}, {}, 0, 0, plan.through});
     co_await checkAuthority(store);
     KJ_REQUIRE(!admitted || admitted(), "database admission revoked");
@@ -155,10 +152,15 @@ private:
     KJ_REQUIRE(current, "open term superseded");
     live();
   }
+  static bool covers(const ReadPlan& plan, const File& cut, bool answered) {
+    if (!plan.cutChain.empty() && plan.cutChain.front().term >= cut.term)
+      return plan.cutChain.front() == cut;
+    return answered && plan.snapshot && plan.snapshot->term >= cut.term && plan.snapshot->end >= cut.start;
+  }
   void acknowledge(const File& cut) {
     live();
     local.acknowledgeCut(cut);
-    holder.answered({db, cut});
+    holder.answered({db, cut}, term);
   }
   kj::Promise<Directory> capture(OpenStore& store);
 };

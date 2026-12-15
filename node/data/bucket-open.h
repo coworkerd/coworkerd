@@ -49,34 +49,36 @@ public:
 
   // The database can be evicted while the first conditional create is
   // still in flight. Retain the exact intent on the shard until answered.
-  void remember(const FileKey& intent) {
+  void remember(const FileKey& intent, Term grant) {
     (void)data::key(intent);
     const auto& db = intent.database;
     const auto& cut = intent.file;
-    KJ_REQUIRE(cut.kind == File::CUT && owns(db, cut.term));
+    KJ_REQUIRE(cut.kind == File::CUT && owns(db, grant));
     auto& slot = slots[{db.object.objectId, db.number}];
-    KJ_REQUIRE(!slot.deletion && (!slot.cut || slot.cut == cut) &&
-        (!slot.pending || slot.pending->term < current || slot.pending == cut), "competing cut intent");
+    // A partner change renews authority to send the very same name.
+    // Only an intact slot can authorize a name from an earlier grant.
+    KJ_REQUIRE(!slot.deletion && !slot.cut &&
+        (slot.pending ? *slot.pending == cut : cut.term == grant), "competing cut intent");
     slot.pending = cut;
   }
   std::optional<File> pendingCut(const Database& db, Term epoch) const {
     KJ_REQUIRE(owns(db, epoch));
     auto it = slots.find({db.object.objectId, db.number});
-    if (it == slots.end() || !it->second.pending || it->second.pending->term != epoch) return {};
+    if (it == slots.end() || it->second.deletion) return {};
     return it->second.pending;
   }
 
   // Called by LocalDatabase::acknowledgeCut only upon verification of
   // the exact create or its listed key. Never infer an answer from the
   // oldest remaining cut or a replacement snapshot.
-  void answered(const FileKey& key) {
+  void answered(const FileKey& key, Term grant) {
     (void)data::key(key);
     const auto& db = key.database;
     const auto& cut = key.file;
-    KJ_REQUIRE(cut.kind == File::CUT && owns(db, cut.term), "unrelated cut reply");
+    KJ_REQUIRE(cut.kind == File::CUT && owns(db, grant), "unrelated cut reply");
     auto& slot = slots[{db.object.objectId, db.number}];
     KJ_REQUIRE(!slot.deletion && (!slot.cut || *slot.cut == cut), "contradictory cut reply");
-    KJ_REQUIRE(!slot.pending || slot.pending->term < current || slot.pending == cut, "wrong cut answer");
+    KJ_REQUIRE((slot.pending ? *slot.pending == cut : cut.term == grant), "wrong cut answer");
     slot.cut = cut;
     slot.pending.reset();
   }
@@ -122,7 +124,8 @@ public:
   // the normal exact-name retry path. Only a numbered database is a facet.
   kj::Promise<FacetOpening> beforeFirstCut() {
     checkLive();
-    KJ_REQUIRE(!local.sentCut(term).has_value(), "cut already chosen");
+    KJ_REQUIRE(!local.sentCut(term) && !openings.pendingCut(database, term) &&
+        !openings.answeredCut(database), "cut already chosen");
     if (database.number == 0) co_return FacetOpening::MAY_CHOOSE_CUT;
     auto result = co_await resolveFacetBeforeCut(*this, database, term);
     checkLive();
@@ -216,11 +219,10 @@ public:
   kj::Promise<CreateResult> createCutOnce(FileKey cut) override {
     checkScope(cut.database);
     KJ_REQUIRE(!database.number || !facetOwnership(database).deletion, "deletion already chosen");
-    KJ_REQUIRE(cut.file.kind == File::CUT && cut.file.term == term, "unrelated cut");
     KJ_REQUIRE(local.sentCut(term) == cut.file, "cut differs from the recorded intent");
     // Only lazy open can decide to retry. Preserve 409, 412 and unknown
     // outcomes so it can look for this exact name under a live lease.
-    openings.remember(cut);
+    openings.remember(cut, term);
     auto result = co_await objects.createOnce(key(cut), formatBody);
     checkLive();
     co_return result;

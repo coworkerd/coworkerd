@@ -1,5 +1,6 @@
 #pragma once
 
+#include "bucket-history.h"
 #include "lazy-open.h"
 #include "owner-log.h"
 
@@ -8,16 +9,26 @@
 
 namespace coworkerd::data {
 
+// The serving grant and the file that supplied the last verified page
+// image can have different terms. A cut by itself supplies no image.
+inline LocalPosition verifiedPosition(const VerifiedHistory& history) {
+  const auto& last = history.boundary();
+  return {last ? last->term : Term{}, history.plan().through, history.checksum()};
+}
+
 // O8 has verified the history and the corresponding SQLite image. Preserve
 // its position when handing the image to O5, including after a truncation.
 // Use the configured SQLite page size for a database with no files yet.
 inline RecoveredDatabase recoverPosition(const LocalPosition& position, uint32_t pageSize,
     uint32_t pageCount, const ltx::Checksums& sums) {
   if (position.through == 0) {
-    if (pageCount != 0 || position.checksum != 0) {
+    if (position.term != Term{} || pageCount != 0 || position.checksum != 0) {
       throw std::invalid_argument("inconsistent position before the first commit");
     }
     return {0, 0, pageSize, 0};
+  }
+  if (!position.term.generation || !position.term.number) {
+    throw std::invalid_argument("missing endpoint term");
   }
   // The first LTX file starts with pre-checksum zero. An empty image
   // reached by a commit has the checksum of the empty page set instead.

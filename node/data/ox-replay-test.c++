@@ -84,7 +84,8 @@ void open(const std::filesystem::path& samples, kj::WaitScope& wait) {
   different = answered;
   different.file.previousCut.reset();
   refuse(different, next);
-  LocalPosition position{next, image.history.plan().through, image.history.checksum()};
+  auto position = verifiedPosition(image.history);
+  expect(position.term == first, "saved the serving grant instead of the selected file");
   unsigned scans = 0;
   auto pinned = [&](const ltx::Page& page) {
     ++scans;
@@ -200,10 +201,10 @@ void empty(kj::WaitScope& wait) {
   constexpr uint32_t size = 4096;
   constexpr uint64_t emptySum = uint64_t{1} << 63;
   auto pinned = [](const ltx::Page&) {};
-  auto before = recoverImage({first, 0, 0}, size, 0, pinned);
+  auto before = recoverImage({{}, 0, 0}, size, 0, pinned);
   expect(!before.database.through && !before.database.checksum && before.sidecar.pageSize == size &&
       before.sidecar.checksums.empty(), "changed initial checksum");
-  invalid([&] { recoverImage({first, 0, emptySum}, size, 0, pinned); });
+  invalid([&] { recoverImage({{}, 0, emptySum}, size, 0, pinned); });
 
   // Use both recovered pre-checksums in real files. The old term writes
   // a page and then truncates to zero. The next term grows it again.
@@ -223,6 +224,8 @@ void empty(kj::WaitScope& wait) {
   };
   store.files[key(FileKey{db, {File::CUT, 1, 1, first}})] = {};
   auto fresh = test::replayDatabase(store, db, wait);
+  auto zero = verifiedPosition(fresh.history);
+  expect(zero.term == Term{} && !zero.through && !zero.checksum, "used a cut as a recorded image");
   auto initial = coldSize(fresh.history, {db, {File::CUT, 1, 1, first}}, first, size);
   expect(!initial.through && initial.pageSize == size && initial.charge() == DatabaseCharge{0, 0},
       "missing cut-backed empty size");
@@ -233,7 +236,8 @@ void empty(kj::WaitScope& wait) {
   expect(image.pages.empty() && image.pageSize == size, "truncation retained pages");
   expect(image.history.boundary() && image.history.boundary()->sizeAt(db, first, image.history.plan().through) ==
       image.pageSize && image.history.boundary()->pageCount == image.pages.size(), "wrong retained layout");
-  LocalPosition position{next, image.history.plan().through, image.history.checksum()};
+  auto position = verifiedPosition(image.history);
+  expect(position.term == first, "saved the serving grant instead of the selected file");
   auto cleared = recoverImage(position, image.pageSize, 0, pinned, std::move(before.sidecar));
   expect(cleared.database.through == 9 && cleared.database.checksum == emptySum &&
       cleared.sidecar.checksums.empty(), "lost committed empty position");
@@ -244,7 +248,7 @@ void empty(kj::WaitScope& wait) {
   std::string data(size, 'B');
   auto post = append({File::SMALL_LOG, number, number, next}, cleared.database.checksum, data);
   auto after = test::replayDatabase(store, db, wait);
-  expect(after.history.plan().through == 10 && after.history.checksum() == post &&
+  expect(verifiedPosition(after.history).term == next && after.history.plan().through == 10 && after.history.checksum() == post &&
       after.pages == std::vector{data}, "failed to resume after truncation");
 }
 }  // namespace

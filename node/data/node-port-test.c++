@@ -287,7 +287,8 @@ void firstDatabase(kj::WaitScope& wait, ObjectStore& objects, DurableShards& sha
   auto joined = second->openDatabase(request());
   kj::mv(joined).wait(wait);
   kj::mv(first).wait(wait);
-  KJ_REQUIRE(slot->served && !slot->position->through && preparations == 1 && serves == 1 && attempts == 2);
+  KJ_REQUIRE(slot->served && slot->position.has_value() && !slot->recorded() && slot->position->term == Term{} &&
+      preparations == 1 && serves == 1 && attempts == 2);
 
   KJ_REQUIRE(initial->writerCurrent());
   if (writer) {

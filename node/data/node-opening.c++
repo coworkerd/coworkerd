@@ -132,7 +132,7 @@ kj::Promise<void> NodeGrant::recover(std::shared_ptr<OpenedShard> held, NodeOpen
   auto directory = co_await boundary.select(store);
   auto cut = held->cuts.answeredCut(db);
   KJ_REQUIRE(cut.has_value() && admitted(), "missing opening cut");
-  if (!request.slot->continuousSinceCut() && cut->term == term) {
+  if (!request.slot->continuousSinceCut()) {
     request.slot->rememberCut(*cut);
     request.slot->acknowledgeCut(*cut);
   }
@@ -162,8 +162,7 @@ kj::Promise<void> NodeGrant::recover(std::shared_ptr<OpenedShard> held, NodeOpen
   image.facet = request.facet;
   co_await request.prepare(std::move(image), job->directory.objects);
   KJ_REQUIRE(admitted(), "lost database while preparing local storage");
-  auto& position = staged->recovered.database;
-  request.slot->save({term, position.through, position.checksum});
+  request.slot->save(verifiedPosition(staged->history));
   co_await boundary.serve(store, staged->history, admitted);
   *served = true;
 }
