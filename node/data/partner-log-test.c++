@@ -3257,6 +3257,10 @@ void settledContinuationAtCapacity(kj::WaitScope& wait) {
     PartnerLog log("peer", io, 30000, io.limit, io, limits);
     for (auto& database : {root, child, sibling})
       confirmed(Record{1, database, old, tenantB.number}.send(log).wait(wait), 1, database);
+    // The barrier will fence the sibling's second record unsaved.
+    io.copyToWorker = io.failFlush = io.failSettlement = true;
+    fails(Record{2, sibling, old, tenantB.number}.send(log), wait, "worker barrier failed");
+    io.copyToWorker = io.failFlush = io.failSettlement = false;
     io.deletedFacets.insert(Fake::markOf(child));
     io.deletedFacets.insert(Fake::markOf(sibling));
     io.loseDiscardReply = true;
@@ -3279,10 +3283,13 @@ void settledContinuationAtCapacity(kj::WaitScope& wait) {
   // A later metadata page with an incomplete settlement still needs a
   // reservation, even though the next answer page names only the child.
   auto& later = io.streams.at(io.rows.at(Fake::key({sibling, tenantB.number, old, 0})));
-  KJ_REQUIRE(later.settledThrough == 1);
+  KJ_REQUIRE(later.durable.through == 1 && later.closedThrough == 2 && later.settledThrough == 2);
   later.settledThrough.reset();
   fails(restarted.finish(tenantB, old, successor, cursor, 1), wait, "outstanding partner finishes");
+  // Covering only the durable prefix misses the admitted record.
   later.settledThrough = 1;
+  fails(restarted.finish(tenantB, old, successor, cursor, 1), wait, "outstanding partner finishes");
+  later.settledThrough = 2;
   // Check both closed rows, then the mark on the named page itself.
   io.holdMark = io.markReads + 3;
   io.markGate.hold = true;
