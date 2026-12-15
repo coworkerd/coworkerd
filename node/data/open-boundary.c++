@@ -38,16 +38,22 @@ kj::Promise<OpenBoundary::Directory> OpenBoundary::capture(OpenStore& store) {
   }
 }
 
-kj::Promise<std::string> OpenBoundary::range(ObjectStore& objects, const ListedObject& item,
-    uint64_t offset, uint64_t size) const {
-  live();
+kj::Promise<std::string> OpenBoundary::readPinned(const Database& db, ObjectStore& objects,
+    const ListedObject& item, uint64_t offset, uint64_t size) {
   requireStorage(item.key.starts_with(databasePrefix(db)) && ObjectStore::strongETag(item.etag) &&
       size && offset <= item.size && size <= item.size - offset, "invalid pinned range");
   auto response = co_await objects.getRange(item.key, offset, size, item.etag);
   requireStorage(response.status == 206 && response.etag == item.etag && response.bytes.size() == size,
       "changed object during recovery");
-  co_await emit({"read", item.key, item.etag, offset, size});
   co_return std::move(response.bytes);
+}
+
+kj::Promise<std::string> OpenBoundary::range(ObjectStore& objects, const ListedObject& item,
+    uint64_t offset, uint64_t size) const {
+  live();
+  auto bytes = co_await readPinned(db, objects, item, offset, size);
+  co_await emit({"read", item.key, item.etag, offset, size});
+  co_return std::move(bytes);
 }
 
 }  // namespace coworkerd::data

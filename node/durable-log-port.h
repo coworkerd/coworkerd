@@ -148,6 +148,8 @@ public:
   // Brings the object's files up to date (DurableLog::openObject). It promises nothing: reserveObject() does.
   kj::Promise<DurableLog::ObjectReady> openObject(DurableLog::ObjectIdentity object, uint64_t nodeEpoch,
       bool background = false, bool waitForRebuild = true);
+  kj::Promise<std::shared_ptr<const data::ReplayResult>> stageDatabase(
+      std::shared_ptr<const data::ReplayJob>);
   kj::Promise<void> waitForAlarmRebuild(DurableLog::ObjectIdentity object);
   struct LogSide;
   // One request's place in the registration of its object (DurableLog::ObjectHold). The log learns at the end of the

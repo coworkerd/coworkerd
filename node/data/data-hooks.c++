@@ -1,5 +1,6 @@
 #include "data-hooks.h"
 #include "node-grant.h"
+#include "replay-job.h"
 #include "../durable-log-port.h"
 #include "../durable-shards.h"
 
@@ -14,7 +15,7 @@ void bindDataHooks(DurableShards& shards, DurableLogPort& port, AlarmSchedule& a
   };
   port.dataControl.reset(new NodeControl{
     {port.nodeId, std::move(hooks.expected), std::move(hooks.checkMarker), std::move(held)},
-    hooks.dispatch, hooks.tenants, alarms
+    hooks.dispatch, hooks.tenants, alarms, port
   });
   shards.dataControl = port.dataControl;
 }
@@ -22,6 +23,22 @@ void bindDataHooks(DurableShards& shards, DurableLogPort& port, AlarmSchedule& a
 }  // namespace coworkerd::data
 
 namespace coworkerd {
+
+// The only shared resources in this exchange are immutable captures,
+// weak lifetime tokens and an unlinked file descriptor.
+template <> inline constexpr bool crossesLoops<data::ReplayJob> = plainStruct<data::ReplayJob>;
+template <> inline constexpr bool crossesLoops<data::ReplayResult> = plainStruct<data::ReplayResult>;
+
+kj::Promise<std::shared_ptr<const data::ReplayResult>> DurableLogPort::stageDatabase(
+    std::shared_ptr<const data::ReplayJob> job) {
+  KJ_REQUIRE(bool(dataControl) && job && job->current() && dataControl->peers.ready(job->owner));
+  auto image = co_await end.ask<std::shared_ptr<const data::ReplayResult>>(shared.toLog,
+      [](LogSide& side, std::shared_ptr<const data::ReplayJob> job) {
+    return side.log.stageDatabase(std::move(job));
+  }, job);
+  KJ_REQUIRE(job->current() && dataControl->peers.ready(job->owner), "expired recovery answer");
+  co_return image;
+}
 
 kj::Promise<std::unique_ptr<data::NodeGrant>> DurableShards::dataGrant(data::Shard shard) {
   KJ_REQUIRE(eligible(), "shard service unavailable");

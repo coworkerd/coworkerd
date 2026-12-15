@@ -1,4 +1,11 @@
-target_sources(coworkerd-node PRIVATE node/data/open-boundary.c++ node/data/open-image.c++)
+target_sources(coworkerd-node PRIVATE node/data/open-boundary.c++ node/data/open-image.c++
+  node/data/replay-job.c++ node/data/node-opening.c++)
+target_sources(coworkerd-durable-channel-test PRIVATE node/data/open-boundary.c++ node/data/open-image.c++
+  node/data/node-opening.c++ node/data/facet-registry.c++
+  node/data/owner-log.c++ node/data/commit-guard.c++ node/data/uploader.c++ node/data/append-transfer.c++
+  node/data/replay-job.c++ node/data/recovered-position.c++ node/data/read-rules.c++
+  node/data/bucket-history.c++ node/data/upload-pruning.c++)
+target_link_libraries(coworkerd-durable-channel-test PRIVATE coworkerd-ltx)
 
 # Only the disposable-bucket fixture launches this worker.
 add_executable(coworkerd-data-ox-open EXCLUDE_FROM_ALL node/data/ox-open-probe.c++

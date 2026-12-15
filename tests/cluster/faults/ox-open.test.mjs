@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { withBarriers } from './barriers.mjs';
-import { oxPosition } from './ox.mjs';
+import { oxFirstTerm, oxPosition } from './ox.mjs';
 import { oxOpen } from './ox-open.mjs';
 
 // The process test only exercises framing, holds and teardown. The bucket
@@ -128,4 +128,26 @@ test('guarded delivery stays bound to the original WAL open and proposal', async
       assert.equal(rows.at(-5).detail.number, 3n);
     });
   }
+});
+
+test('first writes reject delivery under another WAL attempt before the live check', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'first-write-'));
+  t.after(() => rm(directory, { force: true, recursive: true }));
+  const worker = join(directory, 'slot.mjs');
+  await writeFile(worker, `#!/usr/bin/env node
+import { createInterface } from 'node:readline';
+const lines = createInterface({input:process.stdin})[Symbol.asyncIterator]();
+for (let i = 0; i < 4; ++i) await lines.next();
+for (const id of ['1/0/0/offer', '1/19/3/grant', '1/19/2/live']) {
+  console.log('ox-write ' + id + ' 0');
+  if ((await lines.next()).value !== id) process.exit(1);
+}
+`, { mode: 0o700 });
+  const observed = [];
+  await assert.rejects(oxFirstTerm(worker, null, {
+    ...bucket, bucket: bucket.name, imageDirectory: directory,
+    list: () => assert.fail('listed after mismatched delivery'),
+    write: event => observed.push(event.phase),
+  }), { code: 'ERR_ASSERTION' });
+  assert.deepEqual(observed, ['offer', 'grant']);
 });

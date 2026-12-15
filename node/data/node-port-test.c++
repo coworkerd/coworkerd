@@ -1,4 +1,6 @@
 #include "node-grant.h"
+#include "node-opening.h"
+#include "ox-write-probe.h"
 #include "bucket-members.h"
 #include "../alarm-schedule.h"
 #include "../durable-log-port.h"
@@ -47,7 +49,20 @@ struct Catalog final: catalog::TenantAccess {
     view.status = "active";
     view.tenantId = "blue";
     view.revision = 1;
-    view.workers["work"].namespaces["Count"] = {scope.namespaceId, 1, "active", 1024};
+    view.computation[0] = 1;
+    auto& worker = view.workers["work"];
+    worker.namespaces["Count"] = {scope.namespaceId, 1, "active", 1024};
+    VersionDefinition version;
+    version.versionId = "v1";
+    version.compatibilityDate = "2025-01-01";
+    version.mainModule = "entry.js";
+    version.contentHash = std::string(64, 'f');
+    version.declaredClasses = {"Count"};
+    auto definition = state::definition(view.tenantId, "work", version);
+    worker.versions[version.versionId] = {definition.key.hash, 1};
+    worker.active = ManifestPointer{version.versionId, definition.key.hash, {}};
+    loaded->content = std::make_shared<const std::vector<state::CodeObject>>(
+        std::vector<state::CodeObject>{std::move(definition)});
   }
   kj::Promise<catalog::Lookup> byId(std::string id) override {
     KJ_REQUIRE(id == "blue");
@@ -176,9 +191,147 @@ void refused(kj::Promise<T> call, kj::WaitScope& wait) {
   KJ_REQUIRE(error != kj::none, "admitted an obsolete registration");
 }
 
+// Test-only rendezvous with the kernel process. Each turn is bound to
+// one operation and attempt. The database bytes stay in the private slot.
+void writeStep(std::string_view operation, uint64_t number, WriteAttempt attempt = {}, uint64_t sum = 0) {
+  auto id = std::to_string(number) + "/" + std::to_string(attempt.open) + "/" +
+      std::to_string(attempt.sequence) + "/" + std::string(operation);
+  std::cout << "ox-write " << id << " " << sum << std::endl;
+  std::string answer;
+  std::getline(std::cin, answer);
+  KJ_REQUIRE(answer == id, "unrelated write receipt");
+}
+
+// The kernel proposes real SQLite commits starting at the empty image.
+// Independent readers inspect the resulting log and replayed SQLite file.
+void firstDatabase(kj::WaitScope& wait, ObjectStore& objects, DurableShards& shards, NodeGrant& grant,
+    catalog::NamespaceDispatch& dispatch) {
+  const Database db{{scope.namespaceId, "0000000000000003" + std::string(48, 'f')}, 0};
+  const Term term{WRITE_GENERATION, 1};
+  const File cut{File::CUT, 1, 1, term};
+  unsigned attempts = 0, preparations = 0, serves = 0;
+  bool drop = true, revoke = false;
+  auto observe = [&](OpenEvent event) -> kj::Promise<void> {
+    if (event.operation == "cut-before") ++attempts;
+    if (drop && event.operation == "cut-after") {
+      drop = false;
+      KJ_FAIL_REQUIRE("lost cut reply");
+    }
+    if (event.operation == "serve") {
+      ++serves;
+      if (revoke) dispatch.noticeDeletion(scope.namespaceId);
+    }
+    co_return;
+  };
+  auto filesystem = kj::newDiskFilesystem();
+  auto& directory = filesystem->getCurrent();
+  auto slot = std::make_shared<ProbeSlot>();
+  std::optional<NodeImage> initial;
+  auto budget = makeNodeUploadBudget();
+  UploadPolicy policy{30000, 64, 32u << 20, 4u << 20, 300000, 0, 68u << 20};
+  kj::Maybe<kj::Own<kj::ReadableFile>> empty;
+  std::optional<probe::Delivery> delivery;
+  std::optional<OwnerStream> stream;
+  auto terms = grant.terms({});
+  auto prepare = [&](NodeImage opening, std::span<const ListedObject> listing) -> kj::Promise<void> {
+    auto& result = opening.image;
+    auto& meta = result->recovered.database;
+    auto file = result->reader();
+    KJ_REQUIRE(opening.cut == cut && result->history.database() == db &&
+        result->history.plan().through == meta.through && result->history.checksum() == meta.checksum &&
+        result->recovered.sidecar.checksums.size() == meta.pageCount &&
+        file->stat().size == uint64_t(meta.pageCount) * meta.pageSize);
+    if (++preparations == 1) {
+      KJ_REQUIRE(!meta.through && !meta.checksum && !meta.pageCount && meta.pageSize == 4096 && listing.size() == 1);
+      empty = kj::mv(file);
+      delivery.emplace(*slot, directory, *KJ_ASSERT_NONNULL(empty), OpenObserve{},
+          PublicationPoint{{db, term, 0, meta.pageSize, 0}, 0});
+      PublicationHooks hooks{};
+      hooks.latest = [&](Term current) -> kj::Promise<bool> {
+        if (current != term || !grant.live() || !co_await terms.active(scope)) co_return false;
+        if (co_await terms.latest(scope) != initial->winner || co_await terms.release(scope, term.number))
+          co_return false;
+        co_return co_await terms.start(scope, term.number) == Start::OPEN && grant.live();
+      };
+      stream.emplace(result->history, opening.winner, std::nullopt, *opening.holder, objects, opening.expected,
+          *delivery, *budget, defaultPendingLimits(1000), policy, std::move(hooks), result->recovered, listing);
+      initial = std::move(opening);
+    } else {
+      KJ_REQUIRE(meta.through == 2 && meta.pageCount > 1 && meta.checksum && listing.size() == 2);
+      if (!revoke) {
+        auto copy = directory.openFile(kj::Path({"opened.sqlite"}), kj::WriteMode::CREATE);
+        copy->writeAll(file->readAllBytes());
+        copy->sync();
+      }
+    }
+    co_return;
+  };
+  auto request = [&] {
+    slot->term = term;
+    return NodeOpen{db, term, 4096, slot, {}, prepare, observe};
+  };
+  refused(grant.openDatabase(request()), wait);
+  KJ_REQUIRE(!drop && attempts == 1 && !slot->served && !preparations && slot->intent == cut && !slot->answered);
+  // Evict the local slot and look up a fresh grant. The shard retains
+  // the exact cut, even when the original caller no longer exists.
+  slot = std::make_shared<ProbeSlot>();
+  auto second = shards.dataGrant(scope).wait(wait);
+  auto first = grant.openDatabase(request());
+  auto joined = second->openDatabase(request());
+  kj::mv(joined).wait(wait);
+  kj::mv(first).wait(wait);
+  KJ_REQUIRE(slot->served && !slot->position->through && preparations == 1 && serves == 1 && attempts == 2);
+
+  {
+    std::optional<probe::GuardedWrite> guard;
+    for (uint64_t number: {1, 2}) {
+      writeStep("offer", number);
+      if (!guard) {
+        guard.emplace(initial->image->history, FileKey{db, cut}, *initial->holder, *stream, policy, wait,
+            grant.registration().tenantId);
+      } else {
+        guard->readOffer(db);
+      }
+      auto& offer = guard->request;
+      KJ_REQUIRE(grant.live());
+      auto refusal = guard->writes.propose(offer);
+      KJ_REQUIRE(!refusal, "refused kernel proposal", int(*refusal), number, offer.pageSize,
+          offer.previousPageCount, offer.finalPageCount, offer.firstFrame, offer.frameCount,
+          guard->sizes.prepared(db), guard->growth.databaseBytes(db));
+      writeStep("grant", number, offer.attempt);
+      KJ_REQUIRE(grant.live() && guard->writes.live(offer.attempt));
+      writeStep("live", number, offer.attempt);
+      guard->settle();
+      auto bytes = directory.openFile(kj::Path({"next.frames"}))->readAllBytes();
+      CommitFrames payload{int64_t(1000 * number), offer.pageSize, std::string(bytes.asChars().begin(), bytes.size())};
+      auto ticket = guard->writes.take(offer.attempt, offer.firstFrame, payload.pageSize, payload.frames);
+      auto answer = stream->owner().append(std::move(ticket), std::move(payload), 1000).wait(wait);
+      KJ_REQUIRE(answer == Confirmation::CONFIRMED && delivery->number == number &&
+          guard->history.confirmed(db, term, number));
+      guard->sizes.sizeChanged(guard->history);
+      writeStep("confirmed", number, offer.attempt, delivery->after);
+    }
+    KJ_REQUIRE(guard->writes.empty());
+    stream->publish({db, {File::SMALL_LOG, 1, 2, term}}).wait(wait);
+    KJ_REQUIRE(stream->owner().unuploaded(0, 1).empty());
+  }
+  stream.reset();
+  delivery.reset();
+  slot = std::make_shared<ProbeSlot>();
+  second->openDatabase(request()).wait(wait);
+  KJ_REQUIRE(slot->served && slot->position->through == 2 && preparations == 2 && serves == 2 && attempts == 2);
+
+  revoke = true;
+  slot = std::make_shared<ProbeSlot>();
+  refused(grant.openDatabase(request()), wait);
+  KJ_REQUIRE(preparations == 3 && serves == 3 && !slot->served && attempts == 2);
+  grant.release(term);
+  KJ_REQUIRE(!initial->holder->owns(db, term));
+}
+
 }  // namespace
 
-void nodePortTest(bool bucket, bool race) {
+void nodePortTest(bool bucket, bool race, bool opening) {
   auto root = (std::filesystem::temp_directory_path() / "coworkerd-data-port-XXXXXX").string();
   KJ_REQUIRE(::mkdtemp(root.data()) != nullptr);
   KJ_DEFER({ std::error_code ignored; std::filesystem::remove_all(root, ignored); });
@@ -293,6 +446,12 @@ void nodePortTest(bool bucket, bool race) {
       return;
     }
     KJ_REQUIRE(reads == 6 && catalog.pins == 1);
+    if (opening) {
+      firstDatabase(wait, objects, shards, *grant, dispatch);
+      KJ_REQUIRE(!catalog.pins && registry->isNamespaceDeleted(scope.namespaceId));
+      KJ_REQUIRE(port.stop(0).wait(wait));
+      return;
+    }
   }
   KJ_REQUIRE(grant->adopt(term, [] { return true; }).wait(wait) && catalog.pins == 1);
   grant->release(term);

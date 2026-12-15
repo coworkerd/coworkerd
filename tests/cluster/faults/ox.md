@@ -268,3 +268,37 @@ authority only. It does not establish settlement of a writer or multipart
 completion. The race variant returns recognized late files
 of this namespace alongside the term records. Assert their coverage in the
 calling case and defer sweeping the term until after the independent list.
+
+### From an empty bucket to the first two commits
+
+Pass an empty private `imageDirectory` and an asynchronous `write` callback
+to `oxFirstTerm`. Use this variant separately from `race`. Start a fresh
+kernel writer in the same directory with namespace `a` repeated 64 times,
+object id `0000000000000003` followed by 48 copies of `f`, database zero
+and 4096-byte pages. The test drops the first reply after creating a cut,
+evicts the slot and joins two opens through separate grants. The log worker
+must see an empty image before the first proposal.
+
+The callback receives `number`, `phase`, `walOpen`, `walSequence` and
+`checksum` as strings. Resolve each call only after its corresponding
+operation. The test uses its own pipes and files for these steps.
+
+1. On `offer`, run a SQL statement and pause the kernel in admission.
+   Write the proposal to `next.offer` as in the guarded case above. At this
+   point both attempt fields sent by the probe are zero.
+2. On `grant`, compare the original open and sequence. Allow that proposal
+   and wait for the kernel's final live check.
+3. On `live`, release the check. Write the actual settlement to `next.result`
+   and the complete commit from the shipper to `next.frames`. Keep the
+   shipper waiting for confirmation.
+4. On `confirmed`, compare the reported checksum with the kernel snapshot
+   and the delivered bytes in `first.frames` or `second.frames` with the
+   shipper payload. Acknowledge only the matching request.
+
+Use two statements that leave a multi-page database. The owner publishes
+one small log covering both commits. The next slot must recover from the
+bucket. Verify `opened.sqlite` independently with SQLite in immutable
+read-only mode, including an integrity check and the expected SQL results.
+The test also revokes the namespace before serving a further reopen. The
+independent listing must add exactly one cut at 1 and one log from 1 to 2
+to the first-term records.

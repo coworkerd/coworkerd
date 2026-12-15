@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
+import { resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { text } from 'node:stream/consumers';
 import { pipeline } from 'node:stream/promises';
@@ -190,7 +191,7 @@ export function oxRestart(barriers, { node, position, attempt, instance, term, o
 // storage credentials on stdin. The caller holds setup exclusion, supplies
 // an independent listing after the process exits and disposes of the bucket.
 export async function oxFirstTerm(binary, keys, {
-  port, bucket, accessKey, secretKey, list, signal, race,
+  port, bucket, accessKey, secretKey, list, signal, race, imageDirectory, write,
 }) {
   const stop = race?.barriers.signal ?? signal;
   stop?.throwIfAborted();
@@ -206,7 +207,15 @@ export async function oxFirstTerm(binary, keys, {
   if (race?.adopted) operations.push('namespace-pinned');
   operations.push('namespace-relinquished');
   const channel = race && oxReceiver(race.barriers, race.node);
-  const child = spawn(binary, [race ? 'data-port-race' : 'data-port-bucket'], {
+  // The writer exchanges two guarded commits in a private directory.
+  // Waiting here holds only the corresponding test process.
+  assert.ok(!imageDirectory || (!race && typeof write === 'function'));
+  const phases = ['offer', 'grant', 'live', 'confirmed'];
+  let turn = 0;
+  let proposal;
+  const mode = imageDirectory ? 'data-port-open' : race ? 'data-port-race' : 'data-port-bucket';
+  const child = spawn(imageDirectory ? resolve(binary) : binary, [mode], {
+    cwd: imageDirectory,
     signal: stop, env: { PATH: process.env.PATH }, stdio: ['pipe', 'pipe', 'inherit'],
   });
   const closed = once(child, 'close');
@@ -218,6 +227,31 @@ export async function oxFirstTerm(binary, keys, {
     child.stdin.write([port, bucket, accessKey, secretKey].join('\n') + '\n');
     let sequence = 0;
     for await (const line of lines) {
+      if (line.startsWith('ox-write ')) {
+        assert.ok(imageDirectory && turn < 8);
+        const [, receipt, checksum] = /^ox-write (\d+\/\d+\/\d+\/[a-z]+) (\d+)$/.exec(line);
+        const [number, walOpen, walSequence, phase] = receipt.split('/');
+        assert.equal(number, String(1 + Math.floor(turn / 4)));
+        assert.equal(phase, phases[turn % 4]);
+        const id = [walOpen, walSequence];
+        if (phase === 'offer') {
+          assert.deepEqual(id, ['0', '0']);
+        } else if (phase === 'grant') {
+          assert.ok(BigInt(walSequence) > 0n);
+          if (proposal) {
+            assert.equal(proposal[0], walOpen);
+            assert.ok(BigInt(walSequence) > BigInt(proposal[1]));
+          }
+          proposal = id;
+        } else {
+          assert.deepEqual(id, proposal);
+        }
+        if (phase !== 'confirmed') assert.equal(checksum, '0');
+        await write({ number, phase, walOpen, walSequence, checksum });
+        ++turn;
+        child.stdin.write(receipt + '\n');
+        continue;
+      }
       if (!line.startsWith('ox-term ')) continue;
       const { operation, receiptId, detail } = JSON.parse(line.slice(8));
       assert.ok(race && operation === operations.shift(), 'unexpected term event');
@@ -231,6 +265,7 @@ export async function oxFirstTerm(binary, keys, {
     }
     const [code] = await closed;
     assert.equal(code, 0, 'first term process failed');
+    if (imageDirectory) assert.equal(turn, 8);
     assert.ok(!race || operations.length === 0, 'missing term event');
   } finally {
     close();
@@ -251,6 +286,14 @@ export async function oxFirstTerm(binary, keys, {
   if (!race || race.adopted) {
     expected.push({ kind: 'start', ...term },
       { kind: 'locator', ...term, nodeId: 'owner', memberEpoch: '1', presence: 'b'.repeat(32) });
+  }
+  if (imageDirectory) {
+    const database = {
+      namespaceId: term.namespaceId, objectId: '0000000000000003' + 'f'.repeat(48),
+      number: 0, generation: 1, term: term.term, first: '1',
+    };
+    expected.push({ kind: 'cut', ...database, last: '1', previousCut: null },
+      { kind: 'small-log', ...database, last: '2' });
   }
   assert.equal(authority.length, expected.length, 'unexpected data keys after first term attempt');
   for (const entry of expected) {

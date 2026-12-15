@@ -12,4 +12,9 @@ namespace coworkerd::data {
 VerifiedHistory stageOpening(const OpenBoundary::Directory&, const Database&, OpenBoundary&,
     ObjectStore&, const kj::File& staging, kj::WaitScope&);
 
+// Recovery workers have an owned capture and their own I/O context.
+// The live check reads only lifetime tokens and the shared lease.
+VerifiedHistory stageHistory(const OpenBoundary::Directory&, const Database&, ObjectStore&,
+    const kj::File& staging, kj::WaitScope&, const std::function<void()>& live);
+
 }  // namespace coworkerd::data

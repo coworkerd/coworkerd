@@ -1,4 +1,5 @@
 #include "durable-log.h"
+#include "data/replay-job.h"
 #include "durable-root-guard.h"
 #include "durable-transaction.h"
 #include "event-loop-trace.h"
@@ -6735,6 +6736,20 @@ auto DurableLog::runRebuildFileJob(const std::string& objectName, Function work,
   // Keep the completion gate alive when ownership cancels the caller's branch.
   tasks.add(result.addBranch().ignoreResult().catch_([](kj::Exception&&) {}));
   return result.addBranch();
+}
+
+kj::Promise<std::shared_ptr<const data::ReplayResult>> DurableLog::stageDatabase(
+    std::shared_ptr<const data::ReplayJob> job) {
+  KJ_REQUIRE(bool(job) && job->current() && job->owner.nodeId == settings.nodeId &&
+      job->owner.nodeEpoch == nodeEpoch && registeredAt(nodeEpoch) && lease && enabled(),
+      "expired or unrelated database recovery");
+  auto name = data::databasePrefix(job->db);
+  return runRebuildFileJob(name, [job = std::move(job), lease = lease,
+      root = settings.stackDirectory, config = workerStoreConfig]() mutable {
+    return data::replayDatabase(*job, std::move(config), root, [&] {
+      return lease->judge(job->owner.nodeEpoch).verdict == LeaseTracker::Verdict::HELD;
+    });
+  });
 }
 
 kj::Promise<void> DurableLog::rebuildAttempt(std::string objectName, std::string reason, RebuildRun& run) {

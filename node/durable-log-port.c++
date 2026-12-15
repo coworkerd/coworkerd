@@ -70,7 +70,7 @@ LogSide::LogSide(Start start, Shared& shared, kj::AsyncIoContext& io)
   auto& toControl = *shared.toControl;
   log.setLease(std::move(start.lease), [&toControl](uint64_t epoch) {
     toControl.send([](DurableLogPort& port, uint64_t epoch) {
-      if (port.dataControl) port.dataControl->peers.ended(epoch);
+      if (port.dataControl) port.dataControl->ended(epoch);
       port.events.leaseEnded(epoch);
     }, epoch);
   });
@@ -292,7 +292,7 @@ DurableLogPort::DurableLogPort(DurableLog::Settings settings, const ObjectStoreC
 }
 
 DurableLogPort::~DurableLogPort() noexcept(false) {
-  if (dataControl) dataControl->peers.rotate(0);
+  if (dataControl) dataControl->rotate(0);
   // No session is handed to the log any more. One that waits for it ends here, on this thread, and one that is handed
   // on later ends on the thread that hands it on (PeerSocketInbox::push).
   if (router) router->clearOwner(PEER_PURPOSE_DURABLE_LOG);
@@ -389,7 +389,7 @@ kj::Promise<void> DurableLogPort::start(uint64_t nodeEpoch, std::shared_ptr<Peer
   started = true;
   std::optional<data::SessionStart> data;
   if (dataControl) {
-    dataControl->peers.rotate(nodeEpoch);
+    dataControl->rotate(nodeEpoch);
     data = co_await dataControl->peers.prepare(nodeEpoch);
     KJ_REQUIRE(data.has_value(), "registration lost during data startup");
   }
@@ -407,7 +407,7 @@ kj::Promise<bool> DurableLogPort::stop(double sealUntilMs) {
   const auto limit = std::max(0.0, sealUntilMs - monotonicTimeMs()) + FLUSH_LIMIT_MS;
   return end.ask<void>(shared.toLog, [](LogSide& side, double sealUntilMs) { return side.stop(sealUntilMs); }, sealUntilMs)
       .then([this]() {
-        if (dataControl) dataControl->peers.rotate(0);
+        if (dataControl) dataControl->rotate(0);
         return true;
       })
       .exclusiveJoin(timer.afterDelay(uint64_t(limit) * kj::MILLISECONDS).then([]() { return false; }));
@@ -415,7 +415,7 @@ kj::Promise<bool> DurableLogPort::stop(double sealUntilMs) {
 
 void DurableLogPort::setNodeEpoch(uint64_t epoch) {
   if (dataControl) {
-    if (!started || !dataControl->peers.rotate(epoch)) return;
+    if (!started || !dataControl->rotate(epoch)) return;
   }
   shared.toLog->send([](LogSide& side, uint64_t epoch, bool checked) {
     side.commands.add(side.rotate(epoch, checked).catch_([&side](kj::Exception&& error) {

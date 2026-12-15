@@ -36,8 +36,8 @@ public:
   }
   KJ_DISALLOW_COPY_AND_MOVE(ControlPeers);
 
-  void ended(uint64_t epoch) {
-    if (local && epoch == local->nodeEpoch) rotate(0);
+  bool ended(uint64_t epoch) {
+    return local && epoch == local->nodeEpoch && rotate(0);
   }
 
   bool rotate(uint64_t epoch) {
@@ -77,6 +77,11 @@ public:
     std::weak_ptr<const Member> original = local;
     co_await marker();
     KJ_REQUIRE(!original.expired() && ready(member), "expired data registration");
+  }
+
+  std::weak_ptr<const Member> ticket(const Member& member) const {
+    KJ_REQUIRE(ready(member), "inactive data registration");
+    return local;
   }
 
   const state::Bucket& bucket() const { return expected; }

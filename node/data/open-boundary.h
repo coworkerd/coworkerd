@@ -114,12 +114,15 @@ public:
   }
 
   // Even a successful GET cannot advance an expired or replaced opener.
+  static kj::Promise<std::string> readPinned(const Database&, ObjectStore&, const ListedObject&,
+      uint64_t offset, uint64_t size);
   kj::Promise<std::string> range(ObjectStore& objects, const ListedObject& item,
       uint64_t offset, uint64_t size) const;
   // Only release the original request after the complete held history
   // has been verified, saved and delivered to the uploader.
   template <class Store>
-  kj::Promise<void> serve(Store& store, const VerifiedHistory& image) const {
+  kj::Promise<void> serve(Store& store, const VerifiedHistory& image,
+      std::function<bool()> admitted = {}) const {
     auto cut = holder.answeredCut(db);
     const auto& plan = image.plan();
     KJ_REQUIRE(image.database() == db && cut && holder.cutAnswered(db, term), "unproved opening image");
@@ -129,6 +132,7 @@ public:
         "verified history lacks the opening cut");
     co_await emit({"serve", {}, {}, 0, 0, plan.through});
     co_await checkAuthority(store);
+    KJ_REQUIRE(!admitted || admitted(), "database admission revoked");
     local.serve();
   }
 

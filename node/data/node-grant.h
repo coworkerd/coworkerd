@@ -7,6 +7,8 @@
 
 namespace coworkerd::data {
 
+struct NodeOpen;
+
 // A single acquisition, including retries of its original proposal. Resolve
 // through the node's dispatch before choosing a tenant. The shared reader
 // observes deletion even during a conditional create or before the first pin.
@@ -61,6 +63,7 @@ public:
     auto current = [&] { return !store.fenced(proposal); };
     if (!co_await adopt({WRITE_GENERATION, proposal.number}, current))
       result.status = Takeover::SUPERSEDED;
+    else rememberOpen(proposal);
     co_return result;
   }
 
@@ -84,9 +87,13 @@ public:
     co_return true;
   }
 
-  void release(Term term) { node->dispatch.release(shard, term); }
+  kj::Promise<void> openDatabase(NodeOpen request);
+  void release(Term term);
 
 private:
+  void rememberOpen(const TermRecord& proposal);
+  kj::Promise<void> recover(std::shared_ptr<OpenedShard> held, NodeOpen request);
+
   NodeGrant(std::shared_ptr<NodeControl> node, Shard shard, Member local, ObjectStore& objects,
       std::function<bool()> eligible, state::NamespaceRegistration record)
       : node(std::move(node)), shard(std::move(shard)), local(std::move(local)), objects(objects),
