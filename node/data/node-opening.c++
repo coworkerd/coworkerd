@@ -1,4 +1,5 @@
 #include "node-opening.h"
+#include "owner-handover.h"
 #include "node-finish.h"
 #include "local-partner.h"
 #include "opening-image.h"
@@ -82,6 +83,11 @@ TermChecks NodeClaim::checks() const {
 }
 
 kj::Promise<Takeover> NodeGrant::acquire(BucketMembers& members, NodeClaim claim, NodeFinish transport,
+    TermRecord proposal, PartnerPolicy policy) {
+  return attempt(members, std::move(claim), std::move(transport), std::move(proposal), {}, policy);
+}
+
+kj::Promise<Takeover> NodeGrant::attempt(BucketMembers& members, NodeClaim claim, NodeFinish transport,
     TermRecord proposal, std::optional<uint64_t> uploadedSoleTerm, PartnerPolicy policy) {
   auto current = [this, &proposal, fenced = claim.checks().fenced] {
     return live() && canAcquire(proposal) && !stopped(proposal) && !fenced(proposal);
@@ -114,7 +120,7 @@ kj::Promise<Takeover> NodeGrant::acquire(BucketMembers& members, NodeClaim claim
     co_await markDue(*hints, std::move(scope), successor, std::move(page), record.shards, current);
     KJ_REQUIRE(current(), "lost takeover while marking partner hints");
   };
-  co_return co_await acquire(members, std::move(claim), round, proposal, std::move(due), uploadedSoleTerm, policy);
+  co_return co_await attempt(members, std::move(claim), round, proposal, std::move(due), uploadedSoleTerm, policy);
 }
 
 void NodeGrant::bindLocator(TermChecks& checks, const NodeClaim& claim, const TermRecord& proposal,
@@ -141,6 +147,11 @@ void NodeGrant::bindLocator(TermChecks& checks, const NodeClaim& claim, const Te
     };
     KJ_REQUIRE(co_await publishLocator(*locators, *hints, source, clue, winner),
         "failed to confirm winning locator");
+    if (proposal.partners.empty()) {
+      OwnerIndexJob start{local, node->peers.ticket(local), record, proposal, {}, format, true};
+      co_await node->port.ownerIndex(std::make_shared<const OwnerIndexJob>(std::move(start)));
+      KJ_REQUIRE(current(), "lost candidate before OPEN");
+    }
     co_return clue;
   };
 }

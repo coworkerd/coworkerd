@@ -9,6 +9,7 @@
 namespace coworkerd::data {
 
 struct Handover;
+class OwnerRestart;
 struct NodeFinish;
 struct NodeOpen;
 struct OpenedDatabase;
@@ -78,15 +79,24 @@ public:
   kj::Promise<Handover> handover(TermRecord previous) const;
 
   // Keep the paged partner round and the due-hint sink on CONTROL.
-  kj::Promise<Takeover> acquire(BucketMembers&, NodeClaim, NodeFinish, TermRecord,
-      std::optional<uint64_t> uploadedSoleTerm = {}, PartnerPolicy = {});
+  kj::Promise<Takeover> acquire(BucketMembers&, NodeClaim, NodeFinish, TermRecord, PartnerPolicy = {});
 
   // The same proposal (including its original nonce) survives retries.
   // The term module decides whether it may be created or only read back.
   // Do not expose OPEN to the caller before the namespace pin succeeds.
   kj::Promise<Takeover> acquire(BucketMembers& members, NodeClaim claim, TermPartners& partners,
-      TermRecord proposal, DatabaseSink markDue, std::optional<uint64_t> uploadedSoleTerm = {},
-      PartnerPolicy policy = {}) {
+      TermRecord proposal, DatabaseSink markDue, PartnerPolicy policy = {}) {
+    return attempt(members, std::move(claim), partners, std::move(proposal), std::move(markDue), {}, policy);
+  }
+
+private:
+  friend class OwnerRestart;
+  // Only OwnerRestart can supply a prior position. Keep that evidence
+  // private across both the transport and the term round.
+  kj::Promise<Takeover> attempt(BucketMembers&, NodeClaim, NodeFinish, TermRecord,
+      std::optional<uint64_t> uploadedSoleTerm, PartnerPolicy);
+  kj::Promise<Takeover> attempt(BucketMembers& members, NodeClaim claim, TermPartners& partners,
+      TermRecord proposal, DatabaseSink markDue, std::optional<uint64_t> uploadedSoleTerm, PartnerPolicy policy) {
     KJ_REQUIRE(proposal.shard == shard && proposal.owner == local && live(), "unrelated term candidate");
     auto checks = claim.checks();
     // Only the partner-change path may advance an uninterrupted OPEN.
@@ -106,6 +116,7 @@ public:
     co_return result;
   }
 
+public:
   void follow(PartnerLinks& links, std::vector<Member> complete) const {
     KJ_REQUIRE(live());
     links.follow(node->peers, std::move(complete));

@@ -911,6 +911,12 @@ void firstDatabase(kj::WaitScope& wait, ObjectStore& objects, DurableShards& sha
   KJ_REQUIRE(!reopened->writerCurrent() && !stream->accepting());
   stream.reset();
   delivery.reset();
+  if (mode == "data-port-return" || mode == "data-port-release") {
+    // A restart drops the local slot, preserving the bucket term,
+    // namespace and owner journals. Do not issue a release.
+    grant.release(serving);
+    return;
+  }
   revoke = true;
   slot = std::make_shared<ProbeSlot>();
   refused(grant.openDatabase(request()), wait);
@@ -921,6 +927,8 @@ void firstDatabase(kj::WaitScope& wait, ObjectStore& objects, DurableShards& sha
 
 }  // namespace
 
+void ownerRestartTest(kj::WaitScope&, kj::Timer&, ObjectStore&, NodeGrant&, const state::Bucket&,
+    const std::filesystem::path&, Shard, std::shared_ptr<NamespaceRevocations>, bool successor);
 void partnerDiskTest(kj::AsyncIoContext&, std::filesystem::path);
 
 void takeoverJournal(kj::WaitScope&, std::filesystem::path, ObjectStore&, uint64_t, bool seed, bool remote = false);
@@ -1396,7 +1404,9 @@ void nodePortTest(std::string_view mode) {
   bool race = mode == "data-port-race";
   bool loss = mode == "data-port-contest" || mode == "data-port-void";
   bool rotate = mode == "data-port-switch" || loss;
-  bool writer = mode == "data-port-writer" || mode == "data-port-cold" || mode == "data-port-fenced" || rotate;
+  bool restart = mode == "data-port-return" || mode == "data-port-release";
+  bool writer = mode == "data-port-writer" || mode == "data-port-cold" ||
+      mode == "data-port-fenced" || rotate || restart;
   bool opening = mode == "data-port-open" || writer;
   auto root = (std::filesystem::temp_directory_path() / "coworkerd-data-port-XXXXXX").string();
   KJ_REQUIRE(::mkdtemp(root.data()) != nullptr);
@@ -1705,9 +1715,9 @@ void nodePortTest(std::string_view mode) {
     if (opening) {
       firstDatabase(wait, objects, shards, *grant, dispatch, writer ? io.lowLevelProvider.get() : nullptr,
           rotate ? registry : nullptr, mode, root, timer);
-      KJ_REQUIRE(!catalog.pins && registry->isNamespaceDeleted(scope.namespaceId) == !loss);
+      KJ_REQUIRE(!catalog.pins && registry->isNamespaceDeleted(scope.namespaceId) == (!loss && !restart));
       KJ_REQUIRE(port.stop(0).wait(wait));
-      if (mode == "data-port-fenced") {
+      if (mode == "data-port-fenced" || restart) {
         // End the log thread and file worker. The replacement has only
         // the original stack and bucket, with a fresh registration.
         auto old = std::weak_ptr(grant->uploadBudget());
@@ -1715,13 +1725,20 @@ void nodePortTest(std::string_view mode) {
         instance = nullptr;
         KJ_REQUIRE(old.expired(), "original owner account survived teardown");
         registerNode(2);
-        NamespaceRevocations freshRegistry;
-        catalog::NamespaceDispatch freshDispatch(namespaces, catalog, freshRegistry);
+        auto freshRegistry = std::make_shared<NamespaceRevocations>();
+        catalog::NamespaceDispatch freshDispatch(namespaces, catalog, *freshRegistry);
         DurableShards replacement({"owner"}, config, network, timer, membership, [] { return false; });
         DurableLogPort nextPort({"owner", "two", root, {}}, config, timer, membership, lease, {}, {&auth});
-        bindDataHooks(replacement, nextPort, alarms, {expected, marker, freshDispatch, catalog, recovery});
+        bindDataHooks(replacement, nextPort, alarms,
+            {expected, marker, freshDispatch, catalog, recovery, {}, freshRegistry});
         nextPort.start(2).wait(wait);
         auto fresh = replacement.dataGrant(scope).wait(wait);
+        if (restart) {
+          ownerRestartTest(wait, timer, objects, *fresh, expected, root, scope, freshRegistry,
+              mode == "data-port-release");
+          KJ_REQUIRE(!catalog.pins && nextPort.stop(0).wait(wait));
+          return;
+        }
         auto restored = fresh->retainedOwners();
         KJ_REQUIRE(bool(restored) && restored->streams.size() == 1, "lost retained owner on startup");
         auto& stream = restored->streams.front();

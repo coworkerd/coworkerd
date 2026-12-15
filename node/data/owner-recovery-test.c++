@@ -457,6 +457,51 @@ void inspections(const kj::Directory& dir, kj::WaitScope& wait) {
   reject([&] { inspect(check); });
 }
 
+void unwritten(const kj::Directory& stack, const std::filesystem::path& path) {
+  auto space = Reader{}.record;
+  auto shard = shardOf(root.object.objectId, space.shards);
+  auto ticket = std::make_shared<const Member>(Member{"owner", 1});
+  TermRecord old{{space.namespaceId, shard}, 1, *ticket, "original",
+      std::string(32, 'a'), "first", 1, {}, 0, {}, 0};
+  OwnerIndexJob job{*ticket, ticket, space, old, {}, 7, true};
+  auto start = [&] { OwnerIndexReply::run(path, job); };
+  auto freeze = [&] {
+    auto read = job;
+    read.begin = false;
+    return OwnerIndexReply::run(path, read).index->page(old, 0);
+  };
+  reject([&] { freeze(); });
+  start();
+  start();
+  expect(freeze().total == 0, "unwritten winner owed data");
+  job.previous.nonce = std::string(32, 'b');
+  reject([&] { start(); });
+  reject([&] { freeze(); });
+  job.previous = old;
+  auto newer = std::make_shared<const Member>(Member{"owner", 2});
+  job.owner = *newer;
+  job.registration = newer;
+  reject([&] { start(); });
+  job.owner = *ticket;
+  job.registration = ticket;
+  auto dir = stack.openSubdir(kj::Path({"owner-records"}), kj::WriteMode::MODIFY);
+  Term first{WRITE_GENERATION, 1};
+  File cut{File::CUT, 1, 1, first};
+  std::vector<ListedObject> names{{key(FileKey{root, cut})}};
+  OwnerFiles owner(*dir, root, first, shard);
+  owner.prepare(space, cut, std::get<VerifiedHistory>(VerifiedHistory::resolve(root, names, {})));
+  expect(freeze().total == 0, "preparation counted as a commit");
+  // A lost initial reply cannot reinstall an empty-term certificate
+  // after the last evidence of an opened database has gone missing.
+  start();
+  for (auto& name: dir->listNames()) {
+    if (std::string_view(name.begin(), name.size()).ends_with(".recovery")) {
+      dir->remove(kj::Path::parse(name));
+    }
+  }
+  reject([&] { freeze(); });
+}
+
 void inventory(const kj::Directory& stack, const std::filesystem::path& path) {
   auto load = [&] { return OwnerInventory::load(path); };
   expect(load().streams.empty(), "new stack owes owner bytes");
@@ -616,19 +661,19 @@ void frozen(const kj::Directory& stack, const std::filesystem::path& path, kj::W
   earlier.registered(space);
   earlier.published({root, {File::SMALL_LOG, 1, 9, prior}});
   auto ticket = std::make_shared<const Member>(Member{"owner", 2});
-  OwnerReadJob job{*ticket, ticket, space, old, {}};
-  auto run = [&] { return OwnerReadReply::run(path, job); };
+  OwnerIndexJob job{*ticket, ticket, space, old, {}};
+  auto run = [&] { return OwnerIndexReply::run(path, job); };
   auto result = run();
   auto& index = *result.index;
   auto a = index.page(old, 0), b = index.page(old, 32);
   expect(a.total == 35 && b.total == a.total && a.streams.size() == 32 && b.streams.size() == 3 &&
       a.streams.front().database.number == 34 && b.streams.back().database == root &&
       a.streams.back().database == facet && a.streams.back().through == 5, "incomplete frozen index");
-  job.read = OwnerReadJob::Read{result.index, root, prior};
+  job.read = OwnerIndexJob::Read{result.index, root, prior};
   reject([&] { run(); });
-  job.read = OwnerReadJob::Read{result.index, {root.object, 35}, term};
+  job.read = OwnerIndexJob::Read{result.index, {root.object, 35}, term};
   reject([&] { run(); });
-  job.read = OwnerReadJob::Read{result.index, root, term};
+  job.read = OwnerIndexJob::Read{result.index, root, term};
   ++job.space.createdUnixMs;
   reject([&] { run(); });
   job.space = space;
@@ -653,7 +698,7 @@ void frozen(const kj::Directory& stack, const std::filesystem::path& path, kj::W
     },
     [&](Database db, Term epoch) -> kj::Promise<OwnerEvidence> {
       ++reads;
-      job.read = OwnerReadJob::Read{result.index, db, epoch};
+      job.read = OwnerIndexJob::Read{result.index, db, epoch};
       return run().evidence.value();
     },
     [&](std::string name) -> kj::Promise<bool> { return marked && name == key(FacetKey{facet, true}); }};
@@ -686,7 +731,7 @@ void frozen(const kj::Directory& stack, const std::filesystem::path& path, kj::W
   journal::install(*dir, kj::Path::parse(name.c_str()),
       {torn, shard, term, 5, 4, 5, {0, 512, std::string(536, 'b')}}, {}, true);
   reject([&] { run(); });
-  job.read = OwnerReadJob::Read{result.index, root, term};
+  job.read = OwnerIndexJob::Read{result.index, root, term};
   ticket.reset();
   reject([&] { run(); });
 }
@@ -900,6 +945,8 @@ int main() {
   auto dir = fs->getRoot().openSubdir(fs->getCurrentPath().evalNative(temp.c_str()), kj::WriteMode::MODIFY);
   records(*dir->openSubdir(kj::Path({"records"}), kj::WriteMode::CREATE));
   inspections(*dir->openSubdir(kj::Path({"inspections"}), kj::WriteMode::CREATE), wait);
+  unwritten(*dir->openSubdir(kj::Path({"unwritten"}), kj::WriteMode::CREATE),
+      std::filesystem::path(temp) / "unwritten");
   inventory(*dir, temp);
   frozen(*dir->openSubdir(kj::Path({"frozen"}), kj::WriteMode::CREATE),
       std::filesystem::path(temp) / "frozen", wait);

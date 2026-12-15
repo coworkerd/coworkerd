@@ -20,6 +20,12 @@ kj::Path OwnerFiles::path(uint64_t number) const {
   return kj::Path::parse(name.c_str());
 }
 
+kj::Path OwnerFiles::roster(const Shard& scope, uint64_t number) {
+  auto name = key(EpochKey{scope, number, EpochKey::TERM});
+  std::replace(name.begin(), name.end(), '/', '-');
+  return kj::Path::parse(kj::str(name.c_str(), ".holder"));
+}
+
 void OwnerFiles::prepare(const state::NamespaceRegistration& space, const File& cut,
     const VerifiedHistory& verified) {
   KJ_REQUIRE(space.namespaceId == db.object.namespaceId &&
@@ -30,6 +36,21 @@ void OwnerFiles::prepare(const state::NamespaceRegistration& space, const File& 
   }
   journal.reopen({db, cut}, verified);
   journal.registered(space);
+  // Consume the empty-term proof before any commit can be admitted.
+  // A delayed OPEN retry must never recreate it.
+  auto name = roster({db.object.namespaceId, shard}, epoch.number);
+  KJ_IF_SOME(file, directory.tryOpenFile(name)) {
+    auto body = file->readAllBytes();
+    KJ_REQUIRE(body.size() > 1 && (body[0] == '0' || body[0] == '1'), "damaged owner roster");
+    if (body[0] == '0') {
+      body[0] = '1';
+      auto next = directory.replaceFile(name, kj::WriteMode::MODIFY);
+      next->get().writeAll(body);
+      next->get().sync();
+      next->commit();
+    }
+    directory.sync();
+  }
 }
 
 void OwnerFiles::append(const Commit& entry) {

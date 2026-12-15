@@ -14,6 +14,7 @@ class OwnerFiles {
 public:
   OwnerFiles(const kj::Directory& parent, Database db, Term epoch, uint32_t shard);
 
+  static kj::Path roster(const Shard&, uint64_t number);
   void prepare(const state::NamespaceRegistration&, const File& answered, const VerifiedHistory&);
   void append(const Commit&);
   std::optional<Commit> read(uint64_t number) const;

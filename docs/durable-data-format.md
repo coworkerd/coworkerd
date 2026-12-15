@@ -896,6 +896,23 @@ The owner syncs the file and the containing directory before returning charged b
 A retry verifies the same stream and boundary. Settlement preserves confirmation history
 and possible exposure without advancing publication. These lines are private to the node.
 
+**Local sole-holder term receipt**
+
+Before sending an OPEN for a term with no partners, the owner syncs a file in
+`owner-records`. Its name is the term key with slashes replaced by hyphens,
+followed by `.holder`. It has no trailing newline.
+
+| Bytes | Field | Meaning |
+| --- | --- | --- |
+| 0 | State | ASCII `0` before any database admission. ASCII `1` consumes this proof. |
+| 1 to end | Winner | The encoded term record, including the original owner, instance and nonce. |
+
+After syncing the first database journal and before admitting a write, the
+owner atomically replaces state `0` with `1` and syncs the directory. An OPEN
+retry cannot reset this state. Recovery scans the journals in either state.
+When none remain for this term, only an exact receipt in state `0` can prove
+an empty roster. This file is private to the holder.
+
 **Local owner commit records**
 
 One file in the node's private `owner-records` directory holds one SQLite

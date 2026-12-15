@@ -199,6 +199,16 @@ test('a fenced delivery reports replay separately from confirmation', async () =
   }
 });
 
+test('owner return needs its own higher registration and live writer', async () => {
+  for (const settings of [{ ownerReturn: 'same' }, { ownerReturn: 'release', switchPartners: true },
+    { ownerReturn: 'reopen', coldSibling: true }]) {
+    await assert.rejects(oxFirstTerm('unused', 'unused', {
+      ...bucket, bucket: bucket.name, list: () => [], imageDirectory: tmpdir(),
+      writerSockets: { admission: 3, frames: 4, confirmed() {}, ...settings },
+    }), { code: 'ERR_ASSERTION' });
+  }
+});
+
 test('a confirmed orphan ends without an owner upload', async t => {
   const { worker, options } = await fixture(t);
   await withBarriers('orphan', async b => {

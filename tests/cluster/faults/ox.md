@@ -536,6 +536,36 @@ same verified publication and zero local exposure. These checks use the
 node file worker. The fixture's two frame copies remain independent inputs
 to the SQLite comparison.
 
+### Return after publishing both commits
+
+Use a new bucket for each case. Run the direct writer above with
+`writerSockets.ownerReturn` set to `'reopen'` or `'release'`. The first
+owner confirms two real writes, publishes them and closes the port.
+Discard its grant, log worker, budget, database slot and namespace dispatch.
+Keep the same stack and create a port at epoch 2. The fixture supplies
+local registration receipts. The bucket supplies both membership records,
+retirement, the original term, OPEN, cuts and log.
+
+Hold settlement after fencing the old term. No hint, upload, release or
+new OPEN may pass it. Withhold the old registration receipt and require
+refusal even with the live registration. Restore it and verify both cases.
+
+- In `reopen`, lose the reply to the term 2 create. Retry the same nonce.
+  Expect nine data keys with no release. The second locator names epoch 2.
+  The new cut starts at 3 and links back to term 1. Verify the new owner
+  journal before serving. Read `returned.sqlite` after service and compare
+  every byte with `opened.sqlite`. Check integrity and the value and payload
+  length again.
+- In `release`, install another node's candidate before returning. Expect
+  seven data keys, including the original owner's release. Repeat recovery
+  without creating a second release. The returning node must leave the
+  successor's OPEN, locator and first cut to the successor.
+
+The startup budget is empty in both cases. The retained producer has
+nothing to send. The separate handover index still owes proof of the
+published database. This exercises the native port and a private slot.
+The directory receipts and lease clock are fixture inputs.
+
 ### Drain a committed batch without confirming it
 
 Run the writer with `fenced`. Supply

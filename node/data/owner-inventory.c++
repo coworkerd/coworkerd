@@ -56,6 +56,36 @@ uint32_t readShard(const kj::Directory& dir, const std::string& stem, uint64_t n
       (uint32_t(bytes[3]) << 24);
 }
 
+// A missing database journal cannot prove that an OPEN never
+// admitted a database. Only a matching, unconsumed receipt can.
+bool roster(const std::filesystem::path& stack, const OwnerIndexJob& job) {
+  auto& term = job.previous;
+  auto root = kj::newDiskDirectory(KJ_SYSCALL_FD(open(stack.c_str(), O_DIRECTORY | O_CLOEXEC | O_RDONLY)));
+  auto directory = root->openSubdir(kj::Path({"owner-records"}), job.begin
+      ? kj::WriteMode::CREATE | kj::WriteMode::MODIFY : kj::WriteMode::MODIFY);
+  auto name = OwnerFiles::roster(term.shard, term.number);
+  KJ_IF_SOME(file, directory->tryOpenFile(name)) {
+    auto body = file->readAllText();
+    auto bytes = std::string_view(body.begin(), body.size());
+    KJ_REQUIRE(job.format && bytes.size() > 1 && (bytes.front() == '0' || bytes.front() == '1') &&
+        bytes.substr(1) == encodeTerm(term, job.format), "different owner roster");
+    if (job.begin) {
+      directory->sync();
+      root->sync();
+    }
+    return bytes.front() == '0';
+  }
+  if (!job.begin) return false;
+  auto body = "0" + encodeTerm(term, job.format);
+  auto file = directory->replaceFile(name, kj::WriteMode::CREATE);
+  file->get().writeAll(kj::arrayPtr(reinterpret_cast<const kj::byte*>(body.data()), body.size()));
+  file->get().sync();
+  file->commit();
+  directory->sync();
+  root->sync();
+  return true;
+}
+
 // Startup imports just the debt and terminal fences. A frozen handover
 // also needs journals for fully published streams, including evicted
 // databases. Walk the same files and validate the same suffix in both.
@@ -137,7 +167,7 @@ OwnerInventory OwnerInventory::load(const std::filesystem::path& stack) {
   return result;
 }
 
-FrozenOwnerIndex::FrozenOwnerIndex(const std::filesystem::path& stack, const OwnerReadJob& job)
+FrozenOwnerIndex::FrozenOwnerIndex(const std::filesystem::path& stack, const OwnerIndexJob& job)
     : owner(job.owner), registration(job.registration), space(job.space), holder(job.previous) {
   auto& shard = holder.shard;
   KJ_REQUIRE(space.namespaceId == shard.namespaceId && shard.number < space.shards &&
@@ -161,7 +191,8 @@ FrozenOwnerIndex::FrozenOwnerIndex(const std::filesystem::path& stack, const Own
   });
   // Do not infer an idle term from an empty directory or another
   // term's journals. A prepared journal can attest zero admissions.
-  KJ_REQUIRE(found, "no owner journal for this term");
+  bool empty = roster(stack, job);
+  KJ_REQUIRE(found || empty, "no owner journal for this term");
   // The index is keyed by canonical database prefix. Reverse that
   // ordering so every object's root follows its numbered facets.
   std::reverse(rows.begin(), rows.end());
@@ -177,7 +208,7 @@ Handover::Page FrozenOwnerIndex::page(const TermRecord& previous, size_t offset)
   return {rows.size(), {start, start + count}};
 }
 
-bool FrozenOwnerIndex::contains(const OwnerReadJob& job) const {
+bool FrozenOwnerIndex::contains(const OwnerIndexJob& job) const {
   if (!job.read || job.previous != holder || space != job.space || job.owner != owner ||
       registration.owner_before(job.registration) || job.registration.owner_before(registration)) return false;
   const auto& db = job.read->database;
@@ -187,7 +218,7 @@ bool FrozenOwnerIndex::contains(const OwnerReadJob& job) const {
   return row != rows.end() && row->database == db && row->term == job.read->term;
 }
 
-OwnerReadReply OwnerReadReply::run(const std::filesystem::path& stack, const OwnerReadJob& job) {
+OwnerIndexReply OwnerIndexReply::run(const std::filesystem::path& stack, const OwnerIndexJob& job) {
   auto& old = job.previous;
   // CONTROL must keep the only strong reference to the registration.
   KJ_REQUIRE(!job.registration.expired() &&
@@ -195,6 +226,12 @@ OwnerReadReply OwnerReadReply::run(const std::filesystem::path& stack, const Own
       old.owner.nodeEpoch && old.owner.nodeEpoch <= job.owner.nodeEpoch &&
       old.shard.namespaceId == job.space.namespaceId && old.shard.number < job.space.shards,
       "unrelated previous owner");
+  if (job.begin) {
+    KJ_REQUIRE(!job.read && job.format && job.owner == old.owner &&
+        old.partners.empty() && !old.confirmations, "invalid solo owner roster");
+    (void)roster(stack, job);
+    return {};
+  }
   if (!job.read) {
     return {std::make_shared<const FrozenOwnerIndex>(stack, job), {}};
   }

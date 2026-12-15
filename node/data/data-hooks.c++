@@ -143,8 +143,8 @@ kj::Promise<Handover> NodeGrant::handover(TermRecord previous) const {
     return control->peers.owns({control->peers.bucket(), local, ticket}) &&
         control->peers.ready(local) && eligible();
   };
-  OwnerReadJob request{local, ticket, record, previous, {}};
-  auto frozen = co_await node->port.readOwner(std::make_shared<const OwnerReadJob>(request));
+  OwnerIndexJob request{local, ticket, record, previous, {}, node->peers.bucket().format};
+  auto frozen = co_await node->port.ownerIndex(std::make_shared<const OwnerIndexJob>(request));
   KJ_REQUIRE(current(), "obsolete owner inventory");
   auto index = frozen->index;
   co_return Handover{record.shards,
@@ -155,8 +155,8 @@ kj::Promise<Handover> NodeGrant::handover(TermRecord previous) const {
     [control = node, request, index, current](Database db, Term term) -> kj::Promise<OwnerEvidence> {
       KJ_REQUIRE(current(), "obsolete owner proof");
       auto job = request;
-      job.read = OwnerReadJob::Read{index, std::move(db), term};
-      auto reply = co_await control->port.readOwner(std::make_shared<const OwnerReadJob>(std::move(job)));
+      job.read = OwnerIndexJob::Read{index, std::move(db), term};
+      auto reply = co_await control->port.ownerIndex(std::make_shared<const OwnerIndexJob>(std::move(job)));
       KJ_REQUIRE(current(), "expired owner proof");
       co_return *reply->evidence;
     },
@@ -195,8 +195,8 @@ template <> inline constexpr bool crossesLoops<data::ReplayReply> = plainStruct<
 template <> inline constexpr bool crossesLoops<data::OwnerFileJob> = plainStruct<data::OwnerFileJob>;
 template <> inline constexpr bool crossesLoops<data::OwnerFileReply> = plainStruct<data::OwnerFileReply>;
 
-template <> inline constexpr bool crossesLoops<data::OwnerReadJob> = plainStruct<data::OwnerReadJob>;
-template <> inline constexpr bool crossesLoops<data::OwnerReadReply> = plainStruct<data::OwnerReadReply>;
+template <> inline constexpr bool crossesLoops<data::OwnerIndexJob> = plainStruct<data::OwnerIndexJob>;
+template <> inline constexpr bool crossesLoops<data::OwnerIndexReply> = plainStruct<data::OwnerIndexReply>;
 template <> inline constexpr bool crossesLoops<data::OwnerInventory> = plainStruct<data::OwnerInventory>;
 
 template <> inline constexpr bool crossesLoops<data::OwnerTransfer> = plainStruct<data::OwnerTransfer>;
@@ -416,18 +416,19 @@ kj::Promise<std::shared_ptr<const data::OwnerFileReply>> DurableLogPort::ownerFi
   co_return answer;
 }
 
-kj::Promise<std::shared_ptr<const data::OwnerReadReply>> DurableLogPort::readOwner(
-    std::shared_ptr<const data::OwnerReadJob> job) {
+kj::Promise<std::shared_ptr<const data::OwnerIndexReply>> DurableLogPort::ownerIndex(
+    std::shared_ptr<const data::OwnerIndexJob> job) {
   auto current = [&] {
     if (!dataControl || !job || !dataControl->peers.ready(job->owner)) return false;
     return dataControl->peers.owns({dataControl->peers.bucket(), job->owner, job->registration});
   };
   KJ_REQUIRE(current(), "inactive inventory registration");
-  auto answer = co_await end.ask<std::shared_ptr<const data::OwnerReadReply>>(shared.toLog,
-      [](LogSide& side, std::shared_ptr<const data::OwnerReadJob> job) {
-    return side.log.readOwner(std::move(job));
+  auto answer = co_await end.ask<std::shared_ptr<const data::OwnerIndexReply>>(shared.toLog,
+      [](LogSide& side, std::shared_ptr<const data::OwnerIndexJob> job) {
+    return side.log.ownerIndex(std::move(job));
   }, job);
-  KJ_REQUIRE(current() && answer && answer->index && bool(job->read) == bool(answer->evidence),
+  KJ_REQUIRE(current() && answer && bool(answer->index) == !job->begin &&
+      bool(job->read) == bool(answer->evidence),
       "expired owner inventory reply");
   if (job->read) {
     KJ_REQUIRE(answer->index == job->read->index, "different frozen inventory");

@@ -389,10 +389,16 @@ export async function oxFirstTerm(binary, keys, {
   const rotate = writerSockets?.switchPartners === true;
   const cold = writerSockets?.coldSibling === true;
   if (cold) assert.ok(!fenced && !rotate, 'cold sizing needs the original live owner');
+  const returning = writerSockets?.ownerReturn;
+  if (returning !== undefined) {
+    assert.ok(['reopen', 'release'].includes(returning) && !fenced && !rotate && !cold,
+      'owner return requires an independent restart');
+  }
   const contest = writerSockets?.contest;
   if (contest !== undefined) assert.ok(rotate && ['term', 'void'].includes(contest));
   const switchMode = contest === 'term' ? 'data-port-contest' : contest === 'void' ? 'data-port-void' : 'data-port-switch';
-  const mode = rotate ? switchMode : fenced ? 'data-port-fenced' : cold ? 'data-port-cold' :
+  const mode = returning === 'reopen' ? 'data-port-return' : returning === 'release' ? 'data-port-release' :
+    rotate ? switchMode : fenced ? 'data-port-fenced' : cold ? 'data-port-cold' :
     writerSockets ? 'data-port-writer' : imageDirectory ? 'data-port-open' :
     race ? 'data-port-race' : 'data-port-bucket';
   const stdio = ['pipe', 'pipe', 'inherit'];
@@ -490,6 +496,16 @@ export async function oxFirstTerm(binary, keys, {
     if (contest) expected.push({ kind: 'term', ...term, term: '3' });
     if (contest === 'void') expected.push({ kind: 'start', ...term, term: '3' });
   }
+  if (returning) {
+    const next = { ...term, term: '2' };
+    expected.push({ kind: 'term', ...next });
+    if (returning === 'release') {
+      expected.push({ kind: 'release', ...term });
+    } else {
+      expected.push({ kind: 'start', ...next },
+        { kind: 'locator', ...next, nodeId: 'owner', memberEpoch: '2', presence: 'c'.repeat(32) });
+    }
+  }
   if (imageDirectory) {
     const database = {
       namespaceId: term.namespaceId, objectId: '0000000000000003' + 'f'.repeat(48),
@@ -503,6 +519,10 @@ export async function oxFirstTerm(binary, keys, {
       expected.push({ kind: 'facet', namespaceId: database.namespaceId, objectId: database.objectId, number: 1 },
         { kind: 'cut', ...database, number: 1, last: '1', previousCut: null },
         { kind: 'small-log', ...database, number: 1, last: '2' });
+    }
+    if (returning === 'reopen') {
+      expected.push({ kind: 'cut', ...database, term: '2', first: '3', last: '3',
+        previousCut: { generation: 1, term: '1' } });
     }
     expected.push({ kind: 'cut', ...database, last: '1', previousCut: null },
       { kind: 'small-log', ...database, last: '2' });

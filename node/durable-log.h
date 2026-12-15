@@ -39,8 +39,15 @@
 // unclean.
 namespace coworkerd {
 
-namespace data { struct ReplayJob; struct ReplayReply; struct OwnerFileJob; struct OwnerFileReply; struct OwnerInventory;
-struct OwnerReadJob; struct OwnerReadReply; }
+namespace data {
+struct ReplayJob;
+struct ReplayReply;
+struct OwnerFileJob;
+struct OwnerFileReply;
+struct OwnerInventory;
+struct OwnerIndexJob;
+struct OwnerIndexReply;
+}
 class DurableRootGuard;
 
 struct SegmentReadStats;  // node/recovery-history.h
@@ -419,7 +426,7 @@ public:
   bool holdsDataEpoch(uint64_t epoch) const;
   data::PartnerQueue partnerQueue();
   kj::Promise<std::shared_ptr<const data::OwnerFileReply>> ownerFiles(std::shared_ptr<const data::OwnerFileJob>);
-  kj::Promise<std::shared_ptr<const data::OwnerReadReply>> readOwner(std::shared_ptr<const data::OwnerReadJob>);
+  kj::Promise<std::shared_ptr<const data::OwnerIndexReply>> ownerIndex(std::shared_ptr<const data::OwnerIndexJob>);
   // Reads this machine's Durable Object directory: the files are reused when the machine did not restart unclean
   // (the boot id beside them, and the marker a clean exit writes), and otherwise thrown away. Then this node's own
   // log files are read and the records no segment covers are replayed into the files they belong to, so that what a
