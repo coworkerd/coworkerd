@@ -101,9 +101,16 @@ Four kinds of objects are not below a tenant's directory:
 - Credentials: nodes never read them, and a directory of their own lets the store's access policy say so.
 - Tenant-id registrations: they outlive the tenant, which is what keeps the id from being used again.
 
-All names are built and parsed in one module (`common/state/keys`). Until the format number of 0.7.0 is stamped
-they may still change there, for example if the fill test shows that a flat directory with millions of entries
-needs a fan-out level.
+Product reads and writes build and parse names in one module (`common/state/keys`).
+Until the format number of 0.7.0 is stamped, names may still change there, for example
+if the fill test shows that a flat directory with millions of entries needs a fan-out level.
+
+The isolated fill benchmark may generate both layouts in [durable data section 2](durable-data-format.md#2-layout)
+itself. Keep the experimental parser out of the product. On every change, CI compares the
+benchmark's names for the supported layout with the product builders' output for the same
+inputs. Check all six database keys, complete tenant paths and the deletion marks at indices
+9 and 19. A change to a product prefix alone must fail this check before any fill runs.
+Until the candidate layout has a builder, check its names against the proposal's full examples.
 
 ### 4.1 Tenant manifests and content
 
@@ -545,13 +552,18 @@ Thus once a node sees a later position, it can recover any gap before it from cu
 - A node reports the position processed for each writer and any pending tenant
   refreshes. Deployment confirmation uses both.
 
-When a change hint has an unknown entry version, discard its body and recover the position
-as a gap. Other writers and periodic rechecks continue. For example, if A's second entry
-uses version 1 and B's second entry uses version `18446744073709551616`, deliver A's entry
-and recover B's position from current facts. The hint's version can exceed the range of
-the bucket marker. Recovery does not require decoding the unknown version's fields.
-A failed store read is an error and gives no evidence of absence. The bucket marker and
-must-understand features still follow section 11.
+Compare the hint's version exactly before rounding. `1`, `1.0` and `1e0` all mean version 1.
+For an unknown version or one that is not an exact positive integer, discard the body
+and recover the position as a gap. Advance that writer's cursor after recovery from
+current facts. Other writers and periodic rechecks continue. For a version that is not
+an exact positive integer, such as `0`, `2.5` or `1.00000000000000001`, also log the
+damaged entry and increment a counter.
+
+For example, if A's second entry uses version 1 and B's second entry uses version
+`18446744073709551616`, deliver A's entry and recover B's position. The hint's version
+can exceed the range of the bucket marker. Skip the unknown version's fields without
+decoding them. A failed store read remains an error. It establishes neither
+a gap nor absence. The bucket marker and must-understand features still follow section 11.
 
 Pruning uses the age of each listed entry on its own page's store clock and stops at the first retained
 entry or uncertain age for that writer. Once the position has expired, an identical late create gives
@@ -1044,6 +1056,10 @@ Both objects are JSON. The marker and every feature use the same format number.
 | `cluster/features/<feature>` | `kind` | `may-ignore` or `must-understand` |
 
 For example, format 41 requires `41`. Reject `41.0`, `41e0` and `"41"`.
+The marker can represent zero. Before enabling object data, require a supported
+positive format. Reject zero in the marker at that check and in every term, start
+and release record (durable data section 6.1).
+
 Each listed field is required exactly once. Readers ignore unknown fields, even repeated ones. The marker
 and feature readers accept up to 128 nested objects and arrays including the outer object. Ordinary traffic
 reaches this bound when a future extension nests 127 containers inside one of these otherwise flat records.

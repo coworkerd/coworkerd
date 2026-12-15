@@ -655,6 +655,15 @@ For its own last open term without partners it meets 6.1 itself in step 4.
 If a different node won, follow the ordinary successor and returning-holder
 rules. The restart mark alone grants no authority.
 
+Suppose A owns the highest term, 4, and returns at a higher node epoch with B next
+in shard order. If A sees a release for 4, B goes first (6.2). A failed lookup stops A.
+If A finds no release and a delayed release lands before A dispatches its proposal,
+B may see the release and both may compete for term 5. Each rechecks membership
+and authority at dispatch. The conditional create of term 5 alone decides the winner.
+After a lost reply, read back term 5 and continue only if it holds the contender's own
+proposal. A retry preserves that proposal. Neither node may serve before opening
+the term and completing the usual checks.
+
 Apply each stop notice to its sender. If enough partners remain when it arrives,
 a later loss of another connection follows the silence rule in 6.3. For that
 decision exclude the stopping partner at once and each silent partner only after
