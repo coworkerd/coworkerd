@@ -268,6 +268,50 @@ void deletionBudget(kj::WaitScope& wait) {
   }
 }
 
+void loweredDeletion(kj::WaitScope& wait) {
+  for (bool restart: {false, true}) {
+    Rig r(MemberFeatures::CONTROL_PLANE, {2048});
+    r.seed();
+    auto& o = r.o;
+    auto base = o.revision(1);
+    base.note = std::string(4096, 'x');
+    base.hostnames["pending.test"] = {"01", 1};
+    o.seed(base);
+    auto cred = credentialsPrefix("a") + "key", neighbor = credentialsPrefix("aa") + "key";
+    auto data = dataPrefix(cls) + "record";
+    o.data[cred] = o.data[neighbor] = o.data[data] = "value";
+
+    if (restart) {
+      // Publish under a different writer, then discard every receipt.
+      BucketClaims priorClaims(r.storage, "entry.test");
+      BucketNamespaces prior(r.transport, priorClaims, o, {std::string(16, 'f'), 1},
+          {std::string(16, 'c'), 1}, r.limits, r.graph, [](Record) -> kj::Promise<void> { KJ_UNREACHABLE; });
+      priorClaims.bind(prior.tenants);
+      BucketRegistry priorRegistry(prior, o, o.marker, o.local, 29);
+      static_cast<TenantRegistry&>(priorRegistry).markDeleting("a").wait(wait);
+      check(o.changes.size() == 1 && o.revision(2).status == "deleting" &&
+          !o.data.contains(mark) && !o.uploads.empty(), "wrong restart boundary");
+    }
+    bool released = false;
+    o.beforeDelete = [&](const auto& name) {
+      if (name != cred) return;
+      auto closed = o.revision(2), dbGone = o.revision(3), bothGone = o.revision(4);
+      check(closed.status == "deleting" && closed.hostnames.empty() && closed.databases == base.databases &&
+          closed.workers == base.workers && dbGone.databases.empty() && dbGone.workers == base.workers &&
+          bothGone.databases.empty() && bothGone.workers.at("worker").namespaces.empty() &&
+          bothGone.note == base.note && !o.data.contains(key(ManifestKey{"a", 5})),
+          "expected one tenant mark and exactly two releases");
+      check(o.uploads.empty() && !o.data.contains(prefix + "data") && !o.data.contains(data) &&
+          !o.data.contains(dead), "removed credentials before completing purge");
+      released = true;
+    };
+    deleteTenant(r.registry, "a", 30).wait(wait);
+    check(released && o.data.contains(dead) && !o.data.contains(directory) && !o.data.contains(cred) &&
+        o.data.at(neighbor) == "value" && !o.data.contains(key(HostnameKey{"pending.test", 1})),
+        "deletion repaired a pending claim or crossed tenant boundaries");
+  }
+}
+
 void tenantDeletion(kj::WaitScope& wait) {
   Rig r;
   r.seed();
@@ -622,6 +666,7 @@ int main() try {
   expiredMark(wait);
   tenantDeletion(wait);
   deletionBudget(wait);
+  loweredDeletion(wait);
   revisit(wait);
   restartRetirement(wait);
   retirement(wait);
