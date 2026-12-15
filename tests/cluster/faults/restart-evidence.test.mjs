@@ -44,7 +44,8 @@ const match = { wal, database: 'root', trigger: 'request', files: [base], local:
   published: { key: 'root-cut', term: 8n, start: 2n, files: [base, suffix] },
   position: { term: 7n, through: 1n, checksum: base.after, frames: 2, pageSize: 512 }, result: 'stored value' };
 const current = { instance: 'new', term: 8n };
-const old = { instance: 'old', boot: 'boot1', term: 7n, pending: 'withheld', partners: ['node-2', 'node-3'] };
+const old = { instance: 'old', boot: 'boot1', directoryId: 'original', term: 7n,
+  pending: 'withheld', partners: ['node-2', 'node-3'] };
 
 async function trace(kind, { rebuild = false, prefix = false, refusal = false, ok = true } = {}) {
   return withBarriers('restart-' + kind, async barriers => {
@@ -55,9 +56,10 @@ async function trace(kind, { rebuild = false, prefix = false, refusal = false, o
       barriers.clientResult(step('seed', 'setup'), { database, outcome: 'CONFIRMED', through: 1n });
       barriers.clientResult(step('attempt', 'setup'), { database, outcome: 'REFUSED' });
     }
-    barriers.observe(step('restarting'), { ...old, at: 1, backBy: 20 });
+    barriers.observe(step('restarting'), { ...old, reason: 'RESTART', at: 1, backBy: 20 });
     barriers.observe(step('exit'), { ...old, at: 2 });
-    barriers.observe(step('start'), { instance: 'new', boot: kind === 'process' ? 'boot1' : 'boot2', at: 3 });
+    barriers.observe(step('start'), { instance: 'new', directoryId: 'original',
+      boot: kind === 'process' ? 'boot1' : 'boot2', at: 3 });
     barriers.observe(step('partner-upload', 'shard', 'node-2'), { term: 7n, key: 'withheld' });
     barriers.observe(step('term-open'), current);
     const broken = operation => step(operation, 'broken');
@@ -133,6 +135,32 @@ test('process restart needs a fresh owner term, the restart window and a partner
   assert.throws(() => check(change(events, 'partner-upload', e => ({ ...e, step: { ...e.step, node } }))), /not a partner/);
   assert.throws(() => check(change(events, 'exit', e => [e, { ...e, step: { ...e.step, operation: 'released' } }])),
     /release on restart/);
+});
+
+test('both boot cases require a protected stop and the original data directory', async () => {
+  for (const kind of ['process', 'host']) {
+    const events = await trace(kind, { rebuild: kind === 'host' });
+    const check = rows => checkRestart(rows, 'shard', kind);
+    const replace = (op, detail) => change(events, op, e => ({ ...e, detail: { ...e.detail, ...detail } }));
+    check(events);
+    for (const reason of ['MAINTENANCE', 'PERMANENT', undefined]) {
+      assert.throws(() => check(replace('restarting', { reason })), /protected stop/);
+    }
+    // A fresh directory would make a host rebuild look correct without
+    // exercising the decision to discard a matching local image.
+    for (const directoryId of ['replacement', undefined]) {
+      assert.throws(() => check(replace('start', { directoryId })), /data directory/);
+    }
+    for (const directoryId of ['', undefined]) {
+      const missing = change(replace('owner', { directoryId }), 'start',
+        e => ({ ...e, detail: { ...e.detail, directoryId } }));
+      assert.throws(() => check(missing), /data directory/);
+    }
+    for (const operation of ['restarting', 'exit', 'start', 'partner-upload', 'term-open']) {
+      assert.throws(() => check(change(events, operation, e =>
+        ({ ...e, step: { ...e.step, case: 'other' } }))), /restart case/);
+    }
+  }
 });
 
 test('matching image requires a cut, exact pages, next commit and no page download', async () => {

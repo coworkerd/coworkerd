@@ -36,8 +36,13 @@ export function checkRestart(events, shard, kind) {
   ordered(old, mark, exit, start, open);
   ordered(exit, upload, open);
   assert.ok(rows.every(e => e.step.attempt === 1 && e.action !== 'client'), 'wrong restart attempt');
+  assert.ok(rows.every(e => e.step.case === old.step.case), 'mixed restart case');
   const { node } = old.step;
-  const { instance, boot, term, partners } = old.detail;
+  const { instance, boot, directoryId, term, partners } = old.detail;
+  // Read the fixture identity from the data volume on both starts.
+  // A different volume can occupy the same path after restart.
+  assert.ok(directoryId && start.detail.directoryId === directoryId, 'changed or missing data directory');
+  assert.equal(mark.detail.reason, 'RESTART', 'expected protected stop');
   assert.ok(instance && boot && term > 0n);
   assert.equal(mark.detail.instance, instance);
   assert.equal(exit.detail.instance, instance);
