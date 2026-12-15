@@ -103,6 +103,7 @@ test('two-peers shares a clean project and runs once in a fresh one after a forw
   const { selected, options, freshAfterFailure } = (await projects()).find(p => p.names.includes(first));
   const starts = [], calls = [], failures = [], releases = [];
   let leak = false;
+  let home;
   t.mock.method(console, 'error', () => {});
   t.mock.method(Cluster.prototype, 'start', async function () {
     assert.ok(starts.every(path => !existsSync(path)), 'previous project closed before next start');
@@ -119,10 +120,13 @@ test('two-peers shares a clean project and runs once in a fresh one after a forw
   });
   t.mock.method(globalThis, 'fetch', async url => {
     releases.push(url.pathname);
+    // A leak that lasts only until release must still fail the case.
+    home.reserved = 0;
     return new Response(null, { status: 204 });
   });
   const fixture = {
     exercise(cluster, route) {
+      home = cluster;
       calls.push([route, cluster.directory]);
       writeFileSync(join(cluster.durableLifecycleGate, 'socket-handoff-write-held'), '1');
       if (route === 'forwarded' && leak) cluster.reserved = 1;
@@ -145,7 +149,41 @@ test('two-peers shares a clean project and runs once in a fresh one after a forw
   assert.ok(starts.every(path => !existsSync(path)));
 });
 
-test('busy handoffs reject an unreleased hold and stale gates before the next upgrade', async t => {
+test('busy handoffs check each charge before releasing the hold on either route', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'handoff-charges-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const { selected } = (await projects()).find(p => p.names.includes('websocket-parked-busy-forwarded'));
+  let held = false;
+  t.mock.method(globalThis, 'fetch', async () => {
+    assert.equal(held, true);
+    held = false;
+    return new Response(null, { status: 204 });
+  });
+  const fixture = {
+    exercise() { held = true; return new URL('ws://fixture.test/busy/'); },
+    async check(description, check) { await check(); },
+  };
+  for (const [name, run] of selected) {
+    const participants = name.endsWith('-forwarded') ? nodes.slice(0, 2) : nodes;
+    for (const charged of participants) {
+      for (const field of ['inUse', 'open', 'reservedBytes']) {
+        const cluster = {
+          nodes, durableLifecycleGate: dir, signal: new AbortController().signal,
+          async state(node) {
+            const value = key => held && node === charged && key === field ? 2 : 0;
+            return { webSockets: { inUse: value('inUse'), execution: { open: value('open') },
+              homeFrames: { reservedBytes: value('reservedBytes') } } };
+          },
+        };
+        await assert.rejects(run(cluster, fixture), { code: 'ERR_ASSERTION', actual: 2, expected: 0 },
+          `${name} ${charged} ${field}`);
+        assert.equal(held, false, 'release the hold even when a charge remains');
+      }
+    }
+  }
+});
+
+test('busy handoffs reject an unreleased hold and stale gates on either route at both boundaries', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'handoff-gates-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const cluster = {
@@ -153,19 +191,73 @@ test('busy handoffs reject an unreleased hold and stale gates before the next up
     async state() { return { webSockets: { inUse: 0, execution: { open: 0 }, homeFrames: { reservedBytes: 0 } } }; },
   };
   const { selected } = (await projects()).find(p => p.names.includes('websocket-parked-busy-forwarded'));
-  const [[, first], [, second]] = selected;
-  let upgrades = 0;
+  let upgrades = 0, marker;
   const fixture = { exercise() { ++upgrades; return new URL('ws://fixture.test/busy/'); } };
-  t.mock.method(globalThis, 'fetch', async () => new Response(null, { status: 409 }));
-  await assert.rejects(first(cluster, fixture), { code: 'ERR_ASSERTION', actual: 409, expected: 204 });
-  for (const name of ['hold-socket-handoff-ack', 'hold-socket-handoff-write', 'socket-handoff-write-held',
-    'signal-socket-handoff-write', 'hold-socket-handoff-client-write']) {
-    const path = join(dir, name);
-    writeFileSync(path, '1');
-    await assert.rejects(second(cluster, fixture), /stale busy handoff gates/);
-    rmSync(path);
+  t.mock.method(globalThis, 'fetch', async () => {
+    if (marker) writeFileSync(marker, '1');
+    return new Response(null, { status: marker ? 204 : 409 });
+  });
+  for (const [, run] of selected) {
+    marker = undefined;
+    await assert.rejects(run(cluster, fixture), { code: 'ERR_ASSERTION', actual: 409, expected: 204 });
+    for (const name of ['hold-socket-handoff-ack', 'hold-socket-handoff-write', 'socket-handoff-write-held',
+      'signal-socket-handoff-write', 'hold-socket-handoff-client-write']) {
+      const path = join(dir, name);
+      const before = upgrades;
+      symlinkSync('absent', path);
+      await assert.rejects(run(cluster, fixture), /stale busy handoff gates/);
+      assert.equal(upgrades, before, 'a stale gate must prevent the upgrade');
+      rmSync(path);
+      marker = path;
+      await assert.rejects(run(cluster, fixture), /stale busy handoff gates/);
+      assert.equal(upgrades, before + 1);
+      rmSync(path);
+    }
   }
-  assert.equal(upgrades, 1);
+});
+
+test('busy project recovery preserves all outcomes and requires successful teardown', async t => {
+  const { selected, options } = (await projects()).find(p => p.names.includes('websocket-parked-busy-forwarded'));
+  const names = selected.map(([name]) => name);
+  const events = [];
+  const removal = new Error('image removal failed');
+  let failRemoval = false;
+  t.mock.method(console, 'error', () => {});
+  t.mock.method(Cluster.prototype, 'start', async function () {
+    events.push('start');
+    this.started = this.built = true;
+  });
+  t.mock.method(Cluster.prototype, 'reportMemory', async () => {});
+  t.mock.method(Cluster.prototype, 'diagnostics', async name => events.push('failed ' + name));
+  t.mock.method(Cluster.prototype, 'compose', async args => {
+    assert.equal(args[0], 'down');
+    events.push('down');
+  });
+  t.mock.method(Cluster.prototype, 'command', async (command, args) => {
+    assert.deepEqual(args.slice(0, 2), ['image', 'rm']);
+    events.push('remove');
+    if (failRemoval) throw removal;
+  });
+  const run = (fail, recover) => runSuite(names.map(name => [name, async () => {
+    events.push(name);
+    if (fail.includes(name)) throw new Error(name);
+  }]), 'kernel', new AbortController().signal, options, recover);
+  for (const recover of [false, true]) {
+    for (const fail of [[], [names[0]], [names[1]], names]) {
+      const expected = ['start', names[0]];
+      if (fail.includes(names[0])) {
+        expected.push('failed ' + names[0]);
+        if (recover) expected.push('down', 'remove', 'start');
+      }
+      expected.push(names[1]);
+      if (fail.includes(names[1])) expected.push('failed ' + names[1]);
+      assert.equal(await run(fail, recover), fail.length);
+      assert.deepEqual(events.splice(0), [...expected, 'down', 'remove']);
+    }
+  }
+  failRemoval = true;
+  await assert.rejects(run([names[0]], true), error => error === removal);
+  assert.deepEqual(events, ['start', names[0], 'failed ' + names[0], 'down', 'remove']);
 });
 
 test('every shard count partitions whole projects by load in registration order', async () => {

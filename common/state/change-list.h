@@ -53,6 +53,14 @@ struct ChangeWindow {
 class ChangeStore {
 public:
   virtual ~ChangeStore() = default;
+  // For a local writer resuming its own immutable publication. Positions
+  // are dispatched without gaps and leave unresolved only on confirmation.
+  // This says nothing about bytes supplied by another caller or writer.
+  bool locallyConfirmed(const ChangeKey& at) const {
+    auto it = dispatched.find(at.writer);
+    return at.sequence && it != dispatched.end() && at.sequence <= it->second.high &&
+        !it->second.unresolved.contains(at.sequence);
+  }
   virtual kj::Promise<bool> createOnce(ChangeKey, Change) = 0;
   virtual kj::Promise<std::optional<Change>> read(ChangeKey) = 0;
   // Typed fakes can use read(). A bucket supplies the original bytes

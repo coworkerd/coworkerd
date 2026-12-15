@@ -76,7 +76,7 @@ const std::string writerId(16, 'a'), secondId(16, 'b');
 const std::string nsId(64, 'c'), placeholder(64, 'b');
 const std::string host = "app.example";
 // The three 512-byte A, B, C pages from the manifest codec fixture.
-const RestorePosition sourcePoint{std::string(64, 'a'), 0, 10, 16908839861277043643ull,
+const RestorePosition sourcePoint{databaseRootId(std::string(64, 'd')), 0, 10, 16908839861277043643ull,
     "95aeb9a3b5838e489bc6203b4c4d5e71a00a105230144250f58acfdfc9ddfb1e"};
 CodeObject makeDefinition(const CodeObject& directory, std::string label = "v", bool assets = false,
     std::string main = "entry") {
@@ -773,14 +773,14 @@ void rejects(kj::WaitScope& wait) {
     auto source = std::string(64, 'd');
     auto& db = r.manifest.databases.at("db");
     db.status = "restoring";
-    db.restore = RestoreIntent{source, int64_t{8}, sourcePoint};
+    db.restore = RestoreIntent{"Restore-00000001", source, int64_t{8}, sourcePoint};
     b.namespaces[source] = {source, "b", NamespaceRegistration::DATABASE, 1024, 8};
   });
   reject([](auto& b, auto& r) {
     auto source = std::string(64, 'd');
     auto& db = r.manifest.databases.at("db");
     db.status = "restoring";
-    db.restore = RestoreIntent{source, int64_t{8}, sourcePoint};
+    db.restore = RestoreIntent{"Restore-00000001", source, int64_t{8}, sourcePoint};
     b.namespaces[source] = {source, "a", NamespaceRegistration::DATABASE, 1024, 8};
     b.deletedNamespaces.insert(source);
   });
@@ -1102,7 +1102,7 @@ void guardedMappings(kj::WaitScope& wait) {
 Manifest reservation(BucketFacts& b) {
   auto m = initial("a");
   std::string source(64, 'd');
-  RestoreIntent intent{source, int64_t{8}, sourcePoint};
+  RestoreIntent intent{"Restore-00000001", source, int64_t{8}, sourcePoint};
   m.databases["target"] = {{nsId, 1, "restoring", 1024}, intent};
   b.namespaces[nsId] = {nsId, "a", NamespaceRegistration::DATABASE, 1024, 10};
   b.namespaces[source] = {source, "a", NamespaceRegistration::DATABASE, 1024, 8};
@@ -1169,6 +1169,61 @@ void restoreReservation(kj::WaitScope& wait) {
   auto noted = c.commit("a", append("unrelated")).wait(wait);
   check(noted.databases == m.databases && noted.note == "unrelated" &&
       !c.io.count(key(NamespaceKey{source, false})), "unchanged restore needed a live source");
+}
+
+void receiptTransitions(kj::WaitScope& wait) {
+  BucketFacts b;
+  auto m = reservation(b);
+  auto intent = m.databases.at("target").restore;
+  b.seed(m);
+  Client c(b);
+  auto activate = [](const Manifest& base) {
+    Revision r{base};
+    auto& db = r.manifest.databases.at("target");
+    db.status = "active";
+    db.restoreReceipt = std::exchange(db.restore, std::nullopt);
+    return r;
+  };
+  // Neither activation nor a later edit may drop or replace the proof.
+  for (bool activated: {false, true}) {
+    for (bool drop: {false, true}) {
+      fails(c.commit("a", [&](const Manifest& base) {
+        auto r = activated ? append("note")(base) : activate(base);
+        auto& receipt = r.manifest.databases.at("target").restoreReceipt;
+        if (drop) receipt.reset();
+        else receipt->operationId += "-changed";
+        return r;
+      }), wait);
+    }
+    if (!activated) c.commit("a", activate).wait(wait);
+  }
+  auto next = c.commit("a", append("note")).wait(wait);
+  check(next.revision == 3 && next.databases.at("target").restoreReceipt == intent,
+      "lost the receipt on an unrelated edit");
+  // The first draw is already the seeded destination. A registration
+  // collision must not mask acceptance of a fabricated receipt.
+  b.ids = 1;
+  fails(c.commit("a", [](const Manifest& base) {
+    Revision r{base};
+    auto& db = r.manifest.databases["new"];
+    db = base.databases.at("target");
+    db.id = std::string(64, 'e');
+    db.createdRevision = base.revision + 1;
+    db.restoreReceipt->operationId += "-new";
+    r.registrations.push_back({db.id, "a", NamespaceRegistration::DATABASE, 1024, 13});
+    return r;
+  }), wait);
+  check(b.ids == 1, "fabricated receipt reached registration");
+  auto deleted = c.commit("a", [](const Manifest& base) {
+    Revision r{base};
+    r.manifest.status = "deleting";
+    auto& db = r.manifest.databases.at("target");
+    db.status = "deleting";
+    db.restoreReceipt.reset();
+    return r;
+  }).wait(wait);
+  check(deleted.revision == 4 && !deleted.databases.at("target").restoreReceipt,
+      "tenant deletion retained the receipt");
 }
 
 void releaseAfterPurge(kj::WaitScope& wait) {
@@ -2910,6 +2965,7 @@ int main() {
   deletionDuringRepair(wait);
   guardedMappings(wait);
   restoreReservation(wait);
+  receiptTransitions(wait);
   releaseAfterPurge(wait);
   tenantDeletion(wait);
   refreshRegistrations(wait);

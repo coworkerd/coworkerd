@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
-import { readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { lstat, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { text } from 'node:stream/consumers';
@@ -985,12 +985,20 @@ export async function parkedWebSocketBusyHandoff(cluster, route, options = {},
   const shared = !options.ending && (route === 'forwarded' || route === 'two-peers');
   const gates = ['hold-socket-handoff-ack', 'hold-socket-handoff-write', 'socket-handoff-write-held',
     'signal-socket-handoff-write', 'hold-socket-handoff-client-write'];
+  const paths = gates.map(name => join(cluster.durableLifecycleGate, name));
   const checkGates = async () => {
-    const files = await readdir(cluster.durableLifecycleGate);
-    assert.deepEqual(files.filter(name => gates.includes(name)), [], 'stale busy handoff gates');
+    assert.ok((await stat(cluster.durableLifecycleGate)).isDirectory());
+    for (const path of paths) {
+      try {
+        await lstat(path); // A dangling symlink is a stale gate too.
+      } catch (error) {
+        if (error.code === 'ENOENT') continue;
+        throw error;
+      }
+      assert.fail('stale busy handoff gates');
+    }
   };
   if (shared) await checkGates();
-  const paths = gates.map(name => join(cluster.durableLifecycleGate, name));
   let url;
   try {
     url = await exercise(cluster, route, options, { ingress, execution, home }, paths);
@@ -998,19 +1006,22 @@ export async function parkedWebSocketBusyHandoff(cluster, route, options = {},
     await Promise.all(paths.map(path => rm(path, { force: true })));
   }
   if (options.ending) return; // The terminal path checks charges on the surviving nodes.
-  if (shared) {
-    // Closing the socket does not resolve the waitUntil promise created by the upgrade.
-    await setParkedHomeHold(url, false, connectionSignal(cluster));
-    await checkGates();
-  }
-  await check('all relay and frame charges are released', async () => {
-    for (const node of new Set([ingress, execution, home])) {
-      const state = await cluster.state(node);
-      assert.equal(state.webSockets.inUse, 0);
-      assert.equal(state.webSockets.execution.open, 0);
-      assert.equal(state.webSockets.homeFrames.reservedBytes, 0);
+  try {
+    // Releasing the upgrade's waitUntil promise can hide a retained charge.
+    await check('all relay and frame charges are released', async () => {
+      for (const node of new Set([ingress, execution, home])) {
+        const state = await cluster.state(node);
+        assert.equal(state.webSockets.inUse, 0);
+        assert.equal(state.webSockets.execution.open, 0);
+        assert.equal(state.webSockets.homeFrames.reservedBytes, 0);
+      }
+    });
+  } finally {
+    if (shared) {
+      await setParkedHomeHold(url, false, connectionSignal(cluster));
+      await checkGates();
     }
-  });
+  }
 }
 
 // Hold a real relay write across the first offer window, with both original
