@@ -101,7 +101,8 @@ private:
     });
     if (latest) {
       auto counts = co_await state::readUsageRow(objects, *latest);
-      result.rows.push_back({id, latest->revision, counts});
+      if (!counts) co_return std::nullopt;
+      result.rows.push_back({id, latest->revision, *counts});
     } else {
       // A legacy hour is shared. Only this tenant's share can seed its
       // first replacement. Never rewrite the legacy object.

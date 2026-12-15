@@ -61,12 +61,13 @@ kj::Promise<std::optional<UsageCounts>> readUsageProof(Objects& objects, UsagePr
   co_return decodeUsageRecord(id, reply.bytes);
 }
 
-// A listed revision may disappear when a successor is confirmed. Do not
-// fall back to a lower row or a legacy share on that observation. Restart
-// the query from discovery so the caller cannot receive a partial sum.
+// A listed revision may disappear after its successor or the retention
+// marker lands. An exact miss needs one of those observations. It can
+// never authorize a lower row, a legacy share or an empty seed.
 template <typename Objects>
-kj::Promise<UsageCounts> readUsageRow(Objects& objects, UsageRowKey id) {
+kj::Promise<std::optional<UsageCounts>> readUsageRow(Objects& objects, UsageRowKey id) {
   auto reply = co_await objects.get(key(id));
+  if (reply.status == 404 && objectErrorCode(reply.bytes) == "NoSuchKey") co_return std::nullopt;
   requireStorage(reply.status == 200, "cannot read listed usage row");
   co_return decodeUsageRecord(id, reply.bytes);
 }

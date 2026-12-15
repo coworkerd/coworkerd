@@ -510,7 +510,7 @@ void usage(kj::WaitScope& wait) {
 struct UsageObjects {
   std::map<std::string, std::string> data;
   std::vector<std::string> reads, listings, repeated;
-  std::string broken, missing, cycle, wrong;
+  std::string broken, missing, cycle, wrong, sealAfter;
   bool reverse = false;
 
   kj::Promise<ObjectListingPage> listPage(std::string prefix, uint32_t limit, std::string token,
@@ -548,6 +548,7 @@ struct UsageObjects {
   }
   kj::Promise<ObjectResponse> get(std::string name) {
     reads.push_back(name);
+    if (!sealAfter.empty() && name == missing) data[sealAfter] = "{}";
     if (name == broken) co_return ObjectResponse{503, {}};
     if (name == missing || !data.contains(name)) co_return ObjectResponse{404, "<Error><Code>NoSuchKey</Code></Error>"};
     co_return ObjectResponse{200, data.at(name)};
@@ -610,13 +611,24 @@ void objectHistory(kj::WaitScope& wait) {
   data[key(UsageRetentionKey{"sealed", later})] = "{}";
   verify(11, false);
   data.erase(key(UsageRetentionKey{"sealed", later}));
-  for (const auto& name: {key(two), legacy, key(proof)}) {
+  for (const auto& name: {key(one), key(two), legacy, key(proof)}) {
     objects.broken = name;
     unavailable();
   }
   objects.broken.clear();
   for (const auto& name: {key(two), legacy}) {
     objects.missing = name;
+    unavailable();
+  }
+  for (bool reverse: {false, true}) {
+    objects.reverse = reverse;
+    objects.missing = key(one);
+    verify(11, true);
+    objects.missing = key(two);
+    objects.sealAfter = key(UsageRetentionKey{"a", later});
+    verify(4, false);
+    data.erase(objects.sealAfter);
+    objects.sealAfter.clear();
     unavailable();
   }
   objects.missing.clear();

@@ -34,7 +34,7 @@ struct Store {
   std::map<std::string, std::string> data;
   std::vector<std::string> listed, gets, deletes;
   std::map<std::string, UsageCounts> totals;
-  std::string excluded, fail, stopAt;
+  std::string excluded, fail, stopAt, missing;
   bool active = true, empty = false, settled = false, failDelete = false;
   kj::Promise<void>* oldWrites = nullptr;
   kj::Promise<void>* delayedDelete = nullptr;
@@ -77,7 +77,7 @@ struct Store {
   kj::Promise<ObjectResponse> get(std::string name) {
     gets.push_back(name);
     if (name == fail) co_return ObjectResponse{503, {}};
-    if (!data.contains(name)) co_return ObjectResponse{404, "<Error><Code>NoSuchKey</Code></Error>"};
+    if (name == missing || !data.contains(name)) co_return ObjectResponse{404, "<Error><Code>NoSuchKey</Code></Error>"};
     co_return ObjectResponse{200, data.at(name)};
   }
   kj::Promise<CreateResult> createOnce(std::string name, std::string bytes) {
@@ -187,6 +187,10 @@ void cancelledPut(kj::WaitScope& wait) {
   s.data[key(second)] = encodeUsageRecord(second, {9});
   node->ledger().charge("x", hour, {1});
   UsageRowKey third{"n", "x", hour, 3};
+  s.missing = key(second);
+  check(!flushUsageBatch(node->ledger(), 1).wait(wait) && !s.data.contains(key(third)),
+      "missing replacement authorized a seed");
+  s.missing.clear();
   check(flushUsageBatch(node->ledger(), 1).wait(wait) &&
       decodeUsageRecord(third, s.data.at(key(third))).requests == 10, "skipped the later replacement page");
 }

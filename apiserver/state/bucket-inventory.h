@@ -168,7 +168,7 @@ public:
       if (hour.expired) continue;
       NodeUsageHour resolved{hour.key.nodeId, hour.key.hour, 0, {}};
       for (const auto& [tenant, best]: hour.tenants) {
-        requireStorage(!best.revision || !best.conflict, "conflicting usage revision");
+        requireStorage(!best.revision || !best.conflict, "missing or conflicting usage revision");
         if (!best.revision && !best.proven) {
           if (answer) answer->unproven(hour.key.hour, tenant);
           else storage.unprovenUsage(hour.key, tenant);
@@ -266,18 +266,21 @@ private:
     std::string deferred{};
 
     void observe(state::HourlyUsageKey key, const std::string& tenant,
-        uint64_t revision, uint64_t time, const UsageCounts& counts) {
+        uint64_t revision, uint64_t time, std::optional<UsageCounts> counts) {
       if (filter && *filter != tenant) return;
       requireStorage(state::validTenantId(tenant), "invalid usage tenant");
       auto name = usageName(key);
       if (name <= after || (!deferred.empty() && name >= deferred)) return;
       auto& hour = selected.try_emplace(name, Hour{std::move(key), {}}).first->second;
-      auto [it, inserted] = hour.tenants.try_emplace(tenant, Observation{revision, time, counts});
+      // A confirmed missing row keeps its position. Only a higher
+      // revision or a seal checked after paging can resolve that gap.
+      Observation candidate{revision, time, counts.value_or(UsageCounts{}), !counts};
+      auto [it, inserted] = hour.tenants.try_emplace(tenant, candidate);
       auto& best = it->second;
       if (!inserted) {
         if (std::tie(revision, time) > std::tie(best.revision, best.time)) {
-          best = {revision, time, counts};
-        } else if (revision == best.revision && time == best.time && !same(counts, best.counts)) {
+          best = candidate;
+        } else if (revision == best.revision && time == best.time && (!counts || !same(*counts, best.counts))) {
           best.conflict = true;
         }
         return;
