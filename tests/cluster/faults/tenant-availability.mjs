@@ -27,21 +27,23 @@ function checkPolicy(reply, tenant) {
 
 // Both callers use warm/guard. Only the warm path has served a request.
 // The status reader must report actual residency, not deployment records.
-export async function checkTenantOutage(cluster, barriers) {
+export async function checkTenantOutage(cluster, barriers, now = () => performance.now()) {
   const [node] = cluster.nodes;
   const send = tenant => call(cluster.urls[node], tenant,
     AbortSignal.any([barriers.signal, AbortSignal.timeout(30_000)]));
   checkPolicy(await send('warm'), 'warm');
   const before = await cluster.state(node);
   const { pid, startedAtUnixMs } = before.server;
-  assert.ok(pid > 0 && startedAtUnixMs > 0);
-  assert.equal(before.deployment.watchConnected, true);
+  assert.ok(pid > 0, 'invalid node PID');
+  assert.ok(startedAtUnixMs > 0, 'invalid node start');
+  assert.equal(before.deployment.watchConnected, true, 'initial watch disconnected');
 
   function checkState(state, cold) {
     assert.equal(state.server.pid, pid, 'node PID changed');
     assert.equal(state.server.startedAtUnixMs, startedAtUnixMs, 'node restarted');
     const { residentTenants } = state.deployment;
     assert.ok(Array.isArray(residentTenants), 'missing residentTenants array');
+    assert.ok(residentTenants.includes('default'), 'default tenant lost');
     assert.ok(residentTenants.includes('warm'), 'warm tenant lost');
     assert.equal(residentTenants.includes('cold'), cold, 'unexpected cold residency');
   }
@@ -50,18 +52,25 @@ export async function checkTenantOutage(cluster, barriers) {
   // Only poll progress may lag. Never retry a failed invariant, even
   // while the node still reports the previous poll's result.
   async function waitForPoll(connected) {
-    const deadline = performance.now() + 30_000;
+    const deadline = now() + 30_000;
     for (;;) {
       const state = await cluster.state(node);
       checkState(state, false);
+      assert.ok(now() < deadline, connected ? 'storage poll did not recover' : 'no failed storage poll');
       const { watchConnected, pollFailures, watchLastError } = state.deployment;
+      assert.equal(typeof watchLastError, 'string', 'missing poll error');
       if (connected) {
         if (watchConnected === true && watchLastError === '') return;
       } else if (watchConnected === false && pollFailures > before.deployment.pollFailures &&
           watchLastError.length > 0) return;
-      assert.ok(performance.now() < deadline, connected ? 'storage poll did not recover' : 'no failed storage poll');
       await delay(200, undefined, { signal: barriers.signal });
     }
+  }
+
+  async function checkPaused() {
+    const state = await cluster.state(node);
+    checkState(state, false);
+    assert.equal(state.deployment.watchConnected, false, 'watch reconnected during pause');
   }
 
   const step = barriers.step('storage', 'pause', 'warm-ready', 1);
@@ -82,10 +91,10 @@ export async function checkTenantOutage(cluster, barriers) {
     assert.equal(retryable, true, 'non-retryable storage failure');
     assert.equal(cold.retryAfter, undefined, 'unexpected miss delay');
     checkPolicy(warm, 'warm');
+    // The next warm request could undo a partial cold publication.
+    await checkPaused();
     checkPolicy(await send('warm'), 'warm');
-    const during = await cluster.state(node);
-    checkState(during, false);
-    assert.equal(during.deployment.watchConnected, false);
+    await checkPaused();
   } finally {
     await gate.restore();
   }
