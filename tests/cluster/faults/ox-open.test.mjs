@@ -170,3 +170,12 @@ test('a competing term is confined to the partner switch fixture', async () => {
     }), { code: 'ERR_ASSERTION' });
   }
 });
+
+test('a fenced delivery reports replay separately from confirmation', async () => {
+  for (const settings of [{}, { confirmed() {}, replayed() {} }, { switchPartners: true, replayed() {} }]) {
+    await assert.rejects(oxFirstTerm('unused', 'unused', {
+      ...bucket, bucket: bucket.name, list: () => [], imageDirectory: tmpdir(),
+      writerSockets: { admission: 3, frames: 4, fenceBeforeDelivery: true, ...settings },
+    }), { code: 'ERR_ASSERTION' });
+  }
+});

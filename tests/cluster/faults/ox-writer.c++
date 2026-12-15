@@ -14,7 +14,9 @@ using namespace coworkerd::data;
 
 class Channel final: public DurableWalChannel {
 public:
-  explicit Channel(kj::AsyncIoStream& stream): stream(stream) {}
+  Channel(kj::AsyncIoStream& stream, bool fenced): stream(stream), fenced(fenced) {}
+  kj::PromiseFulfillerPair<void> disconnected = kj::newPromiseAndFulfiller<void>();
+  bool unanswered = false;
   bool enabled() const override { return true; }
   uint64_t nextRequest() override { return ++last; }
   uint64_t registerShipper(DurableLogShipper&) override { return 23; }
@@ -25,6 +27,12 @@ public:
     co_await stream.write(bytes.asPtr());
     kj::byte reply[14];
     auto n = co_await stream.tryRead(reply, sizeof(reply), sizeof(reply));
+    if (fenced) {
+      KJ_REQUIRE(!n, "fenced writer received a reply");
+      unanswered = true;
+      disconnected.fulfiller->fulfill();
+      co_await kj::Promise<void>(kj::NEVER_DONE);
+    }
     KJ_REQUIRE(n == sizeof(reply) && reply[0] == 10 && !reply[1] && !reply[2] && !reply[3] &&
         reply[4] == 1 && !reply[13], "missing owner confirmation");
     uint64_t echoed = 0;
@@ -35,15 +43,16 @@ public:
 
 private:
   kj::AsyncIoStream& stream;
+  bool fenced;
   uint64_t last = 0;
 };
 
-void write(int control, int frames, bool batch) {
+void write(int control, int frames, bool batch, bool fenced) {
   auto io = kj::setupAsyncIo();
   auto fs = kj::newDiskFilesystem();
   DurableStorage storage(fs->getCurrent().clone());
   auto socket = io.lowLevelProvider->wrapSocketFd(kj::OwnFd(frames));
-  Channel channel(*socket);
+  Channel channel(*socket, fenced);
   auto ns = kj::str(std::string(64, 'a').c_str());
   auto key = kj::str("coworkerd-do-root-v1-", ns);
   auto id = kj::str("0000000000000003", std::string(48, 'f').c_str());
@@ -63,7 +72,14 @@ void write(int control, int frames, bool batch) {
   db->run("CREATE TABLE proof(value INTEGER, payload BLOB)");
   if (!batch) publish(1);
   db->run("INSERT INTO proof VALUES(42,randomblob(150000))");
-  publish(2);
+  if (fenced) {
+    auto receipt = log->onCommit();
+    kj::mv(receipt).exclusiveJoin(kj::mv(channel.disconnected.promise)).wait(io.waitScope);
+    KJ_REQUIRE(channel.unanswered && log->hasPendingWrites());
+    std::cout << "unconfirmed 2" << std::endl;
+  } else {
+    publish(2);
+  }
   KJ_REQUIRE(db->run("SELECT SUM(value) FROM proof").getInt(0) == 42);
 }
 }  // namespace
@@ -71,5 +87,7 @@ void write(int control, int frames, bool batch) {
 int main(int argc, char** argv) {
   KJ_REQUIRE(argc == 4);
   workerd::installSqliteCustomAllocator();
-  write(std::stoi(argv[1]), std::stoi(argv[2]), std::string_view(argv[3]) == "batch");
+  std::string_view mode = argv[3];
+  KJ_REQUIRE(mode == "single" || mode == "batch" || mode == "fenced");
+  write(std::stoi(argv[1]), std::stoi(argv[2]), mode != "single", mode == "fenced");
 }

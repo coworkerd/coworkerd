@@ -618,10 +618,30 @@ void firstDatabase(kj::WaitScope& wait, ObjectStore& objects, DurableShards& sha
     auto shipper = writer->wrapSocketFd(kj::OwnFd(4));
     probe::GuardedWrite guard(initial->image->history, {db, cut}, *initial->holder, *stream, policy, wait,
         grant.registration().tenantId, false);
-    auto final = serveWriter(*initial, {23, db, "obj", db.object.objectId, {}}, guard.writes,
+    auto channel = serveWriter(*initial, {23, db, "obj", db.object.objectId, {}}, guard.writes,
         guard.history, guard.sizes, stream->owner(), kj::mv(admission), kj::mv(shipper),
-        [] { return 1000; }).wait(wait);
-    KJ_REQUIRE(final == 2 && delivery->number == final);
+        [&] {
+      if (mode == "data-port-fenced") {
+        // The entire batch is present. Both local settlements have
+        // landed, but the log has not consumed either reservation.
+        KJ_REQUIRE(guard.history.current().through == 2 && !delivery->number &&
+            !guard.writes.empty() && initial->writerCurrent());
+        stream->stop();
+        KJ_REQUIRE(!initial->writerCurrent() && initial->ownerCurrent());
+      }
+      return 1000;
+    });
+    if (mode == "data-port-fenced") {
+      refused(kj::mv(channel), wait);
+      KJ_REQUIRE(guard.writes.empty() && guard.history.writesPending() && delivery->number == 2);
+      kj::evalLater([] {}).wait(wait);
+      KJ_REQUIRE(stream->owner().unuploaded(0, 2).size() == 2);
+      refused(stream->publish({db, {File::SMALL_LOG, 1, 2, term}}), wait);
+      initial->evictOwner().wait(wait);
+      KJ_REQUIRE(!guard.history.writesPending() && !initial->ownerCurrent());
+    } else {
+      KJ_REQUIRE(kj::mv(channel).wait(wait) == 2 && delivery->number == 2);
+    }
     if (rotate) {
       serving = growPartners(wait, objects, grant, *second, *initial, *stream, guard.history, rotate);
     }
@@ -663,7 +683,7 @@ void firstDatabase(kj::WaitScope& wait, ObjectStore& objects, DurableShards& sha
     }
     KJ_REQUIRE(guard->writes.empty());
   }
-  if (!rotate) {
+  if (!rotate && mode != "data-port-fenced") {
     stream->publish({db, {File::SMALL_LOG, 1, 2, term}}).wait(wait);
     auto ticket = stream->owner().reserve(1);
     KJ_REQUIRE(std::holds_alternative<Ticket>(ticket));
@@ -715,7 +735,7 @@ void nodePortTest(std::string_view mode) {
   bool race = mode == "data-port-race";
   bool loss = mode == "data-port-contest" || mode == "data-port-void";
   bool rotate = mode == "data-port-switch" || loss;
-  bool writer = mode == "data-port-writer" || rotate;
+  bool writer = mode == "data-port-writer" || mode == "data-port-fenced" || rotate;
   bool opening = mode == "data-port-open" || writer;
   auto root = (std::filesystem::temp_directory_path() / "coworkerd-data-port-XXXXXX").string();
   KJ_REQUIRE(::mkdtemp(root.data()) != nullptr);

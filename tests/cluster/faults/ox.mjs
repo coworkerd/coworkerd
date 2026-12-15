@@ -209,8 +209,14 @@ export async function oxFirstTerm(binary, keys, {
   const channel = race && oxReceiver(race.barriers, race.node);
   // The writer exchanges two guarded commits in a private directory.
   // Waiting here holds only the corresponding test process.
+  const fenced = writerSockets?.fenceBeforeDelivery === true;
   if (writerSockets) {
-    assert.ok(imageDirectory && !race && !write && typeof writerSockets.confirmed === 'function');
+    assert.ok(imageDirectory && !race && !write);
+    if (fenced) {
+      assert.ok(!writerSockets.switchPartners && !writerSockets.confirmed && typeof writerSockets.replayed === 'function');
+    } else {
+      assert.equal(typeof writerSockets.confirmed, 'function');
+    }
     const { admission, frames } = writerSockets;
     assert.ok([admission, frames].every(fd => Number.isInteger(fd) && fd >= 3) && admission !== frames);
   } else {
@@ -224,7 +230,8 @@ export async function oxFirstTerm(binary, keys, {
   const contest = writerSockets?.contest;
   if (contest !== undefined) assert.ok(rotate && ['term', 'void'].includes(contest));
   const switchMode = contest === 'term' ? 'data-port-contest' : contest === 'void' ? 'data-port-void' : 'data-port-switch';
-  const mode = rotate ? switchMode : writerSockets ? 'data-port-writer' : imageDirectory ? 'data-port-open' :
+  const mode = rotate ? switchMode : fenced ? 'data-port-fenced' :
+    writerSockets ? 'data-port-writer' : imageDirectory ? 'data-port-open' :
     race ? 'data-port-race' : 'data-port-bucket';
   const stdio = ['pipe', 'pipe', 'inherit'];
   if (writerSockets) stdio.push(writerSockets.admission, writerSockets.frames);
@@ -245,7 +252,8 @@ export async function oxFirstTerm(binary, keys, {
       if (line.startsWith('ox-replayed ')) {
         assert.ok(writerSockets && !replayed);
         const [, checksum] = /^ox-replayed (\d+)$/.exec(line);
-        await writerSockets.confirmed(BigInt(checksum));
+        if (fenced) await writerSockets.replayed(BigInt(checksum));
+        else await writerSockets.confirmed(BigInt(checksum));
         replayed = true;
         continue;
       }

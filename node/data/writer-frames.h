@@ -33,12 +33,13 @@ class WriterFrames {
 public:
   using Current = std::function<bool()>;
   WriterFrames(ShipperOpen open, OwnerWrites& writes, SizeHistory& history, ObjectSize& sizes,
-      OwnerLog& owner, Current current)
+      OwnerLog& owner, Current current, Current leased)
       : open(std::move(open)), writes(writes), history(history), sizes(sizes),
-        owner(owner), current(std::move(current)), through(history.current().through) {
+        owner(owner), current(std::move(current)), leased(std::move(leased)),
+        through(history.current().through) {
     KJ_REQUIRE(this->open.id && this->open.db == history.current().database &&
         bool(this->open.db.number) == this->open.facet.has_value() &&
-        !this->open.objectName.empty() && !this->open.storageId.empty() && this->current);
+        !this->open.objectName.empty() && !this->open.storageId.empty() && this->current && this->leased);
   }
   KJ_DISALLOW_COPY_AND_MOVE(WriterFrames);
 
@@ -55,7 +56,7 @@ private:
   SizeHistory& history;
   ObjectSize& sizes;
   OwnerLog& owner;
-  Current current;
+  Current current, leased;
   DatabaseReplay wal{{}, false, true};
   uint64_t through, lastRequest = 0, generation = 0;
   bool ready = true;

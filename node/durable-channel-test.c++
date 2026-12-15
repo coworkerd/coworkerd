@@ -8641,7 +8641,8 @@ int main(int argc, char* argv[]) {
   else if (mode == "alarm-hooks") coworkerd::DurableLogChannelTest::alarmHooks();
   else if (mode == "shard-leaves") coworkerd::DurableLogChannelTest::shardLeaves();
   else if (mode == "data-port" || mode == "data-port-bucket" || mode == "data-port-race" ||
-      mode == "data-port-open" || mode == "data-port-writer" || mode == "data-port-switch" ||
+      mode == "data-port-open" || mode == "data-port-writer" || mode == "data-port-fenced" ||
+      mode == "data-port-switch" ||
       mode == "data-port-contest" || mode == "data-port-void") {
     coworkerd::data::nodePortTest(mode);
   }

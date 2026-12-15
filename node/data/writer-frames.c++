@@ -16,7 +16,7 @@ kj::Promise<uint64_t> serveWriter(NodeImage image, ShipperOpen open, OwnerWrites
       image.ownsWriter && image.ownsWriter(history, owner) && writes.empty() && !writes.fenced(),
       "foreign or reused writer binding");
   *image.writerBound = true;
-  WriterFrames receiver(std::move(open), writes, history, sizes, owner, image.writerCurrent);
+  WriterFrames receiver(std::move(open), writes, history, sizes, owner, image.writerCurrent, image.ownerCurrent);
   bool accepting = true;
   auto control = [&]() -> kj::Promise<void> {
     co_await serveWriterAdmission(*admission, writes, db,
@@ -57,7 +57,7 @@ kj::Promise<bool> WriterFrames::receive(kj::AsyncIoStream& stream, std::function
 }
 
 kj::Promise<uint64_t> WriterFrames::deliver(std::string body, uint64_t deadlineMs) {
-  KJ_REQUIRE(ready && current(), "inactive WAL receiver");
+  KJ_REQUIRE(ready && leased(), "inactive WAL receiver");
   ready = false;
   uint64_t request;
   auto record = readShippedCommitBatch(body, open.id, request);
@@ -73,13 +73,22 @@ kj::Promise<uint64_t> WriterFrames::deliver(std::string body, uint64_t deadlineM
       record.pageSize, record.frameBytes);
   std::string error;
   KJ_REQUIRE(wal.apply(record, &error), "invalid shipped WAL", error.c_str());
+  // Every entry was committed under its own live grant. A fence
+  // stops new grants and replies, but cannot undo local publication.
+  // Give the complete verified batch to the original log before
+  // awaiting a vote. Losing the first reply must not orphan its tail.
+  auto replies = kj::heapArrayBuilder<kj::Promise<Confirmation>>(batch.size());
   size_t at = 0;
   for (auto& [offer, unixMs]: batch) {
-    KJ_REQUIRE(offer.database == open.db && current(), "writer lost its grant before append");
+    KJ_REQUIRE(offer.database == open.db && leased(), "lost original owner before append");
     CommitFrames payload{unixMs, offer.pageSize, record.frameBytes.substr(at, offer.bytes())};
     at += offer.bytes();
     auto ticket = writes.take(offer.attempt, offer.firstFrame, offer.pageSize, payload.frames);
-    auto result = co_await owner.append(std::move(ticket), std::move(payload), deadlineMs);
+    replies.add(owner.append(std::move(ticket), std::move(payload), deadlineMs));
+  }
+  auto answers = replies.finish();
+  for (auto& answer: answers) {
+    auto result = co_await kj::mv(answer);
     KJ_REQUIRE(result == Confirmation::CONFIRMED && current(), "unconfirmed WAL delivery");
     KJ_REQUIRE(history.confirmed(open.db, history.current().term, ++through), "stale size history");
     sizes.sizeChanged(history);

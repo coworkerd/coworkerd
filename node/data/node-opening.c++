@@ -441,7 +441,7 @@ kj::Promise<void> NodeGrant::recover(std::shared_ptr<OpenedShard> held, NodeOpen
         control->dispatch.alarm(selected, shard, term, db.object, selected.registration.tenantId);
   };
   NodeImage image{staged, std::shared_ptr<ShardOpenings>(held, &held->cuts), *cut, held->winner,
-      node->peers.bucket(), [current] { return current(true); }};
+      node->peers.bucket(), [current] { return current(true); }, [current] { return current(false); }};
   image.facet = request.facet;
   OpeningKey key{db.object.objectId, db.number};
   image.ownsWriter = [attachment](SizeHistory& history, OwnerLog& log) {
@@ -458,8 +458,8 @@ kj::Promise<void> NodeGrant::recover(std::shared_ptr<OpenedShard> held, NodeOpen
           PendingLimits limits, UploadPolicy policy, PublicationHooks hooks) {
     auto opening = capture.lock();
     auto local = slot.lock();
-    KJ_REQUIRE(attachment->preparing && !attachment->attempted && !*served && opening && opening->current() && access->live() &&
-        local && io && budget && !held->draining && held->cuts.owns(opening->db, term),
+    KJ_REQUIRE(attachment->preparing && !attachment->attempted && !*served && opening && opening->current() &&
+        access->live() && local && io && budget && !held->draining && held->cuts.owns(opening->db, term),
         "obsolete or duplicate owner attachment");
     attachment->attempted = true;
     // A partner change stops confirmations synchronously. Keep the old

@@ -16,6 +16,9 @@ struct NodeImage {
   // A prepared slot has no write authority until the final serve. Keep
   // this on CONTROL and check it again on each proposal and live request.
   std::function<bool()> writerCurrent;
+  // Settled WAL may still need the old log after admission closes.
+  // This never grants another write or a client confirmation.
+  std::function<bool()> ownerCurrent;
   std::shared_ptr<bool> writerBound = std::make_shared<bool>(false);
   std::optional<FacetName> facet = {};
   // Called at most once in prepare. Keep the returned owner until

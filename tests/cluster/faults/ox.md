@@ -335,6 +335,24 @@ to `confirmed` after independent bucket replay. Check the two flushed
 payload files and `opened.sqlite` as above. This fixture supplies prebound
 descriptors. Daemon process launch and dispatch require separate coverage.
 
+### Drain a committed batch without confirming it
+
+Run the writer with `fenced`. Supply
+`writerSockets: { admission, frames, fenceBeforeDelivery: true, replayed }`.
+Use the same socket setup and close any extra copies of the endpoints.
+The node stops confirmation after both WAL settlements and before it
+consumes either delivery ticket. The writer must see EOF without an ACK
+and report `unconfirmed 2` with writes still pending. The old owner must
+keep both commits, upload through 2 during eviction and reject a new
+scheduled upload. The callback receives the verified replay checksum.
+Check the recovered SQL and the one log covering 1–2 as above.
+
+In ordinary delivery without a partner change, keep an admission ticket
+outstanding after both commits have been uploaded. Eviction and a second
+open must fail until the original reservation is returned. Retry eviction
+and reopen the database. A stale eviction must leave its replacement
+writable.
+
 ### Change partners after the second commit
 
 For the same isolated writer, set `writerSockets.switchPartners` to
@@ -348,7 +366,10 @@ connection event for a new partner. Before that event, the reported
 shortfall allows confirmation by local flush. The event stops the old
 owner synchronously. While the upload is held the membership reader
 continues to run. The first upload attempt fails. The next publishes the
-old owner's log. A join at dispatch blocks the stale proposal. The new
+old owner's log from the shard's live streams. The retained log worker
+has no reference to that stream. Even with an empty upload page, an
+outstanding ticket must block dispatch. Return it and retry. A join at
+dispatch blocks the stale proposal. The new
 proposal loses the term create reply and recovers it after another join.
 Hold the node's locator publisher on both the first term and the partner
 change. At each hold, read the winning term and verify the absence of its
