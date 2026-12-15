@@ -93,7 +93,8 @@ struct Connection {
 std::vector<std::string> choosePartners(std::span<const Member> bucketMembersInShardOrder,
     std::string_view owner, std::span<const Connection>, uint32_t count);
 
-// First member after the lost owner in shard order. A protected restart
+// First member after the lost owner in shard order, wrapping once to the
+// owner itself when no other member is present. A protected restart
 // still counts as present. A retired node is never a member.
 std::optional<Member> successor(std::span<const std::string> shardOrder,
     std::string_view lostOwner, std::span<const Member> bucketMembers);
@@ -304,8 +305,10 @@ PartnerGrowth checkPartnerGrowth(TermStore&, OwnerDrain&, const TermRecord& open
 // live lease at each store mutation. A restart mark keeps the holder
 // listed but grants no authority. A returning holder needs the original
 // id and directory, a new live lease and epoch, no retirement and an
-// unreleased highest term of its own. Only the returning owner supplies
-// uploadedSoleTerm after recoverSoleHolder returned REOPEN (§6.4)
+// unreleased highest term of its own. As the only member it also takes
+// back its own released highest term, without asking partners (§6.2).
+// Only the returning owner supplies uploadedSoleTerm after
+// recoverSoleHolder returned REOPEN (§6.4)
 // with the same publication and settlement proof as uploadAll (§6.1).
 kj::Promise<Takeover> takeOver(TermStore&, TermPartners&, TermRecord next,
     std::vector<Member> bucketMembers, DatabaseSink markDue,
