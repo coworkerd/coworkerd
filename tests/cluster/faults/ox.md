@@ -88,8 +88,8 @@ loop in this fixture. The partner process checks the requested purpose
 and protocol before starting Cap’n Proto. The fixture uses no signing
 keys or network listener.
 The partner accepts one guarded root commit with a verified prior prefix.
-The fixture uses the 64 MiB record ceiling. A two-frame write on 4 KiB
-pages sends 8,240 bytes including both frame headers.
+The fixture uses the 64 MiB whole-record ceiling. A two-frame write on
+4 KiB pages sends 8,240 bytes and occupies 8,481 bytes with local framing.
 
 The recovered prefix notice and the append share the pending CONNECT.
 Each opens its own sink. Inspect `partner.prefix` after exit for the
@@ -97,12 +97,24 @@ opening position. It must be exactly one below the new commit. A
 refusal fails this single-attempt case immediately.
 
 At `confirmed`, compare `partner.frames` with `next.frames`. The partner
-flushes the copy and its directory before answering. Keep the owner upload
-held and check that `partner.notice` is absent. After successful exit its
-two decimal fields are the uploaded commit number and the post-checksum
-that the partner saved for that commit. This tests the existing Cap’n Proto
-transport with fixed session identities. It does not test cluster sign-in,
-partner restart or the daemon’s disk journal.
+installs the entry in `partner-records`, reloads the index from disk
+and saves the recovered bytes as `partner.frames` before answering.
+Keep the owner upload held and check that `partner.notice` is absent.
+After exit the file must contain the uploaded commit number and the
+post-checksum saved by the partner. This tests the existing Cap’n Proto
+transport with fixed session identities. After the notice, reopen the
+journal and check the exact uploaded checksum, both prefixes and the
+absence of retained frames. The child runs file operations synchronously.
+Cluster sign-in and live inbound dispatch on the daemon remain separate.
+
+In `data-partner-files`, the first process exits with the record and a
+term fence on disk. The second must restore the fence, refuse the next
+append, read the exact frames and withhold the finish page until coverage.
+It records self-upload and closes admission. The parent must recover
+both refusals, see the database on the finish page, then retire it on an
+owner notice. This checks local recovery with simulated publication.
+In `data-node-port`, startup must complete an interrupted partner trim
+on the log worker before the first database grant.
 
 In `data-node-sessions`, revoke a registration and restore the identical
 member before consuming the queued answer. Also cancel a dial, fence the

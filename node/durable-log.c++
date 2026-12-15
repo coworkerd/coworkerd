@@ -1,6 +1,7 @@
 #include "durable-log.h"
 #include "data/replay-job.h"
 #include "data/owner-files.h"
+#include "data/partner-files.h"
 #include "durable-root-guard.h"
 #include "durable-transaction.h"
 #include "event-loop-trace.h"
@@ -1213,7 +1214,31 @@ public:
     return kj::mv(pair.promise);
   }
 
+  // Install both inventories before any peer can use this worker.
+  // A cancelled caller cannot let a second scan overtake disk writes.
+  auto restoreJournals(std::filesystem::path stack) {
+    return submit([this, stack = std::move(stack)](int&) {
+      KJ_REQUIRE(!partners, "partner journal already installed");
+      auto root = kj::newDiskDirectory(KJ_SYSCALL_FD(open(stack.c_str(), O_DIRECTORY | O_CLOEXEC | O_RDONLY)));
+      auto directory = root->openSubdir(kj::Path({"partner-records"}),
+          kj::WriteMode::CREATE | kj::WriteMode::MODIFY);
+      root->sync();
+      partners = std::make_unique<PartnerStore>(kj::mv(directory));
+      return std::make_shared<const data::OwnerInventory>(data::OwnerInventory::load(stack));
+    });
+  }
+
 private:
+  struct PartnerStore {
+    kj::Own<const kj::Directory> directory;
+    data::PartnerFiles files;
+
+    explicit PartnerStore(kj::Own<const kj::Directory> directory)
+        : directory(kj::mv(directory)), files(*this->directory) {}
+  };
+  // Opened, accessed and closed on this worker alone.
+  std::unique_ptr<PartnerStore> partners;
+
   void run() {
     int fd = -1;
     for (;;) {
@@ -1227,6 +1252,7 @@ private:
       }
       job(fd);
     }
+    partners.reset();
     if (fd >= 0) ::close(fd);
   }
 
@@ -6761,11 +6787,9 @@ auto DurableLog::runRebuildFileJob(const std::string& objectName, Function work,
   return result.addBranch();
 }
 
-kj::Promise<std::shared_ptr<const data::OwnerInventory>> DurableLog::ownerInventory() {
-  KJ_REQUIRE(!stopped && logWorker, "owner recovery before log startup");
-  return logWorker->submit([root = settings.stackDirectory](int&) {
-    return std::make_shared<const data::OwnerInventory>(data::OwnerInventory::load(root));
-  });
+kj::Promise<std::shared_ptr<const data::OwnerInventory>> DurableLog::restoreJournals() {
+  KJ_REQUIRE(!stopped && logWorker, "journal recovery before log startup");
+  return logWorker->restoreJournals(settings.stackDirectory);
 }
 
 // The same serialized file worker orders a stream's flushes, coverage

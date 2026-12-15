@@ -4,6 +4,7 @@
 // guarded root commit. The node has no fixture protocol or test listener.
 #include "data-peer.h"
 #include "node-sessions.h"
+#include "partner-files.h"
 
 #include <kj/filesystem.h>
 #include <sys/socket.h>
@@ -16,13 +17,16 @@ inline const Member partner{"second", 2};
 
 class Receipt final: public PartnerIO {
 public:
-  Receipt(Database db, Term term, const kj::Directory& directory)
-      : db(std::move(db)), term(term), directory(directory) {}
+  Receipt(Database db, Term term, const kj::Directory& directory, const kj::Directory& journal)
+      : db(std::move(db)), term(term), directory(directory), journal(journal), files(journal) {}
 
   bool complete() const {
     if (!number || prefix != number - 1 || !notified) return false;
     auto stored = directory.openFile(kj::Path({"partner.prefix"}))->readAllText();
-    return stored == kj::str(number - 1);
+    PartnerFiles reopened(journal);
+    auto row = reopened.lookup({db, 0, term, 0});
+    return stored == kj::str(number - 1) && row && row->uploadedThrough == number &&
+        row->notifiedThrough == number && row->uploadedChecksum == after && !row->firstRetained;
   }
   bool diskFull() const override { return false; }
   bool membershipValid() const override { return true; }
@@ -31,27 +35,33 @@ public:
     return {PartnerNamespace::REGISTERED, 1};
   }
   bool acceptsRecord(rpc::Append::Reader part) const override {
-    return part.getTotalBytes() <= (64u << 20);
+    return part.getTotalBytes() <= (64u << 20) - ownerRecordBytes(0);
   }
-  kj::Promise<void> appendAndFlush(const Commit& commit, bool prefix, uint64_t) override {
+  kj::Promise<void> appendAndFlush(const Commit& commit, bool prefix, uint64_t now) override {
     KJ_REQUIRE(commit.database == db && commit.term == term && prefix && !number && commit.number);
     KJ_REQUIRE(!this->prefix || this->prefix == commit.number - 1);
-    save("partner.frames", commit.payload.frames);
+    files.append(commit, prefix, now);
+    // Rebuild from independent file handles while the owner upload
+    // is still held. Only the recovered bytes reach the test witness.
+    PartnerFiles reopened(journal);
+    auto position = PartnerPosition{db, 0, term, commit.number};
+    auto row = reopened.lookup(position);
+    KJ_REQUIRE(row.has_value() && row->uploadedThrough == commit.number - 1 &&
+        row->uploadedChecksum == commit.preChecksum && row->lastRetained == commit.number);
+    save("partner.frames", reopened.read(position).payload.frames);
     number = commit.number;
-    before = commit.preChecksum;
     after = commit.postChecksum;
     return kj::READY_NOW;
   }
-  std::optional<PartnerRecovery> lookup(const PartnerPosition&) const override {
-    if (!number && !prefix) return {};
-    return progress();
+  std::optional<PartnerRecovery> lookup(const PartnerPosition& pos) const override {
+    return files.lookup(pos);
   }
-  RecoveryPage recover(const std::optional<PartnerScope>&, std::string, uint32_t) const override {
-    if (!number || notified) return {};
-    return {{progress()}, {}};
+  RecoveryPage recover(const std::optional<PartnerScope>& scope, std::string cursor, uint32_t limit) const override {
+    return files.recover(scope, std::move(cursor), limit);
   }
-  kj::Promise<PartnerRecovery> trim(PartnerPosition pos, bool notice, uint64_t) override {
+  kj::Promise<PartnerRecovery> trim(PartnerPosition pos, bool notice, uint64_t now) override {
     KJ_REQUIRE(pos.database == db && pos.shard == 0 && pos.term == term && pos.through);
+    auto row = files.trim(pos, notice, now);
     // The recovered prefix notice can race the first append. Persist
     // it separately so it cannot impersonate the new upload.
     if (notice && (!number || pos.through == number - 1)) {
@@ -67,37 +77,41 @@ public:
     } else {
       KJ_REQUIRE(number && pos.through == number - 1);
     }
-    return progress();
+    return row;
   }
 
   // The writer must obtain one real partner vote and then publish the
   // small log. No takeover, independent upload or restart in this case.
-  bool admissionClosed() const override { return false; }
-  bool fenced(const Shard&, Term) const override { return false; }
+  bool admissionClosed() const override { return files.admissionClosed(); }
+  bool fenced(const Shard& shard, Term term) const override { return files.fenced(shard, term); }
   kj::Promise<void> discardDeleted(PartnerPosition) override { KJ_UNREACHABLE; }
-  kj::Promise<void> settleFailedAppend(PartnerPosition) override { KJ_UNREACHABLE; }
-  kj::Promise<void> closeAdmissionAndFlush() override { KJ_UNREACHABLE; }
-  kj::Promise<void> fenceAndFlush(Shard, Term) override { KJ_UNREACHABLE; }
-  Commit readCommit(const PartnerPosition&) const override { KJ_UNREACHABLE; }
+  kj::Promise<void> settleFailedAppend(PartnerPosition) override {
+    files.reload();
+    return kj::READY_NOW;
+  }
+  kj::Promise<void> closeAdmissionAndFlush() override {
+    files.closeAdmission();
+    return kj::READY_NOW;
+  }
+  kj::Promise<void> fenceAndFlush(Shard shard, Term term) override {
+    files.fence(shard, term);
+    return kj::READY_NOW;
+  }
+  Commit readCommit(const PartnerPosition& pos) const override { return files.read(pos); }
   kj::Promise<void> ensureHint(AlarmHint) override { KJ_UNREACHABLE; }
   kj::Promise<void> createSmallLog(FileKey, std::string) override { KJ_UNREACHABLE; }
-  kj::Promise<PartnerPage> uploadedFor(Shard, Term, std::string, uint32_t) override { KJ_UNREACHABLE; }
+  kj::Promise<PartnerPage> uploadedFor(Shard shard, Term term, std::string cursor, uint32_t limit) override {
+    return files.uploadedFor(std::move(shard), term, std::move(cursor), limit);
+  }
 
 private:
   Database db;
   Term term;
   const kj::Directory& directory;
-  uint64_t number = 0, before = 0, after = 0, prefix = 0;
+  const kj::Directory& journal;
+  PartnerFiles files;
+  uint64_t number = 0, after = 0, prefix = 0;
   bool notified = false;
-
-  PartnerRecovery progress() const {
-    if (!number) return {{db, 0, term, prefix}, prefix, prefix};
-    PartnerPosition pos{db, 0, term, number};
-    if (notified) return {pos, number, number, 0, 0, after};
-    PartnerRecovery held{pos, number - 1, prefix, number, number};
-    if (number > 1) held.uploadedChecksum = before;
-    return held;
-  }
 
   void save(kj::StringPtr path, const std::string& bytes) {
     auto file = directory.openFile(kj::Path::parse(path), kj::WriteMode::CREATE);
@@ -246,7 +260,10 @@ inline void receive(int fd, const state::Bucket& bucket, const Database& db,
   auto io = kj::setupAsyncIo();
   auto fs = kj::newDiskFilesystem();
   auto stream = io.lowLevelProvider->wrapSocketFd(kj::AutoCloseFd(fd));
-  Receipt disk(db, term, fs->getCurrent());
+  const auto& directory = fs->getCurrent();
+  auto journal = directory.openSubdir(kj::Path({"partner-records"}), kj::WriteMode::CREATE);
+  directory.sync();
+  Receipt disk(db, term, directory, *journal);
   PartnerLog log(partner.nodeId, disk, 30000, 68u << 20, ltx::codec());
   RpcMessageCounts messages;
   DataConnection binding{bucket, partner, {{"owner", bucket.clusterId, {}}, 1}, instance, {2, 2}, 1,

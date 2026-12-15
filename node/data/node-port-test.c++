@@ -1,5 +1,6 @@
 #include "node-partners.h"
 #include "node-opening.h"
+#include "partner-files.h"
 #include "writer-admission.h"
 #include "writer-frames.h"
 #include "ox-write-probe.h"
@@ -903,6 +904,27 @@ void nodePortTest(std::string_view mode) {
     KJ_REQUIRE(reads == 1 && !std::filesystem::exists(std::filesystem::path(root) / "do/log"));
   }
   fail = false;
+  std::filesystem::path covered;
+  if (!bucket) {
+    // A crash after a durable partner trim can leave the old record.
+    // The port must reconcile it on its worker before the first grant.
+    auto fs = kj::newDiskFilesystem();
+    auto parent = fs->getRoot().openSubdir(fs->getCurrentPath().evalNative(root.c_str()), kj::WriteMode::MODIFY);
+    auto child = parent->openSubdir(kj::Path({"partner-records"}), kj::WriteMode::CREATE);
+    PartnerFiles files(*child);
+    auto disk = std::filesystem::path(root) / "partner-records";
+    Database db{{scope.namespaceId, "0000000000000003" + std::string(48, 'e')}, 0};
+    Term term{WRITE_GENERATION, 7};
+    files.append({db, scope.number, term, 1, 0, uint64_t{1} << 63, {123, 4096, std::string(4120, 'x')}}, true, 0);
+    for (auto& item: std::filesystem::directory_iterator(disk)) {
+      if (item.path().extension() == ".record") covered = item.path();
+    }
+    KJ_REQUIRE(!covered.empty());
+    auto saved = std::filesystem::path(root) / "interrupted";
+    std::filesystem::copy_file(covered, saved);
+    files.trim({db, scope.number, term, 1}, true, 1);
+    std::filesystem::rename(saved, covered);
+  }
   PeerAuth auth({}, "owner", timer);
   auto instance = kj::heap<DurableLogPort>(DurableLog::Settings{"owner", "one", root, {}},
       config, timer, membership, lease, DurableLog::Hooks{}, DurableLogPort::PeerSessions{&auth});
@@ -913,7 +935,8 @@ void nodePortTest(std::string_view mode) {
   port.listen({.epochWritten = [&](uint64_t n) { if (n == 2) next.fulfiller->fulfill(); }});
   refused(shards.dataGrant(scope), wait);
   port.start(1).wait(wait);
-  KJ_REQUIRE(reads == 2);
+  KJ_REQUIRE(reads == 2 && std::filesystem::is_directory(std::filesystem::path(root) / "partner-records"));
+  KJ_REQUIRE(bucket || !std::filesystem::exists(covered), "unreconciled partner startup");
   refused(shards.dataGrant({scope.namespaceId, 1024}), wait);
   auto grant = shards.dataGrant(scope).wait(wait);
   KJ_REQUIRE(grant->registration().tenantId == "blue" && grant->registration().shards == 1024);

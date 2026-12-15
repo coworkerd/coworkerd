@@ -65,7 +65,7 @@ kj::Promise<data::TransferReply> DurableLogPort::transfer(std::shared_ptr<const 
 }
 
 kj::Promise<void> DurableLogPort::LogSide::restoreOwners(data::SessionStart start) {
-  auto inventory = co_await log.ownerInventory();
+  auto inventory = co_await log.restoreJournals();
   KJ_REQUIRE(start.current() && requestedEpoch == start.local.nodeEpoch, "expired startup inventory");
   co_await end.ask<void>(shared.toControl, [](DurableLogPort& port, data::SessionStart start,
       std::shared_ptr<const data::OwnerInventory> inventory) {
