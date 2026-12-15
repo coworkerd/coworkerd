@@ -1109,7 +1109,8 @@ void registrations(kj::WaitScope& wait) {
   manifest.workers["worker"].namespaces["Counter"] = {cls, 1, "active", 1024};
   manifest.databases["data"] = {{db, 1, "active", 1}, std::nullopt};
   manifest.databases["copy"] = {{restoring, 1, "restoring", 1},
-      RestoreIntent{db, int64_t{1234}, {std::string(64, 'd'), 0, 8, 99}}};
+      RestoreIntent{"Restore-00000001", db, int64_t{1234},
+          {databaseRootId(db), 0, 8, 0x8000000000000063ull, std::string(64, 'e')}}};
   f.start();
   error(f.get("app"), LookupError::STORAGE_UNAVAILABLE);
   s.registrations[cls] = {cls, "other", NamespaceRegistration::CLASS, 1024, 1};

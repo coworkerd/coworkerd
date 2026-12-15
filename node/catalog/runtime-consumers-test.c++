@@ -1025,10 +1025,10 @@ void ownership(kj::WaitScope& wait) {
       "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
   db.status = "restoring";
   const std::string source(64, 'b');
-  state::RestoreIntent intent{source, int64_t(10),
-      {durableObjectIdFromName(source, DATABASE_OBJECT_NAME), 0, 12, 7, std::string(64, 'a')}};
+  state::RestoreIntent intent{"restore-operation", source, int64_t(10),
+      {durableObjectIdFromName(source, DATABASE_OBJECT_NAME), 0, 12, 0x8000000000000007ull, std::string(64, 'a')}};
   db.restore = intent;
-  RuntimeSeed seed{"a", "data", db.id, "restore-operation", intent};
+  RuntimeSeed seed{"a", "data", db.id, intent.operationId, intent};
   Store store;
   store.registrations["a"] = t;
   Tenant latest = t;

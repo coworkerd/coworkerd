@@ -34,6 +34,8 @@ const auto dead = key(TenantIdKey{"a", true});
 const std::string writer(16, 'd'), notices(16, 'e');
 const Record database{db, "a", Record::DATABASE, 1024, 5};
 const Record worker{cls, "a", Record::CLASS, 1024, 6};
+const RestoreIntent restoreIntent{"Restore-00000001", other, int64_t(100),
+    {databaseRootId(other), 0, 2, (uint64_t{1} << 63) | 17, db}};
 
 struct Objects final: MarkerStore, ChangeStore {
   explicit Objects(MemberFeatures::Role role) { local.role = role; }

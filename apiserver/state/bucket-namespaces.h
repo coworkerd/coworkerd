@@ -152,6 +152,7 @@ private:
       for (auto& [name, db]: edit.manifest.databases) {
         if (!match(db)) continue;
         db.restore.reset();
+        db.restoreReceipt.reset();
         return edit;
       }
     } else {

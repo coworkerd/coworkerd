@@ -79,18 +79,25 @@ void systemAndRestore(kj::WaitScope& wait) {
   api.registry.sweepNamespaceMarks(10, 20, 30).wait(wait);
   check(!api.o.data.contains(key(NamespaceKey{cls, true})), "released system namespace never retired");
 
-  Rig restore;
-  restore.seed();
-  auto m = restore.o.revision(1);
-  m.revision = 2;
-  auto& entry = m.databases.at("db");
-  entry.status = "restoring";
-  entry.restore = RestoreIntent{other, int64_t(100), {cls, 0, 2, (uint64_t{1} << 63) | 17, db}};
-  restore.o.seed(m);
-  deleteNamespace(restore.names, database, 30).wait(wait);
-  auto deleting = restore.o.revision(3).databases.at("db");
-  check(deleting.status == "deleting" && !deleting.restore && restore.o.revision(4).databases.empty(),
-      "abandoned restore bypassed purge");
+  for (bool activated: {false, true}) {
+    Rig restore;
+    restore.seed();
+    auto m = restore.o.revision(1);
+    m.revision = 2;
+    auto& entry = m.databases.at("db");
+    entry.status = activated ? "active" : "restoring";
+    (activated ? entry.restoreReceipt : entry.restore) = restoreIntent;
+    restore.o.seed(m);
+    restore.o.failAbort = true;
+    failed(wait, deleteNamespace(restore.names, database, 30));
+    auto deleting = restore.o.revision(3).databases.at("db");
+    check(deleting.status == "deleting" && !deleting.restore && !deleting.restoreReceipt &&
+        deleting.id == db && restore.o.data.contains(prefix + "data") &&
+        !restore.o.data.contains(key(ManifestKey{"a", 4})), "restore identity or mapping survived the wrong step");
+    restore.o.failAbort = false;
+    deleteNamespace(restore.names, database, 31).wait(wait);
+    check(restore.o.revision(4).databases.empty(), "abandoned restore bypassed purge");
+  }
 }
 
 void expiredMark(kj::WaitScope& wait) {

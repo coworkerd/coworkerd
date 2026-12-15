@@ -543,21 +543,48 @@ can erase this decision. Continue those retries during permanent departure, even
 another upload is waiting. Cancelling the call or a retry batch does not cancel the
 accepted work.
 
-Once the refusal is durable, the partner immediately starts every upload
-it still owes for that shard and term. This applies both when it accepts
-`finish` and when it closes admission to settle a superseded record.
+Once the refusal is durable, the partner immediately starts work on
+every upload it still owes for that shard and term. This applies both
+when it accepts `finish` and when it closes admission to settle a
+superseded record.
 It waits for neither the normal upload timer nor another request.
+
+The existing upload limits still apply. Closing a term with records for
+many databases can fill every upload slot. The partner queues the closed
+term's remaining uploads ahead of uploads due on the timer.
+The queue covers only records the partner already holds. The partner
+never drops queued uploads or puts them back on the timer. Each free
+slot goes to the next eligible upload, even if it is on a later page
+of records and an unrelated upload on the current page is still running.
+
+Across independent databases, start eligible uploads in the order the
+recovery scan presents them. Any stable scan order works. For example,
+if the partner received a record for C before one for B but the scan
+lists B first, start B then C. The partner can resume from a stable
+cursor after a restart without keeping a separate record of receipt order.
+
+Within one database, follow the chain order in section 4.1. As soon as
+publication of the preceding file is proven and a slot is available,
+start the next upload even if the local trim or its reply is pending.
+Serialize local coverage updates so a late reply cannot undo newer
+coverage. Persist the extent of the contiguous prefix covered by the
+bucket before reclaiming any frames in that prefix. If the partner
+restarts before that update is durable, it may revisit the upload.
+Proof that the same record is already in the bucket settles it without
+another PUT.
+
 When answering `finish`, complete the uploads before the first answer
 page. For a deleted namespace apply section 10 instead, without a vote.
 
 For example, after an owner restart the successor gets enough answers
 from T's other partners to open U without P. U's cut supersedes a record
 of database A. P also owes a recent upload for database B in the same
-shard and term T. As soon as P flushes the refusal for T, it starts B's
-upload, even in the first upload interval. If P proves that the bucket
-already covers B's record, it settles that record instead. P received no
-`finish` request, so it sends no answer. The refusal itself gives no vote
-or publication credit.
+shard and term T. With a free slot and B's predecessor already published,
+P starts B's upload as soon as it flushes the refusal for T, even in the
+first upload interval. If P proves that the bucket already covers B's
+record, it settles that record instead. P received no `finish` request,
+so it sends no answer. The refusal itself gives no vote or publication
+credit.
 
 A shard without enough answers does not write; its existing data is unaffected. The node's state shows which shard waits for whom, requests get an error of their own, and a person can declare a node lost for good so that the successor stops waiting for it. That declaration can lose confirmed commits that existed only on that node, so it is a person's decision and it is recorded. The record is `cluster/retired-nodes/<node id>` (bucket-format.md, section 12). A successor counts a retired partner as an answer that names nothing, and a retired node that still runs stops for good when it reads its own record.
 

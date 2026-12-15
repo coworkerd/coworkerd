@@ -139,6 +139,13 @@ void repair(kj::WaitScope& wait) {
     r.seed();
     auto& o = r.o;
     auto pending = o.revision(1);
+    auto& database = pending.databases.at("db");
+    if (foreignOwner) {
+      database.status = "restoring";
+      database.restore = restoreIntent;
+    } else {
+      database.restoreReceipt = restoreIntent;
+    }
     pending.hostnames[host] = {"01", 1};
     o.seed(pending);
     o.data[slot(1)] = encodeClaim({host, "aa", "1", 1});
@@ -164,7 +171,8 @@ void repair(kj::WaitScope& wait) {
     auto owner = resolveHostname(r.claims, host).wait(wait);
     check(edits == 1 && std::get<Manifest>(result).revision == 3 &&
         repaired.databases == pending.databases && repaired.workers == pending.workers &&
-        o.revision(3).hostnames == repaired.hostnames && owner.has_value(), "lost unrelated manifest fields");
+        o.revision(3).databases == pending.databases && o.revision(3).hostnames == repaired.hostnames &&
+        owner.has_value(), "lost unrelated manifest fields");
     if (foreignOwner) {
       check(repaired.hostnames.empty() && !o.data.contains(slot(2)) && owner->tenantId == "aa",
           "kept losing pair");

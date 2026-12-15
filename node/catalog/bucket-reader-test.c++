@@ -178,9 +178,10 @@ void retained(kj::WaitScope& wait) {
 
 void restoreHead(kj::WaitScope& wait) {
   auto next = decodeManifest(encoded(2), "a", 2);
-  RestorePosition point{std::string(64, 'f'), 0, 3, 41, std::string(64, 'b')};
+  const std::string source(64, 'e');
+  RestorePosition point{databaseRootId(source), 0, 3, (uint64_t{1} << 63) | 41, std::string(64, 'b')};
   next.databases["copy"] = {{std::string(64, 'd'), 1, "restoring", 1024},
-      RestoreIntent{std::string(64, 'e'), point, point}};
+      RestoreIntent{"Restore-00000001", source, point, point}};
   Store s;
   auto& bytes = s.data[revision(2)] = encodeManifest(next, {});
   s.limit = bytes.size();
