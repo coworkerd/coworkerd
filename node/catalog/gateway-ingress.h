@@ -97,6 +97,9 @@ public:
     std::string json;
   };
   virtual DeploymentStatus deploymentStatus(bool full) const = 0;
+  // Include all enclosing fields and delimiters in bytesUsed. A stopped
+  // catalog or an envelope without room for progress cannot acknowledge.
+  virtual std::optional<std::string> memberDeployment(size_t bytesUsed) const = 0;
   virtual uint64_t manifestReadBudget() const = 0;
   virtual kj::Promise<Received> trial(VersionPin pin, state::Manifest edit) = 0;
   virtual bool trialCurrent(const PendingPlacement& placement) const = 0;

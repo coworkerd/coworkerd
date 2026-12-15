@@ -2444,6 +2444,30 @@ void consoleQuotas(kj::WaitScope& wait) {
   check(n.quotas == expected, "exact fit did not restore quota publication");
 }
 
+void pendingBudget() {
+  // A poll after a wave of deployments can leave every resident pending.
+  // Charge the actual id lengths, including quotes and separators.
+  auto slots = defaultCatalogLimits(1000).maxTenants;
+  check(slots == 256, "revisit the documented pending refresh example");
+  DeploymentProgress progress({{std::string(16, 'a'), 9}});
+  progress.begin("default");
+  for (size_t i = 1; i < slots; ++i) {
+    auto name = std::to_string(i);
+    progress.begin(std::string(63 - name.size(), 'a') + name);
+  }
+  auto report = [&](size_t used) { return deploymentSummary(progress, SIZE_MAX, used, {0, {}}).value(); };
+  auto all = report(245206);
+  check(all.pending.size() == 256 && !all.pendingCut && all.writersCut && !all.local &&
+      all.json().size() + 245206 <= NODE_SUMMARY_MAX_BYTES, "cut before the last resident");
+  auto shortByOne = report(245207);
+  check(shortByOne.pending.size() == 255 && shortByOne.pendingCut &&
+      !shortByOne.took({std::string(16, 'a'), 9}, "other"), "ignored a cut pending list");
+  auto tight = report(240 * 1024);
+  check(tight.pending.size() == 246 && tight.pendingCut && tight.json().size() <= 16 * 1024 &&
+      tight.through.at(std::string(16, 'a')) == 9 && !tight.took({std::string(16, 'a'), 9}, "other"),
+      "incorrect capacity with long ids");
+}
+
 void deploymentReport(kj::WaitScope& wait) {
   Node n(wait, {2, 8, 100, 100, 2500, 10});
   auto inspect = [&](uint64_t count, const std::string& revisions) {
@@ -2456,6 +2480,20 @@ void deploymentReport(kj::WaitScope& wait) {
     return report;
   };
   const auto initial = inspect(0, "default:1\n");
+  Gateway gateway(n);
+  auto member = [&](size_t bytes) { return gateway.ingress.memberDeployment(bytes); };
+  const auto start = member(0).value();
+  check(start == "{\"watchConnected\":true,\"progress\":" + initial.json() + "}" &&
+      member(NODE_SUMMARY_MAX_BYTES - start.size()) == start &&
+      member(NODE_SUMMARY_MAX_BYTES - start.size() + 1).value().size() < start.size() &&
+      !member(SIZE_MAX), "member progress lost its scope or exceeded the byte limit");
+  n.feed.outage = true;
+  try { n.live.poll(8, false, false).wait(wait); } catch (const kj::Exception&) {}
+  check(member(0).value() == "{\"watchConnected\":false,\"progress\":" + initial.json() + "}",
+      "poll failure lost the last verified positions");
+  n.feed.outage = false;
+  n.live.poll(8, false, false).wait(wait);
+  check(member(0) == start, "empty poll changed progress");
   n.add("paused", "two", package("a", n.contents), true);
   n.tenant.workers.at("paused").active.reset();
   n.store.publish(n.tenant);
@@ -2499,7 +2537,7 @@ void deploymentReport(kj::WaitScope& wait) {
   check(std::holds_alternative<Tenant>(n.live.tenants().byId("b").wait(wait)) &&
       inspect(0, "b:1\ndefault:1\n").through == cold.through, "evicted revision still counted");
   n.live.invalidBucket();
-  check(!n.live.deploymentReport(0), "stopped catalog still acknowledged changes");
+  check(!n.live.deploymentReport(0) && !member(0), "stopped catalog still acknowledged changes");
 }
 
 void deploymentStatus(kj::WaitScope& wait) {
@@ -3226,6 +3264,7 @@ void policySources(kj::WaitScope& wait) {
     const RuntimeConsumers& installedRuntime() const override { KJ_UNREACHABLE; }
     const ResidentSecrets& currentSecrets() const override { KJ_UNREACHABLE; }
     DeploymentStatus deploymentStatus(bool) const override { KJ_UNREACHABLE; }
+    std::optional<std::string> memberDeployment(size_t) const override { KJ_UNREACHABLE; }
     uint64_t manifestReadBudget() const override { KJ_UNREACHABLE; }
     kj::Promise<Received> trial(VersionPin, Manifest) override { KJ_UNREACHABLE; }
     bool trialCurrent(const PendingPlacement&) const override { KJ_UNREACHABLE; }
@@ -3843,6 +3882,7 @@ int main(int argc, char** argv) {
   peerSources(wait);
   policySources(wait);
   consoleQuotas(wait);
+  pendingBudget();
   deploymentReport(wait);
   deploymentStatus(wait);
   generationDemand();

@@ -122,7 +122,34 @@ supported. File-backed static development membership has no object-store admissi
 - **The clock.** Liveness uses only the store's clock, and a node's own expiry only its lease clock (`CLOCK_BOOTTIME` on Linux, the monotonic clock on development platforms); but the suspects' expiry and the usage hours use the wall clock. At startup a node compares its real clock with the `Date` of the store's answer to its first listing; since a `Date` names whole seconds and is stamped between request and answer, it computes the range the difference lies in, and refuses to start, naming the difference and the store's endpoint, only when the whole range is beyond `membership.clockSkewToleranceMs` (2 s); a store whose answers carry no `Date` stops the start too, since the clock cannot be checked. While it runs, it checks again every minute and only warns.
 - **Leaving.** A graceful exit removes the epoch's heartbeat, drain marker and state summary, and removes its suspects object only when no unexpired suspicions remain; otherwise it leaves that object for the next epoch to recover, and the others drop the node at their next listing; after a crash they drop it once its heartbeat is the TTL plus the grace old. A heartbeat the node gave up on shortly before it exited may still reach the store after the removal and leave the heartbeat object behind: the others then drop the node once that object is the TTL plus the grace old, as after a crash.
 - **Without the store.** A node keeps its last membership table and goes on serving and placing calls with it. Its epoch may expire meanwhile; the others then stop placing calls on it until it registers again with a new epoch.
-- **Node state summary.** Each node writes a bounded JSON summary (`members/<nodeId>/<epoch>.summary`, no per-tenant data) beside its heartbeat on the shared object-store lane, one write at a time: once at startup before opening ingress, immediately (coalesced) whenever its deployment progress, drain state, deployment counts or process set/state changes, and otherwise every 30 s to refresh moving counters such as `residentBytes`. If a write's outcome is unknown (timeout or transport error), the node retries and writes once more after the next write succeeds so a late-arriving older write cannot leave a stale revision behind. Peer nodes ignore `.summary`; control planes read it from their `members/` listing and cache each body by ETag.
+- **Node state summary.** Each node writes `members/<nodeId>/<epoch>.summary` beside its heartbeat on the shared
+  object-store lane, one write at a time. It writes once before opening ingress, coalesces changes to deployment
+  progress, drain state and processes, and refreshes moving counters such as `residentBytes` every 30 s.
+  After a timeout or transport error the node retries and writes once more after a successful write to cover
+  a late arrival. Peer nodes ignore the summary. Control planes read it from their `members/` listing and
+  cache each body by ETag.
+
+  In 0.7 bucket mode `storage.appliedTenantsRevision` is null. The node reports poll health in
+  `deployment.watchConnected` and local evidence in `deployment.progress`.
+
+  | Field | Meaning |
+  | --- | --- |
+  | `coverage`, `tenants` | `loaded` and the number tracked here, including first reads in progress |
+  | `workers`, `digest` | Optional pair. Count of Workers in installed manifests and SHA-256 of their tenant revisions, one `id:revision` followed by LF per installed tenant in id order |
+  | `through`, `writersCut` | Map from each reported writer to its processed decimal sequence string. A missing writer cannot confirm. A cut map can still confirm a writer it contains |
+  | `pending`, `pendingCut` | Tenant ids awaiting a verified first read or refresh. A cut list prevents all confirmations from that node |
+
+  The [summary builder](../node/catalog/deployment-progress.c++#L418-L455) charges every byte of the
+  surrounding JSON against 256 KiB. It reserves the empty progress object, adds pending ids in order,
+  then writer positions, then optional statistics. Each id costs its length plus two quotes and a comma
+  after the first entry. With a three-digit tenant count the empty object reserves 99 bytes.
+  The [default catalog](../node/catalog/live-catalog.h#L21-L27) holds 256 residents including `default`.
+  If deployments fill that catalog and storage stalls during a refresh, all 256 can be pending.
+  Even with 255 ids of 63 bytes each, the list and its envelope need only 16,938 bytes.
+  They fit when the rest uses at most 245,206 bytes. One more byte cuts the last id.
+  For example, if the rest occupies 240 KiB and the long ids sort before `default`, 246 fit.
+  Concurrent first loads also share that space. The write has succeeded even if the
+  [deployment wait](control-plane-api.md#deployment-confirmation-in-07) reports the node as unconfirmed.
 - **Control-plane addresses.** Each control plane writes its addresses to `members/control-plane-<id>` before serving, renews the object every 10 s, removes it on graceful shutdown, and prunes registrations older than 24 hours by the store's clock. Nodes read the 16 most recently renewed valid registrations in the `members/` listing they already make (before opening tenant ingress), cache each body by ETag, keep the last set across listing or read failures, and drop an entry once it is more than 10 minutes old by the store's clock and listings have succeeded continuously for at least 30 s.
 
 A node also measures, in the background at startup, whether the store's create-if-absent holds under concurrency -- 4 writers on one key in each of 5 rounds, below its own `members/<nodeId>/probe/` -- and reports it in a `[membership] {"event":"conditional-put",...}` line and the state endpoint's `storage.conditionalPutAtomic`. Membership does not rely on it; more than one control plane on a bucket does (section 8).

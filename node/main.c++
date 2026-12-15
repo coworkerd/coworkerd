@@ -2041,19 +2041,24 @@ public:
   void onDrainRequested(std::function<void(std::string)> callback) { drainRequested = std::move(callback); }
   void onSummaryChange(std::function<void()> callback) { summaryChangeCallback = std::move(callback); }
   std::string summaryFingerprint() const {
-    const auto& ds = desiredState.state();
     std::ostringstream out;
-    out << serverBinarySha256 << '|'
-        << ds.revision() << ':' << ds.generation() << ':' << ds.workers().size() << ':'
-        << ds.validCount() << ':' << ds.invalidWorkerCount() << ':' << ds.routes().size() << ':'
-        << ds.effectiveRouteCount() << ':' << (desiredState.watchConnected() ? 1 : 0) << '|'
-        << (drain.draining ? 1 : 0) << ':' << drain.phase << '|'
-        << runtime.summaryFingerprint();
+    out << serverBinarySha256 << '|';
+    if (tenantCatalog) {
+      // A cold writer advance and an outstanding refresh both matter,
+      // even when neither changed a single loaded Worker.
+      auto deployment = tenantCatalog->memberDeployment(0);
+      out << "catalog:" << (deployment ? coworkerd::deploymentSha256(*deployment) : "stopped");
+    } else {
+      const auto& ds = desiredState.state();
+      out << ds.revision() << ':' << ds.generation() << ':' << ds.workers().size() << ':'
+          << ds.validCount() << ':' << ds.invalidWorkerCount() << ':' << ds.routes().size() << ':'
+          << ds.effectiveRouteCount() << ':' << (desiredState.watchConnected() ? 1 : 0);
+    }
+    out << '|' << (drain.draining ? 1 : 0) << ':' << drain.phase << '|' << runtime.summaryFingerprint();
     return out.str();
   }
   kj::Promise<coworkerd::BuiltNodeSummary> buildNodeSummary() const {
     auto proc = co_await runtime.summarySnapshot();
-    const auto& ds = desiredState.state();
     const auto& mv = membership.view();
     std::string fp = summaryFingerprint();
     std::ostringstream body;
@@ -2061,26 +2066,34 @@ public:
          << "\",\"epoch\":\"" << jsonEscape(mv.epoch)
          << "\",\"instance\":\"" << jsonEscape(mv.instance)
          << "\",\"version\":" << versionJson()
-         << ",\"storage\":{\"appliedTenantsRevision\":\"" << ds.revision() << "\"}"
+         << ",\"storage\":{\"appliedTenantsRevision\":"
+         << (tenantCatalog ? "null" : "\"" + std::to_string(desiredState.state().revision()) + "\"") << "}"
          << ",\"server\":{\"binarySha256\":\"" << serverBinarySha256
          << "\",\"pid\":" << ::getpid()
          << ",\"startedAtUnixMs\":" << serverStartedAtUnixMs << "}"
          << ",\"drain\":{\"draining\":" << (drain.draining ? "true" : "false")
          << ",\"phase\":\"" << jsonEscape(drain.phase) << "\"}"
-         << ",\"deployment\":{\"revision\":\"" << ds.revision()
-         << "\",\"generation\":" << ds.generation()
-         << ",\"workerCount\":" << ds.workers().size()
-         << ",\"validWorkerCount\":" << ds.validCount()
-         << ",\"invalidWorkerCount\":" << ds.invalidWorkerCount()
-         << ",\"routeCount\":" << ds.routes().size()
-         << ",\"effectiveRouteCount\":" << ds.effectiveRouteCount()
-         << ",\"watchConnected\":" << (desiredState.watchConnected() ? "true" : "false") << "}"
-         << ",\"processes\":" << proc.processesJson
-         << ",\"configuration\":" << proc.configurationJson
-         << ",\"sandbox\":" << proc.sandboxJson
-         << ",\"rotation\":" << proc.rotationJson
-         << "}";
-    co_return coworkerd::BuiltNodeSummary{std::move(fp), body.str()};
+         << ",\"deployment\":";
+    std::string tail = ",\"processes\":" + proc.processesJson + ",\"configuration\":" + proc.configurationJson +
+        ",\"sandbox\":" + proc.sandboxJson + ",\"rotation\":" + proc.rotationJson + "}";
+    if (tenantCatalog) {
+      auto deployment = tenantCatalog->memberDeployment(body.view().size() + tail.size());
+      KJ_REQUIRE(deployment.has_value(), "node summary cannot report catalog progress");
+      body << *deployment;
+    } else {
+      const auto& ds = desiredState.state();
+      body << "{\"revision\":\"" << ds.revision()
+           << "\",\"generation\":" << ds.generation()
+           << ",\"workerCount\":" << ds.workers().size()
+           << ",\"validWorkerCount\":" << ds.validCount()
+           << ",\"invalidWorkerCount\":" << ds.invalidWorkerCount()
+           << ",\"routeCount\":" << ds.routes().size()
+           << ",\"effectiveRouteCount\":" << ds.effectiveRouteCount()
+           << ",\"watchConnected\":" << (desiredState.watchConnected() ? "true" : "false") << "}";
+    }
+    body << tail;
+    KJ_REQUIRE(body.view().size() <= coworkerd::NODE_SUMMARY_MAX_BYTES, "node summary exceeds size limit");
+    co_return coworkerd::BuiltNodeSummary{std::move(fp), std::move(body).str()};
   }
   // POST /__coworkerd/drain: the same as the first SIGTERM.
   void requestDrain(const std::string& trigger) { if (drainRequested) drainRequested(trigger); }
@@ -15498,14 +15511,15 @@ int run(Launch launch) {
         });
     co_return co_await kj::mv(sample);
   });
-  // The object store as this node uses it: the membership's measurements, and the tenant index's revision it has applied
-  // (what a deployment waits for: cowctl, /v1/nodes).
+  // The legacy index has no equivalent in a tenant-scoped catalog.
   if (membership->view().backend == "objectStore" || server.placementConfig().desiredState.backend == "objectStore") {
-    server.addStateSection("storage", [&membership, &desiredState, objectState = server.placementConfig().desiredState.backend == "objectStore"]() {
+    server.addStateSection("storage", [&membership, &desiredState, &server,
+        objectState = server.placementConfig().desiredState.backend == "objectStore"]() {
       std::string out = membership->view().backend == "objectStore" ? membership->view().storageJson() : std::string("{}");
       if (!objectState) return out;
       out.pop_back();
-      return out + (out.size() > 1 ? "," : "") + "\"appliedTenantsRevision\":\"" + std::to_string(desiredState->state().revision()) + "\"}";
+      return out + (out.size() > 1 ? "," : "") + "\"appliedTenantsRevision\":" +
+          (server.catalogIngress() ? "null" : "\"" + std::to_string(desiredState->state().revision()) + "\"") + "}";
     });
   }
   // Inbound WebSocket connections: a retiring process generation's go away (1001) at the rotation's switch.

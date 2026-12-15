@@ -97,6 +97,25 @@ again when replacing parameters. `cowctl tenant update --outbound-worker X` with
 `--no-private-network` set or clear the grant. `cowctl tenant get T --json` shows the response allowed
 by its credential. Store credentials used by the policy in that Worker's secret bindings.
 
+### Deployment confirmation in 0.7
+
+A published change has a `change` object with a 16-digit lowercase hexadecimal `writer` and a positive
+decimal string `sequence`. Keep both strings intact. A tenant manifest revision identifies the tenant's
+state and cannot tell whether a node processed that change.
+
+The tenant or an administrator can check a change with
+`GET /v1/tenants/{id}/deployment?writer={writer}&sequence={sequence}`.
+The answer counts `confirmed` and `unconfirmed` nodes. Only administrators also receive node ids.
+The control plane checks the [current member summaries](cluster-state.md#3-membership) against a complete,
+nonempty membership listing. Each active node must report its own current incarnation within the membership
+loss window, a position at least as high for that writer and a complete pending list without that tenant.
+A cold node can confirm without loading the tenant. A draining node, missing or stale summary, missing writer
+or cut pending list leaves the node unconfirmed. No index revision can substitute for any of these checks.
+
+Unless given `--no-wait`, `cowctl` waits up to 15 seconds after a successful change. At timeout it reports
+the unconfirmed count and, for administrators, the node ids. The change is made. This timeout does not
+repeat the write.
+
 ### Tenant ids and pages in 0.7
 
 Use the tenant id for `{t}` in every resource, in usage records, credentials, configuration and

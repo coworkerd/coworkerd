@@ -31,6 +31,15 @@ public:
         std::to_string(generation) + "," + live.statusFields(full) + "}"};
   }
 
+  std::optional<std::string> memberDeployment(size_t bytesUsed) const override {
+    std::string out = live.watchConnected()
+        ? "{\"watchConnected\":true,\"progress\":" : "{\"watchConnected\":false,\"progress\":";
+    if (bytesUsed >= NODE_SUMMARY_MAX_BYTES) return std::nullopt;
+    auto report = live.deploymentReport(bytesUsed + out.size() + 1);
+    if (!report) return std::nullopt;
+    return out + report->json() + "}";
+  }
+
   kj::Promise<Received> trial(VersionPin pin, state::Manifest edit) override {
     return live.trial(std::move(pin), std::move(edit), limits, open);
   }
