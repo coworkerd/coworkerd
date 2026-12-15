@@ -571,6 +571,12 @@ void resetFixture(ObjectStore& store, kj::WaitScope& wait, const std::string& pr
     } catch (const kj::Exception&) {}
   }
   startedUploads.clear();
+  // Each name as it was sent, then whatever the listing names: a store whose listing fails is cleaned up too.
+  for (const auto& name : LITERAL_NAMES) {
+    try {
+      store.probe(kj::HttpMethod::DELETE, prefix, {}, {}, prefix + name).wait(wait);
+    } catch (const kj::Exception&) {}
+  }
   try {
     for (const auto& object : listAll(store, wait, prefix)) store.removeListed(prefix, object.key).wait(wait);
   } catch (const kj::Exception&) {}
@@ -587,8 +593,9 @@ bool literalKeys(ObjectStore& store, kj::WaitScope& wait) {
   try {
     // What the store takes: the names it creates, and those it refuses.
     auto fixture = createFixture(store, wait, prefix, contents);
+    facts += ",\"create\":" + fixture.json();
     auto created = inventory(store, wait, prefix, contents);
-    facts += ",\"create\":" + fixture.json() + ",\"created\":" + created.json(fixture.ids);
+    facts += ",\"created\":" + created.json(fixture.ids);
     std::vector<std::string> objectNames, uploadNames;
     for (const auto& name : LITERAL_NAMES) {
       if (!fixture.objectRefused.contains(name)) objectNames.push_back(name);
