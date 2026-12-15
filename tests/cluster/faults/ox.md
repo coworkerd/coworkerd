@@ -242,3 +242,29 @@ term, start and matching locator under the data and alarm prefixes.
 This case uses a fixture registration and tenant view. It exercises the log
 port and the bucket separately from the paired first write. It does not
 measure a restart of the deployed service.
+
+### Deletion during term creation or after adoption
+
+Pass `race: { barriers, node: 'owner', attempt: 1, adopted: false }` to
+`oxFirstTerm`. Hold a step on that node and attempt with
+`oxShardPosition({ namespaceId: 'a'.repeat(64), shard: 3, generation: 1, term: 1 })`.
+The native process uses a real bucket registration, a fixture tenant view
+and the shared namespace dispatch. Each receipt carries the exact
+`registration`, deletion `mark`, term `key` and proposal `nonce`.
+
+- `term-create-before` waits inside the grant before final membership and
+  fence checks. No conditional term PUT has left yet.
+- `term-create-after` waits after confirming the exact winner and before
+  the grant returns to its second namespace check.
+- For either hold, confirm the exact namespace deletion in the bucket and
+  then release the hold. The term may land. There must be no OPEN or locator.
+- With `adopted: true`, wait for `namespace-pinned` instead. Confirm deletion
+  and release. This case retains the already published OPEN and locator.
+
+Both races require `namespace-relinquished` after the shared registry
+revokes the namespace, the tenant pin count is zero and a new grant fails.
+In the first race there was never a pin. This observation covers namespace
+authority only. It does not establish settlement of a writer or multipart
+completion. The race variant returns recognized late files
+of this namespace alongside the term records. Assert their coverage in the
+calling case and defer sweeping the term until after the independent list.

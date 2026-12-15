@@ -8555,7 +8555,7 @@ struct DurableLogChannelTest {
 
 }  // namespace coworkerd
 
-namespace coworkerd::data { void nodePortTest(bool bucket); }
+namespace coworkerd::data { void nodePortTest(bool bucket, bool race); }
 namespace coworkerd { void runDurableTailTests(bool negativeControls); }
 namespace coworkerd { void runDurableSegmentTests(bool negativeControls); }
 namespace coworkerd { void runDurableSegmentCacheTests(); }
@@ -8640,7 +8640,8 @@ int main(int argc, char* argv[]) {
   else if (mode == "threaded-alarms") coworkerd::DurableLogChannelTest::threadedAlarms();
   else if (mode == "alarm-hooks") coworkerd::DurableLogChannelTest::alarmHooks();
   else if (mode == "shard-leaves") coworkerd::DurableLogChannelTest::shardLeaves();
-  else if (mode == "data-port" || mode == "data-port-bucket") coworkerd::data::nodePortTest(mode == "data-port-bucket");
+  else if (mode == "data-port" || mode == "data-port-bucket" || mode == "data-port-race")
+    coworkerd::data::nodePortTest(mode != "data-port", mode == "data-port-race");
   else if (mode == "epoch-command") coworkerd::DurableLogChannelTest::epochCommand();
   else if (mode == "bounded-stop") coworkerd::DurableLogChannelTest::boundedStop();
   else if (mode == "object-news") coworkerd::DurableLogChannelTest::objectNews();

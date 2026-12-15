@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
+import { createInterface } from 'node:readline';
 import { text } from 'node:stream/consumers';
 import { pipeline } from 'node:stream/promises';
 
@@ -188,32 +189,72 @@ export function oxRestart(barriers, { node, position, attempt, instance, term, o
 // This owns the initial setup on a new, isolated loopback bucket. Keep
 // storage credentials on stdin. The caller holds setup exclusion, supplies
 // an independent listing after the process exits and disposes of the bucket.
-export async function oxFirstTerm(binary, keys, { port, bucket, accessKey, secretKey, list, signal }) {
-  signal?.throwIfAborted();
+export async function oxFirstTerm(binary, keys, {
+  port, bucket, accessKey, secretKey, list, signal, race,
+}) {
+  const stop = race?.barriers.signal ?? signal;
+  stop?.throwIfAborted();
   assert.ok(Number.isInteger(port) && port > 0 && port <= 65535);
   assert.ok(/^ox-[a-z0-9-]+$/.test(bucket));
   assert.ok(typeof list === 'function');
   for (const field of [accessKey, secretKey]) {
     assert.ok(typeof field === 'string' && field.length && !/[\r\n\0]/.test(field));
   }
-  const child = spawn(binary, ['data-port-bucket'], { signal, stdio: ['pipe', 'ignore', 'inherit'] });
-  const [[code]] = await Promise.all([
-    once(child, 'close'),
-    pipeline([port, bucket, accessKey, secretKey].map(field => field + '\n'), child.stdin),
-  ]);
-  assert.equal(code, 0, 'first term process failed');
-  const names = await list();
-  const rows = await oxKeys(keys, names, { signal });
-  const records = rows.filter(row => row.key.startsWith('do/') || row.key.startsWith('alarm-wake/'));
   const term = { namespaceId: 'a'.repeat(64), shard: 3, term: '1' };
-  const expected = [
-    { kind: 'term', ...term },
-    { kind: 'start', ...term },
-    { kind: 'locator', ...term, nodeId: 'owner', memberEpoch: '1', presence: 'b'.repeat(32) },
-  ];
-  assert.equal(records.length, expected.length, 'unexpected data keys after first OPEN');
+  const position = oxShardPosition({ ...term, generation: 1 });
+  const operations = ['term-create-before', 'term-create-after'];
+  if (race?.adopted) operations.push('namespace-pinned');
+  operations.push('namespace-relinquished');
+  const channel = race && oxReceiver(race.barriers, race.node);
+  const child = spawn(binary, [race ? 'data-port-race' : 'data-port-bucket'], {
+    signal: stop, env: { PATH: process.env.PATH }, stdio: ['pipe', 'pipe', 'inherit'],
+  });
+  const closed = once(child, 'close');
+  const close = () => channel?.close();
+  closed.then(close, close);
+  child.stdin.on('error', close);
+  const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
+  try {
+    child.stdin.write([port, bucket, accessKey, secretKey].join('\n') + '\n');
+    let sequence = 0;
+    for await (const line of lines) {
+      if (!line.startsWith('ox-term ')) continue;
+      const { operation, receiptId, detail } = JSON.parse(line.slice(8));
+      assert.ok(race && operation === operations.shift(), 'unexpected term event');
+      assert.equal(receiptId, String(++sequence), 'out-of-order term receipt');
+      assert.equal(oxShardPosition(detail), position, 'foreign term');
+      assert.equal(detail.nonce, 'b'.repeat(32), 'foreign proposal');
+      const step = race.barriers.step(race.node, operation, position, race.attempt);
+      const reply = await channel.receive({ step, receiptId, detail });
+      assert.ok(reply && !child.stdin.destroyed, 'closed term channel');
+      child.stdin.write(reply.receiptId + '\n');
+    }
+    const [code] = await closed;
+    assert.equal(code, 0, 'first term process failed');
+    assert.ok(!race || operations.length === 0, 'missing term event');
+  } finally {
+    close();
+    lines.close();
+    child.stdin.destroy();
+    if (child.exitCode === null && child.signalCode === null) child.kill();
+    await closed.catch(() => {});
+  }
+
+  const rows = await oxKeys(keys, await list(), { signal: stop });
+  const records = rows.filter(row => row.key.startsWith('do/') || row.key.startsWith('alarm-wake/'));
+  // Deletion races may deliberately land an old file in this namespace.
+  // Return it to the case for its own coverage and cleanup assertions.
+  const files = ['cut', 'snapshot', 'small-log', 'merged-log'];
+  const authority = records.filter(({ parsed }) =>
+    !(race && parsed?.namespaceId === term.namespaceId && files.includes(parsed.kind)));
+  const expected = [{ kind: 'term', ...term }];
+  if (!race || race.adopted) {
+    expected.push({ kind: 'start', ...term },
+      { kind: 'locator', ...term, nodeId: 'owner', memberEpoch: '1', presence: 'b'.repeat(32) });
+  }
+  assert.equal(authority.length, expected.length, 'unexpected data keys after first term attempt');
   for (const entry of expected) {
-    assert.deepEqual(records.find(row => row.parsed?.kind === entry.kind)?.parsed, entry);
+    assert.deepEqual(authority.find(row => row.parsed?.kind === entry.kind)?.parsed, entry);
   }
   return records;
 }

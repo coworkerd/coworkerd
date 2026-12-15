@@ -143,6 +143,7 @@ struct Store {
     return page;
   }
   std::function<kj::Promise<void>()> marker = [] { return kj::READY_NOW; };
+  std::function<kj::Promise<void>(const TermRecord&)> afterCreate;
   std::function<kj::Promise<bool>(TermChecks::Attempt)> grant =
       [](TermChecks::Attempt write) { return write(); };
   template <class Codec = Records>
@@ -163,7 +164,7 @@ struct Store {
             (oldFenced && term.number == 1);
       },
       [this](AlarmLocator locator) { return confirm(std::move(locator)); },
-      [this] { return queued(); }, grant
+      [this] { return queued(); }, grant, afterCreate
     };
     if (switching) hooks = switching->bind(std::move(hooks));
     return BucketTerms<Store, Codec, TestListingProgress>(*this, std::move(codec), shard, owner, std::move(hooks));
@@ -1745,12 +1746,23 @@ void watchedCreate(kj::WaitScope& wait) {
       "used membership from before the namespace read");
 
   store.current = original;
-  store.grant = [](TermChecks::Attempt send) -> kj::Promise<bool> {
+  bool checked = false;
+  auto hold = kj::newPromiseAndFulfiller<void>();
+  store.afterCreate = [&](const TermRecord& claimed) {
+    expect(claimed == proposal() && store.bucket.contains(name(9)), "unrelated create receipt");
+    return kj::mv(hold.promise);
+  };
+  store.grant = [&](TermChecks::Attempt send) -> kj::Promise<bool> {
     KJ_REQUIRE(co_await send());
+    checked = true;
     co_return false;  // deletion noticed during the post-create read
   };
   auto revoked = store.terms();
-  rejected(revoked.createTerm(proposal(), original, {}), wait);
+  auto landing = revoked.createTerm(proposal(), original, {});
+  expect(!landing.poll(wait) && store.writes == 1 && !checked, "missed post-create hold");
+  hold.fulfiller->fulfill();
+  rejected(kj::mv(landing), wait);
+  expect(checked, "missed post-create namespace check");
   rejected(revoked.createStart(shard, 9, Start::OPEN), wait);
   expect(store.writes == 1 && !store.bucket.contains(name(9, EpochKey::START)),
       "OPEN after revoked namespace");

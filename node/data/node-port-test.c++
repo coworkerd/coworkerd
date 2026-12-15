@@ -18,13 +18,24 @@ const Member self{"owner", 1};
 
 struct Reader final: state::NamespaceReader {
   bool marked = false;
+  ObjectStore* bucket = nullptr;
+  state::NamespaceRegistration record{scope.namespaceId, "blue", state::NamespaceRegistration::CLASS, 1024, 1};
   kj::Promise<std::optional<state::NamespaceRegistration>> registration(std::string id) override {
     KJ_REQUIRE(id == scope.namespaceId);
-    co_return state::NamespaceRegistration{id, "blue", state::NamespaceRegistration::CLASS, 1024, 1};
+    if (!bucket) co_return record;
+    auto response = co_await bucket->get(state::key(state::NamespaceKey{id, false}));
+    if (response.status == 404 && objectErrorCode(response.bytes) == "NoSuchKey") co_return std::nullopt;
+    KJ_REQUIRE(response.status == 200 && state::decodeNamespaceRegistration(response.bytes) == record);
+    co_return record;
   }
   kj::Promise<bool> deleted(std::string id) override {
     KJ_REQUIRE(id == scope.namespaceId);
-    return marked;
+    if (marked || !bucket) co_return marked;
+    auto response = co_await bucket->get(state::key(state::NamespaceKey{id, true}));
+    if (response.status == 404 && objectErrorCode(response.bytes) == "NoSuchKey") co_return false;
+    auto deletion = state::decodeNamespaceDeletion(response.bytes);
+    KJ_REQUIRE(response.status == 200 && deletion && deletion->namespaceId == id);
+    co_return true;
   }
 };
 
@@ -76,10 +87,29 @@ struct Candidate final: AlarmSource {
   std::shared_ptr<NamespaceRevocations> sharedRevocations() const override { return registry; }
 };
 
+// The isolated process has a dedicated receipt stream. Its caller owns
+// the case and attempt, and releases only this exact operation.
+struct Receipts {
+  unsigned sequence = 0;
+  void wait(std::string_view operation) {
+    auto id = std::to_string(++sequence);
+    auto& ns = scope.namespaceId;
+    std::cout << "ox-term " << "{\"operation\":\"" << operation << "\",\"receiptId\":\"" << id
+        << "\",\"detail\":{\"namespaceId\":\"" << ns << "\",\"shard\":3,\"generation\":1,\"term\":\"1\""
+        << ",\"registration\":\"" << state::key(state::NamespaceKey{ns, false})
+        << "\",\"mark\":\"" << state::key(state::NamespaceKey{ns, true})
+        << "\",\"key\":\"" << key(EpochKey{scope, 1, EpochKey::TERM})
+        << "\",\"nonce\":\"" << std::string(32, 'b') << "\"}}" << std::endl;
+    std::string answer;
+    std::getline(std::cin, answer);
+    KJ_REQUIRE(answer == id, "unrelated term receipt");
+  }
+};
+
 // This entry point runs only on a new isolated bucket, with no other
 // writers. Use the real term adapter, latest-term reads and alarm locator.
 void firstTerm(kj::WaitScope& wait, ObjectStore& objects, NodeGrant& grant, uint64_t format,
-    std::shared_ptr<NamespaceRevocations> registry) {
+    std::shared_ptr<NamespaceRevocations> registry, Receipts* receipts) {
   auto record = memberRecordJson({"owner", "127.0.0.1:1234", "active", "one", 1, 1, 1, 1, 0, 2});
   KJ_REQUIRE(objects.createOnce(memberRegistrationKey("owner", 1), record).wait(wait).created);
   KJ_REQUIRE(objects.createOnce(memberHeartbeatKey("owner", 1), record).wait(wait).created);
@@ -94,6 +124,17 @@ void firstTerm(kj::WaitScope& wait, ObjectStore& objects, NodeGrant& grant, uint
   TermRecord next{scope, 1, self, "one", std::string(32, 'b'), "first", 1, {}, 0, {}, 0};
   TermChecks checks;
   checks.fenced = [&](auto& claim) { return claim != next || !live(); };
+  if (receipts) {
+    checks.waitToDispatch = [&]() -> kj::Promise<void> {
+      receipts->wait("term-create-before");
+      return kj::READY_NOW;
+    };
+    checks.afterCreate = [&](const TermRecord& winner) -> kj::Promise<void> {
+      KJ_REQUIRE(winner == next);
+      receipts->wait("term-create-after");
+      return kj::READY_NOW;
+    };
+  }
   bool confirmed = false;
   checks.confirmLocator = [&](AlarmLocator clue) -> kj::Promise<AlarmLocator> {
     KJ_REQUIRE(clue == termLocator(next));
@@ -111,6 +152,18 @@ void firstTerm(kj::WaitScope& wait, ObjectStore& objects, NodeGrant& grant, uint
   auto open = [&] {
     return grant.acquire(members, checks, partners, next, {}).wait(wait).status == Takeover::OPEN;
   };
+  if (receipts) {
+    bool opened = false;
+    auto failed = kj::runCatchingExceptions([&] { opened = open(); });
+    if (registry->isNamespaceDeleted(scope.namespaceId)) {
+      KJ_REQUIRE(!opened && !confirmed && !terms.start(scope, 1).wait(wait));
+      KJ_REQUIRE(terms.latest(scope).wait(wait) == next);
+      return;
+    }
+    KJ_IF_SOME(error, failed) { kj::throwRecoverableException(kj::mv(error)); }
+    KJ_REQUIRE(opened && confirmed);
+    return;
+  }
   KJ_REQUIRE(open() && confirmed && terms.latest(scope).wait(wait) == next);
   KJ_REQUIRE(terms.start(scope, 1).wait(wait) == Start::OPEN && !terms.release(scope, 1).wait(wait));
   confirmed = false;
@@ -125,7 +178,7 @@ void refused(kj::Promise<T> call, kj::WaitScope& wait) {
 
 }  // namespace
 
-void nodePortTest(bool bucket) {
+void nodePortTest(bool bucket, bool race) {
   auto root = (std::filesystem::temp_directory_path() / "coworkerd-data-port-XXXXXX").string();
   KJ_REQUIRE(::mkdtemp(root.data()) != nullptr);
   KJ_DEFER({ std::error_code ignored; std::filesystem::remove_all(root, ignored); });
@@ -164,6 +217,12 @@ void nodePortTest(bool bucket) {
   }
   xs::SetupStore<ObjectStore> reader(objects);
   Reader namespaces;
+  Receipts receipts;
+  if (bucket) {
+    auto name = state::key(state::NamespaceKey{scope.namespaceId, false});
+    KJ_REQUIRE(objects.createOnce(name, state::encodeRegistration(namespaces.record)).wait(wait).created);
+    namespaces.bucket = &objects;
+  }
   Catalog catalog;
   auto registry = std::make_shared<NamespaceRevocations>();
   catalog::NamespaceDispatch dispatch(namespaces, catalog, *registry);
@@ -220,7 +279,19 @@ void nodePortTest(bool bucket) {
   Term term{WRITE_GENERATION, 1};
   KJ_REQUIRE(!grant->adopt(term, [] { return false; }).wait(wait) && !catalog.pins);
   if (bucket) {
-    firstTerm(wait, objects, *grant, expected.format, registry);
+    firstTerm(wait, objects, *grant, expected.format, registry, race ? &receipts : nullptr);
+    if (race) {
+      if (!registry->isNamespaceDeleted(scope.namespaceId)) {
+        KJ_REQUIRE(catalog.pins == 1);
+        receipts.wait("namespace-pinned");
+      }
+      KJ_REQUIRE(!terms.active(scope).wait(wait));
+      KJ_REQUIRE(registry->isNamespaceDeleted(scope.namespaceId) && !catalog.pins);
+      refused(shards.dataGrant(scope), wait);
+      receipts.wait("namespace-relinquished");
+      KJ_REQUIRE(port.stop(0).wait(wait));
+      return;
+    }
     KJ_REQUIRE(reads == 6 && catalog.pins == 1);
   }
   KJ_REQUIRE(grant->adopt(term, [] { return true; }).wait(wait) && catalog.pins == 1);

@@ -72,6 +72,9 @@ struct TermChecks {
   // including its final member check, uncertain reply and namespace reread.
   using Attempt = std::function<kj::Promise<bool>()>;
   std::function<kj::Promise<bool>(Attempt)> grant;
+  // Isolated fault tests may delay this exact winner before returning
+  // to the namespace grant's post-create check. No hook in the daemon.
+  std::function<kj::Promise<void>(const TermRecord&)> afterCreate;
 };
 
 // docs/durable-data-format.md §§6.1–6.5. Objects is the node's ObjectStore
@@ -147,6 +150,10 @@ public:
         }
         KJ_REQUIRE(!fenced(proposal), "term fenced before dispatch");
         winner = co_await create(target, bytes);
+        if (winner == bytes && checks.afterCreate) {
+          co_await checks.afterCreate(proposal);
+          checkLive();
+        }
         co_return winner == bytes;
       };
       // Keep the coroutine closure here even when a synchronous grant
