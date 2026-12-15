@@ -2917,17 +2917,26 @@ void cleanupBeforeTimerPass(kj::WaitScope& wait) {
     confirmed(Record{1, b, old, tenantB.number}.send(log).wait(wait), 1, b);
     for (uint32_t n = 1; n <= count; ++n) {
       Record row{1, {db.object, n}};
-      io.save({row.database, shard.number, old, 1, 0, row.post, {100, pageSize, row.frames}});
+      // An unfenced deletion near the start can overflow on the timer
+      // pass after a later fenced page has already overflowed.
+      auto term = count == 97 && n == 1 ? successor : old;
+      io.save({row.database, shard.number, term, 1, 0, row.post, {100, pageSize, row.frames}});
     }
     io.fences.emplace_back(shard, old);
     io.status = PartnerNamespace::MARKED_DELETED;
-    io.discardGate.hold = true;
+    io.discardGate.hold = io.create.hold = true;
     auto scan = log.tick(90000);
     wait.poll();
     KJ_REQUIRE(io.discardRequests == 32 && io.attempts.size() == 1 && io.attempts.front().database == b);
+    if (count > 32) {
+      io.discardGate.waiting.front()->fulfill();
+      KJ_REQUIRE(!scan.poll(wait) && io.discards == 1 && io.discardRequests == 33);
+    }
     io.discardGate.release();
+    KJ_REQUIRE(!scan.poll(wait));
+    KJ_REQUIRE(io.discards == count && io.discardRequests == count);
+    io.create.release();
     scan.wait(wait);
-    KJ_REQUIRE(io.discards == count);
     KJ_REQUIRE(io.rows.size() == 1);
   }
 }
