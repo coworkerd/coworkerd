@@ -7,6 +7,27 @@ namespace coworkerd::data {
 namespace {
 using OpeningKey = std::pair<std::string, uint32_t>;
 
+// A single registration for the original slot. A missing stream after
+// serve means recovery is required, never that its tail was uploaded.
+struct Attachment {
+  bool preparing = true, attempted = false;
+  std::weak_ptr<OwnerStream> stream;
+
+  bool accepts() const {
+    auto owner = stream.lock();
+    return !attempted || (owner && owner->accepting());
+  }
+};
+
+// Keep every resource borrowed by the stream alive across a suspended
+// upload, even when the last request on the slot goes away.
+struct OwnerStorage {
+  std::shared_ptr<LocalDatabase> slot;
+  std::shared_ptr<OwnerIO> disk;
+  std::shared_ptr<NodeUploadBudget> budget;
+  std::unique_ptr<OwnerStream> stream;
+};
+
 struct JoinedOpen {
   LocalDatabase* slot;
   std::optional<FacetName> facet;
@@ -93,6 +114,46 @@ struct OpenedShard {
   std::weak_ptr<NodePartners> partners;
   bool draining = false;
   std::map<OpeningKey, std::weak_ptr<JoinedOpen>> pending;
+  std::map<OpeningKey, std::weak_ptr<OwnerStream>> owners;
+
+  void stopOwners() {
+    draining = true;
+    for (auto& [_, link]: owners) {
+      if (auto owner = link.lock()) owner->stop();
+    }
+  }
+
+  void visit(const PartnerLinks::Refresh::Visit& visit) const {
+    for (auto& [_, link]: owners) {
+      auto owner = link.lock();
+      KJ_REQUIRE(bool(owner), "lost owner awaiting recovery");
+      visit(owner->sizes());
+    }
+  }
+
+  kj::Promise<void> drainOwners() {
+    KJ_REQUIRE(draining, "owner drain before fence");
+    // No new owner or eviction can complete once the fence is set.
+    for (auto& [_, link]: owners) {
+      auto owner = link.lock();
+      KJ_REQUIRE(bool(owner), "missing owner during drain");
+      co_await owner->drain();
+    }
+  }
+
+  static kj::Promise<void> evict(std::shared_ptr<OpenedShard> held, OpeningKey key,
+      std::shared_ptr<OwnerStream> owner, std::shared_ptr<bool> served) {
+    auto current = [&] {
+      auto found = held->owners.find(key);
+      return *served && owner && !held->draining && found != held->owners.end() && found->second.lock() == owner;
+    };
+    KJ_REQUIRE(current(), "obsolete owner eviction");
+    owner->stop();
+    co_await owner->drain();
+    KJ_REQUIRE(current(), "owner changed during eviction");
+    *served = false;
+    held->owners.erase(key);
+  }
 
   OpenedShard(const TermRecord& winner, uint32_t shards)
       : winner(winner), term{WRITE_GENERATION, winner.number}, cuts(winner.shard, shards, term) {}
@@ -100,6 +161,7 @@ struct OpenedShard {
 
 void NodeControl::releaseOpenings() {
   for (auto& [_, held]: openings) {
+    held->stopOwners();
     held->cuts.release();
     dispatch.release(held->winner.shard, held->term);
   }
@@ -136,7 +198,11 @@ std::shared_ptr<NodePartners> NodePartners::bind(NodeGrant& grant, BucketMembers
   KJ_REQUIRE(grant.live() && it != grant.node->openings.end() && claim.revocations && claim.fenced && streams,
       "incomplete partner binding");
   auto held = it->second;
-  auto refresh = links.bind(grant.record.shards, std::move(streams));
+  auto refresh = links.bind(grant.record.shards,
+      [held, retained = std::move(streams)](const PartnerLinks::Refresh::Visit& visit) {
+    held->visit(visit);
+    retained(visit);
+  });
   KJ_REQUIRE(held->winner.owner == grant.local && held->winner == refresh.open &&
       !held->draining && held->partners.expired(), "unrelated or duplicate partner binding");
   auto result = std::shared_ptr<NodePartners>(new NodePartners(grant, held, members,
@@ -160,8 +226,9 @@ NodePartners::NodePartners(NodeGrant& source, std::shared_ptr<OpenedShard> open,
         KJ_REQUIRE(active(), "partner stop after release");
         // Close new opens and in-flight writer grants before stopping
         // confirmations. Keep the lease and answered cuts for publication.
-        held->draining = true;
-      }, [this](PartnerBlocker reason) { coverage.progress(original.number, reason); }),
+        held->stopOwners();
+      }, [this](PartnerBlocker reason) { coverage.progress(original.number, reason); },
+          [this] { return held->drainOwners(); }),
       coverage(original.shard, grant->record.shards, original.owner,
           [this](const TermRecord& old) { return !active() || store().fenced(old); },
           [this](const TermRecord&) {
@@ -246,6 +313,7 @@ kj::Promise<Takeover> NodePartners::change() {
     auto prior = held->term;
     held->cuts.partnersChanged(prior, term);
     held->pending.clear();
+    held->owners.clear();
     held->winner = std::move(next);
     held->term = term;
     held->draining = false;
@@ -270,6 +338,7 @@ void NodeGrant::rememberOpen(const TermRecord& proposal) {
 void NodeGrant::release(Term term) {
   auto it = node->openings.find({shard.namespaceId, shard.number});
   if (it != node->openings.end() && it->second->term == term && it->second->winner.owner == local) {
+    it->second->stopOwners();
     it->second->cuts.release();
     node->openings.erase(it);
   }
@@ -284,6 +353,7 @@ kj::Promise<void> NodeGrant::openDatabase(NodeOpen request) {
   KJ_REQUIRE(!held->draining && held->winner.owner == local && held->cuts.owns(request.db, request.term) &&
       request.slot->openAndLeased(request.term), "foreign or expired opening");
   OpeningKey key{request.db.object.objectId, request.db.number};
+  KJ_REQUIRE(!held->owners.contains(key), "owner requires eviction or recovery before reopen");
   auto& pending = held->pending[key];
   auto opening = pending.lock();
   if (!opening) {
@@ -358,13 +428,14 @@ kj::Promise<void> NodeGrant::recover(std::shared_ptr<OpenedShard> held, NodeOpen
     KJ_REQUIRE(!deleted && admitted(), "deleted during replay");
   }
   auto served = std::make_shared<bool>(false);
-  auto current = [served, weak = std::weak_ptr(node), grant = std::weak_ptr(held),
+  auto attachment = std::make_shared<Attachment>();
+  auto current = [served, attachment, weak = std::weak_ptr(node), grant = std::weak_ptr(held),
       slot = std::weak_ptr(request.slot), selected = *owner, local = local, eligible = eligible,
       shard = shard, db, term](bool admitting) {
     auto control = weak.lock();
     auto open = grant.lock();
     auto active = slot.lock();
-    return *served && control && open && (!admitting || !open->draining) && active &&
+    return *served && control && open && (!admitting || (!open->draining && attachment->accepts())) && active &&
         control->peers.ready(local) && eligible() &&
         open->cuts.owns(db, term) && active->openAndLeased(term) &&
         control->dispatch.alarm(selected, shard, term, db.object, selected.registration.tenantId);
@@ -372,15 +443,25 @@ kj::Promise<void> NodeGrant::recover(std::shared_ptr<OpenedShard> held, NodeOpen
   NodeImage image{staged, std::shared_ptr<ShardOpenings>(held, &held->cuts), *cut, held->winner,
       node->peers.bucket(), [current] { return current(true); }};
   image.facet = request.facet;
+  OpeningKey key{db.object.objectId, db.number};
+  image.ownsWriter = [attachment](SizeHistory& history, OwnerLog& log) {
+    auto stream = attachment->stream.lock();
+    return stream && &stream->sizes() == &history && &stream->owner() == &log;
+  };
+  image.evictOwner = [held, key, attachment, served] {
+    return OpenedShard::evict(held, key, attachment->stream.lock(), served);
+  };
   image.attachOwner = [access = std::shared_ptr<NodeGrant>(
       new NodeGrant(node, shard, local, objects, eligible, record)),
-      capture = std::weak_ptr(job), attached = std::make_shared<bool>(false), current, served,
-      staged, held, term, facet = request.facet](OwnerIO& io, NodeUploadBudget& budget,
+      capture = std::weak_ptr(job), attachment, current, served, slot = std::weak_ptr(request.slot),
+      staged, held, term, facet = request.facet](std::shared_ptr<OwnerIO> io, std::shared_ptr<NodeUploadBudget> budget,
           PendingLimits limits, UploadPolicy policy, PublicationHooks hooks) {
     auto opening = capture.lock();
-    KJ_REQUIRE(!*attached && !*served && opening && opening->current() && access->live() &&
-        !held->draining && held->cuts.owns(opening->db, term), "obsolete or duplicate owner attachment");
-    *attached = true;
+    auto local = slot.lock();
+    KJ_REQUIRE(attachment->preparing && !attachment->attempted && !*served && opening && opening->current() && access->live() &&
+        local && io && budget && !held->draining && held->cuts.owns(opening->db, term),
+        "obsolete or duplicate owner attachment");
+    attachment->attempted = true;
     // A partner change stops confirmations synchronously. Keep the old
     // owner's publication authority until its uploads have settled.
     auto authorized = [current] { return current(false); };
@@ -395,14 +476,28 @@ kj::Promise<void> NodeGrant::recover(std::shared_ptr<OpenedShard> held, NodeOpen
           co_await store.release(shard, term.number)) co_return false;
       co_return co_await store.latest(shard) == held->winner && authorized();
     };
-    return std::make_unique<OwnerStream>(staged->history, held->winner, facet, held->cuts,
-        access->objects, access->node->peers.bucket(), io, budget, limits, policy,
+    auto storage = std::make_shared<OwnerStorage>(OwnerStorage{std::move(local), std::move(io),
+        std::move(budget), nullptr});
+    storage->stream = std::make_unique<OwnerStream>(staged->history, held->winner, facet, held->cuts,
+        access->objects, access->node->peers.bucket(), *storage->disk, *storage->budget, limits, policy,
         std::move(hooks), staged->recovered, opening->directory.objects, std::move(authorized));
+    auto result = std::shared_ptr<OwnerStream>(storage, storage->stream.get());
+    attachment->stream = result;
+    return result;
   };
-  co_await request.prepare(std::move(image), job->directory.objects);
+  {
+    KJ_DEFER(attachment->preparing = false);
+    co_await request.prepare(std::move(image), job->directory.objects);
+  }
   KJ_REQUIRE(admitted(), "lost database while preparing local storage");
+  auto ownerStream = attachment->stream.lock();
+  KJ_REQUIRE(!attachment->attempted || ownerStream, "incomplete owner preparation");
   request.slot->save(verifiedPosition(staged->history));
   co_await boundary.serve(store, staged->history, admitted);
+  KJ_REQUIRE(admitted(), "lost authority while serving");
+  if (ownerStream) {
+    KJ_REQUIRE(held->owners.emplace(key, ownerStream).second, "duplicate live owner");
+  }
   *served = true;
 }
 

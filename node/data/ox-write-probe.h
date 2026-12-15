@@ -68,7 +68,7 @@ struct Delivery final: OwnerIO {
 // worker exchanges files in the case directory.
 struct GuardedWrite {
   GrowthAccount growth;
-  SizeHistory history;
+  SizeHistory& history;
   ObjectSize sizes;
   OwnerWrites writes;
   KernelWrite request{};
@@ -76,12 +76,14 @@ struct GuardedWrite {
   GuardedWrite(const VerifiedHistory& image, const FileKey& cut, ShardOpenings& holder,
       OwnerStream& stream, const UploadPolicy& policy, kj::WaitScope& wait,
       std::string tenant = "fixture", bool fileOffer = true)
-      : history(coldSize(image, cut, cut.file.term, 4096)),
+      : history(stream.sizes()),
         sizes(cut.database.object, cut.file.term, tenant, hooks(holder)),
         writes(history, sizes, growth, stream.owner(),
             PublicationPolicy(ltxBlockEncoder(policy.singleRequestBytes)),
             [](uint64_t frames) { return frames; },
             image.plan().through ? OwnerWrites::Image::RECORDED : OwnerWrites::Image::NEW_SQLITE_FILE) {
+    KJ_REQUIRE(history.current().database == cut.database && history.current().term == cut.file.term &&
+        history.current().through == image.plan().through);
     growth.bindNamespace(cut.database.object.namespaceId, tenant);
     sizes.prepare().wait(wait);
     // The complete inventory installs cold balances. Move only this

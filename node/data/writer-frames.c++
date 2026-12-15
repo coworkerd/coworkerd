@@ -13,7 +13,8 @@ kj::Promise<uint64_t> serveWriter(NodeImage image, ShipperOpen open, OwnerWrites
   KJ_REQUIRE(image.writerCurrent() && !*image.writerBound && image.holder->cutAnswered(db, term) &&
       open.db == db && image.facet == open.facet && base.database == db && base.term == term &&
       base.through == image.image->history.plan().through && writes.boundTo(history, sizes, owner) &&
-      writes.empty() && !writes.fenced(), "foreign or reused writer binding");
+      image.ownsWriter && image.ownsWriter(history, owner) && writes.empty() && !writes.fenced(),
+      "foreign or reused writer binding");
   *image.writerBound = true;
   WriterFrames receiver(std::move(open), writes, history, sizes, owner, image.writerCurrent);
   bool accepting = true;

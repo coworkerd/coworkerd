@@ -18,12 +18,14 @@ struct NodeImage {
   std::function<bool()> writerCurrent;
   std::shared_ptr<bool> writerBound = std::make_shared<bool>(false);
   std::optional<FacetName> facet = {};
-  // Called at most once in prepare. The node supplies the original
-  // listing, database, owner, bucket and live authority. The local I/O
-  // and node budget outlive the stream.
-  using Attach = std::function<std::unique_ptr<OwnerStream>(
-      OwnerIO&, NodeUploadBudget&, PendingLimits, UploadPolicy, PublicationHooks)>;
+  // Called at most once in prepare. Keep the returned owner until
+  // evictOwner completes or the shard settles it during a transition.
+  // Pin its I/O, budget and local slot across a suspended drain.
+  using Attach = std::function<std::shared_ptr<OwnerStream>(std::shared_ptr<OwnerIO>,
+      std::shared_ptr<NodeUploadBudget>, PendingLimits, UploadPolicy, PublicationHooks)>;
   Attach attachOwner = {};
+  std::function<kj::Promise<void>()> evictOwner = {};
+  std::function<bool(SizeHistory&, OwnerLog&)> ownsWriter = {};
 };
 
 // One local slot per database. Concurrent callers share its first open.
