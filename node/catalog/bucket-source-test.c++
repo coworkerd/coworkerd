@@ -1,4 +1,5 @@
 #include "bucket-source.h"
+#include "http-ingress.h"
 #include "live-catalog.h"
 
 #include <functional>
@@ -6,6 +7,7 @@
 
 template class coworkerd::catalog::BucketSource<coworkerd::ObjectStore>;
 template class coworkerd::catalog::LiveCatalog<coworkerd::ObjectStore>;
+template class coworkerd::catalog::HttpIngress<coworkerd::ObjectStore>;
 
 namespace {
 using namespace coworkerd;
@@ -172,13 +174,14 @@ struct Fixture {
     store.put(asset);
   }
   CodeObject add(std::string worker, std::string label, const CodeObject& directory,
-      bool assets = false, std::string main = "main.js") {
+      bool assets = false, std::string main = "main.js", std::string service = {}) {
     VersionDefinition version;
     version.versionId = label;
     version.compatibilityDate = "2025-01-01";
     version.mainModule = std::move(main);
     version.contentHash = directory.key.hash;
     version.assets = assets;
+    if (!service.empty()) version.bindings.push_back({"NEXT", std::move(service), "run"});
     if (assets) version.assetsNotFoundHandling = "none";
     auto code = definition(tenant.tenantId, worker, version);
     store.put(code);
@@ -772,6 +775,151 @@ void superseded(kj::WaitScope& wait) {
 }
 
 
+struct Gateway final: kj::HttpService {
+  kj::HttpHeaderTable table;
+  kj::TimerImpl timer{kj::origin<kj::TimePoint>()};
+  AssetStats stats;
+  HttpIngress<Store> ingress;
+  std::optional<AdmittedIngress> worker;
+  unsigned calls = 0;
+
+  explicit Gateway(Node& n): ingress(n.live, {7, 128}, {}, stats, timer, table) {}
+  kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
+      kj::AsyncInputStream&, Response& response) override {
+    auto admitted = co_await ingress.accept(method, url, headers, response, monotonicTimeMs() + 5000);
+    if (!admitted) co_return;
+    ++calls;
+    worker.emplace(std::move(*admitted));
+    response.send(204, "No Content", kj::HttpHeaders(table), uint64_t{0});
+  }
+  struct Reply {
+    unsigned status;
+    std::string bytes, delay, type;
+  };
+  Reply send(kj::WaitScope& wait, kj::StringPtr path, kj::HttpMethod method = kj::HttpMethod::GET) {
+    auto client = kj::newHttpClient(*this);
+    kj::HttpHeaders headers(table);
+    headers.setPtr(kj::HttpHeaderId::HOST, "SITE.TEST.:443");
+    auto message = client->request(method, path, headers, uint64_t{0});
+    auto result = message.response.wait(wait);
+    auto field = [&](kj::StringPtr name) { return AssetLayer::requestHeader(*result.headers, name).value_or(""); };
+    auto body = result.body->readAllBytes().wait(wait);
+    return {result.statusCode, std::string(body.asChars().begin(), body.size()),
+        field("retry-after"), field("content-type")};
+  }
+  void checkHead(kj::WaitScope& wait, unsigned expected) {
+    // The HTTP client discards a HEAD body. Check writes at the sender.
+    struct Head final: Response {
+      struct Sink final: kj::AsyncOutputStream {
+        kj::Promise<void> write(kj::ArrayPtr<const kj::byte>) override {
+          KJ_FAIL_REQUIRE("HEAD wrote bytes");
+        }
+        kj::Promise<void> write(kj::ArrayPtr<const kj::ArrayPtr<const kj::byte>>) override {
+          KJ_FAIL_REQUIRE("HEAD wrote chunks");
+        }
+        kj::Promise<void> whenWriteDisconnected() override { return kj::NEVER_DONE; }
+      };
+      unsigned status = 0;
+      kj::Own<kj::AsyncOutputStream> send(unsigned code, kj::StringPtr, const kj::HttpHeaders&,
+          kj::Maybe<uint64_t> size) override {
+        check(!status && KJ_REQUIRE_NONNULL(size) > 0, "wrong HEAD response length or duplicate response");
+        status = code;
+        return kj::heap<Sink>();
+      }
+      kj::Own<kj::WebSocket> acceptWebSocket(const kj::HttpHeaders&) override { KJ_UNREACHABLE; }
+    } head;
+    kj::HttpHeaders headers(table);
+    headers.setPtr(kj::HttpHeaderId::HOST, "site.test");
+    check(!ingress.accept(kj::HttpMethod::HEAD, "/asset", headers, head, monotonicTimeMs() + 5000).wait(wait) &&
+        head.status == expected, "unexpected HEAD admission");
+  }
+};
+
+void httpAdmission(kj::WaitScope& wait) {
+  Node n(wait, {2, 8, 100, 32, 2500, 10});
+  n.add("child", "child-v1", package("a", {{{"main.js", "esm", n.script.key.hash, n.script.bytes.size()}}, {}}));
+  n.add("site", "two", package("a", n.contents), true, "main.js", "a/child");
+  n.store.publish(n.tenant);
+  Gateway gateway(n);
+  auto asset = gateway.send(wait, "/asset?ignored");
+  check(asset.status == 200 && asset.type == "text/plain" && asset.bytes == n.asset.bytes &&
+      !gateway.calls, "asset bypassed approved package or dispatched a Worker");
+  auto before = n.store.reads;
+  auto head = gateway.send(wait, "/asset", kj::HttpMethod::HEAD);
+  check(head.status == 200 && head.bytes.empty() && !gateway.calls, "asset HEAD emitted a body");
+  gateway.checkHead(wait, 200);
+  auto miss = gateway.send(wait, "/other");
+  check(miss.status == 404 && miss.bytes.contains("ROUTE_NOT_FOUND") &&
+      miss.type == "application/json" && !gateway.calls, "route miss reached placement");
+  auto result = gateway.send(wait, "/asset/to-worker");
+  check(result.status == 204 && gateway.calls == 1 && before == n.store.reads, "unexpected Worker dispatch");
+  auto& held = gateway.worker.value();
+  auto& selection = held.selection;
+  check(selection.kind == DeploymentState::Selection::Kind::SELECTED && selection.workerId == "a/site" &&
+      selection.version->versionId == "two" && selection.pins->size() == 2 &&
+      selection.pins->at("a/site").definitionHash == selection.version->definitionHash &&
+      selection.pins->at("a/child").versionId == "child-v1" &&
+      held.execution.source.workers.at("a/site").limits.memoryMiB == 128, "incorrect prepared selection");
+
+  n.store.publish(active("b"));
+  check(held.placement && held.placement->requiredMiB(128, 0) == 128 &&
+      std::get<LookupError>(n.live.tenants().byId("b").wait(wait)) == LookupError::CACHE_FULL,
+      "placement did not retain its source");
+  held.placement.reset();
+  check(std::holds_alternative<Tenant>(n.live.tenants().byId("b").wait(wait)) &&
+      !n.live.consumers().current("a"), "completed placement pinned a resident slot");
+  IngressAssets reader(held);
+  auto directory = selection.version->contentHash;
+  check(!reader.readAssetIndex(n.script.key.hash, 0).wait(wait).index &&
+      reader.readAssetIndex(directory, 0).wait(wait).index->bytes == 2 * n.asset.bytes.size() &&
+      !reader.readAssetBytes(n.script.key.hash, 0).wait(wait).reason.empty() &&
+      reader.readAssetBytes(n.asset.key.hash, 0).wait(wait).bytes == n.asset.bytes,
+      "asset access escaped its selected package or was lost on eviction");
+
+  Node empty(wait, {3, 4, 100, 0, 2500, 10});
+  Gateway limited(empty);
+  auto denied = limited.send(wait, "/asset");
+  check(denied.status == 503 && denied.delay == "3" && denied.bytes.contains("MISS_LIMIT") &&
+      denied.bytes.contains("\"dispatched\":false") && !limited.calls, "cold refusal not sent");
+  auto deniedHead = limited.send(wait, "/asset", kj::HttpMethod::HEAD);
+  check(deniedHead.status == 503 && deniedHead.delay == "3" && deniedHead.bytes.empty(), "refused HEAD body");
+  limited.checkHead(wait, 503);
+
+  for (bool policy: {false, true}) {
+    Node invalid(wait);
+    if (policy) invalid.tenant.outbound = TenantOutbound{"b/missing"};
+    else invalid.add("site", "broken", package("a", invalid.contents), true, "main.js", "a/missing");
+    invalid.store.publish(invalid.tenant);
+    Gateway refuse(invalid);
+    auto error = refuse.send(wait, "/asset");
+    check(error.status == 503 && error.bytes.contains("WORKER_INVALID") &&
+        error.bytes.contains("\"retryable\":false") && !refuse.calls &&
+        !refuse.stats.counters("a/site", AssetStats::Source::INGRESS).requests,
+        "invalid binding or required policy reached asset service");
+  }
+
+  Node pair(wait, {3, 8, 100, 32, 2500, 10});
+  pair.tenant.outbound = TenantOutbound{"b/policy"};
+  pair.store.publish(pair.tenant);
+  Fixture provider("b");
+  provider.add("policy", "policy-v1", package("b", provider.contents));
+  pair.store.data.merge(provider.store.data);
+  pair.store.publish(provider.tenant);
+  pair.store.publish(active("c"));
+  Gateway policy(pair);
+  check(policy.send(wait, "/asset/to-worker").status == 204 && policy.calls == 1, "policy placement");
+  auto& pending = policy.worker.value();
+  check(pending.execution.outbound && pending.execution.outbound->workers.contains("b/policy") &&
+      !pending.selection.pins->contains("b/policy") &&
+      std::get<LookupError>(pair.live.tenants().byId("c").wait(wait)) == LookupError::CACHE_FULL,
+      "missing provider pin or exposed policy as source binding");
+  pending.placement.reset();
+  check(std::holds_alternative<Tenant>(pair.live.tenants().byId("c").wait(wait)) &&
+      pending.request.views().outbound.value()->manifest.tenantId == "b" &&
+      pending.execution.outbound->definition("b/policy").versionId == "policy-v1",
+      "release discarded the admitted policy");
+}
+
 void residentContent(kj::WaitScope& wait) {
   Fixture f;
   f.store.publish(active("default"));
@@ -814,5 +962,6 @@ int main() {
   contraryEvidence(wait);
   stalledDelivery(wait);
   superseded(wait);
+  httpAdmission(wait);
   residentContent(wait);
 }
