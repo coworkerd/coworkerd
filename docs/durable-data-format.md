@@ -102,6 +102,8 @@ Reading needs only a listing of the database's directory.
 These seven rules are the whole meaning of the format. Who wrote a file, when, and through how many merges is of no concern to a reader.
 
 The rules are applied to one state of the directory, and a listing in pages is not one moment. An owner's read is settled by its own cut marker (6.5). A reader that holds no term of the database, such as a restore or a tool, reads from a listing only when a second listing, started after the first ended, shows the same names, and lists again otherwise.
+Compare the names across the two complete listings. Page boundaries may
+differ. Restore also checks validators and modification times (section 4.2).
 
 ## 4. Writing
 
@@ -185,7 +187,7 @@ count intact even if it precedes acceptance. Fill any missing slots under 6.3.
   coverage as it arrives. Neither waits for the deletion lookup. Keep the stream closed
   and retain every uncovered charge until its own obligation is resolved.
 - Uploading is not on this path. Once an upload is in the bucket, the owner tells the partners "uploaded up to here" and they drop that part. An owner that has the store's answer for a file holding a commit, while its epoch has not expired (6.5), counts that commit as confirmed as well. A file that reaches the bucket after its owner was replaced confirms nothing: the commits a successor's listing reaches when it opens the database are the history it continues, and its cut marker decides about a file that arrives after that (6.5). Before a commit that sets an alarm first reaches the bucket in any file, its hint is in the bucket (section 11). A partner uploading on its own first writes a hint due at once for each object whose own database it uploads commits of. A partner remembers which databases it holds or uploaded commits of in a term until the notice covers them or a later term of the shard is open.
-- A partner that does not get this notice for 3 upload intervals (90 seconds) uploads what it holds itself: in small logs that each fit one request, under the name the records' term gives, created only if absent, and "exists already" counts as success. A partner whose disk is full takes no more records and uploads at once. Partners never merge, never write snapshots and never delete from the bucket.
+- A partner that does not get this notice for 3 upload intervals (90 seconds) uploads the records it still owes (section 6.3) in small logs that each fit one request, under the name the records' term gives, created only if absent, and "exists already" counts as success. A partner whose disk is full takes no more records and uploads at once. Partners never merge, never write snapshots and never delete from the bucket.
 - The logs of a database go up in order, whoever uploads them: a log is created only after the create of the one before it has succeeded, or after the uploader was told that everything before it is in the bucket. So the bucket never holds a commit of a term without the commits before it, and an upload that stopped half-way leaves no gap for a reader to meet (section 3, rule 6).
   A notice that the prefix is in the bucket gives no page size. Whenever
   a partner owes an upload and cannot verify the predecessor's page size
@@ -359,9 +361,11 @@ The directory decides which files may be removed. The shard's latest term decide
 
 A holder answering `finish`, releasing a term or changing partners
 first settles admitted work and publishes the records it owes for every live
-database. For a permanently deleted facet, verify the permanent mark for
-that exact number and finish durable settlement under section 4.1 instead. This
-applies also to a returning sole holder. A pending deletion request or an empty
+database. A returning partner may settle a superseded record locally under
+section 6.3 once a later term is open. For a permanently deleted facet,
+verify the permanent mark for that exact number and finish durable
+settlement under section 4.1 instead. The deletion check also applies
+to a returning sole holder. A pending deletion request or an empty
 directory cannot discharge the obligation. A new facet with the same name has a
 different number. Settlement alone proves neither publication nor a vote.
 
@@ -440,11 +444,42 @@ alone does not qualify. Section 6.4 covers the protected owner's return.
 6. Then it confirms its locator (section 11) and creates "open" for its own term. If that create finds "void", a newer successor has replaced it, and it steps back.
 7. Open a database only when a request or an alarm needs it. Verify its history and establish its cut (6.5) before serving. The size check in 4.1 may establish a sibling's cut without opening it for service. Takeover itself scans no object's facets.
 
-The same check applies to every upload a partner owes, including those
-under sections 4.1 and 6.4. If the partner can prove the same record was
-published, it settles that record without another PUT. Otherwise, if the
-record has a predecessor whose page size the partner cannot verify locally,
-it reads that database as a non-owner under section 3. Obtain two successive
+**Superseded records.** Once a later term of the shard is open, a returning
+partner may settle an old record locally if a non-owner read of that database
+under section 3 proves that the record can no longer affect replay.
+Require one of the following proofs.
+
+- A higher-term cut on the selected chain starts at or before the record.
+- A verified, eligible higher-term snapshot on the selected chain covers
+  the record's position.
+- The record lies after the end of a verified higher-term snapshot that
+  counts under section 3, rule 4. The snapshot's line excludes the old
+  record even if replay starts from another snapshot.
+
+A later term alone, a cut outside the chain, a matching commit number
+or a missing file is insufficient.
+
+For example, term T has three partners and requires two confirmations.
+Only partner P holds unpublished commits 2 and 3, without the page size
+at 1. The other two partners complete the handover. The successor opens
+term U, cuts at 2, writes a different commit 2 and takes a snapshot
+through 2. The selected cut excludes both old records. After retention,
+the files ending at 1 and the cut are pruned. P returns, verifies U's
+snapshot, persists settlement for T's 2, reclaims it and restarts.
+The snapshot covers position 2 and its line excludes T's 3. After
+repeating the read, P can settle 3 without reconstructing 1, publishing
+either old record or waiting for U to write again.
+
+Persist the settlement for that database, term and position locally before
+reclaiming the record. This creates no bucket object, proves no publication
+of the old record, advances no upload acknowledgement and supplies no
+`finish` vote. All other departure duties still apply (section 6.4).
+
+**Outstanding uploads.** For every record a partner still owes, including
+under sections 4.1 and 6.4, proof that the same record was published lets
+the partner settle it without another PUT. Otherwise, if the record has a
+predecessor whose page size the partner cannot verify locally, it reads
+that database as a non-owner under section 3. Obtain two successive
 complete listings with the same names. Verify the eligible chain through
 the exact predecessor, including its checksum, and take the page size from
 the verified image ending there. While that evidence is missing or
@@ -468,6 +503,11 @@ clears no node directory. If a step stops halfway, the next successor starts at 
 with a newer term. A partner repeats its answer from its records. A database stays
 on that list until the owner's notice covers it or a later term of the shard is open
 (4.1). A successor that stops after step 6 leaves its hints for the next owner.
+
+If publication of the same commit is proven while a partner checks its
+predecessor, a late read cannot trigger a second upload or shorten the
+time the database stays in the answer. If namespace deletion is proven
+instead, reclaim the records without a vote under section 10.
 
 Asking one term's partners suffices because section 6.1 carries the publication
 obligation for every live database through each handover. For a permanently deleted
@@ -574,6 +614,11 @@ recovery. Departure need not wait for removal of the registration.
 
 A node leaving for good first closes admission to partner appends for all shards. Admission stays closed across restarts. It settles every append it already admitted, then meets section 6.1 for every live namespace, including records held for other owners. For a deleted namespace it completes local reclamation instead (section 10). Only after this work and the releases for its live shards does it create the retirement record. It keeps admission closed even if the reply is lost.
 
+When a departing partner notifies an owner, a delayed reply must not
+hold up recovery of a missing predecessor page size (section 6.3).
+The partner can start that read while the reply is pending. Retirement
+still waits for settlement.
+
 For an unreachable node the operator first prevents the node from running or restarting under that id, then waits for all its membership leases to expire (6.5). The exclusion stays in force through any uncertain outcome, until retirement is durable and startup rejects the id. Without that guarantee the successor keeps waiting. The loss of data described in 6.3 remains possible.
 
 Not letting go on restart means that the node's databases are unavailable for the length of the restart, and in exchange nothing is downloaded again and ownership does not move at every upgrade. This is policy, not format.
@@ -642,8 +687,9 @@ covered prefix. Coverage alone supplies no page size. If the first commit
 of the batch has a predecessor, verify the predecessor's page size before
 publishing the log. Recover missing local evidence under section 6.3.
 Withhold the upload while that evidence is missing or conflicting, even
-when the pre-apply checksum matches. The usual rules for settling records on
-proof of coverage or namespace deletion still apply.
+when the pre-apply checksum matches. A partner can still settle a published
+or superseded record under section 6.3 or reclaim it after namespace
+deletion under section 10.
 
 For example, after a commit with 4 KiB pages, a commit with two 8 KiB
 pages in its final image starts a new small log. It must supply both
@@ -740,8 +786,10 @@ Local files; the protocol and the tail log between owner and partners, which onl
   limits or request limits, establish this for all outstanding records and all writes admitted through
   the switch, including flushes still in flight. Otherwise stop admission, settle those writes
   and upload them before switching. If recovery cannot produce a fitting encoding, keep the
-  record. For a live database a partner cannot answer `finish` until it has proof of publication. Confirmed
-  namespace deletion requires local settlement under section 10 and gives no such proof.
+  record. For a live database a partner needs proof of publication for every
+  record it still owes before answering `finish`. Local settlement of a
+  superseded record under section 6.3 supplies no vote. Confirmed namespace
+  deletion requires local settlement under section 10 and gives no such proof.
 - Every LTX file has a format version and flags in its header. The features a bucket uses are registered beside its marker, one object each (bucket-format.md, section 11).
 - A feature is of one of two kinds: a node that does not know it can work as before, or must stop. A node checks at start and does not start on an unknown feature of the second kind. Every member states the features it knows in its membership record; whoever registers a new feature first checks that all members know it; a node reads the registered features again whenever it creates a term.
 - Install readers throughout the cluster before registering a feature. The writer follows
