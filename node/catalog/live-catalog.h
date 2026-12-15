@@ -26,6 +26,24 @@ inline CatalogLimits defaultCatalogLimits(uint64_t recheckMs, uint64_t maxTenant
   return {maxTenants, 512, windowMs, maxTenants, windowMs, recheckMs};
 }
 
+// The drainer owns one rate window and one history per tenant. Never
+// reset its last valid limits on eviction, withdrawal or a failed read.
+// Enqueue a change on CONTROL before any call can use the new view.
+struct ConsoleQuotas {
+  uint64_t totalBufferBytes;
+  std::function<void(const std::string&, uint64_t, uint64_t)> enqueue;
+
+  void installed(const state::Manifest& current, const RuntimeTicket& previous) const {
+    const auto& next = current.quotas;
+    if (next.logBufferBytes > totalBufferBytes) return;
+    if (previous) {
+      const auto& old = previous->revision->view()->manifest.quotas;
+      if (old.logLinesPerSecond == next.logLinesPerSecond && old.logBufferBytes == next.logBufferBytes) return;
+    }
+    enqueue(current.tenantId, next.logLinesPerSecond, next.logBufferBytes);
+  }
+};
+
 // One per node on the control loop. Supply the same checkedHeads result
 // to the catalog and the single change reader before loading default.
 // The caller owns the timer and cancels run() before draining on shutdown.
@@ -42,7 +60,7 @@ public:
   static kj::Promise<kj::Own<LiveCatalog>> open(Objects& objects, state::Bucket expected,
       state::MemberFeatures local, std::filesystem::path directory, uint64_t readBudget,
       CatalogLimits limits, std::string defaultHost, data::NamespaceRevocations& revoked,
-      DeploymentInvalidation& cache, TenantAccounting& ledger, Updates updates,
+      DeploymentInvalidation& cache, TenantAccounting& ledger, Updates updates, ConsoleQuotas quotas,
       const kj::MonotonicClock& clock = kj::systemPreciseMonotonicClock()) {
     auto markers = kj::heap<state::integration::SetupStore<Objects>>(objects);
     auto bucket = kj::heap<state::integration::NodeBucket>(
@@ -52,7 +70,7 @@ public:
     auto heads = co_await checkedHeads(*bucket, *changes);
     auto source = kj::heap<BucketSource<Objects>>(defaultHost, objects, readBudget, clock);
     auto live = kj::heap<LiveCatalog>(*bucket, *source, limits, std::move(defaultHost),
-        *changes, std::move(heads), revoked, cache, ledger, std::move(updates));
+        *changes, std::move(heads), revoked, cache, ledger, std::move(updates), std::move(quotas));
     co_await live->start();
     co_return live.attach(kj::mv(source), kj::mv(changes), kj::mv(listing), kj::mv(bucket), kj::mv(markers));
   }
@@ -68,9 +86,9 @@ public:
   LiveCatalog(state::integration::NodeBucket& bucket, BucketSource<Objects>& source,
       CatalogLimits limits, std::string defaultHost,
       state::ChangeStore& changes, state::Cursor heads, data::NamespaceRevocations& revoked,
-      DeploymentInvalidation& cache, TenantAccounting& ledger, Updates updates)
+      DeploymentInvalidation& cache, TenantAccounting& ledger, Updates updates, ConsoleQuotas quotas)
       : bucket(bucket), source(source), limits(limits), defaultHost(std::move(defaultHost)), cache(cache),
-        ledger(ledger), updates(std::move(updates)), progress(heads),
+        ledger(ledger), updates(std::move(updates)), quotas(std::move(quotas)), progress(heads),
         catalog(source, limits, this->defaultHost, source.contentGraph(), this),
         binding(source, catalog, revoked), dependencies(catalog),
         availability([this](Tenant selected) { return dependencies.resolve(std::move(selected)); },
@@ -79,6 +97,7 @@ public:
         nodes(bucket.checked(), [this](state::NodeRegistration id) { return this->source.nodeFeatures(std::move(id)); },
             [this] { return running(); }, [this] { invalidBucket(); }) {
     KJ_REQUIRE(bool(this->updates), "missing runtime update queue");
+    KJ_REQUIRE(this->quotas.totalBufferBytes >= 4096 && bool(this->quotas.enqueue), "missing log quota queue");
   }
   KJ_DISALLOW_COPY_AND_MOVE(LiveCatalog);
 
@@ -430,6 +449,7 @@ private:
   DeploymentInvalidation& cache;
   TenantAccounting& ledger;
   Updates updates;
+  ConsoleQuotas quotas;
   DeploymentProgress progress;
   TenantCatalog catalog;
   typename BucketSource<Objects>::NamespaceBinding binding;
@@ -564,7 +584,10 @@ private:
     auto callers = dependencies.dependents(id);
     auto previous = runtime.current(id);
     auto work = runtime.publish(view, callers);
-    if (previous && !work.empty()) secrets.replaced(previous->revision->view()->manifest, view->manifest);
+    if (!work.empty()) {
+      quotas.installed(view->manifest, previous);
+      if (previous) secrets.replaced(previous->revision->view()->manifest, view->manifest);
+    }
     availability.refreshFinished({id, serial}, RefreshOutcome::VERIFIED);
     if (!work.empty()) updates(std::move(work));
     if (!callers.empty()) {

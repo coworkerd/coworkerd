@@ -550,6 +550,8 @@ struct Node: Fixture {
   integration::NodeBucket bucket{markers, stack.proposal, stack.local, stack.directory};
   data::NamespaceRevocations revoked;
   std::vector<std::string> installed;
+  using Quota = std::tuple<std::string, uint64_t, uint64_t>;
+  std::vector<Quota> quotas;
   LiveCatalog<Store> live;
   const std::string host = "site.test", hint = key(HostnameKey{host, {}});
   explicit Node(kj::WaitScope& wait, CatalogLimits limits = {4, 8, 100, 100, 2500, 10})
@@ -558,7 +560,7 @@ struct Node: Fixture {
             revoked, feed, stack.ledger,
             [this](auto work) {
     for (auto& item: work) installed.push_back(item->revision->view()->manifest.tenantId);
-  }) {
+  }, {1 << 20, [this](auto id, auto lines, auto bytes) { quotas.emplace_back(id, lines, bytes); }}) {
     store.publish(active("default"));
     withAssets();
     add("site", "one", package("a", contents), true);
@@ -740,7 +742,7 @@ void stoppedStartup(kj::WaitScope& wait) {
           std::move(heads), revoked, feed, stack.ledger, [&](auto) {
         // Stop after default was installed, just before start() resumes.
         if (step == 4) bucket.stop();
-      });
+      }, {1 << 20, [](auto, auto, auto) {}});
       check(step != 1, "constructed a catalog after a stop");
       if (step == 2) live.invalidBucket();
       if (step == 3) store.beforeGet = [&](const std::string&) { live.invalidBucket(); };
@@ -1653,13 +1655,13 @@ void openCatalog(kj::WaitScope& wait) {
   Stack stack(store, wait);
   Feed cache;
   data::NamespaceRevocations revoked;
-  std::vector<std::string> published;
+  std::vector<std::string> published, quotas;
   auto open = [&](uint64_t budget = ManifestLimits{}.encodedBytes) {
     return LiveCatalog<Store>::open(store, stack.proposal, stack.local, stack.directory,
         budget, defaultCatalogLimits(60000), "entry.test", revoked, cache,
         stack.ledger, [&](auto work) {
       for (auto& item: work) published.push_back(item->revision->view()->manifest.tenantId);
-    });
+    }, {1 << 20, [&](auto id, auto, auto) { quotas.push_back(id); }});
   };
   store.publish(active("default"));
   auto directory = package("a", f.contents);
@@ -1706,7 +1708,7 @@ void openCatalog(kj::WaitScope& wait) {
   auto live = open().wait(wait);
   store.beforeGet = {};
   auto through = [&] { return deploymentSummary(live->deployment(), 8, 0, {1, "digest"}).value().through; };
-  check(stack.savedId() == stack.proposal.clusterId && published == std::vector<std::string>{"default"} &&
+  check(stack.savedId() == stack.proposal.clusterId && quotas == published && published == std::vector<std::string>{"default"} &&
       !store.reads.contains(ordinary) && through() == Cursor{{cache.a, 7}} &&
       store.directories == std::vector<std::string>{featuresPrefix(), changesPrefix(),
           manifestsPrefix("default"), manifestsPrefix("default")}, "wrong catalog startup order or cursor");
@@ -1952,7 +1954,8 @@ void restartBurst(int argc, char** argv) {
     store.reads.clear();
     store.directories.clear();
     auto opened = LiveCatalog<Store>::open(store, stack.proposal, stack.local, stack.directory,
-        ManifestLimits{}.encodedBytes, limits, "entry.test", revoked, cache, stack.ledger, [](auto) {}, clock).wait(wait);
+        ManifestLimits{}.encodedBytes, limits, "entry.test", revoked, cache, stack.ledger, [](auto) {},
+        {1 << 20, [](auto, auto, auto) {}}, clock).wait(wait);
     auto& live = *opened;
     check(store.directories == std::vector<std::string>{featuresPrefix(), changesPrefix(),
         manifestsPrefix("default"), manifestsPrefix("default")}, "eager or unchecked restart");
@@ -2402,6 +2405,43 @@ void bindingSources(kj::WaitScope& wait) {
     owner.join();
     if (error) std::rethrow_exception(error);
   }
+}
+
+void consoleQuotas(kj::WaitScope& wait) {
+  Node n(wait, {2, 8, 100, 32, 2500, 10});
+  std::vector<Node::Quota> expected{{"default", 100, 1 << 20}};
+  check(n.quotas == expected, "quotas before cold load");
+  auto load = [&](std::string id) {
+    check(std::holds_alternative<Tenant>(n.live.tenants().byId(id).wait(wait)), "missing tenant");
+  };
+  auto edit = [&](uint64_t lines, uint64_t bytes) {
+    n.tenant.quotas.logLinesPerSecond = lines;
+    n.tenant.quotas.logBufferBytes = bytes;
+    ++n.tenant.revision;
+    ++n.tenant.computation[0];
+    n.store.publish(n.tenant);
+    n.live.poll(8, false, true).wait(wait);
+    n.live.drain().wait(wait);
+  };
+  load("a");
+  expected.emplace_back("a", 100, 1 << 20);
+  check(n.quotas == expected, "missing first quota");
+  edit(2, 8192);
+  edit(5, 8192);
+  edit(5, 4096);
+  edit(5, 4096);
+  edit(7, (1 << 20) + 1);
+  expected.insert(expected.end(), {{"a", 2, 8192}, {"a", 5, 8192}, {"a", 5, 4096}});
+  check(n.quotas == expected, "overrode valid quota or repeated unchanged quota");
+  n.store.publish(active("aa"));
+  load("aa");
+  expected.emplace_back("aa", 100, 1 << 20);
+  check(!n.live.consumers().current("a") && n.quotas == expected, "eviction reset log limits");
+  load("a");
+  check(n.quotas == expected, "reloading an oversized quota replaced valid limits");
+  edit(3, 1 << 20);
+  expected.emplace_back("a", 3, 1 << 20);
+  check(n.quotas == expected, "exact fit did not restore quota publication");
 }
 
 void deploymentStatus(kj::WaitScope& wait) {
@@ -3744,6 +3784,7 @@ int main(int argc, char** argv) {
   workerSources(wait);
   peerSources(wait);
   policySources(wait);
+  consoleQuotas(wait);
   deploymentStatus(wait);
   generationDemand();
   trialPlacement(wait);
