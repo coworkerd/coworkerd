@@ -103,6 +103,7 @@ test('a delayed release does not invalidate an earlier partner round', () => {
   checkOpening({ ...partial, answers: [] });
   assert.throws(() => checkOpening({ ...partial, asked: undefined }), /wrong finish term/);
   assert.throws(() => checkOpening({ ...partial, releaseSeenByOpen: false }), /uncovered/);
+  assert.throws(() => checkOpening({ ...opening, history: late.history }), /uncovered/);
   assert.throws(() => checkOpening({ ...partial, history: [old] }), /release disappeared/);
   assert.throws(() => checkOpening({ ...partial, bucket: new Set() }), /missing confirmed write/);
 });
@@ -133,7 +134,7 @@ test('require the sole holder and reject partner calls on a released term', () =
       assert.AssertionError);
   }
   for (const term of [sole, old]) {
-    const released = { ...alone, history: [{ ...term, released: true }] };
+    const released = { ...alone, history: [{ ...term, released: true }], releasedAtCheck: true };
     checkOpening(released);
     assert.throws(() => checkOpening({ ...released, bucket: new Set() }), /missing confirmed write/);
     assert.throws(() => checkOpening({ ...released, asked: 1 }), /unexpected partner round/);

@@ -38,8 +38,7 @@ export function checkOpening({ history, candidate, asked, answers, retired = [],
   const votes = new Set(retired);
   // A successor may observe the marker after asking but before OPEN.
   // Its mere presence in the final bucket does not prove that later read.
-  const skipRound = releasedAtCheck ?? old.released;
-  const released = skipRound || releaseSeenByOpen;
+  const released = releasedAtCheck || releaseSeenByOpen;
   if (released) assert.ok(old.released, 'release disappeared');
   if (returningHolder) {
     assert.equal(old.partners.length, 0);
@@ -51,7 +50,7 @@ export function checkOpening({ history, candidate, asked, answers, retired = [],
       votes.add(old.owner);
     }
   }
-  if (skipRound || !old.partners.length) {
+  if (releasedAtCheck || !old.partners.length) {
     assert.equal(asked, undefined, 'unexpected partner round');
     assert.equal(answers.length, 0, 'unexpected partner answer');
   } else {
