@@ -80,7 +80,10 @@ async function trace(kind, { rebuild = false, prefix = false, refusal = false, o
     async function createCut(database, key, start) {
       const stepId = step('cut-after', database);
       const gate = barriers.hold(stepId);
-      const answer = barriers.afterWrite(stepId, async () => ({ ...current, key, start }));
+      const answer = barriers.afterWrite(stepId, async () => {
+        barriers.observe(step('cut-before', database), { ...current, key, start });
+        return { ...current, key, start };
+      });
       await gate.reached;
       gate.release();
       barriers.observe(step('cut-answer', database), await answer);
@@ -163,10 +166,14 @@ test('process restart needs a fresh owner term, the restart window and a partner
   assert.throws(() => check(replace('partner-upload', { key: 'other' })), /unrelated upload/);
   assert.throws(() => check(replace('partner-upload', { term: 8n })), /wrong upload term/);
   for (const [before, after] of [['owner', 'restarting'], ['restarting', 'exit'], ['exit', 'start'],
-    ['start', 'term-open'], ['exit', 'partner-upload'], ['partner-upload', 'term-open']]) {
+    ['start', 'term-open'], ['partner-upload', 'term-open']]) {
     const sequence = events.find(e => e.step.operation === after).sequence;
     assert.throws(() => check(change(events, before, e => ({ ...e, sequence }))), /must precede/);
   }
+  const exit = events.find(e => e.step.operation === 'exit');
+  const upload = sequence => change(events, 'partner-upload', e => ({ ...e, sequence }));
+  check(upload(exit.sequence + 0.5));
+  assert.throws(() => check(upload(exit.sequence - 0.5)), /exit must precede partner-upload/);
   for (const op of ['restarting', 'exit', 'start', 'term-open']) {
     assert.throws(() => check(change(events, op, e => ({ ...e, step: { ...e.step, node: 'node-4' } }))),
       /different owner/);
@@ -238,6 +245,11 @@ test('matching image requires a cut, exact pages, next commit and no page downlo
   assert.throws(() => check(change(events, 'cut-answer', e => ({ ...e, sequence: 99 }))), /must precede/);
   assert.throws(() => check(replace('cut-answer', { start: 1n })), /cut boundary/);
   assert.throws(() => check(events.filter(e => e.action !== 'release')), /cut-after/);
+  assert.throws(() => check(change(events, 'cut-before', () => [])), /expected one cut-before/);
+  assert.throws(() => check(replace('cut-before', { key: 'sibling' })), /cut dispatch key/);
+  assert.throws(() => check(replace('cut-before', { start: 3n })), /cut dispatch start/);
+  assert.throws(() => check(change(events, 'cut-before', e => ({ ...e, sequence: 999 }))),
+    /cut-before must precede cut-after/);
   assert.throws(() => check(replace('cut-after', { key: 'sibling' })), /cut-create key/);
   assert.throws(() => check(replace('cut-answer', { key: 'sibling' })), /cut-answer key/);
   assert.throws(() => checkOpen(events, owner, { ...match, published: { ...match.published, files: [] } }),
@@ -482,6 +494,8 @@ test('alarm reads only the needed suffix, including every byte across overlappin
   const check = rows => checkOpen(rows, owner, { ...match, database: 'alarm', trigger: 'alarm', files: [base, suffix],
     published: { key: 'alarm-cut', term: 8n, start: 3n, files: [base, suffix] } });
   check(events);
+  assert.throws(() => check(change(events, 'listing', e =>
+    ({ ...e, detail: { ...e.detail, count: 1 } }))), /listing count/);
   const rebuilt = await trace('process', { prefix: true, rebuild: true, ok: false });
   check(rebuilt);
   for (const rows of [events, rebuilt]) {
@@ -706,6 +720,19 @@ test('a repeated gap fails while an empty directory starts at one', async () => 
     ]);
   }
   checkEmpty(twoPages({}));
+  const sent = events.find(e => e.step.position === 'empty' && e.step.operation === 'cut-before');
+  const unfinished = twoPages({}).map(e => e.step.position === 'empty/list/2' ?
+    { ...e, sequence: sent.sequence + 0.5 } : e);
+  assert.throws(() => checkEmpty(unfinished), /unfinished listing/);
+  function walk(tokens) {
+    return change(events, 'listing', e => e.detail.parent !== 'empty' ? e : tokens.map((next, i) => ({
+      ...e, step: { ...e.step, position: 'empty/list/' + (i + 1) }, sequence: e.sequence + i / tokens.length,
+      detail: { ...e.detail, cursor: tokens[i - 1] ?? '', next },
+    })));
+  }
+  checkEmpty(walk(['x', 'y', '']));
+  assert.throws(() => checkEmpty(walk(['x', 'x', ''])), /repeated listing token/);
+  assert.throws(() => checkEmpty(walk(['x', 'y', 'x', ''])), /repeated listing token/);
   assert.throws(() => checkEmpty(twoPages({}, 1)), /listing continuation/);
   // A second scan after the cut sees the marker. It cannot establish
   // emptiness, and must not invalidate the completed initial walk.

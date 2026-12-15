@@ -231,6 +231,7 @@ function checkListings(rows, first, until, expected) {
   const pages = rows.filter(e => e.step.operation === 'listing' && e.sequence < until.sequence);
   ordered(first, ...pages, until);
   const scans = [];
+  const tokens = new Set();
   let offset = 0, cursor = '', scan = [];
   for (const page of pages) {
     const detail = page.detail;
@@ -241,11 +242,16 @@ function checkListings(rows, first, until, expected) {
     assert.equal(detail.offset, offset, 'listing offset');
     assert.ok(Number.isSafeInteger(detail.count) && detail.count >= 0, 'listing count');
     assert.equal(typeof detail.next, 'string', 'listing continuation');
+    if (detail.next) {
+      assert.ok(!tokens.has(detail.next), 'repeated listing token');
+      tokens.add(detail.next);
+    }
     offset += detail.count;
     cursor = detail.next;
     scan.push(detail);
     if (!cursor) {
       scans.push({ count: offset, pages: scan });
+      tokens.clear();
       offset = 0;
       scan = [];
     }
@@ -288,17 +294,19 @@ export function checkOpen(events, owner, {
   assert.equal(client.step.attempt, first.step.attempt, 'unrelated client attempt');
   assert.ok(first.sequence > owner.sequence, 'opened before term');
   ordered(serve, commit);
-  // This fixture holds the completed create. Its receipt, release and
-  // acknowledgement must refer to the same cut in the independent listing.
+  // The name is binding at dispatch, before the held completion.
+  const sent = one(rows, 'cut-before');
   const create = events.filter(e => e.step.case === owner.caseName && e.step.position === database &&
     e.step.operation === 'cut-after' && e.step.node === owner.node && e.step.attempt === first.step.attempt);
   const held = one(create.filter(e => e.action === 'hold'), 'cut-after');
   const written = one(create.filter(e => e.action === 'reach'), 'cut-after');
   const reply = one(create.filter(e => e.action === 'release'), 'cut-after');
   ordered(held, written, reply, cut);
-  ordered(first, written);
+  ordered(first, sent, written);
   assert.ok(published.key);
   assert.equal(published.term, owner.term, 'published term');
+  assert.equal(sent.detail.key, published.key, 'cut dispatch key');
+  assert.equal(sent.detail.start, published.start, 'cut dispatch start');
   assert.equal(written.detail.key, published.key, 'cut-create key');
   assert.equal(written.detail.start, published.start, 'cut-create start');
   assert.equal(cut.detail.key, published.key, 'cut-answer key');
@@ -329,8 +337,10 @@ export function checkOpen(events, owner, {
   if (position?.through === 0n || !files.length) {
     assert.ok(!rows.some(e => e.step.operation === 'reopen-verified'), 'repair at zero');
   }
-  const [scan] = checkListings(rows, first, written, 1);
-  assert.equal(scan.count === 0, listed.length === 0, 'listing emptiness');
+  const [scan] = checkListings(rows, first, sent, 1);
+  // These controlled directories contain only the independently listed
+  // input files, including predecessors later excluded from replay.
+  assert.equal(scan.count, listed.length, 'listing count');
   const saved = checkSavedPosition(rows, cut, serve, history.positions.at(-1));
   const read = owner.kind === 'process' && checkPosition(rows, first, cursor, position);
   const file = files.find(f => f.last === position?.through);
