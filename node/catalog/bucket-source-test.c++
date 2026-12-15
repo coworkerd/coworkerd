@@ -499,6 +499,10 @@ struct Stack {
     std::error_code error;
     std::filesystem::remove_all(directory, error);
   }
+  std::string savedId() const {
+    std::ifstream in(directory / "cluster-id", std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(in), {});
+  }
   KJ_DISALLOW_COPY_AND_MOVE(Stack);
 };
 
@@ -543,10 +547,6 @@ void nodeIdentity(kj::WaitScope& wait) {
   Store objects;
   Stack stack(objects, wait);
   const auto pin = stack.directory / "cluster-id";
-  auto saved = [&] {
-    std::ifstream in(pin, std::ios::binary);
-    return std::string(std::istreambuf_iterator<char>(in), {});
-  };
   Feed changes;
   integration::SetupStore reader(objects);
   for (unsigned mismatch = 0; mismatch < 4; ++mismatch) {
@@ -586,15 +586,15 @@ void nodeIdentity(kj::WaitScope& wait) {
   };
   boot(objects, stack);
   boot(objects, stack);
-  check(saved() == stack.proposal.clusterId && changes.headReads == 2, "did not retain the directory binding");
+  check(stack.savedId() == stack.proposal.clusterId && changes.headReads == 2, "did not retain the directory binding");
   Store other;
   Stack second(other, wait);
   refusedBucket([&] { boot(other, second); });
-  check(saved() == stack.proposal.clusterId && changes.headReads == 2, "replaced another cluster's binding");
+  check(stack.savedId() == stack.proposal.clusterId && changes.headReads == 2, "replaced another cluster's binding");
   for (auto bytes: {std::string(), stack.proposal.clusterId.substr(0, 31), stack.proposal.clusterId + "0"}) {
     std::ofstream(pin, std::ios::binary) << bytes;
     refusedBucket([&] { boot(objects, stack); });
-    check(saved() == bytes && changes.headReads == 2, "adopted a corrupt cluster binding");
+    check(stack.savedId() == bytes && changes.headReads == 2, "adopted a corrupt cluster binding");
   }
   std::filesystem::remove(pin);
   auto outside = second.directory / "external";
@@ -1165,9 +1165,10 @@ void restartBurst(int argc, char** argv) {
   }
   check(ids.size() == 4 && ports.size() == ids.size() && ids.front() == "default", "wrong restart fixture");
   auto limits = defaultCatalogLimits(100, ids.size());
-  // Keep only bucket objects across restarts. A fixed clock prevents
-  // slow replies from silently giving the next request a new window.
+  // Each boot starts with the same bucket, proposal and identity file
+  // but no catalog. A fixed clock keeps slow replies in the same window.
   for (unsigned boot = 0; boot < 4; ++boot) {
+    if (boot) check(stack.savedId() == stack.proposal.clusterId, "lost the previous boot's cluster id");
     Source source(store);
     Feed feed;
     data::NamespaceRevocations revoked;
