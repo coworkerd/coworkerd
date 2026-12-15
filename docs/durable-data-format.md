@@ -840,7 +840,12 @@ transition whenever they encounter it.
 - Snapshots and logs are LTX files of one pinned version, byte for byte as its specification says. The pin, the specification's text and a set of reference files are in the repository as test cases, and files are read both ways with the reference implementation.
 - A file is a header (format version, flags, page size, number of pages, first and last commit number, time, pre-apply checksum), the pages (ascending by page number, one version per page, each compressed on its own), a page index and a trailer (post-apply checksum, file checksum).
 - A snapshot is an LTX file that starts at commit 1 and holds every page of the database except SQLite's lock page, which LTX leaves out. A large snapshot or merged log is one object. The owner completes a multipart upload with `If-None-Match: *`. A replay or a competing completion cannot replace an existing object (section 12).
-- After an uncertain completion or conflict the owner looks up the exact name. A conflict alone proves nothing. If the object is absent the owner discards the unfinished upload. It starts another only after the store confirms the discard or says it no longer knows the upload, and a fresh lookup still finds no object. Readers pin each range with `If-Match` and restart the file if the validator changes.
+- After an uncertain completion or conflict the owner looks up the exact name. A conflict alone proves nothing. If the object is absent the owner discards the unfinished upload. It starts another only after the store confirms the discard or says it no longer knows the upload, and a fresh lookup still finds no object.
+- Pin each range with `If-Match`. If the validator changes, discard the
+  staged bytes for that file, obtain fresh evidence and start again at
+  byte zero. Apply the retry limit separately to each file. If X changes
+  while being read and Y changes during replay, both get a restart.
+  Never publish an image or merge built from mixed versions of a file.
 - Every log carries the database checksums before and after it. They are computed in one place, by the owner, and travel with the records, so a partner packs the same small log without having the database. A database's first file starts at commit 1, and its pre-apply checksum is what the pinned specification prescribes for a file that starts there; this document adds no value of its own, and a reference file holds the case. The header's time is the wall-clock time of the file's last commit.
 - If the lookup after a conflict or a lost completion reply finds the exact file, that lookup establishes
   publication under section 4.1. The owner stops trying to complete its upload and, while its lease permits,
@@ -1102,8 +1107,11 @@ The four properties of [cluster state](cluster-state.md), section 1, and for thi
 - On a truncated multipart page, pass the returned key marker and upload id
   marker back together as an opaque cursor. Require a fresh, complete pair within the
   prefix. Follow it even on an empty page or when it differs from the last
-  upload on the page. Use the pair only for continuation. With pairs
-  P, Q, P, stop before using the page that repeats P. A successful scan must include
+  upload on the page. Use the pair only for continuation. Byte order
+  applies to the listed upload keys. The key in the next marker can move
+  backwards. For example, follow `(p/z, 1)` then `(p/a, 2)` on two empty
+  truncated pages under `p/`. With pairs P, Q, P, stop before using the
+  page that repeats P. A successful scan must include
   every later upload outstanding throughout, including another id for the
   same key and an upload for a later key. An omission fails acceptance.
 

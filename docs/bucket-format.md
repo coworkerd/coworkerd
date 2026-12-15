@@ -538,7 +538,10 @@ Thus once a node sees a later position, it can recover any gap before it from cu
   gone.
 - On detecting a gap, including a previously seen unread tail that has shrunk
   or disappeared, capture the positions to recover through and drop cached
-  hostname misses immediately. While recovery is pending, a hostname binding
+  hostname misses immediately, before waiting for any other writer's
+  refresh. If A's refresh is held when B's gap is detected, the next
+  lookup cannot use a miss cached before the gap, even if A later fails.
+  While recovery is pending, a hostname binding
   verified before the gap can serve only until its own next scheduled recheck.
   Contrary evidence ends it at once. A failed read never extends that deadline.
   From the deadline until a successful check, new requests for the hostname
