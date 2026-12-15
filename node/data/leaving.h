@@ -44,7 +44,9 @@ struct OwnedTermPage {
 class LeavingIO: public OwnerDrain {
 public:
   // OwnerDrain partner-change hooks (terms.h): departure IO implementations
-  // that only use stopConfirming()/uploadAll() inherit safe defaults unless overridden.
+  // that only use stopConfirming()/uploadAll() inherit safe defaults unless
+  // overridden. The default beginPartnerDrain() throws before stopping: a
+  // partner change needs the decision kept with the term's fence.
   std::optional<PartnerFence> partnerFence(const TermRecord&) const override;
   void beginPartnerDrain(const TermRecord&, PartnerFence) override;
   PartnerView refreshPartners(const TermRecord&, const PartnerView& decision) const override;
@@ -235,8 +237,9 @@ struct PartnerSwitchGuards {
   // Read-only bucket check confirming `termNumber` holds an OPEN start record (§6.1).
   std::function<kj::Promise<bool>(Shard, uint64_t termNumber)> isTermOpen;
   // Revalidates `nextTerm.partners` and `nextTerm.confirmations` against fresh
-  // bucket membership and reachability immediately before dispatching a new
-  // `createTerm(nextTerm)` after `uploadAll(oldTerm)` completes (§§4.1, 6.3).
+  // bucket membership, reachability and pending writes. Called right before
+  // a fresh fence, and again immediately before dispatching a new
+  // `createTerm(nextTerm)` after `uploadAll(oldTerm)` completes (§§4.1, 6.3, 6.4).
   std::function<kj::Promise<bool>(const TermRecord& nextTerm)> revalidateProposal;
   // Optional expected membership snapshot and synchronous partner recheck
   // forwarded to TermStore::createTerm() when guarded creates are used.

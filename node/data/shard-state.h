@@ -400,8 +400,10 @@ public:
   // Record a takeover outcome. Supports first-term OPEN (previous.number == 0,
   // lastOpen == 0, candidate >= 1) as well as subsequent terms. NAMESPACE_GONE
   // immediately cancels all shards of that namespace regardless of term number.
-  // UNCHANGED leaves the shard as it was. All other statuses require a
-  // positive candidate term number and recovered admission state.
+  // UNCHANGED leaves the shard as it was. DRAINING closes writes on an
+  // opened term below the candidate until that candidate opens. All other
+  // statuses require a positive candidate term number and recovered
+  // admission state.
   std::optional<WaitingShard> observeTakeover(const TermRecord& previous, const Takeover&);
   // Observe a first-term outcome without a previous open term (e.g. candidate 1, lastOpen 0).
   void observeFirstTerm(const Shard&, const Takeover&);

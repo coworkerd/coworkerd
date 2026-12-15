@@ -1579,6 +1579,14 @@ std::optional<WaitingShard> ShardWaitTracker::observeTakeover(
   // A partner change that is no longer needed wrote nothing. The old term
   // stays open and keeps serving (terms.h, changePartners).
   if (takeover.status == Takeover::UNCHANGED) return waitingFor(shard);
+  if (takeover.status == Takeover::DRAINING) {
+    // The owner fenced the old term and will propose this candidate again.
+    // Close writes, but leave the number free for the replacement to open.
+    // A result delayed past that opening is stale.
+    validatePreviousTerm(previous);
+    if (auto it = opened.find(shard); it != opened.end() && it->second < takeover.candidate) opened.erase(it);
+    return waitingFor(shard);
+  }
   if (takeover.status == Takeover::WAITING || previous.number > 0) {
     validatePreviousTerm(previous);
   } else {

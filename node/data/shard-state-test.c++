@@ -2058,6 +2058,38 @@ void testTrackerRulesAndLifecycle(kj::WaitScope& ws) {
         "first-term OPEN serves shard via observeFirstTerm");
   }
 
+  // Partner changes that wrote nothing (terms.h, changePartners).
+  {
+    // A delayed result of an older attempt keeps a newer wait and its answers.
+    const Shard waiting{NS1, 11};
+    auto tracker = makeRecoveredTracker("node-1", cleanDep, ws);
+    const auto term8 = makeTerm(waiting, 8, "node-1", 1, {"node-2", "node-3"}, 1);
+    (void)tracker.observeTakeover(term8, Takeover{Takeover::WAITING, 9, 8, 2, 0, {"node-2", "node-3"}});
+    check(tracker.recordPartnerAnswer(waiting, 9, "node-2", true), "first answer for candidate 9");
+    const auto term7 = makeTerm(waiting, 7, "node-1", 1, {"node-2", "node-3"}, 1);
+    for (auto status : {Takeover::UNCHANGED, Takeover::DRAINING}) {
+      auto wait = tracker.observeTakeover(term7, Takeover{status, 8, 7, 0, 0, {}});
+      check(wait && wait->candidate == 9 && wait->received == 1 &&
+          wait->missing == std::vector<std::string>{"node-3"} &&
+          tracker.checkRequest(waiting).action == ShardRequestAction::WAIT_ERROR,
+          "delayed partner change result dropped a newer wait");
+    }
+
+    // DRAINING closes writes on the opened term until the same candidate
+    // opens. A result delayed past that opening changes nothing.
+    const Shard draining{NS1, 12};
+    const auto term1 = makeTerm(draining, 1, "node-1", 1, {"node-2"}, 1);
+    tracker.observeFirstTerm(draining, Takeover{Takeover::OPEN, 1, 0, 0, 0, {}});
+    check(tracker.checkRequest(draining).writesAllowed, "first term did not open");
+    check(!tracker.observeTakeover(term1, Takeover{Takeover::DRAINING, 2, 1, 0, 0, {}}) &&
+        tracker.checkRequest(draining).action == ShardRequestAction::NOT_HELD &&
+        !tracker.checkRequest(draining).writesAllowed, "fenced term kept serving writes");
+    check(!tracker.observeTakeover(term1, Takeover{Takeover::OPEN, 2, 1, 0, 0, {}}) &&
+        tracker.checkRequest(draining).writesAllowed, "replacement at the same candidate did not open");
+    check(!tracker.observeTakeover(term1, Takeover{Takeover::DRAINING, 2, 1, 0, 0, {}}) &&
+        tracker.checkRequest(draining).action == ShardRequestAction::SERVE, "delayed DRAINING closed term 2");
+  }
+
   // Items 5, 16, 22
   {
     const Shard shard4{NS1, 5};
@@ -2126,6 +2158,9 @@ void testTrackerRulesAndLifecycle(kj::WaitScope& ws) {
     check(!tracker.observeTakeover(term7, Takeover{Takeover::UNCHANGED, 8, 7, 0, 0, {}}) &&
         tracker.checkRequest(s7).action == ShardRequestAction::SERVE && tracker.checkRequest(s7).writesAllowed,
         "an unneeded partner change closed opened term 7");
+    // Term 7 itself kept serving, not the uncreated term 8: replacing 7 closes it.
+    tracker.markReplaced(s7, 7);
+    check(tracker.checkRequest(s7).action == ShardRequestAction::NOT_HELD, "UNCHANGED served as term 8");
 
     const Shard sRep{NS1, 9};
     const auto prev8 = makeTerm(sRep, 8, "node-1", 1, {"node-2", "node-3"}, 1);

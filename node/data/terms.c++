@@ -680,9 +680,10 @@ kj::Promise<Takeover> changePartners(TermStore& store, OwnerDrain& owner, TermRe
     auto fence = owner.partnerFence(old);
     if (!fence && store.fenced(old)) co_return result;
     // The old term is still this owner's open, unreleased latest term.
-    // A plan that no longer asks for this proposal loses nothing.
+    // A plan that no longer asks for this proposal loses nothing, but a
+    // drain already begun keeps the old term fenced (§6.2).
     auto unchanged = [&] {
-      result.status = Takeover::UNCHANGED;
+      result.status = fence ? Takeover::DRAINING : Takeover::UNCHANGED;
       return result;
     };
     auto expected = planPartners(old, view, fence);

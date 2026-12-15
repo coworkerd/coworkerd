@@ -157,8 +157,8 @@ struct PartnerPage {
 // Supply the successor's term for its pre-OPEN hints, not the records' term.
 using DatabaseSink = std::function<kj::Promise<void>(Shard, Term successor, std::vector<Database>)>;
 struct Takeover {
-  // UNCHANGED comes only from changePartners(); see there.
-  enum Status { OPEN, WAITING, SUPERSEDED, INELIGIBLE, NAMESPACE_GONE, UNCHANGED };
+  // UNCHANGED and DRAINING come only from changePartners(); see there.
+  enum Status { OPEN, WAITING, SUPERSEDED, INELIGIBLE, NAMESPACE_GONE, UNCHANGED, DRAINING };
   Status status;
   uint64_t candidate, lastOpen;
   uint32_t required, received;
@@ -313,11 +313,13 @@ kj::Promise<Takeover> takeOver(TermStore&, TermPartners&, TermRecord next,
     std::optional<uint64_t> uploadedSoleTerm = {}, PartnerPolicy policy = {});
 // Stop confirmations, finish uploads, create precisely old+1, then OPEN.
 // No release is written. Losing either create means the owner steps back.
-// UNCHANGED: after its reads the plan no longer asks for this proposal,
-// for example because bucket coverage settled the pending writes. Nothing
+// After its reads the plan may no longer ask for this proposal, for
+// example because bucket coverage settled the pending writes. Nothing
 // was written and the old term is still the owner's open, unreleased
-// latest term. Plan again; while the old term is not fenced, keep
-// serving under it.
+// latest term. Plan again, then:
+// - UNCHANGED: no drain of the old term has begun. Keep serving under it.
+// - DRAINING: an earlier attempt of this owner fenced the old term. It
+//   stays fenced (§6.2), so writes wait until a replacement opens.
 kj::Promise<Takeover> changePartners(TermStore&, OwnerDrain&, TermRecord old, TermRecord next,
     PartnerView view);
 
