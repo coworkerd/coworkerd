@@ -2,11 +2,13 @@
 // bucket and the image directory. The node executable has no test channel.
 #include "open-image.h"
 #include "owner-stream.h"
+#include "owner-writes.h"
 #include "bucket-terms.h"
 #include "support.h"
 
 #include <kj/async-io.h>
 #include <iostream>
+#include <fstream>
 
 namespace {
 using namespace coworkerd;
@@ -93,6 +95,69 @@ struct Delivery final: OwnerIO {
   void uploaded(std::string, const Database&, Term, uint64_t) override { KJ_UNREACHABLE; }
 };
 
+// A guarded test starts the writer separately. Its synchronous WAL
+// callback waits for the exact admission-live receipt. Only the test
+// worker exchanges files in the case directory.
+struct GuardedWrite {
+  GrowthAccount growth;
+  SizeHistory history;
+  ObjectSize sizes;
+  OwnerWrites writes;
+  KernelWrite request{};
+
+  GuardedWrite(const VerifiedHistory& image, const FileKey& cut, ShardOpenings& holder,
+      OwnerStream& stream, const UploadPolicy& policy, kj::WaitScope& wait)
+      : history(coldSize(image, cut, cut.file.term, 4096)),
+        sizes(cut.database.object, cut.file.term, "fixture", hooks(holder)),
+        writes(history, sizes, growth, stream.owner(),
+            PublicationPolicy(ltxBlockEncoder(policy.singleRequestBytes)),
+            [](uint64_t frames) { return frames; }) {
+    growth.bindNamespace(cut.database.object.namespaceId, "fixture");
+    sizes.prepare().wait(wait);
+    // The complete inventory installs cold balances. Move only this
+    // database to the resident ledger before admitting the writer.
+    growth.reopenEvictedDatabase(cut.database, history.current().charge()->currentBytes);
+    auto& db = request.database;
+    auto& id = request.attempt;
+    std::ifstream in("next.offer");
+    in >> db.object.namespaceId >> db.object.objectId >> db.number >> id.open >> id.sequence
+       >> request.pageSize >> request.previousPageCount >> request.finalPageCount
+       >> request.firstFrame >> request.frameCount;
+    KJ_REQUIRE(bool(in) && db == cut.database, "foreign WAL proposal");
+  }
+
+  ObjectSizeHooks hooks(ShardOpenings& holder) {
+    ObjectSizeHooks h;
+    h.current = [this, &holder](auto&, Term term, auto) {
+      return holder.owns(history.current().database, term);
+    };
+    // This fixture provisions only the root and never creates facets.
+    h.facets = [](Object) -> kj::Promise<std::vector<Database>> { return std::vector<Database>{}; };
+    h.local = [this](auto&) { return std::vector{history.current()}; };
+    h.coldVersion = [this](auto& ns) { return growth.coldVersion(ns); };
+    h.install = [this](auto& object, auto, auto, auto charges) {
+      KJ_REQUIRE(charges.size() == 1 && charges.contains(0));
+      growth.loadVerifiedObject(object, {{0, charges.at(0).currentBytes}});
+    };
+    h.update = [this](auto& db, auto charge) {
+      return growth.databaseBytes(db) == charge.currentBytes;
+    };
+    return h;
+  }
+
+  void settle() {
+    enum class Outcome { COMMITTED, ROLLED_BACK, RECOVERY_REQUIRED };
+    std::ifstream in("next.result");
+    WriteAttempt id{};
+    std::string result;
+    in >> id.open >> id.sequence >> result;
+    KJ_REQUIRE(bool(in) && id == request.attempt, "wrong WAL settlement");
+    auto outcome = result == "committed" ? Outcome::COMMITTED :
+        result == "rolled-back" ? Outcome::ROLLED_BACK : Outcome::RECOVERY_REQUIRED;
+    KJ_REQUIRE(writes.settle(id, outcome) && outcome == Outcome::COMMITTED);
+  }
+};
+
 void run() {
   auto io = kj::setupAsyncIo();
   auto& wait = io.waitScope;
@@ -111,7 +176,7 @@ void run() {
   auto instance = line();
   Term epoch{WRITE_GENERATION, std::stoull(line())};
   auto action = line();
-  KJ_REQUIRE(action == "open" || action == "write");
+  KJ_REQUIRE(action == "open" || action == "write" || action == "guarded");
   ObjectStore objects(std::move(config), io.provider->getNetwork(), io.provider->getTimer());
   auto check = [&]() -> kj::Promise<void> {
     auto response = co_await objects.get(state::key(state::Marker::BUCKET));
@@ -138,6 +203,7 @@ void run() {
   // One process per isolated recovery worker. A delayed receipt can only
   // block this worker. The parent associates the channel with one attempt.
   unsigned next = 0;
+  std::optional<WriteAttempt> attempt;
   auto observe = [&](OpenEvent event) -> kj::Promise<void> {
     auto id = std::to_string(++next);
     std::cout << "{\"operation\":\"" << event.operation << "\",\"receiptId\":\"" << id
@@ -146,7 +212,12 @@ void run() {
               << jsonEscape(event.validator) << "\",\"offset\":\"" << event.offset
               << "\",\"size\":\"" << event.size << "\",\"through\":\"" << event.through
               << "\",\"preChecksum\":\"" << event.preChecksum << "\",\"postChecksum\":\""
-              << event.postChecksum << "\",\"pageSize\":" << event.pageSize << "}}"
+              << event.postChecksum << "\",\"pageSize\":" << event.pageSize;
+    if (attempt) {
+      std::cout << ",\"walOpen\":\"" << attempt->open << "\",\"walSequence\":\""
+                << attempt->sequence << "\"";
+    }
+    std::cout << "}}"
               << std::endl;
     KJ_REQUIRE(line() == id, "foreign test receipt");
     co_return;
@@ -157,7 +228,7 @@ void run() {
   auto nextImage = fs->getCurrent().replaceFile(kj::Path({"opened.sqlite"}), kj::WriteMode::CREATE);
   auto image = stageOpening(directory, db, boundary, objects, nextImage->get(), wait);
   local.save({epoch, image.plan().through, image.checksum()});
-  if (action == "write") {
+  if (action != "open") {
     auto record = terms.latest(shard).wait(wait);
     KJ_REQUIRE(record.has_value() && record->partners.empty() && !record->confirmations &&
         latest(epoch).wait(wait) && image.boundary());
@@ -182,12 +253,34 @@ void run() {
     OwnerStream stream(image, *record, {}, holder, objects, expected, delivery, *budget,
         defaultPendingLimits(1000), policy, std::move(hooks), std::move(recovered), directory.objects);
     boundary.serve(store, image).wait(wait);
+    std::optional<GuardedWrite> guard;
+    if (action == "guarded") {
+      auto cut = holder.answeredCut(db);
+      KJ_REQUIRE(cut.has_value());
+      guard.emplace(image, FileKey{db, *cut}, holder, stream, policy, wait);
+      attempt = guard->request.attempt;
+      boundary.emit({"admission-before"}).wait(wait);
+      KJ_REQUIRE(latest(epoch).wait(wait));
+      auto refused = guard->writes.propose(guard->request);
+      KJ_REQUIRE(!refused, "WAL admission refused");
+      boundary.emit({"admission-granted"}).wait(wait);
+      KJ_REQUIRE(latest(epoch).wait(wait) && guard->writes.live(*attempt));
+      boundary.emit({"admission-live"}).wait(wait);
+      guard->settle();
+      boundary.emit({"local-commit", {}, {}, 0, 0, guard->history.current().through}).wait(wait);
+    }
     auto frames = fs->getCurrent().openFile(kj::Path({"next.frames"}))->readAllBytes();
     CommitFrames payload{2000, prefix.pageSize,
         std::string(reinterpret_cast<const char*>(frames.begin()), frames.size())};
-    auto ticket = std::get<Ticket>(stream.owner().reserve(delivery.recordBytes(payload)));
+    auto ticket = guard
+        ? guard->writes.take(*attempt, guard->request.firstFrame, payload.pageSize, payload.frames)
+        : std::get<Ticket>(stream.owner().reserve(delivery.recordBytes(payload)));
     auto answer = stream.owner().append(std::move(ticket), std::move(payload), 1000).wait(wait);
     KJ_REQUIRE(answer == Confirmation::CONFIRMED);
+    if (guard) {
+      KJ_REQUIRE(guard->history.confirmed(db, epoch, delivery.number));
+      guard->sizes.sizeChanged(guard->history);
+    }
     boundary.emit({"confirmed", {}, {}, 0, 0, delivery.number}).wait(wait);
     FileKey file{db, {File::SMALL_LOG, delivery.number, delivery.number, epoch}};
     stream.publish(file, [&](OpenEvent event) { return boundary.emit(std::move(event)); }).wait(wait);

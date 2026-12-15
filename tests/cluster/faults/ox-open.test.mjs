@@ -29,11 +29,16 @@ let index = 0;
 const ops = ['first-open', 'cut-before', 'cut-after', 'cut-answer', 'read', 'serve'];
 if (mode === 'early') ops.splice(4, 0, 'commit');
 if (mode === 'unanswered') ops.splice(3, 1);
-if (input[10] === 'write') ops.push('commit', 'confirmed', 'small-log-before', 'small-log-after');
+if (input[10] === 'guarded') ops.push('admission-before', 'admission-granted', 'admission-live', 'local-commit');
+if (input[10] !== 'open') ops.push('commit', 'confirmed', 'small-log-before', 'small-log-after');
 if (mode === 'missing') ops.pop();
 for (const operation of ops) {
   const receiptId = String(++index);
   const detail = {instance:input[8],term:input[9],key:'cut',through:'3',etag:'"exact"',offset:'7',size:'19'};
+  if (index > 6 && input[10] === 'guarded') {
+    detail.walOpen = mode === 'stale' && operation === 'admission-live' ? '1' : '18446744073709551614';
+    detail.walSequence = mode === 'replaced' && operation === 'confirmed' ? '8' : '7';
+  }
   if (index === 3 && mode === 'late') detail.instance = 'old';
   if (index === 3 && mode === 'term') detail.term = '1';
   if (index === 3 && mode === 'other') detail.key = 'other';
@@ -98,6 +103,28 @@ test('the write attempt requires a complete publication response after service',
         assert.equal(rows.at(-4).detail.postChecksum, 2n);
         assert.equal(rows.at(-1).detail.number, 3n);
       }
+    });
+  }
+});
+
+test('guarded delivery stays bound to the original WAL open and proposal', async t => {
+  for (const mode of ['guarded', 'stale', 'replaced']) {
+    const { worker, options } = await fixture(t, mode);
+    await withBarriers(mode, async b => {
+      const run = oxOpen(worker, b, { ...options, write: 'guarded' });
+      if (mode !== 'guarded') {
+        await assert.rejects(run, /different WAL attempt/);
+        assert.ok(!b.events.some(e => e.step.operation === 'small-log-before'));
+        return;
+      }
+      await run;
+      const rows = b.events.filter(e => e.action === 'reach');
+      for (const event of rows.slice(-8)) {
+        assert.equal(event.detail.walOpen, 18446744073709551614n);
+        assert.equal(event.detail.walSequence, 7n);
+      }
+      assert.equal(rows.at(-5).step.operation, 'local-commit');
+      assert.equal(rows.at(-5).detail.number, 3n);
     });
   }
 });

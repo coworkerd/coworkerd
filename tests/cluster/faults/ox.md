@@ -44,6 +44,37 @@ image. Use a fresh directory and a new attempt to read back the published
 log and check the new SQL result. Keep frame bytes and bucket credentials
 out of the event trace. No test listener is installed in the node.
 
+### Live writer admission
+
+Pass `write: 'guarded'` for a live kernel process in the same isolated
+fixture. Use a fresh root with an answered cut immediately after its
+verified prefix. Hold `serve`, `admission-granted`, `admission-live`,
+`confirmed` and `small-log-before` on the original position and attempt.
+The worker and writer exchange the following files in the private case
+directory. Finish writing each file before releasing its corresponding hold.
+
+1. At the writer's synchronous check, copy the proposal with `KernelWrite::from`.
+   Write `next.offer` as whitespace-separated namespace id, object id, database
+   number, WAL open id, sequence, page size, previous and final page counts,
+   first frame and frame count. Release `serve`. The worker prepares its
+   root-only size account and reports `admission-before` before reserving.
+2. At `admission-granted`, return a reservation to the writer only for the
+   original `walOpen` and `walSequence`. When the kernel calls `checkLive`,
+   release this hold. Wait for `admission-live` before allowing the WAL write.
+   A release recorded in the bucket during the first hold prevents this grant.
+3. On settlement write `next.result` with the same open id and sequence
+   followed by `committed`, `rolled-back` or `recovery-required`. Only a
+   commit continues to delivery. Copy the shipper's actual WAL frames into
+   `next.frames`, then release `admission-live`. The worker reports
+   `local-commit` and transfers the original ticket into the owner log.
+4. Compare the local commit number, frame bytes and checksum with the
+   owner events. Acknowledge the original shipper request only after
+   `confirmed`. Independently control publication with `small-log-before`.
+
+The isolated test driver owns the writer process and its cleanup. The
+worker exits on refusal or uncertainty. Testing recovery of an uncertain
+reservation uses the longer-lived owner ledger in `data-owner-publication`.
+
 ## Inspecting names
 
 Build the test target `coworkerd-data-ox-keys`. Give `oxKeys(binary, names,

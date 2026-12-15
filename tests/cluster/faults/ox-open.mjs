@@ -12,10 +12,13 @@ export async function oxOpen(binary, barriers, {
   node, requestId, database, attempt, instance, term, directory, bucket, write = false,
 }) {
   assert.equal(database.number, 0, 'this probe opens a root');
+  assert.ok(write === true || write === false || write === 'guarded', 'unknown write mode');
+  const guarded = write === 'guarded';
   const work = { requestId, database };
   const parent = oxPosition(work);
   const input = [bucket.port, bucket.name, bucket.accessKey, bucket.secretKey, bucket.format,
-    bucket.clusterId, database.namespaceId, database.objectId, instance, term, write ? 'write' : 'open'];
+    bucket.clusterId, database.namespaceId, database.objectId, instance, term,
+    guarded ? 'guarded' : write ? 'write' : 'open'];
   assert.ok(input.every(v => v != null && String(v) && !/[\r\n\0]/.test(v)), 'invalid worker input');
   assert.ok(/^ox-[a-z0-9-]+$/.test(bucket.name), 'expected disposable bucket');
   const channel = oxReceiver(barriers, node);
@@ -31,7 +34,9 @@ export async function oxOpen(binary, barriers, {
     let sequence = 0;
     let served = false, answered = false, cut;
     const publication = ['commit', 'confirmed', 'small-log-before', 'small-log-after'];
-    const tail = write ? [...publication] : [];
+    const admission = ['admission-before', 'admission-granted', 'admission-live', 'local-commit'];
+    const tail = guarded ? [...admission, ...publication] : write ? [...publication] : [];
+    let wal;
     for await (const line of lines) {
       const { receiptId, operation, detail } = JSON.parse(line);
       assert.equal(receiptId, String(++sequence), 'out-of-order open event');
@@ -39,7 +44,7 @@ export async function oxOpen(binary, barriers, {
       assert.equal(detail.term, String(term), 'foreign term');
       if (sequence === 1) assert.equal(operation, 'first-open', 'missing open trigger');
       if (served) assert.equal(operation, tail.shift(), 'invalid post-open sequence');
-      else assert.ok(!publication.includes(operation), 'write before service');
+      else assert.ok(!publication.includes(operation) && !admission.includes(operation), 'write before service');
       if (operation === 'cut-before') cut = detail.key;
       if (operation === 'cut-after' || (operation === 'cut-answer' && cut)) {
         assert.equal(detail.key, cut, 'different cut');
@@ -50,6 +55,12 @@ export async function oxOpen(binary, barriers, {
       const position = part ? oxPosition({ ...work, part }) : parent;
       const step = barriers.step(node, operation, position, attempt);
       const value = { instance, term: BigInt(detail.term), key: detail.key };
+      if (guarded && served) {
+        const id = { walOpen: BigInt(detail.walOpen), walSequence: BigInt(detail.walSequence) };
+        if (operation === 'admission-before') wal = id;
+        assert.deepEqual(id, wal, 'different WAL attempt');
+        Object.assign(value, id);
+      }
       if (part) Object.assign(value, { parent, openAttempt: attempt });
       switch (operation) {
         case 'first-open': value.trigger = 'request'; break;
@@ -72,6 +83,13 @@ export async function oxOpen(binary, barriers, {
         case 'serve':
           value.through = BigInt(detail.through);
           served = true;
+          break;
+        case 'admission-before':
+        case 'admission-granted':
+        case 'admission-live':
+          break;
+        case 'local-commit':
+          value.number = BigInt(detail.through);
           break;
         case 'commit':
           value.preChecksum = BigInt(detail.preChecksum);
