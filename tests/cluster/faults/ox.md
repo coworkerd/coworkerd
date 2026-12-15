@@ -66,6 +66,32 @@ store or peer fixture. A delayed reply retains the original request identity.
 | `finish-page`, `hint`, `finish-answer` | Observe each page at PartnerRound.finishPage with partner, old term, candidate, cursor, next and database ids. Hold `hint-before` at the required root's due-now create inside the page sink. Observe the partner answer only after the last page and all its hint writes have completed. |
 | `listing`, `read` | Trace the ordinary recovery client's LIST pages and actual GET response ranges by key, ETag and half-open byte interval. Keep independent probe reads out of this trace. |
 
+## Receiving the first write after restart (#570)
+
+Use `oxRestart(barriers, { node, position, attempt, instance, term, openId,
+sameBoot })` once per controlled open. The fixture obtains `sameBoot` from
+the applied boot identities. Give `observe(step, detail, frames)` the
+producer's exact F0B step. Every observation carries the new instance,
+current term and openId. The helper normalizes 64-bit numbers to BigInt.
+For this single write the test holds one WAL generation.
+
+| Operation | Additional evidence |
+| --- | --- |
+| `position-read`, `position-saved` | recordedTerm, through, checksum, pageSize and frames from the durable position. Read it independently of the cold WAL scan. A plausible marker beyond it proves nothing. |
+| `checkpoint-request`, `backfill-complete` | walGeneration and the requested or actually backfilled frame count in frames. Report each at its own boundary. |
+| `reopen-verified` | ok from exclusive truncation and verification. Retain a failed outcome when falling back. |
+| `shipper-prepared` | source (local, bucket or empty), walGeneration and frames sampled after verification or rebuild. Local requires successful verification and the same boot. |
+| `wal-published` | walGeneration, request and SQLite's actual endFrame. Hold the file for an independent byte comparison. |
+| `commit` | walGeneration, request, number, pageSize, preChecksum and postChecksum. Pass the actual CommitFrames without the WAL header as the separate third argument. |
+| `confirmed` | walGeneration, request, number and the actual confirmation outcome. A position save cannot supply it. |
+
+The case calls `takeFrames(commitStep)` once on the same helper. Compare
+this disposable copy with the held WAL between the prepared cursor and the
+published end frame. The general trace contains no page bytes. Unclaimed
+bytes are cleared at teardown. The case captures the client result separately.
+Only a definite pre-commit refusal proves absence of a write. A timeout
+or NOT_CONFIRMED leaves the outcome uncertain.
+
 ## Planned producers for restart (#570)
 
 The test fixture will supply an opaque boot identity before the new node
@@ -94,6 +120,9 @@ cannot exercise the changed-boot branch. There is no production override.
   and report the chosen source and applied position. The case reads this
   disposable image separately for byte comparison. Keep raw pages out of
   general traces. Observe the next actual local commit separately.
+- Keep the confirmed seed independent of the last attempt. Probe the
+  complete directory again after the cut and late upload, before the next
+  write. Include files excluded from replay in that probe.
 
 The native [test replay reader](../../../node/data/test-bucket-replay.h)
 can check a staged image through the linked-cut planner. Each case retains

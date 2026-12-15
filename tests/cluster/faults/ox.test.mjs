@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { withBarriers } from './barriers.mjs';
-import { oxPosition, oxReceiver, oxShardPosition } from './ox.mjs';
+import { oxPosition, oxReceiver, oxRestart, oxShardPosition } from './ox.mjs';
 
 const database = { namespaceId: 'ns', objectId: 'obj', number: 7 };
 const shard = { namespaceId: 'ns', shard: 2, generation: 1, term: 18446744073709551615n };
@@ -91,4 +91,75 @@ test('teardown unblocks a held hint without sending a successful receipt', async
     await hold.reached;
   });
   assert.equal(await pending, null);
+});
+
+const processOpen = { instance: 'new', term: 8n, openId: 23n };
+const recorded = { ...processOpen, recordedTerm: 7n, through: 1n, checksum: 1n << 63n, frames: 2, pageSize: 512 };
+const prepared = { ...processOpen, source: 'local', frames: 2, walGeneration: 'first' };
+const write = { ...prepared, request: 5n, number: 2n, preChecksum: recorded.checksum, postChecksum: 9n, pageSize: 512 };
+
+function restart(b, sameBoot = true) {
+  const position = oxPosition(work);
+  const step = op => b.step('candidate', op, position, 1);
+  const probe = oxRestart(b, { node: 'candidate', position, attempt: 1, ...processOpen, sameBoot });
+  return { step, probe, record: (op, ...args) => probe.observe(step(op), ...args) };
+}
+
+test('restart isolates delivery from WAL publication, persistence and confirmation', async () => {
+  await withBarriers('ox-write', async b => {
+    const { step, probe, record } = restart(b);
+    const bytes = Buffer.alloc(536, 73);
+    assert.throws(() => record('reopen-verified', { ...processOpen, ok: true }), /unbound/);
+    record('position-read', recorded);
+    record('checkpoint-request', prepared);
+    assert.throws(() => record('shipper-prepared', prepared), /unverified/);
+    record('reopen-verified', { ...processOpen, ok: true });
+    assert.throws(() => record('commit', write, bytes), /unprepared/);
+    record('shipper-prepared', prepared);
+    record('wal-published', { ...write, endFrame: 3 });
+    for (const patch of [{ instance: 'old' }, { openId: 22n }, { term: 7n }, { request: 6n }, { walGeneration: 'next' }]) {
+      assert.throws(() => record('commit', { ...write, ...patch }, bytes), /wrong/);
+    }
+    for (const patch of [{ position: oxPosition({ ...work, database: { ...database, number: 8 } }) }, { attempt: 2 }]) {
+      assert.throws(() => probe.observe({ ...step('commit'), ...patch }, write, bytes), /foreign/);
+    }
+    assert.throws(() => record('commit', write), /missing/);
+    record('commit', { ...write, bytes }, bytes);
+    bytes.fill(0);
+    assert.throws(() => record('commit', write, bytes), /duplicate/);
+    record('position-saved', { ...recorded, recordedTerm: 8n, through: 2n, checksum: 9n, frames: 3 });
+    assert.deepEqual(b.events.map(e => e.step.operation), ['position-read', 'checkpoint-request',
+      'reopen-verified', 'shipper-prepared', 'wal-published', 'commit', 'position-saved']);
+    const delivery = b.events.at(-2);
+    const { source, frames, ...expected } = write;
+    assert.deepEqual(delivery.detail, expected);
+    assert.equal(b.events.at(-3).detail.endFrame, 3);
+    assert.throws(() => probe.takeFrames({ ...step('commit'), attempt: 2 }), /wrong delivery/);
+    assert.deepEqual(probe.takeFrames(delivery.step), Buffer.alloc(536, 73));
+    assert.throws(() => probe.takeFrames(delivery.step), /no pending/);
+    assert.throws(() => record('confirmed', { ...write, number: 1n, outcome: 'CONFIRMED' }), /wrong confirmation/);
+    record('confirmed', { ...write, outcome: 'NOT_CONFIRMED' });
+    assert.equal(b.events.at(-1).detail.outcome, 'NOT_CONFIRMED');
+    record('backfill-complete', { ...prepared, frames: 3 });
+    assert.equal(b.events.at(-1).detail.frames, 3);
+    assert.deepEqual(b.clientResults, []);
+  });
+});
+
+test('restart distinguishes failed verification and changed boot from verified reuse', async () => {
+  for (const sameBoot of [true, false]) {
+    let take;
+    await withBarriers('ox-rebuild', async b => {
+      const { step, probe, record } = restart(b, sameBoot);
+      record('position-read', recorded);
+      record('reopen-verified', { ...processOpen, ok: !sameBoot });
+      assert.throws(() => record('shipper-prepared', prepared), /unverified/);
+      record('shipper-prepared', { ...prepared, source: 'bucket', frames: 0 });
+      assert.equal(b.events.at(-1).detail.source, 'bucket');
+      assert.equal(b.events.at(-2).detail.ok, !sameBoot);
+      record('commit', write, Buffer.alloc(536, 12));
+      take = () => probe.takeFrames(step('commit'));
+    });
+    assert.throws(take, /no pending/);
+  }
 });

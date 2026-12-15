@@ -92,3 +92,95 @@ export function oxReceiver(barriers, node) {
     },
   };
 }
+
+// One controlled open and first write. The test transport sends the actual
+// CommitFrames separately from the scalar observation. The case owns the
+// independent WAL files and the comparison, even when an observation fails.
+export function oxRestart(barriers, { node, position, attempt, instance, term, openId, sameBoot }) {
+  const id = value => BigInt(u64(value));
+  const scope = { instance: label(instance), term: id(term), openId: id(openId) };
+  const stepFor = op => barriers.step(node, op, position, attempt);
+  let verified, generation, request, commit, received;
+  const seen = new Set();
+  function clear() {
+    received?.fill(0);
+    received = undefined;
+  }
+  barriers.onCleanup(clear);
+  return {
+    observe(step, event, frames) {
+      barriers.signal.throwIfAborted();
+      const op = step.operation;
+      assert.deepEqual(step, stepFor(op), 'foreign restart observation');
+      const detail = { instance: label(event.instance), term: id(event.term), openId: id(event.openId) };
+      assert.deepEqual(detail, scope, 'wrong open');
+      if (op !== 'position-saved' && op !== 'checkpoint-request' && op !== 'backfill-complete') {
+        assert.ok(!seen.has(op), 'duplicate restart observation');
+      }
+      if (op !== 'commit') assert.ok(frames === undefined, 'unexpected payload');
+      switch (op) {
+        case 'position-read':
+        case 'position-saved':
+          // The old recorded term may differ from the observing term.
+          detail.recordedTerm = id(event.recordedTerm);
+          detail.through = id(event.through);
+          detail.checksum = id(event.checksum);
+          detail.frames = u32(event.frames);
+          detail.pageSize = u32(event.pageSize);
+          break;
+        case 'reopen-verified':
+          assert.ok(seen.has('position-read') && generation === undefined, 'late or unbound verification');
+          assert.equal(typeof event.ok, 'boolean');
+          verified = detail.ok = event.ok;
+          break;
+        case 'shipper-prepared':
+          detail.source = label(event.source);
+          assert.ok(['local', 'bucket', 'empty'].includes(detail.source));
+          if (detail.source === 'local') assert.ok(sameBoot === true && verified, 'unverified reuse');
+          detail.frames = u32(event.frames);
+          generation = detail.walGeneration = label(event.walGeneration);
+          break;
+        case 'checkpoint-request':
+        case 'backfill-complete':
+          detail.frames = u32(event.frames);
+          detail.walGeneration = label(event.walGeneration);
+          break;
+        case 'wal-published':
+        case 'commit':
+        case 'confirmed':
+          detail.walGeneration = label(event.walGeneration);
+          assert.equal(detail.walGeneration, generation, 'wrong or unprepared WAL');
+          detail.request = id(event.request);
+          if (request !== undefined) assert.equal(detail.request, request, 'wrong write');
+          if (op === 'wal-published') {
+            detail.endFrame = u32(event.endFrame);
+          } else if (op === 'commit') {
+            detail.number = id(event.number);
+            detail.preChecksum = id(event.preChecksum);
+            detail.postChecksum = id(event.postChecksum);
+            detail.pageSize = u32(event.pageSize);
+            assert.ok(frames instanceof Uint8Array && frames.length, 'missing CommitFrames');
+            received = Buffer.from(frames);
+            commit = detail.number;
+          } else {
+            detail.number = id(event.number);
+            assert.equal(detail.number, commit, 'wrong confirmation');
+            detail.outcome = label(event.outcome);
+          }
+          request = detail.request;
+          break;
+        default:
+          throw new Error('unknown restart observation');
+      }
+      seen.add(op);
+      barriers.observe(step, detail);
+    },
+    takeFrames(step) {
+      assert.deepEqual(step, stepFor('commit'), 'wrong delivery');
+      assert.ok(received, 'no pending delivery');
+      const bytes = received;
+      received = undefined;
+      return bytes;
+    },
+  };
+}
