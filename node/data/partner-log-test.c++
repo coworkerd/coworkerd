@@ -178,7 +178,7 @@ struct Fake final: PartnerIO, TestCodec {
   bool loseHintReply = false;
   unsigned hintAttempts = 0;
   std::vector<AlarmHint> hints;
-  bool loseFlushReply = false;
+  bool loseFlushReply = false, loseTrimReply = false;
   unsigned fenceCalls = 0;
   std::optional<Term> stalledFence;
   bool unknownExistence = false, loseCreateReply = false;
@@ -504,6 +504,8 @@ struct Fake final: PartnerIO, TestCodec {
     return streams.at(it->second);
   }
 
+  // Stable row indices, independently ordered for each scan.
+  std::vector<size_t> backgroundOrder, scopedOrder;
   mutable size_t recoveryPages = 0;
   std::function<void()> beforeScan;
   RecoveryPage recover(const std::optional<PartnerScope>& scope, std::string cursor,
@@ -525,6 +527,21 @@ struct Fake final: PartnerIO, TestCodec {
         if (std::get<0>(key) == shard.namespaceId && (!filter || key == *filter)) obsolete.insert(index);
       }
       entries = &obsolete;
+    }
+    auto& order = scope ? scopedOrder : backgroundOrder;
+    if (!order.empty()) {
+      RecoveryPage page;
+      for (size_t i = cursor.empty() ? 0 : std::stoull(cursor); i < order.size(); ++i) {
+        if (!entries->contains(order[i])) continue;
+        if (page.positions.size() == std::min(limit, pageSizeLimit)) {
+          page.next = std::to_string(i);
+          break;
+        }
+        ++scanVisits;
+        if (scope) ++scopedVisits;
+        page.positions.push_back(streams.at(order[i]));
+      }
+      return page;
     }
     auto it = cursor.empty() ? entries->begin() : entries->lower_bound(std::stoull(cursor));
     RecoveryPage result;
@@ -564,7 +581,12 @@ struct Fake final: PartnerIO, TestCodec {
     KJ_REQUIRE(key.file.kind == File::SMALL_LOG && !bytes.empty() && bytes.size() <= limit);
     KJ_REQUIRE(std::any_of(streams.begin(), streams.end(), [&](auto& s) {
       return s.durable.database == key.database && s.durable.term == key.file.term &&
-          s.uploadedThrough >= key.file.start - 1;
+          (s.uploadedThrough >= key.file.start - 1 ||
+              std::any_of(bucket.begin(), bucket.end(), [&](auto& entry) {
+                auto& prior = entry.first;
+                return prior.database == key.database && prior.file.term == key.file.term &&
+                    prior.file.end == key.file.start - 1;
+              }));
     }));
     attempts.push_back(key);
     co_await create.pass();
@@ -604,6 +626,7 @@ struct Fake final: PartnerIO, TestCodec {
     refresh(s);
     auto result = s;
     co_await trimReply.pass();
+    KJ_REQUIRE(!loseTrimReply, "lost trim reply");
     co_return result;
   }
 
@@ -792,7 +815,7 @@ void permanentDeparture(kj::WaitScope& wait) {
     refused(later.send(log).wait(wait), PartnerReply::ADMISSION_CLOSED);
     io.flush.release();
     confirmed(first.wait(wait), 1);
-    KJ_REQUIRE(!retry.poll(wait) && !leaving.poll(wait) && io.attempts.size() == 2);
+    KJ_REQUIRE(!retry.poll(wait) && !leaving.poll(wait) && io.attempts.size() == 3);
     KJ_REQUIRE(io.durable.size() == 3 && io.appends == 3 && io.unsynced.empty());
     // Crash after all records reached disk, before the first page finished uploading.
   }
@@ -934,8 +957,9 @@ void brokenStreamOnFirstPage(kj::WaitScope& wait) {
   }
   io.missingDatabase = 0;
   fails(log.tick(90000), wait, "incomplete partner replay");
-  // One more page: the first facet append lists the facets held at startup.
-  KJ_REQUIRE(io.recoveryPages == 3 && io.bucket.size() == 32 && io.durable.size() == 1);
+  // One startup page for held facets, then two pages for closed terms
+  // and two for timer work.
+  KJ_REQUIRE(io.recoveryPages == 5 && io.bucket.size() == 32 && io.durable.size() == 1);
   KJ_REQUIRE(io.durable.begin()->second.database == db);
   io.missingDatabase.reset();
   log.tick(90001).wait(wait);
@@ -1076,7 +1100,9 @@ void departureFences(kj::WaitScope& wait) {
 void canceledFinishDuringDeparture(kj::WaitScope& wait) {
   Fake io;
   io.pageSizeLimit = 1;
-  PartnerLog log("peer", io, 30000, io.limit, io);
+  PartnerLimits limits;
+  limits.recoveryUploads = 1;  // Stall departure by filling its slots, even across pages.
+  PartnerLog log("peer", io, 30000, io.limit, io, limits);
   auto object = onShard(tenantB.number);
   object.namespaceId = tenantB.namespaceId;
   Record b{1, {object, 0}, old, tenantB.number};
@@ -1112,7 +1138,9 @@ void canceledFinishDuringDeparture(kj::WaitScope& wait) {
 void retryLostHintDuringDeparture(kj::WaitScope& wait) {
   Fake io;
   io.pageSizeLimit = 1;
-  PartnerLog log("peer", io, 30000, io.limit, io);
+  PartnerLimits limits;
+  limits.recoveryUploads = 1;  // Stall departure by filling its slots, even across pages.
+  PartnerLog log("peer", io, 30000, io.limit, io, limits);
   auto object = onShard(tenantB.number);
   object.namespaceId = tenantB.namespaceId;
   Record b{1, {object, 0}, old, tenantB.number};
@@ -1146,11 +1174,13 @@ void retryLostHintDuringDeparture(kj::WaitScope& wait) {
 void restartedScopedRetry(kj::WaitScope& wait) {
   Fake io;
   io.pageSizeLimit = 1;
+  PartnerLimits limits;
+  limits.recoveryUploads = 1;  // Stall departure by filling its slots, even across pages.
   auto object = onShard(tenantB.number);
   object.namespaceId = tenantB.namespaceId;
   Record b{1, {object, 0}, old, tenantB.number};
   {
-    PartnerLog log("peer", io, 30000, io.limit, io);
+    PartnerLog log("peer", io, 30000, io.limit, io, limits);
     confirmed(Record{1}.send(log).wait(wait), 1);
     confirmed(b.send(log).wait(wait), 1, b.database);
     io.create.hold = true;
@@ -1162,7 +1192,7 @@ void restartedScopedRetry(kj::WaitScope& wait) {
   }
   io.create.release();
   io.loseHintReply = false;
-  PartnerLog restarted("peer", io, 30000, io.limit, io);
+  PartnerLog restarted("peer", io, 30000, io.limit, io, limits);
   io.create.hold = true;
   auto leaving = restarted.leavePermanently();
   KJ_REQUIRE(!leaving.poll(wait) && io.create.waiting.size() == 1);
@@ -1191,7 +1221,7 @@ void oneDiscoverySlot(kj::WaitScope& wait) {
       io.save({r.database, r.shardNumber, old, 1, 0, r.post, {100, pageSize, r.frames}});
     }
     PartnerLimits limits;
-    limits.pendingScopes = 1;
+    limits.recoveryUploads = limits.pendingScopes = 1;
     PartnerLog log("peer", io, 30000, io.limit, io, limits);
     io.create.hold = true;
     auto leaving = log.leavePermanently();
@@ -1218,7 +1248,7 @@ void discoveryAfterDurableTrim(kj::WaitScope& wait) {
   for (auto& r : {Record{1}, Record{1, first, old, tenantB.number}, Record{1, second, old, tenantB.number}})
     io.save({r.database, r.shardNumber, old, 1, 0, r.post, {100, pageSize, r.frames}});
   PartnerLimits limits;
-  limits.pendingScopes = 1;
+  limits.recoveryUploads = limits.pendingScopes = 1;
   PartnerLog log("peer", io, 30000, io.limit, io, limits);
   io.create.hold = true;
   auto leaving = log.leavePermanently();
@@ -1250,7 +1280,7 @@ void discoveryPastBlockedScope(kj::WaitScope& wait) {
     for (auto& r : {Record{1}, b})
       io.save({r.database, r.shardNumber, old, 1, 0, r.post, {100, pageSize, r.frames}});
     PartnerLimits limits;
-    limits.pendingScopes = 1;
+    limits.recoveryUploads = limits.pendingScopes = 1;
     PartnerLog log("peer", io, 30000, io.limit, io, limits);
     if (deleted) {
       log.uploaded({db, shard.number, old, 1}, 1).wait(wait);
@@ -1286,6 +1316,8 @@ void discoveryPastBlockedScope(kj::WaitScope& wait) {
 void resumeBeyondFirstBatch(kj::WaitScope& wait) {
   Fake io;
   io.pageSizeLimit = 3;
+  PartnerLimits limits;
+  limits.recoveryUploads = 3;  // Stall departure by filling its slots, even across pages.
   io.closed = true;
   for (unsigned i = 1; i <= 16; ++i) {
     Record a{1, {db.object, i}};
@@ -1296,7 +1328,7 @@ void resumeBeyondFirstBatch(kj::WaitScope& wait) {
   Record b{1, {object, 0}, old, tenantB.number};
   io.save({b.database, tenantB.number, old, 1, 0, b.post, {100, pageSize, b.frames}});
   io.fences.emplace_back(tenantB, old);
-  PartnerLog log("peer", io, 30000, io.limit, io);
+  PartnerLog log("peer", io, 30000, io.limit, io, limits);
   io.create.hold = true;
   auto leaving = log.leavePermanently();
   KJ_REQUIRE(!leaving.poll(wait) && io.create.waiting.size() == 3);
@@ -1457,7 +1489,10 @@ void boundedRecovery(kj::WaitScope& wait) {
   io.hint.release();
   complete.wait(wait);
   KJ_REQUIRE(io.bucket.size() == 257 && io.hints.size() == 256 && io.durable.empty());
-  KJ_REQUIRE(log.activity().liveStreams == 0 && io.recoveryPages == 10);
+  // The later ticks now retain their deadline. At most one additional
+  // scan (nine pages) may follow the original scan and one scoped page.
+  KJ_REQUIRE(log.activity().liveStreams == 0 && io.recoveryPages <= 19);
+  KJ_REQUIRE(io.replays == 257 && io.scanVisits <= 2 * 257 + 1);
 }
 
 void laterTick(kj::WaitScope& wait) {
@@ -2678,6 +2713,1136 @@ void missingSuffix(kj::WaitScope& wait) {
   KJ_REQUIRE(answer.databases == std::vector<Database>{db} && io.bucket.size() == 1);
 }
 
+Database otherTenant(uint32_t number = 0) {
+  auto object = onShard(tenantB.number);
+  object.namespaceId = tenantB.namespaceId;
+  return {object, number};
+}
+
+void proofBeforeMark(kj::WaitScope& wait) {
+  Fake io;
+  PartnerLog log("peer", io, 30000, io.limit, io);
+  confirmed(Record{1}.send(log).wait(wait), 1);
+  confirmed(Record{1, facet}.send(log).wait(wait), 1, facet);
+  io.deletedFacets.insert(Fake::markOf(facet));
+  io.create.hold = io.discardGate.hold = io.markGate.hold = true;
+  io.holdMark = 1;
+  auto answer = log.finish(shard, old, successor, {}, 2);
+  KJ_REQUIRE(!answer.poll(wait) && io.create.waiting.size() == 1 && io.markGate.waiting.size() == 1);
+  log.uploaded({facet, shard.number, old, 1}, 1).wait(wait);
+  io.markGate.release();
+  KJ_REQUIRE(!answer.poll(wait) && io.settleRequests == 1 && !io.settles);
+  io.create.release();
+  wait.poll();
+  KJ_REQUIRE(io.bucket.size() == 1 && !io.settles && !answer.poll(wait));
+  io.discardGate.release();
+  KJ_REQUIRE(answer.wait(wait).databases == std::vector{db} && io.settles == 1);
+}
+
+void noticeBehindFirstTrim(kj::WaitScope& wait) {
+  for (bool reply : {false, true}) {
+    Fake io;
+    PartnerLimits limits;
+    limits.stagingBytes = 536;
+    PartnerLog log("peer", io, 30000, io.limit, io, limits);
+    for (uint64_t n = 1; n <= 3; ++n) confirmed(Record{n}.send(log).wait(wait), n);
+    auto& held = reply ? io.trimReply : io.evidence;
+    held.hold = io.create.hold = true;
+    auto answer = log.finish(shard, old, successor, {}, 1);
+    KJ_REQUIRE(!answer.poll(wait) && io.attempts.size() == 1);
+    io.create.waiting.front()->fulfill();
+    KJ_REQUIRE(!answer.poll(wait) && held.waiting.size() == 1 && io.attempts.size() == 2);
+    auto notice = log.uploaded({db, shard.number, old, 3}, 1);
+    KJ_REQUIRE(!notice.poll(wait) && !io.streams.front().notifiedThrough);
+    io.create.release();
+    wait.poll();
+    KJ_REQUIRE(io.bucket.size() == 2 && io.attempts.size() == 2 && io.hintAttempts == 2);
+    KJ_REQUIRE(!answer.poll(wait) && io.durable.size() == (reply ? 2 : 3));
+    held.release();
+    notice.wait(wait);
+    KJ_REQUIRE(answer.wait(wait).databases.empty() && io.durable.empty());
+    KJ_REQUIRE(io.streams.front().notifiedThrough == 3 && io.attempts.size() == 2);
+  }
+}
+
+void retryAfterSecondPut(kj::WaitScope& wait) {
+  for (bool late : {false, true}) {
+    Fake io;
+    PartnerLimits limits;
+    limits.assemblyCount = 1;
+    limits.stagingBytes = 536;
+    PartnerLog log("peer", io, 30000, io.limit, io, limits);
+    Record retry{2}, b{1, otherTenant(), old, tenantB.number};
+    confirmed(Record{1}.send(log).wait(wait), 1);
+    confirmed(Record{2}.send(log).wait(wait), 2);
+    if (!late) refused(retry.send(log, 89999, 0, 100).wait(wait), PartnerReply::PENDING);
+    io.create.hold = io.trimReply.hold = true;
+    auto scan = log.tick(90000);
+    KJ_REQUIRE(!scan.poll(wait) && io.attempts.size() == 1);
+    PartnerPosition pos{db, shard.number, old, 1};
+    auto notice = log.uploaded(pos, 90001);
+    KJ_REQUIRE(!notice.poll(wait) && io.streams.front().notifiedThrough == 1);
+    KJ_REQUIRE(log.activity().retainedAppends == unsigned(!late));
+    io.create.release();
+    wait.poll();
+    KJ_REQUIRE(io.bucket.size() == 2 && io.durable.size() == 1);
+    if (late) refused(retry.send(log, 90002, 0, 100).wait(wait), PartnerReply::PENDING);
+    KJ_REQUIRE(log.activity().retainedAppends == unsigned(late));
+    log.uploaded(pos, 90002).wait(wait);
+    KJ_REQUIRE(!log.activity().retainedAppends && !log.activity().retainedBytes);
+    refused(b.send(log, 90003, 0, 100).wait(wait), PartnerReply::PENDING);
+    KJ_REQUIRE(log.activity().retainedAppends == 1 && !notice.poll(wait));
+    io.trimReply.release();
+    notice.wait(wait);
+    scan.wait(wait);
+    confirmed(b.send(log, 90004, 100).wait(wait), 1, b.database);
+  }
+}
+
+void finishBeforeQueuedTimer(kj::WaitScope& wait) {
+  Fake io;
+  PartnerLimits limits;
+  limits.recoveryUploads = limits.finishUploads = 1;
+  PartnerLog log("peer", io, 30000, io.limit, io, limits);
+  auto b = otherTenant(1);
+  for (auto d : {db, facet}) confirmed(Record{1, d}.send(log).wait(wait), 1, d);
+  io.create.hold = true;
+  auto scan = log.tick(90000);
+  KJ_REQUIRE(!scan.poll(wait) && io.attempts.size() == 1 && log.activity().queuedUploads == 1);
+  confirmed(Record{1, db, successor}.send(log).wait(wait), 1, db, successor);
+  confirmed(Record{1, b, old, tenantB.number}.send(log).wait(wait), 1, b);
+  auto busy = log.finish(shard, successor, Term{1, 6}, {}, 1);
+  KJ_REQUIRE(!busy.poll(wait) && io.attempts.size() == 2);
+  auto answer = log.finish(tenantB, old, successor, {}, 1);
+  KJ_REQUIRE(!answer.poll(wait) && log.activity().queuedUploads == 2);
+  io.create.waiting.front()->fulfill();
+  KJ_REQUIRE(!answer.poll(wait) && io.attempts.size() == 3 && io.attempts.back().database == b);
+  io.create.waiting.at(2)->fulfill();
+  KJ_REQUIRE(answer.poll(wait) && !busy.poll(wait) && io.attempts.back().database == facet);
+  io.create.release();
+  answer.wait(wait);
+  busy.wait(wait);
+  scan.wait(wait);
+  KJ_REQUIRE(io.attempts.size() == 4 && log.activity().slotHandoffs == 2);
+}
+
+void queuedBeforeFreshVisit(kj::WaitScope& wait) {
+  Fake io;
+  io.pageSizeLimit = 1;
+  PartnerLimits limits;
+  limits.recoveryUploads = limits.finishUploads = 1;
+  PartnerLog log("peer", io, 30000, io.limit, io, limits);
+  auto c = otherTenant(1), d = otherTenant(2);
+  confirmed(Record{1}.send(log).wait(wait), 1);
+  for (auto item : {c, d})
+    confirmed(Record{1, item, old, tenantB.number}.send(log).wait(wait), 1, item);
+  io.create.hold = true;
+  auto busy = log.finish(shard, old, successor, {}, 1);
+  KJ_REQUIRE(!busy.poll(wait) && io.attempts.size() == 1);
+  auto answer = log.finish(tenantB, old, successor, {}, 2);
+  KJ_REQUIRE(!answer.poll(wait) && log.activity().queuedUploads == 1);
+  io.backgroundOrder = {2, 1, 0};
+  auto scan = log.tick(1);
+  KJ_REQUIRE(!scan.poll(wait) && io.attempts.size() == 2 && io.attempts.back().database == c);
+  io.create.waiting.at(1)->fulfill();
+  KJ_REQUIRE(!answer.poll(wait) && io.attempts.size() == 3 && io.attempts.back().database == d);
+  io.create.release();
+  scan.wait(wait);
+  answer.wait(wait);
+  busy.wait(wait);
+  KJ_REQUIRE(io.attempts.size() == 3);
+}
+
+void parkedTrimProgress(kj::WaitScope& wait) {
+  for (bool early : {false, true}) {
+    Fake io;
+    PartnerLimits limits;
+    limits.recoveryUploads = 1;
+    PartnerLog log("peer", io, 30000, io.limit, io, limits);
+    io.pageSizeLimit = 32;
+    confirmed(Record{1}.send(log).wait(wait), 1);
+    io.trimReply.hold = true;
+    auto first = log.tick(90000);
+    KJ_REQUIRE(!first.poll(wait) && io.trimReply.waiting.size() == 1);
+    for (uint32_t i = 1; i <= 32; ++i) {
+      Database d{db.object, i};
+      confirmed(Record{1, d}.send(log).wait(wait), 1, d);
+    }
+    auto second = log.tick(90001);
+    KJ_REQUIRE(!second.poll(wait) && io.trimReply.waiting.size() == 33);
+    auto releasePieces = [&] {
+      for (uint32_t i = 1; i < 32; ++i) io.trimReply.waiting.at(i)->fulfill();
+      wait.poll();
+    };
+    if (early) releasePieces();
+    Database d{db.object, 33};
+    confirmed(Record{1, d}.send(log).wait(wait), 1, d);
+    auto third = log.tick(90002);
+    KJ_REQUIRE(!third.poll(wait) && io.trimReply.waiting.size() == 34);
+    auto b = otherTenant();
+    confirmed(Record{1, b, old, tenantB.number}.send(log).wait(wait), 1, b);
+    io.trimReply.hold = false;
+    auto due = log.tick(90003);
+    if (!early) releasePieces();
+    // The new walk can yield its place as soon as both sets of
+    // outstanding replies fit. No additional timer or full join.
+    wait.poll();
+    KJ_REQUIRE(io.attempts.size() == 35 && !second.poll(wait));
+    io.trimReply.waiting.at(32)->fulfill();
+    wait.poll();
+    KJ_REQUIRE(second.poll(wait) && !third.poll(wait) && !first.poll(wait));
+    KJ_REQUIRE(io.attempts.size() == 35 && io.attempts.back().database == b);
+    io.trimReply.release();
+    first.wait(wait);
+    second.wait(wait);
+    third.wait(wait);
+    due.wait(wait);
+  }
+}
+
+void dueDuringRunningPublisher(kj::WaitScope& wait) {
+  Fake io;
+  PartnerLimits limits;
+  limits.recoveryUploads = 2;
+  PartnerLog log("peer", io, 30000, io.limit, io, limits);
+  confirmed(Record{1}.send(log).wait(wait), 1);
+  io.create.hold = true;
+  auto first = log.tick(90000);
+  KJ_REQUIRE(!first.poll(wait) && io.attempts.size() == 1);
+  confirmed(Record{2}.send(log, 90001).wait(wait), 2);
+  auto due = log.tick(180001);
+  wait.poll();
+  KJ_REQUIRE(io.attempts.size() == 1);
+  io.trimReply.hold = true;
+  io.create.release();
+  wait.poll();
+  KJ_REQUIRE(io.attempts.size() == 2 && io.attempts.back().file.start == 2);
+  KJ_REQUIRE(io.trimReply.waiting.size() == 1 && io.durable.size() == 1);
+  io.trimReply.release();
+  first.wait(wait);
+  due.wait(wait);
+  KJ_REQUIRE(io.durable.empty() && io.trims == 2);
+}
+
+void pastFullTrimPage(kj::WaitScope& wait) {
+  for (bool scoped : {false, true}) {
+    Fake io;
+    io.pageSizeLimit = 32;
+    PartnerLimits limits;
+    limits.recoveryUploads = limits.finishUploads = 1;
+    PartnerLog log("peer", io, 30000, io.limit, io, limits);
+    for (uint32_t i = 1; i <= 32; ++i) {
+      Database d{db.object, i};
+      confirmed(Record{1, d}.send(log).wait(wait), 1, d);
+    }
+    auto b = scoped ? db : otherTenant();
+    confirmed(Record{1, b, old, scoped ? shard.number : tenantB.number}.send(log).wait(wait), 1, b);
+    io.trimReply.hold = true;
+    auto drain = scoped ? log.finish(shard, old, successor, {}, 33).ignoreResult() : log.tick(90000);
+    KJ_REQUIRE(!drain.poll(wait) && io.trimReply.waiting.size() >= 32);
+    KJ_REQUIRE(io.attempts.size() == 33 && io.attempts.back().database == b);
+    io.trimReply.release();
+    drain.wait(wait);
+    KJ_REQUIRE(io.durable.empty() && io.attempts.size() == 33);
+  }
+}
+
+void noticeDuringSettlement(kj::WaitScope& wait) {
+  Fake io;
+  PartnerLog log("peer", io, 30000, io.limit, io);
+  confirmed(Record{1, facet}.send(log).wait(wait), 1, facet);
+  io.deletedFacets.insert(Fake::markOf(facet));
+  io.discardGate.hold = true;
+  auto answer = log.finish(shard, old, successor, {}, 1);
+  KJ_REQUIRE(!answer.poll(wait) && io.settleRequests == 1 && io.streams.front().closedThrough == 1);
+  for (auto time : {1, 2}) log.uploaded({facet, shard.number, old, 1}, time).wait(wait);
+  KJ_REQUIRE(!io.streams.front().settledThrough && !answer.poll(wait));
+  io.discardGate.release();
+  KJ_REQUIRE(answer.wait(wait).databases.empty() && io.streams.front().settledThrough == 1);
+}
+
+void coverageAcrossBatch(kj::WaitScope& wait) {
+  for (bool delayed : {false, true}) {
+    Fake io;
+    PartnerLimits limits;
+    limits.stagingBytes = 536;
+    PartnerLog log("peer", io, 30000, io.limit, io, limits);
+    for (uint64_t i = 1; i <= 3; ++i) confirmed(Record{i}.send(log).wait(wait), i);
+    io.create.hold = true;
+    auto answer = log.finish(shard, old, successor, {}, 1);
+    KJ_REQUIRE(!answer.poll(wait) && io.attempts.size() == 1 && io.attempts.front().file.end == 1);
+    io.trimReply.hold = delayed;
+    auto notice = log.uploaded({db, shard.number, old, 2}, 1);
+    KJ_REQUIRE(notice.poll(wait) != delayed);
+    io.trimReply.hold = false;
+    KJ_REQUIRE(io.durable.size() == 1);
+    io.create.release();
+    wait.poll();
+    KJ_REQUIRE(io.attempts.size() == 2 && io.attempts.back().file.start == 3);
+    io.trimReply.release();
+    notice.wait(wait);
+    KJ_REQUIRE(answer.wait(wait).databases == std::vector{db});
+    KJ_REQUIRE(io.attempts.size() == 2 && io.durable.empty());
+  }
+}
+
+void releaseCoveredPieces(kj::WaitScope& wait) {
+  Fake io;
+  PartnerLimits limits;
+  limits.assemblyCount = 1;
+  PartnerLog log("peer", io, 30000, io.limit, io, limits);
+  Record a{1}, b{1, otherTenant(), old, tenantB.number};
+  refused(a.send(log, 0, 0, 100).wait(wait), PartnerReply::PENDING);
+  io.trimReply.hold = true;
+  PartnerPosition pos{db, shard.number, old, 1};
+  auto first = log.uploaded(pos, 1);
+  KJ_REQUIRE(!first.poll(wait) && io.trimReply.waiting.size() == 1 && log.activity().retainedAppends == 1);
+  log.uploaded(pos, 2).wait(wait);
+  KJ_REQUIRE(!log.activity().retainedAppends && !log.activity().retainedBytes && !first.poll(wait));
+  refused(b.send(log, 3, 0, 100).wait(wait), PartnerReply::PENDING);
+  io.trimReply.release();
+  first.wait(wait);
+  confirmed(b.send(log, 4, 100).wait(wait), 1, b.database);
+}
+
+void spareJoinsQueue(kj::WaitScope& wait) {
+  Fake io;
+  PartnerLimits limits;
+  limits.recoveryUploads = 2;
+  limits.finishUploads = 1;
+  PartnerLog log("peer", io, 30000, io.limit, io, limits);
+  auto b = otherTenant(1);
+  confirmed(Record{1, facet}.send(log).wait(wait), 1, facet);
+  io.create.hold = true;
+  auto timer = log.tick(90000);
+  KJ_REQUIRE(!timer.poll(wait) && io.attempts.size() == 1);
+  Shard sibling{shard.namespaceId, shard.number + 1};
+  Database root{onShard(sibling.number), 0};
+  confirmed(Record{1, root, old, sibling.number}.send(log, 90000).wait(wait), 1, root);
+  confirmed(Record{1, b, old, tenantB.number}.send(log, 90000).wait(wait), 1, b);
+  io.hint.hold = true;
+  auto a = log.finish(sibling, old, successor, {}, 1);
+  KJ_REQUIRE(!a.poll(wait) && io.hint.waiting.size() == 1);
+  auto answer = log.finish(tenantB, old, successor, {}, 1);
+  KJ_REQUIRE(!answer.poll(wait) && log.activity().queuedUploads == 1);
+  io.create.hold = false;
+  auto spare = log.tick(90001);
+  KJ_REQUIRE(answer.poll(wait) && !timer.poll(wait) && !a.poll(wait));
+  KJ_REQUIRE(answer.wait(wait).databases == std::vector{b} && io.attempts.back().database == b);
+  io.create.release();
+  io.hint.release();
+  timer.wait(wait);
+  a.wait(wait);
+  spare.wait(wait);
+}
+
+void scopedOrderFirst(kj::WaitScope& wait) {
+  Fake io;
+  PartnerLimits limits;
+  limits.recoveryUploads = limits.finishUploads = 1;
+  PartnerLog log("peer", io, 30000, io.limit, io, limits);
+  auto c = otherTenant(1), d = otherTenant(2);
+  confirmed(Record{1}.send(log).wait(wait), 1);
+  for (auto database : {c, d})
+    confirmed(Record{1, database, old, tenantB.number}.send(log).wait(wait), 1, database);
+  io.pageSizeLimit = 3;
+  io.backgroundOrder = {0, 2, 1};
+  io.create.hold = true;
+  auto a = log.finish(shard, old, successor, {}, 1);
+  KJ_REQUIRE(!a.poll(wait) && io.attempts.size() == 1);
+  auto b = log.finish(tenantB, old, successor, {}, 2);
+  KJ_REQUIRE(!b.poll(wait) && log.activity().queuedUploads == 2);
+  auto scan = log.tick(1);
+  KJ_REQUIRE(!scan.poll(wait) && io.attempts.size() == 2 && io.attempts[1].database == c);
+  io.create.waiting.at(1)->fulfill();
+  KJ_REQUIRE(!b.poll(wait) && io.attempts.size() == 3 && io.attempts[2].database == d);
+  io.create.release();
+  b.wait(wait);
+  scan.wait(wait);
+  a.wait(wait);
+  KJ_REQUIRE(log.activity().queuedUploads == 2 && io.attempts.size() == 3);
+}
+
+void tickDuringSpareTrim(kj::WaitScope& wait) {
+  Fake io;
+  PartnerLimits limits;
+  limits.recoveryUploads = 1;
+  PartnerLog log("peer", io, 30000, io.limit, io, limits);
+  auto b = otherTenant(1);
+  confirmed(Record{1}.send(log).wait(wait), 1);
+  confirmed(Record{1, facet}.send(log, 1).wait(wait), 1, facet);
+  confirmed(Record{1, b, old, tenantB.number}.send(log, 2).wait(wait), 1, b);
+  io.pageSizeLimit = 3;
+  io.create.hold = true;
+  auto first = log.tick(90000);
+  KJ_REQUIRE(!first.poll(wait) && io.attempts.size() == 1);
+  auto second = log.tick(90001);
+  KJ_REQUIRE(!second.poll(wait));
+  io.create.waiting.front()->fulfill();
+  first.wait(wait);
+  KJ_REQUIRE(io.attempts.size() == 2 && io.attempts.back().database == facet);
+  io.trimReply.hold = true;
+  io.create.release();
+  wait.poll();
+  KJ_REQUIRE(io.trimReply.waiting.size() == 1);
+  io.trimReply.hold = false;
+  auto third = log.tick(90002);
+  wait.poll();
+  KJ_REQUIRE(io.attempts.size() == 3 && io.attempts.back().database == b);
+  io.trimReply.release();
+  second.wait(wait);
+  third.wait(wait);
+}
+
+void tickBeforeSlotReturn(kj::WaitScope& wait) {
+  Fake io;
+  PartnerLimits limits;
+  limits.recoveryUploads = 1;
+  PartnerLog log("peer", io, 30000, io.limit, io, limits);
+  confirmed(Record{1}.send(log).wait(wait), 1);
+  io.create.hold = true;
+  auto first = log.tick(90000);
+  KJ_REQUIRE(!first.poll(wait) && io.attempts.size() == 1);
+  confirmed(Record{2}.send(log, 90001).wait(wait), 2);
+  auto due = log.tick(180001);
+  KJ_REQUIRE(!due.poll(wait));
+  io.evidence.hold = true;
+  io.create.release();
+  wait.poll();
+  KJ_REQUIRE(io.evidence.waiting.size() == 1 && io.attempts.size() == 2 && io.attempts.back().file.start == 2);
+  io.evidence.release();
+  first.wait(wait);
+  due.wait(wait);
+  // The busy tick joined the first scan. Its saved check is log-owned.
+  wait.poll();
+  KJ_REQUIRE(io.durable.empty() && io.trims == 2);
+}
+
+void yieldDuringPriorityWalk(kj::WaitScope& wait) {
+  Fake io;
+  io.pageSizeLimit = 32;
+  PartnerLog log("peer", io, 30000, io.limit, io);
+  for (uint32_t n = 1; n <= 1024; ++n) {
+    Record row{1, {db.object, n}};
+    io.save({row.database, shard.number, old, 1, 0, row.post, {100, pageSize, row.frames}}, false, 1);
+  }
+  auto ready = kj::evalLater([&] { return io.recoveryPages; });
+  auto tick = log.tick(2);
+  // Bound the work before a ready callback by pages, independent of
+  // journal size. Allow one more page for the promise continuation.
+  KJ_REQUIRE(ready.wait(wait) <= 2);
+  tick.wait(wait);
+  KJ_REQUIRE(io.recoveryPages == 64 && io.attempts.empty());
+}
+
+void cleanupBeforeTimerPass(kj::WaitScope& wait) {
+  // A primary walk must finish its overflow after making progress on
+  // live uploads, even if no later tick arrives.
+  for (uint32_t count : {32u, 35u, 97u}) {
+    Fake io;
+    PartnerLog log("peer", io, 30000, io.limit, io);
+    auto b = otherTenant();
+    confirmed(Record{1, b, old, tenantB.number}.send(log).wait(wait), 1, b);
+    for (uint32_t n = 1; n <= count; ++n) {
+      Record row{1, {db.object, n}};
+      // An unfenced deletion near the start can overflow on the timer
+      // pass after a later fenced page has already overflowed.
+      auto term = count == 97 && n == 1 ? successor : old;
+      io.save({row.database, shard.number, term, 1, 0, row.post, {100, pageSize, row.frames}});
+    }
+    io.fences.emplace_back(shard, old);
+    io.status = PartnerNamespace::MARKED_DELETED;
+    io.discardGate.hold = io.create.hold = true;
+    auto scan = log.tick(90000);
+    wait.poll();
+    KJ_REQUIRE(io.discardRequests == 32 && io.attempts.size() == 1 && io.attempts.front().database == b);
+    if (count > 32) {
+      io.discardGate.waiting.front()->fulfill();
+      KJ_REQUIRE(!scan.poll(wait) && io.discards == 1 && io.discardRequests == 33);
+    }
+    io.discardGate.release();
+    KJ_REQUIRE(!scan.poll(wait));
+    KJ_REQUIRE(io.discards == count && io.discardRequests == count);
+    io.create.release();
+    scan.wait(wait);
+    KJ_REQUIRE(io.rows.size() == 1);
+  }
+}
+
+void observedCoverage(kj::WaitScope& wait) {
+  enum Scenario { LOST, DELAYED, RUNNING };
+  for (auto scenario : {LOST, DELAYED, RUNNING}) {
+    bool running = scenario == RUNNING;
+    Fake io;
+    PartnerLimits limits;
+    limits.finishUploads = 1;
+    PartnerLog log("peer", io, 30000, io.limit, io, limits);
+    auto b = otherTenant(5);
+    confirmed(Record{1}.send(log).wait(wait), 1);
+    confirmed(Record{1, b, old, tenantB.number}.send(log).wait(wait), 1, b);
+    io.hint.hold = true;
+    auto a = log.finish(shard, old, successor, {}, 1);
+    KJ_REQUIRE(!a.poll(wait) && io.hint.waiting.size() == 1);
+    auto first = log.finish(tenantB, old, successor, {}, 1);
+    KJ_REQUIRE(!first.poll(wait) && io.attempts.empty());
+    if (running) {
+      io.create.hold = true;
+      auto recovery = log.tick(1);
+      KJ_REQUIRE(!recovery.poll(wait) && io.create.waiting.size() == 1);
+      log.uploaded({facet, shard.number, old, 1}, 1).wait(wait);
+      KJ_REQUIRE(!first.poll(wait));
+    }
+    auto retry = log.finish(tenantB, old, Term{1, 6}, {}, 1);
+    io.trimReply.hold = scenario == DELAYED;
+    io.loseTrimReply = scenario == LOST;
+    PartnerPosition proof{b, tenantB.number, old, 1};
+    auto notice = log.uploaded(proof, 2);
+    if (!running) {
+      if (scenario == LOST) {
+        fails(kj::mv(notice), wait, "lost trim reply");
+        io.loseTrimReply = false;
+      } else {
+        KJ_REQUIRE(!notice.poll(wait) && io.trimReply.waiting.size() == 1);
+      }
+      KJ_REQUIRE(!first.poll(wait) && !retry.poll(wait));
+      auto repeated = log.uploaded(proof, 3);
+      KJ_REQUIRE(repeated.poll(wait));
+      repeated.wait(wait);
+    }
+    KJ_REQUIRE(first.poll(wait) && retry.poll(wait) && !a.poll(wait));
+    KJ_REQUIRE(first.wait(wait).databases.empty() && retry.wait(wait).databases.empty());
+    KJ_REQUIRE(io.attempts.size() == unsigned(running));
+    io.trimReply.release();
+    if (scenario != LOST) notice.wait(wait);
+    io.create.release();
+    io.hint.release();
+    a.wait(wait);
+  }
+}
+
+// The repeat can use durable coverage before the original reply arrives.
+// That proof does not discharge a restarted holder's mark read (§6.1).
+void repeatedNoticeAfterRestart(kj::WaitScope& wait) {
+  for (bool lost : {false, true}) {
+    Fake io;
+    {
+      PartnerLog log("peer", io, 30000, io.limit, io);
+      confirmed(Record{1, facet}.send(log).wait(wait), 1, facet);
+      confirmed(Record{2, facet}.send(log).wait(wait), 2, facet);
+      io.deletedFacets.insert(Fake::markOf(facet));
+      io.failClose = true;
+      fails(log.tick(90000), wait, "closure failed");
+    }
+    io.failClose = false;
+    PartnerLog log("peer", io, 30000, io.limit, io);
+    PartnerPosition proof{facet, shard.number, old, 2};
+    io.loseTrimReply = lost;
+    io.trimReply.hold = !lost;
+    auto first = log.uploaded(proof, 90001);
+    if (lost) {
+      fails(kj::mv(first), wait, "lost trim reply");
+      io.loseTrimReply = false;
+    } else {
+      KJ_REQUIRE(!first.poll(wait) && io.trimReply.waiting.size() == 1);
+    }
+    auto repeat = log.uploaded(proof, 90002);
+    KJ_REQUIRE(repeat.poll(wait));
+    repeat.wait(wait);
+    KJ_REQUIRE(io.trims == 1 && io.active.empty() && io.durable.empty() && io.markReads == 1);
+    io.holdMark = 2;
+    io.markGate.hold = true;
+    refused(Record{2, facet}.send(log).wait(wait), PartnerReply::FULL);
+    refused(Record{3, facet}.send(log).wait(wait), PartnerReply::FULL);
+    KJ_REQUIRE(io.markReads == 2 && io.markGate.waiting.size() == 1 && io.appends == 2);
+    io.markGate.release();
+    wait.poll();
+    KJ_REQUIRE(io.settles == 1 && io.streams.front().settledThrough == 2);
+    if (!lost) {
+      io.trimReply.release();
+      first.wait(wait);
+    }
+    refused(Record{2, facet}.send(log).wait(wait), PartnerReply::INVALID);
+    refused(Record{3, facet}.send(log).wait(wait), PartnerReply::INVALID);
+    KJ_REQUIRE(io.trims == 1 && io.appends == 2 && io.durable.empty());
+  }
+}
+
+void deadlineBehindHint(kj::WaitScope& wait) {
+  for (bool busy : {false, true}) {
+    for (bool pressure : {false, true}) {
+      Fake io;
+      io.pageSizeLimit = 32;
+      PartnerLimits limits;
+      limits.recoveryUploads = busy ? 1 : 2;
+      PartnerLog log("peer", io, 30000, io.limit, io, limits);
+      auto b = otherTenant(1);
+      confirmed(Record{1, facet}.send(log).wait(wait), 1, facet);
+      confirmed(Record{1}.send(log, 1).wait(wait), 1);
+      confirmed(Record{1, b, old, tenantB.number}.send(log, 1).wait(wait), 1, b);
+      io.create.hold = true;
+      auto first = log.tick(90000);
+      KJ_REQUIRE(!first.poll(wait) && io.attempts.size() == 1);
+      io.create.hold = false;
+      io.full = pressure;
+      io.loseHintReply = true;
+      {
+        auto canceled = log.tick(pressure ? 90000 : 90001);
+        if (busy) { KJ_REQUIRE(!canceled.poll(wait)); }
+      }
+      io.full = false;
+      if (busy) {
+        auto stale = log.tick(89999);
+        io.create.release();
+      }
+      wait.poll();
+      KJ_REQUIRE(io.hintAttempts >= 1 && io.attempts.size() == 2 && io.attempts.back().database == b);
+      if (!busy) { KJ_REQUIRE(!first.poll(wait)); }
+      io.create.release();
+      wait.poll();
+      io.loseHintReply = false;
+      log.tick(90002).wait(wait);
+      KJ_REQUIRE(io.durable.empty());
+    }
+  }
+}
+
+void eitherSlotReturns(kj::WaitScope& wait) {
+  for (bool releaseFirst : {false, true}) {
+    Fake io;
+    PartnerLimits limits;
+    limits.recoveryUploads = 2;
+    PartnerLog log("peer", io, 30000, io.limit, io, limits);
+    auto b = otherTenant(1);
+    confirmed(Record{1, facet}.send(log).wait(wait), 1, facet);
+    confirmed(Record{1}.send(log, 1).wait(wait), 1);
+    confirmed(Record{1, b, old, tenantB.number}.send(log, 2).wait(wait), 1, b);
+    io.create.hold = true;
+    auto first = log.tick(90000);
+    KJ_REQUIRE(!first.poll(wait) && io.attempts.size() == 1);
+    auto second = log.tick(90001);
+    KJ_REQUIRE(!second.poll(wait) && io.attempts.size() == 2);
+    {
+      auto lost = log.tick(90002);
+      KJ_REQUIRE(!lost.poll(wait));
+    }
+    io.create.waiting.at(releaseFirst ? 0 : 1)->fulfill();
+    wait.poll();
+    KJ_REQUIRE(io.attempts.size() == 3 && io.attempts.back().database == b);
+    io.create.release();
+    first.wait(wait);
+    second.wait(wait);
+    wait.poll();
+    KJ_REQUIRE(io.durable.empty());
+  }
+}
+
+void cleanupBehindDeadline(kj::WaitScope& wait) {
+  Fake io;
+  io.pageSizeLimit = 1;
+  PartnerLimits limits;
+  limits.recoveryUploads = 1;
+  PartnerLog log("peer", io, 30000, io.limit, io, limits);
+  auto b = otherTenant();
+  confirmed(Record{1}.send(log).wait(wait), 1);
+  confirmed(Record{1, b, old, tenantB.number}.send(log, 1).wait(wait), 1, b);
+  io.status = PartnerNamespace::MARKED_DELETED;
+  io.discardGate.hold = true;
+  auto first = log.tick(1);
+  KJ_REQUIRE(!first.poll(wait) && io.discardRequests == 1);
+  for (uint32_t i = 1; i <= 100; ++i) {
+    Record row{1, {db.object, i}};
+    io.save({row.database, shard.number, old, 1, 0, row.post, {100, pageSize, row.frames}});
+    auto canceled = log.tick(i + 1);
+    wait.poll();
+  }
+  KJ_REQUIRE(io.discardRequests >= 2 && io.discardRequests <= 32 && io.attempts.empty());
+  auto due = log.tick(90001);
+  wait.poll();
+  KJ_REQUIRE(io.attempts.size() == 1 && io.attempts.front().database == b);
+  KJ_REQUIRE(log.activity().liveStreams <= 32 && !first.poll(wait));
+  io.discardGate.release();
+  first.wait(wait);
+  due.wait(wait);
+  log.tick(90002).wait(wait);
+  KJ_REQUIRE(io.rows.size() == 1 && log.activity().liveStreams == 0);
+}
+
+void nextPageDuringTrim(kj::WaitScope& wait) {
+  for (bool scoped : {false, true}) {
+    for (bool reply : {false, true}) {
+      Fake io;
+      io.pageSizeLimit = 1;
+      PartnerLimits limits;
+      limits.recoveryUploads = limits.finishUploads = 1;
+      PartnerLog log("peer", io, 30000, io.limit, io, limits);
+      auto b = scoped ? facet : otherTenant();
+      confirmed(Record{1}.send(log).wait(wait), 1);
+      confirmed(Record{1, b, old, scoped ? shard.number : tenantB.number}.send(log).wait(wait), 1, b);
+      auto& trim = reply ? io.trimReply : io.evidence;
+      io.create.hold = trim.hold = true;
+      auto drain = scoped ? log.finish(shard, old, successor, {}, 2).ignoreResult() : log.tick(90000);
+      KJ_REQUIRE(!drain.poll(wait) && io.attempts.size() == 1 && io.attempts.front().database == db);
+      KJ_REQUIRE(trim.waiting.empty());
+      io.create.waiting.front()->fulfill();
+      KJ_REQUIRE(!drain.poll(wait) && trim.waiting.size() == 1);
+      KJ_REQUIRE(io.attempts.size() == 2 && io.attempts.back().database == b);
+      KJ_REQUIRE(io.durable.size() == (reply ? 1 : 2));
+      trim.release();
+      io.create.release();
+      drain.wait(wait);
+      KJ_REQUIRE(io.attempts.size() == 2 && io.durable.empty());
+    }
+  }
+}
+
+void timerOnlyFirstPage(kj::WaitScope& wait) {
+  for (auto size : {1u, 2u, 5u}) {
+    for (bool closed : {true, false}) {
+      Fake io;
+      io.pageSizeLimit = size;
+      PartnerLimits limits;
+      limits.recoveryUploads = 1;
+      PartnerLog log("peer", io, 30000, io.limit, io, limits);
+      for (auto i : {1u, 2u, 3u, 4u}) {
+        auto database = otherTenant(i);
+        confirmed(Record{1, database, old, tenantB.number}.send(log).wait(wait), 1, database);
+      }
+      confirmed(Record{1}.send(log).wait(wait), 1);
+      if (closed) io.fences.emplace_back(tenantB, old);
+      io.backgroundOrder = {4, 0, 1, 2, 3};
+      io.create.hold = true;
+      auto drain = log.tick(90000);
+      for (unsigned i = 0; i < 5; ++i) {
+        KJ_REQUIRE(!drain.poll(wait) && io.attempts.size() == i + 1);
+        auto index = closed ? (i + 1) % 5 : i;
+        KJ_REQUIRE(io.attempts.back().database == (index ? otherTenant(index) : db));
+        io.create.waiting.at(i)->fulfill();
+      }
+      drain.wait(wait);
+      KJ_REQUIRE(io.attempts.size() == 5 && io.durable.empty());
+    }
+  }
+}
+
+void dueDuringTrim(kj::WaitScope& wait) {
+  for (bool reply : {false, true}) {
+    Fake io;
+    PartnerLimits limits;
+    limits.recoveryUploads = 1;
+    PartnerLog log("peer", io, 30000, io.limit, io, limits);
+    confirmed(Record{1}.send(log).wait(wait), 1);
+    auto& trim = reply ? io.trimReply : io.evidence;
+    trim.hold = true;
+    auto first = log.tick(90000);
+    KJ_REQUIRE(!first.poll(wait) && io.bucket.size() == 1 && trim.waiting.size() == 1);
+    // Rechecking the already published target has nothing to send.
+    auto same = log.tick(90000);
+    KJ_REQUIRE(same.poll(wait) && io.attempts.size() == 1);
+    same.wait(wait);
+    confirmed(Record{2}.send(log, 90001).wait(wait), 2);
+    if (reply) {
+      // Once the first trim is durable the receipt clock starts at 90001.
+      log.tick(180000).wait(wait);
+      KJ_REQUIRE(io.attempts.size() == 1);
+    }
+    auto due = log.tick(180001);
+    wait.poll();
+    KJ_REQUIRE(io.attempts.size() == 2 && io.attempts.back().file.start == 2);
+    KJ_REQUIRE(trim.waiting.size() == 1 && io.durable.size() == (reply ? 1 : 2));
+    KJ_REQUIRE(io.streams[0].uploadedThrough == unsigned(reply));
+    if (!reply) { KJ_REQUIRE(!first.poll(wait)); }
+    trim.release();
+    first.wait(wait);
+    due.wait(wait);
+    KJ_REQUIRE(io.durable.empty() && io.trims == 2 && io.attempts.size() == 2);
+  }
+}
+
+void closedBeforeTimer(kj::WaitScope& wait) {
+  Fake io;
+  io.pageSizeLimit = 3;
+  PartnerLimits limits;
+  limits.recoveryUploads = 2;
+  PartnerLog log("peer", io, 30000, io.limit, io, limits);
+  for (auto database : {otherTenant(3), otherTenant(4), otherTenant(1), otherTenant(2)})
+    confirmed(Record{1, database, old, tenantB.number}.send(log).wait(wait), 1, database);
+  confirmed(Record{1}.send(log).wait(wait), 1);
+  io.fences.emplace_back(tenantB, old);
+  io.backgroundOrder = {0, 1, 4, 2, 3};
+  io.create.hold = true;
+  auto drain = log.tick(90000);
+  KJ_REQUIRE(!drain.poll(wait) && io.attempts.size() == 2);
+  for (auto n : {1u, 2u, 3u}) {
+    io.create.waiting.at(n)->fulfill();
+    KJ_REQUIRE(!drain.poll(wait) && io.attempts.size() == n + 2);
+    KJ_REQUIRE(io.attempts.back().database == (n == 3 ? db : otherTenant(n)));
+  }
+  io.create.release();
+  drain.wait(wait);
+}
+
+void nextTargetDuringTrim(kj::WaitScope& wait) {
+  Fake io;
+  PartnerLog log("peer", io, 30000, io.limit, io);
+  confirmed(Record{1}.send(log).wait(wait), 1);
+  io.evidence.hold = true;
+  auto first = log.tick(90000);
+  KJ_REQUIRE(!first.poll(wait) && io.bucket.size() == 1);
+  confirmed(Record{2}.send(log, 90001).wait(wait), 2);
+  auto finish = log.finish(shard, old, successor, {}, 1);
+  KJ_REQUIRE(!finish.poll(wait) && io.attempts.size() == 2 && io.durable.size() == 2);
+  io.evidence.release();
+  first.wait(wait);
+  finish.wait(wait);
+  KJ_REQUIRE(io.durable.empty() && io.attempts.size() == 2);
+}
+
+void scanOrder(kj::WaitScope& wait) {
+  for (bool scoped : {false, true}) {
+    for (bool reverse : {false, true}) {
+      Fake io;
+      PartnerLimits limits;
+      limits.recoveryUploads = limits.finishUploads = 2;
+      PartnerLog log("peer", io, 30000, io.limit, io, limits);
+      auto b = otherTenant(1), c = otherTenant(2);
+      for (auto database : {otherTenant(3), otherTenant(4), c, b})
+        confirmed(Record{1, database, old, tenantB.number}.send(log).wait(wait), 1, database);
+      confirmed(Record{1}.send(log).wait(wait), 1);
+      auto& order = scoped ? io.scopedOrder : io.backgroundOrder;
+      if (!reverse) order = {0, 1, 3, 2, 4};
+      io.create.hold = true;
+      if (!scoped) io.fences.emplace_back(tenantB, old);
+      auto drain = scoped ? log.finish(tenantB, old, successor, {}, 4).ignoreResult() : log.tick(90000);
+      KJ_REQUIRE(!drain.poll(wait) && io.attempts.size() == 2);
+      io.create.waiting.at(1)->fulfill();
+      KJ_REQUIRE(!drain.poll(wait) && io.attempts.size() == 3);
+      KJ_REQUIRE(io.attempts[2].database == (reverse ? c : b));
+      io.create.waiting.at(2)->fulfill();
+      KJ_REQUIRE(!drain.poll(wait) && io.attempts.size() == 4);
+      KJ_REQUIRE(io.attempts[3].database == (reverse ? b : c));
+      io.create.waiting.at(3)->fulfill();
+      KJ_REQUIRE(!drain.poll(wait) && io.attempts.size() == (scoped ? 4 : 5));
+      if (!scoped) { KJ_REQUIRE(io.attempts.back().database == db); }
+      io.create.release();
+      drain.wait(wait);
+    }
+  }
+}
+
+void overlappingScans(kj::WaitScope& wait) {
+  for (bool reverse : {false, true}) {
+    for (bool early : {false, true}) {
+      Fake io;
+      PartnerLimits limits;
+      limits.recoveryUploads = limits.finishUploads = 1;
+      PartnerLog log("peer", io, 30000, io.limit, io, limits);
+      auto b = otherTenant(1), c = otherTenant(2);
+      confirmed(Record{1}.send(log).wait(wait), 1);
+      confirmed(Record{1, facet, successor}.send(log).wait(wait), 1, facet, successor);
+      for (auto database : {c, b})
+        confirmed(Record{1, database, old, tenantB.number}.send(log).wait(wait), 1, database);
+      io.fences.emplace_back(tenantB, old);
+      io.pageSizeLimit = 4;
+      (reverse ? io.backgroundOrder : io.scopedOrder) = {0, 1, 3, 2};
+      io.create.hold = true;
+      auto a = log.finish(shard, old, successor, {}, 1);
+      KJ_REQUIRE(!a.poll(wait));
+      // Fill recovery with a different, closed stream.
+      io.fences.emplace_back(shard, successor);
+      auto scan = log.tick(1);
+      KJ_REQUIRE(!scan.poll(wait) && io.attempts.size() == 2);
+      auto before = log.activity();
+      KJ_REQUIRE(before.queuedUploads == 2);
+      if (early) {
+        io.create.waiting.at(1)->fulfill();
+        KJ_REQUIRE(!scan.poll(wait) && io.attempts.size() == 3);
+      }
+      auto second = log.finish(tenantB, old, successor, {}, 2);
+      KJ_REQUIRE(!second.poll(wait));
+      KJ_REQUIRE(log.activity().queuedUploads == before.queuedUploads);
+      if (!early) io.create.waiting.at(0)->fulfill();
+      KJ_REQUIRE(!second.poll(wait) && io.attempts.size() == 3);
+      KJ_REQUIRE(io.attempts[2].database == (reverse ? b : c));
+      io.create.waiting.at(2)->fulfill();
+      KJ_REQUIRE(!second.poll(wait) && io.attempts.size() == 4);
+      KJ_REQUIRE(io.attempts[3].database == (reverse ? c : b));
+      io.create.release();
+      second.wait(wait);
+      scan.wait(wait);
+      a.wait(wait);
+      KJ_REQUIRE(io.attempts.size() == 4 && io.durable.empty());
+    }
+  }
+}
+
+void slotHandoff(kj::WaitScope& wait) {
+  for (auto count : {33u, 200u}) {
+    Fake io;
+    io.pageSizeLimit = 32;
+    PartnerLimits limits;
+    limits.recoveryUploads = count == 33 ? 2 : 1;
+    PartnerLog log("peer", io, 30000, io.limit, io, limits);
+    for (uint32_t i = 1; i <= count; ++i) {
+      Database database{db.object, i};
+      confirmed(Record{1, database}.send(log).wait(wait), 1, database);
+    }
+    io.create.hold = true;
+    auto scan = log.tick(90000);
+    KJ_REQUIRE(!scan.poll(wait) && io.attempts.size() == limits.recoveryUploads);
+    for (auto i = limits.recoveryUploads - 1; i < count - 1; ++i) {
+      auto before = log.activity().slotHandoffs;
+      io.create.waiting.at(i)->fulfill();
+      KJ_REQUIRE(!scan.poll(wait) && io.attempts.size() == i + 2);
+      KJ_REQUIRE(io.attempts.back().database.number == i + 2);
+      KJ_REQUIRE(log.activity().slotHandoffs <= before + 1);
+    }
+    io.create.release();
+    scan.wait(wait);
+    KJ_REQUIRE(io.bucket.size() == count && io.durable.empty());
+    KJ_REQUIRE(log.activity().queuedUploads == log.activity().slotHandoffs);
+    KJ_REQUIRE(log.activity().slotHandoffs >= 32 - limits.recoveryUploads);
+  }
+}
+
+// A verified snapshot can prove publication of the first held record.
+// Its suffix has the same timing as a suffix after our own create.
+void suffixAfterSnapshot(kj::WaitScope& wait) {
+  for (bool reply : {false, true}) {
+    Fake io;
+    PartnerLog log("peer", io, 30000, io.limit, io);
+    Record second{2};
+    second.proven = true;
+    confirmed(second.send(log).wait(wait), 2);
+    confirmed(Record{3}.send(log).wait(wait), 3);
+    io.files = {{"snapshot", {1, 2, second.post, pageSize}}};
+    io.bucket.emplace_back(FileKey{db, {File::SNAPSHOT, 1, 2, old}}, "snapshot");
+    auto& trim = reply ? io.trimReply : io.evidence;
+    trim.hold = true;
+    auto answer = log.finish(shard, old, successor, {}, 1);
+    KJ_REQUIRE(!answer.poll(wait) && io.verified == 1 && trim.waiting.size() == 1);
+    KJ_REQUIRE(io.attempts.size() == 1 && io.attempts.front().file.start == 3);
+    KJ_REQUIRE(io.hints.size() == 1 && io.durable.size() == (reply ? 1 : 2));
+    KJ_REQUIRE(io.streams.front().uploadedThrough == (reply ? 2 : 1));
+    trim.release();
+    KJ_REQUIRE(answer.wait(wait).databases == std::vector<Database>{db});
+    KJ_REQUIRE(io.streams.front().uploadedThrough == 3 && io.durable.empty());
+    // The snapshot covers 2, but this partner published 3 itself.
+    log.uploaded({db, shard.number, old, 2}, 1).wait(wait);
+    KJ_REQUIRE(log.finish(shard, old, successor, {}, 1).wait(wait).databases == std::vector<Database>{db});
+    log.uploaded({db, shard.number, old, 3}, 2).wait(wait);
+    KJ_REQUIRE(log.finish(shard, old, successor, {}, 1).wait(wait).databases.empty());
+    KJ_REQUIRE(io.attempts.size() == 1);
+  }
+}
+
+// Durable §§6.3, 10: B takes the slot after A publishes both files.
+// A can lose its namespace during either serialized trim. Departure must
+// still wait for A's reclamation, without discarding B's metadata.
+void deletionAfterHandoff(kj::WaitScope& wait) {
+  for (bool finalTrim : {true, false}) {
+    Fake io;
+    io.limit = 620;
+    PartnerLimits limits;
+    limits.recoveryUploads = 1;
+    PartnerLog log("peer", io, 30000, io.limit, io, limits);
+    auto b = otherTenant();
+    confirmed(Record{1}.send(log).wait(wait), 1);
+    confirmed(Record{2}.send(log).wait(wait), 2);
+    confirmed(Record{1, b, old, tenantB.number}.send(log).wait(wait), 1, b);
+    io.trimReply.hold = true;
+    auto leaving = log.leavePermanently();
+    KJ_REQUIRE(!leaving.poll(wait) && io.attempts.size() == 3 && io.attempts.back().database == b);
+    KJ_REQUIRE(log.activity().slotHandoffs == 1 && io.trimReply.waiting.size() == 2);
+    io.trimReply.waiting[1]->fulfill();  // B's trim completes first.
+    if (finalTrim) io.trimReply.waiting[0]->fulfill();
+    KJ_REQUIRE(!leaving.poll(wait) && io.streams.front().uploadedThrough == (finalTrim ? 2 : 1));
+    io.status = PartnerNamespace::MARKED_DELETED;
+    io.discardGate.hold = true;
+    io.trimReply.release();
+    KJ_REQUIRE(!leaving.poll(wait) && io.discardRequests == 1);
+    io.discardGate.release();
+    leaving.wait(wait);
+    KJ_REQUIRE(io.discards == 1 && io.rows.size() == 1 && io.durable.empty());
+    auto kept = io.lookup({b, tenantB.number, old, 0});
+    KJ_REQUIRE(kept.has_value() && kept->uploadedThrough == 1);
+    KJ_REQUIRE(io.trims == (finalTrim ? 3 : 2) && io.attempts.size() == 3);
+  }
+}
+
+void publishBeforeTrim(kj::WaitScope& wait) {
+  for (auto count : {2u, 40u}) {
+    for (bool reply : {false, true}) {
+      Fake io;
+      if (count == 2) io.limit = 620;
+      PartnerLog log("peer", io, 30000, io.limit, io);
+      for (uint64_t n = 1; n <= count; ++n) confirmed(Record{n}.send(log).wait(wait), n);
+      io.create.hold = true;
+      auto& hold = reply ? io.trimReply : io.evidence;
+      hold.hold = true;
+      auto drain = count == 2 ? log.finish(shard, old, successor, {}, 1).ignoreResult() : log.tick(90000);
+      KJ_REQUIRE(!drain.poll(wait) && io.attempts.size() == 1 && hold.waiting.empty());
+      io.create.waiting.front()->fulfill();
+      KJ_REQUIRE(!drain.poll(wait) && io.attempts.size() == 2 && io.bucket.size() == 1);
+      auto boundary = count == 2 ? 1u : 32u;
+      KJ_REQUIRE(io.attempts[1].file.start == boundary + 1 && io.attempts[1].file.end == count);
+      io.create.release();
+      KJ_REQUIRE(!drain.poll(wait) && io.bucket.size() == 2 && hold.waiting.size() == 1);
+      KJ_REQUIRE(io.streams[0].uploadedThrough == (reply ? boundary : 0));
+      KJ_REQUIRE(io.durable.size() == count - io.streams[0].uploadedThrough);
+      hold.release();
+      drain.wait(wait);
+      KJ_REQUIRE(io.trims == 2 && io.streams[0].uploadedThrough == count && io.durable.empty());
+    }
+  }
+}
+
+// Durable §§6.3, 10: a continuation joins no new drain. Deletion during
+// either the recovery check or the named-page mark still requires
+// reclamation and cannot yield a vote.
+void deletionDuringContinuation(kj::WaitScope& wait) {
+  for (unsigned mark : {1u, 2u}) {
+    Fake io;
+    PartnerLimits limits;
+    limits.pendingScopes = 1;
+    std::string cursor;
+    {
+      PartnerLog log("peer", io, 30000, io.limit, io, limits);
+      confirmed(Record{1}.send(log).wait(wait), 1);
+      confirmed(Record{1, facet}.send(log).wait(wait), 1, facet);
+      io.deletedFacets.insert(Fake::markOf(facet));
+      auto first = log.finish(shard, old, successor, {}, 1).wait(wait);
+      KJ_REQUIRE(first.databases == std::vector<Database>{db} && !first.next.empty());
+      cursor = first.next;
+    }
+    PartnerLog log("peer", io, 30000, io.limit, io, limits);
+    auto b = otherTenant();
+    confirmed(Record{1, b, old, tenantB.number}.send(log).wait(wait), 1, b);
+    io.create.hold = true;
+    auto busy = log.finish(tenantB, old, successor, {}, 1);
+    KJ_REQUIRE(!busy.poll(wait) && log.activity().pendingScopes == 1);
+    io.holdMark = io.markReads + mark;
+    io.markGate.hold = io.discardGate.hold = true;
+    auto row = io.rows.at(Fake::key({facet, shard.number, old, 0}));
+    auto next = log.finish(shard, old, successor, cursor, 1);
+    KJ_REQUIRE(!next.poll(wait) && io.markGate.waiting.size() == 1);
+    io.status = mark == 1 ? PartnerNamespace::MARKED_DELETED : PartnerNamespace::REMOVED;
+    io.markGate.release();
+    KJ_REQUIRE(!next.poll(wait) && io.discardRequests == 1 && io.discards == 0, mark);
+    io.discardGate.release();
+    fails(kj::mv(next), wait, "inactive namespace");
+    KJ_REQUIRE(!io.lookup({facet, shard.number, old, 0}) && io.discards == 1);
+    auto& answer = io.roster[Fake::Scope{shard.namespaceId, shard.number, old}];
+    KJ_REQUIRE(!answer.contains(row));
+    KJ_REQUIRE(!busy.poll(wait) && io.attempts.size() == 2 && io.settles == 1);
+    io.create.release();
+    busy.wait(wait);
+  }
+}
+
+// A settled facet can still appear on a later page after a restart.
+// Even with the only drain occupied, its page must recheck the mark.
+void settledContinuationAtCapacity(kj::WaitScope& wait) {
+  Fake io;
+  PartnerLimits limits;
+  limits.pendingScopes = 1;
+  auto root = otherTenant();
+  auto child = otherTenant(1);
+  auto sibling = otherTenant(2);
+  io.pageSizeLimit = 1;
+  std::string cursor;
+  {
+    PartnerLog log("peer", io, 30000, io.limit, io, limits);
+    for (auto& database : {root, child, sibling})
+      confirmed(Record{1, database, old, tenantB.number}.send(log).wait(wait), 1, database);
+    // The barrier will fence the sibling's second record unsaved.
+    io.copyToWorker = io.failFlush = io.failSettlement = true;
+    fails(Record{2, sibling, old, tenantB.number}.send(log), wait, "worker barrier failed");
+    io.copyToWorker = io.failFlush = io.failSettlement = false;
+    io.deletedFacets.insert(Fake::markOf(child));
+    io.deletedFacets.insert(Fake::markOf(sibling));
+    io.loseDiscardReply = true;
+    fails(log.tick(90000), wait, "lost settlement reply");
+    io.loseDiscardReply = false;
+    auto first = log.finish(tenantB, old, successor, {}, 1).wait(wait);
+    KJ_REQUIRE(first.databases == std::vector<Database>{root} && !first.next.empty());
+    cursor = first.next;
+  }
+  auto settlements = io.settles;
+  KJ_REQUIRE(settlements >= 2 && io.attempts.size() == 1 && io.attempts.front().database == root);
+  PartnerLog restarted("peer", io, 30000, io.limit, io, limits);
+  confirmed(Record{1}.send(restarted).wait(wait), 1);
+  io.create.hold = true;
+  auto busy = restarted.finish(shard, old, successor, {}, 1);
+  KJ_REQUIRE(!busy.poll(wait) && restarted.activity().pendingScopes == 1);
+  io.failMarkRead = true;
+  fails(restarted.finish(tenantB, old, successor, cursor, 1), wait, "facet mark read failed");
+  io.failMarkRead = false;
+  // A later metadata page with an incomplete settlement still needs a
+  // reservation, even though the next answer page names only the child.
+  auto& later = io.streams.at(io.rows.at(Fake::key({sibling, tenantB.number, old, 0})));
+  KJ_REQUIRE(later.durable.through == 1 && later.closedThrough == 2 && later.settledThrough == 2);
+  later.settledThrough.reset();
+  fails(restarted.finish(tenantB, old, successor, cursor, 1), wait, "outstanding partner finishes");
+  // Covering only the durable prefix misses the admitted record.
+  later.settledThrough = 1;
+  fails(restarted.finish(tenantB, old, successor, cursor, 1), wait, "outstanding partner finishes");
+  later.settledThrough = 2;
+  // Check both closed rows, then the mark on the named page itself.
+  io.holdMark = io.markReads + 3;
+  io.markGate.hold = true;
+  auto page = restarted.finish(tenantB, old, successor, cursor, 1);
+  KJ_REQUIRE(!page.poll(wait) && io.markGate.waiting.size() == 1);
+  io.markGate.release();
+  auto next = page.wait(wait);
+  KJ_REQUIRE(next.databases == std::vector<Database>{child} && !next.next.empty());
+  auto last = restarted.finish(tenantB, old, successor, next.next, 1).wait(wait);
+  KJ_REQUIRE(last.databases == std::vector<Database>{sibling} && last.next.empty());
+  KJ_REQUIRE(!busy.poll(wait));
+  KJ_REQUIRE(io.settles == settlements);
+  KJ_REQUIRE(io.attempts.size() == 2 && io.attempts.back().database == db);
+  io.create.release();
+  busy.wait(wait);
+}
+
+void continuationAtCapacity(kj::WaitScope& wait) {
+  Fake io;
+  PartnerLimits limits;
+  limits.pendingScopes = 1;
+  PartnerLog log("peer", io, 30000, io.limit, io, limits);
+  auto b = otherTenant();
+  for (auto number : {0u, 1u, 2u}) {
+    auto database = otherTenant(number);
+    confirmed(Record{1, database, old, tenantB.number}.send(log).wait(wait), 1, database);
+  }
+  auto first = log.finish(tenantB, old, successor, {}, 1).wait(wait);
+  KJ_REQUIRE(first.databases == std::vector<Database>{b} && !first.next.empty());
+  confirmed(Record{1}.send(log).wait(wait), 1);
+  io.create.hold = true;
+  auto a = log.finish(shard, old, successor, {}, 1);
+  KJ_REQUIRE(!a.poll(wait) && log.activity().pendingScopes == 1);
+  // The cursor cannot substitute for either proof.
+  io.fences.erase(io.fences.begin());
+  fails(log.finish(tenantB, old, successor, first.next, 1), wait, "outstanding partner finishes");
+  io.fences.emplace_back(tenantB, old);
+  auto retained = io.rows.at(Fake::key({b, tenantB.number, old, 1}));
+  auto& journal = io.pending[{tenantB.namespaceId, tenantB.number, old}];
+  journal.insert(retained);
+  fails(log.finish(tenantB, old, successor, first.next, 1), wait, "outstanding partner finishes");
+  journal.erase(retained);
+  // Bypass the drain reservation, but still check the mark on this page.
+  io.failMarkRead = true;
+  fails(log.finish(tenantB, old, successor, first.next, 1), wait, "facet mark read failed");
+  io.failMarkRead = false;
+  auto next = log.finish(tenantB, old, successor, first.next, 1).wait(wait);
+  KJ_REQUIRE(next.databases == std::vector<Database>{otherTenant(1)} && !next.next.empty());
+  auto last = log.finish(tenantB, old, successor, next.next, 1).wait(wait);
+  KJ_REQUIRE(last.databases == std::vector<Database>{otherTenant(2)} && last.next.empty());
+  fails(log.finish(tenantB, Term{1, 4}, successor, {}, 1), wait, "outstanding partner finishes");
+  KJ_REQUIRE(!a.poll(wait) && log.activity().pendingScopes == 1);
+  io.create.release();
+  a.wait(wait);
+}
+
 void pagedRetry(kj::WaitScope& wait) {
   Fake io;
   std::string cursor;
@@ -2734,10 +3899,13 @@ void deletionDuringPublication(kj::WaitScope& wait) {
     split.trimReply.hold = true;
     auto leaving = partner.leavePermanently();
     KJ_REQUIRE(!leaving.poll(wait) && split.trims == 1 && split.durable.size() == 1);
+    // Both files can be published before the first trim reply. Deletion
+    // still prevents the second trim from recreating the journal.
+    KJ_REQUIRE(split.attempts.size() == 2 && split.bucket.size() == 2);
     split.status = PartnerNamespace::MARKED_DELETED;
     split.trimReply.release();
     leaving.wait(wait);
-    KJ_REQUIRE(split.hints.size() == (database == db ? 1 : 0) && split.attempts.size() == 1);
+    KJ_REQUIRE(split.hints.size() == (database == db ? 2 : 0) && split.attempts.size() == 2);
     KJ_REQUIRE(split.trims == 1 && split.discards == 1 && split.durable.empty());
   }
 
@@ -4174,6 +5342,67 @@ void coveredDuringVerification(kj::WaitScope& wait) {
   KJ_REQUIRE(io.attempts.size() == 1 && io.listed == 1);
 }
 
+// Durable §6.3: coverage can arrive before the predecessor read has a
+// cancellation waiter. The negative mark must not start a stale listing
+// or keep the only finish slot, even if the owner's trim reply is late.
+void coveredDuringMark(kj::WaitScope& wait) {
+  for (bool lateReply : {false, true}) {
+    Fake io;
+    PartnerLimits limits;
+    limits.finishUploads = 1;
+    PartnerLog log("peer", io, 30000, io.limit, io, limits);
+    Record a{2, facet};
+    a.proven = true;
+    confirmed(a.send(log).wait(wait), 2, facet);
+    auto other = otherTenant();
+    confirmed(Record{1, other, old, tenantB.number}.send(log).wait(wait), 1, other);
+    io.holdMark = 1;
+    io.markGate.hold = io.imageRead.hold = true;
+    auto first = log.finish(shard, old, successor, {}, 4);
+    KJ_REQUIRE(!first.poll(wait) && io.markReads == 1 && io.listed == 0);
+    auto second = log.finish(tenantB, old, successor, {}, 4);
+    KJ_REQUIRE(!second.poll(wait) && log.activity().queuedUploads == 1);
+    io.trimReply.hold = lateReply;
+    auto notice = log.uploaded({facet, shard.number, old, 2}, 1000);
+    KJ_REQUIRE(notice.poll(wait) == !lateReply && io.streams.front().notifiedThrough == 2);
+    io.trimReply.hold = false;  // B can trim while A's reply stays held.
+    io.markGate.release();
+    KJ_REQUIRE(second.poll(wait) && first.poll(wait));
+    KJ_REQUIRE(log.activity().slotHandoffs == 1 && io.listed == 0 && io.verified == 0);
+    KJ_REQUIRE(first.wait(wait).databases.empty());
+    KJ_REQUIRE(second.wait(wait).databases == std::vector<Database>{other});
+    io.trimReply.release();
+    notice.wait(wait);
+    io.imageRead.release();
+    wait.poll();
+    KJ_REQUIRE(io.attempts.size() == 1 && io.attempts.front().database == other);
+  }
+}
+
+// Namespace deletion still requires reclaiming the covered row (§10).
+void deletionDuringMark(kj::WaitScope& wait) {
+  Fake io;
+  PartnerLog log("peer", io, 30000, io.limit, io);
+  Record a{2, facet};
+  a.proven = true;
+  confirmed(a.send(log).wait(wait), 2, facet);
+  io.holdMark = 1;
+  io.markGate.hold = io.imageRead.hold = true;
+  auto leaving = log.leavePermanently();
+  KJ_REQUIRE(!leaving.poll(wait) && io.markReads == 1 && io.listed == 0);
+  io.trimReply.hold = true;
+  auto notice = log.uploaded({facet, shard.number, old, 2}, 1000);
+  KJ_REQUIRE(!notice.poll(wait) && io.streams.front().notifiedThrough == 2);
+  io.status = PartnerNamespace::MARKED_DELETED;
+  io.unreadable = facet;  // Reclaim before consulting the obsolete position.
+  io.markGate.release();
+  KJ_REQUIRE(leaving.poll(wait) && io.listed == 0);
+  leaving.wait(wait);
+  KJ_REQUIRE(io.rows.empty() && io.discards == 1 && io.attempts.empty());
+  io.trimReply.release();
+  notice.wait(wait);
+}
+
 // Durable §4.1: a deleted facet's charges, including a worker-owned copy,
 // survive a held and then failed settlement and return exactly once.
 void facetWorkerCharge(kj::WaitScope& wait) {
@@ -4392,7 +5621,10 @@ void deletionDuringDeparture(kj::WaitScope& wait) {
     }
     auto leaving = log.leavePermanently();
     KJ_REQUIRE(!leaving.poll(wait), int(step));
-    if (step == HINT) log.uploaded({db, shard.number, old, 1}, 1000).wait(wait);
+    if (step == HINT) {
+      log.uploaded({db, shard.number, old, 1}, 1000).wait(wait);
+      KJ_REQUIRE(!leaving.poll(wait));
+    }
     io.status = PartnerNamespace::MARKED_DELETED;
     io.markGate.release();
     io.hint.release();
@@ -4688,6 +5920,42 @@ int main() {
   packedPages(wait);
   damagedReplay(wait);
   missingSuffix(wait);
+  proofBeforeMark(wait);
+  noticeBehindFirstTrim(wait);
+  retryAfterSecondPut(wait);
+  finishBeforeQueuedTimer(wait);
+  queuedBeforeFreshVisit(wait);
+  parkedTrimProgress(wait);
+  dueDuringRunningPublisher(wait);
+  pastFullTrimPage(wait);
+  noticeDuringSettlement(wait);
+  coverageAcrossBatch(wait);
+  releaseCoveredPieces(wait);
+  spareJoinsQueue(wait);
+  scopedOrderFirst(wait);
+  tickDuringSpareTrim(wait);
+  tickBeforeSlotReturn(wait);
+  cleanupBeforeTimerPass(wait);
+  yieldDuringPriorityWalk(wait);
+  observedCoverage(wait);
+  repeatedNoticeAfterRestart(wait);
+  deadlineBehindHint(wait);
+  eitherSlotReturns(wait);
+  cleanupBehindDeadline(wait);
+  nextPageDuringTrim(wait);
+  timerOnlyFirstPage(wait);
+  dueDuringTrim(wait);
+  closedBeforeTimer(wait);
+  nextTargetDuringTrim(wait);
+  scanOrder(wait);
+  overlappingScans(wait);
+  slotHandoff(wait);
+  suffixAfterSnapshot(wait);
+  publishBeforeTrim(wait);
+  deletionAfterHandoff(wait);
+  continuationAtCapacity(wait);
+  settledContinuationAtCapacity(wait);
+  deletionDuringContinuation(wait);
   pagedRetry(wait);
   deletionDuringPublication(wait);
   fullBeforeDeletionTick(wait);
@@ -4737,6 +6005,8 @@ int main() {
   proofDuringVerification(wait);
   deletionAfterNoticeDuringRead(wait);
   coveredDuringVerification(wait);
+  coveredDuringMark(wait);
+  deletionDuringMark(wait);
   facetWorkerCharge(wait);
   predecessorReadCounts(wait);
   predecessorTriggers(wait);
