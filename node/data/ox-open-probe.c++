@@ -27,6 +27,29 @@ using probe::Disk;
 using probe::Delivery;
 using probe::GuardedWrite;
 
+// Only the database scans of this one isolated open use this adapter.
+// Capture the actual page before the opener filters unknown names.
+struct ObservedListing {
+  ObjectStore& objects;
+  std::string response;
+
+  auto get(std::string name) { return objects.get(std::move(name)); }
+  auto createOnce(std::string name, std::string bytes) {
+    return objects.createOnce(std::move(name), std::move(bytes));
+  }
+  kj::Promise<ObjectListingPage> listPage(std::string prefix, uint32_t limit, std::string cursor) {
+    KJ_REQUIRE(response.empty(), "previous listing receipt not consumed");
+    auto page = co_await objects.listPage(std::move(prefix), limit, cursor);
+    auto first = page.objects.empty() ? std::string() : page.objects.front().key;
+    auto last = page.objects.empty() ? std::string() : page.objects.back().key;
+    response = ",\"storePage\":{\"requestCursor\":\"" + jsonEscape(cursor) +
+        "\",\"nextToken\":\"" + jsonEscape(page.nextToken) +
+        "\",\"firstKey\":\"" + jsonEscape(first) + "\",\"lastKey\":\"" + jsonEscape(last) +
+        "\",\"count\":" + std::to_string(page.objects.size()) + ",\"success\":true}";
+    co_return page;
+  }
+};
+
 void run() {
   ObjectStoreConfig config;
   auto port = line();
@@ -63,6 +86,7 @@ void run() {
   check().wait(wait);
   // One process per isolated recovery worker. A delayed receipt can only
   // block this worker. The parent associates the channel with one attempt.
+  ObservedListing listing{objects, {}};
   unsigned next = 0;
   std::optional<WriteAttempt> attempt;
   auto observe = [&](OpenEvent event) -> kj::Promise<void> {
@@ -74,6 +98,10 @@ void run() {
               << "\",\"size\":\"" << event.size << "\",\"through\":\"" << event.through
               << "\",\"preChecksum\":\"" << event.preChecksum << "\",\"postChecksum\":\""
               << event.postChecksum << "\",\"pageSize\":" << event.pageSize;
+    if (event.operation == "listing") {
+      KJ_REQUIRE(!listing.response.empty(), "missing store page");
+      std::cout << std::exchange(listing.response, std::string{});
+    }
     if (attempt) {
       std::cout << ",\"walOpen\":\"" << attempt->open << "\",\"walSequence\":\""
                 << attempt->sequence << "\"";
@@ -104,7 +132,7 @@ void run() {
     co_return !(co_await terms.release(shard, candidate.number));
   };
   KJ_REQUIRE(latest(epoch).wait(wait), "missing OPEN grant");
-  BucketOpenStore store(objects, local, db, epoch, expected, latest, holder);
+  BucketOpenStore store(listing, local, db, epoch, expected, latest, holder);
 
   OpenBoundary boundary(db, epoch, holder, local, check, observe);
   auto directory = boundary.select(store).wait(wait);

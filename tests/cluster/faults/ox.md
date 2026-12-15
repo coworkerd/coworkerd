@@ -14,6 +14,17 @@ Install the root history and a typed, unreleased OPEN for a one-shard
 namespace with owner `owner`, node epoch 1 and no partners. Keep the
 lease and membership fixed for the duration of this isolated check.
 
+Pass a synchronous `onListing(page)` callback to `oxOpen` to keep store
+evidence in the fixture. The callback receives the exact `step`,
+`openAttempt` and `pageId` before the existing `listing` barrier. Match
+the step and its detail's `pageId`, even when two pages have identical
+offsets and counts. Each successful response supplies `success`,
+`requestCursor`, `nextToken`, `count`, `firstKey` and `lastKey` before
+filtering. Empty pages have empty boundary keys. A final empty page still
+requires its own receipt. An unsuccessful call produces no success
+receipt. A repeated continuation or incomplete scan cannot release a
+cut. Raw cursors stay out of the barrier trace.
+
 ```js
 const position = oxPosition({ database, requestId });
 const cut = barriers.hold(barriers.step('owner', 'cut-after', position, attempt));

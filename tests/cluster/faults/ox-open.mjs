@@ -60,11 +60,13 @@ export async function oxOpen(binary, barriers, options) {
   const admission = ['admission-before', 'admission-granted', 'admission-live', 'local-commit'];
   const after = write === 'orphan' ? publication.slice(0, 2) : publication;
   const tail = guarded ? [...admission, ...after] : write ? [...after] : [];
-  let wal;
+  let wal, cursor = '';
+  const tokens = new Set();
   await runWorker(binary, barriers, options, action, (operation, receiptId, detail, sequence) => {
     if (sequence === 1) assert.equal(operation, 'first-open', 'missing open trigger');
     if (served) assert.equal(operation, tail.shift(), 'invalid post-open sequence');
     else assert.ok(!publication.includes(operation) && !admission.includes(operation), 'write before service');
+    if (operation !== 'listing') assert.equal(cursor, '', 'unfinished listing');
     if (operation === 'cut-before') cut = detail.key;
     if (operation === 'cut-after' || (operation === 'cut-answer' && cut)) {
       assert.equal(detail.key, cut, 'different cut');
@@ -84,10 +86,28 @@ export async function oxOpen(binary, barriers, options) {
     if (part) Object.assign(value, { parent, openAttempt: attempt });
     switch (operation) {
       case 'first-open': value.trigger = 'request'; break;
-      case 'listing':
+      case 'listing': {
+        const page = detail.storePage;
+        assert.equal(page?.success, true, 'missing store response');
+        assert.equal(page.requestCursor, cursor, 'foreign listing cursor');
+        assert.equal(typeof page.nextToken, 'string');
+        if (!cursor) tokens.clear();
+        cursor = page.nextToken;
+        if (cursor) {
+          assert.ok(!tokens.has(cursor), 'repeated listing cursor');
+          tokens.add(cursor);
+        }
         value.offset = Number(detail.offset);
         value.count = Number(detail.size);
+        value.pageId = receiptId;
+        assert.ok(Number.isSafeInteger(page.count) && page.count >= value.count && value.count >= 0);
+        if (page.count) {
+          assert.ok(page.firstKey.startsWith(detail.key) && page.lastKey.startsWith(detail.key));
+        } else assert.ok(page.firstKey === '' && page.lastKey === '');
+        // Keep raw store cursors in the fixture, outside the barrier trace.
+        options.onListing?.({ ...page, pageId: receiptId, step, openAttempt: attempt });
         break;
+      }
       case 'read':
         value.begin = Number(detail.offset);
         value.end = value.begin + Number(detail.size);

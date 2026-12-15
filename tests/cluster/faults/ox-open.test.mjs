@@ -27,6 +27,7 @@ while (input.length < 11) input.push((await lines.next()).value);
 const mode = ${JSON.stringify(mode)};
 let index = 0;
 const ops = ['first-open', 'cut-before', 'cut-after', 'cut-answer', 'read', 'serve'];
+if (['pages', 'incomplete', 'repeated', 'foreign-page'].includes(mode)) ops.splice(1, 0, 'listing', 'listing');
 if (mode === 'early') ops.splice(4, 0, 'commit');
 if (mode === 'unanswered') ops.splice(3, 1);
 if (mode === 'paired') assert.equal(input[10], 'paired');
@@ -43,6 +44,12 @@ if (mode === 'missing') ops.pop();
 for (const operation of ops) {
   const receiptId = String(++index);
   const detail = {instance:input[8],term:input[9],key:'cut',through:'3',etag:'"exact"',offset:'7',size:'19'};
+  if (operation === 'listing') {
+    detail.offset = detail.size = '0';
+    detail.storePage = {requestCursor: index === 2 ? '' : mode === 'foreign-page' ? 'other' : 'cursor-A',
+      nextToken: index === 2 || mode === 'repeated' ? 'cursor-A' : mode === 'incomplete' ? 'cursor-B' : '',
+      count: 0, firstKey: '', lastKey: '', success: true};
+  }
   if (input[10] === 'partner-drain') {
     Object.assign(detail, {pageSize:4096, preChecksum:'9', postChecksum:'11'});
     if (index === 5 && mode === 'key') detail.key = 'wrong';
@@ -221,6 +228,36 @@ test('a new partner attempt binds the hint, log and settlement to one recovered 
       hold.release();
       await run;
       assert.equal(b.events.filter(e => e.action === 'reach').at(-1).step.operation, 'partner-settled');
+    });
+  }
+});
+
+test('equal empty LIST pages retain distinct store receipts before the cut', async t => {
+  for (const mode of ['pages', 'incomplete', 'repeated', 'foreign-page']) {
+    const { worker, options } = await fixture(t, mode);
+    const seen = [];
+    await withBarriers(mode, async b => {
+      const run = oxOpen(worker, b, { ...options, onListing: page => seen.push(page) });
+      if (mode !== 'pages') {
+        const failures = { incomplete: /unfinished listing/, repeated: /repeated listing cursor/,
+          'foreign-page': /foreign listing cursor/ };
+        await assert.rejects(run, failures[mode]);
+        assert.ok(!b.events.some(e => e.step.operation === 'cut-before'));
+        return;
+      }
+      await run;
+      const rows = b.events.filter(e => e.action === 'reach' && e.step.operation === 'listing');
+      assert.equal(rows.length, 2);
+      assert.deepEqual(seen.map(v => [v.requestCursor, v.nextToken]), [['', 'cursor-A'], ['cursor-A', '']]);
+      assert.notEqual(rows[0].step.position, rows[1].step.position);
+      assert.notEqual(rows[0].detail.pageId, rows[1].detail.pageId);
+      for (const [i, { step, detail }] of rows.entries()) {
+        assert.deepEqual(step, seen[i].step);
+        assert.equal(detail.pageId, seen[i].pageId);
+        assert.equal(seen[i].openAttempt, options.attempt);
+        assert.deepEqual([detail.offset, detail.count], [0, 0]);
+        assert.ok(!Object.values(detail).includes('cursor-A'));
+      }
     });
   }
 });
