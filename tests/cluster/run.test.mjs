@@ -4,7 +4,8 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { beforeEach, test } from 'node:test';
-import { webSocketLocalPlacement } from './cases.mjs';
+import { cases, threadedDatabaseRelease, webSocketLocalPlacement } from './cases.mjs';
+import { ingressPlacementDefault } from './ingress-placement.mjs';
 import { Cluster } from './cluster.mjs';
 import { main, runSuite } from './run.mjs';
 import { tenantLogDelivery } from './tenant-log-delivery.mjs';
@@ -21,15 +22,38 @@ beforeEach(t => { t.mock.method(console, 'log', () => {}); });
 
 // Record the real project selection and callbacks without starting any daemons.
 // A single shard excludes archive-only repetitions.
-async function projects(...args) {
+function projects(...args) {
+  return recordProjects(args.length ? args : ['--shard', '1/1']);
+}
+
+async function recordProjects(args) {
   const starts = [];
-  await main(['kernel', ...(args.length ? args : ['--shard', '1/1'])],
+  await main(['kernel', ...args],
     async (selected, kernel, signal, options, freshAfterFailure) => {
       starts.push({ selected, options, freshAfterFailure, names: selected.map(([name]) => name) });
       return 0;
     });
   return starts;
 }
+
+test('the regular project checks the database release before other SQL work and kills the owner last', async () => {
+  const release = 'durable-threaded-database-release';
+  const expected = [
+    ['ingress-placement-default', ingressPlacementDefault],
+    [release, threadedDatabaseRelease],
+    ...Object.entries(cases),
+  ];
+  assert.ok(!Object.hasOwn(cases, release), 'the kernel profiler keeps its original workloads');
+  assert.equal(expected.at(-1)[0], 'durable-takeover');
+  for (const starts of [await recordProjects([]), await projects()]) {
+    const regular = starts.filter(p => p.names.includes(release) || p.names.includes('ingress-placement-default'));
+    assert.deepEqual(regular.map(p => p.selected), [expected]);
+    assert.equal(regular[0].options, undefined);
+  }
+  const named = await projects(release);
+  assert.deepEqual(named.map(p => p.selected), [[[release, threadedDatabaseRelease]]]);
+  assert.equal(named[0].options, undefined);
+});
 
 test('maximum messages share only the two ingress-placement routes', async () => {
   const routes = (await projects()).filter(({ names }) => names.some(name => name.startsWith(prefix)));
@@ -285,7 +309,7 @@ test('busy project recovery preserves all outcomes and requires successful teard
 
 test('every shard count partitions whole projects by load in registration order', async () => {
   const weights = new Map([
-    ['ingress-placement-default', 6], ['websocket-local-placement', 2], ['native-session-working-set', 4],
+    ['ingress-placement-default', 7], ['websocket-local-placement', 2], ['native-session-working-set', 4],
     ['outbound-worker', 4], ['live-request-lease', 9],
   ]);
   const all = (await projects()).map(p => p.names);
