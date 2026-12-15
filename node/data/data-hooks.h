@@ -16,6 +16,7 @@ namespace data {
 
 class NodeGrant;
 class NodeFinishReceiver;
+class NamespaceRevocations;
 class LocalPartner;
 struct LocalFinish;
 struct PartnerAuthority;
@@ -45,6 +46,8 @@ struct DataHooks {
   catalog::TenantAccess& tenants;
   NodeRecovery recovery;
   PeerLookup lookup = {};
+  // Same deletion notices as dispatch. Required to accept remote work.
+  std::shared_ptr<NamespaceRevocations> revocations = {};
 };
 
 struct NodeControl {
@@ -54,7 +57,9 @@ struct NodeControl {
   AlarmSchedule& alarms;
   DurableLogPort& port;
   NodeRecovery recovery;
-  PeerLookup lookup = {};
+  PeerLookup lookup;
+  DurableShards& shards;
+  std::shared_ptr<NamespaceRevocations> revocations;
   // One node account across grants, databases and membership rotations.
   std::shared_ptr<NodeUploadBudget> uploads = {};
   std::shared_ptr<const OwnerInventory> retained = {};

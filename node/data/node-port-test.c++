@@ -929,6 +929,8 @@ void takeoverTest(kj::AsyncIoContext&, ObjectStore&, NodeGrant&, BucketMembers&,
 // Only on the isolated process fixture. No node advertises a new
 // generation until the cluster-wide switch.
 void selectFixtureGeneration(DurableLogPort&);
+void withDataListener(kj::AsyncIoContext&,
+    std::function<void(DurableLogPort::PeerSessions, std::shared_ptr<PeerPurposeRouter>, uint16_t)>);
 
 namespace {
 const Member holder{"peer", 6};
@@ -1172,15 +1174,37 @@ void runHolder(kj::AsyncIoContext& io, ObjectStore& objects, ObjectStoreConfig c
   auto root = std::filesystem::absolute(holderRoot);
   AlarmSchedule alarms({holder.nodeId, root, {}}, config, network, timer, membership, {});
   OpenScratch scratch(8u << 20, 4u << 20);
-  PeerAuth auth({"peer.json", 30000}, holder.nodeId, timer);
-  DurableLogPort port({holder.nodeId, "two", root, {}}, config, timer, membership, lease, {}, {&auth});
   auto lookup = admittedPeer(bucket, {self.nodeId, "one", self.nodeEpoch});
-  bindDataHooks(shards, port, alarms, {bucket, marker, dispatch, catalog, {*io.lowLevelProvider, scratch},
-      [&](const state::NodeRegistration& key) { return active && active->admitted ? lookup(key) : std::nullopt; }});
-  port.start(holder.nodeEpoch).wait(wait);
   MemberTable peers;
   peers.members["owner"] = {"owner", "a", "1", 1, "active", 0, 0, 1, "one", 0, 2};
   peers.members["peer"] = {"peer", "b", "6", 2, "active", 0, 0, 1, "two", 0, 2};
+  if (phase == "retry") {
+    // Use the node's ordinary purpose router and signed CONNECT service on
+    // restart. No test receiver, direct CONTROL call or preselected sender.
+    withDataListener(io, [&](DurableLogPort::PeerSessions sessions, std::shared_ptr<PeerPurposeRouter> router,
+        uint16_t endpoint) {
+      unsigned admissions = 0;
+      DurableLogPort port({holder.nodeId, "two", root, {}}, config, timer, membership, lease, {}, sessions);
+      bindDataHooks(shards, port, alarms, {bucket, marker, dispatch, catalog, {*io.lowLevelProvider, scratch},
+          [&](const state::NodeRegistration& key) { ++admissions; return lookup(key); }, registry});
+      port.start(holder.nodeEpoch, std::move(router)).wait(wait);
+      port.setMembers(peers);
+      selectFixtureGeneration(port);
+      auto done = io.lowLevelProvider->wrapInputFd(KJ_SYSCALL_FD(dup(STDIN_FILENO)));
+      std::cout << endpoint << std::endl;
+      // The fixture closes the pipe after the candidate exits.
+      char b;
+      KJ_REQUIRE(!timer.timeoutAfter(25 * kj::SECONDS, done->tryRead(&b, 1, 1)).wait(wait));
+      KJ_REQUIRE(admissions && !catalog.pins && port.stop(0).wait(wait));
+    });
+    return;
+  }
+  PeerAuth auth({"peer.json", 30000}, holder.nodeId, timer);
+  DurableLogPort port({holder.nodeId, "two", root, {}}, config, timer, membership, lease, {}, {&auth});
+  bindDataHooks(shards, port, alarms, {bucket, marker, dispatch, catalog, {*io.lowLevelProvider, scratch},
+      [&](const state::NodeRegistration& key) { return active && active->admitted ? lookup(key) : std::nullopt; },
+      registry});
+  port.start(holder.nodeEpoch).wait(wait);
   port.setMembers(peers);
   Holder service(auth, port, shards, objects, bucket, registry, phase, peers);
   active = &service;

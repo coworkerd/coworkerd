@@ -352,7 +352,10 @@ struct DurableLogPort::LogSide final: private kj::TaskSet::ErrorHandler {
   kj::Own<DurableLogPeers> peers;  // none: the node has no PeerSessions
   DurableLog log;
   DatabaseSeed seeds;
+  data::SessionStart dataStart{};
   std::unique_ptr<data::NodeSessions> dataSessions;
+  v1::rpc::PeerServer::Client inbound(std::shared_ptr<const data::PeerRegistrations::View>,
+      std::weak_ptr<const uint8_t>, std::function<void()>);
   std::unique_ptr<data::LocalPartner> localPartner;
   kj::Promise<void> checkPartner(data::PartnerAuthority);
   uint64_t requestedEpoch = 0;

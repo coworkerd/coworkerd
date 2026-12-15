@@ -7,6 +7,19 @@ namespace coworkerd::data {
 
 class NamespaceRevocations;
 
+// An owned message from the signed session on LOG. The registration
+// and socket lifetimes are only observed, never extended by the mailbox.
+struct IncomingPage {
+  SessionStart start;
+  std::string instance;
+  PeerIdentity remote;
+  PeerRegistrations::Pair registrations;
+  std::weak_ptr<const uint8_t> socket;
+  FinishRequest request;
+  std::string cursor;
+  uint32_t limit;
+};
+
 // Construct on CONTROL for one authenticated peer connection. Resolve
 // each shard through dispatch. Keep admission tied to both original
 // member registrations, even if a replacement has identical fields.
@@ -15,10 +28,14 @@ public:
   NodeFinishReceiver(DurableLogPort&, DurableShards&, std::string localInstance,
       std::shared_ptr<NamespaceRevocations>, DataConnection);
 
+  static kj::Promise<PartnerPage> relay(DurableLogPort&, IncomingPage);
+
 protected:
   kj::Promise<PartnerPage> readPage(FinishRequest, std::string cursor, uint32_t limit) override;
 
 private:
+  static kj::Promise<PartnerPage> verify(DurableShards&, std::shared_ptr<NamespaceRevocations>,
+      IncomingPage, std::function<bool()> connected);
   DurableShards& shards;
   std::string instance;
   std::shared_ptr<NamespaceRevocations> registry;

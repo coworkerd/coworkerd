@@ -61,7 +61,10 @@ The candidate must have just the first successor hint and no OPEN.
 It stops its log loop. The fifth holder checks the durable fence and
 both uploaded positions, then attempts a duplicate and a later append
 under the old term. Both must fail. The original proposal retries over
-a new session, records both hints before the locator and OPEN, and
+a new session through the forwarding listener and the node's durable
+log router. LOG accepts a signed connection and binds the sender to
+the original registration pair. CONTROL checks the candidate against
+the bucket for each page. The candidate records both hints before the locator and OPEN, and
 passes the same first-open, SQL, integrity and complete bucket listing
 checks as the local case.
 

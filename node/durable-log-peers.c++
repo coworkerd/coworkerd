@@ -67,7 +67,7 @@ DurableLogPeers::~DurableLogPeers() noexcept(false) {
 
 void DurableLogPeers::membersChanging(data::PeerRegistrations::View next) {
   for (auto& [id, state]: states) {
-    if (registrations.pair(config.nodeId, id).current()) continue;
+    if (registrations->pair(config.nodeId, id).current()) continue;
     state.dataEvents.lost();
     // Also retire a dial which has not yet produced its first event.
     // A late completion must not install the old socket in the new slot.
@@ -79,7 +79,7 @@ void DurableLogPeers::membersChanging(data::PeerRegistrations::View next) {
       state.dataDial = false;
     }
   }
-  registrations = std::move(next);
+  registrations = std::make_shared<const data::PeerRegistrations::View>(std::move(next));
 }
 
 kj::Promise<kj::Rc<PeerSession>> DurableLogPeers::session(const std::string& nodeId, const std::string& address,
@@ -403,8 +403,12 @@ public:
     headers.forEach([&](kj::StringPtr name, kj::StringPtr value) {
       pairs.emplace_back(std::string(name.cStr(), name.size()), std::string(value.cStr(), value.size()));
     });
+    auto socket = std::make_shared<const uint8_t>(0);
+    auto liveness = std::make_shared<PeerReceiveLiveness>(peers.clock);
+    auto data = peers.control.dataService(peers.registrations, socket, [liveness] { liveness->receivedPing(); });
     auto authorized = co_await peers.control.authorize(std::move(pairs));
-    const auto status = authorized.verdict.status;
+    auto status = authorized.verdict.status;
+    if (status == 200 && data != kj::none && !authorized.verdict.authenticated) status = 401;
     if (status != 200) {
       response.reject(status, status == 401 ? "Unauthorized" : "Incompatible peer protocol",
           kj::HttpHeaders(*peers.headerTable), uint64_t(0));
@@ -414,9 +418,13 @@ public:
     kj::HttpHeaders accepted(*peers.headerTable);
     for (const auto& [name, value] : authorized.verdict.responseHeaders) accepted.addPtrPtr(name.c_str(), value.c_str());
     response.accept(200, "OK", accepted);
-    auto liveness = std::make_shared<PeerReceiveLiveness>(peers.clock);
-    CoarseTwoPartyServer server(rpc::PeerServer::Client(kj::heap<Bootstrap>(peers, liveness,
-        authorized.verdict.authenticated)));
+    liveness->receivedPing();  // Start the idle window after authorization.
+    auto bootstrap = [&]() -> rpc::PeerServer::Client {
+      KJ_IF_SOME(service, data) return kj::mv(service);
+      return kj::heap<Bootstrap>(peers, liveness, authorized.verdict.authenticated);
+    };
+    CoarseTwoPartyServer server(bootstrap());
+    KJ_DEFER(socket.reset());
     // A session accepted with a key that later leaves the key file ends windowMs after it left.
     co_await server.accept(connection, &peers.rpcMessages).exclusiveJoin(liveness->whenExpired())
         .exclusiveJoin(kj::mv(authorized.retired));

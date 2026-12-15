@@ -50,6 +50,11 @@ public:
       kj::Promise<void> retired = kj::NEVER_DONE;
     };
     virtual kj::Promise<Authorized> authorize(std::vector<std::pair<std::string, std::string>> headers) = 0;
+    // Capture the registrations at CONNECT. A session has no authority
+    // until CONTROL has verified its signature and admitted its sender.
+    virtual kj::Maybe<v1::rpc::PeerServer::Client> dataService(
+        std::shared_ptr<const data::PeerRegistrations::View>, std::weak_ptr<const uint8_t>,
+        std::function<void()>) { return kj::none; }
   };
   struct Config {
     std::string nodeId, instance;
@@ -157,7 +162,8 @@ private:
   kj::Promise<DurableLog::AppendResult> holdAckForTest(uint64_t stream, DurableLog::AppendResult result, bool holdsRecord);
   void taskFailed(kj::Exception&& error) override;
 
-  data::PeerRegistrations::View registrations;
+  std::shared_ptr<const data::PeerRegistrations::View> registrations =
+      std::make_shared<const data::PeerRegistrations::View>();
   const Config config;
   DurableLog& log;
   Control& control;

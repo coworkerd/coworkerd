@@ -22,6 +22,13 @@ class LogSide::PeerControl final: public DurableLogPeers::Control {
 public:
   PeerControl(LogSide& side, const PeerAuth& auth): side(side), auth(auth) {}
 
+  kj::Maybe<v1::rpc::PeerServer::Client> dataService(
+      std::shared_ptr<const data::PeerRegistrations::View> view, std::weak_ptr<const uint8_t> socket,
+      std::function<void()> ping) override {
+    if (!side.dataBound) return kj::none;
+    return side.inbound(std::move(view), std::move(socket), std::move(ping));
+  }
+
   uint64_t currentSigningGeneration() const override { return auth.signingGenerationAtomic(); }
   kj::Promise<SignedPeerConnect> signConnect(const std::string& target, PeerCapabilities capabilities) override {
     return side.end.ask<SignedPeerConnect>(side.shared.toControl,
@@ -164,6 +171,7 @@ kj::Promise<void> LogSide::run() {
 void LogSide::bindSessions(data::SessionStart start) {
   KJ_REQUIRE(start.current() && start.local.nodeEpoch == requestedEpoch);
   if (peers) {
+    dataStart = start;
     dataSessions = peers->dataSessions(start, [this](data::SessionEvent update) {
       shared.toControl->send([](DurableLogPort& port, data::SessionEvent update) {
         port.dataControl->peers.receive(std::move(update));

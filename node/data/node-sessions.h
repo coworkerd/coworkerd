@@ -34,6 +34,9 @@ public:
   }
   KJ_DISALLOW_COPY_AND_MOVE(NodeSessions);
 
+  uint32_t generation() const { return binding->generation; }
+  const std::string& instance() const { return binding->instance; }
+
   kj::Promise<DataSession> connect(PeerIdentity target) const {
     return open(binding, std::move(target));
   }

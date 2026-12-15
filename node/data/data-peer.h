@@ -41,6 +41,7 @@ class FinishReceiver: public rpc::DataPeer::Server {
 public:
   explicit FinishReceiver(DataConnection);
   void disconnect() { live.reset(); }
+  kj::Promise<void> finishTerm(FinishTermContext) final;
 
 protected:
   DataConnection binding;
@@ -52,7 +53,6 @@ protected:
 private:
   std::shared_ptr<const uint8_t> live = std::make_shared<const uint8_t>(0);
   kj::Promise<void> keepAlive(KeepAliveContext) final;
-  kj::Promise<void> finishTerm(FinishTermContext) final;
   virtual kj::Promise<PartnerPage> readPage(FinishRequest, std::string cursor, uint32_t limit) = 0;
 };
 

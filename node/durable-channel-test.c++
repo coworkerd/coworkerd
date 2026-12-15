@@ -8566,6 +8566,12 @@ struct DurableLogChannelTest {
 namespace coworkerd::data {
 void nodePortTest(std::string_view mode);
 void selectFixtureGeneration(DurableLogPort& port) { DurableLogChannelTest::selectFixtureGeneration(port); }
+
+void withDataListener(kj::AsyncIoContext& io,
+    std::function<void(DurableLogPort::PeerSessions, std::shared_ptr<PeerPurposeRouter>, uint16_t)> serve) {
+  DurableLogChannelTest::PeerNode peer(io, "peer", "peer.json");
+  serve({&peer.auth, 0, peer.sockets}, peer.router, peer.forwarding.peerPort());
+}
 }
 namespace coworkerd { void runDurableTailTests(bool negativeControls); }
 namespace coworkerd { void runDurableSegmentTests(bool negativeControls); }

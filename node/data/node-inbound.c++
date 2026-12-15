@@ -1,0 +1,123 @@
+#include "node-inbound.h"
+#include "node-sessions.h"
+#include "../durable-log-port.h"
+
+namespace coworkerd {
+
+template <> inline constexpr bool crossesLoops<data::IncomingPage> = plainStruct<data::IncomingPage>;
+template <> inline constexpr bool crossesLoops<data::PeerIdentity> = plainStruct<data::PeerIdentity>;
+template <> inline constexpr bool crossesLoops<data::PartnerPage> = plainStruct<data::PartnerPage>;
+
+namespace data {
+namespace {
+
+// One signed CONNECT on LOG. The first sender supplies a lookup key,
+// never the membership proof. Keep the original registrations even if
+// CONTROL removes and reinstalls identical fields while the dial waits.
+class Inbound final: public rpc::DataPeer::Server {
+public:
+  using Side = DurableLogPort::LogSide;
+  Inbound(Side& side, std::shared_ptr<const PeerRegistrations::View> initial,
+      std::weak_ptr<const uint8_t> socket, std::function<void()> ping)
+      : side(side), start(side.dataStart), initial(std::move(initial)), socket(std::move(socket)),
+        ping(std::move(ping)) {}
+
+private:
+  Side& side;
+  SessionStart start;
+  std::shared_ptr<const PeerRegistrations::View> initial;
+  std::weak_ptr<const uint8_t> socket;
+  std::function<void()> ping;
+  PeerRegistrations::Pair pair;
+  std::string selected;
+
+  bool current() const {
+    return start.current() && !socket.expired() && side.dataSessions &&
+        side.requestedEpoch == start.local.nodeEpoch && side.log.holdsDataEpoch(start.local.nodeEpoch) &&
+        (initial || pair.current());
+  }
+
+  class Receiver final: public FinishReceiver {
+  public:
+    Receiver(Inbound& route, DataConnection source)
+        : FinishReceiver(std::move(source)), route(route) {}
+    const PeerIdentity& sender() const { return binding.remote; }
+
+  private:
+    Inbound& route;
+
+    kj::Promise<PartnerPage> readPage(FinishRequest request, std::string cursor, uint32_t limit) override {
+      auto& side = route.side;
+      KJ_REQUIRE(route.current(), "expired partner request");
+      IncomingPage page{route.start, side.dataSessions->instance(), binding.remote, route.pair, route.socket,
+          std::move(request), std::move(cursor), limit};
+      return side.end.ask<PartnerPage>(side.shared.toControl, [](DurableLogPort& port, IncomingPage input) {
+        return NodeFinishReceiver::relay(port, std::move(input));
+      }, std::move(page));
+    }
+  };
+  std::unique_ptr<Receiver> receiver;
+
+  kj::Promise<void> keepAlive(KeepAliveContext) override {
+    KJ_REQUIRE(current(), "expired partner connection");
+    ping();
+    return kj::READY_NOW;
+  }
+
+  kj::Promise<void> identify(std::string id) {
+    KJ_REQUIRE(current() && !id.empty() && id != start.local.nodeId, "inactive data peer");
+    if (initial) {
+      pair = initial->pair(start.local.nodeId, id);
+      initial.reset();
+      selected = id;
+    }
+    KJ_REQUIRE(pair.current() && selected == id, "changed data peer");
+    if (receiver) co_return;
+    auto peer = co_await side.end.ask<PeerIdentity>(side.shared.toControl,
+        [](DurableLogPort& port, std::string id) -> kj::Promise<PeerIdentity> {
+      auto source = port.dataPeer(id);
+      KJ_REQUIRE(source.has_value(), "unadmitted data peer");
+      co_return std::move(*source);
+    }, id);
+    KJ_REQUIRE(current(), "expired data peer");
+    // Two simultaneous first calls may both have looked up the sender.
+    if (receiver) {
+      KJ_REQUIRE(receiver->sender() == peer);
+      co_return;
+    }
+    auto& members = side.log.members().members;
+    auto& local = members.at(start.local.nodeId);
+    auto& remote = members.at(id);
+    auto generation = side.dataSessions->generation();
+    KJ_REQUIRE(local.id == start.local.nodeId && local.epoch == std::to_string(start.local.nodeEpoch) &&
+        local.instance == side.dataSessions->instance() && local.interNodeGeneration == generation &&
+        remote.id == id && remote.epoch == std::to_string(peer.epoch), "unrelated peer epochs");
+    // The mailbox rechecks membership, namespace and term on every
+    // page, including continuations on a previously admitted session.
+    DataConnection source{start.expected, start.local, std::move(peer), remote.instance,
+        {generation, remote.interNodeGeneration}, 32, [this] { return current(); }, {}, {},
+        [this](FinishRequest proof) -> kj::Promise<bool> {
+          return current() && proof.sender.nodeId == selected && proof.partner == start.local.nodeId;
+        }, {}, ping};
+    receiver = std::make_unique<Receiver>(*this, std::move(source));
+  }
+
+  kj::Promise<void> finishTerm(FinishTermContext context) override {
+    auto name = context.getParams().getSender().getNodeId();
+    co_await identify(std::string(name.begin(), name.size()));
+    co_await receiver->finishTerm(kj::mv(context));
+  }
+};
+
+}  // namespace
+}  // namespace data
+
+v1::rpc::PeerServer::Client DurableLogPort::LogSide::inbound(
+    std::shared_ptr<const data::PeerRegistrations::View> view, std::weak_ptr<const uint8_t> socket,
+    std::function<void()> ping) {
+  KJ_REQUIRE(dataBound && dataSessions && dataStart.current(), "inactive partner listener");
+  return data::rpc::DataPeer::Client(kj::heap<data::Inbound>(*this, std::move(view), std::move(socket),
+      std::move(ping)));
+}
+
+}  // namespace coworkerd

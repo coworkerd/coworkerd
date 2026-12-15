@@ -34,9 +34,32 @@ NodeFinishReceiver::NodeFinishReceiver(DurableLogPort& port, DurableShards& shar
 }
 
 kj::Promise<PartnerPage> NodeFinishReceiver::readPage(FinishRequest request, std::string cursor, uint32_t limit) {
+  return verify(shards, registry, {start, instance, binding.remote, registrations, connection(),
+      std::move(request), std::move(cursor), limit}, [this] { return current(); });
+}
+
+kj::Promise<PartnerPage> NodeFinishReceiver::relay(DurableLogPort& port, IncomingPage input) {
+  auto& control = port.dataControl;
+  KJ_REQUIRE(bool(control) && control->revocations && control->peers.owns(input.start),
+      "missing inbound partner authority");
+  return verify(control->shards, control->revocations, std::move(input), [] { return true; });
+}
+
+kj::Promise<PartnerPage> NodeFinishReceiver::verify(DurableShards& shards,
+    std::shared_ptr<NamespaceRevocations> registry, IncomingPage input, std::function<bool()> connected) {
+  auto& start = input.start;
+  auto& request = input.request;
+  auto live = [&] {
+    return connected() && !input.socket.expired() && start.current() && input.registrations.current();
+  };
+  KJ_REQUIRE(live() && request.partner == start.local.nodeId &&
+      input.remote.matches(start.expected, request.sender.nodeId) && input.remote.epoch == request.sender.nodeEpoch);
   auto grant = co_await shards.dataGrant(request.shard);
   auto& node = *grant->node;
-  KJ_REQUIRE(node.peers.owns(start) && current(), "unrelated partner registration");
+  auto current = [&] {
+    return live() && node.peers.owns(start) && node.port.dataPeer(request.sender.nodeId) == input.remote;
+  };
+  KJ_REQUIRE(current(), "unrelated partner registration");
   TermChecks checks;
   checks.live = [&] { return current() && !registry->isNamespaceDeleted(request.shard.namespaceId); };
   checks.retired = [&](std::string id) -> kj::Promise<bool> {
@@ -47,8 +70,9 @@ kj::Promise<PartnerPage> NodeFinishReceiver::readPage(FinishRequest request, std
   KJ_REQUIRE((co_await request.verify(store)) && current(), "unverified finish candidate");
   // A partner binds this particular registration and journal. It does
   // not adopt the successor's shard or pin the tenant on its behalf.
-  LocalFinish job{{start, grant->record, registry, binding.remote}, instance, request.shard, request.previous,
-      request.successor, std::move(cursor), limit, {}, LocalFinish::Origin{registrations, connection()}};
+  LocalFinish job{{start, grant->record, registry, input.remote}, input.instance, request.shard, request.previous,
+      request.successor, std::move(input.cursor), input.limit, {},
+      LocalFinish::Origin{input.registrations, input.socket}};
   auto page = co_await node.port.finishLocal(std::move(job));
   KJ_REQUIRE(current() && grant->live(), "expired partner connection");
   co_return page;
@@ -63,7 +87,8 @@ void bindDataHooks(DurableShards& shards, DurableLogPort& port, AlarmSchedule& a
   };
   port.dataControl.reset(new NodeControl{
     {port.nodeId, std::move(hooks.expected), std::move(hooks.checkMarker), std::move(held)},
-    hooks.dispatch, hooks.tenants, alarms, port, hooks.recovery, std::move(hooks.lookup)
+    hooks.dispatch, hooks.tenants, alarms, port, hooks.recovery, std::move(hooks.lookup),
+    shards, std::move(hooks.revocations)
   });
   shards.dataControl = port.dataControl;
 }
