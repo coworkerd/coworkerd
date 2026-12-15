@@ -2,10 +2,13 @@
 
 #include "state/bucket-marker.h"
 #include "lazy-open.h"
+#include "upload-pruning.h"
 #include "object-store.h"
 
 #include <kj/debug.h>
 
+#include <functional>
+#include <map>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -14,15 +17,137 @@ namespace coworkerd::data {
 
 // docs/durable-data-format.md §§2, 3, 6.5. Bind one lazy open to its
 // database and original term. The store and local database outlive it.
+// One instance per shard on the holder's event loop. Both foreground
+// and cold opens borrow it. Losing the lease or releasing the shard
+// invalidates outstanding adapters even before another owner appears.
+class ShardOpenings {
+public:
+  ShardOpenings(Shard shard, uint32_t count, Term acquired)
+      : shard(std::move(shard)), count(count) { acquire(acquired); }
+  KJ_DISALLOW_COPY_AND_MOVE(ShardOpenings);
+
+  void release() {
+    active = false;
+    slots.clear();
+  }
+  void acquire(Term next) {
+    KJ_REQUIRE(!active && next.generation && next.number && next > current, "invalid acquisition");
+    current = first = next;
+    active = true;
+  }
+  void partnersChanged(Term old, Term next) {
+    KJ_REQUIRE(active && current == old && next.generation && next.number && next > old);
+    current = next;
+  }
+  bool owns(const Database& db, Term epoch) const {
+    return active && current == epoch && db.object.namespaceId == shard.namespaceId &&
+        shardOf(db.object.objectId, count) == shard.number;
+  }
+  FacetOwnership facet(const Database& db, Term epoch) {
+    KJ_REQUIRE(db.number && owns(db, epoch), "foreign facet or stale owner");
+    return {first, slots[{db.object.objectId, db.number}].deletion};
+  }
+
+  // Called by LocalDatabase::acknowledgeCut only upon verification of
+  // the exact create or its listed key. Never infer an answer from the
+  // oldest remaining cut or a replacement snapshot.
+  void answered(const FileKey& key) {
+    const auto& db = key.database;
+    const auto& cut = key.file;
+    KJ_REQUIRE(cut.kind == File::CUT && owns(db, cut.term), "unrelated cut reply");
+    auto& slot = slots[{db.object.objectId, db.number}];
+    KJ_REQUIRE(!slot.deletion && (!slot.cut || *slot.cut == cut), "contradictory cut reply");
+    slot.cut = cut;
+  }
+  bool cutAnswered(const Database& db, Term requested) const {
+    if (!owns(db, current)) return false;
+    auto it = slots.find({db.object.objectId, db.number});
+    return it != slots.end() && it->second.cut && !it->second.deletion &&
+        (requested == current || requested == it->second.cut->term);
+  }
+
+private:
+  struct Slot {
+    std::optional<FacetIntentKey> deletion;
+    std::optional<File> cut;
+  };
+  Shard shard;
+  uint32_t count;
+  Term first{}, current{};
+  bool active = false;
+  std::map<std::pair<std::string, uint32_t>, Slot> slots;
+};
+
 // The cut's name carries the whole decision. Its body is the same verified
 // state::formatOnlyBody used for the other immutable markers.
 template <typename Objects, typename Progress = ListingProgress>
-class BucketOpenStore final: public OpenStore {
+class BucketOpenStore final: public OpenStore, public FacetOpenStore {
 public:
+  // Bound to this shard. Read its latest term from the bucket on each call.
+  using CheckLatest = std::function<kj::Promise<bool>(Term)>;
   BucketOpenStore(Objects& objects, LocalDatabase& local, Database database, Term term,
-      const state::Bucket& expected)
+      const state::Bucket& expected, CheckLatest checkLatest, ShardOpenings& openings)
       : objects(objects), local(local), database(std::move(database)), term(term),
-        formatBody(state::formatOnlyBody(expected.format)) {}
+        formatBody(state::formatOnlyBody(expected.format)), checkLatest(std::move(checkLatest)),
+        openings(openings) {}
+
+  // Before a first cut choice, including a size lookup. A sent cut follows
+  // the normal exact-name retry path. Only a numbered database is a facet.
+  kj::Promise<FacetOpening> beforeFirstCut() {
+    checkLive();
+    KJ_REQUIRE(!local.sentCut(term).has_value(), "cut already chosen");
+    if (database.number == 0) co_return FacetOpening::MAY_CHOOSE_CUT;
+    auto result = co_await resolveFacetBeforeCut(*this, database, term);
+    checkLive();
+    co_return result;
+  }
+
+  FacetOwnership facetOwnership(const Database& scope) override {
+    checkScope(scope);
+    return openings.facet(scope, term);
+  }
+
+  bool leaseValid(Term expected) const override {
+    return expected == term && openings.owns(database, term) && local.openAndLeased(term);
+  }
+
+  kj::Promise<bool> latest(Term expected) override {
+    KJ_REQUIRE(leaseValid(expected) && bool(checkLatest), "missing facet authority");
+    auto result = co_await checkLatest(expected);
+    checkLive();
+    co_return result;
+  }
+
+  kj::Promise<ObjectListingPage> listFacetIntents(Database scope, std::string continuation) override {
+    checkScope(scope);
+    KJ_REQUIRE(scope.number != 0, "root has no facet requests");
+    auto page = co_await objects.listPage(facetIntentPrefix(scope), 1000, continuation);
+    checkLive();
+    // The first-cut gate checks full keys, grouping and progress across pages.
+    co_return page;
+  }
+
+  kj::Promise<CreateResult> markFacetIntent(FacetIntentKey request) override {
+    checkIntent(request);
+    auto result = co_await objects.createOnce(key(request), formatBody);
+    checkLive();
+    co_return result;
+  }
+
+  kj::Promise<bool> facetIntentPresent(FacetIntentKey request) override {
+    checkIntent(request);
+    auto present = co_await objects.exists(key(request));
+    checkLive();
+    co_return present;
+  }
+
+  kj::Promise<CreateResult> markFacetDeleted(FacetKey mark) override {
+    checkScope(mark.database);
+    KJ_REQUIRE(database.number != 0 && mark.deleted, "invalid deletion marker");
+    auto result = co_await objects.createOnce(key(mark), formatBody);
+    checkLive();
+    co_return result;
+  }
 
   kj::Promise<ObjectListingPage> list(Database scope, std::string continuation) override {
     checkScope(scope);
@@ -63,6 +188,7 @@ public:
 
   kj::Promise<CreateResult> createCutOnce(FileKey cut) override {
     checkScope(cut.database);
+    KJ_REQUIRE(!database.number || !facetOwnership(database).deletion, "deletion already chosen");
     KJ_REQUIRE(cut.file.kind == File::CUT && cut.file.term == term, "unrelated cut");
     KJ_REQUIRE(local.sentCut(term) == cut.file, "cut differs from the recorded intent");
     // Only lazy open can decide to retry. Preserve 409, 412 and unknown
@@ -78,10 +204,17 @@ private:
   Database database;
   Term term;
   std::string formatBody, cursor;
+  CheckLatest checkLatest;
+  ShardOpenings& openings;
   std::optional<Progress> scan;
   bool listing = false;
 
-  void checkLive() const { KJ_REQUIRE(local.openAndLeased(term), "database open lost its term"); }
+  void checkIntent(const FacetIntentKey& request) const {
+    checkScope(request.database);
+    KJ_REQUIRE(database.number != 0 && request.term == term, "unrelated facet request");
+  }
+
+  void checkLive() const { KJ_REQUIRE(leaseValid(term), "database open lost its term"); }
   void checkScope(const Database& scope) const {
     KJ_REQUIRE(scope == database, "unrelated database");
     checkLive();
