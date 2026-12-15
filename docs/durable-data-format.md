@@ -192,8 +192,12 @@ count intact even if it precedes acceptance. Fill any missing slots under 6.3.
   locally, it reads the bucket under section 6.3. This applies even if the
   owner remains a member. After three upload intervals without a notice,
   on a full disk or during permanent departure (section 6.4), the partner
-  performs this check without waiting for the owner to answer. These
-  extra reads occur only during upload. Append admission is unchanged.
+  performs this check without waiting for the owner to answer. For
+  example, let the partner leave during the first interval with commit 2
+  still owed and no verified size at 1. Start recovery while the reply
+  to the departure notification is pending, even before the three
+  intervals elapse. These extra reads occur only during upload. Append
+  admission is unchanged.
 - When a request writes several databases of one object (facets), each database is confirmed on its own. If the request fails, some of them may have been written and others not. Data that must succeed or fail together belongs in one transaction of one database.
 
 **Object size before growth.** Count the root and every live facet of this object, including
@@ -458,10 +462,11 @@ checksum mismatch blocks both the upload and the first answer page.
 If another uploader has already published the same commit 2, proof of
 that publication lets the partner settle it without a second PUT.
 
-A matching checksum alone gives no page size. If the verified image at 1
-has 4 KiB pages and commit 2 changes to a two-page image with 8 KiB pages,
-reject page 2 alone. Require both pages and all the usual checks before
-uploading (section 8).
+Neither a matching checksum nor a complete image at 2 proves the page
+size at 1. Verify that size before publishing even if commit 2 supplies
+every page. If the verified image at 1 has 4 KiB pages and commit 2
+changes to a two-page image with 8 KiB pages, reject page 2 alone.
+Require both pages and all the usual checks before uploading (section 8).
 
 The successor needs no database beforehand. It fetches no logs from partners and
 clears no node directory. If a step stops halfway, the next successor starts at step 1

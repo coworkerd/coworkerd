@@ -631,10 +631,13 @@ Only the internal tool changes the system tenant's manifest.
   load. The two requests then make two claim reads and one tenant load.
   Starting a separate cold load for a different path tenant still
   requires admission.
-- Observing a new claim invalidates an earlier path fallback immediately,
-  even for the first claim on that hostname. Verify ownership under
-  section 5 before dispatching. With negative caching disabled, A requests
-  `/blue` on H, finds no claim and waits for blue's manifest listing.
+- On observing a new claim, immediately discard any cached miss and
+  invalidate any pending path fallback for that hostname. This includes
+  the first claim, when there is no previous owner to evict. Neither
+  action waits for a change-list entry or manifest confirmation. Verify
+  ownership under section 5 before dispatching.
+  With negative caching disabled, A requests `/blue` on H, finds no
+  claim and waits for blue's manifest listing.
   B reads the first claim for H, naming red, and waits for red's manifest.
   Give blue a wildcard route for `/blue` and resume A. Neither request can dispatch
   to blue during verification. Once red's active manifest confirms the
