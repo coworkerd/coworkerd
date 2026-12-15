@@ -483,13 +483,22 @@ Require one of the following proofs for each record.
 A later term alone, a cut outside the chain, a matching commit number
 or a missing file is insufficient.
 
+Before settling a superseded record, close append admission for its shard
+and term as in step 3, even if this partner never received `finish`. The
+later open term ends the old term for the whole shard. Settle admitted
+writes and flush the refusal to disk before persisting any such settlement
+or reclaiming any such record. The durable refusal survives every restart.
+
 For example, term T has three partners and requires two confirmations.
 Only partner P holds unpublished commits 2 and 3, without the page size
 at 1. The other two partners complete the handover. The successor opens
 term U, cuts at 2, writes a different commit 2 and takes a snapshot
 through 2. The selected cut excludes both old records. After retention,
 the files ending at 1 and the cut are pruned. P returns, verifies U's
-snapshot, persists settlement for T's 2, reclaims it and restarts.
+snapshot, flushes the refusal for the shard and T, persists settlement
+for T's 2, reclaims it and restarts. If the old owner retries T's 2
+after a timeout, P refuses the retry. P neither admits it again nor
+acknowledges it, so it cannot count as a confirmation.
 The snapshot covers position 2 and its line excludes T's 3. After
 repeating the read, P can settle 3 without reconstructing 1, publishing
 either old record or waiting for U to write again.
