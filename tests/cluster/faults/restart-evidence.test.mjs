@@ -248,9 +248,15 @@ test('a matching position needs the selected file and its retained proof', async
     check(skipped, proof);
     assert.throws(() => check(reused, proof), /missing page bytes/);
   }
-  // A pin can be returned and still fail the subsequent geometry checks.
+  // Geometry is checked on a returned pin. A failed repair also rebuilds,
+  // but the same-open attempt must be visible in either case.
+  const failed = await trace('process', { rebuild: true, ok: false });
+  const foreign = change(rebuilt, 'reopen-verified', e => ({ ...e, detail: { ...e.detail, openId: 24n } }));
   for (const proof of [{ ...endpoint, pageSize: 1024 }, { ...endpoint, pageCount: 1 }]) {
     check(rebuilt, proof);
+    check(failed, proof);
+    assert.throws(() => check(skipped, proof), /expected one reopen-verified/);
+    assert.throws(() => check(foreign, proof), /verification open/);
     assert.throws(() => check(reused, proof), /missing page bytes/);
   }
   assert.throws(() => check(skipped, undefined), /uncaptured endpoint/);

@@ -92,13 +92,11 @@ export function checkCold(events, database) {
 // Compare the retained endpoint with the independently listed and
 // replayed file. null means the proof was absent on disk. Omitting the
 // capture must not silently turn a required reuse into a passing rebuild.
-function endpointMatches(files, position, endpoint) {
+function eligibleForRepair(file, endpoint) {
   assert.notEqual(endpoint, undefined, 'uncaptured endpoint');
-  const file = files.find(f => f.last === position.through);
   assert.ok(file.etag && file.bytes > 0, 'missing listed identity');
   return endpoint && endpoint.key === file.key && endpoint.etag === file.etag &&
-    endpoint.bytes === file.bytes && endpoint.checksum === file.after &&
-    endpoint.pageSize === file.size && endpoint.pageCount === file.count;
+    endpoint.bytes === file.bytes && endpoint.checksum === file.after;
 }
 
 // An independently reconstructed prefix can match even if the node
@@ -254,9 +252,13 @@ export function checkOpen(events, owner, {
   if (owner.kind === 'host') {
     assert.ok(!rows.some(e => ['position-read', 'reopen-verified'].includes(e.step.operation)), 'host cache probe');
   }
-  const reuse = owner.kind === 'process' && positionMatches && endpointMatches(files, position, endpoint) && local &&
-    Buffer.concat(replay(files.filter(file => file.last <= position.through)).pages).equals(local) &&
-    reopenSucceeded(rows, first, cursor, position);
+  const file = files.find(f => f.last === position?.through);
+  const eligible = owner.kind === 'process' && positionMatches && eligibleForRepair(file, endpoint) && local &&
+    Buffer.concat(replay(files.filter(f => f.last <= position.through)).pages).equals(local);
+  // Only a returned pin exposes its geometry. A mismatch here cannot
+  // excuse a missing exclusive repair outcome on an eligible attempt.
+  const reuse = eligible && reopenSucceeded(rows, first, cursor, position) &&
+    endpoint.pageSize === file.size && endpoint.pageCount === file.count;
   const reads = rows.filter(e => e.step.operation === 'read');
   for (const read of reads) {
     assert.equal(read.detail.parent, database, 'wrong read parent');
