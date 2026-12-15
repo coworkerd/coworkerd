@@ -760,7 +760,10 @@ void outstandingCreates(kj::WaitScope& wait) {
       Bucket b;
       seed(b);
       Store a(b, "a"), peer(b, "peer"), retry(b, "retry");
-      releaseHostname(a, b.claims.at(1)).wait(wait);
+      auto initial = b.claims.at(1);
+      releaseHostname(a, initial).wait(wait);
+      check(b.claims.contains(1) && describe(b.claims.at(1)) == describe(initial),
+          "release lost the first claim");
       a.loss = peer.loss = Loss::BEFORE_CREATE;
       check(addHostname(a, "a", host).wait(wait) == Result::PENDING, "first create not delayed");
       auto first = a.late.value();
@@ -779,12 +782,20 @@ void outstandingCreates(kj::WaitScope& wait) {
           case 'B': deliver(peer, wait); break;
           case 'R':
             releaseHostname(retry, first).wait(wait);
-            if (before.hostnames.contains(host) && before.hostnames.at(host).number == first.number)
+            if (before.hostnames.contains(host) &&
+                before.hostnames.at(host) == HostnamePair{first.number, first.sequence})
               check(!b.tenants.at("a").hostnames.contains(host), "release kept its own pair");
             else
               check(b.tenants.at("a") == before, "stale release changed a newer pair");
             break;
-          case 'X': repairHostname(retry, "a", host).wait(wait); break;
+          case 'X': {
+            auto result = repairHostname(retry, "a", host).wait(wait);
+            if (!before.hostnames.contains(host))
+              check(result == Result::RELEASED, "retry recreated a withdrawn pair");
+            else
+              check(result == Result::CLAIMED || result == Result::TAKEN, "retry left a pending pair");
+            break;
+          }
           case 'Y': {
             // A refusal is final even when the winner releases later.
             auto& head = b.claims.rbegin()->second;

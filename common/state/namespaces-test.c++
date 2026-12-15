@@ -1209,7 +1209,10 @@ void schedules(kj::WaitScope& wait, bool writes) {
           deleting->wait(wait);
           store.beforePurge = nullptr;
           check(s.mapping.empty() && s.empty(), "purge and release");
-          check(store.registerOnce(replacement).wait(wait), "replacement registration lost");
+          // Force a collision with the retained id before the fresh draw.
+          store.draws.push_back(id);
+          check(createNamespace(store, "tenant", original.kind, 1024, 101).wait(wait) == replacement,
+              "reused a deleted namespace id");
           s.mapping = fresh;  // same display name, new registered id
           check(createNamespaceTerm(store, fresh, "tenant", [&]() -> kj::Promise<bool> {
             co_return s.bucket.objects.insert(termKey(fresh)).second;
@@ -1248,7 +1251,9 @@ void schedules(kj::WaitScope& wait, bool writes) {
   } else {
     check(total == 4200 && lateTerms == 444, "incomplete order enumeration");
   }
-  std::cout << total << " schedules, " << lateTerms << " late terms swept\n";
+  std::cout << total << " schedules, " << lateTerms << " late terms swept";
+  if (writes) std::cout << ", " << lateWrites << " late logs swept, " << afterAbort << " completions after abort";
+  std::cout << '\n';
 }
 
 void orphanRules(kj::WaitScope& wait) {
