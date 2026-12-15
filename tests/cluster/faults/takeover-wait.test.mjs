@@ -55,9 +55,30 @@ test('a recorded permanent loss is distinct from a missing reply', () => {
   for (const change of [{ nodeId: 'node-a' }, { reason: '' }, { requestedBy: '' }, { format: 8 }]) {
     assert.throws(() => checkRetirement(warning, { ...record, ...change }, decision), assert.AssertionError);
   }
-  const lost = { ...opening, history: [{ ...old, partners: ['a', 'node-b'] }] };
+  // The owner is gone. W was confirmed on B alone. A holds S and a
+  // second copy of T. The previously published prefix must also survive.
+  const copies = new Map([['W', ['node-b']], ['S', ['a']], ['T', ['a', 'node-b']]]);
+  const lost = { ...opening, history: [{ ...old, partners: ['a', 'node-b'] }],
+    copies, confirmed: ['prior', 'W', 'S', 'T'], bucket: new Set(['prior', 'S', 'T']) };
   assert.throws(() => checkOpening(lost), /uncovered/);
-  checkOpening({ ...lost, retired: [checkRetirement(warning, record, decision)] });
+  const retired = [checkRetirement(warning, record, decision)];
+  checkOpening({ ...lost, retired });
+  for (const write of ['prior', 'S', 'T']) {
+    const bucket = new Set(lost.bucket);
+    bucket.delete(write);
+    assert.throws(() => checkOpening({ ...lost, retired, bucket }), /missing confirmed write/);
+  }
+  assert.throws(() => checkOpening({ ...lost, retired, copies: new Map() }), /missing confirmed write W/);
+  const returned = { ...lost, answers: [...lost.answers, { node: 'node-b', databases: [] }] };
+  assert.throws(() => checkOpening(returned), /missing confirmed write W/);
+});
+
+test('a delayed release does not invalidate an earlier partner round', () => {
+  const late = { ...opening, history: [{ ...old, released: true }], releasedAtCheck: false,
+    answers: [...opening.answers, { node: 'b', databases: [] }] };
+  checkOpening(late);
+  assert.throws(() => checkOpening({ ...late, releasedAtCheck: true }), /unexpected partner round/);
+  assert.throws(() => checkOpening({ ...late, answers: opening.answers }), /uncovered/);
 });
 
 test('require the sole holder and reject partner calls on a released term', () => {
@@ -67,6 +88,16 @@ test('require the sole holder and reject partner calls on a released term', () =
     response: { ...response, body: { ...response.body, ...status } } });
   const alone = { ...opening, history: [sole], asked: undefined, answers: [] };
   assert.throws(() => checkOpening(alone), /uncovered/);
+  const retired = [sole.owner];
+  checkOpening({ ...alone, retired });
+  const returningHolder = { node: sole.owner, uploadedTerm: sole.number };
+  checkOpening({ ...alone, returningHolder });
+  assert.throws(() => checkOpening({ ...alone, returningHolder, retired }), /retired holder/);
+  assert.throws(() => checkOpening({ ...alone, returningHolder, candidate: 3 }), /intervening term/);
+  for (const change of [{ node: 'other' }, { uploadedTerm: 2 }]) {
+    assert.throws(() => checkOpening({ ...alone, returningHolder: { ...returningHolder, ...change } }),
+      assert.AssertionError);
+  }
   for (const term of [sole, old]) {
     const released = { ...alone, history: [{ ...term, released: true }] };
     checkOpening(released);

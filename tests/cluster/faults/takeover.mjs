@@ -32,10 +32,21 @@ function dueNow(hints, candidate) {
 
 // Check the bucket at the OPEN boundary. An upload by an unrelated partner
 // can make all data visible even though the successor still lacks answers.
-export function checkOpening({ history, candidate, asked, answers, retired = [], confirmed, bucket, hints }) {
+export function checkOpening({ history, candidate, asked, answers, retired = [], confirmed, bucket, hints,
+  copies = new Map(), releasedAtCheck, returningHolder }) {
   const old = lastOpen(history);
   const votes = new Set(retired);
-  if (old.released || !old.partners.length) {
+  const released = releasedAtCheck ?? old.released;
+  if (released) assert.ok(old.released, 'release disappeared');
+  if (returningHolder) {
+    assert.equal(old.partners.length, 0);
+    assert.equal(candidate, old.number + 1, 'intervening term');
+    assert.equal(returningHolder.node, old.owner);
+    assert.ok(!votes.has(old.owner), 'retired holder returned');
+    assert.equal(returningHolder.uploadedTerm, old.number);
+    votes.add(old.owner);
+  }
+  if (released || !old.partners.length) {
     assert.equal(asked, undefined, 'unexpected partner round');
     assert.equal(answers.length, 0, 'unexpected partner answer');
   } else {
@@ -49,8 +60,16 @@ export function checkOpening({ history, candidate, asked, answers, retired = [],
       if (db.number === 0) assert.ok(due.has(db.object), 'missing takeover hint for ' + db.object);
     }
   }
-  assert.ok(covers(old, votes), 'uncovered confirmation set');
-  for (const write of confirmed) assert.ok(bucket.has(write), 'missing confirmed write ' + write);
+  assert.ok(covers({ ...old, released }, votes), 'uncovered confirmation set');
+  // The fixture records all holders at confirmation, before any failure.
+  // A missing receipt, a lost reply or a surviving copy cannot excuse loss.
+  const holders = old.partners.length ? old.partners : [old.owner];
+  for (const write of confirmed) {
+    const nodes = copies.get(write);
+    if (!old.released && nodes && new Set(nodes).size >= (old.confirmations || 1) &&
+        nodes.every(node => holders.includes(node) && retired.includes(node))) continue;
+    assert.ok(bucket.has(write), 'missing confirmed write ' + write);
+  }
 }
 
 // The required roots come from the original append receipts and the one
